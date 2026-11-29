@@ -571,7 +571,7 @@ pub unsafe fn session_group_find(name: &str) -> *mut session_group {
         let mut sg = MaybeUninit::<session_group>::uninit();
         let sg = sg.as_mut_ptr();
 
-        (*sg).name = Cow::Borrowed(std::mem::transmute::<&str, &'static str>(name));
+        std::ptr::write(&raw mut (*sg).name, Cow::Borrowed(std::mem::transmute::<&str, &'static str>(name)));
         rb_find(&raw mut SESSION_GROUPS, sg)
     }
 }
@@ -585,7 +585,7 @@ pub unsafe fn session_group_new(name: &str) -> *mut session_group {
         }
 
         sg = xcalloc1::<session_group>();
-        (*sg).name = name.to_string().into();
+        std::ptr::write(&raw mut (*sg).name, name.to_string().into());
         tailq_init(&raw mut (*sg).sessions);
 
         rb_insert(&raw mut SESSION_GROUPS, sg);
