@@ -2580,7 +2580,7 @@ pub unsafe fn server_client_check_exit(c: *mut client) {
             return;
         }
 
-        if (*c).flags.intersects(client_flag::CONTROL) {
+        if (*c).flags.intersects(client_flag::CONTROL) && !(*c).control_state.is_null() {
             control_discard(c);
             if control_all_done(c) == 0 {
                 return;
