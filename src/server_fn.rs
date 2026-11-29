@@ -326,6 +326,13 @@ pub unsafe fn server_destroy_pane(wp: *mut window_pane, notify: i32) {
             (*wp).fd = -1;
         }
 
+        if (*wp).pipe_fd != -1 {
+            bufferevent_free((*wp).pipe_event);
+            (*wp).pipe_event = null_mut();
+            close((*wp).pipe_fd);
+            (*wp).pipe_fd = -1;
+        }
+
         let remain_on_exit = options_get_number_((*wp).options, "remain-on-exit");
         if remain_on_exit != 0 && !(*wp).flags.intersects(window_pane_flags::PANE_STATUSREADY) {
             return;
