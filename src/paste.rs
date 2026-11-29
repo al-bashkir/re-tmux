@@ -61,7 +61,8 @@ fn paste_cmp_times(a: *const paste_buffer, b: *const paste_buffer) -> cmp::Order
         let x = (*a).order;
         let y = (*b).order;
 
-        u32::cmp(&x, &y)
+        // Newest (highest order) first, as tmux does.
+        u32::cmp(&y, &x)
     }
 }
 
