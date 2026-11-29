@@ -87,6 +87,9 @@ unsafe fn cmd_save_buffer_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
         let bufdata = paste_buffer_data_(pb, &mut bufsize);
 
         if std::ptr::eq(cmd_get_entry(self_), &CMD_SHOW_BUFFER_ENTRY) {
+            if c.is_null() {
+                return cmd_retval::CMD_RETURN_NORMAL;
+            }
             if !(*c).session.is_null() || (*c).flags.intersects(client_flag::CONTROL) {
                 evb = evbuffer_new();
                 if evb.is_null() {
