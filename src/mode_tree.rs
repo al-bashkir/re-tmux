@@ -286,9 +286,17 @@ pub unsafe fn mode_tree_down(mtd: *mut mode_tree_data, wrap: i32) -> bool {
     }
 }
 
+// As C: NULL for customize-mode top-level lines (and, as master, for no lines).
+pub unsafe fn mode_tree_get_current_ptr(mtd: *mut mode_tree_data) -> *mut c_void {
+    unsafe {
+        (&(*mtd).line_list)
+            .get((*mtd).current as usize)
+            .map_or(null_mut(), |l| (*l.item).itemdata)
+    }
+}
+
 pub unsafe fn mode_tree_get_current(mtd: *mut mode_tree_data) -> NonNull<c_void> {
-    NonNull::new(unsafe { (*(&mut (*mtd).line_list)[(*mtd).current as usize].item).itemdata })
-        .unwrap()
+    NonNull::new(unsafe { mode_tree_get_current_ptr(mtd) }).unwrap()
 }
 
 pub unsafe fn mode_tree_get_current_name(mtd: *mut mode_tree_data) -> *const u8 {
