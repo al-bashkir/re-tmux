@@ -3171,6 +3171,9 @@ pub unsafe fn server_client_dispatch_identify(c: *mut client, imsg: *mut imsg) {
         }
         (*c).flags |= client_flag::IDENTIFIED;
 
+        if (*c).ttyname.is_null() {
+            (*c).ttyname = xstrdup(c!("")).as_ptr();
+        }
         let name = if *(*c).ttyname != b'\0' {
             xstrdup((*c).ttyname).as_ptr()
         } else {
