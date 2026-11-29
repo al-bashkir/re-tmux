@@ -1317,9 +1317,7 @@ unsafe fn yylex_token_escape(ps: &mut cmd_parse_state, buf: &mut Vec<u8>) -> boo
             yylex_append1(buf, ch as u8);
             return true;
         } // unicode:
-        let mut i = 0;
-        for i_ in 0..size {
-            i = i_;
+        for i in 0..size {
             let ch = yylex_getc(ps);
             if ch == libc::EOF || ch == '\n' as i32 {
                 return false;
@@ -1330,7 +1328,7 @@ unsafe fn yylex_token_escape(ps: &mut cmd_parse_state, buf: &mut Vec<u8>) -> boo
             }
             s[i] = ch as u8;
         }
-        s[i] = b'\0';
+        s[size] = b'\0';
 
         if (size == 4 && libc::sscanf((&raw mut s).cast(), c"%4x".as_ptr(), &raw mut tmp) != 1)
             || (size == 8 && libc::sscanf((&raw mut s).cast(), c"%8x".as_ptr(), &raw mut tmp) != 1)
