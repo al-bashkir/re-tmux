@@ -374,7 +374,7 @@ pub unsafe fn screen_write_strlen_(args: std::fmt::Arguments) -> usize {
     unsafe {
         let mut ud: utf8_data = zeroed();
 
-        let mut size = 0;
+        let mut size: usize = 0;
 
         let mut msg = args.to_string();
         msg.push('\0');
@@ -398,7 +398,7 @@ pub unsafe fn screen_write_strlen_(args: std::fmt::Arguments) -> usize {
                 ptr = ptr.add(1);
 
                 if more == utf8_state::UTF8_DONE {
-                    size += ud.width;
+                    size += ud.width as usize;
                 }
             } else {
                 if *ptr > 0x1f && *ptr < 0x7f {
@@ -408,7 +408,7 @@ pub unsafe fn screen_write_strlen_(args: std::fmt::Arguments) -> usize {
             }
         }
 
-        size as usize
+        size
     }
 }
 
