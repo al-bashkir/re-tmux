@@ -3574,10 +3574,16 @@ pub unsafe fn format_unescape(mut s: *const u8) -> *mut u8 {
             if *s == b'#' && *s.add(1) == b'{' {
                 brackets += 1;
             }
-            if brackets == 0 && *s == b'#' && !strchr(c!(",#{}:"), *s.add(1) as i32).is_null() {
+            // strchr also matches the NUL, so a trailing '#' must not skip it.
+            if brackets == 0
+                && *s == b'#'
+                && *s.add(1) != b'\0'
+                && !strchr(c!(",#{}:"), *s.add(1) as i32).is_null()
+            {
                 s = s.add(1);
                 *cp = *s;
                 cp = cp.add(1);
+                s = s.add(1);
                 continue;
             }
             if *s == b'}' {
@@ -3585,6 +3591,7 @@ pub unsafe fn format_unescape(mut s: *const u8) -> *mut u8 {
             }
             *cp = *s;
             cp = cp.add(1);
+            s = s.add(1);
         }
         *cp = b'\0';
         out
