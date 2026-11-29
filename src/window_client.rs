@@ -123,11 +123,11 @@ pub unsafe fn window_client_build(
                     let ca = (**itema).c;
                     let cb = (**itemb).c;
 
-                    (*cb)
+                    (*ca)
                         .tty
                         .sx
-                        .cmp(&(*ca).tty.sx)
-                        .then_with(|| (*cb).tty.sy.cmp(&(*ca).tty.sy))
+                        .cmp(&(*cb).tty.sx)
+                        .then_with(|| (*ca).tty.sy.cmp(&(*cb).tty.sy))
                         .then_with(|| i32_to_ordering(strcmp((*ca).name, (*cb).name)))
                         .maybe_reverse((*sort_crit).reversed)
                 });
@@ -154,7 +154,15 @@ pub unsafe fn window_client_build(
                         .maybe_reverse((*sort_crit).reversed)
                 });
             }
-            _ => {}
+            // C uses name order as the default and as the tie breaker.
+            Ok(window_client_sort_type::WINDOW_CLIENT_BY_NAME) | Err(_) => {
+                (*data).item_list.sort_by(|itema, itemb| {
+                    let ca = (**itema).c;
+                    let cb = (**itemb).c;
+
+                    i32_to_ordering(strcmp((*ca).name, (*cb).name)).maybe_reverse((*sort_crit).reversed)
+                });
+            }
         }
 
         for item in (*data).item_list.iter().copied() {
