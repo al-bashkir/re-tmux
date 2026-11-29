@@ -89,7 +89,7 @@ pub unsafe fn spawn_window(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut 
         let s = (*sc).s;
         let mut idx = (*sc).idx;
         let mut w: *mut window;
-        let mut wp = null_mut();
+        let wp;
 
         spawn_log("spawn_window", sc);
 
@@ -98,14 +98,10 @@ pub unsafe fn spawn_window(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut 
         if (*sc).flags.intersects(spawn_flags::SPAWN_RESPAWN) {
             w = (*(*sc).wl).window;
             if !(*sc).flags.intersects(SPAWN_KILL) {
-                for wp_ in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr)
+                if tailq_foreach::<_, discr_entry>(&raw mut (*w).panes)
+                    .map(NonNull::as_ptr)
+                    .any(|wp| (*wp).fd != -1)
                 {
-                    wp = wp_;
-                    if (*wp).fd != -1 {
-                        break;
-                    }
-                }
-                if !wp.is_null() {
                     *cause = format_nul!("window {}:{} still active", (*s).name, (*(*sc).wl).idx,);
                     return null_mut();
                 }
