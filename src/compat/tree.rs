@@ -442,7 +442,7 @@ where
                             rb_set_color(oright, rb_color::RB_BLACK);
                         }
                         rb_set_color(tmp, rb_color::RB_RED);
-                        rb_rotate_left(head, oright);
+                        rb_rotate_left(head, tmp);
                         tmp = rb_left(parent);
                     }
                     rb_set_color(tmp, rb_color(parent));
@@ -782,5 +782,89 @@ where
         }
 
         elm
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct node {
+        key: u32,
+        entry: rb_entry<node>,
+    }
+    fn node_cmp(a: &node, b: &node) -> Ordering {
+        a.key.cmp(&b.key)
+    }
+    RB_GENERATE!(rb_head<node>, node, entry, (), node_cmp);
+
+    /// Check the red-black rules below `n`; returns its black height.
+    unsafe fn check(n: *mut node, parent: *mut node, lo: u32, hi: u32) -> u32 {
+        unsafe {
+            if n.is_null() {
+                return 1;
+            }
+            assert_eq!(rb_parent::<node, ()>(n), parent, "parent link of {}", (*n).key);
+            assert!((*n).key >= lo && (*n).key <= hi, "order at {}", (*n).key);
+            let (l, r) = (rb_left::<node, ()>(n), rb_right::<node, ()>(n));
+            if rb_color::<node, ()>(n) == rb_color::RB_RED {
+                for c in [l, r] {
+                    assert!(
+                        c.is_null() || rb_color::<node, ()>(c) == rb_color::RB_BLACK,
+                        "red-red at {}",
+                        (*n).key
+                    );
+                }
+            }
+            let bl = check(l, n, lo, (*n).key.saturating_sub(1));
+            let br = check(r, n, (*n).key + 1, hi);
+            assert_eq!(bl, br, "black height at {}", (*n).key);
+            bl + (rb_color::<node, ()>(n) == rb_color::RB_BLACK) as u32
+        }
+    }
+
+    unsafe fn check_tree(head: *mut rb_head<node>, want: &[u32]) {
+        unsafe {
+            let root = rb_root(head);
+            assert!(root.is_null() || rb_color::<node, ()>(root) == rb_color::RB_BLACK, "red root");
+            check(root, null_mut(), 0, u32::MAX);
+            let got: Vec<u32> = rb_foreach::<node, ()>(head).map(|n| (*n.as_ptr()).key).collect();
+            assert_eq!(got, want);
+        }
+    }
+
+    #[test]
+    fn insert_remove_keeps_red_black_rules() {
+        const N: u32 = 300;
+        // Fixed LCG shuffles, so insert and remove orders are mixed but repeatable.
+        let order = |seed: u32| -> Vec<u32> {
+            let mut v: Vec<u32> = (0..N).collect();
+            let mut x = seed;
+            for i in (1..v.len()).rev() {
+                x = x.wrapping_mul(1103515245).wrapping_add(12345);
+                v.swap(i, (x as usize >> 8) % (i + 1));
+            }
+            v
+        };
+        unsafe {
+            let mut head = rb_head::<node>::rb_init();
+            let nodes: Vec<*mut node> = (0..N)
+                .map(|key| Box::into_raw(Box::new(node { key, entry: rb_entry::default() })))
+                .collect();
+            let mut live: Vec<u32> = Vec::new();
+            for k in order(1) {
+                assert!(rb_insert::<node, ()>(&raw mut head, nodes[k as usize]).is_null());
+                live.insert(live.binary_search(&k).unwrap_err(), k);
+                check_tree(&raw mut head, &live);
+            }
+            for k in order(7) {
+                rb_remove::<node, ()>(&raw mut head, nodes[k as usize]);
+                live.remove(live.binary_search(&k).unwrap());
+                check_tree(&raw mut head, &live);
+            }
+            for n in nodes {
+                drop(Box::from_raw(n));
+            }
+        }
     }
 }
