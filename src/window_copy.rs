@@ -4277,7 +4277,7 @@ pub unsafe fn window_copy_move_after_search_mark(
             && *(*data).searchmark.add(start as usize) != 0
         {
             while let Ok(at) = window_copy_search_mark_at(data, *fx, *fy) {
-                if (*data).searchmark.add(at as usize) != (*data).searchmark.add(start as usize) {
+                if *(*data).searchmark.add(at as usize) != *(*data).searchmark.add(start as usize) {
                     break;
                 }
                 // Stop if not wrapping and at the end of the grid.
