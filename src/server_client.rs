@@ -2172,14 +2172,10 @@ pub unsafe fn server_client_check_window_resize(w: *mut window) {
             return;
         }
 
-        let mut wl = null_mut();
-        for wl_ in tailq_foreach::<_, discr_wentry>(&raw mut (*w).winlinks) {
-            wl = wl_.as_ptr();
-            if (*(*wl).session).attached != 0 && (*(*wl).session).curw == wl {
-                break;
-            }
-        }
-        if wl.is_null() {
+        if !tailq_foreach::<_, discr_wentry>(&raw mut (*w).winlinks)
+            .map(|wl| wl.as_ptr())
+            .any(|wl| (*(*wl).session).attached != 0 && (*(*wl).session).curw == wl)
+        {
             return;
         }
 
