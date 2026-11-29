@@ -247,6 +247,23 @@ pub unsafe fn control_discard_pane(c: *mut client, cp: *mut control_pane) {
     }
 }
 
+/// Reset a pane after its buffer has been replaced: drop any output still
+/// queued from the old buffer and start again from the pane's own offset.
+pub unsafe fn control_reset_pane(c: *mut client, wp: *mut window_pane) {
+    unsafe {
+        if (*c).control_state.is_null() {
+            return;
+        }
+        let cp = control_get_pane(c, wp);
+        if cp.is_null() {
+            return;
+        }
+        control_discard_pane(c, cp);
+        (*cp).offset = (*wp).offset;
+        (*cp).queued = (*wp).offset;
+    }
+}
+
 pub unsafe fn control_window_pane(c: *mut client, pane: u32) -> Option<NonNull<window_pane>> {
     unsafe {
         if (*c).session.is_null() {

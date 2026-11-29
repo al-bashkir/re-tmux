@@ -288,6 +288,19 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
                 screen_reinit(&raw mut (*(*sc).wp0).base);
                 input_free((*(*sc).wp0).ictx);
                 (*(*sc).wp0).ictx = null_mut();
+
+                // The old buffer is gone and the new one starts empty, so
+                // offsets into the old buffer no longer mean anything. Reset
+                // them, and drop output control clients still had queued.
+                (*(*sc).wp0).offset.used = 0;
+                (*(*sc).wp0).base_offset = 0;
+                (*(*sc).wp0).pipe_offset.used = 0;
+                for loop_ in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+                    if (*loop_).flags.intersects(client_flag::CONTROL) {
+                        control_reset_pane(loop_, (*sc).wp0);
+                    }
+                }
+
                 new_wp = (*sc).wp0;
                 (*new_wp).flags &=
                     !(window_pane_flags::PANE_STATUSREADY | window_pane_flags::PANE_STATUSDRAWN);
