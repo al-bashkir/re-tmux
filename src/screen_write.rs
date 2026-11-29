@@ -1756,7 +1756,7 @@ pub unsafe fn screen_write_clearstartofscreen(ctx: *mut screen_write_ctx, bg: u3
 
         #[cfg(feature = "sixel")]
         {
-            if crate::image_::image_check_line(s, 0, (*s).cy - 1) && (*ctx).wp.is_null() {
+            if crate::image_::image_check_line(s, 0, (*s).cy + 1) && !(*ctx).wp.is_null() {
                 (*(*ctx).wp).flags |= window_pane_flags::PANE_REDRAW;
             }
         }
