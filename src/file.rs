@@ -165,6 +165,7 @@ pub unsafe fn file_can_print(c: *mut client) -> bool {
     unsafe {
         !(c.is_null()
             || (*c).flags.intersects(client_flag::ATTACHED)
+            || (*c).flags.intersects(client_flag::DEAD)
             || (*c).flags.intersects(client_flag::CONTROL))
     }
 }
