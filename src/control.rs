@@ -372,6 +372,9 @@ pub(crate) use control_write;
 pub unsafe fn control_write_(c: *mut client, args: std::fmt::Arguments) {
     unsafe {
         let cs = (*c).control_state;
+        if cs.is_null() {
+            return;
+        }
 
         if tailq_empty(&raw mut (*cs).all_blocks) {
             control_vwrite(c, args);
@@ -875,6 +878,7 @@ pub unsafe fn control_stop(c: *mut client) {
         }
         control_reset_offsets(c);
 
+        (*c).control_state = null_mut();
         free_(cs);
     }
 }
