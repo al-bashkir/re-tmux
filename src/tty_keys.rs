@@ -1367,7 +1367,7 @@ unsafe fn tty_keys_extended_key(
 ) -> i32 {
     unsafe {
         let c = (*tty).client;
-        let end: usize = 0;
+        let mut end: usize = 2;
         let mut number: u32 = 0;
         let mut modifiers: u32 = 0;
         const SIZE_OF_TMP: usize = 64;
@@ -1394,13 +1394,14 @@ unsafe fn tty_keys_extended_key(
 
         // Look for a terminator. Stop at either '~' or anything that isn't a
         // number or ';'.
-        for end in 2..len.min(SIZE_OF_TMP) {
+        while end < len && end != SIZE_OF_TMP {
             if *buf.add(end) == b'~' {
                 break;
             }
             if !(*buf.add(end)).is_ascii_digit() && *buf.add(end) != b';' {
                 break;
             }
+            end += 1;
         }
         if end == len {
             return 1;
