@@ -368,21 +368,9 @@ unsafe fn window_customize_find_user_options(
 ) {
     unsafe {
         let mut o = options_first(oo);
-        let size = list.len();
         while !o.is_null() {
             let name = options_name(o);
-            if !name.starts_with('@') {
-                o = options_next(o);
-                continue;
-            }
-            let mut i = 0;
-            for j in 0..size {
-                i = j;
-                if list[i] == name {
-                    break;
-                }
-            }
-            if i != size {
+            if !name.starts_with('@') || list.contains(&name) {
                 o = options_next(o);
                 continue;
             }
