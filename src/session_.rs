@@ -740,12 +740,18 @@ pub unsafe fn session_renumber_windows(s: *mut session) {
         let mut old_lastw = MaybeUninit::<winlink_stack>::uninit();
         let mut marked_idx = -1;
 
+        // Start renumbering from the base-index if it's set.
+        let mut new_idx = options_get_number_((*s).options, "base-index") as i32;
+
+        // Leave the indexes alone if they do not all fit from there.
+        if winlink_count(&raw mut (*s).windows) > i32::MAX as u32 - new_idx as u32 + 1 {
+            return;
+        }
+
         // Save and replace old window list.
         memcpy__(old_wins.as_mut_ptr(), &raw mut (*s).windows);
         rb_init(&raw mut (*s).windows);
 
-        // Start renumbering from the base-index if it's set.
-        let mut new_idx = options_get_number_((*s).options, "base-index") as i32;
         let mut new_curw_idx = 0;
 
         // Go through the winlinks and assign new indexes.
@@ -762,7 +768,9 @@ pub unsafe fn session_renumber_windows(s: *mut session) {
                 new_curw_idx = (*wl_new).idx;
             }
 
-            new_idx += 1;
+            if !winlink_next(wl).is_null() {
+                new_idx += 1;
+            }
         }
 
         // Fix the stack of last windows now.
