@@ -1693,19 +1693,19 @@ pub unsafe fn winlink_clear_flags(wl: *mut winlink) {
 
 /// Shuffle window indexes up.
 pub unsafe fn winlink_shuffle_up(s: *mut session, mut wl: *mut winlink, before: bool) -> i32 {
-    if wl.is_null() {
-        return -1;
-    }
     unsafe {
+        if wl.is_null() || (*wl).idx == i32::MAX {
+            return -1;
+        }
         let idx = if before { (*wl).idx } else { (*wl).idx + 1 };
 
-        // Find the next free index.
+        // Find the next free index; last reaches INT_MAX if there is none.
         let mut last = idx;
-        for i in idx..i32::MAX {
-            last = i;
+        while last < i32::MAX {
             if winlink_find_by_index(&raw mut (*s).windows, last).is_null() {
                 break;
             }
+            last += 1;
         }
         if last == i32::MAX {
             return -1;
