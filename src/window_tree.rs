@@ -423,7 +423,12 @@ unsafe fn window_tree_build_session(
             n += 1;
         }
 
-        let winlink_list = std::slice::from_raw_parts_mut(l, n);
+        // l is NULL when n == 0
+        let winlink_list: &mut [*mut winlink] = if n == 0 {
+            &mut []
+        } else {
+            std::slice::from_raw_parts_mut(l, n)
+        };
         match window_tree_sort_type::try_from((*sort_crit).field as i32) {
             Ok(window_tree_sort_type::WINDOW_TREE_BY_INDEX) => {
                 winlink_list.sort_by(|a, b| {
@@ -506,7 +511,12 @@ unsafe fn window_tree_build(
             n += 1;
         }
 
-        let session_list = std::slice::from_raw_parts_mut(l, n as usize);
+        // l is NULL when n == 0
+        let session_list: &mut [*mut session] = if n == 0 {
+            &mut []
+        } else {
+            std::slice::from_raw_parts_mut(l, n as usize)
+        };
         match window_tree_sort_type::try_from((*sort_crit).field as i32) {
             Ok(window_tree_sort_type::WINDOW_TREE_BY_INDEX) => {
                 session_list.sort_by(|a, b| {

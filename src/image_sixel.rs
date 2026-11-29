@@ -287,6 +287,7 @@ pub unsafe fn sixel_parse(
             cp = cp.add(1);
 
             si = xcalloc1::<sixel_image>() as *mut sixel_image;
+            std::ptr::write(&raw mut (*si).colours, Vec::new()); // xcalloc leaves a null Vec
             (*si).xpixel = xpixel;
             (*si).ypixel = ypixel;
 
@@ -435,6 +436,7 @@ pub unsafe fn sixel_scale(
         let tsy = ((sy * ypixel) / 6) * 6;
 
         let new = xcalloc1::<sixel_image>() as *mut sixel_image;
+        std::ptr::write(&raw mut (*new).colours, Vec::new()); // xcalloc leaves a null Vec
         (*new).xpixel = xpixel;
         (*new).ypixel = ypixel;
 
