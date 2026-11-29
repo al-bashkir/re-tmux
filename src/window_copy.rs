@@ -6288,7 +6288,7 @@ pub unsafe fn window_copy_cursor_prompt(
             if line == end_line {
                 return;
             }
-            line += add as u32;
+            line = line.wrapping_add_signed(add);
 
             if (*grid_get_line(gd, line)).flags.intersects(line_flag) {
                 break;
