@@ -3556,8 +3556,7 @@ pub unsafe fn window_copy_search_lr(
         let endline = (*gd).hsize + (*gd).sy - 1;
         for ax in first..last {
             let mut bx = 0;
-            for bx_ in 0..(*sgd).sx {
-                bx = bx_;
+            while bx < (*sgd).sx {
                 let mut px = ax + bx;
                 let mut pywrap = py;
                 // Wrap line.
@@ -3577,6 +3576,7 @@ pub unsafe fn window_copy_search_lr(
                 if !matched {
                     break;
                 }
+                bx += 1;
             }
             if bx == (*sgd).sx {
                 *ppx = ax;
@@ -3603,8 +3603,7 @@ pub unsafe fn window_copy_search_rl(
         let mut ax = last;
         while ax > first {
             let mut bx = 0;
-            for bx_ in 0..(*sgd).sx {
-                bx = bx_;
+            while bx < (*sgd).sx {
                 let mut px = ax - 1 + bx;
                 let mut pywrap = py;
                 // Wrap line.
@@ -3624,6 +3623,7 @@ pub unsafe fn window_copy_search_rl(
                 if !matched {
                     break;
                 }
+                bx += 1;
             }
             if bx == (*sgd).sx {
                 *ppx = ax - 1;
