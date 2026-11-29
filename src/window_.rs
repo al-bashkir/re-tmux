@@ -127,7 +127,7 @@ pub unsafe fn winlink_count(wwl: *mut winlinks) -> u32 {
 pub unsafe fn winlink_add(wwl: *mut winlinks, mut idx: i32) -> *mut winlink {
     unsafe {
         if idx < 0 {
-            idx = winlink_next_index(wwl, -idx - 1);
+            idx = winlink_next_index(wwl, !idx); // -idx - 1 without overflow at i32::MIN
             if idx == -1 {
                 return null_mut();
             }
