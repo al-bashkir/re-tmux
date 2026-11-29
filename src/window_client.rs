@@ -289,6 +289,7 @@ pub unsafe fn window_client_init(
 
         let data: *mut window_client_modedata =
             xcalloc1::<window_client_modedata>() as *mut window_client_modedata;
+        std::ptr::write(&raw mut (*data).item_list, Vec::new()); // xcalloc leaves a null Vec
         (*wme.as_ptr()).data = data.cast();
         (*data).wp = wp;
 
