@@ -631,15 +631,15 @@ pub unsafe fn format_cb_window_stack_index(ft: *mut format_tree) -> format_table
         let s = (*(*ft).wl).session;
 
         let mut idx: u32 = 0;
-        let mut wl = null_mut();
-        for wl_ in tailq_foreach::<_, discr_sentry>(&raw mut (*s).lastw).map(NonNull::as_ptr) {
-            wl = wl_;
+        let mut found = false;
+        for wl in tailq_foreach::<_, discr_sentry>(&raw mut (*s).lastw).map(NonNull::as_ptr) {
             idx += 1;
             if wl == (*ft).wl {
+                found = true;
                 break;
             }
         }
-        if wl.is_null() {
+        if !found {
             return "0".into();
         }
         format!("{idx}").into()
