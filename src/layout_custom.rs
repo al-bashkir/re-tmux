@@ -29,7 +29,7 @@ pub unsafe fn layout_checksum(mut layout: *const u8) -> u16 {
         let mut csum = 0u16;
         while *layout != b'\0' {
             csum = (csum >> 1) + ((csum & 1) << 15);
-            csum += *layout as u16;
+            csum = csum.wrapping_add(*layout as u16); // u_short wrap is intended
             layout = layout.add(1);
         }
         csum
