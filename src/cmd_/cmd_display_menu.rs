@@ -137,16 +137,13 @@ unsafe fn cmd_display_menu_get_position(
             for line_ in 0..lines {
                 line = line_;
                 let ranges = &raw mut (*tc).status.entries[line as usize].ranges;
-                for sr_ in tailq_foreach(ranges) {
-                    sr = sr_.as_ptr();
-                    if (*sr).type_ != style_range_type::STYLE_RANGE_WINDOW {
-                        continue;
-                    }
-                    if (*sr).argument == (*wl).idx as u32 {
-                        break;
-                    }
-                    continue;
-                }
+                sr = tailq_foreach(ranges)
+                    .map(std::ptr::NonNull::as_ptr)
+                    .find(|&sr| {
+                        (*sr).type_ == style_range_type::STYLE_RANGE_WINDOW
+                            && (*sr).argument == (*wl).idx as u32
+                    })
+                    .unwrap_or(null_mut());
                 if !sr.is_null() {
                     break;
                 }
