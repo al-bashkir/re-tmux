@@ -1198,13 +1198,10 @@ pub unsafe fn window_pane_set_mode(
             return 1;
         }
 
-        let mut wme: *mut window_mode_entry = null_mut();
-        for wme_ in tailq_foreach(&raw mut (*wp).modes).map(NonNull::as_ptr) {
-            wme = wme_;
-            if (*wme).mode == mode {
-                break;
-            }
-        }
+        let mut wme: *mut window_mode_entry = tailq_foreach(&raw mut (*wp).modes)
+            .map(NonNull::as_ptr)
+            .find(|&wme| (*wme).mode == mode)
+            .unwrap_or(null_mut());
 
         if !wme.is_null() {
             tailq_remove::<_, ()>(&raw mut (*wp).modes, wme);
