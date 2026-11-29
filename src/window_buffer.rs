@@ -141,7 +141,8 @@ pub unsafe fn window_buffer_build(
             pb = paste_walk(pb);
         }
 
-        {
+        // item_list is NULL when there are no buffers
+        if (*data).item_size != 0 {
             let tmp = std::slice::from_raw_parts_mut((*data).item_list, (*data).item_size as usize);
 
             // TODO double check this ordering is correct
