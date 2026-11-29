@@ -496,10 +496,8 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
             } else {
                 now.c_cc[VERASE] = key as u8;
             }
-            #[cfg(feature = "iutf8")]
-            {
-                now.c_iflag |= IUTF8;
-            }
+            // Both supported targets (Linux, macOS) have IUTF8.
+            now.c_iflag |= crate::libc::IUTF8;
             if tcsetattr(STDIN_FILENO, TCSANOW, &now) != 0 {
                 _exit(1);
             }
