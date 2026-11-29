@@ -4411,7 +4411,7 @@ pub unsafe fn window_copy_search(
                 if keys == Ok(modekey::MODEKEY_EMACS) {
                     window_copy_move_after_search_mark(data, &raw mut fx, &raw mut fy, wrapflag);
                     (*data).cx = fx;
-                    (*data).cy = fy - screen_hsize((*data).backing) + (*data).oy;
+                    (*data).cy = fy + (*data).oy - screen_hsize((*data).backing);
                 }
             } else {
                 // When searching backward, position the cursor at the
@@ -4423,7 +4423,7 @@ pub unsafe fn window_copy_search(
                             == *(*data).searchmark.add(start as usize)
                     {
                         (*data).cx = fx;
-                        (*data).cy = fy - screen_hsize((*data).backing) + (*data).oy;
+                        (*data).cy = fy + (*data).oy - screen_hsize((*data).backing);
                         if at == 0 {
                             break;
                         }
