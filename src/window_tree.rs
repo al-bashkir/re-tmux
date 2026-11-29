@@ -434,8 +434,8 @@ unsafe fn window_tree_build_session(
                 winlink_list.sort_by(|a, b| {
                     let wa = (**a).window;
                     let wb = (**b).window;
-                    timer::new(&raw const (*wa).activity_time)
-                        .cmp(&timer::new(&raw const (*wb).activity_time))
+                    timer::new(&raw const (*wb).activity_time)
+                        .cmp(&timer::new(&raw const (*wa).activity_time))
                         .then_with(|| i32_to_ordering(libc::strcmp((*wa).name, (*wb).name)))
                         .maybe_reverse((*sort_crit).reversed)
                 });
@@ -516,8 +516,8 @@ unsafe fn window_tree_build(
             }
             Ok(window_tree_sort_type::WINDOW_TREE_BY_TIME) => {
                 session_list.sort_by(|a, b| {
-                    timer::new(&raw const (**a).activity_time)
-                        .cmp(&timer::new(&raw const (**b).activity_time))
+                    timer::new(&raw const (**b).activity_time)
+                        .cmp(&timer::new(&raw const (**a).activity_time))
                         .then_with(|| (**a).name.cmp(&(**b).name))
                         .maybe_reverse((*sort_crit).reversed)
                 });
