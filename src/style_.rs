@@ -335,7 +335,7 @@ pub unsafe fn style_tostring(sy: *const style) -> *const u8 {
                     &raw mut b as _,
                     size_of::<b_type>(),
                     c"user|%s".as_ptr(),
-                    (*sy).range_string,
+                    &raw const (*sy).range_string as *const u8,
                 );
                 tmp = &raw const b as _;
             }
