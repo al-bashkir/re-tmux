@@ -260,7 +260,8 @@ pub unsafe fn window_copy_clone_screen(
 
         let mut sy = screen_hsize(src) + screen_size_y(src);
         if trim != 0 {
-            while sy > screen_hsize(src) {
+            // Keep at least one line, as upstream master does.
+            while sy > screen_hsize(src) + 1 {
                 gl = grid_peek_line((*src).grid, sy - 1);
                 if (*gl).cellused != 0 {
                     break;
