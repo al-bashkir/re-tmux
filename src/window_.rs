@@ -1362,6 +1362,7 @@ pub unsafe fn window_pane_search(
         }
 
         let mut i = 0;
+        let mut found = false;
         for j in 0..screen_size_y(s) {
             i = j;
 
@@ -1374,7 +1375,7 @@ pub unsafe fn window_pane_search(
             }
 
             log_debug!("{}: {}", "window_pane_search", _s(line));
-            let found = if regex == 0 {
+            found = if regex == 0 {
                 fnmatch(new, line, flags) == 0
             } else {
                 regexec(&r, line, 0, null_mut(), 0) == 0
@@ -1392,7 +1393,7 @@ pub unsafe fn window_pane_search(
             regfree(&raw mut r);
         }
 
-        if i == screen_size_y(s) {
+        if !found {
             return 0;
         }
 
