@@ -54,13 +54,10 @@ pub unsafe fn cmd_find_inside_pane(c: *mut client) -> *mut window_pane {
             return null_mut();
         }
 
-        let mut wp: *mut window_pane = null_mut();
-        for wp_ in rb_foreach(&raw mut ALL_WINDOW_PANES) {
-            wp = wp_.as_ptr();
-            if (*wp).fd != -1 && strcmp((*wp).tty.as_ptr(), (*c).ttyname) == 0 {
-                break;
-            }
-        }
+        let mut wp: *mut window_pane = rb_foreach(&raw mut ALL_WINDOW_PANES)
+            .map(|wp| wp.as_ptr())
+            .find(|&wp| (*wp).fd != -1 && strcmp((*wp).tty.as_ptr(), (*c).ttyname) == 0)
+            .unwrap_or(null_mut());
 
         if wp.is_null() {
             let envent = environ_find((*c).environ, c!("TMUX_PANE"));
