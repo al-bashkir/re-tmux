@@ -641,14 +641,10 @@ pub unsafe fn session_group_synchronize_to(s: *mut session) {
             return;
         }
 
-        let mut target = null_mut();
-        for target_ in tailq_foreach(&raw mut (*sg).sessions).map(std::ptr::NonNull::as_ptr) {
-            target = target_;
-            if target != s {
-                break;
-            }
-        }
-        if !target.is_null() {
+        if let Some(target) = tailq_foreach(&raw mut (*sg).sessions)
+            .map(std::ptr::NonNull::as_ptr)
+            .find(|&target| target != s)
+        {
             session_group_synchronize1(target, s);
         }
     }
