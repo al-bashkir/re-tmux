@@ -1368,32 +1368,29 @@ pub unsafe fn cmd_find_client(
         // Trim a single trailing colon if any.
         let copy = target.strip_suffix(':').unwrap_or(target);
 
-        let mut c = null_mut();
         // Check name and path of each client.
-        for c_ in tailq_foreach(&raw mut CLIENTS) {
-            c = c_.as_ptr();
-            if (*c).session.is_null() {
-                continue;
-            }
-            if streq_((*c).name, copy) {
-                break;
-            }
+        let c: *mut client = tailq_foreach(&raw mut CLIENTS)
+            .map(|c| c.as_ptr())
+            .find(|&c| {
+                if (*c).session.is_null() {
+                    return false;
+                }
+                if streq_((*c).name, copy) {
+                    return true;
+                }
 
-            if *(*c).ttyname == b'\0' {
-                continue;
-            }
-            if streq_((*c).ttyname, copy) {
-                break;
-            }
-            if libc::strncmp((*c).ttyname, _PATH_DEV, SIZEOF_PATH_DEV - 1) != 0 {
-                continue;
-            }
-            if streq_((*c).ttyname.add(SIZEOF_PATH_DEV - 1), copy) {
-                break;
-            }
-
-            continue;
-        }
+                if *(*c).ttyname == b'\0' {
+                    return false;
+                }
+                if streq_((*c).ttyname, copy) {
+                    return true;
+                }
+                if libc::strncmp((*c).ttyname, _PATH_DEV, SIZEOF_PATH_DEV - 1) != 0 {
+                    return false;
+                }
+                streq_((*c).ttyname.add(SIZEOF_PATH_DEV - 1), copy)
+            })
+            .unwrap_or(null_mut());
 
         if c.is_null() && quiet == 0 {
             cmdq_error!(item, "can't find client: {}", copy);
