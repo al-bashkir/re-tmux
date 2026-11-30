@@ -175,24 +175,25 @@ pub unsafe fn tty_draw_line(
             aty
         );
 
+        // There is no point in drawing more than the end of the terminal.
+        if atx >= (*tty).sx {
+            return;
+        }
+        if atx.saturating_add(nx) >= (*tty).sx {
+            nx = (*tty).sx - atx;
+        }
+        if nx == 0 {
+            return;
+        }
+
         // Clamp the width to cellsize - note this is not cellused, because there may be empty
         // background cells after it (from BCE).
         let cellsize = (*grid_get_line(gd, (*gd).hsize + py)).cellsize;
-        let mut ex;
-        if screen_size_x(s) > cellsize {
-            ex = cellsize;
+        let mut ex = if screen_size_x(s) > cellsize {
+            cellsize
         } else {
-            ex = screen_size_x(s);
-            if px > ex {
-                return;
-            }
-            if px.saturating_add(nx) > ex {
-                nx = ex - px;
-            }
-        }
-        if ex < nx {
-            ex = nx;
-        }
+            screen_size_x(s)
+        };
 
         // Turn off cursor while redrawing and reset region and margins.
         let flags = (*tty).flags & tty_flags::TTY_NOCURSOR;
@@ -248,7 +249,7 @@ pub unsafe fn tty_draw_line(
                 atx += cx;
                 px += cx;
                 nx -= cx;
-                ex -= cx;
+                ex = ex.wrapping_sub(cx);
             }
 
             // Did the previous line wrap on to this one?
@@ -291,7 +292,7 @@ pub unsafe fn tty_draw_line(
                     }
 
                     // Work out the the empty width.
-                    empty = if i >= ex {
+                    empty = if px >= ex || i >= ex - px {
                         1
                     } else {
                         tty_draw_line_get_empty(gcp, last.bg, nx - i)
