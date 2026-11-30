@@ -46,7 +46,9 @@ unsafe fn cmd_list_windows_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         let mut template = args_get(args, b'F');
         let filter = args_get(args, b'f');
 
-        let sort_crit = sort_criteria_from_args(args);
+        let Some(sort_crit) = sort_criteria_from_args_checked(args, item) else {
+            return cmd_retval::CMD_RETURN_ERROR;
+        };
 
         let l = if args_has(args, 'a') {
             if template.is_null() {

@@ -152,7 +152,9 @@ unsafe fn cmd_list_keys_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
             only &= KEYC_MASK_KEY | KEYC_MASK_MODIFIERS;
         }
 
-        let sort_crit = sort_criteria_from_args(args);
+        let Some(sort_crit) = sort_criteria_from_args_checked(args, item) else {
+            return cmd_retval::CMD_RETURN_ERROR;
+        };
 
         let tablename = args_get(args, b'T');
         let mut table = null_mut();

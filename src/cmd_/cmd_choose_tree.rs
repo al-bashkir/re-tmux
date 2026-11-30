@@ -84,6 +84,10 @@ unsafe fn cmd_choose_tree_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
         let target = cmdq_get_target(item);
         let wp = (*target).wp;
 
+        if sort_criteria_from_args_checked(args, item).is_none() {
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+
         let mode = if std::ptr::eq(cmd_get_entry(self_), &CMD_CHOOSE_BUFFER_ENTRY) {
             if paste_is_empty() {
                 return cmd_retval::CMD_RETURN_NORMAL;

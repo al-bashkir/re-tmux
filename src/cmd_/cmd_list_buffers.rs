@@ -37,7 +37,9 @@ unsafe fn cmd_list_buffers_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         }
         let filter = args_get(args, b'f');
 
-        let sort_crit = sort_criteria_from_args(args);
+        let Some(sort_crit) = sort_criteria_from_args_checked(args, item) else {
+            return cmd_retval::CMD_RETURN_ERROR;
+        };
 
         for pb in sort_get_buffers(&sort_crit) {
             let ft = format_create(

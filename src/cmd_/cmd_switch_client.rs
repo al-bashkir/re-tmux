@@ -74,7 +74,9 @@ unsafe fn cmd_switch_client_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
             return cmd_retval::CMD_RETURN_NORMAL;
         }
 
-        let sort_crit = sort_criteria_from_args(args);
+        let Some(sort_crit) = sort_criteria_from_args_checked(args, item) else {
+            return cmd_retval::CMD_RETURN_ERROR;
+        };
 
         if args_has(args, 'n') {
             s = session_next_session((*tc).session, &sort_crit);

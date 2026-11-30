@@ -40,7 +40,9 @@ unsafe fn cmd_list_sessions_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
         }
         let filter = args_get(args, b'f');
 
-        let sort_crit = sort_criteria_from_args(args);
+        let Some(sort_crit) = sort_criteria_from_args_checked(args, item) else {
+            return cmd_retval::CMD_RETURN_ERROR;
+        };
 
         for (n, s) in sort_get_sessions(&sort_crit).into_iter().enumerate() {
             let ft = format_create(

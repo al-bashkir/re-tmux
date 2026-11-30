@@ -39,6 +39,10 @@ unsafe fn cmd_list_panes_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retv
         let s = (*target).s;
         let wl = (*target).wl;
 
+        if sort_criteria_from_args_checked(args, item).is_none() {
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+
         if args_has(args, 'a') {
             cmd_list_panes_server(self_, item);
         } else if args_has(args, 's') {

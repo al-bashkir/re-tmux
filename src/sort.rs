@@ -332,6 +332,22 @@ pub unsafe fn sort_criteria_from_args(args: *mut args) -> sort_criteria {
     }
 }
 
+/// The sort criteria of a command, or `None` after an error for an unknown -O.
+pub unsafe fn sort_criteria_from_args_checked(
+    args: *mut args,
+    item: *mut cmdq_item,
+) -> Option<sort_criteria> {
+    // SAFETY: args and item are valid.
+    unsafe {
+        let sort_crit = sort_criteria_from_args(args);
+        if sort_crit.order == SORT_END && args_has(args, 'O') {
+            cmdq_error!(item, "invalid sort order");
+            return None;
+        }
+        Some(sort_crit)
+    }
+}
+
 /// Would swapping two windows of the window tree look different? Swapping indexes does not change
 /// the position of a window if the tree is not sorted by index.
 pub unsafe fn sort_would_window_tree_swap(
