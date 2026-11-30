@@ -324,10 +324,11 @@ pub unsafe fn grid_set_tab(gc: *mut grid_cell, width: u32) {
 /// Free one line.
 unsafe fn grid_free_line(gd: *mut grid, py: c_uint) {
     unsafe {
-        free_((*(*gd).linedata.add(py as usize)).celldata);
-        (*(*gd).linedata.add(py as usize)).celldata = null_mut();
-        free_((*(*gd).linedata.add(py as usize)).extddata);
-        (*(*gd).linedata.add(py as usize)).extddata = null_mut();
+        let gl = (*gd).linedata.add(py as usize);
+        free_((*gl).celldata);
+        free_((*gl).extddata);
+        // The whole line is cleared, not only the pointers: a stale cellsize would be read as cells.
+        std::ptr::write_bytes(gl, 0, 1);
     }
 }
 
@@ -468,8 +469,9 @@ pub unsafe fn grid_remove_history(gd: *mut grid, ny: c_uint) {
         if ny > (*gd).hsize {
             return;
         }
+        let start = (*gd).hsize + (*gd).sy - ny;
         for yy in 0..ny {
-            grid_free_line(gd, (*gd).hsize + (*gd).sy - 1 - yy);
+            grid_free_line(gd, start + yy);
         }
         (*gd).hsize -= ny;
     }
