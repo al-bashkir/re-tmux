@@ -30,4 +30,14 @@ chk show-environment '[-t target-session] [variable]'
 chk show-prompt-history '[-T prompt-type]'
 chk clear-prompt-history '[-T prompt-type]'
 
+# Optional arguments have square brackets, and a shell command can have arguments.
+chk bind-key 'key [command [argument ...]]'
+chk display-menu 'name [key] [command] ...'
+chk send-keys '[-t target-pane] [key ...]'
+chk set-buffer '[-t target-client] [data]'
+chk show-hooks '[-t target-pane] [hook]'
+for c in display-popup new-session new-window respawn-pane respawn-window split-window; do
+	chk $c '[shell-command [argument ...]]'
+done
+
 exit 0
