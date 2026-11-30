@@ -1274,11 +1274,6 @@ pub unsafe fn tty_fake_bce(tty: *const tty, gc: *const grid_cell, bg: u32) -> bo
 ///
 /// Used when CSR not supported, or window is a pane that doesn't
 /// take up the full width of the terminal.
-/// The commands that move cells with the terminal (scroll, insert, delete) cannot be used when the
-/// window is bigger than the client or when a floating pane covers a part of the pane.
-const TTY_CTX_NO_SCROLL: tty_ctx_flags =
-    tty_ctx_flags::TTY_CTX_WINDOW_BIGGER.union(tty_ctx_flags::TTY_CTX_PANE_OBSCURED);
-
 pub unsafe fn tty_redraw_region(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
         let c = (*tty).client;
@@ -1975,7 +1970,7 @@ pub unsafe fn tty_cmd_insertcharacter(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
         let c = (*tty).client;
 
-        if (*ctx).flags.intersects(TTY_CTX_NO_SCROLL)
+        if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
             || !tty_full_width(tty, ctx)
             || tty_fake_bce(tty, &(*ctx).defaults, (*ctx).bg)
             || (!tty_term_has((*tty).term, tty_code_code::TTYC_ICH)
@@ -2009,7 +2004,7 @@ pub unsafe fn tty_cmd_deletecharacter(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
         let c = (*tty).client;
 
-        if (*ctx).flags.intersects(TTY_CTX_NO_SCROLL)
+        if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
             || !tty_full_width(tty, ctx)
             || tty_fake_bce(tty, &raw const (*ctx).defaults, (*ctx).bg)
             || (!tty_term_has((*tty).term, tty_code_code::TTYC_DCH)
@@ -2057,7 +2052,7 @@ pub unsafe fn tty_cmd_insertline(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
         let c = (*tty).client;
 
-        if (*ctx).flags.intersects(TTY_CTX_NO_SCROLL)
+        if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
             || !tty_full_width(tty, ctx)
             || tty_fake_bce(tty, &raw const (*ctx).defaults, (*ctx).bg)
             || !tty_term_has((*tty).term, tty_code_code::TTYC_CSR)
@@ -2097,7 +2092,7 @@ pub unsafe fn tty_cmd_deleteline(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
         let c = (*tty).client;
 
-        if (*ctx).flags.intersects(TTY_CTX_NO_SCROLL)
+        if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
             || !tty_full_width(tty, ctx)
             || tty_fake_bce(tty, &raw const (*ctx).defaults, (*ctx).bg)
             || !tty_term_has((*tty).term, tty_code_code::TTYC_CSR)
@@ -2188,7 +2183,7 @@ pub unsafe fn tty_cmd_reverseindex(tty: *mut tty, ctx: *const tty_ctx) {
             return;
         }
 
-        if (*ctx).flags.intersects(TTY_CTX_NO_SCROLL)
+        if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
             || (!tty_full_width(tty, ctx) && !tty_use_margin(tty))
             || tty_fake_bce(tty, &raw const (*ctx).defaults, 8)
             || !tty_term_has((*tty).term, tty_code_code::TTYC_CSR)
@@ -2277,7 +2272,7 @@ pub unsafe fn tty_cmd_scrollup(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
         let c = (*tty).client;
 
-        if (*ctx).flags.intersects(TTY_CTX_NO_SCROLL)
+        if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
             || (!tty_full_width(tty, ctx) && !tty_use_margin(tty))
             || tty_fake_bce(tty, &raw const (*ctx).defaults, 8)
             || !tty_term_has((*tty).term, tty_code_code::TTYC_CSR)
@@ -2324,7 +2319,7 @@ pub unsafe fn tty_cmd_scrolldown(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
         let c = (*tty).client;
 
-        if (*ctx).flags.intersects(TTY_CTX_NO_SCROLL)
+        if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
             || (!tty_full_width(tty, ctx) && !tty_use_margin(tty))
             || tty_fake_bce(tty, &raw const (*ctx).defaults, 8)
             || !tty_term_has((*tty).term, tty_code_code::TTYC_CSR)
@@ -2442,7 +2437,7 @@ pub unsafe fn tty_cmd_alignmenttest(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
         let c = (*tty).client;
 
-        if (*ctx).flags.intersects(TTY_CTX_NO_SCROLL) || (*c).overlay_check.is_some() {
+        if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER) || (*c).overlay_check.is_some() {
             (*ctx).redraw_cb.unwrap()(ctx);
             return;
         }

@@ -225,6 +225,73 @@ unsafe fn screen_write_pane_is_obscured(ctx: *mut screen_write_ctx) -> bool {
     }
 }
 
+/// The visible parts (not covered by a floating pane in front) of the `nx` cells of line `yy` of
+/// the context pane from column `cx`: (first column in the pane, width) pairs, never empty. C
+/// computes this with window positions in the callers; the sums are done here in 64 bits so a pane
+/// partly outside the window cannot overflow.
+unsafe fn screen_write_visible_ranges(
+    ctx: *mut screen_write_ctx,
+    cx: u32,
+    yy: u32,
+    nx: u32,
+) -> Vec<(u32, u32)> {
+    unsafe {
+        let wp = (*ctx).wp;
+        if wp.is_null() {
+            return vec![(cx, nx)];
+        }
+
+        // Cells left of the window or above it cannot be seen.
+        let (xoff, wx, wy) = (
+            (*wp).xoff as i64,
+            (*wp).xoff as i64 + cx as i64,
+            (*wp).yoff as i64 + yy as i64,
+        );
+        let start = wx.max(0);
+        let (Ok(px), Ok(py), Ok(width)) = (
+            u32::try_from(start),
+            u32::try_from(wy),
+            u32::try_from(wx + nx as i64 - start),
+        ) else {
+            return Vec::new();
+        };
+
+        screen_redraw_get_visible_ranges(wp, px, py, width, None)
+            .ranges
+            .iter()
+            .filter(|ri| ri.nx != 0)
+            .map(|ri| ((ri.px as i64 - xoff) as u32, ri.nx))
+            .collect()
+    }
+}
+
+/// Redraw all visible cells on a line.
+unsafe fn screen_write_redraw_line(ctx: *mut screen_write_ctx, ttyctx: *mut tty_ctx, yy: u32) {
+    unsafe {
+        let s = (*ctx).s;
+        let mut gc: grid_cell = zeroed();
+
+        for (cx, nx) in screen_write_visible_ranges(ctx, 0, yy, screen_size_x(s)) {
+            for cx in cx..(cx + nx) {
+                grid_view_get_cell((*s).grid, cx, yy, &raw mut gc);
+                (*ttyctx).ocx = cx;
+                (*ttyctx).ocy = yy;
+                (*ttyctx).cell = &raw const gc;
+                tty_write(tty_cmd_cell, ttyctx);
+            }
+        }
+    }
+}
+
+/// Redraw all visible cells in a pane.
+unsafe fn screen_write_redraw_pane(ctx: *mut screen_write_ctx, ttyctx: *mut tty_ctx) {
+    unsafe {
+        for yy in 0..screen_size_y((*ctx).s) {
+            screen_write_redraw_line(ctx, ttyctx, yy);
+        }
+    }
+}
+
 /// Set up context for TTY command.
 unsafe fn screen_write_initctx(
     ctx: *mut screen_write_ctx,
@@ -1272,10 +1339,16 @@ pub unsafe fn screen_write_alignmenttest(ctx: *mut screen_write_ctx) {
         (*s).rupper = 0;
         (*s).rlower = screen_size_y(s) - 1;
 
+        screen_write_collect_clear(ctx, 0, screen_size_y(s) - 1);
+
         screen_write_initctx(ctx, &raw mut ttyctx, 1, 1);
 
-        screen_write_collect_clear(ctx, 0, screen_size_y(s) - 1);
-        tty_write(tty_cmd_alignmenttest, &raw mut ttyctx);
+        if !ttyctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
+            tty_write(tty_cmd_alignmenttest, &raw mut ttyctx);
+            return;
+        }
+
+        screen_write_redraw_pane(ctx, &raw mut ttyctx);
     }
 }
 
@@ -1314,7 +1387,13 @@ pub unsafe fn screen_write_insertcharacter(ctx: *mut screen_write_ctx, mut nx: u
 
         screen_write_collect_flush(ctx, 0, "screen_write_insertcharacter");
         ttyctx.data = tty_ctx_data::N(nx);
-        tty_write(tty_cmd_insertcharacter, &raw mut ttyctx);
+
+        if !ttyctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
+            tty_write(tty_cmd_insertcharacter, &raw mut ttyctx);
+            return;
+        }
+
+        screen_write_redraw_line(ctx, &raw mut ttyctx, (*s).cy);
     }
 }
 
@@ -1353,7 +1432,13 @@ pub unsafe fn screen_write_deletecharacter(ctx: *mut screen_write_ctx, mut nx: u
 
         screen_write_collect_flush(ctx, 0, "screen_write_deletecharacter");
         ttyctx.data = tty_ctx_data::N(nx);
-        tty_write(tty_cmd_deletecharacter, &raw mut ttyctx);
+
+        if !ttyctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
+            tty_write(tty_cmd_deletecharacter, &raw mut ttyctx);
+            return;
+        }
+
+        screen_write_redraw_line(ctx, &raw mut ttyctx, (*s).cy);
     }
 }
 
@@ -1385,14 +1470,20 @@ pub unsafe fn screen_write_clearcharacter(ctx: *mut screen_write_ctx, mut nx: u3
             }
         }
 
-        screen_write_initctx(ctx, &raw mut ttyctx, 0, 0);
+        screen_write_initctx(ctx, &raw mut ttyctx, 0, 1);
         ttyctx.bg = bg;
 
         grid_view_clear((*s).grid, (*s).cx, (*s).cy, nx, 1, bg);
 
         screen_write_collect_flush(ctx, 0, "screen_write_clearcharacter");
         ttyctx.data = tty_ctx_data::N(nx);
-        tty_write(tty_cmd_clearcharacter, &raw mut ttyctx);
+
+        if !ttyctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
+            tty_write(tty_cmd_clearcharacter, &raw mut ttyctx);
+            return;
+        }
+
+        screen_write_redraw_line(ctx, &raw mut ttyctx, (*s).cy);
     }
 }
 
@@ -1430,7 +1521,13 @@ pub unsafe fn screen_write_insertline(ctx: *mut screen_write_ctx, mut ny: u32, b
 
             screen_write_collect_flush(ctx, 0, "screen_write_insertline");
             ttyctx.data = tty_ctx_data::N(ny);
-            tty_write(tty_cmd_insertline, &raw mut ttyctx);
+
+            if !ttyctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
+                tty_write(tty_cmd_insertline, &raw mut ttyctx);
+                return;
+            }
+
+            screen_write_redraw_pane(ctx, &raw mut ttyctx);
             return;
         }
 
@@ -1453,7 +1550,13 @@ pub unsafe fn screen_write_insertline(ctx: *mut screen_write_ctx, mut ny: u32, b
         screen_write_collect_flush(ctx, 0, "screen_write_insertline");
 
         ttyctx.data = tty_ctx_data::N(ny);
-        tty_write(tty_cmd_insertline, &raw mut ttyctx);
+
+        if !ttyctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
+            tty_write(tty_cmd_insertline, &raw mut ttyctx);
+            return;
+        }
+
+        screen_write_redraw_pane(ctx, &raw mut ttyctx);
     }
 }
 
@@ -1491,7 +1594,13 @@ pub unsafe fn screen_write_deleteline(ctx: *mut screen_write_ctx, mut ny: u32, b
 
             screen_write_collect_flush(ctx, 0, "screen_write_deleteline");
             ttyctx.data = tty_ctx_data::N(ny);
-            tty_write(tty_cmd_deleteline, &raw mut ttyctx);
+
+            if !ttyctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
+                tty_write(tty_cmd_deleteline, &raw mut ttyctx);
+                return;
+            }
+
+            screen_write_redraw_pane(ctx, &raw mut ttyctx);
             return;
         }
 
@@ -1513,7 +1622,13 @@ pub unsafe fn screen_write_deleteline(ctx: *mut screen_write_ctx, mut ny: u32, b
 
         screen_write_collect_flush(ctx, 0, "screen_write_deleteline");
         ttyctx.data = tty_ctx_data::N(ny);
-        tty_write(tty_cmd_deleteline, &raw mut ttyctx);
+
+        if !ttyctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
+            tty_write(tty_cmd_deleteline, &raw mut ttyctx);
+            return;
+        }
+
+        screen_write_redraw_pane(ctx, &raw mut ttyctx);
     }
 }
 
@@ -1665,10 +1780,15 @@ pub unsafe fn screen_write_reverseindex(ctx: *mut screen_write_ctx, bg: u32) {
             grid_view_scroll_region_down((*s).grid, (*s).rupper, (*s).rlower, bg);
             screen_write_collect_flush(ctx, 0, "screen_write_reverseindex");
 
-            screen_write_initctx(ctx, &raw mut ttyctx, 1, 0);
+            screen_write_initctx(ctx, &raw mut ttyctx, 1, 1);
             ttyctx.bg = bg;
 
-            tty_write(tty_cmd_reverseindex, &raw mut ttyctx);
+            if !ttyctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
+                tty_write(tty_cmd_reverseindex, &raw mut ttyctx);
+                return;
+            }
+
+            screen_write_redraw_pane(ctx, &raw mut ttyctx);
         } else if (*s).cy > 0 {
             screen_write_set_cursor(ctx, -1, (*s).cy as i32 - 1);
         }
@@ -1813,7 +1933,13 @@ pub unsafe fn screen_write_scrolldown(ctx: *mut screen_write_ctx, mut lines: u32
 
         screen_write_collect_flush(ctx, 0, "screen_write_scrolldown");
         ttyctx.data = tty_ctx_data::N(lines);
-        tty_write(tty_cmd_scrolldown, &raw mut ttyctx);
+
+        if !ttyctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
+            tty_write(tty_cmd_scrolldown, &raw mut ttyctx);
+            return;
+        }
+
+        screen_write_redraw_pane(ctx, &raw mut ttyctx);
     }
 }
 
@@ -2072,6 +2198,24 @@ pub unsafe fn screen_write_collect_scroll(ctx: *mut screen_write_ctx, bg: u32) {
     }
 }
 
+/// Throw away the collected cells and the collected scrolling: they are not written, or the pane
+/// was redrawn instead.
+unsafe fn screen_write_collect_discard(ctx: *mut screen_write_ctx) {
+    unsafe {
+        let s = (*ctx).s;
+
+        for y in 0..screen_size_y(s) {
+            let cl = (*s).write_list.add(y as usize);
+            for ci in tailq_foreach(&raw mut (*cl).items).map(NonNull::as_ptr) {
+                tailq_remove(&raw mut (*cl).items, ci);
+                screen_write_free_citem(ci);
+            }
+        }
+        (*ctx).scrolled = 0;
+        (*ctx).bg = 8;
+    }
+}
+
 /// Flush collected lines.
 pub unsafe fn screen_write_collect_flush(ctx: *mut screen_write_ctx, scroll_only: u32, from: &str) {
     unsafe {
@@ -2080,23 +2224,23 @@ pub unsafe fn screen_write_collect_flush(ctx: *mut screen_write_ctx, scroll_only
         let mut ttyctx: tty_ctx = zeroed();
 
         if (*s).mode.intersects(mode_flag::MODE_SYNC) {
-            for y in 0..screen_size_y(s) {
-                let cl = (*(*ctx).s).write_list.add(y as usize);
-                for ci in tailq_foreach(&raw mut (*cl).items).map(NonNull::as_ptr) {
-                    tailq_remove(&raw mut (*cl).items, ci);
-                    screen_write_free_citem(ci);
-                }
-            }
+            screen_write_collect_discard(ctx);
             return;
         }
 
         if (*ctx).scrolled != 0 {
+            screen_write_initctx(ctx, &raw mut ttyctx, 1, 1);
+            if ttyctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) && !(*ctx).wp.is_null() {
+                screen_write_redraw_pane(ctx, &raw mut ttyctx);
+                screen_write_collect_discard(ctx);
+                return;
+            }
+
             // log_debug("%s: scrolled %u (region %u-%u)", __func__, (*ctx).scrolled, (*s).rupper, (*s).rlower);
             if (*ctx).scrolled > (*s).rlower - (*s).rupper + 1 {
                 (*ctx).scrolled = (*s).rlower - (*s).rupper + 1;
             }
 
-            screen_write_initctx(ctx, &raw mut ttyctx, 1, 1);
             ttyctx.data = tty_ctx_data::N((*ctx).scrolled);
             ttyctx.bg = (*ctx).bg;
             tty_write(tty_cmd_scrollup, &raw mut ttyctx);
