@@ -5623,7 +5623,8 @@ pub unsafe fn window_copy_pipe(wme: *mut window_mode_entry, s: *mut session, cmd
     unsafe {
         let mut len: usize = 0;
 
-        window_copy_pipe_run(wme, s, cmd, &raw mut len);
+        let buf = window_copy_pipe_run(wme, s, cmd, &raw mut len);
+        free_(buf);
     }
 }
 
