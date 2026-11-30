@@ -354,8 +354,18 @@ pub unsafe fn mode_tree_set_current(mtd: *mut mode_tree_data, tag: u64) -> bool 
             }
             return true;
         }
-        (*mtd).current = 0;
-        (*mtd).offset = 0;
+        let line_size = (*mtd).line_list.len() as u32;
+        if (*mtd).current >= line_size {
+            if line_size == 0 {
+                return false;
+            }
+            (*mtd).current = line_size - 1;
+            (*mtd).offset = if (*mtd).height != 0 && (*mtd).current > (*mtd).height - 1 {
+                (*mtd).current - (*mtd).height + 1
+            } else {
+                0
+            };
+        }
         false
     }
 }
