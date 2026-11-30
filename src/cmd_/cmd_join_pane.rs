@@ -87,7 +87,7 @@ unsafe fn cmd_join_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
 
         let lc: *mut layout_cell = layout_get_tiled_cell(item, args, dst_w, dst_wp, flags, &raw mut cause);
         if lc.is_null() {
-            cmdq_error!(item, "{}", _s(cause));
+            cmdq_error!(item, "size or position {}", _s(cause));
             free_(cause);
             return cmd_retval::CMD_RETURN_ERROR;
         }

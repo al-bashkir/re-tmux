@@ -122,8 +122,8 @@ unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         let mut cause = null_mut();
         let count = args_count(args);
 
-        // Floating panes are not enabled yet: C 3.7 has `!args_has(args, 'L')` here for new-pane.
-        let is_floating = false;
+        let is_floating =
+            std::ptr::eq(cmd_get_entry(self_), &CMD_NEW_PANE_ENTRY) && !args_has(args, 'L');
         let mut input = args_has(args, 'I') && count == 0;
 
         let mut flags = if is_floating {
@@ -142,7 +142,7 @@ unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         }
 
         let lc = if is_floating {
-            layout_get_floating_cell(item, args, w, null_mut(), &raw mut cause)
+            layout_get_floating_cell(item, args, w, &raw mut cause)
         } else {
             layout_get_tiled_cell(item, args, w, wp, flags, &raw mut cause)
         };

@@ -363,7 +363,7 @@ unsafe fn key_bindings_init_done(_item: *mut cmdq_item, _data: *mut c_void) -> c
 
 pub unsafe fn key_bindings_init() {
     #[rustfmt::skip]
-    static DEFAULTS: [&str; 274] = [
+    static DEFAULTS: [&str; 275] = [
         // Prefix keys.
         "bind -N 'Send the prefix key' C-b { send-prefix }",
         "bind -N 'Rotate through the panes' C-o { rotate-window }",
@@ -376,6 +376,7 @@ pub unsafe fn key_bindings_init() {
         "bind -N 'Split window horizontally' % { split-window -h }",
         "bind -N 'Kill current window' & { confirm-before -p\"kill-window #W? (y/n)\" kill-window }",
         "bind -N 'Prompt for window index to select' \"'\" { command-prompt -T window-target -pindex { select-window -t ':%%' } }",
+        "bind -N 'New floating pane' * { new-pane }",
         "bind -N 'Switch to previous client' ( { switch-client -p }",
         "bind -N 'Switch to next client' ) { switch-client -n }",
         "bind -N 'Rename current window' , { command-prompt -I'#W' { rename-window -- '%%' } }",

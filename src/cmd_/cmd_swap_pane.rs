@@ -75,7 +75,7 @@ unsafe fn cmd_swap_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
                 break 'out;
             }
 
-            if window_pane_is_floating(src_wp) && window_pane_is_floating(dst_wp) {
+            if window_pane_is_floating(src_wp) || window_pane_is_floating(dst_wp) {
                 // C returns here and leaves the zoom state pushed; go through the pop below.
                 cmdq_error!(item, "cannot swap floating panes");
                 retval = cmd_retval::CMD_RETURN_ERROR;
@@ -117,11 +117,6 @@ unsafe fn cmd_swap_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
             (*dst_wp).layout_cell = src_lc;
             (*dst_lc).wp = src_wp;
             (*src_wp).layout_cell = dst_lc;
-            // The floating state stays with the pane, not with the cell.
-            if window_pane_is_floating(src_wp) != window_pane_is_floating(dst_wp) {
-                (*(*src_wp).layout_cell).flags ^= LAYOUT_CELL_FLOATING;
-                (*(*dst_wp).layout_cell).flags ^= LAYOUT_CELL_FLOATING;
-            }
 
             (*src_wp).window = dst_w;
             options_set_parent(&mut *(*src_wp).options, (*dst_w).options);

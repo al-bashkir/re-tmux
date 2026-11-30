@@ -1578,8 +1578,8 @@ enum layout_type {
     LAYOUT_WINDOWPANE,
 }
 
-/// The layout cell is of a floating pane (it is not in the tree of the window).
-const LAYOUT_CELL_FLOATING: i32 = 0x2;
+/// The layout cell is of a floating pane (it is a child of the root cell, outside the tiling).
+const LAYOUT_CELL_FLOATING: i32 = 0x1;
 
 /// Layout cells queue.
 type layout_cells = tailq_head<layout_cell>;

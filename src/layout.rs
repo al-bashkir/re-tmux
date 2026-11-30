@@ -221,6 +221,9 @@ unsafe fn layout_fix_offsets1(lc: *mut layout_cell) {
             let mut xoff = (*lc).xoff;
             for lcchild in tailq_foreach(&raw mut (*lc).cells) {
                 let lcchild = lcchild.as_ptr();
+                if (*lcchild).flags & LAYOUT_CELL_FLOATING != 0 {
+                    continue;
+                }
                 (*lcchild).xoff = xoff;
                 (*lcchild).yoff = (*lc).yoff;
                 if (*lcchild).type_ != layout_type::LAYOUT_WINDOWPANE {
@@ -232,6 +235,9 @@ unsafe fn layout_fix_offsets1(lc: *mut layout_cell) {
             let mut yoff = (*lc).yoff;
             for lcchild in tailq_foreach(&raw mut (*lc).cells) {
                 let lcchild = lcchild.as_ptr();
+                if (*lcchild).flags & LAYOUT_CELL_FLOATING != 0 {
+                    continue;
+                }
                 (*lcchild).xoff = (*lc).xoff;
                 (*lcchild).yoff = yoff;
                 if (*lcchild).type_ != layout_type::LAYOUT_WINDOWPANE {
@@ -247,6 +253,12 @@ unsafe fn layout_fix_offsets1(lc: *mut layout_cell) {
 pub unsafe fn layout_fix_offsets(w: *mut window) {
     unsafe {
         let lc = (*w).layout_root;
+
+        // Root consists of a single floating cell.
+        if (*lc).flags & LAYOUT_CELL_FLOATING != 0 {
+            return;
+        }
+
         (*lc).xoff = 0;
         (*lc).yoff = 0;
         layout_fix_offsets1(lc);
@@ -456,17 +468,29 @@ pub unsafe fn layout_resize_adjust(
         // Child cell runs in a different direction
         if (*lc).type_ != type_ {
             for lcchild in tailq_foreach(&raw mut (*lc).cells) {
+                if (*lcchild.as_ptr()).flags & LAYOUT_CELL_FLOATING != 0 {
+                    continue;
+                }
                 layout_resize_adjust(w, lcchild.as_ptr(), type_, change);
             }
             return;
         }
 
         // Child cell runs in the same direction. Adjust each child equally
-        // until no further change is possible
+        // until no further change is possible. (A cell with only floating children, left when the
+        // last tiled pane is closed, has nothing to adjust: C loops here for ever.)
+        if tailq_foreach(&raw mut (*lc).cells)
+            .all(|lcchild| (*lcchild.as_ptr()).flags & LAYOUT_CELL_FLOATING != 0)
+        {
+            return;
+        }
         while change != 0 {
             for lcchild in tailq_foreach(&raw mut (*lc).cells) {
                 if change == 0 {
                     break;
+                }
+                if (*lcchild.as_ptr()).flags & LAYOUT_CELL_FLOATING != 0 {
+                    continue;
                 }
                 if change > 0 {
                     layout_resize_adjust(w, lcchild.as_ptr(), type_, 1);
@@ -491,26 +515,26 @@ pub unsafe fn layout_destroy_cell(
     unsafe {
         let lcparent = (*lc).parent;
 
-        // If no parent, this is either a floating pane or the last pane so
-        // window close is imminent and there is no need to resize anything.
+        // If no parent, this is the last pane in a window.
         if lcparent.is_null() {
-            if !(*lc).wp.is_null()
-                && !window_pane_is_floating((*lc).wp)
-            {
+            if !(*lc).wp.is_null() {
                 *lcroot = std::ptr::null_mut();
             }
             layout_free_cell(lc);
             return;
         }
 
-        // Merge the space into the previous or next cell
-        let lcother: *mut layout_cell = if lc == tailq_first(&raw mut (*lcparent).cells) {
-            tailq_next(lc)
-        } else {
-            tailq_prev(lc)
-        };
+        let mut lcother: *mut layout_cell = null_mut();
+        if (*lc).flags & LAYOUT_CELL_FLOATING == 0 {
+            // Merge the space into the previous or next cell
+            lcother = if lc == tailq_first(&raw mut (*lcparent).cells) {
+                tailq_next(lc)
+            } else {
+                tailq_prev(lc)
+            };
+        }
 
-        if !lcother.is_null() {
+        if !lcother.is_null() && (*lcother).flags & LAYOUT_CELL_FLOATING == 0 {
             if (*lcparent).type_ == layout_type::LAYOUT_LEFTRIGHT {
                 layout_resize_adjust(w, lcother, (*lcparent).type_, (*lc).sx as i32 + 1);
             } else {
@@ -530,8 +554,10 @@ pub unsafe fn layout_destroy_cell(
 
             (*lc).parent = (*lcparent).parent;
             if (*lc).parent.is_null() {
-                (*lc).xoff = 0;
-                (*lc).yoff = 0;
+                if (*lc).flags & LAYOUT_CELL_FLOATING == 0 {
+                    (*lc).xoff = 0;
+                    (*lc).yoff = 0;
+                }
                 *lcroot = lc;
             } else {
                 tailq_replace(&mut (*(*lc).parent).cells, lcparent, lc);
@@ -574,6 +600,9 @@ pub unsafe fn layout_resize(w: *mut window, sx: c_uint, sy: c_uint) {
         // Instead, spread the difference between the minimum and the new size
         // out proportionately - this should leave the layout fitting the new
         // window size.
+        if (*lc).type_ == layout_type::LAYOUT_WINDOWPANE && (*lc).flags & LAYOUT_CELL_FLOATING != 0 {
+            return;
+        }
         let mut xchange = sx as c_int - (*lc).sx as c_int;
         let xlimit = layout_resize_check(w, lc, layout_type::LAYOUT_LEFTRIGHT) as i32;
         if xchange < 0 && xchange < -xlimit {
@@ -949,6 +978,9 @@ pub unsafe fn layout_resize_child_cells(w: *mut window, lc: *mut layout_cell) {
         let mut count: u32 = 0;
         let mut previous: u32 = 0;
         for lcchild in tailq_foreach(&raw mut (*lc).cells).map(NonNull::as_ptr) {
+            if (*lcchild).flags & LAYOUT_CELL_FLOATING != 0 {
+                continue;
+            }
             count += 1;
             if (*lc).type_ == layout_type::LAYOUT_LEFTRIGHT {
                 previous += (*lcchild).sx;
@@ -956,7 +988,7 @@ pub unsafe fn layout_resize_child_cells(w: *mut window, lc: *mut layout_cell) {
                 previous += (*lcchild).sy;
             }
         }
-        previous += count - 1;
+        previous = previous.wrapping_add(count.wrapping_sub(1));
 
         // And how much is available?
         let mut available: u32 = 0;
@@ -967,10 +999,11 @@ pub unsafe fn layout_resize_child_cells(w: *mut window, lc: *mut layout_cell) {
         }
 
         // Resize children into the new size.
-        for (idx, lcchild) in tailq_foreach(&raw mut (*lc).cells)
-            .map(NonNull::as_ptr)
-            .enumerate()
-        {
+        let mut idx: u32 = 0;
+        for lcchild in tailq_foreach(&raw mut (*lc).cells).map(NonNull::as_ptr) {
+            if (*lcchild).flags & LAYOUT_CELL_FLOATING != 0 {
+                continue;
+            }
             if (*lc).type_ == layout_type::LAYOUT_TOPBOTTOM {
                 (*lcchild).sx = (*lc).sx;
                 (*lcchild).xoff = (*lc).xoff;
@@ -981,13 +1014,14 @@ pub unsafe fn layout_resize_child_cells(w: *mut window, lc: *mut layout_cell) {
                     lcchild,
                     (*lc).type_,
                     (*lc).sx,
-                    count - idx as u32,
+                    count - idx,
                     available,
                 );
                 available = available.wrapping_sub((*lcchild).sx + 1); // unused after the last child
             }
             if (*lc).type_ == layout_type::LAYOUT_LEFTRIGHT {
                 (*lcchild).sy = (*lc).sy;
+                (*lcchild).yoff = (*lc).yoff;
             } else {
                 (*lcchild).sy = layout_new_pane_size(
                     w,
@@ -995,12 +1029,13 @@ pub unsafe fn layout_resize_child_cells(w: *mut window, lc: *mut layout_cell) {
                     lcchild,
                     (*lc).type_,
                     (*lc).sy,
-                    count - idx as u32,
+                    count - idx,
                     available,
                 );
                 available = available.wrapping_sub((*lcchild).sy + 1);
             }
             layout_resize_child_cells(w, lcchild);
+            idx += 1;
         }
     }
 }
@@ -1207,6 +1242,7 @@ pub unsafe fn layout_close_pane(wp: *mut window_pane) {
 
         // Remove the cell
         layout_destroy_cell(w, (*wp).layout_cell, &raw mut (*w).layout_root);
+        (*wp).layout_cell = null_mut();
 
         // Fix pane offsets and sizes
         if !(*w).layout_root.is_null() {
@@ -1366,124 +1402,146 @@ pub unsafe fn layout_get_tiled_cell(
     }
 }
 
-/// Get a new floating cell: `lc` if the caller has one, else a new cell, with the size and the
-/// position from the arguments of new-pane. Floating cells are not in the tree of the window (no
-/// parent). Return null with `cause` set (the caller frees it) if an argument is not valid.
+/// Create a cell for a new floating pane, the last child of the root cell (a new root if the
+/// root is a single pane). This must be followed by `layout_assign_pane` before much else
+/// happens!
+pub unsafe fn layout_floating_pane(
+    w: *mut window,
+    sx: u32,
+    sy: u32,
+    ox: i32,
+    oy: i32,
+) -> *mut layout_cell {
+    unsafe {
+        let lc = (*w).layout_root;
+        let lcparent;
+
+        if (*lc).type_ == layout_type::LAYOUT_WINDOWPANE {
+            // Adding a pane to a root that doesn't have a container. Must create and insert a new
+            // root.
+            lcparent = layout_create_cell(null_mut());
+            layout_make_node(lcparent, layout_type::LAYOUT_TOPBOTTOM);
+            layout_set_size(lcparent, (*w).sx, (*w).sy, 0, 0);
+            (*w).layout_root = lcparent;
+
+            // Insert the old cell.
+            (*lc).parent = lcparent;
+            tailq_insert_head(&raw mut (*lcparent).cells, lc);
+        } else {
+            lcparent = (*w).layout_root;
+        }
+
+        let lcnew = layout_create_cell(lcparent);
+        tailq_insert_tail(&raw mut (*lcparent).cells, lcnew);
+        (*lcnew).flags |= LAYOUT_CELL_FLOATING;
+        layout_set_size(lcnew, sx, sy, ox, oy);
+
+        lcnew
+    }
+}
+
+/// Get a new floating cell, with the size and the position from the arguments of new-pane. Return
+/// null with `cause` set (the caller frees it) if an argument is not valid.
 pub unsafe fn layout_get_floating_cell(
     item: *mut cmdq_item,
     args: *mut args,
     w: *mut window,
-    mut lc: *mut layout_cell,
     cause: *mut *mut u8,
 ) -> *mut layout_cell {
     unsafe {
-        let mut new = false;
+        // A pane of no cells would stop the server when it gets output (C allows 0 here), so the
+        // size is at least PANE_MINIMUM, as for a tiled pane or a mouse resize.
+        let mut sx = ((*w).sx / 2).max(PANE_MINIMUM) as i32;
+        let mut sy = ((*w).sy / 4).max(PANE_MINIMUM) as i32;
+        let mut ox = i32::MAX;
+        let mut oy = i32::MAX;
         let mut error: *mut u8 = null_mut();
 
-        if lc.is_null() {
-            lc = layout_create_cell(null_mut());
-            new = true;
+        // The results are inside the window size (or the size of the pane), so they fit an int.
+        if args_has(args, 'x') {
+            sx = args_percentage_and_expand(
+                args,
+                b'x',
+                PANE_MINIMUM as i64,
+                (*w).sx as i64 - 1,
+                (*w).sx as i64,
+                item,
+                &raw mut error,
+            ) as i32;
+            if !error.is_null() {
+                *cause = format_nul!("position {}", _s(error));
+                free_(error);
+                return null_mut();
+            }
+        }
+        if args_has(args, 'y') {
+            sy = args_percentage_and_expand(
+                args,
+                b'y',
+                PANE_MINIMUM as i64,
+                (*w).sy as i64 - 1,
+                (*w).sy as i64,
+                item,
+                &raw mut error,
+            ) as i32;
+            if !error.is_null() {
+                *cause = format_nul!("position {}", _s(error));
+                free_(error);
+                return null_mut();
+            }
+        }
+        if args_has(args, 'X') {
+            ox = args_percentage_and_expand(
+                args,
+                b'X',
+                -(sx as i64),
+                (*w).sx as i64,
+                (*w).sx as i64,
+                item,
+                &raw mut error,
+            ) as i32;
+            if !error.is_null() {
+                *cause = format_nul!("position {}", _s(error));
+                free_(error);
+                return null_mut();
+            }
+        }
+        if args_has(args, 'Y') {
+            oy = args_percentage_and_expand(
+                args,
+                b'Y',
+                -(sy as i64),
+                (*w).sy as i64,
+                (*w).sy as i64,
+                item,
+                &raw mut error,
+            ) as i32;
+            if !error.is_null() {
+                *cause = format_nul!("position {}", _s(error));
+                free_(error);
+                return null_mut();
+            }
         }
 
-        let (mut sx, mut sy) = ((*lc).sx, (*lc).sy);
-        let (mut ox, mut oy) = ((*lc).xoff, (*lc).yoff);
-
-        'error: {
-            // The values are 0 to USHRT_MAX, so they fit.
-            if args_has(args, 'x') {
-                sx = args_percentage_and_expand(
-                    args,
-                    b'x',
-                    0,
-                    u16::MAX as i64,
-                    (*w).sx as i64,
-                    item,
-                    &raw mut error,
-                ) as u32;
-                if !error.is_null() {
-                    break 'error;
-                }
-            }
-            if args_has(args, 'y') {
-                sy = args_percentage_and_expand(
-                    args,
-                    b'y',
-                    0,
-                    u16::MAX as i64,
-                    (*w).sy as i64,
-                    item,
-                    &raw mut error,
-                ) as u32;
-                if !error.is_null() {
-                    break 'error;
-                }
-            }
-            if args_has(args, 'X') {
-                ox = args_percentage_and_expand(
-                    args,
-                    b'X',
-                    0,
-                    u16::MAX as i64,
-                    (*w).sx as i64,
-                    item,
-                    &raw mut error,
-                ) as i32;
-                if !error.is_null() {
-                    break 'error;
-                }
-            }
-            if args_has(args, 'Y') {
-                oy = args_percentage_and_expand(
-                    args,
-                    b'Y',
-                    0,
-                    u16::MAX as i64,
-                    (*w).sy as i64,
-                    item,
-                    &raw mut error,
-                ) as i32;
-                if !error.is_null() {
-                    break 'error;
-                }
-            }
-
-            // A new cell has the unset values: a half of the window wide, a quarter high and a
-            // step right and down from the last pane.
-            if sx == u32::MAX {
-                sx = (*w).sx / 2;
-            }
-            if sy == u32::MAX {
-                sy = (*w).sy / 4;
-            }
-            if ox == i32::MAX {
-                ox = if (*w).last_new_pane_x == 0 || (*w).last_new_pane_x > (*w).sx {
-                    4
-                } else {
-                    (*w).last_new_pane_x as i32 + 4
-                };
-                (*w).last_new_pane_x = ox as u32;
-            }
-            if oy == i32::MAX {
-                oy = if (*w).last_new_pane_y == 0 || (*w).last_new_pane_y > (*w).sy {
-                    2
-                } else {
-                    (*w).last_new_pane_y as i32 + 2
-                };
-                (*w).last_new_pane_y = oy as u32;
-            }
-            layout_set_size(lc, sx, sy, ox, oy);
-            (*lc).flags |= LAYOUT_CELL_FLOATING;
-
-            return lc;
+        // A position that is not given is a step right and down from the last new pane.
+        if ox == i32::MAX {
+            ox = if (*w).last_new_pane_x == 0 || (*w).last_new_pane_x > (*w).sx {
+                4
+            } else {
+                (*w).last_new_pane_x as i32 + 4
+            };
+            (*w).last_new_pane_x = ox as u32;
+        }
+        if oy == i32::MAX {
+            oy = if (*w).last_new_pane_y == 0 || (*w).last_new_pane_y > (*w).sy {
+                2
+            } else {
+                (*w).last_new_pane_y as i32 + 2
+            };
+            (*w).last_new_pane_y = oy as u32;
         }
 
-        // error:
-        *cause = format_nul!("invalid floating pane geometry {}", _s(error));
-        free_(error);
-        if new {
-            layout_destroy_cell(w, lc, &raw mut (*w).layout_root);
-        }
-        null_mut()
+        layout_floating_pane(w, sx as u32, sy as u32, ox, oy)
     }
 }
 
