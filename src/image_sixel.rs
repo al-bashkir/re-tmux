@@ -108,19 +108,10 @@ unsafe fn sixel_set_pixel(si: *mut sixel_image, x: u32, y: u32, c: u32) -> bool 
 
 unsafe fn sixel_parse_write(si: *mut sixel_image, ch: u32) -> bool {
     unsafe {
-        if sixel_parse_expand_lines(si, (*si).dy + 6) {
-            return true;
-        }
-        let mut sl = (*si).lines.add((*si).dy as usize);
-
         for i in 0..6 {
-            if sixel_parse_expand_line(si, sl, (*si).dx + 1) {
+            if ch & (1 << i) != 0 && sixel_set_pixel(si, (*si).dx, (*si).dy + i, (*si).dc) {
                 return true;
             }
-            if ch & (1 << i) != 0 {
-                *(*sl).data.add((*si).dx as usize) = (*si).dc as u16;
-            }
-            sl = sl.add(1);
         }
         false
     }
