@@ -3575,8 +3575,9 @@ pub unsafe fn window_copy_search_lr(
         let endline = (*gd).hsize + (*gd).sy - 1;
         for ax in first..last {
             let mut bx = 0;
+            let mut padding: u32 = 0;
             while bx < (*sgd).sx {
-                let mut px = ax + bx;
+                let mut px = ax + bx + padding;
                 let mut pywrap = py;
                 // Wrap line.
                 while px >= (*gd).sx && pywrap < endline {
@@ -3588,9 +3589,16 @@ pub unsafe fn window_copy_search_lr(
                     pywrap += 1;
                 }
                 // We have run off the end of the grid.
-                if px >= (*gd).sx {
+                if px.wrapping_sub(padding) >= (*gd).sx {
                     break;
                 }
+
+                let mut gc: grid_cell = zeroed();
+                grid_get_cell(gd, px, pywrap, &raw mut gc);
+                if gc.flags.intersects(grid_flag::TAB) {
+                    padding += (gc.data.width as u32).saturating_sub(1);
+                }
+
                 let matched = window_copy_search_compare(gd, px, pywrap, sgd, bx, cis);
                 if !matched {
                     break;
@@ -3622,8 +3630,9 @@ pub unsafe fn window_copy_search_rl(
         let mut ax = last;
         while ax > first {
             let mut bx = 0;
+            let mut padding: u32 = 0;
             while bx < (*sgd).sx {
-                let mut px = ax - 1 + bx;
+                let mut px = ax - 1 + bx + padding;
                 let mut pywrap = py;
                 // Wrap line.
                 while px >= (*gd).sx && pywrap < endline {
@@ -3635,9 +3644,16 @@ pub unsafe fn window_copy_search_rl(
                     pywrap += 1;
                 }
                 // We have run off the end of the grid.
-                if px >= (*gd).sx {
+                if px.wrapping_sub(padding) >= (*gd).sx {
                     break;
                 }
+
+                let mut gc: grid_cell = zeroed();
+                grid_get_cell(gd, px, pywrap, &raw mut gc);
+                if gc.flags.intersects(grid_flag::TAB) {
+                    padding += (gc.data.width as u32).saturating_sub(1);
+                }
+
                 let matched = window_copy_search_compare(gd, px, pywrap, sgd, bx, cis);
                 if !matched {
                     break;
@@ -4599,6 +4615,17 @@ pub unsafe fn window_copy_search_marks(
                                 (*gd).sx,
                                 &raw mut reg,
                             );
+                            // A tab at the end of the match is part of it.
+                            let mut gc: grid_cell = zeroed();
+                            grid_get_cell(
+                                gd,
+                                px.wrapping_add(width).wrapping_sub(1),
+                                py,
+                                &raw mut gc,
+                            );
+                            if gc.data.width > 2 {
+                                width += gc.data.width as u32 - 1;
+                            }
                             if !found {
                                 break;
                             }
@@ -4618,15 +4645,28 @@ pub unsafe fn window_copy_search_marks(
                         }
                         nfound += 1;
 
+                        let mut tw = width;
                         if let Ok(b) = window_copy_search_mark_at(data, px, py) {
                             if b + width > (*gd).sx * (*gd).sy {
                                 width = ((*gd).sx * (*gd).sy) - b;
                             }
-                            for i in b..(b + width) {
-                                if *(*data).searchmark.add(i as usize) != 0 {
-                                    continue;
+                            tw = width;
+                            let mut i = b;
+                            while i < b + tw {
+                                if regex == 0 {
+                                    let mut gc: grid_cell = zeroed();
+                                    grid_get_cell(gd, px + (i - b), py, &raw mut gc);
+                                    if gc.flags.intersects(grid_flag::TAB) {
+                                        tw += (gc.data.width as u32).saturating_sub(1);
+                                    }
+                                    if b + tw > (*gd).sx * (*gd).sy {
+                                        tw = ((*gd).sx * (*gd).sy) - b;
+                                    }
                                 }
-                                *(*data).searchmark.add(i as usize) = (*data).searchgen;
+                                if *(*data).searchmark.add(i as usize) == 0 {
+                                    *(*data).searchmark.add(i as usize) = (*data).searchgen;
+                                }
+                                i += 1;
                             }
                             if (*data).searchgen == u8::MAX {
                                 (*data).searchgen = 1;
@@ -4634,7 +4674,7 @@ pub unsafe fn window_copy_search_marks(
                                 (*data).searchgen += 1;
                             }
                         }
-                        px += width;
+                        px += tw;
                     }
 
                     let t = get_timer();

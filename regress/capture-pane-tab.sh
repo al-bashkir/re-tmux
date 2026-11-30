@@ -10,11 +10,11 @@ TERM=screen
 TMUX="$TEST_TMUX -f/dev/null -Ltest"
 $TMUX kill-server 2>/dev/null
 
-$TMUX new -d -x40 -y10 "printf 'a\\tb\\n\\tc\\nx\\ty z\\n'; cat" || exit 1
+$TMUX new -d -x40 -y10 "printf 'a\\tb\\n\\tc\\nx\\ty z\\na\\t\\tb\\n'; cat" || exit 1
 sleep 1
 
-want=$(printf 'a\tb\n\tc\nx\ty z')
-got=$($TMUX capturep -p | head -3)
+want=$(printf 'a\tb\n\tc\nx\ty z\na\t\tb')
+got=$($TMUX capturep -p | head -4)
 [ "$got" = "$want" ] || { echo "capture-pane: $got"; exit 1; }
 
 # Copy the first line (it must still hold the tab) and read it back.

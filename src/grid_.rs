@@ -260,7 +260,10 @@ pub unsafe fn grid_cells_look_equal(gc1: *const grid_cell, gc2: *const grid_cell
         if (*gc1).fg != (*gc2).fg || (*gc1).bg != (*gc2).bg {
             return 0;
         }
-        if (*gc1).attr != (*gc2).attr || (*gc1).flags != (*gc2).flags {
+        if (*gc1).attr != (*gc2).attr {
+            return 0;
+        }
+        if ((*gc1).flags & !grid_flag::CLEARED) != ((*gc2).flags & !grid_flag::CLEARED) {
             return 0;
         }
         if (*gc1).link != (*gc2).link {

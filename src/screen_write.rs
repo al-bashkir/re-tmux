@@ -402,7 +402,7 @@ pub unsafe fn screen_write_strlen_(args: std::fmt::Arguments) -> usize {
                     size += ud.width as usize;
                 }
             } else {
-                if *ptr > 0x1f && *ptr < 0x7f {
+                if *ptr == b'\t' || (*ptr > 0x1f && *ptr < 0x7f) {
                     size += 1;
                 }
                 ptr = ptr.add(1);
@@ -597,7 +597,7 @@ pub(crate) unsafe fn screen_write_vnputs_(
                 } else if *ptr == b'\n' {
                     screen_write_linefeed(ctx, false, 8);
                     screen_write_carriagereturn(ctx);
-                } else if *ptr > 0x1f && *ptr < 0x7f {
+                } else if *ptr == b'\t' || (*ptr > 0x1f && *ptr < 0x7f) {
                     size += 1;
                     screen_write_putc(ctx, &gc, *ptr);
                 }
@@ -2449,7 +2449,17 @@ pub unsafe fn screen_write_overwrite(
                     break;
                 }
                 // log_debug("%s: overwrite at %u,%u", __func__, xx, (*s).cy);
-                grid_view_set_cell(gd, xx, (*s).cy, &raw const GRID_DEFAULT_CELL);
+                if (*gc).flags.intersects(grid_flag::TAB) {
+                    memcpy__(&raw mut tmp_gc, gc);
+                    tmp_gc.data.data.fill(0);
+                    tmp_gc.data.data[0] = b' ';
+                    tmp_gc.data.width = 1;
+                    tmp_gc.data.size = 1;
+                    tmp_gc.data.have = 1;
+                    grid_view_set_cell(gd, xx, (*s).cy, &raw const tmp_gc);
+                } else {
+                    grid_view_set_cell(gd, xx, (*s).cy, &raw const GRID_DEFAULT_CELL);
+                }
                 done = 1;
             }
         }
