@@ -1233,9 +1233,7 @@ pub unsafe fn format_cb_mouse_hyperlink(ft: *mut format_tree) -> format_table_ty
 
         if !tailq_empty(&raw mut (*wp.as_ptr()).modes) {
             if window_pane_mode(wp.as_ptr()) != WINDOW_PANE_NO_MODE {
-                return window_copy_get_hyperlink(wp.as_ptr(), x, y)
-                    .map(Into::into)
-                    .unwrap_or_default();
+                return window_copy_get_hyperlink(wp.as_ptr(), x, y).map_or_default(Into::into);
             }
             return format_table_type::None;
         }

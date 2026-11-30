@@ -1362,11 +1362,11 @@ pub unsafe fn options_from_string(
                     Err(error) => {
                         let cause = CString::new(cstr_to_str(error).into_owned()).unwrap();
                         free_(error);
-                        return Err(cause);
+                        Err(cause)
                     }
                     Ok(cmdlist) => {
                         options_set_command(oo, name, cmdlist);
-                        return Ok(());
+                        Ok(())
                     }
                 }
             }
