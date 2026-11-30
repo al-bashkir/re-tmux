@@ -973,6 +973,13 @@ unsafe fn tty_keys_find1(
     }
 }
 
+/// Is the buffer the start of a bracketed paste end key, but not all of it?
+fn tty_keys_partial_paste_end(buf: &[u8]) -> bool {
+    const PASTE_END: &[u8] = b"\x1b[201~";
+
+    !buf.is_empty() && buf.len() < PASTE_END.len() && PASTE_END.starts_with(buf)
+}
+
 unsafe fn tty_keys_next1(
     tty: *mut tty,
     buf: *const u8,
@@ -1004,6 +1011,11 @@ unsafe fn tty_keys_next1(
                 return 1;
             }
             *key = (*tk).key;
+            if (*key & KEYC_MASK_KEY) == keyc::KEYC_PASTE_START as u64 {
+                (*tty).flags |= tty_flags::TTY_BRACKETPASTE;
+            } else if (*key & KEYC_MASK_KEY) == keyc::KEYC_PASTE_END as u64 {
+                (*tty).flags &= !tty_flags::TTY_BRACKETPASTE;
+            }
             return 0;
         }
 
@@ -1404,6 +1416,13 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
                     if delay == 0 {
                         delay = 1;
                     }
+                    // Some terminals send the end of a paste in parts: wait longer for the rest.
+                    if (*tty).flags.intersects(tty_flags::TTY_BRACKETPASTE)
+                        && tty_keys_partial_paste_end(std::slice::from_raw_parts(buf, len))
+                    {
+                        log_debug!("{}: increasing delay (partial paste end)", _s((*c).name));
+                        delay = delay.max(500);
+                    }
                     // Some terminals are slow to answer a query, so wait longer while one is
                     // active.
                     if (*tty)
@@ -1412,7 +1431,7 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
                         || !(*tty).flags.contains(TTY_ALL_REQUEST_FLAGS)
                         || !tailq_empty(&raw mut (*c).input_requests)
                     {
-                        log_debug!("{}: increasing delay for active query", _s((*c).name));
+                        log_debug!("{}: increasing delay (active query)", _s((*c).name));
                         delay = delay.max(500);
                     }
                     tv.tv_sec = delay / 1000;
@@ -2475,6 +2494,17 @@ unsafe fn tty_keys_palette(tty: *mut tty, buf: *const u8, len: usize, size: *mut
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_paste_end() {
+        assert!(!tty_keys_partial_paste_end(b""));
+        assert!(tty_keys_partial_paste_end(b"\x1b"));
+        assert!(tty_keys_partial_paste_end(b"\x1b[20"));
+        assert!(tty_keys_partial_paste_end(b"\x1b[201"));
+        assert!(!tty_keys_partial_paste_end(b"\x1b[201~"));
+        assert!(!tty_keys_partial_paste_end(b"\x1b[202"));
+        assert!(!tty_keys_partial_paste_end(b"a"));
+    }
 
     #[test]
     fn palette_parse_complete() {

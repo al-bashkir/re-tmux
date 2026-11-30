@@ -1810,6 +1810,7 @@ bitflags::bitflags! {
         const TTY_WINSIZEQUERY = 0x1000;
         const TTY_WAITFG = 0x2000;
         const TTY_WAITBG = 0x4000;
+        const TTY_BRACKETPASTE = 0x8000;
     }
 }
 const TTY_ALL_REQUEST_FLAGS: tty_flags = tty_flags::TTY_HAVEDA
