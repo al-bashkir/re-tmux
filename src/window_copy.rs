@@ -2141,6 +2141,27 @@ pub unsafe fn window_copy_cmd_other_end(cs: *mut window_copy_cmd_state) -> windo
     }
 }
 
+pub unsafe fn window_copy_cmd_selection_mode(
+    cs: *mut window_copy_cmd_state,
+) -> window_copy_cmd_action {
+    unsafe {
+        let wme: *mut window_mode_entry = (*cs).wme;
+        let so: *mut options = (*(*cs).s).options;
+        let data: *mut window_copy_mode_data = (*wme).data.cast();
+        let s = args_string((*cs).wargs, 0);
+
+        if s.is_null() || strcaseeq_(s, "char") || strcaseeq_(s, "c") {
+            (*data).selflag = selflag::SEL_CHAR;
+        } else if strcaseeq_(s, "word") || strcaseeq_(s, "w") {
+            (*data).separators = options_get_string_(so, "word-separators");
+            (*data).selflag = selflag::SEL_WORD;
+        } else if strcaseeq_(s, "line") || strcaseeq_(s, "l") {
+            (*data).selflag = selflag::SEL_LINE;
+        }
+        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+    }
+}
+
 pub unsafe fn window_copy_cmd_page_down(cs: *mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
         let wme: *mut window_mode_entry = (*cs).wme;
@@ -2976,7 +2997,7 @@ struct window_copy_cmd_table_entry {
     f: unsafe fn(*mut window_copy_cmd_state) -> window_copy_cmd_action,
 }
 
-static WINDOW_COPY_CMD_TABLE: [window_copy_cmd_table_entry; 87] = [
+static WINDOW_COPY_CMD_TABLE: [window_copy_cmd_table_entry; 88] = [
     window_copy_cmd_table_entry {
         command: "append-selection",
         args: args_parse::new("", 0, 0, None),
@@ -3468,6 +3489,12 @@ static WINDOW_COPY_CMD_TABLE: [window_copy_cmd_table_entry; 87] = [
         args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_select_word,
+    },
+    window_copy_cmd_table_entry {
+        command: "selection-mode",
+        args: args_parse::new("", 0, 1, None),
+        clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
+        f: window_copy_cmd_selection_mode,
     },
     window_copy_cmd_table_entry {
         command: "set-mark",
