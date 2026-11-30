@@ -1133,6 +1133,9 @@ pub unsafe fn server_client_is_assume_paste(c: *mut client) -> bool {
         if t == 0 {
             return false;
         }
+        if tty_term_has((*c).tty.term, tty_code_code::TTYC_ENBP) {
+            return false;
+        }
 
         timersub(
             &raw const (*c).activity_time,
