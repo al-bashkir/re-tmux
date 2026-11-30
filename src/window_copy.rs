@@ -955,6 +955,12 @@ pub unsafe fn window_copy_formats(wme: *mut window_mode_entry, ft: *mut format_t
             format_add!(ft, "selection_present", "0");
         }
 
+        match (*data).selflag {
+            selflag::SEL_CHAR => format_add!(ft, "selection_mode", "char"),
+            selflag::SEL_WORD => format_add!(ft, "selection_mode", "word"),
+            selflag::SEL_LINE => format_add!(ft, "selection_mode", "line"),
+        }
+
         format_add!(
             ft,
             "search_present",
