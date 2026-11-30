@@ -80,6 +80,7 @@ pub enum window_copy_cmd_clear {
 pub struct window_copy_cmd_state {
     wme: *mut window_mode_entry,
     args: *mut args,
+    wargs: *mut args,
     m: *mut mouse_event,
 
     c: *mut client,
@@ -1053,7 +1054,7 @@ pub unsafe fn window_copy_expand_search_string(cs: *mut window_copy_cmd_state) -
     unsafe {
         let wme: *mut window_mode_entry = (*cs).wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let ss = args_string((*cs).args, 1);
+        let ss = args_string((*cs).wargs, 0);
 
         if ss.is_null() || *ss == b'\0' {
             return false;
@@ -1197,23 +1198,25 @@ pub unsafe fn window_copy_do_copy_end_of_line(
         let s = (*cs).s;
         let wl = (*cs).wl;
         let wp = (*wme).wp;
-        let count = args_count((*cs).args);
+        let count = args_count((*cs).wargs);
         let mut np = (*wme).prefix;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let mut prefix = null_mut();
         let mut command = null_mut();
-        let arg1 = args_string((*cs).args, 1);
-        let arg2 = args_string((*cs).args, 2);
+        let arg0 = args_string((*cs).wargs, 0);
+        let arg1 = args_string((*cs).wargs, 1);
+        let set_paste = !args_has((*cs).wargs, 'P');
+        let set_clip = !args_has((*cs).wargs, 'C');
 
         if pipe != 0 {
-            if count == 3 {
-                prefix = format_single(null_mut(), &cstr_to_str(arg2), c, s, wl, wp);
+            if count == 2 {
+                prefix = format_single(null_mut(), &cstr_to_str(arg1), c, s, wl, wp);
             }
-            if !s.is_null() && count > 1 && *arg1 != b'\0' {
-                command = format_single(null_mut(), &cstr_to_str(arg1), c, s, wl, wp);
+            if !s.is_null() && count > 0 && *arg0 != b'\0' {
+                command = format_single(null_mut(), &cstr_to_str(arg0), c, s, wl, wp);
             }
-        } else if count == 2 {
-            prefix = format_single(null_mut(), &cstr_to_str(arg1), c, s, wl, wp);
+        } else if count == 1 {
+            prefix = format_single(null_mut(), &cstr_to_str(arg0), c, s, wl, wp);
         }
 
         let ocx = (*data).cx;
@@ -1229,9 +1232,9 @@ pub unsafe fn window_copy_do_copy_end_of_line(
 
         if !s.is_null() {
             if pipe != 0 {
-                window_copy_copy_pipe(wme, s, prefix, command);
+                window_copy_copy_pipe(wme, s, prefix, command, set_paste, set_clip);
             } else {
-                window_copy_copy_selection(wme, prefix);
+                window_copy_copy_selection(wme, prefix, set_paste, set_clip);
             }
 
             if cancel != 0 {
@@ -1288,24 +1291,26 @@ pub unsafe fn window_copy_do_copy_line(
         let wl = (*cs).wl;
         let wp = (*wme).wp;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let count = args_count((*cs).args);
+        let count = args_count((*cs).wargs);
         let mut np = (*wme).prefix;
         // ocx, ocy, ooy;
         let mut prefix = null_mut();
         let mut command = null_mut();
 
-        let arg1 = args_string((*cs).args, 1);
-        let arg2 = args_string((*cs).args, 2);
+        let arg0 = args_string((*cs).wargs, 0);
+        let arg1 = args_string((*cs).wargs, 1);
+        let set_paste = !args_has((*cs).wargs, 'P');
+        let set_clip = !args_has((*cs).wargs, 'C');
 
         if pipe != 0 {
-            if count == 3 {
-                prefix = format_single(null_mut(), &cstr_to_str(arg2), c, s, wl, wp);
+            if count == 2 {
+                prefix = format_single(null_mut(), &cstr_to_str(arg1), c, s, wl, wp);
             }
-            if !s.is_null() && count > 1 && *arg1 != b'\0' {
-                command = format_single(null_mut(), &cstr_to_str(arg1), c, s, wl, wp);
+            if !s.is_null() && count > 0 && *arg0 != b'\0' {
+                command = format_single(null_mut(), &cstr_to_str(arg0), c, s, wl, wp);
             }
-        } else if count == 2 {
-            prefix = format_single(null_mut(), &cstr_to_str(arg1), c, s, wl, wp);
+        } else if count == 1 {
+            prefix = format_single(null_mut(), &cstr_to_str(arg0), c, s, wl, wp);
         }
 
         let ocx = (*data).cx;
@@ -1323,9 +1328,9 @@ pub unsafe fn window_copy_do_copy_line(
 
         if !s.is_null() {
             if pipe != 0 {
-                window_copy_copy_pipe(wme, s, prefix, command);
+                window_copy_copy_pipe(wme, s, prefix, command, set_paste, set_clip);
             } else {
-                window_copy_copy_selection(wme, prefix);
+                window_copy_copy_selection(wme, prefix, set_paste, set_clip);
             }
 
             if cancel != 0 {
@@ -1378,14 +1383,16 @@ pub unsafe fn window_copy_cmd_copy_selection_no_clear(
         let wl: *mut winlink = (*cs).wl;
         let wp: *mut window_pane = (*wme).wp;
         let mut prefix = null_mut();
-        let arg1 = args_string((*cs).args, 1);
+        let arg0 = args_string((*cs).wargs, 0);
+        let set_paste = !args_has((*cs).wargs, 'P');
+        let set_clip = !args_has((*cs).wargs, 'C');
 
-        if !arg1.is_null() {
-            prefix = format_single(null_mut(), &cstr_to_str(arg1), c, s, wl, wp);
+        if !arg0.is_null() {
+            prefix = format_single(null_mut(), &cstr_to_str(arg0), c, s, wl, wp);
         }
 
         if !s.is_null() {
-            window_copy_copy_selection(wme, prefix);
+            window_copy_copy_selection(wme, prefix, set_paste, set_clip);
         }
 
         free_(prefix);
@@ -2471,17 +2478,19 @@ pub unsafe fn window_copy_cmd_copy_pipe_no_clear(
         let wp: *mut window_pane = (*wme).wp;
         let mut command = null_mut();
         let mut prefix = null_mut();
-        let arg1 = args_string((*cs).args, 1);
-        let arg2 = args_string((*cs).args, 2);
+        let arg0 = args_string((*cs).wargs, 0);
+        let arg1 = args_string((*cs).wargs, 1);
+        let set_paste = !args_has((*cs).wargs, 'P');
+        let set_clip = !args_has((*cs).wargs, 'C');
 
-        if !arg2.is_null() {
-            prefix = format_single(null_mut(), &cstr_to_str(arg2), c, s, wl, wp);
+        if !arg1.is_null() {
+            prefix = format_single(null_mut(), &cstr_to_str(arg1), c, s, wl, wp);
         }
 
-        if !s.is_null() && !arg1.is_null() && *arg1 != b'\0' {
-            command = format_single(null_mut(), &cstr_to_str(arg1), c, s, wl, wp);
+        if !s.is_null() && !arg0.is_null() && *arg0 != b'\0' {
+            command = format_single(null_mut(), &cstr_to_str(arg0), c, s, wl, wp);
         }
-        window_copy_copy_pipe(wme, s, prefix, command);
+        window_copy_copy_pipe(wme, s, prefix, command, set_paste, set_clip);
         free_(command);
 
         free_(prefix);
@@ -2521,10 +2530,10 @@ pub unsafe fn window_copy_cmd_pipe_no_clear(
         let wl: *mut winlink = (*cs).wl;
         let wp: *mut window_pane = (*wme).wp;
         let mut command = null_mut();
-        let arg1 = args_string((*cs).args, 1);
+        let arg0 = args_string((*cs).wargs, 0);
 
-        if !s.is_null() && !arg1.is_null() && *arg1 != b'\0' {
-            command = format_single(null_mut(), &cstr_to_str(arg1), c, s, wl, wp);
+        if !s.is_null() && !arg0.is_null() && *arg0 != b'\0' {
+            command = format_single(null_mut(), &cstr_to_str(arg0), c, s, wl, wp);
         }
         window_copy_pipe(wme, s, command);
         free_(command);
@@ -2558,10 +2567,10 @@ pub unsafe fn window_copy_cmd_pipe_and_cancel(
 pub unsafe fn window_copy_cmd_goto_line(cs: *mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
         let wme: *mut window_mode_entry = (*cs).wme;
-        let arg1 = args_string((*cs).args, 1);
+        let arg0 = args_string((*cs).wargs, 0);
 
-        if *arg1 != b'\0' {
-            window_copy_goto_line(wme, arg1);
+        if *arg0 != b'\0' {
+            window_copy_goto_line(wme, arg0);
         }
         window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
     }
@@ -2574,12 +2583,12 @@ pub unsafe fn window_copy_cmd_jump_backward(
         let wme: *mut window_mode_entry = (*cs).wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let mut np = (*wme).prefix;
-        let arg1 = args_string((*cs).args, 1);
+        let arg0 = args_string((*cs).wargs, 0);
 
-        if *arg1 != b'\0' {
+        if *arg0 != b'\0' {
             (*data).jumptype = window_copy::WINDOW_COPY_JUMPBACKWARD;
             free_((*data).jumpchar);
-            (*data).jumpchar = utf8_fromcstr(arg1);
+            (*data).jumpchar = utf8_fromcstr(arg0);
             while np != 0 {
                 window_copy_cursor_jump_back(wme);
                 np -= 1;
@@ -2596,12 +2605,12 @@ pub unsafe fn window_copy_cmd_jump_forward(
         let wme: *mut window_mode_entry = (*cs).wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let mut np = (*wme).prefix;
-        let arg1 = args_string((*cs).args, 1);
+        let arg0 = args_string((*cs).wargs, 0);
 
-        if *arg1 != b'\0' {
+        if *arg0 != b'\0' {
             (*data).jumptype = window_copy::WINDOW_COPY_JUMPFORWARD;
             free_((*data).jumpchar);
-            (*data).jumpchar = utf8_fromcstr(arg1);
+            (*data).jumpchar = utf8_fromcstr(arg0);
             while np != 0 {
                 window_copy_cursor_jump(wme);
                 np -= 1;
@@ -2618,12 +2627,12 @@ pub unsafe fn window_copy_cmd_jump_to_backward(
         let wme: *mut window_mode_entry = (*cs).wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let mut np = (*wme).prefix;
-        let arg1 = args_string((*cs).args, 1);
+        let arg0 = args_string((*cs).wargs, 0);
 
-        if *arg1 != b'\0' {
+        if *arg0 != b'\0' {
             (*data).jumptype = window_copy::WINDOW_COPY_JUMPTOBACKWARD;
             free_((*data).jumpchar);
-            (*data).jumpchar = utf8_fromcstr(arg1);
+            (*data).jumpchar = utf8_fromcstr(arg0);
             while np != 0 {
                 window_copy_cursor_jump_to_back(wme);
                 np -= 1;
@@ -2640,12 +2649,12 @@ pub unsafe fn window_copy_cmd_jump_to_forward(
         let wme: *mut window_mode_entry = (*cs).wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let mut np = (*wme).prefix;
-        let arg1 = args_string((*cs).args, 1);
+        let arg0 = args_string((*cs).wargs, 0);
 
-        if *arg1 != b'\0' {
+        if *arg0 != b'\0' {
             (*data).jumptype = window_copy::WINDOW_COPY_JUMPTOFORWARD;
             free_((*data).jumpchar);
-            (*data).jumpchar = utf8_fromcstr(arg1);
+            (*data).jumpchar = utf8_fromcstr(arg0);
             while np != 0 {
                 window_copy_cursor_jump_to(wme);
                 np -= 1;
@@ -2671,9 +2680,8 @@ pub unsafe fn window_copy_cmd_next_prompt(
 ) -> window_copy_cmd_action {
     unsafe {
         let wme: *mut window_mode_entry = (*cs).wme;
-        let arg1 = args_string((*cs).args, 1);
 
-        window_copy_cursor_prompt(wme, 1, arg1);
+        window_copy_cursor_prompt(wme, 1, args_has((*cs).wargs, 'o'));
         window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
     }
 }
@@ -2683,9 +2691,8 @@ pub unsafe fn window_copy_cmd_previous_prompt(
 ) -> window_copy_cmd_action {
     unsafe {
         let wme: *mut window_mode_entry = (*cs).wme;
-        let arg1 = args_string((*cs).args, 1);
 
-        window_copy_cursor_prompt(wme, 0, arg1);
+        window_copy_cursor_prompt(wme, 0, args_has((*cs).wargs, 'o'));
         window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
     }
 }
@@ -2796,7 +2803,7 @@ pub unsafe fn window_copy_cmd_search_backward_incremental(
     unsafe {
         let wme: *mut window_mode_entry = (*cs).wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let mut arg1 = args_string((*cs).args, 1);
+        let mut arg1 = args_string((*cs).wargs, 0);
         let ss = (*data).searchstr;
         let mut action = window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING;
 
@@ -2853,7 +2860,7 @@ pub unsafe fn window_copy_cmd_search_forward_incremental(
     unsafe {
         let wme: *mut window_mode_entry = (*cs).wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let mut arg1 = args_string((*cs).args, 1);
+        let mut arg1 = args_string((*cs).wargs, 0);
         let ss = (*data).searchstr;
         let mut action = window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING;
 
@@ -2934,8 +2941,7 @@ pub unsafe fn window_copy_cmd_refresh_from_pane(
 #[repr(C)]
 struct window_copy_cmd_table_entry {
     command: &'static str,
-    minargs: u32,
-    maxargs: u32,
+    args: args_parse,
     clear: window_copy_cmd_clear,
     f: unsafe fn(*mut window_copy_cmd_state) -> window_copy_cmd_action,
 }
@@ -2943,596 +2949,511 @@ struct window_copy_cmd_table_entry {
 static WINDOW_COPY_CMD_TABLE: [window_copy_cmd_table_entry; 85] = [
     window_copy_cmd_table_entry {
         command: "append-selection",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_append_selection,
     },
     window_copy_cmd_table_entry {
         command: "append-selection-and-cancel",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_append_selection_and_cancel,
     },
     window_copy_cmd_table_entry {
         command: "back-to-indentation",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_back_to_indentation,
     },
     window_copy_cmd_table_entry {
         command: "begin-selection",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_begin_selection,
     },
     window_copy_cmd_table_entry {
         command: "bottom-line",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_EMACS_ONLY,
         f: window_copy_cmd_bottom_line,
     },
     window_copy_cmd_table_entry {
         command: "cancel",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_cancel,
     },
     window_copy_cmd_table_entry {
         command: "clear-selection",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_clear_selection,
     },
     window_copy_cmd_table_entry {
         command: "copy-end-of-line",
-        minargs: 0,
-        maxargs: 1,
+        args: args_parse::new("CP", 0, 1, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_copy_end_of_line,
     },
     window_copy_cmd_table_entry {
         command: "copy-end-of-line-and-cancel",
-        minargs: 0,
-        maxargs: 1,
+        args: args_parse::new("CP", 0, 1, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_copy_end_of_line_and_cancel,
     },
     window_copy_cmd_table_entry {
         command: "copy-pipe-end-of-line",
-        minargs: 0,
-        maxargs: 2,
+        args: args_parse::new("CP", 0, 2, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_copy_pipe_end_of_line,
     },
     window_copy_cmd_table_entry {
         command: "copy-pipe-end-of-line-and-cancel",
-        minargs: 0,
-        maxargs: 2,
+        args: args_parse::new("CP", 0, 2, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_copy_pipe_end_of_line_and_cancel,
     },
     window_copy_cmd_table_entry {
         command: "copy-line",
-        minargs: 0,
-        maxargs: 1,
+        args: args_parse::new("CP", 0, 1, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_copy_line,
     },
     window_copy_cmd_table_entry {
         command: "copy-line-and-cancel",
-        minargs: 0,
-        maxargs: 1,
+        args: args_parse::new("CP", 0, 1, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_copy_line_and_cancel,
     },
     window_copy_cmd_table_entry {
         command: "copy-pipe-line",
-        minargs: 0,
-        maxargs: 2,
+        args: args_parse::new("CP", 0, 2, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_copy_pipe_line,
     },
     window_copy_cmd_table_entry {
         command: "copy-pipe-line-and-cancel",
-        minargs: 0,
-        maxargs: 2,
+        args: args_parse::new("CP", 0, 2, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_copy_pipe_line_and_cancel,
     },
     window_copy_cmd_table_entry {
         command: "copy-pipe-no-clear",
-        minargs: 0,
-        maxargs: 2,
+        args: args_parse::new("CP", 0, 2, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_NEVER,
         f: window_copy_cmd_copy_pipe_no_clear,
     },
     window_copy_cmd_table_entry {
         command: "copy-pipe",
-        minargs: 0,
-        maxargs: 2,
+        args: args_parse::new("CP", 0, 2, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_copy_pipe,
     },
     window_copy_cmd_table_entry {
         command: "copy-pipe-and-cancel",
-        minargs: 0,
-        maxargs: 2,
+        args: args_parse::new("CP", 0, 2, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_copy_pipe_and_cancel,
     },
     window_copy_cmd_table_entry {
         command: "copy-selection-no-clear",
-        minargs: 0,
-        maxargs: 1,
+        args: args_parse::new("CP", 0, 1, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_NEVER,
         f: window_copy_cmd_copy_selection_no_clear,
     },
     window_copy_cmd_table_entry {
         command: "copy-selection",
-        minargs: 0,
-        maxargs: 1,
+        args: args_parse::new("CP", 0, 1, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_copy_selection,
     },
     window_copy_cmd_table_entry {
         command: "copy-selection-and-cancel",
-        minargs: 0,
-        maxargs: 1,
+        args: args_parse::new("CP", 0, 1, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_copy_selection_and_cancel,
     },
     window_copy_cmd_table_entry {
         command: "cursor-down",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_EMACS_ONLY,
         f: window_copy_cmd_cursor_down,
     },
     window_copy_cmd_table_entry {
         command: "cursor-down-and-cancel",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_cursor_down_and_cancel,
     },
     window_copy_cmd_table_entry {
         command: "cursor-left",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_EMACS_ONLY,
         f: window_copy_cmd_cursor_left,
     },
     window_copy_cmd_table_entry {
         command: "cursor-right",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_EMACS_ONLY,
         f: window_copy_cmd_cursor_right,
     },
     window_copy_cmd_table_entry {
         command: "cursor-up",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_EMACS_ONLY,
         f: window_copy_cmd_cursor_up,
     },
     window_copy_cmd_table_entry {
         command: "end-of-line",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_EMACS_ONLY,
         f: window_copy_cmd_end_of_line,
     },
     window_copy_cmd_table_entry {
         command: "goto-line",
-        minargs: 1,
-        maxargs: 1,
+        args: args_parse::new("", 1, 1, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_EMACS_ONLY,
         f: window_copy_cmd_goto_line,
     },
     window_copy_cmd_table_entry {
         command: "halfpage-down",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_EMACS_ONLY,
         f: window_copy_cmd_halfpage_down,
     },
     window_copy_cmd_table_entry {
         command: "halfpage-down-and-cancel",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_halfpage_down_and_cancel,
     },
     window_copy_cmd_table_entry {
         command: "halfpage-up",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_EMACS_ONLY,
         f: window_copy_cmd_halfpage_up,
     },
     window_copy_cmd_table_entry {
         command: "history-bottom",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_EMACS_ONLY,
         f: window_copy_cmd_history_bottom,
     },
     window_copy_cmd_table_entry {
         command: "history-top",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_EMACS_ONLY,
         f: window_copy_cmd_history_top,
     },
     window_copy_cmd_table_entry {
         command: "jump-again",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_EMACS_ONLY,
         f: window_copy_cmd_jump_again,
     },
     window_copy_cmd_table_entry {
         command: "jump-backward",
-        minargs: 1,
-        maxargs: 1,
+        args: args_parse::new("", 1, 1, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_EMACS_ONLY,
         f: window_copy_cmd_jump_backward,
     },
     window_copy_cmd_table_entry {
         command: "jump-forward",
-        minargs: 1,
-        maxargs: 1,
+        args: args_parse::new("", 1, 1, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_EMACS_ONLY,
         f: window_copy_cmd_jump_forward,
     },
     window_copy_cmd_table_entry {
         command: "jump-reverse",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_EMACS_ONLY,
         f: window_copy_cmd_jump_reverse,
     },
     window_copy_cmd_table_entry {
         command: "jump-to-backward",
-        minargs: 1,
-        maxargs: 1,
+        args: args_parse::new("", 1, 1, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_EMACS_ONLY,
         f: window_copy_cmd_jump_to_backward,
     },
     window_copy_cmd_table_entry {
         command: "jump-to-forward",
-        minargs: 1,
-        maxargs: 1,
+        args: args_parse::new("", 1, 1, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_EMACS_ONLY,
         f: window_copy_cmd_jump_to_forward,
     },
     window_copy_cmd_table_entry {
         command: "jump-to-mark",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_jump_to_mark,
     },
     window_copy_cmd_table_entry {
         command: "next-prompt",
-        minargs: 0,
-        maxargs: 1,
+        args: args_parse::new("o", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_next_prompt,
     },
     window_copy_cmd_table_entry {
         command: "previous-prompt",
-        minargs: 0,
-        maxargs: 1,
+        args: args_parse::new("o", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_previous_prompt,
     },
     window_copy_cmd_table_entry {
         command: "middle-line",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_EMACS_ONLY,
         f: window_copy_cmd_middle_line,
     },
     window_copy_cmd_table_entry {
         command: "next-matching-bracket",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_next_matching_bracket,
     },
     window_copy_cmd_table_entry {
         command: "next-paragraph",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_EMACS_ONLY,
         f: window_copy_cmd_next_paragraph,
     },
     window_copy_cmd_table_entry {
         command: "next-space",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_EMACS_ONLY,
         f: window_copy_cmd_next_space,
     },
     window_copy_cmd_table_entry {
         command: "next-space-end",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_EMACS_ONLY,
         f: window_copy_cmd_next_space_end,
     },
     window_copy_cmd_table_entry {
         command: "next-word",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_EMACS_ONLY,
         f: window_copy_cmd_next_word,
     },
     window_copy_cmd_table_entry {
         command: "next-word-end",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_EMACS_ONLY,
         f: window_copy_cmd_next_word_end,
     },
     window_copy_cmd_table_entry {
         command: "other-end",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_EMACS_ONLY,
         f: window_copy_cmd_other_end,
     },
     window_copy_cmd_table_entry {
         command: "page-down",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_EMACS_ONLY,
         f: window_copy_cmd_page_down,
     },
     window_copy_cmd_table_entry {
         command: "page-down-and-cancel",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_page_down_and_cancel,
     },
     window_copy_cmd_table_entry {
         command: "page-up",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_EMACS_ONLY,
         f: window_copy_cmd_page_up,
     },
     window_copy_cmd_table_entry {
         command: "pipe-no-clear",
-        minargs: 0,
-        maxargs: 1,
+        args: args_parse::new("", 0, 1, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_NEVER,
         f: window_copy_cmd_pipe_no_clear,
     },
     window_copy_cmd_table_entry {
         command: "pipe",
-        minargs: 0,
-        maxargs: 1,
+        args: args_parse::new("", 0, 1, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_pipe,
     },
     window_copy_cmd_table_entry {
         command: "pipe-and-cancel",
-        minargs: 0,
-        maxargs: 1,
+        args: args_parse::new("", 0, 1, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_pipe_and_cancel,
     },
     window_copy_cmd_table_entry {
         command: "previous-matching-bracket",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_previous_matching_bracket,
     },
     window_copy_cmd_table_entry {
         command: "previous-paragraph",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_EMACS_ONLY,
         f: window_copy_cmd_previous_paragraph,
     },
     window_copy_cmd_table_entry {
         command: "previous-space",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_EMACS_ONLY,
         f: window_copy_cmd_previous_space,
     },
     window_copy_cmd_table_entry {
         command: "previous-word",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_EMACS_ONLY,
         f: window_copy_cmd_previous_word,
     },
     window_copy_cmd_table_entry {
         command: "rectangle-on",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_rectangle_on,
     },
     window_copy_cmd_table_entry {
         command: "rectangle-off",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_rectangle_off,
     },
     window_copy_cmd_table_entry {
         command: "rectangle-toggle",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_rectangle_toggle,
     },
     window_copy_cmd_table_entry {
         command: "refresh-from-pane",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_refresh_from_pane,
     },
     window_copy_cmd_table_entry {
         command: "scroll-bottom",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_scroll_bottom,
     },
     window_copy_cmd_table_entry {
         command: "scroll-down",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_EMACS_ONLY,
         f: window_copy_cmd_scroll_down,
     },
     window_copy_cmd_table_entry {
         command: "scroll-down-and-cancel",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_scroll_down_and_cancel,
     },
     window_copy_cmd_table_entry {
         command: "scroll-middle",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_scroll_middle,
     },
     window_copy_cmd_table_entry {
         command: "scroll-top",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_scroll_top,
     },
     window_copy_cmd_table_entry {
         command: "scroll-up",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_EMACS_ONLY,
         f: window_copy_cmd_scroll_up,
     },
     window_copy_cmd_table_entry {
         command: "search-again",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_search_again,
     },
     window_copy_cmd_table_entry {
         command: "search-backward",
-        minargs: 0,
-        maxargs: 1,
+        args: args_parse::new("", 0, 1, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_search_backward,
     },
     window_copy_cmd_table_entry {
         command: "search-backward-text",
-        minargs: 0,
-        maxargs: 1,
+        args: args_parse::new("", 0, 1, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_search_backward_text,
     },
     window_copy_cmd_table_entry {
         command: "search-backward-incremental",
-        minargs: 1,
-        maxargs: 1,
+        args: args_parse::new("", 1, 1, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_search_backward_incremental,
     },
     window_copy_cmd_table_entry {
         command: "search-forward",
-        minargs: 0,
-        maxargs: 1,
+        args: args_parse::new("", 0, 1, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_search_forward,
     },
     window_copy_cmd_table_entry {
         command: "search-forward-text",
-        minargs: 0,
-        maxargs: 1,
+        args: args_parse::new("", 0, 1, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_search_forward_text,
     },
     window_copy_cmd_table_entry {
         command: "search-forward-incremental",
-        minargs: 1,
-        maxargs: 1,
+        args: args_parse::new("", 1, 1, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_search_forward_incremental,
     },
     window_copy_cmd_table_entry {
         command: "search-reverse",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_search_reverse,
     },
     window_copy_cmd_table_entry {
         command: "select-line",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_select_line,
     },
     window_copy_cmd_table_entry {
         command: "select-word",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_select_word,
     },
     window_copy_cmd_table_entry {
         command: "set-mark",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_set_mark,
     },
     window_copy_cmd_table_entry {
         command: "start-of-line",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_EMACS_ONLY,
         f: window_copy_cmd_start_of_line,
     },
     window_copy_cmd_table_entry {
         command: "stop-selection",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_stop_selection,
     },
     window_copy_cmd_table_entry {
         command: "toggle-position",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_NEVER,
         f: window_copy_cmd_toggle_position,
     },
     window_copy_cmd_table_entry {
         command: "top-line",
-        minargs: 0,
-        maxargs: 0,
+        args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_EMACS_ONLY,
         f: window_copy_cmd_top_line,
     },
@@ -3549,9 +3470,11 @@ pub unsafe fn window_copy_command(
     unsafe {
         let wme = wme.as_ptr();
         let data: *mut window_copy_mode_data = (*wme).data.cast();
+        let wp = (*wme).wp;
         let mut cs: window_copy_cmd_state = zeroed();
         let mut clear = window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_NEVER;
         let count = args_count(args);
+        let mut error: *mut u8 = null_mut();
 
         if count == 0 {
             return;
@@ -3564,6 +3487,7 @@ pub unsafe fn window_copy_command(
 
         cs.wme = wme;
         cs.args = args;
+        cs.wargs = null_mut();
         cs.m = m;
 
         cs.c = c;
@@ -3573,20 +3497,28 @@ pub unsafe fn window_copy_command(
         let mut action = window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING;
         for window_copy_cmd_table_i in &WINDOW_COPY_CMD_TABLE {
             if libc::streq_(command, window_copy_cmd_table_i.command) {
-                if count - 1 < window_copy_cmd_table_i.minargs
-                    || count - 1 > window_copy_cmd_table_i.maxargs
-                {
+                cs.wargs = args_parse(
+                    &raw const window_copy_cmd_table_i.args,
+                    args_values(args),
+                    count,
+                    &raw mut error,
+                );
+
+                free_(error);
+                if cs.wargs.is_null() {
                     break;
                 }
+
                 clear = window_copy_cmd_table_i.clear;
                 action = (window_copy_cmd_table_i.f)(&raw mut cs);
+                args_free(cs.wargs);
                 break;
             }
         }
 
         if libc::strncmp(command, c!("search-"), 7) != 0 && !(*data).searchmark.is_null() {
             let keys = modekey::try_from(options_get_number_(
-                (*(*(*wme).wp).window).options,
+                (*(*wp).window).options,
                 "mode-keys",
             ) as i32);
             if clear == window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_EMACS_ONLY
@@ -3606,7 +3538,7 @@ pub unsafe fn window_copy_command(
         (*wme).prefix = 1;
 
         if action == window_copy_cmd_action::WINDOW_COPY_CMD_CANCEL {
-            window_pane_reset_mode((*wme).wp);
+            window_pane_reset_mode(wp);
         } else if action == window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW {
             window_copy_redraw_screen(wme);
         }
@@ -5609,19 +5541,25 @@ pub unsafe fn window_copy_copy_buffer(
     prefix: *const u8,
     buf: *mut c_void,
     len: usize,
+    set_paste: bool,
+    set_clip: bool,
 ) {
     unsafe {
         let wp: *mut window_pane = (*wme).wp;
         let mut ctx: screen_write_ctx = zeroed();
 
-        if options_get_number_(GLOBAL_OPTIONS, "set-clipboard") != 0 {
+        if set_clip && options_get_number_(GLOBAL_OPTIONS, "set-clipboard") != 0 {
             screen_write_start_pane(&raw mut ctx, wp, null_mut());
             screen_write_setselection(&raw mut ctx, c!(""), buf.cast(), len as u32);
             screen_write_stop(&raw mut ctx);
             notify_pane(c"pane-set-clipboard", wp);
         }
 
-        paste_add(prefix, buf.cast(), len);
+        if set_paste {
+            paste_add(prefix, buf.cast(), len);
+        } else {
+            free_(buf);
+        }
     }
 }
 
@@ -5671,22 +5609,29 @@ pub unsafe fn window_copy_copy_pipe(
     s: *mut session,
     prefix: *const u8,
     cmd: *const u8,
+    set_paste: bool,
+    set_clip: bool,
 ) {
     unsafe {
         let mut len: usize = 0;
         let buf = window_copy_pipe_run(wme, s, cmd, &raw mut len);
         if !buf.is_null() {
-            window_copy_copy_buffer(wme, prefix, buf, len);
+            window_copy_copy_buffer(wme, prefix, buf, len, set_paste, set_clip);
         }
     }
 }
 
-pub unsafe fn window_copy_copy_selection(wme: *mut window_mode_entry, prefix: *const u8) {
+pub unsafe fn window_copy_copy_selection(
+    wme: *mut window_mode_entry,
+    prefix: *const u8,
+    set_paste: bool,
+    set_clip: bool,
+) {
     unsafe {
         let mut len: usize = 0;
         let buf = window_copy_get_selection(wme, &raw mut len);
         if !buf.is_null() {
-            window_copy_copy_buffer(wme, prefix, buf.cast(), len);
+            window_copy_copy_buffer(wme, prefix, buf.cast(), len, set_paste, set_clip);
         }
     }
 }
@@ -6417,7 +6362,7 @@ pub unsafe fn window_copy_cursor_previous_word(
 pub unsafe fn window_copy_cursor_prompt(
     wme: *mut window_mode_entry,
     direction: i32,
-    args: *const u8,
+    start_output: bool,
 ) {
     unsafe {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
@@ -6425,7 +6370,7 @@ pub unsafe fn window_copy_cursor_prompt(
         let gd: *mut grid = (*s).grid;
         let mut line = (*gd).hsize - (*data).oy + (*data).cy;
 
-        let line_flag = if !args.is_null() && streq_(args, "-o") {
+        let line_flag = if start_output {
             grid_line_flag::START_OUTPUT
         } else {
             grid_line_flag::START_PROMPT
