@@ -279,52 +279,63 @@ pub unsafe fn screen_redraw_cell_border(
             sy -= 1;
         }
 
-        let floating = (*wp).flags.intersects(window_pane_flags::PANE_FLOATING);
-        if !floating {
-            // Outside the window?
-            if px > sx || py > sy {
-                return 0;
-            }
+        // For floating panes, only check the pane itself.
+        if (*wp).flags.intersects(window_pane_flags::PANE_FLOATING) {
+            return screen_redraw_cell_border1(ctx, sb_pos, sb_w, wp, px, py).max(0);
+        }
 
-            // On the window border?
-            if px == sx || py == sy {
-                return 1;
-            }
+        // Outside the window or on the window border?
+        if px > sx || py > sy {
+            return 0;
+        }
+        if px == sx || py == sy {
+            return 1;
         }
 
         // If checking a cell from a tiled pane, ignore floating panes because two side-by-side or
         // top-bottom panes share a border which is used to do split colouring. Essentially, treat
         // all tiled panes as being in a single z-index.
-        //
-        // If checking a cell from a floating pane, only check cells from this floating pane, again,
-        // essentially only this z-index.
-        let (pxl, pyl) = (px as i64, py as i64);
         for wp2 in tailq_foreach::<_, discr_zentry>(&raw mut (*w).z_index).map(NonNull::as_ptr) {
-            if !window_pane_visible(wp2)
-                || (!floating && (*wp2).flags.intersects(window_pane_flags::PANE_FLOATING))
-                || (floating && wp2 != wp)
-            {
+            if !window_pane_visible(wp2) || (*wp2).flags.intersects(window_pane_flags::PANE_FLOATING) {
                 continue;
             }
-            let (xoff, yoff) = ((*wp2).xoff as i64, (*wp2).yoff as i64);
-            let (psx, psy) = ((*wp2).sx as i64, (*wp2).sy as i64);
-            if sb_pos == PANE_SCROLLBARS_LEFT {
-                if (pxl < xoff - 1 - sb_w || pxl > xoff + psx) && (pyl < yoff - 1 || pyl > yoff + psy)
-                {
-                    continue;
-                }
-            } else if (pxl < xoff - 1 || pxl > xoff + psx + sb_w) && (pyl < yoff - 1 || pyl > yoff + psy)
-            {
-                // PANE_SCROLLBARS_RIGHT or off.
-                continue;
-            }
-            match screen_redraw_pane_border(ctx, wp2, px, py) {
-                screen_redraw_border_type::SCREEN_REDRAW_INSIDE => return 0,
-                screen_redraw_border_type::SCREEN_REDRAW_OUTSIDE => (),
-                _ => return 1,
+            let n = screen_redraw_cell_border1(ctx, sb_pos, sb_w, wp2, px, py);
+            if n != -1 {
+                return n;
             }
         }
         0
+    }
+}
+
+/// Check a single cell position against the pane `wp`: 0 if it is inside the pane, 1 if it is on
+/// the border, -1 if it is not near the pane.
+unsafe fn screen_redraw_cell_border1(
+    ctx: *mut screen_redraw_ctx,
+    sb_pos: i32,
+    sb_w: i64,
+    wp: *mut window_pane,
+    px: i32,
+    py: i32,
+) -> i32 {
+    unsafe {
+        let (xoff, yoff) = ((*wp).xoff as i64, (*wp).yoff as i64);
+        let (psx, psy) = ((*wp).sx as i64, (*wp).sy as i64);
+        let (pxl, pyl) = (px as i64, py as i64);
+
+        if sb_pos == PANE_SCROLLBARS_LEFT {
+            if (pxl < xoff - 1 - sb_w || pxl > xoff + psx) && (pyl < yoff - 1 || pyl > yoff + psy) {
+                return -1;
+            }
+        } else if (pxl < xoff - 1 || pxl > xoff + psx + sb_w) && (pyl < yoff - 1 || pyl > yoff + psy) {
+            // PANE_SCROLLBARS_RIGHT or off.
+            return -1;
+        }
+        match screen_redraw_pane_border(ctx, wp, px, py) {
+            screen_redraw_border_type::SCREEN_REDRAW_INSIDE => 0,
+            screen_redraw_border_type::SCREEN_REDRAW_OUTSIDE => -1,
+            _ => 1,
+        }
     }
 }
 
@@ -1022,6 +1033,15 @@ unsafe fn screen_redraw_draw_border_arrows(
             return;
         }
 
+        // Only the active floating pane has arrows, and no floating pane has them if a tiled
+        // pane is active.
+        if wp != active
+            && ((*active).flags.intersects(window_pane_flags::PANE_FLOATING)
+                || (*wp).flags.intersects(window_pane_flags::PANE_FLOATING))
+        {
+            return;
+        }
+
         if !matches!(
             pane_border_indicator::try_from(options_get_number_(oo, "pane-border-indicators") as i32),
             Ok(pane_border_indicator::PANE_BORDER_ARROWS | pane_border_indicator::PANE_BORDER_BOTH)
@@ -1268,6 +1288,10 @@ pub unsafe fn screen_redraw_get_visible_ranges(
 ) -> visible_ranges {
     unsafe {
         // Cut the width to the window (C wraps when px is beyond it).
+        // A line below the window has no visible cells.
+        if !base_wp.is_null() && py >= (*(*base_wp).window).sy {
+            return visible_ranges { ranges: Vec::new() };
+        }
         let width = match (base_wp.is_null(), r) {
             (false, None) => width.min((*(*base_wp).window).sx.saturating_sub(px)),
             _ => width,
