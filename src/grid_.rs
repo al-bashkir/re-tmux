@@ -227,8 +227,20 @@ unsafe fn grid_clear_cell(gd: *mut grid, px: c_uint, py: c_uint, bg: c_uint) {
     unsafe {
         let gl = (*gd).linedata.add(py as usize);
         let gce = (*gl).celldata.add(px as usize);
+        let old_offset = (*gce).union_.offset;
+        let had_extd = (*gce).flags.intersects(grid_flag::EXTENDED);
+
         std::ptr::copy_nonoverlapping(&raw const GRID_CLEARED_ENTRY, gce, 1);
-        if bg != 8 {
+        if had_extd && old_offset < (*gl).extdsize {
+            // Reuse the extended entry, so that cells which are cleared again and again do not
+            // use more and more of them (they are only compacted when scrolled off screen).
+            (*gce).flags |= grid_flag::EXTENDED;
+            (*gce).union_.offset = old_offset;
+            let gee = grid_extended_cell(gl, gce, &raw const GRID_CLEARED_CELL);
+            if bg != 8 {
+                (*gee).bg = bg as i32;
+            }
+        } else if bg != 8 {
             if (bg & COLOUR_FLAG_RGB as u32) != 0 {
                 grid_get_extended_cell(gl, gce, (*gce).flags);
                 let gee = grid_extended_cell(gl, gce, &raw const GRID_CLEARED_CELL);
@@ -542,9 +554,12 @@ unsafe fn grid_expand_line(gd: *mut grid, py: c_uint, mut sx: c_uint, bg: c_uint
             sx = (*gd).sx;
         }
 
-        (*gl).celldata = xreallocarray_((*gl).celldata, sx as usize).as_ptr();
+        // The new entries must be zero: grid_clear_cell looks at the old entry.
+        let old_cellsize = (*gl).cellsize;
+        (*gl).celldata =
+            xrecallocarray__((*gl).celldata, old_cellsize as usize, sx as usize).as_ptr();
 
-        for xx in (*gl).cellsize..sx {
+        for xx in old_cellsize..sx {
             grid_clear_cell(gd, xx, py, bg);
         }
         (*gl).cellsize = sx;
@@ -1868,6 +1883,40 @@ mod tests {
                 let line = (*gd).linedata.add(y as usize);
                 assert!((*line).celldata.is_null(), "line {y} keeps stale cells");
             }
+            grid_destroy(gd);
+        }
+    }
+
+    /// A cell which is cleared again and again keeps its extended entry (they are only
+    /// compacted when a line scrolls off), with every kind of background.
+    #[test]
+    fn clearing_cells_reuses_the_extended_entries() {
+        // SAFETY: the grid is created and destroyed here; the cells used are inside its line.
+        unsafe {
+            let gd = grid_create(10, 2, 0);
+            let gl = (*gd).linedata;
+            let rgb = COLOUR_FLAG_RGB as u32 | 0x102030;
+            let mut gc: grid_cell = zeroed();
+
+            for _ in 0..50 {
+                grid_clear(gd, 2, 0, 3, 1, rgb);
+            }
+            assert_eq!((*gl).extdsize, 3);
+            grid_get_cell(gd, 3, 0, &raw mut gc);
+            assert_eq!(gc.bg, rgb as i32);
+
+            grid_clear(gd, 2, 0, 3, 1, 4);
+            assert_eq!((*gl).extdsize, 3);
+            grid_get_cell(gd, 3, 0, &raw mut gc);
+            assert_eq!(gc.bg, 4);
+
+            grid_clear(gd, 2, 0, 3, 1, 8);
+            assert_eq!((*gl).extdsize, 3);
+            grid_get_cell(gd, 3, 0, &raw mut gc);
+            assert_eq!(gc.bg, 8);
+
+            grid_clear(gd, 2, 0, 3, 1, rgb);
+            assert_eq!((*gl).extdsize, 3);
             grid_destroy(gd);
         }
     }
