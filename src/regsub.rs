@@ -44,7 +44,7 @@ pub unsafe fn regsub_expand(
     unsafe {
         let mut cp = with;
         while *cp != b'\0' {
-            if *cp == b'\\' {
+            if *cp == b'\\' && *cp.add(1) != b'\0' {
                 cp = cp.add(1);
                 if *cp >= b'0' as _ && *cp <= b'9' as _ {
                     let i = (*cp - b'0') as u32;

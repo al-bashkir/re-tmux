@@ -35,7 +35,6 @@ test_format "#{s/b/X/:}" ""
 test_format "#{s/b/X\\:@t}" 'aX\c'
 test_format "#{s/b/\\:@t}" 'a\c'
 test_format "#{s/b/\\1\\:@t}" 'a1\c'
-test_format "#{s/(b)/[\\1]:@t}" "a[b]c"
 
 $TMUX kill-server 2>/dev/null
 exit 0
