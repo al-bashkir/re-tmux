@@ -3640,49 +3640,52 @@ pub unsafe fn tty_window_default_style(gc: *mut grid_cell, wp: *mut window_pane)
     }
 }
 
-pub unsafe fn tty_default_colours(gc: *mut grid_cell, wp: *mut window_pane) {
+unsafe fn tty_style_changed(wp: *mut window_pane) {
     unsafe {
         let oo = (*wp).options;
 
-        memcpy__(gc, &raw const GRID_DEFAULT_CELL);
+        // log_debug("%%%u: style changed", (*wp).id);
+        (*wp).flags &= !window_pane_flags::PANE_STYLECHANGED;
 
+        let ft = format_create(
+            null_mut(),
+            null_mut(),
+            (FORMAT_PANE | (*wp).id) as i32,
+            format_flags::FORMAT_NOJOBS,
+        );
+        format_defaults(ft, null_mut(), None, None, NonNull::new(wp));
+
+        tty_window_default_style(&raw mut (*wp).cached_active_gc, wp);
+        style_add(
+            &raw mut (*wp).cached_active_gc,
+            oo,
+            c!("window-active-style"),
+            ft,
+        );
+
+        tty_window_default_style(&raw mut (*wp).cached_gc, wp);
+        style_add(&raw mut (*wp).cached_gc, oo, c!("window-style"), ft);
+
+        format_free(ft);
+    }
+}
+
+pub unsafe fn tty_default_colours(gc: *mut grid_cell, wp: *mut window_pane) {
+    unsafe {
         if (*wp).flags.intersects(window_pane_flags::PANE_STYLECHANGED) {
-            // log_debug("%%%u: style changed", (*wp).id);
-            (*wp).flags &= !window_pane_flags::PANE_STYLECHANGED;
-
-            let ft = format_create(
-                null_mut(),
-                null_mut(),
-                (FORMAT_PANE | (*wp).id) as i32,
-                format_flags::FORMAT_NOJOBS,
-            );
-            format_defaults(ft, null_mut(), None, None, NonNull::new(wp));
-            tty_window_default_style(&raw mut (*wp).cached_active_gc, wp);
-            style_add(
-                &raw mut (*wp).cached_active_gc,
-                oo,
-                c!("window-active-style"),
-                ft,
-            );
-            tty_window_default_style(&raw mut (*wp).cached_gc, wp);
-            style_add(&raw mut (*wp).cached_gc, oo, c!("window-style"), ft);
-            format_free(ft);
+            tty_style_changed(wp);
         }
 
-        if (*gc).fg == 8 {
-            if wp == (*(*wp).window).active && (*wp).cached_active_gc.fg != 8 {
-                (*gc).fg = (*wp).cached_active_gc.fg;
-            } else {
-                (*gc).fg = (*wp).cached_gc.fg;
-            }
+        memcpy__(gc, &raw const GRID_DEFAULT_CELL);
+        if wp == (*(*wp).window).active && (*wp).cached_active_gc.fg != 8 {
+            (*gc).fg = (*wp).cached_active_gc.fg;
+        } else {
+            (*gc).fg = (*wp).cached_gc.fg;
         }
-
-        if (*gc).bg == 8 {
-            if wp == (*(*wp).window).active && (*wp).cached_active_gc.bg != 8 {
-                (*gc).bg = (*wp).cached_active_gc.bg;
-            } else {
-                (*gc).bg = (*wp).cached_gc.bg;
-            }
+        if wp == (*(*wp).window).active && (*wp).cached_active_gc.bg != 8 {
+            (*gc).bg = (*wp).cached_active_gc.bg;
+        } else {
+            (*gc).bg = (*wp).cached_gc.bg;
         }
     }
 }

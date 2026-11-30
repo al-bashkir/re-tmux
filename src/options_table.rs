@@ -167,7 +167,7 @@ pub const OPTIONS_TABLE_STATUS_FORMAT2: *const u8 = concat!(
     "#{E:pane-status-style}",
     "]",
     "#[push-default]",
-    "#P[#{pane_width}x#{pane_height}]",
+    "#{T:window-pane-status-format}",
     "#[pop-default]",
     "#[norange list=on default]  ",
     ",",
@@ -178,7 +178,7 @@ pub const OPTIONS_TABLE_STATUS_FORMAT2: *const u8 = concat!(
     "}",
     "]",
     "#[push-default]",
-    "#P[#{pane_width}x#{pane_height}]*",
+    "#{T:window-pane-current-status-format}",
     "#[pop-default]",
     "#[norange list=on default] ",
     "}\0"
@@ -266,7 +266,7 @@ macro_rules! options_table_window_hook {
     };
 }
 
-pub static OPTIONS_TABLE: [options_table_entry; 219] = [
+pub static OPTIONS_TABLE: [options_table_entry; 221] = [
     options_table_entry {
         name: "backspace",
         type_: options_table_type::OPTIONS_TABLE_KEY,
@@ -1624,6 +1624,22 @@ pub static OPTIONS_TABLE: [options_table_entry; 219] = [
         flags: OPTIONS_TABLE_IS_STYLE,
         separator: c!(","),
         text: c!("Default style of the active pane."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "window-pane-current-status-format",
+        type_: options_table_type::OPTIONS_TABLE_STRING,
+        scope: OPTIONS_TABLE_WINDOW,
+        default_str: Some("#P:[#T]#{?pane_flags,#{pane_flags}, }"),
+        text: c!("Format of the current window pane in the status line."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "window-pane-status-format",
+        type_: options_table_type::OPTIONS_TABLE_STRING,
+        scope: OPTIONS_TABLE_WINDOW,
+        default_str: Some("#P:[#T]#{?pane_flags,#{pane_flags}, }"),
+        text: c!("Format of window panes in the status line, except the current pane."),
         ..options_table_entry::const_default()
     },
     options_table_entry {

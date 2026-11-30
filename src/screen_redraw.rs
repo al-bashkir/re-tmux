@@ -643,15 +643,12 @@ pub unsafe fn screen_redraw_make_pane_status(
         );
 
         let wp = wp.as_ptr();
-        let (border_option, border_name) = if wp == server_client_get_pane(c) {
-            ("pane-active-border-style", c!("pane-active-border-style"))
+        let border_name = if wp == server_client_get_pane(c) {
+            c!("pane-active-border-style")
         } else {
-            ("pane-border-style", c!("pane-border-style"))
+            c!("pane-border-style")
         };
-        style_apply(&mut gc, (*w).options, border_name, ft);
-        if !options_get_only((*wp).options, border_option).is_null() {
-            style_add(&mut gc, (*wp).options, border_name, ft);
-        }
+        style_apply(&mut gc, (*wp).options, border_name, ft);
         let fmt = options_get_string_((*wp).options, "pane-border-format");
 
         let expanded = format_expand_time(ft, fmt);
@@ -967,36 +964,29 @@ pub unsafe fn screen_redraw_draw_borders_style(
     unsafe {
         let c = (*ctx).c;
         let s = (*c).session;
-        let w = (*(*s).curw).window;
         let active = server_client_get_pane(c);
 
         // The style of the border and of the active border are cached apart: the cells of one
         // pane can be both.
-        let (flag, gc, border_opt, border_name) =
-            if screen_redraw_check_is(ctx, x as i32, y as i32, active) {
-                (
-                    &raw mut (*wp).active_border_gc_set,
-                    &raw mut (*wp).active_border_gc,
-                    "pane-active-border-style",
-                    c!("pane-active-border-style"),
-                )
-            } else {
-                (
-                    &raw mut (*wp).border_gc_set,
-                    &raw mut (*wp).border_gc,
-                    "pane-border-style",
-                    c!("pane-border-style"),
-                )
-            };
+        let (flag, gc, border_name) = if screen_redraw_check_is(ctx, x as i32, y as i32, active) {
+            (
+                &raw mut (*wp).active_border_gc_set,
+                &raw mut (*wp).active_border_gc,
+                c!("pane-active-border-style"),
+            )
+        } else {
+            (
+                &raw mut (*wp).border_gc_set,
+                &raw mut (*wp).border_gc,
+                c!("pane-border-style"),
+            )
+        };
 
         if *flag == 0 {
             let ft = format_create_defaults(null_mut(), c, s, (*s).curw, wp);
 
-            // The window style, and then the style set for the pane (new-pane -S, set-option -p).
-            style_apply(gc, (*w).options, border_name, ft);
-            if !options_get_only((*wp).options, border_opt).is_null() {
-                style_add(gc, (*wp).options, border_name, ft);
-            }
+            // The pane options inherit the window value.
+            style_apply(gc, (*wp).options, border_name, ft);
 
             format_free(ft);
             *flag = 1;
@@ -1277,6 +1267,11 @@ pub unsafe fn screen_redraw_get_visible_ranges(
     r: Option<&visible_ranges>,
 ) -> visible_ranges {
     unsafe {
+        // Cut the width to the window (C wraps when px is beyond it).
+        let width = match (base_wp.is_null(), r) {
+            (false, None) => width.min((*(*base_wp).window).sx.saturating_sub(px)),
+            _ => width,
+        };
         let mut r = match r {
             Some(r) => r.clone(),
             None => visible_ranges {
