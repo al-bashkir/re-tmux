@@ -1410,6 +1410,7 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
                         .flags
                         .intersects(tty_flags::TTY_WAITFG | tty_flags::TTY_WAITBG)
                         || !(*tty).flags.contains(TTY_ALL_REQUEST_FLAGS)
+                        || !tailq_empty(&raw mut (*c).input_requests)
                     {
                         log_debug!("{}: increasing delay for active query", _s((*c).name));
                         delay = delay.max(500);
