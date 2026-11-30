@@ -287,6 +287,10 @@ pub unsafe fn popup_draw_cb(c: *mut client, data: *mut c_void, rctx: *mut screen
         popup_reapply_styles(pd);
 
         screen_init(s.as_mut_ptr(), (*pd).sx, (*pd).sy, 0);
+        if !(*pd).s.hyperlinks.is_null() {
+            hyperlinks_free((*s.as_ptr()).hyperlinks);
+            (*s.as_mut_ptr()).hyperlinks = hyperlinks_copy((*pd).s.hyperlinks);
+        }
         screen_write_start(ctx.as_mut_ptr(), s.as_mut_ptr());
         screen_write_clearscreen(ctx.as_mut_ptr(), 8);
 
