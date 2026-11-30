@@ -164,10 +164,10 @@ thread_local! {
 }
 
 /// The most codepoints one entry of the codepoint-widths option may give (C has no limit and
-/// would loop up to WCHAR_MAX times).
+/// would loop up to `WCHAR_MAX` times).
 const UTF8_WIDTH_RANGE_LIMIT: wchar_t = 0x110000;
 
-/// Parse the hex digits of `U+hex`: not zero and not above WCHAR_MAX.
+/// Parse the hex digits of `U+hex`: not zero and not above `WCHAR_MAX`.
 fn utf8_parse_width_codepoint(hex: &[u8]) -> Option<wchar_t> {
     if hex.is_empty() || !hex.iter().all(u8::is_ascii_hexdigit) {
         return None;

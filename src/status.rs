@@ -624,7 +624,7 @@ unsafe fn status_prompt_area(c: *mut client) -> (u32, u32) {
     }
 }
 
-/// Escape # characters in a string so format_draw treats them as literal.
+/// Escape # characters in a string so `format_draw` treats them as literal.
 fn status_prompt_escape(s: &str) -> String {
     s.replace('#', "##")
 }
