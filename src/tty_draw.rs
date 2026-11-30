@@ -41,7 +41,11 @@ unsafe fn tty_draw_line_clear(
         }
 
         // If genuine BCE is available, can try escape sequences.
-        if !wrapped && nx >= 10 && !tty_fake_bce(tty, defaults, bg) {
+        if (*(*tty).client).overlay_check.is_none()
+            && !wrapped
+            && nx >= 10
+            && !tty_fake_bce(tty, defaults, bg)
+        {
             // Off the end of the line, use EL if available.
             if px.saturating_add(nx) >= (*tty).sx && tty_term_has((*tty).term, tty_code_code::TTYC_EL)
             {
@@ -65,7 +69,9 @@ unsafe fn tty_draw_line_clear(
             }
         }
 
-        // Couldn't use an escape sequence, use spaces.
+        // Couldn't use an escape sequence, use spaces. C clips the clear to the visible ranges
+        // here; the Rust callers pass a visible range already (tty_draw_line_visible), and
+        // clipping twice moves the edge of a cut wide character.
         if px != 0 || !wrapped {
             tty_cursor(tty, px, py);
         }
