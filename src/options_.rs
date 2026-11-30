@@ -1128,7 +1128,7 @@ pub unsafe fn options_string_to_style(
         log_debug!("{}: {} is '{}'", _s(__func__), name, _s(s));
 
         style_set(&mut (*o).style, &GRID_DEFAULT_CELL);
-        (*o).cached = cstr_to_str(s).contains("#{") as i32;
+        (*o).cached = !cstr_to_str(s).contains("#{") as i32;
 
         if !ft.is_null() && (*o).cached == 0 {
             let expanded = format_expand(ft, s);
