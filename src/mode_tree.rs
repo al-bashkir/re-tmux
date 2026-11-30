@@ -1189,6 +1189,8 @@ pub unsafe fn mode_tree_display_menu(
             mtm.cast(),
         ) != 0
         {
+            mode_tree_remove_ref(mtd);
+            free_(mtm);
             menu_free(menu);
         }
     }
