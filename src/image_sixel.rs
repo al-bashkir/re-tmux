@@ -205,31 +205,35 @@ unsafe fn sixel_parse_colour(si: *mut sixel_image, cp: *const u8, end: *const u8
             log_debug!("sixel_parse_colour: missing ;");
             return null_mut();
         }
-        let r = libc::strtoul(endptr.add(1), &raw mut endptr, 10) as u32;
+        let c1 = libc::strtoul(endptr.add(1), &raw mut endptr, 10) as u32;
         if endptr.cast_const() == last || *endptr != b';' {
             log_debug!("sixel_parse_colour: missing ;");
             return null_mut();
         }
-        let g = libc::strtoul(endptr.add(1), &raw mut endptr, 10) as u32;
+        let c2 = libc::strtoul(endptr.add(1), &raw mut endptr, 10) as u32;
         if endptr.cast_const() == last || *endptr != b';' {
             log_debug!("sixel_parse_colour: missing ;");
             return null_mut();
         }
-        let b = libc::strtoul(endptr.add(1), &raw mut endptr, 10) as u32;
+        let c3 = libc::strtoul(endptr.add(1), &raw mut endptr, 10) as u32;
         if endptr.cast_const() != last {
             log_debug!("sixel_parse_colour: missing ;");
             return null_mut();
         }
 
-        if type_ != 1 && type_ != 2 {
-            log_debug!("sixel_parse_colour: invalid type_ {}", type_);
+        // The first component of the HLS space (type 1) is a hue up to 360.
+        if (type_ != 1 && type_ != 2)
+            || (type_ == 1 && (c1 > 360 || c2 > 100 || c3 > 100))
+            || (type_ == 2 && (c1 > 100 || c2 > 100 || c3 > 100))
+        {
+            log_debug!("sixel_parse_colour: invalid color {type_};{c1};{c2};{c3}");
             return null_mut();
         }
 
         if c as usize + 1 > (*si).colours.len() {
             (*si).colours.resize(c as usize + 1, 0);
         }
-        (&mut *(*si).colours)[c as usize] = (type_ << 24) | (r << 16) | (g << 8) | b;
+        (&mut *(*si).colours)[c as usize] = (type_ << 25) | (c1 << 16) | (c2 << 8) | c3;
         last
     }
 }
@@ -573,8 +577,8 @@ fn sixel_print_data(
             format!(
                 "#{};{};{};{};{}",
                 i,
-                c >> 24,
-                (c >> 16) & 0xff,
+                c >> 25,
+                (c >> 16) & 0x1ff,
                 (c >> 8) & 0xff,
                 c & 0xff
             )
@@ -694,7 +698,7 @@ mod tests {
     /// Print a grid of colour registers plus one (0 for none) with `n` registers.
     fn print_grid(grid: &[&[u32]], n: usize, height: u32) -> Vec<u8> {
         let width = grid.first().map_or(0, |row| row.len()) as u32;
-        let colours = vec![0x0100_0000; n];
+        let colours = vec![0x0200_0000; n];
         sixel_print_data(width, height, 0, Some((width, height)), &colours, |x, y| {
             grid.get(y as usize)
                 .and_then(|row| row.get(x as usize))
@@ -771,13 +775,13 @@ mod tests {
 
     #[test]
     fn p2_and_raster_attributes_are_optional() {
-        let out = sixel_print_data(2, 6, 1, None, &[0x0100_0000], |_, _| 1);
+        let out = sixel_print_data(2, 6, 1, None, &[0x0200_0000], |_, _| 1);
         assert!(
             out.starts_with(b"\x1bP0;1q#0;1;0;0;0"),
             "{:?}",
             String::from_utf8_lossy(&out)
         );
-        let out = sixel_print_data(2, 6, 0, Some((2, 3)), &[0x0100_0000], |_, _| 1);
+        let out = sixel_print_data(2, 6, 0, Some((2, 3)), &[0x0200_0000], |_, _| 1);
         assert!(
             out.starts_with(b"\x1bP0;0q\"1;1;2;3#0"),
             "{:?}",
