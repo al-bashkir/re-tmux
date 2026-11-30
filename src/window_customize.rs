@@ -511,6 +511,8 @@ unsafe fn window_customize_build_keys(
                 let expanded = format_expand(ft, filter);
                 if !format_true(expanded) {
                     free_(expanded);
+                    // The loop must go on to the next binding (it did not, and never ended).
+                    bd = key_bindings_next(kt, bd);
                     continue;
                 }
                 free_(expanded);
