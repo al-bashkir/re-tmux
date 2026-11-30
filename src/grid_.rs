@@ -405,10 +405,16 @@ pub unsafe fn grid_compare(ga: *mut grid, gb: *mut grid) -> c_int {
 unsafe fn grid_trim_history(gd: *mut grid, ny: c_uint) {
     unsafe {
         grid_free_lines(gd, 0, ny);
+        let remaining = (*gd).hsize + (*gd).sy - ny;
         libc::memmove(
             (*gd).linedata as *mut c_void,
             (*gd).linedata.add(ny as usize) as *const c_void,
-            ((*gd).hsize + (*gd).sy - ny) as usize * size_of::<grid_line>(),
+            remaining as usize * size_of::<grid_line>(),
+        );
+        libc::memset(
+            (*gd).linedata.add(remaining as usize) as *mut c_void,
+            0,
+            ny as usize * size_of::<grid_line>(),
         );
     }
 }
@@ -1824,6 +1830,35 @@ mod tests {
 
             grid_reflow(gd, 20);
 
+            grid_destroy(gd);
+        }
+    }
+
+    /// Trimming the history clears the entries that the moved lines leave behind.
+    #[test]
+    fn trim_history_clears_the_vacated_lines() {
+        // SAFETY: the grid is created and destroyed here; every index used is
+        // inside the hsize + sy lines of the grid.
+        unsafe {
+            let gd = grid_create(10, 2, 100);
+            let mut gc: grid_cell = zeroed();
+            memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
+            utf8_set(&raw mut gc.data, b'a');
+            for _ in 0..4 {
+                grid_scroll_history(gd, 8);
+            }
+            for y in 0..(*gd).hsize + (*gd).sy {
+                grid_set_cell(gd, 0, y, &gc);
+            }
+
+            let total = (*gd).hsize + (*gd).sy;
+            grid_trim_history(gd, 3);
+            (*gd).hsize -= 3;
+
+            for y in total - 3..total {
+                let line = (*gd).linedata.add(y as usize);
+                assert!((*line).celldata.is_null(), "line {y} keeps stale cells");
+            }
             grid_destroy(gd);
         }
     }
