@@ -883,6 +883,10 @@ pub unsafe fn control_discard(c: *mut client) {
 pub unsafe fn control_stop(c: *mut client) {
     unsafe {
         let cs = (*c).control_state;
+        if cs.is_null() {
+            return;
+        }
+
         if !(*c).flags.intersects(client_flag::CONTROLCONTROL) {
             bufferevent_free((*cs).write_event);
         }
@@ -1270,6 +1274,24 @@ pub unsafe fn control_remove_sub(c: *mut client, name: *mut u8) {
         }
         if rb_empty(&raw mut (*cs).subs) {
             evtimer_del(&raw mut (*cs).subs_timer);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A control client that is stopped before control_start made its state (it was lost while
+    // identifying) has no control_state: stopping it does nothing.
+    #[test]
+    fn control_stop_without_state() {
+        // SAFETY: a zeroed client has no state, no peer and no events.
+        unsafe {
+            let mut c: client = zeroed();
+            c.flags = client_flag::CONTROL;
+            control_stop(&raw mut c);
+            assert!(c.control_state.is_null());
         }
     }
 }

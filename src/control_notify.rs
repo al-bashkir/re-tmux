@@ -16,7 +16,9 @@ use crate::*;
 
 macro_rules! CONTROL_SHOULD_NOTIFY_CLIENT {
     ($c:expr) => {
-        !$c.is_null() && (*$c).flags.intersects(client_flag::CONTROL)
+        !$c.is_null()
+            && (*$c).flags.intersects(client_flag::CONTROL)
+            && !(*$c).control_state.is_null()
     };
 }
 
