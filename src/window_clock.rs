@@ -138,6 +138,27 @@ pub static WINDOW_CLOCK_TABLE: [[[u8; 5]; 5]; 14] = [
     ],
 ];
 
+/// Start the timer for the next second.
+unsafe fn window_clock_start_timer(wme: NonNull<window_mode_entry>) {
+    unsafe {
+        let data = (*wme.as_ptr()).data as *mut window_clock_mode_data;
+        let mut ts: libc::timespec = zeroed();
+
+        libc::clock_gettime(libc::CLOCK_REALTIME, &raw mut ts);
+        let delay = 1_000_000 - (ts.tv_nsec as i64 / 1000);
+
+        let mut tv = timeval {
+            tv_sec: delay / 1_000_000,
+            tv_usec: delay % 1_000_000,
+        };
+        if tv.tv_sec < 0 || (tv.tv_sec == 0 && tv.tv_usec <= 0) {
+            tv.tv_sec = 1;
+            tv.tv_usec = 0;
+        }
+        evtimer_add(&raw mut (*data).timer, &tv);
+    }
+}
+
 pub unsafe extern "C-unwind" fn window_clock_timer_callback(
     _fd: i32,
     _events: i16,
@@ -149,28 +170,20 @@ pub unsafe extern "C-unwind" fn window_clock_timer_callback(
         let mut now: libc::tm = zeroed();
         let mut then: libc::tm = zeroed();
         let mut t: time_t;
-        let tv: timeval = timeval {
-            tv_sec: 1,
-            tv_usec: 0,
-        };
 
         evtimer_del(&raw mut (*data).timer);
-        evtimer_add(&raw mut (*data).timer, &tv);
-
-        if tailq_first(&raw mut (*wp).modes) != wme.as_ptr() {
-            return;
-        }
 
         t = libc::time(null_mut());
         libc::gmtime_r(&raw mut t, &raw mut now);
         libc::gmtime_r(&raw mut (*data).tim, &raw mut then);
-        if now.tm_sec == then.tm_sec {
-            return;
-        }
-        (*data).tim = t;
 
-        window_clock_draw_screen(wme);
-        (*wp).flags |= window_pane_flags::PANE_REDRAW;
+        if now.tm_sec != then.tm_sec {
+            (*data).tim = t;
+            window_clock_draw_screen(wme);
+            (*wp).flags |= window_pane_flags::PANE_REDRAW;
+        }
+
+        window_clock_start_timer(wme);
     }
 }
 
@@ -181,11 +194,6 @@ pub unsafe fn window_clock_init(
 ) -> *mut screen {
     unsafe {
         let wp: *mut window_pane = (*wme.as_ptr()).wp;
-        let mut tv = timeval {
-            tv_sec: 1,
-            tv_usec: 0,
-        };
-
         let data = Box::leak(Box::new(window_clock_mode_data {
             screen: zeroed(),
             tim: libc::time(null_mut()),
@@ -194,9 +202,9 @@ pub unsafe fn window_clock_init(
         (*wme.as_ptr()).data = data.cast();
 
         evtimer_set(&raw mut (*data).timer, window_clock_timer_callback, wme);
-        evtimer_add(&raw mut (*data).timer, &raw mut tv);
+        window_clock_start_timer(wme);
 
-        let s = &raw mut (*data).screen;
+        let s =&raw mut (*data).screen;
         screen_init(
             s,
             screen_size_x(&raw mut (*wp).base),
