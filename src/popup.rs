@@ -52,6 +52,10 @@ pub struct popup_data {
     pub defaults: grid_cell,
     pub palette: colour_palette,
 
+    /// Set by `popup_display` and dropped by `popup_free_cb`.
+    pub r: visible_ranges,
+    pub or: [visible_ranges; 2],
+
     pub job: *mut job,
     pub ictx: *mut input_ctx,
     pub status: i32,
@@ -195,55 +199,51 @@ pub unsafe fn popup_check_cb(
     px: u32,
     py: u32,
     nx: u32,
-    r: *mut overlay_ranges,
-) {
+) -> *mut visible_ranges {
     unsafe {
         let pd = data.cast::<popup_data>();
-        let mut or = MaybeUninit::<[overlay_ranges; 2]>::uninit();
-        let or: *mut overlay_ranges = or.as_mut_ptr().cast();
-
-        let mut k = 0;
+        let r = &raw mut (*pd).r;
 
         if !(*pd).md.is_null() {
-            // Check each returned range for the menu against the popup
-            menu_check_cb(c, (*pd).md.cast(), px, py, nx, r);
+            // Work out the visible ranges for the menu (that is, the ranges not covered by the
+            // menu). A menu has at most two ranges and we rely on this being the case.
+            let mr = menu_check_cb(c, (*pd).md.cast(), px, py, nx);
+            if (*mr).ranges.len() > 2 {
+                fatalx("too many menu ranges");
+            }
 
-            for i in 0..2 {
+            // Walk the ranges still visible under the menu and check if each is visible under
+            // the popup as well. At most there can be three ranges in total if popup and menu do
+            // not intersect.
+            for (i, mrr) in (*mr).ranges.iter().enumerate() {
                 server_client_overlay_range(
                     (*pd).px,
                     (*pd).py,
                     (*pd).sx,
                     (*pd).sy,
-                    (*r).px[i],
+                    mrr.px,
                     py,
-                    (*r).nx[i],
-                    or.add(i),
+                    mrr.nx,
+                    &mut (*pd).or[i],
                 );
             }
 
-            // or has up to OVERLAY_MAX_RANGES non-overlapping ranges,
-            // ordered from left to right. Collect them in the output.
-            for i in 0..2 {
-                // Each or[i] only has 2 ranges
-                for j in 0..2 {
-                    if (*or.add(i)).nx[j] > 0 {
-                        (*r).px[k] = (*or.add(i)).px[j];
-                        (*r).nx[k] = (*or.add(i)).nx[j];
-                        k += 1;
+            // We now have non-overlapping ranges from left to right. Combine them together into
+            // the output.
+            (*r).ranges.clear();
+            for or in &(&(*pd).or)[..(*mr).ranges.len()] {
+                for orr in or.ranges.iter().filter(|orr| orr.nx != 0) {
+                    if (*r).ranges.len() >= 3 {
+                        fatalx("too many popup & menu ranges");
                     }
+                    (*r).ranges.push(*orr);
                 }
             }
-
-            // Zero remaining ranges if any
-            for i in k..OVERLAY_MAX_RANGES {
-                (*r).px[i] = 0;
-                (*r).nx[i] = 0;
-            }
-
-            return;
+            return r;
         }
 
-        server_client_overlay_range((*pd).px, (*pd).py, (*pd).sx, (*pd).sy, px, py, nx, r);
+        server_client_overlay_range((*pd).px, (*pd).py, (*pd).sx, (*pd).sy, px, py, nx, &mut *r);
+        r
     }
 }
 
@@ -330,7 +330,7 @@ pub unsafe fn popup_draw_cb(c: *mut client, data: *mut c_void, rctx: *mut screen
         }
 
         for i in 0..(*pd).sy {
-            tty_draw_line(
+            tty_draw_line_visible(
                 tty,
                 s.as_mut_ptr(),
                 0,
@@ -383,6 +383,8 @@ pub fn popup_free_cb(c: *mut client, data: *mut c_void) {
         }
         input_free((*pd).ictx);
 
+        std::ptr::drop_in_place(&raw mut (*pd).r);
+        std::ptr::drop_in_place(&raw mut (*pd).or);
         screen_free(&mut (*pd).s);
         colour_palette_free(Some(&mut (*pd).palette));
 
@@ -932,6 +934,8 @@ pub unsafe fn popup_display(
         }
 
         let pd = xcalloc1::<popup_data>() as *mut popup_data;
+        std::ptr::write(&raw mut (*pd).r, visible_ranges::default());
+        std::ptr::write(&raw mut (*pd).or, Default::default());
         (*pd).item = item;
         (*pd).flags = flags;
         if !title.is_null() {

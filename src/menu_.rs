@@ -43,6 +43,8 @@ pub struct menu_data {
 
     pub fs: cmd_find_state,
     pub s: screen,
+    /// Set by `menu_prepare` and dropped by `menu_free_cb`.
+    pub r: visible_ranges,
 
     pub px: u32,
     pub py: u32,
@@ -212,8 +214,7 @@ pub unsafe fn menu_check_cb(
     px: u32,
     py: u32,
     nx: u32,
-    r: *mut overlay_ranges,
-) {
+) -> *mut visible_ranges {
     unsafe {
         let md = data as *mut menu_data;
         let menu = (*md).menu;
@@ -226,8 +227,9 @@ pub unsafe fn menu_check_cb(
             px,
             py,
             nx,
-            r,
+            &mut (*md).r,
         );
+        &raw mut (*md).r
     }
 }
 
@@ -327,6 +329,7 @@ pub unsafe fn menu_free_cb(_c: *mut client, data: *mut c_void) {
             cb((*md).menu, u32::MAX, KEYC_NONE, (*md).data);
         }
 
+        std::ptr::drop_in_place(&raw mut (*md).r);
         screen_free(&raw mut (*md).s);
         menu_free((*md).menu);
         free_((*md).style);
@@ -646,6 +649,7 @@ pub unsafe fn menu_prepare(
         }
 
         let md = xcalloc1::<menu_data>() as *mut menu_data;
+        std::ptr::write(&raw mut (*md).r, visible_ranges::default());
         (*md).item = item;
         (*md).flags = flags;
         (*md).border_lines = lines;

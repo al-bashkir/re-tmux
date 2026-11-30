@@ -105,6 +105,7 @@ cfg_pub_mods! {
     mod tmux_protocol;
     mod tty_;
     mod tty_acs;
+    mod tty_draw;
     mod tty_features;
     mod tty_keys;
     mod tty_term_;
@@ -200,6 +201,7 @@ use crate::{
     tmux_protocol::*,
     tty_::*,
     tty_acs::*,
+    tty_draw::*,
     tty_features::*,
     tty_keys::*,
     tty_term_::*,
@@ -1876,6 +1878,9 @@ struct tty {
     discarded: usize,
 
     tio: termios,
+    /// The ranges of `tty_check_overlay_range` when there is no overlay, made when first used.
+    /// Boxed so that a zeroed tty is valid.
+    r: Option<Box<visible_ranges>>,
 
     cell: grid_cell,
     last_cell: grid_cell,
@@ -2289,12 +2294,19 @@ RB_GENERATE!(
     server_client_window_cmp
 );
 
-// Visible areas not obstructed by overlays.
-const OVERLAY_MAX_RANGES: usize = 3;
-#[repr(C)]
-struct overlay_ranges {
-    px: [u32; OVERLAY_MAX_RANGES],
-    nx: [u32; OVERLAY_MAX_RANGES],
+/// Visible range array element.
+#[derive(Copy, Clone)]
+struct visible_range {
+    /// Start.
+    px: u32,
+    /// Length.
+    nx: u32,
+}
+
+/// Visible areas not obstructed. The ranges are in order from left to right.
+#[derive(Default)]
+struct visible_ranges {
+    ranges: Vec<visible_range>,
 }
 
 /// Client theme, this is worked out from the background colour if not reported by terminal.
@@ -2310,7 +2322,7 @@ type prompt_input_cb = Option<unsafe fn(*mut client, NonNull<c_void>, *const u8,
 type prompt_free_cb = Option<unsafe fn(NonNull<c_void>)>;
 
 type overlay_check_cb =
-    Option<unsafe fn(*mut client, *mut c_void, u32, u32, u32, *mut overlay_ranges)>;
+    Option<unsafe fn(*mut client, *mut c_void, u32, u32, u32) -> *mut visible_ranges>;
 type overlay_mode_cb =
     Option<unsafe fn(*mut client, *mut c_void, *mut u32, *mut u32) -> *mut screen>;
 type overlay_draw_cb = Option<unsafe fn(*mut client, *mut c_void, *mut screen_redraw_ctx)>;

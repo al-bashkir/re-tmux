@@ -132,8 +132,14 @@ pub unsafe fn server_client_clear_overlay(c: *mut client) {
     }
 }
 
-/// Given overlay position and dimensions, return parts of the input range which are visible.
-pub unsafe fn server_client_overlay_range(
+/// Are these ranges empty? That is, nothing is visible.
+pub fn server_client_ranges_is_empty(r: &visible_ranges) -> bool {
+    r.ranges.iter().all(|rr| rr.nx == 0)
+}
+
+/// Given overlay position and dimensions, return parts of the input range which are visible. The
+/// result is one range, or two (left and right of the overlay) of which one or both may be empty.
+pub fn server_client_overlay_range(
     x: u32,
     y: u32,
     sx: u32,
@@ -141,48 +147,37 @@ pub unsafe fn server_client_overlay_range(
     px: u32,
     py: u32,
     nx: u32,
-    r: *mut overlay_ranges,
+    r: &mut visible_ranges,
 ) {
-    unsafe {
-        // Return up to 2 ranges.
-        (*r).px[2] = 0;
-        (*r).nx[2] = 0;
+    r.ranges.clear();
 
-        // Trivial case of no overlap in the y direction.
-        if py < y || py > y + sy - 1 {
-            (*r).px[0] = px;
-            (*r).nx[0] = nx;
-            (*r).px[1] = 0;
-            (*r).nx[1] = 0;
-            return;
-        }
-
-        // Visible bit to the left of the popup.
-        if px < x {
-            (*r).px[0] = px;
-            (*r).nx[0] = x - px;
-            if (*r).nx[0] > nx {
-                (*r).nx[0] = nx;
-            }
-        } else {
-            (*r).px[0] = 0;
-            (*r).nx[0] = 0;
-        }
-
-        // Visible bit to the right of the popup.
-        let mut ox = x + sx;
-        if px > ox {
-            ox = px;
-        }
-        let onx = px + nx;
-        if onx > ox {
-            (*r).px[1] = ox;
-            (*r).nx[1] = onx - ox;
-        } else {
-            (*r).px[1] = 0;
-            (*r).nx[1] = 0;
-        }
+    // Trivial case of no overlap in the y direction.
+    if py < y || py >= y.saturating_add(sy) {
+        r.ranges.push(visible_range { px, nx });
+        return;
     }
+
+    // Visible bit to the left of the popup.
+    r.ranges.push(if px < x {
+        visible_range {
+            px,
+            nx: cmp::min(x - px, nx),
+        }
+    } else {
+        visible_range { px: 0, nx: 0 }
+    });
+
+    // Visible bit to the right of the popup.
+    let ox = cmp::max(x.saturating_add(sx), px);
+    let onx = px.saturating_add(nx);
+    r.ranges.push(if onx > ox {
+        visible_range {
+            px: ox,
+            nx: onx - ox,
+        }
+    } else {
+        visible_range { px: 0, nx: 0 }
+    });
 }
 
 /// Check if this client is inside this server.
@@ -4045,6 +4040,59 @@ unsafe fn server_client_report_theme(c: *mut client, theme: client_theme) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The ranges of the line `py`, from `px` for `nx` cells, outside of an overlay at 10,5 of
+    /// 20x3 cells, as (start, length) pairs.
+    fn overlay_range(px: u32, py: u32, nx: u32) -> Vec<(u32, u32)> {
+        let mut r = visible_ranges::default();
+        server_client_overlay_range(10, 5, 20, 3, px, py, nx, &mut r);
+        r.ranges.iter().map(|rr| (rr.px, rr.nx)).collect()
+    }
+
+    #[test]
+    fn overlay_range_other_line_is_all_visible() {
+        assert_eq!(overlay_range(0, 4, 80), [(0, 80)]);
+        assert_eq!(overlay_range(0, 8, 80), [(0, 80)]);
+    }
+
+    #[test]
+    fn overlay_range_splits_in_two_around_the_overlay() {
+        assert_eq!(overlay_range(0, 5, 80), [(0, 10), (30, 50)]);
+        assert_eq!(overlay_range(0, 7, 80), [(0, 10), (30, 50)]);
+        // Next to the overlay on each side.
+        assert_eq!(overlay_range(5, 6, 30), [(5, 5), (30, 5)]);
+    }
+
+    #[test]
+    fn overlay_range_keeps_empty_ranges() {
+        // Entirely left of the overlay: nothing on the right.
+        assert_eq!(overlay_range(2, 5, 6), [(2, 6), (0, 0)]);
+        // Entirely right of the overlay: nothing on the left.
+        assert_eq!(overlay_range(40, 5, 6), [(0, 0), (40, 6)]);
+        // Entirely under the overlay.
+        assert_eq!(overlay_range(12, 5, 6), [(0, 0), (0, 0)]);
+        // Ends where the overlay starts, starts where it ends.
+        assert_eq!(overlay_range(4, 5, 6), [(4, 6), (0, 0)]);
+        assert_eq!(overlay_range(30, 5, 4), [(0, 0), (30, 4)]);
+    }
+
+    #[test]
+    fn overlay_range_does_not_overflow() {
+        assert_eq!(overlay_range(0, 5, u32::MAX), [(0, 10), (30, u32::MAX - 30)]);
+        let mut r = visible_ranges::default();
+        server_client_overlay_range(u32::MAX, 0, u32::MAX, 0, 1, 1, 1, &mut r);
+        assert_eq!(r.ranges.len(), 1);
+    }
+
+    #[test]
+    fn ranges_is_empty_when_no_range_has_cells() {
+        let mut r = visible_ranges::default();
+        assert!(server_client_ranges_is_empty(&r));
+        server_client_overlay_range(10, 5, 20, 3, 12, 5, 6, &mut r);
+        assert!(server_client_ranges_is_empty(&r));
+        server_client_overlay_range(10, 5, 20, 3, 8, 5, 6, &mut r);
+        assert!(!server_client_ranges_is_empty(&r));
+    }
 
     /// Make an imsg header of `type_` with no data, and dispatch it to a blank client.
     fn dispatch_no_data(type_: u32) {

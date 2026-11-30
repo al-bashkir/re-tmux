@@ -653,10 +653,14 @@ pub unsafe fn screen_check_selection(s: *mut screen, px: u32, py: u32) -> c_int 
 }
 
 /// Get selected grid cell.
-pub unsafe fn screen_select_cell(s: *mut screen, dst: *mut grid_cell, src: *const grid_cell) {
+pub unsafe fn screen_select_cell(
+    s: *mut screen,
+    dst: *mut grid_cell,
+    src: *const grid_cell,
+) -> bool {
     unsafe {
         if (*s).sel.is_null() || (*(*s).sel).hidden != 0 {
-            return;
+            return false;
         }
 
         memcpy__(dst, &raw const (*(*s).sel).cell);
@@ -674,6 +678,7 @@ pub unsafe fn screen_select_cell(s: *mut screen, dst: *mut grid_cell, src: *cons
         } else {
             (*dst).attr |= (*src).attr;
         }
+        true
     }
 }
 

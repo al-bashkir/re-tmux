@@ -639,7 +639,7 @@ pub unsafe fn screen_redraw_draw_pane_status(ctx: *mut screen_redraw_ctx) {
             if (*ctx).statustop != 0 {
                 yoff += (*ctx).statuslines;
             }
-            tty_draw_line(
+            tty_draw_line_visible(
                 tty,
                 s,
                 i,
@@ -965,9 +965,8 @@ pub unsafe fn screen_redraw_draw_borders_cell(ctx: *mut screen_redraw_ctx, i: u3
         let y = (*ctx).oy + j;
 
         if let Some(overlay_check) = (*c).overlay_check {
-            let mut r: overlay_ranges = zeroed();
-            overlay_check(c, (*c).overlay_data, x, y, 1, &raw mut r);
-            if r.nx[0] + r.nx[1] == 0 {
+            let r = overlay_check(c, (*c).overlay_data, x, y, 1);
+            if server_client_ranges_is_empty(&*r) {
                 return;
             }
         }
@@ -1093,12 +1092,12 @@ pub unsafe fn screen_redraw_draw_status(ctx: *mut screen_redraw_ctx) {
         };
 
         for i in 0..(*ctx).statuslines {
-            tty_draw_line(
+            tty_draw_line_visible(
                 tty,
                 s,
                 0,
                 i,
-                u32::MAX,
+                (*tty).sx,
                 0,
                 y + i,
                 &GRID_DEFAULT_CELL,
@@ -1176,7 +1175,7 @@ pub unsafe fn screen_redraw_draw_pane(ctx: *mut screen_redraw_ctx, wp: *mut wind
             );
 
             tty_default_colours(&raw mut defaults, wp);
-            tty_draw_line(tty, s, i, j, width, x, y, &raw mut defaults, palette);
+            tty_draw_line_visible(tty, s, i, j, width, x, y, &raw mut defaults, palette);
         }
 
         #[cfg(feature = "sixel")]
