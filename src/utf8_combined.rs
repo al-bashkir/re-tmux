@@ -100,6 +100,13 @@ fn should_combine(with: wchar_t, add: wchar_t) -> bool {
         && matches!(with, 0x1F3FB..=0x1F3FF)
 }
 
+/// Count the regional indicator characters (U+1F1E6 to U+1F1FF) in UTF-8 bytes.
+fn utf8_regional_count(data: &[u8]) -> usize {
+    data.windows(4)
+        .filter(|w| w[0] == 0xf0 && w[1] == 0x9f && w[2] == 0x87 && (0xa6..=0xbf).contains(&w[3]))
+        .count()
+}
+
 /// Should these two characters combine?
 pub unsafe fn utf8_should_combine(with: *const utf8_data, add: *const utf8_data) -> bool {
     let (mut w, mut a): (wchar_t, wchar_t) = (0, 0);
@@ -111,8 +118,21 @@ pub unsafe fn utf8_should_combine(with: *const utf8_data, add: *const utf8_data)
         if utf8_towc(add, &raw mut a) != utf8_state::UTF8_DONE {
             return false;
         }
+        should_combine_data(w, a, (*with).initialized_slice(), (*add).initialized_slice())
     }
-    should_combine(w, a)
+}
+
+/// Should the character `add` (of the bytes `add_data`) combine with `with` (of the bytes
+/// `with_data`, which may be more than one character)? Only a single regional indicator combines
+/// with another one: not more than two in a cell.
+fn should_combine_data(with: wchar_t, add: wchar_t, with_data: &[u8], add_data: &[u8]) -> bool {
+    if matches!(with, 0x1F1E6..=0x1F1FF)
+        && matches!(add, 0x1F1E6..=0x1F1FF)
+        && (utf8_regional_count(with_data) != 1 || utf8_regional_count(add_data) != 1)
+    {
+        return false;
+    }
+    should_combine(with, add)
 }
 
 /// State for processing of Korean characters.
@@ -209,6 +229,28 @@ mod tests {
         assert!(!should_combine(0x1F1E5, 0x1F1E6));
         assert!(!should_combine(0x1F1E6, 0x1F200));
         assert!(!should_combine('a' as wchar_t, 0x1F1E6));
+    }
+
+    #[test]
+    fn regional_indicators_are_counted() {
+        assert_eq!(utf8_regional_count("a".as_bytes()), 0);
+        assert_eq!(utf8_regional_count("\u{1F1E6}".as_bytes()), 1);
+        assert_eq!(utf8_regional_count("\u{1F1FF}\u{1F1E6}".as_bytes()), 2);
+        assert_eq!(utf8_regional_count("\u{1F1E5}\u{1F200}x".as_bytes()), 0);
+        // Cut in the middle of a character: not counted.
+        assert_eq!(utf8_regional_count(&"\u{1F1E6}".as_bytes()[..3]), 0);
+        assert_eq!(utf8_regional_count(&[]), 0);
+    }
+
+    #[test]
+    fn a_pair_of_regional_indicators_does_not_take_a_third() {
+        let one = "\u{1F1E6}".as_bytes();
+        let pair = "\u{1F1E6}\u{1F1E7}".as_bytes();
+        assert!(should_combine_data(0x1F1E6, 0x1F1E7, one, one));
+        assert!(!should_combine_data(0x1F1E6, 0x1F1E7, pair, one));
+        assert!(!should_combine_data(0x1F1E6, 0x1F1E7, one, pair));
+        // Not indicators: the counts do not matter.
+        assert!(should_combine_data(0x1F3FB, 0x1F44D, "x".as_bytes(), "y".as_bytes()));
     }
 
     #[test]

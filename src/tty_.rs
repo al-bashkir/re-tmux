@@ -2504,6 +2504,9 @@ pub unsafe fn tty_cmd_cell(tty: *mut tty, ctx: *const tty_ctx) {
         }
 
         tty_margin_off(tty);
+        if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_CELL_INVALIDATE) {
+            tty_invalidate(tty);
+        }
         tty_cursor_pane_unless_wrap(tty, ctx, (*ctx).ocx, (*ctx).ocy);
 
         tty_cell(
