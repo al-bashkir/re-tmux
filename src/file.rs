@@ -951,19 +951,20 @@ pub unsafe fn file_read_cancel(files: *mut client_files, imsg: *mut imsg) {
     }
 }
 
-pub unsafe fn file_write_ready(files: *mut client_files, imsg: *mut imsg) {
+/// Handle a write ready message (server). Returns -1 if the message is not valid.
+pub unsafe fn file_write_ready(files: *mut client_files, imsg: *mut imsg) -> i32 {
     unsafe {
         let msg = (*imsg).data as *mut msg_write_ready;
         let msglen = (*imsg).hdr.len as usize - IMSG_HEADER_SIZE;
         let mut find = MaybeUninit::<client_file>::uninit();
 
         if msglen != size_of::<msg_write_ready>() {
-            fatalx("bad MSG_WRITE_READY size");
+            return -1;
         }
         (*find.as_mut_ptr()).stream = (*msg).stream;
         let cf = rb_find(files, find.as_mut_ptr());
         if cf.is_null() {
-            return;
+            return 0;
         }
         if (*msg).error != 0 {
             (*cf).error = (*msg).error;
@@ -971,24 +972,26 @@ pub unsafe fn file_write_ready(files: *mut client_files, imsg: *mut imsg) {
         } else {
             file_push(cf);
         }
+        0
     }
 }
 
-pub unsafe fn file_read_data(files: *mut client_files, imsg: *mut imsg) {
+/// Handle read data message (server). Returns -1 if the message is not valid.
+pub unsafe fn file_read_data(files: *mut client_files, imsg: *mut imsg) -> i32 {
     unsafe {
         let msg = (*imsg).data as *mut msg_read_data;
         let msglen = (*imsg).hdr.len as usize - IMSG_HEADER_SIZE;
-        let bdata: *mut c_void = msg.add(1).cast();
-        let bsize = msglen - size_of::<msg_read_data>();
         let mut find = MaybeUninit::<client_file>::uninit();
 
         if msglen < size_of::<msg_read_data>() {
-            fatalx("bad MSG_READ_DATA size");
+            return -1;
         }
+        let bdata: *mut c_void = msg.add(1).cast();
+        let bsize = msglen - size_of::<msg_read_data>();
         (*find.as_mut_ptr()).stream = (*msg).stream;
         let cf = rb_find(files, find.as_mut_ptr());
         if cf.is_null() {
-            return;
+            return 0;
         }
 
         log_debug!("file {} read {} bytes", (*cf).stream, bsize);
@@ -1000,26 +1003,29 @@ pub unsafe fn file_read_data(files: *mut client_files, imsg: *mut imsg) {
                 file_fire_read(cf);
             }
         }
+        0
     }
 }
 
-pub unsafe fn file_read_done(files: *mut client_files, imsg: *mut imsg) {
+/// Handle a read done message (server). Returns -1 if the message is not valid.
+pub unsafe fn file_read_done(files: *mut client_files, imsg: *mut imsg) -> i32 {
     unsafe {
         let msg = (*imsg).data as *mut msg_read_done;
         let msglen = (*imsg).hdr.len as usize - IMSG_HEADER_SIZE;
         let mut find = MaybeUninit::<client_file>::uninit();
 
         if msglen != size_of::<msg_read_done>() {
-            fatalx("bad MSG_READ_DONE size");
+            return -1;
         }
         (*find.as_mut_ptr()).stream = (*msg).stream;
         let cf = rb_find(files, find.as_mut_ptr());
         if cf.is_null() {
-            return;
+            return 0;
         }
 
         log_debug!("file {} read done", (*cf).stream);
         (*cf).error = (*msg).error;
         file_fire_done(cf);
+        0
     }
 }
