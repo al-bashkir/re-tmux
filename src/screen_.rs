@@ -58,6 +58,7 @@ pub unsafe fn screen_free_titles(s: *mut screen) {
 
         free_((*s).titles);
         (*s).titles = null_mut();
+        (*s).ntitles = 0;
     }
 }
 
@@ -69,6 +70,7 @@ pub unsafe fn screen_init(s: *mut screen, sx: u32, sy: u32, hlimit: u32) {
 
         (*s).title = xstrdup_(c"").as_ptr();
         (*s).titles = null_mut();
+        (*s).ntitles = 0;
         (*s).path = null_mut();
 
         (*s).cstyle = screen_cursor_style::SCREEN_CURSOR_DEFAULT;
@@ -278,6 +280,17 @@ pub unsafe fn screen_set_path(s: *mut screen, path: *const u8) -> c_int {
 /// Push the current title onto the stack.
 pub unsafe fn screen_push_title(s: *mut screen) {
     unsafe {
+        log_debug!("screen_push_title: {}", (*s).ntitles);
+
+        // Keep at most 10 titles: drop the oldest ones.
+        while (*s).ntitles >= 10 {
+            let title_entry = tailq_last((*s).titles);
+            tailq_remove((*s).titles, title_entry);
+            free_((*title_entry).text);
+            free_(title_entry);
+            (*s).ntitles -= 1;
+        }
+
         if (*s).titles.is_null() {
             (*s).titles = Box::leak(Box::new(screen_titles {
                 tqh_first: null_mut(),
@@ -291,6 +304,7 @@ pub unsafe fn screen_push_title(s: *mut screen) {
             entry: tailq_entry::default(),
         }));
         tailq_insert_head((*s).titles, title_entry);
+        (*s).ntitles += 1;
     }
 }
 
@@ -301,12 +315,15 @@ pub unsafe fn screen_pop_title(s: *mut screen) {
             return;
         }
 
-        if let Some(title_entry) = NonNull::new(tailq_first((*s).titles)) {
-            screen_set_title(s, (*title_entry.as_ptr()).text);
+        log_debug!("screen_pop_title: {}", (*s).ntitles);
 
+        if let Some(title_entry) = NonNull::new(tailq_first((*s).titles)) {
+            // The title was cleaned when it was set: do not clean it again.
+            free_((*s).title);
+            (*s).title = (*title_entry.as_ptr()).text;
             tailq_remove((*s).titles, title_entry.as_ptr());
-            free_((*title_entry.as_ptr()).text);
             free_(title_entry.as_ptr());
+            (*s).ntitles -= 1;
         }
     }
 }
@@ -879,6 +896,13 @@ pub unsafe fn screen_mode_to_string(mode: mode_flag) -> *const u8 {
                 TMP_LEN,
             );
         }
+        if mode.intersects(mode_flag::MODE_CURSOR_BLINKING_SET) {
+            strlcat(
+                addr_of_mut!(TMP).cast(),
+                c!("CURSOR_BLINKING_SET,"),
+                TMP_LEN,
+            );
+        }
         if mode.intersects(mode_flag::MODE_MOUSE_UTF8) {
             strlcat(addr_of_mut!(TMP).cast(), c!("MOUSE_UTF8,"), TMP_LEN);
         }
@@ -908,6 +932,9 @@ pub unsafe fn screen_mode_to_string(mode: mode_flag) -> *const u8 {
         }
         if mode.intersects(mode_flag::MODE_THEME_UPDATES) {
             strlcat(addr_of_mut!(TMP).cast(), c!("THEME_UPDATES,"), TMP_LEN);
+        }
+        if mode.intersects(mode_flag::MODE_SYNC) {
+            strlcat(addr_of_mut!(TMP).cast(), c!("SYNC,"), TMP_LEN);
         }
 
         let len = strlen(addr_of!(TMP).cast());

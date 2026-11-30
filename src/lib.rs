@@ -1036,6 +1036,7 @@ struct screen {
     title: *mut u8,
     path: *mut u8,
     titles: *mut screen_titles,
+    ntitles: u32,
 
     /// grid data
     grid: *mut grid,
