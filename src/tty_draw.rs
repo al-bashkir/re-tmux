@@ -443,6 +443,9 @@ mod tests {
     fn wide_cell_that_does_not_fit_is_empty_for_the_rest_of_the_width() {
         assert_eq!(empty(&cell("全".as_bytes(), 2), 1), 1);
         assert_eq!(empty(&cell("全".as_bytes(), 2), 2), 0);
+        // A one-cell character is judged by its content even with no width left.
+        assert_eq!(empty(&cell(b" ", 1), 0), 1);
+        assert_eq!(empty(&cell(b"a", 1), 0), 0);
         let mut gc = cell(b"", 4);
         gc.flags = grid_flag::TAB;
         assert_eq!(empty(&gc, 3), 3);
