@@ -208,6 +208,13 @@ pub unsafe fn paste_add(mut prefix: *const u8, data: *mut u8, size: usize) {
     }
 }
 
+/// Clean a buffer name as other names are; None if it is not valid.
+fn paste_clean_name(name: &str) -> Option<String> {
+    let name = std::ffi::CString::new(name).ok()?;
+    // SAFETY: name is a NUL terminated string that lives until the end of the call.
+    unsafe { clean_name(name.as_ptr().cast(), "") }
+}
+
 pub unsafe fn paste_rename(
     oldname: Option<&str>,
     newname: Option<&str>,
@@ -231,6 +238,14 @@ pub unsafe fn paste_rename(
             return -1;
         }
 
+        let newname = newname.unwrap();
+        let Some(name) = paste_clean_name(newname) else {
+            if !cause.is_null() {
+                *cause = format_nul!("invalid buffer name: {}", newname);
+            }
+            return -1;
+        };
+
         let pb = paste_get_name(oldname);
         if pb.is_null() {
             if !cause.is_null() {
@@ -239,7 +254,7 @@ pub unsafe fn paste_rename(
             return -1;
         }
 
-        let pb_new = paste_get_name(newname);
+        let pb_new = paste_get_name(Some(&name));
         if pb_new == pb {
             return 0;
         }
@@ -249,7 +264,7 @@ pub unsafe fn paste_rename(
 
         rb_remove::<_, discr_name_entry>(&raw mut PASTE_BY_NAME, pb);
 
-        (*pb).name = Cow::Owned(newname.unwrap().to_string());
+        (*pb).name = Cow::Owned(name);
 
         if (*pb).automatic != 0 {
             PASTE_NUM_AUTOMATIC -= 1;
@@ -259,7 +274,7 @@ pub unsafe fn paste_rename(
         rb_insert::<_, discr_name_entry>(&raw mut PASTE_BY_NAME, pb);
 
         notify_paste_buffer(oldname.unwrap(), true);
-        notify_paste_buffer(newname.unwrap(), false);
+        notify_paste_buffer(&(*pb).name, false);
     }
     0
 }
@@ -291,10 +306,17 @@ pub unsafe fn paste_set(
             return -1;
         }
 
+        let Some(name) = paste_clean_name(name) else {
+            if !cause.is_null() {
+                *cause = format_nul!("invalid buffer name: {}", name);
+            }
+            return -1;
+        };
+
         let pb = Box::leak(Box::new(paste_buffer {
             data,
             size,
-            name: Cow::Owned(name.to_string()),
+            name: Cow::Owned(name),
             created: libc::time(null_mut()),
             automatic: 0,
             order: PASTE_NEXT_ORDER,
@@ -303,14 +325,14 @@ pub unsafe fn paste_set(
         }));
         PASTE_NEXT_ORDER += 1;
 
-        if let Some(old) = NonNull::new(paste_get_name(Some(name))) {
+        if let Some(old) = NonNull::new(paste_get_name(Some(&(*pb).name))) {
             paste_free(old);
         }
 
         rb_insert::<_, discr_name_entry>(&raw mut PASTE_BY_NAME, pb);
         rb_insert::<_, discr_time_entry>(&raw mut PASTE_BY_TIME, pb);
 
-        notify_paste_buffer(name, false);
+        notify_paste_buffer(&(*pb).name, false);
     }
     0
 }
