@@ -2011,18 +2011,18 @@ where_::Border => keyc::KEYC_TRIPLECLICK11_BORDER as u64,
 }
 
 /// Is this a bracket paste key?
-pub unsafe fn server_client_is_bracket_pasting(c: *mut client, key: key_code) -> bool {
+pub unsafe fn server_client_is_bracket_paste(c: *mut client, key: key_code) -> bool {
     unsafe {
         if key == keyc::KEYC_PASTE_START as u64 {
             (*c).flags |= client_flag::BRACKETPASTING;
             log_debug!("{}: bracket paste on", _s((*c).name));
-            return true;
+            return false;
         }
 
         if key == keyc::KEYC_PASTE_END as u64 {
             (*c).flags &= !client_flag::BRACKETPASTING;
             log_debug!("{}: bracket paste off", _s((*c).name));
-            return true;
+            return false;
         }
 
         (*c).flags.intersects(client_flag::BRACKETPASTING)
@@ -2030,34 +2030,36 @@ pub unsafe fn server_client_is_bracket_pasting(c: *mut client, key: key_code) ->
 }
 
 /// Is this fast enough to probably be a paste?
-pub unsafe fn server_client_assume_paste(s: *mut session) -> bool {
+pub unsafe fn server_client_is_assume_paste(c: *mut client) -> bool {
     unsafe {
+        let s = (*c).session;
         let mut tv: timeval = zeroed();
-        let t: i32 = options_get_number_((*s).options, "assume-paste-time") as i32;
 
+        if (*c).flags.intersects(client_flag::BRACKETPASTING) {
+            return false;
+        }
+        let t: i32 = options_get_number_((*s).options, "assume-paste-time") as i32;
         if t == 0 {
             return false;
         }
 
         timersub(
-            &raw const (*s).activity_time,
-            &raw const (*s).last_activity_time,
+            &raw const (*c).activity_time,
+            &raw const (*c).last_activity_time,
             &raw mut tv,
         );
         if tv.tv_sec == 0 && tv.tv_usec < t as libc::suseconds_t * 1000 {
-            log_debug!(
-                "session {} pasting (flag {})",
-                (*s).name,
-                ((*s).flags & SESSION_PASTING != 0) as i32
-            );
-            if (*s).flags & SESSION_PASTING != 0 {
+            if (*c).flags.intersects(client_flag::ASSUMEPASTING) {
                 return true;
             }
-            (*s).flags |= SESSION_PASTING;
+            (*c).flags |= client_flag::ASSUMEPASTING;
+            log_debug!("{}: assume paste on", _s((*c).name));
             return false;
         }
-        log_debug!("session {} not pasting", (*s).name);
-        (*s).flags &= !SESSION_PASTING;
+        if (*c).flags.intersects(client_flag::ASSUMEPASTING) {
+            (*c).flags &= !client_flag::ASSUMEPASTING;
+            log_debug!("{}: assume paste off", _s((*c).name));
+        }
 
         false
     }
@@ -2134,6 +2136,7 @@ pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void
         let mut prefix2: key_code;
 
         'out: {
+            'paste_key: {
             'forward_key: {
                 // Check the client is good to accept input.
                 if s.is_null() || (*c).flags.intersects(CLIENT_UNATTACHEDFLAGS) {
@@ -2142,6 +2145,7 @@ pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void
                 wl = (*s).curw;
 
                 // Update the activity timer.
+                (*c).last_activity_time = (*c).activity_time;
                 if libc::gettimeofday(&raw mut (*c).activity_time, null_mut()) != 0 {
                     fatal("gettimeofday failed");
                 }
@@ -2184,13 +2188,18 @@ pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void
                 }
 
                 // Forward if bracket pasting.
-                if server_client_is_bracket_pasting(c, key) {
-                    break 'forward_key;
+                if server_client_is_bracket_paste(c, key) {
+                    break 'paste_key;
                 }
 
                 // Treat everything as a regular key when pasting is detected.
-                if !KEYC_IS_MOUSE(key) && (!key & KEYC_SENT) != 0 && server_client_assume_paste(s) {
-                    break 'forward_key;
+                if !KEYC_IS_MOUSE(key)
+                    && key != keyc::KEYC_FOCUS_IN as u64
+                    && key != keyc::KEYC_FOCUS_OUT as u64
+                    && (!key & KEYC_SENT) != 0
+                    && server_client_is_assume_paste(c)
+                {
+                    break 'paste_key;
                 }
 
                 // Work out the current key table. If the pane is in a mode, use
@@ -2382,10 +2391,20 @@ pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void
             if !wp.is_null() {
                 window_pane_key(wp, c, s, wl, key, m);
             }
+            break 'out;
+            } // paste_key:
+            if (*c).flags.intersects(client_flag::READONLY) {
+                break 'out;
+            }
+            if !(*event).buf.is_null() && !wp.is_null() {
+                window_pane_paste(wp, (*event).buf, (*event).len);
+            }
+            key = KEYC_NONE;
         } // 'out:
         if !s.is_null() && key != keyc::KEYC_FOCUS_OUT as u64 {
             server_client_update_latest(c);
         }
+        free_((*event).buf);
         free_(event);
         cmd_retval::CMD_RETURN_NORMAL
     }
@@ -2859,6 +2878,8 @@ pub unsafe extern "C-unwind" fn server_client_click_timer(
             let event = Box::leak(Box::new(key_event {
                 key: keyc::KEYC_DOUBLECLICK as u64,
                 m: (*c).click_event,
+                buf: null_mut(),
+                len: 0,
             })) as *mut key_event;
             if server_client_handle_key(c, event) == 0 {
                 free_(event);

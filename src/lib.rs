@@ -1628,8 +1628,7 @@ struct session_group {
 }
 type session_groups = rb_head<session_group>;
 
-const SESSION_PASTING: i32 = 0x1;
-const SESSION_ALERTED: i32 = 0x2;
+const SESSION_ALERTED: i32 = 0x1;
 
 #[repr(C)]
 struct session {
@@ -1749,6 +1748,10 @@ struct mouse_event {
 struct key_event {
     key: key_code,
     m: mouse_event,
+
+    /// The bytes the key was parsed from (malloc'd), or null.
+    buf: *mut u8,
+    len: usize,
 }
 
 bitflags::bitflags! {
@@ -2323,6 +2326,7 @@ bitflags::bitflags! {
         const WINDOWSIZECHANGED  = 0x0400000000u64;
         const CLIPBOARDBUFFER    = 0x0800000000u64;
         const BRACKETPASTING     = 0x1000000000u64;
+        const ASSUMEPASTING      = 0x2000000000u64;
         const REDRAWSCROLLBARS   = 0x4000000000u64;
         const NO_DETACH_ON_DESTROY = 0x8000000000u64;
     }
@@ -2376,6 +2380,7 @@ struct client {
 
     creation_time: timeval,
     activity_time: timeval,
+    last_activity_time: timeval,
 
     environ: *mut environ,
     jobs: *mut format_job_tree,

@@ -1293,6 +1293,28 @@ pub unsafe fn window_pane_reset_mode_all(wp: *mut window_pane) {
     }
 }
 
+unsafe fn window_pane_copy_paste(wp: *mut window_pane, buf: *mut u8, len: usize) {
+    unsafe {
+        for loop_ in
+            tailq_foreach::<_, discr_entry>(&raw mut (*(*wp).window).panes).map(NonNull::as_ptr)
+        {
+            if loop_ != wp
+                && tailq_empty(&raw mut (*loop_).modes)
+                && (*loop_).fd != -1
+                && !(*loop_).flags.intersects(window_pane_flags::PANE_INPUTOFF)
+                && window_pane_visible(loop_)
+                && options_get_number___::<i64>(&*(*loop_).options, "synchronize-panes") != 0
+            {
+                log_debug!(
+                    "window_pane_copy_paste: {}",
+                    String::from_utf8_lossy(std::slice::from_raw_parts(buf, len))
+                );
+                bufferevent_write((*loop_).event, buf.cast(), len);
+            }
+        }
+    }
+}
+
 unsafe fn window_pane_copy_key(wp: *mut window_pane, key: key_code) {
     unsafe {
         for loop_ in
@@ -1307,6 +1329,29 @@ unsafe fn window_pane_copy_key(wp: *mut window_pane, key: key_code) {
             {
                 input_key_pane(loop_, key, null_mut());
             }
+        }
+    }
+}
+
+/// Write pasted data to the pane exactly as it was received.
+pub unsafe fn window_pane_paste(wp: *mut window_pane, buf: *mut u8, len: usize) {
+    unsafe {
+        if !tailq_empty(&raw mut (*wp).modes) {
+            return;
+        }
+
+        if (*wp).fd == -1 || (*wp).flags.intersects(window_pane_flags::PANE_INPUTOFF) {
+            return;
+        }
+
+        log_debug!(
+            "window_pane_paste: {}",
+            String::from_utf8_lossy(std::slice::from_raw_parts(buf, len))
+        );
+        bufferevent_write((*wp).event, buf.cast(), len);
+
+        if options_get_number___::<i64>(&*(*wp).options, "synchronize-panes") != 0 {
+            window_pane_copy_paste(wp, buf, len);
         }
     }
 }
