@@ -209,6 +209,29 @@ unsafe fn window_tree_free_item(item: *mut window_tree_itemdata) {
     }
 }
 
+/// Expand the format of the tree for one item. The tag is the pane, so that a job in the format is
+/// run once for each pane and not once for all of the items.
+unsafe fn window_tree_expand(
+    fmt: *const u8,
+    tag: *mut window_pane,
+    s: *mut session,
+    wl: *mut winlink,
+    wp: *mut window_pane,
+) -> *mut u8 {
+    unsafe {
+        let ft = format_create(
+            null_mut(),
+            null_mut(),
+            (FORMAT_PANE | (*tag).id) as i32,
+            format_flags::empty(),
+        );
+        format_defaults(ft, null_mut(), NonNull::new(s), NonNull::new(wl), NonNull::new(wp));
+        let text = format_expand(ft, fmt);
+        format_free(ft);
+        text
+    }
+}
+
 unsafe fn window_tree_build_pane(
     s: *mut session,
     wl: *mut winlink,
@@ -228,8 +251,7 @@ unsafe fn window_tree_build_pane(
         (*item).winlink = (*wl).idx;
         (*item).pane = (*wp).id as i32;
 
-        let text: *mut u8 =
-            format_single(null_mut(), &cstr_to_str((*data.as_ptr()).format), null_mut(), s, wl, wp);
+        let text = window_tree_expand((*data.as_ptr()).format, wp, s, wl, wp);
         let name = format_nul!("{idx}");
 
         mode_tree_add(
@@ -320,10 +342,9 @@ unsafe fn window_tree_build_window(
             (*item).winlink = (*wl).idx;
             (*item).pane = -1;
 
-            text = format_single(
-                null_mut(),
-                &cstr_to_str((*data.as_ptr()).format),
-                null_mut(),
+            text = window_tree_expand(
+                (*data.as_ptr()).format,
+                (*(*wl).window).active,
                 s,
                 wl,
                 null_mut(),
@@ -355,7 +376,6 @@ unsafe fn window_tree_build_window(
                 if !window_tree_filter_pane(s, wl, wp, cstr_to_str_(filter).as_deref()) {
                     break 'empty;
                 }
-                return 1;
             }
 
             l = null_mut();
@@ -424,10 +444,9 @@ unsafe fn window_tree_build_session(
         (*item).winlink = -1;
         (*item).pane = -1;
 
-        let text = format_single(
-            null_mut(),
-            &cstr_to_str((*data).format),
-            null_mut(),
+        let text = window_tree_expand(
+            (*data).format,
+            (*(*(*s).curw).window).active,
             s,
             null_mut(),
             null_mut(),
