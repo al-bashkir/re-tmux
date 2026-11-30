@@ -1632,6 +1632,72 @@ pub unsafe fn format_cb_config_files(_ft: *mut format_tree) -> format_table_type
     s.into()
 }
 
+/// Callback for `cursor_colour`.
+pub unsafe fn format_cb_cursor_colour(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        let wp = (*ft).wp;
+        if wp.is_null() || (*wp).screen.is_null() {
+            return format_table_type::None;
+        }
+
+        let screen = (*wp).screen;
+        if (*screen).ccolour != -1 {
+            colour_tostring((*screen).ccolour).into_owned().into()
+        } else {
+            colour_tostring((*screen).default_ccolour).into_owned().into()
+        }
+    }
+}
+
+/// Callback for `cursor_shape`.
+pub unsafe fn format_cb_cursor_shape(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        let wp = (*ft).wp;
+        if wp.is_null() || (*wp).screen.is_null() {
+            return format_table_type::None;
+        }
+
+        match (*(*wp).screen).cstyle {
+            screen_cursor_style::SCREEN_CURSOR_BLOCK => "block".into(),
+            screen_cursor_style::SCREEN_CURSOR_UNDERLINE => "underline".into(),
+            screen_cursor_style::SCREEN_CURSOR_BAR => "bar".into(),
+            _ => "default".into(),
+        }
+    }
+}
+
+/// Callback for `cursor_very_visible`.
+pub unsafe fn format_cb_cursor_very_visible(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        let wp = (*ft).wp;
+        if wp.is_null() || (*wp).screen.is_null() {
+            return format_table_type::None;
+        }
+
+        if (*(*wp).screen).mode.intersects(mode_flag::MODE_CURSOR_VERY_VISIBLE) {
+            "1".into()
+        } else {
+            "0".into()
+        }
+    }
+}
+
+/// Callback for `cursor_blinking`.
+pub unsafe fn format_cb_cursor_blinking(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        let wp = (*ft).wp;
+        if wp.is_null() || (*wp).screen.is_null() {
+            return format_table_type::None;
+        }
+
+        if (*(*wp).screen).mode.intersects(mode_flag::MODE_CURSOR_BLINKING) {
+            "1".into()
+        } else {
+            "0".into()
+        }
+    }
+}
+
 /// Callback for `cursor_flag`.
 pub unsafe fn format_cb_cursor_flag(ft: *mut format_tree) -> format_table_type {
     unsafe {
@@ -3014,8 +3080,12 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("client_width", format_cb_client_width),
     format_table_entry::new("client_written", format_cb_client_written),
     format_table_entry::new("config_files", format_cb_config_files),
+    format_table_entry::new("cursor_blinking", format_cb_cursor_blinking),
     format_table_entry::new("cursor_character", format_cb_cursor_character),
+    format_table_entry::new("cursor_colour", format_cb_cursor_colour),
     format_table_entry::new("cursor_flag", format_cb_cursor_flag),
+    format_table_entry::new("cursor_shape", format_cb_cursor_shape),
+    format_table_entry::new("cursor_very_visible", format_cb_cursor_very_visible),
     format_table_entry::new("cursor_x", format_cb_cursor_x),
     format_table_entry::new("cursor_y", format_cb_cursor_y),
     format_table_entry::new("history_all_bytes", format_cb_history_all_bytes),
