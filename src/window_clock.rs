@@ -329,7 +329,7 @@ pub unsafe fn window_clock_draw_screen(wme: NonNull<window_mode_entry>) {
         gc.write(GRID_DEFAULT_CELL);
         (*gc.as_mut_ptr()).flags |= grid_flag::NOPALETTE;
         (*gc.as_mut_ptr()).bg = colour as i32;
-        (*gc.as_mut_ptr()).fg = colour as i32;
+        (*gc.as_mut_ptr()).fg = colour;
         let mut ptr = &raw mut tim as *mut u8;
         while *ptr != b'\0' {
             if *ptr >= b'0' && *ptr <= b'9' {

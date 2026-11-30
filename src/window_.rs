@@ -983,7 +983,7 @@ pub unsafe fn window_printable_flags(wl: *mut winlink, escape: i32) -> *const u8
     }
 }
 
-/// The flags of a pane for the pane_flags format: * active, - last, Z zoomed, F floating.
+/// The flags of a pane for the `pane_flags` format: * active, - last, Z zoomed, F floating.
 pub unsafe fn window_pane_printable_flags(wp: *mut window_pane) -> String {
     unsafe {
         let w = (*wp).window;
