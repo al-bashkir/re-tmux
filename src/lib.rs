@@ -75,6 +75,7 @@ cfg_pub_mods! {
     mod job_;
     mod key_bindings_;
     mod key_string;
+    mod keycode;
     mod layout;
     mod layout_custom;
     mod layout_set;
@@ -172,6 +173,7 @@ use crate::{
     job_::*,
     key_bindings_::*,
     key_string::*,
+    keycode::*,
     layout::*,
     layout_custom::*,
     layout_set::*,
@@ -311,70 +313,8 @@ enum visual_option {
     VISUAL_BOTH,
 }
 
-// No key or unknown key.
-const KEYC_NONE: c_ulonglong = 0x000ff000000000;
-const KEYC_UNKNOWN: c_ulonglong = 0x000fe000000000;
-
-// Base for special (that is, not Unicode) keys. An enum must be at most a
-// signed int, so these are based in the highest Unicode PUA.
-const KEYC_BASE: c_ulonglong = 0x0000000010e000;
-const KEYC_USER: c_ulonglong = 0x0000000010f000;
-const KEYC_USER_END: c_ulonglong = KEYC_USER + KEYC_NUSER;
-
-// Key modifier bits
-const KEYC_META: c_ulonglong = 0x00100000000000;
-const KEYC_CTRL: c_ulonglong = 0x00200000000000;
-const KEYC_SHIFT: c_ulonglong = 0x00400000000000;
-
-// Key flag bits.
-const KEYC_LITERAL: c_ulonglong = 0x01000000000000;
-const KEYC_KEYPAD: c_ulonglong = 0x02000000000000;
-const KEYC_CURSOR: c_ulonglong = 0x04000000000000;
-const KEYC_IMPLIED_META: c_ulonglong = 0x08000000000000;
-const KEYC_BUILD_MODIFIERS: c_ulonglong = 0x10000000000000;
-const KEYC_VI: c_ulonglong = 0x20000000000000;
-const KEYC_SENT: c_ulonglong = 0x40000000000000;
-
-// Masks for key bits.
-const KEYC_MASK_MODIFIERS: c_ulonglong = 0x00f00000000000;
-const KEYC_MASK_FLAGS: c_ulonglong = 0xff000000000000;
-const KEYC_MASK_KEY: c_ulonglong = 0x000fffffffffff;
-
-const KEYC_NUSER: c_ulonglong = 1000;
-
-#[expect(non_snake_case)]
-#[inline]
-fn KEYC_IS_MOUSE(key: key_code) -> bool {
-    const KEYC_MOUSE: c_ulonglong = keyc::KEYC_MOUSE as c_ulonglong;
-    const KEYC_BSPACE: c_ulonglong = keyc::KEYC_BSPACE as c_ulonglong;
-
-    (key & KEYC_MASK_KEY) >= KEYC_MOUSE && (key & KEYC_MASK_KEY) < KEYC_BSPACE
-}
-
-/// Is this a paste key?
-#[expect(non_snake_case)]
-#[inline]
-fn KEYC_IS_PASTE(key: key_code) -> bool {
-    (key & KEYC_MASK_KEY) == keyc::KEYC_PASTE_START as key_code
-        || (key & KEYC_MASK_KEY) == keyc::KEYC_PASTE_END as key_code
-}
-
-#[expect(non_snake_case)]
-#[inline]
-fn KEYC_IS_UNICODE(key: key_code) -> bool {
-    const KEYC_BASE_END: c_ulonglong = keyc::KEYC_BASE_END as c_ulonglong;
-
-    let masked = key & KEYC_MASK_KEY;
-
-    masked > 0x7f
-        && !(KEYC_BASE..KEYC_BASE_END).contains(&masked)
-        && !(KEYC_USER..KEYC_USER_END).contains(&masked)
-}
-
-const KEYC_CLICK_TIMEOUT: i32 = 300;
-
-/// A single key. This can be ASCII or Unicode or one of the keys between
-/// `KEYC_BASE` and `KEYC_BASE_END`.
+/// A single key: ASCII, Unicode, a user key, a function key or a mouse key,
+/// with modifiers and flags. The bit layout is in `keycode.rs`.
 type key_code = core::ffi::c_ulonglong;
 
 // skipped C0 control characters
@@ -416,17 +356,6 @@ enum c0 {
     C0_RS,
     C0_US,
 }
-
-// idea write a custom top level macro
-// which allows me to annotate a variant
-// that should be converted to mouse key
-// enum mouse_keys {
-// KEYC_MOUSE,
-//
-// #[keyc_mouse_key]
-// MOUSEMOVE,
-// }
-include!("keyc_mouse_key.rs");
 
 /// Termcap codes.
 #[repr(u32)]
@@ -2457,7 +2386,7 @@ struct client {
     repeat_timer: event,
 
     click_timer: event,
-    click_where: c_int,
+    click_loc: c_int,
     click_wp: c_int,
     click_button: c_uint,
     click_event: mouse_event,

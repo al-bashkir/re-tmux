@@ -533,9 +533,7 @@ pub unsafe fn input_key(s: *mut screen, bev: *mut bufferevent, mut key: key_code
         }
 
         // Ignore internal function key codes.
-        if (key >= KEYC_BASE && key < keyc::KEYC_BASE_END as u64)
-            || (KEYC_USER..KEYC_USER_END).contains(&key)
-        {
+        if KEYC_IS_USER(key) || KEYC_IS_SPECIAL(key) || KEYC_IS_MOUSE(key) {
             log_debug!("{}: ignoring key 0x{}", _s(__func__), key);
             return 0;
         }
@@ -710,5 +708,53 @@ pub unsafe fn input_key_mouse(wp: *mut window_pane, m: *mut mouse_event) {
         }
         log_debug!("writing mouse {1:0$} to %{2}", len, _s(buf), (*wp).id);
         input_key_write(__func__, (*wp).event, buf, len);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_keys_have_names() {
+        let _lock = lookup_key_lock();
+        // SAFETY: the table has INPUT_KEY_DEFAULTS_LEN entries and nothing writes it while the tests run.
+        let defaults = unsafe {
+            std::slice::from_raw_parts(
+                (&raw const INPUT_KEY_DEFAULTS).cast::<input_key_entry>(),
+                INPUT_KEY_DEFAULTS_LEN,
+            )
+        };
+        for ike in defaults {
+            let key = ike.key;
+            assert_eq!(key & !(KEYC_MASK_KEY | KEYC_MASK_MODIFIERS | KEYC_MASK_FLAGS), 0);
+            let base = key & KEYC_MASK_KEY;
+            assert!(base < 0x80 || KEYC_IS_SPECIAL(base), "key {key:#x}");
+            // SAFETY: the result is a NUL terminated string in a static buffer, copied under the lock.
+            let s = unsafe { cstr_to_str(key_string_lookup_key(base, 0)).into_owned() };
+            assert!(!s.starts_with("Invalid#"), "key {key:#x} is {s}");
+        }
+    }
+
+    #[test]
+    fn ignored_internal_keys() {
+        // Keys that stand for no byte sequence are dropped by input_key.
+        for key in [
+            KEYC_USER,
+            KEYC_USER + 5,
+            KEYC_NONE,
+            KEYC_UNKNOWN,
+            keyc::KEYC_FOCUS_IN as u64,
+            keyc::KEYC_ANY as u64,
+            keyc::KEYC_MOUSE as u64,
+            keyc::KEYC_DRAGGING as u64,
+            KEYC_MOUSEDOWN1_PANE,
+            KEYC_WHEELUP_PANE | KEYC_CTRL,
+        ] {
+            assert!(KEYC_IS_USER(key) || KEYC_IS_SPECIAL(key) || KEYC_IS_MOUSE(key));
+        }
+        for key in [b'a' as u64, 0x7f, 0xe9, 0x10ffff, b'a' as u64 | KEYC_CTRL] {
+            assert!(!(KEYC_IS_USER(key) || KEYC_IS_SPECIAL(key) || KEYC_IS_MOUSE(key)));
+        }
     }
 }

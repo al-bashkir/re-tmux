@@ -1452,7 +1452,7 @@ pub unsafe fn mode_tree_key(
             if x > (*mtd).width || y > (*mtd).height {
                 // The menu can end the mode and free mtd: read what is needed first.
                 let preview = (*mtd).preview;
-                if *key == keyc::KEYC_MOUSEDOWN3_PANE as u64 {
+                if *key == KEYC_MOUSEDOWN3_PANE {
                     mode_tree_display_menu(mtd, c, x, y, 1);
                 }
                 if preview == mode_tree_preview::MODE_TREE_PREVIEW_OFF {
@@ -1461,22 +1461,22 @@ pub unsafe fn mode_tree_key(
                 return 0;
             }
             if (*mtd).offset + y < (*mtd).line_list.len() as u32 {
-                if *key == keyc::KEYC_MOUSEDOWN1_PANE as u64
-                    || *key == keyc::KEYC_MOUSEDOWN3_PANE as u64
-                    || *key == keyc::KEYC_DOUBLECLICK1_PANE as u64
+                if *key == KEYC_MOUSEDOWN1_PANE
+                    || *key == KEYC_MOUSEDOWN3_PANE
+                    || *key == KEYC_DOUBLECLICK1_PANE
                 {
                     (*mtd).current = (*mtd).offset + y;
                 }
-                if *key == keyc::KEYC_DOUBLECLICK1_PANE as u64 {
+                if *key == KEYC_DOUBLECLICK1_PANE {
                     *key = b'\r' as u64;
                 } else {
-                    if *key == keyc::KEYC_MOUSEDOWN3_PANE as u64 {
+                    if *key == KEYC_MOUSEDOWN3_PANE {
                         mode_tree_display_menu(mtd, c, x, y, 0);
                     }
                     *key = KEYC_NONE;
                 }
             } else {
-                if *key == keyc::KEYC_MOUSEDOWN3_PANE as u64 {
+                if *key == KEYC_MOUSEDOWN3_PANE {
                     mode_tree_display_menu(mtd, c, x, y, 0);
                 }
                 *key = KEYC_NONE;
@@ -1555,8 +1555,8 @@ pub unsafe fn mode_tree_key(
             pub const K_UPPER: u64 = 'K' as u64;
             pub const J_UPPER: u64 = 'J' as u64;
 
-            pub const KEYC_WHEELUP_PANE: u64 = keyc::KEYC_WHEELUP_PANE as u64;
-            pub const KEYC_WHEELDOWN_PANE: u64 = keyc::KEYC_WHEELDOWN_PANE as u64;
+            pub const KEYC_WHEELUP_PANE: u64 = crate::KEYC_WHEELUP_PANE;
+            pub const KEYC_WHEELDOWN_PANE: u64 = crate::KEYC_WHEELDOWN_PANE;
 
             pub const KEYC_PPAGE: u64 = keyc::KEYC_PPAGE as u64;
             pub const KEYC_NPAGE: u64 = keyc::KEYC_NPAGE as u64;

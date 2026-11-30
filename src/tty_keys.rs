@@ -2607,4 +2607,31 @@ mod tests {
         assert_eq!(winsz(b"\x1b[8;3x", true).0, -1);
         assert_eq!(winsz(b"\x1b[9;3;4t", true).0, -1);
     }
+
+    // Every key in the default tables is a key of the new layout with a name.
+    fn check_named(key: key_code) {
+        assert_eq!(key & !(KEYC_MASK_KEY | KEYC_MASK_MODIFIERS | KEYC_MASK_FLAGS), 0);
+        let base = key & KEYC_MASK_KEY;
+        assert!(base < 0x80 || KEYC_IS_SPECIAL(base), "key {key:#x}");
+        // SAFETY: the result is a NUL terminated string in a static buffer, copied under the lock.
+        let s = unsafe { cstr_to_str(key_string_lookup_key(base, 0)).into_owned() };
+        assert!(!s.starts_with("Invalid#"), "key {key:#x} is {s}");
+    }
+
+    #[test]
+    fn default_keys_have_names() {
+        let _lock = lookup_key_lock();
+        for e in &TTY_DEFAULT_RAW_KEYS {
+            check_named(e.key);
+        }
+        for e in &TTY_DEFAULT_XTERM_KEYS {
+            check_named(e.key);
+            for m in &TTY_DEFAULT_XTERM_MODIFIERS {
+                check_named(e.key | m);
+            }
+        }
+        for e in &TTY_DEFAULT_CODE_KEYS {
+            check_named(e.key);
+        }
+    }
 }

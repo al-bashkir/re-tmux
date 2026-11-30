@@ -1391,7 +1391,7 @@ unsafe fn window_tree_mouse(
         let mut wl = None;
         let mut wp = None;
 
-        if key != keyc::KEYC_MOUSEDOWN1_PANE as u64 {
+        if key != KEYC_MOUSEDOWN1_PANE {
             return KEYC_NONE;
         }
 
