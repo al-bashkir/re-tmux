@@ -375,7 +375,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 205] = [
         minimum: INPUT_BUF_DEFAULT_SIZE as u32,
         maximum: u32::MAX,
         default_num: INPUT_BUF_DEFAULT_SIZE as i64,
-        text: c!("Number of byte accpted in a single input before dropping."),
+        text: c!("Number of bytes accepted in a single input before dropping."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
