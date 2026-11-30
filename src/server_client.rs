@@ -1476,7 +1476,9 @@ pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void
                     break;
                 } // 'table_changed
             } // forward_key:
-            if !wp.is_null()
+            // Not for a read-only client (C closes the pane before the check).
+            if !(*c).flags.intersects(client_flag::READONLY)
+                && !wp.is_null()
                 && (*wp).flags.intersects(window_pane_flags::PANE_EXITED)
                 && !KEYC_IS_MOUSE(key)
                 && !KEYC_IS_PASTE(key)
