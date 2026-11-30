@@ -975,6 +975,10 @@ struct style_range {
 }
 type style_ranges = tailq_head<style_range>;
 
+/// Default style width and pad.
+const STYLE_WIDTH_DEFAULT: i32 = -1;
+const STYLE_PAD_DEFAULT: i32 = -1;
+
 /// Style default.
 #[repr(i32)]
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -998,6 +1002,9 @@ struct style {
     range_type: style_range_type,
     range_argument: u32,
     range_string: [u8; 16],
+
+    width: i32,
+    pad: i32,
 
     default_type: style_default_type,
 }
@@ -1341,6 +1348,8 @@ struct window_pane {
     sb_slider_y: u32,
     sb_slider_h: u32,
 
+    scrollbar_style: style,
+
     argc: i32,
     argv: *mut *mut u8,
     shell: *mut u8,
@@ -1546,9 +1555,10 @@ const PANE_SCROLLBARS_ALWAYS: i32 = 2;
 const PANE_SCROLLBARS_RIGHT: i32 = 0;
 const PANE_SCROLLBARS_LEFT: i32 = 1;
 
-/// Pane scrollbars width and padding.
-const PANE_SCROLLBARS_WIDTH: u32 = 1;
-const PANE_SCROLLBARS_PADDING: u32 = 0;
+/// Pane scrollbars width, padding and fill character.
+const PANE_SCROLLBARS_DEFAULT_PADDING: i32 = 0;
+const PANE_SCROLLBARS_DEFAULT_WIDTH: i32 = 1;
+const PANE_SCROLLBARS_CHARACTER: u8 = b' ';
 
 /// Layout direction.
 #[repr(i32)]

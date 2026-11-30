@@ -15,6 +15,19 @@
 use crate::*;
 use crate::options_::*;
 
+/// Width and padding of the scrollbar of a pane (the active pane of a window,
+/// in most callers). A window without a pane gets the default sizes.
+unsafe fn layout_scrollbar_size(wp: *mut window_pane) -> (u32, u32) {
+    unsafe {
+        let (width, pad) = if wp.is_null() {
+            (PANE_SCROLLBARS_DEFAULT_WIDTH, PANE_SCROLLBARS_DEFAULT_PADDING)
+        } else {
+            ((*wp).scrollbar_style.width, (*wp).scrollbar_style.pad)
+        };
+        (width as u32, pad as u32)
+    }
+}
+
 pub unsafe fn layout_create_cell(lcparent: *mut layout_cell) -> *mut layout_cell {
     unsafe {
         let lc = Box::leak(Box::new(layout_cell {
@@ -280,12 +293,21 @@ pub unsafe fn layout_fix_panes(w: *mut window, skip: *mut window_pane) {
             }
 
             if window_pane_show_scrollbar(wp, scrollbars) {
+                let sb_w = (*wp).scrollbar_style.width.max(1);
+                let sb_pad = (*wp).scrollbar_style.pad.max(0);
                 if sb_pos == PANE_SCROLLBARS_LEFT {
-                    sx = sx.wrapping_sub(PANE_SCROLLBARS_WIDTH);
-                    (*wp).xoff += PANE_SCROLLBARS_WIDTH;
-                } else {
+                    if (sx as i32).wrapping_sub(sb_w) < PANE_MINIMUM as i32 {
+                        (*wp).xoff = (*wp).xoff.wrapping_add((sx as i32 - PANE_MINIMUM as i32) as u32);
+                        sx = PANE_MINIMUM;
+                    } else {
+                        sx = sx.wrapping_sub(sb_w as u32).wrapping_sub(sb_pad as u32);
+                        (*wp).xoff += (sb_w + sb_pad) as u32;
+                    }
+                } else if (sx as i32).wrapping_sub(sb_w).wrapping_sub(sb_pad) < PANE_MINIMUM as i32 {
                     // sb_pos == PANE_SCROLLBARS_RIGHT
-                    sx = sx.wrapping_sub(PANE_SCROLLBARS_WIDTH);
+                    sx = PANE_MINIMUM;
+                } else {
+                    sx = sx.wrapping_sub(sb_w as u32).wrapping_sub(sb_pad as u32);
                 }
                 (*wp).flags |= window_pane_flags::PANE_REDRAWSCROLLBAR;
             }
@@ -327,7 +349,8 @@ pub unsafe fn layout_resize_check(w: *mut window, lc: *mut layout_cell, type_: l
             if type_ == layout_type::LAYOUT_LEFTRIGHT {
                 available = (*lc).sx;
                 if scrollbars != 0 {
-                    minimum = PANE_MINIMUM + PANE_SCROLLBARS_WIDTH;
+                    let (sb_w, sb_pad) = layout_scrollbar_size((*w).active);
+                    minimum = PANE_MINIMUM.wrapping_add(sb_w).wrapping_add(sb_pad);
                 } else {
                     minimum = PANE_MINIMUM;
                 }
@@ -972,7 +995,8 @@ pub unsafe fn layout_split_pane(
         match type_ {
             layout_type::LAYOUT_LEFTRIGHT => {
                 if scrollbars != 0 {
-                    minimum = PANE_MINIMUM * 2 + PANE_SCROLLBARS_WIDTH;
+                    let (sb_w, sb_pad) = layout_scrollbar_size(wp);
+                    minimum = (PANE_MINIMUM * 2).wrapping_add(sb_w).wrapping_add(sb_pad);
                 } else {
                     minimum = PANE_MINIMUM * 2 + 1;
                 }
@@ -1160,7 +1184,8 @@ pub unsafe fn layout_spread_cell(w: *mut window, parent: *mut layout_cell) -> c_
         let size = match (*parent).type_ {
             layout_type::LAYOUT_LEFTRIGHT => {
                 if scrollbars != 0 {
-                    (*parent).sx.wrapping_sub(PANE_SCROLLBARS_WIDTH)
+                    let (sb_w, sb_pad) = layout_scrollbar_size((*w).active);
+                    (*parent).sx.wrapping_sub(sb_w).wrapping_add(sb_pad)
                 } else {
                     (*parent).sx
                 }

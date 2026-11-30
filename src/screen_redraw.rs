@@ -141,7 +141,7 @@ pub unsafe fn screen_redraw_pane_border(
 
         // Are scrollbars enabled?
         if window_pane_show_scrollbar(wp, pane_scrollbars) {
-            sb_w = PANE_SCROLLBARS_WIDTH;
+            sb_w = ((*wp).scrollbar_style.width + (*wp).scrollbar_style.pad) as u32;
         }
 
         // Left/right borders. The wp->sy / 2 test is to colour only half the
@@ -184,7 +184,7 @@ pub unsafe fn screen_redraw_pane_border(
             }
         } else if sb_pos == PANE_SCROLLBARS_LEFT {
             if ((*wp).xoff.wrapping_sub(sb_w) == 0 || px >= (*wp).xoff.wrapping_sub(sb_w))
-                && (px <= ex || (sb_w != 0 && px.wrapping_sub(1) == ex))
+                && (px <= ex || (sb_w != 0 && px < ex + sb_w))
             {
                 if (*wp).yoff != 0 && py == (*wp).yoff - 1 {
                     return screen_redraw_border_type::SCREEN_REDRAW_BORDER_TOP;
@@ -196,7 +196,7 @@ pub unsafe fn screen_redraw_pane_border(
         } else {
             // sb_pos == PANE_SCROLLBARS_RIGHT
             if ((*wp).xoff == 0 || px >= (*wp).xoff)
-                && (px <= ex || (sb_w != 0 && px.wrapping_sub(1) == ex))
+                && (px <= ex || (sb_w != 0 && px < ex + sb_w))
             {
                 if (*wp).yoff != 0 && py == (*wp).yoff - 1 {
                     return screen_redraw_border_type::SCREEN_REDRAW_BORDER_TOP;
@@ -353,7 +353,6 @@ pub unsafe fn screen_redraw_check_cell(
         let mut line: u32;
         let pane_scrollbars = (*ctx).pane_scrollbars;
         let sb_pos = (*ctx).pane_scrollbars_pos;
-        let sb_w = PANE_SCROLLBARS_WIDTH;
 
         let sx = (*w).sx;
         let sy = (*w).sy;
@@ -419,6 +418,7 @@ pub unsafe fn screen_redraw_check_cell(
                     // Check if py could lie within a scrollbar. If the pane is
                     // at the top then py == 0 to sy; if the pane is not at the
                     // top, then yoff to yoff + sy.
+                    let sb_w = ((*wp).scrollbar_style.width + (*wp).scrollbar_style.pad) as u32;
                     if (pane_status != pane_status::PANE_STATUS_OFF && py != line)
                         || ((*wp).yoff == 0 && py < (*wp).sy)
                         || (py >= (*wp).yoff && py < (*wp).yoff + (*wp).sy)
@@ -1131,7 +1131,8 @@ unsafe fn screen_redraw_draw_pane_scrollbar(ctx: *mut screen_redraw_ctx, wp: *mu
         let sb = (*ctx).pane_scrollbars;
         let sb_h = (*wp).sy;
         let sb_pos = (*ctx).pane_scrollbars_pos;
-        let sb_w = PANE_SCROLLBARS_WIDTH;
+        let sb_w = (*wp).scrollbar_style.width;
+        let sb_pad = (*wp).scrollbar_style.pad;
         let sb_y = (*wp).yoff.wrapping_sub((*ctx).oy) as i32; // sb top
         let mut slider_h: u32;
         let mut slider_y: u32;
@@ -1160,7 +1161,8 @@ unsafe fn screen_redraw_draw_pane_scrollbar(ctx: *mut screen_redraw_ctx, wp: *mu
 
         let sb_x: i32 = if sb_pos == PANE_SCROLLBARS_LEFT {
             ((*wp).xoff as i32)
-                .wrapping_sub(sb_w as i32)
+                .wrapping_sub(sb_w)
+                .wrapping_sub(sb_pad)
                 .wrapping_sub((*ctx).ox as i32)
         } else {
             ((*wp).xoff as i32)
@@ -1196,11 +1198,10 @@ unsafe fn screen_redraw_draw_scrollbar(
 ) {
     unsafe {
         let c = (*ctx).c;
-        let w = (*wp).window;
         let tty = &raw mut (*c).tty;
-        let mut gc: grid_cell = zeroed();
-        let sb_w = PANE_SCROLLBARS_WIDTH;
-        let mut pad_col = 0;
+        let sb_style = &raw mut (*wp).scrollbar_style;
+        let sb_w = (*sb_style).width as u32;
+        let sb_pad = (*sb_style).pad as u32;
         let ox = (*ctx).ox as i32;
         let oy = (*ctx).oy as i32;
         let sx = (*ctx).sx as i32;
@@ -1208,36 +1209,39 @@ unsafe fn screen_redraw_draw_scrollbar(
         let xoff = (*wp).xoff as i32;
         let yoff = (*wp).yoff as i32;
 
-        // Set up default style.
-        style_apply(
-            &raw mut gc,
-            (*w).options,
-            c!("pane-scrollbars-style"),
-            null_mut(),
-        );
-        utf8_set(&raw mut gc.data, b' ');
-
         // Set up style for slider.
+        let gc = (*sb_style).gc;
         let mut slgc = gc;
+        slgc.fg = gc.bg;
         slgc.bg = gc.fg;
 
-        if PANE_SCROLLBARS_PADDING != 0 {
-            pad_col = if sb_pos == PANE_SCROLLBARS_RIGHT {
-                0
-            } else {
-                sb_w - 1
-            };
+        let mut imax = sb_w + sb_pad;
+        // Clamp at 0: C lets a scrollbar right of the visible area wrap to a huge count.
+        if (imax as i32).wrapping_add(sb_x) > sx {
+            imax = sx.wrapping_sub(sb_x).max(0) as u32;
+        }
+        let mut jmax = sb_h;
+        if (jmax as i32).wrapping_add(sb_y) > sy {
+            jmax = sy.wrapping_sub(sb_y).max(0) as u32;
         }
 
-        for i in 0..sb_w {
-            for j in 0..sb_h {
+        for j in 0..jmax {
+            let py = sb_y.wrapping_add(j as i32);
+            for i in 0..imax {
                 let px = sb_x.wrapping_add(i as i32);
-                let py = sb_y.wrapping_add(j as i32);
-                if px < xoff - ox - 1 || px >= sx || px < 0 || py < yoff - oy - 1 || py >= sy || py < 0 {
+                if px < xoff - ox - sb_w as i32 - sb_pad as i32
+                    || px >= sx
+                    || px < 0
+                    || py < yoff - oy - 1
+                    || py >= sy
+                    || py < 0
+                {
                     continue;
                 }
                 tty_cursor(tty, px as u32, py as u32);
-                if PANE_SCROLLBARS_PADDING != 0 && i == pad_col {
+                if (sb_pos == PANE_SCROLLBARS_LEFT && i >= sb_w && i < sb_w + sb_pad)
+                    || (sb_pos == PANE_SCROLLBARS_RIGHT && i < sb_pad)
+                {
                     tty_cell(
                         tty,
                         &raw const GRID_DEFAULT_CELL,

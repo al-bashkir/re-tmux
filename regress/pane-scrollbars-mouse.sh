@@ -39,6 +39,14 @@ before=$($TMUX display -p '#{scroll_position}')
 mouse '\033[<0;40;10M\033[<0;40;10m'
 [ "$($TMUX display -p '#{scroll_position}')" -lt "$before" ] || fail "click below slider: $(state)"
 
+# With width=2,pad=1 the scrollbar is columns 39 and 40; column 38 is the pad.
+$TMUX send-keys -X cancel
+$TMUX set -wg pane-scrollbars-style 'bg=black,fg=white,width=2,pad=1' || fail "set style"
+mouse '\033[<0;38;1M\033[<0;38;1m'
+[ "$(state)" = "0 " ] || fail "click on pad: $(state)"
+mouse '\033[<0;39;1M\033[<0;39;1m'
+[ "$(state)" = "1 8" ] || fail "click on wide scrollbar: $(state)"
+
 $TMUX kill-server 2>/dev/null
 $TMUX2 kill-server 2>/dev/null
 exit 0

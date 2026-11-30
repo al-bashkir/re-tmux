@@ -867,10 +867,13 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                     let wo = (*(*(*s).curw).window).options;
                     let sb = options_get_number_(wo, "pane-scrollbars") as i32;
                     let sb_pos = options_get_number_(wo, "pane-scrollbars-position") as i32;
-                    let sb_w = if window_pane_show_scrollbar(wp, sb) {
-                        PANE_SCROLLBARS_WIDTH
+                    let (sb_w, sb_pad) = if window_pane_show_scrollbar(wp, sb) {
+                        (
+                            (*wp).scrollbar_style.width as u32,
+                            (*wp).scrollbar_style.pad as u32,
+                        )
                     } else {
-                        0
+                        (0, 0)
                     };
                     let pane_status = options_get_number_(wo, "pane-border-status") as i32;
                     if pane_status == pane_status::PANE_STATUS_TOP as i32 {
@@ -887,9 +890,11 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                         || (py >= (*wp).yoff && py < (*wp).yoff + (*wp).sy)
                     {
                         if (sb_pos == PANE_SCROLLBARS_RIGHT
-                            && (px >= (*wp).xoff + (*wp).sx && px < (*wp).xoff + (*wp).sx + sb_w))
+                            && (px >= (*wp).xoff + (*wp).sx + sb_pad
+                                && px < (*wp).xoff + (*wp).sx + sb_pad + sb_w))
                             || (sb_pos == PANE_SCROLLBARS_LEFT
-                                && (px >= (*wp).xoff.wrapping_sub(sb_w) && px < (*wp).xoff))
+                                && (px >= (*wp).xoff.wrapping_sub(sb_pad).wrapping_sub(sb_w)
+                                    && px < (*wp).xoff.wrapping_sub(sb_pad)))
                         {
                             let sl_top = (*wp).yoff + (*wp).sb_slider_y;
                             let sl_bottom = ((*wp).yoff + (*wp).sb_slider_y + (*wp).sb_slider_h)
