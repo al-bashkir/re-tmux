@@ -868,6 +868,89 @@ pub unsafe fn screen_redraw_draw_borders_style(
     }
 }
 
+/// Draw arrow indicator if enabled.
+unsafe fn screen_redraw_draw_border_arrows(
+    ctx: *mut screen_redraw_ctx,
+    i: u32,
+    j: u32,
+    cell_type: cell_type,
+    wp: *mut window_pane,
+    active: *mut window_pane,
+    gc: *mut grid_cell,
+) {
+    unsafe {
+        let c = (*ctx).c;
+        let s = (*c).session;
+        let w = (*(*s).curw).window;
+        let oo = (*w).options;
+        let x = (*ctx).ox + i;
+        let y = (*ctx).oy + j;
+        let mut arrows = false;
+
+        if wp.is_null() {
+            return;
+        }
+        if i != (*wp).xoff + 1 && j != (*wp).yoff + 1 {
+            return;
+        }
+
+        if !matches!(
+            pane_border_indicator::try_from(options_get_number_(oo, "pane-border-indicators") as i32),
+            Ok(pane_border_indicator::PANE_BORDER_ARROWS | pane_border_indicator::PANE_BORDER_BOTH)
+        ) {
+            return;
+        }
+
+        let mut border = screen_redraw_pane_border(ctx, active, x, y);
+        if border == screen_redraw_border_type::SCREEN_REDRAW_INSIDE {
+            return;
+        }
+
+        if i == (*wp).xoff + 1 {
+            if border == screen_redraw_border_type::SCREEN_REDRAW_OUTSIDE {
+                if screen_redraw_two_panes((*wp).window, 1) {
+                    border = if active == tailq_first(&raw mut (*w).panes) {
+                        screen_redraw_border_type::SCREEN_REDRAW_BORDER_BOTTOM
+                    } else {
+                        screen_redraw_border_type::SCREEN_REDRAW_BORDER_TOP
+                    };
+                    arrows = true;
+                }
+            } else if cell_type == cell_type::CELL_LEFTRIGHT
+                || (cell_type == cell_type::CELL_TOPJOIN
+                    && border == screen_redraw_border_type::SCREEN_REDRAW_BORDER_BOTTOM)
+                || (cell_type == cell_type::CELL_BOTTOMJOIN
+                    && border == screen_redraw_border_type::SCREEN_REDRAW_BORDER_TOP)
+            {
+                arrows = true;
+            }
+        }
+        if j == (*wp).yoff + 1 {
+            if border == screen_redraw_border_type::SCREEN_REDRAW_OUTSIDE {
+                if screen_redraw_two_panes((*wp).window, 0) {
+                    border = if active == tailq_first(&raw mut (*w).panes) {
+                        screen_redraw_border_type::SCREEN_REDRAW_BORDER_RIGHT
+                    } else {
+                        screen_redraw_border_type::SCREEN_REDRAW_BORDER_LEFT
+                    };
+                    arrows = true;
+                }
+            } else if cell_type == cell_type::CELL_TOPBOTTOM
+                || (cell_type == cell_type::CELL_LEFTJOIN
+                    && border == screen_redraw_border_type::SCREEN_REDRAW_BORDER_RIGHT)
+                || (cell_type == cell_type::CELL_RIGHTJOIN
+                    && border == screen_redraw_border_type::SCREEN_REDRAW_BORDER_LEFT)
+            {
+                arrows = true;
+            }
+        }
+        if arrows {
+            (*gc).attr |= grid_attr::GRID_ATTR_CHARSET;
+            utf8_set(&raw mut (*gc).data, BORDER_MARKERS[border as usize]);
+        }
+    }
+}
+
 /// Draw a border cell.
 pub unsafe fn screen_redraw_draw_borders_cell(ctx: *mut screen_redraw_ctx, i: u32, j: u32) {
     unsafe {
@@ -878,8 +961,6 @@ pub unsafe fn screen_redraw_draw_borders_cell(ctx: *mut screen_redraw_ctx, i: u3
         let tty = &raw mut (*c).tty;
         let active = server_client_get_pane(c);
         let mut gc: grid_cell = zeroed();
-        let mut arrows = 0;
-        let border;
         let x = (*ctx).ox + i;
         let y = (*ctx).oy + j;
 
@@ -934,34 +1015,7 @@ pub unsafe fn screen_redraw_draw_borders_cell(ctx: *mut screen_redraw_ctx, i: u3
             tty_puts(tty, END_ISOLATE);
         }
 
-        match pane_border_indicator::try_from(
-            options_get_number_(oo, "pane-border-indicators") as i32
-        ) {
-            Ok(pane_border_indicator::PANE_BORDER_ARROWS)
-            | Ok(pane_border_indicator::PANE_BORDER_BOTH) => arrows = 1,
-            _ => {}
-        }
-
-        if !wp.is_null() && arrows != 0 {
-            border = screen_redraw_pane_border(ctx, active, x, y);
-            if ((i == (*wp).xoff + 1
-                && (cell_type == cell_type::CELL_LEFTRIGHT
-                    || (cell_type == cell_type::CELL_TOPJOIN
-                        && border == screen_redraw_border_type::SCREEN_REDRAW_BORDER_BOTTOM)
-                    || (cell_type == cell_type::CELL_BOTTOMJOIN
-                        && border == screen_redraw_border_type::SCREEN_REDRAW_BORDER_TOP)))
-                || (j == (*wp).yoff + 1
-                    && (cell_type == cell_type::CELL_TOPBOTTOM
-                        || (cell_type == cell_type::CELL_LEFTJOIN
-                            && border == screen_redraw_border_type::SCREEN_REDRAW_BORDER_RIGHT)
-                        || (cell_type == cell_type::CELL_RIGHTJOIN
-                            && border == screen_redraw_border_type::SCREEN_REDRAW_BORDER_LEFT))))
-                && screen_redraw_check_is(ctx, x, y, active)
-            {
-                gc.attr |= grid_attr::GRID_ATTR_CHARSET;
-                utf8_set(&raw mut gc.data, BORDER_MARKERS[border as usize]);
-            }
-        }
+        screen_redraw_draw_border_arrows(ctx, i, j, cell_type, wp, active, &raw mut gc);
 
         tty_cell(tty, &raw mut gc, &GRID_DEFAULT_CELL, null_mut(), null_mut());
         if isolates {
