@@ -173,13 +173,24 @@ pub unsafe fn job_run(
                     proc_clear_signals(SERVER_PROC, 1);
                     sigprocmask(SIG_SETMASK, oldset.as_mut_ptr(), null_mut());
 
-                    if (cwd.is_null() || std::env::set_current_dir(cstr_to_os(cwd)).is_err())
-                        && find_home().is_none_or(|home| {
-                            std::env::set_current_dir(cstr_to_os(home.as_ptr().cast())).is_err()
-                        })
-                        && std::env::set_current_dir(Path::new("/")).is_err()
-                    {
-                        fatal("chdir failed");
+                    if !cwd.is_null() {
+                        if std::env::set_current_dir(cstr_to_os(cwd)).is_ok() {
+                            environ_set!(env, c!("PWD"), environ_flags::empty(), "{}", _s(cwd));
+                        } else if let Some(home) = find_home()
+                            && std::env::set_current_dir(cstr_to_os(home.as_ptr().cast())).is_ok()
+                        {
+                            environ_set!(
+                                env,
+                                c!("PWD"),
+                                environ_flags::empty(),
+                                "{}",
+                                home.to_string_lossy()
+                            );
+                        } else if std::env::set_current_dir(Path::new("/")).is_ok() {
+                            environ_set!(env, c!("PWD"), environ_flags::empty(), "/");
+                        } else {
+                            fatal("chdir failed");
+                        }
                     }
 
                     environ_push(env);
