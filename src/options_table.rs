@@ -264,7 +264,7 @@ macro_rules! options_table_window_hook {
     };
 }
 
-pub static OPTIONS_TABLE: [options_table_entry; 213] = [
+pub static OPTIONS_TABLE: [options_table_entry; 214] = [
     options_table_entry {
         name: "backspace",
         type_: options_table_type::OPTIONS_TABLE_KEY,
@@ -761,11 +761,26 @@ pub static OPTIONS_TABLE: [options_table_entry; 213] = [
         name: "message-command-style",
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_SESSION,
-        default_str: Some("bg=black,fg=yellow"),
+        default_str: Some("bg=black,fg=yellow,fill=black"),
         flags: OPTIONS_TABLE_IS_STYLE,
         separator: c!(","),
         text: c!(
             "Style of the command prompt when in command mode, if 'mode-keys' is set to 'vi'."
+        ),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "message-format",
+        type_: options_table_type::OPTIONS_TABLE_STRING,
+        scope: OPTIONS_TABLE_SESSION,
+        default_str: Some(concat!(
+            "#[#{?#{command_prompt},",
+            "#{E:message-command-style},",
+            "#{E:message-style}}]",
+            "#{message}"
+        )),
+        text: c!(
+            "Format string for the prompt and message area. The '#{message}' placeholder is replaced with the content."
         ),
         ..options_table_entry::const_default()
     },
@@ -782,10 +797,12 @@ pub static OPTIONS_TABLE: [options_table_entry; 213] = [
         name: "message-style",
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_SESSION,
-        default_str: Some("bg=yellow,fg=black"),
+        default_str: Some("bg=yellow,fg=black,fill=yellow"),
         flags: OPTIONS_TABLE_IS_STYLE,
         separator: c!(","),
-        text: c!("Style of messages and the command prompt."),
+        text: c!(
+            "Style of messages and the command prompt. A 'fill' attribute controls background clearing and a 'width' attribute (fixed or percentage) constrains the prompt area width."
+        ),
         ..options_table_entry::const_default()
     },
     options_table_entry {

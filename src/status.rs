@@ -585,6 +585,50 @@ unsafe extern "C-unwind" fn status_message_callback(_fd: i32, _event: i16, data:
     }
 }
 
+/// Calculate prompt/message area geometry from the style's width and align directives: x offset
+/// and available width within the status line.
+unsafe fn status_prompt_area(c: *mut client) -> (u32, u32) {
+    unsafe {
+        let s = (*c).session;
+        let sx = (*c).tty.sx;
+
+        // Get width from message-style's width directive.
+        let sy = options_string_to_style((*s).options, "message-style", null_mut());
+        let mut w = if !sy.is_null() && (*sy).width >= 0 {
+            if (*sy).width_percentage != 0 {
+                ((sx as u64 * (*sy).width as u32 as u64) / 100) as u32
+            } else {
+                (*sy).width as u32
+            }
+        } else {
+            sx
+        };
+        if w == 0 || w > sx {
+            w = sx;
+        }
+
+        // Get horizontal position from message-style's align directive.
+        let ax = if sy.is_null() {
+            0
+        } else {
+            match (*sy).align {
+                style_align::STYLE_ALIGN_CENTRE | style_align::STYLE_ALIGN_ABSOLUTE_CENTRE => {
+                    (sx - w) / 2
+                }
+                style_align::STYLE_ALIGN_RIGHT => sx - w,
+                _ => 0,
+            }
+        };
+
+        (ax, w)
+    }
+}
+
+/// Escape # characters in a string so format_draw treats them as literal.
+fn status_prompt_escape(s: &str) -> String {
+    s.replace('#', "##")
+}
+
 /// Draw client message on status line of present else on last line.
 pub unsafe fn status_message_redraw(c: *mut client) -> i32 {
     unsafe {
@@ -593,8 +637,7 @@ pub unsafe fn status_message_redraw(c: *mut client) -> i32 {
         let s = (*c).session;
         // size_t len;
         // u_int lines, offset, messageline;
-        let mut gc: grid_cell = zeroed();
-        // struct format_tree *ft;
+        let gc: grid_cell = GRID_DEFAULT_CELL;
 
         if (*c).tty.sx == 0 || (*c).tty.sy == 0 {
             return 0;
@@ -612,13 +655,21 @@ pub unsafe fn status_message_redraw(c: *mut client) -> i32 {
             messageline = lines - 1;
         }
 
-        let mut len = screen_write_strlen!("{}", _s((*c).message_string));
-        if len > (*c).tty.sx as usize {
-            len = (*c).tty.sx as usize;
-        }
+        let (ax, aw) = status_prompt_area(c);
 
         let ft = format_create_defaults(null_mut(), c, null_mut(), null_mut(), null_mut());
-        style_apply(&raw mut gc, (*s).options, c!("message-style"), ft);
+
+        // Set #{message} in the format tree. If styles should be ignored in the message
+        // content, escape # characters so format_draw treats them as literal text.
+        if (*c).message_ignore_styles != 0 {
+            format_add!(ft, "message", "{}", status_prompt_escape(&cstr_to_str((*c).message_string)));
+        } else {
+            format_add!(ft, "message", "{}", _s((*c).message_string));
+        }
+        format_add!(ft, "command_prompt", "{}", 0);
+
+        let msgfmt = options_get_string((*s).options, "message-format");
+        let expanded = format_expand_time(ft, msgfmt);
         format_free(ft);
 
         screen_write_start(&raw mut ctx, (*sl).active);
@@ -630,30 +681,11 @@ pub unsafe fn status_message_redraw(c: *mut client) -> i32 {
             (*c).tty.sx,
             lines,
         );
-        screen_write_cursormove(&raw mut ctx, 0, messageline as i32, 0);
-        for _ in 0..(*c).tty.sx {
-            screen_write_putc(&raw mut ctx, &raw const gc, b' ');
-        }
-        screen_write_cursormove(&raw mut ctx, 0, messageline as i32, 0);
-        if (*c).message_ignore_styles != 0 {
-            screen_write_nputs!(
-                &raw mut ctx,
-                len as isize,
-                &raw mut gc,
-                "{}",
-                _s((*c).message_string),
-            );
-        } else {
-            format_draw(
-                &raw mut ctx,
-                &raw const gc,
-                (*c).tty.sx,
-                &cstr_to_str((*c).message_string),
-                null_mut(),
-                0,
-            );
-        }
+        screen_write_cursormove(&raw mut ctx, ax as i32, messageline as i32, 0);
+        format_draw(&raw mut ctx, &raw const gc, aw, &cstr_to_str(expanded), null_mut(), 0);
         screen_write_stop(&raw mut ctx);
+
+        free_(expanded);
 
         if grid_compare((*(*sl).active).grid, old_screen.grid) == 0 {
             screen_free(&raw mut old_screen);
@@ -925,21 +957,34 @@ pub unsafe fn status_prompt_redraw(c: *mut client) -> i32 {
                 promptline = lines - 1;
             }
 
-            let ft = (*c).prompt_formats;
             if (*c).prompt_mode == prompt_mode::PROMPT_COMMAND {
-                style_apply(&raw mut gc, (*s).options, c!("message-command-style"), ft);
+                style_apply(&raw mut gc, (*s).options, c!("message-command-style"), null_mut());
             } else {
-                style_apply(&raw mut gc, (*s).options, c!("message-style"), ft);
+                style_apply(&raw mut gc, (*s).options, c!("message-style"), null_mut());
             }
+
+            let (ax, aw) = status_prompt_area(c);
 
             let tmp = utf8_tocstr((*c).prompt_buffer);
             format_add!((*c).prompt_formats, "prompt-input", "{}", _s(tmp));
             prompt = format_expand_time((*c).prompt_formats, (*c).prompt_string);
             free_(tmp);
 
+            // Set #{message} to the prompt string and expand message-format. format_draw
+            // handles fill, alignment, and decorations in one call.
+            format_add!((*c).prompt_formats, "message", "{}", _s(prompt));
+            format_add!(
+                (*c).prompt_formats,
+                "command_prompt",
+                "{}",
+                ((*c).prompt_mode == prompt_mode::PROMPT_COMMAND) as i32
+            );
+            let msgfmt = options_get_string((*s).options, "message-format");
+            let expanded = format_expand_time((*c).prompt_formats, msgfmt);
+
             let mut start = format_width(&cstr_to_str(prompt));
-            if start > (*c).tty.sx {
-                start = (*c).tty.sx;
+            if start > aw {
+                start = aw;
             }
 
             screen_write_start(&raw mut ctx, (*sl).active);
@@ -951,22 +996,13 @@ pub unsafe fn status_prompt_redraw(c: *mut client) -> i32 {
                 (*c).tty.sx,
                 lines,
             );
-            screen_write_cursormove(&raw mut ctx, 0, promptline as i32, 0);
-            for _ in 0..(*c).tty.sx {
-                screen_write_putc(&raw mut ctx, &raw const gc, b' ');
-            }
-            screen_write_cursormove(&raw mut ctx, 0, promptline as i32, 0);
-            format_draw(
-                &raw mut ctx,
-                &raw const gc,
-                start,
-                &cstr_to_str(prompt),
-                null_mut(),
-                0,
-            );
-            screen_write_cursormove(&raw mut ctx, start as i32, promptline as i32, 0);
+            screen_write_cursormove(&raw mut ctx, ax as i32, promptline as i32, 0);
+            format_draw(&raw mut ctx, &raw const gc, aw, &cstr_to_str(expanded), null_mut(), 0);
+            screen_write_cursormove(&raw mut ctx, (ax + start) as i32, promptline as i32, 0);
 
-            let left = (*c).tty.sx - start;
+            free_(expanded);
+
+            let left = aw - start;
             if left == 0 {
                 break 'finished;
             }
@@ -987,7 +1023,8 @@ pub unsafe fn status_prompt_redraw(c: *mut client) -> i32 {
             if pwidth > left {
                 pwidth = left;
             }
-            (*c).prompt_cursor = (start as isize + pcursor as isize - offset as isize) as i32;
+            (*c).prompt_cursor =
+                ((ax + start) as isize + pcursor as isize - offset as isize) as i32;
 
             let mut width = 0;
             let mut i = 0;
@@ -2218,6 +2255,7 @@ unsafe fn status_prompt_complete_list_menu(
             (*c).tty.sy - 3 - height
         };
         offset += utf8_cstrwidth((*c).prompt_string);
+        offset += status_prompt_area(c).0;
         if offset > 2 {
             offset -= 2;
         } else {
@@ -2335,6 +2373,7 @@ unsafe fn status_prompt_complete_window_menu(
             (*c).tty.sy - 3 - height
         };
         offset += utf8_cstrwidth((*c).prompt_string);
+        offset += status_prompt_area(c).0;
         if offset > 2 {
             offset -= 2;
         } else {

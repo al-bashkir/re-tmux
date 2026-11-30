@@ -39,6 +39,7 @@ pub static mut STYLE_DEFAULT: style = style {
     range_string: [0; 16], // ""
 
     width: STYLE_WIDTH_DEFAULT,
+    width_percentage: 0,
     pad: STYLE_PAD_DEFAULT,
 
     default_type: style_default_type::STYLE_DEFAULT_BASE,
@@ -254,10 +255,20 @@ pub unsafe fn style_parse(sy: *mut style, base: *const grid_cell, mut in_: *cons
                         (*sy).gc.attr &= !value;
                     }
                 } else if end > 6 && strncasecmp(tmp, c!("width="), 6) == 0 {
-                    let Ok(n) = strtonum(tmp.add(6), 0, u32::MAX) else {
-                        break 'error;
-                    };
-                    (*sy).width = n as i32;
+                    if end > 7 && *tmp.add(end - 1) == b'%' {
+                        *tmp.add(end - 1) = b'\0';
+                        let Ok(n) = strtonum(tmp.add(6), 0u32, 100) else {
+                            break 'error;
+                        };
+                        (*sy).width = n as i32;
+                        (*sy).width_percentage = 1;
+                    } else {
+                        let Ok(n) = strtonum(tmp.add(6), 0, u32::MAX) else {
+                            break 'error;
+                        };
+                        (*sy).width = n as i32;
+                        (*sy).width_percentage = 0;
+                    }
                 } else if end > 4 && strncasecmp(tmp, c!("pad="), 4) == 0 {
                     let Ok(n) = strtonum(tmp.add(4), 0, u32::MAX) else {
                         break 'error;
@@ -411,7 +422,11 @@ pub unsafe fn style_tostring(sy: *const style) -> *const u8 {
         }
 
         if (*sy).width >= 0 {
-            off += put!("{}width={}", _s(comma), (*sy).width);
+            if (*sy).width_percentage != 0 {
+                off += put!("{}width={}%", _s(comma), (*sy).width);
+            } else {
+                off += put!("{}width={}", _s(comma), (*sy).width);
+            }
             comma = c!(",");
         }
         if (*sy).pad >= 0 {

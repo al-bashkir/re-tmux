@@ -1023,6 +1023,7 @@ struct style {
     range_string: [u8; 16],
 
     width: i32,
+    width_percentage: i32,
     pad: i32,
 
     default_type: style_default_type,
