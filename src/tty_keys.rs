@@ -1922,6 +1922,10 @@ unsafe fn tty_keys_clipboard(
 
         // Convert from base64.
         let needed: usize = (end / 4) * 3;
+        if needed == 0 {
+            free_(copy);
+            return 0;
+        }
         let out: *mut u8 = xmalloc(needed).as_ptr().cast();
         let outlen: i32 = b64_pton(copy, out.cast(), needed);
         if outlen == -1 {
@@ -2326,12 +2330,15 @@ pub unsafe fn tty_keys_colours(
         if !found {
             return -1;
         }
+        *size = 6 + i;
+        if i == 0 {
+            return 0;
+        }
         if tmp[i - 1] == b'\x1b' {
             tmp[i - 1] = b'\0';
         } else {
             tmp[i] = b'\0';
         }
-        *size = 6 + i;
 
         let n: i32 = colour_parse_x11(tmp.as_ptr());
         if n != -1 && *buf.add(3) == b'0' {
