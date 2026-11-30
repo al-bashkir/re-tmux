@@ -523,6 +523,7 @@ pub unsafe extern "C-unwind" fn server_client_free(_fd: i32, _events: i16, arg: 
 
         if (*c).references == 0 {
             free_((*c).name.cast_mut());
+            free_((*c).user.cast_mut());
             free_(c);
         }
     }

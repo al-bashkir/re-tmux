@@ -1673,12 +1673,17 @@ pub unsafe fn format_cb_client_uid(ft: *mut format_tree) -> format_table_type {
 
 pub unsafe fn format_cb_client_user(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).c.is_null() {
-            let uid = proc_get_peer_uid((*(*ft).c).peer);
+        let c = (*ft).c;
+        if !c.is_null() {
+            if !(*c).user.is_null() {
+                return format!("{}", _s((*c).user)).into();
+            }
+            let uid = proc_get_peer_uid((*c).peer);
             if uid != -1_i32 as uid_t
                 && let Some(pw) = NonNull::new(libc::getpwuid(uid))
             {
-                return format!("{}", _s((*pw.as_ptr()).pw_name)).into();
+                (*c).user = xstrdup((*pw.as_ptr()).pw_name.cast()).as_ptr();
+                return format!("{}", _s((*c).user)).into();
             }
         }
         format_table_type::None
@@ -3204,13 +3209,18 @@ pub unsafe fn format_cb_uid(_ft: *mut format_tree) -> format_table_type {
 
 /// Callback for user.
 pub unsafe fn format_cb_user(_ft: *mut format_tree) -> format_table_type {
+    // The name is cached because getpwuid can be very expensive on some platforms.
+    static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
     unsafe {
-        if let Some(pw) = NonNull::new(getpwuid(getuid())) {
-            cstr_to_str((*pw.as_ptr()).pw_name.cast())
-                .to_string()
-                .into()
-        } else {
-            format_table_type::None
+        if CACHED.get().is_none()
+            && let Some(pw) = NonNull::new(getpwuid(getuid()))
+        {
+            let _ = CACHED.set(cstr_to_str((*pw.as_ptr()).pw_name.cast()).into_owned());
+        }
+        match CACHED.get() {
+            Some(user) => user.clone().into(),
+            None => format_table_type::None,
         }
     }
 }

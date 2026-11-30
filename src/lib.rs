@@ -2369,6 +2369,7 @@ impl_tailq_entry!(client, entry, tailq_entry<client>);
 struct client {
     name: *const u8,
     peer: *mut tmuxpeer,
+    user: *const u8,
     queue: *mut cmdq_list,
 
     windows: client_windows,
