@@ -3380,6 +3380,25 @@ pub unsafe fn server_client_read_only(item: *mut cmdq_item, _data: *mut c_void) 
     }
 }
 
+/// Callback for default command.
+unsafe fn server_client_default_command(item: *mut cmdq_item, _data: *mut c_void) -> cmd_retval {
+    unsafe {
+        let c = cmdq_get_client(item);
+        let cmdlist =
+            options_get_command(GLOBAL_OPTIONS, "default-client-command") as *mut cmd_list;
+
+        let new_item = if (*c).flags.intersects(client_flag::READONLY)
+            && !cmd_list_all_have(cmdlist, cmd_flag::CMD_READONLY)
+        {
+            cmdq_get_callback!(server_client_read_only, null_mut()).as_ptr()
+        } else {
+            cmdq_get_command(cmdlist, null_mut())
+        };
+        cmdq_insert_after(item, new_item);
+        cmd_retval::CMD_RETURN_NORMAL
+    }
+}
+
 /// Callback when command is done.
 pub unsafe fn server_client_command_done(item: *mut cmdq_item, _data: *mut c_void) -> cmd_retval {
     unsafe {
@@ -3432,12 +3451,9 @@ pub unsafe fn server_client_dispatch_command(c: *mut client, imsg: *mut imsg) ->
             }
             argc = data.argc;
 
-            let cmdlist = if argc == 0 {
-                cmd_list_copy(
-                    &*options_get_command(GLOBAL_OPTIONS, "default-client-command"),
-                    0,
-                    null_mut(),
-                )
+            if argc == 0 {
+                new_item =
+                    cmdq_get_callback!(server_client_default_command, null_mut()).as_ptr();
             } else {
                 values = args_from_vector(argc, argv);
                 let cmdlist = match cmd_parse_from_arguments(values, argc as u32, None) {
@@ -3450,15 +3466,15 @@ pub unsafe fn server_client_dispatch_command(c: *mut client, imsg: *mut imsg) ->
                 args_free_values(values, argc as u32);
                 free_(values);
                 cmd_free_argv(argc, argv);
-                cmdlist
-            };
 
-            if (*c).flags.intersects(client_flag::READONLY)
-                && !cmd_list_all_have(cmdlist, cmd_flag::CMD_READONLY)
-            {
-                new_item = cmdq_get_callback!(server_client_read_only, null_mut()).as_ptr();
-            } else {
-                new_item = cmdq_get_command(cmdlist, null_mut());
+                if (*c).flags.intersects(client_flag::READONLY)
+                    && !cmd_list_all_have(cmdlist, cmd_flag::CMD_READONLY)
+                {
+                    new_item = cmdq_get_callback!(server_client_read_only, null_mut()).as_ptr();
+                } else {
+                    new_item = cmdq_get_command(cmdlist, null_mut());
+                }
+                cmd_list_free(cmdlist);
             }
             cmdq_append(c, new_item);
             cmdq_append(
@@ -3466,7 +3482,6 @@ pub unsafe fn server_client_dispatch_command(c: *mut client, imsg: *mut imsg) ->
                 cmdq_get_callback!(server_client_command_done, null_mut()).as_ptr(),
             );
 
-            cmd_list_free(cmdlist);
             return 0;
         }
         // error:
