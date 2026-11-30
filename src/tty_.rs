@@ -112,6 +112,15 @@ pub unsafe fn tty_resize(tty: *mut tty) {
             } else {
                 ypixel = ws.ws_ypixel as u32 / sy;
             }
+
+            if (xpixel == 0 || ypixel == 0)
+                && !(*tty).out.is_null()
+                && !(*tty).flags.intersects(tty_flags::TTY_WINSIZEQUERY)
+                && (*(*tty).term).flags.intersects(term_flags::TERM_VT100LIKE)
+            {
+                tty_puts_(tty, b"\x1b[18t\x1b[14t");
+                (*tty).flags |= tty_flags::TTY_WINSIZEQUERY;
+            }
         } else {
             sx = 80;
             sy = 24;

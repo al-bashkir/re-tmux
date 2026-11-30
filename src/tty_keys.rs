@@ -1034,6 +1034,90 @@ unsafe fn tty_keys_next1(
     }
 }
 
+// Process window size change escape sequences.
+unsafe fn tty_keys_winsz(tty: *mut tty, buf: *const u8, len: usize, size: *mut usize) -> i32 {
+    unsafe {
+        let c = (*tty).client;
+        let mut tmp: [u8; 64] = [0; 64];
+        let (mut sx, mut sy, mut xpixel, mut ypixel): (u32, u32, u32, u32) = (0, 0, 0, 0);
+
+        *size = 0;
+
+        // If we did not request this, ignore it.
+        if !(*tty).flags.intersects(tty_flags::TTY_WINSIZEQUERY) {
+            return -1;
+        }
+
+        // First two bytes are always \033[.
+        if *buf != b'\x1b' {
+            return -1;
+        }
+        if len == 1 {
+            return 1;
+        }
+        if *buf.add(1) != b'[' {
+            return -1;
+        }
+        if len == 2 {
+            return 1;
+        }
+
+        // Stop at either 't' or anything that isn't a number or ';'.
+        let mut end = 2;
+        while end < len && end != tmp.len() {
+            if *buf.add(end) == b't' {
+                break;
+            }
+            if !(*buf.add(end)).is_ascii_digit() && *buf.add(end) != b';' {
+                break;
+            }
+            end += 1;
+        }
+        if end == len {
+            return 1;
+        }
+        if end == tmp.len() || *buf.add(end) != b't' {
+            return -1;
+        }
+
+        // Copy to the buffer.
+        std::ptr::copy_nonoverlapping(buf.add(2), tmp.as_mut_ptr(), end - 2);
+        tmp[end - 2] = b'\0';
+
+        // Try to parse the window size sequence.
+        if libc::sscanf(tmp.as_ptr().cast(), c"8;%u;%u".as_ptr(), &raw mut sy, &raw mut sx) == 2 {
+            // Window size in characters.
+            tty_set_size(tty, sx, sy, (*tty).xpixel, (*tty).ypixel);
+
+            *size = end + 1;
+            0
+        } else if libc::sscanf(
+            tmp.as_ptr().cast(),
+            c"4;%u;%u".as_ptr(),
+            &raw mut ypixel,
+            &raw mut xpixel,
+        ) == 2
+        {
+            // Window size in pixels.
+            let char_x = if xpixel != 0 && (*tty).sx != 0 { xpixel / (*tty).sx } else { 0 };
+            let char_y = if ypixel != 0 && (*tty).sy != 0 { ypixel / (*tty).sy } else { 0 };
+            tty_set_size(tty, (*tty).sx, (*tty).sy, char_x, char_y);
+            tty_invalidate(tty);
+
+            (*tty).flags &= !tty_flags::TTY_WINSIZEQUERY;
+            *size = end + 1;
+            0
+        } else {
+            log_debug!(
+                "{}: unrecognized window size sequence: {}",
+                _s((*c).name),
+                _s(tmp.as_ptr())
+            );
+            -1
+        }
+    }
+}
+
 // Process at least one key in the buffer. Return 0 if no keys present.
 
 pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
@@ -1163,6 +1247,18 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
                             ) {
                                 0 => {
                                     // yes
+                                    break 'complete_key;
+                                }
+                                -1 => (), // no, or not valid
+                                1 => break 'partial_key,
+                                _ => (),
+                            }
+
+                            // Check for window size query.
+                            match tty_keys_winsz(tty, buf.cast(), len, &raw mut size) {
+                                0 => {
+                                    // yes
+                                    key = KEYC_UNKNOWN;
                                     break 'complete_key;
                                 }
                                 -1 => (), // no, or not valid
@@ -2206,5 +2302,57 @@ pub unsafe fn tty_keys_colours(
         }
 
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Run `tty_keys_winsz` on `input` for a tty of 80x24 cells.
+    fn winsz(input: &[u8], query: bool) -> (i32, usize, tty) {
+        // SAFETY: an all-zero tty is a valid blank tty; the zero client is only used for logging.
+        unsafe {
+            let mut c: client = zeroed();
+            let mut t: tty = zeroed();
+            t.client = &raw mut c;
+            t.sx = 80;
+            t.sy = 24;
+            if query {
+                t.flags |= tty_flags::TTY_WINSIZEQUERY;
+            }
+            let mut size = 99;
+            let rc = tty_keys_winsz(&raw mut t, input.as_ptr(), input.len(), &raw mut size);
+            (rc, size, t)
+        }
+    }
+
+    #[test]
+    fn winsz_ignored_when_not_requested() {
+        assert_eq!(winsz(b"\x1b[8;30;100t", false).0, -1);
+    }
+
+    #[test]
+    fn winsz_chars() {
+        let (rc, size, t) = winsz(b"\x1b[8;30;100t", true);
+        assert_eq!((rc, size, t.sx, t.sy), (0, 11, 100, 30));
+        // Still waiting for the pixel reply.
+        assert!(t.flags.intersects(tty_flags::TTY_WINSIZEQUERY));
+    }
+
+    #[test]
+    fn winsz_pixels_clear_the_query() {
+        let (rc, size, t) = winsz(b"\x1b[4;480;800t", true);
+        assert_eq!((rc, size, t.xpixel, t.ypixel), (0, 12, 10, 20));
+        assert!(!t.flags.intersects(tty_flags::TTY_WINSIZEQUERY));
+    }
+
+    #[test]
+    fn winsz_partial_and_invalid() {
+        assert_eq!(winsz(b"\x1b", true).0, 1);
+        assert_eq!(winsz(b"\x1b[8;3", true).0, 1);
+        assert_eq!(winsz(b"x", true).0, -1);
+        assert_eq!(winsz(b"\x1b[8;3x", true).0, -1);
+        assert_eq!(winsz(b"\x1b[9;3;4t", true).0, -1);
     }
 }

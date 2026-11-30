@@ -1803,6 +1803,7 @@ bitflags::bitflags! {
         const TTY_HAVEXDA = 0x200;
         const TTY_SYNCING = 0x400;
         const TTY_HAVEDA2 = 0x800; // Secondary DA.
+        const TTY_WINSIZEQUERY = 0x1000;
     }
 }
 const TTY_ALL_REQUEST_FLAGS: tty_flags = tty_flags::TTY_HAVEDA
