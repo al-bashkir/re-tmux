@@ -244,7 +244,7 @@ pub unsafe fn notify_add(
             format_add!((*ne).formats, "hook_window_name", "{}", _s((*w).name));
         }
         if !wp.is_null() {
-            format_add!((*ne).formats, "hook_pane", "%%{}", (*wp).id);
+            format_add!((*ne).formats, "hook_pane", "%{}", (*wp).id);
         }
         format_log_debug((*ne).formats, __func__);
 
