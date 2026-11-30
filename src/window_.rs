@@ -689,15 +689,11 @@ pub unsafe fn window_get_active_at(w: *mut window, x: u32, y: u32) -> *mut windo
                     continue;
                 }
             } else {
-                // Floating - include top or left border.
+                // Floating - include all borders.
                 if x < xoff - 1 || x > xoff + sx {
                     continue;
                 }
-                if pane_status == pane_status::PANE_STATUS_TOP as i32 {
-                    if y <= yoff - 2 || y > yoff + sy - 1 {
-                        continue;
-                    }
-                } else if y < yoff - 1 || y > yoff + sy {
+                if y < yoff - 1 || y > yoff + sy {
                     continue;
                 }
             }
