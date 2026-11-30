@@ -970,8 +970,10 @@ unsafe fn window_tree_search(
     _modedata: *mut c_void,
     itemdata: NonNull<c_void>,
     ss: *const u8,
+    icase: bool,
 ) -> bool {
     unsafe {
+        let ss = CStr::from_ptr(ss.cast()).to_bytes();
         let item: NonNull<window_tree_itemdata> = itemdata.cast();
         let mut s: Option<NonNull<session>> = None;
         let mut wl: Option<NonNull<winlink>> = None;
@@ -982,12 +984,16 @@ unsafe fn window_tree_search(
             window_tree_type::WINDOW_TREE_NONE => return false,
             window_tree_type::WINDOW_TREE_SESSION => {
                 if let Some(s) = s {
-                    return (*s.as_ptr()).name.find(&*cstr_to_str(ss)).is_some();
+                    return mode_tree_find((*s.as_ptr()).name.as_bytes(), ss, icase);
                 }
             }
             window_tree_type::WINDOW_TREE_WINDOW => {
                 if let (Some(_s), Some(wl)) = (s, wl) {
-                    return !libc::strstr((*(*wl.as_ptr()).window).name, ss).is_null();
+                    return mode_tree_find(
+                        CStr::from_ptr((*(*wl.as_ptr()).window).name.cast()).to_bytes(),
+                        ss,
+                        icase,
+                    );
                 }
             }
             window_tree_type::WINDOW_TREE_PANE => {
@@ -998,7 +1004,7 @@ unsafe fn window_tree_search(
                         free_(cmd);
                         return false;
                     } else {
-                        let retval = !libc::strstr(cmd, ss).is_null();
+                        let retval = mode_tree_find(CStr::from_ptr(cmd.cast()).to_bytes(), ss, icase);
                         free_(cmd);
                         return retval;
                     }

@@ -273,21 +273,24 @@ pub unsafe fn window_buffer_search(
     _modedata: *mut c_void,
     itemdata: NonNull<c_void>,
     ss: *const u8,
+    icase: bool,
 ) -> bool {
     unsafe {
         let item: NonNull<window_buffer_itemdata> = itemdata.cast();
         let Some(pb) = NonNull::new(paste_get_name(Some(&(*item.as_ptr()).name))) else {
             return false;
         };
-        if (*item.as_ptr()).name.contains(&*cstr_to_str(ss)) {
+        let s = CStr::from_ptr(ss.cast()).to_bytes();
+        if mode_tree_find((*item.as_ptr()).name.as_bytes(), s, icase) {
             return true;
         }
         let mut bufsize = 0;
         let bufdata = paste_buffer_data_(pb, &mut bufsize);
+        // SAFETY: the paste buffer owns bufsize bytes at bufdata.
         let buf = std::slice::from_raw_parts(bufdata, bufsize);
-        let s = std::slice::from_raw_parts(ss, strlen(ss));
 
-        memchr::memmem::find(buf, s).is_some()
+        // Like the C code, an empty search or data shorter than the search never matches.
+        !s.is_empty() && mode_tree_find(buf, s, icase)
     }
 }
 
