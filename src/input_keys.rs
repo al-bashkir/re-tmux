@@ -450,7 +450,9 @@ pub unsafe fn input_key(s: *mut screen, bev: *mut bufferevent, mut key: key_code
                     ud.data[0] = newkey as u8;
                 } else if (newkey & KEYC_MASK_MODIFIERS) == KEYC_CTRL {
                     let newkey = newkey & KEYC_MASK_KEY;
-                    if (b'A' as u64..=b'Z' as u64).contains(&newkey) {
+                    if newkey == b'?' as u64 {
+                        ud.data[0] = 0x7f;
+                    } else if (b'@' as u64..=b'_' as u64).contains(&newkey) {
                         ud.data[0] = (newkey - 0x40) as u8;
                     } else if (b'a' as u64..=b'z' as u64).contains(&newkey) {
                         ud.data[0] = (newkey - 0x60) as u8;
