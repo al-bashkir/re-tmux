@@ -4248,43 +4248,32 @@ pub unsafe fn format_session_name(es: *mut format_expand_state, fmt: *const u8) 
     }
 }
 
-/// Sort order of a format loop.
-#[derive(Copy, Clone, Eq, PartialEq)]
-pub enum format_loop_sort_type {
-    FORMAT_LOOP_BY_INDEX,
-    FORMAT_LOOP_BY_NAME,
-    FORMAT_LOOP_BY_TIME,
-}
-
-/// Sort criteria of a format loop.
-#[derive(Copy, Clone)]
-pub struct format_loop_sort_criteria {
-    pub field: format_loop_sort_type,
-    pub reversed: bool,
-}
-
-/// Sort criteria from the argument of a loop modifier (S, W, P or L): i, n or t is the field, and
-/// r reverses it. Without an argument it is the index, forwards.
-unsafe fn format_loop_sort_arg(fm: *const format_modifier) -> format_loop_sort_criteria {
+/// Sort criteria from the argument of a loop modifier (S, W, P or L): n is the name, t the
+/// activity, i or no letter is `default` (the id of a session, the order of a list for W and L, the
+/// pane ID for P), and r reverses it. `fields` is false for P, which has `default` only.
+unsafe fn format_loop_sort_arg(
+    fm: *const format_modifier,
+    default: sort_order,
+    fields: bool,
+) -> sort_criteria {
     unsafe {
-        let mut sc = format_loop_sort_criteria {
-            field: format_loop_sort_type::FORMAT_LOOP_BY_INDEX,
+        let mut sc = sort_criteria {
+            order: default,
             reversed: false,
+            order_seq: None,
         };
         if (*fm).argc < 1 {
             return sc;
         }
         let arg = *(*fm).argv;
         let has = |ch: u8| !strchr(arg, ch as i32).is_null();
-        sc.field = if has(b'i') {
-            format_loop_sort_type::FORMAT_LOOP_BY_INDEX
-        } else if has(b'n') {
-            format_loop_sort_type::FORMAT_LOOP_BY_NAME
-        } else if has(b't') {
-            format_loop_sort_type::FORMAT_LOOP_BY_TIME
-        } else {
-            format_loop_sort_type::FORMAT_LOOP_BY_INDEX
-        };
+        if fields && !has(b'i') {
+            if has(b'n') {
+                sc.order = SORT_NAME;
+            } else if has(b't') {
+                sc.order = SORT_ACTIVITY;
+            }
+        }
         sc.reversed = has(b'r');
         sc
     }
@@ -4299,104 +4288,11 @@ fn format_loop_last(i: usize, n: usize) -> format_flags {
     }
 }
 
-/// Order of two times in a loop: the most recent first.
-fn format_cmp_time(a: &timeval, b: &timeval) -> std::cmp::Ordering {
-    (b.tv_sec, b.tv_usec).cmp(&(a.tv_sec, a.tv_usec))
-}
-
-/// Compare two C strings as strcmp does; a client which has no name yet comes first.
-unsafe fn format_cmp_name(a: *const u8, b: *const u8) -> std::cmp::Ordering {
-    // SAFETY: a and b are null or NUL-terminated strings.
-    let name = |p: *const u8| unsafe { (!p.is_null()).then(|| std::ffi::CStr::from_ptr(p.cast())) };
-    name(a).cmp(&name(b))
-}
-
-/// Sort a list for a loop. The index is the order of the list itself, so only reverse it for that.
-fn format_sort_loop<T>(
-    l: &mut [T],
-    sc: format_loop_sort_criteria,
-    cmp: impl Fn(&T, &T) -> std::cmp::Ordering,
-) {
-    if sc.field == format_loop_sort_type::FORMAT_LOOP_BY_INDEX {
-        if sc.reversed {
-            l.reverse();
-        }
-    } else {
-        l.sort_by(|a, b| {
-            if sc.reversed {
-                cmp(a, b).reverse()
-            } else {
-                cmp(a, b)
-            }
-        });
-    }
-}
-
-/// Compare two windows (by activity or name) for the W: loop.
-unsafe fn format_cmp_window(
-    a: *const winlink,
-    b: *const winlink,
-    sc: &format_loop_sort_criteria,
-) -> std::cmp::Ordering {
-    unsafe {
-        let wa = (*a).window;
-        let wb = (*b).window;
-        let by_name = || format_cmp_name((*wa).name, (*wb).name);
-        match sc.field {
-            format_loop_sort_type::FORMAT_LOOP_BY_TIME => {
-                format_cmp_time(&(*wa).activity_time, &(*wb).activity_time).then_with(by_name)
-            }
-            _ => by_name(),
-        }
-    }
-}
-
-/// Compare two clients (by activity or name) for the L: loop.
-unsafe fn format_cmp_client(
-    a: *const client,
-    b: *const client,
-    sc: &format_loop_sort_criteria,
-) -> std::cmp::Ordering {
-    unsafe {
-        let by_name = || format_cmp_name((*a).name, (*b).name);
-        match sc.field {
-            format_loop_sort_type::FORMAT_LOOP_BY_TIME => {
-                format_cmp_time(&(*a).activity_time, &(*b).activity_time).then_with(by_name)
-            }
-            _ => by_name(),
-        }
-    }
-}
-
-/// Compare two sessions for the S: loop.
-unsafe fn format_cmp_session(
-    sa: *const session,
-    sb: *const session,
-    sc: &format_loop_sort_criteria,
-) -> std::cmp::Ordering {
-    unsafe {
-        let mut result = match sc.field {
-            format_loop_sort_type::FORMAT_LOOP_BY_INDEX => (*sa).id.cmp(&(*sb).id),
-            format_loop_sort_type::FORMAT_LOOP_BY_TIME => {
-                // The most recent first, then by name.
-                let ta = ((*sa).activity_time.tv_sec, (*sa).activity_time.tv_usec);
-                let tb = ((*sb).activity_time.tv_sec, (*sb).activity_time.tv_usec);
-                tb.cmp(&ta).then_with(|| (*sa).name.cmp(&(*sb).name))
-            }
-            format_loop_sort_type::FORMAT_LOOP_BY_NAME => (*sa).name.cmp(&(*sb).name),
-        };
-        if sc.reversed {
-            result = result.reverse();
-        }
-        result
-    }
-}
-
 /// Loop over sessions.
 pub unsafe fn format_loop_sessions(
     es: *mut format_expand_state,
     fmt: *const u8,
-    sc: &format_loop_sort_criteria,
+    sc: &sort_criteria,
 ) -> *mut u8 {
     unsafe {
         let ft = (*es).ft;
@@ -4412,9 +4308,7 @@ pub unsafe fn format_loop_sessions(
             active = null_mut();
         }
 
-        let mut l: Vec<*mut session> = rb_foreach(&raw mut SESSIONS).map(NonNull::as_ptr).collect();
-        l.sort_by(|&a, &b| format_cmp_session(a, b, sc));
-
+        let l = sort_get_sessions(sc);
         let n = l.len();
         for (i, s) in l.into_iter().enumerate() {
             format_log1!(es, c!("format_loop_sessions"), "session loop: ${}", (*s).id,);
@@ -4471,7 +4365,7 @@ pub unsafe fn format_window_name(es: *mut format_expand_state, fmt: *const u8) -
 pub unsafe fn format_loop_windows(
     es: *mut format_expand_state,
     fmt: *const u8,
-    sc: &format_loop_sort_criteria,
+    sc: &sort_criteria,
 ) -> *mut u8 {
     unsafe {
         let ft = (*es).ft;
@@ -4492,12 +4386,7 @@ pub unsafe fn format_loop_windows(
             active = null_mut();
         }
 
-        // The index is the order in the tree.
-        let mut l: Vec<*mut winlink> = rb_foreach(&raw mut (*(*ft).s).windows)
-            .map(NonNull::as_ptr)
-            .collect();
-        format_sort_loop(&mut l, *sc, |&a, &b| format_cmp_window(a, b, sc));
-
+        let l = sort_get_winlinks_session((*ft).s, sc);
         let n = l.len();
         for (i, wl) in l.into_iter().enumerate() {
             let w = (*wl).window;
@@ -4543,7 +4432,7 @@ pub unsafe fn format_loop_windows(
 pub unsafe fn format_loop_panes(
     es: *mut format_expand_state,
     fmt: *const u8,
-    sc: &format_loop_sort_criteria,
+    sc: &sort_criteria,
 ) -> *mut u8 {
     unsafe {
         let ft = (*es).ft;
@@ -4567,16 +4456,7 @@ pub unsafe fn format_loop_panes(
 
         let mut next = MaybeUninit::<format_expand_state>::uninit();
         let next = next.as_mut_ptr();
-        // Panes are always sorted by ID, forwards or reversed.
-        let mut l: Vec<*mut window_pane> =
-            tailq_foreach::<_, discr_entry>(&raw mut (*(*ft).w).panes)
-                .map(NonNull::as_ptr)
-                .collect();
-        l.sort_by_key(|&wp| (*wp).id);
-        if sc.reversed {
-            l.reverse();
-        }
-
+        let l = sort_get_panes_window((*ft).w, sc);
         let n = l.len();
         for (i, wp) in l.into_iter().enumerate() {
             format_log1!(es, c!("format_loop_panes"), "pane loop: %{}", (*wp).id,);
@@ -4621,7 +4501,7 @@ pub unsafe fn format_loop_panes(
 pub unsafe fn format_loop_clients(
     es: *mut format_expand_state,
     fmt: *const u8,
-    sc: &format_loop_sort_criteria,
+    sc: &sort_criteria,
 ) -> *mut u8 {
     unsafe {
         let ft = (*es).ft;
@@ -4632,12 +4512,7 @@ pub unsafe fn format_loop_clients(
         let mut value = xcalloc(1, 1).as_ptr();
         let mut valuelen = 1;
 
-        // The index is the order in the list.
-        let mut l: Vec<*mut client> = tailq_foreach(&raw mut CLIENTS)
-            .map(NonNull::as_ptr)
-            .collect();
-        format_sort_loop(&mut l, *sc, |&a, &b| format_cmp_client(a, b, sc));
-
+        let l = sort_get_clients(sc);
         let n = l.len();
         for (i, c) in l.into_iter().enumerate() {
             format_log1!(
@@ -4887,9 +4762,11 @@ pub unsafe fn format_replace(
         let list: *mut format_modifier;
         let mut cmp: *mut format_modifier = null_mut();
         let mut bool_op_n: *mut format_modifier = null_mut();
-        let mut sort_criteria = format_loop_sort_criteria {
-            field: format_loop_sort_type::FORMAT_LOOP_BY_INDEX,
+        // Sorting defaults.
+        let mut sort_crit = sort_criteria {
+            order: SORT_ORDER,
             reversed: false,
+            order_seq: None,
         };
         let mut search: *mut format_modifier = null_mut();
 
@@ -5009,19 +4886,19 @@ pub unsafe fn format_replace(
                             }
                             b'S' => {
                                 modifiers |= format_modifiers::FORMAT_SESSIONS;
-                                sort_criteria = format_loop_sort_arg(fm);
+                                sort_crit = format_loop_sort_arg(fm, SORT_INDEX, true);
                             }
                             b'W' => {
                                 modifiers |= format_modifiers::FORMAT_WINDOWS;
-                                sort_criteria = format_loop_sort_arg(fm);
+                                sort_crit = format_loop_sort_arg(fm, SORT_ORDER, true);
                             }
                             b'P' => {
                                 modifiers |= format_modifiers::FORMAT_PANES;
-                                sort_criteria = format_loop_sort_arg(fm);
+                                sort_crit = format_loop_sort_arg(fm, SORT_CREATION, false);
                             }
                             b'L' => {
                                 modifiers |= format_modifiers::FORMAT_CLIENTS;
-                                sort_criteria = format_loop_sort_arg(fm);
+                                sort_crit = format_loop_sort_arg(fm, SORT_ORDER, true);
                             }
                             b'R' => modifiers |= format_modifiers::FORMAT_REPEAT,
                             _ => (),
@@ -5080,22 +4957,22 @@ pub unsafe fn format_replace(
 
                 // Is this a loop, comparison or condition?
                 if modifiers.intersects(format_modifiers::FORMAT_SESSIONS) {
-                    value = format_loop_sessions(es, copy, &sort_criteria);
+                    value = format_loop_sessions(es, copy, &sort_crit);
                     if value.is_null() {
                         break 'fail;
                     }
                 } else if modifiers.intersects(format_modifiers::FORMAT_WINDOWS) {
-                    value = format_loop_windows(es, copy, &sort_criteria);
+                    value = format_loop_windows(es, copy, &sort_crit);
                     if value.is_null() {
                         break 'fail;
                     }
                 } else if modifiers.intersects(format_modifiers::FORMAT_PANES) {
-                    value = format_loop_panes(es, copy, &sort_criteria);
+                    value = format_loop_panes(es, copy, &sort_crit);
                     if value.is_null() {
                         break 'fail;
                     }
                 } else if modifiers.intersects(format_modifiers::FORMAT_CLIENTS) {
-                    value = format_loop_clients(es, copy, &sort_criteria);
+                    value = format_loop_clients(es, copy, &sort_crit);
                     if value.is_null() {
                         break 'fail;
                     }

@@ -74,15 +74,7 @@ pub static WINDOW_TREE_MODE: window_mode = window_mode {
     get_screen: None,
 };
 
-#[derive(num_enum::TryFromPrimitive)]
-#[repr(i32)]
-enum window_tree_sort_type {
-    WINDOW_TREE_BY_INDEX,
-    WINDOW_TREE_BY_NAME,
-    WINDOW_TREE_BY_TIME,
-}
-
-static WINDOW_TREE_SORT_LIST: [&str; 3] = ["index", "name", "time"];
+static WINDOW_TREE_ORDER_SEQ: [sort_order; 3] = [SORT_INDEX, SORT_NAME, SORT_ACTIVITY];
 
 #[repr(i32)]
 #[derive(Eq, PartialEq)]
@@ -283,39 +275,11 @@ unsafe fn window_tree_filter_pane(
     }
 }
 
-/// Compare two windows of a session in the order of the tree.
-unsafe fn window_tree_cmp_window(
-    sort_crit: *const mode_tree_sort_criteria,
-    a: *const winlink,
-    b: *const winlink,
-) -> std::cmp::Ordering {
-    unsafe {
-        let wa = (*a).window;
-        let wb = (*b).window;
-
-        match window_tree_sort_type::try_from((*sort_crit).field as i32) {
-            Ok(window_tree_sort_type::WINDOW_TREE_BY_INDEX) => {
-                i32_to_ordering((*a).idx - (*b).idx)
-            }
-            Ok(window_tree_sort_type::WINDOW_TREE_BY_TIME) => {
-                timer::new(&raw const (*wb).activity_time)
-                    .cmp(&timer::new(&raw const (*wa).activity_time))
-                    .then_with(|| i32_to_ordering(libc::strcmp((*wa).name, (*wb).name)))
-            }
-            Ok(window_tree_sort_type::WINDOW_TREE_BY_NAME) => {
-                i32_to_ordering(libc::strcmp((*wa).name, (*wb).name))
-            }
-            Err(_) => std::cmp::Ordering::Equal,
-        }
-        .maybe_reverse((*sort_crit).reversed)
-    }
-}
-
 unsafe fn window_tree_build_window(
     s: *mut session,
     wl: *mut winlink,
     modedata: NonNull<c_void>,
-    sort_crit: *mut mode_tree_sort_criteria,
+    sort_crit: *mut sort_criteria,
     parent: *mut mode_tree_item,
     filter: *const u8,
 ) -> i32 {
@@ -326,10 +290,6 @@ unsafe fn window_tree_build_window(
         let mti: *mut mode_tree_item;
         let name: *mut u8;
         let text: *mut u8;
-
-        let mut l: *mut *mut window_pane;
-
-        let mut n: u32;
 
         'empty: {
             item = window_tree_add_item(data);
@@ -375,46 +335,18 @@ unsafe fn window_tree_build_window(
                 }
             }
 
-            l = null_mut();
-            n = 0;
-
-            for wp in
-                tailq_foreach::<_, discr_entry>(&raw mut (*(*wl).window).panes).map(NonNull::as_ptr)
-            {
-                if !window_tree_filter_pane(s, wl, wp, cstr_to_str_(filter).as_deref()) {
-                    continue;
-                }
-                l = xreallocarray_(l, n as usize + 1).as_ptr();
-                *l.add(n as usize) = wp;
-                n += 1;
-            }
-            if n == 0 {
+            let filter = cstr_to_str_(filter);
+            let panes: Vec<_> = sort_get_panes_window((*wl).window, &*sort_crit)
+                .into_iter()
+                .filter(|&wp| window_tree_filter_pane(s, wl, wp, filter.as_deref()))
+                .collect();
+            if panes.is_empty() {
                 break 'empty;
             }
 
-            let pane_list = std::slice::from_raw_parts_mut(l, n as usize);
-            if (*sort_crit).field == window_tree_sort_type::WINDOW_TREE_BY_TIME as u32 {
-                pane_list.sort_by(|a, b| {
-                    i32_to_ordering(
-                        ((**a).active_point as i32).wrapping_sub((**b).active_point as i32),
-                    )
-                    .maybe_reverse((*sort_crit).reversed)
-                });
-            } else {
-                // Panes don't have names, so use number order for any other sort field.
-                pane_list.sort_by(|a, b| {
-                    let mut ai: u32 = 0;
-                    let mut bi: u32 = 0;
-                    window_pane_index(*a, &raw mut ai);
-                    window_pane_index(*b, &raw mut bi);
-                    i32_to_ordering(ai as i32 - bi as i32).maybe_reverse((*sort_crit).reversed)
-                });
+            for wp in panes {
+                window_tree_build_pane(s, wl, wp, modedata, mti);
             }
-
-            for i in 0..n {
-                window_tree_build_pane(s, wl, *l.add(i as usize), modedata, mti);
-            }
-            free_(l);
             return 1;
         }
         // empty:
@@ -428,7 +360,7 @@ unsafe fn window_tree_build_window(
 unsafe fn window_tree_build_session(
     s: *mut session,
     modedata: NonNull<c_void>,
-    sort_crit: *mut mode_tree_sort_criteria,
+    sort_crit: *mut sort_criteria,
     filter: *const u8,
 ) {
     unsafe {
@@ -466,40 +398,24 @@ unsafe fn window_tree_build_session(
         );
         free_(text);
 
-        let mut l: *mut *mut winlink = null_mut();
-        let mut n = 0;
-        for wl in rb_foreach(&raw mut (*s).windows).map(NonNull::as_ptr) {
-            l = xreallocarray_(l, n + 1).as_ptr();
-            *l.add(n) = wl;
-            n += 1;
-        }
-
-        // l is NULL when n == 0
-        let winlink_list: &mut [*mut winlink] = if n == 0 {
-            &mut []
-        } else {
-            std::slice::from_raw_parts_mut(l, n)
-        };
-        winlink_list.sort_by(|a, b| window_tree_cmp_window(sort_crit, *a, *b));
-
+        let l = sort_get_winlinks_session(s, &*sort_crit);
         let mut empty = 0;
-        for i in 0..n {
-            if window_tree_build_window(s, *l.add(i), modedata, sort_crit, mti, filter) == 0 {
+        for &wl in &l {
+            if window_tree_build_window(s, wl, modedata, sort_crit, mti, filter) == 0 {
                 empty += 1;
             }
         }
-        if empty == n {
+        if empty == l.len() {
             window_tree_free_item(item);
             (*data).item_size -= 1;
             mode_tree_remove((*data).data, mti);
         }
-        free_(l);
     }
 }
 
 unsafe fn window_tree_build(
     modedata: NonNull<c_void>,
-    sort_crit: *mut mode_tree_sort_criteria,
+    sort_crit: *mut sort_criteria,
     tag: *mut u64,
     filter: *const u8,
 ) {
@@ -519,9 +435,7 @@ unsafe fn window_tree_build(
         (*data).item_list = null_mut();
         (*data).item_size = 0;
 
-        let mut l: *mut *mut session = null_mut();
-        let mut n: u32 = 0;
-        for s in rb_foreach(&raw mut SESSIONS).map(NonNull::as_ptr) {
+        for s in sort_get_sessions(&*sort_crit) {
             if (*data).squash_groups
                 && ({
                     sg = session_group_contains(s);
@@ -532,44 +446,8 @@ unsafe fn window_tree_build(
             {
                 continue;
             }
-            l = xreallocarray_(l, n as usize + 1).as_ptr();
-            *l.add(n as usize) = s;
-            n += 1;
+            window_tree_build_session(s, modedata, sort_crit, filter);
         }
-
-        // l is NULL when n == 0
-        let session_list: &mut [*mut session] = if n == 0 {
-            &mut []
-        } else {
-            std::slice::from_raw_parts_mut(l, n as usize)
-        };
-        match window_tree_sort_type::try_from((*sort_crit).field as i32) {
-            Ok(window_tree_sort_type::WINDOW_TREE_BY_INDEX) => {
-                session_list.sort_by(|a, b| {
-                    i32_to_ordering(((**a).id as i32).wrapping_sub((**b).id as i32))
-                        .maybe_reverse((*sort_crit).reversed)
-                });
-            }
-            Ok(window_tree_sort_type::WINDOW_TREE_BY_TIME) => {
-                session_list.sort_by(|a, b| {
-                    timer::new(&raw const (**b).activity_time)
-                        .cmp(&timer::new(&raw const (**a).activity_time))
-                        .then_with(|| (**a).name.cmp(&(**b).name))
-                        .maybe_reverse((*sort_crit).reversed)
-                });
-            }
-            Ok(window_tree_sort_type::WINDOW_TREE_BY_NAME) => {
-                session_list.sort_by(|a, b| {
-                    (**a).name.cmp(&(**b).name).maybe_reverse((*sort_crit).reversed)
-                });
-            }
-            Err(_) => (),
-        }
-
-        for i in 0..n {
-            window_tree_build_session(*l.add(i as usize), modedata, sort_crit, filter);
-        }
-        free_(l);
 
         match (*data).type_ {
             window_tree_type::WINDOW_TREE_NONE => (),
@@ -1071,7 +949,7 @@ unsafe fn window_tree_get_key(
 unsafe fn window_tree_swap(
     cur_itemdata: NonNull<c_void>,
     other_itemdata: NonNull<c_void>,
-    sort_crit: *mut mode_tree_sort_criteria,
+    sort_crit: *mut sort_criteria,
 ) -> bool {
     unsafe {
         let cur: NonNull<window_tree_itemdata> = cur_itemdata.cast();
@@ -1109,12 +987,9 @@ unsafe fn window_tree_swap(
             return false;
         }
 
-        if (*sort_crit).field != window_tree_sort_type::WINDOW_TREE_BY_INDEX as u32
-            && window_tree_cmp_window(sort_crit, cur_winlink, other_winlink)
-                != std::cmp::Ordering::Equal
-        {
-            // Swapping indexes would not swap positions in the tree, so prevent swapping to avoid
-            // confusing the user.
+        // Swapping indexes would not swap positions in the tree, so prevent swapping to avoid
+        // confusing the user.
+        if sort_would_window_tree_swap(&*sort_crit, cur_winlink, other_winlink) {
             return false;
         }
 
@@ -1139,6 +1014,10 @@ unsafe fn window_tree_swap(
 
         true
     }
+}
+
+fn window_tree_sort(sort_crit: &mut sort_criteria) {
+    sort_use_order_seq(sort_crit, &WINDOW_TREE_ORDER_SEQ);
 }
 
 unsafe fn window_tree_init(
@@ -1196,9 +1075,9 @@ unsafe fn window_tree_init(
             None,
             Some(window_tree_get_key),
             Some(window_tree_swap),
+            Some(window_tree_sort),
             data.cast(),
             WINDOW_TREE_MENU_ITEMS.as_slice(),
-            &WINDOW_TREE_SORT_LIST,
             &raw mut s,
         );
         mode_tree_zoom((*data).data, args);

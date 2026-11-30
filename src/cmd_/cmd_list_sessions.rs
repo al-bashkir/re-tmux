@@ -11,15 +11,14 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::compat::tree::rb_foreach;
 use crate::*;
 
 pub static CMD_LIST_SESSIONS_ENTRY: cmd_entry = cmd_entry {
     name: "list-sessions",
     alias: Some("ls"),
 
-    args: args_parse::new("F:f:", 0, 0, None),
-    usage: "[-F format] [-f filter]",
+    args: args_parse::new("F:f:O:r", 0, 0, None),
+    usage: "[-r] [-F format] [-f filter] [-O order]",
 
     flags: cmd_flag::CMD_AFTERHOOK,
     exec: cmd_list_sessions_exec,
@@ -41,7 +40,9 @@ unsafe fn cmd_list_sessions_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
         }
         let filter = args_get(args, b'f');
 
-        for (n, s) in rb_foreach(&raw mut SESSIONS).enumerate() {
+        let sort_crit = sort_criteria_from_args(args);
+
+        for (n, s) in sort_get_sessions(&sort_crit).into_iter().enumerate() {
             let ft = format_create(
                 cmdq_get_client(item),
                 item,
@@ -49,7 +50,7 @@ unsafe fn cmd_list_sessions_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
                 format_flags::empty(),
             );
             format_add!(ft, "line", "{n}");
-            format_defaults(ft, null_mut(), Some(s), None, None);
+            format_defaults(ft, null_mut(), NonNull::new(s), None, None);
 
             let flag;
             if !filter.is_null() {

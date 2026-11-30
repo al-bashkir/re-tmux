@@ -11,15 +11,15 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::compat::{queue::tailq_foreach, tree::rb_foreach};
+use crate::compat::tree::rb_foreach;
 use crate::*;
 
 pub static CMD_LIST_PANES_ENTRY: cmd_entry = cmd_entry {
     name: "list-panes",
     alias: Some("lsp"),
 
-    args: args_parse::new("asF:f:t:", 0, 0, None),
-    usage: "[-as] [-F format] [-f filter] [-t target-window]",
+    args: args_parse::new("aF:f:O:rst:", 0, 0, None),
+    usage: "[-asr] [-F format] [-f filter] [-O order][-t target-window]",
 
     target: cmd_entry_flag::new(
         b't',
@@ -123,7 +123,9 @@ fn cmd_list_panes_window(
         }
         let filter = args_get_(args, 'f');
 
-        for (n, wp) in tailq_foreach::<_, discr_entry>(&raw mut (*(*wl).window).panes).enumerate() {
+        let sort_crit = sort_criteria_from_args(args);
+
+        for (n, wp) in sort_get_panes_window((*wl).window, &sort_crit).into_iter().enumerate() {
             let ft = format_create(
                 cmdq_get_client(item),
                 item,
@@ -131,7 +133,7 @@ fn cmd_list_panes_window(
                 format_flags::empty(),
             );
             format_add!(ft, "line", "{n}");
-            format_defaults(ft, null_mut(), NonNull::new(s), NonNull::new(wl), Some(wp));
+            format_defaults(ft, null_mut(), NonNull::new(s), NonNull::new(wl), NonNull::new(wp));
 
             let flag;
             if !filter.is_null() {

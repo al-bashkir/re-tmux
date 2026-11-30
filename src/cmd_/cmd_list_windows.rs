@@ -11,7 +11,6 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::compat::tree::rb_foreach;
 use crate::*;
 
 const LIST_WINDOWS_TEMPLATE: *const u8 = c!(
@@ -25,8 +24,8 @@ pub static CMD_LIST_WINDOWS_ENTRY: cmd_entry = cmd_entry {
     name: "list-windows",
     alias: Some("lsw"),
 
-    args: args_parse::new("F:f:at:", 0, 0, None),
-    usage: "[-a] [-F format] [-f filter] [-t target-session]",
+    args: args_parse::new("aF:f:O:rt:", 0, 0, None),
+    usage: "[-ar] [-F format] [-f filter] [-O order][-t target-session]",
 
     target: cmd_entry_flag::new(
         b't',
@@ -44,48 +43,25 @@ unsafe fn cmd_list_windows_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         let args = cmd_get_args(self_);
         let target = cmdq_get_target(item);
 
-        if args_has(args, 'a') {
-            cmd_list_windows_server(self_, item);
-        } else {
-            cmd_list_windows_session(self_, NonNull::new_unchecked((*target).s), item, 0);
-        }
+        let mut template = args_get(args, b'F');
+        let filter = args_get(args, b'f');
 
-        cmd_retval::CMD_RETURN_NORMAL
-    }
-}
+        let sort_crit = sort_criteria_from_args(args);
 
-unsafe fn cmd_list_windows_server(self_: *mut cmd, item: *mut cmdq_item) {
-    unsafe {
-        for s in rb_foreach(&raw mut SESSIONS) {
-            cmd_list_windows_session(self_, s, item, 1);
-        }
-    }
-}
-
-unsafe fn cmd_list_windows_session(
-    self_: *mut cmd,
-    s: NonNull<session>,
-    item: *mut cmdq_item,
-    type_: i32,
-) {
-    unsafe {
-        let args = cmd_get_args(self_);
-
-        let mut template = args_get_(args, 'F');
-        if template.is_null() {
-            match type_ {
-                0 => {
-                    template = LIST_WINDOWS_TEMPLATE;
-                }
-                1 => {
-                    template = LIST_WINDOWS_WITH_SESSION_TEMPLATE;
-                }
-                _ => (),
+        let l = if args_has(args, 'a') {
+            if template.is_null() {
+                template = LIST_WINDOWS_WITH_SESSION_TEMPLATE;
             }
-        }
-        let filter = args_get_(args, 'f');
+            sort_get_winlinks(&sort_crit)
+        } else {
+            if template.is_null() {
+                template = LIST_WINDOWS_TEMPLATE;
+            }
+            sort_get_winlinks_session((*target).s, &sort_crit)
+        };
 
-        for (n, wl) in rb_foreach(&raw mut (*s.as_ptr()).windows).enumerate() {
+        for (n, wl) in l.into_iter().enumerate() {
+            let s = (*wl).session;
             let ft = format_create(
                 cmdq_get_client(item),
                 item,
@@ -93,7 +69,7 @@ unsafe fn cmd_list_windows_session(
                 format_flags::empty(),
             );
             format_add!(ft, "line", "{n}");
-            format_defaults(ft, null_mut(), Some(s), Some(wl), None);
+            format_defaults(ft, null_mut(), NonNull::new(s), NonNull::new(wl), None);
 
             let flag;
             if !filter.is_null() {
@@ -111,5 +87,7 @@ unsafe fn cmd_list_windows_session(
 
             format_free(ft);
         }
+
+        cmd_retval::CMD_RETURN_NORMAL
     }
 }

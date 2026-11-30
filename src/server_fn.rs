@@ -454,15 +454,20 @@ pub unsafe fn server_newer_detached_session(s_loop: *mut session, s_out: *mut se
 pub unsafe fn server_destroy_session(s: *mut session) {
     unsafe {
         let detach_on_destroy = options_get_number_((*s).options, "detach-on-destroy");
+        let sort_crit = sort_criteria {
+            order: SORT_NAME,
+            reversed: false,
+            order_seq: None,
+        };
 
         let mut s_new: *mut session = if detach_on_destroy == 0 {
             server_find_session(s, server_newer_session)
         } else if detach_on_destroy == 2 {
             server_find_session(s, server_newer_detached_session)
         } else if detach_on_destroy == 3 {
-            session_previous_session(s)
+            session_previous_session(s, &sort_crit)
         } else if detach_on_destroy == 4 {
-            session_next_session(s)
+            session_next_session(s, &sort_crit)
         } else {
             null_mut()
         };

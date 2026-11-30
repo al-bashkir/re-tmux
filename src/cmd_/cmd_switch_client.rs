@@ -18,8 +18,8 @@ pub static CMD_SWITCH_CLIENT_ENTRY: cmd_entry = cmd_entry {
     name: "switch-client",
     alias: Some("switchc"),
 
-    args: args_parse::new("lc:EFnpt:rT:Z", 0, 0, None),
-    usage: "[-ElnprZ] [-c target-client] [-t target-session] [-T key-table]",
+    args: args_parse::new("c:EFlnO:pt:rT:Z", 0, 0, None),
+    usage: "[-ElnprZ] [-c target-client] [-t target-session] [-T key-table] [-O order]",
 
     flags: cmd_flag::CMD_READONLY.union(cmd_flag::CMD_CLIENT_CFLAG),
     exec: cmd_switch_client_exec,
@@ -74,14 +74,16 @@ unsafe fn cmd_switch_client_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
             return cmd_retval::CMD_RETURN_NORMAL;
         }
 
+        let sort_crit = sort_criteria_from_args(args);
+
         if args_has(args, 'n') {
-            s = session_next_session((*tc).session);
+            s = session_next_session((*tc).session, &sort_crit);
             if s.is_null() {
                 cmdq_error!(item, "can't find next session");
                 return cmd_retval::CMD_RETURN_ERROR;
             }
         } else if args_has(args, 'p') {
-            s = session_previous_session((*tc).session);
+            s = session_previous_session((*tc).session, &sort_crit);
             if s.is_null() {
                 cmdq_error!(item, "can't find previous session");
                 return cmd_retval::CMD_RETURN_ERROR;

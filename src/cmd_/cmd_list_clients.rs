@@ -11,7 +11,6 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::compat::queue::tailq_foreach;
 use crate::*;
 
 const LIST_CLIENTS_TEMPLATE: *const u8 = c!(
@@ -22,8 +21,8 @@ pub static CMD_LIST_CLIENTS_ENTRY: cmd_entry = cmd_entry {
     name: "list-clients",
     alias: Some("lsc"),
 
-    args: args_parse::new("F:f:t:", 0, 0, None),
-    usage: "[-F format] [-f filter] [-t target-session]",
+    args: args_parse::new("F:f:O:rt:", 0, 0, None),
+    usage: "[-F format] [-f filter] [-O order][-t target-session]",
 
     target: cmd_entry_flag::new(
         b't',
@@ -53,8 +52,10 @@ unsafe fn cmd_list_clients_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         }
         let filter = args_get(args, b'f');
 
+        let sort_crit = sort_criteria_from_args(args);
+
         let mut idx = 0;
-        for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+        for c in sort_get_clients(&sort_crit) {
             if (*c).session.is_null() || (!s.is_null() && s != (*c).session) {
                 continue;
             }

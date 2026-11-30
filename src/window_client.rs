@@ -11,7 +11,6 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::libc::strcmp;
 use crate::*;
 
 static WINDOW_CLIENT_DEFAULT_COMMAND: &str = "detach-client -t '%%'";
@@ -45,15 +44,8 @@ pub static WINDOW_CLIENT_MODE: window_mode = window_mode {
     get_screen: None,
 };
 
-#[derive(num_enum::TryFromPrimitive)]
-#[repr(u32)]
-pub enum window_client_sort_type {
-    WINDOW_CLIENT_BY_NAME,
-    WINDOW_CLIENT_BY_SIZE,
-    WINDOW_CLIENT_BY_CREATION_TIME,
-    WINDOW_CLIENT_BY_ACTIVITY_TIME,
-}
-static WINDOW_CLIENT_SORT_LIST: [&str; 4] = ["name", "size", "creation", "activity"];
+static WINDOW_CLIENT_ORDER_SEQ: [sort_order; 4] =
+    [SORT_NAME, SORT_SIZE, SORT_CREATION, SORT_ACTIVITY];
 
 #[repr(C)]
 pub struct window_client_itemdata {
@@ -93,7 +85,7 @@ pub unsafe fn window_client_free_item(item: *mut window_client_itemdata) {
 
 pub unsafe fn window_client_build(
     modedata: NonNull<c_void>,
-    sort_crit: *mut mode_tree_sort_criteria,
+    sort_crit: *mut sort_criteria,
     _tag: *mut u64,
     filter: *const u8,
 ) {
@@ -106,7 +98,7 @@ pub unsafe fn window_client_build(
         }
         (*data).item_list = Vec::new();
 
-        for c in crate::compat::queue::tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+        for c in sort_get_clients(&*sort_crit) {
             if (*c).session.is_null() || (*c).flags.intersects(CLIENT_UNATTACHEDFLAGS) {
                 continue;
             }
@@ -115,55 +107,6 @@ pub unsafe fn window_client_build(
             (*item).c = c;
 
             (*c).references += 1;
-        }
-
-        // TODO double check this ordering is correct
-        match window_client_sort_type::try_from((*sort_crit).field) {
-            Ok(window_client_sort_type::WINDOW_CLIENT_BY_SIZE) => {
-                (*data).item_list.sort_by(|itema, itemb| {
-                    let ca = (**itema).c;
-                    let cb = (**itemb).c;
-
-                    (*ca)
-                        .tty
-                        .sx
-                        .cmp(&(*cb).tty.sx)
-                        .then_with(|| (*ca).tty.sy.cmp(&(*cb).tty.sy))
-                        .then_with(|| i32_to_ordering(strcmp((*ca).name, (*cb).name)))
-                        .maybe_reverse((*sort_crit).reversed)
-                });
-            }
-            Ok(window_client_sort_type::WINDOW_CLIENT_BY_CREATION_TIME) => {
-                (*data).item_list.sort_by(|itema, itemb| {
-                    let ca = (**itema).c;
-                    let cb = (**itemb).c;
-
-                    timer::new(&raw const (*cb).creation_time)
-                        .cmp(&timer::new(&raw const (*ca).creation_time))
-                        .then_with(|| i32_to_ordering(strcmp((*ca).name, (*cb).name)))
-                        .maybe_reverse((*sort_crit).reversed)
-                });
-            }
-            Ok(window_client_sort_type::WINDOW_CLIENT_BY_ACTIVITY_TIME) => {
-                (*data).item_list.sort_by(|itema, itemb| {
-                    let ca = (**itema).c;
-                    let cb = (**itemb).c;
-
-                    timer::new(&raw const (*cb).activity_time)
-                        .cmp(&timer::new(&raw const (*ca).activity_time))
-                        .then_with(|| i32_to_ordering(strcmp((*ca).name, (*cb).name)))
-                        .maybe_reverse((*sort_crit).reversed)
-                });
-            }
-            // C uses name order as the default and as the tie breaker.
-            Ok(window_client_sort_type::WINDOW_CLIENT_BY_NAME) | Err(_) => {
-                (*data).item_list.sort_by(|itema, itemb| {
-                    let ca = (**itema).c;
-                    let cb = (**itemb).c;
-
-                    i32_to_ordering(strcmp((*ca).name, (*cb).name)).maybe_reverse((*sort_crit).reversed)
-                });
-            }
         }
 
         for item in (*data).item_list.iter().copied() {
@@ -279,6 +222,10 @@ pub unsafe fn window_client_get_key(
     }
 }
 
+fn window_client_sort(sort_crit: &mut sort_criteria) {
+    sort_use_order_seq(sort_crit, &WINDOW_CLIENT_ORDER_SEQ);
+}
+
 pub unsafe fn window_client_init(
     wme: NonNull<window_mode_entry>,
     _fs: *mut cmd_find_state,
@@ -320,9 +267,9 @@ pub unsafe fn window_client_init(
             None,
             Some(window_client_get_key),
             None,
+            Some(window_client_sort),
             data.cast(),
             WINDOW_CLIENT_MENU_ITEMS.as_slice(),
-            &WINDOW_CLIENT_SORT_LIST,
             &raw mut s,
         );
         mode_tree_zoom((*data).data, args);

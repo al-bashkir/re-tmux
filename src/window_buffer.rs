@@ -53,15 +53,7 @@ pub static WINDOW_BUFFER_MODE: window_mode = window_mode {
     get_screen: None,
 };
 
-#[derive(num_enum::TryFromPrimitive)]
-#[repr(u32)]
-enum window_buffer_sort_type {
-    WINDOW_BUFFER_BY_TIME,
-    WINDOW_BUFFER_BY_NAME,
-    WINDOW_BUFFER_BY_SIZE,
-}
-
-static WINDOW_BUFFER_SORT_LIST: [&str; 3] = ["time", "name", "size"];
+static WINDOW_BUFFER_ORDER_SEQ: [sort_order; 3] = [SORT_CREATION, SORT_NAME, SORT_SIZE];
 
 struct window_buffer_itemdata {
     name: String,
@@ -108,7 +100,7 @@ unsafe fn window_buffer_free_item(item: *mut window_buffer_itemdata) {
 
 pub unsafe fn window_buffer_build(
     modedata: NonNull<c_void>,
-    sort_crit: *mut mode_tree_sort_criteria,
+    sort_crit: *mut sort_criteria,
     _tag: *mut u64,
     filter: *const u8,
 ) {
@@ -129,46 +121,14 @@ pub unsafe fn window_buffer_build(
         (*data).item_list = null_mut();
         (*data).item_size = 0;
 
-        let mut pb = paste_walk(null_mut());
-        while let Some(pb_non_null) = NonNull::new(pb) {
+        for pb in sort_get_buffers(&*sort_crit) {
+            let Some(pb_non_null) = NonNull::new(pb) else {
+                continue;
+            };
             let item = window_buffer_add_item(data);
             (*item).name = (paste_buffer_name(pb_non_null)).to_string();
             paste_buffer_data(pb, &raw mut (*item).size); // I'm sure if we follow alias rules on item.size here, so keep using older function
             (*item).order = paste_buffer_order(pb_non_null);
-            pb = paste_walk(pb);
-        }
-
-        // item_list is NULL when there are no buffers
-        if (*data).item_size != 0 {
-            let tmp = std::slice::from_raw_parts_mut((*data).item_list, (*data).item_size as usize);
-
-            // TODO double check this ordering is correct
-            match window_buffer_sort_type::try_from((*sort_crit).field) {
-                Ok(window_buffer_sort_type::WINDOW_BUFFER_BY_TIME) => {
-                    tmp.sort_by(|a, b| {
-                        ((**b).order)
-                            .cmp(&(**a).order)
-                            .then_with(|| (**a).name.cmp(&(**b).name))
-                            .maybe_reverse((*sort_crit).reversed)
-                    });
-                }
-                Ok(window_buffer_sort_type::WINDOW_BUFFER_BY_SIZE) => {
-                    tmp.sort_by(|a, b| {
-                        ((**b).size)
-                            .cmp(&(**a).size)
-                            .then_with(|| (**a).name.cmp(&(**b).name))
-                            .maybe_reverse((*sort_crit).reversed)
-                    });
-                }
-                Ok(window_buffer_sort_type::WINDOW_BUFFER_BY_NAME) | Err(_) => {
-                    tmp.sort_by(|a, b| {
-                        (**a)
-                            .name
-                            .cmp(&(**b).name)
-                            .maybe_reverse((*sort_crit).reversed)
-                    });
-                }
-            }
         }
 
         if cmd_find_valid_state(&raw mut (*data).fs) {
@@ -180,7 +140,7 @@ pub unsafe fn window_buffer_build(
         for i in 0..(*data).item_size {
             item = *(*data).item_list.add(i as usize);
 
-            pb = paste_get_name(Some(&(*item).name));
+            let pb = paste_get_name(Some(&(*item).name));
             if pb.is_null() {
                 continue;
             }
@@ -342,6 +302,10 @@ pub unsafe fn window_buffer_get_key(
     }
 }
 
+fn window_buffer_sort(sort_crit: &mut sort_criteria) {
+    sort_use_order_seq(sort_crit, &WINDOW_BUFFER_ORDER_SEQ);
+}
+
 pub unsafe fn window_buffer_init(
     wme: NonNull<window_mode_entry>,
     fs: *mut cmd_find_state,
@@ -381,9 +345,9 @@ pub unsafe fn window_buffer_init(
             None,
             Some(window_buffer_get_key),
             None,
+            Some(window_buffer_sort),
             data as *mut window_buffer_modedata as *mut c_void,
             WINDOW_BUFFER_MENU_ITEMS.as_slice(),
-            &WINDOW_BUFFER_SORT_LIST,
             &raw mut s,
         );
         mode_tree_zoom(data.data, args);

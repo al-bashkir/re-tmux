@@ -317,40 +317,35 @@ pub unsafe fn session_update_activity(s: *mut session, from: *mut timeval) {
     }
 }
 
-/// Find the next usable session.
-pub unsafe fn session_next_session(s: *mut session) -> *mut session {
+/// Find the next usable session in the sort order.
+pub unsafe fn session_next_session(s: *mut session, sort_crit: &sort_criteria) -> *mut session {
     unsafe {
         if rb_empty(&raw mut SESSIONS) || !session_alive(s) {
             return null_mut();
         }
 
-        let mut s2 = rb_next(s);
-        if s2.is_null() {
-            s2 = rb_min(&raw mut SESSIONS);
-        }
-        if s2 == s {
-            return null_mut();
-        }
-
-        s2
+        let l = sort_get_sessions(sort_crit);
+        let Some(i) = l.iter().position(|&s2| s2 == s) else {
+            fatalx_!("session {} not found in sorted list", (*s).name);
+        };
+        // The one after the last is the first.
+        l[(i + 1) % l.len()]
     }
 }
 
-/// Find the previous usable session.
-pub unsafe fn session_previous_session(s: *mut session) -> *mut session {
+/// Find the previous usable session in the sort order.
+pub unsafe fn session_previous_session(s: *mut session, sort_crit: &sort_criteria) -> *mut session {
     unsafe {
         if rb_empty(&raw mut SESSIONS) || !session_alive(s) {
             return null_mut();
         }
 
-        let mut s2 = rb_prev(s);
-        if s2.is_null() {
-            s2 = rb_max(&raw mut SESSIONS);
-        }
-        if s2 == s {
-            return null_mut();
-        }
-        s2
+        let l = sort_get_sessions(sort_crit);
+        let Some(i) = l.iter().position(|&s2| s2 == s) else {
+            fatalx_!("session {} not found in sorted list", (*s).name);
+        };
+        // The one before the first is the last.
+        l[(i + l.len() - 1) % l.len()]
     }
 }
 

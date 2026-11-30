@@ -98,6 +98,7 @@ cfg_pub_mods! {
     mod server_client;
     mod server_fn;
     mod session_;
+    mod sort;
     mod spawn;
     mod status;
     mod style_;
@@ -194,6 +195,7 @@ use crate::{
     server_client::*,
     server_fn::*,
     session_::*,
+    sort::*,
     spawn::*,
     status::*,
     style_::*,
@@ -2710,14 +2712,6 @@ struct spawn_context {
     cwd: *const u8,
 
     flags: spawn_flags,
-}
-
-/// Mode tree sort order.
-#[repr(C)]
-#[derive(Default)]
-struct mode_tree_sort_criteria {
-    field: u32,
-    reversed: bool,
 }
 
 const WINDOW_MINIMUM: u32 = PANE_MINIMUM;

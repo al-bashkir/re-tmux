@@ -594,7 +594,7 @@ unsafe fn window_customize_build_keys(
 
 unsafe fn window_customize_build(
     modedata: NonNull<c_void>,
-    _: *mut mode_tree_sort_criteria,
+    _: *mut sort_criteria,
     _: *mut u64,
     filter: *const u8,
 ) {
@@ -1191,9 +1191,9 @@ pub unsafe fn window_customize_init(
             Some(window_customize_height),
             None,
             None,
+            None,
             data.cast(),
             WINDOW_CUSTOMIZE_MENU_ITEMS.as_slice(),
-            &[],
             &raw mut s,
         );
         mode_tree_zoom((*data).data, args);
