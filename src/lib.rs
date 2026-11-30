@@ -2360,6 +2360,7 @@ struct client {
     exit_message: *mut u8,
 
     keytable: *mut key_table,
+    last_key: key_code,
 
     redraw_panes: u64,
 

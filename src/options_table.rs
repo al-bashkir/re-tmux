@@ -205,7 +205,7 @@ macro_rules! options_table_window_hook {
     };
 }
 
-pub static OPTIONS_TABLE: [options_table_entry; 190] = [
+pub static OPTIONS_TABLE: [options_table_entry; 191] = [
     options_table_entry {
         name: "backspace",
         type_: options_table_type::OPTIONS_TABLE_KEY,
@@ -600,6 +600,19 @@ pub static OPTIONS_TABLE: [options_table_entry; 190] = [
         unit: c!("lines"),
         text: c!(
             "Maximum number of lines to keep in the history for each pane. If changed, the new value applies only to new panes."
+        ),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "initial-repeat-time",
+        type_: options_table_type::OPTIONS_TABLE_NUMBER,
+        scope: OPTIONS_TABLE_SESSION,
+        minimum: 0,
+        maximum: 10000,
+        default_num: 0,
+        unit: c!("milliseconds"),
+        text: c!(
+            "Time to wait for a key binding to repeat the first time the key is pressed, if it is bound with the '-r' flag. Subsequent presses use the 'repeat-time' option."
         ),
         ..options_table_entry::const_default()
     },
