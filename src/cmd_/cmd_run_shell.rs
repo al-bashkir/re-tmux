@@ -20,8 +20,8 @@ pub static CMD_RUN_SHELL_ENTRY: cmd_entry = cmd_entry {
     name: "run-shell",
     alias: Some("run"),
 
-    args: args_parse::new("bd:Ct:Es:c:", 0, 1, Some(cmd_run_shell_args_parse)),
-    usage: "[-bCE] [-c start-directory] [-d delay] [-t target-pane] [shell-command]",
+    args: args_parse::new("bd:Ct:Es:c:", 0, -1, Some(cmd_run_shell_args_parse)),
+    usage: "[-bCE] [-c start-directory] [-d delay] [-t target-pane] [shell-command [argument ...]]",
 
     target: cmd_entry_flag::new(
         b't',
@@ -128,7 +128,13 @@ pub unsafe fn cmd_run_shell_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
         if !args_has(args, 'C') {
             let cmd = args_string(args, 0);
             if !cmd.is_null() {
-                (*cdata).cmd = format_single_from_target(item, cmd);
+                // The arguments after the command are the formats 1, 2 and so on.
+                let ft = format_create_from_target(item);
+                for i in 1..args_count(args) {
+                    format_add!(ft, &i.to_string(), "{}", _s(args_string(args, i)));
+                }
+                (*cdata).cmd = format_expand(ft, cmd);
+                format_free(ft);
             }
         } else {
             (*cdata).state = args_make_commands_prepare(self_, item, 0, null_mut(), wait, true);

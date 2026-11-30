@@ -37,7 +37,7 @@ chk send-keys '[-t target-pane] [key ...]'
 chk set-buffer '[-t target-client] [data]'
 chk show-hooks '[-t target-pane] [hook]'
 chk run-shell '[-bCE] [-c start-directory] [-d delay]'
-for c in display-popup new-session new-window respawn-pane respawn-window split-window; do
+for c in display-popup new-session new-window respawn-pane respawn-window run-shell split-window; do
 	chk $c '[shell-command [argument ...]]'
 done
 
