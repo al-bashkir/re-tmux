@@ -47,9 +47,7 @@ pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
 
         let name: *mut u8;
         let mut cause: *mut u8 = null_mut();
-        let cp: *mut u8;
         let mut idx = (*target).idx;
-        let mut template: *const u8;
 
         let before = args_has(args, 'b');
         if args_has(args, 'a') || before {
@@ -84,7 +82,11 @@ pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
                 options_set_number((*w).options, "automatic-rename", 0);
             }
             server_unlink_window(src_s, wl);
-            return cmd_retval::CMD_RETURN_NORMAL;
+            // The window is now linked in the destination session.
+            let Some(dst_wl) = winlink_find_by_window(&raw mut (*dst_s).windows, w) else {
+                return cmd_retval::CMD_RETURN_ERROR;
+            };
+            return cmd_break_pane_print(item, args, tc, dst_s, dst_wl.as_ptr(), wp);
         }
         if idx != -1 && !winlink_find_by_index(&raw mut (*dst_s).windows, idx).is_null() {
             cmdq_error!(item, "index in use: {}", idx);
@@ -142,12 +144,26 @@ pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
             server_status_session_group(dst_s);
         }
 
+        cmd_break_pane_print(item, args, tc, dst_s, wl, wp)
+    }
+}
+
+/// Print the new pane for -P.
+unsafe fn cmd_break_pane_print(
+    item: *mut cmdq_item,
+    args: *mut args,
+    tc: *mut client,
+    dst_s: *mut session,
+    wl: *mut winlink,
+    wp: *mut window_pane,
+) -> cmd_retval {
+    unsafe {
         if args_has(args, 'P') {
-            template = args_get(args, b'F');
+            let mut template = args_get(args, b'F');
             if template.is_null() {
                 template = c!("#{session_name}:#{window_index}.#{pane_index}");
             }
-            cp = format_single(item, &cstr_to_str(template), tc, dst_s, wl, wp);
+            let cp = format_single(item, &cstr_to_str(template), tc, dst_s, wl, wp);
             cmdq_print!(item, "{}", _s(cp));
             free_(cp);
         }
