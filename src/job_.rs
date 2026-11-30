@@ -90,6 +90,7 @@ pub unsafe fn job_run(
         let nullfd: i32;
         let mut out: [i32; 2] = [0; 2];
         let mut master: i32 = 0;
+        let mut do_close = true;
         let mut shell: *const u8;
         let mut set = MaybeUninit::<sigset_t>::uninit();
         let mut oldset = MaybeUninit::<sigset_t>::uninit();
@@ -188,24 +189,32 @@ pub unsafe fn job_run(
                         if dup2(out[1], STDIN_FILENO) == -1 {
                             fatal("dup2 failed");
                         }
+                        do_close = do_close && out[1] != STDIN_FILENO;
                         if dup2(out[1], STDOUT_FILENO) == -1 {
                             fatal("dup2 failed");
                         }
-                        if out[1] != STDIN_FILENO && out[1] != STDOUT_FILENO {
+                        do_close = do_close && out[1] != STDOUT_FILENO;
+                        if flags.intersects(job_flag::JOB_SHOWSTDERR) {
+                            if dup2(out[1], STDERR_FILENO) == -1 {
+                                fatal("dup2 failed");
+                            }
+                            do_close = do_close && out[1] != STDERR_FILENO;
+                        } else {
+                            nullfd = open(_PATH_DEVNULL, O_RDWR, 0);
+                            if nullfd == -1 {
+                                fatal("open failed");
+                            }
+                            if dup2(nullfd, STDERR_FILENO) == -1 {
+                                fatal("dup2 failed");
+                            }
+                            if nullfd != STDERR_FILENO {
+                                close(nullfd);
+                            }
+                        }
+                        if do_close {
                             close(out[1]);
                         }
                         close(out[0]);
-
-                        nullfd = open(_PATH_DEVNULL, O_RDWR, 0);
-                        if nullfd == -1 {
-                            fatal("open failed");
-                        }
-                        if dup2(nullfd, STDERR_FILENO) == -1 {
-                            fatal("dup2 failed");
-                        }
-                        if nullfd != STDERR_FILENO {
-                            close(nullfd);
-                        }
                     }
                     closefrom(STDERR_FILENO + 1);
 
