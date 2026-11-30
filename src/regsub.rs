@@ -44,7 +44,7 @@ pub unsafe fn regsub_expand(
     unsafe {
         let mut cp = with;
         while *cp != b'\0' {
-            if *cp == b'\\' && *cp.add(1) != b'\0' {
+            if *cp == b'\\' {
                 cp = cp.add(1);
                 if *cp >= b'0' as _ && *cp <= b'9' as _ {
                     let i = (*cp - b'0') as u32;
@@ -56,6 +56,8 @@ pub unsafe fn regsub_expand(
                             (*m.add(i as _)).rm_so as usize,
                             (*m.add(i as _)).rm_eo as usize,
                         );
+                        // Skip the digit as well (the for loop of C does it).
+                        cp = cp.add(1);
                         continue;
                     }
                 }
