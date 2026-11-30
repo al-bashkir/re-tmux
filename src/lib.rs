@@ -1296,7 +1296,7 @@ bitflags::bitflags! {
         const PANE_FOCUSED = 0x4;
         const PANE_VISITED = 0x8;
         const PANE_ZOOMED = 0x10;
-        /* 0x20 unused */
+        const PANE_FLOATING = 0x20;
         const PANE_INPUTOFF = 0x40;
         const PANE_CHANGED = 0x80;
         const PANE_EXITED = 0x100;

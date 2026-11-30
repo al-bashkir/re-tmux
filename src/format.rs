@@ -1041,6 +1041,31 @@ pub unsafe fn format_cb_pane_fg(ft: *mut format_tree) -> format_table_type {
     }
 }
 
+/// Callback for `pane_flags`.
+pub unsafe fn format_cb_pane_flags(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        if !(*ft).wp.is_null() {
+            return window_pane_printable_flags((*ft).wp).into();
+        }
+        format_table_type::None
+    }
+}
+
+/// Callback for `pane_floating_flag`.
+pub unsafe fn format_cb_pane_floating_flag(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        let wp = (*ft).wp;
+
+        if !wp.is_null() {
+            if (*wp).flags.intersects(window_pane_flags::PANE_FLOATING) {
+                return "1".into();
+            }
+            return "0".into();
+        }
+        format_table_type::None
+    }
+}
+
 /// Callback for `pane_bg`.
 pub unsafe fn format_cb_pane_bg(ft: *mut format_tree) -> format_table_type {
     unsafe {
@@ -2461,6 +2486,21 @@ pub unsafe fn format_cb_pane_width(ft: *mut format_tree) -> format_table_type {
     }
 }
 
+/// Callback for `pane_zoomed_flag`.
+pub unsafe fn format_cb_pane_zoomed_flag(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        let wp = (*ft).wp;
+
+        if !wp.is_null() {
+            if (*wp).flags.intersects(window_pane_flags::PANE_ZOOMED) {
+                return "1".into();
+            }
+            return "0".into();
+        }
+        format_table_type::None
+    }
+}
+
 /// Callback for `scroll_region_lower`.
 pub unsafe fn format_cb_scroll_region_lower(ft: *mut format_tree) -> format_table_type {
     unsafe {
@@ -3306,6 +3346,8 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("pane_dead_status", format_cb_pane_dead_status),
     format_table_entry::new("pane_dead_time", format_cb_pane_dead_time),
     format_table_entry::new("pane_fg", format_cb_pane_fg),
+    format_table_entry::new("pane_flags", format_cb_pane_flags),
+    format_table_entry::new("pane_floating_flag", format_cb_pane_floating_flag),
     format_table_entry::new("pane_format", format_cb_pane_format),
     format_table_entry::new("pane_height", format_cb_pane_height),
     format_table_entry::new("pane_id", format_cb_pane_id),
@@ -3335,6 +3377,7 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("pane_tty", format_cb_pane_tty),
     format_table_entry::new("pane_unseen_changes", format_cb_pane_unseen_changes),
     format_table_entry::new("pane_width", format_cb_pane_width),
+    format_table_entry::new("pane_zoomed_flag", format_cb_pane_zoomed_flag),
     format_table_entry::new("pid", format_cb_pid),
     format_table_entry::new("scroll_region_lower", format_cb_scroll_region_lower),
     format_table_entry::new("scroll_region_upper", format_cb_scroll_region_upper),

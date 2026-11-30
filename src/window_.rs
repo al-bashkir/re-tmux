@@ -985,6 +985,28 @@ pub unsafe fn window_printable_flags(wl: *mut winlink, escape: i32) -> *const u8
     }
 }
 
+/// The flags of a pane for the pane_flags format: * active, - last, Z zoomed, F floating.
+pub unsafe fn window_pane_printable_flags(wp: *mut window_pane) -> String {
+    unsafe {
+        let w = (*wp).window;
+        let mut flags = String::new();
+
+        if wp == (*w).active {
+            flags.push('*');
+        }
+        if wp == tailq_first(&raw mut (*w).last_panes) {
+            flags.push('-');
+        }
+        if (*wp).flags.intersects(window_pane_flags::PANE_ZOOMED) {
+            flags.push('Z');
+        }
+        if (*wp).flags.intersects(window_pane_flags::PANE_FLOATING) {
+            flags.push('F');
+        }
+        flags
+    }
+}
+
 pub unsafe fn window_pane_find_by_id_str(s: &str) -> *mut window_pane {
     unsafe {
         if !s.starts_with('%') {
