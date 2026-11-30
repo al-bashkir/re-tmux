@@ -168,7 +168,13 @@ pub unsafe fn cmd_send_keys_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
         let count = args_count(args);
         let mut cause: *mut u8 = null_mut();
 
-        if !tc.is_null() && (*tc).flags.intersects(client_flag::READONLY) && !args_has(args, 'X') {
+        // A read-only client must not send keys: check the client that runs the command as well
+        // as the target client (with -c or the best client they are not the same).
+        let issuer = cmdq_get_client(item);
+        let issuer_readonly = !issuer.is_null() && (*issuer).flags.intersects(client_flag::READONLY);
+        if (issuer_readonly || (!tc.is_null() && (*tc).flags.intersects(client_flag::READONLY)))
+            && !args_has(args, 'X')
+        {
             cmdq_error!(item, "client is read-only");
             return cmd_retval::CMD_RETURN_ERROR;
         }
@@ -198,7 +204,9 @@ pub unsafe fn cmd_send_keys_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
             if !(*m).valid {
                 m = null_mut();
             }
-            (*(*wme).mode).command.unwrap()(NonNull::new_unchecked(wme), tc, s, wl, args, m);
+            // The mode refuses the copy commands for a read-only client: give it the issuer then.
+            let c = if issuer_readonly { issuer } else { tc };
+            (*(*wme).mode).command.unwrap()(NonNull::new_unchecked(wme), c, s, wl, args, m);
             return cmd_retval::CMD_RETURN_NORMAL;
         }
 
