@@ -2316,6 +2316,7 @@ bitflags::bitflags! {
         const CLIPBOARDBUFFER    = 0x0800000000u64;
         const BRACKETPASTING     = 0x1000000000u64;
         const REDRAWSCROLLBARS   = 0x4000000000u64;
+        const NO_DETACH_ON_DESTROY = 0x8000000000u64;
     }
 }
 
