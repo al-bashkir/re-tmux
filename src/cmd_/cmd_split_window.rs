@@ -234,7 +234,7 @@ unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
             window_pop_zoom((*wp).window);
             server_redraw_window((*wp).window);
         }
-        server_status_session(s);
+        server_redraw_session(s);
 
         if args_has(args, 'P') {
             let mut template = args_get_(args, 'F');
