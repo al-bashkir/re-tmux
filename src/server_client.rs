@@ -295,6 +295,8 @@ pub unsafe fn server_client_create(fd: i32) -> *mut client {
             NonNull::new_unchecked(c),
         );
 
+        (*c).click_wp = -1;
+
         tailq_init(&raw mut (*c).input_requests);
 
         tailq_insert_tail(&raw mut CLIENTS, c);
@@ -814,25 +816,21 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                     if (*c).flags.intersects(client_flag::DOUBLECLICK) {
                         evtimer_del(&raw mut (*c).click_timer);
                         (*c).flags &= !client_flag::DOUBLECLICK;
-                        if (*m).b == (*c).click_button {
-                            type_ = type_::Second;
-                            x = (*m).x;
-                            y = (*m).y;
-                            b = (*m).b;
-                            log_debug!("second-click at {},{}", x, y);
-                            (*c).flags |= client_flag::TRIPLECLICK;
-                        }
+                        type_ = type_::Second;
+                        x = (*m).x;
+                        y = (*m).y;
+                        b = (*m).b;
+                        log_debug!("second-click at {},{}", x, y);
+                        (*c).flags |= client_flag::TRIPLECLICK;
                     } else if (*c).flags.intersects(client_flag::TRIPLECLICK) {
                         evtimer_del(&raw mut (*c).click_timer);
                         (*c).flags &= !client_flag::TRIPLECLICK;
-                        if (*m).b == (*c).click_button {
-                            type_ = type_::Triple;
-                            x = (*m).x;
-                            y = (*m).y;
-                            b = (*m).b;
-                            log_debug!("triple-click at {},{}", x, y);
-                            break 'have_event;
-                        }
+                        type_ = type_::Triple;
+                        x = (*m).x;
+                        y = (*m).y;
+                        b = (*m).b;
+                        log_debug!("triple-click at {},{}", x, y);
+                        break 'have_event;
                     }
 
                     // DOWN is the only remaining event type.
@@ -843,17 +841,6 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                         b = (*m).b;
                         log_debug!("down at {},{}", x, y);
                         (*c).flags |= client_flag::DOUBLECLICK;
-                    }
-
-                    if KEYC_CLICK_TIMEOUT != 0 {
-                        memcpy__(&raw mut (*c).click_event, m);
-                        (*c).click_button = (*m).b;
-
-                        log_debug!("click timer started");
-                        tv.tv_sec = KEYC_CLICK_TIMEOUT as i64 / 1000;
-                        tv.tv_usec = ((KEYC_CLICK_TIMEOUT % 1000) * 1000) as libc::suseconds_t;
-                        evtimer_del(&raw mut (*c).click_timer);
-                        evtimer_add(&raw mut (*c).click_timer, &raw const tv);
                     }
                 }
             } // have_event:
@@ -979,6 +966,33 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                     }
                     (*m).wp = (*wp).id as i32;
                     (*m).w = (*(*wp).window).id as i32;
+                }
+            }
+
+            // Reset click type or add a click timer if needed.
+            if matches!(type_, type_::Down | type_::Second | type_::Triple) {
+                if type_ != type_::Down
+                    && ((*m).b != (*c).click_button
+                        || where_ as i32 != (*c).click_where
+                        || (*m).wp != (*c).click_wp)
+                {
+                    type_ = type_::Down;
+                    log_debug!("click sequence reset at {},{}", x, y);
+                    (*c).flags &= !client_flag::TRIPLECLICK;
+                    (*c).flags |= client_flag::DOUBLECLICK;
+                }
+
+                if type_ != type_::Triple && KEYC_CLICK_TIMEOUT != 0 {
+                    memcpy__(&raw mut (*c).click_event, m);
+                    (*c).click_button = (*m).b;
+                    (*c).click_where = where_ as i32;
+                    (*c).click_wp = (*m).wp;
+
+                    log_debug!("click timer started");
+                    tv.tv_sec = KEYC_CLICK_TIMEOUT as i64 / 1000;
+                    tv.tv_usec = ((KEYC_CLICK_TIMEOUT % 1000) * 1000) as libc::suseconds_t;
+                    evtimer_del(&raw mut (*c).click_timer);
+                    evtimer_add(&raw mut (*c).click_timer, &raw const tv);
                 }
             }
 

@@ -2438,6 +2438,8 @@ struct client {
     repeat_timer: event,
 
     click_timer: event,
+    click_where: c_int,
+    click_wp: c_int,
     click_button: c_uint,
     click_event: mouse_event,
 
