@@ -3638,6 +3638,11 @@ pub unsafe fn window_copy_command(
             window_pane_reset_mode(wp);
         } else if action == window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW {
             window_copy_redraw_screen(wme);
+        } else if action == window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING {
+            // Nothing is not actually nothing - most commands at least move the cursor (what would
+            // be the point of a command that literally does nothing?) and in that case we need to
+            // redraw the first line to update the indicator.
+            window_copy_redraw_lines(wme, 0, 1);
         }
     }
 }
