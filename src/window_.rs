@@ -488,6 +488,14 @@ pub unsafe fn window_pane_send_resize(wp: *mut window_pane, sx: u32, sy: u32) {
     }
 }
 
+#[expect(dead_code, reason = "the first caller is a later layout commit (3.8 layout.c)")]
+pub unsafe fn window_has_floating_panes(w: *mut window) -> bool {
+    unsafe {
+        tailq_foreach::<_, discr_entry>(&raw mut (*w).panes)
+            .any(|wp| (*wp.as_ptr()).flags.intersects(window_pane_flags::PANE_FLOATING))
+    }
+}
+
 pub unsafe fn window_has_pane(w: *mut window, wp: *mut window_pane) -> bool {
     unsafe { tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).any(|wp1| wp1.as_ptr() == wp) }
 }
@@ -2322,7 +2330,7 @@ pub unsafe fn window_pane_tiled_geometry(
             ) as i32;
         } else if args_has(args, 'p') {
             size = args_strtonum_and_expand(args, b'p', 0, 100, item, cause) as i32;
-            // C 3.7 here tests the pointer `cause` instead of `*cause`, so it never scales.
+            // C 3.7 tested the pointer `cause` instead of `*cause` here (27d719cd4d).
             if (*cause).is_null() {
                 size = (curval as i64 * size as i64 / 100) as i32;
             }
