@@ -254,7 +254,7 @@ unsafe fn window_tree_build_pane(
         let text = window_tree_expand((*data.as_ptr()).format, wp, s, wl, wp);
         let name = format_nul!("{idx}");
 
-        mode_tree_add(
+        let mti = mode_tree_add(
             (*data.as_ptr()).data,
             parent,
             item.cast(),
@@ -265,6 +265,7 @@ unsafe fn window_tree_build_pane(
         );
         free_(text);
         free_(name);
+        mode_tree_align(mti, 1);
     }
 }
 
@@ -367,6 +368,7 @@ unsafe fn window_tree_build_window(
             );
             free_(text);
             free_(name);
+            mode_tree_align(mti, 1);
 
             let wp = tailq_first(&raw mut (*(*wl).window).panes);
             if wp.is_null() {

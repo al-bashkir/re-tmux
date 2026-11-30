@@ -117,6 +117,7 @@ pub struct mode_tree_item {
 
     draw_as_parent: i32,
     no_tag: i32,
+    align: i32,
 
     children: mode_tree_list,
     entry: tailq_entry<mode_tree_item>,
@@ -752,6 +753,14 @@ pub unsafe fn mode_tree_no_tag(mti: *mut mode_tree_item) {
     }
 }
 
+/// Set the alignment of the name of an item: -1 to align left, 0 (default) to not align, or 1 to
+/// align right.
+pub unsafe fn mode_tree_align(mti: *mut mode_tree_item, align: i32) {
+    unsafe {
+        (*mti).align = align;
+    }
+}
+
 pub unsafe fn mode_tree_remove(mtd: *mut mode_tree_data, mti: *mut mode_tree_item) {
     unsafe {
         let parent: *mut mode_tree_item = (*mti).parent;
@@ -801,11 +810,12 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
                 }
             }
 
-            // Width in bytes (like strlen) of the longest name at each depth.
-            let mut namelen = vec![0usize; mtd.maxdepth as usize + 1];
+            // Width in bytes (like strlen) of the longest aligned name at each depth.
+            let mut alignlen = vec![0usize; mtd.maxdepth as usize + 1];
             for line in &mtd.line_list {
                 let len = strlen((*line.item).name);
-                if let Some(max) = namelen.get_mut(line.depth as usize)
+                if (*line.item).align != 0
+                    && let Some(max) = alignlen.get_mut(line.depth as usize)
                     && len > *max
                 {
                     *max = len;
@@ -866,11 +876,21 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
                 }
 
                 let tag = if (*mti).tagged != 0 { c!("*") } else { c!("") };
-                let name_pad = namelen
-                    .get(mtd.line_list[i].depth as usize)
-                    .map_or(0, |len| len.saturating_sub(strlen((*mti).name)));
+                // Like "%*s": padded on the left for a positive align, on the right for a
+                // negative one.
+                let name_pad = match (*mti).align {
+                    0 => 0,
+                    _ => alignlen
+                        .get(mtd.line_list[i].depth as usize)
+                        .map_or(0, |len| len.saturating_sub(strlen((*mti).name))),
+                };
+                let (pad_left, pad_right) = if (*mti).align < 0 {
+                    (0, name_pad)
+                } else {
+                    (name_pad, 0)
+                };
                 let text = format_nul!(
-                    "{1:<0$}{2}{6:>7$}{3}{4}{5}",
+                    "{1:<0$}{2}{6:>7$}{3}{8:>9$}{4}{5}",
                     keylen as usize,
                     _s(key),
                     _s(start),
@@ -878,7 +898,9 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
                     _s(tag),
                     if !(*mti).text.is_null() { ": " } else { "" },
                     "",
-                    name_pad,
+                    pad_left,
+                    "",
+                    pad_right,
                 );
                 let mut width = utf8_cstrwidth(text);
                 if width > w {

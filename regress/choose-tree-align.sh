@@ -29,6 +29,15 @@ echo "$got" | grep -q '  0: ' || fail "0 is not padded: $got"
 echo "$got" | grep -q '  9: ' || fail "9 is not padded: $got"
 echo "$got" | grep -q '[^ ] 10: ' || fail "10 is padded: $got"
 
+# The names of sessions are not padded.
+$TMUX new -d -s longername cat || exit 1
+$TMUX2 send-keys q
+sleep 1
+$TMUX choose-tree -t%0 -s -N || exit 1
+sleep 1
+got=$($TMUX2 capture-pane -p -t0)
+echo "$got" | grep -q '[-+] main: ' || fail "session main is padded: $got"
+
 $TMUX kill-server 2>/dev/null
 $TMUX2 kill-server 2>/dev/null
 exit 0
