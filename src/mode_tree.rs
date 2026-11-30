@@ -1450,10 +1450,12 @@ pub unsafe fn mode_tree_key(
                 *yp = y;
             }
             if x > (*mtd).width || y > (*mtd).height {
+                // The menu can end the mode and free mtd: read what is needed first.
+                let preview = (*mtd).preview;
                 if *key == keyc::KEYC_MOUSEDOWN3_PANE as u64 {
                     mode_tree_display_menu(mtd, c, x, y, 1);
                 }
-                if (*mtd).preview == mode_tree_preview::MODE_TREE_PREVIEW_OFF {
+                if preview == mode_tree_preview::MODE_TREE_PREVIEW_OFF {
                     *key = KEYC_NONE;
                 }
                 return 0;
