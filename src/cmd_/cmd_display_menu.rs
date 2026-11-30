@@ -198,7 +198,8 @@ unsafe fn cmd_display_menu_get_position(
             } else {
                 format_add!(ft, "popup_mouse_centre_x", "{n}");
             }
-            n = ((*event).m.y - h / 2) as i64;
+            // C does these two sums with u_int, so they wrap.
+            n = (*event).m.y.wrapping_sub(h / 2) as i64;
             if n + h as c_long >= (*tty).sy as i64 {
                 format_add!(ft, "popup_mouse_centre_y", "{}", (*tty).sy - h,);
             } else {
@@ -210,7 +211,7 @@ unsafe fn cmd_display_menu_get_position(
             } else {
                 format_add!(ft, "popup_mouse_top", "{n}");
             }
-            n = ((*event).m.y - h) as c_long;
+            n = (*event).m.y.wrapping_sub(h) as c_long;
             if n < 0 {
                 format_add!(ft, "popup_mouse_bottom", "0");
             } else {
