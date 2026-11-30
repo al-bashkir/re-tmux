@@ -1537,12 +1537,12 @@ unsafe fn window_pane_full_size_offset(wp: *mut window_pane) -> (u32, u32, u32, 
             0
         };
         let xoff = if sb_pos == PANE_SCROLLBARS_LEFT {
-            (*wp).xoff.wrapping_sub(sb_w)
+            ((*wp).xoff as u32).wrapping_sub(sb_w)
         } else {
             // sb_pos == PANE_SCROLLBARS_RIGHT
-            (*wp).xoff
+            (*wp).xoff as u32
         };
-        (xoff, (*wp).yoff, (*wp).sx + sb_w, (*wp).sy)
+        (xoff, (*wp).yoff as u32, (*wp).sx + sb_w, (*wp).sy)
     }
 }
 
@@ -1652,8 +1652,8 @@ pub unsafe fn window_pane_find_down(wp: *mut window_pane) -> *mut window_pane {
             }
         }
 
-        let left = (*wp).xoff;
-        let right = (*wp).xoff + (*wp).sx;
+        let left = (*wp).xoff as u32;
+        let right = left.wrapping_add((*wp).sx);
 
         for next in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
             let (xoff, yoff, sx, _sy) = window_pane_full_size_offset(next);
@@ -1760,8 +1760,8 @@ pub unsafe fn window_pane_find_right(wp: *mut window_pane) -> *mut window_pane {
             edge = 0;
         }
 
-        let top = (*wp).yoff;
-        let bottom = (*wp).yoff + (*wp).sy;
+        let top = (*wp).yoff as u32;
+        let bottom = top.wrapping_add((*wp).sy);
 
         for next in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
             let (xoff, yoff, _sx, sy) = window_pane_full_size_offset(next);
@@ -2193,9 +2193,9 @@ pub unsafe fn window_pane_border_status_get_range(
 
         let pane_status: i32 = options_get_number___(&*(*w).options, "pane-border-status");
         let line = if pane_status == pane_status::PANE_STATUS_TOP as i32 {
-            (*wp).yoff.wrapping_sub(1)
+            ((*wp).yoff as u32).wrapping_sub(1)
         } else if pane_status == pane_status::PANE_STATUS_BOTTOM as i32 {
-            (*wp).yoff + (*wp).sy
+            ((*wp).yoff as u32).wrapping_add((*wp).sy)
         } else {
             return null_mut();
         };
@@ -2205,6 +2205,6 @@ pub unsafe fn window_pane_border_status_get_range(
 
         // The border formats start 2 off but that isn't reflected in the stored bounds of the
         // range.
-        style_ranges_get_range(srs, x.wrapping_sub((*wp).xoff).wrapping_sub(2))
+        style_ranges_get_range(srs, x.wrapping_sub((*wp).xoff as u32).wrapping_sub(2))
     }
 }

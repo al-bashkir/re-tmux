@@ -1163,8 +1163,8 @@ struct screen_redraw_ctx {
 
     sx: u32,
     sy: u32,
-    ox: u32,
-    oy: u32,
+    ox: i32,
+    oy: i32,
 }
 
 unsafe fn screen_size_x(s: *const screen) -> u32 {
@@ -1327,8 +1327,8 @@ struct window_pane {
     sx: u32,
     sy: u32,
 
-    xoff: u32,
-    yoff: u32,
+    xoff: i32,
+    yoff: i32,
 
     flags: window_pane_flags,
 

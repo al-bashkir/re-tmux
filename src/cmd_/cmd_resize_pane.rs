@@ -133,7 +133,7 @@ unsafe fn cmd_resize_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
                     }
                 }
                 Ok(pane_status::PANE_STATUS_BOTTOM) => {
-                    if y != i32::MAX && (*wp).yoff + (*wp).sy == (*w).sy - 1 {
+                    if y != i32::MAX && (*wp).yoff as i64 + (*wp).sy as i64 == (*w).sy as i64 - 1 {
                         y += 1;
                     }
                 }

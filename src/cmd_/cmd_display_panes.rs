@@ -47,11 +47,12 @@ unsafe fn cmd_display_panes_draw_pane(ctx: *mut screen_redraw_ctx, wp: *mut wind
         let w = (*wp).window;
 
         'out: {
-            if (*wp).xoff + (*wp).sx <= (*ctx).ox
-                || (*wp).xoff >= (*ctx).ox + (*ctx).sx
-                || (*wp).yoff + (*wp).sy <= (*ctx).oy
-                || (*wp).yoff >= (*ctx).oy + (*ctx).sy
-            {
+            // The offsets are signed, so work in i32 (the sizes are small).
+            let (pxoff, pyoff) = ((*wp).xoff, (*wp).yoff);
+            let (psx, psy) = ((*wp).sx as i32, (*wp).sy as i32);
+            let (ox, oy) = ((*ctx).ox, (*ctx).oy);
+            let (csx, csy) = ((*ctx).sx as i32, (*ctx).sy as i32);
+            if pxoff + psx <= ox || pxoff >= ox + csx || pyoff + psy <= oy || pyoff >= oy + csy {
                 return;
             }
 
@@ -60,38 +61,38 @@ unsafe fn cmd_display_panes_draw_pane(ctx: *mut screen_redraw_ctx, wp: *mut wind
 
             let xoff: u32;
             let sx: u32;
-            if (*wp).xoff >= (*ctx).ox && (*wp).xoff + (*wp).sx <= (*ctx).ox + (*ctx).sx {
+            if pxoff >= ox && pxoff + psx <= ox + csx {
                 // All visible.
-                xoff = (*wp).xoff - (*ctx).ox;
+                xoff = (pxoff - ox) as u32;
                 sx = (*wp).sx;
-            } else if (*wp).xoff < (*ctx).ox && (*wp).xoff + (*wp).sx > (*ctx).ox + (*ctx).sx {
+            } else if pxoff < ox && pxoff + psx > ox + csx {
                 // Both left and right not visible.
                 xoff = 0;
                 sx = (*ctx).sx;
-            } else if (*wp).xoff < (*ctx).ox {
+            } else if pxoff < ox {
                 // Left not visible.
                 xoff = 0;
-                sx = (*wp).sx - ((*ctx).ox - (*wp).xoff);
+                sx = (psx - (ox - pxoff)) as u32;
             } else {
                 // Right not visible.
-                xoff = (*wp).xoff - (*ctx).ox;
+                xoff = (pxoff - ox) as u32;
                 sx = (*wp).sx - xoff;
             }
-            if (*wp).yoff >= (*ctx).oy && (*wp).yoff + (*wp).sy <= (*ctx).oy + (*ctx).sy {
+            if pyoff >= oy && pyoff + psy <= oy + csy {
                 // All visible.
-                yoff = (*wp).yoff - (*ctx).oy;
+                yoff = (pyoff - oy) as u32;
                 sy = (*wp).sy;
-            } else if (*wp).yoff < (*ctx).oy && (*wp).yoff + (*wp).sy > (*ctx).oy + (*ctx).sy {
+            } else if pyoff < oy && pyoff + psy > oy + csy {
                 // Both top and bottom not visible.
                 yoff = 0;
                 sy = (*ctx).sy;
-            } else if (*wp).yoff < (*ctx).oy {
+            } else if pyoff < oy {
                 // Top not visible.
                 yoff = 0;
-                sy = (*wp).sy - ((*ctx).oy - (*wp).yoff);
+                sy = (psy - (oy - pyoff)) as u32;
             } else {
                 // Bottom not visible.
-                yoff = (*wp).yoff - (*ctx).oy;
+                yoff = (pyoff - oy) as u32;
                 sy = (*wp).sy - yoff;
             }
 

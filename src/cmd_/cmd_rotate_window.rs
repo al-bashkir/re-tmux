@@ -46,8 +46,8 @@ unsafe fn cmd_rotate_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
         let lc: *mut layout_cell;
         let sx: u32;
         let sy: u32;
-        let xoff: u32;
-        let yoff: u32;
+        let xoff: i32;
+        let yoff: i32;
 
         window_push_zoom(w, false, args_has(args, 'Z'));
 

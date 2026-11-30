@@ -280,8 +280,8 @@ pub unsafe fn layout_fix_panes(w: *mut window, skip: *mut window_pane) {
                 continue;
             }
 
-            (*wp).xoff = (*lc).xoff;
-            (*wp).yoff = (*lc).yoff;
+            (*wp).xoff = (*lc).xoff as i32;
+            (*wp).yoff = (*lc).yoff as i32;
             let mut sx = (*lc).sx;
             let mut sy = (*lc).sy;
 
@@ -297,11 +297,11 @@ pub unsafe fn layout_fix_panes(w: *mut window, skip: *mut window_pane) {
                 let sb_pad = (*wp).scrollbar_style.pad.max(0);
                 if sb_pos == PANE_SCROLLBARS_LEFT {
                     if (sx as i32).wrapping_sub(sb_w) < PANE_MINIMUM as i32 {
-                        (*wp).xoff = (*wp).xoff.wrapping_add((sx as i32 - PANE_MINIMUM as i32) as u32);
+                        (*wp).xoff = (*wp).xoff.wrapping_add(sx as i32 - PANE_MINIMUM as i32);
                         sx = PANE_MINIMUM;
                     } else {
                         sx = sx.wrapping_sub(sb_w as u32).wrapping_sub(sb_pad as u32);
-                        (*wp).xoff += (sb_w + sb_pad) as u32;
+                        (*wp).xoff += sb_w + sb_pad;
                     }
                 } else if (sx as i32).wrapping_sub(sb_w).wrapping_sub(sb_pad) < PANE_MINIMUM as i32 {
                     // sb_pos == PANE_SCROLLBARS_RIGHT

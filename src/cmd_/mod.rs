@@ -810,19 +810,20 @@ pub unsafe fn cmd_mouse_at(
             y -= (*m).statuslines;
         }
 
-        if x < (*wp).xoff || x >= (*wp).xoff + (*wp).sx {
+        // The offsets are signed and may be negative; the positions are not.
+        if (x as i32) < (*wp).xoff || (x as i32) >= (*wp).xoff.wrapping_add((*wp).sx as i32) {
             return -1;
         }
 
-        if y < (*wp).yoff || y >= (*wp).yoff + (*wp).sy {
+        if (y as i32) < (*wp).yoff || (y as i32) >= (*wp).yoff.wrapping_add((*wp).sy as i32) {
             return -1;
         }
 
         if !xp.is_null() {
-            *xp = x - (*wp).xoff;
+            *xp = x.wrapping_sub((*wp).xoff as u32);
         }
         if !yp.is_null() {
-            *yp = y - (*wp).yoff;
+            *yp = y.wrapping_sub((*wp).yoff as u32);
         }
         0
     }

@@ -597,24 +597,25 @@ unsafe fn window_copy_scroll1(
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let slider_height = (*wp).sb_slider_h;
         let sb_height = (*wp).sy;
-        let sb_top = (*wp).yoff;
+        let yoff = (*wp).yoff as u32;
+        let sb_top = yoff;
         let sy = screen_size_y((*data).backing);
 
         // sl_mpos is where in the slider the user is dragging, mouse is dragging
         // this y point relative to top of slider.
         let new_slider_y: i32 = if my <= sb_top.wrapping_add(sl_mpos as u32) {
             // Slider banged into top.
-            sb_top.wrapping_sub((*wp).yoff) as i32
+            sb_top.wrapping_sub(yoff) as i32
         } else if my.wrapping_sub(sl_mpos as u32)
-            > (sb_top + sb_height).wrapping_sub(slider_height)
+            > sb_top.wrapping_add(sb_height).wrapping_sub(slider_height)
         {
             // Slider banged into bottom.
             sb_top
-                .wrapping_sub((*wp).yoff)
+                .wrapping_sub(yoff)
                 .wrapping_add(sb_height.wrapping_sub(slider_height)) as i32
         } else {
             // Slider is somewhere in the middle.
-            my.wrapping_sub((*wp).yoff).wrapping_sub(sl_mpos as u32) as i32
+            my.wrapping_sub(yoff).wrapping_sub(sl_mpos as u32) as i32
         };
 
         if tailq_first(&raw mut (*wp).modes).is_null() {

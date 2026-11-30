@@ -1222,10 +1222,11 @@ pub unsafe fn format_cb_pane_at_bottom(ft: *mut format_tree) -> format_table_typ
 
         let w = (*wp).window;
         let status: i64 = options_get_number___(&*(*w).options, "pane-border-status");
+        let bottom = (*wp).yoff as i64 + (*wp).sy as i64;
         let flag = if status == pane_status::PANE_STATUS_BOTTOM as i64 {
-            (*wp).yoff + (*wp).sy == (*w).sy - 1
+            bottom == (*w).sy as i64 - 1
         } else {
-            (*wp).yoff + (*wp).sy == (*w).sy
+            bottom == (*w).sy as i64
         };
 
         format!("{flag}").into()
@@ -2128,7 +2129,7 @@ pub unsafe fn format_cb_pane_at_left(ft: *mut format_tree) -> format_table_type 
 pub unsafe fn format_cb_pane_at_right(ft: *mut format_tree) -> format_table_type {
     unsafe {
         if !(*ft).wp.is_null() {
-            if (*(*ft).wp).xoff + (*(*ft).wp).sx == (*(*(*ft).wp).window).sx {
+            if (*(*ft).wp).xoff as i64 + (*(*ft).wp).sx as i64 == (*(*(*ft).wp).window).sx as i64 {
                 return "1".into();
             }
             return "0".into();
@@ -2141,7 +2142,7 @@ pub unsafe fn format_cb_pane_at_right(ft: *mut format_tree) -> format_table_type
 pub unsafe fn format_cb_pane_bottom(ft: *mut format_tree) -> format_table_type {
     unsafe {
         if !(*ft).wp.is_null() {
-            return format!("{}", (*(*ft).wp).yoff + (*(*ft).wp).sy - 1).into();
+            return format!("{}", (*(*ft).wp).yoff + (*(*ft).wp).sy as i32 - 1).into();
         }
         format_table_type::None
     }
@@ -2434,7 +2435,7 @@ pub unsafe fn format_cb_pane_pipe_pid(ft: *mut format_tree) -> format_table_type
 pub unsafe fn format_cb_pane_right(ft: *mut format_tree) -> format_table_type {
     unsafe {
         if !(*ft).wp.is_null() {
-            return format!("{}", (*(*ft).wp).xoff + (*(*ft).wp).sx - 1).into();
+            return format!("{}", (*(*ft).wp).xoff + (*(*ft).wp).sx as i32 - 1).into();
         }
         format_table_type::None
     }

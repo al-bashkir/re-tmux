@@ -1924,15 +1924,14 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
         } else if (*c).overlay_draw.is_none() {
             cursor = 0;
             tty_window_offset(tty, &raw mut ox, &raw mut oy, &raw mut sx, &raw mut sy);
-            if (*wp).xoff + (*s).cx >= ox
-                && (*wp).xoff + (*s).cx <= ox + sx
-                && (*wp).yoff + (*s).cy >= oy
-                && (*wp).yoff + (*s).cy <= oy + sy
-            {
+            // As in C the sums are unsigned and wrap.
+            let wcx = ((*wp).xoff as u32).wrapping_add((*s).cx);
+            let wcy = ((*wp).yoff as u32).wrapping_add((*s).cy);
+            if wcx >= ox && wcx <= ox + sx && wcy >= oy && wcy <= oy + sy {
                 cursor = 1;
 
-                cx = (*wp).xoff + (*s).cx - ox;
-                cy = (*wp).yoff + (*s).cy - oy;
+                cx = wcx - ox;
+                cy = wcy - oy;
 
                 if status_at_line(c) == 0 {
                     cy += status_line_size(c);

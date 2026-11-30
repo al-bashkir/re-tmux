@@ -167,11 +167,11 @@ unsafe fn screen_write_set_client_cb(ttyctx: *mut tty_ctx, c: *mut client) -> i3
             &raw mut (*ttyctx).wsy,
         );
 
-        (*ttyctx).rxoff = (*wp).xoff;
-        (*ttyctx).xoff = (*wp).xoff;
+        (*ttyctx).rxoff = (*wp).xoff as u32;
+        (*ttyctx).xoff = (*wp).xoff as u32;
 
-        (*ttyctx).ryoff = (*wp).yoff;
-        (*ttyctx).yoff = (*wp).yoff;
+        (*ttyctx).ryoff = (*wp).yoff as u32;
+        (*ttyctx).yoff = (*wp).yoff as u32;
 
         if status_at_line(c) == 0 {
             (*ttyctx).yoff += status_line_size(c);

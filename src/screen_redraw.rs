@@ -119,19 +119,22 @@ pub unsafe fn screen_redraw_pane_border(
         let oo = (*(*wp).window).options;
         let mut hsplit = false;
         let mut vsplit = false;
-        let ex = (*wp).xoff + (*wp).sx;
-        let ey = (*wp).yoff + (*wp).sy;
+        let xoff = (*wp).xoff;
+        let yoff = (*wp).yoff;
+        let ex = xoff.wrapping_add((*wp).sx as i32);
+        let ey = yoff.wrapping_add((*wp).sy as i32);
         let pane_status = (*ctx).pane_status;
         let pane_scrollbars = (*ctx).pane_scrollbars;
-        let mut sb_w = 0;
+        let mut sb_w: i32 = 0;
         let sb_pos = if pane_scrollbars != 0 {
             (*ctx).pane_scrollbars_pos
         } else {
             0
         };
+        let (ipx, ipy) = (px as i32, py as i32);
 
         // Inside pane
-        if px >= (*wp).xoff && px < ex && py >= (*wp).yoff && py < ey {
+        if ipx >= xoff && ipx < ex && ipy >= yoff && ipy < ey {
             return screen_redraw_border_type::SCREEN_REDRAW_INSIDE;
         }
 
@@ -149,39 +152,39 @@ pub unsafe fn screen_redraw_pane_border(
 
         // Are scrollbars enabled?
         if window_pane_show_scrollbar(wp, pane_scrollbars) {
-            sb_w = ((*wp).scrollbar_style.width + (*wp).scrollbar_style.pad) as u32;
+            sb_w = (*wp).scrollbar_style.width + (*wp).scrollbar_style.pad;
         }
 
         // Left/right borders. The wp->sy / 2 test is to colour only half the
         // active window's border when there are two panes.
-        if ((*wp).yoff == 0 || py >= (*wp).yoff.wrapping_sub(1)) && py <= ey {
+        if (yoff == 0 || ipy >= yoff.wrapping_sub(1)) && ipy <= ey {
             if sb_pos == PANE_SCROLLBARS_LEFT {
-                if (*wp).xoff.wrapping_sub(sb_w) == 0
-                    && px == (*wp).sx + sb_w
+                if xoff.wrapping_sub(sb_w) == 0
+                    && ipx == (*wp).sx as i32 + sb_w
                     && (!hsplit || py <= (*wp).sy / 2)
                 {
                     return screen_redraw_border_type::SCREEN_REDRAW_BORDER_RIGHT;
                 }
-                if (*wp).xoff.wrapping_sub(sb_w) != 0 {
-                    if px == (*wp).xoff.wrapping_sub(sb_w).wrapping_sub(1)
+                if xoff.wrapping_sub(sb_w) != 0 {
+                    if ipx == xoff.wrapping_sub(sb_w).wrapping_sub(1)
                         && (!hsplit || py > (*wp).sy / 2)
                     {
                         return screen_redraw_border_type::SCREEN_REDRAW_BORDER_LEFT;
                     }
-                    if px == ((*wp).xoff + (*wp).sx + sb_w).wrapping_sub(1) {
+                    if ipx == (xoff + (*wp).sx as i32 + sb_w).wrapping_sub(1) {
                         return screen_redraw_border_type::SCREEN_REDRAW_BORDER_RIGHT;
                     }
                 }
             } else {
                 // sb_pos == PANE_SCROLLBARS_RIGHT or disabled
-                if (*wp).xoff == 0 && px == (*wp).sx + sb_w && (!hsplit || py <= (*wp).sy / 2) {
+                if xoff == 0 && ipx == (*wp).sx as i32 + sb_w && (!hsplit || py <= (*wp).sy / 2) {
                     return screen_redraw_border_type::SCREEN_REDRAW_BORDER_RIGHT;
                 }
-                if (*wp).xoff != 0 {
-                    if px == (*wp).xoff.wrapping_sub(1) && (!hsplit || py > (*wp).sy / 2) {
+                if xoff != 0 {
+                    if ipx == xoff.wrapping_sub(1) && (!hsplit || py > (*wp).sy / 2) {
                         return screen_redraw_border_type::SCREEN_REDRAW_BORDER_LEFT;
                     }
-                    if px == (*wp).xoff + (*wp).sx + sb_w {
+                    if ipx == xoff + (*wp).sx as i32 + sb_w {
                         return screen_redraw_border_type::SCREEN_REDRAW_BORDER_RIGHT;
                     }
                 }
@@ -190,35 +193,30 @@ pub unsafe fn screen_redraw_pane_border(
 
         // Top/bottom borders
         if vsplit && pane_status == pane_status::PANE_STATUS_OFF && sb_w == 0 {
-            if (*wp).yoff == 0 && py == (*wp).sy && px <= (*wp).sx / 2 {
+            if yoff == 0 && py == (*wp).sy && px <= (*wp).sx / 2 {
                 return screen_redraw_border_type::SCREEN_REDRAW_BORDER_BOTTOM;
             }
-            if (*wp).yoff != 0 && py == (*wp).yoff - 1 && px > (*wp).sx / 2 {
+            if yoff != 0 && ipy == yoff - 1 && px > (*wp).sx / 2 {
                 return screen_redraw_border_type::SCREEN_REDRAW_BORDER_TOP;
             }
         } else if sb_pos == PANE_SCROLLBARS_LEFT {
-            if ((*wp).xoff.wrapping_sub(sb_w) == 0 || px >= (*wp).xoff.wrapping_sub(sb_w))
-                && (px <= ex || (sb_w != 0 && px < ex + sb_w))
+            if (xoff.wrapping_sub(sb_w) == 0 || ipx >= xoff.wrapping_sub(sb_w))
+                && (ipx <= ex || (sb_w != 0 && ipx < ex + sb_w))
             {
-                if (*wp).yoff != 0 && py == (*wp).yoff - 1 {
+                if yoff != 0 && ipy == yoff - 1 {
                     return screen_redraw_border_type::SCREEN_REDRAW_BORDER_TOP;
                 }
-                if py == ey {
+                if ipy == ey {
                     return screen_redraw_border_type::SCREEN_REDRAW_BORDER_BOTTOM;
                 }
             }
         } else {
             // sb_pos == PANE_SCROLLBARS_RIGHT
-            if ((*wp).xoff == 0 || px >= (*wp).xoff)
-                && (px <= ex || (sb_w != 0 && px < ex + sb_w))
-            {
-                if pane_status != pane_status::PANE_STATUS_BOTTOM
-                    && (*wp).yoff != 0
-                    && py == (*wp).yoff - 1
-                {
+            if (xoff == 0 || ipx >= xoff) && (ipx <= ex || (sb_w != 0 && ipx < ex + sb_w)) {
+                if pane_status != pane_status::PANE_STATUS_BOTTOM && yoff != 0 && ipy == yoff - 1 {
                     return screen_redraw_border_type::SCREEN_REDRAW_BORDER_TOP;
                 }
-                if pane_status != pane_status::PANE_STATUS_TOP && py == ey {
+                if pane_status != pane_status::PANE_STATUS_TOP && ipy == ey {
                     return screen_redraw_border_type::SCREEN_REDRAW_BORDER_BOTTOM;
                 }
             }
@@ -394,13 +392,16 @@ pub unsafe fn screen_redraw_check_cell(
                     }
 
                     if pane_status == pane_status::PANE_STATUS_TOP {
-                        line = (*wp).yoff - 1;
+                        line = ((*wp).yoff as u32).wrapping_sub(1);
                     } else {
-                        line = (*wp).yoff + sy;
+                        line = ((*wp).yoff as u32).wrapping_add(sy);
                     }
-                    right = (*wp).xoff + 2 + (*wp).status_size as u32 - 1;
+                    right = ((*wp).xoff as u32)
+                        .wrapping_add(2)
+                        .wrapping_add((*wp).status_size as u32)
+                        .wrapping_sub(1);
 
-                    if py == line && px >= (*wp).xoff + 2 && px <= right {
+                    if py == line && px as i32 >= (*wp).xoff.wrapping_add(2) && px <= right {
                         return cell_type::CELL_INSIDE;
                     }
                 }
@@ -427,25 +428,26 @@ pub unsafe fn screen_redraw_check_cell(
                 // Check if CELL_SCROLLBAR
                 if window_pane_show_scrollbar(wp, pane_scrollbars) {
                     line = if pane_status == pane_status::PANE_STATUS_TOP {
-                        (*wp).yoff.wrapping_sub(1)
+                        ((*wp).yoff as u32).wrapping_sub(1)
                     } else {
-                        (*wp).yoff + (*wp).sy
+                        ((*wp).yoff as u32).wrapping_add((*wp).sy)
                     };
 
                     // Check if py could lie within a scrollbar. If the pane is
                     // at the top then py == 0 to sy; if the pane is not at the
                     // top, then yoff to yoff + sy.
-                    let sb_w = ((*wp).scrollbar_style.width + (*wp).scrollbar_style.pad) as u32;
+                    let sb_w: i32 = (*wp).scrollbar_style.width + (*wp).scrollbar_style.pad;
+                    let (ipx, ipy) = (px as i32, py as i32);
+                    let right_edge = (*wp).xoff.wrapping_add((*wp).sx as i32);
                     if (pane_status != pane_status::PANE_STATUS_OFF && py != line)
                         || ((*wp).yoff == 0 && py < (*wp).sy)
-                        || (py >= (*wp).yoff && py < (*wp).yoff + (*wp).sy)
+                        || (ipy >= (*wp).yoff && ipy < (*wp).yoff.wrapping_add((*wp).sy as i32))
                     {
                         // Check if px lies within a scrollbar.
                         if (sb_pos == PANE_SCROLLBARS_RIGHT
-                            && (px >= (*wp).xoff + (*wp).sx
-                                && px < (*wp).xoff + (*wp).sx + sb_w))
+                            && (ipx >= right_edge && ipx < right_edge.wrapping_add(sb_w)))
                             || (sb_pos == PANE_SCROLLBARS_LEFT
-                                && (px >= (*wp).xoff.wrapping_sub(sb_w) && px < (*wp).xoff))
+                                && (ipx >= (*wp).xoff.wrapping_sub(sb_w) && ipx < (*wp).xoff))
                         {
                             return cell_type::CELL_SCROLLBAR;
                         }
@@ -552,11 +554,11 @@ pub unsafe fn screen_redraw_make_pane_status(
         screen_write_start(ctx.as_mut_ptr(), &raw mut (*wp).status_screen);
 
         for i in 0..width {
-            px = (*wp).xoff + 2 + i;
+            px = ((*wp).xoff as u32).wrapping_add(2).wrapping_add(i);
             if pane_status == pane_status::PANE_STATUS_TOP {
-                py = (*wp).yoff - 1;
+                py = ((*wp).yoff as u32).wrapping_sub(1);
             } else {
-                py = (*wp).yoff + (*wp).sy;
+                py = ((*wp).yoff as u32).wrapping_add((*wp).sy);
             }
             let cell_type = screen_redraw_type_of_cell(rctx, px, py);
             screen_redraw_border_set(w, wp, pane_lines, cell_type, &raw mut gc);
@@ -611,37 +613,41 @@ pub unsafe fn screen_redraw_draw_pane_status(ctx: *mut screen_redraw_ctx) {
             let s = &raw mut (*wp).status_screen;
 
             let size: u32 = (*wp).status_size as u32;
-            let mut yoff = if (*ctx).pane_status == pane_status::PANE_STATUS_TOP {
-                (*wp).yoff - 1
+            let mut yoff: i32 = if (*ctx).pane_status == pane_status::PANE_STATUS_TOP {
+                (*wp).yoff.wrapping_sub(1)
             } else {
-                (*wp).yoff + (*wp).sy
+                (*wp).yoff.wrapping_add((*wp).sy as i32)
             };
-            let xoff = (*wp).xoff + 2;
+            let xoff: i32 = (*wp).xoff.wrapping_add(2);
+            let (ox, oy) = ((*ctx).ox, (*ctx).oy);
+            let csx = (*ctx).sx as i32;
 
-            if xoff + size <= (*ctx).ox
-                || xoff >= (*ctx).ox + (*ctx).sx
-                || yoff < (*ctx).oy
-                || yoff >= (*ctx).oy + (*ctx).sy
+            if xoff.wrapping_add(size as i32) <= ox
+                || xoff >= ox.wrapping_add(csx)
+                || yoff < oy
+                || yoff >= oy.wrapping_add((*ctx).sy as i32)
             {
                 continue;
             }
 
-            let (i, x, width) = if xoff >= (*ctx).ox && xoff + size <= (*ctx).ox + (*ctx).sx {
+            let (i, x, width) = if xoff >= ox && xoff.wrapping_add(size as i32) <= ox.wrapping_add(csx) {
                 // All visible
-                (0, xoff - (*ctx).ox, size)
-            } else if xoff < (*ctx).ox && xoff + size > (*ctx).ox + (*ctx).sx {
+                (0, (xoff - ox) as u32, size)
+            } else if xoff < ox && xoff.wrapping_add(size as i32) > ox.wrapping_add(csx) {
                 // Both left and right not visible
-                ((*ctx).ox, 0, (*ctx).sx)
-            } else if xoff < (*ctx).ox {
+                (ox as u32, 0, (*ctx).sx)
+            } else if xoff < ox {
                 // Left not visible
-                ((*ctx).ox - xoff, 0, size - ((*ctx).ox - xoff))
+                let i = (ox - xoff) as u32;
+                (i, 0, size - i)
             } else {
                 // Right not visible
-                (0, xoff - (*ctx).ox, size - (xoff - (*ctx).ox))
+                let x = (xoff - ox) as u32;
+                (0, x, size - x)
             };
 
             if (*ctx).statustop != 0 {
-                yoff += (*ctx).statuslines;
+                yoff += (*ctx).statuslines as i32;
             }
             tty_draw_line_visible(
                 tty,
@@ -650,7 +656,7 @@ pub unsafe fn screen_redraw_draw_pane_status(ctx: *mut screen_redraw_ctx) {
                 0,
                 width,
                 x,
-                yoff - (*ctx).oy,
+                (yoff - oy) as u32,
                 &raw const GRID_DEFAULT_CELL,
                 null_mut(),
             );
@@ -734,13 +740,17 @@ pub unsafe fn screen_redraw_set_context(c: *mut client, ctx: *mut screen_redraw_
         (*ctx).pane_scrollbars = options_get_number_(wo, "pane-scrollbars") as i32;
         (*ctx).pane_scrollbars_pos = options_get_number_(wo, "pane-scrollbars-position") as i32;
 
+        let mut ox = 0u32;
+        let mut oy = 0u32;
         tty_window_offset(
             &raw mut (*c).tty,
-            &raw mut (*ctx).ox,
-            &raw mut (*ctx).oy,
+            &raw mut ox,
+            &raw mut oy,
             &raw mut (*ctx).sx,
             &raw mut (*ctx).sy,
         );
+        (*ctx).ox = ox as i32;
+        (*ctx).oy = oy as i32;
 
         log_debug!(
             "{}: {} @{} ox={} oy={} sx={} sy={} {}/{}",
@@ -875,8 +885,8 @@ pub unsafe fn screen_redraw_draw_borders_style(
 /// Draw arrow indicator if enabled.
 unsafe fn screen_redraw_draw_border_arrows(
     ctx: *mut screen_redraw_ctx,
-    i: u32,
-    j: u32,
+    i: i32,
+    j: i32,
     cell_type: cell_type,
     wp: *mut window_pane,
     active: *mut window_pane,
@@ -887,14 +897,14 @@ unsafe fn screen_redraw_draw_border_arrows(
         let s = (*c).session;
         let w = (*(*s).curw).window;
         let oo = (*w).options;
-        let x = (*ctx).ox + i;
-        let y = (*ctx).oy + j;
+        let x = (*ctx).ox.wrapping_add(i);
+        let y = (*ctx).oy.wrapping_add(j);
         let mut arrows = false;
 
         if wp.is_null() {
             return;
         }
-        if i != (*wp).xoff + 1 && j != (*wp).yoff + 1 {
+        if i != (*wp).xoff.wrapping_add(1) && j != (*wp).yoff.wrapping_add(1) {
             return;
         }
 
@@ -905,12 +915,12 @@ unsafe fn screen_redraw_draw_border_arrows(
             return;
         }
 
-        let mut border = screen_redraw_pane_border(ctx, active, x, y);
+        let mut border = screen_redraw_pane_border(ctx, active, x as u32, y as u32);
         if border == screen_redraw_border_type::SCREEN_REDRAW_INSIDE {
             return;
         }
 
-        if i == (*wp).xoff + 1 {
+        if i == (*wp).xoff.wrapping_add(1) {
             if border == screen_redraw_border_type::SCREEN_REDRAW_OUTSIDE {
                 if screen_redraw_two_panes((*wp).window, 1) {
                     border = if active == tailq_first(&raw mut (*w).panes) {
@@ -929,7 +939,7 @@ unsafe fn screen_redraw_draw_border_arrows(
                 arrows = true;
             }
         }
-        if j == (*wp).yoff + 1 {
+        if j == (*wp).yoff.wrapping_add(1) {
             if border == screen_redraw_border_type::SCREEN_REDRAW_OUTSIDE {
                 if screen_redraw_two_panes((*wp).window, 0) {
                     border = if active == tailq_first(&raw mut (*w).panes) {
@@ -965,8 +975,8 @@ pub unsafe fn screen_redraw_draw_borders_cell(ctx: *mut screen_redraw_ctx, i: u3
         let tty = &raw mut (*c).tty;
         let active = server_client_get_pane(c);
         let mut gc: grid_cell = zeroed();
-        let x = (*ctx).ox + i;
-        let y = (*ctx).oy + j;
+        let x = ((*ctx).ox as u32).wrapping_add(i);
+        let y = ((*ctx).oy as u32).wrapping_add(j);
 
         if let Some(overlay_check) = (*c).overlay_check {
             let r = overlay_check(c, (*c).overlay_data, x, y, 1);
@@ -1018,7 +1028,7 @@ pub unsafe fn screen_redraw_draw_borders_cell(ctx: *mut screen_redraw_ctx, i: u3
             tty_puts(tty, END_ISOLATE);
         }
 
-        screen_redraw_draw_border_arrows(ctx, i, j, cell_type, wp, active, &raw mut gc);
+        screen_redraw_draw_border_arrows(ctx, i as i32, j as i32, cell_type, wp, active, &raw mut gc);
 
         tty_cell(tty, &raw mut gc, &GRID_DEFAULT_CELL, null_mut(), null_mut());
         if isolates {
@@ -1133,38 +1143,42 @@ pub unsafe fn screen_redraw_draw_pane(ctx: *mut screen_redraw_ctx, wp: *mut wind
             (*wp).id,
         );
 
-        if (*wp).xoff + (*wp).sx <= (*ctx).ox || (*wp).xoff >= (*ctx).ox + (*ctx).sx {
+        // The offsets are signed, so work in i32 (the sizes are small).
+        let (pxoff, pyoff) = ((*wp).xoff, (*wp).yoff);
+        let psx = (*wp).sx as i32;
+        let (ox, oy) = ((*ctx).ox, (*ctx).oy);
+        let (csx, csy) = ((*ctx).sx as i32, (*ctx).sy as i32);
+        if pxoff + psx <= ox || pxoff >= ox + csx {
             return;
         }
 
         let top = if (*ctx).statustop != 0 {
-            (*ctx).statuslines
+            (*ctx).statuslines as i32
         } else {
             0
         };
 
         for j in 0..(*wp).sy {
-            if (*wp).yoff + j < (*ctx).oy || (*wp).yoff + j >= (*ctx).oy + (*ctx).sy {
+            if pyoff + (j as i32) < oy || pyoff + (j as i32) >= oy + csy {
                 continue;
             }
-            let y = top + (*wp).yoff + j - (*ctx).oy;
+            let y = (top + pyoff + j as i32 - oy) as u32;
 
-            let (i, x, width) =
-                if (*wp).xoff >= (*ctx).ox && (*wp).xoff + (*wp).sx <= (*ctx).ox + (*ctx).sx {
-                    // All visible
-                    (0, (*wp).xoff - (*ctx).ox, (*wp).sx)
-                } else if (*wp).xoff < (*ctx).ox && (*wp).xoff + (*wp).sx > (*ctx).ox + (*ctx).sx {
-                    // Both left and right not visible
-                    ((*ctx).ox, 0, (*ctx).sx)
-                } else if (*wp).xoff < (*ctx).ox {
-                    // Left not visible
-                    let i = (*ctx).ox - (*wp).xoff;
-                    (i, 0, (*wp).sx - i)
-                } else {
-                    // Right not visible
-                    let x = (*wp).xoff - (*ctx).ox;
-                    (0, x, (*ctx).sx - x)
-                };
+            let (i, x, width) = if pxoff >= ox && pxoff + psx <= ox + csx {
+                // All visible
+                (0, (pxoff - ox) as u32, (*wp).sx)
+            } else if pxoff < ox && pxoff + psx > ox + csx {
+                // Both left and right not visible
+                (ox as u32, 0, (*ctx).sx)
+            } else if pxoff < ox {
+                // Left not visible
+                let i = (ox - pxoff) as u32;
+                (i, 0, (*wp).sx - i)
+            } else {
+                // Right not visible
+                let x = (pxoff - ox) as u32;
+                (0, x, (*ctx).sx - x)
+            };
 
             log_debug!(
                 "{}: {} %%{} line {},{} at {},{}, width {}",
@@ -1217,7 +1231,7 @@ unsafe fn screen_redraw_draw_pane_scrollbar(ctx: *mut screen_redraw_ctx, wp: *mu
         let sb_pos = (*ctx).pane_scrollbars_pos;
         let sb_w = (*wp).scrollbar_style.width;
         let sb_pad = (*wp).scrollbar_style.pad;
-        let sb_y = (*wp).yoff.wrapping_sub((*ctx).oy) as i32; // sb top
+        let sb_y = (*wp).yoff.wrapping_sub((*ctx).oy); // sb top
         let mut slider_h: u32;
         let mut slider_y: u32;
 
@@ -1244,14 +1258,16 @@ unsafe fn screen_redraw_draw_pane_scrollbar(ctx: *mut screen_redraw_ctx, wp: *mu
         }
 
         let sb_x: i32 = if sb_pos == PANE_SCROLLBARS_LEFT {
-            ((*wp).xoff as i32)
+            (*wp)
+                .xoff
                 .wrapping_sub(sb_w)
                 .wrapping_sub(sb_pad)
-                .wrapping_sub((*ctx).ox as i32)
+                .wrapping_sub((*ctx).ox)
         } else {
-            ((*wp).xoff as i32)
+            (*wp)
+                .xoff
                 .wrapping_add((*wp).sx as i32)
-                .wrapping_sub((*ctx).ox as i32)
+                .wrapping_sub((*ctx).ox)
         };
 
         if slider_h < 1 {
@@ -1286,12 +1302,12 @@ unsafe fn screen_redraw_draw_scrollbar(
         let sb_style = &raw mut (*wp).scrollbar_style;
         let sb_w = (*sb_style).width as u32;
         let sb_pad = (*sb_style).pad as u32;
-        let ox = (*ctx).ox as i32;
-        let oy = (*ctx).oy as i32;
+        let ox = (*ctx).ox;
+        let oy = (*ctx).oy;
         let sx = (*ctx).sx as i32;
         let mut sy = (*ctx).sy as i32;
-        let xoff = (*wp).xoff as i32;
-        let yoff = (*wp).yoff as i32;
+        let xoff = (*wp).xoff;
+        let yoff = (*wp).yoff;
 
         if (*ctx).statustop != 0 {
             sb_y += (*ctx).statuslines as i32;
