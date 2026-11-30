@@ -2880,7 +2880,7 @@ unsafe fn input_osc_10(ictx: *mut input_ctx, p: *const u8) {
         }
         if !(*ictx).palette.is_null() {
             (*(*ictx).palette).fg = c;
-            if wp.is_null() {
+            if !wp.is_null() {
                 (*wp).flags |= window_pane_flags::PANE_STYLECHANGED;
             }
             screen_write_fullredraw(&raw mut (*ictx).ctx);
