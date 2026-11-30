@@ -464,9 +464,9 @@ pub unsafe fn sixel_scale(
         (*new).used_colours = (*si).used_colours;
 
         (*new).set_ra = (*si).set_ra;
-        // Clamp to the slice end, subtract the slice origin and resize.
-        let ra_x = (*si).ra_x.min(psx).saturating_sub(pox);
-        let ra_y = (*si).ra_y.min(psy).saturating_sub(poy);
+        // Subtract the slice origin, clamp to the slice size and resize.
+        let ra_x = (*si).ra_x.saturating_sub(pox).min(psx);
+        let ra_y = (*si).ra_y.saturating_sub(poy).min(psy);
         (*new).ra_x = (ra_x as u64 * xpixel as u64 / (*si).xpixel as u64) as u32;
         (*new).ra_y = (ra_y as u64 * ypixel as u64 / (*si).ypixel as u64) as u32;
 
@@ -866,6 +866,23 @@ mod tests {
             let new = sixel_scale(si, 1, 4, 0, 0, 3, 1, 1);
             assert!(!new.is_null());
             assert_eq!(((*new).x, (*new).y), (3, 4));
+            sixel_free(new);
+            sixel_free(si);
+        }
+    }
+
+    #[test]
+    fn scaled_raster_size_is_offset_then_clamped() {
+        // 10 pixels wide, with a raster size of 10x12; a slice 4 wide from x 3.
+        let src = b"q\"1;1;10;12#0;2;100;0;0~~~~~~~~~~";
+        // SAFETY: src is valid for its length and both images are freed once.
+        unsafe {
+            let si = sixel_parse(src.as_ptr(), src.len(), 0, 1, 1);
+            assert!(!si.is_null());
+            let new = sixel_scale(si, 1, 1, 3, 0, 4, 1, 1);
+            assert!(!new.is_null());
+            // 10 - 3 = 7 left of the raster size, limited to the 4 of the slice.
+            assert_eq!(((*new).ra_x, (*new).ra_y), (4, 1));
             sixel_free(new);
             sixel_free(si);
         }
