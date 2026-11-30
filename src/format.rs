@@ -113,6 +113,9 @@ const FORMAT_MAX_WIDTH: i32 = 10000;
 /// Maximum repeat size.
 const FORMAT_MAX_REPEAT: i32 = 10000;
 
+/// Maximum precision.
+const FORMAT_MAX_PRECISION: i32 = 100;
+
 /// Limit on recursion.
 const FORMAT_LOOP_LIMIT: i32 = 100;
 
@@ -4783,7 +4786,11 @@ pub unsafe fn format_replace_expression(
 
             // The third argument may be precision.
             if argc >= 3 {
-                prec = match strtonum(*(*mexp).argv.add(2), i32::MIN + 1, i32::MAX) {
+                prec = match strtonum(
+                    *(*mexp).argv.add(2),
+                    -FORMAT_MAX_PRECISION,
+                    FORMAT_MAX_PRECISION,
+                ) {
                     Ok(value) => value,
                     Err(errstr) => {
                         format_log1!(

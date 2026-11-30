@@ -50,6 +50,12 @@ test_format "#{e|+|f|3:1,2}" "3.000"
 test_format "#{e|+|f|-5:1,2}" "3.000000"
 test_format "#{e|+|f|-100:1,2}" "3.000000"
 test_format "#{e|+|3:1,2}" "3"
+# The precision is -100 to 100 at most (more digits would use all the memory).
+test_format "#{e|+|f|-101:1,2}" ""
+test_format "#{e|+|f|101:1,2}" ""
+test_format "#{e|+|f|10000000:1,2}" ""
+n=$($TMUX display-message -p '#{e|+|f|100:1,2}' | wc -c)
+[ "$n" = 103 ] || { echo "precision 100: $n bytes"; $TMUX kill-server 2>/dev/null; exit 1; }
 
 # A separator at the end of the modifiers.
 test_format "#{a;}" ""
