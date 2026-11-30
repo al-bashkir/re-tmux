@@ -107,6 +107,12 @@ bitflags::bitflags! {
     }
 }
 
+/// Maximum pad and trim width.
+const FORMAT_MAX_WIDTH: i32 = 10000;
+
+/// Maximum repeat size.
+const FORMAT_MAX_REPEAT: i32 = 10000;
+
 /// Limit on recursion.
 const FORMAT_LOOP_LIMIT: i32 = 100;
 
@@ -4982,7 +4988,7 @@ pub unsafe fn format_replace(
                             b'=' => {
                                 if (*fm).argc < 1 {
                                 } else {
-                                    limit = strtonum(*(*fm).argv, i32::MIN + 1, i32::MAX)
+                                    limit = strtonum(*(*fm).argv, -FORMAT_MAX_WIDTH, FORMAT_MAX_WIDTH)
                                         .unwrap_or_default();
                                     if (*fm).argc >= 2 && !(*(*fm).argv.add(1)).is_null() {
                                         marker = *(*fm).argv.add(1);
@@ -4993,7 +4999,7 @@ pub unsafe fn format_replace(
                                 if (*fm).argc < 1 {
                                     break;
                                 } else {
-                                    width = strtonum(*(*fm).argv, i32::MIN + 1, i32::MAX)
+                                    width = strtonum(*(*fm).argv, -FORMAT_MAX_WIDTH, FORMAT_MAX_WIDTH)
                                         .unwrap_or_default();
                                 }
                             }
@@ -5162,7 +5168,7 @@ pub unsafe fn format_replace(
                         format_log1!(es, __func__, "repeat syntax error: {}", _s(copy));
                         break 'fail;
                     }
-                    value = match strtonum::<i32>(right, 1, 10000) {
+                    value = match strtonum::<i32>(right, 1, FORMAT_MAX_REPEAT) {
                         Err(_) => xstrdup(c!("")).as_ptr(),
                         Ok(nrep) => {
                             let repeated = CStr::from_ptr(left.cast()).to_bytes().repeat(nrep as usize);

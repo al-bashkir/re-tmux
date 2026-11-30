@@ -33,6 +33,18 @@ test_format "#{=-2147483648:@t}" "abcdef"
 test_format "#{p-2147483648:@t}" "abcdef"
 test_format "#{e|+|f|-2147483648:1,2}" ""
 
+# The pad and trim widths are 10000 at most (a bigger one is not a number).
+test_format "#{=-2147483647:@t}" "abcdef"
+test_format "#{=10001:@t}" "abcdef"
+test_format "#{=-10001:@t}" "abcdef"
+test_format "#{=2:@t}" "ab"
+test_format "#{=-2:@t}" "ef"
+test_format "#{p-100000:@t}" "abcdef"
+test_format "#{p100000:@t}" "abcdef"
+test_format "#{p8:@t}" "abcdef  "
+n=$($TMUX display-message -p '#{p10000:@t}' | wc -c)
+[ "$n" = 10001 ] || { echo "p10000: $n bytes"; $TMUX kill-server 2>/dev/null; exit 1; }
+
 # Precision.
 test_format "#{e|+|f|3:1,2}" "3.000"
 test_format "#{e|+|f|-5:1,2}" "3.000000"
