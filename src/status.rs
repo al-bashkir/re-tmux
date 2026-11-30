@@ -762,7 +762,9 @@ pub unsafe fn status_prompt_set<T>(
         (*c).prompt_type = prompt_type;
         (*c).prompt_mode = prompt_mode::PROMPT_ENTRY;
 
-        if !flags.intersects(prompt_flags::PROMPT_INCREMENTAL) {
+        if !flags.intersects(prompt_flags::PROMPT_INCREMENTAL)
+            && !flags.intersects(prompt_flags::PROMPT_NOFREEZE)
+        {
             (*c).tty.flags |= tty_flags::TTY_FREEZE;
         }
         (*c).flags |= client_flag::REDRAWSTATUS;

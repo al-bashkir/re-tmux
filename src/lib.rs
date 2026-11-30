@@ -2361,6 +2361,7 @@ bitflags::bitflags! {
         const PROMPT_ACCEPT = 0x20;
         const PROMPT_QUOTENEXT = 0x40;
         const PROMPT_BSPACE_EXIT = 0x80;
+        const PROMPT_NOFREEZE = 0x100;
     }
 }
 

@@ -17,8 +17,8 @@ pub static CMD_COMMAND_PROMPT_ENTRY: cmd_entry = cmd_entry {
     name: "command-prompt",
     alias: None,
 
-    args: args_parse::new("1beFiklI:Np:t:T:", 0, 1, Some(cmd_command_prompt_args_parse)),
-    usage: "[-1beFiklN] [-I inputs] [-p prompts] [-t target-client] [-T prompt-type] [template]",
+    args: args_parse::new("1CbeFiklI:Np:t:T:", 0, 1, Some(cmd_command_prompt_args_parse)),
+    usage: "[-1CbeFiklN] [-I inputs] [-p prompts] [-t target-client] [-T prompt-type] [template]",
 
     flags: cmd_flag::CMD_CLIENT_TFLAG,
     exec: cmd_command_prompt_exec,
@@ -168,6 +168,9 @@ unsafe fn cmd_command_prompt_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
             cdata.flags |= prompt_flags::PROMPT_KEY;
         } else if args_has(args, 'e') {
             cdata.flags |= prompt_flags::PROMPT_BSPACE_EXIT;
+        }
+        if args_has(args, 'C') {
+            cdata.flags |= prompt_flags::PROMPT_NOFREEZE;
         }
 
         let flags = cdata.flags;
