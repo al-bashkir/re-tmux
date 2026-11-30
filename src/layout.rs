@@ -273,10 +273,15 @@ unsafe fn layout_cell_is_top(w: *mut window, mut lc: *mut layout_cell) -> c_int 
             if next.is_null() {
                 return 0;
             }
-            if (*next).type_ == layout_type::LAYOUT_TOPBOTTOM
-                && lc != tailq_first(&raw mut (*next).cells)
-            {
-                return 0;
+            if (*next).type_ == layout_type::LAYOUT_TOPBOTTOM {
+                // The first cell that is not floating.
+                let mut edge = tailq_first(&raw mut (*next).cells);
+                while !edge.is_null() && (*edge).flags & LAYOUT_CELL_FLOATING != 0 {
+                    edge = tailq_next(edge);
+                }
+                if lc != edge {
+                    return 0;
+                }
             }
             lc = next;
         }
@@ -292,10 +297,15 @@ unsafe fn layout_cell_is_bottom(w: *mut window, mut lc: *mut layout_cell) -> c_i
             if next.is_null() {
                 return 0;
             }
-            if (*next).type_ == layout_type::LAYOUT_TOPBOTTOM
-                && lc != tailq_last(&raw mut (*next).cells)
-            {
-                return 0;
+            if (*next).type_ == layout_type::LAYOUT_TOPBOTTOM {
+                // The last cell that is not floating.
+                let mut edge = tailq_last(&raw mut (*next).cells);
+                while !edge.is_null() && (*edge).flags & LAYOUT_CELL_FLOATING != 0 {
+                    edge = tailq_prev(edge);
+                }
+                if lc != edge {
+                    return 0;
+                }
             }
             lc = next;
         }
