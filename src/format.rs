@@ -5516,6 +5516,9 @@ pub unsafe fn format_expand1(es: *mut format_expand_state, mut fmt: *const u8) -
                 continue;
             }
             fmt = fmt.add(1);
+            if *fmt == b'\0' {
+                break;
+            }
 
             let ch: u8 = *fmt;
             fmt = fmt.add(1);

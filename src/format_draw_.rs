@@ -1412,8 +1412,6 @@ pub unsafe fn format_width(expanded: &str) -> u32 {
                 }
                 if more == utf8_state::UTF8_DONE {
                     width += ud.width as u32;
-                } else {
-                    cp = cp.wrapping_sub(ud.have as usize);
                 }
             } else if *cp > 0x1f && *cp < 0x7f {
                 width += 1;
