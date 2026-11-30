@@ -40,6 +40,8 @@ static OPTIONS_TABLE_CURSOR_STYLE_LIST: [&str; 7] = [
     "blinking-bar",
     "bar",
 ];
+static OPTIONS_TABLE_PANE_SCROLLBARS_LIST: [&str; 3] = ["off", "modal", "on"];
+static OPTIONS_TABLE_PANE_SCROLLBARS_POSITION_LIST: [&str; 2] = ["right", "left"];
 static OPTIONS_TABLE_PANE_STATUS_LIST: [&str; 3] = ["off", "top", "bottom"];
 static OPTIONS_TABLE_PANE_BORDER_INDICATORS_LIST: [&str; 4] = ["off", "colour", "arrows", "both"];
 static OPTIONS_TABLE_PANE_BORDER_LINES_LIST: [&str; 5] =
@@ -207,7 +209,7 @@ macro_rules! options_table_window_hook {
     };
 }
 
-pub static OPTIONS_TABLE: [options_table_entry; 193] = [
+pub static OPTIONS_TABLE: [options_table_entry; 196] = [
     options_table_entry {
         name: "backspace",
         type_: options_table_type::OPTIONS_TABLE_KEY,
@@ -1243,6 +1245,34 @@ pub static OPTIONS_TABLE: [options_table_entry; 193] = [
         default_str: Some(""),
         flags: OPTIONS_TABLE_IS_ARRAY,
         text: c!("The default colour palette for colours zero to 255."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "pane-scrollbars",
+        type_: options_table_type::OPTIONS_TABLE_CHOICE,
+        scope: OPTIONS_TABLE_WINDOW,
+        choices: &OPTIONS_TABLE_PANE_SCROLLBARS_LIST,
+        default_num: PANE_SCROLLBARS_OFF as i64,
+        text: c!("Pane scrollbar state."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "pane-scrollbars-style",
+        type_: options_table_type::OPTIONS_TABLE_STRING,
+        scope: OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE,
+        default_str: Some("bg=black,fg=white"),
+        flags: OPTIONS_TABLE_IS_STYLE,
+        separator: c!(","),
+        text: c!("Style of the pane scrollbar."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "pane-scrollbars-position",
+        type_: options_table_type::OPTIONS_TABLE_CHOICE,
+        scope: OPTIONS_TABLE_WINDOW,
+        choices: &OPTIONS_TABLE_PANE_SCROLLBARS_POSITION_LIST,
+        default_num: PANE_SCROLLBARS_RIGHT as i64,
+        text: c!("Pane scrollbar position."),
         ..options_table_entry::const_default()
     },
     options_table_entry {

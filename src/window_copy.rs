@@ -729,6 +729,20 @@ pub unsafe fn window_copy_get_line(wp: *mut window_pane, y: u32) -> String {
     }
 }
 
+/// Get the current offset into the history and the history size, if the mode has data.
+pub unsafe fn window_copy_get_current_offset(wp: *mut window_pane) -> Option<(u32, u32)> {
+    unsafe {
+        let wme: *mut window_mode_entry = tailq_first(&raw mut (*wp).modes);
+        if wme.is_null() || (*wme).data.is_null() {
+            return None;
+        }
+        let data: *mut window_copy_mode_data = (*wme).data.cast();
+
+        let hsize = screen_hsize((*data).backing);
+        Some((hsize.wrapping_sub((*data).oy), hsize))
+    }
+}
+
 pub unsafe fn window_copy_cursor_hyperlink_cb(ft: *mut format_tree) -> format_table_type {
     unsafe {
         let wp = format_get_pane(ft);
@@ -5058,6 +5072,8 @@ pub unsafe fn window_copy_redraw_lines(wme: *mut window_mode_entry, py: u32, ny:
         }
         screen_write_cursormove(&raw mut ctx, (*data).cx as i32, (*data).cy as i32, 0);
         screen_write_stop(&raw mut ctx);
+
+        (*wp).flags |= window_pane_flags::PANE_REDRAWSCROLLBAR;
     }
 }
 
@@ -6362,6 +6378,7 @@ pub unsafe fn window_copy_scroll_up(wme: *mut window_mode_entry, mut ny: u32) {
         }
         screen_write_cursormove(&raw mut ctx, (*data).cx as i32, (*data).cy as i32, 0);
         screen_write_stop(&raw mut ctx);
+        (*wp).flags |= window_pane_flags::PANE_REDRAWSCROLLBAR;
     }
 }
 
@@ -6400,6 +6417,7 @@ pub unsafe fn window_copy_scroll_down(wme: *mut window_mode_entry, mut ny: u32) 
         } /* nuke position */
         screen_write_cursormove(&raw mut ctx, (*data).cx as i32, (*data).cy as i32, 0);
         screen_write_stop(&raw mut ctx);
+        (*wp).flags |= window_pane_flags::PANE_REDRAWSCROLLBAR;
     }
 }
 
