@@ -203,6 +203,17 @@ unsafe fn screen_write_pane_is_obscured(ctx: *mut screen_write_ctx) -> bool {
         let (bxoff, byoff) = ((*base).xoff as i64, (*base).yoff as i64);
         let (bsx, bsy) = ((*base).sx as i64, (*base).sy as i64);
 
+        // A pane that is not inside the window is cut off by the window.
+        let w = (*base).window;
+        if bxoff < 0
+            || byoff < 0
+            || bxoff + bsx > (*w).sx as i64
+            || byoff + bsy > (*w).sy as i64
+        {
+            (*ctx).flags |= SCREEN_WRITE_OBSCURED;
+            return true;
+        }
+
         let mut wp = base;
         loop {
             wp = tailq_prev::<_, _, discr_zentry>(wp);
@@ -1986,7 +1997,22 @@ pub unsafe fn screen_write_clearendofscreen(ctx: *mut screen_write_ctx, bg: u32)
 
         screen_write_collect_clear(ctx, (*s).cy + 1, sy - ((*s).cy + 1));
         screen_write_collect_flush(ctx, 0, "screen_write_clearendofscreen");
-        tty_write(tty_cmd_clearendofscreen, &raw mut ttyctx);
+
+        if !ttyctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
+            tty_write(tty_cmd_clearendofscreen, &raw mut ttyctx);
+            return;
+        }
+
+        // Can't just clear screen, must avoid floating windows. First the line with the cursor,
+        // then below it to the bottom.
+        let (ocx, ocy) = ((*s).cx, (*s).cy);
+        if ocx < sx {
+            screen_write_clear_visible(ctx, ocx, ocy, sx - ocx, bg);
+        }
+        for y in (ocy + 1)..sy {
+            screen_write_clear_visible(ctx, 0, y, sx, bg);
+        }
+        screen_write_set_cursor(ctx, ocx as i32, ocy as i32);
     }
 }
 
@@ -2018,7 +2044,21 @@ pub unsafe fn screen_write_clearstartofscreen(ctx: *mut screen_write_ctx, bg: u3
 
         screen_write_collect_clear(ctx, 0, (*s).cy);
         screen_write_collect_flush(ctx, 0, "screen_write_clearstartofscreen");
-        tty_write(tty_cmd_clearstartofscreen, &raw mut ttyctx);
+
+        if !ttyctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
+            tty_write(tty_cmd_clearstartofscreen, &raw mut ttyctx);
+            return;
+        }
+
+        // Can't just clear screen, must avoid floating windows. First the top to above the
+        // cursor, then the line with the cursor. C loops on the cursor line, which the loop
+        // moves, and takes the width of the last line from the moved cursor.
+        let (ocx, ocy) = ((*s).cx, (*s).cy);
+        for y in 0..ocy {
+            screen_write_clear_visible(ctx, 0, y, sx, bg);
+        }
+        screen_write_clear_visible(ctx, 0, ocy, (ocx + 1).min(sx), bg);
+        screen_write_set_cursor(ctx, ocx as i32, ocy as i32);
     }
 }
 
@@ -2051,7 +2091,18 @@ pub unsafe fn screen_write_clearscreen(ctx: *mut screen_write_ctx, bg: u32) {
         }
 
         screen_write_collect_clear(ctx, 0, sy);
-        tty_write(tty_cmd_clearscreen, &raw mut ttyctx);
+
+        if !ttyctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
+            tty_write(tty_cmd_clearscreen, &raw mut ttyctx);
+            return;
+        }
+
+        // Can't just clear screen, must avoid floating windows. Clear every line.
+        let (ocx, ocy) = ((*s).cx, (*s).cy);
+        for y in 0..sy {
+            screen_write_clear_visible(ctx, 0, y, sx, bg);
+        }
+        screen_write_set_cursor(ctx, ocx as i32, ocy as i32);
     }
 }
 
@@ -2317,6 +2368,37 @@ unsafe fn screen_write_collect_insert(ctx: *mut screen_write_ctx, ci: *mut scree
             tailq_insert_before(before, ci);
         }
         (*ctx).item = screen_write_get_citem().as_ptr();
+    }
+}
+
+/// Insert a clear for part of a line.
+unsafe fn screen_write_collect_insert_clear(
+    ctx: *mut screen_write_ctx,
+    px: u32,
+    nx: u32,
+    bg: u32,
+) {
+    unsafe {
+        let ci = (*ctx).item;
+
+        if nx != 0 {
+            (*ci).x = px;
+            (*ci).used = nx;
+            (*ci).type_ = screen_write_citem_type::Clear;
+            (*ci).bg = bg;
+            screen_write_collect_insert(ctx, ci);
+        }
+    }
+}
+
+/// Clear the visible cells (not covered by a floating pane) of the `nx` cells of line `y` from
+/// column `cx`. The clears are collected, so they are written at the next flush.
+unsafe fn screen_write_clear_visible(ctx: *mut screen_write_ctx, cx: u32, y: u32, nx: u32, bg: u32) {
+    unsafe {
+        screen_write_set_cursor(ctx, -1, y as i32);
+        for (px, n) in screen_write_visible_ranges(ctx, cx, y, nx) {
+            screen_write_collect_insert_clear(ctx, px, n, bg);
+        }
     }
 }
 
