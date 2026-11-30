@@ -1520,20 +1520,11 @@ pub unsafe fn screen_write_clearendofline(ctx: *mut screen_write_ctx, bg: u32) {
 
         grid_view_clear((*s).grid, (*s).cx, (*s).cy, sx - (*s).cx, 1, bg);
 
-        let before = screen_write_collect_trim(ctx, (*s).cy, (*s).cx, sx - (*s).cx, null_mut());
         (*ci).x = (*s).cx;
         (*ci).used = sx - (*s).cx;
         (*ci).type_ = screen_write_citem_type::Clear;
         (*ci).bg = bg;
-        if before.is_null() {
-            tailq_insert_tail(
-                &raw mut (*(*(*ctx).s).write_list.add((*s).cy as usize)).items,
-                ci,
-            );
-        } else {
-            tailq_insert_before(before, ci);
-        }
-        (*ctx).item = screen_write_get_citem().as_ptr();
+        screen_write_collect_insert(ctx, ci);
     }
 }
 
@@ -1562,20 +1553,11 @@ pub unsafe fn screen_write_clearstartofline(ctx: *mut screen_write_ctx, bg: u32)
             grid_view_clear((*s).grid, 0, (*s).cy, (*s).cx + 1, 1, bg);
         }
 
-        let before = screen_write_collect_trim(ctx, (*s).cy, 0, (*s).cx + 1, null_mut());
         (*ci).x = 0;
         (*ci).used = (*s).cx + 1;
         (*ci).type_ = screen_write_citem_type::Clear;
         (*ci).bg = bg;
-        if before.is_null() {
-            tailq_insert_tail(
-                &raw mut (*(*(*ctx).s).write_list.add((*s).cy as usize)).items,
-                ci,
-            );
-        } else {
-            tailq_insert_before(before, ci);
-        }
-        (*ctx).item = screen_write_get_citem().as_ptr();
+        screen_write_collect_insert(ctx, ci);
     }
 }
 
@@ -2079,6 +2061,13 @@ pub unsafe fn screen_write_collect_flush(ctx: *mut screen_write_ctx, scroll_only
             let cl = (*(*ctx).s).write_list.add(y as usize);
             let mut last = u32::MAX;
             for ci in tailq_foreach(&raw mut (*cl).items).map(NonNull::as_ptr) {
+                log_debug!(
+                    "collect list: x={} (last {}), y={}, used={}",
+                    (*ci).x,
+                    last,
+                    y,
+                    (*ci).used
+                );
                 if last != u32::MAX && (*ci).x <= last {
                     panic!("collect list not in order: {} <= {}", (*ci).x, last);
                 } // fatalx("collect list not in order: %u <= %u", (*ci).x, last);
@@ -2110,6 +2099,22 @@ pub unsafe fn screen_write_collect_flush(ctx: *mut screen_write_ctx, scroll_only
     }
 }
 
+/// Insert an item on current line.
+unsafe fn screen_write_collect_insert(ctx: *mut screen_write_ctx, ci: *mut screen_write_citem) {
+    unsafe {
+        let s = (*ctx).s;
+        let cl = (*s).write_list.add((*s).cy as usize);
+
+        let before = screen_write_collect_trim(ctx, (*s).cy, (*ci).x, (*ci).used, &raw mut (*ci).wrapped);
+        if before.is_null() {
+            tailq_insert_tail(&raw mut (*cl).items, ci);
+        } else {
+            tailq_insert_before(before, ci);
+        }
+        (*ctx).item = screen_write_get_citem().as_ptr();
+    }
+}
+
 /// Finish and store collected cells.
 pub unsafe fn screen_write_collect_end(ctx: *mut screen_write_ctx) {
     unsafe {
@@ -2117,21 +2122,14 @@ pub unsafe fn screen_write_collect_end(ctx: *mut screen_write_ctx) {
         let ci = (*ctx).item;
         let cl = (*s).write_list.add((*s).cy as usize);
         let mut gc: grid_cell = zeroed();
-        let mut wrapped = (*ci).wrapped;
+        let mut bci: *mut screen_write_citem = null_mut();
 
         if (*ci).used == 0 {
             return;
         }
 
-        let before = screen_write_collect_trim(ctx, (*s).cy, (*s).cx, (*ci).used, &raw mut wrapped);
         (*ci).x = (*s).cx;
-        (*ci).wrapped = wrapped;
-        if before.is_null() {
-            tailq_insert_tail(&raw mut (*cl).items, ci);
-        } else {
-            tailq_insert_before(before, ci);
-        }
-        (*ctx).item = screen_write_get_citem().as_ptr();
+        screen_write_collect_insert(ctx, ci);
 
         // log_debug("%s: %u %.*s (at %u,%u)", __func__, (*ci).used, (int)(*ci).used, (*cl).data + (*ci).x, (*s).cx, (*s).cy);
 
@@ -2143,6 +2141,10 @@ pub unsafe fn screen_write_collect_end(ctx: *mut screen_write_ctx) {
                     break;
                 }
                 grid_view_set_cell((*s).grid, xx, (*s).cy, &GRID_DEFAULT_CELL);
+                log_debug!(
+                    "screen_write_collect_end: padding erased (before) at {xx} (cx {})",
+                    (*s).cx
+                );
                 xx -= 1;
             }
             if xx != (*s).cx {
@@ -2150,9 +2152,23 @@ pub unsafe fn screen_write_collect_end(ctx: *mut screen_write_ctx) {
                 if xx == 0 {
                     grid_view_get_cell((*s).grid, 0, (*s).cy, &raw mut gc);
                 }
-                if gc.data.width > 1 {
+                if gc.data.width > 1 || gc.flags.intersects(grid_flag::PADDING) {
                     grid_view_set_cell((*s).grid, xx, (*s).cy, &GRID_DEFAULT_CELL);
+                    log_debug!(
+                        "screen_write_collect_end: padding erased (before) at {xx} (cx {})",
+                        (*s).cx
+                    );
                 }
+                bci = (*ctx).item;
+                (*bci).type_ = screen_write_citem_type::Clear;
+                (*bci).x = xx;
+                (*bci).bg = 8;
+                (*bci).used = (*s).cx - xx;
+                log_debug!(
+                    "screen_write_collect_end: padding erased (before): from {}, size {}",
+                    (*bci).x,
+                    (*bci).used
+                );
             }
         }
 
@@ -2173,14 +2189,36 @@ pub unsafe fn screen_write_collect_end(ctx: *mut screen_write_ctx) {
             (*cl).data.add((*ci).x as usize),
             (*ci).used as usize,
         );
+        if !bci.is_null() {
+            screen_write_collect_insert(ctx, bci);
+        }
         screen_write_set_cursor(ctx, ((*s).cx + (*ci).used) as i32, -1);
 
-        for xx in (*s).cx..screen_size_x(s) {
+        let mut xx = (*s).cx;
+        while xx < screen_size_x(s) {
             grid_view_get_cell((*s).grid, xx, (*s).cy, &raw mut gc);
             if !gc.flags.intersects(grid_flag::PADDING) {
                 break;
             }
             grid_view_set_cell((*s).grid, xx, (*s).cy, &GRID_DEFAULT_CELL);
+            log_debug!(
+                "screen_write_collect_end: padding erased (after) at {xx} (cx {})",
+                (*s).cx
+            );
+            xx += 1;
+        }
+        if xx != (*s).cx {
+            let aci = (*ctx).item;
+            (*aci).type_ = screen_write_citem_type::Clear;
+            (*aci).x = (*s).cx;
+            (*aci).bg = 8;
+            (*aci).used = xx - (*s).cx;
+            log_debug!(
+                "screen_write_collect_end: padding erased (after): from {}, size {}",
+                (*aci).x,
+                (*aci).used
+            );
+            screen_write_collect_insert(ctx, aci);
         }
     }
 }
@@ -2256,6 +2294,7 @@ pub unsafe fn screen_write_cell(ctx: *mut screen_write_ctx, gc: *const grid_cell
         let width = (*ud).width as u32;
         // xx, not_wrap;
         let mut skip = true;
+        let mut redraw = false;
 
         // Ignore padding cells.
         if (*gc).flags.intersects(grid_flag::PADDING) {
@@ -2303,6 +2342,7 @@ pub unsafe fn screen_write_cell(ctx: *mut screen_write_ctx, gc: *const grid_cell
         if (*gl).flags.intersects(grid_line_flag::EXTENDED) {
             grid_view_get_cell(gd, (*s).cx, (*s).cy, &raw mut now_gc);
             if screen_write_overwrite(ctx, &raw mut now_gc, width) != 0 {
+                redraw = true;
                 skip = false;
             }
         }
@@ -2376,6 +2416,7 @@ pub unsafe fn screen_write_cell(ctx: *mut screen_write_ctx, gc: *const grid_cell
             } else {
                 ttyctx.cell = gc;
             }
+            ttyctx.num = if redraw { 2 } else { 0 };
             tty_write(tty_cmd_cell, &raw mut ttyctx);
         }
     }

@@ -2654,6 +2654,21 @@ pub unsafe fn tty_cmd_cell(tty: *mut tty, ctx: *const tty_ctx) {
             return;
         }
 
+        if (*ctx).num == 2 {
+            tty_draw_line(
+                tty,
+                s,
+                0,
+                (*s).cy,
+                screen_size_x(s),
+                (*ctx).xoff - (*ctx).wox,
+                py,
+                &raw const (*ctx).defaults,
+                (*ctx).palette,
+            );
+            return;
+        }
+
         // Handle partially obstructed wide characters.
         if (*gcp).data.width > 1 {
             tty_check_overlay_range(tty, px, py, (*gcp).data.width as u32, &raw mut r);
