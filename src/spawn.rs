@@ -11,8 +11,6 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use std::path::Path;
-
 use crate::compat::{closefrom, fdforkpty::fdforkpty};
 use crate::libc::{
     _exit, SIG_BLOCK, SIG_SETMASK, STDERR_FILENO, STDIN_FILENO, TCSANOW, VERASE, close, execl,
@@ -433,6 +431,35 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
                 break 'complete;
             }
 
+            // Store current working directory and change to new one.
+            let home = find_home();
+            let path = std::env::current_dir();
+            let mut actual_cwd: Option<String> = None;
+            if path.is_ok() {
+                if std::env::set_current_dir(cstr_to_os((*new_wp).cwd)).is_ok() {
+                    actual_cwd = Some(cstr_to_str((*new_wp).cwd).into_owned());
+                } else if let Some(home) = home
+                    && std::env::set_current_dir(cstr_to_os(home.as_ptr().cast())).is_ok()
+                {
+                    actual_cwd = Some(home.to_string_lossy().into_owned());
+                } else if std::env::set_current_dir("/").is_ok() {
+                    actual_cwd = Some("/".to_string());
+                }
+            }
+            // Change back to the old working directory, or home, or /.
+            let restore_cwd = || {
+                if actual_cwd.is_some()
+                    && !path
+                        .as_ref()
+                        .is_ok_and(|p| std::env::set_current_dir(p).is_ok())
+                    && !home.is_some_and(|h| {
+                        std::env::set_current_dir(cstr_to_os(h.as_ptr().cast())).is_ok()
+                    })
+                {
+                    let _ = std::env::set_current_dir("/");
+                }
+            };
+
             // Fork the new process.
             (*new_wp).pid = fdforkpty(
                 PTM_FD,
@@ -442,6 +469,7 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
                 &raw mut ws,
             );
             if (*new_wp).pid == -1 {
+                restore_cwd();
                 *cause = format_nul!("fork failed: {}", strerror(errno!()));
                 (*new_wp).fd = -1;
                 if !(*sc).flags.intersects(SPAWN_RESPAWN) {
@@ -454,8 +482,10 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
                 return null_mut();
             }
 
-            // In the parent process, everything is done now.
+            // In the parent process, everything is done now. Change the
+            // working directory back.
             if (*new_wp).pid != 0 {
+                restore_cwd();
                 #[cfg(all(feature = "systemd", feature = "cgroups"))]
                 {
                     // Move the child process into a new cgroup for systemd-oomd
@@ -472,30 +502,9 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
                 break 'complete;
             }
 
-            // Child process. Change to the working directory or home if that
-            // fails.
-            if std::env::set_current_dir(cstr_to_os((*new_wp).cwd)).is_ok() {
-                environ_set!(
-                    child,
-                    c!("PWD"),
-                    environ_flags::empty(),
-                    "{}",
-                    _s((*new_wp).cwd)
-                );
-            } else if let Some(tmp) = find_home()
-                && std::env::set_current_dir(cstr_to_os(tmp.as_ptr().cast())).is_ok()
-            {
-                environ_set!(
-                    child,
-                    c!("PWD"),
-                    environ_flags::empty(),
-                    "{}",
-                    tmp.to_string_lossy()
-                );
-            } else if std::env::set_current_dir(Path::new("/")).is_ok() {
-                environ_set!(child, c!("PWD"), environ_flags::empty(), "/");
-            } else {
-                fatal("chdir failed");
+            // Child process. Set PWD to the working directory.
+            if let Some(actual_cwd) = &actual_cwd {
+                environ_set!(child, c!("PWD"), environ_flags::empty(), "{}", actual_cwd);
             }
 
             // Update terminal escape characters from the session if available and
