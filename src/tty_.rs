@@ -3871,13 +3871,6 @@ pub unsafe extern "C-unwind" fn tty_clipboard_query_callback(
     tty: NonNull<tty>,
 ) {
     unsafe {
-        let c = (*tty.as_ptr()).client;
-
-        (*c).flags &= !client_flag::CLIPBOARDBUFFER;
-        free_((*c).clipboard_panes);
-        (*c).clipboard_panes = null_mut();
-        (*c).clipboard_npanes = 0;
-
         (*tty.as_ptr()).flags &= !tty_flags::TTY_OSC52QUERY;
     }
 }
@@ -3889,15 +3882,13 @@ pub unsafe fn tty_clipboard_query(tty: *mut tty) {
             tv_usec: 0,
         };
 
-        if (!(*tty).flags.intersects(tty_flags::TTY_STARTED))
-            || ((*tty).flags.intersects(tty_flags::TTY_OSC52QUERY))
+        if (*tty).flags.intersects(tty_flags::TTY_STARTED)
+            && !(*tty).flags.intersects(tty_flags::TTY_OSC52QUERY)
         {
-            return;
+            tty_putcode_ss(tty, tty_code_code::TTYC_MS, c!(""), c!("?"));
+            (*tty).flags |= tty_flags::TTY_OSC52QUERY;
+            evtimer_add(&raw mut (*tty).clipboard_timer, &tv);
         }
-        tty_putcode_ss(tty, tty_code_code::TTYC_MS, c!(""), c!("?"));
-
-        (*tty).flags |= tty_flags::TTY_OSC52QUERY;
-        evtimer_add(&raw mut (*tty).clipboard_timer, &tv);
     }
 }
 

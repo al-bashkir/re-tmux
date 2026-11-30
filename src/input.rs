@@ -44,6 +44,7 @@ use crate::options_::{options_get_number_, options_get_only, options_remove_or_d
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub enum input_request_type {
     INPUT_REQUEST_PALETTE,
+    INPUT_REQUEST_CLIPBOARD,
     INPUT_REQUEST_QUEUE,
 }
 
@@ -51,6 +52,12 @@ pub enum input_request_type {
 pub struct input_request_palette_data {
     pub idx: i32,
     pub c: i32,
+}
+
+/// Clipboard request reply data.
+pub struct input_request_clipboard_data {
+    pub buf: *mut u8,
+    pub len: usize,
 }
 
 /// Request sent by a pane.
@@ -3246,14 +3253,42 @@ unsafe fn input_osc_133(ictx: *mut input_ctx, p: *const u8) {
     }
 }
 
+/// Handle OSC 52 reply.
+unsafe fn input_osc_52_reply(ictx: *mut input_ctx) {
+    unsafe {
+        let state = options_get_number_(GLOBAL_OPTIONS, "get-clipboard");
+        if state == 0 {
+            return;
+        }
+        if state == 1 {
+            let pb = paste_get_top(null_mut());
+            if pb.is_null() {
+                return;
+            }
+            let mut len: usize = 0;
+            let buf = paste_buffer_data(pb, &raw mut len);
+            if (*ictx).input_end == input_end_type::INPUT_END_BEL {
+                input_reply_clipboard((*ictx).event, buf, len, c!("\x07"));
+            } else {
+                input_reply_clipboard((*ictx).event, buf, len, c!("\x1b\\"));
+            }
+            return;
+        }
+        input_add_request(
+            ictx,
+            input_request_type::INPUT_REQUEST_CLIPBOARD,
+            (*ictx).input_end as i32,
+        );
+    }
+}
+
 /// Handle the OSC 52 sequence for setting the clipboard.
 unsafe fn input_osc_52(ictx: *mut input_ctx, p: *const u8) {
     let __func__ = "input_osc_52";
 
     unsafe {
         let wp = (*ictx).wp;
-        let mut buf: *const u8 = null_mut();
-        let mut len: usize = 0;
+        let len: usize;
 
         let mut ctx: screen_write_ctx = zeroed();
         let allow: *const u8 = c!("cpqs01234567");
@@ -3291,15 +3326,7 @@ unsafe fn input_osc_52(ictx: *mut input_ctx, p: *const u8) {
         // log_debug("%s: %.*s %s", __func__, (int)(end - p - 1), p, flags);
 
         if streq_(end, "?") {
-            let pb = paste_get_top(null_mut());
-            if !pb.is_null() {
-                buf = paste_buffer_data(pb, &raw mut len);
-            }
-            if (*ictx).input_end == input_end_type::INPUT_END_BEL {
-                input_reply_clipboard((*ictx).event, buf, len, c!("\x07"));
-            } else {
-                input_reply_clipboard((*ictx).event, buf, len, c!("\x1b\\"));
-            }
+            input_osc_52_reply(ictx);
             return;
         }
 
@@ -3533,10 +3560,46 @@ unsafe fn input_add_request(ictx: *mut input_ctx, type_: input_request_type, idx
                 tty_puts(&raw mut (*c).tty, s);
                 free_(s);
             }
+            input_request_type::INPUT_REQUEST_CLIPBOARD => {
+                tty_putcode_ss(&raw mut (*c).tty, tty_code_code::TTYC_MS, c!(""), c!("?"));
+            }
             input_request_type::INPUT_REQUEST_QUEUE => (),
         }
 
         0
+    }
+}
+
+/// Handle a palette reply.
+unsafe fn input_request_palette_reply(ir: *mut input_request, data: *mut c_void) {
+    unsafe {
+        let pd = data as *mut input_request_palette_data;
+
+        input_osc_colour_reply((*ir).ictx, false, 4, (*pd).idx, (*pd).c, (*ir).end);
+    }
+}
+
+/// Handle a clipboard reply.
+unsafe fn input_request_clipboard_reply(ir: *mut input_request, data: *mut c_void) {
+    unsafe {
+        let ictx = (*ir).ictx;
+        let cd = data as *mut input_request_clipboard_data;
+
+        let state = options_get_number_(GLOBAL_OPTIONS, "get-clipboard");
+        if state == 0 || state == 1 {
+            return;
+        }
+        if state == 3 {
+            let copy: *mut u8 = xmalloc((*cd).len).as_ptr().cast();
+            libc::memcpy(copy.cast(), (*cd).buf.cast(), (*cd).len);
+            paste_add(null(), copy, (*cd).len);
+        }
+
+        if (*ir).idx == input_end_type::INPUT_END_BEL as i32 {
+            input_reply_clipboard((*ictx).event, (*cd).buf, (*cd).len, c!("\x07"));
+        } else {
+            input_reply_clipboard((*ictx).event, (*cd).buf, (*cd).len, c!("\x1b\\"));
+        }
     }
 }
 
@@ -3551,11 +3614,18 @@ pub unsafe fn input_request_reply(c: *mut client, type_: input_request_type, dat
             .map(NonNull::as_ptr)
             .collect::<Vec<_>>()
         {
-            if (*ir).type_ == type_ && (*pd).idx == (*ir).idx {
+            if (*ir).type_ != type_ {
+                input_free_request(ir);
+                continue;
+            }
+            if type_ == input_request_type::INPUT_REQUEST_PALETTE && (*pd).idx == (*ir).idx {
                 found = ir;
                 break;
             }
-            input_free_request(ir);
+            if type_ == input_request_type::INPUT_REQUEST_CLIPBOARD {
+                found = ir;
+                break;
+            }
         }
         if found.is_null() {
             return;
@@ -3573,8 +3643,12 @@ pub unsafe fn input_request_reply(c: *mut client, type_: input_request_type, dat
             }
             if (*ir).type_ == input_request_type::INPUT_REQUEST_QUEUE {
                 input_send_reply((*ir).ictx, (*ir).data);
-            } else if ir == found && (*ir).type_ == input_request_type::INPUT_REQUEST_PALETTE {
-                input_osc_colour_reply((*ir).ictx, false, 4, (*pd).idx, (*pd).c, (*ir).end);
+            } else if ir == found {
+                if (*ir).type_ == input_request_type::INPUT_REQUEST_PALETTE {
+                    input_request_palette_reply(ir, data);
+                } else if (*ir).type_ == input_request_type::INPUT_REQUEST_CLIPBOARD {
+                    input_request_clipboard_reply(ir, data);
+                }
                 complete = true;
             }
             input_free_request(ir);

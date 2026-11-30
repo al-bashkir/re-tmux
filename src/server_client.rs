@@ -450,7 +450,6 @@ pub unsafe fn server_client_lost(c: *mut client) {
             tty_free(&raw mut (*c).tty);
         }
         free_((*c).ttyname);
-        free_((*c).clipboard_panes);
 
         free_((*c).term_name);
         free_((*c).term_type);

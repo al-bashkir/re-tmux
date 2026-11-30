@@ -2357,7 +2357,6 @@ bitflags::bitflags! {
         const CONTROL_PAUSEAFTER = 0x0100000000u64;
         const CONTROL_WAITEXIT   = 0x0200000000u64;
         const WINDOWSIZECHANGED  = 0x0400000000u64;
-        const CLIPBOARDBUFFER    = 0x0800000000u64;
         const BRACKETPASTING     = 0x1000000000u64;
         const ASSUMEPASTING      = 0x2000000000u64;
         const REDRAWSCROLLBARS   = 0x4000000000u64;
@@ -2501,9 +2500,6 @@ struct client {
 
     files: client_files,
     source_file_depth: c_uint,
-
-    clipboard_panes: *mut c_uint,
-    clipboard_npanes: c_uint,
 
     // #[entry]
     entry: tailq_entry<client>,

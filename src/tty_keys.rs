@@ -1834,7 +1834,6 @@ unsafe fn tty_keys_clipboard(
 ) -> i32 {
     unsafe {
         let c = (*tty).client;
-        let mut wp: *mut window_pane;
         let mut end: usize;
         let mut terminator: usize = 0;
 
@@ -1908,13 +1907,6 @@ unsafe fn tty_keys_clipboard(
         buf = buf.add(1);
         end -= 1;
 
-        // If we did not request this, ignore it.
-        if !(*tty).flags.intersects(tty_flags::TTY_OSC52QUERY) {
-            return 0;
-        }
-        (*tty).flags &= !tty_flags::TTY_OSC52QUERY;
-        evtimer_del(&raw mut (*tty).clipboard_timer);
-
         // It has to be a string so copy it.
         let copy: *mut u8 = xmalloc(end + 1).as_ptr().cast();
         libc::memcpy(copy.cast(), buf.cast(), end);
@@ -1923,7 +1915,7 @@ unsafe fn tty_keys_clipboard(
         // Convert from base64.
         let needed: usize = (end / 4) * 3;
         let out: *mut u8 = xmalloc(needed).as_ptr().cast();
-        let outlen: i32 = b64_pton(copy, out.cast(), len);
+        let outlen: i32 = b64_pton(copy, out.cast(), needed);
         if outlen == -1 {
             free_(out);
             free_(copy);
@@ -1931,23 +1923,23 @@ unsafe fn tty_keys_clipboard(
         }
         free_(copy);
 
-        // Create a new paste buffer and forward to panes.
         // log_debug( c!("%s: %.*s\0"), __func__, outlen, out);
-        if (*c).flags.intersects(client_flag::CLIPBOARDBUFFER) {
+
+        // Set reply if any.
+        let mut cd = input_request_clipboard_data {
+            buf: out,
+            len: outlen as usize,
+        };
+        input_request_reply(c, input_request_type::INPUT_REQUEST_CLIPBOARD, (&raw mut cd).cast());
+
+        // Create a buffer if requested.
+        if (*tty).flags.intersects(tty_flags::TTY_OSC52QUERY) {
             paste_add(null_mut(), out, outlen as usize);
-            (*c).flags &= !client_flag::CLIPBOARDBUFFER;
+            evtimer_del(&raw mut (*tty).clipboard_timer);
+            (*tty).flags &= !tty_flags::TTY_OSC52QUERY;
+        } else {
+            free_(out);
         }
-        let mut i: u32 = 0;
-        while i < (*c).clipboard_npanes {
-            wp = window_pane_find_by_id(*(*c).clipboard_panes.add(i as usize));
-            if !wp.is_null() {
-                input_reply_clipboard((*wp).event, out, outlen as usize, c!("\x1b\\"));
-            }
-            i += 1;
-        }
-        free_((*c).clipboard_panes);
-        (*c).clipboard_panes = null_mut();
-        (*c).clipboard_npanes = 0;
 
         0
     }
