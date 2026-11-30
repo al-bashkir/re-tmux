@@ -1259,6 +1259,10 @@ pub unsafe fn grid_string_cells(
         let mut buf: *mut u8 = xmalloc(len).as_ptr() as *mut u8;
 
         let gl = grid_peek_line(gd, py);
+        if gl.is_null() {
+            *buf = b'\0';
+            return buf;
+        }
         let end = if flags.intersects(grid_string_flags::GRID_STRING_EMPTY_CELLS) {
             (*gl).cellsize
         } else {
@@ -1266,7 +1270,7 @@ pub unsafe fn grid_string_cells(
         };
 
         for xx in px..px + nx {
-            if gl.is_null() || xx >= end {
+            if xx >= end {
                 break;
             }
             grid_get_cell(gd, xx, py, &mut gc);

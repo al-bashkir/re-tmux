@@ -267,7 +267,7 @@ pub unsafe fn window_copy_clone_screen(
             // Keep at least one line, as upstream master does.
             while sy > screen_hsize(src) + 1 {
                 gl = grid_peek_line((*src).grid, sy - 1);
-                if (*gl).cellused != 0 {
+                if gl.is_null() || (*gl).cellused != 0 {
                     break;
                 }
                 sy -= 1;
@@ -4116,6 +4116,10 @@ pub unsafe fn window_copy_stringify(
         buf = xrealloc(buf.cast(), bufsize).as_ptr().cast();
 
         let gl = grid_peek_line(gd, py);
+        if gl.is_null() {
+            *buf.add(*size as usize - 1) = b'\0';
+            return buf;
+        }
         let mut bx = *size - 1;
         for ax in first..last {
             let d = window_copy_cellstring(gl, ax, &raw mut dlen, &raw mut allocated);
@@ -4164,6 +4168,9 @@ pub unsafe fn window_copy_cstrtocellpos(
         let mut px = *ppx;
         let mut pywrap = *ppy;
         let mut gl = grid_peek_line(gd, pywrap);
+        if gl.is_null() {
+            return;
+        }
         for _ in 0..ncells {
             let mut dlen: usize = 0;
             let mut allocated: i32 = 0;
@@ -4174,8 +4181,17 @@ pub unsafe fn window_copy_cstrtocellpos(
                 px = 0;
                 pywrap += 1;
                 gl = grid_peek_line(gd, pywrap);
+                if gl.is_null() {
+                    break;
+                }
             }
         }
+        // The cells after the end of the grid are empty.
+        cells.resize_with(ncells as usize, || Cell {
+            d: null(),
+            dlen: 0,
+            allocated: 0,
+        });
 
         // Locate starting cell.
         let mut cell = 0u32;
@@ -4661,7 +4677,7 @@ pub unsafe fn window_copy_visible_lines(
 
         while *start > 0 {
             let gl = grid_peek_line(gd, (*start) - 1);
-            if !(*gl).flags.intersects(grid_line_flag::WRAPPED) {
+            if gl.is_null() || !(*gl).flags.intersects(grid_line_flag::WRAPPED) {
                 break;
             }
             (*start) -= 1;
