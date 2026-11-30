@@ -381,12 +381,22 @@ pub fn popup_free_cb(c: *mut client, data: *mut c_void) {
             }
             cmdq_continue(item);
         }
+
+        popup_free(pd);
+    }
+}
+
+/// Free a popup that is not (or no longer) the overlay of a client.
+unsafe fn popup_free(pd: *mut popup_data) {
+    unsafe {
         server_client_unref((*pd).c);
 
         if !(*pd).job.is_null() {
             job_free((*pd).job);
         }
-        input_free((*pd).ictx);
+        if !(*pd).ictx.is_null() {
+            input_free((*pd).ictx);
+        }
 
         std::ptr::drop_in_place(&raw mut (*pd).r);
         std::ptr::drop_in_place(&raw mut (*pd).or);
@@ -1034,6 +1044,10 @@ pub unsafe fn popup_display(
                 jx as i32,
                 jy as i32,
             );
+            if (*pd).job.is_null() {
+                popup_free(pd);
+                return -1;
+            }
             (*pd).ictx =
                 input_init(null_mut(), job_get_event((*pd).job), &raw mut (*pd).palette, c);
         }
