@@ -4381,6 +4381,30 @@ pub unsafe fn format_window_name(es: *mut format_expand_state, fmt: *const u8) -
     }
 }
 
+/// Add neighbor window variables to the format tree.
+unsafe fn format_add_window_neighbor(
+    nft: *mut format_tree,
+    wl: *mut winlink,
+    s: *mut session,
+    prefix: &str,
+) {
+    unsafe {
+        format_add!(nft, &format!("{prefix}_window_index"), "{}", (*wl).idx);
+        format_add!(nft, &format!("{prefix}_window_active"), "{}", (wl == (*s).curw) as i32);
+
+        let mut o = options_first((*(*wl).window).options);
+        while !o.is_null() {
+            let oname = options_name(o);
+            if oname.starts_with('@') {
+                let oval = options_to_string(o, -1, 1);
+                format_add!(nft, &format!("{prefix}_{oname}"), "{}", _s(oval));
+                free_(oval);
+            }
+            o = options_next(o);
+        }
+    }
+}
+
 pub unsafe fn format_loop_windows(
     es: *mut format_expand_state,
     fmt: *const u8,
@@ -4407,7 +4431,7 @@ pub unsafe fn format_loop_windows(
 
         let l = sort_get_winlinks_session((*ft).s, sc);
         let n = l.len();
-        for (i, wl) in l.into_iter().enumerate() {
+        for (i, wl) in l.iter().copied().enumerate() {
             let w = (*wl).window;
             format_log1!(
                 es,
@@ -4429,6 +4453,18 @@ pub unsafe fn format_loop_windows(
                 (*ft).flags | format_loop_last(i, n),
             );
             format_defaults(nft, (*ft).c, NonNull::new((*ft).s), NonNull::new(wl), None);
+
+            // Add neighbor window data to the format tree.
+            let curw = (*(*ft).s).curw;
+            format_add!(nft, "window_after_active", "{}", (i > 0 && l[i - 1] == curw) as i32);
+            format_add!(nft, "window_before_active", "{}", (i + 1 < n && l[i + 1] == curw) as i32);
+            if i + 1 < n {
+                format_add_window_neighbor(nft, l[i + 1], (*ft).s, "next");
+            }
+            if i > 0 {
+                format_add_window_neighbor(nft, l[i - 1], (*ft).s, "prev");
+            }
+
             let mut next = zeroed();
             format_copy_state(&raw mut next, es, format_expand_flags::empty());
             next.ft = nft;
