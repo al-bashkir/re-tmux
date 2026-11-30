@@ -209,11 +209,55 @@ pub(crate) unsafe fn xsnprintf__(
         }
     }
 
-    let mut adapter = WriteAdapter::new(out, len);
-    adapter.write_fmt(args)?;
-    if adapter.write(&[0])? == 0 {
+    if len == 0 {
         return Err(std::io::ErrorKind::WriteZero.into());
     }
+    // As snprintf: keep one byte for the NUL, always terminate, and return
+    // the length of the text. A text that does not fit is cut (Err).
+    let mut adapter = WriteAdapter::new(out, len - 1);
+    let result = adapter.write_fmt(args);
+    // SAFETY: written <= len - 1, so the NUL is inside the buffer.
+    unsafe { *out.add(adapter.written) = 0 };
+    result.map(|()| adapter.written)
+}
 
-    Ok(adapter.written)
+#[cfg(test)]
+mod tests {
+    /// The text in `buf` up to its first NUL, or None if it has no NUL.
+    fn cstr(buf: &[u8]) -> Option<&[u8]> {
+        buf.iter().position(|&b| b == 0).map(|n| &buf[..n])
+    }
+
+    #[test]
+    fn returns_the_text_length_like_c() {
+        let mut buf = [0xffu8; 16];
+        // SAFETY: buf has 16 bytes.
+        let n = unsafe { xsnprintf_!(buf.as_mut_ptr(), buf.len(), "a{}c", 'b') };
+        assert_eq!(n.unwrap(), 3);
+        assert_eq!(cstr(&buf), Some(&b"abc"[..]));
+    }
+
+    #[test]
+    fn a_text_that_does_not_fit_is_cut_and_still_terminated() {
+        let mut buf = [0xffu8; 4];
+        // SAFETY: buf has 4 bytes.
+        let n = unsafe { xsnprintf_!(buf.as_mut_ptr(), buf.len(), "abcd") };
+        assert!(n.is_err());
+        assert_eq!(cstr(&buf), Some(&b"abc"[..]));
+
+        let mut buf = [0xffu8; 4];
+        // SAFETY: buf has 4 bytes.
+        let n = unsafe { xsnprintf_!(buf.as_mut_ptr(), buf.len(), "abcdefgh") };
+        assert!(n.is_err());
+        assert_eq!(cstr(&buf), Some(&b"abc"[..]));
+    }
+
+    #[test]
+    fn an_exact_fit_leaves_room_for_the_nul() {
+        let mut buf = [0xffu8; 4];
+        // SAFETY: buf has 4 bytes.
+        let n = unsafe { xsnprintf_!(buf.as_mut_ptr(), buf.len(), "abc") };
+        assert_eq!(n.unwrap(), 3);
+        assert_eq!(cstr(&buf), Some(&b"abc"[..]));
+    }
 }

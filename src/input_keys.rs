@@ -636,8 +636,7 @@ pub unsafe fn input_key_get_mouse(
                 y.wrapping_add(1),
                 (*m).sgr_type as u8 as char,
             )
-            .unwrap() as usize
-                - 1;
+            .unwrap() as usize;
         } else if (*s).mode.intersects(mode_flag::MODE_MOUSE_UTF8) {
             if (*m).b > (MOUSE_PARAM_UTF8_MAX - MOUSE_PARAM_BTN_OFF)
                 || x > (MOUSE_PARAM_UTF8_MAX - MOUSE_PARAM_POS_OFF)
