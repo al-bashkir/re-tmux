@@ -298,6 +298,7 @@ pub unsafe fn grid_set_tab(gc: *mut grid_cell, width: u32) {
     unsafe {
         (*gc).data = zeroed();
         (*gc).flags |= grid_flag::TAB;
+        (*gc).flags &= !grid_flag::PADDING;
         // A tab is never wider than the data buffer, clamp so a bad width cannot overrun it.
         let width = (width as usize).min((*gc).data.data.len());
         (*gc).data.width = width as u8;
