@@ -618,7 +618,7 @@ pub unsafe fn popup_key_cb(c: *mut client, data: *mut c_void, event: *mut key_ev
                         break 'menu;
                     }
                     if (((*m).b & MOUSE_MASK_MODIFIERS) == MOUSE_MASK_META)
-                        || border != Border::None
+                        || (border != Border::None && !MOUSE_DRAG((*m).lb))
                     {
                         if !MOUSE_DRAG((*m).b) {
                             break 'out;
@@ -643,11 +643,15 @@ pub unsafe fn popup_key_cb(c: *mut client, data: *mut c_void, event: *mut key_ev
                 }
                 if !(*pd).job.is_null() {
                     if KEYC_IS_MOUSE((*event).key) {
-                        // Must be inside, checked already.
+                        // Inside the popup, checked already, but on the border when a drag
+                        // that started inside goes over it: C wraps the coordinates then.
                         let (px, py) = if (*pd).border_lines == box_lines::BOX_LINES_NONE {
-                            ((*m).x - (*pd).px, (*m).y - (*pd).py)
+                            ((*m).x.wrapping_sub((*pd).px), (*m).y.wrapping_sub((*pd).py))
                         } else {
-                            ((*m).x - (*pd).px - 1, (*m).y - (*pd).py - 1)
+                            (
+                                (*m).x.wrapping_sub((*pd).px).wrapping_sub(1),
+                                (*m).y.wrapping_sub((*pd).py).wrapping_sub(1),
+                            )
                         };
                         if input_key_get_mouse(
                             &raw mut (*pd).s,

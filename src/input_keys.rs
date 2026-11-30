@@ -634,8 +634,8 @@ pub unsafe fn input_key_get_mouse(
                 sizeof_buf,
                 "\x1b[<{};{};{}{}",
                 (*m).sgr_b,
-                x + 1,
-                y + 1,
+                x.wrapping_add(1),
+                y.wrapping_add(1),
                 (*m).sgr_type as u8 as char,
             )
             .unwrap() as usize
@@ -663,18 +663,18 @@ pub unsafe fn input_key_get_mouse(
             // The incoming x and y may be out of the range which can be
             // supported by the "normal" mouse protocol. Clamp the
             // coordinates to the supported range.
-            if x + MOUSE_PARAM_POS_OFF > MOUSE_PARAM_MAX {
+            if x.wrapping_add(MOUSE_PARAM_POS_OFF) > MOUSE_PARAM_MAX {
                 BUF[len] = MOUSE_PARAM_MAX as u8;
                 len += 1;
             } else {
-                BUF[len] = x as u8 + MOUSE_PARAM_POS_OFF as u8;
+                BUF[len] = x.wrapping_add(MOUSE_PARAM_POS_OFF) as u8;
                 len += 1;
             }
-            if y + MOUSE_PARAM_POS_OFF > MOUSE_PARAM_MAX {
+            if y.wrapping_add(MOUSE_PARAM_POS_OFF) > MOUSE_PARAM_MAX {
                 BUF[len] = MOUSE_PARAM_MAX as u8;
                 len += 1;
             } else {
-                BUF[len] = y as u8 + MOUSE_PARAM_POS_OFF as u8;
+                BUF[len] = y.wrapping_add(MOUSE_PARAM_POS_OFF) as u8;
                 len += 1;
             }
         }
