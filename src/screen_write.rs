@@ -751,7 +751,6 @@ pub unsafe fn screen_write_fast_copy(
 ) {
     unsafe {
         let s = (*ctx).s;
-        let wp = (*ctx).wp;
         let mut ttyctx: tty_ctx = zeroed();
         let gd = (*src).grid;
         let mut gc: grid_cell = zeroed();
@@ -767,9 +766,11 @@ pub unsafe fn screen_write_fast_copy(
                 break;
             }
             (*s).cx = cx;
-            if !wp.is_null() {
-                screen_write_initctx(ctx, &raw mut ttyctx, 0, 0);
-            }
+            screen_write_initctx(ctx, &raw mut ttyctx, 0, 0);
+            // The cells are copied to the cx column on, and only the visible ones are written. C
+            // takes the ranges from the source column and stops the line at the first cell that
+            // is not visible, which leaves the rest of the line out of the screen.
+            let visible = screen_write_visible_ranges(ctx, cx, (*s).cy, nx);
             for xx in px..(px + nx) {
                 if xx >= (*grid_get_line(gd, yy)).cellsize
                     && (*s).cx >= (*grid_get_line((*s).grid, (*s).cy)).cellsize
@@ -781,13 +782,12 @@ pub unsafe fn screen_write_fast_copy(
                     break;
                 }
                 grid_view_set_cell((*s).grid, (*s).cx, (*s).cy, &gc);
-                if wp.is_null() {
-                    (*s).cx += 1;
-                    continue;
+                if visible.iter().any(|&(c, n)| (*s).cx >= c && (*s).cx - c < n) {
+                    ttyctx.cell = &gc;
+                    ttyctx.flags &=
+                        tty_ctx_flags::TTY_CTX_OVERLAY_SYNC | tty_ctx_flags::TTY_CTX_SYNC;
+                    tty_write(tty_cmd_cell, &raw mut ttyctx);
                 }
-                ttyctx.cell = &gc;
-                ttyctx.flags &= tty_ctx_flags::TTY_CTX_OVERLAY_SYNC | tty_ctx_flags::TTY_CTX_SYNC;
-                tty_write(tty_cmd_cell, &raw mut ttyctx);
                 ttyctx.ocx += 1;
                 (*s).cx += 1;
             }
