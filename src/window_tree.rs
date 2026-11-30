@@ -204,7 +204,8 @@ unsafe fn window_tree_free_item(item: *mut window_tree_itemdata) {
 }
 
 /// Expand the format of the tree for one item. The tag is the pane, so that a job in the format is
-/// run once for each pane and not once for all of the items.
+/// run once for each pane and not once for all of the items. The tag is NULL for a window with no
+/// active pane (a pane is taken out of it before the window is destroyed): `FORMAT_NONE`, as in C.
 unsafe fn window_tree_expand(
     fmt: *const u8,
     tag: *mut window_pane,
@@ -213,12 +214,12 @@ unsafe fn window_tree_expand(
     wp: *mut window_pane,
 ) -> *mut u8 {
     unsafe {
-        let ft = format_create(
-            null_mut(),
-            null_mut(),
-            (FORMAT_PANE | (*tag).id) as i32,
-            format_flags::empty(),
-        );
+        let tag = if tag.is_null() {
+            FORMAT_NONE
+        } else {
+            (FORMAT_PANE | (*tag).id) as i32
+        };
+        let ft = format_create(null_mut(), null_mut(), tag, format_flags::empty());
         format_defaults(ft, null_mut(), NonNull::new(s), NonNull::new(wl), NonNull::new(wp));
         let text = format_expand(ft, fmt);
         format_free(ft);
@@ -440,9 +441,14 @@ unsafe fn window_tree_build_session(
         (*item).winlink = -1;
         (*item).pane = -1;
 
+        let tag = if (*s).curw.is_null() {
+            null_mut()
+        } else {
+            (*(*(*s).curw).window).active
+        };
         let text = window_tree_expand(
             (*data).format,
-            (*(*(*s).curw).window).active,
+            tag,
             s,
             null_mut(),
             null_mut(),
