@@ -77,7 +77,10 @@ pub unsafe fn server_status_session_group(s: *mut session) {
 pub unsafe fn server_redraw_window(w: *mut window) {
     unsafe {
         for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
-            if !(*c).session.is_null() && (*(*(*c).session).curw).window == w {
+            if !(*c).session.is_null()
+                && !(*(*c).session).curw.is_null()
+                && (*(*(*c).session).curw).window == w
+            {
                 server_redraw_client(c);
             }
         }
@@ -87,7 +90,10 @@ pub unsafe fn server_redraw_window(w: *mut window) {
 pub unsafe fn server_redraw_window_borders(w: *mut window) {
     unsafe {
         for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
-            if !(*c).session.is_null() && (*(*(*c).session).curw).window == w {
+            if !(*c).session.is_null()
+                && !(*(*c).session).curw.is_null()
+                && (*(*(*c).session).curw).window == w
+            {
                 (*c).flags |= client_flag::REDRAWBORDERS;
             }
         }
