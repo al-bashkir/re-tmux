@@ -5581,11 +5581,7 @@ pub unsafe fn window_copy_write_line(
             let absolute = hsize - (*data).oy + py + 1;
             let mode = window_copy_line_number_mode(wme);
             let line_number = if mode == WINDOW_COPY_LINE_NUMBERS_DEFAULT {
-                if py < (*data).oy {
-                    (*data).oy - py
-                } else {
-                    py - (*data).oy
-                }
+                py.abs_diff((*data).oy)
             } else if mode == WINDOW_COPY_LINE_NUMBERS_ABSOLUTE
                 || (mode == WINDOW_COPY_LINE_NUMBERS_HYBRID && current)
             {

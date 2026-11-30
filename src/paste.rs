@@ -325,14 +325,14 @@ pub unsafe fn paste_set(
         }));
         PASTE_NEXT_ORDER += 1;
 
-        if let Some(old) = NonNull::new(paste_get_name(Some(&(*pb).name))) {
+        if let Some(old) = NonNull::new(paste_get_name(Some(&pb.name))) {
             paste_free(old);
         }
 
         rb_insert::<_, discr_name_entry>(&raw mut PASTE_BY_NAME, pb);
         rb_insert::<_, discr_time_entry>(&raw mut PASTE_BY_TIME, pb);
 
-        notify_paste_buffer(&(*pb).name, false);
+        notify_paste_buffer(&pb.name, false);
     }
     0
 }

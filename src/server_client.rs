@@ -2461,18 +2461,14 @@ pub unsafe fn server_client_dispatch(imsg: *mut imsg, arg: *mut c_void) {
                         break 'bad;
                     }
                 }
-                msgtype::MSG_WRITE_READY => {
-                    if file_write_ready(&raw mut (*c).files, imsg) != 0 {
-                        break 'bad;
-                    }
-                }
-                msgtype::MSG_READ => {
-                    if file_read_data(&raw mut (*c).files, imsg) != 0 {
-                        break 'bad;
-                    }
-                }
-                msgtype::MSG_READ_DONE => {
-                    if file_read_done(&raw mut (*c).files, imsg) != 0 {
+                msgtype::MSG_WRITE_READY | msgtype::MSG_READ | msgtype::MSG_READ_DONE => {
+                    let files = &raw mut (*c).files;
+                    let error = match type_ {
+                        msgtype::MSG_WRITE_READY => file_write_ready(files, imsg),
+                        msgtype::MSG_READ => file_read_data(files, imsg),
+                        _ => file_read_done(files, imsg),
+                    };
+                    if error != 0 {
                         break 'bad;
                     }
                 }
