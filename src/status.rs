@@ -1095,6 +1095,9 @@ unsafe fn status_prompt_translate_key(
                 }
                 code::ESC => {
                     (*c).prompt_mode = prompt_mode::PROMPT_COMMAND;
+                    if (*c).prompt_index != 0 {
+                        (*c).prompt_index -= 1;
+                    }
                     (*c).flags |= client_flag::REDRAWSTATUS;
                     return 0;
                 }
@@ -1119,11 +1122,12 @@ unsafe fn status_prompt_translate_key(
                 *new_key = b'u' as u64 | KEYC_CTRL;
                 return 1;
             }
-            code::I | code::ESC => {
+            code::I => {
                 (*c).prompt_mode = prompt_mode::PROMPT_ENTRY;
                 (*c).flags |= client_flag::REDRAWSTATUS;
                 return 0;
             }
+            code::ESC => return 0,
             _ => (),
         }
 
