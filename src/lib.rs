@@ -2441,7 +2441,7 @@ struct client {
     status: status_line,
     theme: client_theme,
 
-    input_requests: [input_request_list; INPUT_REQUEST_TYPES],
+    input_requests: tailq_head<input_request>,
 
     flags: client_flag,
 

@@ -44,8 +44,8 @@ use crate::options_::{options_get_number_, options_get_only, options_remove_or_d
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub enum input_request_type {
     INPUT_REQUEST_PALETTE,
+    INPUT_REQUEST_QUEUE,
 }
-pub const INPUT_REQUEST_TYPES: usize = 1;
 
 /// Palette request reply data.
 pub struct input_request_palette_data {
@@ -62,11 +62,15 @@ pub struct input_request {
     type_: input_request_type,
     idx: i32,
     t: libc::time_t,
+    /// The terminator of the query of the pane, used for the reply.
+    end: input_end_type,
+    /// A reply that waits for the requests before it (type `INPUT_REQUEST_QUEUE`).
+    data: *mut u8,
 
     entry: tailq_entry<input_request>,
     centry: tailq_entry<input_request>,
 }
-const INPUT_REQUEST_TIMEOUT: libc::time_t = 5;
+const INPUT_REQUEST_TIMEOUT: libc::time_t = 2;
 
 impl Entry<input_request, discr_entry> for input_request {
     unsafe fn entry(this: *mut Self) -> *mut tailq_entry<input_request> {
@@ -77,14 +81,6 @@ impl Entry<input_request, discr_centry> for input_request {
     unsafe fn entry(this: *mut Self) -> *mut tailq_entry<input_request> {
         unsafe { &raw mut (*this).centry }
     }
-}
-
-/// Requests sent to a client on behalf of panes.
-#[repr(C)]
-pub struct input_request_list {
-    pub c: *mut client,
-    pub type_: input_request_type,
-    pub requests: tailq_head<input_request>,
 }
 
 // Input parser cell.
@@ -131,7 +127,7 @@ bitflags::bitflags! {
 }
 
 #[repr(i32)]
-#[derive(Eq, PartialEq)]
+#[derive(Copy, Clone, Eq, PartialEq)]
 enum input_end_type {
     INPUT_END_ST,
     INPUT_END_BEL,
@@ -178,7 +174,7 @@ pub struct input_ctx {
 
     ground_timer: event,
 
-    requests: [tailq_head<input_request>; INPUT_REQUEST_TYPES],
+    requests: tailq_head<input_request>,
     request_count: u32,
     request_timer: event,
 
@@ -1039,9 +1035,7 @@ pub unsafe fn input_init(
             NonNull::new(ictx).unwrap(),
         );
 
-        for requests in &mut (*ictx).requests {
-            tailq_init(requests);
-        }
+        tailq_init(&raw mut (*ictx).requests);
         evtimer_set(
             &raw mut (*ictx).request_timer,
             input_request_timer_callback,
@@ -1062,23 +1056,11 @@ pub unsafe fn input_free(ictx: *mut input_ctx) {
             }
         }
 
-        for i in 0..INPUT_REQUEST_TYPES {
-            for ir in tailq_foreach::<_, discr_entry>(&raw mut (*ictx).requests[i])
-                .map(NonNull::as_ptr)
-                .collect::<Vec<_>>()
-            {
-                log_debug!(
-                    "input_free: req {:p}: client {}, pane %{}, type {}",
-                    ir,
-                    _s((*(*ir).c).name),
-                    (*(*ictx).wp).id,
-                    i
-                );
-                let irl = &raw mut (*(*ir).c).input_requests[i];
-                tailq_remove::<_, discr_entry>(&raw mut (*ictx).requests[i], ir);
-                tailq_remove::<_, discr_centry>(&raw mut (*irl).requests, ir);
-                free_(ir);
-            }
+        for ir in tailq_foreach::<_, discr_entry>(&raw mut (*ictx).requests)
+            .map(NonNull::as_ptr)
+            .collect::<Vec<_>>()
+        {
+            input_free_request(ir);
         }
         event_del(&raw mut (*ictx).request_timer);
 
@@ -1343,22 +1325,38 @@ pub unsafe fn input_get(ictx: *mut input_ctx, validx: u32, minval: i32, defval: 
     }
 }
 
+/// Reply to a terminal query: after the requests that are open (`add`, the
+/// usual case), so that the replies are in the order of the queries.
 macro_rules! input_reply {
     ($ictx:expr, $($args:expr),* $(,)?) => {
-        crate::input::input_reply_($ictx, format_args!($($args),*))
+        crate::input::input_reply_($ictx, true, format_args!($($args),*))
     };
 }
-/// Reply to terminal query.
-unsafe fn input_reply_(ictx: *mut input_ctx, args: std::fmt::Arguments) {
+
+/// Send reply.
+unsafe fn input_send_reply(ictx: *mut input_ctx, reply: *const u8) {
     unsafe {
         let bev = (*ictx).event;
-        if bev.is_null() {
-            return;
-        }
 
-        let reply = CString::new(args.to_string()).unwrap();
-        log_debug!("input_reply: {}", _s(reply.as_ptr()));
-        bufferevent_write(bev, reply.as_ptr().cast(), strlen(reply.as_ptr().cast()));
+        if !bev.is_null() {
+            log_debug!("input_send_reply: {}", _s(reply));
+            bufferevent_write(bev, reply.cast(), strlen(reply.cast()));
+        }
+    }
+}
+
+/// Reply to terminal query.
+unsafe fn input_reply_(ictx: *mut input_ctx, add: bool, args: std::fmt::Arguments) {
+    unsafe {
+        let reply = crate::xmalloc::format_nul_(args);
+
+        if add && !tailq_empty(&raw mut (*ictx).requests) {
+            let ir = input_make_request(ictx, input_request_type::INPUT_REQUEST_QUEUE);
+            (*ir).data = reply;
+        } else {
+            input_send_reply(ictx, reply);
+            free_(reply);
+        }
     }
 }
 
@@ -2887,7 +2885,14 @@ unsafe fn input_top_bit_set(ictx: *mut input_ctx) -> i32 {
 }
 
 /// Reply to a colour request.
-unsafe fn input_osc_colour_reply(ictx: *mut input_ctx, n: u32, idx: i32, mut c: i32) {
+unsafe fn input_osc_colour_reply(
+    ictx: *mut input_ctx,
+    add: bool,
+    n: u32,
+    idx: i32,
+    mut c: i32,
+    end_type: input_end_type,
+) {
     unsafe {
         if c != -1 {
             c = colour_force_rgb(c);
@@ -2897,38 +2902,44 @@ unsafe fn input_osc_colour_reply(ictx: *mut input_ctx, n: u32, idx: i32, mut c: 
         }
         let (r, g, b) = colour_split_rgb(c);
 
-        let end = if (*ictx).input_end == input_end_type::INPUT_END_BEL {
+        let end = if end_type == input_end_type::INPUT_END_BEL {
             c!("\x07")
         } else {
             c!("\x1b\\")
         };
 
         if n == 4 {
-            input_reply!(
+            input_reply_(
                 ictx,
-                "\x1b]{};{};rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}{}",
-                n,
-                idx,
-                r,
-                r,
-                g,
-                g,
-                b,
-                b,
-                _s(end),
+                add,
+                format_args!(
+                    "\x1b]{};{};rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}{}",
+                    n,
+                    idx,
+                    r,
+                    r,
+                    g,
+                    g,
+                    b,
+                    b,
+                    _s(end),
+                ),
             );
         } else {
-            input_reply!(
+            input_reply_(
                 ictx,
-                "\x1b]{};rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}{}",
-                n,
-                r,
-                r,
-                g,
-                g,
-                b,
-                b,
-                _s(end),
+                add,
+                format_args!(
+                    "\x1b]{};rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}{}",
+                    n,
+                    r,
+                    r,
+                    g,
+                    g,
+                    b,
+                    b,
+                    _s(end),
+                ),
             );
         }
     }
@@ -2965,7 +2976,7 @@ unsafe fn input_osc_4(ictx: *mut input_ctx, p: *const u8) {
             if streq_(s, "?") {
                 c = colour_palette_get(ptr_to_ref((*ictx).palette), idx as i32 | COLOUR_FLAG_256);
                 if c != -1 {
-                    input_osc_colour_reply(ictx, 4, idx as i32, c);
+                    input_osc_colour_reply(ictx, true, 4, idx as i32, c, (*ictx).input_end);
                     s = next;
                     continue;
                 }
@@ -3065,7 +3076,7 @@ unsafe fn input_osc_10(ictx: *mut input_ctx, p: *const u8) {
                     c = defaults.fg;
                 }
             }
-            input_osc_colour_reply(ictx, 10, 0, c);
+            input_osc_colour_reply(ictx, true, 10, 0, c, (*ictx).input_end);
             return;
         }
 
@@ -3112,7 +3123,14 @@ unsafe fn input_osc_11(ictx: *mut input_ctx, p: *const u8) {
             if wp.is_null() {
                 return;
             }
-            input_osc_colour_reply(ictx, 11, 0, window_pane_get_bg(wp));
+            input_osc_colour_reply(
+                ictx,
+                true,
+                11,
+                0,
+                window_pane_get_bg(wp),
+                (*ictx).input_end,
+            );
             return;
         }
 
@@ -3163,7 +3181,7 @@ unsafe fn input_osc_12(ictx: *mut input_ctx, p: *const u8) {
                 if c == -1 {
                     c = (*(*ictx).ctx.s).default_ccolour;
                 }
-                input_osc_colour_reply(ictx, 12, 0, c);
+                input_osc_colour_reply(ictx, true, 12, 0, c, (*ictx).input_end);
             }
             return;
         }
@@ -3383,27 +3401,17 @@ unsafe extern "C-unwind" fn input_request_timer_callback(
         let ictx = ictx.as_ptr();
         let t = libc::time(null_mut());
 
-        for i in 0..INPUT_REQUEST_TYPES {
-            for ir in tailq_foreach::<_, discr_entry>(&raw mut (*ictx).requests[i])
-                .map(NonNull::as_ptr)
-                .collect::<Vec<_>>()
-            {
-                if (*ir).t >= t - INPUT_REQUEST_TIMEOUT {
-                    continue;
-                }
-                log_debug!(
-                    "input_request_timer_callback: req {:p}: client {}, pane %{}, type {}",
-                    ir,
-                    _s((*(*ir).c).name),
-                    (*(*ictx).wp).id,
-                    (*ir).type_ as i32
-                );
-                let irl = &raw mut (*(*ir).c).input_requests[i];
-                tailq_remove::<_, discr_entry>(&raw mut (*ictx).requests[i], ir);
-                tailq_remove::<_, discr_centry>(&raw mut (*irl).requests, ir);
-                (*ictx).request_count -= 1;
-                free_(ir);
+        for ir in tailq_foreach::<_, discr_entry>(&raw mut (*ictx).requests)
+            .map(NonNull::as_ptr)
+            .collect::<Vec<_>>()
+        {
+            if (*ir).t >= t - INPUT_REQUEST_TIMEOUT {
+                continue;
             }
+            if (*ir).type_ == input_request_type::INPUT_REQUEST_QUEUE {
+                input_send_reply((*ir).ictx, (*ir).data);
+            }
+            input_free_request(ir);
         }
         if (*ictx).request_count != 0 {
             input_start_request_timer(ictx);
@@ -3415,12 +3423,47 @@ unsafe extern "C-unwind" fn input_request_timer_callback(
 unsafe fn input_start_request_timer(ictx: *mut input_ctx) {
     unsafe {
         let tv = timeval {
-            tv_sec: 1,
-            tv_usec: 0,
+            tv_sec: 0,
+            tv_usec: 500000,
         };
 
         event_del(&raw mut (*ictx).request_timer);
         event_add(&raw mut (*ictx).request_timer, &raw const tv);
+    }
+}
+
+/// Create a request.
+unsafe fn input_make_request(ictx: *mut input_ctx, type_: input_request_type) -> *mut input_request {
+    unsafe {
+        let ir: *mut input_request = xcalloc_::<input_request>(1).as_ptr();
+        (*ir).type_ = type_;
+        (*ir).ictx = ictx;
+        (*ir).t = libc::time(null_mut());
+
+        (*ictx).request_count += 1;
+        if (*ictx).request_count == 1 {
+            input_start_request_timer(ictx);
+        }
+        tailq_insert_tail::<_, discr_entry>(&raw mut (*ictx).requests, ir);
+
+        ir
+    }
+}
+
+/// Free a request.
+unsafe fn input_free_request(ir: *mut input_request) {
+    unsafe {
+        let ictx = (*ir).ictx;
+
+        if !(*ir).c.is_null() {
+            tailq_remove::<_, discr_centry>(&raw mut (*(*ir).c).input_requests, ir);
+        }
+
+        (*ictx).request_count -= 1;
+        tailq_remove::<_, discr_entry>(&raw mut (*ictx).requests, ir);
+
+        free_((*ir).data);
+        free_(ir);
     }
 }
 
@@ -3456,28 +3499,11 @@ unsafe fn input_add_request(ictx: *mut input_ctx, type_: input_request_type, idx
             return -1;
         }
 
-        let ir: *mut input_request = xcalloc_::<input_request>(1).as_ptr();
+        let ir = input_make_request(ictx, type_);
         (*ir).c = c;
-        (*ir).ictx = ictx;
-        (*ir).type_ = type_;
         (*ir).idx = idx;
-        (*ir).t = libc::time(null_mut());
-        tailq_insert_tail::<_, discr_entry>(&raw mut (*ictx).requests[type_ as usize], ir);
-        tailq_insert_tail::<_, discr_centry>(
-            &raw mut (*c).input_requests[type_ as usize].requests,
-            ir,
-        );
-        (*ictx).request_count += 1;
-        if (*ictx).request_count == 1 {
-            input_start_request_timer(ictx);
-        }
-        log_debug!(
-            "input_add_request: req {:p}: client {}, pane %{}, type {}",
-            ir,
-            _s((*c).name),
-            (*wp).id,
-            type_ as i32
-        );
+        (*ir).end = (*ictx).input_end;
+        tailq_insert_tail::<_, discr_centry>(&raw mut (*c).input_requests, ir);
 
         match type_ {
             input_request_type::INPUT_REQUEST_PALETTE => {
@@ -3485,6 +3511,7 @@ unsafe fn input_add_request(ictx: *mut input_ctx, type_: input_request_type, idx
                 tty_puts(&raw mut (*c).tty, s);
                 free_(s);
             }
+            input_request_type::INPUT_REQUEST_QUEUE => (),
         }
 
         0
@@ -3494,33 +3521,41 @@ unsafe fn input_add_request(ictx: *mut input_ctx, type_: input_request_type, idx
 /// Handle a reply to a request.
 pub unsafe fn input_request_reply(c: *mut client, type_: input_request_type, data: *mut c_void) {
     unsafe {
-        let irl = &raw mut (*c).input_requests[type_ as usize];
         let pd = data as *mut input_request_palette_data;
+        let mut found: *mut input_request = null_mut();
 
-        for ir in tailq_foreach::<_, discr_centry>(&raw mut (*irl).requests)
+        // Requests of the client before the one that is answered are dropped.
+        for ir in tailq_foreach::<_, discr_centry>(&raw mut (*c).input_requests)
             .map(NonNull::as_ptr)
             .collect::<Vec<_>>()
         {
-            log_debug!(
-                "input_request_reply: req {:p}: client {}, pane %{}, type {}",
-                ir,
-                _s((*c).name),
-                (*(*(*ir).ictx).wp).id,
-                (*ir).type_ as i32
-            );
-            match type_ {
-                input_request_type::INPUT_REQUEST_PALETTE => {
-                    if (*pd).idx != (*ir).idx {
-                        continue;
-                    }
-                    input_osc_colour_reply((*ir).ictx, 4, (*pd).idx, (*pd).c);
-                }
+            if (*ir).type_ == type_ && (*pd).idx == (*ir).idx {
+                found = ir;
+                break;
             }
-            tailq_remove::<_, discr_entry>(&raw mut (*(*ir).ictx).requests[type_ as usize], ir);
-            tailq_remove::<_, discr_centry>(&raw mut (*irl).requests, ir);
-            (*(*ir).ictx).request_count -= 1;
-            free_(ir);
-            break;
+            input_free_request(ir);
+        }
+        if found.is_null() {
+            return;
+        }
+
+        // Send the queued replies before it, then its own reply and the queued
+        // replies that follow it.
+        let mut complete = false;
+        for ir in tailq_foreach::<_, discr_entry>(&raw mut (*(*found).ictx).requests)
+            .map(NonNull::as_ptr)
+            .collect::<Vec<_>>()
+        {
+            if complete && (*ir).type_ != input_request_type::INPUT_REQUEST_QUEUE {
+                break;
+            }
+            if (*ir).type_ == input_request_type::INPUT_REQUEST_QUEUE {
+                input_send_reply((*ir).ictx, (*ir).data);
+            } else if ir == found && (*ir).type_ == input_request_type::INPUT_REQUEST_PALETTE {
+                input_osc_colour_reply((*ir).ictx, false, 4, (*pd).idx, (*pd).c, (*ir).end);
+                complete = true;
+            }
+            input_free_request(ir);
         }
     }
 }
@@ -3528,24 +3563,11 @@ pub unsafe fn input_request_reply(c: *mut client, type_: input_request_type, dat
 /// Cancel pending requests for client.
 pub unsafe fn input_cancel_requests(c: *mut client) {
     unsafe {
-        for i in 0..INPUT_REQUEST_TYPES {
-            let irl = &raw mut (*c).input_requests[i];
-            for ir in tailq_foreach::<_, discr_centry>(&raw mut (*irl).requests)
-                .map(NonNull::as_ptr)
-                .collect::<Vec<_>>()
-            {
-                log_debug!(
-                    "input_cancel_requests: req {:p}: client {}, pane %{}, type {}",
-                    ir,
-                    _s((*c).name),
-                    (*(*(*ir).ictx).wp).id,
-                    (*ir).type_ as i32
-                );
-                tailq_remove::<_, discr_entry>(&raw mut (*(*ir).ictx).requests[i], ir);
-                tailq_remove::<_, discr_centry>(&raw mut (*irl).requests, ir);
-                (*(*ir).ictx).request_count -= 1;
-                free_(ir);
-            }
+        for ir in tailq_foreach::<_, discr_centry>(&raw mut (*c).input_requests)
+            .map(NonNull::as_ptr)
+            .collect::<Vec<_>>()
+        {
+            input_free_request(ir);
         }
     }
 }
@@ -3554,8 +3576,8 @@ pub unsafe fn input_cancel_requests(c: *mut client) {
 unsafe fn input_report_current_theme(ictx: *mut input_ctx) {
     unsafe {
         match window_pane_get_theme((*ictx).wp) {
-            client_theme::THEME_DARK => input_reply!(ictx, "\x1b[?997;1n"),
-            client_theme::THEME_LIGHT => input_reply!(ictx, "\x1b[?997;2n"),
+            client_theme::THEME_DARK => input_reply_(ictx, false, format_args!("\x1b[?997;1n")),
+            client_theme::THEME_LIGHT => input_reply_(ictx, false, format_args!("\x1b[?997;2n")),
             client_theme::THEME_UNKNOWN => (),
         }
     }
