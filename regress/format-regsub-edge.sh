@@ -31,5 +31,11 @@ test_format "#{s//X/:@t}" "abc"
 test_format "#{s///:@t}" "abc"
 test_format "#{s/b/X/:}" ""
 
+# A backslash at the end of the replacement does not read past the end of it.
+test_format "#{s/b/X\\:@t}" 'aX\c'
+test_format "#{s/b/\\:@t}" 'a\c'
+test_format "#{s/b/\\1\\:@t}" 'a1\c'
+test_format "#{s/(b)/[\\1]:@t}" "a[b]c"
+
 $TMUX kill-server 2>/dev/null
 exit 0
