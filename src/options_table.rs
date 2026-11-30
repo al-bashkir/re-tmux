@@ -988,7 +988,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 210] = [
         name: "prompt-cursor-colour",
         type_: options_table_type::OPTIONS_TABLE_COLOUR,
         scope: OPTIONS_TABLE_SESSION,
-        default_num: 6,
+        default_num: -1,
         text: c!("Colour of the cursor when in the command prompt."),
         ..options_table_entry::const_default()
     },
