@@ -18,8 +18,8 @@ pub static CMD_KILL_SESSION_ENTRY: cmd_entry = cmd_entry {
     name: "kill-session",
     alias: None,
 
-    args: args_parse::new("aCt:", 0, 0, None),
-    usage: "[-aC] [-t target-session]",
+    args: args_parse::new("aCgt:", 0, 0, None),
+    usage: "[-aCg] [-t target-session]",
 
     target: cmd_entry_flag::new(
         b't',
@@ -50,6 +50,14 @@ unsafe fn cmd_kill_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
                     server_destroy_session(sloop);
                     session_destroy(sloop, 1, c!("cmd_kill_session_exec"));
                 }
+            }
+        } else if let Some(sg) =
+            NonNull::new(session_group_contains(s)).filter(|_| args_has(args, 'g'))
+        {
+            // The iterator has the next session before the current one is destroyed.
+            for sloop in tailq_foreach(&raw mut (*sg.as_ptr()).sessions).map(NonNull::as_ptr) {
+                server_destroy_session(sloop);
+                session_destroy(sloop, 1, c!("cmd_kill_session_exec"));
             }
         } else {
             server_destroy_session(s);
