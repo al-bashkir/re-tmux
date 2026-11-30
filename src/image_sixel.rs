@@ -360,7 +360,7 @@ pub unsafe fn sixel_parse(
             }
             return si;
         } // 'bad:
-        free_(si);
+        sixel_free(si);
 
         null_mut()
     }
