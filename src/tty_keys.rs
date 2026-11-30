@@ -1226,6 +1226,18 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
                                 _ => (),
                             }
 
+                            // Is this a palette response?
+                            match tty_keys_palette(tty, buf.cast(), len, &raw mut size) {
+                                0 => {
+                                    // yes
+                                    key = KEYC_UNKNOWN;
+                                    break 'complete_key;
+                                }
+                                -1 => (), // no, or not valid
+                                1 => break 'partial_key,
+                                _ => (),
+                            }
+
                             // Is this a mouse key press?
                             #[expect(unused_assignments)]
                             match tty_keys_mouse(tty, buf.cast(), len, &raw mut size, &raw mut m) {
@@ -2341,9 +2353,173 @@ pub unsafe fn tty_keys_colours(
     }
 }
 
+/// The answer of `tty_keys_palette_parse`.
+#[derive(Debug, Eq, PartialEq)]
+enum palette_parse {
+    /// Not a palette response.
+    No,
+    /// The start of a palette response: more input is needed.
+    Partial,
+    /// A response of `size` bytes: `text` is the colour of palette entry `idx`.
+    Yes {
+        size: usize,
+        idx: i32,
+        text: Vec<u8>,
+    },
+}
+
+/// Look for an OSC 4 palette response, \x1b]4;idx;colour, ended by \x1b\ or \x07, at the start of
+/// `buf`.
+fn tty_keys_palette_parse(buf: &[u8]) -> palette_parse {
+    // The start is always \x1b]4;.
+    for (i, &want) in b"\x1b]4;".iter().enumerate() {
+        match buf.get(i) {
+            None => return palette_parse::Partial,
+            Some(&b) if b != want => return palette_parse::No,
+            Some(_) => (),
+        }
+    }
+    if buf.len() == 4 {
+        return palette_parse::Partial;
+    }
+
+    // Parse the index, up to 255.
+    let digits = buf[4..].iter().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 || digits > 3 {
+        return palette_parse::No;
+    }
+    let start = 4 + digits + 1;
+    match buf.get(4 + digits) {
+        None => return palette_parse::Partial,
+        Some(&b';') => (),
+        Some(_) => return palette_parse::No,
+    }
+    let Ok(idx) = std::str::from_utf8(&buf[4..4 + digits])
+        .unwrap_or_default()
+        .parse::<i32>()
+    else {
+        return palette_parse::No;
+    };
+    if idx > 255 {
+        return palette_parse::No;
+    }
+
+    // The rest up to \x1b\ or \x07.
+    for i in start..buf.len() {
+        if i - start >= 128 {
+            return palette_parse::No;
+        }
+        if (buf[i] == b'\\' && buf[i - 1] == b'\x1b') || buf[i] == b'\x07' {
+            let mut end = i;
+            if end > start && buf[end - 1] == b'\x1b' {
+                end -= 1;
+            }
+            return palette_parse::Yes {
+                size: i + 1,
+                idx,
+                text: buf[start..end].to_vec(),
+            };
+        }
+    }
+    palette_parse::Partial
+}
+
+/// Handle OSC 4 palette colour responses. Returns 0 for success, -1 for failure, 1 for partial.
+unsafe fn tty_keys_palette(tty: *mut tty, buf: *const u8, len: usize, size: *mut usize) -> i32 {
+    unsafe {
+        *size = 0;
+
+        // SAFETY: buf is the input buffer of the terminal, len bytes long.
+        match tty_keys_palette_parse(std::slice::from_raw_parts(buf, len)) {
+            palette_parse::No => -1,
+            palette_parse::Partial => 1,
+            palette_parse::Yes {
+                size: n,
+                idx,
+                mut text,
+            } => {
+                *size = n;
+
+                // Work out the colour.
+                text.truncate(text.iter().position(|&b| b == 0).unwrap_or(text.len()));
+                text.push(0);
+                let c = colour_parse_x11(text.as_ptr());
+                if c == -1 {
+                    return 0;
+                }
+                let mut pd = input_request_palette_data { idx, c };
+                input_request_reply(
+                    (*tty).client,
+                    input_request_type::INPUT_REQUEST_PALETTE,
+                    (&raw mut pd).cast(),
+                );
+
+                0
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn palette_parse_complete() {
+        let p = |buf: &[u8]| tty_keys_palette_parse(buf);
+        assert_eq!(
+            p(b"\x1b]4;1;rgb:ffff/0000/0000\x1b\\x"),
+            palette_parse::Yes {
+                size: 26,
+                idx: 1,
+                text: b"rgb:ffff/0000/0000".to_vec()
+            }
+        );
+        assert_eq!(
+            p(b"\x1b]4;255;rgb:11/22/33\x07"),
+            palette_parse::Yes {
+                size: 21,
+                idx: 255,
+                text: b"rgb:11/22/33".to_vec()
+            }
+        );
+    }
+
+    #[test]
+    fn palette_parse_partial() {
+        for buf in [
+            &b"\x1b"[..],
+            b"\x1b]",
+            b"\x1b]4",
+            b"\x1b]4;",
+            b"\x1b]4;12",
+            b"\x1b]4;12;",
+            b"\x1b]4;12;rgb:ff",
+            b"\x1b]4;12;rgb:ff\x1b",
+        ] {
+            assert_eq!(tty_keys_palette_parse(buf), palette_parse::Partial, "{buf:?}");
+        }
+    }
+
+    #[test]
+    fn palette_parse_no() {
+        for buf in [
+            &b"x"[..],
+            b"\x1b[",
+            b"\x1b]5;",
+            b"\x1b]4x",
+            b"\x1b]4;x",
+            b"\x1b]4;1x",
+            b"\x1b]4;256;rgb:ff/ff/ff\x07",
+            b"\x1b]4;1234;rgb:ff/ff/ff\x07",
+        ] {
+            assert_eq!(tty_keys_palette_parse(buf), palette_parse::No, "{buf:?}");
+        }
+        // Too long a value is not a response, without a terminator in 128 bytes.
+        let mut long = b"\x1b]4;1;".to_vec();
+        long.extend(std::iter::repeat_n(b'a', 200));
+        assert_eq!(tty_keys_palette_parse(&long), palette_parse::No);
+    }
 
     /// Run `tty_keys_winsz` on `input` for a tty of 80x24 cells.
     fn winsz(input: &[u8], query: bool) -> (i32, usize, tty) {

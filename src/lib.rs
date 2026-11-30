@@ -281,6 +281,7 @@ const unsafe fn ptr_to_mut_ref<'a, T>(value: *mut T) -> Option<&'a mut T> {
 
 // discriminant structs
 struct discr_all_entry;
+struct discr_centry;
 struct discr_by_uri_entry;
 struct discr_by_inner_entry;
 struct discr_entry;
@@ -2430,6 +2431,8 @@ struct client {
 
     status: status_line,
     theme: client_theme,
+
+    input_requests: [input_request_list; INPUT_REQUEST_TYPES],
 
     flags: client_flag,
 

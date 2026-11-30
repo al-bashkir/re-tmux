@@ -39,6 +39,54 @@ use crate::libc::{strchr, strpbrk, strtol};
 use crate::*;
 use crate::options_::{options_get_number_, options_get_only, options_remove_or_default, options_set_number};
 
+/// Type of request to client.
+#[repr(i32)]
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub enum input_request_type {
+    INPUT_REQUEST_PALETTE,
+}
+pub const INPUT_REQUEST_TYPES: usize = 1;
+
+/// Palette request reply data.
+pub struct input_request_palette_data {
+    pub idx: i32,
+    pub c: i32,
+}
+
+/// Request sent by a pane.
+#[repr(C)]
+pub struct input_request {
+    c: *mut client,
+    ictx: *mut input_ctx,
+
+    type_: input_request_type,
+    idx: i32,
+    t: libc::time_t,
+
+    entry: tailq_entry<input_request>,
+    centry: tailq_entry<input_request>,
+}
+const INPUT_REQUEST_TIMEOUT: libc::time_t = 5;
+
+impl Entry<input_request, discr_entry> for input_request {
+    unsafe fn entry(this: *mut Self) -> *mut tailq_entry<input_request> {
+        unsafe { &raw mut (*this).entry }
+    }
+}
+impl Entry<input_request, discr_centry> for input_request {
+    unsafe fn entry(this: *mut Self) -> *mut tailq_entry<input_request> {
+        unsafe { &raw mut (*this).centry }
+    }
+}
+
+/// Requests sent to a client on behalf of panes.
+#[repr(C)]
+pub struct input_request_list {
+    pub c: *mut client,
+    pub type_: input_request_type,
+    pub requests: tailq_head<input_request>,
+}
+
 // Input parser cell.
 #[repr(C)]
 struct input_cell {
@@ -128,7 +176,11 @@ pub struct input_ctx {
 
     state: *const input_state,
 
-    timer: event,
+    ground_timer: event,
+
+    requests: [tailq_head<input_request>; INPUT_REQUEST_TYPES],
+    request_count: u32,
+    request_timer: event,
 
     /// All input received since we were last in the ground state. Sent to control clients on connection.
     since_ground: *mut evbuffer,
@@ -890,11 +942,15 @@ unsafe fn input_stop_utf8(ictx: *mut input_ctx) {
 /// Timer
 ///
 /// if this expires then have been waiting for a terminator for too long, so reset to ground.
-unsafe extern "C-unwind" fn input_timer_callback(_fd: i32, _events: i16, ictx: NonNull<input_ctx>) {
+unsafe extern "C-unwind" fn input_ground_timer_callback(
+    _fd: i32,
+    _events: i16,
+    ictx: NonNull<input_ctx>,
+) {
     unsafe {
         log_debug!(
             "{}: {} expired",
-            "input_timer_callback",
+            "input_ground_timer_callback",
             _s((*(*ictx.as_ptr()).state).name.as_ptr())
         );
         input_reset(ictx.as_ptr(), 0);
@@ -902,15 +958,15 @@ unsafe extern "C-unwind" fn input_timer_callback(_fd: i32, _events: i16, ictx: N
 }
 
 /// Start the timer.
-unsafe fn input_start_timer(ictx: *mut input_ctx) {
+unsafe fn input_start_ground_timer(ictx: *mut input_ctx) {
     unsafe {
         let tv: timeval = timeval {
             tv_sec: 5,
             tv_usec: 0,
         };
 
-        event_del(&raw mut (*ictx).timer);
-        event_add(&raw mut (*ictx).timer, &raw const tv);
+        event_del(&raw mut (*ictx).ground_timer);
+        event_add(&raw mut (*ictx).ground_timer, &raw const tv);
     }
 }
 
@@ -978,8 +1034,17 @@ pub unsafe fn input_init(
         }
 
         evtimer_set(
-            &raw mut (*ictx).timer,
-            input_timer_callback,
+            &raw mut (*ictx).ground_timer,
+            input_ground_timer_callback,
+            NonNull::new(ictx).unwrap(),
+        );
+
+        for requests in &mut (*ictx).requests {
+            tailq_init(requests);
+        }
+        evtimer_set(
+            &raw mut (*ictx).request_timer,
+            input_request_timer_callback,
             NonNull::new(ictx).unwrap(),
         );
 
@@ -997,10 +1062,29 @@ pub unsafe fn input_free(ictx: *mut input_ctx) {
             }
         }
 
-        event_del(&raw mut (*ictx).timer);
+        for i in 0..INPUT_REQUEST_TYPES {
+            for ir in tailq_foreach::<_, discr_entry>(&raw mut (*ictx).requests[i])
+                .map(NonNull::as_ptr)
+                .collect::<Vec<_>>()
+            {
+                log_debug!(
+                    "input_free: req {:p}: client {}, pane %{}, type {}",
+                    ir,
+                    _s((*(*ir).c).name),
+                    (*(*ictx).wp).id,
+                    i
+                );
+                let irl = &raw mut (*(*ir).c).input_requests[i];
+                tailq_remove::<_, discr_entry>(&raw mut (*ictx).requests[i], ir);
+                tailq_remove::<_, discr_centry>(&raw mut (*irl).requests, ir);
+                free_(ir);
+            }
+        }
+        event_del(&raw mut (*ictx).request_timer);
 
         free_((*ictx).input_buf);
         evbuffer_free((*ictx).since_ground);
+        event_del(&raw mut (*ictx).ground_timer);
 
         free_(ictx);
     }
@@ -1281,7 +1365,7 @@ unsafe fn input_reply_(ictx: *mut input_ctx, args: std::fmt::Arguments) {
 /// Clear saved state.
 unsafe fn input_clear(ictx: *mut input_ctx) {
     unsafe {
-        event_del(&raw mut (*ictx).timer);
+        event_del(&raw mut (*ictx).ground_timer);
 
         (*ictx).interm_buf[0] = b'\0';
         (*ictx).interm_len = 0;
@@ -1301,7 +1385,7 @@ unsafe fn input_clear(ictx: *mut input_ctx) {
 /// Reset for ground state.
 unsafe fn input_ground(ictx: *mut input_ctx) {
     unsafe {
-        event_del(&raw mut (*ictx).timer);
+        event_del(&raw mut (*ictx).ground_timer);
         evbuffer_drain((*ictx).since_ground, EVBUFFER_LENGTH((*ictx).since_ground));
 
         if (*ictx).input_space > INPUT_BUF_START {
@@ -2445,7 +2529,7 @@ unsafe fn input_enter_dcs(ictx: *mut input_ctx) {
         log_debug!("input_enter_dcs");
 
         input_clear(ictx);
-        input_start_timer(ictx);
+        input_start_ground_timer(ictx);
         (*ictx).flags &= !input_flags::INPUT_LAST;
     }
 }
@@ -2601,7 +2685,7 @@ unsafe fn input_enter_osc(ictx: *mut input_ctx) {
         log_debug!("input_enter_osc");
 
         input_clear(ictx);
-        input_start_timer(ictx);
+        input_start_ground_timer(ictx);
         (*ictx).flags &= !input_flags::INPUT_LAST;
     }
 }
@@ -2685,7 +2769,7 @@ unsafe fn input_enter_apc(ictx: *mut input_ctx) {
         log_debug!("input_enter_apc");
 
         input_clear(ictx);
-        input_start_timer(ictx);
+        input_start_ground_timer(ictx);
         (*ictx).flags &= !input_flags::INPUT_LAST;
     }
 }
@@ -2718,7 +2802,7 @@ unsafe fn input_enter_rename(ictx: *mut input_ctx) {
         log_debug!("input_enter_rename");
 
         input_clear(ictx);
-        input_start_timer(ictx);
+        input_start_ground_timer(ictx);
         (*ictx).flags &= !input_flags::INPUT_LAST;
     }
 }
@@ -2882,7 +2966,10 @@ unsafe fn input_osc_4(ictx: *mut input_ctx, p: *const u8) {
                 c = colour_palette_get(ptr_to_ref((*ictx).palette), idx as i32 | COLOUR_FLAG_256);
                 if c != -1 {
                     input_osc_colour_reply(ictx, 4, idx as i32, c);
+                    s = next;
+                    continue;
                 }
+                input_add_request(ictx, input_request_type::INPUT_REQUEST_PALETTE, idx as i32);
                 s = next;
                 continue;
             }
@@ -3284,6 +3371,183 @@ pub fn input_set_buffer_size(buffer_size: usize) {
         buffer_size,
     );
     INPUT_BUFFER_SIZE.store(buffer_size, Ordering::Relaxed);
+}
+
+/// Request timer. Remove any requests that are too old.
+unsafe extern "C-unwind" fn input_request_timer_callback(
+    _fd: i32,
+    _events: i16,
+    ictx: NonNull<input_ctx>,
+) {
+    unsafe {
+        let ictx = ictx.as_ptr();
+        let t = libc::time(null_mut());
+
+        for i in 0..INPUT_REQUEST_TYPES {
+            for ir in tailq_foreach::<_, discr_entry>(&raw mut (*ictx).requests[i])
+                .map(NonNull::as_ptr)
+                .collect::<Vec<_>>()
+            {
+                if (*ir).t >= t - INPUT_REQUEST_TIMEOUT {
+                    continue;
+                }
+                log_debug!(
+                    "input_request_timer_callback: req {:p}: client {}, pane %{}, type {}",
+                    ir,
+                    _s((*(*ir).c).name),
+                    (*(*ictx).wp).id,
+                    (*ir).type_ as i32
+                );
+                let irl = &raw mut (*(*ir).c).input_requests[i];
+                tailq_remove::<_, discr_entry>(&raw mut (*ictx).requests[i], ir);
+                tailq_remove::<_, discr_centry>(&raw mut (*irl).requests, ir);
+                (*ictx).request_count -= 1;
+                free_(ir);
+            }
+        }
+        if (*ictx).request_count != 0 {
+            input_start_request_timer(ictx);
+        }
+    }
+}
+
+/// Start the request timer.
+unsafe fn input_start_request_timer(ictx: *mut input_ctx) {
+    unsafe {
+        let tv = timeval {
+            tv_sec: 1,
+            tv_usec: 0,
+        };
+
+        event_del(&raw mut (*ictx).request_timer);
+        event_add(&raw mut (*ictx).request_timer, &raw const tv);
+    }
+}
+
+/// Add a request.
+unsafe fn input_add_request(ictx: *mut input_ctx, type_: input_request_type, idx: i32) -> i32 {
+    unsafe {
+        let wp = (*ictx).wp;
+        let mut c: *mut client = null_mut();
+
+        if wp.is_null() {
+            return -1;
+        }
+        let w = (*wp).window;
+
+        for loop_ in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+            if (*loop_).flags.intersects(CLIENT_UNATTACHEDFLAGS) {
+                continue;
+            }
+            if (*loop_).session.is_null() || !session_has((*loop_).session, w) {
+                continue;
+            }
+            if !(*loop_).tty.flags.intersects(tty_flags::TTY_STARTED) {
+                continue;
+            }
+            if c.is_null()
+                || timer::new(&raw const (*loop_).activity_time)
+                    > timer::new(&raw const (*c).activity_time)
+            {
+                c = loop_;
+            }
+        }
+        if c.is_null() {
+            return -1;
+        }
+
+        let ir: *mut input_request = xcalloc_::<input_request>(1).as_ptr();
+        (*ir).c = c;
+        (*ir).ictx = ictx;
+        (*ir).type_ = type_;
+        (*ir).idx = idx;
+        (*ir).t = libc::time(null_mut());
+        tailq_insert_tail::<_, discr_entry>(&raw mut (*ictx).requests[type_ as usize], ir);
+        tailq_insert_tail::<_, discr_centry>(
+            &raw mut (*c).input_requests[type_ as usize].requests,
+            ir,
+        );
+        (*ictx).request_count += 1;
+        if (*ictx).request_count == 1 {
+            input_start_request_timer(ictx);
+        }
+        log_debug!(
+            "input_add_request: req {:p}: client {}, pane %{}, type {}",
+            ir,
+            _s((*c).name),
+            (*wp).id,
+            type_ as i32
+        );
+
+        match type_ {
+            input_request_type::INPUT_REQUEST_PALETTE => {
+                let s = format_nul!("\x1b]4;{};?\x1b\\", idx);
+                tty_puts(&raw mut (*c).tty, s);
+                free_(s);
+            }
+        }
+
+        0
+    }
+}
+
+/// Handle a reply to a request.
+pub unsafe fn input_request_reply(c: *mut client, type_: input_request_type, data: *mut c_void) {
+    unsafe {
+        let irl = &raw mut (*c).input_requests[type_ as usize];
+        let pd = data as *mut input_request_palette_data;
+
+        for ir in tailq_foreach::<_, discr_centry>(&raw mut (*irl).requests)
+            .map(NonNull::as_ptr)
+            .collect::<Vec<_>>()
+        {
+            log_debug!(
+                "input_request_reply: req {:p}: client {}, pane %{}, type {}",
+                ir,
+                _s((*c).name),
+                (*(*(*ir).ictx).wp).id,
+                (*ir).type_ as i32
+            );
+            match type_ {
+                input_request_type::INPUT_REQUEST_PALETTE => {
+                    if (*pd).idx != (*ir).idx {
+                        continue;
+                    }
+                    input_osc_colour_reply((*ir).ictx, 4, (*pd).idx, (*pd).c);
+                }
+            }
+            tailq_remove::<_, discr_entry>(&raw mut (*(*ir).ictx).requests[type_ as usize], ir);
+            tailq_remove::<_, discr_centry>(&raw mut (*irl).requests, ir);
+            (*(*ir).ictx).request_count -= 1;
+            free_(ir);
+            break;
+        }
+    }
+}
+
+/// Cancel pending requests for client.
+pub unsafe fn input_cancel_requests(c: *mut client) {
+    unsafe {
+        for i in 0..INPUT_REQUEST_TYPES {
+            let irl = &raw mut (*c).input_requests[i];
+            for ir in tailq_foreach::<_, discr_centry>(&raw mut (*irl).requests)
+                .map(NonNull::as_ptr)
+                .collect::<Vec<_>>()
+            {
+                log_debug!(
+                    "input_cancel_requests: req {:p}: client {}, pane %{}, type {}",
+                    ir,
+                    _s((*c).name),
+                    (*(*(*ir).ictx).wp).id,
+                    (*ir).type_ as i32
+                );
+                tailq_remove::<_, discr_entry>(&raw mut (*(*ir).ictx).requests[i], ir);
+                tailq_remove::<_, discr_centry>(&raw mut (*irl).requests, ir);
+                (*(*ir).ictx).request_count -= 1;
+                free_(ir);
+            }
+        }
+    }
 }
 
 /// Reply to CSI ? 996 n with the current theme of the pane, if there is one.
