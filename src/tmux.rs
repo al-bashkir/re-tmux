@@ -43,7 +43,7 @@ pub static mut PTM_FD: c_int = -1;
 pub static mut SHELL_COMMAND: *mut u8 = null_mut();
 
 pub fn usage() -> ! {
-    eprintln!(
+    c_eprintln!(
         "usage: tmux-rs [-2CDlNuVv] [-c shell-command] [-f file] [-L socket-name]\n               [-S socket-path] [-T features] [command [flags]]\n"
     );
     std::process::exit(1)
@@ -379,12 +379,12 @@ pub unsafe fn tmux_main(mut argc: i32, mut argv: *mut *mut u8, _env: *mut *mut u
             && setlocale(LC_CTYPE, c!("C.UTF-8")).is_null()
         {
             if setlocale(LC_CTYPE, c!("")).is_null() {
-                eprintln!("invalid LC_ALL, LC_CTYPE or LANG");
+                c_eprintln!("invalid LC_ALL, LC_CTYPE or LANG");
                 std::process::exit(1);
             }
             let s: *mut u8 = nl_langinfo(CODESET).cast();
             if !strcaseeq_(s, "UTF-8") && !strcaseeq_(s, "UTF8") {
-                eprintln!("need UTF-8 locale (LC_CTYPE) but have {}", _s(s));
+                c_eprintln!("need UTF-8 locale (LC_CTYPE) but have {}", _s(s));
                 std::process::exit(1);
             }
         }
@@ -439,7 +439,7 @@ pub unsafe fn tmux_main(mut argc: i32, mut argv: *mut *mut u8, _env: *mut *mut u
                     CFG_QUIET.store(false, atomic::Ordering::Relaxed);
                 }
                 b'V' => {
-                    println!("tmux-rs {}", getversion());
+                    c_println!("tmux-rs {}", getversion());
                     std::process::exit(0);
                 }
                 b'l' => flags |= client_flag::LOGIN,
@@ -471,7 +471,7 @@ pub unsafe fn tmux_main(mut argc: i32, mut argv: *mut *mut u8, _env: *mut *mut u
 
         PTM_FD = getptmfd();
         if PTM_FD == -1 {
-            eprintln!("getptmfd failed!");
+            c_eprintln!("getptmfd failed!");
             std::process::exit(1);
         }
 
@@ -562,7 +562,7 @@ pub unsafe fn tmux_main(mut argc: i32, mut argv: *mut *mut u8, _env: *mut *mut u
             path = make_label(label.cast(), &raw mut cause);
             if path.is_null() {
                 if !cause.is_null() {
-                    eprintln!("{}", _s(cause));
+                    c_eprintln!("{}", _s(cause));
                     free(cause as _);
                 }
                 std::process::exit(1);

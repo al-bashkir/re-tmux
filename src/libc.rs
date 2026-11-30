@@ -151,6 +151,25 @@ macro_rules! errno {
 }
 pub(crate) use errno;
 
+/// `printf` with a newline. Like C stdio it ignores write errors, where
+/// `println!` panics (a nested client whose pty is gone gets EIO).
+macro_rules! c_println {
+    ($($arg:tt)*) => {{
+        use ::std::io::Write as _;
+        _ = writeln!(::std::io::stdout(), $($arg)*);
+    }};
+}
+pub(crate) use c_println;
+
+/// `fprintf(stderr, ...)` with a newline; ignores write errors as C does.
+macro_rules! c_eprintln {
+    ($($arg:tt)*) => {{
+        use ::std::io::Write as _;
+        _ = writeln!(::std::io::stderr(), $($arg)*);
+    }};
+}
+pub(crate) use c_eprintln;
+
 #[cfg(target_os = "linux")]
 #[expect(non_snake_case)]
 #[inline]

@@ -28,6 +28,7 @@
 mod libc;
 pub(crate) use crate::libc::errno;
 pub(crate) use crate::libc::*;
+pub(crate) use crate::libc::{c_eprintln, c_println};
 pub(crate) use crate::libc::{free_, memcpy_, memcpy__, streq_};
 
 // libevent2

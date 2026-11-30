@@ -9,6 +9,13 @@ disallowed-types = [
   { path = "std::ffi::c_char", replacement = "u8", reason = "c_char may be different types on different platforms" },
 ]
 
+disallowed-macros = [
+    { path = "std::println", reason = "panics on a write error; use c_println! (C stdio ignores it)" },
+    { path = "std::eprintln", reason = "panics on a write error; use c_eprintln! (C stdio ignores it)" },
+    { path = "std::print", reason = "panics on a write error" },
+    { path = "std::eprint", reason = "panics on a write error" },
+]
+
 disallowed-methods = [
     { path = "str::as_ptr", reason = "likely an error from refactoring" },
 ]

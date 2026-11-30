@@ -285,9 +285,9 @@ pub unsafe extern "C-unwind" fn client_main(
         }
         if fd == -1 {
             if errno!() == ECONNREFUSED {
-                eprintln!("no server running on {}", _s(SOCKET_PATH));
+                c_eprintln!("no server running on {}", _s(SOCKET_PATH));
             } else {
-                eprintln!(
+                c_eprintln!(
                     "error connecting to {} ({})",
                     _s(SOCKET_PATH),
                     strerror(errno!())
@@ -327,7 +327,7 @@ pub unsafe extern "C-unwind" fn client_main(
                 &raw mut cause,
             ) != 0
         {
-            eprintln!("{}", _s(cause));
+            c_eprintln!("{}", _s(cause));
             free_(cause);
             return 1;
         }
@@ -342,7 +342,7 @@ pub unsafe extern "C-unwind" fn client_main(
 
         if (*&raw const CLIENT_FLAGS).intersects(client_flag::CONTROLCONTROL) {
             if tcgetattr(STDIN_FILENO, &raw mut saved_tio) != 0 {
-                eprintln!("tcgetattr failed: {}", strerror(errno!()));
+                c_eprintln!("tcgetattr failed: {}", strerror(errno!()));
                 return 1;
             }
             cfmakeraw(&raw mut tio);
@@ -370,7 +370,7 @@ pub unsafe extern "C-unwind" fn client_main(
                 size += strlen(*argv.add(i as _)) + 1;
             }
             if size > MAX_IMSGSIZE - size_of::<msg_command>() {
-                eprintln!("command too long");
+                c_eprintln!("command too long");
                 return 1;
             }
             data = xmalloc(size_of::<msg_command>() + size).cast().as_ptr();
@@ -378,14 +378,14 @@ pub unsafe extern "C-unwind" fn client_main(
             (*data).argc = argc;
             // TODO this cast seems fishy
             if cmd_pack_argv(argc, argv, data.add(1).cast(), size) != 0 {
-                eprintln!("command too long");
+                c_eprintln!("command too long");
                 free_(data);
                 return 1;
             }
             size += size_of::<msg_command>();
 
             if proc_send(CLIENT_PEER, msg, -1, data as _, size) != 0 {
-                eprintln!("failed to send command");
+                c_eprintln!("failed to send command");
                 free_(data);
                 return 1;
             }
@@ -409,7 +409,7 @@ pub unsafe extern "C-unwind" fn client_main(
 
         if CLIENT_ATTACHED != 0 {
             if CLIENT_EXITREASON != client_exitreason::CLIENT_EXIT_NONE {
-                println!("[{}]", client_exit_message());
+                c_println!("[{}]", client_exit_message());
             }
 
             let ppid = getppid();
@@ -418,9 +418,9 @@ pub unsafe extern "C-unwind" fn client_main(
             }
         } else if (*&raw const CLIENT_FLAGS).intersects(client_flag::CONTROL) {
             if CLIENT_EXITREASON != client_exitreason::CLIENT_EXIT_NONE {
-                println!("%exit {}", client_exit_message());
+                c_println!("%exit {}", client_exit_message());
             } else {
-                println!("%exit");
+                c_println!("%exit");
             }
             // flush stdout (should already be flushed by println! macro)
             if (*&raw const CLIENT_FLAGS).intersects(client_flag::CONTROL_WAITEXIT) {
@@ -442,7 +442,7 @@ pub unsafe extern "C-unwind" fn client_main(
                 tcsetattr(STDOUT_FILENO, TCSAFLUSH, &raw mut saved_tio);
             }
         } else if CLIENT_EXITREASON != client_exitreason::CLIENT_EXIT_NONE {
-            eprintln!("{}", client_exit_message());
+            c_eprintln!("{}", client_exit_message());
         }
 
         CLIENT_EXITVAL
@@ -743,7 +743,7 @@ unsafe fn client_dispatch_wait(imsg: *mut imsg) {
                     fatalx("bad MSG_VERSION size");
                 }
 
-                eprintln!(
+                c_eprintln!(
                     "protocol version mismatch (client {}, server {})",
                     PROTOCOL_VERSION,
                     (*imsg).hdr.peerid & 0xff,
@@ -803,7 +803,7 @@ unsafe fn client_dispatch_wait(imsg: *mut imsg) {
             msgtype::MSG_WRITE => file_write_data(&raw mut CLIENT_FILES, imsg),
             msgtype::MSG_WRITE_CLOSE => file_write_close(&raw mut CLIENT_FILES, imsg),
             msgtype::MSG_OLDSTDERR | msgtype::MSG_OLDSTDIN | msgtype::MSG_OLDSTDOUT => {
-                eprintln!("server version is too old for client");
+                c_eprintln!("server version is too old for client");
                 proc_exit(CLIENT_PROC);
             }
             _ => (), // TODO

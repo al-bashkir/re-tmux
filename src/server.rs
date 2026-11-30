@@ -212,7 +212,7 @@ pub unsafe fn server_start(
             if let Err(err) =
                 std::fs::write(format!("server-panic-{}.txt", std::process::id()), err_str)
             {
-                eprintln!("error in panic handler! {err}");
+                c_eprintln!("error in panic handler! {err}");
             }
         }));
 
@@ -270,7 +270,7 @@ pub unsafe fn server_start(
                 (*c).exit_message = cause;
                 (*c).flags |= client_flag::EXIT;
             } else {
-                eprintln!("{}", _s(cause));
+                c_eprintln!("{}", _s(cause));
                 libc::exit(1);
             }
         }
