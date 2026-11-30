@@ -38,6 +38,8 @@ fn yyparse(ps: &mut cmd_parse_state) -> Result<Option<&'static mut cmd_parse_com
         Ok(cmds) => Ok(cmds),
         Err(parse_err) => {
             log_debug!("parsing error {parse_err:?}");
+            // C: yacc calls yyerror("syntax error"); the first error wins.
+            unsafe { yyerror_(&mut *ps.as_ptr(), format_args!("syntax error")) };
             Err(())
         }
     }
@@ -707,8 +709,7 @@ unsafe fn yyerror_(ps: &mut cmd_parse_state, args: std::fmt::Arguments) -> i32 {
 
         let pi = ps.input.as_mut().unwrap();
 
-        let mut error = args.to_string();
-        error.push('\0');
+        let error = args.to_string();
 
         ps.error = cmd_parse_get_error(pi.file, pi.line.load(atomic::Ordering::SeqCst), &error)
             .into_raw()

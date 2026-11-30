@@ -1360,7 +1360,11 @@ pub unsafe fn options_from_string(
             options_table_type::OPTIONS_TABLE_COMMAND => {
                 match cmd_parse_from_string(&cstr_to_str(value), None) {
                     Err(error) => {
-                        let cause = CString::new(cstr_to_str(error).into_owned()).unwrap();
+                        let cause = if error.is_null() {
+                            CString::default()
+                        } else {
+                            CString::new(cstr_to_str(error).into_owned()).unwrap_or_default()
+                        };
                         free_(error);
                         Err(cause)
                     }
