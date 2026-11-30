@@ -1183,7 +1183,7 @@ pub unsafe fn tty_window_offset1(
             } else if cy > (*w).sy - *sy {
                 *oy = (*w).sy - *sy;
             } else {
-                *oy = cy - *sy / 2;
+                *oy = (cy - *sy).wrapping_add(1);
             }
         }
 
