@@ -748,6 +748,7 @@ bitflags::bitflags! {
         const GRID_ATTR_UNDERSCORE_4 = 0x800;
         const GRID_ATTR_UNDERSCORE_5 = 0x1000;
         const GRID_ATTR_OVERLINE = 0x2000;
+        const GRID_ATTR_NOATTR = 0x4000;
     }
 }
 

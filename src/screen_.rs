@@ -667,8 +667,13 @@ pub unsafe fn screen_select_cell(s: *mut screen, dst: *mut grid_cell, src: *cons
             (*dst).bg = (*src).bg;
         }
         utf8_copy(&mut (*dst).data, &(*src).data);
-        (*dst).attr = (*src).attr;
         (*dst).flags = (*src).flags;
+
+        if (*dst).attr.intersects(grid_attr::GRID_ATTR_NOATTR) {
+            (*dst).attr |= (*src).attr & grid_attr::GRID_ATTR_CHARSET;
+        } else {
+            (*dst).attr |= (*src).attr;
+        }
     }
 }
 

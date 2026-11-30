@@ -245,16 +245,14 @@ pub unsafe fn style_parse(sy: *mut style, base: *const grid_cell, mut in_: *cons
                 } else if strcaseeq_(tmp, "none") {
                     (*sy).gc.attr = grid_attr::empty();
                 } else if end > 2 && strncasecmp(tmp, c!("no"), 2) == 0 {
-                    // "noattr" clears all the attributes but the character set.
-                    let value = if strcmp(tmp.add(2), c!("attr")) == 0 {
-                        grid_attr::from_bits_retain(0xffff) & !grid_attr::GRID_ATTR_CHARSET
+                    if strcmp(tmp.add(2), c!("attr")) == 0 {
+                        (*sy).gc.attr |= grid_attr::GRID_ATTR_NOATTR;
                     } else {
                         let Ok(value) = attributes_fromstring(&cstr_to_str(tmp.add(2))) else {
                             break 'error;
                         };
-                        value
-                    };
-                    (*sy).gc.attr &= !value;
+                        (*sy).gc.attr &= !value;
+                    }
                 } else if end > 6 && strncasecmp(tmp, c!("width="), 6) == 0 {
                     let Ok(n) = strtonum(tmp.add(6), 0, u32::MAX) else {
                         break 'error;
