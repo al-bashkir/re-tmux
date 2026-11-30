@@ -1084,6 +1084,9 @@ struct screen {
 }
 
 const SCREEN_WRITE_SYNC: i32 = 0x1;
+/// A floating pane overlaps the pane (valid only with SCREEN_WRITE_CHECKED_IF_OBSCURED).
+const SCREEN_WRITE_OBSCURED: i32 = 0x2;
+const SCREEN_WRITE_CHECKED_IF_OBSCURED: i32 = 0x4;
 
 // Screen write context.
 type screen_write_init_ctx_cb = Option<unsafe fn(*mut screen_write_ctx, *mut tty_ctx)>;
@@ -1905,6 +1908,8 @@ bitflags::bitflags! {
         const TTY_CTX_CELL_DRAW_LINE = 0x20;
         /// Reset the cached cursor position after the cell.
         const TTY_CTX_CELL_INVALIDATE = 0x40;
+        /// A floating pane overlaps the pane.
+        const TTY_CTX_PANE_OBSCURED = 0x80;
     }
 }
 
