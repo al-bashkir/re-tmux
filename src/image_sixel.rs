@@ -36,6 +36,8 @@ pub struct sixel_image {
     ra_y: u32,
 
     colours: Vec<u32>,
+    /// The highest colour register used by the data plus one (it may be undefined).
+    used_colours: u32,
     /// The P2 parameter of the DCS, passed on when the image is printed.
     p2: u32,
     dx: u32,
@@ -194,6 +196,9 @@ unsafe fn sixel_parse_colour(si: *mut sixel_image, cp: *const u8, end: *const u8
         if c > SIXEL_COLOUR_REGISTERS {
             log_debug!("sixel_parse_colour: too many colours");
             return null_mut();
+        }
+        if (*si).used_colours <= c {
+            (*si).used_colours = c + 1;
         }
         (*si).dc = c + 1;
         if endptr.cast_const() == last || *endptr != b';' {
@@ -457,6 +462,7 @@ pub unsafe fn sixel_scale(
         (*new).xpixel = xpixel;
         (*new).ypixel = ypixel;
         (*new).p2 = (*si).p2;
+        (*new).used_colours = (*si).used_colours;
 
         (*new).set_ra = (*si).set_ra;
         // Clamp to the slice end, subtract the slice origin and resize.
@@ -556,14 +562,16 @@ fn sixel_print_compress_colors(
 
 /// Encode a `width` x `height` image as a sixel DCS string with P2 `p2`, and
 /// the raster attributes `ra` if there are any. `pixel` gives the colour
-/// register plus one at each position (0 for no colour) and `colours` the
-/// register definitions.
+/// register plus one at each position (0 for no colour), `colours` the
+/// register definitions and `used_colours` the number of registers the pixels
+/// can use (which may be more than `colours`).
 fn sixel_print_data(
     width: u32,
     height: u32,
     p2: u32,
     ra: Option<(u32, u32)>,
     colours: &[u32],
+    used_colours: u32,
     pixel: impl Fn(u32, u32) -> u32,
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(8192);
@@ -587,7 +595,7 @@ fn sixel_print_data(
     }
 
     let mut chunks: Vec<sixel_chunk> = std::iter::repeat_with(Default::default)
-        .take(colours.len())
+        .take(used_colours as usize)
         .collect();
     let mut active = Vec::new();
     for y in (0..height).step_by(6) {
@@ -629,15 +637,22 @@ pub(crate) unsafe fn sixel_print(
             &(*si).colours
         };
 
-        if colours.is_empty() {
+        let used_colours = (*si).used_colours;
+        if used_colours == 0 {
             return null_mut();
         }
 
         // SAFETY: pixel only reads inside the image, sixel_get_pixel checks the bounds.
         let ra = (*si).set_ra.then_some(((*si).ra_x, (*si).ra_y));
-        let out = sixel_print_data((*si).x, (*si).y, (*si).p2, ra, colours, |x, y| {
-            sixel_get_pixel(si, x, y)
-        });
+        let out = sixel_print_data(
+            (*si).x,
+            (*si).y,
+            (*si).p2,
+            ra,
+            colours,
+            used_colours,
+            |x, y| sixel_get_pixel(si, x, y),
+        );
 
         let buf: *mut u8 = xmalloc(out.len() + 1).as_ptr().cast();
         std::ptr::copy_nonoverlapping(out.as_ptr(), buf, out.len());
@@ -695,16 +710,29 @@ unsafe fn sixel_to_screen(si: *mut sixel_image) -> *mut screen {
 mod tests {
     use super::*;
 
-    /// Print a grid of colour registers plus one (0 for none) with `n` registers.
-    fn print_grid(grid: &[&[u32]], n: usize, height: u32) -> Vec<u8> {
+    /// Print a grid of colour registers plus one (0 for none) with `n` defined
+    /// registers and `used` registers in use.
+    fn print_grid_used(grid: &[&[u32]], n: usize, used: u32, height: u32) -> Vec<u8> {
         let width = grid.first().map_or(0, |row| row.len()) as u32;
         let colours = vec![0x0200_0000; n];
-        sixel_print_data(width, height, 0, Some((width, height)), &colours, |x, y| {
-            grid.get(y as usize)
-                .and_then(|row| row.get(x as usize))
-                .copied()
-                .unwrap_or(0)
-        })
+        sixel_print_data(
+            width,
+            height,
+            0,
+            Some((width, height)),
+            &colours,
+            used,
+            |x, y| {
+                grid.get(y as usize)
+                    .and_then(|row| row.get(x as usize))
+                    .copied()
+                    .unwrap_or(0)
+            },
+        )
+    }
+
+    fn print_grid(grid: &[&[u32]], n: usize, height: u32) -> Vec<u8> {
+        print_grid_used(grid, n, n as u32, height)
     }
 
     fn repeat(count: u32, ch: u8) -> Vec<u8> {
@@ -775,13 +803,13 @@ mod tests {
 
     #[test]
     fn p2_and_raster_attributes_are_optional() {
-        let out = sixel_print_data(2, 6, 1, None, &[0x0200_0000], |_, _| 1);
+        let out = sixel_print_data(2, 6, 1, None, &[0x0200_0000], 1, |_, _| 1);
         assert!(
             out.starts_with(b"\x1bP0;1q#0;1;0;0;0"),
             "{:?}",
             String::from_utf8_lossy(&out)
         );
-        let out = sixel_print_data(2, 6, 0, Some((2, 3)), &[0x0200_0000], |_, _| 1);
+        let out = sixel_print_data(2, 6, 0, Some((2, 3)), &[0x0200_0000], 1, |_, _| 1);
         assert!(
             out.starts_with(b"\x1bP0;0q\"1;1;2;3#0"),
             "{:?}",
@@ -797,6 +825,35 @@ mod tests {
             "{:?}",
             String::from_utf8_lossy(&out)
         );
+    }
+
+    #[test]
+    fn undefined_register_in_use_is_printed() {
+        // Register 2 has no definition but the pixels use it: it still gets a chunk.
+        let out = print_grid_used(&[&[3, 3]], 1, 3, 1);
+        assert!(
+            out.ends_with(b"#0;1;0;0;0#2@@\x1b\\"),
+            "{:?}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+
+    #[test]
+    fn parsed_image_counts_used_registers() {
+        let src = b"q#0;2;100;0;0#3~~~";
+        // SAFETY: src is valid for its length and the image and buffer are freed once.
+        unsafe {
+            let si = sixel_parse(src.as_ptr(), src.len(), 0, 1, 1);
+            assert!(!si.is_null());
+            assert_eq!(((*si).colours.len(), (*si).used_colours), (1, 4));
+            let mut size = 0;
+            let buf = sixel_print(si, null_mut(), &raw mut size);
+            assert!(!buf.is_null());
+            let printed = std::slice::from_raw_parts(buf, size);
+            assert!(printed.ends_with(b"#3~~~\x1b\\"));
+            free_(buf);
+            sixel_free(si);
+        }
     }
 
     #[test]
