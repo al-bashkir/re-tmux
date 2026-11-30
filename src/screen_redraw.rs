@@ -120,7 +120,11 @@ pub unsafe fn screen_redraw_pane_border(
         let pane_status = (*ctx).pane_status;
         let pane_scrollbars = (*ctx).pane_scrollbars;
         let mut sb_w = 0;
-        let sb_pos = (*ctx).pane_scrollbars_pos;
+        let sb_pos = if pane_scrollbars != 0 {
+            (*ctx).pane_scrollbars_pos
+        } else {
+            0
+        };
 
         // Inside pane
         if px >= (*wp).xoff && px < ex && py >= (*wp).yoff && py < ey {
@@ -154,22 +158,28 @@ pub unsafe fn screen_redraw_pane_border(
                 {
                     return screen_redraw_border_type::SCREEN_REDRAW_BORDER_RIGHT;
                 }
-                if (*wp).xoff.wrapping_sub(sb_w) != 0
-                    && px == (*wp).xoff.wrapping_sub(sb_w).wrapping_sub(1)
-                    && (!hsplit || py > (*wp).sy / 2)
-                {
-                    return screen_redraw_border_type::SCREEN_REDRAW_BORDER_LEFT;
+                if (*wp).xoff.wrapping_sub(sb_w) != 0 {
+                    if px == (*wp).xoff.wrapping_sub(sb_w).wrapping_sub(1)
+                        && (!hsplit || py > (*wp).sy / 2)
+                    {
+                        return screen_redraw_border_type::SCREEN_REDRAW_BORDER_LEFT;
+                    }
+                    if px == ((*wp).xoff + (*wp).sx + sb_w).wrapping_sub(1) {
+                        return screen_redraw_border_type::SCREEN_REDRAW_BORDER_RIGHT;
+                    }
                 }
             } else {
-                // sb_pos == PANE_SCROLLBARS_RIGHT
+                // sb_pos == PANE_SCROLLBARS_RIGHT or disabled
                 if (*wp).xoff == 0 && px == (*wp).sx + sb_w && (!hsplit || py <= (*wp).sy / 2) {
                     return screen_redraw_border_type::SCREEN_REDRAW_BORDER_RIGHT;
                 }
-                if (*wp).xoff != 0
-                    && px == (*wp).xoff.wrapping_sub(1)
-                    && (!hsplit || py > (*wp).sy / 2)
-                {
-                    return screen_redraw_border_type::SCREEN_REDRAW_BORDER_LEFT;
+                if (*wp).xoff != 0 {
+                    if px == (*wp).xoff.wrapping_sub(1) && (!hsplit || py > (*wp).sy / 2) {
+                        return screen_redraw_border_type::SCREEN_REDRAW_BORDER_LEFT;
+                    }
+                    if px == (*wp).xoff + (*wp).sx + sb_w {
+                        return screen_redraw_border_type::SCREEN_REDRAW_BORDER_RIGHT;
+                    }
                 }
             }
         }
