@@ -3812,13 +3812,15 @@ pub unsafe fn server_client_print(c: *mut client, parse: i32, evb: *mut evbuffer
                     size,
                     vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE | vis_flags::VIS_NOSLASH,
                 );
-                // log_debug("%s: %s", __func__, msg);
+            } else if size == 0 {
+                msg = c!("").cast_mut();
             } else {
                 msg = EVBUFFER_DATA(evb).cast();
                 if *msg.add(size - 1) != b'\0' {
                     evbuffer_add(evb, c!("").cast(), 1);
                 }
             }
+            log_debug!("server_client_print: {}", _s(msg));
 
             if c.is_null() {
                 break 'out;
@@ -3868,7 +3870,7 @@ pub unsafe fn server_client_print(c: *mut client, parse: i32, evb: *mut evbuffer
                 size = EVBUFFER_LENGTH(evb);
                 if size != 0 {
                     let line = EVBUFFER_DATA(evb);
-                    window_copy_add!(wp, 1, "{:1$}", _s(line), size);
+                    window_copy_add!(wp, 1, "{:.1$}", _s(line), size);
                 }
             } else {
                 window_copy_add!(wp, 0, "{}", _s(msg));
