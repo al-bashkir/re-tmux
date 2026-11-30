@@ -1985,13 +1985,14 @@ unsafe fn tty_keys_device_attributes(
             if 3 + i == len {
                 return 1;
             }
-            if *buf.add(3 + i) == b'c' {
+            if (*buf.add(3 + i)).is_ascii_lowercase() {
                 found = true;
                 break;
             }
             tmp[i] = *buf.add(3 + i);
         }
-        if !found {
+        // Only accept c, so a reply of another kind (such as a theme report) is not taken for DA.
+        if !found || *buf.add(3 + i) != b'c' {
             return -1;
         }
         tmp[i] = b'\0';
@@ -2090,13 +2091,14 @@ unsafe fn tty_keys_device_attributes2(
             if 3 + i == len {
                 return 1;
             }
-            if *buf.add(3 + i) == b'c' {
+            if (*buf.add(3 + i)).is_ascii_lowercase() {
                 found = true;
                 break;
             }
             tmp[i] = *buf.add(3 + i);
         }
-        if !found {
+        // Only accept c, so a reply of another kind (such as a theme report) is not taken for DA.
+        if !found || *buf.add(3 + i) != b'c' {
             return -1;
         }
         tmp[i] = b'\0';
@@ -2355,6 +2357,36 @@ mod tests {
             let rc = tty_keys_winsz(&raw mut t, input.as_ptr(), input.len(), &raw mut size);
             (rc, size, t)
         }
+    }
+
+    /// Run `tty_keys_device_attributes` or the secondary one on `input`: the return value.
+    fn da(input: &[u8], secondary: bool) -> i32 {
+        // SAFETY: an all-zero tty and client are blank; only the parser is run, and the tests only
+        // use input which it does not accept or which is partial (it does not touch the terminal).
+        unsafe {
+            let mut c: client = zeroed();
+            let mut t: tty = zeroed();
+            t.client = &raw mut c;
+            let mut size = 99;
+            if secondary {
+                tty_keys_device_attributes2(&raw mut t, input.as_ptr(), input.len(), &raw mut size)
+            } else {
+                tty_keys_device_attributes(&raw mut t, input.as_ptr(), input.len(), &raw mut size)
+            }
+        }
+    }
+
+    #[test]
+    fn da_ends_in_c_only() {
+        // A theme report ends in n, not c: not a device attributes reply.
+        assert_eq!(da(b"\x1b[?997;1n", false), -1);
+        assert_eq!(da(b"\x1b[>997;1n", true), -1);
+        // Any other lower case letter is not either.
+        assert_eq!(da(b"\x1b[?62;4x", false), -1);
+        assert_eq!(da(b"\x1b[>1;2;3z", true), -1);
+        // Still waiting for the c.
+        assert_eq!(da(b"\x1b[?62;4", false), 1);
+        assert_eq!(da(b"\x1b[>1;2", true), 1);
     }
 
     #[test]
