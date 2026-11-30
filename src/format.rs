@@ -848,13 +848,9 @@ pub unsafe fn format_cb_window_layout(ft: *mut format_tree) -> format_table_type
         }
 
         if !(*w).saved_layout_root.is_null() {
-            return layout_dump(w, (*w).saved_layout_root)
-                .map(Into::into)
-                .unwrap_or_default();
+            return layout_dump(w, (*w).saved_layout_root).map_or_default(Into::into);
         }
-        layout_dump(w, (*w).layout_root)
-            .map(Into::into)
-            .unwrap_or_default()
+        layout_dump(w, (*w).layout_root).map_or_default(Into::into)
     }
 }
 
@@ -867,9 +863,7 @@ pub unsafe fn format_cb_window_visible_layout(ft: *mut format_tree) -> format_ta
             return format_table_type::None;
         }
 
-        layout_dump(w, (*w).layout_root)
-            .map(Into::into)
-            .unwrap_or_default()
+        layout_dump(w, (*w).layout_root).map_or_default(Into::into)
     }
 }
 

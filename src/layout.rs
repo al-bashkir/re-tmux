@@ -310,8 +310,8 @@ pub unsafe fn layout_fix_panes(w: *mut window, skip: *mut window_pane) {
                 continue;
             }
 
-            (*wp).xoff = (*lc).xoff as i32;
-            (*wp).yoff = (*lc).yoff as i32;
+            (*wp).xoff = (*lc).xoff;
+            (*wp).yoff = (*lc).yoff;
             let mut sx = (*lc).sx;
             let mut sy = (*lc).sy;
 

@@ -433,9 +433,9 @@ unsafe fn layout_construct_cell(
 }
 
 /// Given a character string layout, recursively construct cells. Possible results:
-///  *lc LAYOUT_WINDOWPANE, no children
-///  *lc LAYOUT_LEFTRIGHT or LAYOUT_TOPBOTTOM, with children
-///  *floating_lc LAYOUT_FLOATING, with children
+///  `*lc` `LAYOUT_WINDOWPANE`, no children
+///  `*lc` `LAYOUT_LEFTRIGHT` or `LAYOUT_TOPBOTTOM`, with children
+///  `*floating_lc` `LAYOUT_FLOATING`, with children
 /// Return 0 on success or -1 on error (the cells made are freed).
 unsafe fn layout_construct(
     lcparent: *mut layout_cell,

@@ -26,7 +26,7 @@ pub const EVLOOP_NO_EXIT_ON_EMPTY: i32 = 0x04;
 pub const EVLOOP_NONBLOCK: i32 = 0x02;
 pub const EVLOOP_ONCE: i32 = 0x01;
 
-/// What a bufferevent error callback gets for an error (BEV_EVENT_ERROR).
+/// What a bufferevent error callback gets for an error (`BEV_EVENT_ERROR`).
 pub const EVBUFFER_ERROR: i16 = 0x20;
 pub const EV_CLOSED: i16 = 0x80;
 pub const EV_ET: i16 = 0x20;
