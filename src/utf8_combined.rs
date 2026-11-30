@@ -220,8 +220,9 @@ mod tests {
         assert!(!should_combine(0x1F400, 0x1F44D));
         assert!(!should_combine(0x1F3FB, 0x1F44A));
         assert!(!should_combine(0x1F44D, 0x1F3FB));
-        // U+1F483 is added by a later upstream commit (1f2210a3).
-        assert!(!should_combine(0x1F3FC, 0x1F483));
+        // U+1F483 takes a tone since upstream 1f2210a3; U+1F484 does not.
+        assert!(should_combine(0x1F3FC, 0x1F483));
+        assert!(!should_combine(0x1F3FC, 0x1F484));
     }
 
     #[test]
