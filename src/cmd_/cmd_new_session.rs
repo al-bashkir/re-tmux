@@ -127,7 +127,7 @@ unsafe fn cmd_new_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
                         args_has(args, 'D'),
                         args_has(args, 'X'),
                         false,
-                        null(),
+                        args_get(args, b'c'),
                         args_has(args, 'E'),
                         args_get(args, b'f'),
                     );
