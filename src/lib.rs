@@ -1888,6 +1888,26 @@ struct tty {
 type tty_ctx_redraw_cb = Option<unsafe fn(*const tty_ctx)>;
 type tty_ctx_set_client_cb = Option<unsafe fn(*mut tty_ctx, *mut client) -> i32>;
 
+bitflags::bitflags! {
+    /// Special values of a `tty_ctx`.
+    #[repr(transparent)]
+    #[derive(Copy, Clone)]
+    struct tty_ctx_flags: i32 {
+        /// The cells come from a wrapped line.
+        const TTY_CTX_WRAPPED = 0x1;
+        /// Send the command even when the pane is not visible (passthrough when allow-passthrough
+        /// is "all").
+        const TTY_CTX_INVISIBLE_PANES = 0x2;
+        /// The window is bigger than the client.
+        const TTY_CTX_WINDOW_BIGGER = 0x4;
+        const TTY_CTX_SYNC = 0x8;
+        const TTY_CTX_OVERLAY_SYNC = 0x10;
+        const TTY_CTX_CELL_DRAW_LINE = 0x20;
+        /// Reset the cached cursor position after the cell.
+        const TTY_CTX_CELL_INVALIDATE = 0x40;
+    }
+}
+
 #[repr(C)]
 struct tty_ctx {
     s: *mut screen,
@@ -1897,13 +1917,11 @@ struct tty_ctx {
     arg: *mut c_void,
 
     cell: *const grid_cell,
-    wrapped: bool,
+    flags: tty_ctx_flags,
 
     num: u32,
     ptr: *mut c_void,
     ptr2: *mut c_void,
-
-    allow_invisible_panes: i32,
 
     // Cursor and region position before the screen was updated - this is
     // where the command should be applied; the values in the screen have
@@ -1930,7 +1948,6 @@ struct tty_ctx {
     palette: *const colour_palette,
 
     // Containing region (usually window) offset and size.
-    bigger: i32,
     wox: u32,
     woy: u32,
     wsx: u32,

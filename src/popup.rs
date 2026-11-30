@@ -135,7 +135,6 @@ pub unsafe fn popup_set_client_cb(ttyctx: *mut tty_ctx, c: *mut client) -> i32 {
             return 0;
         }
 
-        (*ttyctx).bigger = 0;
         (*ttyctx).wox = 0;
         (*ttyctx).woy = 0;
         (*ttyctx).wsx = (*c).tty.sx;
@@ -162,6 +161,7 @@ pub unsafe fn popup_init_ctx_cb(ctx: *mut screen_write_ctx, ttyctx: *mut tty_ctx
         let pd = (*ctx).arg.cast::<popup_data>();
 
         memcpy__(&raw mut (*ttyctx).defaults, &raw const (*pd).defaults);
+        (*ttyctx).flags &= !tty_ctx_flags::TTY_CTX_WINDOW_BIGGER;
         (*ttyctx).palette = &raw const (*pd).palette;
         (*ttyctx).redraw_cb = Some(popup_redraw_cb);
         (*ttyctx).set_client_cb = Some(popup_set_client_cb);

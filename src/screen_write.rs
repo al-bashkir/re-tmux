@@ -130,7 +130,7 @@ unsafe fn screen_write_set_client_cb(ttyctx: *mut tty_ctx, c: *mut client) -> i3
     unsafe {
         let wp: *mut window_pane = (*ttyctx).arg.cast();
 
-        if (*ttyctx).allow_invisible_panes != 0 {
+        if (*ttyctx).flags.intersects(tty_ctx_flags::TTY_CTX_INVISIBLE_PANES) {
             if session_has((*c).session, (*wp).window) {
                 return 1;
             }
@@ -159,13 +159,18 @@ unsafe fn screen_write_set_client_cb(ttyctx: *mut tty_ctx, c: *mut client) -> i3
             return -1;
         }
 
-        (*ttyctx).bigger = tty_window_offset(
+        if tty_window_offset(
             &raw mut (*c).tty,
             &raw mut (*ttyctx).wox,
             &raw mut (*ttyctx).woy,
             &raw mut (*ttyctx).wsx,
             &raw mut (*ttyctx).wsy,
-        );
+        ) != 0
+        {
+            (*ttyctx).flags |= tty_ctx_flags::TTY_CTX_WINDOW_BIGGER;
+        } else {
+            (*ttyctx).flags &= !tty_ctx_flags::TTY_CTX_WINDOW_BIGGER;
+        }
 
         (*ttyctx).rxoff = (*wp).xoff as u32;
         (*ttyctx).xoff = (*wp).xoff as u32;
@@ -223,14 +228,15 @@ unsafe fn screen_write_initctx(ctx: *mut screen_write_ctx, ttyctx: *mut tty_ctx,
             // only use synchronized updates if requested (commands that
             // move the cursor); for other panes, always use it, since the
             // cursor will have to move.
-            if !(*ctx).wp.is_null() {
-                if (*ctx).wp != (*(*(*ctx).wp).window).active {
-                    (*ttyctx).num = 1;
-                } else {
-                    (*ttyctx).num = sync as u32;
-                }
+            if !(*ctx).wp.is_null() && (*ctx).wp != (*(*(*ctx).wp).window).active {
+                (*ttyctx).flags |= tty_ctx_flags::TTY_CTX_SYNC;
             } else {
-                (*ttyctx).num = 0x10 | (sync as u32);
+                if (*ctx).wp.is_null() {
+                    (*ttyctx).flags |= tty_ctx_flags::TTY_CTX_OVERLAY_SYNC;
+                }
+                if sync != 0 {
+                    (*ttyctx).flags |= tty_ctx_flags::TTY_CTX_SYNC;
+                }
             }
             tty_write(tty_cmd_syncstart, ttyctx);
             (*ctx).flags |= SCREEN_WRITE_SYNC;
@@ -649,11 +655,14 @@ pub unsafe fn screen_write_fast_copy(
                     break;
                 }
                 grid_view_set_cell((*s).grid, (*s).cx, (*s).cy, &gc);
-                if !wp.is_null() {
-                    ttyctx.cell = &gc;
-                    tty_write(tty_cmd_cell, &raw mut ttyctx);
-                    ttyctx.ocx += 1;
+                if wp.is_null() {
+                    (*s).cx += 1;
+                    continue;
                 }
+                ttyctx.cell = &gc;
+                ttyctx.flags &= tty_ctx_flags::TTY_CTX_OVERLAY_SYNC | tty_ctx_flags::TTY_CTX_SYNC;
+                tty_write(tty_cmd_cell, &raw mut ttyctx);
+                ttyctx.ocx += 1;
                 (*s).cx += 1;
             }
             (*s).cy += 1;
@@ -2080,7 +2089,9 @@ pub unsafe fn screen_write_collect_flush(ctx: *mut screen_write_ctx, scroll_only
                 } else {
                     screen_write_initctx(ctx, &raw mut ttyctx, 0);
                     ttyctx.cell = &(*ci).gc;
-                    ttyctx.wrapped = (*ci).wrapped;
+                    if (*ci).wrapped {
+                        ttyctx.flags |= tty_ctx_flags::TTY_CTX_WRAPPED;
+                    }
                     ttyctx.ptr = (*cl).data.add((*ci).x as usize).cast();
                     ttyctx.num = (*ci).used;
                     tty_write(tty_cmd_cells, &raw mut ttyctx);
@@ -2416,7 +2427,9 @@ pub unsafe fn screen_write_cell(ctx: *mut screen_write_ctx, gc: *const grid_cell
             } else {
                 ttyctx.cell = gc;
             }
-            ttyctx.num = if redraw { 2 } else { 0 };
+            if redraw {
+                ttyctx.flags |= tty_ctx_flags::TTY_CTX_CELL_DRAW_LINE;
+            }
             tty_write(tty_cmd_cell, &raw mut ttyctx);
         }
     }
@@ -2533,7 +2546,9 @@ pub unsafe fn screen_write_combine(ctx: *mut screen_write_ctx, gc: *const grid_c
         screen_write_set_cursor(ctx, cx as i32 - n as i32, cy as i32);
         screen_write_initctx(ctx, &raw mut ttyctx, 0);
         ttyctx.cell = &raw const last;
-        ttyctx.num = force_wide; // reset cached cursor position
+        if force_wide != 0 {
+            ttyctx.flags |= tty_ctx_flags::TTY_CTX_CELL_INVALIDATE;
+        }
         tty_write(tty_cmd_cell, &raw mut ttyctx);
         screen_write_set_cursor(ctx, cx as i32, cy as i32);
 
@@ -2646,9 +2661,11 @@ pub unsafe fn screen_write_rawstring(
         let mut ttyctx: tty_ctx = zeroed();
 
         screen_write_initctx(ctx, &raw mut ttyctx, 0);
+        if allow_invisible_panes != 0 {
+            ttyctx.flags |= tty_ctx_flags::TTY_CTX_INVISIBLE_PANES;
+        }
         ttyctx.ptr = str.cast();
         ttyctx.num = len;
-        ttyctx.allow_invisible_panes = allow_invisible_panes;
 
         tty_write(tty_cmd_rawstring, &raw mut ttyctx);
     }

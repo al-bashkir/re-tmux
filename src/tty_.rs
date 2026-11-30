@@ -1306,7 +1306,7 @@ pub unsafe fn tty_is_visible(
         let xoff = (*ctx).rxoff + px;
         let yoff = (*ctx).ryoff + py;
 
-        if (*ctx).bigger == 0 {
+        if !(*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER) {
             true
         } else if xoff + nx <= (*ctx).wox
             || xoff >= (*ctx).wox + (*ctx).wsx
@@ -1678,9 +1678,9 @@ pub unsafe fn tty_draw_pane(tty: *mut tty, ctx: *const tty_ctx, py: u32) {
         let mut rx: u32 = 0;
         let mut ry: u32 = 0;
 
-        // log_debug("%s: %s %u %d", __func__, (*(*tty).client).name, py, (*ctx).bigger);
+        // log_debug("%s: %s %u", __func__, (*(*tty).client).name, py);
 
-        if (*ctx).bigger == 0 {
+        if !(*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER) {
             tty_draw_line_visible(
                 tty,
                 s,
@@ -1807,13 +1807,18 @@ pub unsafe fn tty_set_client_cb(ttyctx: *mut tty_ctx, c: *mut client) -> i32 {
         }
 
         // Set the properties relevant to the current client.
-        (*ttyctx).bigger = tty_window_offset(
+        if tty_window_offset(
             &raw mut (*c).tty,
             &raw mut (*ttyctx).wox,
             &raw mut (*ttyctx).woy,
             &raw mut (*ttyctx).wsx,
             &raw mut (*ttyctx).wsy,
-        );
+        ) != 0
+        {
+            (*ttyctx).flags |= tty_ctx_flags::TTY_CTX_WINDOW_BIGGER;
+        } else {
+            (*ttyctx).flags &= !tty_ctx_flags::TTY_CTX_WINDOW_BIGGER;
+        }
 
         (*ttyctx).yoff = (*wp).yoff as u32;
         (*ttyctx).ryoff = (*wp).yoff as u32;
@@ -1847,7 +1852,7 @@ pub unsafe fn tty_draw_images(c: *mut client, wp: *mut window_pane, s: *mut scre
             ttyctx.ptr = im.cast();
             ttyctx.arg = wp.cast();
             ttyctx.set_client_cb = Some(tty_set_client_cb);
-            ttyctx.allow_invisible_panes = 1;
+            ttyctx.flags |= tty_ctx_flags::TTY_CTX_INVISIBLE_PANES;
             tty_write_one(tty_cmd_sixelimage, c, &raw mut ttyctx);
         }
     }
@@ -1898,7 +1903,7 @@ pub unsafe fn tty_client_ready(ctx: *const tty_ctx, c: *mut client) -> bool {
 
         // If invisible panes are allowed (used for passthrough), don't care if
         // redrawing or frozen.
-        if (*ctx).allow_invisible_panes != 0 {
+        if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_INVISIBLE_PANES) {
             return true;
         }
 
@@ -1954,7 +1959,7 @@ pub unsafe fn tty_cmd_insertcharacter(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
         let c = (*tty).client;
 
-        if (*ctx).bigger != 0
+        if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
             || !tty_full_width(tty, ctx)
             || tty_fake_bce(tty, &(*ctx).defaults, (*ctx).bg)
             || (!tty_term_has((*tty).term, tty_code_code::TTYC_ICH)
@@ -1988,7 +1993,7 @@ pub unsafe fn tty_cmd_deletecharacter(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
         let c = (*tty).client;
 
-        if (*ctx).bigger != 0
+        if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
             || !tty_full_width(tty, ctx)
             || tty_fake_bce(tty, &raw const (*ctx).defaults, (*ctx).bg)
             || (!tty_term_has((*tty).term, tty_code_code::TTYC_DCH)
@@ -2036,7 +2041,7 @@ pub unsafe fn tty_cmd_insertline(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
         let c = (*tty).client;
 
-        if (*ctx).bigger != 0
+        if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
             || !tty_full_width(tty, ctx)
             || tty_fake_bce(tty, &raw const (*ctx).defaults, (*ctx).bg)
             || !tty_term_has((*tty).term, tty_code_code::TTYC_CSR)
@@ -2076,7 +2081,7 @@ pub unsafe fn tty_cmd_deleteline(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
         let c = (*tty).client;
 
-        if (*ctx).bigger != 0
+        if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
             || !tty_full_width(tty, ctx)
             || tty_fake_bce(tty, &raw const (*ctx).defaults, (*ctx).bg)
             || !tty_term_has((*tty).term, tty_code_code::TTYC_CSR)
@@ -2167,7 +2172,7 @@ pub unsafe fn tty_cmd_reverseindex(tty: *mut tty, ctx: *const tty_ctx) {
             return;
         }
 
-        if (*ctx).bigger != 0
+        if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
             || (!tty_full_width(tty, ctx) && !tty_use_margin(tty))
             || tty_fake_bce(tty, &raw const (*ctx).defaults, 8)
             || !tty_term_has((*tty).term, tty_code_code::TTYC_CSR)
@@ -2210,7 +2215,7 @@ unsafe fn tty_cmd_linefeed(tty: *mut tty, ctx: *const tty_ctx) {
             return;
         }
 
-        if (*ctx).bigger != 0
+        if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
             || (!tty_full_width(tty, ctx) && !tty_use_margin(tty))
             || tty_fake_bce(tty, &raw const (*ctx).defaults, 8)
             || !tty_term_has((*tty).term, tty_code_code::TTYC_CSR)
@@ -2256,7 +2261,7 @@ pub unsafe fn tty_cmd_scrollup(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
         let c = (*tty).client;
 
-        if (*ctx).bigger != 0
+        if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
             || (!tty_full_width(tty, ctx) && !tty_use_margin(tty))
             || tty_fake_bce(tty, &raw const (*ctx).defaults, 8)
             || !tty_term_has((*tty).term, tty_code_code::TTYC_CSR)
@@ -2303,7 +2308,7 @@ pub unsafe fn tty_cmd_scrolldown(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
         let c = (*tty).client;
 
-        if (*ctx).bigger != 0
+        if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
             || (!tty_full_width(tty, ctx) && !tty_use_margin(tty))
             || tty_fake_bce(tty, &raw const (*ctx).defaults, 8)
             || !tty_term_has((*tty).term, tty_code_code::TTYC_CSR)
@@ -2419,7 +2424,7 @@ pub unsafe fn tty_cmd_clearscreen(tty: *mut tty, ctx: *const tty_ctx) {
 
 pub unsafe fn tty_cmd_alignmenttest(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
-        if (*ctx).bigger != 0 {
+        if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER) {
             (*ctx).redraw_cb.unwrap()(ctx);
             return;
         }
@@ -2458,7 +2463,7 @@ pub unsafe fn tty_cmd_cell(tty: *mut tty, ctx: *const tty_ctx) {
             return;
         }
 
-        if (*ctx).num == 2 {
+        if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_CELL_DRAW_LINE) {
             tty_draw_line_visible(
                 tty,
                 s,
@@ -2513,7 +2518,7 @@ pub unsafe fn tty_cmd_cell(tty: *mut tty, ctx: *const tty_ctx) {
             (*(*ctx).s).hyperlinks,
         );
 
-        if (*ctx).num == 1 {
+        if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_CELL_INVALIDATE) {
             tty_invalidate(tty);
         }
     }
@@ -2527,11 +2532,11 @@ pub unsafe fn tty_cmd_cells(tty: *mut tty, ctx: *const tty_ctx) {
             return;
         }
 
-        if (*ctx).bigger != 0
+        if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
             && ((*ctx).xoff + (*ctx).ocx < (*ctx).wox
                 || (*ctx).xoff + (*ctx).ocx + (*ctx).num > (*ctx).wox + (*ctx).wsx)
         {
-            if !(*ctx).wrapped
+            if !(*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WRAPPED)
                 || !tty_full_width(tty, ctx)
                 || ((*(*tty).term).flags.intersects(term_flags::TERM_NOAM))
                 || (*ctx).xoff + (*ctx).ocx != 0
@@ -2698,20 +2703,19 @@ pub unsafe fn tty_cmd_sixelimage(tty: *mut tty, ctx: *const tty_ctx) {
 
 pub unsafe fn tty_cmd_syncstart(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
-        if (*ctx).num == 0x11 {
-            /*
-             * This is an overlay and a command that moves the cursor so
-             * start synchronized updates.
-             */
+        let c = (*tty).client;
+        let flags = (*ctx).flags;
+
+        if flags.contains(tty_ctx_flags::TTY_CTX_OVERLAY_SYNC | tty_ctx_flags::TTY_CTX_SYNC) {
+            // This is an overlay and a command that moves the cursor so start synchronized
+            // updates.
             tty_sync_start(tty);
-        } else if !(*ctx).num & 0x10 != 0
-            && ((*ctx).num != 0 || (*(*tty).client).overlay_draw.is_some())
-        {
-            tty_sync_start(tty);
-        } /*
-         * This is a pane. If there is an overlay, always start;
-         * otherwise, only if requested.
-         */
+        } else if !flags.intersects(tty_ctx_flags::TTY_CTX_OVERLAY_SYNC) {
+            // This is a pane. If there is an overlay, always start; otherwise, only if requested.
+            if flags.intersects(tty_ctx_flags::TTY_CTX_SYNC) || (*c).overlay_draw.is_some() {
+                tty_sync_start(tty);
+            }
+        }
     }
 }
 
@@ -2915,7 +2919,7 @@ pub unsafe fn tty_margin(tty: *mut tty, rleft: u32, rright: u32) {
 
 pub unsafe fn tty_cursor_pane_unless_wrap(tty: *mut tty, ctx: *const tty_ctx, cx: u32, cy: u32) {
     unsafe {
-        if !(*ctx).wrapped
+        if !(*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WRAPPED)
             || !tty_full_width(tty, ctx)
             || (*(*tty).term).flags.intersects(term_flags::TERM_NOAM)
             || (*ctx).xoff + cx != 0
