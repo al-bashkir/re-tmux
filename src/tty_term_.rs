@@ -34,7 +34,7 @@ pub enum tty_code_type {
 #[repr(C)]
 pub union tty_code_union {
     string: *mut u8,
-    number: i32,
+    pub number: i32,
     flag: i32,
 }
 

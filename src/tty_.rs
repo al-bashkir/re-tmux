@@ -3478,6 +3478,8 @@ pub unsafe fn tty_check_fg(tty: *const tty, palette: *const colour_palette, gc: 
                     (*gc).fg &= 7;
                     if colours >= 16 {
                         (*gc).fg += 90;
+                    } else if (*gc).fg == 0 && (*gc).bg == 0 {
+                        (*gc).fg = 7;
                     }
                 }
             }
@@ -3840,5 +3842,50 @@ pub unsafe fn tty_clipboard_query(tty: *mut tty) {
             NonNull::new_unchecked(tty),
         );
         evtimer_add(&raw mut (*tty).clipboard_timer, &tv);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Colour of `tty_check_fg` for a 256-colour `fg` on `bg`, on a terminal with `colours` colours.
+    fn check_fg(colours: i32, fg: i32, bg: i32) -> i32 {
+        // SAFETY: an all-zero tty_code is TTY_CODE_NONE and the zero tty is only read for its term.
+        unsafe {
+            let mut codes: Vec<tty_code> = (0..=tty_code_code::TTYC_XT as usize)
+                .map(|_| zeroed())
+                .collect();
+            codes[tty_code_code::TTYC_COLORS as usize] = tty_code {
+                type_: tty_code_type::Number,
+                value: tty_code_union { number: colours },
+            };
+            let mut term: tty_term = zeroed();
+            term.codes = codes.as_mut_ptr();
+            let mut t: tty = zeroed();
+            t.term = &raw mut term;
+            let mut gc = GRID_DEFAULT_CELL;
+            gc.flags |= grid_flag::NOPALETTE;
+            gc.fg = fg | COLOUR_FLAG_256;
+            gc.bg = bg;
+            tty_check_fg(&raw const t, null(), &raw mut gc);
+            gc.fg
+        }
+    }
+
+    #[test]
+    fn bright_black_on_black_becomes_white_with_eight_colours() {
+        assert_eq!(check_fg(8, 8, 0), 7);
+    }
+
+    #[test]
+    fn bright_black_is_kept_when_background_is_not_black() {
+        assert_eq!(check_fg(8, 8, 1), 0);
+        assert_eq!(check_fg(8, 8, 8), 0);
+    }
+
+    #[test]
+    fn bright_black_is_aixterm_with_sixteen_colours() {
+        assert_eq!(check_fg(16, 8, 0), 90);
     }
 }
