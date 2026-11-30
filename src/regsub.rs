@@ -85,6 +85,9 @@ pub unsafe fn regsub(
         if *text == b'\0' {
             return xstrdup(c!("")).cast().as_ptr();
         }
+        if *pattern == b'\0' {
+            return xstrdup(text).as_ptr();
+        }
         if regcomp(&raw mut r, pattern, flags) != 0 {
             return null_mut();
         }
