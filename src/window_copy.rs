@@ -2321,6 +2321,42 @@ pub unsafe fn window_copy_cmd_rectangle_toggle(
     }
 }
 
+pub unsafe fn window_copy_cmd_scroll_exit_on(
+    cs: *mut window_copy_cmd_state,
+) -> window_copy_cmd_action {
+    unsafe {
+        let data: *mut window_copy_mode_data = (*(*cs).wme).data.cast();
+
+        (*data).scroll_exit = true;
+
+        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+    }
+}
+
+pub unsafe fn window_copy_cmd_scroll_exit_off(
+    cs: *mut window_copy_cmd_state,
+) -> window_copy_cmd_action {
+    unsafe {
+        let data: *mut window_copy_mode_data = (*(*cs).wme).data.cast();
+
+        (*data).scroll_exit = false;
+
+        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+    }
+}
+
+pub unsafe fn window_copy_cmd_scroll_exit_toggle(
+    cs: *mut window_copy_cmd_state,
+) -> window_copy_cmd_action {
+    unsafe {
+        let data: *mut window_copy_mode_data = (*(*cs).wme).data.cast();
+
+        (*data).scroll_exit = !(*data).scroll_exit;
+
+        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+    }
+}
+
 pub unsafe fn window_copy_cmd_scroll_down(
     cs: *mut window_copy_cmd_state,
 ) -> window_copy_cmd_action {
@@ -3026,7 +3062,7 @@ struct window_copy_cmd_table_entry {
     f: unsafe fn(*mut window_copy_cmd_state) -> window_copy_cmd_action,
 }
 
-static WINDOW_COPY_CMD_TABLE: [window_copy_cmd_table_entry; 89] = [
+static WINDOW_COPY_CMD_TABLE: [window_copy_cmd_table_entry; 92] = [
     window_copy_cmd_table_entry {
         command: "append-selection",
         args: args_parse::new("", 0, 0, None),
@@ -3440,6 +3476,24 @@ static WINDOW_COPY_CMD_TABLE: [window_copy_cmd_table_entry; 89] = [
         args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_scroll_down_and_cancel,
+    },
+    window_copy_cmd_table_entry {
+        command: "scroll-exit-on",
+        args: args_parse::new("", 0, 0, None),
+        clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
+        f: window_copy_cmd_scroll_exit_on,
+    },
+    window_copy_cmd_table_entry {
+        command: "scroll-exit-off",
+        args: args_parse::new("", 0, 0, None),
+        clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
+        f: window_copy_cmd_scroll_exit_off,
+    },
+    window_copy_cmd_table_entry {
+        command: "scroll-exit-toggle",
+        args: args_parse::new("", 0, 0, None),
+        clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
+        f: window_copy_cmd_scroll_exit_toggle,
     },
     window_copy_cmd_table_entry {
         command: "scroll-middle",
