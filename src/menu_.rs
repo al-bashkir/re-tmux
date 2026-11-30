@@ -103,6 +103,7 @@ pub unsafe fn menu_add_item(
         };
 
         if *s0 == b'\0' {
+            free_(s0);
             (*menu).items.pop();
             return;
         }
