@@ -3942,12 +3942,16 @@ fn format_find(
 }
 
 /// Unescape escaped characters.
-pub unsafe fn format_unescape(mut s: *const u8) -> *mut u8 {
+pub unsafe fn format_unescape(es: *mut format_expand_state, mut s: *const u8) -> *mut u8 {
     unsafe {
         let mut cp = xmalloc(strlen(s) + 1).as_ptr().cast();
         let out = cp;
         let mut brackets = 0;
         while *s != b'\0' {
+            if !format_check_time(es) {
+                free_(out);
+                return xstrdup(c!("")).as_ptr();
+            }
             if *s == b'#' && *s.add(1) == b'{' {
                 brackets += 1;
             }
@@ -3976,13 +3980,17 @@ pub unsafe fn format_unescape(mut s: *const u8) -> *mut u8 {
 }
 
 /// Remove escaped characters.
-pub unsafe fn format_strip(mut s: *const u8) -> *mut u8 {
+pub unsafe fn format_strip(es: *mut format_expand_state, mut s: *const u8) -> *mut u8 {
     unsafe {
         let out = xmalloc(strlen(s) + 1).as_ptr().cast();
         let mut cp = out;
         let mut brackets = 0;
 
         while *s != b'\0' {
+            if !format_check_time(es) {
+                free_(out);
+                return xstrdup(c!("")).as_ptr();
+            }
             if *s == b'#' && *s.add(1) == b'{' {
                 brackets += 1;
             }
@@ -4006,12 +4014,15 @@ pub unsafe fn format_strip(mut s: *const u8) -> *mut u8 {
     }
 }
 
-/// Skip until end.
-pub unsafe fn format_skip(mut s: *const u8, end: *const u8) -> *const u8 {
+/// Skip until end, giving up (NULL) if es is not NULL and the format has run out of time.
+unsafe fn format_skip1(es: *mut format_expand_state, mut s: *const u8, end: *const u8) -> *const u8 {
     unsafe {
         let mut brackets = 0;
 
         while *s != b'\0' {
+            if !es.is_null() && !format_check_time(es) {
+                return null_mut();
+            }
             if *s == b'#' && *s.add(1) == b'{' {
                 brackets += 1;
             }
@@ -4035,6 +4046,11 @@ pub unsafe fn format_skip(mut s: *const u8, end: *const u8) -> *const u8 {
     }
 }
 
+/// Skip until end.
+pub unsafe fn format_skip(s: *const u8, end: *const u8) -> *const u8 {
+    unsafe { format_skip1(null_mut(), s, end) }
+}
+
 /// Return left and right alternatives separated by commas.
 pub unsafe fn format_choose(
     es: *mut format_expand_state,
@@ -4044,7 +4060,7 @@ pub unsafe fn format_choose(
     expand: c_int,
 ) -> c_int {
     unsafe {
-        let cp: *const u8 = format_skip(s, c!(","));
+        let cp: *const u8 = format_skip1(es, s, c!(","));
         if cp.is_null() {
             return -1;
         }
@@ -4195,7 +4211,7 @@ pub unsafe fn format_build_modifiers(
 
             // Single argument with no wrapper character.
             if ispunct(*cp.add(1) as i32) == 0 || *cp.add(1) == b'-' {
-                end = format_skip(cp.add(1), c!(":;"));
+                end = format_skip1(es, cp.add(1), c!(":;"));
                 if end.is_null() {
                     break;
                 }
@@ -4219,7 +4235,7 @@ pub unsafe fn format_build_modifiers(
                     cp = cp.add(1);
                     break;
                 }
-                end = format_skip(cp.add(1), last);
+                end = format_skip1(es, cp.add(1), last);
                 if end.is_null() {
                     break;
                 }
@@ -4348,7 +4364,7 @@ unsafe fn format_bool_op_n(es: *mut format_expand_state, fmt: *const u8, and: bo
 
         // Stop at the first operand that decides the result.
         while result == and {
-            let cp2 = format_skip(cp1, c!(","));
+            let cp2 = format_skip1(es, cp1, c!(","));
 
             let raw = if cp2.is_null() {
                 xstrdup(cp1).as_ptr()
@@ -5050,7 +5066,7 @@ pub unsafe fn format_replace(
                                         && !strchr(*(*fm).argv, b'f' as i32).is_null()
                                     {
                                         free_(time_format);
-                                        time_format = format_strip(*(*fm).argv.add(1));
+                                        time_format = format_strip(es, *(*fm).argv.add(1));
                                     }
                                 }
                             }
@@ -5113,7 +5129,7 @@ pub unsafe fn format_replace(
                 // Is this a literal string?
                 if modifiers.intersects(format_modifiers::FORMAT_LITERAL) {
                     format_log1!(es, __func__, "literal string is '{}'", _s(copy));
-                    value = format_unescape(copy);
+                    value = format_unescape(es, copy);
                     break 'done;
                 }
 
@@ -5298,7 +5314,7 @@ pub unsafe fn format_replace(
                     // empty string if not.
                     let mut cp = copy.add(1);
                     loop {
-                        let mut cp2 = format_skip(cp, c!(","));
+                        let mut cp2 = format_skip1(es, cp, c!(","));
                         if cp2.is_null() {
                             format_log1!(
                                 es,
@@ -5341,7 +5357,7 @@ pub unsafe fn format_replace(
                         }
 
                         cp = cp2.add(1);
-                        cp2 = format_skip(cp, c!(","));
+                        cp2 = format_skip1(es, cp, c!(","));
                         if format_true(found) {
                             format_log1!(es, __func__, "condition '{}' is true", _s(condition));
                             if cp2.is_null() {
@@ -5671,7 +5687,7 @@ pub unsafe fn format_expand1(es: *mut format_expand_state, mut fmt: *const u8) -
                     continue;
                 }
                 b'{' => {
-                    ptr = format_skip(fmt.sub(2), c!("}"));
+                    ptr = format_skip1(es, fmt.sub(2), c!("}"));
                     if ptr.is_null() {
                         break;
                     }
@@ -5694,7 +5710,7 @@ pub unsafe fn format_expand1(es: *mut format_expand_state, mut fmt: *const u8) -
                         n += 1;
                     }
                     if *ptr == b'[' {
-                        style_end = format_skip(fmt.sub(2), c!("]"));
+                        style_end = format_skip1(es, fmt.sub(2), c!("]"));
                         format_log1!(es, c!("format_expand1"), "found #*{}[", n);
                         while len - off < n + 2 {
                             buf = xreallocarray(buf.cast(), 2, len).as_ptr().cast();
