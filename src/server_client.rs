@@ -2341,7 +2341,7 @@ unsafe fn server_client_set_progress_bar(c: *mut client) {
     unsafe {
         let s = (*c).session;
 
-        if (*s).curw.is_null() {
+        if (*s).curw.is_null() || (*(*(*s).curw).window).active.is_null() {
             return;
         }
         let pane_pb = (*(*(*(*s).curw).window).active).base.progress_bar;
