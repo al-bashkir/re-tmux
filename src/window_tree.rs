@@ -17,8 +17,8 @@ use crate::{cmd_::cmd_queue::cmdq_get_callback1, options_::options_get_string_};
 const WINDOW_TREE_DEFAULT_COMMAND: &str = "switch-client -Zt '%%'";
 const WINDOW_TREE_DEFAULT_FORMAT: &str = concat!(
     "#{?pane_format,",
-    "#{?pane_marked,#[reverse],}",
-    "#{pane_current_command}#{?pane_active,*,}#{?pane_marked,M,}",
+    "#{?pane_marked,#[reverse],}#{?pane_floating_flag,#[italics],}",
+    "#{pane_current_command}#{pane_flags}",
     "#{?#{&&:#{pane_title},#{!=:#{pane_title},#{host_short}}},: ",
     "\"#{pane_title}\",}",
     ",window_format,",
@@ -75,7 +75,7 @@ pub static WINDOW_TREE_MODE: window_mode = window_mode {
     get_screen: None,
 };
 
-static WINDOW_TREE_ORDER_SEQ: [sort_order; 3] = [SORT_INDEX, SORT_NAME, SORT_ACTIVITY];
+static WINDOW_TREE_ORDER_SEQ: [sort_order; 4] = [SORT_INDEX, SORT_NAME, SORT_ACTIVITY, SORT_Z];
 
 #[repr(i32)]
 #[derive(Eq, PartialEq)]

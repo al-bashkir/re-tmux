@@ -985,6 +985,28 @@ pub unsafe fn window_pane_index(wp: *mut window_pane, i: *mut u32) -> i32 {
     }
 }
 
+/// The place of a pane in the stacking order: the number of floating panes in front of it, and one
+/// more for a tiled pane (which is behind all of them). -1 if the pane is not in the window.
+pub unsafe fn window_pane_zindex(wp: *mut window_pane, i: *mut u32) -> i32 {
+    unsafe {
+        let w = (*wp).window;
+
+        *i = 0;
+        for wq in tailq_foreach::<_, discr_zentry>(&raw mut (*w).z_index).map(NonNull::as_ptr) {
+            if wq == wp {
+                if !(*wp).flags.intersects(window_pane_flags::PANE_FLOATING) {
+                    *i += 1;
+                }
+                return 0;
+            }
+            if (*wq).flags.intersects(window_pane_flags::PANE_FLOATING) {
+                *i += 1;
+            }
+        }
+        -1
+    }
+}
+
 /// Count the panes of a window, with the floating panes if `with_floating` is set.
 pub unsafe fn window_count_panes(w: *mut window, with_floating: bool) -> u32 {
     unsafe {

@@ -2,7 +2,7 @@
 
 # The sort orders of the modes come from one list per mode: buffers are
 # creation (newest first), name or size (smallest first), the tree is index,
-# name or activity and clients are name, size, creation or activity. The O key
+# name, activity or z and clients are name, size, creation or activity. The O key
 # cycles through the list, and the title shows the order (tree-mode used "time"
 # for activity and buffer mode used "time" for creation before).
 
@@ -94,11 +94,10 @@ sleep 0.3
 check_title activity "choose-tree -O activity"
 $TMUX2 send-keys q
 sleep 0.3
-# The O key goes on from index to name and activity (3.8 has one more order
-# after activity, so do not wrap).
+# The O key goes on from index to name, activity and z, and then wraps.
 $TMUX choose-tree -t 0 || exit 1
 sleep 0.3
-cycle choose-tree name activity
+cycle choose-tree name activity z index
 $TMUX2 send-keys q
 sleep 0.3
 

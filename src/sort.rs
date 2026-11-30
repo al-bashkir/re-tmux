@@ -29,13 +29,14 @@ pub enum sort_order {
     SORT_NAME,
     SORT_ORDER,
     SORT_SIZE,
+    SORT_Z,
     SORT_END,
 }
 
 pub use sort_order::*;
 
 /// The names of the sort orders, as used by -O.
-const SORT_ORDER_NAMES: [(sort_order, &str); 7] = [
+const SORT_ORDER_NAMES: [(sort_order, &str); 8] = [
     (SORT_ACTIVITY, "activity"),
     (SORT_CREATION, "creation"),
     (SORT_INDEX, "index"),
@@ -43,6 +44,7 @@ const SORT_ORDER_NAMES: [(sort_order, &str); 7] = [
     (SORT_NAME, "name"),
     (SORT_ORDER, "order"),
     (SORT_SIZE, "size"),
+    (SORT_Z, "z"),
 ];
 
 /// Other names which -O accepts (a pane has a title, not a name, and a key binding a key, not an
@@ -98,7 +100,9 @@ fn sort_buffer_cmp(order: sort_order, a: &buffer_key<'_>, b: &buffer_key<'_>) ->
         // The newest first.
         SORT_CREATION => b.order.cmp(&a.order),
         SORT_SIZE => a.size.cmp(&b.size),
-        SORT_ACTIVITY | SORT_INDEX | SORT_MODIFIER | SORT_ORDER | SORT_END => Ordering::Equal,
+        SORT_ACTIVITY | SORT_INDEX | SORT_MODIFIER | SORT_ORDER | SORT_Z | SORT_END => {
+            Ordering::Equal
+        }
     }
     .then_with(|| a.name.cmp(b.name))
 }
@@ -121,7 +125,7 @@ fn sort_client_cmp(order: sort_order, a: &client_key<'_>, b: &client_key<'_>) ->
         SORT_CREATION => cmp_time(&a.creation, &b.creation),
         // The most recent first.
         SORT_ACTIVITY => cmp_time(&b.activity, &a.activity),
-        SORT_INDEX | SORT_MODIFIER | SORT_ORDER | SORT_END => Ordering::Equal,
+        SORT_INDEX | SORT_MODIFIER | SORT_ORDER | SORT_Z | SORT_END => Ordering::Equal,
     }
     .then_with(|| a.name.cmp(&b.name))
 }
@@ -142,7 +146,7 @@ fn sort_session_cmp(order: sort_order, a: &session_key<'_>, b: &session_key<'_>)
         // The most recent first.
         SORT_ACTIVITY => cmp_time(&b.activity, &a.activity),
         SORT_NAME => a.name.cmp(b.name),
-        SORT_MODIFIER | SORT_ORDER | SORT_SIZE | SORT_END => Ordering::Equal,
+        SORT_MODIFIER | SORT_ORDER | SORT_SIZE | SORT_Z | SORT_END => Ordering::Equal,
     }
     .then_with(|| a.name.cmp(b.name))
 }
@@ -152,6 +156,8 @@ struct pane_key<'a> {
     active_point: u32,
     /// The index in the window.
     index: u32,
+    /// The place in the stacking order (window_pane_zindex).
+    zindex: u32,
     sx: u32,
     sy: u32,
     title: &'a [u8],
@@ -166,6 +172,7 @@ fn sort_pane_cmp(order: sort_order, a: &pane_key<'_>, b: &pane_key<'_>) -> Order
         SORT_SIZE => cmp_area(a.sx, a.sy, b.sx, b.sy),
         SORT_INDEX => a.index.cmp(&b.index),
         SORT_NAME => a.title.cmp(b.title),
+        SORT_Z => a.zindex.cmp(&b.zindex),
         SORT_MODIFIER | SORT_ORDER | SORT_END => Ordering::Equal,
     }
     .then_with(|| a.title.cmp(b.title))
@@ -195,7 +202,7 @@ fn sort_winlink_cmp(order: sort_order, a: &winlink_key<'_>, b: &winlink_key<'_>)
         SORT_ACTIVITY => cmp_time(&b.activity, &a.activity),
         SORT_NAME => a.name.cmp(b.name),
         SORT_SIZE => cmp_area(a.sx, a.sy, b.sx, b.sy),
-        SORT_MODIFIER | SORT_ORDER | SORT_END => Ordering::Equal,
+        SORT_MODIFIER | SORT_ORDER | SORT_Z | SORT_END => Ordering::Equal,
     }
     .then_with(|| a.name.cmp(b.name))
 }
@@ -225,7 +232,9 @@ fn sort_key_binding_cmp(
             (a.key & KEYC_MASK_MODIFIERS).cmp(&(b.key & KEYC_MASK_MODIFIERS))
         }
         SORT_NAME => cmp_ignore_case(a.table, b.table),
-        SORT_ACTIVITY | SORT_CREATION | SORT_ORDER | SORT_SIZE | SORT_END => Ordering::Equal,
+        SORT_ACTIVITY | SORT_CREATION | SORT_ORDER | SORT_SIZE | SORT_Z | SORT_END => {
+            Ordering::Equal
+        }
     }
     .then_with(|| cmp_ignore_case(a.table, b.table))
     .then_with(|| a.key.cmp(&b.key))
@@ -260,14 +269,18 @@ unsafe fn winlink_key_of<'a>(wl: *mut winlink) -> (winlink_key<'a>, *mut winlink
 /// The key of a pane. `wp`, its window and its screen must be valid.
 unsafe fn pane_key_of<'a>(wp: *mut window_pane) -> (pane_key<'a>, *mut window_pane) {
     let mut index = 0;
+    let mut zindex = 0;
     // SAFETY: wp is valid; the index stays 0 if it is not in the window.
     unsafe { window_pane_index(wp, &raw mut index) };
+    // SAFETY: as above.
+    unsafe { window_pane_zindex(wp, &raw mut zindex) };
     // SAFETY: as above; the title of the screen lives as long as the screen.
     let key = unsafe {
         pane_key {
             id: (*wp).id,
             active_point: (*wp).active_point,
             index,
+            zindex,
             sx: (*wp).sx,
             sy: (*wp).sy,
             title: cstr_bytes((*(*wp).screen).title).unwrap_or_default(),
@@ -674,6 +687,8 @@ mod tests {
             id,
             active_point,
             index,
+            // The place in the stacking order is the reverse of the index.
+            zindex: 2 - index,
             sx: size.0,
             sy: size.1,
             title: title.as_bytes(),
@@ -702,6 +717,9 @@ mod tests {
         // The number of cells: 720, 640, 800.
         assert_eq!(sorted(keys(), &crit(SORT_SIZE, false), sort_pane_cmp), [2, 1, 3]);
         assert_eq!(sorted(keys(), &crit(SORT_SIZE, true), sort_pane_cmp), [3, 1, 2]);
+        // The front pane (the smallest place) first.
+        assert_eq!(sorted(keys(), &crit(SORT_Z, false), sort_pane_cmp), [3, 2, 1]);
+        assert_eq!(sorted(keys(), &crit(SORT_Z, true), sort_pane_cmp), [1, 2, 3]);
     }
 
     #[test]
