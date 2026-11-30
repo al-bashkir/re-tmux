@@ -1,6 +1,7 @@
 #!/bin/sh
 
-# A variation selector 16 after a narrow character makes it wide.
+# A variation selector 16 after a narrow character makes it wide, unless the
+# option variation-selector-always-wide is off.
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -19,7 +20,12 @@ cursor() {
 }
 
 LC_ALL=C.UTF-8 $TMUX new -d -x20 -y5 cat || exit 1
-[ "$(cursor)" = 3 ] || fail "wide: $(cursor)"
+[ "$($TMUX show -sv variation-selector-always-wide)" = on ] || \
+	fail "default: $($TMUX show -sv variation-selector-always-wide)"
+[ "$(cursor)" = 3 ] || fail "on: $(cursor)"
+
+$TMUX set -s variation-selector-always-wide off || exit 1
+[ "$(cursor)" = 2 ] || fail "off: $(cursor)"
 
 $TMUX kill-server 2>/dev/null
 exit 0
