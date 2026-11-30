@@ -899,7 +899,10 @@ pub fn colour_byname(name: &str) -> i32 {
         ("yellow4", 0x8b8b00),
     ];
 
-    if name.starts_with("grey") || name.starts_with("gray") {
+    // The first four bytes are ASCII if they match, so `name[4..]` is a valid slice.
+    if name.as_bytes().get(..4).is_some_and(|p| {
+        p.eq_ignore_ascii_case(b"grey") || p.eq_ignore_ascii_case(b"gray")
+    }) {
         if name.len() == 4 {
             return 0xbebebe | COLOUR_FLAG_RGB;
         }
@@ -1151,6 +1154,18 @@ pub unsafe fn colour_parse_x11(mut p: *const u8) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn byname_grey_any_case() {
+        for name in ["grey", "gray", "Grey", "GRAY", "gRaY"] {
+            assert_eq!(colour_byname(name), 0xbebebe | COLOUR_FLAG_RGB, "{name}");
+        }
+        for name in ["grey50", "Gray50", "GREY50"] {
+            assert_eq!(colour_byname(name), colour_join_rgb(127, 127, 127), "{name}");
+        }
+        assert_eq!(colour_byname("Grey101"), -1);
+        assert_eq!(colour_byname("greyish"), -1);
+    }
 
     #[test]
     fn totheme_unknown() {
