@@ -1532,8 +1532,8 @@ unsafe fn tty_keys_extended_key(
         }
 
         // Copy to the buffer.
-        libc::memcpy(tmp.as_mut_ptr().cast(), buf.add(2).cast(), end);
-        tmp[end] = 0;
+        libc::memcpy(tmp.as_mut_ptr().cast(), buf.add(2).cast(), end - 2);
+        tmp[end - 2] = 0;
 
         // Try to parse either form of key.
         if *buf.add(end) == b'~' {
