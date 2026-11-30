@@ -339,7 +339,7 @@ pub unsafe fn layout_parse(w: *mut window, mut layout: *const u8, cause: *mut *m
 }
 
 /// Assign panes into cells. The flags are or-ed into the panes of the cells. C 3.7 (572e26deb8)
-/// gives every child PANE_FLOATING, also below a tiled group, which would make all panes of a
+/// gives every child `PANE_FLOATING`, also below a tiled group, which would make all panes of a
 /// nested tiled layout floating; the flags go down unchanged here (differences.md).
 unsafe fn layout_assign(wp: *mut *mut window_pane, lc: *mut layout_cell, flags: i32) {
     unsafe {

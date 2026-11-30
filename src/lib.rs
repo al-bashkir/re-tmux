@@ -1084,7 +1084,7 @@ struct screen {
 }
 
 const SCREEN_WRITE_SYNC: i32 = 0x1;
-/// A floating pane overlaps the pane (valid only with SCREEN_WRITE_CHECKED_IF_OBSCURED).
+/// A floating pane overlaps the pane (valid only with `SCREEN_WRITE_CHECKED_IF_OBSCURED`).
 const SCREEN_WRITE_OBSCURED: i32 = 0x2;
 const SCREEN_WRITE_CHECKED_IF_OBSCURED: i32 = 0x4;
 
