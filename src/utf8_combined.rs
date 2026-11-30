@@ -108,7 +108,7 @@ fn hanguljamo_get_class(s: [u8; 3]) -> hanguljamo_class {
     }
 }
 
-/// Class of the last character in `s`, which is NOT_HANGULJAMO if there is no such character.
+/// Class of the last character in `s`, which is `NOT_HANGULJAMO` if there is no such character.
 fn hanguljamo_last_class(s: &[u8]) -> hanguljamo_class {
     match s {
         [.., a, b, c] => hanguljamo_get_class([*a, *b, *c]),

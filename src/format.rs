@@ -4282,7 +4282,7 @@ unsafe fn format_cmp_name(a: *const u8, b: *const u8) -> std::cmp::Ordering {
 /// Sort a list for a loop. The index is the order of the list itself, so only reverse it for that.
 fn format_sort_loop<T>(
     l: &mut [T],
-    sc: &format_loop_sort_criteria,
+    sc: format_loop_sort_criteria,
     cmp: impl Fn(&T, &T) -> std::cmp::Ordering,
 ) {
     if sc.field == format_loop_sort_type::FORMAT_LOOP_BY_INDEX {
@@ -4464,7 +4464,7 @@ pub unsafe fn format_loop_windows(
         let mut l: Vec<*mut winlink> = rb_foreach(&raw mut (*(*ft).s).windows)
             .map(NonNull::as_ptr)
             .collect();
-        format_sort_loop(&mut l, sc, |&a, &b| format_cmp_window(a, b, sc));
+        format_sort_loop(&mut l, *sc, |&a, &b| format_cmp_window(a, b, sc));
 
         let n = l.len();
         for (i, wl) in l.into_iter().enumerate() {
@@ -4604,7 +4604,7 @@ pub unsafe fn format_loop_clients(
         let mut l: Vec<*mut client> = tailq_foreach(&raw mut CLIENTS)
             .map(NonNull::as_ptr)
             .collect();
-        format_sort_loop(&mut l, sc, |&a, &b| format_cmp_client(a, b, sc));
+        format_sort_loop(&mut l, *sc, |&a, &b| format_cmp_client(a, b, sc));
 
         let n = l.len();
         for (i, c) in l.into_iter().enumerate() {
