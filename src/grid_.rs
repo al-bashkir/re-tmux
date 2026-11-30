@@ -1299,7 +1299,7 @@ pub unsafe fn grid_string_cells(
                 continue;
             }
 
-            if flags.intersects(grid_string_flags::GRID_STRING_WITH_SEQUENCES) {
+            if !lastgc.is_null() && flags.intersects(grid_string_flags::GRID_STRING_WITH_SEQUENCES) {
                 grid_string_cells_code(
                     *lastgc,
                     &gc,
