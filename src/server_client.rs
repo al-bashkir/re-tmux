@@ -3241,56 +3241,66 @@ pub unsafe fn server_client_dispatch(imsg: *mut imsg, arg: *mut c_void) {
         let Ok(type_) = msgtype::try_from((*imsg).hdr.type_) else {
             return;
         };
-        match type_ {
-            msgtype::MSG_IDENTIFY_CLIENTPID
-            | msgtype::MSG_IDENTIFY_CWD
-            | msgtype::MSG_IDENTIFY_ENVIRON
-            | msgtype::MSG_IDENTIFY_FEATURES
-            | msgtype::MSG_IDENTIFY_FLAGS
-            | msgtype::MSG_IDENTIFY_LONGFLAGS
-            | msgtype::MSG_IDENTIFY_STDIN
-            | msgtype::MSG_IDENTIFY_STDOUT
-            | msgtype::MSG_IDENTIFY_TERM
-            | msgtype::MSG_IDENTIFY_TERMINFO
-            | msgtype::MSG_IDENTIFY_TTYNAME
-            | msgtype::MSG_IDENTIFY_DONE => server_client_dispatch_identify(c, imsg),
-            msgtype::MSG_COMMAND => server_client_dispatch_command(c, imsg),
-            msgtype::MSG_RESIZE => {
-                if datalen != 0 {
-                    fatalx("bad MSG_RESIZE size");
+        // A message which is not valid disconnects the client, the server does not exit.
+        'bad: {
+            match type_ {
+                msgtype::MSG_IDENTIFY_CLIENTPID
+                | msgtype::MSG_IDENTIFY_CWD
+                | msgtype::MSG_IDENTIFY_ENVIRON
+                | msgtype::MSG_IDENTIFY_FEATURES
+                | msgtype::MSG_IDENTIFY_FLAGS
+                | msgtype::MSG_IDENTIFY_LONGFLAGS
+                | msgtype::MSG_IDENTIFY_STDIN
+                | msgtype::MSG_IDENTIFY_STDOUT
+                | msgtype::MSG_IDENTIFY_TERM
+                | msgtype::MSG_IDENTIFY_TERMINFO
+                | msgtype::MSG_IDENTIFY_TTYNAME
+                | msgtype::MSG_IDENTIFY_DONE => {
+                    if server_client_dispatch_identify(c, imsg) != 0 {
+                        break 'bad;
+                    }
                 }
+                msgtype::MSG_COMMAND => {
+                    if server_client_dispatch_command(c, imsg) != 0 {
+                        break 'bad;
+                    }
+                }
+                msgtype::MSG_RESIZE => {
+                    if datalen != 0 {
+                        break 'bad;
+                    }
 
-                if !(*c).flags.intersects(client_flag::CONTROL) {
-                    server_client_update_latest(c);
-                    tty_resize(&raw mut (*c).tty);
-                    tty_repeat_requests(&raw mut (*c).tty);
+                    if !(*c).flags.intersects(client_flag::CONTROL) {
+                        server_client_update_latest(c);
+                        tty_resize(&raw mut (*c).tty);
+                        tty_repeat_requests(&raw mut (*c).tty);
+                        recalculate_sizes();
+                        if let Some(overlay_resize) = (*c).overlay_resize {
+                            overlay_resize(c, (*c).overlay_data);
+                        } else {
+                            server_client_clear_overlay(c);
+                        }
+                        server_redraw_client(c);
+                        if !(*c).session.is_null() {
+                            notify_client(c"client-resized", c);
+                        }
+                    }
+                }
+                msgtype::MSG_EXITING => {
+                    if datalen != 0 {
+                        break 'bad;
+                    }
+                    server_client_set_session(c, null_mut());
                     recalculate_sizes();
-                    if let Some(overlay_resize) = (*c).overlay_resize {
-                        overlay_resize(c, (*c).overlay_data);
-                    } else {
-                        server_client_clear_overlay(c);
+                    tty_close(&raw mut (*c).tty);
+                    proc_send((*c).peer, msgtype::MSG_EXITED, -1, null_mut(), 0);
+                }
+                msgtype::MSG_WAKEUP | msgtype::MSG_UNLOCK => {
+                    if datalen != 0 {
+                        break 'bad;
                     }
-                    server_redraw_client(c);
-                    if !(*c).session.is_null() {
-                        notify_client(c"client-resized", c);
-                    }
-                }
-            }
-            msgtype::MSG_EXITING => {
-                if datalen != 0 {
-                    fatalx("bad MSG_EXITING size");
-                }
-                server_client_set_session(c, null_mut());
-                recalculate_sizes();
-                tty_close(&raw mut (*c).tty);
-                proc_send((*c).peer, msgtype::MSG_EXITED, -1, null_mut(), 0);
-            }
-            msgtype::MSG_WAKEUP | msgtype::MSG_UNLOCK => {
-                if datalen != 0 {
-                    fatalx("bad MSG_WAKEUP size");
-                }
 
-                if !(*c).flags.intersects(client_flag::SUSPENDED) {
+                    if !(*c).flags.intersects(client_flag::SUSPENDED) {
                     return;
                 }
                 (*c).flags &= !client_flag::SUSPENDED;
@@ -3312,18 +3322,29 @@ pub unsafe fn server_client_dispatch(imsg: *mut imsg, arg: *mut c_void) {
                     session_update_activity(s, &raw mut (*c).activity_time);
                 }
             }
-            msgtype::MSG_SHELL => {
-                if datalen != 0 {
-                    fatalx("bad MSG_SHELL size");
+                msgtype::MSG_SHELL => {
+                    if datalen != 0 {
+                        break 'bad;
+                    }
+                    if server_client_dispatch_shell(c) != 0 {
+                        break 'bad;
+                    }
                 }
-
-                server_client_dispatch_shell(c);
+                msgtype::MSG_WRITE_READY => file_write_ready(&raw mut (*c).files, imsg),
+                msgtype::MSG_READ => file_read_data(&raw mut (*c).files, imsg),
+                msgtype::MSG_READ_DONE => file_read_done(&raw mut (*c).files, imsg),
+                _ => (),
             }
-            msgtype::MSG_WRITE_READY => file_write_ready(&raw mut (*c).files, imsg),
-            msgtype::MSG_READ => file_read_data(&raw mut (*c).files, imsg),
-            msgtype::MSG_READ_DONE => file_read_done(&raw mut (*c).files, imsg),
-            _ => (),
+
+            return;
         }
+
+        log_debug!(
+            "client {:p} invalid message type {}",
+            c,
+            (*imsg).hdr.type_
+        );
+        proc_kill_peer((*c).peer);
     }
 }
 
@@ -3352,13 +3373,14 @@ pub unsafe fn server_client_command_done(item: *mut cmdq_item, _data: *mut c_voi
     }
 }
 
-/// Handle command message.
-pub unsafe fn server_client_dispatch_command(c: *mut client, imsg: *mut imsg) {
+/// Handle command message. Returns 0, or -1 if the message is not valid.
+pub unsafe fn server_client_dispatch_command(c: *mut client, imsg: *mut imsg) -> i32 {
     unsafe {
         let mut data: msg_command = zeroed();
         let buf;
         let len: usize;
-        let argc;
+        // Not set until the argument vector is unpacked, since cmd_unpack_argv frees it on failure.
+        let mut argc = 0;
         let mut argv: *mut *mut u8 = null_mut();
         let cause: *mut u8;
         let values;
@@ -3366,25 +3388,25 @@ pub unsafe fn server_client_dispatch_command(c: *mut client, imsg: *mut imsg) {
 
         'error: {
             if (*c).flags.intersects(client_flag::EXIT) {
-                return;
+                return 0;
             }
 
-            if (*imsg).hdr.len as usize - IMSG_HEADER_SIZE < size_of::<msg_command>() {
-                fatalx("bad MSG_COMMAND size");
+            if ((*imsg).hdr.len as usize) - IMSG_HEADER_SIZE < size_of::<msg_command>() {
+                return -1;
             }
             memcpy__(&raw mut data, (*imsg).data.cast());
 
             buf = (*imsg).data.cast::<u8>().add(size_of::<msg_command>());
             len = (*imsg).hdr.len as usize - IMSG_HEADER_SIZE - size_of::<msg_command>();
             if len > 0 && *buf.add(len - 1) != b'\0' {
-                fatalx("bad MSG_COMMAND string");
+                return -1;
             }
 
-            argc = data.argc;
-            if cmd_unpack_argv(buf, len, argc, &raw mut argv) != 0 {
+            if cmd_unpack_argv(buf, len, data.argc, &raw mut argv) != 0 {
                 cause = xstrdup(c!("command too long")).as_ptr();
                 break 'error;
             }
+            argc = data.argc;
 
             let cmdlist = if argc == 0 {
                 cmd_list_copy(
@@ -3421,7 +3443,7 @@ pub unsafe fn server_client_dispatch_command(c: *mut client, imsg: *mut imsg) {
             );
 
             cmd_list_free(cmdlist);
-            return;
+            return 0;
         }
         // error:
         cmd_free_argv(argc, argv);
@@ -3430,62 +3452,62 @@ pub unsafe fn server_client_dispatch_command(c: *mut client, imsg: *mut imsg) {
         free_(cause);
 
         (*c).flags |= client_flag::EXIT;
+        0
     }
 }
 
-/// Handle identify message.
-pub unsafe fn server_client_dispatch_identify(c: *mut client, imsg: *mut imsg) {
+/// Handle identify message. Returns 0, or -1 if the message is not valid.
+pub unsafe fn server_client_dispatch_identify(c: *mut client, imsg: *mut imsg) -> i32 {
     unsafe {
         let mut feat: i32 = 0;
         let mut flags: i32 = 0;
         let mut longflags: u64 = 0;
 
         if (*c).flags.intersects(client_flag::IDENTIFIED) {
-            fatalx("out-of-order identify message");
+            return -1;
         }
 
         let data = (*imsg).data;
         let datalen = (*imsg).hdr.len - IMSG_HEADER_SIZE as u16;
+        // The data of a string is not null when it is not empty, and ends with a NUL.
+        let bad_string = datalen == 0 || *data.cast::<u8>().add((datalen - 1) as usize) != b'\0';
 
-        match msgtype::try_from((*imsg).hdr.type_).expect("unexpectd msgtype") {
-            msgtype::MSG_IDENTIFY_FEATURES => {
+        match msgtype::try_from((*imsg).hdr.type_) {
+            Ok(msgtype::MSG_IDENTIFY_FEATURES) => {
                 if datalen != size_of::<i32>() as u16 {
-                    fatalx("bad MSG_IDENTIFY_FEATURES size");
+                    return -1;
                 }
                 memcpy__(&raw mut feat, data.cast());
                 (*c).term_features |= feat;
                 // log_debug("client %p IDENTIFY_FEATURES %s", c, tty_get_features(feat));
             }
-            msgtype::MSG_IDENTIFY_FLAGS => {
+            Ok(msgtype::MSG_IDENTIFY_FLAGS) => {
                 if datalen != size_of::<i32>() as u16 {
-                    fatalx("bad MSG_IDENTIFY_FLAGS size");
+                    return -1;
                 }
                 memcpy__(&raw mut flags, data.cast());
                 (*c).flags |= client_flag::from_bits_truncate(flags as u64);
                 // log_debug("client %p IDENTIFY_FLAGS %#x", c, flags);
             }
-            msgtype::MSG_IDENTIFY_LONGFLAGS => {
+            Ok(msgtype::MSG_IDENTIFY_LONGFLAGS) => {
                 if datalen != size_of::<u64>() as u16 {
-                    fatalx("bad MSG_IDENTIFY_LONGFLAGS size");
+                    return -1;
                 }
                 memcpy__(&raw mut longflags, data.cast());
                 (*c).flags |= client_flag::from_bits_truncate(longflags);
                 // log_debug("client %p IDENTIFY_LONGFLAGS %#llx", c, (unsigned long long)longflags);
             }
-            msgtype::MSG_IDENTIFY_TERM => {
-                if datalen == 0 || *data.cast::<u8>().add((datalen - 1) as usize) != b'\0' {
-                    fatalx("bad MSG_IDENTIFY_TERM string");
+            Ok(msgtype::MSG_IDENTIFY_TERM) => {
+                if bad_string {
+                    return -1;
                 }
-                if *data.cast::<u8>() == b'\0' {
-                    (*c).term_name = xstrdup(c!("unknown")).as_ptr();
-                } else {
-                    (*c).term_name = xstrdup(data.cast()).as_ptr();
-                }
+                free_((*c).term_name);
+                (*c).term_name = xstrdup(data.cast()).as_ptr();
                 // log_debug("client %p IDENTIFY_TERM %s", c, data);
             }
-            msgtype::MSG_IDENTIFY_TERMINFO => {
-                if datalen == 0 || *data.cast::<u8>().add((datalen - 1) as usize) != b'\0' {
-                    fatalx("bad MSG_IDENTIFY_TERMINFO string");
+            Ok(msgtype::MSG_IDENTIFY_TERMINFO) => {
+                if bad_string {
+                    return -1;
                 }
                 (*c).term_caps =
                     xreallocarray_((*c).term_caps, (*c).term_ncaps as usize + 1).as_ptr();
@@ -3493,17 +3515,19 @@ pub unsafe fn server_client_dispatch_identify(c: *mut client, imsg: *mut imsg) {
                 (*c).term_ncaps += 1;
                 // log_debug("client %p IDENTIFY_TERMINFO %s", c, data);
             }
-            msgtype::MSG_IDENTIFY_TTYNAME => {
-                if datalen == 0 || *data.cast::<u8>().add((datalen - 1) as usize) != b'\0' {
-                    fatalx("bad MSG_IDENTIFY_TTYNAME string");
+            Ok(msgtype::MSG_IDENTIFY_TTYNAME) => {
+                if bad_string {
+                    return -1;
                 }
+                free_((*c).ttyname);
                 (*c).ttyname = xstrdup(data.cast()).as_ptr();
                 // log_debug("client %p IDENTIFY_TTYNAME %s", c, data);
             }
-            msgtype::MSG_IDENTIFY_CWD => {
-                if datalen == 0 || *data.cast::<u8>().add((datalen - 1) as usize) != b'\0' {
-                    // fatalx("bad MSG_IDENTIFY_CWD string");
+            Ok(msgtype::MSG_IDENTIFY_CWD) => {
+                if bad_string {
+                    return -1;
                 }
+                free_((*c).cwd.cast_mut());
                 if libc::access(data.cast(), libc::X_OK) == 0 {
                     (*c).cwd = xstrdup(data.cast()).as_ptr();
                 } else if let Some(home) = find_home() {
@@ -3513,32 +3537,32 @@ pub unsafe fn server_client_dispatch_identify(c: *mut client, imsg: *mut imsg) {
                 }
                 // log_debug("client %p IDENTIFY_CWD %s", c, data);
             }
-            msgtype::MSG_IDENTIFY_STDIN => {
+            Ok(msgtype::MSG_IDENTIFY_STDIN) => {
                 if datalen != 0 {
-                    fatalx("bad MSG_IDENTIFY_STDIN size");
+                    return -1;
                 }
                 (*c).fd = imsg_get_fd(imsg);
                 // log_debug("client %p IDENTIFY_STDIN %d", c, (*c).fd);
             }
-            msgtype::MSG_IDENTIFY_STDOUT => {
+            Ok(msgtype::MSG_IDENTIFY_STDOUT) => {
                 if datalen != 0 {
-                    fatalx("bad MSG_IDENTIFY_STDOUT size");
+                    return -1;
                 }
                 (*c).out_fd = imsg_get_fd(imsg);
                 // log_debug("client %p IDENTIFY_STDOUT %d", c, (*c).out_fd);
             }
-            msgtype::MSG_IDENTIFY_ENVIRON => {
-                if datalen == 0 || *data.cast::<u8>().add((datalen - 1) as usize) != b'\0' {
-                    fatalx("bad MSG_IDENTIFY_ENVIRON string");
+            Ok(msgtype::MSG_IDENTIFY_ENVIRON) => {
+                if bad_string {
+                    return -1;
                 }
                 if !libc::strchr(data.cast(), b'=' as i32).is_null() {
                     environ_put((*c).environ, data.cast(), environ_flags::empty());
                 }
                 // log_debug("client %p IDENTIFY_ENVIRON %s", c, data);
             }
-            msgtype::MSG_IDENTIFY_CLIENTPID => {
+            Ok(msgtype::MSG_IDENTIFY_CLIENTPID) => {
                 if datalen != size_of::<i32>() as u16 {
-                    fatalx("bad MSG_IDENTIFY_CLIENTPID size");
+                    return -1;
                 }
                 memcpy__(&raw mut (*c).pid, data.cast());
                 // log_debug("client %p IDENTIFY_CLIENTPID %ld", c, (long)(*c).pid);
@@ -3547,10 +3571,16 @@ pub unsafe fn server_client_dispatch_identify(c: *mut client, imsg: *mut imsg) {
         }
 
         if (*imsg).hdr.type_ != msgtype::MSG_IDENTIFY_DONE as u32 {
-            return;
+            return 0;
         }
         (*c).flags |= client_flag::IDENTIFIED;
 
+        if (*c).term_name.is_null() || *(*c).term_name == b'\0' {
+            free_((*c).term_name);
+            (*c).term_name = xstrdup(c!("unknown")).as_ptr();
+        }
+
+        // Other code compares the name of the terminal, so it is never null (C 3.8 allows null).
         if (*c).ttyname.is_null() {
             (*c).ttyname = xstrdup(c!("")).as_ptr();
         }
@@ -3577,7 +3607,9 @@ pub unsafe fn server_client_dispatch_identify(c: *mut client, imsg: *mut imsg) {
                 tty_resize(&raw mut (*c).tty);
                 (*c).flags |= client_flag::TERMINAL;
             }
-            libc::close((*c).out_fd);
+            if (*c).out_fd != -1 {
+                libc::close((*c).out_fd);
+            }
             (*c).out_fd = -1;
         }
 
@@ -3590,11 +3622,13 @@ pub unsafe fn server_client_dispatch_identify(c: *mut client, imsg: *mut imsg) {
         {
             start_cfg();
         }
+
+        0
     }
 }
 
-/// Handle shell message.
-pub unsafe fn server_client_dispatch_shell(c: *mut client) {
+/// Handle shell message. Returns 0, or -1 if the message is not valid.
+pub unsafe fn server_client_dispatch_shell(c: *mut client) -> i32 {
     unsafe {
         let mut shell = options_get_string_(GLOBAL_S_OPTIONS, "default-shell");
         if !checkshell_(shell) {
@@ -3609,6 +3643,7 @@ pub unsafe fn server_client_dispatch_shell(c: *mut client) {
         );
 
         proc_kill_peer((*c).peer);
+        0
     }
 }
 
@@ -3977,5 +4012,78 @@ mod tests {
     fn unknown_message_type_is_ignored() {
         dispatch_no_data(4000);
         dispatch_no_data(0xffff_ffff);
+    }
+
+    /// A blank client without a terminal, as before its identify messages.
+    fn blank_client() -> Box<client> {
+        // SAFETY: an all-zero client is a valid blank client.
+        let mut c: Box<client> = unsafe { Box::new(zeroed()) };
+        c.fd = -1;
+        c.out_fd = -1;
+        c
+    }
+
+    /// Dispatch an identify message of `type_` with `data` to `c`: the return value.
+    fn identify(c: &mut client, type_: msgtype, data: &[u8]) -> i32 {
+        // SAFETY: the imsg only points to data, which lives until the call returns.
+        unsafe {
+            let mut m: imsg = zeroed();
+            m.hdr.type_ = type_ as u32;
+            m.hdr.len = (IMSG_HEADER_SIZE + data.len()) as u16;
+            m.fd = -1;
+            if !data.is_empty() {
+                m.data = data.as_ptr().cast_mut().cast();
+            }
+            server_client_dispatch_identify(c, &raw mut m)
+        }
+    }
+
+    #[test]
+    fn identify_rejects_bad_strings_and_sizes() {
+        let mut c = blank_client();
+        // No NUL at the end, and no data at all (the data pointer is null).
+        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_TERM, b"xterm"), -1);
+        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_TTYNAME, b""), -1);
+        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_CWD, b""), -1);
+        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_ENVIRON, b"A=b"), -1);
+        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_TERMINFO, b""), -1);
+        // A wrong size for a number, or data where there must be none.
+        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_FLAGS, b"\0"), -1);
+        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_FEATURES, b"\0\0"), -1);
+        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_LONGFLAGS, b"\0\0\0\0"), -1);
+        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_CLIENTPID, b"\0"), -1);
+        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_STDIN, b"\0"), -1);
+        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_STDOUT, b"\0"), -1);
+        // None of them identified the client.
+        assert!(!c.flags.intersects(client_flag::IDENTIFIED));
+    }
+
+    #[test]
+    fn identify_done_sets_a_term_name_once() {
+        // SAFETY: the name strings are set by the dispatch and are NUL-terminated.
+        unsafe {
+            // No TERM message, then an empty one: both are "unknown".
+            let mut c = blank_client();
+            assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_DONE, b""), 0);
+            assert_eq!(cstr_to_str(c.term_name), "unknown");
+            // The name of the client comes from the process ID with no terminal name.
+            assert_eq!(cstr_to_str(c.name), "client-0");
+
+            let mut c = blank_client();
+            assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_TERM, b"\0"), 0);
+            assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_TTYNAME, b"/dev/x\0"), 0);
+            assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_DONE, b""), 0);
+            assert_eq!(cstr_to_str(c.term_name), "unknown");
+            assert_eq!(cstr_to_str(c.name), "/dev/x");
+
+            let mut c = blank_client();
+            assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_TERM, b"xterm\0"), 0);
+            assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_DONE, b""), 0);
+            assert_eq!(cstr_to_str(c.term_name), "xterm");
+            // A message after the end of the identification is out of order.
+            assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_TERM, b"vt100\0"), -1);
+            assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_DONE, b""), -1);
+            assert_eq!(cstr_to_str(c.term_name), "xterm");
+        }
     }
 }
