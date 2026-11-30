@@ -1218,7 +1218,7 @@ unsafe fn screen_redraw_draw_scrollbar(
     wp: *mut window_pane,
     sb_pos: i32,
     sb_x: i32,
-    sb_y: i32,
+    mut sb_y: i32,
     sb_h: u32,
     slider_h: u32,
     slider_y: u32,
@@ -1235,7 +1235,6 @@ unsafe fn screen_redraw_draw_scrollbar(
         let mut sy = (*ctx).sy as i32;
         let xoff = (*wp).xoff as i32;
         let yoff = (*wp).yoff as i32;
-        let mut sb_y = sb_y;
 
         if (*ctx).statustop != 0 {
             sb_y += (*ctx).statuslines as i32;

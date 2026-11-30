@@ -3288,7 +3288,6 @@ unsafe fn input_osc_52(ictx: *mut input_ctx, p: *const u8) {
 
     unsafe {
         let wp = (*ictx).wp;
-        let len: usize;
 
         let mut ctx: screen_write_ctx = zeroed();
         let allow: *const u8 = c!("cpqs01234567");
@@ -3330,7 +3329,7 @@ unsafe fn input_osc_52(ictx: *mut input_ctx, p: *const u8) {
             return;
         }
 
-        len = (strlen(end) / 4) * 3;
+        let len: usize = (strlen(end) / 4) * 3;
         if len == 0 {
             return;
         }
@@ -3682,11 +3681,11 @@ unsafe fn input_report_current_theme(ictx: *mut input_ctx) {
         match (*wp).last_theme {
             client_theme::THEME_DARK => {
                 log_debug!("input_report_current_theme: %{} dark theme", (*wp).id);
-                input_reply_(ictx, false, format_args!("\x1b[?997;1n"))
+                input_reply_(ictx, false, format_args!("\x1b[?997;1n"));
             }
             client_theme::THEME_LIGHT => {
                 log_debug!("input_report_current_theme: %{} light theme", (*wp).id);
-                input_reply_(ictx, false, format_args!("\x1b[?997;2n"))
+                input_reply_(ictx, false, format_args!("\x1b[?997;2n"));
             }
             client_theme::THEME_UNKNOWN => {
                 log_debug!("input_report_current_theme: %{} unknown theme", (*wp).id);
