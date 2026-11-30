@@ -271,6 +271,7 @@ pub struct cmd {
     pub group: u32,
     pub file: *mut u8,
     pub line: u32,
+    pub parse_flags: cmd_parse_input_flags,
 
     pub qentry: tailq_entry<cmd>,
 }
@@ -451,6 +452,11 @@ pub unsafe fn cmd_get_source(cmd: *mut cmd, file: *mut *const u8, line: &AtomicU
     }
 }
 
+/// Get parse flags for command.
+pub unsafe fn cmd_get_parse_flags(cmd: *mut cmd) -> cmd_parse_input_flags {
+    unsafe { (*cmd).parse_flags }
+}
+
 pub unsafe fn cmd_get_alias(name: *const u8) -> *mut u8 {
     unsafe {
         let o = options_get_only(GLOBAL_OPTIONS, "command-alias");
@@ -531,6 +537,7 @@ pub unsafe fn cmd_parse(
     count: c_uint,
     file: Option<&str>,
     line: c_uint,
+    parse_flags: cmd_parse_input_flags,
 ) -> Result<*mut cmd, String> {
     unsafe {
         let mut error: *mut u8 = null_mut();
@@ -556,6 +563,7 @@ pub unsafe fn cmd_parse(
             group: 0,
             file: null_mut(),
             line: 0,
+            parse_flags,
             qentry: tailq_entry {
                 tqe_next: null_mut(),
                 tqe_prev: null_mut(),
@@ -590,6 +598,7 @@ pub unsafe fn cmd_copy(cmd: *mut cmd, argc: c_int, argv: *mut *mut u8) -> *mut c
             group: 0,
             file: null_mut(),
             line: 0,
+            parse_flags: cmd_parse_input_flags::empty(),
             qentry: tailq_entry {
                 tqe_next: null_mut(),
                 tqe_prev: null_mut(),

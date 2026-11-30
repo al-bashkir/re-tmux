@@ -2103,6 +2103,10 @@ impl From<cmd_parse_input_flags> for AtomicCmdParseInputFlags {
     }
 }
 impl AtomicCmdParseInputFlags {
+    fn load(&self) -> cmd_parse_input_flags {
+        cmd_parse_input_flags::from_bits_retain(self.0.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
     fn intersects(&self, rhs: cmd_parse_input_flags) -> bool {
         cmd_parse_input_flags::from_bits(self.0.load(std::sync::atomic::Ordering::SeqCst))
             .unwrap()
