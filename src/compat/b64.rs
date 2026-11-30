@@ -43,32 +43,21 @@ const REVERSE: [u8; u8::MAX as usize] = const {
 
 /// decode
 fn pton<'out>(src: &'_ [u8], dst: &'out mut [MaybeUninit<u8>]) -> Result<&'out mut [u8], ()> {
-    // dst must be at least 3/4 of src, and room for NUL byte
-    if src.len().div_ceil(4) * 3 + 1 > dst.len() {
-        return Err(());
-    }
-
     let mut i = 0;
     let mut it = src.iter().copied().filter(|b| !b.is_ascii_whitespace());
 
+    // The value of a character of the alphabet.
+    let val = |ch: u8| REVERSE.get(ch as usize).copied().filter(|&v| v < 64).ok_or(());
+
     while let Some(ch) = it.next() {
-        let chunk: [u8; 4] = [
-            ch,
+        // Every group has four characters (the last one is padded with =).
+        let (ch1, ch2, ch3) = (
             it.next().ok_or(())?,
             it.next().ok_or(())?,
-            it.next().ok_or(())?, // TODO consider special handling for missing =
-        ];
-
-        for g in chunk {
-            if !matches!(g, b'A'..=b'Z' | b'a'..=b'z' | b'+' | b'/') {
-                return Err(());
-            }
-        }
-
-        let a = REVERSE[chunk[0] as usize];
-        let b = REVERSE[chunk[1] as usize];
-        let c = REVERSE[chunk[2] as usize];
-        let d = REVERSE[chunk[3] as usize];
+            it.next().ok_or(())?,
+        );
+        let a = val(ch)?;
+        let b = val(ch1)?;
 
         //        a                 b                 c                 d
         // X X 0 0 0 0 0 0 | X X 0 0 0 0 0 0 | X X 0 0 0 0 0 0 | X X 0 0 0 0 0 0
@@ -76,13 +65,40 @@ fn pton<'out>(src: &'_ [u8], dst: &'out mut [MaybeUninit<u8>]) -> Result<&'out m
         // ( a << 2  ) ( b >> 4 )    (b<<4) (    c >> 2    )     (c<<4)(      d       )
         // 0  0  0  0  0  0  0  0  |  0  0  0  0  0  0  0  0  |  0  0  0  0  0  0  0  0
         //
-        dst[i] = MaybeUninit::new(a << 2 | b >> 4);
-        dst[i + 1] = MaybeUninit::new(b << 4 | c >> 2);
-        dst[i + 2] = MaybeUninit::new(c << 6 | d);
-        i += 3;
+        let mut bytes = [a << 2 | b >> 4, 0, 0];
+        let n = if ch2 == b'=' {
+            // Two padding characters: the rest of b must be zero, and it ends the text.
+            if ch3 != b'=' || b & 0xf != 0 || it.next().is_some() {
+                return Err(());
+            }
+            1
+        } else {
+            let c = val(ch2)?;
+            bytes[1] = b << 4 | c >> 2;
+            if ch3 == b'=' {
+                if c & 0x3 != 0 || it.next().is_some() {
+                    return Err(());
+                }
+                2
+            } else {
+                bytes[2] = c << 6 | val(ch3)?;
+                3
+            }
+        };
+
+        if i + n > dst.len() {
+            return Err(());
+        }
+        for &byte in &bytes[..n] {
+            dst[i] = MaybeUninit::new(byte);
+            i += 1;
+        }
     }
 
-    dst[i] = MaybeUninit::new(0);
+    // Like the C version, the NUL is only a convenience.
+    if i < dst.len() {
+        dst[i] = MaybeUninit::new(0);
+    }
     Ok(unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), i) })
 }
 
@@ -173,15 +189,42 @@ mod tests {
         }
     }
 
+    /// Digits are part of the alphabet, and the target needs no room for a NUL.
     #[test]
-    fn test_b64_pton_partial() {
-        let input = crate::c!("TWE=");
-        let mut output = [0u8; 2];
-        // TODO currently not supporting missing =, but we could
+    fn test_b64_pton_digits_exact_target() {
+        let mut output = [0u8; 9];
 
         unsafe {
-            let result = b64_pton(input, output.as_mut_ptr(), output.len());
-            assert_eq!(result, -1);
+            let result = b64_pton(crate::c!("b3V0ZXJkYXRh"), output.as_mut_ptr(), output.len());
+            assert_eq!(result, 9);
+            assert_eq!(&output, b"outerdata");
+        }
+    }
+
+    #[test]
+    fn test_b64_pton_padding() {
+        let mut output = [0u8; 2];
+
+        unsafe {
+            let result = b64_pton(crate::c!("TWE="), output.as_mut_ptr(), output.len());
+            assert_eq!(result, 2);
+            assert_eq!(&output, b"Ma");
+            let result = b64_pton(crate::c!("TQ=="), output.as_mut_ptr(), output.len());
+            assert_eq!(result, 1);
+            assert_eq!(output[0], b'M');
+        }
+    }
+
+    #[test]
+    fn test_b64_pton_bad_input() {
+        let mut output = [0u8; 8];
+
+        unsafe {
+            // Missing padding, data after the padding, a target that is too small.
+            for input in [crate::c!("TWE"), crate::c!("TQ==TQ=="), crate::c!("TQ=A"), crate::c!("TWFuTWFu")] {
+                let size = if input == crate::c!("TWFuTWFu") { 5 } else { output.len() };
+                assert_eq!(b64_pton(input, output.as_mut_ptr(), size), -1);
+            }
         }
     }
 }
