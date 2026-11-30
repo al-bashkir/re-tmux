@@ -277,6 +277,7 @@ pub unsafe fn window_create(sx: u32, sy: u32, mut xpixel: u32, mut ypixel: u32) 
         (*w).flags = window_flag::empty();
 
         tailq_init(&raw mut (*w).panes);
+        tailq_init(&raw mut (*w).z_index);
         tailq_init(&raw mut (*w).last_panes);
         (*w).active = null_mut();
 
@@ -555,6 +556,9 @@ pub unsafe fn window_set_active_pane(w: *mut window, wp: *mut window_pane, notif
         if wp == (*w).active {
             return 0;
         }
+        if (*w).flags.intersects(window_flag::ZOOMED) {
+            window_unzoom(w, 1);
+        }
         lastwp = (*w).active;
 
         window_pane_stack_remove(&raw mut (*w).last_panes, wp);
@@ -629,8 +633,8 @@ pub unsafe fn window_get_active_at(w: *mut window, x: u32, y: u32) -> *mut windo
                 continue;
             }
             let (xoff, yoff, sx, sy) = window_pane_full_size_offset(wp);
-            // The offsets are signed in C: a pane with a scrollbar on the left may start before 0.
-            let (xoff, yoff) = (xoff as i32 as i64, yoff as i32 as i64);
+            // The offsets are signed: a pane with a scrollbar on the left may start before 0.
+            let (xoff, yoff) = (xoff as i64, yoff as i64);
             let (x, y, sx, sy) = (x as i64, y as i64, sx as i64, sy as i64);
             if x < xoff || x > xoff + sx {
                 continue;
@@ -700,7 +704,7 @@ pub unsafe fn window_zoom(wp: *mut window_pane) -> i32 {
             return -1;
         }
 
-        if window_count_panes(w) == 1 {
+        if window_count_panes(w, true) == 1 {
             return -1;
         }
 
@@ -919,8 +923,18 @@ pub unsafe fn window_pane_index(wp: *mut window_pane, i: *mut u32) -> i32 {
     }
 }
 
-pub unsafe fn window_count_panes(w: *mut window) -> u32 {
-    unsafe { tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).count() as u32 }
+/// Count the panes of a window, with the floating panes if `with_floating` is set.
+pub unsafe fn window_count_panes(w: *mut window, with_floating: bool) -> u32 {
+    unsafe {
+        tailq_foreach::<_, discr_entry>(&raw mut (*w).panes)
+            .filter(|wp| {
+                with_floating
+                    || !(*wp.as_ptr())
+                        .flags
+                        .intersects(window_pane_flags::PANE_FLOATING)
+            })
+            .count() as u32
+    }
 }
 
 pub unsafe fn window_destroy_panes(w: *mut window) {
@@ -1525,7 +1539,7 @@ unsafe fn window_pane_choose_best(list: *mut *mut window_pane, size: u32) -> *mu
 
 /// Get full size and offset of a window pane including the area of the scrollbars if they were
 /// visible but not including the border(s). Returns (xoff, yoff, sx, sy).
-unsafe fn window_pane_full_size_offset(wp: *mut window_pane) -> (u32, u32, u32, u32) {
+unsafe fn window_pane_full_size_offset(wp: *mut window_pane) -> (i32, i32, u32, u32) {
     unsafe {
         let w = (*wp).window;
         let pane_scrollbars: i32 = options_get_number___(&*(*w).options, "pane-scrollbars");
@@ -1537,12 +1551,12 @@ unsafe fn window_pane_full_size_offset(wp: *mut window_pane) -> (u32, u32, u32, 
             0
         };
         let xoff = if sb_pos == PANE_SCROLLBARS_LEFT {
-            ((*wp).xoff as u32).wrapping_sub(sb_w)
+            (*wp).xoff.wrapping_sub(sb_w as i32)
         } else {
             // sb_pos == PANE_SCROLLBARS_RIGHT
-            (*wp).xoff as u32
+            (*wp).xoff
         };
-        (xoff, (*wp).yoff as u32, (*wp).sx + sb_w, (*wp).sy)
+        (xoff, (*wp).yoff, (*wp).sx + sb_w, (*wp).sy)
     }
 }
 
@@ -1566,33 +1580,33 @@ pub unsafe fn window_pane_find_up(wp: *mut window_pane) -> *mut window_pane {
         match status {
             pane_status::PANE_STATUS_TOP => {
                 if edge == 1 {
-                    edge = (*w).sy + 1;
+                    edge = (*w).sy as i32 + 1;
                 }
             }
             pane_status::PANE_STATUS_BOTTOM => {
                 if edge == 0 {
-                    edge = (*w).sy;
+                    edge = (*w).sy as i32;
                 }
             }
             _ => {
                 if edge == 0 {
-                    edge = (*w).sy + 1;
+                    edge = (*w).sy as i32 + 1;
                 }
             }
         }
 
         let left = xoff;
-        let right = xoff.wrapping_add(sx);
+        let right = xoff.wrapping_add(sx as i32);
 
         for next in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
             let (xoff, yoff, sx, sy) = window_pane_full_size_offset(next);
             if next == wp {
                 continue;
             }
-            if yoff + sy + 1 != edge {
+            if yoff.wrapping_add(sy as i32).wrapping_add(1) != edge {
                 continue;
             }
-            let end = xoff.wrapping_add(sx).wrapping_sub(1);
+            let end = xoff.wrapping_add(sx as i32).wrapping_sub(1);
 
             let mut found = 0;
             #[expect(clippy::if_same_then_else)]
@@ -1633,27 +1647,27 @@ pub unsafe fn window_pane_find_down(wp: *mut window_pane) -> *mut window_pane {
 
         let (_, yoff, _, sy) = window_pane_full_size_offset(wp);
 
-        let mut edge = yoff + sy + 1;
+        let mut edge = yoff.wrapping_add(sy as i32).wrapping_add(1);
         match status {
             pane_status::PANE_STATUS_TOP => {
-                if edge >= (*w).sy {
+                if edge >= (*w).sy as i32 {
                     edge = 1;
                 }
             }
             pane_status::PANE_STATUS_BOTTOM => {
-                if edge >= (*w).sy - 1 {
+                if edge >= (*w).sy as i32 - 1 {
                     edge = 0;
                 }
             }
             _ => {
-                if edge >= (*w).sy {
+                if edge >= (*w).sy as i32 {
                     edge = 0;
                 }
             }
         }
 
-        let left = (*wp).xoff as u32;
-        let right = left.wrapping_add((*wp).sx);
+        let left = (*wp).xoff;
+        let right = left.wrapping_add((*wp).sx as i32);
 
         for next in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
             let (xoff, yoff, sx, _sy) = window_pane_full_size_offset(next);
@@ -1663,7 +1677,7 @@ pub unsafe fn window_pane_find_down(wp: *mut window_pane) -> *mut window_pane {
             if yoff != edge {
                 continue;
             }
-            let end = xoff.wrapping_add(sx).wrapping_sub(1);
+            let end = xoff.wrapping_add(sx as i32).wrapping_sub(1);
 
             let mut found = 0;
             #[expect(clippy::if_same_then_else)]
@@ -1703,21 +1717,21 @@ pub unsafe fn window_pane_find_left(wp: *mut window_pane) -> *mut window_pane {
 
         let mut edge = xoff;
         if edge == 0 {
-            edge = (*w).sx + 1;
+            edge = (*w).sx as i32 + 1;
         }
 
         let top = yoff;
-        let bottom = yoff + sy;
+        let bottom = yoff.wrapping_add(sy as i32);
 
         for next in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
             let (xoff, yoff, sx, sy) = window_pane_full_size_offset(next);
             if next == wp {
                 continue;
             }
-            if xoff.wrapping_add(sx).wrapping_add(1) != edge {
+            if xoff.wrapping_add(sx as i32).wrapping_add(1) != edge {
                 continue;
             }
-            let end = yoff + sy - 1;
+            let end = yoff.wrapping_add(sy as i32).wrapping_sub(1);
 
             let mut found = false;
             #[expect(clippy::if_same_then_else)]
@@ -1755,13 +1769,13 @@ pub unsafe fn window_pane_find_right(wp: *mut window_pane) -> *mut window_pane {
 
         let (xoff, _yoff, sx, _sy) = window_pane_full_size_offset(wp);
 
-        let mut edge = xoff.wrapping_add(sx).wrapping_add(1);
-        if edge >= (*w).sx {
+        let mut edge = xoff.wrapping_add(sx as i32).wrapping_add(1);
+        if edge >= (*w).sx as i32 {
             edge = 0;
         }
 
-        let top = (*wp).yoff as u32;
-        let bottom = top.wrapping_add((*wp).sy);
+        let top = (*wp).yoff;
+        let bottom = top.wrapping_add((*wp).sy as i32);
 
         for next in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
             let (xoff, yoff, _sx, sy) = window_pane_full_size_offset(next);
@@ -1771,7 +1785,7 @@ pub unsafe fn window_pane_find_right(wp: *mut window_pane) -> *mut window_pane {
             if xoff != edge {
                 continue;
             }
-            let end = yoff + sy - 1;
+            let end = yoff.wrapping_add(sy as i32).wrapping_sub(1);
 
             let mut found = false;
             #[expect(clippy::if_same_then_else)]

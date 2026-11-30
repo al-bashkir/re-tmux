@@ -455,7 +455,7 @@ unsafe fn window_tree_build(
             window_tree_type::WINDOW_TREE_SESSION => *tag = (*data).fs.s as u64,
             window_tree_type::WINDOW_TREE_WINDOW => *tag = (*data).fs.wl as u64,
             window_tree_type::WINDOW_TREE_PANE => {
-                if window_count_panes((*(*data).fs.wl).window) == 1 {
+                if window_count_panes((*(*data).fs.wl).window, true) == 1 {
                     *tag = (*data).fs.wl as u64;
                 } else {
                     *tag = (*data).fs.wp as u64;
@@ -682,7 +682,7 @@ unsafe fn window_tree_draw_window(
         let cy = (*(*ctx).s).cy;
         let mut gc: grid_cell = zeroed();
 
-        let total = window_count_panes(w);
+        let total = window_count_panes(w, true);
 
         let visible = if sx / total < 24 {
             if sx / 24 != 0 { sx / 24 } else { 1 }

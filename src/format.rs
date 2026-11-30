@@ -848,11 +848,11 @@ pub unsafe fn format_cb_window_layout(ft: *mut format_tree) -> format_table_type
         }
 
         if !(*w).saved_layout_root.is_null() {
-            return layout_dump((*w).saved_layout_root)
+            return layout_dump(w, (*w).saved_layout_root)
                 .map(Into::into)
                 .unwrap_or_default();
         }
-        layout_dump((*w).layout_root)
+        layout_dump(w, (*w).layout_root)
             .map(Into::into)
             .unwrap_or_default()
     }
@@ -867,7 +867,7 @@ pub unsafe fn format_cb_window_visible_layout(ft: *mut format_tree) -> format_ta
             return format_table_type::None;
         }
 
-        layout_dump((*w).layout_root)
+        layout_dump(w, (*w).layout_root)
             .map(Into::into)
             .unwrap_or_default()
     }
@@ -3046,7 +3046,7 @@ pub unsafe fn format_cb_window_offset_y(ft: *mut format_tree) -> format_table_ty
 pub unsafe fn format_cb_window_panes(ft: *mut format_tree) -> format_table_type {
     unsafe {
         if !(*ft).w.is_null() {
-            return format!("{}", window_count_panes((*ft).w)).into();
+            return format!("{}", window_count_panes((*ft).w, true)).into();
         }
         format_table_type::None
     }

@@ -37,14 +37,33 @@ pub unsafe fn layout_checksum(mut layout: *const u8) -> u16 {
 }
 
 /// Dump layout as a string.
-pub unsafe fn layout_dump(root: *mut layout_cell) -> Option<String> {
+pub unsafe fn layout_dump(w: *mut window, root: *mut layout_cell) -> Option<String> {
     unsafe {
         let mut layout: MaybeUninit<[u8; 8192]> = MaybeUninit::<[u8; 8192]>::uninit();
         let layout = layout.as_mut_ptr() as *mut u8;
+        let mut bracket = false;
 
         *layout = b'\0' as _;
         if layout_append(root, layout, 8192) != 0 {
             return None;
+        }
+
+        // The floating panes are in a group in angle brackets after the tiled panes.
+        for wp in tailq_foreach::<_, discr_zentry>(&raw mut (*w).z_index).map(NonNull::as_ptr) {
+            if !(*wp).flags.intersects(window_pane_flags::PANE_FLOATING) {
+                break;
+            }
+            if !bracket {
+                strlcat(layout, c!("<"), 8192);
+                bracket = true;
+            }
+            if layout_append((*wp).layout_cell, layout, 8192) != 0 {
+                return None;
+            }
+            strlcat(layout, c!(","), 8192);
+        }
+        if bracket {
+            *layout.add(strlen(layout) - 1) = b'>';
         }
 
         Some(format!("{:04x},{}", layout_checksum(layout), _s(layout)))
@@ -61,6 +80,9 @@ pub unsafe fn layout_append(lc: *mut layout_cell, buf: *mut u8, len: usize) -> i
 
         if len == 0 {
             return -1;
+        }
+        if lc.is_null() {
+            return 0;
         }
 
         let tmplen = if !(*lc).wp.is_null() {
@@ -114,7 +136,7 @@ pub unsafe fn layout_append(lc: *mut layout_cell, buf: *mut u8, len: usize) -> i
                 }
                 *buf.add(strlen(buf) - 1) = *brackets;
             }
-            layout_type::LAYOUT_WINDOWPANE => (),
+            layout_type::LAYOUT_FLOATING | layout_type::LAYOUT_WINDOWPANE => (),
         }
     }
     0
@@ -126,7 +148,7 @@ pub unsafe fn layout_check(lc: *mut layout_cell) -> bool {
         let mut n = 0u32;
 
         match (*lc).type_ {
-            layout_type::LAYOUT_WINDOWPANE => (),
+            layout_type::LAYOUT_FLOATING | layout_type::LAYOUT_WINDOWPANE => (),
             layout_type::LAYOUT_LEFTRIGHT => {
                 for lcchild in tailq_foreach(&raw mut (*lc).cells).map(NonNull::as_ptr) {
                     if (*lcchild).sy != (*lc).sy {
@@ -137,7 +159,7 @@ pub unsafe fn layout_check(lc: *mut layout_cell) -> bool {
                     }
                     n += (*lcchild).sx + 1;
                 }
-                if n - 1 != (*lc).sx {
+                if n.wrapping_sub(1) != (*lc).sx {
                     return false;
                 }
             }
@@ -151,7 +173,7 @@ pub unsafe fn layout_check(lc: *mut layout_cell) -> bool {
                     }
                     n += (*lcchild).sy + 1;
                 }
-                if n - 1 != (*lc).sy {
+                if n.wrapping_sub(1) != (*lc).sy {
                     return false;
                 }
             }
@@ -163,7 +185,8 @@ pub unsafe fn layout_check(lc: *mut layout_cell) -> bool {
 pub unsafe fn layout_parse(w: *mut window, mut layout: *const u8, cause: *mut *mut u8) -> i32 {
     let __func__ = c!("layout_parse");
     unsafe {
-        let mut lc: *mut layout_cell;
+        let mut tiled_lc: *mut layout_cell = null_mut();
+        let mut floating_lc: *mut layout_cell = null_mut();
         let mut csum: u16 = 0;
         let mut n: i32 = 0;
 
@@ -180,10 +203,21 @@ pub unsafe fn layout_parse(w: *mut window, mut layout: *const u8, cause: *mut *m
             }
 
             // Build the layout.
-            lc = layout_construct(null_mut(), &raw mut layout);
-            if lc.is_null() {
+            if layout_construct(
+                null_mut(),
+                &raw mut layout,
+                &raw mut tiled_lc,
+                &raw mut floating_lc,
+            ) != 0
+            {
                 *cause = xstrdup_(c"invalid layout").as_ptr();
                 return -1;
+            }
+            if tiled_lc.is_null() {
+                // A stub layout cell for an empty window.
+                tiled_lc = layout_create_cell(null_mut());
+                (*tiled_lc).type_ = layout_type::LAYOUT_LEFTRIGHT;
+                layout_set_size(tiled_lc, (*w).sx, (*w).sy, 0, 0);
             }
             if *layout != b'\0' {
                 *cause = xstrdup_(c"invalid layout").as_ptr();
@@ -191,9 +225,12 @@ pub unsafe fn layout_parse(w: *mut window, mut layout: *const u8, cause: *mut *m
             }
 
             // Check this window will fit into the layout.
+            let npanes = window_count_panes(w, true);
             loop {
-                let npanes = window_count_panes(w);
-                let ncells = layout_count_cells(lc);
+                let mut ncells = layout_count_cells(tiled_lc);
+                if !floating_lc.is_null() {
+                    ncells += layout_count_cells(floating_lc);
+                }
                 if npanes > ncells {
                     *cause = format_nul!("have {} panes but need {}", npanes, ncells);
                     break 'fail;
@@ -202,9 +239,15 @@ pub unsafe fn layout_parse(w: *mut window, mut layout: *const u8, cause: *mut *m
                     break;
                 }
 
-                // Fewer panes than cells - close the bottom right.
-                let lcchild = layout_find_bottomright(lc);
-                layout_destroy_cell(w, lcchild, &raw mut lc);
+                // Fewer panes than cells - close floating panes first then close the bottom right
+                // until none remain.
+                if !floating_lc.is_null() && !tailq_empty(&raw mut (*floating_lc).cells) {
+                    let lcchild = tailq_first(&raw mut (*floating_lc).cells);
+                    layout_destroy_cell(w, lcchild, &raw mut floating_lc);
+                } else {
+                    let lcchild = layout_find_bottomright(tiled_lc);
+                    layout_destroy_cell(w, lcchild, &raw mut tiled_lc);
+                }
             }
 
             // It appears older versions of tmux were able to generate layouts with
@@ -212,97 +255,128 @@ pub unsafe fn layout_parse(w: *mut window, mut layout: *const u8, cause: *mut *m
             // correct that (if this is still wrong the check code will catch it).
             let mut sy = 0;
             let mut sx = 0;
-            match (*lc).type_ {
+            match (*tiled_lc).type_ {
                 layout_type::LAYOUT_WINDOWPANE => (),
                 layout_type::LAYOUT_LEFTRIGHT => {
-                    for lcchild in tailq_foreach(&raw mut (*lc).cells).map(NonNull::as_ptr) {
+                    for lcchild in tailq_foreach(&raw mut (*tiled_lc).cells).map(NonNull::as_ptr) {
                         sy = (*lcchild).sy + 1;
                         sx += (*lcchild).sx + 1;
                         continue;
                     }
                 }
                 layout_type::LAYOUT_TOPBOTTOM => {
-                    for lcchild in tailq_foreach(&raw mut (*lc).cells).map(NonNull::as_ptr) {
+                    for lcchild in tailq_foreach(&raw mut (*tiled_lc).cells).map(NonNull::as_ptr) {
                         sx = (*lcchild).sx + 1;
                         sy += (*lcchild).sy + 1;
                         continue;
                     }
                 }
+                layout_type::LAYOUT_FLOATING => {
+                    *cause = xstrdup_(c"invalid layout").as_ptr();
+                    break 'fail;
+                }
             }
-            if (*lc).type_ != layout_type::LAYOUT_WINDOWPANE && ((*lc).sx != sx || (*lc).sy != sy) {
-                log_debug!("fix layout {},{} to {},{}", (*lc).sx, (*lc).sy, sx, sy);
-                layout_print_cell(lc, __func__, 0);
-                (*lc).sx = sx - 1;
-                (*lc).sy = sy - 1;
+            if (*tiled_lc).type_ != layout_type::LAYOUT_WINDOWPANE
+                && ((*tiled_lc).sx != sx || (*tiled_lc).sy != sy)
+            {
+                layout_print_cell(tiled_lc, __func__, 0);
+                (*tiled_lc).sx = sx.wrapping_sub(1);
+                (*tiled_lc).sy = sy.wrapping_sub(1);
             }
 
             // Check the new layout.
-            if !layout_check(lc) {
+            if !layout_check(tiled_lc) {
                 *cause = xstrdup_(c"size mismatch after applying layout").as_ptr();
                 break 'fail;
             }
 
-            // Resize to the layout size.
-            window_resize(w, (*lc).sx, (*lc).sy, -1, -1);
+            // Resize window to the layout size.
+            if sx != 0 && sy != 0 {
+                window_resize(w, (*tiled_lc).sx, (*tiled_lc).sy, -1, -1);
+            }
 
             // Destroy the old layout and swap to the new.
             layout_free_cell((*w).layout_root);
-            (*w).layout_root = lc;
+            (*w).layout_root = tiled_lc;
 
             // Assign the panes into the cells.
             let mut wp = tailq_first(&raw mut (*w).panes);
-            layout_assign(&raw mut wp, lc);
+            layout_assign(&raw mut wp, tiled_lc, 0);
+            if !floating_lc.is_null() {
+                layout_assign(&raw mut wp, floating_lc, window_pane_flags::PANE_FLOATING.bits());
+            }
 
             // Update pane offsets and sizes.
             layout_fix_offsets(w);
             layout_fix_panes(w, null_mut());
             recalculate_sizes();
+            layout_print_cell(tiled_lc, __func__, 0);
 
-            layout_print_cell(lc, __func__, 0);
+            // Free the floating layout cell, no longer needed.
+            if !floating_lc.is_null() {
+                layout_free_cell(floating_lc);
+            }
 
             notify_window(c"window-layout-changed", w);
 
             return 0;
         }
         // fail:
-        layout_free_cell(lc);
+        layout_free_cell(tiled_lc);
+        layout_free_cell(floating_lc);
         -1
     }
 }
 
-/// Assign panes into cells.
-unsafe fn layout_assign(wp: *mut *mut window_pane, lc: *mut layout_cell) {
+/// Assign panes into cells. The flags are or-ed into the panes of the cells below the first level
+/// (as in C, where the children are always given 1).
+unsafe fn layout_assign(wp: *mut *mut window_pane, lc: *mut layout_cell, flags: i32) {
     unsafe {
+        if lc.is_null() {
+            return;
+        }
+
         match (*lc).type_ {
             layout_type::LAYOUT_WINDOWPANE => {
+                // There may be fewer panes than cells if the layout was built from a string for a
+                // different number of panes, but the cells were destroyed to match above.
+                if (*wp).is_null() {
+                    return;
+                }
                 layout_make_leaf(lc, *wp);
+                (**wp).flags |= window_pane_flags::from_bits_retain(flags);
                 *wp = tailq_next::<_, _, discr_entry>(*wp);
             }
-            layout_type::LAYOUT_LEFTRIGHT | layout_type::LAYOUT_TOPBOTTOM => {
+            layout_type::LAYOUT_LEFTRIGHT
+            | layout_type::LAYOUT_TOPBOTTOM
+            | layout_type::LAYOUT_FLOATING => {
                 for lcchild in tailq_foreach(&raw mut (*lc).cells).map(NonNull::as_ptr) {
-                    layout_assign(wp, lcchild);
+                    layout_assign(wp, lcchild, 1);
                 }
             }
         }
     }
 }
 
-/// Construct a cell from all or part of a layout tree.
-unsafe fn layout_construct(lcparent: *mut layout_cell, layout: *mut *const u8) -> *mut layout_cell {
+/// Construct one cell from the start of a layout string, or return null if there is none.
+unsafe fn layout_construct_cell(
+    lcparent: *mut layout_cell,
+    layout: *mut *const u8,
+) -> *mut layout_cell {
     unsafe {
         let lc;
         let mut sx = 0u32;
         let mut sy = 0u32;
-        let mut xoff = 0u32;
-        let mut yoff = 0u32;
+        let mut xoff = 0i32;
+        let mut yoff = 0i32;
 
-        'fail: {
+        {
             if !(**layout).is_ascii_digit() {
                 return null_mut();
             }
             if sscanf(
                 (*layout).cast(),
-                c"%ux%u,%u,%u".as_ptr(),
+                c"%ux%u,%d,%d".as_ptr(),
                 &raw mut sx,
                 &raw mut sy,
                 &raw mut xoff,
@@ -352,27 +426,59 @@ unsafe fn layout_construct(lcparent: *mut layout_cell, layout: *mut *const u8) -
             (*lc).sy = sy;
             (*lc).xoff = xoff;
             (*lc).yoff = yoff;
+        }
 
+        lc
+    }
+}
+
+/// Given a character string layout, recursively construct cells. Possible results:
+///  *lc LAYOUT_WINDOWPANE, no children
+///  *lc LAYOUT_LEFTRIGHT or LAYOUT_TOPBOTTOM, with children
+///  *floating_lc LAYOUT_FLOATING, with children
+/// Return 0 on success or -1 on error (the cells made are freed).
+unsafe fn layout_construct(
+    lcparent: *mut layout_cell,
+    layout: *mut *const u8,
+    lc: *mut *mut layout_cell,
+    floating_lc: *mut *mut layout_cell,
+) -> i32 {
+    unsafe {
+        let mut saved_lc: *mut layout_cell = null_mut();
+
+        *lc = layout_construct_cell(lcparent, layout);
+
+        'fail: {
             match **layout {
-                b',' | b'}' | b']' | b'\0' => return lc,
-                b'{' => (*lc).type_ = layout_type::LAYOUT_LEFTRIGHT,
-                b'[' => (*lc).type_ = layout_type::LAYOUT_TOPBOTTOM,
+                b',' | b'}' | b']' | b'>' | b'\0' => return 0,
+                b'{' | b'[' if (*lc).is_null() => break 'fail,
+                b'{' => (**lc).type_ = layout_type::LAYOUT_LEFTRIGHT,
+                b'[' => (**lc).type_ = layout_type::LAYOUT_TOPBOTTOM,
+                b'<' => {
+                    saved_lc = *lc;
+                    *lc = layout_create_cell(lcparent);
+                    (**lc).type_ = layout_type::LAYOUT_FLOATING;
+                }
                 _ => break 'fail,
             }
 
             loop {
+                let mut lcchild: *mut layout_cell = null_mut();
+
                 (*layout) = (*layout).add(1);
-                let lcchild = layout_construct(lc, layout);
+                if layout_construct(*lc, layout, &raw mut lcchild, floating_lc) != 0 {
+                    break 'fail;
+                }
                 if lcchild.is_null() {
                     break 'fail;
                 }
-                tailq_insert_tail(&raw mut (*lc).cells, lcchild);
+                tailq_insert_tail(&raw mut (**lc).cells, lcchild);
                 if **layout != b',' {
                     break;
                 }
             }
 
-            match (*lc).type_ {
+            match (**lc).type_ {
                 layout_type::LAYOUT_LEFTRIGHT => {
                     if **layout != b'}' {
                         break 'fail;
@@ -383,14 +489,29 @@ unsafe fn layout_construct(lcparent: *mut layout_cell, layout: *mut *const u8) -
                         break 'fail;
                     }
                 }
+                layout_type::LAYOUT_FLOATING => {
+                    if **layout != b'>' {
+                        break 'fail;
+                    }
+                    if !(*floating_lc).is_null() {
+                        // A second group of floating panes.
+                        break 'fail;
+                    }
+                    *floating_lc = *lc;
+                    *lc = saved_lc;
+                }
                 _ => break 'fail,
             }
             (*layout) = (*layout).add(1);
 
-            return lc;
+            return 0;
         }
         // fail:
-        layout_free_cell(lc);
-        null_mut()
+        layout_free_cell(*lc);
+        *lc = null_mut();
+        layout_free_cell(saved_lc);
+        layout_free_cell(*floating_lc);
+        *floating_lc = null_mut();
+        -1
     }
 }

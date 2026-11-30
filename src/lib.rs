@@ -297,6 +297,7 @@ struct discr_sentry;
 struct discr_time_entry;
 struct discr_tree_entry;
 struct discr_wentry;
+struct discr_zentry;
 
 /// Minimum layout cell size, NOT including border lines.
 const PANE_MINIMUM: u32 = 1;
@@ -1391,6 +1392,8 @@ struct window_pane {
     entry: tailq_entry<window_pane>,
     /// link in list of last visited
     sentry: tailq_entry<window_pane>,
+    /// z-index link in list of all panes
+    zentry: tailq_entry<window_pane>,
     tree_entry: rb_entry<window_pane>,
 }
 type window_panes = tailq_head<window_pane>;
@@ -1404,6 +1407,11 @@ impl Entry<window_pane, discr_entry> for window_pane {
 impl Entry<window_pane, discr_sentry> for window_pane {
     unsafe fn entry(this: *mut Self) -> *mut tailq_entry<window_pane> {
         unsafe { &raw mut (*this).sentry }
+    }
+}
+impl Entry<window_pane, discr_zentry> for window_pane {
+    unsafe fn entry(this: *mut Self) -> *mut tailq_entry<window_pane> {
+        unsafe { &raw mut (*this).zentry }
     }
 }
 
@@ -1441,6 +1449,8 @@ struct window {
 
     active: *mut window_pane,
     last_panes: window_panes,
+    /// the panes in z-index order, floating panes first
+    z_index: window_panes,
     panes: window_panes,
 
     lastlayout: i32,
@@ -1558,6 +1568,7 @@ const PANE_SCROLLBARS_CHARACTER: u8 = b' ';
 enum layout_type {
     LAYOUT_LEFTRIGHT,
     LAYOUT_TOPBOTTOM,
+    LAYOUT_FLOATING,
     LAYOUT_WINDOWPANE,
 }
 
@@ -1575,8 +1586,8 @@ struct layout_cell {
     sx: u32,
     sy: u32,
 
-    xoff: u32,
-    yoff: u32,
+    xoff: i32,
+    yoff: i32,
 
     wp: *mut window_pane,
     cells: layout_cells,
@@ -2646,6 +2657,7 @@ bitflags::bitflags! {
         const SPAWN_FULLSIZE = 0x20;
         const SPAWN_EMPTY = 0x40;
         const SPAWN_ZOOM = 0x80;
+        const SPAWN_FLOATING = 0x100;
     }
 }
 
