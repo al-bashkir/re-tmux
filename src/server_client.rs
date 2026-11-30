@@ -2506,6 +2506,18 @@ pub unsafe fn server_client_loop() {
             server_client_check_window_resize(w);
         }
 
+        // Notify modes that pane styles may have changed.
+        for w in rb_foreach(&raw mut WINDOWS).map(NonNull::as_ptr) {
+            for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+                if (*wp).flags.intersects(window_pane_flags::PANE_STYLECHANGED)
+                    && let Some(wme) = NonNull::new(tailq_first(&raw mut (*wp).modes))
+                    && let Some(style_changed) = (*(*wme.as_ptr()).mode).style_changed
+                {
+                    style_changed(wme);
+                }
+            }
+        }
+
         // Check clients.
         for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
             server_client_check_exit(c);

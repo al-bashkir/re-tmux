@@ -19,6 +19,7 @@ pub static WINDOW_COPY_MODE: window_mode = window_mode {
     init: window_copy_init,
     free: window_copy_free,
     resize: window_copy_resize,
+    style_changed: Some(window_copy_style_changed),
     key_table: Some(window_copy_key_table),
     command: Some(window_copy_command),
     formats: Some(window_copy_formats),
@@ -33,6 +34,7 @@ pub static WINDOW_VIEW_MODE: window_mode = window_mode {
     init: window_copy_view_init,
     free: window_copy_free,
     resize: window_copy_resize,
+    style_changed: Some(window_copy_style_changed),
     key_table: Some(window_copy_key_table),
     command: Some(window_copy_command),
     formats: Some(window_copy_formats),
@@ -5255,6 +5257,18 @@ pub unsafe fn window_copy_redraw_screen(wme: *mut window_mode_entry) {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
 
         window_copy_redraw_lines(wme, 0, screen_size_y(&raw mut (*data).screen));
+    }
+}
+
+unsafe fn window_copy_style_changed(wme: NonNull<window_mode_entry>) {
+    unsafe {
+        let wme = wme.as_ptr();
+        let data: *mut window_copy_mode_data = (*wme).data.cast();
+
+        if !(*data).screen.sel.is_null() {
+            window_copy_set_selection(wme, 0, 1);
+        }
+        window_copy_redraw_screen(wme);
     }
 }
 

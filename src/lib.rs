@@ -1265,6 +1265,7 @@ struct window_mode {
     free: unsafe fn(NonNull<window_mode_entry>),
     resize: unsafe fn(NonNull<window_mode_entry>, u32, u32),
     update: Option<unsafe fn(NonNull<window_mode_entry>)>,
+    style_changed: Option<unsafe fn(NonNull<window_mode_entry>)>,
     key: Option<
         unsafe fn(
             NonNull<window_mode_entry>,
