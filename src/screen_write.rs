@@ -281,13 +281,22 @@ unsafe fn screen_write_redraw_line(ctx: *mut screen_write_ctx, ttyctx: *mut tty_
     unsafe {
         let s = (*ctx).s;
         let mut gc: grid_cell = zeroed();
+        let mut ngc: grid_cell = zeroed();
 
         for (cx, nx) in screen_write_visible_ranges(ctx, 0, yy, screen_size_x(s)) {
             for cx in cx..(cx + nx) {
                 grid_view_get_cell((*s).grid, cx, yy, &raw mut gc);
+                // C ignores that there may be no selection (ngc is not set then).
+                if gc.flags.intersects(grid_flag::SELECTED)
+                    && screen_select_cell(s, &raw mut ngc, &raw const gc)
+                {
+                    (*ttyctx).cell = &raw const ngc;
+                } else {
+                    (*ttyctx).cell = &raw const gc;
+                }
+
                 (*ttyctx).ocx = cx;
                 (*ttyctx).ocy = yy;
-                (*ttyctx).cell = &raw const gc;
                 tty_write(tty_cmd_cell, ttyctx);
             }
         }
@@ -2679,6 +2688,9 @@ pub unsafe fn screen_write_cell(ctx: *mut screen_write_ctx, gc: *const grid_cell
             skip = false;
         }
 
+        // Get visible ranges for the character before moving the cursor.
+        let ranges = screen_write_visible_ranges(ctx, (*s).cx, (*s).cy, width);
+
         // Move the cursor. If not wrapping, stick at the last character and
         // replace it.
         let not_wrap = !((*s).mode.intersects(mode_flag::MODE_WRAP)) as i32;
@@ -2695,18 +2707,38 @@ pub unsafe fn screen_write_cell(ctx: *mut screen_write_ctx, gc: *const grid_cell
             tty_write(tty_cmd_insertcharacter, &raw mut ttyctx);
         }
 
-        // Write to the screen.
-        if !skip && !(*s).mode.intersects(mode_flag::MODE_SYNC) {
-            if selected {
-                screen_select_cell(s, &raw mut tmp_gc, gc);
-                ttyctx.cell = &tmp_gc;
-            } else {
-                ttyctx.cell = gc;
-            }
-            if redraw {
-                ttyctx.flags |= tty_ctx_flags::TTY_CTX_CELL_DRAW_LINE;
-            }
+        // If not writing, done now.
+        if skip || (*s).mode.intersects(mode_flag::MODE_SYNC) {
+            return;
+        }
+
+        // Do a full line redraw if needed.
+        if redraw {
+            screen_write_redraw_line(ctx, &raw mut ttyctx, (*s).cy);
+            return;
+        }
+
+        // Work out the cell attributes.
+        if !(selected && screen_select_cell(s, &raw mut tmp_gc, gc)) {
+            memcpy__(&raw mut tmp_gc, gc);
+        }
+        ttyctx.cell = &tmp_gc;
+
+        // If the cell is fully visible, it can be written entirely.
+        let vis: u32 = ranges.iter().map(|&(_, n)| n).sum();
+        if vis >= width {
             tty_write(tty_cmd_cell, &raw mut ttyctx);
+            return;
+        }
+
+        // Otherwise this is a wide character or tab partly obscured. Write spaces in the visible
+        // regions.
+        utf8_set(&raw mut tmp_gc.data, b' ');
+        for (cx, nx) in ranges {
+            for n in 0..nx {
+                ttyctx.ocx = cx + n;
+                tty_write(tty_cmd_cell, &raw mut ttyctx);
+            }
         }
     }
 }
@@ -2813,6 +2845,17 @@ pub unsafe fn screen_write_combine(ctx: *mut screen_write_ctx, gc: *const grid_c
         grid_view_set_cell(gd, cx - n, cy, &last);
         if force_wide != 0 {
             grid_view_set_padding(gd, cx - 1, cy);
+        }
+
+        // Check if all of this character is visible. No character will be obscured in the middle,
+        // only on left or right, but there could be an empty range in the visible ranges so we add
+        // them all up. If part of it is obscured, it is not redrawn (the screen is changed).
+        let vis: u32 = screen_write_visible_ranges(ctx, cx - n, cy, n)
+            .iter()
+            .map(|&(_, width)| width)
+            .sum();
+        if vis < n {
+            return 1;
         }
 
         // Redraw the combined cell. If forcing the cell to width 2, reset the

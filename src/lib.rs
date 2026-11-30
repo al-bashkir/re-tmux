@@ -1905,11 +1905,10 @@ bitflags::bitflags! {
         const TTY_CTX_WINDOW_BIGGER = 0x4;
         const TTY_CTX_SYNC = 0x8;
         const TTY_CTX_OVERLAY_SYNC = 0x10;
-        const TTY_CTX_CELL_DRAW_LINE = 0x20;
         /// Reset the cached cursor position after the cell.
-        const TTY_CTX_CELL_INVALIDATE = 0x40;
+        const TTY_CTX_CELL_INVALIDATE = 0x20;
         /// A floating pane overlaps the pane.
-        const TTY_CTX_PANE_OBSCURED = 0x80;
+        const TTY_CTX_PANE_OBSCURED = 0x40;
     }
 }
 
