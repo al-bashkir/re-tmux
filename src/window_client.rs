@@ -223,6 +223,21 @@ pub unsafe fn window_client_get_key(
     }
 }
 
+const WINDOW_CLIENT_HELP_LINES: [&str; 8] = [
+    "\r\x1b[1m      Enter \x1b[0m\x0ex\x0f \x1b[0mChoose selected %1\n",
+    "\r\x1b[1m          d \x1b[0m\x0ex\x0f \x1b[0mDetach selected %1\n",
+    "\r\x1b[1m          D \x1b[0m\x0ex\x0f \x1b[0mDetach tagged %1s\n",
+    "\r\x1b[1m          x \x1b[0m\x0ex\x0f \x1b[0mDetach selected %1\n",
+    "\r\x1b[1m          X \x1b[0m\x0ex\x0f \x1b[0mDetach tagged %1s\n",
+    "\r\x1b[1m          z \x1b[0m\x0ex\x0f \x1b[0mSuspend selected %1\n",
+    "\r\x1b[1m          Z \x1b[0m\x0ex\x0f \x1b[0mSuspend tagged %1s\n",
+    "\r\x1b[1m          f \x1b[0m\x0ex\x0f \x1b[0mEnter a filter\n",
+];
+
+fn window_client_help() -> (u32, &'static str, &'static [&'static str]) {
+    (0, "client", &WINDOW_CLIENT_HELP_LINES)
+}
+
 fn window_client_sort(sort_crit: &mut sort_criteria) {
     sort_use_order_seq(sort_crit, &WINDOW_CLIENT_ORDER_SEQ);
 }
@@ -269,6 +284,7 @@ pub unsafe fn window_client_init(
             Some(window_client_get_key),
             None,
             Some(window_client_sort),
+            Some(window_client_help),
             data.cast(),
             WINDOW_CLIENT_MENU_ITEMS.as_slice(),
             &raw mut s,

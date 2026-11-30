@@ -303,6 +303,20 @@ pub unsafe fn window_buffer_get_key(
     }
 }
 
+const WINDOW_BUFFER_HELP_LINES: [&str; 7] = [
+    "\r\x1b[1m      Enter \x1b[0m\x0ex\x0f \x1b[0mPaste selected %1\n",
+    "\r\x1b[1m          p \x1b[0m\x0ex\x0f \x1b[0mPaste selected %1\n",
+    "\r\x1b[1m          P \x1b[0m\x0ex\x0f \x1b[0mPaste tagged %1s\n",
+    "\r\x1b[1m          d \x1b[0m\x0ex\x0f \x1b[0mDelete selected %1\n",
+    "\r\x1b[1m          D \x1b[0m\x0ex\x0f \x1b[0mDelete tagged %1s\n",
+    "\r\x1b[1m          e \x1b[0m\x0ex\x0f \x1b[0mOpen %1 in editor\n",
+    "\r\x1b[1m          f \x1b[0m\x0ex\x0f \x1b[0mEnter a filter\n",
+];
+
+fn window_buffer_help() -> (u32, &'static str, &'static [&'static str]) {
+    (0, "buffer", &WINDOW_BUFFER_HELP_LINES)
+}
+
 fn window_buffer_sort(sort_crit: &mut sort_criteria) {
     sort_use_order_seq(sort_crit, &WINDOW_BUFFER_ORDER_SEQ);
 }
@@ -347,6 +361,7 @@ pub unsafe fn window_buffer_init(
             Some(window_buffer_get_key),
             None,
             Some(window_buffer_sort),
+            Some(window_buffer_help),
             data as *mut window_buffer_modedata as *mut c_void,
             WINDOW_BUFFER_MENU_ITEMS.as_slice(),
             &raw mut s,

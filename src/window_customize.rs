@@ -1157,6 +1157,22 @@ unsafe fn window_customize_height(_modedata: *mut c_void, _height: u32) -> u32 {
     12
 }
 
+const WINDOW_CUSTOMIZE_HELP_LINES: [&str; 9] = [
+    "\r\x1b[1m   Enter, s \x1b[0m\x0ex\x0f \x1b[0mSet %1 value\n",
+    "\r\x1b[1m          S \x1b[0m\x0ex\x0f \x1b[0mSet global %1 value\n",
+    "\r\x1b[1m          w \x1b[0m\x0ex\x0f \x1b[0mSet window %1 value\n",
+    "\r\x1b[1m          d \x1b[0m\x0ex\x0f \x1b[0mSet to default value\n",
+    "\r\x1b[1m          D \x1b[0m\x0ex\x0f \x1b[0mSet tagged %1s to default value\n",
+    "\r\x1b[1m          u \x1b[0m\x0ex\x0f \x1b[0mUnset an %1\n",
+    "\r\x1b[1m          U \x1b[0m\x0ex\x0f \x1b[0mUnset tagged %1s\n",
+    "\r\x1b[1m          f \x1b[0m\x0ex\x0f \x1b[0mEnter a filter\n",
+    "\r\x1b[1m          v \x1b[0m\x0ex\x0f \x1b[0mToggle information\n",
+];
+
+fn window_customize_help() -> (u32, &'static str, &'static [&'static str]) {
+    (52, "option", &WINDOW_CUSTOMIZE_HELP_LINES)
+}
+
 pub unsafe fn window_customize_init(
     wme: NonNull<window_mode_entry>,
     fs: *mut cmd_find_state,
@@ -1193,6 +1209,7 @@ pub unsafe fn window_customize_init(
             None,
             None,
             None,
+            Some(window_customize_help),
             data.cast(),
             WINDOW_CUSTOMIZE_MENU_ITEMS.as_slice(),
             &raw mut s,

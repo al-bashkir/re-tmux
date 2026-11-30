@@ -36,6 +36,9 @@ pub type mode_tree_swap_cb =
     Option<unsafe fn(_: NonNull<c_void>, _: NonNull<c_void>, _: *mut sort_criteria) -> bool>;
 /// Set the list of sort orders of a mode, and the order if there is none.
 pub type mode_tree_sort_cb = Option<fn(_: &mut sort_criteria)>;
+/// The help of a mode: the width it needs (0 for the default), the name of an item (for %1 in the
+/// lines) and the lines.
+pub type mode_tree_help_cb = Option<fn() -> (u32, &'static str, &'static [&'static str])>;
 pub type mode_tree_each_cb =
     Option<unsafe fn(_: NonNull<c_void>, _: NonNull<c_void>, _: *mut client, _: key_code)>;
 
@@ -76,6 +79,7 @@ pub struct mode_tree_data {
     keycb: mode_tree_key_cb,
     swapcb: mode_tree_swap_cb,
     sortcb: mode_tree_sort_cb,
+    helpcb: mode_tree_help_cb,
 
     children: mode_tree_list,
     saved: mode_tree_list,
@@ -488,6 +492,7 @@ pub unsafe fn mode_tree_start(
     keycb: mode_tree_key_cb,
     swapcb: mode_tree_swap_cb,
     sortcb: mode_tree_sort_cb,
+    helpcb: mode_tree_help_cb,
     modedata: *mut c_void,
     menu: &'static [menu_item],
     s: *mut *mut screen,
@@ -512,6 +517,7 @@ pub unsafe fn mode_tree_start(
             keycb,
             swapcb,
             sortcb,
+            helpcb,
             dead: 0,
             zoomed: 0,
             sort_crit: sort_criteria_from_args(args),
@@ -1279,6 +1285,84 @@ pub unsafe fn mode_tree_menu_callback(
     }
 }
 
+const MODE_TREE_HELP_START: [&str; 21] = [
+    "\r\x1b[1m      Up, k \x1b[0m\x0ex\x0f \x1b[0mMove cursor up\n",
+    "\r\x1b[1m    Down, j \x1b[0m\x0ex\x0f \x1b[0mMove cursor down\n",
+    "\r\x1b[1m          g \x1b[0m\x0ex\x0f \x1b[0mGo to top\n",
+    "\r\x1b[1m          G \x1b[0m\x0ex\x0f \x1b[0mGo to bottom\n",
+    "\r\x1b[1m PPage, C-b \x1b[0m\x0ex\x0f \x1b[0mPage up\n",
+    "\r\x1b[1m NPage, C-f \x1b[0m\x0ex\x0f \x1b[0mPage down\n",
+    "\r\x1b[1m    Left, h \x1b[0m\x0ex\x0f \x1b[0mCollapse %1\n",
+    "\r\x1b[1m   Right, l \x1b[0m\x0ex\x0f \x1b[0mExpand %1\n",
+    "\r\x1b[1m        M-- \x1b[0m\x0ex\x0f \x1b[0mCollapse all %1s\n",
+    "\r\x1b[1m        M-+ \x1b[0m\x0ex\x0f \x1b[0mExpand all %1s\n",
+    "\r\x1b[1m          t \x1b[0m\x0ex\x0f \x1b[0mToggle %1 tag\n",
+    "\r\x1b[1m          T \x1b[0m\x0ex\x0f \x1b[0mUntag all %1s\n",
+    "\r\x1b[1m        C-t \x1b[0m\x0ex\x0f \x1b[0mTag all %1s\n",
+    "\r\x1b[1m        C-s \x1b[0m\x0ex\x0f \x1b[0mSearch forward\n",
+    "\r\x1b[1m        C-r \x1b[0m\x0ex\x0f \x1b[0mSearch backward\n",
+    "\r\x1b[1m          n \x1b[0m\x0ex\x0f \x1b[0mRepeat search forward\n",
+    "\r\x1b[1m          N \x1b[0m\x0ex\x0f \x1b[0mRepeat search backward\n",
+    "\r\x1b[1m          f \x1b[0m\x0ex\x0f \x1b[0mFilter %1s\n",
+    "\r\x1b[1m          O \x1b[0m\x0ex\x0f \x1b[0mChange sort order\n",
+    "\r\x1b[1m          r \x1b[0m\x0ex\x0f \x1b[0mReverse sort order\n",
+    "\r\x1b[1m          v \x1b[0m\x0ex\x0f \x1b[0mToggle preview\n",
+];
+const MODE_TREE_HELP_END: [&str; 1] =
+    ["\r\x1b[1m  q, Escape \x1b[0m\x0ex\x0f \x1b[0mExit mode\x1b[H"];
+const MODE_TREE_HELP_DEFAULT_WIDTH: u32 = 39;
+
+/// Show the help of the mode in a popup that any key closes.
+unsafe fn mode_tree_display_help(mtd: *mut mode_tree_data, c: *mut client) {
+    unsafe {
+        let s = (*c).session;
+        let (mut w, item, lines) = match (*mtd).helpcb {
+            None => (MODE_TREE_HELP_DEFAULT_WIDTH, "item", &[][..]),
+            Some(helpcb) => helpcb(),
+        };
+        w = w.max(MODE_TREE_HELP_DEFAULT_WIDTH);
+        // Two more lines than C for the border, or the first lines scroll out of the popup.
+        let h = (MODE_TREE_HELP_START.len() + lines.len() + MODE_TREE_HELP_END.len() + 2) as u32;
+
+        if (*c).tty.sx < w || (*c).tty.sy < h {
+            return;
+        }
+        let px = ((*c).tty.sx - w) / 2;
+        let py = ((*c).tty.sy - h) / 2;
+
+        if popup_display(
+            popup_flag::POPUP_CLOSEANYKEY | popup_flag::POPUP_NOJOB,
+            box_lines::BOX_LINES_DEFAULT,
+            null_mut(),
+            px,
+            py,
+            w,
+            h,
+            null_mut(),
+            null(),
+            0,
+            null_mut(),
+            null(),
+            null(),
+            c,
+            s,
+            null(),
+            null(),
+            None,
+            null_mut(),
+        ) != 0
+        {
+            return;
+        }
+
+        popup_write(c, b"\x1b[H\x1b[?25l\x1b[?7l\x1b)0");
+        for line in MODE_TREE_HELP_START.iter().chain(lines).chain(&MODE_TREE_HELP_END) {
+            popup_write(c, line.replace("%1", item).as_bytes());
+        }
+        popup_write(c, b"\x1b[H");
+    }
+}
+
 pub unsafe fn mode_tree_display_menu(
     mtd: *mut mode_tree_data,
     c: *mut client,
@@ -1421,6 +1505,8 @@ pub unsafe fn mode_tree_key(
             pub const Q: u64 = 'q' as u64;
             pub const ESC: u64 = '\x1b' as u64;
             pub const G_CTRL: u64 = 'g' as u64 | KEYC_CTRL;
+            pub const H_CTRL: u64 = 'h' as u64 | KEYC_CTRL;
+            pub const KEYC_F1: u64 = keyc::KEYC_F1 as u64;
 
             pub const K: u64 = 'k' as u64;
             pub const P_CTRL: u64 = 'p' as u64 | KEYC_CTRL;
@@ -1481,6 +1567,8 @@ pub unsafe fn mode_tree_key(
 
         match *key {
             code::Q | code::ESC | code::G_CTRL => return 1,
+
+            code::KEYC_F1 | code::H_CTRL => mode_tree_display_help(mtd, c),
 
             code::KEYC_UP | code::K | code::KEYC_WHEELUP_PANE | code::P_CTRL => {
                 mode_tree_up(mtd, 1);

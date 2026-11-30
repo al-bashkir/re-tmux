@@ -1131,7 +1131,7 @@ pub unsafe fn input_set_state(ictx: *mut input_ctx, itr: *const input_transition
 }
 
 /// Parse data.
-fn input_parse(ictx: *mut input_ctx, buf: *mut u8, len: usize) {
+fn input_parse(ictx: *mut input_ctx, buf: *const u8, len: usize) {
     unsafe {
         let sctx = &raw mut (*ictx).ctx;
         let mut state: *const input_state = null();
@@ -1203,7 +1203,7 @@ pub unsafe fn input_parse_pane(wp: *mut window_pane) {
 }
 
 /// Parse given input.
-pub unsafe fn input_parse_buffer(wp: *mut window_pane, buf: *mut u8, len: usize) {
+pub unsafe fn input_parse_buffer(wp: *mut window_pane, buf: *const u8, len: usize) {
     unsafe {
         let ictx = (*wp).ictx;
         let sctx = &raw mut (*ictx).ctx;
@@ -1239,7 +1239,7 @@ pub unsafe fn input_parse_screen(
     s: *mut screen,
     cb: screen_write_init_ctx_cb,
     arg: *mut c_void,
-    buf: *mut u8,
+    buf: *const u8,
     len: usize,
 ) {
     unsafe {

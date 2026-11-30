@@ -1017,6 +1017,25 @@ unsafe fn window_tree_swap(
     }
 }
 
+const WINDOW_TREE_HELP_LINES: [&str; 12] = [
+    "\r\x1b[1m      Enter \x1b[0m\x0ex\x0f \x1b[0mChoose selected item\n",
+    "\r\x1b[1m       S-Up \x1b[0m\x0ex\x0f \x1b[0mSwap current and previous window\n",
+    "\r\x1b[1m     S-Down \x1b[0m\x0ex\x0f \x1b[0mSwap current and next window\n",
+    "\r\x1b[1m          x \x1b[0m\x0ex\x0f \x1b[0mKill selected item\n",
+    "\r\x1b[1m          X \x1b[0m\x0ex\x0f \x1b[0mKill tagged items\n",
+    "\r\x1b[1m          < \x1b[0m\x0ex\x0f \x1b[0mScroll previews left\n",
+    "\r\x1b[1m          > \x1b[0m\x0ex\x0f \x1b[0mScroll previews right\n",
+    "\r\x1b[1m          m \x1b[0m\x0ex\x0f \x1b[0mSet the marked pane\n",
+    "\r\x1b[1m          M \x1b[0m\x0ex\x0f \x1b[0mClear the marked pane\n",
+    "\r\x1b[1m          : \x1b[0m\x0ex\x0f \x1b[0mRun a command for each tagged item\n",
+    "\r\x1b[1m          f \x1b[0m\x0ex\x0f \x1b[0mEnter a format\n",
+    "\r\x1b[1m          H \x1b[0m\x0ex\x0f \x1b[0mJump to the starting pane\n",
+];
+
+fn window_tree_help() -> (u32, &'static str, &'static [&'static str]) {
+    (51, "item", &WINDOW_TREE_HELP_LINES)
+}
+
 fn window_tree_sort(sort_crit: &mut sort_criteria) {
     sort_use_order_seq(sort_crit, &WINDOW_TREE_ORDER_SEQ);
 }
@@ -1077,6 +1096,7 @@ unsafe fn window_tree_init(
             Some(window_tree_get_key),
             Some(window_tree_swap),
             Some(window_tree_sort),
+            Some(window_tree_help),
             data.cast(),
             WINDOW_TREE_MENU_ITEMS.as_slice(),
             &raw mut s,
