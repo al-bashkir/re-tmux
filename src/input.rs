@@ -284,6 +284,7 @@ enum input_csi_type {
     INPUT_CSI_IL,
     INPUT_CSI_MODOFF,
     INPUT_CSI_MODSET,
+    INPUT_CSI_QUERY,
     INPUT_CSI_QUERY_PRIVATE,
     INPUT_CSI_RCP,
     INPUT_CSI_REP,
@@ -303,7 +304,7 @@ enum input_csi_type {
 }
 
 /// control (csi) command table.
-static INPUT_CSI_TABLE: [input_table_entry; 42] = [
+static INPUT_CSI_TABLE: [input_table_entry; 43] = [
     input_table_entry::new_csi('@', c"", input_csi_type::INPUT_CSI_ICH),
     input_table_entry::new_csi('A', c"", input_csi_type::INPUT_CSI_CUU),
     input_table_entry::new_csi('B', c"", input_csi_type::INPUT_CSI_CUD),
@@ -339,6 +340,7 @@ static INPUT_CSI_TABLE: [input_table_entry; 42] = [
     input_table_entry::new_csi('n', c"", input_csi_type::INPUT_CSI_DSR),
     input_table_entry::new_csi('n', c">", input_csi_type::INPUT_CSI_MODOFF),
     input_table_entry::new_csi('n', c"?", input_csi_type::INPUT_CSI_DSR_PRIVATE),
+    input_table_entry::new_csi('p', c"$", input_csi_type::INPUT_CSI_QUERY),
     input_table_entry::new_csi('p', c"?$", input_csi_type::INPUT_CSI_QUERY_PRIVATE),
     input_table_entry::new_csi('q', c" ", input_csi_type::INPUT_CSI_DECSCUSR),
     input_table_entry::new_csi('q', c">", input_csi_type::INPUT_CSI_XDA),
@@ -1828,69 +1830,74 @@ unsafe fn input_csi_dispatch(ictx: *mut input_ctx) -> i32 {
                     input_report_current_theme(ictx);
                 }
             }
-            Ok(input_csi_type::INPUT_CSI_QUERY_PRIVATE) => match input_get(ictx, 0, 0, 0) {
-                12 => {
-                    // Cursor blink: 1 = blink, 2 = steady.
-                    let n = if (*s).cstyle != screen_cursor_style::SCREEN_CURSOR_DEFAULT
-                        || (*s).mode.intersects(mode_flag::MODE_CURSOR_BLINKING_SET)
-                    {
-                        if (*s).mode.intersects(mode_flag::MODE_CURSOR_BLINKING) {
+            Ok(input_csi_type::INPUT_CSI_QUERY) => {
+                // 1 = set, 2 = reset, 0 = not recognised.
+                let m = input_get(ictx, 0, 0, 0);
+                let n = match m {
+                    4 => {
+                        // IRM.
+                        if (*s).mode.intersects(mode_flag::MODE_INSERT) {
                             1
                         } else {
                             2
                         }
-                    } else {
-                        let oo = if !(*ictx).wp.is_null() {
-                            (*(*ictx).wp).options
+                    }
+                    _ => 0,
+                };
+                if m > 0 {
+                    input_reply!(ictx, "\x1b[{};{}$y", m, n);
+                }
+            }
+            Ok(input_csi_type::INPUT_CSI_QUERY_PRIVATE) => {
+                let m = input_get(ictx, 0, 0, 0);
+                let set = |flags: mode_flag| if (*s).mode.intersects(flags) { 1 } else { 2 };
+                let n = match m {
+                    1 => set(mode_flag::MODE_KCURSOR), // DECCKM
+                    3 => 4,                            // DECCOLM: always reset
+                    6 => set(mode_flag::MODE_ORIGIN),  // DECOM
+                    7 => set(mode_flag::MODE_WRAP),    // DECAWM
+                    12 => {
+                        // Cursor blink: 1 = blink, 2 = steady.
+                        if (*s).cstyle != screen_cursor_style::SCREEN_CURSOR_DEFAULT
+                            || (*s).mode.intersects(mode_flag::MODE_CURSOR_BLINKING_SET)
+                        {
+                            set(mode_flag::MODE_CURSOR_BLINKING)
                         } else {
-                            GLOBAL_W_OPTIONS
-                        };
-                        let p = options_get_number_(oo, "cursor-style");
+                            let oo = if !(*ictx).wp.is_null() {
+                                (*(*ictx).wp).options
+                            } else {
+                                GLOBAL_W_OPTIONS
+                            };
+                            let p = options_get_number_(oo, "cursor-style");
 
-                        // Blink for 1, 3 and 5, steady for 0, 2, 4 and 6.
-                        if p == 1 || p == 3 || p == 5 { 1 } else { 2 }
-                    };
-                    input_reply!(ictx, "\x1b[?12;{}$y", n);
+                            // Blink for 1, 3 and 5, steady for 0, 2, 4 and 6.
+                            if p == 1 || p == 3 || p == 5 { 1 } else { 2 }
+                        }
+                    }
+                    25 => set(mode_flag::MODE_CURSOR), // DECTCEM
+                    // Alternate screen.
+                    47 | 1047 | 1049 => {
+                        if SCREEN_IS_ALTERNATE(s) {
+                            1
+                        } else {
+                            2
+                        }
+                    }
+                    1000 => set(mode_flag::MODE_MOUSE_STANDARD), // mouse: normal tracking
+                    1002 => set(mode_flag::MODE_MOUSE_BUTTON),   // mouse: button-event tracking
+                    1003 => set(mode_flag::MODE_MOUSE_ALL),      // mouse: any-event tracking
+                    1004 => set(mode_flag::MODE_FOCUSON),        // focus reporting
+                    1005 => set(mode_flag::MODE_MOUSE_UTF8),     // mouse: UTF-8
+                    1006 => set(mode_flag::MODE_MOUSE_SGR),      // mouse: SGR
+                    2004 => set(mode_flag::MODE_BRACKETPASTE),   // bracketed paste
+                    2026 => set(mode_flag::MODE_SYNC),           // synchronized output
+                    2031 => set(mode_flag::MODE_THEME_UPDATES),  // theme update notifications
+                    _ => 0,
+                };
+                if m > 0 {
+                    input_reply!(ictx, "\x1b[?{};{}$y", m, n);
                 }
-                2004 => {
-                    // Bracketed paste.
-                    let n = if (*s).mode.intersects(mode_flag::MODE_BRACKETPASTE) {
-                        1
-                    } else {
-                        2
-                    };
-                    input_reply!(ictx, "\x1b[?2004;{}$y", n);
-                }
-                1004 => {
-                    // Focus reporting.
-                    let n = if (*s).mode.intersects(mode_flag::MODE_FOCUSON) {
-                        1
-                    } else {
-                        2
-                    };
-                    input_reply!(ictx, "\x1b[?1004;{}$y", n);
-                }
-                1006 => {
-                    // SGR mouse.
-                    let n = if (*s).mode.intersects(mode_flag::MODE_MOUSE_SGR) {
-                        1
-                    } else {
-                        2
-                    };
-                    input_reply!(ictx, "\x1b[?1006;{}$y", n);
-                }
-                2026 => {
-                    // Synchronized output.
-                    let n = if (*s).mode.intersects(mode_flag::MODE_SYNC) {
-                        1
-                    } else {
-                        2
-                    };
-                    input_reply!(ictx, "\x1b[?2026;{}$y", n);
-                }
-                2031 => input_reply!(ictx, "\x1b[?2031;2$y"),
-                _ => (),
-            },
+            }
             Ok(input_csi_type::INPUT_CSI_DSR) => match input_get(ictx, 0, 0, 0) {
                 -1 => (),
                 5 => input_reply!(ictx, "\x1b[0n"),
