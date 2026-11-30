@@ -7,7 +7,7 @@ pub unsafe fn b64_ntop(src: *const u8, srclength: usize, target: *mut u8, targsi
     let dst = unsafe { std::slice::from_raw_parts_mut(target.cast::<MaybeUninit<u8>>(), targsize) };
 
     match ntop(src, dst) {
-        Ok(out) => (out.len() - 1) as i32,
+        Ok(out) => out.len() as i32,
         Err(()) => -1,
     }
 }
@@ -147,6 +147,18 @@ mod tests {
             let result = b64_pton(input, output.as_mut_ptr(), output.len());
             assert_eq!(&output, &expected);
             assert_eq!(result, 3);
+        }
+    }
+
+    /// The return value is the length of the text, without the NUL.
+    #[test]
+    fn test_b64_ntop_length() {
+        let mut output = [0xffu8; 16];
+
+        unsafe {
+            let result = b64_ntop(crate::c!("innerdata"), 9, output.as_mut_ptr(), output.len());
+            assert_eq!(result, 12);
+            assert_eq!(&output[..13], b"aW5uZXJkYXRh\0");
         }
     }
 
