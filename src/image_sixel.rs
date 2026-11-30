@@ -425,8 +425,7 @@ pub unsafe fn sixel_scale(
     log_debug!("sixel_scale");
     unsafe {
         // We want to get the section of the image at ox,oy in image cells and
-        // map it onto the same size in terminal cells, remembering that we
-        // can only draw vertical sections of six pixels.
+        // map it onto the same size in terminal cells.
 
         let (cx, cy) = sixel_size_in_cells(&*si);
         if ox >= cx {
@@ -455,7 +454,7 @@ pub unsafe fn sixel_scale(
         let psy = sy * (*si).ypixel;
 
         let tsx = sx * xpixel;
-        let tsy = ((sy * ypixel) / 6) * 6;
+        let tsy = sy * ypixel;
 
         let new = xcalloc1::<sixel_image>() as *mut sixel_image;
         std::ptr::write(&raw mut (*new).colours, Vec::new()); // xcalloc leaves a null Vec
@@ -852,6 +851,22 @@ mod tests {
             let printed = std::slice::from_raw_parts(buf, size);
             assert!(printed.ends_with(b"#3~~~\x1b\\"));
             free_(buf);
+            sixel_free(si);
+        }
+    }
+
+    #[test]
+    fn scaled_height_is_not_a_multiple_of_six() {
+        // 12 pixel rows of 4 pixel cells: one cell of 4 pixels, not (4 / 6) * 6 = 0.
+        let src = b"q\"1;1;3;12#0;2;100;0;0~~~-~~~";
+        // SAFETY: src is valid for its length and both images are freed once.
+        unsafe {
+            let si = sixel_parse(src.as_ptr(), src.len(), 0, 1, 4);
+            assert!(!si.is_null());
+            let new = sixel_scale(si, 1, 4, 0, 0, 3, 1, 1);
+            assert!(!new.is_null());
+            assert_eq!(((*new).x, (*new).y), (3, 4));
+            sixel_free(new);
             sixel_free(si);
         }
     }
