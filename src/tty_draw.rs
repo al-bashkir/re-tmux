@@ -277,6 +277,10 @@ pub unsafe fn tty_draw_line(
                     empty = 0;
                     next_state = tty_draw_line_state::Done;
                 } else {
+                    if i > nx {
+                        fatalx_!("position {} > width {}", i, nx);
+                    }
+
                     // Get the current cell.
                     grid_view_get_cell(gd, px + i, py, &raw mut gc);
 
