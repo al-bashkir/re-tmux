@@ -643,7 +643,9 @@ unsafe fn server_client_check_mouse_in_pane(
         }
 
         // Check if point is within the pane or scrollbar.
-        if ((pane_status != pane_status::PANE_STATUS_OFF as i32 && py != line)
+        if ((pane_status != pane_status::PANE_STATUS_OFF as i32
+            && py != line
+            && py != (*wp).yoff + (*wp).sy)
             || ((*wp).yoff == 0 && py < (*wp).sy)
             || (py >= (*wp).yoff && py < (*wp).yoff + (*wp).sy))
             && ((sb_pos == PANE_SCROLLBARS_RIGHT
