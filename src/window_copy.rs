@@ -4642,6 +4642,56 @@ pub unsafe fn window_copy_search_mark_at(
     }
 }
 
+fn window_copy_clip_width(width: u32, b: u32, sx: u32, sy: u32) -> u32 {
+    if b + width > sx * sy {
+        (sx * sy) - b
+    } else {
+        width
+    }
+}
+
+unsafe fn window_copy_search_mark_match(
+    data: *mut window_copy_mode_data,
+    px: u32,
+    py: u32,
+    mut width: u32,
+    regex: bool,
+) -> u32 {
+    unsafe {
+        let gd = (*(*data).backing).grid;
+        let sx = (*gd).sx;
+        let sy = (*gd).sy;
+        let mut w = width;
+
+        if let Ok(b) = window_copy_search_mark_at(data, px, py) {
+            width = window_copy_clip_width(width, b, sx, sy);
+            w = width;
+            let mut i = b;
+            while i < b + w {
+                if !regex {
+                    let mut gc: grid_cell = zeroed();
+                    grid_get_cell(gd, px + (i - b), py, &raw mut gc);
+                    if gc.flags.intersects(grid_flag::TAB) {
+                        w += (gc.data.width as u32).saturating_sub(1);
+                    }
+                    w = window_copy_clip_width(w, b, sx, sy);
+                }
+                if *(*data).searchmark.add(i as usize) == 0 {
+                    *(*data).searchmark.add(i as usize) = (*data).searchgen;
+                }
+                i += 1;
+            }
+            if (*data).searchgen == u8::MAX {
+                (*data).searchgen = 1;
+            } else {
+                (*data).searchgen += 1;
+            }
+        }
+
+        w
+    }
+}
+
 pub unsafe fn window_copy_search_marks(
     wme: *mut window_mode_entry,
     mut ssp: *mut screen,
@@ -4768,36 +4818,7 @@ pub unsafe fn window_copy_search_marks(
                         }
                         nfound += 1;
 
-                        let mut tw = width;
-                        if let Ok(b) = window_copy_search_mark_at(data, px, py) {
-                            if b + width > (*gd).sx * (*gd).sy {
-                                width = ((*gd).sx * (*gd).sy) - b;
-                            }
-                            tw = width;
-                            let mut i = b;
-                            while i < b + tw {
-                                if regex == 0 {
-                                    let mut gc: grid_cell = zeroed();
-                                    grid_get_cell(gd, px + (i - b), py, &raw mut gc);
-                                    if gc.flags.intersects(grid_flag::TAB) {
-                                        tw += (gc.data.width as u32).saturating_sub(1);
-                                    }
-                                    if b + tw > (*gd).sx * (*gd).sy {
-                                        tw = ((*gd).sx * (*gd).sy) - b;
-                                    }
-                                }
-                                if *(*data).searchmark.add(i as usize) == 0 {
-                                    *(*data).searchmark.add(i as usize) = (*data).searchgen;
-                                }
-                                i += 1;
-                            }
-                            if (*data).searchgen == u8::MAX {
-                                (*data).searchgen = 1;
-                            } else {
-                                (*data).searchgen += 1;
-                            }
-                        }
-                        px += tw;
+                        px += window_copy_search_mark_match(data, px, py, width, regex != 0);
                     }
 
                     let t = get_timer();
