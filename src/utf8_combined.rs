@@ -67,3 +67,161 @@ pub unsafe fn utf8_is_modifier(ud: *const utf8_data) -> bool {
     // Regional indicators and skin tone modifiers.
     matches!(wc, 0x1F1E6..=0x1F1FF | 0x1F3FB..=0x1F3FF)
 }
+
+/// State for processing of Korean characters.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum hanguljamo_state {
+    HANGULJAMO_STATE_NOT_HANGULJAMO,
+    HANGULJAMO_STATE_CHOSEONG,
+    HANGULJAMO_STATE_COMPOSABLE,
+    HANGULJAMO_STATE_NOT_COMPOSABLE,
+}
+
+/// Class of a Hangul Jamo character: where it goes in a syllable.
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum hanguljamo_class {
+    HANGULJAMO_CLASS_NOT_HANGULJAMO,
+    HANGULJAMO_CLASS_CHOSEONG,
+    HANGULJAMO_CLASS_JUNGSEONG,
+    HANGULJAMO_CLASS_JONGSEONG,
+}
+
+/// Class of a character from its three UTF-8 bytes.
+fn hanguljamo_get_class(s: [u8; 3]) -> hanguljamo_class {
+    use hanguljamo_class::*;
+
+    match s {
+        // U+1100 - U+115F (with the old and filler letters), U+A960 - U+A97C.
+        [0xE1, 0x84, 0x80..=0xBF] | [0xE1, 0x85, 0x80..=0x9F] | [0xEA, 0xA5, 0xA0..=0xBC] => {
+            HANGULJAMO_CLASS_CHOSEONG
+        }
+        // U+1160 - U+11A7, U+D7B0 - U+D7C6.
+        [0xE1, 0x85, 0xA0..=0xBF]
+        | [0xE1, 0x86, 0x80..=0xA7]
+        | [0xED, 0x9E, 0xB0..=0xBF]
+        | [0xED, 0x9F, 0x80..=0x86] => HANGULJAMO_CLASS_JUNGSEONG,
+        // U+11A8 - U+11FF, U+D7CB - U+D7FB.
+        [0xE1, 0x86, 0xA8..=0xBF] | [0xE1, 0x87, 0x80..=0xBF] | [0xED, 0x9F, 0x8B..=0xBB] => {
+            HANGULJAMO_CLASS_JONGSEONG
+        }
+        _ => HANGULJAMO_CLASS_NOT_HANGULJAMO,
+    }
+}
+
+/// Class of the last character in `s`, which is NOT_HANGULJAMO if there is no such character.
+fn hanguljamo_last_class(s: &[u8]) -> hanguljamo_class {
+    match s {
+        [.., a, b, c] => hanguljamo_get_class([*a, *b, *c]),
+        _ => hanguljamo_class::HANGULJAMO_CLASS_NOT_HANGULJAMO,
+    }
+}
+
+/// Can the character `ud` (the bytes of one UTF-8 character) combine with the end of `p_ud`?
+fn hanguljamo_check_bytes(p_ud: &[u8], ud: &[u8]) -> hanguljamo_state {
+    use hanguljamo_class::*;
+    use hanguljamo_state::*;
+
+    let Ok(ud) = <[u8; 3]>::try_from(ud) else {
+        return HANGULJAMO_STATE_NOT_HANGULJAMO;
+    };
+    match hanguljamo_get_class(ud) {
+        HANGULJAMO_CLASS_CHOSEONG => HANGULJAMO_STATE_CHOSEONG,
+        HANGULJAMO_CLASS_JUNGSEONG if hanguljamo_last_class(p_ud) == HANGULJAMO_CLASS_CHOSEONG => {
+            HANGULJAMO_STATE_COMPOSABLE
+        }
+        HANGULJAMO_CLASS_JONGSEONG if hanguljamo_last_class(p_ud) == HANGULJAMO_CLASS_JUNGSEONG => {
+            HANGULJAMO_STATE_COMPOSABLE
+        }
+        HANGULJAMO_CLASS_JUNGSEONG | HANGULJAMO_CLASS_JONGSEONG => HANGULJAMO_STATE_NOT_COMPOSABLE,
+        HANGULJAMO_CLASS_NOT_HANGULJAMO => HANGULJAMO_STATE_NOT_HANGULJAMO,
+    }
+}
+
+/// Check if `ud` is a Hangul Jamo character and can combine with the last character of `p_ud`.
+pub unsafe fn hanguljamo_check_state(
+    p_ud: *const utf8_data,
+    ud: *const utf8_data,
+) -> hanguljamo_state {
+    // SAFETY: both point to valid utf8_data (callers pass a grid cell's data and a character).
+    unsafe { hanguljamo_check_bytes((*p_ud).initialized_slice(), (*ud).initialized_slice()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hanguljamo_state::*;
+    use super::*;
+
+    const CHO: &[u8] = "\u{1112}".as_bytes();
+    const JUNG: &[u8] = "\u{1161}".as_bytes();
+    const JONG: &[u8] = "\u{11AB}".as_bytes();
+
+    #[test]
+    fn choseong_always_starts() {
+        for p in [&b""[..], b"a", CHO, JUNG, "\u{200d}".as_bytes()] {
+            assert_eq!(hanguljamo_check_bytes(p, CHO), HANGULJAMO_STATE_CHOSEONG);
+        }
+        // The filler and the extended letters are leading consonants too.
+        for ch in ['\u{115F}', '\u{1100}', '\u{A960}', '\u{A97C}', '\u{1113}'] {
+            let mut b = [0; 4];
+            let ud = ch.encode_utf8(&mut b).as_bytes();
+            assert_eq!(hanguljamo_check_bytes(b"", ud), HANGULJAMO_STATE_CHOSEONG, "{ch}");
+        }
+    }
+
+    #[test]
+    fn vowel_follows_a_choseong() {
+        assert_eq!(hanguljamo_check_bytes(CHO, JUNG), HANGULJAMO_STATE_COMPOSABLE);
+        // Only the last character counts: here after a "ha" (U+1112 U+1161).
+        assert_eq!(hanguljamo_check_bytes("\u{1112}\u{1161}".as_bytes(), JUNG), HANGULJAMO_STATE_NOT_COMPOSABLE);
+        for p in [&b""[..], b"a", b"ab", b"abc", JONG, "\u{1112}x".as_bytes()] {
+            assert_eq!(hanguljamo_check_bytes(p, JUNG), HANGULJAMO_STATE_NOT_COMPOSABLE);
+        }
+    }
+
+    #[test]
+    fn final_consonant_follows_a_vowel() {
+        assert_eq!(hanguljamo_check_bytes(JUNG, JONG), HANGULJAMO_STATE_COMPOSABLE);
+        assert_eq!(hanguljamo_check_bytes("\u{1112}\u{1161}".as_bytes(), JONG), HANGULJAMO_STATE_COMPOSABLE);
+        for p in [&b""[..], b"a", CHO, JONG] {
+            assert_eq!(hanguljamo_check_bytes(p, JONG), HANGULJAMO_STATE_NOT_COMPOSABLE);
+        }
+    }
+
+    #[test]
+    fn range_edges() {
+        let class = |c: char| {
+            let mut b = [0; 4];
+            hanguljamo_check_bytes(b"", c.encode_utf8(&mut b).as_bytes())
+        };
+        // U+10FF and U+1200 are not Hangul Jamo, U+1100 and U+11FF are.
+        assert_eq!(class('\u{10FF}'), HANGULJAMO_STATE_NOT_HANGULJAMO);
+        assert_eq!(class('\u{1200}'), HANGULJAMO_STATE_NOT_HANGULJAMO);
+        assert_eq!(class('\u{11FF}'), HANGULJAMO_STATE_NOT_COMPOSABLE);
+        // U+D7B0 - U+D7C6 and U+D7CB - U+D7FB, with gaps between and after.
+        assert_eq!(class('\u{D7AF}'), HANGULJAMO_STATE_NOT_HANGULJAMO);
+        assert_eq!(class('\u{D7B0}'), HANGULJAMO_STATE_NOT_COMPOSABLE);
+        assert_eq!(class('\u{D7C6}'), HANGULJAMO_STATE_NOT_COMPOSABLE);
+        assert_eq!(class('\u{D7C7}'), HANGULJAMO_STATE_NOT_HANGULJAMO);
+        assert_eq!(class('\u{D7CB}'), HANGULJAMO_STATE_NOT_COMPOSABLE);
+        assert_eq!(class('\u{D7FB}'), HANGULJAMO_STATE_NOT_COMPOSABLE);
+        assert_eq!(class('\u{D7FC}'), HANGULJAMO_STATE_NOT_HANGULJAMO);
+        // A precomposed syllable and ASCII are not Jamo; nor is a one byte or a 4 byte character.
+        assert_eq!(class('\u{D55C}'), HANGULJAMO_STATE_NOT_HANGULJAMO);
+        assert_eq!(class('a'), HANGULJAMO_STATE_NOT_HANGULJAMO);
+        assert_eq!(class('\u{1F600}'), HANGULJAMO_STATE_NOT_HANGULJAMO);
+    }
+
+    #[test]
+    fn through_utf8_data() {
+        let cho = utf8_data::new(*b"\xe1\x84\x92", 3, 3, 2);
+        let jung = utf8_data::new(*b"\xe1\x85\xa1", 3, 3, 0);
+        let a = utf8_data::new(*b"a", 1, 1, 1);
+        // SAFETY: all point to valid utf8_data.
+        unsafe {
+            assert_eq!(hanguljamo_check_state(&a, &cho), HANGULJAMO_STATE_CHOSEONG);
+            assert_eq!(hanguljamo_check_state(&cho, &jung), HANGULJAMO_STATE_COMPOSABLE);
+            assert_eq!(hanguljamo_check_state(&a, &jung), HANGULJAMO_STATE_NOT_COMPOSABLE);
+            assert_eq!(hanguljamo_check_state(&cho, &a), HANGULJAMO_STATE_NOT_HANGULJAMO);
+        }
+    }
+}
