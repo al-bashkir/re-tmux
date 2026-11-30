@@ -4042,6 +4042,9 @@ pub unsafe fn format_build_modifiers(
             if *cp == b';' {
                 cp = cp.add(1);
             }
+            if *cp == b'\0' {
+                break;
+            }
 
             // Check single character modifiers with no arguments.
             if !strchr(c!("labcdnwETSWPL!<>"), *cp as i32).is_null() && format_is_end(*cp.add(1)) {
@@ -4630,7 +4633,7 @@ pub unsafe fn format_replace_expression(
 
         'fail: {
             let mut use_fp: i32 = 0;
-            let mut prec: u32 = 0;
+            let mut prec: i32 = 0;
 
             let mut mleft: f64;
             let mut mright: f64;
@@ -4691,8 +4694,8 @@ pub unsafe fn format_replace_expression(
 
             // The third argument may be precision.
             if argc >= 3 {
-                prec = match strtonum(*(*mexp).argv.add(2), i32::MIN, i32::MAX) {
-                    Ok(value) => value as u32,
+                prec = match strtonum(*(*mexp).argv.add(2), i32::MIN + 1, i32::MAX) {
+                    Ok(value) => value,
                     Err(errstr) => {
                         format_log1!(
                             es,
@@ -4741,18 +4744,20 @@ pub unsafe fn format_replace_expression(
                 mleft = (mleft as c_longlong) as f64;
                 mright = (mright as c_longlong) as f64;
             }
+            // Like printf, a negative precision means the default of 6 digits.
+            let prec = if prec < 0 { 6 } else { prec as usize };
             format_log1!(
                 es,
                 c!("format_replace_expression"),
                 "expression left side is: {1:0$}",
-                prec as usize,
+                prec,
                 mleft,
             );
             format_log1!(
                 es,
                 c!("format_replace_expression"),
                 "expression right side is: {1:0$}",
-                prec as usize,
+                prec,
                 mright,
             );
 
@@ -4771,9 +4776,9 @@ pub unsafe fn format_replace_expression(
             };
 
             value = if use_fp != 0 {
-                format_nul!("{:.*}", prec as usize, result)
+                format_nul!("{:.*}", prec, result)
             } else {
-                format_nul!("{:.*}", prec as usize, (result as c_longlong) as f64)
+                format_nul!("{:.*}", prec, (result as c_longlong) as f64)
             };
             format_log1!(
                 es,
@@ -4894,7 +4899,7 @@ pub unsafe fn format_replace(
                             b'=' => {
                                 if (*fm).argc < 1 {
                                 } else {
-                                    limit = strtonum(*(*fm).argv, i32::MIN, i32::MAX)
+                                    limit = strtonum(*(*fm).argv, i32::MIN + 1, i32::MAX)
                                         .unwrap_or_default();
                                     if (*fm).argc >= 2 && !(*(*fm).argv.add(1)).is_null() {
                                         marker = *(*fm).argv.add(1);
@@ -4905,7 +4910,7 @@ pub unsafe fn format_replace(
                                 if (*fm).argc < 1 {
                                     break;
                                 } else {
-                                    width = strtonum(*(*fm).argv, i32::MIN, i32::MAX)
+                                    width = strtonum(*(*fm).argv, i32::MIN + 1, i32::MAX)
                                         .unwrap_or_default();
                                 }
                             }
