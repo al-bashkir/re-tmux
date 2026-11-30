@@ -1441,6 +1441,12 @@ pub unsafe fn options_push_changes(name: &str) {
             }
         }
 
+        if name.starts_with('@') {
+            for wp in rb_foreach(&raw mut ALL_WINDOW_PANES) {
+                (*wp.as_ptr()).flags |= window_pane_flags::PANE_STYLECHANGED;
+            }
+        }
+
         if name == "pane-colours" {
             for wp in rb_foreach(&raw mut ALL_WINDOW_PANES).map(NonNull::as_ptr) {
                 colour_palette_from_option(Some(&mut (*wp).palette), (*wp).options);
