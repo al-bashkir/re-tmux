@@ -339,6 +339,7 @@ pub unsafe fn tty_default_features(feat: *mut i32, name: *const u8, version: u32
         entry { name: c"tmux", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,focus,overline,usstyle,hyperlinks"), version: 0, },
         entry { name: c"rxvt-unicode", features: "256,bpaste,ccolour,cstyle,mouse,title,ignorefkeys", version: 0, },
         entry { name: c"iTerm2", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",cstyle,extkeys,margins,usstyle,sync,osc7,hyperlinks"), version: 0, },
+        entry { name: c"foot", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",cstyle,extkeys"), version: 0, },
         // xterm also supports DECSLRM and DECFRA, but they can be
         // disabled so not set it here - they will be added if
         // secondary DA shows VT420.
@@ -354,6 +355,29 @@ pub unsafe fn tty_default_features(feat: *mut i32, name: *const u8, version: u32
                 continue;
             }
             tty_add_features(feat, e.features, c!(","));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn default_features(name: &str) -> String {
+        let name = std::ffi::CString::new(name).unwrap();
+        let mut feat = 0;
+        // SAFETY: feat is a valid int and name is a NUL-terminated string.
+        unsafe {
+            tty_default_features(&raw mut feat, name.as_ptr().cast(), 0);
+            _s(tty_get_features(feat)).to_string()
+        }
+    }
+
+    #[test]
+    fn foot_has_extended_keys() {
+        let features = default_features("foot");
+        for f in ["256", "RGB", "cstyle", "extkeys"] {
+            assert!(features.split(',').any(|x| x == f), "{f} not in {features}");
         }
     }
 }
