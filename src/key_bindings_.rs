@@ -188,6 +188,12 @@ pub unsafe fn key_bindings_next(_table: *mut key_table, bd: *mut key_binding) ->
     unsafe { rb_next(bd) }
 }
 
+/// Does any of the bindings repeat?
+pub unsafe fn key_bindings_has_repeat(l: &[*mut key_binding]) -> bool {
+    // SAFETY: the bindings in the list are valid.
+    l.iter().any(|&bd| unsafe { (*bd).flags } & KEY_BINDING_REPEAT != 0)
+}
+
 pub unsafe fn key_bindings_add(
     name: *const u8,
     key: key_code,
@@ -218,6 +224,7 @@ pub unsafe fn key_bindings_add(
 
         bd = xcalloc1::<key_binding>();
         (*bd).key = key & !KEYC_MASK_FLAGS;
+        (*bd).tablename = (*table).name;
         if !note.is_null() {
             (*bd).note = xstrdup(note).as_ptr();
         }

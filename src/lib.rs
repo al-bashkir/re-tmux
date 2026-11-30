@@ -2544,6 +2544,8 @@ struct key_binding {
     key: key_code,
     cmdlist: *mut cmd_list,
     note: *mut u8,
+    /// The name of the table which has the binding (the table owns it).
+    tablename: *const u8,
 
     flags: i32,
 

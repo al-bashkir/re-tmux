@@ -25,6 +25,7 @@ pub enum sort_order {
     SORT_ACTIVITY,
     SORT_CREATION,
     SORT_INDEX,
+    SORT_MODIFIER,
     SORT_NAME,
     SORT_ORDER,
     SORT_SIZE,
@@ -34,17 +35,19 @@ pub enum sort_order {
 pub use sort_order::*;
 
 /// The names of the sort orders, as used by -O.
-const SORT_ORDER_NAMES: [(sort_order, &str); 6] = [
+const SORT_ORDER_NAMES: [(sort_order, &str); 7] = [
     (SORT_ACTIVITY, "activity"),
     (SORT_CREATION, "creation"),
     (SORT_INDEX, "index"),
+    (SORT_MODIFIER, "modifier"),
     (SORT_NAME, "name"),
     (SORT_ORDER, "order"),
     (SORT_SIZE, "size"),
 ];
 
-/// Other names which -O accepts (a pane has a title, not a name).
-const SORT_ORDER_ALIASES: [(sort_order, &str); 1] = [(SORT_NAME, "title")];
+/// Other names which -O accepts (a pane has a title, not a name, and a key binding a key, not an
+/// index).
+const SORT_ORDER_ALIASES: [(sort_order, &str); 2] = [(SORT_NAME, "title"), (SORT_INDEX, "key")];
 
 /// Sort criteria.
 #[derive(Copy, Clone)]
@@ -95,7 +98,7 @@ fn sort_buffer_cmp(order: sort_order, a: &buffer_key<'_>, b: &buffer_key<'_>) ->
         // The newest first.
         SORT_CREATION => b.order.cmp(&a.order),
         SORT_SIZE => a.size.cmp(&b.size),
-        SORT_ACTIVITY | SORT_INDEX | SORT_ORDER | SORT_END => Ordering::Equal,
+        SORT_ACTIVITY | SORT_INDEX | SORT_MODIFIER | SORT_ORDER | SORT_END => Ordering::Equal,
     }
     .then_with(|| a.name.cmp(b.name))
 }
@@ -118,7 +121,7 @@ fn sort_client_cmp(order: sort_order, a: &client_key<'_>, b: &client_key<'_>) ->
         SORT_CREATION => cmp_time(&a.creation, &b.creation),
         // The most recent first.
         SORT_ACTIVITY => cmp_time(&b.activity, &a.activity),
-        SORT_INDEX | SORT_ORDER | SORT_END => Ordering::Equal,
+        SORT_INDEX | SORT_MODIFIER | SORT_ORDER | SORT_END => Ordering::Equal,
     }
     .then_with(|| a.name.cmp(&b.name))
 }
@@ -139,7 +142,7 @@ fn sort_session_cmp(order: sort_order, a: &session_key<'_>, b: &session_key<'_>)
         // The most recent first.
         SORT_ACTIVITY => cmp_time(&b.activity, &a.activity),
         SORT_NAME => a.name.cmp(b.name),
-        SORT_ORDER | SORT_SIZE | SORT_END => Ordering::Equal,
+        SORT_MODIFIER | SORT_ORDER | SORT_SIZE | SORT_END => Ordering::Equal,
     }
     .then_with(|| a.name.cmp(b.name))
 }
@@ -163,7 +166,7 @@ fn sort_pane_cmp(order: sort_order, a: &pane_key<'_>, b: &pane_key<'_>) -> Order
         SORT_SIZE => cmp_area(a.sx, a.sy, b.sx, b.sy),
         SORT_INDEX => a.index.cmp(&b.index),
         SORT_NAME => a.title.cmp(b.title),
-        SORT_ORDER | SORT_END => Ordering::Equal,
+        SORT_MODIFIER | SORT_ORDER | SORT_END => Ordering::Equal,
     }
     .then_with(|| a.title.cmp(b.title))
 }
@@ -192,9 +195,40 @@ fn sort_winlink_cmp(order: sort_order, a: &winlink_key<'_>, b: &winlink_key<'_>)
         SORT_ACTIVITY => cmp_time(&b.activity, &a.activity),
         SORT_NAME => a.name.cmp(b.name),
         SORT_SIZE => cmp_area(a.sx, a.sy, b.sx, b.sy),
-        SORT_ORDER | SORT_END => Ordering::Equal,
+        SORT_MODIFIER | SORT_ORDER | SORT_END => Ordering::Equal,
     }
     .then_with(|| a.name.cmp(b.name))
+}
+
+struct key_binding_key<'a> {
+    key: key_code,
+    table: &'a [u8],
+}
+
+/// Compare two ASCII strings without regard to case, as strcasecmp.
+fn cmp_ignore_case(a: &[u8], b: &[u8]) -> Ordering {
+    a.iter()
+        .map(u8::to_ascii_lowercase)
+        .cmp(b.iter().map(u8::to_ascii_lowercase))
+}
+
+/// Compare two key bindings, by table name and then key as the tie breakers (without them the
+/// order of bindings which compare equal would depend on the sort).
+fn sort_key_binding_cmp(
+    order: sort_order,
+    a: &key_binding_key<'_>,
+    b: &key_binding_key<'_>,
+) -> Ordering {
+    match order {
+        SORT_INDEX => a.key.cmp(&b.key),
+        SORT_MODIFIER => {
+            (a.key & KEYC_MASK_MODIFIERS).cmp(&(b.key & KEYC_MASK_MODIFIERS))
+        }
+        SORT_NAME => cmp_ignore_case(a.table, b.table),
+        SORT_ACTIVITY | SORT_CREATION | SORT_ORDER | SORT_SIZE | SORT_END => Ordering::Equal,
+    }
+    .then_with(|| cmp_ignore_case(a.table, b.table))
+    .then_with(|| a.key.cmp(&b.key))
 }
 
 /// The bytes of a C string, none for a null pointer.
@@ -421,6 +455,49 @@ pub unsafe fn sort_get_winlinks_session(
             .collect()
     };
     sort_qsort(l, sort_crit, sort_winlink_cmp)
+}
+
+/// The key of a key binding. `bd` must be valid, and the name of its table.
+unsafe fn key_binding_key_of<'a>(bd: *mut key_binding) -> (key_binding_key<'a>, *mut key_binding) {
+    // SAFETY: bd and its table name are valid; the key only lives until the sort is done.
+    let key = unsafe {
+        key_binding_key {
+            key: (*bd).key,
+            table: cstr_bytes((*bd).tablename).unwrap_or_default(),
+        }
+    };
+    (key, bd)
+}
+
+/// The key bindings of all the tables, sorted.
+pub unsafe fn sort_get_key_bindings(sort_crit: &sort_criteria) -> Vec<*mut key_binding> {
+    let mut l = Vec::new();
+    // SAFETY: the tables in the tree and their bindings are valid.
+    unsafe {
+        let mut table = key_bindings_first_table();
+        while !table.is_null() {
+            l.extend(rb_foreach(&raw mut (*table).key_bindings).map(|bd| key_binding_key_of(bd.as_ptr())));
+            table = key_bindings_next_table(table);
+        }
+    }
+    sort_qsort(l, sort_crit, sort_key_binding_cmp)
+}
+
+/// The key bindings of a table, sorted. A null table has none.
+pub unsafe fn sort_get_key_bindings_table(
+    table: *mut key_table,
+    sort_crit: &sort_criteria,
+) -> Vec<*mut key_binding> {
+    if table.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: table and its bindings are valid.
+    let l = unsafe {
+        rb_foreach(&raw mut (*table).key_bindings)
+            .map(|bd| key_binding_key_of(bd.as_ptr()))
+            .collect()
+    };
+    sort_qsort(l, sort_crit, sort_key_binding_cmp)
 }
 
 #[cfg(test)]
@@ -664,6 +741,49 @@ mod tests {
         assert_eq!(sorted(keys(), &crit(SORT_SIZE, false), sort_winlink_cmp), [3, 1, 2]);
     }
 
+    fn binding<'a>(key: key_code, table: &'a str) -> key_binding_key<'a> {
+        key_binding_key {
+            key,
+            table: table.as_bytes(),
+        }
+    }
+
+    #[test]
+    fn key_bindings_by_every_order() {
+        let (ctrl, meta) = (KEYC_CTRL, KEYC_META);
+        // The key code is first the modifiers, as keys have them in the high bits.
+        let keys = || {
+            vec![
+                binding(98, "tt"),
+                binding(97 | meta, "Tu"),
+                binding(97, "Tu"),
+                binding(97 | ctrl, "tt"),
+                binding(97, "tt"),
+            ]
+        };
+        // By the key code, the same key by the table name without case.
+        assert_eq!(sorted(keys(), &crit(SORT_INDEX, false), sort_key_binding_cmp), [5, 3, 1, 2, 4]);
+        assert_eq!(sorted(keys(), &crit(SORT_INDEX, true), sort_key_binding_cmp), [4, 2, 1, 3, 5]);
+        // By the modifiers, then the table, then the key.
+        assert_eq!(sorted(keys(), &crit(SORT_MODIFIER, false), sort_key_binding_cmp), [5, 1, 3, 2, 4]);
+        assert_eq!(sorted(keys(), &crit(SORT_MODIFIER, true), sort_key_binding_cmp), [4, 2, 3, 1, 5]);
+        // By the table (tt before Tu), then the key.
+        assert_eq!(sorted(keys(), &crit(SORT_NAME, false), sort_key_binding_cmp), [5, 1, 4, 3, 2]);
+        assert_eq!(sorted(keys(), &crit(SORT_NAME, true), sort_key_binding_cmp), [2, 3, 4, 1, 5]);
+        // An order which a key binding does not have is by table, then key.
+        assert_eq!(sorted(keys(), &crit(SORT_SIZE, false), sort_key_binding_cmp), [5, 1, 4, 3, 2]);
+        assert_eq!(sorted(keys(), &crit(SORT_ACTIVITY, false), sort_key_binding_cmp), [5, 1, 4, 3, 2]);
+    }
+
+    #[test]
+    fn ignore_case_compare() {
+        assert_eq!(cmp_ignore_case(b"tt", b"TU"), Ordering::Less);
+        assert_eq!(cmp_ignore_case(b"Tu", b"tt"), Ordering::Greater);
+        assert_eq!(cmp_ignore_case(b"Prefix", b"prefix"), Ordering::Equal);
+        assert_eq!(cmp_ignore_case(b"ab", b"abc"), Ordering::Less);
+        assert_eq!(cmp_ignore_case(b"", b""), Ordering::Equal);
+    }
+
     #[test]
     fn window_tree_swaps_only_windows_which_sort_the_same() {
         // Same name and time: the swap of the indexes keeps the order, in every sort order.
@@ -747,6 +867,7 @@ mod tests {
             assert_eq!(sort_order_from_string(Some(&alias.to_uppercase())), order);
             assert_ne!(sort_order_to_string(order), Some(alias));
         }
+        assert_eq!(sort_order_from_string(Some("Key")), SORT_INDEX);
         assert_eq!(sort_order_from_string(Some("time")), SORT_END);
         assert_eq!(sort_order_from_string(Some("")), SORT_END);
         assert_eq!(sort_order_from_string(None), SORT_END);
