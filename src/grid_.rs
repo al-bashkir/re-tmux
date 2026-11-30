@@ -1500,7 +1500,7 @@ unsafe fn grid_reflow_join(
                 break;
             }
         }
-        if lines == 0 {
+        if lines == 0 || from.is_null() {
             return;
         }
 
@@ -1801,5 +1801,30 @@ pub unsafe fn grid_line_length(gd: *mut grid, py: u32) -> u32 {
             px -= 1;
         }
         px
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A wrapped line followed only by empty wrapped lines has nothing to join.
+    #[test]
+    fn reflow_join_with_only_empty_wrapped_lines() {
+        // SAFETY: the grid is created and destroyed here, and the line data is
+        // inside the 3 lines of the grid.
+        unsafe {
+            let gd = grid_create(10, 3, 0);
+            let mut gc: grid_cell = zeroed();
+            memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
+            utf8_set(&raw mut gc.data, b'a');
+            grid_set_cell(gd, 0, 0, &gc);
+            (*(*gd).linedata.add(0)).flags |= grid_line_flag::WRAPPED;
+            (*(*gd).linedata.add(1)).flags |= grid_line_flag::WRAPPED;
+
+            grid_reflow(gd, 20);
+
+            grid_destroy(gd);
+        }
     }
 }
