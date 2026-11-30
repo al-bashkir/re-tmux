@@ -1837,6 +1837,7 @@ unsafe fn tty_keys_clipboard(
         let c = (*tty).client;
         let mut end: usize;
         let mut terminator: usize = 0;
+        let mut clip: u8 = 0;
 
         *size = 0;
 
@@ -1897,7 +1898,13 @@ unsafe fn tty_keys_clipboard(
         // Adjust end so that it points to the start of the terminator.
         end -= terminator - 1;
 
-        // Get the second argument.
+        // Save which clipboard was used from the second argument. If more than one is specified
+        // (should not happen), ignore the argument.
+        if end >= 2 && *buf != b';' && *buf.add(1) == b';' {
+            clip = *buf;
+        }
+
+        // Skip the second argument.
         while end != 0 && *buf != b';' {
             buf = buf.add(1);
             end -= 1;
@@ -1930,6 +1937,7 @@ unsafe fn tty_keys_clipboard(
         let mut cd = input_request_clipboard_data {
             buf: out,
             len: outlen as usize,
+            clip,
         };
         input_request_reply(c, input_request_type::INPUT_REQUEST_CLIPBOARD, (&raw mut cd).cast());
 

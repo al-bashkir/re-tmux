@@ -58,6 +58,7 @@ pub struct input_request_palette_data {
 pub struct input_request_clipboard_data {
     pub buf: *mut u8,
     pub len: usize,
+    pub clip: u8,
 }
 
 /// Request sent by a pane.
@@ -3257,7 +3258,7 @@ unsafe fn input_osc_133(ictx: *mut input_ctx, p: *const u8) {
 }
 
 /// Handle OSC 52 reply.
-unsafe fn input_osc_52_reply(ictx: *mut input_ctx) {
+unsafe fn input_osc_52_reply(ictx: *mut input_ctx, clip: u8) {
     unsafe {
         let state = options_get_number_(GLOBAL_OPTIONS, "get-clipboard");
         if state == 0 {
@@ -3271,9 +3272,9 @@ unsafe fn input_osc_52_reply(ictx: *mut input_ctx) {
             let mut len: usize = 0;
             let buf = paste_buffer_data(pb, &raw mut len);
             if (*ictx).input_end == input_end_type::INPUT_END_BEL {
-                input_reply_clipboard((*ictx).event, buf, len, c!("\x07"));
+                input_reply_clipboard((*ictx).event, buf, len, c!("\x07"), clip);
             } else {
-                input_reply_clipboard((*ictx).event, buf, len, c!("\x1b\\"));
+                input_reply_clipboard((*ictx).event, buf, len, c!("\x1b\\"), clip);
             }
             return;
         }
@@ -3287,11 +3288,11 @@ unsafe fn input_osc_52_reply(ictx: *mut input_ctx) {
 
 /// Parse and decode OSC 52 clipboard data. Returns None on failure or if handled as a query. On
 /// success, returns the decoded data and its length (the caller owns the allocation) and fills
-/// flags.
+/// clip.
 unsafe fn input_osc_52_parse(
     ictx: *mut input_ctx,
     p: *const u8,
-    flags: &mut [u8; 13],
+    clip: &mut [u8; 13],
 ) -> Option<(*mut u8, i32)> {
     let __func__ = "input_osc_52_parse";
 
@@ -3316,17 +3317,17 @@ unsafe fn input_osc_52_parse(
         let mut i = 0;
         while p.add(i) != end {
             if !strchr(allow, *p.add(i) as i32).is_null()
-                && strchr(flags.as_ptr(), *p.add(i) as i32).is_null()
+                && strchr(clip.as_ptr(), *p.add(i) as i32).is_null()
             {
-                flags[j] = *p.add(i);
+                clip[j] = *p.add(i);
                 j += 1;
             }
             i += 1;
         }
-        // log_debug("%s: %.*s %s", __func__, (int)(end - p - 1), p, flags);
+        // log_debug("%s: %.*s %s", __func__, (int)(end - p - 1), p, clip);
 
         if streq_(end, "?") {
-            input_osc_52_reply(ictx);
+            input_osc_52_reply(ictx, clip[0]);
             return None;
         }
 
@@ -3351,9 +3352,9 @@ unsafe fn input_osc_52(ictx: *mut input_ctx, p: *const u8) {
     unsafe {
         let wp = (*ictx).wp;
         let mut ctx: screen_write_ctx = zeroed();
-        let mut flags: [u8; 13] = [0; 13];
+        let mut clip: [u8; 13] = [0; 13];
 
-        let Some((out, outlen)) = input_osc_52_parse(ictx, p, &mut flags) else {
+        let Some((out, outlen)) = input_osc_52_parse(ictx, p, &mut clip) else {
             return;
         };
 
@@ -3363,12 +3364,12 @@ unsafe fn input_osc_52(ictx: *mut input_ctx, p: *const u8) {
                 free_(out);
                 return;
             }
-            tty_set_selection(&raw mut (*(*ictx).c).tty, flags.as_ptr(), out, outlen as usize);
+            tty_set_selection(&raw mut (*(*ictx).c).tty, clip.as_ptr(), out, outlen as usize);
             paste_add(null(), out, outlen as usize);
         } else {
             // Normal window.
             screen_write_start_pane(&raw mut ctx, wp, null_mut());
-            screen_write_setselection(&raw mut ctx, flags.as_ptr(), out, outlen as u32);
+            screen_write_setselection(&raw mut ctx, clip.as_ptr(), out, outlen as u32);
             screen_write_stop(&raw mut ctx);
             notify_pane(c"pane-set-clipboard", wp);
             paste_add(null(), out, outlen as usize);
@@ -3422,6 +3423,7 @@ pub unsafe fn input_reply_clipboard(
     buf: *const u8,
     len: usize,
     end: *const u8,
+    clip: u8,
 ) {
     unsafe {
         let mut out: *mut u8 = null_mut();
@@ -3441,7 +3443,11 @@ pub unsafe fn input_reply_clipboard(
             }
         }
 
-        bufferevent_write(bev, c!("\x1b]52;;").cast(), 6);
+        bufferevent_write(bev, c!("\x1b]52;").cast(), 5);
+        if clip != 0 {
+            bufferevent_write(bev, (&raw const clip).cast(), 1);
+        }
+        bufferevent_write(bev, c!(";").cast(), 1);
         if outlen != 0 {
             bufferevent_write(bev, out.cast(), outlen as usize);
         }
@@ -3616,9 +3622,9 @@ unsafe fn input_request_clipboard_reply(ir: *mut input_request, data: *mut c_voi
         }
 
         if (*ir).idx == input_end_type::INPUT_END_BEL as i32 {
-            input_reply_clipboard((*ictx).event, (*cd).buf, (*cd).len, c!("\x07"));
+            input_reply_clipboard((*ictx).event, (*cd).buf, (*cd).len, c!("\x07"), (*cd).clip);
         } else {
-            input_reply_clipboard((*ictx).event, (*cd).buf, (*cd).len, c!("\x1b\\"));
+            input_reply_clipboard((*ictx).event, (*cd).buf, (*cd).len, c!("\x1b\\"), (*cd).clip);
         }
     }
 }
