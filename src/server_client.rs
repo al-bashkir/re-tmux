@@ -707,9 +707,11 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
     unsafe {
         let m = &raw mut (*event).m;
         let s = (*c).session;
+        let w = (*(*s).curw).window;
         let fs: *mut session;
 
         let fwl: *mut winlink;
+        let mut wp: *mut window_pane = null_mut();
         let fwp: *mut window_pane;
 
         // u_int x, y, b, sx, sy, px, py;
@@ -960,7 +962,7 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                     py += (*m).oy;
 
                     // Try inside the pane.
-                    let wp = window_get_active_at((*(*s).curw).window, px, py);
+                    wp = window_get_active_at((*(*s).curw).window, px, py);
                     if wp.is_null() {
                         return KEYC_UNKNOWN;
                     }
@@ -1130,6 +1132,15 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
             match type_ {
                 type_::NoType => (),
                 type_::Move => {
+                    if where_ == where_::Pane
+                        && !wp.is_null()
+                        && wp != (*w).active
+                        && options_get_number_((*s).options, "focus-follows-mouse") != 0
+                    {
+                        window_set_active_pane(w, wp, 1);
+                        server_redraw_window_borders(w);
+                        server_status_window(w);
+                    }
                     key = match where_ {
                         where_::Pane => keyc::KEYC_MOUSEMOVE_PANE as u64,
                         where_::Status => keyc::KEYC_MOUSEMOVE_STATUS as u64,
@@ -2845,6 +2856,8 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
 
         // Set mouse mode if requested. To support dragging, always use button
         // mode.
+        // For focus-follows-mouse, we need all-motion mode to receive
+        // movement events.
         if options_get_number_(oo, "mouse") != 0 {
             if (*c).overlay_draw.is_none() {
                 mode &= !ALL_MOUSE_MODES;
@@ -2859,7 +2872,9 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
                     }
                 }
             }
-            if !mode.intersects(mode_flag::MODE_MOUSE_ALL) {
+            if options_get_number_(oo, "focus-follows-mouse") != 0 {
+                mode |= mode_flag::MODE_MOUSE_ALL;
+            } else if !mode.intersects(mode_flag::MODE_MOUSE_ALL) {
                 mode |= mode_flag::MODE_MOUSE_BUTTON;
             }
         }
