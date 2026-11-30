@@ -5783,6 +5783,7 @@ pub unsafe fn window_copy_append_selection(wme: *mut window_mode_entry) {
 
         let mut bufname = None;
         let pb = paste_get_top(&raw mut bufname);
+        // The buffer may be replaced by paste_set below, so bufname is a copy.
         if !pb.is_null() {
             let bufdata = paste_buffer_data(pb, &raw mut bufsize);
             buf = xrealloc(buf.cast(), len + bufsize).as_ptr().cast();
@@ -5790,7 +5791,7 @@ pub unsafe fn window_copy_append_selection(wme: *mut window_mode_entry) {
             libc::memcpy(buf.cast(), bufdata.cast(), bufsize);
             len += bufsize;
         }
-        if paste_set(buf, len, bufname, null_mut()) != 0 {
+        if paste_set(buf, len, bufname.as_deref(), null_mut()) != 0 {
             free_(buf);
         }
     }

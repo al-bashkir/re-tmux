@@ -80,7 +80,7 @@ unsafe fn cmd_set_buffer_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retv
                 }
                 let mut top = None;
                 pb = paste_get_top(&raw mut top);
-                bufname = top.map(Cow::Borrowed);
+                bufname = top.map(Cow::Owned);
             }
             if pb.is_null() {
                 cmdq_error!(item, "no buffer");
