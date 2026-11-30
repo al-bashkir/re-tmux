@@ -42,11 +42,14 @@ pub static mut PTM_FD: c_int = -1;
 
 pub static mut SHELL_COMMAND: *mut u8 = null_mut();
 
-pub fn usage() -> ! {
-    c_eprintln!(
-        "usage: tmux-rs [-2CDlNuVv] [-c shell-command] [-f file] [-L socket-name]\n               [-S socket-path] [-T features] [command [flags]]\n"
-    );
-    std::process::exit(1)
+pub fn usage(status: i32) -> ! {
+    let text = "usage: tmux-rs [-2CDhlNuVv] [-c shell-command] [-f file] [-L socket-name]\n               [-S socket-path] [-T features] [command [flags]]";
+    if status != 0 {
+        c_eprintln!("{text}");
+    } else {
+        c_println!("{text}");
+    }
+    std::process::exit(status)
 }
 
 unsafe fn getshell() -> Cow<'static, CStr> {
@@ -415,7 +418,7 @@ pub unsafe fn tmux_main(mut argc: i32, mut argv: *mut *mut u8, _env: *mut *mut u
         }
         expand_paths(TMUX_CONF, &mut CFG_FILES.lock().unwrap(), 1);
 
-        while let Some(opt) = getopt(argc, argv.cast(), c!("2c:CDdf:lL:NqS:T:uUvV")) {
+        while let Some(opt) = getopt(argc, argv.cast(), c!("2c:CDdf:hlL:NqS:T:uUvV")) {
             match opt {
                 b'2' => tty_add_features(&raw mut feat, "256", c!(":,")),
                 b'c' => SHELL_COMMAND = OPTARG.cast(),
@@ -438,6 +441,7 @@ pub unsafe fn tmux_main(mut argc: i32, mut argv: *mut *mut u8, _env: *mut *mut u
                         .push(CStr::from_ptr(OPTARG.cast()).to_owned());
                     CFG_QUIET.store(false, atomic::Ordering::Relaxed);
                 }
+                b'h' => usage(0),
                 b'V' => {
                     c_println!("tmux-rs {}", getversion());
                     std::process::exit(0);
@@ -456,17 +460,17 @@ pub unsafe fn tmux_main(mut argc: i32, mut argv: *mut *mut u8, _env: *mut *mut u
                 b'T' => tty_add_features(&raw mut feat, &cstr_to_str(OPTARG.cast()), c!(":,")),
                 b'u' => flags |= client_flag::UTF8,
                 b'v' => log_add_level(),
-                _ => usage(),
+                _ => usage(1),
             }
         }
         argc -= OPTIND;
         argv = argv.add(OPTIND as usize);
 
         if !SHELL_COMMAND.is_null() && argc != 0 {
-            usage();
+            usage(1);
         }
         if flags.intersects(client_flag::NOFORK) && argc != 0 {
-            usage();
+            usage(1);
         }
 
         PTM_FD = getptmfd();

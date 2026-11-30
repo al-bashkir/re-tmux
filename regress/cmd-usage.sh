@@ -22,4 +22,12 @@ chk() {
 chk command-prompt '[-t target-client]'
 chk confirm-before '[-t target-client]'
 
+# The names of the arguments are the same in all the commands.
+chk command-prompt '[-T prompt-type] [template]'
+chk confirm-before '[-c confirm-key]'
+chk set-environment '[-t target-session] variable [value]'
+chk show-environment '[-t target-session] [variable]'
+chk show-prompt-history '[-T prompt-type]'
+chk clear-prompt-history '[-T prompt-type]'
+
 exit 0
