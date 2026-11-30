@@ -2670,15 +2670,16 @@ pub unsafe fn screen_write_cell(ctx: *mut screen_write_ctx, gc: *const grid_cell
         }
 
         // Check this will fit on the current line and wrap if not.
-        if (*s).mode.intersects(mode_flag::MODE_WRAP) && (*s).cx > sx - width {
+        if (*s).mode.intersects(mode_flag::MODE_WRAP) && width <= sx && (*s).cx > sx - width {
             // log_debug("%s: wrapped at %u,%u", __func__, (*s).cx, (*s).cy);
             screen_write_linefeed(ctx, true, 8);
             screen_write_set_cursor(ctx, 0, -1);
             screen_write_collect_flush(ctx, 0, "screen_write_cell");
         }
 
-        // Sanity check cursor position.
-        if (*s).cx > sx - width || (*s).cy > sy - 1 {
+        // Sanity check cursor position. (A character wider than the screen is ignored: C wraps
+        // sx - width here and writes the padding cells beyond the line.)
+        if width > sx || (*s).cx > sx - width || (*s).cy > sy - 1 {
             return;
         }
         screen_write_initctx(ctx, &raw mut ttyctx, 0, 0);
