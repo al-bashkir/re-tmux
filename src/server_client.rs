@@ -3237,7 +3237,11 @@ pub unsafe fn server_client_dispatch(imsg: *mut imsg, arg: *mut c_void) {
 
         let datalen = (*imsg).hdr.len - IMSG_HEADER_SIZE as u16;
 
-        match msgtype::try_from((*imsg).hdr.type_).expect("unexpected msgtype") {
+        // A type which is not known is ignored, as for the types handled elsewhere.
+        let Ok(type_) = msgtype::try_from((*imsg).hdr.type_) else {
+            return;
+        };
+        match type_ {
             msgtype::MSG_IDENTIFY_CLIENTPID
             | msgtype::MSG_IDENTIFY_CWD
             | msgtype::MSG_IDENTIFY_ENVIRON
@@ -3948,5 +3952,30 @@ unsafe fn server_client_report_theme(c: *mut client, theme: client_theme) {
         // Request foreground and background colour again. Don't forward 2031 to panes until a
         // response is received.
         tty_puts(&raw mut (*c).tty, c!("\x1b]10;?\x1b\\\x1b]11;?\x1b\\"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Make an imsg header of `type_` with no data, and dispatch it to a blank client.
+    fn dispatch_no_data(type_: u32) {
+        // SAFETY: an all-zero client is a valid blank client (no flags, no session) and the
+        // messages used here are ignored or rejected before they use anything else of it.
+        unsafe {
+            let mut c: client = zeroed();
+            let mut m: imsg = zeroed();
+            m.hdr.type_ = type_;
+            m.hdr.len = IMSG_HEADER_SIZE as u16;
+            m.fd = -1;
+            server_client_dispatch(&raw mut m, (&raw mut c).cast());
+        }
+    }
+
+    #[test]
+    fn unknown_message_type_is_ignored() {
+        dispatch_no_data(4000);
+        dispatch_no_data(0xffff_ffff);
     }
 }
