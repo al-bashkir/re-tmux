@@ -265,6 +265,34 @@ unsafe fn window_tree_filter_pane(
     }
 }
 
+/// Compare two windows of a session in the order of the tree.
+unsafe fn window_tree_cmp_window(
+    sort_crit: *const mode_tree_sort_criteria,
+    a: *const winlink,
+    b: *const winlink,
+) -> std::cmp::Ordering {
+    unsafe {
+        let wa = (*a).window;
+        let wb = (*b).window;
+
+        match window_tree_sort_type::try_from((*sort_crit).field as i32) {
+            Ok(window_tree_sort_type::WINDOW_TREE_BY_INDEX) => {
+                i32_to_ordering((*a).idx - (*b).idx)
+            }
+            Ok(window_tree_sort_type::WINDOW_TREE_BY_TIME) => {
+                timer::new(&raw const (*wb).activity_time)
+                    .cmp(&timer::new(&raw const (*wa).activity_time))
+                    .then_with(|| i32_to_ordering(libc::strcmp((*wa).name, (*wb).name)))
+            }
+            Ok(window_tree_sort_type::WINDOW_TREE_BY_NAME) => {
+                i32_to_ordering(libc::strcmp((*wa).name, (*wb).name))
+            }
+            Err(_) => std::cmp::Ordering::Equal,
+        }
+        .maybe_reverse((*sort_crit).reversed)
+    }
+}
+
 unsafe fn window_tree_build_window(
     s: *mut session,
     wl: *mut winlink,
@@ -431,32 +459,7 @@ unsafe fn window_tree_build_session(
         } else {
             std::slice::from_raw_parts_mut(l, n)
         };
-        match window_tree_sort_type::try_from((*sort_crit).field as i32) {
-            Ok(window_tree_sort_type::WINDOW_TREE_BY_INDEX) => {
-                winlink_list.sort_by(|a, b| {
-                    i32_to_ordering((**a).idx - (**b).idx).maybe_reverse((*sort_crit).reversed)
-                });
-            }
-            Ok(window_tree_sort_type::WINDOW_TREE_BY_TIME) => {
-                winlink_list.sort_by(|a, b| {
-                    let wa = (**a).window;
-                    let wb = (**b).window;
-                    timer::new(&raw const (*wb).activity_time)
-                        .cmp(&timer::new(&raw const (*wa).activity_time))
-                        .then_with(|| i32_to_ordering(libc::strcmp((*wa).name, (*wb).name)))
-                        .maybe_reverse((*sort_crit).reversed)
-                });
-            }
-            Ok(window_tree_sort_type::WINDOW_TREE_BY_NAME) => {
-                winlink_list.sort_by(|a, b| {
-                    let wa = (**a).window;
-                    let wb = (**b).window;
-                    i32_to_ordering(libc::strcmp((*wa).name, (*wb).name))
-                        .maybe_reverse((*sort_crit).reversed)
-                });
-            }
-            Err(_) => (),
-        }
+        winlink_list.sort_by(|a, b| window_tree_cmp_window(sort_crit, *a, *b));
 
         let mut empty = 0;
         for i in 0..n {
@@ -1035,6 +1038,80 @@ unsafe fn window_tree_get_key(
     }
 }
 
+/// Swap the windows of two winlinks of one session, so they change places in the tree.
+unsafe fn window_tree_swap(
+    cur_itemdata: NonNull<c_void>,
+    other_itemdata: NonNull<c_void>,
+    sort_crit: *mut mode_tree_sort_criteria,
+) -> bool {
+    unsafe {
+        let cur: NonNull<window_tree_itemdata> = cur_itemdata.cast();
+        let other: NonNull<window_tree_itemdata> = other_itemdata.cast();
+        let mut cur_session = None;
+        let mut cur_winlink = None;
+        let mut cur_pane = None;
+        let mut other_session = None;
+        let mut other_winlink = None;
+        let mut other_pane = None;
+
+        if (*cur.as_ptr()).type_ != (*other.as_ptr()).type_ {
+            return false;
+        }
+        if (*cur.as_ptr()).type_ != window_tree_type::WINDOW_TREE_WINDOW {
+            return false;
+        }
+
+        window_tree_pull_item(cur, &raw mut cur_session, &raw mut cur_winlink, &raw mut cur_pane);
+        window_tree_pull_item(
+            other,
+            &raw mut other_session,
+            &raw mut other_winlink,
+            &raw mut other_pane,
+        );
+        let (Some(cur_session), Some(cur_winlink), Some(other_session), Some(other_winlink)) =
+            (cur_session, cur_winlink, other_session, other_winlink)
+        else {
+            return false;
+        };
+        let (cur_session, cur_winlink) = (cur_session.as_ptr(), cur_winlink.as_ptr());
+        let (other_session, other_winlink) = (other_session.as_ptr(), other_winlink.as_ptr());
+
+        if cur_session != other_session {
+            return false;
+        }
+
+        if (*sort_crit).field != window_tree_sort_type::WINDOW_TREE_BY_INDEX as u32
+            && window_tree_cmp_window(sort_crit, cur_winlink, other_winlink)
+                != std::cmp::Ordering::Equal
+        {
+            // Swapping indexes would not swap positions in the tree, so prevent swapping to avoid
+            // confusing the user.
+            return false;
+        }
+
+        let other_window = (*other_winlink).window;
+        tailq_remove::<_, discr_wentry>(&raw mut (*other_window).winlinks, other_winlink);
+        let cur_window = (*cur_winlink).window;
+        tailq_remove::<_, discr_wentry>(&raw mut (*cur_window).winlinks, cur_winlink);
+
+        (*other_winlink).window = cur_window;
+        tailq_insert_tail::<_, discr_wentry>(&raw mut (*cur_window).winlinks, other_winlink);
+        (*cur_winlink).window = other_window;
+        tailq_insert_tail::<_, discr_wentry>(&raw mut (*other_window).winlinks, cur_winlink);
+
+        if (*cur_session).curw == cur_winlink {
+            session_set_current(cur_session, other_winlink);
+        } else if (*cur_session).curw == other_winlink {
+            session_set_current(cur_session, cur_winlink);
+        }
+        session_group_synchronize_from(cur_session);
+        server_redraw_session_group(cur_session);
+        recalculate_sizes();
+
+        true
+    }
+}
+
 unsafe fn window_tree_init(
     wme: NonNull<window_mode_entry>,
     fs: *mut cmd_find_state,
@@ -1089,6 +1166,7 @@ unsafe fn window_tree_init(
             Some(window_tree_menu),
             None,
             Some(window_tree_get_key),
+            Some(window_tree_swap),
             data.cast(),
             WINDOW_TREE_MENU_ITEMS.as_slice(),
             &WINDOW_TREE_SORT_LIST,

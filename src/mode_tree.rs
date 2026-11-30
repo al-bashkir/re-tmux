@@ -31,6 +31,9 @@ pub type mode_tree_menu_cb = Option<unsafe fn(_: NonNull<c_void>, _: *mut client
 pub type mode_tree_height_cb = Option<unsafe fn(_: *mut c_void, _: c_uint) -> c_uint>;
 pub type mode_tree_key_cb =
     Option<unsafe fn(_: NonNull<c_void>, _: NonNull<c_void>, _: c_uint) -> key_code>;
+/// Swap two items of the tree, the sort order is passed because windows keep no sort state.
+pub type mode_tree_swap_cb =
+    Option<unsafe fn(_: NonNull<c_void>, _: NonNull<c_void>, _: *mut mode_tree_sort_criteria) -> bool>;
 pub type mode_tree_each_cb =
     Option<unsafe fn(_: NonNull<c_void>, _: NonNull<c_void>, _: *mut client, _: key_code)>;
 
@@ -70,6 +73,7 @@ pub struct mode_tree_data {
     menucb: mode_tree_menu_cb,
     heightcb: mode_tree_height_cb,
     keycb: mode_tree_key_cb,
+    swapcb: mode_tree_swap_cb,
 
     children: mode_tree_list,
     saved: mode_tree_list,
@@ -299,6 +303,49 @@ pub unsafe fn mode_tree_down(mtd: *mut mode_tree_data, wrap: i32) -> bool {
     }
 }
 
+/// Swap the current item with the next one (`direction` 1) or previous one (-1) at the same depth
+/// and with the same parent, if the mode allows it.
+unsafe fn mode_tree_swap(mtd: *mut mode_tree_data, direction: isize) {
+    unsafe {
+        let Some(swapcb) = (*mtd).swapcb else {
+            return;
+        };
+        let line_list = &(*mtd).line_list;
+        let Some(current) = line_list.get((*mtd).current as usize) else {
+            return;
+        };
+        let current_depth = current.depth;
+
+        // Find the next line at the same depth with the same parent.
+        let mut swap_with = (*mtd).current as usize;
+        let swap_with_depth = loop {
+            match swap_with.checked_add_signed(direction) {
+                Some(next) if next < line_list.len() => swap_with = next,
+                _ => return,
+            }
+            let depth = line_list[swap_with].depth;
+            if depth <= current_depth {
+                break depth;
+            }
+        };
+        if swap_with_depth != current_depth {
+            return;
+        }
+
+        let cur_itemdata = (*current.item).itemdata;
+        let other_itemdata = (*line_list[swap_with].item).itemdata;
+        let (Some(cur_itemdata), Some(other_itemdata)) =
+            (NonNull::new(cur_itemdata), NonNull::new(other_itemdata))
+        else {
+            return;
+        };
+        if swapcb(cur_itemdata, other_itemdata, &raw mut (*mtd).sort_crit) {
+            (*mtd).current = swap_with as u32;
+            mode_tree_build(mtd);
+        }
+    }
+}
+
 // As C: NULL for customize-mode top-level lines (and, as master, for no lines).
 pub unsafe fn mode_tree_get_current_ptr(mtd: *mut mode_tree_data) -> *mut c_void {
     unsafe {
@@ -435,6 +482,7 @@ pub unsafe fn mode_tree_start(
     menucb: mode_tree_menu_cb,
     heightcb: mode_tree_height_cb,
     keycb: mode_tree_key_cb,
+    swapcb: mode_tree_swap_cb,
     modedata: *mut c_void,
     menu: &'static [menu_item],
     sort_list: &'static [&'static str],
@@ -459,6 +507,7 @@ pub unsafe fn mode_tree_start(
             menucb,
             heightcb,
             keycb,
+            swapcb,
             dead: 0,
             zoomed: 0,
             sort_crit: mode_tree_sort_criteria::default(),
@@ -1365,6 +1414,10 @@ pub unsafe fn mode_tree_key(
 
             pub const KEYC_UP: u64 = keyc::KEYC_UP as u64;
             pub const KEYC_DOWN: u64 = keyc::KEYC_DOWN as u64;
+            pub const KEYC_UP_SHIFT: u64 = keyc::KEYC_UP as u64 | KEYC_SHIFT;
+            pub const KEYC_DOWN_SHIFT: u64 = keyc::KEYC_DOWN as u64 | KEYC_SHIFT;
+            pub const K_UPPER: u64 = 'K' as u64;
+            pub const J_UPPER: u64 = 'J' as u64;
 
             pub const KEYC_WHEELUP_PANE: u64 = keyc::KEYC_WHEELUP_PANE as u64;
             pub const KEYC_WHEELDOWN_PANE: u64 = keyc::KEYC_WHEELDOWN_PANE as u64;
@@ -1388,6 +1441,10 @@ pub unsafe fn mode_tree_key(
             code::KEYC_DOWN | code::J | code::KEYC_WHEELDOWN_PANE | code::N_CTRL => {
                 mode_tree_down(mtd, 1);
             }
+
+            code::KEYC_UP_SHIFT | code::K_UPPER => mode_tree_swap(mtd, -1),
+
+            code::KEYC_DOWN_SHIFT | code::J_UPPER => mode_tree_swap(mtd, 1),
 
             code::KEYC_PPAGE | code::B_CTRL => {
                 for _ in 0..(*mtd).height {
