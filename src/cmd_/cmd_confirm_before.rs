@@ -63,7 +63,7 @@ unsafe fn cmd_confirm_before_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
                 cdata.confirm_key = *confirm_key as _;
             } else {
                 cmdq_error!(item, "invalid confirm key");
-                // free_(cdata);
+                cmd_list_free(cdata.cmdlist);
                 return cmd_retval::CMD_RETURN_ERROR;
             }
         } else {
