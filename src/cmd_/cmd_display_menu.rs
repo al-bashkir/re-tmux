@@ -328,7 +328,7 @@ unsafe fn cmd_display_menu_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         let style = args_get_(args, 's');
         let border_style = args_get_(args, 'S');
         let selected_style = args_get_(args, 'H');
-        let lines = box_lines::BOX_LINES_DEFAULT;
+        let mut lines = box_lines::BOX_LINES_DEFAULT;
 
         let mut cause = null_mut();
         let mut flags = menu_flags::empty();
@@ -415,9 +415,12 @@ unsafe fn cmd_display_menu_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         let value = args_get_(args, 'b');
         if !value.is_null() {
             let oe = options_get(&mut *o, "menu-border-lines");
-            if let Err(cause) = options_find_choice(options_table_entry(oe), value) {
-                cmdq_error!(item, "menu-border-lines {}", cause.to_str().unwrap());
-                return cmd_retval::CMD_RETURN_ERROR;
+            match options_find_choice(options_table_entry(oe), value) {
+                Ok(ok) => lines = box_lines::try_from(ok).unwrap(),
+                Err(cause) => {
+                    cmdq_error!(item, "menu-border-lines {}", cause.to_str().unwrap());
+                    return cmd_retval::CMD_RETURN_ERROR;
+                }
             }
         }
 
