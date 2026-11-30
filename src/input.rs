@@ -3588,6 +3588,9 @@ unsafe fn input_report_current_theme(ictx: *mut input_ctx) {
     unsafe {
         let wp = (*ictx).wp;
 
+        if wp.is_null() {
+            return;
+        }
         match window_pane_get_theme(wp) {
             client_theme::THEME_DARK => {
                 log_debug!("input_report_current_theme: %{} dark theme", (*wp).id);
