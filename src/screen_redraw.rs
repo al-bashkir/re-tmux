@@ -1132,11 +1132,7 @@ unsafe fn screen_redraw_draw_pane_scrollbars(ctx: *mut screen_redraw_ctx) {
         for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
             match (*ctx).pane_scrollbars {
                 PANE_SCROLLBARS_OFF => return,
-                PANE_SCROLLBARS_MODAL => {
-                    if window_pane_mode(wp) == WINDOW_PANE_NO_MODE {
-                        return;
-                    }
-                }
+                PANE_SCROLLBARS_MODAL if window_pane_mode(wp) == WINDOW_PANE_NO_MODE => return,
                 _ => (),
             }
             if window_pane_visible(wp) {
@@ -1155,7 +1151,6 @@ unsafe fn screen_redraw_draw_pane_scrollbar(ctx: *mut screen_redraw_ctx, wp: *mu
         let sb_pos = (*ctx).pane_scrollbars_pos;
         let sb_w = PANE_SCROLLBARS_WIDTH;
         let sb_y = (*wp).yoff.wrapping_sub((*ctx).oy) as i32; // sb top
-        let sb_x: i32;
         let mut slider_h: u32;
         let mut slider_y: u32;
 
@@ -1181,15 +1176,15 @@ unsafe fn screen_redraw_draw_pane_scrollbar(ctx: *mut screen_redraw_ctx, wp: *mu
             slider_y = ((sb_h + 1) as f64 * (cm_y as f64 / total_height as f64)) as u32;
         }
 
-        if sb_pos == PANE_SCROLLBARS_LEFT {
-            sb_x = ((*wp).xoff as i32)
+        let sb_x: i32 = if sb_pos == PANE_SCROLLBARS_LEFT {
+            ((*wp).xoff as i32)
                 .wrapping_sub(sb_w as i32)
-                .wrapping_sub((*ctx).ox as i32);
+                .wrapping_sub((*ctx).ox as i32)
         } else {
-            sb_x = ((*wp).xoff as i32)
+            ((*wp).xoff as i32)
                 .wrapping_add((*wp).sx as i32)
-                .wrapping_sub((*ctx).ox as i32);
-        }
+                .wrapping_sub((*ctx).ox as i32)
+        };
 
         if slider_h < 1 {
             slider_h = 1;
