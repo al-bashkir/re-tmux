@@ -905,12 +905,13 @@ pub unsafe fn control_stop(c: *mut client) {
             evtimer_del(&raw mut (*cs).subs_timer);
         }
 
+        // The panes list their blocks, so reset them before the blocks are freed.
+        control_reset_offsets(c);
         for cb in
             tailq_foreach::<_, discr_all_entry>(&raw mut (*cs).all_blocks).map(NonNull::as_ptr)
         {
             control_free_block(cs, cb);
         }
-        control_reset_offsets(c);
 
         (*c).control_state = null_mut();
         free_(cs);
