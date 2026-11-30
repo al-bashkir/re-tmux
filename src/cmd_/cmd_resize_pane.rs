@@ -33,12 +33,9 @@ unsafe fn cmd_resize_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
     unsafe {
         let args = cmd_get_args(self_);
         let target = cmdq_get_target(item);
-        let event = cmdq_get_event(item);
         let wp = (*target).wp;
         let wl = (*target).wl;
         let w = (*wl).window;
-        let c = cmdq_get_client(item);
-        let mut s = (*target).s;
         let mut cause: *mut u8 = null_mut();
         let mut adjust;
         let x: i32;
@@ -60,15 +57,7 @@ unsafe fn cmd_resize_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
         }
 
         if args_has(args, 'M') {
-            if !(*event).m.valid || cmd_mouse_window(&raw mut (*event).m, &raw mut s).is_none() {
-                return cmd_retval::CMD_RETURN_NORMAL;
-            }
-            if c.is_null() || (*c).session != s {
-                return cmd_retval::CMD_RETURN_NORMAL;
-            }
-            (*c).tty.mouse_drag_update = Some(cmd_resize_pane_mouse_update);
-            cmd_resize_pane_mouse_update(c, &raw mut (*event).m);
-            return cmd_retval::CMD_RETURN_NORMAL;
+            return cmd_resize_pane_mouse_update(item);
         }
 
         if args_has(args, 'Z') {
@@ -157,7 +146,163 @@ unsafe fn cmd_resize_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
     cmd_retval::CMD_RETURN_NORMAL
 }
 
-unsafe fn cmd_resize_pane_mouse_update(c: *mut client, m: *mut mouse_event) {
+unsafe fn cmd_resize_pane_mouse_update(item: *mut cmdq_item) -> cmd_retval {
+    unsafe {
+        let target = cmdq_get_target(item);
+        let event = cmdq_get_event(item);
+        let w = (*(*target).wl).window;
+        let c = cmdq_get_client(item);
+        let mut s = (*target).s;
+
+        if !(*event).m.valid {
+            return cmd_retval::CMD_RETURN_NORMAL;
+        }
+        let Some(wp) = cmd_mouse_pane(&raw mut (*event).m, &raw mut s, null_mut()) else {
+            return cmd_retval::CMD_RETURN_NORMAL;
+        };
+        let wp = wp.as_ptr();
+        if c.is_null() || (*c).session != s {
+            return cmd_retval::CMD_RETURN_NORMAL;
+        }
+
+        if !(*wp).flags.intersects(window_pane_flags::PANE_FLOATING) {
+            (*c).tty.mouse_drag_update = Some(cmd_resize_pane_mouse_update_tiled);
+            cmd_resize_pane_mouse_update_tiled(c, &raw mut (*event).m);
+            return cmd_retval::CMD_RETURN_NORMAL;
+        }
+
+        window_redraw_active_switch(w, wp);
+        window_set_active_pane(w, wp, 1);
+
+        (*c).tty.mouse_drag_update = Some(cmd_resize_pane_mouse_update_floating);
+        cmd_resize_pane_mouse_update_floating(c, &raw mut (*event).m);
+        cmd_retval::CMD_RETURN_NORMAL
+    }
+}
+
+/// Move the position of the mouse in the client to a position in the window: `m.x + m.ox` and so
+/// on, less the status lines. The sums are made in 64 bits, a client can send any position.
+fn cmd_resize_pane_mouse_position(m: &mouse_event, x: u32, y: u32) -> (i64, i64) {
+    let mut y = y as i64 + m.oy as i64;
+    let x = x as i64 + m.ox as i64;
+    if m.statusat == 0 && y >= m.statuslines as i64 {
+        y -= m.statuslines as i64;
+    } else if m.statusat > 0 && y >= m.statusat as i64 {
+        y = m.statusat as i64 - 1;
+    }
+    (x, y)
+}
+
+/// Resize or move a floating pane (the pane the drag started in) with the mouse. A corner or border
+/// of the pane is dragged; the top border moves the pane.
+unsafe fn cmd_resize_pane_mouse_update_floating(c: *mut client, m: *mut mouse_event) {
+    unsafe {
+        let min = PANE_MINIMUM as i64;
+
+        let mut wl: *mut winlink = null_mut();
+        let Some(wp) = cmd_mouse_pane(m, null_mut(), &raw mut wl) else {
+            (*c).tty.mouse_drag_update = None;
+            return;
+        };
+        let wp = wp.as_ptr();
+        let w = (*wl).window;
+        let lc = (*wp).layout_cell;
+        if lc.is_null() {
+            return;
+        }
+        let (sx, sy) = ((*wp).sx as i64, (*wp).sy as i64);
+        let (wxoff, wyoff) = ((*wp).xoff as i64, (*wp).yoff as i64);
+        let (lcsx, lcsy) = ((*lc).sx as i64, (*lc).sy as i64);
+        let (lcxoff, lcyoff) = ((*lc).xoff as i64, (*lc).yoff as i64);
+
+        let (x, y) = cmd_resize_pane_mouse_position(&*m, (*m).x, (*m).y);
+        let (lx, ly) = cmd_resize_pane_mouse_position(&*m, (*m).lx, (*m).ly);
+
+        // A client can send any position: keep the sizes and offsets in the window (positions
+        // that are not in the window would be a pane of any size).
+        let size_x = |v: i64| v.max(min).min(((*w).sx as i64).max(min)) as u32;
+        let size_y = |v: i64| v.max(min).min(((*w).sy as i64).max(min)) as u32;
+        // The tty code adds the pane offsets as unsigned numbers (a pane has no negative offset
+        // yet), so the pane stays at 0 or more.
+        let off_x = |v: i64| v.clamp(0, (*w).sx as i64) as i32;
+        let off_y = |v: i64| v.clamp(0, (*w).sy as i64) as i32;
+
+        let new_sx;
+        let new_sy;
+        let new_xoff;
+        let new_yoff;
+        if (lx == wxoff - 1 || lx == wxoff) && ly == wyoff - 1 {
+            // Top left corner.
+            new_sx = size_x(lcsx + (lx - x));
+            new_sy = size_y(lcsy + (ly - y));
+            new_xoff = off_x(x + 1); // because mouse is on border at xoff - 1
+            new_yoff = off_y(y + 1);
+        } else if (lx == wxoff + sx + 1 || lx == wxoff + sx) && ly == wyoff - 1 {
+            // Top right corner.
+            new_sx = size_x(x - lcxoff);
+            new_sy = size_y(lcsy + (ly - y));
+            new_xoff = lcxoff as i32;
+            new_yoff = off_y(y + 1);
+        } else if (lx == wxoff - 1 || lx == wxoff) && ly == wyoff + sy {
+            // Bottom left corner.
+            new_sx = size_x(lcsx + (lx - x));
+            if y - lcyoff < min {
+                return;
+            }
+            new_sy = size_y(y - lcyoff);
+            new_xoff = off_x(x + 1);
+            new_yoff = lcyoff as i32;
+        } else if (lx == wxoff + sx + 1 || lx == wxoff + sx) && ly == wyoff + sy {
+            // Bottom right corner.
+            new_sx = size_x(x - lcxoff);
+            new_sy = size_y(y - lcyoff);
+            new_xoff = lcxoff as i32;
+            new_yoff = lcyoff as i32;
+        } else if lx == wxoff + sx + 1 {
+            // Right border.
+            if x - lcxoff < min {
+                return;
+            }
+            new_sx = size_x(x - lcxoff);
+            new_sy = lcsy as u32;
+            new_xoff = lcxoff as i32;
+            new_yoff = lcyoff as i32;
+        } else if lx == wxoff - 1 {
+            // Left border.
+            if lcsx + (lx - x) < min {
+                return;
+            }
+            new_sx = size_x(lcsx + (lx - x));
+            new_sy = lcsy as u32;
+            new_xoff = off_x(x + 1);
+            new_yoff = lcyoff as i32;
+        } else if ly == wyoff + sy {
+            // Bottom border.
+            if y - lcyoff < min {
+                return;
+            }
+            new_sx = lcsx as u32;
+            new_sy = size_y(y - lcyoff);
+            new_xoff = lcxoff as i32;
+            new_yoff = lcyoff as i32;
+        } else if ly == wyoff - 1 {
+            // Top border (move instead of resize).
+            new_sx = lcsx as u32;
+            new_sy = lcsy as u32;
+            new_xoff = off_x(lcxoff + (x - lx));
+            new_yoff = off_y(y + 1);
+        } else {
+            return;
+        }
+
+        layout_set_size(lc, new_sx, new_sy, new_xoff, new_yoff);
+        layout_fix_panes(w, null_mut());
+        server_redraw_window(w);
+        server_redraw_window_borders(w);
+    }
+}
+
+unsafe fn cmd_resize_pane_mouse_update_tiled(c: *mut client, m: *mut mouse_event) {
     unsafe {
         let mut y: u32;
         let mut ly: u32;

@@ -615,6 +615,7 @@ unsafe fn server_client_check_mouse_in_pane(
         let (xoff, yoff) = ((*wp).xoff as i64, (*wp).yoff as i64);
         let (psx, psy) = ((*wp).sx as i64, (*wp).sy as i64);
         let (px, py) = (px as i64, py as i64);
+        let floating = (*wp).flags.intersects(window_pane_flags::PANE_FLOATING);
 
         let (sb_w, sb_pad) = if window_pane_show_scrollbar(wp, sb) {
             (
@@ -661,6 +662,9 @@ unsafe fn server_client_check_mouse_in_pane(
                     // py > sl_bottom
                     KEYC_MOUSE_LOCATION_SCROLLBAR_DOWN
                 }
+            } else if floating && (px == xoff - 1 || py == yoff - 1 || py == yoff + psy) {
+                // Floating pane left, bottom or top border.
+                KEYC_MOUSE_LOCATION_BORDER
             } else {
                 // Must be inside the pane.
                 KEYC_MOUSE_LOCATION_PANE
@@ -684,7 +688,14 @@ unsafe fn server_client_check_mouse_in_pane(
                     // PANE_SCROLLBARS_RIGHT or none.
                     fxoff + fsx + sb_pad + sb_w
                 };
-                (py >= fyoff - 1 && py <= fyoff + fsy && px == bdr_right)
+                // C 3.7 (9aa9a92f72) checks the top border only for a floating pane here, which
+                // would make the top border of a tiled pane with a status line "nowhere"; 3.8
+                // checks it for all panes.
+                (py >= fyoff - 1
+                    && py <= fyoff + fsy
+                    && (px == bdr_right
+                        // Floating pane, check left border.
+                        || (floating && px == fxoff - 1)))
                     || (px >= fxoff - 1 && px <= fxoff + fsx && (py == bdr_bottom || py == bdr_top))
             });
             if border {
@@ -714,9 +725,13 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
         let mut b: u32 = 0;
         let mut sx: u32 = 0;
         let mut sy: u32 = 0;
-        let mut px: u32;
-        let mut py: u32;
+        let mut px: u32 = 0;
+        let mut py: u32 = 0;
+        // Are px and py the position of the event in the window? (C reads them unset after a
+        // status line event.)
+        let mut have_pos = false;
         let mut sl_mpos: u32 = 0;
+        let mut lwp: *mut window_pane = null_mut();
 
         let mut ignore = 0;
 
@@ -738,6 +753,14 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                 (*m).ly,
                 (*c).tty.mouse_drag_flag
             );
+
+            // Find last pane, if any.
+            if (*c).tty.mouse_last_pane != -1 {
+                lwp = window_pane_find_by_id((*c).tty.mouse_last_pane as u32);
+                if !lwp.is_null() {
+                    log_debug!("{} mouse last pane %%{}", _s((*c).name), (*lwp).id);
+                }
+            }
 
             // What type of event is this?
             if (*event).key == keyc::KEYC_DOUBLECLICK as u64 {
@@ -905,7 +928,11 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
         // scrollbar.
         if loc == key_code_mouse_location::KEYC_MOUSE_LOCATION_NOWHERE {
             if (*c).tty.mouse_scrolling_flag != 0 {
-                loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_SCROLLBAR_SLIDER;
+                if !lwp.is_null() {
+                    loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_SCROLLBAR_SLIDER;
+                    (*m).wp = (*lwp).id as i32;
+                    (*m).w = (*(*lwp).window).id as i32;
+                }
             } else {
                 px = x;
                 if (*m).statusat == 0 && y >= (*m).statuslines {
@@ -937,8 +964,15 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                 px += (*m).ox;
                 py += (*m).oy;
 
-                // Try inside the pane.
-                wp = window_get_active_at((*(*s).curw).window, px, py);
+                have_pos = true;
+
+                if type_ == key_code_type::KEYC_TYPE_MOUSEDRAG && !lwp.is_null() {
+                    // Use pane from last mouse event.
+                    wp = lwp;
+                } else {
+                    // Try inside the pane.
+                    wp = window_get_active_at((*(*s).curw).window, px, py);
+                }
                 if wp.is_null() {
                     return KEYC_UNKNOWN;
                 }
@@ -1022,6 +1056,7 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
             type_ = key_code_type::KEYC_TYPE_MOUSEDRAGEND;
             (*c).tty.mouse_drag_flag = 0;
             (*c).tty.mouse_slider_mpos = -1;
+            (*c).tty.mouse_last_pane = -1;
         }
 
         // Convert to a key binding.
@@ -1033,6 +1068,7 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                 && wp != (*w).active
                 && options_get_number_((*s).options, "focus-follows-mouse") != 0
             {
+                window_redraw_active_switch(w, wp);
                 window_set_active_pane(w, wp, 1);
                 server_redraw_window_borders(w);
                 server_status_window(w);
@@ -1048,6 +1084,15 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
             // the scrollbar, store the relative position in the slider
             // where the user grabbed.
             (*c).tty.mouse_drag_flag = MOUSE_BUTTONS(b) as i32 + 1;
+
+            // Only change pane if not already dragging a pane border. (C does not check for a
+            // missing pane or for an event on the status line, where px and py are not set.)
+            if lwp.is_null() && have_pos {
+                let first_wp = window_get_active_at(w, px, py);
+                if !first_wp.is_null() {
+                    (*c).tty.mouse_last_pane = (*first_wp).id as i32;
+                }
+            }
             if (*c).tty.mouse_scrolling_flag == 0
                 && loc == key_code_mouse_location::KEYC_MOUSE_LOCATION_SCROLLBAR_SLIDER
             {
@@ -1893,7 +1938,7 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
             if let Some(overlay_mode) = (*c).overlay_mode {
                 s = overlay_mode(c, (*c).overlay_data, &raw mut cx, &raw mut cy);
             }
-        } else if (*c).prompt_string.is_null() {
+        } else if !wp.is_null() && (*c).prompt_string.is_null() {
             s = (*wp).screen;
         } else {
             s = (*c).status.active;
@@ -1923,25 +1968,38 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
                 }
             }
             cx = (*c).prompt_cursor as u32;
-        } else if (*c).overlay_draw.is_none() {
+        } else if !wp.is_null() && (*c).overlay_draw.is_none() {
             cursor = 0;
             tty_window_offset(tty, &raw mut ox, &raw mut oy, &raw mut sx, &raw mut sy);
-            // As in C the sums are unsigned and wrap.
-            let wcx = ((*wp).xoff as u32).wrapping_add((*s).cx);
-            let wcy = ((*wp).yoff as u32).wrapping_add((*s).cy);
-            if wcx >= ox && wcx <= ox + sx && wcy >= oy && wcy <= oy + sy {
+            // The pane offsets are signed (a floating pane can be partly outside the window).
+            let wcx = (*wp).xoff as i64 + (*s).cx as i64;
+            let wcy = (*wp).yoff as i64 + (*s).cy as i64;
+            if wcx >= ox as i64
+                && wcx <= ox as i64 + sx as i64
+                && wcy >= oy as i64
+                && wcy <= oy as i64 + sy as i64
+            {
                 cursor = 1;
 
-                cx = wcx - ox;
-                cy = wcy - oy;
+                cx = (wcx - ox as i64) as u32;
+                cy = (wcy - oy as i64) as u32;
 
                 if status_at_line(c) == 0 {
                     cy += status_line_size(c);
+                }
+
+                // The cursor must not be under a floating pane. The ranges are in window
+                // positions (differences.md).
+                let r = screen_redraw_get_visible_ranges(wp, wcx as u32, wcy as u32, 1, None);
+                if !screen_redraw_is_visible(Some(&r), wcx as u32) {
+                    cursor = 0;
                 }
             }
             if cursor == 0 {
                 mode &= !mode_flag::MODE_CURSOR;
             }
+        } else if (*c).overlay_mode.is_none() || s.is_null() {
+            mode &= !mode_flag::MODE_CURSOR;
         }
         // log_debug!("%s: cursor to %u,%u", __func__, cx, cy);
         tty_cursor(tty, cx, cy);
@@ -2322,7 +2380,7 @@ pub unsafe fn server_client_set_path(c: *mut client) {
     unsafe {
         let s = (*c).session;
 
-        if (*s).curw.is_null() {
+        if (*s).curw.is_null() || (*(*(*s).curw).window).active.is_null() {
             return;
         }
         let path = if (*(*(*(*s).curw).window).active).base.path.is_null() {
@@ -3052,6 +3110,11 @@ pub unsafe fn server_client_remove_pane(wp: *mut window_pane) {
             if !cw.is_null() && (*cw).pane == wp {
                 rb_remove(&raw mut (*c).windows, cw);
                 free_(cw);
+            }
+            if (*c).tty.mouse_last_pane == (*wp).id as i32 {
+                (*c).tty.mouse_last_pane = -1;
+                (*c).tty.mouse_drag_update = None;
+                (*c).tty.mouse_scrolling_flag = 0;
             }
         }
     }

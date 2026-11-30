@@ -1877,6 +1877,7 @@ struct tty {
     mouse_drag_flag: i32,
     mouse_scrolling_flag: i32,
     mouse_slider_mpos: i32,
+    mouse_last_pane: i32,
     mouse_drag_update: Option<unsafe fn(*mut client, *mut mouse_event)>,
     mouse_drag_release: Option<unsafe fn(*mut client, *mut mouse_event)>,
 
