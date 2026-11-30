@@ -121,6 +121,27 @@ pub unsafe fn layout_set_previous(w: *mut window) -> u32 {
     }
 }
 
+/// The first pane of the window that is not floating.
+unsafe fn layout_first_tiled(w: *mut window) -> *mut window_pane {
+    unsafe {
+        tailq_foreach::<_, discr_entry>(&raw mut (*w).panes)
+            .map(NonNull::as_ptr)
+            .find(|wp| !(**wp).flags.intersects(window_pane_flags::PANE_FLOATING))
+            .unwrap_or(null_mut())
+    }
+}
+
+/// The next pane after `wp` that is not floating.
+unsafe fn layout_next_tiled(mut wp: *mut window_pane) -> *mut window_pane {
+    unsafe {
+        wp = tailq_next::<_, _, discr_entry>(wp);
+        while !wp.is_null() && (*wp).flags.intersects(window_pane_flags::PANE_FLOATING) {
+            wp = tailq_next::<_, _, discr_entry>(wp);
+        }
+        wp
+    }
+}
+
 pub unsafe fn layout_set_even(w: *mut window, type_: layout_type) {
     let __func__ = c!("layout_set_even");
     unsafe {
@@ -157,6 +178,9 @@ pub unsafe fn layout_set_even(w: *mut window, type_: layout_type) {
 
         // Build new leaf cells.
         for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+            if (*wp).flags.intersects(window_pane_flags::PANE_FLOATING) {
+                continue;
+            }
             let lcnew = layout_create_cell(lc);
             layout_make_leaf(lcnew, wp);
             (*lcnew).sx = (*w).sx;
@@ -259,14 +283,14 @@ pub unsafe fn layout_set_main_h(w: *mut window) {
         // Create the main pane.
         let lcmain = layout_create_cell(lc);
         layout_set_size(lcmain, sx, mainh, 0, 0);
-        layout_make_leaf(lcmain, tailq_first(&raw mut (*w).panes));
+        layout_make_leaf(lcmain, layout_first_tiled(w));
         tailq_insert_tail(&raw mut (*lc).cells, lcmain);
 
         // Create the other pane.
         let lcother = layout_create_cell(lc);
         layout_set_size(lcother, sx, otherh, 0, 0);
         if n == 1 {
-            let wp = tailq_next::<_, _, discr_entry>(tailq_first(&raw mut (*w).panes));
+            let wp = layout_next_tiled(layout_first_tiled(w));
             layout_make_leaf(lcother, wp);
             tailq_insert_tail(&raw mut (*lc).cells, lcother);
         } else {
@@ -275,7 +299,9 @@ pub unsafe fn layout_set_main_h(w: *mut window) {
 
             // Add the remaining panes as children.
             for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
-                if wp == tailq_first(&raw mut (*w).panes) {
+                if (*wp).flags.intersects(window_pane_flags::PANE_FLOATING)
+                    || wp == layout_first_tiled(w)
+                {
                     continue;
                 }
                 let lcchild = layout_create_cell(lcother);
@@ -362,7 +388,7 @@ pub unsafe fn layout_set_main_h_mirrored(w: *mut window) {
         let lcother = layout_create_cell(lc);
         layout_set_size(lcother, sx, otherh, 0, 0);
         if n == 1 {
-            let wp = tailq_next::<_, _, discr_entry>(tailq_first(&raw mut (*w).panes));
+            let wp = layout_next_tiled(layout_first_tiled(w));
             layout_make_leaf(lcother, wp);
             tailq_insert_tail(&raw mut (*lc).cells, lcother);
         } else {
@@ -371,7 +397,9 @@ pub unsafe fn layout_set_main_h_mirrored(w: *mut window) {
 
             // Add the remaining panes as children.
             for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
-                if wp == tailq_first(&raw mut (*w).panes) {
+                if (*wp).flags.intersects(window_pane_flags::PANE_FLOATING)
+                    || wp == layout_first_tiled(w)
+                {
                     continue;
                 }
                 let lcchild = layout_create_cell(lcother);
@@ -385,7 +413,7 @@ pub unsafe fn layout_set_main_h_mirrored(w: *mut window) {
         // Create the main pane.
         let lcmain = layout_create_cell(lc);
         layout_set_size(lcmain, sx, mainh, 0, 0);
-        layout_make_leaf(lcmain, tailq_first(&raw mut (*w).panes));
+        layout_make_leaf(lcmain, layout_first_tiled(w));
         tailq_insert_tail(&raw mut (*lc).cells, lcmain);
 
         // Fix cell offsets.
@@ -464,14 +492,14 @@ pub unsafe fn layout_set_main_v(w: *mut window) {
         // Create the main pane.
         let lcmain = layout_create_cell(lc);
         layout_set_size(lcmain, mainw, sy, 0, 0);
-        layout_make_leaf(lcmain, tailq_first(&raw mut (*w).panes));
+        layout_make_leaf(lcmain, layout_first_tiled(w));
         tailq_insert_tail(&raw mut (*lc).cells, lcmain);
 
         // Create the other pane.
         let lcother = layout_create_cell(lc);
         layout_set_size(lcother, otherw, sy, 0, 0);
         if n == 1 {
-            let wp = tailq_next::<_, _, discr_entry>(tailq_first(&raw mut (*w).panes));
+            let wp = layout_next_tiled(layout_first_tiled(w));
             layout_make_leaf(lcother, wp);
             tailq_insert_tail(&raw mut (*lc).cells, lcother);
         } else {
@@ -480,7 +508,9 @@ pub unsafe fn layout_set_main_v(w: *mut window) {
 
             // Add the remaining panes as children.
             for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
-                if wp == tailq_first(&raw mut (*w).panes) {
+                if (*wp).flags.intersects(window_pane_flags::PANE_FLOATING)
+                    || wp == layout_first_tiled(w)
+                {
                     continue;
                 }
                 let lcchild = layout_create_cell(lcother);
@@ -567,7 +597,7 @@ pub unsafe fn layout_set_main_v_mirrored(w: *mut window) {
         let lcother = layout_create_cell(lc);
         layout_set_size(lcother, otherw, sy, 0, 0);
         if n == 1 {
-            let wp = tailq_next::<_, _, discr_entry>(tailq_first(&raw mut (*w).panes));
+            let wp = layout_next_tiled(layout_first_tiled(w));
             layout_make_leaf(lcother, wp);
             tailq_insert_tail(&raw mut (*lc).cells, lcother);
         } else {
@@ -576,7 +606,9 @@ pub unsafe fn layout_set_main_v_mirrored(w: *mut window) {
 
             // Add the remaining panes as children.
             for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
-                if wp == tailq_first(&raw mut (*w).panes) {
+                if (*wp).flags.intersects(window_pane_flags::PANE_FLOATING)
+                    || wp == layout_first_tiled(w)
+                {
                     continue;
                 }
                 let lcchild = layout_create_cell(lcother);
@@ -590,7 +622,7 @@ pub unsafe fn layout_set_main_v_mirrored(w: *mut window) {
         // Create the main pane.
         let lcmain = layout_create_cell(lc);
         layout_set_size(lcmain, mainw, sy, 0, 0);
-        layout_make_leaf(lcmain, tailq_first(&raw mut (*w).panes));
+        layout_make_leaf(lcmain, layout_first_tiled(w));
         tailq_insert_tail(&raw mut (*lc).cells, lcmain);
 
         // Fix cell offsets.
@@ -655,8 +687,8 @@ pub unsafe fn layout_set_tiled(w: *mut window) {
         layout_set_size(lc, sx, sy, 0, 0);
         layout_make_node(lc, layout_type::LAYOUT_TOPBOTTOM);
 
-        // Create a grid of the cells.
-        let mut wp = tailq_first(&raw mut (*w).panes);
+        // Create a grid of the cells, skipping any floating panes.
+        let mut wp = layout_first_tiled(w);
         for j in 0..rows {
             // If this is the last cell, all done.
             if wp.is_null() {
@@ -671,7 +703,7 @@ pub unsafe fn layout_set_tiled(w: *mut window) {
             // If only one column, just use the row directly.
             if n - (j * columns) == 1 || columns == 1 {
                 layout_make_leaf(lcrow, wp);
-                wp = tailq_next::<_, _, discr_entry>(wp);
+                wp = layout_next_tiled(wp);
                 continue;
             }
 
@@ -686,8 +718,8 @@ pub unsafe fn layout_set_tiled(w: *mut window) {
                 layout_make_leaf(lcchild, wp);
                 tailq_insert_tail(&raw mut (*lcrow).cells, lcchild);
 
-                // Move to the next cell.
-                wp = tailq_next::<_, _, discr_entry>(wp);
+                // Move to the next non-floating cell.
+                wp = layout_next_tiled(wp);
                 if wp.is_null() {
                     break;
                 }

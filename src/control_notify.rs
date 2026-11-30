@@ -65,6 +65,9 @@ pub unsafe fn control_notify_window_layout_changed(w: *mut window) {
 
 pub unsafe fn control_notify_window_pane_changed(w: *mut window) {
     unsafe {
+        if (*w).active.is_null() {
+            return;
+        }
         for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
             {
                 if !CONTROL_SHOULD_NOTIFY_CLIENT!(c) {

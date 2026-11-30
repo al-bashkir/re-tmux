@@ -155,6 +155,10 @@ pub unsafe fn cmd_select_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd
                 server_redraw_window_borders((*markedwp).window);
                 server_status_window((*markedwp).window);
             }
+            if (*wp).flags.intersects(window_pane_flags::PANE_FLOATING) {
+                window_redraw_active_switch(w, wp);
+                window_set_active_pane(w, wp, 1);
+            }
             return cmd_retval::CMD_RETURN_NORMAL;
         }
 

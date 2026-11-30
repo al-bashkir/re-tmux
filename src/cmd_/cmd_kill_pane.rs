@@ -51,6 +51,10 @@ unsafe fn cmd_kill_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
             return cmd_retval::CMD_RETURN_NORMAL;
         }
 
+        if wp.is_null() {
+            cmdq_error!(item, "no active pane to kill");
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
         server_kill_pane(wp);
         cmd_retval::CMD_RETURN_NORMAL
     }
