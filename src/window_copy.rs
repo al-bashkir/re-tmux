@@ -4339,12 +4339,11 @@ pub unsafe fn window_copy_search(
         let mut fx = (*data).cx;
         let mut fy = screen_hsize((*data).backing) - (*data).oy + (*data).cy;
 
-        screen_init(
-            &raw mut ss,
-            screen_write_strlen!("{}", _s(str)) as u32,
-            1,
-            0,
-        );
+        let ssx = screen_write_strlen!("{}", _s(str)) as u32;
+        if ssx == 0 {
+            return false;
+        }
+        screen_init(&raw mut ss, ssx, 1, 0);
         screen_write_start(&raw mut ctx, &raw mut ss);
         screen_write_nputs!(
             &raw mut ctx,
