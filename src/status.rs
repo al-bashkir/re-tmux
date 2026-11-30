@@ -710,8 +710,10 @@ pub unsafe fn status_prompt_set<T>(
         server_client_clear_overlay(c);
 
         let ft = if !fs.is_null() {
+            cmd_find_copy_state(&raw mut (*c).prompt_state, fs);
             format_create_from_state(null_mut(), c, fs)
         } else {
+            cmd_find_clear_state(&raw mut (*c).prompt_state, cmd_find_flags::empty());
             format_create_defaults(null_mut(), c, null_mut(), null_mut(), null_mut())
         };
 
@@ -724,7 +726,6 @@ pub unsafe fn status_prompt_set<T>(
         status_push_screen(c);
 
         // The prompt is expanded when it is drawn, with the formats and the input.
-        (*c).prompt_formats = ft;
         (*c).prompt_string = xstrdup(msg).as_ptr();
 
         let tmp = if flags.intersects(prompt_flags::PROMPT_NOFORMAT) {
@@ -781,6 +782,7 @@ pub unsafe fn status_prompt_set<T>(
                 cmdq_get_callback!(status_prompt_accept, c.cast()).as_ptr(),
             );
         }
+        format_free(ft);
     }
 }
 
@@ -799,9 +801,6 @@ pub unsafe fn status_prompt_clear(c: *mut client) {
 
         free_((*c).prompt_last);
         (*c).prompt_last = null_mut();
-
-        format_free((*c).prompt_formats);
-        (*c).prompt_formats = null_mut();
 
         free_((*c).prompt_string);
         (*c).prompt_string = null_mut();
@@ -822,11 +821,17 @@ pub unsafe fn status_prompt_clear(c: *mut client) {
 /// Update status line prompt with a new prompt string.
 pub unsafe fn status_prompt_update(c: *mut client, msg: *const u8, input: *const u8) {
     unsafe {
+        let ft = if cmd_find_valid_state(&raw const (*c).prompt_state) {
+            format_create_from_state(null_mut(), c, &raw mut (*c).prompt_state)
+        } else {
+            format_create_defaults(null_mut(), c, null_mut(), null_mut(), null_mut())
+        };
+
         free_((*c).prompt_string);
         (*c).prompt_string = xstrdup(msg).as_ptr();
 
         free_((*c).prompt_buffer);
-        let tmp = format_expand_time((*c).prompt_formats, input);
+        let tmp = format_expand_time(ft, input);
         (*c).prompt_buffer = utf8_fromcstr(tmp);
         (*c).prompt_index = utf8_strlen((*c).prompt_buffer);
         free_(tmp);
@@ -838,6 +843,7 @@ pub unsafe fn status_prompt_update(c: *mut client, msg: *const u8, input: *const
         );
 
         (*c).flags |= client_flag::REDRAWSTATUS;
+        format_free(ft);
     }
 }
 
@@ -912,7 +918,7 @@ pub unsafe fn status_prompt_redraw(c: *mut client) -> i32 {
 
         let mut gc: grid_cell = zeroed();
         let mut old_screen: screen;
-        let prompt: *mut u8;
+        let ft: *mut format_tree;
 
         'finished: {
             if (*c).tty.sx == 0 || (*c).tty.sy == 0 {
@@ -925,6 +931,13 @@ pub unsafe fn status_prompt_redraw(c: *mut client) -> i32 {
                 lines = 1;
             }
             screen_init((*sl).active, (*c).tty.sx, lines, 0);
+
+            // The formats are not cached: they keep pointers that may be stale.
+            ft = if cmd_find_valid_state(&raw const (*c).prompt_state) {
+                format_create_from_state(null_mut(), c, &raw mut (*c).prompt_state)
+            } else {
+                format_create_defaults(null_mut(), c, null_mut(), null_mut(), null_mut())
+            };
 
             let n = options_get_number_((*s).options, "prompt-cursor-colour");
             (*(*sl).active).default_ccolour = n as i32;
@@ -953,23 +966,24 @@ pub unsafe fn status_prompt_redraw(c: *mut client) -> i32 {
             let (ax, aw) = status_prompt_area(c);
 
             let tmp = utf8_tocstr((*c).prompt_buffer);
-            format_add!((*c).prompt_formats, "prompt-input", "{}", _s(tmp));
-            prompt = format_expand_time((*c).prompt_formats, (*c).prompt_string);
+            format_add!(ft, "prompt-input", "{}", _s(tmp));
+            let prompt = format_expand_time(ft, (*c).prompt_string);
             free_(tmp);
 
             // Set #{message} to the prompt string and expand message-format. format_draw
             // handles fill, alignment, and decorations in one call.
-            format_add!((*c).prompt_formats, "message", "{}", _s(prompt));
+            format_add!(ft, "message", "{}", _s(prompt));
             format_add!(
-                (*c).prompt_formats,
+                ft,
                 "command_prompt",
                 "{}",
                 ((*c).prompt_mode == prompt_mode::PROMPT_COMMAND) as i32
             );
             let msgfmt = options_get_string((*s).options, "message-format");
-            let expanded = format_expand_time((*c).prompt_formats, msgfmt);
+            let expanded = format_expand_time(ft, msgfmt);
+            free_(prompt);
 
-            let mut start = format_width(&cstr_to_str(prompt));
+            let mut start = format_width(&cstr_to_str(expanded));
             if start > aw {
                 start = aw;
             }
@@ -1050,7 +1064,7 @@ pub unsafe fn status_prompt_redraw(c: *mut client) -> i32 {
             );
         }
         // finished:
-        free_(prompt);
+        format_free(ft);
         screen_write_stop(&raw mut ctx);
 
         if grid_compare((*(*sl).active).grid, old_screen.grid) == 0 {

@@ -2443,8 +2443,8 @@ struct client {
     message_timer: event,
 
     prompt_string: *mut u8,
-    prompt_formats: *mut format_tree,
     prompt_buffer: *mut utf8_data,
+    prompt_state: cmd_find_state,
     prompt_last: *mut u8,
     prompt_index: usize,
     prompt_inputcb: prompt_input_cb,
