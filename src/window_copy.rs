@@ -3033,6 +3033,7 @@ pub unsafe fn window_copy_cmd_refresh_from_pane(
         if (*data).viewmode != 0 {
             return window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING;
         }
+        let oy_from_top = screen_hsize((*data).backing).wrapping_sub((*data).oy);
 
         screen_free((*data).backing);
         free_((*data).backing);
@@ -3044,7 +3045,9 @@ pub unsafe fn window_copy_cmd_refresh_from_pane(
             ((*wme).swp != (*wme).wp) as i32,
         );
 
-        if (*data).oy > screen_hsize((*data).backing) {
+        if oy_from_top <= screen_hsize((*data).backing) {
+            (*data).oy = screen_hsize((*data).backing) - oy_from_top;
+        } else {
             (*data).cy = 0;
             (*data).oy = screen_hsize((*data).backing);
         }
