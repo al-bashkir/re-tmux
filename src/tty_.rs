@@ -726,7 +726,9 @@ pub unsafe fn tty_add(tty: *mut tty, buf: *const u8, len: usize) {
         if TTY_LOG_FD != -1 {
             libc::write(TTY_LOG_FD, buf.cast(), len);
         }
-        if (*tty).flags.intersects(tty_flags::TTY_STARTED) {
+        if (*tty).flags.intersects(tty_flags::TTY_STARTED)
+            && event_pending(&raw mut (*tty).event_out, EV_WRITE, null_mut()) == 0
+        {
             event_add(&raw mut (*tty).event_out, null_mut());
         }
     }
@@ -2731,7 +2733,6 @@ pub unsafe fn tty_cell(
 
         // If it is a single character, write with putc to handle ACS.
         if (*gcp).data.size == 1 {
-            tty_attributes(tty, gcp, defaults, palette, hl);
             if (*gcp).data.data[0] < 0x20 || (*gcp).data.data[0] == 0x7f {
                 return;
             }
