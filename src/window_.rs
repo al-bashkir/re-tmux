@@ -1023,7 +1023,8 @@ pub unsafe fn window_pane_create(
         let wp: *mut window_pane = xcalloc_::<window_pane>(1).as_ptr();
         (*wp).window = w;
         (*wp).options = options_create((*w).options);
-        (*wp).flags = window_pane_flags::PANE_STYLECHANGED;
+        (*wp).flags =
+            window_pane_flags::PANE_STYLECHANGED | window_pane_flags::PANE_THEMECHANGED;
 
         (*wp).id = NEXT_WINDOW_PANE_ID.fetch_add(1, atomic::Ordering::Relaxed);
 
@@ -1981,5 +1982,162 @@ pub unsafe fn window_pane_mode(wp: *mut window_pane) -> i32 {
             }
         }
         WINDOW_PANE_NO_MODE
+    }
+}
+
+/// Get the background colour of a pane: from a control client, the style of the pane or a client.
+pub unsafe fn window_pane_get_bg(wp: *mut window_pane) -> i32 {
+    unsafe {
+        let mut c = window_pane_get_bg_control_client(wp);
+        if c == -1 {
+            let mut defaults: grid_cell = zeroed();
+            tty_default_colours(&raw mut defaults, wp);
+            if COLOUR_DEFAULT(defaults.bg) {
+                c = window_get_bg_client(wp);
+            } else {
+                c = defaults.bg;
+            }
+        }
+        c
+    }
+}
+
+/// Get a client with a background for the pane.
+pub unsafe fn window_get_bg_client(wp: *mut window_pane) -> i32 {
+    unsafe {
+        let w = (*wp).window;
+
+        for loop_ in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+            if (*loop_).flags.intersects(CLIENT_UNATTACHEDFLAGS) {
+                continue;
+            }
+            if (*loop_).session.is_null() || !session_has((*loop_).session, w) {
+                continue;
+            }
+            if (*loop_).tty.bg == -1 {
+                continue;
+            }
+            return (*loop_).tty.bg;
+        }
+        -1
+    }
+}
+
+/// If any control mode client exists that has provided a bg color, return it. Otherwise, return -1.
+pub unsafe fn window_pane_get_bg_control_client(wp: *mut window_pane) -> i32 {
+    unsafe {
+        if (*wp).control_bg == -1 {
+            return -1;
+        }
+
+        if tailq_foreach(&raw mut CLIENTS)
+            .any(|c| (*c.as_ptr()).flags.intersects(client_flag::CONTROL))
+        {
+            return (*wp).control_bg;
+        }
+        -1
+    }
+}
+
+/// Get a client with a foreground for the pane. There isn't much to choose between them so just
+/// use the first.
+pub unsafe fn window_pane_get_fg(wp: *mut window_pane) -> i32 {
+    unsafe {
+        let w = (*wp).window;
+
+        for loop_ in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+            if (*loop_).flags.intersects(CLIENT_UNATTACHEDFLAGS) {
+                continue;
+            }
+            if (*loop_).session.is_null() || !session_has((*loop_).session, w) {
+                continue;
+            }
+            if (*loop_).tty.fg == -1 {
+                continue;
+            }
+            return (*loop_).tty.fg;
+        }
+        -1
+    }
+}
+
+/// If any control mode client exists that has provided a fg color, return it. Otherwise, return -1.
+pub unsafe fn window_pane_get_fg_control_client(wp: *mut window_pane) -> i32 {
+    unsafe {
+        if (*wp).control_fg == -1 {
+            return -1;
+        }
+
+        if tailq_foreach(&raw mut CLIENTS)
+            .any(|c| (*c.as_ptr()).flags.intersects(client_flag::CONTROL))
+        {
+            return (*wp).control_fg;
+        }
+        -1
+    }
+}
+
+/// Get the theme of a pane: from its background colour or else from the clients that show it.
+pub unsafe fn window_pane_get_theme(wp: *mut window_pane) -> client_theme {
+    unsafe {
+        if wp.is_null() {
+            return client_theme::THEME_UNKNOWN;
+        }
+        let w = (*wp).window;
+        let mut found_light = false;
+        let mut found_dark = false;
+
+        // Derive theme from pane background color, if it's not the default colour.
+        let theme = colour_totheme(window_pane_get_bg(wp));
+        if theme != client_theme::THEME_UNKNOWN {
+            return theme;
+        }
+
+        // Try to find a client that has a theme.
+        for loop_ in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+            if (*loop_).flags.intersects(CLIENT_UNATTACHEDFLAGS) {
+                continue;
+            }
+            if (*loop_).session.is_null() || !session_has((*loop_).session, w) {
+                continue;
+            }
+            match (*loop_).theme {
+                client_theme::THEME_LIGHT => found_light = true,
+                client_theme::THEME_DARK => found_dark = true,
+                client_theme::THEME_UNKNOWN => (),
+            }
+        }
+
+        if found_dark && !found_light {
+            client_theme::THEME_DARK
+        } else if found_light && !found_dark {
+            client_theme::THEME_LIGHT
+        } else {
+            client_theme::THEME_UNKNOWN
+        }
+    }
+}
+
+/// Tell the pane about a change of theme, if it has asked for them.
+pub unsafe fn window_pane_send_theme_update(wp: *mut window_pane) {
+    unsafe {
+        if !(*wp).flags.intersects(window_pane_flags::PANE_THEMECHANGED) {
+            return;
+        }
+        if !(*(*wp).screen).mode.intersects(mode_flag::MODE_THEME_UPDATES) {
+            return;
+        }
+
+        match window_pane_get_theme(wp) {
+            client_theme::THEME_LIGHT => {
+                input_key_pane(wp, keyc::KEYC_REPORT_LIGHT_THEME as key_code, null_mut());
+            }
+            client_theme::THEME_DARK => {
+                input_key_pane(wp, keyc::KEYC_REPORT_DARK_THEME as key_code, null_mut());
+            }
+            client_theme::THEME_UNKNOWN => (),
+        }
+
+        (*wp).flags &= !window_pane_flags::PANE_THEMECHANGED;
     }
 }

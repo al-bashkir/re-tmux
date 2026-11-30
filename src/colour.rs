@@ -151,6 +151,35 @@ pub fn colour_tostring(c: i32) -> Cow<'static, str> {
     })
 }
 
+/// Convert background colour to theme.
+pub fn colour_totheme(c: i32) -> client_theme {
+    if c == -1 {
+        return client_theme::THEME_UNKNOWN;
+    }
+
+    if c & COLOUR_FLAG_RGB != 0 {
+        let (r, g, b) = colour_split_rgb(c);
+        let brightness = r as u32 + g as u32 + b as u32;
+        return if brightness > 382 {
+            client_theme::THEME_LIGHT
+        } else {
+            client_theme::THEME_DARK
+        };
+    }
+
+    if c & COLOUR_FLAG_256 != 0 {
+        return colour_totheme(colour_256_to_rgb(c));
+    }
+
+    match c {
+        0 | 90 => client_theme::THEME_DARK,
+        7 | 97 => client_theme::THEME_LIGHT,
+        1..=6 => colour_totheme(colour_256_to_rgb(c)),
+        91..=96 => colour_totheme(colour_256_to_rgb(8 + c - 90)),
+        _ => client_theme::THEME_UNKNOWN,
+    }
+}
+
 /// Convert colour from string.
 pub fn colour_fromstring(s: &str) -> i32 {
     if s.chars().next().is_some_and(|c| c == '#') && s.len() == 7 {
@@ -1116,5 +1145,45 @@ pub unsafe fn colour_parse_x11(mut p: *const u8) -> i32 {
             colour_tostring(colour)
         );
         colour
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn totheme_unknown() {
+        assert!(colour_totheme(-1) == client_theme::THEME_UNKNOWN);
+        // 8 is the default colour and 9 the terminal colour: no theme.
+        assert!(colour_totheme(8) == client_theme::THEME_UNKNOWN);
+        assert!(colour_totheme(9) == client_theme::THEME_UNKNOWN);
+        assert!(colour_totheme(98) == client_theme::THEME_UNKNOWN);
+    }
+
+    #[test]
+    fn totheme_basic_colours() {
+        for c in [0, 90, 1, 4] {
+            assert!(colour_totheme(c) == client_theme::THEME_DARK, "{c}");
+        }
+        for c in [7, 97, 93, 96] {
+            assert!(colour_totheme(c) == client_theme::THEME_LIGHT, "{c}");
+        }
+    }
+
+    #[test]
+    fn totheme_rgb_brightness_limit() {
+        // The sum of the components must be more than 382 for light.
+        assert!(colour_totheme(colour_join_rgb(0x7f, 0x7f, 0x80)) == client_theme::THEME_DARK);
+        assert!(colour_totheme(colour_join_rgb(0x7f, 0x80, 0x80)) == client_theme::THEME_LIGHT);
+        assert!(colour_totheme(colour_join_rgb(0, 0, 0)) == client_theme::THEME_DARK);
+        assert!(colour_totheme(colour_join_rgb(255, 255, 255)) == client_theme::THEME_LIGHT);
+    }
+
+    #[test]
+    fn totheme_256_colours() {
+        assert!(colour_totheme(16 | COLOUR_FLAG_256) == client_theme::THEME_DARK);
+        assert!(colour_totheme(231 | COLOUR_FLAG_256) == client_theme::THEME_LIGHT);
+        assert!(colour_totheme(255 | COLOUR_FLAG_256) == client_theme::THEME_LIGHT);
     }
 }
