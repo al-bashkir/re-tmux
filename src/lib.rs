@@ -2351,6 +2351,9 @@ const CLIENT_NOSIZEFLAGS: client_flag = client_flag::DEAD
     .union(client_flag::SUSPENDED)
     .union(client_flag::EXIT);
 
+/// Maximum time to be pasting.
+const CLIENT_PASTE_TIME_LIMIT: time_t = 5;
+
 bitflags::bitflags! {
     #[repr(transparent)]
     #[derive(Copy, Clone, Default, Eq, PartialEq)]
@@ -2433,6 +2436,7 @@ struct client {
 
     keytable: *mut key_table,
     last_key: key_code,
+    paste_time: time_t,
 
     redraw_panes: u64,
     redraw_scrollbars: u64,
