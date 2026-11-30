@@ -427,6 +427,10 @@ pub unsafe fn file_read(
                     }
                     loop {
                         size = fread(buffer.as_mut_ptr().cast(), 1, BUFSIZ as usize, f);
+                        if ferror(f) != 0 {
+                            (*cf).error = errno!();
+                            break 'done;
+                        }
                         if evbuffer_add((*cf).buffer, buffer.as_ptr().cast(), size) != 0 {
                             (*cf).error = ENOMEM;
                             break 'done;
@@ -434,10 +438,6 @@ pub unsafe fn file_read(
                         if size != BUFSIZ as usize {
                             break;
                         }
-                    }
-                    if ferror(f) != 0 {
-                        (*cf).error = EIO;
-                        break 'done;
                     }
                     break 'done;
                 }
@@ -770,7 +770,7 @@ pub unsafe fn file_write_close(files: *mut client_files, imsg: *mut imsg) {
 
 pub unsafe extern "C-unwind" fn file_read_error_callback(
     _bev: *mut bufferevent,
-    _what: i16,
+    what: i16,
     arg: *mut c_void,
 ) {
     unsafe {
@@ -780,7 +780,7 @@ pub unsafe extern "C-unwind" fn file_read_error_callback(
 
         let msg: msg_read_done = msg_read_done {
             stream: (*cf).stream,
-            error: 0,
+            error: if what & EVBUFFER_ERROR != 0 { EIO } else { 0 },
         };
         proc_send(
             (*cf).peer,
