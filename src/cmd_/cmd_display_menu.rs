@@ -38,8 +38,8 @@ pub static CMD_DISPLAY_POPUP_ENTRY: cmd_entry = cmd_entry {
     name: "display-popup",
     alias: Some("popup"),
 
-    args: args_parse::new("Bb:Cc:d:e:Eh:ks:S:t:T:w:x:y:", 0, -1, None),
-    usage: "[-BCEk] [-b border-lines] [-c target-client] [-d start-directory] [-e environment] [-h height] [-s style] [-S border-style] [-t target-pane] [-T title] [-w width] [-x position] [-y position] [shell-command [argument ...]]",
+    args: args_parse::new("Bb:Cc:d:e:Eh:kNs:S:t:T:w:x:y:", 0, -1, None),
+    usage: "[-BCEkN] [-b border-lines] [-c target-client] [-d start-directory] [-e environment] [-h height] [-s style] [-S border-style] [-t target-pane] [-T title] [-w width] [-x position] [-y position] [shell-command [argument ...]]",
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
 
     flags: cmd_flag::CMD_AFTERHOOK.union(cmd_flag::CMD_CLIENT_CFLAG),
@@ -467,60 +467,100 @@ unsafe fn cmd_display_popup_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
         let count = args_count(args);
         let mut env = null_mut();
         let o = (*(*(*s).curw).window).options;
+        let modify = popup_present(tc);
+        let mut cwd = null_mut();
+        let mut argv = null_mut();
+        let mut shellcmd = null();
+        let mut h: u32 = 0;
+        let mut w: u32 = 0;
 
         if args_has(args, 'C') {
             server_client_clear_overlay(tc);
             return cmd_retval::CMD_RETURN_NORMAL;
         }
-        if (*tc).overlay_draw.is_some() {
+        if !modify && (*tc).overlay_draw.is_some() {
             return cmd_retval::CMD_RETURN_NORMAL;
         }
 
-        let mut h: u32 = (*tty).sy / 2;
-        if args_has(args, 'h') {
-            h = args_percentage(
-                args,
-                b'h',
-                1,
-                (*tty).sy as i64,
-                (*tty).sy as i64,
-                &raw mut cause,
-            ) as u32;
-            if !cause.is_null() {
-                cmdq_error!(item, "height {}", _s(cause));
-                free_(cause);
-                return cmd_retval::CMD_RETURN_ERROR;
+        if !modify {
+            h = (*tty).sy / 2;
+            if args_has(args, 'h') {
+                h = args_percentage(
+                    args,
+                    b'h',
+                    1,
+                    (*tty).sy as i64,
+                    (*tty).sy as i64,
+                    &raw mut cause,
+                ) as u32;
+                if !cause.is_null() {
+                    cmdq_error!(item, "height {}", _s(cause));
+                    free_(cause);
+                    return cmd_retval::CMD_RETURN_ERROR;
+                }
+            }
+
+            w = (*tty).sx / 2;
+            if args_has(args, 'w') {
+                w = args_percentage(
+                    args,
+                    b'w',
+                    1,
+                    (*tty).sx as i64,
+                    (*tty).sx as i64,
+                    &raw mut cause,
+                ) as u32;
+                if !cause.is_null() {
+                    cmdq_error!(item, "width {}", _s(cause));
+                    free_(cause);
+                    return cmd_retval::CMD_RETURN_ERROR;
+                }
+            }
+
+            if w > (*tty).sx {
+                w = (*tty).sx;
+            }
+            if h > (*tty).sy {
+                h = (*tty).sy;
+            }
+            if cmd_display_menu_get_position(tc, item, args, &raw mut px, &raw mut py, w, h) == 0 {
+                return cmd_retval::CMD_RETURN_NORMAL;
+            }
+
+            let value = args_get(args, b'd');
+            cwd = if !value.is_null() {
+                format_single_from_target(item, value)
+            } else {
+                xstrdup(server_client_get_cwd(tc, s)).as_ptr()
+            };
+            if count == 0 {
+                shellcmd = options_get_string_((*s).options, "default-command");
+            } else if count == 1 {
+                shellcmd = args_string(args, 0);
+            }
+
+            if count <= 1 && (shellcmd.is_null() || *shellcmd == b'\0') {
+                shellcmd = null_mut();
+                let mut shell = options_get_string_((*s).options, "default-shell");
+                if !checkshell_(shell) {
+                    shell = _PATH_BSHELL;
+                }
+                cmd_append_argv(&raw mut argc, &raw mut argv, shell);
+            } else {
+                args_to_vector(args, &raw mut argc, &raw mut argv);
+            }
+
+            if args_has(args, 'e') {
+                env = environ_create().as_ptr();
+                let mut av = args_first_value(args, b'e');
+                while !av.is_null() {
+                    environ_put(env, (*av).union_.string, environ_flags::empty());
+                    av = args_next_value(av);
+                }
             }
         }
 
-        let mut w = (*tty).sx / 2;
-        if args_has(args, 'w') {
-            w = args_percentage(
-                args,
-                b'w',
-                1,
-                (*tty).sx as i64,
-                (*tty).sx as i64,
-                &raw mut cause,
-            ) as u32;
-            if !cause.is_null() {
-                cmdq_error!(item, "width {}", _s(cause));
-                free_(cause);
-                return cmd_retval::CMD_RETURN_ERROR;
-            }
-        }
-
-        if w > (*tty).sx {
-            w = (*tty).sx;
-        }
-        if h > (*tty).sy {
-            h = (*tty).sy;
-        }
-        if cmd_display_menu_get_position(tc, item, args, &raw mut px, &raw mut py, w, h) == 0 {
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-
-        let mut value = args_get(args, b'b');
+        let value = args_get(args, b'b');
         if args_has(args, 'B') {
             lines = box_lines::BOX_LINES_NONE as i32;
         } else if !value.is_null() {
@@ -534,57 +574,40 @@ unsafe fn cmd_display_popup_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
             };
         }
 
-        value = args_get(args, b'd');
-        let cwd = if !value.is_null() {
-            format_single_from_target(item, value)
-        } else {
-            xstrdup(server_client_get_cwd(tc, s)).as_ptr()
-        };
-        let mut shellcmd = null();
-        if count == 0 {
-            shellcmd = options_get_string_((*s).options, "default-command");
-        } else if count == 1 {
-            shellcmd = args_string(args, 0);
-        }
-
-        let mut argv = null_mut();
-
-        if count <= 1 && (shellcmd.is_null() || *shellcmd == b'\0') {
-            shellcmd = null_mut();
-            let mut shell = options_get_string_((*s).options, "default-shell");
-            if !checkshell_(shell) {
-                shell = _PATH_BSHELL;
-            }
-            cmd_append_argv(&raw mut argc, &raw mut argv, shell);
-        } else {
-            args_to_vector(args, &raw mut argc, &raw mut argv);
-        }
-
-        if args_has(args, 'e') {
-            env = environ_create().as_ptr();
-            let mut av = args_first_value(args, b'e');
-            while !av.is_null() {
-                environ_put(env, (*av).union_.string, environ_flags::empty());
-                av = args_next_value(av);
-            }
-        }
-
         let title = if args_has(args, 'T') {
             format_single_from_target(item, args_get(args, b'T'))
         } else {
             xstrdup_(c"").as_ptr()
         };
-        let mut flags = popup_flag::empty();
+
+        // None leaves the flags of the popup as they are, when it is modified.
+        let mut flags = None;
+        if args_has(args, 'N') || !modify {
+            flags = Some(popup_flag::empty());
+        }
         if args_has_count(args, b'E') > 1 {
-            flags |= popup_flag::POPUP_CLOSEEXITZERO;
+            *flags.get_or_insert(popup_flag::empty()) |= popup_flag::POPUP_CLOSEEXITZERO;
         } else if args_has(args, 'E') {
-            flags |= popup_flag::POPUP_CLOSEEXIT;
+            *flags.get_or_insert(popup_flag::empty()) |= popup_flag::POPUP_CLOSEEXIT;
         }
         if args_has(args, 'k') {
-            flags |= popup_flag::POPUP_CLOSEANYKEY;
+            *flags.get_or_insert(popup_flag::empty()) |= popup_flag::POPUP_CLOSEANYKEY;
+        }
+
+        if modify {
+            popup_modify(
+                tc,
+                title,
+                style,
+                border_style,
+                box_lines::try_from(lines).unwrap(),
+                flags,
+            );
+            free_(title);
+            return cmd_retval::CMD_RETURN_NORMAL;
         }
         if popup_display(
-            flags,
+            flags.unwrap_or_else(popup_flag::empty),
             box_lines::try_from(lines).unwrap(),
             item,
             px,

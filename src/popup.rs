@@ -780,6 +780,70 @@ pub unsafe fn popup_job_complete_cb(job: *mut job) {
     }
 }
 
+/// Does the client have a popup?
+pub unsafe fn popup_present(c: *mut client) -> bool {
+    unsafe { (*c).overlay_draw.map(|f| f as *const ()) == Some(popup_draw_cb as *const ()) }
+}
+
+/// Change the popup of the client. A NULL title or style is not changed, nor is a
+/// default line type or `None` flags.
+pub unsafe fn popup_modify(
+    c: *mut client,
+    title: *const u8,
+    style: *const u8,
+    border_style: *const u8,
+    lines: box_lines,
+    flags: Option<popup_flag>,
+) {
+    unsafe {
+        let pd: *mut popup_data = (*c).overlay_data.cast();
+        let mut sytmp = MaybeUninit::<style>::uninit();
+
+        if !title.is_null() {
+            free_((*pd).title);
+            (*pd).title = xstrdup(title).as_ptr();
+        }
+        if !border_style.is_null() {
+            style_set(sytmp.as_mut_ptr(), &raw const (*pd).border_cell);
+            if style_parse(sytmp.as_mut_ptr(), &raw const (*pd).border_cell, border_style) == 0 {
+                (*pd).border_cell.fg = (*sytmp.as_ptr()).gc.fg;
+                (*pd).border_cell.bg = (*sytmp.as_ptr()).gc.bg;
+            }
+        }
+        if !style.is_null() {
+            style_set(sytmp.as_mut_ptr(), &raw const (*pd).defaults);
+            if style_parse(sytmp.as_mut_ptr(), &raw const (*pd).defaults, style) == 0 {
+                (*pd).defaults.fg = (*sytmp.as_ptr()).gc.fg;
+                (*pd).defaults.bg = (*sytmp.as_ptr()).gc.bg;
+            }
+        }
+        if lines != box_lines::BOX_LINES_DEFAULT {
+            if lines == box_lines::BOX_LINES_NONE && (*pd).border_lines != lines {
+                screen_resize(&raw mut (*pd).s, (*pd).sx, (*pd).sy, 1);
+                if !(*pd).job.is_null() {
+                    job_resize((*pd).job, (*pd).sx, (*pd).sy);
+                }
+            } else if (*pd).border_lines == box_lines::BOX_LINES_NONE && (*pd).border_lines != lines
+            {
+                // A popup with no border can be 1 cell wide: keep the screen at 1 cell.
+                let sx = (*pd).sx.saturating_sub(2).max(1);
+                let sy = (*pd).sy.saturating_sub(2).max(1);
+                screen_resize(&raw mut (*pd).s, sx, sy, 1);
+                if !(*pd).job.is_null() {
+                    job_resize((*pd).job, sx, sy);
+                }
+            }
+            (*pd).border_lines = lines;
+            tty_resize(&raw mut (*c).tty);
+        }
+        if let Some(flags) = flags {
+            (*pd).flags = flags;
+        }
+
+        server_redraw_client(c);
+    }
+}
+
 pub unsafe fn popup_display(
     flags: popup_flag,
     mut lines: box_lines,
