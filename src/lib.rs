@@ -584,6 +584,7 @@ enum tty_code_code {
     TTYC_SMUL,
     TTYC_SMULX,
     TTYC_SMXX,
+    TTYC_SPB,
     TTYC_SXL,
     TTYC_SS,
     TTYC_SWD,
@@ -2394,6 +2395,7 @@ struct client {
     title: *mut u8,
     path: *mut u8,
     cwd: *const u8,
+    progress_bar: progress_bar,
 
     term_name: *mut u8,
     term_features: c_int,

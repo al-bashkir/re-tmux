@@ -848,6 +848,14 @@ pub unsafe fn tty_set_title(tty: *mut tty, title: *const u8) {
     }
 }
 
+pub unsafe fn tty_set_progress_bar(tty: *mut tty, pb: *const progress_bar) {
+    unsafe {
+        if tty_term_has((*tty).term, tty_code_code::TTYC_SPB) {
+            tty_putcode_ii(tty, tty_code_code::TTYC_SPB, (*pb).state as i32, (*pb).progress);
+        }
+    }
+}
+
 pub unsafe fn tty_set_path(tty: *mut tty, title: *const u8) {
     unsafe {
         if !tty_term_has((*tty).term, tty_code_code::TTYC_SWD)

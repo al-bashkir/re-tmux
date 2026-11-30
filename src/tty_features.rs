@@ -214,8 +214,16 @@ static TTY_FEATURE_SIXEL: tty_feature = tty_feature::new(
     term_flags::TERM_SIXEL,
 );
 
+/// Terminal supports the OSC 9;4 progress bar.
+static TTY_FEATURE_PROGRESSBAR_CAPABILITIES: &[&str] = &["Spb=\\E]9;4;%p1%d;%p2%d\\E\\\\"];
+static TTY_FEATURE_PROGRESSBAR: tty_feature = tty_feature::new(
+    "progressbar",
+    TTY_FEATURE_PROGRESSBAR_CAPABILITIES,
+    term_flags::empty(),
+);
+
 /// Available terminal features.
-static TTY_FEATURES: [&tty_feature; 20] = [
+static TTY_FEATURES: [&tty_feature; 21] = [
     &TTY_FEATURE_256,
     &TTY_FEATURE_BPASTE,
     &TTY_FEATURE_CCOLOUR,
@@ -229,6 +237,7 @@ static TTY_FEATURES: [&tty_feature; 20] = [
     &TTY_FEATURE_MOUSE,
     &TTY_FEATURE_OSC7,
     &TTY_FEATURE_OVERLINE,
+    &TTY_FEATURE_PROGRESSBAR,
     &TTY_FEATURE_RECTFILL,
     &TTY_FEATURE_RGB,
     &TTY_FEATURE_SIXEL,
@@ -336,9 +345,9 @@ pub unsafe fn tty_default_features(feat: *mut i32, name: *const u8, version: u32
     #[rustfmt::skip]
     static TABLE: &[entry] = &[
         entry { name: c"mintty", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,margins,overline,usstyle"), version: 0, },
-        entry { name: c"tmux", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,focus,overline,usstyle,hyperlinks"), version: 0, },
+        entry { name: c"tmux", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,focus,overline,usstyle,hyperlinks,progressbar"), version: 0, },
         entry { name: c"rxvt-unicode", features: "256,bpaste,ccolour,cstyle,mouse,title,ignorefkeys", version: 0, },
-        entry { name: c"iTerm2", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",cstyle,extkeys,margins,usstyle,sync,osc7,hyperlinks"), version: 0, },
+        entry { name: c"iTerm2", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",cstyle,extkeys,margins,usstyle,sync,osc7,hyperlinks,progressbar"), version: 0, },
         entry { name: c"foot", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",cstyle,extkeys"), version: 0, },
         entry { name: c"WezTerm", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,focus,usstyle"), version: 0, },
         // xterm also supports DECSLRM and DECFRA, but they can be

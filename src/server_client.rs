@@ -2268,6 +2268,7 @@ pub unsafe fn server_client_check_redraw(c: *mut client) {
                 server_client_set_title(c);
                 server_client_set_path(c);
             }
+            server_client_set_progress_bar(c);
             screen_redraw_screen(c);
         }
 
@@ -2330,6 +2331,24 @@ pub unsafe fn server_client_set_path(c: *mut client) {
             (*c).path = xstrdup(path).as_ptr();
             tty_set_path(&raw mut (*c).tty, (*c).path);
         }
+    }
+}
+
+/// Set client progress bar.
+unsafe fn server_client_set_progress_bar(c: *mut client) {
+    unsafe {
+        let s = (*c).session;
+
+        if (*s).curw.is_null() {
+            return;
+        }
+        let pane_pb = (*(*(*(*s).curw).window).active).base.progress_bar;
+        if pane_pb.state == (*c).progress_bar.state && pane_pb.progress == (*c).progress_bar.progress
+        {
+            return;
+        }
+        (*c).progress_bar = pane_pb;
+        tty_set_progress_bar(&raw mut (*c).tty, &raw const (*c).progress_bar);
     }
 }
 
