@@ -455,50 +455,136 @@ pub unsafe fn sixel_scale(
     }
 }
 
-#[inline]
-#[track_caller]
-pub(crate) unsafe fn sixel_print_add(
-    buf: *mut *mut u8,
-    len: *mut usize,
-    used: *mut usize,
-    s: *const u8,
-    slen: usize,
-) {
-    log_debug!("sixel_print_add begin");
-    unsafe {
-        if *used + slen >= *len + 1 {
-            *len *= 2;
-            *buf = xrealloc_(*buf, *len).as_ptr();
+/// Append `ch` repeated `count` times, using the `!` repeat introducer for more than three.
+fn sixel_print_repeat(out: &mut Vec<u8>, count: u32, ch: u8) {
+    match count {
+        0 => {}
+        1..=3 => out.extend(std::iter::repeat_n(ch, count as usize)),
+        _ => {
+            out.extend_from_slice(format!("!{count}").as_bytes());
+            out.push(ch);
         }
-        libc::memcpy((*buf).add(*used).cast(), s.cast(), slen);
-        *used += slen;
     }
-    log_debug!("sixel_print_add end");
 }
 
-unsafe fn sixel_print_repeat(
-    buf: *mut *mut u8,
-    len: *mut usize,
-    used: *mut usize,
+/// The compressed sixel pattern of one colour for the band being printed.
+#[derive(Default)]
+struct sixel_chunk {
+    next_x: u32,
+    next_y: u32,
+
     count: u32,
-    ch: u8,
+    pattern: u8,
+    next_pattern: u8,
+
+    data: Vec<u8>,
+}
+
+/// First pass over a band of six lines: build the compressed pattern of each
+/// colour and note which colours (in order of first use) are active.
+fn sixel_print_compress_colors(
+    chunks: &mut [sixel_chunk],
+    width: u32,
+    height: u32,
+    pixel: &impl Fn(u32, u32) -> u32,
+    y: u32,
+    active: &mut Vec<usize>,
 ) {
-    log_debug!("sixel_print_repeat");
-    unsafe {
-        if count == 1 {
-            sixel_print_add(buf, len, used, &raw const ch, 1);
-        } else if count == 2 {
-            sixel_print_add(buf, len, used, &raw const ch, 1);
-            sixel_print_add(buf, len, used, &raw const ch, 1);
-        } else if count == 3 {
-            sixel_print_add(buf, len, used, &raw const ch, 1);
-            sixel_print_add(buf, len, used, &raw const ch, 1);
-            sixel_print_add(buf, len, used, &raw const ch, 1);
-        } else if count != 0 {
-            let tmp = CString::new(format!("!{count}{}", ch as char)).unwrap();
-            sixel_print_add(buf, len, used, tmp.as_ptr().cast(), tmp.to_bytes().len());
+    for x in 0..width {
+        let mut colours = [0usize; 6];
+        for (i, colour) in colours.iter_mut().enumerate() {
+            let i = i as u32;
+            if y + i < height {
+                // A colour without a register is not drawn.
+                let c = pixel(x, y + i) as usize;
+                if (1..=chunks.len()).contains(&c) {
+                    *colour = c;
+                    chunks[c - 1].next_pattern |= 1 << i;
+                }
+            }
+        }
+
+        for c in colours.into_iter().filter(|&c| c != 0).map(|c| c - 1) {
+            let chunk = &mut chunks[c];
+            if chunk.next_x == x + 1 {
+                continue;
+            }
+
+            if chunk.next_y < y + 1 {
+                chunk.next_y = y + 1;
+                active.push(c);
+            }
+
+            let dx = x - chunk.next_x;
+            if chunk.pattern != chunk.next_pattern || dx != 0 {
+                sixel_print_repeat(&mut chunk.data, chunk.count, chunk.pattern + 0x3f);
+                sixel_print_repeat(&mut chunk.data, dx, b'?');
+                chunk.pattern = chunk.next_pattern;
+                chunk.count = 0;
+            }
+            chunk.count += 1;
+            chunk.next_pattern = 0;
+            chunk.next_x = x + 1;
         }
     }
+}
+
+/// Encode a `width` x `height` image as a sixel DCS string. `pixel` gives the
+/// colour register plus one at each position (0 for no colour) and `colours`
+/// the register definitions.
+fn sixel_print_data(
+    width: u32,
+    height: u32,
+    colours: &[u32],
+    pixel: impl Fn(u32, u32) -> u32,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8192);
+    out.extend_from_slice(b"\x1bPq");
+    out.extend_from_slice(format!("\"1;1;{width};{height}").as_bytes());
+
+    for (i, c) in colours.iter().enumerate() {
+        out.extend_from_slice(
+            format!(
+                "#{};{};{};{};{}",
+                i,
+                c >> 24,
+                (c >> 16) & 0xff,
+                (c >> 8) & 0xff,
+                c & 0xff
+            )
+            .as_bytes(),
+        );
+    }
+
+    let mut chunks: Vec<sixel_chunk> = std::iter::repeat_with(Default::default)
+        .take(colours.len())
+        .collect();
+    let mut active = Vec::new();
+    for y in (0..height).step_by(6) {
+        active.clear();
+        sixel_print_compress_colors(&mut chunks, width, height, &pixel, y, &mut active);
+
+        for &c in &active {
+            let chunk = &mut chunks[c];
+            out.extend_from_slice(format!("#{c}").as_bytes());
+            out.append(&mut chunk.data);
+            sixel_print_repeat(&mut out, chunk.count, chunk.pattern + 0x3f);
+            out.push(b'$');
+            chunk.next_x = 0;
+            chunk.count = 0;
+        }
+
+        if out.last() == Some(&b'$') {
+            out.pop();
+        }
+        out.push(b'-');
+    }
+    if out.last() == Some(&b'-') {
+        out.pop();
+    }
+
+    out.extend_from_slice(b"\x1b\\");
+    out
 }
 
 pub(crate) unsafe fn sixel_print(
@@ -506,15 +592,7 @@ pub(crate) unsafe fn sixel_print(
     map: *mut sixel_image,
     size: *mut usize,
 ) -> *mut u8 {
-    log_debug!("sixel_print");
     unsafe {
-        let mut buf: *mut u8;
-        let mut data: u8 = b'\0';
-        let mut last = 0;
-
-        let mut len: usize;
-        let mut used: usize = 0;
-
         let colours = if !map.is_null() {
             &(*map).colours
         } else {
@@ -525,116 +603,15 @@ pub(crate) unsafe fn sixel_print(
             return null_mut();
         }
 
-        len = 8192;
-        buf = xmalloc(len).as_ptr().cast();
+        // SAFETY: pixel only reads inside the image, sixel_get_pixel checks the bounds.
+        let out = sixel_print_data((*si).x, (*si).y, colours, |x, y| sixel_get_pixel(si, x, y));
 
-        sixel_print_add(&raw mut buf, &raw mut len, &raw mut used, c!("\x1bPq"), 3);
-
-        let tmp = CString::new(format!("\"1;1;{};{}", (*si).x, (*si).y)).unwrap();
-        sixel_print_add(
-            &raw mut buf,
-            &raw mut len,
-            &raw mut used,
-            tmp.as_ptr().cast(),
-            tmp.as_bytes().len(),
-        );
-
-        log_debug!("sixel_print before colours");
-        for (i, c) in colours.iter().copied().enumerate() {
-            let tmp = CString::new(format!(
-                "#{};{};{};{};{}",
-                i,
-                c >> 24,
-                (c >> 16) & 0xff,
-                (c >> 8) & 0xff,
-                c & 0xff,
-            ))
-            .unwrap();
-            sixel_print_add(
-                &raw mut buf,
-                &raw mut len,
-                &raw mut used,
-                tmp.as_ptr().cast(),
-                tmp.as_bytes().len(),
-            );
-        }
-
-        let mut contains: Vec<bool> = vec![false; colours.len()];
-        let mut y = 0;
-        while y < (*si).y {
-            contains.fill(false);
-            for x in 0..(*si).x {
-                for i in 0..6 {
-                    if y + i >= (*si).y {
-                        break;
-                    }
-                    let sl = (*si).lines.add((y + i) as usize);
-                    if x < (*sl).x && *(*sl).data.add(x as usize) != 0 {
-                        contains[*(*sl).data.add(x as usize) as usize - 1] = true;
-                    }
-                }
-            }
-
-            log_debug!("sixel_print mid {y}");
-            for (c, contains_c) in contains.iter().copied().enumerate() {
-                if !contains_c {
-                    continue;
-                }
-                let tmp = CString::new(format!("#{c}")).unwrap();
-                sixel_print_add(
-                    &raw mut buf,
-                    &raw mut len,
-                    &raw mut used,
-                    tmp.as_ptr().cast(),
-                    tmp.as_bytes().len(),
-                );
-
-                let mut count = 0;
-                for x in 0..(*si).x {
-                    data = 0;
-                    for i in 0..6 {
-                        if y + i >= (*si).y {
-                            break;
-                        }
-                        let sl = (*si).lines.add((y + i) as usize);
-                        if x < (*sl).x && *(*sl).data.add(x as usize) as u32 == c as u32 + 1 {
-                            data |= 1 << i;
-                        }
-                    }
-                    data += 0x3f;
-                    if data != last {
-                        sixel_print_repeat(&raw mut buf, &raw mut len, &raw mut used, count, last);
-                        last = data;
-                        count = 1;
-                    } else {
-                        count += 1;
-                    }
-                }
-                sixel_print_repeat(&raw mut buf, &raw mut len, &raw mut used, count, data);
-                sixel_print_add(&raw mut buf, &raw mut len, &raw mut used, c!("$"), 1);
-            }
-
-            if *buf.add(used - 1) == b'$' {
-                used -= 1;
-            }
-            if *buf.add(used - 1) != b'-' {
-                sixel_print_add(&raw mut buf, &raw mut len, &raw mut used, c!("-"), 1);
-            }
-
-            y += 6;
-        }
-        if *buf.add(used - 1) == b'$' || *buf.add(used - 1) == b'-' {
-            used -= 1;
-        }
-
-        log_debug!("sixel_print near end");
-        sixel_print_add(&raw mut buf, &raw mut len, &raw mut used, c!("\x1b\\"), 2);
-
-        *buf.add(used) = b'\0';
+        let buf: *mut u8 = xmalloc(out.len() + 1).as_ptr().cast();
+        std::ptr::copy_nonoverlapping(out.as_ptr(), buf, out.len());
+        *buf.add(out.len()) = b'\0';
         if !size.is_null() {
-            *size = used;
+            *size = out.len();
         }
-
         buf
     }
 }
@@ -678,5 +655,109 @@ unsafe fn sixel_to_screen(si: *mut sixel_image) -> *mut screen {
         }
         screen_write_stop(&raw mut ctx);
         s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Print a grid of colour registers plus one (0 for none) with `n` registers.
+    fn print_grid(grid: &[&[u32]], n: usize, height: u32) -> Vec<u8> {
+        let width = grid.first().map_or(0, |row| row.len()) as u32;
+        let colours = vec![0x0100_0000; n];
+        sixel_print_data(width, height, &colours, |x, y| {
+            grid.get(y as usize)
+                .and_then(|row| row.get(x as usize))
+                .copied()
+                .unwrap_or(0)
+        })
+    }
+
+    fn repeat(count: u32, ch: u8) -> Vec<u8> {
+        let mut out = Vec::new();
+        sixel_print_repeat(&mut out, count, ch);
+        out
+    }
+
+    #[test]
+    fn repeat_uses_introducer_above_three() {
+        assert_eq!(repeat(0, b'~'), b"");
+        assert_eq!(repeat(3, b'~'), b"~~~");
+        assert_eq!(repeat(4, b'~'), b"!4~");
+        assert_eq!(repeat(120, b'?'), b"!120?");
+    }
+
+    #[test]
+    fn one_colour_row() {
+        let out = print_grid(&[&[1, 1, 1], &[1, 1, 1], &[1, 1, 1]], 1, 3);
+        assert!(out.starts_with(b"\x1bPq\"1;1;3;3#0;1;0;0;0"));
+        // Three rows set bits 0-2, so each column is 7 + 0x3f = 'F'.
+        assert!(
+            out.ends_with(b"#0FFF\x1b\\"),
+            "{:?}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+
+    #[test]
+    fn gaps_and_second_colour() {
+        // Row 0 has colour 1 at x 0, 3, 4 and row 1 has colour 2 at x 1, 2: the
+        // empty columns inside a row are '?', those after the last pixel are dropped.
+        let out = print_grid(&[&[1, 0, 0, 1, 1], &[0, 2, 2, 0, 0]], 2, 6);
+        assert!(
+            out.ends_with(b"#0@??@@$#1?AA\x1b\\"),
+            "{:?}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+
+    #[test]
+    fn bands_are_separated_and_reset() {
+        let row: &[u32] = &[1, 1, 1];
+        let grid = vec![row; 12];
+        let out = print_grid(&grid, 1, 12);
+        assert!(
+            out.ends_with(b"#0~~~-#0~~~\x1b\\"),
+            "{:?}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+
+    #[test]
+    fn colour_without_register_is_ignored() {
+        let out = print_grid(&[&[5, 5], &[0, 1]], 1, 6);
+        assert!(
+            out.ends_with(b"#0?A\x1b\\"),
+            "{:?}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+
+    #[test]
+    fn print_then_parse_round_trips() {
+        let src = b"q\"1;1;5;12#0;2;100;0;0#1;2;0;100;0#0@??@@$#1?AA-#1~~~~~";
+        // SAFETY: src and the printed buffer are valid for the lengths passed, and
+        // each image and buffer is freed once.
+        unsafe {
+            let si = sixel_parse(src.as_ptr(), src.len(), 1, 1);
+            assert!(!si.is_null());
+            let mut size = 0;
+            let buf = sixel_print(si, null_mut(), &raw mut size);
+            let printed = std::slice::from_raw_parts(buf, size);
+            assert!(printed.starts_with(b"\x1bP") && printed.ends_with(b"\x1b\\"));
+            let body = &printed[2..printed.len() - 2];
+            let si2 = sixel_parse(body.as_ptr(), body.len(), 1, 1);
+            assert!(!si2.is_null());
+            assert_eq!(((*si).x, (*si).y), ((*si2).x, (*si2).y));
+            for y in 0..(*si).y {
+                for x in 0..(*si).x {
+                    assert_eq!(sixel_get_pixel(si, x, y), sixel_get_pixel(si2, x, y));
+                }
+            }
+            free_(buf);
+            sixel_free(si);
+            sixel_free(si2);
+        }
     }
 }
