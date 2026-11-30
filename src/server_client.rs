@@ -974,8 +974,6 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                     (*m).wp = (*wp).id as i32;
                     (*m).w = (*(*wp).window).id as i32;
                 }
-            } else {
-                (*m).wp = -1;
             }
 
             // Stop dragging if needed.
