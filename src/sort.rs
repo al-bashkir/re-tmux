@@ -393,6 +393,10 @@ pub unsafe fn sort_get_clients(sort_crit: &sort_criteria) -> Vec<*mut client> {
     let l = unsafe {
         tailq_foreach(&raw mut CLIENTS)
             .map(NonNull::as_ptr)
+            .filter(|&c| {
+                !(*c).flags.intersects(CLIENT_UNATTACHEDFLAGS)
+                    && (*c).flags.intersects(client_flag::ATTACHED)
+            })
             .map(|c| {
                 let key = client_key {
                     name: cstr_bytes((*c).name),
