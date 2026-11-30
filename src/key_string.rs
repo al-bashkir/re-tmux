@@ -44,7 +44,7 @@ impl key_string_table_entry {
 // 	{ #s "Border", KEYC_ ## name ## _BORDER }
 macro_rules! KEYC_MOUSE_STRING {
     ($name:ident, $s:literal) => {
-        ::paste::paste! {
+        ::pastey::paste! {
             [
                 key_string_table_entry{string: concat!($s, "Pane"), key: keyc::[<KEYC_ $name _PANE>] as u64},
                 key_string_table_entry{string: concat!($s, "Status"), key: keyc::[<KEYC_ $name _STATUS>] as u64 },
@@ -78,7 +78,7 @@ macro_rules! concat_array {
 // KEYC_MOUSEDOWN1_BORDER,
 macro_rules! KEYC_MOUSE_STRING_I {
     ($name:ident, $s:literal, $i:literal) => {
-        ::paste::paste! {
+        ::pastey::paste! {
             [
                 key_string_table_entry{string: concat!($s, $i, "Pane"), key: keyc::[<KEYC_ $name $i _PANE>] as u64},
                 key_string_table_entry{string: concat!($s, $i, "Status"), key: keyc::[<KEYC_ $name $i _STATUS>] as u64 },
