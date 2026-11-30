@@ -78,8 +78,9 @@ unsafe fn tty_draw_line_clear(
 }
 
 /// Is this cell empty? Return the number of cells of the line it covers: 0 if the cell is not
-/// empty.
-unsafe fn tty_draw_line_get_empty(gc: *const grid_cell, nx: u32) -> u32 {
+/// empty. A cell is not empty unless the background colour stays the same as that of the cell
+/// before it (`last_bg`).
+unsafe fn tty_draw_line_get_empty(gc: *const grid_cell, last_bg: i32, nx: u32) -> u32 {
     unsafe {
         let width = (*gc).data.width as u32;
 
@@ -89,7 +90,7 @@ unsafe fn tty_draw_line_get_empty(gc: *const grid_cell, nx: u32) -> u32 {
             // Padding or a cell with no width cannot be drawn so it must not stop the line from
             // advancing.
             1
-        } else if (*gc).attr.is_empty() && (*gc).link == 0 {
+        } else if (*gc).bg == last_bg && (*gc).attr.is_empty() && (*gc).link == 0 {
             if (*gc).flags.intersects(grid_flag::CLEARED) {
                 1
             } else if (*gc).flags.intersects(grid_flag::TAB) {
@@ -287,7 +288,7 @@ pub unsafe fn tty_draw_line(
                     empty = if i >= ex {
                         1
                     } else {
-                        tty_draw_line_get_empty(gcp, nx - i)
+                        tty_draw_line_get_empty(gcp, last.bg, nx - i)
                     };
 
                     // Work out the next state.
@@ -388,9 +389,27 @@ mod tests {
         }
     }
 
+    /// The empty width of `gc` after a cell with the same background.
     fn empty(gc: &grid_cell, nx: u32) -> u32 {
         // SAFETY: gc is a valid cell.
-        unsafe { tty_draw_line_get_empty(gc, nx) }
+        unsafe { tty_draw_line_get_empty(gc, gc.bg, nx) }
+    }
+
+    #[test]
+    fn space_is_not_empty_when_the_background_changes() {
+        let gc = cell(b" ", 1);
+        // SAFETY: gc is a valid cell.
+        unsafe {
+            assert_eq!(tty_draw_line_get_empty(&gc, gc.bg, 10), 1);
+            assert_eq!(tty_draw_line_get_empty(&gc, gc.bg + 1, 10), 0);
+            // Cleared cells and tabs are the same.
+            let mut gc = cell(b"", 1);
+            gc.flags = grid_flag::CLEARED;
+            assert_eq!(tty_draw_line_get_empty(&gc, gc.bg + 1, 10), 0);
+            // Padding is skipped whatever its background.
+            gc.flags = grid_flag::PADDING;
+            assert_eq!(tty_draw_line_get_empty(&gc, gc.bg + 1, 10), 1);
+        }
     }
 
     #[test]
