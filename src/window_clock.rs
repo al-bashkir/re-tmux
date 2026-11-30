@@ -329,6 +329,7 @@ pub unsafe fn window_clock_draw_screen(wme: NonNull<window_mode_entry>) {
         gc.write(GRID_DEFAULT_CELL);
         (*gc.as_mut_ptr()).flags |= grid_flag::NOPALETTE;
         (*gc.as_mut_ptr()).bg = colour as i32;
+        (*gc.as_mut_ptr()).fg = colour as i32;
         let mut ptr = &raw mut tim as *mut u8;
         while *ptr != b'\0' {
             if *ptr >= b'0' && *ptr <= b'9' {
@@ -351,7 +352,7 @@ pub unsafe fn window_clock_draw_screen(wme: NonNull<window_mode_entry>) {
                 for i in 0..5 {
                     screen_write_cursormove(&raw mut ctx, (x + i) as i32, (y + j) as i32, 0);
                     if WINDOW_CLOCK_TABLE[idx as usize][j as usize][i as usize] != 0 {
-                        screen_write_putc(&raw mut ctx, gc.as_ptr(), b' ');
+                        screen_write_putc(&raw mut ctx, gc.as_ptr(), b'#');
                     }
                 }
             }
