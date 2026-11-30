@@ -1908,6 +1908,37 @@ bitflags::bitflags! {
     }
 }
 
+/// The data a command of a `tty_ctx` works on (a union in C). `None` (all zero bits, as in a
+/// zeroed `tty_ctx`) is what C sees as a count of 0.
+#[derive(Copy, Clone)]
+#[repr(u32)]
+enum tty_ctx_data {
+    #[expect(dead_code, reason = "only made by zeroing the tty_ctx")]
+    None,
+    /// A count: characters, lines, columns.
+    N(u32),
+    /// Cells or raw bytes.
+    Data { data: *const u8, size: usize },
+    /// A selection: clipboard flags, data.
+    Sel {
+        clip: *const u8,
+        data: *const u8,
+        size: usize,
+    },
+    #[cfg(feature = "sixel")]
+    Image(*mut image),
+}
+
+impl tty_ctx_data {
+    /// The count, 0 if there is none.
+    fn n(&self) -> u32 {
+        match *self {
+            tty_ctx_data::N(n) => n,
+            _ => 0,
+        }
+    }
+}
+
 #[repr(C)]
 struct tty_ctx {
     s: *mut screen,
@@ -1919,9 +1950,7 @@ struct tty_ctx {
     cell: *const grid_cell,
     flags: tty_ctx_flags,
 
-    num: u32,
-    ptr: *mut c_void,
-    ptr2: *mut c_void,
+    data: tty_ctx_data,
 
     // Cursor and region position before the screen was updated - this is
     // where the command should be applied; the values in the screen have

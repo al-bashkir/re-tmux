@@ -1265,7 +1265,7 @@ pub unsafe fn screen_write_insertcharacter(ctx: *mut screen_write_ctx, mut nx: u
         grid_view_insert_cells((*s).grid, (*s).cx, (*s).cy, nx, bg);
 
         screen_write_collect_flush(ctx, 0, "screen_write_insertcharacter");
-        ttyctx.num = nx;
+        ttyctx.data = tty_ctx_data::N(nx);
         tty_write(tty_cmd_insertcharacter, &raw mut ttyctx);
     }
 }
@@ -1304,7 +1304,7 @@ pub unsafe fn screen_write_deletecharacter(ctx: *mut screen_write_ctx, mut nx: u
         grid_view_delete_cells((*s).grid, (*s).cx, (*s).cy, nx, bg);
 
         screen_write_collect_flush(ctx, 0, "screen_write_deletecharacter");
-        ttyctx.num = nx;
+        ttyctx.data = tty_ctx_data::N(nx);
         tty_write(tty_cmd_deletecharacter, &raw mut ttyctx);
     }
 }
@@ -1343,7 +1343,7 @@ pub unsafe fn screen_write_clearcharacter(ctx: *mut screen_write_ctx, mut nx: u3
         grid_view_clear((*s).grid, (*s).cx, (*s).cy, nx, 1, bg);
 
         screen_write_collect_flush(ctx, 0, "screen_write_clearcharacter");
-        ttyctx.num = nx;
+        ttyctx.data = tty_ctx_data::N(nx);
         tty_write(tty_cmd_clearcharacter, &raw mut ttyctx);
     }
 }
@@ -1381,7 +1381,7 @@ pub unsafe fn screen_write_insertline(ctx: *mut screen_write_ctx, mut ny: u32, b
             grid_view_insert_lines(gd, (*s).cy, ny, bg);
 
             screen_write_collect_flush(ctx, 0, "screen_write_insertline");
-            ttyctx.num = ny;
+            ttyctx.data = tty_ctx_data::N(ny);
             tty_write(tty_cmd_insertline, &raw mut ttyctx);
             return;
         }
@@ -1404,7 +1404,7 @@ pub unsafe fn screen_write_insertline(ctx: *mut screen_write_ctx, mut ny: u32, b
 
         screen_write_collect_flush(ctx, 0, "screen_write_insertline");
 
-        ttyctx.num = ny;
+        ttyctx.data = tty_ctx_data::N(ny);
         tty_write(tty_cmd_insertline, &raw mut ttyctx);
     }
 }
@@ -1442,7 +1442,7 @@ pub unsafe fn screen_write_deleteline(ctx: *mut screen_write_ctx, mut ny: u32, b
             grid_view_delete_lines(gd, (*s).cy, ny, bg);
 
             screen_write_collect_flush(ctx, 0, "screen_write_deleteline");
-            ttyctx.num = ny;
+            ttyctx.data = tty_ctx_data::N(ny);
             tty_write(tty_cmd_deleteline, &raw mut ttyctx);
             return;
         }
@@ -1464,7 +1464,7 @@ pub unsafe fn screen_write_deleteline(ctx: *mut screen_write_ctx, mut ny: u32, b
         }
 
         screen_write_collect_flush(ctx, 0, "screen_write_deleteline");
-        ttyctx.num = ny;
+        ttyctx.data = tty_ctx_data::N(ny);
         tty_write(tty_cmd_deleteline, &raw mut ttyctx);
     }
 }
@@ -1764,7 +1764,7 @@ pub unsafe fn screen_write_scrolldown(ctx: *mut screen_write_ctx, mut lines: u32
         }
 
         screen_write_collect_flush(ctx, 0, "screen_write_scrolldown");
-        ttyctx.num = lines;
+        ttyctx.data = tty_ctx_data::N(lines);
         tty_write(tty_cmd_scrolldown, &raw mut ttyctx);
     }
 }
@@ -2049,7 +2049,7 @@ pub unsafe fn screen_write_collect_flush(ctx: *mut screen_write_ctx, scroll_only
             }
 
             screen_write_initctx(ctx, &raw mut ttyctx, 1);
-            ttyctx.num = (*ctx).scrolled;
+            ttyctx.data = tty_ctx_data::N((*ctx).scrolled);
             ttyctx.bg = (*ctx).bg;
             tty_write(tty_cmd_scrollup, &raw mut ttyctx);
 
@@ -2084,7 +2084,7 @@ pub unsafe fn screen_write_collect_flush(ctx: *mut screen_write_ctx, scroll_only
                 if (*ci).type_ == screen_write_citem_type::Clear {
                     screen_write_initctx(ctx, &raw mut ttyctx, 1);
                     ttyctx.bg = (*ci).bg;
-                    ttyctx.num = (*ci).used;
+                    ttyctx.data = tty_ctx_data::N((*ci).used);
                     tty_write(tty_cmd_clearcharacter, &raw mut ttyctx);
                 } else {
                     screen_write_initctx(ctx, &raw mut ttyctx, 0);
@@ -2092,8 +2092,10 @@ pub unsafe fn screen_write_collect_flush(ctx: *mut screen_write_ctx, scroll_only
                     if (*ci).wrapped {
                         ttyctx.flags |= tty_ctx_flags::TTY_CTX_WRAPPED;
                     }
-                    ttyctx.ptr = (*cl).data.add((*ci).x as usize).cast();
-                    ttyctx.num = (*ci).used;
+                    ttyctx.data = tty_ctx_data::Data {
+                        data: (*cl).data.add((*ci).x as usize),
+                        size: (*ci).used as usize,
+                    };
                     tty_write(tty_cmd_cells, &raw mut ttyctx);
                 }
                 items += 1;
@@ -2415,7 +2417,7 @@ pub unsafe fn screen_write_cell(ctx: *mut screen_write_ctx, gc: *const grid_cell
         // Create space for character in insert mode.
         if (*s).mode.intersects(mode_flag::MODE_INSERT) {
             screen_write_collect_flush(ctx, 0, "screen_write_cell");
-            ttyctx.num = width;
+            ttyctx.data = tty_ctx_data::N(width);
             tty_write(tty_cmd_insertcharacter, &raw mut ttyctx);
         }
 
@@ -2642,9 +2644,11 @@ pub unsafe fn screen_write_setselection(
         let mut ttyctx: tty_ctx = zeroed();
 
         screen_write_initctx(ctx, &raw mut ttyctx, 0);
-        ttyctx.ptr = str.cast();
-        ttyctx.ptr2 = flags as *mut c_void; // TODO casting away const
-        ttyctx.num = len;
+        ttyctx.data = tty_ctx_data::Sel {
+            clip: flags,
+            data: str,
+            size: len as usize,
+        };
 
         tty_write(tty_cmd_setselection, &raw mut ttyctx);
     }
@@ -2664,8 +2668,10 @@ pub unsafe fn screen_write_rawstring(
         if allow_invisible_panes != 0 {
             ttyctx.flags |= tty_ctx_flags::TTY_CTX_INVISIBLE_PANES;
         }
-        ttyctx.ptr = str.cast();
-        ttyctx.num = len;
+        ttyctx.data = tty_ctx_data::Data {
+            data: str,
+            size: len as usize,
+        };
 
         tty_write(tty_cmd_rawstring, &raw mut ttyctx);
     }
@@ -2743,7 +2749,7 @@ pub(crate) unsafe fn screen_write_sixelimage(
         log_debug!("before screen_write_initctx");
         screen_write_initctx(ctx, &raw mut ttyctx, 0);
         log_debug!("before image_store");
-        ttyctx.ptr = image_store(s, si).cast();
+        ttyctx.data = tty_ctx_data::Image(image_store(s, si));
 
         log_debug!("before tty_write");
         tty_write(crate::tty_::tty_cmd_sixelimage, &raw mut ttyctx);
@@ -2811,6 +2817,22 @@ pub unsafe fn screen_write_alternateoff(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tty_ctx_data_zeroed_is_no_count() {
+        // SAFETY: a tty_ctx is made by zeroing, as screen_write_initctx does.
+        let ttyctx: tty_ctx = unsafe { zeroed() };
+        assert_eq!(ttyctx.data.n(), 0);
+        assert_eq!(tty_ctx_data::N(7).n(), 7);
+        assert_eq!(
+            tty_ctx_data::Data {
+                data: std::ptr::null(),
+                size: 3
+            }
+            .n(),
+            0
+        );
+    }
 
     /// A one line screen (no options needed) with `text` in its cells.
     unsafe fn line_screen(sx: u32, text: &[u8]) -> screen {

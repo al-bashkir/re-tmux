@@ -1849,7 +1849,7 @@ pub unsafe fn tty_draw_images(c: *mut client, wp: *mut window_pane, s: *mut scre
             ttyctx.sx = (*wp).sx;
             ttyctx.sy = (*wp).sy;
 
-            ttyctx.ptr = im.cast();
+            ttyctx.data = tty_ctx_data::Image(im);
             ttyctx.arg = wp.cast();
             ttyctx.set_client_cb = Some(tty_set_client_cb);
             ttyctx.flags |= tty_ctx_flags::TTY_CTX_INVISIBLE_PANES;
@@ -1984,7 +1984,7 @@ pub unsafe fn tty_cmd_insertcharacter(tty: *mut tty, ctx: *const tty_ctx) {
             tty,
             tty_code_code::TTYC_ICH,
             tty_code_code::TTYC_ICH1,
-            (*ctx).num,
+            (*ctx).data.n(),
         );
     }
 }
@@ -2018,7 +2018,7 @@ pub unsafe fn tty_cmd_deletecharacter(tty: *mut tty, ctx: *const tty_ctx) {
             tty,
             tty_code_code::TTYC_DCH,
             tty_code_code::TTYC_DCH1,
-            (*ctx).num,
+            (*ctx).data.n(),
         );
     }
 }
@@ -2033,7 +2033,7 @@ pub unsafe fn tty_cmd_clearcharacter(tty: *mut tty, ctx: *const tty_ctx) {
             (*(*ctx).s).hyperlinks,
         );
 
-        tty_clear_pane_line(tty, ctx, (*ctx).ocy, (*ctx).ocx, (*ctx).num, (*ctx).bg);
+        tty_clear_pane_line(tty, ctx, (*ctx).ocy, (*ctx).ocx, (*ctx).data.n(), (*ctx).bg);
     }
 }
 
@@ -2070,7 +2070,7 @@ pub unsafe fn tty_cmd_insertline(tty: *mut tty, ctx: *const tty_ctx) {
             tty,
             tty_code_code::TTYC_IL,
             tty_code_code::TTYC_IL1,
-            (*ctx).num,
+            (*ctx).data.n(),
         );
         (*tty).cx = u32::MAX;
         (*tty).cy = u32::MAX;
@@ -2110,7 +2110,7 @@ pub unsafe fn tty_cmd_deleteline(tty: *mut tty, ctx: *const tty_ctx) {
             tty,
             tty_code_code::TTYC_DL,
             tty_code_code::TTYC_DL1,
-            (*ctx).num,
+            (*ctx).data.n(),
         );
         (*tty).cx = u32::MAX;
         (*tty).cy = u32::MAX;
@@ -2284,13 +2284,13 @@ pub unsafe fn tty_cmd_scrollup(tty: *mut tty, ctx: *const tty_ctx) {
         tty_region_pane(tty, ctx, (*ctx).orupper, (*ctx).orlower);
         tty_margin_pane(tty, ctx);
 
-        if (*ctx).num == 1 || !tty_term_has((*tty).term, tty_code_code::TTYC_INDN) {
+        if (*ctx).data.n() == 1 || !tty_term_has((*tty).term, tty_code_code::TTYC_INDN) {
             if !tty_use_margin(tty) {
                 tty_cursor(tty, 0, (*tty).rlower);
             } else {
                 tty_cursor(tty, (*tty).rright, (*tty).rlower);
             }
-            for _ in 0..(*ctx).num {
+            for _ in 0..(*ctx).data.n() {
                 tty_putc(tty, b'\n');
             }
         } else {
@@ -2299,7 +2299,7 @@ pub unsafe fn tty_cmd_scrollup(tty: *mut tty, ctx: *const tty_ctx) {
             } else {
                 tty_cursor(tty, 0, (*tty).cy);
             }
-            tty_putcode_i(tty, tty_code_code::TTYC_INDN, (*ctx).num as i32);
+            tty_putcode_i(tty, tty_code_code::TTYC_INDN, (*ctx).data.n() as i32);
         }
     }
 }
@@ -2335,9 +2335,9 @@ pub unsafe fn tty_cmd_scrolldown(tty: *mut tty, ctx: *const tty_ctx) {
         tty_cursor_pane(tty, ctx, (*ctx).ocx, (*ctx).orupper);
 
         if tty_term_has((*tty).term, tty_code_code::TTYC_RIN) {
-            tty_putcode_i(tty, tty_code_code::TTYC_RIN, (*ctx).num as i32);
+            tty_putcode_i(tty, tty_code_code::TTYC_RIN, (*ctx).data.n() as i32);
         } else {
-            for _ in 0..(*ctx).num {
+            for _ in 0..(*ctx).data.n() {
                 tty_putcode(tty, tty_code_code::TTYC_RI);
             }
         }
@@ -2526,15 +2526,19 @@ pub unsafe fn tty_cmd_cell(tty: *mut tty, ctx: *const tty_ctx) {
 
 pub unsafe fn tty_cmd_cells(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
-        let cp: *mut u8 = (*ctx).ptr.cast();
+        let tty_ctx_data::Data { data: cp, size } = (*ctx).data else {
+            return;
+        };
+        // The cells of one line: the size is the number of cells.
+        let n = size as u32;
 
-        if !tty_is_visible(tty, ctx, (*ctx).ocx, (*ctx).ocy, (*ctx).num, 1) {
+        if !tty_is_visible(tty, ctx, (*ctx).ocx, (*ctx).ocy, n, 1) {
             return;
         }
 
         if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
             && ((*ctx).xoff + (*ctx).ocx < (*ctx).wox
-                || (*ctx).xoff + (*ctx).ocx + (*ctx).num > (*ctx).wox + (*ctx).wsx)
+                || (*ctx).xoff + (*ctx).ocx + n > (*ctx).wox + (*ctx).wsx)
         {
             if !(*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WRAPPED)
                 || !tty_full_width(tty, ctx)
@@ -2565,7 +2569,7 @@ pub unsafe fn tty_cmd_cells(tty: *mut tty, ctx: *const tty_ctx) {
         let px = (*ctx).xoff + (*ctx).ocx - (*ctx).wox;
         let py = (*ctx).yoff + (*ctx).ocy - (*ctx).woy;
 
-        let r = tty_check_overlay_range(tty, px, py, (*ctx).num);
+        let r = tty_check_overlay_range(tty, px, py, n);
         for i in 0..(*r).ranges.len() {
             let rr = (&(*r).ranges)[i];
             if rr.nx != 0 {
@@ -2585,12 +2589,9 @@ pub unsafe fn tty_cmd_cells(tty: *mut tty, ctx: *const tty_ctx) {
 
 pub unsafe fn tty_cmd_setselection(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
-        tty_set_selection(
-            tty,
-            (*ctx).ptr2.cast(),
-            (*ctx).ptr.cast(),
-            (*ctx).num as usize,
-        );
+        if let tty_ctx_data::Sel { clip, data, size } = (*ctx).data {
+            tty_set_selection(tty, clip, data, size);
+        }
     }
 }
 
@@ -2616,8 +2617,11 @@ pub unsafe fn tty_set_selection(tty: *mut tty, flags: *const u8, buf: *const u8,
 
 pub unsafe fn tty_cmd_rawstring(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
+        let tty_ctx_data::Data { data, size } = (*ctx).data else {
+            return;
+        };
         (*tty).flags |= tty_flags::TTY_NOBLOCK;
-        tty_add(tty, (*ctx).ptr.cast(), (*ctx).num as usize);
+        tty_add(tty, data, size);
         tty_invalidate(tty);
     }
 }
@@ -2627,7 +2631,9 @@ pub unsafe fn tty_cmd_sixelimage(tty: *mut tty, ctx: *const tty_ctx) {
     use crate::image_sixel::{sixel_free, sixel_print, sixel_scale, sixel_size_in_cells};
 
     unsafe {
-        let im: *mut image = (*ctx).ptr.cast();
+        let tty_ctx_data::Image(im) = (*ctx).data else {
+            return;
+        };
         let si: *mut sixel_image = (*im).data;
         let mut new: *mut sixel_image = null_mut();
         let data: *mut u8;
