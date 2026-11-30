@@ -970,7 +970,11 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
             }
 
             // Stop dragging if needed.
-            if !matches!(type_, type_::Drag | type_::Wheel) && (*c).tty.mouse_drag_flag != 0 {
+            if !matches!(
+                type_,
+                type_::Drag | type_::Wheel | type_::Double | type_::Triple
+            ) && (*c).tty.mouse_drag_flag != 0
+            {
                 if let Some(mouse_drag_release) = (*c).tty.mouse_drag_release {
                     mouse_drag_release(c, m);
                 }
