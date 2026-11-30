@@ -165,14 +165,15 @@ pub unsafe fn layout_parse(w: *mut window, mut layout: *const u8, cause: *mut *m
     unsafe {
         let mut lc: *mut layout_cell;
         let mut csum: u16 = 0;
+        let mut n: i32 = 0;
 
         'fail: {
             // Check validity.
-            if sscanf(layout.cast(), c"%hx,".as_ptr(), &raw mut csum) != 1 {
+            if sscanf(layout.cast(), c"%hx,%n".as_ptr(), &raw mut csum, &raw mut n) != 1 || n != 5 {
                 *cause = xstrdup_(c"invalid layout").as_ptr();
                 return -1;
             }
-            layout = layout.add(5);
+            layout = layout.add(n as usize);
             if csum != layout_checksum(layout) {
                 *cause = xstrdup_(c"invalid layout").as_ptr();
                 return -1;
