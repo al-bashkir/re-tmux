@@ -1390,6 +1390,19 @@ pub unsafe fn format_cb_alternate_saved_y(ft: *mut format_tree) -> format_table_
     }
 }
 
+/// Callback for `bracket_paste_flag`.
+pub unsafe fn format_cb_bracket_paste_flag(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        if !(*ft).wp.is_null() && !(*(*ft).wp).screen.is_null() {
+            if (*(*(*ft).wp).screen).mode.intersects(mode_flag::MODE_BRACKETPASTE) {
+                return "1".into();
+            }
+            return "0".into();
+        }
+        format_table_type::None
+    }
+}
+
 pub unsafe fn format_cb_buffer_name(ft: *mut format_tree) -> format_table_type {
     unsafe {
         if let Some(pb) = NonNull::new((*ft).pb) {
@@ -3182,6 +3195,7 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("alternate_on", format_cb_alternate_on),
     format_table_entry::new("alternate_saved_x", format_cb_alternate_saved_x),
     format_table_entry::new("alternate_saved_y", format_cb_alternate_saved_y),
+    format_table_entry::new("bracket_paste_flag", format_cb_bracket_paste_flag),
     format_table_entry::new("buffer_created", format_cb_buffer_created),
     format_table_entry::new("buffer_full", format_cb_buffer_full),
     format_table_entry::new("buffer_mode_format", format_cb_buffer_mode_format),
