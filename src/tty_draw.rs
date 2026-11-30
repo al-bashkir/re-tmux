@@ -189,7 +189,7 @@ pub unsafe fn tty_draw_line(
         // Clamp the width to cellsize - note this is not cellused, because there may be empty
         // background cells after it (from BCE).
         let cellsize = (*grid_get_line(gd, (*gd).hsize + py)).cellsize;
-        let mut ex = if screen_size_x(s) > cellsize {
+        let ex = if screen_size_x(s) > cellsize {
             cellsize
         } else {
             screen_size_x(s)
@@ -249,7 +249,6 @@ pub unsafe fn tty_draw_line(
                 atx += cx;
                 px += cx;
                 nx -= cx;
-                ex = ex.wrapping_sub(cx);
             }
 
             // Did the previous line wrap on to this one?
