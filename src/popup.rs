@@ -559,8 +559,8 @@ pub unsafe fn popup_key_cb(c: *mut client, data: *mut c_void, event: *mut key_ev
         let mut buf = null();
         let mut len = 0;
 
-        'menu: {
-            'out: {
+        'out: {
+            'menu: {
                 #[repr(i32)]
                 #[derive(Copy, Clone, Eq, PartialEq)]
                 enum Border {
