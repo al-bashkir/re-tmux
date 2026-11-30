@@ -1005,8 +1005,7 @@ pub unsafe fn window_pane_create(
         let wp: *mut window_pane = xcalloc_::<window_pane>(1).as_ptr();
         (*wp).window = w;
         (*wp).options = options_create((*w).options);
-        (*wp).flags =
-            window_pane_flags::PANE_STYLECHANGED | window_pane_flags::PANE_THEMECHANGED;
+        (*wp).flags = window_pane_flags::PANE_STYLECHANGED;
 
         (*wp).id = NEXT_WINDOW_PANE_ID.fetch_add(1, atomic::Ordering::Relaxed);
 
@@ -2119,20 +2118,25 @@ pub unsafe fn window_pane_send_theme_update(wp: *mut window_pane) {
             return;
         }
 
-        match window_pane_get_theme(wp) {
+        let theme = window_pane_get_theme(wp);
+        if theme == (*wp).last_theme {
+            return;
+        }
+        (*wp).last_theme = theme;
+        (*wp).flags &= !window_pane_flags::PANE_THEMECHANGED;
+
+        match theme {
             client_theme::THEME_LIGHT => {
                 log_debug!("window_pane_send_theme_update: %{} light theme", (*wp).id);
-                input_key_pane(wp, keyc::KEYC_REPORT_LIGHT_THEME as key_code, null_mut());
+                bufferevent_write((*wp).event, c!("\x1b[?997;2n") as _, 9);
             }
             client_theme::THEME_DARK => {
                 log_debug!("window_pane_send_theme_update: %{} dark theme", (*wp).id);
-                input_key_pane(wp, keyc::KEYC_REPORT_DARK_THEME as key_code, null_mut());
+                bufferevent_write((*wp).event, c!("\x1b[?997;1n") as _, 9);
             }
             client_theme::THEME_UNKNOWN => {
                 log_debug!("window_pane_send_theme_update: %{} unknown theme", (*wp).id);
             }
         }
-
-        (*wp).flags &= !window_pane_flags::PANE_THEMECHANGED;
     }
 }

@@ -1398,6 +1398,7 @@ struct window_pane {
     cached_gc: grid_cell,
     cached_active_gc: grid_cell,
     palette: colour_palette,
+    last_theme: client_theme,
 
     pipe_fd: i32,
     pipe_event: *mut bufferevent,

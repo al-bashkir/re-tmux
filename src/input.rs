@@ -2056,7 +2056,12 @@ unsafe fn input_csi_dispatch_rm_private(ictx: *mut input_ctx) {
                 47 | 1047 => screen_write_alternateoff(sctx, gc, 0),
                 1049 => screen_write_alternateoff(sctx, gc, 1),
                 2004 => screen_write_mode_clear(sctx, mode_flag::MODE_BRACKETPASTE),
-                2031 => screen_write_mode_clear(sctx, mode_flag::MODE_THEME_UPDATES),
+                2031 => {
+                    screen_write_mode_clear(sctx, mode_flag::MODE_THEME_UPDATES);
+                    if !(*ictx).wp.is_null() {
+                        (*(*ictx).wp).flags &= !window_pane_flags::PANE_THEMECHANGED;
+                    }
+                }
                 // Synchronized output.
                 2026 => {
                     screen_write_stop_sync((*ictx).wp);
@@ -2138,7 +2143,13 @@ unsafe fn input_csi_dispatch_sm_private(ictx: *mut input_ctx) {
                 47 | 1047 => screen_write_alternateon(sctx, gc, 0),
                 1049 => screen_write_alternateon(sctx, gc, 1),
                 2004 => screen_write_mode_set(sctx, mode_flag::MODE_BRACKETPASTE),
-                2031 => screen_write_mode_set(sctx, mode_flag::MODE_THEME_UPDATES),
+                2031 => {
+                    screen_write_mode_set(sctx, mode_flag::MODE_THEME_UPDATES);
+                    if !(*ictx).wp.is_null() {
+                        (*(*ictx).wp).last_theme = window_pane_get_theme((*ictx).wp);
+                        (*(*ictx).wp).flags &= !window_pane_flags::PANE_THEMECHANGED;
+                    }
+                }
                 // Synchronized output.
                 2026 => screen_write_start_sync((*ictx).wp),
                 _ => log_debug!(
@@ -3591,7 +3602,10 @@ unsafe fn input_report_current_theme(ictx: *mut input_ctx) {
         if wp.is_null() {
             return;
         }
-        match window_pane_get_theme(wp) {
+        (*wp).last_theme = window_pane_get_theme(wp);
+        (*wp).flags &= !window_pane_flags::PANE_THEMECHANGED;
+
+        match (*wp).last_theme {
             client_theme::THEME_DARK => {
                 log_debug!("input_report_current_theme: %{} dark theme", (*wp).id);
                 input_reply_(ictx, false, format_args!("\x1b[?997;1n"))
