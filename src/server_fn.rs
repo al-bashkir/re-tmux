@@ -326,6 +326,13 @@ pub unsafe fn server_destroy_pane(wp: *mut window_pane, notify: i32) {
             (*wp).fd = -1;
         }
 
+        if (*wp).pipe_fd != -1 {
+            bufferevent_free((*wp).pipe_event);
+            (*wp).pipe_event = null_mut();
+            close((*wp).pipe_fd);
+            (*wp).pipe_fd = -1;
+        }
+
         let remain_on_exit = options_get_number_((*wp).options, "remain-on-exit");
         if remain_on_exit != 0 && !(*wp).flags.intersects(window_pane_flags::PANE_STATUSREADY) {
             return;
@@ -359,8 +366,8 @@ pub unsafe fn server_destroy_pane(wp: *mut window_pane, notify: i32) {
                         memcpy_(gc, &raw const GRID_DEFAULT_CELL, size_of::<grid_cell>());
 
                         let expanded =
-                            format_single(null_mut(), cstr_to_str(s), null_mut(), null_mut(), null_mut(), wp);
-                        format_draw(ctx, gc, sx, cstr_to_str(expanded), null_mut(), 0);
+                            format_single(null_mut(), &cstr_to_str(s), null_mut(), null_mut(), null_mut(), wp);
+                        format_draw(ctx, gc, sx, &cstr_to_str(expanded), null_mut(), 0);
                         free_(expanded);
 
                         screen_write_stop(ctx);

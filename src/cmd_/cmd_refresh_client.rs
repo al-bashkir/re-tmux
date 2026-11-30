@@ -207,21 +207,16 @@ pub unsafe fn cmd_refresh_client_clipboard(self_: *mut cmd, item: *mut cmdq_item
             if cmd_find_target(
                 &raw mut fs,
                 item,
-                cstr_to_str_(p),
+                cstr_to_str_(p).as_deref(),
                 cmd_find_type::CMD_FIND_PANE,
                 cmd_find_flags::empty(),
             ) != 0
             {
                 return cmd_retval::CMD_RETURN_ERROR;
             }
-            let mut i = 0;
-            for j in 0..(*tc).clipboard_npanes {
-                i = j;
-                if *(*tc).clipboard_panes.add(i as usize) == (*fs.wp).id {
-                    break;
-                }
-            }
-            if i != (*tc).clipboard_npanes {
+            if (0..(*tc).clipboard_npanes)
+                .any(|i| *(*tc).clipboard_panes.add(i as usize) == (*fs.wp).id)
+            {
                 return cmd_retval::CMD_RETURN_NORMAL;
             }
             (*tc).clipboard_panes =

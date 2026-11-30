@@ -62,7 +62,7 @@ unsafe fn getshell() -> Cow<'static, CStr> {
             && !(*pw.as_ptr()).pw_shell.is_null()
             && checkshell(Some(CStr::from_ptr((*pw.as_ptr()).pw_shell)))
         {
-            return Cow::Owned(CString::new(cstr_to_str((*pw.as_ptr()).pw_shell.cast())).unwrap());
+            return Cow::Owned(CStr::from_ptr((*pw.as_ptr()).pw_shell).to_owned());
         }
 
         Cow::Borrowed(CStr::from_ptr(_PATH_BSHELL.cast()))
@@ -125,7 +125,7 @@ unsafe fn expand_path(path: *const u8, home: Option<&CStr>) -> Option<CString> {
     unsafe {
         if strncmp(path, c!("~/"), 2) == 0 {
             return Some(
-                CString::new(format!("{}{}", home?.to_str().unwrap(), _s(path.add(1)))).unwrap(),
+                CString::new([home?.to_bytes(), CStr::from_ptr(path.add(1).cast()).to_bytes()].concat()).unwrap(),
             );
         }
 
@@ -151,7 +151,7 @@ unsafe fn expand_path(path: *const u8, home: Option<&CStr>) -> Option<CString> {
             );
         }
 
-        Some(CString::new(cstr_to_str(path)).unwrap())
+        Some(CStr::from_ptr(path.cast()).to_owned())
     }
 }
 
@@ -176,9 +176,9 @@ unsafe fn expand_paths(s: &str, paths: &mut Vec<CString>, ignore_errors: i32) {
                 continue;
             };
 
-            match PathBuf::from(expanded.to_str().unwrap()).canonicalize() {
+            match PathBuf::from(cstr_to_os(expanded.as_ptr().cast())).canonicalize() {
                 Ok(resolved) => {
-                    path = CString::new(resolved.into_os_string().into_string().unwrap()).unwrap();
+                    path = CString::new(std::os::unix::ffi::OsStringExt::into_vec(resolved.into_os_string())).unwrap();
                     // free_(expanded);
                 }
                 Err(_) => {
@@ -341,7 +341,7 @@ pub fn find_home() -> Option<&'static CStr> {
         HOME.get_or_init(|| match std::env::var("HOME") {
             Ok(home) if !home.is_empty() => Some(CString::new(home).unwrap()),
             _ => NonNull::new(getpwuid(getuid()))
-                .map(|pw| CString::new(cstr_to_str((*pw.as_ptr()).pw_dir.cast())).unwrap()),
+                .map(|pw| CStr::from_ptr((*pw.as_ptr()).pw_dir).to_owned()),
         })
         .as_deref()
     }
@@ -408,7 +408,7 @@ pub unsafe fn tmux_main(mut argc: i32, mut argv: *mut *mut u8, _env: *mut *mut u
                 c!("PWD"),
                 environ_flags::empty(),
                 "{}",
-                cwd.to_str().unwrap()
+                cwd.to_string_lossy()
             );
         }
         expand_paths(TMUX_CONF, &mut CFG_FILES.lock().unwrap(), 1);
@@ -433,7 +433,7 @@ pub unsafe fn tmux_main(mut argc: i32, mut argv: *mut *mut u8, _env: *mut *mut u
                     CFG_FILES
                         .lock()
                         .unwrap()
-                        .push(CString::new(cstr_to_str(OPTARG)).unwrap());
+                        .push(CStr::from_ptr(OPTARG.cast()).to_owned());
                     CFG_QUIET.store(false, atomic::Ordering::Relaxed);
                 }
                 b'V' => {
@@ -451,7 +451,7 @@ pub unsafe fn tmux_main(mut argc: i32, mut argv: *mut *mut u8, _env: *mut *mut u
                     free(path as _);
                     path = xstrdup(OPTARG.cast()).cast().as_ptr();
                 }
-                b'T' => tty_add_features(&raw mut feat, cstr_to_str(OPTARG.cast()), c!(":,")),
+                b'T' => tty_add_features(&raw mut feat, &cstr_to_str(OPTARG.cast()), c!(":,")),
                 b'u' => flags |= client_flag::UTF8,
                 b'v' => log_add_level(),
                 _ => usage(),

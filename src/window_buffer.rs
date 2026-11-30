@@ -141,7 +141,8 @@ pub unsafe fn window_buffer_build(
             pb = paste_walk(pb);
         }
 
-        {
+        // item_list is NULL when there are no buffers
+        if (*data).item_size != 0 {
             let tmp = std::slice::from_raw_parts_mut((*data).item_list, (*data).item_size as usize);
 
             // TODO double check this ordering is correct
@@ -281,7 +282,7 @@ pub unsafe fn window_buffer_search(
         let Some(pb) = NonNull::new(paste_get_name(Some(&(*item.as_ptr()).name))) else {
             return false;
         };
-        if (*item.as_ptr()).name.contains(cstr_to_str(ss)) {
+        if (*item.as_ptr()).name.contains(&*cstr_to_str(ss)) {
             return true;
         }
         let mut bufsize = 0;

@@ -202,13 +202,13 @@ pub unsafe fn style_parse(sy: *mut style, base: *const grid_cell, mut in_: *cons
                         break 'error;
                     }
                 } else if end > 5 && strncasecmp(tmp, c!("fill="), 5) == 0 {
-                    let value = colour_fromstring(cstr_to_str(tmp.add(5)));
+                    let value = colour_fromstring(&cstr_to_str(tmp.add(5)));
                     if value == -1 {
                         break 'error;
                     }
                     (*sy).fill = value;
                 } else if end > 3 && strncasecmp(tmp.add(1), c!("g="), 2) == 0 {
-                    let value = colour_fromstring(cstr_to_str(tmp.add(3)));
+                    let value = colour_fromstring(&cstr_to_str(tmp.add(3)));
                     if value == -1 {
                         break 'error;
                     }
@@ -228,7 +228,7 @@ pub unsafe fn style_parse(sy: *mut style, base: *const grid_cell, mut in_: *cons
                         break 'error;
                     }
                 } else if end > 3 && strncasecmp(tmp, c!("us="), 3) == 0 {
-                    let value = colour_fromstring(cstr_to_str(tmp.add(3)));
+                    let value = colour_fromstring(&cstr_to_str(tmp.add(3)));
                     if value == -1 {
                         break 'error;
                     }
@@ -240,12 +240,12 @@ pub unsafe fn style_parse(sy: *mut style, base: *const grid_cell, mut in_: *cons
                 } else if strcaseeq_(tmp, "none") {
                     (*sy).gc.attr = grid_attr::empty();
                 } else if end > 2 && strncasecmp(tmp, c!("no"), 2) == 0 {
-                    let Ok(value) = attributes_fromstring(cstr_to_str(tmp.add(2))) else {
+                    let Ok(value) = attributes_fromstring(&cstr_to_str(tmp.add(2))) else {
                         break 'error;
                     };
                     (*sy).gc.attr &= !value;
                 } else {
-                    let Ok(value) = attributes_fromstring(cstr_to_str(tmp)) else {
+                    let Ok(value) = attributes_fromstring(&cstr_to_str(tmp)) else {
                         break 'error;
                     };
                     (*sy).gc.attr |= value;
@@ -335,7 +335,7 @@ pub unsafe fn style_tostring(sy: *const style) -> *const u8 {
                     &raw mut b as _,
                     size_of::<b_type>(),
                     c"user|%s".as_ptr(),
-                    (*sy).range_string,
+                    &raw const (*sy).range_string as *const u8,
                 );
                 tmp = &raw const b as _;
             }
@@ -462,7 +462,7 @@ pub unsafe fn style_add(
             ft = ft0;
         }
 
-        let mut sy = options_string_to_style(oo, cstr_to_str(name), ft);
+        let mut sy = options_string_to_style(oo, &cstr_to_str(name), ft);
         if sy.is_null() {
             sy = &raw mut STYLE_DEFAULT;
         }

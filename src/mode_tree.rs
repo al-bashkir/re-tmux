@@ -286,9 +286,18 @@ pub unsafe fn mode_tree_down(mtd: *mut mode_tree_data, wrap: i32) -> bool {
     }
 }
 
+// As C: NULL for customize-mode top-level lines (and, as master, for no lines).
+pub unsafe fn mode_tree_get_current_ptr(mtd: *mut mode_tree_data) -> *mut c_void {
+    unsafe {
+        let line_list = &(*mtd).line_list;
+        line_list
+            .get((*mtd).current as usize)
+            .map_or(null_mut(), |l| (*l.item).itemdata)
+    }
+}
+
 pub unsafe fn mode_tree_get_current(mtd: *mut mode_tree_data) -> NonNull<c_void> {
-    NonNull::new(unsafe { (*(&mut (*mtd).line_list)[(*mtd).current as usize].item).itemdata })
-        .unwrap()
+    NonNull::new(unsafe { mode_tree_get_current_ptr(mtd) }).unwrap()
 }
 
 pub unsafe fn mode_tree_get_current_name(mtd: *mut mode_tree_data) -> *const u8 {
@@ -786,7 +795,7 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
                             &raw mut ctx,
                             &raw mut gc0,
                             w - width,
-                            text,
+                            &text,
                             null_mut(),
                             0,
                         );
@@ -799,7 +808,7 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
                             &raw mut ctx,
                             &raw mut gc,
                             w - width,
-                            cstr_to_str((*mti).text),
+                            &cstr_to_str((*mti).text),
                             null_mut(),
                             0,
                         );
@@ -928,7 +937,7 @@ pub unsafe fn mode_tree_search_backward(mtd: *mut mode_tree_data) -> *mut mode_t
             }
 
             let Some(searchcb) = (*mtd).searchcb else {
-                if cstr_to_str((*mti).name).contains(cstr_to_str((*mtd).search)) {
+                if cstr_to_str((*mti).name).contains(&*cstr_to_str((*mtd).search)) {
                     return mti;
                 }
                 continue;
@@ -979,7 +988,7 @@ pub unsafe fn mode_tree_search_forward(mtd: *mut mode_tree_data) -> *mut mode_tr
             }
 
             let Some(searchcb) = (*mtd).searchcb else {
-                if cstr_to_str((*mti).name).contains(cstr_to_str((*mtd).search)) {
+                if cstr_to_str((*mti).name).contains(&*cstr_to_str((*mtd).search)) {
                     return mti;
                 }
                 continue;
@@ -1488,7 +1497,7 @@ pub unsafe fn mode_tree_run_command(
         let command = cmd_template_replace(template, name, 1);
         if !command.is_null() && *command != b'\0' {
             let state = cmdq_new_state(fs, null_mut(), cmdq_state_flags::empty());
-            let status = cmd_parse_and_append(cstr_to_str(command), None, c, state, &raw mut error);
+            let status = cmd_parse_and_append(&cstr_to_str(command), None, c, state, &raw mut error);
             if status == cmd_parse_status::CMD_PARSE_ERROR {
                 if !c.is_null() {
                     *error = (*error).to_ascii_uppercase();

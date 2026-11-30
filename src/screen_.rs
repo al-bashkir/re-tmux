@@ -75,7 +75,8 @@ pub unsafe fn screen_init(s: *mut screen, sx: u32, sy: u32, hlimit: u32) {
         (*s).default_mode = mode_flag::empty();
         (*s).ccolour = -1;
         (*s).default_ccolour = -1;
-        (*s).tabs = None;
+        // s may be uninitialised (popup_draw_cb): write, do not drop the old value.
+        std::ptr::write(&raw mut (*s).tabs, None);
         (*s).sel = null_mut();
 
         #[cfg(feature = "sixel")]
@@ -95,7 +96,7 @@ pub unsafe fn screen_reinit(s: *mut screen) {
         (*s).cy = 0;
 
         (*s).rupper = 0;
-        (*s).rlower = screen_size_y(s) - 1;
+        (*s).rlower = screen_size_y(s).wrapping_sub(1); // 0 rows for a control client prompt
 
         (*s).mode =
             mode_flag::MODE_CURSOR | mode_flag::MODE_WRAP | ((*s).mode & mode_flag::MODE_CRLF);

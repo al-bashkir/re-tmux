@@ -269,7 +269,7 @@ pub unsafe fn popup_draw_cb(c: *mut client, data: *mut c_void, rctx: *mut screen
                 (*pd).sy,
                 (*pd).border_lines,
                 &(*pd).border_cell,
-                cstr_to_str_((*pd).title),
+                cstr_to_str_((*pd).title).as_deref(),
             );
             screen_write_cursormove(ctx.as_mut_ptr(), 1, 1, 0);
             screen_write_fast_copy(

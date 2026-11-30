@@ -198,6 +198,9 @@ pub unsafe extern "C-unwind" fn cmd_pipe_pane_read_callback(
 ) {
     unsafe {
         let wp: *mut window_pane = data as *mut window_pane;
+        if (*wp).pipe_event.is_null() {
+            return;
+        }
         let evb = (*(*wp).pipe_event).input;
 
         let available = EVBUFFER_LENGTH(evb);

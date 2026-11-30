@@ -112,7 +112,7 @@ pub unsafe fn cmd_set_option_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
                 }
 
                 // Parse option name and index.
-                let Some(name) = options_match(cstr_to_str(argument), &raw mut idx, &raw mut ambiguous) else {
+                let Some(name) = options_match(&cstr_to_str(argument), &raw mut idx, &raw mut ambiguous) else {
                     if args_has(args, 'q') {
                         break 'out;
                     }
@@ -230,12 +230,12 @@ pub unsafe fn cmd_set_option_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
                         if !append {
                             options_array_clear(o);
                         }
-                        if let Err(cause) = options_array_assign(o, cstr_to_str(value)) {
+                        if let Err(cause) = options_array_assign(o, &cstr_to_str(value)) {
                             cmdq_error!(item, "{}", cause.to_str().unwrap());
                             break 'fail;
                         }
                     } else if let Err(cause) =
-                        options_array_set(o, idx as u32, Some(cstr_to_str(value)), append)
+                        options_array_set(o, idx as u32, Some(&cstr_to_str(value)), append)
                     {
                         cmdq_error!(item, "{}", cause.to_str().unwrap());
                         break 'fail;

@@ -8,3 +8,10 @@ tmux-*.log
 
 # github wiki in CI
 /wiki
+
+# ub-mode tools (crapper, dryer, mutator) and the coverage tools they run
+/.metrics/
+lcov.info
+cobertura.xml
+tarpaulin-report.*
+*.profraw

@@ -1193,10 +1193,10 @@ unsafe fn input_split(ictx: *mut input_ctx) -> i32 {
                 };
             }
             (*ictx).param_list_len += 1;
-            ip = &raw mut (*ictx).param_list[(*ictx).param_list_len as usize];
             if (*ictx).param_list_len == (*ictx).param_list.len() as u32 {
                 return -1;
             }
+            ip = &raw mut (*ictx).param_list[(*ictx).param_list_len as usize];
         }
 
         for i in 0..(*ictx).param_list_len {

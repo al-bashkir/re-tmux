@@ -59,14 +59,10 @@ static TTY_FEATURE_CLIPBOARD: tty_feature = tty_feature::new(
     term_flags::empty(),
 );
 
-// #if defined (__OpenBSD__) || (defined(NCURSES_VERSION_MAJOR) && (NCURSES_VERSION_MAJOR > 5 ||  (NCURSES_VERSION_MAJOR == 5 && NCURSES_VERSION_MINOR > 8)))
-
 /// Terminal supports OSC 8 hyperlinks.
-#[cfg(feature = "hyperlinks")]
+// tmux gates this on ncurses > 5.8 for the %l operator; terminfo-lean has it.
 static TTY_FEATURE_HYPERLINKS_CAPABILITIES: &[&str] =
     &["*:Hls=\\E]8;%?%p1%l%tid=%p1%s%;;%p2%s\\E\\\\"];
-#[cfg(not(feature = "hyperlinks"))]
-static TTY_FEATURE_HYPERLINKS_CAPABILITIES: &[&str] = &[];
 static TTY_FEATURE_HYPERLINKS: tty_feature = tty_feature::new(
     "hyperlinks",
     TTY_FEATURE_HYPERLINKS_CAPABILITIES,

@@ -109,7 +109,8 @@ unsafe fn window_customize_get_tag(
             let offset = oe.offset_from_unsigned(
                 NonNull::new((&raw const OPTIONS_TABLE) as *mut options_table_entry).unwrap(),
             ) as u64;
-            (2u64 << 62) | (offset << 32) | ((idx as u64 + 1) << 1) | 1
+            // idx is -1 for a non-array option; add before widening, as C does.
+            (2u64 << 62) | (offset << 32) | (((idx + 1) as u64) << 1) | 1
         } else {
             o.addr() as u64
         }
@@ -368,21 +369,9 @@ unsafe fn window_customize_find_user_options(
 ) {
     unsafe {
         let mut o = options_first(oo);
-        let size = list.len();
         while !o.is_null() {
             let name = options_name(o);
-            if !name.starts_with('@') {
-                o = options_next(o);
-                continue;
-            }
-            let mut i = 0;
-            for j in 0..size {
-                i = j;
-                if list[i] == name {
-                    break;
-                }
-            }
-            if i != size {
+            if !name.starts_with('@') || list.contains(&name) {
                 o = options_next(o);
                 continue;
             }
@@ -416,7 +405,7 @@ unsafe fn window_customize_build_options(
             null_mut(),
             null_mut(),
             tag,
-            cstr_to_str(title),
+            &cstr_to_str(title),
             null_mut(),
             Some(false),
         );
@@ -498,7 +487,7 @@ unsafe fn window_customize_build_keys(
             null_mut(),
             null_mut(),
             tag,
-            cstr_to_str(title),
+            &cstr_to_str(title),
             null_mut(),
             Some(false),
         );
@@ -537,7 +526,7 @@ unsafe fn window_customize_build_keys(
                 top,
                 item.cast(),
                 bd as u64,
-                cstr_to_str(expanded),
+                &cstr_to_str(expanded),
                 null_mut(),
                 Some(false),
             );
@@ -839,7 +828,7 @@ unsafe fn window_customize_draw_option(
             let name = (*item).name;
             let idx = (*item).idx;
 
-            let o = options_get(&mut *(*item).oo, cstr_to_str(name));
+            let o = options_get(&mut *(*item).oo, &cstr_to_str(name));
             if o.is_null() {
                 return;
             }
@@ -1006,7 +995,7 @@ unsafe fn window_customize_draw_option(
                     break 'out;
                 }
                 memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
-                gc.fg = options_get_number___(&*(*item).oo, cstr_to_str(name));
+                gc.fg = options_get_number___(&*(*item).oo, &cstr_to_str(name));
                 if !screen_write_text!(
                     ctx,
                     cx,
@@ -1074,7 +1063,7 @@ unsafe fn window_customize_draw_option(
                 }
             };
             if !wo.is_null() && options_owner(o) != wo {
-                let parent = options_get_only(wo, cstr_to_str(name));
+                let parent = options_get_only(wo, &cstr_to_str(name));
                 if !parent.is_null() {
                     value = options_to_string(parent, -1, 0);
                     if !screen_write_text!(
@@ -1095,7 +1084,7 @@ unsafe fn window_customize_draw_option(
                 }
             }
             if !go.is_null() && options_owner(o) != go {
-                let parent = options_get_only(go, cstr_to_str(name));
+                let parent = options_get_only(go, &cstr_to_str(name));
                 if !parent.is_null() {
                     value = options_to_string(parent, -1, 0);
                     if !screen_write_text!(
@@ -1286,7 +1275,7 @@ pub unsafe fn window_customize_set_option_callback(
         if item.is_null() || !window_customize_check_item(data, item, null_mut()) {
             return 0;
         }
-        let o = options_get(&mut *oo, name);
+        let o = options_get(&mut *oo, &name);
         if o.is_null() {
             return 0;
         }
@@ -1301,18 +1290,18 @@ pub unsafe fn window_customize_set_option_callback(
                     }
                 }
             }
-            if let Err(err) = options_array_set(o, idx as u32, Some(cstr_to_str(s)), false) {
+            if let Err(err) = options_array_set(o, idx as u32, Some(&cstr_to_str(s)), false) {
                 let mut err_msg = err.into_string().unwrap();
                 err_msg[0..=0].make_ascii_uppercase();
                 status_message_set!(c, -1, 1, false, "{err_msg}");
             }
-        } else if let Err(err) = options_from_string(oo, oe, name, s, false) {
+        } else if let Err(err) = options_from_string(oo, oe, &name, s, false) {
             let mut err_msg = err.into_string().unwrap();
             err_msg[0..=0].make_ascii_uppercase();
             status_message_set!(c, -1, 1, false, "{err_msg}");
         }
 
-        options_push_changes(name);
+        options_push_changes(&name);
         mode_tree_build((*data).data);
         mode_tree_draw(&mut *(*data).data);
         (*(*data).wp).flags |= window_pane_flags::PANE_REDRAW;
@@ -1339,7 +1328,7 @@ pub unsafe fn window_customize_set_option(
         if item.is_null() || !window_customize_check_item(data, item, &raw mut fs) {
             return;
         }
-        let o = options_get(&mut *(*item).oo, name);
+        let o = options_get(&mut *(*item).oo, &name);
         if o.is_null() {
             return;
         }
@@ -1406,17 +1395,17 @@ pub unsafe fn window_customize_set_option(
         }
 
         if !oe.is_null() && (*oe).type_ == options_table_type::OPTIONS_TABLE_FLAG {
-            let flag: i32 = options_get_number___(&*oo, name);
-            options_set_number(oo, name, (flag == 0) as i64);
+            let flag: i32 = options_get_number___(&*oo, &name);
+            options_set_number(oo, &name, (flag == 0) as i64);
         } else if !oe.is_null() && (*oe).type_ == options_table_type::OPTIONS_TABLE_CHOICE {
-            let mut choice: u32 = options_get_number___(&*oo, name);
+            let mut choice: u32 = options_get_number___(&*oo, &name);
             #[expect(clippy::needless_borrow, reason = "false positive")]
             if choice as usize + 1 >= (&(*oe).choices).len() {
                 choice = 0;
             } else {
                 choice += 1;
             }
-            options_set_number(oo, name, choice as i64);
+            options_set_number(oo, &name, choice as i64);
         } else {
             let text = window_customize_scope_text(scope, &raw mut fs);
             if *text != b'\0' {
@@ -1475,11 +1464,11 @@ pub unsafe fn window_customize_unset_option(
             return;
         }
 
-        let o = options_get(&mut *(*item).oo, cstr_to_str((*item).name));
+        let o = options_get(&mut *(*item).oo, &cstr_to_str((*item).name));
         if o.is_null() {
             return;
         }
-        if (*item).idx != -1 && item.cast() == mode_tree_get_current((*data).data).as_ptr() {
+        if (*item).idx != -1 && item.cast() == mode_tree_get_current_ptr((*data).data) {
             mode_tree_up((*data).data, 0);
         }
         _ = options_remove_or_default(o, (*item).idx);
@@ -1500,7 +1489,7 @@ pub unsafe fn window_customize_reset_option(
 
         let mut oo = (*item).oo;
         while !oo.is_null() {
-            let o = options_get_only((*item).oo, cstr_to_str((*item).name));
+            let o = options_get_only((*item).oo, &cstr_to_str((*item).name));
             if !o.is_null() {
                 _ = options_remove_or_default(o, -1);
             }
@@ -1529,7 +1518,7 @@ pub unsafe fn window_customize_set_command_callback(
                 return 0;
             }
 
-            let cmdlist = match cmd_parse_from_string(cstr_to_str(s), None) {
+            let cmdlist = match cmd_parse_from_string(&cstr_to_str(s), None) {
                 Ok(cmdlist) => cmdlist,
                 Err(pr_error) => {
                     error = pr_error;
@@ -1674,7 +1663,7 @@ pub unsafe fn window_customize_unset_key(
             return;
         }
 
-        if item == mode_tree_get_current((*data).data).as_ptr().cast() {
+        if item == mode_tree_get_current_ptr((*data).data).cast() {
             mode_tree_collapse_current((*data).data);
             mode_tree_up((*data).data, 0);
         }
@@ -1698,7 +1687,7 @@ pub unsafe fn window_customize_reset_key(
         if !dd.is_null() && (*bd).cmdlist == (*dd).cmdlist {
             return;
         }
-        if dd.is_null() && item == mode_tree_get_current((*data).data).as_ptr().cast() {
+        if dd.is_null() && item == mode_tree_get_current_ptr((*data).data).cast() {
             mode_tree_collapse_current((*data).data);
             mode_tree_up((*data).data, 0);
         }
@@ -1736,7 +1725,7 @@ pub unsafe fn window_customize_change_each(
             }
         }
         if (*item).scope != window_customize_scope::WINDOW_CUSTOMIZE_KEY {
-            options_push_changes(cstr_to_str((*item).name));
+            options_push_changes(&cstr_to_str((*item).name));
         }
     }
 }
@@ -1758,7 +1747,7 @@ pub unsafe fn window_customize_change_current_callback(
         }
 
         let item: *mut window_customize_itemdata =
-            mode_tree_get_current((*data).data).as_ptr().cast();
+            mode_tree_get_current_ptr((*data).data).cast();
         match (*data).change {
             window_customize_change::WINDOW_CUSTOMIZE_UNSET => {
                 if (*item).scope == window_customize_scope::WINDOW_CUSTOMIZE_KEY {
@@ -1776,7 +1765,7 @@ pub unsafe fn window_customize_change_current_callback(
             }
         }
         if (*item).scope != window_customize_scope::WINDOW_CUSTOMIZE_KEY {
-            options_push_changes(cstr_to_str((*item).name));
+            options_push_changes(&cstr_to_str((*item).name));
         }
         mode_tree_build((*data).data);
         mode_tree_draw(&mut *(*data).data);
@@ -1829,14 +1818,14 @@ pub unsafe fn window_customize_key(
         let wp: *mut window_pane = (*wme.as_ptr()).wp;
         let data: *mut window_customize_modedata = (*wme.as_ptr()).data.cast();
         let mut item: *mut window_customize_itemdata =
-            mode_tree_get_current((*data).data).cast().as_ptr();
+            mode_tree_get_current_ptr((*data).data).cast();
         let prompt: *mut u8;
         let finished: i32 = mode_tree_key((*data).data, c, &raw mut key, m, null_mut(), null_mut());
 
-        let new_item: NonNull<window_customize_itemdata> =
-            mode_tree_get_current((*data).data).cast();
-        if item != new_item.as_ptr() {
-            item = new_item.as_ptr();
+        let new_item: *mut window_customize_itemdata =
+            mode_tree_get_current_ptr((*data).data).cast();
+        if item != new_item {
+            item = new_item;
         }
 
         match key as u8 {
@@ -1846,7 +1835,7 @@ pub unsafe fn window_customize_key(
                         window_customize_set_key(c, data, item);
                     } else {
                         window_customize_set_option(c, data, item, 0, 1);
-                        options_push_changes(cstr_to_str((*item).name));
+                        options_push_changes(&cstr_to_str((*item).name));
                     }
                     mode_tree_build((*data).data);
                 }
@@ -1856,7 +1845,7 @@ pub unsafe fn window_customize_key(
                     || (*item).scope == window_customize_scope::WINDOW_CUSTOMIZE_KEY)
                 {
                     window_customize_set_option(c, data, item, 0, 0);
-                    options_push_changes(cstr_to_str((*item).name));
+                    options_push_changes(&cstr_to_str((*item).name));
                     mode_tree_build((*data).data);
                 }
             }
@@ -1865,7 +1854,7 @@ pub unsafe fn window_customize_key(
                     || (*item).scope == window_customize_scope::WINDOW_CUSTOMIZE_KEY)
                 {
                     window_customize_set_option(c, data, item, 1, 0);
-                    options_push_changes(cstr_to_str((*item).name));
+                    options_push_changes(&cstr_to_str((*item).name));
                     mode_tree_build((*data).data);
                 }
             }

@@ -247,6 +247,23 @@ pub unsafe fn control_discard_pane(c: *mut client, cp: *mut control_pane) {
     }
 }
 
+/// Reset a pane after its buffer has been replaced: drop any output still
+/// queued from the old buffer and start again from the pane's own offset.
+pub unsafe fn control_reset_pane(c: *mut client, wp: *mut window_pane) {
+    unsafe {
+        if (*c).control_state.is_null() {
+            return;
+        }
+        let cp = control_get_pane(c, wp);
+        if cp.is_null() {
+            return;
+        }
+        control_discard_pane(c, cp);
+        (*cp).offset = (*wp).offset;
+        (*cp).queued = (*wp).offset;
+    }
+}
+
 pub unsafe fn control_window_pane(c: *mut client, pane: u32) -> Option<NonNull<window_pane>> {
     unsafe {
         if (*c).session.is_null() {
@@ -346,22 +363,19 @@ pub unsafe fn control_vwrite(c: *mut client, args: std::fmt::Arguments) {
     unsafe {
         let cs = (*c).control_state;
 
-        let mut s = args.to_string();
-        s.push('\0');
-        let s: *mut u8 = s.as_mut_ptr().cast();
+        let s = args.to_string();
 
         log_debug!(
             "{}: {}: writing line: {}",
             "control_vwrite",
             _s((*c).name),
-            _s(s)
+            s
         );
 
-        bufferevent_write((*cs).write_event, s.cast(), strlen(s));
+        bufferevent_write((*cs).write_event, s.as_bytes().as_ptr().cast(), s.len());
         bufferevent_write((*cs).write_event, c!("\n").cast(), 1);
 
         bufferevent_enable((*cs).write_event, EV_WRITE);
-        free_(s);
     }
 }
 
@@ -375,6 +389,9 @@ pub(crate) use control_write;
 pub unsafe fn control_write_(c: *mut client, args: std::fmt::Arguments) {
     unsafe {
         let cs = (*c).control_state;
+        if cs.is_null() {
+            return;
+        }
 
         if tailq_empty(&raw mut (*cs).all_blocks) {
             control_vwrite(c, args);
@@ -565,7 +582,7 @@ pub unsafe extern "C-unwind" fn control_read_callback(_bufev: *mut bufferevent, 
 
             let state =
                 cmdq_new_state(null_mut(), null_mut(), cmdq_state_flags::CMDQ_STATE_CONTROL);
-            let status = cmd_parse_and_append(cstr_to_str(line), None, c, state, &raw mut error);
+            let status = cmd_parse_and_append(&cstr_to_str(line), None, c, state, &raw mut error);
             if status == cmd_parse_status::CMD_PARSE_ERROR {
                 cmdq_append(c, cmdq_get_callback!(control_error, error).as_ptr());
             }
@@ -878,6 +895,7 @@ pub unsafe fn control_stop(c: *mut client) {
         }
         control_reset_offsets(c);
 
+        (*c).control_state = null_mut();
         free_(cs);
     }
 }

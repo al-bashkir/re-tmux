@@ -346,7 +346,7 @@ pub unsafe fn options_default(
                 _ = options_array_set(
                     o,
                     i as u32,
-                    Some(cstr_to_str(*(*oe).default_arr.add(i))),
+                    Some(&cstr_to_str(*(*oe).default_arr.add(i))),
                     false,
                 );
                 i += 1;
@@ -620,7 +620,7 @@ pub unsafe fn options_array_assign(o: *mut options_entry, s: &str) -> Result<(),
             if i == u32::MAX {
                 break;
             }
-            if let Err(cause) = options_array_set(o, i, Some(cstr_to_str(next)), false) {
+            if let Err(cause) = options_array_set(o, i, Some(&cstr_to_str(next)), false) {
                 free_(copy);
                 return Err(cause);
             }
@@ -1293,7 +1293,7 @@ pub unsafe fn options_from_string(
             }
 
             options_table_type::OPTIONS_TABLE_COLOUR => {
-                let number = colour_fromstring(cstr_to_str(value)) as i64;
+                let number = colour_fromstring(&cstr_to_str(value)) as i64;
                 if number == -1 {
                     return Err(CString::new(format!("bad colour: {}", _s(value))).unwrap());
                 }

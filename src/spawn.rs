@@ -89,7 +89,6 @@ pub unsafe fn spawn_window(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut 
         let s = (*sc).s;
         let mut idx = (*sc).idx;
         let mut w: *mut window;
-        let mut wp = null_mut();
 
         spawn_log("spawn_window", sc);
 
@@ -98,14 +97,10 @@ pub unsafe fn spawn_window(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut 
         if (*sc).flags.intersects(spawn_flags::SPAWN_RESPAWN) {
             w = (*(*sc).wl).window;
             if !(*sc).flags.intersects(SPAWN_KILL) {
-                for wp_ in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr)
+                if tailq_foreach::<_, discr_entry>(&raw mut (*w).panes)
+                    .map(NonNull::as_ptr)
+                    .any(|wp| (*wp).fd != -1)
                 {
-                    wp = wp_;
-                    if (*wp).fd != -1 {
-                        break;
-                    }
-                }
-                if !wp.is_null() {
                     *cause = format_nul!("window {}:{} still active", (*s).name, (*(*sc).wl).idx,);
                     return null_mut();
                 }
@@ -190,7 +185,7 @@ pub unsafe fn spawn_window(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut 
         (*sc).flags |= SPAWN_NONOTIFY;
 
         // Spawn the pane.
-        wp = spawn_pane(sc, cause);
+        let wp = spawn_pane(sc, cause);
         if wp.is_null() {
             if !(*sc).flags.intersects(SPAWN_RESPAWN) {
                 winlink_remove(&raw mut (*s).windows, (*sc).wl);
@@ -202,7 +197,7 @@ pub unsafe fn spawn_window(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut 
         if !(*sc).flags.intersects(SPAWN_RESPAWN) {
             free_((*w).name);
             if !(*sc).name.is_null() {
-                (*w).name = format_single(item, cstr_to_str((*sc).name), c, s, null_mut(), null_mut());
+                (*w).name = format_single(item, &cstr_to_str((*sc).name), c, s, null_mut(), null_mut());
                 options_set_number((*w).options, "automatic-rename", 0);
             } else {
                 (*w).name = CString::new(default_window_name(w))
@@ -256,7 +251,7 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
             spawn_log("spawn_pane", sc);
 
             if !(*sc).cwd.is_null() {
-                cwd = format_single(item, cstr_to_str((*sc).cwd), c, (*target).s, null_mut(), null_mut());
+                cwd = format_single(item, &cstr_to_str((*sc).cwd), c, (*target).s, null_mut(), null_mut());
                 if *cwd != b'/' {
                     new_cwd =
                         format_nul!("{}/{}", _s(server_client_get_cwd(c, (*target).s)), _s(cwd));
@@ -292,6 +287,19 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
                 screen_reinit(&raw mut (*(*sc).wp0).base);
                 input_free((*(*sc).wp0).ictx);
                 (*(*sc).wp0).ictx = null_mut();
+
+                // The old buffer is gone and the new one starts empty, so
+                // offsets into the old buffer no longer mean anything. Reset
+                // them, and drop output control clients still had queued.
+                (*(*sc).wp0).offset.used = 0;
+                (*(*sc).wp0).base_offset = 0;
+                (*(*sc).wp0).pipe_offset.used = 0;
+                for loop_ in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+                    if (*loop_).flags.intersects(client_flag::CONTROL) {
+                        control_reset_pane(loop_, (*sc).wp0);
+                    }
+                }
+
                 new_wp = (*sc).wp0;
                 (*new_wp).flags &=
                     !(window_pane_flags::PANE_STATUSREADY | window_pane_flags::PANE_STATUSDRAWN);
@@ -462,7 +470,7 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
 
             // Child process. Change to the working directory or home if that
             // fails.
-            if std::env::set_current_dir(cstr_to_str((*new_wp).cwd)).is_ok() {
+            if std::env::set_current_dir(cstr_to_os((*new_wp).cwd)).is_ok() {
                 environ_set!(
                     child,
                     c!("PWD"),
@@ -471,14 +479,14 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
                     _s((*new_wp).cwd)
                 );
             } else if let Some(tmp) = find_home()
-                && std::env::set_current_dir(tmp.to_str().expect("TODO")).is_ok()
+                && std::env::set_current_dir(cstr_to_os(tmp.as_ptr().cast())).is_ok()
             {
                 environ_set!(
                     child,
                     c!("PWD"),
                     environ_flags::empty(),
                     "{}",
-                    tmp.to_str().unwrap()
+                    tmp.to_string_lossy()
                 );
             } else if std::env::set_current_dir(Path::new("/")).is_ok() {
                 environ_set!(child, c!("PWD"), environ_flags::empty(), "/");
@@ -500,10 +508,8 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
             } else {
                 now.c_cc[VERASE] = key as u8;
             }
-            #[cfg(feature = "iutf8")]
-            {
-                now.c_iflag |= IUTF8;
-            }
+            // Both supported targets (Linux, macOS) have IUTF8.
+            now.c_iflag |= crate::libc::IUTF8;
             if tcsetattr(STDIN_FILENO, TCSANOW, &now) != 0 {
                 _exit(1);
             }

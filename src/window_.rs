@@ -127,7 +127,7 @@ pub unsafe fn winlink_count(wwl: *mut winlinks) -> u32 {
 pub unsafe fn winlink_add(wwl: *mut winlinks, mut idx: i32) -> *mut winlink {
     unsafe {
         if idx < 0 {
-            idx = winlink_next_index(wwl, -idx - 1);
+            idx = winlink_next_index(wwl, !idx); // -idx - 1 without overflow at i32::MIN
             if idx == -1 {
                 return null_mut();
             }
@@ -1198,13 +1198,10 @@ pub unsafe fn window_pane_set_mode(
             return 1;
         }
 
-        let mut wme: *mut window_mode_entry = null_mut();
-        for wme_ in tailq_foreach(&raw mut (*wp).modes).map(NonNull::as_ptr) {
-            wme = wme_;
-            if (*wme).mode == mode {
-                break;
-            }
-        }
+        let mut wme: *mut window_mode_entry = tailq_foreach(&raw mut (*wp).modes)
+            .map(NonNull::as_ptr)
+            .find(|&wme| (*wme).mode == mode)
+            .unwrap_or(null_mut());
 
         if !wme.is_null() {
             tailq_remove::<_, ()>(&raw mut (*wp).modes, wme);
@@ -1365,6 +1362,7 @@ pub unsafe fn window_pane_search(
         }
 
         let mut i = 0;
+        let mut found = false;
         for j in 0..screen_size_y(s) {
             i = j;
 
@@ -1377,7 +1375,7 @@ pub unsafe fn window_pane_search(
             }
 
             log_debug!("{}: {}", "window_pane_search", _s(line));
-            let found = if regex == 0 {
+            found = if regex == 0 {
                 fnmatch(new, line, flags) == 0
             } else {
                 regexec(&r, line, 0, null_mut(), 0) == 0
@@ -1395,7 +1393,7 @@ pub unsafe fn window_pane_search(
             regfree(&raw mut r);
         }
 
-        if i == screen_size_y(s) {
+        if !found {
             return 0;
         }
 
@@ -1695,19 +1693,19 @@ pub unsafe fn winlink_clear_flags(wl: *mut winlink) {
 
 /// Shuffle window indexes up.
 pub unsafe fn winlink_shuffle_up(s: *mut session, mut wl: *mut winlink, before: bool) -> i32 {
-    if wl.is_null() {
-        return -1;
-    }
     unsafe {
+        if wl.is_null() || (*wl).idx == i32::MAX {
+            return -1;
+        }
         let idx = if before { (*wl).idx } else { (*wl).idx + 1 };
 
-        // Find the next free index.
+        // Find the next free index; last reaches INT_MAX if there is none.
         let mut last = idx;
-        for i in idx..i32::MAX {
-            last = i;
+        while last < i32::MAX {
             if winlink_find_by_index(&raw mut (*s).windows, last).is_null() {
                 break;
             }
+            last += 1;
         }
         if last == i32::MAX {
             return -1;

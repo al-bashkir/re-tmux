@@ -123,11 +123,11 @@ pub unsafe fn window_client_build(
                     let ca = (**itema).c;
                     let cb = (**itemb).c;
 
-                    (*cb)
+                    (*ca)
                         .tty
                         .sx
-                        .cmp(&(*ca).tty.sx)
-                        .then_with(|| (*cb).tty.sy.cmp(&(*ca).tty.sy))
+                        .cmp(&(*cb).tty.sx)
+                        .then_with(|| (*ca).tty.sy.cmp(&(*cb).tty.sy))
                         .then_with(|| i32_to_ordering(strcmp((*ca).name, (*cb).name)))
                         .maybe_reverse((*sort_crit).reversed)
                 });
@@ -154,14 +154,22 @@ pub unsafe fn window_client_build(
                         .maybe_reverse((*sort_crit).reversed)
                 });
             }
-            _ => {}
+            // C uses name order as the default and as the tie breaker.
+            Ok(window_client_sort_type::WINDOW_CLIENT_BY_NAME) | Err(_) => {
+                (*data).item_list.sort_by(|itema, itemb| {
+                    let ca = (**itema).c;
+                    let cb = (**itemb).c;
+
+                    i32_to_ordering(strcmp((*ca).name, (*cb).name)).maybe_reverse((*sort_crit).reversed)
+                });
+            }
         }
 
         for item in (*data).item_list.iter().copied() {
             let c = (*item).c;
 
             if !filter.is_null() {
-                let cp = format_single(null_mut(), cstr_to_str(filter), c, null_mut(), null_mut(), null_mut());
+                let cp = format_single(null_mut(), &cstr_to_str(filter), c, null_mut(), null_mut(), null_mut());
                 if !format_true(cp) {
                     free_(cp);
                     continue;
@@ -171,7 +179,7 @@ pub unsafe fn window_client_build(
 
             let text = format_single(
                 null_mut(),
-                cstr_to_str((*data).format),
+                &cstr_to_str((*data).format),
                 c,
                 null_mut(),
                 null_mut(),
@@ -182,7 +190,7 @@ pub unsafe fn window_client_build(
                 null_mut(),
                 item.cast(),
                 c as u64,
-                cstr_to_str((*c).name),
+                &cstr_to_str((*c).name),
                 text,
                 None,
             );
@@ -281,6 +289,7 @@ pub unsafe fn window_client_init(
 
         let data: *mut window_client_modedata =
             xcalloc1::<window_client_modedata>() as *mut window_client_modedata;
+        std::ptr::write(&raw mut (*data).item_list, Vec::new()); // xcalloc leaves a null Vec
         (*wme.as_ptr()).data = data.cast();
         (*data).wp = wp;
 
@@ -419,7 +428,7 @@ pub unsafe fn window_client_key(
                     c,
                     null_mut(),
                     (*data).command,
-                    cstr_to_str_((*(*item.as_ptr()).c).ttyname),
+                    cstr_to_str_((*(*item.as_ptr()).c).ttyname).as_deref(),
                 );
                 finished = true;
             }

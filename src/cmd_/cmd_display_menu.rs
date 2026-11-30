@@ -137,16 +137,13 @@ unsafe fn cmd_display_menu_get_position(
             for line_ in 0..lines {
                 line = line_;
                 let ranges = &raw mut (*tc).status.entries[line as usize].ranges;
-                for sr_ in tailq_foreach(ranges) {
-                    sr = sr_.as_ptr();
-                    if (*sr).type_ != style_range_type::STYLE_RANGE_WINDOW {
-                        continue;
-                    }
-                    if (*sr).argument == (*wl).idx as u32 {
-                        break;
-                    }
-                    continue;
-                }
+                sr = tailq_foreach(ranges)
+                    .map(std::ptr::NonNull::as_ptr)
+                    .find(|&sr| {
+                        (*sr).type_ == style_range_type::STYLE_RANGE_WINDOW
+                            && (*sr).argument == (*wl).idx as u32
+                    })
+                    .unwrap_or(null_mut());
                 if !sr.is_null() {
                     break;
                 }
@@ -364,7 +361,7 @@ unsafe fn cmd_display_menu_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         } else {
             xstrdup__("")
         };
-        let menu = Box::leak(menu_create(cstr_to_str(title)));
+        let menu = Box::leak(menu_create(&cstr_to_str(title)));
         free_(title);
 
         let mut i: u32 = 0;
@@ -385,7 +382,7 @@ unsafe fn cmd_display_menu_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
             i += 1;
 
             let menu_item: menu_item = menu_item {
-                name: Cow::Borrowed(cstr_to_str::<'static>(name)),
+                name: cstr_to_str::<'static>(name),
                 key: key_string_lookup_string(key),
                 command: SyncCharPtr::from_ptr(args_string(args, i)),
             };

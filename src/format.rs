@@ -631,15 +631,15 @@ pub unsafe fn format_cb_window_stack_index(ft: *mut format_tree) -> format_table
         let s = (*(*ft).wl).session;
 
         let mut idx: u32 = 0;
-        let mut wl = null_mut();
-        for wl_ in tailq_foreach::<_, discr_sentry>(&raw mut (*s).lastw).map(NonNull::as_ptr) {
-            wl = wl_;
+        let mut found = false;
+        for wl in tailq_foreach::<_, discr_sentry>(&raw mut (*s).lastw).map(NonNull::as_ptr) {
             idx += 1;
             if wl == (*ft).wl {
+                found = true;
                 break;
             }
         }
-        if wl.is_null() {
+        if !found {
             return "0".into();
         }
         format!("{idx}").into()
@@ -1611,7 +1611,7 @@ pub unsafe fn format_cb_config_files(_ft: *mut format_tree) -> format_table_type
     let mut s = String::new();
 
     for file in CFG_FILES.lock().unwrap().iter() {
-        s.push_str(file.to_str().expect("cfg_files invalid utf8"));
+        s.push_str(&file.to_string_lossy());
         s.push(',');
     }
 
@@ -3141,7 +3141,7 @@ pub unsafe fn format_merge(ft: *mut format_tree, from: *mut format_tree) {
     unsafe {
         for fe in rb_foreach(&raw mut (*from).tree).map(NonNull::as_ptr) {
             if !(*fe).value.is_null() {
-                format_add!(ft, cstr_to_str((*fe).key), "{}", _s((*fe).value));
+                format_add!(ft, &cstr_to_str((*fe).key), "{}", _s((*fe).value));
             }
         }
     }
@@ -3234,7 +3234,7 @@ pub unsafe fn format_each<T>(ft: *mut format_tree, cb: unsafe fn(&str, &str, *mu
         for fe in rb_foreach(&raw mut (*ft).tree).map(NonNull::as_ptr) {
             if (*fe).time != 0 {
                 let s = format!("{}", (*fe).time);
-                cb(cstr_to_str((*fe).key), &s, arg);
+                cb(&cstr_to_str((*fe).key), &s, arg);
             } else {
                 if let Some(fe_cb) = (*fe).cb
                     && (*fe).value.is_null()
@@ -3247,7 +3247,7 @@ pub unsafe fn format_each<T>(ft: *mut format_tree, cb: unsafe fn(&str, &str, *mu
                         format_table_type::Time(_timeval) => unreachable!("unreachable?"),
                     }
                 }
-                cb(cstr_to_str((*fe).key), cstr_to_str((*fe).value), arg);
+                cb(&cstr_to_str((*fe).key), &cstr_to_str((*fe).value), arg);
             }
         }
     }
@@ -3437,21 +3437,21 @@ fn format_find(
         let mut found = null_mut();
 
         'found: {
-            let mut o = options_parse_get(GLOBAL_OPTIONS, cstr_to_str(key), &raw mut idx, 0);
+            let mut o = options_parse_get(GLOBAL_OPTIONS, &cstr_to_str(key), &raw mut idx, 0);
             if o.is_null() && !(*ft).wp.is_null() {
-                o = options_parse_get((*(*ft).wp).options, cstr_to_str(key), &raw mut idx, 0);
+                o = options_parse_get((*(*ft).wp).options, &cstr_to_str(key), &raw mut idx, 0);
             }
             if o.is_null() && !(*ft).w.is_null() {
-                o = options_parse_get((*(*ft).w).options, cstr_to_str(key), &raw mut idx, 0);
+                o = options_parse_get((*(*ft).w).options, &cstr_to_str(key), &raw mut idx, 0);
             }
             if o.is_null() {
-                o = options_parse_get(GLOBAL_W_OPTIONS, cstr_to_str(key), &raw mut idx, 0);
+                o = options_parse_get(GLOBAL_W_OPTIONS, &cstr_to_str(key), &raw mut idx, 0);
             }
             if o.is_null() && !(*ft).s.is_null() {
-                o = options_parse_get((*(*ft).s).options, cstr_to_str(key), &raw mut idx, 0);
+                o = options_parse_get((*(*ft).s).options, &cstr_to_str(key), &raw mut idx, 0);
             }
             if o.is_null() {
-                o = options_parse_get(GLOBAL_S_OPTIONS, cstr_to_str(key), &raw mut idx, 0);
+                o = options_parse_get(GLOBAL_S_OPTIONS, &cstr_to_str(key), &raw mut idx, 0);
             }
             if !o.is_null() {
                 found = options_to_string(o, idx, 1);
@@ -3542,7 +3542,7 @@ fn format_find(
         let mut saved: *mut u8;
         if modifiers.intersects(format_modifiers::FORMAT_BASENAME) {
             saved = found;
-            found = xstrdup__(basename(cstr_to_str(saved)));
+            found = xstrdup__(basename(&cstr_to_str(saved)));
             free_(saved);
         }
         if modifiers.intersects(format_modifiers::FORMAT_DIRNAME) {
@@ -3574,10 +3574,16 @@ pub unsafe fn format_unescape(mut s: *const u8) -> *mut u8 {
             if *s == b'#' && *s.add(1) == b'{' {
                 brackets += 1;
             }
-            if brackets == 0 && *s == b'#' && !strchr(c!(",#{}:"), *s.add(1) as i32).is_null() {
+            // strchr also matches the NUL, so a trailing '#' must not skip it.
+            if brackets == 0
+                && *s == b'#'
+                && *s.add(1) != b'\0'
+                && !strchr(c!(",#{}:"), *s.add(1) as i32).is_null()
+            {
                 s = s.add(1);
                 *cp = *s;
                 cp = cp.add(1);
+                s = s.add(1);
                 continue;
             }
             if *s == b'}' {
@@ -3585,6 +3591,7 @@ pub unsafe fn format_unescape(mut s: *const u8) -> *mut u8 {
             }
             *cp = *s;
             cp = cp.add(1);
+            s = s.add(1);
         }
         *cp = b'\0';
         out
@@ -4519,7 +4526,7 @@ pub unsafe fn format_replace(
                 // Is this a colour?
                 if modifiers.intersects(format_modifiers::FORMAT_COLOUR) {
                     new = format_expand1(es, copy);
-                    c = colour_fromstring(cstr_to_str(new));
+                    c = colour_fromstring(&cstr_to_str(new));
                     value = if c == -1
                         || ({
                             c = colour_force_rgb(c);
@@ -4835,7 +4842,7 @@ pub unsafe fn format_replace(
                 format_log1!(es, __func__, "replacing with length: {}", _s(new));
             }
             if modifiers.intersects(format_modifiers::FORMAT_WIDTH) {
-                new = format_nul!("{}", format_width(cstr_to_str(value)));
+                new = format_nul!("{}", format_width(&cstr_to_str(value)));
                 free_(value);
                 value = new;
                 format_log1!(es, __func__, "replacing with width: {}", _s(new));
@@ -5164,7 +5171,7 @@ pub unsafe fn format_single_from_target(item: *mut cmdq_item, fmt: *const u8) ->
     unsafe {
         let tc = cmdq_get_target_client(item);
 
-        format_single_from_state(item, cstr_to_str(fmt), tc, cmdq_get_target(item))
+        format_single_from_state(item, &cstr_to_str(fmt), tc, cmdq_get_target(item))
     }
 }
 

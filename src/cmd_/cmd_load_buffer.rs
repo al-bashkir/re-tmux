@@ -63,7 +63,7 @@ unsafe fn cmd_load_buffer_done(
             if paste_set(
                 copy as _,
                 bsize,
-                cstr_to_str_((*cdata).name),
+                cstr_to_str_((*cdata).name).as_deref(),
                 &raw mut cause,
             ) != 0
             {

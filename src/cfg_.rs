@@ -79,7 +79,7 @@ pub fn start_cfg() {
 
         for file in CFG_FILES.lock().unwrap().iter() {
             load_cfg(
-                file.to_str().expect("cfg file isn't valid utf8"),
+                &file.to_string_lossy(),
                 c,
                 null_mut(),
                 null_mut(),

@@ -2172,14 +2172,10 @@ pub unsafe fn server_client_check_window_resize(w: *mut window) {
             return;
         }
 
-        let mut wl = null_mut();
-        for wl_ in tailq_foreach::<_, discr_wentry>(&raw mut (*w).winlinks) {
-            wl = wl_.as_ptr();
-            if (*(*wl).session).attached != 0 && (*(*wl).session).curw == wl {
-                break;
-            }
-        }
-        if wl.is_null() {
+        if !tailq_foreach::<_, discr_wentry>(&raw mut (*w).winlinks)
+            .map(NonNull::as_ptr)
+            .any(|wl| (*(*wl).session).attached != 0 && (*(*wl).session).curw == wl)
+        {
             return;
         }
 
@@ -2584,7 +2580,7 @@ pub unsafe fn server_client_check_exit(c: *mut client) {
             return;
         }
 
-        if (*c).flags.intersects(client_flag::CONTROL) {
+        if (*c).flags.intersects(client_flag::CONTROL) && !(*c).control_state.is_null() {
             control_discard(c);
             if control_all_done(c) == 0 {
                 return;
@@ -3085,7 +3081,7 @@ pub unsafe fn server_client_dispatch_identify(c: *mut client, imsg: *mut imsg) {
                     fatalx("bad MSG_IDENTIFY_FLAGS size");
                 }
                 memcpy__(&raw mut flags, data.cast());
-                (*c).flags |= client_flag::from_bits(flags as u64).expect("invalid identify flags");
+                (*c).flags |= client_flag::from_bits_truncate(flags as u64);
                 // log_debug("client %p IDENTIFY_FLAGS %#x", c, flags);
             }
             msgtype::MSG_IDENTIFY_LONGFLAGS => {
@@ -3093,8 +3089,7 @@ pub unsafe fn server_client_dispatch_identify(c: *mut client, imsg: *mut imsg) {
                     fatalx("bad MSG_IDENTIFY_LONGFLAGS size");
                 }
                 memcpy__(&raw mut longflags, data.cast());
-                (*c).flags |=
-                    client_flag::from_bits(longflags).expect("invalid identify longflags");
+                (*c).flags |= client_flag::from_bits_truncate(longflags);
                 // log_debug("client %p IDENTIFY_LONGFLAGS %#llx", c, (unsigned long long)longflags);
             }
             msgtype::MSG_IDENTIFY_TERM => {
@@ -3176,6 +3171,9 @@ pub unsafe fn server_client_dispatch_identify(c: *mut client, imsg: *mut imsg) {
         }
         (*c).flags |= client_flag::IDENTIFIED;
 
+        if (*c).ttyname.is_null() {
+            (*c).ttyname = xstrdup(c!("")).as_ptr();
+        }
         let name = if *(*c).ttyname != b'\0' {
             xstrdup((*c).ttyname).as_ptr()
         } else {

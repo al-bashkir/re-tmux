@@ -2772,11 +2772,14 @@ pub(crate) fn i32_to_ordering(value: i32) -> std::cmp::Ordering {
     }
 }
 
-pub(crate) unsafe fn cstr_to_str<'a>(ptr: *const u8) -> &'a str {
+pub(crate) unsafe fn cstr_to_str<'a>(ptr: *const u8) -> Cow<'a, str> {
     unsafe { cstr_to_str_(ptr).unwrap() }
 }
 
-pub(crate) unsafe fn cstr_to_str_<'a>(ptr: *const u8) -> Option<&'a str> {
+/// C strings hold bytes, not always UTF-8 (argv, shell output, pane
+/// titles). Borrow valid UTF-8; copy anything else with U+FFFD for each
+/// bad sequence, so bad bytes never panic the server.
+pub(crate) unsafe fn cstr_to_str_<'a>(ptr: *const u8) -> Option<Cow<'a, str>> {
     unsafe {
         if ptr.is_null() {
             return None;
@@ -2785,8 +2788,15 @@ pub(crate) unsafe fn cstr_to_str_<'a>(ptr: *const u8) -> Option<&'a str> {
 
         let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), len);
 
-        Some(std::str::from_utf8(bytes).expect("bad cstr_to_str"))
+        Some(String::from_utf8_lossy(bytes))
     }
+}
+
+/// The raw bytes as an `OsStr`, for paths and environment values, which must
+/// not change (`cstr_to_str` would replace bytes that are not UTF-8).
+pub(crate) unsafe fn cstr_to_os<'a>(ptr: *const u8) -> &'a std::ffi::OsStr {
+    use std::os::unix::ffi::OsStrExt as _;
+    unsafe { std::ffi::OsStr::from_bytes(CStr::from_ptr(ptr.cast()).to_bytes()) }
 }
 
 // ideally we could just use c string literal until we transition to &str everywhere

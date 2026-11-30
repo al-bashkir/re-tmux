@@ -54,18 +54,15 @@ pub unsafe fn cmd_find_inside_pane(c: *mut client) -> *mut window_pane {
             return null_mut();
         }
 
-        let mut wp: *mut window_pane = null_mut();
-        for wp_ in rb_foreach(&raw mut ALL_WINDOW_PANES) {
-            wp = wp_.as_ptr();
-            if (*wp).fd != -1 && strcmp((*wp).tty.as_ptr(), (*c).ttyname) == 0 {
-                break;
-            }
-        }
+        let mut wp: *mut window_pane = rb_foreach(&raw mut ALL_WINDOW_PANES)
+            .map(NonNull::as_ptr)
+            .find(|&wp| (*wp).fd != -1 && strcmp((*wp).tty.as_ptr(), (*c).ttyname) == 0)
+            .unwrap_or(null_mut());
 
         if wp.is_null() {
             let envent = environ_find((*c).environ, c!("TMUX_PANE"));
             if !envent.is_null() {
-                wp = window_pane_find_by_id_str(cstr_to_str(transmute_ptr((*envent).value)));
+                wp = window_pane_find_by_id_str(&cstr_to_str(transmute_ptr((*envent).value)));
             }
         }
         if !wp.is_null() {
@@ -1371,32 +1368,29 @@ pub unsafe fn cmd_find_client(
         // Trim a single trailing colon if any.
         let copy = target.strip_suffix(':').unwrap_or(target);
 
-        let mut c = null_mut();
         // Check name and path of each client.
-        for c_ in tailq_foreach(&raw mut CLIENTS) {
-            c = c_.as_ptr();
-            if (*c).session.is_null() {
-                continue;
-            }
-            if streq_((*c).name, copy) {
-                break;
-            }
+        let c: *mut client = tailq_foreach(&raw mut CLIENTS)
+            .map(NonNull::as_ptr)
+            .find(|&c| {
+                if (*c).session.is_null() {
+                    return false;
+                }
+                if streq_((*c).name, copy) {
+                    return true;
+                }
 
-            if *(*c).ttyname == b'\0' {
-                continue;
-            }
-            if streq_((*c).ttyname, copy) {
-                break;
-            }
-            if libc::strncmp((*c).ttyname, _PATH_DEV, SIZEOF_PATH_DEV - 1) != 0 {
-                continue;
-            }
-            if streq_((*c).ttyname.add(SIZEOF_PATH_DEV - 1), copy) {
-                break;
-            }
-
-            continue;
-        }
+                if *(*c).ttyname == b'\0' {
+                    return false;
+                }
+                if streq_((*c).ttyname, copy) {
+                    return true;
+                }
+                if libc::strncmp((*c).ttyname, _PATH_DEV, SIZEOF_PATH_DEV - 1) != 0 {
+                    return false;
+                }
+                streq_((*c).ttyname.add(SIZEOF_PATH_DEV - 1), copy)
+            })
+            .unwrap_or(null_mut());
 
         if c.is_null() && quiet == 0 {
             cmdq_error!(item, "can't find client: {}", copy);

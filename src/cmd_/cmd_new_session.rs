@@ -106,7 +106,7 @@ unsafe fn cmd_new_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
             let mut newname = None;
             tmp = args_get_(args, 's');
             if !tmp.is_null() {
-                name = format_single(item, cstr_to_str(tmp), c, null_mut(), null_mut(), null_mut());
+                name = format_single(item, &cstr_to_str(tmp), c, null_mut(), null_mut(), null_mut());
                 newname = session_check_name(name);
                 if newname.is_none() {
                     cmdq_error!(item, "invalid session: {}", _s(name));
@@ -146,7 +146,7 @@ unsafe fn cmd_new_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
             if !group.is_null() {
                 groupwith = (*target).s;
                 sg = if groupwith.is_null() {
-                    session_group_find(cstr_to_str(group))
+                    session_group_find(&cstr_to_str(group))
                 } else {
                     session_group_contains(groupwith)
                 };
@@ -182,7 +182,7 @@ unsafe fn cmd_new_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
             // Get the new session working directory.
             tmp = args_get_(args, 'c');
             cwd = if !tmp.is_null() {
-                format_single(item, cstr_to_str(tmp), c, null_mut(), null_mut(), null_mut())
+                format_single(item, &cstr_to_str(tmp), c, null_mut(), null_mut(), null_mut())
             } else {
                 xstrdup(server_client_get_cwd(c, null_mut())).as_ptr()
             };
@@ -334,7 +334,7 @@ unsafe fn cmd_new_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
                         sg = session_group_new(&(*groupwith).name);
                         session_group_add(sg, groupwith);
                     } else {
-                        sg = session_group_new(cstr_to_str(group));
+                        sg = session_group_new(&cstr_to_str(group));
                     }
                 }
                 session_group_add(sg, s);
@@ -368,7 +368,7 @@ unsafe fn cmd_new_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
                 if template.is_null() {
                     template = NEW_SESSION_TEMPLATE;
                 }
-                cp = format_single(item, cstr_to_str(template), c, s, (*s).curw, null_mut());
+                cp = format_single(item, &cstr_to_str(template), c, s, (*s).curw, null_mut());
                 cmdq_print!(item, "{}", _s(cp));
                 free_(cp);
             }

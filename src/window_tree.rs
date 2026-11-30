@@ -227,7 +227,7 @@ unsafe fn window_tree_build_pane(
         (*item).pane = (*wp).id as i32;
 
         let text: *mut u8 =
-            format_single(null_mut(), cstr_to_str((*data.as_ptr()).format), null_mut(), s, wl, wp);
+            format_single(null_mut(), &cstr_to_str((*data.as_ptr()).format), null_mut(), s, wl, wp);
         let name = format_nul!("{idx}");
 
         mode_tree_add(
@@ -235,7 +235,7 @@ unsafe fn window_tree_build_pane(
             parent,
             item.cast(),
             wp as u64,
-            cstr_to_str(name),
+            &cstr_to_str(name),
             text,
             None,
         );
@@ -292,7 +292,7 @@ unsafe fn window_tree_build_window(
 
             text = format_single(
                 null_mut(),
-                cstr_to_str((*data.as_ptr()).format),
+                &cstr_to_str((*data.as_ptr()).format),
                 null_mut(),
                 s,
                 wl,
@@ -310,7 +310,7 @@ unsafe fn window_tree_build_window(
                 parent,
                 item.cast(),
                 wl as u64,
-                cstr_to_str(name),
+                &cstr_to_str(name),
                 text,
                 Some(expanded),
             );
@@ -322,7 +322,7 @@ unsafe fn window_tree_build_window(
                 break 'empty;
             }
             if tailq_next::<_, window_pane, discr_entry>(wp).is_null() {
-                if !window_tree_filter_pane(s, wl, wp, cstr_to_str_(filter)) {
+                if !window_tree_filter_pane(s, wl, wp, cstr_to_str_(filter).as_deref()) {
                     break 'empty;
                 }
                 return 1;
@@ -334,7 +334,7 @@ unsafe fn window_tree_build_window(
             for wp in
                 tailq_foreach::<_, discr_entry>(&raw mut (*(*wl).window).panes).map(NonNull::as_ptr)
             {
-                if !window_tree_filter_pane(s, wl, wp, cstr_to_str_(filter)) {
+                if !window_tree_filter_pane(s, wl, wp, cstr_to_str_(filter).as_deref()) {
                     continue;
                 }
                 l = xreallocarray_(l, n as usize + 1).as_ptr();
@@ -396,7 +396,7 @@ unsafe fn window_tree_build_session(
 
         let text = format_single(
             null_mut(),
-            cstr_to_str((*data).format),
+            &cstr_to_str((*data).format),
             null_mut(),
             s,
             null_mut(),
@@ -423,7 +423,12 @@ unsafe fn window_tree_build_session(
             n += 1;
         }
 
-        let winlink_list = std::slice::from_raw_parts_mut(l, n);
+        // l is NULL when n == 0
+        let winlink_list: &mut [*mut winlink] = if n == 0 {
+            &mut []
+        } else {
+            std::slice::from_raw_parts_mut(l, n)
+        };
         match window_tree_sort_type::try_from((*sort_crit).field as i32) {
             Ok(window_tree_sort_type::WINDOW_TREE_BY_INDEX) => {
                 winlink_list.sort_by(|a, b| {
@@ -434,8 +439,8 @@ unsafe fn window_tree_build_session(
                 winlink_list.sort_by(|a, b| {
                     let wa = (**a).window;
                     let wb = (**b).window;
-                    timer::new(&raw const (*wa).activity_time)
-                        .cmp(&timer::new(&raw const (*wb).activity_time))
+                    timer::new(&raw const (*wb).activity_time)
+                        .cmp(&timer::new(&raw const (*wa).activity_time))
                         .then_with(|| i32_to_ordering(libc::strcmp((*wa).name, (*wb).name)))
                         .maybe_reverse((*sort_crit).reversed)
                 });
@@ -506,7 +511,12 @@ unsafe fn window_tree_build(
             n += 1;
         }
 
-        let session_list = std::slice::from_raw_parts_mut(l, n as usize);
+        // l is NULL when n == 0
+        let session_list: &mut [*mut session] = if n == 0 {
+            &mut []
+        } else {
+            std::slice::from_raw_parts_mut(l, n as usize)
+        };
         match window_tree_sort_type::try_from((*sort_crit).field as i32) {
             Ok(window_tree_sort_type::WINDOW_TREE_BY_INDEX) => {
                 session_list.sort_by(|a, b| {
@@ -516,8 +526,8 @@ unsafe fn window_tree_build(
             }
             Ok(window_tree_sort_type::WINDOW_TREE_BY_TIME) => {
                 session_list.sort_by(|a, b| {
-                    timer::new(&raw const (**a).activity_time)
-                        .cmp(&timer::new(&raw const (**b).activity_time))
+                    timer::new(&raw const (**b).activity_time)
+                        .cmp(&timer::new(&raw const (**a).activity_time))
                         .then_with(|| (**a).name.cmp(&(**b).name))
                         .maybe_reverse((*sort_crit).reversed)
                 });
@@ -951,7 +961,7 @@ unsafe fn window_tree_search(
             window_tree_type::WINDOW_TREE_NONE => return false,
             window_tree_type::WINDOW_TREE_SESSION => {
                 if let Some(s) = s {
-                    return (*s.as_ptr()).name.find(cstr_to_str(ss)).is_some();
+                    return (*s.as_ptr()).name.find(&*cstr_to_str(ss)).is_some();
                 }
             }
             window_tree_type::WINDOW_TREE_WINDOW => {

@@ -352,7 +352,7 @@ pub unsafe fn args_copy_copy_value(
                 let mut expanded = xstrdup((*from).union_.string).as_ptr();
                 for i in 0..argc {
                     let s =
-                        cmd_template_replace(expanded, cstr_to_str_(*argv.add(i as usize)), i + 1);
+                        cmd_template_replace(expanded, cstr_to_str_(*argv.add(i as usize)).as_deref(), i + 1);
                     free_(expanded);
                     expanded = s;
                 }
@@ -801,7 +801,7 @@ pub unsafe fn args_make_commands_prepare<'a>(
         let mut file = null();
         cmd_get_source(self_, &raw mut file, &(*state).pi.line);
         if !file.is_null() {
-            (*state).pi.file = Some(cstr_to_str(xstrdup(file).as_ptr()));
+            (*state).pi.file = Some(cstr_to_str(file).into_owned().leak());
         }
         (*state).pi.c = tc;
         if !(*state).pi.c.is_null() {
@@ -833,7 +833,7 @@ pub unsafe fn args_make_commands(
         log_debug!("{}: {}", __func__, _s(cmd));
         cmd_log_argv!(argc, argv, "args_make_commands");
         for i in 0..argc {
-            let new_cmd = cmd_template_replace(cmd, cstr_to_str_(*argv.add(i as usize)), i + 1);
+            let new_cmd = cmd_template_replace(cmd, cstr_to_str_(*argv.add(i as usize)).as_deref(), i + 1);
             log_debug!(
                 "{}: %%{} {}: {}",
                 __func__,
@@ -846,7 +846,7 @@ pub unsafe fn args_make_commands(
         }
         log_debug!("{}: {}", __func__, _s(cmd));
 
-        let pr = cmd_parse_from_string(cstr_to_str(cmd), Some(&(*state).pi));
+        let pr = cmd_parse_from_string(&cstr_to_str(cmd), Some(&(*state).pi));
         free_(cmd);
 
         match pr {

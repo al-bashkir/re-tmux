@@ -260,7 +260,8 @@ pub unsafe fn window_copy_clone_screen(
 
         let mut sy = screen_hsize(src) + screen_size_y(src);
         if trim != 0 {
-            while sy > screen_hsize(src) {
+            // Keep at least one line, as upstream master does.
+            while sy > screen_hsize(src) + 1 {
                 gl = grid_peek_line((*src).grid, sy - 1);
                 if (*gl).cellused != 0 {
                     break;
@@ -918,7 +919,7 @@ pub unsafe fn window_copy_expand_search_string(cs: *mut window_copy_cmd_state) -
         if args_has((*cs).args, 'F') {
             let expanded = format_single(
                 null_mut(),
-                cstr_to_str(ss),
+                &cstr_to_str(ss),
                 null_mut(),
                 null_mut(),
                 null_mut(),
@@ -1063,13 +1064,13 @@ pub unsafe fn window_copy_do_copy_end_of_line(
 
         if pipe != 0 {
             if count == 3 {
-                prefix = format_single(null_mut(), cstr_to_str(arg2), c, s, wl, wp);
+                prefix = format_single(null_mut(), &cstr_to_str(arg2), c, s, wl, wp);
             }
             if !s.is_null() && count > 1 && *arg1 != b'\0' {
-                command = format_single(null_mut(), cstr_to_str(arg1), c, s, wl, wp);
+                command = format_single(null_mut(), &cstr_to_str(arg1), c, s, wl, wp);
             }
         } else if count == 2 {
-            prefix = format_single(null_mut(), cstr_to_str(arg1), c, s, wl, wp);
+            prefix = format_single(null_mut(), &cstr_to_str(arg1), c, s, wl, wp);
         }
 
         let ocx = (*data).cx;
@@ -1155,13 +1156,13 @@ pub unsafe fn window_copy_do_copy_line(
 
         if pipe != 0 {
             if count == 3 {
-                prefix = format_single(null_mut(), cstr_to_str(arg2), c, s, wl, wp);
+                prefix = format_single(null_mut(), &cstr_to_str(arg2), c, s, wl, wp);
             }
             if !s.is_null() && count > 1 && *arg1 != b'\0' {
-                command = format_single(null_mut(), cstr_to_str(arg1), c, s, wl, wp);
+                command = format_single(null_mut(), &cstr_to_str(arg1), c, s, wl, wp);
             }
         } else if count == 2 {
-            prefix = format_single(null_mut(), cstr_to_str(arg1), c, s, wl, wp);
+            prefix = format_single(null_mut(), &cstr_to_str(arg1), c, s, wl, wp);
         }
 
         let ocx = (*data).cx;
@@ -1237,7 +1238,7 @@ pub unsafe fn window_copy_cmd_copy_selection_no_clear(
         let arg1 = args_string((*cs).args, 1);
 
         if !arg1.is_null() {
-            prefix = format_single(null_mut(), cstr_to_str(arg1), c, s, wl, wp);
+            prefix = format_single(null_mut(), &cstr_to_str(arg1), c, s, wl, wp);
         }
 
         if !s.is_null() {
@@ -2331,11 +2332,11 @@ pub unsafe fn window_copy_cmd_copy_pipe_no_clear(
         let arg2 = args_string((*cs).args, 2);
 
         if !arg2.is_null() {
-            prefix = format_single(null_mut(), cstr_to_str(arg2), c, s, wl, wp);
+            prefix = format_single(null_mut(), &cstr_to_str(arg2), c, s, wl, wp);
         }
 
         if !s.is_null() && !arg1.is_null() && *arg1 != b'\0' {
-            command = format_single(null_mut(), cstr_to_str(arg1), c, s, wl, wp);
+            command = format_single(null_mut(), &cstr_to_str(arg1), c, s, wl, wp);
         }
         window_copy_copy_pipe(wme, s, prefix, command);
         free_(command);
@@ -2380,7 +2381,7 @@ pub unsafe fn window_copy_cmd_pipe_no_clear(
         let arg1 = args_string((*cs).args, 1);
 
         if !s.is_null() && !arg1.is_null() && *arg1 != b'\0' {
-            command = format_single(null_mut(), cstr_to_str(arg1), c, s, wl, wp);
+            command = format_single(null_mut(), &cstr_to_str(arg1), c, s, wl, wp);
         }
         window_copy_pipe(wme, s, command);
         free_(command);
@@ -3556,8 +3557,7 @@ pub unsafe fn window_copy_search_lr(
         let endline = (*gd).hsize + (*gd).sy - 1;
         for ax in first..last {
             let mut bx = 0;
-            for bx_ in 0..(*sgd).sx {
-                bx = bx_;
+            while bx < (*sgd).sx {
                 let mut px = ax + bx;
                 let mut pywrap = py;
                 // Wrap line.
@@ -3577,6 +3577,7 @@ pub unsafe fn window_copy_search_lr(
                 if !matched {
                     break;
                 }
+                bx += 1;
             }
             if bx == (*sgd).sx {
                 *ppx = ax;
@@ -3603,8 +3604,7 @@ pub unsafe fn window_copy_search_rl(
         let mut ax = last;
         while ax > first {
             let mut bx = 0;
-            for bx_ in 0..(*sgd).sx {
-                bx = bx_;
+            while bx < (*sgd).sx {
                 let mut px = ax - 1 + bx;
                 let mut pywrap = py;
                 // Wrap line.
@@ -3624,6 +3624,7 @@ pub unsafe fn window_copy_search_rl(
                 if !matched {
                     break;
                 }
+                bx += 1;
             }
             if bx == (*sgd).sx {
                 *ppx = ax - 1;
@@ -4277,7 +4278,7 @@ pub unsafe fn window_copy_move_after_search_mark(
             && *(*data).searchmark.add(start as usize) != 0
         {
             while let Ok(at) = window_copy_search_mark_at(data, *fx, *fy) {
-                if (*data).searchmark.add(at as usize) != (*data).searchmark.add(start as usize) {
+                if *(*data).searchmark.add(at as usize) != *(*data).searchmark.add(start as usize) {
                     break;
                 }
                 // Stop if not wrapping and at the end of the grid.
@@ -4411,7 +4412,7 @@ pub unsafe fn window_copy_search(
                 if keys == Ok(modekey::MODEKEY_EMACS) {
                     window_copy_move_after_search_mark(data, &raw mut fx, &raw mut fy, wrapflag);
                     (*data).cx = fx;
-                    (*data).cy = fy - screen_hsize((*data).backing) + (*data).oy;
+                    (*data).cy = fy + (*data).oy - screen_hsize((*data).backing);
                 }
             } else {
                 // When searching backward, position the cursor at the
@@ -4423,7 +4424,7 @@ pub unsafe fn window_copy_search(
                             == *(*data).searchmark.add(start as usize)
                     {
                         (*data).cx = fx;
-                        (*data).cy = fy - screen_hsize((*data).backing) + (*data).oy;
+                        (*data).cy = fy + (*data).oy - screen_hsize((*data).backing);
                         if at == 0 {
                             break;
                         }
@@ -4768,7 +4769,7 @@ pub unsafe fn window_copy_match_at_cursor(data: *mut window_copy_mode_data) -> O
             grid_get_cell(gd, px, (*gd).hsize + py - (*data).oy, &raw mut gc);
             buf.extend(gc.data.initialized_slice());
         }
-        Some(String::from_utf8(buf).unwrap())
+        Some(String::from_utf8_lossy(&buf).into_owned())
     }
 }
 
@@ -6288,7 +6289,7 @@ pub unsafe fn window_copy_cursor_prompt(
             if line == end_line {
                 return;
             }
-            line += add as u32;
+            line = line.wrapping_add_signed(add);
 
             if (*grid_get_line(gd, line)).flags.intersects(line_flag) {
                 break;
