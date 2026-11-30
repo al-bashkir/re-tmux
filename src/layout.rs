@@ -1178,18 +1178,10 @@ pub unsafe fn layout_spread_cell(w: *mut window, parent: *mut layout_cell) -> c_
         let status: pane_status = (options_get_number_((*w).options, "pane-border-status") as i32)
             .try_into()
             .unwrap();
-        let scrollbars = options_get_number_((*w).options, "pane-scrollbars");
 
         // Calculate available size
         let size = match (*parent).type_ {
-            layout_type::LAYOUT_LEFTRIGHT => {
-                if scrollbars != 0 {
-                    let (sb_w, sb_pad) = layout_scrollbar_size((*w).active);
-                    (*parent).sx.wrapping_sub(sb_w).wrapping_add(sb_pad)
-                } else {
-                    (*parent).sx
-                }
-            }
+            layout_type::LAYOUT_LEFTRIGHT => (*parent).sx,
             layout_type::LAYOUT_TOPBOTTOM => {
                 if layout_add_horizontal_border(w, parent, status) {
                     (*parent).sy - 1
