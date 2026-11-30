@@ -1293,6 +1293,200 @@ pub unsafe fn layout_spread_cell(w: *mut window, parent: *mut layout_cell) -> c_
     }
 }
 
+/// Get a new tiled cell by splitting the pane `wp` as the arguments of new-pane and split-window
+/// say. Return null with `cause` set (the caller frees it) if there is none.
+pub unsafe fn layout_get_tiled_cell(
+    item: *mut cmdq_item,
+    args: *mut args,
+    w: *mut window,
+    wp: *mut window_pane,
+    mut flags: spawn_flags,
+    cause: *mut *mut u8,
+) -> *mut layout_cell {
+    unsafe {
+        let mut error: *mut u8 = null_mut();
+        let mut size: i32 = -1;
+        let mut curval: u32 = 0;
+
+        if window_pane_is_floating(wp) {
+            *cause = xstrdup_(c"can't split a floating pane").as_ptr();
+            return null_mut();
+        }
+
+        let type_ = if args_has(args, 'h') {
+            layout_type::LAYOUT_LEFTRIGHT
+        } else {
+            layout_type::LAYOUT_TOPBOTTOM
+        };
+
+        if args_has(args, 'l') || args_has(args, 'p') {
+            curval = match (args_has(args, 'f'), type_) {
+                (true, layout_type::LAYOUT_TOPBOTTOM) => (*w).sy,
+                (true, _) => (*w).sx,
+                (false, layout_type::LAYOUT_TOPBOTTOM) => (*wp).sy,
+                (false, _) => (*wp).sx,
+            };
+        }
+
+        if args_has(args, 'l') {
+            size = args_percentage_and_expand(
+                args,
+                b'l',
+                0,
+                i32::MAX as i64,
+                curval as i64,
+                item,
+                &raw mut error,
+            ) as i32;
+        } else if args_has(args, 'p') {
+            size = args_strtonum_and_expand(args, b'p', 0, 100, item, &raw mut error) as i32;
+            if error.is_null() {
+                size = (curval as i64 * size as i64 / 100) as i32;
+            }
+        }
+        if !error.is_null() {
+            *cause = format_nul!("invalid tiled geometry {}", _s(error));
+            free_(error);
+            return null_mut();
+        }
+
+        if args_has(args, 'b') {
+            flags |= SPAWN_BEFORE;
+        }
+        if args_has(args, 'f') {
+            flags |= SPAWN_FULLSIZE;
+        }
+
+        window_push_zoom(w, true, args_has(args, 'Z'));
+        let lc = layout_split_pane(wp, type_, size, flags);
+        if lc.is_null() {
+            *cause = xstrdup_(c"no space for a new pane").as_ptr();
+        }
+        lc
+    }
+}
+
+/// Get a new floating cell: `lc` if the caller has one, else a new cell, with the size and the
+/// position from the arguments of new-pane. Floating cells are not in the tree of the window (no
+/// parent). Return null with `cause` set (the caller frees it) if an argument is not valid.
+pub unsafe fn layout_get_floating_cell(
+    item: *mut cmdq_item,
+    args: *mut args,
+    w: *mut window,
+    mut lc: *mut layout_cell,
+    cause: *mut *mut u8,
+) -> *mut layout_cell {
+    unsafe {
+        let mut new = false;
+        let mut error: *mut u8 = null_mut();
+
+        if lc.is_null() {
+            lc = layout_create_cell(null_mut());
+            new = true;
+        }
+
+        let (mut sx, mut sy) = ((*lc).sx, (*lc).sy);
+        let (mut ox, mut oy) = ((*lc).xoff, (*lc).yoff);
+
+        'error: {
+            // The values are 0 to USHRT_MAX, so they fit.
+            if args_has(args, 'x') {
+                sx = args_percentage_and_expand(
+                    args,
+                    b'x',
+                    0,
+                    u16::MAX as i64,
+                    (*w).sx as i64,
+                    item,
+                    &raw mut error,
+                ) as u32;
+                if !error.is_null() {
+                    break 'error;
+                }
+            }
+            if args_has(args, 'y') {
+                sy = args_percentage_and_expand(
+                    args,
+                    b'y',
+                    0,
+                    u16::MAX as i64,
+                    (*w).sy as i64,
+                    item,
+                    &raw mut error,
+                ) as u32;
+                if !error.is_null() {
+                    break 'error;
+                }
+            }
+            if args_has(args, 'X') {
+                ox = args_percentage_and_expand(
+                    args,
+                    b'X',
+                    0,
+                    u16::MAX as i64,
+                    (*w).sx as i64,
+                    item,
+                    &raw mut error,
+                ) as i32;
+                if !error.is_null() {
+                    break 'error;
+                }
+            }
+            if args_has(args, 'Y') {
+                oy = args_percentage_and_expand(
+                    args,
+                    b'Y',
+                    0,
+                    u16::MAX as i64,
+                    (*w).sy as i64,
+                    item,
+                    &raw mut error,
+                ) as i32;
+                if !error.is_null() {
+                    break 'error;
+                }
+            }
+
+            // A new cell has the unset values: a half of the window wide, a quarter high and a
+            // step right and down from the last pane.
+            if sx == u32::MAX {
+                sx = (*w).sx / 2;
+            }
+            if sy == u32::MAX {
+                sy = (*w).sy / 4;
+            }
+            if ox == i32::MAX {
+                ox = if (*w).last_new_pane_x == 0 || (*w).last_new_pane_x > (*w).sx {
+                    4
+                } else {
+                    (*w).last_new_pane_x as i32 + 4
+                };
+                (*w).last_new_pane_x = ox as u32;
+            }
+            if oy == i32::MAX {
+                oy = if (*w).last_new_pane_y == 0 || (*w).last_new_pane_y > (*w).sy {
+                    2
+                } else {
+                    (*w).last_new_pane_y as i32 + 2
+                };
+                (*w).last_new_pane_y = oy as u32;
+            }
+            layout_set_size(lc, sx, sy, ox, oy);
+            (*lc).flags |= LAYOUT_CELL_FLOATING;
+
+            return lc;
+        }
+
+        // error:
+        *cause = format_nul!("invalid floating pane geometry {}", _s(error));
+        free_(error);
+        if new {
+            layout_destroy_cell(w, lc, &raw mut (*w).layout_root);
+        }
+        null_mut()
+    }
+}
+
 /// Spread out a pane and its parent cells
 pub unsafe fn layout_spread_out(wp: *mut window_pane) {
     unsafe {

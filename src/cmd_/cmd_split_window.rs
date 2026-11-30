@@ -44,85 +44,6 @@ pub static CMD_SPLIT_WINDOW_ENTRY: cmd_entry = cmd_entry {
     source: cmd_entry_flag::zeroed(),
 };
 
-unsafe fn cmd_split_window_get_floating_cell(
-    item: *mut cmdq_item,
-    args: *mut args,
-    w: *mut window,
-) -> *mut layout_cell {
-    unsafe {
-        let mut cause = null_mut();
-        let (mut x, mut y, mut sx, mut sy) = (0, 0, 0, 0);
-
-        if window_pane_floating_geometry(
-            w,
-            &raw mut x,
-            &raw mut y,
-            &raw mut sx,
-            &raw mut sy,
-            item,
-            args,
-            &raw mut cause,
-        ) != 0
-        {
-            cmdq_error!(item, "invalid floating pane geometry {}", _s(cause));
-            free_(cause);
-            return null_mut();
-        }
-
-        // Floating panes sit in layout cells which are not in the layout_root tree so we call it
-        // with parent == NULL.
-        let lc = layout_create_cell(null_mut());
-        (*lc).xoff = x as i32;
-        (*lc).yoff = y as i32;
-        (*lc).sx = sx;
-        (*lc).sy = sy;
-
-        lc
-    }
-}
-
-unsafe fn cmd_split_window_get_tiled_cell(
-    item: *mut cmdq_item,
-    args: *mut args,
-    w: *mut window,
-    wp: *mut window_pane,
-    mut flags: spawn_flags,
-) -> *mut layout_cell {
-    unsafe {
-        let mut type_ = layout_type::LAYOUT_TOPBOTTOM;
-        let mut cause = null_mut();
-        let mut size = 0;
-
-        if window_pane_is_floating(wp) {
-            cmdq_error!(item, "can't split a floating pane");
-            return null_mut();
-        }
-
-        if window_pane_tiled_geometry(
-            w,
-            wp,
-            &raw mut size,
-            &raw mut flags,
-            &raw mut type_,
-            item,
-            args,
-            &raw mut cause,
-        ) != 0
-        {
-            cmdq_error!(item, "invalid tiled geometry {}", _s(cause));
-            free_(cause);
-            return null_mut();
-        }
-
-        window_push_zoom((*wp).window, true, args_has(args, 'Z'));
-        let lc = layout_split_pane(wp, type_, size, flags);
-        if lc.is_null() {
-            cmdq_error!(item, "no space for new pane");
-        }
-        lc
-    }
-}
-
 /// Set the styles and what happens on exit for a new pane from -s, -S, -R, -k and -m. Return false
 /// (after an error) if a style is not valid.
 unsafe fn cmd_split_window_set_options(
@@ -221,11 +142,13 @@ unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         }
 
         let lc = if is_floating {
-            cmd_split_window_get_floating_cell(item, args, w)
+            layout_get_floating_cell(item, args, w, null_mut(), &raw mut cause)
         } else {
-            cmd_split_window_get_tiled_cell(item, args, w, wp, flags)
+            layout_get_tiled_cell(item, args, w, wp, flags, &raw mut cause)
         };
         if lc.is_null() {
+            cmdq_error!(item, "{}", _s(cause));
+            free_(cause);
             return cmd_retval::CMD_RETURN_ERROR;
         }
 
