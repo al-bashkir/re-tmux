@@ -2090,8 +2090,10 @@ pub unsafe fn format_cb_pane_bottom(ft: *mut format_tree) -> format_table_type {
 /// Callback for `pane_dead`.
 pub unsafe fn format_cb_pane_dead(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            if (*(*ft).wp).fd == -1 {
+        let wp = (*ft).wp;
+
+        if !wp.is_null() {
+            if (*wp).fd == -1 && (*wp).flags.intersects(window_pane_flags::PANE_STATUSREADY) {
                 return "1".into();
             }
             return "0".into();
