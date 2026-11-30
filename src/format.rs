@@ -4064,6 +4064,18 @@ pub unsafe fn format_choose(
     }
 }
 
+/// Check format has not taken too long.
+unsafe fn format_check_time(es: *mut format_expand_state) -> bool {
+    unsafe {
+        let t = get_timer().wrapping_sub((*es).start_time);
+        if t < FORMAT_TIME_LIMIT {
+            return true;
+        }
+        format_log1!(es, c!("format_check_time"), "reached time limit ({})", t);
+        false
+    }
+}
+
 /// Is this true?
 pub unsafe fn format_true(s: *const u8) -> bool {
     unsafe { !s.is_null() && *s != b'\0' && (*s != b'0' || *s.add(1) != b'\0') }
@@ -5184,7 +5196,16 @@ pub unsafe fn format_replace(
                     value = match strtonum::<i32>(right, 1, FORMAT_MAX_REPEAT) {
                         Err(_) => xstrdup(c!("")).as_ptr(),
                         Ok(nrep) => {
-                            let repeated = CStr::from_ptr(left.cast()).to_bytes().repeat(nrep as usize);
+                            let left_bytes = CStr::from_ptr(left.cast()).to_bytes();
+                            let mut repeated = Vec::new();
+                            for _ in 0..nrep {
+                                if !format_check_time(es) {
+                                    free_(right);
+                                    free_(left);
+                                    break 'fail;
+                                }
+                                repeated.extend_from_slice(left_bytes);
+                            }
                             xstrndup(repeated.as_ptr(), repeated.len()).as_ptr()
                         }
                     };
@@ -5531,18 +5552,7 @@ pub unsafe fn format_expand1(es: *mut format_expand_state, mut fmt: *const u8) -
         let mut expanded = MaybeUninit::<[u8; SIZEOF_EXPANDED]>::uninit();
         let expanded = expanded.as_mut_ptr() as *mut u8;
 
-        if fmt.is_null() || *fmt == b'\0' {
-            return xstrdup(c!("")).as_ptr();
-        }
-
-        let t = get_timer();
-        if t.wrapping_sub((*es).start_time) >= FORMAT_TIME_LIMIT {
-            format_log1!(
-                es,
-                c!("format_expand1"),
-                "reached time limit ({})",
-                t.wrapping_sub((*es).start_time),
-            );
+        if fmt.is_null() || *fmt == b'\0' || !format_check_time(es) {
             return xstrdup(c!("")).as_ptr();
         }
         if (*es).loop_ == FORMAT_LOOP_LIMIT as u32 {
