@@ -163,7 +163,8 @@ unsafe fn cmd_capture_pane_history(
             } else if n < 0 && (-n) as u32 > (*gd).hsize {
                 top = 0;
             } else {
-                top = (*gd).hsize + n as u32;
+                // Signed, as C: n may be negative down to -hsize.
+                top = ((*gd).hsize as i64 + n) as u32;
             }
             if top > (*gd).hsize + (*gd).sy - 1 {
                 top = (*gd).hsize + (*gd).sy - 1;
@@ -188,7 +189,7 @@ unsafe fn cmd_capture_pane_history(
             } else if n < 0 && (-n) as u32 > (*gd).hsize {
                 bottom = 0;
             } else {
-                bottom = (*gd).hsize + n as u32;
+                bottom = ((*gd).hsize as i64 + n) as u32;
             }
             if bottom > (*gd).hsize + (*gd).sy - 1 {
                 bottom = (*gd).hsize + (*gd).sy - 1;
