@@ -1942,7 +1942,7 @@ pub unsafe fn window_pane_default_cursor(wp: *mut window_pane) {
 /// Return true if scrollbar is or should be displayed.
 pub unsafe fn window_pane_show_scrollbar(wp: *mut window_pane, sb_option: i32) -> bool {
     unsafe {
-        if SCREEN_IS_ALTERNATE((*wp).screen) {
+        if SCREEN_IS_ALTERNATE(&raw mut (*wp).base) {
             return false;
         }
         sb_option == PANE_SCROLLBARS_ALWAYS
