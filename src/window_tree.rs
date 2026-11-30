@@ -12,7 +12,7 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use crate::*;
-use crate::{cmd_::cmd_queue::cmdq_get_callback1, options_::options_get_number_};
+use crate::{cmd_::cmd_queue::cmdq_get_callback1, options_::options_get_string_};
 
 const WINDOW_TREE_DEFAULT_COMMAND: &str = "switch-client -Zt '%%'";
 const WINDOW_TREE_DEFAULT_FORMAT: &str = concat!(
@@ -475,26 +475,37 @@ unsafe fn window_tree_draw_label(
     label: *const u8,
 ) {
     unsafe {
-        let len = strlen(label);
-        if sx == 0 || sy == 1 || len as u32 > sx {
+        if sx < 5 || sy < 3 {
             return;
         }
-        let ox = (sx - len as u32).div_ceil(2);
+        let orig_label = label;
+        let mut label = cstr_to_str(orig_label).into_owned();
+        let mut width = format_width(&label);
+        if width > sx - 4 {
+            let new_label = format_trim_left(orig_label, sx - 4);
+            label = cstr_to_str(new_label).into_owned();
+            free_(new_label);
+            width = format_width(&label);
+        }
+        if width == 0 || width > sx - 4 {
+            return;
+        }
+        let ox = (sx - width).div_ceil(2);
         let oy = sy.div_ceil(2);
 
-        if ox > 1 && (ox + len as u32) < sx - 1 && sy >= 3 {
-            screen_write_cursormove(ctx, (px + ox - 1) as i32, (py + oy - 1) as i32, 0);
-            screen_write_box(
-                ctx,
-                len as u32 + 2,
-                3,
-                box_lines::BOX_LINES_DEFAULT,
-                null_mut(),
-                None,
-            );
-        }
+        screen_write_cursormove(ctx, (px + ox - 2) as i32, (py + oy - 1) as i32, 0);
+        screen_write_box(
+            ctx,
+            width + 4,
+            3,
+            box_lines::BOX_LINES_DEFAULT,
+            null_mut(),
+            None,
+        );
+        screen_write_cursormove(ctx, (px + ox - 1) as i32, (py + oy) as i32, 0);
+        screen_write_clearcharacter(ctx, width + 2, 8);
         screen_write_cursormove(ctx, (px + ox) as i32, (py + oy) as i32, 0);
-        screen_write_puts!(ctx, gc, "{}", _s(label));
+        format_draw(ctx, gc, width, &label, null_mut(), 0);
     }
 }
 
@@ -506,8 +517,6 @@ unsafe fn window_tree_draw_session(
     sy: u32,
 ) {
     unsafe {
-        let oo = (*s).options;
-
         let cx: u32 = (*(*ctx).s).cx;
         let cy: u32 = (*(*ctx).s).cy;
         let mut loop_: u32;
@@ -522,13 +531,8 @@ unsafe fn window_tree_draw_session(
         let mut i: u32;
 
         let mut gc: grid_cell = zeroed();
-        let mut label: *mut u8;
 
         let total = winlink_count(&raw mut (*s).windows);
-
-        memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
-        let colour = options_get_number_(oo, "display-panes-colour");
-        let active_colour = options_get_number_(oo, "display-panes-active-colour");
 
         if sx / total < 24 {
             visible = sx / 24;
@@ -621,12 +625,13 @@ unsafe fn window_tree_draw_session(
                 continue;
             }
             let w = (*wl).window;
+            let oo = (*w).options;
 
-            if wl == (*s).curw {
-                gc.fg = active_colour as i32;
-            } else {
-                gc.fg = colour as i32;
-            }
+            let ft = format_create(null_mut(), null_mut(), (FORMAT_WINDOW | (*w).id) as i32, format_flags::empty());
+            format_defaults(ft, null_mut(), NonNull::new(s), NonNull::new(wl), None);
+
+            memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
+            style_apply(&raw mut gc, oo, c!("tree-mode-preview-style"), ft);
 
             if left {
                 offset = 3 + (i * each);
@@ -642,13 +647,15 @@ unsafe fn window_tree_draw_session(
             screen_write_cursormove(ctx, (cx + offset) as i32, cy as i32, 0);
             screen_write_preview(ctx, &raw mut (*(*w).active).base, width, sy);
 
-            label = format_nul!(" {}:{} ", (*wl).idx, _s((*w).name));
-            if strlen(label) > width as usize {
+            let format = options_get_string_(oo, "tree-mode-preview-format");
+            if *format != b'\0' {
+                let label = format_expand(ft, format);
+                if *label != b'\0' {
+                    window_tree_draw_label(ctx, cx + offset, cy, width, sy, &raw mut gc, label);
+                }
                 free_(label);
-                label = format_nul!(" {} ", (*wl).idx);
             }
-            window_tree_draw_label(ctx, cx + offset, cy, width, sy, &raw mut gc, label);
-            free_(label);
+            format_free(ft);
 
             if loop_ != end - 1 {
                 screen_write_cursormove(ctx, (cx + offset + width) as i32, cy as i32, 0);
@@ -664,28 +671,18 @@ unsafe fn window_tree_draw_session(
 unsafe fn window_tree_draw_window(
     data: *mut window_tree_modedata,
     s: *mut session,
-    w: *mut window,
+    wl: *mut winlink,
     ctx: *mut screen_write_ctx,
     sx: u32,
     sy: u32,
 ) {
     unsafe {
-        let oo = (*s).options;
-        // struct window_pane *wp;
+        let w = (*wl).window;
         let cx = (*(*ctx).s).cx;
         let cy = (*(*ctx).s).cy;
-        // u_int loop_, total, visible, each, width, offset;
-        // u_int current, start, end, remaining, i, pane_idx;
-        // struct grid_cell gc;
         let mut gc: grid_cell = zeroed();
-        // int colour, active_colour, left, right;
-        // char *label;
 
         let total = window_count_panes(w);
-
-        memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
-        let colour: i32 = options_get_number_(oo, "display-panes-colour") as i32;
-        let active_colour: i32 = options_get_number_(oo, "display-panes-active-colour") as i32;
 
         let visible = if sx / total < 24 {
             if sx / 24 != 0 { sx / 24 } else { 1 }
@@ -777,11 +774,13 @@ unsafe fn window_tree_draw_window(
                 continue;
             }
 
-            if wp == (*w).active {
-                gc.fg = active_colour;
-            } else {
-                gc.fg = colour;
-            }
+            let oo = (*wp).options;
+
+            let ft = format_create(null_mut(), null_mut(), (FORMAT_PANE | (*wp).id) as i32, format_flags::empty());
+            format_defaults(ft, null_mut(), NonNull::new(s), NonNull::new(wl), NonNull::new(wp));
+
+            memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
+            style_apply(&raw mut gc, oo, c!("tree-mode-preview-style"), ft);
 
             let offset = if left { 3 + (i * each) } else { i * each };
             let width = if loop_ == end - 1 {
@@ -793,14 +792,15 @@ unsafe fn window_tree_draw_window(
             screen_write_cursormove(ctx, (cx + offset) as i32, cy as i32, 0);
             screen_write_preview(ctx, &raw mut (*wp).base, width, sy);
 
-            let mut pane_idx: u32 = 0;
-
-            if window_pane_index(wp, &raw mut pane_idx) != 0 {
-                pane_idx = loop_;
+            let format = options_get_string_(oo, "tree-mode-preview-format");
+            if *format != b'\0' {
+                let label = format_expand(ft, format);
+                if *label != b'\0' {
+                    window_tree_draw_label(ctx, cx + offset, cy, width, sy, &raw mut gc, label);
+                }
+                free_(label);
             }
-            let label = format_nul!(" {} ", pane_idx);
-            window_tree_draw_label(ctx, cx + offset, cy, each, sy, &raw mut gc, label);
-            free_(label);
+            format_free(ft);
 
             if loop_ != end - 1 {
                 screen_write_cursormove(ctx, (cx + offset + width) as i32, cy as i32, 0);
@@ -839,7 +839,7 @@ unsafe fn window_tree_draw(
             window_tree_type::WINDOW_TREE_WINDOW => window_tree_draw_window(
                 modedata.cast(),
                 transmute_ptr(sp),
-                (*transmute_ptr(wlp)).window,
+                transmute_ptr(wlp),
                 ctx,
                 sx,
                 sy,

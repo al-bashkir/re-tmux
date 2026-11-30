@@ -266,7 +266,7 @@ macro_rules! options_table_window_hook {
     };
 }
 
-pub static OPTIONS_TABLE: [options_table_entry; 217] = [
+pub static OPTIONS_TABLE: [options_table_entry; 219] = [
     options_table_entry {
         name: "backspace",
         type_: options_table_type::OPTIONS_TABLE_KEY,
@@ -1594,6 +1594,26 @@ pub static OPTIONS_TABLE: [options_table_entry; 217] = [
         maximum: u16::MAX as u32,
         default_num: 0,
         text: c!("Maximum number of columns in the 'tiled' layout. A value of 0 means no limit."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "tree-mode-preview-format",
+        type_: options_table_type::OPTIONS_TABLE_STRING,
+        scope: OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE,
+        default_str: Some("#{?pane_format,#{pane_index}:#{pane_title},#{window_index}:#{window_name}}"),
+        text: c!("Format of the preview indicator in tree mode."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "tree-mode-preview-style",
+        type_: options_table_type::OPTIONS_TABLE_STRING,
+        scope: OPTIONS_TABLE_WINDOW,
+        default_str: Some(
+            "fg=#{?#{||:#{&&:#{pane_format},#{pane_active}},#{&&:#{window_format},#{window_active}}},#{display-panes-active-colour},#{display-panes-colour}}",
+        ),
+        flags: OPTIONS_TABLE_IS_STYLE,
+        separator: c!(","),
+        text: c!("Style of preview indicator in tree mode."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
