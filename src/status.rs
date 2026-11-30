@@ -1629,7 +1629,21 @@ pub unsafe fn status_prompt_key(c: *mut client, mut key: key_code) -> i32 {
                         }
                     }
                     code::KEYC_BSPACE | code::H_CTRL => {
-                        if (*c).prompt_index != 0 {
+                        if (*c)
+                            .prompt_flags
+                            .intersects(prompt_flags::PROMPT_BSPACE_EXIT)
+                            && size == 0
+                        {
+                            if (*c).prompt_inputcb.unwrap()(
+                                c,
+                                NonNull::new((*c).prompt_data).unwrap(),
+                                null_mut(),
+                                1,
+                            ) == 0
+                            {
+                                status_prompt_clear(c);
+                            }
+                        } else if (*c).prompt_index != 0 {
                             if (*c).prompt_index == size {
                                 (*c).prompt_index -= 1;
                                 (*(*c).prompt_buffer.add((*c).prompt_index)).size = 0;
