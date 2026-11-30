@@ -759,6 +759,7 @@ unsafe fn window_tree_draw_session(
 
             label = format_nul!(" {}:{} ", (*wl).idx, _s((*w).name));
             if strlen(label) > width as usize {
+                free_(label);
                 label = format_nul!(" {} ", (*wl).idx);
             }
             window_tree_draw_label(ctx, cx + offset, cy, width, sy, &raw mut gc, label);
@@ -994,6 +995,7 @@ unsafe fn window_tree_search(
                     let cmd: *mut u8 =
                         osdep_get_name((*wp.as_ptr()).fd, (&raw const (*wp.as_ptr()).tty).cast());
                     if cmd.is_null() || *cmd == b'\0' {
+                        free_(cmd);
                         return false;
                     } else {
                         let retval = !libc::strstr(cmd, ss).is_null();
