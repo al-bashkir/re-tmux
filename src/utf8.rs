@@ -20,6 +20,9 @@ use std::{
 
 use crate::compat::vis;
 use crate::libc::{memcpy, memset};
+use crate::options_::{
+    options_array_first, options_array_item_value, options_array_next, options_get,
+};
 use crate::*;
 
 #[cfg(feature = "utf8proc")]
@@ -82,7 +85,8 @@ pub(crate) enum utf8_state {
     UTF8_ERROR,
 }
 
-static UTF8_FORCE_WIDE: [wchar_t; 162] = [
+/// Codepoints that are two cells wide unless the codepoint-widths option says otherwise.
+static UTF8_DEFAULT_WIDE: [wchar_t; 162] = [
     0x0261D, 0x026F9, 0x0270A, 0x0270B, 0x0270C, 0x0270D, 0x1F1E6, 0x1F1E7, 0x1F1E8, 0x1F1E9,
     0x1F1EA, 0x1F1EB, 0x1F1EC, 0x1F1ED, 0x1F1EE, 0x1F1EF, 0x1F1F0, 0x1F1F1, 0x1F1F2, 0x1F1F3,
     0x1F1F4, 0x1F1F5, 0x1F1F6, 0x1F1F7, 0x1F1F8, 0x1F1F9, 0x1F1FA, 0x1F1FB, 0x1F1FC, 0x1F1FD,
@@ -157,6 +161,60 @@ fn utf8_data_cmp(ui1: &utf8_item_data, ui2: &utf8_item_data) -> std::cmp::Orderi
 thread_local! {
     static UTF8_DATA_TREE: RefCell<BTreeMap<utf8_item_data, utf8_item_index>> = const { RefCell::new(BTreeMap::new()) };
     static UTF8_INDEX_TREE: RefCell<BTreeMap<utf8_item_index, utf8_item_data>> = const { RefCell::new(BTreeMap::new()) };
+    /// Width of single codepoints, from the default list and the codepoint-widths option.
+    static UTF8_WIDTH_CACHE: RefCell<BTreeMap<wchar_t, u32>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+/// Parse one entry of the codepoint-widths option: a character or `U+hex`, `=`, then 0, 1 or 2.
+fn utf8_parse_width_entry(s: &[u8]) -> Option<(wchar_t, u32)> {
+    let eq = s.iter().position(|&b| b == b'=')?;
+    let (key, value) = (&s[..eq], &s[eq + 1..]);
+
+    let width = std::str::from_utf8(value).ok()?.trim_start().parse::<i64>().ok()?;
+    let width = u32::try_from(width).ok().filter(|&w| w <= 2)?;
+
+    let wc = if let Some(hex) = key.strip_prefix(b"U+") {
+        if hex.is_empty() || !hex.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        let n = u64::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?;
+        if n == 0 || n > wchar_t::MAX as u64 {
+            return None;
+        }
+        n as wchar_t
+    } else {
+        let mut chars = std::str::from_utf8(key).ok()?.chars();
+        let c = chars.next()?;
+        if chars.next().is_some() {
+            return None;
+        }
+        c as wchar_t
+    };
+    Some((wc, width))
+}
+
+/// Rebuild the cache of widths from the default list and the codepoint-widths option.
+pub unsafe fn utf8_update_width_cache() {
+    unsafe {
+        let mut cache = BTreeMap::new();
+        for wc in UTF8_DEFAULT_WIDE {
+            cache.insert(wc, 2);
+        }
+
+        let o = options_get(&mut *GLOBAL_OPTIONS, "codepoint-widths");
+        let mut a = options_array_first(o);
+        while !a.is_null() {
+            let s = (*options_array_item_value(a)).string;
+            // SAFETY: an array item of a string option holds a NUL-terminated string.
+            if let Some((wc, width)) = utf8_parse_width_entry(CStr::from_ptr(s.cast()).to_bytes()) {
+                log_debug!("Unicode width cache: {:08X}={}", wc, width);
+                cache.insert(wc, width);
+            }
+            a = options_array_next(a);
+        }
+
+        UTF8_WIDTH_CACHE.with(|c| *c.borrow_mut() = cache);
+    }
 }
 
 static mut UTF8_NEXT_INDEX: u32 = 0;
@@ -221,10 +279,6 @@ pub unsafe fn utf8_put_item(data: *const [u8; UTF8_SIZE], size: usize, index: *m
         );
         0
     }
-}
-
-pub fn utf8_in_table(find: wchar_t, table: &[wchar_t]) -> bool {
-    table.binary_search(&find).is_ok()
 }
 
 pub unsafe fn utf8_from_data(ud: *const utf8_data, uc: *mut utf8_char) -> utf8_state {
@@ -341,8 +395,9 @@ pub unsafe fn utf8_width(ud: *mut utf8_data, width: *mut i32) -> utf8_state {
         if utf8_towc(ud, &raw mut wc) != utf8_state::UTF8_DONE {
             return utf8_state::UTF8_ERROR;
         }
-        if utf8_in_table(wc, &UTF8_FORCE_WIDE) {
-            *width = 2;
+        if let Some(w) = UTF8_WIDTH_CACHE.with(|c| c.borrow().get(&wc).copied()) {
+            *width = w as i32;
+            log_debug!("cached width for {:08X} is {}", wc, *width);
             return utf8_state::UTF8_DONE;
         }
         if cfg!(feature = "utf8proc") {
@@ -862,5 +917,50 @@ pub unsafe fn utf8_cstrhas(s: *const u8, ud: *const utf8_data) -> bool {
         free_(copy);
 
         found
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn width_entry_character_and_number() {
+        assert_eq!(utf8_parse_width_entry("α=2".as_bytes()), Some((0x3b1, 2)));
+        assert_eq!(utf8_parse_width_entry(b"U+3b1=1"), Some((0x3b1, 1)));
+        assert_eq!(utf8_parse_width_entry(b"U+1F600=0"), Some((0x1f600, 0)));
+        assert_eq!(utf8_parse_width_entry(b"a=2"), Some((0x61, 2)));
+        assert_eq!(utf8_parse_width_entry(b"U+7FFFFFFF=1"), Some((i32::MAX, 1)));
+    }
+
+    #[test]
+    fn width_entry_rejects_bad_input() {
+        for bad in [
+            &b""[..],
+            b"=2",
+            b"a",
+            b"a=",
+            b"a=3",
+            b"a=-1",
+            b"a=x",
+            b"a=1x",
+            b"ab=1",
+            b"U+=1",
+            b"U+0=1",
+            b"U+=",
+            b"U++1=1",
+            b"U+1G=1",
+            b"U+80000000=1",
+            b"U+FFFFFFFFFFFFFFFFF=1",
+            b"\xff=1",
+        ] {
+            assert_eq!(utf8_parse_width_entry(bad), None, "{:?}", String::from_utf8_lossy(bad));
+        }
+    }
+
+    #[test]
+    fn width_entry_splits_at_first_equals() {
+        assert_eq!(utf8_parse_width_entry(b"==1"), None);
+        assert_eq!(utf8_parse_width_entry(b"U+3d=2"), Some((0x3d, 2)));
     }
 }
