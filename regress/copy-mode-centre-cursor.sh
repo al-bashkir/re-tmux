@@ -28,8 +28,7 @@ $TMUX send-keys -X cursor-centre-vertical
 $TMUX send-keys -X cursor-centre-horizontal
 [ "$(pos)" = "20,5" ] || { echo "horizontal: $(pos)"; exit 1; }
 
-# The default key of emacs mode (C-l is bound to this one too, until tmux 3.8
-# changes it to recentre-top-bottom).
+# The default key of emacs mode (C-l is recentre-top-bottom).
 $TMUX list-keys -T copy-mode | grep -q 'M-l .*send-keys -X cursor-centre-horizontal' ||
 	{ echo "M-l"; exit 1; }
 

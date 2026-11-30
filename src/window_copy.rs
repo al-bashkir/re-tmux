@@ -102,6 +102,15 @@ pub struct window_copy_cmd_state {
     wl: *mut winlink,
 }
 
+/// Where recentre-top-bottom puts the cursor line next (zero is valid for a zeroed mode data).
+#[repr(i32)]
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum recentre_state {
+    RECENTRE_TOP,
+    RECENTRE_MIDDLE,
+    RECENTRE_BOTTOM,
+}
+
 #[repr(i32)]
 #[derive(Copy, Clone, Eq, PartialEq)]
 enum selflag {
@@ -178,6 +187,9 @@ pub struct window_copy_mode_data {
     line_numbers: bool,
 
     selflag: selflag,
+
+    recentre_state: recentre_state,
+    recentre_line: u32,
 
     /// word separators
     separators: *const u8,
@@ -429,6 +441,9 @@ pub unsafe fn window_copy_init(
             0,
         );
         screen_write_stop(&raw mut ctx);
+
+        (*data).recentre_state = recentre_state::RECENTRE_MIDDLE;
+        (*data).recentre_line = 0;
 
         &raw mut (*data).screen
     }
@@ -3093,6 +3108,73 @@ pub unsafe fn window_copy_cmd_refresh_from_pane(
     }
 }
 
+/// Put the cursor line in the middle of the pane, then at the top, then at the bottom.
+pub unsafe fn window_copy_cmd_recentre_top_bottom(
+    cs: *mut window_copy_cmd_state,
+) -> window_copy_cmd_action {
+    #[derive(Copy, Clone)]
+    enum target {
+        Middle,
+        Top,
+        Bottom,
+    }
+
+    unsafe {
+        let wme: *mut window_mode_entry = (*cs).wme;
+        let data: *mut window_copy_mode_data = (*wme).data.cast();
+        let cy = (*data).cy;
+        let sy = screen_size_y(&raw mut (*data).screen) - 1;
+        let sm = sy / 2;
+
+        let backing_row = screen_hsize((*data).backing).wrapping_add(cy).wrapping_sub((*data).oy);
+        if (*data).recentre_line != backing_row {
+            (*data).recentre_state = recentre_state::RECENTRE_MIDDLE;
+            (*data).recentre_line = backing_row;
+        }
+
+        let target = match (*data).recentre_state {
+            recentre_state::RECENTRE_MIDDLE => {
+                (*data).recentre_state = recentre_state::RECENTRE_TOP;
+                target::Middle
+            }
+            recentre_state::RECENTRE_TOP => {
+                (*data).recentre_state = recentre_state::RECENTRE_BOTTOM;
+                target::Top
+            }
+            recentre_state::RECENTRE_BOTTOM => {
+                (*data).recentre_state = recentre_state::RECENTRE_MIDDLE;
+                target::Bottom
+            }
+        };
+
+        // The sums wrap as in C: the offset gets smaller when the window scrolls up.
+        let oy = (*data).oy;
+        match target {
+            target::Middle => {
+                if cy < sm {
+                    window_copy_scroll_down(wme, sm - cy);
+                } else if cy > sm {
+                    window_copy_scroll_up(wme, cy - sm);
+                }
+                if (*data).oy != oy {
+                    (*data).cy = cy.wrapping_add((*data).oy.wrapping_sub(oy));
+                }
+            }
+            target::Top => {
+                window_copy_scroll_up(wme, cy);
+                (*data).cy = cy.wrapping_sub(oy.wrapping_sub((*data).oy));
+            }
+            target::Bottom => {
+                window_copy_scroll_down(wme, sy - cy);
+                (*data).cy = cy.wrapping_add((*data).oy.wrapping_sub(oy));
+            }
+        }
+        window_copy_update_selection(wme, 0, 0);
+
+        window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
+    }
+}
+
 #[repr(C)]
 struct window_copy_cmd_table_entry {
     command: &'static str,
@@ -3149,7 +3231,7 @@ const WINDOW_COPY_CMD_NOT_READONLY: [&str; 43] = [
     "stop-selection",
 ];
 
-static WINDOW_COPY_CMD_TABLE: [window_copy_cmd_table_entry; 92] = [
+static WINDOW_COPY_CMD_TABLE: [window_copy_cmd_table_entry; 93] = [
     window_copy_cmd_table_entry {
         command: "append-selection",
         args: args_parse::new("", 0, 0, None),
@@ -3521,6 +3603,12 @@ static WINDOW_COPY_CMD_TABLE: [window_copy_cmd_table_entry; 92] = [
         args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_EMACS_ONLY,
         f: window_copy_cmd_previous_word,
+    },
+    window_copy_cmd_table_entry {
+        command: "recentre-top-bottom",
+        args: args_parse::new("", 0, 0, None),
+        clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
+        f: window_copy_cmd_recentre_top_bottom,
     },
     window_copy_cmd_table_entry {
         command: "rectangle-on",
