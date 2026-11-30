@@ -32,9 +32,7 @@ bitflags::bitflags! {
     #[derive(Copy, Clone, Eq, PartialEq)]
     pub(crate) struct vis_flags: i32 {
         /// Use a three digit octal sequence. The form is '\ddd' where each 'd' represents an octal
-        /// digit.
-        ///
-        /// tmux-rs considers this flag to be set unconditionally.
+        /// digit. Without it, control characters are written as '\^C' and 8-bit ones as 'M-C'.
         const VIS_OCTAL   = 0x0001;
 
         /// Use C-style backslash sequences to represent standard non-printable characters.
@@ -48,12 +46,13 @@ bitflags::bitflags! {
         /// \r - CR  (015)
         /// \s - SP  (040)
         /// \0 - NUL (000)
-        ///
-        /// tmux-rs considers this flag to be set unconditionally.
         const VIS_CSTYLE  = 0x0002;
 
         /// encode tab
         const VIS_TAB     = 0x0008;
+
+        /// do not encode backspace, bell and carriage return
+        const VIS_SAFE    = 0x0020;
 
         /// encode newline
         const VIS_NL      = 0x0010;
@@ -71,94 +70,81 @@ bitflags::bitflags! {
 /// copies into dst a string which represents the character c. If c needs no encoding, it is copied in unaltered.
 /// The string is null terminated, and a pointer to the end of the string is returned.
 pub unsafe fn vis_(dst: *mut u8, c: c_int, flag: vis_flags, nextc: c_int) -> *mut u8 {
+    let (buf, len) = encode(c as u8, flag, nextc as u8);
+    // SAFETY: the caller gives room for the longest encoding (4 bytes) and the NUL.
     unsafe {
-        match c as u8 {
-            b'\0' if !matches!(nextc as u8, b'0'..=b'7') => encode_cstyle(dst, b'0'),
-            b'\t' if flag.intersects(vis_flags::VIS_TAB) => encode_cstyle(dst, b't'),
-            b'\n' if flag.intersects(vis_flags::VIS_NL) => encode_cstyle(dst, b'n'),
-            b'\\' if !flag.intersects(vis_flags::VIS_NOSLASH) => encode_cstyle(dst, b'\\'),
-            b'"' if flag.intersects(vis_flags::VIS_DQ) => encode_cstyle(dst, b'"'),
-            7..9 | 11..14 => {
-                const CSTYLE: [u8; 7] = [b'a', b'b', 0, 0, b'v', b'f', b'r'];
-                encode_cstyle(dst, CSTYLE[c as usize - 7])
-            }
-            0..7 | 14..32 | 127.. => encode_octal(dst, c),
-            _ => encode_passthrough(dst, c),
-        }
+        core::ptr::copy_nonoverlapping(buf.as_ptr(), dst, len);
+        *dst.add(len) = b'\0';
+        dst.add(len)
     }
 }
 
 pub fn vis__(dst: &mut Vec<u8>, c: c_int, flag: vis_flags, nextc: c_int) {
-    match c as u8 {
-        b'\0' if !matches!(nextc as u8, b'0'..=b'7') => encode_cstyle_(dst, b'0'),
-        b'\t' if flag.intersects(vis_flags::VIS_TAB) => encode_cstyle_(dst, b't'),
-        b'\n' if flag.intersects(vis_flags::VIS_NL) => encode_cstyle_(dst, b'n'),
-        b'\\' if !flag.intersects(vis_flags::VIS_NOSLASH) => encode_cstyle_(dst, b'\\'),
-        b'"' if flag.intersects(vis_flags::VIS_DQ) => encode_cstyle_(dst, b'"'),
-        7..9 | 11..14 => {
-            const CSTYLE: [u8; 7] = [b'a', b'b', 0, 0, b'v', b'f', b'r'];
-            encode_cstyle_(dst, CSTYLE[c as usize - 7]);
+    let (buf, len) = encode(c as u8, flag, nextc as u8);
+    dst.extend_from_slice(&buf[..len]);
+}
+
+/// The encoding of one byte: up to four bytes and their count.
+fn encode(c: u8, flag: vis_flags, nextc: u8) -> ([u8; 4], usize) {
+    let has = |f: vis_flags| flag.intersects(f);
+    let cstyle = |ch: u8| ([b'\\', ch, 0, 0], 2);
+
+    match c {
+        b'\\' if !has(vis_flags::VIS_NOSLASH) => return cstyle(b'\\'),
+        b'"' if has(vis_flags::VIS_DQ) => return cstyle(b'"'),
+        b'\t' if !has(vis_flags::VIS_TAB) => return ([c, 0, 0, 0], 1),
+        b'\n' if !has(vis_flags::VIS_NL) => return ([c, 0, 0, 0], 1),
+        7 | 8 | 13 if has(vis_flags::VIS_SAFE) => return ([c, 0, 0, 0], 1),
+        32..127 => return ([c, 0, 0, 0], 1),
+        _ => (),
+    }
+
+    if has(vis_flags::VIS_CSTYLE) {
+        match c {
+            b'\0' if !matches!(nextc, b'0'..=b'7') => return cstyle(b'0'),
+            7 => return cstyle(b'a'),
+            8 => return cstyle(b'b'),
+            b'\t' => return cstyle(b't'),
+            b'\n' => return cstyle(b'n'),
+            11 => return cstyle(b'v'),
+            12 => return cstyle(b'f'),
+            13 => return cstyle(b'r'),
+            _ => (),
         }
-        0..7 | 14..32 | 127.. => encode_octal_(dst, c),
-        _ => encode_passthrough_(dst, c),
     }
-}
 
-#[inline]
-unsafe fn encode_passthrough(dst: *mut u8, ch: i32) -> *mut u8 {
-    unsafe {
-        *dst = ch as u8;
-        *dst.add(1) = b'\0';
-        dst.add(1)
+    if has(vis_flags::VIS_OCTAL) {
+        return ([b'\\', b'0' + c / 64, b'0' + (c / 8) % 8, b'0' + c % 8], 4);
     }
-}
 
-#[inline]
-fn encode_passthrough_(dst: &mut Vec<u8>, ch: i32) {
-    dst.push(ch as u8);
-}
-
-#[inline]
-unsafe fn encode_cstyle(dst: *mut u8, ch: u8) -> *mut u8 {
-    unsafe {
-        *dst = b'\\';
-        *dst.add(1) = ch;
-        *dst.add(2) = b'\0';
-        dst.add(2)
+    // The default form: \^C for control characters, \M-C or \M-^C for 8-bit ones.
+    let mut out = [0u8; 4];
+    let mut n = 0;
+    let mut put = |b: u8| {
+        out[n] = b;
+        n += 1;
+    };
+    if !has(vis_flags::VIS_NOSLASH) {
+        put(b'\\');
     }
-}
-
-#[inline]
-fn encode_cstyle_(dst: &mut Vec<u8>, ch: u8) {
-    dst.push(b'\\');
-    dst.push(ch);
-}
-
-#[inline]
-unsafe fn encode_octal(dst: *mut u8, c: i32) -> *mut u8 {
-    unsafe {
-        let c = c as u8;
-        let ones_place = c % 8;
-        let eights_place = (c / 8) % 8;
-        let sixty_four_place = c / 64;
-        *dst = b'\\';
-        *dst.add(1) = sixty_four_place + b'0';
-        *dst.add(2) = eights_place + b'0';
-        *dst.add(3) = ones_place + b'0';
-        *dst.add(4) = b'\0';
-        dst.add(4)
+    if c & 0x80 != 0 {
+        put(b'M');
     }
-}
-
-fn encode_octal_(dst: &mut Vec<u8>, c: i32) {
-    let c = c as u8;
-    let ones_place = c % 8;
-    let eights_place = (c / 8) % 8;
-    let sixty_four_place = c / 64;
-    dst.push(b'\\');
-    dst.push(sixty_four_place + b'0');
-    dst.push(eights_place + b'0');
-    dst.push(ones_place + b'0');
+    match c & 0x7f {
+        0x7f => {
+            put(b'^');
+            put(b'?');
+        }
+        d if d < 32 => {
+            put(b'^');
+            put(d + b'@');
+        }
+        d => {
+            put(b'-');
+            put(d);
+        }
+    }
+    (out, n)
 }
 
 pub unsafe fn strvis(mut dst: *mut u8, mut src: *const u8, flag: vis_flags) -> i32 {
@@ -216,6 +202,46 @@ pub unsafe fn vis(dst: *mut u8, c: c_int, flag: vis_flags, nextc: c_int) -> *mut
 #[cfg(test)]
 mod test {
     use super::*;
+
+    fn enc(c: u8, flag: vis_flags) -> String {
+        let mut v = Vec::new();
+        vis__(&mut v, c as i32, flag, 0);
+        String::from_utf8(v).unwrap()
+    }
+
+    #[test]
+    fn default_form_and_safe() {
+        let safe = vis_flags::VIS_SAFE | vis_flags::VIS_NOSLASH;
+        assert_eq!(enc(0x1b, safe), "^[");
+        assert_eq!(enc(0x7f, safe), "^?");
+        assert_eq!(enc(0x00, safe), "^@");
+        assert_eq!(enc(0x0b, safe), "^K");
+        assert_eq!(enc(0x80, safe), "M^@");
+        assert_eq!(enc(0xe4, safe), "M-d");
+        assert_eq!(enc(b'\\', safe), "\\");
+        // Bell, backspace, carriage return, tab and newline are safe.
+        for c in [7, 8, 9, 10, 13] {
+            assert_eq!(enc(c, safe), (c as char).to_string());
+        }
+        // Without VIS_NOSLASH the encoding has a backslash.
+        assert_eq!(enc(0x1b, vis_flags::VIS_SAFE), "\\^[");
+        assert_eq!(enc(b'\\', vis_flags::VIS_SAFE), "\\\\");
+        assert_eq!(enc(0x07, vis_flags::empty()), "\\^G");
+    }
+
+    #[test]
+    fn octal_and_cstyle() {
+        let f = vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE | vis_flags::VIS_TAB;
+        assert_eq!(enc(0x1b, f), "\\033");
+        assert_eq!(enc(0x07, f), "\\a");
+        assert_eq!(enc(b'\t', f), "\\t");
+        assert_eq!(enc(b'\n', f), "\n");
+        assert_eq!(enc(0, f), "\\0");
+        assert_eq!(enc(0xe4, f), "\\344");
+        let mut v = Vec::new();
+        vis__(&mut v, 0, f, b'1' as i32);
+        assert_eq!(v, b"\\000");
+    }
 
     #[test]
     fn test_vis() {

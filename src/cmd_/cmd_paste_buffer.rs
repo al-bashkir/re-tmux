@@ -17,8 +17,8 @@ pub static CMD_PASTE_BUFFER_ENTRY: cmd_entry = cmd_entry {
     name: "paste-buffer",
     alias: Some("pasteb"),
 
-    args: args_parse::new("db:prs:t:", 0, 0, None),
-    usage: "[-dpr] [-s separator] [-b buffer-name] [-t target-pane]",
+    args: args_parse::new("db:prSs:t:", 0, 0, None),
+    usage: "[-dprS] [-s separator] [-b buffer-name] [-t target-pane]",
 
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
 
@@ -26,6 +26,17 @@ pub static CMD_PASTE_BUFFER_ENTRY: cmd_entry = cmd_entry {
     exec: cmd_paste_buffer_exec,
     source: cmd_entry_flag::zeroed(),
 };
+
+/// Write buf to the pane with control characters encoded, so a buffer cannot contain for example
+/// the bracket end sequence.
+unsafe fn cmd_paste_buffer_paste(wp: *mut window_pane, buf: *const u8, len: usize) {
+    unsafe {
+        let mut cp: *mut u8 = null_mut();
+        let n = utf8_stravisx(&raw mut cp, buf, len, vis_flags::VIS_SAFE | vis_flags::VIS_NOSLASH);
+        bufferevent_write((*wp).event, cp.cast(), n);
+        free_(cp);
+    }
+}
 
 unsafe fn cmd_paste_buffer_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
     unsafe {
@@ -87,13 +98,23 @@ unsafe fn cmd_paste_buffer_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
                     break;
                 }
 
-                bufferevent_write((*wp).event, bufdata.cast(), line.addr() - bufdata.addr());
+                let len = line.addr() - bufdata.addr();
+                if args_has(args, 'S') {
+                    bufferevent_write((*wp).event, bufdata.cast(), len);
+                } else {
+                    cmd_paste_buffer_paste(wp, bufdata, len);
+                }
                 bufferevent_write((*wp).event, sepstr.cast(), seplen);
 
                 bufdata = line.add(1);
             }
             if bufdata != bufend {
-                bufferevent_write((*wp).event, bufdata.cast(), bufend.addr() - bufdata.addr());
+                let len = bufend.addr() - bufdata.addr();
+                if args_has(args, 'S') {
+                    bufferevent_write((*wp).event, bufdata.cast(), len);
+                } else {
+                    cmd_paste_buffer_paste(wp, bufdata, len);
+                }
             }
 
             if bracket
