@@ -1021,6 +1021,9 @@ pub unsafe fn window_copy_resize(wme: NonNull<window_mode_entry>, sx: u32, sy: u
 
         screen_resize(s, sx, sy, 0);
         let mut cx = (*data).cx;
+        if (*data).oy > (*gd).hsize + (*data).cy {
+            (*data).oy = (*gd).hsize + (*data).cy;
+        }
         let mut cy = (*gd).hsize + (*data).cy - (*data).oy;
         let reflow = (*gd).sx != sx;
         if reflow {
@@ -3033,7 +3036,10 @@ pub unsafe fn window_copy_cmd_refresh_from_pane(
         if (*data).viewmode != 0 {
             return window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING;
         }
-        let oy_from_top = screen_hsize((*data).backing).wrapping_sub((*data).oy);
+        if (*data).oy > screen_hsize((*data).backing) {
+            (*data).oy = screen_hsize((*data).backing);
+        }
+        let oy_from_top = screen_hsize((*data).backing) - (*data).oy;
 
         screen_free((*data).backing);
         free_((*data).backing);
