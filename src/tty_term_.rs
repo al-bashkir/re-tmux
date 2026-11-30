@@ -577,6 +577,17 @@ pub unsafe fn tty_term_apply_overrides(term: *mut tty_term) {
     }
 }
 
+/// The terminal feature a COLORTERM value hints at.
+fn tty_term_colorterm_feature(value: &[u8]) -> Option<&'static str> {
+    if value.eq_ignore_ascii_case(b"truecolor") || value.eq_ignore_ascii_case(b"24bit") {
+        Some("RGB")
+    } else if value.windows(3).any(|w| w == b"256") {
+        Some("256")
+    } else {
+        None
+    }
+}
+
 pub unsafe fn tty_term_create(
     tty: *mut tty,
     name: *mut u8,
@@ -652,6 +663,23 @@ pub unsafe fn tty_term_create(
                     tty_add_features(feat, &cstr_to_str(s.add(offset)), c!(":"));
                 }
                 a = options_array_next(a);
+            }
+
+            // Check for COLORTERM.
+            let envent = environ_find((*(*tty).client).environ, c!("COLORTERM"));
+            if !envent.is_null()
+                && let Some(value) = (*envent).value
+            {
+                log_debug!(
+                    "{} COLORTERM={}",
+                    _s((*(*tty).client).name),
+                    _s(value.as_ptr())
+                );
+                // SAFETY: environment values are NUL-terminated strings.
+                let value = CStr::from_ptr(value.as_ptr().cast()).to_bytes();
+                if let Some(feature) = tty_term_colorterm_feature(value) {
+                    tty_add_features(feat, feature, c!(","));
+                }
             }
 
             // Apply overrides so any capabilities used for features are changed.
@@ -1014,5 +1042,21 @@ pub unsafe fn tty_term_describe(term: *mut tty_term, code: tty_code_code) -> *co
         }
 
         &raw const S as *const u8
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tty_term_colorterm_feature as feature;
+
+    #[test]
+    fn colorterm_feature() {
+        assert_eq!(feature(b"truecolor"), Some("RGB"));
+        assert_eq!(feature(b"24BIT"), Some("RGB"));
+        assert_eq!(feature(b"xterm-256color"), Some("256"));
+        assert_eq!(feature(b"256"), Some("256"));
+        assert_eq!(feature(b"25"), None);
+        assert_eq!(feature(b""), None);
+        assert_eq!(feature(b"yes"), None);
     }
 }
