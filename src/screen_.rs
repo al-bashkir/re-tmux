@@ -27,6 +27,8 @@ pub struct screen_sel {
     pub ex: u32,
     pub ey: u32,
 
+    pub clipx: u32,
+
     pub cell: grid_cell,
 }
 
@@ -494,6 +496,7 @@ pub unsafe fn screen_set_selection(
     ex: u32,
     ey: u32,
     rectangle: u32,
+    clipx: u32,
     modekeys: modekey,
     gc: *mut grid_cell,
 ) {
@@ -511,6 +514,7 @@ pub unsafe fn screen_set_selection(
         (*(*s).sel).sy = sy;
         (*(*s).sel).ex = ex;
         (*(*s).sel).ey = ey;
+        (*(*s).sel).clipx = clipx;
     }
 }
 
@@ -538,6 +542,9 @@ pub unsafe fn screen_check_selection(s: *mut screen, px: u32, py: u32) -> c_int 
         let xx: u32;
 
         if sel.is_null() || (*sel).hidden != 0 {
+            return 0;
+        }
+        if px < (*sel).clipx {
             return 0;
         }
 

@@ -80,6 +80,16 @@ pub enum window_copy_cmd_clear {
     WINDOW_COPY_CMD_CLEAR_EMACS_ONLY,
 }
 
+/// Values of the option copy-mode-line-numbers.
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum window_copy_line_numbers {
+    WINDOW_COPY_LINE_NUMBERS_OFF,
+    WINDOW_COPY_LINE_NUMBERS_DEFAULT,
+    WINDOW_COPY_LINE_NUMBERS_ABSOLUTE,
+    WINDOW_COPY_LINE_NUMBERS_RELATIVE,
+    WINDOW_COPY_LINE_NUMBERS_HYBRID,
+}
+
 #[repr(C)]
 pub struct window_copy_cmd_state {
     wme: *mut window_mode_entry,
@@ -165,6 +175,7 @@ pub struct window_copy_mode_data {
     rectflag: bool,      // in rectangle copy mode?
     scroll_exit: bool,   // exit on scroll to end?
     hide_position: bool, // hide position marker
+    line_numbers: bool,
 
     selflag: selflag,
 
@@ -339,6 +350,7 @@ pub unsafe fn window_copy_common_init(wme: *mut window_mode_entry) -> *mut windo
 
         (*data).jumptype = window_copy::WINDOW_COPY_OFF;
         (*data).jumpchar = null_mut();
+        (*data).line_numbers = true;
 
         screen_init(
             &raw mut (*data).screen,
@@ -399,7 +411,8 @@ pub unsafe fn window_copy_init(
             hyperlinks_free((*data).screen.hyperlinks);
             (*data).screen.hyperlinks = hyperlinks_copy((*base).hyperlinks);
         }
-        (*data).screen.cx = (*data).cx;
+        (*data).screen.cx =
+            window_copy_cursor_offset(wme, (*data).cx, screen_size_x(&raw mut (*data).screen));
         (*data).screen.cy = (*data).cy;
         (*data).mx = (*data).cx;
         (*data).my = screen_hsize((*data).backing) + (*data).cy - (*data).oy;
@@ -409,7 +422,12 @@ pub unsafe fn window_copy_init(
         for i in 0..screen_size_y(&raw mut (*data).screen) {
             window_copy_write_line(wme, &raw mut ctx, i);
         }
-        screen_write_cursormove(&raw mut ctx, (*data).cx as i32, (*data).cy as i32, 0);
+        screen_write_cursormove(
+            &raw mut ctx,
+            window_copy_cursor_offset(wme, (*data).cx, screen_size_x(&raw mut (*data).screen)) as i32,
+            (*data).cy as i32,
+            0,
+        );
         screen_write_stop(&raw mut ctx);
 
         &raw mut (*data).screen
@@ -430,6 +448,7 @@ pub unsafe fn window_copy_view_init(
 
         let data = window_copy_common_init(wme);
         (*data).viewmode = 1;
+        (*data).line_numbers = false;
 
         (*data).backing = Box::leak(Box::new(zeroed())) as *mut screen;
         screen_init((*data).backing, sx, screen_size_y(base), u32::MAX);
@@ -932,6 +951,16 @@ pub unsafe fn window_copy_formats(wme: *mut window_mode_entry, ft: *mut format_t
         format_add!(ft, "top_line_time", "{}", (*gl).time as u64);
 
         format_add!(ft, "scroll_position", "{}", (*data).oy);
+        let (position, limit) = if window_copy_line_number_is_absolute(wme) {
+            (
+                hsize - (*data).oy + 1,
+                hsize + screen_size_y((*data).backing),
+            )
+        } else {
+            ((*data).oy, hsize)
+        };
+        format_add!(ft, "copy_position", "{}", position);
+        format_add!(ft, "copy_position_limit", "{}", limit);
         format_add!(ft, "rectangle_toggle", "{}", (*data).rectflag as i32);
 
         format_add!(ft, "copy_cursor_x", "{}", (*data).cx);
@@ -5084,11 +5113,24 @@ pub unsafe fn window_copy_goto_line(wme: *mut window_mode_entry, linestr: *const
         let Ok(mut lineno) = strtonum(linestr, -1, i32::MAX) else {
             return;
         };
-        if lineno < 0 || lineno as u32 > screen_hsize((*data).backing) {
-            lineno = screen_hsize((*data).backing) as i32;
+        let hsize = screen_hsize((*data).backing);
+
+        if window_copy_line_number_is_absolute(wme) {
+            let line = if lineno <= 0 {
+                1
+            } else if lineno as u32 > hsize + 1 {
+                hsize + 1
+            } else {
+                lineno as u32
+            };
+            (*data).oy = hsize - (line - 1);
+        } else {
+            if lineno < 0 || lineno as u32 > hsize {
+                lineno = hsize as i32;
+            }
+            (*data).oy = lineno as u32;
         }
 
-        (*data).oy = lineno as u32;
         window_copy_update_selection(wme, 1, 0);
         window_copy_redraw_screen(wme);
     }
@@ -5257,6 +5299,7 @@ pub unsafe fn window_copy_update_style(
 pub unsafe fn window_copy_write_one(
     wme: *mut window_mode_entry,
     ctx: *mut screen_write_ctx,
+    px: u32,
     py: u32,
     fy: u32,
     nx: u32,
@@ -5269,7 +5312,7 @@ pub unsafe fn window_copy_write_one(
         let gd: *mut grid = (*(*data).backing).grid;
         let mut gc: grid_cell = zeroed();
 
-        screen_write_cursormove(ctx, 0, py as i32, 0);
+        screen_write_cursormove(ctx, px as i32, py as i32, 0);
         for fx in 0..nx {
             grid_get_cell(gd, fx, fy, &raw mut gc);
             if fx + gc.data.width as u32 <= nx {
@@ -5277,6 +5320,122 @@ pub unsafe fn window_copy_write_one(
                 screen_write_cell(ctx, &raw mut gc);
             }
         }
+    }
+}
+
+/// The mode of the line numbers, off if they are turned off for this copy mode.
+unsafe fn window_copy_line_number_mode(wme: *mut window_mode_entry) -> window_copy_line_numbers {
+    use window_copy_line_numbers::*;
+
+    unsafe {
+        let wp: *mut window_pane = (*wme).wp;
+        let data: *mut window_copy_mode_data = (*wme).data.cast();
+        let oo: *mut options = (*(*wp).window).options;
+
+        if !(*data).line_numbers {
+            return WINDOW_COPY_LINE_NUMBERS_OFF;
+        }
+        match options_get_number_(oo, "copy-mode-line-numbers") {
+            1 => WINDOW_COPY_LINE_NUMBERS_DEFAULT,
+            2 => WINDOW_COPY_LINE_NUMBERS_ABSOLUTE,
+            3 => WINDOW_COPY_LINE_NUMBERS_RELATIVE,
+            4 => WINDOW_COPY_LINE_NUMBERS_HYBRID,
+            _ => WINDOW_COPY_LINE_NUMBERS_OFF,
+        }
+    }
+}
+
+/// Do the line numbers start at the first line of history?
+unsafe fn window_copy_line_number_is_absolute(wme: *mut window_mode_entry) -> bool {
+    use window_copy_line_numbers::*;
+
+    unsafe {
+        matches!(
+            window_copy_line_number_mode(wme),
+            WINDOW_COPY_LINE_NUMBERS_ABSOLUTE
+                | WINDOW_COPY_LINE_NUMBERS_RELATIVE
+                | WINDOW_COPY_LINE_NUMBERS_HYBRID
+        )
+    }
+}
+
+unsafe fn window_copy_line_numbers_active(wme: *mut window_mode_entry) -> bool {
+    unsafe {
+        window_copy_line_number_mode(wme) != window_copy_line_numbers::WINDOW_COPY_LINE_NUMBERS_OFF
+    }
+}
+
+/// Width of the line numbers and the space after them, 0 if there are none.
+unsafe fn window_copy_line_number_width(wme: *mut window_mode_entry) -> u32 {
+    unsafe {
+        let data: *mut window_copy_mode_data = (*wme).data.cast();
+
+        if !window_copy_line_numbers_active(wme) {
+            return 0;
+        }
+
+        let mut lines = screen_hsize((*data).backing)
+            .saturating_add(screen_size_y((*data).backing))
+            .saturating_add(1);
+        let mut digits = 1;
+        while lines >= 10 {
+            lines /= 10;
+            digits += 1;
+        }
+        digits.max(3) + 1
+    }
+}
+
+/// Column on the screen of column cx of the text (sx is the width of the screen).
+unsafe fn window_copy_cursor_offset(wme: *mut window_mode_entry, cx: u32, sx: u32) -> u32 {
+    unsafe {
+        let width = window_copy_line_number_width(wme);
+
+        if width == 0 {
+            return cx;
+        }
+        let content = if width >= sx { 1 } else { sx - width };
+        if cx >= content {
+            return sx.saturating_sub(1);
+        }
+        width + cx
+    }
+}
+
+/// Column of the text of column vx of the screen (sx is the width of the screen).
+unsafe fn window_copy_cursor_unoffset(wme: *mut window_mode_entry, mut vx: u32, sx: u32) -> u32 {
+    unsafe {
+        let width = window_copy_line_number_width(wme);
+
+        if width == 0 {
+            return vx;
+        }
+        let content = if width >= sx { 1 } else { sx - width };
+        if vx < width {
+            return 0;
+        }
+        vx -= width;
+        if vx >= content {
+            return content - 1;
+        }
+        vx
+    }
+}
+
+/// Turn the line numbers of a pane in copy mode on or off.
+pub unsafe fn window_copy_set_line_numbers(wp: *mut window_pane, enabled: bool) {
+    unsafe {
+        let wme = tailq_first(&raw mut (*wp).modes);
+
+        if wme.is_null() || (*wme).mode != &WINDOW_COPY_MODE {
+            return;
+        }
+        let data: *mut window_copy_mode_data = (*wme).data.cast();
+        if data.is_null() || (*data).line_numbers == enabled {
+            return;
+        }
+        (*data).line_numbers = enabled;
+        window_copy_redraw_screen(wme);
     }
 }
 
@@ -5294,8 +5453,19 @@ pub unsafe fn window_copy_write_line(
         let mut mgc: grid_cell = zeroed();
         let mut cgc: grid_cell = zeroed();
         let mut mkgc: grid_cell = zeroed();
+        let mut ln_gc: grid_cell = zeroed();
+        let mut cur_ln_gc: grid_cell = zeroed();
         let sx = screen_size_x(s);
         let hsize = screen_hsize((*data).backing);
+
+        let width = window_copy_line_number_width(wme);
+        let content_sx = if width >= sx {
+            1
+        } else if width != 0 {
+            sx - width
+        } else {
+            sx
+        };
 
         let ft = format_create_defaults(null_mut(), null_mut(), null_mut(), null_mut(), wp);
 
@@ -5307,13 +5477,52 @@ pub unsafe fn window_copy_write_line(
         cgc.flags |= grid_flag::NOPALETTE;
         style_apply(&raw mut mkgc, oo, c!("copy-mode-mark-style"), ft);
         mkgc.flags |= grid_flag::NOPALETTE;
+        if width != 0 {
+            use window_copy_line_numbers::*;
+
+            style_apply(&raw mut ln_gc, oo, c!("copy-mode-line-number-style"), ft);
+            ln_gc.flags |= grid_flag::NOPALETTE;
+            style_apply(
+                &raw mut cur_ln_gc,
+                oo,
+                c!("copy-mode-current-line-number-style"),
+                ft,
+            );
+            cur_ln_gc.flags |= grid_flag::NOPALETTE;
+            let current = py == (*data).cy;
+            let absolute = hsize - (*data).oy + py + 1;
+            let mode = window_copy_line_number_mode(wme);
+            let line_number = if mode == WINDOW_COPY_LINE_NUMBERS_DEFAULT {
+                if py < (*data).oy {
+                    (*data).oy - py
+                } else {
+                    py - (*data).oy
+                }
+            } else if mode == WINDOW_COPY_LINE_NUMBERS_ABSOLUTE
+                || (mode == WINDOW_COPY_LINE_NUMBERS_HYBRID && current)
+            {
+                absolute
+            } else {
+                py.abs_diff((*data).cy)
+            };
+            screen_write_cursormove(ctx, 0, py as i32, 0);
+            screen_write_nputs!(
+                ctx,
+                width as isize,
+                if current { &raw const cur_ln_gc } else { &raw const ln_gc },
+                "{:>1$} ",
+                line_number,
+                width as usize - 1,
+            );
+        }
 
         window_copy_write_one(
             wme,
             ctx,
+            width,
             py,
             hsize - (*data).oy + py,
-            sx,
+            content_sx,
             &raw mut mgc,
             &raw mut cgc,
             &raw mut mkgc,
@@ -5324,15 +5533,27 @@ pub unsafe fn window_copy_write_line(
             if *value != b'\0' {
                 let expanded = format_expand(ft, value);
                 if *expanded != b'\0' {
-                    screen_write_cursormove(ctx, 0, 0, 0);
-                    format_draw(ctx, &raw const gc, sx, &cstr_to_str(expanded), null_mut(), 0);
+                    screen_write_cursormove(ctx, width as i32, 0, 0);
+                    format_draw(
+                        ctx,
+                        &raw const gc,
+                        content_sx,
+                        &cstr_to_str(expanded),
+                        null_mut(),
+                        0,
+                    );
                 }
                 free_(expanded);
             }
         }
 
-        if py == (*data).cy && (*data).cx == screen_size_x(s) {
-            screen_write_cursormove(ctx, screen_size_x(s) as i32 - 1, py as i32, 0);
+        if py == (*data).cy && (*data).cx >= content_sx {
+            screen_write_cursormove(
+                ctx,
+                window_copy_cursor_offset(wme, (*data).cx, screen_size_x(s)) as i32,
+                py as i32,
+                0,
+            );
             screen_write_putc(ctx, &raw const GRID_DEFAULT_CELL, b'$');
         }
 
@@ -5378,13 +5599,36 @@ pub unsafe fn window_copy_redraw_lines(wme: *mut window_mode_entry, py: u32, ny:
     unsafe {
         let wp: *mut window_pane = (*wme).wp;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
+        let s: *mut screen = &raw mut (*data).screen;
         let mut ctx: screen_write_ctx = zeroed();
+
+        if window_copy_line_number_width(wme) != 0 {
+            screen_write_start(&raw mut ctx, &raw mut (*data).screen);
+            for i in py..(py + ny) {
+                window_copy_write_line(wme, &raw mut ctx, i);
+            }
+            screen_write_cursormove(
+                &raw mut ctx,
+                window_copy_cursor_offset(wme, (*data).cx, screen_size_x(s)) as i32,
+                (*data).cy as i32,
+                0,
+            );
+            screen_write_stop(&raw mut ctx);
+            (*wp).flags |=
+                window_pane_flags::PANE_REDRAW | window_pane_flags::PANE_REDRAWSCROLLBAR;
+            return;
+        }
 
         screen_write_start_pane(&raw mut ctx, wp, null_mut());
         for i in py..(py + ny) {
             window_copy_write_line(wme, &raw mut ctx, i);
         }
-        screen_write_cursormove(&raw mut ctx, (*data).cx as i32, (*data).cy as i32, 0);
+        screen_write_cursormove(
+            &raw mut ctx,
+            window_copy_cursor_offset(wme, (*data).cx, screen_size_x(s)) as i32,
+            (*data).cy as i32,
+            0,
+        );
         screen_write_stop(&raw mut ctx);
 
         (*wp).flags |= window_pane_flags::PANE_REDRAWSCROLLBAR;
@@ -5516,6 +5760,32 @@ pub unsafe fn window_copy_update_cursor(wme: *mut window_mode_entry, cx: u32, cy
         let old_cy = (*data).cy;
         (*data).cx = cx;
         (*data).cy = cy;
+        if window_copy_line_numbers_active(wme) {
+            let width = window_copy_line_number_width(wme);
+
+            if !(*s).sel.is_null() || (*data).lineflag != line_sel::LINE_SEL_NONE || old_cy != cy {
+                window_copy_redraw_screen(wme);
+                return;
+            }
+            let content_sx = if width >= screen_size_x(s) {
+                1
+            } else {
+                screen_size_x(s) - width
+            };
+            if old_cx >= content_sx || cx >= content_sx {
+                window_copy_redraw_screen(wme);
+                return;
+            }
+            screen_write_start_pane(&raw mut ctx, wp, null_mut());
+            screen_write_cursormove(
+                &raw mut ctx,
+                window_copy_cursor_offset(wme, cx, screen_size_x(s)) as i32,
+                cy as i32,
+                0,
+            );
+            screen_write_stop(&raw mut ctx);
+            return;
+        }
         if old_cx == screen_size_x(s) {
             window_copy_redraw_lines(wme, old_cy, 1);
         }
@@ -5523,7 +5793,12 @@ pub unsafe fn window_copy_update_cursor(wme: *mut window_mode_entry, cx: u32, cy
             window_copy_redraw_lines(wme, (*data).cy, 1);
         } else {
             screen_write_start_pane(&raw mut ctx, wp, null_mut());
-            screen_write_cursormove(&raw mut ctx, (*data).cx as i32, (*data).cy as i32, 0);
+            screen_write_cursormove(
+                &raw mut ctx,
+                window_copy_cursor_offset(wme, (*data).cx, screen_size_x(s)) as i32,
+                (*data).cy as i32,
+                0,
+            );
             screen_write_stop(&raw mut ctx);
         }
     }
@@ -5635,6 +5910,14 @@ pub unsafe fn window_copy_set_selection(
         style_apply(&raw mut gc, oo, c!("copy-mode-selection-style"), ft);
         gc.flags |= grid_flag::NOPALETTE;
         format_free(ft);
+        let mut clipx = window_copy_line_number_width(wme);
+        if clipx >= screen_size_x(s) {
+            clipx = screen_size_x(s) - 1;
+        }
+        if window_copy_line_numbers_active(wme) {
+            sx = window_copy_cursor_offset(wme, sx, screen_size_x(s));
+            endsx = window_copy_cursor_offset(wme, endsx, screen_size_x(s));
+        }
         screen_set_selection(
             s,
             sx,
@@ -5642,6 +5925,7 @@ pub unsafe fn window_copy_set_selection(
             endsx,
             endsy,
             (*data).rectflag as u32,
+            clipx,
             (*data).modekeys,
             &raw mut gc,
         );
@@ -5811,9 +6095,18 @@ pub unsafe fn window_copy_copy_buffer(
         let mut ctx: screen_write_ctx = zeroed();
 
         if set_clip && options_get_number_(GLOBAL_OPTIONS, "set-clipboard") != 0 {
+            let mut redraw = window_pane_flags::empty();
+            if window_copy_line_numbers_active(wme)
+                && (*wp).flags.intersects(window_pane_flags::PANE_REDRAW)
+            {
+                // Clear PANE_REDRAW so the clipboard write is not skipped.
+                redraw = window_pane_flags::PANE_REDRAW;
+                (*wp).flags &= !window_pane_flags::PANE_REDRAW;
+            }
             screen_write_start_pane(&raw mut ctx, wp, null_mut());
             screen_write_setselection(&raw mut ctx, c!(""), buf.cast(), len as u32);
             screen_write_stop(&raw mut ctx);
+            (*wp).flags |= redraw;
             notify_pane(c"pane-set-clipboard", wp);
         }
 
@@ -6701,6 +6994,38 @@ pub unsafe fn window_copy_scroll_up(wme: *mut window_mode_entry, mut ny: u32) {
             window_copy_search_marks(wme, null_mut(), (*data).searchregex, 1);
         }
         window_copy_update_selection(wme, 0, 0);
+        if window_copy_line_numbers_active(wme) {
+            if window_copy_line_number_mode(wme)
+                != window_copy_line_numbers::WINDOW_COPY_LINE_NUMBERS_ABSOLUTE
+            {
+                window_copy_redraw_screen(wme);
+                return;
+            }
+            screen_write_start(&raw mut ctx, &raw mut (*data).screen);
+            screen_write_cursormove(&raw mut ctx, 0, 0, 0);
+            screen_write_deleteline(&raw mut ctx, ny, 8);
+            window_copy_write_lines(wme, &raw mut ctx, screen_size_y(s) - ny, ny);
+            window_copy_write_line(wme, &raw mut ctx, 0);
+            if screen_size_y(s) > 1 {
+                window_copy_write_line(wme, &raw mut ctx, 1);
+            }
+            if screen_size_y(s) > 3 {
+                window_copy_write_line(wme, &raw mut ctx, screen_size_y(s) - 2);
+            }
+            if !(*s).sel.is_null() && screen_size_y(s) > ny {
+                window_copy_write_line(wme, &raw mut ctx, screen_size_y(s) - ny - 1);
+            }
+            screen_write_cursormove(
+                &raw mut ctx,
+                window_copy_cursor_offset(wme, (*data).cx, screen_size_x(s)) as i32,
+                (*data).cy as i32,
+                0,
+            );
+            screen_write_stop(&raw mut ctx);
+            (*wp).flags |=
+                window_pane_flags::PANE_REDRAW | window_pane_flags::PANE_REDRAWSCROLLBAR;
+            return;
+        }
 
         screen_write_start_pane(&raw mut ctx, wp, null_mut());
         screen_write_cursormove(&raw mut ctx, 0, 0, 0);
@@ -6716,7 +7041,12 @@ pub unsafe fn window_copy_scroll_up(wme: *mut window_mode_entry, mut ny: u32) {
         if !(*s).sel.is_null() && screen_size_y(s) > ny {
             window_copy_write_line(wme, &raw mut ctx, screen_size_y(s) - ny - 1);
         }
-        screen_write_cursormove(&raw mut ctx, (*data).cx as i32, (*data).cy as i32, 0);
+        screen_write_cursormove(
+            &raw mut ctx,
+            window_copy_cursor_offset(wme, (*data).cx, screen_size_x(s)) as i32,
+            (*data).cy as i32,
+            0,
+        );
         screen_write_stop(&raw mut ctx);
         (*wp).flags |= window_pane_flags::PANE_REDRAWSCROLLBAR;
     }
@@ -6745,6 +7075,33 @@ pub unsafe fn window_copy_scroll_down(wme: *mut window_mode_entry, mut ny: u32) 
             window_copy_search_marks(wme, null_mut(), (*data).searchregex, 1);
         }
         window_copy_update_selection(wme, 0, 0);
+        if window_copy_line_numbers_active(wme) {
+            if window_copy_line_number_mode(wme)
+                != window_copy_line_numbers::WINDOW_COPY_LINE_NUMBERS_ABSOLUTE
+            {
+                window_copy_redraw_screen(wme);
+                return;
+            }
+            screen_write_start(&raw mut ctx, &raw mut (*data).screen);
+            screen_write_cursormove(&raw mut ctx, 0, 0, 0);
+            screen_write_insertline(&raw mut ctx, ny, 8);
+            window_copy_write_lines(wme, &raw mut ctx, 0, ny);
+            if !(*s).sel.is_null() && screen_size_y(s) > ny {
+                window_copy_write_line(wme, &raw mut ctx, ny);
+            } else if ny == 1 {
+                window_copy_write_line(wme, &raw mut ctx, 1);
+            }
+            screen_write_cursormove(
+                &raw mut ctx,
+                window_copy_cursor_offset(wme, (*data).cx, screen_size_x(s)) as i32,
+                (*data).cy as i32,
+                0,
+            );
+            screen_write_stop(&raw mut ctx);
+            (*wp).flags |=
+                window_pane_flags::PANE_REDRAW | window_pane_flags::PANE_REDRAWSCROLLBAR;
+            return;
+        }
 
         screen_write_start_pane(&raw mut ctx, wp, null_mut());
         screen_write_cursormove(&raw mut ctx, 0, 0, 0);
@@ -6755,7 +7112,12 @@ pub unsafe fn window_copy_scroll_down(wme: *mut window_mode_entry, mut ny: u32) 
         } else if ny == 1 {
             window_copy_write_line(wme, &raw mut ctx, 1);
         } /* nuke position */
-        screen_write_cursormove(&raw mut ctx, (*data).cx as i32, (*data).cy as i32, 0);
+        screen_write_cursormove(
+            &raw mut ctx,
+            window_copy_cursor_offset(wme, (*data).cx, screen_size_x(s)) as i32,
+            (*data).cy as i32,
+            0,
+        );
         screen_write_stop(&raw mut ctx);
         (*wp).flags |= window_pane_flags::PANE_REDRAWSCROLLBAR;
     }
@@ -6797,6 +7159,8 @@ pub unsafe fn window_copy_move_mouse(m: *mut mouse_event) {
             return;
         }
 
+        let data: *mut window_copy_mode_data = (*wme).data.cast();
+        x = window_copy_cursor_unoffset(wme, x, screen_size_x(&raw mut (*data).screen));
         window_copy_update_cursor(wme, x, y);
     }
 }
@@ -6828,6 +7192,7 @@ pub unsafe fn window_copy_start_drag(c: *mut client, m: *mut mouse_event) {
         (*c).tty.mouse_drag_release = Some(window_copy_drag_release);
 
         let data: *mut window_copy_mode_data = (*wme).data.cast();
+        x = window_copy_cursor_unoffset(wme, x, screen_size_x(&raw mut (*data).screen));
         let yg = screen_hsize((*data).backing) + y - (*data).oy;
         if x < (*data).selrx || x > (*data).endselrx || yg != (*data).selry {
             (*data).selflag = selflag::SEL_CHAR;
@@ -6889,6 +7254,7 @@ pub unsafe fn window_copy_drag_update(c: *mut client, m: *mut mouse_event) {
         if cmd_mouse_at(wp.as_ptr(), m, &raw mut x, &raw mut y, 0) != 0 {
             return;
         }
+        x = window_copy_cursor_unoffset(wme, x, screen_size_x(&raw mut (*data).screen));
         let old_cx = (*data).cx;
         let old_cy = (*data).cy;
 
@@ -6927,6 +7293,9 @@ pub unsafe fn window_copy_drag_release(c: *mut client, m: *mut mouse_event) {
         }
 
         let data: *mut window_copy_mode_data = (*wme).data.cast();
+        if window_copy_line_numbers_active(wme) {
+            window_copy_drag_update(c, m);
+        }
         evtimer_del(&raw mut (*data).dragtimer);
     }
 }
