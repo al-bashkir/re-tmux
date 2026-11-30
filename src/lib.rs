@@ -1476,6 +1476,7 @@ struct window {
     offset_timer: event,
 
     activity_time: timeval,
+    creation_time: timeval,
 
     active: *mut window_pane,
     last_panes: window_panes,

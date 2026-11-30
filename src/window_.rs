@@ -299,6 +299,10 @@ pub unsafe fn window_create(sx: u32, sy: u32, mut xpixel: u32, mut ypixel: u32) 
         rb_insert(&raw mut WINDOWS, w);
 
         window_set_fill_character(NonNull::new_unchecked(w));
+
+        if gettimeofday(&raw mut (*w).creation_time, null_mut()) != 0 {
+            fatal("gettimeofday failed");
+        }
         window_update_activity(NonNull::new_unchecked(w));
 
         log_debug!(

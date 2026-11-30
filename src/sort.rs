@@ -43,6 +43,9 @@ const SORT_ORDER_NAMES: [(sort_order, &str); 6] = [
     (SORT_SIZE, "size"),
 ];
 
+/// Other names which -O accepts (a pane has a title, not a name).
+const SORT_ORDER_ALIASES: [(sort_order, &str); 1] = [(SORT_NAME, "title")];
+
 /// Sort criteria.
 #[derive(Copy, Clone)]
 pub struct sort_criteria {
@@ -141,38 +144,55 @@ fn sort_session_cmp(order: sort_order, a: &session_key<'_>, b: &session_key<'_>)
     .then_with(|| a.name.cmp(b.name))
 }
 
-struct pane_key {
+struct pane_key<'a> {
     id: u32,
     active_point: u32,
     /// The index in the window.
     index: u32,
+    sx: u32,
+    sy: u32,
+    title: &'a [u8],
 }
 
-/// Compare two panes. Panes have no names, so the index is the tie breaker and the order of any
-/// other field.
-fn sort_pane_cmp(order: sort_order, a: &pane_key, b: &pane_key) -> Ordering {
+/// Compare two panes. Panes have no names, so the title is the tie breaker (and what the name
+/// order sorts); the sort is stable, so panes with the same title stay in the order of the window.
+fn sort_pane_cmp(order: sort_order, a: &pane_key<'_>, b: &pane_key<'_>) -> Ordering {
     match order {
         SORT_ACTIVITY => a.active_point.cmp(&b.active_point),
         SORT_CREATION => a.id.cmp(&b.id),
-        SORT_INDEX | SORT_NAME | SORT_ORDER | SORT_SIZE | SORT_END => Ordering::Equal,
+        SORT_SIZE => cmp_area(a.sx, a.sy, b.sx, b.sy),
+        SORT_INDEX => a.index.cmp(&b.index),
+        SORT_NAME => a.title.cmp(b.title),
+        SORT_ORDER | SORT_END => Ordering::Equal,
     }
-    .then_with(|| a.index.cmp(&b.index))
+    .then_with(|| a.title.cmp(b.title))
+}
+
+/// Compare two sizes by the number of cells.
+fn cmp_area(asx: u32, asy: u32, bsx: u32, bsy: u32) -> Ordering {
+    (u64::from(asx) * u64::from(asy)).cmp(&(u64::from(bsx) * u64::from(bsy)))
 }
 
 struct winlink_key<'a> {
     idx: i32,
     name: &'a [u8],
+    creation: timeval,
     activity: timeval,
+    sx: u32,
+    sy: u32,
 }
 
 /// Compare two winlinks, by window name as the tie breaker.
 fn sort_winlink_cmp(order: sort_order, a: &winlink_key<'_>, b: &winlink_key<'_>) -> Ordering {
     match order {
         SORT_INDEX => a.idx.cmp(&b.idx),
+        // The oldest first.
+        SORT_CREATION => cmp_time(&a.creation, &b.creation),
         // The most recent first.
         SORT_ACTIVITY => cmp_time(&b.activity, &a.activity),
         SORT_NAME => a.name.cmp(b.name),
-        SORT_CREATION | SORT_ORDER | SORT_SIZE | SORT_END => Ordering::Equal,
+        SORT_SIZE => cmp_area(a.sx, a.sy, b.sx, b.sy),
+        SORT_ORDER | SORT_END => Ordering::Equal,
     }
     .then_with(|| a.name.cmp(b.name))
 }
@@ -194,23 +214,29 @@ unsafe fn winlink_key_of<'a>(wl: *mut winlink) -> (winlink_key<'a>, *mut winlink
         let key = winlink_key {
             idx: (*wl).idx,
             name: cstr_bytes((*w).name).unwrap_or_default(),
+            creation: (*w).creation_time,
             activity: (*w).activity_time,
+            sx: (*w).sx,
+            sy: (*w).sy,
         };
         (key, wl)
     }
 }
 
-/// The key of a pane. `wp` and its window must be valid.
-unsafe fn pane_key_of(wp: *mut window_pane) -> (pane_key, *mut window_pane) {
+/// The key of a pane. `wp`, its window and its screen must be valid.
+unsafe fn pane_key_of<'a>(wp: *mut window_pane) -> (pane_key<'a>, *mut window_pane) {
     let mut index = 0;
     // SAFETY: wp is valid; the index stays 0 if it is not in the window.
     unsafe { window_pane_index(wp, &raw mut index) };
-    // SAFETY: as above.
+    // SAFETY: as above; the title of the screen lives as long as the screen.
     let key = unsafe {
         pane_key {
             id: (*wp).id,
             active_point: (*wp).active_point,
             index,
+            sx: (*wp).sx,
+            sy: (*wp).sy,
+            title: cstr_bytes((*(*wp).screen).title).unwrap_or_default(),
         }
     };
     (key, wp)
@@ -247,6 +273,7 @@ pub fn sort_order_from_string(order: Option<&str>) -> sort_order {
     };
     SORT_ORDER_NAMES
         .iter()
+        .chain(&SORT_ORDER_ALIASES)
         .find(|(_, name)| name.eq_ignore_ascii_case(order))
         .map_or(SORT_END, |&(o, _)| o)
 }
@@ -545,35 +572,81 @@ mod tests {
         assert_eq!(sorted(keys(), &crit(SORT_SIZE, false), sort_session_cmp), [3, 1, 2]);
     }
 
-    fn pane(id: u32, active_point: u32, index: u32) -> pane_key {
+    fn pane<'a>(id: u32, active_point: u32, index: u32, size: (u32, u32), title: &'a str) -> pane_key<'a> {
         pane_key {
             id,
             active_point,
             index,
+            sx: size.0,
+            sy: size.1,
+            title: title.as_bytes(),
         }
     }
 
     #[test]
-    fn panes_by_creation_activity_and_index() {
-        let keys = || vec![pane(7, 3, 0), pane(5, 3, 1), pane(6, 1, 2)];
+    fn panes_by_every_order() {
+        let keys = || {
+            vec![
+                pane(7, 3, 0, (80, 9), "zebra"),
+                pane(5, 3, 1, (80, 8), "apple"),
+                pane(6, 1, 2, (40, 20), "apple"),
+            ]
+        };
         assert_eq!(sorted(keys(), &crit(SORT_CREATION, false), sort_pane_cmp), [2, 3, 1]);
         assert_eq!(sorted(keys(), &crit(SORT_CREATION, true), sort_pane_cmp), [1, 3, 2]);
-        // The same active point is by index.
-        assert_eq!(sorted(keys(), &crit(SORT_ACTIVITY, false), sort_pane_cmp), [3, 1, 2]);
-        assert_eq!(sorted(keys(), &crit(SORT_ACTIVITY, true), sort_pane_cmp), [2, 1, 3]);
-        // Panes have no names: any other order is by index.
-        for order in [SORT_NAME, SORT_INDEX, SORT_SIZE] {
-            assert_eq!(sorted(keys(), &crit(order, false), sort_pane_cmp), [1, 2, 3]);
-            assert_eq!(sorted(keys(), &crit(order, true), sort_pane_cmp), [3, 2, 1]);
-        }
+        // The same active point is by title.
+        assert_eq!(sorted(keys(), &crit(SORT_ACTIVITY, false), sort_pane_cmp), [3, 2, 1]);
+        assert_eq!(sorted(keys(), &crit(SORT_ACTIVITY, true), sort_pane_cmp), [1, 2, 3]);
+        assert_eq!(sorted(keys(), &crit(SORT_INDEX, false), sort_pane_cmp), [1, 2, 3]);
+        assert_eq!(sorted(keys(), &crit(SORT_INDEX, true), sort_pane_cmp), [3, 2, 1]);
+        // The same title stays in the order of the window, also if reversed.
+        assert_eq!(sorted(keys(), &crit(SORT_NAME, false), sort_pane_cmp), [2, 3, 1]);
+        assert_eq!(sorted(keys(), &crit(SORT_NAME, true), sort_pane_cmp), [1, 2, 3]);
+        // The number of cells: 720, 640, 800.
+        assert_eq!(sorted(keys(), &crit(SORT_SIZE, false), sort_pane_cmp), [2, 1, 3]);
+        assert_eq!(sorted(keys(), &crit(SORT_SIZE, true), sort_pane_cmp), [3, 1, 2]);
+    }
+
+    #[test]
+    fn size_is_the_area_without_overflow() {
+        assert_eq!(cmp_area(2, 3, 3, 2), Ordering::Equal);
+        assert_eq!(cmp_area(u32::MAX, u32::MAX, 1, 1), Ordering::Greater);
+        assert_eq!(cmp_area(0, u32::MAX, 1, 1), Ordering::Less);
     }
 
     fn winlink<'a>(idx: i32, name: &'a str, activity: i64) -> winlink_key<'a> {
         winlink_key {
             idx,
             name: name.as_bytes(),
+            creation: tv(0, 0),
             activity: tv(activity, 0),
+            sx: 0,
+            sy: 0,
         }
+    }
+
+    #[test]
+    fn winlinks_by_creation_and_size() {
+        let key = |idx, name, creation: (i64, i64), size: (u32, u32)| winlink_key {
+            creation: tv(creation.0, creation.1),
+            sx: size.0,
+            sy: size.1,
+            ..winlink(idx, name, 0)
+        };
+        let keys = || {
+            vec![
+                key(0, "c", (5, 0), (80, 24)),
+                key(1, "a", (4, 9), (30, 10)),
+                key(2, "b", (5, 1), (80, 24)),
+                key(3, "d", (4, 9), (80, 24)),
+            ]
+        };
+        // The oldest first (the microseconds count), the same time by name.
+        assert_eq!(sorted(keys(), &crit(SORT_CREATION, false), sort_winlink_cmp), [2, 4, 1, 3]);
+        assert_eq!(sorted(keys(), &crit(SORT_CREATION, true), sort_winlink_cmp), [3, 1, 4, 2]);
+        // The smallest first, the same size by name.
+        assert_eq!(sorted(keys(), &crit(SORT_SIZE, false), sort_winlink_cmp), [2, 3, 1, 4]);
+        assert_eq!(sorted(keys(), &crit(SORT_SIZE, true), sort_winlink_cmp), [4, 1, 3, 2]);
     }
 
     #[test]
@@ -586,7 +659,7 @@ mod tests {
         // The most recent first, the same time by name.
         assert_eq!(sorted(keys(), &crit(SORT_ACTIVITY, false), sort_winlink_cmp), [2, 3, 1]);
         assert_eq!(sorted(keys(), &crit(SORT_ACTIVITY, true), sort_winlink_cmp), [1, 3, 2]);
-        // No creation time or size yet: by name.
+        // The same creation time and size: by name.
         assert_eq!(sorted(keys(), &crit(SORT_CREATION, false), sort_winlink_cmp), [3, 1, 2]);
         assert_eq!(sorted(keys(), &crit(SORT_SIZE, false), sort_winlink_cmp), [3, 1, 2]);
     }
@@ -667,6 +740,12 @@ mod tests {
             assert_eq!(sort_order_from_string(Some(name)), order);
             assert_eq!(sort_order_from_string(Some(&name.to_uppercase())), order);
             assert_eq!(sort_order_to_string(order), Some(name));
+        }
+        // An alias gives the order, but the order has its own name.
+        for (order, alias) in SORT_ORDER_ALIASES {
+            assert_eq!(sort_order_from_string(Some(alias)), order);
+            assert_eq!(sort_order_from_string(Some(&alias.to_uppercase())), order);
+            assert_ne!(sort_order_to_string(order), Some(alias));
         }
         assert_eq!(sort_order_from_string(Some("time")), SORT_END);
         assert_eq!(sort_order_from_string(Some("")), SORT_END);
