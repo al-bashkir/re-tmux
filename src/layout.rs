@@ -203,6 +203,31 @@ pub unsafe fn layout_make_node(lc: *mut layout_cell, type_: layout_type) {
     }
 }
 
+/// Fix Z indexes.
+pub unsafe fn layout_fix_zindexes(w: *mut window, lc: *mut layout_cell) {
+    unsafe {
+        if lc.is_null() {
+            return;
+        }
+
+        match (*lc).type_ {
+            layout_type::LAYOUT_WINDOWPANE => {
+                // A parsed layout has a pane in every cell; C does not check.
+                if !(*lc).wp.is_null() {
+                    tailq_insert_tail::<_, discr_zentry>(&raw mut (*w).z_index, (*lc).wp);
+                }
+            }
+            layout_type::LAYOUT_LEFTRIGHT
+            | layout_type::LAYOUT_TOPBOTTOM
+            | layout_type::LAYOUT_FLOATING => {
+                for lcchild in tailq_foreach(&raw mut (*lc).cells) {
+                    layout_fix_zindexes(w, lcchild.as_ptr());
+                }
+            }
+        }
+    }
+}
+
 /// Fix cell offsets for a child cell.
 unsafe fn layout_fix_offsets1(lc: *mut layout_cell) {
     unsafe {

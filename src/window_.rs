@@ -616,6 +616,14 @@ pub unsafe fn window_redraw_active_switch(w: *mut window, mut wp: *mut window_pa
                     }
                 }
             }
+
+            // If the pane is floating, move to the front.
+            if (*wp).flags.intersects(window_pane_flags::PANE_FLOATING) {
+                tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+                tailq_insert_head::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+                (*wp).flags |= window_pane_flags::PANE_REDRAW;
+            }
+
             if wp == (*w).active {
                 break;
             }
@@ -628,7 +636,27 @@ pub unsafe fn window_get_active_at(w: *mut window, x: u32, y: u32) -> *mut windo
     unsafe {
         let pane_status: i32 = options_get_number___(&*(*w).options, "pane-border-status");
 
-        for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+        // From fd10db5a (a later commit): when panes share a border, prefer the pane for which the
+        // border is the status line. Without it the pane above gets the click and the mouse
+        // controls on the status line of the lower pane stop working.
+        if pane_status == pane_status::PANE_STATUS_TOP as i32 {
+            for wp in tailq_foreach::<_, discr_zentry>(&raw mut (*w).z_index).map(NonNull::as_ptr) {
+                if !window_pane_visible(wp)
+                    || (*wp).flags.intersects(window_pane_flags::PANE_FLOATING)
+                {
+                    continue;
+                }
+                let (xoff, yoff, sx, _) = window_pane_full_size_offset(wp);
+                if (x as i64) < xoff as i64 || x as i64 > xoff as i64 + sx as i64 {
+                    continue;
+                }
+                if y as i64 == yoff as i64 - 1 {
+                    return wp;
+                }
+            }
+        }
+
+        for wp in tailq_foreach::<_, discr_zentry>(&raw mut (*w).z_index).map(NonNull::as_ptr) {
             if !window_pane_visible(wp) {
                 continue;
             }
@@ -636,15 +664,30 @@ pub unsafe fn window_get_active_at(w: *mut window, x: u32, y: u32) -> *mut windo
             // The offsets are signed: a pane with a scrollbar on the left may start before 0.
             let (xoff, yoff) = (xoff as i64, yoff as i64);
             let (x, y, sx, sy) = (x as i64, y as i64, sx as i64, sy as i64);
-            if x < xoff || x > xoff + sx {
-                continue;
-            }
-            if pane_status == pane_status::PANE_STATUS_TOP as i32 {
-                if y <= yoff - 2 || y > yoff + sy - 1 {
+            if !(*wp).flags.intersects(window_pane_flags::PANE_FLOATING) {
+                // Tiled - to and including bottom or right border.
+                if x < xoff || x > xoff + sx {
                     continue;
                 }
-            } else if y < yoff || y > yoff + sy {
-                continue;
+                if pane_status == pane_status::PANE_STATUS_TOP as i32 {
+                    if y < yoff - 1 || y > yoff + sy {
+                        continue;
+                    }
+                } else if y < yoff || y > yoff + sy {
+                    continue;
+                }
+            } else {
+                // Floating - include top or left border.
+                if x < xoff - 1 || x > xoff + sx {
+                    continue;
+                }
+                if pane_status == pane_status::PANE_STATUS_TOP as i32 {
+                    if y <= yoff - 2 || y > yoff + sy - 1 {
+                        continue;
+                    }
+                } else if y < yoff - 1 || y > yoff + sy {
+                    continue;
+                }
             }
             return wp;
         }
@@ -818,6 +861,12 @@ pub unsafe fn window_add_pane(
                 tailq_insert_after::<_, discr_entry>(&raw mut (*w).panes, other, wp);
             }
         }
+        if !flags.intersects(spawn_flags::SPAWN_FLOATING) {
+            tailq_insert_tail::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+        } else {
+            tailq_insert_head::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+            (*wp).flags |= window_pane_flags::PANE_FLOATING;
+        }
 
         wp
     }
@@ -855,6 +904,7 @@ pub unsafe fn window_remove_pane(w: *mut window, wp: *mut window_pane) {
         window_lost_pane(w, wp);
 
         tailq_remove::<_, discr_entry>(&raw mut (*w).panes, wp);
+        tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
         window_pane_destroy(wp);
     }
 }
@@ -948,6 +998,7 @@ pub unsafe fn window_destroy_panes(w: *mut window) {
         while !tailq_empty(&raw mut (*w).panes) {
             wp = tailq_first(&raw mut (*w).panes);
             tailq_remove::<_, discr_entry>(&raw mut (*w).panes, wp);
+            tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
             window_pane_destroy(wp);
         }
     }

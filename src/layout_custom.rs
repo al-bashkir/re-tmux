@@ -306,6 +306,16 @@ pub unsafe fn layout_parse(w: *mut window, mut layout: *const u8, cause: *mut *m
                 layout_assign(&raw mut wp, floating_lc, window_pane_flags::PANE_FLOATING.bits());
             }
 
+            // Fix pane Z indexes.
+            while !tailq_empty(&raw mut (*w).z_index) {
+                wp = tailq_first(&raw mut (*w).z_index);
+                tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+            }
+            if !floating_lc.is_null() {
+                layout_fix_zindexes(w, floating_lc);
+            }
+            layout_fix_zindexes(w, tiled_lc);
+
             // Update pane offsets and sizes.
             layout_fix_offsets(w);
             layout_fix_panes(w, null_mut());
