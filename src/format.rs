@@ -99,6 +99,8 @@ bitflags::bitflags! {
         const FORMAT_CHARACTER = 0x10000;
         const FORMAT_COLOUR = 0x20000;
         const FORMAT_CLIENTS = 0x40000;
+        const FORMAT_NOT = 0x80000;
+        const FORMAT_NOT_NOT = 0x100000;
     }
 }
 
@@ -3891,7 +3893,7 @@ pub unsafe fn format_build_modifiers(
             }
 
             // Check single character modifiers with no arguments.
-            if !strchr(c!("labcdnwETSWPL<>"), *cp as i32).is_null() && format_is_end(*cp.add(1)) {
+            if !strchr(c!("labcdnwETSWPL!<>"), *cp as i32).is_null() && format_is_end(*cp.add(1)) {
                 format_add_modifier(&raw mut list, count, cp, 1, null_mut(), 0);
                 cp = cp.add(1);
                 continue;
@@ -3900,6 +3902,7 @@ pub unsafe fn format_build_modifiers(
             // Then try double character with no arguments.
             if (memcmp(c!("||").cast(), cp.cast(), 2) == 0
                 || memcmp(c!("&&").cast(), cp.cast(), 2) == 0
+                || memcmp(c!("!!").cast(), cp.cast(), 2) == 0
                 || memcmp(c!("!=").cast(), cp.cast(), 2) == 0
                 || memcmp(c!("==").cast(), cp.cast(), 2) == 0
                 || memcmp(c!("<=").cast(), cp.cast(), 2) == 0
@@ -4059,6 +4062,55 @@ pub unsafe fn format_search(
             }
         }
         format_nul!("{}", window_pane_search(wp, s, regex, ignore))
+    }
+}
+
+/// Handle unary boolean operators, "!" and "!!".
+unsafe fn format_bool_op_1(es: *mut format_expand_state, fmt: *const u8, not: bool) -> *mut u8 {
+    unsafe {
+        let expanded = format_expand1(es, fmt);
+        let result = format_true(expanded) != not;
+        free_(expanded);
+
+        xstrdup(if result { c!("1") } else { c!("0") }).as_ptr()
+    }
+}
+
+/// Handle n-ary boolean operators, "&&" and "||".
+unsafe fn format_bool_op_n(es: *mut format_expand_state, fmt: *const u8, and: bool) -> *mut u8 {
+    unsafe {
+        let mut result = and;
+        let mut cp1 = fmt;
+
+        // Stop at the first operand that decides the result.
+        while result == and {
+            let cp2 = format_skip(cp1, c!(","));
+
+            let raw = if cp2.is_null() {
+                xstrdup(cp1).as_ptr()
+            } else {
+                xstrndup(cp1, cp2.offset_from(cp1) as usize).as_ptr()
+            };
+            let expanded = format_expand1(es, raw);
+            free_(raw);
+            format_log1!(
+                es,
+                c!("format_bool_op_n"),
+                "operator {} has operand: {}",
+                if and { "&&" } else { "||" },
+                _s(expanded),
+            );
+
+            result = format_true(expanded);
+            free_(expanded);
+
+            if cp2.is_null() {
+                break;
+            }
+            cp1 = cp2.add(1);
+        }
+
+        xstrdup(if result { c!("1") } else { c!("0") }).as_ptr()
     }
 }
 
@@ -4497,6 +4549,7 @@ pub unsafe fn format_replace(
 
         let list: *mut format_modifier;
         let mut cmp: *mut format_modifier = null_mut();
+        let mut bool_op_n: *mut format_modifier = null_mut();
         let mut search: *mut format_modifier = null_mut();
 
         let mut sub: *mut *mut format_modifier = null_mut();
@@ -4541,6 +4594,7 @@ pub unsafe fn format_replace(
                     if (*fm).size == 1 {
                         match (*fm).modifier[0] {
                             b'm' | b'<' | b'>' => cmp = fm,
+                            b'!' => modifiers |= format_modifiers::FORMAT_NOT,
                             b'C' => search = fm,
                             b's' => {
                                 if (*fm).argc < 2 {
@@ -4617,15 +4671,20 @@ pub unsafe fn format_replace(
                             b'L' => modifiers |= format_modifiers::FORMAT_CLIENTS,
                             _ => (),
                         }
-                    } else if (*fm).size == 2
-                        && (streq_((*fm).modifier.as_ptr(), "||")
+                    } else if (*fm).size == 2 {
+                        if streq_((*fm).modifier.as_ptr(), "||")
                             || streq_((*fm).modifier.as_ptr(), "&&")
-                            || streq_((*fm).modifier.as_ptr(), "==")
+                        {
+                            bool_op_n = fm;
+                        } else if streq_((*fm).modifier.as_ptr(), "!!") {
+                            modifiers |= format_modifiers::FORMAT_NOT_NOT;
+                        } else if streq_((*fm).modifier.as_ptr(), "==")
                             || streq_((*fm).modifier.as_ptr(), "!=")
                             || streq_((*fm).modifier.as_ptr(), ">=")
-                            || streq_((*fm).modifier.as_ptr(), "<="))
-                    {
-                        cmp = fm;
+                            || streq_((*fm).modifier.as_ptr(), "<=")
+                        {
+                            cmp = fm;
+                        }
                     }
                 }
 
@@ -4706,6 +4765,17 @@ pub unsafe fn format_replace(
                         value = format_search(search, wp, new);
                     }
                     free_(new);
+                } else if modifiers.intersects(format_modifiers::FORMAT_NOT) {
+                    value = format_bool_op_1(es, copy, true);
+                } else if modifiers.intersects(format_modifiers::FORMAT_NOT_NOT) {
+                    value = format_bool_op_1(es, copy, false);
+                } else if !bool_op_n.is_null() {
+                    // n-ary boolean operator.
+                    if streq_((*bool_op_n).modifier.as_ptr(), "||") {
+                        value = format_bool_op_n(es, copy, false);
+                    } else if streq_((*bool_op_n).modifier.as_ptr(), "&&") {
+                        value = format_bool_op_n(es, copy, true);
+                    }
                 } else if !cmp.is_null() {
                     // Comparison of left and right.
                     if format_choose(es, copy, &raw mut left, &raw mut right, 1) != 0 {
@@ -4733,19 +4803,7 @@ pub unsafe fn format_replace(
                         _s(right),
                     );
 
-                    if streq_((*cmp).modifier.as_ptr(), "||") {
-                        if format_true(left) || format_true(right) {
-                            value = xstrdup(c!("1")).as_ptr();
-                        } else {
-                            value = xstrdup(c!("0")).as_ptr();
-                        }
-                    } else if streq_((*cmp).modifier.as_ptr(), "&&") {
-                        if format_true(left) && format_true(right) {
-                            value = xstrdup(c!("1")).as_ptr();
-                        } else {
-                            value = xstrdup(c!("0")).as_ptr();
-                        }
-                    } else if streq_((*cmp).modifier.as_ptr(), "==") {
+                    if streq_((*cmp).modifier.as_ptr(), "==") {
                         if strcmp(left, right) == 0 {
                             value = xstrdup(c!("1")).as_ptr();
                         } else {
