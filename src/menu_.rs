@@ -702,19 +702,11 @@ unsafe fn menu_resize_cb(c: *mut client, data: *mut c_void) {
         let h = (*(*md).menu).items.len() as u32 + 2;
 
         if nx + w > (*c).tty.sx {
-            nx = if (*c).tty.sx <= w {
-                0
-            } else {
-                (*c).tty.sx - w
-            };
+            nx = (*c).tty.sx.saturating_sub(w);
         }
 
         if ny + h > (*c).tty.sy {
-            ny = if (*c).tty.sy <= h {
-                0
-            } else {
-                (*c).tty.sy - h
-            };
+            ny = (*c).tty.sy.saturating_sub(h);
         }
         (*md).px = nx;
         (*md).py = ny;

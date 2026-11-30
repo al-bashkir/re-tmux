@@ -1046,7 +1046,7 @@ struct image {
     sx: u32,
     sy: u32,
 
-    /// The list of the screen (images or saved_images) that holds the image.
+    /// The list of the screen (`images` or `saved_images`) that holds the image.
     list: *mut images,
     entry: tailq_entry<image>,
 
