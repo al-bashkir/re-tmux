@@ -184,10 +184,12 @@ pub unsafe fn control_free_sub(cs: *mut control_state, csub: *mut control_sub) {
     unsafe {
         for csp in rb_foreach(&raw mut (*csub).panes).map(NonNull::as_ptr) {
             rb_remove(&raw mut (*csub).panes, csp);
+            free_((*csp).last);
             free_(csp);
         }
         for csw in rb_foreach(&raw mut (*csub).windows).map(NonNull::as_ptr) {
             rb_remove(&raw mut (*csub).windows, csw);
+            free_((*csw).last);
             free_(csw);
         }
         free_((*csub).last);
@@ -282,6 +284,7 @@ pub unsafe fn control_reset_offsets(c: *mut client) {
         let cs = (*c).control_state;
 
         for cp in rb_foreach(&raw mut (*cs).panes).map(NonNull::as_ptr) {
+            control_discard_pane(c, cp);
             rb_remove(&raw mut (*cs).panes, cp);
             free_(cp);
         }
