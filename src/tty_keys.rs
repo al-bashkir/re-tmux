@@ -1762,7 +1762,8 @@ unsafe fn tty_keys_mouse(
                 if !ch.is_ascii_digit() {
                     return -1;
                 }
-                sgr_b = 10 * sgr_b + (ch - b'0') as u32;
+                // Numbers from the terminal wrap as the u_int of C does.
+                sgr_b = sgr_b.wrapping_mul(10).wrapping_add((ch - b'0') as u32);
             }
             loop {
                 if len <= *size {
@@ -1776,7 +1777,7 @@ unsafe fn tty_keys_mouse(
                 if !ch.is_ascii_digit() {
                     return -1;
                 }
-                x = 10 * x + (ch - b'0') as u32;
+                x = x.wrapping_mul(10).wrapping_add((ch - b'0') as u32);
             }
             loop {
                 if len <= *size {
@@ -1790,7 +1791,7 @@ unsafe fn tty_keys_mouse(
                 if !ch.is_ascii_digit() {
                     return -1;
                 }
-                y = 10 * y + (ch - b'0') as u32;
+                y = y.wrapping_mul(10).wrapping_add((ch - b'0') as u32);
             }
             log_debug!(
                 "{0}: mouse input (SGR): {2:1$}",
