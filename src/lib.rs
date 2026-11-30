@@ -1470,6 +1470,9 @@ struct window {
     new_xpixel: u32,
     new_ypixel: u32,
 
+    last_new_pane_x: u32,
+    last_new_pane_y: u32,
+
     fill_character: *mut utf8_data,
     flags: window_flag,
 

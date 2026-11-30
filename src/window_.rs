@@ -574,6 +574,7 @@ pub unsafe fn window_set_active_pane(w: *mut window, wp: *mut window_pane, notif
         }
 
         tty_update_window_offset(w);
+        server_redraw_window(w);
 
         if notify != 0 {
             notify_window(c"window-pane-changed", w);
@@ -616,6 +617,9 @@ pub unsafe fn window_redraw_active_switch(w: *mut window, mut wp: *mut window_pa
                     }
                 }
             }
+            if wp == (*w).active {
+                break;
+            }
 
             // If the pane is floating, move to the front.
             if (*wp).flags.intersects(window_pane_flags::PANE_FLOATING) {
@@ -624,10 +628,10 @@ pub unsafe fn window_redraw_active_switch(w: *mut window, mut wp: *mut window_pa
                 (*wp).flags |= window_pane_flags::PANE_REDRAW;
             }
 
-            if wp == (*w).active {
+            wp = (*w).active;
+            if wp.is_null() {
                 break;
             }
-            wp = (*w).active;
         }
     }
 }
@@ -855,7 +859,7 @@ pub unsafe fn window_add_pane(
             }
         } else {
             log_debug!("{}: @{} after %%{}", func, (*w).id, (*wp).id);
-            if flags.intersects(SPAWN_FULLSIZE) {
+            if flags.intersects(SPAWN_FULLSIZE | spawn_flags::SPAWN_FLOATING) {
                 tailq_insert_tail::<_, discr_entry>(&raw mut (*w).panes, wp);
             } else {
                 tailq_insert_after::<_, discr_entry>(&raw mut (*w).panes, other, wp);
@@ -864,8 +868,8 @@ pub unsafe fn window_add_pane(
         if !flags.intersects(spawn_flags::SPAWN_FLOATING) {
             tailq_insert_tail::<_, discr_zentry>(&raw mut (*w).z_index, wp);
         } else {
-            tailq_insert_head::<_, discr_zentry>(&raw mut (*w).z_index, wp);
             (*wp).flags |= window_pane_flags::PANE_FLOATING;
+            tailq_insert_head::<_, discr_zentry>(&raw mut (*w).z_index, wp);
         }
 
         wp
@@ -2276,7 +2280,7 @@ pub unsafe fn window_pane_border_status_get_range(
 
 /// Work out the size, spawn flags and type of the split for a new tiled pane from the arguments
 /// of new-pane and split-window. Return -1 with `cause` set if the size is not valid.
-pub unsafe fn window_pane_tile_geometry(
+pub unsafe fn window_pane_tiled_geometry(
     w: *mut window,
     wp: *mut window_pane,
     out_size: *mut i32,
@@ -2337,6 +2341,105 @@ pub unsafe fn window_pane_tile_geometry(
         *out_size = size;
         *out_flags = flags;
         *out_type = type_;
+        0
+    }
+}
+
+/// Work out the position and size of a new floating pane from the arguments of new-pane. Return -1
+/// with `cause` set if one is not valid. Without -X and -Y the pane goes a step right and down
+/// from the last one.
+pub unsafe fn window_pane_floating_geometry(
+    w: *mut window,
+    out_x: *mut u32,
+    out_y: *mut u32,
+    out_sx: *mut u32,
+    out_sy: *mut u32,
+    item: *mut cmdq_item,
+    args: *mut args,
+    cause: *mut *mut u8,
+) -> i32 {
+    unsafe {
+        let mut sx = (*w).sx / 2;
+        let mut sy = (*w).sy / 2;
+        let x;
+        let y;
+
+        if args_has(args, 'x') {
+            sx = args_percentage_and_expand(
+                args,
+                b'x',
+                0,
+                u16::MAX as i64,
+                (*w).sx as i64,
+                item,
+                cause,
+            ) as u32;
+            if !(*cause).is_null() {
+                return -1;
+            }
+        }
+        if args_has(args, 'y') {
+            sy = args_percentage_and_expand(
+                args,
+                b'y',
+                0,
+                u16::MAX as i64,
+                (*w).sy as i64,
+                item,
+                cause,
+            ) as u32;
+            if !(*cause).is_null() {
+                return -1;
+            }
+        }
+
+        if args_has(args, 'X') {
+            x = args_percentage_and_expand(
+                args,
+                b'X',
+                0,
+                u16::MAX as i64,
+                (*w).sx as i64,
+                item,
+                cause,
+            ) as u32;
+            if !(*cause).is_null() {
+                return -1;
+            }
+        } else {
+            x = if (*w).last_new_pane_x == 0 || (*w).last_new_pane_x > (*w).sx {
+                4
+            } else {
+                (*w).last_new_pane_x + 4
+            };
+            (*w).last_new_pane_x = x;
+        }
+        if args_has(args, 'Y') {
+            y = args_percentage_and_expand(
+                args,
+                b'Y',
+                0,
+                u16::MAX as i64,
+                (*w).sy as i64,
+                item,
+                cause,
+            ) as u32;
+            if !(*cause).is_null() {
+                return -1;
+            }
+        } else {
+            y = if (*w).last_new_pane_y == 0 || (*w).last_new_pane_y > (*w).sy {
+                2
+            } else {
+                (*w).last_new_pane_y + 2
+            };
+            (*w).last_new_pane_y = y;
+        }
+
+        *out_x = x;
+        *out_y = y;
+        *out_sx = sx;
+        *out_sy = sy;
         0
     }
 }

@@ -20,8 +20,8 @@ pub static CMD_NEW_PANE_ENTRY: cmd_entry = cmd_entry {
     name: "new-pane",
     alias: Some("newp"),
 
-    args: args_parse::new("bc:de:fF:hIkl:m:p:PR:s:S:t:vZ", 0, -1, None),
-    usage: "[-bdefhIklPvZ] [-c start-directory] [-e environment] [-F format] [-l size] [-m message] [-p percentage] [-s style] [-S active-border-style] [-R inactive-border-style] [-t target-pane] [shell-command [argument ...]]",
+    args: args_parse::new("bc:de:fF:hIkl:Lm:p:PR:s:S:t:vx:X:y:Y:Z", 0, -1, None),
+    usage: "[-bdefhIklPvZ] [-c start-directory] [-e environment] [-F format] [-l size] [-m message] [-p percentage] [-s style] [-S active-border-style] [-R inactive-border-style] [-x width] [-y height] [-X x-position] [-Y y-position] [-t target-pane] [shell-command [argument ...]]",
 
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
 
@@ -44,7 +44,44 @@ pub static CMD_SPLIT_WINDOW_ENTRY: cmd_entry = cmd_entry {
     source: cmd_entry_flag::zeroed(),
 };
 
-unsafe fn cmd_split_window_get_tiled_layout_cell(
+unsafe fn cmd_split_window_get_floating_cell(
+    item: *mut cmdq_item,
+    args: *mut args,
+    w: *mut window,
+) -> *mut layout_cell {
+    unsafe {
+        let mut cause = null_mut();
+        let (mut x, mut y, mut sx, mut sy) = (0, 0, 0, 0);
+
+        if window_pane_floating_geometry(
+            w,
+            &raw mut x,
+            &raw mut y,
+            &raw mut sx,
+            &raw mut sy,
+            item,
+            args,
+            &raw mut cause,
+        ) != 0
+        {
+            cmdq_error!(item, "invalid floating pane geometry {}", _s(cause));
+            free_(cause);
+            return null_mut();
+        }
+
+        // Floating panes sit in layout cells which are not in the layout_root tree so we call it
+        // with parent == NULL.
+        let lc = layout_create_cell(null_mut());
+        (*lc).xoff = x as i32;
+        (*lc).yoff = y as i32;
+        (*lc).sx = sx;
+        (*lc).sy = sy;
+
+        lc
+    }
+}
+
+unsafe fn cmd_split_window_get_tiled_cell(
     item: *mut cmdq_item,
     args: *mut args,
     w: *mut window,
@@ -56,7 +93,12 @@ unsafe fn cmd_split_window_get_tiled_layout_cell(
         let mut cause = null_mut();
         let mut size = 0;
 
-        if window_pane_tile_geometry(
+        if (*wp).flags.intersects(window_pane_flags::PANE_FLOATING) {
+            cmdq_error!(item, "can't split a floating pane");
+            return null_mut();
+        }
+
+        if window_pane_tiled_geometry(
             w,
             wp,
             &raw mut size,
@@ -159,9 +201,15 @@ unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         let mut cause = null_mut();
         let count = args_count(args);
 
+        // Floating panes are not enabled yet: C 3.7 has `!args_has(args, 'L')` here for new-pane.
+        let is_floating = false;
         let mut input = args_has(args, 'I') && count == 0;
 
-        let mut flags = spawn_flags::empty();
+        let mut flags = if is_floating {
+            spawn_flags::SPAWN_FLOATING
+        } else {
+            spawn_flags::empty()
+        };
         if args_has(args, 'b') {
             flags |= SPAWN_BEFORE;
         }
@@ -172,7 +220,11 @@ unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
             flags |= SPAWN_EMPTY;
         }
 
-        let lc = cmd_split_window_get_tiled_layout_cell(item, args, w, wp, flags);
+        let lc = if is_floating {
+            cmd_split_window_get_floating_cell(item, args, w)
+        } else {
+            cmd_split_window_get_tiled_cell(item, args, w, wp, flags)
+        };
         if lc.is_null() {
             return cmd_retval::CMD_RETURN_ERROR;
         }
@@ -226,7 +278,9 @@ unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
             match window_pane_start_input(new_wp, item, &raw mut cause) {
                 -1 => {
                     server_client_remove_pane(new_wp);
-                    layout_close_pane(new_wp);
+                    if !is_floating {
+                        layout_close_pane(new_wp);
+                    }
                     window_remove_pane((*wp).window, new_wp);
                     cmdq_error!(item, "{}", _s(cause));
                     free_(cause);
@@ -245,8 +299,11 @@ unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         if !args_has(args, 'd') {
             cmd_find_from_winlink_pane(current, wl, new_wp, cmd_find_flags::empty());
         }
-        window_pop_zoom((*wp).window);
-        server_redraw_window((*wp).window);
+
+        if !is_floating {
+            window_pop_zoom((*wp).window);
+            server_redraw_window((*wp).window);
+        }
         server_status_session(s);
 
         if args_has(args, 'P') {
