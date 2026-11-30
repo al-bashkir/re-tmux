@@ -1809,16 +1809,20 @@ bitflags::bitflags! {
         const TTY_OPENED = 0x20;
         const TTY_OSC52QUERY = 0x40;
         const TTY_BLOCK = 0x80;
-        const TTY_HAVEDA = 0x100; // Primary DA.
+        const TTY_HAVEDA = 0x100;
         const TTY_HAVEXDA = 0x200;
         const TTY_SYNCING = 0x400;
-        const TTY_HAVEDA2 = 0x800; // Secondary DA.
+        const TTY_HAVEDA2 = 0x800;
         const TTY_WINSIZEQUERY = 0x1000;
+        const TTY_HAVEFG = 0x2000;
+        const TTY_HAVEBG = 0x4000;
     }
 }
 const TTY_ALL_REQUEST_FLAGS: tty_flags = tty_flags::TTY_HAVEDA
     .union(tty_flags::TTY_HAVEDA2)
-    .union(tty_flags::TTY_HAVEXDA);
+    .union(tty_flags::TTY_HAVEXDA)
+    .union(tty_flags::TTY_HAVEFG)
+    .union(tty_flags::TTY_HAVEBG);
 
 /// Client terminal.
 #[repr(C)]
