@@ -856,6 +856,16 @@ pub unsafe fn window_copy_get_line(wp: *mut window_pane, y: u32) -> String {
     }
 }
 
+pub unsafe fn window_copy_get_hyperlink(wp: *mut window_pane, x: u32, y: u32) -> Option<String> {
+    unsafe {
+        let wme: *mut window_mode_entry = tailq_first(&raw mut (*wp).modes);
+        let data: *mut window_copy_mode_data = (*wme).data.cast();
+        let gd = (*data).screen.grid;
+
+        format_grid_hyperlink(gd, x, (*gd).hsize + y, (*wp).screen)
+    }
+}
+
 /// Get the current offset into the history and the history size, if the mode has data.
 pub unsafe fn window_copy_get_current_offset(wp: *mut window_pane) -> Option<(u32, u32)> {
     unsafe {
