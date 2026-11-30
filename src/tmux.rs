@@ -158,7 +158,7 @@ unsafe fn expand_path(path: *const u8, home: Option<&CStr>) -> Option<CString> {
     }
 }
 
-unsafe fn expand_paths(s: &str, paths: &mut Vec<CString>, ignore_errors: i32) {
+unsafe fn expand_paths(s: &str, paths: &mut Vec<CString>, no_realpath: bool) {
     unsafe {
         let home = find_home();
         let mut path: CString;
@@ -179,22 +179,22 @@ unsafe fn expand_paths(s: &str, paths: &mut Vec<CString>, ignore_errors: i32) {
                 continue;
             };
 
-            match PathBuf::from(cstr_to_os(expanded.as_ptr().cast())).canonicalize() {
-                Ok(resolved) => {
-                    path = CString::new(std::os::unix::ffi::OsStringExt::into_vec(resolved.into_os_string())).unwrap();
-                    // free_(expanded);
-                }
-                Err(_) => {
-                    log_debug!(
-                        "{func}: realpath(\"{}\") failed: {}",
-                        expanded.to_string_lossy(),
-                        strerror(errno!()),
-                    );
-                    if ignore_errors != 0 {
+            if no_realpath {
+                path = expanded;
+            } else {
+                match PathBuf::from(cstr_to_os(expanded.as_ptr().cast())).canonicalize() {
+                    Ok(resolved) => {
+                        path = CString::new(std::os::unix::ffi::OsStringExt::into_vec(resolved.into_os_string())).unwrap();
                         // free_(expanded);
+                    }
+                    Err(_) => {
+                        log_debug!(
+                            "{func}: realpath(\"{}\") failed: {}",
+                            expanded.to_string_lossy(),
+                            strerror(errno!()),
+                        );
                         continue;
                     }
-                    path = expanded;
                 }
             }
 
@@ -223,7 +223,7 @@ unsafe fn make_label(mut label: *const u8, cause: *mut *mut u8) -> *const u8 {
             }
             let uid = getuid();
 
-            expand_paths(TMUX_SOCK, &mut paths, 1);
+            expand_paths(TMUX_SOCK, &mut paths, false);
             if paths.is_empty() {
                 *cause = format_nul!("no suitable socket path");
                 return null_mut();
@@ -416,7 +416,7 @@ pub unsafe fn tmux_main(mut argc: i32, mut argv: *mut *mut u8, _env: *mut *mut u
                 cwd.to_string_lossy()
             );
         }
-        expand_paths(TMUX_CONF, &mut CFG_FILES.lock().unwrap(), 1);
+        expand_paths(TMUX_CONF, &mut CFG_FILES.lock().unwrap(), true);
 
         while let Some(opt) = getopt(argc, argv.cast(), c!("2c:CDdf:hlL:NqS:T:uUvV")) {
             match opt {
