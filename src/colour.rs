@@ -1000,7 +1000,7 @@ pub fn colour_palette_set(p: Option<&mut colour_palette>, n: i32, c: i32) -> i32
     let Some(p) = p else {
         return 0;
     };
-    if n > 255 {
+    if !(0..=255).contains(&n) {
         return 0;
     }
 
@@ -1193,6 +1193,16 @@ mod tests {
         assert!(colour_totheme(colour_join_rgb(0x7f, 0x80, 0x80)) == client_theme::THEME_LIGHT);
         assert!(colour_totheme(colour_join_rgb(0, 0, 0)) == client_theme::THEME_DARK);
         assert!(colour_totheme(colour_join_rgb(255, 255, 255)) == client_theme::THEME_LIGHT);
+    }
+
+    #[test]
+    fn palette_set_out_of_range() {
+        let mut p = colour_palette_init();
+        assert_eq!(colour_palette_set(Some(&mut p), -1, 5), 0);
+        assert_eq!(colour_palette_set(Some(&mut p), 256, 5), 0);
+        assert!(p.palette.is_none());
+        assert_eq!(colour_palette_set(Some(&mut p), 255, 5), 1);
+        assert_eq!(colour_palette_get(Some(&p), 255 | COLOUR_FLAG_256), 5);
     }
 
     #[test]
