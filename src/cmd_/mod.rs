@@ -351,6 +351,9 @@ pub unsafe fn cmd_unpack_argv(
         if argc == 0 {
             return 0;
         }
+        if !(0..=1000).contains(&argc) {
+            return -1;
+        }
         // There must be a byte to terminate the last string with.
         if len == 0 {
             return -1;
@@ -973,6 +976,10 @@ mod test {
         assert_eq!(unpack(b"a\0", 2).0, -1);
         // No data at all for an argument: nothing to read or terminate.
         assert_eq!(unpack(b"", 1).0, -1);
+        // The argument count must be between 0 and 1000.
+        assert_eq!(unpack(b"a\0", -1).0, -1);
+        assert_eq!(unpack(&b"a\0".repeat(1001), 1001).0, -1);
+        assert_eq!(unpack(&b"a\0".repeat(1000), 1000).0, 0);
     }
 
     // <https://github.com/richardscollin/tmux-rs/issues/50>
