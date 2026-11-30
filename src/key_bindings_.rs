@@ -353,7 +353,7 @@ unsafe fn key_bindings_init_done(_item: *mut cmdq_item, _data: *mut c_void) -> c
 
 pub unsafe fn key_bindings_init() {
     #[rustfmt::skip]
-    static DEFAULTS: [&str; 267] = [
+    static DEFAULTS: [&str; 269] = [
         // Prefix keys.
         "bind -N 'Send the prefix key' C-b { send-prefix }",
         "bind -N 'Rotate through the panes' C-o { rotate-window }",
@@ -445,6 +445,7 @@ pub unsafe fn key_bindings_init() {
         concat!( "bind -N 'Display pane menu' > { display-menu -xP -yP -T '#[align=centre]#{pane_index} ", "(#{pane_id})' ", DEFAULT_PANE_MENU!(), " }"),
         // Mouse button 1 down on pane.
         "bind -n MouseDown1Pane { select-pane -t=; send -M }",
+        "bind -n C-MouseDown1Pane { swap-pane -s@ }",
         /* Mouse button 1 drag on pane. */
         "bind -n MouseDrag1Pane { if -F '#{||:#{pane_in_mode},#{mouse_any_flag}}' { send -M } { copy-mode -M } }",
         /* Mouse wheel up on pane. */
@@ -459,6 +460,7 @@ pub unsafe fn key_bindings_init() {
         "bind -n MouseDrag1Border { resize-pane -M }",
         /* Mouse button 1 down on status line. */
         "bind -n MouseDown1Status { switch-client -t= }",
+        "bind -n C-MouseDown1Status { swap-window -t@ }",
         /* Mouse wheel down on status line. */
         "bind -n WheelDownStatus { next-window }",
         /* Mouse wheel up on status line. */

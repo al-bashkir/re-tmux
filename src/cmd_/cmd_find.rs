@@ -1038,6 +1038,20 @@ pub unsafe fn cmd_find_target(
             current!(fs, flags);
         }
 
+        // The current window or active pane of the client.
+        if target == "@" || target == "{active}" || target == "{current}" {
+            let c = cmdq_get_client(item);
+            if c.is_null() || (*c).session.is_null() {
+                cmdq_error!(item, "no current client");
+                return_error!(fs, flags);
+            }
+            (*fs).s = (*c).session;
+            (*fs).wl = (*(*c).session).curw;
+            (*fs).wp = (*(*(*(*c).session).curw).window).active;
+            (*fs).w = (*(*(*c).session).curw).window;
+            found!(fs);
+        }
+
         // Mouse target is a plain = or {mouse}.
         if target == "=" || target == "{mouse}" {
             m = &raw mut (*cmdq_get_event(item)).m;
