@@ -2004,9 +2004,11 @@ pub unsafe fn window_pane_start_input(
             *cause = xstrdup(c!("pane is not empty")).cast().as_ptr();
             return -1;
         }
-        if (*c)
-            .flags
-            .intersects(client_flag::DEAD | client_flag::EXITED)
+        // From the configuration file there is no client to read from (C dereferences it).
+        if c.is_null()
+            || (*c)
+                .flags
+                .intersects(client_flag::DEAD | client_flag::EXITED)
         {
             return 1;
         }
