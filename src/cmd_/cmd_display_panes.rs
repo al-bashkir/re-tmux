@@ -38,6 +38,52 @@ fn cmd_display_panes_args_parse(_: *mut args, _: u32, _: *mut *mut u8) -> args_p
     args_parse_type::ARGS_PARSE_COMMANDS_OR_STRING
 }
 
+/// The first `len` bytes of `buf` (at most all of it).
+fn buf_bytes(buf: &[i8; 16], len: usize) -> Vec<u8> {
+    buf[..len.min(buf.len())].iter().map(|&b| b as u8).collect()
+}
+
+/// Write `buf` at the tty position `cx`,`cy`, but only the cells that no floating pane in front of
+/// `wp` covers. C indexes `buf` with the window position of the start of the range, so the cells
+/// after a covered part show the first characters again; here each cell shows its own character.
+unsafe fn cmd_display_panes_put(
+    ctx: *mut screen_redraw_ctx,
+    wp: *mut window_pane,
+    cx: u32,
+    cy: u32,
+    buf: &[u8],
+) {
+    unsafe {
+        let tty = &raw mut (*(*ctx).c).tty;
+
+        // The window position of the cell: the tty position plus the offset of the window; the
+        // status line at the top moves the window down in the tty.
+        let top = if (*ctx).statustop != 0 {
+            (*ctx).statuslines
+        } else {
+            0
+        };
+        let (Ok(wx), Ok(wy), Ok(len)) = (
+            u32::try_from((*ctx).ox as i64 + cx as i64),
+            u32::try_from((*ctx).oy as i64 + cy as i64 - top as i64),
+            u32::try_from(buf.len()),
+        ) else {
+            return;
+        };
+
+        let r = screen_redraw_get_visible_ranges(wp, wx, wy, len, None);
+        for ri in r.ranges.iter().filter(|ri| ri.nx != 0) {
+            for j in ri.px..ri.px + ri.nx {
+                let Some(ch) = buf.get(j.wrapping_sub(wx) as usize) else {
+                    continue;
+                };
+                tty_cursor(tty, (j as i64 - (*ctx).ox as i64) as u32, cy);
+                tty_putn(tty, (ch as *const u8).cast(), 1, 1);
+            }
+        }
+    }
+}
+
 unsafe fn cmd_display_panes_draw_pane(ctx: *mut screen_redraw_ctx, wp: *mut window_pane) {
     unsafe {
         let c = (*ctx).c;
@@ -156,13 +202,16 @@ unsafe fn cmd_display_panes_draw_pane(ctx: *mut screen_redraw_ctx, wp: *mut wind
                 #[expect(clippy::int_plus_one)]
                 if (sx as usize) >= len + llen + 1 {
                     len += llen + 1;
-                    tty_cursor(tty, xoff + px - (len / 2) as u32, yoff + py);
-                    tty_putn(tty, &raw mut buf as _, len, len as _);
-                    tty_putn(tty, c!(" ").cast(), 1, 1);
-                    tty_putn(tty, &raw mut lbuf as _, llen, llen as _);
+                    let mut cx = xoff + px - (len / 2) as u32;
+                    let cy = yoff + py;
+                    cmd_display_panes_put(ctx, wp, cx, cy, &buf_bytes(&buf, len));
+                    cx += len as u32;
+                    cmd_display_panes_put(ctx, wp, cx, cy, b" ");
+                    cx += 1;
+                    cmd_display_panes_put(ctx, wp, cx, cy, &buf_bytes(&lbuf, llen));
                 } else {
-                    tty_cursor(tty, xoff + px - (len / 2) as u32, yoff + py);
-                    tty_putn(tty, &raw mut buf as _, len, len as _);
+                    let cx = xoff + px - (len / 2) as u32;
+                    cmd_display_panes_put(ctx, wp, cx, yoff + py, &buf_bytes(&buf, len));
                 }
                 break 'out;
             }
@@ -186,13 +235,11 @@ unsafe fn cmd_display_panes_draw_pane(ctx: *mut screen_redraw_ctx, wp: *mut wind
                 let idx = *ptr - b'0';
 
                 for j in 0..5 {
-                    let mut i = px;
-                    while i < px + 5 {
-                        tty_cursor(tty, xoff + i, yoff + py + j);
-                        if WINDOW_CLOCK_TABLE[idx as usize][j as usize][(i - px) as usize] != 0 {
-                            tty_putc(tty, b' ');
+                    for i in px..px + 5 {
+                        if WINDOW_CLOCK_TABLE[idx as usize][j as usize][(i - px) as usize] == 0 {
+                            continue;
                         }
-                        i += 1;
+                        cmd_display_panes_put(ctx, wp, xoff + i, yoff + py + j, b" ");
                     }
                 }
                 px += 6;
@@ -210,16 +257,12 @@ unsafe fn cmd_display_panes_draw_pane(ctx: *mut screen_redraw_ctx, wp: *mut wind
                 null_mut(),
             );
             if rlen != 0 && sx as usize >= rlen {
-                tty_cursor(tty, xoff + sx - rlen as u32, yoff);
-                tty_putn(tty, &raw mut rbuf as _, rlen, rlen as _);
+                let cx = xoff + sx - rlen as u32;
+                cmd_display_panes_put(ctx, wp, cx, yoff, &buf_bytes(&rbuf, rlen));
             }
             if llen != 0 {
-                tty_cursor(
-                    tty,
-                    xoff + sx / 2 + len as u32 * 3 - llen as u32 - 1,
-                    yoff + py + 5,
-                );
-                tty_putn(tty, &raw mut lbuf as _, llen, llen as _);
+                let cx = xoff + sx / 2 + len as u32 * 3 - llen as u32 - 1;
+                cmd_display_panes_put(ctx, wp, cx, yoff + py + 5, &buf_bytes(&lbuf, llen));
             }
         }
 
