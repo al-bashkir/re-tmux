@@ -2758,7 +2758,7 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
         let mut mode = mode_flag::empty();
         let mut cursor;
 
-        let mut n: i32;
+        let mut n: u32;
 
         let mut cx = 0;
         let mut cy = 0;
@@ -2801,15 +2801,15 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
 
         // Move cursor to pane cursor and offset.
         if !(*c).prompt_string.is_null() {
-            n = options_get_number_((*(*c).session).options, "status-position") as i32;
+            n = options_get_number_((*(*c).session).options, "status-position") as u32;
             if n == 0 {
-                cy = 0;
+                cy = status_prompt_line_at(c);
             } else {
-                n = status_line_size(c) as i32;
-                if n == 0 {
-                    cy = (*tty).sy - 1;
+                n = status_line_size(c) - status_prompt_line_at(c);
+                if n <= (*tty).sy {
+                    cy = (*tty).sy - n;
                 } else {
-                    cy = (*tty).sy - n as u32;
+                    cy = (*tty).sy - 1;
                 }
             }
             cx = (*c).prompt_cursor as u32;

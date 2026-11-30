@@ -256,17 +256,19 @@ pub unsafe fn status_line_size(c: *mut client) -> u32 {
 }
 
 /// Get the prompt line number for client's session. 1 means at the bottom.
-unsafe fn status_prompt_line_at(c: *mut client) -> u32 {
+pub unsafe fn status_prompt_line_at(c: *mut client) -> u32 {
     unsafe {
         let s = (*c).session;
 
-        if (*c)
-            .flags
-            .intersects(client_flag::STATUSOFF | client_flag::CONTROL)
-        {
-            return 1;
+        let lines = status_line_size(c);
+        if lines == 0 {
+            return 0;
         }
-        options_get_number_((*s).options, "message-line") as u32
+        let line = options_get_number_((*s).options, "message-line") as u32;
+        if line >= lines {
+            return lines - 1;
+        }
+        line
     }
 }
 
