@@ -907,13 +907,15 @@ pub unsafe fn control_stop(c: *mut client) {
     }
 }
 
-pub unsafe fn control_check_subs_session(c: *mut client, csub: *mut control_sub) {
+pub unsafe fn control_check_subs_session(
+    c: *mut client,
+    csub: *mut control_sub,
+    ft: *mut format_tree,
+) {
     unsafe {
         let s = (*c).session;
 
-        let ft = format_create_defaults(null_mut(), c, s, null_mut(), null_mut());
         let value = format_expand(ft, (*csub).format);
-        format_free(ft);
 
         if !(*csub).last.is_null() && libc::strcmp(value, (*csub).last) == 0 {
             free_(value);
@@ -982,47 +984,48 @@ pub unsafe fn control_check_subs_pane(c: *mut client, csub: *mut control_sub) {
     }
 }
 
-pub unsafe fn control_check_subs_all_panes(c: *mut client, csub: *mut control_sub) {
+/// Check all-panes subscription for a pane.
+pub unsafe fn control_check_subs_all_panes_one(
+    c: *mut client,
+    csub: *mut control_sub,
+    ft: *mut format_tree,
+    wl: *mut winlink,
+    wp: *mut window_pane,
+) {
     unsafe {
         let s = (*c).session;
+        let w = (*wl).window;
         let mut find: control_sub_pane = zeroed();
 
-        for wl in rb_foreach(&raw mut (*s).windows).map(NonNull::as_ptr) {
-            let w = (*wl).window;
-            for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
-                let ft = format_create_defaults(null_mut(), c, s, wl, wp);
-                let value = format_expand(ft, (*csub).format);
-                format_free(ft);
+        let value = format_expand(ft, (*csub).format);
 
-                find.pane = (*wp).id;
-                find.idx = (*wl).idx as u32;
+        find.pane = (*wp).id;
+        find.idx = (*wl).idx as u32;
 
-                let mut csp = rb_find(&raw mut (*csub).panes, &raw mut find);
-                if csp.is_null() {
-                    csp = xcalloc_::<control_sub_pane>(1).as_ptr();
-                    (*csp).pane = (*wp).id;
-                    (*csp).idx = (*wl).idx as u32;
-                    rb_insert(&raw mut (*csub).panes, csp);
-                }
-
-                if !(*csp).last.is_null() && libc::strcmp(value, (*csp).last) == 0 {
-                    free_(value);
-                    continue;
-                }
-                control_write!(
-                    c,
-                    "%subscription-changed {} ${} @{} {} %{} : {}",
-                    _s((*csub).name),
-                    (*s).id,
-                    (*w).id,
-                    (*wl).idx,
-                    (*wp).id,
-                    _s(value),
-                );
-                free_((*csp).last);
-                (*csp).last = value;
-            }
+        let mut csp = rb_find(&raw mut (*csub).panes, &raw mut find);
+        if csp.is_null() {
+            csp = xcalloc_::<control_sub_pane>(1).as_ptr();
+            (*csp).pane = (*wp).id;
+            (*csp).idx = (*wl).idx as u32;
+            rb_insert(&raw mut (*csub).panes, csp);
         }
+
+        if !(*csp).last.is_null() && libc::strcmp(value, (*csp).last) == 0 {
+            free_(value);
+            return;
+        }
+        control_write!(
+            c,
+            "%subscription-changed {} ${} @{} {} %{} : {}",
+            _s((*csub).name),
+            (*s).id,
+            (*w).id,
+            (*wl).idx,
+            (*wp).id,
+            _s(value),
+        );
+        free_((*csp).last);
+        (*csp).last = value;
     }
 }
 
@@ -1077,45 +1080,46 @@ pub unsafe fn control_check_subs_window(c: *mut client, csub: *mut control_sub) 
     }
 }
 
-pub unsafe fn control_check_subs_all_windows(c: *mut client, csub: *mut control_sub) {
+/// Check all-windows subscription for a window.
+pub unsafe fn control_check_subs_all_windows_one(
+    c: *mut client,
+    csub: *mut control_sub,
+    ft: *mut format_tree,
+    wl: *mut winlink,
+) {
     unsafe {
         let s = (*c).session;
+        let w = (*wl).window;
         let mut find: control_sub_window = zeroed();
 
-        for wl in rb_foreach(&raw mut (*s).windows).map(NonNull::as_ptr) {
-            let w = (*wl).window;
+        let value = format_expand(ft, (*csub).format);
 
-            let ft = format_create_defaults(null_mut(), c, s, wl, null_mut());
-            let value = format_expand(ft, (*csub).format);
-            format_free(ft);
+        find.window = (*w).id;
+        find.idx = (*wl).idx as u32;
 
-            find.window = (*w).id;
-            find.idx = (*wl).idx as u32;
-
-            let mut csw = rb_find(&raw mut (*csub).windows, &raw mut find);
-            if csw.is_null() {
-                csw = xcalloc_::<control_sub_window>(1).as_ptr();
-                (*csw).window = (*w).id;
-                (*csw).idx = (*wl).idx as u32;
-                rb_insert(&raw mut (*csub).windows, csw);
-            }
-
-            if !(*csw).last.is_null() && libc::strcmp(value, (*csw).last) == 0 {
-                free_(value);
-                continue;
-            }
-            control_write!(
-                c,
-                "%subscription-changed {} ${} @{} {} - : {}",
-                _s((*csub).name),
-                (*s).id,
-                (*w).id,
-                (*wl).idx,
-                _s(value),
-            );
-            free_((*csw).last);
-            (*csw).last = value;
+        let mut csw = rb_find(&raw mut (*csub).windows, &raw mut find);
+        if csw.is_null() {
+            csw = xcalloc_::<control_sub_window>(1).as_ptr();
+            (*csw).window = (*w).id;
+            (*csw).idx = (*wl).idx as u32;
+            rb_insert(&raw mut (*csub).windows, csw);
         }
+
+        if !(*csw).last.is_null() && libc::strcmp(value, (*csw).last) == 0 {
+            free_(value);
+            return;
+        }
+        control_write!(
+            c,
+            "%subscription-changed {} ${} @{} {} - : {}",
+            _s((*csub).name),
+            (*s).id,
+            (*w).id,
+            (*wl).idx,
+            _s(value),
+        );
+        free_((*csw).last);
+        (*csw).last = value;
     }
 }
 
@@ -1127,23 +1131,79 @@ pub unsafe extern "C-unwind" fn control_check_subs_timer(
     unsafe {
         let c: *mut client = c.as_ptr();
         let cs = (*c).control_state;
+        let s = (*c).session;
         let mut tv = timeval {
             tv_sec: 1,
             tv_usec: 0,
         };
+        let mut have_session = false;
+        let mut have_all_panes = false;
+        let mut have_all_windows = false;
 
         log_debug!("{}: timer fired", "control_check_subs_timer");
         evtimer_add(&raw mut (*cs).subs_timer, &raw mut tv);
 
+        // Find which subscription types are present.
         for csub in rb_foreach(&raw mut (*cs).subs).map(NonNull::as_ptr) {
             match (*csub).type_ {
-                control_sub_type::CONTROL_SUB_SESSION => control_check_subs_session(c, csub),
-                control_sub_type::CONTROL_SUB_PANE => control_check_subs_pane(c, csub),
-                control_sub_type::CONTROL_SUB_ALL_PANES => control_check_subs_all_panes(c, csub),
-                control_sub_type::CONTROL_SUB_WINDOW => control_check_subs_window(c, csub),
-                control_sub_type::CONTROL_SUB_ALL_WINDOWS => {
-                    control_check_subs_all_windows(c, csub);
+                control_sub_type::CONTROL_SUB_SESSION => have_session = true,
+                control_sub_type::CONTROL_SUB_ALL_PANES => have_all_panes = true,
+                control_sub_type::CONTROL_SUB_ALL_WINDOWS => have_all_windows = true,
+                _ => (),
+            }
+        }
+
+        // Check session subscriptions.
+        if have_session {
+            let ft = format_create_defaults(null_mut(), c, s, null_mut(), null_mut());
+            for csub in rb_foreach(&raw mut (*cs).subs).map(NonNull::as_ptr) {
+                if (*csub).type_ == control_sub_type::CONTROL_SUB_SESSION {
+                    control_check_subs_session(c, csub, ft);
                 }
+            }
+            format_free(ft);
+        }
+
+        // Check pane and window subscriptions.
+        for csub in rb_foreach(&raw mut (*cs).subs).map(NonNull::as_ptr) {
+            match (*csub).type_ {
+                control_sub_type::CONTROL_SUB_PANE => control_check_subs_pane(c, csub),
+                control_sub_type::CONTROL_SUB_WINDOW => control_check_subs_window(c, csub),
+                control_sub_type::CONTROL_SUB_SESSION
+                | control_sub_type::CONTROL_SUB_ALL_PANES
+                | control_sub_type::CONTROL_SUB_ALL_WINDOWS => (),
+            }
+        }
+
+        // Check all-panes subscriptions.
+        if have_all_panes {
+            for wl in rb_foreach(&raw mut (*s).windows).map(NonNull::as_ptr) {
+                for wp in tailq_foreach::<_, discr_entry>(&raw mut (*(*wl).window).panes)
+                    .map(NonNull::as_ptr)
+                {
+                    let ft = format_create_defaults(null_mut(), c, s, wl, wp);
+                    for csub in rb_foreach(&raw mut (*cs).subs).map(NonNull::as_ptr) {
+                        if (*csub).type_ != control_sub_type::CONTROL_SUB_ALL_PANES {
+                            continue;
+                        }
+                        control_check_subs_all_panes_one(c, csub, ft, wl, wp);
+                    }
+                    format_free(ft);
+                }
+            }
+        }
+
+        // Check all-windows subscriptions.
+        if have_all_windows {
+            for wl in rb_foreach(&raw mut (*s).windows).map(NonNull::as_ptr) {
+                let ft = format_create_defaults(null_mut(), c, s, wl, null_mut());
+                for csub in rb_foreach(&raw mut (*cs).subs).map(NonNull::as_ptr) {
+                    if (*csub).type_ != control_sub_type::CONTROL_SUB_ALL_WINDOWS {
+                        continue;
+                    }
+                    control_check_subs_all_windows_one(c, csub, ft, wl);
+                }
+                format_free(ft);
             }
         }
     }

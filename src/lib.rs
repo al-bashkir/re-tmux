@@ -2527,6 +2527,7 @@ type clients = tailq_head<client>;
 
 /// Control mode subscription type.
 #[repr(i32)]
+#[derive(Copy, Clone, Eq, PartialEq)]
 enum control_sub_type {
     CONTROL_SUB_SESSION,
     CONTROL_SUB_PANE,
