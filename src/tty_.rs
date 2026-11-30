@@ -307,6 +307,16 @@ pub unsafe fn tty_open(tty: *mut tty, cause: *mut *mut u8) -> i32 {
         }
 
         evtimer_set(
+            &raw mut (*tty).clipboard_timer,
+            tty_clipboard_query_callback,
+            NonNull::new_unchecked(tty),
+        );
+        evtimer_set(
+            &raw mut (*tty).start_timer,
+            tty_start_timer_callback,
+            NonNull::new_unchecked(tty),
+        );
+        evtimer_set(
             &raw mut (*tty).timer,
             tty_timer_callback,
             NonNull::new_unchecked(tty),
@@ -351,11 +361,6 @@ unsafe fn tty_start_start_timer(tty: *mut tty) {
 
         log_debug!("{}: start timer started", _s((*c).name));
         evtimer_del(&raw mut (*tty).start_timer);
-        evtimer_set(
-            &raw mut (*tty).start_timer,
-            tty_start_timer_callback,
-            NonNull::new_unchecked(tty),
-        );
         evtimer_add(&raw mut (*tty).start_timer, &raw const tv);
     }
 }
@@ -504,6 +509,7 @@ pub unsafe fn tty_stop_tty(tty: *mut tty) {
         (*tty).flags &= !tty_flags::TTY_STARTED;
 
         evtimer_del(&raw mut (*tty).start_timer);
+        evtimer_del(&raw mut (*tty).clipboard_timer);
 
         event_del(&raw mut (*tty).timer);
         (*tty).flags &= !tty_flags::TTY_BLOCK;
@@ -3876,11 +3882,6 @@ pub unsafe fn tty_clipboard_query(tty: *mut tty) {
         tty_putcode_ss(tty, tty_code_code::TTYC_MS, c!(""), c!("?"));
 
         (*tty).flags |= tty_flags::TTY_OSC52QUERY;
-        evtimer_set(
-            &raw mut (*tty).clipboard_timer,
-            tty_clipboard_query_callback,
-            NonNull::new_unchecked(tty),
-        );
         evtimer_add(&raw mut (*tty).clipboard_timer, &tv);
     }
 }
