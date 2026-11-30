@@ -586,6 +586,108 @@ pub unsafe fn server_client_exec(c: *mut client, cmd: *const u8) {
     }
 }
 
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum where_ {
+    Nowhere,
+    Pane,
+    Status,
+    StatusLeft,
+    StatusRight,
+    StatusDefault,
+    Border,
+    ScrollbarUp,
+    ScrollbarSlider,
+    ScrollbarDown,
+}
+
+/// Work out where a position in the window is: pane, scrollbar, border or nowhere.
+unsafe fn server_client_check_mouse_in_pane(
+    wp: *mut window_pane,
+    px: u32,
+    py: u32,
+    sl_mpos: &mut u32,
+) -> where_ {
+    unsafe {
+        let w = (*wp).window;
+        let wo = (*w).options;
+        let mut line: u32 = 0;
+
+        let sb = options_get_number_(wo, "pane-scrollbars") as i32;
+        let sb_pos = options_get_number_(wo, "pane-scrollbars-position") as i32;
+        let pane_status = options_get_number_(wo, "pane-border-status") as i32;
+
+        let (sb_w, sb_pad) = if window_pane_show_scrollbar(wp, sb) {
+            (
+                (*wp).scrollbar_style.width as u32,
+                (*wp).scrollbar_style.pad as u32,
+            )
+        } else {
+            (0, 0)
+        };
+        if pane_status == pane_status::PANE_STATUS_TOP as i32 {
+            line = (*wp).yoff.wrapping_sub(1);
+        } else if pane_status == pane_status::PANE_STATUS_BOTTOM as i32 {
+            line = (*wp).yoff + (*wp).sy;
+        }
+
+        // Check if point is within the pane or scrollbar.
+        if ((pane_status != pane_status::PANE_STATUS_OFF as i32 && py != line)
+            || ((*wp).yoff == 0 && py < (*wp).sy)
+            || (py >= (*wp).yoff && py < (*wp).yoff + (*wp).sy))
+            && ((sb_pos == PANE_SCROLLBARS_RIGHT
+                && px < (*wp).xoff + (*wp).sx + sb_pad + sb_w)
+                || (sb_pos == PANE_SCROLLBARS_LEFT
+                    && px < ((*wp).xoff + (*wp).sx).wrapping_sub(sb_pad).wrapping_sub(sb_w)))
+        {
+            // Check if in the scrollbar.
+            if (sb_pos == PANE_SCROLLBARS_RIGHT
+                && (px >= (*wp).xoff + (*wp).sx + sb_pad
+                    && px < (*wp).xoff + (*wp).sx + sb_pad + sb_w))
+                || (sb_pos == PANE_SCROLLBARS_LEFT
+                    && (px >= (*wp).xoff.wrapping_sub(sb_pad).wrapping_sub(sb_w)
+                        && px < (*wp).xoff.wrapping_sub(sb_pad)))
+            {
+                // Check where inside the scrollbar.
+                let sl_top = (*wp).yoff + (*wp).sb_slider_y;
+                let sl_bottom =
+                    ((*wp).yoff + (*wp).sb_slider_y + (*wp).sb_slider_h).wrapping_sub(1);
+                if py < sl_top {
+                    where_::ScrollbarUp
+                } else if py >= sl_top && py <= sl_bottom {
+                    *sl_mpos = py.wrapping_sub((*wp).sb_slider_y).wrapping_sub((*wp).yoff);
+                    where_::ScrollbarSlider
+                } else {
+                    // py > sl_bottom
+                    where_::ScrollbarDown
+                }
+            } else {
+                // Must be inside the pane.
+                where_::Pane
+            }
+        } else if !(*w).flags.intersects(window_flag::ZOOMED) {
+            // Try the pane borders if not zoomed.
+            let border = tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).any(|fwp| {
+                let fwp = fwp.as_ptr();
+                (((sb_pos == PANE_SCROLLBARS_RIGHT
+                    && (*fwp).xoff + (*fwp).sx + sb_pad + sb_w == px)
+                    || (sb_pos == PANE_SCROLLBARS_LEFT && (*fwp).xoff + (*fwp).sx == px))
+                    && (*fwp).yoff <= 1 + py
+                    && (*fwp).yoff + (*fwp).sy >= py)
+                    || ((*fwp).yoff + (*fwp).sy == py
+                        && (*fwp).xoff <= 1 + px
+                        && (*fwp).xoff + (*fwp).sx >= px)
+            });
+            if border {
+                where_::Border
+            } else {
+                where_::Nowhere
+            }
+        } else {
+            where_::Nowhere
+        }
+    }
+}
+
 /// Check for mouse keys.
 pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -> key_code {
     unsafe {
@@ -604,7 +706,6 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
         let mut sy: u32 = 0;
         let mut px: u32;
         let mut py: u32;
-        let mut line: u32 = 0;
         let mut sl_mpos: u32 = 0;
 
         let mut ignore = 0;
@@ -627,19 +728,6 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
         }
         let mut type_ = type_::NoType;
 
-        #[derive(Copy, Clone, Eq, PartialEq)]
-        enum where_ {
-            Nowhere,
-            Pane,
-            Status,
-            StatusLeft,
-            StatusRight,
-            StatusDefault,
-            Border,
-            ScrollbarUp,
-            ScrollbarSlider,
-            ScrollbarDown,
-        }
         let mut where_ = where_::Nowhere;
 
         'out: {
@@ -858,82 +946,12 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                     py += (*m).oy;
 
                     // Try inside the pane.
-                    let mut wp = window_get_active_at((*(*s).curw).window, px, py);
+                    let wp = window_get_active_at((*(*s).curw).window, px, py);
                     if wp.is_null() {
                         return KEYC_UNKNOWN;
                     }
+                    where_ = server_client_check_mouse_in_pane(wp, px, py, &mut sl_mpos);
 
-                    // Try the scrollbar next to a pane.
-                    let wo = (*(*(*s).curw).window).options;
-                    let sb = options_get_number_(wo, "pane-scrollbars") as i32;
-                    let sb_pos = options_get_number_(wo, "pane-scrollbars-position") as i32;
-                    let (sb_w, sb_pad) = if window_pane_show_scrollbar(wp, sb) {
-                        (
-                            (*wp).scrollbar_style.width as u32,
-                            (*wp).scrollbar_style.pad as u32,
-                        )
-                    } else {
-                        (0, 0)
-                    };
-                    let pane_status = options_get_number_(wo, "pane-border-status") as i32;
-                    if pane_status == pane_status::PANE_STATUS_TOP as i32 {
-                        line = (*wp).yoff.wrapping_sub(1);
-                    } else if pane_status == pane_status::PANE_STATUS_BOTTOM as i32 {
-                        line = (*wp).yoff + (*wp).sy;
-                    }
-
-                    // Check if py could lie within a scrollbar. If the pane is at
-                    // the top, then py is 0; if not then the top, then yoff to
-                    // yoff + sy.
-                    if (pane_status != pane_status::PANE_STATUS_OFF as i32 && py != line)
-                        || ((*wp).yoff == 0 && py < (*wp).sy)
-                        || (py >= (*wp).yoff && py < (*wp).yoff + (*wp).sy)
-                    {
-                        if (sb_pos == PANE_SCROLLBARS_RIGHT
-                            && (px >= (*wp).xoff + (*wp).sx + sb_pad
-                                && px < (*wp).xoff + (*wp).sx + sb_pad + sb_w))
-                            || (sb_pos == PANE_SCROLLBARS_LEFT
-                                && (px >= (*wp).xoff.wrapping_sub(sb_pad).wrapping_sub(sb_w)
-                                    && px < (*wp).xoff.wrapping_sub(sb_pad)))
-                        {
-                            let sl_top = (*wp).yoff + (*wp).sb_slider_y;
-                            let sl_bottom = ((*wp).yoff + (*wp).sb_slider_y + (*wp).sb_slider_h)
-                                .wrapping_sub(1);
-                            if py < sl_top {
-                                where_ = where_::ScrollbarUp;
-                            } else if py >= sl_top && py <= sl_bottom {
-                                where_ = where_::ScrollbarSlider;
-                                sl_mpos = py.wrapping_sub((*wp).sb_slider_y).wrapping_sub((*wp).yoff);
-                            } else {
-                                // py > sl_bottom
-                                where_ = where_::ScrollbarDown;
-                            }
-                        } else {
-                            where_ = where_::Pane;
-                        }
-                    } else {
-                        // Try the pane borders if not zoomed.
-                        if !(*(*(*s).curw).window).flags.intersects(window_flag::ZOOMED) {
-                            let border = tailq_foreach::<_, discr_entry>(
-                                &raw mut (*(*(*s).curw).window).panes,
-                            )
-                            .find(|wp| {
-                                let wp = wp.as_ptr();
-                                ((*wp).xoff + (*wp).sx == px
-                                    && (*wp).yoff <= 1 + py
-                                    && (*wp).yoff + (*wp).sy >= py)
-                                    || ((*wp).yoff + (*wp).sy == py
-                                        && (*wp).xoff <= 1 + px
-                                        && (*wp).xoff + (*wp).sx >= px)
-                            });
-                            // No pane found: wp is NULL in C and the code below would crash.
-                            let Some(border) = border else {
-                                return KEYC_UNKNOWN;
-                            };
-                            wp = border.as_ptr();
-                            where_ = where_::Border;
-                        }
-                    }
                     if where_ == where_::Pane {
                         log_debug!("mouse {},{} on pane %%{}", x, y, (*wp).id);
                     } else if where_ == where_::Border {
