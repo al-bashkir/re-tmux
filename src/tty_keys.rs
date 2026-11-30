@@ -1921,7 +1921,7 @@ unsafe fn tty_keys_clipboard(
         *copy.add(end) = b'\0';
 
         // Convert from base64.
-        let needed: usize = (end / 4) * 3;
+        let needed: usize = end.div_ceil(4) * 3;
         if needed == 0 {
             free_(copy);
             return 0;
