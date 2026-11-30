@@ -1406,6 +1406,7 @@ struct window_pane {
     last_theme: client_theme,
 
     pipe_fd: i32,
+    pipe_pid: pid_t,
     pipe_event: *mut bufferevent,
     pipe_offset: window_pane_offset,
 

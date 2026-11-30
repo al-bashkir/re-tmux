@@ -2334,6 +2334,16 @@ pub unsafe fn format_cb_pane_pipe(ft: *mut format_tree) -> format_table_type {
     }
 }
 
+/// Callback for `pane_pipe_pid`.
+pub unsafe fn format_cb_pane_pipe_pid(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        if !(*ft).wp.is_null() && (*(*ft).wp).pipe_fd != -1 {
+            return format!("{}", (*(*ft).wp).pipe_pid as i64).into();
+        }
+        format_table_type::None
+    }
+}
+
 /// Callback for `pane_right`.
 pub unsafe fn format_cb_pane_right(ft: *mut format_tree) -> format_table_type {
     unsafe {
@@ -3269,6 +3279,7 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("pane_path", format_cb_pane_path),
     format_table_entry::new("pane_pid", format_cb_pane_pid),
     format_table_entry::new("pane_pipe", format_cb_pane_pipe),
+    format_table_entry::new("pane_pipe_pid", format_cb_pane_pipe_pid),
     format_table_entry::new("pane_right", format_cb_pane_right),
     format_table_entry::new("pane_search_string", format_cb_pane_search_string),
     format_table_entry::new("pane_start_command", format_cb_start_command),
