@@ -284,6 +284,9 @@ pub unsafe fn server_link_window(
             return -1;
         }
 
+        if MARKED_PANE.wl == srcwl {
+            MARKED_PANE.wl = dstwl;
+        }
         if selectflag {
             session_select(dst, (*dstwl).idx);
         }
