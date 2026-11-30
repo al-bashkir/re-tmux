@@ -1082,6 +1082,38 @@ unsafe fn status_prompt_space(ud: *const utf8_data) -> i32 {
     }
 }
 
+/// Translate a keypad key to the text it types.
+fn status_prompt_keypad_key(key: key_code) -> key_code {
+    use keyc::*;
+
+    const KEYPAD_TEXT: [(key_code, u8); 16] = [
+        (KEYC_KP_SLASH as key_code, b'/'),
+        (KEYC_KP_STAR as key_code, b'*'),
+        (KEYC_KP_MINUS as key_code, b'-'),
+        (KEYC_KP_SEVEN as key_code, b'7'),
+        (KEYC_KP_EIGHT as key_code, b'8'),
+        (KEYC_KP_NINE as key_code, b'9'),
+        (KEYC_KP_PLUS as key_code, b'+'),
+        (KEYC_KP_FOUR as key_code, b'4'),
+        (KEYC_KP_FIVE as key_code, b'5'),
+        (KEYC_KP_SIX as key_code, b'6'),
+        (KEYC_KP_ONE as key_code, b'1'),
+        (KEYC_KP_TWO as key_code, b'2'),
+        (KEYC_KP_THREE as key_code, b'3'),
+        (KEYC_KP_ENTER as key_code, b'\r'),
+        (KEYC_KP_ZERO as key_code, b'0'),
+        (KEYC_KP_PERIOD as key_code, b'.'),
+    ];
+
+    if key & KEYC_MASK_MODIFIERS != 0 {
+        return key;
+    }
+    match KEYPAD_TEXT.iter().find(|(k, _)| *k == key) {
+        Some(&(_, text)) => text as key_code,
+        None => key,
+    }
+}
+
 /// Translate key from vi to emacs. Return 0 to drop key, 1 to process the key
 /// as an emacs key; return 2 to append to the buffer.
 unsafe fn status_prompt_translate_key(
@@ -1571,6 +1603,9 @@ pub unsafe fn status_prompt_key(c: *mut client, mut key: key_code) -> i32 {
 
         let size: usize = utf8_strlen((*c).prompt_buffer);
 
+        key &= !KEYC_MASK_FLAGS;
+        key = status_prompt_keypad_key(key);
+
         'changed: {
             'append_key: {
                 'process_key: {
@@ -1589,7 +1624,6 @@ pub unsafe fn status_prompt_key(c: *mut client, mut key: key_code) -> i32 {
                         free_(s);
                         return 1;
                     }
-                    key &= !KEYC_MASK_FLAGS;
 
                     if (*c)
                         .prompt_flags
