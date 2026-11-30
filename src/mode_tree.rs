@@ -275,6 +275,9 @@ unsafe fn mode_tree_clear_tagged(mtl: *mut mode_tree_list) {
 
 pub unsafe fn mode_tree_up(mtd: *mut mode_tree_data, wrap: i32) {
     unsafe {
+        if (*mtd).line_list.is_empty() {
+            return;
+        }
         if (*mtd).current == 0 {
             if wrap != 0 {
                 (*mtd).current = (*mtd).line_list.len() as u32 - 1;
@@ -293,6 +296,9 @@ pub unsafe fn mode_tree_up(mtd: *mut mode_tree_data, wrap: i32) {
 
 pub unsafe fn mode_tree_down(mtd: *mut mode_tree_data, wrap: i32) -> bool {
     unsafe {
+        if (*mtd).line_list.is_empty() {
+            return false;
+        }
         if (*mtd).current == (*mtd).line_list.len() as u32 - 1 {
             if wrap != 0 {
                 (*mtd).current = 0;
