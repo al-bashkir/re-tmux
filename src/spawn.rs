@@ -307,22 +307,24 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
                 new_wp = (*sc).wp0;
                 (*new_wp).flags &=
                     !(window_pane_flags::PANE_STATUSREADY | window_pane_flags::PANE_STATUSDRAWN);
-            } else if (*sc).lc.is_null() {
-                new_wp = window_add_pane(w, null_mut(), hlimit, (*sc).flags);
-                layout_init(w, new_wp);
             } else {
-                new_wp = window_add_pane(w, (*sc).wp0, hlimit, (*sc).flags);
-                if (*sc).flags.intersects(SPAWN_ZOOM) {
-                    layout_assign_pane((*sc).lc, new_wp, 1);
+                if (*sc).lc.is_null() {
+                    new_wp = window_add_pane(w, null_mut(), hlimit, (*sc).flags);
+                    layout_init(w, new_wp);
                 } else {
-                    layout_assign_pane((*sc).lc, new_wp, 0);
+                    new_wp = window_add_pane(w, (*sc).wp0, hlimit, (*sc).flags);
+                    if (*sc).flags.intersects(SPAWN_ZOOM) {
+                        layout_assign_pane((*sc).lc, new_wp, 1);
+                    } else {
+                        layout_assign_pane((*sc).lc, new_wp, 0);
+                    }
                 }
-            }
 
-            // If the window is currently zoomed, window_set_active_pane calls window_unzoom, which
-            // copies back the saved_layout_cell.
-            if (*w).flags.intersects(window_flag::ZOOMED) {
-                (*new_wp).saved_layout_cell = (*new_wp).layout_cell;
+                // If the window is currently zoomed, window_set_active_pane calls window_unzoom,
+                // which copies back the saved_layout_cell. A respawned pane keeps its own.
+                if (*w).flags.intersects(window_flag::ZOOMED) {
+                    (*new_wp).saved_layout_cell = (*new_wp).layout_cell;
+                }
             }
 
             // Now we have a pane with nothing running in it ready for the new
