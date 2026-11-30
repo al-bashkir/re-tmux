@@ -348,6 +348,10 @@ pub unsafe fn cmd_unpack_argv(
         if argc == 0 {
             return 0;
         }
+        // There must be a byte to terminate the last string with.
+        if len == 0 {
+            return -1;
+        }
         *argv = xcalloc_::<*mut u8>(argc as usize).as_ptr();
 
         *buf.add(len - 1) = b'\0';
@@ -923,6 +927,37 @@ pub unsafe fn cmd_template_replace(template: *const u8, s: Option<&str>, idx: c_
 #[cfg(test)]
 mod test {
     use super::*;
+
+    /// Unpack `buf` (kept as is) as `argc` arguments: the return value and the arguments.
+    fn unpack(buf: &[u8], argc: c_int) -> (c_int, Vec<String>) {
+        let mut copy = buf.to_vec();
+        let mut argv: *mut *mut u8 = null_mut();
+        // SAFETY: copy is a writable buffer of the length passed; the arguments are freed.
+        unsafe {
+            let rc = cmd_unpack_argv(copy.as_mut_ptr(), copy.len(), argc, &raw mut argv);
+            let args = if rc == 0 && argc > 0 {
+                (0..argc as usize)
+                    .map(|i| cstr_to_str(*argv.add(i)).into_owned())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if rc == 0 {
+                cmd_free_argv(argc, argv);
+            }
+            (rc, args)
+        }
+    }
+
+    #[test]
+    fn unpack_argv() {
+        assert_eq!(unpack(b"a\0bc\0", 2), (0, vec!["a".into(), "bc".into()]));
+        assert_eq!(unpack(b"", 0), (0, vec![]));
+        // Fewer strings than arguments.
+        assert_eq!(unpack(b"a\0", 2).0, -1);
+        // No data at all for an argument: nothing to read or terminate.
+        assert_eq!(unpack(b"", 1).0, -1);
+    }
 
     // <https://github.com/richardscollin/tmux-rs/issues/50>
     #[test]
