@@ -1733,11 +1733,60 @@ unsafe fn input_csi_dispatch(ictx: *mut input_ctx) -> i32 {
                     input_report_current_theme(ictx);
                 }
             }
-            Ok(input_csi_type::INPUT_CSI_QUERY_PRIVATE) => {
-                if input_get(ictx, 0, 0, 0) == 2031 {
-                    input_reply!(ictx, "\x1b[?2031;2$y");
+            Ok(input_csi_type::INPUT_CSI_QUERY_PRIVATE) => match input_get(ictx, 0, 0, 0) {
+                12 => {
+                    // Cursor blink: 1 = blink, 2 = steady.
+                    let n = if (*s).cstyle != screen_cursor_style::SCREEN_CURSOR_DEFAULT
+                        || (*s).mode.intersects(mode_flag::MODE_CURSOR_BLINKING_SET)
+                    {
+                        if (*s).mode.intersects(mode_flag::MODE_CURSOR_BLINKING) {
+                            1
+                        } else {
+                            2
+                        }
+                    } else {
+                        let oo = if !(*ictx).wp.is_null() {
+                            (*(*ictx).wp).options
+                        } else {
+                            GLOBAL_OPTIONS
+                        };
+                        let p = options_get_number_(oo, "cursor-style");
+
+                        // Blink for 1, 3 and 5, steady for 0, 2, 4 and 6.
+                        if p == 1 || p == 3 || p == 5 { 1 } else { 2 }
+                    };
+                    input_reply!(ictx, "\x1b[?12;{}$y", n);
                 }
-            }
+                2004 => {
+                    // Bracketed paste.
+                    let n = if (*s).mode.intersects(mode_flag::MODE_BRACKETPASTE) {
+                        1
+                    } else {
+                        2
+                    };
+                    input_reply!(ictx, "\x1b[?2004;{}$y", n);
+                }
+                1004 => {
+                    // Focus reporting.
+                    let n = if (*s).mode.intersects(mode_flag::MODE_FOCUSON) {
+                        1
+                    } else {
+                        2
+                    };
+                    input_reply!(ictx, "\x1b[?1004;{}$y", n);
+                }
+                1006 => {
+                    // SGR mouse.
+                    let n = if (*s).mode.intersects(mode_flag::MODE_MOUSE_SGR) {
+                        1
+                    } else {
+                        2
+                    };
+                    input_reply!(ictx, "\x1b[?1006;{}$y", n);
+                }
+                2031 => input_reply!(ictx, "\x1b[?2031;2$y"),
+                _ => (),
+            },
             Ok(input_csi_type::INPUT_CSI_DSR) => match input_get(ictx, 0, 0, 0) {
                 -1 => (),
                 5 => input_reply!(ictx, "\x1b[0n"),
@@ -1851,6 +1900,10 @@ unsafe fn input_csi_dispatch(ictx: *mut input_ctx) -> i32 {
                 let n = input_get(ictx, 0, 0, 0);
                 if n != -1 {
                     screen_set_cursor_style(n as u32, &raw mut (*s).cstyle, &raw mut (*s).mode);
+                    if n == 0 {
+                        // Go back to default blinking state.
+                        screen_write_mode_clear(sctx, mode_flag::MODE_CURSOR_BLINKING_SET);
+                    }
                 }
             }
             Ok(input_csi_type::INPUT_CSI_XDA) => {
@@ -2397,6 +2450,83 @@ unsafe fn input_enter_dcs(ictx: *mut input_ctx) {
     }
 }
 
+/// Handle DECRQSS query.
+unsafe fn input_handle_decrqss(ictx: *mut input_ctx) -> i32 {
+    unsafe {
+        let wp = (*ictx).wp;
+        let sctx = &raw mut (*ictx).ctx;
+        let buf = (*ictx).input_buf;
+        let len = (*ictx).input_len;
+        let s = (*sctx).s;
+
+        if len < 3 || *buf.add(1) != b' ' || *buf.add(2) != b'q' {
+            // Unrecognized DECRQSS: send DCS 0 $ r Pt ST.
+            input_reply!(ictx, "\x1bP0$r\x1b\\");
+            return 0;
+        }
+
+        // Cursor style query: DCS $ q SP q
+        // Reply: DCS 1 $ r SP q <Ps> SP q ST
+        let ps = if matches!(
+            (*s).cstyle,
+            screen_cursor_style::SCREEN_CURSOR_BLOCK
+                | screen_cursor_style::SCREEN_CURSOR_UNDERLINE
+                | screen_cursor_style::SCREEN_CURSOR_BAR
+        ) {
+            let blinking = (*s).mode.intersects(mode_flag::MODE_CURSOR_BLINKING);
+            match (*s).cstyle {
+                screen_cursor_style::SCREEN_CURSOR_BLOCK => {
+                    if blinking {
+                        1
+                    } else {
+                        2
+                    }
+                }
+                screen_cursor_style::SCREEN_CURSOR_UNDERLINE => {
+                    if blinking {
+                        3
+                    } else {
+                        4
+                    }
+                }
+                _ => {
+                    if blinking {
+                        5
+                    } else {
+                        6
+                    }
+                }
+            }
+        } else {
+            // No explicit runtime style: fall back to the configured cursor-style option (integer
+            // Ps 0..6). Pane options inherit.
+            let oo = if !wp.is_null() {
+                (*wp).options
+            } else {
+                GLOBAL_OPTIONS
+            };
+            let opt_ps = options_get_number_(oo, "cursor-style");
+
+            // Sanity clamp: valid Ps are 0..6 per DECSCUSR.
+            if !(0..=6).contains(&opt_ps) {
+                0
+            } else {
+                opt_ps
+            }
+        };
+
+        log_debug!(
+            "input_handle_decrqss: DECRQSS cursor -> Ps={} (cstyle={} mode={:#x})",
+            ps,
+            (*s).cstyle as i32,
+            (*s).mode.bits()
+        );
+
+        input_reply!(ictx, "\x1bP1$r q{} q\x1b\\", ps);
+        0
+    }
+}
+
 /// DCS terminator (ST) received.
 unsafe fn input_dcs_dispatch(ictx: *mut input_ctx) -> i32 {
     unsafe {
@@ -2417,6 +2547,12 @@ unsafe fn input_dcs_dispatch(ictx: *mut input_ctx) -> i32 {
         if (*ictx).flags.intersects(input_flags::INPUT_DISCARD) {
             log_debug!("{}: {} bytes (discard)", func, len);
             return 0;
+        }
+
+        // DCS sequences with intermediate byte '$' (includes DECRQSS). DCS '$' is currently only
+        // used by DECRQSS: DCS $ q Pt ST.
+        if (*ictx).interm_len == 1 && (*ictx).interm_buf[0] == b'$' && len >= 1 && *buf == b'q' {
+            return input_handle_decrqss(ictx);
         }
 
         #[cfg(feature = "sixel")]
