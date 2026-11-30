@@ -396,6 +396,7 @@ pub unsafe fn window_copy_init(
         (*data).hide_position = args_has(args, 'H');
 
         if !(*base).hyperlinks.is_null() {
+            hyperlinks_free((*data).screen.hyperlinks);
             (*data).screen.hyperlinks = hyperlinks_copy((*base).hyperlinks);
         }
         (*data).screen.cx = (*data).cx;
