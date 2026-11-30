@@ -988,6 +988,67 @@ pub unsafe fn screen_write_mode_clear(ctx: *mut screen_write_ctx, mode: mode_fla
     }
 }
 
+/// Sync timeout callback.
+unsafe extern "C-unwind" fn screen_write_sync_callback(
+    _fd: i32,
+    _events: i16,
+    wp: NonNull<window_pane>,
+) {
+    unsafe {
+        let wp = wp.as_ptr();
+
+        log_debug!("screen_write_sync_callback: %{} sync timer expired", (*wp).id);
+        evtimer_del(&raw mut (*wp).sync_timer);
+
+        if (*wp).base.mode.intersects(mode_flag::MODE_SYNC) {
+            (*wp).base.mode &= !mode_flag::MODE_SYNC;
+            (*wp).flags |= window_pane_flags::PANE_REDRAW;
+        }
+    }
+}
+
+/// Start sync mode.
+pub unsafe fn screen_write_start_sync(wp: *mut window_pane) {
+    unsafe {
+        let tv = timeval {
+            tv_sec: 1,
+            tv_usec: 0,
+        };
+
+        if wp.is_null() {
+            return;
+        }
+
+        (*wp).base.mode |= mode_flag::MODE_SYNC;
+        if event_initialized(&raw mut (*wp).sync_timer) == 0 {
+            evtimer_set(
+                &raw mut (*wp).sync_timer,
+                screen_write_sync_callback,
+                NonNull::new_unchecked(wp),
+            );
+        }
+        evtimer_add(&raw mut (*wp).sync_timer, &tv);
+
+        log_debug!("screen_write_start_sync: %{} started sync mode", (*wp).id);
+    }
+}
+
+/// Stop sync mode.
+pub unsafe fn screen_write_stop_sync(wp: *mut window_pane) {
+    unsafe {
+        if wp.is_null() {
+            return;
+        }
+
+        if event_initialized(&raw mut (*wp).sync_timer) != 0 {
+            evtimer_del(&raw mut (*wp).sync_timer);
+        }
+        (*wp).base.mode &= !mode_flag::MODE_SYNC;
+
+        log_debug!("screen_write_stop_sync: %{} stopped sync mode", (*wp).id);
+    }
+}
+
 /// Cursor up by ny.
 pub unsafe fn screen_write_cursorup(ctx: *mut screen_write_ctx, mut ny: u32) {
     unsafe {
@@ -1979,6 +2040,17 @@ pub unsafe fn screen_write_collect_flush(ctx: *mut screen_write_ctx, scroll_only
         let mut items = 0;
         let mut ttyctx: tty_ctx = zeroed();
 
+        if (*s).mode.intersects(mode_flag::MODE_SYNC) {
+            for y in 0..screen_size_y(s) {
+                let cl = (*(*ctx).s).write_list.add(y as usize);
+                for ci in tailq_foreach(&raw mut (*cl).items).map(NonNull::as_ptr) {
+                    tailq_remove(&raw mut (*cl).items, ci);
+                    screen_write_free_citem(ci);
+                }
+            }
+            return;
+        }
+
         if (*ctx).scrolled != 0 {
             // log_debug("%s: scrolled %u (region %u-%u)", __func__, (*ctx).scrolled, (*s).rupper, (*s).rlower);
             if (*ctx).scrolled > (*s).rlower - (*s).rupper + 1 {
@@ -2297,7 +2369,7 @@ pub unsafe fn screen_write_cell(ctx: *mut screen_write_ctx, gc: *const grid_cell
         }
 
         // Write to the screen.
-        if !skip {
+        if !skip && !(*s).mode.intersects(mode_flag::MODE_SYNC) {
             if selected {
                 screen_select_cell(s, &raw mut tmp_gc, gc);
                 ttyctx.cell = &tmp_gc;

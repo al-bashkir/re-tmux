@@ -1064,6 +1064,10 @@ pub unsafe fn screen_redraw_draw_pane(ctx: *mut screen_redraw_ctx, wp: *mut wind
         let palette = &raw mut (*wp).palette;
         let mut defaults: grid_cell = zeroed();
 
+        if (*wp).base.mode.intersects(mode_flag::MODE_SYNC) {
+            screen_write_stop_sync(wp);
+        }
+
         log_debug!(
             "{}: {} @{} %%{}",
             "screen_redraw_draw_pane",
