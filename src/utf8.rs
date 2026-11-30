@@ -15,6 +15,7 @@ use std::{
     cell::RefCell,
     collections::BTreeMap,
     fmt::{self, Display},
+    ops::RangeInclusive,
     slice,
 };
 
@@ -162,32 +163,55 @@ thread_local! {
     static UTF8_WIDTH_CACHE: RefCell<BTreeMap<wchar_t, u32>> = const { RefCell::new(BTreeMap::new()) };
 }
 
-/// Parse one entry of the codepoint-widths option: a character or `U+hex`, `=`, then 0, 1 or 2.
-fn utf8_parse_width_entry(s: &[u8]) -> Option<(wchar_t, u32)> {
+/// The most codepoints one entry of the codepoint-widths option may give (C has no limit and
+/// would loop up to WCHAR_MAX times).
+const UTF8_WIDTH_RANGE_LIMIT: wchar_t = 0x110000;
+
+/// Parse the hex digits of `U+hex`: not zero and not above WCHAR_MAX.
+fn utf8_parse_width_codepoint(hex: &[u8]) -> Option<wchar_t> {
+    if hex.is_empty() || !hex.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let n = u64::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?;
+    if n == 0 || n > wchar_t::MAX as u64 {
+        return None;
+    }
+    Some(n as wchar_t)
+}
+
+/// Parse one entry of the codepoint-widths option: a character, `U+hex` or a range
+/// `U+hex-U+hex`, `=`, then 0, 1 or 2.
+fn utf8_parse_width_entry(s: &[u8]) -> Option<(RangeInclusive<wchar_t>, u32)> {
     let eq = s.iter().position(|&b| b == b'=')?;
     let (key, value) = (&s[..eq], &s[eq + 1..]);
 
     let width = std::str::from_utf8(value).ok()?.trim_start().parse::<i64>().ok()?;
     let width = u32::try_from(width).ok().filter(|&w| w <= 2)?;
 
-    let wc = if let Some(hex) = key.strip_prefix(b"U+") {
-        if hex.is_empty() || !hex.iter().all(u8::is_ascii_hexdigit) {
-            return None;
+    let range = if let Some(hex) = key.strip_prefix(b"U+") {
+        match hex.iter().position(|&b| b == b'-') {
+            None => {
+                let wc = utf8_parse_width_codepoint(hex)?;
+                wc..=wc
+            }
+            Some(dash) => {
+                let start = utf8_parse_width_codepoint(&hex[..dash])?;
+                let end = utf8_parse_width_codepoint(hex[dash + 1..].strip_prefix(b"U+")?)?;
+                if end < start || end - start >= UTF8_WIDTH_RANGE_LIMIT {
+                    return None;
+                }
+                start..=end
+            }
         }
-        let n = u64::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?;
-        if n == 0 || n > wchar_t::MAX as u64 {
-            return None;
-        }
-        n as wchar_t
     } else {
         let mut chars = std::str::from_utf8(key).ok()?.chars();
         let c = chars.next()?;
         if chars.next().is_some() {
             return None;
         }
-        c as wchar_t
+        c as wchar_t..=c as wchar_t
     };
-    Some((wc, width))
+    Some((range, width))
 }
 
 /// Rebuild the cache of widths from the default list and the codepoint-widths option.
@@ -207,9 +231,12 @@ pub unsafe fn utf8_update_width_cache() {
         while !a.is_null() {
             let s = (*options_array_item_value(a)).string;
             // SAFETY: an array item of a string option holds a NUL-terminated string.
-            if let Some((wc, width)) = utf8_parse_width_entry(CStr::from_ptr(s.cast()).to_bytes()) {
-                log_debug!("Unicode width cache: {:08X}={}", wc, width);
-                cache.insert(wc, width);
+            if let Some((range, width)) = utf8_parse_width_entry(CStr::from_ptr(s.cast()).to_bytes())
+            {
+                for wc in range {
+                    log_debug!("Unicode width cache: {:08X}={}", wc, width);
+                    cache.insert(wc, width);
+                }
             }
             a = options_array_next(a);
         }
@@ -963,11 +990,29 @@ mod tests {
 
     #[test]
     fn width_entry_character_and_number() {
-        assert_eq!(utf8_parse_width_entry("α=2".as_bytes()), Some((0x3b1, 2)));
-        assert_eq!(utf8_parse_width_entry(b"U+3b1=1"), Some((0x3b1, 1)));
-        assert_eq!(utf8_parse_width_entry(b"U+1F600=0"), Some((0x1f600, 0)));
-        assert_eq!(utf8_parse_width_entry(b"a=2"), Some((0x61, 2)));
-        assert_eq!(utf8_parse_width_entry(b"U+7FFFFFFF=1"), Some((i32::MAX, 1)));
+        assert_eq!(utf8_parse_width_entry("α=2".as_bytes()), Some((0x3b1..=0x3b1, 2)));
+        assert_eq!(utf8_parse_width_entry(b"U+3b1=1"), Some((0x3b1..=0x3b1, 1)));
+        assert_eq!(utf8_parse_width_entry(b"U+1F600=0"), Some((0x1f600..=0x1f600, 0)));
+        assert_eq!(utf8_parse_width_entry(b"a=2"), Some((0x61..=0x61, 2)));
+        assert_eq!(utf8_parse_width_entry(b"U+7FFFFFFF=1"), Some((i32::MAX..=i32::MAX, 1)));
+    }
+
+    #[test]
+    fn width_entry_range() {
+        assert_eq!(utf8_parse_width_entry(b"U+3b1-U+3b5=2"), Some((0x3b1..=0x3b5, 2)));
+        assert_eq!(utf8_parse_width_entry(b"U+3b1-U+3b1=2"), Some((0x3b1..=0x3b1, 2)));
+        for bad in [
+            &b"U+3b5-U+3b1=2"[..],
+            b"U+3b1-3b5=2",
+            b"U+3b1-=2",
+            b"U+-U+3b5=2",
+            b"U+3b1-U+0=2",
+            b"U+3b1-U+3b5-U+3b6=2",
+            b"U+1-U+7FFFFFFF=2",
+            b"a-b=2",
+        ] {
+            assert_eq!(utf8_parse_width_entry(bad), None, "{:?}", String::from_utf8_lossy(bad));
+        }
     }
 
     #[test]
@@ -998,6 +1043,6 @@ mod tests {
     #[test]
     fn width_entry_splits_at_first_equals() {
         assert_eq!(utf8_parse_width_entry(b"==1"), None);
-        assert_eq!(utf8_parse_width_entry(b"U+3d=2"), Some((0x3d, 2)));
+        assert_eq!(utf8_parse_width_entry(b"U+3d=2"), Some((0x3d..=0x3d, 2)));
     }
 }

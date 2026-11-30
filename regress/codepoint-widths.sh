@@ -32,6 +32,13 @@ $TMUX set -ag codepoint-widths 'U+03b3=0' || exit 1
 $TMUX set -ag codepoint-widths 'U+261D=1' || exit 1
 [ "$(width hand)" = 1 ] || { echo "default override: $(width hand)"; exit 1; }
 
+# A range: U+hex-U+hex.
+$TMUX set -g codepoint-widths 'U+3B1-U+3B4=2' || exit 1
+[ "$(width greek)" = 8 ] || { echo "range: $(width greek)"; exit 1; }
+# A range that ends before it starts is ignored.
+$TMUX set -g codepoint-widths 'U+3B4-U+3B1=2' || exit 1
+[ "$(width greek)" = 4 ] || { echo "backwards range: $(width greek)"; exit 1; }
+
 # Bad entries are ignored.
 $TMUX set -g codepoint-widths 'δ=3' || exit 1
 $TMUX set -ag codepoint-widths 'U+=2' || exit 1
