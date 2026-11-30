@@ -1042,6 +1042,7 @@ unsafe fn status_prompt_translate_key(
                 | code::N_CTRL
                 | code::P_CTRL
                 | code::T_CTRL
+                | code::U_CTRL
                 | code::V_CTRL
                 | code::W_CTRL
                 | code::Y_CTRL
