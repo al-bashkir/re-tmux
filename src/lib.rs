@@ -344,6 +344,13 @@ fn KEYC_IS_MOUSE(key: key_code) -> bool {
     (key & KEYC_MASK_KEY) >= KEYC_MOUSE && (key & KEYC_MASK_KEY) < KEYC_BSPACE
 }
 
+/// Is this a paste key?
+#[expect(non_snake_case)]
+#[inline]
+fn KEYC_IS_PASTE(key: key_code) -> bool {
+    key == keyc::KEYC_PASTE_START as key_code || key == keyc::KEYC_PASTE_END as key_code
+}
+
 #[expect(non_snake_case)]
 #[inline]
 fn KEYC_IS_UNICODE(key: key_code) -> bool {

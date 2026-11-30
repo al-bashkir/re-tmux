@@ -431,10 +431,17 @@ pub unsafe fn input_key(s: *mut screen, bev: *mut bufferevent, mut key: key_code
         // Is this backspace?
         if (key & KEYC_MASK_KEY) == keyc::KEYC_BSPACE as u64 {
             let mut newkey = options_get_number_(GLOBAL_OPTIONS, "backspace") as key_code;
-            if newkey >= 0x7f {
-                newkey = '\x7f' as u64;
+            if newkey == keyc::KEYC_BSPACE as u64 {
+                newkey = '\x08' as u64;
             }
-            key = newkey | (key & (KEYC_MASK_MODIFIERS | KEYC_MASK_FLAGS));
+            newkey |= key & (KEYC_MASK_FLAGS | KEYC_MASK_MODIFIERS);
+            log_debug!(
+                "{}: key 0x{:x} is backspace -> 0x{:x}",
+                _s(__func__),
+                key,
+                newkey
+            );
+            key = newkey;
         }
 
         // Is this backtab?
@@ -454,6 +461,7 @@ pub unsafe fn input_key(s: *mut screen, bev: *mut bufferevent, mut key: key_code
         if (key & !KEYC_MASK_KEY) == 0 {
             if key == c0::C0_HT as u64
                 || key == c0::C0_CR as u64
+                || key == c0::C0_BS as u64
                 || key == c0::C0_ESC as u64
                 || (0x20..=0x7f).contains(&key)
             {
@@ -495,9 +503,7 @@ pub unsafe fn input_key(s: *mut screen, bev: *mut bufferevent, mut key: key_code
                 key,
                 _s((*ike).data)
             );
-            if (key == keyc::KEYC_PASTE_START as u64 || key == keyc::KEYC_PASTE_END as u64)
-                && !(*s).mode.intersects(mode_flag::MODE_BRACKETPASTE)
-            {
+            if KEYC_IS_PASTE(key) && !(*s).mode.intersects(mode_flag::MODE_BRACKETPASTE) {
                 return 0;
             }
             if (key & KEYC_META != 0) && (!key & KEYC_IMPLIED_META != 0) {
