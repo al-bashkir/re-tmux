@@ -252,13 +252,16 @@ unsafe fn screen_write_visible_ranges(
             return vec![(cx, nx)];
         }
 
-        // Cells left of the window or above it cannot be seen.
+        // Cells left of the window, above it or below it cannot be seen.
         let (xoff, wx, wy) = (
             (*wp).xoff as i64,
             (*wp).xoff as i64 + cx as i64,
             (*wp).yoff as i64 + yy as i64,
         );
         let start = wx.max(0);
+        if wy >= (*(*wp).window).sy as i64 {
+            return Vec::new();
+        }
         let (Ok(px), Ok(py), Ok(width)) = (
             u32::try_from(start),
             u32::try_from(wy),
@@ -2276,12 +2279,110 @@ unsafe fn screen_write_collect_discard(ctx: *mut screen_write_ctx) {
     }
 }
 
+/// Flush collected scrolling. Returns false if the pane was redrawn instead (it is obscured).
+unsafe fn screen_write_collect_flush_scrolled(ctx: *mut screen_write_ctx) -> bool {
+    unsafe {
+        let wp = (*ctx).wp;
+        let s = (*ctx).s;
+        let mut ttyctx: tty_ctx = zeroed();
+
+        screen_write_initctx(ctx, &raw mut ttyctx, 1, 1);
+        if ttyctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) && !wp.is_null() {
+            screen_write_redraw_pane(ctx, &raw mut ttyctx);
+            return false;
+        }
+
+        log_debug!(
+            "screen_write_collect_flush_scrolled: scrolled {} (region {}-{})",
+            (*ctx).scrolled,
+            (*s).rupper,
+            (*s).rlower
+        );
+        if (*ctx).scrolled > (*s).rlower - (*s).rupper + 1 {
+            (*ctx).scrolled = (*s).rlower - (*s).rupper + 1;
+        }
+
+        // C also cuts orlower for a pane that reaches below the window here; such a pane is
+        // obscured, so it was redrawn above.
+        ttyctx.data = tty_ctx_data::N((*ctx).scrolled);
+        ttyctx.bg = (*ctx).bg;
+        tty_write(tty_cmd_scrollup, &raw mut ttyctx);
+
+        if !wp.is_null() {
+            (*wp).flags |= window_pane_flags::PANE_REDRAWSCROLLBAR;
+        }
+        true
+    }
+}
+
+/// Flush a collected line: every item is written in the parts of the line that are visible, not
+/// covered by a floating pane. Returns the number of items written. The positions of C are mixed
+/// window and pane columns, the ranges here are pane columns (`screen_write_visible_ranges`).
+unsafe fn screen_write_collect_flush_line(ctx: *mut screen_write_ctx, y: u32) -> u32 {
+    unsafe {
+        let s = (*ctx).s;
+        let cl = (*s).write_list.add(y as usize);
+        let mut last = u32::MAX;
+        let mut items = 0;
+        let mut ttyctx: tty_ctx = zeroed();
+
+        let ranges = screen_write_visible_ranges(ctx, 0, y, screen_size_x(s));
+        for ci in tailq_foreach(&raw mut (*cl).items).map(NonNull::as_ptr) {
+            log_debug!(
+                "collect list: x={} (last {}), y={}, used={}",
+                (*ci).x,
+                last,
+                y,
+                (*ci).used
+            );
+            if last != u32::MAX && (*ci).x <= last {
+                panic!("collect list not in order: {} <= {}", (*ci).x, last);
+            } // fatalx("collect list not in order: %u <= %u", (*ci).x, last);
+
+            let (c_start, c_end) = ((*ci).x, (*ci).x + (*ci).used);
+            for &(rx, rn) in &ranges {
+                let (w_start, w_end) = (c_start.max(rx), c_end.min(rx + rn));
+                if w_end <= w_start {
+                    continue;
+                }
+                let w_length = w_end - w_start;
+
+                screen_write_set_cursor(ctx, w_start as i32, y as i32);
+                if (*ci).type_ == screen_write_citem_type::Clear {
+                    screen_write_initctx(ctx, &raw mut ttyctx, 1, 0);
+                    ttyctx.bg = (*ci).bg;
+                    ttyctx.data = tty_ctx_data::N(w_length);
+                    tty_write(tty_cmd_clearcharacter, &raw mut ttyctx);
+                } else {
+                    screen_write_initctx(ctx, &raw mut ttyctx, 0, 0);
+                    ttyctx.cell = &(*ci).gc;
+                    if (*ci).wrapped && w_start == c_start {
+                        ttyctx.flags |= tty_ctx_flags::TTY_CTX_WRAPPED;
+                    }
+                    ttyctx.data = tty_ctx_data::Data {
+                        data: (*cl).data.add(w_start as usize),
+                        size: w_length as usize,
+                    };
+                    tty_write(tty_cmd_cells, &raw mut ttyctx);
+                }
+                items += 1;
+            }
+
+            // An item that is not visible is not kept (C keeps it in the list): the pane is
+            // redrawn when a floating pane moves.
+            last = (*ci).x;
+            tailq_remove(&raw mut (*cl).items, ci);
+            screen_write_free_citem(ci);
+        }
+        items
+    }
+}
+
 /// Flush collected lines.
 pub unsafe fn screen_write_collect_flush(ctx: *mut screen_write_ctx, scroll_only: u32, from: &str) {
     unsafe {
         let s = (*ctx).s;
         let mut items = 0;
-        let mut ttyctx: tty_ctx = zeroed();
 
         if (*s).mode.intersects(mode_flag::MODE_SYNC) {
             screen_write_collect_discard(ctx);
@@ -2289,27 +2390,12 @@ pub unsafe fn screen_write_collect_flush(ctx: *mut screen_write_ctx, scroll_only
         }
 
         if (*ctx).scrolled != 0 {
-            screen_write_initctx(ctx, &raw mut ttyctx, 1, 1);
-            if ttyctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) && !(*ctx).wp.is_null() {
-                screen_write_redraw_pane(ctx, &raw mut ttyctx);
+            if !screen_write_collect_flush_scrolled(ctx) {
                 screen_write_collect_discard(ctx);
                 return;
             }
-
-            // log_debug("%s: scrolled %u (region %u-%u)", __func__, (*ctx).scrolled, (*s).rupper, (*s).rlower);
-            if (*ctx).scrolled > (*s).rlower - (*s).rupper + 1 {
-                (*ctx).scrolled = (*s).rlower - (*s).rupper + 1;
-            }
-
-            ttyctx.data = tty_ctx_data::N((*ctx).scrolled);
-            ttyctx.bg = (*ctx).bg;
-            tty_write(tty_cmd_scrollup, &raw mut ttyctx);
-
-            if !(*ctx).wp.is_null() {
-                (*(*ctx).wp).flags |= window_pane_flags::PANE_REDRAWSCROLLBAR;
-            }
+            (*ctx).scrolled = 0;
         }
-        (*ctx).scrolled = 0;
         (*ctx).bg = 8;
 
         if scroll_only != 0 {
@@ -2319,43 +2405,7 @@ pub unsafe fn screen_write_collect_flush(ctx: *mut screen_write_ctx, scroll_only
         let cx = (*s).cx;
         let cy = (*s).cy;
         for y in 0..screen_size_y(s) {
-            let cl = (*(*ctx).s).write_list.add(y as usize);
-            let mut last = u32::MAX;
-            for ci in tailq_foreach(&raw mut (*cl).items).map(NonNull::as_ptr) {
-                log_debug!(
-                    "collect list: x={} (last {}), y={}, used={}",
-                    (*ci).x,
-                    last,
-                    y,
-                    (*ci).used
-                );
-                if last != u32::MAX && (*ci).x <= last {
-                    panic!("collect list not in order: {} <= {}", (*ci).x, last);
-                } // fatalx("collect list not in order: %u <= %u", (*ci).x, last);
-                screen_write_set_cursor(ctx, (*ci).x as i32, y as i32);
-                if (*ci).type_ == screen_write_citem_type::Clear {
-                    screen_write_initctx(ctx, &raw mut ttyctx, 1, 0);
-                    ttyctx.bg = (*ci).bg;
-                    ttyctx.data = tty_ctx_data::N((*ci).used);
-                    tty_write(tty_cmd_clearcharacter, &raw mut ttyctx);
-                } else {
-                    screen_write_initctx(ctx, &raw mut ttyctx, 0, 0);
-                    ttyctx.cell = &(*ci).gc;
-                    if (*ci).wrapped {
-                        ttyctx.flags |= tty_ctx_flags::TTY_CTX_WRAPPED;
-                    }
-                    ttyctx.data = tty_ctx_data::Data {
-                        data: (*cl).data.add((*ci).x as usize),
-                        size: (*ci).used as usize,
-                    };
-                    tty_write(tty_cmd_cells, &raw mut ttyctx);
-                }
-                items += 1;
-
-                tailq_remove(&raw mut (*cl).items, ci);
-                screen_write_free_citem(ci);
-                last = (*ci).x;
-            }
+            items += screen_write_collect_flush_line(ctx, y);
         }
         (*s).cx = cx;
         (*s).cy = cy;
