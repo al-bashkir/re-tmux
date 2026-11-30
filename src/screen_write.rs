@@ -2763,7 +2763,7 @@ pub unsafe fn screen_write_cell(ctx: *mut screen_write_ctx, gc: *const grid_cell
         }
 
         // Do a full line redraw if needed.
-        if redraw {
+        if redraw && !(*ctx).wp.is_null() {
             screen_write_redraw_line(ctx, &raw mut ttyctx, (*s).cy);
             return;
         }
