@@ -1024,7 +1024,7 @@ pub unsafe fn popup_display(
             jx as i32,
             jy as i32,
         );
-        (*pd).ictx = input_init(null_mut(), job_get_event((*pd).job), &raw mut (*pd).palette);
+        (*pd).ictx = input_init(null_mut(), job_get_event((*pd).job), &raw mut (*pd).palette, c);
 
         server_client_set_overlay(
             c,

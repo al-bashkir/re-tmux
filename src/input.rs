@@ -147,6 +147,7 @@ pub struct input_ctx {
     event: *mut bufferevent,
     ctx: screen_write_ctx,
     palette: *mut colour_palette,
+    c: *mut client,
 
     cell: input_cell,
 
@@ -1020,12 +1021,14 @@ pub unsafe fn input_init(
     wp: *mut window_pane,
     bev: *mut bufferevent,
     palette: *mut colour_palette,
+    c: *mut client,
 ) -> *mut input_ctx {
     unsafe {
         let ictx = Box::into_raw(Box::new(input_ctx {
             wp,
             event: bev,
             palette,
+            c,
             input_space: INPUT_BUF_START,
             input_buf: xmalloc(INPUT_BUF_START).as_ptr().cast(),
             since_ground: evbuffer_new(),
@@ -3282,40 +3285,38 @@ unsafe fn input_osc_52_reply(ictx: *mut input_ctx) {
     }
 }
 
-/// Handle the OSC 52 sequence for setting the clipboard.
-unsafe fn input_osc_52(ictx: *mut input_ctx, p: *const u8) {
-    let __func__ = "input_osc_52";
+/// Parse and decode OSC 52 clipboard data. Returns None on failure or if handled as a query. On
+/// success, returns the decoded data and its length (the caller owns the allocation) and fills
+/// flags.
+unsafe fn input_osc_52_parse(
+    ictx: *mut input_ctx,
+    p: *const u8,
+    flags: &mut [u8; 13],
+) -> Option<(*mut u8, i32)> {
+    let __func__ = "input_osc_52_parse";
 
     unsafe {
-        let wp = (*ictx).wp;
-
-        let mut ctx: screen_write_ctx = zeroed();
         let allow: *const u8 = c!("cpqs01234567");
-        let mut flags: [u8; 13] = [0; 13];
         let mut j = 0;
 
-        if wp.is_null() {
-            return;
-        }
-        let state: i32 = options_get_number_(GLOBAL_OPTIONS, "set-clipboard") as i32;
-        if state != 2 {
-            return;
+        if options_get_number_(GLOBAL_OPTIONS, "set-clipboard") != 2 {
+            return None;
         }
 
         let mut end = strchr(p, b';' as i32);
         if end.is_null() {
-            return;
+            return None;
         }
         end = end.add(1);
         if *end == b'\0' {
-            return;
+            return None;
         }
         log_debug!("{}: {}", __func__, _s(end));
 
         let mut i = 0;
         while p.add(i) != end {
             if !strchr(allow, *p.add(i) as i32).is_null()
-                && strchr((&raw mut flags) as *const u8, *p.add(i) as i32).is_null()
+                && strchr(flags.as_ptr(), *p.add(i) as i32).is_null()
             {
                 flags[j] = *p.add(i);
                 j += 1;
@@ -3326,32 +3327,52 @@ unsafe fn input_osc_52(ictx: *mut input_ctx, p: *const u8) {
 
         if streq_(end, "?") {
             input_osc_52_reply(ictx);
-            return;
+            return None;
         }
 
         let len: usize = (strlen(end) / 4) * 3;
         if len == 0 {
-            return;
+            return None;
         }
 
         let out: *mut u8 = xmalloc(len).as_ptr().cast();
         let outlen = b64_pton(end, out, len);
         if outlen == -1 {
             free_(out);
-            return;
+            return None;
         }
 
-        screen_write_start_pane(&raw mut ctx, wp, null_mut());
-        screen_write_setselection(
-            &raw mut ctx,
-            (&raw const flags) as *const u8,
-            out,
-            outlen as u32,
-        );
-        screen_write_stop(&raw mut ctx);
-        notify_pane(c"pane-set-clipboard", wp);
+        Some((out, outlen))
+    }
+}
 
-        paste_add(null(), out.cast(), outlen as usize);
+/// Handle the OSC 52 sequence for setting the clipboard.
+unsafe fn input_osc_52(ictx: *mut input_ctx, p: *const u8) {
+    unsafe {
+        let wp = (*ictx).wp;
+        let mut ctx: screen_write_ctx = zeroed();
+        let mut flags: [u8; 13] = [0; 13];
+
+        let Some((out, outlen)) = input_osc_52_parse(ictx, p, &mut flags) else {
+            return;
+        };
+
+        if wp.is_null() {
+            // Popup window.
+            if (*ictx).c.is_null() {
+                free_(out);
+                return;
+            }
+            tty_set_selection(&raw mut (*(*ictx).c).tty, flags.as_ptr(), out, outlen as usize);
+            paste_add(null(), out, outlen as usize);
+        } else {
+            // Normal window.
+            screen_write_start_pane(&raw mut ctx, wp, null_mut());
+            screen_write_setselection(&raw mut ctx, flags.as_ptr(), out, outlen as u32);
+            screen_write_stop(&raw mut ctx);
+            notify_pane(c"pane-set-clipboard", wp);
+            paste_add(null(), out, outlen as usize);
+        }
     }
 }
 
