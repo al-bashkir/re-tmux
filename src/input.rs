@@ -68,7 +68,7 @@ pub struct input_request {
 
     type_: input_request_type,
     idx: i32,
-    t: libc::time_t,
+    t: u64,
     /// The terminator of the query of the pane, used for the reply.
     end: input_end_type,
     /// A reply that waits for the requests before it (type `INPUT_REQUEST_QUEUE`).
@@ -77,7 +77,7 @@ pub struct input_request {
     entry: tailq_entry<input_request>,
     centry: tailq_entry<input_request>,
 }
-const INPUT_REQUEST_TIMEOUT: libc::time_t = 2;
+const INPUT_REQUEST_TIMEOUT: u64 = 500;
 
 impl Entry<input_request, discr_entry> for input_request {
     unsafe fn entry(this: *mut Self) -> *mut tailq_entry<input_request> {
@@ -3447,13 +3447,13 @@ unsafe extern "C-unwind" fn input_request_timer_callback(
 ) {
     unsafe {
         let ictx = ictx.as_ptr();
-        let t = libc::time(null_mut());
+        let t = get_timer();
 
         for ir in tailq_foreach::<_, discr_entry>(&raw mut (*ictx).requests)
             .map(NonNull::as_ptr)
             .collect::<Vec<_>>()
         {
-            if (*ir).t >= t - INPUT_REQUEST_TIMEOUT {
+            if (*ir).t >= t.saturating_sub(INPUT_REQUEST_TIMEOUT) {
                 continue;
             }
             if (*ir).type_ == input_request_type::INPUT_REQUEST_QUEUE {
@@ -3472,7 +3472,7 @@ unsafe fn input_start_request_timer(ictx: *mut input_ctx) {
     unsafe {
         let tv = timeval {
             tv_sec: 0,
-            tv_usec: 500000,
+            tv_usec: 100000,
         };
 
         event_del(&raw mut (*ictx).request_timer);
@@ -3486,7 +3486,7 @@ unsafe fn input_make_request(ictx: *mut input_ctx, type_: input_request_type) ->
         let ir: *mut input_request = xcalloc_::<input_request>(1).as_ptr();
         (*ir).type_ = type_;
         (*ir).ictx = ictx;
-        (*ir).t = libc::time(null_mut());
+        (*ir).t = get_timer();
 
         (*ictx).request_count += 1;
         if (*ictx).request_count == 1 {
@@ -3617,7 +3617,11 @@ pub unsafe fn input_request_reply(c: *mut client, type_: input_request_type, dat
                 input_free_request(ir);
                 continue;
             }
-            if type_ == input_request_type::INPUT_REQUEST_PALETTE && (*pd).idx == (*ir).idx {
+            if type_ == input_request_type::INPUT_REQUEST_PALETTE {
+                if (*pd).idx != (*ir).idx {
+                    input_free_request(ir);
+                    continue;
+                }
                 found = ir;
                 break;
             }

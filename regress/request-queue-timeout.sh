@@ -1,9 +1,8 @@
 #!/bin/sh
 
 # A reply to a pane that waits behind a request to the terminal that is never
-# answered is sent when the request is too old (2 seconds), not never and not
-# at once. tmux 3.8 waits 500 milliseconds (c8ccd420), see
-# .git/port-3.8/deferred-tests.md.
+# answered is sent when the request is too old (500 milliseconds), not never
+# and not at once.
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -21,10 +20,10 @@ trap "rm -f $OUT $TIMES" 0 1 15
 # The pane asks for the entry 201, which nobody has set (so no answer), then for
 # the status, and notes the time of the start and of the answer.
 $TMUX new -d -x80 -y24 \
-	"stty raw -echo; sleep 2; date +%s >$TIMES; printf '\033]4;201;?\033\\\\\033[5n'; dd bs=1 count=4 of=$OUT 2>/dev/null; date +%s >>$TIMES" ||
+	"stty raw -echo; sleep 2; date +%s%3N >$TIMES; printf '\033]4;201;?\033\\\\\033[5n'; dd bs=1 count=4 of=$OUT 2>/dev/null; date +%s%3N >>$TIMES" ||
 	exit 1
 $TMUX2 new -d -x80 -y24 "env TERM=xterm-256color $TMUX attach" || exit 1
-sleep 8
+sleep 5
 $TMUX kill-server 2>/dev/null
 $TMUX2 kill-server 2>/dev/null
 
@@ -34,5 +33,5 @@ got=$(cat "$OUT")
 start=$(sed -n 1p "$TIMES")
 end=$(sed -n 2p "$TIMES")
 delay=$((end - start))
-[ "$delay" -ge 2 ] && [ "$delay" -le 4 ] || { echo "delay $delay"; exit 1; }
+[ "$delay" -ge 400 ] && [ "$delay" -le 1400 ] || { echo "delay $delay ms"; exit 1; }
 exit 0
