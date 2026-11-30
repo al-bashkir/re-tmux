@@ -29,4 +29,10 @@ grep -q 'unknown option -- Z' $TMP/err || fail "-Z: $(cat $TMP/err)"
 [ "$(grep -c '^usage: ' $TMP/err)" = 1 ] || fail "-Z: $(cat $TMP/err)"
 [ "$(grep -c '^$' $TMP/err)" = 0 ] || fail "-Z: empty line: $(cat $TMP/err)"
 
+# A long option is an unknown option "-".
+$TMUX --version >$TMP/out 2>$TMP/err
+[ "$?" = 1 ] || fail "--version: exit status $?"
+grep -q 'unknown option -- -$' $TMP/err || fail "--version: $(cat $TMP/err)"
+[ "$(grep -c '^usage: ' $TMP/err)" = 1 ] || fail "--version: $(cat $TMP/err)"
+
 exit 0
