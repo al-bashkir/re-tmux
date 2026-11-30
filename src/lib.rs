@@ -721,6 +721,7 @@ bitflags::bitflags! {
         const DEAD         = 1 << 2; // 0x4
         const START_PROMPT = 1 << 3; // 0x8
         const START_OUTPUT = 1 << 4; // 0x10
+        const HYPERLINK    = 1 << 5; // 0x20
     }
 }
 

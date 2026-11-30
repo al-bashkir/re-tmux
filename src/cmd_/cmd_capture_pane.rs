@@ -19,8 +19,8 @@ pub static CMD_CAPTURE_PANE_ENTRY: cmd_entry = cmd_entry {
     name: "capture-pane",
     alias: Some("capturep"),
 
-    args: args_parse::new("ab:CeE:JMNpPqS:Tt:", 0, 0, None),
-    usage: "[-aCeJMNpPqT] [-b buffer-name] [-E end-line] [-S start-line] [-t target-pane]",
+    args: args_parse::new("ab:CeE:FHJLMNpPqS:Tt:", 0, 0, None),
+    usage: "[-aCeFHJLMNpPqT] [-b buffer-name] [-E end-line] [-S start-line] [-t target-pane]",
 
     source: cmd_entry_flag::zeroed(),
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
@@ -96,6 +96,50 @@ unsafe fn cmd_capture_pane_pending(
     }
 }
 
+/// The distinct hyperlinks of the cells of a line, as text separated by blanks. `links` has the ones
+/// found on the lines before, so that each is shown once.
+unsafe fn cmd_capture_pane_hyperlinks(
+    gd: *mut grid,
+    s: *mut screen,
+    py: u32,
+    links: &mut Vec<u32>,
+    len: *mut usize,
+) -> *mut u8 {
+    unsafe {
+        let gl = grid_peek_line(gd, py);
+        let mut gc: grid_cell = zeroed();
+        let mut uri: *const u8 = null();
+        let mut line = xstrdup(c!("")).as_ptr();
+
+        *len = 0;
+
+        if (*s).hyperlinks.is_null() || !(*gl).flags.intersects(grid_line_flag::HYPERLINK) {
+            return line;
+        }
+
+        for i in 0..(*gl).cellused {
+            grid_get_cell(gd, i, py, &raw mut gc);
+            if gc.link == 0 || links.contains(&gc.link) {
+                continue;
+            }
+            if !hyperlinks_get((*s).hyperlinks, gc.link, &raw mut uri, null_mut(), null_mut()) {
+                continue;
+            }
+
+            if links.len() as u32 == (*gd).sx {
+                break;
+            }
+            links.push(gc.link);
+
+            if *len != 0 {
+                line = cmd_capture_pane_append(line, len, c!(" "), 1);
+            }
+            line = cmd_capture_pane_append(line, len, uri, strlen(uri));
+        }
+        line
+    }
+}
+
 unsafe fn cmd_capture_pane_history(
     args: *mut args,
     item: *mut cmdq_item,
@@ -115,7 +159,7 @@ unsafe fn cmd_capture_pane_history(
         let mut cause: *mut u8 = null_mut();
         let mut line: *mut u8;
 
-        let mut linelen: usize;
+        let mut linelen: usize = 0;
 
         let sx = screen_size_x(&raw mut (*wp).base);
         if args_has(args, 'a') {
@@ -216,20 +260,62 @@ unsafe fn cmd_capture_pane_history(
             flags |= grid_string_flags::GRID_STRING_TRIM_SPACES;
         }
 
+        let number_lines = args_has(args, 'L');
+        let show_flags = args_has(args, 'F');
+        let hyperlinks = args_has(args, 'H');
+        let mut links: Vec<u32> = Vec::new();
+
         let mut buf = null_mut();
         for i in top..=bottom {
-            line = grid_string_cells(gd, 0, i, sx, &raw mut gc, flags, s);
-            linelen = strlen(line);
+            if hyperlinks {
+                line = cmd_capture_pane_hyperlinks(gd, s, i, &mut links, &raw mut linelen);
+            } else {
+                line = grid_string_cells(gd, 0, i, sx, &raw mut gc, flags, s);
+                linelen = strlen(line);
+            }
+            if hyperlinks && linelen == 0 {
+                free_(line);
+                continue;
+            }
 
+            if number_lines {
+                // Lines of the history are negative.
+                let n = i as i32 - (*gd).hsize as i32;
+                let b = format!("{n} ");
+                buf = cmd_capture_pane_append(buf, len, b.as_ptr(), b.len());
+            }
+            gl = grid_peek_line(gd, i);
+            if show_flags {
+                let mut b = String::new();
+                for (flag, c) in [
+                    (grid_line_flag::DEAD, 'D'),
+                    (grid_line_flag::HYPERLINK, 'H'),
+                    (grid_line_flag::START_OUTPUT, 'O'),
+                    (grid_line_flag::START_PROMPT, 'P'),
+                    (grid_line_flag::WRAPPED, 'W'),
+                    (grid_line_flag::EXTENDED, 'X'),
+                ] {
+                    if (*gl).flags.intersects(flag) {
+                        b.push(c);
+                    }
+                }
+                if b.is_empty() {
+                    b.push('-');
+                }
+                b.push(' ');
+                buf = cmd_capture_pane_append(buf, len, b.as_ptr(), b.len());
+            }
             buf = cmd_capture_pane_append(buf, len, line, linelen);
 
-            gl = grid_peek_line(gd, i);
             if !join_lines || !(*gl).flags.intersects(grid_line_flag::WRAPPED) {
                 *buf.add(*len) = b'\n' as _;
                 (*len) += 1;
             }
 
             free_(line);
+        }
+        if buf.is_null() {
+            buf = xstrdup(c!("")).as_ptr();
         }
         buf
     }
@@ -251,7 +337,7 @@ unsafe fn cmd_capture_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         }
 
         let mut len = 0;
-        let buf = if args_has(args, 'P') {
+        let buf = if args_has(args, 'P') && !args_has(args, 'H') {
             cmd_capture_pane_pending(args, wp, &raw mut len)
         } else {
             cmd_capture_pane_history(args, item, wp, &raw mut len)

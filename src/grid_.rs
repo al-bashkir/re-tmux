@@ -140,6 +140,9 @@ unsafe fn grid_extended_cell(
             fatalx("offset too big");
         }
         (*gl).flags |= grid_line_flag::EXTENDED;
+        if (*gc).link != 0 {
+            (*gl).flags |= grid_line_flag::HYPERLINK;
+        }
 
         let uc = if (*gc).flags.intersects(grid_flag::TAB) {
             (*gc).data.width as utf8_char
