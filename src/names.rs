@@ -183,6 +183,8 @@ pub unsafe fn parse_window_name(in_: *const u8) -> String {
             cstr_to_str(name).to_string()
         };
         free(copy as _);
-        tmp
+
+        let tmp = CString::new(tmp).unwrap_or_default();
+        clean_name(tmp.as_ptr().cast(), "#").unwrap_or_default()
     }
 }

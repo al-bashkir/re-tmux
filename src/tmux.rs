@@ -312,6 +312,31 @@ pub unsafe fn get_timer() -> u64 {
     }
 }
 
+/// Clean a name or title: None if it is not valid UTF-8, otherwise the characters in forbid are
+/// replaced by `_` and the non-printable ones are escaped (so no C0 characters get through).
+///
+/// Unlike C (d339ab51eb) an empty name is not refused here: the callers that cannot take one (the
+/// session names) check for it, so that an empty title or window name still works as in tmux 3.8.
+pub unsafe fn clean_name(name: *const u8, forbid: &str) -> Option<String> {
+    unsafe {
+        if !utf8_isvalid(name) {
+            return None;
+        }
+        let mut copy = std::slice::from_raw_parts(name, strlen(name)).to_vec();
+        for b in &mut copy {
+            if forbid.as_bytes().contains(b) {
+                *b = b'_';
+            }
+        }
+        copy.push(b'\0');
+        let new_name = utf8_stravis_(
+            copy.as_ptr(),
+            vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE | vis_flags::VIS_TAB | vis_flags::VIS_NL,
+        );
+        Some(String::from_utf8_lossy(&new_name).into_owned())
+    }
+}
+
 pub fn find_cwd() -> Option<PathBuf> {
     let cwd = std::env::current_dir().ok()?;
 
@@ -578,5 +603,46 @@ pub unsafe fn tmux_main(mut argc: i32, mut argv: *mut *mut u8, _env: *mut *mut u
 
         // Pass control to the client.
         std::process::exit(client_main(osdep_event_init(), argc, argv, flags, feat))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn clean(name: &[u8], forbid: &str) -> Option<String> {
+        let mut name = name.to_vec();
+        name.push(b'\0');
+        // SAFETY: name is a NUL terminated string.
+        unsafe { clean_name(name.as_ptr(), forbid) }
+    }
+
+    #[test]
+    fn clean_name_replaces_the_forbidden_characters() {
+        assert_eq!(clean(b"abc", "#:."), Some("abc".into()));
+        assert_eq!(clean(b"a#b:c.d", "#:."), Some("a_b_c_d".into()));
+        assert_eq!(clean(b"a#b:c.d", "#"), Some("a_b:c.d".into()));
+        assert_eq!(clean(b"a#b", ""), Some("a#b".into()));
+        assert_eq!(clean(b"a\\b", ""), Some("a\\\\b".into()));
+    }
+
+    // utf8_isvalid does not take C0 characters or DEL (no escape sequences in a name).
+    #[test]
+    fn clean_name_refuses_control_characters() {
+        for bad in [&b"a\x01b"[..], b"a\tb", b"a\nb", b"a\x1b[31mb", b"a\x7fb"] {
+            assert_eq!(clean(bad, ""), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn clean_name_refuses_invalid_utf8() {
+        assert_eq!(clean(b"a\xffb", ""), None);
+        assert_eq!(clean(b"a\xc3", ""), None);
+        assert_eq!(clean(b"\xed\xa0\x80", ""), None);
+    }
+
+    #[test]
+    fn clean_name_of_nothing_is_nothing() {
+        assert_eq!(clean(b"", "#"), Some(String::new()));
     }
 }

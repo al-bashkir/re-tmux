@@ -252,24 +252,24 @@ pub unsafe fn screen_set_cursor_colour(s: *mut screen, colour: c_int) {
 /// Set screen title.
 pub unsafe fn screen_set_title(s: *mut screen, title: *const u8) -> c_int {
     unsafe {
-        if !utf8_isvalid(title) {
+        let Some(new_title) = clean_name(title, "#") else {
             return 0;
-        }
+        };
         free_((*s).title);
-        (*s).title = xstrdup(title).as_ptr();
+        (*s).title = xstrdup__(&new_title);
         1
     }
 }
 
-/// Set screen path.
-pub unsafe fn screen_set_path(s: *mut screen, path: *const u8) {
+/// Set screen path. Returns 0 if the path is not valid.
+pub unsafe fn screen_set_path(s: *mut screen, path: *const u8) -> c_int {
     unsafe {
+        let Some(new_path) = clean_name(path, "#") else {
+            return 0;
+        };
         free_((*s).path);
-        utf8_stravis(
-            &mut (*s).path,
-            path,
-            vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE | vis_flags::VIS_TAB | vis_flags::VIS_NL,
-        );
+        (*s).path = xstrdup__(&new_path);
+        1
     }
 }
 

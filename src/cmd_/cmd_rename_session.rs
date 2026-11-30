@@ -40,7 +40,7 @@ unsafe fn cmd_rename_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
         let s = (*target).s;
 
         let tmp = format_single_from_target(item, args_string(args, 0));
-        let Some(newname) = session_check_name(tmp) else {
+        let Some(newname) = clean_name(tmp, "#:.").filter(|n| !n.is_empty()) else {
             cmdq_error!(item, "invalid session: {}", _s(tmp));
             free_(tmp);
             return cmd_retval::CMD_RETURN_ERROR;

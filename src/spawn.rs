@@ -195,7 +195,9 @@ pub unsafe fn spawn_window(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut 
         if !(*sc).flags.intersects(SPAWN_RESPAWN) {
             free_((*w).name);
             if !(*sc).name.is_null() {
-                (*w).name = format_single(item, &cstr_to_str((*sc).name), c, s, null_mut(), null_mut());
+                let name = format_single(item, &cstr_to_str((*sc).name), c, s, null_mut(), null_mut());
+                (*w).name = xstrdup__(&clean_name(name, "#").unwrap_or_default());
+                free_(name);
                 options_set_number((*w).options, "automatic-rename", 0);
             } else {
                 (*w).name = CString::new(default_window_name(w))

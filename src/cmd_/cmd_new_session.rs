@@ -107,7 +107,7 @@ unsafe fn cmd_new_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
             tmp = args_get_(args, 's');
             if !tmp.is_null() {
                 name = format_single(item, &cstr_to_str(tmp), c, null_mut(), null_mut(), null_mut());
-                newname = session_check_name(name);
+                newname = clean_name(name, "#:.").filter(|n| !n.is_empty());
                 if newname.is_none() {
                     cmdq_error!(item, "invalid session: {}", _s(name));
                     free_(name);
@@ -155,8 +155,9 @@ unsafe fn cmd_new_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
                 } else if !groupwith.is_null() {
                     prefix = xstrdup__(&(*groupwith).name);
                 } else {
-                    prefix = session_check_name(group)
-                        .map(|s| CString::new(s).unwrap().into_raw().cast())
+                    prefix = clean_name(group, "#:.")
+                        .filter(|s| !s.is_empty())
+                        .map(|s| xstrdup__(&s))
                         .unwrap_or_default();
                     if prefix.is_null() {
                         cmdq_error!(item, "invalid session group: {}", _s(group));

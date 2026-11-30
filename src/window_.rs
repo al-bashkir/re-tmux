@@ -409,13 +409,11 @@ pub unsafe fn window_remove_ref(w: *mut window, from: *const u8) {
 
 pub unsafe fn window_set_name(w: *mut window, new_name: *const u8) {
     unsafe {
-        free_((*w).name);
-        utf8_stravis(
-            &raw mut (*w).name,
-            new_name,
-            vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE | vis_flags::VIS_TAB | vis_flags::VIS_NL,
-        );
-        notify_window(c"window-renamed", w);
+        if let Some(name) = clean_name(new_name, "#") {
+            free_((*w).name);
+            (*w).name = xstrdup__(&name);
+            notify_window(c"window-renamed", w);
+        }
     }
 }
 
