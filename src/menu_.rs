@@ -417,6 +417,7 @@ pub unsafe fn menu_key_cb(c: *mut client, data: *mut c_void, mut event: *mut key
 
             const TAB: u64 = b'\x09' as u64;
             const ESCAPE: u64 = b'\x1b' as u64;
+            const CTRL_BRACKET: u64 = '[' as u64 | KEYC_CTRL;
             const RETURN: u64 = b'\r' as u64;
 
             const G_UPPER: u64 = 'G' as u64;
@@ -542,7 +543,7 @@ pub unsafe fn menu_key_cb(c: *mut client, data: *mut c_void, mut event: *mut key
                     }
                     CTRL_F => (),
                     RETURN => break 'chosen,
-                    ESCAPE | CTRL_C | CTRL_G | Q => return 1,
+                    ESCAPE | CTRL_BRACKET | CTRL_C | CTRL_G | Q => return 1,
                     _ => (),
                 }
             } // 'match_

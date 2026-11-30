@@ -363,7 +363,7 @@ unsafe fn key_bindings_init_done(_item: *mut cmdq_item, _data: *mut c_void) -> c
 
 pub unsafe fn key_bindings_init() {
     #[rustfmt::skip]
-    static DEFAULTS: [&str; 271] = [
+    static DEFAULTS: [&str; 273] = [
         // Prefix keys.
         "bind -N 'Send the prefix key' C-b { send-prefix }",
         "bind -N 'Rotate through the panes' C-o { rotate-window }",
@@ -510,6 +510,7 @@ pub unsafe fn key_bindings_init() {
         "bind -Tcopy-mode C-v { send -X page-down }",
         "bind -Tcopy-mode C-w { send -X copy-pipe-and-cancel }",
         "bind -Tcopy-mode Escape { send -X cancel }",
+        "bind -Tcopy-mode C-[ { send -X cancel }",
         "bind -Tcopy-mode Space { send -X page-down }",
         "bind -Tcopy-mode , { send -X jump-reverse }",
         "bind -Tcopy-mode \\; { send -X jump-again }",
@@ -582,6 +583,7 @@ pub unsafe fn key_bindings_init() {
         "bind -Tcopy-mode-vi C-v { send -X rectangle-toggle }",
         "bind -Tcopy-mode-vi C-y { send -X scroll-up }",
         "bind -Tcopy-mode-vi Escape { send -X clear-selection }",
+        "bind -Tcopy-mode-vi C-[ { send -X clear-selection }",
         "bind -Tcopy-mode-vi Space { send -X begin-selection }",
         "bind -Tcopy-mode-vi '$' { send -X end-of-line }",
         "bind -Tcopy-mode-vi , { send -X jump-reverse }",

@@ -1153,7 +1153,7 @@ unsafe fn status_prompt_translate_key(
                     *new_key = key;
                     return 1;
                 }
-                code::ESC => {
+                code::ESC | code::BRACKET_CTRL => {
                     (*c).prompt_mode = prompt_mode::PROMPT_COMMAND;
                     if (*c).prompt_index != 0 {
                         (*c).prompt_index -= 1;
@@ -1187,7 +1187,7 @@ unsafe fn status_prompt_translate_key(
                 (*c).flags |= client_flag::REDRAWSTATUS;
                 return 0;
             }
-            code::ESC => return 0,
+            code::ESC | code::BRACKET_CTRL => return 0,
             _ => (),
         }
 
@@ -1886,7 +1886,7 @@ pub unsafe fn status_prompt_key(c: *mut client, mut key: key_code) -> i32 {
                         }
                         free_(s);
                     }
-                    code::ESC | code::C_CTRL | code::G_CTRL => {
+                    code::ESC | code::BRACKET_CTRL | code::C_CTRL | code::G_CTRL => {
                         if (*c).prompt_inputcb.unwrap()(
                             c,
                             NonNull::new((*c).prompt_data).unwrap(),
@@ -2664,4 +2664,5 @@ mod code {
     pub const CR: u64 = '\r' as u64;
     pub const LF: u64 = '\n' as u64;
     pub const ESC: u64 = '\x1b' as u64;
+    pub const BRACKET_CTRL: u64 = '[' as u64 | KEYC_CTRL;
 }

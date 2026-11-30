@@ -1506,6 +1506,7 @@ pub unsafe fn mode_tree_key(
 
             pub const Q: u64 = 'q' as u64;
             pub const ESC: u64 = '\x1b' as u64;
+            pub const BRACKET_CTRL: u64 = '[' as u64 | KEYC_CTRL;
             pub const G_CTRL: u64 = 'g' as u64 | KEYC_CTRL;
             pub const H_CTRL: u64 = 'h' as u64 | KEYC_CTRL;
             pub const KEYC_F1: u64 = keyc::KEYC_F1 as u64;
@@ -1568,7 +1569,7 @@ pub unsafe fn mode_tree_key(
         }
 
         match *key {
-            code::Q | code::ESC | code::G_CTRL => return 1,
+            code::Q | code::ESC | code::BRACKET_CTRL | code::G_CTRL => return 1,
 
             code::KEYC_F1 | code::H_CTRL => mode_tree_display_help(mtd, c),
 
