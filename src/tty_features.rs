@@ -336,7 +336,7 @@ pub unsafe fn tty_default_features(feat: *mut i32, name: *const u8, version: u32
     #[rustfmt::skip]
     static TABLE: &[entry] = &[
         entry { name: c"mintty", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,margins,overline,usstyle"), version: 0, },
-        entry { name: c"tmux", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,focus,overline,usstyle,hyperlinks"), version: 0, },
+        entry { name: c"tmux", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,focus,overline,usstyle,hyperlinks"), version: 0, },
         entry { name: c"rxvt-unicode", features: "256,bpaste,ccolour,cstyle,mouse,title,ignorefkeys", version: 0, },
         entry { name: c"iTerm2", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",cstyle,extkeys,margins,usstyle,sync,osc7,hyperlinks"), version: 0, },
         entry { name: c"foot", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",cstyle,extkeys"), version: 0, },
@@ -364,6 +364,9 @@ mod tests {
     use super::*;
 
     fn default_features(name: &str) -> String {
+        // tty_get_features writes a static buffer: one test at a time.
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let name = std::ffi::CString::new(name).unwrap();
         let mut feat = 0;
         // SAFETY: feat is a valid int and name is a NUL-terminated string.
@@ -377,6 +380,15 @@ mod tests {
     fn foot_has_extended_keys() {
         let features = default_features("foot");
         for f in ["256", "RGB", "cstyle", "extkeys"] {
+            assert!(features.split(',').any(|x| x == f), "{f} not in {features}");
+        }
+    }
+
+    // A nested tmux asks the outer one for extended keys.
+    #[test]
+    fn tmux_has_extended_keys() {
+        let features = default_features("tmux");
+        for f in ["256", "RGB", "extkeys", "focus", "hyperlinks"] {
             assert!(features.split(',').any(|x| x == f), "{f} not in {features}");
         }
     }
