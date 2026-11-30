@@ -11,16 +11,17 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+use crate::options_::{options_set_number, options_set_string};
 use crate::*;
 
 const SPLIT_WINDOW_TEMPLATE: *const u8 = c!("#{session_name}:#{window_index}.#{pane_index}");
 
-pub static CMD_SPLIT_WINDOW_ENTRY: cmd_entry = cmd_entry {
-    name: "split-window",
-    alias: Some("splitw"),
+pub static CMD_NEW_PANE_ENTRY: cmd_entry = cmd_entry {
+    name: "new-pane",
+    alias: Some("newp"),
 
-    args: args_parse::new("bc:de:fF:hIl:p:Pt:vZ", 0, -1, None),
-    usage: "[-bdefhIPvZ] [-c start-directory] [-e environment] [-F format] [-l size] [-t target-pane] [shell-command [argument ...]]",
+    args: args_parse::new("bc:de:fF:hIkl:m:p:PR:s:S:t:vZ", 0, -1, None),
+    usage: "[-bdefhIklPvZ] [-c start-directory] [-e environment] [-F format] [-l size] [-m message] [-p percentage] [-s style] [-S active-border-style] [-R inactive-border-style] [-t target-pane] [shell-command [argument ...]]",
 
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
 
@@ -28,6 +29,122 @@ pub static CMD_SPLIT_WINDOW_ENTRY: cmd_entry = cmd_entry {
     exec: cmd_split_window_exec,
     source: cmd_entry_flag::zeroed(),
 };
+
+pub static CMD_SPLIT_WINDOW_ENTRY: cmd_entry = cmd_entry {
+    name: "split-window",
+    alias: Some("splitw"),
+
+    args: args_parse::new("bc:de:fF:hIkl:m:p:PR:s:S:t:vZ", 0, -1, None),
+    usage: "[-bdefhIklPvZ] [-c start-directory] [-e environment] [-F format] [-l size] [-m message] [-p percentage] [-s style] [-S active-border-style] [-R inactive-border-style] [-t target-pane] [shell-command [argument ...]]",
+
+    target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
+
+    flags: cmd_flag::empty(),
+    exec: cmd_split_window_exec,
+    source: cmd_entry_flag::zeroed(),
+};
+
+unsafe fn cmd_split_window_get_tiled_layout_cell(
+    item: *mut cmdq_item,
+    args: *mut args,
+    w: *mut window,
+    wp: *mut window_pane,
+    mut flags: spawn_flags,
+) -> *mut layout_cell {
+    unsafe {
+        let mut type_ = layout_type::LAYOUT_TOPBOTTOM;
+        let mut cause = null_mut();
+        let mut size = 0;
+
+        if window_pane_tile_geometry(
+            w,
+            wp,
+            &raw mut size,
+            &raw mut flags,
+            &raw mut type_,
+            item,
+            args,
+            &raw mut cause,
+        ) != 0
+        {
+            cmdq_error!(item, "invalid tiled geometry {}", _s(cause));
+            free_(cause);
+            return null_mut();
+        }
+
+        window_push_zoom((*wp).window, true, args_has(args, 'Z'));
+        let lc = layout_split_pane(wp, type_, size, flags);
+        if lc.is_null() {
+            cmdq_error!(item, "no space for new pane");
+        }
+        lc
+    }
+}
+
+/// Set the styles and what happens on exit for a new pane from -s, -S, -R, -k and -m. Return false
+/// (after an error) if a style is not valid.
+unsafe fn cmd_split_window_set_options(
+    item: *mut cmdq_item,
+    args: *mut args,
+    new_wp: *mut window_pane,
+) -> bool {
+    unsafe {
+        let style = args_get_(args, 's');
+        if !style.is_null() {
+            if options_set_string!((*new_wp).options, "window-style", false, "{}", _s(style))
+                .is_null()
+            {
+                cmdq_error!(item, "bad style: {}", _s(style));
+                return false;
+            }
+            options_set_string!(
+                (*new_wp).options,
+                "window-active-style",
+                false,
+                "{}",
+                _s(style)
+            );
+            (*new_wp).flags |= window_pane_flags::PANE_REDRAW
+                | window_pane_flags::PANE_STYLECHANGED
+                | window_pane_flags::PANE_THEMECHANGED;
+        }
+        let style = args_get_(args, 'S');
+        if !style.is_null()
+            && options_set_string!(
+                (*new_wp).options,
+                "pane-active-border-style",
+                false,
+                "{}",
+                _s(style)
+            )
+            .is_null()
+        {
+            cmdq_error!(item, "bad active border style: {}", _s(style));
+            return false;
+        }
+        let style = args_get_(args, 'R');
+        if !style.is_null()
+            && options_set_string!((*new_wp).options, "pane-border-style", false, "{}", _s(style))
+                .is_null()
+        {
+            cmdq_error!(item, "bad inactive border style: {}", _s(style));
+            return false;
+        }
+        if args_has(args, 'k') || args_has(args, 'm') {
+            options_set_number((*new_wp).options, "remain-on-exit", 3);
+            if args_has(args, 'm') {
+                options_set_string!(
+                    (*new_wp).options,
+                    "remain-on-exit-format",
+                    false,
+                    "{}",
+                    _s(args_get_(args, 'm'))
+                );
+            }
+        }
+    }
+    true
+}
 
 unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
     unsafe {
@@ -41,52 +158,7 @@ unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         let wp = (*target).wp;
         let mut cause = null_mut();
         let count = args_count(args);
-        let mut curval = 0;
 
-        let mut type_ = layout_type::LAYOUT_TOPBOTTOM;
-        if args_has(args, 'h') {
-            type_ = layout_type::LAYOUT_LEFTRIGHT;
-        }
-
-        // If the 'p' flag is dropped then this bit can be moved into 'l'.
-        if args_has(args, 'l') || args_has(args, 'p') {
-            if args_has(args, 'f') {
-                match type_ {
-                    layout_type::LAYOUT_TOPBOTTOM => curval = (*w).sy,
-                    _ => curval = (*w).sx,
-                }
-            } else {
-                match type_ {
-                    layout_type::LAYOUT_TOPBOTTOM => curval = (*wp).sy,
-                    _ => curval = (*wp).sx,
-                }
-            }
-        }
-
-        let mut size: i32 = -1;
-        if args_has(args, 'l') {
-            size = args_percentage_and_expand(
-                args,
-                b'l',
-                0,
-                i32::MAX as i64,
-                curval as _,
-                item,
-                &raw mut cause,
-            ) as _;
-        } else if args_has(args, 'p') {
-            size = args_strtonum_and_expand(args, b'p', 0, 100, item, &raw mut cause) as _;
-            if cause.is_null() {
-                size = curval as i32 * size / 100;
-            }
-        }
-        if !cause.is_null() {
-            cmdq_error!(item, "size {}", _s(cause));
-            free_(cause);
-            return cmd_retval::CMD_RETURN_ERROR;
-        }
-
-        window_push_zoom((*wp).window, true, args_has(args, 'Z'));
         let mut input = args_has(args, 'I') && count == 0;
 
         let mut flags = spawn_flags::empty();
@@ -100,9 +172,8 @@ unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
             flags |= SPAWN_EMPTY;
         }
 
-        let lc = layout_split_pane(wp, type_, size, flags);
+        let lc = cmd_split_window_get_tiled_layout_cell(item, args, w, wp, flags);
         if lc.is_null() {
-            cmdq_error!(item, "no space for new pane");
             return cmd_retval::CMD_RETURN_ERROR;
         }
 
@@ -138,6 +209,13 @@ unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         if new_wp.is_null() {
             cmdq_error!(item, "create pane failed: {}", _s(cause));
             free_(cause);
+            if !sc.argv.is_null() {
+                cmd_free_argv(sc.argc, sc.argv);
+            }
+            environ_free(sc.environ);
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+        if !cmd_split_window_set_options(item, args, new_wp) {
             if !sc.argv.is_null() {
                 cmd_free_argv(sc.argc, sc.argv);
             }

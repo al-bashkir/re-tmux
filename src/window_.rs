@@ -2208,3 +2208,70 @@ pub unsafe fn window_pane_border_status_get_range(
         style_ranges_get_range(srs, x.wrapping_sub((*wp).xoff as u32).wrapping_sub(2))
     }
 }
+
+/// Work out the size, spawn flags and type of the split for a new tiled pane from the arguments
+/// of new-pane and split-window. Return -1 with `cause` set if the size is not valid.
+pub unsafe fn window_pane_tile_geometry(
+    w: *mut window,
+    wp: *mut window_pane,
+    out_size: *mut i32,
+    out_flags: *mut spawn_flags,
+    out_type: *mut layout_type,
+    item: *mut cmdq_item,
+    args: *mut args,
+    cause: *mut *mut u8,
+) -> i32 {
+    unsafe {
+        let mut size: i32 = -1;
+        let mut flags = *out_flags;
+        let mut curval: u32 = 0;
+
+        let type_ = if args_has(args, 'h') {
+            layout_type::LAYOUT_LEFTRIGHT
+        } else {
+            layout_type::LAYOUT_TOPBOTTOM
+        };
+
+        if args_has(args, 'l') || args_has(args, 'p') {
+            curval = match (args_has(args, 'f'), type_) {
+                (true, layout_type::LAYOUT_TOPBOTTOM) => (*w).sy,
+                (true, _) => (*w).sx,
+                (false, layout_type::LAYOUT_TOPBOTTOM) => (*wp).sy,
+                (false, _) => (*wp).sx,
+            };
+        }
+
+        if args_has(args, 'l') {
+            size = args_percentage_and_expand(
+                args,
+                b'l',
+                0,
+                i32::MAX as i64,
+                curval as i64,
+                item,
+                cause,
+            ) as i32;
+        } else if args_has(args, 'p') {
+            size = args_strtonum_and_expand(args, b'p', 0, 100, item, cause) as i32;
+            // C 3.7 here tests the pointer `cause` instead of `*cause`, so it never scales.
+            if (*cause).is_null() {
+                size = (curval as i64 * size as i64 / 100) as i32;
+            }
+        }
+        if !(*cause).is_null() {
+            return -1;
+        }
+
+        if args_has(args, 'b') {
+            flags |= SPAWN_BEFORE;
+        }
+        if args_has(args, 'f') {
+            flags |= SPAWN_FULLSIZE;
+        }
+
+        *out_size = size;
+        *out_flags = flags;
+        *out_type = type_;
+        0
+    }
+}
