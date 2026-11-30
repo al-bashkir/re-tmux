@@ -1194,6 +1194,10 @@ unsafe fn screen_redraw_draw_pane_scrollbar(ctx: *mut screen_redraw_ctx, wp: *mu
         }
 
         screen_redraw_draw_scrollbar(ctx, wp, sb_pos, sb_x, sb_y, sb_h, slider_h, slider_y);
+
+        // Store current position and height of the slider.
+        (*wp).sb_slider_y = slider_y; // top of slider y pos in scrollbar
+        (*wp).sb_slider_h = slider_h; // height of slider
     }
 }
 
