@@ -3006,6 +3006,11 @@ pub unsafe fn window_copy_cmd_refresh_from_pane(
             ((*wme).swp != (*wme).wp) as i32,
         );
 
+        if (*data).oy > screen_hsize((*data).backing) {
+            (*data).cy = 0;
+            (*data).oy = screen_hsize((*data).backing);
+        }
+
         window_copy_size_changed(wme);
         window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
     }

@@ -419,14 +419,19 @@ unsafe fn grid_trim_history(gd: *mut grid, ny: c_uint) {
     }
 }
 
-/// Collect lines from the history if at the limit. Free the top (oldest) 10% and shift up.
-pub unsafe fn grid_collect_history(gd: *mut grid) {
+/// Collect lines from the history if at the limit. Free the top (oldest) 10% and shift up, or all
+/// the lines over the limit if `all`.
+pub unsafe fn grid_collect_history(gd: *mut grid, all: bool) {
     unsafe {
         if (*gd).hsize == 0 || (*gd).hsize < (*gd).hlimit {
             return;
         }
 
-        let mut ny = (*gd).hlimit / 10;
+        let mut ny = if all {
+            (*gd).hsize - (*gd).hlimit
+        } else {
+            (*gd).hlimit / 10
+        };
         if ny < 1 {
             ny = 1;
         }
