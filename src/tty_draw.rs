@@ -124,9 +124,9 @@ pub unsafe fn tty_draw_line_visible(
     palette: *const colour_palette,
 ) {
     unsafe {
-        let r = tty_check_overlay_range(tty, atx, aty, nx);
-        for i in 0..(*r).ranges.len() {
-            let rr = (&(*r).ranges)[i];
+        // Copy the ranges: drawing a line can ask the overlay again, which changes them.
+        let ranges = (*tty_check_overlay_range(tty, atx, aty, nx)).ranges.clone();
+        for rr in ranges {
             if rr.nx != 0 {
                 tty_draw_line(
                     tty,
