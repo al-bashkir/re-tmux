@@ -1444,6 +1444,11 @@ pub unsafe fn mode_tree_key(
         let mut x: u32 = 0;
         let mut y: u32 = 0;
 
+        if (*mtd).line_list.is_empty() {
+            *key = KEYC_NONE;
+            return 1;
+        }
+
         if KEYC_IS_MOUSE(*key) && !m.is_null() {
             if cmd_mouse_at((*mtd).wp, m, &raw mut x, &raw mut y, 0) != 0 {
                 *key = KEYC_NONE;
