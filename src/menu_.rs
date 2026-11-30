@@ -688,6 +688,39 @@ pub unsafe fn menu_prepare(
     }
 }
 
+unsafe fn menu_resize_cb(c: *mut client, data: *mut c_void) {
+    unsafe {
+        let md: *mut menu_data = data.cast();
+        if md.is_null() {
+            return;
+        }
+
+        let mut nx = (*md).px;
+        let mut ny = (*md).py;
+
+        let w = (*(*md).menu).width + 4;
+        let h = (*(*md).menu).items.len() as u32 + 2;
+
+        if nx + w > (*c).tty.sx {
+            nx = if (*c).tty.sx <= w {
+                0
+            } else {
+                (*c).tty.sx - w
+            };
+        }
+
+        if ny + h > (*c).tty.sy {
+            ny = if (*c).tty.sy <= h {
+                0
+            } else {
+                (*c).tty.sy - h
+            };
+        }
+        (*md).px = nx;
+        (*md).py = ny;
+    }
+}
+
 pub unsafe fn menu_display(
     menu: *mut menu,
     flags: menu_flags,
@@ -732,7 +765,7 @@ pub unsafe fn menu_display(
             Some(menu_draw_cb),
             Some(menu_key_cb),
             Some(menu_free_cb),
-            None,
+            Some(menu_resize_cb),
             md.cast(),
         );
     }
