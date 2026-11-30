@@ -419,6 +419,7 @@ unsafe fn cmd_display_menu_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
                 Ok(ok) => lines = box_lines::try_from(ok).unwrap(),
                 Err(cause) => {
                     cmdq_error!(item, "menu-border-lines {}", cause.to_str().unwrap());
+                    menu_free(menu);
                     return cmd_retval::CMD_RETURN_ERROR;
                 }
             }
@@ -572,6 +573,11 @@ unsafe fn cmd_display_popup_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
                 Ok(ok) => ok,
                 Err(cause) => {
                     cmdq_error!(item, "popup-border-lines {}", cause.to_str().unwrap());
+                    cmd_free_argv(argc, argv);
+                    if !env.is_null() {
+                        environ_free(env);
+                    }
+                    free_(cwd);
                     return cmd_retval::CMD_RETURN_ERROR;
                 }
             };

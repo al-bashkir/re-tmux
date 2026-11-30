@@ -123,6 +123,7 @@ unsafe fn cmd_display_message_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd
 
         if args_has(args, 'a') {
             format_each(ft, cmd_display_message_each, item);
+            format_free(ft);
             return cmd_retval::CMD_RETURN_NORMAL;
         }
 
