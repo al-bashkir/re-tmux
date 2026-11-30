@@ -38,6 +38,9 @@ $TMUX select-layout "$(layout '80x24,0,0,0<20x10,5,3,1>')" || fail "floating lay
 got=$($TMUX list-panes -F '#{pane_width}x#{pane_height} #{pane_left},#{pane_top}' | tail -1)
 [ "$got" = "20x10 5,3" ] || fail "the floating pane is $got"
 
+got=$($TMUX list-panes -F '#{pane_floating_flag}' | tr '\n' ' ')
+[ "$got" = "0 1 " ] || fail "floating flags are $got"
+
 # One cell too few for the panes.
 $TMUX select-layout "$(layout '80x24,0,0,0')" 2>/dev/null && fail "one cell for two panes"
 

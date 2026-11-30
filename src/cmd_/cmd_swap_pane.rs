@@ -51,6 +51,7 @@ unsafe fn cmd_swap_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
             server_redraw_window(dst_w);
         }
 
+        let mut retval = cmd_retval::CMD_RETURN_NORMAL;
         'out: {
             if args_has(args, 'D') {
                 src_w = dst_w;
@@ -71,6 +72,15 @@ unsafe fn cmd_swap_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
             }
 
             if src_wp == dst_wp {
+                break 'out;
+            }
+
+            if (*src_wp).flags.intersects(window_pane_flags::PANE_FLOATING)
+                && (*dst_wp).flags.intersects(window_pane_flags::PANE_FLOATING)
+            {
+                // C returns here and leaves the zoom state pushed; go through the pop below.
+                cmdq_error!(item, "cannot swap floating panes");
+                retval = cmd_retval::CMD_RETURN_ERROR;
                 break 'out;
             }
 
@@ -109,6 +119,12 @@ unsafe fn cmd_swap_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
             (*dst_wp).layout_cell = src_lc;
             (*dst_lc).wp = src_wp;
             (*src_wp).layout_cell = dst_lc;
+            if (*src_wp).flags.intersects(window_pane_flags::PANE_FLOATING)
+                != (*dst_wp).flags.intersects(window_pane_flags::PANE_FLOATING)
+            {
+                (*src_wp).flags ^= window_pane_flags::PANE_FLOATING;
+                (*dst_wp).flags ^= window_pane_flags::PANE_FLOATING;
+            }
 
             (*src_wp).window = dst_w;
             options_set_parent(&mut *(*src_wp).options, (*dst_w).options);
@@ -169,6 +185,6 @@ unsafe fn cmd_swap_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
             server_redraw_window(dst_w);
         }
 
-        cmd_retval::CMD_RETURN_NORMAL
+        retval
     }
 }
