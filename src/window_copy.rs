@@ -3065,6 +3065,54 @@ struct window_copy_cmd_table_entry {
     f: unsafe fn(*mut window_copy_cmd_state) -> window_copy_cmd_action,
 }
 
+/// The commands a read-only client may not use (C 3.8 has a flag for the others in its table):
+/// copying, pipes, selections, jumps and searches.
+const WINDOW_COPY_CMD_NOT_READONLY: [&str; 43] = [
+    "append-selection",
+    "append-selection-and-cancel",
+    "begin-selection",
+    "clear-selection",
+    "copy-end-of-line",
+    "copy-end-of-line-and-cancel",
+    "copy-pipe-end-of-line",
+    "copy-pipe-end-of-line-and-cancel",
+    "copy-line",
+    "copy-line-and-cancel",
+    "copy-pipe-line",
+    "copy-pipe-line-and-cancel",
+    "copy-pipe-no-clear",
+    "copy-pipe",
+    "copy-pipe-and-cancel",
+    "copy-selection-no-clear",
+    "copy-selection",
+    "copy-selection-and-cancel",
+    "jump-again",
+    "jump-backward",
+    "jump-forward",
+    "jump-reverse",
+    "jump-to-backward",
+    "jump-to-forward",
+    "other-end",
+    "pipe-no-clear",
+    "pipe",
+    "pipe-and-cancel",
+    "rectangle-on",
+    "rectangle-off",
+    "rectangle-toggle",
+    "search-again",
+    "search-backward",
+    "search-backward-text",
+    "search-backward-incremental",
+    "search-forward",
+    "search-forward-text",
+    "search-forward-incremental",
+    "search-reverse",
+    "select-line",
+    "select-word",
+    "selection-mode",
+    "stop-selection",
+];
+
 static WINDOW_COPY_CMD_TABLE: [window_copy_cmd_table_entry; 92] = [
     window_copy_cmd_table_entry {
         command: "append-selection",
@@ -3658,6 +3706,14 @@ pub unsafe fn window_copy_command(
         let mut action = window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING;
         for window_copy_cmd_table_i in &WINDOW_COPY_CMD_TABLE {
             if libc::streq_(command, window_copy_cmd_table_i.command) {
+                if !c.is_null()
+                    && (*c).flags.intersects(client_flag::READONLY)
+                    && WINDOW_COPY_CMD_NOT_READONLY.contains(&window_copy_cmd_table_i.command)
+                {
+                    status_message_set!(c, -1, 1, false, false, "client is read-only");
+                    return;
+                }
+
                 cs.wargs = args_parse(
                     &raw const window_copy_cmd_table_i.args,
                     args_values(args),
@@ -6957,6 +7013,18 @@ unsafe fn window_copy_acquire_cursor_down(
         }
         if window_copy_update_selection(wme, 1, no_reset) != 0 {
             window_copy_redraw_lines(wme, oldy, nd);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn not_readonly_commands_are_in_the_table() {
+        for name in WINDOW_COPY_CMD_NOT_READONLY {
+            assert!(WINDOW_COPY_CMD_TABLE.iter().any(|e| e.command == name), "{name}");
         }
     }
 }

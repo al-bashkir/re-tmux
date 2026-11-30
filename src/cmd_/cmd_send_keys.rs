@@ -27,7 +27,8 @@ pub static CMD_SEND_KEYS_ENTRY: cmd_entry = cmd_entry {
 
     flags: cmd_flag::CMD_AFTERHOOK
         .union(cmd_flag::CMD_CLIENT_CFLAG)
-        .union(cmd_flag::CMD_CLIENT_CANFAIL),
+        .union(cmd_flag::CMD_CLIENT_CANFAIL)
+        .union(cmd_flag::CMD_READONLY),
     exec: cmd_send_keys_exec,
 
     source: cmd_entry_flag::zeroed(),
@@ -166,6 +167,11 @@ pub unsafe fn cmd_send_keys_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
         let mut np: u32 = 1;
         let count = args_count(args);
         let mut cause: *mut u8 = null_mut();
+
+        if !tc.is_null() && (*tc).flags.intersects(client_flag::READONLY) && !args_has(args, 'X') {
+            cmdq_error!(item, "client is read-only");
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
 
         if args_has(args, 'N') {
             np = args_strtonum_and_expand(args, b'N', 1, u32::MAX as i64, item, &raw mut cause)
