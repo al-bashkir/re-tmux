@@ -2020,13 +2020,13 @@ where_::Border => keyc::KEYC_TRIPLECLICK11_BORDER as u64,
 /// Is this a bracket paste key?
 pub unsafe fn server_client_is_bracket_paste(c: *mut client, key: key_code) -> bool {
     unsafe {
-        if key == keyc::KEYC_PASTE_START as u64 {
+        if (key & KEYC_MASK_KEY) == keyc::KEYC_PASTE_START as u64 {
             (*c).flags |= client_flag::BRACKETPASTING;
             log_debug!("{}: bracket paste on", _s((*c).name));
             return false;
         }
 
-        if key == keyc::KEYC_PASTE_END as u64 {
+        if (key & KEYC_MASK_KEY) == keyc::KEYC_PASTE_END as u64 {
             (*c).flags &= !client_flag::BRACKETPASTING;
             log_debug!("{}: bracket paste off", _s((*c).name));
             return false;

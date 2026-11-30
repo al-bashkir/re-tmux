@@ -350,7 +350,8 @@ fn KEYC_IS_MOUSE(key: key_code) -> bool {
 #[expect(non_snake_case)]
 #[inline]
 fn KEYC_IS_PASTE(key: key_code) -> bool {
-    key == keyc::KEYC_PASTE_START as key_code || key == keyc::KEYC_PASTE_END as key_code
+    (key & KEYC_MASK_KEY) == keyc::KEYC_PASTE_START as key_code
+        || (key & KEYC_MASK_KEY) == keyc::KEYC_PASTE_END as key_code
 }
 
 #[expect(non_snake_case)]
