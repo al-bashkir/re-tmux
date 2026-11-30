@@ -212,10 +212,13 @@ pub unsafe fn screen_redraw_pane_border(
             if ((*wp).xoff == 0 || px >= (*wp).xoff)
                 && (px <= ex || (sb_w != 0 && px < ex + sb_w))
             {
-                if (*wp).yoff != 0 && py == (*wp).yoff - 1 {
+                if pane_status != pane_status::PANE_STATUS_BOTTOM
+                    && (*wp).yoff != 0
+                    && py == (*wp).yoff - 1
+                {
                     return screen_redraw_border_type::SCREEN_REDRAW_BORDER_TOP;
                 }
-                if py == ey {
+                if pane_status != pane_status::PANE_STATUS_TOP && py == ey {
                     return screen_redraw_border_type::SCREEN_REDRAW_BORDER_BOTTOM;
                 }
             }
