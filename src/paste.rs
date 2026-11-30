@@ -237,7 +237,11 @@ pub unsafe fn paste_rename(
             return -1;
         }
 
-        if let Some(pb_new) = NonNull::new(paste_get_name(newname)) {
+        let pb_new = paste_get_name(newname);
+        if pb_new == pb {
+            return 0;
+        }
+        if let Some(pb_new) = NonNull::new(pb_new) {
             paste_free(pb_new);
         }
 
