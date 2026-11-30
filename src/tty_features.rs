@@ -62,7 +62,7 @@ static TTY_FEATURE_CLIPBOARD: tty_feature = tty_feature::new(
 /// Terminal supports OSC 8 hyperlinks.
 // tmux gates this on ncurses > 5.8 for the %l operator; terminfo-lean has it.
 static TTY_FEATURE_HYPERLINKS_CAPABILITIES: &[&str] =
-    &["*:Hls=\\E]8;%?%p1%l%tid=%p1%s%;;%p2%s\\E\\\\"];
+    &["Hls=\\E]8;%?%p1%l%tid=%p1%s%;;%p2%s\\E\\\\"];
 static TTY_FEATURE_HYPERLINKS: tty_feature = tty_feature::new(
     "hyperlinks",
     TTY_FEATURE_HYPERLINKS_CAPABILITIES,
@@ -348,7 +348,7 @@ pub unsafe fn tty_default_features(feat: *mut i32, name: *const u8, version: u32
         entry { name: c"tmux", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,focus,overline,usstyle,hyperlinks,progressbar"), version: 0, },
         entry { name: c"rxvt-unicode", features: "256,bpaste,ccolour,cstyle,mouse,title,ignorefkeys", version: 0, },
         entry { name: c"iTerm2", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",cstyle,extkeys,margins,usstyle,sync,osc7,hyperlinks,progressbar"), version: 0, },
-        entry { name: c"foot", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",cstyle,extkeys"), version: 0, },
+        entry { name: c"foot", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,usstyle,sync,osc7,hyperlinks"), version: 0, },
         entry { name: c"WezTerm", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,focus,usstyle"), version: 0, },
         // xterm also supports DECSLRM and DECFRA, but they can be
         // disabled so not set it here - they will be added if
@@ -389,7 +389,7 @@ mod tests {
     #[test]
     fn foot_has_extended_keys() {
         let features = default_features("foot");
-        for f in ["256", "RGB", "cstyle", "extkeys"] {
+        for f in ["256", "RGB", "ccolour", "cstyle", "extkeys", "usstyle", "sync", "osc7", "hyperlinks"] {
             assert!(features.split(',').any(|x| x == f), "{f} not in {features}");
         }
     }
