@@ -150,7 +150,7 @@ unsafe fn cmd_if_shell_callback(job: *mut job) {
             if cmdlist.is_null() {
                 if (*cdata).item.is_null() {
                     *error = (*error).to_ascii_uppercase();
-                    status_message_set!(c, -1, 1, false, "{}", _s(error));
+                    status_message_set!(c, -1, 1, false, false, "{}", _s(error));
                 } else {
                     cmdq_error!((*cdata).item, "{}", _s(error));
                 }
