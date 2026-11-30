@@ -30,7 +30,14 @@ pub struct sixel_image {
     xpixel: u32,
     ypixel: u32,
 
+    /// Raster attributes from the image (they may be smaller than the data).
+    set_ra: bool,
+    ra_x: u32,
+    ra_y: u32,
+
     colours: Vec<u32>,
+    /// The P2 parameter of the DCS, passed on when the image is printed.
+    p2: u32,
     dx: u32,
     dy: u32,
     dc: u32,
@@ -163,6 +170,10 @@ unsafe fn sixel_parse_attributes(si: *mut sixel_image, cp: *const u8, end: *cons
         (*si).x = x;
         sixel_parse_expand_lines(si, y);
 
+        (*si).set_ra = true;
+        (*si).ra_x = x;
+        (*si).ra_y = y;
+
         last
     }
 }
@@ -271,6 +282,7 @@ unsafe fn sixel_parse_repeat(si: *mut sixel_image, cp: *const u8, end: *const u8
 pub unsafe fn sixel_parse(
     buf: *const u8,
     len: usize,
+    p2: u32,
     xpixel: u32,
     ypixel: u32,
 ) -> *mut sixel_image {
@@ -290,6 +302,7 @@ pub unsafe fn sixel_parse(
             std::ptr::write(&raw mut (*si).colours, Vec::new()); // xcalloc leaves a null Vec
             (*si).xpixel = xpixel;
             (*si).ypixel = ypixel;
+            (*si).p2 = p2;
 
             while cp != end {
                 let ch = *cp;
@@ -439,6 +452,14 @@ pub unsafe fn sixel_scale(
         std::ptr::write(&raw mut (*new).colours, Vec::new()); // xcalloc leaves a null Vec
         (*new).xpixel = xpixel;
         (*new).ypixel = ypixel;
+        (*new).p2 = (*si).p2;
+
+        (*new).set_ra = (*si).set_ra;
+        // Clamp to the slice end, subtract the slice origin and resize.
+        let ra_x = (*si).ra_x.min(psx).saturating_sub(pox);
+        let ra_y = (*si).ra_y.min(psy).saturating_sub(poy);
+        (*new).ra_x = (ra_x as u64 * xpixel as u64 / (*si).xpixel as u64) as u32;
+        (*new).ra_y = (ra_y as u64 * ypixel as u64 / (*si).ypixel as u64) as u32;
 
         for y in 0..tsy {
             let py: u32 = poy + ((y as f64) * psy as f64 / tsy as f64) as u32;
@@ -529,18 +550,23 @@ fn sixel_print_compress_colors(
     }
 }
 
-/// Encode a `width` x `height` image as a sixel DCS string. `pixel` gives the
-/// colour register plus one at each position (0 for no colour) and `colours`
-/// the register definitions.
+/// Encode a `width` x `height` image as a sixel DCS string with P2 `p2`, and
+/// the raster attributes `ra` if there are any. `pixel` gives the colour
+/// register plus one at each position (0 for no colour) and `colours` the
+/// register definitions.
 fn sixel_print_data(
     width: u32,
     height: u32,
+    p2: u32,
+    ra: Option<(u32, u32)>,
     colours: &[u32],
     pixel: impl Fn(u32, u32) -> u32,
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(8192);
-    out.extend_from_slice(b"\x1bPq");
-    out.extend_from_slice(format!("\"1;1;{width};{height}").as_bytes());
+    out.extend_from_slice(format!("\x1bP0;{p2}q").as_bytes());
+    if let Some((ra_x, ra_y)) = ra {
+        out.extend_from_slice(format!("\"1;1;{ra_x};{ra_y}").as_bytes());
+    }
 
     for (i, c) in colours.iter().enumerate() {
         out.extend_from_slice(
@@ -604,7 +630,10 @@ pub(crate) unsafe fn sixel_print(
         }
 
         // SAFETY: pixel only reads inside the image, sixel_get_pixel checks the bounds.
-        let out = sixel_print_data((*si).x, (*si).y, colours, |x, y| sixel_get_pixel(si, x, y));
+        let ra = (*si).set_ra.then_some(((*si).ra_x, (*si).ra_y));
+        let out = sixel_print_data((*si).x, (*si).y, (*si).p2, ra, colours, |x, y| {
+            sixel_get_pixel(si, x, y)
+        });
 
         let buf: *mut u8 = xmalloc(out.len() + 1).as_ptr().cast();
         std::ptr::copy_nonoverlapping(out.as_ptr(), buf, out.len());
@@ -666,7 +695,7 @@ mod tests {
     fn print_grid(grid: &[&[u32]], n: usize, height: u32) -> Vec<u8> {
         let width = grid.first().map_or(0, |row| row.len()) as u32;
         let colours = vec![0x0100_0000; n];
-        sixel_print_data(width, height, &colours, |x, y| {
+        sixel_print_data(width, height, 0, Some((width, height)), &colours, |x, y| {
             grid.get(y as usize)
                 .and_then(|row| row.get(x as usize))
                 .copied()
@@ -691,7 +720,7 @@ mod tests {
     #[test]
     fn one_colour_row() {
         let out = print_grid(&[&[1, 1, 1], &[1, 1, 1], &[1, 1, 1]], 1, 3);
-        assert!(out.starts_with(b"\x1bPq\"1;1;3;3#0;1;0;0;0"));
+        assert!(out.starts_with(b"\x1bP0;0q\"1;1;3;3#0;1;0;0;0"));
         // Three rows set bits 0-2, so each column is 7 + 0x3f = 'F'.
         assert!(
             out.ends_with(b"#0FFF\x1b\\"),
@@ -725,6 +754,38 @@ mod tests {
     }
 
     #[test]
+    fn empty_band_keeps_its_line_break() {
+        // The middle band has no pixels but is not collapsed into one "-".
+        let row: &[u32] = &[1, 1, 1];
+        let empty: &[u32] = &[0, 0, 0];
+        let mut grid = vec![row; 6];
+        grid.extend(vec![empty; 6]);
+        grid.extend(vec![row; 6]);
+        let out = print_grid(&grid, 1, 18);
+        assert!(
+            out.ends_with(b"#0~~~--#0~~~\x1b\\"),
+            "{:?}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+
+    #[test]
+    fn p2_and_raster_attributes_are_optional() {
+        let out = sixel_print_data(2, 6, 1, None, &[0x0100_0000], |_, _| 1);
+        assert!(
+            out.starts_with(b"\x1bP0;1q#0;1;0;0;0"),
+            "{:?}",
+            String::from_utf8_lossy(&out)
+        );
+        let out = sixel_print_data(2, 6, 0, Some((2, 3)), &[0x0100_0000], |_, _| 1);
+        assert!(
+            out.starts_with(b"\x1bP0;0q\"1;1;2;3#0"),
+            "{:?}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+
+    #[test]
     fn colour_without_register_is_ignored() {
         let out = print_grid(&[&[5, 5], &[0, 1]], 1, 6);
         assert!(
@@ -740,16 +801,19 @@ mod tests {
         // SAFETY: src and the printed buffer are valid for the lengths passed, and
         // each image and buffer is freed once.
         unsafe {
-            let si = sixel_parse(src.as_ptr(), src.len(), 1, 1);
+            let si = sixel_parse(src.as_ptr(), src.len(), 1, 1, 1);
             assert!(!si.is_null());
             let mut size = 0;
             let buf = sixel_print(si, null_mut(), &raw mut size);
             let printed = std::slice::from_raw_parts(buf, size);
-            assert!(printed.starts_with(b"\x1bP") && printed.ends_with(b"\x1b\\"));
-            let body = &printed[2..printed.len() - 2];
-            let si2 = sixel_parse(body.as_ptr(), body.len(), 1, 1);
+            assert!(printed.starts_with(b"\x1bP0;1q\"1;1;5;12") && printed.ends_with(b"\x1b\\"));
+            // The parser takes the data after the DCS parameters, from the q.
+            let body =
+                &printed[printed.iter().position(|&b| b == b'q').unwrap()..printed.len() - 2];
+            let si2 = sixel_parse(body.as_ptr(), body.len(), 1, 1, 1);
             assert!(!si2.is_null());
             assert_eq!(((*si).x, (*si).y), ((*si2).x, (*si2).y));
+            assert_eq!(((*si2).set_ra, (*si2).ra_x, (*si2).ra_y), (true, 5, 12));
             for y in 0..(*si).y {
                 for x in 0..(*si).x {
                     assert_eq!(sixel_get_pixel(si, x, y), sixel_get_pixel(si2, x, y));
