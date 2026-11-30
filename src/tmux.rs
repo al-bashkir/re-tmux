@@ -358,10 +358,12 @@ pub fn getversion() -> &'static str {
 /// This code is work in progress. There is no guarantee that the code is safe.
 /// This function should only be called by the tmux binary crate to start tmux.
 pub unsafe fn tmux_main(mut argc: i32, mut argv: *mut *mut u8, _env: *mut *mut u8) {
-    std::panic::set_hook(Box::new(|_panic_info| {
-        let backtrace = std::backtrace::Backtrace::capture();
-        let err_str = format!("{backtrace:#?}");
-        _ = std::fs::write("client-panic.txt", err_str);
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic_info| {
+        // Keep the "panicked at" message on stderr, or client panics are silent.
+        default_hook(panic_info);
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        _ = std::fs::write("client-panic.txt", format!("{panic_info}\n{backtrace:#?}"));
     }));
 
     unsafe {
