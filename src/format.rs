@@ -5307,7 +5307,9 @@ pub unsafe fn format_replace(
                 new = format_trim_left(value, limit as u32);
                 value = if !marker.is_null() && strcmp(new, value) != 0 {
                     free_(value);
-                    format_nul!("{}{}", _s(new), _s(marker))
+                    let marked = format_nul!("{}{}", _s(new), _s(marker));
+                    free_(new);
+                    marked
                 } else {
                     free_(value);
                     new
@@ -5323,7 +5325,9 @@ pub unsafe fn format_replace(
                 new = format_trim_right(value, (-limit) as u32);
                 value = if !marker.is_null() && strcmp(new, value) != 0 {
                     free_(value);
-                    format_nul!("{}{}", _s(marker), _s(new))
+                    let marked = format_nul!("{}{}", _s(marker), _s(new));
+                    free_(new);
+                    marked
                 } else {
                     free_(value);
                     new
