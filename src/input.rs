@@ -872,6 +872,21 @@ unsafe fn input_table_compare(
     }
 }
 
+/// Stop UTF-8 and enter an invalid character.
+unsafe fn input_stop_utf8(ictx: *mut input_ctx) {
+    static REPLACEMENT_CHARACTER: utf8_data = utf8_data::new(*b"\xef\xbf\xbd", 3, 3, 1);
+
+    unsafe {
+        let sctx = &raw mut (*ictx).ctx;
+
+        if (*ictx).utf8started != 0 {
+            utf8_copy(&raw mut (*ictx).cell.cell.data, &REPLACEMENT_CHARACTER);
+            screen_write_collect_add(sctx, &raw mut (*ictx).cell.cell);
+        }
+        (*ictx).utf8started = 0;
+    }
+}
+
 /// Timer
 ///
 /// if this expires then have been waiting for a terminator for too long, so reset to ground.
@@ -1301,7 +1316,7 @@ unsafe fn input_print(ictx: *mut input_ctx) -> i32 {
     unsafe {
         let sctx = &raw mut (*ictx).ctx;
 
-        (*ictx).utf8started = 0; /* can't be valid UTF-8 */
+        input_stop_utf8(ictx); /* can't be valid UTF-8 */
 
         let set = if (*ictx).cell.set == 0 {
             (*ictx).cell.g0set
@@ -1386,7 +1401,7 @@ unsafe fn input_c0_dispatch(ictx: *mut input_ctx) -> i32 {
         let wp = (*ictx).wp;
         let s = (*sctx).s;
 
-        (*ictx).utf8started = 0; /* can't be valid UTF-8 */
+        input_stop_utf8(ictx); /* can't be valid UTF-8 */
 
         log_debug!("{}: '{}'", "input_c0_dispatch", (*ictx).ch as u8 as char);
 
@@ -2619,17 +2634,17 @@ unsafe fn input_top_bit_set(ictx: *mut input_ctx) -> i32 {
         (*ictx).flags &= !input_flags::INPUT_LAST;
 
         if (*ictx).utf8started == 0 {
-            if utf8_open(ud, (*ictx).ch as u8) != utf8_state::UTF8_MORE {
-                return 0;
-            }
             (*ictx).utf8started = 1;
+            if utf8_open(ud, (*ictx).ch as u8) != utf8_state::UTF8_MORE {
+                input_stop_utf8(ictx);
+            }
             return 0;
         }
 
         match utf8_append(ud, (*ictx).ch as u8) {
             utf8_state::UTF8_MORE => return 0,
             utf8_state::UTF8_ERROR => {
-                (*ictx).utf8started = 0;
+                input_stop_utf8(ictx);
                 return 0;
             }
             utf8_state::UTF8_DONE => (),
