@@ -2121,12 +2121,16 @@ pub unsafe fn window_pane_send_theme_update(wp: *mut window_pane) {
 
         match window_pane_get_theme(wp) {
             client_theme::THEME_LIGHT => {
+                log_debug!("window_pane_send_theme_update: %{} light theme", (*wp).id);
                 input_key_pane(wp, keyc::KEYC_REPORT_LIGHT_THEME as key_code, null_mut());
             }
             client_theme::THEME_DARK => {
+                log_debug!("window_pane_send_theme_update: %{} dark theme", (*wp).id);
                 input_key_pane(wp, keyc::KEYC_REPORT_DARK_THEME as key_code, null_mut());
             }
-            client_theme::THEME_UNKNOWN => (),
+            client_theme::THEME_UNKNOWN => {
+                log_debug!("window_pane_send_theme_update: %{} unknown theme", (*wp).id);
+            }
         }
 
         (*wp).flags &= !window_pane_flags::PANE_THEMECHANGED;

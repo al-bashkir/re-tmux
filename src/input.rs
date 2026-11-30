@@ -3586,10 +3586,20 @@ pub unsafe fn input_cancel_requests(c: *mut client) {
 /// Reply to CSI ? 996 n with the current theme of the pane, if there is one.
 unsafe fn input_report_current_theme(ictx: *mut input_ctx) {
     unsafe {
-        match window_pane_get_theme((*ictx).wp) {
-            client_theme::THEME_DARK => input_reply_(ictx, false, format_args!("\x1b[?997;1n")),
-            client_theme::THEME_LIGHT => input_reply_(ictx, false, format_args!("\x1b[?997;2n")),
-            client_theme::THEME_UNKNOWN => (),
+        let wp = (*ictx).wp;
+
+        match window_pane_get_theme(wp) {
+            client_theme::THEME_DARK => {
+                log_debug!("input_report_current_theme: %{} dark theme", (*wp).id);
+                input_reply_(ictx, false, format_args!("\x1b[?997;1n"))
+            }
+            client_theme::THEME_LIGHT => {
+                log_debug!("input_report_current_theme: %{} light theme", (*wp).id);
+                input_reply_(ictx, false, format_args!("\x1b[?997;2n"))
+            }
+            client_theme::THEME_UNKNOWN => {
+                log_debug!("input_report_current_theme: %{} unknown theme", (*wp).id);
+            }
         }
     }
 }

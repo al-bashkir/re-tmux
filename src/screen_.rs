@@ -883,6 +883,9 @@ pub unsafe fn screen_mode_to_string(mode: mode_flag) -> *const u8 {
         if mode.intersects(mode_flag::MODE_KEYS_EXTENDED_2) {
             strlcat(addr_of_mut!(TMP).cast(), c!("KEYS_EXTENDED_2,"), TMP_LEN);
         }
+        if mode.intersects(mode_flag::MODE_THEME_UPDATES) {
+            strlcat(addr_of_mut!(TMP).cast(), c!("THEME_UPDATES,"), TMP_LEN);
+        }
 
         let len = strlen(addr_of!(TMP).cast());
         if len > 0 {
