@@ -1002,6 +1002,24 @@ enum screen_cursor_style {
     SCREEN_CURSOR_BAR,
 }
 
+/// Progress bar, OSC 9;4.
+#[repr(i32)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum progress_bar_state {
+    PROGRESS_BAR_HIDDEN = 0,
+    PROGRESS_BAR_NORMAL = 1,
+    PROGRESS_BAR_ERROR = 2,
+    PROGRESS_BAR_INDETERMINATE = 3,
+    PROGRESS_BAR_PAUSED = 4,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct progress_bar {
+    state: progress_bar_state,
+    progress: i32,
+}
+
 /// Virtual screen.
 #[repr(C)]
 #[derive(Clone)]
@@ -1051,6 +1069,7 @@ struct screen {
     write_list: *mut screen_write_cline,
 
     hyperlinks: *mut hyperlinks,
+    progress_bar: progress_bar,
 }
 
 const SCREEN_WRITE_SYNC: i32 = 0x1;

@@ -2791,6 +2791,7 @@ unsafe fn input_exit_osc(ictx: *mut input_ctx) {
                 }
             }
             8 => input_osc_8(ictx, p.cast()),
+            9 => input_osc_9(ictx, p.cast()),
             10 => input_osc_10(ictx, p.cast()),
             11 => input_osc_11(ictx, p.cast()),
             12 => input_osc_12(ictx, p.cast()),
@@ -3100,6 +3101,61 @@ unsafe fn input_osc_8(ictx: *mut input_ctx, p: *const u8) {
     }
 }
 
+/// Set the progress bar of the screen and redraw the borders and the status line.
+unsafe fn input_set_progress_bar(ictx: *mut input_ctx, state: progress_bar_state, p: i32) {
+    unsafe {
+        screen_set_progress_bar((*ictx).ctx.s, state, p);
+        if !(*ictx).wp.is_null() {
+            server_redraw_window_borders((*(*ictx).wp).window);
+            server_status_window((*(*ictx).wp).window);
+        }
+    }
+}
+
+/// Parse the argument of OSC 9 as a progress bar: `4;state[;progress]`. The state is 0 to 4 and
+/// the progress 0 to 100 (-1 if it is not there). None if it is not a progress bar or is bad.
+fn input_osc_9_parse(p: &[u8]) -> Option<(progress_bar_state, i32)> {
+    let rest = p.strip_prefix(b"4")?;
+    if rest.is_empty() || rest == b";" {
+        return None;
+    }
+    let (&digit, rest) = rest.strip_prefix(b";")?.split_first()?;
+    let state = match digit {
+        b'0' => progress_bar_state::PROGRESS_BAR_HIDDEN,
+        b'1' => progress_bar_state::PROGRESS_BAR_NORMAL,
+        b'2' => progress_bar_state::PROGRESS_BAR_ERROR,
+        b'3' => progress_bar_state::PROGRESS_BAR_INDETERMINATE,
+        b'4' => progress_bar_state::PROGRESS_BAR_PAUSED,
+        _ => return None,
+    };
+    if rest.is_empty() || rest == b";" {
+        return Some((state, -1));
+    }
+
+    let digits = rest.strip_prefix(b";")?;
+    let mut progress: i32 = 0;
+    for &d in digits {
+        if !d.is_ascii_digit() || progress > 100 {
+            return None;
+        }
+        progress = progress * 10 + i32::from(d - b'0');
+    }
+    if progress > 100 {
+        return None;
+    }
+    Some((state, progress))
+}
+
+/// Handle the OSC 9;4 sequence for progress bars.
+unsafe fn input_osc_9(ictx: *mut input_ctx, p: *const u8) {
+    // SAFETY: p is a NUL terminated string in the input buffer.
+    let arg = unsafe { std::slice::from_raw_parts(p, strlen(p)) };
+    match input_osc_9_parse(arg) {
+        Some((state, progress)) => unsafe { input_set_progress_bar(ictx, state, progress) },
+        None => log_debug!("bad OSC 9;4 {}", String::from_utf8_lossy(arg)),
+    }
+}
+
 /// Handle the OSC 10 sequence for setting and querying foreground colour.
 unsafe fn input_osc_10(ictx: *mut input_ctx, p: *const u8) {
     unsafe {
@@ -3342,7 +3398,7 @@ unsafe fn input_osc_52_parse(
             return None;
         }
 
-        let len: usize = (strlen(end) / 4) * 3;
+        let len: usize = strlen(end).div_ceil(4) * 3;
         if len == 0 {
             return None;
         }
@@ -3732,6 +3788,49 @@ unsafe fn input_report_current_theme(ictx: *mut input_ctx) {
             client_theme::THEME_UNKNOWN => {
                 log_debug!("input_report_current_theme: %{} unknown theme", (*wp).id);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use progress_bar_state::*;
+
+    #[test]
+    fn osc_9_4_good() {
+        assert_eq!(input_osc_9_parse(b"4;1;50"), Some((PROGRESS_BAR_NORMAL, 50)));
+        assert_eq!(input_osc_9_parse(b"4;0;0"), Some((PROGRESS_BAR_HIDDEN, 0)));
+        assert_eq!(input_osc_9_parse(b"4;2;100"), Some((PROGRESS_BAR_ERROR, 100)));
+        assert_eq!(input_osc_9_parse(b"4;3;007"), Some((PROGRESS_BAR_INDETERMINATE, 7)));
+        assert_eq!(input_osc_9_parse(b"4;4;75"), Some((PROGRESS_BAR_PAUSED, 75)));
+        // No progress: the old one is kept.
+        assert_eq!(input_osc_9_parse(b"4;2"), Some((PROGRESS_BAR_ERROR, -1)));
+        assert_eq!(input_osc_9_parse(b"4;2;"), Some((PROGRESS_BAR_ERROR, -1)));
+    }
+
+    #[test]
+    fn osc_9_4_bad() {
+        for bad in [
+            &b""[..],
+            b"3;1;10",
+            b"40;1;10",
+            b"4",
+            b"4;",
+            b"4;;",
+            b"4;5;10",
+            b"4;x",
+            b"4;1x",
+            b"4;1;;",
+            b"4;1;x",
+            b"4;1;5x",
+            b"4;1;101",
+            b"4;1;1000",
+            b"4;1;99999999999999999999999",
+            b"4;1;-1",
+            b"4;1;1;",
+        ] {
+            assert_eq!(input_osc_9_parse(bad), None, "{}", String::from_utf8_lossy(bad));
         }
     }
 }

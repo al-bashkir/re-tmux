@@ -120,6 +120,7 @@ pub unsafe fn screen_reinit(s: *mut screen) {
 
         screen_clear_selection(s);
         screen_free_titles(s);
+        screen_set_progress_bar(s, progress_bar_state::PROGRESS_BAR_HIDDEN, 0);
 
         #[cfg(feature = "sixel")]
         crate::image_::image_free_all(s);
@@ -304,6 +305,16 @@ pub unsafe fn screen_pop_title(s: *mut screen) {
             tailq_remove((*s).titles, title_entry.as_ptr());
             free_((*title_entry.as_ptr()).text);
             free_(title_entry.as_ptr());
+        }
+    }
+}
+
+/// Set the progress bar state and progress. The progress is not updated if p is negative.
+pub unsafe fn screen_set_progress_bar(s: *mut screen, pbs: progress_bar_state, p: i32) {
+    unsafe {
+        (*s).progress_bar.state = pbs;
+        if p >= 0 && pbs != progress_bar_state::PROGRESS_BAR_INDETERMINATE {
+            (*s).progress_bar.progress = p;
         }
     }
 }
