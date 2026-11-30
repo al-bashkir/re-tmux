@@ -14,6 +14,7 @@
 use std::io::BufRead;
 use std::io::Write;
 
+use crate::cmd_::cmd_queue::cmdq_get_callback;
 use crate::libc::strncmp;
 use crate::*;
 use crate::options_::*;
@@ -657,6 +658,19 @@ pub unsafe fn status_message_redraw(c: *mut client) -> i32 {
     }
 }
 
+/// Accept prompt immediately.
+unsafe fn status_prompt_accept(_item: *mut cmdq_item, data: *mut c_void) -> cmd_retval {
+    unsafe {
+        let c: *mut client = data.cast();
+
+        if !(*c).prompt_string.is_null() {
+            (*c).prompt_inputcb.unwrap()(c, NonNull::new((*c).prompt_data).unwrap(), c!("y"), 1);
+            status_prompt_clear(c);
+        }
+        cmd_retval::CMD_RETURN_NORMAL
+    }
+}
+
 /// Enable status line prompt.
 pub unsafe fn status_prompt_set<T>(
     c: *mut client,
@@ -733,6 +747,15 @@ pub unsafe fn status_prompt_set<T>(
 
         free_(tmp);
         format_free(ft);
+
+        if flags.intersects(prompt_flags::PROMPT_SINGLE)
+            && flags.intersects(prompt_flags::PROMPT_ACCEPT)
+        {
+            cmdq_append(
+                c,
+                cmdq_get_callback!(status_prompt_accept, c.cast()).as_ptr(),
+            );
+        }
     }
 }
 
