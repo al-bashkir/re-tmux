@@ -101,10 +101,19 @@ unsafe fn cmd_copy_mode_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
         if args_has(args, 'S') {
             // Without a client there is no slider position to follow.
             if !c.is_null() {
+                let (mut tty_ox, mut tty_oy, mut tty_sx, mut tty_sy) = (0, 0, 0, 0);
+                tty_window_offset(
+                    &raw mut (*c).tty,
+                    &mut tty_ox,
+                    &mut tty_oy,
+                    &mut tty_sx,
+                    &mut tty_sy,
+                );
                 window_copy_scroll(
                     wp,
                     (*c).tty.mouse_slider_mpos,
                     (*event).m.y,
+                    tty_oy,
                     args_has(args, 'e'),
                 );
             }

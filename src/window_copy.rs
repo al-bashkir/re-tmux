@@ -574,6 +574,7 @@ pub unsafe fn window_copy_scroll(
     wp: *mut window_pane,
     sl_mpos: i32,
     my: u32,
+    tty_oy: u32,
     scroll_exit: bool,
 ) {
     unsafe {
@@ -581,7 +582,7 @@ pub unsafe fn window_copy_scroll(
 
         if !wme.is_null() {
             window_set_active_pane((*wp).window, wp, 0);
-            window_copy_scroll1(wme, wp, sl_mpos, my, scroll_exit);
+            window_copy_scroll1(wme, wp, sl_mpos, my, tty_oy, scroll_exit);
         }
     }
 }
@@ -591,6 +592,7 @@ unsafe fn window_copy_scroll1(
     wp: *mut window_pane,
     sl_mpos: i32,
     my: u32,
+    tty_oy: u32,
     scroll_exit: bool,
 ) {
     unsafe {
@@ -603,10 +605,17 @@ unsafe fn window_copy_scroll1(
 
         // sl_mpos is where in the slider the user is dragging, mouse is dragging
         // this y point relative to top of slider.
-        let new_slider_y: i32 = if my <= sb_top.wrapping_add(sl_mpos as u32) {
+        //
+        // my is a raw tty y coordinate; sb_top (= wp->yoff) is a window
+        // coordinate. Convert my to window coordinates by adding tty_oy (the
+        // window pan offset). sl_mpos already has the status lines adjustment
+        // baked in (see server_client_check_mouse), so no further status lines
+        // correction is needed here.
+        let my_w = my.wrapping_add(tty_oy);
+        let new_slider_y: i32 = if my_w <= sb_top.wrapping_add(sl_mpos as u32) {
             // Slider banged into top.
             sb_top.wrapping_sub(yoff) as i32
-        } else if my.wrapping_sub(sl_mpos as u32)
+        } else if my_w.wrapping_sub(sl_mpos as u32)
             > sb_top.wrapping_add(sb_height).wrapping_sub(slider_height)
         {
             // Slider banged into bottom.
@@ -615,7 +624,7 @@ unsafe fn window_copy_scroll1(
                 .wrapping_add(sb_height.wrapping_sub(slider_height)) as i32
         } else {
             // Slider is somewhere in the middle.
-            my.wrapping_sub(yoff).wrapping_sub(sl_mpos as u32) as i32
+            my_w.wrapping_sub(yoff).wrapping_sub(sl_mpos as u32) as i32
         };
 
         if tailq_first(&raw mut (*wp).modes).is_null() {
@@ -1621,7 +1630,15 @@ pub unsafe fn window_copy_cmd_scroll_to_mouse(
 
         // Without a client there is no slider position to follow (C crashes).
         if !c.is_null() {
-            window_copy_scroll(wp, (*c).tty.mouse_slider_mpos, (*m).y, scroll_exit);
+            let (mut tty_ox, mut tty_oy, mut tty_sx, mut tty_sy) = (0, 0, 0, 0);
+            tty_window_offset(
+                &raw mut (*c).tty,
+                &mut tty_ox,
+                &mut tty_oy,
+                &mut tty_sx,
+                &mut tty_sy,
+            );
+            window_copy_scroll(wp, (*c).tty.mouse_slider_mpos, (*m).y, tty_oy, scroll_exit);
         }
         window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
     }
@@ -5665,8 +5682,8 @@ pub unsafe fn window_copy_write_lines(
     ny: u32,
 ) {
     unsafe {
-        for _yy in py..(py + ny) {
-            window_copy_write_line(wme, ctx, py);
+        for yy in py..(py + ny) {
+            window_copy_write_line(wme, ctx, yy);
         }
     }
 }
