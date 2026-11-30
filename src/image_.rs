@@ -16,6 +16,7 @@ use crate::*;
 static mut ALL_IMAGES: images = TAILQ_HEAD_INITIALIZER!(ALL_IMAGES);
 
 static mut ALL_IMAGES_COUNT: u32 = 0;
+const MAX_IMAGE_COUNT: u32 = 20;
 
 unsafe fn image_free(im: NonNull<image>) {
     unsafe {
@@ -97,7 +98,7 @@ pub unsafe fn image_store(s: *mut screen, si: *mut sixel_image) -> *mut image {
         tailq_insert_tail::<image, discr_entry>(&raw mut (*s).images, &mut *im);
         tailq_insert_tail::<image, discr_all_entry>(&raw mut ALL_IMAGES, &mut *im);
         ALL_IMAGES_COUNT += 1;
-        if ALL_IMAGES_COUNT == 10 {
+        if ALL_IMAGES_COUNT == MAX_IMAGE_COUNT {
             image_free(NonNull::new(tailq_first::<image>(&raw mut ALL_IMAGES)).unwrap());
         }
 
