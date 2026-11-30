@@ -554,12 +554,18 @@ unsafe fn grid_expand_line(gd: *mut grid, py: c_uint, mut sx: c_uint, bg: c_uint
             sx = (*gd).sx;
         }
 
-        // The new entries must be zero: grid_clear_cell looks at the old entry.
-        let old_cellsize = (*gl).cellsize;
-        (*gl).celldata =
-            xrecallocarray__((*gl).celldata, old_cellsize as usize, sx as usize).as_ptr();
+        // The new entries must be zero: grid_clear_cell looks at the old entry. Not
+        // recallocarray: the stored size may have changed during reflow so may not match.
+        (*gl).celldata = xreallocarray_((*gl).celldata, sx as usize).as_ptr();
+        if (*gl).cellsize < sx {
+            std::ptr::write_bytes(
+                (*gl).celldata.add((*gl).cellsize as usize),
+                0,
+                (sx - (*gl).cellsize) as usize,
+            );
+        }
 
-        for xx in old_cellsize..sx {
+        for xx in (*gl).cellsize..sx {
             grid_clear_cell(gd, xx, py, bg);
         }
         (*gl).cellsize = sx;
