@@ -867,10 +867,7 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                     let wo = (*(*(*s).curw).window).options;
                     let sb = options_get_number_(wo, "pane-scrollbars") as i32;
                     let sb_pos = options_get_number_(wo, "pane-scrollbars-position") as i32;
-                    let sb_w = if sb == PANE_SCROLLBARS_ALWAYS
-                        || (sb == PANE_SCROLLBARS_MODAL
-                            && window_pane_mode(wp) != WINDOW_PANE_NO_MODE)
-                    {
+                    let sb_w = if window_pane_show_scrollbar(wp, sb) {
                         PANE_SCROLLBARS_WIDTH
                     } else {
                         0

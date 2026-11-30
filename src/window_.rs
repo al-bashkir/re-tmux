@@ -1877,6 +1877,17 @@ pub unsafe fn window_pane_default_cursor(wp: *mut window_pane) {
     }
 }
 
+/// Return true if scrollbar is or should be displayed.
+pub unsafe fn window_pane_show_scrollbar(wp: *mut window_pane, sb_option: i32) -> bool {
+    unsafe {
+        if SCREEN_IS_ALTERNATE((*wp).screen) {
+            return false;
+        }
+        sb_option == PANE_SCROLLBARS_ALWAYS
+            || (sb_option == PANE_SCROLLBARS_MODAL && window_pane_mode(wp) != WINDOW_PANE_NO_MODE)
+    }
+}
+
 pub unsafe fn window_pane_mode(wp: *mut window_pane) -> i32 {
     unsafe {
         if !tailq_first(&raw mut (*wp).modes).is_null() {

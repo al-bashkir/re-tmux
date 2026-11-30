@@ -1182,6 +1182,12 @@ unsafe fn screen_size_x(s: *const screen) -> u32 {
 unsafe fn screen_size_y(s: *const screen) -> u32 {
     unsafe { (*(*s).grid).sy }
 }
+
+/// True if screen in alternate screen.
+#[expect(non_snake_case)]
+unsafe fn SCREEN_IS_ALTERNATE(s: *const screen) -> bool {
+    unsafe { !(*s).saved_grid.is_null() }
+}
 unsafe fn screen_hsize(s: *const screen) -> u32 {
     unsafe { (*(*s).grid).hsize }
 }
