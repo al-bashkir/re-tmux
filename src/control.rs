@@ -335,6 +335,9 @@ pub unsafe fn control_set_pane_on(c: *mut client, wp: *mut window_pane) {
 pub unsafe fn control_set_pane_off(c: *mut client, wp: *mut window_pane) {
     unsafe {
         let cp = control_add_pane(c, wp);
+        control_discard_pane(c, cp.as_ptr());
+        memcpy__(&raw mut (*cp.as_ptr()).offset, &raw const (*wp).offset);
+        memcpy__(&raw mut (*cp.as_ptr()).queued, &raw const (*wp).offset);
         (*cp.as_ptr()).flags |= CONTROL_PANE_OFF;
     }
 }
