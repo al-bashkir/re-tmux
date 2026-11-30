@@ -20,12 +20,11 @@ static mut ALL_IMAGES_COUNT: u32 = 0;
 unsafe fn image_free(im: NonNull<image>) {
     unsafe {
         let im = im.as_ptr();
-        let s = (*im).s;
 
         tailq_remove::<_, discr_all_entry>(&raw mut ALL_IMAGES, im);
         ALL_IMAGES_COUNT -= 1;
 
-        tailq_remove::<_, discr_entry>(&raw mut (*s).images, im);
+        tailq_remove::<_, discr_entry>((*im).list, im);
         crate::image_sixel::sixel_free((*im).data);
         free_((*im).fallback);
         free_(im);
@@ -86,8 +85,9 @@ pub unsafe fn image_store(s: *mut screen, si: *mut sixel_image) -> *mut image {
             sx: 0,
             sy: 0,
             fallback: null_mut(),
-            all_entry: zeroed(),
+            list: &raw mut (*s).images,
             entry: zeroed(),
+            all_entry: zeroed(),
         });
 
         (im.sx, im.sy) = crate::image_sixel::sixel_size_in_cells(&*si);

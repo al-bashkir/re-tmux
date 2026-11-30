@@ -1046,8 +1046,11 @@ struct image {
     sx: u32,
     sy: u32,
 
-    all_entry: tailq_entry<image>,
+    /// The list of the screen (images or saved_images) that holds the image.
+    list: *mut images,
     entry: tailq_entry<image>,
+
+    all_entry: tailq_entry<image>,
 }
 
 #[cfg(feature = "sixel")]
@@ -1106,6 +1109,8 @@ struct screen {
 
     #[cfg(feature = "sixel")]
     images: images,
+    #[cfg(feature = "sixel")]
+    saved_images: images,
 
     write_list: *mut screen_write_cline,
 

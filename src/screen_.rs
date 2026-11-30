@@ -80,7 +80,10 @@ pub unsafe fn screen_init(s: *mut screen, sx: u32, sy: u32, hlimit: u32) {
         (*s).sel = null_mut();
 
         #[cfg(feature = "sixel")]
-        tailq_init(&raw mut (*s).images);
+        {
+            tailq_init(&raw mut (*s).images);
+            tailq_init(&raw mut (*s).saved_images);
+        }
 
         (*s).write_list = null_mut();
         (*s).hyperlinks = null_mut();
@@ -158,8 +161,16 @@ pub unsafe fn screen_free(s: *mut screen) {
         }
         screen_free_titles(s);
 
+        // Images saved when entering the alternate screen stay linked in the
+        // global list: move them back so they are freed and unlinked here.
         #[cfg(feature = "sixel")]
-        crate::image_::image_free_all(s);
+        {
+            tailq_concat::<_, discr_entry>(&raw mut (*s).images, &raw mut (*s).saved_images);
+            for im in tailq_foreach::<_, discr_entry>(&raw mut (*s).images) {
+                (*im.as_ptr()).list = &raw mut (*s).images;
+            }
+            crate::image_::image_free_all(s);
+        }
     }
 }
 
@@ -709,6 +720,14 @@ pub unsafe fn screen_alternate_on(s: *mut screen, gc: *mut grid_cell, cursor: i3
         }
         memcpy__(&raw mut (*s).saved_cell, gc);
 
+        #[cfg(feature = "sixel")]
+        {
+            tailq_concat::<_, discr_entry>(&raw mut (*s).saved_images, &raw mut (*s).images);
+            for im in tailq_foreach::<_, discr_entry>(&raw mut (*s).saved_images) {
+                (*im.as_ptr()).list = &raw mut (*s).saved_images;
+            }
+        }
+
         grid_view_clear((*s).grid, 0, 0, sx, sy, 8);
 
         (*s).saved_flags = (*(*s).grid).flags;
@@ -767,6 +786,15 @@ pub unsafe fn screen_alternate_off(s: *mut screen, gc: *mut grid_cell, cursor: i
 
         grid_destroy((*s).saved_grid);
         (*s).saved_grid = null_mut();
+
+        #[cfg(feature = "sixel")]
+        {
+            crate::image_::image_free_all(s);
+            tailq_concat::<_, discr_entry>(&raw mut (*s).images, &raw mut (*s).saved_images);
+            for im in tailq_foreach::<_, discr_entry>(&raw mut (*s).images) {
+                (*im.as_ptr()).list = &raw mut (*s).images;
+            }
+        }
 
         if (*s).cx > screen_size_x(s) - 1 {
             (*s).cx = screen_size_x(s) - 1;
