@@ -1843,7 +1843,7 @@ unsafe fn input_csi_dispatch(ictx: *mut input_ctx) -> i32 {
                         let oo = if !(*ictx).wp.is_null() {
                             (*(*ictx).wp).options
                         } else {
-                            GLOBAL_OPTIONS
+                            GLOBAL_W_OPTIONS
                         };
                         let p = options_get_number_(oo, "cursor-style");
 
@@ -2627,7 +2627,7 @@ unsafe fn input_handle_decrqss(ictx: *mut input_ctx) -> i32 {
             let oo = if !wp.is_null() {
                 (*wp).options
             } else {
-                GLOBAL_OPTIONS
+                GLOBAL_W_OPTIONS
             };
             let opt_ps = options_get_number_(oo, "cursor-style");
 
@@ -2664,9 +2664,11 @@ unsafe fn input_dcs_dispatch(ictx: *mut input_ctx) -> i32 {
         let prefix = c"tmux;";
         let prefixlen: u32 = 5;
 
-        if wp.is_null() {
-            return 0;
-        }
+        let oo = if wp.is_null() {
+            GLOBAL_W_OPTIONS
+        } else {
+            (*wp).options
+        };
 
         if (*ictx).flags.intersects(input_flags::INPUT_DISCARD) {
             log_debug!("{}: {} bytes (discard)", func, len);
@@ -2684,8 +2686,8 @@ unsafe fn input_dcs_dispatch(ictx: *mut input_ctx) -> i32 {
             use crate::image_sixel::sixel_parse;
             use crate::screen_write::screen_write_sixelimage;
 
-            let w = (*wp).window;
-            if *buf == b'q' && (*ictx).interm_len == 0 {
+            if !wp.is_null() && *buf == b'q' && (*ictx).interm_len == 0 {
+                let w = (*wp).window;
                 if input_split(ictx) != 0 {
                     return 0;
                 }
@@ -2698,7 +2700,7 @@ unsafe fn input_dcs_dispatch(ictx: *mut input_ctx) -> i32 {
             }
         }
 
-        let allow_passthrough = options_get_number_((*wp).options, "allow-passthrough");
+        let allow_passthrough = options_get_number_(oo, "allow-passthrough");
         if allow_passthrough == 0 {
             return 0;
         }
