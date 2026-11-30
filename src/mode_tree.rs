@@ -289,7 +289,8 @@ pub unsafe fn mode_tree_down(mtd: *mut mode_tree_data, wrap: i32) -> bool {
 // As C: NULL for customize-mode top-level lines (and, as master, for no lines).
 pub unsafe fn mode_tree_get_current_ptr(mtd: *mut mode_tree_data) -> *mut c_void {
     unsafe {
-        (&(*mtd).line_list)
+        let line_list = &(*mtd).line_list;
+        line_list
             .get((*mtd).current as usize)
             .map_or(null_mut(), |l| (*l.item).itemdata)
     }

@@ -372,7 +372,7 @@ pub unsafe fn control_vwrite(c: *mut client, args: std::fmt::Arguments) {
             s
         );
 
-        bufferevent_write((*cs).write_event, s.as_ptr().cast(), s.len());
+        bufferevent_write((*cs).write_event, s.as_bytes().as_ptr().cast(), s.len());
         bufferevent_write((*cs).write_event, c!("\n").cast(), 1);
 
         bufferevent_enable((*cs).write_event, EV_WRITE);

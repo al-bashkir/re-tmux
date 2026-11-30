@@ -89,7 +89,6 @@ pub unsafe fn spawn_window(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut 
         let s = (*sc).s;
         let mut idx = (*sc).idx;
         let mut w: *mut window;
-        let wp;
 
         spawn_log("spawn_window", sc);
 
@@ -186,7 +185,7 @@ pub unsafe fn spawn_window(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut 
         (*sc).flags |= SPAWN_NONOTIFY;
 
         // Spawn the pane.
-        wp = spawn_pane(sc, cause);
+        let wp = spawn_pane(sc, cause);
         if wp.is_null() {
             if !(*sc).flags.intersects(SPAWN_RESPAWN) {
                 winlink_remove(&raw mut (*s).windows, (*sc).wl);

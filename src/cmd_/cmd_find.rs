@@ -55,7 +55,7 @@ pub unsafe fn cmd_find_inside_pane(c: *mut client) -> *mut window_pane {
         }
 
         let mut wp: *mut window_pane = rb_foreach(&raw mut ALL_WINDOW_PANES)
-            .map(|wp| wp.as_ptr())
+            .map(NonNull::as_ptr)
             .find(|&wp| (*wp).fd != -1 && strcmp((*wp).tty.as_ptr(), (*c).ttyname) == 0)
             .unwrap_or(null_mut());
 
@@ -1370,7 +1370,7 @@ pub unsafe fn cmd_find_client(
 
         // Check name and path of each client.
         let c: *mut client = tailq_foreach(&raw mut CLIENTS)
-            .map(|c| c.as_ptr())
+            .map(NonNull::as_ptr)
             .find(|&c| {
                 if (*c).session.is_null() {
                     return false;
