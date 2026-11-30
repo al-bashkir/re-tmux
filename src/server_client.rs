@@ -400,13 +400,13 @@ pub unsafe fn server_client_set_session(c: *mut client, s: *mut session) {
             window_update_focus((*(*old).curw).window);
         }
         if !s.is_null() {
+            (*(*(*s).curw).window).latest = c.cast();
             recalculate_sizes();
             window_update_focus((*(*s).curw).window);
             session_update_activity(s, null_mut());
             session_theme_changed(s);
             libc::gettimeofday(&raw mut (*s).last_attached_time, null_mut());
             (*(*s).curw).flags &= !WINLINK_ALERTFLAGS;
-            (*(*(*s).curw).window).latest = c.cast();
             alerts_check_session(&*s);
             tty_update_client_offset(c);
             status_timer_start(NonNull::new_unchecked(c));
