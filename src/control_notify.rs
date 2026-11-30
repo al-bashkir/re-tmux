@@ -40,32 +40,24 @@ pub unsafe fn control_notify_window_layout_changed(w: *mut window) {
     );
 
     unsafe {
+        // When the last pane in a window is closed it won't have a layout root and we don't need
+        // to inform the client about the layout change because the whole window will go away soon.
+        let wl = tailq_first(&raw mut (*w).winlinks);
+        if wl.is_null() || (*w).layout_root.is_null() {
+            return;
+        }
+        let cp = format_single(null_mut(), &cstr_to_str(template), null_mut(), null_mut(), wl, null_mut());
+
         for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
-            {
-                if !CONTROL_SHOULD_NOTIFY_CLIENT!(c) || (*c).session.is_null() {
-                    continue;
-                }
-                let s = (*c).session;
-
-                if winlink_find_by_window_id(&raw mut (*s).windows, (*w).id).is_null() {
-                    continue;
-                }
-
-                // When the last pane in a window is closed it won't have a
-                // layout root and we don't need to inform the client about the
-                // layout change because the whole window will go away soon.
-                if (*w).layout_root.is_null() {
-                    continue;
-                }
-
-                if let Some(wl) = winlink_find_by_window(&raw mut (*s).windows, w) {
-                    let cp =
-                        format_single(null_mut(), &cstr_to_str(template), c, null_mut(), wl.as_ptr(), null_mut());
-                    control_write!(c, "{}", _s(cp));
-                    free_(cp);
-                }
+            if !CONTROL_SHOULD_NOTIFY_CLIENT!(c) || (*c).session.is_null() {
+                continue;
+            }
+            let s = (*c).session;
+            if !winlink_find_by_window_id(&raw mut (*s).windows, (*w).id).is_null() {
+                control_write!(c, "{}", _s(cp));
             }
         }
+        free_(cp);
     }
 }
 
