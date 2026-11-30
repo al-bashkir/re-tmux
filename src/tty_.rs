@@ -329,7 +329,7 @@ pub unsafe extern "C-unwind" fn tty_start_timer_callback(
         let c = (*tty).client;
 
         log_debug!("{}: start timer fired", _s((*c).name));
-        if (*tty)
+        if !(*tty)
             .flags
             .intersects(tty_flags::TTY_HAVEDA | tty_flags::TTY_HAVEDA2 | tty_flags::TTY_HAVEXDA)
         {
