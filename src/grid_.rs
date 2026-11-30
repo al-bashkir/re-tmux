@@ -223,7 +223,7 @@ pub unsafe fn grid_adjust_lines(gd: *mut grid, lines: c_uint) {
 }
 
 /// Copy default into a cell.
-unsafe fn grid_clear_cell(gd: *mut grid, px: c_uint, py: c_uint, bg: c_uint) {
+unsafe fn grid_clear_cell(gd: *mut grid, px: c_uint, py: c_uint, bg: c_uint, moved: bool) {
     unsafe {
         let gl = (*gd).linedata.add(py as usize);
         let gce = (*gl).celldata.add(px as usize);
@@ -231,9 +231,10 @@ unsafe fn grid_clear_cell(gd: *mut grid, px: c_uint, py: c_uint, bg: c_uint) {
         let had_extd = (*gce).flags.intersects(grid_flag::EXTENDED);
 
         std::ptr::copy_nonoverlapping(&raw const GRID_CLEARED_ENTRY, gce, 1);
-        if had_extd && old_offset < (*gl).extdsize {
+        if !moved && had_extd && old_offset < (*gl).extdsize {
             // Reuse the extended entry, so that cells which are cleared again and again do not
-            // use more and more of them (they are only compacted when scrolled off screen).
+            // use more and more of them (they are only compacted when scrolled off screen). Not
+            // for a cell that was moved: its extended entry is in use by the cell it moved to.
             (*gce).flags |= grid_flag::EXTENDED;
             (*gce).union_.offset = old_offset;
             let gee = grid_extended_cell(gl, gce, &raw const GRID_CLEARED_CELL);
@@ -566,7 +567,7 @@ unsafe fn grid_expand_line(gd: *mut grid, py: c_uint, mut sx: c_uint, bg: c_uint
         }
 
         for xx in (*gl).cellsize..sx {
-            grid_clear_cell(gd, xx, py, bg);
+            grid_clear_cell(gd, xx, py, bg, false);
         }
         (*gl).cellsize = sx;
     }
@@ -755,7 +756,7 @@ pub unsafe fn grid_clear(
 
             grid_expand_line(gd, yy, px + ox, 8); // default bg first
             for xx in px..px + ox {
-                grid_clear_cell(gd, xx, yy, bg);
+                grid_clear_cell(gd, xx, yy, bg, false);
             }
         }
     }
@@ -868,7 +869,7 @@ pub unsafe fn grid_move_cells(
             if xx >= dx && xx < dx + nx {
                 continue;
             }
-            grid_clear_cell(gd, xx, py, bg);
+            grid_clear_cell(gd, xx, py, bg, true);
         }
     }
 }
