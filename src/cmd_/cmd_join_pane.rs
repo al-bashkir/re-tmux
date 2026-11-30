@@ -112,7 +112,7 @@ unsafe fn cmd_join_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
                 &raw mut cause,
             ) as _;
         } else if args_has(args, 'p') {
-            size = args_strtonum_and_expand(args, b'l', 0, 100, item, &raw mut cause) as _;
+            size = args_strtonum_and_expand(args, b'p', 0, 100, item, &raw mut cause) as _;
             if cause.is_null() {
                 size = curval as i32 * size / 100;
             }
