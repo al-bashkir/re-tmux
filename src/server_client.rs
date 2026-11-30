@@ -2521,7 +2521,7 @@ pub unsafe fn server_client_loop() {
         // Check clients.
         for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
             server_client_check_exit(c);
-            if !(*c).session.is_null() {
+            if !(*c).session.is_null() && !(*(*c).session).curw.is_null() {
                 server_client_check_modes(c);
                 server_client_check_redraw(c);
                 server_client_reset_state(c);
