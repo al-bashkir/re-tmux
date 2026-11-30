@@ -639,7 +639,9 @@ pub unsafe fn screen_write_fast_copy(
                 screen_write_initctx(ctx, &raw mut ttyctx, 0);
             }
             for xx in px..(px + nx) {
-                if xx >= (*grid_get_line(gd, yy)).cellsize {
+                if xx >= (*grid_get_line(gd, yy)).cellsize
+                    && (*s).cx >= (*grid_get_line((*s).grid, (*s).cy)).cellsize
+                {
                     break;
                 }
                 grid_get_cell(gd, xx, yy, &raw mut gc);
@@ -2666,5 +2668,67 @@ pub unsafe fn screen_write_alternateoff(
         if let Some(redraw_cb) = ttyctx.redraw_cb {
             redraw_cb(&raw mut ttyctx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A one line screen (no options needed) with `text` in its cells.
+    unsafe fn line_screen(sx: u32, text: &[u8]) -> screen {
+        unsafe {
+            let mut s: screen = zeroed();
+            s.grid = grid_create(sx, 1, 0);
+            for (x, ch) in text.iter().enumerate() {
+                let mut gc: grid_cell = GRID_DEFAULT_CELL;
+                utf8_set(&raw mut gc.data, *ch);
+                grid_set_cell(s.grid, x as u32, 0, &gc);
+            }
+            s
+        }
+    }
+
+    /// The first byte of each of the `n` cells of the line of `s`.
+    unsafe fn line_text(s: &screen, n: u32) -> Vec<u8> {
+        unsafe {
+            (0..n)
+                .map(|x| {
+                    let mut gc: grid_cell = zeroed();
+                    grid_get_cell(s.grid, x, 0, &raw mut gc);
+                    gc.data.data[0]
+                })
+                .collect()
+        }
+    }
+
+    /// Copy `nx` cells of a line with `src` to a line with `dst`: what the target holds.
+    fn fast_copy(src: &[u8], dst: &[u8], nx: u32) -> Vec<u8> {
+        // SAFETY: the screens and their grids live until the end of the call; the
+        // context has no pane, so nothing is written to a terminal.
+        unsafe {
+            let mut s = line_screen(8, src);
+            let mut d = line_screen(8, dst);
+            let mut ctx: screen_write_ctx = zeroed();
+            ctx.s = &raw mut d;
+            screen_write_fast_copy(&raw mut ctx, &raw mut s, 0, 0, nx, 1);
+            let out = line_text(&d, 8);
+            grid_destroy(s.grid);
+            grid_destroy(d.grid);
+            out
+        }
+    }
+
+    #[test]
+    fn fast_copy_clears_the_target_past_a_short_source() {
+        // The source line has 3 cells and the target 6: the blank cells of the source
+        // are copied over the old text.
+        assert_eq!(fast_copy(b"abc", b"XXXXXX", 6), b"abc     ");
+    }
+
+    #[test]
+    fn fast_copy_stops_at_the_width() {
+        assert_eq!(fast_copy(b"abc", b"XXXXXX", 4), b"abc XX  ");
+        assert_eq!(fast_copy(b"abc", b"XY", 6), b"abc     ");
     }
 }
