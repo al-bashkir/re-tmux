@@ -32,9 +32,13 @@ pub struct menu_data {
     pub item: *mut cmdq_item,
     pub flags: menu_flags,
 
-    pub style: grid_cell,
-    pub border_style: grid_cell,
-    pub selected_style: grid_cell,
+    pub style: *mut u8,
+    pub border_style: *mut u8,
+    pub selected_style: *mut u8,
+
+    pub style_gc: grid_cell,
+    pub border_style_gc: grid_cell,
+    pub selected_style_gc: grid_cell,
     pub border_lines: box_lines,
 
     pub fs: cmd_find_state,
@@ -227,6 +231,35 @@ pub unsafe fn menu_check_cb(
     }
 }
 
+/// Evaluate the styles of the menu again, so they follow the options.
+unsafe fn menu_reapply_styles(md: *mut menu_data, c: *mut client) {
+    unsafe {
+        let s = (*c).session;
+        if s.is_null() {
+            return;
+        }
+        let o = (*(*(*s).curw).window).options;
+
+        let ft = format_create_defaults(null_mut(), c, s, (*s).curw, null_mut());
+        menu_set_style(o, ft, &raw mut (*md).style_gc, (*md).style, c!("menu-style"));
+        menu_set_style(
+            o,
+            ft,
+            &raw mut (*md).selected_style_gc,
+            (*md).selected_style,
+            c!("menu-selected-style"),
+        );
+        menu_set_style(
+            o,
+            ft,
+            &raw mut (*md).border_style_gc,
+            (*md).border_style,
+            c!("menu-border-style"),
+        );
+        format_free(ft);
+    }
+}
+
 pub unsafe fn menu_draw_cb(c: *mut client, data: *mut c_void, _rctx: *mut screen_redraw_ctx) {
     unsafe {
         let md = data as *mut menu_data;
@@ -239,6 +272,8 @@ pub unsafe fn menu_draw_cb(c: *mut client, data: *mut c_void, _rctx: *mut screen
         let px = (*md).px;
         let py = (*md).py;
 
+        menu_reapply_styles(md, c);
+
         screen_write_start(ctx, s);
         screen_write_clearscreen(ctx, 8);
 
@@ -248,7 +283,7 @@ pub unsafe fn menu_draw_cb(c: *mut client, data: *mut c_void, _rctx: *mut screen
                 (*menu).width + 4,
                 (*menu).items.len() as u32 + 2,
                 (*md).border_lines,
-                &raw mut (*md).border_style,
+                &raw mut (*md).border_style_gc,
                 Some(&(*menu).title),
             );
         }
@@ -258,9 +293,9 @@ pub unsafe fn menu_draw_cb(c: *mut client, data: *mut c_void, _rctx: *mut screen
             menu,
             (*md).choice,
             (*md).border_lines,
-            &raw mut (*md).style,
-            &raw mut (*md).border_style,
-            &raw mut (*md).selected_style,
+            &raw mut (*md).style_gc,
+            &raw mut (*md).border_style_gc,
+            &raw mut (*md).selected_style_gc,
         );
         screen_write_stop(ctx);
 
@@ -294,6 +329,9 @@ pub unsafe fn menu_free_cb(_c: *mut client, data: *mut c_void) {
 
         screen_free(&raw mut (*md).s);
         menu_free((*md).menu);
+        free_((*md).style);
+        free_((*md).selected_style);
+        free_((*md).border_style);
         free_(md);
     }
 }
@@ -545,17 +583,18 @@ pub unsafe fn menu_key_cb(c: *mut client, data: *mut c_void, mut event: *mut key
     1
 }
 
+/// Set `gc` from the style option `option`, then the fg and bg of the style string `style` (if
+/// any) of the command on top of it.
 pub unsafe fn menu_set_style(
-    c: *mut client,
+    o: *mut options,
+    ft: *mut format_tree,
     gc: *mut grid_cell,
     style: *const u8,
     option: *const u8,
 ) {
     unsafe {
-        let o = (*(*(*(*c).session).curw).window).options;
-
         memcpy__(gc, &raw const GRID_DEFAULT_CELL);
-        style_apply(gc, o, option, null_mut());
+        style_apply(gc, o, option, ft);
         if !style.is_null() {
             let mut sytmp = MaybeUninit::<style>::uninit();
             let sytmp = sytmp.as_mut_ptr();
@@ -611,19 +650,15 @@ pub unsafe fn menu_prepare(
         (*md).flags = flags;
         (*md).border_lines = lines;
 
-        menu_set_style(c, &raw mut (*md).style, style, c!("menu-style"));
-        menu_set_style(
-            c,
-            &raw mut (*md).selected_style,
-            selected_style,
-            c!("menu-selected-style"),
-        );
-        menu_set_style(
-            c,
-            &raw mut (*md).border_style,
-            border_style,
-            c!("menu-border-style"),
-        );
+        if !style.is_null() {
+            (*md).style = xstrdup(style).as_ptr();
+        }
+        if !selected_style.is_null() {
+            (*md).selected_style = xstrdup(selected_style).as_ptr();
+        }
+        if !border_style.is_null() {
+            (*md).border_style = xstrdup(border_style).as_ptr();
+        }
 
         if !fs.is_null() {
             cmd_find_copy_state(&raw mut (*md).fs, fs);

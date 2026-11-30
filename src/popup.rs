@@ -43,6 +43,8 @@ pub struct popup_data {
     pub flags: popup_flag,
     pub title: *mut u8,
 
+    pub style: *mut u8,
+    pub border_style: *mut u8,
     pub border_cell: grid_cell,
     pub border_lines: box_lines,
 
@@ -245,6 +247,31 @@ pub unsafe fn popup_check_cb(
     }
 }
 
+/// Evaluate the styles of the popup again, so they follow the options.
+unsafe fn popup_reapply_styles(pd: *mut popup_data) {
+    unsafe {
+        let c = (*pd).c;
+        let s = (*c).session;
+        if s.is_null() {
+            return;
+        }
+        let o = (*(*(*s).curw).window).options;
+
+        let ft = format_create_defaults(null_mut(), c, s, (*s).curw, null_mut());
+        menu_set_style(o, ft, &raw mut (*pd).defaults, (*pd).style, c!("popup-style"));
+        (*pd).defaults.attr = grid_attr::empty();
+        menu_set_style(
+            o,
+            ft,
+            &raw mut (*pd).border_cell,
+            (*pd).border_style,
+            c!("popup-border-style"),
+        );
+        (*pd).border_cell.attr = grid_attr::empty();
+        format_free(ft);
+    }
+}
+
 pub unsafe fn popup_draw_cb(c: *mut client, data: *mut c_void, rctx: *mut screen_redraw_ctx) {
     unsafe {
         let pd = data.cast::<popup_data>();
@@ -255,6 +282,8 @@ pub unsafe fn popup_draw_cb(c: *mut client, data: *mut c_void, rctx: *mut screen
         let palette = &raw mut (*pd).palette;
         let mut defaults = MaybeUninit::<grid_cell>::uninit();
         let defaults = defaults.as_mut_ptr();
+
+        popup_reapply_styles(pd);
 
         screen_init(s.as_mut_ptr(), (*pd).sx, (*pd).sy, 0);
         screen_write_start(ctx.as_mut_ptr(), s.as_mut_ptr());
@@ -358,6 +387,8 @@ pub fn popup_free_cb(c: *mut client, data: *mut c_void) {
         colour_palette_free(Some(&mut (*pd).palette));
 
         free_((*pd).title);
+        free_((*pd).style);
+        free_((*pd).border_style);
         free_(pd);
     }
 }
@@ -804,6 +835,8 @@ pub unsafe fn popup_modify(
             (*pd).title = xstrdup(title).as_ptr();
         }
         if !border_style.is_null() {
+            free_((*pd).border_style);
+            (*pd).border_style = xstrdup(border_style).as_ptr();
             style_set(sytmp.as_mut_ptr(), &raw const (*pd).border_cell);
             if style_parse(sytmp.as_mut_ptr(), &raw const (*pd).border_cell, border_style) == 0 {
                 (*pd).border_cell.fg = (*sytmp.as_ptr()).gc.fg;
@@ -811,6 +844,8 @@ pub unsafe fn popup_modify(
             }
         }
         if !style.is_null() {
+            free_((*pd).style);
+            (*pd).style = xstrdup(style).as_ptr();
             style_set(sytmp.as_mut_ptr(), &raw const (*pd).defaults);
             if style_parse(sytmp.as_mut_ptr(), &raw const (*pd).defaults, style) == 0 {
                 (*pd).defaults.fg = (*sytmp.as_ptr()).gc.fg;
@@ -901,6 +936,12 @@ pub unsafe fn popup_display(
         (*pd).flags = flags;
         if !title.is_null() {
             (*pd).title = xstrdup(title).as_ptr();
+        }
+        if !style.is_null() {
+            (*pd).style = xstrdup(style).as_ptr();
+        }
+        if !border_style.is_null() {
+            (*pd).border_style = xstrdup(border_style).as_ptr();
         }
 
         (*pd).c = c;
