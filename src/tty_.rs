@@ -1274,18 +1274,31 @@ pub unsafe fn tty_fake_bce(tty: *const tty, gc: *const grid_cell, bg: u32) -> bo
 ///
 /// Used when CSR not supported, or window is a pane that doesn't
 /// take up the full width of the terminal.
+/// The commands that move cells with the terminal (scroll, insert, delete) cannot be used when the
+/// window is bigger than the client or when a floating pane covers a part of the pane.
+const TTY_CTX_NO_SCROLL: tty_ctx_flags =
+    tty_ctx_flags::TTY_CTX_WINDOW_BIGGER.union(tty_ctx_flags::TTY_CTX_PANE_OBSCURED);
+
 pub unsafe fn tty_redraw_region(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
         let c = (*tty).client;
 
         // If region is large, schedule a redraw.
         // In most cases this is likely to be followed by some more scrolling.
-        if tty_large_region(tty, ctx) {
-            log_debug!("tty_redraw_region: {} large redraw", _s((*c).name));
+        if tty_large_region(tty, ctx)
+            && !(*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED)
+        {
+            log_debug!("tty_redraw_region: {} large region redraw", _s((*c).name));
             (*ctx).redraw_cb.unwrap()(ctx);
             return;
         }
 
+        log_debug!(
+            "tty_redraw_region: {} small region redraw ({}-{})",
+            _s((*c).name),
+            (*ctx).orupper,
+            (*ctx).orlower
+        );
         for i in (*ctx).orupper..=(*ctx).orlower {
             tty_draw_pane(tty, ctx, i);
         }
@@ -1333,24 +1346,26 @@ pub unsafe fn tty_clamp_line(
     ry: *mut u32,
 ) -> bool {
     unsafe {
-        let xoff = (*ctx).rxoff + px;
+        // The offset is signed (as C 3.7 does): a floating pane can be partly outside the window.
+        let xoff = (*ctx).rxoff.wrapping_add(px) as i32;
+        let xend = (xoff as u32).wrapping_add(nx);
 
         if !tty_is_visible(tty, ctx, px, py, nx, 1) {
             return false;
         }
         *ry = (*ctx).yoff + py - (*ctx).woy;
 
-        if xoff >= (*ctx).wox && xoff + nx <= (*ctx).wox + (*ctx).wsx {
+        if xoff >= (*ctx).wox as i32 && xend <= (*ctx).wox + (*ctx).wsx {
             // All visible.
             *i = 0;
             *x = (*ctx).xoff + px - (*ctx).wox;
             *rx = nx;
-        } else if xoff < (*ctx).wox && xoff + nx > (*ctx).wox + (*ctx).wsx {
+        } else if xoff < (*ctx).wox as i32 && xend > (*ctx).wox + (*ctx).wsx {
             // Both left and right not visible.
             *i = (*ctx).wox;
             *x = 0;
             *rx = (*ctx).wsx;
-        } else if xoff < (*ctx).wox {
+        } else if xoff < (*ctx).wox as i32 {
             // Left not visible.
             *i = (*ctx).wox - ((*ctx).xoff + px);
             *x = 0;
@@ -1546,7 +1561,7 @@ pub unsafe fn tty_clamp_area(
 /// Clear an area, adjusting to visible part of pane.
 pub unsafe fn tty_clear_area(
     tty: *mut tty,
-    defaults: *const grid_cell,
+    ctx: *const tty_ctx,
     py: u32,
     ny: u32,
     px: u32,
@@ -1555,6 +1570,7 @@ pub unsafe fn tty_clear_area(
 ) {
     unsafe {
         let c = (*tty).client;
+        let defaults: *const grid_cell = &raw const (*ctx).defaults;
         const SIZEOF_TMP: usize = 64;
         let mut tmp: [u8; SIZEOF_TMP] = [0; SIZEOF_TMP];
 
@@ -1664,7 +1680,7 @@ pub unsafe fn tty_clear_pane_area(
             &raw mut rx,
             &raw mut ry,
         ) {
-            tty_clear_area(tty, &raw const (*ctx).defaults, y, ry, x, rx, bg);
+            tty_clear_area(tty, ctx, y, ry, x, rx, bg);
         }
     }
 }
@@ -1959,7 +1975,7 @@ pub unsafe fn tty_cmd_insertcharacter(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
         let c = (*tty).client;
 
-        if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
+        if (*ctx).flags.intersects(TTY_CTX_NO_SCROLL)
             || !tty_full_width(tty, ctx)
             || tty_fake_bce(tty, &(*ctx).defaults, (*ctx).bg)
             || (!tty_term_has((*tty).term, tty_code_code::TTYC_ICH)
@@ -1993,7 +2009,7 @@ pub unsafe fn tty_cmd_deletecharacter(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
         let c = (*tty).client;
 
-        if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
+        if (*ctx).flags.intersects(TTY_CTX_NO_SCROLL)
             || !tty_full_width(tty, ctx)
             || tty_fake_bce(tty, &raw const (*ctx).defaults, (*ctx).bg)
             || (!tty_term_has((*tty).term, tty_code_code::TTYC_DCH)
@@ -2041,7 +2057,7 @@ pub unsafe fn tty_cmd_insertline(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
         let c = (*tty).client;
 
-        if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
+        if (*ctx).flags.intersects(TTY_CTX_NO_SCROLL)
             || !tty_full_width(tty, ctx)
             || tty_fake_bce(tty, &raw const (*ctx).defaults, (*ctx).bg)
             || !tty_term_has((*tty).term, tty_code_code::TTYC_CSR)
@@ -2081,7 +2097,7 @@ pub unsafe fn tty_cmd_deleteline(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
         let c = (*tty).client;
 
-        if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
+        if (*ctx).flags.intersects(TTY_CTX_NO_SCROLL)
             || !tty_full_width(tty, ctx)
             || tty_fake_bce(tty, &raw const (*ctx).defaults, (*ctx).bg)
             || !tty_term_has((*tty).term, tty_code_code::TTYC_CSR)
@@ -2172,7 +2188,7 @@ pub unsafe fn tty_cmd_reverseindex(tty: *mut tty, ctx: *const tty_ctx) {
             return;
         }
 
-        if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
+        if (*ctx).flags.intersects(TTY_CTX_NO_SCROLL)
             || (!tty_full_width(tty, ctx) && !tty_use_margin(tty))
             || tty_fake_bce(tty, &raw const (*ctx).defaults, 8)
             || !tty_term_has((*tty).term, tty_code_code::TTYC_CSR)
@@ -2261,7 +2277,7 @@ pub unsafe fn tty_cmd_scrollup(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
         let c = (*tty).client;
 
-        if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
+        if (*ctx).flags.intersects(TTY_CTX_NO_SCROLL)
             || (!tty_full_width(tty, ctx) && !tty_use_margin(tty))
             || tty_fake_bce(tty, &raw const (*ctx).defaults, 8)
             || !tty_term_has((*tty).term, tty_code_code::TTYC_CSR)
@@ -2308,7 +2324,7 @@ pub unsafe fn tty_cmd_scrolldown(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
         let c = (*tty).client;
 
-        if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
+        if (*ctx).flags.intersects(TTY_CTX_NO_SCROLL)
             || (!tty_full_width(tty, ctx) && !tty_use_margin(tty))
             || tty_fake_bce(tty, &raw const (*ctx).defaults, 8)
             || !tty_term_has((*tty).term, tty_code_code::TTYC_CSR)
@@ -2424,7 +2440,9 @@ pub unsafe fn tty_cmd_clearscreen(tty: *mut tty, ctx: *const tty_ctx) {
 
 pub unsafe fn tty_cmd_alignmenttest(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
-        if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER) {
+        let c = (*tty).client;
+
+        if (*ctx).flags.intersects(TTY_CTX_NO_SCROLL) || (*c).overlay_check.is_some() {
             (*ctx).redraw_cb.unwrap()(ctx);
             return;
         }
@@ -2746,6 +2764,11 @@ pub unsafe fn tty_cell(
             return;
         }
 
+        // Check if character is covered by overlay or floating pane.
+        if !tty_check_overlay(tty, (*tty).cx, (*tty).cy) {
+            return;
+        }
+
         // Check the output codeset and apply attributes.
         let gcp = tty_check_codeset(tty, gc);
         tty_attributes(tty, gcp, defaults, palette, hl);
@@ -2881,11 +2904,18 @@ pub unsafe fn tty_margin_off(tty: *mut tty) {
 /// Set margin inside pane.
 pub unsafe fn tty_margin_pane(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
-        tty_margin(
-            tty,
-            (*ctx).xoff - (*ctx).wox,
-            (*ctx).xoff + (*ctx).sx - 1 - (*ctx).wox,
-        );
+        // The offsets are signed (a floating pane can be partly outside the window) and the
+        // margins stay inside the window.
+        let wsx = (*ctx).wsx as i32;
+        let l = ((*ctx).xoff.wrapping_sub((*ctx).wox) as i32).clamp(0, wsx);
+        let r = ((*ctx)
+            .xoff
+            .wrapping_add((*ctx).sx)
+            .wrapping_sub(1)
+            .wrapping_sub((*ctx).wox) as i32)
+            .clamp(0, wsx);
+
+        tty_margin(tty, l as u32, r as u32);
     }
 }
 
