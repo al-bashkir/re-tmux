@@ -1302,7 +1302,6 @@ bitflags::bitflags! {
         const PANE_FOCUSED = 0x4;
         const PANE_VISITED = 0x8;
         const PANE_ZOOMED = 0x10;
-        const PANE_FLOATING = 0x20;
         const PANE_INPUTOFF = 0x40;
         const PANE_CHANGED = 0x80;
         const PANE_EXITED = 0x100;
@@ -1576,9 +1575,11 @@ const PANE_SCROLLBARS_CHARACTER: u8 = b' ';
 enum layout_type {
     LAYOUT_LEFTRIGHT,
     LAYOUT_TOPBOTTOM,
-    LAYOUT_FLOATING,
     LAYOUT_WINDOWPANE,
 }
+
+/// The layout cell is of a floating pane (it is not in the tree of the window).
+const LAYOUT_CELL_FLOATING: i32 = 0x2;
 
 /// Layout cells queue.
 type layout_cells = tailq_head<layout_cell>;
@@ -1588,6 +1589,9 @@ impl_tailq_entry!(layout_cell, entry, tailq_entry<layout_cell>);
 #[repr(C)]
 struct layout_cell {
     type_: layout_type,
+
+    /// `LAYOUT_CELL_FLOATING`.
+    flags: i32,
 
     parent: *mut layout_cell,
 

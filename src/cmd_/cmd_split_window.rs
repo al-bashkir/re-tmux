@@ -93,7 +93,7 @@ unsafe fn cmd_split_window_get_tiled_cell(
         let mut cause = null_mut();
         let mut size = 0;
 
-        if (*wp).flags.intersects(window_pane_flags::PANE_FLOATING) {
+        if window_pane_is_floating(wp) {
             cmdq_error!(item, "can't split a floating pane");
             return null_mut();
         }

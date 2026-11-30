@@ -93,7 +93,7 @@ pub unsafe fn screen_redraw_two_panes(w: *mut window, type_: &mut layout_type) -
         let mut count = 0;
 
         for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
-            if (*wp).flags.intersects(window_pane_flags::PANE_FLOATING)
+            if window_pane_is_floating(wp)
                 || (*wp).layout_cell.is_null()
             {
                 continue;
@@ -145,7 +145,7 @@ pub unsafe fn screen_redraw_pane_border(
         }
 
         // Floating pane borders.
-        if (*wp).flags.intersects(window_pane_flags::PANE_FLOATING) {
+        if window_pane_is_floating(wp) {
             if py >= yoff - 1 && py <= yoff + sy {
                 if sb_pos == PANE_SCROLLBARS_LEFT {
                     if px == xoff - 1 - sb_w {
@@ -280,7 +280,7 @@ pub unsafe fn screen_redraw_cell_border(
         }
 
         // For floating panes, only check the pane itself.
-        if (*wp).flags.intersects(window_pane_flags::PANE_FLOATING) {
+        if window_pane_is_floating(wp) {
             return screen_redraw_cell_border1(ctx, sb_pos, sb_w, wp, px, py).max(0);
         }
 
@@ -296,7 +296,7 @@ pub unsafe fn screen_redraw_cell_border(
         // top-bottom panes share a border which is used to do split colouring. Essentially, treat
         // all tiled panes as being in a single z-index.
         for wp2 in tailq_foreach::<_, discr_zentry>(&raw mut (*w).z_index).map(NonNull::as_ptr) {
-            if !window_pane_visible(wp2) || (*wp2).flags.intersects(window_pane_flags::PANE_FLOATING) {
+            if !window_pane_visible(wp2) || window_pane_is_floating(wp2) {
                 continue;
             }
             let n = screen_redraw_cell_border1(ctx, sb_pos, sb_w, wp2, px, py);
@@ -365,7 +365,7 @@ pub unsafe fn screen_redraw_type_of_cell(
         // Construct a bitmask of whether the cells to the left (bit 4), right,
         // top, and bottom (bit 1) of this cell are borders.
         let border = |x: i32, y: i32| screen_redraw_cell_border(ctx, wp, x, y) != 0;
-        if !(*wp).flags.intersects(window_pane_flags::PANE_FLOATING) {
+        if !window_pane_is_floating(wp) {
             if px == 0 || border(px - 1, py) {
                 borders |= 8;
             }
@@ -480,7 +480,7 @@ pub unsafe fn screen_redraw_check_cell(
 
         // Find the pane highest in the Z index at this point.
         for cand in tailq_foreach::<_, discr_zentry>(&raw mut (*w).z_index).map(NonNull::as_ptr) {
-            if (*cand).flags.intersects(window_pane_flags::PANE_FLOATING) && (px >= sx || py >= sy)
+            if window_pane_is_floating(cand) && (px >= sx || py >= sy)
             {
                 // Clip floating panes to the window.
                 continue;
@@ -517,13 +517,13 @@ pub unsafe fn screen_redraw_check_cell(
         // If this is a tiled pane, then only check other tiled panes. This is necessary if there
         // are two side-by-side or top-bottom panes with a shared border and half the shared border
         // is the active border.
-        let tiled_only = !(*wp).flags.intersects(window_pane_flags::PANE_FLOATING);
+        let tiled_only = !window_pane_is_floating(wp);
 
         // Loop until back to start.
         loop {
             'next: {
                 if !window_pane_visible(wp)
-                    || (tiled_only && (*wp).flags.intersects(window_pane_flags::PANE_FLOATING))
+                    || (tiled_only && window_pane_is_floating(wp))
                 {
                     break 'next;
                 }
@@ -979,7 +979,16 @@ pub unsafe fn screen_redraw_draw_borders_style(
 
         // The style of the border and of the active border are cached apart: the cells of one
         // pane can be both.
-        let (flag, gc, border_name) = if screen_redraw_check_is(ctx, x as i32, y as i32, active) {
+        //
+        // A floating pane has the active colour for all its border only if it is active (not at
+        // the crossing with the border of a tiled pane).
+        let floating = window_pane_is_floating(wp);
+        let is_active = if floating {
+            wp == active
+        } else {
+            screen_redraw_check_is(ctx, x as i32, y as i32, active)
+        };
+        let (flag, gc, border_name) = if is_active {
             (
                 &raw mut (*wp).active_border_gc_set,
                 &raw mut (*wp).active_border_gc,
@@ -1036,8 +1045,8 @@ unsafe fn screen_redraw_draw_border_arrows(
         // Only the active floating pane has arrows, and no floating pane has them if a tiled
         // pane is active.
         if wp != active
-            && ((*active).flags.intersects(window_pane_flags::PANE_FLOATING)
-                || (*wp).flags.intersects(window_pane_flags::PANE_FLOATING))
+            && (window_pane_is_floating(active)
+                || window_pane_is_floating(wp))
         {
             return;
         }
@@ -1325,7 +1334,7 @@ pub unsafe fn screen_redraw_get_visible_ranges(
             if !found_self || !window_pane_visible(wp) || py < tb || py > bb {
                 continue;
             }
-            let floating = (*wp).flags.intersects(window_pane_flags::PANE_FLOATING);
+            let floating = window_pane_is_floating(wp);
             if !floating && py == bb {
                 continue;
             }

@@ -492,7 +492,7 @@ pub unsafe fn window_pane_send_resize(wp: *mut window_pane, sx: u32, sy: u32) {
 pub unsafe fn window_has_floating_panes(w: *mut window) -> bool {
     unsafe {
         tailq_foreach::<_, discr_entry>(&raw mut (*w).panes)
-            .any(|wp| (*wp.as_ptr()).flags.intersects(window_pane_flags::PANE_FLOATING))
+            .any(|wp| window_pane_is_floating(wp.as_ptr()))
     }
 }
 
@@ -630,7 +630,7 @@ pub unsafe fn window_redraw_active_switch(w: *mut window, mut wp: *mut window_pa
             }
 
             // If the pane is floating, move to the front.
-            if (*wp).flags.intersects(window_pane_flags::PANE_FLOATING) {
+            if window_pane_is_floating(wp) {
                 tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
                 tailq_insert_head::<_, discr_zentry>(&raw mut (*w).z_index, wp);
                 (*wp).flags |= window_pane_flags::PANE_REDRAW;
@@ -654,7 +654,7 @@ pub unsafe fn window_get_active_at(w: *mut window, x: u32, y: u32) -> *mut windo
         if pane_status == pane_status::PANE_STATUS_TOP as i32 {
             for wp in tailq_foreach::<_, discr_zentry>(&raw mut (*w).z_index).map(NonNull::as_ptr) {
                 if !window_pane_visible(wp)
-                    || (*wp).flags.intersects(window_pane_flags::PANE_FLOATING)
+                    || window_pane_is_floating(wp)
                 {
                     continue;
                 }
@@ -676,7 +676,7 @@ pub unsafe fn window_get_active_at(w: *mut window, x: u32, y: u32) -> *mut windo
             // The offsets are signed: a pane with a scrollbar on the left may start before 0.
             let (xoff, yoff) = (xoff as i64, yoff as i64);
             let (x, y, sx, sy) = (x as i64, y as i64, sx as i64, sy as i64);
-            if !(*wp).flags.intersects(window_pane_flags::PANE_FLOATING) {
+            if !window_pane_is_floating(wp) {
                 // Tiled - to and including bottom or right border.
                 if x < xoff || x > xoff + sx {
                     continue;
@@ -872,7 +872,6 @@ pub unsafe fn window_add_pane(
         if !flags.intersects(spawn_flags::SPAWN_FLOATING) {
             tailq_insert_tail::<_, discr_zentry>(&raw mut (*w).z_index, wp);
         } else {
-            (*wp).flags |= window_pane_flags::PANE_FLOATING;
             tailq_insert_head::<_, discr_zentry>(&raw mut (*w).z_index, wp);
         }
 
@@ -981,6 +980,15 @@ pub unsafe fn window_pane_index(wp: *mut window_pane, i: *mut u32) -> i32 {
     }
 }
 
+/// Whether a pane is floating: the flag is in its layout cell.
+pub unsafe fn window_pane_is_floating(wp: *mut window_pane) -> bool {
+    unsafe {
+        let lc = (*wp).layout_cell;
+
+        !lc.is_null() && (*lc).flags & LAYOUT_CELL_FLOATING != 0
+    }
+}
+
 /// The place of a pane in the stacking order: the number of floating panes in front of it, and one
 /// more for a tiled pane (which is behind all of them). -1 if the pane is not in the window.
 pub unsafe fn window_pane_zindex(wp: *mut window_pane, i: *mut u32) -> i32 {
@@ -990,12 +998,12 @@ pub unsafe fn window_pane_zindex(wp: *mut window_pane, i: *mut u32) -> i32 {
         *i = 0;
         for wq in tailq_foreach::<_, discr_zentry>(&raw mut (*w).z_index).map(NonNull::as_ptr) {
             if wq == wp {
-                if !(*wp).flags.intersects(window_pane_flags::PANE_FLOATING) {
+                if !window_pane_is_floating(wp) {
                     *i += 1;
                 }
                 return 0;
             }
-            if (*wq).flags.intersects(window_pane_flags::PANE_FLOATING) {
+            if window_pane_is_floating(wq) {
                 *i += 1;
             }
         }
@@ -1007,12 +1015,7 @@ pub unsafe fn window_pane_zindex(wp: *mut window_pane, i: *mut u32) -> i32 {
 pub unsafe fn window_count_panes(w: *mut window, with_floating: bool) -> u32 {
     unsafe {
         tailq_foreach::<_, discr_entry>(&raw mut (*w).panes)
-            .filter(|wp| {
-                with_floating
-                    || !(*wp.as_ptr())
-                        .flags
-                        .intersects(window_pane_flags::PANE_FLOATING)
-            })
+            .filter(|wp| with_floating || !window_pane_is_floating(wp.as_ptr()))
             .count() as u32
     }
 }
@@ -1093,7 +1096,7 @@ pub unsafe fn window_pane_printable_flags(wp: *mut window_pane) -> String {
         if (*wp).flags.intersects(window_pane_flags::PANE_ZOOMED) {
             flags.push('Z');
         }
-        if (*wp).flags.intersects(window_pane_flags::PANE_FLOATING) {
+        if window_pane_is_floating(wp) {
             flags.push('F');
         }
         flags

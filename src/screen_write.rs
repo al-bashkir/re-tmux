@@ -223,7 +223,7 @@ unsafe fn screen_write_pane_is_obscured(ctx: *mut screen_write_ctx) -> bool {
 
             let (xoff, yoff) = ((*wp).xoff as i64, (*wp).yoff as i64);
             let (sx, sy) = ((*wp).sx as i64, (*wp).sy as i64);
-            if (*wp).flags.intersects(window_pane_flags::PANE_FLOATING)
+            if window_pane_is_floating(wp)
                 && ((yoff >= byoff && yoff <= byoff + bsy)
                     || (yoff + sy >= byoff && yoff + sy <= byoff + bsy))
                 && ((xoff >= bxoff && xoff <= bxoff + bsx)

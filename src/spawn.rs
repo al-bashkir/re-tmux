@@ -320,6 +320,11 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
                     }
                 }
 
+                if (*sc).flags.intersects(spawn_flags::SPAWN_FLOATING) && !(*new_wp).layout_cell.is_null()
+                {
+                    (*(*new_wp).layout_cell).flags |= LAYOUT_CELL_FLOATING;
+                }
+
                 // If the window is currently zoomed, window_set_active_pane calls window_unzoom,
                 // which copies back the saved_layout_cell. A respawned pane keeps its own.
                 if (*w).flags.intersects(window_flag::ZOOMED) {

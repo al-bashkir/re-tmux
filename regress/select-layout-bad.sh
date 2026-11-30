@@ -1,7 +1,8 @@
 #!/bin/sh
 
 # A layout string that is wrong (with a good checksum) is refused and does not
-# stop the server, also when it has groups of floating cells.
+# stop the server, also when it has a group of cells in angle brackets (the
+# tmux 3.7 floating cells, which are not read).
 
 PATH=/bin:/usr/bin
 TERM=screen

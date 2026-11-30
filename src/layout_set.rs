@@ -126,7 +126,7 @@ unsafe fn layout_first_tiled(w: *mut window) -> *mut window_pane {
     unsafe {
         tailq_foreach::<_, discr_entry>(&raw mut (*w).panes)
             .map(NonNull::as_ptr)
-            .find(|wp| !(**wp).flags.intersects(window_pane_flags::PANE_FLOATING))
+            .find(|wp| !window_pane_is_floating(*wp))
             .unwrap_or(null_mut())
     }
 }
@@ -135,7 +135,7 @@ unsafe fn layout_first_tiled(w: *mut window) -> *mut window_pane {
 unsafe fn layout_next_tiled(mut wp: *mut window_pane) -> *mut window_pane {
     unsafe {
         wp = tailq_next::<_, _, discr_entry>(wp);
-        while !wp.is_null() && (*wp).flags.intersects(window_pane_flags::PANE_FLOATING) {
+        while !wp.is_null() && window_pane_is_floating(wp) {
             wp = tailq_next::<_, _, discr_entry>(wp);
         }
         wp
@@ -178,7 +178,7 @@ pub unsafe fn layout_set_even(w: *mut window, type_: layout_type) {
 
         // Build new leaf cells.
         for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
-            if (*wp).flags.intersects(window_pane_flags::PANE_FLOATING) {
+            if window_pane_is_floating(wp) {
                 continue;
             }
             let lcnew = layout_create_cell(lc);
@@ -299,7 +299,7 @@ pub unsafe fn layout_set_main_h(w: *mut window) {
 
             // Add the remaining panes as children.
             for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
-                if (*wp).flags.intersects(window_pane_flags::PANE_FLOATING)
+                if window_pane_is_floating(wp)
                     || wp == layout_first_tiled(w)
                 {
                     continue;
@@ -397,7 +397,7 @@ pub unsafe fn layout_set_main_h_mirrored(w: *mut window) {
 
             // Add the remaining panes as children.
             for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
-                if (*wp).flags.intersects(window_pane_flags::PANE_FLOATING)
+                if window_pane_is_floating(wp)
                     || wp == layout_first_tiled(w)
                 {
                     continue;
@@ -508,7 +508,7 @@ pub unsafe fn layout_set_main_v(w: *mut window) {
 
             // Add the remaining panes as children.
             for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
-                if (*wp).flags.intersects(window_pane_flags::PANE_FLOATING)
+                if window_pane_is_floating(wp)
                     || wp == layout_first_tiled(w)
                 {
                     continue;
@@ -606,7 +606,7 @@ pub unsafe fn layout_set_main_v_mirrored(w: *mut window) {
 
             // Add the remaining panes as children.
             for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
-                if (*wp).flags.intersects(window_pane_flags::PANE_FLOATING)
+                if window_pane_is_floating(wp)
                     || wp == layout_first_tiled(w)
                 {
                     continue;

@@ -615,7 +615,7 @@ unsafe fn server_client_check_mouse_in_pane(
         let (xoff, yoff) = ((*wp).xoff as i64, (*wp).yoff as i64);
         let (psx, psy) = ((*wp).sx as i64, (*wp).sy as i64);
         let (px, py) = (px as i64, py as i64);
-        let floating = (*wp).flags.intersects(window_pane_flags::PANE_FLOATING);
+        let floating = window_pane_is_floating(wp);
 
         let (sb_w, sb_pad) = if window_pane_show_scrollbar(wp, sb) {
             (

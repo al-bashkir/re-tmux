@@ -1,9 +1,8 @@
 #!/bin/sh
 
-# select-layout reads a group of floating cells in angle brackets after a
-# tiled cell (tmux 3.7 layout strings; tmux 3.8 has another format). A window
-# needs a pane for each cell. The pane of a floating cell takes the size and
-# position of its cell.
+# select-layout does not read a group of floating cells in angle brackets
+# after a tiled cell (the tmux 3.7 layout strings): the layout is refused with
+# an error and the window keeps its layout and its panes.
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -32,17 +31,16 @@ $TMUX new -d -x80 -y24 'sleep 100' || exit 1
 $TMUX set -g status off || exit 1
 $TMUX split-window -d 'sleep 100' || exit 1
 
-# Two panes: one tiled cell and one floating cell.
-$TMUX select-layout "$(layout '80x24,0,0,0<20x10,5,3,1>')" || fail "floating layout refused"
+before=$($TMUX display -p '#{window_layout}')
+err=$($TMUX select-layout "$(layout '80x24,0,0,0<20x10,5,3,1>')" 2>&1) && fail "floating layout accepted"
+case "$err" in
+*"invalid layout"*) ;;
+*) fail "error is '$err'" ;;
+esac
+[ "$($TMUX display -p '#{window_layout}')" = "$before" ] || fail "the layout changed"
 [ "$($TMUX display -p '#{window_panes}')" = 2 ] || fail "panes"
-got=$($TMUX list-panes -F '#{pane_width}x#{pane_height} #{pane_left},#{pane_top}' | tail -1)
-[ "$got" = "20x10 5,3" ] || fail "the floating pane is $got"
-
 got=$($TMUX list-panes -F '#{pane_floating_flag}' | tr '\n' ' ')
-[ "$got" = "0 1 " ] || fail "floating flags are $got"
-
-# One cell too few for the panes.
-$TMUX select-layout "$(layout '80x24,0,0,0')" 2>/dev/null && fail "one cell for two panes"
+[ "$got" = "0 0 " ] || fail "floating flags are $got"
 
 $TMUX kill-server 2>/dev/null
 exit 0

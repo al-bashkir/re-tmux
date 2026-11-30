@@ -1066,7 +1066,7 @@ pub unsafe fn format_cb_pane_floating_flag(ft: *mut format_tree) -> format_table
         let wp = (*ft).wp;
 
         if !wp.is_null() {
-            if (*wp).flags.intersects(window_pane_flags::PANE_FLOATING) {
+            if window_pane_is_floating(wp) {
                 return "1".into();
             }
             return "0".into();

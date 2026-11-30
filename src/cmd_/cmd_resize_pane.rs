@@ -165,7 +165,7 @@ unsafe fn cmd_resize_pane_mouse_update(item: *mut cmdq_item) -> cmd_retval {
             return cmd_retval::CMD_RETURN_NORMAL;
         }
 
-        if !(*wp).flags.intersects(window_pane_flags::PANE_FLOATING) {
+        if !window_pane_is_floating(wp) {
             (*c).tty.mouse_drag_update = Some(cmd_resize_pane_mouse_update_tiled);
             cmd_resize_pane_mouse_update_tiled(c, &raw mut (*event).m);
             return cmd_retval::CMD_RETURN_NORMAL;

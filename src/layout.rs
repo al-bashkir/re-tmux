@@ -32,6 +32,7 @@ pub unsafe fn layout_create_cell(lcparent: *mut layout_cell) -> *mut layout_cell
     unsafe {
         let lc = Box::leak(Box::new(layout_cell {
             type_: layout_type::LAYOUT_WINDOWPANE,
+            flags: 0,
             parent: lcparent,
             sx: u32::MAX,
             sy: u32::MAX,
@@ -64,16 +65,6 @@ pub unsafe fn layout_free_cell(lc: *mut layout_cell) {
                     layout_free_cell(lcchild);
                 }
             }
-            layout_type::LAYOUT_FLOATING => {
-                // A floating layout cell is only used temporarily while select-layout constructs
-                // a layout. Remove the children from the temporary layout, then free the
-                // temporary floating layout cell. Each floating pane has a stub layout.
-                while !tailq_empty(&raw mut (*lc).cells) {
-                    let lcchild = tailq_first(&raw mut (*lc).cells);
-                    tailq_remove(&raw mut (*lc).cells, lcchild);
-                    (*lcchild).parent = null_mut();
-                }
-            }
             layout_type::LAYOUT_WINDOWPANE => {
                 if !(*lc).wp.is_null() {
                     if !(*(*lc).wp).layout_cell.is_null() {
@@ -97,7 +88,6 @@ pub unsafe fn layout_print_cell(lc: *mut layout_cell, hdr: *const u8, n: u32) {
         let type_str = match (*lc).type_ {
             layout_type::LAYOUT_LEFTRIGHT => c"LEFTRIGHT",
             layout_type::LAYOUT_TOPBOTTOM => c"TOPBOTTOM",
-            layout_type::LAYOUT_FLOATING => c"FLOATING",
             layout_type::LAYOUT_WINDOWPANE => c"WINDOWPANE",
         };
 
@@ -116,9 +106,7 @@ pub unsafe fn layout_print_cell(lc: *mut layout_cell, hdr: *const u8, n: u32) {
         );
 
         match (*lc).type_ {
-            layout_type::LAYOUT_LEFTRIGHT
-            | layout_type::LAYOUT_TOPBOTTOM
-            | layout_type::LAYOUT_FLOATING => {
+            layout_type::LAYOUT_LEFTRIGHT | layout_type::LAYOUT_TOPBOTTOM => {
                 for lcchild in tailq_foreach(&raw mut (*lc).cells) {
                     layout_print_cell(lcchild.as_ptr(), hdr, n + 1);
                 }
@@ -160,7 +148,7 @@ pub unsafe fn layout_search_by_border(lc: *mut layout_cell, x: u32, y: u32) -> *
                         return last;
                     }
                 }
-                layout_type::LAYOUT_WINDOWPANE | layout_type::LAYOUT_FLOATING => (),
+                layout_type::LAYOUT_WINDOWPANE => (),
             }
 
             last = lcchild;
@@ -217,9 +205,7 @@ pub unsafe fn layout_fix_zindexes(w: *mut window, lc: *mut layout_cell) {
                     tailq_insert_tail::<_, discr_zentry>(&raw mut (*w).z_index, (*lc).wp);
                 }
             }
-            layout_type::LAYOUT_LEFTRIGHT
-            | layout_type::LAYOUT_TOPBOTTOM
-            | layout_type::LAYOUT_FLOATING => {
+            layout_type::LAYOUT_LEFTRIGHT | layout_type::LAYOUT_TOPBOTTOM => {
                 for lcchild in tailq_foreach(&raw mut (*lc).cells) {
                     layout_fix_zindexes(w, lcchild.as_ptr());
                 }
@@ -340,7 +326,7 @@ pub unsafe fn layout_fix_panes(w: *mut window, skip: *mut window_pane) {
             let mut sx = (*lc).sx;
             let mut sy = (*lc).sy;
 
-            if !(*wp).flags.intersects(window_pane_flags::PANE_FLOATING)
+            if !window_pane_is_floating(wp)
                 && layout_add_horizontal_border(w, lc, status)
             {
                 if status == pane_status::PANE_STATUS_TOP {
@@ -379,9 +365,7 @@ pub unsafe fn layout_count_cells(lc: *mut layout_cell) -> u32 {
     unsafe {
         match (*lc).type_ {
             layout_type::LAYOUT_WINDOWPANE => 1,
-            layout_type::LAYOUT_LEFTRIGHT
-            | layout_type::LAYOUT_TOPBOTTOM
-            | layout_type::LAYOUT_FLOATING => {
+            layout_type::LAYOUT_LEFTRIGHT | layout_type::LAYOUT_TOPBOTTOM => {
                 let mut count = 0;
                 for lcchild in tailq_foreach(&raw mut (*lc).cells) {
                     count += layout_count_cells(lcchild.as_ptr());
@@ -511,17 +495,10 @@ pub unsafe fn layout_destroy_cell(
         // window close is imminent and there is no need to resize anything.
         if lcparent.is_null() {
             if !(*lc).wp.is_null()
-                && !(*(*lc).wp).flags.intersects(window_pane_flags::PANE_FLOATING)
+                && !window_pane_is_floating((*lc).wp)
             {
                 *lcroot = std::ptr::null_mut();
             }
-            layout_free_cell(lc);
-            return;
-        }
-
-        // A floating cell need only be removed from the parent.
-        if (*lcparent).type_ == layout_type::LAYOUT_FLOATING {
-            tailq_remove(&mut (*lcparent).cells, lc);
             layout_free_cell(lc);
             return;
         }
