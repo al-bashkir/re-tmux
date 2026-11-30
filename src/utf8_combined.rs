@@ -51,7 +51,7 @@ pub unsafe fn utf8_is_vs(ud: *const utf8_data) -> bool {
         }
         memcmp(
             &raw const (*ud).data as *const u8 as *const c_void,
-            b"\xef\xbf\x8f\x00" as *const u8 as *const c_void,
+            b"\xef\xb8\x8f\x00" as *const u8 as *const c_void,
             3,
         ) == 0
     }
