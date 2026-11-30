@@ -395,7 +395,7 @@ pub unsafe fn menu_key_cb(c: *mut client, data: *mut c_void, mut event: *mut key
                 if name.is_empty() || name.starts_with('-') {
                     continue;
                 }
-                if (*event).key == (&(*menu).items)[i].key {
+                if ((*event).key & !KEYC_MASK_FLAGS) == (&(*menu).items)[i].key {
                     (*md).choice = i as i32;
                     break 'chosen;
                 }
