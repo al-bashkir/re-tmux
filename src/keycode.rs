@@ -97,7 +97,34 @@ pub enum key_code_mouse_location {
     KEYC_MOUSE_LOCATION_SCROLLBAR_UP,
     KEYC_MOUSE_LOCATION_SCROLLBAR_SLIDER,
     KEYC_MOUSE_LOCATION_SCROLLBAR_DOWN,
+    KEYC_MOUSE_LOCATION_CONTROL0, // keep order
+    KEYC_MOUSE_LOCATION_CONTROL1,
+    KEYC_MOUSE_LOCATION_CONTROL2,
+    KEYC_MOUSE_LOCATION_CONTROL3,
+    KEYC_MOUSE_LOCATION_CONTROL4,
+    KEYC_MOUSE_LOCATION_CONTROL5,
+    KEYC_MOUSE_LOCATION_CONTROL6,
+    KEYC_MOUSE_LOCATION_CONTROL7,
+    KEYC_MOUSE_LOCATION_CONTROL8,
+    KEYC_MOUSE_LOCATION_CONTROL9,
     KEYC_MOUSE_LOCATION_NOWHERE, // end
+}
+
+/// The location of control range number n (0 to 9; C adds n to CONTROL0).
+pub const fn keyc_mouse_location_control(n: u32) -> key_code_mouse_location {
+    use key_code_mouse_location::*;
+    match n {
+        0 => KEYC_MOUSE_LOCATION_CONTROL0,
+        1 => KEYC_MOUSE_LOCATION_CONTROL1,
+        2 => KEYC_MOUSE_LOCATION_CONTROL2,
+        3 => KEYC_MOUSE_LOCATION_CONTROL3,
+        4 => KEYC_MOUSE_LOCATION_CONTROL4,
+        5 => KEYC_MOUSE_LOCATION_CONTROL5,
+        6 => KEYC_MOUSE_LOCATION_CONTROL6,
+        7 => KEYC_MOUSE_LOCATION_CONTROL7,
+        8 => KEYC_MOUSE_LOCATION_CONTROL8,
+        _ => KEYC_MOUSE_LOCATION_CONTROL9,
+    }
 }
 
 /// Put a type in the type bits.
@@ -287,7 +314,7 @@ mod tests {
         ty::KEYC_TYPE_TRIPLECLICK,
     ];
 
-    const LOCATIONS: [loc; 9] = [
+    const LOCATIONS: [loc; 19] = [
         loc::KEYC_MOUSE_LOCATION_PANE,
         loc::KEYC_MOUSE_LOCATION_STATUS,
         loc::KEYC_MOUSE_LOCATION_STATUS_LEFT,
@@ -297,6 +324,16 @@ mod tests {
         loc::KEYC_MOUSE_LOCATION_SCROLLBAR_UP,
         loc::KEYC_MOUSE_LOCATION_SCROLLBAR_SLIDER,
         loc::KEYC_MOUSE_LOCATION_SCROLLBAR_DOWN,
+        loc::KEYC_MOUSE_LOCATION_CONTROL0,
+        loc::KEYC_MOUSE_LOCATION_CONTROL1,
+        loc::KEYC_MOUSE_LOCATION_CONTROL2,
+        loc::KEYC_MOUSE_LOCATION_CONTROL3,
+        loc::KEYC_MOUSE_LOCATION_CONTROL4,
+        loc::KEYC_MOUSE_LOCATION_CONTROL5,
+        loc::KEYC_MOUSE_LOCATION_CONTROL6,
+        loc::KEYC_MOUSE_LOCATION_CONTROL7,
+        loc::KEYC_MOUSE_LOCATION_CONTROL8,
+        loc::KEYC_MOUSE_LOCATION_CONTROL9,
     ];
 
     const BUTTONS: [u32; 10] = [0, 1, 2, 3, 6, 7, 8, 9, 10, 11];
@@ -380,7 +417,7 @@ mod tests {
         keys.sort_unstable();
         keys.dedup();
         assert_eq!(keys.len(), n);
-        assert_eq!(n, 10 * 9 * 10);
+        assert_eq!(n, 10 * 10 * 19);
     }
 
     #[test]

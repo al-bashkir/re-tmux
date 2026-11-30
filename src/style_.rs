@@ -149,6 +149,16 @@ pub unsafe fn style_parse(sy: *mut style, base: *const grid_cell, mut in_: *cons
                         (*sy).range_type = style_range_type::STYLE_RANGE_RIGHT;
                         (*sy).range_argument = 0;
                         style_set_range_string(sy, c!(""));
+                    } else if strcaseeq_(tmp.add(6), "control") {
+                        if found.is_null() {
+                            break 'error;
+                        }
+                        let Ok(n) = strtonum(found, 0, 9) else {
+                            break 'error;
+                        };
+                        (*sy).range_type = style_range_type::STYLE_RANGE_CONTROL;
+                        (*sy).range_argument = n;
+                        style_set_range_string(sy, c!(""));
                     } else if strcaseeq_(tmp.add(6), "pane") {
                         if found.is_null() {
                             break 'error;
@@ -340,6 +350,14 @@ pub unsafe fn style_tostring(sy: *const style) -> *const u8 {
                 tmp = c!("left");
             } else if (*sy).range_type == style_range_type::STYLE_RANGE_RIGHT {
                 tmp = c!("right");
+            } else if (*sy).range_type == style_range_type::STYLE_RANGE_CONTROL {
+                snprintf(
+                    &raw mut b as _,
+                    size_of::<b_type>(),
+                    c"control|%u".as_ptr(),
+                    (*sy).range_argument,
+                );
+                tmp = &raw const b as _;
             } else if (*sy).range_type == style_range_type::STYLE_RANGE_PANE {
                 snprintf(
                     &raw mut b as _,
@@ -518,5 +536,37 @@ pub unsafe fn style_set_scrollbar_style_from_option(sb_style: *mut style, oo: *m
             }
             utf8_set(&raw mut (*sb_style).gc.data, PANE_SCROLLBARS_CHARACTER);
         }
+    }
+}
+
+/// Initialize style ranges.
+pub unsafe fn style_ranges_init(srs: *mut style_ranges) {
+    unsafe {
+        tailq_init(srs);
+    }
+}
+
+/// Free style ranges.
+pub unsafe fn style_ranges_free(srs: *mut style_ranges) {
+    unsafe {
+        for sr in tailq_foreach(srs).map(NonNull::as_ptr) {
+            tailq_remove(srs, sr);
+            free_(sr);
+        }
+    }
+}
+
+/// Get range for position from style ranges.
+pub unsafe fn style_ranges_get_range(srs: *mut style_ranges, x: u32) -> *mut style_range {
+    unsafe {
+        if srs.is_null() {
+            return null_mut();
+        }
+        for sr in tailq_foreach(srs).map(NonNull::as_ptr) {
+            if x >= (*sr).start && x < (*sr).end {
+                return sr;
+            }
+        }
+        null_mut()
     }
 }

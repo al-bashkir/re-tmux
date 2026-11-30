@@ -904,6 +904,7 @@ enum style_range_type {
     STYLE_RANGE_WINDOW,
     STYLE_RANGE_SESSION,
     STYLE_RANGE_USER,
+    STYLE_RANGE_CONTROL,
 }
 
 impl_tailq_entry!(style_range, entry, tailq_entry<style_range>);
@@ -921,6 +922,13 @@ struct style_range {
     entry: tailq_entry<style_range>,
 }
 type style_ranges = tailq_head<style_range>;
+
+/// Ranges connected with a status line.
+#[repr(C)]
+struct style_line_entry {
+    expanded: *mut u8,
+    ranges: style_ranges,
+}
 
 /// Default style width and pad.
 const STYLE_WIDTH_DEFAULT: i32 = -1;
@@ -1287,7 +1295,7 @@ bitflags::bitflags! {
         const PANE_DROP = 0x2;
         const PANE_FOCUSED = 0x4;
         const PANE_VISITED = 0x8;
-        /* 0x10 unused */
+        const PANE_ZOOMED = 0x10;
         /* 0x20 unused */
         const PANE_INPUTOFF = 0x40;
         const PANE_CHANGED = 0x80;
@@ -1353,6 +1361,7 @@ struct window_pane {
     cached_active_gc: grid_cell,
     palette: colour_palette,
     last_theme: client_theme,
+    border_status_line: style_line_entry,
 
     pipe_fd: i32,
     pipe_pid: pid_t,
@@ -2172,11 +2181,6 @@ struct cmd_entry {
 // Status line.
 const STATUS_LINES_LIMIT: usize = 5;
 #[repr(C)]
-struct status_line_entry {
-    expanded: *mut u8,
-    ranges: style_ranges,
-}
-#[repr(C)]
 struct status_line {
     timer: event,
 
@@ -2185,7 +2189,7 @@ struct status_line {
     references: c_int,
 
     style: grid_cell,
-    entries: [status_line_entry; STATUS_LINES_LIMIT],
+    entries: [style_line_entry; STATUS_LINES_LIMIT],
 }
 
 /// Prompt type.

@@ -624,15 +624,24 @@ pub unsafe fn window_redraw_active_switch(w: *mut window, mut wp: *mut window_pa
 
 pub unsafe fn window_get_active_at(w: *mut window, x: u32, y: u32) -> *mut window_pane {
     unsafe {
+        let pane_status: i32 = options_get_number___(&*(*w).options, "pane-border-status");
+
         for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
             if !window_pane_visible(wp) {
                 continue;
             }
             let (xoff, yoff, sx, sy) = window_pane_full_size_offset(wp);
-            if x < xoff || x > xoff.wrapping_add(sx) {
+            // The offsets are signed in C: a pane with a scrollbar on the left may start before 0.
+            let (xoff, yoff) = (xoff as i32 as i64, yoff as i32 as i64);
+            let (x, y, sx, sy) = (x as i64, y as i64, sx as i64, sy as i64);
+            if x < xoff || x > xoff + sx {
                 continue;
             }
-            if y < yoff || y > yoff + sy {
+            if pane_status == pane_status::PANE_STATUS_TOP as i32 {
+                if y <= yoff - 2 || y > yoff + sy - 1 {
+                    continue;
+                }
+            } else if y < yoff || y > yoff + sy {
                 continue;
             }
             return wp;
@@ -700,6 +709,7 @@ pub unsafe fn window_zoom(wp: *mut window_pane) -> i32 {
         if (*w).active != wp {
             window_set_active_pane(w, wp, 1);
         }
+        (*wp).flags |= window_pane_flags::PANE_ZOOMED;
 
         for wp1 in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
             (*wp1).saved_layout_cell = (*wp1).layout_cell;
@@ -729,6 +739,7 @@ pub unsafe fn window_unzoom(w: *mut window, notify: i32) -> i32 {
         for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
             (*wp).layout_cell = (*wp).saved_layout_cell;
             (*wp).saved_layout_cell = null_mut();
+            (*wp).flags &= !window_pane_flags::PANE_ZOOMED;
         }
         layout_fix_panes(w, null_mut());
 
@@ -1038,6 +1049,7 @@ pub unsafe fn window_pane_create(
         window_pane_default_cursor(wp);
 
         screen_init(&raw mut (*wp).status_screen, 1, 1, 0);
+        style_ranges_init(&raw mut (*wp).border_status_line.ranges);
 
         if gethostname(host.as_mut_ptr(), size_of_val(&host)) == 0 {
             screen_set_title(&raw mut (*wp).base, host.as_ptr());
@@ -1092,6 +1104,8 @@ unsafe fn window_pane_destroy(wp: *mut window_pane) {
         free((*wp).shell as _);
         cmd_free_argv((*wp).argc, (*wp).argv);
         colour_palette_free(Some(&mut (*wp).palette));
+        style_ranges_free(&raw mut (*wp).border_status_line.ranges);
+        free_((*wp).border_status_line.expanded);
         free(wp as _);
     }
 }
@@ -2141,5 +2155,36 @@ pub unsafe fn window_pane_send_theme_update(wp: *mut window_pane) {
                 log_debug!("window_pane_send_theme_update: %{} unknown theme", (*wp).id);
             }
         }
+    }
+}
+
+/// Get the range at a position of the pane border status line, if there is one there.
+pub unsafe fn window_pane_border_status_get_range(
+    wp: *mut window_pane,
+    x: u32,
+    y: u32,
+) -> *mut style_range {
+    unsafe {
+        if wp.is_null() {
+            return null_mut();
+        }
+        let srs = &raw mut (*wp).border_status_line.ranges;
+        let w = (*wp).window;
+
+        let pane_status: i32 = options_get_number___(&*(*w).options, "pane-border-status");
+        let line = if pane_status == pane_status::PANE_STATUS_TOP as i32 {
+            (*wp).yoff.wrapping_sub(1)
+        } else if pane_status == pane_status::PANE_STATUS_BOTTOM as i32 {
+            (*wp).yoff + (*wp).sy
+        } else {
+            return null_mut();
+        };
+        if line != y {
+            return null_mut();
+        }
+
+        // The border formats start 2 off but that isn't reflected in the stored bounds of the
+        // range.
+        style_ranges_get_range(srs, x.wrapping_sub((*wp).xoff).wrapping_sub(2))
     }
 }

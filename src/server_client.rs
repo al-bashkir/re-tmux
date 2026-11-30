@@ -605,53 +605,56 @@ unsafe fn server_client_check_mouse_in_pane(
     unsafe {
         let w = (*wp).window;
         let wo = (*w).options;
-        let mut line: u32 = 0;
 
         let sb = options_get_number_(wo, "pane-scrollbars") as i32;
         let sb_pos = options_get_number_(wo, "pane-scrollbars-position") as i32;
         let pane_status = options_get_number_(wo, "pane-border-status") as i32;
 
+        // Positions are signed (like the ints of C): a border can be at -1.
+        let (xoff, yoff) = ((*wp).xoff as i64, (*wp).yoff as i64);
+        let (psx, psy) = ((*wp).sx as i64, (*wp).sy as i64);
+        let (px, py) = (px as i64, py as i64);
+
         let (sb_w, sb_pad) = if window_pane_show_scrollbar(wp, sb) {
             (
-                (*wp).scrollbar_style.width as u32,
-                (*wp).scrollbar_style.pad as u32,
+                (*wp).scrollbar_style.width as i64,
+                (*wp).scrollbar_style.pad as i64,
             )
         } else {
             (0, 0)
         };
-        if pane_status == pane_status::PANE_STATUS_TOP as i32 {
-            line = (*wp).yoff.wrapping_sub(1);
+
+        let pane_status_line = if pane_status == pane_status::PANE_STATUS_TOP as i32 {
+            yoff - 1
         } else if pane_status == pane_status::PANE_STATUS_BOTTOM as i32 {
-            line = (*wp).yoff + (*wp).sy;
-        }
+            yoff + psy
+        } else {
+            -1 // not used
+        };
 
         // Check if point is within the pane or scrollbar.
         if ((pane_status != pane_status::PANE_STATUS_OFF as i32
-            && py != line
-            && py != (*wp).yoff + (*wp).sy)
-            || ((*wp).yoff == 0 && py < (*wp).sy)
-            || (py >= (*wp).yoff && py < (*wp).yoff + (*wp).sy))
-            && ((sb_pos == PANE_SCROLLBARS_RIGHT
-                && px < (*wp).xoff + (*wp).sx + sb_pad + sb_w)
-                || (sb_pos == PANE_SCROLLBARS_LEFT
-                    && px < ((*wp).xoff + (*wp).sx).wrapping_sub(sb_pad).wrapping_sub(sb_w)))
+            && py != pane_status_line
+            && py != yoff + psy)
+            || (yoff == 0 && py < psy)
+            || (py >= yoff && py < yoff + psy))
+            && ((sb_pos == PANE_SCROLLBARS_RIGHT && px < xoff + psx + sb_pad + sb_w)
+                || (sb_pos == PANE_SCROLLBARS_LEFT && px < xoff + psx - sb_pad - sb_w))
         {
             // Check if in the scrollbar.
             if (sb_pos == PANE_SCROLLBARS_RIGHT
-                && (px >= (*wp).xoff + (*wp).sx + sb_pad
-                    && px < (*wp).xoff + (*wp).sx + sb_pad + sb_w))
+                && (px >= xoff + psx + sb_pad && px < xoff + psx + sb_pad + sb_w))
                 || (sb_pos == PANE_SCROLLBARS_LEFT
-                    && (px >= (*wp).xoff.wrapping_sub(sb_pad).wrapping_sub(sb_w)
-                        && px < (*wp).xoff.wrapping_sub(sb_pad)))
+                    && (px >= xoff - sb_pad - sb_w && px < xoff - sb_pad))
             {
                 // Check where inside the scrollbar.
-                let sl_top = (*wp).yoff + (*wp).sb_slider_y;
-                let sl_bottom =
-                    ((*wp).yoff + (*wp).sb_slider_y + (*wp).sb_slider_h).wrapping_sub(1);
+                let slider_y = (*wp).sb_slider_y as i64;
+                let sl_top = yoff + slider_y;
+                let sl_bottom = yoff + slider_y + (*wp).sb_slider_h as i64 - 1;
                 if py < sl_top {
                     KEYC_MOUSE_LOCATION_SCROLLBAR_UP
                 } else if py >= sl_top && py <= sl_bottom {
-                    *sl_mpos = py.wrapping_sub((*wp).sb_slider_y).wrapping_sub((*wp).yoff);
+                    *sl_mpos = (py - slider_y - yoff) as u32;
                     KEYC_MOUSE_LOCATION_SCROLLBAR_SLIDER
                 } else {
                     // py > sl_bottom
@@ -661,26 +664,33 @@ unsafe fn server_client_check_mouse_in_pane(
                 // Must be inside the pane.
                 KEYC_MOUSE_LOCATION_PANE
             }
-        } else if !(*w).flags.intersects(window_flag::ZOOMED) {
-            // Try the pane borders if not zoomed.
+        } else {
+            // Try the pane borders.
             let border = tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).any(|fwp| {
                 let fwp = fwp.as_ptr();
-                (((sb_pos == PANE_SCROLLBARS_RIGHT
-                    && (*fwp).xoff + (*fwp).sx + sb_pad + sb_w == px)
-                    || (sb_pos == PANE_SCROLLBARS_LEFT && (*fwp).xoff + (*fwp).sx == px))
-                    && (*fwp).yoff <= 1 + py
-                    && (*fwp).yoff + (*fwp).sy >= py)
-                    || ((*fwp).yoff + (*fwp).sy == py
-                        && (*fwp).xoff <= 1 + px
-                        && (*fwp).xoff + (*fwp).sx >= px)
+                if (*w).flags.intersects(window_flag::ZOOMED)
+                    && !(*fwp).flags.intersects(window_pane_flags::PANE_ZOOMED)
+                {
+                    return false;
+                }
+                let (fxoff, fyoff) = ((*fwp).xoff as i64, (*fwp).yoff as i64);
+                let (fsx, fsy) = ((*fwp).sx as i64, (*fwp).sy as i64);
+                let bdr_top = fyoff - 1;
+                let bdr_bottom = fyoff + fsy;
+                let bdr_right = if sb_pos == PANE_SCROLLBARS_LEFT {
+                    fxoff + fsx
+                } else {
+                    // PANE_SCROLLBARS_RIGHT or none.
+                    fxoff + fsx + sb_pad + sb_w
+                };
+                (py >= fyoff - 1 && py <= fyoff + fsy && px == bdr_right)
+                    || (px >= fxoff - 1 && px <= fxoff + fsx && (py == bdr_bottom || py == bdr_top))
             });
             if border {
                 KEYC_MOUSE_LOCATION_BORDER
             } else {
                 KEYC_MOUSE_LOCATION_NOWHERE
             }
-        } else {
-            KEYC_MOUSE_LOCATION_NOWHERE
         }
     }
 }
@@ -878,7 +888,13 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                         loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS;
                     }
                     style_range_type::STYLE_RANGE_USER => {
+                        log_debug!("mouse range: user");
                         loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS;
+                    }
+                    style_range_type::STYLE_RANGE_CONTROL => {
+                        let n = (*sr).argument; // parsing keeps this < 10
+                        log_debug!("mouse range: control {}", n);
+                        loc = keyc_mouse_location_control(n);
                     }
                 }
             }
@@ -930,6 +946,10 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                 if loc == key_code_mouse_location::KEYC_MOUSE_LOCATION_PANE {
                     log_debug!("mouse {},{} on pane %%{}", x, y, (*wp).id);
                 } else if loc == key_code_mouse_location::KEYC_MOUSE_LOCATION_BORDER {
+                    let sr = window_pane_border_status_get_range(wp, px, py);
+                    if !sr.is_null() {
+                        loc = keyc_mouse_location_control((*sr).argument);
+                    }
                     log_debug!("mouse on pane %%{} border", (*wp).id);
                 } else if matches!(
                     loc,

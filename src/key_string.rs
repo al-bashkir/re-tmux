@@ -56,6 +56,16 @@ macro_rules! KEYC_MOUSE_STRING {
             KEYC_MOUSE_ENTRY!(concat!($s, "ScrollbarSlider"), $t, 0, KEYC_MOUSE_LOCATION_SCROLLBAR_SLIDER),
             KEYC_MOUSE_ENTRY!(concat!($s, "ScrollbarDown"), $t, 0, KEYC_MOUSE_LOCATION_SCROLLBAR_DOWN),
             KEYC_MOUSE_ENTRY!(concat!($s, "Border"), $t, 0, KEYC_MOUSE_LOCATION_BORDER),
+            KEYC_MOUSE_ENTRY!(concat!($s, "Control0"), $t, 0, KEYC_MOUSE_LOCATION_CONTROL0),
+            KEYC_MOUSE_ENTRY!(concat!($s, "Control1"), $t, 0, KEYC_MOUSE_LOCATION_CONTROL1),
+            KEYC_MOUSE_ENTRY!(concat!($s, "Control2"), $t, 0, KEYC_MOUSE_LOCATION_CONTROL2),
+            KEYC_MOUSE_ENTRY!(concat!($s, "Control3"), $t, 0, KEYC_MOUSE_LOCATION_CONTROL3),
+            KEYC_MOUSE_ENTRY!(concat!($s, "Control4"), $t, 0, KEYC_MOUSE_LOCATION_CONTROL4),
+            KEYC_MOUSE_ENTRY!(concat!($s, "Control5"), $t, 0, KEYC_MOUSE_LOCATION_CONTROL5),
+            KEYC_MOUSE_ENTRY!(concat!($s, "Control6"), $t, 0, KEYC_MOUSE_LOCATION_CONTROL6),
+            KEYC_MOUSE_ENTRY!(concat!($s, "Control7"), $t, 0, KEYC_MOUSE_LOCATION_CONTROL7),
+            KEYC_MOUSE_ENTRY!(concat!($s, "Control8"), $t, 0, KEYC_MOUSE_LOCATION_CONTROL8),
+            KEYC_MOUSE_ENTRY!(concat!($s, "Control9"), $t, 0, KEYC_MOUSE_LOCATION_CONTROL9),
         ]
     };
 }
@@ -85,6 +95,16 @@ macro_rules! KEYC_MOUSE_STRING_I {
             KEYC_MOUSE_ENTRY!(concat!($s, $i, "ScrollbarSlider"), $t, $i, KEYC_MOUSE_LOCATION_SCROLLBAR_SLIDER),
             KEYC_MOUSE_ENTRY!(concat!($s, $i, "ScrollbarDown"), $t, $i, KEYC_MOUSE_LOCATION_SCROLLBAR_DOWN),
             KEYC_MOUSE_ENTRY!(concat!($s, $i, "Border"), $t, $i, KEYC_MOUSE_LOCATION_BORDER),
+            KEYC_MOUSE_ENTRY!(concat!($s, $i, "Control0"), $t, $i, KEYC_MOUSE_LOCATION_CONTROL0),
+            KEYC_MOUSE_ENTRY!(concat!($s, $i, "Control1"), $t, $i, KEYC_MOUSE_LOCATION_CONTROL1),
+            KEYC_MOUSE_ENTRY!(concat!($s, $i, "Control2"), $t, $i, KEYC_MOUSE_LOCATION_CONTROL2),
+            KEYC_MOUSE_ENTRY!(concat!($s, $i, "Control3"), $t, $i, KEYC_MOUSE_LOCATION_CONTROL3),
+            KEYC_MOUSE_ENTRY!(concat!($s, $i, "Control4"), $t, $i, KEYC_MOUSE_LOCATION_CONTROL4),
+            KEYC_MOUSE_ENTRY!(concat!($s, $i, "Control5"), $t, $i, KEYC_MOUSE_LOCATION_CONTROL5),
+            KEYC_MOUSE_ENTRY!(concat!($s, $i, "Control6"), $t, $i, KEYC_MOUSE_LOCATION_CONTROL6),
+            KEYC_MOUSE_ENTRY!(concat!($s, $i, "Control7"), $t, $i, KEYC_MOUSE_LOCATION_CONTROL7),
+            KEYC_MOUSE_ENTRY!(concat!($s, $i, "Control8"), $t, $i, KEYC_MOUSE_LOCATION_CONTROL8),
+            KEYC_MOUSE_ENTRY!(concat!($s, $i, "Control9"), $t, $i, KEYC_MOUSE_LOCATION_CONTROL9),
         ]
     };
 }
@@ -104,10 +124,10 @@ macro_rules! KEYC_MOUSE_STRING11 {
     };
 }
 
-static KEY_STRING_TABLE: [key_string_table_entry; 664] = const {
+static KEY_STRING_TABLE: [key_string_table_entry; 1314] = const {
     let mut out_i: usize = 0;
-    let mut out: [key_string_table_entry; 664] =
-        [key_string_table_entry { string: "", key: 0 }; 664];
+    let mut out: [key_string_table_entry; 1314] =
+        [key_string_table_entry { string: "", key: 0 }; 1314];
 
     let function_keys = [
         key_string_table_entry::new("F1", keyc::KEYC_F1 as u64 | KEYC_IMPLIED_META),
@@ -601,7 +621,7 @@ mod tests {
     ];
     const WHEEL_TYPES: [(&str, u64); 2] = [("WheelDown", 8), ("WheelUp", 9)];
     const BUTTONS: [u64; 9] = [1, 2, 3, 6, 7, 8, 9, 10, 11];
-    const LOCATIONS: [(&str, u64); 9] = [
+    const LOCATIONS: [(&str, u64); 19] = [
         ("Pane", 0),
         ("Status", 1),
         ("StatusLeft", 2),
@@ -611,6 +631,16 @@ mod tests {
         ("ScrollbarUp", 6),
         ("ScrollbarSlider", 7),
         ("ScrollbarDown", 8),
+        ("Control0", 9),
+        ("Control1", 10),
+        ("Control2", 11),
+        ("Control3", 12),
+        ("Control4", 13),
+        ("Control5", 14),
+        ("Control6", 15),
+        ("Control7", 16),
+        ("Control8", 17),
+        ("Control9", 18),
     ];
 
     fn parse(s: &str) -> key_code {
@@ -664,7 +694,7 @@ mod tests {
             }
         }
         // All of them are in the table and nothing else is a mouse key there.
-        assert_eq!(n, 9 * (7 * 9 + 2));
+        assert_eq!(n, 19 * (7 * 9 + 2));
         assert_eq!(
             KEY_STRING_TABLE.iter().filter(|e| KEYC_IS_MOUSE(e.key)).count(),
             n

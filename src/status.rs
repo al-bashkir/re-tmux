@@ -280,22 +280,7 @@ pub unsafe fn status_get_range(c: *mut client, x: u32, y: u32) -> *mut style_ran
         if y >= (*sl).entries.len() as u32 {
             return null_mut();
         }
-        for sr in tailq_foreach(&raw mut (*sl).entries[y as usize].ranges).map(NonNull::as_ptr) {
-            if x >= (*sr).start && x < (*sr).end {
-                return sr;
-            }
-        }
-        null_mut()
-    }
-}
-
-/// Free all ranges.
-unsafe fn status_free_ranges(srs: *mut style_ranges) {
-    unsafe {
-        for sr in tailq_foreach(srs).map(NonNull::as_ptr) {
-            tailq_remove(srs, sr);
-            free_(sr);
-        }
+        style_ranges_get_range(&raw mut (*sl).entries[y as usize].ranges, x)
     }
 }
 
@@ -332,7 +317,7 @@ pub unsafe fn status_init(c: *mut client) {
         let sl = &raw mut (*c).status;
 
         for i in 0..(*sl).entries.len() {
-            tailq_init(&raw mut (*sl).entries[i].ranges);
+            style_ranges_init(&raw mut (*sl).entries[i].ranges);
         }
 
         screen_init(&raw mut (*sl).screen, (*c).tty.sx, 1, 0);
@@ -346,7 +331,7 @@ pub unsafe fn status_free(c: *mut client) {
         let sl = &raw mut (*c).status;
 
         for i in 0..(*sl).entries.len() {
-            status_free_ranges(&raw mut (*sl).entries[i].ranges);
+            style_ranges_free(&raw mut (*sl).entries[i].ranges);
             free_((*sl).entries[i].expanded);
         }
 
@@ -366,7 +351,7 @@ pub unsafe fn status_free(c: *mut client) {
 pub unsafe fn status_redraw(c: *mut client) -> i32 {
     unsafe {
         let sl = &raw mut (*c).status;
-        // status_line_entry *sle;
+        // style_line_entry *sle;
         let s = (*c).session;
         let mut ctx: screen_write_ctx = zeroed();
         let mut gc: grid_cell = zeroed();
@@ -465,7 +450,7 @@ pub unsafe fn status_redraw(c: *mut client) -> i32 {
                 }
                 screen_write_cursormove(&raw mut ctx, 0, i as i32, 0);
 
-                status_free_ranges(&raw mut (*sle).ranges);
+                style_ranges_free(&raw mut (*sle).ranges);
                 format_draw(
                     &raw mut ctx,
                     &raw mut gc,

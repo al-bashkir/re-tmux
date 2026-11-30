@@ -565,18 +565,22 @@ pub unsafe fn screen_redraw_make_pane_status(
         gc.attr &= !grid_attr::GRID_ATTR_CHARSET;
 
         screen_write_cursormove(ctx.as_mut_ptr(), 0, 0, 0);
+        let sle = &raw mut (*wp).border_status_line;
+        style_ranges_free(&raw mut (*sle).ranges);
         format_draw(
             ctx.as_mut_ptr(),
             &raw mut gc,
             width,
             &cstr_to_str(expanded),
-            null_mut(),
+            &raw mut (*sle).ranges,
             0,
         );
-        screen_write_stop(ctx.as_mut_ptr());
 
-        free_(expanded);
+        screen_write_stop(ctx.as_mut_ptr());
         format_free(ft);
+
+        free_((*sle).expanded);
+        (*sle).expanded = expanded;
 
         if grid_compare((*wp).status_screen.grid, old.grid) == 0 {
             screen_free(&raw mut old);
