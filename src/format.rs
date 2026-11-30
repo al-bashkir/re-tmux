@@ -103,6 +103,7 @@ bitflags::bitflags! {
         const FORMAT_NOT = 0x80000;
         const FORMAT_NOT_NOT = 0x100000;
         const FORMAT_REPEAT = 0x200000;
+        const FORMAT_QUOTE_ARGUMENTS = 0x400000;
     }
 }
 
@@ -3808,6 +3809,11 @@ fn format_find(
             found = format_quote_style(saved);
             free_(saved);
         }
+        if modifiers.intersects(format_modifiers::FORMAT_QUOTE_ARGUMENTS) {
+            saved = found;
+            found = args_escape(saved);
+            free_(saved);
+        }
         found
     }
 }
@@ -4875,6 +4881,8 @@ pub unsafe fn format_replace(
                                     || !strchr(*(*fm).argv, b'h' as i32).is_null()
                                 {
                                     modifiers |= format_modifiers::FORMAT_QUOTE_STYLE;
+                                } else if !strchr(*(*fm).argv, b'a' as i32).is_null() {
+                                    modifiers |= format_modifiers::FORMAT_QUOTE_ARGUMENTS;
                                 }
                             }
                             b'E' => modifiers |= format_modifiers::FORMAT_EXPAND,
