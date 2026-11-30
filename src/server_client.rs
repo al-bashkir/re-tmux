@@ -2214,16 +2214,6 @@ pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void
                     (*event).key = key;
                 }
 
-                // Handle theme reporting keys.
-                if key == keyc::KEYC_REPORT_LIGHT_THEME as u64 {
-                    server_client_report_theme(c, client_theme::THEME_LIGHT);
-                    break 'out;
-                }
-                if key == keyc::KEYC_REPORT_DARK_THEME as u64 {
-                    server_client_report_theme(c, client_theme::THEME_DARK);
-                    break 'out;
-                }
-
                 // Find affected pane.
                 if !KEYC_IS_MOUSE(key)
                     || cmd_find_from_mouse(&raw mut fs, m, cmd_find_flags::empty()) != 0
@@ -2467,6 +2457,16 @@ pub unsafe fn server_client_handle_key(c: *mut client, event: *mut key_event) ->
 
         // Check the client is good to accept input.
         if s.is_null() || (*c).flags.intersects(CLIENT_UNATTACHEDFLAGS) {
+            return 0;
+        }
+
+        // Handle theme reporting keys before overlays so they work even when a popup is open.
+        if (*event).key == keyc::KEYC_REPORT_LIGHT_THEME as u64 {
+            server_client_report_theme(c, client_theme::THEME_LIGHT);
+            return 0;
+        }
+        if (*event).key == keyc::KEYC_REPORT_DARK_THEME as u64 {
+            server_client_report_theme(c, client_theme::THEME_DARK);
             return 0;
         }
 
