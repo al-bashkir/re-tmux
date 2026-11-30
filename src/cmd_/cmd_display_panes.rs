@@ -108,7 +108,8 @@ unsafe fn cmd_display_panes_draw_pane(ctx: *mut screen_redraw_ctx, wp: *mut wind
             }
             let mut buf = [0i8; 16];
             let bufsize = 16;
-            let mut len: usize = xsnprintf_!(&raw mut buf as _, bufsize, "{}", pane).unwrap() as _;
+            // xsnprintf_! counts the terminating NUL, C's xsnprintf does not.
+            let mut len: usize = xsnprintf_!(&raw mut buf as _, bufsize, "{}", pane).unwrap() - 1;
 
             if (sx as usize) < len {
                 return;
@@ -130,7 +131,7 @@ unsafe fn cmd_display_panes_draw_pane(ctx: *mut screen_redraw_ctx, wp: *mut wind
             let mut rbuf = [0i8; 16];
             let mut lbuf = [0i8; 16];
             let rlen: usize =
-                xsnprintf_!(&raw mut rbuf as _, bufsize, "{}x{}", (*wp).sx, (*wp).sy).unwrap() as _;
+                xsnprintf_!(&raw mut rbuf as _, bufsize, "{}x{}", (*wp).sx, (*wp).sy).unwrap() - 1;
             let llen: usize = if pane > 9 && pane < 35 {
                 xsnprintf_!(
                     &raw mut lbuf as _,
@@ -138,7 +139,8 @@ unsafe fn cmd_display_panes_draw_pane(ctx: *mut screen_redraw_ctx, wp: *mut wind
                     "{}",
                     (b'a' as u32 + (pane - 10)) as u8 as char,
                 )
-                .unwrap() as _
+                .unwrap()
+                    - 1
             } else {
                 0
             };
