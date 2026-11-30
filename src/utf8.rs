@@ -534,7 +534,7 @@ pub unsafe fn utf8_strvis(
     mut src: *const u8,
     len: usize,
     flag: vis_flags,
-) -> i32 {
+) -> usize {
     unsafe {
         let mut ud: utf8_data = zeroed();
         let start = dst;
@@ -544,8 +544,11 @@ pub unsafe fn utf8_strvis(
         while src < end {
             more = utf8_open(&raw mut ud, *src);
             if more == utf8_state::UTF8_MORE {
-                src = src.add(1);
-                while src < end && more == utf8_state::UTF8_MORE {
+                loop {
+                    src = src.add(1);
+                    if src >= end || more != utf8_state::UTF8_MORE {
+                        break;
+                    }
                     more = utf8_append(&raw mut ud, *src);
                 }
                 if more == utf8_state::UTF8_DONE {
@@ -575,7 +578,7 @@ pub unsafe fn utf8_strvis(
             src = src.add(1);
         }
         *dst = b'\0';
-        (dst.addr() - start.addr()) as i32
+        dst.addr() - start.addr()
     }
 }
 
@@ -588,8 +591,11 @@ pub unsafe fn utf8_strvis_(dst: &mut Vec<u8>, mut src: *const u8, len: usize, fl
         while src < end {
             more = utf8_open(&raw mut ud, *src);
             if more == utf8_state::UTF8_MORE {
-                src = src.add(1);
-                while src < end && more == utf8_state::UTF8_MORE {
+                loop {
+                    src = src.add(1);
+                    if src >= end || more != utf8_state::UTF8_MORE {
+                        break;
+                    }
                     more = utf8_append(&raw mut ud, *src);
                 }
                 if more == utf8_state::UTF8_DONE {
@@ -616,12 +622,12 @@ pub unsafe fn utf8_strvis_(dst: &mut Vec<u8>, mut src: *const u8, len: usize, fl
     }
 }
 
-pub unsafe fn utf8_stravis(dst: *mut *mut u8, src: *const u8, flag: vis_flags) -> i32 {
+pub unsafe fn utf8_stravis(dst: *mut *mut u8, src: *const u8, flag: vis_flags) -> usize {
     unsafe {
         let buf = xreallocarray(null_mut(), 4, strlen(src) + 1);
         let len = utf8_strvis(buf.as_ptr().cast(), src, strlen(src), flag);
 
-        *dst = xrealloc(buf.as_ptr(), len as usize + 1).as_ptr().cast();
+        *dst = xrealloc(buf.as_ptr(), len + 1).as_ptr().cast();
         len
     }
 }
@@ -640,12 +646,12 @@ pub unsafe fn utf8_stravisx(
     src: *const u8,
     srclen: usize,
     flag: vis_flags,
-) -> i32 {
+) -> usize {
     unsafe {
         let buf = xreallocarray(null_mut(), 4, srclen + 1);
         let len = utf8_strvis(buf.as_ptr().cast(), src, srclen, flag);
 
-        *dst = xrealloc(buf.as_ptr(), len as usize + 1).as_ptr().cast();
+        *dst = xrealloc(buf.as_ptr(), len + 1).as_ptr().cast();
         len
     }
 }
@@ -924,6 +930,36 @@ pub unsafe fn utf8_cstrhas(s: *const u8, ud: *const utf8_data) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// utf8_strvis and utf8_strvis_ keep complete UTF-8 characters and encode the rest.
+    #[test]
+    fn strvis_keeps_utf8_characters() {
+        let flag = vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE;
+        // SAFETY: both locale names are NUL-terminated.
+        unsafe {
+            if crate::libc::setlocale(crate::libc::LC_CTYPE, c!("C.UTF-8")).is_null() {
+                crate::libc::setlocale(crate::libc::LC_CTYPE, c!("en_US.UTF-8"));
+            }
+        }
+        for (src, want) in [
+            ("a\u{e9}b", "a\u{e9}b"),
+            ("x\u{4e2d}\u{6587}y", "x\u{4e2d}\u{6587}y"),
+            ("\u{1f600}!", "\u{1f600}!"),
+            ("a\x1bb", "a\\033b"),
+            ("\u{4e2d}\x1b", "\u{4e2d}\\033"),
+        ] {
+            let src = format!("{src}\0");
+            let mut buf = vec![0u8; src.len() * 4 + 1];
+            // SAFETY: src ends with NUL and buf has room for four bytes per input byte.
+            let n = unsafe { utf8_strvis(buf.as_mut_ptr(), src.as_ptr(), src.len() - 1, flag) };
+            assert_eq!(&buf[..n], want.as_bytes(), "{want:?}");
+
+            let mut v = Vec::new();
+            // SAFETY: src ends with NUL.
+            unsafe { utf8_strvis_(&mut v, src.as_ptr(), src.len() - 1, flag) };
+            assert_eq!(v, want.as_bytes(), "{want:?}");
+        }
+    }
 
     #[test]
     fn width_entry_character_and_number() {
