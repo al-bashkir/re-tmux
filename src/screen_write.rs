@@ -2634,8 +2634,12 @@ pub(crate) unsafe fn screen_write_sixelimage(
         let cy: u32 = (*s).cy;
         let new: *mut sixel_image;
 
+        if screen_size_y(s) == 1 {
+            return;
+        }
+
         let (mut x, mut y) = sixel_size_in_cells(&*si);
-        if x > screen_size_x(s) || y > screen_size_y(s) {
+        if x > screen_size_x(s) || y > screen_size_y(s) - 1 {
             if x > screen_size_x(s) - cx {
                 sx = screen_size_x(s) - cx;
             } else {
@@ -2648,20 +2652,19 @@ pub(crate) unsafe fn screen_write_sixelimage(
             }
             new = sixel_scale(si, 0, 0, 0, y - sy, sx, sy, 1);
             sixel_free(si);
-            si = new;
-
             // Bail out if the image cannot be scaled.
-            if si.is_null() {
+            if new.is_null() {
                 return;
             }
             #[expect(unused_assignments)]
             {
-                (x, y) = sixel_size_in_cells(&*si);
+                (x, y) = sixel_size_in_cells(&*new);
             }
+            si = new;
         }
 
         sy = screen_size_y(s) - cy;
-        if sy < y {
+        if sy <= y {
             let lines = y - sy + 1;
             if image_scroll_up(s, lines) && !(*ctx).wp.is_null() {
                 (*(*ctx).wp).flags |= window_pane_flags::PANE_REDRAW;
