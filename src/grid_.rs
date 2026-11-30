@@ -1750,6 +1750,37 @@ pub unsafe fn grid_unwrap_position(
     }
 }
 
+/// Check if character is in set. For a tab (when the set has a tab) this is the number of cells left in the tab.
+pub unsafe fn grid_in_set(gd: *mut grid, px: u32, py: u32, set: *const u8) -> u32 {
+    unsafe {
+        let mut gc: grid_cell = zeroed();
+        let mut tmp_gc: grid_cell = zeroed();
+
+        grid_get_cell(gd, px, py, &raw mut gc);
+        if !strchr(set, b'\t' as i32).is_null() {
+            if gc.flags.intersects(grid_flag::PADDING) {
+                let mut pxx = px;
+                loop {
+                    pxx = pxx.saturating_sub(1);
+                    grid_get_cell(gd, pxx, py, &raw mut tmp_gc);
+                    if !(pxx > 0 && tmp_gc.flags.intersects(grid_flag::PADDING)) {
+                        break;
+                    }
+                }
+                if tmp_gc.flags.intersects(grid_flag::TAB) {
+                    return (tmp_gc.data.width as u32).saturating_sub(px - pxx);
+                }
+            } else if gc.flags.intersects(grid_flag::TAB) {
+                return gc.data.width as u32;
+            }
+        }
+        if gc.flags.intersects(grid_flag::PADDING) {
+            return 0;
+        }
+        utf8_cstrhas(set, &raw mut gc.data) as u32
+    }
+}
+
 /// Get length of line
 pub unsafe fn grid_line_length(gd: *mut grid, py: u32) -> u32 {
     unsafe {
