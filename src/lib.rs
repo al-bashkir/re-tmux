@@ -239,6 +239,8 @@ const TMUX_CONF: &str = env_or!(
     "/etc/tmux.conf:~/.tmux.conf:$XDG_CONFIG_HOME/tmux/tmux.conf:~/.config/tmux/tmux.conf"
 );
 const TMUX_SOCK: &str = env_or!("TMUX_SOCK", "$TMUX_TMPDIR:/tmp/");
+/// Mode bits that must not be set on the socket directory (default o+rwx).
+const TMUX_SOCK_PERM: ::libc::mode_t = 7;
 const TMUX_TERM: &str = env_or!("TMUX_TERM", "screen");
 const TMUX_LOCK_CMD: &str = env_or!("TMUX_LOCK_CMD", "lock -np");
 

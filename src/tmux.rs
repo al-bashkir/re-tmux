@@ -20,7 +20,7 @@ use crate::compat::getopt::{OPTARG, OPTIND, getopt};
 use crate::compat::{S_ISDIR, fdforkpty::getptmfd, getprogname::getprogname};
 use crate::libc::{
     CLOCK_MONOTONIC, CLOCK_REALTIME, CODESET, EEXIST, F_GETFL, F_SETFL, LC_CTYPE, LC_TIME,
-    O_NONBLOCK, S_IRWXO, S_IRWXU, X_OK, access, clock_gettime, fcntl, getpwuid, getuid, lstat,
+    O_NONBLOCK, S_IRWXU, X_OK, access, clock_gettime, fcntl, getpwuid, getuid, lstat,
     mkdir, nl_langinfo, setlocale, stat, strchr, strcspn, strerror, strncmp, strrchr, timespec,
 };
 use crate::*;
@@ -250,7 +250,7 @@ unsafe fn make_label(mut label: *const u8, cause: *mut *mut u8) -> *const u8 {
                 *cause = format_nul!("{} is not a directory", _s(base));
                 break 'fail;
             }
-            if sb.st_uid != uid || (sb.st_mode & S_IRWXO) != 0 {
+            if sb.st_uid != uid || (sb.st_mode & TMUX_SOCK_PERM) != 0 {
                 *cause = format_nul!("directory {} has unsafe permissions", _s(base));
                 break 'fail;
             }
