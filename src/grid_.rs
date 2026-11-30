@@ -88,7 +88,7 @@ unsafe fn grid_need_extended_cell(gce: *const grid_cell_entry, gc: *const grid_c
         if (*gc).attr.bits() > 0xff {
             return true;
         }
-        if (*gc).data.size != 1 || (*gc).data.width != 1 {
+        if (*gc).data.size > 1 || (*gc).data.width > 1 {
             return true;
         }
         if ((*gc).fg & COLOUR_FLAG_RGB != 0) || ((*gc).bg & COLOUR_FLAG_RGB != 0) {
@@ -99,6 +99,9 @@ unsafe fn grid_need_extended_cell(gce: *const grid_cell_entry, gc: *const grid_c
             return true;
         }
         if (*gc).link != 0 {
+            return true;
+        }
+        if (*gc).flags.intersects(grid_flag::TAB) {
             return true;
         }
         false
@@ -138,12 +141,16 @@ unsafe fn grid_extended_cell(
         }
         (*gl).flags |= grid_line_flag::EXTENDED;
 
-        let mut uc = MaybeUninit::<utf8_char>::uninit();
-        let uc = uc.as_mut_ptr();
-        utf8_from_data(&raw const (*gc).data, uc);
+        let uc = if (*gc).flags.intersects(grid_flag::TAB) {
+            (*gc).data.width as utf8_char
+        } else {
+            let mut uc = MaybeUninit::<utf8_char>::uninit();
+            utf8_from_data(&raw const (*gc).data, uc.as_mut_ptr());
+            uc.assume_init()
+        };
 
         let gee = &mut *(*gl).extddata.offset((*gce).union_.offset as isize);
-        gee.data = *uc;
+        gee.data = uc;
         gee.attr = (*gc).attr.bits();
         gee.flags = flags.bits();
         gee.fg = (*gc).fg;
@@ -280,6 +287,20 @@ pub unsafe fn grid_cells_equal(gc1: *const grid_cell, gc2: *const grid_cell) -> 
             (*gc2).data.data.as_ptr().cast(),
             (*gc1).data.size as usize,
         ) == 0
+    }
+}
+
+/// Set grid cell to a tab.
+pub unsafe fn grid_set_tab(gc: *mut grid_cell, width: u32) {
+    unsafe {
+        (*gc).data = zeroed();
+        (*gc).flags |= grid_flag::TAB;
+        // A tab is never wider than the data buffer, clamp so a bad width cannot overrun it.
+        let width = (width as usize).min((*gc).data.data.len());
+        (*gc).data.width = width as u8;
+        (*gc).data.size = width as u8;
+        (*gc).data.have = width as u8;
+        (&mut (*gc).data.data)[..width].fill(b' ');
     }
 }
 
@@ -551,7 +572,12 @@ unsafe fn grid_get_cell1(gl: *mut grid_line, px: c_uint, gc: *mut grid_cell) {
                 (*gc).bg = (*gee).bg;
                 (*gc).us = (*gee).us;
                 (*gc).link = (*gee).link;
-                (*gc).data = utf8_to_data((*gee).data);
+
+                if (*gc).flags.intersects(grid_flag::TAB) {
+                    grid_set_tab(gc, (*gee).data);
+                } else {
+                    (*gc).data = utf8_to_data((*gee).data);
+                }
             }
             return;
         }
@@ -1249,14 +1275,19 @@ pub unsafe fn grid_string_cells(
                 codelen = 0;
             }
 
-            data = &raw const gc.data.data as *const u8;
-            size = gc.data.size as usize;
-            if flags.intersects(grid_string_flags::GRID_STRING_ESCAPE_SEQUENCES)
-                && size == 1
-                && *data == b'\\'
-            {
-                data = c!("\\\\");
-                size = 2;
+            if gc.flags.intersects(grid_flag::TAB) {
+                data = c!("\t");
+                size = 1;
+            } else {
+                data = &raw const gc.data.data as *const u8;
+                size = gc.data.size as usize;
+                if flags.intersects(grid_string_flags::GRID_STRING_ESCAPE_SEQUENCES)
+                    && size == 1
+                    && *data == b'\\'
+                {
+                    data = c!("\\\\");
+                    size = 2;
+                }
             }
 
             while len < off + size + codelen + 1 {

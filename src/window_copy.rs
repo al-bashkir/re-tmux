@@ -3526,6 +3526,10 @@ pub unsafe fn window_copy_search_compare(
         grid_get_cell(sgd, spx, 0, &raw mut sgc);
         let sud = &raw const sgc.data;
 
+        if (*sud).data[0] == b'\t' && (*sud).size == 1 && gc.flags.intersects(grid_flag::TAB) {
+            return true;
+        }
+
         if (*ud).size != (*sud).size || (*ud).width != (*sud).width {
             return false;
         }
@@ -3794,6 +3798,11 @@ pub unsafe fn window_copy_cellstring(
             *size = 1;
             *allocated = 0;
             return (&raw mut (*gce).union_.data.data).cast();
+        }
+        if (*gce).flags.intersects(grid_flag::TAB) {
+            *size = 1;
+            *allocated = 0;
+            return c!("\t") as *mut u8;
         }
 
         let ud = utf8_to_data((*(*gl).extddata.add((*gce).union_.offset as usize)).data);
@@ -4766,7 +4775,11 @@ pub unsafe fn window_copy_match_at_cursor(data: *mut window_copy_mode_data) -> O
             let px = at - (py * sx);
 
             grid_get_cell(gd, px, (*gd).hsize + py - (*data).oy, &raw mut gc);
-            buf.extend(gc.data.initialized_slice());
+            if gc.flags.intersects(grid_flag::TAB) {
+                buf.push(b'\t');
+            } else {
+                buf.extend(gc.data.initialized_slice());
+            }
         }
         Some(String::from_utf8_lossy(&buf).into_owned())
     }
@@ -5606,7 +5619,11 @@ pub unsafe fn window_copy_copy_line(
                 if gc.flags.intersects(grid_flag::PADDING) {
                     continue;
                 }
-                utf8_copy(&raw mut ud, &raw mut gc.data);
+                if gc.flags.intersects(grid_flag::TAB) {
+                    utf8_set(&raw mut ud, b'\t');
+                } else {
+                    utf8_copy(&raw mut ud, &raw mut gc.data);
+                }
                 if ud.size == 1 && gc.attr.intersects(grid_attr::GRID_ATTR_CHARSET) {
                     let s = tty_acs_get(null_mut(), ud.data[0]);
                     if !s.is_null() && strlen(s) <= UTF8_SIZE {

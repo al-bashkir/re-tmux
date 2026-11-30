@@ -5358,6 +5358,18 @@ pub unsafe fn format_defaults_paste_buffer(ft: *mut format_tree, pb: *mut paste_
     }
 }
 
+unsafe fn format_is_word_separator(ws: *const u8, gc: *const grid_cell) -> bool {
+    unsafe {
+        if utf8_cstrhas(ws, &raw const (*gc).data) {
+            return true;
+        }
+        if (*gc).flags.intersects(grid_flag::TAB) {
+            return true;
+        }
+        (*gc).data.size == 1 && (*gc).data.data[0] == b' '
+    }
+}
+
 /// Return word at given coordinates. Caller frees.
 pub unsafe fn format_grid_word(gd: *mut grid, mut x: u32, mut y: u32) -> String {
     unsafe {
@@ -5373,9 +5385,7 @@ pub unsafe fn format_grid_word(gd: *mut grid, mut x: u32, mut y: u32) -> String 
             if (*gc).flags.intersects(grid_flag::PADDING) {
                 break;
             }
-            if utf8_cstrhas(ws, &raw const (*gc).data)
-                || ((*gc).data.size == 1 && (*gc).data.data[0] == b' ')
-            {
+            if format_is_word_separator(ws, gc) {
                 found = true;
                 break;
             }
@@ -5419,9 +5429,7 @@ pub unsafe fn format_grid_word(gd: *mut grid, mut x: u32, mut y: u32) -> String 
             if (*gc).flags.intersects(grid_flag::PADDING) {
                 break;
             }
-            if utf8_cstrhas(ws, &raw mut (*gc).data)
-                || ((*gc).data.size == 1 && (*gc).data.data[0] == b' ')
-            {
+            if format_is_word_separator(ws, gc) {
                 break;
             }
 
@@ -5441,10 +5449,16 @@ pub unsafe fn format_grid_line(gd: *mut grid, y: u32) -> String {
         for x in 0..grid_line_length(gd, y) {
             grid_get_cell(gd, x, y, gc);
             if (*gc).flags.intersects(grid_flag::PADDING) {
-                break;
+                continue;
             }
 
-            ud.push((*gc).data);
+            if (*gc).flags.intersects(grid_flag::TAB) {
+                let mut tab: utf8_data = zeroed();
+                utf8_set(&raw mut tab, b'\t');
+                ud.push(tab);
+            } else {
+                ud.push((*gc).data);
+            }
         }
         utf8_to_string(&ud)
     }

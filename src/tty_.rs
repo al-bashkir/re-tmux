@@ -1668,6 +1668,9 @@ pub unsafe fn tty_check_codeset(tty: *mut tty, gc: *const grid_cell) -> *const g
         if (*gc).data.size == 1 && (*gc).data.data[0] < 0x7f {
             return gc;
         }
+        if (*gc).flags.intersects(grid_flag::TAB) {
+            return gc;
+        }
 
         // UTF-8 terminal and a UTF-8 character - fine.
         if (*(*tty).client).flags.intersects(client_flag::UTF8) {
