@@ -358,6 +358,12 @@ pub unsafe fn options_default(
             options_table_type::OPTIONS_TABLE_STRING => {
                 (*ov).string = xstrdup___((*oe).default_str);
             }
+            options_table_type::OPTIONS_TABLE_COMMAND => {
+                match cmd_parse_from_string((*oe).default_str.unwrap_or_default(), None) {
+                    Err(error) => free_(error),
+                    Ok(cmdlist) => (*ov).cmdlist = cmdlist,
+                }
+            }
             _ => {
                 (*ov).number = (*oe).default_num;
             }
@@ -834,6 +840,19 @@ pub unsafe fn options_get_string_(oo: *const options, name: &str) -> *const u8 {
     }
 }
 
+pub unsafe fn options_get_command(oo: *mut options, name: &str) -> *const cmd_list {
+    unsafe {
+        let o = options_get(&mut *oo, name);
+        if o.is_null() {
+            fatalx_!("missing option {name}");
+        }
+        if !OPTIONS_IS_COMMAND(o) {
+            fatalx_!("option {name} is not a command");
+        }
+        (*o).value.cmdlist
+    }
+}
+
 unsafe fn options_get_number(oo: *mut options, name: &str) -> i64 {
     unsafe {
         let o = options_get(&mut *oo, name);
@@ -955,6 +974,35 @@ pub unsafe fn options_set_number(
             panic!("option {name} is not a number");
         }
         (*o).value.number = value;
+        o
+    }
+}
+
+pub unsafe fn options_set_command(
+    oo: *mut options,
+    name: &str,
+    value: *mut cmd_list,
+) -> *mut options_entry {
+    unsafe {
+        if name.starts_with('@') {
+            panic!("user option {name} must be a string");
+        }
+
+        let mut o = options_get_only(oo, name);
+        if o.is_null() {
+            o = options_default(oo, options_parent_table_entry(oo, name));
+            if o.is_null() {
+                return null_mut();
+            }
+        }
+
+        if !OPTIONS_IS_COMMAND(o) {
+            panic!("option {name} is not a command");
+        }
+        if !(*o).value.cmdlist.is_null() {
+            cmd_list_free((*o).value.cmdlist);
+        }
+        (*o).value.cmdlist = value;
         o
     }
 }
@@ -1309,10 +1357,20 @@ pub unsafe fn options_from_string(
                 return options_from_string_choice(oe, oo, name, value);
             }
 
-            options_table_type::OPTIONS_TABLE_COMMAND => {}
+            options_table_type::OPTIONS_TABLE_COMMAND => {
+                match cmd_parse_from_string(&cstr_to_str(value), None) {
+                    Err(error) => {
+                        let cause = CString::new(cstr_to_str(error).into_owned()).unwrap();
+                        free_(error);
+                        return Err(cause);
+                    }
+                    Ok(cmdlist) => {
+                        options_set_command(oo, name, cmdlist);
+                        return Ok(());
+                    }
+                }
+            }
         }
-
-        Err(CString::new("").unwrap())
     }
 }
 
