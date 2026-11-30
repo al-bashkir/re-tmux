@@ -49,12 +49,23 @@ pub unsafe fn cmd_detach_client_exec(self_: *mut cmd, item: *mut cmdq_item) -> c
     unsafe {
         let args = cmd_get_args(self_);
         let source = cmdq_get_source(item);
+        let c = cmdq_get_client(item);
         let tc = cmdq_get_target_client(item);
         let cmd = args_get(args, b'E');
 
         if std::ptr::eq(cmd_get_entry(self_), &CMD_SUSPEND_CLIENT_ENTRY) {
             server_client_suspend(tc);
             return cmd_retval::CMD_RETURN_NORMAL;
+        }
+
+        // A read-only client can only detach itself. (C reads the issuing client without a check
+        // for NULL.)
+        if !c.is_null()
+            && (*c).flags.intersects(client_flag::READONLY)
+            && (args_has(args, 's') || args_has(args, 'a') || c != tc)
+        {
+            cmdq_error!(item, "client is read-only");
+            return cmd_retval::CMD_RETURN_ERROR;
         }
 
         let msgtype = if args_has(args, 'P') {

@@ -54,6 +54,16 @@ unsafe fn cmd_switch_client_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
         let wp = target.wp;
 
         if args_has(args, 'r') {
+            // A client of another user that is read-only must not make itself or another client
+            // read-write. (C reads the issuing client without a check for NULL.)
+            let c = cmdq_get_client(item);
+            if (*tc).flags.intersects(client_flag::READONLY)
+                && !c.is_null()
+                && proc_get_peer_uid((*c).peer) != libc::getuid()
+            {
+                cmdq_error!(item, "client is read-only");
+                return cmd_retval::CMD_RETURN_ERROR;
+            }
             if (*tc).flags.intersects(client_flag::READONLY) {
                 (*tc).flags &= !(client_flag::READONLY | client_flag::IGNORESIZE);
             } else {

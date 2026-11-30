@@ -103,6 +103,12 @@ pub unsafe fn cmd_attach_session(
             server_client_set_flags(c, fflag);
         }
         if rflag {
+            if (*c).flags.intersects(client_flag::READONLY)
+                && proc_get_peer_uid((*c).peer) != libc::getuid()
+            {
+                cmdq_error!(item, "client is read-only");
+                return cmd_retval::CMD_RETURN_ERROR;
+            }
             (*c).flags |= client_flag::READONLY | client_flag::IGNORESIZE;
         }
 
