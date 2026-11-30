@@ -470,7 +470,7 @@ pub unsafe fn utf8_towc(ud: *const utf8_data, wc: *mut wchar_t) -> utf8_state {
             _ => (),
         }
         log_debug!(
-            "UTF-8 {1:0$} is {2:5X}",
+            "UTF-8 {1:0$} is U+{2:06X}",
             (*ud).size as usize,
             _s((&raw const (*ud).data).cast::<u8>()),
             *wc as u32,
