@@ -57,15 +57,63 @@ pub unsafe fn utf8_is_vs(ud: *const utf8_data) -> bool {
     }
 }
 
-pub unsafe fn utf8_is_modifier(ud: *const utf8_data) -> bool {
-    let mut wc: wchar_t = 0;
+/// Is this Hangul filler U+3164?
+pub unsafe fn utf8_is_hangul_filler(ud: *const utf8_data) -> bool {
+    // SAFETY: the caller passes a valid utf8_data.
+    unsafe { (*ud).initialized_slice() == "\u{3164}".as_bytes() }
+}
+
+/// Should the character `add` combine with the character `with`?
+fn should_combine(with: wchar_t, add: wchar_t) -> bool {
+    // Regional indicators.
+    if matches!(with, 0x1F1E6..=0x1F1FF) && matches!(add, 0x1F1E6..=0x1F1FF) {
+        return true;
+    }
+
+    // Emoji skin tone modifiers.
+    matches!(add, 0x1F44B..=0x1F450
+        | 0x1F466..=0x1F469
+        | 0x1F46E
+        | 0x1F470..=0x1F478
+        | 0x1F47C
+        | 0x1F481
+        | 0x1F482
+        | 0x1F485..=0x1F487
+        | 0x1F4AA
+        | 0x1F575
+        | 0x1F57A
+        | 0x1F590
+        | 0x1F595
+        | 0x1F596
+        | 0x1F645..=0x1F647
+        | 0x1F64B..=0x1F64F
+        | 0x1F6B4..=0x1F6B6
+        | 0x1F926
+        | 0x1F937..=0x1F939
+        | 0x1F93D
+        | 0x1F93E
+        | 0x1F9B5
+        | 0x1F9B6
+        | 0x1F9B8
+        | 0x1F9B9
+        | 0x1F9CD..=0x1F9CF
+        | 0x1F9D1..=0x1F9DF)
+        && matches!(with, 0x1F3FB..=0x1F3FF)
+}
+
+/// Should these two characters combine?
+pub unsafe fn utf8_should_combine(with: *const utf8_data, add: *const utf8_data) -> bool {
+    let (mut w, mut a): (wchar_t, wchar_t) = (0, 0);
+    // SAFETY: the caller passes valid utf8_data; w and a are valid for writes.
     unsafe {
-        if utf8_towc(ud, &raw mut wc) != utf8_state::UTF8_DONE {
+        if utf8_towc(with, &raw mut w) != utf8_state::UTF8_DONE {
+            return false;
+        }
+        if utf8_towc(add, &raw mut a) != utf8_state::UTF8_DONE {
             return false;
         }
     }
-    // Regional indicators and skin tone modifiers.
-    matches!(wc, 0x1F1E6..=0x1F1FF | 0x1F3FB..=0x1F3FF)
+    should_combine(w, a)
 }
 
 /// State for processing of Korean characters.
@@ -154,6 +202,41 @@ mod tests {
     const CHO: &[u8] = "\u{1112}".as_bytes();
     const JUNG: &[u8] = "\u{1161}".as_bytes();
     const JONG: &[u8] = "\u{11AB}".as_bytes();
+
+    #[test]
+    fn regional_indicators_combine() {
+        assert!(should_combine(0x1F1E6, 0x1F1FF));
+        assert!(should_combine(0x1F1FF, 0x1F1E6));
+        assert!(!should_combine(0x1F1E5, 0x1F1E6));
+        assert!(!should_combine(0x1F1E6, 0x1F200));
+        assert!(!should_combine('a' as wchar_t, 0x1F1E6));
+    }
+
+    #[test]
+    fn skin_tone_follows_the_tone_as_with() {
+        // As in upstream at this commit: "with" is the tone and "add" the base.
+        assert!(should_combine(0x1F3FB, 0x1F44D));
+        assert!(should_combine(0x1F3FF, 0x1F9DF));
+        assert!(!should_combine(0x1F3FA, 0x1F44D));
+        assert!(!should_combine(0x1F400, 0x1F44D));
+        assert!(!should_combine(0x1F3FB, 0x1F44A));
+        assert!(!should_combine(0x1F44D, 0x1F3FB));
+        // U+1F483 is added by a later upstream commit (1f2210a3).
+        assert!(!should_combine(0x1F3FC, 0x1F483));
+    }
+
+    #[test]
+    fn hangul_filler() {
+        let filler = utf8_data::new(*b"\xe3\x85\xa4", 3, 3, 2);
+        let jamo = utf8_data::new(*b"\xe3\x85\xa5", 3, 3, 2);
+        let a = utf8_data::new(*b"a", 1, 1, 1);
+        // SAFETY: all point to valid utf8_data.
+        unsafe {
+            assert!(utf8_is_hangul_filler(&filler));
+            assert!(!utf8_is_hangul_filler(&jamo));
+            assert!(!utf8_is_hangul_filler(&a));
+        }
+    }
 
     #[test]
     fn choseong_always_starts() {
