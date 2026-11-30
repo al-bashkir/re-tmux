@@ -1879,6 +1879,15 @@ unsafe fn input_csi_dispatch(ictx: *mut input_ctx) -> i32 {
                     };
                     input_reply!(ictx, "\x1b[?1006;{}$y", n);
                 }
+                2026 => {
+                    // Synchronized output.
+                    let n = if (*s).mode.intersects(mode_flag::MODE_SYNC) {
+                        1
+                    } else {
+                        2
+                    };
+                    input_reply!(ictx, "\x1b[?2026;{}$y", n);
+                }
                 2031 => input_reply!(ictx, "\x1b[?2031;2$y"),
                 _ => (),
             },
