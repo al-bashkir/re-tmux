@@ -4925,6 +4925,9 @@ pub unsafe fn window_copy_clear_marks(wme: *mut window_mode_entry) {
     unsafe {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
 
+        (*data).searchcount = -1;
+        (*data).searchmore = 0;
+
         free_((*data).searchmark);
         (*data).searchmark = null_mut();
     }
