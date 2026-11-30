@@ -323,7 +323,7 @@ pub unsafe fn strcaseeq_(left: *const u8, right: &'static str) -> bool {
     unsafe { matches!(strcasecmp_(left, right), std::cmp::Ordering::Equal) }
 }
 
-pub unsafe fn strerror<'a>(n: c_int) -> &'a str {
+pub unsafe fn strerror<'a>(n: c_int) -> std::borrow::Cow<'a, str> {
     unsafe { crate::cstr_to_str(::libc::strerror(n).cast()) }
 }
 

@@ -1,7 +1,7 @@
 use ::std::{
     alloc::{GlobalAlloc, Layout},
     ffi::CString,
-    str::FromStr as _,
+    os::unix::ffi::OsStringExt as _,
 };
 
 struct MyAlloc;
@@ -35,10 +35,9 @@ unsafe impl GlobalAlloc for MyAlloc {
 // It could also be interesting to add in a histogram for viewing memory allocations
 
 fn main() {
-    let args = std::env::args().collect::<Vec<String>>();
-    let args = args
-        .into_iter()
-        .map(|s| CString::from_str(&s).unwrap())
+    // Raw bytes, as C argv: args() panics on an argument that is not UTF-8.
+    let args = std::env::args_os()
+        .map(|s| CString::new(s.into_vec()).unwrap())
         .collect::<Vec<CString>>();
     let mut args: Vec<*mut u8> = args.into_iter().map(|s| s.into_raw().cast()).collect();
 

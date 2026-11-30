@@ -102,7 +102,7 @@ unsafe fn cmd_show_options_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
                 }
                 argument = format_single_from_target(item, args_string(args, 0));
 
-                let Some(name) = options_match(cstr_to_str(argument), &raw mut idx, &raw mut ambiguous) else {
+                let Some(name) = options_match(&cstr_to_str(argument), &raw mut idx, &raw mut ambiguous) else {
                     if args_has(args, 'q') {
                         break 'out;
                     }

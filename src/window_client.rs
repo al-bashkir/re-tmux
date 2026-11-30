@@ -169,7 +169,7 @@ pub unsafe fn window_client_build(
             let c = (*item).c;
 
             if !filter.is_null() {
-                let cp = format_single(null_mut(), cstr_to_str(filter), c, null_mut(), null_mut(), null_mut());
+                let cp = format_single(null_mut(), &cstr_to_str(filter), c, null_mut(), null_mut(), null_mut());
                 if !format_true(cp) {
                     free_(cp);
                     continue;
@@ -179,7 +179,7 @@ pub unsafe fn window_client_build(
 
             let text = format_single(
                 null_mut(),
-                cstr_to_str((*data).format),
+                &cstr_to_str((*data).format),
                 c,
                 null_mut(),
                 null_mut(),
@@ -190,7 +190,7 @@ pub unsafe fn window_client_build(
                 null_mut(),
                 item.cast(),
                 c as u64,
-                cstr_to_str((*c).name),
+                &cstr_to_str((*c).name),
                 text,
                 None,
             );
@@ -428,7 +428,7 @@ pub unsafe fn window_client_key(
                     c,
                     null_mut(),
                     (*data).command,
-                    cstr_to_str_((*(*item.as_ptr()).c).ttyname),
+                    cstr_to_str_((*(*item.as_ptr()).c).ttyname).as_deref(),
                 );
                 finished = true;
             }

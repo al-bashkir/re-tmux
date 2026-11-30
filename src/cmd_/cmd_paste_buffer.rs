@@ -46,7 +46,7 @@ unsafe fn cmd_paste_buffer_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
 
         let pb;
         if let Some(bufname) = bufname {
-            pb = paste_get_name(Some(bufname));
+            pb = paste_get_name(Some(&bufname));
             if pb.is_null() {
                 cmdq_error!(item, "no buffer {bufname}");
                 return cmd_retval::CMD_RETURN_ERROR;

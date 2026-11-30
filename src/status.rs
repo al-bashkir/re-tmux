@@ -55,7 +55,7 @@ unsafe fn status_prompt_find_history_file() -> Option<String> {
 
         let home = find_home()?;
 
-        let str = format_nul!("{}{}", home.to_str().unwrap(), _s(history_file.add(1)));
+        let str = format_nul!("{}{}", home.to_string_lossy(), _s(history_file.add(1)));
         Some(
             std::ffi::CStr::from_ptr(str.cast())
                 .to_string_lossy()
@@ -467,7 +467,7 @@ pub unsafe fn status_redraw(c: *mut client) -> i32 {
                     &raw mut ctx,
                     &raw mut gc,
                     width,
-                    cstr_to_str(expanded),
+                    &cstr_to_str(expanded),
                     &raw mut (*sle).ranges,
                     0,
                 );
@@ -641,7 +641,7 @@ pub unsafe fn status_message_redraw(c: *mut client) -> i32 {
                 &raw mut ctx,
                 &raw const gc,
                 (*c).tty.sx,
-                cstr_to_str((*c).message_string),
+                &cstr_to_str((*c).message_string),
                 null_mut(),
                 0,
             );
@@ -838,7 +838,7 @@ pub unsafe fn status_prompt_redraw(c: *mut client) -> i32 {
             memcpy__(&raw mut cursorgc, &raw const gc);
             cursorgc.attr ^= grid_attr::GRID_ATTR_REVERSE;
 
-            let mut start = format_width(cstr_to_str((*c).prompt_string));
+            let mut start = format_width(&cstr_to_str((*c).prompt_string));
             if start > (*c).tty.sx {
                 start = (*c).tty.sx;
             }
@@ -861,7 +861,7 @@ pub unsafe fn status_prompt_redraw(c: *mut client) -> i32 {
                 &raw mut ctx,
                 &raw const gc,
                 start,
-                cstr_to_str((*c).prompt_string),
+                &cstr_to_str((*c).prompt_string),
                 null_mut(),
                 0,
             );
@@ -1891,7 +1891,7 @@ fn status_prompt_add_list(list: &mut Vec<String>, s: &str) {
 unsafe fn status_prompt_complete_list(s: *const u8, at_start: i32) -> Vec<String> {
     unsafe {
         let mut list = Vec::new();
-        let s = cstr_to_str(s);
+        let s: &str = &cstr_to_str(s);
 
         let layouts: [&str; 7] = [
             "even-horizontal",
@@ -2131,7 +2131,7 @@ unsafe fn status_prompt_complete_window_menu(
             let mut tmp;
             if !word.is_null() && *word != b'\0' {
                 tmp = format!("{}", (*wl).idx);
-                if !tmp.starts_with(cstr_to_str(word)) {
+                if !tmp.starts_with(&*cstr_to_str(word)) {
                     continue;
                 }
             }
@@ -2323,7 +2323,7 @@ unsafe fn status_prompt_complete(c: *mut client, word: *const u8, mut offset: u3
                 } else {
                     copy = xstrdup(s).as_ptr();
                     *libc::strchr(copy, b':' as i32) = b'\0';
-                    session = session_find(cstr_to_str(copy));
+                    session = session_find(&cstr_to_str(copy));
                     free_(copy);
                     if session.is_null() {
                         break 'found;
@@ -2339,7 +2339,7 @@ unsafe fn status_prompt_complete(c: *mut client, word: *const u8, mut offset: u3
             }
         }
 
-        if out.as_ref().is_some_and(|result| result == word_str) {
+        if out.as_ref().is_some_and(|result| *result == word_str) {
             out = None;
         }
 

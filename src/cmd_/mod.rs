@@ -418,7 +418,7 @@ pub unsafe fn cmd_stringify_argv(argc: c_int, argv: *mut *mut u8) -> String {
             if i != 0 {
                 buf.push(' ');
             }
-            buf.push_str(cstr_to_str(s));
+            buf.push_str(&cstr_to_str(s));
 
             free(s as _);
         }
@@ -534,7 +534,7 @@ pub unsafe fn cmd_parse(
         if count == 0 || (*values).type_ != args_type::ARGS_STRING {
             return Err("no command".to_string());
         }
-        let entry = cmd_find(cstr_to_str((*values).union_.string))?;
+        let entry = cmd_find(&cstr_to_str((*values).union_.string))?;
 
         let args = args_parse(&entry.args, values, count, &raw mut error);
         if args.is_null() && error.is_null() {

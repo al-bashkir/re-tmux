@@ -1512,7 +1512,7 @@ pub unsafe fn format_trim_right(expanded: *const u8, limit: u32) -> *mut u8 {
 
         let mut cp = expanded;
 
-        let total_width: u32 = format_width(cstr_to_str(expanded));
+        let total_width: u32 = format_width(&cstr_to_str(expanded));
         if total_width <= limit {
             return xstrdup(expanded).as_ptr();
         }

@@ -1106,7 +1106,7 @@ pub unsafe fn colour_parse_x11(mut p: *const u8) -> i32 {
                 len = len.wrapping_sub(1);
             }
             copy = xstrndup(p, len).cast().as_ptr();
-            colour = colour_byname(cstr_to_str(copy));
+            colour = colour_byname(&cstr_to_str(copy));
             free(copy as _);
         }
         log_debug!(

@@ -206,8 +206,8 @@ pub unsafe fn environ_push(env: *mut environ) {
                 && !(*envent).flags.intersects(ENVIRON_HIDDEN)
             {
                 std::env::set_var(
-                    cstr_to_str(transmute_ptr((*envent).name)),
-                    cstr_to_str(transmute_ptr((*envent).value)),
+                    cstr_to_os(transmute_ptr((*envent).name)),
+                    cstr_to_os(transmute_ptr((*envent).value)),
                 );
             }
         }

@@ -298,7 +298,7 @@ pub unsafe extern "C-unwind" fn client_main(
         CLIENT_PEER = proc_add_peer(CLIENT_PROC, fd, Some(client_dispatch), null_mut());
 
         let cwd =
-            find_cwd().map(|e| CString::new(e.into_os_string().into_string().unwrap()).unwrap());
+            find_cwd().map(|e| CString::new(std::os::unix::ffi::OsStringExt::into_vec(e.into_os_string())).unwrap());
         let cwd = cwd.as_deref().or_else(|| find_home()).unwrap_or(c"/");
 
         ttynam = ttyname(STDIN_FILENO);
@@ -566,8 +566,7 @@ unsafe fn client_exec(shell: *mut u8, shellcmd: *mut u8) {
             (*&raw const CLIENT_FLAGS).intersects(client_flag::LOGIN) as c_int,
         );
 
-        let shell_str = cstr_to_str(shell);
-        std::env::set_var("SHELL", shell_str);
+        std::env::set_var("SHELL", cstr_to_os(shell));
 
         proc_clear_signals(CLIENT_PROC, 1);
 

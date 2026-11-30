@@ -361,7 +361,7 @@ unsafe fn cmd_display_menu_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         } else {
             xstrdup__("")
         };
-        let menu = Box::leak(menu_create(cstr_to_str(title)));
+        let menu = Box::leak(menu_create(&cstr_to_str(title)));
         free_(title);
 
         let mut i: u32 = 0;
@@ -382,7 +382,7 @@ unsafe fn cmd_display_menu_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
             i += 1;
 
             let menu_item: menu_item = menu_item {
-                name: Cow::Borrowed(cstr_to_str::<'static>(name)),
+                name: cstr_to_str::<'static>(name),
                 key: key_string_lookup_string(key),
                 command: SyncCharPtr::from_ptr(args_string(args, i)),
             };

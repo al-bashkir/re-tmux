@@ -178,7 +178,7 @@ pub unsafe fn parse_window_name(in_: *const u8) -> String {
         }
 
         let tmp = if *name == b'/' {
-            basename(cstr_to_str(name)).to_string()
+            basename(&cstr_to_str(name)).to_string()
         } else {
             cstr_to_str(name).to_string()
         };

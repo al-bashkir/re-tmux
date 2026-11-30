@@ -53,7 +53,7 @@ unsafe fn cmd_set_buffer_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retv
         if bufname.is_none() {
             pb = null_mut();
         } else {
-            pb = paste_get_name(bufname);
+            pb = paste_get_name(bufname.as_deref());
         }
 
         if std::ptr::eq(cmd_get_entry(self_), &CMD_DELETE_BUFFER_ENTRY) {
@@ -62,7 +62,7 @@ unsafe fn cmd_set_buffer_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retv
                     cmdq_error!(item, "unknown buffer: {}", bufname);
                     return cmd_retval::CMD_RETURN_ERROR;
                 }
-                pb = paste_get_top(&raw mut bufname);
+                pb = paste_get_top(null_mut());
             }
             if pb.is_null() {
                 cmdq_error!(item, "no buffer");
@@ -78,13 +78,15 @@ unsafe fn cmd_set_buffer_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retv
                     cmdq_error!(item, "unknown buffer: {}", bufname);
                     return cmd_retval::CMD_RETURN_ERROR;
                 }
-                pb = paste_get_top(&raw mut bufname);
+                let mut top = None;
+                pb = paste_get_top(&raw mut top);
+                bufname = top.map(Cow::Borrowed);
             }
             if pb.is_null() {
                 cmdq_error!(item, "no buffer");
                 return cmd_retval::CMD_RETURN_ERROR;
             }
-            if paste_rename(bufname, cstr_to_str_(args_get_(args, 'n')), &raw mut cause) != 0 {
+            if paste_rename(bufname.as_deref(), cstr_to_str_(args_get_(args, 'n')).as_deref(), &raw mut cause) != 0 {
                 cmdq_error!(item, "{}", _s(cause));
                 free_(cause);
                 return cmd_retval::CMD_RETURN_ERROR;
@@ -116,7 +118,7 @@ unsafe fn cmd_set_buffer_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retv
         memcpy_(bufdata.add(bufsize), args_string(args, 0), newsize);
         bufsize += newsize;
 
-        if paste_set(bufdata, bufsize, bufname, &raw mut cause) != 0 {
+        if paste_set(bufdata, bufsize, bufname.as_deref(), &raw mut cause) != 0 {
             cmdq_error!(item, "{}", _s(cause));
             free_(bufdata);
             free_(cause);

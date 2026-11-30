@@ -263,7 +263,7 @@ pub unsafe fn cmdq_add_format_(state: *mut cmdq_state, key: *const u8, args: std
             (*state).formats =
                 format_create(null_mut(), null_mut(), FORMAT_NONE, format_flags::empty());
         }
-        format_add!((*state).formats, cstr_to_str(key), "{}", value);
+        format_add!((*state).formats, &cstr_to_str(key), "{}", value);
     }
 }
 
@@ -568,7 +568,7 @@ pub unsafe fn cmdq_find_flag(
         }
 
         let value = args_get(cmd_get_args((*item).cmd), (*flag).flag);
-        if cmd_find_target(fs, item, cstr_to_str_(value), (*flag).type_, (*flag).flags) != 0 {
+        if cmd_find_target(fs, item, cstr_to_str_(value).as_deref(), (*flag).type_, (*flag).flags) != 0 {
             cmd_find_clear_state(fs, cmd_find_flags::empty());
             return cmd_retval::CMD_RETURN_ERROR;
         }
@@ -650,13 +650,13 @@ pub unsafe fn cmdq_fire_command(item: *mut cmdq_item) -> cmd_retval {
                 quiet = 1;
             }
             if entry.flags.intersects(cmd_flag::CMD_CLIENT_CFLAG) {
-                tc = cmd_find_client(item, cstr_to_str_(args_get_(args, 'c')), quiet);
+                tc = cmd_find_client(item, cstr_to_str_(args_get_(args, 'c')).as_deref(), quiet);
                 if tc.is_null() && quiet == 0 {
                     retval = cmd_retval::CMD_RETURN_ERROR;
                     break 'out;
                 }
             } else if entry.flags.intersects(cmd_flag::CMD_CLIENT_TFLAG) {
-                tc = cmd_find_client(item, cstr_to_str_(args_get_(args, 't')), quiet);
+                tc = cmd_find_client(item, cstr_to_str_(args_get_(args, 't')).as_deref(), quiet);
                 if tc.is_null() && quiet == 0 {
                     retval = cmd_retval::CMD_RETURN_ERROR;
                     break 'out;

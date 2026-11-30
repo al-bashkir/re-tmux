@@ -484,9 +484,9 @@ pub unsafe fn tty_term_apply_overrides(term: *mut tty_term) {
             s = (*ov).string;
 
             offset = 0;
-            first = tty_term_override_next(cstr_to_str(s), &raw mut offset);
+            first = tty_term_override_next(&cstr_to_str(s), &raw mut offset);
             if !first.is_null() && fnmatch(first, (*term).name, 0) == 0 {
-                tty_term_apply(term, cstr_to_str(s.add(offset)), 0);
+                tty_term_apply(term, &cstr_to_str(s.add(offset)), 0);
             }
             a = options_array_next(a);
         }
@@ -647,9 +647,9 @@ pub unsafe fn tty_term_create(
                 let s = (*ov).string;
 
                 let mut offset = 0;
-                let first = tty_term_override_next(cstr_to_str(s), &raw mut offset);
+                let first = tty_term_override_next(&cstr_to_str(s), &raw mut offset);
                 if !first.is_null() && fnmatch(first, (*term).name, 0) == 0 {
-                    tty_add_features(feat, cstr_to_str(s.add(offset)), c!(":"));
+                    tty_add_features(feat, &cstr_to_str(s.add(offset)), c!(":"));
                 }
                 a = options_array_next(a);
             }
@@ -742,7 +742,7 @@ pub unsafe fn tty_term_read_list(
     unsafe {
         let mut tmp = [0u8; 11];
 
-        let Ok(terminfo_path) = locate(cstr_to_str(name)) else {
+        let Ok(terminfo_path) = locate(cstr_to_os(name)) else {
             *cause = format_nul!("can't find terminfo database for terminal: {}", _s(name));
             return -1;
         };
@@ -765,7 +765,7 @@ pub unsafe fn tty_term_read_list(
             let s = match ent.type_ {
                 tty_code_type::None => continue,
                 tty_code_type::String => {
-                    let Some(s) = terminfo.strings.get(cstr_to_str(ent.name.as_ptr())) else {
+                    let Some(s) = terminfo.strings.get(&*cstr_to_str(ent.name.as_ptr())) else {
                         continue;
                     };
                     v = s.to_vec();
@@ -773,14 +773,14 @@ pub unsafe fn tty_term_read_list(
                     v.as_ptr()
                 }
                 tty_code_type::Number => {
-                    let Some(n) = terminfo.numbers.get(cstr_to_str(ent.name.as_ptr())) else {
+                    let Some(n) = terminfo.numbers.get(&*cstr_to_str(ent.name.as_ptr())) else {
                         continue;
                     };
                     _ = xsnprintf_!(&raw mut tmp as *mut u8, tmp.len(), "{}", n);
                     &raw mut tmp as *const u8
                 }
                 tty_code_type::Flag => {
-                    if !terminfo.booleans.contains(cstr_to_str(ent.name.as_ptr())) {
+                    if !terminfo.booleans.contains(&*cstr_to_str(ent.name.as_ptr())) {
                         continue;
                     }
                     c!("1")

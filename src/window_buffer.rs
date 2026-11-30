@@ -282,7 +282,7 @@ pub unsafe fn window_buffer_search(
         let Some(pb) = NonNull::new(paste_get_name(Some(&(*item.as_ptr()).name))) else {
             return false;
         };
-        if (*item.as_ptr()).name.contains(cstr_to_str(ss)) {
+        if (*item.as_ptr()).name.contains(&*cstr_to_str(ss)) {
             return true;
         }
         let mut bufsize = 0;
