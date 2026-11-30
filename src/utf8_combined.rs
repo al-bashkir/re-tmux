@@ -76,8 +76,7 @@ fn should_combine(with: wchar_t, add: wchar_t) -> bool {
         | 0x1F46E
         | 0x1F470..=0x1F478
         | 0x1F47C
-        | 0x1F481
-        | 0x1F482
+        | 0x1F481..=0x1F483
         | 0x1F485..=0x1F487
         | 0x1F4AA
         | 0x1F575

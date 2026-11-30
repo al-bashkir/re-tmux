@@ -2369,7 +2369,9 @@ pub unsafe fn screen_write_combine(ctx: *mut screen_write_ctx, gc: *const grid_c
                 hanguljamo_state::HANGULJAMO_STATE_CHOSEONG => return 0,
                 hanguljamo_state::HANGULJAMO_STATE_COMPOSABLE => (),
                 hanguljamo_state::HANGULJAMO_STATE_NOT_HANGULJAMO => {
-                    if utf8_should_combine(&raw const last.data, ud) {
+                    if utf8_should_combine(&raw const last.data, ud)
+                        || utf8_should_combine(ud, &raw const last.data)
+                    {
                         force_wide = 1;
                     } else if !utf8_has_zwj(&raw mut last.data) {
                         return 0;
