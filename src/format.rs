@@ -3916,7 +3916,7 @@ pub unsafe fn format_build_modifiers(
             }
 
             // Now try single character with arguments.
-            if strchr(c!("mCNst=pReq"), *cp as i32).is_null() {
+            if strchr(c!("mCNSst=pReq"), *cp as i32).is_null() {
                 break;
             }
             let mut c = *cp;
@@ -4131,22 +4131,86 @@ pub unsafe fn format_session_name(es: *mut format_expand_state, fmt: *const u8) 
     }
 }
 
-pub unsafe fn format_loop_sessions(es: *mut format_expand_state, fmt: *const u8) -> *mut u8 {
+/// Sort order of a format loop.
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub enum format_loop_sort_type {
+    FORMAT_LOOP_BY_INDEX,
+    FORMAT_LOOP_BY_NAME,
+    FORMAT_LOOP_BY_TIME,
+}
+
+/// Sort criteria of a format loop.
+#[derive(Copy, Clone)]
+pub struct format_loop_sort_criteria {
+    pub field: format_loop_sort_type,
+    pub reversed: bool,
+}
+
+/// Compare two sessions for the S: loop.
+unsafe fn format_cmp_session(
+    sa: *const session,
+    sb: *const session,
+    sc: &format_loop_sort_criteria,
+) -> std::cmp::Ordering {
+    unsafe {
+        let mut result = match sc.field {
+            format_loop_sort_type::FORMAT_LOOP_BY_INDEX => (*sa).id.cmp(&(*sb).id),
+            format_loop_sort_type::FORMAT_LOOP_BY_TIME => {
+                // The most recent first, then by name.
+                let ta = ((*sa).activity_time.tv_sec, (*sa).activity_time.tv_usec);
+                let tb = ((*sb).activity_time.tv_sec, (*sb).activity_time.tv_usec);
+                tb.cmp(&ta).then_with(|| (*sa).name.cmp(&(*sb).name))
+            }
+            format_loop_sort_type::FORMAT_LOOP_BY_NAME => (*sa).name.cmp(&(*sb).name),
+        };
+        if sc.reversed {
+            result = result.reverse();
+        }
+        result
+    }
+}
+
+/// Loop over sessions.
+pub unsafe fn format_loop_sessions(
+    es: *mut format_expand_state,
+    fmt: *const u8,
+    sc: &format_loop_sort_criteria,
+) -> *mut u8 {
     unsafe {
         let ft = (*es).ft;
         let c = (*ft).client;
         let item = (*ft).item;
+        let mut all: *mut u8 = null_mut();
+        let mut active: *mut u8 = null_mut();
         let mut value: *mut u8 = xcalloc(1, 1).as_ptr().cast();
         let mut valuelen = 1;
 
-        for s in rb_foreach(&raw mut SESSIONS).map(NonNull::as_ptr) {
+        if format_choose(es, fmt, &mut all, &mut active, 0) != 0 {
+            all = xstrdup(fmt).as_ptr();
+            active = null_mut();
+        }
+
+        let mut l: Vec<*mut session> = rb_foreach(&raw mut SESSIONS).map(NonNull::as_ptr).collect();
+        l.sort_by(|&a, &b| format_cmp_session(a, b, sc));
+
+        for s in l {
             format_log1!(es, c!("format_loop_sessions"), "session loop: ${}", (*s).id,);
+            // The session of the client, if there is one.
+            let use_ = if !active.is_null()
+                && !(*ft).c.is_null()
+                && !(*(*ft).c).session.is_null()
+                && (*s).id == (*(*(*ft).c).session).id
+            {
+                active
+            } else {
+                all
+            };
             let nft = format_create(c, item, FORMAT_NONE, (*ft).flags);
             format_defaults(nft, (*ft).c, NonNull::new(s), None, None);
             let mut next = zeroed();
             format_copy_state(&mut next, es, format_expand_flags::empty());
             next.ft = nft;
-            let expanded = format_expand1(&mut next, fmt);
+            let expanded = format_expand1(&mut next, use_);
             format_free(next.ft);
 
             valuelen += strlen(expanded);
@@ -4155,6 +4219,8 @@ pub unsafe fn format_loop_sessions(es: *mut format_expand_state, fmt: *const u8)
             free_(expanded);
         }
 
+        free_(active);
+        free_(all);
         value
     }
 }
@@ -4551,6 +4617,10 @@ pub unsafe fn format_replace(
         let list: *mut format_modifier;
         let mut cmp: *mut format_modifier = null_mut();
         let mut bool_op_n: *mut format_modifier = null_mut();
+        let mut sort_criteria = format_loop_sort_criteria {
+            field: format_loop_sort_type::FORMAT_LOOP_BY_INDEX,
+            reversed: false,
+        };
         let mut search: *mut format_modifier = null_mut();
 
         let mut sub: *mut *mut format_modifier = null_mut();
@@ -4666,7 +4736,22 @@ pub unsafe fn format_replace(
                                     modifiers |= format_modifiers::FORMAT_SESSION_NAME;
                                 }
                             }
-                            b'S' => modifiers |= format_modifiers::FORMAT_SESSIONS,
+                            b'S' => {
+                            modifiers |= format_modifiers::FORMAT_SESSIONS;
+                            if (*fm).argc >= 1 {
+                                let arg = *(*fm).argv;
+                                sort_criteria.field = if !strchr(arg, b'i' as i32).is_null() {
+                                    format_loop_sort_type::FORMAT_LOOP_BY_INDEX
+                                } else if !strchr(arg, b'n' as i32).is_null() {
+                                    format_loop_sort_type::FORMAT_LOOP_BY_NAME
+                                } else if !strchr(arg, b't' as i32).is_null() {
+                                    format_loop_sort_type::FORMAT_LOOP_BY_TIME
+                                } else {
+                                    format_loop_sort_type::FORMAT_LOOP_BY_INDEX
+                                };
+                                sort_criteria.reversed = !strchr(arg, b'r' as i32).is_null();
+                            }
+                        }
                             b'W' => modifiers |= format_modifiers::FORMAT_WINDOWS,
                             b'P' => modifiers |= format_modifiers::FORMAT_PANES,
                             b'L' => modifiers |= format_modifiers::FORMAT_CLIENTS,
@@ -4727,7 +4812,7 @@ pub unsafe fn format_replace(
 
                 // Is this a loop, comparison or condition?
                 if modifiers.intersects(format_modifiers::FORMAT_SESSIONS) {
-                    value = format_loop_sessions(es, copy);
+                    value = format_loop_sessions(es, copy, &sort_criteria);
                     if value.is_null() {
                         break 'fail;
                     }
