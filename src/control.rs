@@ -1143,6 +1143,10 @@ pub unsafe extern "C-unwind" fn control_check_subs_timer(
         log_debug!("{}: timer fired", "control_check_subs_timer");
         evtimer_add(&raw mut (*cs).subs_timer, &raw mut tv);
 
+        if s.is_null() {
+            return;
+        }
+
         // Find which subscription types are present.
         for csub in rb_foreach(&raw mut (*cs).subs).map(NonNull::as_ptr) {
             match (*csub).type_ {
