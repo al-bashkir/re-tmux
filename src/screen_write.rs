@@ -2713,6 +2713,7 @@ pub unsafe fn screen_write_alternateon(
         screen_alternate_on((*ctx).s, gc, cursor);
         if !wp.is_null() {
             layout_fix_panes((*wp).window, null_mut());
+            server_redraw_window_borders((*wp).window);
         }
 
         screen_write_initctx(ctx, &raw mut ttyctx, 1);
@@ -2739,6 +2740,7 @@ pub unsafe fn screen_write_alternateoff(
         screen_alternate_off((*ctx).s, gc, cursor);
         if !wp.is_null() {
             layout_fix_panes((*wp).window, null_mut());
+            server_redraw_window_borders((*wp).window);
         }
 
         screen_write_initctx(ctx, &raw mut ttyctx, 1);
