@@ -1319,7 +1319,11 @@ where_::Border => keyc::KEYC_MOUSEDRAG11_BORDER as u64,
                     (*c).tty.mouse_drag_flag = MOUSE_BUTTONS(b) as i32 + 1;
                     if (*c).tty.mouse_scrolling_flag == 0 && where_ == where_::ScrollbarSlider {
                         (*c).tty.mouse_scrolling_flag = 1;
-                        (*c).tty.mouse_slider_mpos = sl_mpos as i32;
+                        if (*m).statusat == 0 {
+                            (*c).tty.mouse_slider_mpos = sl_mpos as i32 + (*m).statuslines as i32;
+                        } else {
+                            (*c).tty.mouse_slider_mpos = sl_mpos as i32;
+                        }
                     }
                 }
                 type_::Wheel => {

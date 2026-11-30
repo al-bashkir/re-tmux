@@ -577,9 +577,7 @@ unsafe fn window_copy_scroll1(
                 .wrapping_add(sb_height.wrapping_sub(slider_height)) as i32
         } else {
             // Slider is somewhere in the middle.
-            my.wrapping_sub((*wp).yoff)
-                .wrapping_sub(sl_mpos as u32)
-                .wrapping_add(1) as i32
+            my.wrapping_sub((*wp).yoff).wrapping_sub(sl_mpos as u32) as i32
         };
 
         if tailq_first(&raw mut (*wp).modes).is_null() {

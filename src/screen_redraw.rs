@@ -1225,9 +1225,15 @@ unsafe fn screen_redraw_draw_scrollbar(
         let ox = (*ctx).ox as i32;
         let oy = (*ctx).oy as i32;
         let sx = (*ctx).sx as i32;
-        let sy = (*ctx).sy as i32;
+        let mut sy = (*ctx).sy as i32;
         let xoff = (*wp).xoff as i32;
         let yoff = (*wp).yoff as i32;
+        let mut sb_y = sb_y;
+
+        if (*ctx).statustop != 0 {
+            sb_y += (*ctx).statuslines as i32;
+            sy += (*ctx).statuslines as i32;
+        }
 
         // Set up style for slider.
         let gc = (*sb_style).gc;
