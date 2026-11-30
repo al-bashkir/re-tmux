@@ -1359,9 +1359,11 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
                         let bspace: libc::cc_t = (*tty).tio.c_cc[libc::VERASE];
                         if bspace != libc::_POSIX_VDISABLE {
                             if key == bspace as u64 {
+                                log_debug!("{}: key {:#x} is BSpace", _s((*c).name), key);
                                 key = keyc::KEYC_BSPACE as u64;
                             }
                             if key == (bspace as u64 | KEYC_META) {
+                                log_debug!("{}: key {:#x} is M-BSpace", _s((*c).name), key);
                                 key = keyc::KEYC_BSPACE as u64 | KEYC_META;
                             }
                         }
