@@ -28,16 +28,11 @@ for cmd in new-pane split-window; do
 	[ "$($TMUX show -pv -t "$id" window-style)" = "bg=red" ] || fail "$cmd: window-style"
 	[ "$($TMUX show -pv -t "$id" window-active-style)" = "bg=red" ] ||
 	    fail "$cmd: window-active-style"
-	# The border styles are window options until tmux 3.8 makes them pane
-	# options, so they are not shown for the pane before that.
-	case "$($TMUX show -pv -t "$id" pane-active-border-style)" in
-	""|"fg=green") ;;
-	*) fail "$cmd: pane-active-border-style" ;;
-	esac
-	case "$($TMUX show -pv -t "$id" pane-border-style)" in
-	""|"fg=blue") ;;
-	*) fail "$cmd: pane-border-style" ;;
-	esac
+	# The border styles are window and pane options.
+	[ "$($TMUX show -pv -t "$id" pane-active-border-style)" = "fg=green" ] ||
+	    fail "$cmd: pane-active-border-style"
+	[ "$($TMUX show -pv -t "$id" pane-border-style)" = "fg=blue" ] ||
+	    fail "$cmd: pane-border-style"
 	# -m turns on remain-on-exit with the key option and sets the message.
 	[ "$($TMUX show -pv -t "$id" remain-on-exit)" = "key" ] || fail "$cmd: remain-on-exit"
 	[ "$($TMUX show -pv -t "$id" remain-on-exit-format)" = "gone #{pane_id}" ] ||

@@ -1384,6 +1384,8 @@ struct window_pane {
 
     border_gc_set: i32,
     border_gc: grid_cell,
+    active_border_gc_set: i32,
+    active_border_gc: grid_cell,
 
     control_bg: i32,
     control_fg: i32,
@@ -2278,7 +2280,7 @@ struct visible_range {
 }
 
 /// Visible areas not obstructed. The ranges are in order from left to right.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct visible_ranges {
     ranges: Vec<visible_range>,
 }

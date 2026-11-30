@@ -89,6 +89,20 @@ unsafe fn cmd_swap_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
                 tailq_insert_after::<_, discr_entry>(&raw mut (*dst_w).panes, tmp_wp, src_wp);
             }
 
+            // From 3b19536df9 (a later commit): swap the panes on the Z index list as well. The
+            // redraw code walks that list and stops only at the pane it started from.
+            tmp_wp = tailq_prev::<_, _, discr_zentry>(dst_wp);
+            tailq_remove::<_, discr_zentry>(&raw mut (*dst_w).z_index, dst_wp);
+            tailq_replace::<_, discr_zentry>(&raw mut (*src_w).z_index, src_wp, dst_wp);
+            if tmp_wp == src_wp {
+                tmp_wp = dst_wp;
+            }
+            if tmp_wp.is_null() {
+                tailq_insert_head::<_, discr_zentry>(&raw mut (*dst_w).z_index, src_wp);
+            } else {
+                tailq_insert_after::<_, discr_zentry>(&raw mut (*dst_w).z_index, tmp_wp, src_wp);
+            }
+
             let src_lc = (*src_wp).layout_cell;
             let dst_lc = (*dst_wp).layout_cell;
             (*src_lc).wp = dst_wp;
