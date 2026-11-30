@@ -286,7 +286,8 @@ pub unsafe fn style_parse(sy: *mut style, base: *const grid_cell, mut in_: *cons
 }
 
 pub unsafe fn style_tostring(sy: *const style) -> *const u8 {
-    type s_type = [i8; 256];
+    // Same size as C. xsnprintf is fatal on overflow in C; here the string is cut short.
+    type s_type = [i8; 2048];
     static mut S_BUF: MaybeUninit<s_type> = MaybeUninit::<s_type>::uninit();
 
     unsafe {
@@ -300,6 +301,16 @@ pub unsafe fn style_tostring(sy: *const style) -> *const u8 {
         let s = &raw mut S_BUF as *mut u8;
         *s = b'\0';
 
+        macro_rules! put {
+            ($($arg:tt)*) => {{
+                let room = size_of::<s_type>() - off as usize;
+                xsnprintf_!(s.add(off as usize), room, $($arg)*).unwrap_or_else(|_| {
+                    *s.add(size_of::<s_type>() - 1) = b'\0';
+                    room - 1
+                }) as i32
+            }};
+        }
+
         if (*sy).list != style_list::STYLE_LIST_OFF {
             if (*sy).list == style_list::STYLE_LIST_ON {
                 tmp = c!("on");
@@ -310,14 +321,7 @@ pub unsafe fn style_tostring(sy: *const style) -> *const u8 {
             } else if (*sy).list == style_list::STYLE_LIST_RIGHT_MARKER {
                 tmp = c!("right-marker");
             }
-            off += xsnprintf_!(
-                s.add(off as usize),
-                size_of::<s_type>() - off as usize,
-                "{}list={}",
-                _s(comma),
-                _s(tmp),
-            )
-            .unwrap() as i32;
+            off += put!("{}list={}", _s(comma), _s(tmp));
             comma = c!(",");
         }
         if (*sy).range_type != style_range_type::STYLE_RANGE_NONE {
@@ -358,14 +362,7 @@ pub unsafe fn style_tostring(sy: *const style) -> *const u8 {
                 );
                 tmp = &raw const b as _;
             }
-            off += xsnprintf_!(
-                s.add(off as usize),
-                size_of::<s_type>() - off as usize,
-                "{}range={}",
-                _s(comma),
-                _s(tmp),
-            )
-            .unwrap() as i32;
+            off += put!("{}range={}", _s(comma), _s(tmp));
             comma = c!(",");
         }
         if (*sy).align != style_align::STYLE_ALIGN_DEFAULT {
@@ -378,14 +375,7 @@ pub unsafe fn style_tostring(sy: *const style) -> *const u8 {
             } else if (*sy).align == style_align::STYLE_ALIGN_ABSOLUTE_CENTRE {
                 tmp = c!("absolute-centre");
             }
-            off += xsnprintf_!(
-                s.add(off as usize),
-                size_of::<s_type>() - off as usize,
-                "{}align={}",
-                _s(comma),
-                _s(tmp),
-            )
-            .unwrap() as i32;
+            off += put!("{}align={}", _s(comma), _s(tmp));
             comma = c!(",");
         }
         if (*sy).default_type != style_default_type::STYLE_DEFAULT_BASE {
@@ -396,92 +386,36 @@ pub unsafe fn style_tostring(sy: *const style) -> *const u8 {
             } else if (*sy).default_type == style_default_type::STYLE_DEFAULT_SET {
                 tmp = c!("set-default");
             }
-            off += xsnprintf_!(
-                s.add(off as usize),
-                size_of::<s_type>() - off as usize,
-                "{}{}",
-                _s(comma),
-                _s(tmp),
-            )
-            .unwrap() as i32;
+            off += put!("{}{}", _s(comma), _s(tmp));
             comma = c!(",");
         }
         if (*sy).fill != 8 {
-            off += xsnprintf_!(
-                s.add(off as usize),
-                size_of::<s_type>() - off as usize,
-                "{}fill={}",
-                _s(comma),
-                colour_tostring((*sy).fill),
-            )
-            .unwrap() as i32;
+            off += put!("{}fill={}", _s(comma), colour_tostring((*sy).fill));
             comma = c!(",");
         }
         if (*gc).fg != 8 {
-            off += xsnprintf_!(
-                s.add(off as usize),
-                size_of::<s_type>() - off as usize,
-                "{}fg={}",
-                _s(comma),
-                colour_tostring((*gc).fg),
-            )
-            .unwrap() as i32;
+            off += put!("{}fg={}", _s(comma), colour_tostring((*gc).fg));
             comma = c!(",");
         }
         if (*gc).bg != 8 {
-            off += xsnprintf_!(
-                s.add(off as usize),
-                size_of::<s_type>() - off as usize,
-                "{}bg={}",
-                _s(comma),
-                colour_tostring((*gc).bg),
-            )
-            .unwrap() as i32;
+            off += put!("{}bg={}", _s(comma), colour_tostring((*gc).bg));
             comma = c!(",");
         }
         if (*gc).us != 8 {
-            off += xsnprintf_!(
-                s.add(off as usize),
-                size_of::<s_type>() - off as usize,
-                "{}us={}",
-                _s(comma),
-                colour_tostring((*gc).us),
-            )
-            .unwrap() as i32;
+            off += put!("{}us={}", _s(comma), colour_tostring((*gc).us));
             comma = c!(",");
         }
         if !(*gc).attr.is_empty() {
-            off += xsnprintf_!(
-                s.add(off as usize),
-                size_of::<s_type>() - off as usize,
-                "{}{}",
-                _s(comma),
-                attributes_tostring((*gc).attr),
-            )
-            .unwrap() as i32;
+            off += put!("{}{}", _s(comma), attributes_tostring((*gc).attr));
             comma = c!(",");
         }
 
         if (*sy).width >= 0 {
-            off += xsnprintf_!(
-                s.add(off as usize),
-                size_of::<s_type>() - off as usize,
-                "{}width={}",
-                _s(comma),
-                (*sy).width,
-            )
-            .unwrap() as i32;
+            off += put!("{}width={}", _s(comma), (*sy).width);
             comma = c!(",");
         }
         if (*sy).pad >= 0 {
-            xsnprintf_!(
-                s.add(off as usize),
-                size_of::<s_type>() - off as usize,
-                "{}pad={}",
-                _s(comma),
-                (*sy).pad,
-            )
-            .unwrap();
+            put!("{}pad={}", _s(comma), (*sy).pad);
         }
 
         if *s == b'\0' {
