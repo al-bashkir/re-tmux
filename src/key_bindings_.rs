@@ -473,9 +473,9 @@ pub unsafe fn key_bindings_init() {
         concat!( "bind -n MouseDown3Pane { if -Ft= '#{||:#{mouse_any_flag},#{&&:#{pane_in_mode},#{?#{m/r:(copy|view)-mode,#{pane_mode}},0,1}}}' { select-pane -t=; send -M } { display-menu -t= -xM -yM -T '#[align=centre]#{pane_index} (#{pane_id})' ", DEFAULT_PANE_MENU!(), " } }"),
         concat!( "bind -n M-MouseDown3Pane { display-menu -t= -xM -yM -T '#[align=centre]#{pane_index} (#{pane_id})' ", DEFAULT_PANE_MENU!(), " }"),
         /* Mouse on scrollbar. */
-        "bind -n MouseDown1ScrollbarUp { copy-mode -u }",
-        "bind -n MouseDown1ScrollbarDown { copy-mode -d }",
-        "bind -n MouseDrag1ScrollbarSlider { copy-mode -S }",
+        "bind -n MouseDown1ScrollbarUp { if -Ft= '#{pane_in_mode}' { send -X page-up } {copy-mode -u } }",
+        "bind -n MouseDown1ScrollbarDown { if -Ft= '#{pane_in_mode}' { send -X page-down } {copy-mode -d } }",
+        "bind -n MouseDrag1ScrollbarSlider { if -Ft= '#{pane_in_mode}' { send -X scroll-to-mouse } { copy-mode -S } }",
 
         /* Copy mode (emacs) keys. */
         "bind -Tcopy-mode C-Space { send -X begin-selection }",

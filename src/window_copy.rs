@@ -1552,6 +1552,24 @@ pub unsafe fn window_copy_cmd_scroll_middle(
     }
 }
 
+// Scroll the pane to the mouse in the scrollbar.
+pub unsafe fn window_copy_cmd_scroll_to_mouse(
+    cs: *mut window_copy_cmd_state,
+) -> window_copy_cmd_action {
+    unsafe {
+        let wp = (*(*cs).wme).wp;
+        let c = (*cs).c;
+        let m = (*cs).m;
+        let scroll_exit = args_has((*cs).wargs, 'e');
+
+        // Without a client there is no slider position to follow (C crashes).
+        if !c.is_null() {
+            window_copy_scroll(wp, (*c).tty.mouse_slider_mpos, (*m).y, scroll_exit);
+        }
+        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+    }
+}
+
 // Scroll line containing the cursor to the top.
 
 pub unsafe fn window_copy_cmd_scroll_top(cs: *mut window_copy_cmd_state) -> window_copy_cmd_action {
@@ -2995,7 +3013,7 @@ struct window_copy_cmd_table_entry {
     f: unsafe fn(*mut window_copy_cmd_state) -> window_copy_cmd_action,
 }
 
-static WINDOW_COPY_CMD_TABLE: [window_copy_cmd_table_entry; 88] = [
+static WINDOW_COPY_CMD_TABLE: [window_copy_cmd_table_entry; 89] = [
     window_copy_cmd_table_entry {
         command: "append-selection",
         args: args_parse::new("", 0, 0, None),
@@ -3415,6 +3433,12 @@ static WINDOW_COPY_CMD_TABLE: [window_copy_cmd_table_entry; 88] = [
         args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_scroll_middle,
+    },
+    window_copy_cmd_table_entry {
+        command: "scroll-to-mouse",
+        args: args_parse::new("e", 0, 0, None),
+        clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_EMACS_ONLY,
+        f: window_copy_cmd_scroll_to_mouse,
     },
     window_copy_cmd_table_entry {
         command: "scroll-top",
