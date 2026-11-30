@@ -908,6 +908,7 @@ pub unsafe fn format_draw(
         let mut list_align = style_align::STYLE_ALIGN_DEFAULT;
 
         let mut gc: grid_cell = zeroed();
+        let mut base_default: grid_cell = zeroed();
         let mut current_default: grid_cell = zeroed();
         let mut sy: style = zeroed();
         let mut saved_sy: style = zeroed();
@@ -917,7 +918,10 @@ pub unsafe fn format_draw(
         let mut fr = null_mut();
         let mut frs: format_ranges = zeroed();
 
+        memcpy__(&raw mut base_default, base);
         memcpy__(&raw mut current_default, base);
+        // From here the default is the copy, which set-default can change.
+        let base: *const grid_cell = &raw const base_default;
         style_set(&raw mut sy, &raw mut current_default);
         tailq_init(&raw mut frs);
         // log_debug("%s: %s", __func__, expanded);
@@ -1043,6 +1047,10 @@ pub unsafe fn format_draw(
                     sy.default_type = style_default_type::STYLE_DEFAULT_BASE;
                 } else if sy.default_type == style_default_type::STYLE_DEFAULT_POP {
                     memcpy__(&raw mut current_default, base);
+                    sy.default_type = style_default_type::STYLE_DEFAULT_BASE;
+                } else if sy.default_type == style_default_type::STYLE_DEFAULT_SET {
+                    memcpy__(&raw mut base_default, &raw const saved_sy.gc);
+                    memcpy__(&raw mut current_default, &raw const saved_sy.gc);
                     sy.default_type = style_default_type::STYLE_DEFAULT_BASE;
                 }
 
