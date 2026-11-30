@@ -1280,9 +1280,7 @@ pub unsafe fn tty_redraw_region(tty: *mut tty, ctx: *const tty_ctx) {
 
         // If region is large, schedule a redraw.
         // In most cases this is likely to be followed by some more scrolling.
-        if tty_large_region(tty, ctx)
-            && !(*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED)
-        {
+        if tty_large_region(tty, ctx) || (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
             log_debug!("tty_redraw_region: {} large region redraw", _s((*c).name));
             (*ctx).redraw_cb.unwrap()(ctx);
             return;
