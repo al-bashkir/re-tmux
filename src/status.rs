@@ -909,7 +909,11 @@ pub unsafe fn status_prompt_redraw(c: *mut client) -> i32 {
 
             let n = options_get_number_((*s).options, "prompt-cursor-colour");
             (*(*sl).active).default_ccolour = n as i32;
-            let n = options_get_number_((*s).options, "prompt-cursor-style");
+            let n = if (*c).prompt_mode == prompt_mode::PROMPT_COMMAND {
+                options_get_number_((*s).options, "prompt-command-cursor-style")
+            } else {
+                options_get_number_((*s).options, "prompt-cursor-style")
+            };
             screen_set_cursor_style(
                 n as u32,
                 &raw mut (*(*sl).active).default_cstyle,

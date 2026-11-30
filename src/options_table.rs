@@ -263,7 +263,7 @@ macro_rules! options_table_window_hook {
     };
 }
 
-pub static OPTIONS_TABLE: [options_table_entry; 210] = [
+pub static OPTIONS_TABLE: [options_table_entry; 211] = [
     options_table_entry {
         name: "backspace",
         type_: options_table_type::OPTIONS_TABLE_KEY,
@@ -999,6 +999,15 @@ pub static OPTIONS_TABLE: [options_table_entry; 210] = [
         choices: &OPTIONS_TABLE_CURSOR_STYLE_LIST,
         default_num: 0,
         text: c!("Style of the cursor when in the command prompt."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "prompt-command-cursor-style",
+        type_: options_table_type::OPTIONS_TABLE_CHOICE,
+        scope: OPTIONS_TABLE_SESSION,
+        choices: &OPTIONS_TABLE_CURSOR_STYLE_LIST,
+        default_num: 0,
+        text: c!("Style of the cursor in the command prompt when in command mode, if 'status-keys' is set to 'vi'."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
