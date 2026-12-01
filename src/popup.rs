@@ -20,8 +20,7 @@ bitflags::bitflags! {
     pub struct popup_flag : i32 {
         const POPUP_CLOSEEXIT = 0x1;
         const POPUP_CLOSEEXITZERO = 0x2;
-        const POPUP_INTERNAL = 0x4;
-        const POPUP_CLOSEANYKEY = 0x8;
+        const POPUP_CLOSEANYKEY = 0x4;
     }
 }
 
@@ -99,13 +98,6 @@ static POPUP_MENU_ITEMS: [menu_item; 8] = [
     menu_item::new("", KEYC_NONE, null_mut()),
     menu_item::new("To Horizontal Pane", 'h' as u64, null_mut()),
     menu_item::new("To Vertical Pane", 'v' as u64, null_mut()),
-];
-
-static POPUP_INTERNAL_MENU_ITEMS: [menu_item; 4] = [
-    menu_item::new("Close", 'q' as u64, null_mut()),
-    menu_item::new("", KEYC_NONE, null_mut()),
-    menu_item::new("Fill Space", 'F' as u64, null_mut()),
-    menu_item::new("Centre", 'C' as u64, null_mut()),
 ];
 
 pub unsafe fn popup_redraw_cb(ttyctx: *const tty_ctx) {
@@ -730,17 +722,7 @@ pub unsafe fn popup_key_cb(c: *mut client, data: *mut c_void, event: *mut key_ev
             }
             // menu:
             (*pd).menu = Box::leak(menu_create(""));
-            if (*pd).flags.intersects(popup_flag::POPUP_INTERNAL) {
-                menu_add_items(
-                    (*pd).menu,
-                    POPUP_INTERNAL_MENU_ITEMS.as_slice(),
-                    null_mut(),
-                    c,
-                    null_mut(),
-                );
-            } else {
-                menu_add_items((*pd).menu, &POPUP_MENU_ITEMS, null_mut(), c, null_mut());
-            }
+            menu_add_items((*pd).menu, &POPUP_MENU_ITEMS, null_mut(), c, null_mut());
             #[expect(clippy::manual_midpoint, reason = "not really being used as midpoint calculation")]
             let x = (*m).x.saturating_sub(((*(*pd).menu).width + 4) / 2);
             (*pd).md = menu_prepare(
