@@ -13,6 +13,7 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use crate::compat::queue::{tailq_insert_after, tailq_insert_before, tailq_remove};
+use crate::cmd_resize_pane::cmd_resize_pane_mouse_position;
 use crate::*;
 use crate::options_::options_set_parent;
 
@@ -38,8 +39,8 @@ pub static CMD_MOVE_PANE_ENTRY: cmd_entry = cmd_entry {
     name: "move-pane",
     alias: Some("movep"),
 
-    args: args_parse::new("bdD::fhvl:L::P:R::s:t:U::X:Y:z:", 0, 0, None),
-    usage: "[-bdfhv] [-D lines] [-l size] [-L columns] [-P position] [-R columns] [-s src-pane] [-t dst-pane] [-U lines] [-X x-position] [-Y y-position] [-z z-index]",
+    args: args_parse::new("bdD::fhMvl:L::P:R::s:t:U::X:Y:z:", 0, 0, None),
+    usage: "[-bdfhMv] [-D lines] [-l size] [-L columns] [-P position] [-R columns] [-s src-pane] [-t dst-pane] [-U lines] [-X x-position] [-Y y-position] [-z z-index]",
 
     source: cmd_entry_flag::new(
         b's',
@@ -255,6 +256,67 @@ unsafe fn cmd_join_pane_move(
     }
 }
 
+/// Start moving a floating pane with the mouse (move-pane -M).
+unsafe fn cmd_join_pane_mouse_update(item: *mut cmdq_item) -> cmd_retval {
+    unsafe {
+        let target = cmdq_get_target(item);
+        let event = cmdq_get_event(item);
+        let c = cmdq_get_client(item);
+        let mut s = (*target).s;
+        let mut wl: *mut winlink = null_mut();
+
+        if !(*event).m.valid {
+            return cmd_retval::CMD_RETURN_NORMAL;
+        }
+        let Some(wp) = cmd_mouse_pane(&raw mut (*event).m, &raw mut s, &raw mut wl) else {
+            return cmd_retval::CMD_RETURN_NORMAL;
+        };
+        let wp = wp.as_ptr();
+        if c.is_null() || (*c).session != s {
+            return cmd_retval::CMD_RETURN_NORMAL;
+        }
+        if !window_pane_is_floating(wp) {
+            return cmd_retval::CMD_RETURN_NORMAL;
+        }
+
+        let w = (*wl).window;
+        window_redraw_active_switch(w, wp);
+        window_set_active_pane(w, wp, 1);
+
+        (*c).tty.mouse_drag_update = Some(cmd_join_pane_mouse_move);
+        cmd_join_pane_mouse_move(c, &raw mut (*event).m);
+        cmd_retval::CMD_RETURN_NORMAL
+    }
+}
+
+/// Move the pane of a mouse drag by the distance the mouse moved. The offsets stay in the window:
+/// a client can send any position, and the tty code adds the pane offsets as unsigned numbers.
+unsafe fn cmd_join_pane_mouse_move(c: *mut client, m: *mut mouse_event) {
+    unsafe {
+        let mut wl: *mut winlink = null_mut();
+        let Some(wp) = cmd_mouse_pane(m, null_mut(), &raw mut wl) else {
+            (*c).tty.mouse_drag_update = None;
+            return;
+        };
+        let w = (*wl).window;
+        let lc = (*wp.as_ptr()).layout_cell;
+        if lc.is_null() {
+            return;
+        }
+
+        let (x, y) = cmd_resize_pane_mouse_position(&*m, (*m).x, (*m).y);
+        let (lx, ly) = cmd_resize_pane_mouse_position(&*m, (*m).lx, (*m).ly);
+
+        if x != lx || y != ly {
+            (*lc).xoff = (i64::from((*lc).xoff) + (x - lx)).clamp(0, i64::from((*w).sx)) as i32;
+            (*lc).yoff = (i64::from((*lc).yoff) + (y - ly)).clamp(0, i64::from((*w).sy)) as i32;
+            layout_fix_panes(w, null_mut());
+            server_redraw_window(w);
+            server_redraw_window_borders(w);
+        }
+    }
+}
+
 /// Move a floating pane to a place in the Z order (move-pane -z).
 unsafe fn cmd_join_pane_zindex(
     item: *mut cmdq_item,
@@ -304,6 +366,9 @@ unsafe fn cmd_join_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
         let dst_idx = (*dst_wl).idx;
         server_unzoom_window(dst_w);
 
+        if std::ptr::eq(cmd_get_entry(self_), &CMD_MOVE_PANE_ENTRY) && args_has(args, 'M') {
+            return cmd_join_pane_mouse_update(item);
+        }
         if std::ptr::eq(cmd_get_entry(self_), &CMD_MOVE_PANE_ENTRY)
             && ['P', 'z', 'X', 'Y', 'U', 'D', 'L', 'R']
                 .into_iter()

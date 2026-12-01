@@ -225,23 +225,23 @@ unsafe fn cmd_resize_pane_mouse_update(item: *mut cmdq_item) -> cmd_retval {
         }
 
         if !window_pane_is_floating(wp) {
-            (*c).tty.mouse_drag_update = Some(cmd_resize_pane_mouse_update_tiled);
-            cmd_resize_pane_mouse_update_tiled(c, &raw mut (*event).m);
+            (*c).tty.mouse_drag_update = Some(cmd_resize_pane_mouse_resize_tiled);
+            cmd_resize_pane_mouse_resize_tiled(c, &raw mut (*event).m);
             return cmd_retval::CMD_RETURN_NORMAL;
         }
 
         window_redraw_active_switch(w, wp);
         window_set_active_pane(w, wp, 1);
 
-        (*c).tty.mouse_drag_update = Some(cmd_resize_pane_mouse_update_floating);
-        cmd_resize_pane_mouse_update_floating(c, &raw mut (*event).m);
+        (*c).tty.mouse_drag_update = Some(cmd_resize_pane_mouse_resize_move_floating);
+        cmd_resize_pane_mouse_resize_move_floating(c, &raw mut (*event).m);
         cmd_retval::CMD_RETURN_NORMAL
     }
 }
 
 /// Move the position of the mouse in the client to a position in the window: `m.x + m.ox` and so
 /// on, less the status lines. The sums are made in 64 bits, a client can send any position.
-fn cmd_resize_pane_mouse_position(m: &mouse_event, x: u32, y: u32) -> (i64, i64) {
+pub fn cmd_resize_pane_mouse_position(m: &mouse_event, x: u32, y: u32) -> (i64, i64) {
     let mut y = y as i64 + m.oy as i64;
     let x = x as i64 + m.ox as i64;
     if m.statusat == 0 && y >= m.statuslines as i64 {
@@ -254,7 +254,7 @@ fn cmd_resize_pane_mouse_position(m: &mouse_event, x: u32, y: u32) -> (i64, i64)
 
 /// Resize or move a floating pane (the pane the drag started in) with the mouse. A corner or border
 /// of the pane is dragged; the top border moves the pane.
-unsafe fn cmd_resize_pane_mouse_update_floating(c: *mut client, m: *mut mouse_event) {
+unsafe fn cmd_resize_pane_mouse_resize_move_floating(c: *mut client, m: *mut mouse_event) {
     unsafe {
         let min = PANE_MINIMUM as i64;
 
@@ -375,7 +375,7 @@ unsafe fn cmd_resize_pane_mouse_update_floating(c: *mut client, m: *mut mouse_ev
     }
 }
 
-unsafe fn cmd_resize_pane_mouse_update_tiled(c: *mut client, m: *mut mouse_event) {
+unsafe fn cmd_resize_pane_mouse_resize_tiled(c: *mut client, m: *mut mouse_event) {
     unsafe {
         let mut y: u32;
         let mut ly: u32;
