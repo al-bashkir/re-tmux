@@ -418,12 +418,14 @@ unsafe fn layout_construct(
 ) -> i32 {
     unsafe {
         *lc = layout_construct_cell(lcparent, layout);
+        if (*lc).is_null() {
+            return -1;
+        }
 
         'fail: {
             match **layout {
                 b',' | b'}' | b']' | b'>' | b'\0' => return 0,
-                b'{' | b'[' if (*lc).is_null() => break 'fail,
-                b'{' => (**lc).type_ = layout_type::LAYOUT_LEFTRIGHT,
+                b'{' =>(**lc).type_ = layout_type::LAYOUT_LEFTRIGHT,
                 b'[' => (**lc).type_ = layout_type::LAYOUT_TOPBOTTOM,
                 _ => break 'fail,
             }
