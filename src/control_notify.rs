@@ -227,6 +227,13 @@ pub unsafe fn control_notify_session_closed(_: *mut session) {
 
 pub unsafe fn control_notify_session_window_changed(s: *mut session) {
     unsafe {
+        // A deferred session-window-changed notification can fire after the session has been
+        // destroyed (which sets curw to NULL) but is kept alive by the notification's reference.
+        // Skip the notification.
+        if (*s).curw.is_null() {
+            return;
+        }
+
         for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
             {
                 if !CONTROL_SHOULD_NOTIFY_CLIENT!(c) {
