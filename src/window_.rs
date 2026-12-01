@@ -620,6 +620,8 @@ pub unsafe fn window_redraw_active_switch(w: *mut window, mut wp: *mut window_pa
             let gc2 = &raw mut (*wp).cached_active_gc;
             if grid_cells_look_equal(gc1, gc2) == 0 {
                 (*wp).flags |= window_pane_flags::PANE_REDRAW;
+            } else if (*wp).cached_dim != (*wp).cached_active_dim {
+                (*wp).flags |= window_pane_flags::PANE_REDRAW;
             } else {
                 let mut c1 = window_pane_get_palette(ptr_to_ref(wp), (*gc1).fg);
                 let mut c2 = window_pane_get_palette(ptr_to_ref(wp), (*gc2).fg);
@@ -2184,7 +2186,7 @@ pub unsafe fn window_pane_get_bg(wp: *mut window_pane) -> i32 {
         let mut c = window_pane_get_bg_control_client(wp);
         if c == -1 {
             let mut defaults: grid_cell = zeroed();
-            tty_default_colours(&raw mut defaults, wp);
+            tty_default_colours(&raw mut defaults, wp, null_mut());
             if COLOUR_DEFAULT(defaults.bg) {
                 c = window_get_bg_client(wp);
             } else {

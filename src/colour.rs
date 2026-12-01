@@ -113,6 +113,24 @@ pub fn colour_force_rgb(c: i32) -> i32 {
     }
 }
 
+/// Dim colour by a percentage.
+pub fn colour_dim(c: i32, dim: u32) -> i32 {
+    if dim == 0 || COLOUR_DEFAULT(c) {
+        return c;
+    }
+    if dim >= 100 {
+        return colour_join_rgb(0, 0, 0);
+    }
+
+    let c = colour_force_rgb(c);
+    if c == -1 {
+        return -1;
+    }
+    let (r, g, b) = colour_split_rgb(c);
+    let dimmer = |v: u8| (v as u32 * (100 - dim) / 100) as u8;
+    colour_join_rgb(dimmer(r), dimmer(g), dimmer(b))
+}
+
 /// Convert colour to a string.
 pub fn colour_tostring(c: i32) -> Cow<'static, str> {
     if c == -1 {
@@ -1165,6 +1183,22 @@ mod tests {
         }
         assert_eq!(colour_byname("Grey101"), -1);
         assert_eq!(colour_byname("greyish"), -1);
+    }
+
+    #[test]
+    fn dim_colours() {
+        let rgb = colour_join_rgb(200, 100, 50);
+        assert_eq!(colour_dim(rgb, 0), rgb);
+        assert_eq!(colour_dim(rgb, 50), colour_join_rgb(100, 50, 25));
+        assert_eq!(colour_dim(rgb, 40), colour_join_rgb(120, 60, 30));
+        assert_eq!(colour_dim(rgb, 100), colour_join_rgb(0, 0, 0));
+        assert_eq!(colour_dim(rgb, u32::MAX), colour_join_rgb(0, 0, 0));
+        // Default colours stay as they are, a colour that is not known gives -1.
+        assert_eq!(colour_dim(8, 50), 8);
+        assert_eq!(colour_dim(9, 50), 9);
+        assert_eq!(colour_dim(-1, 50), -1);
+        assert_eq!(colour_dim(1, 40), colour_dim(colour_force_rgb(1), 40));
+        assert_eq!(colour_dim(196 | COLOUR_FLAG_256, 40), colour_join_rgb(153, 0, 0));
     }
 
     #[test]

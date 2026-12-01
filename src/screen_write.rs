@@ -390,7 +390,11 @@ unsafe fn screen_write_initctx(
         } else {
             (*ttyctx).redraw_cb = Some(screen_write_redraw_cb);
             if !(*ctx).wp.is_null() {
-                tty_default_colours(&raw mut (*ttyctx).defaults, (*ctx).wp);
+                tty_default_colours(
+                    &raw mut (*ttyctx).defaults,
+                    (*ctx).wp,
+                    &raw mut (*ttyctx).style_ctx.dim,
+                );
                 (*ttyctx).style_ctx.palette = &raw mut (*(*ctx).wp).palette;
                 (*ttyctx).set_client_cb = Some(screen_write_set_client_cb);
                 (*ttyctx).arg = (*ctx).wp.cast();

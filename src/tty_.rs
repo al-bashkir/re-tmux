@@ -3055,6 +3055,40 @@ pub unsafe fn tty_hyperlink(tty: *mut tty, gc: *const grid_cell, hl: *mut hyperl
     }
 }
 
+/// Work out the real colour of a default colour, so that it can be dimmed.
+unsafe fn tty_dim_default_colour(tty: *mut tty, c: i32, foreground: bool) -> i32 {
+    unsafe {
+        if !COLOUR_DEFAULT(c) {
+            return c;
+        }
+
+        if foreground && (*tty).fg != -1 {
+            return (*tty).fg;
+        }
+        if !foreground && (*tty).bg != -1 {
+            return (*tty).bg;
+        }
+
+        match (*(*tty).client).theme {
+            client_theme::THEME_DARK => {
+                if foreground {
+                    7
+                } else {
+                    0
+                }
+            }
+            client_theme::THEME_LIGHT => {
+                if foreground {
+                    0
+                } else {
+                    7
+                }
+            }
+            _ => c,
+        }
+    }
+}
+
 /// Set the attributes of a cell on the terminal. A null `style_ctx` means the default cell, no
 /// palette and no hyperlinks.
 pub unsafe fn tty_attributes(tty: *mut tty, gc: *const grid_cell, style_ctx: *const tty_style_ctx) {
@@ -3066,6 +3100,7 @@ pub unsafe fn tty_attributes(tty: *mut tty, gc: *const grid_cell, style_ctx: *co
         let default_style_ctx = tty_style_ctx {
             defaults: &raw const GRID_DEFAULT_CELL,
             palette: null(),
+            dim: 0,
             hyperlinks: null_mut(),
         };
         let style_ctx = if style_ctx.is_null() {
@@ -3083,6 +3118,26 @@ pub unsafe fn tty_attributes(tty: *mut tty, gc: *const grid_cell, style_ctx: *co
             }
             if gc2.bg == 8 {
                 gc2.bg = (*(*style_ctx).defaults).bg;
+            }
+            let mut changed = colour_palette_get(ptr_to_ref(palette), gc2.fg);
+            if changed != -1 {
+                gc2.fg = changed;
+            }
+            changed = colour_palette_get(ptr_to_ref(palette), gc2.bg);
+            if changed != -1 {
+                gc2.bg = changed;
+            }
+        }
+        if (*style_ctx).dim != 0 {
+            gc2.fg = tty_dim_default_colour(tty, gc2.fg, true);
+            gc2.bg = tty_dim_default_colour(tty, gc2.bg, false);
+            let mut changed = colour_dim(gc2.fg, (*style_ctx).dim);
+            if changed != -1 {
+                gc2.fg = changed;
+            }
+            changed = colour_dim(gc2.bg, (*style_ctx).dim);
+            if changed != -1 {
+                gc2.bg = changed;
             }
         }
 
@@ -3569,21 +3624,25 @@ unsafe fn tty_style_changed(wp: *mut window_pane) {
         format_defaults(ft, null_mut(), None, None, NonNull::new(wp));
 
         tty_window_default_style(&raw mut (*wp).cached_active_gc, wp);
-        style_add(
+        let sy = style_add(
             &raw mut (*wp).cached_active_gc,
             oo,
             c!("window-active-style"),
             ft,
         );
+        (*wp).cached_active_dim = (*sy).dim as u32;
 
         tty_window_default_style(&raw mut (*wp).cached_gc, wp);
-        style_add(&raw mut (*wp).cached_gc, oo, c!("window-style"), ft);
+        let sy = style_add(&raw mut (*wp).cached_gc, oo, c!("window-style"), ft);
+        (*wp).cached_dim = (*sy).dim as u32;
 
         format_free(ft);
     }
 }
 
-pub unsafe fn tty_default_colours(gc: *mut grid_cell, wp: *mut window_pane) {
+/// Get the default colours of a pane. If `dim` is not null, it is set to the dim percentage of
+/// the pane style.
+pub unsafe fn tty_default_colours(gc: *mut grid_cell, wp: *mut window_pane, dim: *mut u32) {
     unsafe {
         if (*wp).flags.intersects(window_pane_flags::PANE_STYLECHANGED) {
             tty_style_changed(wp);
@@ -3599,6 +3658,14 @@ pub unsafe fn tty_default_colours(gc: *mut grid_cell, wp: *mut window_pane) {
             (*gc).bg = (*wp).cached_active_gc.bg;
         } else {
             (*gc).bg = (*wp).cached_gc.bg;
+        }
+
+        if !dim.is_null() {
+            *dim = if wp == (*(*wp).window).active {
+                (*wp).cached_active_dim
+            } else {
+                (*wp).cached_dim
+            };
         }
     }
 }

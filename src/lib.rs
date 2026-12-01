@@ -973,6 +973,7 @@ enum style_default_type {
 struct style {
     gc: grid_cell,
     ignore: i32,
+    dim: i32,
 
     fill: i32,
     align: style_align,
@@ -1389,6 +1390,8 @@ struct window_pane {
 
     cached_gc: grid_cell,
     cached_active_gc: grid_cell,
+    cached_dim: u32,
+    cached_active_dim: u32,
     palette: colour_palette,
     last_theme: client_theme,
     border_status_line: style_line_entry,
@@ -1862,6 +1865,7 @@ const TTY_ALL_REQUEST_FLAGS: tty_flags = tty_flags::TTY_HAVEDA
 struct tty_style_ctx {
     defaults: *const grid_cell,
     palette: *const colour_palette,
+    dim: u32,
     hyperlinks: *mut hyperlinks,
 }
 

@@ -328,6 +328,7 @@ pub unsafe fn popup_draw_cb(c: *mut client, data: *mut c_void, rctx: *mut screen
         let style_ctx = tty_style_ctx {
             defaults,
             palette: &raw const (*pd).palette,
+            dim: 0,
             hyperlinks: (*s.as_ptr()).hyperlinks,
         };
 

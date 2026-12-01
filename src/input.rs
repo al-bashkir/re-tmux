@@ -3173,7 +3173,7 @@ unsafe fn input_osc_10(ictx: *mut input_ctx, p: *const u8) {
             }
             c = window_pane_get_fg_control_client(wp);
             if c == -1 {
-                tty_default_colours(&raw mut defaults, wp);
+                tty_default_colours(&raw mut defaults, wp, null_mut());
                 if COLOUR_DEFAULT(defaults.fg) {
                     c = window_pane_get_fg(wp);
                 } else {

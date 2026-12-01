@@ -29,6 +29,7 @@ pub static mut STYLE_DEFAULT: style = style {
         0,
     ),
     ignore: 0,
+    dim: 0,
 
     fill: 8,
     align: style_align::STYLE_ALIGN_DEFAULT,
@@ -223,6 +224,14 @@ pub unsafe fn style_parse(sy: *mut style, base: *const grid_cell, mut in_: *cons
                         break 'error;
                     }
                     (*sy).fill = value;
+                } else if end > 4 && strncasecmp(tmp, c!("dim="), 4) == 0 {
+                    if *tmp.add(end - 1) == b'%' {
+                        *tmp.add(end - 1) = b'\0';
+                    }
+                    let Ok(n) = strtonum(tmp.add(4), 0u32, 100) else {
+                        break 'error;
+                    };
+                    (*sy).dim = n as i32;
                 } else if end > 3 && strncasecmp(tmp.add(1), c!("g="), 2) == 0 {
                     let value = colour_fromstring(&cstr_to_str(tmp.add(3)));
                     if value == -1 {
@@ -422,6 +431,10 @@ pub unsafe fn style_tostring(sy: *const style) -> *const u8 {
             off += put!("{}fill={}", _s(comma), colour_tostring((*sy).fill));
             comma = c!(",");
         }
+        if (*sy).dim != 0 {
+            off += put!("{}dim={}%", _s(comma), (*sy).dim);
+            comma = c!(",");
+        }
         if (*gc).fg != 8 {
             off += put!("{}fg={}", _s(comma), colour_tostring((*gc).fg));
             comma = c!(",");
@@ -463,7 +476,7 @@ pub unsafe fn style_add(
     oo: *mut options,
     name: *const u8,
     mut ft: *mut format_tree,
-) {
+) -> *mut style {
     unsafe {
         let mut ft0: *mut format_tree = null_mut();
 
@@ -490,6 +503,7 @@ pub unsafe fn style_add(
         if !ft0.is_null() {
             format_free(ft0);
         }
+        sy
     }
 }
 

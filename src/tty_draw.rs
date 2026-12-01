@@ -158,6 +158,7 @@ pub unsafe fn tty_draw_line(
         let default_style_ctx = tty_style_ctx {
             defaults: &raw const GRID_DEFAULT_CELL,
             palette: null(),
+            dim: 0,
             hyperlinks: (*s).hyperlinks,
         };
         let style_ctx = if style_ctx.is_null() {

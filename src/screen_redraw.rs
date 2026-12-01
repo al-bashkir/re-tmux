@@ -1341,12 +1341,13 @@ pub unsafe fn screen_redraw_draw_pane(ctx: *mut screen_redraw_ctx, wp: *mut wind
             // Get the visible ranges of the line (not covered by another pane) before drawing it.
             let r = window_visible_ranges(wp, wx, wy as u32, width, None);
 
-            tty_default_colours(&raw mut defaults, wp);
-            let style_ctx = tty_style_ctx {
+            let mut style_ctx = tty_style_ctx {
                 defaults: &raw const defaults,
                 palette,
+                dim: 0,
                 hyperlinks: (*s).hyperlinks,
             };
+            tty_default_colours(&raw mut defaults, wp, &raw mut style_ctx.dim);
             for ri in &r.ranges {
                 if ri.nx == 0 {
                     continue;
