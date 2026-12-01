@@ -1200,6 +1200,11 @@ unsafe fn yylex_token(ps: &mut cmd_parse_state, mut ch: i32) -> *mut u8 {
                         // Spaces and comments inside quotes after \n are removed but
                         // the \n is left.
                         if ch == '\n' as i32 && state != State::None {
+                            ps.input
+                                .as_mut()
+                                .unwrap()
+                                .line
+                                .fetch_add(1, atomic::Ordering::SeqCst);
                             yylex_append1(&mut buf, b'\n');
                             while ({
                                 ch = yylex_getc(ps);
