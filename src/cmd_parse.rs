@@ -684,7 +684,7 @@ mod lexer {
 
     #[derive(Debug)]
     pub enum LexicalError {
-        /// An assignment longer than CMD_PARSE_MAX_ENVIRON_LEN (the error text is already set).
+        /// An assignment over the length limit (the error text is already set).
         EnvironTooLong,
     }
     type Loc = usize;
