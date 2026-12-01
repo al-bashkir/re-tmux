@@ -214,6 +214,44 @@ pub unsafe fn layout_fix_zindexes(w: *mut window, lc: *mut layout_cell) {
     }
 }
 
+/// Is this cell a leaf that is drawn as part of the tiled layout?
+unsafe fn layout_cell_is_tiled(lc: *mut layout_cell) -> bool {
+    unsafe { (*lc).type_ == layout_type::LAYOUT_WINDOWPANE && (*lc).flags & LAYOUT_CELL_FLOATING == 0 }
+}
+
+/// Does this node have a tiled leaf anywhere below it?
+unsafe fn layout_cell_has_tiled_child(lc: *mut layout_cell) -> bool {
+    unsafe {
+        if (*lc).type_ == layout_type::LAYOUT_WINDOWPANE {
+            return false;
+        }
+        tailq_foreach(&raw mut (*lc).cells).any(|lcchild| {
+            let lcchild = lcchild.as_ptr();
+            layout_cell_is_tiled(lcchild) || layout_cell_has_tiled_child(lcchild)
+        })
+    }
+}
+
+/// Is this cell tiled, or a node with a tiled cell below it?
+unsafe fn layout_cell_takes_part(lc: *mut layout_cell) -> bool {
+    unsafe { layout_cell_is_tiled(lc) || layout_cell_has_tiled_child(lc) }
+}
+
+/// Is this the first cell of its parent that is tiled or has a tiled child?
+unsafe fn layout_cell_is_first_tiled(lc: *mut layout_cell) -> bool {
+    unsafe {
+        let lcparent = (*lc).parent;
+        if lcparent.is_null() {
+            return layout_cell_is_tiled(lc);
+        }
+
+        let first = tailq_foreach(&raw mut (*lcparent).cells)
+            .map(NonNull::as_ptr)
+            .find(|&lcchild| layout_cell_takes_part(lcchild));
+        first == Some(lc)
+    }
+}
+
 /// Fix cell offsets for a child cell.
 unsafe fn layout_fix_offsets1(lc: *mut layout_cell) {
     unsafe {
@@ -221,7 +259,7 @@ unsafe fn layout_fix_offsets1(lc: *mut layout_cell) {
             let mut xoff = (*lc).xoff;
             for lcchild in tailq_foreach(&raw mut (*lc).cells) {
                 let lcchild = lcchild.as_ptr();
-                if (*lcchild).flags & LAYOUT_CELL_FLOATING != 0 {
+                if !layout_cell_takes_part(lcchild) {
                     continue;
                 }
                 (*lcchild).xoff = xoff;
@@ -235,7 +273,7 @@ unsafe fn layout_fix_offsets1(lc: *mut layout_cell) {
             let mut yoff = (*lc).yoff;
             for lcchild in tailq_foreach(&raw mut (*lc).cells) {
                 let lcchild = lcchild.as_ptr();
-                if (*lcchild).flags & LAYOUT_CELL_FLOATING != 0 {
+                if !layout_cell_takes_part(lcchild) {
                     continue;
                 }
                 (*lcchild).xoff = (*lc).xoff;
@@ -273,15 +311,8 @@ unsafe fn layout_cell_is_top(w: *mut window, mut lc: *mut layout_cell) -> c_int 
             if next.is_null() {
                 return 0;
             }
-            if (*next).type_ == layout_type::LAYOUT_TOPBOTTOM {
-                // The first cell that is not floating.
-                let mut edge = tailq_first(&raw mut (*next).cells);
-                while !edge.is_null() && (*edge).flags & LAYOUT_CELL_FLOATING != 0 {
-                    edge = tailq_next(edge);
-                }
-                if lc != edge {
-                    return 0;
-                }
+            if (*next).type_ == layout_type::LAYOUT_TOPBOTTOM && !layout_cell_is_first_tiled(lc) {
+                return 0;
             }
             lc = next;
         }
@@ -474,7 +505,7 @@ pub unsafe fn layout_resize_adjust(
         // Child cell runs in a different direction
         if (*lc).type_ != type_ {
             for lcchild in tailq_foreach(&raw mut (*lc).cells) {
-                if (*lcchild.as_ptr()).flags & LAYOUT_CELL_FLOATING != 0 {
+                if !layout_cell_takes_part(lcchild.as_ptr()) {
                     continue;
                 }
                 layout_resize_adjust(w, lcchild.as_ptr(), type_, change);
@@ -482,20 +513,19 @@ pub unsafe fn layout_resize_adjust(
             return;
         }
 
-        // Child cell runs in the same direction. Adjust each child equally
-        // until no further change is possible. (A cell with only floating children, left when the
-        // last tiled pane is closed, has nothing to adjust: C loops here for ever.)
-        if tailq_foreach(&raw mut (*lc).cells)
-            .all(|lcchild| (*lcchild.as_ptr()).flags & LAYOUT_CELL_FLOATING != 0)
-        {
+        // If a node does not contain any tiled cells, there is nothing to do.
+        if !layout_cell_has_tiled_child(lc) {
             return;
         }
+
+        // Child cell runs in the same direction. Adjust each child equally
+        // until no further change is possible.
         while change != 0 {
             for lcchild in tailq_foreach(&raw mut (*lc).cells) {
                 if change == 0 {
                     break;
                 }
-                if (*lcchild.as_ptr()).flags & LAYOUT_CELL_FLOATING != 0 {
+                if !layout_cell_takes_part(lcchild.as_ptr()) {
                     continue;
                 }
                 if change > 0 {
@@ -560,7 +590,7 @@ pub unsafe fn layout_destroy_cell(
 
             (*lc).parent = (*lcparent).parent;
             if (*lc).parent.is_null() {
-                if (*lc).flags & LAYOUT_CELL_FLOATING == 0 {
+                if layout_cell_is_tiled(lc) {
                     (*lc).xoff = 0;
                     (*lc).yoff = 0;
                 }
@@ -1079,7 +1109,7 @@ pub unsafe fn layout_resize_child_cells(w: *mut window, lc: *mut layout_cell) {
         let mut count: u32 = 0;
         let mut previous: u32 = 0;
         for lcchild in tailq_foreach(&raw mut (*lc).cells).map(NonNull::as_ptr) {
-            if (*lcchild).flags & LAYOUT_CELL_FLOATING != 0 {
+            if !layout_cell_takes_part(lcchild) {
                 continue;
             }
             count += 1;
@@ -1102,7 +1132,7 @@ pub unsafe fn layout_resize_child_cells(w: *mut window, lc: *mut layout_cell) {
         // Resize children into the new size.
         let mut idx: u32 = 0;
         for lcchild in tailq_foreach(&raw mut (*lc).cells).map(NonNull::as_ptr) {
-            if (*lcchild).flags & LAYOUT_CELL_FLOATING != 0 {
+            if !layout_cell_takes_part(lcchild) {
                 continue;
             }
             if (*lc).type_ == layout_type::LAYOUT_TOPBOTTOM {
