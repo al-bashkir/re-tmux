@@ -2008,6 +2008,11 @@ pub unsafe fn status_prompt_key(c: *mut client, mut key: key_code) -> prompt_key
                 }
             } else if KEYC_IS_UNICODE(key) {
                 tmp = utf8_to_data(key as u32);
+                // A byte that is not valid UTF-8 is a key with no character: ignore it (C would
+                // put an empty character in the middle of the buffer).
+                if tmp.size == 0 {
+                    return prompt_key_result::PROMPT_KEY_HANDLED;
+                }
             } else {
                 return prompt_key_result::PROMPT_KEY_HANDLED;
             }

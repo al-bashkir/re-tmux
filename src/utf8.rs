@@ -251,7 +251,8 @@ fn utf8_get_size(uc: utf8_char) -> u8 {
     (((uc) >> 24) & 0x1f) as u8
 }
 fn utf8_get_width(uc: utf8_char) -> u8 {
-    (((uc) >> 29) - 1) as u8
+    // A key that is a byte of 0x80 or more is not a utf8_char (no width), as in C the result wraps.
+    ((uc) >> 29).wrapping_sub(1) as u8
 }
 fn utf8_set_size(size: u8) -> utf8_char {
     (size as utf8_char) << 24
