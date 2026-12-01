@@ -2399,7 +2399,7 @@ enum prompt_result {
 
 /// What a key did in a prompt (the result of status_prompt_key), and why the input callback is
 /// called.
-#[derive(Copy, Clone, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum prompt_key_result {
     /// The key is for the caller.
     PROMPT_KEY_NOT_HANDLED,

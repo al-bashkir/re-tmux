@@ -1114,6 +1114,37 @@ unsafe fn mode_tree_draw_prompt(mtd: &mut mode_tree_data, ctx: *mut screen_write
     }
 }
 
+/// A mouse event for the prompt of the mode: only a click of the first button on the line of the
+/// prompt is for it.
+unsafe fn mode_tree_prompt_mouse(
+    mtd: *mut mode_tree_data,
+    m: *mut mouse_event,
+    redraw: &mut bool,
+) -> prompt_key_result {
+    unsafe {
+        let (mut x, mut y) = (0, 0);
+
+        if m.is_null()
+            || MOUSE_BUTTONS((*m).b) != MOUSE_BUTTON_1
+            || MOUSE_DRAG((*m).b)
+            || MOUSE_RELEASE((*m).b)
+            || cmd_mouse_at((*mtd).wp, m, &raw mut x, &raw mut y, 0) != 0
+        {
+            return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
+        }
+        let sx = screen_size_x(&raw mut (*mtd).screen);
+        let py = if (*mtd).prompt_top {
+            Some(0)
+        } else {
+            screen_size_y(&raw mut (*mtd).screen).checked_sub(1)
+        };
+        if py != Some(y) {
+            return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
+        }
+        prompt_mouse((*mtd).prompt, x, 0, sx, redraw)
+    }
+}
+
 /// Close the prompt of the mode and let go of the reference that it holds.
 pub unsafe fn mode_tree_clear_prompt(mtd: *mut mode_tree_data) {
     unsafe {
@@ -1624,7 +1655,7 @@ pub unsafe fn mode_tree_key(
             let alive = prompt_alive(prompt);
             let mut redraw = false;
             let result = if KEYC_IS_MOUSE(*key) {
-                prompt_key_result::PROMPT_KEY_NOT_HANDLED
+                mode_tree_prompt_mouse(mtd, m, &mut redraw)
             } else {
                 prompt_key(prompt, c, *key, &mut redraw)
             };

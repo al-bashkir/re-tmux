@@ -554,7 +554,7 @@ unsafe fn status_prompt_accept(_item: *mut cmdq_item, data: *mut c_void) -> cmd_
         let c: *mut client = data.cast();
 
         if !(*c).prompt.is_null() {
-            status_prompt_key(c, 'y' as key_code);
+            status_prompt_key(c, 'y' as key_code, null_mut());
         }
         cmd_retval::CMD_RETURN_NORMAL
     }
@@ -714,8 +714,13 @@ pub unsafe fn status_prompt_cursor(c: *mut client) -> (u32, u32) {
     unsafe { ((*c).status.prompt_cx, status_prompt_screen_line(c)) }
 }
 
-/// Handle keys in prompt.
-pub unsafe fn status_prompt_key(c: *mut client, key: key_code) -> prompt_key_result {
+/// Handle keys in prompt. `m` is the mouse event of a mouse key: a click of the first button on
+/// the line of the prompt moves the cursor or takes a completion.
+pub unsafe fn status_prompt_key(
+    c: *mut client,
+    key: key_code,
+    m: *mut mouse_event,
+) -> prompt_key_result {
     unsafe {
         let pr = (*c).prompt;
         if pr.is_null() {
@@ -725,7 +730,20 @@ pub unsafe fn status_prompt_key(c: *mut client, key: key_code) -> prompt_key_res
         // The callback can set another prompt: this one is then freed and the host leaves it.
         let alive = prompt_alive(pr);
         let mut redraw = false;
-        let result = prompt_key(pr, c, key, &mut redraw);
+        let result = if KEYC_IS_MOUSE(key) {
+            if m.is_null()
+                || MOUSE_BUTTONS((*m).b) != MOUSE_BUTTON_1
+                || MOUSE_DRAG((*m).b)
+                || MOUSE_RELEASE((*m).b)
+                || (*m).y != status_prompt_screen_line(c)
+            {
+                return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
+            }
+            let (ax, aw) = status_message_area(c);
+            prompt_mouse(pr, (*m).x, ax, aw, &mut redraw)
+        } else {
+            prompt_key(pr, c, key, &mut redraw)
+        };
         if redraw && !(*c).prompt.is_null() {
             (*c).flags |= client_flag::REDRAWSTATUS;
         }

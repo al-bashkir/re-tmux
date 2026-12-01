@@ -441,6 +441,70 @@ fn complete_commands(s: &str, aliases: &[&[u8]]) -> Vec<String> {
     list
 }
 
+/// The keys that the insert mode of vi takes as the keys of emacs.
+const INSERT_MODE_KEYS: [key_code; 26] = [
+    code::A_CTRL,
+    code::C_CTRL,
+    code::E_CTRL,
+    code::G_CTRL,
+    code::H_CTRL,
+    code::TAB,
+    code::K_CTRL,
+    code::N_CTRL,
+    code::P_CTRL,
+    code::T_CTRL,
+    code::U_CTRL,
+    code::V_CTRL,
+    code::W_CTRL,
+    code::Y_CTRL,
+    code::LF,
+    code::CR,
+    code::LEFT_CTRL,
+    code::RIGHT_CTRL,
+    code::KEYC_BSPACE,
+    code::KEYC_DC,
+    code::KEYC_DOWN,
+    code::KEYC_END,
+    code::KEYC_HOME,
+    code::KEYC_LEFT,
+    code::KEYC_RIGHT,
+    code::KEYC_UP,
+];
+
+/// The key of emacs for each key of the command mode of vi (the keys that change the mode, and the
+/// ones that are kept as they are, are in `translate_key`).
+const VI_COMMAND_KEYS: [(key_code, key_code); 29] = [
+    (code::A_UPPER, code::KEYC_END),
+    (code::DOLLAR, code::KEYC_END),
+    (code::I_UPPER, code::KEYC_HOME),
+    (code::ZERO, code::KEYC_HOME),
+    (code::CARET, code::KEYC_HOME),
+    (code::C_UPPER, code::K_CTRL),
+    (code::D_UPPER, code::K_CTRL),
+    (code::X_UPPER, code::KEYC_BSPACE),
+    (code::B, code::B_META),
+    (code::B_UPPER, code::B_UPPER_VI),
+    (code::D, code::U_CTRL),
+    (code::E, code::E_VI),
+    (code::E_UPPER, code::E_UPPER_VI),
+    (code::W, code::W_VI),
+    (code::W_UPPER, code::W_UPPER_VI),
+    (code::P, code::Y_CTRL),
+    (code::Q, code::C_CTRL),
+    (code::S, code::KEYC_DC),
+    (code::KEYC_DC, code::KEYC_DC),
+    (code::X, code::KEYC_DC),
+    (code::KEYC_DOWN, code::KEYC_DOWN),
+    (code::J, code::KEYC_DOWN),
+    (code::KEYC_LEFT, code::KEYC_LEFT),
+    (code::H, code::KEYC_LEFT),
+    (code::A, code::KEYC_RIGHT),
+    (code::KEYC_RIGHT, code::KEYC_RIGHT),
+    (code::L, code::KEYC_RIGHT),
+    (code::KEYC_UP, code::KEYC_UP),
+    (code::K, code::KEYC_UP),
+];
+
 /// What `prompt_key` has to do after the edit of the buffer. The callback is called from
 /// `prompt_key`, where no reference to the prompt is held.
 enum Step {
@@ -473,6 +537,17 @@ enum Flow {
     /// The key is a character to insert.
     Append,
     Out(Step),
+}
+
+impl Flow {
+    /// The text changed, or nothing did.
+    fn from_changed(changed: bool) -> Flow {
+        if changed {
+            Flow::Changed(b'=')
+        } else {
+            Flow::Plain
+        }
+    }
 }
 
 impl prompt {
@@ -524,53 +599,63 @@ impl prompt {
         None
     }
 
-    /// Finish completion: replace the word at the cursor with `s`, or with the completion of it.
-    fn replace_complete(&mut self, s: Option<&str>, aliases: &[&[u8]]) -> bool {
+    /// Where the word at the cursor begins and ends (the items from the first to the last, not
+    /// with it). None if there is no word.
+    fn word_bounds(&self) -> Option<(usize, usize)> {
         let size = self.buffer.len();
+        let sp = |i: usize| space(self.buffer.get(i));
 
         // Work out where the cursor currently is.
         let idx = self.index.saturating_sub(1).min(size);
 
         // Find the word we are in.
-        let sp = |buffer: &[utf8_data], i: usize| space(buffer.get(i));
         let mut first = idx;
-        while first > 0 && !sp(&self.buffer, first) {
+        while first > 0 && !sp(first) {
             first -= 1;
         }
-        while first < size && sp(&self.buffer, first) {
-            first += 1;
-        }
+        let first = self.skip_spaces(first);
         let mut last = idx;
-        while last < size && !sp(&self.buffer, last) {
+        while last < size && !sp(last) {
             last += 1;
         }
-        while last > 0 && sp(&self.buffer, last) {
+        while last > 0 && sp(last) {
             last -= 1;
         }
         if last < size {
             last += 1;
         }
-        if last < first {
-            return false;
+        (last >= first).then_some((first, last))
+    }
+
+    /// The text of the word that is to be completed: the word has to fit in 64 bytes (with the
+    /// terminator of C); it is cut at a NUL.
+    fn word_text(&self, first: usize, last: usize) -> Option<String> {
+        let mut word = Vec::new();
+        for ud in &self.buffer[first..last] {
+            if word.len() + ud.size as usize >= 64 {
+                return None;
+            }
+            word.extend_from_slice(ud.initialized_slice());
         }
+        let word = String::from_utf8_lossy(&word);
+        Some(word.split('\0').next().unwrap_or_default().to_string())
+    }
+
+    /// Finish completion: replace the word at the cursor with `s`, or with the completion of it.
+    fn replace_complete(&mut self, s: Option<&str>, aliases: &[&[u8]]) -> bool {
+        let Some((first, last)) = self.word_bounds() else {
+            return false;
+        };
 
         let completion;
         let s = match s {
             Some(s) => s,
             None => {
-                // The word has to fit in 64 bytes (with the terminator).
-                let mut word = Vec::new();
-                for ud in &self.buffer[first..last] {
-                    if word.len() + ud.size as usize >= 64 {
-                        return false;
-                    }
-                    word.extend_from_slice(ud.initialized_slice());
-                }
-                let word = String::from_utf8_lossy(&word[..]);
-                let word = word.split('\0').next().unwrap_or_default();
-
+                let Some(word) = self.word_text(first, last) else {
+                    return false;
+                };
                 // Try to complete it.
-                completion = self.complete(word, first, aliases);
+                completion = self.complete(&word, first, aliases);
                 match &completion {
                     Some(completion) => completion,
                     None => return false,
@@ -584,6 +669,14 @@ impl prompt {
         true
     }
 
+    /// The index of the first item at or after `idx` that is not a space.
+    fn skip_spaces(&self, mut idx: usize) -> usize {
+        while idx < self.buffer.len() && space(self.buffer.get(idx)) {
+            idx += 1;
+        }
+        idx
+    }
+
     /// Prompt forward to the next beginning of a word.
     fn forward_word(&mut self, vi: bool, separators: &[u8]) {
         let size = self.buffer.len();
@@ -591,9 +684,7 @@ impl prompt {
 
         // In emacs mode, skip until the first non-whitespace character.
         if !vi {
-            while idx != size && space(self.buffer.get(idx)) {
-                idx += 1;
-            }
+            idx = self.skip_spaces(idx);
         }
 
         // Can't move forward if we're already at the end.
@@ -612,9 +703,7 @@ impl prompt {
             if space(self.buffer.get(idx)) {
                 // In vi mode, go to the start of the next word.
                 if vi {
-                    while idx != size && space(self.buffer.get(idx)) {
-                        idx += 1;
-                    }
+                    idx = self.skip_spaces(idx);
                 }
                 break;
             }
@@ -727,46 +816,15 @@ impl prompt {
     /// the host needs to redraw (such as switching between insert and command mode).
     fn translate_key(&mut self, key: key_code, new_key: &mut key_code, redraw: &mut bool) -> i32 {
         if !self.flags.intersects(prompt_flags::PROMPT_COMMANDMODE) {
-            match key {
-                code::A_CTRL
-                | code::C_CTRL
-                | code::E_CTRL
-                | code::G_CTRL
-                | code::H_CTRL
-                | code::TAB
-                | code::K_CTRL
-                | code::N_CTRL
-                | code::P_CTRL
-                | code::T_CTRL
-                | code::U_CTRL
-                | code::V_CTRL
-                | code::W_CTRL
-                | code::Y_CTRL
-                | code::LF
-                | code::CR
-                | code::LEFT_CTRL
-                | code::RIGHT_CTRL
-                | code::KEYC_BSPACE
-                | code::KEYC_DC
-                | code::KEYC_DOWN
-                | code::KEYC_END
-                | code::KEYC_HOME
-                | code::KEYC_LEFT
-                | code::KEYC_RIGHT
-                | code::KEYC_UP => {
-                    *new_key = key;
-                    return 1;
-                }
-                code::ESC | code::BRACKET_CTRL => {
-                    self.flags |= prompt_flags::PROMPT_COMMANDMODE;
-                    self.index = self.index.saturating_sub(1);
-                    *redraw = true;
-                    return 0;
-                }
-                _ => (),
+            if matches!(key, code::ESC | code::BRACKET_CTRL) {
+                self.flags |= prompt_flags::PROMPT_COMMANDMODE;
+                self.index = self.index.saturating_sub(1);
+                *redraw = true;
+                return 0;
             }
             *new_key = key;
-            return 2;
+            // The keys of emacs work as they are; any other key is text.
+            return if INSERT_MODE_KEYS.contains(&key) { 1 } else { 2 };
         }
 
         match key {
@@ -793,29 +851,16 @@ impl prompt {
             _ => (),
         }
 
-        *new_key = match key {
-            code::A_UPPER | code::DOLLAR => code::KEYC_END,
-            code::I_UPPER | code::ZERO | code::CARET => code::KEYC_HOME,
-            code::C_UPPER | code::D_UPPER => code::K_CTRL,
-            code::KEYC_BSPACE | code::X_UPPER => code::KEYC_BSPACE,
-            code::B => code::B_META,
-            code::B_UPPER => code::B_UPPER_VI,
-            code::D => code::U_CTRL,
-            code::E => code::E_VI,
-            code::E_UPPER => code::E_UPPER_VI,
-            code::W => code::W_VI,
-            code::W_UPPER => code::W_UPPER_VI,
-            code::P => code::Y_CTRL,
-            code::Q => code::C_CTRL,
-            code::S | code::KEYC_DC | code::X => code::KEYC_DC,
-            code::KEYC_DOWN | code::J => code::KEYC_DOWN,
-            code::KEYC_LEFT | code::H => code::KEYC_LEFT,
-            code::A | code::KEYC_RIGHT | code::L => code::KEYC_RIGHT,
-            code::KEYC_UP | code::K => code::KEYC_UP,
-            code::H_CTRL | code::C_CTRL | code::CR | code::LF => return 1,
-            _ => return 0,
-        };
-        1
+        if matches!(key, code::H_CTRL | code::C_CTRL | code::CR | code::LF) {
+            return 1;
+        }
+        match VI_COMMAND_KEYS.iter().find(|(vi, _)| *vi == key) {
+            Some((_, emacs)) => {
+                *new_key = *emacs;
+                1
+            }
+            None => 0,
+        }
     }
 
     /// The text for a callback of an incremental prompt.
@@ -837,166 +882,166 @@ impl prompt {
         }
     }
 
-    /// The edit of the main switch of `prompt_key`.
+    /// The edit of the main switch of `prompt_key`: the first group of keys that has the key.
     fn switch_key(&mut self, key: key_code) -> Flow {
+        self.move_key(key)
+            .or_else(|| self.delete_key(key))
+            .or_else(|| self.word_key(key))
+            .or_else(|| self.history_key(key))
+            .or_else(|| self.edit_key(key))
+            .or_else(|| self.finish_key(key))
+            .unwrap_or(Flow::Append)
+    }
+
+    /// The keys that move the cursor by a character.
+    fn move_key(&mut self, key: key_code) -> Option<Flow> {
         let size = self.buffer.len();
-        let separators = self.word_separators.as_bytes().to_vec();
 
         match key {
-            code::KEYC_LEFT | code::B_CTRL => {
-                self.index = self.index.saturating_sub(1);
-                Flow::Plain
-            }
-            code::KEYC_RIGHT | code::F_CTRL => {
-                if self.index < size {
-                    self.index += 1;
-                }
-                Flow::Plain
-            }
-            code::KEYC_HOME | code::A_CTRL => {
-                self.index = 0;
-                Flow::Plain
-            }
-            code::KEYC_END | code::E_CTRL => {
-                self.index = size;
-                Flow::Plain
-            }
-            code::TAB => {
-                let aliases = command_aliases();
-                let aliases: Vec<&[u8]> = aliases.iter().map(Vec::as_slice).collect();
-                if self.replace_complete(None, &aliases) {
-                    Flow::Changed(b'=')
-                } else {
-                    Flow::Plain
-                }
-            }
+            code::KEYC_LEFT | code::B_CTRL => self.index = self.index.saturating_sub(1),
+            code::KEYC_RIGHT | code::F_CTRL => self.index = (self.index + 1).min(size),
+            code::KEYC_HOME | code::A_CTRL => self.index = 0,
+            code::KEYC_END | code::E_CTRL => self.index = size,
+            _ => return None,
+        }
+        Some(Flow::Plain)
+    }
+
+    /// The keys that delete text.
+    fn delete_key(&mut self, key: key_code) -> Option<Flow> {
+        let size = self.buffer.len();
+
+        let changed = match key {
             code::KEYC_BSPACE | code::H_CTRL => {
                 if self.flags.intersects(prompt_flags::PROMPT_BSPACE_EXIT) && size == 0 {
-                    return Flow::Out(Step::Done(None));
+                    return Some(Flow::Out(Step::Done(None)));
                 }
-                if self.index != 0 {
+                self.index != 0 && {
                     self.buffer.remove(self.index - 1);
                     self.index -= 1;
-                    return Flow::Changed(b'=');
+                    true
                 }
-                Flow::Plain
             }
             code::KEYC_DC | code::D_CTRL => {
-                if self.index != size {
+                self.index != size && {
                     self.buffer.remove(self.index);
-                    return Flow::Changed(b'=');
+                    true
                 }
-                Flow::Plain
             }
             code::U_CTRL => {
                 self.buffer.clear();
                 self.index = 0;
-                Flow::Changed(b'=')
+                true
             }
             code::K_CTRL => {
-                if self.index < size {
+                self.index < size && {
                     self.buffer.truncate(self.index);
-                    return Flow::Changed(b'=');
+                    true
                 }
-                Flow::Plain
             }
             code::W_CTRL => {
+                let separators = self.word_separators.as_bytes().to_vec();
                 let idx = self.word_start(self.index, &separators).min(self.index);
                 self.copied = Some(self.buffer.drain(idx..self.index).collect());
                 self.index = idx;
-                Flow::Changed(b'=')
+                true
             }
-            code::RIGHT_CTRL | code::F_META => {
-                self.forward_word(false, &separators);
-                Flow::Changed(b'=')
-            }
-            code::E_UPPER_VI => {
-                self.end_word(b"");
-                Flow::Changed(b'=')
-            }
-            code::E_VI => {
-                self.end_word(&separators);
-                Flow::Changed(b'=')
-            }
-            code::W_UPPER_VI => {
-                self.forward_word(true, b"");
-                Flow::Changed(b'=')
-            }
-            code::W_VI => {
-                self.forward_word(true, &separators);
-                Flow::Changed(b'=')
-            }
-            code::B_UPPER_VI => {
-                self.index = self.word_start(self.index, b"");
-                Flow::Changed(b'=')
-            }
+            _ => return None,
+        };
+        Some(Flow::from_changed(changed))
+    }
+
+    /// The keys that move the cursor by a word.
+    fn word_key(&mut self, key: key_code) -> Option<Flow> {
+        let separators = self.word_separators.as_bytes().to_vec();
+
+        match key {
+            code::RIGHT_CTRL | code::F_META => self.forward_word(false, &separators),
+            code::E_UPPER_VI => self.end_word(b""),
+            code::E_VI => self.end_word(&separators),
+            code::W_UPPER_VI => self.forward_word(true, b""),
+            code::W_VI => self.forward_word(true, &separators),
+            code::B_UPPER_VI => self.index = self.word_start(self.index, b""),
             code::LEFT_CTRL | code::B_META => {
                 self.index = self.word_start(self.index, &separators);
-                Flow::Changed(b'=')
             }
-            code::KEYC_UP | code::P_CTRL => {
-                match prompt_up_history(&mut self.hindex, self.type_) {
-                    Some(hist) => {
-                        self.buffer = buffer_from(&hist);
-                        self.index = self.buffer.len();
-                        Flow::Changed(b'=')
-                    }
-                    None => Flow::Plain,
-                }
-            }
-            code::KEYC_DOWN | code::N_CTRL => {
-                let hist = prompt_down_history(&mut self.hindex, self.type_);
+            _ => return None,
+        }
+        Some(Flow::Changed(b'='))
+    }
+
+    /// The keys that take a line of the history.
+    fn history_key(&mut self, key: key_code) -> Option<Flow> {
+        let hist = match key {
+            code::KEYC_UP | code::P_CTRL => prompt_up_history(&mut self.hindex, self.type_),
+            code::KEYC_DOWN | code::N_CTRL => Some(prompt_down_history(&mut self.hindex, self.type_)),
+            _ => return None,
+        };
+        Some(match hist {
+            Some(hist) => {
                 self.buffer = buffer_from(&hist);
                 self.index = self.buffer.len();
                 Flow::Changed(b'=')
             }
-            code::Y_CTRL => {
-                if self.paste() {
-                    Flow::Changed(b'=')
-                } else {
-                    Flow::Plain
-                }
+            None => Flow::Plain,
+        })
+    }
+
+    /// The other keys that change the text, and the key to quote the next one.
+    fn edit_key(&mut self, key: key_code) -> Option<Flow> {
+        let changed = match key {
+            code::TAB => {
+                let aliases = command_aliases();
+                let aliases: Vec<&[u8]> = aliases.iter().map(Vec::as_slice).collect();
+                self.replace_complete(None, &aliases)
             }
+            code::Y_CTRL => self.paste(),
             code::T_CTRL => {
-                let mut idx = self.index;
-                if idx < size {
-                    idx += 1;
-                }
-                if idx >= 2 {
+                // The character at the cursor goes with the one before it (at the end: the last
+                // two).
+                let idx = (self.index + 1).min(self.buffer.len());
+                idx >= 2 && {
                     self.buffer.swap(idx - 2, idx - 1);
                     self.index = idx;
-                    return Flow::Changed(b'=');
+                    true
                 }
-                Flow::Plain
             }
+            code::V_CTRL => {
+                self.flags |= prompt_flags::PROMPT_QUOTENEXT;
+                false
+            }
+            _ => return None,
+        };
+        Some(Flow::from_changed(changed))
+    }
+
+    /// The keys that end the prompt, and the ones that search again in an incremental prompt.
+    fn finish_key(&mut self, key: key_code) -> Option<Flow> {
+        match key {
             code::CR | code::LF => {
                 let s = buffer_bytes(&self.buffer);
                 if !s.is_empty() {
                     prompt_add_history(&s, self.type_);
                 }
-                Flow::Out(Step::Done(Some(s)))
+                Some(Flow::Out(Step::Done(Some(s))))
             }
             code::ESC | code::BRACKET_CTRL | code::C_CTRL | code::G_CTRL => {
-                Flow::Out(Step::Done(None))
+                Some(Flow::Out(Step::Done(None)))
             }
             code::R_CTRL | code::S_CTRL => {
                 if !self.flags.intersects(prompt_flags::PROMPT_INCREMENTAL) {
-                    return Flow::Plain;
+                    return Some(Flow::Plain);
                 }
-                if self.buffer.is_empty() {
-                    let last = self.last.as_ref().map_or(&[][..], |last| last.as_bytes());
-                    self.buffer = buffer_from(last);
-                    self.index = self.buffer.len();
-                    Flow::Changed(b'=')
-                } else {
-                    Flow::Changed(if key == code::R_CTRL { b'-' } else { b'+' })
+                if !self.buffer.is_empty() {
+                    return Some(Flow::Changed(if key == code::R_CTRL { b'-' } else { b'+' }));
                 }
+                // With no text the last search comes back.
+                let last = self.last.as_ref().map_or(&[][..], |last| last.as_bytes());
+                self.buffer = buffer_from(last);
+                self.index = self.buffer.len();
+                Some(Flow::Changed(b'='))
             }
-            code::V_CTRL => {
-                self.flags |= prompt_flags::PROMPT_QUOTENEXT;
-                Flow::Plain
-            }
-            _ => Flow::Append,
+            _ => None,
         }
     }
 
@@ -1054,29 +1099,18 @@ impl prompt {
 
         let mut append = false;
         if self.flags.intersects(prompt_flags::PROMPT_NUMERIC) {
-            if (b'0' as key_code..=b'9' as key_code).contains(&key) {
-                append = true;
-            } else {
+            if !(b'0' as key_code..=b'9' as key_code).contains(&key) {
                 return Step::Numeric(buffer_bytes(&self.buffer));
             }
+            append = true;
         } else if self
             .flags
             .intersects(prompt_flags::PROMPT_SINGLE | prompt_flags::PROMPT_QUOTENEXT)
         {
-            if key & KEYC_MASK_KEY == code::KEYC_BSPACE {
-                key = 0x7f;
-            } else if key & KEYC_MASK_KEY > 0x7f {
-                if !KEYC_IS_UNICODE(key) {
-                    return Step::Return(handled);
-                }
-                key &= KEYC_MASK_KEY;
-            } else {
-                key &= if key & KEYC_CTRL != 0 {
-                    0x1f
-                } else {
-                    KEYC_MASK_KEY
-                };
-            }
+            let Some(character) = quoted_key(key) else {
+                return Step::Return(handled);
+            };
+            key = character;
             self.flags &= !prompt_flags::PROMPT_QUOTENEXT;
             append = true;
         } else if self.keys == modekey::MODEKEY_VI {
@@ -1093,17 +1127,7 @@ impl prompt {
 
         if !append {
             // A movement key is for the owner of an incremental prompt.
-            if self.flags.intersects(prompt_flags::PROMPT_INCREMENTAL)
-                && matches!(
-                    key,
-                    code::KEYC_UP
-                        | code::KEYC_DOWN
-                        | code::KEYC_LEFT
-                        | code::KEYC_RIGHT
-                        | code::KEYC_PPAGE
-                        | code::KEYC_NPAGE
-                )
-            {
+            if self.flags.intersects(prompt_flags::PROMPT_INCREMENTAL) && is_movement_key(key) {
                 return Step::Move(buffer_bytes(&self.buffer));
             }
 
@@ -1119,6 +1143,33 @@ impl prompt {
         }
         self.append_key(key, redraw)
     }
+}
+
+/// The character of a key that is quoted (after C-v) or typed in a prompt of one character: a
+/// control key is the control character. None for a key that is not a character.
+fn quoted_key(key: key_code) -> Option<key_code> {
+    if key & KEYC_MASK_KEY == code::KEYC_BSPACE {
+        Some(0x7f)
+    } else if key & KEYC_MASK_KEY > 0x7f {
+        KEYC_IS_UNICODE(key).then_some(key & KEYC_MASK_KEY)
+    } else if key & KEYC_CTRL != 0 {
+        Some(key & 0x1f)
+    } else {
+        Some(key & KEYC_MASK_KEY)
+    }
+}
+
+/// Is this a key that moves the cursor of an incremental prompt by a line or a page?
+fn is_movement_key(key: key_code) -> bool {
+    matches!(
+        key,
+        code::KEYC_UP
+            | code::KEYC_DOWN
+            | code::KEYC_LEFT
+            | code::KEYC_RIGHT
+            | code::KEYC_PPAGE
+            | code::KEYC_NPAGE
+    )
 }
 
 /// The values of the command-alias option.
@@ -1519,6 +1570,155 @@ pub unsafe fn prompt_draw(pr: *mut prompt, pd: &mut prompt_draw_data) {
         prompt_redraw_quote(p, pcursor, ctx, offset, pwidth, &mut width, &mut gc);
 
         prompt_draw_complete(p, ctx, ax, aw, *cx, py, &gc);
+    }
+}
+
+/// The width of a string in cells.
+fn text_width(s: &str) -> u32 {
+    let items = buffer_from(s.as_bytes());
+    buffer_width(&items, items.len())
+}
+
+/// What a click is on in the completions: nothing of them (None), a space between the names
+/// (Some(None)) or a name. The click is `clicked` cells after the start of the completions (a space
+/// before each name); `avail` cells of them are drawn.
+fn clicked_completion<'a>(list: &'a [String], clicked: u32, avail: u32) -> Option<Option<&'a str>> {
+    let width = list
+        .iter()
+        .map(|name| 1 + text_width(name))
+        .sum::<u32>()
+        .min(avail);
+    if clicked >= width {
+        return None;
+    }
+
+    let mut end = 0;
+    for name in list {
+        let start = end + 1;
+        end = start + text_width(name);
+        if (start..end).contains(&clicked) {
+            return Some(Some(name));
+        }
+    }
+    Some(None)
+}
+
+/// The index of the item that a click at `target` cells from the start of the text puts the cursor
+/// on: the first item that starts at or after it.
+fn click_index(buffer: &[utf8_data], target: u32) -> usize {
+    let mut width = 0;
+    for (idx, ud) in buffer.iter().enumerate() {
+        if width >= target {
+            return idx;
+        }
+        width += u32::from(ud.width);
+    }
+    buffer.len()
+}
+
+impl prompt {
+    /// Choose a completion from a mouse position: `x` is the position of the click, `cx` where the
+    /// cursor is, in an area that is `aw` wide at `ax`.
+    fn mouse_complete(
+        &mut self,
+        x: u32,
+        cx: u32,
+        ax: u32,
+        aw: u32,
+        redraw: &mut bool,
+    ) -> prompt_key_result {
+        let not_handled = prompt_key_result::PROMPT_KEY_NOT_HANDLED;
+
+        if self.complete_display.is_none() || self.complete_list.is_empty() {
+            return not_handled;
+        }
+        if self.index != self.buffer.len() {
+            return not_handled;
+        }
+        if cx < ax || cx - ax >= aw || x < cx {
+            return not_handled;
+        }
+
+        let avail = aw - (cx - ax);
+        match clicked_completion(&self.complete_list, x - cx, avail) {
+            // Not on the completions.
+            None => not_handled,
+            // On a space between two of them: used, and nothing else.
+            Some(None) => prompt_key_result::PROMPT_KEY_HANDLED,
+            Some(Some(name)) => {
+                let replace = format!("{name} ");
+                if self.replace_complete(Some(&replace), &[]) {
+                    self.clear_complete();
+                    *redraw = true;
+                }
+                prompt_key_result::PROMPT_KEY_HANDLED
+            }
+        }
+    }
+}
+
+/// The width of the prompt string (the part before the text), cut to the area.
+unsafe fn prompt_width(pr: *mut prompt, aw: u32) -> u32 {
+    unsafe { format_width(&prompt_expand(pr)).min(aw) }
+}
+
+/// Move the cursor in the prompt from a mouse position `x`; the prompt is drawn in the area that is
+/// `aw` wide at `ax`. A click on a completion takes it.
+pub unsafe fn prompt_mouse(
+    pr: *mut prompt,
+    x: u32,
+    ax: u32,
+    aw: u32,
+    redraw: &mut bool,
+) -> prompt_key_result {
+    use prompt_key_result::*;
+
+    unsafe {
+        if x < ax || x >= ax.saturating_add(aw) {
+            return PROMPT_KEY_NOT_HANDLED;
+        }
+        if (*pr).flags.intersects(prompt_flags::PROMPT_INCREMENTAL) {
+            return PROMPT_KEY_HANDLED;
+        }
+
+        let start = prompt_width(pr, aw);
+        let left = aw - start;
+        if left == 0 {
+            return PROMPT_KEY_HANDLED;
+        }
+
+        let p = &mut *pr;
+        let pcursor = buffer_width(&p.buffer, p.index);
+        let mut pwidth = buffer_width(&p.buffer, p.buffer.len());
+        if p.flags.intersects(prompt_flags::PROMPT_QUOTENEXT) {
+            pwidth += 1;
+        }
+        let offset = if pcursor >= left {
+            (pcursor - left) + 1
+        } else {
+            0
+        };
+
+        let cx = ax + start + pcursor - offset;
+        let result = p.mouse_complete(x, cx, ax, aw, redraw);
+        if result != PROMPT_KEY_NOT_HANDLED {
+            return result;
+        }
+
+        let target = if x <= ax + start {
+            offset
+        } else {
+            offset + x - (ax + start)
+        };
+        let idx = click_index(&p.buffer, target.min(pwidth));
+        if idx == p.index {
+            return PROMPT_KEY_HANDLED;
+        }
+
+        p.index = idx;
+        p.clear_complete();
+        *redraw = true;
+        PROMPT_KEY_HANDLED
     }
 }
 
@@ -2280,6 +2480,61 @@ mod tests {
         assert_eq!(p.copied.as_ref().unwrap().len(), 8000);
         press(&mut p, code::Y_CTRL);
         assert_eq!(p.buffer.len(), 8000);
+    }
+
+    #[test]
+    fn a_click_puts_the_cursor_on_the_item_at_the_cell() {
+        utf8_locale();
+        // a, e acute and b are one cell wide, the CJK character is two.
+        let items = buffer_from("a\u{e9}\u{4e16}b".as_bytes());
+        let at = |target| click_index(&items, target);
+        assert_eq!([at(0), at(1), at(2), at(3), at(4), at(5), at(50)], [0, 1, 2, 3, 3, 4, 4]);
+        assert_eq!(click_index(&[], 7), 0);
+    }
+
+    #[test]
+    fn a_click_on_the_completions() {
+        let list = ["new-pane".to_string(), "new-window".to_string()];
+        // The text is " new-pane new-window": a space before each name.
+        let at = |clicked, avail| clicked_completion(&list, clicked, avail);
+        assert_eq!(at(0, 80), Some(None));
+        assert_eq!(at(1, 80), Some(Some("new-pane")));
+        assert_eq!(at(8, 80), Some(Some("new-pane")));
+        assert_eq!(at(9, 80), Some(None));
+        assert_eq!(at(10, 80), Some(Some("new-window")));
+        assert_eq!(at(19, 80), Some(Some("new-window")));
+        assert_eq!(at(20, 80), None);
+        // Only the part that is drawn counts.
+        assert_eq!(at(4, 5), Some(Some("new-pane")));
+        assert_eq!(at(5, 5), None);
+        assert_eq!(clicked_completion(&[], 0, 80), None);
+    }
+
+    #[test]
+    fn a_click_on_a_completion_takes_it() {
+        let mut p = emacs("new-");
+        let list = vec!["new-pane".to_string(), "new-window".to_string()];
+        p.store_complete(list);
+        let mut redraw = false;
+        // The cursor is in column 4 of an area at 0, 80 wide: the completions start there.
+        let handled = prompt_key_result::PROMPT_KEY_HANDLED;
+        let not_handled = prompt_key_result::PROMPT_KEY_NOT_HANDLED;
+        // Before the completions and on the text.
+        assert_eq!(p.mouse_complete(3, 4, 0, 80, &mut redraw), not_handled);
+        // On a space.
+        assert_eq!(p.mouse_complete(4, 4, 0, 80, &mut redraw), handled);
+        assert!(!redraw && text(&p) == "new-");
+        // Past the end of the completions.
+        assert_eq!(p.mouse_complete(60, 4, 0, 80, &mut redraw), not_handled);
+        // The cursor is not at the end of the text.
+        p.index = 2;
+        assert_eq!(p.mouse_complete(8, 4, 0, 80, &mut redraw), not_handled);
+        p.index = 4;
+        // On the second name.
+        assert_eq!(p.mouse_complete(4 + 12, 4, 0, 80, &mut redraw), handled);
+        assert!(redraw);
+        assert_eq!(text(&p), "new-window ");
+        assert!(p.complete_display.is_none());
     }
 
     #[test]

@@ -1636,7 +1636,7 @@ unsafe fn server_client_handle_key0(
             }
             server_client_clear_overlay(c);
             if !(*c).prompt.is_null() {
-                match status_prompt_key(c, (*event).key) {
+                match status_prompt_key(c, (*event).key, &raw mut (*event).m) {
                     prompt_key_result::PROMPT_KEY_HANDLED | prompt_key_result::PROMPT_KEY_CLOSE => {
                         return 0;
                     }
@@ -1655,7 +1655,7 @@ unsafe fn server_client_handle_key0(
                     .unwrap_or(null_mut());
             }
             if !wp.is_null() && window_pane_has_prompt(wp) && window_pane_is_visible(wp) {
-                match window_pane_prompt_key(wp, c, (*event).key) {
+                match window_pane_prompt_key(wp, c, (*event).key, &raw mut (*event).m) {
                     prompt_key_result::PROMPT_KEY_HANDLED
                     | prompt_key_result::PROMPT_KEY_CLOSE
                     | prompt_key_result::PROMPT_KEY_MOVE => return 0,

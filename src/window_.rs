@@ -1602,12 +1602,47 @@ pub unsafe fn window_pane_update_prompt(wp: *mut window_pane, msg: *const u8, in
     }
 }
 
+/// A mouse event for the prompt of a pane: only a click of the first button on the row of the
+/// prompt is for it.
+unsafe fn window_pane_prompt_mouse(
+    wp: *mut window_pane,
+    c: *mut client,
+    prompt: *mut prompt,
+    m: *mut mouse_event,
+    redraw: &mut bool,
+) -> prompt_key_result {
+    unsafe {
+        let (mut x, mut y) = (0, 0);
+
+        if m.is_null()
+            || MOUSE_BUTTONS((*m).b) != MOUSE_BUTTON_1
+            || MOUSE_DRAG((*m).b)
+            || MOUSE_RELEASE((*m).b)
+            || cmd_mouse_at(wp, m, &raw mut x, &raw mut y, 0) != 0
+        {
+            return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
+        }
+        // The prompt is on the last row of the pane, the first one with the status line at the top.
+        let py = if !c.is_null() && status_at_line(c) == 0 {
+            Some(0)
+        } else {
+            (*wp).sy.checked_sub(1)
+        };
+        if py != Some(y) {
+            return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
+        }
+        prompt_mouse(prompt, x, 0, (*wp).sx, redraw)
+    }
+}
+
 /// Pass a key to a pane prompt. `c` is the client that types: the callback gets it. The prompt or
-/// the pane can be freed by the callback.
+/// the pane can be freed by the callback. `m` is the mouse event of a mouse key: a click of the
+/// first button on the row of the prompt moves the cursor or takes a completion.
 pub unsafe fn window_pane_prompt_key(
     wp: *mut window_pane,
     c: *mut client,
     key: key_code,
+    m: *mut mouse_event,
 ) -> prompt_key_result {
     unsafe {
         let prompt = (*wp).prompt;
@@ -1619,8 +1654,7 @@ pub unsafe fn window_pane_prompt_key(
         let mut redraw = false;
 
         let result = if KEYC_IS_MOUSE(key) {
-            // The mouse is for the prompt in a later commit of this series: it is dropped here.
-            prompt_key_result::PROMPT_KEY_NOT_HANDLED
+            window_pane_prompt_mouse(wp, c, prompt, m, &mut redraw)
         } else {
             prompt_key(prompt, c, key, &mut redraw)
         };
