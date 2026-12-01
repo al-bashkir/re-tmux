@@ -266,7 +266,7 @@ macro_rules! options_table_window_hook {
     };
 }
 
-pub static OPTIONS_TABLE: [options_table_entry; 221] = [
+pub static OPTIONS_TABLE: [options_table_entry; 222] = [
     options_table_entry {
         name: "backspace",
         type_: options_table_type::OPTIONS_TABLE_KEY,
@@ -674,6 +674,14 @@ pub static OPTIONS_TABLE: [options_table_entry; 221] = [
         scope: OPTIONS_TABLE_SESSION,
         default_num: 4,
         text: c!("Colour of not active panes for 'display-panes'."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "display-panes-format",
+        type_: options_table_type::OPTIONS_TABLE_STRING,
+        scope: OPTIONS_TABLE_SESSION,
+        default_str: Some("#[align=right]#{pane_width}x#{pane_height}"),
+        text: c!("Format of text shown by 'display-panes', expanded for each pane."),
         ..options_table_entry::const_default()
     },
     options_table_entry {

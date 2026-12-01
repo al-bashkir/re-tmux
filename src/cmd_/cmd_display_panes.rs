@@ -13,7 +13,7 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use crate::compat::queue::tailq_foreach;
 use crate::*;
-use crate::options_::options_get_number___;
+use crate::options_::{options_get_number___, options_get_string_};
 
 pub static CMD_DISPLAY_PANES_ENTRY: cmd_entry = cmd_entry {
     name: "display-panes",
@@ -81,6 +81,69 @@ unsafe fn cmd_display_panes_put(
                 tty_putn(tty, (ch as *const u8).cast(), 1, 1);
             }
         }
+    }
+}
+
+/// Draw the text of display-panes-format on the first line of the pane (`xoff`, `yoff` and `sx`
+/// are the visible part of the pane in tty cells), except where a floating pane covers it.
+unsafe fn cmd_display_panes_draw_format(
+    ctx: *mut screen_redraw_ctx,
+    wp: *mut window_pane,
+    xoff: u32,
+    yoff: u32,
+    sx: u32,
+    gc: *const grid_cell,
+) {
+    unsafe {
+        let c = (*ctx).c;
+        let tty = &raw mut (*c).tty;
+        let s = (*c).session;
+        // The window row of the line (a status line at the top moves the window down in the tty).
+        let top = if (*ctx).statustop != 0 {
+            (*ctx).statuslines
+        } else {
+            0
+        };
+        let (Ok(px), Ok(py)) = (
+            u32::try_from((*ctx).ox as i64 + xoff as i64),
+            u32::try_from((*ctx).oy as i64 + yoff as i64 - top as i64),
+        ) else {
+            return;
+        };
+
+        let format = options_get_string_((*s).options, "display-panes-format");
+        let expanded = format_single(null_mut(), &cstr_to_str(format), c, s, (*s).curw, wp);
+
+        let mut screen = MaybeUninit::<screen>::uninit();
+        let mut sctx = MaybeUninit::<screen_write_ctx>::uninit();
+        screen_init(screen.as_mut_ptr(), sx, 1, 0);
+        screen_write_start(sctx.as_mut_ptr(), screen.as_mut_ptr());
+        format_draw(
+            sctx.as_mut_ptr(),
+            gc,
+            sx,
+            &cstr_to_str(expanded),
+            null_mut(),
+            0,
+        );
+        screen_write_stop(sctx.as_mut_ptr());
+        free_(expanded);
+
+        let r = screen_redraw_get_visible_ranges(wp, px, py, sx, None);
+        for ri in r.ranges.iter().filter(|ri| ri.nx != 0 && ri.px >= px) {
+            tty_draw_line(
+                tty,
+                screen.as_mut_ptr(),
+                ri.px - px,
+                0,
+                ri.nx,
+                (ri.px as i64 - (*ctx).ox as i64) as u32,
+                yoff,
+                gc,
+                null(),
+            );
+        }
+        screen_free(screen.as_mut_ptr());
     }
 }
 
@@ -173,10 +236,7 @@ unsafe fn cmd_display_panes_draw_pane(ctx: *mut screen_redraw_ctx, wp: *mut wind
                 bgc.bg = colour;
             }
 
-            let mut rbuf = [0i8; 16];
             let mut lbuf = [0i8; 16];
-            let rlen: usize =
-                xsnprintf_!(&raw mut rbuf as _, bufsize, "{}x{}", (*wp).sx, (*wp).sy).unwrap();
             let llen: usize = if pane > 9 && pane < 35 {
                 xsnprintf_!(
                     &raw mut lbuf as _,
@@ -247,18 +307,15 @@ unsafe fn cmd_display_panes_draw_pane(ctx: *mut screen_redraw_ctx, wp: *mut wind
             if sy <= 6 {
                 break 'out;
             }
-            tty_attributes(
-                tty,
-                &raw mut fgc,
-                &raw const GRID_DEFAULT_CELL,
-                null_mut(),
-                null_mut(),
-            );
-            if rlen != 0 && sx as usize >= rlen {
-                let cx = xoff + sx - rlen as u32;
-                cmd_display_panes_put(ctx, wp, cx, yoff, &buf_bytes(&rbuf, rlen));
-            }
+            cmd_display_panes_draw_format(ctx, wp, xoff, yoff, sx, &raw const fgc);
             if llen != 0 {
+                tty_attributes(
+                    tty,
+                    &raw mut fgc,
+                    &raw const GRID_DEFAULT_CELL,
+                    null_mut(),
+                    null_mut(),
+                );
                 let cx = xoff + sx / 2 + len as u32 * 3 - llen as u32 - 1;
                 cmd_display_panes_put(ctx, wp, cx, yoff + py + 5, &buf_bytes(&lbuf, llen));
             }
