@@ -1582,7 +1582,7 @@ fn text_width(s: &str) -> u32 {
 /// What a click is on in the completions: nothing of them (None), a space between the names
 /// (Some(None)) or a name. The click is `clicked` cells after the start of the completions (a space
 /// before each name); `avail` cells of them are drawn.
-fn clicked_completion<'a>(list: &'a [String], clicked: u32, avail: u32) -> Option<Option<&'a str>> {
+fn clicked_completion(list: &[String], clicked: u32, avail: u32) -> Option<Option<&str>> {
     let width = list
         .iter()
         .map(|name| 1 + text_width(name))
