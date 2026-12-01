@@ -336,7 +336,7 @@ unsafe fn grid_free_line(gd: *mut grid, py: c_uint) {
 }
 
 /// Free several lines.
-unsafe fn grid_free_lines(gd: *mut grid, py: c_uint, ny: c_uint) {
+pub unsafe fn grid_free_lines(gd: *mut grid, py: c_uint, ny: c_uint) {
     unsafe {
         for yy in py..(py + ny) {
             grid_free_line(gd, yy);
@@ -353,6 +353,9 @@ pub fn grid_create(sx: u32, sy: u32, hlimit: u32) -> *mut grid {
         hscrolled: 0,
         hsize: 0,
         hlimit,
+        scroll_added: 0,
+        scroll_collected: 0,
+        scroll_generation: 0,
         linedata: if sy != 0 {
             xcalloc_::<grid_line>(sy as usize).as_ptr()
         } else {
@@ -460,6 +463,7 @@ pub unsafe fn grid_collect_history(gd: *mut grid, all: bool) {
         grid_trim_history(gd, ny);
 
         (*gd).hsize -= ny;
+        (*gd).scroll_collected = (*gd).scroll_collected.wrapping_add(ny);
         if (*gd).hscrolled > (*gd).hsize {
             (*gd).hscrolled = (*gd).hsize;
         }
@@ -493,6 +497,7 @@ pub unsafe fn grid_scroll_history(gd: *mut grid, bg: c_uint) {
         grid_compact_line(&mut (*(*gd).linedata.add((*gd).hsize as usize)));
         (*(*gd).linedata.add((*gd).hsize as usize)).time = CURRENT_TIME;
         (*gd).hsize += 1;
+        (*gd).scroll_added = (*gd).scroll_added.wrapping_add(1);
     }
 }
 
@@ -503,6 +508,7 @@ pub unsafe fn grid_clear_history(gd: *mut grid) {
 
         (*gd).hscrolled = 0;
         (*gd).hsize = 0;
+        (*gd).scroll_generation = (*gd).scroll_generation.wrapping_add(1);
 
         (*gd).linedata = xreallocarray_((*gd).linedata, (*gd).sy as usize).as_ptr();
     }
@@ -541,6 +547,7 @@ pub unsafe fn grid_scroll_history_region(
         // Move history offset down
         (*gd).hscrolled += 1;
         (*gd).hsize += 1;
+        (*gd).scroll_added = (*gd).scroll_added.wrapping_add(1);
     }
 }
 
@@ -1710,6 +1717,7 @@ pub unsafe fn grid_reflow(gd: *mut grid, sx: u32) {
         free((*gd).linedata.cast());
         (*gd).linedata = (*target).linedata;
         free(target.cast());
+        (*gd).scroll_generation = (*gd).scroll_generation.wrapping_add(1);
     }
 }
 

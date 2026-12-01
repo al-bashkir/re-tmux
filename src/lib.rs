@@ -874,6 +874,13 @@ struct grid {
     hsize: u32,
     hlimit: u32,
 
+    /// Counters of the lines that scrolled into the history and that were collected from it, and
+    /// of the changes that make the line indexes useless (a clear, a reflow); copy mode compares
+    /// them with a snapshot to update its copy of the history without cloning it. They wrap.
+    scroll_added: u32,
+    scroll_collected: u32,
+    scroll_generation: u32,
+
     linedata: *mut grid_line,
 }
 

@@ -146,6 +146,7 @@ const WINDOW_COPY_SEARCH_ALL_TIMEOUT: u64 = 200;
 const WINDOW_COPY_SEARCH_MAX_LINE: u32 = 2000;
 
 const WINDOW_COPY_DRAG_REPEAT_TIME: libc::suseconds_t = 50000;
+const WINDOW_COPY_REFRESH_INTERVAL: libc::suseconds_t = 50000;
 
 // Copy mode's visible screen (the "screen" field) is filled from one of two
 // sources: the original contents of the pane (used when we actually enter via
@@ -166,6 +167,11 @@ pub struct window_copy_mode_data {
     backing: *mut screen,
     backing_written: i32, // backing display started
     ictx: *mut input_ctx,
+
+    /// Snapshot of the counters of the grid that the backing screen was copied from.
+    sync_added: u32,
+    sync_collected: u32,
+    sync_generation: u32,
 
     viewmode: i32, // view mode entered
 
@@ -238,6 +244,9 @@ pub struct window_copy_mode_data {
     jumpchar: *mut utf8_data,
 
     dragtimer: event,
+
+    refresh_timer: event,
+    refresh_active: bool,
 }
 
 pub unsafe extern "C-unwind" fn window_copy_scroll_timer(
@@ -334,6 +343,114 @@ pub unsafe fn window_copy_clone_screen(
     }
 }
 
+/// Snapshot the scroll counters of the source grid, so the next incremental sync can tell how
+/// much history was added or collected since this point.
+unsafe fn window_copy_sync_snapshot(data: *mut window_copy_mode_data, src: *mut grid) {
+    unsafe {
+        (*data).sync_added = (*src).scroll_added;
+        (*data).sync_collected = (*src).scroll_collected;
+        (*data).sync_generation = (*src).scroll_generation;
+    }
+}
+
+/// Reconcile the backing screen with the live pane grid in place, copying only the history that
+/// scrolled in or was collected since the last snapshot rather than cloning the whole scrollback.
+/// The result is identical to a fresh `window_copy_clone_screen`, so the caller repositions and
+/// redraws the same way for both paths. Return false if the caller must fall back to a full clone
+/// (different source pane, geometry or generation change, or counter deltas that do not add up).
+unsafe fn window_copy_sync_backing(wme: *mut window_mode_entry) -> bool {
+    unsafe {
+        let data: *mut window_copy_mode_data = (*wme).data.cast();
+        let wp = (*wme).swp;
+        let src = &raw mut (*wp).base;
+        let dst = (*data).backing;
+        let sg = (*src).grid;
+        let dg = (*dst).grid;
+        let sy = (*sg).sy;
+        let old_hsize = (*dg).hsize;
+        let new_hsize = (*sg).hsize;
+
+        // Only the live grid of the pane itself is tracked incrementally. A different source pane
+        // (copy-mode -s) goes through clone_screen, which also trims trailing blank lines that
+        // this path does not.
+        if (*data).viewmode != 0 || (*wme).swp != (*wme).wp {
+            return false;
+        }
+
+        // Indices only line up at the same size and generation.
+        if (*sg).sx != (*dg).sx
+            || (*sg).sy != (*dg).sy
+            || (*sg).scroll_generation != (*data).sync_generation
+        {
+            return false;
+        }
+
+        let added = (*sg).scroll_added.wrapping_sub((*data).sync_added);
+        let collected = (*sg).scroll_collected.wrapping_sub((*data).sync_collected);
+
+        // Reject anything that does not balance: counter wrap, a history-limit change that
+        // collected past the snapshot, or arithmetic that does not reproduce the new history size.
+        if added > i32::MAX as u32
+            || collected > i32::MAX as u32
+            || collected > old_hsize
+            || old_hsize.wrapping_add(added) < collected
+            || old_hsize.wrapping_add(added).wrapping_sub(collected) != new_hsize
+        {
+            return false;
+        }
+
+        let kept = old_hsize - collected;
+
+        if added == 0 && collected == 0 {
+            // History is unchanged; only the viewport can have mutated.
+            grid_duplicate_lines(dg, (*dg).hsize, sg, (*sg).hsize, sy);
+        } else {
+            // Drop the oldest lines and shift the rest down.
+            if collected > 0 {
+                grid_free_lines(dg, 0, collected);
+                let remaining = (old_hsize + sy - collected) as usize;
+                std::ptr::copy(
+                    (*dg).linedata.add(collected as usize),
+                    (*dg).linedata,
+                    remaining,
+                );
+                std::ptr::write_bytes((*dg).linedata.add(remaining), 0, collected as usize);
+            }
+
+            // Resize linedata to the new history plus viewport.
+            if new_hsize + sy != old_hsize + sy - collected {
+                let remaining = (old_hsize + sy - collected) as usize;
+                (*dg).linedata =
+                    xreallocarray_((*dg).linedata, (new_hsize + sy) as usize).as_ptr();
+                std::ptr::write_bytes((*dg).linedata.add(remaining), 0, (new_hsize - kept) as usize);
+            }
+
+            // Set hsize before copying so grid_duplicate_lines does not clamp the count to the
+            // old, smaller grid size.
+            (*dg).hsize = new_hsize;
+
+            // Copy the newly scrolled history, then refresh the viewport.
+            if added > 0 {
+                grid_duplicate_lines(dg, kept, sg, kept, added);
+            }
+            grid_duplicate_lines(dg, new_hsize, sg, new_hsize, sy);
+        }
+
+        (*dg).hscrolled = (*sg).hscrolled;
+
+        // Match clone_screen's backing cursor placement.
+        if (*src).cy > (*dg).sy.wrapping_sub(1) {
+            (*dst).cx = 0;
+            (*dst).cy = (*dg).sy.wrapping_sub(1);
+        } else {
+            (*dst).cx = (*src).cx;
+            (*dst).cy = (*src).cy;
+        }
+
+        true
+    }
+}
+
 pub unsafe fn window_copy_common_init(wme: *mut window_mode_entry) -> *mut window_copy_mode_data {
     unsafe {
         let wp = (*wme).wp;
@@ -380,6 +497,11 @@ pub unsafe fn window_copy_common_init(wme: *mut window_mode_entry) -> *mut windo
             window_copy_scroll_timer,
             NonNull::new(wme).unwrap(),
         );
+        evtimer_set(
+            &raw mut (*data).refresh_timer,
+            window_copy_refresh_timer,
+            NonNull::new(wme).unwrap(),
+        );
 
         data
     }
@@ -406,6 +528,7 @@ pub unsafe fn window_copy_init(
             &raw mut cy,
             ((*wme).swp != (*wme).wp) as i32,
         );
+        window_copy_sync_snapshot(data, (*base).grid);
 
         (*data).cx = cx;
         if cy < screen_hsize((*data).backing) {
@@ -482,6 +605,7 @@ pub unsafe fn window_copy_free(wme: NonNull<window_mode_entry>) {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
 
         evtimer_del(&raw mut (*data).dragtimer);
+        evtimer_del(&raw mut (*data).refresh_timer);
 
         free_((*data).searchmark);
         free_((*data).searchstr);
@@ -3092,41 +3216,147 @@ pub unsafe fn window_copy_cmd_search_forward_incremental(
     }
 }
 
-pub unsafe fn window_copy_cmd_refresh_from_pane(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+/// Reconcile the backing screen with the live pane, incrementally if possible and otherwise by
+/// recloning, then reposition the view. When following, jump to the bottom so new output stays
+/// visible; otherwise keep the same lines on screen. Driven by the automatic refresh timer.
+unsafe fn window_copy_do_refresh(wme: *mut window_mode_entry, follow: bool) {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
         let wp: *mut window_pane = (*wme).swp;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
 
-        if (*data).viewmode != 0 {
-            return window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING;
-        }
         if (*data).oy > screen_hsize((*data).backing) {
             (*data).oy = screen_hsize((*data).backing);
         }
         let oy_from_top = screen_hsize((*data).backing) - (*data).oy;
 
-        screen_free((*data).backing);
-        free_((*data).backing);
-        (*data).backing = window_copy_clone_screen(
-            &raw mut (*wp).base,
-            &raw mut (*data).screen,
-            null_mut(),
-            null_mut(),
-            ((*wme).swp != (*wme).wp) as i32,
-        );
+        if !window_copy_sync_backing(wme) {
+            screen_free((*data).backing);
+            free_((*data).backing);
+            (*data).backing = window_copy_clone_screen(
+                &raw mut (*wp).base,
+                &raw mut (*data).screen,
+                null_mut(),
+                null_mut(),
+                ((*wme).swp != (*wme).wp) as i32,
+            );
+        }
 
-        if oy_from_top <= screen_hsize((*data).backing) {
+        if follow {
+            (*data).cy = screen_size_y(&raw mut (*data).screen) - 1;
+            (*data).cx = window_copy_cursor_limit(
+                wme,
+                screen_hsize((*data).backing) + (*data).cy,
+                false,
+            );
+            (*data).oy = 0;
+        } else if oy_from_top <= screen_hsize((*data).backing) {
             (*data).oy = screen_hsize((*data).backing) - oy_from_top;
         } else {
             (*data).cy = 0;
             (*data).oy = screen_hsize((*data).backing);
         }
 
+        window_copy_sync_snapshot(data, (*wp).base.grid);
         window_copy_size_changed(wme);
-        window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
+    }
+}
+
+unsafe fn window_copy_refresh_arm(wme: *mut window_mode_entry) {
+    unsafe {
+        let data: *mut window_copy_mode_data = (*wme).data.cast();
+        let mut tv = libc::timeval {
+            tv_sec: 0,
+            tv_usec: WINDOW_COPY_REFRESH_INTERVAL,
+        };
+
+        if (*data).refresh_active {
+            evtimer_add(&raw mut (*data).refresh_timer, &raw mut tv);
+        }
+    }
+}
+
+unsafe extern "C-unwind" fn window_copy_refresh_timer(
+    _fd: i32,
+    _events: i16,
+    wme: NonNull<window_mode_entry>,
+) {
+    unsafe {
+        let wme = wme.as_ptr();
+        let wp: *mut window_pane = (*wme).wp;
+        let data: *mut window_copy_mode_data = (*wme).data.cast();
+
+        if tailq_first(&raw mut (*wp).modes) != wme || !(*data).refresh_active {
+            return;
+        }
+
+        // Skip the refresh while a selection is being made, otherwise it would move; only follow
+        // new output if the cursor is still at the bottom.
+        if (*wp).flags.intersects(window_pane_flags::PANE_UNSEENCHANGES)
+            && (*data).screen.sel.is_null()
+            && (*data).cursordrag == cursordrag::CURSORDRAG_NONE
+        {
+            let follow = (*data).oy == 0
+                && (*data).cy == screen_size_y(&raw mut (*data).screen) - 1;
+            window_copy_do_refresh(wme, follow);
+            window_copy_redraw_screen(wme);
+            // The timer runs outside key handling, so force a repaint.
+            (*wp).flags |= window_pane_flags::PANE_REDRAW;
+            (*wp).flags &= !window_pane_flags::PANE_UNSEENCHANGES;
+        }
+
+        window_copy_refresh_arm(wme);
+    }
+}
+
+unsafe fn window_copy_refresh_start(wme: *mut window_mode_entry) {
+    unsafe {
+        let data: *mut window_copy_mode_data = (*wme).data.cast();
+
+        // Do not refresh a view of another pane (copy-mode -s): the source may disappear and
+        // changes are not tracked on this pane.
+        if (*data).viewmode != 0 || (*wme).swp != (*wme).wp || (*data).refresh_active {
+            return;
+        }
+        (*data).refresh_active = true;
+        window_copy_refresh_arm(wme);
+    }
+}
+
+unsafe fn window_copy_refresh_stop(wme: *mut window_mode_entry) {
+    unsafe {
+        let data: *mut window_copy_mode_data = (*wme).data.cast();
+
+        (*data).refresh_active = false;
+        evtimer_del(&raw mut (*data).refresh_timer);
+    }
+}
+
+pub unsafe fn window_copy_cmd_refresh_on(cs: *mut window_copy_cmd_state) -> window_copy_cmd_action {
+    unsafe {
+        window_copy_refresh_start((*cs).wme);
+        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+    }
+}
+
+pub unsafe fn window_copy_cmd_refresh_off(cs: *mut window_copy_cmd_state) -> window_copy_cmd_action {
+    unsafe {
+        window_copy_refresh_stop((*cs).wme);
+        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+    }
+}
+
+pub unsafe fn window_copy_cmd_refresh_toggle(
+    cs: *mut window_copy_cmd_state,
+) -> window_copy_cmd_action {
+    unsafe {
+        let data: *mut window_copy_mode_data = (*(*cs).wme).data.cast();
+
+        if (*data).refresh_active {
+            window_copy_refresh_stop((*cs).wme);
+        } else {
+            window_copy_refresh_start((*cs).wme);
+        }
+        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
     }
 }
 
@@ -3253,7 +3483,7 @@ const WINDOW_COPY_CMD_NOT_READONLY: [&str; 43] = [
     "stop-selection",
 ];
 
-static WINDOW_COPY_CMD_TABLE: [window_copy_cmd_table_entry; 93] = [
+static WINDOW_COPY_CMD_TABLE: [window_copy_cmd_table_entry; 95] = [
     window_copy_cmd_table_entry {
         command: "append-selection",
         args: args_parse::new("", 0, 0, None),
@@ -3651,10 +3881,22 @@ static WINDOW_COPY_CMD_TABLE: [window_copy_cmd_table_entry; 93] = [
         f: window_copy_cmd_rectangle_toggle,
     },
     window_copy_cmd_table_entry {
-        command: "refresh-from-pane",
+        command: "refresh-on",
         args: args_parse::new("", 0, 0, None),
-        clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
-        f: window_copy_cmd_refresh_from_pane,
+        clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_NEVER,
+        f: window_copy_cmd_refresh_on,
+    },
+    window_copy_cmd_table_entry {
+        command: "refresh-off",
+        args: args_parse::new("", 0, 0, None),
+        clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_NEVER,
+        f: window_copy_cmd_refresh_off,
+    },
+    window_copy_cmd_table_entry {
+        command: "refresh-toggle",
+        args: args_parse::new("", 0, 0, None),
+        clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_NEVER,
+        f: window_copy_cmd_refresh_toggle,
     },
     window_copy_cmd_table_entry {
         command: "scroll-bottom",
