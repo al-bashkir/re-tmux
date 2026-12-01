@@ -393,7 +393,7 @@ pub unsafe fn layout_fix_panes(w: *mut window, skip: *mut window_pane) {
                 let sb_w = (*wp).scrollbar_style.width.max(1);
                 let sb_pad = (*wp).scrollbar_style.pad.max(0);
                 if sb_pos == PANE_SCROLLBARS_LEFT {
-                    if (sx as i32).wrapping_sub(sb_w) < PANE_MINIMUM as i32 {
+                    if (sx as i32).wrapping_sub(sb_w).wrapping_sub(sb_pad) < PANE_MINIMUM as i32 {
                         (*wp).xoff = (*wp).xoff.wrapping_add(sx as i32 - PANE_MINIMUM as i32);
                         sx = PANE_MINIMUM;
                     } else {

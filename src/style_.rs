@@ -534,22 +534,29 @@ pub unsafe fn style_copy(dst: *mut style, src: *const style) {
 
 pub unsafe fn style_set_scrollbar_style_from_option(sb_style: *mut style, oo: *mut options) {
     unsafe {
-        let sy = options_string_to_style(oo, "pane-scrollbars-style", null_mut());
-        if sy.is_null() {
-            style_set(sb_style, &raw const GRID_DEFAULT_CELL);
-            (*sb_style).width = PANE_SCROLLBARS_DEFAULT_WIDTH;
-            (*sb_style).pad = PANE_SCROLLBARS_DEFAULT_PADDING;
-            utf8_set(&raw mut (*sb_style).gc.data, PANE_SCROLLBARS_CHARACTER);
-        } else {
-            style_copy(sb_style, sy);
-            if (*sb_style).width < 1 {
-                (*sb_style).width = PANE_SCROLLBARS_DEFAULT_WIDTH;
-            }
-            if (*sb_style).pad < 0 {
-                (*sb_style).pad = PANE_SCROLLBARS_DEFAULT_PADDING;
-            }
-            utf8_set(&raw mut (*sb_style).gc.data, PANE_SCROLLBARS_CHARACTER);
+        // The default of the option is the base: the style of the user only changes what it sets.
+        style_set(sb_style, &raw const GRID_DEFAULT_CELL);
+        let o = options_get(&mut *oo, "pane-scrollbars-style");
+        if o.is_null() {
+            fatalx("missing pane-scrollbars-style");
         }
+        let oe = options_table_entry(o);
+        let default_str = std::ffi::CString::new((*oe).default_str.unwrap_or_default()).unwrap_or_default();
+        if style_parse(sb_style, &raw const GRID_DEFAULT_CELL, default_str.as_ptr().cast()) != 0 {
+            fatalx("bad pane-scrollbars-style default");
+        }
+
+        let s = options_get_string(oo, "pane-scrollbars-style");
+        if !s.is_null() && style_parse(sb_style, &raw const GRID_DEFAULT_CELL, s) != 0 {
+            style_parse(sb_style, &raw const GRID_DEFAULT_CELL, default_str.as_ptr().cast());
+        }
+        if (*sb_style).width < 1 {
+            (*sb_style).width = PANE_SCROLLBARS_DEFAULT_WIDTH;
+        }
+        if (*sb_style).pad < 0 {
+            (*sb_style).pad = PANE_SCROLLBARS_DEFAULT_PADDING;
+        }
+        utf8_set(&raw mut (*sb_style).gc.data, PANE_SCROLLBARS_CHARACTER);
     }
 }
 
