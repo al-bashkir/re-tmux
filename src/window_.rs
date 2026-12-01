@@ -696,6 +696,14 @@ pub unsafe fn window_get_active_at(w: *mut window, x: u32, y: u32) -> *mut windo
                 } else if y < yoff || y > yoff + sy {
                     continue;
                 }
+            } else if window_pane_get_pane_lines(wp) == pane_lines::PANE_LINES_NONE {
+                // Floating with no border.
+                if x < xoff || x >= xoff + sx {
+                    continue;
+                }
+                if y < yoff || y >= yoff + sy {
+                    continue;
+                }
             } else {
                 // Floating - include all borders.
                 if x < xoff - 1 || x > xoff + sx {
@@ -2387,6 +2395,9 @@ pub unsafe fn window_pane_get_pane_status(wp: *mut window_pane) -> i32 {
     unsafe {
         if !window_pane_is_floating(wp) {
             return window_get_pane_status((*wp).window);
+        }
+        if window_pane_get_pane_lines(wp) == pane_lines::PANE_LINES_NONE {
+            return pane_status::PANE_STATUS_OFF as i32;
         }
 
         let status = options_get_number___(&*(*wp).options, "pane-border-status");

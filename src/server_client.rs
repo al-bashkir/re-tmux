@@ -666,7 +666,10 @@ unsafe fn server_client_check_mouse_in_pane(
                     // py > sl_bottom
                     KEYC_MOUSE_LOCATION_SCROLLBAR_DOWN
                 }
-            } else if floating && (px == bdr_left || py == yoff - 1 || py == yoff + psy) {
+            } else if floating
+                && window_pane_get_pane_lines(wp) != pane_lines::PANE_LINES_NONE
+                && (px == bdr_left || py == yoff - 1 || py == yoff + psy)
+            {
                 // Floating pane left, bottom or top border.
                 KEYC_MOUSE_LOCATION_BORDER
             } else {
@@ -679,6 +682,11 @@ unsafe fn server_client_check_mouse_in_pane(
                 let fwp = fwp.as_ptr();
                 if (*w).flags.intersects(window_flag::ZOOMED)
                     && !(*fwp).flags.intersects(window_pane_flags::PANE_ZOOMED)
+                {
+                    return false;
+                }
+                if window_pane_is_floating(fwp)
+                    && window_pane_get_pane_lines(fwp) == pane_lines::PANE_LINES_NONE
                 {
                     return false;
                 }

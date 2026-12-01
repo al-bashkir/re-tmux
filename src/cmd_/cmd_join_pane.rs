@@ -87,17 +87,19 @@ unsafe fn cmd_join_pane_place(
         let (px, py) = ((*lc).sx as i32, (*lc).sy as i32);
         let mut xoff = (*lc).xoff;
         let mut yoff = (*lc).yoff;
+        // The cells of a pane with a border start one cell in.
+        let border = i32::from(window_pane_get_pane_lines(wp) != pane_lines::PANE_LINES_NONE);
 
         match position {
-            "top-left" => (xoff, yoff) = (1, 1),
-            "top-centre" | "top-center" => (xoff, yoff) = ((wx - px) / 2, 1),
-            "top-right" => (xoff, yoff) = (wx - px - 1, 1),
-            "centre-left" | "center-left" => (xoff, yoff) = (1, (wy - py) / 2),
+            "top-left" => (xoff, yoff) = (border, border),
+            "top-centre" | "top-center" => (xoff, yoff) = ((wx - px) / 2, border),
+            "top-right" => (xoff, yoff) = (wx - px - border, border),
+            "centre-left" | "center-left" => (xoff, yoff) = (border, (wy - py) / 2),
             "centre" | "center" => (xoff, yoff) = ((wx - px) / 2, (wy - py) / 2),
-            "centre-right" | "center-right" => (xoff, yoff) = (wx - px - 1, (wy - py) / 2),
-            "bottom-left" => (xoff, yoff) = (1, wy - py - 1),
-            "bottom-centre" | "bottom-center" => (xoff, yoff) = ((wx - px) / 2, wy - py - 1),
-            "bottom-right" => (xoff, yoff) = (wx - px - 1, wy - py - 1),
+            "centre-right" | "center-right" => (xoff, yoff) = (wx - px - border, (wy - py) / 2),
+            "bottom-left" => (xoff, yoff) = (border, wy - py - border),
+            "bottom-centre" | "bottom-center" => (xoff, yoff) = ((wx - px) / 2, wy - py - border),
+            "bottom-right" => (xoff, yoff) = (wx - px - border, wy - py - border),
             "top-left-centre" | "top-left-center" => {
                 (xoff, yoff) = (wx / 4 - px / 2, wy / 4 - py / 2);
             }

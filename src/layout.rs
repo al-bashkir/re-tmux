@@ -699,8 +699,14 @@ pub unsafe fn layout_resize_floating_pane_to(
             return;
         }
 
-        // The size includes the border.
-        let size = if size >= PANE_MINIMUM + 2 { size - 2 } else { size };
+        // The size includes the border, if there is one.
+        let size = if window_pane_get_pane_lines(wp) != pane_lines::PANE_LINES_NONE
+            && size >= PANE_MINIMUM + 2
+        {
+            size - 2
+        } else {
+            size
+        };
         if !(PANE_MINIMUM..=PANE_MAXIMUM).contains(&size) {
             *cause = xstrdup_(c"size is too big or too small").as_ptr();
             return;

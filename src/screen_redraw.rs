@@ -75,7 +75,7 @@ pub unsafe fn screen_redraw_border_set(
                 (*gc).attr &= !grid_attr::GRID_ATTR_CHARSET;
                 utf8_set(&mut (*gc).data, SIMPLE_BORDERS[cell_type as usize]);
             }
-            pane_lines::PANE_LINES_SPACES => {
+            pane_lines::PANE_LINES_NONE | pane_lines::PANE_LINES_SPACES => {
                 (*gc).attr &= !grid_attr::GRID_ATTR_CHARSET;
                 utf8_set(&mut (*gc).data, b' ');
             }
@@ -137,6 +137,11 @@ pub unsafe fn screen_redraw_pane_border(
         // Inside pane
         if px >= xoff && px < ex && py >= yoff && py < ey {
             return screen_redraw_border_type::SCREEN_REDRAW_INSIDE;
+        }
+
+        // A floating pane with no border has nothing around it.
+        if window_pane_is_floating(wp) && window_pane_get_pane_lines(wp) == pane_lines::PANE_LINES_NONE {
+            return screen_redraw_border_type::SCREEN_REDRAW_OUTSIDE;
         }
 
         // Are scrollbars enabled?
@@ -1331,9 +1336,21 @@ pub unsafe fn screen_redraw_get_visible_ranges(
                 continue;
             }
 
+            // A floating pane with no border covers only its own cells.
+            let no_border = window_pane_is_floating(wp)
+                && window_pane_get_pane_lines(wp) == pane_lines::PANE_LINES_NONE;
             // Signed, as the ints of C after bae5c14941: the top border of a pane at row 0 is -1.
-            let tb = i64::from((*wp).yoff) - 1;
-            let bb = i64::from((*wp).yoff) + i64::from((*wp).sy);
+            let (tb, bb) = if no_border {
+                (
+                    i64::from((*wp).yoff),
+                    i64::from((*wp).yoff) + i64::from((*wp).sy) - 1,
+                )
+            } else {
+                (
+                    i64::from((*wp).yoff) - 1,
+                    i64::from((*wp).yoff) + i64::from((*wp).sy),
+                )
+            };
             let pyl = i64::from(py);
             if !found_self || !window_pane_visible(wp) || pyl < tb || pyl > bb {
                 continue;
@@ -1353,7 +1370,9 @@ pub unsafe fn screen_redraw_get_visible_ranges(
                 (0, 0)
             };
             // Signed, as the ints of C: a pane left of the window has a negative right edge.
-            let lb: i64 = if sb_pos == PANE_SCROLLBARS_LEFT {
+            let lb: i64 = if no_border {
+                i64::from((*wp).xoff).max(0)
+            } else if sb_pos == PANE_SCROLLBARS_LEFT {
                 if (*wp).xoff > sb_w {
                     i64::from((*wp).xoff) - 1 - i64::from(sb_w)
                 } else {
@@ -1365,12 +1384,18 @@ pub unsafe fn screen_redraw_get_visible_ranges(
             } else {
                 0
             };
-            let mut rb: i64 = i64::from((*wp).xoff) + i64::from((*wp).sx);
-            if sb_pos != PANE_SCROLLBARS_LEFT {
+            let mut rb: i64 = if no_border {
+                i64::from((*wp).xoff) + i64::from((*wp).sx) - 1
+            } else {
+                i64::from((*wp).xoff) + i64::from((*wp).sx)
+            };
+            if !no_border && sb_pos != PANE_SCROLLBARS_LEFT {
                 // PANE_SCROLLBARS_RIGHT or none.
                 rb += i64::from(sb_w);
             }
-            if rb > i64::from((*w).sx) {
+            // The last cell of a pane with no border is inside the window, the border cell of
+            // another pane may be the one at the window width.
+            if (no_border && rb >= i64::from((*w).sx)) || (!no_border && rb > i64::from((*w).sx)) {
                 rb = i64::from((*w).sx) - 1;
             }
             // A pane completely outside the window (its left edge is beyond the right edge of
