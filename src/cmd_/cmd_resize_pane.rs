@@ -215,6 +215,20 @@ unsafe fn cmd_resize_pane_mouse_update_floating(c: *mut client, m: *mut mouse_ev
         let (lcsx, lcsy) = ((*lc).sx as i64, (*lc).sy as i64);
         let (lcxoff, lcyoff) = ((*lc).xoff as i64, (*lc).yoff as i64);
 
+        // The left and right borders are outside the scrollbar.
+        let scrollbars = options_get_number_((*w).options, "pane-scrollbars") as i32;
+        let sb_pos = options_get_number_((*w).options, "pane-scrollbars-position") as i32;
+        let mut left = wxoff - 1;
+        let mut right = wxoff + sx;
+        if window_pane_show_scrollbar(wp, scrollbars) {
+            let sb = ((*wp).scrollbar_style.width + (*wp).scrollbar_style.pad) as i64;
+            if sb_pos == PANE_SCROLLBARS_LEFT {
+                left -= sb;
+            } else if sb_pos == PANE_SCROLLBARS_RIGHT {
+                right += sb;
+            }
+        }
+
         let (x, y) = cmd_resize_pane_mouse_position(&*m, (*m).x, (*m).y);
         let (lx, ly) = cmd_resize_pane_mouse_position(&*m, (*m).lx, (*m).ly);
 
@@ -231,19 +245,19 @@ unsafe fn cmd_resize_pane_mouse_update_floating(c: *mut client, m: *mut mouse_ev
         let new_sy;
         let new_xoff;
         let new_yoff;
-        if (lx == wxoff - 1 || lx == wxoff) && ly == wyoff - 1 {
+        if (lx == left || lx == left + 1) && ly == wyoff - 1 {
             // Top left corner.
             new_sx = size_x(lcsx + (lx - x));
             new_sy = size_y(lcsy + (ly - y));
             new_xoff = off_x(x + 1); // because mouse is on border at xoff - 1
             new_yoff = off_y(y + 1);
-        } else if (lx == wxoff + sx + 1 || lx == wxoff + sx) && ly == wyoff - 1 {
+        } else if (lx == right + 1 || lx == right) && ly == wyoff - 1 {
             // Top right corner.
             new_sx = size_x(x - lcxoff);
             new_sy = size_y(lcsy + (ly - y));
             new_xoff = lcxoff as i32;
             new_yoff = off_y(y + 1);
-        } else if (lx == wxoff - 1 || lx == wxoff) && ly == wyoff + sy {
+        } else if (lx == left || lx == left + 1) && ly == wyoff + sy {
             // Bottom left corner.
             new_sx = size_x(lcsx + (lx - x));
             if y - lcyoff < min {
@@ -252,13 +266,13 @@ unsafe fn cmd_resize_pane_mouse_update_floating(c: *mut client, m: *mut mouse_ev
             new_sy = size_y(y - lcyoff);
             new_xoff = off_x(x + 1);
             new_yoff = lcyoff as i32;
-        } else if (lx == wxoff + sx + 1 || lx == wxoff + sx) && ly == wyoff + sy {
+        } else if (lx == right + 1 || lx == right) && ly == wyoff + sy {
             // Bottom right corner.
             new_sx = size_x(x - lcxoff);
             new_sy = size_y(y - lcyoff);
             new_xoff = lcxoff as i32;
             new_yoff = lcyoff as i32;
-        } else if lx == wxoff + sx + 1 {
+        } else if lx == right {
             // Right border.
             if x - lcxoff < min {
                 return;
@@ -267,7 +281,7 @@ unsafe fn cmd_resize_pane_mouse_update_floating(c: *mut client, m: *mut mouse_ev
             new_sy = lcsy as u32;
             new_xoff = lcxoff as i32;
             new_yoff = lcyoff as i32;
-        } else if lx == wxoff - 1 {
+        } else if lx == left {
             // Left border.
             if lcsx + (lx - x) < min {
                 return;

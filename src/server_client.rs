@@ -633,6 +633,10 @@ unsafe fn server_client_check_mouse_in_pane(
         } else {
             -1 // not used
         };
+        let mut bdr_left = xoff - 1;
+        if sb_pos == PANE_SCROLLBARS_LEFT {
+            bdr_left -= sb_pad + sb_w;
+        }
 
         // Check if point is within the pane or scrollbar.
         if ((pane_status != pane_status::PANE_STATUS_OFF as i32
@@ -662,7 +666,7 @@ unsafe fn server_client_check_mouse_in_pane(
                     // py > sl_bottom
                     KEYC_MOUSE_LOCATION_SCROLLBAR_DOWN
                 }
-            } else if floating && (px == xoff - 1 || py == yoff - 1 || py == yoff + psy) {
+            } else if floating && (px == bdr_left || py == yoff - 1 || py == yoff + psy) {
                 // Floating pane left, bottom or top border.
                 KEYC_MOUSE_LOCATION_BORDER
             } else {
@@ -680,9 +684,20 @@ unsafe fn server_client_check_mouse_in_pane(
                 }
                 let (fxoff, fyoff) = ((*fwp).xoff as i64, (*fwp).yoff as i64);
                 let (fsx, fsy) = ((*fwp).sx as i64, (*fwp).sy as i64);
+                // The borders are outside the scrollbar of that pane.
+                let (sb_w, sb_pad) = if window_pane_show_scrollbar(fwp, sb) {
+                    (
+                        (*fwp).scrollbar_style.width as i64,
+                        (*fwp).scrollbar_style.pad as i64,
+                    )
+                } else {
+                    (0, 0)
+                };
                 let bdr_top = fyoff - 1;
                 let bdr_bottom = fyoff + fsy;
+                let mut bdr_left = fxoff - 1;
                 let bdr_right = if sb_pos == PANE_SCROLLBARS_LEFT {
+                    bdr_left -= sb_pad + sb_w;
                     fxoff + fsx
                 } else {
                     // PANE_SCROLLBARS_RIGHT or none.
@@ -695,8 +710,8 @@ unsafe fn server_client_check_mouse_in_pane(
                     && py <= fyoff + fsy
                     && (px == bdr_right
                         // Floating pane, check left border.
-                        || (floating && px == fxoff - 1)))
-                    || (px >= fxoff - 1 && px <= fxoff + fsx && (py == bdr_bottom || py == bdr_top))
+                        || (floating && px == bdr_left)))
+                    || (px >= bdr_left && px <= fxoff + fsx && (py == bdr_bottom || py == bdr_top))
             });
             if border {
                 KEYC_MOUSE_LOCATION_BORDER
