@@ -1261,12 +1261,25 @@ pub unsafe fn window_pane_wait_finish(wp: *mut window_pane) {
     }
 }
 
+// Free the modes without window_pane_reset_mode, which may try to destroy the pane again.
+unsafe fn window_pane_free_modes(wp: *mut window_pane) {
+    unsafe {
+        while let Some(wme) = NonNull::new(tailq_first(&raw mut (*wp).modes)) {
+            tailq_remove::<_, ()>(&raw mut (*wp).modes, wme.as_ptr());
+            ((*(*wme.as_ptr()).mode).free)(wme);
+            free(wme.as_ptr() as _);
+        }
+
+        (*wp).screen = &raw mut (*wp).base;
+    }
+}
+
 unsafe fn window_pane_destroy(wp: *mut window_pane) {
     unsafe {
         window_pane_wait_finish(wp);
         spawn_editor_finish(wp);
 
-        window_pane_reset_mode_all(wp);
+        window_pane_free_modes(wp);
         free((*wp).searchstr as _);
 
         if (*wp).fd != -1 {
