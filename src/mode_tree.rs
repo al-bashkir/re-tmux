@@ -1282,6 +1282,17 @@ pub unsafe fn mode_tree_filter_free(data: NonNull<mode_tree_data>) {
     }
 }
 
+unsafe fn mode_tree_clear_filter(mtd: *mut mode_tree_data) {
+    unsafe {
+        free_((*mtd).filter);
+        (*mtd).filter = null_mut();
+
+        mode_tree_build(mtd);
+        mode_tree_draw(&mut *mtd);
+        (*(*mtd).wp).flags |= window_pane_flags::PANE_REDRAW;
+    }
+}
+
 pub unsafe fn mode_tree_menu_callback(
     _menu: *mut menu,
     _idx: u32,
@@ -1564,6 +1575,7 @@ pub unsafe fn mode_tree_key(
             pub const J: u64 = 'j' as u64;
 
             pub const F: u64 = 'f' as u64;
+            pub const C: u64 = 'c' as u64;
             pub const V: u64 = 'v' as u64;
 
             pub const N: u64 = 'n' as u64;
@@ -1773,6 +1785,7 @@ pub unsafe fn mode_tree_key(
                     prompt_type::PROMPT_TYPE_SEARCH,
                 );
             }
+            code::C => mode_tree_clear_filter(mtd),
             code::V => {
                 (*mtd).preview = match (*mtd).preview {
                     mode_tree_preview::MODE_TREE_PREVIEW_OFF => {
