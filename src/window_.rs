@@ -648,9 +648,9 @@ pub unsafe fn window_get_active_at(w: *mut window, x: u32, y: u32) -> *mut windo
     unsafe {
         let pane_status: i32 = options_get_number___(&*(*w).options, "pane-border-status");
 
-        // From fd10db5a (a later commit): when panes share a border, prefer the pane for which the
-        // border is the status line. Without it the pane above gets the click and the mouse
-        // controls on the status line of the lower pane stop working.
+        // When panes share a border, prefer the pane for which the border is the status line.
+        // Without it the pane above gets the click and the mouse controls on the status line of the
+        // lower pane stop working.
         if pane_status == pane_status::PANE_STATUS_TOP as i32 {
             for wp in tailq_foreach::<_, discr_zentry>(&raw mut (*w).z_index).map(NonNull::as_ptr) {
                 if !window_pane_visible(wp)
@@ -677,7 +677,7 @@ pub unsafe fn window_get_active_at(w: *mut window, x: u32, y: u32) -> *mut windo
             let (xoff, yoff) = (xoff as i64, yoff as i64);
             let (x, y, sx, sy) = (x as i64, y as i64, sx as i64, sy as i64);
             if !window_pane_is_floating(wp) {
-                // Tiled - to and including bottom or right border.
+                // Tiled - to and including the right border, excluding the bottom border.
                 if x < xoff || x > xoff + sx {
                     continue;
                 }
