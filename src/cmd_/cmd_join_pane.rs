@@ -185,12 +185,14 @@ unsafe fn cmd_join_pane_move(
         let mut xoff = (*lc).xoff;
         let mut yoff = (*lc).yoff;
         let mut cause: *mut u8 = null_mut();
+        let lines = window_pane_get_pane_lines(wp);
 
+        // The position given is the position of the border, the cell is 1 more.
         if args_has(args, 'X') {
             xoff = args_percentage_and_expand(
                 args,
                 b'X',
-                -((*lc).sx as i64),
+                -((*w).sx as i64),
                 (*w).sx as i64,
                 (*w).sx as i64,
                 item,
@@ -201,12 +203,15 @@ unsafe fn cmd_join_pane_move(
                 free_(cause);
                 return cmd_retval::CMD_RETURN_ERROR;
             }
+            if lines != pane_lines::PANE_LINES_NONE {
+                xoff += 1;
+            }
         }
         if args_has(args, 'Y') {
             yoff = args_percentage_and_expand(
                 args,
                 b'Y',
-                -((*lc).sy as i64),
+                -((*w).sy as i64),
                 (*w).sy as i64,
                 (*w).sy as i64,
                 item,
@@ -216,6 +221,9 @@ unsafe fn cmd_join_pane_move(
                 cmdq_error!(item, "position {}", _s(cause));
                 free_(cause);
                 return cmd_retval::CMD_RETURN_ERROR;
+            }
+            if lines != pane_lines::PANE_LINES_NONE {
+                yoff += 1;
             }
         }
 
