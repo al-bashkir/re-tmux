@@ -26,7 +26,6 @@ bitflags::bitflags! {
 }
 
 pub type popup_close_cb = Option<unsafe fn(_: i32, _: *mut c_void)>;
-pub type popup_finish_edit_cb = Option<unsafe fn(_: *mut u8, _: usize, _: *mut c_void)>;
 
 #[repr(i32)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -85,13 +84,6 @@ pub struct popup_data {
     pub lx: u32,
     pub ly: u32,
     pub lb: u32,
-}
-
-#[repr(C)]
-pub struct popup_editor {
-    pub path: *mut u8,
-    pub cb: popup_finish_edit_cb,
-    pub arg: *mut c_void,
 }
 
 static POPUP_MENU_ITEMS: [menu_item; 8] = [
@@ -1066,128 +1058,3 @@ pub unsafe fn popup_display(
     }
 }
 
-pub unsafe fn popup_editor_free(pe: *mut popup_editor) {
-    unsafe {
-        unlink((*pe).path.cast());
-        free_((*pe).path);
-        free_(pe);
-    }
-}
-
-pub unsafe fn popup_editor_close_cb(status: i32, arg: *mut c_void) {
-    unsafe {
-        let pe = arg as *mut popup_editor;
-        let mut buf: *mut u8 = null_mut();
-        let mut len: libc::off_t = 0;
-
-        if status != 0 {
-            ((*pe).cb.unwrap())(null_mut(), 0, (*pe).arg);
-            popup_editor_free(pe);
-            return;
-        }
-
-        let f = fopen((*pe).path, c!("r"));
-        if !f.is_null() {
-            fseeko(f, 0, SEEK_END);
-            len = ftello(f);
-            fseeko(f, 0, SEEK_SET);
-
-            // TODO SIZE_MAX is used in C, this check is essentially useless
-            if len == 0
-                || len as usize > usize::MAX
-                || {
-                    buf = malloc(len as usize).cast();
-                    buf.is_null()
-                }
-                || fread(buf.cast(), len as usize, 1, f) != 1
-            {
-                free_(buf);
-                buf = null_mut();
-                len = 0;
-            }
-            fclose(f);
-        }
-        ((*pe).cb.unwrap())(buf, len as usize, (*pe).arg); // callback now owns buffer
-        popup_editor_free(pe);
-    }
-}
-
-// https://blog.orhun.dev/zero-deps-random-in-rust/
-pub fn random_seed() -> u64 {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    RandomState::new().build_hasher().finish()
-}
-
-fn create_temp_file() -> std::path::PathBuf {
-    let mut seed = random_seed();
-    let mut filename = String::from("tmux.");
-    for _ in 0..8 {
-        let ch = (b'a' + (seed % 26) as u8) as char;
-        filename.push(ch);
-        seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
-    }
-    std::env::temp_dir().join(filename)
-}
-
-pub unsafe fn popup_editor(
-    c: *mut client,
-    buf: &[u8],
-    cb: popup_finish_edit_cb,
-    arg: *mut c_void,
-) -> c_int {
-    unsafe {
-        let editor = options_get_string_(GLOBAL_OPTIONS, "editor");
-        if *editor == b'\0' {
-            return -1;
-        }
-
-        let path = create_temp_file();
-        if std::fs::write(&path, buf).is_err() {
-            return -1;
-        }
-
-        let pe = xcalloc1::<popup_editor>();
-        pe.path = xstrdup__(
-            path.to_str()
-                .expect("fixme: temporary path SHOULD be valid string; or should store path buf"),
-        );
-        pe.cb = cb;
-        pe.arg = arg;
-
-        let sx = (*c).tty.sx * 9 / 10;
-        let sy = (*c).tty.sy * 9 / 10;
-        let px = ((*c).tty.sx / 2).wrapping_sub(sx / 2);
-        let py = ((*c).tty.sy / 2).wrapping_sub(sy / 2);
-
-        let cmd = format_nul!("{} {}", _s(editor), path.display());
-        if popup_display(
-            popup_flag::POPUP_INTERNAL | popup_flag::POPUP_CLOSEEXIT,
-            box_lines::BOX_LINES_DEFAULT,
-            null_mut(),
-            px,
-            py,
-            sx,
-            sy,
-            null_mut(),
-            cmd,
-            0,
-            null_mut(),
-            c!("/tmp/"),
-            null(),
-            c,
-            null_mut(),
-            null(),
-            null(),
-            Some(popup_editor_close_cb),
-            pe as *mut popup_editor as *mut c_void,
-        ) != 0
-        {
-            popup_editor_free(pe);
-            free_(cmd);
-            return -1;
-        }
-        free_(cmd);
-        0
-    }
-}

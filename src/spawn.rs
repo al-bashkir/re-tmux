@@ -26,11 +26,15 @@ pub unsafe fn spawn_log(from: &str, sc: *mut spawn_context) {
         let s = (*sc).s;
         let wl = (*sc).wl;
         let wp0 = (*sc).wp0;
-        let name = cmdq_get_name((*sc).item);
+        let name = if (*sc).name.is_null() {
+            c!("none")
+        } else {
+            (*sc).name
+        };
         type tmp_type = [u8; 128];
         let mut tmp = MaybeUninit::<tmp_type>::uninit();
 
-        log_debug!("{}: {}, flags={:#x}", from, _s(name), (*sc).flags);
+        log_debug!("{}: name={}, flags={:#x}", from, _s(name), (*sc).flags);
 
         if !wl.is_null() && !wp0.is_null() {
             _ = xsnprintf_!(
@@ -67,15 +71,6 @@ pub unsafe fn spawn_log(from: &str, sc: *mut spawn_context) {
             (*s).id,
             _s(tmp.as_ptr().cast::<i8>()),
             (*sc).idx
-        );
-        log_debug!(
-            "{}: name={}",
-            from,
-            _s(if (*sc).name.is_null() {
-                c!("none")
-            } else {
-                (*sc).name
-            }),
         );
     }
 }
@@ -222,9 +217,14 @@ pub unsafe fn spawn_window(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut 
 pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut window_pane {
     unsafe {
         let item = (*sc).item;
-        let target = cmdq_get_target(item);
-        let c = cmdq_get_client(item);
         let s = (*sc).s;
+        // There is no command queue item when the pane is not made by a command (the editor of
+        // a mode): the session of the pane and the client of the context stand in for them.
+        let (ts, c) = if item.is_null() {
+            (s, (*sc).tc)
+        } else {
+            ((*cmdq_get_target(item)).s, cmdq_get_client(item))
+        };
         let w = (*(*sc).wl).window;
         let new_wp: *mut window_pane;
         let child: *mut environ;
@@ -248,11 +248,15 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
             spawn_log("spawn_pane", sc);
 
             if !(*sc).cwd.is_null() {
-                cwd = format_single(item, &cstr_to_str((*sc).cwd), c, (*target).s, null_mut(), null_mut());
+                cwd = if item.is_null() {
+                    xstrdup((*sc).cwd).as_ptr()
+                } else {
+                    format_single(item, &cstr_to_str((*sc).cwd), c, ts, null_mut(), null_mut())
+                };
                 if *cwd != b'/' {
                     new_cwd = format_nul!(
                         "{}{}{}",
-                        _s(server_client_get_cwd(c, (*target).s)),
+                        _s(server_client_get_cwd(c, ts)),
                         if *cwd != b'\0' { "/" } else { "" },
                         _s(cwd)
                     );
@@ -260,7 +264,7 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
                     cwd = new_cwd;
                 }
             } else if !(*sc).flags.intersects(SPAWN_RESPAWN) {
-                cwd = xstrdup(server_client_get_cwd(c, (*target).s)).as_ptr();
+                cwd = xstrdup(server_client_get_cwd(c, ts)).as_ptr();
             } else {
                 cwd = null_mut();
             }
@@ -615,5 +619,180 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
         }
 
         new_wp
+    }
+}
+
+/// Called with the new text when the editor of `spawn_editor` has finished, or with a null buffer
+/// if it failed. The callback owns the buffer (it is made by malloc).
+pub type spawn_finish_edit_cb = Option<unsafe fn(*mut u8, usize, *mut c_void)>;
+
+/// An editor that runs in a pane. It is kept in the pane (`window_pane.editor`) until the pane has
+/// exited.
+pub struct spawn_editor_state {
+    path: String,
+    pid: pid_t,
+    cb: spawn_finish_edit_cb,
+    arg: *mut c_void,
+}
+
+/// Remove the file of the editor and free the state.
+unsafe fn spawn_editor_free(es: *mut spawn_editor_state) {
+    unsafe {
+        let es = Box::from_raw(es);
+        _ = std::fs::remove_file(&es.path);
+    }
+}
+
+/// The edit is not wanted any more: the editor goes on, but the callback is not called.
+pub unsafe fn spawn_cancel_editor(es: *mut spawn_editor_state) {
+    unsafe {
+        if es.is_null() {
+            return;
+        }
+        (*es).cb = None;
+        (*es).arg = null_mut();
+    }
+}
+
+pub unsafe fn spawn_get_editor_pid(es: *mut spawn_editor_state) -> pid_t {
+    unsafe {
+        if es.is_null() {
+            return -1;
+        }
+        (*es).pid
+    }
+}
+
+/// The pane of an editor has exited: read the file and call the callback.
+pub unsafe fn spawn_editor_finish(wp: *mut window_pane) {
+    unsafe {
+        let es = (*wp).editor;
+        if es.is_null() {
+            return;
+        }
+        (*wp).editor = null_mut();
+
+        let mut status = 128 + libc::SIGHUP;
+        if (*wp).flags.intersects(window_pane_flags::PANE_STATUSREADY) {
+            if libc::WIFEXITED((*wp).status) {
+                status = libc::WEXITSTATUS((*wp).status);
+            } else if libc::WIFSIGNALED((*wp).status) {
+                status = libc::WTERMSIG((*wp).status) + 128;
+            }
+        }
+
+        let Some(cb) = (*es).cb else {
+            spawn_editor_free(es);
+            return;
+        };
+        let arg = (*es).arg;
+        if status != 0 {
+            cb(null_mut(), 0, arg);
+            spawn_editor_free(es);
+            return;
+        }
+
+        let mut buf: *mut u8 = null_mut();
+        let mut len = 0;
+        if let Ok(data) = std::fs::read(&(*es).path)
+            && !data.is_empty()
+        {
+            buf = xmalloc(data.len()).as_ptr().cast();
+            std::ptr::copy_nonoverlapping(data.as_ptr(), buf, data.len());
+            len = data.len();
+        }
+
+        cb(buf, len, arg);
+        spawn_editor_free(es);
+    }
+}
+
+/// Run the editor on a copy of `buf` in a floating pane of the current window of the session of
+/// `c`. When it has exited, `cb` gets the new text. Return null if the editor could not be
+/// started.
+pub unsafe fn spawn_editor(
+    c: *mut client,
+    buf: &[u8],
+    cb: spawn_finish_edit_cb,
+    arg: *mut c_void,
+) -> *mut spawn_editor_state {
+    unsafe {
+        if c.is_null() || (*c).session.is_null() || (*(*c).session).curw.is_null() {
+            return null_mut();
+        }
+        let s = (*c).session;
+        let wl = (*s).curw;
+        let w = (*wl).window;
+
+        let editor = options_get_string_(GLOBAL_OPTIONS, "editor");
+        if *editor == b'\0' {
+            return null_mut();
+        }
+
+        // The file is made by mkstemp, so that it is private to the user and nobody else can have
+        // made it before.
+        let mut path = *b"/tmp/tmux.XXXXXXXX\0";
+        let fd = libc::mkstemp(path.as_mut_ptr().cast());
+        if fd == -1 {
+            return null_mut();
+        }
+        let path = String::from_utf8_lossy(&path[..path.len() - 1]).into_owned();
+        // SAFETY: fd is a file that mkstemp has just opened and nothing else owns.
+        let mut f = <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd);
+        if std::io::Write::write_all(&mut f, buf).is_err() {
+            drop(f);
+            _ = std::fs::remove_file(&path);
+            return null_mut();
+        }
+        drop(f);
+
+        let es = Box::into_raw(Box::new(spawn_editor_state {
+            path,
+            pid: -1,
+            cb,
+            arg,
+        }));
+
+        let sx = ((*w).sx * 9 / 10).clamp(PANE_MINIMUM, (*w).sx.max(PANE_MINIMUM));
+        let sy = ((*w).sy * 9 / 10).clamp(PANE_MINIMUM, (*w).sy.max(PANE_MINIMUM));
+        let px = ((*w).sx / 2).saturating_sub(sx / 2);
+        let py = ((*w).sy / 2).saturating_sub(sy / 2);
+        window_push_zoom(w, true, false);
+        let lc = layout_floating_pane(w, sx, sy, px as i32, py as i32);
+        if lc.is_null() {
+            spawn_editor_free(es);
+            return null_mut();
+        }
+
+        // The command is the editor and the file, the same text as for the popup editor. The
+        // file name has only letters and digits.
+        let mut cmd = format_nul!("{} {}", _s(editor), (*es).path);
+        let env = environ_create().as_ptr();
+        let mut sc: spawn_context = zeroed();
+        sc.s = s;
+        sc.wl = wl;
+        sc.tc = c;
+        sc.wp0 = (*w).active;
+        sc.lc = lc;
+        sc.argc = 1;
+        sc.argv = &raw mut cmd;
+        sc.environ = env;
+        sc.idx = -1;
+        sc.cwd = c!("/tmp/");
+        sc.flags = spawn_flags::SPAWN_FLOATING;
+
+        let mut cause = null_mut();
+        let wp = spawn_pane(&raw mut sc, &raw mut cause);
+        free_(cmd);
+        environ_free(env);
+        if wp.is_null() {
+            free_(cause);
+            spawn_editor_free(es);
+            return null_mut();
+        }
+        options_set_number((*wp).options, "remain-on-exit", 0);
+        (*es).pid = (*wp).pid;
+        (*wp).editor = es;
+        es
     }
 }

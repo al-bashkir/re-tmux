@@ -67,6 +67,9 @@ struct window_buffer_modedata {
     fs: cmd_find_state,
 
     data: *mut mode_tree_data,
+    /// The editor that is open for a buffer, with the data for its callback.
+    editor: *mut spawn_editor_state,
+    edit: *mut window_buffer_editdata,
     command: *mut u8,
     format: *mut u8,
     key_format: *mut u8,
@@ -79,6 +82,7 @@ pub struct window_buffer_editdata {
     pub wp_id: u32,
     pub name: String,
     pub pb: *mut paste_buffer,
+    pub editor: *mut spawn_editor_state,
 }
 
 unsafe fn window_buffer_add_item(data: *mut window_buffer_modedata) -> *mut window_buffer_itemdata {
@@ -383,6 +387,12 @@ pub unsafe fn window_buffer_free(wme: NonNull<window_mode_entry>) {
             return;
         }
 
+        // The editor goes on in its pane, but nobody wants the text any more.
+        if !(*data).editor.is_null() {
+            spawn_cancel_editor((*data).editor);
+            window_buffer_finish_edit((*data).edit);
+        }
+
         mode_tree_free((*data).data);
 
         for i in 0..(*data).item_size {
@@ -411,6 +421,7 @@ pub unsafe fn window_buffer_update(wme: NonNull<window_mode_entry>) {
 
         mode_tree_build((*data).data);
         mode_tree_draw(&mut *(*data).data);
+        window_buffer_draw_waiting(data);
         (*(*data).wp).flags |= window_pane_flags::PANE_REDRAW;
     }
 }
@@ -464,14 +475,75 @@ pub unsafe fn window_buffer_do_paste(
 
 pub unsafe fn window_buffer_finish_edit(ed: *mut window_buffer_editdata) {
     unsafe {
-        (*ed).name = String::new();
-        free_(ed);
+        drop(Box::from_raw(ed));
+    }
+}
+
+/// While an editor is open, say so in the middle of the screen of the mode.
+unsafe fn window_buffer_draw_waiting(data: *mut window_buffer_modedata) {
+    unsafe {
+        if (*data).editor.is_null() {
+            return;
+        }
+        let s = (*(*data).wp).screen;
+        let sx = screen_size_x(s);
+        let sy = screen_size_y(s);
+        if sx == 0 || sy == 0 {
+            return;
+        }
+
+        let pid = spawn_get_editor_pid((*data).editor);
+        let text = if pid == -1 {
+            "WAITING FOR EDITOR".to_string()
+        } else {
+            format!("WAITING FOR EDITOR (PID {pid})")
+        };
+
+        let textlen = text.len() as u32;
+        let box_w = textlen + 4;
+        let box_h = 3;
+        if sx < box_w || sy < box_h {
+            return;
+        }
+        let x = (sx - box_w) / 2;
+        let y = (sy - box_h) / 2;
+        let text_x = x + (box_w - textlen) / 2;
+
+        let mut gc: grid_cell = zeroed();
+        memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
+        let mut ctx: screen_write_ctx = zeroed();
+        screen_write_start(&raw mut ctx, s);
+        screen_write_cursormove(&raw mut ctx, x as i32, y as i32, 0);
+        screen_write_box(
+            &raw mut ctx,
+            box_w,
+            box_h,
+            box_lines::BOX_LINES_DEFAULT,
+            &gc,
+            None,
+        );
+        screen_write_cursormove(&raw mut ctx, text_x as i32, y as i32 + 1, 0);
+        screen_write_nputs!(&raw mut ctx, (box_w - 2) as isize, &raw mut gc, "{}", text);
+        screen_write_stop(&raw mut ctx);
     }
 }
 
 pub unsafe fn window_buffer_edit_close_cb(buf: *mut u8, mut len: usize, arg: *mut c_void) {
     unsafe {
         let ed = arg as *mut window_buffer_editdata;
+
+        // The mode does not wait for this editor any more.
+        let wp = window_pane_find_by_id((*ed).wp_id);
+        if !wp.is_null() {
+            let wme = tailq_first(&raw mut (*wp).modes);
+            if !wme.is_null() && (*wme).mode == &raw const WINDOW_BUFFER_MODE {
+                let data = (*wme).data as *mut window_buffer_modedata;
+                if (*data).editor == (*ed).editor {
+                    (*data).editor = null_mut();
+                    (*data).edit = null_mut();
+                }
+            }
+        }
 
         if buf.is_null() || len == 0 {
             window_buffer_finish_edit(ed);
@@ -497,10 +569,11 @@ pub unsafe fn window_buffer_edit_close_cb(buf: *mut u8, mut len: usize, arg: *mu
         let wp = window_pane_find_by_id((*ed).wp_id);
         if !wp.is_null() {
             let wme = tailq_first(&raw mut (*wp).modes);
-            if (*wme).mode == &raw const WINDOW_BUFFER_MODE {
+            if !wme.is_null() && (*wme).mode == &raw const WINDOW_BUFFER_MODE {
                 let data = (*wme).data as *mut window_buffer_modedata;
                 mode_tree_build((*data).data);
                 mode_tree_draw(&mut *(*data).data);
+                window_buffer_draw_waiting(data);
             }
             (*wp).flags |= window_pane_flags::PANE_REDRAW;
         }
@@ -514,6 +587,9 @@ unsafe fn window_buffer_start_edit(
     c: *mut client,
 ) {
     unsafe {
+        if !(*data).editor.is_null() {
+            return;
+        }
         let Some(pb) = NonNull::new(paste_get_name(Some(&(*item).name))) else {
             return;
         };
@@ -524,11 +600,16 @@ unsafe fn window_buffer_start_edit(
             wp_id: (*(*data).wp).id,
             name: paste_buffer_name(pb).to_string(),
             pb: pb.as_ptr(),
+            editor: null_mut(),
         })) as *mut window_buffer_editdata;
 
         let buf = std::slice::from_raw_parts(buf, len);
-        if popup_editor(c, buf, Some(window_buffer_edit_close_cb), ed.cast()) != 0 {
+        (*ed).editor = spawn_editor(c, buf, Some(window_buffer_edit_close_cb), ed.cast());
+        if (*ed).editor.is_null() {
             window_buffer_finish_edit(ed);
+        } else {
+            (*data).editor = (*ed).editor;
+            (*data).edit = ed;
         }
     }
 }
@@ -550,6 +631,11 @@ pub unsafe fn window_buffer_key(
         'out: {
             if paste_is_empty() {
                 finished = true;
+                break 'out;
+            }
+            // While an editor is open, only the keys that end the mode are used.
+            if !(*data).editor.is_null() {
+                finished = key == b'q' as u64 || key == b'\x1b' as u64 || key == b'\x03' as u64;
                 break 'out;
             }
 
@@ -585,6 +671,7 @@ pub unsafe fn window_buffer_key(
             window_pane_reset_mode(wp);
         } else {
             mode_tree_draw(&mut *mtd);
+            window_buffer_draw_waiting(data);
             (*wp).flags |= window_pane_flags::PANE_REDRAW;
         }
     }

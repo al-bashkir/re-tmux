@@ -381,6 +381,11 @@ pub unsafe fn window_pane_destroy_ready(wp: *mut window_pane) -> bool {
         {
             return false;
         }
+        // The same for an editor, which needs the status to know if it has finished.
+        if !(*wp).editor.is_null() && !(*wp).flags.intersects(window_pane_flags::PANE_STATUSREADY)
+        {
+            return false;
+        }
     }
 
     true
@@ -1224,6 +1229,7 @@ pub unsafe fn window_pane_wait_finish(wp: *mut window_pane) {
 unsafe fn window_pane_destroy(wp: *mut window_pane) {
     unsafe {
         window_pane_wait_finish(wp);
+        spawn_editor_finish(wp);
 
         window_pane_reset_mode_all(wp);
         free((*wp).searchstr as _);

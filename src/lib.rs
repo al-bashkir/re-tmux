@@ -1375,6 +1375,8 @@ struct window_pane {
     dead_time: timeval,
     /// new-pane -W: the command queue item that waits for the pane to exit.
     wait_item: *mut cmdq_item,
+    /// The editor that runs in this pane (see `spawn_editor`).
+    editor: *mut spawn_editor_state,
 
     fd: i32,
     event: *mut bufferevent,
