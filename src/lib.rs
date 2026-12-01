@@ -1770,6 +1770,10 @@ struct mouse_event {
 /// Key event.
 #[repr(C)]
 struct key_event {
+    /// The client that handles the key, if it is not the client of the command queue item that
+    /// runs the key (send-keys -K): holds a reference.
+    client: *mut client,
+
     key: key_code,
     m: mouse_event,
 

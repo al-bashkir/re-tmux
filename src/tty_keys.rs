@@ -1477,6 +1477,7 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
                     let copy: *mut u8 = xmalloc(size).as_ptr().cast();
                     libc::memcpy(copy.cast(), buf.cast(), size);
                     let event = Box::leak(Box::new(key_event {
+                        client: null_mut(),
                         key,
                         m,
                         buf: copy,

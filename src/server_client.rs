@@ -1269,8 +1269,10 @@ pub unsafe fn server_client_update_latest(c: *mut client) {
 /// Handle data key input from client. This owns and can modify the key event it is given and is responsible for freeing it.
 pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void) -> cmd_retval {
     unsafe {
-        let c = cmdq_get_client(item);
         let event = data as *mut key_event;
+        // The client of a key from send-keys -K is not the client of the queue.
+        let ec = (*event).client;
+        let c = if ec.is_null() { cmdq_get_client(item) } else { ec };
         let mut key = (*event).key;
         let m = &raw mut (*event).m;
         let s = (*c).session;
@@ -1572,14 +1574,23 @@ pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void
         if !s.is_null() && key != keyc::KEYC_FOCUS_OUT as u64 {
             server_client_update_latest(c);
         }
+        if !ec.is_null() {
+            server_client_unref(ec);
+        }
         free_((*event).buf);
         free_(event);
         cmd_retval::CMD_RETURN_NORMAL
     }
 }
 
-/// Handle a key event.
-pub unsafe fn server_client_handle_key(c: *mut client, event: *mut key_event) -> i32 {
+/// Handle a key event. With `after`, the key is run after that queue item (and the new item is
+/// given back in `next`) instead of at the end of the queue of the client.
+unsafe fn server_client_handle_key0(
+    c: *mut client,
+    event: *mut key_event,
+    after: *mut cmdq_item,
+    next: *mut *mut cmdq_item,
+) -> i32 {
     unsafe {
         let s = (*c).session;
 
@@ -1626,9 +1637,33 @@ pub unsafe fn server_client_handle_key(c: *mut client, event: *mut key_event) ->
 
         // Add the key to the queue so it happens after any commands queued by previous keys.
         let item = cmdq_get_callback!(server_client_key_callback, event.cast());
+        if !after.is_null() {
+            (*event).client = c;
+            (*c).references += 1;
+            let item = cmdq_insert_after(after, item.as_ptr());
+            if !next.is_null() {
+                *next = item;
+            }
+            return 1;
+        }
         cmdq_append(c, item.as_ptr());
         1
     }
+}
+
+/// Handle a key event: queue it at the end of the queue of the client.
+pub unsafe fn server_client_handle_key(c: *mut client, event: *mut key_event) -> i32 {
+    unsafe { server_client_handle_key0(c, event, null_mut(), null_mut()) }
+}
+
+/// Handle a key event: run it after a queue item (send-keys -K) and give back the last new item.
+pub unsafe fn server_client_handle_key_after(
+    c: *mut client,
+    event: *mut key_event,
+    after: *mut cmdq_item,
+    next: *mut *mut cmdq_item,
+) -> i32 {
+    unsafe { server_client_handle_key0(c, event, after, next) }
 }
 
 /// Client functions that need to happen every loop.
@@ -2080,6 +2115,7 @@ pub unsafe extern "C-unwind" fn server_client_click_timer(
         if (*c).flags.intersects(client_flag::TRIPLECLICK) {
             // Waiting for a third click that hasn't happened, so this must have been a double click.
             let event = Box::leak(Box::new(key_event {
+                client: null_mut(),
                 key: keyc::KEYC_DOUBLECLICK as u64,
                 m: (*c).click_event,
                 buf: null_mut(),
