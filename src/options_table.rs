@@ -808,7 +808,9 @@ pub static OPTIONS_TABLE: [options_table_entry; 222] = [
         name: "message-style",
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_SESSION,
-        default_str: Some("bg=yellow,fg=black,fill=yellow"),
+        default_str: Some(
+            "bg=yellow,fg=black,#{?#{m/r:(^|#,)IS(PANE|MODE)($|#,),#{prompt_flags}},,fill=yellow}"
+        ),
         flags: OPTIONS_TABLE_IS_STYLE,
         separator: c!(","),
         text: c!(
