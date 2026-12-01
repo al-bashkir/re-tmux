@@ -5870,10 +5870,13 @@ pub unsafe fn window_copy_update_cursor(wme: *mut window_mode_entry, mut cx: u32
         let s: *mut screen = &raw mut (*data).screen;
         let mut ctx: screen_write_ctx = zeroed();
 
-        let allow_onemore = !(*s).sel.is_null() && (*data).rectflag;
-        if cy < screen_size_y(s) {
+        // Allow rectangle selection to extend past end of current line to behave the same as vi
+        // with virtualedit=block set: the cursor is not limited to the line then.
+        if !(*data).rectflag && cy < screen_size_y(s) {
             let py = (screen_hsize((*data).backing) + cy).wrapping_sub((*data).oy);
-            let maxx = window_copy_cursor_limit(wme, py, allow_onemore);
+            // C 3.7 still sets allow_onemore from "a rectangle with a selection" here, which is
+            // never true: the rectangle case is excluded above.
+            let maxx = window_copy_cursor_limit(wme, py, false);
             if cx > maxx {
                 cx = maxx;
             }
