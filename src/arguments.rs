@@ -1109,7 +1109,8 @@ pub unsafe fn args_string_percentage_and_expand(
         let mut ll: i64;
         let f: *mut u8;
 
-        if *value.add(valuelen - 1) == b'%' {
+        // C reads value[-1] for an empty value; here it is a number like any other (invalid).
+        if valuelen != 0 && *value.add(valuelen - 1) == b'%' {
             let copy = xstrdup(value).as_ptr();
             *copy.add(valuelen - 1) = b'\0';
 
