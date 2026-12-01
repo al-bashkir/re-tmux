@@ -2384,7 +2384,7 @@ unsafe fn screen_write_collect_flush_scrolled(ctx: *mut screen_write_ctx) -> boo
         tty_write(tty_cmd_scrollup, &raw mut ttyctx);
 
         if !wp.is_null() {
-            (*wp).flags |= window_pane_flags::PANE_REDRAWSCROLLBAR;
+            window_pane_scrollbar_redraw(wp);
         }
         true
     }

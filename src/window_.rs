@@ -2150,6 +2150,16 @@ pub unsafe fn window_pane_show_scrollbar(wp: *mut window_pane, sb_option: i32) -
     }
 }
 
+/// Ask for a redraw of the scrollbar of a pane, if it has one.
+pub unsafe fn window_pane_scrollbar_redraw(wp: *mut window_pane) {
+    unsafe {
+        let sb_option = options_get_number___(&*(*(*wp).window).options, "pane-scrollbars");
+        if window_pane_show_scrollbar(wp, sb_option) {
+            (*wp).flags |= window_pane_flags::PANE_REDRAWSCROLLBAR;
+        }
+    }
+}
+
 pub unsafe fn window_pane_mode(wp: *mut window_pane) -> i32 {
     unsafe {
         if !tailq_first(&raw mut (*wp).modes).is_null() {

@@ -2438,7 +2438,9 @@ bitflags::bitflags! {
         const DEFAULTSOCKET      = 0x0008000000u64;
         const STARTSERVER        = 0x0010000000u64;
         const NOFORK            = 0x0040000000u64;
-        const ACTIVEPANE         = 0x0080000000u64;
+        // C 3.8 uses 0x80000000 here; ACTIVEPANE (removed in 1ce000062a) still has that bit.
+        const REDRAWSCROLLBARS   = 0x4000000000000u64;
+        const ACTIVEPANE        = 0x0080000000u64;
         const CONTROL_PAUSEAFTER = 0x0100000000u64;
         const CONTROL_WAITEXIT   = 0x0200000000u64;
         const WINDOWSIZECHANGED  = 0x0400000000u64;

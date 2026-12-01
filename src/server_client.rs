@@ -2304,7 +2304,10 @@ pub unsafe fn server_client_check_redraw(c: *mut client) {
         }
 
         // Work out if a redraw is actually needed.
-        let needed = (*c).flags.intersects(CLIENT_ALLREDRAWFLAGS) || server_client_any_pane_redraw(c);
+        let needed = (*c)
+            .flags
+            .intersects(CLIENT_ALLREDRAWFLAGS | client_flag::REDRAWSCROLLBARS)
+            || server_client_any_pane_redraw(c);
         if !needed {
             (*c).flags &= !client_flag::STATUSFORCE;
             return;
@@ -2328,9 +2331,19 @@ pub unsafe fn server_client_check_redraw(c: *mut client) {
                 evtimer_add(&raw mut EV, &raw const tv);
             }
             // Check the panes again, so the flag is set if a pane wants a redraw: the pane flags
-            // are cleared at the end of the loop, the client flag stays.
-            if server_client_any_pane_redraw(c) {
-                (*c).flags |= client_flag::REDRAWWINDOW;
+            // are cleared at the end of the loop, the client flag stays. A pane that wants only
+            // its scrollbar redrawn does not redraw the whole window.
+            for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+                if (*wp).flags.intersects(window_pane_flags::PANE_REDRAW) {
+                    (*c).flags |= client_flag::REDRAWWINDOW;
+                    break;
+                }
+                if (*wp)
+                    .flags
+                    .intersects(window_pane_flags::PANE_REDRAWSCROLLBAR)
+                {
+                    (*c).flags |= client_flag::REDRAWSCROLLBARS;
+                }
             }
             return;
         }
@@ -2352,6 +2365,7 @@ pub unsafe fn server_client_check_redraw(c: *mut client) {
                 } else if (*wp)
                     .flags
                     .intersects(window_pane_flags::PANE_REDRAWSCROLLBAR)
+                    || (*c).flags.intersects(client_flag::REDRAWSCROLLBARS)
                 {
                     log_debug!(
                         "{}: redraw scrollbar %{}",
@@ -2384,7 +2398,8 @@ pub unsafe fn server_client_check_redraw(c: *mut client) {
 
         // All the redraw flags can now be cleared. Also record how many bytes
         // were written.
-        (*c).flags &= !(CLIENT_ALLREDRAWFLAGS | client_flag::STATUSFORCE);
+        (*c).flags &=
+            !(CLIENT_ALLREDRAWFLAGS | client_flag::REDRAWSCROLLBARS | client_flag::STATUSFORCE);
         (*c).redraw = EVBUFFER_LENGTH((*tty).out);
         log_debug!("{}: redraw added {} bytes", _s((*c).name), (*c).redraw);
     }
