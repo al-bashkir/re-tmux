@@ -270,7 +270,7 @@ unsafe fn screen_write_visible_ranges(
             return Vec::new();
         };
 
-        screen_redraw_get_visible_ranges(wp, px, py, width, None)
+        window_visible_ranges(wp, px, py, width, None)
             .ranges
             .iter()
             .filter(|ri| ri.nx != 0)

@@ -120,6 +120,7 @@ cfg_pub_mods! {
     mod window_copy;
     mod window_customize;
     mod window_tree;
+    mod window_visible;
     mod xmalloc;
 }
 
@@ -218,6 +219,7 @@ use crate::{
     window_copy::{window_copy_add, *},
     window_customize::WINDOW_CUSTOMIZE_MODE,
     window_tree::WINDOW_TREE_MODE,
+    window_visible::*,
     xmalloc::*,
 };
 

@@ -2042,8 +2042,8 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
 
                 // The cursor must not be under a floating pane. The ranges are in window
                 // positions (differences.md).
-                let r = screen_redraw_get_visible_ranges(wp, wcx as u32, wcy as u32, 1, None);
-                if !screen_redraw_is_visible(Some(&r), wcx as u32) {
+                let r = window_visible_ranges(wp, wcx as u32, wcy as u32, 1, None);
+                if !window_position_is_visible(Some(&r), wcx as u32) {
                     cursor = 0;
                 }
             }

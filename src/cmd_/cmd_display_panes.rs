@@ -71,7 +71,7 @@ unsafe fn cmd_display_panes_put(
             return;
         };
 
-        let r = screen_redraw_get_visible_ranges(wp, wx, wy, len, None);
+        let r = window_visible_ranges(wp, wx, wy, len, None);
         for ri in r.ranges.iter().filter(|ri| ri.nx != 0) {
             for j in ri.px..ri.px + ri.nx {
                 let Some(ch) = buf.get(j.wrapping_sub(wx) as usize) else {
@@ -133,7 +133,7 @@ unsafe fn cmd_display_panes_draw_format(
         screen_write_stop(sctx.as_mut_ptr());
         free_(expanded);
 
-        let r = screen_redraw_get_visible_ranges(wp, px, py, sx, None);
+        let r = window_visible_ranges(wp, px, py, sx, None);
         for ri in r.ranges.iter().filter(|ri| ri.nx != 0 && ri.px >= px) {
             tty_draw_line(
                 tty,
