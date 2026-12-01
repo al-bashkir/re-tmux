@@ -6925,6 +6925,15 @@ pub unsafe fn window_copy_cursor_up(wme: *mut window_mode_entry, scroll_only: i3
             window_copy_other_end(wme);
         }
 
+        // With vi keys the cursor stays on the same text when the view scrolls.
+        if scroll_only != 0
+            && options_get_number_((*(*(*wme).wp).window).options, "mode-keys")
+                == modekey::MODEKEY_VI as i64
+            && (*data).cy < screen_size_y(s) - 1
+        {
+            window_copy_update_cursor(wme, (*data).cx, (*data).cy + 1);
+        }
+
         if scroll_only != 0 || (*data).cy == 0 {
             if norectsel {
                 (*data).cx = (*data).lastcx;
@@ -7000,6 +7009,15 @@ pub unsafe fn window_copy_cursor_down(wme: *mut window_mode_entry, scroll_only: 
 
         if (*data).lineflag == line_sel::LINE_SEL_RIGHT_LEFT && oy == (*data).endsely {
             window_copy_other_end(wme);
+        }
+
+        // With vi keys the cursor stays on the same text when the view scrolls.
+        if scroll_only != 0
+            && options_get_number_((*(*(*wme).wp).window).options, "mode-keys")
+                == modekey::MODEKEY_VI as i64
+            && (*data).cy > 0
+        {
+            window_copy_update_cursor(wme, (*data).cx, (*data).cy - 1);
         }
 
         if scroll_only != 0 || (*data).cy == screen_size_y(s) - 1 {
