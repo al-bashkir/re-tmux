@@ -932,7 +932,7 @@ pub unsafe fn screen_redraw_screen(c: *mut client) {
             && flags.intersects(client_flag::REDRAWOVERLAY)
         {
             log_debug!("{}: redrawing overlay", _s((*c).name));
-            overlay_draw(c, (*c).overlay_data, ctx);
+            overlay_draw(c, (*c).overlay_data);
         }
 
         tty_reset(&raw mut (*c).tty);

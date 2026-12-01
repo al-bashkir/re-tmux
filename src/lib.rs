@@ -2406,7 +2406,7 @@ type overlay_check_cb =
     Option<unsafe fn(*mut client, *mut c_void, u32, u32, u32) -> *mut visible_ranges>;
 type overlay_mode_cb =
     Option<unsafe fn(*mut client, *mut c_void, *mut u32, *mut u32) -> *mut screen>;
-type overlay_draw_cb = Option<unsafe fn(*mut client, *mut c_void, *mut screen_redraw_ctx)>;
+type overlay_draw_cb = Option<unsafe fn(*mut client, *mut c_void)>;
 type overlay_key_cb = Option<unsafe fn(*mut client, *mut c_void, *mut key_event) -> i32>;
 type overlay_free_cb = Option<unsafe fn(*mut client, *mut c_void)>;
 type overlay_resize_cb = Option<unsafe fn(*mut client, *mut c_void)>;

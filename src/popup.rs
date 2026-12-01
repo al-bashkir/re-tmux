@@ -257,7 +257,7 @@ unsafe fn popup_reapply_styles(pd: *mut popup_data) {
     }
 }
 
-pub unsafe fn popup_draw_cb(c: *mut client, data: *mut c_void, rctx: *mut screen_redraw_ctx) {
+pub unsafe fn popup_draw_cb(c: *mut client, data: *mut c_void) {
     unsafe {
         let pd = data.cast::<popup_data>();
         let tty = &mut (*c).tty;
@@ -341,7 +341,7 @@ pub unsafe fn popup_draw_cb(c: *mut client, data: *mut c_void, rctx: *mut screen
         if !(*pd).md.is_null() {
             (*c).overlay_check = None;
             (*c).overlay_data = null_mut();
-            menu_draw_cb(c, (*pd).md.cast(), rctx);
+            menu_draw_cb(c, (*pd).md.cast());
         }
 
         (*c).overlay_check = Some(popup_check_cb);

@@ -263,7 +263,7 @@ unsafe fn menu_reapply_styles(md: *mut menu_data, c: *mut client) {
     }
 }
 
-pub unsafe fn menu_draw_cb(c: *mut client, data: *mut c_void, _rctx: *mut screen_redraw_ctx) {
+pub unsafe fn menu_draw_cb(c: *mut client, data: *mut c_void) {
     unsafe {
         let md = data as *mut menu_data;
         let tty = &raw mut (*c).tty;

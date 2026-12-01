@@ -13,7 +13,7 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use crate::compat::queue::tailq_foreach;
 use crate::*;
-use crate::options_::{options_get_number___, options_get_string_};
+use crate::options_::{options_get_number_, options_get_number___, options_get_string_};
 
 pub static CMD_DISPLAY_PANES_ENTRY: cmd_entry = cmd_entry {
     name: "display-panes",
@@ -34,6 +34,17 @@ pub struct cmd_display_panes_data<'a> {
     pub state: *mut args_command_state<'a>,
 }
 
+/// The part of the window on the client and the status lines above it.
+struct cmd_display_panes_ctx {
+    c: *mut client,
+    ox: i32,
+    oy: i32,
+    sx: u32,
+    sy: u32,
+    statuslines: u32,
+    statustop: i32,
+}
+
 fn cmd_display_panes_args_parse(_: *mut args, _: u32, _: *mut *mut u8) -> args_parse_type {
     args_parse_type::ARGS_PARSE_COMMANDS_OR_STRING
 }
@@ -47,7 +58,7 @@ fn buf_bytes(buf: &[i8; 16], len: usize) -> Vec<u8> {
 /// `wp` covers. C indexes `buf` with the window position of the start of the range, so the cells
 /// after a covered part show the first characters again; here each cell shows its own character.
 unsafe fn cmd_display_panes_put(
-    ctx: *mut screen_redraw_ctx,
+    ctx: *mut cmd_display_panes_ctx,
     wp: *mut window_pane,
     cx: u32,
     cy: u32,
@@ -87,7 +98,7 @@ unsafe fn cmd_display_panes_put(
 /// Draw the text of display-panes-format on the first line of the pane (`xoff`, `yoff` and `sx`
 /// are the visible part of the pane in tty cells), except where a floating pane covers it.
 unsafe fn cmd_display_panes_draw_format(
-    ctx: *mut screen_redraw_ctx,
+    ctx: *mut cmd_display_panes_ctx,
     wp: *mut window_pane,
     xoff: u32,
     yoff: u32,
@@ -150,7 +161,7 @@ unsafe fn cmd_display_panes_draw_format(
     }
 }
 
-unsafe fn cmd_display_panes_draw_pane(ctx: *mut screen_redraw_ctx, wp: *mut window_pane) {
+unsafe fn cmd_display_panes_draw_pane(ctx: *mut cmd_display_panes_ctx, wp: *mut window_pane) {
     unsafe {
         let c = (*ctx).c;
         let tty = &raw mut (*c).tty;
@@ -311,9 +322,10 @@ unsafe fn cmd_display_panes_draw_pane(ctx: *mut screen_redraw_ctx, wp: *mut wind
     }
 }
 
-unsafe fn cmd_display_panes_draw(c: *mut client, _data: *mut c_void, ctx: *mut screen_redraw_ctx) {
+unsafe fn cmd_display_panes_draw(c: *mut client, _data: *mut c_void) {
     unsafe {
-        let w: *mut window = (*(*(*c).session).curw).window;
+        let s = (*c).session;
+        let w: *mut window = (*(*s).curw).window;
 
         log_debug!(
             "{}: {} @{}",
@@ -322,9 +334,31 @@ unsafe fn cmd_display_panes_draw(c: *mut client, _data: *mut c_void, ctx: *mut s
             (*w).id
         );
 
+        let (mut ox, mut oy) = (0u32, 0u32);
+        let mut ctx = cmd_display_panes_ctx {
+            c,
+            ox: 0,
+            oy: 0,
+            sx: 0,
+            sy: 0,
+            statuslines: 0,
+            statustop: 0,
+        };
+        tty_window_offset(&raw mut (*c).tty, &raw mut ox, &raw mut oy, &raw mut ctx.sx, &raw mut ctx.sy);
+        ctx.ox = ox as i32;
+        ctx.oy = oy as i32;
+        if options_get_number_((*s).options, "status-position") == 0 {
+            let mut lines = status_line_size(c);
+            if !(*c).message_string.is_null() || !(*c).prompt_string.is_null() {
+                lines = if lines == 0 { 1 } else { lines };
+            }
+            ctx.statuslines = lines;
+            ctx.statustop = 1;
+        }
+
         for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
             if window_pane_is_visible(wp) {
-                cmd_display_panes_draw_pane(ctx, wp);
+                cmd_display_panes_draw_pane(&raw mut ctx, wp);
             }
         }
     }
