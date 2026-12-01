@@ -1151,7 +1151,12 @@ pub unsafe fn screen_redraw_draw_borders_cell(ctx: *mut screen_redraw_ctx, i: u3
                 gc.attr ^= grid_attr::GRID_ATTR_REVERSE;
             }
         }
-        screen_redraw_border_set(w, wp, (*ctx).pane_lines, cell_type, &raw mut gc);
+        let pane_lines = if wp.is_null() {
+            (*ctx).pane_lines
+        } else {
+            window_pane_get_pane_lines(wp)
+        };
+        screen_redraw_border_set(w, wp, pane_lines, cell_type, &raw mut gc);
 
         let isolates = cell_type == cell_type::CELL_TOPBOTTOM
             && (*c).flags.intersects(client_flag::UTF8)

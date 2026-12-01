@@ -1459,7 +1459,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 222] = [
     options_table_entry {
         name: "pane-border-lines",
         type_: options_table_type::OPTIONS_TABLE_CHOICE,
-        scope: OPTIONS_TABLE_WINDOW,
+        scope: OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE,
         choices: &OPTIONS_TABLE_PANE_BORDER_LINES_LIST,
         default_num: pane_lines::PANE_LINES_SINGLE as i64,
         text: c!(

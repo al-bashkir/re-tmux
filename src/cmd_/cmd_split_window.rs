@@ -11,7 +11,9 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::options_::{options_set_number, options_set_string};
+use crate::options_::{
+    options_find_choice, options_get, options_set_number, options_set_string, options_table_entry,
+};
 use crate::*;
 
 const SPLIT_WINDOW_TEMPLATE: *const u8 = c!("#{session_name}:#{window_index}.#{pane_index}");
@@ -20,8 +22,8 @@ pub static CMD_NEW_PANE_ENTRY: cmd_entry = cmd_entry {
     name: "new-pane",
     alias: Some("newp"),
 
-    args: args_parse::new("bc:de:EfF:hIkl:Lm:p:PR:s:S:t:T:vWx:X:y:Y:Z", 0, -1, None),
-    usage: "[-bdefhIklPvWZ] [-c start-directory] [-e environment] [-F format] [-l size] [-m message] [-p percentage] [-s style] [-S active-border-style] [-R inactive-border-style] [-T title] [-x width] [-y height] [-X x-position] [-Y y-position] [-t target-pane] [shell-command [argument ...]]",
+    args: args_parse::new("bB:c:de:EfF:hIkl:Lm:p:PR:s:S:t:T:vWx:X:y:Y:Z", 0, -1, None),
+    usage: "[-bdefhIklPvWZ] [-B border-lines] [-c start-directory] [-e environment] [-F format] [-l size] [-m message] [-p percentage] [-s style] [-S active-border-style] [-R inactive-border-style] [-T title] [-x width] [-y height] [-X x-position] [-Y y-position] [-t target-pane] [shell-command [argument ...]]",
 
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
 
@@ -92,6 +94,19 @@ unsafe fn cmd_split_window_set_options(
         {
             cmdq_error!(item, "bad inactive border style: {}", _s(style));
             return false;
+        }
+        let value = args_get_(args, 'B');
+        if !value.is_null() {
+            let oe = options_get(&mut *(*new_wp).options, "pane-border-lines");
+            match options_find_choice(options_table_entry(oe), value) {
+                Ok(lines) => {
+                    options_set_number((*new_wp).options, "pane-border-lines", lines as i64);
+                }
+                Err(cause) => {
+                    cmdq_error!(item, "pane-border-lines {}", cause.to_str().unwrap());
+                    return false;
+                }
+            }
         }
         if args_has(args, 'k') || args_has(args, 'm') {
             options_set_number((*new_wp).options, "remain-on-exit", 3);

@@ -2355,6 +2355,20 @@ pub unsafe fn window_pane_status_get_range(wp: *mut window_pane, x: u32, y: u32)
     }
 }
 
+/// Get the pane-border-lines setting of a pane: a floating pane has its own.
+pub unsafe fn window_pane_get_pane_lines(wp: *mut window_pane) -> pane_lines {
+    unsafe {
+        let oo = if window_pane_is_floating(wp) {
+            (*wp).options
+        } else {
+            (*(*wp).window).options
+        };
+        // The option is a choice, so the value is in range.
+        pane_lines::try_from(options_get_number___::<i32>(&*oo, "pane-border-lines"))
+            .unwrap_or_default()
+    }
+}
+
 /// Get the pane-border-status setting of a window, for its tiled panes.
 pub unsafe fn window_get_pane_status(w: *mut window) -> i32 {
     unsafe {
