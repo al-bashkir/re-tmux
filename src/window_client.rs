@@ -36,7 +36,7 @@ static WINDOW_CLIENT_INFO_LINES: &[&str] = &[
     "Client Name   #[acs]x#[default] #{client_name} #[dim](PID #{client_pid})#[default]",
     "Session       #[acs]x#[default] #{session_name}",
     "Attach Time   #[acs]x#[default] #{t:client_created} #[dim](#{t/r:client_created})#[default]",
-    "Activity Time #[acs]x#[default] #{t:client_created} #[dim](#{t/r:client_created})#[default]",
+    "Activity Time #[acs]x#[default] #{t:client_activity} #[dim](#{t/r:client_activity})#[default]",
     "Terminal Type #[acs]x#[default] #{?client_termtype,#{client_termtype},Unknown}",
     "TERM          #[acs]x#[default] #{client_termname}",
     "Size          #[acs]x#[default] #{client_width}x#{client_height} #[dim](cell #{client_cell_width}x#{client_cell_height})#[default]",
