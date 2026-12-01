@@ -1,7 +1,7 @@
 #!/bin/sh
 
 # The prompt of command-prompt is expanded when it is drawn, so it can use the
-# input that is typed so far (the format prompt-input). The initial input is
+# input that is typed so far (the format prompt_input). The initial input is
 # expanded when the prompt starts.
 
 PATH=/bin:/usr/bin
@@ -13,9 +13,9 @@ TMUX2="${OUTER_TMUX:-$TEST_TMUX} -f/dev/null -Ltest2"
 $TMUX kill-server 2>/dev/null
 $TMUX2 kill-server 2>/dev/null
 
-# The name of the format of the input. tmux 3.6 has prompt-input; tmux 3.8
-# renames it to prompt_input (PROMPT_INPUT=prompt_input to test /usr/bin/tmux).
-PI="${PROMPT_INPUT:-prompt-input}"
+# The name of the format of the input (prompt-input in tmux 3.6, prompt_input
+# since 3.8).
+PI="${PROMPT_INPUT:-prompt_input}"
 
 fail() { echo "$1"; $TMUX kill-server 2>/dev/null; $TMUX2 kill-server 2>/dev/null; exit 1; }
 # The prompt line is the last line of the outer screen.

@@ -980,7 +980,7 @@ pub unsafe fn status_prompt_redraw(c: *mut client) -> i32 {
             let (ax, aw) = status_prompt_area(c);
 
             let tmp = utf8_tocstr((*c).prompt_buffer);
-            format_add!(ft, "prompt-input", "{}", _s(tmp));
+            format_add!(ft, "prompt_input", "{}", _s(tmp));
             let prompt = format_expand_time(ft, (*c).prompt_string);
             free_(tmp);
 
