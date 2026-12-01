@@ -1285,8 +1285,8 @@ pub unsafe fn window_customize_set_option_callback(
     c: *mut client,
     item: NonNull<window_customize_itemdata>,
     s: *const u8,
-    _done: i32,
-) -> i32 {
+    _key: prompt_key_result,
+) -> prompt_result {
     unsafe {
         let item = item.as_ptr();
         let data: *mut window_customize_modedata = (*item).data.cast();
@@ -1297,14 +1297,14 @@ pub unsafe fn window_customize_set_option_callback(
         let mut idx: i32 = (*item).idx;
 
         if s.is_null() || *s == b'\0' || (*data).dead != 0 {
-            return 0;
+            return prompt_result::PROMPT_CLOSE;
         }
         if item.is_null() || !window_customize_check_item(data, item, null_mut()) {
-            return 0;
+            return prompt_result::PROMPT_CLOSE;
         }
         let o = options_get(&mut *oo, &name);
         if o.is_null() {
-            return 0;
+            return prompt_result::PROMPT_CLOSE;
         }
         let oe = options_table_entry(o);
 
@@ -1333,7 +1333,7 @@ pub unsafe fn window_customize_set_option_callback(
         mode_tree_draw(&mut *(*data).data);
         (*(*data).wp).flags |= window_pane_flags::PANE_REDRAW;
 
-        0
+        prompt_result::PROMPT_CLOSE
     }
 }
 
@@ -1529,8 +1529,8 @@ pub unsafe fn window_customize_set_command_callback(
     c: *mut client,
     item: NonNull<window_customize_itemdata>,
     s: *const u8,
-    _done: i32,
-) -> i32 {
+    _key: prompt_key_result,
+) -> prompt_result {
     unsafe {
         let item = item.as_ptr();
         let data: *mut window_customize_modedata = (*item).data;
@@ -1539,10 +1539,10 @@ pub unsafe fn window_customize_set_command_callback(
 
         'fail: {
             if s.is_null() || *s == b'\0' || (*data).dead != 0 {
-                return 0;
+                return prompt_result::PROMPT_CLOSE;
             }
             if item.is_null() || window_customize_get_key(item, null_mut(), &raw mut bd) == 0 {
-                return 0;
+                return prompt_result::PROMPT_CLOSE;
             }
 
             let cmdlist = match cmd_parse_from_string(&cstr_to_str(s), None) {
@@ -1559,13 +1559,13 @@ pub unsafe fn window_customize_set_command_callback(
             mode_tree_draw(&mut *(*data).data);
             (*(*data).wp).flags |= window_pane_flags::PANE_REDRAW;
 
-            return 0;
+            return prompt_result::PROMPT_CLOSE;
         }
         // 'fail:
         *error = (*error).to_ascii_uppercase();
         status_message_set!(c, -1, 1, false, false, "{}", _s(error));
         free_(error);
-        0
+        prompt_result::PROMPT_CLOSE
     }
 }
 
@@ -1573,18 +1573,18 @@ pub unsafe fn window_customize_set_note_callback(
     _c: *mut client,
     item: NonNull<window_customize_itemdata>,
     s: *const u8,
-    _done: i32,
-) -> i32 {
+    _key: prompt_key_result,
+) -> prompt_result {
     unsafe {
         let item = item.as_ptr();
         let data: *mut window_customize_modedata = (*item).data;
         let mut bd = null_mut();
 
         if s.is_null() || *s == b'\0' || (*data).dead != 0 {
-            return 0;
+            return prompt_result::PROMPT_CLOSE;
         }
         if item.is_null() || window_customize_get_key(item, null_mut(), &raw mut bd) == 0 {
-            return 0;
+            return prompt_result::PROMPT_CLOSE;
         }
 
         free_((*bd).note);
@@ -1594,7 +1594,7 @@ pub unsafe fn window_customize_set_note_callback(
         mode_tree_draw(&mut *(*data).data);
         (*(*data).wp).flags |= window_pane_flags::PANE_REDRAW;
 
-        0
+        prompt_result::PROMPT_CLOSE
     }
 }
 
@@ -1761,16 +1761,16 @@ pub unsafe fn window_customize_change_current_callback(
     _c: *mut client,
     modedata: NonNull<window_customize_modedata>,
     s: *const u8,
-    _done: i32,
-) -> i32 {
+    _key: prompt_key_result,
+) -> prompt_result {
     unsafe {
         let data: *mut window_customize_modedata = modedata.as_ptr();
 
         if s.is_null() || *s == b'\0' || (*data).dead != 0 {
-            return 0;
+            return prompt_result::PROMPT_CLOSE;
         }
         if !(*s).eq_ignore_ascii_case(&b'y') || *s.add(1) != b'\0' {
-            return 0;
+            return prompt_result::PROMPT_CLOSE;
         }
 
         let item: *mut window_customize_itemdata =
@@ -1798,7 +1798,7 @@ pub unsafe fn window_customize_change_current_callback(
         mode_tree_draw(&mut *(*data).data);
         (*(*data).wp).flags |= window_pane_flags::PANE_REDRAW;
 
-        0
+        prompt_result::PROMPT_CLOSE
     }
 }
 
@@ -1806,16 +1806,16 @@ pub unsafe fn window_customize_change_tagged_callback(
     c: *mut client,
     modedata: NonNull<window_customize_modedata>,
     s: *const u8,
-    _done: i32,
-) -> i32 {
+    _key: prompt_key_result,
+) -> prompt_result {
     unsafe {
         let data: *mut window_customize_modedata = modedata.as_ptr();
 
         if s.is_null() || *s == b'\0' || (*data).dead != 0 {
-            return 0;
+            return prompt_result::PROMPT_CLOSE;
         }
         if !(*s).eq_ignore_ascii_case(&b'y') || *s.add(1) != b'\0' {
-            return 0;
+            return prompt_result::PROMPT_CLOSE;
         }
 
         mode_tree_each_tagged(
@@ -1829,7 +1829,7 @@ pub unsafe fn window_customize_change_tagged_callback(
         mode_tree_draw(&mut *(*data).data);
         (*(*data).wp).flags |= window_pane_flags::PANE_REDRAW;
 
-        0
+        prompt_result::PROMPT_CLOSE
     }
 }
 

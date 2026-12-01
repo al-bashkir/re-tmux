@@ -1223,25 +1223,28 @@ pub unsafe fn mode_tree_search_callback(
     _c: *mut client,
     mtd: NonNull<mode_tree_data>,
     s: *const u8,
-    _done: i32,
-) -> i32 {
+    key: prompt_key_result,
+) -> prompt_result {
     unsafe {
         let mtd: *mut mode_tree_data = mtd.as_ptr();
 
         if (*mtd).dead != 0 {
-            return 0;
+            return prompt_result::PROMPT_CLOSE;
         }
 
         free_((*mtd).search);
         if s.is_null() || *s == b'\0' {
             (*mtd).search = null_mut();
-            return 0;
+        } else {
+            (*mtd).search = xstrdup(s).as_ptr();
+            (*mtd).search_icase = mode_tree_is_lowercase(CStr::from_ptr(s.cast()).to_bytes());
+            mode_tree_search_set(mtd);
         }
-        (*mtd).search = xstrdup(s).as_ptr();
-        (*mtd).search_icase = mode_tree_is_lowercase(CStr::from_ptr(s.cast()).to_bytes());
-        mode_tree_search_set(mtd);
 
-        0
+        if key == prompt_key_result::PROMPT_KEY_HANDLED {
+            return prompt_result::PROMPT_CONTINUE;
+        }
+        prompt_result::PROMPT_CLOSE
     }
 }
 
@@ -1255,13 +1258,13 @@ pub unsafe fn mode_tree_filter_callback(
     _c: *mut client,
     data: NonNull<mode_tree_data>,
     s: *const u8,
-    _done: i32,
-) -> i32 {
+    key: prompt_key_result,
+) -> prompt_result {
     unsafe {
         let mtd: *mut mode_tree_data = data.as_ptr();
 
         if (*mtd).dead != 0 {
-            return 0;
+            return prompt_result::PROMPT_CLOSE;
         }
 
         if !(*mtd).filter.is_null() {
@@ -1277,7 +1280,10 @@ pub unsafe fn mode_tree_filter_callback(
         mode_tree_draw(&mut *mtd);
         (*(*mtd).wp).flags |= window_pane_flags::PANE_REDRAW;
 
-        0
+        if key == prompt_key_result::PROMPT_KEY_HANDLED {
+            return prompt_result::PROMPT_CONTINUE;
+        }
+        prompt_result::PROMPT_CLOSE
     }
 }
 

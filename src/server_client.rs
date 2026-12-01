@@ -1639,8 +1639,13 @@ unsafe fn server_client_handle_key0(
                 }
             }
             server_client_clear_overlay(c);
-            if !(*c).prompt_string.is_null() && status_prompt_key(c, (*event).key) == 0 {
-                return 0;
+            if !(*c).prompt_string.is_null() {
+                match status_prompt_key(c, (*event).key) {
+                    prompt_key_result::PROMPT_KEY_HANDLED | prompt_key_result::PROMPT_KEY_CLOSE => {
+                        return 0;
+                    }
+                    prompt_key_result::PROMPT_KEY_NOT_HANDLED | prompt_key_result::PROMPT_KEY_MOVE => (),
+                }
             }
         }
 

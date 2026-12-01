@@ -198,19 +198,19 @@ unsafe fn cmd_command_prompt_callback(
     c: *mut client,
     cdata: NonNull<cmd_command_prompt_cdata>,
     s: *const u8,
-    done: i32,
-) -> i32 {
+    key: prompt_key_result,
+) -> prompt_result {
     unsafe {
         let cdata = cdata.as_ptr();
         let mut error: *mut u8 = null_mut();
         let item: *mut cmdq_item = (*cdata).item;
 
         'out: {
-            if s.is_null() {
+            if s.is_null() || key == prompt_key_result::PROMPT_KEY_MOVE {
                 break 'out;
             }
 
-            if done != 0 {
+            if key == prompt_key_result::PROMPT_KEY_CLOSE {
                 if (*cdata).flags.intersects(prompt_flags::PROMPT_INCREMENTAL) {
                     break 'out;
                 }
@@ -219,17 +219,15 @@ unsafe fn cmd_command_prompt_callback(
                 if (*cdata).current != (*cdata).count {
                     let prompt = (*cdata).prompts.add((*cdata).current as usize);
                     status_prompt_update(c, (*prompt).prompt, (*prompt).input);
-                    return 1;
+                    return prompt_result::PROMPT_CONTINUE;
                 }
             }
 
             let mut argc = (*cdata).argc;
             let mut argv = cmd_copy_argv((*cdata).argc, (*cdata).argv);
-            if done == 0 {
+            if key != prompt_key_result::PROMPT_KEY_CLOSE {
                 cmd_append_argv(&raw mut argc, &raw mut argv, s);
-            }
-
-            if done != 0 {
+            } else {
                 cmd_free_argv((*cdata).argc, (*cdata).argv);
                 (*cdata).argc = argc;
                 (*cdata).argv = cmd_copy_argv(argc, argv);
@@ -250,7 +248,7 @@ unsafe fn cmd_command_prompt_callback(
 
             // Check for intervening call to status_prompt_set()
             if (*c).prompt_data != cdata.cast() {
-                return 1;
+                return prompt_result::PROMPT_CONTINUE;
             }
 
             break 'out;
@@ -259,7 +257,7 @@ unsafe fn cmd_command_prompt_callback(
         if !item.is_null() {
             cmdq_continue(item);
         }
-        0
+        prompt_result::PROMPT_CLOSE
     }
 }
 

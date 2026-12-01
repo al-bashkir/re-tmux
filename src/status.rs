@@ -687,7 +687,12 @@ unsafe fn status_prompt_accept(_item: *mut cmdq_item, data: *mut c_void) -> cmd_
         let c: *mut client = data.cast();
 
         if !(*c).prompt_string.is_null() {
-            (*c).prompt_inputcb.unwrap()(c, NonNull::new((*c).prompt_data).unwrap(), c!("y"), 1);
+            (*c).prompt_inputcb.unwrap()(
+                c,
+                NonNull::new((*c).prompt_data).unwrap(),
+                c!("y"),
+                prompt_key_result::PROMPT_KEY_CLOSE,
+            );
             status_prompt_clear(c);
         }
         cmd_retval::CMD_RETURN_NORMAL
@@ -700,7 +705,7 @@ pub unsafe fn status_prompt_set<T>(
     fs: *mut cmd_find_state,
     msg: *const u8,
     mut input: *const u8,
-    inputcb: unsafe fn(*mut client, NonNull<T>, *const u8, i32) -> i32,
+    inputcb: unsafe fn(*mut client, NonNull<T>, *const u8, prompt_key_result) -> prompt_result,
     freecb: unsafe fn(NonNull<T>),
     data: *mut T,
     flags: prompt_flags,
@@ -744,8 +749,8 @@ pub unsafe fn status_prompt_set<T>(
         free_(tmp);
 
         (*c).prompt_inputcb = Some(std::mem::transmute::<
-            unsafe fn(*mut client, NonNull<T>, *const u8, i32) -> i32,
-            unsafe fn(*mut client, NonNull<c_void>, *const u8, i32) -> i32,
+            unsafe fn(*mut client, NonNull<T>, *const u8, prompt_key_result) -> prompt_result,
+            unsafe fn(*mut client, NonNull<c_void>, *const u8, prompt_key_result) -> prompt_result,
         >(inputcb));
         (*c).prompt_freecb = Some(std::mem::transmute::<
             unsafe fn(NonNull<T>),
@@ -771,7 +776,16 @@ pub unsafe fn status_prompt_set<T>(
         (*c).flags |= client_flag::REDRAWSTATUS;
 
         if flags.intersects(prompt_flags::PROMPT_INCREMENTAL) {
-            (*c).prompt_inputcb.unwrap()(c, NonNull::new((*c).prompt_data).unwrap(), c!("="), 0);
+            let tmp = utf8_tocstr((*c).prompt_buffer);
+            let cp = format_nul!("={}", _s(tmp));
+            (*c).prompt_inputcb.unwrap()(
+                c,
+                NonNull::new((*c).prompt_data).unwrap(),
+                cp,
+                prompt_key_result::PROMPT_KEY_HANDLED,
+            );
+            free_(cp);
+            free_(tmp);
         }
 
         if flags.intersects(prompt_flags::PROMPT_SINGLE)
@@ -1590,8 +1604,57 @@ unsafe fn status_prompt_backward_word(c: *mut client, separators: *const u8) {
     }
 }
 
+/// Fire the input callback when done: close the prompt if the callback says so.
+unsafe fn status_prompt_done(c: *mut client, s: *const u8) -> prompt_key_result {
+    unsafe {
+        let pd = NonNull::new((*c).prompt_data).unwrap();
+
+        if (*c).prompt_inputcb.unwrap()(c, pd, s, prompt_key_result::PROMPT_KEY_CLOSE)
+            == prompt_result::PROMPT_CLOSE
+        {
+            status_prompt_clear(c);
+            return prompt_key_result::PROMPT_KEY_CLOSE;
+        }
+        (*c).flags |= client_flag::REDRAWSTATUS;
+        prompt_key_result::PROMPT_KEY_HANDLED
+    }
+}
+
+/// Check for a movement key in an incremental prompt: the callback is told, and closes the prompt
+/// (it is more like emacs, where the cursor leaves the incremental search).
+unsafe fn status_prompt_check_move(c: *mut client, key: key_code) -> prompt_key_result {
+    unsafe {
+        let pd = NonNull::new((*c).prompt_data).unwrap();
+
+        if !(*c)
+            .prompt_flags
+            .intersects(prompt_flags::PROMPT_INCREMENTAL)
+        {
+            return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
+        }
+        match key {
+            code::KEYC_UP
+            | code::KEYC_DOWN
+            | code::KEYC_LEFT
+            | code::KEYC_RIGHT
+            | code::KEYC_PPAGE
+            | code::KEYC_NPAGE => (),
+            _ => return prompt_key_result::PROMPT_KEY_NOT_HANDLED,
+        }
+        let s = utf8_tocstr((*c).prompt_buffer);
+        let close = (*c).prompt_inputcb.unwrap()(c, pd, s, prompt_key_result::PROMPT_KEY_MOVE)
+            == prompt_result::PROMPT_CLOSE;
+        free_(s);
+        if close {
+            status_prompt_clear(c);
+            return prompt_key_result::PROMPT_KEY_CLOSE;
+        }
+        prompt_key_result::PROMPT_KEY_MOVE
+    }
+}
+
 /// Handle keys in prompt.
-pub unsafe fn status_prompt_key(c: *mut client, mut key: key_code) -> i32 {
+pub unsafe fn status_prompt_key(c: *mut client, mut key: key_code) -> prompt_key_result {
     unsafe {
         let oo = (*(*c).session).options;
         let mut s;
@@ -1607,12 +1670,18 @@ pub unsafe fn status_prompt_key(c: *mut client, mut key: key_code) -> i32 {
         let mut tmp: utf8_data = zeroed();
 
         let word_is_separators: i32;
+        let mut result = prompt_key_result::PROMPT_KEY_HANDLED;
 
         if (*c).prompt_flags.intersects(prompt_flags::PROMPT_KEY) {
             keystring = key_string_lookup_key(key, 0);
-            (*c).prompt_inputcb.unwrap()(c, NonNull::new((*c).prompt_data).unwrap(), keystring, 1);
+            (*c).prompt_inputcb.unwrap()(
+                c,
+                NonNull::new((*c).prompt_data).unwrap(),
+                keystring,
+                prompt_key_result::PROMPT_KEY_CLOSE,
+            );
             status_prompt_clear(c);
-            return 0;
+            return prompt_key_result::PROMPT_KEY_CLOSE;
         }
 
         let size: usize = utf8_strlen((*c).prompt_buffer);
@@ -1632,11 +1701,11 @@ pub unsafe fn status_prompt_key(c: *mut client, mut key: key_code) -> i32 {
                             c,
                             NonNull::new((*c).prompt_data).unwrap(),
                             s,
-                            1,
+                            prompt_key_result::PROMPT_KEY_CLOSE,
                         );
                         status_prompt_clear(c);
                         free_(s);
-                        return 1;
+                        return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
                     }
 
                     if (*c)
@@ -1647,7 +1716,7 @@ pub unsafe fn status_prompt_key(c: *mut client, mut key: key_code) -> i32 {
                             key = 0x7f;
                         } else if key & KEYC_MASK_KEY > 0x7f {
                             if !KEYC_IS_UNICODE(key) {
-                                return 0;
+                                return prompt_key_result::PROMPT_KEY_HANDLED;
                             }
                             key &= KEYC_MASK_KEY;
                         } else {
@@ -1669,11 +1738,18 @@ pub unsafe fn status_prompt_key(c: *mut client, mut key: key_code) -> i32 {
                         match status_prompt_translate_key(c, key, &raw mut key) {
                             1 => break 'process_key,
                             2 => break 'append_key,
-                            _ => return 0,
+                            _ => return prompt_key_result::PROMPT_KEY_HANDLED,
                         }
                     }
                 } // process_key:
 
+                result = status_prompt_check_move(c, key);
+                if result != prompt_key_result::PROMPT_KEY_NOT_HANDLED {
+                    return result;
+                }
+                // C 37633ff957 keeps NOT_HANDLED here, so a typed key also went to the pane; the
+                // later rework (51d037e8) sets it back to handled as here.
+                result = prompt_key_result::PROMPT_KEY_HANDLED;
                 match key {
                     code::KEYC_LEFT | code::B_CTRL => {
                         if (*c).prompt_index > 0 {
@@ -1706,15 +1782,7 @@ pub unsafe fn status_prompt_key(c: *mut client, mut key: key_code) -> i32 {
                             .intersects(prompt_flags::PROMPT_BSPACE_EXIT)
                             && size == 0
                         {
-                            if (*c).prompt_inputcb.unwrap()(
-                                c,
-                                NonNull::new((*c).prompt_data).unwrap(),
-                                null_mut(),
-                                1,
-                            ) == 0
-                            {
-                                status_prompt_clear(c);
-                            }
+                            return status_prompt_done(c, null_mut());
                         } else if (*c).prompt_index != 0 {
                             if (*c).prompt_index == size {
                                 (*c).prompt_index -= 1;
@@ -1889,27 +1957,12 @@ pub unsafe fn status_prompt_key(c: *mut client, mut key: key_code) -> i32 {
                         if *s != b'\0' {
                             status_prompt_add_history(s, (*c).prompt_type as u32);
                         }
-                        if (*c).prompt_inputcb.unwrap()(
-                            c,
-                            NonNull::new((*c).prompt_data).unwrap(),
-                            s,
-                            1,
-                        ) == 0
-                        {
-                            status_prompt_clear(c);
-                        }
+                        result = status_prompt_done(c, s);
                         free_(s);
+                        return result;
                     }
                     code::ESC | code::BRACKET_CTRL | code::C_CTRL | code::G_CTRL => {
-                        if (*c).prompt_inputcb.unwrap()(
-                            c,
-                            NonNull::new((*c).prompt_data).unwrap(),
-                            null_mut(),
-                            1,
-                        ) == 0
-                        {
-                            status_prompt_clear(c);
-                        }
+                        return status_prompt_done(c, null_mut());
                     }
                     code::R_CTRL => {
                         if (*c)
@@ -1948,7 +2001,7 @@ pub unsafe fn status_prompt_key(c: *mut client, mut key: key_code) -> i32 {
                 }
 
                 (*c).flags |= client_flag::REDRAWSTATUS;
-                return 0;
+                return prompt_key_result::PROMPT_KEY_HANDLED;
             } // append_key:
             if key <= 0x7f {
                 utf8_set(&raw mut tmp, key as u8);
@@ -1958,7 +2011,7 @@ pub unsafe fn status_prompt_key(c: *mut client, mut key: key_code) -> i32 {
             } else if KEYC_IS_UNICODE(key) {
                 tmp = utf8_to_data(key as u32);
             } else {
-                return 0;
+                return prompt_key_result::PROMPT_KEY_HANDLED;
             }
 
             (*c).prompt_buffer = xreallocarray_((*c).prompt_buffer, size + 2).as_ptr();
@@ -1980,17 +2033,10 @@ pub unsafe fn status_prompt_key(c: *mut client, mut key: key_code) -> i32 {
             if (*c).prompt_flags.intersects(prompt_flags::PROMPT_SINGLE) {
                 if utf8_strlen((*c).prompt_buffer) != 1 {
                     status_prompt_clear(c);
+                    result = prompt_key_result::PROMPT_KEY_CLOSE;
                 } else {
                     s = utf8_tocstr((*c).prompt_buffer);
-                    if (*c).prompt_inputcb.unwrap()(
-                        c,
-                        NonNull::new((*c).prompt_data).unwrap(),
-                        s,
-                        1,
-                    ) == 0
-                    {
-                        status_prompt_clear(c);
-                    }
+                    result = status_prompt_done(c, s);
                     free_(s);
                 }
             }
@@ -2002,11 +2048,16 @@ pub unsafe fn status_prompt_key(c: *mut client, mut key: key_code) -> i32 {
         {
             s = utf8_tocstr((*c).prompt_buffer);
             cp = format_nul!("{}{}", prefix as char, _s(s));
-            (*c).prompt_inputcb.unwrap()(c, NonNull::new((*c).prompt_data).unwrap(), cp, 0);
+            (*c).prompt_inputcb.unwrap()(
+                c,
+                NonNull::new((*c).prompt_data).unwrap(),
+                cp,
+                prompt_key_result::PROMPT_KEY_HANDLED,
+            );
             free_(cp);
             free_(s);
         }
-        0
+        result
     }
 }
 
@@ -2641,6 +2692,8 @@ mod code {
     pub const KEYC_DOWN: u64 = keyc::KEYC_DOWN as u64;
     pub const KEYC_LEFT: u64 = keyc::KEYC_LEFT as u64;
     pub const KEYC_RIGHT: u64 = keyc::KEYC_RIGHT as u64;
+    pub const KEYC_PPAGE: u64 = keyc::KEYC_PPAGE as u64;
+    pub const KEYC_NPAGE: u64 = keyc::KEYC_NPAGE as u64;
     pub const KEYC_BSPACE: u64 = keyc::KEYC_BSPACE as u64;
     pub const KEYC_DC: u64 = keyc::KEYC_DC as u64;
 

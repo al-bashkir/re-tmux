@@ -2381,7 +2381,31 @@ enum client_theme {
     THEME_DARK,
 }
 
-type prompt_input_cb = Option<unsafe fn(*mut client, NonNull<c_void>, *const u8, i32) -> i32>;
+/// What a prompt callback tells the prompt to do.
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum prompt_result {
+    /// Keep the prompt open.
+    PROMPT_CONTINUE,
+    /// Close the prompt.
+    PROMPT_CLOSE,
+}
+
+/// What a key did in a prompt (the result of status_prompt_key), and why the input callback is
+/// called.
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum prompt_key_result {
+    /// The key is for the caller.
+    PROMPT_KEY_NOT_HANDLED,
+    /// The prompt used the key (the callback is called for each change of an incremental prompt).
+    PROMPT_KEY_HANDLED,
+    /// The prompt is closed (the callback is called with this when the input is done).
+    PROMPT_KEY_CLOSE,
+    /// A movement key in an incremental prompt.
+    PROMPT_KEY_MOVE,
+}
+
+type prompt_input_cb =
+    Option<unsafe fn(*mut client, NonNull<c_void>, *const u8, prompt_key_result) -> prompt_result>;
 type prompt_free_cb = Option<unsafe fn(NonNull<c_void>)>;
 
 type overlay_check_cb =
