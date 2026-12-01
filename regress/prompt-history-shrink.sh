@@ -30,7 +30,11 @@ $TMUX set -s escape-time 0 || exit 1
 # The width tells the two clients apart.
 $TMUX2 new -d -x70 -y10 "env TERM=xterm-256color $TMUX attach" || exit 1
 $TMUX3 new -d -x60 -y10 "env TERM=xterm-256color $TMUX attach" || exit 1
-sleep 1
+i=0
+while [ "$($TMUX list-clients 2>/dev/null | wc -l)" != 2 ] && [ $i -lt 50 ]; do
+	sleep 0.2
+	i=$((i + 1))
+done
 c1=$($TMUX list-clients -F '#{client_name} #{client_width}' | while read n w; do [ "$w" = 70 ] && echo "$n"; done)
 c2=$($TMUX list-clients -F '#{client_name} #{client_width}' | while read n w; do [ "$w" = 60 ] && echo "$n"; done)
 [ -n "$c1" ] && [ -n "$c2" ] || fail "clients: '$c1' '$c2'"
