@@ -542,6 +542,49 @@ pub unsafe fn layout_resize_adjust(
     }
 }
 
+/// Find and return the nearest neighbour to a cell in a specific direction.
+unsafe fn layout_cell_get_neighbour_dir(lc: *mut layout_cell, direction: bool) -> *mut layout_cell {
+    unsafe {
+        let mut lcn = lc;
+
+        loop {
+            lcn = if direction {
+                tailq_next(lcn)
+            } else {
+                tailq_prev(lcn)
+            };
+
+            if lcn.is_null() || layout_cell_takes_part(lcn) {
+                return lcn;
+            }
+        }
+    }
+}
+
+/// Find and return the nearest neighbour. Prefers cells "after" the specified cell. This behavior
+/// defines how cell dimensions are redistributed when a cell is hidden/shown and floated/tiled.
+pub unsafe fn layout_cell_get_neighbour(lc: *mut layout_cell) -> *mut layout_cell {
+    unsafe {
+        let lcparent = (*lc).parent;
+        let mut direction = true;
+
+        if lcparent.is_null() {
+            return null_mut();
+        }
+
+        if lc == tailq_last(&raw mut (*lcparent).cells) {
+            direction = !direction;
+        }
+
+        let mut lcother = layout_cell_get_neighbour_dir(lc, direction);
+        if lcother.is_null() {
+            lcother = layout_cell_get_neighbour_dir(lc, !direction);
+        }
+
+        lcother
+    }
+}
+
 /// Destroy a cell and redistribute the space.
 pub unsafe fn layout_destroy_cell(
     w: *mut window,
@@ -560,27 +603,26 @@ pub unsafe fn layout_destroy_cell(
             return;
         }
 
-        let mut lcother: *mut layout_cell = null_mut();
-        if (*lc).flags & LAYOUT_CELL_FLOATING == 0 {
-            // Merge the space into the previous or next cell
-            lcother = if lc == tailq_first(&raw mut (*lcparent).cells) {
-                tailq_next(lc)
+        if !layout_cell_is_tiled(lc) {
+            tailq_remove(&mut (*lcparent).cells, lc);
+            layout_free_cell(lc);
+        } else {
+            let lcother = layout_cell_get_neighbour(lc);
+            if !lcother.is_null() {
+                let change = if (*lcparent).type_ == layout_type::LAYOUT_LEFTRIGHT {
+                    (*lc).sx as i32 + 1
+                } else {
+                    (*lc).sy as i32 + 1
+                };
+                layout_resize_adjust(w, lcother, (*lcparent).type_, change);
             } else {
-                tailq_prev(lc)
-            };
-        }
-
-        if !lcother.is_null() && (*lcother).flags & LAYOUT_CELL_FLOATING == 0 {
-            if (*lcparent).type_ == layout_type::LAYOUT_LEFTRIGHT {
-                layout_resize_adjust(w, lcother, (*lcparent).type_, (*lc).sx as i32 + 1);
-            } else {
-                layout_resize_adjust(w, lcother, (*lcparent).type_, (*lc).sy as i32 + 1);
+                layout_remove_tile(w, lcparent);
             }
-        }
 
-        // Remove this from the parent's list
-        tailq_remove(&mut (*lcparent).cells, lc);
-        layout_free_cell(lc);
+            // Remove this from the parent's list
+            tailq_remove(&mut (*lcparent).cells, lc);
+            layout_free_cell(lc);
+        }
 
         // If the parent now has one cell, remove the parent from the tree and
         // replace it by that cell
@@ -1676,6 +1718,38 @@ pub unsafe fn layout_get_floating_cell(
         }
 
         layout_floating_pane(w, sx as u32, sy as u32, ox, oy)
+    }
+}
+
+/// Removes a cell from the tiled layout by giving the cell's space to the nearest neighbour.
+pub unsafe fn layout_remove_tile(w: *mut window, lc: *mut layout_cell) -> i32 {
+    unsafe {
+        if (*lc).flags & LAYOUT_CELL_FLOATING != 0 {
+            return -1;
+        }
+
+        let lcneighbour = layout_cell_get_neighbour(lc);
+        if lcneighbour.is_null() {
+            if !(*lc).parent.is_null() {
+                layout_remove_tile(w, (*lc).parent);
+            }
+        } else if let Some(lcparent) = NonNull::new((*lcneighbour).parent) {
+            let type_ = (*lcparent.as_ptr()).type_;
+            // Adding the size of the layout cell plus its border to the neighbour.
+            let change = if type_ == layout_type::LAYOUT_TOPBOTTOM {
+                (*lc).sy as i32 + 1
+            } else {
+                (*lc).sx as i32 + 1
+            };
+            layout_resize_adjust(w, lcneighbour, type_, change);
+        }
+
+        // Zeroing out the cell geometry until the cell is retiled unless this is the top level
+        // node.
+        if !(*lc).parent.is_null() {
+            layout_set_size(lc, 0, 0, 0, 0);
+        }
+        0
     }
 }
 
