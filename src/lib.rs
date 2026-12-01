@@ -1279,6 +1279,8 @@ struct window_mode_entry {
     screen: *mut screen,
     prefix: u32,
 
+    kill: bool,
+
     // #[entry]
     entry: tailq_entry<window_mode_entry>,
 }

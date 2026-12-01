@@ -1360,7 +1360,7 @@ pub unsafe fn window_pane_set_mode(
             tailq_insert_head(&raw mut (*wp).modes, wme);
             (*wme).screen = ((*(*wme).mode).init)(NonNull::new_unchecked(wme), fs, args);
         }
-
+        (*wme).kill = !args.is_null() && args_has(args, 'k');
         (*wp).screen = (*wme).screen;
 
         (*wp).flags |= window_pane_flags::PANE_REDRAW
@@ -1384,6 +1384,7 @@ pub unsafe fn window_pane_reset_mode(wp: *mut window_pane) {
         }
 
         let wme = tailq_first(&raw mut (*wp).modes);
+        let kill = (*wme).kill;
         tailq_remove::<_, ()>(&raw mut (*wp).modes, wme);
         ((*(*wme).mode).free)(NonNull::new(wme).unwrap());
         free(wme as _);
@@ -1406,11 +1407,19 @@ pub unsafe fn window_pane_reset_mode(wp: *mut window_pane) {
         server_redraw_window_borders((*wp).window);
         server_status_window((*wp).window);
         notify_pane(c"pane-mode-changed", wp);
+
+        if kill {
+            server_kill_pane(wp);
+        }
     }
 }
 
 pub unsafe fn window_pane_reset_mode_all(wp: *mut window_pane) {
     unsafe {
+        // The callers (pane destroy, respawn, clear-history) go on using wp: do not kill it here.
+        for wme in tailq_foreach(&raw mut (*wp).modes).map(NonNull::as_ptr) {
+            (*wme).kill = false;
+        }
         while !tailq_empty(&raw mut (*wp).modes) {
             window_pane_reset_mode(wp);
         }
