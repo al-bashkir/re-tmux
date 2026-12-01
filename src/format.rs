@@ -4015,24 +4015,29 @@ fn format_find(
 }
 
 /// Unescape escaped characters.
-pub unsafe fn format_unescape(es: *mut format_expand_state, mut s: *const u8) -> *mut u8 {
+pub unsafe fn format_unescape(
+    es: *mut format_expand_state,
+    mut s: *const u8,
+    n: usize,
+) -> *mut u8 {
     unsafe {
-        let mut cp = xmalloc(strlen(s) + 1).as_ptr().cast();
+        let end = s.add(n);
+        let mut cp = xmalloc(n + 1).as_ptr().cast();
         let out = cp;
         let mut brackets = 0;
         let mut check = 0;
-        while *s != b'\0' {
+        while s != end {
             if !format_check_time(es, Some(&mut check)) {
                 free_(out);
                 return xstrdup(c!("")).as_ptr();
             }
-            if *s == b'#' && *s.add(1) == b'{' {
+            if *s == b'#' && s.add(1) != end && *s.add(1) == b'{' {
                 brackets += 1;
             }
-            // strchr also matches the NUL, so a trailing '#' must not skip it.
+            // strchr also matches the NUL, so the end of the text is tested first.
             if brackets == 0
                 && *s == b'#'
-                && *s.add(1) != b'\0'
+                && s.add(1) != end
                 && !strchr(c!(",#{}:"), *s.add(1) as i32).is_null()
             {
                 s = s.add(1);
@@ -4301,7 +4306,7 @@ pub unsafe fn format_build_modifiers(
                 }
 
                 argv = xcalloc1();
-                let value = xstrndup(cp.add(1), end.offset_from(cp.add(1)) as usize).as_ptr();
+                let value = format_unescape(es, cp.add(1), end.offset_from(cp.add(1)) as usize);
                 *argv = format_expand1(es, value);
                 free_(value);
                 argc = 1;
@@ -4326,7 +4331,7 @@ pub unsafe fn format_build_modifiers(
                 cp = cp.add(1);
 
                 argv = xreallocarray_(argv, argc as usize + 1).as_ptr();
-                let value = xstrndup(cp, end.offset_from(cp) as usize).as_ptr();
+                let value = format_unescape(es, cp, end.offset_from(cp) as usize);
                 *argv.add(argc as usize) = format_expand1(es, value);
                 argc += 1;
                 free_(value);
@@ -5277,7 +5282,7 @@ pub unsafe fn format_replace(
                 // Is this a literal string?
                 if modifiers.intersects(format_modifiers::FORMAT_LITERAL) {
                     format_log1!(es, __func__, "literal string is '{}'", _s(copy));
-                    value = format_unescape(es, copy);
+                    value = format_unescape(es, copy, strlen(copy));
                     break 'done;
                 }
 
