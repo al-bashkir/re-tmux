@@ -1160,15 +1160,15 @@ unsafe fn window_customize_height(_modedata: *mut c_void, _height: u32) -> u32 {
 }
 
 const WINDOW_CUSTOMIZE_HELP_LINES: [&str; 9] = [
-    "\r\x1b[1m   Enter, s \x1b[0m\x0ex\x0f \x1b[0mSet %1 value\n",
-    "\r\x1b[1m          S \x1b[0m\x0ex\x0f \x1b[0mSet global %1 value\n",
-    "\r\x1b[1m          w \x1b[0m\x0ex\x0f \x1b[0mSet window %1 value\n",
-    "\r\x1b[1m          d \x1b[0m\x0ex\x0f \x1b[0mSet to default value\n",
-    "\r\x1b[1m          D \x1b[0m\x0ex\x0f \x1b[0mSet tagged %1s to default value\n",
-    "\r\x1b[1m          u \x1b[0m\x0ex\x0f \x1b[0mUnset an %1\n",
-    "\r\x1b[1m          U \x1b[0m\x0ex\x0f \x1b[0mUnset tagged %1s\n",
-    "\r\x1b[1m          f \x1b[0m\x0ex\x0f \x1b[0mEnter a filter\n",
-    "\r\x1b[1m          v \x1b[0m\x0ex\x0f \x1b[0mToggle information\n",
+    "#[bold]   Enter, s #[default]#[acs]x#[default] Set %1 value",
+    "#[bold]          S #[default]#[acs]x#[default] Set global %1 value",
+    "#[bold]          w #[default]#[acs]x#[default] Set window %1 value",
+    "#[bold]          d #[default]#[acs]x#[default] Set to default value",
+    "#[bold]          D #[default]#[acs]x#[default] Set tagged %1s to default value",
+    "#[bold]          u #[default]#[acs]x#[default] Unset an %1",
+    "#[bold]          U #[default]#[acs]x#[default] Unset tagged %1s",
+    "#[bold]          f #[default]#[acs]x#[default] Enter a filter",
+    "#[bold]          v #[default]#[acs]x#[default] Toggle information",
 ];
 
 fn window_customize_help() -> (u32, &'static str, &'static [&'static str]) {

@@ -304,13 +304,13 @@ pub unsafe fn window_buffer_get_key(
 }
 
 const WINDOW_BUFFER_HELP_LINES: [&str; 7] = [
-    "\r\x1b[1m      Enter \x1b[0m\x0ex\x0f \x1b[0mPaste selected %1\n",
-    "\r\x1b[1m          p \x1b[0m\x0ex\x0f \x1b[0mPaste selected %1\n",
-    "\r\x1b[1m          P \x1b[0m\x0ex\x0f \x1b[0mPaste tagged %1s\n",
-    "\r\x1b[1m          d \x1b[0m\x0ex\x0f \x1b[0mDelete selected %1\n",
-    "\r\x1b[1m          D \x1b[0m\x0ex\x0f \x1b[0mDelete tagged %1s\n",
-    "\r\x1b[1m          e \x1b[0m\x0ex\x0f \x1b[0mOpen %1 in editor\n",
-    "\r\x1b[1m          f \x1b[0m\x0ex\x0f \x1b[0mEnter a filter\n",
+    "#[bold]      Enter #[default]#[acs]x#[default] Paste selected %1",
+    "#[bold]          p #[default]#[acs]x#[default] Paste selected %1",
+    "#[bold]          P #[default]#[acs]x#[default] Paste tagged %1s",
+    "#[bold]          d #[default]#[acs]x#[default] Delete selected %1",
+    "#[bold]          D #[default]#[acs]x#[default] Delete tagged %1s",
+    "#[bold]          e #[default]#[acs]x#[default] Open %1 in editor",
+    "#[bold]          f #[default]#[acs]x#[default] Enter a filter",
 ];
 
 fn window_buffer_help() -> (u32, &'static str, &'static [&'static str]) {

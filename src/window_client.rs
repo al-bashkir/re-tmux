@@ -352,15 +352,15 @@ pub unsafe fn window_client_get_key(
 }
 
 const WINDOW_CLIENT_HELP_LINES: [&str; 9] = [
-    "\r\x1b[1m          i \x1b[0m\x0ex\x0f \x1b[0mToggle info view\n",
-    "\r\x1b[1m      Enter \x1b[0m\x0ex\x0f \x1b[0mChoose selected %1\n",
-    "\r\x1b[1m          d \x1b[0m\x0ex\x0f \x1b[0mDetach selected %1\n",
-    "\r\x1b[1m          D \x1b[0m\x0ex\x0f \x1b[0mDetach tagged %1s\n",
-    "\r\x1b[1m          x \x1b[0m\x0ex\x0f \x1b[0mDetach selected %1\n",
-    "\r\x1b[1m          X \x1b[0m\x0ex\x0f \x1b[0mDetach tagged %1s\n",
-    "\r\x1b[1m          z \x1b[0m\x0ex\x0f \x1b[0mSuspend selected %1\n",
-    "\r\x1b[1m          Z \x1b[0m\x0ex\x0f \x1b[0mSuspend tagged %1s\n",
-    "\r\x1b[1m          f \x1b[0m\x0ex\x0f \x1b[0mEnter a filter\n",
+    "#[bold]          i #[default]#[acs]x#[default] Toggle info view",
+    "#[bold]      Enter #[default]#[acs]x#[default] Choose selected %1",
+    "#[bold]          d #[default]#[acs]x#[default] Detach selected %1",
+    "#[bold]          D #[default]#[acs]x#[default] Detach tagged %1s",
+    "#[bold]          x #[default]#[acs]x#[default] Detach selected %1",
+    "#[bold]          X #[default]#[acs]x#[default] Detach tagged %1s",
+    "#[bold]          z #[default]#[acs]x#[default] Suspend selected %1",
+    "#[bold]          Z #[default]#[acs]x#[default] Suspend tagged %1s",
+    "#[bold]          f #[default]#[acs]x#[default] Enter a filter",
 ];
 
 fn window_client_help() -> (u32, &'static str, &'static [&'static str]) {

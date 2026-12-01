@@ -106,6 +106,7 @@ pub struct mode_tree_data {
     no_matches: i32,
     search_dir: mode_tree_search_dir,
     search_icase: bool,
+    help: bool,
 }
 
 #[repr(C)]
@@ -550,6 +551,7 @@ pub unsafe fn mode_tree_start(
             no_matches: Default::default(),
             search_dir: zeroed(),
             search_icase: false,
+            help: false,
         });
 
         tailq_init(&mut mtd.children);
@@ -1051,6 +1053,9 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
             }
         }
         // done:
+        if mtd.help {
+            mode_tree_draw_help(mtd, &raw mut ctx);
+        }
         screen_write_cursormove(&raw mut ctx, 0, mtd.current as i32 - mtd.offset as i32, 0);
         screen_write_stop(&raw mut ctx);
     }
@@ -1305,80 +1310,90 @@ pub unsafe fn mode_tree_menu_callback(
 }
 
 const MODE_TREE_HELP_START: [&str; 21] = [
-    "\r\x1b[1m      Up, k \x1b[0m\x0ex\x0f \x1b[0mMove cursor up\n",
-    "\r\x1b[1m    Down, j \x1b[0m\x0ex\x0f \x1b[0mMove cursor down\n",
-    "\r\x1b[1m          g \x1b[0m\x0ex\x0f \x1b[0mGo to top\n",
-    "\r\x1b[1m          G \x1b[0m\x0ex\x0f \x1b[0mGo to bottom\n",
-    "\r\x1b[1m PPage, C-b \x1b[0m\x0ex\x0f \x1b[0mPage up\n",
-    "\r\x1b[1m NPage, C-f \x1b[0m\x0ex\x0f \x1b[0mPage down\n",
-    "\r\x1b[1m    Left, h \x1b[0m\x0ex\x0f \x1b[0mCollapse %1\n",
-    "\r\x1b[1m   Right, l \x1b[0m\x0ex\x0f \x1b[0mExpand %1\n",
-    "\r\x1b[1m        M-- \x1b[0m\x0ex\x0f \x1b[0mCollapse all %1s\n",
-    "\r\x1b[1m        M-+ \x1b[0m\x0ex\x0f \x1b[0mExpand all %1s\n",
-    "\r\x1b[1m          t \x1b[0m\x0ex\x0f \x1b[0mToggle %1 tag\n",
-    "\r\x1b[1m          T \x1b[0m\x0ex\x0f \x1b[0mUntag all %1s\n",
-    "\r\x1b[1m        C-t \x1b[0m\x0ex\x0f \x1b[0mTag all %1s\n",
-    "\r\x1b[1m        C-s \x1b[0m\x0ex\x0f \x1b[0mSearch forward\n",
-    "\r\x1b[1m        C-r \x1b[0m\x0ex\x0f \x1b[0mSearch backward\n",
-    "\r\x1b[1m          n \x1b[0m\x0ex\x0f \x1b[0mRepeat search forward\n",
-    "\r\x1b[1m          N \x1b[0m\x0ex\x0f \x1b[0mRepeat search backward\n",
-    "\r\x1b[1m          f \x1b[0m\x0ex\x0f \x1b[0mFilter %1s\n",
-    "\r\x1b[1m          O \x1b[0m\x0ex\x0f \x1b[0mChange sort order\n",
-    "\r\x1b[1m          r \x1b[0m\x0ex\x0f \x1b[0mReverse sort order\n",
-    "\r\x1b[1m          v \x1b[0m\x0ex\x0f \x1b[0mToggle preview\n",
+    "#[bold]      Up, k #[default]#[acs]x#[default] Move cursor up",
+    "#[bold]    Down, j #[default]#[acs]x#[default] Move cursor down",
+    "#[bold]          g #[default]#[acs]x#[default] Go to top",
+    "#[bold]          G #[default]#[acs]x#[default] Go to bottom",
+    "#[bold] PPage, C-b #[default]#[acs]x#[default] Page up",
+    "#[bold] NPage, C-f #[default]#[acs]x#[default] Page down",
+    "#[bold]    Left, h #[default]#[acs]x#[default] Collapse %1",
+    "#[bold]   Right, l #[default]#[acs]x#[default] Expand %1",
+    "#[bold]        M-- #[default]#[acs]x#[default] Collapse all %1s",
+    "#[bold]        M-+ #[default]#[acs]x#[default] Expand all %1s",
+    "#[bold]          t #[default]#[acs]x#[default] Toggle %1 tag",
+    "#[bold]          T #[default]#[acs]x#[default] Untag all %1s",
+    "#[bold]        C-t #[default]#[acs]x#[default] Tag all %1s",
+    "#[bold]        C-s #[default]#[acs]x#[default] Search forward",
+    "#[bold]        C-r #[default]#[acs]x#[default] Search backward",
+    "#[bold]          n #[default]#[acs]x#[default] Repeat search forward",
+    "#[bold]          N #[default]#[acs]x#[default] Repeat search backward",
+    "#[bold]          f #[default]#[acs]x#[default] Filter %1s",
+    "#[bold]          O #[default]#[acs]x#[default] Change sort order",
+    "#[bold]          r #[default]#[acs]x#[default] Reverse sort order",
+    "#[bold]          v #[default]#[acs]x#[default] Toggle preview",
 ];
-const MODE_TREE_HELP_END: [&str; 1] =
-    ["\r\x1b[1m  q, Escape \x1b[0m\x0ex\x0f \x1b[0mExit mode\x1b[H"];
+const MODE_TREE_HELP_END: [&str; 1] = ["#[bold]  q, Escape #[default]#[acs]x#[default] Exit mode"];
 const MODE_TREE_HELP_DEFAULT_WIDTH: u32 = 39;
 
-/// Show the help of the mode in a popup that any key closes.
-unsafe fn mode_tree_display_help(mtd: *mut mode_tree_data, c: *mut client) {
+/// Draw one line of the help.
+unsafe fn mode_tree_draw_help_line(
+    ctx: *mut screen_write_ctx,
+    gc: *const grid_cell,
+    line: &str,
+    item: &str,
+    x: u32,
+    y: u32,
+    w: u32,
+) {
     unsafe {
-        let s = (*c).session;
-        let (mut w, item, lines) = match (*mtd).helpcb {
+        let expanded = line.replace("%1", item);
+        screen_write_cursormove(ctx, x as i32, y as i32, 0);
+        screen_write_clearcharacter(ctx, w, (*gc).bg as u32);
+        screen_write_cursormove(ctx, x as i32, y as i32, 0);
+        format_draw(ctx, gc, w, &expanded, null_mut(), 0);
+    }
+}
+
+/// Draw the help of the mode in a box in the middle of the screen of the mode.
+unsafe fn mode_tree_draw_help(mtd: &mut mode_tree_data, ctx: *mut screen_write_ctx) {
+    unsafe {
+        let s = &raw mut mtd.screen;
+        let (mut w, item, lines) = match mtd.helpcb {
             None => (MODE_TREE_HELP_DEFAULT_WIDTH, "item", &[][..]),
             Some(helpcb) => helpcb(),
         };
         w = w.max(MODE_TREE_HELP_DEFAULT_WIDTH);
-        // Two more lines than C for the border, or the first lines scroll out of the popup.
-        let h = (MODE_TREE_HELP_START.len() + lines.len() + MODE_TREE_HELP_END.len() + 2) as u32;
+        let sx = screen_size_x(s);
+        let sy = screen_size_y(s);
+        let h = (MODE_TREE_HELP_START.len() + lines.len() + MODE_TREE_HELP_END.len()) as u32;
 
-        if (*c).tty.sx < w || (*c).tty.sy < h {
+        let box_w = w + 2;
+        let box_h = h + 2;
+        if sx < box_w || sy < box_h {
             return;
         }
-        let px = ((*c).tty.sx - w) / 2;
-        let py = ((*c).tty.sy - h) / 2;
+        let mut x = (sx - box_w) / 2;
+        let mut y = (sy - box_h) / 2;
 
-        if popup_display(
-            popup_flag::POPUP_CLOSEANYKEY | popup_flag::POPUP_NOJOB,
-            box_lines::BOX_LINES_DEFAULT,
-            null_mut(),
-            px,
-            py,
-            w,
-            h,
-            null_mut(),
-            null(),
-            0,
-            null_mut(),
-            null(),
-            null(),
-            c,
-            s,
-            null(),
-            null(),
-            None,
-            null_mut(),
-        ) != 0
-        {
-            return;
-        }
+        let mut gc: grid_cell = zeroed();
+        memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
+        screen_write_cursormove(ctx, x as i32, y as i32, 0);
+        screen_write_box(ctx, box_w, box_h, box_lines::BOX_LINES_DEFAULT, &gc, None);
 
-        popup_write(c, b"\x1b[H\x1b[?25l\x1b[?7l\x1b)0");
+        y += 1;
+        x += 1;
         for line in MODE_TREE_HELP_START.iter().chain(lines).chain(&MODE_TREE_HELP_END) {
-            popup_write(c, line.replace("%1", item).as_bytes());
+            mode_tree_draw_help_line(ctx, &gc, line, item, x, y, w);
+            y += 1;
         }
-        popup_write(c, b"\x1b[H");
+    }
+}
+
+/// Show the help of the mode; the next key closes it.
+unsafe fn mode_tree_display_help(mtd: *mut mode_tree_data) {
+    unsafe {
+        (*mtd).help = true;
+        mode_tree_draw(&mut *mtd);
     }
 }
 
@@ -1460,6 +1475,14 @@ pub unsafe fn mode_tree_key(
         if (*mtd).line_list.is_empty() {
             *key = KEYC_NONE;
             return 1;
+        }
+
+        // Any key closes the help and is not used for anything else.
+        if (*mtd).help {
+            (*mtd).help = false;
+            mode_tree_draw(&mut *mtd);
+            *key = KEYC_NONE;
+            return 0;
         }
 
         if KEYC_IS_MOUSE(*key) && !m.is_null() {
@@ -1595,7 +1618,7 @@ pub unsafe fn mode_tree_key(
         match *key {
             code::Q | code::ESC | code::BRACKET_CTRL | code::G_CTRL => return 1,
 
-            code::KEYC_F1 | code::H_CTRL => mode_tree_display_help(mtd, c),
+            code::KEYC_F1 | code::H_CTRL => mode_tree_display_help(mtd),
 
             code::KEYC_UP | code::K | code::KEYC_WHEELUP_PANE | code::P_CTRL => {
                 mode_tree_up(mtd, 1);

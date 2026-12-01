@@ -22,7 +22,6 @@ bitflags::bitflags! {
         const POPUP_CLOSEEXITZERO = 0x2;
         const POPUP_INTERNAL = 0x4;
         const POPUP_CLOSEANYKEY = 0x8;
-        const POPUP_NOJOB = 0x10;
     }
 }
 
@@ -1028,34 +1027,29 @@ pub unsafe fn popup_display(
         (*pd).psx = sx;
         (*pd).psy = sy;
 
-        if flags.intersects(popup_flag::POPUP_NOJOB) {
-            (*pd).ictx = input_init(null_mut(), null_mut(), &raw mut (*pd).palette, null_mut());
-        } else {
-            (*pd).job = job_run(
-                shellcmd,
-                argc,
-                argv,
-                env,
-                s,
-                cwd,
-                Some(popup_job_update_cb),
-                Some(popup_job_complete_cb),
-                None,
-                pd.cast(),
-                job_flag::JOB_NOWAIT
-                    | job_flag::JOB_PTY
-                    | job_flag::JOB_KEEPWRITE
-                    | job_flag::JOB_DEFAULTSHELL,
-                jx as i32,
-                jy as i32,
-            );
-            if (*pd).job.is_null() {
-                popup_free(pd);
-                return -1;
-            }
-            (*pd).ictx =
-                input_init(null_mut(), job_get_event((*pd).job), &raw mut (*pd).palette, c);
+        (*pd).job = job_run(
+            shellcmd,
+            argc,
+            argv,
+            env,
+            s,
+            cwd,
+            Some(popup_job_update_cb),
+            Some(popup_job_complete_cb),
+            None,
+            pd.cast(),
+            job_flag::JOB_NOWAIT
+                | job_flag::JOB_PTY
+                | job_flag::JOB_KEEPWRITE
+                | job_flag::JOB_DEFAULTSHELL,
+            jx as i32,
+            jy as i32,
+        );
+        if (*pd).job.is_null() {
+            popup_free(pd);
+            return -1;
         }
+        (*pd).ictx = input_init(null_mut(), job_get_event((*pd).job), &raw mut (*pd).palette, c);
 
         server_client_set_overlay(
             c,
@@ -1069,28 +1063,6 @@ pub unsafe fn popup_display(
             pd.cast(),
         );
         0
-    }
-}
-
-/// Write data to the screen of the popup of a client, as if a job had written it.
-pub unsafe fn popup_write(c: *mut client, data: &[u8]) {
-    unsafe {
-        if !popup_present(c) {
-            return;
-        }
-        let pd = (*c).overlay_data as *mut popup_data;
-        (*c).overlay_check = None;
-        (*c).overlay_data = null_mut();
-        input_parse_screen(
-            (*pd).ictx,
-            &raw mut (*pd).s,
-            Some(popup_init_ctx_cb),
-            pd.cast(),
-            data.as_ptr(),
-            data.len(),
-        );
-        (*c).overlay_check = Some(popup_check_cb);
-        (*c).overlay_data = pd.cast();
     }
 }
 

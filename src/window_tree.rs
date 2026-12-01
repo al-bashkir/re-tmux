@@ -1037,18 +1037,18 @@ unsafe fn window_tree_swap(
 }
 
 const WINDOW_TREE_HELP_LINES: [&str; 12] = [
-    "\r\x1b[1m      Enter \x1b[0m\x0ex\x0f \x1b[0mChoose selected item\n",
-    "\r\x1b[1m       S-Up \x1b[0m\x0ex\x0f \x1b[0mSwap current and previous window\n",
-    "\r\x1b[1m     S-Down \x1b[0m\x0ex\x0f \x1b[0mSwap current and next window\n",
-    "\r\x1b[1m          x \x1b[0m\x0ex\x0f \x1b[0mKill selected item\n",
-    "\r\x1b[1m          X \x1b[0m\x0ex\x0f \x1b[0mKill tagged items\n",
-    "\r\x1b[1m          < \x1b[0m\x0ex\x0f \x1b[0mScroll previews left\n",
-    "\r\x1b[1m          > \x1b[0m\x0ex\x0f \x1b[0mScroll previews right\n",
-    "\r\x1b[1m          m \x1b[0m\x0ex\x0f \x1b[0mSet the marked pane\n",
-    "\r\x1b[1m          M \x1b[0m\x0ex\x0f \x1b[0mClear the marked pane\n",
-    "\r\x1b[1m          : \x1b[0m\x0ex\x0f \x1b[0mRun a command for each tagged item\n",
-    "\r\x1b[1m          f \x1b[0m\x0ex\x0f \x1b[0mEnter a format\n",
-    "\r\x1b[1m          H \x1b[0m\x0ex\x0f \x1b[0mJump to the starting pane\n",
+    "#[bold]      Enter #[default]#[acs]x#[default] Choose selected item",
+    "#[bold]       S-Up #[default]#[acs]x#[default] Swap current and previous window",
+    "#[bold]     S-Down #[default]#[acs]x#[default] Swap current and next window",
+    "#[bold]          x #[default]#[acs]x#[default] Kill selected item",
+    "#[bold]          X #[default]#[acs]x#[default] Kill tagged items",
+    "#[bold]          < #[default]#[acs]x#[default] Scroll previews left",
+    "#[bold]          > #[default]#[acs]x#[default] Scroll previews right",
+    "#[bold]          m #[default]#[acs]x#[default] Set the marked pane",
+    "#[bold]          M #[default]#[acs]x#[default] Clear the marked pane",
+    "#[bold]          : #[default]#[acs]x#[default] Run a command for each tagged item",
+    "#[bold]          f #[default]#[acs]x#[default] Enter a format",
+    "#[bold]          H #[default]#[acs]x#[default] Jump to the starting pane",
 ];
 
 fn window_tree_help() -> (u32, &'static str, &'static [&'static str]) {
