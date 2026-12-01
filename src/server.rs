@@ -543,6 +543,8 @@ unsafe fn server_child_exited(pid: pid_t, status: i32) {
                     log_debug!("%%{} exited", (*wp).id);
                     (*wp).flags |= window_pane_flags::PANE_EXITED;
 
+                    window_pane_block_finish(wp);
+
                     if window_pane_destroy_ready(wp) {
                         server_destroy_pane(wp, 1);
                     }

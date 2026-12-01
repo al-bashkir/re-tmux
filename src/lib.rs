@@ -1362,6 +1362,8 @@ struct window_pane {
     tty: [u8; TTY_NAME_MAX],
     status: i32,
     dead_time: timeval,
+    /// new-pane -B: the command queue item that waits for the pane to exit.
+    block_item: *mut cmdq_item,
 
     fd: i32,
     event: *mut bufferevent,

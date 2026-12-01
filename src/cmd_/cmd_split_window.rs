@@ -20,7 +20,7 @@ pub static CMD_NEW_PANE_ENTRY: cmd_entry = cmd_entry {
     name: "new-pane",
     alias: Some("newp"),
 
-    args: args_parse::new("bc:de:EfF:hIkl:Lm:p:PR:s:S:t:T:vx:X:y:Y:Z", 0, -1, None),
+    args: args_parse::new("bBc:de:EfF:hIkl:Lm:p:PR:s:S:t:T:vx:X:y:Y:Z", 0, -1, None),
     usage: "[-bdefhIklPvZ] [-c start-directory] [-e environment] [-F format] [-l size] [-m message] [-p percentage] [-s style] [-S active-border-style] [-R inactive-border-style] [-T title] [-x width] [-y height] [-X x-position] [-Y y-position] [-t target-pane] [shell-command [argument ...]]",
 
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
@@ -34,7 +34,7 @@ pub static CMD_SPLIT_WINDOW_ENTRY: cmd_entry = cmd_entry {
     name: "split-window",
     alias: Some("splitw"),
 
-    args: args_parse::new("bc:de:EfF:hIkl:m:p:PR:s:S:t:T:vZ", 0, -1, None),
+    args: args_parse::new("bBc:de:EfF:hIkl:m:p:PR:s:S:t:T:vZ", 0, -1, None),
     usage: "[-bdefhIklPvZ] [-c start-directory] [-e environment] [-F format] [-l size] [-m message] [-p percentage] [-s style] [-S active-border-style] [-R inactive-border-style] [-T title] [-t target-pane] [shell-command [argument ...]]",
 
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
@@ -261,6 +261,13 @@ unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         }
         environ_free(sc.environ);
         if input {
+            return cmd_retval::CMD_RETURN_WAIT;
+        }
+
+        if args_has(args, 'B') {
+            // With -B, block this command queue item until the command of the pane exits;
+            // window_pane_block_finish continues it.
+            (*new_wp).block_item = item;
             return cmd_retval::CMD_RETURN_WAIT;
         }
         cmd_retval::CMD_RETURN_NORMAL
