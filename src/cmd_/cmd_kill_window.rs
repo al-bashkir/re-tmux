@@ -12,6 +12,7 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
+use super::cmd_kill_pane::cmd_kill_filter;
 use crate::compat::tree::{rb_foreach, rb_next, rb_prev};
 use crate::*;
 
@@ -19,8 +20,8 @@ pub static CMD_KILL_WINDOW_ENTRY: cmd_entry = cmd_entry {
     name: "kill-window",
     alias: Some("killw"),
 
-    args: args_parse::new("at:", 0, 0, None),
-    usage: "[-a] [-t target-window]",
+    args: args_parse::new("af:t:", 0, 0, None),
+    usage: "[-a] [-f filter] [-t target-window]",
 
     target: cmd_entry_flag::new(
         b't',
@@ -56,10 +57,14 @@ unsafe fn cmd_kill_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
         let args = cmd_get_args(self_);
         let target = cmdq_get_target(item);
         let wl = (*target).wl;
-        //*loop;
         let w = (*wl).window;
         let s = (*target).s;
-        let mut found;
+        let filter = args_get_(args, 'f');
+
+        if !filter.is_null() && !args_has(args, 'a') {
+            cmdq_error!(item, "-f only valid with -a");
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
 
         if std::ptr::eq(cmd_get_entry(self_), &CMD_UNLINK_WINDOW_ENTRY) {
             if !args_has(args, 'k') && !session_is_linked(s, w) {
@@ -72,45 +77,60 @@ unsafe fn cmd_kill_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
         }
 
         if args_has(args, 'a') {
-            if rb_prev(wl).is_null() && rb_next(wl).is_null() {
-                return cmd_retval::CMD_RETURN_NORMAL;
-            }
+            return cmd_kill_window_all(item, filter);
+        }
 
-            // Kill all windows except the current one.
-            loop {
-                found = 0;
-                for loop_ in rb_foreach(&raw mut (*s).windows).map(NonNull::as_ptr) {
-                    if (*loop_).window != (*wl).window {
-                        server_kill_window((*loop_).window, 0);
-                        found += 1;
-                        break;
-                    }
-                }
+        server_kill_window((*wl).window, 1);
+        cmd_retval::CMD_RETURN_NORMAL
+    }
+}
 
-                if found == 0 {
+/// Kill all windows except the target, or those of them for which `filter` is true.
+unsafe fn cmd_kill_window_all(item: *mut cmdq_item, filter: *const u8) -> cmd_retval {
+    unsafe {
+        let target = cmdq_get_target(item);
+        let s = (*target).s;
+        let wl = (*target).wl;
+        let mut found;
+        let mut kill_current = false;
+
+        if rb_prev(wl).is_null() && rb_next(wl).is_null() {
+            return cmd_retval::CMD_RETURN_NORMAL;
+        }
+
+        // Kill all windows except the current one.
+        loop {
+            found = 0;
+            for loop_ in rb_foreach(&raw mut (*s).windows).map(NonNull::as_ptr) {
+                if (*loop_).window != (*wl).window && cmd_kill_filter(item, s, loop_, null_mut(), filter)
+                {
+                    server_kill_window((*loop_).window, 0);
+                    found += 1;
                     break;
                 }
             }
 
-            // If the current window appears in the session more than once,
-            // kill it as well.
-            found = 0;
-            for loop_ in rb_foreach(&raw mut (*s).windows).map(NonNull::as_ptr) {
-                if (*loop_).window == (*wl).window {
-                    found += 1;
-                }
+            if found == 0 {
+                break;
             }
-            if found > 1 {
-                {
-                    server_kill_window((*wl).window, 0);
-                }
-            }
-
-            server_renumber_all();
-            return cmd_retval::CMD_RETURN_NORMAL;
         }
 
-        server_kill_window((*wl).window, 1);
+        // If the current window appears in the session more than once, kill it as well if it
+        // matches the filter.
+        found = 0;
+        for loop_ in rb_foreach(&raw mut (*s).windows).map(NonNull::as_ptr) {
+            if (*loop_).window == (*wl).window {
+                found += 1;
+                if cmd_kill_filter(item, s, loop_, null_mut(), filter) {
+                    kill_current = true;
+                }
+            }
+        }
+        if kill_current && found > 1 {
+            server_kill_window((*wl).window, 0);
+        }
+
+        server_renumber_all();
         cmd_retval::CMD_RETURN_NORMAL
     }
 }

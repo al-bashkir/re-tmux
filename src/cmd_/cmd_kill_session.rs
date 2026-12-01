@@ -11,6 +11,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+use super::cmd_kill_pane::cmd_kill_filter;
 use crate::compat::tree::rb_foreach;
 use crate::*;
 
@@ -18,8 +19,8 @@ pub static CMD_KILL_SESSION_ENTRY: cmd_entry = cmd_entry {
     name: "kill-session",
     alias: None,
 
-    args: args_parse::new("aCgt:", 0, 0, None),
-    usage: "[-aCg] [-t target-session]",
+    args: args_parse::new("aCgf:t:", 0, 0, None),
+    usage: "[-aCg] [-f filter] [-t target-session]",
 
     target: cmd_entry_flag::new(
         b't',
@@ -37,6 +38,12 @@ unsafe fn cmd_kill_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         let args = cmd_get_args(self_);
         let target = cmdq_get_target(item);
         let s = (*target).s;
+        let filter = args_get_(args, 'f');
+
+        if !filter.is_null() && (!args_has(args, 'a') || args_has(args, 'C')) {
+            cmdq_error!(item, "-f only valid with -a");
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
 
         if args_has(args, 'C') {
             for wl in rb_foreach(&raw mut (*s).windows).map(NonNull::as_ptr) {
@@ -45,12 +52,7 @@ unsafe fn cmd_kill_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
             }
             server_redraw_session(s);
         } else if args_has(args, 'a') {
-            for sloop in rb_foreach(&raw mut SESSIONS).map(NonNull::as_ptr) {
-                if sloop != s {
-                    server_destroy_session(sloop);
-                    session_destroy(sloop, 1, c!("cmd_kill_session_exec"));
-                }
-            }
+            return cmd_kill_session_all(item, filter);
         } else if let Some(sg) =
             NonNull::new(session_group_contains(s)).filter(|_| args_has(args, 'g'))
         {
@@ -62,6 +64,25 @@ unsafe fn cmd_kill_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         } else {
             server_destroy_session(s);
             session_destroy(s, 1, c!("cmd_kill_session_exec"));
+        }
+        cmd_retval::CMD_RETURN_NORMAL
+    }
+}
+
+/// Kill all sessions except the target, or those of them for which `filter` is true.
+unsafe fn cmd_kill_session_all(item: *mut cmdq_item, filter: *const u8) -> cmd_retval {
+    unsafe {
+        let s = (*cmdq_get_target(item)).s;
+
+        for sloop in rb_foreach(&raw mut SESSIONS).map(NonNull::as_ptr) {
+            if sloop == s {
+                continue;
+            }
+            if !cmd_kill_filter(item, sloop, null_mut(), null_mut(), filter) {
+                continue;
+            }
+            server_destroy_session(sloop);
+            session_destroy(sloop, 1, c!("cmd_kill_session_exec"));
         }
         cmd_retval::CMD_RETURN_NORMAL
     }
