@@ -363,7 +363,7 @@ unsafe fn key_bindings_init_done(_item: *mut cmdq_item, _data: *mut c_void) -> c
 
 pub unsafe fn key_bindings_init() {
     #[rustfmt::skip]
-    static DEFAULTS: [&str; 275] = [
+    static DEFAULTS: [&str; 277] = [
         // Prefix keys.
         "bind -N 'Send the prefix key' C-b { send-prefix }",
         "bind -N 'Rotate through the panes' C-o { rotate-window }",
@@ -420,8 +420,10 @@ pub unsafe fn key_bindings_init() {
         "bind -N 'Choose a window from a list' w { choose-tree -Zw }",
         "bind -N 'Kill the active pane' x { confirm-before -p\"kill-pane #P? (y/n)\" kill-pane }",
         "bind -N 'Zoom the active pane' z { resize-pane -Z }",
-        "bind -N 'Swap the active pane with the pane above' '{' { swap-pane -U }",
-        "bind -N 'Swap the active pane with the pane below' '}' { swap-pane -D }",
+        "bind -N 'Move pane to top-left corner' '{' { resize-pane -x50% -y50%; move-pane -P top-left }",
+        "bind -N 'Move pane to top-right corner' '}' { resize-pane -x50% -y50%; move-pane -P top-right }",
+        "bind -N 'Move pane to bottom-left corner' 'M-{' { resize-pane -x50% -y50%; move-pane -P bottom-left }",
+        "bind -N 'Move pane to bottom-right corner' 'M-}' { resize-pane -x50% -y50%; move-pane -P bottom-right }",
         "bind -N 'Show messages' '~' { show-messages }",
         "bind -N 'Enter copy mode and scroll up' PPage { copy-mode -u }",
         "bind -N 'Select the pane above the active pane' -r Up { select-pane -U }",

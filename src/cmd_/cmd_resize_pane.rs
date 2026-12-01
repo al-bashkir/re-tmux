@@ -20,7 +20,7 @@ pub static CMD_RESIZE_PANE_ENTRY: cmd_entry = cmd_entry {
     alias: Some("resizep"),
 
     args: args_parse::new("D::L::MR::Tt:U::x:y:Z", 0, 1, None),
-    usage: "[-MTZ] [-U lines] [-D lines] [-L columns] [-R columns] [-x width] [-y height] [-t target-pane]",
+    usage: "[-MTZ] [-D lines] [-L columns] [-R columns] [-U lines] [-x width] [-y height] [-t target-pane]",
 
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
 

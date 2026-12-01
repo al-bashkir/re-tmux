@@ -38,8 +38,8 @@ pub static CMD_MOVE_PANE_ENTRY: cmd_entry = cmd_entry {
     name: "move-pane",
     alias: Some("movep"),
 
-    args: args_parse::new("bdfhvp:l:s:t:", 0, 0, None),
-    usage: "[-bdfhv] [-l size] [-s src-pane] [-t dst-pane]",
+    args: args_parse::new("bdD::fhvl:L::P:R::s:t:U::X:Y:z:", 0, 0, None),
+    usage: "[-bdfhv] [-D lines] [-l size] [-L columns] [-P position] [-R columns] [-s src-pane] [-t dst-pane] [-U lines] [-X x-position] [-Y y-position] [-z z-index]",
 
     source: cmd_entry_flag::new(
         b's',
@@ -51,6 +51,241 @@ pub static CMD_MOVE_PANE_ENTRY: cmd_entry = cmd_entry {
     flags: cmd_flag::empty(),
     exec: cmd_join_pane_exec,
 };
+
+/// The first pane in the Z order that is not floating, or null.
+unsafe fn cmd_join_pane_first_tiled(w: *mut window) -> *mut window_pane {
+    unsafe {
+        tailq_foreach::<_, discr_zentry>(&raw mut (*w).z_index)
+            .map(NonNull::as_ptr)
+            .find(|&owp| !window_pane_is_floating(owp))
+            .unwrap_or(null_mut())
+    }
+}
+
+/// Put `wp`, which is not in the Z order, before `owp`, or last if `owp` is null.
+unsafe fn cmd_join_pane_z_before(w: *mut window, wp: *mut window_pane, owp: *mut window_pane) {
+    unsafe {
+        if owp.is_null() {
+            tailq_insert_tail::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+        } else {
+            tailq_insert_before::<_, discr_zentry>(owp, wp);
+        }
+    }
+}
+
+/// Move a floating pane to a place in the window or in the Z order (move-pane -P).
+unsafe fn cmd_join_pane_place(
+    item: *mut cmdq_item,
+    wl: *mut winlink,
+    wp: *mut window_pane,
+    position: &str,
+) -> cmd_retval {
+    unsafe {
+        let w = (*wl).window;
+        let lc = (*wp).layout_cell;
+        let (wx, wy) = ((*w).sx as i32, (*w).sy as i32);
+        let (px, py) = ((*lc).sx as i32, (*lc).sy as i32);
+        let mut xoff = (*lc).xoff;
+        let mut yoff = (*lc).yoff;
+
+        match position {
+            "top-left" => (xoff, yoff) = (1, 1),
+            "top-centre" | "top-center" => (xoff, yoff) = ((wx - px) / 2, 1),
+            "top-right" => (xoff, yoff) = (wx - px - 1, 1),
+            "centre-left" | "center-left" => (xoff, yoff) = (1, (wy - py) / 2),
+            "centre" | "center" => (xoff, yoff) = ((wx - px) / 2, (wy - py) / 2),
+            "centre-right" | "center-right" => (xoff, yoff) = (wx - px - 1, (wy - py) / 2),
+            "bottom-left" => (xoff, yoff) = (1, wy - py - 1),
+            "bottom-centre" | "bottom-center" => (xoff, yoff) = ((wx - px) / 2, wy - py - 1),
+            "bottom-right" => (xoff, yoff) = (wx - px - 1, wy - py - 1),
+            "top-left-centre" | "top-left-center" => {
+                (xoff, yoff) = (wx / 4 - px / 2, wy / 4 - py / 2);
+            }
+            "top-right-centre" | "top-right-center" => {
+                (xoff, yoff) = ((3 * wx) / 4 - px / 2, wy / 4 - py / 2);
+            }
+            "bottom-left-centre" | "bottom-left-center" => {
+                (xoff, yoff) = (wx / 4 - px / 2, (3 * wy) / 4 - py / 2);
+            }
+            "bottom-right-centre" | "bottom-right-center" => {
+                (xoff, yoff) = ((3 * wx) / 4 - px / 2, (3 * wy) / 4 - py / 2);
+            }
+            "front" => {
+                tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+                tailq_insert_head::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+            }
+            "back" => {
+                tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+                cmd_join_pane_z_before(w, wp, cmd_join_pane_first_tiled(w));
+            }
+            "forward" => {
+                let owp = tailq_prev::<_, _, discr_zentry>(wp);
+                if !owp.is_null() {
+                    tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+                    tailq_insert_before::<_, discr_zentry>(owp, wp);
+                }
+            }
+            "backward" => {
+                let owp = tailq_next::<_, _, discr_zentry>(wp);
+                if !owp.is_null() && window_pane_is_floating(owp) {
+                    tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+                    tailq_insert_after::<_, discr_zentry>(&raw mut (*w).z_index, owp, wp);
+                }
+            }
+            "forward-loop" => {
+                let owp = tailq_prev::<_, _, discr_zentry>(wp);
+                tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+                if owp.is_null() {
+                    cmd_join_pane_z_before(w, wp, cmd_join_pane_first_tiled(w));
+                } else {
+                    tailq_insert_before::<_, discr_zentry>(owp, wp);
+                }
+            }
+            "backward-loop" => {
+                let owp = tailq_next::<_, _, discr_zentry>(wp);
+                tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+                if !owp.is_null() && window_pane_is_floating(owp) {
+                    tailq_insert_after::<_, discr_zentry>(&raw mut (*w).z_index, owp, wp);
+                } else {
+                    tailq_insert_head::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+                }
+            }
+            _ => {
+                cmdq_error!(item, "unknown position: {}", position);
+                return cmd_retval::CMD_RETURN_ERROR;
+            }
+        }
+
+        if xoff != (*lc).xoff || yoff != (*lc).yoff {
+            (*lc).xoff = xoff;
+            (*lc).yoff = yoff;
+            layout_fix_panes(w, null_mut());
+        }
+        notify_window(c"window-layout-changed", w);
+        server_redraw_window(w);
+
+        cmd_retval::CMD_RETURN_NORMAL
+    }
+}
+
+/// Move a floating pane by a number of cells or to a position (move-pane -X -Y -U -D -L -R).
+unsafe fn cmd_join_pane_move(
+    item: *mut cmdq_item,
+    args: *mut args,
+    wl: *mut winlink,
+    wp: *mut window_pane,
+) -> cmd_retval {
+    unsafe {
+        let w = (*wl).window;
+        let lc = (*wp).layout_cell;
+        let mut xoff = (*lc).xoff;
+        let mut yoff = (*lc).yoff;
+        let mut cause: *mut u8 = null_mut();
+
+        if args_has(args, 'X') {
+            xoff = args_percentage_and_expand(
+                args,
+                b'X',
+                -((*lc).sx as i64),
+                (*w).sx as i64,
+                (*w).sx as i64,
+                item,
+                &raw mut cause,
+            ) as i32;
+            if !cause.is_null() {
+                cmdq_error!(item, "position {}", _s(cause));
+                free_(cause);
+                return cmd_retval::CMD_RETURN_ERROR;
+            }
+        }
+        if args_has(args, 'Y') {
+            yoff = args_percentage_and_expand(
+                args,
+                b'Y',
+                -((*lc).sy as i64),
+                (*w).sy as i64,
+                (*w).sy as i64,
+                item,
+                &raw mut cause,
+            ) as i32;
+            if !cause.is_null() {
+                cmdq_error!(item, "position {}", _s(cause));
+                free_(cause);
+                return cmd_retval::CMD_RETURN_ERROR;
+            }
+        }
+
+        for &flag in b"UDLR" {
+            if !args_has(args, flag as char) {
+                continue;
+            }
+
+            let mut argval = args_get(args, flag);
+            if argval.is_null() {
+                argval = c!("1");
+            }
+            let adjust = match strtonum(argval, i32::MIN, i32::MAX) {
+                Ok(n) => n,
+                Err(errstr) => {
+                    cmdq_error!(item, "offset {}", _s(errstr.as_ptr()));
+                    return cmd_retval::CMD_RETURN_ERROR;
+                }
+            };
+
+            // C adds ints and relies on the wrap.
+            match flag {
+                b'U' => yoff = yoff.wrapping_sub(adjust),
+                b'D' => yoff = yoff.wrapping_add(adjust),
+                b'L' => xoff = xoff.wrapping_sub(adjust),
+                _ => xoff = xoff.wrapping_add(adjust),
+            }
+        }
+
+        if xoff != (*lc).xoff || yoff != (*lc).yoff {
+            (*lc).xoff = xoff;
+            (*lc).yoff = yoff;
+            layout_fix_panes(w, null_mut());
+            notify_window(c"window-layout-changed", w);
+            server_redraw_window(w);
+        }
+
+        cmd_retval::CMD_RETURN_NORMAL
+    }
+}
+
+/// Move a floating pane to a place in the Z order (move-pane -z).
+unsafe fn cmd_join_pane_zindex(
+    item: *mut cmdq_item,
+    wl: *mut winlink,
+    wp: *mut window_pane,
+    s: *const u8,
+) -> cmd_retval {
+    unsafe {
+        let w = (*wl).window;
+
+        let z = match strtonum(s, 0, u32::MAX) {
+            Ok(n) => n,
+            Err(errstr) => {
+                cmdq_error!(item, "z-index {}", _s(errstr.as_ptr()));
+                return cmd_retval::CMD_RETURN_ERROR;
+            }
+        };
+        tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+
+        // The first pane that is tiled, or the one at the index: the pane goes before it.
+        let owp = tailq_foreach::<_, discr_zentry>(&raw mut (*w).z_index)
+            .map(NonNull::as_ptr)
+            .enumerate()
+            .find(|&(n, candidate)| !window_pane_is_floating(candidate) || n as u64 >= u64::from(z))
+            .map_or(null_mut(), |(_, candidate)| candidate);
+        cmd_join_pane_z_before(w, wp, owp);
+
+        notify_window(c"window-layout-changed", w);
+        server_redraw_window(w);
+
+        cmd_retval::CMD_RETURN_NORMAL
+    }
+}
 
 unsafe fn cmd_join_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
     unsafe {
@@ -66,6 +301,26 @@ unsafe fn cmd_join_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
         let dst_w = (*dst_wl).window;
         let dst_idx = (*dst_wl).idx;
         server_unzoom_window(dst_w);
+
+        if std::ptr::eq(cmd_get_entry(self_), &CMD_MOVE_PANE_ENTRY)
+            && ['P', 'z', 'X', 'Y', 'U', 'D', 'L', 'R']
+                .into_iter()
+                .any(|flag| args_has(args, flag))
+        {
+            if !window_pane_is_floating(dst_wp) {
+                cmdq_error!(item, "pane is not floating");
+                return cmd_retval::CMD_RETURN_ERROR;
+            }
+            let s = args_get(args, b'P');
+            if !s.is_null() {
+                return cmd_join_pane_place(item, dst_wl, dst_wp, &cstr_to_str(s));
+            }
+            let s = args_get(args, b'z');
+            if !s.is_null() {
+                return cmd_join_pane_zindex(item, dst_wl, dst_wp, s);
+            }
+            return cmd_join_pane_move(item, args, dst_wl, dst_wp);
+        }
 
         let src_wl = (*source).wl;
         let src_wp = (*source).wp;
