@@ -133,6 +133,13 @@ pub unsafe fn cmd_find_session_better(
     }
 }
 
+/// Can this session be usefully targeted?
+unsafe fn cmd_find_session_valid(s: *mut session) -> bool {
+    unsafe {
+        session_alive(s) && !(*s).curw.is_null() && !(*(*s).curw).window.is_null() && !(*(*(*s).curw).window).active.is_null()
+    }
+}
+
 pub unsafe fn cmd_find_best_session(
     slist: *const *mut session,
     ssize: u32,
@@ -144,12 +151,18 @@ pub unsafe fn cmd_find_best_session(
         let mut s = null_mut();
         if !slist.is_null() {
             for i in 0..ssize {
+                if !cmd_find_session_valid(*slist.add(i as usize)) {
+                    continue;
+                }
                 if cmd_find_session_better(*slist.add(i as usize), s, flags) != 0 {
                     s = *slist.add(i as usize);
                 }
             }
         } else {
             for s_loop in rb_foreach(&raw mut SESSIONS).map(std::ptr::NonNull::as_ptr) {
+                if !cmd_find_session_valid(s_loop) {
+                    continue;
+                }
                 if cmd_find_session_better(s_loop, s, flags) != 0 {
                     s = s_loop;
                 }
