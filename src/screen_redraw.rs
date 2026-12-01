@@ -41,18 +41,18 @@ pub unsafe fn screen_redraw_border_set(
     unsafe {
         let mut idx: u32 = 0;
 
-        if cell_type == cell_type::CELL_OUTSIDE && !(*w).fill_character.is_null() {
+        if cell_type == cell_type::CELL_NONE && !(*w).fill_character.is_null() {
             utf8_copy(&mut (*gc).data, (*w).fill_character);
             return;
         }
 
         match pane_lines {
             pane_lines::PANE_LINES_NUMBER => {
-                if cell_type == cell_type::CELL_OUTSIDE {
+                if cell_type == cell_type::CELL_NONE {
                     (*gc).attr |= grid_attr::GRID_ATTR_CHARSET;
                     utf8_set(
                         &mut (*gc).data,
-                        CELL_BORDERS[cell_type::CELL_OUTSIDE as usize],
+                        CELL_BORDERS[cell_type::CELL_NONE as usize],
                     );
                     return;
                 }
@@ -362,7 +362,7 @@ pub unsafe fn screen_redraw_type_of_cell(
             sy -= 1;
         }
         if px > sx || py > sy {
-            return cell_type::CELL_OUTSIDE;
+            return cell_type::CELL_NONE;
         }
 
         // Construct a bitmask of whether the cells to the left (bit 4), right,
@@ -440,18 +440,18 @@ pub unsafe fn screen_redraw_type_of_cell(
         // doesn't make sense (can't have a border cell with no others
         // connected).
         match borders {
-            15 => cell_type::CELL_JOIN,        // 1111, left right top bottom
-            14 => cell_type::CELL_BOTTOMJOIN,  // 1110, left right top
-            13 => cell_type::CELL_TOPJOIN,     // 1101, left right bottom
-            12 => cell_type::CELL_LEFTRIGHT,   // 1100, left right
-            11 => cell_type::CELL_RIGHTJOIN,   // 1011, left top bottom
-            10 => cell_type::CELL_BOTTOMRIGHT, // 1010, left top
-            9 => cell_type::CELL_TOPRIGHT,     // 1001, left bottom
-            7 => cell_type::CELL_LEFTJOIN,     // 0111, right top bottom
-            6 => cell_type::CELL_BOTTOMLEFT,   // 0110, right top
-            5 => cell_type::CELL_TOPLEFT,      // 0101, right bottom
-            3 => cell_type::CELL_TOPBOTTOM,    // 0011, top bottom
-            _ => cell_type::CELL_OUTSIDE,
+            15 => cell_type::CELL_LRUD, // 1111, left right top bottom
+            14 => cell_type::CELL_LRU,  // 1110, left right top
+            13 => cell_type::CELL_LRD,  // 1101, left right bottom
+            12 => cell_type::CELL_LR,   // 1100, left right
+            11 => cell_type::CELL_ULD,  // 1011, left top bottom
+            10 => cell_type::CELL_LU,   // 1010, left top
+            9 => cell_type::CELL_LD,    // 1001, left bottom
+            7 => cell_type::CELL_URD,   // 0111, right top bottom
+            6 => cell_type::CELL_RU,    // 0110, right top
+            5 => cell_type::CELL_RD,    // 0101, right bottom
+            3 => cell_type::CELL_UD,    // 0011, top bottom
+            _ => cell_type::CELL_NONE,
         }
     }
 }
@@ -477,7 +477,7 @@ pub unsafe fn screen_redraw_check_cell(
 
         // Outside the window.
         if px > sx || py > sy {
-            return cell_type::CELL_OUTSIDE;
+            return cell_type::CELL_NONE;
         }
 
         // Find the pane highest in the Z index at this point.
@@ -508,7 +508,7 @@ pub unsafe fn screen_redraw_check_cell(
             wp
         };
         if wp.is_null() {
-            return cell_type::CELL_OUTSIDE;
+            return cell_type::CELL_NONE;
         }
 
         // On the window border.
@@ -598,7 +598,7 @@ pub unsafe fn screen_redraw_check_cell(
             }
         }
 
-        cell_type::CELL_OUTSIDE
+        cell_type::CELL_NONE
     }
 }
 
@@ -1077,10 +1077,10 @@ unsafe fn screen_redraw_draw_border_arrows(
                     };
                     arrows = true;
                 }
-            } else if cell_type == cell_type::CELL_LEFTRIGHT
-                || (cell_type == cell_type::CELL_TOPJOIN
+            } else if cell_type == cell_type::CELL_LR
+                || (cell_type == cell_type::CELL_LRD
                     && border == screen_redraw_border_type::SCREEN_REDRAW_BORDER_BOTTOM)
-                || (cell_type == cell_type::CELL_BOTTOMJOIN
+                || (cell_type == cell_type::CELL_LRU
                     && border == screen_redraw_border_type::SCREEN_REDRAW_BORDER_TOP)
             {
                 arrows = true;
@@ -1096,10 +1096,10 @@ unsafe fn screen_redraw_draw_border_arrows(
                     };
                     arrows = true;
                 }
-            } else if cell_type == cell_type::CELL_TOPBOTTOM
-                || (cell_type == cell_type::CELL_LEFTJOIN
+            } else if cell_type == cell_type::CELL_UD
+                || (cell_type == cell_type::CELL_URD
                     && border == screen_redraw_border_type::SCREEN_REDRAW_BORDER_RIGHT)
-                || (cell_type == cell_type::CELL_RIGHTJOIN
+                || (cell_type == cell_type::CELL_ULD
                     && border == screen_redraw_border_type::SCREEN_REDRAW_BORDER_LEFT)
             {
                 arrows = true;
@@ -1138,7 +1138,7 @@ pub unsafe fn screen_redraw_draw_borders_cell(ctx: *mut screen_redraw_ctx, i: u3
             return;
         }
 
-        if wp.is_null() || cell_type == cell_type::CELL_OUTSIDE {
+        if wp.is_null() || cell_type == cell_type::CELL_NONE {
             if (*ctx).no_pane_gc_set == 0 {
                 let ft = format_create_defaults(null_mut(), c, s, (*s).curw, null_mut());
                 memcpy__(&raw mut (*ctx).no_pane_gc, &raw const GRID_DEFAULT_CELL);
@@ -1163,7 +1163,7 @@ pub unsafe fn screen_redraw_draw_borders_cell(ctx: *mut screen_redraw_ctx, i: u3
         };
         screen_redraw_border_set(w, wp, pane_lines, cell_type, &raw mut gc);
 
-        let isolates = cell_type == cell_type::CELL_TOPBOTTOM
+        let isolates = cell_type == cell_type::CELL_UD
             && (*c).flags.intersects(client_flag::UTF8)
             && tty_term_has((*tty).term, tty_code_code::TTYC_BIDI);
 

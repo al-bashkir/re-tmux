@@ -751,23 +751,24 @@ bitflags::bitflags! {
     }
 }
 
-/// Cell positions.
+/// Cell border characters. Border cells are named for the directions they connect to: U for up, D
+/// for down, L for left and R for right.
 #[repr(i32)]
-#[derive(Copy, Clone, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum cell_type {
     CELL_INSIDE = 0,
-    CELL_TOPBOTTOM = 1,
-    CELL_LEFTRIGHT = 2,
-    CELL_TOPLEFT = 3,
-    CELL_TOPRIGHT = 4,
-    CELL_BOTTOMLEFT = 5,
-    CELL_BOTTOMRIGHT = 6,
-    CELL_TOPJOIN = 7,
-    CELL_BOTTOMJOIN = 8,
-    CELL_LEFTJOIN = 9,
-    CELL_RIGHTJOIN = 10,
-    CELL_JOIN = 11,
-    CELL_OUTSIDE = 12,
+    CELL_UD = 1,
+    CELL_LR = 2,
+    CELL_RD = 3,
+    CELL_LD = 4,
+    CELL_RU = 5,
+    CELL_LU = 6,
+    CELL_LRD = 7,
+    CELL_LRU = 8,
+    CELL_URD = 9,
+    CELL_ULD = 10,
+    CELL_LRUD = 11,
+    CELL_NONE = 12,
     CELL_SCROLLBAR = 13,
 }
 
