@@ -1559,6 +1559,78 @@ unsafe fn redraw_draw(c: *mut client, wp: *mut window_pane, mut flags: i32) {
 }
 
 /// Draw a scene to client.
+/// Draw the prompt of a pane over its content: on the last row of the pane, or the first one when
+/// the status line is at the top. The positions are signed, as a pane can be partly outside the
+/// part of the window that the client shows.
+unsafe fn redraw_draw_pane_prompt(dctx: &redraw_draw_ctx, wp: *mut window_pane) {
+    unsafe {
+        let scene = dctx.scene;
+        let tty = &raw mut (*dctx.c).tty;
+
+        if (*wp).prompt.is_null() || (*wp).sx == 0 || (*wp).sy == 0 {
+            return;
+        }
+        let (ox, oy) = (scene.ox as i64, scene.oy as i64);
+        let (sx, sy) = (scene.sx as i64, scene.sy as i64);
+        let (xoff, wsx) = ((*wp).xoff as i64, (*wp).sx as i64);
+
+        let wy = if dctx.status_top {
+            (*wp).yoff as i64
+        } else {
+            (*wp).yoff as i64 + (*wp).sy as i64 - 1
+        };
+        if wy < oy || wy >= oy + sy {
+            return;
+        }
+        let line = wy - oy;
+        let cy = if dctx.status_top {
+            dctx.status_lines as i64 + line
+        } else {
+            line
+        };
+
+        if xoff + wsx <= ox || xoff >= ox + sx {
+            return;
+        }
+        let (offset, px) = if xoff < ox {
+            (ox - xoff, 0)
+        } else {
+            (0, xoff - ox)
+        };
+        let mut width = wsx - offset;
+        if px + width > sx {
+            width = sx - px;
+        }
+
+        let mut screen: screen = zeroed();
+        let mut ctx: screen_write_ctx = zeroed();
+        screen_init(&raw mut screen, (*wp).sx, 1, 0);
+        screen_write_start(&raw mut ctx, &raw mut screen);
+        let mut pdd = prompt_draw_data {
+            ctx: &raw mut ctx,
+            cursor_x: &raw mut (*wp).prompt_cx,
+            area_x: 0,
+            area_width: (*wp).sx,
+            prompt_line: 0,
+        };
+        prompt_draw((*wp).prompt, &mut pdd);
+        screen_write_stop(&raw mut ctx);
+
+        // The first cell of the screen to draw, the line, the width, then where on the tty.
+        tty_draw_line(
+            tty,
+            &raw mut screen,
+            offset as u32,
+            0,
+            width as u32,
+            px as u32,
+            cy as u32,
+            null(),
+        );
+        screen_free(&raw mut screen);
+    }
+}
+
 unsafe fn redraw_draw_scene(
     c: *mut client,
     wp: *mut window_pane,
@@ -1627,6 +1699,18 @@ unsafe fn redraw_draw_scene(
             redraw_draw_pane_lines(&mut dctx, wp, flags);
         } else {
             redraw_draw_lines(&mut dctx, flags);
+        }
+
+        if flags & REDRAW_PANE != 0 {
+            if !wp.is_null() {
+                redraw_draw_pane_prompt(&dctx, wp);
+            } else {
+                for pane in tailq_foreach::<_, discr_entry>(panes).map(NonNull::as_ptr) {
+                    if window_pane_is_visible(pane) {
+                        redraw_draw_pane_prompt(&dctx, pane);
+                    }
+                }
+            }
         }
 
         if flags & REDRAW_STATUS != 0 {

@@ -1279,6 +1279,8 @@ unsafe fn window_pane_destroy(wp: *mut window_pane) {
         window_pane_wait_finish(wp);
         spawn_editor_finish(wp);
 
+        window_pane_clear_prompt(wp);
+
         window_pane_free_modes(wp);
         free((*wp).searchstr as _);
 
@@ -1533,6 +1535,110 @@ pub unsafe fn window_pane_reset_mode_all(wp: *mut window_pane) {
         while !tailq_empty(&raw mut (*wp).modes) {
             window_pane_reset_mode(wp);
         }
+    }
+}
+
+/// Open a prompt owned by a pane, drawn over the pane instead of the status line. `c` is the
+/// client that opens it (the callbacks get the client that types).
+pub unsafe fn window_pane_set_prompt<T>(
+    wp: *mut window_pane,
+    c: *mut client,
+    fs: *mut cmd_find_state,
+    msg: *const u8,
+    input: *const u8,
+    inputcb: unsafe fn(*mut client, NonNull<T>, *const u8, prompt_key_result) -> prompt_result,
+    freecb: unsafe fn(NonNull<T>),
+    data: *mut T,
+    flags: prompt_flags,
+    prompt_type: prompt_type,
+) {
+    unsafe {
+        let s = if c.is_null() { null_mut() } else { (*c).session };
+
+        window_pane_clear_prompt(wp);
+
+        let mut pd = prompt_create_data::new();
+        prompt_set_options(&mut pd, s);
+        pd.fs = fs;
+        pd.prompt = msg;
+        pd.input = input;
+        pd.type_ = prompt_type;
+        pd.flags = flags;
+        pd.set_callbacks(inputcb, freecb, data);
+        (*wp).prompt = prompt_create(&pd);
+        (*wp).flags |= window_pane_flags::PANE_REDRAW;
+
+        prompt_incremental_start((*wp).prompt, c);
+    }
+}
+
+/// Close a pane prompt.
+pub unsafe fn window_pane_clear_prompt(wp: *mut window_pane) {
+    unsafe {
+        let prompt = (*wp).prompt;
+
+        if prompt.is_null() {
+            return;
+        }
+        // The free callback runs with no prompt on the pane.
+        (*wp).prompt = null_mut();
+        prompt_free(prompt);
+        (*wp).flags |= window_pane_flags::PANE_REDRAW;
+    }
+}
+
+/// Does this pane have an open prompt?
+pub unsafe fn window_pane_has_prompt(wp: *mut window_pane) -> bool {
+    unsafe { !(*wp).prompt.is_null() }
+}
+
+/// Replace the message and input of an open pane prompt.
+pub unsafe fn window_pane_update_prompt(wp: *mut window_pane, msg: *const u8, input: *const u8) {
+    unsafe {
+        if !(*wp).prompt.is_null() {
+            prompt_update((*wp).prompt, msg, input);
+            (*wp).flags |= window_pane_flags::PANE_REDRAW;
+        }
+    }
+}
+
+/// Pass a key to a pane prompt. `c` is the client that types: the callback gets it. The prompt or
+/// the pane can be freed by the callback.
+pub unsafe fn window_pane_prompt_key(
+    wp: *mut window_pane,
+    c: *mut client,
+    key: key_code,
+) -> prompt_key_result {
+    unsafe {
+        let prompt = (*wp).prompt;
+        if prompt.is_null() {
+            return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
+        }
+        let wp_id = (*wp).id;
+        let alive = prompt_alive(prompt);
+        let mut redraw = false;
+
+        let result = if KEYC_IS_MOUSE(key) {
+            // The mouse is for the prompt in a later commit of this series: it is dropped here.
+            prompt_key_result::PROMPT_KEY_NOT_HANDLED
+        } else {
+            prompt_key(prompt, c, key, &mut redraw)
+        };
+
+        let wp = window_pane_find_by_id(wp_id);
+        if wp.is_null() {
+            return result;
+        }
+
+        // Only an explicit close or the prompt marking itself closed ends it; cursor movement
+        // and editing keep it open.
+        if alive.get() && (result == prompt_key_result::PROMPT_KEY_CLOSE || prompt_closed(prompt)) {
+            window_pane_clear_prompt(wp);
+        }
+        if redraw || !alive.get() {
+            (*wp).flags |= window_pane_flags::PANE_REDRAW;
+        }
+        result
     }
 }
 

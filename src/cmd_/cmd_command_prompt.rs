@@ -17,8 +17,8 @@ pub static CMD_COMMAND_PROMPT_ENTRY: cmd_entry = cmd_entry {
     name: "command-prompt",
     alias: None,
 
-    args: args_parse::new("1CbeFiklI:Np:t:T:", 0, 1, Some(cmd_command_prompt_args_parse)),
-    usage: "[-1CbeFiklN] [-I inputs] [-p prompts] [-t target-client] [-T prompt-type] [template]",
+    args: args_parse::new("1CbeFiklI:NPp:t:T:", 0, 1, Some(cmd_command_prompt_args_parse)),
+    usage: "[-1CbeFiklNP] [-I inputs] [-p prompts] [-t target-client] [-T prompt-type] [template]",
 
     flags: cmd_flag::CMD_CLIENT_TFLAG,
     exec: cmd_command_prompt_exec,
@@ -38,6 +38,9 @@ struct cmd_command_prompt_cdata<'a> {
 
     flags: prompt_flags,
     prompt_type: prompt_type,
+
+    /// The id of the pane that has the prompt (-P): the pane is looked up when it is used.
+    wp_id: Option<u32>,
 
     prompts: *mut cmd_command_prompt_prompt,
     count: u32,
@@ -69,8 +72,14 @@ unsafe fn cmd_command_prompt_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
         let count = args_count(args);
         let mut wait = !args_has(args, 'b');
         let mut space = 1;
+        let wp = (*target).wp;
+        let pane = args_has(args, 'P');
 
-        if !(*tc).prompt.is_null() {
+        if pane {
+            if wp.is_null() || window_pane_has_prompt(wp) {
+                return cmd_retval::CMD_RETURN_NORMAL;
+            }
+        } else if !(*tc).prompt.is_null() {
             return cmd_retval::CMD_RETURN_NORMAL;
         }
         if args_has(args, 'i') {
@@ -80,6 +89,9 @@ unsafe fn cmd_command_prompt_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
         let mut cdata: Box<cmd_command_prompt_cdata> = Box::default();
         if wait {
             cdata.item = item;
+        }
+        if pane {
+            cdata.wp_id = Some((*wp).id);
         }
         cdata.state =
             args_make_commands_prepare(self_, item, 0, c!("%1"), wait, args_has(args, 'F'));
@@ -173,19 +185,38 @@ unsafe fn cmd_command_prompt_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
             cdata.flags |= prompt_flags::PROMPT_NOFREEZE;
         }
 
+        if pane {
+            cdata.flags |= prompt_flags::PROMPT_ISPANE;
+        }
         let flags = cdata.flags;
         let prompt_type = cdata.prompt_type;
-        status_prompt_set(
-            tc,
-            target,
-            (*cdata.prompts).prompt,
-            (*cdata.prompts).input,
-            cmd_command_prompt_callback,
-            cmd_command_prompt_free,
-            Box::into_raw(cdata),
-            flags,
-            prompt_type,
-        );
+        let (prompt, input) = ((*cdata.prompts).prompt, (*cdata.prompts).input);
+        if pane {
+            window_pane_set_prompt(
+                wp,
+                tc,
+                target,
+                prompt,
+                input,
+                cmd_command_prompt_callback,
+                cmd_command_prompt_free,
+                Box::into_raw(cdata),
+                flags,
+                prompt_type,
+            );
+        } else {
+            status_prompt_set(
+                tc,
+                target,
+                prompt,
+                input,
+                cmd_command_prompt_callback,
+                cmd_command_prompt_free,
+                Box::into_raw(cdata),
+                flags,
+                prompt_type,
+            );
+        }
 
         if !wait {
             return cmd_retval::CMD_RETURN_NORMAL;
@@ -218,7 +249,15 @@ unsafe fn cmd_command_prompt_callback(
                 (*cdata).current += 1;
                 if (*cdata).current != (*cdata).count {
                     let prompt = (*cdata).prompts.add((*cdata).current as usize);
-                    status_prompt_update(c, (*prompt).prompt, (*prompt).input);
+                    match (*cdata).wp_id {
+                        Some(wp_id) => {
+                            let wp = window_pane_find_by_id(wp_id);
+                            if !wp.is_null() {
+                                window_pane_update_prompt(wp, (*prompt).prompt, (*prompt).input);
+                            }
+                        }
+                        None => status_prompt_update(c, (*prompt).prompt, (*prompt).input),
+                    }
                     return prompt_result::PROMPT_CONTINUE;
                 }
             }

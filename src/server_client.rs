@@ -1643,6 +1643,29 @@ unsafe fn server_client_handle_key0(
                     prompt_key_result::PROMPT_KEY_NOT_HANDLED | prompt_key_result::PROMPT_KEY_MOVE => (),
                 }
             }
+
+            // A prompt of a pane: the active pane first, else a visible pane that has one. The
+            // keys of a read-only client never get here.
+            let w = (*(*s).curw).window;
+            let mut wp = (*w).active;
+            if wp.is_null() || !window_pane_has_prompt(wp) {
+                wp = tailq_foreach::<_, discr_entry>(&raw mut (*w).panes)
+                    .map(NonNull::as_ptr)
+                    .find(|&loop_| window_pane_has_prompt(loop_) && window_pane_is_visible(loop_))
+                    .unwrap_or(null_mut());
+            }
+            if !wp.is_null() && window_pane_has_prompt(wp) && window_pane_is_visible(wp) {
+                match window_pane_prompt_key(wp, c, (*event).key) {
+                    prompt_key_result::PROMPT_KEY_HANDLED
+                    | prompt_key_result::PROMPT_KEY_CLOSE
+                    | prompt_key_result::PROMPT_KEY_MOVE => return 0,
+                    prompt_key_result::PROMPT_KEY_NOT_HANDLED => {
+                        if KEYC_IS_MOUSE((*event).key) {
+                            return 0;
+                        }
+                    }
+                }
+            }
         }
 
         // Add the key to the queue so it happens after any commands queued by previous keys.
@@ -1947,6 +1970,52 @@ pub unsafe fn server_client_check_pane_buffer(wp: *mut window_pane) {
     }
 }
 
+/// Move the cursor for the prompt of a pane. Returns false if the pane has no prompt. The cursor
+/// of the pane is off; it is on only when the cursor of the prompt can be seen.
+unsafe fn server_client_prompt_cursor(
+    c: *mut client,
+    wp: *mut window_pane,
+    mode: &mut mode_flag,
+    cx: &mut u32,
+    cy: &mut u32,
+) -> bool {
+    unsafe {
+        let tty = &raw mut (*c).tty;
+        let (mut ox, mut oy, mut sx, mut sy) = (0, 0, 0, 0);
+
+        if !window_pane_has_prompt(wp) {
+            return false;
+        }
+        *mode &= !mode_flag::MODE_CURSOR;
+
+        // The positions are signed: a floating pane can be partly outside the window.
+        tty_window_offset(tty, &raw mut ox, &raw mut oy, &raw mut sx, &raw mut sy);
+        let (ox, oy, sx, sy) = (ox as i64, oy as i64, sx as i64, sy as i64);
+        let py = if status_at_line(c) == 0 {
+            (*wp).yoff as i64
+        } else {
+            (*wp).yoff as i64 + (*wp).sy as i64 - 1
+        };
+        let px = (*wp).xoff as i64 + (*wp).prompt_cx as i64;
+        if px < ox || px > ox + sx || py < oy || py > oy + sy {
+            return true;
+        }
+
+        *cx = (px - ox) as u32;
+        *cy = (py - oy) as u32;
+
+        // The cursor must not be under a floating pane (the ranges are in window positions).
+        let r = window_visible_ranges(wp, px as u32, py as u32, 1, None);
+        if window_position_is_visible(Some(&r), px as u32) {
+            if status_at_line(c) == 0 {
+                *cy += status_line_size(c);
+            }
+            *mode |= mode_flag::MODE_CURSOR;
+        }
+        true
+    }
+}
+
 /// Update cursor position and mode settings. The scroll region and attributes
 /// are cleared when idle (waiting for an event) as this is the most likely time
 /// a user may interrupt tmux, for example with ~^Z in ssh(1). This is a
@@ -1964,6 +2033,7 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
         let mut mode = mode_flag::empty();
         let mut pane_mode = mode_flag::empty();
         let mut cursor;
+        let mut prompt = false;
 
         let mut cx = 0;
         let mut cy = 0;
@@ -2006,8 +2076,11 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
 
         // Move cursor to pane cursor and offset.
         if !(*c).prompt.is_null() {
+            prompt = true;
             (cx, cy) = status_prompt_cursor(c);
         } else if !wp.is_null() && (*c).overlay_draw.is_none() {
+            prompt = server_client_prompt_cursor(c, wp, &mut mode, &mut cx, &mut cy);
+            if !prompt {
             cursor = 0;
             pane_mode = (*wp).base.mode;
 
@@ -2038,6 +2111,7 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
             }
             if pane_mode.intersects(mode_flag::MODE_SYNC) || cursor == 0 {
                 mode &= !mode_flag::MODE_CURSOR;
+            }
             }
         } else if (*c).overlay_mode.is_none() || s.is_null() {
             mode &= !mode_flag::MODE_CURSOR;
@@ -2073,7 +2147,7 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
         }
 
         // Clear bracketed paste mode if at the prompt.
-        if (*c).overlay_draw.is_none() && !(*c).prompt.is_null() {
+        if (*c).overlay_draw.is_none() && prompt {
             mode &= !mode_flag::MODE_BRACKETPASTE;
         }
 

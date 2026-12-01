@@ -1398,6 +1398,9 @@ struct window_pane {
     searchstr: *mut u8,
     searchregex: i32,
 
+    prompt: *mut prompt,
+    prompt_cx: u32,
+
     border_gc_set: i32,
     border_gc: grid_cell,
     active_border_gc_set: i32,
