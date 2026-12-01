@@ -309,8 +309,9 @@ const SESSION_NAME_FORBID: &str = ":.";
 )]
 const SESSION_NAME_FORBID_EXT: &str = ":.#";
 
-/// Minimum layout cell size, NOT including border lines.
+/// Minimum and maximum layout cell size, NOT including border lines.
 const PANE_MINIMUM: u32 = 1;
+const PANE_MAXIMUM: u32 = 10_000;
 
 /// Automatic name refresh interval, in microseconds. Must be < 1 second.
 const NAME_INTERVAL: libc::suseconds_t = 500000;

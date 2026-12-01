@@ -688,6 +688,84 @@ pub unsafe fn layout_resize_pane_to(wp: *mut window_pane, type_: layout_type, ne
     }
 }
 
+/// Resize a floating pane to an absolute size.
+pub unsafe fn layout_resize_floating_pane_to(
+    wp: *mut window_pane,
+    type_: layout_type,
+    size: u32,
+    cause: *mut *mut u8,
+) {
+    unsafe {
+        let lc = (*wp).layout_cell;
+
+        if (*lc).flags & LAYOUT_CELL_FLOATING == 0 {
+            *cause = xstrdup_(c"pane is not floating").as_ptr();
+            return;
+        }
+
+        if !(PANE_MINIMUM..=PANE_MAXIMUM).contains(&size) {
+            *cause = xstrdup_(c"size is too big or too small").as_ptr();
+            return;
+        }
+
+        if type_ == layout_type::LAYOUT_TOPBOTTOM {
+            (*lc).sy = size;
+        } else {
+            (*lc).sx = size;
+        }
+    }
+}
+
+/// Resize a floating pane relative to its current size. With `opposite` the top left corner moves
+/// by the change too (the size grows to the left or the top).
+pub unsafe fn layout_resize_floating_pane(
+    wp: *mut window_pane,
+    type_: layout_type,
+    change: i32,
+    opposite: bool,
+    cause: *mut *mut u8,
+) {
+    unsafe {
+        let lc = (*wp).layout_cell;
+
+        if (*lc).flags & LAYOUT_CELL_FLOATING == 0 {
+            *cause = xstrdup_(c"pane is not floating").as_ptr();
+            return;
+        }
+
+        let topbottom = type_ == layout_type::LAYOUT_TOPBOTTOM;
+        let (size, off) = if topbottom {
+            ((*lc).sy, (*lc).yoff)
+        } else {
+            ((*lc).sx, (*lc).xoff)
+        };
+
+        // C adds a signed change to an unsigned size and relies on the wrap to give a size that is
+        // too big; the sums are made in 64 bits here.
+        let new_size = size as i64 + change as i64;
+        let new_off = if opposite {
+            i32::try_from(off as i64 - change as i64).ok()
+        } else {
+            Some(off)
+        };
+        let (Some(new_off), true) = (
+            new_off,
+            (PANE_MINIMUM as i64..=PANE_MAXIMUM as i64).contains(&new_size),
+        ) else {
+            *cause = xstrdup_(c"change is too big or too small").as_ptr();
+            return;
+        };
+
+        if topbottom {
+            (*lc).sy = new_size as u32;
+            (*lc).yoff = new_off;
+        } else {
+            (*lc).sx = new_size as u32;
+            (*lc).xoff = new_off;
+        }
+    }
+}
+
 pub unsafe fn layout_resize_layout(
     w: *mut window,
     lc: *mut layout_cell,
@@ -1549,6 +1627,15 @@ pub unsafe fn layout_get_floating_cell(
                 (*w).last_new_pane_y as i32 + 2
             };
             (*w).last_new_pane_y = oy as u32;
+        }
+
+        if !(PANE_MINIMUM as i32..=PANE_MAXIMUM as i32).contains(&sx) {
+            *cause = xstrdup_(c"invalid width").as_ptr();
+            return null_mut();
+        }
+        if !(PANE_MINIMUM as i32..=PANE_MAXIMUM as i32).contains(&sy) {
+            *cause = xstrdup_(c"invalid height").as_ptr();
+            return null_mut();
         }
 
         layout_floating_pane(w, sx as u32, sy as u32, ox, oy)

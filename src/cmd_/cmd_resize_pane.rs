@@ -19,8 +19,8 @@ pub static CMD_RESIZE_PANE_ENTRY: cmd_entry = cmd_entry {
     name: "resize-pane",
     alias: Some("resizep"),
 
-    args: args_parse::new("DLMRTt:Ux:y:Z", 0, 1, None),
-    usage: "[-DLMRTUZ] [-x width] [-y height] [-t target-pane] [adjustment]",
+    args: args_parse::new("D::L::MR::Tt:U::x:y:Z", 0, 1, None),
+    usage: "[-MTZ] [-U lines] [-D lines] [-L columns] [-R columns] [-x width] [-y height] [-t target-pane]",
 
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
 
@@ -36,8 +36,8 @@ unsafe fn cmd_resize_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
         let wp = (*target).wp;
         let wl = (*target).wl;
         let w = (*wl).window;
+        let lc = (*wp).layout_cell;
         let mut cause: *mut u8 = null_mut();
-        let mut adjust;
         let x: i32;
         let mut y: i32;
         let gd = (*wp).base.grid;
@@ -46,12 +46,12 @@ unsafe fn cmd_resize_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
             if !tailq_empty(&raw mut (*wp).modes) {
                 return cmd_retval::CMD_RETURN_NORMAL;
             }
-            adjust = screen_size_y(&raw mut (*wp).base) - 1 - (*wp).base.cy;
-            if adjust > (*gd).hsize {
-                adjust = (*gd).hsize;
+            let mut lines = screen_size_y(&raw mut (*wp).base) - 1 - (*wp).base.cy;
+            if lines > (*gd).hsize {
+                lines = (*gd).hsize;
             }
-            grid_remove_history(gd, adjust);
-            (*wp).base.cy += adjust;
+            grid_remove_history(gd, lines);
+            (*wp).base.cy += lines;
             (*wp).flags |= window_pane_flags::PANE_REDRAW;
             return cmd_retval::CMD_RETURN_NORMAL;
         }
@@ -71,18 +71,6 @@ unsafe fn cmd_resize_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
         }
         server_unzoom_window(w);
 
-        let adjust = if args_count(args) == 0 {
-            1
-        } else {
-            match strtonum(args_string(args, 0), 1, i32::MAX) {
-                Ok(n) => n,
-                Err(errstr) => {
-                    cmdq_error!(item, "adjustment {}", _s(errstr.as_ptr()));
-                    return cmd_retval::CMD_RETURN_ERROR;
-                }
-            }
-        };
-
         if args_has(args, 'x') {
             x = args_percentage(
                 args,
@@ -97,7 +85,21 @@ unsafe fn cmd_resize_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
                 free_(cause);
                 return cmd_retval::CMD_RETURN_ERROR;
             }
-            layout_resize_pane_to(wp, layout_type::LAYOUT_LEFTRIGHT, x as u32);
+            if window_pane_is_floating(wp) {
+                layout_resize_floating_pane_to(
+                    wp,
+                    layout_type::LAYOUT_LEFTRIGHT,
+                    x as u32,
+                    &raw mut cause,
+                );
+                if !cause.is_null() {
+                    cmdq_error!(item, "size {}", _s(cause));
+                    free_(cause);
+                    return cmd_retval::CMD_RETURN_ERROR;
+                }
+            } else {
+                layout_resize_pane_to(wp, layout_type::LAYOUT_LEFTRIGHT, x as u32);
+            }
         }
         if args_has(args, 'y') {
             y = args_percentage(
@@ -128,19 +130,71 @@ unsafe fn cmd_resize_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
                 }
                 Ok(pane_status::PANE_STATUS_OFF) | Err(_) => (),
             }
-            layout_resize_pane_to(wp, layout_type::LAYOUT_TOPBOTTOM, y as u32);
+            if window_pane_is_floating(wp) {
+                layout_resize_floating_pane_to(
+                    wp,
+                    layout_type::LAYOUT_TOPBOTTOM,
+                    y as u32,
+                    &raw mut cause,
+                );
+                if !cause.is_null() {
+                    cmdq_error!(item, "size {}", _s(cause));
+                    free_(cause);
+                    return cmd_retval::CMD_RETURN_ERROR;
+                }
+            } else {
+                layout_resize_pane_to(wp, layout_type::LAYOUT_TOPBOTTOM, y as u32);
+            }
         }
 
-        if args_has(args, 'L') {
-            layout_resize_pane(wp, layout_type::LAYOUT_LEFTRIGHT, -(adjust as i32), 1);
-        } else if args_has(args, 'R') {
-            layout_resize_pane(wp, layout_type::LAYOUT_LEFTRIGHT, adjust as i32, 1);
-        } else if args_has(args, 'U') {
-            layout_resize_pane(wp, layout_type::LAYOUT_TOPBOTTOM, -(adjust as i32), 1);
-        } else if args_has(args, 'D') {
-            layout_resize_pane(wp, layout_type::LAYOUT_TOPBOTTOM, adjust as i32, 1);
+        for &flag in b"UDLR" {
+            if !args_has(args, flag as char) {
+                continue;
+            }
+
+            let mut argval = args_get(args, flag);
+            if argval.is_null() {
+                argval = c!("1");
+            }
+
+            let mut adjust = match strtonum(argval, i32::MIN, i32::MAX) {
+                Ok(n) => n,
+                Err(errstr) => {
+                    cmdq_error!(item, "adjustment {}", _s(errstr.as_ptr()));
+                    return cmd_retval::CMD_RETURN_ERROR;
+                }
+            };
+
+            let type_ = if flag == b'L' || flag == b'R' {
+                layout_type::LAYOUT_LEFTRIGHT
+            } else {
+                layout_type::LAYOUT_TOPBOTTOM
+            };
+
+            if window_pane_is_floating(wp) {
+                let opposite = flag == b'L' || flag == b'U';
+
+                layout_resize_floating_pane(wp, type_, adjust, opposite, &raw mut cause);
+                if !cause.is_null() {
+                    cmdq_error!(item, "adjustment {}", _s(cause));
+                    free_(cause);
+                    return cmd_retval::CMD_RETURN_ERROR;
+                }
+            } else {
+                if flag == b'L' || flag == b'U' {
+                    // C negates an int that can be INT_MIN.
+                    adjust = adjust.wrapping_neg();
+                }
+                layout_resize_pane(wp, type_, adjust, 1);
+            }
         }
-        server_redraw_window((*wl).window);
+
+        if !(*lc).parent.is_null() {
+            layout_fix_offsets(w);
+        }
+        layout_fix_panes(w, null_mut());
+        notify_window(c"window-layout-changed", w);
+        server_redraw_window(w);
     }
 
     cmd_retval::CMD_RETURN_NORMAL
