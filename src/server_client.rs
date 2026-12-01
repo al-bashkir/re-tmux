@@ -2295,13 +2295,13 @@ pub unsafe fn server_client_check_redraw(c: *mut client) {
                 }
             }
         }
-        if needed
-            && ({
-                left = EVBUFFER_LENGTH((*tty).out);
-                left != 0
-            })
-        {
-            // log_debug("%s: redraw deferred (%zu left)", (*c).name, left);
+        left = EVBUFFER_LENGTH((*tty).out);
+        if needed && (left != 0 || (*tty).flags.intersects(tty_flags::TTY_BLOCK)) {
+            if left != 0 {
+                log_debug!("{}: redraw deferred ({} left)", _s((*c).name), left);
+            } else {
+                log_debug!("{}: redraw deferred (blocked)", _s((*c).name));
+            }
             if !evtimer_initialized(&raw mut EV) {
                 evtimer_set_no_args(&raw mut EV, server_client_redraw_timer);
             }
