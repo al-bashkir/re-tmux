@@ -1202,7 +1202,7 @@ pub unsafe fn format_cb_pane_at_top(ft: *mut format_tree) -> format_table_type {
             (*wp).yoff == 0
         };
 
-        format!("{flag}").into()
+        if flag { "1" } else { "0" }.into()
     }
 }
 
@@ -1223,7 +1223,7 @@ pub unsafe fn format_cb_pane_at_bottom(ft: *mut format_tree) -> format_table_typ
             bottom == (*w).sy as i64
         };
 
-        format!("{flag}").into()
+        if flag { "1" } else { "0" }.into()
     }
 }
 
