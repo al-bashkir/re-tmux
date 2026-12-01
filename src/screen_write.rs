@@ -279,29 +279,61 @@ unsafe fn screen_write_visible_ranges(
     }
 }
 
-/// Redraw all visible cells on a line.
+/// Is this cell a single ASCII character?
+fn screen_write_cell_is_single(gc: &grid_cell) -> bool {
+    gc.data.width == 1
+        && gc.data.size == 1
+        && gc.data.data[0] >= 0x20
+        && gc.data.data[0] != 0x7f
+        && !gc
+            .flags
+            .intersects(grid_flag::CLEARED | grid_flag::PADDING | grid_flag::TAB)
+}
+
+/// Redraw all visible cells on a line. A range of more than one cell, or a cell that is not plain
+/// ASCII (a tab, a wide character), is drawn as a line.
 unsafe fn screen_write_redraw_line(ctx: *mut screen_write_ctx, ttyctx: *mut tty_ctx, yy: u32) {
     unsafe {
         let s = (*ctx).s;
+        let sx = screen_size_x(s);
         let mut gc: grid_cell = zeroed();
         let mut ngc: grid_cell = zeroed();
 
-        for (cx, nx) in screen_write_visible_ranges(ctx, 0, yy, screen_size_x(s)) {
-            for cx in cx..(cx + nx) {
-                grid_view_get_cell((*s).grid, cx, yy, &raw mut gc);
-                // C ignores that there may be no selection (ngc is not set then).
-                if gc.flags.intersects(grid_flag::SELECTED)
-                    && screen_select_cell(s, &raw mut ngc, &raw const gc)
-                {
-                    (*ttyctx).cell = &raw const ngc;
-                } else {
-                    (*ttyctx).cell = &raw const gc;
-                }
+        if (*s).mode.intersects(mode_flag::MODE_SYNC) {
+            return;
+        }
 
-                (*ttyctx).ocx = cx;
-                (*ttyctx).ocy = yy;
-                tty_write(tty_cmd_cell, ttyctx);
+        for (cx, nx) in screen_write_visible_ranges(ctx, 0, yy, sx) {
+            if cx >= sx {
+                continue;
             }
+            let n = nx.min(sx - cx);
+            if n == 0 {
+                continue;
+            }
+            (*ttyctx).ocx = cx;
+            (*ttyctx).ocy = yy;
+            (*ttyctx).data = tty_ctx_data::N(n);
+
+            if n != 1 {
+                tty_write(tty_cmd_redrawline, ttyctx);
+                continue;
+            }
+
+            grid_view_get_cell((*s).grid, cx, yy, &raw mut gc);
+            if !screen_write_cell_is_single(&gc) {
+                tty_write(tty_cmd_redrawline, ttyctx);
+                continue;
+            }
+            // C ignores that there may be no selection (ngc is not set then).
+            if gc.flags.intersects(grid_flag::SELECTED)
+                && screen_select_cell(s, &raw mut ngc, &raw const gc)
+            {
+                (*ttyctx).cell = &raw const ngc;
+            } else {
+                (*ttyctx).cell = &raw const gc;
+            }
+            tty_write(tty_cmd_cell, ttyctx);
         }
     }
 }

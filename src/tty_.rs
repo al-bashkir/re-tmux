@@ -2586,6 +2586,38 @@ pub unsafe fn tty_cmd_cells(tty: *mut tty, ctx: *const tty_ctx) {
     }
 }
 
+/// Redraw a line of `ctx.data.n()` cells of the pane from `ocx,ocy` as a line, the cells that are
+/// on the client and not under an overlay.
+pub unsafe fn tty_cmd_redrawline(tty: *mut tty, ctx: *const tty_ctx) {
+    unsafe {
+        let (mut i, mut x, mut rx, mut ry) = (0, 0, 0, 0);
+
+        if tty_clamp_line(
+            tty,
+            ctx,
+            (*ctx).ocx,
+            (*ctx).ocy,
+            (*ctx).data.n(),
+            &raw mut i,
+            &raw mut x,
+            &raw mut rx,
+            &raw mut ry,
+        ) {
+            tty_draw_line_visible(
+                tty,
+                (*ctx).s,
+                (*ctx).ocx + i,
+                (*ctx).ocy,
+                rx,
+                x,
+                ry,
+                &raw const (*ctx).defaults,
+                (*ctx).palette,
+            );
+        }
+    }
+}
+
 pub unsafe fn tty_cmd_setselection(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
         if let tty_ctx_data::Sel { clip, data, size } = (*ctx).data {
