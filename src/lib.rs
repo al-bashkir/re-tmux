@@ -1175,7 +1175,6 @@ struct screen_redraw_ctx {
     statuslines: u32,
     statustop: i32,
 
-    pane_status: pane_status,
     pane_lines: pane_lines,
 
     pane_scrollbars: i32,
@@ -1576,6 +1575,8 @@ enum pane_status {
     PANE_STATUS_OFF,
     PANE_STATUS_TOP,
     PANE_STATUS_BOTTOM,
+    PANE_STATUS_TOP_FLOATING,
+    PANE_STATUS_BOTTOM_FLOATING,
 }
 
 /// Pane scrollbars option.

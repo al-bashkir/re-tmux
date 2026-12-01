@@ -43,7 +43,8 @@ static OPTIONS_TABLE_CURSOR_STYLE_LIST: [&str; 7] = [
 ];
 static OPTIONS_TABLE_PANE_SCROLLBARS_LIST: [&str; 3] = ["off", "modal", "on"];
 static OPTIONS_TABLE_PANE_SCROLLBARS_POSITION_LIST: [&str; 2] = ["right", "left"];
-static OPTIONS_TABLE_PANE_STATUS_LIST: [&str; 3] = ["off", "top", "bottom"];
+static OPTIONS_TABLE_PANE_STATUS_LIST: [&str; 5] =
+    ["off", "top", "bottom", "top-floating", "bottom-floating"];
 static OPTIONS_TABLE_PANE_BORDER_INDICATORS_LIST: [&str; 4] = ["off", "colour", "arrows", "both"];
 static OPTIONS_TABLE_PANE_BORDER_LINES_LIST: [&str; 6] =
     ["single", "double", "heavy", "simple", "number", "spaces"];
@@ -1469,7 +1470,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 222] = [
     options_table_entry {
         name: "pane-border-status",
         type_: options_table_type::OPTIONS_TABLE_CHOICE,
-        scope: OPTIONS_TABLE_WINDOW,
+        scope: OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE,
         choices: &OPTIONS_TABLE_PANE_STATUS_LIST,
         default_num: pane_status::PANE_STATUS_OFF as i64,
         text: c!("Position of the pane status lines."),

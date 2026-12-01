@@ -1198,8 +1198,7 @@ pub unsafe fn format_cb_pane_at_top(ft: *mut format_tree) -> format_table_type {
             return format_table_type::None;
         }
 
-        let w = (*wp).window;
-        let status = i64::from(window_get_pane_status(w));
+        let status = i64::from(window_pane_get_pane_status(wp));
         let flag = if status == pane_status::PANE_STATUS_TOP as i64 {
             (*wp).yoff == 1
         } else {
@@ -1219,7 +1218,7 @@ pub unsafe fn format_cb_pane_at_bottom(ft: *mut format_tree) -> format_table_typ
         }
 
         let w = (*wp).window;
-        let status = i64::from(window_get_pane_status(w));
+        let status = i64::from(window_pane_get_pane_status(wp));
         let bottom =(*wp).yoff as i64 + (*wp).sy as i64;
         let flag = if status == pane_status::PANE_STATUS_BOTTOM as i64 {
             bottom == (*w).sy as i64 - 1

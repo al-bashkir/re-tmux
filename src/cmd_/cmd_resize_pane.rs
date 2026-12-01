@@ -128,7 +128,7 @@ unsafe fn cmd_resize_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
                         y += 1;
                     }
                 }
-                Ok(pane_status::PANE_STATUS_OFF) | Err(_) => (),
+                _ => (),
             }
             if window_pane_is_floating(wp) {
                 layout_resize_floating_pane_to(

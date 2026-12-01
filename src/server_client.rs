@@ -609,7 +609,7 @@ unsafe fn server_client_check_mouse_in_pane(
 
         let sb = options_get_number_(wo, "pane-scrollbars") as i32;
         let sb_pos = options_get_number_(wo, "pane-scrollbars-position") as i32;
-        let pane_status = window_get_pane_status(w);
+        let pane_status = window_pane_get_pane_status(wp);
 
         // Positions are signed (like the ints of C): a border can be at -1.
         let (xoff, yoff) = ((*wp).xoff as i64, (*wp).yoff as i64);

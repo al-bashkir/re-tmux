@@ -125,7 +125,7 @@ pub unsafe fn screen_redraw_pane_border(
         let (px, py) = (px as i64, py as i64);
         let ex = xoff + sx;
         let ey = yoff + sy;
-        let pane_status = (*ctx).pane_status;
+        let pane_status = pane_status::try_from(window_pane_get_pane_status(wp)).unwrap();
         let pane_scrollbars = (*ctx).pane_scrollbars;
         let mut sb_w: i64 = 0;
         let sb_pos = if pane_scrollbars != 0 {
@@ -273,7 +273,7 @@ pub unsafe fn screen_redraw_cell_border(
         };
         let sb_w = ((*wp).scrollbar_style.width + (*wp).scrollbar_style.pad) as i64;
 
-        if (*ctx).pane_status == pane_status::PANE_STATUS_BOTTOM {
+        if window_pane_get_pane_status(wp) == pane_status::PANE_STATUS_BOTTOM as i32 {
             sy -= 1;
         }
 
@@ -346,7 +346,7 @@ pub unsafe fn screen_redraw_type_of_cell(
 ) -> cell_type {
     unsafe {
         let c = (*ctx).c;
-        let pane_status = (*ctx).pane_status;
+        let pane_status = pane_status::try_from(window_pane_get_pane_status(wp)).unwrap();
         let w = (*(*(*c).session).curw).window;
         let sx = (*w).sx as i32;
         let mut sy = (*w).sy as i32;
@@ -462,7 +462,6 @@ pub unsafe fn screen_redraw_check_cell(
         let c = (*ctx).c;
         let w = (*(*(*c).session).curw).window;
         let mut wp: *mut window_pane = null_mut();
-        let pane_status = (*ctx).pane_status;
         let pane_scrollbars = (*ctx).pane_scrollbars;
         let sb_pos = (*ctx).pane_scrollbars_pos;
         let sx = (*w).sx as i32;
@@ -545,8 +544,9 @@ pub unsafe fn screen_redraw_check_cell(
 
                 // Pane border status inside top/bottom border is CELL_INSIDE so it doesn't get
                 // overdrawn by a border line. The position is a window position.
-                if pane_status != pane_status::PANE_STATUS_OFF {
-                    let line = if pane_status == pane_status::PANE_STATUS_TOP {
+                let pane_status = window_pane_get_pane_status(wp);
+                if pane_status != pane_status::PANE_STATUS_OFF as i32 {
+                    let line = if pane_status == pane_status::PANE_STATUS_TOP as i32 {
                         yoff - 1
                     } else {
                         yoff + psy
@@ -629,9 +629,14 @@ pub unsafe fn screen_redraw_make_pane_status(
         let mut py: i32;
         let mut ctx: MaybeUninit<screen_write_ctx> = MaybeUninit::uninit();
         let mut old: screen;
-        let pane_status = (*rctx).pane_status;
+        let pane_status = window_pane_get_pane_status(wp.as_ptr());
         let pane_scrollbars = (*rctx).pane_scrollbars;
         let mut sb_w = 0;
+
+        if pane_status == pane_status::PANE_STATUS_OFF as i32 {
+            (*wp.as_ptr()).status_size = 0;
+            return 0;
+        }
 
         if window_pane_show_scrollbar(wp.as_ptr(), pane_scrollbars) {
             sb_w = ((*wp.as_ptr()).scrollbar_style.width + (*wp.as_ptr()).scrollbar_style.pad) as u32;
@@ -681,7 +686,7 @@ pub unsafe fn screen_redraw_make_pane_status(
 
         for i in 0..width {
             px = (*wp).xoff.wrapping_add(2).wrapping_add(i as i32);
-            if pane_status == pane_status::PANE_STATUS_TOP {
+            if pane_status == pane_status::PANE_STATUS_TOP as i32 {
                 py = (*wp).yoff.wrapping_sub(1);
             } else {
                 py = (*wp).yoff.wrapping_add((*wp).sy as i32);
@@ -739,7 +744,11 @@ pub unsafe fn screen_redraw_draw_pane_status(ctx: *mut screen_redraw_ctx) {
             let s = &raw mut (*wp).status_screen;
 
             let size: u32 = (*wp).status_size as u32;
-            let mut yoff: i32 = if (*ctx).pane_status == pane_status::PANE_STATUS_TOP {
+            let pane_status = window_pane_get_pane_status(wp);
+            if pane_status == pane_status::PANE_STATUS_OFF as i32 {
+                continue;
+            }
+            let mut yoff: i32 = if pane_status == pane_status::PANE_STATUS_TOP as i32 {
                 (*wp).yoff.wrapping_sub(1)
             } else {
                 (*wp).yoff.wrapping_add((*wp).sy as i32)
@@ -802,22 +811,20 @@ unsafe fn screen_redraw_update(ctx: *mut screen_redraw_ctx, mut flags: client_fl
             flags |= client_flag::REDRAWOVERLAY;
         }
 
-        if (*ctx).pane_status != pane_status::PANE_STATUS_OFF {
-            let lines = (*ctx).pane_lines;
-            redraw = 0;
+        let lines = (*ctx).pane_lines;
+        redraw = 0;
 
-            // Safe replacement for TAILQ_FOREACH macro
-            let mut wp = (*w).panes.tqh_first;
-            while !wp.is_null() {
-                if screen_redraw_make_pane_status(c, NonNull::new_unchecked(wp), ctx, lines) != 0 {
-                    redraw = 1;
-                }
-                wp = (*wp).entry.tqe_next;
+        // Safe replacement for TAILQ_FOREACH macro
+        let mut wp = (*w).panes.tqh_first;
+        while !wp.is_null() {
+            if screen_redraw_make_pane_status(c, NonNull::new_unchecked(wp), ctx, lines) != 0 {
+                redraw = 1;
             }
+            wp = (*wp).entry.tqe_next;
+        }
 
-            if redraw != 0 {
-                flags |= client_flag::REDRAWBORDERS;
-            }
+        if redraw != 0 {
+            flags |= client_flag::REDRAWBORDERS;
         }
 
         flags
@@ -845,7 +852,6 @@ pub unsafe fn screen_redraw_set_context(c: *mut client, ctx: *mut screen_redraw_
         }
         (*ctx).statuslines = lines;
 
-        (*ctx).pane_status = window_get_pane_status(w).try_into().unwrap();
         (*ctx).pane_lines = (options_get_number_(wo, "pane-border-lines") as i32)
             .try_into()
             .unwrap();
@@ -903,9 +909,7 @@ pub unsafe fn screen_redraw_screen(c: *mut client) {
         if flags.intersects(client_flag::REDRAWWINDOW | client_flag::REDRAWBORDERS) {
             log_debug!("{}: redrawing borders", _s((*c).name));
             screen_redraw_draw_borders(ctx);
-            if (*ctx).pane_status != pane_status::PANE_STATUS_OFF {
-                screen_redraw_draw_pane_status(ctx);
-            }
+            screen_redraw_draw_pane_status(ctx);
             screen_redraw_draw_pane_scrollbars(ctx);
         }
         if flags.intersects(client_flag::REDRAWWINDOW) {

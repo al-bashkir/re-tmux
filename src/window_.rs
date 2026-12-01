@@ -2336,9 +2336,8 @@ pub unsafe fn window_pane_status_get_range(wp: *mut window_pane, x: u32, y: u32)
             return null_mut();
         }
         let srs = &raw mut (*wp).border_status_line.ranges;
-        let w = (*wp).window;
 
-        let pane_status = window_get_pane_status(w);
+        let pane_status = window_pane_get_pane_status(wp);
         let line = if pane_status == pane_status::PANE_STATUS_TOP as i32 {
             ((*wp).yoff as u32).wrapping_sub(1)
         } else if pane_status == pane_status::PANE_STATUS_BOTTOM as i32 {
@@ -2356,8 +2355,34 @@ pub unsafe fn window_pane_status_get_range(wp: *mut window_pane, x: u32, y: u32)
     }
 }
 
-/// Get the pane-border-status setting of a window.
+/// Get the pane-border-status setting of a window, for its tiled panes.
 pub unsafe fn window_get_pane_status(w: *mut window) -> i32 {
-    unsafe { options_get_number___(&*(*w).options, "pane-border-status") }
+    unsafe {
+        let status = options_get_number___(&*(*w).options, "pane-border-status");
+        if status == pane_status::PANE_STATUS_TOP_FLOATING as i32
+            || status == pane_status::PANE_STATUS_BOTTOM_FLOATING as i32
+        {
+            return pane_status::PANE_STATUS_OFF as i32;
+        }
+        status
+    }
+}
+
+/// Get the pane-border-status setting of a pane: a floating pane has its own.
+pub unsafe fn window_pane_get_pane_status(wp: *mut window_pane) -> i32 {
+    unsafe {
+        if !window_pane_is_floating(wp) {
+            return window_get_pane_status((*wp).window);
+        }
+
+        let status = options_get_number___(&*(*wp).options, "pane-border-status");
+        if status == pane_status::PANE_STATUS_TOP_FLOATING as i32 {
+            return pane_status::PANE_STATUS_TOP as i32;
+        }
+        if status == pane_status::PANE_STATUS_BOTTOM_FLOATING as i32 {
+            return pane_status::PANE_STATUS_BOTTOM as i32;
+        }
+        status
+    }
 }
 
