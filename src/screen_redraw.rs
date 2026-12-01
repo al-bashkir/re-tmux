@@ -1345,54 +1345,61 @@ pub unsafe fn screen_redraw_get_visible_ranges(
             } else {
                 (0, 0)
             };
-            let lb: u32 = if sb_pos == PANE_SCROLLBARS_LEFT {
+            // Signed, as the ints of C: a pane left of the window has a negative right edge.
+            let lb: i64 = if sb_pos == PANE_SCROLLBARS_LEFT {
                 if (*wp).xoff > sb_w {
-                    ((*wp).xoff - 1 - sb_w) as u32
+                    i64::from((*wp).xoff) - 1 - i64::from(sb_w)
                 } else {
                     0
                 }
             } else if (*wp).xoff > 0 {
                 // PANE_SCROLLBARS_RIGHT or none.
-                ((*wp).xoff - 1) as u32
+                i64::from((*wp).xoff) - 1
             } else {
                 0
             };
-            let mut rb: u32 = ((*wp).xoff as u32).wrapping_add((*wp).sx);
+            let mut rb: i64 = i64::from((*wp).xoff) + i64::from((*wp).sx);
             if sb_pos != PANE_SCROLLBARS_LEFT {
                 // PANE_SCROLLBARS_RIGHT or none.
-                rb = rb.wrapping_add(sb_w as u32);
+                rb += i64::from(sb_w);
             }
-            if rb > (*w).sx {
-                rb = (*w).sx.wrapping_sub(1);
+            if rb > i64::from((*w).sx) {
+                rb = i64::from((*w).sx) - 1;
+            }
+            // A pane completely outside the window (its left edge is beyond the right edge of
+            // the window, or its right edge is left of it) covers nothing; without this the
+            // split below would not end.
+            if lb > rb {
+                continue;
             }
 
             let mut i = 0;
             while i < r.ranges.len() {
                 let ri = r.ranges[i];
-                let end = ri.px.wrapping_add(ri.nx);
-                if lb > ri.px && lb < end && rb >= end {
+                let (rpx, end) = (i64::from(ri.px), i64::from(ri.px) + i64::from(ri.nx));
+                if lb > rpx && lb < end && rb >= end {
                     // If the left edge of the pane falls inside this range and the right edge
                     // covers up to the right of the range, then shrink the right edge of the
                     // range.
-                    r.ranges[i].nx = lb - ri.px;
-                } else if rb >= ri.px && rb < end && lb <= ri.px {
+                    r.ranges[i].nx = (lb - rpx) as u32;
+                } else if rb >= rpx && rb < end && lb <= rpx {
                     // Else if the right edge of the pane falls inside this range and the left edge
                     // covers the left of the range, then move px forward to the right edge of the
                     // pane.
-                    let cut = (rb + 1) - ri.px;
-                    r.ranges[i].nx = ri.nx - cut;
-                    r.ranges[i].px = ri.px + cut;
-                } else if lb > ri.px && rb < end {
+                    let cut = (rb + 1) - rpx;
+                    r.ranges[i].nx = (i64::from(ri.nx) - cut) as u32;
+                    r.ranges[i].px = (rpx + cut) as u32;
+                } else if lb > rpx && rb < end {
                     // Else if the pane is fully inside the range then split it into two ranges.
-                    r.ranges[i].nx = lb - ri.px;
+                    r.ranges[i].nx = (lb - rpx) as u32;
                     r.ranges.insert(
                         i + 1,
                         visible_range {
-                            px: rb + 1,
-                            nx: end - (rb + 1),
+                            px: (rb + 1) as u32,
+                            nx: (end - (rb + 1)) as u32,
                         },
                     );
-                } else if lb <= ri.px && rb >= end {
+                } else if lb <= rpx && rb >= end {
                     // If the pane completely covers this range then delete it (make it 0 length).
                     r.ranges[i].nx = 0;
                 }
