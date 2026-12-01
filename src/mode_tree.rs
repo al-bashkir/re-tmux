@@ -1499,8 +1499,12 @@ pub unsafe fn mode_tree_key(
             return 1;
         }
 
-        // Any key closes the help and is not used for anything else.
+        // A key closes the help and is not used for anything else; the mouse is ignored.
         if (*mtd).help {
+            if KEYC_IS_MOUSE(*key) {
+                *key = KEYC_NONE;
+                return 0;
+            }
             (*mtd).help = false;
             mode_tree_draw(&mut *mtd);
             *key = KEYC_NONE;
