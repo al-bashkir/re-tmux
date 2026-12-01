@@ -609,7 +609,7 @@ unsafe fn server_client_check_mouse_in_pane(
 
         let sb = options_get_number_(wo, "pane-scrollbars") as i32;
         let sb_pos = options_get_number_(wo, "pane-scrollbars-position") as i32;
-        let pane_status = options_get_number_(wo, "pane-border-status") as i32;
+        let pane_status = window_get_pane_status(w);
 
         // Positions are signed (like the ints of C): a border can be at -1.
         let (xoff, yoff) = ((*wp).xoff as i64, (*wp).yoff as i64);
@@ -996,7 +996,7 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                 if loc == key_code_mouse_location::KEYC_MOUSE_LOCATION_PANE {
                     log_debug!("mouse {},{} on pane %%{}", x, y, (*wp).id);
                 } else if loc == key_code_mouse_location::KEYC_MOUSE_LOCATION_BORDER {
-                    let sr = window_pane_border_status_get_range(wp, px, py);
+                    let sr = window_pane_status_get_range(wp, px, py);
                     if !sr.is_null() {
                         loc = keyc_mouse_location_control((*sr).argument);
                     }

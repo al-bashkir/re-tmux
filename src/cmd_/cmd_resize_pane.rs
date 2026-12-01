@@ -116,7 +116,7 @@ unsafe fn cmd_resize_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
                 return cmd_retval::CMD_RETURN_ERROR;
             }
 
-            let status: i32 = options_get_number___(&*(*w).options, "pane-border-status");
+            let status = window_get_pane_status(w);
             match pane_status::try_from(status) {
                 Ok(pane_status::PANE_STATUS_TOP) => {
                     if y != i32::MAX && (*wp).yoff == 1 {

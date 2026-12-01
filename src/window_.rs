@@ -654,7 +654,7 @@ pub unsafe fn window_redraw_active_switch(w: *mut window, mut wp: *mut window_pa
 
 pub unsafe fn window_get_active_at(w: *mut window, x: u32, y: u32) -> *mut window_pane {
     unsafe {
-        let pane_status: i32 = options_get_number___(&*(*w).options, "pane-border-status");
+        let pane_status = window_get_pane_status(w);
 
         // When panes share a border, prefer the pane for which the border is the status line.
         // Without it the pane above gets the click and the mouse controls on the status line of the
@@ -719,8 +719,7 @@ pub unsafe fn window_find_string(w: *mut window, s: &str) -> *mut window_pane {
         let mut x = (*w).sx / 2;
         let mut y = (*w).sy / 2;
 
-        let status: Result<pane_status, _> =
-            options_get_number___::<i32>(&*(*w).options, "pane-border-status").try_into();
+        let status: Result<pane_status, _> = window_get_pane_status(w).try_into();
         match status {
             Ok(pane_status::PANE_STATUS_TOP) => top += 1,
             Ok(pane_status::PANE_STATUS_BOTTOM) => bottom -= 1,
@@ -1707,9 +1706,7 @@ pub unsafe fn window_pane_find_up(wp: *mut window_pane) -> *mut window_pane {
             return null_mut();
         }
         let w = (*wp).window;
-        let status: pane_status = options_get_number___::<i32>(&*(*w).options, "pane-border-status")
-            .try_into()
-            .unwrap();
+        let status: pane_status = window_get_pane_status(w).try_into().unwrap();
 
         let mut list: *mut *mut window_pane = null_mut();
         let mut size = 0;
@@ -1778,9 +1775,7 @@ pub unsafe fn window_pane_find_down(wp: *mut window_pane) -> *mut window_pane {
             return null_mut();
         }
         let w = (*wp).window;
-        let status: pane_status = options_get_number___::<i32>(&*(*w).options, "pane-border-status")
-            .try_into()
-            .unwrap();
+        let status: pane_status = window_get_pane_status(w).try_into().unwrap();
 
         let mut list: *mut *mut window_pane = null_mut();
         let mut size = 0;
@@ -2335,11 +2330,7 @@ pub unsafe fn window_pane_send_theme_update(wp: *mut window_pane) {
 }
 
 /// Get the range at a position of the pane border status line, if there is one there.
-pub unsafe fn window_pane_border_status_get_range(
-    wp: *mut window_pane,
-    x: u32,
-    y: u32,
-) -> *mut style_range {
+pub unsafe fn window_pane_status_get_range(wp: *mut window_pane, x: u32, y: u32) -> *mut style_range {
     unsafe {
         if wp.is_null() {
             return null_mut();
@@ -2347,7 +2338,7 @@ pub unsafe fn window_pane_border_status_get_range(
         let srs = &raw mut (*wp).border_status_line.ranges;
         let w = (*wp).window;
 
-        let pane_status: i32 = options_get_number___(&*(*w).options, "pane-border-status");
+        let pane_status = window_get_pane_status(w);
         let line = if pane_status == pane_status::PANE_STATUS_TOP as i32 {
             ((*wp).yoff as u32).wrapping_sub(1)
         } else if pane_status == pane_status::PANE_STATUS_BOTTOM as i32 {
@@ -2363,5 +2354,10 @@ pub unsafe fn window_pane_border_status_get_range(
         // range.
         style_ranges_get_range(srs, x.wrapping_sub((*wp).xoff as u32).wrapping_sub(2))
     }
+}
+
+/// Get the pane-border-status setting of a window.
+pub unsafe fn window_get_pane_status(w: *mut window) -> i32 {
+    unsafe { options_get_number___(&*(*w).options, "pane-border-status") }
 }
 

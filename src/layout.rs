@@ -330,9 +330,7 @@ unsafe fn layout_add_horizontal_border(w: *mut window, lc: *mut layout_cell, sta
 /// Update pane offsets and sizes based on their cells.
 pub unsafe fn layout_fix_panes(w: *mut window, skip: *mut window_pane) {
     unsafe {
-        let status: pane_status =
-            pane_status::try_from(options_get_number_((*w).options, "pane-border-status") as i32)
-                .unwrap();
+        let status: pane_status = pane_status::try_from(window_get_pane_status(w)).unwrap();
         let scrollbars = options_get_number_((*w).options, "pane-scrollbars") as i32;
         let sb_pos = options_get_number_((*w).options, "pane-scrollbars-position") as i32;
 
@@ -404,9 +402,7 @@ pub unsafe fn layout_resize_check(w: *mut window, lc: *mut layout_cell, type_: l
         let mut available: u32;
         let mut minimum: u32;
 
-        let status: pane_status =
-            pane_status::try_from(options_get_number_((*w).options, "pane-border-status") as i32)
-                .unwrap();
+        let status: pane_status = pane_status::try_from(window_get_pane_status(w)).unwrap();
         let scrollbars = options_get_number_((*w).options, "pane-scrollbars");
 
         if (*lc).type_ == layout_type::LAYOUT_WINDOWPANE {
@@ -1159,11 +1155,7 @@ pub unsafe fn layout_split_pane(
         } else {
             (*wp).layout_cell
         };
-        let status = pane_status::try_from(options_get_number_(
-            (*(*wp).window).options,
-            "pane-border-status",
-        ) as i32)
-        .unwrap();
+        let status = pane_status::try_from(window_get_pane_status((*wp).window)).unwrap();
         let scrollbars = options_get_number_((*(*wp).window).options, "pane-scrollbars");
 
         // Copy the old cell size
@@ -1361,9 +1353,7 @@ pub unsafe fn layout_spread_cell(w: *mut window, parent: *mut layout_cell) -> c_
             return 0;
         }
 
-        let status: pane_status = (options_get_number_((*w).options, "pane-border-status") as i32)
-            .try_into()
-            .unwrap();
+        let status: pane_status = window_get_pane_status(w).try_into().unwrap();
 
         // Calculate available size
         let size = match (*parent).type_ {

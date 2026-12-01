@@ -845,9 +845,7 @@ pub unsafe fn screen_redraw_set_context(c: *mut client, ctx: *mut screen_redraw_
         }
         (*ctx).statuslines = lines;
 
-        (*ctx).pane_status = (options_get_number_(wo, "pane-border-status") as i32)
-            .try_into()
-            .unwrap();
+        (*ctx).pane_status = window_get_pane_status(w).try_into().unwrap();
         (*ctx).pane_lines = (options_get_number_(wo, "pane-border-lines") as i32)
             .try_into()
             .unwrap();
