@@ -337,6 +337,20 @@ pub unsafe fn clean_name(name: *const u8, forbid: &str) -> Option<String> {
     }
 }
 
+/// Check a name given by a command: reject it if it is empty, not valid UTF-8, or contains a
+/// forbidden character. Other characters that clean_name would change (for example with
+/// utf8_stravis) are allowed and fixed silently.
+pub unsafe fn check_name(name: *const u8, forbid: &str) -> bool {
+    unsafe {
+        if *name == b'\0' || !utf8_isvalid(name) {
+            return false;
+        }
+        !std::slice::from_raw_parts(name, strlen(name))
+            .iter()
+            .any(|b| forbid.as_bytes().contains(b))
+    }
+}
+
 pub fn find_cwd() -> Option<PathBuf> {
     let cwd = std::env::current_dir().ok()?;
 
@@ -639,6 +653,25 @@ mod tests {
         assert_eq!(clean(b"a\xffb", ""), None);
         assert_eq!(clean(b"a\xc3", ""), None);
         assert_eq!(clean(b"\xed\xa0\x80", ""), None);
+    }
+
+    fn check(name: &[u8], forbid: &str) -> bool {
+        let mut name = name.to_vec();
+        name.push(b'\0');
+        // SAFETY: name is a NUL terminated string.
+        unsafe { check_name(name.as_ptr(), forbid) }
+    }
+
+    #[test]
+    fn check_name_refuses_empty_invalid_and_forbidden() {
+        assert!(check(b"abc", ":."));
+        assert!(check(b"a#b", ":."));
+        assert!(!check(b"", ""));
+        assert!(!check(b"a:b", ":."));
+        assert!(!check(b"a.b", ":."));
+        assert!(!check(b"a#b", ":.#"));
+        assert!(!check(b"a\xffb", ""));
+        assert!(!check(b"a\tb", ""));
     }
 
     #[test]

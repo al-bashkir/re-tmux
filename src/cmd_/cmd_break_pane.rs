@@ -45,9 +45,14 @@ pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
         let wp = (*source).wp;
         let mut w = (*wl).window;
 
-        let name: *mut u8;
+        let name = args_get(args, b'n');
         let mut cause: *mut u8 = null_mut();
         let mut idx = (*target).idx;
+
+        if !name.is_null() && !check_name(name, WINDOW_NAME_FORBID) {
+            cmdq_error!(item, "invalid window name: {}", _s(name));
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
 
         let before = args_has(args, 'b');
         if args_has(args, 'a') || before {
@@ -77,8 +82,8 @@ pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
                 free_(cause);
                 return cmd_retval::CMD_RETURN_ERROR;
             }
-            if args_has(args, 'n') {
-                window_set_name(w, args_get(args, b'n'));
+            if !name.is_null() {
+                window_set_name(w, name, WINDOW_NAME_FORBID);
                 options_set_number((*w).options, "automatic-rename", 0);
             }
             server_unlink_window(src_s, wl);
@@ -110,15 +115,16 @@ pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
         (*w).active = wp;
         (*w).latest = tc as *mut c_void;
 
-        if !args_has(args, 'n') {
-            name = CString::new(default_window_name(w))
+        // (C 3.7 64e83caf04 has the test the wrong way round here, with a NULL forbid.)
+        if name.is_null() {
+            let newname: *mut u8 = CString::new(default_window_name(w))
                 .unwrap()
                 .into_raw()
                 .cast();
-            window_set_name(w, name);
-            free_(name);
+            window_set_name(w, newname, WINDOW_NAME_FORBID);
+            free_(newname);
         } else {
-            window_set_name(w, args_get(args, b'n'));
+            window_set_name(w, name, WINDOW_NAME_FORBID);
             options_set_number((*w).options, "automatic-rename", 0);
         }
 

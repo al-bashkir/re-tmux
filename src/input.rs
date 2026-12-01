@@ -2780,7 +2780,7 @@ unsafe fn input_exit_osc(ictx: *mut input_ctx) {
             0 | 2 => {
                 if !wp.is_null()
                     && options_get_number_((*wp).options, "allow-set-title") != 0
-                    && screen_set_title((*sctx).s, p.cast()) != 0
+                    && screen_set_title((*sctx).s, p.cast(), true) != 0
                 {
                     notify_pane(c"pane-title-changed", wp);
                     server_redraw_window_borders((*wp).window);
@@ -2789,7 +2789,7 @@ unsafe fn input_exit_osc(ictx: *mut input_ctx) {
             }
             4 => input_osc_4(ictx, p.cast()),
             7 => {
-                if screen_set_path((*sctx).s, p.cast()) != 0 && !wp.is_null() {
+                if !wp.is_null() && screen_set_path((*sctx).s, p.cast(), true) != 0 {
                     server_redraw_window_borders((*wp).window);
                     server_status_window((*wp).window);
                 }
@@ -2834,7 +2834,7 @@ unsafe fn input_exit_apc(ictx: *mut input_ctx) {
 
         if !wp.is_null()
             && options_get_number_((*wp).options, "allow-set-title") != 0
-            && screen_set_title((*sctx).s, (*ictx).input_buf.cast()) != 0
+            && screen_set_title((*sctx).s, (*ictx).input_buf.cast(), true) != 0
         {
             notify_pane(c"pane-title-changed", wp);
             server_redraw_window_borders((*wp).window);
@@ -2884,11 +2884,11 @@ unsafe fn input_exit_rename(ictx: *mut input_ctx) {
                 _ = options_remove_or_default(o.as_ptr(), -1);
             }
             if options_get_number_((*w).options, "automatic-rename") == 0 {
-                window_set_name(w, c!(""));
+                window_set_name(w, c!(""), WINDOW_NAME_FORBID_EXT);
             }
         } else {
             options_set_number((*w).options, "automatic-rename", 0);
-            window_set_name(w, (*ictx).input_buf.cast());
+            window_set_name(w, (*ictx).input_buf.cast(), WINDOW_NAME_FORBID_EXT);
         }
         server_redraw_window_borders(w);
         server_status_window(w);

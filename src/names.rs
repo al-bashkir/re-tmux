@@ -97,7 +97,7 @@ pub unsafe fn check_window_name(w: *mut window) {
         let name = format_window_name(w);
         if strcmp(name, (*w).name) != 0 {
             log_debug!("@{} name {} (was {})", (*w).id, _s(name), _s((*w).name));
-            window_set_name(w, name);
+            window_set_name(w, name, WINDOW_NAME_FORBID_EXT);
             server_redraw_window_borders(w);
             server_status_window(w);
         } else {
@@ -185,6 +185,6 @@ pub unsafe fn parse_window_name(in_: *const u8) -> String {
         free(copy as _);
 
         let tmp = CString::new(tmp).unwrap_or_default();
-        clean_name(tmp.as_ptr().cast(), "#").unwrap_or_default()
+        clean_name(tmp.as_ptr().cast(), WINDOW_NAME_FORBID).unwrap_or_default()
     }
 }

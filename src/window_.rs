@@ -408,9 +408,9 @@ pub unsafe fn window_remove_ref(w: *mut window, from: *const u8) {
     }
 }
 
-pub unsafe fn window_set_name(w: *mut window, new_name: *const u8) {
+pub unsafe fn window_set_name(w: *mut window, new_name: *const u8, forbid: &str) {
     unsafe {
-        if let Some(name) = clean_name(new_name, "#") {
+        if let Some(name) = clean_name(new_name, forbid) {
             free_((*w).name);
             (*w).name = xstrdup__(&name);
             notify_window(c"window-renamed", w);
@@ -1170,7 +1170,7 @@ pub unsafe fn window_pane_create(
         style_ranges_init(&raw mut (*wp).border_status_line.ranges);
 
         if gethostname(host.as_mut_ptr(), size_of_val(&host)) == 0 {
-            screen_set_title(&raw mut (*wp).base, host.as_ptr());
+            screen_set_title(&raw mut (*wp).base, host.as_ptr(), false);
         }
 
         wp

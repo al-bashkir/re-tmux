@@ -253,10 +253,11 @@ pub unsafe fn screen_set_cursor_colour(s: *mut screen, colour: c_int) {
     }
 }
 
-/// Set screen title.
-pub unsafe fn screen_set_title(s: *mut screen, title: *const u8) -> c_int {
+/// Set screen title. A title that comes from an escape sequence (`untrusted`) cannot have a # (it
+/// could start a format); one set by a command can.
+pub unsafe fn screen_set_title(s: *mut screen, title: *const u8, untrusted: bool) -> c_int {
     unsafe {
-        let Some(new_title) = clean_name(title, "#") else {
+        let Some(new_title) = clean_name(title, if untrusted { "#" } else { "" }) else {
             return 0;
         };
         free_((*s).title);
@@ -266,9 +267,9 @@ pub unsafe fn screen_set_title(s: *mut screen, title: *const u8) -> c_int {
 }
 
 /// Set screen path. Returns 0 if the path is not valid.
-pub unsafe fn screen_set_path(s: *mut screen, path: *const u8) -> c_int {
+pub unsafe fn screen_set_path(s: *mut screen, path: *const u8, untrusted: bool) -> c_int {
     unsafe {
-        let Some(new_path) = clean_name(path, "#") else {
+        let Some(new_path) = clean_name(path, if untrusted { "#" } else { "" }) else {
             return 0;
         };
         free_((*s).path);

@@ -52,23 +52,35 @@ unsafe fn cmd_new_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retv
         // If -S and -n are given and -t is not and a single window with this
         // name already exists, select it.
         let name = args_get(args, b'n');
-        if args_has(args, 'S') && !name.is_null() && (*target).idx == -1 {
+        let mut wname: *mut u8 = null_mut();
+        if !name.is_null() {
             let expanded = format_single(item, &cstr_to_str(name), c, s, null_mut(), null_mut());
+            if !check_name(expanded, WINDOW_NAME_FORBID) {
+                cmdq_error!(item, "invalid window name: {}", _s(expanded));
+                free_(expanded);
+                return cmd_retval::CMD_RETURN_ERROR;
+            }
+            // check_name has seen it is valid UTF-8, so clean_name gives a name.
+            wname = xstrdup__(&clean_name(expanded, WINDOW_NAME_FORBID).unwrap_or_default());
+            free_(expanded);
+        }
+        if args_has(args, 'S') && !wname.is_null() && (*target).idx == -1 {
+            // The name is expanded already (C expands it a second time here).
             for wl in rb_foreach(&raw mut (*s).windows).map(NonNull::as_ptr) {
-                if libc::strcmp((*(*wl).window).name, expanded) != 0 {
+                if libc::strcmp((*(*wl).window).name, wname) != 0 {
                     continue;
                 }
                 if new_wl.is_null() {
                     new_wl = wl;
                     continue;
                 }
-                cmdq_error!(item, "multiple windows named {}", _s(name));
-                free_(expanded);
+                cmdq_error!(item, "multiple windows named {}", _s(wname));
+                free_(wname);
                 return cmd_retval::CMD_RETURN_ERROR;
             }
 
-            free_(expanded);
             if !new_wl.is_null() {
+                free_(wname);
                 if args_has(args, 'd') {
                     return cmd_retval::CMD_RETURN_NORMAL;
                 }
@@ -95,7 +107,7 @@ unsafe fn cmd_new_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retv
         sc.s = s;
         sc.tc = tc;
 
-        sc.name = args_get(args, b'n');
+        sc.name = wname;
         args_to_vector(args, &raw mut sc.argc, &raw mut sc.argv);
         sc.environ = environ_create().as_ptr();
 
@@ -124,6 +136,7 @@ unsafe fn cmd_new_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retv
                 cmd_free_argv(sc.argc, sc.argv);
             }
             environ_free(sc.environ);
+            free_(wname);
             return cmd_retval::CMD_RETURN_ERROR;
         }
         if !args_has(args, 'd') || new_wl == (*s).curw {
@@ -151,6 +164,7 @@ unsafe fn cmd_new_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retv
             cmd_free_argv(sc.argc, sc.argv);
         }
         environ_free(sc.environ);
+        free_(wname);
         cmd_retval::CMD_RETURN_NORMAL
     }
 }
