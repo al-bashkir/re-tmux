@@ -118,6 +118,18 @@ pub unsafe fn EVBUFFER_DATA(x: *mut evbuffer) -> *mut u8 {
     unsafe { evbuffer_pullup(x, -1) }
 }
 
+/// The text of the buffer, up to its length: an evbuffer has no NUL at its
+/// end. Bytes that are not UTF-8 become U+FFFD.
+pub unsafe fn evbuffer_to_string(x: *mut evbuffer) -> String {
+    unsafe {
+        let len = EVBUFFER_LENGTH(x);
+        if len == 0 {
+            return String::new();
+        }
+        String::from_utf8_lossy(std::slice::from_raw_parts(EVBUFFER_DATA(x), len)).into_owned()
+    }
+}
+
 #[expect(non_snake_case)]
 #[inline]
 pub unsafe fn EVBUFFER_OUTPUT(x: *mut bufferevent) -> *mut evbuffer {

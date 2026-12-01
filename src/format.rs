@@ -564,7 +564,7 @@ pub unsafe fn format_cb_session_attached_list(ft: *mut format_tree) -> format_ta
 
         let size = EVBUFFER_LENGTH(buffer);
         let result = if size != 0 {
-            format!("{1:0$}", size, _s(EVBUFFER_DATA(buffer).cast::<u8>())).into()
+            evbuffer_to_string(buffer).into()
         } else {
             format_table_type::None
         };
@@ -717,7 +717,7 @@ pub unsafe fn format_cb_window_linked_sessions_list(ft: *mut format_tree) -> for
         let mut value = format_table_type::None;
         if size != 0 {
             value = format_table_type::String(
-                format!("{1:0$}", size, _s(EVBUFFER_DATA(buffer).cast::<u8>())).into(),
+                evbuffer_to_string(buffer).into(),
             );
         }
         evbuffer_free(buffer);
@@ -767,7 +767,7 @@ pub unsafe fn format_cb_window_active_sessions_list(ft: *mut format_tree) -> for
         let mut value = format_table_type::None;
         if size != 0 {
             value = format_table_type::String(
-                format!("{1:0$}", size, _s(EVBUFFER_DATA(buffer).cast::<u8>())).into(),
+                evbuffer_to_string(buffer).into(),
             );
         }
         evbuffer_free(buffer);
@@ -830,7 +830,7 @@ pub unsafe fn format_cb_window_active_clients_list(ft: *mut format_tree) -> form
         let mut value = format_table_type::None;
         if size != 0 {
             value = format_table_type::String(
-                format!("{1:0$}", size, _s(EVBUFFER_DATA(buffer).cast::<u8>())).into(),
+                evbuffer_to_string(buffer).into(),
             );
         }
         evbuffer_free(buffer);
@@ -1025,7 +1025,7 @@ pub unsafe fn format_cb_pane_tabs(ft: *mut format_tree) -> format_table_type {
 
         let size = EVBUFFER_LENGTH(buffer);
         let result = if size != 0 {
-            format!("{}", _s(EVBUFFER_DATA(buffer).cast::<u8>())).into()
+            evbuffer_to_string(buffer).into()
         } else {
             format_table_type::None
         };
@@ -1118,7 +1118,7 @@ pub unsafe fn format_cb_session_group_list(ft: *mut format_tree) -> format_table
 
         let size = EVBUFFER_LENGTH(buffer);
         let result = if size != 0 {
-            format!("{1:0$}", size, _s(EVBUFFER_DATA(buffer).cast::<u8>())).into()
+            evbuffer_to_string(buffer).into()
         } else {
             format_table_type::None
         };
@@ -1163,7 +1163,7 @@ pub unsafe fn format_cb_session_group_attached_list(ft: *mut format_tree) -> for
 
         let size = EVBUFFER_LENGTH(buffer);
         let result = if size != 0 {
-            format!("{1:0$}", size, _s(EVBUFFER_DATA(buffer).cast::<u8>())).into()
+            evbuffer_to_string(buffer).into()
         } else {
             format_table_type::None
         };

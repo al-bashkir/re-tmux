@@ -686,10 +686,9 @@ pub unsafe fn control_write_data(c: *mut client, message: *mut evbuffer) {
         let cs = (*c).control_state;
 
         log_debug!(
-            "control_write_data: {0}: {2:1$}",
+            "control_write_data: {}: {}",
             _s((*c).name),
-            EVBUFFER_LENGTH(message),
-            _s(EVBUFFER_DATA(message).cast::<u8>()),
+            evbuffer_to_string(message),
         );
 
         evbuffer_add(message, c!("\n").cast(), 1);
