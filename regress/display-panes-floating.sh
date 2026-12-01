@@ -22,7 +22,9 @@ fail() { echo "$1"; $TMUX kill-server 2>/dev/null; $TMUX2 kill-server 2>/dev/nul
 # mode there, so the script is for this build only.)
 $TMUX new -d -x80 -y24 -s main 'sleep 100' || exit 1
 $TMUX set -g status off || exit 1
-$TMUX new-pane -d -x 14 -y 3 -X 62 -Y 0 "sleep 100" || fail "new-pane"
+# -x and -y are the size with the border and -X -Y the position of the border:
+# a pane of 14x3 at column 62 (0-based) and row 0 is 16x5 at 61, -1.
+$TMUX new-pane -d -x 16 -y 5 -X 61 -Y -1 "sleep 100" || fail "new-pane"
 $TMUX2 new -d -x80 -y24 -s a "env TERM=xterm-256color $TMUX attach" || exit 1
 sleep 1
 $TMUX display-panes -b -d 0 || fail "display-panes"

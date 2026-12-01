@@ -2416,6 +2416,15 @@ pub unsafe fn window_pane_status_get_range(wp: *mut window_pane, x: u32, y: u32)
     }
 }
 
+/// Get the pane-border-lines setting of a window.
+pub unsafe fn window_get_pane_lines(w: *mut window) -> pane_lines {
+    unsafe {
+        // The option is a choice, so the value is in range.
+        pane_lines::try_from(options_get_number___::<i32>(&*(*w).options, "pane-border-lines"))
+            .unwrap_or_default()
+    }
+}
+
 /// Get the pane-border-lines setting of a pane: a floating pane has its own.
 pub unsafe fn window_pane_get_pane_lines(wp: *mut window_pane) -> pane_lines {
     unsafe {

@@ -1037,7 +1037,7 @@ pub unsafe fn args_string_percentage(
             copy = xstrdup(value).as_ptr();
             *copy.add(valuelen - 1) = b'\0';
 
-            let tmp = strtonum(copy, 0, 100);
+            let tmp = strtonum(copy, 0, 1000);
             free_(copy);
             ll = match tmp {
                 Ok(n) => n,
@@ -1115,7 +1115,7 @@ pub unsafe fn args_string_percentage_and_expand(
             *copy.add(valuelen - 1) = b'\0';
 
             f = format_single_from_target(item, copy);
-            let tmp = strtonum(f, 0, 100);
+            let tmp = strtonum(f, 0, 1000);
             free_(f);
             free_(copy);
             ll = match tmp {

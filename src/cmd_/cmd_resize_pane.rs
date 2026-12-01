@@ -76,7 +76,7 @@ unsafe fn cmd_resize_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
                 args,
                 b'x',
                 0,
-                i32::MAX as i64,
+                PANE_MAXIMUM as i64,
                 (*w).sx as i64,
                 &raw mut cause,
             ) as i32;
@@ -106,7 +106,7 @@ unsafe fn cmd_resize_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
                 args,
                 b'y',
                 0,
-                i32::MAX as i64,
+                PANE_MAXIMUM as i64,
                 (*w).sy as i64,
                 &raw mut cause,
             ) as i32;

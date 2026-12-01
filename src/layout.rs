@@ -1639,6 +1639,7 @@ pub unsafe fn layout_floating_pane(
 pub unsafe fn layout_get_floating_cell(
     item: *mut cmdq_item,
     args: *mut args,
+    lines: pane_lines,
     w: *mut window,
     wp: *mut window_pane,
     cause: *mut *mut u8,
@@ -1652,13 +1653,14 @@ pub unsafe fn layout_get_floating_cell(
         let mut oy = i32::MAX;
         let mut error: *mut u8 = null_mut();
 
-        // The results are inside the window size (or the size of the pane), so they fit an int.
+        // The results are at most PANE_MAXIMUM, so they fit an int. The size given is the size
+        // with the border, which is outside the cell: the invalid sizes are refused below.
         if args_has(args, 'x') {
             sx = args_percentage_and_expand(
                 args,
                 b'x',
-                PANE_MINIMUM as i64,
-                (*w).sx as i64 - 1,
+                0,
+                PANE_MAXIMUM as i64,
                 (*w).sx as i64,
                 item,
                 &raw mut error,
@@ -1668,13 +1670,16 @@ pub unsafe fn layout_get_floating_cell(
                 free_(error);
                 return null_mut();
             }
+            if lines != pane_lines::PANE_LINES_NONE {
+                sx -= 2;
+            }
         }
         if args_has(args, 'y') {
             sy = args_percentage_and_expand(
                 args,
                 b'y',
-                PANE_MINIMUM as i64,
-                (*w).sy as i64 - 1,
+                0,
+                PANE_MAXIMUM as i64,
                 (*w).sy as i64,
                 item,
                 &raw mut error,
@@ -1683,6 +1688,9 @@ pub unsafe fn layout_get_floating_cell(
                 *cause = format_nul!("position {}", _s(error));
                 free_(error);
                 return null_mut();
+            }
+            if lines != pane_lines::PANE_LINES_NONE {
+                sy -= 2;
             }
         }
         if args_has(args, 'X') {
@@ -1726,6 +1734,9 @@ pub unsafe fn layout_get_floating_cell(
                 (*w).last_new_pane_x as i32 + 4
             };
             (*w).last_new_pane_x = ox as u32;
+        } else if lines != pane_lines::PANE_LINES_NONE {
+            // The position given is the position of the border.
+            ox += 1;
         }
         if oy == i32::MAX {
             oy = if (*w).last_new_pane_y == 0 || (*w).last_new_pane_y > (*w).sy {
@@ -1734,6 +1745,8 @@ pub unsafe fn layout_get_floating_cell(
                 (*w).last_new_pane_y as i32 + 2
             };
             (*w).last_new_pane_y = oy as u32;
+        } else if lines != pane_lines::PANE_LINES_NONE {
+            oy += 1;
         }
 
         if !(PANE_MINIMUM as i32..=PANE_MAXIMUM as i32).contains(&sx) {

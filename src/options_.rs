@@ -1238,6 +1238,11 @@ unsafe fn options_from_string_flag(
     }
 }
 
+/// Find an entry in the options table by its exact name.
+pub fn options_search(name: &str) -> Option<&'static options_table_entry> {
+    OPTIONS_TABLE.iter().find(|oe| oe.name == name)
+}
+
 pub unsafe fn options_find_choice(
     oe: *const options_table_entry,
     value: *const u8,

@@ -11,9 +11,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::options_::{
-    options_find_choice, options_get, options_set_number, options_set_string, options_table_entry,
-};
+use crate::options_::{options_find_choice, options_search, options_set_number, options_set_string};
 use crate::*;
 
 const SPLIT_WINDOW_TEMPLATE: *const u8 = c!("#{session_name}:#{window_index}.#{pane_index}");
@@ -46,12 +44,14 @@ pub static CMD_SPLIT_WINDOW_ENTRY: cmd_entry = cmd_entry {
     source: cmd_entry_flag::zeroed(),
 };
 
-/// Set the styles and what happens on exit for a new pane from -s, -S, -R, -k and -m. Return false
-/// (after an error) if a style is not valid.
+/// Set the styles and what happens on exit for a new pane from -s, -S, -R, -B, -k and -m. Return
+/// false (after an error) if a style is not valid. `lines` is the value of -B (checked before the
+/// pane is made).
 unsafe fn cmd_split_window_set_options(
     item: *mut cmdq_item,
     args: *mut args,
     new_wp: *mut window_pane,
+    lines: pane_lines,
 ) -> bool {
     unsafe {
         let style = args_get_(args, 's');
@@ -95,18 +95,8 @@ unsafe fn cmd_split_window_set_options(
             cmdq_error!(item, "bad inactive border style: {}", _s(style));
             return false;
         }
-        let value = args_get_(args, 'B');
-        if !value.is_null() {
-            let oe = options_get(&mut *(*new_wp).options, "pane-border-lines");
-            match options_find_choice(options_table_entry(oe), value) {
-                Ok(lines) => {
-                    options_set_number((*new_wp).options, "pane-border-lines", lines as i64);
-                }
-                Err(cause) => {
-                    cmdq_error!(item, "pane-border-lines {}", cause.to_str().unwrap());
-                    return false;
-                }
-            }
+        if args_has(args, 'B') {
+            options_set_number((*new_wp).options, "pane-border-lines", lines as i64);
         }
         if args_has(args, 'k') || args_has(args, 'm') {
             options_set_number((*new_wp).options, "remain-on-exit", 3);
@@ -164,8 +154,23 @@ unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
             flags |= SPAWN_EMPTY;
         }
 
+        let value = args_get_(args, 'B');
+        let lines = if value.is_null() {
+            window_get_pane_lines(w)
+        } else {
+            // pane-border-lines is in the table, and the value is a choice of it.
+            let oe = options_search("pane-border-lines").unwrap();
+            match options_find_choice(oe, value) {
+                Ok(choice) => pane_lines::try_from(choice).unwrap_or_default(),
+                Err(cause) => {
+                    cmdq_error!(item, "pane-border-lines {}", cause.to_str().unwrap());
+                    return cmd_retval::CMD_RETURN_ERROR;
+                }
+            }
+        };
+
         let lc = if is_floating {
-            layout_get_floating_cell(item, args, w, wp, &raw mut cause)
+            layout_get_floating_cell(item, args, lines, w, wp, &raw mut cause)
         } else {
             layout_get_tiled_cell(item, args, w, wp, flags, &raw mut cause)
         };
@@ -213,7 +218,7 @@ unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
             environ_free(sc.environ);
             return cmd_retval::CMD_RETURN_ERROR;
         }
-        if !cmd_split_window_set_options(item, args, new_wp) {
+        if !cmd_split_window_set_options(item, args, new_wp, lines) {
             if !sc.argv.is_null() {
                 cmd_free_argv(sc.argc, sc.argv);
             }
