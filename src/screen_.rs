@@ -750,10 +750,10 @@ unsafe fn screen_reflow(s: *mut screen, new_x: u32, cx: *mut u32, cy: *mut u32, 
 
 /// Enter alternative screen mode. A copy of the visible screen is saved and the
 /// history is not updated.
-pub unsafe fn screen_alternate_on(s: *mut screen, gc: *mut grid_cell, cursor: i32) {
+pub unsafe fn screen_alternate_on(s: *mut screen, gc: *mut grid_cell, cursor: i32) -> bool {
     unsafe {
         if SCREEN_IS_ALTERNATE(s) {
-            return;
+            return false;
         }
         let sx = screen_size_x(s);
         let sy = screen_size_y(s);
@@ -778,11 +778,13 @@ pub unsafe fn screen_alternate_on(s: *mut screen, gc: *mut grid_cell, cursor: i3
 
         (*s).saved_flags = (*(*s).grid).flags;
         (*(*s).grid).flags &= !GRID_HISTORY;
+
+        true
     }
 }
 
 /// Exit alternate screen mode and restore the copied grid.
-pub unsafe fn screen_alternate_off(s: *mut screen, gc: *mut grid_cell, cursor: i32) {
+pub unsafe fn screen_alternate_off(s: *mut screen, gc: *mut grid_cell, cursor: i32) -> bool {
     unsafe {
         let sx = screen_size_x(s);
         let sy = screen_size_y(s);
@@ -811,7 +813,7 @@ pub unsafe fn screen_alternate_off(s: *mut screen, gc: *mut grid_cell, cursor: i
             if (*s).cy > screen_size_y(s) - 1 {
                 (*s).cy = screen_size_y(s) - 1;
             }
-            return;
+            return false;
         }
 
         // Restore the saved grid.
@@ -848,6 +850,8 @@ pub unsafe fn screen_alternate_off(s: *mut screen, gc: *mut grid_cell, cursor: i
         if (*s).cy > screen_size_y(s) - 1 {
             (*s).cy = screen_size_y(s) - 1;
         }
+
+        true
     }
 }
 

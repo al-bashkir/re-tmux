@@ -3174,8 +3174,14 @@ pub unsafe fn screen_write_alternateon(
         }
 
         screen_write_collect_flush(ctx, 0, "screen_write_alternateon");
-        screen_alternate_on((*ctx).s, gc, cursor);
+        if !screen_alternate_on((*ctx).s, gc, cursor) {
+            return;
+        }
         if !wp.is_null() {
+            for r in tailq_foreach(&raw mut (*wp).resize_queue).map(NonNull::as_ptr) {
+                tailq_remove(&raw mut (*wp).resize_queue, r);
+                free_(r);
+            }
             layout_fix_panes((*wp).window, null_mut());
             server_redraw_window_borders((*wp).window);
         }
@@ -3201,7 +3207,9 @@ pub unsafe fn screen_write_alternateoff(
         }
 
         screen_write_collect_flush(ctx, 0, "screen_write_alternateoff");
-        screen_alternate_off((*ctx).s, gc, cursor);
+        if !screen_alternate_off((*ctx).s, gc, cursor) {
+            return;
+        }
         if !wp.is_null() {
             layout_fix_panes((*wp).window, null_mut());
             server_redraw_window_borders((*wp).window);
