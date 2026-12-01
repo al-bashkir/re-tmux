@@ -1952,6 +1952,7 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
         let mut s = null_mut();
         let oo = (*(*c).session).options;
         let mut mode = mode_flag::empty();
+        let mut pane_mode = mode_flag::empty();
         let mut cursor;
 
         let mut n: u32;
@@ -2011,6 +2012,8 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
             cx = (*c).prompt_cursor as u32;
         } else if !wp.is_null() && (*c).overlay_draw.is_none() {
             cursor = 0;
+            pane_mode = (*wp).base.mode;
+
             tty_window_offset(tty, &raw mut ox, &raw mut oy, &raw mut sx, &raw mut sy);
             // The pane offsets are signed (a floating pane can be partly outside the window).
             let wcx = (*wp).xoff as i64 + (*s).cx as i64;
@@ -2036,14 +2039,16 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
                     cursor = 0;
                 }
             }
-            if cursor == 0 {
+            if pane_mode.intersects(mode_flag::MODE_SYNC) || cursor == 0 {
                 mode &= !mode_flag::MODE_CURSOR;
             }
         } else if (*c).overlay_mode.is_none() || s.is_null() {
             mode &= !mode_flag::MODE_CURSOR;
         }
-        // log_debug!("%s: cursor to %u,%u", __func__, cx, cy);
-        tty_cursor(tty, cx, cy);
+        if !pane_mode.intersects(mode_flag::MODE_SYNC) {
+            // log_debug!("%s: cursor to %u,%u", __func__, cx, cy);
+            tty_cursor(tty, cx, cy);
+        }
 
         // Set mouse mode if requested. To support dragging, always use button
         // mode.

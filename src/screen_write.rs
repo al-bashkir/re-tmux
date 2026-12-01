@@ -1402,6 +1402,9 @@ pub unsafe fn screen_write_alignmenttest(ctx: *mut screen_write_ctx) {
 
         screen_write_initctx(ctx, &raw mut ttyctx, 1, 1);
 
+        if (*s).mode.intersects(mode_flag::MODE_SYNC) {
+            return;
+        }
         if !ttyctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
             tty_write(tty_cmd_alignmenttest, &raw mut ttyctx);
             return;
@@ -1447,6 +1450,9 @@ pub unsafe fn screen_write_insertcharacter(ctx: *mut screen_write_ctx, mut nx: u
         screen_write_collect_flush(ctx, 0, "screen_write_insertcharacter");
         ttyctx.data = tty_ctx_data::N(nx);
 
+        if (*s).mode.intersects(mode_flag::MODE_SYNC) {
+            return;
+        }
         if !ttyctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
             tty_write(tty_cmd_insertcharacter, &raw mut ttyctx);
             return;
@@ -1492,6 +1498,9 @@ pub unsafe fn screen_write_deletecharacter(ctx: *mut screen_write_ctx, mut nx: u
         screen_write_collect_flush(ctx, 0, "screen_write_deletecharacter");
         ttyctx.data = tty_ctx_data::N(nx);
 
+        if (*s).mode.intersects(mode_flag::MODE_SYNC) {
+            return;
+        }
         if !ttyctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
             tty_write(tty_cmd_deletecharacter, &raw mut ttyctx);
             return;
@@ -1537,6 +1546,9 @@ pub unsafe fn screen_write_clearcharacter(ctx: *mut screen_write_ctx, mut nx: u3
         screen_write_collect_flush(ctx, 0, "screen_write_clearcharacter");
         ttyctx.data = tty_ctx_data::N(nx);
 
+        if (*s).mode.intersects(mode_flag::MODE_SYNC) {
+            return;
+        }
         if !ttyctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
             tty_write(tty_cmd_clearcharacter, &raw mut ttyctx);
             return;
@@ -1581,6 +1593,9 @@ pub unsafe fn screen_write_insertline(ctx: *mut screen_write_ctx, mut ny: u32, b
             screen_write_collect_flush(ctx, 0, "screen_write_insertline");
             ttyctx.data = tty_ctx_data::N(ny);
 
+            if (*s).mode.intersects(mode_flag::MODE_SYNC) {
+                return;
+            }
             if !ttyctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
                 tty_write(tty_cmd_insertline, &raw mut ttyctx);
                 return;
@@ -1610,6 +1625,9 @@ pub unsafe fn screen_write_insertline(ctx: *mut screen_write_ctx, mut ny: u32, b
 
         ttyctx.data = tty_ctx_data::N(ny);
 
+        if (*s).mode.intersects(mode_flag::MODE_SYNC) {
+            return;
+        }
         if !ttyctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
             tty_write(tty_cmd_insertline, &raw mut ttyctx);
             return;
@@ -1654,6 +1672,9 @@ pub unsafe fn screen_write_deleteline(ctx: *mut screen_write_ctx, mut ny: u32, b
             screen_write_collect_flush(ctx, 0, "screen_write_deleteline");
             ttyctx.data = tty_ctx_data::N(ny);
 
+            if (*s).mode.intersects(mode_flag::MODE_SYNC) {
+                return;
+            }
             if !ttyctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
                 tty_write(tty_cmd_deleteline, &raw mut ttyctx);
                 return;
@@ -1682,6 +1703,9 @@ pub unsafe fn screen_write_deleteline(ctx: *mut screen_write_ctx, mut ny: u32, b
         screen_write_collect_flush(ctx, 0, "screen_write_deleteline");
         ttyctx.data = tty_ctx_data::N(ny);
 
+        if (*s).mode.intersects(mode_flag::MODE_SYNC) {
+            return;
+        }
         if !ttyctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
             tty_write(tty_cmd_deleteline, &raw mut ttyctx);
             return;
@@ -1842,6 +1866,9 @@ pub unsafe fn screen_write_reverseindex(ctx: *mut screen_write_ctx, bg: u32) {
             screen_write_initctx(ctx, &raw mut ttyctx, 1, 1);
             ttyctx.bg = bg;
 
+            if (*s).mode.intersects(mode_flag::MODE_SYNC) {
+                return;
+            }
             if !ttyctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
                 tty_write(tty_cmd_reverseindex, &raw mut ttyctx);
                 return;
@@ -1993,6 +2020,9 @@ pub unsafe fn screen_write_scrolldown(ctx: *mut screen_write_ctx, mut lines: u32
         screen_write_collect_flush(ctx, 0, "screen_write_scrolldown");
         ttyctx.data = tty_ctx_data::N(lines);
 
+        if (*s).mode.intersects(mode_flag::MODE_SYNC) {
+            return;
+        }
         if !ttyctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
             tty_write(tty_cmd_scrolldown, &raw mut ttyctx);
             return;
@@ -2046,6 +2076,9 @@ pub unsafe fn screen_write_clearendofscreen(ctx: *mut screen_write_ctx, bg: u32)
         screen_write_collect_clear(ctx, (*s).cy + 1, sy - ((*s).cy + 1));
         screen_write_collect_flush(ctx, 0, "screen_write_clearendofscreen");
 
+        if (*s).mode.intersects(mode_flag::MODE_SYNC) {
+            return;
+        }
         if !ttyctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
             tty_write(tty_cmd_clearendofscreen, &raw mut ttyctx);
             return;
@@ -2093,6 +2126,9 @@ pub unsafe fn screen_write_clearstartofscreen(ctx: *mut screen_write_ctx, bg: u3
         screen_write_collect_clear(ctx, 0, (*s).cy);
         screen_write_collect_flush(ctx, 0, "screen_write_clearstartofscreen");
 
+        if (*s).mode.intersects(mode_flag::MODE_SYNC) {
+            return;
+        }
         if !ttyctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
             tty_write(tty_cmd_clearstartofscreen, &raw mut ttyctx);
             return;
@@ -2140,6 +2176,9 @@ pub unsafe fn screen_write_clearscreen(ctx: *mut screen_write_ctx, bg: u32) {
 
         screen_write_collect_clear(ctx, 0, sy);
 
+        if (*s).mode.intersects(mode_flag::MODE_SYNC) {
+            return;
+        }
         if !ttyctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
             tty_write(tty_cmd_clearscreen, &raw mut ttyctx);
             return;
@@ -2791,7 +2830,9 @@ pub unsafe fn screen_write_cell(ctx: *mut screen_write_ctx, gc: *const grid_cell
         if (*s).mode.intersects(mode_flag::MODE_INSERT) {
             screen_write_collect_flush(ctx, 0, "screen_write_cell");
             ttyctx.data = tty_ctx_data::N(width);
-            tty_write(tty_cmd_insertcharacter, &raw mut ttyctx);
+            if !(*s).mode.intersects(mode_flag::MODE_SYNC) {
+                tty_write(tty_cmd_insertcharacter, &raw mut ttyctx);
+            }
         }
 
         // If not writing, done now.
@@ -2955,7 +2996,9 @@ pub unsafe fn screen_write_combine(ctx: *mut screen_write_ctx, gc: *const grid_c
         if force_wide != 0 {
             ttyctx.flags |= tty_ctx_flags::TTY_CTX_CELL_INVALIDATE;
         }
-        tty_write(tty_cmd_cell, &raw mut ttyctx);
+        if !(*s).mode.intersects(mode_flag::MODE_SYNC) {
+            tty_write(tty_cmd_cell, &raw mut ttyctx);
+        }
         screen_write_set_cursor(ctx, cx as i32, cy as i32);
 
         1
