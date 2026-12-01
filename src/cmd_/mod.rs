@@ -923,12 +923,14 @@ pub unsafe fn cmd_template_replace(template: *const u8, s: Option<&str>, idx: c_
 
                     buf = xrealloc_(buf, len + (s.map(str::len).unwrap_or_default() * 3) + 1)
                         .as_ptr();
-                    for c in s.unwrap_or_default().chars() {
+                    // The bytes of the text, as C: a character of more than one byte is not one
+                    // of the quote set.
+                    for c in s.unwrap_or_default().bytes() {
                         if quoted && !strchr(quote, c as i32).is_null() {
                             *buf.add(len) = b'\\';
                             len += 1;
                         }
-                        *buf.add(len) = c as u8;
+                        *buf.add(len) = c;
                         len += 1;
                     }
                     *buf.add(len) = b'\0';
@@ -999,5 +1001,26 @@ mod test {
 
             assert_eq!(n, m);
         }
+    }
+
+    /// A text of more than one byte per character comes through as it is, and a quoted one gets
+    /// a backslash only before the characters of the quote set.
+    #[test]
+    fn template_replace_keeps_the_bytes_of_a_character() {
+        let replace = |template: &[u8], s: &str| {
+            let template = [template, b"\0"].concat();
+            // SAFETY: the template is NUL-terminated; the result is freed.
+            unsafe {
+                let out = cmd_template_replace(template.as_ptr(), Some(s), 1);
+                let bytes = CStr::from_ptr(out.cast()).to_bytes().to_vec();
+                free_(out);
+                bytes
+            }
+        };
+        assert_eq!(replace(b"set '%%'", "a\u{e9}\u{4e16}b"), "set 'a\u{e9}\u{4e16}b'".as_bytes());
+        assert_eq!(replace(b"x%1y", "\u{1f600}"), "x\u{1f600}y".as_bytes());
+        assert_eq!(replace(b"set '%%%'", "a\"b\\c$d;e~f"), b"set 'a\\\"b\\\\c\\$d\\;e\\~f'");
+        assert_eq!(replace(b"set '%%%'", "\u{e9}\"\u{4e16}"), "set '\u{e9}\\\"\u{4e16}'".as_bytes());
+        assert_eq!(replace(b"%%", ""), b"");
     }
 }
