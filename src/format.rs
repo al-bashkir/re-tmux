@@ -104,6 +104,7 @@ bitflags::bitflags! {
         const FORMAT_NOT_NOT = 0x100000;
         const FORMAT_REPEAT = 0x200000;
         const FORMAT_QUOTE_ARGUMENTS = 0x400000;
+        const FORMAT_RELATIVE = 0x800000;
     }
 }
 
@@ -3821,6 +3822,47 @@ pub unsafe fn format_pretty_time(t: time_t, seconds: i32) -> *mut u8 {
     }
 }
 
+/// The text for a time `t` seen from `now`: a sign and at most two units (days and hours, hours
+/// and minutes, minutes and seconds), the second only when it is not zero.
+fn format_relative_text(now: time_t, t: time_t) -> String {
+    if t == now {
+        return "0s".to_string();
+    }
+    let (sign, age) = if t > now { ('+', t.abs_diff(now)) } else { ('-', now.abs_diff(t)) };
+
+    let d = age / 86400;
+    let h = (age % 86400) / 3600;
+    let m = (age % 3600) / 60;
+    let s = age % 60;
+
+    if d != 0 {
+        if h != 0 {
+            format!("{sign}{d}d{h}h")
+        } else {
+            format!("{sign}{d}d")
+        }
+    } else if h != 0 {
+        if m != 0 {
+            format!("{sign}{h}h{m}m")
+        } else {
+            format!("{sign}{h}h")
+        }
+    } else if m != 0 {
+        if s != 0 {
+            format!("{sign}{m}m{s}s")
+        } else {
+            format!("{sign}{m}m")
+        }
+    } else {
+        format!("{sign}{s}s")
+    }
+}
+
+/// Make a relative time.
+fn format_relative_time(t: time_t) -> *mut u8 {
+    xstrdup__(&format_relative_text(libc::time(null_mut()), t))
+}
+
 /// Find a format entry.
 fn format_find(
     ft: *mut format_tree,
@@ -3918,7 +3960,9 @@ fn format_find(
             if t == 0 {
                 return null_mut();
             }
-            if modifiers.intersects(format_modifiers::FORMAT_PRETTY) {
+            if modifiers.intersects(format_modifiers::FORMAT_RELATIVE) {
+                found = format_relative_time(t);
+            } else if modifiers.intersects(format_modifiers::FORMAT_PRETTY) {
                 found = format_pretty_time(t, 0);
             } else {
                 if !time_format.is_null() {
@@ -5092,6 +5136,8 @@ pub unsafe fn format_replace(
                                 if (*fm).argc >= 1 {
                                     if !strchr(*(*fm).argv, b'p' as i32).is_null() {
                                         modifiers |= format_modifiers::FORMAT_PRETTY;
+                                    } else if !strchr(*(*fm).argv, b'r' as i32).is_null() {
+                                        modifiers |= format_modifiers::FORMAT_RELATIVE;
                                     } else if (*fm).argc >= 2
                                         && !strchr(*(*fm).argv, b'f' as i32).is_null()
                                     {
@@ -6198,5 +6244,36 @@ pub unsafe fn format_grid_hyperlink(
             return None;
         }
         Some(cstr_to_str(uri).to_string())
+    }
+}
+
+#[cfg(test)]
+mod relative_time_tests {
+    use super::format_relative_text;
+
+    #[test]
+    fn units_and_sign() {
+        let now = 1_000_000_000;
+        for (offset, want) in [
+            (0, "0s"),
+            (-1, "-1s"),
+            (59, "+59s"),
+            (-60, "-1m"),
+            (-125, "-2m5s"),
+            (3600, "+1h"),
+            (-3700, "-1h1m"),
+            (-86400, "-1d"),
+            (86400 + 3600, "+1d1h"),
+            (-(2 * 86400 + 3 * 3600 + 59), "-2d3h"),
+            (3 * 86400 + 30, "+3d"),
+        ] {
+            assert_eq!(format_relative_text(now, now + offset), want, "offset {offset}");
+        }
+    }
+
+    #[test]
+    fn extreme_times_do_not_overflow() {
+        assert!(format_relative_text(i64::MAX, i64::MIN).starts_with('-'));
+        assert!(format_relative_text(i64::MIN, i64::MAX).starts_with('+'));
     }
 }
