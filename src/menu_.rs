@@ -516,7 +516,7 @@ pub unsafe fn menu_key_cb(c: *mut client, data: *mut c_void, mut event: *mut key
                                 }
                             }
                         }
-                        while name.is_empty() || name.starts_with('-') {
+                        while (name.is_empty() || name.starts_with('-')) && (*md).choice != 0 {
                             (*md).choice -= 1;
                             name = &(&(*menu).items)[(*md).choice as usize].name;
                         }
@@ -525,7 +525,7 @@ pub unsafe fn menu_key_cb(c: *mut client, data: *mut c_void, mut event: *mut key
                     G | HOME => {
                         (*md).choice = 0;
                         let mut name = &(&(*menu).items)[(*md).choice as usize].name;
-                        while name.is_empty() || name.starts_with('-') {
+                        while (name.is_empty() || name.starts_with('-')) && (*md).choice != count as i32 - 1 {
                             (*md).choice += 1;
                             name = &(&(*menu).items)[(*md).choice as usize].name;
                         }
@@ -534,7 +534,7 @@ pub unsafe fn menu_key_cb(c: *mut client, data: *mut c_void, mut event: *mut key
                     G_UPPER | END => {
                         (*md).choice = count as i32 - 1;
                         let mut name = &(&mut (*menu).items)[(*md).choice as usize].name;
-                        while name.is_empty() || name.starts_with('-') {
+                        while (name.is_empty() || name.starts_with('-')) && (*md).choice != 0 {
                             (*md).choice -= 1;
                             name = &(&mut (*menu).items)[(*md).choice as usize].name;
                         }
