@@ -1787,10 +1787,7 @@ pub unsafe fn server_client_check_pane_resize(wp: *mut window_pane) {
         } else if (*last).sx != (*first).osx || (*last).sy != (*first).osy {
             // Multiple resizes ending up with a different size.
             window_pane_send_resize(wp, (*last).sx, (*last).sy);
-            for r in tailq_foreach(&raw mut (*wp).resize_queue).map(NonNull::as_ptr) {
-                tailq_remove(&raw mut (*wp).resize_queue, r);
-                free_(r);
-            }
+            window_pane_clear_resizes(wp, null_mut());
         } else {
             // Multiple resizes ending up with the same size. There will
             // not be more than one to the same size in succession so we
@@ -1799,13 +1796,7 @@ pub unsafe fn server_client_check_pane_resize(wp: *mut window_pane) {
             // a long delay between the resizes.
             let r = tailq_prev(last);
             window_pane_send_resize(wp, (*r).sx, (*r).sy);
-            for r in tailq_foreach(&raw mut (*wp).resize_queue).map(NonNull::as_ptr) {
-                if r == last {
-                    break;
-                }
-                tailq_remove(&raw mut (*wp).resize_queue, r);
-                free_(r);
-            }
+            window_pane_clear_resizes(wp, last);
             tv.tv_usec = 10000;
         }
         evtimer_add(&raw mut (*wp).resize_timer, &raw const tv);

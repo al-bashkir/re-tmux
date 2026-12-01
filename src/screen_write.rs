@@ -3182,10 +3182,7 @@ pub unsafe fn screen_write_alternateon(
             return;
         }
         if !wp.is_null() {
-            for r in tailq_foreach(&raw mut (*wp).resize_queue).map(NonNull::as_ptr) {
-                tailq_remove(&raw mut (*wp).resize_queue, r);
-                free_(r);
-            }
+            window_pane_clear_resizes(wp, null_mut());
             layout_fix_panes((*wp).window, null_mut());
             server_redraw_window_borders((*wp).window);
         }

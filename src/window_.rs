@@ -1247,10 +1247,7 @@ unsafe fn window_pane_destroy(wp: *mut window_pane) {
         if event_initialized(&raw mut (*wp).sync_timer) != 0 {
             event_del(&raw mut (*wp).sync_timer);
         }
-        for r in tailq_foreach(&raw mut (*wp).resize_queue).map(NonNull::as_ptr) {
-            tailq_remove::<_, ()>(&raw mut (*wp).resize_queue, r);
-            free_(r);
-        }
+        window_pane_clear_resizes(wp, null_mut());
 
         rb_remove(&raw mut ALL_WINDOW_PANES, wp);
 
@@ -1325,6 +1322,19 @@ pub unsafe fn window_pane_set_event(wp: *mut window_pane) {
         (*wp).ictx = input_init(wp, (*wp).event, &raw mut (*wp).palette, null_mut());
 
         bufferevent_enable((*wp).event, EV_READ | EV_WRITE);
+    }
+}
+
+/// Free the queue of pending resizes of a pane, except the entry `except` (it may be null).
+pub unsafe fn window_pane_clear_resizes(wp: *mut window_pane, except: *mut window_pane_resize) {
+    unsafe {
+        for r in tailq_foreach(&raw mut (*wp).resize_queue).map(NonNull::as_ptr) {
+            if r == except {
+                continue;
+            }
+            tailq_remove::<_, ()>(&raw mut (*wp).resize_queue, r);
+            free_(r);
+        }
     }
 }
 
