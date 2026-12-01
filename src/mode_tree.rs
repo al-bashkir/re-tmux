@@ -514,6 +514,7 @@ pub unsafe fn mode_tree_start(
             modedata,
             menu,
             preview: match args_has_count(args, b'N') {
+                _ if drawcb.is_none() => mode_tree_preview::MODE_TREE_PREVIEW_OFF,
                 0 => mode_tree_preview::MODE_TREE_PREVIEW_NORMAL,
                 1 => mode_tree_preview::MODE_TREE_PREVIEW_OFF,
                 _ => mode_tree_preview::MODE_TREE_PREVIEW_BIG,
@@ -1041,9 +1042,13 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
             let box_x = w - 4;
             let box_y = sy - h - 2;
 
-            if box_x != 0 && box_y != 0 {
+            // The v key can turn the preview on for a mode that has no draw callback.
+            if box_x != 0
+                && box_y != 0
+                && let Some(drawcb) = mtd.drawcb
+            {
                 screen_write_cursormove(&raw mut ctx, 2, h as i32 + 1, 0);
-                mtd.drawcb.unwrap()(
+                drawcb(
                     mtd.modedata,
                     NonNull::new((*mti).itemdata),
                     &raw mut ctx,
