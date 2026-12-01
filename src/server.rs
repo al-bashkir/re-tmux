@@ -287,7 +287,7 @@ pub unsafe fn server_start(
         proc_loop(SERVER_PROC, Some(server_loop));
 
         job_kill_all();
-        status_prompt_save_history();
+        prompt_save_history();
 
         libc::exit(0)
     }

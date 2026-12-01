@@ -148,7 +148,7 @@ unsafe fn cmd_command_prompt_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
 
         let type_ = args_get(args, b'T');
         if !type_.is_null() {
-            cdata.prompt_type = status_prompt_type(type_);
+            cdata.prompt_type = prompt_type(&cstr_to_str(type_));
             if cdata.prompt_type == prompt_type::PROMPT_TYPE_INVALID {
                 cmdq_error!(item, "unknown type: {}", _s(type_));
                 cmd_command_prompt_free(NonNull::new_unchecked(Box::into_raw(cdata)));

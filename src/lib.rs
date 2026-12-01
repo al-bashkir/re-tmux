@@ -89,6 +89,8 @@ cfg_pub_mods! {
     mod paste;
     mod popup;
     mod proc;
+    mod prompt_;
+    mod prompt_history;
     mod regsub;
     mod resize;
     mod screen_;
@@ -189,6 +191,8 @@ use crate::{
     paste::*,
     popup::*,
     proc::*,
+    prompt_::*,
+    prompt_history::*,
     regsub::regsub,
     resize::*,
     screen_::*,
@@ -2298,15 +2302,13 @@ struct status_line {
 }
 
 /// Prompt type.
-const PROMPT_NTYPES: u32 = 4;
+const PROMPT_NTYPES: u32 = 2;
 #[repr(u32)]
-#[derive(Copy, Clone, Default, Eq, PartialEq, num_enum::TryFromPrimitive)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, num_enum::TryFromPrimitive)]
 enum prompt_type {
     #[default]
     PROMPT_TYPE_COMMAND = 0,
     PROMPT_TYPE_SEARCH,
-    PROMPT_TYPE_TARGET,
-    PROMPT_TYPE_WINDOW_TARGET,
     PROMPT_TYPE_INVALID = 0xff,
 }
 
@@ -2580,7 +2582,7 @@ struct client {
     prompt_inputcb: prompt_input_cb,
     prompt_freecb: prompt_free_cb,
     prompt_data: *mut c_void,
-    prompt_hindex: [c_uint; 4],
+    prompt_hindex: [c_uint; PROMPT_NTYPES as usize],
     prompt_saved: *mut utf8_data,
 
     prompt_flags: prompt_flags,

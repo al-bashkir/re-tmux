@@ -39,74 +39,49 @@ pub static CMD_CLEAR_PROMPT_HISTORY_ENTRY: cmd_entry = cmd_entry {
     target: cmd_entry_flag::zeroed(),
 };
 
+/// Print the history of one type.
+unsafe fn cmd_show_prompt_history_print(item: *mut cmdq_item, type_: prompt_type) {
+    unsafe {
+        cmdq_print!(item, "History for {}:\n", prompt_type_string(type_));
+        for h in 0..prompt_history_size(type_) {
+            if let Some(v) = prompt_history_get(type_, h) {
+                cmdq_print!(item, "{}: {}", h + 1, String::from_utf8_lossy(&v));
+            }
+        }
+        cmdq_print!(item, "");
+    }
+}
+
 unsafe fn cmd_show_prompt_history_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
     unsafe {
         let args = cmd_get_args(self_);
         let typestr = args_get(args, b'T');
-        let type_: prompt_type;
+        let clear = std::ptr::eq(cmd_get_entry(self_), &CMD_CLEAR_PROMPT_HISTORY_ENTRY);
 
-        if std::ptr::eq(cmd_get_entry(self_), &CMD_CLEAR_PROMPT_HISTORY_ENTRY) {
-            if typestr.is_null() {
-                for tidx in 0..PROMPT_NTYPES {
-                    for hidx in 0..STATUS_PROMPT_HSIZE[tidx as usize] {
-                        free_(*STATUS_PROMPT_HLIST[tidx as usize].add(hidx as usize));
-                    }
-                    free_(STATUS_PROMPT_HLIST[tidx as usize]);
-                    STATUS_PROMPT_HLIST[tidx as usize] = null_mut();
-                    STATUS_PROMPT_HSIZE[tidx as usize] = 0;
+        if typestr.is_null() {
+            for t in 0..PROMPT_NTYPES {
+                let Ok(type_) = prompt_type::try_from(t) else {
+                    continue;
+                };
+                if clear {
+                    prompt_history_clear(type_);
+                } else {
+                    cmd_show_prompt_history_print(item, type_);
                 }
-            } else {
-                type_ = status_prompt_type(typestr);
-                if type_ == prompt_type::PROMPT_TYPE_INVALID {
-                    cmdq_error!(item, "invalid type: {}", _s(typestr));
-                    return cmd_retval::CMD_RETURN_ERROR;
-                }
-                for hidx in 0..STATUS_PROMPT_HSIZE[type_ as usize] {
-                    free_(*STATUS_PROMPT_HLIST[type_ as usize].add(hidx as usize));
-                }
-                free_(STATUS_PROMPT_HLIST[type_ as usize]);
-                STATUS_PROMPT_HLIST[type_ as usize] = null_mut();
-                STATUS_PROMPT_HSIZE[type_ as usize] = 0;
             }
-
             return cmd_retval::CMD_RETURN_NORMAL;
         }
 
-        if typestr.is_null() {
-            for tidx in 0..PROMPT_NTYPES {
-                cmdq_print!(item, "History for {}:\n", status_prompt_type_string(tidx),);
-                for hidx in 0u32..STATUS_PROMPT_HSIZE[tidx as usize] {
-                    cmdq_print!(
-                        item,
-                        "{}: {}",
-                        hidx + 1,
-                        _s(*STATUS_PROMPT_HLIST[tidx as usize].add(hidx as usize)),
-                    );
-                }
-                cmdq_print!(item, "");
-            }
-        } else {
-            type_ = status_prompt_type(typestr);
-            if type_ == prompt_type::PROMPT_TYPE_INVALID {
-                cmdq_error!(item, "invalid type: {}", _s(typestr));
-                return cmd_retval::CMD_RETURN_ERROR;
-            }
-            cmdq_print!(
-                item,
-                "History for {}:\n",
-                status_prompt_type_string(type_ as u32),
-            );
-            for hidx in 0u32..STATUS_PROMPT_HSIZE[type_ as usize] {
-                cmdq_print!(
-                    item,
-                    "{}: {}",
-                    hidx + 1,
-                    _s(*STATUS_PROMPT_HLIST[type_ as usize].add(hidx as usize)),
-                );
-            }
-            cmdq_print!(item, "");
+        let type_ = prompt_type(&cstr_to_str(typestr));
+        if type_ == prompt_type::PROMPT_TYPE_INVALID {
+            cmdq_error!(item, "invalid type: {}", _s(typestr));
+            return cmd_retval::CMD_RETURN_ERROR;
         }
-
+        if clear {
+            prompt_history_clear(type_);
+        } else {
+            cmd_show_prompt_history_print(item, type_);
+        }
         cmd_retval::CMD_RETURN_NORMAL
     }
 }
