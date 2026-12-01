@@ -299,7 +299,7 @@ pub unsafe fn screen_redraw_cell_border(
         // top-bottom panes share a border which is used to do split colouring. Essentially, treat
         // all tiled panes as being in a single z-index.
         for wp2 in tailq_foreach::<_, discr_zentry>(&raw mut (*w).z_index).map(NonNull::as_ptr) {
-            if !window_pane_visible(wp2) || window_pane_is_floating(wp2) {
+            if !window_pane_is_visible(wp2) || window_pane_is_floating(wp2) {
                 continue;
             }
             let n = screen_redraw_cell_border1(ctx, sb_pos, sb_w, wp2, px, py);
@@ -524,7 +524,7 @@ pub unsafe fn screen_redraw_check_cell(
         // Loop until back to start.
         loop {
             'next: {
-                if !window_pane_visible(wp)
+                if !window_pane_is_visible(wp)
                     || (tiled_only && window_pane_is_floating(wp))
                 {
                     break 'next;
@@ -743,7 +743,7 @@ pub unsafe fn screen_redraw_draw_pane_status(ctx: *mut screen_redraw_ctx) {
         );
 
         for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
-            if !window_pane_visible(wp) {
+            if !window_pane_is_visible(wp) {
                 continue;
             }
             let s = &raw mut (*wp).status_screen;
@@ -948,7 +948,7 @@ pub unsafe fn screen_redraw_pane(
     unsafe {
         let mut ctx = MaybeUninit::<screen_redraw_ctx>::uninit();
 
-        if !window_pane_visible(wp) {
+        if !window_pane_is_visible(wp) {
             return;
         }
 
@@ -1226,7 +1226,7 @@ pub unsafe fn screen_redraw_draw_panes(ctx: *mut screen_redraw_ctx) {
         );
 
         for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
-            if window_pane_visible(wp) {
+            if window_pane_is_visible(wp) {
                 screen_redraw_draw_pane(ctx, wp);
             }
         }
@@ -1352,7 +1352,7 @@ pub unsafe fn screen_redraw_get_visible_ranges(
                 )
             };
             let pyl = i64::from(py);
-            if !found_self || !window_pane_visible(wp) || pyl < tb || pyl > bb {
+            if !found_self || !window_pane_is_visible(wp) || pyl < tb || pyl > bb {
                 continue;
             }
             // The borders of a tiled pane are shared with the panes next to it.
@@ -1545,7 +1545,7 @@ unsafe fn screen_redraw_draw_pane_scrollbars(ctx: *mut screen_redraw_ctx) {
         );
 
         for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
-            if window_pane_show_scrollbar(wp, (*ctx).pane_scrollbars) && window_pane_visible(wp) {
+            if window_pane_show_scrollbar(wp, (*ctx).pane_scrollbars) && window_pane_is_visible(wp) {
                 screen_redraw_draw_pane_scrollbar(ctx, wp);
             }
         }

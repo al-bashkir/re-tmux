@@ -699,7 +699,7 @@ pub unsafe fn input_key_mouse(wp: *mut window_pane, m: *mut mouse_event) {
         if cmd_mouse_at(wp, m, &raw mut x, &raw mut y, 0) != 0 {
             return;
         }
-        if !window_pane_visible(wp) {
+        if !window_pane_is_visible(wp) {
             return;
         }
         if input_key_get_mouse(s, m, x, y, &raw mut buf, &raw mut len) == 0 {

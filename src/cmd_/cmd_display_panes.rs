@@ -323,7 +323,7 @@ unsafe fn cmd_display_panes_draw(c: *mut client, _data: *mut c_void, ctx: *mut s
         );
 
         for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
-            if window_pane_visible(wp) {
+            if window_pane_is_visible(wp) {
                 cmd_display_panes_draw_pane(ctx, wp);
             }
         }

@@ -125,7 +125,7 @@ pub unsafe fn cmd_select_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd
         }
 
         if args_has(args, 'm') || args_has(args, 'M') {
-            if args_has(args, 'm') && !window_pane_visible(wp) {
+            if args_has(args, 'm') && !window_pane_is_visible(wp) {
                 return cmd_retval::CMD_RETURN_NORMAL;
             }
             if server_check_marked() {

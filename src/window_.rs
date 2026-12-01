@@ -661,7 +661,7 @@ pub unsafe fn window_get_active_at(w: *mut window, x: u32, y: u32) -> *mut windo
         // lower pane stop working.
         if pane_status == pane_status::PANE_STATUS_TOP as i32 {
             for wp in tailq_foreach::<_, discr_zentry>(&raw mut (*w).z_index).map(NonNull::as_ptr) {
-                if !window_pane_visible(wp)
+                if !window_pane_is_visible(wp)
                     || window_pane_is_floating(wp)
                 {
                     continue;
@@ -677,7 +677,7 @@ pub unsafe fn window_get_active_at(w: *mut window, x: u32, y: u32) -> *mut windo
         }
 
         for wp in tailq_foreach::<_, discr_zentry>(&raw mut (*w).z_index).map(NonNull::as_ptr) {
-            if !window_pane_visible(wp) {
+            if !window_pane_is_visible(wp) {
                 continue;
             }
             let (xoff, yoff, sx, sy) = window_pane_full_size_offset(wp);
@@ -1489,7 +1489,7 @@ unsafe fn window_pane_copy_paste(wp: *mut window_pane, buf: *mut u8, len: usize)
                 && tailq_empty(&raw mut (*loop_).modes)
                 && (*loop_).fd != -1
                 && !(*loop_).flags.intersects(window_pane_flags::PANE_INPUTOFF)
-                && window_pane_visible(loop_)
+                && window_pane_is_visible(loop_)
                 && options_get_number___::<i64>(&*(*loop_).options, "synchronize-panes") != 0
             {
                 log_debug!(
@@ -1511,7 +1511,7 @@ unsafe fn window_pane_copy_key(wp: *mut window_pane, key: key_code) {
                 && tailq_empty(&raw mut (*loop_).modes)
                 && (*loop_).fd != -1
                 && !(*loop_).flags.intersects(window_pane_flags::PANE_INPUTOFF)
-                && window_pane_visible(loop_)
+                && window_pane_is_visible(loop_)
                 && options_get_number___::<i64>(&*(*loop_).options, "synchronize-panes") != 0
             {
                 input_key_pane(loop_, key, null_mut());
@@ -1587,7 +1587,7 @@ pub unsafe fn window_pane_key(
     0
 }
 
-pub unsafe fn window_pane_visible(wp: *const window_pane) -> bool {
+pub unsafe fn window_pane_is_visible(wp: *const window_pane) -> bool {
     unsafe {
         if !(*(*wp).window).flags.intersects(window_flag::ZOOMED) {
             return true;
