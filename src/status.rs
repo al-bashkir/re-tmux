@@ -15,7 +15,6 @@ use std::io::BufRead;
 use std::io::Write;
 
 use crate::cmd_::cmd_queue::cmdq_get_callback;
-use crate::libc::strncmp;
 use crate::*;
 use crate::options_::*;
 
@@ -24,7 +23,6 @@ struct status_prompt_menu {
     c: *mut client,
     start: u32,
     list: Vec<String>,
-    flag: u8,
 }
 
 pub static PROMPT_TYPE_STRINGS: [&str; 4] = ["command", "search", "target", "window-target"];
@@ -2166,20 +2164,10 @@ fn status_prompt_add_list(list: &mut Vec<String>, s: &str) {
 }
 
 /// Build completion list.
-unsafe fn status_prompt_complete_list(s: *const u8, at_start: i32) -> Vec<String> {
+unsafe fn status_prompt_complete_list(s: *const u8) -> Vec<String> {
     unsafe {
         let mut list = Vec::new();
         let s: &str = &cstr_to_str(s);
-
-        let layouts: [&str; 7] = [
-            "even-horizontal",
-            "even-vertical",
-            "main-horizontal",
-            "main-horizontal-mirrored",
-            "main-vertical",
-            "main-vertical-mirrored",
-            "tiled",
-        ];
 
         for cmdent in CMD_TABLE {
             if cmdent.name.starts_with(s) {
@@ -2212,19 +2200,6 @@ unsafe fn status_prompt_complete_list(s: *const u8, at_start: i32) -> Vec<String
                     status_prompt_add_list(&mut list, &tmp);
                 } // next:
                 a = options_array_next(a);
-            }
-        }
-        if at_start != 0 {
-            return list;
-        }
-        for oe in &OPTIONS_TABLE {
-            if oe.name.starts_with(s) {
-                status_prompt_add_list(&mut list, oe.name);
-            }
-        }
-        for layout in layouts {
-            if layout.starts_with(s) {
-                status_prompt_add_list(&mut list, layout);
             }
         }
         list
@@ -2273,19 +2248,7 @@ unsafe fn status_prompt_menu_callback(
         if key != KEYC_NONE {
             idx += (*spm).start;
             let selected = &(&(*spm).list)[idx as usize];
-            let completion = if (*spm).flag == b'\0' {
-                selected.clone()
-            } else {
-                format!("-{}{}", (*spm).flag as char, selected)
-            };
-            if (*c).prompt_type == prompt_type::PROMPT_TYPE_WINDOW_TARGET {
-                free_((*c).prompt_buffer);
-                let s = format_nul!("{}", completion);
-                (*c).prompt_buffer = utf8_fromcstr(s);
-                (*c).prompt_index = utf8_strlen((*c).prompt_buffer);
-                free_(s);
-                (*c).flags |= client_flag::REDRAWSTATUS;
-            } else if status_prompt_replace_complete(c, Some(&completion)) != 0 {
+            if status_prompt_replace_complete(c, Some(selected)) != 0 {
                 (*c).flags |= client_flag::REDRAWSTATUS;
             }
         }
@@ -2301,7 +2264,6 @@ unsafe fn status_prompt_complete_list_menu(
     c: *mut client,
     list: Vec<String>,
     mut offset: u32,
-    flag: u8,
 ) -> i32 {
     unsafe {
         let mut item: menu_item = zeroed();
@@ -2311,7 +2273,8 @@ unsafe fn status_prompt_complete_list_menu(
         if size <= 1 {
             return 0;
         }
-        if (*c).tty.sy - lines < 3 {
+        // A client that is smaller than its status lines (C wraps the unsigned difference).
+        if (*c).tty.sy.saturating_sub(lines) < 3 {
             return 0;
         }
 
@@ -2319,7 +2282,6 @@ unsafe fn status_prompt_complete_list_menu(
             c,
             start: 0,
             list,
-            flag,
         })) as *mut status_prompt_menu;
 
         let mut height = (*c).tty.sy - lines - 2;
@@ -2381,242 +2343,24 @@ unsafe fn status_prompt_complete_list_menu(
     }
 }
 
-/// Show complete word menu.
-unsafe fn status_prompt_complete_window_menu(
-    c: *mut client,
-    s: *mut session,
-    word: *const u8,
-    mut offset: u32,
-    flag: u8,
-) -> Option<String> {
-    unsafe {
-        let mut item: menu_item = zeroed();
-        let mut list = Vec::new();
-        let lines = status_line_size(c);
-
-        if (*c).tty.sy - lines < 3 {
-            return None;
-        }
-
-        let mut height = (*c).tty.sy - lines - 2;
-        if height > 10 {
-            height = 10;
-        }
-
-        let spm = Box::leak(Box::new(status_prompt_menu {
-            c,
-            start: 0,
-            list: Vec::new(),
-            flag,
-        })) as *mut status_prompt_menu;
-
-        let menu = Box::leak(menu_create(""));
-        for wl in rb_foreach(&raw mut (*s).windows).map(NonNull::as_ptr) {
-            let mut tmp;
-            if !word.is_null() && *word != b'\0' {
-                tmp = format!("{}", (*wl).idx);
-                if !tmp.starts_with(&*cstr_to_str(word)) {
-                    continue;
-                }
-            }
-
-            if (*c).prompt_type == prompt_type::PROMPT_TYPE_WINDOW_TARGET {
-                tmp = format!("{} ({})", (*wl).idx, _s((*(*wl).window).name),);
-                list.push(format!("{}", (*wl).idx));
-            } else {
-                tmp = format!("{}:{} ({})", (*s).name, (*wl).idx, _s((*(*wl).window).name),);
-                list.push(format!("{}:{}", (*s).name, (*wl).idx));
-            }
-            item.name = Cow::Owned(tmp);
-            item.key = (b'0' as u64) + list.len() as u64 - 1;
-            item.command = SyncCharPtr::null();
-            menu_add_item(menu, Some(&item), null_mut(), c, null_mut());
-            drop(item.name);
-
-            if list.len() == height as usize {
-                break;
-            }
-        }
-        if list.is_empty() {
-            menu_free(menu);
-            free_(spm);
-            return None;
-        }
-        if list.len() == 1 {
-            menu_free(menu);
-            let result = if flag != b'\0' {
-                format!("-{}{}", flag as char, &list[0])
-            } else {
-                list[0].clone()
-            };
-            free_(spm);
-            return Some(result);
-        }
-        if height as usize > list.len() {
-            height = list.len() as u32;
-        }
-
-        (*spm).list = list;
-
-        let py = if options_get_number_((*(*c).session).options, "status-position") == 0 {
-            lines
-        } else {
-            (*c).tty.sy - 3 - height
-        };
-        offset += utf8_cstrwidth((*c).prompt_string);
-        offset += status_prompt_area(c).0;
-        if offset > 2 {
-            offset -= 2;
-        } else {
-            offset = 0;
-        }
-
-        if menu_display(
-            menu,
-            MENU_NOMOUSE | MENU_TAB,
-            0,
-            null_mut(),
-            offset,
-            py,
-            c,
-            box_lines::BOX_LINES_DEFAULT,
-            null_mut(),
-            null_mut(),
-            null_mut(),
-            null_mut(),
-            Some(status_prompt_menu_callback),
-            spm.cast(),
-        ) != 0
-        {
-            menu_free(menu);
-            // Assign empty Vec to drop the Vec<String>
-            (*spm).list = Vec::new();
-            free_(spm);
-            return None;
-        }
-        None
-    }
-}
-
-/// Complete a session.
-unsafe fn status_prompt_complete_session(
-    list: &mut Vec<String>,
-    s: *const u8,
-    flag: u8,
-) -> Option<String> {
-    unsafe {
-        let mut n: [u8; 11] = [0; 11];
-
-        for loop_ in rb_foreach(&raw mut SESSIONS).map(NonNull::as_ptr) {
-            if *s == b'\0'
-                || strncmp(
-                    CString::new((*loop_).name.to_string())
-                        .expect("TODO remove this allocation")
-                        .as_ptr()
-                        .cast(),
-                    s,
-                    strlen(s),
-                ) == 0
-            {
-                list.push(format!("{}:", (*loop_).name));
-            } else if *s == b'$' {
-                _ = xsnprintf_!((&raw mut n).cast(), n.len(), "{}", (*loop_).id);
-                if *s.add(1) == b'\0' || strncmp((&raw mut n).cast(), s.add(1), strlen(s) - 1) == 0
-                {
-                    list.push(format!("${}:", _s((&raw const n).cast::<u8>())));
-                }
-            }
-        }
-        let prefix = status_prompt_complete_prefix(list);
-        if prefix.is_empty() {
-            None
-        } else if flag != b'\0' {
-            Some(format!("-{}{}", flag as char, prefix))
-        } else {
-            Some(prefix)
-        }
-    }
-}
-
 /// Complete word.
-unsafe fn status_prompt_complete(c: *mut client, word: *const u8, mut offset: u32) -> Option<String> {
+unsafe fn status_prompt_complete(c: *mut client, word: *const u8, offset: u32) -> Option<String> {
     unsafe {
-        let session: *mut session;
-
-        let s: *const u8;
-        let colon: *mut u8;
-
-        let mut flag: u8 = b'\0';
-
-        let mut list: Vec<String> = Vec::new();
-        let copy: *mut u8;
-        let mut out: Option<String> = None;
-        let word_str = cstr_to_str(word);
-
-        if *word == b'\0'
-            && (*c).prompt_type != prompt_type::PROMPT_TYPE_TARGET
-            && (*c).prompt_type != prompt_type::PROMPT_TYPE_WINDOW_TARGET
-        {
+        // Only the command at the start of a command prompt is completed.
+        if (*c).prompt_type != prompt_type::PROMPT_TYPE_COMMAND || offset != 0 || *word == b'\0' {
             return None;
         }
 
-        'found: {
-            if (*c).prompt_type != prompt_type::PROMPT_TYPE_TARGET
-                && (*c).prompt_type != prompt_type::PROMPT_TYPE_WINDOW_TARGET
-                && strncmp(word, c!("-t"), 2) != 0
-                && strncmp(word, c!("-s"), 2) != 0
-            {
-                list = status_prompt_complete_list(word, (offset == 0) as i32);
-                out = if list.is_empty() {
-                    None
-                } else if list.len() == 1 {
-                    Some(format!("{} ", &list[0]))
-                } else {
-                    Some(status_prompt_complete_prefix(&list))
-                };
-                break 'found;
-            }
+        let word_str = cstr_to_str(word);
+        let mut list = status_prompt_complete_list(word);
+        let mut out = if list.is_empty() {
+            None
+        } else if list.len() == 1 {
+            Some(format!("{} ", &list[0]))
+        } else {
+            Some(status_prompt_complete_prefix(&list))
+        };
 
-            if (*c).prompt_type == prompt_type::PROMPT_TYPE_TARGET
-                || (*c).prompt_type == prompt_type::PROMPT_TYPE_WINDOW_TARGET
-            {
-                s = word;
-                flag = b'\0';
-            } else {
-                s = word.add(2);
-                flag = *word.add(1);
-                offset += 2;
-            }
-
-            // If this is a window completion, open the window menu.
-            if (*c).prompt_type == prompt_type::PROMPT_TYPE_WINDOW_TARGET {
-                out = status_prompt_complete_window_menu(c, (*c).session, s, offset, b'\0');
-                break 'found;
-            }
-            colon = libc::strchr(s, b':' as i32);
-
-            // If there is no colon, complete as a session.
-            if colon.is_null() {
-                out = status_prompt_complete_session(&mut list, s, flag);
-                break 'found;
-            }
-
-            // If there is a colon but no period, find session and show a menu.
-            if libc::strchr(colon.add(1), b'.' as i32).is_null() {
-                if *s == b':' {
-                    session = (*c).session;
-                } else {
-                    copy = xstrdup(s).as_ptr();
-                    *libc::strchr(copy, b':' as i32) = b'\0';
-                    session = session_find(&cstr_to_str(copy));
-                    free_(copy);
-                    if session.is_null() {
-                        break 'found;
-                    }
-                }
-                out = Some(status_prompt_complete_window_menu(c, session, colon.add(1), offset, flag)?);
-            }
-        } // found:
         if !list.is_empty() {
             list.sort_unstable();
             for (i, item) in list.iter().enumerate() {
@@ -2628,11 +2372,9 @@ unsafe fn status_prompt_complete(c: *mut client, word: *const u8, mut offset: u3
             out = None;
         }
 
-        if out.is_some() {
-            // We have a result, list will be automatically dropped
-        } else {
+        if out.is_none() {
             // No result, show menu which takes ownership of list
-            status_prompt_complete_list_menu(c, list, offset, flag);
+            status_prompt_complete_list_menu(c, list, offset);
         }
         out
     }
