@@ -775,7 +775,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 222] = [
         flags: OPTIONS_TABLE_IS_STYLE,
         separator: c!(","),
         text: c!(
-            "Style of the command prompt when in command mode, if 'mode-keys' is set to 'vi'."
+            "Style of the command prompt when in command mode, if 'status-keys' is set to 'vi'."
         ),
         ..options_table_entry::const_default()
     },
