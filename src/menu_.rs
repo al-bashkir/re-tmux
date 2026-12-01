@@ -793,7 +793,7 @@ pub unsafe fn menu_display(
         server_client_set_overlay(
             c,
             0,
-            None,
+            Some(menu_check_cb),
             Some(menu_mode_cb),
             Some(menu_draw_cb),
             Some(menu_key_cb),
