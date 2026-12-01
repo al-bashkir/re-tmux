@@ -222,7 +222,7 @@ pub unsafe fn screen_redraw_pane_border(
         }
 
         // Top/bottom borders
-        if vsplit && pane_status == pane_status::PANE_STATUS_OFF && sb_w == 0 {
+        if vsplit && pane_status == pane_status::PANE_STATUS_OFF {
             if yoff == 0 && py == sy && px <= sx / 2 {
                 return screen_redraw_border_type::SCREEN_REDRAW_BORDER_BOTTOM;
             }
@@ -232,10 +232,10 @@ pub unsafe fn screen_redraw_pane_border(
         } else if sb_pos == PANE_SCROLLBARS_LEFT {
             if (xoff - sb_w == 0 || px >= xoff - sb_w) && (px <= ex || (sb_w != 0 && px < ex + sb_w))
             {
-                if yoff != 0 && py == yoff - 1 {
+                if pane_status != pane_status::PANE_STATUS_BOTTOM && yoff != 0 && py == yoff - 1 {
                     return screen_redraw_border_type::SCREEN_REDRAW_BORDER_TOP;
                 }
-                if py == ey {
+                if pane_status != pane_status::PANE_STATUS_TOP && py == ey {
                     return screen_redraw_border_type::SCREEN_REDRAW_BORDER_BOTTOM;
                 }
             }
@@ -1328,14 +1328,16 @@ pub unsafe fn screen_redraw_get_visible_ranges(
                 continue;
             }
 
-            // The sums wrap as they do for the unsigned variables of C.
-            let tb: u32 = if (*wp).yoff > 0 { ((*wp).yoff - 1) as u32 } else { 0 };
-            let bb: u32 = ((*wp).yoff as u32).wrapping_add((*wp).sy);
-            if !found_self || !window_pane_visible(wp) || py < tb || py > bb {
+            // Signed, as the ints of C after bae5c14941: the top border of a pane at row 0 is -1.
+            let tb = i64::from((*wp).yoff) - 1;
+            let bb = i64::from((*wp).yoff) + i64::from((*wp).sy);
+            let pyl = i64::from(py);
+            if !found_self || !window_pane_visible(wp) || pyl < tb || pyl > bb {
                 continue;
             }
+            // The borders of a tiled pane are shared with the panes next to it.
             let floating = window_pane_is_floating(wp);
-            if !floating && py == bb {
+            if !floating && (pyl == tb || pyl == bb) {
                 continue;
             }
 
