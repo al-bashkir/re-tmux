@@ -18,6 +18,91 @@ static WINDOW_CLIENT_DEFAULT_FORMAT: &str = "#{t/p:client_activity}: session #{s
 static WINDOW_CLIENT_DEFAULT_KEY_FORMAT: &str =
     "#{?#{e|<:#{line},10},#{line},#{e|<:#{line},36},M-#{a:#{e|+:97,#{e|-:#{line},10}}}}";
 
+/// One terminal feature in the info view: green if the client has it, dim if not.
+macro_rules! window_client_feature {
+    ($f:literal) => {
+        concat!(
+            "#{?#{I/f:",
+            $f,
+            "},#[fg=green],#[dim]}#{p/15:#{l:",
+            $f,
+            "}}#[default]"
+        )
+    };
+}
+
+/// The lines of the info view.
+static WINDOW_CLIENT_INFO_LINES: &[&str] = &[
+    "Client Name   #[acs]x#[default] #{client_name} #[dim](PID #{client_pid})#[default]",
+    "Session       #[acs]x#[default] #{session_name}",
+    "Attach Time   #[acs]x#[default] #{t:client_created} #[dim](#{t/r:client_created})#[default]",
+    "Activity Time #[acs]x#[default] #{t:client_created} #[dim](#{t/r:client_created})#[default]",
+    "Terminal Type #[acs]x#[default] #{?client_termtype,#{client_termtype},Unknown}",
+    "TERM          #[acs]x#[default] #{client_termname}",
+    "Size          #[acs]x#[default] #{client_width}x#{client_height} #[dim](cell #{client_cell_width}x#{client_cell_height})#[default]",
+    "Bytes Written #[acs]x#[default] #{client_written} #[dim](#{client_discarded} discarded)#[default]",
+    concat!(
+        "Features      #[acs]x#[default] ",
+        window_client_feature!("256"),
+        " ",
+        window_client_feature!("RGB"),
+        " ",
+        window_client_feature!("bpaste"),
+        " ",
+        window_client_feature!("ccolour")
+    ),
+    concat!(
+        "              #[acs]x#[default] ",
+        window_client_feature!("clipboard"),
+        " ",
+        window_client_feature!("cstyle"),
+        " ",
+        window_client_feature!("extkeys"),
+        " ",
+        window_client_feature!("focus")
+    ),
+    concat!(
+        "              #[acs]x#[default] ",
+        window_client_feature!("hyperlinks"),
+        " ",
+        window_client_feature!("ignorefkeys"),
+        " ",
+        window_client_feature!("margins"),
+        " ",
+        window_client_feature!("mouse")
+    ),
+    concat!(
+        "              #[acs]x#[default] ",
+        window_client_feature!("osc7"),
+        " ",
+        window_client_feature!("overline"),
+        " ",
+        window_client_feature!("progressbar"),
+        " ",
+        window_client_feature!("rectfill")
+    ),
+    concat!(
+        "              #[acs]x#[default] ",
+        window_client_feature!("sixel"),
+        " ",
+        window_client_feature!("strikethrough"),
+        " ",
+        window_client_feature!("sync"),
+        " ",
+        window_client_feature!("title")
+    ),
+    concat!("              #[acs]x#[default] ", window_client_feature!("usstyle")),
+    "#[acs]qqqqqqqqqqqqqqn#{R:q,#{window_width}}#[default]",
+    "prefix        #[acs]x#[default] #{prefix}",
+    "mouse         #[acs]x#[default] #{?mouse,#{?#{I/c:kmous},,#[fg=red]}on,#[dim]off} #{?#{I/c:kmous},,#[align=right]unavailable: [kmous] missing}",
+    "set-clipboard #[acs]x#[default] #{?#{!=:#{set-clipboard},off},#{?#{I/f:clipboard},,#[fg=red]}#{set-clipboard},#[dim]off} #{?#{I/f:clipboard},,#[align=right]unavailable: [Ms] missing}",
+    "get-clipboard #[acs]x#[default] #{?#{!=:#{get-clipboard},off},#{?#{I/f:clipboard},,#[fg=red]}#{get-clipboard},#[dim]off} #{?#{I/f:clipboard},,#[align=right]unavailable: [Ms] missing}",
+    "focus-events  #[acs]x#[default] #{?focus-events,#{?#{I/f:focus},,#[fg=red]}on,#[dim]off} #{?#{I/f:focus},,#[align=right]unavailable: [Enfcs] or [Dcfcs] missing}",
+    "extended-keys #[acs]x#[default] #{?#{!=:#{extended-keys},off},#{?#{I/f:extkeys},,#[fg=red]}#{extended-keys},#[dim]off} #{?#{I/f:extkeys},,#[align=right]unavailable: [Eneks] or [Dseks] missing}",
+    "set-titles    #[acs]x#[default] #{?set-titles,on,#[dim]off}",
+    "escape-time   #[acs]x#[default] #{escape-time} ms",
+];
+
 static WINDOW_CLIENT_MENU_ITEMS: [menu_item; 8] = [
     menu_item::new("Detach", b'd' as _, null()),
     menu_item::new("Detach Tagged", b'D' as _, null()),
@@ -62,6 +147,7 @@ pub struct window_client_modedata {
     key_format: *mut u8,
     command: *mut u8,
     hide_preview_this_pane: bool,
+    preview_is_info: bool,
 
     item_list: Vec<*mut window_client_itemdata>,
 }
@@ -145,6 +231,36 @@ pub unsafe fn window_client_build(
     }
 }
 
+/// Draw the info view: a summary of the terminal of the client and some options that depend on it.
+unsafe fn window_client_draw_info(
+    itemdata: NonNull<window_client_itemdata>,
+    ctx: *mut screen_write_ctx,
+    sx: u32,
+    sy: u32,
+) {
+    unsafe {
+        let c = (*itemdata.as_ptr()).c;
+        let s = (*ctx).s;
+        let (cx, cy) = ((*s).cx, (*s).cy);
+
+        let ft = format_create_defaults(null_mut(), c, null_mut(), null_mut(), null_mut());
+
+        screen_write_cursormove(ctx, cx as i32, cy as i32, 0);
+        for (i, line) in WINDOW_CLIENT_INFO_LINES.iter().enumerate() {
+            if i as u32 == sy {
+                break;
+            }
+            let template = CString::new(*line).unwrap();
+            let expanded = format_expand(ft, template.as_ptr().cast());
+            screen_write_cursormove(ctx, cx as i32, (cy + i as u32) as i32, 0);
+            format_draw(ctx, &GRID_DEFAULT_CELL, sx, &cstr_to_str(expanded), null_mut(), 0);
+            free_(expanded);
+        }
+
+        format_free(ft);
+    }
+}
+
 pub unsafe fn window_client_draw(
     modedata: *mut c_void,
     itemdata: Option<NonNull<c_void>>,
@@ -162,6 +278,10 @@ pub unsafe fn window_client_draw(
         let cy = (*s).cy;
 
         if (*c).session.is_null() || (*c).flags.intersects(CLIENT_UNATTACHEDFLAGS) {
+            return;
+        }
+        if (*data).preview_is_info {
+            window_client_draw_info(item.unwrap(), ctx, sx, sy);
             return;
         }
         let w = (*(*(*c).session).curw).window;
@@ -231,7 +351,8 @@ pub unsafe fn window_client_get_key(
     }
 }
 
-const WINDOW_CLIENT_HELP_LINES: [&str; 8] = [
+const WINDOW_CLIENT_HELP_LINES: [&str; 9] = [
+    "\r\x1b[1m          i \x1b[0m\x0ex\x0f \x1b[0mToggle info view\n",
     "\r\x1b[1m      Enter \x1b[0m\x0ex\x0f \x1b[0mChoose selected %1\n",
     "\r\x1b[1m          d \x1b[0m\x0ex\x0f \x1b[0mDetach selected %1\n",
     "\r\x1b[1m          D \x1b[0m\x0ex\x0f \x1b[0mDetach tagged %1s\n",
@@ -265,6 +386,7 @@ pub unsafe fn window_client_init(
         (*wme.as_ptr()).data = data.cast();
         (*data).wp = wp;
         (*data).hide_preview_this_pane = !args.is_null() && args_has(args, 'h');
+        (*data).preview_is_info = !args.is_null() && args_has(args, 'i');
 
         if args.is_null() || !args_has(args, 'F') {
             (*data).format = xstrdup__(WINDOW_CLIENT_DEFAULT_FORMAT);
@@ -299,6 +421,8 @@ pub unsafe fn window_client_init(
             &raw mut s,
         );
         mode_tree_zoom((*data).data, args);
+
+        mode_tree_view_name((*data).data, if (*data).preview_is_info { "info" } else { "preview" });
 
         mode_tree_build((*data).data);
         mode_tree_draw(&mut *(*data).data);
@@ -395,6 +519,11 @@ pub unsafe fn window_client_key(
             }
             b'D' | b'X' | b'Z' => {
                 mode_tree_each_tagged(mtd, Some(window_client_do_detach), c, key, 0);
+                mode_tree_build(mtd);
+            }
+            b'i' => {
+                (*data).preview_is_info = !(*data).preview_is_info;
+                mode_tree_view_name(mtd, if (*data).preview_is_info { "info" } else { "preview" });
                 mode_tree_build(mtd);
             }
             b'\r' => {

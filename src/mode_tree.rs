@@ -70,6 +70,9 @@ pub struct mode_tree_data {
     menu: &'static [menu_item],
 
     sort_crit: sort_criteria,
+    /// The name of the view, shown in the title of the box (a client mode has a preview and an info
+    /// view).
+    view_name: Option<&'static str>,
 
     buildcb: mode_tree_build_cb,
     drawcb: mode_tree_draw_cb,
@@ -527,6 +530,7 @@ pub unsafe fn mode_tree_start(
             dead: 0,
             zoomed: 0,
             sort_crit: sort_criteria_from_args(args),
+            view_name: None,
             children: zeroed(),
             saved: zeroed(),
             line_list: Vec::default(),
@@ -705,6 +709,13 @@ pub unsafe fn mode_tree_resize(mtd: *mut mode_tree_data, sx: u32, sy: u32) {
         mode_tree_draw(&mut *mtd);
 
         (*(*mtd).wp).flags |= window_pane_flags::PANE_REDRAW;
+    }
+}
+
+/// Set the name of the view that is shown in the title of the box.
+pub unsafe fn mode_tree_view_name(mtd: *mut mode_tree_data, name: &'static str) {
+    unsafe {
+        (*mtd).view_name = Some(name);
     }
 }
 
@@ -987,7 +998,7 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
 
             let text = if mtd.sort_crit.order_seq.is_some() {
                 format_nul!(
-                    " {} (sort: {}{})",
+                    " {} (sort: {}{}){}",
                     _s((*mti).name),
                     sort_order_to_string(mtd.sort_crit.order).unwrap_or_default(),
                     if mtd.sort_crit.reversed {
@@ -995,6 +1006,8 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
                     } else {
                         ""
                     },
+                    mtd.view_name
+                        .map_or_else(String::new, |name| format!(" (view: {name})")),
                 )
             } else {
                 format_nul!(" {}", _s((*mti).name))
