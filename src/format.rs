@@ -29,7 +29,6 @@ bitflags::bitflags! {
         const FORMAT_FORCE   = 2;
         const FORMAT_NOJOBS  = 4;
         const FORMAT_VERBOSE = 8;
-        const FORMAT_LAST    = 0x10;
     }
 }
 
@@ -1906,16 +1905,6 @@ pub unsafe fn format_cb_keypad_flag(ft: *mut format_tree) -> format_table_type {
     }
 }
 
-/// Callback for `loop_last_flag`.
-pub unsafe fn format_cb_loop_last_flag(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if (*ft).flags.intersects(format_flags::FORMAT_LAST) {
-            return "1".into();
-        }
-        "0".into()
-    }
-}
-
 /// Callback for `mouse_all_flag`.
 pub unsafe fn format_cb_mouse_all_flag(ft: *mut format_tree) -> format_table_type {
     unsafe {
@@ -3373,7 +3362,6 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("keypad_cursor_flag", format_cb_keypad_cursor_flag),
     format_table_entry::new("keypad_flag", format_cb_keypad_flag),
     format_table_entry::new("last_window_index", format_cb_last_window_index),
-    format_table_entry::new("loop_last_flag", format_cb_loop_last_flag),
     format_table_entry::new("mouse_all_flag", format_cb_mouse_all_flag),
     format_table_entry::new("mouse_any_flag", format_cb_mouse_any_flag),
     format_table_entry::new("mouse_button_flag", format_cb_mouse_button_flag),
@@ -4530,12 +4518,11 @@ unsafe fn format_loop_sort_arg(
     }
 }
 
-/// Flag for the format of item `i` of `n` in a loop: `loop_last_flag` is set in the last one.
-fn format_loop_last(i: usize, n: usize) -> format_flags {
-    if i + 1 == n {
-        format_flags::FORMAT_LAST
-    } else {
-        format_flags::empty()
+/// Add `loop_index` and `loop_last_flag` to the format of item `i` of `n` in a loop.
+unsafe fn format_loop_add(nft: *mut format_tree, i: usize, n: usize) {
+    unsafe {
+        format_add!(nft, "loop_index", "{}", i);
+        format_add!(nft, "loop_last_flag", "{}", (i + 1 == n) as i32);
     }
 }
 
@@ -4590,7 +4577,8 @@ pub unsafe fn format_loop_sessions(
             } else {
                 all
             };
-            let nft = format_create(c, item, FORMAT_NONE, (*ft).flags | format_loop_last(i, n));
+            let nft = format_create(c, item, FORMAT_NONE, (*ft).flags);
+            format_loop_add(nft, i, n);
             format_defaults(nft, (*ft).c, NonNull::new(s), None, None);
             let mut next = zeroed();
             format_copy_state(&mut next, es, format_expand_flags::empty());
@@ -4700,8 +4688,9 @@ pub unsafe fn format_loop_windows(
                 c,
                 item,
                 FORMAT_WINDOW as i32 | (*w).id as i32,
-                (*ft).flags | format_loop_last(i, n),
+                (*ft).flags,
             );
+            format_loop_add(nft, i, n);
             format_defaults(nft, (*ft).c, NonNull::new((*ft).s), NonNull::new(wl), None);
 
             // Add neighbor window data to the format tree.
@@ -4774,8 +4763,9 @@ pub unsafe fn format_loop_panes(
                 c,
                 item,
                 FORMAT_PANE as i32 | (*wp).id as i32,
-                (*ft).flags | format_loop_last(i, n),
+                (*ft).flags,
             );
+            format_loop_add(nft, i, n);
             format_defaults(
                 nft,
                 (*ft).c,
@@ -4825,7 +4815,8 @@ pub unsafe fn format_loop_clients(
                 "client loop: {}",
                 _s((*c).name),
             );
-            let nft = format_create(c, item, 0, (*ft).flags | format_loop_last(i, n));
+            let nft = format_create(c, item, 0, (*ft).flags);
+            format_loop_add(nft, i, n);
             format_defaults(
                 nft,
                 c,
