@@ -468,10 +468,6 @@ pub unsafe fn server_client_lost(c: *mut client) {
             evtimer_del(&raw mut (*c).message_timer);
         }
 
-        free_((*c).prompt_saved);
-        free_((*c).prompt_string);
-        free_((*c).prompt_buffer);
-
         format_lost_client(c);
         environ_free((*c).environ);
 
@@ -1639,7 +1635,7 @@ unsafe fn server_client_handle_key0(
                 }
             }
             server_client_clear_overlay(c);
-            if !(*c).prompt_string.is_null() {
+            if !(*c).prompt.is_null() {
                 match status_prompt_key(c, (*event).key) {
                     prompt_key_result::PROMPT_KEY_HANDLED | prompt_key_result::PROMPT_KEY_CLOSE => {
                         return 0;
@@ -1969,8 +1965,6 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
         let mut pane_mode = mode_flag::empty();
         let mut cursor;
 
-        let mut n: u32;
-
         let mut cx = 0;
         let mut cy = 0;
         let mut ox = 0;
@@ -1994,7 +1988,7 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
             if let Some(overlay_mode) = (*c).overlay_mode {
                 s = overlay_mode(c, (*c).overlay_data, &raw mut cx, &raw mut cy);
             }
-        } else if !wp.is_null() && (*c).prompt_string.is_null() {
+        } else if !wp.is_null() && (*c).prompt.is_null() {
             s = (*wp).screen;
         } else {
             s = (*c).status.active;
@@ -2011,19 +2005,8 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
         tty_margin_off(tty);
 
         // Move cursor to pane cursor and offset.
-        if !(*c).prompt_string.is_null() {
-            n = options_get_number_((*(*c).session).options, "status-position") as u32;
-            if n == 0 {
-                cy = status_prompt_line_at(c);
-            } else {
-                n = status_line_size(c) - status_prompt_line_at(c);
-                if n <= (*tty).sy {
-                    cy = (*tty).sy - n;
-                } else {
-                    cy = (*tty).sy - 1;
-                }
-            }
-            cx = (*c).prompt_cursor as u32;
+        if !(*c).prompt.is_null() {
+            (cx, cy) = status_prompt_cursor(c);
         } else if !wp.is_null() && (*c).overlay_draw.is_none() {
             cursor = 0;
             pane_mode = (*wp).base.mode;
@@ -2090,7 +2073,7 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
         }
 
         // Clear bracketed paste mode if at the prompt.
-        if (*c).overlay_draw.is_none() && !(*c).prompt_string.is_null() {
+        if (*c).overlay_draw.is_none() && !(*c).prompt.is_null() {
             mode &= !mode_flag::MODE_BRACKETPASTE;
         }
 

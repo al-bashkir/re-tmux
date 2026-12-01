@@ -2297,6 +2297,8 @@ struct status_line {
     active: *mut screen,
     references: c_int,
 
+    prompt_cx: u32,
+
     style: grid_cell,
     entries: [style_line_entry; STATUS_LINES_LIMIT],
 }
@@ -2495,6 +2497,8 @@ bitflags::bitflags! {
         const PROMPT_BSPACE_EXIT = 0x80;
         const PROMPT_NOFREEZE = 0x100;
         const PROMPT_COMMANDMODE = 0x200;
+        const PROMPT_ISPANE = 0x400;
+        const PROMPT_ISMODE = 0x800;
     }
 }
 
@@ -2574,20 +2578,7 @@ struct client {
     message_string: *mut u8,
     message_timer: event,
 
-    prompt_string: *mut u8,
-    prompt_buffer: *mut utf8_data,
-    prompt_state: cmd_find_state,
-    prompt_last: *mut u8,
-    prompt_index: usize,
-    prompt_inputcb: prompt_input_cb,
-    prompt_freecb: prompt_free_cb,
-    prompt_data: *mut c_void,
-    prompt_hindex: [c_uint; PROMPT_NTYPES as usize],
-    prompt_saved: *mut utf8_data,
-
-    prompt_flags: prompt_flags,
-    prompt_type: prompt_type,
-    prompt_cursor: c_int,
+    prompt: *mut prompt,
 
     session: *mut session,
     last_session: *mut session,

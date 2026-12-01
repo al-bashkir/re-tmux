@@ -15,13 +15,6 @@ use crate::cmd_::cmd_queue::cmdq_get_callback;
 use crate::*;
 use crate::options_::*;
 
-#[repr(C)]
-struct status_prompt_menu {
-    c: *mut client,
-    start: u32,
-    list: Vec<String>,
-}
-
 /// Status timer callback.
 unsafe extern "C-unwind" fn status_timer_callback(_fd: i32, _events: i16, c: NonNull<client>) {
     unsafe {
@@ -34,7 +27,7 @@ unsafe extern "C-unwind" fn status_timer_callback(_fd: i32, _events: i16, c: Non
             return;
         }
 
-        if (*c).message_string.is_null() && (*c).prompt_string.is_null() {
+        if (*c).message_string.is_null() && (*c).prompt.is_null() {
             (*c).flags |= client_flag::REDRAWSTATUS;
         }
 
@@ -428,7 +421,7 @@ pub unsafe fn status_message_clear(c: NonNull<client>) {
         free_((*c).message_string);
         (*c).message_string = null_mut();
 
-        if (*c).prompt_string.is_null() {
+        if (*c).prompt.is_null() {
             (*c).tty.flags &= !(tty_flags::TTY_NOCURSOR | tty_flags::TTY_FREEZE);
         }
         (*c).flags |= CLIENT_ALLREDRAWFLAGS; /* was frozen and may have changed */
@@ -446,7 +439,7 @@ unsafe extern "C-unwind" fn status_message_callback(_fd: i32, _event: i16, data:
 
 /// Calculate prompt/message area geometry from the style's width and align directives: x offset
 /// and available width within the status line.
-unsafe fn status_prompt_area(c: *mut client) -> (u32, u32) {
+unsafe fn status_message_area(c: *mut client) -> (u32, u32) {
     unsafe {
         let s = (*c).session;
         let sx = (*c).tty.sx;
@@ -484,7 +477,7 @@ unsafe fn status_prompt_area(c: *mut client) -> (u32, u32) {
 }
 
 /// Escape # characters in a string so `format_draw` treats them as literal.
-fn status_prompt_escape(s: &str) -> String {
+fn status_message_escape(s: &str) -> String {
     s.replace('#', "##")
 }
 
@@ -514,14 +507,14 @@ pub unsafe fn status_message_redraw(c: *mut client) -> i32 {
             messageline = lines - 1;
         }
 
-        let (ax, aw) = status_prompt_area(c);
+        let (ax, aw) = status_message_area(c);
 
         let ft = format_create_defaults(null_mut(), c, null_mut(), null_mut(), null_mut());
 
         // Set #{message} in the format tree. If styles should be ignored in the message
         // content, escape # characters so format_draw treats them as literal text.
         if (*c).message_ignore_styles != 0 {
-            format_add!(ft, "message", "{}", status_prompt_escape(&cstr_to_str((*c).message_string)));
+            format_add!(ft, "message", "{}", status_message_escape(&cstr_to_str((*c).message_string)));
         } else {
             format_add!(ft, "message", "{}", _s((*c).message_string));
         }
@@ -560,14 +553,8 @@ unsafe fn status_prompt_accept(_item: *mut cmdq_item, data: *mut c_void) -> cmd_
     unsafe {
         let c: *mut client = data.cast();
 
-        if !(*c).prompt_string.is_null() {
-            (*c).prompt_inputcb.unwrap()(
-                c,
-                NonNull::new((*c).prompt_data).unwrap(),
-                c!("y"),
-                prompt_key_result::PROMPT_KEY_CLOSE,
-            );
-            status_prompt_clear(c);
+        if !(*c).prompt.is_null() {
+            status_prompt_key(c, 'y' as key_code);
         }
         cmd_retval::CMD_RETURN_NORMAL
     }
@@ -578,7 +565,7 @@ pub unsafe fn status_prompt_set<T>(
     c: *mut client,
     fs: *mut cmd_find_state,
     msg: *const u8,
-    mut input: *const u8,
+    input: *const u8,
     inputcb: unsafe fn(*mut client, NonNull<T>, *const u8, prompt_key_result) -> prompt_result,
     freecb: unsafe fn(NonNull<T>),
     data: *mut T,
@@ -588,58 +575,19 @@ pub unsafe fn status_prompt_set<T>(
     unsafe {
         server_client_clear_overlay(c);
 
-        let ft = if !fs.is_null() {
-            cmd_find_copy_state(&raw mut (*c).prompt_state, fs);
-            format_create_from_state(null_mut(), c, fs)
-        } else {
-            cmd_find_clear_state(&raw mut (*c).prompt_state, cmd_find_flags::empty());
-            format_create_defaults(null_mut(), c, null_mut(), null_mut(), null_mut())
-        };
-
-        if input.is_null() {
-            input = c!("");
-        }
-
         status_message_clear(NonNull::new_unchecked(c));
         status_prompt_clear(c);
         status_push_screen(c);
 
-        // The prompt is expanded when it is drawn, with the formats and the input.
-        (*c).prompt_string = xstrdup(msg).as_ptr();
-
-        let tmp = if flags.intersects(prompt_flags::PROMPT_NOFORMAT) {
-            xstrdup(input).as_ptr()
-        } else {
-            format_expand_time(ft, input)
-        };
-        if flags.intersects(prompt_flags::PROMPT_INCREMENTAL) {
-            (*c).prompt_last = xstrdup(tmp).as_ptr();
-            (*c).prompt_buffer = utf8_fromcstr(c!(""));
-        } else {
-            (*c).prompt_last = null_mut();
-            (*c).prompt_buffer = utf8_fromcstr(tmp);
-        }
-        (*c).prompt_index = utf8_strlen((*c).prompt_buffer);
-        free_(tmp);
-
-        (*c).prompt_inputcb = Some(std::mem::transmute::<
-            unsafe fn(*mut client, NonNull<T>, *const u8, prompt_key_result) -> prompt_result,
-            unsafe fn(*mut client, NonNull<c_void>, *const u8, prompt_key_result) -> prompt_result,
-        >(inputcb));
-        (*c).prompt_freecb = Some(std::mem::transmute::<
-            unsafe fn(NonNull<T>),
-            unsafe fn(NonNull<c_void>),
-        >(freecb));
-        (*c).prompt_data = data.cast(); // note we know this is non null
-
-        libc::memset(
-            (&raw mut (*c).prompt_hindex).cast(),
-            0,
-            size_of::<[u32; PROMPT_NTYPES as usize]>(),
-        );
-
-        (*c).prompt_flags = flags;
-        (*c).prompt_type = prompt_type;
+        let mut pd = prompt_create_data::new();
+        prompt_set_options(&mut pd, (*c).session);
+        pd.fs = fs;
+        pd.prompt = msg;
+        pd.input = input;
+        pd.type_ = prompt_type;
+        pd.flags = flags;
+        pd.set_callbacks(inputcb, freecb, data);
+        (*c).prompt = prompt_create(&pd);
 
         if !flags.intersects(prompt_flags::PROMPT_INCREMENTAL)
             && !flags.intersects(prompt_flags::PROMPT_NOFREEZE)
@@ -648,18 +596,7 @@ pub unsafe fn status_prompt_set<T>(
         }
         (*c).flags |= client_flag::REDRAWSTATUS;
 
-        if flags.intersects(prompt_flags::PROMPT_INCREMENTAL) {
-            let tmp = utf8_tocstr((*c).prompt_buffer);
-            let cp = format_nul!("={}", _s(tmp));
-            (*c).prompt_inputcb.unwrap()(
-                c,
-                NonNull::new((*c).prompt_data).unwrap(),
-                cp,
-                prompt_key_result::PROMPT_KEY_HANDLED,
-            );
-            free_(cp);
-            free_(tmp);
-        }
+        prompt_incremental_start((*c).prompt, c);
 
         if flags.intersects(prompt_flags::PROMPT_SINGLE)
             && flags.intersects(prompt_flags::PROMPT_ACCEPT)
@@ -669,34 +606,20 @@ pub unsafe fn status_prompt_set<T>(
                 cmdq_get_callback!(status_prompt_accept, c.cast()).as_ptr(),
             );
         }
-        format_free(ft);
     }
 }
 
 /// Remove status line prompt.
 pub unsafe fn status_prompt_clear(c: *mut client) {
     unsafe {
-        if (*c).prompt_string.is_null() {
+        if (*c).prompt.is_null() {
             return;
         }
 
-        if let (Some(prompt_freecb), Some(prompt_data)) =
-            ((*c).prompt_freecb, NonNull::new((*c).prompt_data))
-        {
-            prompt_freecb(prompt_data);
-        }
-
-        free_((*c).prompt_last);
-        (*c).prompt_last = null_mut();
-
-        free_((*c).prompt_string);
-        (*c).prompt_string = null_mut();
-
-        free_((*c).prompt_buffer);
-        (*c).prompt_buffer = null_mut();
-
-        free_((*c).prompt_saved);
-        (*c).prompt_saved = null_mut();
+        // The free callback runs with no prompt on the client.
+        let pr = (*c).prompt;
+        (*c).prompt = null_mut();
+        prompt_free(pr);
 
         (*c).tty.flags &= !(tty_flags::TTY_NOCURSOR | tty_flags::TTY_FREEZE);
         (*c).flags |= CLIENT_ALLREDRAWFLAGS; /* was frozen and may have changed */
@@ -708,88 +631,27 @@ pub unsafe fn status_prompt_clear(c: *mut client) {
 /// Update status line prompt with a new prompt string.
 pub unsafe fn status_prompt_update(c: *mut client, msg: *const u8, input: *const u8) {
     unsafe {
-        let ft = if cmd_find_valid_state(&raw const (*c).prompt_state) {
-            format_create_from_state(null_mut(), c, &raw mut (*c).prompt_state)
-        } else {
-            format_create_defaults(null_mut(), c, null_mut(), null_mut(), null_mut())
-        };
-
-        free_((*c).prompt_string);
-        (*c).prompt_string = xstrdup(msg).as_ptr();
-
-        free_((*c).prompt_buffer);
-        let tmp = format_expand_time(ft, input);
-        (*c).prompt_buffer = utf8_fromcstr(tmp);
-        (*c).prompt_index = utf8_strlen((*c).prompt_buffer);
-        free_(tmp);
-
-        libc::memset(
-            (&raw mut (*c).prompt_hindex).cast(),
-            0,
-            size_of::<[u32; PROMPT_NTYPES as usize]>(),
-        );
-
+        if (*c).prompt.is_null() {
+            return;
+        }
+        prompt_update((*c).prompt, msg, input);
         (*c).flags |= client_flag::REDRAWSTATUS;
-        format_free(ft);
     }
 }
 
-/// Redraw character. Return true if can continue redrawing, false otherwise.
-unsafe fn status_prompt_redraw_character(
-    ctx: *mut screen_write_ctx,
-    offset: u32,
-    pwidth: u32,
-    width: &mut u32,
-    gc: *mut grid_cell,
-    ud: *const utf8_data,
-) -> bool {
+/// Get the screen line on which the prompt is drawn.
+unsafe fn status_prompt_screen_line(c: *mut client) -> u32 {
     unsafe {
-        if *width < offset {
-            *width += (*ud).width as u32;
-            return true;
-        }
-        if *width >= offset + pwidth {
-            return false;
-        }
-        *width += (*ud).width as u32;
-        if *width > offset + pwidth {
-            return false;
-        }
+        let tty = &raw mut (*c).tty;
 
-        let ch = (*ud).data[0];
-        if (*ud).size == 1 && (ch <= 0x1f || ch == 0x7f) {
-            (*gc).data.data[0] = b'^';
-            (*gc).data.data[1] = if ch == 0x7f { b'?' } else { ch | 0x40 };
-            (*gc).data.size = 2;
-            (*gc).data.have = 2;
-            (*gc).data.width = 2;
-        } else {
-            utf8_copy(&raw mut (*gc).data, ud);
+        if options_get_number_((*(*c).session).options, "status-position") == 0 {
+            return status_prompt_line_at(c);
         }
-        screen_write_cell(ctx, gc);
-        true
-    }
-}
-
-/// Redraw quote indicator '^' if necessary. Return true if can continue redrawing, false otherwise.
-unsafe fn status_prompt_redraw_quote(
-    c: *const client,
-    pcursor: u32,
-    ctx: *mut screen_write_ctx,
-    offset: u32,
-    pwidth: u32,
-    width: &mut u32,
-    gc: *mut grid_cell,
-) -> bool {
-    unsafe {
-        if (*c).prompt_flags.intersects(prompt_flags::PROMPT_QUOTENEXT)
-            && (*(*ctx).s).cx == pcursor + 1
-        {
-            let mut ud: utf8_data = zeroed();
-            utf8_set(&raw mut ud, b'^');
-            return status_prompt_redraw_character(ctx, offset, pwidth, width, gc, &raw const ud);
+        let n = status_line_size(c) - status_prompt_line_at(c);
+        if n <= (*tty).sy {
+            return (*tty).sy - n;
         }
-        true
+        (*tty).sy.saturating_sub(1)
     }
 }
 
@@ -799,159 +661,43 @@ pub unsafe fn status_prompt_redraw(c: *mut client) -> i32 {
         let sl = &raw mut (*c).status;
         let mut ctx: screen_write_ctx = zeroed();
 
-        let s = (*c).session;
-
-        let offset: u32;
-
-        let mut gc: grid_cell = zeroed();
-        let mut old_screen: screen;
-        let ft: *mut format_tree;
-
-        'finished: {
-            if (*c).tty.sx == 0 || (*c).tty.sy == 0 {
-                return 0;
-            }
-            old_screen = (*(*sl).active).clone();
-
-            let mut lines = status_line_size(c);
-            if lines <= 1 {
-                lines = 1;
-            }
-            screen_init((*sl).active, (*c).tty.sx, lines, 0);
-
-            // The formats are not cached: they keep pointers that may be stale.
-            ft = if cmd_find_valid_state(&raw const (*c).prompt_state) {
-                format_create_from_state(null_mut(), c, &raw mut (*c).prompt_state)
-            } else {
-                format_create_defaults(null_mut(), c, null_mut(), null_mut(), null_mut())
-            };
-
-            let n = options_get_number_((*s).options, "prompt-cursor-colour");
-            (*(*sl).active).default_ccolour = n as i32;
-            let n = if (*c).prompt_flags.intersects(prompt_flags::PROMPT_COMMANDMODE) {
-                options_get_number_((*s).options, "prompt-command-cursor-style")
-            } else {
-                options_get_number_((*s).options, "prompt-cursor-style")
-            };
-            screen_set_cursor_style(
-                n as u32,
-                &raw mut (*(*sl).active).default_cstyle,
-                &raw mut (*(*sl).active).default_mode,
-            );
-
-            let mut promptline = status_prompt_line_at(c);
-            if promptline > lines - 1 {
-                promptline = lines - 1;
-            }
-
-            if (*c).prompt_flags.intersects(prompt_flags::PROMPT_COMMANDMODE) {
-                style_apply(&raw mut gc, (*s).options, c!("message-command-style"), null_mut());
-            } else {
-                style_apply(&raw mut gc, (*s).options, c!("message-style"), null_mut());
-            }
-
-            let (ax, aw) = status_prompt_area(c);
-
-            let tmp = utf8_tocstr((*c).prompt_buffer);
-            format_add!(ft, "prompt_input", "{}", _s(tmp));
-            let prompt = format_expand_time(ft, (*c).prompt_string);
-            free_(tmp);
-
-            // Set #{message} to the prompt string and expand message-format. format_draw
-            // handles fill, alignment, and decorations in one call.
-            format_add!(ft, "message", "{}", _s(prompt));
-            format_add!(
-                ft,
-                "command_prompt",
-                "{}",
-                (*c).prompt_flags.intersects(prompt_flags::PROMPT_COMMANDMODE) as i32
-            );
-            let msgfmt = options_get_string((*s).options, "message-format");
-            let expanded = format_expand_time(ft, msgfmt);
-            free_(prompt);
-
-            let mut start = format_width(&cstr_to_str(expanded));
-            if start > aw {
-                start = aw;
-            }
-
-            screen_write_start(&raw mut ctx, (*sl).active);
-            screen_write_fast_copy(
-                &raw mut ctx,
-                &raw mut (*sl).screen,
-                0,
-                0,
-                (*c).tty.sx,
-                lines,
-            );
-            screen_write_cursormove(&raw mut ctx, ax as i32, promptline as i32, 0);
-            format_draw(&raw mut ctx, &raw const gc, aw, &cstr_to_str(expanded), null_mut(), 0);
-            screen_write_cursormove(&raw mut ctx, (ax + start) as i32, promptline as i32, 0);
-
-            free_(expanded);
-
-            let left = aw - start;
-            if left == 0 {
-                break 'finished;
-            }
-
-            let pcursor = utf8_strwidth((*c).prompt_buffer, (*c).prompt_index as isize);
-            let mut pwidth = utf8_strwidth((*c).prompt_buffer, -1);
-            if (*c).prompt_flags.intersects(prompt_flags::PROMPT_QUOTENEXT) {
-                pwidth += 1;
-            }
-            if pcursor >= left {
-                // The cursor would be outside the screen so start drawing
-                // with it on the right.
-                offset = (pcursor - left) + 1;
-                pwidth = left;
-            } else {
-                offset = 0;
-            }
-            if pwidth > left {
-                pwidth = left;
-            }
-            (*c).prompt_cursor =
-                ((ax + start) as isize + pcursor as isize - offset as isize) as i32;
-
-            let mut width = 0;
-            let mut i = 0;
-            while (*(*c).prompt_buffer.add(i)).size != 0 {
-                if !status_prompt_redraw_quote(
-                    c,
-                    pcursor,
-                    &raw mut ctx,
-                    offset,
-                    pwidth,
-                    &mut width,
-                    &raw mut gc,
-                ) {
-                    break;
-                }
-                if !status_prompt_redraw_character(
-                    &raw mut ctx,
-                    offset,
-                    pwidth,
-                    &mut width,
-                    &raw mut gc,
-                    (*c).prompt_buffer.add(i),
-                ) {
-                    break;
-                }
-                i += 1;
-            }
-            status_prompt_redraw_quote(
-                c,
-                pcursor,
-                &raw mut ctx,
-                offset,
-                pwidth,
-                &mut width,
-                &raw mut gc,
-            );
+        if (*c).tty.sx == 0 || (*c).tty.sy == 0 {
+            return 0;
         }
-        // finished:
-        format_free(ft);
+        let mut old_screen = (*(*sl).active).clone();
+
+        let mut lines = status_line_size(c);
+        if lines <= 1 {
+            lines = 1;
+        }
+        screen_init((*sl).active, (*c).tty.sx, lines, 0);
+
+        let mut promptline = status_prompt_line_at(c);
+        if promptline > lines - 1 {
+            promptline = lines - 1;
+        }
+
+        let (ax, aw) = status_message_area(c);
+
+        screen_write_start(&raw mut ctx, (*sl).active);
+        screen_write_fast_copy(
+            &raw mut ctx,
+            &raw mut (*sl).screen,
+            0,
+            0,
+            (*c).tty.sx,
+            lines,
+        );
+
+        let mut pdd = prompt_draw_data {
+            ctx: &raw mut ctx,
+            area_x: ax,
+            area_width: aw,
+            prompt_line: promptline,
+            cursor_x: &raw mut (*sl).prompt_cx,
+        };
+        prompt_draw((*c).prompt, &mut pdd);
+
         screen_write_stop(&raw mut ctx);
 
         if grid_compare((*(*sl).active).grid, old_screen.grid) == 0 {
@@ -963,1311 +709,29 @@ pub unsafe fn status_prompt_redraw(c: *mut client) -> i32 {
     }
 }
 
-/// Is this a separator?
-unsafe fn status_prompt_in_list(ws: *const u8, ud: *const utf8_data) -> i32 {
-    unsafe {
-        if (*ud).size != 1 || (*ud).width != 1 {
-            return 0;
-        }
-        !libc::strchr(ws, (*ud).data[0] as i32).is_null() as i32
-    }
-}
-
-/// Is this a space?
-unsafe fn status_prompt_space(ud: *const utf8_data) -> i32 {
-    unsafe {
-        if (*ud).size != 1 || (*ud).width != 1 {
-            return 0;
-        }
-        ((*ud).data[0] == b' ') as i32
-    }
-}
-
-/// Translate a keypad key to the text it types.
-fn status_prompt_keypad_key(key: key_code) -> key_code {
-    use keyc::*;
-
-    const KEYPAD_TEXT: [(key_code, u8); 16] = [
-        (KEYC_KP_SLASH as key_code, b'/'),
-        (KEYC_KP_STAR as key_code, b'*'),
-        (KEYC_KP_MINUS as key_code, b'-'),
-        (KEYC_KP_SEVEN as key_code, b'7'),
-        (KEYC_KP_EIGHT as key_code, b'8'),
-        (KEYC_KP_NINE as key_code, b'9'),
-        (KEYC_KP_PLUS as key_code, b'+'),
-        (KEYC_KP_FOUR as key_code, b'4'),
-        (KEYC_KP_FIVE as key_code, b'5'),
-        (KEYC_KP_SIX as key_code, b'6'),
-        (KEYC_KP_ONE as key_code, b'1'),
-        (KEYC_KP_TWO as key_code, b'2'),
-        (KEYC_KP_THREE as key_code, b'3'),
-        (KEYC_KP_ENTER as key_code, b'\r'),
-        (KEYC_KP_ZERO as key_code, b'0'),
-        (KEYC_KP_PERIOD as key_code, b'.'),
-    ];
-
-    if key & KEYC_MASK_MODIFIERS != 0 {
-        return key;
-    }
-    match KEYPAD_TEXT.iter().find(|(k, _)| *k == key) {
-        Some(&(_, text)) => text as key_code,
-        None => key,
-    }
-}
-
-/// Translate key from vi to emacs. Return 0 to drop key, 1 to process the key
-/// as an emacs key; return 2 to append to the buffer.
-unsafe fn status_prompt_translate_key(
-    c: *mut client,
-    key: key_code,
-    new_key: *mut key_code,
-) -> i32 {
-    unsafe {
-        if !(*c).prompt_flags.intersects(prompt_flags::PROMPT_COMMANDMODE) {
-            match key {
-                code::A_CTRL
-                | code::C_CTRL
-                | code::E_CTRL
-                | code::G_CTRL
-                | code::H_CTRL
-                | code::TAB
-                | code::K_CTRL
-                | code::N_CTRL
-                | code::P_CTRL
-                | code::T_CTRL
-                | code::U_CTRL
-                | code::V_CTRL
-                | code::W_CTRL
-                | code::Y_CTRL
-                | code::LF
-                | code::CR
-                | code::LEFT_CTRL
-                | code::RIGHT_CTRL
-                | code::KEYC_BSPACE
-                | code::KEYC_DC
-                | code::KEYC_DOWN
-                | code::KEYC_END
-                | code::KEYC_HOME
-                | code::KEYC_LEFT
-                | code::KEYC_RIGHT
-                | code::KEYC_UP => {
-                    *new_key = key;
-                    return 1;
-                }
-                code::ESC | code::BRACKET_CTRL => {
-                    (*c).prompt_flags |= prompt_flags::PROMPT_COMMANDMODE;
-                    if (*c).prompt_index != 0 {
-                        (*c).prompt_index -= 1;
-                    }
-                    (*c).flags |= client_flag::REDRAWSTATUS;
-                    return 0;
-                }
-                _ => (),
-            }
-            *new_key = key;
-            return 2;
-        }
-
-        match key {
-            code::KEYC_BSPACE => {
-                *new_key = keyc::KEYC_LEFT as u64;
-                return 1;
-            }
-            code::A_UPPER | code::I_UPPER | code::C_UPPER | code::S | code::A => {
-                (*c).prompt_flags &= !prompt_flags::PROMPT_COMMANDMODE;
-                (*c).flags |= client_flag::REDRAWSTATUS;
-            }
-            code::S_UPPER => {
-                (*c).prompt_flags &= !prompt_flags::PROMPT_COMMANDMODE;
-                (*c).flags |= client_flag::REDRAWSTATUS;
-                *new_key = b'u' as u64 | KEYC_CTRL;
-                return 1;
-            }
-            code::I => {
-                (*c).prompt_flags &= !prompt_flags::PROMPT_COMMANDMODE;
-                (*c).flags |= client_flag::REDRAWSTATUS;
-                return 0;
-            }
-            code::ESC | code::BRACKET_CTRL => return 0,
-            _ => (),
-        }
-
-        match key {
-            code::A_UPPER | code::DOLLAR => {
-                *new_key = keyc::KEYC_END as u64;
-                return 1;
-            }
-            code::I_UPPER | code::ZERO | code::CARET => {
-                *new_key = keyc::KEYC_HOME as u64;
-                return 1;
-            }
-            code::C_UPPER | code::D_UPPER => {
-                *new_key = b'k' as u64 | KEYC_CTRL;
-                return 1;
-            }
-            code::KEYC_BSPACE | code::X_UPPER => {
-                *new_key = keyc::KEYC_BSPACE as u64;
-                return 1;
-            }
-            code::B => {
-                *new_key = b'b' as u64 | KEYC_META;
-                return 1;
-            }
-            code::B_UPPER => {
-                *new_key = b'B' as u64 | KEYC_VI;
-                return 1;
-            }
-            code::D => {
-                *new_key = b'u' as u64 | KEYC_CTRL;
-                return 1;
-            }
-            code::E => {
-                *new_key = b'e' as u64 | KEYC_VI;
-                return 1;
-            }
-            code::E_UPPER => {
-                *new_key = b'E' as u64 | KEYC_VI;
-                return 1;
-            }
-            code::W => {
-                *new_key = b'w' as u64 | KEYC_VI;
-                return 1;
-            }
-            code::W_UPPER => {
-                *new_key = b'W' as u64 | KEYC_VI;
-                return 1;
-            }
-            code::P => {
-                *new_key = b'y' as u64 | KEYC_CTRL;
-                return 1;
-            }
-            code::Q => {
-                *new_key = b'c' as u64 | KEYC_CTRL;
-                return 1;
-            }
-            code::S | code::KEYC_DC | code::X => {
-                *new_key = keyc::KEYC_DC as u64;
-                return 1;
-            }
-            code::KEYC_DOWN | code::J => {
-                *new_key = keyc::KEYC_DOWN as u64;
-                return 1;
-            }
-            code::KEYC_LEFT | code::H => {
-                *new_key = keyc::KEYC_LEFT as u64;
-                return 1;
-            }
-            code::A | code::KEYC_RIGHT | code::L => {
-                *new_key = keyc::KEYC_RIGHT as u64;
-                return 1;
-            }
-            code::KEYC_UP | code::K => {
-                *new_key = keyc::KEYC_UP as u64;
-                return 1;
-            }
-            code::H_CTRL | code::C_CTRL | code::CR | code::LF => {
-                return 1;
-            }
-            _ => (),
-        }
-
-        0
-    }
-}
-
-/// Paste into prompt.
-unsafe fn status_prompt_paste(c: *mut client) -> i32 {
-    unsafe {
-        // struct paste_buffer *pb;
-        // const char *bufdata;
-        // size_t size, n, bufsize;
-        // u_int i;
-        // struct utf8_data *ud, *udp;
-        // enum utf8_state more;
-
-        let mut bufsize: usize = 0;
-        let n: usize;
-
-        let ud: *mut utf8_data;
-        let size = utf8_strlen((*c).prompt_buffer);
-        if !(*c).prompt_saved.is_null() {
-            ud = (*c).prompt_saved;
-            n = utf8_strlen((*c).prompt_saved);
-        } else {
-            let pb = paste_get_top(null_mut());
-            if pb.is_null() {
-                return 0;
-            }
-            let bufdata: *const u8 = paste_buffer_data(pb, &raw mut bufsize).cast();
-            let mut udp = xreallocarray_::<utf8_data>(null_mut(), bufsize + 1).as_ptr();
-            ud = udp;
-            let mut i: u32 = 0;
-            while i as usize != bufsize {
-                let mut more = utf8_open(udp, *bufdata.add(i as usize));
-                if more == utf8_state::UTF8_MORE {
-                    while {
-                        i += 1;
-                        i as usize != bufsize && more == utf8_state::UTF8_MORE
-                    } {
-                        more = utf8_append(udp, *bufdata.add(i as usize));
-                    }
-                    if more == utf8_state::UTF8_DONE {
-                        udp = udp.add(1);
-                        continue;
-                    }
-                    i -= (*udp).have as u32;
-                }
-                if *bufdata.add(i as usize) <= 31 || *bufdata.add(i as usize) >= 127 {
-                    break;
-                }
-                utf8_set(udp, *bufdata.add(i as usize));
-                udp = udp.add(1);
-                i += 1;
-            }
-            (*udp).size = 0;
-            n = udp.offset_from_unsigned(ud);
-        }
-        if n != 0 {
-            (*c).prompt_buffer =
-                xreallocarray_::<utf8_data>((*c).prompt_buffer, size + n + 1).as_ptr();
-            if (*c).prompt_index == size {
-                libc::memcpy(
-                    (*c).prompt_buffer.add((*c).prompt_index).cast(),
-                    ud.cast(),
-                    n * size_of::<utf8_data>(),
-                );
-                (*c).prompt_index += n;
-                (*(*c).prompt_buffer.add((*c).prompt_index)).size = 0;
-            } else {
-                libc::memmove(
-                    (*c).prompt_buffer.add((*c).prompt_index + n).cast(),
-                    (*c).prompt_buffer.add((*c).prompt_index).cast(),
-                    (size + 1 - (*c).prompt_index) * size_of::<utf8_data>(),
-                );
-                libc::memcpy(
-                    (*c).prompt_buffer.add((*c).prompt_index).cast(),
-                    ud.cast(),
-                    n * size_of::<utf8_data>(),
-                );
-                (*c).prompt_index += n;
-            }
-        }
-        if ud != (*c).prompt_saved {
-            free_(ud);
-        }
-        1
-    }
-}
-
-/// Finish completion.
-unsafe fn status_prompt_replace_complete(c: *mut client, s: Option<&str>) -> i32 {
-    unsafe {
-        let mut word: [u8; 64] = [0; 64];
-        let completion: Option<String>;
-
-        let mut used: usize;
-
-        let mut last: *mut utf8_data;
-        let mut ud: *mut utf8_data;
-
-        // Work out where the cursor currently is.
-        let idx = (*c).prompt_index.saturating_sub(1);
-        let mut size = utf8_strlen((*c).prompt_buffer);
-
-        // Find the word we are in.
-        let mut first = (*c).prompt_buffer.add(idx);
-        while first.addr() > (*c).prompt_buffer.addr() && status_prompt_space(first) == 0 {
-            first = first.sub(1);
-        }
-        while (*first).size != 0 && status_prompt_space(first) != 0 {
-            first = first.add(1);
-        }
-        last = (*c).prompt_buffer.add(idx);
-        while (*last).size != 0 && status_prompt_space(last) == 0 {
-            last = last.add(1);
-        }
-        while last > (*c).prompt_buffer && status_prompt_space(last) != 0 {
-            last = last.sub(1);
-        }
-        if (*last).size != 0 {
-            last = last.add(1);
-        }
-        if last < first {
-            return 0;
-        }
-
-        let s_str = if let Some(s) = s {
-            s
-        } else {
-            used = 0;
-            ud = first;
-            while ud < last {
-                if used + (*ud).size as usize >= word.len() {
-                    break;
-                }
-                libc::memcpy(
-                    (&raw mut word as *mut i8).add(used).cast(),
-                    (&raw mut (*ud).data).cast(),
-                    (*ud).size as usize,
-                );
-                used += (*ud).size as usize;
-                ud = ud.add(1);
-            }
-            if ud != last {
-                return 0;
-            }
-            word[used] = b'\0';
-
-            // Try to complete it.
-            completion = status_prompt_complete(
-                c,
-                (&raw const word).cast(),
-                first.offset_from_unsigned((*c).prompt_buffer) as u32,
-            );
-            if completion.is_none() {
-                return 0;
-            }
-            completion.as_ref().unwrap().as_str()
-        };
-
-        // Trim out word.
-        let n: usize = size - last.offset_from_unsigned((*c).prompt_buffer) + 1; /* with \0 */
-        libc::memmove(first.cast(), last.cast(), n * size_of::<utf8_data>());
-        size -= last.offset_from_unsigned(first);
-
-        // Insert the new word.
-        size += s_str.len();
-        let off: usize = first.offset_from_unsigned((*c).prompt_buffer);
-        (*c).prompt_buffer = xreallocarray_::<utf8_data>((*c).prompt_buffer, size + 1).as_ptr();
-        first = (*c).prompt_buffer.add(off);
-        libc::memmove(
-            first.add(s_str.len()).cast(),
-            first.cast(),
-            n * size_of::<utf8_data>(),
-        );
-        for (idx, &byte) in s_str.as_bytes().iter().enumerate() {
-            utf8_set(first.add(idx), byte);
-        }
-        (*c).prompt_index = first.offset_from_unsigned((*c).prompt_buffer) + s_str.len();
-
-        1
-    }
-}
-
-/// Prompt forward to the next beginning of a word.
-unsafe fn status_prompt_forward_word(c: *mut client, size: usize, vi: i32, separators: *const u8) {
-    unsafe {
-        let mut idx = (*c).prompt_index;
-
-        // In emacs mode, skip until the first non-whitespace character.
-        if vi == 0 {
-            while idx != size && status_prompt_space((*c).prompt_buffer.add(idx)) != 0 {
-                idx += 1;
-            }
-        }
-
-        // Can't move forward if we're already at the end.
-        if idx == size {
-            (*c).prompt_index = idx;
-            return;
-        }
-
-        // Determine the current character class (separators or not).
-        let word_is_separators =
-            (status_prompt_in_list(separators, (*c).prompt_buffer.add(idx)) != 0
-                && status_prompt_space((*c).prompt_buffer.add(idx)) == 0) as i32;
-
-        // Skip ahead until the first space or opposite character class.
-        loop {
-            idx += 1;
-            if status_prompt_space((*c).prompt_buffer.add(idx)) != 0 {
-                // In vi mode, go to the start of the next word.
-                if vi != 0 {
-                    while idx != size && status_prompt_space((*c).prompt_buffer.add(idx)) != 0 {
-                        idx += 1;
-                    }
-                }
-                break;
-            }
-
-            if !(idx != size
-                && word_is_separators
-                    == status_prompt_in_list(separators, (*c).prompt_buffer.add(idx)))
-            {
-                break;
-            }
-        }
-
-        (*c).prompt_index = idx;
-    }
-}
-
-/// Prompt forward to the next end of a word.
-unsafe fn status_prompt_end_word(c: *mut client, size: usize, separators: *const u8) {
-    unsafe {
-        let mut idx = (*c).prompt_index;
-        // int word_is_separators;
-
-        // Can't move forward if we're already at the end.
-        if idx == size {
-            return;
-        }
-
-        // Find the next word.
-        loop {
-            idx += 1;
-            if idx == size {
-                (*c).prompt_index = idx;
-                return;
-            }
-            if status_prompt_space((*c).prompt_buffer.add(idx)) == 0 {
-                break;
-            }
-        }
-
-        // Determine the character class (separators or not).
-        let word_is_separators = status_prompt_in_list(separators, (*c).prompt_buffer.add(idx));
-
-        // Skip ahead until the next space or opposite character class.
-        loop {
-            idx += 1;
-            if idx == size {
-                break;
-            }
-            if !(status_prompt_space((*c).prompt_buffer.add(idx)) == 0
-                && word_is_separators
-                    == status_prompt_in_list(separators, (*c).prompt_buffer.add(idx)))
-            {
-                break;
-            }
-        }
-
-        // Back up to the previous character to stop at the end of the word.
-        (*c).prompt_index = idx - 1;
-    }
-}
-
-/// Prompt backward to the previous beginning of a word.
-unsafe fn status_prompt_backward_word(c: *mut client, separators: *const u8) {
-    unsafe {
-        let mut idx = (*c).prompt_index;
-
-        // Find non-whitespace.
-        while idx != 0 {
-            idx -= 1;
-            if status_prompt_space((*c).prompt_buffer.add(idx)) == 0 {
-                break;
-            }
-        }
-        let word_is_separators = status_prompt_in_list(separators, (*c).prompt_buffer.add(idx));
-
-        // Find the character before the beginning of the word.
-        while idx != 0 {
-            idx -= 1;
-            if status_prompt_space((*c).prompt_buffer.add(idx)) != 0
-                || word_is_separators
-                    != status_prompt_in_list(separators, (*c).prompt_buffer.add(idx))
-            {
-                // Go back to the word.
-                idx += 1;
-                break;
-            }
-        }
-        (*c).prompt_index = idx;
-    }
-}
-
-/// Fire the input callback when done: close the prompt if the callback says so.
-unsafe fn status_prompt_done(c: *mut client, s: *const u8) -> prompt_key_result {
-    unsafe {
-        let pd = NonNull::new((*c).prompt_data).unwrap();
-
-        if (*c).prompt_inputcb.unwrap()(c, pd, s, prompt_key_result::PROMPT_KEY_CLOSE)
-            == prompt_result::PROMPT_CLOSE
-        {
-            status_prompt_clear(c);
-            return prompt_key_result::PROMPT_KEY_CLOSE;
-        }
-        (*c).flags |= client_flag::REDRAWSTATUS;
-        prompt_key_result::PROMPT_KEY_HANDLED
-    }
-}
-
-/// Check for a movement key in an incremental prompt: the callback is told, and closes the prompt
-/// (it is more like emacs, where the cursor leaves the incremental search).
-unsafe fn status_prompt_check_move(c: *mut client, key: key_code) -> prompt_key_result {
-    unsafe {
-        let pd = NonNull::new((*c).prompt_data).unwrap();
-
-        if !(*c)
-            .prompt_flags
-            .intersects(prompt_flags::PROMPT_INCREMENTAL)
-        {
-            return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
-        }
-        match key {
-            code::KEYC_UP
-            | code::KEYC_DOWN
-            | code::KEYC_LEFT
-            | code::KEYC_RIGHT
-            | code::KEYC_PPAGE
-            | code::KEYC_NPAGE => (),
-            _ => return prompt_key_result::PROMPT_KEY_NOT_HANDLED,
-        }
-        let s = utf8_tocstr((*c).prompt_buffer);
-        let close = (*c).prompt_inputcb.unwrap()(c, pd, s, prompt_key_result::PROMPT_KEY_MOVE)
-            == prompt_result::PROMPT_CLOSE;
-        free_(s);
-        if close {
-            status_prompt_clear(c);
-            return prompt_key_result::PROMPT_KEY_CLOSE;
-        }
-        prompt_key_result::PROMPT_KEY_MOVE
-    }
+/// Work out the tty cursor position for the prompt: the column and the line.
+pub unsafe fn status_prompt_cursor(c: *mut client) -> (u32, u32) {
+    unsafe { ((*c).status.prompt_cx, status_prompt_screen_line(c)) }
 }
 
 /// Handle keys in prompt.
-pub unsafe fn status_prompt_key(c: *mut client, mut key: key_code) -> prompt_key_result {
+pub unsafe fn status_prompt_key(c: *mut client, key: key_code) -> prompt_key_result {
     unsafe {
-        let oo = (*(*c).session).options;
-        let mut s;
-        let cp;
-        let mut prefix = b'=';
-
-        let separators: *const u8;
-        let keystring: *const u8;
-
-        let mut idx: usize;
-
-        let mut tmp: utf8_data = zeroed();
-
-        let word_is_separators: i32;
-        let mut result = prompt_key_result::PROMPT_KEY_HANDLED;
-
-        if (*c).prompt_flags.intersects(prompt_flags::PROMPT_KEY) {
-            keystring = key_string_lookup_key(key, 0);
-            (*c).prompt_inputcb.unwrap()(
-                c,
-                NonNull::new((*c).prompt_data).unwrap(),
-                keystring,
-                prompt_key_result::PROMPT_KEY_CLOSE,
-            );
-            status_prompt_clear(c);
-            return prompt_key_result::PROMPT_KEY_CLOSE;
+        let pr = (*c).prompt;
+        if pr.is_null() {
+            return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
         }
 
-        let size: usize = utf8_strlen((*c).prompt_buffer);
-
-        key &= !KEYC_MASK_FLAGS;
-        key = status_prompt_keypad_key(key);
-
-        'changed: {
-            'append_key: {
-                'process_key: {
-                    if (*c).prompt_flags.intersects(prompt_flags::PROMPT_NUMERIC) {
-                        if key >= b'0' as u64 && key <= b'9' as u64 {
-                            break 'append_key;
-                        }
-                        s = utf8_tocstr((*c).prompt_buffer);
-                        (*c).prompt_inputcb.unwrap()(
-                            c,
-                            NonNull::new((*c).prompt_data).unwrap(),
-                            s,
-                            prompt_key_result::PROMPT_KEY_CLOSE,
-                        );
-                        status_prompt_clear(c);
-                        free_(s);
-                        return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
-                    }
-
-                    if (*c)
-                        .prompt_flags
-                        .intersects(prompt_flags::PROMPT_SINGLE | prompt_flags::PROMPT_QUOTENEXT)
-                    {
-                        if key & KEYC_MASK_KEY == keyc::KEYC_BSPACE as u64 {
-                            key = 0x7f;
-                        } else if key & KEYC_MASK_KEY > 0x7f {
-                            if !KEYC_IS_UNICODE(key) {
-                                return prompt_key_result::PROMPT_KEY_HANDLED;
-                            }
-                            key &= KEYC_MASK_KEY;
-                        } else {
-                            key &= if key & KEYC_CTRL != 0 {
-                                0x1f
-                            } else {
-                                KEYC_MASK_KEY
-                            };
-                        }
-                        (*c).prompt_flags &= !prompt_flags::PROMPT_QUOTENEXT;
-                        break 'append_key;
-                    }
-
-                    let keys = modekey::try_from(options_get_number_(
-                        (*(*c).session).options,
-                        "status-keys",
-                    ) as i32);
-                    if keys == Ok(modekey::MODEKEY_VI) {
-                        match status_prompt_translate_key(c, key, &raw mut key) {
-                            1 => break 'process_key,
-                            2 => break 'append_key,
-                            _ => return prompt_key_result::PROMPT_KEY_HANDLED,
-                        }
-                    }
-                } // process_key:
-
-                result = status_prompt_check_move(c, key);
-                if result != prompt_key_result::PROMPT_KEY_NOT_HANDLED {
-                    return result;
-                }
-                // C 37633ff957 keeps NOT_HANDLED here, so a typed key also went to the pane; the
-                // later rework (51d037e8) sets it back to handled as here.
-                result = prompt_key_result::PROMPT_KEY_HANDLED;
-                match key {
-                    code::KEYC_LEFT | code::B_CTRL => {
-                        if (*c).prompt_index > 0 {
-                            (*c).prompt_index -= 1;
-                        }
-                    }
-                    code::KEYC_RIGHT | code::F_CTRL => {
-                        if (*c).prompt_index < size {
-                            (*c).prompt_index += 1;
-                        }
-                    }
-                    code::KEYC_HOME | code::A_CTRL => {
-                        if (*c).prompt_index != 0 {
-                            (*c).prompt_index = 0;
-                        }
-                    }
-                    code::KEYC_END | code::E_CTRL => {
-                        if (*c).prompt_index != size {
-                            (*c).prompt_index = size;
-                        }
-                    }
-                    code::TAB => {
-                        if status_prompt_replace_complete(c, None) != 0 {
-                            break 'changed;
-                        }
-                    }
-                    code::KEYC_BSPACE | code::H_CTRL => {
-                        if (*c)
-                            .prompt_flags
-                            .intersects(prompt_flags::PROMPT_BSPACE_EXIT)
-                            && size == 0
-                        {
-                            return status_prompt_done(c, null_mut());
-                        } else if (*c).prompt_index != 0 {
-                            if (*c).prompt_index == size {
-                                (*c).prompt_index -= 1;
-                                (*(*c).prompt_buffer.add((*c).prompt_index)).size = 0;
-                            } else {
-                                libc::memmove(
-                                    (*c).prompt_buffer.add((*c).prompt_index - 1).cast(),
-                                    (*c).prompt_buffer.add((*c).prompt_index).cast(),
-                                    (size + 1 - (*c).prompt_index) * size_of::<utf8_data>(),
-                                );
-                                (*c).prompt_index -= 1;
-                            }
-                            break 'changed;
-                        }
-                    }
-                    code::KEYC_DC | code::D_CTRL => {
-                        if (*c).prompt_index != size {
-                            libc::memmove(
-                                (*c).prompt_buffer.add((*c).prompt_index).cast(),
-                                (*c).prompt_buffer.add((*c).prompt_index + 1).cast(),
-                                (size + 1 - (*c).prompt_index) * size_of::<utf8_data>(),
-                            );
-                            break 'changed;
-                        }
-                    }
-                    code::U_CTRL => {
-                        (*(*c).prompt_buffer).size = 0;
-                        (*c).prompt_index = 0;
-                        break 'changed;
-                    }
-
-                    code::K_CTRL => {
-                        if (*c).prompt_index < size {
-                            (*(*c).prompt_buffer.add((*c).prompt_index)).size = 0;
-                            break 'changed;
-                        }
-                    }
-                    code::W_CTRL => {
-                        separators = options_get_string_(oo, "word-separators");
-                        idx = (*c).prompt_index;
-
-                        // Find non-whitespace.
-                        while idx != 0 {
-                            idx -= 1;
-                            if status_prompt_space((*c).prompt_buffer.add(idx)) == 0 {
-                                break;
-                            }
-                        }
-                        word_is_separators =
-                            status_prompt_in_list(separators, (*c).prompt_buffer.add(idx));
-
-                        // Find the character before the beginning of the word.
-                        while idx != 0 {
-                            idx -= 1;
-                            if status_prompt_space((*c).prompt_buffer.add(idx)) != 0
-                                || word_is_separators
-                                    != status_prompt_in_list(
-                                        separators,
-                                        (*c).prompt_buffer.add(idx),
-                                    )
-                            {
-                                // Go back to the word.
-                                idx += 1;
-                                break;
-                            }
-                        }
-
-                        free_((*c).prompt_saved);
-                        (*c).prompt_saved =
-                            xcalloc_::<utf8_data>(((*c).prompt_index - idx) + 1).as_ptr();
-                        libc::memcpy(
-                            (*c).prompt_saved.cast(),
-                            (*c).prompt_buffer.add(idx).cast(),
-                            ((*c).prompt_index - idx) * size_of::<utf8_data>(),
-                        );
-
-                        libc::memmove(
-                            (*c).prompt_buffer.add(idx).cast(),
-                            (*c).prompt_buffer.add((*c).prompt_index).cast(),
-                            (size + 1 - (*c).prompt_index) * size_of::<utf8_data>(),
-                        );
-                        libc::memset(
-                            (*c).prompt_buffer
-                                .add(size - ((*c).prompt_index - idx))
-                                .cast(),
-                            b'\0' as i32,
-                            ((*c).prompt_index - idx) * size_of::<utf8_data>(),
-                        );
-                        (*c).prompt_index = idx;
-
-                        break 'changed;
-                    }
-                    code::RIGHT_CTRL | code::F_META => {
-                        separators = options_get_string_(oo, "word-separators");
-                        status_prompt_forward_word(c, size, 0, separators);
-                        break 'changed;
-                    }
-                    code::E_UPPER_VI => {
-                        status_prompt_end_word(c, size, c!(""));
-                        break 'changed;
-                    }
-                    code::E_VI => {
-                        separators = options_get_string_(oo, "word-separators");
-                        status_prompt_end_word(c, size, separators);
-                        break 'changed;
-                    }
-                    code::W_UPPER_VI => {
-                        status_prompt_forward_word(c, size, 1, c!(""));
-                        break 'changed;
-                    }
-                    code::W_VI => {
-                        separators = options_get_string_(oo, "word-separators");
-                        status_prompt_forward_word(c, size, 1, separators);
-                        break 'changed;
-                    }
-                    code::B_VI => {
-                        status_prompt_backward_word(c, c!(""));
-                        break 'changed;
-                    }
-                    code::LEFT_CTRL | code::B_META => {
-                        separators = options_get_string_(oo, "word-separators");
-                        status_prompt_backward_word(c, separators);
-                        break 'changed;
-                    }
-                    code::KEYC_UP | code::P_CTRL => {
-                        if let Some(hist) =
-                            prompt_up_history(&mut (*c).prompt_hindex, (*c).prompt_type)
-                        {
-                            status_prompt_set_history(c, hist);
-                            break 'changed;
-                        }
-                    }
-                    code::KEYC_DOWN | code::N_CTRL => {
-                        let hist = prompt_down_history(&mut (*c).prompt_hindex, (*c).prompt_type);
-                        status_prompt_set_history(c, hist);
-                        break 'changed;
-                    }
-                    code::Y_CTRL => {
-                        if status_prompt_paste(c) != 0 {
-                            break 'changed;
-                        }
-                    }
-                    code::T_CTRL => {
-                        idx = (*c).prompt_index;
-                        if idx < size {
-                            idx += 1;
-                        }
-                        if idx >= 2 {
-                            utf8_copy(&raw mut tmp, (*c).prompt_buffer.add(idx - 2));
-                            utf8_copy(
-                                (*c).prompt_buffer.add(idx - 2),
-                                (*c).prompt_buffer.add(idx - 1),
-                            );
-                            utf8_copy((*c).prompt_buffer.add(idx - 1), &raw const tmp);
-                            (*c).prompt_index = idx;
-                            break 'changed;
-                        }
-                    }
-                    code::CR | code::LF => {
-                        s = utf8_tocstr((*c).prompt_buffer);
-                        if *s != b'\0' {
-                            prompt_add_history(
-                                std::ffi::CStr::from_ptr(s.cast()).to_bytes(),
-                                (*c).prompt_type,
-                            );
-                        }
-                        result = status_prompt_done(c, s);
-                        free_(s);
-                        return result;
-                    }
-                    code::ESC | code::BRACKET_CTRL | code::C_CTRL | code::G_CTRL => {
-                        return status_prompt_done(c, null_mut());
-                    }
-                    code::R_CTRL => {
-                        if (*c)
-                            .prompt_flags
-                            .intersects(prompt_flags::PROMPT_INCREMENTAL)
-                        {
-                            if (*(*c).prompt_buffer).size == 0 {
-                                prefix = b'=';
-                                free_((*c).prompt_buffer);
-                                (*c).prompt_buffer = utf8_fromcstr((*c).prompt_last);
-                                (*c).prompt_index = utf8_strlen((*c).prompt_buffer);
-                            } else {
-                                prefix = b'-';
-                            }
-                            break 'changed;
-                        }
-                    }
-                    code::S_CTRL => {
-                        if (*c)
-                            .prompt_flags
-                            .intersects(prompt_flags::PROMPT_INCREMENTAL)
-                        {
-                            if (*(*c).prompt_buffer).size == 0 {
-                                prefix = b'=';
-                                free_((*c).prompt_buffer);
-                                (*c).prompt_buffer = utf8_fromcstr((*c).prompt_last);
-                                (*c).prompt_index = utf8_strlen((*c).prompt_buffer);
-                            } else {
-                                prefix = b'+';
-                            }
-                            break 'changed;
-                        }
-                    }
-                    code::V_CTRL => (*c).prompt_flags |= prompt_flags::PROMPT_QUOTENEXT,
-                    _ => break 'append_key,
-                }
-
-                (*c).flags |= client_flag::REDRAWSTATUS;
-                return prompt_key_result::PROMPT_KEY_HANDLED;
-            } // append_key:
-            if key <= 0x7f {
-                utf8_set(&raw mut tmp, key as u8);
-                if key <= 0x1f || key == 0x7f {
-                    tmp.width = 2;
-                }
-            } else if KEYC_IS_UNICODE(key) {
-                tmp = utf8_to_data(key as u32);
-                // A byte that is not valid UTF-8 is a key with no character: ignore it (C would
-                // put an empty character in the middle of the buffer).
-                if tmp.size == 0 {
-                    return prompt_key_result::PROMPT_KEY_HANDLED;
-                }
-            } else {
-                return prompt_key_result::PROMPT_KEY_HANDLED;
-            }
-
-            (*c).prompt_buffer = xreallocarray_((*c).prompt_buffer, size + 2).as_ptr();
-
-            if (*c).prompt_index == size {
-                utf8_copy((*c).prompt_buffer.add((*c).prompt_index), &raw const tmp);
-                (*c).prompt_index += 1;
-                (*(*c).prompt_buffer.add((*c).prompt_index)).size = 0;
-            } else {
-                libc::memmove(
-                    (*c).prompt_buffer.add((*c).prompt_index + 1).cast(),
-                    (*c).prompt_buffer.add((*c).prompt_index).cast(),
-                    (size + 1 - (*c).prompt_index) * size_of::<utf8_data>(),
-                );
-                utf8_copy((*c).prompt_buffer.add((*c).prompt_index), &raw const tmp);
-                (*c).prompt_index += 1;
-            }
-
-            if (*c).prompt_flags.intersects(prompt_flags::PROMPT_SINGLE) {
-                if utf8_strlen((*c).prompt_buffer) != 1 {
-                    status_prompt_clear(c);
-                    result = prompt_key_result::PROMPT_KEY_CLOSE;
-                } else {
-                    s = utf8_tocstr((*c).prompt_buffer);
-                    result = status_prompt_done(c, s);
-                    free_(s);
-                }
-            }
-        } // changed:
-        (*c).flags |= client_flag::REDRAWSTATUS;
-        if (*c)
-            .prompt_flags
-            .intersects(prompt_flags::PROMPT_INCREMENTAL)
-        {
-            s = utf8_tocstr((*c).prompt_buffer);
-            cp = format_nul!("{}{}", prefix as char, _s(s));
-            (*c).prompt_inputcb.unwrap()(
-                c,
-                NonNull::new((*c).prompt_data).unwrap(),
-                cp,
-                prompt_key_result::PROMPT_KEY_HANDLED,
-            );
-            free_(cp);
-            free_(s);
+        // The callback can set another prompt: this one is then freed and the host leaves it.
+        let alive = prompt_alive(pr);
+        let mut redraw = false;
+        let result = prompt_key(pr, c, key, &mut redraw);
+        if redraw && !(*c).prompt.is_null() {
+            (*c).flags |= client_flag::REDRAWSTATUS;
+        }
+        if alive.get() && prompt_closed(pr) {
+            status_prompt_clear(c);
         }
         result
-    }
-}
-
-/// Replace the text of the prompt with a line of the history.
-unsafe fn status_prompt_set_history(c: *mut client, hist: Vec<u8>) {
-    unsafe {
-        // The line has no NUL (the history cuts it).
-        let hist = std::ffi::CString::new(hist).unwrap_or_default();
-        free_((*c).prompt_buffer);
-        (*c).prompt_buffer = utf8_fromcstr(hist.as_ptr().cast());
-        (*c).prompt_index = utf8_strlen((*c).prompt_buffer);
-    }
-}
-
-/// Add to completion list.
-fn status_prompt_add_list(list: &mut Vec<String>, s: &str) {
-    // Check if item already exists
-    if !list.iter().any(|item| item.as_str() == s) {
-        list.push(s.to_string());
-    }
-}
-
-/// Build completion list.
-unsafe fn status_prompt_complete_list(s: *const u8) -> Vec<String> {
-    unsafe {
-        let mut list = Vec::new();
-        let s: &str = &cstr_to_str(s);
-
-        for cmdent in CMD_TABLE {
-            if cmdent.name.starts_with(s) {
-                status_prompt_add_list(&mut list, cmdent.name);
-            }
-            if let Some(alias) = cmdent.alias
-                && alias.starts_with(s)
-            {
-                status_prompt_add_list(&mut list, alias);
-            }
-        }
-        let o = options_get_only(GLOBAL_OPTIONS, "command-alias");
-        if !o.is_null() {
-            let mut a = options_array_first(o);
-            while !a.is_null() {
-                'next: {
-                    let value = (*options_array_item_value(a)).string;
-
-                    let cp = libc::strchr(value, b'=' as i32);
-                    if cp.is_null() {
-                        break 'next;
-                    }
-                    let valuelen = cp.offset_from_unsigned(value);
-                    if s.len() > valuelen || !cstr_to_str(value).starts_with(s) {
-                        break 'next;
-                    }
-
-                    // The name is valuelen bytes (a precision of format! counts characters).
-                    let tmp = String::from_utf8_lossy(std::slice::from_raw_parts(value, valuelen));
-                    status_prompt_add_list(&mut list, &tmp);
-                } // next:
-                a = options_array_next(a);
-            }
-        }
-        list
-    }
-}
-
-/// Find longest prefix.
-fn status_prompt_complete_prefix(list: &[String]) -> String {
-    if list.is_empty() {
-        return String::new();
-    }
-
-    let first = &list[0];
-    let mut prefix_len = first.len();
-
-    for item in &list[1..] {
-        prefix_len = prefix_len
-            .min(item.len())
-            .min(
-                first
-                    .bytes()
-                    .zip(item.bytes())
-                    .take_while(|(a, b)| a == b)
-                    .count()
-            );
-    }
-
-    // The common bytes can end inside a UTF-8 character (C copies the bytes as they are).
-    while !first.is_char_boundary(prefix_len) {
-        prefix_len -= 1;
-    }
-    first[..prefix_len].to_string()
-}
-
-/// Complete word menu callback.
-unsafe fn status_prompt_menu_callback(
-    _menu: *mut menu,
-    mut idx: u32,
-    key: key_code,
-    data: *mut c_void,
-) {
-    unsafe {
-        let spm: *mut status_prompt_menu = data.cast();
-        let c = (*spm).c;
-
-        if key != KEYC_NONE {
-            idx += (*spm).start;
-            let selected = &(&(*spm).list)[idx as usize];
-            if status_prompt_replace_complete(c, Some(selected)) != 0 {
-                (*c).flags |= client_flag::REDRAWSTATUS;
-            }
-        }
-
-        // Assign empty Vec to drop the old Vec<String> before freeing the struct
-        (*spm).list = Vec::new();
-        free_(spm);
-    }
-}
-
-/// Show complete word menu.
-unsafe fn status_prompt_complete_list_menu(
-    c: *mut client,
-    list: Vec<String>,
-    mut offset: u32,
-) -> i32 {
-    unsafe {
-        let mut item: menu_item = zeroed();
-        let lines = status_line_size(c);
-        let size = list.len() as u32;
-
-        if size <= 1 {
-            return 0;
-        }
-        // A client that is smaller than its status lines (C wraps the unsigned difference).
-        if (*c).tty.sy.saturating_sub(lines) < 3 {
-            return 0;
-        }
-
-        let spm: *mut status_prompt_menu = Box::leak(Box::new(status_prompt_menu {
-            c,
-            start: 0,
-            list,
-        })) as *mut status_prompt_menu;
-
-        let mut height = (*c).tty.sy - lines - 2;
-        if height > 10 {
-            height = 10;
-        }
-        if height > size {
-            height = size;
-        }
-        (*spm).start = size - height;
-
-        let menu = Box::leak(menu_create(""));
-        for i in (*spm).start..size {
-            item.name = Cow::Owned((&(*spm).list)[i as usize].to_string());
-            item.key = b'0' as u64 + (i as i64 - (*spm).start as i64) as u64;
-            item.command = SyncCharPtr::null();
-            menu_add_item(menu, Some(&item), null_mut(), c, null_mut());
-            drop(item.name);
-        }
-
-        let py = if options_get_number_((*(*c).session).options, "status-position") == 0 {
-            lines
-        } else {
-            (*c).tty.sy - 3 - height
-        };
-        offset += utf8_cstrwidth((*c).prompt_string);
-        offset += status_prompt_area(c).0;
-        if offset > 2 {
-            offset -= 2;
-        } else {
-            offset = 0;
-        }
-
-        if menu_display(
-            menu,
-            MENU_NOMOUSE | MENU_TAB,
-            0,
-            null_mut(),
-            offset,
-            py,
-            c,
-            box_lines::BOX_LINES_DEFAULT,
-            null_mut(),
-            null_mut(),
-            null_mut(),
-            null_mut(),
-            Some(status_prompt_menu_callback),
-            spm.cast(),
-        ) != 0
-        {
-            menu_free(menu);
-            // Assign empty Vec to drop the Vec<String>
-            (*spm).list = Vec::new();
-            free_(spm);
-            return 0;
-        }
-        // Success - callback will free the list and spm
-        1
-    }
-}
-
-/// Complete word.
-unsafe fn status_prompt_complete(c: *mut client, word: *const u8, offset: u32) -> Option<String> {
-    unsafe {
-        // Only the command at the start of a command prompt is completed.
-        if (*c).prompt_type != prompt_type::PROMPT_TYPE_COMMAND || offset != 0 || *word == b'\0' {
-            return None;
-        }
-
-        let word_str = cstr_to_str(word);
-        let mut list = status_prompt_complete_list(word);
-        let mut out = if list.is_empty() {
-            None
-        } else if list.len() == 1 {
-            Some(format!("{} ", &list[0]))
-        } else {
-            Some(status_prompt_complete_prefix(&list))
-        };
-
-        if !list.is_empty() {
-            list.sort_unstable();
-            for (i, item) in list.iter().enumerate() {
-                log_debug!("complete {i}: {}", item);
-            }
-        }
-
-        if out.as_ref().is_some_and(|result| *result == word_str) {
-            out = None;
-        }
-
-        if out.is_none() {
-            // No result, show menu which takes ownership of list
-            status_prompt_complete_list_menu(c, list, offset);
-        }
-        out
-    }
-}
-
-mod code {
-    use super::*;
-
-    pub const A: u64 = 'a' as u64;
-    pub const B: u64 = 'b' as u64;
-    pub const D: u64 = 'd' as u64;
-    pub const E: u64 = 'e' as u64;
-    pub const H: u64 = 'h' as u64;
-    pub const I: u64 = 'i' as u64;
-    pub const J: u64 = 'j' as u64;
-    pub const K: u64 = 'k' as u64;
-    pub const L: u64 = 'l' as u64;
-    pub const P: u64 = 'p' as u64;
-    pub const Q: u64 = 'q' as u64;
-    pub const S: u64 = 's' as u64;
-    pub const W: u64 = 'w' as u64;
-    pub const X: u64 = 'x' as u64;
-
-    pub const DOLLAR: u64 = '$' as u64;
-    pub const ZERO: u64 = '0' as u64;
-    pub const CARET: u64 = '^' as u64;
-
-    pub const A_UPPER: u64 = 'A' as u64;
-    pub const B_UPPER: u64 = 'B' as u64;
-    pub const C_UPPER: u64 = 'C' as u64;
-    pub const D_UPPER: u64 = 'D' as u64;
-    pub const E_UPPER: u64 = 'E' as u64;
-    pub const I_UPPER: u64 = 'I' as u64;
-    pub const S_UPPER: u64 = 'S' as u64;
-    pub const W_UPPER: u64 = 'W' as u64;
-    pub const X_UPPER: u64 = 'X' as u64;
-
-    pub const TAB: u64 = b'\x09' as u64;
-    pub const KEYC_HOME: u64 = keyc::KEYC_HOME as u64;
-    pub const KEYC_END: u64 = keyc::KEYC_END as u64;
-    pub const KEYC_UP: u64 = keyc::KEYC_UP as u64;
-    pub const KEYC_DOWN: u64 = keyc::KEYC_DOWN as u64;
-    pub const KEYC_LEFT: u64 = keyc::KEYC_LEFT as u64;
-    pub const KEYC_RIGHT: u64 = keyc::KEYC_RIGHT as u64;
-    pub const KEYC_PPAGE: u64 = keyc::KEYC_PPAGE as u64;
-    pub const KEYC_NPAGE: u64 = keyc::KEYC_NPAGE as u64;
-    pub const KEYC_BSPACE: u64 = keyc::KEYC_BSPACE as u64;
-    pub const KEYC_DC: u64 = keyc::KEYC_DC as u64;
-
-    pub const A_CTRL: u64 = 'a' as u64 | KEYC_CTRL;
-    pub const B_CTRL: u64 = 'b' as u64 | KEYC_CTRL;
-    pub const C_CTRL: u64 = 'c' as u64 | KEYC_CTRL;
-    pub const D_CTRL: u64 = 'd' as u64 | KEYC_CTRL;
-    pub const E_CTRL: u64 = 'e' as u64 | KEYC_CTRL;
-    pub const F_CTRL: u64 = 'f' as u64 | KEYC_CTRL;
-    pub const G_CTRL: u64 = 'g' as u64 | KEYC_CTRL;
-    pub const H_CTRL: u64 = 'h' as u64 | KEYC_CTRL;
-    pub const K_CTRL: u64 = 'k' as u64 | KEYC_CTRL;
-    pub const N_CTRL: u64 = 'n' as u64 | KEYC_CTRL;
-    pub const P_CTRL: u64 = 'p' as u64 | KEYC_CTRL;
-    pub const R_CTRL: u64 = 'r' as u64 | KEYC_CTRL;
-    pub const S_CTRL: u64 = 's' as u64 | KEYC_CTRL;
-    pub const T_CTRL: u64 = 't' as u64 | KEYC_CTRL;
-    pub const U_CTRL: u64 = 'u' as u64 | KEYC_CTRL;
-    pub const V_CTRL: u64 = 'v' as u64 | KEYC_CTRL;
-    pub const W_CTRL: u64 = 'w' as u64 | KEYC_CTRL;
-    pub const Y_CTRL: u64 = 'y' as u64 | KEYC_CTRL;
-
-    pub const LEFT_CTRL: u64 = keyc::KEYC_LEFT as u64 | KEYC_CTRL;
-    pub const RIGHT_CTRL: u64 = keyc::KEYC_RIGHT as u64 | KEYC_CTRL;
-
-    pub const B_META: u64 = 'b' as u64 | KEYC_META;
-    pub const F_META: u64 = 'f' as u64 | KEYC_META;
-
-    pub const E_UPPER_VI: u64 = 'E' as u64 | KEYC_VI;
-    pub const E_VI: u64 = 'e' as u64 | KEYC_VI;
-    pub const W_UPPER_VI: u64 = 'W' as u64 | KEYC_VI;
-    pub const W_VI: u64 = 'w' as u64 | KEYC_VI;
-    pub const B_VI: u64 = 'b' as u64 | KEYC_VI;
-
-    pub const CR: u64 = '\r' as u64;
-    pub const LF: u64 = '\n' as u64;
-    pub const ESC: u64 = '\x1b' as u64;
-    pub const BRACKET_CTRL: u64 = '[' as u64 | KEYC_CTRL;
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn prefix(items: &[&str]) -> String {
-        status_prompt_complete_prefix(&items.iter().map(|s| s.to_string()).collect::<Vec<_>>())
-    }
-
-    #[test]
-    fn complete_prefix_of_ascii_names() {
-        assert_eq!(prefix(&["new-window", "new-session"]), "new-");
-        assert_eq!(prefix(&["list-keys"]), "list-keys");
-        assert_eq!(prefix(&[]), "");
-        assert_eq!(prefix(&["a", "b"]), "");
-    }
-
-    // The common bytes of two names can end inside a character: the prefix stops before it.
-    #[test]
-    fn complete_prefix_stops_at_a_character_boundary() {
-        assert_eq!(prefix(&["xa-é", "xa-è"]), "xa-");
-        assert_eq!(prefix(&["é", "è"]), "");
-        assert_eq!(prefix(&["éa", "éb"]), "é");
     }
 }

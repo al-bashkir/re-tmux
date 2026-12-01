@@ -349,7 +349,7 @@ unsafe fn cmd_display_panes_draw(c: *mut client, _data: *mut c_void) {
         ctx.oy = oy as i32;
         if options_get_number_((*s).options, "status-position") == 0 {
             let mut lines = status_line_size(c);
-            if !(*c).message_string.is_null() || !(*c).prompt_string.is_null() {
+            if !(*c).message_string.is_null() || !(*c).prompt.is_null() {
                 lines = if lines == 0 { 1 } else { lines };
             }
             ctx.statuslines = lines;

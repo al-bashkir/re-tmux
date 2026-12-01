@@ -70,7 +70,7 @@ unsafe fn cmd_command_prompt_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
         let mut wait = !args_has(args, 'b');
         let mut space = 1;
 
-        if !(*tc).prompt_string.is_null() {
+        if !(*tc).prompt.is_null() {
             return cmd_retval::CMD_RETURN_NORMAL;
         }
         if args_has(args, 'i') {
@@ -246,8 +246,9 @@ unsafe fn cmd_command_prompt_callback(
             }
             cmd_free_argv(argc, argv);
 
-            // Check for intervening call to status_prompt_set()
-            if (*c).prompt_data != cdata.cast() {
+            // An incremental prompt fires its callback on every edit but must stay open for
+            // further typing; only an explicit close (handled above) ends it.
+            if (*cdata).flags.intersects(prompt_flags::PROMPT_INCREMENTAL) {
                 return prompt_result::PROMPT_CONTINUE;
             }
 
@@ -255,6 +256,7 @@ unsafe fn cmd_command_prompt_callback(
         }
         // out:
         if !item.is_null() {
+            (*cdata).item = null_mut();
             cmdq_continue(item);
         }
         prompt_result::PROMPT_CLOSE
@@ -263,6 +265,12 @@ unsafe fn cmd_command_prompt_callback(
 
 unsafe fn cmd_command_prompt_free(cdata: NonNull<cmd_command_prompt_cdata>) {
     unsafe {
+        // A prompt that is cleared (not closed by a key) must not leave the command waiting.
+        if !(*cdata.as_ptr()).item.is_null() {
+            cmdq_continue((*cdata.as_ptr()).item);
+            (*cdata.as_ptr()).item = null_mut();
+        }
+
         for i in 0u32..(*cdata.as_ptr()).count {
             free_((*(*cdata.as_ptr()).prompts.add(i as usize)).prompt);
             free_((*(*cdata.as_ptr()).prompts.add(i as usize)).input);

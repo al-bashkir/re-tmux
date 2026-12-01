@@ -56,7 +56,7 @@ fn prompt_find_history_file() -> Option<PathBuf> {
     let setting = unsafe { options_get_string_(GLOBAL_OPTIONS, "history-file") };
     // SAFETY: an option string is a valid C string.
     let setting = unsafe { std::ffi::CStr::from_ptr(setting.cast()) }.to_bytes();
-    history_path(setting, find_home().map(|home| home.to_bytes()))
+    history_path(setting, find_home().map(std::ffi::CStr::to_bytes))
 }
 
 /// Add loaded history item to the appropriate list.
@@ -204,7 +204,7 @@ fn history_limit() -> usize {
     usize::try_from(hlimit).unwrap_or(0)
 }
 
-fn add_to(line: &[u8], type_: prompt_type, hlimit: usize) {
+pub(crate) fn add_to(line: &[u8], type_: prompt_type, hlimit: usize) {
     if let Some(i) = slot(type_) {
         PROMPT_HISTORY.with_borrow_mut(|history| add(&mut history[i], cut_nul(line), hlimit));
     }

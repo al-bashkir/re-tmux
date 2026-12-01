@@ -11,6 +11,19 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+//! The mechanics of a prompt (editing, history, completion, drawing). A prompt does not depend on
+//! a client: the host (the status line of a client, a pane, a mode) owns it, passes the keys and
+//! draws it. The input callback is called with the client the host gives to `prompt_key`.
+//!
+//! A callback can free the prompt (the host sets a new one, or clears it). `prompt_key` therefore
+//! takes the pointer, holds no reference to the prompt over a callback and writes to it after a
+//! callback only if `prompt_alive` says that it is still there.
+
+use std::cell::Cell;
+use std::ffi::{CStr, CString};
+use std::rc::Rc;
+
+use crate::options_::*;
 use crate::*;
 
 const PROMPT_TYPE_STRINGS: [&str; PROMPT_NTYPES as usize] = ["command", "search"];
@@ -32,9 +45,1638 @@ pub fn prompt_type_string(type_: prompt_type) -> &'static str {
         .unwrap_or("invalid")
 }
 
+/// Key codes used by the prompt.
+mod code {
+    use super::*;
+
+    pub const A: u64 = 'a' as u64;
+    pub const B: u64 = 'b' as u64;
+    pub const D: u64 = 'd' as u64;
+    pub const E: u64 = 'e' as u64;
+    pub const H: u64 = 'h' as u64;
+    pub const I: u64 = 'i' as u64;
+    pub const J: u64 = 'j' as u64;
+    pub const K: u64 = 'k' as u64;
+    pub const L: u64 = 'l' as u64;
+    pub const P: u64 = 'p' as u64;
+    pub const Q: u64 = 'q' as u64;
+    pub const S: u64 = 's' as u64;
+    pub const W: u64 = 'w' as u64;
+    pub const X: u64 = 'x' as u64;
+
+    pub const DOLLAR: u64 = '$' as u64;
+    pub const ZERO: u64 = '0' as u64;
+    pub const CARET: u64 = '^' as u64;
+
+    pub const A_UPPER: u64 = 'A' as u64;
+    pub const B_UPPER: u64 = 'B' as u64;
+    pub const C_UPPER: u64 = 'C' as u64;
+    pub const D_UPPER: u64 = 'D' as u64;
+    pub const E_UPPER: u64 = 'E' as u64;
+    pub const I_UPPER: u64 = 'I' as u64;
+    pub const S_UPPER: u64 = 'S' as u64;
+    pub const W_UPPER: u64 = 'W' as u64;
+    pub const X_UPPER: u64 = 'X' as u64;
+
+    pub const TAB: u64 = b'\x09' as u64;
+    pub const KEYC_HOME: u64 = keyc::KEYC_HOME as u64;
+    pub const KEYC_END: u64 = keyc::KEYC_END as u64;
+    pub const KEYC_UP: u64 = keyc::KEYC_UP as u64;
+    pub const KEYC_DOWN: u64 = keyc::KEYC_DOWN as u64;
+    pub const KEYC_LEFT: u64 = keyc::KEYC_LEFT as u64;
+    pub const KEYC_RIGHT: u64 = keyc::KEYC_RIGHT as u64;
+    pub const KEYC_PPAGE: u64 = keyc::KEYC_PPAGE as u64;
+    pub const KEYC_NPAGE: u64 = keyc::KEYC_NPAGE as u64;
+    pub const KEYC_BSPACE: u64 = keyc::KEYC_BSPACE as u64;
+    pub const KEYC_DC: u64 = keyc::KEYC_DC as u64;
+
+    pub const A_CTRL: u64 = 'a' as u64 | KEYC_CTRL;
+    pub const B_CTRL: u64 = 'b' as u64 | KEYC_CTRL;
+    pub const C_CTRL: u64 = 'c' as u64 | KEYC_CTRL;
+    pub const D_CTRL: u64 = 'd' as u64 | KEYC_CTRL;
+    pub const E_CTRL: u64 = 'e' as u64 | KEYC_CTRL;
+    pub const F_CTRL: u64 = 'f' as u64 | KEYC_CTRL;
+    pub const G_CTRL: u64 = 'g' as u64 | KEYC_CTRL;
+    pub const H_CTRL: u64 = 'h' as u64 | KEYC_CTRL;
+    pub const K_CTRL: u64 = 'k' as u64 | KEYC_CTRL;
+    pub const N_CTRL: u64 = 'n' as u64 | KEYC_CTRL;
+    pub const P_CTRL: u64 = 'p' as u64 | KEYC_CTRL;
+    pub const R_CTRL: u64 = 'r' as u64 | KEYC_CTRL;
+    pub const S_CTRL: u64 = 's' as u64 | KEYC_CTRL;
+    pub const T_CTRL: u64 = 't' as u64 | KEYC_CTRL;
+    pub const U_CTRL: u64 = 'u' as u64 | KEYC_CTRL;
+    pub const V_CTRL: u64 = 'v' as u64 | KEYC_CTRL;
+    pub const W_CTRL: u64 = 'w' as u64 | KEYC_CTRL;
+    pub const Y_CTRL: u64 = 'y' as u64 | KEYC_CTRL;
+
+    pub const LEFT_CTRL: u64 = keyc::KEYC_LEFT as u64 | KEYC_CTRL;
+    pub const RIGHT_CTRL: u64 = keyc::KEYC_RIGHT as u64 | KEYC_CTRL;
+
+    pub const B_META: u64 = 'b' as u64 | KEYC_META;
+    pub const F_META: u64 = 'f' as u64 | KEYC_META;
+
+    pub const E_UPPER_VI: u64 = 'E' as u64 | KEYC_VI;
+    pub const E_VI: u64 = 'e' as u64 | KEYC_VI;
+    pub const W_UPPER_VI: u64 = 'W' as u64 | KEYC_VI;
+    pub const W_VI: u64 = 'w' as u64 | KEYC_VI;
+    pub const B_UPPER_VI: u64 = 'B' as u64 | KEYC_VI;
+
+    pub const CR: u64 = '\r' as u64;
+    pub const LF: u64 = '\n' as u64;
+    pub const ESC: u64 = '\x1b' as u64;
+    pub const BRACKET_CTRL: u64 = '[' as u64 | KEYC_CTRL;
+}
+
+/// What to create a prompt from. The strings are C strings that only have to live until the call.
+pub struct prompt_create_data {
+    pub fs: *mut cmd_find_state,
+    pub prompt: *const u8,
+    pub input: *const u8,
+    pub type_: prompt_type,
+    pub flags: prompt_flags,
+
+    pub style: grid_cell,
+    pub command_style: grid_cell,
+    pub cstyle: screen_cursor_style,
+    pub command_cstyle: screen_cursor_style,
+    pub ccolour: i32,
+    pub cmode: mode_flag,
+    pub command_cmode: mode_flag,
+    pub message_format: *const u8,
+    pub keys: modekey,
+    pub word_separators: *const u8,
+
+    pub inputcb: prompt_input_cb,
+    pub freecb: prompt_free_cb,
+    pub data: *mut c_void,
+}
+
+impl prompt_create_data {
+    pub fn new() -> Self {
+        // SAFETY: all of the fields are pointers, options of a function, flags or numbers (that
+        // are valid as zero), or enums with a variant 0.
+        unsafe { zeroed() }
+    }
+
+    /// Set the callbacks and their data. A host gives them with the type of its data: the prompt
+    /// calls them with a pointer to the data, so the type is only a check for the host.
+    pub fn set_callbacks<T>(
+        &mut self,
+        inputcb: unsafe fn(*mut client, NonNull<T>, *const u8, prompt_key_result) -> prompt_result,
+        freecb: unsafe fn(NonNull<T>),
+        data: *mut T,
+    ) {
+        // SAFETY: NonNull<T> and NonNull<c_void> are both a non-null pointer: the same function
+        // is called with the same pointer.
+        unsafe {
+            self.inputcb = Some(std::mem::transmute::<
+                unsafe fn(*mut client, NonNull<T>, *const u8, prompt_key_result) -> prompt_result,
+                unsafe fn(*mut client, NonNull<c_void>, *const u8, prompt_key_result) -> prompt_result,
+            >(inputcb));
+            self.freecb = Some(std::mem::transmute::<
+                unsafe fn(NonNull<T>),
+                unsafe fn(NonNull<c_void>),
+            >(freecb));
+        }
+        self.data = data.cast();
+    }
+}
+
+/// Where and how to draw a prompt.
+pub struct prompt_draw_data {
+    pub ctx: *mut screen_write_ctx,
+    pub cursor_x: *mut u32,
+
+    pub area_x: u32,
+    pub area_width: u32,
+    pub prompt_line: u32,
+}
+
+pub struct prompt {
+    string: CString,
+    buffer: Vec<utf8_data>,
+    state: cmd_find_state,
+    last: Option<CString>,
+    index: usize,
+
+    inputcb: prompt_input_cb,
+    freecb: prompt_free_cb,
+    data: *mut c_void,
+
+    message_format: CString,
+    keys: modekey,
+    word_separators: CString,
+    style: grid_cell,
+    command_style: grid_cell,
+    cstyle: screen_cursor_style,
+    command_cstyle: screen_cursor_style,
+    ccolour: i32,
+    cmode: mode_flag,
+    command_cmode: mode_flag,
+
+    type_: prompt_type,
+    flags: prompt_flags,
+    closed: bool,
+
+    hindex: [u32; PROMPT_NTYPES as usize],
+    copied: Option<Vec<utf8_data>>,
+
+    complete_list: Vec<String>,
+    complete_display: Option<String>,
+
+    alive: Rc<Cell<bool>>,
+}
+
+impl Drop for prompt {
+    fn drop(&mut self) {
+        self.alive.set(false);
+        if let (Some(freecb), Some(data)) = (self.freecb, NonNull::new(self.data)) {
+            // SAFETY: the callback and the data were given together by the host.
+            unsafe { freecb(data) }
+        }
+    }
+}
+
+/// Get prompt flags as a string.
+fn prompt_flags_to_string(flags: prompt_flags) -> String {
+    const NAMES: [(prompt_flags, &str); 12] = [
+        (prompt_flags::PROMPT_SINGLE, "SINGLE"),
+        (prompt_flags::PROMPT_NUMERIC, "NUMERIC"),
+        (prompt_flags::PROMPT_INCREMENTAL, "INCREMENTAL"),
+        (prompt_flags::PROMPT_NOFORMAT, "NOFORMAT"),
+        (prompt_flags::PROMPT_KEY, "KEY"),
+        (prompt_flags::PROMPT_ACCEPT, "ACCEPT"),
+        (prompt_flags::PROMPT_QUOTENEXT, "QUOTENEXT"),
+        (prompt_flags::PROMPT_BSPACE_EXIT, "BSPACE_EXIT"),
+        (prompt_flags::PROMPT_NOFREEZE, "NOFREEZE"),
+        (prompt_flags::PROMPT_COMMANDMODE, "COMMANDMODE"),
+        (prompt_flags::PROMPT_ISPANE, "ISPANE"),
+        (prompt_flags::PROMPT_ISMODE, "ISMODE"),
+    ];
+    NAMES
+        .iter()
+        .filter(|(flag, _)| flags.intersects(*flag))
+        .map(|(_, name)| *name)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// A C string from bytes: it ends at the first NUL, as a C string does.
+fn cstring(bytes: &[u8]) -> CString {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    CString::new(&bytes[..end]).unwrap_or_default()
+}
+
+/// A buffer item for a byte (not a character: a byte of 0x80 or more is not decoded).
+fn item(b: u8) -> utf8_data {
+    // SAFETY: utf8_set writes the whole item.
+    unsafe {
+        let mut ud: utf8_data = zeroed();
+        utf8_set(&raw mut ud, b);
+        ud
+    }
+}
+
+/// The items of a string. A byte that does not start a UTF-8 character is an item of its own.
+fn buffer_from(s: &[u8]) -> Vec<utf8_data> {
+    let s = cstring(s);
+    // SAFETY: utf8_fromcstr gives an array that ends with an item of size 0, and we free it.
+    unsafe {
+        let ud = utf8_fromcstr(s.as_ptr().cast());
+        let mut out = Vec::new();
+        for i in 0.. {
+            if (*ud.add(i)).size == 0 {
+                break;
+            }
+            out.push(*ud.add(i));
+        }
+        free_(ud);
+        out
+    }
+}
+
+/// The text of the items, up to the first NUL.
+fn buffer_bytes(buffer: &[utf8_data]) -> Vec<u8> {
+    let mut out: Vec<u8> = buffer
+        .iter()
+        .flat_map(|ud| ud.initialized_slice().iter().copied())
+        .collect();
+    if let Some(nul) = out.iter().position(|&b| b == 0) {
+        out.truncate(nul);
+    }
+    out
+}
+
+/// The width of the first `n` items.
+fn buffer_width(buffer: &[utf8_data], n: usize) -> u32 {
+    buffer.iter().take(n).map(|ud| u32::from(ud.width)).sum()
+}
+
+/// The text and the width of an item. The C code reads the item after the end of the buffer (the
+/// terminator): that is no item.
+fn space(ud: Option<&utf8_data>) -> bool {
+    ud.is_some_and(|ud| ud.size == 1 && ud.width == 1 && ud.data[0] == b' ')
+}
+
+/// Is this a separator?
+fn in_list(ws: &[u8], ud: Option<&utf8_data>) -> bool {
+    ud.is_some_and(|ud| {
+        ud.size == 1 && ud.width == 1 && (ud.data[0] == 0 || ws.contains(&ud.data[0]))
+    })
+}
+
+/// Is this a keypad key?
+fn keypad_key(key: key_code) -> key_code {
+    use keyc::*;
+
+    const KEYPAD_TEXT: [(key_code, u8); 16] = [
+        (KEYC_KP_SLASH as key_code, b'/'),
+        (KEYC_KP_STAR as key_code, b'*'),
+        (KEYC_KP_MINUS as key_code, b'-'),
+        (KEYC_KP_SEVEN as key_code, b'7'),
+        (KEYC_KP_EIGHT as key_code, b'8'),
+        (KEYC_KP_NINE as key_code, b'9'),
+        (KEYC_KP_PLUS as key_code, b'+'),
+        (KEYC_KP_FOUR as key_code, b'4'),
+        (KEYC_KP_FIVE as key_code, b'5'),
+        (KEYC_KP_SIX as key_code, b'6'),
+        (KEYC_KP_ONE as key_code, b'1'),
+        (KEYC_KP_TWO as key_code, b'2'),
+        (KEYC_KP_THREE as key_code, b'3'),
+        (KEYC_KP_ENTER as key_code, b'\r'),
+        (KEYC_KP_ZERO as key_code, b'0'),
+        (KEYC_KP_PERIOD as key_code, b'.'),
+    ];
+
+    if key & KEYC_MASK_MODIFIERS != 0 {
+        return key;
+    }
+    match KEYPAD_TEXT.iter().find(|(k, _)| *k == key) {
+        Some(&(_, text)) => text as key_code,
+        None => key,
+    }
+}
+
+/// The items for the text of the paste buffer: it stops at the first control character or at a
+/// byte that is not a part of a UTF-8 character.
+fn parse_paste(data: &[u8]) -> Vec<utf8_data> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i != data.len() {
+        // SAFETY: utf8_open and utf8_append only write to the item.
+        unsafe {
+            let mut ud: utf8_data = zeroed();
+            let mut more = utf8_open(&raw mut ud, data[i]);
+            if more == utf8_state::UTF8_MORE {
+                loop {
+                    i += 1;
+                    if i == data.len() || more != utf8_state::UTF8_MORE {
+                        break;
+                    }
+                    more = utf8_append(&raw mut ud, data[i]);
+                }
+                if more == utf8_state::UTF8_DONE {
+                    out.push(ud);
+                    continue;
+                }
+                i = i.saturating_sub(ud.have as usize);
+            }
+        }
+        if data[i] <= 31 || data[i] >= 127 {
+            break;
+        }
+        out.push(item(data[i]));
+        i += 1;
+    }
+    out
+}
+
+/// Find the longest prefix of the names.
+fn complete_prefix(list: &[String]) -> String {
+    let Some(first) = list.first() else {
+        return String::new();
+    };
+    let mut prefix_len = first.len();
+    for item in &list[1..] {
+        let common = first
+            .bytes()
+            .zip(item.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        prefix_len = prefix_len.min(common);
+    }
+
+    // The common bytes can end inside a UTF-8 character (C copies the bytes as they are).
+    while !first.is_char_boundary(prefix_len) {
+        prefix_len -= 1;
+    }
+    first[..prefix_len].to_string()
+}
+
+/// Add to the list of the names if it is not in it.
+fn complete_add(list: &mut Vec<String>, s: &str) {
+    if !list.iter().any(|item| item == s) {
+        list.push(s.to_string());
+    }
+}
+
+/// Build the list of the commands (the names in the table and the command aliases) that start
+/// with the word. A command alias is its name up to the "=".
+fn complete_commands(s: &str, aliases: &[&[u8]]) -> Vec<String> {
+    let mut list = Vec::new();
+    for cmdent in CMD_TABLE {
+        if cmdent.name.starts_with(s) {
+            complete_add(&mut list, cmdent.name);
+        }
+    }
+    for value in aliases {
+        let Some(valuelen) = value.iter().position(|&b| b == b'=') else {
+            continue;
+        };
+        if s.len() > valuelen || !value.starts_with(s.as_bytes()) {
+            continue;
+        }
+        complete_add(&mut list, &String::from_utf8_lossy(&value[..valuelen]));
+    }
+    list
+}
+
+/// What `prompt_key` has to do after the edit of the buffer. The callback is called from
+/// `prompt_key`, where no reference to the prompt is held.
+enum Step {
+    /// The result of the key.
+    Return(prompt_key_result),
+    /// A prompt that takes a key: the name of the key closes it.
+    KeyClose(Vec<u8>),
+    /// A numeric prompt gets a key that is not a digit: the text is done, the key is not used.
+    Numeric(Vec<u8>),
+    /// A movement key in an incremental prompt.
+    Move(Vec<u8>),
+    /// The text is done (None: the prompt is cancelled).
+    Done(Option<Vec<u8>>),
+    /// A single character prompt has its character; the text is done. An incremental prompt
+    /// also sees the text after that.
+    Single(Vec<u8>),
+    /// The text changed. An incremental prompt gets the prefixed text.
+    Changed {
+        incremental: Option<Vec<u8>>,
+        result: prompt_key_result,
+    },
+}
+
+/// What a key does in the main switch.
+enum Flow {
+    /// Nothing changed in the text.
+    Plain,
+    /// The text changed.
+    Changed(u8),
+    /// The key is a character to insert.
+    Append,
+    Out(Step),
+}
+
+impl prompt {
+    /// Drop any inline completion matches.
+    fn clear_complete(&mut self) {
+        self.complete_list.clear();
+        self.complete_display = None;
+    }
+
+    /// Store the match list for inline display and build the string that is drawn after the
+    /// text: a leading space, then the matches separated by spaces.
+    fn store_complete(&mut self, list: Vec<String>) {
+        self.complete_display = Some(list.iter().map(|s| format!(" {s}")).collect());
+        self.complete_list = list;
+    }
+
+    /// Complete the word. Returns the text to insert when a unique match or a longer common prefix
+    /// is available. Otherwise it stores the match list for inline display (and returns None) or
+    /// returns None if there is nothing to do.
+    fn complete(&mut self, word: &str, offset: usize, aliases: &[&[u8]]) -> Option<String> {
+        if self.type_ != prompt_type::PROMPT_TYPE_COMMAND || offset != 0 || word.is_empty() {
+            return None;
+        }
+
+        let mut list = complete_commands(word, aliases);
+        if list.is_empty() {
+            return None;
+        }
+        list.sort();
+        for (i, name) in list.iter().enumerate() {
+            log_debug!("complete {}: {}", i, name);
+        }
+
+        let mut out = if list.len() == 1 {
+            Some(format!("{} ", list[0]))
+        } else {
+            Some(complete_prefix(&list))
+        };
+        if out.as_deref() == Some(word) {
+            out = None;
+        }
+        // Inserting (or nothing to show): drop the list.
+        if out.is_some() || list.len() <= 1 {
+            return out;
+        }
+
+        // Multiple matches but nothing to insert: keep them for redraw.
+        self.store_complete(list);
+        None
+    }
+
+    /// Finish completion: replace the word at the cursor with `s`, or with the completion of it.
+    fn replace_complete(&mut self, s: Option<&str>, aliases: &[&[u8]]) -> bool {
+        let size = self.buffer.len();
+
+        // Work out where the cursor currently is.
+        let idx = self.index.saturating_sub(1).min(size);
+
+        // Find the word we are in.
+        let sp = |buffer: &[utf8_data], i: usize| space(buffer.get(i));
+        let mut first = idx;
+        while first > 0 && !sp(&self.buffer, first) {
+            first -= 1;
+        }
+        while first < size && sp(&self.buffer, first) {
+            first += 1;
+        }
+        let mut last = idx;
+        while last < size && !sp(&self.buffer, last) {
+            last += 1;
+        }
+        while last > 0 && sp(&self.buffer, last) {
+            last -= 1;
+        }
+        if last < size {
+            last += 1;
+        }
+        if last < first {
+            return false;
+        }
+
+        let completion;
+        let s = match s {
+            Some(s) => s,
+            None => {
+                // The word has to fit in 64 bytes (with the terminator).
+                let mut word = Vec::new();
+                for ud in &self.buffer[first..last] {
+                    if word.len() + ud.size as usize >= 64 {
+                        return false;
+                    }
+                    word.extend_from_slice(ud.initialized_slice());
+                }
+                let word = String::from_utf8_lossy(&word[..]);
+                let word = word.split('\0').next().unwrap_or_default();
+
+                // Try to complete it.
+                completion = self.complete(word, first, aliases);
+                match &completion {
+                    Some(completion) => completion,
+                    None => return false,
+                }
+            }
+        };
+
+        // Trim out the word and insert the new one, one item for each byte.
+        self.buffer.splice(first..last, s.bytes().map(item));
+        self.index = first + s.len();
+        true
+    }
+
+    /// Prompt forward to the next beginning of a word.
+    fn forward_word(&mut self, vi: bool, separators: &[u8]) {
+        let size = self.buffer.len();
+        let mut idx = self.index;
+
+        // In emacs mode, skip until the first non-whitespace character.
+        if !vi {
+            while idx != size && space(self.buffer.get(idx)) {
+                idx += 1;
+            }
+        }
+
+        // Can't move forward if we're already at the end.
+        if idx == size {
+            self.index = idx;
+            return;
+        }
+
+        // Determine the current character class (separators or not).
+        let word_is_separators =
+            in_list(separators, self.buffer.get(idx)) && !space(self.buffer.get(idx));
+
+        // Skip ahead until the first space or opposite character class.
+        loop {
+            idx += 1;
+            if space(self.buffer.get(idx)) {
+                // In vi mode, go to the start of the next word.
+                if vi {
+                    while idx != size && space(self.buffer.get(idx)) {
+                        idx += 1;
+                    }
+                }
+                break;
+            }
+            if idx == size || word_is_separators != in_list(separators, self.buffer.get(idx)) {
+                break;
+            }
+        }
+        self.index = idx;
+    }
+
+    /// Prompt forward to the next end of a word.
+    fn end_word(&mut self, separators: &[u8]) {
+        let size = self.buffer.len();
+        let mut idx = self.index;
+
+        // Can't move forward if we're already at the end.
+        if idx == size {
+            return;
+        }
+
+        // Find the next word.
+        loop {
+            idx += 1;
+            if idx == size {
+                self.index = idx;
+                return;
+            }
+            if !space(self.buffer.get(idx)) {
+                break;
+            }
+        }
+
+        // Determine the character class (separators or not).
+        let word_is_separators = in_list(separators, self.buffer.get(idx));
+
+        // Skip ahead until the next space or opposite character class.
+        loop {
+            idx += 1;
+            if idx == size {
+                break;
+            }
+            if space(self.buffer.get(idx))
+                || word_is_separators != in_list(separators, self.buffer.get(idx))
+            {
+                break;
+            }
+        }
+
+        // Back up to the previous character to stop at the end of the word.
+        self.index = idx - 1;
+    }
+
+    /// Where a word that ends before `from` begins.
+    fn word_start(&self, from: usize, separators: &[u8]) -> usize {
+        let mut idx = from;
+
+        // Find non-whitespace.
+        while idx != 0 {
+            idx -= 1;
+            if !space(self.buffer.get(idx)) {
+                break;
+            }
+        }
+        let word_is_separators = in_list(separators, self.buffer.get(idx));
+
+        // Find the character before the beginning of the word.
+        while idx != 0 {
+            idx -= 1;
+            if space(self.buffer.get(idx))
+                || word_is_separators != in_list(separators, self.buffer.get(idx))
+            {
+                // Go back to the word.
+                idx += 1;
+                break;
+            }
+        }
+        idx
+    }
+
+    /// Paste into prompt: the text that was cut with C-w, or the top paste buffer.
+    fn paste(&mut self) -> bool {
+        let ud = match &self.copied {
+            Some(copied) => copied.clone(),
+            None => {
+                // SAFETY: the data of a paste buffer is `size` bytes.
+                let data = unsafe {
+                    let pb = paste_get_top(null_mut());
+                    if pb.is_null() {
+                        return false;
+                    }
+                    let mut size = 0;
+                    let data = paste_buffer_data(pb, &raw mut size);
+                    if size == 0 {
+                        &[][..]
+                    } else {
+                        std::slice::from_raw_parts(data, size)
+                    }
+                };
+                parse_paste(data)
+            }
+        };
+        let n = ud.len();
+        self.buffer.splice(self.index..self.index, ud);
+        self.index += n;
+        true
+    }
+
+    /// Translate key from vi to emacs. Return 0 to drop key, 1 to process the key as an emacs
+    /// key; return 2 to append to the buffer. Set `redraw` if the translation changed something
+    /// the host needs to redraw (such as switching between insert and command mode).
+    fn translate_key(&mut self, key: key_code, new_key: &mut key_code, redraw: &mut bool) -> i32 {
+        if !self.flags.intersects(prompt_flags::PROMPT_COMMANDMODE) {
+            match key {
+                code::A_CTRL
+                | code::C_CTRL
+                | code::E_CTRL
+                | code::G_CTRL
+                | code::H_CTRL
+                | code::TAB
+                | code::K_CTRL
+                | code::N_CTRL
+                | code::P_CTRL
+                | code::T_CTRL
+                | code::U_CTRL
+                | code::V_CTRL
+                | code::W_CTRL
+                | code::Y_CTRL
+                | code::LF
+                | code::CR
+                | code::LEFT_CTRL
+                | code::RIGHT_CTRL
+                | code::KEYC_BSPACE
+                | code::KEYC_DC
+                | code::KEYC_DOWN
+                | code::KEYC_END
+                | code::KEYC_HOME
+                | code::KEYC_LEFT
+                | code::KEYC_RIGHT
+                | code::KEYC_UP => {
+                    *new_key = key;
+                    return 1;
+                }
+                code::ESC | code::BRACKET_CTRL => {
+                    self.flags |= prompt_flags::PROMPT_COMMANDMODE;
+                    self.index = self.index.saturating_sub(1);
+                    *redraw = true;
+                    return 0;
+                }
+                _ => (),
+            }
+            *new_key = key;
+            return 2;
+        }
+
+        match key {
+            code::KEYC_BSPACE => {
+                *new_key = code::KEYC_LEFT;
+                return 1;
+            }
+            code::A_UPPER | code::I_UPPER | code::C_UPPER | code::S | code::A => {
+                self.flags &= !prompt_flags::PROMPT_COMMANDMODE;
+                *redraw = true;
+            }
+            code::S_UPPER => {
+                self.flags &= !prompt_flags::PROMPT_COMMANDMODE;
+                *redraw = true;
+                *new_key = code::U_CTRL;
+                return 1;
+            }
+            code::I => {
+                self.flags &= !prompt_flags::PROMPT_COMMANDMODE;
+                *redraw = true;
+                return 0;
+            }
+            code::ESC | code::BRACKET_CTRL => return 0,
+            _ => (),
+        }
+
+        *new_key = match key {
+            code::A_UPPER | code::DOLLAR => code::KEYC_END,
+            code::I_UPPER | code::ZERO | code::CARET => code::KEYC_HOME,
+            code::C_UPPER | code::D_UPPER => code::K_CTRL,
+            code::KEYC_BSPACE | code::X_UPPER => code::KEYC_BSPACE,
+            code::B => code::B_META,
+            code::B_UPPER => code::B_UPPER_VI,
+            code::D => code::U_CTRL,
+            code::E => code::E_VI,
+            code::E_UPPER => code::E_UPPER_VI,
+            code::W => code::W_VI,
+            code::W_UPPER => code::W_UPPER_VI,
+            code::P => code::Y_CTRL,
+            code::Q => code::C_CTRL,
+            code::S | code::KEYC_DC | code::X => code::KEYC_DC,
+            code::KEYC_DOWN | code::J => code::KEYC_DOWN,
+            code::KEYC_LEFT | code::H => code::KEYC_LEFT,
+            code::A | code::KEYC_RIGHT | code::L => code::KEYC_RIGHT,
+            code::KEYC_UP | code::K => code::KEYC_UP,
+            code::H_CTRL | code::C_CTRL | code::CR | code::LF => return 1,
+            _ => return 0,
+        };
+        1
+    }
+
+    /// The text for a callback of an incremental prompt.
+    fn incremental_text(&self, prefix: u8) -> Vec<u8> {
+        let mut cp = vec![prefix];
+        cp.extend(buffer_bytes(&self.buffer));
+        cp
+    }
+
+    /// The text changed (the `changed:` label of C).
+    fn changed(&self, prefix: u8, result: prompt_key_result, redraw: &mut bool) -> Step {
+        *redraw = true;
+        Step::Changed {
+            incremental: self
+                .flags
+                .intersects(prompt_flags::PROMPT_INCREMENTAL)
+                .then(|| self.incremental_text(prefix)),
+            result,
+        }
+    }
+
+    /// The edit of the main switch of `prompt_key`.
+    fn switch_key(&mut self, key: key_code) -> Flow {
+        let size = self.buffer.len();
+        let separators = self.word_separators.as_bytes().to_vec();
+
+        match key {
+            code::KEYC_LEFT | code::B_CTRL => {
+                self.index = self.index.saturating_sub(1);
+                Flow::Plain
+            }
+            code::KEYC_RIGHT | code::F_CTRL => {
+                if self.index < size {
+                    self.index += 1;
+                }
+                Flow::Plain
+            }
+            code::KEYC_HOME | code::A_CTRL => {
+                self.index = 0;
+                Flow::Plain
+            }
+            code::KEYC_END | code::E_CTRL => {
+                self.index = size;
+                Flow::Plain
+            }
+            code::TAB => {
+                let aliases = command_aliases();
+                let aliases: Vec<&[u8]> = aliases.iter().map(Vec::as_slice).collect();
+                if self.replace_complete(None, &aliases) {
+                    Flow::Changed(b'=')
+                } else {
+                    Flow::Plain
+                }
+            }
+            code::KEYC_BSPACE | code::H_CTRL => {
+                if self.flags.intersects(prompt_flags::PROMPT_BSPACE_EXIT) && size == 0 {
+                    return Flow::Out(Step::Done(None));
+                }
+                if self.index != 0 {
+                    self.buffer.remove(self.index - 1);
+                    self.index -= 1;
+                    return Flow::Changed(b'=');
+                }
+                Flow::Plain
+            }
+            code::KEYC_DC | code::D_CTRL => {
+                if self.index != size {
+                    self.buffer.remove(self.index);
+                    return Flow::Changed(b'=');
+                }
+                Flow::Plain
+            }
+            code::U_CTRL => {
+                self.buffer.clear();
+                self.index = 0;
+                Flow::Changed(b'=')
+            }
+            code::K_CTRL => {
+                if self.index < size {
+                    self.buffer.truncate(self.index);
+                    return Flow::Changed(b'=');
+                }
+                Flow::Plain
+            }
+            code::W_CTRL => {
+                let idx = self.word_start(self.index, &separators).min(self.index);
+                self.copied = Some(self.buffer.drain(idx..self.index).collect());
+                self.index = idx;
+                Flow::Changed(b'=')
+            }
+            code::RIGHT_CTRL | code::F_META => {
+                self.forward_word(false, &separators);
+                Flow::Changed(b'=')
+            }
+            code::E_UPPER_VI => {
+                self.end_word(b"");
+                Flow::Changed(b'=')
+            }
+            code::E_VI => {
+                self.end_word(&separators);
+                Flow::Changed(b'=')
+            }
+            code::W_UPPER_VI => {
+                self.forward_word(true, b"");
+                Flow::Changed(b'=')
+            }
+            code::W_VI => {
+                self.forward_word(true, &separators);
+                Flow::Changed(b'=')
+            }
+            code::B_UPPER_VI => {
+                self.index = self.word_start(self.index, b"");
+                Flow::Changed(b'=')
+            }
+            code::LEFT_CTRL | code::B_META => {
+                self.index = self.word_start(self.index, &separators);
+                Flow::Changed(b'=')
+            }
+            code::KEYC_UP | code::P_CTRL => {
+                match prompt_up_history(&mut self.hindex, self.type_) {
+                    Some(hist) => {
+                        self.buffer = buffer_from(&hist);
+                        self.index = self.buffer.len();
+                        Flow::Changed(b'=')
+                    }
+                    None => Flow::Plain,
+                }
+            }
+            code::KEYC_DOWN | code::N_CTRL => {
+                let hist = prompt_down_history(&mut self.hindex, self.type_);
+                self.buffer = buffer_from(&hist);
+                self.index = self.buffer.len();
+                Flow::Changed(b'=')
+            }
+            code::Y_CTRL => {
+                if self.paste() {
+                    Flow::Changed(b'=')
+                } else {
+                    Flow::Plain
+                }
+            }
+            code::T_CTRL => {
+                let mut idx = self.index;
+                if idx < size {
+                    idx += 1;
+                }
+                if idx >= 2 {
+                    self.buffer.swap(idx - 2, idx - 1);
+                    self.index = idx;
+                    return Flow::Changed(b'=');
+                }
+                Flow::Plain
+            }
+            code::CR | code::LF => {
+                let s = buffer_bytes(&self.buffer);
+                if !s.is_empty() {
+                    prompt_add_history(&s, self.type_);
+                }
+                Flow::Out(Step::Done(Some(s)))
+            }
+            code::ESC | code::BRACKET_CTRL | code::C_CTRL | code::G_CTRL => {
+                Flow::Out(Step::Done(None))
+            }
+            code::R_CTRL | code::S_CTRL => {
+                if !self.flags.intersects(prompt_flags::PROMPT_INCREMENTAL) {
+                    return Flow::Plain;
+                }
+                if self.buffer.is_empty() {
+                    let last = self.last.as_ref().map_or(&[][..], |last| last.as_bytes());
+                    self.buffer = buffer_from(last);
+                    self.index = self.buffer.len();
+                    Flow::Changed(b'=')
+                } else {
+                    Flow::Changed(if key == code::R_CTRL { b'-' } else { b'+' })
+                }
+            }
+            code::V_CTRL => {
+                self.flags |= prompt_flags::PROMPT_QUOTENEXT;
+                Flow::Plain
+            }
+            _ => Flow::Append,
+        }
+    }
+
+    /// Insert the character of the key.
+    fn append_key(&mut self, key: key_code, redraw: &mut bool) -> Step {
+        let mut tmp;
+        if key <= 0x7f {
+            tmp = item(key as u8);
+            if key <= 0x1f || key == 0x7f {
+                tmp.width = 2;
+            }
+        } else if KEYC_IS_UNICODE(key) {
+            tmp = utf8_to_data(key as utf8_char);
+            // A byte that is not valid UTF-8 is a key with no character: ignore it (C would put
+            // an empty character in the middle of the buffer).
+            if tmp.size == 0 {
+                return Step::Return(prompt_key_result::PROMPT_KEY_HANDLED);
+            }
+        } else {
+            return Step::Return(prompt_key_result::PROMPT_KEY_HANDLED);
+        }
+
+        self.buffer.insert(self.index, tmp);
+        self.index += 1;
+
+        if self.flags.intersects(prompt_flags::PROMPT_SINGLE) {
+            if self.buffer.len() != 1 {
+                self.closed = true;
+                return self.changed(b'=', prompt_key_result::PROMPT_KEY_CLOSE, redraw);
+            }
+            return Step::Single(buffer_bytes(&self.buffer));
+        }
+        self.changed(b'=', prompt_key_result::PROMPT_KEY_HANDLED, redraw)
+    }
+
+    /// Handle a key: change the text and say what is left to do.
+    fn handle_key(&mut self, key: key_code, redraw: &mut bool) -> Step {
+        let handled = prompt_key_result::PROMPT_KEY_HANDLED;
+
+        self.closed = false;
+        self.index = self.index.min(self.buffer.len());
+
+        // Drop any inline completion matches; the Tab handler rebuilds them if completion is
+        // still applicable.
+        self.clear_complete();
+
+        if self.flags.intersects(prompt_flags::PROMPT_KEY) {
+            // SAFETY: the name of a key is a C string.
+            let ks = unsafe { CStr::from_ptr(key_string_lookup_key(key, 0).cast()) };
+            return Step::KeyClose(ks.to_bytes().to_vec());
+        }
+
+        let mut key = key & !KEYC_MASK_FLAGS;
+        key = keypad_key(key);
+
+        let mut append = false;
+        if self.flags.intersects(prompt_flags::PROMPT_NUMERIC) {
+            if (b'0' as key_code..=b'9' as key_code).contains(&key) {
+                append = true;
+            } else {
+                return Step::Numeric(buffer_bytes(&self.buffer));
+            }
+        } else if self
+            .flags
+            .intersects(prompt_flags::PROMPT_SINGLE | prompt_flags::PROMPT_QUOTENEXT)
+        {
+            if key & KEYC_MASK_KEY == code::KEYC_BSPACE {
+                key = 0x7f;
+            } else if key & KEYC_MASK_KEY > 0x7f {
+                if !KEYC_IS_UNICODE(key) {
+                    return Step::Return(handled);
+                }
+                key &= KEYC_MASK_KEY;
+            } else {
+                key &= if key & KEYC_CTRL != 0 {
+                    0x1f
+                } else {
+                    KEYC_MASK_KEY
+                };
+            }
+            self.flags &= !prompt_flags::PROMPT_QUOTENEXT;
+            append = true;
+        } else if self.keys == modekey::MODEKEY_VI {
+            let mut new_key = key;
+            match self.translate_key(key, &mut new_key, redraw) {
+                1 => key = new_key,
+                2 => {
+                    key = new_key;
+                    append = true;
+                }
+                _ => return Step::Return(handled),
+            }
+        }
+
+        if !append {
+            // A movement key is for the owner of an incremental prompt.
+            if self.flags.intersects(prompt_flags::PROMPT_INCREMENTAL)
+                && matches!(
+                    key,
+                    code::KEYC_UP
+                        | code::KEYC_DOWN
+                        | code::KEYC_LEFT
+                        | code::KEYC_RIGHT
+                        | code::KEYC_PPAGE
+                        | code::KEYC_NPAGE
+                )
+            {
+                return Step::Move(buffer_bytes(&self.buffer));
+            }
+
+            match self.switch_key(key) {
+                Flow::Plain => {
+                    *redraw = true;
+                    return Step::Return(handled);
+                }
+                Flow::Changed(prefix) => return self.changed(prefix, handled, redraw),
+                Flow::Out(step) => return step,
+                Flow::Append => (),
+            }
+        }
+        self.append_key(key, redraw)
+    }
+}
+
+/// The values of the command-alias option.
+fn command_aliases() -> Vec<Vec<u8>> {
+    let mut aliases = Vec::new();
+    // SAFETY: the options are read in the server thread only.
+    unsafe {
+        let o = options_get_only(GLOBAL_OPTIONS, "command-alias");
+        if o.is_null() {
+            return aliases;
+        }
+        let mut a = options_array_first(o);
+        while !a.is_null() {
+            let value = (*options_array_item_value(a)).string;
+            aliases.push(CStr::from_ptr(value.cast()).to_bytes().to_vec());
+            a = options_array_next(a);
+        }
+    }
+    aliases
+}
+
+/// Set prompt options from session options.
+pub unsafe fn prompt_set_options(pd: &mut prompt_create_data, s: *mut session) {
+    unsafe {
+        let oo = if s.is_null() {
+            GLOBAL_S_OPTIONS
+        } else {
+            (*s).options
+        };
+
+        style_apply(&raw mut pd.style, oo, c!("message-style"), null_mut());
+        style_apply(&raw mut pd.command_style, oo, c!("message-command-style"), null_mut());
+        let n = options_get_number_(oo, "prompt-cursor-style");
+        screen_set_cursor_style(n as u32, &raw mut pd.cstyle, &raw mut pd.cmode);
+        let n = options_get_number_(oo, "prompt-command-cursor-style");
+        screen_set_cursor_style(n as u32, &raw mut pd.command_cstyle, &raw mut pd.command_cmode);
+        pd.ccolour = options_get_number_(oo, "prompt-cursor-colour") as i32;
+        pd.message_format = options_get_string_(oo, "message-format");
+        pd.keys = modekey::try_from(options_get_number_(oo, "status-keys") as i32)
+            .unwrap_or(modekey::MODEKEY_EMACS);
+        pd.word_separators = options_get_string_(oo, "word-separators");
+    }
+}
+
+/// The bytes of a C string, or nothing for NULL.
+unsafe fn cstr_bytes<'a>(s: *const u8) -> &'a [u8] {
+    unsafe {
+        if s.is_null() {
+            &[]
+        } else {
+            CStr::from_ptr(s.cast()).to_bytes()
+        }
+    }
+}
+
+/// Create prompt. The prompt is freed with `prompt_free`.
+pub unsafe fn prompt_create(pd: &prompt_create_data) -> *mut prompt {
+    unsafe {
+        let mut pr = Box::new(prompt {
+            string: cstring(cstr_bytes(pd.prompt)),
+            buffer: Vec::new(),
+            state: cmd_find_state::default(),
+            last: None,
+            index: 0,
+            inputcb: pd.inputcb,
+            freecb: pd.freecb,
+            data: pd.data,
+            message_format: cstring(cstr_bytes(pd.message_format)),
+            keys: pd.keys,
+            word_separators: cstring(cstr_bytes(pd.word_separators)),
+            style: pd.style,
+            command_style: pd.command_style,
+            cstyle: pd.cstyle,
+            command_cstyle: pd.command_cstyle,
+            ccolour: pd.ccolour,
+            cmode: pd.cmode,
+            command_cmode: pd.command_cmode,
+            type_: pd.type_,
+            flags: pd.flags,
+            closed: false,
+            hindex: [0; PROMPT_NTYPES as usize],
+            copied: None,
+            complete_list: Vec::new(),
+            complete_display: None,
+            alive: Rc::new(Cell::new(true)),
+        });
+
+        let ft = if !pd.fs.is_null() {
+            cmd_find_copy_state(&raw mut pr.state, pd.fs);
+            format_create_from_state(null_mut(), null_mut(), pd.fs)
+        } else {
+            cmd_find_clear_state(&raw mut pr.state, cmd_find_flags::empty());
+            format_create_defaults(null_mut(), null_mut(), null_mut(), null_mut(), null_mut())
+        };
+
+        let input = cstr_bytes(pd.input);
+        let tmp = if pd.flags.intersects(prompt_flags::PROMPT_NOFORMAT) {
+            input.to_vec()
+        } else {
+            expand_time(ft, input)
+        };
+        if pd.flags.intersects(prompt_flags::PROMPT_INCREMENTAL) {
+            pr.last = Some(cstring(&tmp));
+        } else {
+            pr.buffer = buffer_from(&tmp);
+        }
+        pr.index = pr.buffer.len();
+
+        format_free(ft);
+        Box::into_raw(pr)
+    }
+}
+
+/// Expand the format in a string that is not a C string, with the time.
+unsafe fn expand_time(ft: *mut format_tree, s: &[u8]) -> Vec<u8> {
+    unsafe {
+        let s = cstring(s);
+        let out = format_expand_time(ft, s.as_ptr().cast());
+        let bytes = CStr::from_ptr(out.cast()).to_bytes().to_vec();
+        free_(out);
+        bytes
+    }
+}
+
+/// Free prompt. The free callback is called.
+pub unsafe fn prompt_free(pr: *mut prompt) {
+    if !pr.is_null() {
+        // SAFETY: a prompt is made by Box::into_raw in prompt_create.
+        drop(unsafe { Box::from_raw(pr) });
+    }
+}
+
+/// Tells whether the prompt is still there: a callback can free it.
+pub unsafe fn prompt_alive(pr: *mut prompt) -> Rc<Cell<bool>> {
+    unsafe { (*pr).alive.clone() }
+}
+
+/// Fire the input callback. Returns true if the prompt is finished or false if still open.
+unsafe fn prompt_fire_callback(
+    pr: *mut prompt,
+    c: *mut client,
+    s: Option<&[u8]>,
+    type_: prompt_key_result,
+    redraw: Option<&mut bool>,
+) -> bool {
+    unsafe {
+        let (inputcb, data, alive) = ((*pr).inputcb, (*pr).data, (*pr).alive.clone());
+        let s = s.map(cstring);
+        let sp = s.as_ref().map_or(null(), |s| s.as_ptr().cast());
+
+        let result = match (inputcb, NonNull::new(data)) {
+            (Some(inputcb), Some(data)) => inputcb(c, data, sp, type_),
+            _ => prompt_result::PROMPT_CLOSE,
+        };
+        if result == prompt_result::PROMPT_CLOSE {
+            if alive.get() {
+                (*pr).closed = true;
+            }
+            return true;
+        }
+        if let Some(redraw) = redraw {
+            *redraw = true;
+        }
+        false
+    }
+}
+
+/// Start incremental prompt.
+pub unsafe fn prompt_incremental_start(pr: *mut prompt, c: *mut client) {
+    unsafe {
+        if (*pr).flags.intersects(prompt_flags::PROMPT_INCREMENTAL) {
+            let cp = (*pr).incremental_text(b'=');
+            prompt_fire_callback(pr, c, Some(&cp), prompt_key_result::PROMPT_KEY_HANDLED, None);
+        }
+    }
+}
+
+/// The format tree for the state of the prompt.
+unsafe fn prompt_format(pr: *mut prompt) -> *mut format_tree {
+    unsafe {
+        if cmd_find_valid_state(&raw const (*pr).state) {
+            format_create_from_state(null_mut(), null_mut(), &raw mut (*pr).state)
+        } else {
+            format_create_defaults(null_mut(), null_mut(), null_mut(), null_mut(), null_mut())
+        }
+    }
+}
+
+/// Update prompt.
+pub unsafe fn prompt_update(pr: *mut prompt, msg: *const u8, input: *const u8) {
+    unsafe {
+        let ft = prompt_format(pr);
+
+        (*pr).string = cstring(cstr_bytes(msg));
+
+        let input = cstr_bytes(input);
+        let tmp = if (*pr).flags.intersects(prompt_flags::PROMPT_NOFORMAT) {
+            input.to_vec()
+        } else {
+            expand_time(ft, input)
+        };
+        (*pr).buffer = buffer_from(&tmp);
+        (*pr).index = (*pr).buffer.len();
+
+        (*pr).hindex = [0; PROMPT_NTYPES as usize];
+        (*pr).closed = false;
+        (*pr).clear_complete();
+
+        format_free(ft);
+    }
+}
+
+/// Is this prompt closed?
+pub unsafe fn prompt_closed(pr: *mut prompt) -> bool {
+    unsafe { (*pr).closed }
+}
+
+/// Redraw character. Return true if can continue redrawing, false otherwise.
+unsafe fn prompt_redraw_character(
+    ctx: *mut screen_write_ctx,
+    offset: u32,
+    pwidth: u32,
+    width: &mut u32,
+    gc: &mut grid_cell,
+    ud: &utf8_data,
+) -> bool {
+    unsafe {
+        if *width < offset {
+            *width += u32::from(ud.width);
+            return true;
+        }
+        if *width >= offset + pwidth {
+            return false;
+        }
+        *width += u32::from(ud.width);
+        if *width > offset + pwidth {
+            return false;
+        }
+
+        let ch = ud.data[0];
+        if ud.size == 1 && (ch <= 0x1f || ch == 0x7f) {
+            gc.data.data[0] = b'^';
+            gc.data.data[1] = if ch == 0x7f { b'?' } else { ch | 0x40 };
+            gc.data.size = 2;
+            gc.data.have = 2;
+            gc.data.width = 2;
+        } else {
+            utf8_copy(&raw mut gc.data, ud);
+        }
+        screen_write_cell(ctx, gc);
+        true
+    }
+}
+
+/// Redraw quote indicator '^' if necessary. Return true if can continue redrawing, false
+/// otherwise.
+unsafe fn prompt_redraw_quote(
+    pr: &prompt,
+    pcursor: u32,
+    ctx: *mut screen_write_ctx,
+    offset: u32,
+    pwidth: u32,
+    width: &mut u32,
+    gc: &mut grid_cell,
+) -> bool {
+    unsafe {
+        if pr.flags.intersects(prompt_flags::PROMPT_QUOTENEXT) && (*(*ctx).s).cx == pcursor + 1 {
+            return prompt_redraw_character(ctx, offset, pwidth, width, gc, &item(b'^'));
+        }
+        true
+    }
+}
+
+/// Draw the stored completion matches.
+unsafe fn prompt_draw_complete(
+    pr: &prompt,
+    ctx: *mut screen_write_ctx,
+    ax: u32,
+    aw: u32,
+    cx: u32,
+    py: u32,
+    base: &grid_cell,
+) {
+    unsafe {
+        let Some(display) = &pr.complete_display else {
+            return;
+        };
+        if pr.index != pr.buffer.len() {
+            return;
+        }
+        if cx < ax || cx - ax >= aw {
+            return;
+        }
+        let avail = aw - (cx - ax);
+
+        let mut gc = *base;
+        gc.attr |= grid_attr::GRID_ATTR_UNDERSCORE;
+        screen_write_cursormove(ctx, cx as i32, py as i32, 0);
+
+        let mut width = 0;
+        for ud in buffer_from(display.as_bytes()) {
+            if width + u32::from(ud.width) > avail {
+                break;
+            }
+            utf8_copy(&raw mut gc.data, &ud);
+            screen_write_cell(ctx, &gc);
+            width += u32::from(ud.width);
+        }
+    }
+}
+
+/// Expand prompt string using the current input.
+unsafe fn prompt_expand(pr: *mut prompt) -> String {
+    unsafe {
+        let ft = prompt_format(pr);
+        let tmp = buffer_bytes(&(*pr).buffer);
+        format_add!(ft, "prompt_input", "{}", String::from_utf8_lossy(&tmp));
+
+        format_add!(ft, "prompt_flags", "{}", prompt_flags_to_string((*pr).flags));
+        format_add!(ft, "prompt_type", "{}", prompt_type_string((*pr).type_));
+        let prompt = format_expand_time(ft, (*pr).string.as_ptr().cast());
+        format_add!(ft, "message", "{}", _s(prompt));
+        format_add!(
+            ft,
+            "command_prompt",
+            "{}",
+            (*pr).flags.intersects(prompt_flags::PROMPT_COMMANDMODE) as i32
+        );
+        let expanded = format_expand_time(ft, (*pr).message_format.as_ptr().cast());
+        let out = cstr_to_str(expanded).into_owned();
+        free_(expanded);
+        free_(prompt);
+        format_free(ft);
+        out
+    }
+}
+
+/// Draw prompt.
+pub unsafe fn prompt_draw(pr: *mut prompt, pd: &mut prompt_draw_data) {
+    unsafe {
+        let ctx = pd.ctx;
+        let s = (*ctx).s;
+        let (ax, py, aw) = (pd.area_x, pd.prompt_line, pd.area_width);
+        let cx = pd.cursor_x;
+
+        // Choose the cursor colour and style for this prompt.
+        let mut gc;
+        if (*pr).flags.intersects(prompt_flags::PROMPT_COMMANDMODE) {
+            gc = (*pr).command_style;
+            (*s).default_cstyle = (*pr).command_cstyle;
+            (*s).default_mode = (*pr).command_cmode;
+        } else {
+            gc = (*pr).style;
+            (*s).default_cstyle = (*pr).cstyle;
+            (*s).default_mode = (*pr).cmode;
+        }
+        (*s).default_ccolour = (*pr).ccolour;
+
+        let expanded = prompt_expand(pr);
+        let start = format_width(&expanded).min(aw);
+        *cx = ax + start;
+
+        screen_write_cursormove(ctx, ax as i32, py as i32, 0);
+        format_draw(ctx, &raw const gc, aw, &expanded, null_mut(), 0);
+        screen_write_cursormove(ctx, (ax + start) as i32, py as i32, 0);
+
+        let left = aw - start;
+        if left == 0 {
+            return;
+        }
+
+        let p = &*pr;
+        let pcursor = buffer_width(&p.buffer, p.index);
+        let mut pwidth = buffer_width(&p.buffer, p.buffer.len());
+        if p.flags.intersects(prompt_flags::PROMPT_QUOTENEXT) {
+            pwidth += 1;
+        }
+        let offset;
+        if pcursor >= left {
+            // The cursor would be outside the screen so start drawing with it on the right.
+            offset = (pcursor - left) + 1;
+            pwidth = left;
+        } else {
+            offset = 0;
+        }
+        pwidth = pwidth.min(left);
+        *cx = ax + start + pcursor - offset;
+
+        let mut width = 0;
+        for ud in &p.buffer {
+            if !prompt_redraw_quote(p, pcursor, ctx, offset, pwidth, &mut width, &mut gc) {
+                break;
+            }
+            if !prompt_redraw_character(ctx, offset, pwidth, &mut width, &mut gc, ud) {
+                break;
+            }
+        }
+        prompt_redraw_quote(p, pcursor, ctx, offset, pwidth, &mut width, &mut gc);
+
+        prompt_draw_complete(p, ctx, ax, aw, *cx, py, &gc);
+    }
+}
+
+/// Fire the callback when done.
+unsafe fn prompt_done(
+    pr: *mut prompt,
+    c: *mut client,
+    s: Option<&[u8]>,
+    redraw: &mut bool,
+) -> prompt_key_result {
+    unsafe {
+        if prompt_fire_callback(pr, c, s, prompt_key_result::PROMPT_KEY_CLOSE, Some(redraw)) {
+            prompt_key_result::PROMPT_KEY_CLOSE
+        } else {
+            prompt_key_result::PROMPT_KEY_HANDLED
+        }
+    }
+}
+
+/// Handle keys in prompt. `c` is passed to the callback. The prompt can be freed when this
+/// returns (see `prompt_alive`), and `redraw` is set when the prompt has to be drawn again.
+pub unsafe fn prompt_key(
+    pr: *mut prompt,
+    c: *mut client,
+    key: key_code,
+    redraw: &mut bool,
+) -> prompt_key_result {
+    use prompt_key_result::*;
+
+    unsafe {
+        let alive = prompt_alive(pr);
+        // The reference to the prompt ends here: the callbacks below can free it.
+        let step = (*pr).handle_key(key, redraw);
+        match step {
+            Step::Return(result) => result,
+            Step::KeyClose(ks) => {
+                prompt_fire_callback(pr, c, Some(&ks), PROMPT_KEY_CLOSE, None);
+                if alive.get() {
+                    (*pr).closed = true;
+                }
+                PROMPT_KEY_CLOSE
+            }
+            Step::Numeric(s) => {
+                prompt_fire_callback(pr, c, Some(&s), PROMPT_KEY_CLOSE, None);
+                if alive.get() {
+                    (*pr).closed = true;
+                }
+                PROMPT_KEY_NOT_HANDLED
+            }
+            Step::Move(s) => {
+                if prompt_fire_callback(pr, c, Some(&s), PROMPT_KEY_MOVE, None) {
+                    PROMPT_KEY_CLOSE
+                } else {
+                    PROMPT_KEY_MOVE
+                }
+            }
+            Step::Done(s) => prompt_done(pr, c, s.as_deref(), redraw),
+            Step::Single(s) => {
+                let result = prompt_done(pr, c, Some(&s), redraw);
+                // The callback can free the prompt, or change the flags.
+                *redraw = true;
+                if alive.get() && (*pr).flags.intersects(prompt_flags::PROMPT_INCREMENTAL) {
+                    let cp = (*pr).incremental_text(b'=');
+                    prompt_fire_callback(pr, c, Some(&cp), PROMPT_KEY_HANDLED, None);
+                }
+                result
+            }
+            Step::Changed {
+                incremental,
+                result,
+            } => {
+                if let Some(cp) = incremental {
+                    prompt_fire_callback(pr, c, Some(&cp), PROMPT_KEY_HANDLED, None);
+                }
+                result
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn make(text: &str, flags: prompt_flags, keys: modekey) -> prompt {
+        let buffer = buffer_from(text.as_bytes());
+        // SAFETY: a grid cell is plain data.
+        let gc: grid_cell = unsafe { zeroed() };
+        prompt {
+            string: CString::default(),
+            index: buffer.len(),
+            buffer,
+            state: cmd_find_state::default(),
+            last: None,
+            inputcb: None,
+            freecb: None,
+            data: null_mut(),
+            message_format: CString::default(),
+            keys,
+            word_separators: CString::new("-/").unwrap(),
+            style: gc,
+            command_style: gc,
+            cstyle: screen_cursor_style::SCREEN_CURSOR_DEFAULT,
+            command_cstyle: screen_cursor_style::SCREEN_CURSOR_DEFAULT,
+            ccolour: -1,
+            cmode: mode_flag::empty(),
+            command_cmode: mode_flag::empty(),
+            type_: prompt_type::PROMPT_TYPE_COMMAND,
+            flags,
+            closed: false,
+            hindex: [0; PROMPT_NTYPES as usize],
+            copied: None,
+            complete_list: Vec::new(),
+            complete_display: None,
+            alive: Rc::new(Cell::new(true)),
+        }
+    }
+
+    fn emacs(text: &str) -> prompt {
+        make(text, prompt_flags::empty(), modekey::MODEKEY_EMACS)
+    }
+
+    fn vi(text: &str) -> prompt {
+        make(text, prompt_flags::empty(), modekey::MODEKEY_VI)
+    }
+
+    /// Characters of more than one byte need a UTF-8 locale for their width.
+    fn utf8_locale() {
+        // SAFETY: both locale names are NUL-terminated.
+        unsafe {
+            if crate::libc::setlocale(crate::libc::LC_CTYPE, c!("C.UTF-8")).is_null() {
+                crate::libc::setlocale(crate::libc::LC_CTYPE, c!("en_US.UTF-8"));
+            }
+        }
+    }
+
+    /// The key of a character of more than one byte: its UTF-8 character number.
+    fn unicode_key(ch: &str) -> key_code {
+        let ud = buffer_from(ch.as_bytes())[0];
+        let mut uc: utf8_char = 0;
+        // SAFETY: utf8_from_data only reads the item.
+        unsafe { utf8_from_data(&raw const ud, &raw mut uc) };
+        uc as key_code
+    }
+
+    fn press(p: &mut prompt, key: key_code) -> Step {
+        p.handle_key(key, &mut false)
+    }
+
+    fn text(p: &prompt) -> String {
+        String::from_utf8_lossy(&buffer_bytes(&p.buffer)).into_owned()
+    }
+
+    fn type_text(p: &mut prompt, s: &str) {
+        for ch in s.chars() {
+            press(p, ch as key_code);
+        }
+    }
 
     #[test]
     fn the_types_are_command_and_search() {
@@ -45,5 +1687,698 @@ mod tests {
         }
         assert_eq!(prompt_type_string(prompt_type::PROMPT_TYPE_SEARCH), "search");
         assert_eq!(prompt_type_string(prompt_type::PROMPT_TYPE_INVALID), "invalid");
+    }
+
+    #[test]
+    fn flags_are_listed_by_name() {
+        assert_eq!(prompt_flags_to_string(prompt_flags::empty()), "");
+        let flags = prompt_flags::PROMPT_SINGLE
+            | prompt_flags::PROMPT_COMMANDMODE
+            | prompt_flags::PROMPT_ISPANE
+            | prompt_flags::PROMPT_ISMODE;
+        assert_eq!(
+            prompt_flags_to_string(flags),
+            "SINGLE,COMMANDMODE,ISPANE,ISMODE"
+        );
+    }
+
+    #[test]
+    fn text_is_typed_where_the_cursor_is() {
+        utf8_locale();
+        let mut p = emacs("");
+        type_text(&mut p, "ac");
+        press(&mut p, code::KEYC_LEFT);
+        type_text(&mut p, "b");
+        assert_eq!(text(&p), "abc");
+        assert_eq!(p.index, 2);
+        // A character of more than one byte.
+        press(&mut p, unicode_key("é"));
+        assert_eq!(text(&p), "abéc");
+        assert_eq!(p.buffer[2].width, 1);
+    }
+
+    #[test]
+    fn the_cursor_stops_at_the_ends() {
+        let mut p = emacs("abc");
+        press(&mut p, code::A_CTRL);
+        assert_eq!(p.index, 0);
+        press(&mut p, code::B_CTRL);
+        press(&mut p, code::KEYC_LEFT);
+        assert_eq!(p.index, 0);
+        press(&mut p, code::E_CTRL);
+        assert_eq!(p.index, 3);
+        press(&mut p, code::F_CTRL);
+        press(&mut p, code::KEYC_RIGHT);
+        assert_eq!(p.index, 3);
+        press(&mut p, code::KEYC_HOME);
+        press(&mut p, code::KEYC_END);
+        assert_eq!(p.index, 3);
+    }
+
+    #[test]
+    fn delete_removes_the_character_at_the_cursor() {
+        let mut p = emacs("abc");
+        p.index = 2;
+        press(&mut p, code::KEYC_DC);
+        assert_eq!(text(&p), "ab");
+        // At the end there is nothing to delete.
+        press(&mut p, code::KEYC_DC);
+        press(&mut p, code::D_CTRL);
+        assert_eq!(text(&p), "ab");
+        // Before the last character: C moves the terminator one place too far.
+        p.index = 1;
+        press(&mut p, code::D_CTRL);
+        assert_eq!(text(&p), "a");
+        assert_eq!(p.index, 1);
+    }
+
+    #[test]
+    fn backspace_removes_the_character_before_the_cursor() {
+        let mut p = emacs("abc");
+        p.index = 2;
+        press(&mut p, code::KEYC_BSPACE);
+        assert_eq!(text(&p), "ac");
+        assert_eq!(p.index, 1);
+        press(&mut p, code::H_CTRL);
+        press(&mut p, code::KEYC_BSPACE);
+        assert_eq!(text(&p), "c");
+        assert_eq!(p.index, 0);
+        press(&mut p, code::KEYC_BSPACE);
+        assert_eq!(text(&p), "c");
+    }
+
+    #[test]
+    fn backspace_on_an_empty_prompt_leaves_it_with_the_flag() {
+        let mut p = make("", prompt_flags::PROMPT_BSPACE_EXIT, modekey::MODEKEY_EMACS);
+        assert!(matches!(press(&mut p, code::KEYC_BSPACE), Step::Done(None)));
+        let mut p = make("a", prompt_flags::PROMPT_BSPACE_EXIT, modekey::MODEKEY_EMACS);
+        assert!(!matches!(press(&mut p, code::KEYC_BSPACE), Step::Done(None)));
+    }
+
+    #[test]
+    fn kill_keys_cut_the_line() {
+        let mut p = emacs("abcd");
+        p.index = 2;
+        press(&mut p, code::K_CTRL);
+        assert_eq!(text(&p), "ab");
+        // At the end of the text C-k changes nothing.
+        press(&mut p, code::K_CTRL);
+        assert_eq!(text(&p), "ab");
+        press(&mut p, code::U_CTRL);
+        assert_eq!(text(&p), "");
+        assert_eq!(p.index, 0);
+        press(&mut p, code::U_CTRL);
+        press(&mut p, code::K_CTRL);
+        assert_eq!(text(&p), "");
+    }
+
+    #[test]
+    fn words_are_cut_and_pasted_back() {
+        let mut p = emacs("foo bar");
+        press(&mut p, code::W_CTRL);
+        assert_eq!(text(&p), "foo ");
+        press(&mut p, code::W_CTRL);
+        assert_eq!(text(&p), "");
+        // The text that was cut last comes back at the cursor.
+        press(&mut p, code::Y_CTRL);
+        assert_eq!(text(&p), "foo ");
+        press(&mut p, code::A_CTRL);
+        press(&mut p, code::Y_CTRL);
+        assert_eq!(text(&p), "foo foo ");
+        assert_eq!(p.index, 4);
+        // C-w at the start cuts nothing.
+        press(&mut p, code::A_CTRL);
+        press(&mut p, code::W_CTRL);
+        assert_eq!(text(&p), "foo foo ");
+        assert!(p.copied.as_ref().unwrap().is_empty());
+        // The separators of words are an extra border: "/" is a word of its own.
+        let mut p = emacs("a/b");
+        press(&mut p, code::W_CTRL);
+        assert_eq!(text(&p), "a/");
+    }
+
+    #[test]
+    fn transpose_swaps_the_two_characters_before_the_cursor() {
+        let mut p = emacs("abc");
+        press(&mut p, code::T_CTRL);
+        assert_eq!(text(&p), "acb");
+        // In the middle, the character at the cursor goes with the one before it.
+        p.index = 1;
+        press(&mut p, code::T_CTRL);
+        assert_eq!(text(&p), "cab");
+        assert_eq!(p.index, 2);
+        let mut p = emacs("ab");
+        p.index = 0;
+        press(&mut p, code::T_CTRL);
+        assert_eq!(text(&p), "ab");
+        let mut p = emacs("");
+        press(&mut p, code::T_CTRL);
+        assert_eq!(text(&p), "");
+    }
+
+    #[test]
+    fn emacs_word_motions() {
+        let mut p = emacs("foo-bar  baz");
+        p.index = 0;
+        p.switch_key(code::F_META);
+        assert_eq!(p.index, 3);
+        p.switch_key(code::F_META);
+        assert_eq!(p.index, 4);
+        p.switch_key(code::F_META);
+        assert_eq!(p.index, 7);
+        p.switch_key(code::F_META);
+        assert_eq!(p.index, 12);
+        p.switch_key(code::F_META);
+        assert_eq!(p.index, 12);
+        p.switch_key(code::B_META);
+        assert_eq!(p.index, 9);
+        p.switch_key(code::B_META);
+        assert_eq!(p.index, 4);
+        p.switch_key(code::B_META);
+        assert_eq!(p.index, 3);
+        p.switch_key(code::B_META);
+        assert_eq!(p.index, 0);
+        p.switch_key(code::B_META);
+        assert_eq!(p.index, 0);
+    }
+
+    #[test]
+    fn vi_word_motions() {
+        let mut p = vi("foo-bar  baz");
+        p.index = 0;
+        p.switch_key(code::W_VI);
+        assert_eq!(p.index, 3);
+        p.switch_key(code::W_VI);
+        assert_eq!(p.index, 4);
+        p.switch_key(code::W_VI);
+        assert_eq!(p.index, 9);
+        p.switch_key(code::W_VI);
+        assert_eq!(p.index, 12);
+        p.index = 0;
+        p.switch_key(code::W_UPPER_VI);
+        assert_eq!(p.index, 9);
+        p.index = 0;
+        p.switch_key(code::E_VI);
+        assert_eq!(p.index, 2);
+        p.switch_key(code::E_VI);
+        assert_eq!(p.index, 3);
+        p.switch_key(code::E_VI);
+        assert_eq!(p.index, 6);
+        p.index = 0;
+        p.switch_key(code::E_UPPER_VI);
+        assert_eq!(p.index, 6);
+        p.switch_key(code::E_UPPER_VI);
+        assert_eq!(p.index, 11);
+        // At the last character the cursor goes to the end.
+        p.switch_key(code::E_UPPER_VI);
+        assert_eq!(p.index, 12);
+        p.switch_key(code::E_UPPER_VI);
+        assert_eq!(p.index, 12);
+        p.index = 12;
+        p.switch_key(code::B_UPPER_VI);
+        assert_eq!(p.index, 9);
+        p.switch_key(code::B_UPPER_VI);
+        assert_eq!(p.index, 0);
+    }
+
+    #[test]
+    fn word_motions_in_a_buffer_that_is_empty_or_blank() {
+        for text in ["", " ", "   "] {
+            for key in [
+                code::F_META,
+                code::B_META,
+                code::W_VI,
+                code::W_UPPER_VI,
+                code::E_VI,
+                code::E_UPPER_VI,
+                code::B_UPPER_VI,
+                code::W_CTRL,
+            ] {
+                for index in [0, text.len()] {
+                    let mut p = vi(text);
+                    p.index = index;
+                    p.switch_key(key);
+                    assert!(p.index <= text.len(), "'{text}' key {key:x} index {index}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_word_is_replaced_by_its_completion() {
+        let mut p = emacs("ls new-w");
+        // The word is in the second place: only the first word is completed.
+        assert!(!p.replace_complete(None, &[]));
+        let mut p = emacs("new-w");
+        assert!(p.replace_complete(None, &[]));
+        assert_eq!(text(&p), "new-window ");
+        assert_eq!(p.index, 11);
+        // The cursor in the middle of the word.
+        let mut p = emacs("new-w");
+        p.index = 3;
+        assert!(p.replace_complete(None, &[]));
+        assert_eq!(text(&p), "new-window ");
+        // A word of the command aliases.
+        let mut p = emacs("fo");
+        assert!(p.replace_complete(None, &[b"foo=new-window", b"bar=x"]));
+        assert_eq!(text(&p), "foo ");
+    }
+
+    #[test]
+    fn matches_that_cannot_be_inserted_are_shown_after_the_text() {
+        let mut p = emacs("kill-");
+        assert!(!p.replace_complete(None, &[]));
+        assert_eq!(
+            p.complete_display.as_deref(),
+            Some(" kill-pane kill-server kill-session kill-window")
+        );
+        assert_eq!(p.complete_list.len(), 4);
+        // The next key drops them.
+        press(&mut p, 'x' as key_code);
+        assert!(p.complete_display.is_none());
+        assert!(p.complete_list.is_empty());
+        // Names with a common prefix get that prefix when it is longer than the word.
+        let mut p = emacs("new");
+        assert!(p.replace_complete(None, &[]));
+        assert_eq!(text(&p), "new-");
+        assert!(p.complete_display.is_none());
+        assert!(!p.replace_complete(None, &[]));
+        assert!(p.complete_display.is_some());
+    }
+
+    #[test]
+    fn there_is_nothing_to_complete_in_an_empty_or_blank_prompt() {
+        for (text, index) in [("", 0), ("  ", 0), ("  ", 1), ("  ", 2), (" a", 0), ("a ", 2)] {
+            let mut p = emacs(text);
+            p.index = index;
+            assert!(!p.replace_complete(None, &[]), "'{text}' {index}");
+            assert_eq!(self::text(&p), text);
+        }
+        // A search prompt has no completion.
+        let mut p = emacs("new-w");
+        p.type_ = prompt_type::PROMPT_TYPE_SEARCH;
+        assert!(!p.replace_complete(None, &[]));
+        // A word of more than 63 bytes is not completed.
+        let mut p = emacs(&"n".repeat(64));
+        assert!(!p.replace_complete(None, &[]));
+        assert_eq!(p.buffer.len(), 64);
+    }
+
+    #[test]
+    fn a_word_is_replaced_with_a_given_text() {
+        let mut p = emacs("");
+        assert!(p.replace_complete(Some("abc "), &[]));
+        assert_eq!(text(&p), "abc ");
+        let mut p = emacs("ne foo");
+        p.index = 2;
+        assert!(p.replace_complete(Some("new-window "), &[]));
+        assert_eq!(text(&p), "new-window  foo");
+        assert_eq!(p.index, 11);
+        // Each byte of the text is an item, as in C.
+        let mut p = emacs("");
+        assert!(p.replace_complete(Some("é"), &[]));
+        assert_eq!(p.buffer.len(), 2);
+        assert_eq!(text(&p), "é");
+    }
+
+    #[test]
+    fn completion_lists_have_no_duplicates_and_a_common_prefix_on_a_character() {
+        let mut list = Vec::new();
+        complete_add(&mut list, "a");
+        complete_add(&mut list, "b");
+        complete_add(&mut list, "a");
+        assert_eq!(list, ["a", "b"]);
+        let prefix = |items: &[&str]| {
+            complete_prefix(&items.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        };
+        assert_eq!(prefix(&["new-window", "new-session"]), "new-");
+        assert_eq!(prefix(&["list-keys"]), "list-keys");
+        assert_eq!(prefix(&[]), "");
+        assert_eq!(prefix(&["a", "b"]), "");
+        // The common bytes of two names can end inside a character: the prefix stops before it.
+        assert_eq!(prefix(&["xa-é", "xa-è"]), "xa-");
+        assert_eq!(prefix(&["é", "è"]), "");
+        assert_eq!(prefix(&["éa", "éb"]), "é");
+    }
+
+    #[test]
+    fn the_name_of_a_command_alias_is_cut_by_bytes() {
+        let aliases: [&[u8]; 3] = ["é=x".as_bytes(), "noequals".as_bytes(), "ab=cd".as_bytes()];
+        let list = complete_commands("", &aliases);
+        assert!(list.contains(&"é".to_string()));
+        assert!(list.contains(&"ab".to_string()));
+        assert!(!list.iter().any(|s| s.starts_with("noequals")));
+        assert_eq!(complete_commands("a", &aliases), ["attach-session", "ab"]);
+    }
+
+    #[test]
+    fn items_and_bytes() {
+        utf8_locale();
+        // A byte that is not UTF-8 is an item of its own and comes back as it was.
+        let items = buffer_from(b"a\xffb\xc3");
+        assert_eq!(items.len(), 4);
+        assert_eq!(buffer_bytes(&items), b"a\xffb\xc3");
+        // The text of a buffer ends at the first NUL, as a C string.
+        let mut items = buffer_from(b"ab");
+        items.insert(1, item(0));
+        assert_eq!(buffer_bytes(&items), b"a");
+        assert_eq!(buffer_bytes(&[]), b"");
+        assert_eq!(buffer_from(b"a\0b").len(), 1);
+        assert_eq!(buffer_bytes(&buffer_from("aé世b".as_bytes())), "aé世b".as_bytes());
+        assert_eq!(buffer_width(&buffer_from("aé世".as_bytes()), 3), 4);
+        assert_eq!(buffer_width(&buffer_from("aé世".as_bytes()), 2), 2);
+        assert_eq!(buffer_width(&[], 5), 0);
+    }
+
+    #[test]
+    fn a_key_with_no_character_adds_nothing() {
+        let mut p = emacs("ab");
+        // A byte of 0x80 or more that starts no character, the keys of a mouse, a function key.
+        for key in [0x80, 0xff, keyc::KEYC_F1 as key_code, keyc::KEYC_MOUSE as key_code] {
+            assert!(matches!(
+                press(&mut p, key),
+                Step::Return(prompt_key_result::PROMPT_KEY_HANDLED)
+            ));
+        }
+        assert_eq!(text(&p), "ab");
+        assert_eq!(p.buffer.len(), 2);
+    }
+
+    #[test]
+    fn a_control_key_is_typed_as_two_cells_after_c_v() {
+        let mut p = emacs("");
+        press(&mut p, code::V_CTRL);
+        assert!(p.flags.intersects(prompt_flags::PROMPT_QUOTENEXT));
+        press(&mut p, 'a' as key_code | KEYC_CTRL);
+        assert_eq!(p.buffer[0].data[0], 1);
+        assert_eq!(p.buffer[0].width, 2);
+        assert!(!p.flags.intersects(prompt_flags::PROMPT_QUOTENEXT));
+        // An escape and a delete.
+        press(&mut p, code::V_CTRL);
+        press(&mut p, code::KEYC_BSPACE);
+        assert_eq!(p.buffer[1].data[0], 0x7f);
+        assert_eq!(p.buffer[1].width, 2);
+        // A key that is not a character is dropped, the mode is left.
+        press(&mut p, code::V_CTRL);
+        press(&mut p, keyc::KEYC_UP as key_code);
+        assert!(!p.flags.intersects(prompt_flags::PROMPT_QUOTENEXT) || p.buffer.len() == 2);
+    }
+
+    #[test]
+    fn a_single_prompt_is_done_with_its_character() {
+        let mut p = make("", prompt_flags::PROMPT_SINGLE, modekey::MODEKEY_EMACS);
+        match press(&mut p, 'y' as key_code) {
+            Step::Single(s) => assert_eq!(s, b"y"),
+            _ => panic!("not done"),
+        }
+        // More than one character closes it with no text.
+        let mut p = make("a", prompt_flags::PROMPT_SINGLE, modekey::MODEKEY_EMACS);
+        assert!(matches!(
+            press(&mut p, 'b' as key_code),
+            Step::Changed {
+                result: prompt_key_result::PROMPT_KEY_CLOSE,
+                ..
+            }
+        ));
+        assert!(p.closed);
+    }
+
+    #[test]
+    fn a_numeric_prompt_takes_digits_only() {
+        let mut p = make("", prompt_flags::PROMPT_NUMERIC, modekey::MODEKEY_EMACS);
+        type_text(&mut p, "12");
+        assert_eq!(text(&p), "12");
+        match press(&mut p, 'x' as key_code) {
+            Step::Numeric(s) => assert_eq!(s, b"12"),
+            _ => panic!("not done"),
+        }
+        // The digits of the keypad count.
+        let mut p = make("", prompt_flags::PROMPT_NUMERIC, modekey::MODEKEY_EMACS);
+        press(&mut p, keyc::KEYC_KP_SEVEN as key_code);
+        assert_eq!(text(&p), "7");
+    }
+
+    #[test]
+    fn an_incremental_prompt_sends_the_text_with_a_prefix() {
+        let mut p = make("", prompt_flags::PROMPT_INCREMENTAL, modekey::MODEKEY_EMACS);
+        p.last = Some(CString::new("old").unwrap());
+        match press(&mut p, 'a' as key_code) {
+            Step::Changed { incremental, .. } => assert_eq!(incremental.unwrap(), b"=a"),
+            _ => panic!("no change"),
+        }
+        match press(&mut p, code::R_CTRL) {
+            Step::Changed { incremental, .. } => assert_eq!(incremental.unwrap(), b"-a"),
+            _ => panic!("no change"),
+        }
+        match press(&mut p, code::S_CTRL) {
+            Step::Changed { incremental, .. } => assert_eq!(incremental.unwrap(), b"+a"),
+            _ => panic!("no change"),
+        }
+        // With no text the last search comes back.
+        press(&mut p, code::U_CTRL);
+        match press(&mut p, code::S_CTRL) {
+            Step::Changed { incremental, .. } => assert_eq!(incremental.unwrap(), b"=old"),
+            _ => panic!("no change"),
+        }
+        assert_eq!(text(&p), "old");
+        // The keys of movement are for the owner.
+        for key in [
+            code::KEYC_UP,
+            code::KEYC_DOWN,
+            code::KEYC_LEFT,
+            code::KEYC_RIGHT,
+            code::KEYC_PPAGE,
+            code::KEYC_NPAGE,
+        ] {
+            assert!(matches!(press(&mut p, key), Step::Move(_)));
+        }
+        // Without the flag the keys R and S do nothing.
+        let mut p = emacs("a");
+        assert!(matches!(
+            press(&mut p, code::R_CTRL),
+            Step::Return(prompt_key_result::PROMPT_KEY_HANDLED)
+        ));
+    }
+
+    #[test]
+    fn vi_command_mode_and_back() {
+        let mut p = vi("abc");
+        // Escape goes to the command mode and one place left.
+        assert!(matches!(
+            press(&mut p, code::ESC),
+            Step::Return(prompt_key_result::PROMPT_KEY_HANDLED)
+        ));
+        assert!(p.flags.intersects(prompt_flags::PROMPT_COMMANDMODE));
+        assert_eq!(p.index, 2);
+        press(&mut p, code::H);
+        assert_eq!(p.index, 1);
+        press(&mut p, code::L);
+        press(&mut p, code::ZERO);
+        assert_eq!(p.index, 0);
+        press(&mut p, code::DOLLAR);
+        assert_eq!(p.index, 3);
+        press(&mut p, code::X);
+        assert_eq!(text(&p), "abc");
+        press(&mut p, code::ZERO);
+        press(&mut p, code::X);
+        assert_eq!(text(&p), "bc");
+        // A key that is not a command is dropped.
+        press(&mut p, 'z' as key_code);
+        assert_eq!(text(&p), "bc");
+        // D cuts to the end, i leaves the mode.
+        press(&mut p, code::L);
+        press(&mut p, code::D_UPPER);
+        assert_eq!(text(&p), "b");
+        press(&mut p, code::I);
+        assert!(!p.flags.intersects(prompt_flags::PROMPT_COMMANDMODE));
+        type_text(&mut p, "x");
+        assert_eq!(text(&p), "bx");
+        // C-u in insert mode, S in command mode clear the line.
+        press(&mut p, code::U_CTRL);
+        assert_eq!(text(&p), "");
+        type_text(&mut p, "ab");
+        press(&mut p, code::ESC);
+        press(&mut p, code::S_UPPER);
+        assert_eq!(text(&p), "");
+        assert!(!p.flags.intersects(prompt_flags::PROMPT_COMMANDMODE));
+        // The keys A, I, C, s and a leave the mode and move or cut.
+        type_text(&mut p, "abc");
+        press(&mut p, code::ESC);
+        press(&mut p, code::I_UPPER);
+        assert_eq!((p.index, p.flags.intersects(prompt_flags::PROMPT_COMMANDMODE)), (0, false));
+        press(&mut p, code::ESC);
+        press(&mut p, code::A_UPPER);
+        assert_eq!((p.index, p.flags.intersects(prompt_flags::PROMPT_COMMANDMODE)), (3, false));
+        press(&mut p, code::ESC);
+        press(&mut p, code::A);
+        assert_eq!(text(&p), "abc");
+        assert!(!p.flags.intersects(prompt_flags::PROMPT_COMMANDMODE));
+    }
+
+    #[test]
+    fn history_walks_back_and_forth() {
+        let mut p = emacs("typed");
+        p.type_ = prompt_type::PROMPT_TYPE_SEARCH;
+        add_to(b"one", prompt_type::PROMPT_TYPE_SEARCH, 10);
+        add_to(b"two", prompt_type::PROMPT_TYPE_SEARCH, 10);
+        press(&mut p, code::KEYC_UP);
+        assert_eq!(text(&p), "two");
+        press(&mut p, code::P_CTRL);
+        assert_eq!(text(&p), "one");
+        // At the oldest line the key does nothing.
+        press(&mut p, code::KEYC_UP);
+        assert_eq!(text(&p), "one");
+        press(&mut p, code::KEYC_DOWN);
+        assert_eq!(text(&p), "two");
+        press(&mut p, code::N_CTRL);
+        assert_eq!(text(&p), "");
+        assert_eq!(p.index, 0);
+        // Keys that are not in the history of the type.
+        p.type_ = prompt_type::PROMPT_TYPE_COMMAND;
+        press(&mut p, code::KEYC_UP);
+        assert_eq!(text(&p), "");
+    }
+
+    #[test]
+    fn a_line_of_the_history_that_is_not_utf8_is_a_line() {
+        let mut p = emacs("");
+        p.type_ = prompt_type::PROMPT_TYPE_SEARCH;
+        add_to(b"a\xffb", prompt_type::PROMPT_TYPE_SEARCH, 10);
+        press(&mut p, code::KEYC_UP);
+        assert_eq!(p.buffer.len(), 3);
+        assert_eq!(buffer_bytes(&p.buffer), b"a\xffb");
+    }
+
+    #[test]
+    fn paste_stops_at_a_control_character_and_keeps_characters() {
+        utf8_locale();
+        let items = parse_paste("ab\tcd".as_bytes());
+        assert_eq!(buffer_bytes(&items), b"ab");
+        assert_eq!(buffer_bytes(&parse_paste("aé世b".as_bytes())), "aé世b".as_bytes());
+        // A byte that starts no character ends the text; so does an incomplete character.
+        assert_eq!(buffer_bytes(&parse_paste(b"ab\xffcd")), b"ab");
+        assert_eq!(buffer_bytes(&parse_paste(b"ab\xc3")), b"ab");
+        assert_eq!(buffer_bytes(&parse_paste(b"ab\xc3(")), b"ab");
+        assert_eq!(buffer_bytes(&parse_paste(b"\x7f")), b"");
+        assert!(parse_paste(b"").is_empty());
+        // A long text is as long as it is.
+        assert_eq!(parse_paste(&vec![b'x'; 8000]).len(), 8000);
+    }
+
+    #[test]
+    fn a_long_line_is_typed_and_edited() {
+        let mut p = emacs("");
+        for _ in 0..8000 {
+            press(&mut p, 'a' as key_code);
+        }
+        assert_eq!(p.buffer.len(), 8000);
+        press(&mut p, code::A_CTRL);
+        press(&mut p, code::F_META);
+        assert_eq!(p.index, 8000);
+        press(&mut p, code::W_CTRL);
+        assert!(p.buffer.is_empty());
+        assert_eq!(p.copied.as_ref().unwrap().len(), 8000);
+        press(&mut p, code::Y_CTRL);
+        assert_eq!(p.buffer.len(), 8000);
+    }
+
+    #[test]
+    fn the_index_is_kept_in_the_buffer() {
+        let mut p = emacs("ab");
+        p.index = 50;
+        press(&mut p, code::KEYC_BSPACE);
+        assert_eq!(text(&p), "a");
+        assert_eq!(p.index, 1);
+    }
+
+    /// A callback that frees the prompt it gets (the prompt is the data).
+    unsafe fn free_the_prompt(
+        _c: *mut client,
+        data: NonNull<c_void>,
+        _s: *const u8,
+        _key: prompt_key_result,
+    ) -> prompt_result {
+        unsafe {
+            prompt_free(data.as_ptr().cast());
+        }
+        prompt_result::PROMPT_CONTINUE
+    }
+
+    unsafe fn count_free(data: NonNull<c_void>) {
+        unsafe {
+            *data.as_ptr().cast::<u32>() += 1;
+        }
+    }
+
+    unsafe fn never_close(
+        _c: *mut client,
+        _data: NonNull<c_void>,
+        _s: *const u8,
+        _key: prompt_key_result,
+    ) -> prompt_result {
+        prompt_result::PROMPT_CONTINUE
+    }
+
+    #[test]
+    fn a_callback_can_free_the_prompt() {
+        // SAFETY: the prompt is made and freed here; the callback frees it once.
+        unsafe {
+            for (flags, key) in [
+                (prompt_flags::empty(), code::CR),
+                (prompt_flags::PROMPT_SINGLE, 'y' as key_code),
+                (prompt_flags::PROMPT_NUMERIC, 'x' as key_code),
+                (prompt_flags::PROMPT_INCREMENTAL, 'x' as key_code),
+                (prompt_flags::PROMPT_INCREMENTAL, code::KEYC_UP),
+                (prompt_flags::PROMPT_SINGLE | prompt_flags::PROMPT_INCREMENTAL, 'y' as key_code),
+            ] {
+                // The history is global to the thread: no line is added for an empty text.
+                let pr = Box::into_raw(Box::new(make("", flags, modekey::MODEKEY_EMACS)));
+                (*pr).inputcb = Some(free_the_prompt);
+                (*pr).data = pr.cast();
+                let alive = prompt_alive(pr);
+                let mut redraw = false;
+                prompt_key(pr, null_mut(), key, &mut redraw);
+                assert!(!alive.get(), "{:x} {key:x}", flags.bits());
+            }
+        }
+    }
+
+    #[test]
+    fn the_free_callback_runs_once_when_the_prompt_goes() {
+        let mut count = 0u32;
+        let mut pr = make("", prompt_flags::empty(), modekey::MODEKEY_EMACS);
+        pr.freecb = Some(count_free);
+        pr.data = (&raw mut count).cast();
+        // SAFETY: the prompt is made by Box::into_raw as prompt_create does.
+        unsafe {
+            let pr = Box::into_raw(Box::new(pr));
+            let alive = prompt_alive(pr);
+            assert!(alive.get());
+            prompt_free(pr);
+            assert!(!alive.get());
+            prompt_free(null_mut());
+        }
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn a_prompt_that_stays_open_is_not_closed() {
+        // SAFETY: the prompt is made and freed here.
+        unsafe {
+            let mut pr = make("", prompt_flags::empty(), modekey::MODEKEY_EMACS);
+            pr.inputcb = Some(never_close);
+            pr.data = 1 as *mut c_void;
+            let pr = Box::into_raw(Box::new(pr));
+            let mut redraw = false;
+            assert!(prompt_key(pr, null_mut(), 'a' as key_code, &mut redraw) == prompt_key_result::PROMPT_KEY_HANDLED);
+            assert!(redraw && !prompt_closed(pr));
+            // Enter calls the callback; it keeps the prompt open. (The text is empty: a line for
+            // the history needs the options.)
+            prompt_key(pr, null_mut(), code::U_CTRL, &mut redraw);
+            assert!(prompt_key(pr, null_mut(), code::CR, &mut redraw) == prompt_key_result::PROMPT_KEY_HANDLED);
+            assert!(!prompt_closed(pr));
+            (*pr).freecb = None;
+            prompt_free(pr);
+        }
     }
 }
