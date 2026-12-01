@@ -376,7 +376,7 @@ pub unsafe fn window_pane_destroy_ready(wp: *mut window_pane) -> bool {
 
         // If a command queue item is blocked on this pane, wait for the exit status of the child
         // before destroying it.
-        if !(*wp).block_item.is_null()
+        if !(*wp).wait_item.is_null()
             && !(*wp).flags.intersects(window_pane_flags::PANE_STATUSREADY)
         {
             return false;
@@ -1185,15 +1185,15 @@ pub unsafe fn window_pane_create(
     }
 }
 
-/// Continue the command queue item that waits for the pane to exit (new-pane -B), with the exit
+/// Continue the command queue item that waits for the pane to exit (new-pane -W), with the exit
 /// status of the pane as the status of the client.
-pub unsafe fn window_pane_block_finish(wp: *mut window_pane) {
+pub unsafe fn window_pane_wait_finish(wp: *mut window_pane) {
     unsafe {
-        let item = (*wp).block_item;
+        let item = (*wp).wait_item;
         if item.is_null() {
             return;
         }
-        (*wp).block_item = null_mut();
+        (*wp).wait_item = null_mut();
 
         let mut retval = 0;
         if (*wp).flags.intersects(window_pane_flags::PANE_STATUSREADY) {
@@ -1214,7 +1214,7 @@ pub unsafe fn window_pane_block_finish(wp: *mut window_pane) {
 
 unsafe fn window_pane_destroy(wp: *mut window_pane) {
     unsafe {
-        window_pane_block_finish(wp);
+        window_pane_wait_finish(wp);
 
         window_pane_reset_mode_all(wp);
         free((*wp).searchstr as _);

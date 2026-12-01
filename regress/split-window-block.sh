@@ -2,8 +2,8 @@
 
 # split-window and new-pane can block until the command of the new pane exits:
 # the client waits, and its exit status is the one of the command (128 plus the
-# signal if it was killed). 3.8 names the flag -W (-B was the name in
-# d5c9196348); the script uses the one that the tmux accepts.
+# signal if it was killed). The flag is -W (it was -B in d5c9196348 and was
+# renamed by 2719549cf2).
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -15,7 +15,7 @@ $TMUX kill-server 2>/dev/null
 fail() { echo "$1"; $TMUX kill-server 2>/dev/null; exit 1; }
 
 $TMUX new -d -x80 -y24 cat || exit 1
-if $TMUX splitw -dW true 2>/dev/null; then B=-W; else B=-B; fi
+B=-W
 
 for c in split-window new-pane; do
 	# The client waits and gets the status of the command.
