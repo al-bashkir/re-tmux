@@ -126,6 +126,9 @@ const FORMAT_LOOP_LIMIT: i32 = 100;
 /// Limit on time taken (milliseconds).
 const FORMAT_TIME_LIMIT: u64 = 100;
 
+/// How often to check the time in long loops.
+const FORMAT_TIME_LOOP_CHECK: u32 = 10000;
+
 bitflags::bitflags! {
     /// Format expand flags.
     #[repr(transparent)]
@@ -4017,8 +4020,9 @@ pub unsafe fn format_unescape(es: *mut format_expand_state, mut s: *const u8) ->
         let mut cp = xmalloc(strlen(s) + 1).as_ptr().cast();
         let out = cp;
         let mut brackets = 0;
+        let mut check = 0;
         while *s != b'\0' {
-            if !format_check_time(es) {
+            if !format_check_time(es, Some(&mut check)) {
                 free_(out);
                 return xstrdup(c!("")).as_ptr();
             }
@@ -4055,9 +4059,10 @@ pub unsafe fn format_strip(es: *mut format_expand_state, mut s: *const u8) -> *m
         let out = xmalloc(strlen(s) + 1).as_ptr().cast();
         let mut cp = out;
         let mut brackets = 0;
+        let mut check = 0;
 
         while *s != b'\0' {
-            if !format_check_time(es) {
+            if !format_check_time(es, Some(&mut check)) {
                 free_(out);
                 return xstrdup(c!("")).as_ptr();
             }
@@ -4088,9 +4093,10 @@ pub unsafe fn format_strip(es: *mut format_expand_state, mut s: *const u8) -> *m
 unsafe fn format_skip1(es: *mut format_expand_state, mut s: *const u8, end: *const u8) -> *const u8 {
     unsafe {
         let mut brackets = 0;
+        let mut check = 0;
 
         while *s != b'\0' {
-            if !es.is_null() && !format_check_time(es) {
+            if !es.is_null() && !format_check_time(es, Some(&mut check)) {
                 return null_mut();
             }
             if *s == b'#' && *s.add(1) == b'{' {
@@ -4150,9 +4156,17 @@ pub unsafe fn format_choose(
     }
 }
 
-/// Check format has not taken too long.
-unsafe fn format_check_time(es: *mut format_expand_state) -> bool {
+/// Check format has not taken too long. With a loop counter, the time is read only once in
+/// FORMAT_TIME_LOOP_CHECK calls.
+unsafe fn format_check_time(es: *mut format_expand_state, check: Option<&mut u32>) -> bool {
     unsafe {
+        if let Some(check) = check {
+            *check = check.wrapping_add(1);
+            if *check % FORMAT_TIME_LOOP_CHECK != 0 {
+                return true;
+            }
+        }
+
         let t = get_timer().wrapping_sub((*es).start_time);
         if t < FORMAT_TIME_LIMIT {
             return true;
@@ -5348,8 +5362,9 @@ pub unsafe fn format_replace(
                         Ok(nrep) => {
                             let left_bytes = CStr::from_ptr(left.cast()).to_bytes();
                             let mut repeated = Vec::new();
+                            let mut check = 0;
                             for _ in 0..nrep {
-                                if !format_check_time(es) {
+                                if !format_check_time(es, Some(&mut check)) {
                                     free_(right);
                                     free_(left);
                                     break 'fail;
@@ -5702,7 +5717,7 @@ pub unsafe fn format_expand1(es: *mut format_expand_state, mut fmt: *const u8) -
         let mut expanded = MaybeUninit::<[u8; SIZEOF_EXPANDED]>::uninit();
         let expanded = expanded.as_mut_ptr() as *mut u8;
 
-        if fmt.is_null() || *fmt == b'\0' || !format_check_time(es) {
+        if fmt.is_null() || *fmt == b'\0' || !format_check_time(es, None) {
             return xstrdup(c!("")).as_ptr();
         }
         if (*es).loop_ == FORMAT_LOOP_LIMIT as u32 {
