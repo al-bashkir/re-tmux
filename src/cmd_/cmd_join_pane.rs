@@ -164,6 +164,7 @@ unsafe fn cmd_join_pane_place(
             (*lc).yoff = yoff;
             layout_fix_panes(w, null_mut());
         }
+        redraw_invalidate_scene(w);
         notify_window(c"window-layout-changed", w);
         server_redraw_window(w);
 
@@ -344,6 +345,7 @@ unsafe fn cmd_join_pane_zindex(
             .map_or(null_mut(), |(_, candidate)| candidate);
         cmd_join_pane_z_before(w, wp, owp);
 
+        redraw_invalidate_scene(w);
         notify_window(c"window-layout-changed", w);
         server_redraw_window(w);
 
@@ -433,6 +435,7 @@ unsafe fn cmd_join_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
             tailq_insert_after::<_, discr_zentry>(&raw mut (*dst_w).z_index, dst_wp, src_wp);
         }
         layout_assign_pane(lc, src_wp, 0);
+        redraw_invalidate_scene(dst_w);
         colour_palette_from_option(Some(&mut (*src_wp).palette), (*src_wp).options);
 
         recalculate_sizes();

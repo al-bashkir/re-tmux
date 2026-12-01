@@ -1430,6 +1430,20 @@ pub unsafe fn options_push_changes(name: &str) {
             status_timer_start_all();
         }
 
+        if matches!(
+            name,
+            "status"
+                | "status-position"
+                | "pane-border-indicators"
+                | "pane-border-lines"
+                | "pane-border-status"
+                | "pane-scrollbars"
+                | "pane-scrollbars-position"
+                | "pane-scrollbars-style"
+        ) {
+            redraw_invalidate_all_scenes();
+        }
+
         if name == "monitor-silence" {
             alerts_reset_all();
         }

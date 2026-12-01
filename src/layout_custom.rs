@@ -293,6 +293,8 @@ pub unsafe fn layout_parse(w: *mut window, mut layout: *const u8, cause: *mut *m
             // Update pane offsets and sizes.
             layout_fix_offsets(w);
             layout_fix_panes(w, null_mut());
+            // The Z indexes can change without a change of the geometry.
+            redraw_invalidate_scene(w);
             recalculate_sizes();
             layout_print_cell(tiled_lc, __func__, 0);
 

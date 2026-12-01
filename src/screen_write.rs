@@ -2368,6 +2368,9 @@ unsafe fn screen_write_collect_flush_scrolled(ctx: *mut screen_write_ctx) -> boo
         screen_write_initctx(ctx, &raw mut ttyctx, 1, 1);
         if ttyctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) && !wp.is_null() {
             screen_write_redraw_pane(ctx, &raw mut ttyctx);
+            // The scrollbar is not redrawn with the borders any more (95afd7549c), so the pane
+            // asks for it as when it scrolls without being obscured.
+            window_pane_scrollbar_redraw(wp);
             return false;
         }
 

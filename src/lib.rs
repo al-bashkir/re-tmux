@@ -114,6 +114,7 @@ cfg_pub_mods! {
     mod utf8;
     mod utf8_combined;
     mod window_;
+    mod window_border;
     mod window_buffer;
     mod window_client;
     mod window_clock;
@@ -213,6 +214,7 @@ use crate::{
     utf8::*,
     utf8_combined::*,
     window_::*,
+    window_border::*,
     window_buffer::WINDOW_BUFFER_MODE,
     window_client::WINDOW_CLIENT_MODE,
     window_clock::{WINDOW_CLOCK_MODE, WINDOW_CLOCK_TABLE},
@@ -769,7 +771,6 @@ enum cell_type {
     CELL_ULD = 10,
     CELL_LRUD = 11,
     CELL_NONE = 12,
-    CELL_SCROLLBAR = 13,
 }
 
 /// Cell borders.
@@ -1172,28 +1173,6 @@ const WINDOW_PANE_NO_MODE: i32 = 0;
 const WINDOW_PANE_COPY_MODE: i32 = 1;
 const WINDOW_PANE_VIEW_MODE: i32 = 2;
 
-// Screen redraw context.
-#[repr(C)]
-struct screen_redraw_ctx {
-    c: *mut client,
-
-    statuslines: u32,
-    statustop: i32,
-
-    pane_lines: pane_lines,
-
-    pane_scrollbars: i32,
-    pane_scrollbars_pos: i32,
-
-    no_pane_gc: grid_cell,
-    no_pane_gc_set: i32,
-
-    sx: u32,
-    sy: u32,
-    ox: i32,
-    oy: i32,
-}
-
 unsafe fn screen_size_x(s: *const screen) -> u32 {
     unsafe { (*(*s).grid).sx }
 }
@@ -1327,6 +1306,7 @@ bitflags::bitflags! {
         const PANE_FOCUSED = 0x4;
         const PANE_VISITED = 0x8;
         const PANE_ZOOMED = 0x10;
+        const PANE_NEWSTATUS = 0x20;
         const PANE_INPUTOFF = 0x40;
         const PANE_CHANGED = 0x80;
         const PANE_EXITED = 0x100;
@@ -1408,7 +1388,6 @@ struct window_pane {
     base: screen,
 
     status_screen: screen,
-    status_size: usize,
 
     modes: tailq_head<window_mode_entry>,
 
@@ -1504,6 +1483,9 @@ struct window {
     new_sy: u32,
     new_xpixel: u32,
     new_ypixel: u32,
+
+    /// Increased when the layout changes, so the redraw scenes cached by clients are rebuilt.
+    redraw_scene_generation: u64,
 
     last_new_pane_x: u32,
     last_new_pane_y: u32,
@@ -2532,6 +2514,9 @@ struct client {
     written: usize,
     discarded: usize,
     redraw: usize,
+
+    /// The cached scene of the window the client draws (see `screen_redraw.rs`).
+    redraw_scene: Option<Box<redraw_scene>>,
 
     repeat_timer: event,
 

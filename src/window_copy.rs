@@ -750,7 +750,7 @@ unsafe fn window_copy_scroll1(
             return;
         };
 
-        // See screen_redraw_draw_pane_scrollbar - this is the inverse of the
+        // See redraw_draw_pane_scrollbar - this is the inverse of the
         // formula used there.
         let new_offset =
             (new_slider_y as f32 * ((size.wrapping_add(sb_height)) as f32 / sb_height as f32)) as u32;

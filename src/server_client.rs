@@ -519,6 +519,7 @@ pub unsafe extern "C-unwind" fn server_client_free(_fd: i32, _events: i16, arg: 
         let c: *mut client = arg.cast();
         log_debug!("free client {:p} ({} references)", c, (*c).references);
 
+        drop((*c).redraw_scene.take());
         cmdq_free((*c).queue);
 
         if (*c).references == 0 {
@@ -2361,7 +2362,7 @@ pub unsafe fn server_client_check_redraw(c: *mut client) {
             for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
                 if (*wp).flags.intersects(window_pane_flags::PANE_REDRAW) {
                     log_debug!("{}: redraw pane %{}", "server_client_check_redraw", (*wp).id);
-                    screen_redraw_pane(c, wp, false);
+                    redraw_pane(c, wp);
                 } else if (*wp)
                     .flags
                     .intersects(window_pane_flags::PANE_REDRAWSCROLLBAR)
@@ -2372,7 +2373,7 @@ pub unsafe fn server_client_check_redraw(c: *mut client) {
                         "server_client_check_redraw",
                         (*wp).id
                     );
-                    screen_redraw_pane(c, wp, true);
+                    redraw_pane_scrollbar(c, wp);
                 }
             }
         }
@@ -2385,7 +2386,7 @@ pub unsafe fn server_client_check_redraw(c: *mut client) {
                 server_client_set_path(c);
             }
             server_client_set_progress_bar(c);
-            screen_redraw_screen(c);
+            redraw_screen(c);
         }
 
         // Put the tty back how it was.

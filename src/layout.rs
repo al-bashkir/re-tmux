@@ -364,6 +364,7 @@ pub unsafe fn layout_fix_panes(w: *mut window, skip: *mut window_pane) {
         let status: pane_status = pane_status::try_from(window_get_pane_status(w)).unwrap();
         let scrollbars = options_get_number_((*w).options, "pane-scrollbars") as i32;
         let sb_pos = options_get_number_((*w).options, "pane-scrollbars-position") as i32;
+        let mut changed = false;
 
         for wp in tailq_foreach::<window_pane, discr_entry>(&raw mut (*w).panes) {
             let wp = wp.as_ptr();
@@ -371,6 +372,8 @@ pub unsafe fn layout_fix_panes(w: *mut window, skip: *mut window_pane) {
             if lc.is_null() || wp == skip {
                 continue;
             }
+
+            let (old_xoff, old_yoff, old_sx, old_sy) = ((*wp).xoff, (*wp).yoff, (*wp).sx, (*wp).sy);
 
             (*wp).xoff = (*lc).xoff;
             (*wp).yoff = (*lc).yoff;
@@ -407,6 +410,17 @@ pub unsafe fn layout_fix_panes(w: *mut window, skip: *mut window_pane) {
             }
 
             window_pane_resize(wp, sx, sy);
+
+            if (*wp).xoff != old_xoff
+                || (*wp).yoff != old_yoff
+                || (*wp).sx != old_sx
+                || (*wp).sy != old_sy
+            {
+                changed = true;
+            }
+        }
+        if changed {
+            redraw_invalidate_scene(w);
         }
     }
 }
@@ -785,10 +799,17 @@ pub unsafe fn layout_resize_floating_pane_to(
         }
 
         if type_ == layout_type::LAYOUT_TOPBOTTOM {
+            if (*lc).sy == size {
+                return;
+            }
             (*lc).sy = size;
         } else {
+            if (*lc).sx == size {
+                return;
+            }
             (*lc).sx = size;
         }
+        redraw_invalidate_scene((*wp).window);
     }
 }
 
@@ -806,6 +827,9 @@ pub unsafe fn layout_resize_floating_pane(
 
         if (*lc).flags & LAYOUT_CELL_FLOATING == 0 {
             *cause = xstrdup_(c"pane is not floating").as_ptr();
+            return;
+        }
+        if change == 0 {
             return;
         }
 
@@ -839,6 +863,7 @@ pub unsafe fn layout_resize_floating_pane(
             (*lc).sx = new_size as u32;
             (*lc).xoff = new_off;
         }
+        redraw_invalidate_scene((*wp).window);
     }
 }
 

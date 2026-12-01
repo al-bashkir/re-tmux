@@ -466,6 +466,7 @@ pub unsafe fn window_resize(w: *mut window, sx: u32, sy: u32, mut xpixel: i32, m
         if ypixel != -1 {
             (*w).ypixel = ypixel as u32;
         }
+        redraw_invalidate_scene(w);
     }
 }
 
@@ -649,6 +650,7 @@ pub unsafe fn window_redraw_active_switch(w: *mut window, mut wp: *mut window_pa
                 tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
                 tailq_insert_head::<_, discr_zentry>(&raw mut (*w).z_index, wp);
                 (*wp).flags |= window_pane_flags::PANE_REDRAW;
+                redraw_invalidate_scene(w);
             }
 
             wp = (*w).active;
@@ -796,6 +798,7 @@ pub unsafe fn window_zoom(wp: *mut window_pane) -> i32 {
         (*w).flags |= window_flag::ZOOMED;
         notify_window(c"window-layout-changed", w);
 
+        redraw_invalidate_scene(w);
         0
     }
 }
@@ -822,6 +825,7 @@ pub unsafe fn window_unzoom(w: *mut window, notify: i32) -> i32 {
             notify_window(c"window-layout-changed", w);
         }
 
+        redraw_invalidate_scene(w);
         0
     }
 }
@@ -897,6 +901,7 @@ pub unsafe fn window_add_pane(
             tailq_insert_head::<_, discr_zentry>(&raw mut (*w).z_index, wp);
         }
 
+        redraw_invalidate_scene(w);
         wp
     }
 }
@@ -925,6 +930,7 @@ pub unsafe fn window_lost_pane(w: *mut window, wp: *mut window_pane) {
                 window_update_focus(w);
             }
         }
+        redraw_invalidate_scene(w);
     }
 }
 
@@ -934,6 +940,7 @@ pub unsafe fn window_remove_pane(w: *mut window, wp: *mut window_pane) {
 
         tailq_remove::<_, discr_entry>(&raw mut (*w).panes, wp);
         tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+        redraw_invalidate_scene(w);
         window_pane_destroy(wp);
     }
 }
@@ -1056,6 +1063,8 @@ pub unsafe fn window_destroy_panes(w: *mut window) {
             tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
             window_pane_destroy(wp);
         }
+        // The cached scenes point to the panes that are gone.
+        redraw_invalidate_scene(w);
     }
 }
 

@@ -1838,8 +1838,9 @@ pub unsafe fn tty_set_client_cb(ttyctx: *mut tty_ctx, c: *mut client) -> i32 {
 }
 
 #[cfg(feature = "sixel")]
-pub unsafe fn tty_draw_images(c: *mut client, wp: *mut window_pane, s: *mut screen) {
+pub unsafe fn tty_draw_images(c: *mut client, wp: *mut window_pane) {
     unsafe {
+        let s = (*wp).screen;
         for im in tailq_foreach::<image, discr_entry>(&raw mut (*s).images).map(NonNull::as_ptr) {
             let mut ttyctx: tty_ctx = zeroed();
             memset0(&raw mut ttyctx);
