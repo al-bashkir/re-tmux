@@ -99,6 +99,12 @@ pub struct mode_tree_data {
     current: u32,
 
     screen: screen,
+    /// The prompt of the mode, drawn over its last line (the first one when the status line is
+    /// at the top). The mode holds a reference while there is a prompt: `mode_tree_clear_prompt`
+    /// is the only place that frees it.
+    prompt: *mut prompt,
+    prompt_cx: u32,
+    prompt_top: bool,
 
     preview: mode_tree_preview,
     search: *mut u8,
@@ -550,6 +556,9 @@ pub unsafe fn mode_tree_start(
             offset: Default::default(),
             current: Default::default(),
             screen: zeroed(),
+            prompt: null_mut(),
+            prompt_cx: 0,
+            prompt_top: false,
             search: Default::default(),
             filter: if args_has(args, 'f') {
                 xstrdup(args_get_(args, 'f')).as_ptr()
@@ -697,6 +706,7 @@ pub unsafe fn mode_tree_free(mtd: *mut mode_tree_data) {
             server_unzoom_window((*wp).window);
         }
 
+        mode_tree_clear_prompt(mtd);
         mode_tree_free_items(&raw mut (*mtd).children);
         mode_tree_clear_lines(mtd);
         screen_free(&raw mut (*mtd).screen);
@@ -1068,8 +1078,120 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
         if mtd.help {
             mode_tree_draw_help(mtd, &raw mut ctx);
         }
-        screen_write_cursormove(&raw mut ctx, 0, mtd.current as i32 - mtd.offset as i32, 0);
+        if !mtd.prompt.is_null() {
+            mode_tree_draw_prompt(mtd, &raw mut ctx);
+        } else {
+            (*s).mode &= !mode_flag::MODE_CURSOR;
+            screen_write_cursormove(&raw mut ctx, 0, mtd.current as i32 - mtd.offset as i32, 0);
+        }
         screen_write_stop(&raw mut ctx);
+    }
+}
+
+/// Draw the prompt over the last line of the mode (the first one when the status line is at the
+/// top).
+unsafe fn mode_tree_draw_prompt(mtd: &mut mode_tree_data, ctx: *mut screen_write_ctx) {
+    unsafe {
+        let s: *mut screen = &raw mut mtd.screen;
+        let (sx, sy) = (screen_size_x(s), screen_size_y(s));
+
+        if sx == 0 || sy == 0 {
+            return;
+        }
+        let py = if mtd.prompt_top { 0 } else { sy - 1 };
+
+        let mut pdd = prompt_draw_data {
+            ctx,
+            cursor_x: &raw mut mtd.prompt_cx,
+            area_x: 0,
+            area_width: sx,
+            prompt_line: py,
+        };
+
+        (*s).mode |= mode_flag::MODE_CURSOR;
+        prompt_draw(mtd.prompt, &mut pdd);
+        screen_write_cursormove(ctx, mtd.prompt_cx as i32, py as i32, 0);
+    }
+}
+
+/// Close the prompt of the mode and let go of the reference that it holds.
+pub unsafe fn mode_tree_clear_prompt(mtd: *mut mode_tree_data) {
+    unsafe {
+        let prompt = (*mtd).prompt;
+
+        if !prompt.is_null() {
+            (*mtd).prompt = null_mut();
+            prompt_free(prompt);
+            // The reference is the last thing: it can be the last one.
+            (*mtd).screen.mode &= !mode_flag::MODE_CURSOR;
+            mode_tree_remove_ref(mtd);
+        }
+    }
+}
+
+/// Accept the prompt as if the key y was typed (a single key prompt with ACCEPT), from the queue
+/// so that the client that runs the command is known. Releases the reference of the item.
+unsafe fn mode_tree_prompt_accept(item: *mut cmdq_item, data: *mut c_void) -> cmd_retval {
+    unsafe {
+        let mtd: *mut mode_tree_data = data.cast();
+        let c = cmdq_get_client(item);
+        let mut key: key_code = 'y' as key_code;
+
+        if (*mtd).dead == 0 && !(*mtd).prompt.is_null() && !c.is_null() {
+            mode_tree_key(mtd, c, &raw mut key, null_mut(), null_mut(), null_mut());
+        }
+
+        mode_tree_remove_ref(mtd);
+        cmd_retval::CMD_RETURN_NORMAL
+    }
+}
+
+/// Open a prompt for the mode: the callbacks get `c`, the client that types. `freecb` is called
+/// when the prompt goes (None for no call).
+pub unsafe fn mode_tree_set_prompt<T>(
+    mtd: *mut mode_tree_data,
+    c: *mut client,
+    prompt: *const u8,
+    input: *const u8,
+    type_: prompt_type,
+    flags: prompt_flags,
+    inputcb: unsafe fn(*mut client, NonNull<T>, *const u8, prompt_key_result) -> prompt_result,
+    freecb: Option<unsafe fn(NonNull<T>)>,
+    data: *mut T,
+) {
+    unsafe fn no_free<T>(_: NonNull<T>) {}
+
+    unsafe {
+        let (s, oo) = if !c.is_null() && !(*c).session.is_null() {
+            ((*c).session, (*(*c).session).options)
+        } else {
+            (null_mut(), GLOBAL_S_OPTIONS)
+        };
+
+        mode_tree_clear_prompt(mtd);
+
+        (*mtd).references += 1;
+        (*mtd).prompt_top = crate::options_::options_get_number_(oo, "status-position") == 0;
+
+        let mut pd = prompt_create_data::new();
+        prompt_set_options(&mut pd, s);
+        pd.prompt = prompt;
+        pd.input = input;
+        pd.type_ = type_;
+        pd.flags = flags | prompt_flags::PROMPT_ISMODE;
+        pd.set_callbacks(inputcb, freecb.unwrap_or(no_free::<T>), data);
+        (*mtd).prompt = prompt_create(&pd);
+
+        mode_tree_draw(&mut *mtd);
+        (*(*mtd).wp).flags |= window_pane_flags::PANE_REDRAW;
+
+        if flags.intersects(prompt_flags::PROMPT_SINGLE)
+            && flags.intersects(prompt_flags::PROMPT_ACCEPT)
+            && !c.is_null()
+        {
+            (*mtd).references += 1;
+            cmdq_append(c, cmdq_get_callback!(mode_tree_prompt_accept, mtd.cast()).as_ptr());
+        }
     }
 }
 
@@ -1255,12 +1377,6 @@ pub unsafe fn mode_tree_search_callback(
     }
 }
 
-pub unsafe fn mode_tree_search_free(data: NonNull<mode_tree_data>) {
-    unsafe {
-        mode_tree_remove_ref(data.cast().as_ptr());
-    }
-}
-
 pub unsafe fn mode_tree_filter_callback(
     _c: *mut client,
     data: NonNull<mode_tree_data>,
@@ -1291,12 +1407,6 @@ pub unsafe fn mode_tree_filter_callback(
             return prompt_result::PROMPT_CONTINUE;
         }
         prompt_result::PROMPT_CLOSE
-    }
-}
-
-pub unsafe fn mode_tree_filter_free(data: NonNull<mode_tree_data>) {
-    unsafe {
-        mode_tree_remove_ref(data.cast().as_ptr());
     }
 }
 
@@ -1504,6 +1614,38 @@ pub unsafe fn mode_tree_key(
         if (*mtd).line_list.is_empty() {
             *key = KEYC_NONE;
             return 1;
+        }
+
+        if !(*mtd).prompt.is_null() {
+            // A callback can end the mode and free it (the kill of its own window): hold a
+            // reference, and leave when it is dead.
+            (*mtd).references += 1;
+            let prompt = (*mtd).prompt;
+            let alive = prompt_alive(prompt);
+            let mut redraw = false;
+            let result = if KEYC_IS_MOUSE(*key) {
+                prompt_key_result::PROMPT_KEY_NOT_HANDLED
+            } else {
+                prompt_key(prompt, c, *key, &mut redraw)
+            };
+
+            // Only an explicit close or the prompt marking itself closed ends it; cursor
+            // movement and editing keep it open.
+            if alive.get()
+                && (result == prompt_key_result::PROMPT_KEY_CLOSE || prompt_closed(prompt))
+            {
+                mode_tree_clear_prompt(mtd);
+            }
+            let dead = (*mtd).dead != 0;
+            if !dead && (redraw || !alive.get()) {
+                mode_tree_draw(&mut *mtd);
+                (*(*mtd).wp).flags |= window_pane_flags::PANE_REDRAW;
+            }
+            mode_tree_remove_ref(mtd);
+            if dead || result != prompt_key_result::PROMPT_KEY_NOT_HANDLED {
+                *key = KEYC_NONE;
+                return 0;
+            }
         }
 
         // A key closes the help and is not used for anything else; the mouse is ignored.
@@ -1771,18 +1913,17 @@ pub unsafe fn mode_tree_key(
                 mode_tree_build(mtd);
             }
             code::QUESTION_MARK | code::SLASH | code::S_CTRL => {
-                (*mtd).references += 1;
                 (*mtd).search_dir = mode_tree_search_dir::MODE_TREE_SEARCH_FORWARD;
-                status_prompt_set(
+                mode_tree_set_prompt(
+                    mtd,
                     c,
-                    null_mut(),
                     c!("(search) "),
                     c!(""),
-                    mode_tree_search_callback,
-                    mode_tree_search_free,
-                    mtd,
-                    prompt_flags::PROMPT_NOFORMAT,
                     prompt_type::PROMPT_TYPE_SEARCH,
+                    prompt_flags::PROMPT_NOFORMAT,
+                    mode_tree_search_callback,
+                    None,
+                    mtd,
                 );
             }
             code::N => {
@@ -1794,20 +1935,22 @@ pub unsafe fn mode_tree_key(
                 mode_tree_search_set(mtd);
             }
             code::F => {
-                (*mtd).references += 1;
-                status_prompt_set(
+                mode_tree_set_prompt(
+                    mtd,
                     c,
-                    null_mut(),
                     c!("(filter) "),
                     (*mtd).filter,
-                    mode_tree_filter_callback,
-                    mode_tree_filter_free,
-                    mtd,
-                    prompt_flags::PROMPT_NOFORMAT,
                     prompt_type::PROMPT_TYPE_SEARCH,
+                    prompt_flags::PROMPT_NOFORMAT,
+                    mode_tree_filter_callback,
+                    None,
+                    mtd,
                 );
             }
-            code::C => mode_tree_clear_filter(mtd),
+            code::C => {
+                mode_tree_clear_prompt(mtd);
+                mode_tree_clear_filter(mtd);
+            }
             code::V => {
                 (*mtd).preview = match (*mtd).preview {
                     mode_tree_preview::MODE_TREE_PREVIEW_OFF => {

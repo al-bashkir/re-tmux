@@ -1464,16 +1464,16 @@ pub unsafe fn window_customize_set_option(
             });
 
             (*data).references += 1;
-            status_prompt_set(
+            mode_tree_set_prompt(
+                (*data).data,
                 c,
-                null_mut(),
                 prompt,
                 value,
-                window_customize_set_option_callback,
-                window_customize_free_item_callback,
-                Box::into_raw(new_item),
-                prompt_flags::PROMPT_NOFORMAT,
                 prompt_type::PROMPT_TYPE_COMMAND,
+                prompt_flags::PROMPT_NOFORMAT,
+                window_customize_set_option_callback,
+                Some(window_customize_free_item_callback),
+                Box::into_raw(new_item),
             );
 
             free_(prompt);
@@ -1631,16 +1631,16 @@ pub unsafe fn window_customize_set_key(
             });
 
             (*data).references += 1;
-            status_prompt_set(
+            mode_tree_set_prompt(
+                (*data).data,
                 c,
-                null_mut(),
                 prompt,
                 value,
-                window_customize_set_command_callback,
-                window_customize_free_item_callback,
-                Box::into_raw(new_item),
-                prompt_flags::PROMPT_NOFORMAT,
                 prompt_type::PROMPT_TYPE_COMMAND,
+                prompt_flags::PROMPT_NOFORMAT,
+                window_customize_set_command_callback,
+                Some(window_customize_free_item_callback),
+                Box::into_raw(new_item),
             );
             free_(prompt);
             free_(value);
@@ -1658,20 +1658,20 @@ pub unsafe fn window_customize_set_key(
             });
 
             (*data).references += 1;
-            status_prompt_set(
+            mode_tree_set_prompt(
+                (*data).data,
                 c,
-                null_mut(),
                 prompt,
                 if (*bd).note.is_null() {
                     c!("")
                 } else {
                     (*bd).note
                 },
-                window_customize_set_note_callback,
-                window_customize_free_item_callback,
-                Box::leak(new_item),
-                prompt_flags::PROMPT_NOFORMAT,
                 prompt_type::PROMPT_TYPE_COMMAND,
+                prompt_flags::PROMPT_NOFORMAT,
+                window_customize_set_note_callback,
+                Some(window_customize_free_item_callback),
+                Box::leak(new_item),
             );
             free_(prompt);
         }
@@ -1890,18 +1890,18 @@ pub unsafe fn window_customize_key(
                     prompt = format_nul!("Reset {} to default? ", _s((*item).name));
                     (*data).references += 1;
                     (*data).change = window_customize_change::WINDOW_CUSTOMIZE_RESET;
-                    status_prompt_set(
+                    mode_tree_set_prompt(
+                        (*data).data,
                         c,
-                        null_mut(),
                         prompt,
                         c!(""),
-                        window_customize_change_current_callback,
-                        window_customize_free_callback,
-                        data,
+                        prompt_type::PROMPT_TYPE_COMMAND,
                         prompt_flags::PROMPT_SINGLE
                             | prompt_flags::PROMPT_NOFORMAT
                             | (*data).prompt_flags,
-                        prompt_type::PROMPT_TYPE_COMMAND,
+                        window_customize_change_current_callback,
+                        Some(window_customize_free_callback),
+                        data,
                     );
                     free_(prompt);
                 }
@@ -1912,18 +1912,18 @@ pub unsafe fn window_customize_key(
                     prompt = format_nul!("Reset {} tagged to default? ", tagged);
                     (*data).references += 1;
                     (*data).change = window_customize_change::WINDOW_CUSTOMIZE_RESET;
-                    status_prompt_set(
+                    mode_tree_set_prompt(
+                        (*data).data,
                         c,
-                        null_mut(),
                         prompt,
                         c!(""),
-                        window_customize_change_tagged_callback,
-                        window_customize_free_callback,
-                        data,
+                        prompt_type::PROMPT_TYPE_COMMAND,
                         prompt_flags::PROMPT_SINGLE
                             | prompt_flags::PROMPT_NOFORMAT
                             | (*data).prompt_flags,
-                        prompt_type::PROMPT_TYPE_COMMAND,
+                        window_customize_change_tagged_callback,
+                        Some(window_customize_free_callback),
+                        data,
                     );
                     free_(prompt);
                 }
@@ -1938,18 +1938,18 @@ pub unsafe fn window_customize_key(
                     };
                     (*data).references += 1;
                     (*data).change = window_customize_change::WINDOW_CUSTOMIZE_UNSET;
-                    status_prompt_set(
+                    mode_tree_set_prompt(
+                        (*data).data,
                         c,
-                        null_mut(),
                         prompt,
                         c!(""),
-                        window_customize_change_current_callback,
-                        window_customize_free_callback,
-                        data,
+                        prompt_type::PROMPT_TYPE_COMMAND,
                         prompt_flags::PROMPT_SINGLE
                             | prompt_flags::PROMPT_NOFORMAT
                             | (*data).prompt_flags,
-                        prompt_type::PROMPT_TYPE_COMMAND,
+                        window_customize_change_current_callback,
+                        Some(window_customize_free_callback),
+                        data,
                     );
                     free_(prompt);
                 }
@@ -1960,18 +1960,18 @@ pub unsafe fn window_customize_key(
                     prompt = format_nul!("Unset {} tagged? ", tagged);
                     (*data).references += 1;
                     (*data).change = window_customize_change::WINDOW_CUSTOMIZE_UNSET;
-                    status_prompt_set(
+                    mode_tree_set_prompt(
+                        (*data).data,
                         c,
-                        null_mut(),
                         prompt,
                         c!(""),
-                        window_customize_change_tagged_callback,
-                        window_customize_free_callback,
-                        data,
+                        prompt_type::PROMPT_TYPE_COMMAND,
                         prompt_flags::PROMPT_SINGLE
                             | prompt_flags::PROMPT_NOFORMAT
                             | (*data).prompt_flags,
-                        prompt_type::PROMPT_TYPE_COMMAND,
+                        window_customize_change_tagged_callback,
+                        Some(window_customize_free_callback),
+                        data,
                     );
                     free_(prompt);
                 }

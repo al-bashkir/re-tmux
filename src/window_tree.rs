@@ -1274,6 +1274,9 @@ unsafe fn window_tree_command_callback(
             return prompt_result::PROMPT_CLOSE;
         }
 
+        // The reference is for the command that is queued below. It is taken first: the commands
+        // can end the mode (and its prompt, which holds the other reference).
+        (*data.as_ptr()).references += 1;
         (*data.as_ptr()).entered = s;
         mode_tree_each_tagged(
             (*data.as_ptr()).data,
@@ -1284,7 +1287,6 @@ unsafe fn window_tree_command_callback(
         );
         (*data.as_ptr()).entered = null_mut();
 
-        (*data.as_ptr()).references += 1;
         let data = data.as_ptr();
         cmdq_append(
             c,
@@ -1353,10 +1355,12 @@ unsafe fn window_tree_kill_current_callback(
             return prompt_result::PROMPT_CLOSE;
         }
 
+        // The reference is for the command that is queued below. It is taken first: the kill can
+        // end the mode (the window of the tree) and with it the prompt that runs this function.
+        (*data.as_ptr()).references += 1;
         window_tree_kill_each(data.cast(), mode_tree_get_current(mtd), c, KEYC_NONE);
         server_renumber_all();
 
-        (*data.as_ptr()).references += 1;
         cmdq_append(
             c,
             cmdq_get_callback!(window_tree_command_done, data.as_ptr().cast()).as_ptr(),
@@ -1382,10 +1386,11 @@ unsafe fn window_tree_kill_tagged_callback(
             return prompt_result::PROMPT_CLOSE;
         }
 
+        // The reference is for the command that is queued below (see the other kill callback).
+        (*data.as_ptr()).references += 1;
         mode_tree_each_tagged(mtd, Some(window_tree_kill_each), c, KEYC_NONE, 1);
         server_renumber_all();
 
-        (*data.as_ptr()).references += 1;
         cmdq_append(
             c,
             cmdq_get_callback1(
@@ -1504,7 +1509,15 @@ unsafe fn window_tree_key(
 
         let mut item: NonNull<window_tree_itemdata> = mode_tree_get_current((*data).data).cast();
 
+        // A prompt callback in mode_tree_key can end this mode (a kill of the own window): hold
+        // a reference, and leave when the mode is gone.
+        (*data).references += 1;
         let mut finished = mode_tree_key((*data).data, c, &raw mut key, m, &raw mut x, &raw mut y);
+        let dead = (*data).dead != 0;
+        window_tree_destroy(NonNull::new_unchecked(data));
+        if dead {
+            return;
+        }
 
         'again: loop {
             let new_item: NonNull<window_tree_itemdata> =
@@ -1564,18 +1577,18 @@ unsafe fn window_tree_key(
                         break;
                     }
                     (*data).references += 1;
-                    status_prompt_set(
+                    mode_tree_set_prompt(
+                        (*data).data,
                         c,
-                        null_mut(),
                         prompt,
                         c!(""),
-                        window_tree_kill_current_callback,
-                        window_tree_command_free,
-                        data,
+                        prompt_type::PROMPT_TYPE_COMMAND,
                         prompt_flags::PROMPT_SINGLE
                             | prompt_flags::PROMPT_NOFORMAT
                             | (*data).prompt_flags,
-                        prompt_type::PROMPT_TYPE_COMMAND,
+                        window_tree_kill_current_callback,
+                        Some(window_tree_command_free),
+                        data,
                     );
                     free_(prompt);
                 }
@@ -1586,18 +1599,18 @@ unsafe fn window_tree_key(
                     }
                     prompt = format_nul!("Kill {} tagged? ", tagged);
                     (*data).references += 1;
-                    status_prompt_set(
+                    mode_tree_set_prompt(
+                        (*data).data,
                         c,
-                        null_mut(),
                         prompt,
                         c!(""),
-                        window_tree_kill_tagged_callback,
-                        window_tree_command_free,
-                        data,
+                        prompt_type::PROMPT_TYPE_COMMAND,
                         prompt_flags::PROMPT_SINGLE
                             | prompt_flags::PROMPT_NOFORMAT
                             | (*data).prompt_flags,
-                        prompt_type::PROMPT_TYPE_COMMAND,
+                        window_tree_kill_tagged_callback,
+                        Some(window_tree_command_free),
+                        data,
                     );
                     free_(prompt);
                 }
@@ -1609,16 +1622,16 @@ unsafe fn window_tree_key(
                         format_nul!("(current) ")
                     };
                     (*data).references += 1;
-                    status_prompt_set(
+                    mode_tree_set_prompt(
+                        (*data).data,
                         c,
-                        null_mut(),
                         prompt,
                         c!(""),
-                        window_tree_command_callback,
-                        window_tree_command_free,
-                        data,
-                        prompt_flags::PROMPT_NOFORMAT,
                         prompt_type::PROMPT_TYPE_COMMAND,
+                        prompt_flags::PROMPT_NOFORMAT,
+                        window_tree_command_callback,
+                        Some(window_tree_command_free),
+                        data,
                     );
                     free_(prompt);
                 }
