@@ -282,7 +282,7 @@ unsafe fn cmd_capture_pane_history(
                 // Lines of the history are negative.
                 let n = i as i32 - (*gd).hsize as i32;
                 let b = format!("{n} ");
-                buf = cmd_capture_pane_append(buf, len, b.as_ptr(), b.len());
+                buf = cmd_capture_pane_append(buf, len, b.as_bytes().as_ptr(), b.len());
             }
             gl = grid_peek_line(gd, i);
             if show_flags {
@@ -303,7 +303,7 @@ unsafe fn cmd_capture_pane_history(
                     b.push('-');
                 }
                 b.push(' ');
-                buf = cmd_capture_pane_append(buf, len, b.as_ptr(), b.len());
+                buf = cmd_capture_pane_append(buf, len, b.as_bytes().as_ptr(), b.len());
             }
             buf = cmd_capture_pane_append(buf, len, line, linelen);
 

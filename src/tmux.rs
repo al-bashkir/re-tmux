@@ -338,8 +338,8 @@ pub unsafe fn clean_name(name: *const u8, forbid: &str) -> Option<String> {
 }
 
 /// Check a name given by a command: reject it if it is empty, not valid UTF-8, or contains a
-/// forbidden character. Other characters that clean_name would change (for example with
-/// utf8_stravis) are allowed and fixed silently.
+/// forbidden character. Other characters that `clean_name` would change (for example with
+/// `utf8_stravis`) are allowed and fixed silently.
 pub unsafe fn check_name(name: *const u8, forbid: &str) -> bool {
     unsafe {
         if *name == b'\0' || !utf8_isvalid(name) {
