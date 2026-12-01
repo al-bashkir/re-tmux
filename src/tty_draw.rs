@@ -85,7 +85,7 @@ unsafe fn tty_draw_line_clear(
 
 /// Is this cell empty? Return the number of cells of the line it covers: 0 if the cell is not
 /// empty. A cell is not empty unless the background colour stays the same as that of the cell
-/// before it (`last_bg`).
+/// before it (`last_bg`); a selected cell is never empty.
 unsafe fn tty_draw_line_get_empty(gc: *const grid_cell, last_bg: i32, nx: u32) -> u32 {
     unsafe {
         let width = (*gc).data.width as u32;
@@ -96,6 +96,8 @@ unsafe fn tty_draw_line_get_empty(gc: *const grid_cell, last_bg: i32, nx: u32) -
             // Padding or a cell with no width cannot be drawn so it must not stop the line from
             // advancing.
             1
+        } else if (*gc).flags.intersects(grid_flag::SELECTED) {
+            0
         } else if (*gc).bg == last_bg && (*gc).attr.is_empty() && (*gc).link == 0 {
             if (*gc).flags.intersects(grid_flag::CLEARED) {
                 1
@@ -291,26 +293,31 @@ pub unsafe fn tty_draw_line(
                         fatalx_!("position {} > width {}", i, nx);
                     }
 
-                    // Get the current cell.
-                    grid_view_get_cell(gd, px + i, py, &raw mut gc);
+                    if px >= ex || i >= ex - px {
+                        // Outside the area being drawn.
+                        empty = nx - i;
+                        gcp = &raw const GRID_DEFAULT_CELL;
+                    } else {
+                        // Get the current cell.
+                        grid_view_get_cell(gd, px + i, py, &raw mut gc);
 
-                    // Update for codeset if needed.
-                    gcp = tty_check_codeset(tty, &raw const gc);
+                        // Work out empty cells.
+                        empty = tty_draw_line_get_empty(&raw const gc, last.bg, nx - i);
+                        if empty != 0 {
+                            gcp = &raw const gc;
+                        } else {
+                            // Update for codeset if needed.
+                            gcp = tty_check_codeset(tty, &raw const gc);
 
-                    // And for selection.
-                    if (*gcp).flags.intersects(grid_flag::SELECTED) {
-                        memcpy__(&raw mut ngc, gcp);
-                        if screen_select_cell(s, &raw mut ngc, gcp) {
-                            gcp = &raw const ngc;
+                            // And for selection.
+                            if (*gcp).flags.intersects(grid_flag::SELECTED) {
+                                memcpy__(&raw mut ngc, gcp);
+                                if screen_select_cell(s, &raw mut ngc, gcp) {
+                                    gcp = &raw const ngc;
+                                }
+                            }
                         }
                     }
-
-                    // Work out the the empty width.
-                    empty = if px >= ex || i >= ex - px {
-                        1
-                    } else {
-                        tty_draw_line_get_empty(gcp, last.bg, nx - i)
-                    };
 
                     // Work out the next state.
                     next_state = if empty != 0 {
@@ -470,6 +477,17 @@ mod tests {
         let mut gc = cell(b"", 4);
         gc.flags = grid_flag::TAB;
         assert_eq!(empty(&gc, 3), 3);
+    }
+
+    #[test]
+    fn selected_cell_is_never_empty() {
+        let mut gc = cell(b" ", 1);
+        assert_eq!(empty(&gc, 10), 1);
+        gc.flags = grid_flag::SELECTED;
+        assert_eq!(empty(&gc, 10), 0);
+        // Padding is skipped even when it is selected.
+        gc.flags = grid_flag::SELECTED | grid_flag::PADDING;
+        assert_eq!(empty(&gc, 10), 1);
     }
 
     #[test]
