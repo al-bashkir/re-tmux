@@ -764,7 +764,6 @@ pub unsafe fn status_prompt_set<T>(
 
         (*c).prompt_flags = flags;
         (*c).prompt_type = prompt_type;
-        (*c).prompt_mode = prompt_mode::PROMPT_ENTRY;
 
         if !flags.intersects(prompt_flags::PROMPT_INCREMENTAL)
             && !flags.intersects(prompt_flags::PROMPT_NOFREEZE)
@@ -953,7 +952,7 @@ pub unsafe fn status_prompt_redraw(c: *mut client) -> i32 {
 
             let n = options_get_number_((*s).options, "prompt-cursor-colour");
             (*(*sl).active).default_ccolour = n as i32;
-            let n = if (*c).prompt_mode == prompt_mode::PROMPT_COMMAND {
+            let n = if (*c).prompt_flags.intersects(prompt_flags::PROMPT_COMMANDMODE) {
                 options_get_number_((*s).options, "prompt-command-cursor-style")
             } else {
                 options_get_number_((*s).options, "prompt-cursor-style")
@@ -969,7 +968,7 @@ pub unsafe fn status_prompt_redraw(c: *mut client) -> i32 {
                 promptline = lines - 1;
             }
 
-            if (*c).prompt_mode == prompt_mode::PROMPT_COMMAND {
+            if (*c).prompt_flags.intersects(prompt_flags::PROMPT_COMMANDMODE) {
                 style_apply(&raw mut gc, (*s).options, c!("message-command-style"), null_mut());
             } else {
                 style_apply(&raw mut gc, (*s).options, c!("message-style"), null_mut());
@@ -989,7 +988,7 @@ pub unsafe fn status_prompt_redraw(c: *mut client) -> i32 {
                 ft,
                 "command_prompt",
                 "{}",
-                ((*c).prompt_mode == prompt_mode::PROMPT_COMMAND) as i32
+                (*c).prompt_flags.intersects(prompt_flags::PROMPT_COMMANDMODE) as i32
             );
             let msgfmt = options_get_string((*s).options, "message-format");
             let expanded = format_expand_time(ft, msgfmt);
@@ -1148,7 +1147,7 @@ unsafe fn status_prompt_translate_key(
     new_key: *mut key_code,
 ) -> i32 {
     unsafe {
-        if (*c).prompt_mode == prompt_mode::PROMPT_ENTRY {
+        if !(*c).prompt_flags.intersects(prompt_flags::PROMPT_COMMANDMODE) {
             match key {
                 code::A_CTRL
                 | code::C_CTRL
@@ -1180,7 +1179,7 @@ unsafe fn status_prompt_translate_key(
                     return 1;
                 }
                 code::ESC | code::BRACKET_CTRL => {
-                    (*c).prompt_mode = prompt_mode::PROMPT_COMMAND;
+                    (*c).prompt_flags |= prompt_flags::PROMPT_COMMANDMODE;
                     if (*c).prompt_index != 0 {
                         (*c).prompt_index -= 1;
                     }
@@ -1199,17 +1198,17 @@ unsafe fn status_prompt_translate_key(
                 return 1;
             }
             code::A_UPPER | code::I_UPPER | code::C_UPPER | code::S | code::A => {
-                (*c).prompt_mode = prompt_mode::PROMPT_ENTRY;
+                (*c).prompt_flags &= !prompt_flags::PROMPT_COMMANDMODE;
                 (*c).flags |= client_flag::REDRAWSTATUS;
             }
             code::S_UPPER => {
-                (*c).prompt_mode = prompt_mode::PROMPT_ENTRY;
+                (*c).prompt_flags &= !prompt_flags::PROMPT_COMMANDMODE;
                 (*c).flags |= client_flag::REDRAWSTATUS;
                 *new_key = b'u' as u64 | KEYC_CTRL;
                 return 1;
             }
             code::I => {
-                (*c).prompt_mode = prompt_mode::PROMPT_ENTRY;
+                (*c).prompt_flags &= !prompt_flags::PROMPT_COMMANDMODE;
                 (*c).flags |= client_flag::REDRAWSTATUS;
                 return 0;
             }

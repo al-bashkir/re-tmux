@@ -2492,6 +2492,7 @@ bitflags::bitflags! {
         const PROMPT_QUOTENEXT = 0x40;
         const PROMPT_BSPACE_EXIT = 0x80;
         const PROMPT_NOFREEZE = 0x100;
+        const PROMPT_COMMANDMODE = 0x200;
     }
 }
 
@@ -2580,7 +2581,6 @@ struct client {
     prompt_freecb: prompt_free_cb,
     prompt_data: *mut c_void,
     prompt_hindex: [c_uint; 4],
-    prompt_mode: prompt_mode,
     prompt_saved: *mut utf8_data,
 
     prompt_flags: prompt_flags,
@@ -2817,13 +2817,6 @@ enum exit_type {
     CLIENT_EXIT_RETURN,
     CLIENT_EXIT_SHUTDOWN,
     CLIENT_EXIT_DETACH,
-}
-
-#[repr(i32)]
-#[derive(Copy, Clone, Eq, PartialEq)]
-enum prompt_mode {
-    PROMPT_ENTRY,
-    PROMPT_COMMAND,
 }
 
 bitflags::bitflags! {
