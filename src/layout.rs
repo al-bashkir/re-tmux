@@ -820,9 +820,18 @@ pub unsafe fn layout_resize_pane(
             return;
         }
 
-        // If this is the last cell, move back one
+        // If this is the last cell, move back one, skipping floating cells
         if lc == tailq_last(&raw mut (*lcparent).cells) {
-            lc = tailq_prev(lc);
+            loop {
+                lc = tailq_prev(lc);
+                // C reads the flags of a cell that is not there when the first cell is the last.
+                if lc.is_null() {
+                    return;
+                }
+                if (*lc).flags & LAYOUT_CELL_FLOATING == 0 {
+                    break;
+                }
+            }
         }
 
         layout_resize_layout((*wp).window, lc, type_, change, opposite);
