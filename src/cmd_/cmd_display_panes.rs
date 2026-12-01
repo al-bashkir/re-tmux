@@ -118,6 +118,10 @@ unsafe fn cmd_display_panes_draw_format(
         let mut sctx = MaybeUninit::<screen_write_ctx>::uninit();
         screen_init(screen.as_mut_ptr(), sx, 1, 0);
         screen_write_start(sctx.as_mut_ptr(), screen.as_mut_ptr());
+        // Keep the text of the first line of the pane under the format.
+        let sc = &raw mut (*wp).base;
+        screen_write_fast_copy(sctx.as_mut_ptr(), sc, 0, (*(*sc).grid).hsize, sx, 1);
+        screen_write_cursormove(sctx.as_mut_ptr(), 0, 0, 0);
         format_draw(
             sctx.as_mut_ptr(),
             gc,
@@ -129,11 +133,6 @@ unsafe fn cmd_display_panes_draw_format(
         screen_write_stop(sctx.as_mut_ptr());
         free_(expanded);
 
-        let style_ctx = tty_style_ctx {
-            defaults: gc,
-            palette: null(),
-            hyperlinks: null_mut(),
-        };
         let r = screen_redraw_get_visible_ranges(wp, px, py, sx, None);
         for ri in r.ranges.iter().filter(|ri| ri.nx != 0 && ri.px >= px) {
             tty_draw_line(
@@ -144,7 +143,7 @@ unsafe fn cmd_display_panes_draw_format(
                 ri.nx,
                 (ri.px as i64 - (*ctx).ox as i64) as u32,
                 yoff,
-                &raw const style_ctx,
+                null(),
             );
         }
         screen_free(screen.as_mut_ptr());
