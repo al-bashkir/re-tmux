@@ -146,25 +146,23 @@ pub unsafe fn screen_redraw_pane_border(
 
         // Floating pane borders.
         if window_pane_is_floating(wp) {
+            // The border goes around the scrollbar too.
+            let mut left = xoff - 1;
+            let mut right = xoff + sx;
+            if sb_pos == PANE_SCROLLBARS_LEFT {
+                left -= sb_w;
+            } else {
+                right += sb_w;
+            }
             if py >= yoff - 1 && py <= yoff + sy {
-                if sb_pos == PANE_SCROLLBARS_LEFT {
-                    if px == xoff - 1 - sb_w {
-                        return screen_redraw_border_type::SCREEN_REDRAW_BORDER_LEFT;
-                    }
-                    if px == xoff + sx {
-                        return screen_redraw_border_type::SCREEN_REDRAW_BORDER_RIGHT;
-                    }
-                } else {
-                    // PANE_SCROLLBARS_RIGHT or none.
-                    if px == xoff - 1 {
-                        return screen_redraw_border_type::SCREEN_REDRAW_BORDER_LEFT;
-                    }
-                    if px == xoff + sx + sb_w {
-                        return screen_redraw_border_type::SCREEN_REDRAW_BORDER_RIGHT;
-                    }
+                if px == left {
+                    return screen_redraw_border_type::SCREEN_REDRAW_BORDER_LEFT;
+                }
+                if px == right {
+                    return screen_redraw_border_type::SCREEN_REDRAW_BORDER_RIGHT;
                 }
             }
-            if px >= xoff && px <= xoff + sx {
+            if px > left && px <= right {
                 if py == yoff - 1 {
                     return screen_redraw_border_type::SCREEN_REDRAW_BORDER_TOP;
                 }
