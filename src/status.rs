@@ -2069,6 +2069,8 @@ unsafe fn status_prompt_up_history(idx: *mut u32, type_: u32) -> *mut u8 {
         // History runs from 0 to size - 1. Index is from 0 to size. Zero is
         // empty.
 
+        // The history can shrink under a prompt that is walking in it.
+        *idx.add(type_ as usize) = (*idx.add(type_ as usize)).min(STATUS_PROMPT_HSIZE[type_ as usize]);
         if STATUS_PROMPT_HSIZE[type_ as usize] == 0
             || *idx.add(type_ as usize) == STATUS_PROMPT_HSIZE[type_ as usize]
         {
@@ -2083,6 +2085,7 @@ unsafe fn status_prompt_up_history(idx: *mut u32, type_: u32) -> *mut u8 {
 /// Get next line from the history.
 unsafe fn status_prompt_down_history(idx: *mut u32, type_: u32) -> *const u8 {
     unsafe {
+        *idx.add(type_ as usize) = (*idx.add(type_ as usize)).min(STATUS_PROMPT_HSIZE[type_ as usize]);
         if STATUS_PROMPT_HSIZE[type_ as usize] == 0 || *idx.add(type_ as usize) == 0 {
             return c!("");
         }
