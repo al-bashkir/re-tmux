@@ -553,6 +553,18 @@ pub unsafe fn control_error(item: *mut cmdq_item, data: *mut c_void) -> cmd_retv
     cmd_retval::CMD_RETURN_NORMAL
 }
 
+/// Refuse a command line from a read-only control client.
+pub unsafe fn control_read_only(item: *mut cmdq_item, _data: *mut c_void) -> cmd_retval {
+    unsafe {
+        let c = cmdq_get_client(item);
+
+        cmdq_guard(item, c!("begin"), true);
+        control_write!(c, "client is read-only");
+        cmdq_guard(item, c!("error"), true);
+    }
+    cmd_retval::CMD_RETURN_NORMAL
+}
+
 pub unsafe extern "C-unwind" fn control_error_callback(
     _bufev: *mut bufferevent,
     _what: i16,
@@ -572,7 +584,6 @@ pub unsafe extern "C-unwind" fn control_read_callback(_bufev: *mut bufferevent, 
     unsafe {
         let cs = (*c).control_state;
         let buffer = (*(*cs).read_event).input;
-        let mut error = null_mut();
 
         loop {
             let line = evbuffer_readln(buffer, null_mut(), evbuffer_eol_style::EVBUFFER_EOL_LF);
@@ -588,9 +599,23 @@ pub unsafe extern "C-unwind" fn control_read_callback(_bufev: *mut bufferevent, 
 
             let state =
                 cmdq_new_state(null_mut(), null_mut(), cmdq_state_flags::CMDQ_STATE_CONTROL);
-            let status = cmd_parse_and_append(&cstr_to_str(line), None, c, state, &raw mut error);
-            if status == cmd_parse_status::CMD_PARSE_ERROR {
-                cmdq_append(c, cmdq_get_callback!(control_error, error).as_ptr());
+            match cmd_parse_from_string(&cstr_to_str(line), None) {
+                Err(err) => {
+                    cmdq_append(c, cmdq_get_callback!(control_error, err).as_ptr());
+                }
+                Ok(cmdlist) => {
+                    // A read-only client runs only read-only commands, as on the
+                    // command line.
+                    let item = if (*c).flags.intersects(client_flag::READONLY)
+                        && !cmd_list_all_have(cmdlist, cmd_flag::CMD_READONLY)
+                    {
+                        cmdq_get_callback!(control_read_only, null_mut()).as_ptr()
+                    } else {
+                        cmdq_get_command(cmdlist, state)
+                    };
+                    cmdq_append(c, item);
+                    cmd_list_free(cmdlist);
+                }
             }
             cmdq_free_state(state);
 
