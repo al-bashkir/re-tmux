@@ -221,14 +221,7 @@ unsafe fn screen_write_pane_is_obscured(ctx: *mut screen_write_ctx) -> bool {
                 return false;
             }
 
-            let (xoff, yoff) = ((*wp).xoff as i64, (*wp).yoff as i64);
-            let (sx, sy) = ((*wp).sx as i64, (*wp).sy as i64);
-            if window_pane_is_floating(wp)
-                && ((yoff >= byoff && yoff <= byoff + bsy)
-                    || (yoff + sy >= byoff && yoff + sy <= byoff + bsy))
-                && ((xoff >= bxoff && xoff <= bxoff + bsx)
-                    || (xoff + sx >= bxoff && xoff + sx <= bxoff + bsx))
-            {
+            if window_pane_floating_overlaps(wp, base) {
                 (*ctx).flags |= SCREEN_WRITE_OBSCURED;
                 return true;
             }

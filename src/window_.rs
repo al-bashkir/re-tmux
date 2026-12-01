@@ -662,6 +662,31 @@ pub unsafe fn window_redraw_active_switch(w: *mut window, mut wp: *mut window_pa
     }
 }
 
+/// Does a floating pane, including its borders and scrollbar, overlap any cell of another pane,
+/// including its scrollbar?
+pub unsafe fn window_pane_floating_overlaps(fwp: *mut window_pane, wp: *mut window_pane) -> bool {
+    unsafe {
+        if !window_pane_is_floating(fwp) {
+            return false;
+        }
+
+        let (fxoff, fyoff, fsx, fsy) = window_pane_full_size_offset(fwp);
+        let (xoff, yoff, sx, sy) = window_pane_full_size_offset(wp);
+        // The sums are in 64 bits: a pane may start outside the window.
+        let (fxoff, fyoff, fsx, fsy) = (fxoff as i64, fyoff as i64, fsx as i64, fsy as i64);
+        let (xoff, yoff, sx, sy) = (xoff as i64, yoff as i64, sx as i64, sy as i64);
+        let border = i64::from(window_pane_get_pane_lines(fwp) != pane_lines::PANE_LINES_NONE);
+
+        if fxoff - border >= xoff + sx || fxoff + fsx + border <= xoff {
+            return false;
+        }
+        if fyoff - border >= yoff + sy || fyoff + fsy + border <= yoff {
+            return false;
+        }
+        true
+    }
+}
+
 pub unsafe fn window_get_active_at(w: *mut window, x: u32, y: u32) -> *mut window_pane {
     unsafe {
         let pane_status = window_get_pane_status(w);
