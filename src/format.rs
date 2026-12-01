@@ -3822,45 +3822,39 @@ pub unsafe fn format_pretty_time(t: time_t, seconds: i32) -> *mut u8 {
     }
 }
 
-/// The text for a time `t` seen from `now`: a sign and at most two units (days and hours, hours
-/// and minutes, minutes and seconds), the second only when it is not zero.
-fn format_relative_text(now: time_t, t: time_t) -> String {
-    if t == now {
-        return "0s".to_string();
+/// The text for a time `t` seen from `now`: at most two units (days and hours, hours and minutes,
+/// minutes and seconds), the second only when it is not zero. None for a time in the future.
+fn format_relative_text(now: time_t, t: time_t) -> Option<String> {
+    if t > now {
+        return None;
     }
-    let (sign, age) = if t > now { ('+', t.abs_diff(now)) } else { ('-', now.abs_diff(t)) };
+    if t == now {
+        return Some("0s".to_string());
+    }
+    let age = now.abs_diff(t);
 
     let d = age / 86400;
     let h = (age % 86400) / 3600;
     let m = (age % 3600) / 60;
     let s = age % 60;
 
-    if d != 0 {
-        if h != 0 {
-            format!("{sign}{d}d{h}h")
-        } else {
-            format!("{sign}{d}d")
-        }
+    Some(if d != 0 {
+        if h != 0 { format!("{d}d{h}h") } else { format!("{d}d") }
     } else if h != 0 {
-        if m != 0 {
-            format!("{sign}{h}h{m}m")
-        } else {
-            format!("{sign}{h}h")
-        }
+        if m != 0 { format!("{h}h{m}m") } else { format!("{h}h") }
     } else if m != 0 {
-        if s != 0 {
-            format!("{sign}{m}m{s}s")
-        } else {
-            format!("{sign}{m}m")
-        }
+        if s != 0 { format!("{m}m{s}s") } else { format!("{m}m") }
     } else {
-        format!("{sign}{s}s")
-    }
+        format!("{s}s")
+    })
 }
 
-/// Make a relative time.
+/// Make a relative time, null for a time in the future.
 fn format_relative_time(t: time_t) -> *mut u8 {
-    xstrdup__(&format_relative_text(libc::time(null_mut()), t))
+    match format_relative_text(libc::time(null_mut()), t) {
+        Some(text) => xstrdup__(&text),
+        None => null_mut(),
+    }
 }
 
 /// Find a format entry.
@@ -6252,28 +6246,36 @@ mod relative_time_tests {
     use super::format_relative_text;
 
     #[test]
-    fn units_and_sign() {
+    fn units_without_sign() {
         let now = 1_000_000_000;
         for (offset, want) in [
             (0, "0s"),
-            (-1, "-1s"),
-            (59, "+59s"),
-            (-60, "-1m"),
-            (-125, "-2m5s"),
-            (3600, "+1h"),
-            (-3700, "-1h1m"),
-            (-86400, "-1d"),
-            (86400 + 3600, "+1d1h"),
-            (-(2 * 86400 + 3 * 3600 + 59), "-2d3h"),
-            (3 * 86400 + 30, "+3d"),
+            (-1, "1s"),
+            (-59, "59s"),
+            (-60, "1m"),
+            (-125, "2m5s"),
+            (-3600, "1h"),
+            (-3700, "1h1m"),
+            (-86400, "1d"),
+            (-(86400 + 3600), "1d1h"),
+            (-(2 * 86400 + 3 * 3600 + 59), "2d3h"),
+            (-(3 * 86400 + 30), "3d"),
         ] {
-            assert_eq!(format_relative_text(now, now + offset), want, "offset {offset}");
+            assert_eq!(format_relative_text(now, now + offset).as_deref(), Some(want), "offset {offset}");
+        }
+    }
+
+    #[test]
+    fn a_time_in_the_future_has_no_text() {
+        let now = 1_000_000_000;
+        for offset in [1, 59, 3600, 86400 + 3600] {
+            assert_eq!(format_relative_text(now, now + offset), None, "offset {offset}");
         }
     }
 
     #[test]
     fn extreme_times_do_not_overflow() {
-        assert!(format_relative_text(i64::MAX, i64::MIN).starts_with('-'));
-        assert!(format_relative_text(i64::MIN, i64::MAX).starts_with('+'));
+        assert!(format_relative_text(i64::MAX, i64::MIN).is_some());
+        assert_eq!(format_relative_text(i64::MIN, i64::MAX), None);
     }
 }

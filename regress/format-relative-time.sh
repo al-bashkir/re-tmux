@@ -1,9 +1,9 @@
 #!/bin/sh
 
-# The time modifier takes r: #{t/r:x} is the time since x (or until it) as
-# -2d3h, +1h1m, -2m5s. Two units at most, and the second only if it is not 0.
-# This is tmux bf2e078ecf. /usr/bin/tmux 3.8 fails it on purpose: 34a6a9d3a1
-# drops the sign and gives nothing for a time in the future.
+# The time modifier takes r: #{t/r:x} is the time since x as 2d3h, 1h1m, 2m5s
+# (no sign). Two units at most, and the second only if it is not 0. A time in
+# the future gives nothing. This is tmux bf2e078ecf with 34a6a9d3a1,
+# which dropped the sign and the future.
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -27,14 +27,16 @@ chk() {
 	esac
 }
 
-chk -30 '-3[0-9]s'
-chk 30 '+[23][0-9]s'
-chk -3705 '-1h1m'
-chk 3700 '+1h1m'
-chk -7230 '-2h'
-chk -$((2 * 86400 + 3 * 3600 + 100)) '-2d3h'
-chk -$((3 * 86400 + 100)) '-3d'
-chk 262900 '+3d1h'
+chk -30 '3[0-9]s'
+chk -3705 '1h1m'
+chk -7230 '2h'
+chk -$((2 * 86400 + 3 * 3600 + 100)) '2d3h'
+chk -$((3 * 86400 + 100)) '3d'
+
+# A time in the future is empty.
+chk 30 ''
+chk 3700 ''
+chk 262900 ''
 
 # 0 is not a time, and a key that has no value is empty.
 $TMUX set -g @t 0 || exit 1
