@@ -467,8 +467,14 @@ pub unsafe fn mode_tree_each_tagged(
 ) {
     unsafe {
         let mut fired = false;
-        for line in &mut (*mtd).line_list {
-            let mti = line.item;
+        // A callback can kill the window of the mode itself: mode_tree_free then
+        // frees the items and the line list. Hold a reference so that the data
+        // stays readable, and stop when it is dead.
+        (*mtd).references += 1;
+        let mut i = 0;
+        while (*mtd).dead == 0 && i < (*mtd).line_list.len() {
+            let mti = (&(*mtd).line_list)[i].item;
+            i += 1;
             if (*mti).tagged != 0 {
                 fired = true;
                 cb.unwrap()(
@@ -479,7 +485,7 @@ pub unsafe fn mode_tree_each_tagged(
                 );
             }
         }
-        if !fired && current != 0 {
+        if (*mtd).dead == 0 && !fired && current != 0 {
             let mti = (&(*mtd).line_list)[(*mtd).current as usize].item;
             cb.unwrap()(
                 NonNull::new((*mtd).modedata).unwrap(),
@@ -488,6 +494,7 @@ pub unsafe fn mode_tree_each_tagged(
                 key,
             );
         }
+        mode_tree_remove_ref(mtd);
     }
 }
 
