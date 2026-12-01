@@ -300,6 +300,39 @@ pub unsafe fn tty_get_features(feat: i32) -> *const u8 {
     }
 }
 
+/// Does the terminal have the feature `name`: either the feature flag is set, or all the
+/// capabilities of the feature are there. An unknown name is not present (C compares with the
+/// last feature in that case, because it tests `tf == NULL` after a loop that sets `tf` each time).
+pub unsafe fn tty_feature_present(term: *mut tty_term, name: &str) -> bool {
+    unsafe {
+        let Some((i, tf)) = TTY_FEATURES
+            .iter()
+            .copied()
+            .enumerate()
+            .find(|(_, tf)| tf.name == name)
+        else {
+            return false;
+        };
+
+        if (*term).features & (1 << i) != 0 {
+            return true;
+        }
+
+        // We don't just have the feature flag set. Check if the capabilities supported by the
+        // client are actually set instead.
+        if name == "ignorefkeys" {
+            return false;
+        }
+        if !tf.flags.is_empty() && !(*term).flags.contains(tf.flags) {
+            return false;
+        }
+        tf.capabilities.iter().all(|capability| {
+            let capability = capability.split('=').next().unwrap_or_default();
+            tty_term_has_name(term, capability)
+        })
+    }
+}
+
 pub unsafe fn tty_apply_features(term: *mut tty_term, feat: i32) -> bool {
     if feat == 0 {
         return false;

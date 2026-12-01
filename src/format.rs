@@ -105,6 +105,9 @@ bitflags::bitflags! {
         const FORMAT_REPEAT = 0x200000;
         const FORMAT_QUOTE_ARGUMENTS = 0x400000;
         const FORMAT_RELATIVE = 0x800000;
+        const FORMAT_CLIENT_TERMCAP = 0x1000000;
+        const FORMAT_CLIENT_TERMFEAT = 0x2000000;
+        const FORMAT_CLIENT_ENVIRON = 0x4000000;
     }
 }
 
@@ -4221,7 +4224,7 @@ pub unsafe fn format_build_modifiers(
         // int argc;
 
         // Modifiers are a ; separated list of the forms:
-        //      l,m,C,a,b,c,d,n,t,w,q,E,T,S,W,P,<,>
+        //      l,m,C,a,b,c,d,I,n,t,w,q,E,T,S,W,P,<,>
         // 	=a
         // 	=/a
         //      =/a/
@@ -4263,7 +4266,7 @@ pub unsafe fn format_build_modifiers(
             }
 
             // Now try single character with arguments.
-            if strchr(c!("mCLNPSst=pReqW"), *cp as i32).is_null() {
+            if strchr(c!("ImCLNPSst=pReqW"), *cp as i32).is_null() {
                 break;
             }
             let mut c = *cp;
@@ -5125,6 +5128,19 @@ pub unsafe fn format_replace(
                             b'c' => modifiers |= format_modifiers::FORMAT_COLOUR,
                             b'd' => modifiers |= format_modifiers::FORMAT_DIRNAME,
                             b'n' => modifiers |= format_modifiers::FORMAT_LENGTH,
+                            b'I' => {
+                                if (*fm).argc >= 1 {
+                                    if !strchr(*(*fm).argv, b'f' as i32).is_null() {
+                                        modifiers |= format_modifiers::FORMAT_CLIENT_TERMFEAT;
+                                    }
+                                    if !strchr(*(*fm).argv, b'c' as i32).is_null() {
+                                        modifiers |= format_modifiers::FORMAT_CLIENT_TERMCAP;
+                                    }
+                                    if !strchr(*(*fm).argv, b'e' as i32).is_null() {
+                                        modifiers |= format_modifiers::FORMAT_CLIENT_ENVIRON;
+                                    }
+                                }
+                            }
                             b't' => {
                                 modifiers |= format_modifiers::FORMAT_TIMESTRING;
                                 if (*fm).argc >= 1 {
@@ -5194,6 +5210,41 @@ pub unsafe fn format_replace(
                             cmp = fm;
                         }
                     }
+                }
+
+                // Look up client capability, feature or environment.
+                if modifiers.intersects(
+                    format_modifiers::FORMAT_CLIENT_TERMCAP
+                        | format_modifiers::FORMAT_CLIENT_TERMFEAT
+                        | format_modifiers::FORMAT_CLIENT_ENVIRON,
+                ) {
+                    let c = (*ft).c;
+                    if c.is_null()
+                        || (*c).tty.term.is_null()
+                        || (*c).flags.intersects(CLIENT_UNATTACHEDFLAGS)
+                    {
+                        value = xstrdup(c!("")).as_ptr();
+                        break 'done;
+                    }
+                    let name = cstr_to_str(copy);
+                    if modifiers.intersects(format_modifiers::FORMAT_CLIENT_TERMCAP) {
+                        let present = tty_term_has_name((*c).tty.term, &name);
+                        value = xstrdup(if present { c!("1") } else { c!("0") }).as_ptr();
+                    }
+                    if modifiers.intersects(format_modifiers::FORMAT_CLIENT_TERMFEAT) {
+                        free_(value);
+                        let present = tty_feature_present((*c).tty.term, &name);
+                        value = xstrdup(if present { c!("1") } else { c!("0") }).as_ptr();
+                    }
+                    if modifiers.intersects(format_modifiers::FORMAT_CLIENT_ENVIRON) {
+                        free_(value);
+                        let envent = environ_find((*c).environ, copy);
+                        value = match (!envent.is_null()).then(|| (*envent).value).flatten() {
+                            Some(v) => xstrdup(v.as_ptr()).as_ptr(),
+                            None => xstrdup(c!("")).as_ptr(),
+                        };
+                    }
+                    break 'done;
                 }
 
                 // Is this a literal string?

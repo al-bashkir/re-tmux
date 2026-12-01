@@ -839,6 +839,17 @@ pub unsafe fn tty_term_has(term: *mut tty_term, code: tty_code_code) -> bool {
     unsafe { (*(*term).codes.add(code as usize)).type_ != tty_code_type::None }
 }
 
+/// Does the terminal have the capability with this name (kmous, Ms)? A name that is not a code
+/// of tmux is not a capability.
+pub unsafe fn tty_term_has_name(term: *mut tty_term, name: &str) -> bool {
+    unsafe {
+        TTY_TERM_CODES
+            .iter()
+            .position(|ent| !ent.name.as_ptr().is_null() && *cstr_to_str(ent.name.as_ptr()) == *name)
+            .is_some_and(|i| (*(*term).codes.add(i)).type_ != tty_code_type::None)
+    }
+}
+
 pub unsafe fn tty_term_string(term: *mut tty_term, code: tty_code_code) -> &'static [u8] {
     unsafe {
         if !tty_term_has(term, code) {
