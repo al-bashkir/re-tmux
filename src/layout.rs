@@ -1569,23 +1569,26 @@ pub unsafe fn layout_get_tiled_cell(
     }
 }
 
-/// Create a cell for a new floating pane, the last child of the root cell (a new root if the
-/// root is a single pane). This must be followed by `layout_assign_pane` before much else
-/// happens!
+/// Create a cell for a new floating pane, the next sibling of the cell of `wp` (of the root cell if
+/// `wp` is null). A new root is made if that cell has no parent. This must be followed by
+/// `layout_assign_pane` before much else happens!
 pub unsafe fn layout_floating_pane(
     w: *mut window,
+    wp: *mut window_pane,
     sx: u32,
     sy: u32,
     ox: i32,
     oy: i32,
 ) -> *mut layout_cell {
     unsafe {
-        let lc = (*w).layout_root;
-        let lcparent;
+        let mut lc = if wp.is_null() { null_mut() } else { (*wp).layout_cell };
+        if lc.is_null() {
+            lc = (*w).layout_root;
+        }
+        let mut lcparent = (*lc).parent;
 
-        if (*lc).type_ == layout_type::LAYOUT_WINDOWPANE {
-            // Adding a pane to a root that doesn't have a container. Must create and insert a new
-            // root.
+        if lcparent.is_null() {
+            // Adding a pane to a root that isn't a node. Must create and insert a new root.
             lcparent = layout_create_cell(null_mut());
             layout_make_node(lcparent, layout_type::LAYOUT_TOPBOTTOM);
             layout_set_size(lcparent, (*w).sx, (*w).sy, 0, 0);
@@ -1594,12 +1597,10 @@ pub unsafe fn layout_floating_pane(
             // Insert the old cell.
             (*lc).parent = lcparent;
             tailq_insert_head(&raw mut (*lcparent).cells, lc);
-        } else {
-            lcparent = (*w).layout_root;
         }
 
         let lcnew = layout_create_cell(lcparent);
-        tailq_insert_tail(&raw mut (*lcparent).cells, lcnew);
+        tailq_insert_after(&raw mut (*lcparent).cells, lc, lcnew);
         (*lcnew).flags |= LAYOUT_CELL_FLOATING;
         layout_set_size(lcnew, sx, sy, ox, oy);
 
@@ -1608,11 +1609,13 @@ pub unsafe fn layout_floating_pane(
 }
 
 /// Get a new floating cell, with the size and the position from the arguments of new-pane. Return
-/// null with `cause` set (the caller frees it) if an argument is not valid.
+/// null with `cause` set (the caller frees it) if an argument is not valid. The cell is next to
+/// the cell of `wp` in the layout.
 pub unsafe fn layout_get_floating_cell(
     item: *mut cmdq_item,
     args: *mut args,
     w: *mut window,
+    wp: *mut window_pane,
     cause: *mut *mut u8,
 ) -> *mut layout_cell {
     unsafe {
@@ -1717,7 +1720,7 @@ pub unsafe fn layout_get_floating_cell(
             return null_mut();
         }
 
-        layout_floating_pane(w, sx as u32, sy as u32, ox, oy)
+        layout_floating_pane(w, wp, sx as u32, sy as u32, ox, oy)
     }
 }
 

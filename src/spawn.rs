@@ -758,7 +758,7 @@ pub unsafe fn spawn_editor(
         let px = ((*w).sx / 2).saturating_sub(sx / 2);
         let py = ((*w).sy / 2).saturating_sub(sy / 2);
         window_push_zoom(w, true, false);
-        let lc = layout_floating_pane(w, sx, sy, px as i32, py as i32);
+        let lc = layout_floating_pane(w, null_mut(), sx, sy, px as i32, py as i32);
         if lc.is_null() {
             spawn_editor_free(es);
             return null_mut();

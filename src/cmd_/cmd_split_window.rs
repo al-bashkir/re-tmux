@@ -165,7 +165,7 @@ unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         }
 
         let lc = if is_floating {
-            layout_get_floating_cell(item, args, w, &raw mut cause)
+            layout_get_floating_cell(item, args, w, wp, &raw mut cause)
         } else {
             layout_get_tiled_cell(item, args, w, wp, flags, &raw mut cause)
         };
