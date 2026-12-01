@@ -684,7 +684,8 @@ mod lexer {
 
     #[derive(Debug)]
     pub enum LexicalError {
-        // Not possible
+        /// An assignment longer than CMD_PARSE_MAX_ENVIRON_LEN (the error text is already set).
+        EnvironTooLong,
     }
     type Loc = usize;
     impl Iterator for Lexer<'_> {
@@ -715,6 +716,39 @@ unsafe fn yyerror_(ps: &mut cmd_parse_state, args: std::fmt::Arguments) -> i32 {
             .into_raw()
             .cast();
         0
+    }
+}
+
+const CMD_PARSE_MAX_ENVIRON_LEN: usize = 16384;
+
+/// Handle `NAME=value` (an assignment token): free `value`; set it in the global environment
+/// if every %if on the scope stack is true and this is not a parse-only run.
+unsafe fn cmd_parse_assignment(
+    ps: &mut cmd_parse_state,
+    value: *mut u8,
+    flags: environ_flags,
+) -> Result<(), lexer::LexicalError> {
+    unsafe {
+        let parse_only = ps
+            .input
+            .as_ref()
+            .unwrap()
+            .flags
+            .intersects(cmd_parse_input_flags::CMD_PARSE_PARSEONLY);
+        let flag = ps.scope.as_ref().is_none_or(|scope| {
+            scope.flag && tailq_foreach(&raw mut ps.stack).all(|s| (*s.as_ptr()).flag)
+        });
+
+        if libc::strlen(value) > CMD_PARSE_MAX_ENVIRON_LEN {
+            yyerror!(ps, "environment variable is too long");
+            free_(value);
+            return Err(lexer::LexicalError::EnvironTooLong);
+        }
+        if !parse_only && flag {
+            environ_put(GLOBAL_ENVIRON, value, flags);
+        }
+        free_(value);
+        Ok(())
     }
 }
 
