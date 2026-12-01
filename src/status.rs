@@ -2207,7 +2207,8 @@ unsafe fn status_prompt_complete_list(s: *const u8, at_start: i32) -> Vec<String
                         break 'next;
                     }
 
-                    let tmp = format!("{:.*}", valuelen, _s(value));
+                    // The name is valuelen bytes (a precision of format! counts characters).
+                    let tmp = String::from_utf8_lossy(std::slice::from_raw_parts(value, valuelen));
                     status_prompt_add_list(&mut list, &tmp);
                 } // next:
                 a = options_array_next(a);
@@ -2251,6 +2252,10 @@ fn status_prompt_complete_prefix(list: &[String]) -> String {
             );
     }
 
+    // The common bytes can end inside a UTF-8 character (C copies the bytes as they are).
+    while !first.is_char_boundary(prefix_len) {
+        prefix_len -= 1;
+    }
     first[..prefix_len].to_string()
 }
 
@@ -2732,4 +2737,29 @@ mod code {
     pub const LF: u64 = '\n' as u64;
     pub const ESC: u64 = '\x1b' as u64;
     pub const BRACKET_CTRL: u64 = '[' as u64 | KEYC_CTRL;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prefix(items: &[&str]) -> String {
+        status_prompt_complete_prefix(&items.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn complete_prefix_of_ascii_names() {
+        assert_eq!(prefix(&["new-window", "new-session"]), "new-");
+        assert_eq!(prefix(&["list-keys"]), "list-keys");
+        assert_eq!(prefix(&[]), "");
+        assert_eq!(prefix(&["a", "b"]), "");
+    }
+
+    // The common bytes of two names can end inside a character: the prefix stops before it.
+    #[test]
+    fn complete_prefix_stops_at_a_character_boundary() {
+        assert_eq!(prefix(&["xa-é", "xa-è"]), "xa-");
+        assert_eq!(prefix(&["é", "è"]), "");
+        assert_eq!(prefix(&["éa", "éb"]), "é");
+    }
 }
