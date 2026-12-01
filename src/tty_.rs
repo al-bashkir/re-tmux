@@ -1698,8 +1698,7 @@ pub unsafe fn tty_draw_pane(tty: *mut tty, ctx: *const tty_ctx, py: u32) {
                 nx,
                 (*ctx).xoff,
                 (*ctx).yoff + py,
-                &raw const (*ctx).defaults,
-                (*ctx).palette,
+                &raw const (*ctx).style_ctx,
             );
             return;
         }
@@ -1722,8 +1721,7 @@ pub unsafe fn tty_draw_pane(tty: *mut tty, ctx: *const tty_ctx, py: u32) {
                 rx,
                 x,
                 ry,
-                &raw const (*ctx).defaults,
-                (*ctx).palette,
+                &raw const (*ctx).style_ctx,
             );
         }
     }
@@ -1979,13 +1977,7 @@ pub unsafe fn tty_cmd_insertcharacter(tty: *mut tty, ctx: *const tty_ctx) {
             return;
         }
 
-        tty_default_attributes(
-            tty,
-            &raw const (*ctx).defaults,
-            (*ctx).palette,
-            (*ctx).bg,
-            (*(*ctx).s).hyperlinks,
-        );
+        tty_default_attributes(tty, (*ctx).bg, &raw const (*ctx).style_ctx);
 
         tty_cursor_pane(tty, ctx, (*ctx).ocx, (*ctx).ocy);
 
@@ -2013,13 +2005,7 @@ pub unsafe fn tty_cmd_deletecharacter(tty: *mut tty, ctx: *const tty_ctx) {
             return;
         }
 
-        tty_default_attributes(
-            tty,
-            &raw const (*ctx).defaults,
-            (*ctx).palette,
-            (*ctx).bg,
-            (*(*ctx).s).hyperlinks,
-        );
+        tty_default_attributes(tty, (*ctx).bg, &raw const (*ctx).style_ctx);
 
         tty_cursor_pane(tty, ctx, (*ctx).ocx, (*ctx).ocy);
 
@@ -2034,13 +2020,7 @@ pub unsafe fn tty_cmd_deletecharacter(tty: *mut tty, ctx: *const tty_ctx) {
 
 pub unsafe fn tty_cmd_clearcharacter(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
-        tty_default_attributes(
-            tty,
-            &raw const (*ctx).defaults,
-            (*ctx).palette,
-            (*ctx).bg,
-            (*(*ctx).s).hyperlinks,
-        );
+        tty_default_attributes(tty, (*ctx).bg, &raw const (*ctx).style_ctx);
 
         tty_clear_pane_line(tty, ctx, (*ctx).ocy, (*ctx).ocx, (*ctx).data.n(), (*ctx).bg);
     }
@@ -2063,13 +2043,7 @@ pub unsafe fn tty_cmd_insertline(tty: *mut tty, ctx: *const tty_ctx) {
             return;
         }
 
-        tty_default_attributes(
-            tty,
-            &(*ctx).defaults,
-            (*ctx).palette,
-            (*ctx).bg,
-            (*(*ctx).s).hyperlinks,
-        );
+        tty_default_attributes(tty, (*ctx).bg, &raw const (*ctx).style_ctx);
 
         tty_region_pane(tty, ctx, (*ctx).orupper, (*ctx).orlower);
         tty_margin_off(tty);
@@ -2103,13 +2077,7 @@ pub unsafe fn tty_cmd_deleteline(tty: *mut tty, ctx: *const tty_ctx) {
             return;
         }
 
-        tty_default_attributes(
-            tty,
-            &(*ctx).defaults,
-            (*ctx).palette,
-            (*ctx).bg,
-            (*(*ctx).s).hyperlinks,
-        );
+        tty_default_attributes(tty, (*ctx).bg, &raw const (*ctx).style_ctx);
 
         tty_region_pane(tty, ctx, (*ctx).orupper, (*ctx).orlower);
         tty_margin_off(tty);
@@ -2129,13 +2097,7 @@ pub unsafe fn tty_cmd_deleteline(tty: *mut tty, ctx: *const tty_ctx) {
 #[expect(dead_code)]
 unsafe fn tty_cmd_clearline(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
-        tty_default_attributes(
-            tty,
-            &raw const (*ctx).defaults,
-            (*ctx).palette,
-            (*ctx).bg,
-            (*(*ctx).s).hyperlinks,
-        );
+        tty_default_attributes(tty, (*ctx).bg, &raw const (*ctx).style_ctx);
 
         tty_clear_pane_line(tty, ctx, (*ctx).ocy, 0, (*ctx).sx, (*ctx).bg);
     }
@@ -2146,13 +2108,7 @@ unsafe fn tty_cmd_clearendofline(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
         let nx = (*ctx).sx - (*ctx).ocx;
 
-        tty_default_attributes(
-            tty,
-            &raw const (*ctx).defaults,
-            (*ctx).palette,
-            (*ctx).bg,
-            (*(*ctx).s).hyperlinks,
-        );
+        tty_default_attributes(tty, (*ctx).bg, &raw const (*ctx).style_ctx);
 
         tty_clear_pane_line(tty, ctx, (*ctx).ocy, (*ctx).ocx, nx, (*ctx).bg);
     }
@@ -2161,13 +2117,7 @@ unsafe fn tty_cmd_clearendofline(tty: *mut tty, ctx: *const tty_ctx) {
 #[expect(dead_code)]
 unsafe fn tty_cmd_clearstartofline(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
-        tty_default_attributes(
-            tty,
-            &raw const (*ctx).defaults,
-            (*ctx).palette,
-            (*ctx).bg,
-            (*(*ctx).s).hyperlinks,
-        );
+        tty_default_attributes(tty, (*ctx).bg, &raw const (*ctx).style_ctx);
 
         tty_clear_pane_line(tty, ctx, (*ctx).ocy, 0, (*ctx).ocx + 1, (*ctx).bg);
     }
@@ -2195,13 +2145,7 @@ pub unsafe fn tty_cmd_reverseindex(tty: *mut tty, ctx: *const tty_ctx) {
             return;
         }
 
-        tty_default_attributes(
-            tty,
-            &raw const (*ctx).defaults,
-            (*ctx).palette,
-            (*ctx).bg,
-            (*(*ctx).s).hyperlinks,
-        );
+        tty_default_attributes(tty, (*ctx).bg, &raw const (*ctx).style_ctx);
 
         tty_region_pane(tty, ctx, (*ctx).orupper, (*ctx).orlower);
         tty_margin_pane(tty, ctx);
@@ -2236,13 +2180,7 @@ unsafe fn tty_cmd_linefeed(tty: *mut tty, ctx: *const tty_ctx) {
             return;
         }
 
-        tty_default_attributes(
-            tty,
-            &(*ctx).defaults,
-            (*ctx).palette,
-            (*ctx).bg,
-            (*(*ctx).s).hyperlinks,
-        );
+        tty_default_attributes(tty, (*ctx).bg, &raw const (*ctx).style_ctx);
 
         tty_region_pane(tty, ctx, (*ctx).orupper, (*ctx).orlower);
         tty_margin_pane(tty, ctx);
@@ -2282,13 +2220,7 @@ pub unsafe fn tty_cmd_scrollup(tty: *mut tty, ctx: *const tty_ctx) {
             return;
         }
 
-        tty_default_attributes(
-            tty,
-            &(*ctx).defaults,
-            (*ctx).palette,
-            (*ctx).bg,
-            (*(*ctx).s).hyperlinks,
-        );
+        tty_default_attributes(tty, (*ctx).bg, &raw const (*ctx).style_ctx);
 
         tty_region_pane(tty, ctx, (*ctx).orupper, (*ctx).orlower);
         tty_margin_pane(tty, ctx);
@@ -2331,13 +2263,7 @@ pub unsafe fn tty_cmd_scrolldown(tty: *mut tty, ctx: *const tty_ctx) {
             return;
         }
 
-        tty_default_attributes(
-            tty,
-            &(*ctx).defaults,
-            (*ctx).palette,
-            (*ctx).bg,
-            (*(*ctx).s).hyperlinks,
-        );
+        tty_default_attributes(tty, (*ctx).bg, &raw const (*ctx).style_ctx);
 
         tty_region_pane(tty, ctx, (*ctx).orupper, (*ctx).orlower);
         tty_margin_pane(tty, ctx);
@@ -2355,13 +2281,7 @@ pub unsafe fn tty_cmd_scrolldown(tty: *mut tty, ctx: *const tty_ctx) {
 
 pub unsafe fn tty_cmd_clearendofscreen(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
-        tty_default_attributes(
-            tty,
-            &raw const (*ctx).defaults,
-            (*ctx).palette,
-            (*ctx).bg,
-            (*(*ctx).s).hyperlinks,
-        );
+        tty_default_attributes(tty, (*ctx).bg, &raw const (*ctx).style_ctx);
 
         tty_region_pane(tty, ctx, 0, (*ctx).sy - 1);
         tty_margin_off(tty);
@@ -2383,13 +2303,7 @@ pub unsafe fn tty_cmd_clearendofscreen(tty: *mut tty, ctx: *const tty_ctx) {
 
 pub unsafe fn tty_cmd_clearstartofscreen(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
-        tty_default_attributes(
-            tty,
-            &raw const (*ctx).defaults,
-            (*ctx).palette,
-            (*ctx).bg,
-            (*(*ctx).s).hyperlinks,
-        );
+        tty_default_attributes(tty, (*ctx).bg, &raw const (*ctx).style_ctx);
 
         tty_region_pane(tty, ctx, 0, (*ctx).sy - 1);
         tty_margin_off(tty);
@@ -2411,13 +2325,7 @@ pub unsafe fn tty_cmd_clearstartofscreen(tty: *mut tty, ctx: *const tty_ctx) {
 
 pub unsafe fn tty_cmd_clearscreen(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
-        tty_default_attributes(
-            tty,
-            &raw const (*ctx).defaults,
-            (*ctx).palette,
-            (*ctx).bg,
-            (*(*ctx).s).hyperlinks,
-        );
+        tty_default_attributes(tty, (*ctx).bg, &raw const (*ctx).style_ctx);
 
         tty_region_pane(tty, ctx, 0, (*ctx).sy - 1);
         tty_margin_off(tty);
@@ -2443,9 +2351,7 @@ pub unsafe fn tty_cmd_alignmenttest(tty: *mut tty, ctx: *const tty_ctx) {
         tty_attributes(
             tty,
             &raw const GRID_DEFAULT_CELL,
-            &raw const (*ctx).defaults,
-            (*ctx).palette,
-            (*(*ctx).s).hyperlinks,
+            &raw const (*ctx).style_ctx,
         );
 
         tty_region_pane(tty, ctx, 0, (*ctx).sy - 1);
@@ -2489,8 +2395,7 @@ pub unsafe fn tty_cmd_cell(tty: *mut tty, ctx: *const tty_ctx) {
                     (*gcp).data.width as u32,
                     px,
                     py,
-                    &raw const (*ctx).defaults,
-                    (*ctx).palette,
+                    &raw const (*ctx).style_ctx,
                 );
                 return;
             }
@@ -2509,13 +2414,7 @@ pub unsafe fn tty_cmd_cell(tty: *mut tty, ctx: *const tty_ctx) {
         }
         tty_cursor_pane_unless_wrap(tty, ctx, (*ctx).ocx, (*ctx).ocy);
 
-        tty_cell(
-            tty,
-            (*ctx).cell,
-            &raw const (*ctx).defaults,
-            (*ctx).palette,
-            (*(*ctx).s).hyperlinks,
-        );
+        tty_cell(tty, (*ctx).cell, &raw const (*ctx).style_ctx);
 
         if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_CELL_INVALIDATE) {
             tty_invalidate(tty);
@@ -2556,13 +2455,7 @@ pub unsafe fn tty_cmd_cells(tty: *mut tty, ctx: *const tty_ctx) {
 
         tty_margin_off(tty);
         tty_cursor_pane_unless_wrap(tty, ctx, (*ctx).ocx, (*ctx).ocy);
-        tty_attributes(
-            tty,
-            (*ctx).cell,
-            &raw const (*ctx).defaults,
-            (*ctx).palette,
-            (*(*ctx).s).hyperlinks,
-        );
+        tty_attributes(tty, (*ctx).cell, &raw const (*ctx).style_ctx);
 
         // Get tty position from pane position for overlay check.
         let px = (*ctx).xoff + (*ctx).ocx - (*ctx).wox;
@@ -2611,8 +2504,7 @@ pub unsafe fn tty_cmd_redrawline(tty: *mut tty, ctx: *const tty_ctx) {
                 rx,
                 x,
                 ry,
-                &raw const (*ctx).defaults,
-                (*ctx).palette,
+                &raw const (*ctx).style_ctx,
             );
         }
     }
@@ -2756,13 +2648,7 @@ pub unsafe fn tty_cmd_syncstart(tty: *mut tty, ctx: *const tty_ctx) {
     }
 }
 
-pub unsafe fn tty_cell(
-    tty: *mut tty,
-    gc: *const grid_cell,
-    defaults: *const grid_cell,
-    palette: *const colour_palette,
-    hl: *mut hyperlinks,
-) {
+pub unsafe fn tty_cell(tty: *mut tty, gc: *const grid_cell, style_ctx: *const tty_style_ctx) {
     unsafe {
         // Skip last character if terminal is stupid.
         if ((*(*tty).term).flags.intersects(term_flags::TERM_NOAM))
@@ -2784,7 +2670,7 @@ pub unsafe fn tty_cell(
 
         // Check the output codeset and apply attributes.
         let gcp = tty_check_codeset(tty, gc);
-        tty_attributes(tty, gcp, defaults, palette, hl);
+        tty_attributes(tty, gcp, style_ctx);
 
         // If it is a single character, write with putc to handle ACS.
         if (*gcp).data.size == 1 {
@@ -3169,25 +3055,34 @@ pub unsafe fn tty_hyperlink(tty: *mut tty, gc: *const grid_cell, hl: *mut hyperl
     }
 }
 
-pub unsafe fn tty_attributes(
-    tty: *mut tty,
-    gc: *const grid_cell,
-    defaults: *const grid_cell,
-    palette: *const colour_palette,
-    hl: *mut hyperlinks,
-) {
+/// Set the attributes of a cell on the terminal. A null `style_ctx` means the default cell, no
+/// palette and no hyperlinks.
+pub unsafe fn tty_attributes(tty: *mut tty, gc: *const grid_cell, style_ctx: *const tty_style_ctx) {
     unsafe {
         let tc = &raw mut (*tty).cell;
         let mut gc2: grid_cell = zeroed();
+
+        // Use default style if not given.
+        let default_style_ctx = tty_style_ctx {
+            defaults: &raw const GRID_DEFAULT_CELL,
+            palette: null(),
+            hyperlinks: null_mut(),
+        };
+        let style_ctx = if style_ctx.is_null() {
+            &raw const default_style_ctx
+        } else {
+            style_ctx
+        };
+        let palette = (*style_ctx).palette;
 
         // Copy cell and update default colours.
         memcpy__(&raw mut gc2, gc);
         if !(*gc).flags.intersects(grid_flag::NOPALETTE) {
             if gc2.fg == 8 {
-                gc2.fg = (*defaults).fg;
+                gc2.fg = (*(*style_ctx).defaults).fg;
             }
             if gc2.bg == 8 {
-                gc2.bg = (*defaults).bg;
+                gc2.bg = (*(*style_ctx).defaults).bg;
             }
         }
 
@@ -3280,7 +3175,7 @@ pub unsafe fn tty_attributes(
         }
 
         // Set hyperlink if any.
-        tty_hyperlink(tty, gc, hl);
+        tty_hyperlink(tty, gc, (*style_ctx).hyperlinks);
 
         memcpy__(&raw mut (*tty).last_cell, &raw const gc2);
     }
@@ -3708,18 +3603,12 @@ pub unsafe fn tty_default_colours(gc: *mut grid_cell, wp: *mut window_pane) {
     }
 }
 
-pub unsafe fn tty_default_attributes(
-    tty: *mut tty,
-    defaults: *const grid_cell,
-    palette: *const colour_palette,
-    bg: u32,
-    hl: *mut hyperlinks,
-) {
+pub unsafe fn tty_default_attributes(tty: *mut tty, bg: u32, style_ctx: *const tty_style_ctx) {
     unsafe {
         let mut gc: grid_cell = zeroed();
         memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
         gc.bg = bg as i32;
-        tty_attributes(tty, &gc, defaults, palette, hl);
+        tty_attributes(tty, &gc, style_ctx);
     }
 }
 

@@ -129,6 +129,11 @@ unsafe fn cmd_display_panes_draw_format(
         screen_write_stop(sctx.as_mut_ptr());
         free_(expanded);
 
+        let style_ctx = tty_style_ctx {
+            defaults: gc,
+            palette: null(),
+            hyperlinks: null_mut(),
+        };
         let r = screen_redraw_get_visible_ranges(wp, px, py, sx, None);
         for ri in r.ranges.iter().filter(|ri| ri.nx != 0 && ri.px >= px) {
             tty_draw_line(
@@ -139,8 +144,7 @@ unsafe fn cmd_display_panes_draw_format(
                 ri.nx,
                 (ri.px as i64 - (*ctx).ox as i64) as u32,
                 yoff,
-                gc,
-                null(),
+                &raw const style_ctx,
             );
         }
         screen_free(screen.as_mut_ptr());
@@ -250,13 +254,7 @@ unsafe fn cmd_display_panes_draw_pane(ctx: *mut screen_redraw_ctx, wp: *mut wind
             };
 
             if (sx as usize) < len * 6 || sy < 5 {
-                tty_attributes(
-                    tty,
-                    &raw mut fgc,
-                    &raw const GRID_DEFAULT_CELL,
-                    null_mut(),
-                    null_mut(),
-                );
+                tty_attributes(tty, &raw mut fgc, null());
                 #[expect(clippy::int_plus_one)]
                 if (sx as usize) >= len + llen + 1 {
                     len += llen + 1;
@@ -277,13 +275,7 @@ unsafe fn cmd_display_panes_draw_pane(ctx: *mut screen_redraw_ctx, wp: *mut wind
             px -= (len * 3) as u32;
             py -= 2;
 
-            tty_attributes(
-                tty,
-                &raw mut bgc,
-                &raw const GRID_DEFAULT_CELL,
-                null_mut(),
-                null_mut(),
-            );
+            tty_attributes(tty, &raw mut bgc, null());
             let mut ptr = &raw mut buf as *mut u8;
             while *ptr != b'\0' {
                 if *ptr < b'0' || *ptr > b'9' {
@@ -309,13 +301,7 @@ unsafe fn cmd_display_panes_draw_pane(ctx: *mut screen_redraw_ctx, wp: *mut wind
             }
             cmd_display_panes_draw_format(ctx, wp, xoff, yoff, sx, &raw const fgc);
             if llen != 0 {
-                tty_attributes(
-                    tty,
-                    &raw mut fgc,
-                    &raw const GRID_DEFAULT_CELL,
-                    null_mut(),
-                    null_mut(),
-                );
+                tty_attributes(tty, &raw mut fgc, null());
                 let cx = xoff + sx / 2 + len as u32 * 3 - llen as u32 - 1;
                 cmd_display_panes_put(ctx, wp, cx, yoff + py + 5, &buf_bytes(&lbuf, llen));
             }

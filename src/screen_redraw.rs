@@ -772,8 +772,7 @@ pub unsafe fn screen_redraw_draw_pane_status(ctx: *mut screen_redraw_ctx) {
                     ri.nx,
                     (ri.px as i64 - ox as i64) as u32,
                     (yoff - oy) as u32,
-                    &raw const GRID_DEFAULT_CELL,
-                    null_mut(),
+                    null(),
                 );
             }
         }
@@ -1167,7 +1166,7 @@ pub unsafe fn screen_redraw_draw_borders_cell(ctx: *mut screen_redraw_ctx, i: u3
 
         screen_redraw_draw_border_arrows(ctx, i as i32, j as i32, cell_type, wp, active, &raw mut gc);
 
-        tty_cell(tty, &raw mut gc, &GRID_DEFAULT_CELL, null_mut(), null_mut());
+        tty_cell(tty, &raw mut gc, null());
         if isolates {
             tty_puts(tty, START_ISOLATE);
         }
@@ -1252,8 +1251,7 @@ pub unsafe fn screen_redraw_draw_status(ctx: *mut screen_redraw_ctx) {
                 (*tty).sx,
                 0,
                 y + i,
-                &GRID_DEFAULT_CELL,
-                null_mut(),
+                null(),
             );
         }
     }
@@ -1467,6 +1465,11 @@ pub unsafe fn screen_redraw_draw_pane(ctx: *mut screen_redraw_ctx, wp: *mut wind
             let r = screen_redraw_get_visible_ranges(wp, wx, wy as u32, width, None);
 
             tty_default_colours(&raw mut defaults, wp);
+            let style_ctx = tty_style_ctx {
+                defaults: &raw const defaults,
+                palette,
+                hyperlinks: (*s).hyperlinks,
+            };
             for ri in &r.ranges {
                 if ri.nx == 0 {
                     continue;
@@ -1479,8 +1482,7 @@ pub unsafe fn screen_redraw_draw_pane(ctx: *mut screen_redraw_ctx, wp: *mut wind
                     ri.nx,
                     (ri.px as i64 - ox as i64) as u32,
                     y,
-                    &raw mut defaults,
-                    palette,
+                    &raw const style_ctx,
                 );
             }
         }
@@ -1651,26 +1653,14 @@ unsafe fn screen_redraw_draw_scrollbar(
                 if (sb_pos == PANE_SCROLLBARS_LEFT && i >= sb_w && i < sb_w + sb_pad)
                     || (sb_pos == PANE_SCROLLBARS_RIGHT && i < sb_pad)
                 {
-                    tty_cell(
-                        tty,
-                        &raw const GRID_DEFAULT_CELL,
-                        &raw const GRID_DEFAULT_CELL,
-                        null(),
-                        null_mut(),
-                    );
+                    tty_cell(tty, &raw const GRID_DEFAULT_CELL, null());
                 } else {
                     let gcp = if j >= slider_y && j < slider_y + slider_h {
                         &raw const slgc
                     } else {
                         &raw const gc
                     };
-                    tty_cell(
-                        tty,
-                        gcp,
-                        &raw const GRID_DEFAULT_CELL,
-                        null(),
-                        null_mut(),
-                    );
+                    tty_cell(tty, gcp, null());
                 }
             }
         }

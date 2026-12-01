@@ -120,8 +120,7 @@ pub unsafe fn tty_draw_line_visible(
     nx: u32,
     atx: u32,
     aty: u32,
-    defaults: *const grid_cell,
-    palette: *const colour_palette,
+    style_ctx: *const tty_style_ctx,
 ) {
     unsafe {
         // Copy the ranges: drawing a line can ask the overlay again, which changes them.
@@ -136,15 +135,15 @@ pub unsafe fn tty_draw_line_visible(
                     rr.nx,
                     rr.px,
                     aty,
-                    defaults,
-                    palette,
+                    style_ctx,
                 );
             }
         }
     }
 }
 
-/// Draw a line from screen to tty.
+/// Draw a line from screen to tty. A null `style_ctx` means the default cell, no palette and the
+/// hyperlinks of the screen.
 pub unsafe fn tty_draw_line(
     tty: *mut tty,
     s: *mut screen,
@@ -153,10 +152,21 @@ pub unsafe fn tty_draw_line(
     mut nx: u32,
     mut atx: u32,
     aty: u32,
-    defaults: *const grid_cell,
-    palette: *const colour_palette,
+    style_ctx: *const tty_style_ctx,
 ) {
     unsafe {
+        let default_style_ctx = tty_style_ctx {
+            defaults: &raw const GRID_DEFAULT_CELL,
+            palette: null(),
+            hyperlinks: (*s).hyperlinks,
+        };
+        let style_ctx = if style_ctx.is_null() {
+            &raw const default_style_ctx
+        } else {
+            style_ctx
+        };
+        let defaults = (*style_ctx).defaults;
+
         let gd = (*s).grid;
         let mut gc: grid_cell = zeroed();
         let mut ngc: grid_cell = zeroed();
@@ -205,7 +215,7 @@ pub unsafe fn tty_draw_line(
         // Start with the default cell as the last cell.
         memcpy__(&raw mut last, &raw const GRID_DEFAULT_CELL);
         last.bg = (*defaults).bg;
-        tty_default_attributes(tty, defaults, palette, 8, (*s).hyperlinks);
+        tty_default_attributes(tty, 8, style_ctx);
 
         'out: {
             // If there is padding at the start, we must have truncated a wide character. Clear
@@ -240,7 +250,7 @@ pub unsafe fn tty_draw_line(
                     }
                     bg
                 };
-                tty_attributes(tty, &raw const last, defaults, palette, (*s).hyperlinks);
+                tty_attributes(tty, &raw const last, style_ctx);
                 log_debug!("tty_draw_line: clearing {} padding cells", cx);
                 tty_draw_line_clear(tty, atx, aty, cx, defaults, bg as u32, false);
                 if cx == ex {
@@ -322,7 +332,7 @@ pub unsafe fn tty_draw_line(
                 // If the state has changed, flush any collected data.
                 if next_state != current_state {
                     if current_state == tty_draw_line_state::Empty {
-                        tty_attributes(tty, &raw const last, defaults, palette, (*s).hyperlinks);
+                        tty_attributes(tty, &raw const last, style_ctx);
                         tty_draw_line_clear(
                             tty,
                             atx + last_i,
@@ -334,7 +344,7 @@ pub unsafe fn tty_draw_line(
                         );
                         wrapped = false;
                     } else if next_state != tty_draw_line_state::Same && len != 0 {
-                        tty_attributes(tty, &raw const last, defaults, palette, (*s).hyperlinks);
+                        tty_attributes(tty, &raw const last, style_ctx);
                         if atx + i - width != 0 || !wrapped {
                             tty_cursor(tty, atx + i - width, aty);
                         }

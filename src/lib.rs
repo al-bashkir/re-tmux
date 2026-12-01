@@ -1839,6 +1839,16 @@ const TTY_ALL_REQUEST_FLAGS: tty_flags = tty_flags::TTY_HAVEDA
     .union(tty_flags::TTY_HAVEDA2)
     .union(tty_flags::TTY_HAVEXDA);
 
+/// Terminal style context: the default cell, the palette and the hyperlinks that apply to what is
+/// drawn. A null palette or hyperlinks means none.
+#[derive(Copy, Clone)]
+#[repr(C)]
+struct tty_style_ctx {
+    defaults: *const grid_cell,
+    palette: *const colour_palette,
+    hyperlinks: *mut hyperlinks,
+}
+
 /// Client terminal.
 #[repr(C)]
 struct tty {
@@ -1995,9 +2005,10 @@ struct tty_ctx {
     // The background colour used for clearing (erasing).
     bg: u32,
 
-    // The default colours and palette.
+    // The default colours and palette. style_ctx.defaults points at defaults (see
+    // screen_write_initctx), so a tty_ctx must not be moved after it is set up.
     defaults: grid_cell,
-    palette: *const colour_palette,
+    style_ctx: tty_style_ctx,
 
     // Containing region (usually window) offset and size.
     wox: u32,

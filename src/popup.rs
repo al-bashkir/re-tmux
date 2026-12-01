@@ -162,7 +162,8 @@ pub unsafe fn popup_init_ctx_cb(ctx: *mut screen_write_ctx, ttyctx: *mut tty_ctx
 
         memcpy__(&raw mut (*ttyctx).defaults, &raw const (*pd).defaults);
         (*ttyctx).flags &= !tty_ctx_flags::TTY_CTX_WINDOW_BIGGER;
-        (*ttyctx).palette = &raw const (*pd).palette;
+        (*ttyctx).style_ctx.defaults = &raw const (*ttyctx).defaults;
+        (*ttyctx).style_ctx.palette = &raw const (*pd).palette;
         (*ttyctx).redraw_cb = Some(popup_redraw_cb);
         (*ttyctx).set_client_cb = Some(popup_set_client_cb);
         (*ttyctx).arg = pd.cast();
@@ -280,7 +281,6 @@ pub unsafe fn popup_draw_cb(c: *mut client, data: *mut c_void, rctx: *mut screen
         let mut s = MaybeUninit::<screen>::uninit();
         let mut ctx = MaybeUninit::<screen_write_ctx>::uninit();
         let (px, py) = ((*pd).px, (*pd).py);
-        let palette = &raw mut (*pd).palette;
         let mut defaults = MaybeUninit::<grid_cell>::uninit();
         let defaults = defaults.as_mut_ptr();
 
@@ -320,11 +320,16 @@ pub unsafe fn popup_draw_cb(c: *mut client, data: *mut c_void, rctx: *mut screen
 
         memcpy__(defaults, &raw const (*pd).defaults);
         if (*defaults).fg == 8 {
-            (*defaults).fg = (*palette).fg;
+            (*defaults).fg = (*pd).palette.fg;
         }
         if (*defaults).bg == 8 {
-            (*defaults).bg = (*palette).bg;
+            (*defaults).bg = (*pd).palette.bg;
         }
+        let style_ctx = tty_style_ctx {
+            defaults,
+            palette: &raw const (*pd).palette,
+            hyperlinks: (*s.as_ptr()).hyperlinks,
+        };
 
         if !(*pd).md.is_null() {
             (*c).overlay_check = Some(menu_check_cb);
@@ -343,8 +348,7 @@ pub unsafe fn popup_draw_cb(c: *mut client, data: *mut c_void, rctx: *mut screen
                 (*pd).sx,
                 px,
                 py + i,
-                defaults,
-                palette,
+                &raw const style_ctx,
             );
         }
 
