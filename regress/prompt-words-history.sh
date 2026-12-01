@@ -131,6 +131,9 @@ printf '%s\n' "$captured" | grep -Fq 'show-buffer' ||
 printf '%s\n' "$captured" | grep -Fq 'show-environment' ||
 	fail "ambiguous completion list was incomplete"
 $OUTER send-keys Escape || exit 1
+# As above: M-r right after Escape would be taken with it (the upstream script
+# fails one run in four on 3.8 without this).
+sleep 0.7
 
 # Add entries to both history rings through real prompts.
 bind_prompt 'history-command'
