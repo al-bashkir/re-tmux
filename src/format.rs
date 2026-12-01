@@ -4150,7 +4150,7 @@ pub unsafe fn format_choose(
 }
 
 /// Check format has not taken too long. With a loop counter, the time is read only once in
-/// FORMAT_TIME_LOOP_CHECK calls.
+/// `FORMAT_TIME_LOOP_CHECK` calls.
 unsafe fn format_check_time(es: *mut format_expand_state, check: Option<&mut u32>) -> bool {
     unsafe {
         if let Some(check) = check {
