@@ -491,8 +491,9 @@ pub unsafe fn window_pane_send_resize(wp: *mut window_pane, sx: u32, sy: u32) {
 
         ws.ws_col = sx as u16;
         ws.ws_row = sy as u16;
-        ws.ws_xpixel = (*w).xpixel as u16 * ws.ws_col;
-        ws.ws_ypixel = (*w).ypixel as u16 * ws.ws_row;
+        // C makes these sums in unsigned int and truncates them to 16 bits.
+        ws.ws_xpixel = ((*w).xpixel as u16).wrapping_mul(ws.ws_col);
+        ws.ws_ypixel = ((*w).ypixel as u16).wrapping_mul(ws.ws_row);
 
         // TODO sun ifdef
 
