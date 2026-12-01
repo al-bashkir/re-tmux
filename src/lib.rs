@@ -2437,15 +2437,13 @@ bitflags::bitflags! {
         const CONTROL_NOOUTPUT   = 0x0004000000u64;
         const DEFAULTSOCKET      = 0x0008000000u64;
         const STARTSERVER        = 0x0010000000u64;
-        const REDRAWPANES        = 0x0020000000u64;
-        const NOFORK             = 0x0040000000u64;
+        const NOFORK            = 0x0040000000u64;
         const ACTIVEPANE         = 0x0080000000u64;
         const CONTROL_PAUSEAFTER = 0x0100000000u64;
         const CONTROL_WAITEXIT   = 0x0200000000u64;
         const WINDOWSIZECHANGED  = 0x0400000000u64;
         const BRACKETPASTING     = 0x1000000000u64;
         const ASSUMEPASTING      = 0x2000000000u64;
-        const REDRAWSCROLLBARS   = 0x4000000000u64;
         const NO_DETACH_ON_DESTROY = 0x8000000000u64;
     }
 }
@@ -2454,9 +2452,7 @@ const CLIENT_ALLREDRAWFLAGS: client_flag = client_flag::REDRAWWINDOW
     .union(client_flag::REDRAWSTATUS)
     .union(client_flag::REDRAWSTATUSALWAYS)
     .union(client_flag::REDRAWBORDERS)
-    .union(client_flag::REDRAWOVERLAY)
-    .union(client_flag::REDRAWPANES)
-    .union(client_flag::REDRAWSCROLLBARS);
+    .union(client_flag::REDRAWOVERLAY);
 const CLIENT_UNATTACHEDFLAGS: client_flag = client_flag::DEAD
     .union(client_flag::SUSPENDED)
     .union(client_flag::EXIT);
@@ -2551,9 +2547,6 @@ struct client {
     keytable: *mut key_table,
     last_key: key_code,
     paste_time: time_t,
-
-    redraw_panes: u64,
-    redraw_scrollbars: u64,
 
     message_ignore_keys: c_int,
     message_ignore_styles: c_int,
