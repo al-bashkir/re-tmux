@@ -962,6 +962,7 @@ unsafe fn window_customize_draw_option(
                         _s(expanded),
                     )
                 {
+                    free_(expanded);
                     break 'out;
                 }
                 free_(expanded);
