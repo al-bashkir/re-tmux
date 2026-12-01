@@ -4521,6 +4521,20 @@ fn format_loop_last(i: usize, n: usize) -> format_flags {
 }
 
 /// Loop over sessions.
+/// Copy the text of the buffer of a loop to a new string and free the buffer.
+unsafe fn format_loop_value(buffer: *mut evbuffer) -> *mut u8 {
+    unsafe {
+        let size = EVBUFFER_LENGTH(buffer);
+        let value = if size != 0 {
+            xstrndup(EVBUFFER_DATA(buffer), size).as_ptr()
+        } else {
+            xstrdup(c!("")).as_ptr()
+        };
+        evbuffer_free(buffer);
+        value
+    }
+}
+
 pub unsafe fn format_loop_sessions(
     es: *mut format_expand_state,
     fmt: *const u8,
@@ -4532,12 +4546,15 @@ pub unsafe fn format_loop_sessions(
         let item = (*ft).item;
         let mut all: *mut u8 = null_mut();
         let mut active: *mut u8 = null_mut();
-        let mut value: *mut u8 = xcalloc(1, 1).as_ptr().cast();
-        let mut valuelen = 1;
 
         if format_choose(es, fmt, &mut all, &mut active, 0) != 0 {
             all = xstrdup(fmt).as_ptr();
             active = null_mut();
+        }
+
+        let buffer = evbuffer_new();
+        if buffer.is_null() {
+            fatalx("out of memory");
         }
 
         let l = sort_get_sessions(sc);
@@ -4562,15 +4579,13 @@ pub unsafe fn format_loop_sessions(
             let expanded = format_expand1(&mut next, use_);
             format_free(next.ft);
 
-            valuelen += strlen(expanded);
-            value = xrealloc(value.cast(), valuelen).as_ptr().cast();
-            strlcat(value, expanded, valuelen);
+            evbuffer_add(buffer, expanded.cast(), strlen(expanded));
             free_(expanded);
         }
 
         free_(active);
         free_(all);
-        value
+        format_loop_value(buffer)
     }
 }
 
@@ -4629,8 +4644,6 @@ pub unsafe fn format_loop_windows(
         let item = (*ft).item;
         let mut all: *mut u8 = null_mut();
         let mut active: *mut u8 = null_mut();
-        let mut value: *mut u8 = xcalloc(1, 1).as_ptr().cast();
-        let mut valuelen = 1;
 
         if (*ft).s.is_null() {
             format_log1!(es, c!("format_loop_windows"), "window loop but no session",);
@@ -4640,6 +4653,11 @@ pub unsafe fn format_loop_windows(
         if format_choose(es, fmt, &mut all, &mut active, 0) != 0 {
             all = xstrdup(fmt).as_ptr();
             active = null_mut();
+        }
+
+        let buffer = evbuffer_new();
+        if buffer.is_null() {
+            fatalx("out of memory");
         }
 
         let l = sort_get_winlinks_session((*ft).s, sc);
@@ -4684,15 +4702,13 @@ pub unsafe fn format_loop_windows(
             let expanded = format_expand1(&mut next, use_);
             format_free(nft);
 
-            valuelen += strlen(expanded);
-            value = xrealloc(value.cast(), valuelen).as_ptr().cast();
-            strlcat(value, expanded, valuelen);
+            evbuffer_add(buffer, expanded.cast(), strlen(expanded));
             free_(expanded);
         }
 
         free_(active);
         free_(all);
-        value
+        format_loop_value(buffer)
     }
 }
 
@@ -4719,8 +4735,10 @@ pub unsafe fn format_loop_panes(
             active = null_mut();
         }
 
-        let mut value: *mut u8 = xcalloc(1, 1).as_ptr().cast();
-        let mut valuelen = 1;
+        let buffer = evbuffer_new();
+        if buffer.is_null() {
+            fatalx("out of memory");
+        }
 
         let mut next = MaybeUninit::<format_expand_state>::uninit();
         let next = next.as_mut_ptr();
@@ -4751,17 +4769,14 @@ pub unsafe fn format_loop_panes(
             let expanded = format_expand1(next, use_);
             format_free(nft);
 
-            valuelen += strlen(expanded);
-            value = xrealloc(value.cast(), valuelen).as_ptr().cast();
-
-            strlcat(value, expanded, valuelen);
+            evbuffer_add(buffer, expanded.cast(), strlen(expanded));
             free_(expanded);
         }
 
         free_(active);
         free_(all);
 
-        value
+        format_loop_value(buffer)
     }
 }
 
@@ -4777,8 +4792,10 @@ pub unsafe fn format_loop_clients(
         let mut next = MaybeUninit::<format_expand_state>::uninit();
         let next = next.as_mut_ptr();
 
-        let mut value = xcalloc(1, 1).as_ptr();
-        let mut valuelen = 1;
+        let buffer = evbuffer_new();
+        if buffer.is_null() {
+            fatalx("out of memory");
+        }
 
         let l = sort_get_clients(sc);
         let n = l.len();
@@ -4802,14 +4819,11 @@ pub unsafe fn format_loop_clients(
             let expanded = format_expand1(next, fmt);
             format_free(nft);
 
-            valuelen += strlen(expanded);
-            value = xrealloc(value.cast(), valuelen).as_ptr().cast();
-
-            strlcat(value.cast(), expanded, valuelen);
+            evbuffer_add(buffer, expanded.cast(), strlen(expanded));
             free_(expanded);
         }
 
-        value.cast()
+        format_loop_value(buffer)
     }
 }
 
