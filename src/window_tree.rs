@@ -105,6 +105,7 @@ struct window_tree_modedata {
     key_format: *mut u8,
     command: *mut u8,
     squash_groups: bool,
+    hide_preview_this_pane: bool,
     prompt_flags: prompt_flags,
 
     item_list: *mut *mut window_tree_itemdata,
@@ -346,6 +347,9 @@ unsafe fn window_tree_build_window(
             }
 
             for wp in panes {
+                if (*data.as_ptr()).hide_preview_this_pane && wp == (*data.as_ptr()).wp {
+                    continue;
+                }
                 window_tree_build_pane(s, wl, wp, modedata, mti);
             }
             return 1;
@@ -682,7 +686,13 @@ unsafe fn window_tree_draw_window(
         let cy = (*(*ctx).s).cy;
         let mut gc: grid_cell = zeroed();
 
-        let total = window_count_panes(w, true);
+        let mut total = window_count_panes(w, true);
+        if (*data).hide_preview_this_pane && (*(*data).wp).window == w {
+            total = total.saturating_sub(1);
+        }
+        if total == 0 {
+            return;
+        }
 
         let visible = if sx / total < 24 {
             if sx / 24 != 0 { sx / 24 } else { 1 }
@@ -692,6 +702,9 @@ unsafe fn window_tree_draw_window(
 
         let mut current: u32 = 0;
         for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+            if (*data).hide_preview_this_pane && wp == (*data).wp {
+                continue;
+            }
             if wp == (*w).active {
                 break;
             }
@@ -766,6 +779,9 @@ unsafe fn window_tree_draw_window(
         let mut i = 0;
         let mut loop_ = 0;
         for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+            if (*data).hide_preview_this_pane && wp == (*data).wp {
+                continue;
+            }
             if loop_ == end {
                 break;
             }
@@ -845,7 +861,10 @@ unsafe fn window_tree_draw(
                 sy,
             ),
             window_tree_type::WINDOW_TREE_PANE => {
-                screen_write_preview(ctx, &raw mut (*wp.as_ptr()).base, sx, sy);
+                let data: *mut window_tree_modedata = modedata.cast();
+                if !(*data).hide_preview_this_pane || wp.as_ptr() != (*data).wp {
+                    screen_write_preview(ctx, &raw mut (*wp.as_ptr()).base, sx, sy);
+                }
             }
         }
     }
@@ -1081,6 +1100,7 @@ unsafe fn window_tree_init(
             (*data).command = xstrdup(args_string(args, 0)).as_ptr();
         }
         (*data).squash_groups = !args_has(args, 'G');
+        (*data).hide_preview_this_pane = args_has(args, 'h');
         if args_has(args, 'y') {
             (*data).prompt_flags = prompt_flags::PROMPT_ACCEPT;
         }

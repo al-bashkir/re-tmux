@@ -61,6 +61,7 @@ pub struct window_client_modedata {
     format: *mut u8,
     key_format: *mut u8,
     command: *mut u8,
+    hide_preview_this_pane: bool,
 
     item_list: Vec<*mut window_client_itemdata>,
 }
@@ -145,13 +146,14 @@ pub unsafe fn window_client_build(
 }
 
 pub unsafe fn window_client_draw(
-    _modedata: *mut c_void,
+    modedata: *mut c_void,
     itemdata: Option<NonNull<c_void>>,
     ctx: *mut screen_write_ctx,
     sx: u32,
     sy: u32,
 ) {
     unsafe {
+        let data: *mut window_client_modedata = modedata.cast();
         let item: Option<NonNull<window_client_itemdata>> = itemdata.map(NonNull::cast);
         let c = (*item.unwrap().as_ptr()).c;
         let s = (*ctx).s;
@@ -162,7 +164,11 @@ pub unsafe fn window_client_draw(
         if (*c).session.is_null() || (*c).flags.intersects(CLIENT_UNATTACHEDFLAGS) {
             return;
         }
-        let wp = (*(*(*(*c).session).curw).window).active;
+        let w = (*(*(*c).session).curw).window;
+        let mut wp = (*w).active;
+        if (*data).hide_preview_this_pane && wp == (*data).wp {
+            wp = tailq_first(&raw mut (*w).last_panes);
+        }
 
         let mut lines = status_line_size(c);
         if lines >= sy {
@@ -171,7 +177,9 @@ pub unsafe fn window_client_draw(
         let at = if status_at_line(c) == 0 { lines } else { 0 };
 
         screen_write_cursormove(ctx, cx as i32, (cy + at) as i32, 0);
-        screen_write_preview(ctx, &raw mut (*wp).base, sx, sy - 2 - lines);
+        if !wp.is_null() {
+            screen_write_preview(ctx, &raw mut (*wp).base, sx, sy - 2 - lines);
+        }
 
         if at != 0 {
             screen_write_cursormove(ctx, cx as i32, (cy + 2) as i32, 0);
@@ -256,6 +264,7 @@ pub unsafe fn window_client_init(
         std::ptr::write(&raw mut (*data).item_list, Vec::new()); // xcalloc leaves a null Vec
         (*wme.as_ptr()).data = data.cast();
         (*data).wp = wp;
+        (*data).hide_preview_this_pane = !args.is_null() && args_has(args, 'h');
 
         if args.is_null() || !args_has(args, 'F') {
             (*data).format = xstrdup__(WINDOW_CLIENT_DEFAULT_FORMAT);
