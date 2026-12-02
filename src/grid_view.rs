@@ -32,9 +32,9 @@ pub unsafe fn grid_view_set_cell(gd: *mut grid, px: u32, py: u32, gc: *const gri
     }
 }
 
-pub unsafe fn grid_view_set_padding(gd: *mut grid, px: u32, py: u32) {
+pub unsafe fn grid_view_set_padding(gd: *mut grid, px: u32, py: u32, bg: i32) {
     unsafe {
-        grid_set_padding(gd, grid_view_x(gd, px), grid_view_y(gd, py));
+        grid_set_padding(gd, grid_view_x(gd, px), grid_view_y(gd, py), bg);
     }
 }
 

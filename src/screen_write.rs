@@ -2677,6 +2677,50 @@ unsafe fn screen_write_clear_visible(ctx: *mut screen_write_ctx, cx: u32, y: u32
     }
 }
 
+/// Clear a cell that is being broken up by a write over part of it, keeping the background so the
+/// columns it covered do not lose their colour.
+unsafe fn screen_write_clear_cell(gd: *mut grid, px: u32, py: u32) {
+    unsafe {
+        let mut gc: grid_cell = zeroed();
+
+        grid_view_get_cell(gd, px, py, &raw mut gc);
+        let bg = gc.bg;
+
+        memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
+        gc.bg = bg;
+        grid_view_set_cell(gd, px, py, &gc);
+    }
+}
+
+/// Insert clears for a range of cells already cleared in the grid. Adjacent cells may have come
+/// from different characters and so have different backgrounds, so this is done in runs of the
+/// same colour.
+unsafe fn screen_write_insert_clears(ctx: *mut screen_write_ctx, px: u32, nx: u32) {
+    unsafe {
+        let s = (*ctx).s;
+        let mut gc: grid_cell = zeroed();
+        let mut start = px;
+        let mut bg: i32 = 8;
+
+        let mut xx = px;
+        while xx < px.wrapping_add(nx) {
+            grid_view_get_cell((*s).grid, xx, (*s).cy, &raw mut gc);
+            if xx == start {
+                bg = gc.bg;
+            } else if gc.bg != bg {
+                let n = xx - start;
+                log_debug!("screen_write_insert_clears: from {start}, size {n}");
+                screen_write_collect_insert_clear(ctx, start, n, bg as u32);
+                start = xx;
+                bg = gc.bg;
+            }
+            xx += 1;
+        }
+        log_debug!("screen_write_insert_clears: from {start}, size {}", xx - start);
+        screen_write_collect_insert_clear(ctx, start, xx - start, bg as u32);
+    }
+}
+
 /// Finish and store collected cells.
 pub unsafe fn screen_write_collect_end(ctx: *mut screen_write_ctx) {
     unsafe {
@@ -2684,7 +2728,8 @@ pub unsafe fn screen_write_collect_end(ctx: *mut screen_write_ctx) {
         let ci = (*ctx).item;
         let cl = (*s).write_list.add((*s).cy as usize);
         let mut gc: grid_cell = zeroed();
-        let mut bci: *mut screen_write_citem = null_mut();
+        let mut bx = 0;
+        let mut bnx = 0;
 
         if (*ci).used == 0 {
             return;
@@ -2702,7 +2747,7 @@ pub unsafe fn screen_write_collect_end(ctx: *mut screen_write_ctx) {
                 if !gc.flags.intersects(grid_flag::PADDING) {
                     break;
                 }
-                grid_view_set_cell((*s).grid, xx, (*s).cy, &GRID_DEFAULT_CELL);
+                screen_write_clear_cell((*s).grid, xx, (*s).cy);
                 log_debug!(
                     "screen_write_collect_end: padding erased (before) at {xx} (cx {})",
                     (*s).cx
@@ -2715,22 +2760,14 @@ pub unsafe fn screen_write_collect_end(ctx: *mut screen_write_ctx) {
                     grid_view_get_cell((*s).grid, 0, (*s).cy, &raw mut gc);
                 }
                 if gc.data.width > 1 || gc.flags.intersects(grid_flag::PADDING) {
-                    grid_view_set_cell((*s).grid, xx, (*s).cy, &GRID_DEFAULT_CELL);
+                    screen_write_clear_cell((*s).grid, xx, (*s).cy);
                     log_debug!(
                         "screen_write_collect_end: padding erased (before) at {xx} (cx {})",
                         (*s).cx
                     );
                 }
-                bci = (*ctx).item;
-                (*bci).type_ = screen_write_citem_type::Clear;
-                (*bci).x = xx;
-                (*bci).bg = 8;
-                (*bci).used = (*s).cx - xx;
-                log_debug!(
-                    "screen_write_collect_end: padding erased (before): from {}, size {}",
-                    (*bci).x,
-                    (*bci).used
-                );
+                bx = xx;
+                bnx = (*s).cx - xx;
             }
         }
 
@@ -2751,8 +2788,8 @@ pub unsafe fn screen_write_collect_end(ctx: *mut screen_write_ctx) {
             (*cl).data.add((*ci).x as usize),
             (*ci).used as usize,
         );
-        if !bci.is_null() {
-            screen_write_collect_insert(ctx, bci);
+        if bnx != 0 {
+            screen_write_insert_clears(ctx, bx, bnx);
         }
         screen_write_set_cursor(ctx, ((*s).cx + (*ci).used) as i32, -1);
 
@@ -2762,7 +2799,7 @@ pub unsafe fn screen_write_collect_end(ctx: *mut screen_write_ctx) {
             if !gc.flags.intersects(grid_flag::PADDING) {
                 break;
             }
-            grid_view_set_cell((*s).grid, xx, (*s).cy, &GRID_DEFAULT_CELL);
+            screen_write_clear_cell((*s).grid, xx, (*s).cy);
             log_debug!(
                 "screen_write_collect_end: padding erased (after) at {xx} (cx {})",
                 (*s).cx
@@ -2770,17 +2807,7 @@ pub unsafe fn screen_write_collect_end(ctx: *mut screen_write_ctx) {
             xx += 1;
         }
         if xx != (*s).cx {
-            let aci = (*ctx).item;
-            (*aci).type_ = screen_write_citem_type::Clear;
-            (*aci).x = (*s).cx;
-            (*aci).bg = 8;
-            (*aci).used = xx - (*s).cx;
-            log_debug!(
-                "screen_write_collect_end: padding erased (after): from {}, size {}",
-                (*aci).x,
-                (*aci).used
-            );
-            screen_write_collect_insert(ctx, aci);
+            screen_write_insert_clears(ctx, (*s).cx, xx - (*s).cx);
         }
     }
 }
@@ -2914,7 +2941,7 @@ pub unsafe fn screen_write_cell(ctx: *mut screen_write_ctx, gc: *const grid_cell
         // already ensured there is enough room.
         for xx in ((*s).cx + 1)..((*s).cx + width) {
             // log_debug("%s: new padding at %u,%u", __func__, xx, (*s).cy);
-            grid_view_set_padding(gd, xx, (*s).cy);
+            grid_view_set_padding(gd, xx, (*s).cy, (*gc).bg);
             skip = false;
         }
 
@@ -3113,7 +3140,7 @@ pub unsafe fn screen_write_combine(ctx: *mut screen_write_ctx, gc: *const grid_c
         // Set the new cell.
         grid_view_set_cell(gd, cx - n, cy, &last);
         if force_wide != 0 {
-            grid_view_set_padding(gd, cx - 1, cy);
+            grid_view_set_padding(gd, cx - 1, cy, last.bg);
         }
 
         // Check if all of this character is visible. No character will be obscured in the middle,
@@ -3180,12 +3207,12 @@ pub unsafe fn screen_write_overwrite(
                     break;
                 }
                 // log_debug("%s: padding at %u,%u", __func__, xx, (*s).cy);
-                grid_view_set_cell(gd, xx, (*s).cy, &raw const GRID_DEFAULT_CELL);
+                screen_write_clear_cell(gd, xx, (*s).cy);
             }
 
             // Overwrite the character at the start of this padding.
             // log_debug("%s: character at %u,%u", __func__, xx, (*s).cy);
-            grid_view_set_cell(gd, xx, (*s).cy, &raw const GRID_DEFAULT_CELL);
+            screen_write_clear_cell(gd, xx, (*s).cy);
             done = 1;
         }
 
@@ -3202,17 +3229,7 @@ pub unsafe fn screen_write_overwrite(
                     break;
                 }
                 // log_debug("%s: overwrite at %u,%u", __func__, xx, (*s).cy);
-                if (*gc).flags.intersects(grid_flag::TAB) {
-                    memcpy__(&raw mut tmp_gc, gc);
-                    tmp_gc.data.data.fill(0);
-                    tmp_gc.data.data[0] = b' ';
-                    tmp_gc.data.width = 1;
-                    tmp_gc.data.size = 1;
-                    tmp_gc.data.have = 1;
-                    grid_view_set_cell(gd, xx, (*s).cy, &raw const tmp_gc);
-                } else {
-                    grid_view_set_cell(gd, xx, (*s).cy, &raw const GRID_DEFAULT_CELL);
-                }
+                screen_write_clear_cell(gd, xx, (*s).cy);
                 done = 1;
             }
         }

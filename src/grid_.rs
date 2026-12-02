@@ -704,9 +704,11 @@ pub unsafe fn grid_set_cell(gd: *mut grid, px: c_uint, py: c_uint, gc: *const gr
 }
 
 /// Set padding at position.
-pub unsafe fn grid_set_padding(gd: *mut grid, px: c_uint, py: c_uint) {
+pub unsafe fn grid_set_padding(gd: *mut grid, px: c_uint, py: c_uint, bg: i32) {
     unsafe {
-        grid_set_cell(gd, px, py, &GRID_PADDING_CELL);
+        let mut gc = GRID_PADDING_CELL;
+        gc.bg = bg;
+        grid_set_cell(gd, px, py, &gc);
     }
 }
 
