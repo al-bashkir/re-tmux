@@ -416,6 +416,17 @@ pub unsafe fn hooks_monitor_add(
     }
 }
 
+/// Get the type, id and format of the subscription of a hook, or None if it has none.
+pub unsafe fn hooks_monitor_get(o: *mut options_entry) -> Option<(monitor_type, i32, CString)> {
+    unsafe {
+        let hm = options_get_monitor_data(o);
+        if hm.is_null() {
+            return None;
+        }
+        Some(((*hm).type_, (*hm).id, (*hm).format.clone()))
+    }
+}
+
 /// Convert the subscription of a hook to the text that sets it, or None if it has none.
 pub unsafe fn hooks_monitor_to_string(o: *mut options_entry) -> Option<String> {
     unsafe {
