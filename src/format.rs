@@ -3889,7 +3889,7 @@ pub unsafe fn format_add_(ft: *mut format_tree, key: &str, args: std::fmt::Argum
 }
 
 /// Add a value that is a C string, so that bytes that are not UTF-8 stay in it.
-unsafe fn format_add_cstr(ft: *mut format_tree, key: &str, value: *const u8) {
+pub(crate) unsafe fn format_add_cstr(ft: *mut format_tree, key: &str, value: *const u8) {
     unsafe {
         let fe = format_add_entry(ft, key);
         (*fe).value = xstrdup(value).as_ptr();

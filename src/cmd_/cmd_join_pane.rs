@@ -165,7 +165,7 @@ unsafe fn cmd_join_pane_place(
             layout_fix_panes(w, null_mut());
         }
         redraw_invalidate_scene(w);
-        notify_window(c"window-layout-changed", w);
+        events_fire_window("window-layout-changed", w);
         server_redraw_window(w);
 
         cmd_retval::CMD_RETURN_NORMAL
@@ -257,7 +257,7 @@ unsafe fn cmd_join_pane_move(
             (*lc).g.xoff = xoff;
             (*lc).g.yoff = yoff;
             layout_fix_panes(w, null_mut());
-            notify_window(c"window-layout-changed", w);
+            events_fire_window("window-layout-changed", w);
             server_redraw_window(w);
         }
 
@@ -354,7 +354,7 @@ unsafe fn cmd_join_pane_zindex(
         cmd_join_pane_z_before(w, wp, owp);
 
         redraw_invalidate_scene(w);
-        notify_window(c"window-layout-changed", w);
+        events_fire_window("window-layout-changed", w);
         server_redraw_window(w);
 
         cmd_retval::CMD_RETURN_NORMAL
@@ -396,7 +396,7 @@ unsafe fn cmd_join_pane_tile(
         }
         layout_fix_offsets(w);
         layout_fix_panes(w, null_mut());
-        notify_window(c"window-layout-changed", w);
+        events_fire_window("window-layout-changed", w);
         server_redraw_window(w);
 
         cmd_retval::CMD_RETURN_NORMAL
@@ -508,9 +508,9 @@ unsafe fn cmd_join_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
         if window_count_panes(src_w, true) == 0 {
             server_kill_window(src_w, 1);
         } else {
-            notify_window(c"window-layout-changed", src_w);
+            events_fire_window("window-layout-changed", src_w);
         }
-        notify_window(c"window-layout-changed", dst_w);
+        events_fire_window("window-layout-changed", dst_w);
 
         cmd_retval::CMD_RETURN_NORMAL
     }

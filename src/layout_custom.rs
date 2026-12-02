@@ -298,7 +298,7 @@ pub unsafe fn layout_parse(w: *mut window, mut layout: *const u8, cause: *mut *m
             recalculate_sizes();
             layout_print_cell(tiled_lc, __func__, 0);
 
-            notify_window(c"window-layout-changed", w);
+            events_fire_window("window-layout-changed", w);
 
             return 0;
         }

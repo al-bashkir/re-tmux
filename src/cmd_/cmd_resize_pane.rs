@@ -196,7 +196,7 @@ unsafe fn cmd_resize_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
             layout_fix_offsets(w);
         }
         layout_fix_panes(w, null_mut());
-        notify_window(c"window-layout-changed", w);
+        events_fire_window("window-layout-changed", w);
         server_redraw_window(w);
     }
 

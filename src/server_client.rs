@@ -407,7 +407,7 @@ pub unsafe fn server_client_set_session(c: *mut client, s: *mut session) {
             alerts_check_session(&*s);
             tty_update_client_offset(c);
             status_timer_start(NonNull::new_unchecked(c));
-            notify_client(c"client-session-changed", c);
+            events_fire_client("client-session-changed", c);
             server_redraw_client(c);
         }
 
@@ -439,7 +439,7 @@ pub unsafe fn server_client_lost(c: *mut client) {
 
         if (*c).flags.intersects(client_flag::ATTACHED) {
             server_client_attached_lost(c);
-            notify_client(c"client-detached", c);
+            events_fire_client("client-detached", c);
         }
 
         if (*c).flags.intersects(client_flag::CONTROL) {
@@ -1350,7 +1350,7 @@ pub unsafe fn server_client_update_latest(c: *mut client) {
             recalculate_size(w, 0);
         }
 
-        notify_client(c"client-active", c);
+        events_fire_client("client-active", c);
     }
 }
 
@@ -2688,7 +2688,7 @@ pub unsafe fn server_client_dispatch(imsg: *mut imsg, arg: *mut c_void) {
                         }
                         server_redraw_client(c);
                         if !(*c).session.is_null() {
-                            notify_client(c"client-resized", c);
+                            events_fire_client("client-resized", c);
                         }
                     }
                 }
@@ -3472,10 +3472,10 @@ unsafe fn server_client_report_theme(c: *mut client, theme: client_theme) {
 
         if theme == client_theme::THEME_LIGHT {
             (*c).theme = client_theme::THEME_LIGHT;
-            notify_client(c"client-light-theme", c);
+            events_fire_client("client-light-theme", c);
         } else {
             (*c).theme = client_theme::THEME_DARK;
-            notify_client(c"client-dark-theme", c);
+            events_fire_client("client-dark-theme", c);
         }
 
         // If the theme has changed, update the theme colours and redraw the client.

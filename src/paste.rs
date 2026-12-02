@@ -28,6 +28,13 @@ pub struct paste_buffer {
     pub time_entry: rb_entry<paste_buffer>,
 }
 
+unsafe fn paste_fire_event(name: &str, pbname: &str) {
+    let mut ep = event_payload_create();
+    event_payload_set_string(&mut ep, "paste_buffer", pbname.as_bytes());
+    // SAFETY: the payload has no references.
+    unsafe { events_fire(name, ep) };
+}
+
 static mut PASTE_NEXT_INDEX: u32 = 0;
 static mut PASTE_NEXT_ORDER: u32 = 0;
 static mut PASTE_NUM_AUTOMATIC: u32 = 0;
@@ -145,7 +152,7 @@ pub unsafe fn paste_get_name(name: Option<&str>) -> *mut paste_buffer {
 pub unsafe fn paste_free(pb: NonNull<paste_buffer>) {
     unsafe {
         let pb = pb.as_ptr();
-        notify_paste_buffer(&(*pb).name, true);
+        paste_fire_event("paste-buffer-deleted", &(*pb).name);
 
         rb_remove::<_, discr_name_entry>(&raw mut PASTE_BY_NAME, pb);
         rb_remove::<_, discr_time_entry>(&raw mut PASTE_BY_TIME, pb);
@@ -204,7 +211,7 @@ pub unsafe fn paste_add(mut prefix: *const u8, data: *mut u8, size: usize) {
         rb_insert::<_, discr_name_entry>(&raw mut PASTE_BY_NAME, pb);
         rb_insert::<_, discr_time_entry>(&raw mut PASTE_BY_TIME, pb);
 
-        notify_paste_buffer(&(*pb).name, false);
+        paste_fire_event("paste-buffer-changed", &(*pb).name);
     }
 }
 
@@ -273,8 +280,8 @@ pub unsafe fn paste_rename(
 
         rb_insert::<_, discr_name_entry>(&raw mut PASTE_BY_NAME, pb);
 
-        notify_paste_buffer(oldname.unwrap(), true);
-        notify_paste_buffer(&(*pb).name, false);
+        paste_fire_event("paste-buffer-deleted", oldname.unwrap());
+        paste_fire_event("paste-buffer-changed", &(*pb).name);
     }
     0
 }
@@ -332,7 +339,7 @@ pub unsafe fn paste_set(
         rb_insert::<_, discr_name_entry>(&raw mut PASTE_BY_NAME, pb);
         rb_insert::<_, discr_time_entry>(&raw mut PASTE_BY_TIME, pb);
 
-        notify_paste_buffer(&pb.name, false);
+        paste_fire_event("paste-buffer-changed", &pb.name);
     }
     0
 }
@@ -343,7 +350,7 @@ pub unsafe fn paste_replace(pb: NonNull<paste_buffer>, data: *mut u8, size: usiz
         (*pb.as_ptr()).data = data;
         (*pb.as_ptr()).size = size;
 
-        notify_paste_buffer(&(*pb.as_ptr()).name, false);
+        paste_fire_event("paste-buffer-changed", &(*pb.as_ptr()).name);
     }
 }
 

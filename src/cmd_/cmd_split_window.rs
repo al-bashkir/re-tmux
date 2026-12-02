@@ -231,7 +231,7 @@ unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         if args_has(args, 'T') {
             let title = format_single_from_target(item, args_get_(args, 'T'));
             screen_set_title(&raw mut (*new_wp).base, title, false);
-            notify_pane(c"pane-title-changed", new_wp);
+            events_fire_pane("pane-title-changed", new_wp);
             free_(title);
         }
         if input {

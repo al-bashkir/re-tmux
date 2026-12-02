@@ -179,7 +179,7 @@ unsafe fn layout_set_finish(w: *mut window, func: *const u8) {
         layout_print_cell((*w).layout_root, func, 1);
 
         window_resize(w, (*(*w).layout_root).g.sx, (*(*w).layout_root).g.sy, -1, -1);
-        notify_window(c"window-layout-changed", w);
+        events_fire_window("window-layout-changed", w);
         server_redraw_window(w);
     }
 }

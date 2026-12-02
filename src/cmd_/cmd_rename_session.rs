@@ -61,7 +61,7 @@ unsafe fn cmd_rename_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
         rb_insert(&raw mut SESSIONS, s);
 
         server_status_session(s);
-        notify_session(c"session-renamed", s);
+        events_fire_session("session-renamed", s);
     }
 
     cmd_retval::CMD_RETURN_NORMAL

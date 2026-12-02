@@ -95,7 +95,7 @@ pub struct options_entry {
     value: options_value,
     cached: i32,
     style: style,
-    monitor_data: *mut notify_monitor,
+    monitor_data: *mut hook_monitor,
     entry: rb_entry<options_entry>,
 }
 
@@ -491,7 +491,7 @@ unsafe fn options_remove(o: *mut options_entry) {
             options_value_free(o, &mut (*o).value);
         }
         if !(*o).monitor_data.is_null() {
-            notify_monitor_free((*o).monitor_data);
+            hooks_monitor_free((*o).monitor_data);
         }
         rb_remove(&mut (*oo).tree, o);
         (*o).name = Cow::Borrowed("");
@@ -507,11 +507,11 @@ pub unsafe fn options_owner(o: *mut options_entry) -> *mut options {
     unsafe { (*o).owner }
 }
 
-pub unsafe fn options_get_monitor_data(o: *mut options_entry) -> *mut notify_monitor {
+pub unsafe fn options_get_monitor_data(o: *mut options_entry) -> *mut hook_monitor {
     unsafe { (*o).monitor_data }
 }
 
-pub unsafe fn options_set_monitor_data(o: *mut options_entry, data: *mut notify_monitor) {
+pub unsafe fn options_set_monitor_data(o: *mut options_entry, data: *mut hook_monitor) {
     unsafe {
         (*o).monitor_data = data;
     }

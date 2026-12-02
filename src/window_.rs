@@ -425,9 +425,6 @@ pub unsafe fn window_remove_ref(w: *mut window, from: *const u8) {
 
 /// Take a reference to a pane: it is freed when the last reference is removed, not when it is
 /// destroyed.
-// Nothing holds a pane pointer across a destroy yet: the events of 3.8 (payloads that keep a pane)
-// are the first users.
-#[expect(dead_code)]
 pub unsafe fn window_pane_add_ref(wp: *mut window_pane, from: *const u8) {
     unsafe {
         (*wp).references += 1;
@@ -463,7 +460,7 @@ pub unsafe fn window_set_name(w: *mut window, new_name: *const u8, untrusted: bo
         if let Some(name) = clean_name(new_name, untrusted) {
             free_((*w).name);
             (*w).name = xstrdup__(&name);
-            notify_window(c"window-renamed", w);
+            events_fire_window("window-renamed", w);
         }
     }
 }
@@ -586,14 +583,14 @@ pub unsafe fn window_pane_update_focus(wp: *mut window_pane) {
                 if (*wp).base.mode.intersects(mode_flag::MODE_FOCUSON) {
                     bufferevent_write((*wp).event, c!("\x1b[O") as _, 3);
                 }
-                notify_pane(c"pane-focus-out", wp);
+                events_fire_pane("pane-focus-out", wp);
                 (*wp).flags &= !window_pane_flags::PANE_FOCUSED;
             } else if focused && !(*wp).flags.intersects(window_pane_flags::PANE_FOCUSED) {
                 log_debug!("{}: %%{} focus in", "window_pane_update_focus", (*wp).id);
                 if (*wp).base.mode.intersects(mode_flag::MODE_FOCUSON) {
                     bufferevent_write((*wp).event, c!("\x1b[I") as _, 3);
                 }
-                notify_pane(c"pane-focus-in", wp);
+                events_fire_pane("pane-focus-in", wp);
                 (*wp).flags |= window_pane_flags::PANE_FOCUSED;
             } else {
                 log_debug!(
@@ -637,7 +634,7 @@ pub unsafe fn window_set_active_pane(w: *mut window, wp: *mut window_pane, notif
         server_redraw_window(w);
 
         if notify != 0 {
-            notify_window(c"window-pane-changed", w);
+            events_fire_window("window-pane-changed", w);
         }
     }
     1
@@ -859,7 +856,7 @@ pub unsafe fn window_zoom(wp: *mut window_pane) -> i32 {
         (*w).saved_layout_root = (*w).layout_root;
         layout_init(w, wp);
         (*w).flags |= window_flag::ZOOMED;
-        notify_window(c"window-layout-changed", w);
+        events_fire_window("window-layout-changed", w);
 
         redraw_invalidate_scene(w);
         0
@@ -885,7 +882,7 @@ pub unsafe fn window_unzoom(w: *mut window, notify: i32) -> i32 {
         layout_fix_panes(w, null_mut());
 
         if notify != 0 {
-            notify_window(c"window-layout-changed", w);
+            events_fire_window("window-layout-changed", w);
         }
 
         redraw_invalidate_scene(w);
@@ -989,7 +986,7 @@ pub unsafe fn window_lost_pane(w: *mut window, wp: *mut window_pane) {
             if !(*w).active.is_null() {
                 window_pane_stack_remove(&raw mut (*w).last_panes, (*w).active);
                 (*(*w).active).flags |= window_pane_flags::PANE_CHANGED;
-                notify_window(c"window-pane-changed", w);
+                events_fire_window("window-pane-changed", w);
                 window_update_focus(w);
             }
         }
@@ -1545,7 +1542,7 @@ pub unsafe fn window_pane_set_mode(
 
         server_redraw_window_borders((*wp).window);
         server_status_window((*wp).window);
-        notify_pane(c"pane-mode-changed", wp);
+        events_fire_pane("pane-mode-changed", wp);
 
         0
     }
@@ -1581,7 +1578,7 @@ pub unsafe fn window_pane_reset_mode(wp: *mut window_pane) {
 
         server_redraw_window_borders((*wp).window);
         server_status_window((*wp).window);
-        notify_pane(c"pane-mode-changed", wp);
+        events_fire_pane("pane-mode-changed", wp);
 
         if kill {
             server_kill_pane(wp);

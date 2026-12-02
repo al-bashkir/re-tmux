@@ -189,9 +189,9 @@ unsafe fn cmd_swap_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
             layout_fix_panes(dst_w, null_mut());
             redraw_invalidate_scene(dst_w);
             server_redraw_window(dst_w);
-            notify_window(c"window-layout-changed", src_w);
+            events_fire_window("window-layout-changed", src_w);
             if src_w != dst_w {
-                notify_window(c"window-layout-changed", dst_w);
+                events_fire_window("window-layout-changed", dst_w);
             }
         }
 

@@ -193,6 +193,7 @@ pub unsafe fn server_kill_pane(wp: *mut window_pane) {
 
 pub unsafe fn server_kill_window(w: *mut window, renumber: i32) {
     unsafe {
+        window_add_ref(w, c!("server_kill_window"));
         for s in rb_foreach(&raw mut SESSIONS).map(NonNull::as_ptr) {
             if !session_has(s, w) {
                 continue;
@@ -213,6 +214,7 @@ pub unsafe fn server_kill_window(w: *mut window, renumber: i32) {
         }
 
         recalculate_sizes();
+        window_remove_ref(w, c!("server_kill_window"));
     }
 }
 
@@ -269,7 +271,7 @@ pub unsafe fn server_link_window(
             if killflag {
                 // Can't use session_detach as it will destroy session
                 // if this makes it empty.
-                notify_session_window(c"window-unlinked", dst, (*dstwl).window);
+                events_fire_winlink("window-unlinked", dstwl);
                 (*dstwl).flags &= !WINLINK_ALERTFLAGS;
                 winlink_stack_remove(&raw mut (*dst).lastw, dstwl);
                 winlink_remove(&raw mut (*dst).windows, dstwl);
@@ -364,7 +366,7 @@ pub unsafe fn server_destroy_pane(wp: *mut window_pane, notify: i32) {
 
                     gettimeofday(&raw mut (*wp).dead_time, null_mut());
                     if notify != 0 {
-                        notify_pane(c"pane-died", wp);
+                        events_fire_pane("pane-died", wp);
                     }
 
                     let s = options_get_string_((*wp).options, "remain-on-exit-format");
@@ -392,7 +394,7 @@ pub unsafe fn server_destroy_pane(wp: *mut window_pane, notify: i32) {
         }
 
         if notify != 0 {
-            notify_pane(c"pane-exited", wp);
+            events_fire_pane("pane-exited", wp);
         }
 
         server_unzoom_window(w);

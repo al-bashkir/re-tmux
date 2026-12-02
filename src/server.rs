@@ -243,6 +243,8 @@ pub unsafe fn server_start(
         tailq_init(&raw mut CLIENTS);
         rb_init(&raw mut SESSIONS);
         key_bindings_init();
+        control_build_events();
+        hooks_build_events();
         tailq_init(&raw mut MESSAGE_LOG);
         gettimeofday(&raw mut START_TIME, null_mut());
 

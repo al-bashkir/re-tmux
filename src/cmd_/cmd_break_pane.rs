@@ -73,7 +73,7 @@ unsafe fn cmd_break_pane_float(
         }
         layout_fix_offsets(w);
         layout_fix_panes(w, null_mut());
-        notify_window(c"window-layout-changed", w);
+        events_fire_window("window-layout-changed", w);
         server_redraw_window(w);
 
         cmd_retval::CMD_RETURN_NORMAL
@@ -158,6 +158,7 @@ pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
 
         (*wp).window = window_create((*w).sx, (*w).sy, (*w).xpixel, (*w).ypixel);
         w = (*wp).window;
+        window_add_ref(w, c!("cmd_break_pane_exec"));
 
         options_set_parent(&mut *(*wp).options, (*w).options);
         (*wp).flags |=
@@ -168,15 +169,12 @@ pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
         (*w).latest = tc as *mut c_void;
 
         // (C 3.7 64e83caf04 has the test the wrong way round here, with a NULL forbid.)
+        free_((*w).name);
         if name.is_null() {
-            let newname: *mut u8 = CString::new(default_window_name(w))
-                .unwrap()
-                .into_raw()
-                .cast();
-            window_set_name(w, newname, false);
-            free_(newname);
+            (*w).name = xstrdup__(&default_window_name(w));
         } else {
-            window_set_name(w, name, false);
+            // check_name has accepted the name, so clean_name gives one.
+            (*w).name = xstrdup__(&clean_name(name, false).unwrap_or_default());
             options_set_number((*w).options, "automatic-rename", 0);
         }
 
@@ -184,6 +182,7 @@ pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
             idx = -1 - options_get_number___::<i32>(&*(*dst_s).options, "base-index");
         }
         wl = session_attach(dst_s, w, idx, &raw mut cause);
+        window_remove_ref(w, c!("cmd_break_pane_exec"));
 
         // After session_attach, as master: layout_init resizes the pane and
         // its mode (customize-mode) needs the window in a session to rebuild.

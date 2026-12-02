@@ -123,7 +123,7 @@ unsafe fn cmd_set_hook_monitor_exec(item: *mut cmdq_item, args: *mut args) -> cm
         cmd_find_copy_state(&raw mut fs, target);
 
         if args_has(args, 'u') {
-            notify_monitor_remove(oo, &name);
+            hooks_monitor_remove(oo, &name);
             return cmd_retval::CMD_RETURN_NORMAL;
         }
 
@@ -142,7 +142,7 @@ unsafe fn cmd_set_hook_monitor_exec(item: *mut cmdq_item, args: *mut args) -> cm
             null_mut()
         };
         let flags = if args_has(args, 'T') { MONITOR_NOTIFY_TRUE } else { 0 };
-        notify_monitor_add(oo, &name, type_, id, &format, flags, &raw mut fs, s);
+        hooks_monitor_add(oo, &name, type_, id, &format, flags, &raw mut fs, s);
         cmd_retval::CMD_RETURN_NORMAL
     }
 }
@@ -180,7 +180,7 @@ pub unsafe fn cmd_set_option_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
 
                 // If set-hook -R, fire the hook straight away.
                 if std::ptr::eq(cmd_get_entry(self_), &CMD_SET_HOOK_ENTRY) && args_has(args, 'R') {
-                    notify_hook(item, argument);
+                    hooks_run(item, &cstr_to_str(argument));
                     free_(argument);
                     return cmd_retval::CMD_RETURN_NORMAL;
                 }

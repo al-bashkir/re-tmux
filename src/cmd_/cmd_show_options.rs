@@ -166,7 +166,7 @@ unsafe fn cmd_show_options_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
 /// Print the subscription of a hook, if it has one.
 unsafe fn cmd_show_hooks_print_monitor(item: *mut cmdq_item, o: *mut options_entry) {
     unsafe {
-        if let Some(value) = notify_monitor_to_string(o) {
+        if let Some(value) = hooks_monitor_to_string(o) {
             cmdq_print!(item, "{}", value);
         }
     }

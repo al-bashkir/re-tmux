@@ -63,6 +63,8 @@ cfg_pub_mods! {
     mod control;
     mod control_notify;
     mod environ_;
+    mod events;
+    mod events_payload;
     mod file;
     mod format;
     mod format_draw_;
@@ -70,6 +72,7 @@ cfg_pub_mods! {
     mod grid_;
     mod grid_reader_;
     mod grid_view;
+    mod hooks;
     mod hyperlinks_;
     mod input;
     mod input_keys;
@@ -84,7 +87,6 @@ cfg_pub_mods! {
     mod mode_tree;
     mod monitor;
     mod names;
-    mod notify;
     mod options_;
     mod options_table;
     mod osdep;
@@ -168,6 +170,8 @@ use crate::{
     control::{control_write, *},
     control_notify::*,
     environ_::*,
+    events::*,
+    events_payload::*,
     file::*,
     format::*,
     format_draw_::*,
@@ -175,6 +179,7 @@ use crate::{
     grid_::*,
     grid_reader_::*,
     grid_view::*,
+    hooks::*,
     hyperlinks_::*,
     input::*,
     input_keys::*,
@@ -189,7 +194,6 @@ use crate::{
     mode_tree::*,
     monitor::*,
     names::*,
-    notify::*,
     options_::{options, options_array_item},
     options_table::*,
     osdep::*,
