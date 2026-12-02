@@ -116,12 +116,17 @@ unsafe fn cmd_switch_client_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
             }
             if !wl.is_null() && !wp.is_null() && wp != (*(*wl).window).active {
                 let w = (*wl).window;
-                if window_push_zoom(w, false, args_has(args, 'Z')) {
+                let visible = if !(*w).modal.is_null() && wp != (*w).modal {
+                    true
+                } else {
+                    window_pane_is_visible(wp)
+                };
+                if !visible && window_push_zoom(w, false, args_has(args, 'Z')) {
                     server_redraw_window(w);
                 }
                 window_redraw_active_switch(w, wp);
                 window_set_active_pane(w, wp, 1);
-                if window_pop_zoom(w) {
+                if !visible && window_pop_zoom(w) {
                     server_redraw_window(w);
                 }
             }

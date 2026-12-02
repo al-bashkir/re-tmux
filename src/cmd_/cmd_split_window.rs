@@ -21,8 +21,8 @@ pub static CMD_NEW_PANE_ENTRY: cmd_entry = cmd_entry {
     name: "new-pane",
     alias: Some("newp"),
 
-    args: args_parse::new("bB:Cc:de:EfF:hIkl:KLMm:Op:PR:s:S:t:T:vWx:X:y:Y:Z", 0, -1, None),
-    usage: "[-bCdefhIkKLMOPvWZ] [-B border-lines] [-c start-directory] [-e environment] [-F format] [-l size] [-m message] [-p percentage] [-s style] [-S active-border-style] [-R inactive-border-style] [-T title] [-x width] [-y height] [-X x-position] [-Y y-position] [-t target-pane] [shell-command [argument ...]]",
+    args: args_parse::new("AbB:Cc:de:EfF:hIkl:KLMm:Op:PR:s:S:t:T:vWx:X:y:Y:Z", 0, -1, None),
+    usage: "[-AbCdefhIkKLMOPvWZ] [-B border-lines] [-c start-directory] [-e environment] [-F format] [-l size] [-m message] [-p percentage] [-s style] [-S active-border-style] [-R inactive-border-style] [-T title] [-x width] [-y height] [-X x-position] [-Y y-position] [-t target-pane] [shell-command [argument ...]]",
 
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
 
@@ -115,6 +115,34 @@ unsafe fn cmd_split_window_set_options(
     true
 }
 
+/// The error path of `cmd_split_window_exec`: tear down the pane if it was spawned (`new_wp` is
+/// null if spawn_pane failed, as it has torn the pane down itself), give the zoom back and free
+/// what the command made.
+unsafe fn cmd_split_window_fail(
+    wp: *mut window_pane,
+    new_wp: *mut window_pane,
+    restore_zoom: bool,
+    flags: spawn_flags,
+    sc: *mut spawn_context,
+) -> cmd_retval {
+    unsafe {
+        if !new_wp.is_null() {
+            server_client_remove_pane(new_wp);
+            // A floating cell is in the root layout too.
+            layout_close_pane(new_wp);
+            window_remove_pane((*wp).window, new_wp);
+        }
+        if restore_zoom || !flags.intersects(spawn_flags::SPAWN_FLOATING) {
+            window_pop_zoom((*wp).window);
+        }
+        if !(*sc).argv.is_null() {
+            cmd_free_argv((*sc).argc, (*sc).argv);
+        }
+        environ_free((*sc).environ);
+        cmd_retval::CMD_RETURN_ERROR
+    }
+}
+
 unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
     unsafe {
         let args = cmd_get_args(self_);
@@ -129,10 +157,16 @@ unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         let count = args_count(args);
 
         let mut flags = spawn_flags::empty();
+        let mut restore_zoom = window_active_pane_is_over_zoom(w);
         let is_floating = if std::ptr::eq(cmd_get_entry(self_), &CMD_NEW_PANE_ENTRY) {
             !args_has(args, 'L')
         } else {
-            window_unzoom(w, 1);
+            if !window_pane_is_visible(wp) {
+                restore_zoom = false;
+            }
+            if !restore_zoom {
+                window_unzoom(w, 1);
+            }
             flags |= spawn_flags::SPAWN_SPLIT;
             window_pane_is_floating(wp)
         };
@@ -174,7 +208,15 @@ unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
             flags |= SPAWN_ZOOM;
         }
         if args_has(args, 'O') {
-            flags |= spawn_flags::SPAWN_MODAL;
+            flags |= spawn_flags::SPAWN_MODAL | spawn_flags::SPAWN_FLOATOVERZOOM;
+        }
+        if is_floating && args_has(args, 'A') {
+            flags |= spawn_flags::SPAWN_FLOATOVERZOOM;
+        }
+        if (*w).flags.intersects(window_flag::ZOOMED)
+            && flags.intersects(spawn_flags::SPAWN_FLOATOVERZOOM)
+        {
+            restore_zoom = true;
         }
 
         // An empty pane has no command: -E, -I, or a command that is an empty string.
@@ -212,6 +254,9 @@ unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         if lc.is_null() {
             cmdq_error!(item, "{}", _s(cause));
             free_(cause);
+            if restore_zoom {
+                window_pop_zoom(w);
+            }
             return cmd_retval::CMD_RETURN_ERROR;
         }
 
@@ -241,14 +286,8 @@ unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         if new_wp.is_null() {
             cmdq_error!(item, "create pane failed: {}", _s(cause));
             free_(cause);
-            if args_has(args, 'O') {
-                window_pop_modal_zoom((*wp).window);
-            }
-            if !sc.argv.is_null() {
-                cmd_free_argv(sc.argc, sc.argv);
-            }
-            environ_free(sc.environ);
-            return cmd_retval::CMD_RETURN_ERROR;
+            // spawn_pane has already torn the half-built pane down.
+            return cmd_split_window_fail(wp, null_mut(), restore_zoom, flags, &raw mut sc);
         }
         if args_has(args, 'K') && args_has(args, 'O') {
             (*new_wp).flags |= window_pane_flags::PANE_CAPTUREALLKEYS;
@@ -257,11 +296,7 @@ unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
             (*new_wp).flags |= window_pane_flags::PANE_CLOSEONCLICK;
         }
         if !cmd_split_window_set_options(item, args, new_wp, lines) {
-            if !sc.argv.is_null() {
-                cmd_free_argv(sc.argc, sc.argv);
-            }
-            environ_free(sc.environ);
-            return cmd_retval::CMD_RETURN_ERROR;
+            return cmd_split_window_fail(wp, new_wp, restore_zoom, flags, &raw mut sc);
         }
         if args_has(args, 'T') {
             let title = format_single_from_target(item, args_get_(args, 'T'));
@@ -272,17 +307,9 @@ unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         if input {
             match window_pane_start_input(new_wp, item, &raw mut cause) {
                 -1 => {
-                    server_client_remove_pane(new_wp);
-                    // A floating cell is in the root layout too.
-                    layout_close_pane(new_wp);
-                    window_remove_pane((*wp).window, new_wp);
                     cmdq_error!(item, "{}", _s(cause));
                     free_(cause);
-                    if !sc.argv.is_null() {
-                        cmd_free_argv(sc.argc, sc.argv);
-                    }
-                    environ_free(sc.environ);
-                    return cmd_retval::CMD_RETURN_ERROR;
+                    return cmd_split_window_fail(wp, new_wp, restore_zoom, flags, &raw mut sc);
                 }
                 1 => {
                     input = false;
@@ -294,7 +321,10 @@ unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
             cmd_find_from_winlink_pane(current, wl, new_wp, cmd_find_flags::empty());
         }
 
-        if !flags.intersects(spawn_flags::SPAWN_FLOATING) && !args_has(args, 'O') {
+        if restore_zoom {
+            window_pop_zoom((*wp).window);
+            server_redraw_window((*wp).window);
+        } else if !flags.intersects(spawn_flags::SPAWN_FLOATING) && !args_has(args, 'O') {
             window_pop_zoom((*wp).window);
             server_redraw_window((*wp).window);
         }

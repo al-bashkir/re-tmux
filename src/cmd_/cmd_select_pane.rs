@@ -155,6 +155,7 @@ pub unsafe fn cmd_select_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd
         let s = (*target).s;
         let mut wp = (*target).wp;
         let oo = (*wp).options;
+        let zflag = args_has(args, 'Z');
 
         let mut lastwp: *mut window_pane;
 
@@ -181,7 +182,12 @@ pub unsafe fn cmd_select_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd
                 server_redraw_window_borders((*lastwp).window);
                 server_status_window((*lastwp).window);
             } else {
-                if window_push_zoom(w, false, args_has(args, 'Z')) {
+                let visible = if !(*w).modal.is_null() && lastwp != (*w).modal {
+                    true
+                } else {
+                    window_pane_is_visible(lastwp)
+                };
+                if !visible && window_push_zoom(w, false, zflag) {
                     server_redraw_window(w);
                 }
                 window_redraw_active_switch(w, lastwp);
@@ -189,7 +195,7 @@ pub unsafe fn cmd_select_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd
                     cmd_find_from_winlink(current, wl, cmd_find_flags::empty());
                     cmd_select_pane_redraw(w);
                 }
-                if window_pop_zoom(w) {
+                if !visible && window_pop_zoom(w) {
                     server_redraw_window(w);
                 }
             }
@@ -265,7 +271,12 @@ pub unsafe fn cmd_select_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd
         if wp == (*w).active {
             return cmd_retval::CMD_RETURN_NORMAL;
         }
-        if window_push_zoom(w, false, args_has(args, 'Z')) {
+        let visible = if !(*w).modal.is_null() && wp != (*w).modal {
+            true
+        } else {
+            window_pane_is_visible(wp)
+        };
+        if !visible && window_push_zoom(w, false, zflag) {
             server_redraw_window(w);
         }
         window_redraw_active_switch(w, wp);
@@ -274,7 +285,7 @@ pub unsafe fn cmd_select_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd
         }
         cmdq_insert_hook!(s, item, current, "after-select-pane");
         cmd_select_pane_redraw(w);
-        if window_pop_zoom(w) {
+        if !visible && window_pop_zoom(w) {
             server_redraw_window(w);
         }
 

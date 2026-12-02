@@ -42,8 +42,8 @@ pub unsafe fn resize_window(w: *mut window, mut sx: u32, mut sy: u32, xpixel: i3
         sy = sy.clamp(WINDOW_MINIMUM, WINDOW_MAXIMUM);
 
         // If the window is zoomed, unzoom.
-        let zoomed = (*w).flags.intersects(window_flag::ZOOMED);
-        if zoomed {
+        let zwp = window_zoomed_pane(w);
+        if !zwp.is_null() {
             window_unzoom(w, 1);
         }
 
@@ -69,8 +69,8 @@ pub unsafe fn resize_window(w: *mut window, mut sx: u32, mut sy: u32, xpixel: i3
         );
 
         // Restore the window zoom state.
-        if zoomed {
-            window_zoom((*w).active);
+        if !zwp.is_null() && window_has_pane(w, zwp) {
+            window_zoom(zwp);
         }
 
         tty_update_window_offset(w);

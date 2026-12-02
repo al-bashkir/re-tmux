@@ -825,9 +825,7 @@ unsafe fn server_client_check_mouse_in_pane(
             // Try the pane borders.
             let border = tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).any(|fwp| {
                 let fwp = fwp.as_ptr();
-                if (*w).flags.intersects(window_flag::ZOOMED)
-                    && !(*fwp).flags.intersects(window_pane_flags::PANE_ZOOMED)
-                {
+                if !window_pane_is_visible(fwp) {
                     return false;
                 }
                 if window_pane_is_floating(fwp)

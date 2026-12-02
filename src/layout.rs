@@ -1684,7 +1684,11 @@ pub unsafe fn layout_get_tiled_cell(
             return null_mut();
         }
 
-        window_push_zoom(w, true, flags.intersects(SPAWN_ZOOM));
+        if window_active_pane_is_over_zoom(w) {
+            window_push_zoom(w, false, true);
+        } else {
+            window_push_zoom(w, true, flags.intersects(SPAWN_ZOOM));
+        }
         let lc = layout_split_pane(wp, type_, size, flags);
         if lc.is_null() {
             *cause = xstrdup_(c"no space for a new pane").as_ptr();
@@ -1747,8 +1751,10 @@ pub unsafe fn layout_get_floating_cell(
             return null_mut();
         }
 
-        if flags.intersects(spawn_flags::SPAWN_MODAL) {
-            window_push_modal_zoom(w);
+        if flags.intersects(spawn_flags::SPAWN_FLOATOVERZOOM)
+            || window_active_pane_is_over_zoom(w)
+        {
+            window_push_zoom((*wp).window, false, true);
         } else {
             window_push_zoom((*wp).window, true, flags.intersects(SPAWN_ZOOM));
         }

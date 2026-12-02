@@ -775,7 +775,7 @@ pub unsafe fn window_set_active_pane(w: *mut window, wp: *mut window_pane, notif
         if !(*w).modal.is_null() && wp != (*w).modal {
             return 0;
         }
-        if (*w).flags.intersects(window_flag::ZOOMED) {
+        if (*w).flags.intersects(window_flag::ZOOMED) && !window_pane_is_visible(wp) {
             window_unzoom(w, 1);
         }
         lastwp = (*w).active;
@@ -1015,7 +1015,13 @@ pub unsafe fn window_zoom(wp: *mut window_pane) -> i32 {
             return -1;
         }
 
-        if (*w).active != wp {
+        if (*w).active != wp
+            && ((*w).active.is_null()
+                || !(*(*w).active)
+                    .flags
+                    .intersects(window_pane_flags::PANE_FLOATOVERZOOM)
+                || !window_pane_is_floating((*w).active))
+        {
             window_set_active_pane(w, wp, 1);
         }
         (*wp).flags |= window_pane_flags::PANE_ZOOMED;
@@ -1027,6 +1033,27 @@ pub unsafe fn window_zoom(wp: *mut window_pane) -> i32 {
 
         (*w).saved_layout_root = (*w).layout_root;
         layout_init(w, wp);
+        for wp1 in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+            let lc = (*wp1).saved_layout_cell;
+            if wp1 == wp
+                || !(*wp1)
+                    .flags
+                    .intersects(window_pane_flags::PANE_FLOATOVERZOOM)
+                || lc.is_null()
+                || (*lc).flags & LAYOUT_CELL_FLOATING == 0
+            {
+                continue;
+            }
+            let mut lg = (*lc).g;
+            let lc = layout_floating_pane(w, wp, &raw mut lg);
+            layout_assign_pane(lc, wp1, 0);
+        }
+        // A floating zoom target is now tiled, so put it behind the floats.
+        let slc = (*wp).saved_layout_cell;
+        if !slc.is_null() && (*slc).flags & LAYOUT_CELL_FLOATING != 0 {
+            tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+            tailq_insert_tail::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+        }
         (*w).flags |= window_flag::ZOOMED;
         events_fire_window("window-zoomed", w);
         events_fire_window("window-layout-changed", w);
@@ -1038,8 +1065,31 @@ pub unsafe fn window_zoom(wp: *mut window_pane) -> i32 {
 
 pub unsafe fn window_unzoom(w: *mut window, notify: i32) -> i32 {
     unsafe {
+        let mut zoomed: *mut window_pane = null_mut();
+
         if !(*w).flags.intersects(window_flag::ZOOMED) {
             return -1;
+        }
+
+        for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+            if (*wp).flags.intersects(window_pane_flags::PANE_ZOOMED) {
+                zoomed = wp;
+            }
+            if !(*wp)
+                .flags
+                .intersects(window_pane_flags::PANE_FLOATOVERZOOM)
+            {
+                continue;
+            }
+            if (*wp).flags.intersects(window_pane_flags::PANE_ZOOMED) {
+                continue;
+            }
+            let slc = (*wp).saved_layout_cell;
+            if slc.is_null() || (*wp).layout_cell.is_null() {
+                continue;
+            }
+            (*slc).g = (*(*wp).layout_cell).g;
+            (*slc).fg = (*(*wp).layout_cell).fg;
         }
 
         (*w).flags &= !window_flag::ZOOMED;
@@ -1051,6 +1101,23 @@ pub unsafe fn window_unzoom(w: *mut window, notify: i32) -> i32 {
             (*wp).layout_cell = (*wp).saved_layout_cell;
             (*wp).saved_layout_cell = null_mut();
             (*wp).flags &= !window_pane_flags::PANE_ZOOMED;
+        }
+        // Put a floating zoom target back into the floating part of the list.
+        if !zoomed.is_null() && window_pane_is_floating(zoomed) {
+            tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, zoomed);
+            if zoomed == (*w).active {
+                tailq_insert_head::<_, discr_zentry>(&raw mut (*w).z_index, zoomed);
+            } else {
+                let wp = tailq_foreach::<_, discr_zentry>(&raw mut (*w).z_index)
+                    .map(NonNull::as_ptr)
+                    .find(|&wp| !window_pane_is_floating(wp))
+                    .unwrap_or(null_mut());
+                if wp.is_null() {
+                    tailq_insert_tail::<_, discr_zentry>(&raw mut (*w).z_index, zoomed);
+                } else {
+                    tailq_insert_before::<_, discr_zentry>(wp, zoomed);
+                }
+            }
         }
         layout_fix_panes(w, null_mut());
 
@@ -1064,34 +1131,43 @@ pub unsafe fn window_unzoom(w: *mut window, notify: i32) -> i32 {
     }
 }
 
-pub unsafe fn window_push_modal_zoom(w: *mut window) {
+/// The pane the window is zoomed on: the last tiled pane in the z-order, or null if the window is
+/// not zoomed.
+pub unsafe fn window_zoomed_pane(w: *mut window) -> *mut window_pane {
     unsafe {
-        if (*w).flags.intersects(window_flag::ZOOMED) {
-            (*w).flags |= window_flag::WASMODALZOOMED;
-        } else {
-            (*w).flags &= !window_flag::WASMODALZOOMED;
+        if !(*w).flags.intersects(window_flag::ZOOMED) {
+            return null_mut();
         }
-        window_unzoom(w, 1);
+        tailq_foreach_reverse::<_, discr_zentry>(&raw mut (*w).z_index)
+            .map(NonNull::as_ptr)
+            .find(|&wp| !(*wp).layout_cell.is_null() && !window_pane_is_floating(wp))
+            .unwrap_or(null_mut())
     }
 }
 
-pub unsafe fn window_pop_modal_zoom(w: *mut window) -> bool {
+/// Is the active pane a floating pane that stays above the zoom?
+pub unsafe fn window_active_pane_is_over_zoom(w: *mut window) -> bool {
     unsafe {
-        let wp = (*w).active;
-
-        if !(*w).flags.intersects(window_flag::WASMODALZOOMED) {
+        if !(*w).flags.intersects(window_flag::ZOOMED) {
             return false;
         }
-        (*w).flags &= !window_flag::WASMODALZOOMED;
-        if !wp.is_null() && window_has_pane(w, wp) {
-            return window_zoom(wp) == 0;
+        if (*w).active.is_null() {
+            return false;
         }
-        false
+        if !(*(*w).active)
+            .flags
+            .intersects(window_pane_flags::PANE_FLOATOVERZOOM)
+        {
+            return false;
+        }
+        window_pane_is_floating((*w).active)
     }
 }
 
 pub unsafe fn window_push_zoom(w: *mut window, always: bool, flag: bool) -> bool {
     unsafe {
+        let wp = window_zoomed_pane(w);
+
         log_debug!(
             "{}: @{} {}",
             "window_push_zoom",
@@ -1103,13 +1179,19 @@ pub unsafe fn window_push_zoom(w: *mut window, always: bool, flag: bool) -> bool
         } else {
             (*w).flags &= !window_flag::WASZOOMED;
         }
-
+        if (*w).flags.intersects(window_flag::WASZOOMED) {
+            (*w).was_zoomed = wp;
+        } else {
+            (*w).was_zoomed = null_mut();
+        }
         window_unzoom(w, 1) == 0
     }
 }
 
 pub unsafe fn window_pop_zoom(w: *mut window) -> bool {
     unsafe {
+        let mut wp = (*w).was_zoomed;
+
         log_debug!(
             "{}: @{} {}",
             "window_pop_zoom",
@@ -1117,7 +1199,22 @@ pub unsafe fn window_pop_zoom(w: *mut window) -> bool {
             (*w).flags.intersects(window_flag::WASZOOMED) as i32,
         );
         if (*w).flags.intersects(window_flag::WASZOOMED) {
-            return window_zoom((*w).active) == 0;
+            (*w).flags &= !window_flag::WASZOOMED;
+            (*w).was_zoomed = null_mut();
+            if !(*w).active.is_null()
+                && (!(*(*w).active)
+                    .flags
+                    .intersects(window_pane_flags::PANE_FLOATOVERZOOM)
+                    || !window_pane_is_floating((*w).active))
+            {
+                wp = (*w).active;
+            }
+            if wp.is_null() || !window_has_pane(w, wp) {
+                wp = (*w).active;
+            }
+            if !wp.is_null() {
+                return window_zoom(wp) == 0;
+            }
         }
     }
 
@@ -1178,8 +1275,8 @@ pub unsafe fn window_lost_pane(w: *mut window, wp: *mut window_pane) {
         if wp == (*w).modal_last {
             (*w).modal_last = null_mut();
         }
-        if (*w).modal_last.is_null() {
-            (*w).flags &= !window_flag::WASMODALZOOMED;
+        if wp == (*w).was_zoomed {
+            (*w).was_zoomed = null_mut();
         }
 
         window_pane_stack_remove(&raw mut (*w).last_panes, wp);
@@ -1210,7 +1307,6 @@ pub unsafe fn window_lost_pane(w: *mut window, wp: *mut window_pane) {
         } else if wp == (*w).modal {
             (*w).modal = null_mut();
             (*w).modal_last = null_mut();
-            (*w).flags &= !window_flag::WASMODALZOOMED;
         }
         redraw_invalidate_scene(w);
     }
@@ -1218,15 +1314,10 @@ pub unsafe fn window_lost_pane(w: *mut window, wp: *mut window_pane) {
 
 pub unsafe fn window_remove_pane(w: *mut window, wp: *mut window_pane) {
     unsafe {
-        let pop = wp == (*w).modal;
-
         window_lost_pane(w, wp);
 
         tailq_remove::<_, discr_entry>(&raw mut (*w).panes, wp);
         tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
-        if pop && window_pop_modal_zoom(w) {
-            server_redraw_window(w);
-        }
         redraw_invalidate_scene(w);
         window_pane_destroy(wp);
     }
@@ -1420,6 +1511,9 @@ pub unsafe fn window_pane_printable_flags(wp: *mut window_pane) -> String {
         }
         if window_pane_is_floating(wp) {
             flags.push('F');
+        }
+        if (*wp).flags.intersects(window_pane_flags::PANE_FLOATOVERZOOM) {
+            flags.push('A');
         }
         if wp == (*w).modal {
             flags.push('O');
@@ -2129,7 +2223,7 @@ pub unsafe fn window_pane_is_visible(wp: *const window_pane) -> bool {
         if !(*(*wp).window).flags.intersects(window_flag::ZOOMED) {
             return true;
         }
-        std::ptr::eq(wp, (*(*wp).window).active)
+        !(*wp).layout_cell.is_null()
     }
 }
 

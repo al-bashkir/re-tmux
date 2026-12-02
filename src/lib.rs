@@ -1388,6 +1388,7 @@ bitflags::bitflags! {
         const PANE_ACTIVITY = 0x40000;
         const PANE_CLOSEONCLICK = 0x80000;
         const PANE_CAPTUREALLKEYS = 0x100000;
+        const PANE_FLOATOVERZOOM = 0x200000;
     }
 }
 
@@ -1525,7 +1526,6 @@ bitflags::bitflags! {
         const ZOOMED = 0x8;
         const WASZOOMED = 0x10;
         const RESIZE = 0x20;
-        const WASMODALZOOMED = 0x40;
     }
 }
 const WINDOW_ALERTFLAGS: window_flag = window_flag::BELL
@@ -1553,6 +1553,8 @@ struct window {
     modal: *mut window_pane,
     /// The pane that was active when the modal pane was made.
     modal_last: *mut window_pane,
+    /// The pane that was zoomed before window_push_zoom, or null.
+    was_zoomed: *mut window_pane,
     last_panes: window_panes,
     /// the panes in z-index order, floating panes first
     z_index: window_panes,
@@ -2883,6 +2885,7 @@ bitflags::bitflags! {
         const SPAWN_HORIZONTAL = 0x200;
         const SPAWN_SPLIT = 0x400;
         const SPAWN_MODAL = 0x800;
+        const SPAWN_FLOATOVERZOOM = 0x1000;
     }
 }
 

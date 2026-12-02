@@ -380,6 +380,9 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
                 {
                     (*(*new_wp).layout_cell).flags |= LAYOUT_CELL_FLOATING;
                 }
+                if (*sc).flags.intersects(spawn_flags::SPAWN_FLOATOVERZOOM) {
+                    (*new_wp).flags |= window_pane_flags::PANE_FLOATOVERZOOM;
+                }
 
                 // If the window is currently zoomed, window_set_active_pane calls window_unzoom,
                 // which copies back the saved_layout_cell. A respawned pane keeps its own.
@@ -882,7 +885,7 @@ pub unsafe fn spawn_editor(
         let sy = ((*w).sy * 9 / 10).clamp(PANE_MINIMUM, (*w).sy.max(PANE_MINIMUM));
         let px = ((*w).sx / 2).saturating_sub(sx / 2);
         let py = ((*w).sy / 2).saturating_sub(sy / 2);
-        window_push_modal_zoom(w);
+        window_push_zoom(w, false, true);
         let mut lg = layout_geometry {
             sx,
             sy,
@@ -891,7 +894,7 @@ pub unsafe fn spawn_editor(
         };
         let lc = layout_floating_pane(w, null_mut(), &raw mut lg);
         if lc.is_null() {
-            window_pop_modal_zoom(w);
+            window_pop_zoom(w);
             spawn_editor_free(es);
             return null_mut();
         }
@@ -911,7 +914,9 @@ pub unsafe fn spawn_editor(
         sc.environ = env;
         sc.idx = -1;
         sc.cwd = c!("/tmp/");
-        sc.flags = spawn_flags::SPAWN_FLOATING | spawn_flags::SPAWN_MODAL;
+        sc.flags = spawn_flags::SPAWN_FLOATING
+            | spawn_flags::SPAWN_MODAL
+            | spawn_flags::SPAWN_FLOATOVERZOOM;
 
         let mut cause = null_mut();
         let wp = spawn_pane(&raw mut sc, &raw mut cause);
@@ -919,10 +924,11 @@ pub unsafe fn spawn_editor(
         environ_free(env);
         if wp.is_null() {
             free_(cause);
-            window_pop_modal_zoom(w);
+            window_pop_zoom(w);
             spawn_editor_free(es);
             return null_mut();
         }
+        window_pop_zoom(w);
         options_set_number((*wp).options, "remain-on-exit", 0);
         (*es).pid = (*wp).pid;
         (*wp).editor = es;
