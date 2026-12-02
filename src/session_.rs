@@ -713,8 +713,11 @@ pub unsafe fn session_group_synchronize1(target: *mut session, s: *mut session) 
         // Fix up the current window.
         if !(*s).curw.is_null() {
             (*s).curw = winlink_find_by_index(&raw mut (*s).windows, (*(*s).curw).idx);
-        } else {
+        } else if !(*target).curw.is_null() {
             (*s).curw = winlink_find_by_index(&raw mut (*s).windows, (*(*target).curw).idx);
+        }
+        if (*s).curw.is_null() {
+            (*s).curw = rb_min(&raw mut (*s).windows);
         }
 
         // Fix up the last window stack.
