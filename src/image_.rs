@@ -81,6 +81,9 @@ pub unsafe fn image_free_all(s: *mut screen) -> bool {
 
 /// Create text placeholder for an image.
 pub fn image_fallback(sx: u32, sy: u32) -> CString {
+    if sy == 0 {
+        return CString::default();
+    }
     let sx = sx as usize;
     let sy = sy as usize;
 
@@ -243,5 +246,26 @@ pub unsafe fn image_scroll_up(s: *mut screen, lines: u32) -> bool {
             redraw = true;
         }
         redraw
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::image_fallback;
+
+    #[test]
+    fn fallback_of_zero_height_is_empty() {
+        assert_eq!(image_fallback(10, 0).to_bytes(), b"");
+        assert_eq!(image_fallback(0, 0).to_bytes(), b"");
+    }
+
+    #[test]
+    fn fallback_has_one_line_per_row() {
+        let text = image_fallback(30, 3);
+        let lines: Vec<&[u8]> = text.to_bytes().split(|&b| b == b'\n').collect();
+        // Three rows end in "\r\n", so the split leaves an empty last piece.
+        assert_eq!(lines.len(), 4);
+        assert!(lines[0].starts_with(b"SIXEL IMAGE (30x3)"));
+        assert_eq!(lines[1], format!("{}\r", "+".repeat(30)).as_bytes());
     }
 }
