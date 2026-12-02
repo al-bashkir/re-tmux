@@ -565,7 +565,7 @@ fn sixel_print_data(
     pixel: impl Fn(u32, u32) -> u32,
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(8192);
-    out.extend_from_slice(format!("\x1bP0;{p2}q").as_bytes());
+    out.extend_from_slice(format!("\x1bP9;{p2}q").as_bytes());
     if let Some((ra_x, ra_y)) = ra {
         out.extend_from_slice(format!("\"1;1;{ra_x};{ra_y}").as_bytes());
     }
@@ -742,7 +742,7 @@ mod tests {
     #[test]
     fn one_colour_row() {
         let out = print_grid(&[&[1, 1, 1], &[1, 1, 1], &[1, 1, 1]], 1, 3);
-        assert!(out.starts_with(b"\x1bP0;0q\"1;1;3;3#0;1;0;0;0"));
+        assert!(out.starts_with(b"\x1bP9;0q\"1;1;3;3#0;1;0;0;0"));
         // Three rows set bits 0-2, so each column is 7 + 0x3f = 'F'.
         assert!(
             out.ends_with(b"#0FFF\x1b\\"),
@@ -795,13 +795,13 @@ mod tests {
     fn p2_and_raster_attributes_are_optional() {
         let out = sixel_print_data(2, 6, 1, None, &[0x0200_0000], 1, |_, _| 1);
         assert!(
-            out.starts_with(b"\x1bP0;1q#0;1;0;0;0"),
+            out.starts_with(b"\x1bP9;1q#0;1;0;0;0"),
             "{:?}",
             String::from_utf8_lossy(&out)
         );
         let out = sixel_print_data(2, 6, 0, Some((2, 3)), &[0x0200_0000], 1, |_, _| 1);
         assert!(
-            out.starts_with(b"\x1bP0;0q\"1;1;2;3#0"),
+            out.starts_with(b"\x1bP9;0q\"1;1;2;3#0"),
             "{:?}",
             String::from_utf8_lossy(&out)
         );
@@ -890,7 +890,7 @@ mod tests {
             let mut size = 0;
             let buf = sixel_print(si, null_mut(), &raw mut size);
             let printed = std::slice::from_raw_parts(buf, size);
-            assert!(printed.starts_with(b"\x1bP0;1q\"1;1;5;12") && printed.ends_with(b"\x1b\\"));
+            assert!(printed.starts_with(b"\x1bP9;1q\"1;1;5;12") && printed.ends_with(b"\x1b\\"));
             // The parser takes the data after the DCS parameters, from the q.
             let body =
                 &printed[printed.iter().position(|&b| b == b'q').unwrap()..printed.len() - 2];
