@@ -1749,6 +1749,8 @@ pub unsafe fn layout_get_floating_cell(
 
         if flags.intersects(spawn_flags::SPAWN_MODAL) {
             window_push_modal_zoom(w);
+        } else {
+            window_push_zoom((*wp).window, true, flags.intersects(SPAWN_ZOOM));
         }
         layout_floating_pane(w, wp, &raw mut fg)
     }

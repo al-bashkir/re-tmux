@@ -128,15 +128,11 @@ unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         let mut cause = null_mut();
         let count = args_count(args);
 
-        // A modal pane unzooms the window itself and zooms it again when it is closed.
-        if !args_has(args, 'O') {
-            window_unzoom(w, 1);
-        }
-
         let mut flags = spawn_flags::empty();
         let is_floating = if std::ptr::eq(cmd_get_entry(self_), &CMD_NEW_PANE_ENTRY) {
             !args_has(args, 'L')
         } else {
+            window_unzoom(w, 1);
             flags |= spawn_flags::SPAWN_SPLIT;
             window_pane_is_floating(wp)
         };

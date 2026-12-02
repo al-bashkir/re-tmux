@@ -1,10 +1,14 @@
 #!/bin/sh
 
-# split-window and new-pane unzoom the window first, for floating panes too
+# split-window unzooms the window before it splits, for floating panes too
 # (tmux 2ec1038ffd "Always unzoom before splitting window, for floating panes
-# also"). Without it a split of a zoomed floating pane stops the server, and a
-# new floating pane in a zoomed window gets a size from memory that is not set.
-# The server runs with freed memory overwritten.
+# also", tmux 10048f6579 "Only unzoom in the floating-split case, modal panes
+# take care of themselves"). Without it a split of a zoomed floating pane stops
+# the server. new-pane does not unzoom at the top of the command: the window is
+# unzoomed when the new floating cell is made (window_push_zoom in
+# layout_get_floating_cell). If that is missing, the new pane in a zoomed window
+# gets a size from memory that is not set. The server runs with freed memory
+# overwritten.
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -47,6 +51,8 @@ $TMUX split-window -t :2 || fail "new-pane: split-window"
 $TMUX resize-pane -Z -t :2.1 || fail "new-pane: zoom"
 $TMUX new-pane -t :2.1 -x 20 -y 8 || fail "new-pane: new-pane"
 sane new-pane :2
+[ "$($TMUX display-message -p -t :2 '#{window_zoomed_flag}')" = 0 ] ||
+    fail "new-pane: window still zoomed"
 $TMUX kill-window -t :2
 
 # display-panes zooms the window; a new floating pane after it.
@@ -55,6 +61,8 @@ $TMUX split-window -t :3 || fail "panes: split-window"
 $TMUX display-panes -d 0 -t :3.1 || fail "panes: display-panes"
 $TMUX new-pane -t :3.1 -x 20 -y 8 cat || fail "panes: new-pane"
 sane panes :3
+[ "$($TMUX display-message -p -t :3 '#{window_zoomed_flag}')" = 0 ] ||
+    fail "panes: window still zoomed"
 
 $TMUX kill-server 2>/dev/null
 exit 0
