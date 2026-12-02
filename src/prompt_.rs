@@ -137,6 +137,8 @@ pub struct prompt_create_data {
 
     pub style: grid_cell,
     pub command_style: grid_cell,
+    pub style_str: *const u8,
+    pub command_style_str: *const u8,
     pub cstyle: screen_cursor_style,
     pub command_cstyle: screen_cursor_style,
     pub ccolour: i32,
@@ -209,6 +211,8 @@ pub struct prompt {
     word_separators: CString,
     style: grid_cell,
     command_style: grid_cell,
+    style_str: CString,
+    command_style_str: CString,
     cstyle: screen_cursor_style,
     command_cstyle: screen_cursor_style,
     ccolour: i32,
@@ -1204,6 +1208,8 @@ pub unsafe fn prompt_set_options(pd: &mut prompt_create_data, s: *mut session) {
 
         style_apply(&raw mut pd.style, oo, c!("message-style"), null_mut());
         style_apply(&raw mut pd.command_style, oo, c!("message-command-style"), null_mut());
+        pd.style_str = options_get_string_(oo, "message-style");
+        pd.command_style_str = options_get_string_(oo, "message-command-style");
         let n = options_get_number_(oo, "prompt-cursor-style");
         screen_set_cursor_style(n as u32, &raw mut pd.cstyle, &raw mut pd.cmode);
         let n = options_get_number_(oo, "prompt-command-cursor-style");
@@ -1248,6 +1254,8 @@ pub unsafe fn prompt_create(pd: &prompt_create_data) -> *mut prompt {
             word_separators: cstring(cstr_bytes(pd.word_separators)),
             style: pd.style,
             command_style: pd.command_style,
+            style_str: cstring(cstr_bytes(pd.style_str)),
+            command_style_str: cstring(cstr_bytes(pd.command_style_str)),
             cstyle: pd.cstyle,
             command_cstyle: pd.command_cstyle,
             ccolour: pd.ccolour,
@@ -1441,6 +1449,7 @@ unsafe fn prompt_redraw_character(
 unsafe fn prompt_redraw_quote(
     pr: &prompt,
     pcursor: u32,
+    input_x: u32,
     ctx: *mut screen_write_ctx,
     offset: u32,
     pwidth: u32,
@@ -1448,7 +1457,10 @@ unsafe fn prompt_redraw_quote(
     gc: &mut grid_cell,
 ) -> bool {
     unsafe {
-        if pr.flags.intersects(prompt_flags::PROMPT_QUOTENEXT) && (*(*ctx).s).cx == pcursor + 1 {
+        if pr.flags.intersects(prompt_flags::PROMPT_QUOTENEXT)
+            && pcursor >= offset
+            && (*(*ctx).s).cx == input_x.wrapping_add(pcursor - offset)
+        {
             return prompt_redraw_character(ctx, offset, pwidth, width, gc, &item(b'^'));
         }
         true
@@ -1493,8 +1505,8 @@ unsafe fn prompt_draw_complete(
     }
 }
 
-/// Expand prompt string using the current input.
-unsafe fn prompt_expand(pr: *mut prompt) -> String {
+/// Create the prompt format tree using the current input.
+unsafe fn prompt_format_tree(pr: *mut prompt) -> *mut format_tree {
     unsafe {
         let ft = prompt_format(pr);
         let tmp = buffer_bytes(&(*pr).buffer);
@@ -1502,20 +1514,137 @@ unsafe fn prompt_expand(pr: *mut prompt) -> String {
 
         format_add!(ft, "prompt_flags", "{}", prompt_flags_to_string((*pr).flags));
         format_add!(ft, "prompt_type", "{}", prompt_type_string((*pr).type_));
-        let prompt = format_expand_time(ft, (*pr).string.as_ptr().cast());
-        format_add!(ft, "message", "{}", _s(prompt));
         format_add!(
             ft,
             "command_prompt",
             "{}",
             (*pr).flags.intersects(prompt_flags::PROMPT_COMMANDMODE) as i32
         );
+        ft
+    }
+}
+
+/// Expand prompt string using the current input.
+unsafe fn prompt_expand1(pr: *mut prompt, ft: *mut format_tree) -> String {
+    unsafe {
+        let prompt = format_expand_time(ft, (*pr).string.as_ptr().cast());
+        format_add!(ft, "message", "{}", _s(prompt));
         let expanded = format_expand_time(ft, (*pr).message_format.as_ptr().cast());
         let out = cstr_to_str(expanded).into_owned();
         free_(expanded);
         free_(prompt);
-        format_free(ft);
         out
+    }
+}
+
+/// Get the effective message style for the current prompt.
+unsafe fn prompt_effective_style(pr: *mut prompt, sy: *mut style, ft: *mut format_tree) {
+    unsafe {
+        let (s, gc) = if (*pr).flags.intersects(prompt_flags::PROMPT_COMMANDMODE) {
+            (&(*pr).command_style_str, &raw const (*pr).command_style)
+        } else {
+            (&(*pr).style_str, &raw const (*pr).style)
+        };
+
+        style_set(sy, gc);
+        let expanded = format_expand_time(ft, s.as_ptr().cast());
+        if style_parse(sy, &raw const GRID_DEFAULT_CELL, expanded) != 0 {
+            style_set(sy, gc);
+        }
+        free_(expanded);
+    }
+}
+
+/// Where the editable content of a prompt is in its area.
+#[derive(Default)]
+struct prompt_layout {
+    content_x: u32,
+    content_width: u32,
+
+    label_width: u32,
+    input_x: u32,
+    cursor_x: u32,
+
+    input_offset: u32,
+    input_width: u32,
+}
+
+/// Work out where the editable prompt content appears: the layout, the expanded label and the
+/// effective style.
+unsafe fn prompt_layout(
+    pr: *mut prompt,
+    ax: u32,
+    aw: u32,
+) -> (prompt_layout, String, style) {
+    unsafe {
+        let mut pl = prompt_layout::default();
+        let mut sy: style = zeroed();
+
+        let ft = prompt_format_tree(pr);
+        prompt_effective_style(pr, &raw mut sy, ft);
+        let expanded = prompt_expand1(pr, ft);
+        format_free(ft);
+
+        if aw == 0 {
+            return (pl, expanded, sy);
+        }
+
+        pl.label_width = format_width(&expanded).min(aw);
+
+        let p = &*pr;
+        let pcursor = buffer_width(&p.buffer, p.index);
+        let mut pwidth = buffer_width(&p.buffer, p.buffer.len());
+        if p.flags.intersects(prompt_flags::PROMPT_QUOTENEXT) {
+            pwidth += 1;
+        }
+
+        let mut avail = aw - pl.label_width;
+        if avail == 0 {
+            pl.input_offset = 0;
+            pl.input_width = 0;
+            pl.cursor_x = pl.label_width;
+        } else {
+            let (offset, mut width) = if pcursor >= avail {
+                ((pcursor - avail) + 1, avail)
+            } else {
+                (0, pwidth)
+            };
+            if width > avail {
+                width = avail;
+            }
+
+            pl.input_offset = offset;
+            pl.input_width = width;
+            pl.cursor_x = pl.label_width + pcursor - offset;
+        }
+
+        pl.content_width = pl.label_width + pl.input_width;
+        if let Some(display) = &p.complete_display
+            && p.index == p.buffer.len()
+            && pl.cursor_x < aw
+        {
+            avail = aw - pl.cursor_x;
+            let width = text_width(display).min(avail);
+            let end = pl.cursor_x + width;
+            if end > pl.content_width {
+                pl.content_width = end;
+            }
+        }
+        if pl.content_width > aw {
+            pl.content_width = aw;
+        }
+
+        pl.content_x = match sy.align {
+            style_align::STYLE_ALIGN_CENTRE | style_align::STYLE_ALIGN_ABSOLUTE_CENTRE => {
+                ax + (aw - pl.content_width) / 2
+            }
+            style_align::STYLE_ALIGN_RIGHT => ax + aw - pl.content_width,
+            _ => ax,
+        };
+
+        pl.input_x = pl.content_x + pl.label_width;
+        pl.cursor_x += pl.content_x;
+        (pl, expanded, sy)
     }
 }
 
@@ -1525,64 +1654,75 @@ pub unsafe fn prompt_draw(pr: *mut prompt, pd: &mut prompt_draw_data) {
         let ctx = pd.ctx;
         let s = (*ctx).s;
         let (ax, py, aw) = (pd.area_x, pd.prompt_line, pd.area_width);
-        let cx = pd.cursor_x;
 
         // Choose the cursor colour and style for this prompt.
-        let mut gc;
         if (*pr).flags.intersects(prompt_flags::PROMPT_COMMANDMODE) {
-            gc = (*pr).command_style;
             (*s).default_cstyle = (*pr).command_cstyle;
             (*s).default_mode = (*pr).command_cmode;
             (*s).default_ccolour = (*pr).command_ccolour;
         } else {
-            gc = (*pr).style;
             (*s).default_cstyle = (*pr).cstyle;
             (*s).default_mode = (*pr).cmode;
             (*s).default_ccolour = (*pr).ccolour;
         }
 
-        let expanded = prompt_expand(pr);
-        let start = format_width(&expanded).min(aw);
-        *cx = ax + start;
+        let (pl, expanded, sy) = prompt_layout(pr, ax, aw);
+        let mut gc = sy.gc;
+        *pd.cursor_x = pl.cursor_x;
 
         screen_write_cursormove(ctx, ax as i32, py as i32, 0);
-        format_draw(ctx, &raw const gc, aw, &expanded, null_mut(), 0);
-        screen_write_cursormove(ctx, (ax + start) as i32, py as i32, 0);
-
-        let left = aw - start;
-        if left == 0 {
-            return;
+        if sy.fill != 8 {
+            screen_write_clearcharacter(ctx, aw, sy.fill as u32);
         }
 
         let p = &*pr;
         let pcursor = buffer_width(&p.buffer, p.index);
-        let mut pwidth = buffer_width(&p.buffer, p.buffer.len());
-        if p.flags.intersects(prompt_flags::PROMPT_QUOTENEXT) {
-            pwidth += 1;
-        }
-        let offset;
-        if pcursor >= left {
-            // The cursor would be outside the screen so start drawing with it on the right.
-            offset = (pcursor - left) + 1;
-            pwidth = left;
-        } else {
-            offset = 0;
-        }
-        pwidth = pwidth.min(left);
-        *cx = ax + start + pcursor - offset;
 
-        let mut width = 0;
-        for ud in &p.buffer {
-            if !prompt_redraw_quote(p, pcursor, ctx, offset, pwidth, &mut width, &mut gc) {
-                break;
+        if pl.content_width != 0 {
+            screen_write_cursormove(ctx, pl.content_x as i32, py as i32, 0);
+            if pl.label_width != 0 {
+                format_draw(ctx, &raw const gc, pl.label_width, &expanded, null_mut(), 0);
             }
-            if !prompt_redraw_character(ctx, offset, pwidth, &mut width, &mut gc, ud) {
-                break;
-            }
-        }
-        prompt_redraw_quote(p, pcursor, ctx, offset, pwidth, &mut width, &mut gc);
 
-        prompt_draw_complete(p, ctx, ax, aw, *cx, py, &gc);
+            screen_write_cursormove(ctx, pl.input_x as i32, py as i32, 0);
+            let mut width = 0;
+            for ud in &p.buffer {
+                if !prompt_redraw_quote(
+                    p,
+                    pcursor,
+                    pl.input_x,
+                    ctx,
+                    pl.input_offset,
+                    pl.input_width,
+                    &mut width,
+                    &mut gc,
+                ) {
+                    break;
+                }
+                if !prompt_redraw_character(
+                    ctx,
+                    pl.input_offset,
+                    pl.input_width,
+                    &mut width,
+                    &mut gc,
+                    ud,
+                ) {
+                    break;
+                }
+            }
+            prompt_redraw_quote(
+                p,
+                pcursor,
+                pl.input_x,
+                ctx,
+                pl.input_offset,
+                pl.input_width,
+                &mut width,
+                &mut gc,
+            );
+
+            prompt_draw_complete(p, ctx, pl.content_x, pl.content_width, pl.cursor_x, py, &gc);
+        }
     }
 }
 
@@ -1670,11 +1810,6 @@ impl prompt {
     }
 }
 
-/// The width of the prompt string (the part before the text), cut to the area.
-unsafe fn prompt_width(pr: *mut prompt, aw: u32) -> u32 {
-    unsafe { format_width(&prompt_expand(pr)).min(aw) }
-}
-
 /// Move the cursor in the prompt from a mouse position `x`; the prompt is drawn in the area that is
 /// `aw` wide at `ax`. A click on a completion takes it.
 pub unsafe fn prompt_mouse(
@@ -1691,34 +1826,27 @@ pub unsafe fn prompt_mouse(
             return PROMPT_KEY_NOT_HANDLED;
         }
 
-        let start = prompt_width(pr, aw);
-        let left = aw - start;
-        if left == 0 {
+        let (pl, _, _) = prompt_layout(pr, ax, aw);
+
+        if pl.input_width == 0 {
             return PROMPT_KEY_HANDLED;
         }
 
         let p = &mut *pr;
-        let pcursor = buffer_width(&p.buffer, p.index);
         let mut pwidth = buffer_width(&p.buffer, p.buffer.len());
         if p.flags.intersects(prompt_flags::PROMPT_QUOTENEXT) {
             pwidth += 1;
         }
-        let offset = if pcursor >= left {
-            (pcursor - left) + 1
-        } else {
-            0
-        };
 
-        let cx = ax + start + pcursor - offset;
-        let result = p.mouse_complete(x, cx, ax, aw, redraw);
+        let result = p.mouse_complete(x, pl.cursor_x, pl.content_x, pl.content_width, redraw);
         if result != PROMPT_KEY_NOT_HANDLED {
             return result;
         }
 
-        let target = if x <= ax + start {
-            offset
+        let target = if x <= pl.input_x {
+            pl.input_offset
         } else {
-            offset + x - (ax + start)
+            pl.input_offset + x - pl.input_x
         };
         let idx = click_index(&p.buffer, target.min(pwidth));
         if idx == p.index {
@@ -1831,6 +1959,8 @@ mod tests {
             word_separators: CString::new("-/").unwrap(),
             style: gc,
             command_style: gc,
+            style_str: CString::default(),
+            command_style_str: CString::default(),
             cstyle: screen_cursor_style::SCREEN_CURSOR_DEFAULT,
             command_cstyle: screen_cursor_style::SCREEN_CURSOR_DEFAULT,
             ccolour: -1,
