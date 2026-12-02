@@ -14,9 +14,85 @@
 use crate::*;
 use crate::options_::options_get_string_;
 
+/// Set a window fill cell: expand the fill-character format for an inside or an outside cell and
+/// take the first cell of the result, if it is one cell wide.
+unsafe fn window_set_fill_cell(w: *mut window, inside: bool, gc: *mut grid_cell) {
+    unsafe {
+        let mut s = MaybeUninit::<screen>::uninit();
+        let mut ctx = MaybeUninit::<screen_write_ctx>::uninit();
+        let mut new_gc = MaybeUninit::<grid_cell>::uninit();
+
+        memcpy__(gc, &raw const GRID_DEFAULT_CELL);
+        (*gc).attr |= grid_attr::GRID_ATTR_CHARSET;
+        utf8_set(&mut (*gc).data, CELL_BORDERS[cell_type::CELL_NONE as usize]);
+
+        let ft = format_create(
+            null_mut(),
+            null_mut(),
+            (FORMAT_WINDOW | (*w).id) as i32,
+            format_flags::FORMAT_NOJOBS,
+        );
+        format_defaults(ft, null_mut(), None, None, NonNull::new((*w).active));
+        format_add!(ft, "is_inside", "{}", inside as i32);
+        format_add!(ft, "is_outside", "{}", !inside as i32);
+
+        let value = options_get_string_((*w).options, "fill-character");
+        let expanded = format_expand(ft, value);
+        format_free(ft);
+
+        screen_init(s.as_mut_ptr(), 1, 1, 0);
+        screen_write_start(ctx.as_mut_ptr(), s.as_mut_ptr());
+        format_draw(ctx.as_mut_ptr(), &raw const GRID_DEFAULT_CELL, 1, &cstr_to_str(expanded), null_mut(), 0);
+        screen_write_stop(ctx.as_mut_ptr());
+        free_(expanded);
+
+        grid_view_get_cell((*s.as_ptr()).grid, 0, 0, new_gc.as_mut_ptr());
+        if (*new_gc.as_ptr()).data.width == 1 {
+            memcpy__(gc, new_gc.as_ptr());
+        }
+        screen_free(s.as_mut_ptr());
+    }
+}
+
+/// Set the window fill cells.
+pub unsafe fn window_set_fill_cells(w: *mut window) {
+    unsafe {
+        window_set_fill_cell(w, true, &raw mut (*w).inside_cell);
+        window_set_fill_cell(w, false, &raw mut (*w).outside_cell);
+    }
+}
+
+/// Merge a window fill cell over an existing style.
+unsafe fn window_copy_fill_cell(gc: *mut grid_cell, fill: *const grid_cell) {
+    unsafe {
+        utf8_copy(&mut (*gc).data, &(*fill).data);
+        (*gc).attr |= (*fill).attr;
+        (*gc).flags |= (*fill).flags;
+        if (*fill).fg != 8 {
+            (*gc).fg = (*fill).fg;
+        }
+        if (*fill).bg != 8 {
+            (*gc).bg = (*fill).bg;
+        }
+        if (*fill).us != 8 {
+            (*gc).us = (*fill).us;
+        }
+    }
+}
+
+/// Get the window fill cell.
+pub unsafe fn window_get_fill_cell(w: *mut window, inside: bool, gc: *mut grid_cell) {
+    unsafe {
+        if inside {
+            window_copy_fill_cell(gc, &raw const (*w).inside_cell);
+        } else {
+            window_copy_fill_cell(gc, &raw const (*w).outside_cell);
+        }
+    }
+}
+
 /// Get cell border character.
 pub unsafe fn window_get_border_cell(
-    w: *mut window,
     wp: *mut window_pane,
     pane_lines: pane_lines,
     cell_type: cell_type,
@@ -24,11 +100,6 @@ pub unsafe fn window_get_border_cell(
 ) {
     unsafe {
         let mut idx: u32 = 0;
-
-        if cell_type == cell_type::CELL_NONE && !(*w).fill_character.is_null() {
-            utf8_copy(&mut (*gc).data, (*w).fill_character);
-            return;
-        }
 
         match pane_lines {
             pane_lines::PANE_LINES_NUMBER => {
@@ -80,7 +151,7 @@ pub unsafe fn window_pane_get_border_cell(
     unsafe {
         let pane_lines = window_pane_get_pane_lines(wp);
 
-        window_get_border_cell((*wp).window, wp, pane_lines, cell_type, gc);
+        window_get_border_cell(wp, pane_lines, cell_type, gc);
     }
 }
 
@@ -163,7 +234,7 @@ pub unsafe fn window_make_pane_status(
         let mut idx = 0;
         for i in 0..width {
             let cell_type = redraw_get_status_border_cell_type(spans, &mut idx, i);
-            window_get_border_cell((*wp).window, wp, pane_lines, cell_type, &raw mut gc);
+            window_get_border_cell(wp, pane_lines, cell_type, &raw mut gc);
             screen_write_cell(ctx.as_mut_ptr(), &raw const gc);
         }
         gc.attr &= !grid_attr::GRID_ATTR_CHARSET;

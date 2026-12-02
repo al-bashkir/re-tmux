@@ -1545,7 +1545,7 @@ pub unsafe fn options_push_changes(name: &str) {
 
         if name == "fill-character" {
             for w in rb_foreach(&raw mut WINDOWS) {
-                window_set_fill_character(w);
+                window_set_fill_cells(w.as_ptr());
             }
         }
 

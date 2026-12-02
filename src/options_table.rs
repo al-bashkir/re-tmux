@@ -1562,8 +1562,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 270] = [
         name: "fill-character",
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_WINDOW,
-        default_str: Some(""),
-        text: c!("Character used to fill unused parts of window."),
+        default_str: Some("#{?is_inside,#[bg=themedarkgrey] ,#[fg=themelightgrey]#[acs]~}"),
+        text: c!("Format used to fill unused parts of window."),
         ..options_table_entry::const_default()
     },
     options_table_entry {

@@ -233,6 +233,7 @@ pub unsafe fn spawn_window(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut 
                     .into_raw()
                     .cast();
             }
+            window_set_fill_cells(w);
         }
 
         // Switch to the new window if required.

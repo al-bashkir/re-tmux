@@ -1586,7 +1586,8 @@ struct window {
     sb: i32,
     sb_pos: i32,
 
-    fill_character: *mut utf8_data,
+    inside_cell: grid_cell,
+    outside_cell: grid_cell,
     flags: window_flag,
 
     alerts_queued: i32,

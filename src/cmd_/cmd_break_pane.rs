@@ -185,6 +185,7 @@ pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
             (*w).name = xstrdup__(&clean_name(name, false).unwrap_or_default());
             options_set_number((*w).options, "automatic-rename", 0);
         }
+        window_set_fill_cells(w);
 
         if idx == -1 {
             idx = -1 - options_get_number___::<i32>(&*(*dst_s).options, "base-index");
