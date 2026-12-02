@@ -876,6 +876,12 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
                 return;
             }
 
+            let w = mtd.width;
+            let h = mtd.height;
+            if w == 0 || h == 0 {
+                return;
+            }
+
             memcpy__(&raw mut gc0, &raw const GRID_DEFAULT_CELL);
             memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
             style_apply(&raw mut gc, oo, c!("tree-mode-selection-style"), null_mut());
@@ -884,9 +890,6 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
 
             let dfg = gc.fg;
             let dfg0 = gc0.fg;
-
-            let w = mtd.width;
-            let h = mtd.height;
 
             screen_write_start(&raw mut ctx, s);
             screen_write_clearscreen(&raw mut ctx, 8);
