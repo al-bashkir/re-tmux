@@ -489,7 +489,7 @@ pub unsafe fn status_message_redraw(c: *mut client) -> i32 {
         let s = (*c).session;
         // size_t len;
         // u_int lines, offset, messageline;
-        let gc: grid_cell = GRID_DEFAULT_CELL;
+        let mut gc: grid_cell = zeroed();
 
         if (*c).tty.sx == 0 || (*c).tty.sy == 0 {
             return 0;
@@ -510,6 +510,7 @@ pub unsafe fn status_message_redraw(c: *mut client) -> i32 {
         let (ax, aw) = status_message_area(c);
 
         let ft = format_create_defaults(null_mut(), c, null_mut(), null_mut(), null_mut());
+        style_apply(&raw mut gc, (*s).options, c!("message-style"), ft);
 
         // Set #{message} in the format tree. If styles should be ignored in the message
         // content, escape # characters so format_draw treats them as literal text.
