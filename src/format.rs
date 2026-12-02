@@ -1508,7 +1508,7 @@ pub unsafe fn format_cb_client_cell_width(ft: *mut format_tree) -> format_table_
     }
 }
 
-/// Callback for client_colours.
+/// Callback for `client_colours`.
 pub unsafe fn format_cb_client_colours(ft: *mut format_tree) -> format_table_type {
     unsafe {
         if (*ft).c.is_null() || !(*(*ft).c).tty.flags.intersects(tty_flags::TTY_STARTED) {
