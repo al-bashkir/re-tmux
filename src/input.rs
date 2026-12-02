@@ -3315,7 +3315,7 @@ unsafe fn input_osc_133(ictx: *mut input_ctx, p: *const u8) {
         let line = (*(*ictx).ctx.s).cy + (*gd).hsize;
         let mut gl = null_mut();
 
-        if line <= (*gd).hsize + (*gd).sy - 1 {
+        if line < (*gd).hsize + (*gd).sy {
             gl = grid_get_line(gd, line);
         }
 
@@ -3339,16 +3339,15 @@ unsafe fn input_osc_133(ictx: *mut input_ctx, p: *const u8) {
                     (*wp).cmd_status = -1;
                 }
             }
-            b'D' => {
-                if !wp.is_null() {
-                    (*wp).cmd_end_time = libc::time(null_mut());
-                    (*wp).flags &= !window_pane_flags::PANE_CMDRUNNING;
-                    (*wp).cmd_status = -1;
-                    if *p.add(1) == b';' && *p.add(2) != b'\0' {
-                        if let Ok(status) = strtonum(p.add(2), 0, i32::MAX) {
-                            (*wp).cmd_status = status;
-                        }
-                    }
+            b'D' if !wp.is_null() => {
+                (*wp).cmd_end_time = libc::time(null_mut());
+                (*wp).flags &= !window_pane_flags::PANE_CMDRUNNING;
+                (*wp).cmd_status = -1;
+                if *p.add(1) == b';'
+                    && *p.add(2) != b'\0'
+                    && let Ok(status) = strtonum(p.add(2), 0, i32::MAX)
+                {
+                    (*wp).cmd_status = status;
                 }
             }
             _ => (),
