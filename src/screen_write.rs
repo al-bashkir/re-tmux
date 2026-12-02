@@ -1741,7 +1741,10 @@ pub unsafe fn screen_write_clearline(ctx: *mut screen_write_ctx, bg: u32) {
             }
         }
 
+        let flags = (*gl).flags & (grid_line_flag::START_PROMPT | grid_line_flag::START_OUTPUT);
         grid_view_clear((*s).grid, 0, (*s).cy, sx, 1, bg);
+        let gl = grid_get_line((*s).grid, (*(*s).grid).hsize + (*s).cy);
+        (*gl).flags |= flags;
 
         screen_write_collect_clear(ctx, (*s).cy, 1);
         (*ci).x = 0;
