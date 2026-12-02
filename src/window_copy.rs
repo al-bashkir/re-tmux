@@ -6055,7 +6055,8 @@ pub unsafe fn window_copy_write_lines(
     ny: u32,
 ) {
     unsafe {
-        for yy in py..(py + ny) {
+        // C counts in u_int: a count that wraps the end gives no lines.
+        for yy in py..py.wrapping_add(ny) {
             window_copy_write_line(wme, ctx, yy);
         }
     }
@@ -7645,7 +7646,7 @@ pub unsafe fn window_copy_scroll_up(wme: *mut window_mode_entry, mut ny: u32) {
             screen_write_start(&raw mut ctx, &raw mut (*data).screen);
             screen_write_cursormove(&raw mut ctx, 0, 0, 0);
             screen_write_deleteline(&raw mut ctx, ny, 8);
-            window_copy_write_lines(wme, &raw mut ctx, screen_size_y(s) - ny, ny);
+            window_copy_write_lines(wme, &raw mut ctx, screen_size_y(s).wrapping_sub(ny), ny);
             window_copy_write_line(wme, &raw mut ctx, 0);
             if screen_size_y(s) > 1 {
                 window_copy_write_line(wme, &raw mut ctx, 1);
@@ -7675,7 +7676,7 @@ pub unsafe fn window_copy_scroll_up(wme: *mut window_mode_entry, mut ny: u32) {
         }
         screen_write_cursormove(&raw mut ctx, 0, 0, 0);
         screen_write_deleteline(&raw mut ctx, ny, 8);
-        window_copy_write_lines(wme, &raw mut ctx, screen_size_y(s) - ny, ny);
+        window_copy_write_lines(wme, &raw mut ctx, screen_size_y(s).wrapping_sub(ny), ny);
         window_copy_write_line(wme, &raw mut ctx, 0);
         if screen_size_y(s) > 1 {
             window_copy_write_line(wme, &raw mut ctx, 1);
