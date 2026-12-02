@@ -94,6 +94,7 @@ pub unsafe fn cmd_run_shell_print(job: *mut job, msg: *const u8) {
                 &raw const WINDOW_VIEW_MODE,
                 null_mut(),
                 null_mut(),
+                null_mut(),
             );
         }
         window_copy_add!(wp, 1, "{}", _s(msg));

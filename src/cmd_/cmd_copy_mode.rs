@@ -72,6 +72,7 @@ unsafe fn cmd_copy_mode_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
                 wp,
                 null_mut(),
                 &raw const WINDOW_CLOCK_MODE,
+                item,
                 null_mut(),
                 null_mut(),
             );
@@ -84,7 +85,7 @@ unsafe fn cmd_copy_mode_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
             wp
         };
         let line_numbers = event.is_null() || !KEYC_IS_MOUSE((*event).key);
-        if window_pane_set_mode(wp, swp, &raw const WINDOW_COPY_MODE, null_mut(), args) == 0 {
+        if window_pane_set_mode(wp, swp, &raw const WINDOW_COPY_MODE, item, null_mut(), args) == 0 {
             window_copy_set_line_numbers(wp, line_numbers);
             if args_has(args, 'M') {
                 window_copy_start_drag(c, &raw mut (*event).m);

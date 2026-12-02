@@ -1641,6 +1641,7 @@ pub unsafe fn window_pane_set_mode(
     wp: *mut window_pane,
     swp: *mut window_pane,
     mode: *const window_mode,
+    item: *mut cmdq_item,
     fs: *mut cmd_find_state,
     args: *mut args,
 ) -> i32 {
@@ -1670,7 +1671,7 @@ pub unsafe fn window_pane_set_mode(
             (*wme).mode = mode;
             (*wme).prefix = 1;
             tailq_insert_head(&raw mut (*wp).modes, wme);
-            (*wme).screen = ((*(*wme).mode).init)(NonNull::new_unchecked(wme), fs, args);
+            (*wme).screen = ((*(*wme).mode).init)(NonNull::new_unchecked(wme), item, fs, args);
         }
         (*wme).kill = !args.is_null() && args_has(args, 'k');
         (*wp).screen = (*wme).screen;

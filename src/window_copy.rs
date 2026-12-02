@@ -510,6 +510,7 @@ pub unsafe fn window_copy_common_init(wme: *mut window_mode_entry) -> *mut windo
 
 pub unsafe fn window_copy_init(
     wme: NonNull<window_mode_entry>,
+    _item: *mut cmdq_item,
     _fs: *mut cmd_find_state,
     args: *mut args,
 ) -> *mut screen {
@@ -575,6 +576,7 @@ pub unsafe fn window_copy_init(
 
 pub unsafe fn window_copy_view_init(
     wme: NonNull<window_mode_entry>,
+    _item: *mut cmdq_item,
     _fs: *mut cmd_find_state,
     _args: *mut args,
 ) -> *mut screen {

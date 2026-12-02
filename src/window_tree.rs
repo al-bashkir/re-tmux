@@ -1252,6 +1252,7 @@ fn window_tree_sort(sort_crit: &mut sort_criteria) {
 
 unsafe fn window_tree_init(
     wme: NonNull<window_mode_entry>,
+    _item: *mut cmdq_item,
     fs: *mut cmd_find_state,
     args: *mut args,
 ) -> *mut screen {

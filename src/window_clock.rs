@@ -190,6 +190,7 @@ pub unsafe extern "C-unwind" fn window_clock_timer_callback(
 
 pub unsafe fn window_clock_init(
     wme: NonNull<window_mode_entry>,
+    _item: *mut cmdq_item,
     _fs: *mut cmd_find_state,
     _args: *mut args,
 ) -> *mut screen {

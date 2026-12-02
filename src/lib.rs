@@ -1250,7 +1250,12 @@ struct window_mode {
     name: &'static str,
     default_format: Option<&'static str>,
 
-    init: unsafe fn(NonNull<window_mode_entry>, *mut cmd_find_state, *mut args) -> *mut screen,
+    init: unsafe fn(
+        NonNull<window_mode_entry>,
+        *mut cmdq_item,
+        *mut cmd_find_state,
+        *mut args,
+    ) -> *mut screen,
     free: unsafe fn(NonNull<window_mode_entry>),
     resize: unsafe fn(NonNull<window_mode_entry>, u32, u32),
     update: Option<unsafe fn(NonNull<window_mode_entry>)>,

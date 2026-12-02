@@ -137,6 +137,7 @@ unsafe fn cmd_find_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
             wp,
             null_mut(),
             &raw const WINDOW_TREE_MODE,
+            item,
             target,
             new_args,
         );

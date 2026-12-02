@@ -120,7 +120,7 @@ unsafe fn cmd_choose_tree_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
             &raw const WINDOW_TREE_MODE
         };
 
-        window_pane_set_mode(wp, null_mut(), mode, target, args);
+        window_pane_set_mode(wp, null_mut(), mode, item, target, args);
         cmd_retval::CMD_RETURN_NORMAL
     }
 }

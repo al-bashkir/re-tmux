@@ -291,6 +291,7 @@ pub unsafe fn cfg_show_causes(mut s: *mut session) {
                 &raw const WINDOW_VIEW_MODE,
                 null_mut(),
                 null_mut(),
+                null_mut(),
             );
         }
         for cause in CFG_CAUSES.lock().unwrap().drain(..) {

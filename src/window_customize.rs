@@ -1722,6 +1722,7 @@ fn window_customize_help() -> (u32, &'static str, &'static [&'static str]) {
 
 pub unsafe fn window_customize_init(
     wme: NonNull<window_mode_entry>,
+    _item: *mut cmdq_item,
     fs: *mut cmd_find_state,
     args: *mut args,
 ) -> *mut screen {

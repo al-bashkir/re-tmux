@@ -3469,6 +3469,7 @@ pub unsafe fn server_client_print(c: *mut client, parse: i32, evb: *mut evbuffer
                     &raw const WINDOW_VIEW_MODE,
                     null_mut(),
                     null_mut(),
+                    null_mut(),
                 );
             }
             if parse != 0 {
