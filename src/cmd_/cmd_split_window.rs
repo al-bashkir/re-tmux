@@ -127,8 +127,11 @@ unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         let mut cause = null_mut();
         let count = args_count(args);
 
-        let is_floating =
-            std::ptr::eq(cmd_get_entry(self_), &CMD_NEW_PANE_ENTRY) && !args_has(args, 'L');
+        let is_floating = if std::ptr::eq(cmd_get_entry(self_), &CMD_NEW_PANE_ENTRY) {
+            !args_has(args, 'L')
+        } else {
+            window_pane_is_floating(wp)
+        };
 
         let mut flags = if is_floating {
             spawn_flags::SPAWN_FLOATING
