@@ -2090,12 +2090,7 @@ unsafe fn input_csi_dispatch_rm_private(ictx: *mut input_ctx) {
                     }
                 }
                 // Synchronized output.
-                2026 => {
-                    screen_write_stop_sync((*ictx).wp);
-                    if !(*ictx).wp.is_null() {
-                        (*(*ictx).wp).flags |= window_pane_flags::PANE_REDRAW;
-                    }
-                }
+                2026 => screen_write_stop_sync((*ictx).wp),
                 _ => log_debug!(
                     "{}: unknown '{}'",
                     "input_csi_dispatch_rm_private",

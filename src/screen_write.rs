@@ -1235,6 +1235,8 @@ pub unsafe fn screen_write_stop_sync(wp: *mut window_pane) {
         }
         (*wp).base.mode &= !mode_flag::MODE_SYNC;
 
+        (*wp).flags |= window_pane_flags::PANE_REDRAW;
+
         log_debug!("screen_write_stop_sync: %{} stopped sync mode", (*wp).id);
     }
 }
