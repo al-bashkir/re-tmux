@@ -881,7 +881,17 @@ pub unsafe fn cmdq_error_(item: *mut cmdq_item, args: std::fmt::Arguments) {
 
         if c.is_null() {
             cmd_get_source(cmd, &raw mut file, &line);
-            cfg_add_cause!("{}:{}: {}", _s(file), line.into_inner(), _s(msg));
+            if !CFG_FINISHED.load(atomic::Ordering::Acquire) {
+                if !file.is_null() {
+                    cfg_add_cause!("{}:{}: {}", _s(file), line.into_inner(), _s(msg));
+                } else {
+                    cfg_add_cause!("{}", _s(msg));
+                }
+            } else if !file.is_null() {
+                server_add_message!("message: {}:{}: {}", _s(file), line.into_inner(), _s(msg));
+            } else {
+                server_add_message!("message: {}", _s(msg));
+            }
         } else if (*c).session.is_null() || (*c).flags.intersects(client_flag::CONTROL) {
             server_add_message!("{} message: {}", _s((*c).name), _s(msg));
             if !(*c).flags.intersects(client_flag::UTF8) {
