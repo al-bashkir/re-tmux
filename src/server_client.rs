@@ -2981,10 +2981,14 @@ pub unsafe fn server_client_dispatch(imsg: *mut imsg, arg: *mut c_void) {
                         break 'bad;
                     }
                 }
-                msgtype::MSG_WRITE_READY | msgtype::MSG_READ | msgtype::MSG_READ_DONE => {
+                msgtype::MSG_WRITE_READY
+                | msgtype::MSG_WRITE_DONE
+                | msgtype::MSG_READ
+                | msgtype::MSG_READ_DONE => {
                     let files = &raw mut (*c).files;
                     let error = match type_ {
                         msgtype::MSG_WRITE_READY => file_write_ready(files, imsg),
+                        msgtype::MSG_WRITE_DONE => file_write_done(files, imsg),
                         msgtype::MSG_READ => file_read_data(files, imsg),
                         _ => file_read_done(files, imsg),
                     };

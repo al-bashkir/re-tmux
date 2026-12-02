@@ -562,7 +562,9 @@ pub unsafe fn file_push(cf: *mut client_file) {
                 &raw const close as *const c_void,
                 size_of::<msg_write_close>(),
             );
-            file_fire_done(cf);
+            if (*cf).c.is_null() || !(*(*cf).c).flags.intersects(client_flag::WRITE_ACK) {
+                file_fire_done(cf);
+            }
         }
     }
 }
@@ -587,15 +589,58 @@ pub unsafe fn file_write_left(files: *mut client_files) -> c_int {
     (waiting != 0) as i32
 }
 
+/// Finish writing a client file: close it, tell the server how it went and free it.
+unsafe fn file_write_finished(cf: *mut client_file) {
+    unsafe {
+        if !(*cf).event.is_null() {
+            bufferevent_free((*cf).event);
+            (*cf).event = null_mut();
+        }
+        if (*cf).fd != -1 {
+            if close((*cf).fd) != 0 && (*cf).error == 0 {
+                (*cf).error = errno!();
+            }
+            (*cf).fd = -1;
+        }
+
+        let msg = msg_write_done {
+            stream: (*cf).stream,
+            error: (*cf).error,
+        };
+        proc_send(
+            (*cf).peer,
+            msgtype::MSG_WRITE_DONE,
+            -1,
+            &raw const msg as *const c_void,
+            size_of::<msg_write_done>(),
+        );
+
+        if let Some(cb) = (*cf).cb {
+            cb(null_mut(), null_mut(), 0, -1, null_mut(), (*cf).data);
+        }
+        file_free(cf);
+    }
+}
+
 pub unsafe extern "C-unwind" fn file_write_error_callback(
     _bev: *mut bufferevent,
-    _what: i16,
+    what: i16,
     arg: *mut c_void,
 ) {
     unsafe {
         let cf = arg as *mut client_file;
 
+        let mut error = if what & EVBUFFER_ERROR != 0 {
+            errno!()
+        } else {
+            EIO
+        };
+        if error == 0 {
+            error = EIO;
+        }
+
         log_debug!("write error file {}", (*cf).stream);
+        (*cf).error = error;
 
         bufferevent_free((*cf).event);
         (*cf).event = null_mut();
@@ -603,7 +648,9 @@ pub unsafe extern "C-unwind" fn file_write_error_callback(
         close((*cf).fd);
         (*cf).fd = -1;
 
-        if let Some(cb) = (*cf).cb {
+        if (*cf).closed != 0 {
+            file_write_finished(cf);
+        } else if let Some(cb) = (*cf).cb {
             cb(null_mut(), null_mut(), 0, -1, null_mut(), (*cf).data);
         }
     }
@@ -615,15 +662,10 @@ pub unsafe extern "C-unwind" fn file_write_callback(_bev: *mut bufferevent, arg:
 
         log_debug!("write check file {}", (*cf).stream);
 
-        if let Some(cb) = (*cf).cb {
-            cb(null_mut(), null_mut(), 0, -1, null_mut(), (*cf).data);
-        }
-
         if (*cf).closed != 0 && EVBUFFER_LENGTH((*(*cf).event).output) == 0 {
-            bufferevent_free((*cf).event);
-            close((*cf).fd);
-            rb_remove((*cf).tree, cf);
-            file_free(cf);
+            file_write_finished(cf);
+        } else if let Some(cb) = (*cf).cb {
+            cb(null_mut(), null_mut(), 0, -1, null_mut(), (*cf).data);
         }
     }
 }
@@ -754,16 +796,10 @@ pub unsafe fn file_write_close(files: *mut client_files, imsg: *mut imsg) {
             fatalx("unknown stream number");
         }
         log_debug!("close file {}", (*cf).stream);
+        (*cf).closed = 1;
 
         if (*cf).event.is_null() || EVBUFFER_LENGTH((*(*cf).event).output) == 0 {
-            if !(*cf).event.is_null() {
-                bufferevent_free((*cf).event);
-            }
-            if (*cf).fd != -1 {
-                close((*cf).fd);
-            }
-            rb_remove(files, cf);
-            file_free(cf);
+            file_write_finished(cf);
         }
     }
 }
@@ -972,6 +1008,32 @@ pub unsafe fn file_write_ready(files: *mut client_files, imsg: *mut imsg) -> i32
         } else {
             file_push(cf);
         }
+        0
+    }
+}
+
+/// Handle a write done message (server). Returns -1 if the message is not valid.
+pub unsafe fn file_write_done(files: *mut client_files, imsg: *mut imsg) -> i32 {
+    unsafe {
+        let msg = (*imsg).data as *mut msg_write_done;
+        let msglen = (*imsg).hdr.len as usize - IMSG_HEADER_SIZE;
+        let mut find = MaybeUninit::<client_file>::uninit();
+
+        if msglen != size_of::<msg_write_done>() {
+            return -1;
+        }
+        (*find.as_mut_ptr()).stream = (*msg).stream;
+        let cf = rb_find(files, find.as_mut_ptr());
+        if cf.is_null() {
+            return 0;
+        }
+        if (*cf).c.is_null() || !(*(*cf).c).flags.intersects(client_flag::WRITE_ACK) {
+            return 0;
+        }
+
+        log_debug!("file {} write done", (*cf).stream);
+        (*cf).error = (*msg).error;
+        file_fire_done(cf);
         0
     }
 }

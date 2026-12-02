@@ -2551,6 +2551,7 @@ bitflags::bitflags! {
         const WINDOWSIZECHANGED  = 0x0400000000u64;
         const BRACKETPASTING     = 0x1000000000u64;
         const ASSUMEPASTING      = 0x2000000000u64;
+        const WRITE_ACK          = 0x4000000000u64;
         const NO_DETACH_ON_DESTROY = 0x8000000000u64;
     }
 }

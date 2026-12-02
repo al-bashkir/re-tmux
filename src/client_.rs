@@ -261,7 +261,7 @@ pub unsafe extern "C-unwind" fn client_main(
         CLIENT_PROC = proc_start(c"client");
         proc_set_signals(CLIENT_PROC, Some(client_signal));
 
-        CLIENT_FLAGS = flags;
+        CLIENT_FLAGS = flags | client_flag::WRITE_ACK;
         log_debug!(
             "flags are {:#x}",
             (*&raw mut CLIENT_FLAGS).bits() as c_ulonglong
