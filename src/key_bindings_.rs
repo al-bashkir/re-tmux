@@ -364,7 +364,7 @@ unsafe fn key_bindings_init_done(_item: *mut cmdq_item, _data: *mut c_void) -> c
 
 pub unsafe fn key_bindings_init() {
     #[rustfmt::skip]
-    static DEFAULTS: [&str; 285] = [
+    static DEFAULTS: [&str; 300] = [
         // Prefix keys.
         "bind -N 'Send the prefix key' C-b { send-prefix }",
         "bind -N 'Rotate through the panes' C-o { rotate-window }",
@@ -424,10 +424,8 @@ pub unsafe fn key_bindings_init() {
         "bind -N 'Choose a window from a list' w { choose-tree -Zw }",
         "bind -N 'Kill the active pane' x { confirm-before -p\"kill-pane #P? (y/n)\" kill-pane }",
         "bind -N 'Zoom the active pane' z { resize-pane -Z }",
-        "bind -N 'Move pane to top-left corner' '{' { resize-pane -x50% -y50%; move-pane -P top-left }",
-        "bind -N 'Move pane to top-right corner' '}' { resize-pane -x50% -y50%; move-pane -P top-right }",
-        "bind -N 'Move pane to bottom-left corner' 'M-{' { resize-pane -x50% -y50%; move-pane -P bottom-left }",
-        "bind -N 'Move pane to bottom-right corner' 'M-}' { resize-pane -x50% -y50%; move-pane -P bottom-right }",
+        "bind -N 'Swap the active pane with the pane above' '{' { swap-pane -U }",
+        "bind -N 'Swap the active pane with the pane below' '}' { swap-pane -D }",
         "bind -N 'Show messages' '~' { show-messages }",
         "bind -N 'Enter copy mode and scroll up' PPage { copy-mode -u }",
         "bind -N 'Select the pane above the active pane' -r Up { select-pane -U }",
@@ -457,6 +455,24 @@ pub unsafe fn key_bindings_init() {
         "bind -N 'Resize the pane down' -r C-Down { resize-pane -D }",
         "bind -N 'Resize the pane left' -r C-Left if -F '#{?floating_pane_flag}' { resizep -R-1 } { resize-pane -L }",
         "bind -N 'Resize the pane right' -r C-Right { resize-pane -R }",
+        /* Floating pane movement. */
+        "bind -N 'Move a floating pane' g { switch-client -Tmove }",
+        "bind -Tmove -N 'Move pane to top-left corner' 1 { move-pane -P top-left }",
+        "bind -Tmove -N 'Move pane to top-right corner' 2 { move-pane -P top-right }",
+        "bind -Tmove -N 'Move pane to bottom-left corner' 3 { move-pane -P bottom-left }",
+        "bind -Tmove -N 'Move pane to bottom-right corner' 4 { move-pane -P bottom-right }",
+        "bind -Tmove -N 'Move pane to top-left corner and resize' M-1 { resize-pane -x50% -y50%; move-pane -P top-left }",
+        "bind -Tmove -N 'Move pane to top-right corner and resize' M-2 { resize-pane -x50% -y50%; move-pane -P top-right }",
+        "bind -Tmove -N 'Move pane to bottom-left corner and resize' M-3 { resize-pane -x50% -y50%; move-pane -P bottom-left }",
+        "bind -Tmove -N 'Move pane to bottom-right corner and resize' M-4 { resize-pane -x50% -y50%; move-pane -P bottom-right }",
+        "bind -Tmove -N 'Move pane to top' 'Up' { move-pane -P top-centre }",
+        "bind -Tmove -N 'Move pane to bottom' 'Down' { move-pane -P bottom-centre  }",
+        "bind -Tmove -N 'Move pane to left' 'Left' { move-pane -P centre-left }",
+        "bind -Tmove -N 'Move pane to right' 'Right' { move-pane -P centre-right }",
+        "bind -Tmove -N 'Move pane to top and resize' 'M-Up' { resizep -x100% -y50%; move-pane -P top-centre }",
+        "bind -Tmove -N 'Move pane to bottom and resize' 'M-Down' { resizep -x100% -y50%; move-pane -P bottom-centre  }",
+        "bind -Tmove -N 'Move pane to left and resize' 'M-Left' { resizep -x50% -y100%; move-pane -P centre-left }",
+        "bind -Tmove -N 'Move pane to right and resize' 'M-Right' { resizep -x50% -y100%; move-pane -P centre-right }",
         /* Menu keys */
         concat!( "bind -N 'Display window menu' < { display-menu -xW -yW -T '#[align=centre]#{window_index}:#{window_name}' ", DEFAULT_WINDOW_MENU!(), " }"),
         concat!( "bind -N 'Display pane menu' > { display-menu -xP -yP -T '#[align=centre]#{pane_index} ", "(#{pane_id})' ", DEFAULT_PANE_MENU!(), " }"),
