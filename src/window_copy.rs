@@ -5659,6 +5659,7 @@ pub unsafe fn window_copy_update_style(
     mgc: *const grid_cell,
     cgc: *const grid_cell,
     mkgc: *const grid_cell,
+    clgc: *const grid_cell,
 ) {
     unsafe {
         let wp: *mut window_pane = (*wme).wp;
@@ -5667,6 +5668,17 @@ pub unsafe fn window_copy_update_style(
         let mut end: u32 = 0;
         let mut inv = 0;
         let mut found = 0;
+
+        let cy = screen_hsize((*data).backing) - (*data).oy + (*data).cy;
+        if fy == cy {
+            if (*clgc).fg != 8 {
+                (*gc).fg = (*clgc).fg;
+            }
+            if (*clgc).bg != 8 {
+                (*gc).bg = (*clgc).bg;
+            }
+            (*gc).attr |= (*clgc).attr;
+        }
 
         if (*data).showmark != 0 && fy == (*data).my {
             (*gc).attr = (*mkgc).attr;
@@ -5695,7 +5707,6 @@ pub unsafe fn window_copy_update_style(
             return;
         }
 
-        let cy = screen_hsize((*data).backing) - (*data).oy + (*data).cy;
         if let Ok(mut cursor) = window_copy_search_mark_at(data, (*data).cx, cy) {
             let keys =
                 modekey::try_from(options_get_number_((*(*wp).window).options, "mode-keys") as i32);
@@ -5744,6 +5755,7 @@ pub unsafe fn window_copy_write_one(
     mgc: *const grid_cell,
     cgc: *const grid_cell,
     mkgc: *const grid_cell,
+    clgc: *const grid_cell,
 ) {
     unsafe {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
@@ -5754,7 +5766,7 @@ pub unsafe fn window_copy_write_one(
         for fx in 0..nx {
             grid_get_cell(gd, fx, fy, &raw mut gc);
             if fx + gc.data.width as u32 <= nx {
-                window_copy_update_style(wme, fx, fy, &raw mut gc, mgc, cgc, mkgc);
+                window_copy_update_style(wme, fx, fy, &raw mut gc, mgc, cgc, mkgc, clgc);
                 if gc.flags.intersects(grid_flag::PADDING) {
                     // The padding cell is drawn as a space only if the character before it did
                     // not move the cursor past it.
@@ -5823,6 +5835,15 @@ unsafe fn window_copy_line_number_is_absolute(wme: *mut window_mode_entry) -> bo
 unsafe fn window_copy_line_numbers_active(wme: *mut window_mode_entry) -> bool {
     unsafe {
         window_copy_line_number_mode(wme) != window_copy_line_numbers::WINDOW_COPY_LINE_NUMBERS_OFF
+    }
+}
+
+/// Does copy mode style the line with the cursor?
+unsafe fn window_copy_cursor_line_active(wme: *mut window_mode_entry) -> bool {
+    unsafe {
+        let oo: *mut options = (*(*(*wme).wp).window).options;
+
+        cstr_to_str(options_get_string_(oo, "copy-mode-current-line-style")) != "default"
     }
 }
 
@@ -5965,6 +5986,7 @@ pub unsafe fn window_copy_write_line(
         let mut mgc: grid_cell = zeroed();
         let mut cgc: grid_cell = zeroed();
         let mut mkgc: grid_cell = zeroed();
+        let mut clgc: grid_cell = zeroed();
         let mut ln_gc: grid_cell = zeroed();
         let mut cur_ln_gc: grid_cell = zeroed();
         let sx = screen_size_x(s);
@@ -5989,6 +6011,8 @@ pub unsafe fn window_copy_write_line(
         cgc.flags |= grid_flag::NOPALETTE;
         style_apply(&raw mut mkgc, oo, c!("copy-mode-mark-style"), ft);
         mkgc.flags |= grid_flag::NOPALETTE;
+        style_apply(&raw mut clgc, oo, c!("copy-mode-current-line-style"), ft);
+        clgc.flags |= grid_flag::NOPALETTE;
         if width != 0 {
             use window_copy_line_numbers::*;
 
@@ -6034,6 +6058,7 @@ pub unsafe fn window_copy_write_line(
             &raw mut mgc,
             &raw mut cgc,
             &raw mut mkgc,
+            &raw mut clgc,
         );
 
         if py == 0 && (*s).rupper < (*s).rlower && !(*data).hide_position {
@@ -6310,6 +6335,11 @@ pub unsafe fn window_copy_update_cursor(wme: *mut window_mode_entry, mut cx: u32
                 0,
             );
             screen_write_stop(&raw mut ctx);
+            return;
+        }
+        if old_cy != (*data).cy && window_copy_cursor_line_active(wme) {
+            window_copy_redraw_lines(wme, old_cy, 1);
+            window_copy_redraw_lines(wme, (*data).cy, 1);
             return;
         }
         if old_cx == screen_size_x(s) {
@@ -7657,6 +7687,10 @@ pub unsafe fn window_copy_scroll_up(wme: *mut window_mode_entry, mut ny: u32) {
             window_copy_search_marks(wme, null_mut(), (*data).searchregex, 1);
         }
         window_copy_update_selection_view(wme, 0, 0);
+        if window_copy_cursor_line_active(wme) {
+            window_copy_redraw_screen(wme);
+            return;
+        }
         if window_copy_line_numbers_active(wme) {
             if window_copy_line_number_mode(wme)
                 != window_copy_line_numbers::WINDOW_COPY_LINE_NUMBERS_ABSOLUTE
@@ -7743,6 +7777,10 @@ pub unsafe fn window_copy_scroll_down(wme: *mut window_mode_entry, mut ny: u32) 
             window_copy_search_marks(wme, null_mut(), (*data).searchregex, 1);
         }
         window_copy_update_selection_view(wme, 0, 0);
+        if window_copy_cursor_line_active(wme) {
+            window_copy_redraw_screen(wme);
+            return;
+        }
         if window_copy_line_numbers_active(wme) {
             if window_copy_line_number_mode(wme)
                 != window_copy_line_numbers::WINDOW_COPY_LINE_NUMBERS_ABSOLUTE
