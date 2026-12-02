@@ -18,7 +18,7 @@ use std::{
 
 use crate::{
     compat::{reallocarray::reallocarray, recallocarray::recallocarray},
-    fatalx,
+    fatal, fatalx,
 };
 
 pub fn xmalloc(size: usize) -> NonNull<c_void> {
@@ -36,8 +36,11 @@ pub fn xmalloc(size: usize) -> NonNull<c_void> {
 pub fn xcalloc(nmemb: usize, size: usize) -> NonNull<c_void> {
     debug_assert!(size != 0 && nmemb != 0, "xcalloc: zero size");
 
+    if nmemb != 0 && usize::MAX / nmemb < size {
+        fatalx("xcalloc: nmemb * size > SIZE_MAX");
+    }
     NonNull::new(unsafe { ::libc::calloc(nmemb, size) })
-        .unwrap_or_else(|| panic!("xcalloc: allocating {nmemb} * {size}"))
+        .unwrap_or_else(|| fatal(&format!("xcalloc: allocating {} bytes", size * nmemb)))
 }
 
 pub fn xcalloc_<T>(nmemb: usize) -> NonNull<T> {
@@ -68,7 +71,10 @@ pub unsafe fn xreallocarray_old<T>(ptr: *mut T, nmemb: usize, size: usize) -> No
         }
 
         match NonNull::new(reallocarray(ptr as _, nmemb, size)) {
-            None => fatalx("xreallocarray: allocating "),
+            None => fatal(&format!(
+                "xreallocarray: allocating {} bytes",
+                size.wrapping_mul(nmemb)
+            )),
             Some(new_ptr) => new_ptr.cast(),
         }
     }
@@ -82,7 +88,10 @@ pub unsafe fn xreallocarray_<T>(ptr: *mut T, nmemb: usize) -> NonNull<T> {
         }
 
         match NonNull::new(reallocarray(ptr as _, nmemb, size)) {
-            None => fatalx("xreallocarray: allocating"),
+            None => fatal(&format!(
+                "xreallocarray: allocating {} bytes",
+                size.wrapping_mul(nmemb)
+            )),
             Some(new_ptr) => new_ptr.cast(),
         }
     }
@@ -108,7 +117,12 @@ pub unsafe fn xrecallocarray_<T>(
     }
 
     NonNull::new(unsafe { recallocarray(ptr as *mut c_void, oldnmemb, nmemb, size) })
-        .unwrap_or_else(|| panic!("xrecallocarray: allocating {nmemb} * {size}"))
+        .unwrap_or_else(|| {
+            fatal(&format!(
+                "xrecallocarray: allocating {} bytes",
+                size.wrapping_mul(nmemb)
+            ))
+        })
         .cast()
 }
 
@@ -119,12 +133,17 @@ pub unsafe fn xrecallocarray__<T>(ptr: *mut T, oldnmemb: usize, nmemb: usize) ->
     }
 
     NonNull::new(unsafe { recallocarray(ptr as *mut c_void, oldnmemb, nmemb, size) })
-        .unwrap_or_else(|| panic!("xrecallocarray: allocating {nmemb} * {size}"))
+        .unwrap_or_else(|| {
+            fatal(&format!(
+                "xrecallocarray: allocating {} bytes",
+                size.wrapping_mul(nmemb)
+            ))
+        })
         .cast()
 }
 
 pub unsafe fn xstrdup(str: *const u8) -> NonNull<u8> {
-    NonNull::new(unsafe { crate::libc::strdup(str) }).unwrap()
+    NonNull::new(unsafe { crate::libc::strdup(str) }).unwrap_or_else(|| fatal("xstrdup"))
 }
 
 pub fn xstrdup_(str: &CStr) -> NonNull<u8> {
@@ -144,7 +163,7 @@ pub fn xstrdup___(str: Option<&str>) -> *mut u8 {
 }
 
 pub unsafe fn xstrndup(str: *const u8, maxlen: usize) -> NonNull<u8> {
-    NonNull::new(unsafe { crate::libc::strndup(str, maxlen) }).unwrap()
+    NonNull::new(unsafe { crate::libc::strndup(str, maxlen) }).unwrap_or_else(|| fatal("xstrndup"))
 }
 
 macro_rules! format_nul {
