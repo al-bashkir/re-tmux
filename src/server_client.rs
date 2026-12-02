@@ -3436,11 +3436,16 @@ pub unsafe fn server_client_update_theme_colours(c: *mut client) {
         let ft = format_create(c, null_mut(), FORMAT_NONE, format_flags::FORMAT_NOJOBS);
         format_defaults(ft, c, None, None, None);
 
-        let theme = match option {
-            2 => client_theme::THEME_LIGHT,
-            3 => client_theme::THEME_DARK,
-            _ => (*c).theme,
-        };
+        // Without a theme report from the terminal, use the theme of its background colour.
+        let mut theme = (*c).theme;
+        if theme == client_theme::THEME_UNKNOWN {
+            theme = colour_totheme((*c).tty.bg);
+        }
+        match option {
+            2 => theme = client_theme::THEME_LIGHT,
+            3 => theme = client_theme::THEME_DARK,
+            _ => (),
+        }
         for i in 0..COLOUR_THEME_COUNT {
             (*c).theme_colours[i] = 8;
             let Some(name) = colour_theme_option(i as u32, theme) else {

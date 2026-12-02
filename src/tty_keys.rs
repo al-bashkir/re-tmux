@@ -1144,6 +1144,7 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
         let mut key: key_code = 0;
         let mut onlykey: key_code;
         let mut m: mouse_event = zeroed();
+        let bg = (*tty).bg;
 
         // Get key buffer.
         let buf = EVBUFFER_DATA((*tty).in_);
@@ -1227,11 +1228,17 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
                                 0 => {
                                     // yes
                                     key = KEYC_UNKNOWN;
+                                    if (*tty).bg != bg {
+                                        server_client_update_theme_colours(c);
+                                    }
                                     session_theme_changed((*(*tty).client).session);
                                     break 'complete_key;
                                 }
                                 -1 => (), // no, or not valid
                                 1 => {
+                                    if (*tty).bg != bg {
+                                        server_client_update_theme_colours(c);
+                                    }
                                     session_theme_changed((*(*tty).client).session);
                                     break 'partial_key;
                                 }
