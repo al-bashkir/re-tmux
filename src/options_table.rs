@@ -270,7 +270,7 @@ macro_rules! options_table_window_hook {
     };
 }
 
-pub static OPTIONS_TABLE: [options_table_entry; 260] = [
+pub static OPTIONS_TABLE: [options_table_entry; 268] = [
     options_table_entry {
         name: "backspace",
         type_: options_table_type::OPTIONS_TABLE_KEY,
@@ -2043,6 +2043,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 260] = [
     options_table_hook!("alert-silence", ""),
     options_table_hook!("client-active", ""),
     options_table_hook!("client-attached", ""),
+    options_table_hook!("client-created", ""),
+    options_table_hook!("client-closed", ""),
     options_table_hook!("client-detached", ""),
     options_table_hook!("client-focus-in", ""),
     options_table_hook!("client-focus-out", ""),
@@ -2052,6 +2054,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 260] = [
     options_table_hook!("client-dark-theme", ""),
     options_table_hook!("command-error", ""),
     options_table_hook!("marked-pane-changed", ""),
+    options_table_pane_hook!("pane-bell", ""),
     options_table_pane_hook!("pane-command-finished", ""),
     options_table_pane_hook!("pane-command-started", ""),
     options_table_pane_hook!("pane-created", ""),
@@ -2062,6 +2065,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 260] = [
     options_table_pane_hook!("pane-mode-changed", ""),
     options_table_pane_hook!("pane-mode-entered", ""),
     options_table_pane_hook!("pane-mode-exited", ""),
+    options_table_pane_hook!("pane-moved", ""),
     options_table_pane_hook!("pane-prompt-closed", ""),
     options_table_pane_hook!("pane-prompt-opened", ""),
     options_table_pane_hook!("pane-resized", ""),
@@ -2070,8 +2074,12 @@ pub static OPTIONS_TABLE: [options_table_entry; 260] = [
     options_table_pane_hook!("pane-title-changed", ""),
     options_table_hook!("session-closed", ""),
     options_table_hook!("session-created", ""),
+    options_table_hook!("session-added-to-group", ""),
     options_table_hook!("session-renamed", ""),
+    options_table_hook!("session-removed-from-group", ""),
     options_table_hook!("session-window-changed", ""),
+    options_table_window_hook!("window-created", ""),
+    options_table_window_hook!("window-closed", ""),
     options_table_window_hook!("window-layout-changed", ""),
     options_table_hook!("window-linked", ""),
     options_table_window_hook!("window-pane-changed", ""),

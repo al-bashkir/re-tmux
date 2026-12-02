@@ -66,6 +66,8 @@ unsafe fn cmd_swap_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
         let dst_wp = (*target).wp;
         let mut src_w = (*(*source).wl).window;
         let mut src_wp = (*source).wp;
+        let dst_idx = (*(*target).wl).idx;
+        let src_idx = (*(*source).wl).idx;
 
         if window_push_zoom(dst_w, false, args_has(args, 'Z')) {
             server_redraw_window(dst_w);
@@ -189,6 +191,10 @@ unsafe fn cmd_swap_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
             layout_fix_panes(dst_w, null_mut());
             redraw_invalidate_scene(dst_w);
             server_redraw_window(dst_w);
+            if src_w != dst_w {
+                window_fire_pane_moved(src_wp, src_w, src_idx, dst_w, dst_idx);
+                window_fire_pane_moved(dst_wp, dst_w, dst_idx, src_w, src_idx);
+            }
             events_fire_window("window-layout-changed", src_w);
             if src_w != dst_w {
                 events_fire_window("window-layout-changed", dst_w);

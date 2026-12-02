@@ -380,6 +380,65 @@ pub unsafe fn server_client_attached_lost(c: *mut client) {
     }
 }
 
+/// Add the session, window, window index and pane of the target of a client event to a payload.
+unsafe fn server_client_add_target(ep: &mut event_payload, fs: &cmd_find_state) {
+    unsafe {
+        if !fs.w.is_null() {
+            event_payload_set_window(ep, "window", fs.w);
+        }
+        if !fs.wl.is_null() {
+            event_payload_set_int(ep, "window_index", (*fs.wl).idx);
+        } else if fs.idx != -1 {
+            event_payload_set_int(ep, "window_index", fs.idx);
+        }
+        if !fs.wp.is_null() {
+            event_payload_set_pane(ep, "pane", fs.wp);
+        }
+    }
+}
+
+/// Fire the event for a client that is attached to another session, with the old and new session.
+unsafe fn server_client_fire_session_changed(c: *mut client, old: *mut session) {
+    unsafe {
+        let mut ep = event_payload_create();
+        let mut fs: cmd_find_state = zeroed();
+
+        cmd_find_from_client(&raw mut fs, c, cmd_find_flags::empty());
+        event_payload_set_target(&mut ep, &raw const fs);
+        event_payload_set_client(&mut ep, "client", c);
+        if !fs.s.is_null() {
+            event_payload_set_session(&mut ep, "session", fs.s);
+            event_payload_set_session(&mut ep, "new_session", fs.s);
+        }
+        if !old.is_null() {
+            event_payload_set_session(&mut ep, "old_session", old);
+        }
+        server_client_add_target(&mut ep, &fs);
+        events_fire("client-session-changed", ep);
+    }
+}
+
+/// Fire the event for a resized client, with the size before and after.
+unsafe fn server_client_fire_resized(c: *mut client, old_sx: u32, old_sy: u32) {
+    unsafe {
+        let mut ep = event_payload_create();
+        let mut fs: cmd_find_state = zeroed();
+
+        cmd_find_from_client(&raw mut fs, c, cmd_find_flags::empty());
+        event_payload_set_target(&mut ep, &raw const fs);
+        event_payload_set_client(&mut ep, "client", c);
+        if !fs.s.is_null() {
+            event_payload_set_session(&mut ep, "session", fs.s);
+        }
+        server_client_add_target(&mut ep, &fs);
+        event_payload_set_uint(&mut ep, "width", (*c).tty.sx);
+        event_payload_set_uint(&mut ep, "height", (*c).tty.sy);
+        event_payload_set_uint(&mut ep, "old_width", old_sx);
+        event_payload_set_uint(&mut ep, "old_height", old_sy);
+        events_fire("client-resized", ep);
+    }
+}
+
 /// Set client session.
 pub unsafe fn server_client_set_session(c: *mut client, s: *mut session) {
     unsafe {
@@ -407,7 +466,7 @@ pub unsafe fn server_client_set_session(c: *mut client, s: *mut session) {
             alerts_check_session(&*s);
             tty_update_client_offset(c);
             status_timer_start(NonNull::new_unchecked(c));
-            events_fire_client("client-session-changed", c);
+            server_client_fire_session_changed(c, old);
             server_redraw_client(c);
         }
 
@@ -443,6 +502,11 @@ pub unsafe fn server_client_lost(c: *mut client) {
         if (*c).flags.intersects(client_flag::ATTACHED) {
             server_client_attached_lost(c);
             events_fire_client("client-detached", c);
+        }
+        if !(*c).name.is_null()
+            && (*c).flags.intersects(client_flag::CONTROL | client_flag::TERMINAL)
+        {
+            events_fire_client("client-closed", c);
         }
 
         if (*c).flags.intersects(client_flag::CONTROL) {
@@ -2681,6 +2745,8 @@ pub unsafe fn server_client_dispatch(imsg: *mut imsg, arg: *mut c_void) {
 
                     if !(*c).flags.intersects(client_flag::CONTROL) {
                         server_client_update_latest(c);
+                        let old_sx = (*c).tty.sx;
+                        let old_sy = (*c).tty.sy;
                         tty_resize(&raw mut (*c).tty);
                         tty_repeat_requests(&raw mut (*c).tty, false);
                         recalculate_sizes();
@@ -2691,7 +2757,7 @@ pub unsafe fn server_client_dispatch(imsg: *mut imsg, arg: *mut c_void) {
                         }
                         server_redraw_client(c);
                         if !(*c).session.is_null() {
-                            events_fire_client("client-resized", c);
+                            server_client_fire_resized(c, old_sx, old_sy);
                         }
                     }
                 }
@@ -3043,6 +3109,12 @@ pub unsafe fn server_client_dispatch_identify(c: *mut client, imsg: *mut imsg) -
                 libc::close((*c).out_fd);
             }
             (*c).out_fd = -1;
+        }
+        if (*c)
+            .flags
+            .intersects(client_flag::CONTROL | client_flag::TERMINAL)
+        {
+            events_fire_client("client-created", c);
         }
 
         // If pasting has taken too long, turn it off. (As in C 3.8 this runs only when the client

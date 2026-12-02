@@ -416,6 +416,10 @@ pub unsafe fn window_add_ref(w: *mut window, from: *const u8) {
 
 pub unsafe fn window_remove_ref(w: *mut window, from: *const u8) {
     unsafe {
+        if (*w).references == 1 {
+            events_fire_window("window-closed", w);
+        }
+
         (*w).references -= 1;
         log_debug!(
             "{}: @{} {}, now {}",
@@ -493,6 +497,35 @@ unsafe fn window_fire_pane_changed(w: *mut window, wp: *mut window_pane, lastwp:
             event_payload_set_pane(&mut ep, "old_pane", lastwp);
         }
         events_fire("window-pane-changed", ep);
+    }
+}
+
+/// Fire the event for a pane that moved to another window, with the old and new window and index.
+pub(crate) unsafe fn window_fire_pane_moved(
+    wp: *mut window_pane,
+    old_w: *mut window,
+    old_idx: i32,
+    new_w: *mut window,
+    new_idx: i32,
+) {
+    unsafe {
+        let mut ep = event_payload_create();
+        let mut fs: cmd_find_state = zeroed();
+
+        cmd_find_from_pane(&raw mut fs, wp, cmd_find_flags::empty());
+        event_payload_set_target(&mut ep, &raw const fs);
+        event_payload_set_pane(&mut ep, "pane", wp);
+        event_payload_set_window(&mut ep, "window", new_w);
+        event_payload_set_window(&mut ep, "old_window", old_w);
+        event_payload_set_window(&mut ep, "new_window", new_w);
+        if old_idx != -1 {
+            event_payload_set_int(&mut ep, "old_window_index", old_idx);
+        }
+        if new_idx != -1 {
+            event_payload_set_int(&mut ep, "window_index", new_idx);
+            event_payload_set_int(&mut ep, "new_window_index", new_idx);
+        }
+        events_fire("pane-moved", ep);
     }
 }
 
@@ -1075,7 +1108,7 @@ pub unsafe fn window_lost_pane(w: *mut window, wp: *mut window_pane) {
             if !(*w).active.is_null() {
                 window_pane_stack_remove(&raw mut (*w).last_panes, (*w).active);
                 (*(*w).active).flags |= window_pane_flags::PANE_CHANGED;
-                events_fire_window("window-pane-changed", w);
+                window_fire_pane_changed(w, (*w).active, wp);
                 window_update_focus(w);
             }
         }

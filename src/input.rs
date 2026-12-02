@@ -1522,6 +1522,7 @@ unsafe fn input_c0_dispatch(ictx: *mut input_ctx) -> i32 {
             NUL => (),
             BEL => {
                 if !wp.is_null() {
+                    events_fire_pane("pane-bell", wp);
                     alerts_queue(NonNull::new((*wp).window).unwrap(), window_flag::BELL);
                 }
             }
@@ -2280,7 +2281,7 @@ unsafe fn input_csi_dispatch_winops(ictx: *mut input_ctx) {
                         0 | 2 => {
                             screen_pop_title(sctx.s);
                             if !wp.is_null() {
-                                events_fire_pane("pane-title-changed", wp);
+                                input_fire_pane_title_changed(wp, (*sctx.s).title);
                                 server_redraw_window_borders(w);
                                 server_status_window(w);
                             }

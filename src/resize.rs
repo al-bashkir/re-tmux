@@ -15,8 +15,28 @@ use crate::libc::sscanf;
 use crate::*;
 use crate::options_::*;
 
+/// Fire the event for a resized window, with the size before and after.
+unsafe fn resize_fire_window_resized(w: *mut window, old_sx: u32, old_sy: u32) {
+    unsafe {
+        let mut ep = event_payload_create();
+        let mut fs: cmd_find_state = zeroed();
+
+        cmd_find_from_window(&raw mut fs, w, cmd_find_flags::empty());
+        event_payload_set_target(&mut ep, &raw const fs);
+        event_payload_set_window(&mut ep, "window", w);
+        event_payload_set_uint(&mut ep, "width", (*w).sx);
+        event_payload_set_uint(&mut ep, "height", (*w).sy);
+        event_payload_set_uint(&mut ep, "old_width", old_sx);
+        event_payload_set_uint(&mut ep, "old_height", old_sy);
+        events_fire("window-resized", ep);
+    }
+}
+
 pub unsafe fn resize_window(w: *mut window, mut sx: u32, mut sy: u32, xpixel: i32, ypixel: i32) {
     unsafe {
+        let old_sx = (*w).sx;
+        let old_sy = (*w).sy;
+
         // Check size limits.
         sx = sx.clamp(WINDOW_MINIMUM, WINDOW_MAXIMUM);
         sy = sy.clamp(WINDOW_MINIMUM, WINDOW_MAXIMUM);
@@ -56,7 +76,7 @@ pub unsafe fn resize_window(w: *mut window, mut sx: u32, mut sy: u32, xpixel: i3
         tty_update_window_offset(w);
         server_redraw_window(w);
         events_fire_window("window-layout-changed", w);
-        events_fire_window("window-resized", w);
+        resize_fire_window_resized(w, old_sx, old_sy);
         (*w).flags &= !window_flag::RESIZE;
     }
 }

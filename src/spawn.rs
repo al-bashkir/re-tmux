@@ -242,6 +242,7 @@ pub unsafe fn spawn_window(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut 
 
         // Fire notification if new window.
         if !(*sc).flags.intersects(SPAWN_RESPAWN) {
+            events_fire_window("window-created", w);
             events_fire_winlink("window-linked", (*sc).wl);
         }
 

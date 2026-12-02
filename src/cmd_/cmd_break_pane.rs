@@ -92,6 +92,8 @@ pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
         let dst_s = (*target).s;
         let wp = (*source).wp;
         let mut w = (*wl).window;
+        let old_w = w;
+        let old_idx = (*wl).idx;
 
         let name = args_get(args, b'n');
         let mut cause: *mut u8 = null_mut();
@@ -143,6 +145,7 @@ pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
             let Some(dst_wl) = winlink_find_by_window(&raw mut (*dst_s).windows, w) else {
                 return cmd_retval::CMD_RETURN_ERROR;
             };
+            window_fire_pane_moved(wp, old_w, old_idx, w, (*dst_wl.as_ptr()).idx);
             return cmd_break_pane_print(item, args, tc, dst_s, dst_wl.as_ptr(), wp);
         }
         if idx != -1 && !winlink_find_by_index(&raw mut (*dst_s).windows, idx).is_null() {
@@ -183,6 +186,8 @@ pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
         }
         wl = session_attach(dst_s, w, idx, &raw mut cause);
         window_remove_ref(w, c!("cmd_break_pane_exec"));
+        events_fire_window("window-created", w);
+        window_fire_pane_moved(wp, old_w, old_idx, w, (*wl).idx);
 
         // After session_attach, as master: layout_init resizes the pane and
         // its mode (customize-mode) needs the window in a session to rebuild.
