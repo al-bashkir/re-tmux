@@ -884,12 +884,11 @@ pub unsafe fn tty_keys_build(tty: *mut tty) {
 
         let o = options_get(&mut *GLOBAL_OPTIONS, "user-keys");
         if !o.is_null() {
-            let mut a = options_array_first(o);
-            while !a.is_null() {
-                let i = options_array_item_index(a) as u64;
-                let ov = options_array_item_value(a);
-                tty_keys_add_(tty, (*ov).string, KEYC_USER + i);
-                a = options_array_next(a);
+            for i in 0..=KEYC_NUSER as u32 {
+                let ov = options_array_get_index(o, i);
+                if !ov.is_null() {
+                    tty_keys_add_(tty, (*ov).string, KEYC_USER + i as u64);
+                }
             }
         }
     }

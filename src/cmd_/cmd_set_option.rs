@@ -152,7 +152,7 @@ pub unsafe fn cmd_set_option_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
         let argument: *mut u8;
         let mut expanded: *mut u8 = null_mut();
         let mut value: *const u8;
-        let mut idx: i32 = 0;
+        let mut array_key: Option<String> = None;
         let already: i32;
         let mut ambiguous: i32 = 0;
         let scope: i32;
@@ -179,8 +179,8 @@ pub unsafe fn cmd_set_option_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
                     return cmd_retval::CMD_RETURN_NORMAL;
                 }
 
-                // Parse option name and index.
-                let Some(name) = options_match(&cstr_to_str(argument), &raw mut idx, &raw mut ambiguous) else {
+                // Parse option name and array key.
+                let Some(name) = options_match(&cstr_to_str(argument), &mut array_key, &raw mut ambiguous) else {
                     if args_has(args, 'q') {
                         break 'out;
                     }
@@ -222,20 +222,18 @@ pub unsafe fn cmd_set_option_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
                 o = options_get_only(oo, &name);
                 parent = options_get(&mut *oo, &name);
 
-                // Check that array options and indexes match up.
-                if idx != -1 && (name.starts_with('@') || !options_is_array(parent)) {
+                // Check that array options and keys match up.
+                if array_key.is_some() && (name.starts_with('@') || !options_is_array(parent)) {
                     cmdq_error!(item, "not an array: {}", _s(argument));
                     break 'fail;
                 }
 
                 // With -o, check this option is not already set.
                 if !args_has(args, 'u') && args_has(args, 'o') {
-                    if idx == -1 {
-                        already = !o.is_null() as i32;
-                    } else if o.is_null() {
-                        already = 0;
+                    if let Some(key) = &array_key {
+                        already = (!o.is_null() && !options_array_get(o, key).is_null()) as i32;
                     } else {
-                        already = (!options_array_get(o, idx as u32).is_null()) as i32;
+                        already = !o.is_null() as i32;
                     }
                     if already != 0 {
                         if args_has(args, 'q') {
@@ -255,7 +253,7 @@ pub unsafe fn cmd_set_option_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
                         if po.is_null() {
                             continue;
                         }
-                        if let Err(cause) = options_remove_or_default(po, idx) {
+                        if let Err(cause) = options_remove_or_default(po, array_key.as_deref()) {
                             cmdq_error!(item, "{}", cause.to_str().unwrap());
                             break 'fail;
                         }
@@ -265,7 +263,7 @@ pub unsafe fn cmd_set_option_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
                     if o.is_null() {
                         break 'out;
                     }
-                    if let Err(cause) = options_remove_or_default(o, idx) {
+                    if let Err(cause) = options_remove_or_default(o, array_key.as_deref()) {
                         cmdq_error!(item, "{}", cause.to_str().unwrap());
                         break 'fail;
                     }
@@ -275,7 +273,7 @@ pub unsafe fn cmd_set_option_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
                         break 'fail;
                     }
                     options_set_string!(oo, &name, append, "{}", _s(value));
-                } else if idx == -1 && !options_is_array(parent) {
+                } else if array_key.is_none() && !options_is_array(parent) {
                     if let Err(cause) = options_from_string(
                         oo,
                         options_table_entry(parent),
@@ -294,7 +292,14 @@ pub unsafe fn cmd_set_option_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
                     if o.is_null() {
                         o = options_empty(oo, options_table_entry(parent));
                     }
-                    if idx == -1 {
+                    if let Some(key) = &array_key {
+                        if let Err(cause) =
+                            options_array_set(o, key, Some(&cstr_to_str(value)), append)
+                        {
+                            cmdq_error!(item, "{}", cause.to_str().unwrap());
+                            break 'fail;
+                        }
+                    } else {
                         if !append {
                             options_array_clear(o);
                         }
@@ -302,11 +307,6 @@ pub unsafe fn cmd_set_option_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
                             cmdq_error!(item, "{}", cause.to_str().unwrap());
                             break 'fail;
                         }
-                    } else if let Err(cause) =
-                        options_array_set(o, idx as u32, Some(&cstr_to_str(value)), append)
-                    {
-                        cmdq_error!(item, "{}", cause.to_str().unwrap());
-                        break 'fail;
                     }
                 }
 

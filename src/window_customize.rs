@@ -81,7 +81,8 @@ pub struct window_customize_itemdata {
 
     oo: *mut options,
     name: *mut u8,
-    idx: i32,
+    /// The key of the array item, null for anything that is not an item of an array.
+    array_key: *mut u8,
 }
 
 #[repr(C)]
@@ -104,16 +105,19 @@ pub struct window_customize_modedata {
 
 unsafe fn window_customize_get_tag(
     o: *mut options_entry,
-    idx: i32,
+    a: *mut options_array_item,
     oe: *const options_table_entry,
 ) -> u64 {
     unsafe {
+        // An item of an array is known by its address, which a key change does not keep.
+        if !a.is_null() {
+            return a.addr() as u64;
+        }
         if let Some(oe) = NonNull::new(oe.cast_mut()) {
             let offset = oe.offset_from_unsigned(
                 NonNull::new((&raw const OPTIONS_TABLE) as *mut options_table_entry).unwrap(),
             ) as u64;
-            // idx is -1 for a non-array option; add before widening, as C does.
-            (2u64 << 62) | (offset << 32) | (((idx + 1) as u64) << 1) | 1
+            (2u64 << 62) | (offset << 32) | 1
         } else {
             o.addr() as u64
         }
@@ -225,6 +229,7 @@ unsafe fn window_customize_free_item(item: *mut window_customize_itemdata) {
     unsafe {
         free_((*item).table);
         free_((*item).name);
+        free_((*item).array_key);
         free_(item);
     }
 }
@@ -242,21 +247,21 @@ unsafe fn window_customize_build_array(
 
         let mut ai = options_array_first(o);
         while !ai.is_null() {
-            let idx = options_array_item_index(ai);
-            let name: String = format!("{}[{}]", options_name(o), idx);
+            let array_key = options_array_item_key(ai);
+            let name: String = format!("{}[{}]", options_name(o), array_key);
 
             format_add!(ft, "option_name", "{}", name);
-            let value: *mut u8 = options_to_string(o, idx as i32, 0);
+            let value: *mut u8 = options_to_string(o, Some(array_key), 0);
             format_add!(ft, "option_value", "{}", _s(value));
 
             let item = window_customize_add_item(data);
             (*item).scope = scope;
             (*item).oo = oo;
             (*item).name = xstrdup__(options_name(o));
-            (*item).idx = idx as i32;
+            (*item).array_key = xstrdup__(array_key);
 
             let text: *mut u8 = format_expand(ft, (*data).format);
-            let tag = window_customize_get_tag(o, idx as i32, oe);
+            let tag = window_customize_get_tag(o, ai, oe);
             mode_tree_add(
                 (*data).data,
                 top,
@@ -324,7 +329,7 @@ unsafe fn window_customize_build_option(
         }
 
         if array == 0 {
-            let value = options_to_string(o, -1, 0);
+            let value = options_to_string(o, None, 0);
             format_add!(ft, "option_value", "{}", _s(value));
             free_(value);
         }
@@ -341,14 +346,13 @@ unsafe fn window_customize_build_option(
         (*item).oo = oo;
         (*item).scope = scope;
         (*item).name = xstrdup__(name);
-        (*item).idx = -1;
 
         if array != 0 {
             text = null_mut();
         } else {
             text = format_expand(ft, (*data).format);
         }
-        let tag = window_customize_get_tag(o, -1, oe);
+        let tag = window_customize_get_tag(o, null_mut(), oe);
         let top = mode_tree_add(
             (*data).data,
             top,
@@ -523,7 +527,6 @@ unsafe fn window_customize_build_keys(
             (*item).table = xstrdup((*kt).name).as_ptr();
             (*item).key = (*bd).key;
             (*item).name = xstrdup(key_string_lookup_key((*item).key, 0)).as_ptr();
-            (*item).idx = -1;
 
             let expanded = format_expand(ft, (*data).format);
             let child = mode_tree_add(
@@ -831,7 +834,7 @@ unsafe fn window_customize_draw_option(
                 return;
             }
             let name = (*item).name;
-            let idx = (*item).idx;
+            let array_key = cstr_to_str_((*item).array_key);
 
             let o = options_get(&mut *(*item).oo, &cstr_to_str(name));
             if o.is_null() {
@@ -894,7 +897,7 @@ unsafe fn window_customize_draw_option(
                 break 'out;
             }
             if !oe.is_null() && (*oe).flags & OPTIONS_TABLE_IS_ARRAY != 0 {
-                if idx != -1 {
+                if let Some(array_key) = &array_key {
                     if !screen_write_text!(
                         ctx,
                         cx,
@@ -902,7 +905,7 @@ unsafe fn window_customize_draw_option(
                         sy - ((*s).cy - cy),
                         0,
                         &raw const GRID_DEFAULT_CELL,
-                        "This is an array option, index {idx}."
+                        "This is an array option, key {array_key}."
                     ) {
                         break 'out;
                     }
@@ -917,7 +920,7 @@ unsafe fn window_customize_draw_option(
                 ) {
                     break 'out;
                 }
-                if idx == -1 {
+                if array_key.is_none() {
                     break 'out;
                 }
             }
@@ -926,8 +929,8 @@ unsafe fn window_customize_draw_option(
                 break 'out;
             }
 
-            value = options_to_string(o, idx, 0);
-            if !oe.is_null() && idx == -1 {
+            value = options_to_string(o, array_key.as_deref(), 0);
+            if !oe.is_null() && array_key.is_none() {
                 default_value = options_default_to_string(oe).as_ptr();
                 if libc::strcmp(default_value, value) == 0 {
                     free_(default_value);
@@ -1089,7 +1092,7 @@ unsafe fn window_customize_draw_option(
             if !wo.is_null() && options_owner(o) != wo {
                 let parent = options_get_only(wo, &cstr_to_str(name));
                 if !parent.is_null() {
-                    value = options_to_string(parent, -1, 0);
+                    value = options_to_string(parent, None, 0);
                     if !screen_write_text!(
                         ctx,
                         (*s).cx,
@@ -1110,7 +1113,7 @@ unsafe fn window_customize_draw_option(
             if !go.is_null() && options_owner(o) != go {
                 let parent = options_get_only(go, &cstr_to_str(name));
                 if !parent.is_null() {
-                    value = options_to_string(parent, -1, 0);
+                    value = options_to_string(parent, None, 0);
                     if !screen_write_text!(
                         ctx,
                         (*s).cx,
@@ -1178,7 +1181,7 @@ unsafe fn window_customize_height(_modedata: *mut c_void, _height: u32) -> u32 {
     12
 }
 
-const WINDOW_CUSTOMIZE_HELP_LINES: [&str; 9] = [
+const WINDOW_CUSTOMIZE_HELP_LINES: [&str; 10] = [
     "#[fg=themelightgrey]   Enter, s #[#{E:tree-mode-border-style},acs]x#[default] Set %1 value",
     "#[fg=themelightgrey]          S #[#{E:tree-mode-border-style},acs]x#[default] Set global %1 value",
     "#[fg=themelightgrey]          w #[#{E:tree-mode-border-style},acs]x#[default] Set window %1 value",
@@ -1186,6 +1189,7 @@ const WINDOW_CUSTOMIZE_HELP_LINES: [&str; 9] = [
     "#[fg=themelightgrey]          D #[#{E:tree-mode-border-style},acs]x#[default] Set tagged %1s to default value",
     "#[fg=themelightgrey]          u #[#{E:tree-mode-border-style},acs]x#[default] Unset an %1",
     "#[fg=themelightgrey]          U #[#{E:tree-mode-border-style},acs]x#[default] Unset tagged %1s",
+    "#[fg=themelightgrey]          a #[#{E:tree-mode-border-style},acs]x#[default] Change array key",
     "#[fg=themelightgrey]          f #[#{E:tree-mode-border-style},acs]x#[default] Enter a filter",
     "#[fg=themelightgrey]          v #[#{E:tree-mode-border-style},acs]x#[default] Toggle information",
 ];
@@ -1312,7 +1316,7 @@ pub unsafe fn window_customize_set_option_callback(
         let oo: *mut options = (*item).oo;
         let name = cstr_to_str((*item).name);
 
-        let mut idx: i32 = (*item).idx;
+        let array_key = cstr_to_str_((*item).array_key);
 
         if s.is_null() || *s == b'\0' || (*data).dead != 0 {
             return prompt_result::PROMPT_CLOSE;
@@ -1327,15 +1331,15 @@ pub unsafe fn window_customize_set_option_callback(
         let oe = options_table_entry(o);
 
         if !oe.is_null() && (*oe).flags & OPTIONS_TABLE_IS_ARRAY != 0 {
-            if idx == -1 {
-                for idx_ in 0..i32::MAX {
-                    idx = idx_;
-                    if options_array_get(o, idx as u32).is_null() {
-                        break;
-                    }
-                }
-            }
-            if let Err(err) = options_array_set(o, idx as u32, Some(&cstr_to_str(s)), false) {
+            // A new item has the first number that is not a key.
+            let array_key = match array_key {
+                Some(array_key) => array_key.into_owned(),
+                None => (0..i32::MAX)
+                    .find(|idx| options_array_get_index(o, *idx as u32).is_null())
+                    .unwrap_or(i32::MAX)
+                    .to_string(),
+            };
+            if let Err(err) = options_array_set(o, &array_key, Some(&cstr_to_str(s)), false) {
                 let mut err_msg = err.into_string().unwrap();
                 err_msg[0..=0].make_ascii_uppercase();
                 status_message_set!(c, -1, 1, false, false, "{err_msg}");
@@ -1363,7 +1367,7 @@ pub unsafe fn window_customize_set_option(
     mut pane: i32,
 ) {
     unsafe {
-        let idx = (*item).idx;
+        let array_key = cstr_to_str_((*item).array_key);
 
         let name_ptr = (*item).name;
         let name = cstr_to_str((*item).name);
@@ -1459,24 +1463,26 @@ pub unsafe fn window_customize_set_option(
                 space = c!(", global");
             }
             let prompt = if !oe.is_null() && (*oe).flags & OPTIONS_TABLE_IS_ARRAY != 0 {
-                if idx == -1 {
-                    format_nul!("({}[+]{}{}) ", name, _s(space), _s(text))
-                } else {
-                    format_nul!("({}[{}]{}{}) ", name, idx, _s(space), _s(text))
+                match &array_key {
+                    None => format_nul!("({}[+]{}{}) ", name, _s(space), _s(text)),
+                    Some(array_key) => {
+                        format_nul!("({}[{}]{}{}) ", name, array_key, _s(space), _s(text))
+                    }
                 }
             } else {
                 format_nul!("({}{}{}) ", name, _s(space), _s(text))
             };
             free_(text);
 
-            let value = options_to_string(o, idx, 0);
+            let value = options_to_string(o, array_key.as_deref(), 0);
 
+            // The prompt has its own item, which frees what it holds.
             let new_item = Box::new(window_customize_itemdata {
                 data,
                 scope,
                 oo,
-                name: name_ptr,
-                idx,
+                name: xstrdup(name_ptr).as_ptr(),
+                array_key: if array_key.is_some() { xstrdup((*item).array_key).as_ptr() } else { null_mut() },
                 table: null_mut(),
                 key: 0,
             });
@@ -1500,6 +1506,101 @@ pub unsafe fn window_customize_set_option(
     }
 }
 
+pub unsafe fn window_customize_set_array_key_callback(
+    c: *mut client,
+    item: NonNull<window_customize_itemdata>,
+    s: *const u8,
+    _key: prompt_key_result,
+) -> prompt_result {
+    unsafe {
+        let item = item.as_ptr();
+        let data: *mut window_customize_modedata = (*item).data;
+
+        if s.is_null() || *s == b'\0' || (*data).dead != 0 {
+            return prompt_result::PROMPT_CLOSE;
+        }
+        let name = cstr_to_str((*item).name);
+        let Some(array_key) = cstr_to_str_((*item).array_key) else {
+            return prompt_result::PROMPT_CLOSE;
+        };
+        if !window_customize_check_item(data, item, null_mut()) {
+            return prompt_result::PROMPT_CLOSE;
+        }
+
+        let o = options_get(&mut *(*item).oo, &name);
+        if o.is_null() {
+            return prompt_result::PROMPT_CLOSE;
+        }
+        let new_key = cstr_to_str(s);
+        if !options_array_get(o, &new_key).is_null() {
+            return prompt_result::PROMPT_CLOSE;
+        }
+
+        let value = options_to_string(o, Some(&array_key), 0);
+        let result = options_array_set(o, &new_key, Some(&cstr_to_str(value)), false);
+        free_(value);
+        if let Err(err) = result {
+            let mut err_msg = err.to_string_lossy().into_owned();
+            if let Some(first) = err_msg.get_mut(0..1) {
+                first.make_ascii_uppercase();
+            }
+            status_message_set!(c, -1, 1, false, false, "{err_msg}");
+            return prompt_result::PROMPT_CLOSE;
+        }
+
+        _ = options_array_set(o, &array_key, None, false);
+        options_push_changes(&name);
+        mode_tree_build((*data).data);
+        mode_tree_draw(&mut *(*data).data);
+        (*(*data).wp).flags |= window_pane_flags::PANE_REDRAW;
+
+        prompt_result::PROMPT_CLOSE
+    }
+}
+
+/// Ask for a new key for the item of an array option.
+pub unsafe fn window_customize_set_array_key(
+    c: *mut client,
+    data: *mut window_customize_modedata,
+    item: *mut window_customize_itemdata,
+) {
+    unsafe {
+        if item.is_null()
+            || (*item).array_key.is_null()
+            || !window_customize_check_item(data, item, null_mut())
+        {
+            return;
+        }
+
+        let prompt = format_nul!("({}[{}]) ", _s((*item).name), _s((*item).array_key));
+
+        let new_item = Box::new(window_customize_itemdata {
+            data,
+            scope: (*item).scope,
+            oo: (*item).oo,
+            name: xstrdup((*item).name).as_ptr(),
+            array_key: xstrdup((*item).array_key).as_ptr(),
+            table: null_mut(),
+            key: 0,
+        });
+
+        (*data).references += 1;
+        mode_tree_set_prompt(
+            (*data).data,
+            c,
+            prompt,
+            (*item).array_key,
+            prompt_type::PROMPT_TYPE_COMMAND,
+            prompt_flags::PROMPT_NOFORMAT,
+            window_customize_set_array_key_callback,
+            Some(window_customize_free_item_callback),
+            Box::into_raw(new_item),
+        );
+
+        free_(prompt);
+    }
+}
+
 pub unsafe fn window_customize_unset_option(
     data: *mut window_customize_modedata,
     item: *mut window_customize_itemdata,
@@ -1513,10 +1614,10 @@ pub unsafe fn window_customize_unset_option(
         if o.is_null() {
             return;
         }
-        if (*item).idx != -1 && item.cast() == mode_tree_get_current_ptr((*data).data) {
+        if !(*item).array_key.is_null() && item.cast() == mode_tree_get_current_ptr((*data).data) {
             mode_tree_up((*data).data, 0);
         }
-        _ = options_remove_or_default(o, (*item).idx);
+        _ = options_remove_or_default(o, cstr_to_str_((*item).array_key).as_deref());
     }
 }
 
@@ -1528,7 +1629,7 @@ pub unsafe fn window_customize_reset_option(
         if item.is_null() || !window_customize_check_item(data, item, null_mut()) {
             return;
         }
-        if (*item).idx != -1 {
+        if !(*item).array_key.is_null() {
             return;
         }
 
@@ -1536,7 +1637,7 @@ pub unsafe fn window_customize_reset_option(
         while !oo.is_null() {
             let o = options_get_only((*item).oo, &cstr_to_str((*item).name));
             if !o.is_null() {
-                _ = options_remove_or_default(o, -1);
+                _ = options_remove_or_default(o, None);
             }
             oo = options_get_parent(oo);
         }
@@ -1645,7 +1746,7 @@ pub unsafe fn window_customize_set_key(
                 key,
                 oo: null_mut(),
                 name: null_mut(),
-                idx: 0,
+                array_key: null_mut(),
             });
 
             (*data).references += 1;
@@ -1672,7 +1773,7 @@ pub unsafe fn window_customize_set_key(
                 key,
                 oo: null_mut(),
                 name: null_mut(),
-                idx: 0,
+                array_key: null_mut(),
             });
 
             (*data).references += 1;
@@ -1874,6 +1975,11 @@ pub unsafe fn window_customize_key(
         }
 
         match key as u8 {
+            b'a' => {
+                if !(item.is_null() || (*item).scope == window_customize_scope::WINDOW_CUSTOMIZE_KEY) {
+                    window_customize_set_array_key(c, data, item);
+                }
+            }
             b'\r' | b's' => {
                 if !item.is_null() {
                     if (*item).scope == window_customize_scope::WINDOW_CUSTOMIZE_KEY {
@@ -1904,7 +2010,7 @@ pub unsafe fn window_customize_key(
                 }
             }
             b'd' => {
-                if !(item.is_null() || (*item).idx != -1) {
+                if !(item.is_null() || !(*item).array_key.is_null()) {
                     prompt = format_nul!("Reset {} to default? ", _s((*item).name));
                     (*data).references += 1;
                     (*data).change = window_customize_change::WINDOW_CUSTOMIZE_RESET;
@@ -1948,9 +2054,8 @@ pub unsafe fn window_customize_key(
             }
             b'u' => {
                 if !item.is_null() {
-                    let idx = (*item).idx;
-                    prompt = if idx != -1 {
-                        format_nul!("Unset {}[{}]? ", _s((*item).name), idx)
+                    prompt = if !(*item).array_key.is_null() {
+                        format_nul!("Unset {}[{}]? ", _s((*item).name), _s((*item).array_key))
                     } else {
                         format_nul!("Unset {}? ", _s((*item).name))
                     };

@@ -293,7 +293,7 @@ pub unsafe fn status_redraw(c: *mut client) -> i32 {
             for i in 0..lines {
                 screen_write_cursormove(&raw mut ctx, 0, i as i32, 0);
 
-                let ov = options_array_get(o, i);
+                let ov = options_array_get_index(o, i);
                 if ov.is_null() {
                     for _ in 0..width {
                         screen_write_putc(&raw mut ctx, &raw mut gc, b' ');

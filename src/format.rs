@@ -3998,28 +3998,28 @@ fn format_find(
 
         const SIZEOF_S: usize = 512;
         let mut t: time_t = 0;
-        let mut idx = 0;
+        let mut array_key = None;
         let mut found = null_mut();
 
         'found: {
-            let mut o = options_parse_get(GLOBAL_OPTIONS, &cstr_to_str(key), &raw mut idx, 0);
+            let mut o = options_parse_get(GLOBAL_OPTIONS, &cstr_to_str(key), &mut array_key, 0);
             if o.is_null() && !(*ft).wp.is_null() {
-                o = options_parse_get((*(*ft).wp).options, &cstr_to_str(key), &raw mut idx, 0);
+                o = options_parse_get((*(*ft).wp).options, &cstr_to_str(key), &mut array_key, 0);
             }
             if o.is_null() && !(*ft).w.is_null() {
-                o = options_parse_get((*(*ft).w).options, &cstr_to_str(key), &raw mut idx, 0);
+                o = options_parse_get((*(*ft).w).options, &cstr_to_str(key), &mut array_key, 0);
             }
             if o.is_null() {
-                o = options_parse_get(GLOBAL_W_OPTIONS, &cstr_to_str(key), &raw mut idx, 0);
+                o = options_parse_get(GLOBAL_W_OPTIONS, &cstr_to_str(key), &mut array_key, 0);
             }
             if o.is_null() && !(*ft).s.is_null() {
-                o = options_parse_get((*(*ft).s).options, &cstr_to_str(key), &raw mut idx, 0);
+                o = options_parse_get((*(*ft).s).options, &cstr_to_str(key), &mut array_key, 0);
             }
             if o.is_null() {
-                o = options_parse_get(GLOBAL_S_OPTIONS, &cstr_to_str(key), &raw mut idx, 0);
+                o = options_parse_get(GLOBAL_S_OPTIONS, &cstr_to_str(key), &mut array_key, 0);
             }
             if !o.is_null() {
-                found = options_to_string(o, idx, 1);
+                found = options_to_string(o, array_key.as_deref(), 1);
                 break 'found;
             }
 
@@ -4807,7 +4807,7 @@ unsafe fn format_add_window_neighbour(
         while !o.is_null() {
             let oname = options_name(o);
             if oname.starts_with('@') {
-                let oval = options_to_string(o, -1, 1);
+                let oval = options_to_string(o, None, 1);
                 format_add!(nft, &format!("{prefix}_{oname}"), "{}", _s(oval));
                 free_(oval);
             }
@@ -5026,11 +5026,12 @@ unsafe fn format_loop_add_option(
         format_log1!(es, c!("format_loop_options"), "option loop: {}", options_name(o));
         let is_array = options_is_array(o) as i32;
         format_loop_expand(es, fmt, buffer, |nft| {
-            let s = options_to_string(o, -1, 0);
+            let s = options_to_string(o, None, 0);
             format_loop_add_option_values(nft, o, s);
             free_(s);
 
             format_add!(nft, "option_is_array", "{}", is_array);
+            format_add!(nft, "option_array_key", "");
             format_add!(nft, "option_array_index", "");
             format_add!(nft, "option_array_first", "{}", is_array);
             format_add!(nft, "option_array_last", "{}", is_array);
@@ -5053,15 +5054,16 @@ unsafe fn format_loop_add_array_item(
     i: u32,
 ) {
     unsafe {
-        let idx = options_array_item_index(a);
-        format_log1!(es, c!("format_loop_options"), "option loop: {}[{}]", options_name(o), idx);
+        let array_key = options_array_item_key(a);
+        format_log1!(es, c!("format_loop_options"), "option loop: {}[{}]", options_name(o), array_key);
         format_loop_expand(es, fmt, buffer, |nft| {
-            let s = options_to_string(o, idx as i32, 0);
+            let s = options_to_string(o, Some(array_key), 0);
             format_loop_add_option_values(nft, o, s);
             free_(s);
 
             format_add!(nft, "option_is_array", "1");
-            format_add!(nft, "option_array_index", "{}", idx);
+            format_add!(nft, "option_array_key", "{}", array_key);
+            format_add!(nft, "option_array_index", "{}", array_key);
             format_add!(nft, "option_array_first", "{}", (a == options_array_first(o)) as i32);
             format_add!(nft, "option_array_last", "{}", options_array_next(a).is_null() as i32);
             format_add!(nft, "option_array_count", "{}", n);

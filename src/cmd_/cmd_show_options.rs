@@ -78,7 +78,7 @@ unsafe fn cmd_show_options_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         let argument: *mut u8;
         let mut cause: *mut u8 = null_mut();
 
-        let mut idx = 0;
+        let mut array_key: Option<String> = None;
         let mut ambiguous = 0;
         let parent;
         let mut o: *mut options_entry;
@@ -105,7 +105,7 @@ unsafe fn cmd_show_options_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
                 }
                 argument = format_single_from_target(item, args_string(args, 0));
 
-                let Some(name) = options_match(&cstr_to_str(argument), &raw mut idx, &raw mut ambiguous) else {
+                let Some(name) = options_match(&cstr_to_str(argument), &mut array_key, &raw mut ambiguous) else {
                     if args_has(args, 'q') {
                         break 'out;
                     }
@@ -143,7 +143,7 @@ unsafe fn cmd_show_options_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
                     if std::ptr::eq(cmd_get_entry(self_), &CMD_SHOW_HOOKS_ENTRY) && args_has(args, 'B') {
                         cmd_show_hooks_print_monitor(item, o);
                     } else {
-                        cmd_show_options_print(self_, item, o, idx, parent);
+                        cmd_show_options_print(self_, item, o, array_key.as_deref(), parent);
                     }
                 } else if name.starts_with('@') {
                     if args_has(args, 'q') {
@@ -188,7 +188,7 @@ pub unsafe fn cmd_show_options_print(
     self_: *mut cmd,
     item: *mut cmdq_item,
     o: *mut options_entry,
-    mut idx: i32,
+    array_key: Option<&str>,
     parent: i32,
 ) {
     unsafe {
@@ -198,8 +198,8 @@ pub unsafe fn cmd_show_options_print(
         let mut name = options_name(o);
         let escaped;
 
-        if idx != -1 {
-            tmp = format!("{name}[{idx}]");
+        if let Some(key) = array_key {
+            tmp = format!("{name}[{key}]");
             name = &tmp;
         } else if options_is_array(o) {
             a = options_array_first(o);
@@ -210,14 +210,13 @@ pub unsafe fn cmd_show_options_print(
                 return;
             }
             while !a.is_null() {
-                idx = options_array_item_index(a) as i32;
-                cmd_show_options_print(self_, item, o, idx, parent);
+                cmd_show_options_print(self_, item, o, Some(options_array_item_key(a)), parent);
                 a = options_array_next(a);
             }
             return;
         }
 
-        let value = options_to_string(o, idx, 0);
+        let value = options_to_string(o, array_key, 0);
         if args_has(args, 'v') {
             cmdq_print!(item, "{}", _s(value));
         } else if options_is_string(o) {
@@ -252,7 +251,7 @@ pub unsafe fn cmd_show_options_all(
             o = options_first(oo);
             while !o.is_null() {
                 if options_table_entry(o).is_null() {
-                    cmd_show_options_print(self_, item, o, -1, 0);
+                    cmd_show_options_print(self_, item, o, None, 0);
                 }
                 o = options_next(o);
             }
@@ -287,12 +286,11 @@ pub unsafe fn cmd_show_options_all(
             }
 
             if !options_is_array(o) {
-                cmd_show_options_print(self_, item, o, -1, parent);
+                cmd_show_options_print(self_, item, o, None, parent);
             } else if let Some(a) = NonNull::new(options_array_first(o)) {
                 let mut a = a.as_ptr();
                 while !a.is_null() {
-                    let idx = options_array_item_index(a);
-                    cmd_show_options_print(self_, item, o, idx as i32, parent);
+                    cmd_show_options_print(self_, item, o, Some(options_array_item_key(a)), parent);
                     a = options_array_next(a);
                 }
             } else if !args_has(args, 'v') {

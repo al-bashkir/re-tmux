@@ -17,16 +17,67 @@ use crate::*;
 
 // Option handling; each option has a name, type and value and is stored in a red-black tree.
 
+/// An item of an array option. The key is a string; a key that is a number is kept in its
+/// plain form ("007" is "7"), sorts before the other keys and by its value.
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct options_array_item {
-    pub index: u32,
+    /// A C string made from a `&str`, so it is valid UTF-8.
+    pub key: *mut u8,
     pub value: options_value,
     pub entry: rb_entry<options_array_item>,
 }
 
+impl options_array_item {
+    unsafe fn key(&self) -> &str {
+        unsafe { std::str::from_utf8_unchecked(CStr::from_ptr(self.key.cast()).to_bytes()) }
+    }
+}
+
+/// What an array key is.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+enum options_array_key_kind {
+    /// A number that fits an unsigned int.
+    Number(u32),
+    /// Any other text.
+    Text,
+    /// Not a key: empty, or a number that is too large.
+    Invalid,
+}
+
+fn options_array_key_to_number(key: &str) -> options_array_key_kind {
+    if key.is_empty() {
+        return options_array_key_kind::Invalid;
+    }
+    if !key.bytes().all(|b| b.is_ascii_digit()) {
+        return options_array_key_kind::Text;
+    }
+    match key.parse::<u32>() {
+        Ok(n) => options_array_key_kind::Number(n),
+        Err(_) => options_array_key_kind::Invalid,
+    }
+}
+
+/// The key as it is stored: a number without leading zeros. None if it is not a key.
+fn options_array_correct_key(key: &str) -> Option<String> {
+    match options_array_key_to_number(key) {
+        options_array_key_kind::Invalid => None,
+        options_array_key_kind::Number(n) => Some(n.to_string()),
+        options_array_key_kind::Text => Some(key.to_string()),
+    }
+}
+
 fn options_array_cmp(a1: &options_array_item, a2: &options_array_item) -> cmp::Ordering {
-    a1.index.cmp(&a2.index)
+    use options_array_key_kind::Number;
+
+    // SAFETY: the keys are C strings made from a &str.
+    let (k1, k2) = unsafe { (a1.key(), a2.key()) };
+    match (options_array_key_to_number(k1), options_array_key_to_number(k2)) {
+        (Number(i1), Number(i2)) => i1.cmp(&i2),
+        (Number(_), _) => cmp::Ordering::Less,
+        (_, Number(_)) => cmp::Ordering::Greater,
+        _ => k1.cmp(k2),
+    }
 }
 RB_GENERATE!(
     options_array,
@@ -346,7 +397,7 @@ pub unsafe fn options_default(
             while !(*(*oe).default_arr.add(i)).is_null() {
                 _ = options_array_set(
                     o,
-                    i as u32,
+                    &i.to_string(),
                     Some(&cstr_to_str(*(*oe).default_arr.add(i))),
                     false,
                 );
@@ -470,20 +521,26 @@ pub unsafe fn options_table_entry(o: *mut options_entry) -> *const options_table
     unsafe { (*o).tableentry }
 }
 
-unsafe fn options_array_item(o: *mut options_entry, idx: c_uint) -> *mut options_array_item {
+/// Find an item by its key, which has to be a key as it is stored (see
+/// `options_array_correct_key`).
+unsafe fn options_array_item(o: *mut options_entry, key: &str) -> *mut options_array_item {
     unsafe {
+        let key = xstrdup__(key);
         let mut a = options_array_item {
-            index: idx,
-            ..zeroed() // TODO use uninit
+            key,
+            value: options_value { number: 0 },
+            entry: rb_entry::default(),
         };
-        rb_find(&raw mut (*o).value.array, &raw mut a)
+        let found = rb_find(&raw mut (*o).value.array, &raw mut a);
+        free_(key);
+        found
     }
 }
 
-unsafe fn options_array_new(o: *mut options_entry, idx: c_uint) -> *mut options_array_item {
+unsafe fn options_array_new(o: *mut options_entry, key: &str) -> *mut options_array_item {
     unsafe {
         let a = xcalloc1::<options_array_item>() as *mut options_array_item;
-        (*a).index = idx;
+        (*a).key = xstrdup__(key);
         rb_insert(&mut (*o).value.array, a);
         a
     }
@@ -493,6 +550,7 @@ unsafe fn options_array_free(o: *mut options_entry, a: *mut options_array_item) 
     unsafe {
         options_value_free(o, &mut (*a).value);
         rb_remove(&mut (*o).value.array, a);
+        free_((*a).key);
         free_(a);
     }
 }
@@ -512,12 +570,16 @@ pub unsafe fn options_array_clear(o: *mut options_entry) {
     }
 }
 
-pub unsafe fn options_array_get(o: *mut options_entry, idx: u32) -> *mut options_value {
+/// The value of the item with this key (a key may be a number with leading zeros), or null.
+pub unsafe fn options_array_get(o: *mut options_entry, key: &str) -> *mut options_value {
     unsafe {
         if !options_is_array(o) {
             return null_mut();
         }
-        let a = options_array_item(o, idx);
+        let Some(key) = options_array_correct_key(key) else {
+            return null_mut();
+        };
+        let a = options_array_item(o, &key);
         if a.is_null() {
             return null_mut();
         }
@@ -525,9 +587,14 @@ pub unsafe fn options_array_get(o: *mut options_entry, idx: u32) -> *mut options
     }
 }
 
+/// The value of the item with a numeric key, or null.
+pub unsafe fn options_array_get_index(o: *mut options_entry, idx: u32) -> *mut options_value {
+    unsafe { options_array_get(o, &idx.to_string()) }
+}
+
 pub unsafe fn options_array_set(
     o: *mut options_entry,
-    idx: u32,
+    key: &str,
     value: Option<&str>,
     append: bool,
 ) -> Result<(), CString> {
@@ -536,8 +603,13 @@ pub unsafe fn options_array_set(
             return Err(CString::new("not an array").unwrap());
         }
 
+        let Some(new_key) = options_array_correct_key(key) else {
+            return Err(CString::new(format!("bad array key: {key}")).unwrap_or_default());
+        };
+        let key = new_key.as_str();
+
         let Some(value) = value else {
-            let a = options_array_item(o, idx);
+            let a = options_array_item(o, key);
             if !a.is_null() {
                 options_array_free(o, a);
             }
@@ -552,9 +624,9 @@ pub unsafe fn options_array_set(
                 Ok(cmdlist) => cmdlist,
             };
 
-            let mut a = options_array_item(o, idx);
+            let mut a = options_array_item(o, key);
             if a.is_null() {
-                a = options_array_new(o, idx);
+                a = options_array_new(o, key);
             } else {
                 options_value_free(o, &raw mut (*a).value);
             }
@@ -563,7 +635,7 @@ pub unsafe fn options_array_set(
         }
 
         if OPTIONS_IS_STRING(o) {
-            let mut a = options_array_item(o, idx);
+            let mut a = options_array_item(o, key);
             let new = if !a.is_null() && append {
                 format_nul!("{}{}", _s((*a).value.string), value)
             } else {
@@ -571,7 +643,7 @@ pub unsafe fn options_array_set(
             };
 
             if a.is_null() {
-                a = options_array_new(o, idx);
+                a = options_array_new(o, key);
             } else {
                 options_value_free(o, &mut (*a).value);
             }
@@ -586,9 +658,9 @@ pub unsafe fn options_array_set(
             if number == -1 {
                 return Err(CString::new(format!("bad colour: {value}")).unwrap());
             }
-            let mut a = options_array_item(o, idx);
+            let mut a = options_array_item(o, key);
             if a.is_null() {
-                a = options_array_new(o, idx);
+                a = options_array_new(o, key);
             } else {
                 options_value_free(o, &raw mut (*a).value);
             }
@@ -597,6 +669,20 @@ pub unsafe fn options_array_set(
         }
 
         Err(CString::new("wrong array type").unwrap())
+    }
+}
+
+/// The first number that is not the key of an item, or `u32::MAX` if there is none.
+unsafe fn options_array_free_index(o: *mut options_entry) -> u32 {
+    unsafe {
+        let mut i = 0;
+        while i < u32::MAX {
+            if options_array_item(o, &i.to_string()).is_null() {
+                break;
+            }
+            i += 1;
+        }
+        i
     }
 }
 
@@ -611,14 +697,8 @@ pub unsafe fn options_array_assign(o: *mut options_entry, s: &str) -> Result<(),
             if s.is_empty() {
                 return Ok(());
             }
-            let mut i = 0;
-            while i < u32::MAX {
-                if options_array_item(o, i).is_null() {
-                    break;
-                }
-                i += 1;
-            }
-            return options_array_set(o, i, Some(s), false);
+            let i = options_array_free_index(o);
+            return options_array_set(o, &i.to_string(), Some(s), false);
         }
 
         if s.is_empty() {
@@ -631,17 +711,13 @@ pub unsafe fn options_array_assign(o: *mut options_entry, s: &str) -> Result<(),
             if *next == 0 {
                 continue;
             }
-            let mut i = 0;
-            while i < u32::MAX {
-                if options_array_item(o, i).is_null() {
-                    break;
-                }
-                i += 1;
-            }
+            let i = options_array_free_index(o);
             if i == u32::MAX {
                 break;
             }
-            if let Err(cause) = options_array_set(o, i, Some(&cstr_to_str(next)), false) {
+            if let Err(cause) =
+                options_array_set(o, &i.to_string(), Some(&cstr_to_str(next)), false)
+            {
                 free_(copy);
                 return Err(cause);
             }
@@ -664,8 +740,8 @@ pub unsafe fn options_array_next(a: *mut options_array_item) -> *mut options_arr
     unsafe { rb_next(a) }
 }
 
-pub unsafe fn options_array_item_index(a: *mut options_array_item) -> u32 {
-    unsafe { (*a).index }
+pub unsafe fn options_array_item_key<'a>(a: *mut options_array_item) -> &'a str {
+    unsafe { (*a).key() }
 }
 
 pub unsafe fn options_array_item_value(a: *mut options_array_item) -> *mut options_value {
@@ -680,10 +756,10 @@ pub unsafe fn options_is_string(o: *mut options_entry) -> bool {
     unsafe { OPTIONS_IS_STRING(o) }
 }
 
-pub unsafe fn options_to_string(o: *mut options_entry, idx: i32, numeric: i32) -> *mut u8 {
+pub unsafe fn options_to_string(o: *mut options_entry, key: Option<&str>, numeric: i32) -> *mut u8 {
     unsafe {
         if OPTIONS_IS_ARRAY(o) {
-            if idx == -1 {
+            let Some(key) = key else {
                 let mut result = null_mut();
                 let mut last: *mut u8 = null_mut();
 
@@ -712,9 +788,12 @@ pub unsafe fn options_to_string(o: *mut options_entry, idx: i32, numeric: i32) -
                     return xstrdup(c!("")).as_ptr();
                 }
                 return result;
-            }
+            };
 
-            let a = options_array_item(o, idx as u32);
+            let Some(key) = options_array_correct_key(key) else {
+                return xstrdup(c!("")).as_ptr();
+            };
+            let a = options_array_item(o, &key);
             if a.is_null() {
                 return xstrdup(c!("")).as_ptr();
             }
@@ -725,57 +804,65 @@ pub unsafe fn options_to_string(o: *mut options_entry, idx: i32, numeric: i32) -
     }
 }
 
-pub fn options_parse(name: &str) -> Option<(String, i32)> {
+/// Split an option name into the name and the key of an array item: `name[key]`. The key is in
+/// its stored form (see `options_array_correct_key`). None if the name is empty or the brackets
+/// or the key are not valid.
+pub fn options_parse(name: &str) -> Option<(String, Option<String>)> {
     if name.is_empty() {
         return None;
     }
 
-    let mut copy = name.to_string();
-
-    let Some(cp) = copy.find('[') else {
-        return Some((copy, -1));
+    let Some(cp) = name.find('[') else {
+        return Some((name.to_string(), None));
     };
 
-    let end = copy[cp+1..].find(']').map(|end| end + cp + 1)?;
+    let end = name[cp + 1..].find(']').map(|end| end + cp + 1)?;
 
-    if end != copy.len() - 1 || !copy.as_bytes()[end - 1].is_ascii_digit() {
+    if end != name.len() - 1 || end == cp + 1 {
         return None;
     }
 
-    let Ok(parsed_idx) = copy[cp+1..end].parse::<i32>() else {
-        return None;
-    };
-
-    copy.truncate(cp);
-    Some((copy, parsed_idx))
+    let key = options_array_correct_key(&name[cp + 1..end])?;
+    Some((name[..cp].to_string(), Some(key)))
 }
 
+/// Get the option of a name with a key. The key is None if the name has none, or if there is no
+/// option.
 pub unsafe fn options_parse_get(
     oo: *mut options,
     s: &str,
-    idx: *mut i32,
+    array_key: &mut Option<String>,
     only: i32,
 ) -> *mut options_entry {
     unsafe {
-        let Some((name, idx_value)) = options_parse(s) else {
+        *array_key = None;
+        let Some((name, key)) = options_parse(s) else {
             return null_mut();
         };
-        *idx = idx_value;
 
-        if only != 0 {
+        let o = if only != 0 {
             options_get_only(oo, &name)
         } else {
             options_get(&mut *oo, &name)
+        };
+        if !o.is_null() {
+            *array_key = key;
         }
+        o
     }
 }
 
-pub unsafe fn options_match(s: &str, idx: *mut i32, ambiguous: *mut i32) -> Option<String> {
+pub unsafe fn options_match(
+    s: &str,
+    array_key: &mut Option<String>,
+    ambiguous: *mut i32,
+) -> Option<String> {
     unsafe {
-        let (parsed, idx_value) = options_parse(s)?;
-        *idx = idx_value;
+        *array_key = None;
+        let (parsed, key) = options_parse(s)?;
 
         if parsed.starts_with('@') {
+            *array_key = key;
             *ambiguous = 0;
             return Some(parsed);
         }
@@ -803,6 +890,7 @@ pub unsafe fn options_match(s: &str, idx: *mut i32, ambiguous: *mut i32) -> Opti
             return None;
         }
 
+        *array_key = key;
         Some((*found).name.to_string())
     }
 }
@@ -811,21 +899,25 @@ pub unsafe fn options_match(s: &str, idx: *mut i32, ambiguous: *mut i32) -> Opti
 unsafe fn options_match_get(
     oo: *mut options,
     s: &str,
-    idx: *mut i32,
+    array_key: &mut Option<String>,
     only: i32,
     ambiguous: *mut i32,
 ) -> *mut options_entry {
     unsafe {
-        let Some(name) = options_match(s, idx, ambiguous) else {
+        let Some(name) = options_match(s, array_key, ambiguous) else {
             return null_mut();
         };
 
         *ambiguous = 0;
-        if only != 0 {
+        let o = if only != 0 {
             options_get_only(oo, &name)
         } else {
             options_get(&mut *oo, &name)
+        };
+        if o.is_null() {
+            *array_key = None;
         }
+        o
     }
 }
 
@@ -1565,11 +1657,14 @@ pub unsafe fn options_push_changes(name: &str) {
 }
 
 // note one difference was that this function previously could avoid allocation on error
-pub unsafe fn options_remove_or_default(o: *mut options_entry, idx: i32) -> Result<(), CString> {
+pub unsafe fn options_remove_or_default(
+    o: *mut options_entry,
+    key: Option<&str>,
+) -> Result<(), CString> {
     unsafe {
         let oo = (*o).owner;
 
-        if idx == -1 {
+        let Some(key) = key else {
             if !(*o).tableentry.is_null()
                 && (oo == GLOBAL_OPTIONS || oo == GLOBAL_S_OPTIONS || oo == GLOBAL_W_OPTIONS)
             {
@@ -1577,9 +1672,74 @@ pub unsafe fn options_remove_or_default(o: *mut options_entry, idx: i32) -> Resu
             } else {
                 options_remove(o);
             }
-        } else {
-            options_array_set(o, idx as u32, None, false)?;
+            return Ok(());
+        };
+        options_array_set(o, key, None, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(key: &str) -> options_array_item {
+        options_array_item {
+            key: xstrdup__(key),
+            value: options_value { number: 0 },
+            entry: rb_entry::default(),
         }
-        Ok(())
+    }
+
+    fn order(k1: &str, k2: &str) -> cmp::Ordering {
+        options_array_cmp(&item(k1), &item(k2))
+    }
+
+    #[test]
+    fn keys_are_numbers_text_or_invalid() {
+        use options_array_key_kind::*;
+        assert_eq!(options_array_key_to_number("0"), Number(0));
+        assert_eq!(options_array_key_to_number("0042"), Number(42));
+        assert_eq!(options_array_key_to_number("4294967295"), Number(u32::MAX));
+        assert_eq!(options_array_key_to_number("4294967296"), Invalid);
+        assert_eq!(options_array_key_to_number(""), Invalid);
+        assert_eq!(options_array_key_to_number("zoom"), Text);
+        assert_eq!(options_array_key_to_number("1a"), Text);
+        assert_eq!(options_array_key_to_number("-1"), Text);
+    }
+
+    #[test]
+    fn numbers_are_stored_plain() {
+        assert_eq!(options_array_correct_key("007").as_deref(), Some("7"));
+        assert_eq!(options_array_correct_key("zoom").as_deref(), Some("zoom"));
+        assert_eq!(options_array_correct_key("99999999999"), None);
+        assert_eq!(options_array_correct_key(""), None);
+    }
+
+    #[test]
+    fn numbers_sort_first_and_by_value() {
+        assert_eq!(order("2", "10"), cmp::Ordering::Less);
+        assert_eq!(order("10", "2"), cmp::Ordering::Greater);
+        assert_eq!(order("10", "a"), cmp::Ordering::Less);
+        assert_eq!(order("a", "10"), cmp::Ordering::Greater);
+        assert_eq!(order("a", "b"), cmp::Ordering::Less);
+        assert_eq!(order("b", "b"), cmp::Ordering::Equal);
+    }
+
+    #[test]
+    fn name_and_key_are_split() {
+        assert_eq!(options_parse("status"), Some(("status".to_string(), None)));
+        assert_eq!(
+            options_parse("command-alias[zoom]"),
+            Some(("command-alias".to_string(), Some("zoom".to_string())))
+        );
+        assert_eq!(
+            options_parse("status-format[007]"),
+            Some(("status-format".to_string(), Some("7".to_string())))
+        );
+        assert_eq!(options_parse("a[]"), None);
+        assert_eq!(options_parse("a[b"), None);
+        assert_eq!(options_parse("a[b]c"), None);
+        assert_eq!(options_parse("a[99999999999]"), None);
+        assert_eq!(options_parse(""), None);
     }
 }
