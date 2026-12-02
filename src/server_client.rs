@@ -522,6 +522,9 @@ pub unsafe fn server_client_lost(c: *mut client) {
 
         evtimer_del(&raw mut (*c).repeat_timer);
         evtimer_del(&raw mut (*c).click_timer);
+        if event_initialized(&raw const (*c).cycle_timer) != 0 {
+            evtimer_del(&raw mut (*c).cycle_timer);
+        }
 
         key_bindings_unref_table((*c).keytable);
 

@@ -2640,6 +2640,7 @@ struct client {
     click_event: mouse_event,
 
     status: status_line,
+    cycle_timer: event,
     theme: client_theme,
     /// The terminal colour for each theme colour, 8 (default) if none.
     theme_colours: [i32; COLOUR_THEME_COUNT],

@@ -113,6 +113,7 @@ bitflags::bitflags! {
         const FORMAT_OPTIONS = 0x40000000;
         const FORMAT_ENVIRON = 0x80000000;
         const FORMAT_DIFFERENCE = 0x100000000;
+        const FORMAT_CYCLE = 0x200000000;
     }
 }
 
@@ -134,6 +135,9 @@ const FORMAT_TIME_LIMIT: u64 = 100;
 /// How often to check the time in long loops.
 const FORMAT_TIME_LOOP_CHECK: u32 = 10000;
 
+/// Fixed animation period (ms): redraw interval and shortest frame step.
+const FORMAT_CYCLE_PERIOD: u32 = 100;
+
 bitflags::bitflags! {
     /// Format expand flags.
     #[repr(transparent)]
@@ -141,6 +145,7 @@ bitflags::bitflags! {
     pub struct format_expand_flags: i32 {
         const FORMAT_EXPAND_TIME = 0x1;
         const FORMAT_EXPAND_NOJOBS = 0x2;
+        const FORMAT_EXPAND_NOCYCLE = 0x4;
     }
 }
 
@@ -417,7 +422,11 @@ pub unsafe fn format_job_get(es: *mut format_expand_state, cmd: *mut u8) -> *mut
 
         let mut next = MaybeUninit::<format_expand_state>::uninit();
         let next = next.as_mut_ptr();
-        format_copy_state(next, es, format_expand_flags::FORMAT_EXPAND_NOJOBS);
+        format_copy_state(
+            next,
+            es,
+            format_expand_flags::FORMAT_EXPAND_NOJOBS | format_expand_flags::FORMAT_EXPAND_NOCYCLE,
+        );
         (*next).flags &= !format_expand_flags::FORMAT_EXPAND_TIME;
 
         let expanded = format_expand1(next, cmd);
@@ -4570,7 +4579,7 @@ pub unsafe fn format_build_modifiers(
         // int argc;
 
         // Modifiers are a ; separated list of the forms:
-        //      l,m,C,a,b,c,d,I,n,t,w,q,E,T,S,W,P,O,V,R,<,>
+        //      l,m,C,a,b,c,d,I,n,t,w,q,E,T,S,W,P,O,V,R,A,<,>
         // 	=a
         // 	=/a
         //      =/a/
@@ -4590,7 +4599,7 @@ pub unsafe fn format_build_modifiers(
             }
 
             // Check single character modifiers with no arguments.
-            if !strchr(c!("labdnwETSWPOVL!<>"), *cp as i32).is_null() && format_is_end(*cp.add(1)) {
+            if !strchr(c!("labdnwETSWPOVL!<>A"), *cp as i32).is_null() && format_is_end(*cp.add(1)) {
                 format_add_modifier(&raw mut list, count, cp, 1, null_mut(), 0);
                 cp = cp.add(1);
                 continue;
@@ -4612,7 +4621,7 @@ pub unsafe fn format_build_modifiers(
             }
 
             // Now try single character with arguments.
-            if strchr(c!("ImCLNPSOVst=pReqWc"), *cp as i32).is_null() {
+            if strchr(c!("ImCLNPSOVst=pReqWcA"), *cp as i32).is_null() {
                 break;
             }
             let mut c = *cp;
@@ -5648,6 +5657,64 @@ pub unsafe fn format_replace_expression(
     }
 }
 
+/// Callback for the cycle timer: redraw the status line.
+unsafe extern "C-unwind" fn format_cycle_callback(_fd: i32, _events: i16, c: NonNull<client>) {
+    unsafe {
+        let c = c.as_ptr();
+
+        if (*c).message_string.is_null() && (*c).prompt.is_null() {
+            (*c).flags |= client_flag::REDRAWSTATUS;
+        }
+    }
+}
+
+/// Arm the cycle timer to redraw the status line if it is not already.
+unsafe fn format_cycle_start_timer(c: *mut client) {
+    unsafe {
+        let tv = libc::timeval {
+            tv_sec: (FORMAT_CYCLE_PERIOD / 1000) as libc::time_t,
+            tv_usec: ((FORMAT_CYCLE_PERIOD % 1000) * 1000) as libc::suseconds_t,
+        };
+
+        if event_initialized(&raw const (*c).cycle_timer) == 0 {
+            evtimer_set(&raw mut (*c).cycle_timer, format_cycle_callback, NonNull::new_unchecked(c));
+        }
+        if evtimer_pending(&raw const (*c).cycle_timer, null_mut()) == 0 {
+            evtimer_add(&raw mut (*c).cycle_timer, &raw const tv);
+        }
+    }
+}
+
+/// Expand the "A" animation modifier: the frame in the comma separated list that is current.
+unsafe fn format_cycle(es: *mut format_expand_state, frames: *const u8, count: u32) -> *mut u8 {
+    unsafe {
+        let ft = (*es).ft;
+
+        // A cycle is only expanded in a status format, and never in the command or output of #()
+        // where it would change on every frame and make the job run again.
+        if !(*ft).flags.intersects(format_flags::FORMAT_STATUS)
+            || (*es).flags.intersects(format_expand_flags::FORMAT_EXPAND_NOCYCLE)
+            || *frames == b'\0'
+        {
+            return xstrdup(c!("")).as_ptr();
+        }
+
+        // There is at least one frame.
+        let frames = CStr::from_ptr(frames.cast()).to_bytes();
+        let n = frames.iter().filter(|&&b| b == b',').count() + 1;
+        let index = (*es).start_time / u64::from(count.wrapping_mul(FORMAT_CYCLE_PERIOD)) % n as u64;
+
+        // Redraw the status line so the frames advance on their own; a single frame never changes
+        // so there is nothing to redraw for.
+        if n > 1 && !(*ft).client.is_null() {
+            format_cycle_start_timer((*ft).client);
+        }
+
+        let frame = frames.split(|&b| b == b',').nth(index as usize).unwrap_or_default();
+        xstrndup(frame.as_ptr(), frame.len()).as_ptr()
+    }
+}
+
 /// Replace a key.
 pub unsafe fn format_replace(
     es: *mut format_expand_state,
@@ -5679,6 +5746,7 @@ pub unsafe fn format_replace(
         let mut modifiers: format_modifiers = format_modifiers::empty();
         let mut limit: i32 = 0;
         let mut width: i32 = 0;
+        let mut cycle_count: u32 = 1;
 
         let mut c;
 
@@ -5763,6 +5831,12 @@ pub unsafe fn format_replace(
                                 } else {
                                     width = strtonum(*(*fm).argv, -FORMAT_MAX_WIDTH, FORMAT_MAX_WIDTH)
                                         .unwrap_or_default();
+                                }
+                            }
+                            b'A' => {
+                                modifiers |= format_modifiers::FORMAT_CYCLE;
+                                if (*fm).argc >= 1 {
+                                    cycle_count = strtonum(*(*fm).argv, 1, 100).unwrap_or(1);
                                 }
                             }
                             b'w' => modifiers |= format_modifiers::FORMAT_WIDTH,
@@ -5920,6 +5994,13 @@ pub unsafe fn format_replace(
                             None => xstrdup(c!("")).as_ptr(),
                         };
                     }
+                    break 'done;
+                }
+
+                // Is this an animation cycle?
+                if modifiers.intersects(format_modifiers::FORMAT_CYCLE) {
+                    value = format_cycle(es, copy, cycle_count);
+                    format_log1!(es, __func__, "cycle '{}' is: {}", _s(copy), _s(value));
                     break 'done;
                 }
 
