@@ -3364,8 +3364,16 @@ pub unsafe fn screen_write_alternateon(
             return;
         }
         if !wp.is_null() {
+            let pending = !tailq_empty(&raw mut (*wp).resize_queue);
             window_pane_clear_resizes(wp, null_mut());
+            if event_initialized(&raw mut (*wp).resize_timer) != 0 {
+                evtimer_del(&raw mut (*wp).resize_timer);
+            }
             layout_fix_panes((*wp).window, null_mut());
+            if pending || !tailq_empty(&raw mut (*wp).resize_queue) {
+                window_pane_send_resize(wp, (*wp).sx, (*wp).sy);
+                window_pane_clear_resizes(wp, null_mut());
+            }
             server_redraw_window_borders((*wp).window);
         }
 
