@@ -1845,7 +1845,7 @@ pub unsafe fn layout_floating_args_parse(
                 (*w).last_new_pane_x as i32 + 4
             };
             (*w).last_new_pane_x = ox as u32;
-        } else if lines != pane_lines::PANE_LINES_NONE {
+        } else if args_has(args, 'X') && lines != pane_lines::PANE_LINES_NONE {
             // The position given is the position of the border.
             ox = ox.saturating_add(1);
         }
@@ -1856,7 +1856,7 @@ pub unsafe fn layout_floating_args_parse(
                 (*w).last_new_pane_y as i32 + 2
             };
             (*w).last_new_pane_y = oy as u32;
-        } else if lines != pane_lines::PANE_LINES_NONE {
+        } else if args_has(args, 'Y') && lines != pane_lines::PANE_LINES_NONE {
             oy = oy.saturating_add(1);
         }
 
