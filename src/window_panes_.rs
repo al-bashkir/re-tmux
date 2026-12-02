@@ -16,7 +16,10 @@ use crate::*;
 
 pub static WINDOW_PANES_MODE: window_mode = window_mode {
     name: "panes-mode",
-    flags: WINDOW_MODE_HIDE_PANE_STATUS | WINDOW_MODE_NO_STACK,
+    flags: WINDOW_MODE_HIDE_PANE_STATUS
+        | WINDOW_MODE_NO_STACK
+        | WINDOW_MODE_FILL_WINDOW
+        | WINDOW_MODE_HIDE_SCROLLBARS,
 
     init: window_panes_init,
     free: window_panes_free,

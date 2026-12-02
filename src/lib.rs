@@ -1271,6 +1271,10 @@ type menu_choice_cb = Option<unsafe fn(*mut menu, u32, key_code, *mut c_void)>;
 const WINDOW_MODE_HIDE_PANE_STATUS: i32 = 0x1;
 /// Window mode flag: setting another mode replaces this one instead of stacking on it.
 const WINDOW_MODE_NO_STACK: i32 = 0x2;
+/// Window mode flag: the mode fills the window.
+const WINDOW_MODE_FILL_WINDOW: i32 = 0x4;
+/// Window mode flag: the scrollbars are hidden while the window is zoomed with this mode active.
+const WINDOW_MODE_HIDE_SCROLLBARS: i32 = 0x8;
 
 #[expect(clippy::type_complexity)]
 /// Window mode. Windows can be in several modes and this is used to call the

@@ -2662,7 +2662,14 @@ pub unsafe fn window_pane_show_scrollbar(wp: *mut window_pane) -> bool {
         if SCREEN_IS_ALTERNATE(&raw mut (*wp).base) {
             return false;
         }
-        let sb_option = (*(*wp).window).sb;
+        let w = (*wp).window;
+        if (*w).flags.intersects(window_flag::ZOOMED) && !(*w).active.is_null() {
+            let wme = tailq_first(&raw mut (*(*w).active).modes);
+            if !wme.is_null() && (*(*wme).mode).flags & WINDOW_MODE_HIDE_SCROLLBARS != 0 {
+                return false;
+            }
+        }
+        let sb_option = (*w).sb;
         sb_option == PANE_SCROLLBARS_ALWAYS
             || sb_option == PANE_SCROLLBARS_AUTOHIDE
             || (sb_option == PANE_SCROLLBARS_MODAL && window_pane_mode(wp) != WINDOW_PANE_NO_MODE)
