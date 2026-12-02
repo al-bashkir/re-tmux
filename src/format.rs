@@ -4774,8 +4774,8 @@ pub unsafe fn format_window_name(es: *mut format_expand_state, fmt: *const u8) -
     }
 }
 
-/// Add neighbor window variables to the format tree.
-unsafe fn format_add_window_neighbor(
+/// Add neighbour window variables to the format tree.
+unsafe fn format_add_window_neighbour(
     nft: *mut format_tree,
     wl: *mut winlink,
     s: *mut session,
@@ -4851,15 +4851,15 @@ pub unsafe fn format_loop_windows(
             format_loop_add(nft, i, n);
             format_defaults(nft, (*ft).c, NonNull::new((*ft).s), NonNull::new(wl), None);
 
-            // Add neighbor window data to the format tree.
+            // Add neighbour window data to the format tree.
             let curw = (*(*ft).s).curw;
             format_add!(nft, "window_after_active", "{}", (i > 0 && l[i - 1] == curw) as i32);
             format_add!(nft, "window_before_active", "{}", (i + 1 < n && l[i + 1] == curw) as i32);
             if i + 1 < n {
-                format_add_window_neighbor(nft, l[i + 1], (*ft).s, "next");
+                format_add_window_neighbour(nft, l[i + 1], (*ft).s, "next");
             }
             if i > 0 {
-                format_add_window_neighbor(nft, l[i - 1], (*ft).s, "prev");
+                format_add_window_neighbour(nft, l[i - 1], (*ft).s, "prev");
             }
 
             let mut next = zeroed();
