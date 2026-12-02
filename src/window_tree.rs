@@ -106,6 +106,7 @@ struct window_tree_modedata {
     command: *mut u8,
     squash_groups: bool,
     hide_preview_this_pane: bool,
+    preview_is_info: bool,
     prompt_flags: prompt_flags,
 
     item_list: *mut *mut window_tree_itemdata,
@@ -846,6 +847,183 @@ unsafe fn window_tree_draw_window(
     }
 }
 
+/// One flag in the info view: green if the condition is true, grey if not.
+macro_rules! window_tree_flag {
+    ($label:literal, $cond:literal) => {
+        concat!("#{?", $cond, ",#[fg=themegreen],#[fg=themelightgrey]}", $label, "#[default]")
+    };
+}
+
+/// A row of the info view: a grey label, a border and the value.
+macro_rules! window_tree_info_row {
+    ($label:literal, $($value:expr),+) => {
+        concat!("#[fg=themelightgrey]", $label, " #[#{E:tree-mode-border-style},acs]x#[default] ", $($value),+)
+    };
+}
+
+static WINDOW_TREE_PANE_INFO_LINES: &[&str] = &[
+    window_tree_info_row!("Pane         ", "#{pane_index} #[fg=themelightgrey](#{pane_id})#[default]"),
+    window_tree_info_row!("Title        ", "#{pane_title}"),
+    window_tree_info_row!("Command      ", "#{pane_current_command} #[fg=themelightgrey](PID #{pane_pid})#[default]"),
+    window_tree_info_row!("Path         ", "#{pane_current_path}"),
+    window_tree_info_row!("TTY          ", "#{pane_tty}"),
+    window_tree_info_row!("Position     ", "#{pane_x},#{pane_y} #{pane_width}x#{pane_height}"),
+    window_tree_info_row!("Mode         ", "#{?pane_in_mode,#{pane_mode},none}"),
+    window_tree_info_row!(
+        "Flags        ",
+        window_tree_flag!("active", "pane_active"),
+        " ",
+        window_tree_flag!("zoomed", "window_zoomed_flag"),
+        " ",
+        window_tree_flag!("marked", "pane_marked"),
+        " ",
+        window_tree_flag!("sync", "pane_synchronized"),
+        " ",
+        window_tree_flag!("dead", "pane_dead"),
+        " ",
+        window_tree_flag!("piped", "pane_pipe")
+    ),
+];
+
+static WINDOW_TREE_WINDOW_INFO_LINES: &[&str] = &[
+    window_tree_info_row!("Window       ", "#{window_index}: #{window_name} #[fg=themelightgrey](#{window_id})#[default]"),
+    window_tree_info_row!("Size         ", "#{window_width}x#{window_height}"),
+    window_tree_info_row!("Panes        ", "#{window_panes}"),
+    window_tree_info_row!(
+        "Activity Time",
+        "#{t:window_activity} #[fg=themelightgrey](#{t/r:window_activity})#[default]"
+    ),
+    window_tree_info_row!("Sessions     ", "#{s/,/ /:window_linked_sessions_list}"),
+    window_tree_info_row!(
+        "Flags        ",
+        window_tree_flag!("active", "window_active"),
+        " ",
+        window_tree_flag!("last", "window_last_flag"),
+        " ",
+        window_tree_flag!("bell", "window_bell_flag"),
+        " ",
+        window_tree_flag!("activity", "window_activity_flag"),
+        " ",
+        window_tree_flag!("silence", "window_silence_flag"),
+        " ",
+        window_tree_flag!("zoomed", "window_zoomed_flag"),
+        " ",
+        window_tree_flag!("marked", "window_marked_flag")
+    ),
+];
+
+static WINDOW_TREE_SESSION_INFO_LINES: &[&str] = &[
+    window_tree_info_row!("Session      ", "#{session_name} #[fg=themelightgrey](#{session_id})#[default]"),
+    window_tree_info_row!(
+        "Created Time ",
+        "#{t:session_created} #[fg=themelightgrey](#{t/r:session_created})#[default]"
+    ),
+    window_tree_info_row!(
+        "Activity Time",
+        "#{t:session_activity} #[fg=themelightgrey](#{t/r:session_activity})#[default]"
+    ),
+    window_tree_info_row!(
+        "Attached Time",
+        "#{?#{t:session_last_attached},#{t:session_last_attached} ",
+        "#[fg=themelightgrey](#{t/r:session_last_attached})#[default],never}"
+    ),
+    window_tree_info_row!("Clients      ", "#{s/,/ /:session_attached_list}"),
+    window_tree_info_row!("Windows      ", "#{session_windows}"),
+    window_tree_info_row!("Path         ", "#{session_path}"),
+    window_tree_info_row!("Group        ", "#{?session_grouped,#{session_group} (#{session_group_size}),none}"),
+    window_tree_info_row!(
+        "Flags        ",
+        window_tree_flag!("attached", "session_attached"),
+        " ",
+        window_tree_flag!("grouped", "session_grouped"),
+        " ",
+        window_tree_flag!("marked", "session_marked"),
+        " ",
+        window_tree_flag!("bell", "session_bell_flag"),
+        " ",
+        window_tree_flag!("activity", "session_activity_flag"),
+        " ",
+        window_tree_flag!("silence", "session_silence_flag")
+    ),
+];
+
+/// Draw the info view: the lines of the pane, window and session of the item, one group each.
+unsafe fn window_tree_draw_info(
+    data: *mut window_tree_modedata,
+    item: NonNull<window_tree_itemdata>,
+    ctx: *mut screen_write_ctx,
+    sx: u32,
+    sy: u32,
+) {
+    unsafe {
+        let s = (*ctx).s;
+        let (cx, cy) = ((*s).cx, (*s).cy);
+        let mut gc: grid_cell = zeroed();
+
+        let mut sp = None;
+        let mut wl = None;
+        let mut wp = None;
+        window_tree_pull_item(item, &raw mut sp, &raw mut wl, &raw mut wp);
+        if sp.is_none() || wp.is_none() {
+            return;
+        }
+
+        let mut groups: Vec<&[&str]> = Vec::with_capacity(3);
+        if (*item.as_ptr()).type_ == window_tree_type::WINDOW_TREE_PANE {
+            groups.push(WINDOW_TREE_PANE_INFO_LINES);
+        }
+        if matches!(
+            (*item.as_ptr()).type_,
+            window_tree_type::WINDOW_TREE_PANE | window_tree_type::WINDOW_TREE_WINDOW
+        ) {
+            groups.push(WINDOW_TREE_WINDOW_INFO_LINES);
+        }
+        groups.push(WINDOW_TREE_SESSION_INFO_LINES);
+
+        let ft = format_create(null_mut(), null_mut(), FORMAT_NONE, format_flags::empty());
+        format_defaults(ft, null_mut(), sp, wl, wp);
+
+        let mut i: u32 = 0;
+        'groups: for (j, lines) in groups.iter().enumerate() {
+            if j != 0 {
+                if i == sy {
+                    break;
+                }
+                window_tree_border_cell(&raw mut gc, (*(*(*data).wp).window).options, null_mut());
+                screen_write_cursormove(ctx, cx as i32, (cy + i) as i32, 0);
+                screen_write_hline(ctx, sx, 0, 0, box_lines::BOX_LINES_DEFAULT, &raw const gc);
+                if sx > 14 {
+                    gc.attr |= grid_attr::GRID_ATTR_CHARSET;
+                    screen_write_cursormove(ctx, (cx + 14) as i32, (cy + i) as i32, 0);
+                    screen_write_putc(ctx, &raw const gc, b'n');
+                }
+                i += 1;
+            }
+            for line in *lines {
+                if i == sy {
+                    break 'groups;
+                }
+                let template = CString::new(*line).unwrap();
+                let expanded = format_expand(ft, template.as_ptr().cast());
+                screen_write_cursormove(ctx, cx as i32, (cy + i) as i32, 0);
+                format_draw(ctx, &GRID_DEFAULT_CELL, sx, &cstr_to_str(expanded), null_mut(), 0);
+                free_(expanded);
+                i += 1;
+            }
+            if i == sy {
+                break;
+            }
+        }
+        if sx > 14 && i < sy {
+            window_tree_border_cell(&raw mut gc, (*(*(*data).wp).window).options, null_mut());
+            screen_write_cursormove(ctx, (cx + 14) as i32, (cy + i) as i32, 0);
+            screen_write_vline(ctx, sy - i, 0, 0, &raw const gc);
+        }
+
+        format_free(ft);
+    }
+}
+
 unsafe fn window_tree_draw(
     modedata: *mut c_void,
     itemdata: Option<NonNull<c_void>>,
@@ -863,6 +1041,11 @@ unsafe fn window_tree_draw(
         let Some(wp) = wp else {
             return;
         };
+
+        if (*modedata.cast::<window_tree_modedata>()).preview_is_info {
+            window_tree_draw_info(modedata.cast(), item.unwrap(), ctx, sx, sy);
+            return;
+        }
 
         match (*item.unwrap().as_ptr()).type_ {
             window_tree_type::WINDOW_TREE_NONE => (),
@@ -1053,7 +1236,7 @@ unsafe fn window_tree_swap(
     }
 }
 
-const WINDOW_TREE_HELP_LINES: [&str; 12] = [
+const WINDOW_TREE_HELP_LINES: [&str; 13] = [
     "#[fg=themelightgrey]      Enter #[#{E:tree-mode-border-style},acs]x#[default] Choose selected item",
     "#[fg=themelightgrey]       S-Up #[#{E:tree-mode-border-style},acs]x#[default] Swap current and previous window",
     "#[fg=themelightgrey]     S-Down #[#{E:tree-mode-border-style},acs]x#[default] Swap current and next window",
@@ -1063,6 +1246,7 @@ const WINDOW_TREE_HELP_LINES: [&str; 12] = [
     "#[fg=themelightgrey]          > #[#{E:tree-mode-border-style},acs]x#[default] Scroll previews right",
     "#[fg=themelightgrey]          m #[#{E:tree-mode-border-style},acs]x#[default] Set the marked pane",
     "#[fg=themelightgrey]          M #[#{E:tree-mode-border-style},acs]x#[default] Clear the marked pane",
+    "#[fg=themelightgrey]          i #[#{E:tree-mode-border-style},acs]x#[default] Toggle session, window and pane information",
     "#[fg=themelightgrey]          : #[#{E:tree-mode-border-style},acs]x#[default] Run a command for each tagged item",
     "#[fg=themelightgrey]          f #[#{E:tree-mode-border-style},acs]x#[default] Enter a format",
     "#[fg=themelightgrey]          H #[#{E:tree-mode-border-style},acs]x#[default] Jump to the starting pane",
@@ -1139,6 +1323,7 @@ unsafe fn window_tree_init(
             &raw mut s,
         );
         mode_tree_zoom((*data).data, args);
+        mode_tree_view_name((*data).data, "preview");
 
         mode_tree_build((*data).data);
         mode_tree_draw(&mut *(*data).data);
@@ -1566,6 +1751,10 @@ unsafe fn window_tree_key(
                 b'M' => {
                     server_clear_marked();
                     mode_tree_build((*data).data);
+                }
+                b'i' => {
+                    (*data).preview_is_info = !(*data).preview_is_info;
+                    mode_tree_view_name((*data).data, if (*data).preview_is_info { "info" } else { "preview" });
                 }
                 b'x' => {
                     window_tree_pull_item(item, &raw mut ns, &raw mut nwl, &raw mut nwp);
