@@ -1519,7 +1519,8 @@ unsafe fn input_c0_dispatch(ictx: *mut input_ctx) -> i32 {
         const SI: u8 = 0o17;
 
         match (*ictx).ch as u8 {
-            NUL | BEL => {
+            NUL => (),
+            BEL => {
                 if !wp.is_null() {
                     alerts_queue(NonNull::new((*wp).window).unwrap(), window_flag::BELL);
                 }
