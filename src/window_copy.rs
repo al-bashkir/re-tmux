@@ -191,7 +191,7 @@ pub struct window_copy_mode_data {
     rectflag: bool,      // in rectangle copy mode?
     scroll_exit: bool,   // exit on scroll to end?
     hide_position: bool, // hide position marker
-    line_numbers: bool,
+    line_numbers: i32, // 0 off, 1 from option, 2 default
 
     selflag: selflag,
 
@@ -480,7 +480,7 @@ pub unsafe fn window_copy_common_init(wme: *mut window_mode_entry) -> *mut windo
 
         (*data).jumptype = window_copy::WINDOW_COPY_OFF;
         (*data).jumpchar = null_mut();
-        (*data).line_numbers = true;
+        (*data).line_numbers = 1;
 
         screen_init(
             &raw mut (*data).screen,
@@ -587,7 +587,7 @@ pub unsafe fn window_copy_view_init(
 
         let data = window_copy_common_init(wme);
         (*data).viewmode = 1;
-        (*data).line_numbers = false;
+        (*data).line_numbers = 0;
 
         (*data).backing = Box::leak(Box::new(zeroed())) as *mut screen;
         screen_init((*data).backing, sx, screen_size_y(base), u32::MAX);
@@ -1106,6 +1106,8 @@ pub unsafe fn window_copy_formats(wme: *mut window_mode_entry, ft: *mut format_t
         };
         format_add!(ft, "copy_position", "{}", position);
         format_add!(ft, "copy_position_limit", "{}", limit);
+        format_add!(ft, "copy_line_numbers", "{}", window_copy_line_numbers_active(wme) as i32);
+        format_add!(ft, "refresh_active", "{}", (*data).refresh_active as i32);
         format_add!(ft, "rectangle_toggle", "{}", (*data).rectflag as i32);
 
         format_add!(ft, "copy_cursor_x", "{}", (*data).cx);
@@ -3541,7 +3543,7 @@ const WINDOW_COPY_CMD_NOT_READONLY: [&str; 43] = [
     "stop-selection",
 ];
 
-static WINDOW_COPY_CMD_TABLE: [window_copy_cmd_table_entry; 95] = [
+static WINDOW_COPY_CMD_TABLE: [window_copy_cmd_table_entry; 98] = [
     window_copy_cmd_table_entry {
         command: "append-selection",
         args: args_parse::new("", 0, 0, None),
@@ -3793,6 +3795,24 @@ static WINDOW_COPY_CMD_TABLE: [window_copy_cmd_table_entry; 95] = [
         args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_ALWAYS,
         f: window_copy_cmd_jump_to_mark,
+    },
+    window_copy_cmd_table_entry {
+        command: "line-numbers-on",
+        args: args_parse::new("", 0, 0, None),
+        clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_NEVER,
+        f: window_copy_cmd_line_numbers_on,
+    },
+    window_copy_cmd_table_entry {
+        command: "line-numbers-off",
+        args: args_parse::new("", 0, 0, None),
+        clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_NEVER,
+        f: window_copy_cmd_line_numbers_off,
+    },
+    window_copy_cmd_table_entry {
+        command: "line-numbers-toggle",
+        args: args_parse::new("", 0, 0, None),
+        clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_NEVER,
+        f: window_copy_cmd_line_numbers_toggle,
     },
     window_copy_cmd_table_entry {
         command: "next-prompt",
@@ -5748,16 +5768,20 @@ unsafe fn window_copy_line_number_mode(wme: *mut window_mode_entry) -> window_co
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let oo: *mut options = (*(*wp).window).options;
 
-        if !(*data).line_numbers {
+        if (*data).line_numbers == 0 {
             return WINDOW_COPY_LINE_NUMBERS_OFF;
         }
-        match options_get_number_(oo, "copy-mode-line-numbers") {
+        let mode = match options_get_number_(oo, "copy-mode-line-numbers") {
             1 => WINDOW_COPY_LINE_NUMBERS_DEFAULT,
             2 => WINDOW_COPY_LINE_NUMBERS_ABSOLUTE,
             3 => WINDOW_COPY_LINE_NUMBERS_RELATIVE,
             4 => WINDOW_COPY_LINE_NUMBERS_HYBRID,
             _ => WINDOW_COPY_LINE_NUMBERS_OFF,
+        };
+        if (*data).line_numbers == 2 && mode == WINDOW_COPY_LINE_NUMBERS_OFF {
+            return WINDOW_COPY_LINE_NUMBERS_DEFAULT;
         }
+        mode
     }
 }
 
@@ -5846,12 +5870,63 @@ pub unsafe fn window_copy_set_line_numbers(wp: *mut window_pane, enabled: bool) 
         if wme.is_null() || (*wme).mode != &WINDOW_COPY_MODE {
             return;
         }
+        window_copy_set_line_numbers1(wme, enabled, false);
+    }
+}
+
+/// Turn the line numbers of a copy mode on or off. `force` makes them show even if the option is
+/// off (the mode is then 2, the default numbering).
+unsafe fn window_copy_set_line_numbers1(wme: *mut window_mode_entry, enabled: bool, force: bool) {
+    unsafe {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
-        if data.is_null() || (*data).line_numbers == enabled {
+        let oo: *mut options = (*(*(*wme).wp).window).options;
+
+        if data.is_null() {
             return;
         }
-        (*data).line_numbers = enabled;
+        let active = window_copy_line_numbers_active(wme);
+        let line_numbers = if !enabled {
+            0
+        } else if force
+            && options_get_number_(oo, "copy-mode-line-numbers")
+                == window_copy_line_numbers::WINDOW_COPY_LINE_NUMBERS_OFF as i64
+        {
+            2
+        } else {
+            1
+        };
+        if (*data).line_numbers == line_numbers && active == enabled {
+            return;
+        }
+        (*data).line_numbers = line_numbers;
         window_copy_redraw_screen(wme);
+    }
+}
+
+pub unsafe fn window_copy_cmd_line_numbers_on(
+    cs: *mut window_copy_cmd_state,
+) -> window_copy_cmd_action {
+    unsafe {
+        window_copy_set_line_numbers1((*cs).wme, true, true);
+        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+    }
+}
+
+pub unsafe fn window_copy_cmd_line_numbers_off(
+    cs: *mut window_copy_cmd_state,
+) -> window_copy_cmd_action {
+    unsafe {
+        window_copy_set_line_numbers1((*cs).wme, false, false);
+        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+    }
+}
+
+pub unsafe fn window_copy_cmd_line_numbers_toggle(
+    cs: *mut window_copy_cmd_state,
+) -> window_copy_cmd_action {
+    unsafe {
+        window_copy_set_line_numbers1((*cs).wme, !window_copy_line_numbers_active((*cs).wme), true);
+        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
     }
 }
 

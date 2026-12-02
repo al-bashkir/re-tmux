@@ -88,6 +88,9 @@ macro_rules! DEFAULT_PANE_MENU {
             " '#{?#{m/r:(copy|view)-mode,#{pane_mode}},Go To Top,}' '<' {send -X history-top}",
             " '#{?#{m/r:(copy|view)-mode,#{pane_mode}},Go To Bottom,}' '>' {send -X history-bottom}",
             " ''",
+            " '#{?#{==:#{pane_mode},copy-mode},#{?copy_line_numbers,Hide Line Numbers,Show Line Numbers},}' 'L' {send -X line-numbers-toggle}",
+            " '#{?#{==:#{pane_mode},copy-mode},#{?refresh_active,Refresh Off,Refresh On},}' 'r' {send -X refresh-toggle}",
+            " ''",
             " '#{?#{&&:#{buffer_size},#{!:#{pane_in_mode}}},Paste #[underscore]#{=/9/...:buffer_sample},}' 'p' {paste-buffer}",
             " ''",
             " '#{?mouse_word,Search For #[underscore]#{=/9/...:mouse_word},}' 'C-r' {if -F '#{?#{m/r:(copy|view)-mode,#{pane_mode}},0,1}' 'copy-mode -t='; send -Xt= search-backward -- \"#{q:mouse_word}\"}",
@@ -406,7 +409,7 @@ unsafe fn key_bindings_init_done(_item: *mut cmdq_item, _data: *mut c_void) -> c
 
 pub unsafe fn key_bindings_init() {
     #[rustfmt::skip]
-    static DEFAULTS: [&str; 303] = [
+    static DEFAULTS: [&str; 304] = [
         // Prefix keys.
         "bind -N 'Send the prefix key' C-b { send-prefix }",
         "bind -N 'Rotate through the panes' C-o { rotate-window }",
@@ -588,6 +591,7 @@ pub unsafe fn key_bindings_init() {
         "bind -Tcopy-mode , { send -X jump-reverse }",
         "bind -Tcopy-mode \\; { send -X jump-again }",
         "bind -Tcopy-mode F { command-prompt -P -1p'(jump backward)' { send -X jump-backward -- '%%' } }",
+        "bind -Tcopy-mode L { send -X line-numbers-toggle }",
         "bind -Tcopy-mode N { send -X search-reverse }",
         "bind -Tcopy-mode P { send -X toggle-position }",
         "bind -Tcopy-mode R { send -X rectangle-toggle }",
