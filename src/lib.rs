@@ -1628,6 +1628,13 @@ struct layout_cell {
     xoff: i32,
     yoff: i32,
 
+    /// Size and position the cell had as a floating cell (`u32::MAX` / `i32::MAX`: none).
+    saved_sx: u32,
+    saved_sy: u32,
+
+    saved_xoff: i32,
+    saved_yoff: i32,
+
     wp: *mut window_pane,
     cells: layout_cells,
 

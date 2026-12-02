@@ -18,8 +18,8 @@ pub static CMD_BREAK_PANE_ENTRY: cmd_entry = cmd_entry {
     name: "break-pane",
     alias: Some("breakp"),
 
-    args: args_parse::new("abdPF:n:s:t:", 0, 0, None),
-    usage: "[-abdP] [-F format] [-n window-name] [-s src-pane] [-t dst-window]",
+    args: args_parse::new("abdPF:n:s:t:Wx:X:y:Y:", 0, 0, None),
+    usage: "[-abdPW] [-F format] [-n window-name] [-s src-pane] [-t dst-window] [-x width] [-y height] [-X x-position] [-Y y-position]",
 
     source: cmd_entry_flag::new(b's', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
     target: cmd_entry_flag::new(
@@ -31,6 +31,55 @@ pub static CMD_BREAK_PANE_ENTRY: cmd_entry = cmd_entry {
     flags: cmd_flag::empty(),
     exec: cmd_break_pane_exec,
 };
+
+/// Lift a tiled pane out of the layout and make it floating (break-pane -W). The size and the
+/// position are the ones saved in the cell when the pane was floating before, or the defaults,
+/// and then the arguments.
+unsafe fn cmd_break_pane_float(
+    item: *mut cmdq_item,
+    args: *mut args,
+    w: *mut window,
+    wp: *mut window_pane,
+) -> cmd_retval {
+    unsafe {
+        let lc = (*wp).layout_cell;
+        let (mut sx, mut sy) = ((*lc).saved_sx, (*lc).saved_sy);
+        let (mut ox, mut oy) = ((*lc).saved_xoff, (*lc).saved_yoff);
+        let mut cause: *mut u8 = null_mut();
+        let lines = window_get_pane_lines(w);
+
+        if window_pane_is_floating(wp) {
+            cmdq_error!(item, "pane is already floating");
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+        if (*w).flags.intersects(window_flag::ZOOMED) {
+            cmdq_error!(item, "can't float a pane while window is zoomed");
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+
+        if layout_floating_args_parse(item, args, lines, w, &mut sx, &mut sy, &mut ox, &mut oy, &raw mut cause) != 0 {
+            cmdq_error!(item, "failed to float pane: {}", _s(cause));
+            free_(cause);
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+        layout_remove_tile(w, lc);
+        layout_set_size(lc, sx, sy, ox, oy);
+
+        (*lc).flags |= LAYOUT_CELL_FLOATING;
+        tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+        tailq_insert_head::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+
+        if !args_has(args, 'd') {
+            window_set_active_pane(w, wp, 1);
+        }
+        layout_fix_offsets(w);
+        layout_fix_panes(w, null_mut());
+        notify_window(c"window-layout-changed", w);
+        server_redraw_window(w);
+
+        cmd_retval::CMD_RETURN_NORMAL
+    }
+}
 
 pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
     unsafe {
@@ -48,6 +97,10 @@ pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
         let name = args_get(args, b'n');
         let mut cause: *mut u8 = null_mut();
         let mut idx = (*target).idx;
+
+        if args_has(args, 'W') {
+            return cmd_break_pane_float(item, args, w, wp);
+        }
 
         if !name.is_null() && !check_name(name, WINDOW_NAME_FORBID) {
             cmdq_error!(item, "invalid window name: {}", _s(name));

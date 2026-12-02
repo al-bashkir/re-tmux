@@ -38,6 +38,10 @@ pub unsafe fn layout_create_cell(lcparent: *mut layout_cell) -> *mut layout_cell
             sy: u32::MAX,
             xoff: i32::MAX,
             yoff: i32::MAX,
+            saved_sx: u32::MAX,
+            saved_sy: u32::MAX,
+            saved_xoff: i32::MAX,
+            saved_yoff: i32::MAX,
             wp: null_mut(),
             cells: tailq_head {
                 tqh_first: null_mut(),
@@ -770,19 +774,20 @@ pub unsafe fn layout_resize_pane_to(wp: *mut window_pane, type_: layout_type, ne
     }
 }
 
-/// Resize a floating pane to an absolute size.
+/// Resize a floating pane to an absolute size. Return -1 with `cause` set (the caller frees it)
+/// if the pane cannot be resized.
 pub unsafe fn layout_resize_floating_pane_to(
     wp: *mut window_pane,
     type_: layout_type,
     size: u32,
     cause: *mut *mut u8,
-) {
+) -> i32 {
     unsafe {
         let lc = (*wp).layout_cell;
 
         if (*lc).flags & LAYOUT_CELL_FLOATING == 0 {
             *cause = xstrdup_(c"pane is not floating").as_ptr();
-            return;
+            return -1;
         }
 
         // The size includes the border, if there is one.
@@ -795,42 +800,44 @@ pub unsafe fn layout_resize_floating_pane_to(
         };
         if !(PANE_MINIMUM..=PANE_MAXIMUM).contains(&size) {
             *cause = xstrdup_(c"size is too big or too small").as_ptr();
-            return;
+            return -1;
         }
 
         if type_ == layout_type::LAYOUT_TOPBOTTOM {
             if (*lc).sy == size {
-                return;
+                return 0;
             }
             (*lc).sy = size;
         } else {
             if (*lc).sx == size {
-                return;
+                return 0;
             }
             (*lc).sx = size;
         }
         redraw_invalidate_scene((*wp).window);
+        0
     }
 }
 
 /// Resize a floating pane relative to its current size. With `opposite` the top left corner moves
-/// by the change too (the size grows to the left or the top).
+/// by the change too (the size grows to the left or the top). Return -1 with `cause` set (the
+/// caller frees it) if the pane cannot be resized.
 pub unsafe fn layout_resize_floating_pane(
     wp: *mut window_pane,
     type_: layout_type,
     change: i32,
     opposite: bool,
     cause: *mut *mut u8,
-) {
+) -> i32 {
     unsafe {
         let lc = (*wp).layout_cell;
 
         if (*lc).flags & LAYOUT_CELL_FLOATING == 0 {
             *cause = xstrdup_(c"pane is not floating").as_ptr();
-            return;
+            return -1;
         }
         if change == 0 {
-            return;
+            return 0;
         }
 
         let topbottom = type_ == layout_type::LAYOUT_TOPBOTTOM;
@@ -853,7 +860,7 @@ pub unsafe fn layout_resize_floating_pane(
             (PANE_MINIMUM as i64..=PANE_MAXIMUM as i64).contains(&new_size),
         ) else {
             *cause = xstrdup_(c"change is too big or too small").as_ptr();
-            return;
+            return -1;
         };
 
         if topbottom {
@@ -864,6 +871,7 @@ pub unsafe fn layout_resize_floating_pane(
             (*lc).xoff = new_off;
         }
         redraw_invalidate_scene((*wp).window);
+        0
     }
 }
 
@@ -1645,12 +1653,47 @@ pub unsafe fn layout_get_floating_cell(
     cause: *mut *mut u8,
 ) -> *mut layout_cell {
     unsafe {
+        let (mut sx, mut sy, mut ox, mut oy) = (u32::MAX, u32::MAX, i32::MAX, i32::MAX);
+
+        if layout_floating_args_parse(item, args, lines, w, &mut sx, &mut sy, &mut ox, &mut oy, cause) != 0 {
+            return null_mut();
+        }
+
+        layout_floating_pane(w, wp, sx, sy, ox, oy)
+    }
+}
+
+/// Work out the size and the position of a floating cell from the arguments (-x -y -X -Y). A size
+/// or position that is `u32::MAX` / `i32::MAX` on entry is not set (the size is half the window
+/// width and a quarter of the height, the position steps right and down from the last new
+/// pane); a value that is set is the default for an argument that is not given. Return -1 with
+/// `cause` set (the caller frees it) if an argument is not valid.
+pub unsafe fn layout_floating_args_parse(
+    item: *mut cmdq_item,
+    args: *mut args,
+    lines: pane_lines,
+    w: *mut window,
+    sxp: &mut u32,
+    syp: &mut u32,
+    oxp: &mut i32,
+    oyp: &mut i32,
+    cause: *mut *mut u8,
+) -> i32 {
+    unsafe {
         // A pane of no cells would stop the server when it gets output (C allows 0 here), so the
         // size is at least PANE_MINIMUM, as for a tiled pane or a mouse resize.
-        let mut sx = ((*w).sx / 2).max(PANE_MINIMUM) as i32;
-        let mut sy = ((*w).sy / 4).max(PANE_MINIMUM) as i32;
-        let mut ox = i32::MAX;
-        let mut oy = i32::MAX;
+        let mut sx = if *sxp == u32::MAX {
+            ((*w).sx / 2).max(PANE_MINIMUM) as i32
+        } else {
+            i32::try_from(*sxp).unwrap_or(i32::MAX)
+        };
+        let mut sy = if *syp == u32::MAX {
+            ((*w).sy / 4).max(PANE_MINIMUM) as i32
+        } else {
+            i32::try_from(*syp).unwrap_or(i32::MAX)
+        };
+        let mut ox = *oxp;
+        let mut oy = *oyp;
         let mut error: *mut u8 = null_mut();
 
         // The results are at most PANE_MAXIMUM, so they fit an int. The size given is the size
@@ -1668,7 +1711,7 @@ pub unsafe fn layout_get_floating_cell(
             if !error.is_null() {
                 *cause = format_nul!("position {}", _s(error));
                 free_(error);
-                return null_mut();
+                return -1;
             }
             if lines != pane_lines::PANE_LINES_NONE {
                 sx -= 2;
@@ -1687,7 +1730,7 @@ pub unsafe fn layout_get_floating_cell(
             if !error.is_null() {
                 *cause = format_nul!("position {}", _s(error));
                 free_(error);
-                return null_mut();
+                return -1;
             }
             if lines != pane_lines::PANE_LINES_NONE {
                 sy -= 2;
@@ -1706,7 +1749,7 @@ pub unsafe fn layout_get_floating_cell(
             if !error.is_null() {
                 *cause = format_nul!("position {}", _s(error));
                 free_(error);
-                return null_mut();
+                return -1;
             }
         }
         if args_has(args, 'Y') {
@@ -1722,7 +1765,7 @@ pub unsafe fn layout_get_floating_cell(
             if !error.is_null() {
                 *cause = format_nul!("position {}", _s(error));
                 free_(error);
-                return null_mut();
+                return -1;
             }
         }
 
@@ -1736,7 +1779,7 @@ pub unsafe fn layout_get_floating_cell(
             (*w).last_new_pane_x = ox as u32;
         } else if lines != pane_lines::PANE_LINES_NONE {
             // The position given is the position of the border.
-            ox += 1;
+            ox = ox.saturating_add(1);
         }
         if oy == i32::MAX {
             oy = if (*w).last_new_pane_y == 0 || (*w).last_new_pane_y > (*w).sy {
@@ -1746,19 +1789,23 @@ pub unsafe fn layout_get_floating_cell(
             };
             (*w).last_new_pane_y = oy as u32;
         } else if lines != pane_lines::PANE_LINES_NONE {
-            oy += 1;
+            oy = oy.saturating_add(1);
         }
 
         if !(PANE_MINIMUM as i32..=PANE_MAXIMUM as i32).contains(&sx) {
             *cause = xstrdup_(c"invalid width").as_ptr();
-            return null_mut();
+            return -1;
         }
         if !(PANE_MINIMUM as i32..=PANE_MAXIMUM as i32).contains(&sy) {
             *cause = xstrdup_(c"invalid height").as_ptr();
-            return null_mut();
+            return -1;
         }
 
-        layout_floating_pane(w, wp, sx as u32, sy as u32, ox, oy)
+        *sxp = sx as u32;
+        *syp = sy as u32;
+        *oxp = ox;
+        *oyp = oy;
+        0
     }
 }
 

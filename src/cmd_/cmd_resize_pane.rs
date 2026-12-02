@@ -86,13 +86,13 @@ unsafe fn cmd_resize_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
                 return cmd_retval::CMD_RETURN_ERROR;
             }
             if window_pane_is_floating(wp) {
-                layout_resize_floating_pane_to(
+                if layout_resize_floating_pane_to(
                     wp,
                     layout_type::LAYOUT_LEFTRIGHT,
                     x as u32,
                     &raw mut cause,
-                );
-                if !cause.is_null() {
+                ) != 0
+                {
                     cmdq_error!(item, "size {}", _s(cause));
                     free_(cause);
                     return cmd_retval::CMD_RETURN_ERROR;
@@ -136,13 +136,13 @@ unsafe fn cmd_resize_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
                 | Err(_) => (),
             }
             if window_pane_is_floating(wp) {
-                layout_resize_floating_pane_to(
+                if layout_resize_floating_pane_to(
                     wp,
                     layout_type::LAYOUT_TOPBOTTOM,
                     y as u32,
                     &raw mut cause,
-                );
-                if !cause.is_null() {
+                ) != 0
+                {
                     cmdq_error!(item, "size {}", _s(cause));
                     free_(cause);
                     return cmd_retval::CMD_RETURN_ERROR;
@@ -179,8 +179,7 @@ unsafe fn cmd_resize_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
             if window_pane_is_floating(wp) {
                 let opposite = flag == b'L' || flag == b'U';
 
-                layout_resize_floating_pane(wp, type_, adjust, opposite, &raw mut cause);
-                if !cause.is_null() {
+                if layout_resize_floating_pane(wp, type_, adjust, opposite, &raw mut cause) != 0 {
                     cmdq_error!(item, "adjustment {}", _s(cause));
                     free_(cause);
                     return cmd_retval::CMD_RETURN_ERROR;
