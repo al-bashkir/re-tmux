@@ -123,6 +123,7 @@ cfg_pub_mods! {
     mod window_clock;
     mod window_copy;
     mod window_customize;
+    mod window_switch;
     mod window_tree;
     mod window_visible;
     mod xmalloc;
@@ -226,6 +227,7 @@ use crate::{
     window_clock::{WINDOW_CLOCK_MODE, WINDOW_CLOCK_TABLE},
     window_copy::{window_copy_add, *},
     window_customize::WINDOW_CUSTOMIZE_MODE,
+    window_switch::WINDOW_SWITCH_MODE,
     window_tree::WINDOW_TREE_MODE,
     window_visible::*,
     xmalloc::*,

@@ -270,7 +270,7 @@ macro_rules! options_table_window_hook {
     };
 }
 
-pub static OPTIONS_TABLE: [options_table_entry; 246] = [
+pub static OPTIONS_TABLE: [options_table_entry; 247] = [
     options_table_entry {
         name: "backspace",
         type_: options_table_type::OPTIONS_TABLE_KEY,
@@ -1779,6 +1779,16 @@ pub static OPTIONS_TABLE: [options_table_entry; 246] = [
         text: c!(
             "Whether the contents of the screen should be scrolled into history when clearing the whole screen."
         ),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "switch-mode-match-style",
+        type_: options_table_type::OPTIONS_TABLE_STRING,
+        scope: OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE,
+        default_str: Some("bg=cyan fg=black"),
+        flags: OPTIONS_TABLE_IS_STYLE,
+        separator: c!(","),
+        text: c!("Style of matched characters in switch mode."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
