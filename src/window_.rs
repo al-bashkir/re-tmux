@@ -496,6 +496,21 @@ unsafe fn window_fire_pane_changed(w: *mut window, wp: *mut window_pane, lastwp:
     }
 }
 
+/// Fire the event for a prompt that was opened or closed in a pane, with its type.
+unsafe fn window_fire_pane_prompt(name: &str, wp: *mut window_pane, type_: prompt_type) {
+    unsafe {
+        let mut ep = event_payload_create();
+        let mut fs: cmd_find_state = zeroed();
+
+        cmd_find_from_pane(&raw mut fs, wp, cmd_find_flags::empty());
+        event_payload_set_target(&mut ep, &raw const fs);
+        event_payload_set_pane(&mut ep, "pane", wp);
+        event_payload_set_window(&mut ep, "window", (*wp).window);
+        event_payload_set_string(&mut ep, "prompt_type", prompt_type_string(type_).as_bytes());
+        events_fire(name, ep);
+    }
+}
+
 /// Fire the event for a change of the mode of a pane: the name of the mode before and after it,
 /// each missing if the pane has none, and if a mode was entered or left.
 unsafe fn window_fire_pane_mode_changed(
@@ -928,6 +943,7 @@ pub unsafe fn window_zoom(wp: *mut window_pane) -> i32 {
         (*w).saved_layout_root = (*w).layout_root;
         layout_init(w, wp);
         (*w).flags |= window_flag::ZOOMED;
+        events_fire_window("window-zoomed", w);
         events_fire_window("window-layout-changed", w);
 
         redraw_invalidate_scene(w);
@@ -954,6 +970,7 @@ pub unsafe fn window_unzoom(w: *mut window, notify: i32) -> i32 {
         layout_fix_panes(w, null_mut());
 
         if notify != 0 {
+            events_fire_window("window-unzoomed", w);
             events_fire_window("window-layout-changed", w);
         }
 
@@ -1392,9 +1409,9 @@ unsafe fn window_pane_destroy(wp: *mut window_pane) {
         window_pane_wait_finish(wp);
         spawn_editor_finish(wp);
 
-        window_pane_clear_prompt(wp);
         rb_remove(&raw mut ALL_WINDOW_PANES, wp);
         (*wp).flags |= window_pane_flags::PANE_DESTROYED;
+        window_pane_clear_prompt(wp);
 
         window_pane_free_modes(wp);
         screen_write_clear_dirty(wp);
@@ -1572,6 +1589,18 @@ pub unsafe fn window_pane_resize(wp: *mut window_pane, sx: u32, sy: u32) {
         if let Some(wme) = NonNull::new(tailq_first(&raw mut (*wp).modes)) {
             ((*(*wme.as_ptr()).mode).resize)(wme, sx, sy);
         }
+
+        let mut ep = event_payload_create();
+        let mut fs: cmd_find_state = zeroed();
+        cmd_find_from_pane(&raw mut fs, wp, cmd_find_flags::empty());
+        event_payload_set_target(&mut ep, &raw const fs);
+        event_payload_set_pane(&mut ep, "pane", wp);
+        event_payload_set_window(&mut ep, "window", (*wp).window);
+        event_payload_set_uint(&mut ep, "width", sx);
+        event_payload_set_uint(&mut ep, "height", sy);
+        event_payload_set_uint(&mut ep, "old_width", r.osx);
+        event_payload_set_uint(&mut ep, "old_height", r.osy);
+        events_fire("pane-resized", ep);
     }
 }
 
@@ -1620,6 +1649,7 @@ pub unsafe fn window_pane_set_mode(
 
         server_redraw_window_borders((*wp).window);
         server_status_window((*wp).window);
+        window_fire_pane_mode_changed("pane-mode-entered", wp, p, Some(name), true);
         window_fire_pane_mode_changed("pane-mode-changed", wp, p, Some(name), true);
 
         0
@@ -1659,6 +1689,7 @@ pub unsafe fn window_pane_reset_mode(wp: *mut window_pane) {
 
         server_redraw_window_borders((*wp).window);
         server_status_window((*wp).window);
+        window_fire_pane_mode_changed("pane-mode-exited", wp, Some(p), name, false);
         window_fire_pane_mode_changed("pane-mode-changed", wp, Some(p), name, false);
 
         if kill {
@@ -1710,6 +1741,7 @@ pub unsafe fn window_pane_set_prompt<T>(
         (*wp).flags |= window_pane_flags::PANE_REDRAW;
 
         prompt_incremental_start((*wp).prompt, c);
+        window_fire_pane_prompt("pane-prompt-opened", wp, prompt_type);
     }
 }
 
@@ -1721,10 +1753,16 @@ pub unsafe fn window_pane_clear_prompt(wp: *mut window_pane) {
         if prompt.is_null() {
             return;
         }
+        let type_ = prompt_get_type(prompt);
+
         // The free callback runs with no prompt on the pane.
         (*wp).prompt = null_mut();
         prompt_free(prompt);
         (*wp).flags |= window_pane_flags::PANE_REDRAW;
+
+        if !(*wp).flags.intersects(window_pane_flags::PANE_DESTROYED) {
+            window_fire_pane_prompt("pane-prompt-closed", wp, type_);
+        }
     }
 }
 

@@ -1394,6 +1394,11 @@ pub unsafe fn prompt_closed(pr: *mut prompt) -> bool {
     unsafe { (*pr).closed }
 }
 
+/// The type of a prompt.
+pub unsafe fn prompt_get_type(pr: *mut prompt) -> prompt_type {
+    unsafe { (*pr).type_ }
+}
+
 /// Redraw character. Return true if can continue redrawing, false otherwise.
 unsafe fn prompt_redraw_character(
     ctx: *mut screen_write_ctx,

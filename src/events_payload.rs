@@ -20,6 +20,7 @@ use crate::*;
 pub enum event_payload_value {
     String(CString),
     Int(i32),
+    Uint(u32),
     Client(NonNull<client>),
     Session(NonNull<session>),
     Window(NonNull<window>),
@@ -39,6 +40,7 @@ impl Drop for event_payload_value {
                 event_payload_value::Pane(wp) => window_pane_remove_ref(wp.as_ptr(), from),
                 event_payload_value::String(_)
                 | event_payload_value::Int(_)
+                | event_payload_value::Uint(_)
                 | event_payload_value::Pointer(_) => (),
             }
         }
@@ -222,6 +224,11 @@ pub fn event_payload_set_int(ep: &mut event_payload, name: &str, value: i32) {
     event_payload_set_item(ep, name, event_payload_value::Int(value));
 }
 
+/// Set an unsigned number item.
+pub fn event_payload_set_uint(ep: &mut event_payload, name: &str, value: u32) {
+    event_payload_set_item(ep, name, event_payload_value::Uint(value));
+}
+
 /// Set a client item: the payload takes a reference to the client.
 pub unsafe fn event_payload_set_client(ep: &mut event_payload, name: &str, c: *mut client) {
     // SAFETY: the caller gives a valid client.
@@ -307,6 +314,7 @@ unsafe fn event_payload_item_print(value: &event_payload_value) -> Vec<u8> {
         match value {
             event_payload_value::String(s) => s.as_bytes().to_vec(),
             event_payload_value::Int(n) => format!("{n}").into_bytes(),
+            event_payload_value::Uint(n) => format!("{n}").into_bytes(),
             event_payload_value::Client(c) => {
                 let name = (*c.as_ptr()).name;
                 if name.is_null() {
@@ -394,12 +402,14 @@ mod tests {
         event_payload_set_string(&mut ep, "a", b"one");
         event_payload_set_string(&mut ep, "a", b"two");
         event_payload_set_int(&mut ep, "n", -3);
+        event_payload_set_uint(&mut ep, "u", u32::MAX);
         assert_eq!(event_payload_get_string(&ep, "a"), Some(c"two"));
         assert_eq!(event_payload_get_string(&ep, "n"), None);
         assert_eq!(event_payload_get_string(&ep, "none"), None);
         assert_eq!(text(&ep, "a"), "two");
         assert_eq!(text(&ep, "n"), "-3");
-        assert_eq!(ep.items.len(), 2);
+        assert_eq!(text(&ep, "u"), "4294967295");
+        assert_eq!(ep.items.len(), 3);
     }
 
     /// The text of an item that has no references.

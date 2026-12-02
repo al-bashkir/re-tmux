@@ -75,6 +75,42 @@ pub unsafe fn spawn_log(from: &str, sc: *mut spawn_context) {
     }
 }
 
+/// Fire the event for a new pane, with its command and current path.
+unsafe fn spawn_fire_pane_created(sc: *mut spawn_context, wp: *mut window_pane) {
+    unsafe {
+        let mut ep = event_payload_create();
+        let mut fs: cmd_find_state = zeroed();
+
+        cmd_find_from_winlink_pane(&raw mut fs, (*sc).wl, wp, cmd_find_flags::empty());
+        event_payload_set_target(&mut ep, &raw const fs);
+        event_payload_set_session(&mut ep, "session", (*sc).s);
+        event_payload_set_window(&mut ep, "window", (*wp).window);
+        event_payload_set_int(&mut ep, "window_index", (*(*sc).wl).idx);
+        event_payload_set_pane(&mut ep, "pane", wp);
+
+        let cmd = if (*wp).argc != 0 {
+            cmd_stringify_argv((*wp).argc, (*wp).argv)
+        } else {
+            String::new()
+        };
+        if !cmd.is_empty() {
+            event_payload_set_string(&mut ep, "pane_command", cmd.as_bytes());
+        } else if !(*wp).shell.is_null() {
+            event_payload_set_string(&mut ep, "pane_command", CStr::from_ptr((*wp).shell.cast()).to_bytes());
+        }
+
+        if !(*wp).cwd.is_null() {
+            event_payload_set_string(&mut ep, "pane_current_path", CStr::from_ptr((*wp).cwd.cast()).to_bytes());
+        }
+
+        let flags = (*sc).flags;
+        event_payload_set_int(&mut ep, "created_empty", flags.intersects(SPAWN_EMPTY) as i32);
+        event_payload_set_int(&mut ep, "created_respawn", flags.intersects(SPAWN_RESPAWN) as i32);
+
+        events_fire("pane-created", ep);
+    }
+}
+
 pub unsafe fn spawn_window(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut winlink {
     unsafe {
         let s = (*sc).s;
@@ -612,6 +648,7 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
         window_pane_set_event(new_wp);
 
         environ_free(child);
+        spawn_fire_pane_created(sc, new_wp);
 
         if (*sc).flags.intersects(SPAWN_RESPAWN) {
             return new_wp;
