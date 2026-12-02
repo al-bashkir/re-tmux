@@ -81,6 +81,9 @@ pub unsafe fn menu_add_item(
         if line && (*menu).items.is_empty() {
             return;
         }
+        if line && (*menu).items.last().is_some_and(|last| last.name.is_empty()) {
+            return;
+        }
 
         (*menu).items.push(menu_item::default());
 
