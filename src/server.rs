@@ -273,6 +273,7 @@ pub unsafe fn server_start(
         if !cause.is_null() {
             if !c.is_null() {
                 (*c).exit_message = cause;
+                (*c).retval = 1;
                 (*c).flags |= client_flag::EXIT;
             } else {
                 c_eprintln!("{}", _s(cause));
@@ -433,6 +434,7 @@ unsafe extern "C-unwind" fn server_accept(fd: i32, events: i16, _data: *mut c_vo
         let c = server_client_create(newfd);
         if server_acl_join(c) == 0 {
             (*c).exit_message = xmalloc::xstrdup(c!("access not allowed")).cast().as_ptr();
+            (*c).retval = 1;
             (*c).flags |= client_flag::EXIT;
         }
     }
