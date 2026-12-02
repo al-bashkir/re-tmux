@@ -478,6 +478,9 @@ pub unsafe fn server_client_set_session(c: *mut client, s: *mut session) {
 /// Lost a client.
 pub unsafe fn server_client_lost(c: *mut client) {
     unsafe {
+        if CFG_CLIENT == c {
+            CFG_CLIENT = null_mut();
+        }
         (*c).flags |= client_flag::DEAD;
 
         server_client_clear_overlay(c);
