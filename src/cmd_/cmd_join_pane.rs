@@ -85,9 +85,9 @@ unsafe fn cmd_join_pane_place(
         let w = (*wl).window;
         let lc = (*wp).layout_cell;
         let (wx, wy) = ((*w).sx as i32, (*w).sy as i32);
-        let (px, py) = ((*lc).sx as i32, (*lc).sy as i32);
-        let mut xoff = (*lc).xoff;
-        let mut yoff = (*lc).yoff;
+        let (px, py) = ((*lc).g.sx as i32, (*lc).g.sy as i32);
+        let mut xoff = (*lc).g.xoff;
+        let mut yoff = (*lc).g.yoff;
         // The cells of a pane with a border start one cell in.
         let border = i32::from(window_pane_get_pane_lines(wp) != pane_lines::PANE_LINES_NONE);
 
@@ -159,9 +159,9 @@ unsafe fn cmd_join_pane_place(
             }
         }
 
-        if xoff != (*lc).xoff || yoff != (*lc).yoff {
-            (*lc).xoff = xoff;
-            (*lc).yoff = yoff;
+        if xoff != (*lc).g.xoff || yoff != (*lc).g.yoff {
+            (*lc).g.xoff = xoff;
+            (*lc).g.yoff = yoff;
             layout_fix_panes(w, null_mut());
         }
         redraw_invalidate_scene(w);
@@ -182,8 +182,8 @@ unsafe fn cmd_join_pane_move(
     unsafe {
         let w = (*wl).window;
         let lc = (*wp).layout_cell;
-        let mut xoff = (*lc).xoff;
-        let mut yoff = (*lc).yoff;
+        let mut xoff = (*lc).g.xoff;
+        let mut yoff = (*lc).g.yoff;
         let mut cause: *mut u8 = null_mut();
         let lines = window_pane_get_pane_lines(wp);
 
@@ -253,9 +253,9 @@ unsafe fn cmd_join_pane_move(
             }
         }
 
-        if xoff != (*lc).xoff || yoff != (*lc).yoff {
-            (*lc).xoff = xoff;
-            (*lc).yoff = yoff;
+        if xoff != (*lc).g.xoff || yoff != (*lc).g.yoff {
+            (*lc).g.xoff = xoff;
+            (*lc).g.yoff = yoff;
             layout_fix_panes(w, null_mut());
             notify_window(c"window-layout-changed", w);
             server_redraw_window(w);
@@ -317,8 +317,8 @@ unsafe fn cmd_join_pane_mouse_move(c: *mut client, m: *mut mouse_event) {
         let (lx, ly) = cmd_resize_pane_mouse_position(&*m, (*m).lx, (*m).ly);
 
         if x != lx || y != ly {
-            (*lc).xoff = (i64::from((*lc).xoff) + (x - lx)).clamp(0, i64::from((*w).sx)) as i32;
-            (*lc).yoff = (i64::from((*lc).yoff) + (y - ly)).clamp(0, i64::from((*w).sy)) as i32;
+            (*lc).g.xoff = (i64::from((*lc).g.xoff) + (x - lx)).clamp(0, i64::from((*w).sx)) as i32;
+            (*lc).g.yoff = (i64::from((*lc).g.yoff) + (y - ly)).clamp(0, i64::from((*w).sy)) as i32;
             layout_fix_panes(w, null_mut());
             server_redraw_window(w);
             server_redraw_window_borders(w);
@@ -380,10 +380,8 @@ unsafe fn cmd_join_pane_tile(
             return cmd_retval::CMD_RETURN_ERROR;
         }
 
-        (*lc).saved_sx = (*lc).sx;
-        (*lc).saved_sy = (*lc).sy;
-        (*lc).saved_xoff = (*lc).xoff;
-        (*lc).saved_yoff = (*lc).yoff;
+        (*lc).fg = (*lc).g;
+
         if layout_insert_tile(w, lc) != 0 {
             cmdq_error!(item, "no space for a new pane");
             return cmd_retval::CMD_RETURN_ERROR;

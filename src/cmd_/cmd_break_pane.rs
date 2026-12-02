@@ -43,10 +43,9 @@ unsafe fn cmd_break_pane_float(
 ) -> cmd_retval {
     unsafe {
         let lc = (*wp).layout_cell;
-        let (mut sx, mut sy) = ((*lc).saved_sx, (*lc).saved_sy);
-        let (mut ox, mut oy) = ((*lc).saved_xoff, (*lc).saved_yoff);
         let mut cause: *mut u8 = null_mut();
         let lines = window_get_pane_lines(w);
+        let fg = &raw mut (*lc).fg;
 
         if window_pane_is_floating(wp) {
             cmdq_error!(item, "pane is already floating");
@@ -57,13 +56,13 @@ unsafe fn cmd_break_pane_float(
             return cmd_retval::CMD_RETURN_ERROR;
         }
 
-        if layout_floating_args_parse(item, args, lines, w, &mut sx, &mut sy, &mut ox, &mut oy, &raw mut cause) != 0 {
+        if layout_floating_args_parse(item, args, lines, w, fg, &raw mut cause) != 0 {
             cmdq_error!(item, "failed to float pane: {}", _s(cause));
             free_(cause);
             return cmd_retval::CMD_RETURN_ERROR;
         }
         layout_remove_tile(w, lc);
-        layout_set_size(lc, sx, sy, ox, oy);
+        layout_set_size(lc, (*fg).sx, (*fg).sy, (*fg).xoff, (*fg).yoff);
 
         (*lc).flags |= LAYOUT_CELL_FLOATING;
         tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);

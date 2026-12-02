@@ -90,10 +90,10 @@ pub unsafe fn layout_append(lc: *mut layout_cell, buf: *mut u8, len: usize) -> i
                 tmp,
                 sizeof_tmp,
                 "{}x{},{},{},{}",
-                (*lc).sx,
-                (*lc).sy,
-                (*lc).xoff,
-                (*lc).yoff,
+                (*lc).g.sx,
+                (*lc).g.sy,
+                (*lc).g.xoff,
+                (*lc).g.yoff,
                 (*(*lc).wp).id,
             )
             .unwrap()
@@ -102,10 +102,10 @@ pub unsafe fn layout_append(lc: *mut layout_cell, buf: *mut u8, len: usize) -> i
                 tmp,
                 sizeof_tmp,
                 "{}x{},{},{}",
-                (*lc).sx,
-                (*lc).sy,
-                (*lc).xoff,
-                (*lc).yoff,
+                (*lc).g.sx,
+                (*lc).g.sy,
+                (*lc).g.xoff,
+                (*lc).g.yoff,
             )
             .unwrap()
         };
@@ -151,29 +151,29 @@ pub unsafe fn layout_check(lc: *mut layout_cell) -> bool {
             layout_type::LAYOUT_WINDOWPANE => (),
             layout_type::LAYOUT_LEFTRIGHT => {
                 for lcchild in tailq_foreach(&raw mut (*lc).cells).map(NonNull::as_ptr) {
-                    if (*lcchild).sy != (*lc).sy {
+                    if (*lcchild).g.sy != (*lc).g.sy {
                         return false;
                     }
                     if !layout_check(lcchild) {
                         return false;
                     }
-                    n += (*lcchild).sx + 1;
+                    n += (*lcchild).g.sx + 1;
                 }
-                if n.wrapping_sub(1) != (*lc).sx {
+                if n.wrapping_sub(1) != (*lc).g.sx {
                     return false;
                 }
             }
             layout_type::LAYOUT_TOPBOTTOM => {
                 for lcchild in tailq_foreach(&raw mut (*lc).cells).map(NonNull::as_ptr) {
-                    if (*lcchild).sx != (*lc).sx {
+                    if (*lcchild).g.sx != (*lc).g.sx {
                         return false;
                     }
                     if !layout_check(lcchild) {
                         return false;
                     }
-                    n += (*lcchild).sy + 1;
+                    n += (*lcchild).g.sy + 1;
                 }
-                if n.wrapping_sub(1) != (*lc).sy {
+                if n.wrapping_sub(1) != (*lc).g.sy {
                     return false;
                 }
             }
@@ -243,25 +243,25 @@ pub unsafe fn layout_parse(w: *mut window, mut layout: *const u8, cause: *mut *m
                 layout_type::LAYOUT_WINDOWPANE => (),
                 layout_type::LAYOUT_LEFTRIGHT => {
                     for lcchild in tailq_foreach(&raw mut (*tiled_lc).cells).map(NonNull::as_ptr) {
-                        sy = (*lcchild).sy + 1;
-                        sx += (*lcchild).sx + 1;
+                        sy = (*lcchild).g.sy + 1;
+                        sx += (*lcchild).g.sx + 1;
                         continue;
                     }
                 }
                 layout_type::LAYOUT_TOPBOTTOM => {
                     for lcchild in tailq_foreach(&raw mut (*tiled_lc).cells).map(NonNull::as_ptr) {
-                        sx = (*lcchild).sx + 1;
-                        sy += (*lcchild).sy + 1;
+                        sx = (*lcchild).g.sx + 1;
+                        sy += (*lcchild).g.sy + 1;
                         continue;
                     }
                 }
             }
             if (*tiled_lc).type_ != layout_type::LAYOUT_WINDOWPANE
-                && ((*tiled_lc).sx != sx || (*tiled_lc).sy != sy)
+                && ((*tiled_lc).g.sx != sx || (*tiled_lc).g.sy != sy)
             {
                 layout_print_cell(tiled_lc, __func__, 0);
-                (*tiled_lc).sx = sx.wrapping_sub(1);
-                (*tiled_lc).sy = sy.wrapping_sub(1);
+                (*tiled_lc).g.sx = sx.wrapping_sub(1);
+                (*tiled_lc).g.sy = sy.wrapping_sub(1);
             }
 
             // Check the new layout.
@@ -272,7 +272,7 @@ pub unsafe fn layout_parse(w: *mut window, mut layout: *const u8, cause: *mut *m
 
             // Resize window to the layout size.
             if sx != 0 && sy != 0 {
-                window_resize(w, (*tiled_lc).sx, (*tiled_lc).sy, -1, -1);
+                window_resize(w, (*tiled_lc).g.sx, (*tiled_lc).g.sy, -1, -1);
             }
 
             // Destroy the old layout and swap to the new.
@@ -399,10 +399,10 @@ unsafe fn layout_construct_cell(
             }
 
             lc = layout_create_cell(lcparent);
-            (*lc).sx = sx;
-            (*lc).sy = sy;
-            (*lc).xoff = xoff;
-            (*lc).yoff = yoff;
+            (*lc).g.sx = sx;
+            (*lc).g.sy = sy;
+            (*lc).g.xoff = xoff;
+            (*lc).g.yoff = yoff;
         }
 
         lc

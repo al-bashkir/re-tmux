@@ -269,8 +269,8 @@ unsafe fn cmd_resize_pane_mouse_resize_move_floating(c: *mut client, m: *mut mou
         }
         let (sx, sy) = ((*wp).sx as i64, (*wp).sy as i64);
         let (wxoff, wyoff) = ((*wp).xoff as i64, (*wp).yoff as i64);
-        let (lcsx, lcsy) = ((*lc).sx as i64, (*lc).sy as i64);
-        let (lcxoff, lcyoff) = ((*lc).xoff as i64, (*lc).yoff as i64);
+        let (lcsx, lcsy) = ((*lc).g.sx as i64, (*lc).g.sy as i64);
+        let (lcxoff, lcyoff) = ((*lc).g.xoff as i64, (*lc).g.yoff as i64);
 
         // The left and right borders are outside the scrollbar.
         let sb_pos = (*w).sb_pos;

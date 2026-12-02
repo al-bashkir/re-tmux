@@ -178,7 +178,7 @@ unsafe fn layout_set_finish(w: *mut window, func: *const u8) {
 
         layout_print_cell((*w).layout_root, func, 1);
 
-        window_resize(w, (*(*w).layout_root).sx, (*(*w).layout_root).sy, -1, -1);
+        window_resize(w, (*(*w).layout_root).g.sx, (*(*w).layout_root).g.sy, -1, -1);
         notify_window(c"window-layout-changed", w);
         server_redraw_window(w);
     }
@@ -226,8 +226,8 @@ pub unsafe fn layout_set_even(w: *mut window, type_: layout_type) {
             tailq_insert_tail(&raw mut (*lcroot).cells, lcchild);
             (*lcchild).parent = lcroot;
             if layout_cell_is_tiled(lcchild) {
-                (*lcchild).sx = (*w).sx;
-                (*lcchild).sy = (*w).sy;
+                (*lcchild).g.sx = (*w).sx;
+                (*lcchild).g.sy = (*w).sy;
             }
         }
 

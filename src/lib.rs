@@ -1625,6 +1625,16 @@ enum layout_type {
 /// The layout cell is of a floating pane (it is a child of the root cell, outside the tiling).
 const LAYOUT_CELL_FLOATING: i32 = 0x1;
 
+/// Layout cell sizes and position.
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct layout_geometry {
+    sx: u32,
+    sy: u32,
+    xoff: i32,
+    yoff: i32,
+}
+
 /// Layout cells queue.
 type layout_cells = tailq_head<layout_cell>;
 
@@ -1639,18 +1649,9 @@ struct layout_cell {
 
     parent: *mut layout_cell,
 
-    sx: u32,
-    sy: u32,
-
-    xoff: i32,
-    yoff: i32,
-
+    g: layout_geometry,
     /// Size and position the cell had as a floating cell (`u32::MAX` / `i32::MAX`: none).
-    saved_sx: u32,
-    saved_sy: u32,
-
-    saved_xoff: i32,
-    saved_yoff: i32,
+    fg: layout_geometry,
 
     wp: *mut window_pane,
     cells: layout_cells,
