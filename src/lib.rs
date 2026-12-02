@@ -1379,6 +1379,9 @@ struct window_pane {
     resize_queue: window_pane_resizes,
     resize_timer: event,
     sync_timer: event,
+    /// The lines (one byte each, 1 for dirty) that were changed while the pane was in sync mode.
+    sync_dirty: *mut u8,
+    sync_dirty_size: u32,
 
     ictx: *mut input_ctx,
 

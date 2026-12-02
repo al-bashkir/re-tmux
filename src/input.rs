@@ -2090,7 +2090,7 @@ unsafe fn input_csi_dispatch_rm_private(ictx: *mut input_ctx) {
                     }
                 }
                 // Synchronized output.
-                2026 => screen_write_stop_sync((*ictx).wp),
+                2026 => screen_write_end_sync(sctx),
                 _ => log_debug!(
                     "{}: unknown '{}'",
                     "input_csi_dispatch_rm_private",

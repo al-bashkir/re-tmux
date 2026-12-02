@@ -229,15 +229,15 @@ unsafe fn screen_write_pane_is_obscured(ctx: *mut screen_write_ctx) -> bool {
     }
 }
 
-/// Should we draw to the TTY? Not while the pane is in sync mode, and not when the pane is going
-/// to be redrawn (or its output dropped): what is drawn now would be replaced.
-unsafe fn screen_write_should_draw(ctx: *mut screen_write_ctx) -> bool {
+/// Should we draw the lines `y` to `y + ny` to the TTY? Not when the pane is going to be redrawn
+/// (or its output dropped): what is drawn now would be replaced. Not while the pane is in sync
+/// mode either, but then the lines are marked dirty so that they are drawn when it stops.
+unsafe fn screen_write_should_draw_lines(ctx: *mut screen_write_ctx, mut y: u32, mut ny: u32) -> bool {
     unsafe {
         let wp = (*ctx).wp;
+        let s = (*ctx).s;
+        let sy = screen_size_y(s);
 
-        if (*(*ctx).s).mode.intersects(mode_flag::MODE_SYNC) {
-            return false;
-        }
         if !wp.is_null()
             && (*wp)
                 .flags
@@ -245,8 +245,31 @@ unsafe fn screen_write_should_draw(ctx: *mut screen_write_ctx) -> bool {
         {
             return false;
         }
+        if (*s).mode.intersects(mode_flag::MODE_SYNC) {
+            if !wp.is_null() && y < sy && ny != 0 {
+                ny = ny.min(sy - y);
+                if (*wp).sync_dirty.is_null() || (*wp).sync_dirty_size != sy {
+                    // A dirty list for a screen of another size is no use: redraw everything.
+                    if !(*wp).sync_dirty.is_null() {
+                        y = 0;
+                        ny = sy;
+                    }
+                    free_((*wp).sync_dirty);
+                    (*wp).sync_dirty = xcalloc_::<u8>(sy as usize).as_ptr();
+                    (*wp).sync_dirty_size = sy;
+                }
+                // SAFETY: sync_dirty has sync_dirty_size == sy bytes and y + ny <= sy.
+                std::slice::from_raw_parts_mut((*wp).sync_dirty.add(y as usize), ny as usize).fill(1);
+            }
+            return false;
+        }
         true
     }
+}
+
+/// Should we draw this line to the TTY?
+unsafe fn screen_write_should_draw_line(ctx: *mut screen_write_ctx, y: u32) -> bool {
+    unsafe { screen_write_should_draw_lines(ctx, y, 1) }
 }
 
 /// The visible parts (not covered by a floating pane in front) of the `nx` cells of line `yy` of
@@ -312,10 +335,6 @@ unsafe fn screen_write_redraw_line(ctx: *mut screen_write_ctx, ttyctx: *mut tty_
         let mut gc: grid_cell = zeroed();
         let mut ngc: grid_cell = zeroed();
 
-        if !screen_write_should_draw(ctx) {
-            return;
-        }
-
         for (cx, nx) in screen_write_visible_ranges(ctx, 0, yy, sx) {
             if cx >= sx {
                 continue;
@@ -347,6 +366,47 @@ unsafe fn screen_write_redraw_line(ctx: *mut screen_write_ctx, ttyctx: *mut tty_
                 (*ttyctx).cell = &raw const gc;
             }
             tty_write(tty_cmd_cell, ttyctx);
+        }
+    }
+}
+
+/// Redraw the lines that changed while the pane was in sync mode.
+unsafe fn screen_write_flush_dirty(wp: *mut window_pane) {
+    unsafe {
+        if (*wp).sync_dirty.is_null() {
+            return;
+        }
+
+        let s = &raw mut (*wp).base;
+        let mut ctx: screen_write_ctx = zeroed();
+        let mut ttyctx: tty_ctx = zeroed();
+        let mut lines = 0;
+
+        screen_write_start_pane(&raw mut ctx, wp, s);
+        screen_write_initctx(&raw mut ctx, &raw mut ttyctx, 1, 1);
+
+        // SAFETY: sync_dirty has sync_dirty_size bytes.
+        let dirty = std::slice::from_raw_parts((*wp).sync_dirty, (*wp).sync_dirty_size as usize);
+        for y in 0..screen_size_y(s) {
+            if dirty.get(y as usize) == Some(&1) {
+                screen_write_redraw_line(&raw mut ctx, &raw mut ttyctx, y);
+                lines += 1;
+            }
+        }
+        log_debug!("screen_write_flush_dirty: %{} had {lines} dirty lines", (*wp).id);
+
+        screen_write_stop(&raw mut ctx);
+        screen_write_clear_dirty(wp);
+    }
+}
+
+/// Clear any dirty lines.
+pub unsafe fn screen_write_clear_dirty(wp: *mut window_pane) {
+    unsafe {
+        if !wp.is_null() && !(*wp).sync_dirty.is_null() {
+            free_((*wp).sync_dirty);
+            (*wp).sync_dirty = null_mut();
+            (*wp).sync_dirty_size = 0;
         }
     }
 }
@@ -1212,7 +1272,7 @@ unsafe extern "C-unwind" fn screen_write_sync_callback(
 
         if (*wp).base.mode.intersects(mode_flag::MODE_SYNC) {
             (*wp).base.mode &= !mode_flag::MODE_SYNC;
-            (*wp).flags |= window_pane_flags::PANE_REDRAW;
+            screen_write_flush_dirty(wp);
         }
     }
 }
@@ -1255,9 +1315,25 @@ pub unsafe fn screen_write_stop_sync(wp: *mut window_pane) {
         }
         (*wp).base.mode &= !mode_flag::MODE_SYNC;
 
-        (*wp).flags |= window_pane_flags::PANE_REDRAW;
+        screen_write_flush_dirty(wp);
 
         log_debug!("screen_write_stop_sync: %{} stopped sync mode", (*wp).id);
+    }
+}
+
+/// Flush pending output before clearing sync mode (C b2de803871, taken early: without it the
+/// cells that arrive in the same read as the end of the update are drawn outside of it).
+pub unsafe fn screen_write_end_sync(ctx: *mut screen_write_ctx) {
+    unsafe {
+        let wp = (*ctx).wp;
+
+        if wp.is_null() {
+            return;
+        }
+        if (*wp).base.mode.intersects(mode_flag::MODE_SYNC) {
+            screen_write_collect_flush(ctx, 0, "screen_write_end_sync");
+        }
+        screen_write_stop_sync(wp);
     }
 }
 
@@ -1431,7 +1507,7 @@ pub unsafe fn screen_write_alignmenttest(ctx: *mut screen_write_ctx) {
 
         screen_write_initctx(ctx, &raw mut ttyctx, 1, 1);
 
-        if !screen_write_should_draw(ctx) {
+        if !screen_write_should_draw_lines(ctx, 0, screen_size_y(s)) {
             return;
         }
         if !ttyctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
@@ -1479,7 +1555,7 @@ pub unsafe fn screen_write_insertcharacter(ctx: *mut screen_write_ctx, mut nx: u
         screen_write_collect_flush(ctx, 0, "screen_write_insertcharacter");
         ttyctx.data = tty_ctx_data::N(nx);
 
-        if !screen_write_should_draw(ctx) {
+        if !screen_write_should_draw_line(ctx, (*s).cy) {
             return;
         }
         if !ttyctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
@@ -1527,7 +1603,7 @@ pub unsafe fn screen_write_deletecharacter(ctx: *mut screen_write_ctx, mut nx: u
         screen_write_collect_flush(ctx, 0, "screen_write_deletecharacter");
         ttyctx.data = tty_ctx_data::N(nx);
 
-        if !screen_write_should_draw(ctx) {
+        if !screen_write_should_draw_line(ctx, (*s).cy) {
             return;
         }
         if !ttyctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
@@ -1575,7 +1651,7 @@ pub unsafe fn screen_write_clearcharacter(ctx: *mut screen_write_ctx, mut nx: u3
         screen_write_collect_flush(ctx, 0, "screen_write_clearcharacter");
         ttyctx.data = tty_ctx_data::N(nx);
 
-        if !screen_write_should_draw(ctx) {
+        if !screen_write_should_draw_line(ctx, (*s).cy) {
             return;
         }
         if !ttyctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
@@ -1622,7 +1698,7 @@ pub unsafe fn screen_write_insertline(ctx: *mut screen_write_ctx, mut ny: u32, b
             screen_write_collect_flush(ctx, 0, "screen_write_insertline");
             ttyctx.data = tty_ctx_data::N(ny);
 
-            if !screen_write_should_draw(ctx) {
+            if !screen_write_should_draw_lines(ctx, (*s).cy, screen_size_y(s) - (*s).cy) {
                 return;
             }
             if !ttyctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
@@ -1654,7 +1730,7 @@ pub unsafe fn screen_write_insertline(ctx: *mut screen_write_ctx, mut ny: u32, b
 
         ttyctx.data = tty_ctx_data::N(ny);
 
-        if !screen_write_should_draw(ctx) {
+        if !screen_write_should_draw_lines(ctx, (*s).cy, (*s).rlower + 1 - (*s).cy) {
             return;
         }
         if !ttyctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
@@ -1701,7 +1777,8 @@ pub unsafe fn screen_write_deleteline(ctx: *mut screen_write_ctx, mut ny: u32, b
             screen_write_collect_flush(ctx, 0, "screen_write_deleteline");
             ttyctx.data = tty_ctx_data::N(ny);
 
-            if !screen_write_should_draw(ctx) {
+            let ry = (*s).rlower + 1 - (*s).rupper;
+            if !screen_write_should_draw_lines(ctx, (*s).rupper, ry) {
                 return;
             }
             if !ttyctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
@@ -1732,7 +1809,7 @@ pub unsafe fn screen_write_deleteline(ctx: *mut screen_write_ctx, mut ny: u32, b
         screen_write_collect_flush(ctx, 0, "screen_write_deleteline");
         ttyctx.data = tty_ctx_data::N(ny);
 
-        if !screen_write_should_draw(ctx) {
+        if !screen_write_should_draw_lines(ctx, (*s).cy, (*s).rlower + 1 - (*s).cy) {
             return;
         }
         if !ttyctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
@@ -1898,7 +1975,7 @@ pub unsafe fn screen_write_reverseindex(ctx: *mut screen_write_ctx, bg: u32) {
             screen_write_initctx(ctx, &raw mut ttyctx, 1, 1);
             ttyctx.bg = bg;
 
-            if !screen_write_should_draw(ctx) {
+            if !screen_write_should_draw_lines(ctx, (*s).rupper, (*s).rlower + 1 - (*s).rupper) {
                 return;
             }
             if !ttyctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
@@ -2052,7 +2129,7 @@ pub unsafe fn screen_write_scrolldown(ctx: *mut screen_write_ctx, mut lines: u32
         screen_write_collect_flush(ctx, 0, "screen_write_scrolldown");
         ttyctx.data = tty_ctx_data::N(lines);
 
-        if !screen_write_should_draw(ctx) {
+        if !screen_write_should_draw_lines(ctx, (*s).rupper, (*s).rlower + 1 - (*s).rupper) {
             return;
         }
         if !ttyctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
@@ -2108,7 +2185,7 @@ pub unsafe fn screen_write_clearendofscreen(ctx: *mut screen_write_ctx, bg: u32)
         screen_write_collect_clear(ctx, (*s).cy + 1, sy - ((*s).cy + 1));
         screen_write_collect_flush(ctx, 0, "screen_write_clearendofscreen");
 
-        if !screen_write_should_draw(ctx) {
+        if !screen_write_should_draw_lines(ctx, (*s).cy, sy - (*s).cy) {
             return;
         }
         if !ttyctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
@@ -2158,7 +2235,7 @@ pub unsafe fn screen_write_clearstartofscreen(ctx: *mut screen_write_ctx, bg: u3
         screen_write_collect_clear(ctx, 0, (*s).cy);
         screen_write_collect_flush(ctx, 0, "screen_write_clearstartofscreen");
 
-        if !screen_write_should_draw(ctx) {
+        if !screen_write_should_draw_lines(ctx, 0, (*s).cy + 1) {
             return;
         }
         if !ttyctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
@@ -2208,7 +2285,9 @@ pub unsafe fn screen_write_clearscreen(ctx: *mut screen_write_ctx, bg: u32) {
 
         screen_write_collect_clear(ctx, 0, sy);
 
-        if !screen_write_should_draw(ctx) {
+        // The whole screen is cleared (C c5a7309966, taken early: 565db46a19 had the lines from
+        // the cursor only).
+        if !screen_write_should_draw_lines(ctx, 0, sy) {
             return;
         }
         if !ttyctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
@@ -2499,7 +2578,27 @@ pub unsafe fn screen_write_collect_flush(ctx: *mut screen_write_ctx, scroll_only
         let s = (*ctx).s;
         let mut items = 0;
 
-        if !screen_write_should_draw(ctx) {
+        let wp = (*ctx).wp;
+        if !wp.is_null()
+            && (*wp)
+                .flags
+                .intersects(window_pane_flags::PANE_REDRAW | window_pane_flags::PANE_DROP)
+        {
+            screen_write_collect_discard(ctx);
+            return;
+        }
+        if (*s).mode.intersects(mode_flag::MODE_SYNC) {
+            // Mark the lines that have changed (all the scroll region if it scrolled, as C
+            // d33d5b7de8 does later) so that they are drawn when the sync stops.
+            if (*ctx).scrolled != 0 {
+                screen_write_should_draw_lines(ctx, (*s).rupper, (*s).rlower + 1 - (*s).rupper);
+            }
+            for y in 0..screen_size_y(s) {
+                let cl = (*s).write_list.add(y as usize);
+                if !tailq_empty(&raw mut (*cl).items) {
+                    screen_write_should_draw_line(ctx, y);
+                }
+            }
             screen_write_collect_discard(ctx);
             return;
         }
@@ -2870,13 +2969,13 @@ pub unsafe fn screen_write_cell(ctx: *mut screen_write_ctx, gc: *const grid_cell
         if (*s).mode.intersects(mode_flag::MODE_INSERT) {
             screen_write_collect_flush(ctx, 0, "screen_write_cell");
             ttyctx.data = tty_ctx_data::N(width);
-            if screen_write_should_draw(ctx) {
+            if screen_write_should_draw_line(ctx, (*s).cy) {
                 tty_write(tty_cmd_insertcharacter, &raw mut ttyctx);
             }
         }
 
         // If not writing, done now.
-        if skip || !screen_write_should_draw(ctx) {
+        if skip || !screen_write_should_draw_line(ctx, (*s).cy) {
             return;
         }
 
@@ -3036,7 +3135,7 @@ pub unsafe fn screen_write_combine(ctx: *mut screen_write_ctx, gc: *const grid_c
         if force_wide != 0 {
             ttyctx.flags |= tty_ctx_flags::TTY_CTX_CELL_INVALIDATE;
         }
-        if screen_write_should_draw(ctx) {
+        if screen_write_should_draw_line(ctx, cy) {
             tty_write(tty_cmd_cell, &raw mut ttyctx);
         }
         screen_write_set_cursor(ctx, cx as i32, cy as i32);

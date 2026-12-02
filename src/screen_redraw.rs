@@ -1696,6 +1696,7 @@ unsafe fn redraw_draw_scene(
                 if (*wp).base.mode.intersects(mode_flag::MODE_SYNC) {
                     screen_write_stop_sync(wp);
                 }
+                screen_write_clear_dirty(wp);
             } else {
                 for pane in tailq_foreach::<_, discr_entry>(panes).map(NonNull::as_ptr) {
                     if !window_pane_is_visible(pane) {
@@ -1704,6 +1705,7 @@ unsafe fn redraw_draw_scene(
                     if (*pane).base.mode.intersects(mode_flag::MODE_SYNC) {
                         screen_write_stop_sync(pane);
                     }
+                    screen_write_clear_dirty(pane);
                 }
             }
         }

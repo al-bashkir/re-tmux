@@ -265,7 +265,14 @@ pub unsafe fn tty_draw_line(
             }
 
             // Did the previous line wrap on to this one?
-            if py != 0 && atx == 0 && (*tty).cx >= (*tty).sx && nx == (*tty).sx {
+            // C ad785736e9 (taken early: redrawing single lines after a sync made it visible).
+            if py != 0
+                && atx == 0
+                && (*tty).cx >= (*tty).sx
+                && (*tty).cy != u32::MAX
+                && (*tty).cy.wrapping_add(1) == aty
+                && nx == (*tty).sx
+            {
                 let gl = grid_get_line(gd, (*gd).hsize + py - 1);
                 if (*gl).flags.intersects(grid_line_flag::WRAPPED) {
                     wrapped = true;
