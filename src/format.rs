@@ -79,7 +79,7 @@ pub fn format_job_cmp(fj1: &format_job, fj2: &format_job) -> cmp::Ordering {
 bitflags::bitflags! {
     #[repr(transparent)]
     #[derive(Copy, Clone)]
-    pub struct format_modifiers : i32 {
+    pub struct format_modifiers : u64 {
         const FORMAT_TIMESTRING = 0x1;
         const FORMAT_BASENAME   = 0x2;
         const FORMAT_DIRNAME    = 0x4;
@@ -110,6 +110,8 @@ bitflags::bitflags! {
         const FORMAT_COLOUR_ESC_FG = 0x8000000;
         const FORMAT_COLOUR_ESC_BG = 0x10000000;
         const FORMAT_QUOTE_SHELL_SQ = 0x20000000;
+        const FORMAT_OPTIONS = 0x40000000;
+        const FORMAT_ENVIRON = 0x80000000;
     }
 }
 
@@ -3749,7 +3751,8 @@ macro_rules! format_add {
 pub(crate) use format_add;
 
 /// Add a key-value pair.
-pub unsafe fn format_add_(ft: *mut format_tree, key: &str, args: std::fmt::Arguments) {
+/// The entry for `key` in the format tree, new or not, with no value.
+unsafe fn format_add_entry(ft: *mut format_tree, key: &str) -> *mut format_entry {
     unsafe {
         let fe = Box::leak(Box::new(format_entry {
             key: xstrdup__(key),
@@ -3759,19 +3762,34 @@ pub unsafe fn format_add_(ft: *mut format_tree, key: &str, args: std::fmt::Argum
             entry: zeroed(),
         })) as *mut format_entry;
 
-        let fe = match rb_insert(&raw mut (*ft).tree, fe) {
+        match rb_insert(&raw mut (*ft).tree, fe) {
             fe_now if !fe_now.is_null() => {
                 free_((*fe).key);
                 free_(fe);
                 free_((*fe_now).value);
+                (*fe_now).value = null_mut();
                 fe_now
             }
             _ => fe,
-        };
+        }
+    }
+}
+
+pub unsafe fn format_add_(ft: *mut format_tree, key: &str, args: std::fmt::Arguments) {
+    unsafe {
+        let fe = format_add_entry(ft, key);
 
         let mut value = args.to_string();
         value.push('\0');
         (*fe).value = value.leak().as_mut_ptr().cast();
+    }
+}
+
+/// Add a value that is a C string, so that bytes that are not UTF-8 stay in it.
+unsafe fn format_add_cstr(ft: *mut format_tree, key: &str, value: *const u8) {
+    unsafe {
+        let fe = format_add_entry(ft, key);
+        (*fe).value = xstrdup(value).as_ptr();
     }
 }
 
@@ -4345,7 +4363,7 @@ pub unsafe fn format_build_modifiers(
         // int argc;
 
         // Modifiers are a ; separated list of the forms:
-        //      l,m,C,a,b,c,d,I,n,t,w,q,E,T,S,W,P,<,>
+        //      l,m,C,a,b,c,d,I,n,t,w,q,E,T,S,W,P,O,V,R,<,>
         // 	=a
         // 	=/a
         //      =/a/
@@ -4365,7 +4383,7 @@ pub unsafe fn format_build_modifiers(
             }
 
             // Check single character modifiers with no arguments.
-            if !strchr(c!("labdnwETSWPL!<>"), *cp as i32).is_null() && format_is_end(*cp.add(1)) {
+            if !strchr(c!("labdnwETSWPOVL!<>"), *cp as i32).is_null() && format_is_end(*cp.add(1)) {
                 format_add_modifier(&raw mut list, count, cp, 1, null_mut(), 0);
                 cp = cp.add(1);
                 continue;
@@ -4387,7 +4405,7 @@ pub unsafe fn format_build_modifiers(
             }
 
             // Now try single character with arguments.
-            if strchr(c!("ImCLNPSst=pReqWc"), *cp as i32).is_null() {
+            if strchr(c!("ImCLNPSOVst=pReqWc"), *cp as i32).is_null() {
                 break;
             }
             let mut c = *cp;
@@ -4947,6 +4965,246 @@ pub unsafe fn format_loop_panes(
     }
 }
 
+/// Expand `fmt` for one item of a loop, in a tree with the values added by `add`, and append the
+/// text to `buffer`.
+unsafe fn format_loop_expand(
+    es: *mut format_expand_state,
+    fmt: *const u8,
+    buffer: *mut evbuffer,
+    add: impl FnOnce(*mut format_tree),
+) {
+    unsafe {
+        let ft = (*es).ft;
+        let nft = format_create((*ft).client, (*ft).item, FORMAT_NONE, (*ft).flags);
+        add(nft);
+        format_defaults(
+            nft,
+            (*ft).c,
+            NonNull::new((*ft).s),
+            NonNull::new((*ft).wl),
+            NonNull::new((*ft).wp),
+        );
+
+        let mut next = MaybeUninit::<format_expand_state>::uninit();
+        let next = next.as_mut_ptr();
+        format_copy_state(next, es, format_expand_flags::empty());
+        (*next).ft = nft;
+        let expanded = format_expand1(next, fmt);
+        format_free(nft);
+
+        evbuffer_add(buffer, expanded.cast(), strlen(expanded));
+        free_(expanded);
+    }
+}
+
+/// Add the values that are the same for an option or an item of an array option.
+unsafe fn format_loop_add_option_values(nft: *mut format_tree, o: *mut options_entry, value: *const u8) {
+    unsafe {
+        let oe = options_table_entry(o);
+        format_add!(nft, "option_name", "{}", options_name(o));
+        format_add_cstr(nft, "option_value", value);
+        format_add!(
+            nft,
+            "option_is_hook",
+            "{}",
+            (!oe.is_null() && (*oe).flags & OPTIONS_TABLE_IS_HOOK != 0) as i32
+        );
+        format_add!(nft, "option_is_user", "{}", oe.is_null() as i32);
+    }
+}
+
+/// Add an option to an options loop.
+unsafe fn format_loop_add_option(
+    es: *mut format_expand_state,
+    fmt: *const u8,
+    buffer: *mut evbuffer,
+    o: *mut options_entry,
+    n: u32,
+    i: u32,
+) {
+    unsafe {
+        format_log1!(es, c!("format_loop_options"), "option loop: {}", options_name(o));
+        let is_array = options_is_array(o) as i32;
+        format_loop_expand(es, fmt, buffer, |nft| {
+            let s = options_to_string(o, -1, 0);
+            format_loop_add_option_values(nft, o, s);
+            free_(s);
+
+            format_add!(nft, "option_is_array", "{}", is_array);
+            format_add!(nft, "option_array_index", "");
+            format_add!(nft, "option_array_first", "{}", is_array);
+            format_add!(nft, "option_array_last", "{}", is_array);
+            format_add!(nft, "option_array_count", "{}", n);
+
+            format_add!(nft, "loop_last_flag", "{}", options_next(o).is_null() as i32);
+            format_add!(nft, "loop_index", "{}", i);
+        });
+    }
+}
+
+/// Add an array option item to an options loop.
+unsafe fn format_loop_add_array_item(
+    es: *mut format_expand_state,
+    fmt: *const u8,
+    buffer: *mut evbuffer,
+    o: *mut options_entry,
+    a: *mut options_array_item,
+    n: u32,
+    i: u32,
+) {
+    unsafe {
+        let idx = options_array_item_index(a);
+        format_log1!(es, c!("format_loop_options"), "option loop: {}[{}]", options_name(o), idx);
+        format_loop_expand(es, fmt, buffer, |nft| {
+            let s = options_to_string(o, idx as i32, 0);
+            format_loop_add_option_values(nft, o, s);
+            free_(s);
+
+            format_add!(nft, "option_is_array", "1");
+            format_add!(nft, "option_array_index", "{}", idx);
+            format_add!(nft, "option_array_first", "{}", (a == options_array_first(o)) as i32);
+            format_add!(nft, "option_array_last", "{}", options_array_next(a).is_null() as i32);
+            format_add!(nft, "option_array_count", "{}", n);
+
+            let last = options_array_next(a).is_null() && options_next(o).is_null();
+            format_add!(nft, "loop_last_flag", "{}", last as i32);
+            format_add!(nft, "loop_index", "{}", i);
+        });
+    }
+}
+
+/// The options that a loop over options (O) goes through: `flags` is v for the server options, or
+/// g for the global ones and s, w or p for the session, window or pane options (s is the default).
+/// Null if there are none.
+unsafe fn format_loop_options_tree(ft: *mut format_tree, flags: &[u8]) -> *mut options {
+    unsafe {
+        let flags = if flags.is_empty() { b"s".as_slice() } else { flags };
+        let has = |ch: u8| flags.contains(&ch);
+
+        if has(b'v') {
+            return GLOBAL_OPTIONS;
+        }
+        let global = has(b'g');
+        if has(b'w') {
+            if global {
+                GLOBAL_W_OPTIONS
+            } else if !(*ft).w.is_null() {
+                (*(*ft).w).options
+            } else {
+                null_mut()
+            }
+        } else if has(b's') {
+            if global {
+                GLOBAL_S_OPTIONS
+            } else if !(*ft).s.is_null() {
+                (*(*ft).s).options
+            } else {
+                null_mut()
+            }
+        } else if has(b'p') {
+            // There are no global pane options.
+            if !global && !(*ft).wp.is_null() {
+                (*(*ft).wp).options
+            } else {
+                null_mut()
+            }
+        } else if global {
+            GLOBAL_S_OPTIONS
+        } else {
+            null_mut()
+        }
+    }
+}
+
+/// Loop over options.
+unsafe fn format_loop_options(es: *mut format_expand_state, fmt: *const u8, flags: *const u8) -> *mut u8 {
+    unsafe {
+        let ft = (*es).ft;
+        let oo = format_loop_options_tree(ft, CStr::from_ptr(flags.cast()).to_bytes());
+        if oo.is_null() {
+            return xstrdup(c!("")).as_ptr();
+        }
+
+        let buffer = evbuffer_new();
+        if buffer.is_null() {
+            fatalx("out of memory");
+        }
+
+        let mut i = 0;
+        let mut o = options_first(oo);
+        while !o.is_null() {
+            let mut n = 0;
+            let mut a = options_array_first(o);
+            while !a.is_null() {
+                n += 1;
+                a = options_array_next(a);
+            }
+
+            if !options_is_array(o) || n == 0 {
+                format_loop_add_option(es, fmt, buffer, o, n, i);
+                i += 1;
+            } else {
+                let mut a = options_array_first(o);
+                while !a.is_null() {
+                    format_loop_add_array_item(es, fmt, buffer, o, a, n, i);
+                    i += 1;
+                    a = options_array_next(a);
+                }
+            }
+            o = options_next(o);
+        }
+
+        format_loop_value(buffer)
+    }
+}
+
+/// Loop over an environment.
+unsafe fn format_loop_environ(es: *mut format_expand_state, fmt: *const u8, flags: *const u8) -> *mut u8 {
+    unsafe {
+        let ft = (*es).ft;
+        let env = match CStr::from_ptr(flags.cast()).to_bytes() {
+            b"" | b"s" if !(*ft).s.is_null() => (*(*ft).s).environ,
+            b"g" => GLOBAL_ENVIRON,
+            b"c" if !(*ft).client.is_null() => (*(*ft).client).environ,
+            _ => null_mut(),
+        };
+        if env.is_null() {
+            return xstrdup(c!("")).as_ptr();
+        }
+
+        let buffer = evbuffer_new();
+        if buffer.is_null() {
+            fatalx("out of memory");
+        }
+
+        let mut i = 0;
+        let mut envent = environ_first(env);
+        while !envent.is_null() {
+            let (Some(name), value) = ((*envent).name, (*envent).value) else {
+                envent = environ_next(envent);
+                continue;
+            };
+            format_log1!(es, c!("format_loop_environ"), "environment loop: {}", _s(name.as_ptr()));
+            let hidden = (*envent).flags.intersects(environ_flags::ENVIRON_HIDDEN);
+            let last = environ_next(envent).is_null();
+            format_loop_expand(es, fmt, buffer, |nft| {
+                format_add_cstr(nft, "environ_name", name.as_ptr());
+                format_add_cstr(nft, "environ_value", value.map_or(c!(""), |v| v.as_ptr().cast_const()));
+                format_add!(nft, "environ_hidden", "{}", hidden as i32);
+                format_add!(nft, "environ_removed", "{}", value.is_none() as i32);
+
+                format_add!(nft, "loop_last_flag", "{}", last as i32);
+                format_add!(nft, "loop_index", "{}", i);
+            });
+
+            i += 1;
+            envent = environ_next(envent);
+        }
+
+        format_loop_value(buffer)
+    }
+}
+
 /// Loop over clients.
 pub unsafe fn format_loop_clients(
     es: *mut format_expand_state,
@@ -5218,6 +5476,8 @@ pub unsafe fn format_replace(
         let list: *mut format_modifier;
         let mut cmp: *mut format_modifier = null_mut();
         let mut bool_op_n: *mut format_modifier = null_mut();
+        // The flags of an options or environment loop.
+        let mut loop_flags: *const u8 = c!("");
         // Sorting defaults.
         let mut sort_crit = sort_criteria {
             order: SORT_ORDER,
@@ -5381,6 +5641,18 @@ pub unsafe fn format_replace(
                                 modifiers |= format_modifiers::FORMAT_PANES;
                                 sort_crit = format_loop_sort_arg(fm, SORT_CREATION, false);
                             }
+                            b'O' => {
+                                modifiers |= format_modifiers::FORMAT_OPTIONS;
+                                if (*fm).argc == 1 {
+                                    loop_flags = *(*fm).argv;
+                                }
+                            }
+                            b'V' => {
+                                modifiers |= format_modifiers::FORMAT_ENVIRON;
+                                if (*fm).argc == 1 {
+                                    loop_flags = *(*fm).argv;
+                                }
+                            }
                             b'L' => {
                                 modifiers |= format_modifiers::FORMAT_CLIENTS;
                                 sort_crit = format_loop_sort_arg(fm, SORT_ORDER, true);
@@ -5514,6 +5786,10 @@ pub unsafe fn format_replace(
                     if value.is_null() {
                         break 'fail;
                     }
+                } else if modifiers.intersects(format_modifiers::FORMAT_OPTIONS) {
+                    value = format_loop_options(es, copy, loop_flags);
+                } else if modifiers.intersects(format_modifiers::FORMAT_ENVIRON) {
+                    value = format_loop_environ(es, copy, loop_flags);
                 } else if modifiers.intersects(format_modifiers::FORMAT_WINDOW_NAME) {
                     value = format_window_name(es, copy);
                     if value.is_null() {
