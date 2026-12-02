@@ -1,9 +1,9 @@
 #!/bin/sh
 
-# A # in a pane title, a pane path or a window name set by an escape sequence
-# from a program in the pane is changed to _, so that it cannot start a format
-# such as #(command). (tmux 3.7 64e83caf04; /usr/bin/tmux 3.8 changes this
-# with later commits, see deferred-tests.md.)
+# In a pane title, a pane path or a window name set by an escape sequence from
+# a program in the pane only #( is changed (to _(), so that it cannot run a
+# command. A # that is followed by anything else is kept: #[ is a style and is
+# useful (tmux 96899dc527; before it every # was changed, 64e83caf04).
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -21,19 +21,31 @@ $TMUX set -g allow-set-title on || exit 1
 $TMUX set -g allow-rename on || exit 1
 
 tty=$($TMUX display -p '#{pane_tty}')
-printf '\033]2;u#u\007\033]7;/tmp/d#d\007\033kk#k\033\\' >"$tty"
+printf '\033]2;u#u #[x] #{y} #(z)\007\033]7;/tmp/d#d#(e)\007\033kk#k#(f)\033\\' >"$tty"
 i=0
+want='u#u #[x] #{y} _(z)|/tmp/d#d_(e)|k#k_(f)'
 while [ $i -lt 50 ]; do
-	got=$($TMUX display -p '#{pane_title} #{pane_path} #W')
-	[ "$got" = "u_u /tmp/d_d k_k" ] && break
+	got=$($TMUX display -p '#{pane_title}|#{pane_path}|#W')
+	[ "$got" = "$want" ] && break
 	sleep 0.1
 	i=$((i + 1))
 done
-check "$got" "u_u /tmp/d_d k_k" "title, path and window name"
+check "$got" "$want" "title, path and window name"
 
-# A title set by a command is not changed.
-$TMUX select-pane -T 't#t' || exit 1
-check "$($TMUX display -p '#{pane_title}')" 't#t' "select-pane -T"
+# ## before ( is not a start, the second # is: it is changed.
+printf '\033]2;a##(b)\007' >"$tty"
+i=0
+while [ $i -lt 50 ]; do
+	got=$($TMUX display -p '#{pane_title}')
+	[ "$got" = 'a#_(b)' ] && break
+	sleep 0.1
+	i=$((i + 1))
+done
+check "$got" 'a#_(b)' "title with ##("
+
+# A title set by a command is not changed (## is a # when the argument is expanded).
+$TMUX select-pane -T 't#t##(u)' || exit 1
+check "$($TMUX display -p '#{pane_title}')" 't#t#(u)' "select-pane -T"
 
 $TMUX kill-server 2>/dev/null
 exit 0

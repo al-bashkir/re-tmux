@@ -313,7 +313,8 @@ pub unsafe fn get_timer() -> u64 {
 }
 
 /// Clean a name or title: None if it is not valid UTF-8, otherwise the characters in forbid are
-/// replaced by `_` and the non-printable ones are escaped (so no C0 characters get through).
+/// replaced by `_` and the non-printable ones are escaped (so no C0 characters get through). A `#`
+/// in forbid only changes a `#` that is followed by `(`.
 ///
 /// Unlike C (d339ab51eb) an empty name is not refused here: the callers that cannot take one (the
 /// session names) check for it, so that an empty title or window name still works as in tmux 3.8.
@@ -323,9 +324,14 @@ pub unsafe fn clean_name(name: *const u8, forbid: &str) -> Option<String> {
             return None;
         }
         let mut copy = std::slice::from_raw_parts(name, strlen(name)).to_vec();
-        for b in &mut copy {
-            if forbid.as_bytes().contains(b) {
-                *b = b'_';
+        for i in 0..copy.len() {
+            if copy[i] == b'#' && forbid.as_bytes().contains(&b'#') {
+                // Only #( is forbidden (it runs a command); #[ is a style and is useful.
+                if copy.get(i + 1) == Some(&b'(') {
+                    copy[i] = b'_';
+                }
+            } else if forbid.as_bytes().contains(&copy[i]) {
+                copy[i] = b'_';
             }
         }
         copy.push(b'\0');
@@ -634,10 +640,24 @@ mod tests {
     #[test]
     fn clean_name_replaces_the_forbidden_characters() {
         assert_eq!(clean(b"abc", "#:."), Some("abc".into()));
-        assert_eq!(clean(b"a#b:c.d", "#:."), Some("a_b_c_d".into()));
-        assert_eq!(clean(b"a#b:c.d", "#"), Some("a_b:c.d".into()));
+        assert_eq!(clean(b"a#b:c.d", "#:."), Some("a#b_c_d".into()));
+        assert_eq!(clean(b"a#b:c.d", "#"), Some("a#b:c.d".into()));
         assert_eq!(clean(b"a#b", ""), Some("a#b".into()));
         assert_eq!(clean(b"a\\b", ""), Some("a\\\\b".into()));
+    }
+
+    // Only #( is forbidden with # in forbid: it runs a command. #[ is a style, #{ is not
+    // expanded again, and a # before another # is not a start.
+    #[test]
+    fn clean_name_forbids_only_a_hash_before_a_parenthesis() {
+        assert_eq!(clean(b"a#(b)", "#"), Some("a_(b)".into()));
+        assert_eq!(clean(b"#(", "#"), Some("_(".into()));
+        assert_eq!(clean(b"a#[fg=red]b", "#"), Some("a#[fg=red]b".into()));
+        assert_eq!(clean(b"a#{b}", "#"), Some("a#{b}".into()));
+        assert_eq!(clean(b"a##(b)", "#"), Some("a#_(b)".into()));
+        assert_eq!(clean(b"a#", "#"), Some("a#".into()));
+        assert_eq!(clean(b"a#(b)", ""), Some("a#(b)".into()));
+        assert_eq!(clean(b"a#(b:c)", "#:."), Some("a_(b_c)".into()));
     }
 
     // utf8_isvalid does not take C0 characters or DEL (no escape sequences in a name).
