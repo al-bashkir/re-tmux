@@ -1,8 +1,8 @@
 #!/bin/sh
 
-# When display-panes ends, the unzoom does not let the resize of the active pane
-# take the blank lines under the cursor (tmux 496bfdce38): the pane has the same
-# history and cursor as before the mode.
+# When display-panes ends, the unzoom resizes the active pane like any other
+# resize (tmux aea209b142): the blank lines under the cursor are taken first, so
+# the cursor is on the last row and the history is shorter than before the mode.
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -20,14 +20,14 @@ $TMUX new -d -x80 -y24 -s main 'sleep 1; seq 1 30; printf "\033[3;1H\033[J"; sle
 $TMUX set -g status off || exit 1
 $TMUX split-window -d -v 'sleep 100' || fail "split-window"
 sleep 3
-before=$(state)
+[ "$(state)" = "19 2 12" ] || fail "state before is '$(state)'"
 
 # Without a client the mode ends with the time; with -d 1 it is short.
 $TMUX display-panes -d 1 || fail "display-panes"
 sleep 1
 [ "$($TMUX display-message -p -t %0 '#{pane_in_mode}')" = 0 ] || fail "mode not ended"
 after=$(state)
-[ "$after" = "$before" ] || fail "state is '$after', was '$before'"
+[ "$after" = "10 11 12" ] || fail "state is '$after', expected '10 11 12'"
 
 $TMUX kill-server 2>/dev/null
 exit 0

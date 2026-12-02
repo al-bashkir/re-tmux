@@ -1148,7 +1148,6 @@ unsafe fn window_panes_free(wme: NonNull<window_mode_entry>) {
         evtimer_del(&raw mut (*data).timer);
 
         if (*data).zoomed == Some(false) {
-            (*(*wme.as_ptr()).wp).flags |= window_pane_flags::PANE_NORESIZETRIM;
             server_unzoom_window(w);
         }
         server_redraw_window(w);
@@ -1270,9 +1269,6 @@ unsafe fn window_panes_key(
         }
 
         if (*(*wp).window).flags.intersects(window_flag::ZOOMED) {
-            if (*data).zoomed == Some(false) {
-                (*wp).flags |= window_pane_flags::PANE_NORESIZETRIM;
-            }
             window_unzoom((*wp).window, 1);
         }
         window_panes_run_command(data, c, target);

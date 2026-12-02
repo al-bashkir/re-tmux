@@ -1703,13 +1703,6 @@ pub unsafe fn window_pane_clear_resizes(wp: *mut window_pane, except: *mut windo
 
 pub unsafe fn window_pane_resize(wp: *mut window_pane, sx: u32, sy: u32) {
     unsafe {
-        let mut trim = 1;
-
-        if (*wp).flags.intersects(window_pane_flags::PANE_NORESIZETRIM) {
-            (*wp).flags &= !window_pane_flags::PANE_NORESIZETRIM;
-            trim = 0;
-        }
-
         if sx == (*wp).sx && sy == (*wp).sy {
             return;
         }
@@ -1735,11 +1728,7 @@ pub unsafe fn window_pane_resize(wp: *mut window_pane, sx: u32, sy: u32) {
             sx,
             sy,
         );
-        if (*wp).base.saved_grid.is_null() {
-            screen_resize_cursor(&raw mut (*wp).base, sx, sy, 1, trim, 1);
-        } else {
-            screen_resize_cursor(&raw mut (*wp).base, sx, sy, 0, trim, 1);
-        }
+        screen_resize(&raw mut (*wp).base, sx, sy, (*wp).base.saved_grid.is_null() as i32);
 
         if let Some(wme) = NonNull::new(tailq_first(&raw mut (*wp).modes)) {
             ((*(*wme.as_ptr()).mode).resize)(wme, sx, sy);
