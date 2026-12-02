@@ -423,6 +423,41 @@ pub unsafe fn window_remove_ref(w: *mut window, from: *const u8) {
     }
 }
 
+/// Take a reference to a pane: it is freed when the last reference is removed, not when it is
+/// destroyed.
+// Nothing holds a pane pointer across a destroy yet: the events of 3.8 (payloads that keep a pane)
+// are the first users.
+#[expect(dead_code)]
+pub unsafe fn window_pane_add_ref(wp: *mut window_pane, from: *const u8) {
+    unsafe {
+        (*wp).references += 1;
+        log_debug!(
+            "{}: %{} {}, now {}",
+            "window_pane_add_ref",
+            (*wp).id,
+            _s(from),
+            (*wp).references,
+        );
+    }
+}
+
+pub unsafe fn window_pane_remove_ref(wp: *mut window_pane, from: *const u8) {
+    unsafe {
+        (*wp).references -= 1;
+        log_debug!(
+            "{}: %{} {}, now {}",
+            "window_pane_remove_ref",
+            (*wp).id,
+            _s(from),
+            (*wp).references,
+        );
+
+        if (*wp).references == 0 {
+            window_pane_free(wp);
+        }
+    }
+}
+
 pub unsafe fn window_set_name(w: *mut window, new_name: *const u8, untrusted: bool) {
     unsafe {
         if let Some(name) = clean_name(new_name, untrusted) {
@@ -1194,6 +1229,7 @@ pub unsafe fn window_pane_create(
     unsafe {
         let mut host: [u8; HOST_NAME_MAX + 1] = zeroed();
         let wp: *mut window_pane = xcalloc_::<window_pane>(1).as_ptr();
+        (*wp).references = 1;
         (*wp).window = w;
         (*wp).options = options_create((*w).options);
         (*wp).flags = window_pane_flags::PANE_STYLECHANGED;
@@ -1287,10 +1323,11 @@ unsafe fn window_pane_destroy(wp: *mut window_pane) {
         spawn_editor_finish(wp);
 
         window_pane_clear_prompt(wp);
+        rb_remove(&raw mut ALL_WINDOW_PANES, wp);
+        (*wp).flags |= window_pane_flags::PANE_DESTROYED;
 
         window_pane_free_modes(wp);
         screen_write_clear_dirty(wp);
-        free((*wp).searchstr as _);
 
         if (*wp).fd != -1 {
             #[cfg(feature = "utempter")]
@@ -1299,19 +1336,20 @@ unsafe fn window_pane_destroy(wp: *mut window_pane) {
                 libc::kill(libc::getpid(), libc::SIGCHLD);
             }
             bufferevent_free((*wp).event);
+            (*wp).event = null_mut();
             close((*wp).fd);
+            (*wp).fd = -1;
         }
         if !(*wp).ictx.is_null() {
             input_free((*wp).ictx);
+            (*wp).ictx = null_mut();
         }
-
-        screen_free(&raw mut (*wp).status_screen);
-
-        screen_free(&raw mut (*wp).base);
 
         if (*wp).pipe_fd != -1 {
             bufferevent_free((*wp).pipe_event);
+            (*wp).pipe_event = null_mut();
             close((*wp).pipe_fd);
+            (*wp).pipe_fd = -1;
         }
 
         if event_initialized(&raw mut (*wp).resize_timer) != 0 {
@@ -1325,7 +1363,20 @@ unsafe fn window_pane_destroy(wp: *mut window_pane) {
         }
         window_pane_clear_resizes(wp, null_mut());
 
-        rb_remove(&raw mut ALL_WINDOW_PANES, wp);
+        window_pane_remove_ref(wp, c!("window_pane_destroy"));
+    }
+}
+
+/// Free a pane when the last reference is gone.
+unsafe fn window_pane_free(wp: *mut window_pane) {
+    unsafe {
+        log_debug!("pane %{} freed ({} references)", (*wp).id, (*wp).references);
+
+        free((*wp).searchstr as _);
+
+        screen_free(&raw mut (*wp).status_screen);
+
+        screen_free(&raw mut (*wp).base);
 
         options_free((*wp).options);
         free((*wp).cwd as _);

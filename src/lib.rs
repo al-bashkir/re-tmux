@@ -1330,6 +1330,7 @@ bitflags::bitflags! {
         const PANE_THEMECHANGED = 0x2000;
         const PANE_UNSEENCHANGES = 0x4000;
         const PANE_REDRAWSCROLLBAR = 0x8000;
+        const PANE_DESTROYED = 0x10000;
     }
 }
 
@@ -1337,6 +1338,7 @@ bitflags::bitflags! {
 #[repr(C)]
 struct window_pane {
     id: u32,
+    references: i32,
     active_point: u32,
 
     window: *mut window,
