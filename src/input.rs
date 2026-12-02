@@ -3322,6 +3322,52 @@ unsafe fn input_osc_112(ictx: *mut input_ctx, p: *const u8) {
     }
 }
 
+/// Fire an OSC 133 command event, with the status, the times and the duration of the command.
+unsafe fn input_fire_command_event(wp: *mut window_pane, name: &str) {
+    unsafe {
+        let tstart = (*wp).cmd_start_time;
+        let tend = (*wp).cmd_end_time;
+        let mut ep = event_payload_create();
+        let mut fs: cmd_find_state = zeroed();
+
+        cmd_find_from_pane(&raw mut fs, wp, cmd_find_flags::empty());
+        event_payload_set_target(&mut ep, &raw const fs);
+        if !fs.s.is_null() {
+            event_payload_set_session(&mut ep, "session", fs.s);
+        }
+        if !fs.wl.is_null() {
+            event_payload_set_int(&mut ep, "window_index", (*fs.wl).idx);
+        }
+        event_payload_set_window(&mut ep, "window", (*wp).window);
+        event_payload_set_pane(&mut ep, "pane", wp);
+
+        if (*wp).cmd_status != -1 {
+            event_payload_set_int(&mut ep, "command_status", (*wp).cmd_status);
+        }
+        if tstart != 0 {
+            event_payload_set_time(&mut ep, "command_start_time", tstart);
+        }
+        if tend != 0 {
+            event_payload_set_time(&mut ep, "command_end_time", tend);
+        }
+
+        if tstart != 0 {
+            let mut end = if (*wp).flags.intersects(window_pane_flags::PANE_CMDRUNNING) {
+                libc::time(null_mut())
+            } else {
+                tend
+            };
+            if end < tstart {
+                end = tstart;
+            }
+            // C converts the time_t to an unsigned int, which wraps.
+            event_payload_set_uint(&mut ep, "command_duration", (end - tstart) as u32);
+        }
+
+        events_fire(name, ep);
+    }
+}
+
 /// Handle the OSC 133 sequence.
 unsafe fn input_osc_133(ictx: *mut input_ctx, p: *const u8) {
     unsafe {
@@ -3341,6 +3387,7 @@ unsafe fn input_osc_133(ictx: *mut input_ctx, p: *const u8) {
                 }
                 if !wp.is_null() {
                     (*wp).last_prompt_time = libc::time(null_mut());
+                    events_fire_pane("pane-shell-prompt", wp);
                 }
             }
             b'C' => {
@@ -3352,6 +3399,7 @@ unsafe fn input_osc_133(ictx: *mut input_ctx, p: *const u8) {
                     (*wp).cmd_end_time = 0;
                     (*wp).flags |= window_pane_flags::PANE_CMDRUNNING;
                     (*wp).cmd_status = -1;
+                    input_fire_command_event(wp, "pane-command-started");
                 }
             }
             b'D' if !wp.is_null() => {
@@ -3364,6 +3412,7 @@ unsafe fn input_osc_133(ictx: *mut input_ctx, p: *const u8) {
                 {
                     (*wp).cmd_status = status;
                 }
+                input_fire_command_event(wp, "pane-command-finished");
             }
             _ => (),
         }

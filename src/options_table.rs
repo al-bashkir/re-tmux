@@ -270,7 +270,7 @@ macro_rules! options_table_window_hook {
     };
 }
 
-pub static OPTIONS_TABLE: [options_table_entry; 257] = [
+pub static OPTIONS_TABLE: [options_table_entry; 260] = [
     options_table_entry {
         name: "backspace",
         type_: options_table_type::OPTIONS_TABLE_KEY,
@@ -2052,6 +2052,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 257] = [
     options_table_hook!("client-dark-theme", ""),
     options_table_hook!("command-error", ""),
     options_table_hook!("marked-pane-changed", ""),
+    options_table_pane_hook!("pane-command-finished", ""),
+    options_table_pane_hook!("pane-command-started", ""),
     options_table_pane_hook!("pane-created", ""),
     options_table_pane_hook!("pane-died", ""),
     options_table_pane_hook!("pane-exited", ""),
@@ -2064,6 +2066,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 257] = [
     options_table_pane_hook!("pane-prompt-opened", ""),
     options_table_pane_hook!("pane-resized", ""),
     options_table_pane_hook!("pane-set-clipboard", ""),
+    options_table_pane_hook!("pane-shell-prompt", ""),
     options_table_pane_hook!("pane-title-changed", ""),
     options_table_hook!("session-closed", ""),
     options_table_hook!("session-created", ""),
