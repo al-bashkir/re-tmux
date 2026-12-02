@@ -55,6 +55,7 @@ macro_rules! KEYC_MOUSE_STRING {
             KEYC_MOUSE_ENTRY!(concat!($s, "ScrollbarUp"), $t, 0, KEYC_MOUSE_LOCATION_SCROLLBAR_UP),
             KEYC_MOUSE_ENTRY!(concat!($s, "ScrollbarSlider"), $t, 0, KEYC_MOUSE_LOCATION_SCROLLBAR_SLIDER),
             KEYC_MOUSE_ENTRY!(concat!($s, "ScrollbarDown"), $t, 0, KEYC_MOUSE_LOCATION_SCROLLBAR_DOWN),
+            KEYC_MOUSE_ENTRY!(concat!($s, "Empty"), $t, 0, KEYC_MOUSE_LOCATION_EMPTY),
             KEYC_MOUSE_ENTRY!(concat!($s, "Border"), $t, 0, KEYC_MOUSE_LOCATION_BORDER),
             KEYC_MOUSE_ENTRY!(concat!($s, "Control0"), $t, 0, KEYC_MOUSE_LOCATION_CONTROL0),
             KEYC_MOUSE_ENTRY!(concat!($s, "Control1"), $t, 0, KEYC_MOUSE_LOCATION_CONTROL1),
@@ -94,6 +95,7 @@ macro_rules! KEYC_MOUSE_STRING_I {
             KEYC_MOUSE_ENTRY!(concat!($s, $i, "ScrollbarUp"), $t, $i, KEYC_MOUSE_LOCATION_SCROLLBAR_UP),
             KEYC_MOUSE_ENTRY!(concat!($s, $i, "ScrollbarSlider"), $t, $i, KEYC_MOUSE_LOCATION_SCROLLBAR_SLIDER),
             KEYC_MOUSE_ENTRY!(concat!($s, $i, "ScrollbarDown"), $t, $i, KEYC_MOUSE_LOCATION_SCROLLBAR_DOWN),
+            KEYC_MOUSE_ENTRY!(concat!($s, $i, "Empty"), $t, $i, KEYC_MOUSE_LOCATION_EMPTY),
             KEYC_MOUSE_ENTRY!(concat!($s, $i, "Border"), $t, $i, KEYC_MOUSE_LOCATION_BORDER),
             KEYC_MOUSE_ENTRY!(concat!($s, $i, "Control0"), $t, $i, KEYC_MOUSE_LOCATION_CONTROL0),
             KEYC_MOUSE_ENTRY!(concat!($s, $i, "Control1"), $t, $i, KEYC_MOUSE_LOCATION_CONTROL1),
@@ -124,10 +126,10 @@ macro_rules! KEYC_MOUSE_STRING11 {
     };
 }
 
-static KEY_STRING_TABLE: [key_string_table_entry; 1314] = const {
+static KEY_STRING_TABLE: [key_string_table_entry; 1379] = const {
     let mut out_i: usize = 0;
-    let mut out: [key_string_table_entry; 1314] =
-        [key_string_table_entry { string: "", key: 0 }; 1314];
+    let mut out: [key_string_table_entry; 1379] =
+        [key_string_table_entry { string: "", key: 0 }; 1379];
 
     let function_keys = [
         key_string_table_entry::new("F1", keyc::KEYC_F1 as u64 | KEYC_IMPLIED_META),
@@ -621,7 +623,7 @@ mod tests {
     ];
     const WHEEL_TYPES: [(&str, u64); 2] = [("WheelDown", 8), ("WheelUp", 9)];
     const BUTTONS: [u64; 9] = [1, 2, 3, 6, 7, 8, 9, 10, 11];
-    const LOCATIONS: [(&str, u64); 19] = [
+    const LOCATIONS: [(&str, u64); 20] = [
         ("Pane", 0),
         ("Status", 1),
         ("StatusLeft", 2),
@@ -631,16 +633,17 @@ mod tests {
         ("ScrollbarUp", 6),
         ("ScrollbarSlider", 7),
         ("ScrollbarDown", 8),
-        ("Control0", 9),
-        ("Control1", 10),
-        ("Control2", 11),
-        ("Control3", 12),
-        ("Control4", 13),
-        ("Control5", 14),
-        ("Control6", 15),
-        ("Control7", 16),
-        ("Control8", 17),
-        ("Control9", 18),
+        ("Empty", 9),
+        ("Control0", 10),
+        ("Control1", 11),
+        ("Control2", 12),
+        ("Control3", 13),
+        ("Control4", 14),
+        ("Control5", 15),
+        ("Control6", 16),
+        ("Control7", 17),
+        ("Control8", 18),
+        ("Control9", 19),
     ];
 
     fn parse(s: &str) -> key_code {
@@ -694,7 +697,7 @@ mod tests {
             }
         }
         // All of them are in the table and nothing else is a mouse key there.
-        assert_eq!(n, 19 * (7 * 9 + 2));
+        assert_eq!(n, 20 * (7 * 9 + 2));
         assert_eq!(
             KEY_STRING_TABLE.iter().filter(|e| KEYC_IS_MOUSE(e.key)).count(),
             n

@@ -409,7 +409,7 @@ unsafe fn key_bindings_init_done(_item: *mut cmdq_item, _data: *mut c_void) -> c
 
 pub unsafe fn key_bindings_init() {
     #[rustfmt::skip]
-    static DEFAULTS: [&str; 304] = [
+    static DEFAULTS: [&str; 305] = [
         // Prefix keys.
         "bind -N 'Send the prefix key' C-b { send-prefix }",
         "bind -N 'Rotate through the panes' C-o { rotate-window }",
@@ -529,6 +529,7 @@ pub unsafe fn key_bindings_init() {
         /* Mouse button 1 drag on pane. */
         "bind -n MouseDrag1Pane { if -F '#{||:#{pane_in_mode},#{mouse_any_flag}}' { send -M } { copy-mode -M } }",
         "bind -n C-MouseDrag1Pane { new-pane -M }",
+        "bind -n C-MouseDrag1Empty { new-pane -M }",
         "bind -n M-MouseDrag1Pane { move-pane -M }",
         /* Mouse wheel up on pane. */
         "bind -n WheelUpPane { if -F '#{||:#{alternate_on},#{pane_in_mode},#{mouse_any_flag}}' { send -M } { copy-mode -e } }",

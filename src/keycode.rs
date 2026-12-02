@@ -97,6 +97,7 @@ pub enum key_code_mouse_location {
     KEYC_MOUSE_LOCATION_SCROLLBAR_UP,
     KEYC_MOUSE_LOCATION_SCROLLBAR_SLIDER,
     KEYC_MOUSE_LOCATION_SCROLLBAR_DOWN,
+    KEYC_MOUSE_LOCATION_EMPTY,
     KEYC_MOUSE_LOCATION_CONTROL0, // keep order
     KEYC_MOUSE_LOCATION_CONTROL1,
     KEYC_MOUSE_LOCATION_CONTROL2,
@@ -314,7 +315,7 @@ mod tests {
         ty::KEYC_TYPE_TRIPLECLICK,
     ];
 
-    const LOCATIONS: [loc; 19] = [
+    const LOCATIONS: [loc; 20] = [
         loc::KEYC_MOUSE_LOCATION_PANE,
         loc::KEYC_MOUSE_LOCATION_STATUS,
         loc::KEYC_MOUSE_LOCATION_STATUS_LEFT,
@@ -324,6 +325,7 @@ mod tests {
         loc::KEYC_MOUSE_LOCATION_SCROLLBAR_UP,
         loc::KEYC_MOUSE_LOCATION_SCROLLBAR_SLIDER,
         loc::KEYC_MOUSE_LOCATION_SCROLLBAR_DOWN,
+        loc::KEYC_MOUSE_LOCATION_EMPTY,
         loc::KEYC_MOUSE_LOCATION_CONTROL0,
         loc::KEYC_MOUSE_LOCATION_CONTROL1,
         loc::KEYC_MOUSE_LOCATION_CONTROL2,
@@ -417,7 +419,7 @@ mod tests {
         keys.sort_unstable();
         keys.dedup();
         assert_eq!(keys.len(), n);
-        assert_eq!(n, 10 * 10 * 19);
+        assert_eq!(n, 10 * 10 * 20);
     }
 
     #[test]

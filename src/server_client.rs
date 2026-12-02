@@ -1142,28 +1142,31 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                     wp = window_get_active_at((*(*s).curw).window, px, py);
                 }
                 if wp.is_null() {
-                    return KEYC_UNKNOWN;
-                }
-                loc = server_client_check_mouse_in_pane(wp, px, py, &mut sl_mpos);
+                    loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_EMPTY;
+                    (*m).w = (*(*(*s).curw).window).id as i32;
+                    log_debug!("mouse {},{} on empty area", x, y);
+                } else {
+                    loc = server_client_check_mouse_in_pane(wp, px, py, &mut sl_mpos);
 
-                if loc == key_code_mouse_location::KEYC_MOUSE_LOCATION_PANE {
-                    log_debug!("mouse {},{} on pane %%{}", x, y, (*wp).id);
-                } else if loc == key_code_mouse_location::KEYC_MOUSE_LOCATION_BORDER {
-                    let sr = window_pane_status_get_range(wp, px, py);
-                    if !sr.is_null() {
-                        loc = keyc_mouse_location_control((*sr).argument);
+                    if loc == key_code_mouse_location::KEYC_MOUSE_LOCATION_PANE {
+                        log_debug!("mouse {},{} on pane %%{}", x, y, (*wp).id);
+                    } else if loc == key_code_mouse_location::KEYC_MOUSE_LOCATION_BORDER {
+                        let sr = window_pane_status_get_range(wp, px, py);
+                        if !sr.is_null() {
+                            loc = keyc_mouse_location_control((*sr).argument);
+                        }
+                        log_debug!("mouse on pane %%{} border", (*wp).id);
+                    } else if matches!(
+                        loc,
+                        key_code_mouse_location::KEYC_MOUSE_LOCATION_SCROLLBAR_UP
+                            | key_code_mouse_location::KEYC_MOUSE_LOCATION_SCROLLBAR_SLIDER
+                            | key_code_mouse_location::KEYC_MOUSE_LOCATION_SCROLLBAR_DOWN
+                    ) {
+                        log_debug!("mouse on pane %%{} scrollbar", (*wp).id);
                     }
-                    log_debug!("mouse on pane %%{} border", (*wp).id);
-                } else if matches!(
-                    loc,
-                    key_code_mouse_location::KEYC_MOUSE_LOCATION_SCROLLBAR_UP
-                        | key_code_mouse_location::KEYC_MOUSE_LOCATION_SCROLLBAR_SLIDER
-                        | key_code_mouse_location::KEYC_MOUSE_LOCATION_SCROLLBAR_DOWN
-                ) {
-                    log_debug!("mouse on pane %%{} scrollbar", (*wp).id);
+                    (*m).wp = (*wp).id as i32;
+                    (*m).w = (*(*wp).window).id as i32;
                 }
-                (*m).wp = (*wp).id as i32;
-                (*m).w = (*(*wp).window).id as i32;
             }
         } else {
             server_client_update_scrollbar_hover(c, type_, -1, -1);
