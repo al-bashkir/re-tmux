@@ -1508,6 +1508,29 @@ pub unsafe fn format_cb_client_cell_width(ft: *mut format_tree) -> format_table_
     }
 }
 
+/// Callback for client_colours.
+pub unsafe fn format_cb_client_colours(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        if (*ft).c.is_null() || !(*(*ft).c).tty.flags.intersects(tty_flags::TTY_STARTED) {
+            return format_table_type::None;
+        }
+        let term = (*(*ft).c).tty.term;
+
+        let colours = if (*term).flags.intersects(term_flags::TERM_RGBCOLOURS) {
+            16777216
+        } else if (*term).flags.intersects(term_flags::TERM_256COLOURS) {
+            256
+        } else {
+            match tty_term_number(term, tty_code_code::TTYC_COLORS) as u32 {
+                0..8 => 2,
+                8..16 => 8,
+                _ => 16,
+            }
+        };
+        format!("{colours}").into()
+    }
+}
+
 pub unsafe fn format_cb_client_control_mode(ft: *mut format_tree) -> format_table_type {
     unsafe {
         if !(*ft).c.is_null() {
@@ -3320,6 +3343,7 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("client_activity", format_cb_client_activity),
     format_table_entry::new("client_cell_height", format_cb_client_cell_height),
     format_table_entry::new("client_cell_width", format_cb_client_cell_width),
+    format_table_entry::new("client_colours", format_cb_client_colours),
     format_table_entry::new("client_control_mode", format_cb_client_control_mode),
     format_table_entry::new("client_created", format_cb_client_created),
     format_table_entry::new("client_discarded", format_cb_client_discarded),
