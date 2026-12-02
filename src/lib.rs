@@ -66,6 +66,7 @@ cfg_pub_mods! {
     mod file;
     mod format;
     mod format_draw_;
+    mod fuzzy;
     mod grid_;
     mod grid_reader_;
     mod grid_view;
@@ -168,6 +169,7 @@ use crate::{
     file::*,
     format::*,
     format_draw_::*,
+    fuzzy::*,
     grid_::*,
     grid_reader_::*,
     grid_view::*,

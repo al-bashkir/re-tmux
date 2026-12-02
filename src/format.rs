@@ -4365,6 +4365,36 @@ pub unsafe fn format_build_modifiers(
     }
 }
 
+/// Match using the fuzzy matcher: "1" or "0", or with positions the comma separated columns of the
+/// matched characters ("" for no match).
+unsafe fn format_match_fuzzy(pattern: *const u8, text: *const u8, positions: bool) -> *mut u8 {
+    // SAFETY: both are C strings.
+    let (pattern, text) = unsafe {
+        (
+            CStr::from_ptr(pattern.cast()).to_bytes(),
+            CStr::from_ptr(text.cast()).to_bytes(),
+        )
+    };
+
+    // Bytes that are not UTF-8 are not drawn and have no width.
+    let drawn: String = text.utf8_chunks().map(|chunk| chunk.valid()).collect();
+    // SAFETY: format_width only reads the string.
+    let width = unsafe { format_width(&drawn) }.max(1);
+
+    let value = match fuzzy_match(pattern, text, width) {
+        None if positions => String::new(),
+        None => "0".to_string(),
+        Some(_) if !positions => "1".to_string(),
+        Some(result) => result
+            .columns
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(","),
+    };
+    xstrdup__(&value)
+}
+
 pub unsafe fn format_match(
     fm: *mut format_modifier,
     pattern: *const u8,
@@ -4378,6 +4408,12 @@ pub unsafe fn format_match(
 
         if (*fm).argc >= 1 {
             s = *(*fm).argv;
+        }
+        if !strchr(s, b'p' as i32).is_null() {
+            return format_match_fuzzy(pattern, text, true);
+        }
+        if !strchr(s, b'z' as i32).is_null() {
+            return format_match_fuzzy(pattern, text, false);
         }
         if strchr(s, b'r' as i32).is_null() {
             if !strchr(s, b'i' as i32).is_null() {
