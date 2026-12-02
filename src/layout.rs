@@ -256,6 +256,31 @@ unsafe fn layout_cell_is_first_tiled(lc: *mut layout_cell) -> bool {
     }
 }
 
+/// Find the first tiled leaf in the cell or below it.
+unsafe fn layout_cell_get_first_tiled(lc: *mut layout_cell) -> *mut layout_cell {
+    unsafe {
+        if layout_cell_is_tiled(lc) {
+            return lc;
+        }
+        if (*lc).type_ == layout_type::LAYOUT_WINDOWPANE {
+            return null_mut();
+        }
+
+        for lcchild in tailq_foreach(&raw mut (*lc).cells).map(NonNull::as_ptr) {
+            if layout_cell_is_tiled(lcchild) {
+                return lcchild;
+            }
+            if (*lcchild).type_ != layout_type::LAYOUT_WINDOWPANE {
+                let lcchild2 = layout_cell_get_first_tiled(lcchild);
+                if !lcchild2.is_null() {
+                    return lcchild2;
+                }
+            }
+        }
+        null_mut()
+    }
+}
+
 /// Fix cell offsets for a child cell.
 unsafe fn layout_fix_offsets1(lc: *mut layout_cell) {
     unsafe {
@@ -557,6 +582,18 @@ pub unsafe fn layout_resize_adjust(
                 }
             }
         }
+    }
+}
+
+/// Resize a cell to a specified size.
+pub unsafe fn layout_resize_set_size(w: *mut window, lc: *mut layout_cell, type_: layout_type, size: u32) {
+    unsafe {
+        let change = if type_ == layout_type::LAYOUT_LEFTRIGHT {
+            size.wrapping_sub((*lc).sx)
+        } else {
+            size.wrapping_sub((*lc).sy)
+        };
+        layout_resize_adjust(w, lc, type_, change as i32);
     }
 }
 
@@ -1246,6 +1283,92 @@ pub unsafe fn layout_resize_child_cells(w: *mut window, lc: *mut layout_cell) {
     }
 }
 
+/// Replace the cell with a new node of the type and insert the cell into it. Used when creating
+/// new cells needs a different layout type, or when the root layout is a window pane.
+pub unsafe fn layout_replace_with_node(w: *mut window, lc: *mut layout_cell, type_: layout_type) -> *mut layout_cell {
+    unsafe {
+        let lcparent = layout_create_cell((*lc).parent);
+        layout_make_node(lcparent, type_);
+        layout_set_size(lcparent, (*lc).sx, (*lc).sy, (*lc).xoff, (*lc).yoff);
+        if (*lc).parent.is_null() {
+            (*w).layout_root = lcparent;
+        } else {
+            tailq_replace(&raw mut (*(*lc).parent).cells, lc, lcparent);
+        }
+
+        // Insert the old cell.
+        (*lc).parent = lcparent;
+        tailq_insert_head(&raw mut (*lcparent).cells, lc);
+
+        lcparent
+    }
+}
+
+/// Check if there is enough space for two new panes.
+pub unsafe fn layout_split_check_space(wp: *mut window_pane, lc: *mut layout_cell, type_: layout_type) -> bool {
+    unsafe {
+        let (sx, sy) = ((*lc).sx, (*lc).sy);
+
+        if (*lc).flags & LAYOUT_CELL_FLOATING != 0 {
+            fatalx("floating cells cannot be split");
+        }
+
+        let status = pane_status::try_from(window_get_pane_status((*wp).window)).unwrap();
+        let scrollbars = options_get_number_((*(*wp).window).options, "pane-scrollbars");
+
+        match type_ {
+            layout_type::LAYOUT_LEFTRIGHT => {
+                let minimum = if scrollbars != 0 {
+                    let (sb_w, sb_pad) = layout_scrollbar_size(wp);
+                    (PANE_MINIMUM * 2).wrapping_add(sb_w).wrapping_add(sb_pad)
+                } else {
+                    PANE_MINIMUM * 2 + 1
+                };
+                sx >= minimum
+            }
+            layout_type::LAYOUT_TOPBOTTOM => {
+                let minimum = if layout_add_horizontal_border((*wp).window, lc, status) {
+                    PANE_MINIMUM * 2 + 2
+                } else {
+                    PANE_MINIMUM * 2 + 1
+                };
+                sy >= minimum
+            }
+            _ => fatalx("bad layout type"),
+        }
+    }
+}
+
+/// Calculate the new cell sizes when splitting a cell of the type. size is the target size or -1
+/// for a middle split. Return the size of the top/left cell, the size of the bottom/right cell and
+/// the size that is split.
+pub unsafe fn layout_split_sizes(lc: *mut layout_cell, size: i32, before: bool, type_: layout_type) -> (u32, u32, u32) {
+    unsafe {
+        let ss = if type_ == layout_type::LAYOUT_LEFTRIGHT {
+            (*lc).sx
+        } else {
+            (*lc).sy
+        };
+
+        // A size larger than the cell wraps and is cut to the cell below, as in C.
+        let mut s2 = if size < 0 {
+            ss.div_ceil(2).saturating_sub(1)
+        } else if before {
+            ss.wrapping_sub(size as u32).wrapping_sub(1)
+        } else {
+            size as u32
+        };
+        if s2 < PANE_MINIMUM {
+            s2 = PANE_MINIMUM;
+        } else if s2 > ss.saturating_sub(2) {
+            s2 = ss.saturating_sub(2);
+        }
+        let s1 = ss.saturating_sub(1).saturating_sub(s2);
+
+        (s1, s2, ss)
+    }
+}
+
 /// Split a pane into two. size is a hint, or -1 for default half/half
 /// split. This must be followed by `layout_assign_pane` before much else happens!
 pub unsafe fn layout_split_pane(
@@ -1255,7 +1378,6 @@ pub unsafe fn layout_split_pane(
     flags: spawn_flags,
 ) -> *mut layout_cell {
     unsafe {
-        let minimum: u32;
         let mut resize_first: u32 = 0;
         let full_size = flags.intersects(SPAWN_FULLSIZE);
 
@@ -1266,8 +1388,6 @@ pub unsafe fn layout_split_pane(
         } else {
             (*wp).layout_cell
         };
-        let status = pane_status::try_from(window_get_pane_status((*wp).window)).unwrap();
-        let scrollbars = options_get_number_((*(*wp).window).options, "pane-scrollbars");
 
         // Copy the old cell size
         let sx = (*lc).sx;
@@ -1276,53 +1396,13 @@ pub unsafe fn layout_split_pane(
         let yoff = (*lc).yoff;
 
         // Check there is enough space for the two new panes
-        match type_ {
-            layout_type::LAYOUT_LEFTRIGHT => {
-                if scrollbars != 0 {
-                    let (sb_w, sb_pad) = layout_scrollbar_size(wp);
-                    minimum = (PANE_MINIMUM * 2).wrapping_add(sb_w).wrapping_add(sb_pad);
-                } else {
-                    minimum = PANE_MINIMUM * 2 + 1;
-                }
-                if sx < minimum {
-                    return null_mut();
-                }
-            }
-            layout_type::LAYOUT_TOPBOTTOM => {
-                if layout_add_horizontal_border((*wp).window, lc, status) {
-                    minimum = PANE_MINIMUM * 2 + 2;
-                } else {
-                    minimum = PANE_MINIMUM * 2 + 1;
-                }
-                if sy < minimum {
-                    return null_mut();
-                }
-            }
-            _ => fatalx("bad layout type"),
+        if !layout_split_check_space(wp, lc, type_) {
+            return null_mut();
         }
 
         // Calculate new cell sizes. size is the target size or -1 for middle
         // split, size1 is the size of the top/left and size2 the bottom/right.
-        let saved_size = if type_ == layout_type::LAYOUT_LEFTRIGHT {
-            sx
-        } else {
-            sy
-        };
-
-        let mut size2 = if size < 0 {
-            saved_size.div_ceil(2) - 1
-        } else if flags.intersects(SPAWN_BEFORE) {
-            saved_size - size as u32 - 1
-        } else {
-            size as u32
-        };
-
-        if size2 < PANE_MINIMUM {
-            size2 = PANE_MINIMUM;
-        } else if size2 > saved_size - 2 {
-            size2 = saved_size - 2;
-        }
-        let size1 = saved_size - 1 - size2;
+        let (size1, size2, saved_size) = layout_split_sizes(lc, size, flags.intersects(SPAWN_BEFORE), type_);
 
         // Which size are we using?
         let new_size = if flags.intersects(SPAWN_BEFORE) {
@@ -1382,18 +1462,7 @@ pub unsafe fn layout_split_pane(
             // Otherwise create a new parent and insert it.
 
             // Create and insert the replacement parent.
-            lcparent = layout_create_cell((*lc).parent);
-            layout_make_node(lcparent, type_);
-            layout_set_size(lcparent, sx, sy, xoff, yoff);
-            if (*lc).parent.is_null() {
-                (*(*wp).window).layout_root = lcparent;
-            } else {
-                tailq_replace(&raw mut (*(*lc).parent).cells, lc, lcparent);
-            }
-
-            // Insert the old cell.
-            (*lc).parent = lcparent;
-            tailq_insert_head(&raw mut (*lcparent).cells, lc);
+            lcparent = layout_replace_with_node((*wp).window, lc, type_);
 
             // Create the new child cell.
             lcnew = layout_create_cell(lcparent);
@@ -1622,14 +1691,7 @@ pub unsafe fn layout_floating_pane(
 
         if lcparent.is_null() {
             // Adding a pane to a root that isn't a node. Must create and insert a new root.
-            lcparent = layout_create_cell(null_mut());
-            layout_make_node(lcparent, layout_type::LAYOUT_TOPBOTTOM);
-            layout_set_size(lcparent, (*w).sx, (*w).sy, 0, 0);
-            (*w).layout_root = lcparent;
-
-            // Insert the old cell.
-            (*lc).parent = lcparent;
-            tailq_insert_head(&raw mut (*lcparent).cells, lc);
+            lcparent = layout_replace_with_node(w, lc, layout_type::LAYOUT_TOPBOTTOM);
         }
 
         let lcnew = layout_create_cell(lcparent);
@@ -1841,6 +1903,64 @@ pub unsafe fn layout_remove_tile(w: *mut window, lc: *mut layout_cell) -> i32 {
     }
 }
 
+/// Inserts a cell back into the tiled layout by taking half the space from its nearest neighbour.
+/// Return 1, or 0 if there is no space.
+#[expect(dead_code, reason = "join-pane of a floating pane (fa2c9f45, a later commit) is the first caller")]
+pub unsafe fn layout_insert_tile(w: *mut window, lc: *mut layout_cell) -> i32 {
+    unsafe {
+        if lc.is_null() {
+            fatalx("layout cell cannot be null when tiling");
+        }
+
+        let lcparent = (*lc).parent;
+        if (*lc).flags & LAYOUT_CELL_FLOATING != 0 {
+            return 1;
+        }
+
+        if lcparent.is_null() {
+            // Only pane in the layout.
+            layout_set_size(lc, (*w).sx, (*w).sy, 0, 0);
+            return 1;
+        }
+
+        let mut type_ = (*lcparent).type_;
+        let lcneighbour = layout_cell_get_neighbour(lc);
+        if lcneighbour.is_null() {
+            // This will become the only visible cell in the parent. Tile the parent, then set the
+            // child's 'split' size.
+            layout_insert_tile(w, lcparent);
+            let size1 = if type_ == layout_type::LAYOUT_LEFTRIGHT {
+                (*lcparent).sx
+            } else {
+                (*lcparent).sy
+            };
+            layout_resize_set_size(w, lc, type_, size1);
+        } else {
+            // If the neighbour is a node, a tiled child in the subtree of the neighbour is needed
+            // to check for space.
+            let lctiled = layout_cell_get_first_tiled(lcneighbour);
+            if lctiled.is_null() || !layout_split_check_space((*lctiled).wp, lcneighbour, type_) {
+                return 0;
+            }
+            let (size1, size2, _) = layout_split_sizes(lcneighbour, -1, false, type_);
+            layout_resize_set_size(w, lc, type_, size1);
+            layout_resize_set_size(w, lcneighbour, type_, size2);
+        }
+
+        // Setting opposite of the 'split' size to that of the parent.
+        let size1 = if (*lcparent).type_ == layout_type::LAYOUT_LEFTRIGHT {
+            type_ = layout_type::LAYOUT_TOPBOTTOM;
+            (*lcparent).sy
+        } else {
+            type_ = layout_type::LAYOUT_LEFTRIGHT;
+            (*lcparent).sx
+        };
+        layout_resize_set_size(w, lc, type_, size1);
+
+        1
+    }
+}
+
 /// Spread out a pane and its parent cells
 pub unsafe fn layout_spread_out(wp: *mut window_pane) {
     unsafe {
@@ -1862,5 +1982,44 @@ pub unsafe fn layout_spread_out(wp: *mut window_pane) {
             }
             parent = (*parent).parent;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The sizes of a split of a cell of sx by sy.
+    fn sizes(sx: u32, sy: u32, size: i32, before: bool, type_: layout_type) -> (u32, u32, u32) {
+        unsafe {
+            let lc = layout_create_cell(null_mut());
+            layout_set_size(lc, sx, sy, 0, 0);
+            let result = layout_split_sizes(lc, size, before, type_);
+            layout_free_cell(lc);
+            result
+        }
+    }
+
+    #[test]
+    fn split_sizes_default_is_half() {
+        assert_eq!(sizes(80, 24, -1, false, layout_type::LAYOUT_TOPBOTTOM), (12, 11, 24));
+        assert_eq!(sizes(80, 24, -1, false, layout_type::LAYOUT_LEFTRIGHT), (40, 39, 80));
+    }
+
+    #[test]
+    fn split_sizes_take_the_size_of_the_new_cell() {
+        assert_eq!(sizes(80, 24, 10, false, layout_type::LAYOUT_LEFTRIGHT), (69, 10, 80));
+        // Before: the new cell is the first one, size1 is the size that is asked for.
+        assert_eq!(sizes(80, 24, 10, true, layout_type::LAYOUT_LEFTRIGHT), (10, 69, 80));
+    }
+
+    #[test]
+    fn split_sizes_are_cut_to_the_split_side() {
+        // The height is the split side of a top-bottom split: 30 is more than the 24 rows, even
+        // if it is less than the 80 columns.
+        assert_eq!(sizes(80, 24, 30, false, layout_type::LAYOUT_TOPBOTTOM), (1, 22, 24));
+        assert_eq!(sizes(80, 24, 0, false, layout_type::LAYOUT_TOPBOTTOM), (22, 1, 24));
+        // A size larger than the cell with `before` wraps in C; it is cut the same way.
+        assert_eq!(sizes(80, 24, 100, true, layout_type::LAYOUT_TOPBOTTOM), (1, 22, 24));
     }
 }
