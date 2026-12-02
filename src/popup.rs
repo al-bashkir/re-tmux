@@ -498,8 +498,8 @@ pub fn popup_menu_done(_menu: *mut menu, _choice: u32, key: key_code, data: *mut
         (*pd).menu = null_mut();
         server_redraw_client((*pd).c);
 
-        match key as u8 {
-            b'p' => {
+        match u8::try_from(key).ok() {
+            Some(b'p') => {
                 if let Some(pb) = NonNull::new(paste_get_top(null_mut()))
                     && !(*pd).job.is_null()
                 {
@@ -508,21 +508,21 @@ pub fn popup_menu_done(_menu: *mut menu, _choice: u32, key: key_code, data: *mut
                     bufferevent_write(job_get_event((*pd).job), buf as *const c_void, len);
                 }
             }
-            b'F' => {
+            Some(b'F') => {
                 (*pd).sx = (*c).tty.sx;
                 (*pd).sy = (*c).tty.sy;
                 (*pd).px = 0;
                 (*pd).py = 0;
                 server_redraw_client(c);
             }
-            b'C' => {
+            Some(b'C') => {
                 (*pd).px = (*c).tty.sx / 2 - (*pd).sx / 2;
                 (*pd).py = (*c).tty.sy / 2 - (*pd).sy / 2;
                 server_redraw_client(c);
             }
-            b'h' => popup_make_pane(pd, layout_type::LAYOUT_LEFTRIGHT),
-            b'v' => popup_make_pane(pd, layout_type::LAYOUT_TOPBOTTOM),
-            b'q' => (*pd).close = 1,
+            Some(b'h') => popup_make_pane(pd, layout_type::LAYOUT_LEFTRIGHT),
+            Some(b'v') => popup_make_pane(pd, layout_type::LAYOUT_TOPBOTTOM),
+            Some(b'q') => (*pd).close = 1,
             _ => {}
         }
     }

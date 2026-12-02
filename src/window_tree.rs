@@ -1723,30 +1723,30 @@ unsafe fn window_tree_key(
                 continue 'again;
             }
 
-            match key as u8 {
-                b'<' => (*data).offset -= 1,
-                b'>' => (*data).offset += 1,
-                b'H' => {
+            match u8::try_from(key).ok() {
+                Some(b'<') => (*data).offset -= 1,
+                Some(b'>') => (*data).offset += 1,
+                Some(b'H') => {
                     mode_tree_expand((*data).data, (*fsp).s as u64);
                     mode_tree_expand((*data).data, (*fsp).wl as u64);
                     if !mode_tree_set_current((*data).data, (*wme.as_ptr()).wp as u64) {
                         mode_tree_set_current((*data).data, (*fsp).wl as u64);
                     }
                 }
-                b'm' => {
+                Some(b'm') => {
                     window_tree_pull_item(item, &raw mut ns, &raw mut nwl, &raw mut nwp);
                     server_set_marked(transmute_ptr(ns), transmute_ptr(nwl), transmute_ptr(nwp));
                     mode_tree_build((*data).data);
                 }
-                b'M' => {
+                Some(b'M') => {
                     server_clear_marked();
                     mode_tree_build((*data).data);
                 }
-                b'i' => {
+                Some(b'i') => {
                     (*data).preview_is_info = !(*data).preview_is_info;
                     mode_tree_view_name((*data).data, if (*data).preview_is_info { "info" } else { "preview" });
                 }
-                b'x' => {
+                Some(b'x') => {
                     window_tree_pull_item(item, &raw mut ns, &raw mut nwl, &raw mut nwp);
                     // TODO there were breaks here which would have broken out
                     match (*item.as_ptr()).type_ {
@@ -1788,7 +1788,7 @@ unsafe fn window_tree_key(
                     );
                     free_(prompt);
                 }
-                b'X' => {
+                Some(b'X') => {
                     tagged = mode_tree_count_tagged((*data).data);
                     if tagged == 0 {
                         break;
@@ -1810,7 +1810,7 @@ unsafe fn window_tree_key(
                     );
                     free_(prompt);
                 }
-                b':' => {
+                Some(b':') => {
                     tagged = mode_tree_count_tagged((*data).data);
                     prompt = if tagged != 0 {
                         format_nul!("({} tagged) ", tagged)
@@ -1831,7 +1831,7 @@ unsafe fn window_tree_key(
                     );
                     free_(prompt);
                 }
-                b'\r' => {
+                Some(b'\r') => {
                     if let Some(name) = window_tree_get_target(item, &raw mut fs) {
                         mode_tree_run_command(c, null_mut(), (*data).command, Some(&name));
                     }

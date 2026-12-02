@@ -3367,16 +3367,16 @@ pub unsafe fn window_customize_key(
                 item = new_item;
             }
 
-            match key as u8 {
-            b'e' => window_customize_start_edit(data, item, c),
-            b'a' => {
+            match u8::try_from(key).ok() {
+            Some(b'e') => window_customize_start_edit(data, item, c),
+            Some(b'a') => {
                 if !(item.is_null()
                     || (*item).type_ != window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION)
                 {
                     window_customize_set_array_key(c, data, item);
                 }
             }
-            b'\r' | b's' => {
+            Some(b'\r' | b's') => {
                 if item.is_null() {
                     if window_customize_add_current(c, data) {
                         mode_tree_build((*data).data);
@@ -3397,7 +3397,7 @@ pub unsafe fn window_customize_key(
                     mode_tree_build((*data).data);
                 }
             }
-            b'w' => {
+            Some(b'w') => {
                 if !(item.is_null()
                     || (*item).type_ != window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION)
                 {
@@ -3406,7 +3406,7 @@ pub unsafe fn window_customize_key(
                     mode_tree_build((*data).data);
                 }
             }
-            b'S' | b'W' => {
+            Some(b'S' | b'W') => {
                 if !(item.is_null()
                     || (*item).type_ == window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_KEY)
                 {
@@ -3420,7 +3420,7 @@ pub unsafe fn window_customize_key(
                     mode_tree_build((*data).data);
                 }
             }
-            b'd' => {
+            Some(b'd') => {
                 if !(item.is_null()
                     || ((*item).type_ == window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION
                         && !(*item).array_key.is_null())
@@ -3445,7 +3445,7 @@ pub unsafe fn window_customize_key(
                     free_(prompt);
                 }
             }
-            b'D' => {
+            Some(b'D') => {
                 let tagged = mode_tree_count_tagged((*data).data);
                 if tagged != 0 {
                     prompt = format_nul!("Reset {} tagged to default? ", tagged);
@@ -3467,7 +3467,7 @@ pub unsafe fn window_customize_key(
                     free_(prompt);
                 }
             }
-            b'u' => {
+            Some(b'u') => {
                 if !item.is_null() {
                     prompt = if !(*item).array_key.is_null() {
                         format_nul!("Unset {}[{}]? ", _s((*item).name), _s((*item).array_key))
@@ -3492,7 +3492,7 @@ pub unsafe fn window_customize_key(
                     free_(prompt);
                 }
             }
-            b'U' => {
+            Some(b'U') => {
                 let tagged = mode_tree_count_tagged((*data).data);
                 if tagged != 0 {
                     prompt = format_nul!("Unset {} tagged? ", tagged);
@@ -3514,11 +3514,11 @@ pub unsafe fn window_customize_key(
                     free_(prompt);
                 }
             }
-            b'H' => {
+            Some(b'H') => {
                 (*data).hide_global = !(*data).hide_global;
                 mode_tree_build((*data).data);
             }
-            b'C' => {
+            Some(b'C') => {
                 (*data).hide_default = !(*data).hide_default;
                 mode_tree_build((*data).data);
             }

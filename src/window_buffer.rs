@@ -597,25 +597,25 @@ pub unsafe fn window_buffer_key(
             }
 
             finished = mode_tree_key(mtd, c, &raw mut key, m, null_mut(), null_mut()) != 0;
-            match key as u8 {
-                b'e' => {
+            match u8::try_from(key).ok() {
+                Some(b'e') => {
                     let item: NonNull<window_buffer_itemdata> = mode_tree_get_current(mtd).cast();
                     window_buffer_start_edit(data, item.as_ptr(), c);
                 }
-                b'd' => {
+                Some(b'd') => {
                     let item = mode_tree_get_current(mtd);
                     window_buffer_do_delete(NonNull::new(data.cast()).unwrap(), item, c, key);
                     mode_tree_build(mtd);
                 }
-                b'D' => {
+                Some(b'D') => {
                     mode_tree_each_tagged(mtd, Some(window_buffer_do_delete), c, key, 0);
                     mode_tree_build(mtd);
                 }
-                b'P' => {
+                Some(b'P') => {
                     mode_tree_each_tagged(mtd, Some(window_buffer_do_paste), c, key, 0);
                     finished = true;
                 }
-                b'p' | b'\r' => {
+                Some(b'p' | b'\r') => {
                     let item = mode_tree_get_current(mtd);
                     window_buffer_do_paste(NonNull::new(data.cast()).unwrap(), item, c, key);
                     finished = true;

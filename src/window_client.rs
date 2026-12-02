@@ -533,22 +533,22 @@ pub unsafe fn window_client_key(
         let mtd: *mut mode_tree_data = (*data).data;
 
         let mut finished = mode_tree_key(mtd, c, &raw mut key, m, null_mut(), null_mut()) != 0;
-        match key as u8 {
-            b'd' | b'x' | b'z' => {
+        match u8::try_from(key).ok() {
+            Some(b'd' | b'x' | b'z') => {
                 let item: NonNull<window_client_itemdata> = mode_tree_get_current(mtd).cast();
                 window_client_do_detach(NonNull::new(data.cast()).unwrap(), item.cast(), c, key);
                 mode_tree_build(mtd);
             }
-            b'D' | b'X' | b'Z' => {
+            Some(b'D' | b'X' | b'Z') => {
                 mode_tree_each_tagged(mtd, Some(window_client_do_detach), c, key, 0);
                 mode_tree_build(mtd);
             }
-            b'i' => {
+            Some(b'i') => {
                 (*data).preview_is_info = !(*data).preview_is_info;
                 mode_tree_view_name(mtd, if (*data).preview_is_info { "info" } else { "preview" });
                 mode_tree_build(mtd);
             }
-            b'\r' => {
+            Some(b'\r') => {
                 let item: NonNull<window_client_itemdata> = mode_tree_get_current(mtd).cast();
                 mode_tree_run_command(
                     c,
