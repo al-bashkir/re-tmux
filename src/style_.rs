@@ -44,7 +44,13 @@ pub static mut STYLE_DEFAULT: style = style {
     pad: STYLE_PAD_DEFAULT,
 
     default_type: style_default_type::STYLE_DEFAULT_BASE,
+
+    link: 0,
 };
+
+/// The set of hyperlinks that holds the URIs for `link=` in styles, so a style only needs to store
+/// a small number and not the URI.
+static STYLE_HYPERLINKS: atomic::AtomicPtr<hyperlinks> = atomic::AtomicPtr::new(null_mut());
 
 pub unsafe fn style_set_range_string(sy: *mut style, s: *const u8) {
     unsafe {
@@ -95,6 +101,7 @@ pub unsafe fn style_parse(sy: *mut style, base: *const grid_cell, mut in_: *cons
                     (*sy).gc.us = (*base).us;
                     (*sy).gc.attr = (*base).attr;
                     (*sy).gc.flags = (*base).flags;
+                    (*sy).link = 0;
                 } else if strcaseeq_(tmp, "ignore") {
                     (*sy).ignore = 1;
                 } else if strcaseeq_(tmp, "noignore") {
@@ -265,7 +272,9 @@ pub unsafe fn style_parse(sy: *mut style, base: *const grid_cell, mut in_: *cons
                 } else if strcaseeq_(tmp, "none") {
                     (*sy).gc.attr = grid_attr::empty();
                 } else if end > 2 && strncasecmp(tmp, c!("no"), 2) == 0 {
-                    if strcmp(tmp.add(2), c!("attr")) == 0 {
+                    if strcmp(tmp.add(2), c!("link")) == 0 {
+                        (*sy).link = 0;
+                    } else if strcmp(tmp.add(2), c!("attr")) == 0 {
                         (*sy).gc.attr |= grid_attr::GRID_ATTR_NOATTR;
                     } else {
                         let Ok(value) = attributes_fromstring(&cstr_to_str(tmp.add(2))) else {
@@ -293,6 +302,17 @@ pub unsafe fn style_parse(sy: *mut style, base: *const grid_cell, mut in_: *cons
                         break 'error;
                     };
                     (*sy).pad = n as i32;
+                } else if strncasecmp(tmp, c!("link="), 5) == 0 {
+                    if *tmp.add(5) == b'\0' {
+                        (*sy).link = 0;
+                    } else {
+                        let mut hl = STYLE_HYPERLINKS.load(atomic::Ordering::Relaxed);
+                        if hl.is_null() {
+                            hl = hyperlinks_init();
+                            STYLE_HYPERLINKS.store(hl, atomic::Ordering::Relaxed);
+                        }
+                        (*sy).link = hyperlinks_put(hl, tmp.add(5), tmp.add(5));
+                    }
                 } else {
                     let Ok(value) = attributes_fromstring(&cstr_to_str(tmp)) else {
                         break 'error;
@@ -461,13 +481,33 @@ pub unsafe fn style_tostring(sy: *const style) -> *const u8 {
             comma = c!(",");
         }
         if (*sy).pad >= 0 {
-            put!("{}pad={}", _s(comma), (*sy).pad);
+            off += put!("{}pad={}", _s(comma), (*sy).pad);
+            comma = c!(",");
+        }
+        let uri = style_link(sy);
+        if !uri.is_null() {
+            put!("{}link={}", _s(comma), _s(uri));
         }
 
         if *s == b'\0' {
             return c!("default");
         }
         s
+    }
+}
+
+/// Get the hyperlink URI for a style, or null if it has none.
+pub unsafe fn style_link(sy: *const style) -> *const u8 {
+    unsafe {
+        let hl = STYLE_HYPERLINKS.load(atomic::Ordering::Relaxed);
+        if (*sy).link == 0 || hl.is_null() {
+            return null();
+        }
+        let mut uri: *const u8 = null();
+        if !hyperlinks_get(hl, (*sy).link, &raw mut uri, null_mut(), null_mut()) {
+            return null();
+        }
+        uri
     }
 }
 

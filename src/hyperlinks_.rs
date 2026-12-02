@@ -256,16 +256,14 @@ mod tests {
         }
     }
 
+    // One test: the list of all hyperlinks is a global that is not made for threads.
     #[test]
     fn a_uri_of_1024_bytes_is_kept_and_a_longer_one_is_not() {
         assert_ne!(put(&vec![b'a'; MAX_HYPERLINK_URI]), 0);
         assert_eq!(put(&vec![b'a'; MAX_HYPERLINK_URI + 1]), 0);
         assert_eq!(put(&vec![b'a'; 100_000]), 0);
-    }
 
-    // The limit is on the URI as it is stored: a backslash is escaped, so it counts for two bytes.
-    #[test]
-    fn the_limit_counts_the_stored_uri() {
+        // The limit is on the URI as it is stored: a backslash is escaped, so it counts for two.
         assert_ne!(put(&vec![b'\\'; MAX_HYPERLINK_URI / 2]), 0);
         assert_eq!(put(&vec![b'\\'; MAX_HYPERLINK_URI / 2 + 1]), 0);
     }

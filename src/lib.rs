@@ -1006,6 +1006,9 @@ struct style {
     pad: i32,
 
     default_type: style_default_type,
+
+    /// The number of the hyperlink of the style in the set of the styles (0 for none).
+    link: u32,
 }
 
 #[cfg(feature = "sixel")]
