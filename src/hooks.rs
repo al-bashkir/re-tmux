@@ -235,6 +235,11 @@ pub fn hooks_add_event(name: &str) {
     HOOKS_EVENTS.with_borrow_mut(|names| names.push(name.to_string()));
 }
 
+/// Return if an event name can be fired through the hooks path.
+pub fn hooks_valid_event_name(name: &str) -> bool {
+    name.starts_with('@') || options_search(name).is_some_and(|oe| oe.flags & OPTIONS_TABLE_IS_HOOK != 0)
+}
+
 /// Add hook event sinks for all built-in hooks.
 pub fn hooks_build_events() {
     for oe in &OPTIONS_TABLE {

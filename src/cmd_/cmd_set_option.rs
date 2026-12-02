@@ -55,8 +55,8 @@ pub static CMD_SET_HOOK_ENTRY: cmd_entry = cmd_entry {
     name: "set-hook",
     alias: None,
 
-    args: args_parse::new("agpRTt:uB:w", 0, 2, Some(cmd_set_option_args_parse)),
-    usage: "[-agpRTuw] [-B name:what:format] [-t target-pane] [hook] [command]",
+    args: args_parse::new("agpERTt:uB:w", 0, 2, Some(cmd_set_option_args_parse)),
+    usage: "[-agpERTuw] [-B name:what:format] [-t target-pane] [hook] [command]",
 
     target: cmd_entry_flag::new(
         b't',
@@ -82,6 +82,54 @@ pub fn cmd_set_option_args_parse(
         1 => args_parse_type::ARGS_PARSE_COMMANDS_OR_STRING,
         _ => args_parse_type::ARGS_PARSE_STRING,
     }
+}
+
+/// set-hook -E: fire a user event (its name starts with @) with the target as its payload.
+unsafe fn cmd_set_hook_event_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
+    unsafe {
+        let args = cmd_get_args(self_);
+        let target = cmdq_get_target(item);
+
+        if args_count(args) == 0 {
+            cmdq_error!(item, "missing argument");
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+        if args_count(args) != 1 {
+            cmdq_error!(item, "too many arguments");
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+
+        let argument = format_single_from_target(item, args_string(args, 0));
+        if *argument != b'@' {
+            cmdq_error!(item, "event name must start with @");
+            free_(argument);
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+
+        let mut ep = event_payload_create();
+        event_payload_set_target(&mut ep, target);
+        let c = cmdq_get_client(item);
+        if !c.is_null() {
+            event_payload_set_client(&mut ep, "client", c);
+        }
+        if !(*target).s.is_null() {
+            event_payload_set_session(&mut ep, "session", (*target).s);
+        }
+        if !(*target).w.is_null() {
+            event_payload_set_window(&mut ep, "window", (*target).w);
+        }
+        if !(*target).wl.is_null() {
+            event_payload_set_int(&mut ep, "window_index", (*(*target).wl).idx);
+        } else if (*target).idx != -1 {
+            event_payload_set_int(&mut ep, "window_index", (*target).idx);
+        }
+        if !(*target).wp.is_null() {
+            event_payload_set_pane(&mut ep, "pane", (*target).wp);
+        }
+        events_fire(&cstr_to_str(argument), ep);
+        free_(argument);
+    }
+    cmd_retval::CMD_RETURN_NORMAL
 }
 
 /// set-hook -B: install a subscription that runs a hook when the value of a format changes, or
@@ -167,6 +215,9 @@ pub unsafe fn cmd_set_option_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
             'out: {
                 let window =
                     std::ptr::eq(cmd_get_entry(self_), &CMD_SET_WINDOW_OPTION_ENTRY) as i32;
+                if std::ptr::eq(cmd_get_entry(self_), &CMD_SET_HOOK_ENTRY) && args_has(args, 'E') {
+                    return cmd_set_hook_event_exec(self_, item);
+                }
                 if std::ptr::eq(cmd_get_entry(self_), &CMD_SET_HOOK_ENTRY) && args_has(args, 'B') {
                     return cmd_set_hook_monitor_exec(item, args);
                 }
@@ -279,6 +330,9 @@ pub unsafe fn cmd_set_option_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
                         break 'fail;
                     }
                     options_set_string!(oo, &name, append, "{}", _s(value));
+                    if std::ptr::eq(cmd_get_entry(self_), &CMD_SET_HOOK_ENTRY) {
+                        hooks_add_event(&name);
+                    }
                 } else if array_key.is_none() && !options_is_array(parent) {
                     if let Err(cause) = options_from_string(
                         oo,

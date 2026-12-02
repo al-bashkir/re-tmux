@@ -323,6 +323,19 @@ unsafe fn event_payload_item_print(value: &event_payload_value) -> Vec<u8> {
     }
 }
 
+/// The names and texts of the items of a payload in order. The items whose names start with an
+/// underscore are private to the code and are left out.
+pub unsafe fn event_payload_texts(ep: &event_payload) -> Vec<(&str, Vec<u8>)> {
+    // SAFETY: see event_payload_item_print.
+    unsafe {
+        ep.items
+            .iter()
+            .filter(|(key, _)| !key.starts_with('_'))
+            .map(|(key, value)| (key.as_str(), event_payload_item_print(value)))
+            .collect()
+    }
+}
+
 /// Add the items of a payload as formats. The items whose names start with an underscore are
 /// private to the code and are left out; a session or window also adds its name.
 pub unsafe fn event_payload_add_formats(
