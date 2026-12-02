@@ -1553,7 +1553,7 @@ struct window {
     modal: *mut window_pane,
     /// The pane that was active when the modal pane was made.
     modal_last: *mut window_pane,
-    /// The pane that was zoomed before window_push_zoom, or null.
+    /// The pane that was zoomed before `window_push_zoom`, or null.
     was_zoomed: *mut window_pane,
     last_panes: window_panes,
     /// the panes in z-index order, floating panes first

@@ -116,7 +116,7 @@ unsafe fn cmd_split_window_set_options(
 }
 
 /// The error path of `cmd_split_window_exec`: tear down the pane if it was spawned (`new_wp` is
-/// null if spawn_pane failed, as it has torn the pane down itself), give the zoom back and free
+/// null if `spawn_pane` failed, as it has torn the pane down itself), give the zoom back and free
 /// what the command made.
 unsafe fn cmd_split_window_fail(
     wp: *mut window_pane,
@@ -321,10 +321,9 @@ unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
             cmd_find_from_winlink_pane(current, wl, new_wp, cmd_find_flags::empty());
         }
 
-        if restore_zoom {
-            window_pop_zoom((*wp).window);
-            server_redraw_window((*wp).window);
-        } else if !flags.intersects(spawn_flags::SPAWN_FLOATING) && !args_has(args, 'O') {
+        if restore_zoom
+            || (!flags.intersects(spawn_flags::SPAWN_FLOATING) && !args_has(args, 'O'))
+        {
             window_pop_zoom((*wp).window);
             server_redraw_window((*wp).window);
         }
