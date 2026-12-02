@@ -1508,7 +1508,7 @@ pub unsafe fn mode_tree_menu_callback(
         let mtd: *mut mode_tree_data = (*mtm).data.cast();
 
         'out: {
-            if (*mtd).dead != 0 || key == KEYC_NONE {
+            if (*mtd).dead != 0 || (*(*mtm).c).flags.intersects(client_flag::DEAD) || key == KEYC_NONE {
                 break 'out;
             }
 
@@ -1519,6 +1519,7 @@ pub unsafe fn mode_tree_menu_callback(
             (*mtd).menucb.unwrap()(NonNull::new((*mtd).modedata).unwrap(), (*mtm).c, key);
         }
         // out:
+        server_client_unref((*mtm).c);
         mode_tree_remove_ref(mtd);
         free_(mtm);
     }
@@ -1653,6 +1654,7 @@ pub unsafe fn mode_tree_display_menu(
             c,
             line,
         })) as *mut mode_tree_menu;
+        (*c).references += 1;
         (*mtd).references += 1;
 
         #[expect(clippy::manual_midpoint, reason = "not really being used as midpoint calculation")]
@@ -1661,6 +1663,9 @@ pub unsafe fn mode_tree_display_menu(
         } else {
             x = 0;
         }
+        // The menu is in window positions: the position is relative to the pane.
+        x = x.wrapping_add((*(*mtd).wp).xoff as u32);
+        let y = y.wrapping_add((*(*mtd).wp).yoff as u32);
         if menu_display(
             menu,
             menu_flags::empty(),
@@ -1678,6 +1683,7 @@ pub unsafe fn mode_tree_display_menu(
             mtm.cast(),
         ) != 0
         {
+            server_client_unref(c);
             mode_tree_remove_ref(mtd);
             free_(mtm);
             menu_free(menu);

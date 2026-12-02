@@ -18,8 +18,8 @@
 //! visible part of the window changes, the scene is invalidated. It is also invalidated when the
 //! generation number of the window is increased; this is done at various points, such as when a
 //! pane is moved or resized. The scene only includes the part of the client used for the window:
-//! panes, pane status lines, borders, scrollbars, and any area outside the window. The client
-//! status line and overlay are not included.
+//! panes, pane status lines, borders, scrollbars, the menu of the window and any area outside the
+//! window. The client status line and popup are not included.
 //!
 //! A scene is made from spans. A span is a horizontal run of cells on one visible line that can be
 //! drawn in the same way. Each span has a type, for example: pane content or pane border cells or
@@ -52,7 +52,8 @@ const REDRAW_SPAN_EMPTY: usize = 2; // inside the window but nothing visible
 const REDRAW_SPAN_STATUS: usize = 3; // pane status line
 const REDRAW_SPAN_BORDER: usize = 4; // pane border
 const REDRAW_SPAN_SCROLLBAR: usize = 5; // pane scrollbar
-const REDRAW_SPAN_TYPES: usize = 6;
+const REDRAW_SPAN_MENU: usize = 6; // window menu
+const REDRAW_SPAN_TYPES: usize = 7;
 
 // Border connections to adjacent cells.
 const REDRAW_BORDER_L: i32 = 0x1;
@@ -74,7 +75,8 @@ const REDRAW_PANE_BORDER: i32 = 0x8;
 const REDRAW_PANE_STATUS: i32 = 0x10;
 const REDRAW_PANE_SCROLLBAR: i32 = 0x20;
 const REDRAW_STATUS: i32 = 0x40;
-const REDRAW_OVERLAY: i32 = 0x80;
+const REDRAW_MENU: i32 = 0x80;
+const REDRAW_OVERLAY: i32 = 0x100;
 
 // Draw everything.
 const REDRAW_ALL: i32 = 0x7fffffff;
@@ -87,6 +89,7 @@ const REDRAW_SPAN_OPERATION: [i32; REDRAW_SPAN_TYPES] = [
     REDRAW_PANE_STATUS,
     REDRAW_PANE_BORDER,
     REDRAW_PANE_SCROLLBAR,
+    REDRAW_MENU,
 ];
 
 // UTF-8 isolate characters.
@@ -168,6 +171,8 @@ enum redraw_span_data {
         height: u32,
         flags: i32,
     },
+    /// The menu of the window, at the position px,py of the menu.
+    Menu { md: *mut menu_data, px: u32, py: u32 },
 }
 
 impl redraw_span_data {
@@ -180,6 +185,7 @@ impl redraw_span_data {
             Self::Status { .. } => REDRAW_SPAN_STATUS,
             Self::Border(_) => REDRAW_SPAN_BORDER,
             Self::Scrollbar { .. } => REDRAW_SPAN_SCROLLBAR,
+            Self::Menu { .. } => REDRAW_SPAN_MENU,
         }
     }
 }
@@ -280,6 +286,7 @@ fn redraw_flags_to_string(flags: i32) -> String {
         (REDRAW_PANE_BORDER, "border"),
         (REDRAW_PANE_STATUS, "pane-status"),
         (REDRAW_PANE_SCROLLBAR, "scrollbar"),
+        (REDRAW_MENU, "menu"),
         (REDRAW_OVERLAY, "overlay"),
     ] {
         if flags & flag != 0 {
@@ -880,6 +887,29 @@ unsafe fn redraw_mark_two_pane_colours(bctx: &mut redraw_build_ctx) {
     }
 }
 
+/// Mark the window menu above all panes.
+unsafe fn redraw_mark_menu(bctx: &mut redraw_build_ctx) {
+    unsafe {
+        let md = (*bctx.w).menu;
+        if md.is_null() {
+            return;
+        }
+
+        let sx = (*(*md).menu).width + 4;
+        let sy = (*(*md).menu).items.len() as u32 + 2;
+        for py in 0..sy {
+            for px in 0..sx {
+                if let Some(cell) = bctx.get_window_cell(
+                    i64::from((*md).px) + i64::from(px),
+                    i64::from((*md).py) + i64::from(py),
+                ) {
+                    *cell = redraw_span_data::Menu { md, px, py };
+                }
+            }
+        }
+    }
+}
+
 /// Return true if two adjacent build cells can be joined into one span.
 fn redraw_compare_data(a: &redraw_span_data, b: &redraw_span_data) -> bool {
     use redraw_span_data::*;
@@ -912,6 +942,9 @@ fn redraw_compare_data(a: &redraw_span_data, b: &redraw_span_data) -> bool {
             Scrollbar { wp: awp, y: ay, height: ah, flags: af },
             Scrollbar { wp: bwp, y: by, height: bh, flags: bf },
         ) => awp == bwp && ay == by && ah == bh && af == bf,
+        (Menu { md: amd, px: apx, py: apy }, Menu { md: bmd, px: bpx, py: bpy }) => {
+            amd == bmd && apy == bpy && apx.checked_add(1) == Some(*bpx)
+        }
         (Outside, Outside) | (Empty, Empty) => true,
         _ => false,
     }
@@ -947,6 +980,7 @@ unsafe fn redraw_build_cells(bctx: &mut redraw_build_ctx) -> bool {
             redraw_mark_pane(bctx, wp);
         }
         redraw_mark_two_pane_colours(bctx);
+        redraw_mark_menu(bctx);
         true
     }
 }
@@ -1345,6 +1379,20 @@ unsafe fn redraw_draw_scrollbar_span(
     }
 }
 
+/// Draw a menu span.
+unsafe fn redraw_draw_menu_span(dctx: &redraw_draw_ctx, span: &redraw_span, x: u32, y: u32, n: u32) {
+    unsafe {
+        let redraw_span_data::Menu { md, px, py } = span.data else {
+            return;
+        };
+        let tty = &raw mut (*dctx.c).tty;
+        let s = &raw mut (*md).s;
+
+        let px = px.wrapping_add(x.wrapping_sub(span.x));
+        tty_draw_line(tty, s, px, py, n, x, y, null());
+    }
+}
+
 /// Draw a span.
 unsafe fn redraw_draw_span(dctx: &mut redraw_draw_ctx, span: &redraw_span, y: u32) {
     unsafe {
@@ -1375,6 +1423,7 @@ unsafe fn redraw_draw_span(dctx: &mut redraw_draw_ctx, span: &redraw_span, y: u3
                 redraw_span_data::Scrollbar { .. } => {
                     redraw_draw_scrollbar_span(dctx, span, x, y, n);
                 }
+                redraw_span_data::Menu { .. } => redraw_draw_menu_span(dctx, span, x, y, n),
             }
         }
     }
@@ -1656,6 +1705,11 @@ unsafe fn redraw_draw_scene(
         let tty = &raw mut (*c).tty;
         let mut dctx = redraw_set_draw_context(c, scene);
         let panes = &raw mut (*scene.w).panes;
+        let menu = (*scene.w).menu;
+
+        if !menu.is_null() {
+            menu_update(menu);
+        }
 
         if flags & (REDRAW_PANE_BORDER | REDRAW_PANE_STATUS) != 0 {
             for pane in tailq_foreach::<_, discr_entry>(panes).map(NonNull::as_ptr) {
@@ -1728,6 +1782,9 @@ unsafe fn redraw_draw_scene(
                     }
                 }
             }
+        }
+        if !menu.is_null() && flags & REDRAW_MENU != 0 {
+            redraw_draw_lines(&mut dctx, REDRAW_MENU);
         }
 
         if flags & REDRAW_STATUS != 0 {
@@ -1832,6 +1889,11 @@ pub unsafe fn redraw_screen(c: *mut client) {
             if (*c).flags.intersects(client_flag::REDRAWOVERLAY) {
                 flags |= REDRAW_OVERLAY;
             }
+            if (*c).flags.intersects(client_flag::REDRAWMENU)
+                || !(*(*(*(*c).session).curw).window).menu.is_null()
+            {
+                flags |= REDRAW_MENU;
+            }
             if flags != 0 {
                 redraw_draw(c, null_mut(), flags);
             }
@@ -1843,6 +1905,9 @@ pub unsafe fn redraw_screen(c: *mut client) {
 pub unsafe fn redraw_pane(c: *mut client, wp: *mut window_pane) {
     unsafe {
         redraw_draw(c, wp, REDRAW_PANE | REDRAW_PANE_SCROLLBAR);
+        if !(*(*(*(*c).session).curw).window).menu.is_null() {
+            redraw_draw(c, null_mut(), REDRAW_MENU);
+        }
     }
 }
 
@@ -2005,6 +2070,27 @@ mod tests {
             .redraw_span_type(),
             5
         );
+        assert_eq!(
+            Menu {
+                md: null_mut(),
+                px: 0,
+                py: 0
+            }
+            .redraw_span_type(),
+            6
+        );
+    }
+
+    #[test]
+    fn menu_cells_join_along_a_line_of_one_menu() {
+        use redraw_span_data::Menu;
+        let (a, b) = (NonNull::<menu_data>::dangling().as_ptr(), null_mut());
+        let cell = |md, px, py| Menu { md, px, py };
+
+        assert!(redraw_compare_data(&cell(a, 0, 1), &cell(a, 1, 1)));
+        assert!(!redraw_compare_data(&cell(a, 0, 1), &cell(a, 2, 1)));
+        assert!(!redraw_compare_data(&cell(a, 0, 1), &cell(a, 1, 2)));
+        assert!(!redraw_compare_data(&cell(a, 0, 1), &cell(b, 1, 1)));
     }
 
     #[test]
@@ -2121,6 +2207,7 @@ mod tests {
             redraw_flags_to_string(REDRAW_STATUS | REDRAW_PANE_BORDER | REDRAW_PANE_STATUS),
             "status border pane-status"
         );
+        assert_eq!(redraw_flags_to_string(REDRAW_MENU | REDRAW_OVERLAY), "menu overlay");
         assert!(redraw_flags_to_string(REDRAW_ALL).ends_with("all"));
     }
 }

@@ -348,6 +348,7 @@ unsafe fn window_destroy(w: *mut window) {
         }
         free((*w).old_layout as _);
 
+        menu_destroy(w);
         window_destroy_panes(w);
 
         if event_initialized(&raw mut (*w).name_event) != 0 {
@@ -614,6 +615,11 @@ pub unsafe fn window_resize(w: *mut window, sx: u32, sy: u32, mut xpixel: i32, m
 
         (*w).sx = sx;
         (*w).sy = sy;
+        if !(*w).menu.is_null() {
+            menu_resize((*w).menu, w);
+            redraw_invalidate_scene(w);
+            server_redraw_window(w);
+        }
         if xpixel != -1 {
             (*w).xpixel = xpixel as u32;
         }
@@ -692,6 +698,7 @@ pub unsafe fn window_pane_update_focus(wp: *mut window_pane) {
                         && (*c).flags.intersects(client_flag::FOCUSED)
                         && (*(*(*c).session).curw).window == (*wp).window
                         && (*c).overlay_draw.is_none()
+                        && (*(*wp).window).menu.is_null()
                     {
                         focused = true;
                         break;

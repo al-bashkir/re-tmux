@@ -1,0 +1,13 @@
+MENU00 abcdefghij
+MENU01 abcdefghij
+MENU02<ESC>[38;5;45m<ESC>[48;5;235m  Menu            <ESC>[39m<ESC>[49m
+MENU03<ESC>[38;5;45m<ESC>[48;5;235m <ESC>[38;5;250m Alpha item (a) <ESC>[38;5;45m <ESC>[39m<ESC>[49m
+MENU04<ESC>[38;5;45m<ESC>[48;5;235m <ESC>[38;5;16m<ESC>[48;5;220m Beta item  (b) <ESC>[38;5;45m<ESC>[48;5;235m <ESC>[39m<ESC>[49m
+MENU05<ESC>[38;5;45m<ESC>[48;5;235m                  <ESC>[39m<ESC>[49m
+MENU06<ESC>[38;5;45m<ESC>[48;5;235m <ESC>[38;5;250m Gamma item (g) <ESC>[38;5;45m <ESC>[39m<ESC>[49m
+MENU07<ESC>[38;5;45m<ESC>[48;5;235m                  <ESC>[39m<ESC>[49m
+MENU08 abcdefghij
+MENU09 abcdefghij
+MENU10 abcdefghij
+MENU11 abcdefghij
+MENU12 abcdefghij

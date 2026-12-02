@@ -1544,6 +1544,11 @@ struct window {
     /// Increased when the layout changes, so the redraw scenes cached by clients are rebuilt.
     redraw_scene_generation: u64,
 
+    /// The menu shown on the window, or null.
+    menu: *mut menu_data,
+    menu_last_px: u32,
+    menu_last_py: u32,
+
     last_new_pane_x: u32,
     last_new_pane_y: u32,
 
@@ -2523,7 +2528,8 @@ bitflags::bitflags! {
         const CONTROL_NOOUTPUT   = 0x0004000000u64;
         const DEFAULTSOCKET      = 0x0008000000u64;
         const STARTSERVER        = 0x0010000000u64;
-        const NOFORK            = 0x0040000000u64;
+        const REDRAWMENU         = 0x0020000000u64;
+        const NOFORK           = 0x0040000000u64;
         // C 3.8 uses 0x80000000 here; ACTIVEPANE (removed in 1ce000062a) still has that bit.
         const REDRAWSCROLLBARS   = 0x4000000000000u64;
         const ACTIVEPANE        = 0x0080000000u64;
@@ -2540,7 +2546,8 @@ const CLIENT_ALLREDRAWFLAGS: client_flag = client_flag::REDRAWWINDOW
     .union(client_flag::REDRAWSTATUS)
     .union(client_flag::REDRAWSTATUSALWAYS)
     .union(client_flag::REDRAWBORDERS)
-    .union(client_flag::REDRAWOVERLAY);
+    .union(client_flag::REDRAWOVERLAY)
+    .union(client_flag::REDRAWMENU);
 const CLIENT_UNATTACHEDFLAGS: client_flag = client_flag::DEAD
     .union(client_flag::SUSPENDED)
     .union(client_flag::EXIT);
@@ -2669,9 +2676,6 @@ struct client {
     overlay_resize: overlay_resize_cb,
     overlay_data: *mut c_void,
     overlay_timer: event,
-
-    menu_last_px: c_uint,
-    menu_last_py: c_uint,
 
     files: client_files,
     source_file_depth: c_uint,

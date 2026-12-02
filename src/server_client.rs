@@ -1743,6 +1743,49 @@ pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void
     }
 }
 
+/// Handle a key event for the menu of the window, if there is one.
+unsafe fn server_client_handle_menu_key(c: *mut client, event: *mut key_event) -> bool {
+    unsafe {
+        let w = (*(*(*c).session).curw).window;
+        let mut ox: u32 = 0;
+        let mut oy: u32 = 0;
+        let mut sx: u32 = 0;
+        let mut sy: u32 = 0;
+
+        if (*w).menu.is_null() {
+            return false;
+        }
+
+        // A shallow copy, as in C: it is never freed, the event keeps its buffer and client.
+        let mut new_event: key_event = std::ptr::read(event);
+        if KEYC_IS_MOUSE((*event).key) {
+            let m = &raw mut new_event.m;
+            tty_window_offset(&raw mut (*c).tty, &mut ox, &mut oy, &mut sx, &mut sy);
+            (*m).x = (*m).x.wrapping_add(ox);
+            if (*m).statusat == 0 {
+                if (*m).y < (*m).statuslines {
+                    (*m).x = u32::MAX;
+                    (*m).y = u32::MAX;
+                } else {
+                    (*m).y = (*m).y.wrapping_sub((*m).statuslines).wrapping_add(oy);
+                }
+            } else if (*m).statusat > 0 && (*m).y >= (*m).statusat as u32 {
+                (*m).x = u32::MAX;
+                (*m).y = u32::MAX;
+            } else {
+                (*m).y = (*m).y.wrapping_add(oy);
+            }
+        }
+
+        // The key may destroy the window (C closes the menu of the freed window then).
+        let id = (*w).id;
+        if menu_key(c, (*w).menu, &raw mut new_event) == 1 && window_find_by_id(id) == w {
+            menu_close(w);
+        }
+        true
+    }
+}
+
 /// Handle a key event. With `after`, the key is run after that queue item (and the new item is
 /// given back in `next`) instead of at the end of the queue of the client.
 unsafe fn server_client_handle_key0(
@@ -1790,6 +1833,9 @@ unsafe fn server_client_handle_key0(
                 }
             }
             server_client_clear_overlay(c);
+            if server_client_handle_menu_key(c, event) {
+                return 0;
+            }
             if !(*c).prompt.is_null() {
                 match status_prompt_key(c, (*event).key, &raw mut (*event).m) {
                     prompt_key_result::PROMPT_KEY_HANDLED | prompt_key_result::PROMPT_KEY_CLOSE => {
@@ -2214,6 +2260,9 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
             if let Some(overlay_mode) = (*c).overlay_mode {
                 s = overlay_mode(c, (*c).overlay_data, &raw mut cx, &raw mut cy);
             }
+        } else if !(*w).menu.is_null() {
+            menu_get_cursor((*w).menu, &raw mut cx, &raw mut cy);
+            s = &raw mut (*(*w).menu).s;
         } else if !wp.is_null() && (*c).prompt.is_null() {
             s = (*wp).screen;
         } else {
@@ -2235,7 +2284,25 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
             prompt = true;
             (cx, cy) = status_prompt_cursor(c);
         } else if !wp.is_null() && (*c).overlay_draw.is_none() {
-            prompt = server_client_prompt_cursor(c, wp, &mut mode, &mut cx, &mut cy);
+            if !(*w).menu.is_null() {
+                tty_window_offset(tty, &raw mut ox, &raw mut oy, &raw mut sx, &raw mut sy);
+                if cx < ox
+                    || cx >= ox.wrapping_add(sx)
+                    || cy < oy
+                    || cy >= oy.wrapping_add(sy)
+                {
+                    mode &= !mode_flag::MODE_CURSOR;
+                } else {
+                    cx -= ox;
+                    cy -= oy;
+                    if status_at_line(c) == 0 {
+                        cy += status_line_size(c);
+                    }
+                }
+                prompt = true;
+            } else {
+                prompt = server_client_prompt_cursor(c, wp, &mut mode, &mut cx, &mut cy);
+            }
             if !prompt {
             cursor = 0;
             pane_mode = (*wp).base.mode;
@@ -2294,7 +2361,7 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
         // For focus-follows-mouse, we need all-motion mode to receive
         // movement events.
         if options_get_number_(oo, "mouse") != 0 {
-            if (*c).overlay_draw.is_none() {
+            if (*c).overlay_draw.is_none() && (*w).menu.is_null() {
                 mode &= !ALL_MOUSE_MODES;
                 for loop_ in
                     tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr)
@@ -2512,7 +2579,7 @@ pub unsafe fn server_client_check_redraw(c: *mut client) {
         }
         if (*c).flags.intersects(CLIENT_ALLREDRAWFLAGS) {
             log_debug!(
-                "{}: redraw{}{}{}{}",
+                "{}: redraw{}{}{}{}{}",
                 _s((*c).name),
                 if (*c).flags.intersects(client_flag::REDRAWWINDOW) {
                     " window"
@@ -2531,6 +2598,11 @@ pub unsafe fn server_client_check_redraw(c: *mut client) {
                 },
                 if (*c).flags.intersects(client_flag::REDRAWOVERLAY) {
                     " overlay"
+                } else {
+                    ""
+                },
+                if (*c).flags.intersects(client_flag::REDRAWMENU) {
+                    " menu"
                 } else {
                     ""
                 },
