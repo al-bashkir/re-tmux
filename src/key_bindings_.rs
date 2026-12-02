@@ -82,6 +82,12 @@ macro_rules! DEFAULT_MOVE_RESIZE_MENU {
     };
 }
 
+macro_rules! DEFAULT_EMPTY_MENU {
+    () => {
+        concat!(" 'New Pane' 'p' {new-pane; join-pane}", " 'New Window' 'w' {new-window}")
+    };
+}
+
 macro_rules! DEFAULT_PANE_MENU {
     () => {
         concat!(
@@ -409,7 +415,7 @@ unsafe fn key_bindings_init_done(_item: *mut cmdq_item, _data: *mut c_void) -> c
 
 pub unsafe fn key_bindings_init() {
     #[rustfmt::skip]
-    static DEFAULTS: [&str; 305] = [
+    static DEFAULTS: [&str; 307] = [
         // Prefix keys.
         "bind -N 'Send the prefix key' C-b { send-prefix }",
         "bind -N 'Rotate through the panes' C-o { rotate-window }",
@@ -564,6 +570,8 @@ pub unsafe fn key_bindings_init() {
         /* Mouse button 3 down on pane. */
         concat!( "bind -n MouseDown3Pane { if -Ft= '#{||:#{mouse_any_flag},#{&&:#{pane_in_mode},#{?#{m/r:(copy|view)-mode,#{pane_mode}},0,1}}}' { select-pane -t=; send -M } { display-menu -t= -xM -yM -T '#[align=centre]#{pane_index} (#{pane_id})' ", DEFAULT_PANE_MENU!(), " } }"),
         concat!( "bind -n M-MouseDown3Pane { display-menu -t= -xM -yM -T '#[align=centre]#{pane_index} (#{pane_id})' ", DEFAULT_PANE_MENU!(), " }"),
+        concat!( "bind -n MouseDown3Empty { display-menu -t= -xM -yM -T '#[align=centre]#{window_index}:#{window_name}' ", DEFAULT_EMPTY_MENU!(), " }"),
+        concat!( "bind -n M-MouseDown3Empty { display-menu -t= -xM -yM -T '#[align=centre]#{window_index}:#{window_name}' ", DEFAULT_EMPTY_MENU!(), " }"),
         /* Mouse on scrollbar. */
         "bind -n MouseDown1ScrollbarUp { if -Ft= '#{pane_in_mode}' { send -X page-up } {copy-mode -u } }",
         "bind -n MouseDown1ScrollbarDown { if -Ft= '#{pane_in_mode}' { send -X page-down } {copy-mode -d } }",
