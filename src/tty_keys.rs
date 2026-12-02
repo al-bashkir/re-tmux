@@ -2281,6 +2281,8 @@ unsafe fn tty_keys_extended_device_attributes(
             tty_default_features(features, c!("WezTerm"), 0);
         } else if libc::strncmp(tmp.as_ptr(), c!("ghostty "), 8) == 0 {
             tty_default_features(features, c!("ghostty"), 0);
+        } else if libc::strncmp(tmp.as_ptr(), c!("Rio "), 4) == 0 {
+            tty_default_features(features, c!("Rio"), 0);
         }
         // log_debug( c!("%s: received extended DA %.*s\0"), (*c).name, *size as i32, buf);
 

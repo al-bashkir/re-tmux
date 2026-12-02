@@ -384,6 +384,7 @@ pub unsafe fn tty_default_features(feat: *mut i32, name: *const u8, version: u32
         entry { name: c"foot", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,usstyle,sync,osc7,hyperlinks"), version: 0, },
         entry { name: c"WezTerm", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,focus,hyperlinks,usstyle"), version: 0, },
         entry { name: c"ghostty", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,focus,overline,hyperlinks,osc7,sync,usstyle,progressbar"), version: 0, },
+        entry { name: c"Rio", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,focus,overline,hyperlinks,osc7,sync,usstyle,progressbar"), version: 0, },
         // xterm also supports DECSLRM and DECFRA, but they can be
         // disabled so not set it here - they will be added if
         // secondary DA shows VT420.
@@ -449,6 +450,18 @@ mod tests {
         ] {
             assert!(features.split(',').any(|x| x == f), "{f} not in {features}");
         }
+    }
+
+    #[test]
+    fn rio_features() {
+        let features = default_features("Rio");
+        for f in [
+            "256", "RGB", "clipboard", "mouse", "title", "ccolour", "cstyle", "focus", "overline",
+            "hyperlinks", "osc7", "sync", "usstyle", "progressbar",
+        ] {
+            assert!(features.split(',').any(|x| x == f), "{f} not in {features}");
+        }
+        assert!(!features.split(',').any(|x| x == "extkeys"), "extkeys in {features}");
     }
 
     // A nested tmux asks the outer one for extended keys.
