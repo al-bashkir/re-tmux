@@ -603,7 +603,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 243] = [
         name: "dark-theme-green",
         scope: OPTIONS_TABLE_SERVER,
         flags: OPTIONS_TABLE_IS_COLOUR,
-        default_str: Some("#{?#{e|>=:#{client_colours},256},palegreen,green}"),
+        default_str: Some("#{?#{e|>=:#{client_colours},256},darkseagreen,green}"),
         text: c!("Dark theme colour for green."),
         ..options_table_entry::const_default()
     },
@@ -611,7 +611,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 243] = [
         name: "dark-theme-yellow",
         scope: OPTIONS_TABLE_SERVER,
         flags: OPTIONS_TABLE_IS_COLOUR,
-        default_str: Some("#{?#{e|>=:#{client_colours},256},lightgoldenrod,yellow}"),
+        default_str: Some("#{?#{e|>=:#{client_colours},256},darkkhaki,yellow}"),
         text: c!("Dark theme colour for yellow."),
         ..options_table_entry::const_default()
     },
@@ -619,7 +619,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 243] = [
         name: "dark-theme-red",
         scope: OPTIONS_TABLE_SERVER,
         flags: OPTIONS_TABLE_IS_COLOUR,
-        default_str: Some("#{?#{e|>=:#{client_colours},256},lightsalmon,red}"),
+        default_str: Some("#{?#{e|>=:#{client_colours},256},indianred,red}"),
         text: c!("Dark theme colour for red."),
         ..options_table_entry::const_default()
     },
@@ -627,7 +627,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 243] = [
         name: "dark-theme-blue",
         scope: OPTIONS_TABLE_SERVER,
         flags: OPTIONS_TABLE_IS_COLOUR,
-        default_str: Some("#{?#{e|>=:#{client_colours},256},lightskyblue,blue}"),
+        default_str: Some("#{?#{e|>=:#{client_colours},256},skyblue3,blue}"),
         text: c!("Dark theme colour for blue."),
         ..options_table_entry::const_default()
     },
@@ -635,7 +635,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 243] = [
         name: "dark-theme-cyan",
         scope: OPTIONS_TABLE_SERVER,
         flags: OPTIONS_TABLE_IS_COLOUR,
-        default_str: Some("#{?#{e|>=:#{client_colours},256},aquamarine,cyan}"),
+        default_str: Some("#{?#{e|>=:#{client_colours},256},cadetblue,cyan}"),
         text: c!("Dark theme colour for cyan."),
         ..options_table_entry::const_default()
     },
@@ -643,7 +643,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 243] = [
         name: "dark-theme-magenta",
         scope: OPTIONS_TABLE_SERVER,
         flags: OPTIONS_TABLE_IS_COLOUR,
-        default_str: Some("#{?#{e|>=:#{client_colours},256},plum,magenta}"),
+        default_str: Some("#{?#{e|>=:#{client_colours},256},mediumpurple,magenta}"),
         text: c!("Dark theme colour for magenta."),
         ..options_table_entry::const_default()
     },
@@ -683,7 +683,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 243] = [
         name: "light-theme-green",
         scope: OPTIONS_TABLE_SERVER,
         flags: OPTIONS_TABLE_IS_COLOUR,
-        default_str: Some("#{?#{e|>=:#{client_colours},256},forestgreen,green}"),
+        default_str: Some("#{?#{e|>=:#{client_colours},256},seagreen,green}"),
         text: c!("Light theme colour for green."),
         ..options_table_entry::const_default()
     },
@@ -699,7 +699,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 243] = [
         name: "light-theme-red",
         scope: OPTIONS_TABLE_SERVER,
         flags: OPTIONS_TABLE_IS_COLOUR,
-        default_str: Some("#{?#{e|>=:#{client_colours},256},violetred4,red}"),
+        default_str: Some("#{?#{e|>=:#{client_colours},256},indianred4,red}"),
         text: c!("Light theme colour for red."),
         ..options_table_entry::const_default()
     },
@@ -707,7 +707,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 243] = [
         name: "light-theme-blue",
         scope: OPTIONS_TABLE_SERVER,
         flags: OPTIONS_TABLE_IS_COLOUR,
-        default_str: Some("#{?#{e|>=:#{client_colours},256},royalblue,blue}"),
+        default_str: Some("#{?#{e|>=:#{client_colours},256},steelblue,blue}"),
         text: c!("Light theme colour for blue."),
         ..options_table_entry::const_default()
     },
@@ -723,7 +723,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 243] = [
         name: "light-theme-magenta",
         scope: OPTIONS_TABLE_SERVER,
         flags: OPTIONS_TABLE_IS_COLOUR,
-        default_str: Some("#{?#{e|>=:#{client_colours},256},purple,magenta}"),
+        default_str: Some("#{?#{e|>=:#{client_colours},256},purple4,magenta}"),
         text: c!("Light theme colour for magenta."),
         ..options_table_entry::const_default()
     },
