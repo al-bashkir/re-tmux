@@ -556,8 +556,7 @@ pub unsafe fn menu_key_cb(c: *mut client, data: *mut c_void, mut event: *mut key
             return 1;
         }
         let item = &mut (&mut (*menu).items)[(*md).choice as usize];
-        // TODO previously was is_null check here (but doesn't make sense for rust type), should it now be is_empty?
-        if item.name.starts_with('-') {
+        if item.name.is_empty() || item.name.starts_with('-') {
             if (*md).flags.intersects(MENU_STAYOPEN) {
                 return 0;
             }
