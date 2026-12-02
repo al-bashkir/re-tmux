@@ -1886,8 +1886,9 @@ pub unsafe fn server_client_loop() {
                     server_client_check_pane_resize(wp);
                     server_client_check_pane_buffer(wp);
                 }
-                (*wp).flags &=
-                    !(window_pane_flags::PANE_REDRAW | window_pane_flags::PANE_REDRAWSCROLLBAR);
+                (*wp).flags &= !(window_pane_flags::PANE_REDRAW
+                    | window_pane_flags::PANE_REDRAWSCROLLBAR
+                    | window_pane_flags::PANE_ACTIVITY);
             }
             check_window_name(w);
         }

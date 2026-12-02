@@ -1217,6 +1217,10 @@ pub unsafe fn input_parse_buffer(wp: *mut window_pane, buf: *const u8, len: usiz
         }
 
         window_update_activity(NonNull::new((*wp).window).unwrap());
+        if !(*wp).flags.intersects(window_pane_flags::PANE_ACTIVITY) {
+            (*wp).flags |= window_pane_flags::PANE_ACTIVITY;
+            events_fire_pane("pane-activity", wp);
+        }
         (*wp).flags |= window_pane_flags::PANE_CHANGED;
 
         // Flag new input while in a mode.
