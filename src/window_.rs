@@ -1755,6 +1755,14 @@ pub unsafe fn window_pane_key(
         return -1;
     }
     unsafe {
+        // No mode uses mouse motion events, so drop them here rather than passing them on and
+        // causing a redraw on every movement.
+        if !tailq_empty(&raw mut (*wp).modes)
+            && (key & KEYC_MASK_TYPE) == KEYC_SHIFT_TYPE(key_code_type::KEYC_TYPE_MOUSEMOVE)
+        {
+            return 0;
+        }
+
         if let Some(wme) = NonNull::new(tailq_first(&raw mut (*wp).modes))
             && let Some(key_fn) = (*(*wme.as_ptr()).mode).key
             && !c.is_null()
