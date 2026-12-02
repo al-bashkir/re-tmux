@@ -4495,7 +4495,7 @@ pub unsafe fn window_copy_search_lr_regex(
         let mut len = (*gd).sx - first;
         let endline = (*gd).hsize + (*gd).sy - 1;
         let mut pywrap = py;
-        while !buf.is_null() && pywrap <= endline && len < WINDOW_COPY_SEARCH_MAX_LINE {
+        while !buf.is_null() && pywrap < endline && len < WINDOW_COPY_SEARCH_MAX_LINE {
             let gl = grid_get_line(gd, pywrap);
             if !(*gl).flags.intersects(grid_line_flag::WRAPPED) {
                 break;
@@ -4570,7 +4570,7 @@ pub unsafe fn window_copy_search_rl_regex(
         let mut len = (*gd).sx - first;
         let endline = (*gd).hsize + (*gd).sy - 1;
         let mut pywrap = py;
-        while !buf.is_null() && pywrap <= endline && len < WINDOW_COPY_SEARCH_MAX_LINE {
+        while !buf.is_null() && pywrap < endline && len < WINDOW_COPY_SEARCH_MAX_LINE {
             let gl = grid_get_line(gd, pywrap);
             if !(*gl).flags.intersects(grid_line_flag::WRAPPED) {
                 break;
@@ -4805,12 +4805,8 @@ pub unsafe fn window_copy_cstrtocellpos(
                 }
             }
         }
-        // The cells after the end of the grid are empty.
-        cells.resize_with(ncells as usize, || Cell {
-            d: null(),
-            dlen: 0,
-            allocated: 0,
-        });
+        // Only the cells read are searched.
+        let ncells = cells.len() as u32;
 
         // Locate starting cell.
         let mut cell = 0u32;
