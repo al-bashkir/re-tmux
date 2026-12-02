@@ -102,6 +102,7 @@ pub unsafe fn server_create_socket(flags: client_flag, cause: *mut *mut u8) -> c
             let saved_errno: c_int;
             if bind(fd, &raw const sa as _, size_of::<sockaddr_un>() as _) == -1 {
                 saved_errno = errno!();
+                umask(mask);
                 close(fd);
                 errno!() = saved_errno;
                 break 'fail;
