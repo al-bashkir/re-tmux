@@ -1517,7 +1517,7 @@ pub unsafe fn mode_tree_menu_callback(
     }
 }
 
-const MODE_TREE_HELP_START: [&str; 21] = [
+const MODE_TREE_HELP_START: [&str; 20] = [
     "#[fg=themelightgrey]      Up, k #[#{E:tree-mode-border-style},acs]x#[default] Move cursor up",
     "#[fg=themelightgrey]    Down, j #[#{E:tree-mode-border-style},acs]x#[default] Move cursor down",
     "#[fg=themelightgrey]          g #[#{E:tree-mode-border-style},acs]x#[default] Go to top",
@@ -1532,7 +1532,6 @@ const MODE_TREE_HELP_START: [&str; 21] = [
     "#[fg=themelightgrey]          T #[#{E:tree-mode-border-style},acs]x#[default] Untag all %1s",
     "#[fg=themelightgrey]        C-t #[#{E:tree-mode-border-style},acs]x#[default] Tag all %1s",
     "#[fg=themelightgrey]        C-s #[#{E:tree-mode-border-style},acs]x#[default] Search forward",
-    "#[fg=themelightgrey]        C-r #[#{E:tree-mode-border-style},acs]x#[default] Search backward",
     "#[fg=themelightgrey]          n #[#{E:tree-mode-border-style},acs]x#[default] Repeat search forward",
     "#[fg=themelightgrey]          N #[#{E:tree-mode-border-style},acs]x#[default] Repeat search backward",
     "#[fg=themelightgrey]          f #[#{E:tree-mode-border-style},acs]x#[default] Filter %1s",

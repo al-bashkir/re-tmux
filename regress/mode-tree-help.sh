@@ -39,6 +39,9 @@ check() {
 	sleep 1
 	screen | grep -q 'Move cursor up' || fail "$1 $2: no help"
 	screen | grep -q "$3" || fail "$1 $2: no mode text $3"
+	# C-r does not search backward (tmux a97f643bd3): it is not in the help.
+	screen | grep -q 'Search forward' || fail "$1 $2: no Search forward"
+	screen | grep -q 'Search backward' && fail "$1 $2: C-r in the help"
 	# The box is two cells wider than the text.
 	screen | LC_ALL=C.UTF-8 grep -Eq "┌(─){$4}┐" || fail "$1 $2: no box of width $4"
 	$TMUX2 send-keys x || exit 1
