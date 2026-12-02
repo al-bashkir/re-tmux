@@ -1233,6 +1233,7 @@ pub unsafe fn window_pane_create(
         (*wp).window = w;
         (*wp).options = options_create((*w).options);
         (*wp).flags = window_pane_flags::PANE_STYLECHANGED;
+        (*wp).cmd_status = -1;
 
         (*wp).id = NEXT_WINDOW_PANE_ID.fetch_add(1, atomic::Ordering::Relaxed);
 

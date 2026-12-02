@@ -1331,6 +1331,7 @@ bitflags::bitflags! {
         const PANE_UNSEENCHANGES = 0x4000;
         const PANE_REDRAWSCROLLBAR = 0x8000;
         const PANE_DESTROYED = 0x10000;
+        const PANE_CMDRUNNING = 0x20000;
     }
 }
 
@@ -1375,6 +1376,12 @@ struct window_pane {
     wait_item: *mut cmdq_item,
     /// The editor that runs in this pane (see `spawn_editor`).
     editor: *mut spawn_editor_state,
+
+    last_output_time: time_t,
+    last_prompt_time: time_t,
+    cmd_start_time: time_t,
+    cmd_end_time: time_t,
+    cmd_status: i32,
 
     fd: i32,
     event: *mut bufferevent,

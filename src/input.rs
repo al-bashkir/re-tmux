@@ -1199,6 +1199,9 @@ pub unsafe fn input_parse_pane(wp: *mut window_pane) {
     unsafe {
         let mut new_size: usize = 0;
         let new_data = window_pane_get_new_data(wp, &raw mut (*wp).offset, &raw mut new_size);
+        if new_size != 0 {
+            (*wp).last_output_time = libc::time(null_mut());
+        }
         input_parse_buffer(wp, new_data.cast(), new_size);
         window_pane_update_used_data(wp, &raw mut (*wp).offset, new_size);
     }
@@ -3307,17 +3310,47 @@ unsafe fn input_osc_112(ictx: *mut input_ctx, p: *const u8) {
 /// Handle the OSC 133 sequence.
 unsafe fn input_osc_133(ictx: *mut input_ctx, p: *const u8) {
     unsafe {
+        let wp = (*ictx).wp;
         let gd = (*(*ictx).ctx.s).grid;
         let line = (*(*ictx).ctx.s).cy + (*gd).hsize;
+        let mut gl = null_mut();
 
-        if line > (*gd).hsize + (*gd).sy - 1 {
-            return;
+        if line <= (*gd).hsize + (*gd).sy - 1 {
+            gl = grid_get_line(gd, line);
         }
-        let gl = grid_get_line(gd, line);
 
         match *p {
-            b'A' => (*gl).flags |= grid_line_flag::START_PROMPT,
-            b'C' => (*gl).flags |= grid_line_flag::START_OUTPUT,
+            b'A' => {
+                if !gl.is_null() {
+                    (*gl).flags |= grid_line_flag::START_PROMPT;
+                }
+                if !wp.is_null() {
+                    (*wp).last_prompt_time = libc::time(null_mut());
+                }
+            }
+            b'C' => {
+                if !gl.is_null() {
+                    (*gl).flags |= grid_line_flag::START_OUTPUT;
+                }
+                if !wp.is_null() {
+                    (*wp).cmd_start_time = libc::time(null_mut());
+                    (*wp).cmd_end_time = 0;
+                    (*wp).flags |= window_pane_flags::PANE_CMDRUNNING;
+                    (*wp).cmd_status = -1;
+                }
+            }
+            b'D' => {
+                if !wp.is_null() {
+                    (*wp).cmd_end_time = libc::time(null_mut());
+                    (*wp).flags &= !window_pane_flags::PANE_CMDRUNNING;
+                    (*wp).cmd_status = -1;
+                    if *p.add(1) == b';' && *p.add(2) != b'\0' {
+                        if let Ok(status) = strtonum(p.add(2), 0, i32::MAX) {
+                            (*wp).cmd_status = status;
+                        }
+                    }
+                }
+            }
             _ => (),
         }
     }

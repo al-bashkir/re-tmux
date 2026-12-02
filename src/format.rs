@@ -2248,6 +2248,101 @@ pub unsafe fn format_cb_pane_dead_time(ft: *mut format_tree) -> format_table_typ
     }
 }
 
+/// Time of a pane as a format table value, or none if it is not set.
+fn format_pane_time(t: time_t) -> format_table_type {
+    if t != 0 {
+        return format_table_type::Time(timeval { tv_sec: t, tv_usec: 0 });
+    }
+    format_table_type::None
+}
+
+/// Callback for `pane_last_output_time`.
+pub unsafe fn format_cb_pane_last_output_time(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        let wp = (*ft).wp;
+        if wp.is_null() {
+            return format_table_type::None;
+        }
+        format_pane_time((*wp).last_output_time)
+    }
+}
+
+/// Callback for `pane_last_prompt_time`.
+pub unsafe fn format_cb_pane_last_prompt_time(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        let wp = (*ft).wp;
+        if wp.is_null() {
+            return format_table_type::None;
+        }
+        format_pane_time((*wp).last_prompt_time)
+    }
+}
+
+/// Callback for `pane_command_start_time`.
+pub unsafe fn format_cb_pane_command_start_time(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        let wp = (*ft).wp;
+        if wp.is_null() {
+            return format_table_type::None;
+        }
+        format_pane_time((*wp).cmd_start_time)
+    }
+}
+
+/// Callback for `pane_command_end_time`.
+pub unsafe fn format_cb_pane_command_end_time(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        let wp = (*ft).wp;
+        if wp.is_null() {
+            return format_table_type::None;
+        }
+        format_pane_time((*wp).cmd_end_time)
+    }
+}
+
+/// Callback for `pane_command_running`.
+pub unsafe fn format_cb_pane_command_running(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        let wp = (*ft).wp;
+        if !wp.is_null() {
+            return format!("{}", (*wp).flags.intersects(window_pane_flags::PANE_CMDRUNNING) as i32)
+                .into();
+        }
+        format_table_type::None
+    }
+}
+
+/// Callback for `pane_command_duration`.
+pub unsafe fn format_cb_pane_command_duration(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        let wp = (*ft).wp;
+        if wp.is_null() || (*wp).cmd_start_time == 0 {
+            return format_table_type::None;
+        }
+        let mut end = if (*wp).flags.intersects(window_pane_flags::PANE_CMDRUNNING) {
+            libc::time(null_mut())
+        } else {
+            (*wp).cmd_end_time
+        };
+        if end < (*wp).cmd_start_time {
+            end = (*wp).cmd_start_time;
+        }
+        // end >= start, and both are positive times: no overflow
+        format!("{}", end - (*wp).cmd_start_time).into()
+    }
+}
+
+/// Callback for `pane_command_status`.
+pub unsafe fn format_cb_pane_command_status(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        let wp = (*ft).wp;
+        if !wp.is_null() && (*wp).cmd_status != -1 {
+            return format!("{}", (*wp).cmd_status).into();
+        }
+        format_table_type::None
+    }
+}
+
 /// Callback for `pane_format`.
 pub unsafe fn format_cb_pane_format(ft: *mut format_tree) -> format_table_type {
     unsafe {
@@ -3480,6 +3575,11 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("pane_at_top", format_cb_pane_at_top),
     format_table_entry::new("pane_bg", format_cb_pane_bg),
     format_table_entry::new("pane_bottom", format_cb_pane_bottom),
+    format_table_entry::new("pane_command_duration", format_cb_pane_command_duration),
+    format_table_entry::new("pane_command_end_time", format_cb_pane_command_end_time),
+    format_table_entry::new("pane_command_running", format_cb_pane_command_running),
+    format_table_entry::new("pane_command_start_time", format_cb_pane_command_start_time),
+    format_table_entry::new("pane_command_status", format_cb_pane_command_status),
     format_table_entry::new("pane_current_command", format_cb_current_command),
     format_table_entry::new("pane_current_path", format_cb_current_path),
     format_table_entry::new("pane_dead", format_cb_pane_dead),
@@ -3497,6 +3597,8 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("pane_input_off", format_cb_pane_input_off),
     format_table_entry::new("pane_key_mode", format_cb_pane_key_mode),
     format_table_entry::new("pane_last", format_cb_pane_last),
+    format_table_entry::new("pane_last_output_time", format_cb_pane_last_output_time),
+    format_table_entry::new("pane_last_prompt_time", format_cb_pane_last_prompt_time),
     format_table_entry::new("pane_left", format_cb_pane_left),
     format_table_entry::new("pane_marked", format_cb_pane_marked),
     format_table_entry::new("pane_marked_set", format_cb_pane_marked_set),
