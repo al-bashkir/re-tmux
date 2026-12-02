@@ -41,8 +41,7 @@ pub unsafe fn grid_reader_cursor_right(gr: *mut grid_reader, wrap: u32, all: i32
         } else if onemore != 0 {
             grid_reader_line_length(gr)
         } else {
-            // Not the invisible extra cell after the text.
-            grid_reader_line_length(gr).saturating_sub(1)
+            grid_line_limit((*gr).gd, (*gr).cy)
         };
 
         if wrap != 0 && (*gr).cx >= px && (*gr).cy < (*(*gr).gd).hsize + (*(*gr).gd).sy - 1 {

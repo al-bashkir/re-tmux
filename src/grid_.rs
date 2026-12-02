@@ -1895,6 +1895,26 @@ pub unsafe fn grid_line_length(gd: *mut grid, py: u32) -> u32 {
     }
 }
 
+/// Get last position on line, not including padding.
+pub unsafe fn grid_line_limit(gd: *mut grid, py: u32) -> u32 {
+    unsafe {
+        let mut gc = zeroed();
+        let mut px = grid_line_length(gd, py);
+        if px == 0 {
+            return 0;
+        }
+        px -= 1;
+        while px > 0 {
+            grid_get_cell(gd, px, py, &mut gc);
+            if !gc.flags.intersects(grid_flag::PADDING) {
+                break;
+            }
+            px -= 1;
+        }
+        px
+    }
+}
+
 /// Join the names of the flags that are set, or give NONE.
 fn grid_flags_string(names: &[(bool, &str)]) -> String {
     let list: Vec<&str> = names.iter().filter(|(set, _)| *set).map(|(_, name)| *name).collect();

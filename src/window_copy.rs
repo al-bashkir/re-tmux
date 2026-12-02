@@ -6999,11 +6999,11 @@ pub unsafe fn window_copy_cursor_limit(
     unsafe {
         let oo = (*(*(*wme).wp).window).options;
 
-        let len = window_copy_find_length(wme, py);
         if allow_onemore || window_copy_onemore(oo) != 0 {
-            return len;
+            return window_copy_find_length(wme, py);
         }
-        len.saturating_sub(1)
+        let data: *mut window_copy_mode_data = (*wme).data.cast();
+        grid_line_limit((*(*data).backing).grid, py)
     }
 }
 
