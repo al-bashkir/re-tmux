@@ -1167,7 +1167,7 @@ pub unsafe fn format_draw(
                 if !srs.is_null() {
                     if !fr.is_null() && !format_is_type(&*fr, &sy) {
                         if s[current as usize].cx != (*fr).start {
-                            (*fr).end = s[current as usize].cx + 1;
+                            (*fr).end = s[current as usize].cx;
                             tailq_insert_tail(&raw mut frs, fr);
                         } else {
                             free_(fr);

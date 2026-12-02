@@ -54,6 +54,9 @@ click 9 10
 $TMUX set -g @hit none
 click 4 10
 [ "$($TMUX show -gv @hit)" = "none" ] || fail "status outside: $($TMUX show -gv @hit)"
+# The cell just after a range is not in it.
+click 3 10
+[ "$($TMUX show -gv @hit)" = "none" ] || fail "status after range: $($TMUX show -gv @hit)"
 $TMUX2 send-keys -l "$(printf '\033[<2;9;10M\033[<2;9;10m')"
 sleep 1
 [ "$($TMUX show -gv @range)" = "control" ] || fail "mouse_status_range: '$($TMUX show -gv @range)'"
