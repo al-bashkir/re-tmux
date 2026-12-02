@@ -537,6 +537,49 @@ pub unsafe fn control_all_done(c: *mut client) -> i32 {
     }
 }
 
+/// Wait for the terminal to send an empty line or close, used by a control client after printing
+/// %exit so a wrapping terminal (such as iTerm2) can finish reading.
+pub unsafe fn control_wait_exit(fd: i32) {
+    unsafe {
+        let evb = evbuffer_new();
+        if evb.is_null() {
+            fatalx("out of memory");
+        }
+
+        loop {
+            let line = evbuffer_readln(evb, null_mut(), evbuffer_eol_style::EVBUFFER_EOL_LF);
+            if !line.is_null() {
+                let empty = *line == b'\0';
+                free_(line);
+                if empty {
+                    break;
+                }
+                continue; // drain buffered lines first
+            }
+
+            let mut pfd: libc::pollfd = zeroed();
+            pfd.fd = fd;
+            pfd.events = libc::POLLIN;
+            if libc::poll(&raw mut pfd, 1, -1) == -1 {
+                if errno!() == EINTR {
+                    continue;
+                }
+                break;
+            }
+
+            let n = evbuffer_read(evb, fd, -1);
+            if n == 0 {
+                break;
+            }
+            if n == -1 && errno!() != EAGAIN && errno!() != EINTR {
+                break;
+            }
+        }
+
+        evbuffer_free(evb);
+    }
+}
+
 pub unsafe fn control_flush_all_blocks(c: *mut client) {
     let __func__ = "control_flush_all_blocks";
     unsafe {

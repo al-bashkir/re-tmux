@@ -403,10 +403,6 @@ pub unsafe extern "C-unwind" fn client_main(
             client_exec(CLIENT_EXECSHELL, CLIENT_EXECCMD);
         }
 
-        setblocking(STDIN_FILENO, 1);
-        setblocking(STDOUT_FILENO, 1);
-        setblocking(STDERR_FILENO, 1);
-
         if CLIENT_ATTACHED != 0 {
             if CLIENT_EXITREASON != client_exitreason::CLIENT_EXIT_NONE {
                 c_println!("[{}]", client_exit_message());
@@ -424,17 +420,7 @@ pub unsafe extern "C-unwind" fn client_main(
             }
             // flush stdout (should already be flushed by println! macro)
             if (*&raw const CLIENT_FLAGS).intersects(client_flag::CONTROL_WAITEXIT) {
-                // TODO investigate if buffering mode is correct
-                for line in std::io::stdin().lines() {
-                    match line {
-                        Ok(line_string) => {
-                            if line_string.is_empty() {
-                                break;
-                            }
-                        }
-                        Err(_err) => break,
-                    }
-                }
+                control_wait_exit(STDIN_FILENO);
             }
             if (*&raw const CLIENT_FLAGS).intersects(client_flag::CONTROLCONTROL) {
                 _ = std::io::stdout().lock().write(b"\x1b\\");
@@ -444,6 +430,11 @@ pub unsafe extern "C-unwind" fn client_main(
         } else if CLIENT_EXITREASON != client_exitreason::CLIENT_EXIT_NONE {
             c_eprintln!("{}", client_exit_message());
         }
+
+        // Restore the streams to blocking.
+        setblocking(STDIN_FILENO, 1);
+        setblocking(STDOUT_FILENO, 1);
+        setblocking(STDERR_FILENO, 1);
 
         CLIENT_EXITVAL
     }
