@@ -328,16 +328,6 @@ unsafe fn window_tree_build_window(
             free_(name);
             mode_tree_align(mti, 1);
 
-            let wp = tailq_first(&raw mut (*(*wl).window).panes);
-            if wp.is_null() {
-                break 'empty;
-            }
-            if tailq_next::<_, window_pane, discr_entry>(wp).is_null() {
-                if !window_tree_filter_pane(s, wl, wp, cstr_to_str_(filter).as_deref()) {
-                    break 'empty;
-                }
-            }
-
             let filter = cstr_to_str_(filter);
             let panes: Vec<_> = sort_get_panes_window((*wl).window, &*sort_crit)
                 .into_iter()
