@@ -571,6 +571,7 @@ pub unsafe fn server_check_unattached() {
                 }
                 _ => (),
             }
+            server_destroy_session(s);
             session_destroy(s, 1, c!("server_check_unattached"));
         }
     }
