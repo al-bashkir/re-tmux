@@ -20,8 +20,8 @@ pub static CMD_NEW_WINDOW_ENTRY: cmd_entry = cmd_entry {
     name: "new-window",
     alias: Some("neww"),
 
-    args: args_parse::new("abc:de:F:kn:PSt:", 0, -1, None),
-    usage: "[-abdkPS] [-c start-directory] [-e environment] [-F format] [-n window-name] [-t target-window] [shell-command [argument ...]]",
+    args: args_parse::new("abc:de:EF:kn:PSt:", 0, -1, None),
+    usage: "[-abdEkPS] [-c start-directory] [-e environment] [-F format] [-n window-name] [-t target-window] [shell-command [argument ...]]",
 
     target: cmd_entry_flag::new(
         b't',
@@ -48,6 +48,12 @@ unsafe fn cmd_new_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retv
         let mut idx = (*target).idx;
         // before;
         let mut cause = null_mut();
+        let count = args_count(args);
+
+        if args_has(args, 'E') && count != 0 && (count != 1 || *args_string(args, 0) != b'\0') {
+            cmdq_error!(item, "command cannot be given for empty pane");
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
 
         // If -S and -n are given and -t is not and a single window with this
         // name already exists, select it.
@@ -121,6 +127,9 @@ unsafe fn cmd_new_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retv
         sc.cwd = args_get_(args, 'c');
 
         sc.flags = spawn_flags::empty();
+        if args_has(args, 'E') {
+            sc.flags |= SPAWN_EMPTY;
+        }
         if args_has(args, 'd') {
             sc.flags |= SPAWN_DETACHED;
         }

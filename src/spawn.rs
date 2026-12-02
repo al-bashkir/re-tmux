@@ -284,14 +284,20 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
                     free_(cwd);
                     return null_mut();
                 }
-                if (*(*sc).wp0).fd != -1 {
+                if !(*(*sc).wp0).event.is_null() {
                     bufferevent_free((*(*sc).wp0).event);
+                    (*(*sc).wp0).event = null_mut();
+                }
+                if (*(*sc).wp0).fd != -1 {
                     close((*(*sc).wp0).fd);
+                    (*(*sc).wp0).fd = -1;
                 }
                 window_pane_reset_mode_all((*sc).wp0);
                 screen_reinit(&raw mut (*(*sc).wp0).base);
-                input_free((*(*sc).wp0).ictx);
-                (*(*sc).wp0).ictx = null_mut();
+                if !(*(*sc).wp0).ictx.is_null() {
+                    input_free((*(*sc).wp0).ictx);
+                    (*(*sc).wp0).ictx = null_mut();
+                }
 
                 // The old buffer is gone and the new one starts empty, so
                 // offsets into the old buffer no longer mean anything. Reset
@@ -444,8 +450,11 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
                 (*new_wp).flags |= window_pane_flags::PANE_EMPTY;
                 (*new_wp).base.mode &= !mode_flag::MODE_CURSOR;
                 (*new_wp).base.mode |= mode_flag::MODE_CRLF;
+                // The process of a respawned pane has gone (or is going): its exit must not close the empty pane.
+                (*new_wp).pid = 0;
                 break 'complete;
             }
+            (*new_wp).flags &= !window_pane_flags::PANE_EMPTY;
 
             // Store current working directory and change to new one.
             let home = find_home();

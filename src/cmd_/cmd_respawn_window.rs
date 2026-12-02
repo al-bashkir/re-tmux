@@ -17,8 +17,8 @@ pub static CMD_RESPAWN_WINDOW_ENTRY: cmd_entry = cmd_entry {
     name: "respawn-window",
     alias: Some("respawnw"),
 
-    args: args_parse::new("c:e:kt:", 0, -1, None),
-    usage: "[-k] [-c start-directory] [-e environment] [-t target-window] [shell-command [argument ...]]",
+    args: args_parse::new("c:e:Ekt:", 0, -1, None),
+    usage: "[-Ek] [-c start-directory] [-e environment] [-t target-window] [shell-command [argument ...]]",
 
     target: cmd_entry_flag::new(
         b't',
@@ -59,6 +59,9 @@ unsafe fn cmd_respawn_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
         sc.cwd = args_get(args, b'c');
 
         sc.flags = SPAWN_RESPAWN;
+        if args_has(args, 'E') {
+            sc.flags |= SPAWN_EMPTY;
+        }
         if args_has(args, 'k') {
             sc.flags |= SPAWN_KILL;
         }
