@@ -107,6 +107,8 @@ bitflags::bitflags! {
         const FORMAT_CLIENT_TERMCAP = 0x1000000;
         const FORMAT_CLIENT_TERMFEAT = 0x2000000;
         const FORMAT_CLIENT_ENVIRON = 0x4000000;
+        const FORMAT_COLOUR_ESC_FG = 0x8000000;
+        const FORMAT_COLOUR_ESC_BG = 0x10000000;
     }
 }
 
@@ -4274,7 +4276,7 @@ pub unsafe fn format_build_modifiers(
             }
 
             // Check single character modifiers with no arguments.
-            if !strchr(c!("labcdnwETSWPL!<>"), *cp as i32).is_null() && format_is_end(*cp.add(1)) {
+            if !strchr(c!("labdnwETSWPL!<>"), *cp as i32).is_null() && format_is_end(*cp.add(1)) {
                 format_add_modifier(&raw mut list, count, cp, 1, null_mut(), 0);
                 cp = cp.add(1);
                 continue;
@@ -4296,7 +4298,7 @@ pub unsafe fn format_build_modifiers(
             }
 
             // Now try single character with arguments.
-            if strchr(c!("ImCLNPSst=pReqW"), *cp as i32).is_null() {
+            if strchr(c!("ImCLNPSst=pReqWc"), *cp as i32).is_null() {
                 break;
             }
             let mut c = *cp;
@@ -5208,7 +5210,17 @@ pub unsafe fn format_replace(
                             b'l' => modifiers |= format_modifiers::FORMAT_LITERAL,
                             b'a' => modifiers |= format_modifiers::FORMAT_CHARACTER,
                             b'b' => modifiers |= format_modifiers::FORMAT_BASENAME,
-                            b'c' => modifiers |= format_modifiers::FORMAT_COLOUR,
+                            b'c' => {
+                                modifiers |= format_modifiers::FORMAT_COLOUR;
+                                if (*fm).argc >= 1 {
+                                    if !strchr(*(*fm).argv, b'f' as i32).is_null() {
+                                        modifiers |= format_modifiers::FORMAT_COLOUR_ESC_FG;
+                                    }
+                                    if !strchr(*(*fm).argv, b'b' as i32).is_null() {
+                                        modifiers |= format_modifiers::FORMAT_COLOUR_ESC_BG;
+                                    }
+                                }
+                            }
                             b'd' => modifiers |= format_modifiers::FORMAT_DIRNAME,
                             b'n' => modifiers |= format_modifiers::FORMAT_LENGTH,
                             b'I' => {
@@ -5351,16 +5363,34 @@ pub unsafe fn format_replace(
                 // Is this a colour?
                 if modifiers.intersects(format_modifiers::FORMAT_COLOUR) {
                     new = format_expand1(es, copy);
-                    c = colour_fromstring(&cstr_to_str(new));
-                    value = if c == -1
-                        || ({
-                            c = colour_force_rgb(c);
-                            c == -1
-                        }) {
-                        xstrdup(c!("")).as_ptr()
+                    if modifiers.intersects(
+                        format_modifiers::FORMAT_COLOUR_ESC_FG | format_modifiers::FORMAT_COLOUR_ESC_BG,
+                    ) {
+                        let name = cstr_to_str(new);
+                        c = colour_fromstring(&name);
+                        value = if name.eq_ignore_ascii_case("none") {
+                            xstrdup(c!("\x1b[0m")).as_ptr()
+                        } else if c == -1 {
+                            xstrdup(c!("")).as_ptr()
+                        } else {
+                            let bg = modifiers.intersects(format_modifiers::FORMAT_COLOUR_ESC_BG);
+                            match colour_toescape((*ft).c, c, bg) {
+                                Some(sgr) => xstrdup__(&sgr),
+                                None => xstrdup(c!("")).as_ptr(),
+                            }
+                        };
                     } else {
-                        format_nul!("{:06x}", c & 0xffffff)
-                    };
+                        c = colour_fromstring(&cstr_to_str(new));
+                        value = if c == -1
+                            || ({
+                                c = colour_force_rgb(c);
+                                c == -1
+                            }) {
+                            xstrdup(c!("")).as_ptr()
+                        } else {
+                            format_nul!("{:06x}", c & 0xffffff)
+                        };
+                    }
                     free_(new);
                     break 'done;
                 }
