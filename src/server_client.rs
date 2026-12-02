@@ -1145,6 +1145,16 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                         (*c).tty.mouse_scrolling_flag = 0;
                         (*c).tty.mouse_slider_mpos = -1;
                         (*c).tty.mouse_last_pane = -1;
+                        if (*(*w).modal).flags.intersects(window_pane_flags::PANE_CLOSEONCLICK)
+                            && matches!(
+                                type_,
+                                key_code_type::KEYC_TYPE_MOUSEDOWN
+                                    | key_code_type::KEYC_TYPE_SECONDCLICK
+                                    | key_code_type::KEYC_TYPE_TRIPLECLICK
+                            )
+                        {
+                            server_kill_pane((*w).modal);
+                        }
                         return KEYC_UNKNOWN;
                     }
                 }
