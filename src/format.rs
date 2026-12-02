@@ -3918,6 +3918,9 @@ pub unsafe fn format_log_debug_cb(key: &str, value: &str, prefix: *mut u8) {
 
 pub unsafe fn format_log_debug(ft: *mut format_tree, prefix: *const u8) {
     unsafe {
+        if log_get_level() == 0 {
+            return;
+        }
         format_each(ft, format_log_debug_cb, prefix.cast_mut());
     }
 }
