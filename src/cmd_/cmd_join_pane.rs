@@ -416,7 +416,6 @@ unsafe fn cmd_join_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
         let dst_wp = (*target).wp;
         let dst_w = (*dst_wl).window;
         let dst_idx = (*dst_wl).idx;
-        server_unzoom_window(dst_w);
 
         if std::ptr::eq(cmd_get_entry(self_), &CMD_MOVE_PANE_ENTRY) && args_has(args, 'M') {
             return cmd_join_pane_mouse_update(item);
@@ -432,18 +431,28 @@ unsafe fn cmd_join_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
             }
             let s = args_get(args, b'P');
             if !s.is_null() {
+                server_unzoom_window(dst_w);
                 return cmd_join_pane_place(item, dst_wl, dst_wp, &cstr_to_str(s));
             }
             let s = args_get(args, b'z');
             if !s.is_null() {
+                server_unzoom_window(dst_w);
                 return cmd_join_pane_zindex(item, dst_wl, dst_wp, s);
             }
+            server_unzoom_window(dst_w);
             return cmd_join_pane_move(item, args, dst_wl, dst_wp);
         }
 
         let src_wl = (*source).wl;
         let src_wp = (*source).wp;
         let src_w = (*src_wl).window;
+
+        if src_wp == (*src_w).modal || dst_wp == (*dst_w).modal {
+            cmdq_error!(item, "pane is modal");
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+
+        server_unzoom_window(dst_w);
         server_unzoom_window(src_w);
 
         if src_wp == dst_wp {

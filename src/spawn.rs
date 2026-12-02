@@ -284,6 +284,17 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
         'complete: {
             spawn_log("spawn_pane", sc);
 
+            if (*sc).flags.intersects(spawn_flags::SPAWN_MODAL) {
+                if !(*sc).flags.intersects(spawn_flags::SPAWN_FLOATING) {
+                    *cause = format_nul!("modal pane must be floating");
+                    return null_mut();
+                }
+                if !(*w).modal.is_null() {
+                    *cause = format_nul!("window already has a modal pane");
+                    return null_mut();
+                }
+            }
+
             if !(*sc).cwd.is_null() {
                 cwd = if item.is_null() {
                     xstrdup((*sc).cwd).as_ptr()
@@ -654,7 +665,18 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
         if (*sc).flags.intersects(SPAWN_RESPAWN) {
             return new_wp;
         }
-        if !(*sc).flags.intersects(SPAWN_DETACHED) || (*w).active.is_null() {
+        if (*sc).flags.intersects(spawn_flags::SPAWN_MODAL) {
+            (*w).modal_last = (*w).active;
+            (*w).modal = new_wp;
+            window_redraw_active_switch(w, new_wp);
+            if (*sc).flags.intersects(SPAWN_NONOTIFY) {
+                window_set_active_pane(w, new_wp, 0);
+            } else {
+                window_set_active_pane(w, new_wp, 1);
+            }
+        } else if (!(*sc).flags.intersects(SPAWN_DETACHED) || (*w).active.is_null())
+            && (*w).modal.is_null()
+        {
             if (*sc).flags.intersects(SPAWN_NONOTIFY) {
                 window_set_active_pane(w, new_wp, 0);
             } else {
@@ -822,6 +844,10 @@ pub unsafe fn spawn_editor(
         let wl = (*s).curw;
         let w = (*wl).window;
 
+        if !(*w).modal.is_null() {
+            return null_mut();
+        }
+
         let editor = options_get_string_(GLOBAL_OPTIONS, "editor");
         if *editor == b'\0' {
             return null_mut();
@@ -855,7 +881,7 @@ pub unsafe fn spawn_editor(
         let sy = ((*w).sy * 9 / 10).clamp(PANE_MINIMUM, (*w).sy.max(PANE_MINIMUM));
         let px = ((*w).sx / 2).saturating_sub(sx / 2);
         let py = ((*w).sy / 2).saturating_sub(sy / 2);
-        window_push_zoom(w, true, false);
+        window_push_modal_zoom(w);
         let mut lg = layout_geometry {
             sx,
             sy,
@@ -864,6 +890,7 @@ pub unsafe fn spawn_editor(
         };
         let lc = layout_floating_pane(w, null_mut(), &raw mut lg);
         if lc.is_null() {
+            window_pop_modal_zoom(w);
             spawn_editor_free(es);
             return null_mut();
         }
@@ -883,7 +910,7 @@ pub unsafe fn spawn_editor(
         sc.environ = env;
         sc.idx = -1;
         sc.cwd = c!("/tmp/");
-        sc.flags = spawn_flags::SPAWN_FLOATING;
+        sc.flags = spawn_flags::SPAWN_FLOATING | spawn_flags::SPAWN_MODAL;
 
         let mut cause = null_mut();
         let wp = spawn_pane(&raw mut sc, &raw mut cause);
@@ -891,6 +918,7 @@ pub unsafe fn spawn_editor(
         environ_free(env);
         if wp.is_null() {
             free_(cause);
+            window_pop_modal_zoom(w);
             spawn_editor_free(es);
             return null_mut();
         }

@@ -1747,6 +1747,9 @@ pub unsafe fn layout_get_floating_cell(
             return null_mut();
         }
 
+        if flags.intersects(spawn_flags::SPAWN_MODAL) {
+            window_push_modal_zoom(w);
+        }
         layout_floating_pane(w, wp, &raw mut fg)
     }
 }

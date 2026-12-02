@@ -1111,6 +1111,21 @@ pub unsafe fn format_cb_pane_floating_flag(ft: *mut format_tree) -> format_table
     }
 }
 
+/// Callback for `pane_modal_flag`.
+pub unsafe fn format_cb_pane_modal_flag(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        let wp = (*ft).wp;
+
+        if !wp.is_null() {
+            if wp == (*(*wp).window).modal {
+                return "1".into();
+            }
+            return "0".into();
+        }
+        format_table_type::None
+    }
+}
+
 /// Callback for `pane_bg`.
 pub unsafe fn format_cb_pane_bg(ft: *mut format_tree) -> format_table_type {
     unsafe {
@@ -3169,6 +3184,16 @@ pub unsafe fn format_cb_window_marked_flag(ft: *mut format_tree) -> format_table
     }
 }
 
+/// Callback for `window_modal_pane`.
+pub unsafe fn format_cb_window_modal_pane(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        if !(*ft).w.is_null() && !(*(*ft).w).modal.is_null() {
+            return format!("%{}", (*(*(*ft).w).modal).id).into();
+        }
+        format_table_type::None
+    }
+}
+
 /// Callback for `window_name`.
 pub unsafe fn format_cb_window_name(ft: *mut format_tree) -> format_table_type {
     unsafe {
@@ -3602,6 +3627,7 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("pane_left", format_cb_pane_left),
     format_table_entry::new("pane_marked", format_cb_pane_marked),
     format_table_entry::new("pane_marked_set", format_cb_pane_marked_set),
+    format_table_entry::new("pane_modal_flag", format_cb_pane_modal_flag),
     format_table_entry::new("pane_mode", format_cb_pane_mode),
     format_table_entry::new("pane_path", format_cb_pane_path),
     format_table_entry::new("pane_pb_progress", format_cb_pane_pb_progress),
@@ -3703,6 +3729,7 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("window_manual_height", format_cb_window_manual_height),
     format_table_entry::new("window_manual_width", format_cb_window_manual_width),
     format_table_entry::new("window_marked_flag", format_cb_window_marked_flag),
+    format_table_entry::new("window_modal_pane", format_cb_window_modal_pane),
     format_table_entry::new("window_name", format_cb_window_name),
     format_table_entry::new("window_offset_x", format_cb_window_offset_x),
     format_table_entry::new("window_offset_y", format_cb_window_offset_y),

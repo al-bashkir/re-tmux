@@ -69,6 +69,11 @@ unsafe fn cmd_swap_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
         let dst_idx = (*(*target).wl).idx;
         let src_idx = (*(*source).wl).idx;
 
+        if src_wp == (*src_w).modal || dst_wp == (*dst_w).modal {
+            cmdq_error!(item, "pane is modal");
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+
         if window_push_zoom(dst_w, false, args_has(args, 'Z')) {
             server_redraw_window(dst_w);
         }

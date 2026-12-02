@@ -1130,11 +1130,38 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                 }
                 px += (*m).ox;
                 py += (*m).oy;
+                let mut modal_drag = false;
+                if !(*w).modal.is_null() && !window_pane_contains((*w).modal, px, py) {
+                    if lwp == (*w).modal
+                        && (*c).tty.mouse_drag_flag != 0
+                        && matches!(
+                            type_,
+                            key_code_type::KEYC_TYPE_MOUSEDRAG | key_code_type::KEYC_TYPE_MOUSEUP
+                        )
+                    {
+                        modal_drag = true;
+                        wp = lwp;
+                        loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_PANE;
+                        (*m).wp = (*wp).id as i32;
+                        (*m).w = (*(*wp).window).id as i32;
+                    } else {
+                        server_client_update_scrollbar_hover(c, type_, -1, -1);
+                        (*c).tty.mouse_drag_update = None;
+                        (*c).tty.mouse_drag_release = None;
+                        (*c).tty.mouse_drag_flag = 0;
+                        (*c).tty.mouse_scrolling_flag = 0;
+                        (*c).tty.mouse_slider_mpos = -1;
+                        (*c).tty.mouse_last_pane = -1;
+                        return KEYC_UNKNOWN;
+                    }
+                }
                 server_client_update_scrollbar_hover(c, type_, i64::from(px), i64::from(py));
 
                 have_pos = true;
 
-                if type_ == key_code_type::KEYC_TYPE_MOUSEDRAG && !lwp.is_null() {
+                if modal_drag {
+                    // Keep the drag with the modal pane.
+                } else if type_ == key_code_type::KEYC_TYPE_MOUSEDRAG && !lwp.is_null() {
                     // Use pane from last mouse event.
                     wp = lwp;
                 } else {
@@ -1146,7 +1173,9 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                     (*m).w = (*(*(*s).curw).window).id as i32;
                     log_debug!("mouse {},{} on empty area", x, y);
                 } else {
-                    loc = server_client_check_mouse_in_pane(wp, px, py, &mut sl_mpos);
+                    if !modal_drag {
+                        loc = server_client_check_mouse_in_pane(wp, px, py, &mut sl_mpos);
+                    }
 
                     if loc == key_code_mouse_location::KEYC_MOUSE_LOCATION_PANE {
                         log_debug!("mouse {},{} on pane %%{}", x, y, (*wp).id);
@@ -3443,12 +3472,16 @@ pub unsafe fn server_client_get_pane(c: *mut client) -> *mut window_pane {
             return null_mut();
         }
 
-        if !(*c).flags.intersects(client_flag::ACTIVEPANE) {
-            return (*(*(*s).curw).window).active;
+        let w = (*(*s).curw).window;
+        if !(*w).modal.is_null() {
+            return (*w).modal;
         }
-        let cw = server_client_get_client_window(c, (*(*(*s).curw).window).id);
+        if !(*c).flags.intersects(client_flag::ACTIVEPANE) {
+            return (*w).active;
+        }
+        let cw = server_client_get_client_window(c, (*w).id);
         if cw.is_null() {
-            return (*(*(*s).curw).window).active;
+            return (*w).active;
         }
         (*cw).pane
     }
@@ -3460,6 +3493,9 @@ pub unsafe fn server_client_set_pane(c: *mut client, wp: *mut window_pane) {
         let s = (*c).session;
 
         if s.is_null() {
+            return;
+        }
+        if !(*(*wp).window).modal.is_null() && wp != (*(*wp).window).modal {
             return;
         }
 

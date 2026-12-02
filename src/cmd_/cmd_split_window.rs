@@ -21,8 +21,8 @@ pub static CMD_NEW_PANE_ENTRY: cmd_entry = cmd_entry {
     name: "new-pane",
     alias: Some("newp"),
 
-    args: args_parse::new("bB:c:de:EfF:hIkl:LMm:p:PR:s:S:t:T:vWx:X:y:Y:Z", 0, -1, None),
-    usage: "[-bdefhIklMPvWZ] [-B border-lines] [-c start-directory] [-e environment] [-F format] [-l size] [-m message] [-p percentage] [-s style] [-S active-border-style] [-R inactive-border-style] [-T title] [-x width] [-y height] [-X x-position] [-Y y-position] [-t target-pane] [shell-command [argument ...]]",
+    args: args_parse::new("bB:c:de:EfF:hIkl:LMm:Op:PR:s:S:t:T:vWx:X:y:Y:Z", 0, -1, None),
+    usage: "[-bdefhIklMOPvWZ] [-B border-lines] [-c start-directory] [-e environment] [-F format] [-l size] [-m message] [-p percentage] [-s style] [-S active-border-style] [-R inactive-border-style] [-T title] [-x width] [-y height] [-X x-position] [-Y y-position] [-t target-pane] [shell-command [argument ...]]",
 
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
 
@@ -128,7 +128,10 @@ unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         let mut cause = null_mut();
         let count = args_count(args);
 
-        window_unzoom(w, 1);
+        // A modal pane unzooms the window itself and zooms it again when it is closed.
+        if !args_has(args, 'O') {
+            window_unzoom(w, 1);
+        }
 
         let mut flags = spawn_flags::empty();
         let is_floating = if std::ptr::eq(cmd_get_entry(self_), &CMD_NEW_PANE_ENTRY) {
@@ -137,6 +140,17 @@ unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
             flags |= spawn_flags::SPAWN_SPLIT;
             window_pane_is_floating(wp)
         };
+
+        if args_has(args, 'O') {
+            if !is_floating {
+                cmdq_error!(item, "modal pane must be floating");
+                return cmd_retval::CMD_RETURN_ERROR;
+            }
+            if !(*w).modal.is_null() {
+                cmdq_error!(item, "window already has a modal pane");
+                return cmd_retval::CMD_RETURN_ERROR;
+            }
+        }
 
         if args_has(args, 'M') && is_floating {
             let event = cmdq_get_event(item);
@@ -162,6 +176,9 @@ unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         }
         if args_has(args, 'Z') {
             flags |= SPAWN_ZOOM;
+        }
+        if args_has(args, 'O') {
+            flags |= spawn_flags::SPAWN_MODAL;
         }
 
         // An empty pane has no command: -E, -I, or a command that is an empty string.
@@ -228,6 +245,9 @@ unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         if new_wp.is_null() {
             cmdq_error!(item, "create pane failed: {}", _s(cause));
             free_(cause);
+            if args_has(args, 'O') {
+                window_pop_modal_zoom((*wp).window);
+            }
             if !sc.argv.is_null() {
                 cmd_free_argv(sc.argc, sc.argv);
             }
@@ -272,7 +292,7 @@ unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
             cmd_find_from_winlink_pane(current, wl, new_wp, cmd_find_flags::empty());
         }
 
-        if !flags.intersects(spawn_flags::SPAWN_FLOATING) {
+        if !flags.intersects(spawn_flags::SPAWN_FLOATING) && !args_has(args, 'O') {
             window_pop_zoom((*wp).window);
             server_redraw_window((*wp).window);
         }

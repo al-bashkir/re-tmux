@@ -99,6 +99,11 @@ pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
         let mut cause: *mut u8 = null_mut();
         let mut idx = (*target).idx;
 
+        if wp == (*w).modal {
+            cmdq_error!(item, "pane is modal");
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+
         if args_has(args, 'W') {
             return cmd_break_pane_float(item, args, w, wp);
         }

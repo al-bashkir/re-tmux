@@ -675,6 +675,42 @@ pub unsafe fn window_has_pane(w: *mut window, wp: *mut window_pane) -> bool {
     unsafe { tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).any(|wp1| wp1.as_ptr() == wp) }
 }
 
+/// Is the cell at x,y inside the pane, borders of a floating pane included?
+pub unsafe fn window_pane_contains(wp: *mut window_pane, x: u32, y: u32) -> bool {
+    unsafe {
+        if !window_pane_is_visible(wp) {
+            return false;
+        }
+
+        let (xoff, yoff, sx, sy) = window_pane_full_size_offset(wp);
+        let (xoff, yoff, sx, sy) = (xoff as i64, yoff as i64, sx as i64, sy as i64);
+        let (x, y) = (x as i64, y as i64);
+        if !window_pane_is_floating(wp) {
+            if x < xoff || x > xoff + sx {
+                return false;
+            }
+            if y < yoff || y > yoff + sy {
+                return false;
+            }
+        } else if window_pane_get_pane_lines(wp) == pane_lines::PANE_LINES_NONE {
+            if x < xoff || x >= xoff + sx {
+                return false;
+            }
+            if y < yoff || y >= yoff + sy {
+                return false;
+            }
+        } else {
+            if x < xoff - 1 || x > xoff + sx {
+                return false;
+            }
+            if y < yoff - 1 || y > yoff + sy {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 pub unsafe fn window_update_focus(w: *mut window) {
     unsafe {
         if !w.is_null() {
@@ -740,6 +776,9 @@ pub unsafe fn window_set_active_pane(w: *mut window, wp: *mut window_pane, notif
         if wp == (*w).active {
             return 0;
         }
+        if !(*w).modal.is_null() && wp != (*w).modal {
+            return 0;
+        }
         if (*w).flags.intersects(window_flag::ZOOMED) {
             window_unzoom(w, 1);
         }
@@ -777,6 +816,9 @@ fn window_pane_get_palette(wp: Option<&window_pane>, c: i32) -> i32 {
 
 pub unsafe fn window_redraw_active_switch(w: *mut window, mut wp: *mut window_pane) {
     unsafe {
+        if !(*w).modal.is_null() && wp != (*w).modal {
+            return;
+        }
         if wp == (*w).active {
             return;
         }
@@ -851,6 +893,13 @@ pub unsafe fn window_pane_floating_overlaps(fwp: *mut window_pane, wp: *mut wind
 pub unsafe fn window_get_active_at(w: *mut window, x: u32, y: u32) -> *mut window_pane {
     unsafe {
         let pane_status = window_get_pane_status(w);
+
+        if !(*w).modal.is_null() {
+            if window_pane_contains((*w).modal, x, y) {
+                return (*w).modal;
+            }
+            return null_mut();
+        }
 
         // When panes share a border, prefer the pane for which the border is the status line.
         // Without it the pane above gets the click and the mouse controls on the status line of the
@@ -1019,6 +1068,32 @@ pub unsafe fn window_unzoom(w: *mut window, notify: i32) -> i32 {
     }
 }
 
+pub unsafe fn window_push_modal_zoom(w: *mut window) {
+    unsafe {
+        if (*w).flags.intersects(window_flag::ZOOMED) {
+            (*w).flags |= window_flag::WASMODALZOOMED;
+        } else {
+            (*w).flags &= !window_flag::WASMODALZOOMED;
+        }
+        window_unzoom(w, 1);
+    }
+}
+
+pub unsafe fn window_pop_modal_zoom(w: *mut window) -> bool {
+    unsafe {
+        let wp = (*w).active;
+
+        if !(*w).flags.intersects(window_flag::WASMODALZOOMED) {
+            return false;
+        }
+        (*w).flags &= !window_flag::WASMODALZOOMED;
+        if !wp.is_null() && window_has_pane(w, wp) {
+            return window_zoom(wp) == 0;
+        }
+        false
+    }
+}
+
 pub unsafe fn window_push_zoom(w: *mut window, always: bool, flag: bool) -> bool {
     unsafe {
         log_debug!(
@@ -1086,6 +1161,8 @@ pub unsafe fn window_add_pane(
         }
         if !flags.intersects(spawn_flags::SPAWN_FLOATING) {
             tailq_insert_tail::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+        } else if !(*w).modal.is_null() {
+            tailq_insert_after::<_, discr_zentry>(&raw mut (*w).z_index, (*w).modal, wp);
         } else {
             tailq_insert_head::<_, discr_zentry>(&raw mut (*w).z_index, wp);
         }
@@ -1102,10 +1179,26 @@ pub unsafe fn window_lost_pane(w: *mut window, wp: *mut window_pane) {
         if wp == MARKED_PANE.wp {
             server_clear_marked();
         }
+        if wp == (*w).modal_last {
+            (*w).modal_last = null_mut();
+        }
+        if (*w).modal_last.is_null() {
+            (*w).flags &= !window_flag::WASMODALZOOMED;
+        }
 
         window_pane_stack_remove(&raw mut (*w).last_panes, wp);
         if wp == (*w).active {
-            (*w).active = tailq_first(&raw mut (*w).last_panes);
+            let mut lastwp = null_mut();
+            if wp == (*w).modal {
+                lastwp = (*w).modal_last;
+                (*w).modal = null_mut();
+                (*w).modal_last = null_mut();
+            }
+            if !lastwp.is_null() && window_has_pane(w, lastwp) {
+                (*w).active = lastwp;
+            } else {
+                (*w).active = tailq_first(&raw mut (*w).last_panes);
+            }
             if (*w).active.is_null() {
                 (*w).active = tailq_prev::<_, _, discr_entry>(wp);
                 if (*w).active.is_null() {
@@ -1118,6 +1211,10 @@ pub unsafe fn window_lost_pane(w: *mut window, wp: *mut window_pane) {
                 window_fire_pane_changed(w, (*w).active, wp);
                 window_update_focus(w);
             }
+        } else if wp == (*w).modal {
+            (*w).modal = null_mut();
+            (*w).modal_last = null_mut();
+            (*w).flags &= !window_flag::WASMODALZOOMED;
         }
         redraw_invalidate_scene(w);
     }
@@ -1125,10 +1222,15 @@ pub unsafe fn window_lost_pane(w: *mut window, wp: *mut window_pane) {
 
 pub unsafe fn window_remove_pane(w: *mut window, wp: *mut window_pane) {
     unsafe {
+        let pop = wp == (*w).modal;
+
         window_lost_pane(w, wp);
 
         tailq_remove::<_, discr_entry>(&raw mut (*w).panes, wp);
         tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+        if pop && window_pop_modal_zoom(w) {
+            server_redraw_window(w);
+        }
         redraw_invalidate_scene(w);
         window_pane_destroy(wp);
     }
@@ -1292,6 +1394,10 @@ pub unsafe fn window_printable_flags(wl: *mut winlink, escape: i32) -> *const u8
             FLAGS[pos] = b'M';
             pos += 1;
         }
+        if !(*(*wl).window).modal.is_null() {
+            FLAGS[pos] = b'O';
+            pos += 1;
+        }
         if (*(*wl).window).flags.intersects(window_flag::ZOOMED) {
             FLAGS[pos] = b'Z';
             pos += 1;
@@ -1301,7 +1407,7 @@ pub unsafe fn window_printable_flags(wl: *mut winlink, escape: i32) -> *const u8
     }
 }
 
-/// The flags of a pane for the `pane_flags` format: * active, - last, Z zoomed, F floating.
+/// The flags of a pane for the `pane_flags` format: * active, - last, Z zoomed, F floating, O modal.
 pub unsafe fn window_pane_printable_flags(wp: *mut window_pane) -> String {
     unsafe {
         let w = (*wp).window;
@@ -1318,6 +1424,9 @@ pub unsafe fn window_pane_printable_flags(wp: *mut window_pane) -> String {
         }
         if window_pane_is_floating(wp) {
             flags.push('F');
+        }
+        if wp == (*w).modal {
+            flags.push('O');
         }
         flags
     }

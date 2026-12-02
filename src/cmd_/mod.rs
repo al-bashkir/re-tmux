@@ -880,6 +880,10 @@ pub unsafe fn cmd_mouse_pane(
                 return None;
             }
         }
+        let modal = (*(*wl.as_ptr()).window).modal;
+        if !modal.is_null() && wp.map(NonNull::as_ptr) != Some(modal) {
+            return None;
+        }
 
         if !wlp.is_null() {
             *wlp = wl.as_ptr();

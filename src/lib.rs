@@ -1496,6 +1496,7 @@ bitflags::bitflags! {
         const ZOOMED = 0x8;
         const WASZOOMED = 0x10;
         const RESIZE = 0x20;
+        const WASMODALZOOMED = 0x40;
     }
 }
 const WINDOW_ALERTFLAGS: window_flag = window_flag::BELL
@@ -1519,6 +1520,10 @@ struct window {
     creation_time: timeval,
 
     active: *mut window_pane,
+    /// The modal pane (a floating pane that takes the keys and the mouse), or null.
+    modal: *mut window_pane,
+    /// The pane that was active when the modal pane was made.
+    modal_last: *mut window_pane,
     last_panes: window_panes,
     /// the panes in z-index order, floating panes first
     z_index: window_panes,
@@ -2863,6 +2868,7 @@ bitflags::bitflags! {
         const SPAWN_FLOATING = 0x100;
         const SPAWN_HORIZONTAL = 0x200;
         const SPAWN_SPLIT = 0x400;
+        const SPAWN_MODAL = 0x800;
     }
 }
 
