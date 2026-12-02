@@ -265,6 +265,21 @@ unsafe fn layout_cell_is_first_tiled(lc: *mut layout_cell) -> bool {
     }
 }
 
+/// Is this the last cell of its parent that is tiled or has a tiled child?
+unsafe fn layout_cell_is_last_tiled(lc: *mut layout_cell) -> bool {
+    unsafe {
+        let lcparent = (*lc).parent;
+        if lcparent.is_null() {
+            return layout_cell_is_tiled(lc);
+        }
+
+        let last = tailq_foreach_reverse(&raw mut (*lcparent).cells)
+            .map(NonNull::as_ptr)
+            .find(|&lcchild| layout_cell_takes_part(lcchild));
+        last == Some(lc)
+    }
+}
+
 /// Find the first tiled leaf in the cell or below it.
 unsafe fn layout_cell_get_first_tiled(lc: *mut layout_cell) -> *mut layout_cell {
     unsafe {
@@ -342,9 +357,9 @@ pub unsafe fn layout_fix_offsets(w: *mut window) {
 }
 
 /// Is this a top cell?
-unsafe fn layout_cell_is_top(w: *mut window, mut lc: *mut layout_cell) -> c_int {
+unsafe fn layout_cell_is_top(root: *mut layout_cell, mut lc: *mut layout_cell) -> c_int {
     unsafe {
-        while lc != (*w).layout_root {
+        while lc != root {
             let next = (*lc).parent;
             if next.is_null() {
                 return 0;
@@ -359,22 +374,15 @@ unsafe fn layout_cell_is_top(w: *mut window, mut lc: *mut layout_cell) -> c_int 
 }
 
 /// Is this a bottom cell?
-unsafe fn layout_cell_is_bottom(w: *mut window, mut lc: *mut layout_cell) -> c_int {
+unsafe fn layout_cell_is_bottom(root: *mut layout_cell, mut lc: *mut layout_cell) -> c_int {
     unsafe {
-        while lc != (*w).layout_root {
+        while lc != root {
             let next = (*lc).parent;
             if next.is_null() {
                 return 0;
             }
-            if (*next).type_ == layout_type::LAYOUT_TOPBOTTOM {
-                // The last cell that is not floating.
-                let mut edge = tailq_last(&raw mut (*next).cells);
-                while !edge.is_null() && (*edge).flags & LAYOUT_CELL_FLOATING != 0 {
-                    edge = tailq_prev(edge);
-                }
-                if lc != edge {
-                    return 0;
-                }
+            if (*next).type_ == layout_type::LAYOUT_TOPBOTTOM && !layout_cell_is_last_tiled(lc) {
+                return 0;
             }
             lc = next;
         }
@@ -384,13 +392,17 @@ unsafe fn layout_cell_is_bottom(w: *mut window, mut lc: *mut layout_cell) -> c_i
 
 /// Returns 1 if we need to add an extra line for the pane status line. This is
 /// the case for the most upper or lower panes only.
-unsafe fn layout_add_horizontal_border(w: *mut window, lc: *mut layout_cell, status: pane_status) -> bool {
+pub unsafe fn layout_add_horizontal_border(
+    root: *mut layout_cell,
+    lc: *mut layout_cell,
+    status: pane_status,
+) -> bool {
     unsafe {
         if status == pane_status::PANE_STATUS_TOP {
-            return layout_cell_is_top(w, lc) != 0;
+            return layout_cell_is_top(root, lc) != 0;
         }
         if status == pane_status::PANE_STATUS_BOTTOM {
-            return layout_cell_is_bottom(w, lc) != 0;
+            return layout_cell_is_bottom(root, lc) != 0;
         }
         false
     }
@@ -399,7 +411,7 @@ unsafe fn layout_add_horizontal_border(w: *mut window, lc: *mut layout_cell, sta
 /// Update pane offsets and sizes based on their cells.
 pub unsafe fn layout_fix_panes(w: *mut window, skip: *mut window_pane) {
     unsafe {
-        let status: pane_status = pane_status::try_from(window_get_pane_status(w)).unwrap();
+        let root = (*w).layout_root;
         let mut changed = false;
 
         for wp in tailq_foreach::<window_pane, discr_entry>(&raw mut (*w).panes) {
@@ -416,9 +428,8 @@ pub unsafe fn layout_fix_panes(w: *mut window, skip: *mut window_pane) {
             let mut sx = (*lc).g.sx;
             let mut sy = (*lc).g.sy;
 
-            if !window_pane_is_floating(wp)
-                && layout_add_horizontal_border(w, lc, status)
-            {
+            let status: pane_status = pane_status::try_from(window_pane_get_pane_status(wp)).unwrap();
+            if !window_pane_is_floating(wp) && layout_add_horizontal_border(root, lc, status) {
                 if status == pane_status::PANE_STATUS_TOP {
                     (*wp).yoff += 1;
                 }
@@ -499,7 +510,7 @@ pub unsafe fn layout_resize_check(w: *mut window, lc: *mut layout_cell, type_: l
                 }
             } else {
                 available = (*lc).g.sy;
-                if layout_add_horizontal_border(w, lc, status) {
+                if layout_add_horizontal_border((*w).layout_root, lc, status) {
                     minimum = PANE_MINIMUM + 1;
                 } else {
                     minimum = PANE_MINIMUM;
@@ -1340,7 +1351,7 @@ pub unsafe fn layout_split_check_space(wp: *mut window_pane, lc: *mut layout_cel
                 sx >= minimum
             }
             layout_type::LAYOUT_TOPBOTTOM => {
-                let minimum = if layout_add_horizontal_border((*wp).window, lc, status) {
+                let minimum = if layout_add_horizontal_border((*(*wp).window).layout_root, lc, status) {
                     PANE_MINIMUM * 2 + 2
                 } else {
                     PANE_MINIMUM * 2 + 1
@@ -1554,7 +1565,7 @@ pub unsafe fn layout_spread_cell(w: *mut window, parent: *mut layout_cell) -> c_
         let size = match (*parent).type_ {
             layout_type::LAYOUT_LEFTRIGHT => (*parent).g.sx,
             layout_type::LAYOUT_TOPBOTTOM => {
-                if layout_add_horizontal_border(w, parent, status) {
+                if layout_add_horizontal_border((*w).layout_root, parent, status) {
                     (*parent).g.sy - 1
                 } else {
                     (*parent).g.sy
@@ -1591,7 +1602,7 @@ pub unsafe fn layout_spread_cell(w: *mut window, parent: *mut layout_cell) -> c_
                     change
                 }
                 layout_type::LAYOUT_TOPBOTTOM => {
-                    let mut this = if layout_add_horizontal_border(w, lc, status) {
+                    let mut this = if layout_add_horizontal_border((*w).layout_root, lc, status) {
                         each + 1
                     } else {
                         each
