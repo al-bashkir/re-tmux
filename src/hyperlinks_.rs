@@ -15,6 +15,8 @@
 use crate::*;
 
 const MAX_HYPERLINKS: u32 = 5000;
+/// The longest URI of a hyperlink, as stored (after `utf8_stravis`), in bytes.
+const MAX_HYPERLINK_URI: usize = 1024;
 
 static HYPERLINKS_NEXT_EXTERNAL_ID: AtomicU64 = AtomicU64::new(1);
 static GLOBAL_HYPERLINKS_COUNT: AtomicU32 = AtomicU32::new(0);
@@ -126,13 +128,18 @@ pub unsafe fn hyperlinks_put(
             uri_in,
             vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE,
         );
+        if strlen(uri) > MAX_HYPERLINK_URI {
+            free_(uri);
+            return 0;
+        }
+
         utf8_stravis(
             &raw mut internal_id,
             internal_id_in,
             vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE,
         );
 
-        if *internal_id_in != b'\0' {
+        if *internal_id != b'\0' {
             let mut find = MaybeUninit::<hyperlinks_uri>::uninit();
             let find = find.as_mut_ptr();
             (*find).uri = uri;
@@ -228,5 +235,38 @@ pub unsafe fn hyperlinks_free(hl: *mut hyperlinks) {
             hyperlinks_reset(hl);
             free_(hl);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Put a URI of `uri` into a new set of hyperlinks, with the URI as its own ID (as a style
+    /// does), and give the number that comes back (0 if the URI is not stored).
+    fn put(uri: &[u8]) -> u32 {
+        let mut uri = uri.to_vec();
+        uri.push(b'\0');
+        // SAFETY: uri is a NUL terminated string, and the set is freed here.
+        unsafe {
+            let hl = hyperlinks_init();
+            let n = hyperlinks_put(hl, uri.as_ptr(), uri.as_ptr());
+            hyperlinks_free(hl);
+            n
+        }
+    }
+
+    #[test]
+    fn a_uri_of_1024_bytes_is_kept_and_a_longer_one_is_not() {
+        assert_ne!(put(&vec![b'a'; MAX_HYPERLINK_URI]), 0);
+        assert_eq!(put(&vec![b'a'; MAX_HYPERLINK_URI + 1]), 0);
+        assert_eq!(put(&vec![b'a'; 100_000]), 0);
+    }
+
+    // The limit is on the URI as it is stored: a backslash is escaped, so it counts for two bytes.
+    #[test]
+    fn the_limit_counts_the_stored_uri() {
+        assert_ne!(put(&vec![b'\\'; MAX_HYPERLINK_URI / 2]), 0);
+        assert_eq!(put(&vec![b'\\'; MAX_HYPERLINK_URI / 2 + 1]), 0);
     }
 }
