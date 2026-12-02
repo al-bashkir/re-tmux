@@ -127,7 +127,7 @@ unsafe fn cmd_new_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retv
         sc.cwd = args_get_(args, 'c');
 
         sc.flags = spawn_flags::empty();
-        if args_has(args, 'E') {
+        if args_has(args, 'E') || (count == 1 && *args_string(args, 0) == b'\0') {
             sc.flags |= SPAWN_EMPTY;
         }
         if args_has(args, 'd') {
