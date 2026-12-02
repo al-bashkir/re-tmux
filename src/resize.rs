@@ -148,9 +148,8 @@ pub unsafe fn clients_calculate_size(
     xpixel: *mut u32,
     ypixel: *mut u32,
 ) -> bool {
-    let mut cx;
-    let mut cy;
-    let mut cw;
+    let mut cx = 0;
+    let mut cy = 0;
     let mut n = 0;
     let __func__ = "clients_calculate_size";
 
@@ -205,19 +204,12 @@ pub unsafe fn clients_calculate_size(
                     continue;
                 }
 
-                // If the client has a per-window size, use this instead if it is
-                // smaller.
-                if !w.is_null() {
-                    cw = server_client_get_client_window(loop_, (*w).id);
-                } else {
-                    cw = null_mut();
-                }
-
                 // Work out this client's size.
-                if !cw.is_null() && (*cw).sx != 0 && (*cw).sy != 0 {
-                    cx = (*cw).sx;
-                    cy = (*cw).sy;
-                } else {
+                if w.is_null()
+                    || !control_get_window_size(loop_, (*w).id, &raw mut cx, &raw mut cy)
+                    || cx == 0
+                    || cy == 0
+                {
                     cx = (*loop_).tty.sx;
                     cy = (*loop_).tty.sy - status_line_size(loop_);
                 }
@@ -275,8 +267,7 @@ pub unsafe fn clients_calculate_size(
                 if !(*loop_).flags.intersects(client_flag::WINDOWSIZECHANGED) {
                     continue;
                 }
-                cw = server_client_get_client_window(loop_, (*w).id);
-                if cw.is_null() {
+                if !control_get_window_size(loop_, (*w).id, &raw mut cx, &raw mut cy) {
                     continue;
                 }
 
@@ -286,14 +277,14 @@ pub unsafe fn clients_calculate_size(
                     __func__,
                     _s((*loop_).name),
                     (*w).id,
-                    (*cw).sx,
-                    (*cw).sy,
+                    cx,
+                    cy,
                 );
-                if (*cw).sx != 0 && *sx > (*cw).sx {
-                    *sx = (*cw).sx;
+                if cx != 0 && *sx > cx {
+                    *sx = cx;
                 }
-                if (*cw).sy != 0 && *sy > (*cw).sy {
-                    *sy = (*cw).sy;
+                if cy != 0 && *sy > cy {
+                    *sy = cy;
                 }
             }
         }

@@ -57,6 +57,17 @@ pub struct control_pane {
 }
 pub type control_panes = rb_head<control_pane>;
 
+/// Control client window size.
+#[repr(C)]
+pub struct control_window {
+    pub window: u32,
+    pub sx: u32,
+    pub sy: u32,
+
+    pub entry: rb_entry<control_window>,
+}
+pub type control_windows = rb_head<control_window>;
+
 impl Entry<control_pane, discr_pending_entry> for control_pane {
     unsafe fn entry(this: *mut Self) -> *mut tailq_entry<control_pane> {
         unsafe { &raw mut (*this).pending_entry }
@@ -66,6 +77,7 @@ impl Entry<control_pane, discr_pending_entry> for control_pane {
 #[repr(C)]
 pub struct control_state {
     pub panes: control_panes,
+    pub windows: control_windows,
 
     pub pending_list: tailq_head<control_pane>,
 
@@ -103,6 +115,17 @@ RB_GENERATE!(
     control_pane_cmp
 );
 
+pub fn control_window_cmp(cw1: &control_window, cw2: &control_window) -> cmp::Ordering {
+    cw1.window.cmp(&cw2.window)
+}
+RB_GENERATE!(
+    control_windows,
+    control_window,
+    entry,
+    discr_entry,
+    control_window_cmp
+);
+
 pub unsafe fn control_free_block(cs: *mut control_state, cb: *mut control_block) {
     unsafe {
         free_((*cb).line);
@@ -137,6 +160,70 @@ pub unsafe fn control_add_pane(c: *mut client, wp: *mut window_pane) -> NonNull<
         tailq_init(&raw mut (*cp.as_ptr()).blocks);
 
         cp
+    }
+}
+
+/// Get window for this client.
+unsafe fn control_get_window(c: *mut client, window: u32) -> *mut control_window {
+    unsafe {
+        let cs = (*c).control_state;
+        if cs.is_null() {
+            return null_mut();
+        }
+        let mut cw = MaybeUninit::<control_window>::uninit();
+        (*cw.as_mut_ptr()).window = window;
+        rb_find(&raw mut (*cs).windows, cw.as_mut_ptr())
+    }
+}
+
+/// Set window size for this client.
+pub unsafe fn control_set_window_size(c: *mut client, window: u32, sx: u32, sy: u32) {
+    unsafe {
+        let cs = (*c).control_state;
+        if cs.is_null() {
+            return;
+        }
+        let mut cw = control_get_window(c, window);
+        if cw.is_null() {
+            cw = xcalloc_::<control_window>(1).as_ptr();
+            (*cw).window = window;
+            rb_insert(&raw mut (*cs).windows, cw);
+        }
+        (*cw).sx = sx;
+        (*cw).sy = sy;
+    }
+}
+
+/// Get window size for this client.
+pub unsafe fn control_get_window_size(
+    c: *mut client,
+    window: u32,
+    sx: *mut u32,
+    sy: *mut u32,
+) -> bool {
+    unsafe {
+        let cw = control_get_window(c, window);
+        if cw.is_null() {
+            return false;
+        }
+        *sx = (*cw).sx;
+        *sy = (*cw).sy;
+        true
+    }
+}
+
+/// Clear window size for this client.
+pub unsafe fn control_clear_window_size(c: *mut client, window: u32) {
+    unsafe {
+        let cs = (*c).control_state;
+        if cs.is_null() {
+            return;
+        }
+        let cw = control_get_window(c, window);
+        if !cw.is_null() {
+            rb_remove(&raw mut (*cs).windows, cw);
+            free_(cw);
+        }
     }
 }
 
@@ -844,6 +931,7 @@ pub unsafe fn control_start(c: *mut client) {
         (*c).control_state = xcalloc_::<control_state>(1).as_ptr();
         let cs = (*c).control_state;
         rb_init(&raw mut (*cs).panes);
+        rb_init(&raw mut (*cs).windows);
         tailq_init(&raw mut (*cs).pending_list);
         tailq_init(&raw mut (*cs).all_blocks);
         (*cs).subs = monitor_create_client(c, control_sub_change, null_mut());
@@ -914,6 +1002,10 @@ pub unsafe fn control_stop(c: *mut client) {
 
         // The panes list their blocks, so reset them before the blocks are freed.
         control_reset_offsets(c);
+        for cw in rb_foreach(&raw mut (*cs).windows).map(NonNull::as_ptr) {
+            rb_remove(&raw mut (*cs).windows, cw);
+            free_(cw);
+        }
         for cb in
             tailq_foreach::<_, discr_all_entry>(&raw mut (*cs).all_blocks).map(NonNull::as_ptr)
         {

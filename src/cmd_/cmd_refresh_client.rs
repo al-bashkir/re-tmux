@@ -53,8 +53,6 @@ pub unsafe fn cmd_refresh_client_control_client_size(
         let mut w: u32 = 0;
         let mut x: u32 = 0;
         let mut y: u32 = 0;
-        // u_int w, x, y;
-        // struct client_window *cw;
 
         if sscanf(
             size.cast(),
@@ -78,26 +76,20 @@ pub unsafe fn cmd_refresh_client_control_client_size(
                 x,
                 y
             );
-            let cw = server_client_add_client_window(tc, w).as_ptr();
-            (*cw).sx = x;
-            (*cw).sy = y;
+            control_set_window_size(tc, w, x, y);
             (*tc).flags |= client_flag::WINDOWSIZECHANGED;
             recalculate_sizes_now(1);
             return cmd_retval::CMD_RETURN_NORMAL;
         }
         if sscanf(size.cast(), c"@%u:".as_ptr(), &w) == 1 {
-            let cw = server_client_get_client_window(tc, w);
-            if !cw.is_null() {
-                log_debug!(
-                    "{}: client {} window @{}: no size",
-                    __func__,
-                    _s((*tc).name),
-                    w
-                );
-                (*cw).sx = 0;
-                (*cw).sy = 0;
-                recalculate_sizes_now(1);
-            }
+            log_debug!(
+                "{}: client {} window @{}: no size",
+                __func__,
+                _s((*tc).name),
+                w
+            );
+            control_clear_window_size(tc, w);
+            recalculate_sizes_now(1);
             return cmd_retval::CMD_RETURN_NORMAL;
         }
 

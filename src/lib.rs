@@ -2426,9 +2426,6 @@ struct client_window {
     window: u32,
     pane: *mut window_pane,
 
-    sx: u32,
-    sy: u32,
-
     entry: rb_entry<client_window>,
 }
 type client_windows = rb_head<client_window>;
