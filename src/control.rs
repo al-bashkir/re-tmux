@@ -427,7 +427,7 @@ unsafe fn control_flush_deferred(c: *mut client) {
 
 /// Write a line of command output or error text. This is a sink for arbitrary user-controlled
 /// text (command output, capture-pane, error messages), so it must never try to interpret the
-/// content: guard tracking is done only in control_write_guard.
+/// content: guard tracking is done only in `control_write_guard`.
 macro_rules! control_write {
    ($c:expr, $fmt:literal $(, $args:expr)* $(,)?) => {
         crate::control::control_write_($c, format_args!($fmt $(, $args)*))
@@ -448,7 +448,7 @@ pub unsafe fn control_write_(c: *mut client, args: std::fmt::Arguments) {
 /// Write a %begin, %end or %error guard around the output of a command. This is the only place
 /// guard lines are produced, so the block depth is maintained here; when the outermost block
 /// closes any deferred notifications are flushed after it. `guard` is always one of the fixed
-/// strings from cmdq_guard, never user text.
+/// strings from `cmdq_guard`, never user text.
 pub unsafe fn control_write_guard(
     c: *mut client,
     guard: *const u8,
