@@ -19,6 +19,95 @@ use crate::options_::{options, options_array_first, options_array_item_index, op
 
 const COLOUR_FLAG_256: i32 = 0x01000000;
 const COLOUR_FLAG_RGB: i32 = 0x02000000;
+const COLOUR_FLAG_THEME: i32 = 0x04000000;
+
+/// A theme colour slot: its name, the server options that give its colour in the dark and in the
+/// light theme, and its colour on a terminal that uses ANSI colours.
+struct colour_theme_entry {
+    name: &'static str,
+    dark_option: &'static str,
+    light_option: &'static str,
+    terminal_colour: i32,
+}
+
+const COLOUR_THEME_TABLE: [colour_theme_entry; COLOUR_THEME_COUNT] = [
+    colour_theme_entry {
+        name: "themeblack",
+        dark_option: "dark-theme-black",
+        light_option: "light-theme-black",
+        terminal_colour: 0,
+    },
+    colour_theme_entry {
+        name: "themewhite",
+        dark_option: "dark-theme-white",
+        light_option: "light-theme-white",
+        terminal_colour: 7,
+    },
+    colour_theme_entry {
+        name: "themelightgrey",
+        dark_option: "dark-theme-light-grey",
+        light_option: "light-theme-light-grey",
+        terminal_colour: 7,
+    },
+    colour_theme_entry {
+        name: "themedarkgrey",
+        dark_option: "dark-theme-dark-grey",
+        light_option: "light-theme-dark-grey",
+        terminal_colour: 0,
+    },
+    colour_theme_entry {
+        name: "themegreen",
+        dark_option: "dark-theme-green",
+        light_option: "light-theme-green",
+        terminal_colour: 2,
+    },
+    colour_theme_entry {
+        name: "themeyellow",
+        dark_option: "dark-theme-yellow",
+        light_option: "light-theme-yellow",
+        terminal_colour: 3,
+    },
+    colour_theme_entry {
+        name: "themered",
+        dark_option: "dark-theme-red",
+        light_option: "light-theme-red",
+        terminal_colour: 1,
+    },
+    colour_theme_entry {
+        name: "themeblue",
+        dark_option: "dark-theme-blue",
+        light_option: "light-theme-blue",
+        terminal_colour: 4,
+    },
+    colour_theme_entry {
+        name: "themecyan",
+        dark_option: "dark-theme-cyan",
+        light_option: "light-theme-cyan",
+        terminal_colour: 6,
+    },
+    colour_theme_entry {
+        name: "thememagenta",
+        dark_option: "dark-theme-magenta",
+        light_option: "light-theme-magenta",
+        terminal_colour: 5,
+    },
+];
+
+/// Get the name of the server option that has the colour of a theme colour in a theme.
+pub fn colour_theme_option(n: u32, theme: client_theme) -> Option<&'static str> {
+    let entry = COLOUR_THEME_TABLE.get(n as usize)?;
+    if theme == client_theme::THEME_LIGHT {
+        Some(entry.light_option)
+    } else {
+        Some(entry.dark_option)
+    }
+}
+
+/// Get the ANSI colour that a theme colour has on a terminal with no theme (8, default, for an
+/// index that is not a theme colour).
+pub fn colour_theme_terminal_colour(n: u32) -> i32 {
+    COLOUR_THEME_TABLE.get(n as usize).map_or(8, |entry| entry.terminal_colour)
+}
 
 fn colour_dist_sq(r1: i32, g1: i32, b1: i32, r2: i32, g2: i32, b2: i32) -> i32 {
     (r1 - r2) * (r1 - r2) + (g1 - g2) * (g1 - g2) + (b1 - b2) * (b1 - b2)
@@ -115,7 +204,7 @@ pub fn colour_force_rgb(c: i32) -> i32 {
 
 /// Dim colour by a percentage.
 pub fn colour_dim(c: i32, dim: u32) -> i32 {
-    if dim == 0 || COLOUR_DEFAULT(c) {
+    if dim == 0 || COLOUR_DEFAULT(c) || c & COLOUR_FLAG_THEME != 0 {
         return c;
     }
     if dim >= 100 {
@@ -135,6 +224,10 @@ pub fn colour_dim(c: i32, dim: u32) -> i32 {
 pub fn colour_tostring(c: i32) -> Cow<'static, str> {
     if c == -1 {
         return Cow::Borrowed("none");
+    }
+
+    if c & COLOUR_FLAG_THEME != 0 {
+        return Cow::Borrowed(COLOUR_THEME_TABLE.get((c & 0xff) as usize).map_or("invalid", |entry| entry.name));
     }
 
     if c & COLOUR_FLAG_RGB != 0 {
@@ -276,6 +369,12 @@ pub fn colour_fromstring(s: &str) -> i32 {
     ] {
         if s.eq_ignore_ascii_case(colour_name) {
             return colour_code;
+        }
+    }
+
+    for (i, entry) in COLOUR_THEME_TABLE.iter().enumerate() {
+        if s.eq_ignore_ascii_case(entry.name) {
+            return i as i32 | COLOUR_FLAG_THEME;
         }
     }
 
@@ -1183,6 +1282,54 @@ mod tests {
         }
         assert_eq!(colour_byname("Grey101"), -1);
         assert_eq!(colour_byname("greyish"), -1);
+    }
+
+    #[test]
+    fn theme_colour_names_round_trip() {
+        for (i, name) in [
+            "themeblack",
+            "themewhite",
+            "themelightgrey",
+            "themedarkgrey",
+            "themegreen",
+            "themeyellow",
+            "themered",
+            "themeblue",
+            "themecyan",
+            "thememagenta",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let c = colour_fromstring(name);
+            assert_eq!(c, i as i32 | COLOUR_FLAG_THEME, "{name}");
+            assert_eq!(colour_tostring(c), name);
+            assert_eq!(colour_fromstring(&name.to_uppercase()), c, "{name}");
+        }
+        assert_eq!(colour_fromstring("themepink"), -1);
+        assert_eq!(colour_tostring(10 | COLOUR_FLAG_THEME), "invalid");
+        assert_eq!(colour_tostring(0x1ff | COLOUR_FLAG_THEME), "invalid");
+    }
+
+    #[test]
+    fn theme_colours_have_options_and_ansi_colours() {
+        let dark = client_theme::THEME_DARK;
+        let light = client_theme::THEME_LIGHT;
+        assert_eq!(colour_theme_option(4, dark), Some("dark-theme-green"));
+        assert_eq!(colour_theme_option(4, light), Some("light-theme-green"));
+        assert_eq!(colour_theme_option(4, client_theme::THEME_UNKNOWN), Some("dark-theme-green"));
+        assert_eq!(colour_theme_option(2, dark), Some("dark-theme-light-grey"));
+        assert_eq!(colour_theme_option(10, dark), None);
+        assert_eq!(colour_theme_terminal_colour(6), 1); // red
+        assert_eq!(colour_theme_terminal_colour(2), 7); // light grey
+        assert_eq!(colour_theme_terminal_colour(10), 8);
+    }
+
+    #[test]
+    fn dim_leaves_theme_colours() {
+        let c = 6 | COLOUR_FLAG_THEME;
+        assert_eq!(colour_dim(c, 50), c);
+        assert_eq!(colour_dim(c, 100), c);
     }
 
     #[test]

@@ -271,6 +271,7 @@ pub unsafe fn server_client_create(fd: i32) -> *mut client {
 
         (*c).tty.sx = 80;
         (*c).tty.sy = 24;
+        (*c).theme_colours = [8; COLOUR_THEME_COUNT];
         (*c).theme = client_theme::THEME_UNKNOWN;
 
         status_init(c);
@@ -342,6 +343,7 @@ pub unsafe fn server_client_open(c: *mut client, cause: *mut *mut u8) -> i32 {
             return -1;
         }
 
+        server_client_update_theme_colours(c);
         0
     }
 }
@@ -3320,15 +3322,68 @@ pub unsafe fn server_client_print(c: *mut client, parse: i32, evb: *mut evbuffer
     }
 }
 
+/// Update the theme colours of a client from the server options.
+pub unsafe fn server_client_update_theme_colours(c: *mut client) {
+    unsafe {
+        if c.is_null() {
+            return;
+        }
+
+        let option = options_get_number_(GLOBAL_OPTIONS, "theme");
+        if option == 1 {
+            for i in 0..COLOUR_THEME_COUNT {
+                (*c).theme_colours[i] = colour_theme_terminal_colour(i as u32);
+            }
+            return;
+        }
+
+        let ft = format_create(c, null_mut(), FORMAT_NONE, format_flags::FORMAT_NOJOBS);
+        format_defaults(ft, c, None, None, None);
+
+        let theme = match option {
+            2 => client_theme::THEME_LIGHT,
+            3 => client_theme::THEME_DARK,
+            _ => (*c).theme,
+        };
+        for i in 0..COLOUR_THEME_COUNT {
+            (*c).theme_colours[i] = 8;
+            let Some(name) = colour_theme_option(i as u32, theme) else {
+                continue;
+            };
+            let value = options_get_string(GLOBAL_OPTIONS, name);
+            let expanded = format_expand(ft, value);
+            let colour = colour_fromstring(&cstr_to_str(expanded));
+            free_(expanded);
+            if colour == -1 || colour & COLOUR_FLAG_THEME != 0 {
+                continue;
+            }
+            (*c).theme_colours[i] = colour;
+        }
+
+        format_free(ft);
+    }
+}
+
 /// A client terminal has reported its theme.
 unsafe fn server_client_report_theme(c: *mut client, theme: client_theme) {
     unsafe {
+        let old = (*c).theme;
+
         if theme == client_theme::THEME_LIGHT {
             (*c).theme = client_theme::THEME_LIGHT;
             notify_client(c"client-light-theme", c);
         } else {
             (*c).theme = client_theme::THEME_DARK;
             notify_client(c"client-dark-theme", c);
+        }
+
+        // If the theme has changed, update the theme colours and redraw the client.
+        if (*c).theme != old {
+            server_client_update_theme_colours(c);
+            if (*c).tty.flags.intersects(tty_flags::TTY_OPENED) {
+                tty_invalidate(&raw mut (*c).tty);
+            }
+            server_redraw_client(c);
         }
 
         // Request foreground and background colour again. Don't forward 2031 to panes until a

@@ -3129,6 +3129,9 @@ pub unsafe fn tty_attributes(tty: *mut tty, gc: *const grid_cell, style_ctx: *co
                 gc2.bg = changed;
             }
         }
+        gc2.fg = tty_map_theme_colour(tty, gc2.fg);
+        gc2.bg = tty_map_theme_colour(tty, gc2.bg);
+        gc2.us = tty_map_theme_colour(tty, gc2.us);
         if (*style_ctx).dim != 0 {
             gc2.fg = tty_dim_default_colour(tty, gc2.fg, true);
             gc2.bg = tty_dim_default_colour(tty, gc2.bg, false);
@@ -3290,6 +3293,26 @@ pub unsafe fn tty_colours(tty: *mut tty, gc: *const grid_cell) {
     }
 }
 
+/// Map a theme colour to the colour that the client has for it. Other colours stay as they are.
+unsafe fn tty_map_theme_colour(tty: *const tty, colour: i32) -> i32 {
+    unsafe {
+        if colour & COLOUR_FLAG_THEME == 0 {
+            return colour;
+        }
+
+        let n = (colour & 0xff) as usize;
+        if n >= COLOUR_THEME_COUNT || tty.is_null() || (*tty).client.is_null() {
+            return 8;
+        }
+
+        let m = (*(*tty).client).theme_colours[n];
+        if m == -1 || m & COLOUR_FLAG_THEME != 0 {
+            return 8;
+        }
+        m
+    }
+}
+
 pub unsafe fn tty_check_fg(tty: *const tty, palette: *const colour_palette, gc: *mut grid_cell) {
     unsafe {
         let mut c: i32;
@@ -3310,6 +3333,7 @@ pub unsafe fn tty_check_fg(tty: *const tty, palette: *const colour_palette, gc: 
                 (*gc).fg = c;
             }
         }
+        (*gc).fg = tty_map_theme_colour(tty, (*gc).fg);
 
         // Is this a 24-bit colour?
         if (*gc).fg & COLOUR_FLAG_RGB != 0 {
@@ -3370,6 +3394,7 @@ pub unsafe fn tty_check_bg(tty: *const tty, palette: *const colour_palette, gc: 
                 (*gc).bg = c;
             }
         }
+        (*gc).bg = tty_map_theme_colour(tty, (*gc).bg);
 
         // Is this a 24-bit colour?
         if (*gc).bg & COLOUR_FLAG_RGB != 0 {
@@ -3425,6 +3450,7 @@ pub unsafe fn tty_check_us(tty: *const tty, palette: *const colour_palette, gc: 
                 (*gc).us = c;
             }
         }
+        (*gc).us = tty_map_theme_colour(tty, (*gc).us);
 
         // Convert underscore colour if only RGB can be supported.
         if !tty_term_has((*tty).term, tty_code_code::TTYC_SETULC1) {

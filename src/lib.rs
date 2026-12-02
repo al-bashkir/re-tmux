@@ -675,6 +675,11 @@ const MOUSE_PARAM_POS_OFF: u32 = 0x21;
 // Colour flags.
 const COLOUR_FLAG_256: i32 = 0x01000000;
 const COLOUR_FLAG_RGB: i32 = 0x02000000;
+const COLOUR_FLAG_THEME: i32 = 0x04000000;
+
+/// The number of theme colours: black, white, light grey, dark grey, green, yellow, red, blue, cyan
+/// and magenta (the index of a colour with `COLOUR_FLAG_THEME`).
+const COLOUR_THEME_COUNT: usize = 10;
 
 /// Special colours.
 #[expect(non_snake_case)]
@@ -2562,6 +2567,8 @@ struct client {
 
     status: status_line,
     theme: client_theme,
+    /// The terminal colour for each theme colour, 8 (default) if none.
+    theme_colours: [i32; COLOUR_THEME_COUNT],
 
     input_requests: tailq_head<input_request>,
 

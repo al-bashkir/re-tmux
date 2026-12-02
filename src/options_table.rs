@@ -61,6 +61,7 @@ static OPTIONS_TABLE_DETACH_ON_DESTROY_LIST: [&str; 5] =
 static OPTIONS_TABLE_EXTENDED_KEYS_LIST: [&str; 3] = ["off", "on", "always"];
 static OPTIONS_TABLE_EXTENDED_KEYS_FORMAT_LIST: [&str; 2] = ["csi-u", "xterm"];
 static OPTIONS_TABLE_ALLOW_PASSTHROUGH_LIST: [&str; 3] = ["off", "on", "all"];
+static OPTIONS_TABLE_THEME_LIST: [&str; 4] = ["detect", "terminal", "light", "dark"];
 static OPTIONS_TABLE_COPY_MODE_LINE_NUMBERS_LIST: [&str; 5] =
     ["off", "default", "absolute", "relative", "hybrid"];
 
@@ -267,7 +268,7 @@ macro_rules! options_table_window_hook {
     };
 }
 
-pub static OPTIONS_TABLE: [options_table_entry; 222] = [
+pub static OPTIONS_TABLE: [options_table_entry; 243] = [
     options_table_entry {
         name: "backspace",
         type_: options_table_type::OPTIONS_TABLE_KEY,
@@ -453,7 +454,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 222] = [
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_WINDOW,
         flags: OPTIONS_TABLE_IS_STYLE,
-        default_str: Some("default"),
+        default_str: Some("bg=themedarkgrey,fg=themewhite"),
         separator: c!(","),
         text: c!("Default style of menu."),
         ..options_table_entry::const_default()
@@ -463,7 +464,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 222] = [
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_WINDOW,
         flags: OPTIONS_TABLE_IS_STYLE,
-        default_str: Some("bg=yellow,fg=black"),
+        default_str: Some("bg=themeyellow,fg=themeblack"),
         separator: c!(","),
         text: c!("Default style of selected menu item."),
         ..options_table_entry::const_default()
@@ -472,7 +473,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 222] = [
         name: "menu-border-style",
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_WINDOW,
-        default_str: Some("default"),
+        default_str: Some("bg=themedarkgrey,fg=themelightgrey"),
         flags: OPTIONS_TABLE_IS_STYLE,
         separator: c!(","),
         text: c!("Default style of menu borders."),
@@ -553,6 +554,177 @@ pub static OPTIONS_TABLE: [options_table_entry; 222] = [
         ),
         separator: c!(","),
         text: c!("List of terminal features, used if they cannot be automatically detected."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "theme",
+        type_: options_table_type::OPTIONS_TABLE_CHOICE,
+        scope: OPTIONS_TABLE_SERVER,
+        choices: &OPTIONS_TABLE_THEME_LIST,
+        default_num: 0,
+        text: c!(
+            "Whether tmux should detect the terminal theme, use terminal ANSI colours, or force the light or dark theme."
+        ),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "dark-theme-black",
+        scope: OPTIONS_TABLE_SERVER,
+        flags: OPTIONS_TABLE_IS_COLOUR,
+        default_str: Some("#{?#{e|>=:#{client_colours},256},gray5,black}"),
+        text: c!("Dark theme colour for black."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "dark-theme-white",
+        scope: OPTIONS_TABLE_SERVER,
+        flags: OPTIONS_TABLE_IS_COLOUR,
+        default_str: Some("#{?#{e|>=:#{client_colours},256},gray90,white}"),
+        text: c!("Dark theme colour for white."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "dark-theme-light-grey",
+        scope: OPTIONS_TABLE_SERVER,
+        flags: OPTIONS_TABLE_IS_COLOUR,
+        default_str: Some("#{?#{e|>=:#{client_colours},256},gray70,white}"),
+        text: c!("Dark theme colour for light grey."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "dark-theme-dark-grey",
+        scope: OPTIONS_TABLE_SERVER,
+        flags: OPTIONS_TABLE_IS_COLOUR,
+        default_str: Some("#{?#{e|>=:#{client_colours},256},gray15,black}"),
+        text: c!("Dark theme colour for dark grey."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "dark-theme-green",
+        scope: OPTIONS_TABLE_SERVER,
+        flags: OPTIONS_TABLE_IS_COLOUR,
+        default_str: Some("#{?#{e|>=:#{client_colours},256},palegreen,green}"),
+        text: c!("Dark theme colour for green."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "dark-theme-yellow",
+        scope: OPTIONS_TABLE_SERVER,
+        flags: OPTIONS_TABLE_IS_COLOUR,
+        default_str: Some("#{?#{e|>=:#{client_colours},256},lightgoldenrod,yellow}"),
+        text: c!("Dark theme colour for yellow."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "dark-theme-red",
+        scope: OPTIONS_TABLE_SERVER,
+        flags: OPTIONS_TABLE_IS_COLOUR,
+        default_str: Some("#{?#{e|>=:#{client_colours},256},lightsalmon,red}"),
+        text: c!("Dark theme colour for red."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "dark-theme-blue",
+        scope: OPTIONS_TABLE_SERVER,
+        flags: OPTIONS_TABLE_IS_COLOUR,
+        default_str: Some("#{?#{e|>=:#{client_colours},256},lightskyblue,blue}"),
+        text: c!("Dark theme colour for blue."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "dark-theme-cyan",
+        scope: OPTIONS_TABLE_SERVER,
+        flags: OPTIONS_TABLE_IS_COLOUR,
+        default_str: Some("#{?#{e|>=:#{client_colours},256},aquamarine,cyan}"),
+        text: c!("Dark theme colour for cyan."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "dark-theme-magenta",
+        scope: OPTIONS_TABLE_SERVER,
+        flags: OPTIONS_TABLE_IS_COLOUR,
+        default_str: Some("#{?#{e|>=:#{client_colours},256},plum,magenta}"),
+        text: c!("Dark theme colour for magenta."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "light-theme-black",
+        scope: OPTIONS_TABLE_SERVER,
+        flags: OPTIONS_TABLE_IS_COLOUR,
+        default_str: Some("#{?#{e|>=:#{client_colours},256},gray10,black}"),
+        text: c!("Light theme colour for black."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "light-theme-white",
+        scope: OPTIONS_TABLE_SERVER,
+        flags: OPTIONS_TABLE_IS_COLOUR,
+        default_str: Some("#{?#{e|>=:#{client_colours},256},gray95,white}"),
+        text: c!("Light theme colour for white."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "light-theme-light-grey",
+        scope: OPTIONS_TABLE_SERVER,
+        flags: OPTIONS_TABLE_IS_COLOUR,
+        default_str: Some("#{?#{e|>=:#{client_colours},256},gray80,white}"),
+        text: c!("Light theme colour for light grey."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "light-theme-dark-grey",
+        scope: OPTIONS_TABLE_SERVER,
+        flags: OPTIONS_TABLE_IS_COLOUR,
+        default_str: Some("#{?#{e|>=:#{client_colours},256},gray45,black}"),
+        text: c!("Light theme colour for dark grey."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "light-theme-green",
+        scope: OPTIONS_TABLE_SERVER,
+        flags: OPTIONS_TABLE_IS_COLOUR,
+        default_str: Some("#{?#{e|>=:#{client_colours},256},forestgreen,green}"),
+        text: c!("Light theme colour for green."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "light-theme-yellow",
+        scope: OPTIONS_TABLE_SERVER,
+        flags: OPTIONS_TABLE_IS_COLOUR,
+        default_str: Some("#{?#{e|>=:#{client_colours},256},darkgoldenrod,yellow}"),
+        text: c!("Light theme colour for yellow."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "light-theme-red",
+        scope: OPTIONS_TABLE_SERVER,
+        flags: OPTIONS_TABLE_IS_COLOUR,
+        default_str: Some("#{?#{e|>=:#{client_colours},256},violetred4,red}"),
+        text: c!("Light theme colour for red."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "light-theme-blue",
+        scope: OPTIONS_TABLE_SERVER,
+        flags: OPTIONS_TABLE_IS_COLOUR,
+        default_str: Some("#{?#{e|>=:#{client_colours},256},royalblue,blue}"),
+        text: c!("Light theme colour for blue."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "light-theme-cyan",
+        scope: OPTIONS_TABLE_SERVER,
+        flags: OPTIONS_TABLE_IS_COLOUR,
+        default_str: Some("#{?#{e|>=:#{client_colours},256},darkcyan,cyan}"),
+        text: c!("Light theme colour for cyan."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "light-theme-magenta",
+        scope: OPTIONS_TABLE_SERVER,
+        flags: OPTIONS_TABLE_IS_COLOUR,
+        default_str: Some("#{?#{e|>=:#{client_colours},256},purple,magenta}"),
+        text: c!("Light theme colour for magenta."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -667,7 +839,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 222] = [
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_SESSION,
         flags: OPTIONS_TABLE_IS_COLOUR,
-        default_str: Some("red"),
+        default_str: Some("themered"),
         text: c!("Colour of the active pane for 'display-panes'."),
         ..options_table_entry::const_default()
     },
@@ -676,7 +848,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 222] = [
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_SESSION,
         flags: OPTIONS_TABLE_IS_COLOUR,
-        default_str: Some("blue"),
+        default_str: Some("themeblue"),
         text: c!("Colour of not active panes for 'display-panes'."),
         ..options_table_entry::const_default()
     },
@@ -775,7 +947,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 222] = [
         name: "message-command-style",
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_SESSION,
-        default_str: Some("bg=black,fg=yellow,fill=black"),
+        default_str: Some("bg=themegreen,fg=themeblack,fill=themegreen"),
         flags: OPTIONS_TABLE_IS_STYLE,
         separator: c!(","),
         text: c!(
@@ -812,7 +984,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 222] = [
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_SESSION,
         default_str: Some(
-            "bg=yellow,fg=black,#{?#{m/r:(^|#,)IS(PANE|MODE)($|#,),#{prompt_flags}},,fill=yellow}"
+            "bg=themeyellow,fg=themeblack,#{?#{m/r:(^|#,)IS(PANE|MODE)($|#,),#{prompt_flags}},,fill=themeyellow}"
         ),
         flags: OPTIONS_TABLE_IS_STYLE,
         separator: c!(","),
@@ -1031,7 +1203,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 222] = [
         name: "status-style",
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_SESSION,
-        default_str: Some("bg=green,fg=black"),
+        default_str: Some("bg=themegreen,fg=themeblack"),
         flags: OPTIONS_TABLE_IS_STYLE,
         separator: c!(","),
         text: c!("Style of the status line."),
@@ -1227,7 +1399,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 222] = [
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_WINDOW,
         flags: OPTIONS_TABLE_IS_COLOUR,
-        default_str: Some("blue"),
+        default_str: Some("themeblue"),
         text: c!("Colour of the clock in clock mode."),
         ..options_table_entry::const_default()
     },
@@ -1244,7 +1416,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 222] = [
         name: "copy-mode-match-style",
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_WINDOW,
-        default_str: Some("bg=cyan,fg=black"),
+        default_str: Some("bg=themecyan,fg=themeblack"),
         flags: OPTIONS_TABLE_IS_STYLE,
         separator: c!(","),
         text: c!("Style of search matches in copy mode."),
@@ -1254,7 +1426,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 222] = [
         name: "copy-mode-current-match-style",
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_WINDOW,
-        default_str: Some("bg=magenta,fg=black"),
+        default_str: Some("bg=thememagenta,fg=themeblack"),
         flags: OPTIONS_TABLE_IS_STYLE,
         separator: c!(","),
         text: c!("Style of the current search match in copy mode."),
@@ -1264,7 +1436,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 222] = [
         name: "copy-mode-mark-style",
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_WINDOW,
-        default_str: Some("bg=red,fg=black"),
+        default_str: Some("bg=themeyellow,fg=themeblack"),
         flags: OPTIONS_TABLE_IS_STYLE,
         separator: c!(","),
         text: c!("Style of the marked line in copy mode."),
@@ -1304,7 +1476,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 222] = [
         name: "copy-mode-current-line-number-style",
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_WINDOW,
-        default_str: Some("fg=yellow"),
+        default_str: Some("fg=themeyellow"),
         flags: OPTIONS_TABLE_IS_STYLE,
         separator: c!(","),
         text: c!("Style of current line number in copy mode."),
@@ -1314,7 +1486,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 222] = [
         name: "copy-mode-line-number-style",
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_WINDOW,
-        default_str: Some("fg=white,dim"),
+        default_str: Some("fg=themelightgrey,dim"),
         flags: OPTIONS_TABLE_IS_STYLE,
         separator: c!(","),
         text: c!("Style of line numbers in copy mode."),
@@ -1371,7 +1543,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 222] = [
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_WINDOW,
         flags: OPTIONS_TABLE_IS_STYLE,
-        default_str: Some("noattr,bg=yellow,fg=black"),
+        default_str: Some("noattr,bg=themeyellow,fg=themeblack"),
         separator: c!(","),
         text: c!("Style of indicators and highlighting in modes."),
         ..options_table_entry::const_default()
@@ -1426,7 +1598,9 @@ pub static OPTIONS_TABLE: [options_table_entry; 222] = [
         name: "pane-active-border-style",
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE,
-        default_str: Some("#{?pane_in_mode,fg=yellow,#{?synchronize-panes,fg=red,fg=green}}"),
+        default_str: Some(
+            "fg=#{?pane_marked,thememagenta,#{?synchronize-panes,themered,#{?pane_in_mode,themeyellow,themegreen}}}",
+        ),
         flags: OPTIONS_TABLE_IS_STYLE,
         separator: c!(","),
         text: c!("Style of the active pane border."),
@@ -1487,7 +1661,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 222] = [
         name: "pane-border-style",
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE,
-        default_str: Some("default"),
+        default_str: Some("fg=themelightgrey"),
         flags: OPTIONS_TABLE_IS_STYLE,
         separator: c!(","),
         text: c!("Style of the pane status lines."),
@@ -1515,7 +1689,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 222] = [
         name: "pane-scrollbars-style",
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE,
-        default_str: Some("bg=black,fg=white,width=1,pad=0"),
+        default_str: Some("bg=themedarkgrey,fg=themelightgrey,width=1,pad=0"),
         flags: OPTIONS_TABLE_IS_STYLE,
         separator: c!(","),
         text: c!("Style of the pane scrollbar."),
@@ -1534,7 +1708,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 222] = [
         name: "popup-style",
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_WINDOW,
-        default_str: Some("default"),
+        default_str: Some("bg=themedarkgrey,fg=themewhite"),
         flags: OPTIONS_TABLE_IS_STYLE,
         separator: c!(","),
         text: c!("Default style of popups."),
@@ -1544,7 +1718,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 222] = [
         name: "popup-border-style",
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_WINDOW,
-        default_str: Some("default"),
+        default_str: Some("fg=themelightgrey"),
         flags: OPTIONS_TABLE_IS_STYLE,
         separator: c!(","),
         text: c!("Default style of popup borders."),
@@ -1625,7 +1799,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 222] = [
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_WINDOW,
         default_str: Some(
-            "fg=#{?#{||:#{&&:#{pane_format},#{pane_active}},#{&&:#{window_format},#{window_active}}},#{display-panes-active-colour},#{display-panes-colour}}",
+            "fg=#{?#{||:#{&&:#{pane_format},#{pane_active}},#{&&:#{window_format},#{window_active}}},themered,themeblue}",
         ),
         flags: OPTIONS_TABLE_IS_STYLE,
         separator: c!(","),

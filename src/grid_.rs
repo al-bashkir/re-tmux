@@ -91,7 +91,9 @@ unsafe fn grid_need_extended_cell(gce: *const grid_cell_entry, gc: *const grid_c
         if (*gc).data.size > 1 || (*gc).data.width > 1 {
             return true;
         }
-        if ((*gc).fg & COLOUR_FLAG_RGB != 0) || ((*gc).bg & COLOUR_FLAG_RGB != 0) {
+        if ((*gc).fg & (COLOUR_FLAG_RGB | COLOUR_FLAG_THEME) != 0)
+            || ((*gc).bg & (COLOUR_FLAG_RGB | COLOUR_FLAG_THEME) != 0)
+        {
             return true;
         }
         if (*gc).us != 8 {
@@ -245,7 +247,7 @@ unsafe fn grid_clear_cell(gd: *mut grid, px: c_uint, py: c_uint, bg: c_uint, mov
                 (*gee).bg = bg as i32;
             }
         } else if bg != 8 {
-            if (bg & COLOUR_FLAG_RGB as u32) != 0 {
+            if (bg & (COLOUR_FLAG_RGB | COLOUR_FLAG_THEME) as u32) != 0 {
                 grid_get_extended_cell(gl, gce, (*gce).flags);
                 let gee = grid_extended_cell(gl, gce, &raw const GRID_CLEARED_CELL);
                 (*gee).bg = bg as i32;
@@ -891,7 +893,10 @@ unsafe fn grid_string_cells_fg(gc: *const grid_cell, values: *mut c_int) -> usiz
     unsafe {
         let mut n: usize = 0;
 
-        if (*gc).fg & COLOUR_FLAG_256 != 0 {
+        if (*gc).fg & COLOUR_FLAG_THEME != 0 {
+            *values.add(n) = 39;
+            n += 1;
+        } else if (*gc).fg & COLOUR_FLAG_256 != 0 {
             *values.add(n) = 38;
             n += 1;
             *values.add(n) = 5;
@@ -936,7 +941,10 @@ unsafe fn grid_string_cells_bg(gc: *const grid_cell, values: *mut c_int) -> usiz
     unsafe {
         let mut n: usize = 0;
 
-        if (*gc).bg & COLOUR_FLAG_256 != 0 {
+        if (*gc).bg & COLOUR_FLAG_THEME != 0 {
+            *values.add(n) = 49;
+            n += 1;
+        } else if (*gc).bg & COLOUR_FLAG_256 != 0 {
             *values.add(n) = 48;
             n += 1;
             *values.add(n) = 5;
@@ -980,7 +988,10 @@ unsafe fn grid_string_cells_bg(gc: *const grid_cell, values: *mut c_int) -> usiz
 unsafe fn grid_string_cells_us(gc: *const grid_cell, values: *mut c_int) -> usize {
     unsafe {
         let mut n: usize = 0;
-        if (*gc).us & COLOUR_FLAG_256 != 0 {
+        if (*gc).us & COLOUR_FLAG_THEME != 0 {
+            *values.add(n) = 59;
+            n += 1;
+        } else if (*gc).us & COLOUR_FLAG_256 != 0 {
             *values.add(n) = 58;
             n += 1;
             *values.add(n) = 5;
@@ -1937,6 +1948,42 @@ mod tests {
 
             grid_clear(gd, 2, 0, 3, 1, rgb);
             assert_eq!((*gl).extdsize, 3);
+            grid_destroy(gd);
+        }
+    }
+
+    /// A theme colour does not fit a compact cell: the cell keeps it in an extended entry, in the
+    /// foreground, background, underscore and cleared background, and prints as the default colour.
+    #[test]
+    fn theme_colours_are_kept_and_print_as_default() {
+        // SAFETY: the grid is created and destroyed here; the cells used are inside its line, and
+        // the value arrays are large enough for the 5 values of one colour.
+        unsafe {
+            let gd = grid_create(10, 2, 0);
+            let mut gc: grid_cell = zeroed();
+            memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
+            utf8_set(&raw mut gc.data, b'a');
+            gc.fg = 6 | COLOUR_FLAG_THEME;
+            gc.bg = 4 | COLOUR_FLAG_THEME;
+            gc.us = 5 | COLOUR_FLAG_THEME;
+            grid_set_cell(gd, 0, 0, &gc);
+
+            let mut out: grid_cell = zeroed();
+            grid_get_cell(gd, 0, 0, &raw mut out);
+            assert_eq!((out.fg, out.bg, out.us), (gc.fg, gc.bg, gc.us));
+
+            let theme_bg = (3 | COLOUR_FLAG_THEME) as u32;
+            grid_clear(gd, 2, 0, 3, 1, theme_bg);
+            grid_get_cell(gd, 3, 0, &raw mut out);
+            assert_eq!(out.bg, theme_bg as i32);
+
+            let mut values = [0; 8];
+            assert_eq!(grid_string_cells_fg(&raw const gc, values.as_mut_ptr()), 1);
+            assert_eq!(values[0], 39);
+            assert_eq!(grid_string_cells_bg(&raw const gc, values.as_mut_ptr()), 1);
+            assert_eq!(values[0], 49);
+            assert_eq!(grid_string_cells_us(&raw const gc, values.as_mut_ptr()), 1);
+            assert_eq!(values[0], 59);
             grid_destroy(gd);
         }
     }
