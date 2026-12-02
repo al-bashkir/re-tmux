@@ -20,10 +20,8 @@ check() {
 
 $TMUX new -d -x40 -y10 cat || exit 1
 
-# dark-theme-green is yellowgreen in tmux 3.8 (73fd01c986, after darkseagreen
-# of 569e9d932f), so it is not checked here.
-
 check dark-theme-black gray5 black
+check dark-theme-green yellowgreen green
 check dark-theme-white gray90 white
 check dark-theme-light-grey gray70 white
 check dark-theme-dark-grey gray15 black

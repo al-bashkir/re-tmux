@@ -885,6 +885,9 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
             memcpy__(&raw mut box_gc, &raw const GRID_DEFAULT_CELL);
             style_apply(&raw mut box_gc, oo, c!("tree-mode-border-style"), null_mut());
 
+            let dfg = gc.fg;
+            let dfg0 = gc0.fg;
+
             let w = mtd.width;
             let h = mtd.height;
 
@@ -993,8 +996,8 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
                 let width = prefix_width + text_width;
 
                 if (*mti).tagged != 0 {
-                    gc.attr ^= grid_attr::GRID_ATTR_BRIGHT;
-                    gc0.attr ^= grid_attr::GRID_ATTR_BRIGHT;
+                    gc.fg = COLOUR_THEME_CYAN | COLOUR_FLAG_THEME;
+                    gc0.fg = COLOUR_THEME_CYAN | COLOUR_FLAG_THEME;
                 }
 
                 let row = i as i32 - mtd.offset as i32;
@@ -1020,8 +1023,8 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
                 }
 
                 if (*mti).tagged != 0 {
-                    gc.attr ^= grid_attr::GRID_ATTR_BRIGHT;
-                    gc0.attr ^= grid_attr::GRID_ATTR_BRIGHT;
+                    gc.fg = dfg;
+                    gc0.fg = dfg0;
                 }
             }
             format_free(ft);

@@ -67,23 +67,25 @@ static OPTIONS_TABLE_COPY_MODE_LINE_NUMBERS_LIST: [&str; 5] =
 
 #[rustfmt::skip]
 /// Map of name conversions.
-pub static OPTIONS_OTHER_NAMES: [options_name_map; 6] = [
+pub static OPTIONS_OTHER_NAMES: [options_name_map; 7] = [
     options_name_map::new("display-panes-color", "display-panes-colour"),
     options_name_map::new("display-panes-active-color", "display-panes-active-colour"),
     options_name_map::new("clock-mode-color", "clock-mode-colour"),
     options_name_map::new("cursor-color", "cursor-colour"),
     options_name_map::new("prompt-cursor-color", "prompt-cursor-colour"),
+    options_name_map::new("prompt-command-cursor-color", "prompt-command-cursor-colour"),
     options_name_map::new("pane-colors", "pane-colours"),
 ];
 
 #[rustfmt::skip]
 /// Map of name conversions.
-pub static OPTIONS_OTHER_NAMES_STR: [options_name_map_str; 6] = [
+pub static OPTIONS_OTHER_NAMES_STR: [options_name_map_str; 7] = [
     options_name_map_str::new("display-panes-color", "display-panes-colour"),
     options_name_map_str::new("display-panes-active-color", "display-panes-active-colour"),
     options_name_map_str::new("clock-mode-color", "clock-mode-colour"),
     options_name_map_str::new("cursor-color", "cursor-colour"),
     options_name_map_str::new("prompt-cursor-color", "prompt-cursor-colour"),
+    options_name_map_str::new("prompt-command-cursor-color", "prompt-command-cursor-colour"),
     options_name_map_str::new("pane-colors", "pane-colours"),
 ];
 
@@ -268,7 +270,7 @@ macro_rules! options_table_window_hook {
     };
 }
 
-pub static OPTIONS_TABLE: [options_table_entry; 244] = [
+pub static OPTIONS_TABLE: [options_table_entry; 245] = [
     options_table_entry {
         name: "backspace",
         type_: options_table_type::OPTIONS_TABLE_KEY,
@@ -603,7 +605,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 244] = [
         name: "dark-theme-green",
         scope: OPTIONS_TABLE_SERVER,
         flags: OPTIONS_TABLE_IS_COLOUR,
-        default_str: Some("#{?#{e|>=:#{client_colours},256},darkseagreen,green}"),
+        default_str: Some("#{?#{e|>=:#{client_colours},256},yellowgreen,green}"),
         text: c!("Dark theme colour for green."),
         ..options_table_entry::const_default()
     },
@@ -1216,6 +1218,15 @@ pub static OPTIONS_TABLE: [options_table_entry; 244] = [
         flags: OPTIONS_TABLE_IS_COLOUR,
         default_str: Some(""),
         text: c!("Colour of the cursor when in the command prompt."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "prompt-command-cursor-colour",
+        type_: options_table_type::OPTIONS_TABLE_STRING,
+        scope: OPTIONS_TABLE_SESSION,
+        flags: OPTIONS_TABLE_IS_COLOUR,
+        default_str: Some(""),
+        text: c!("Colour of the cursor in the command prompt when in command mode, if 'status-keys' is set to 'vi'."),
         ..options_table_entry::const_default()
     },
     options_table_entry {

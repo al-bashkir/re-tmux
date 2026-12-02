@@ -876,6 +876,7 @@ pub unsafe fn tty_force_cursor_colour(tty: *mut tty, mut c: i32) {
         let mut s: [u8; 13] = [0; 13];
 
         if c != -1 {
+            c = tty_map_theme_colour(tty, c);
             c = colour_force_rgb(c);
         }
         if c == (*tty).ccolour {

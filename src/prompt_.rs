@@ -140,6 +140,7 @@ pub struct prompt_create_data {
     pub cstyle: screen_cursor_style,
     pub command_cstyle: screen_cursor_style,
     pub ccolour: i32,
+    pub command_ccolour: i32,
     pub cmode: mode_flag,
     pub command_cmode: mode_flag,
     pub message_format: *const u8,
@@ -211,6 +212,7 @@ pub struct prompt {
     cstyle: screen_cursor_style,
     command_cstyle: screen_cursor_style,
     ccolour: i32,
+    command_ccolour: i32,
     cmode: mode_flag,
     command_cmode: mode_flag,
 
@@ -1209,6 +1211,8 @@ pub unsafe fn prompt_set_options(pd: &mut prompt_create_data, s: *mut session) {
         let mut gc: grid_cell = zeroed();
         style_apply(&raw mut gc, oo, c!("prompt-cursor-colour"), null_mut());
         pd.ccolour = gc.fg;
+        style_apply(&raw mut gc, oo, c!("prompt-command-cursor-colour"), null_mut());
+        pd.command_ccolour = gc.fg;
         pd.message_format = options_get_string_(oo, "message-format");
         pd.keys = modekey::try_from(options_get_number_(oo, "status-keys") as i32)
             .unwrap_or(modekey::MODEKEY_EMACS);
@@ -1247,6 +1251,7 @@ pub unsafe fn prompt_create(pd: &prompt_create_data) -> *mut prompt {
             cstyle: pd.cstyle,
             command_cstyle: pd.command_cstyle,
             ccolour: pd.ccolour,
+            command_ccolour: pd.command_ccolour,
             cmode: pd.cmode,
             command_cmode: pd.command_cmode,
             type_: pd.type_,
@@ -1523,12 +1528,13 @@ pub unsafe fn prompt_draw(pr: *mut prompt, pd: &mut prompt_draw_data) {
             gc = (*pr).command_style;
             (*s).default_cstyle = (*pr).command_cstyle;
             (*s).default_mode = (*pr).command_cmode;
+            (*s).default_ccolour = (*pr).command_ccolour;
         } else {
             gc = (*pr).style;
             (*s).default_cstyle = (*pr).cstyle;
             (*s).default_mode = (*pr).cmode;
+            (*s).default_ccolour = (*pr).ccolour;
         }
-        (*s).default_ccolour = (*pr).ccolour;
 
         let expanded = prompt_expand(pr);
         let start = format_width(&expanded).min(aw);
@@ -1826,6 +1832,7 @@ mod tests {
             cstyle: screen_cursor_style::SCREEN_CURSOR_DEFAULT,
             command_cstyle: screen_cursor_style::SCREEN_CURSOR_DEFAULT,
             ccolour: -1,
+            command_ccolour: -1,
             cmode: mode_flag::empty(),
             command_cmode: mode_flag::empty(),
             type_: prompt_type::PROMPT_TYPE_COMMAND,
