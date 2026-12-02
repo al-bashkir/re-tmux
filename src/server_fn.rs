@@ -12,9 +12,31 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use crate::compat::imsg::{IMSG_HEADER_SIZE, MAX_IMSGSIZE};
-use crate::libc::{WEXITSTATUS, WIFEXITED, close, gettimeofday};
+use crate::libc::{WEXITSTATUS, WIFEXITED, WIFSIGNALED, WTERMSIG, close, gettimeofday};
 use crate::*;
 use crate::options_::*;
+
+/// Fire the event for a pane that has exited or died, with its exit status or the signal that
+/// ended it. The signal is a number, as `sig2name` gives it where there is no `sys_signame`.
+unsafe fn server_fire_pane_exit(name: &str, wp: *mut window_pane) {
+    unsafe {
+        let status = (*wp).status;
+        let mut ep = event_payload_create();
+        let mut fs: cmd_find_state = zeroed();
+
+        cmd_find_from_pane(&raw mut fs, wp, cmd_find_flags::empty());
+        event_payload_set_target(&mut ep, &raw const fs);
+        event_payload_set_pane(&mut ep, "pane", wp);
+        event_payload_set_window(&mut ep, "window", (*wp).window);
+        if WIFEXITED(status) {
+            event_payload_set_int(&mut ep, "exit_status", WEXITSTATUS(status));
+        } else if WIFSIGNALED(status) {
+            event_payload_set_string(&mut ep, "exit_signal", WTERMSIG(status).to_string().as_bytes());
+        }
+        event_payload_set_int(&mut ep, "exit_success", (status == 0) as i32);
+        events_fire(name, ep);
+    }
+}
 
 pub unsafe fn server_redraw_client(c: *mut client) {
     unsafe {
@@ -366,7 +388,7 @@ pub unsafe fn server_destroy_pane(wp: *mut window_pane, notify: i32) {
 
                     gettimeofday(&raw mut (*wp).dead_time, null_mut());
                     if notify != 0 {
-                        events_fire_pane("pane-died", wp);
+                        server_fire_pane_exit("pane-died", wp);
                     }
 
                     let s = options_get_string_((*wp).options, "remain-on-exit-format");
@@ -394,7 +416,7 @@ pub unsafe fn server_destroy_pane(wp: *mut window_pane, notify: i32) {
         }
 
         if notify != 0 {
-            events_fire_pane("pane-exited", wp);
+            server_fire_pane_exit("pane-exited", wp);
         }
 
         server_unzoom_window(w);

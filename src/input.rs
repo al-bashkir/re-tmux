@@ -2737,6 +2737,21 @@ unsafe fn input_enter_osc(ictx: *mut input_ctx) {
     }
 }
 
+/// Fire the event for a new title of a pane, with the title that was set.
+pub(crate) unsafe fn input_fire_pane_title_changed(wp: *mut window_pane, title: *const u8) {
+    unsafe {
+        let mut ep = event_payload_create();
+        let mut fs: cmd_find_state = zeroed();
+
+        cmd_find_from_pane(&raw mut fs, wp, cmd_find_flags::empty());
+        event_payload_set_target(&mut ep, &raw const fs);
+        event_payload_set_pane(&mut ep, "pane", wp);
+        event_payload_set_window(&mut ep, "window", (*wp).window);
+        event_payload_set_string(&mut ep, "new_title", CStr::from_ptr(title.cast()).to_bytes());
+        events_fire("pane-title-changed", ep);
+    }
+}
+
 /// OSC terminator (ST) received.
 unsafe fn input_exit_osc(ictx: *mut input_ctx) {
     unsafe {
@@ -2780,7 +2795,7 @@ unsafe fn input_exit_osc(ictx: *mut input_ctx) {
                     && options_get_number_((*wp).options, "allow-set-title") != 0
                     && screen_set_title((*sctx).s, p.cast(), true) != 0
                 {
-                    events_fire_pane("pane-title-changed", wp);
+                    input_fire_pane_title_changed(wp, p.cast());
                     server_redraw_window_borders((*wp).window);
                     server_status_window((*wp).window);
                 }
@@ -2834,7 +2849,7 @@ unsafe fn input_exit_apc(ictx: *mut input_ctx) {
             && options_get_number_((*wp).options, "allow-set-title") != 0
             && screen_set_title((*sctx).s, (*ictx).input_buf.cast(), true) != 0
         {
-            events_fire_pane("pane-title-changed", wp);
+            input_fire_pane_title_changed(wp, (*ictx).input_buf.cast());
             server_redraw_window_borders((*wp).window);
             server_status_window((*wp).window);
         }

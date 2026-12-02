@@ -455,12 +455,76 @@ pub unsafe fn window_pane_remove_ref(wp: *mut window_pane, from: *const u8) {
     }
 }
 
+/// Fire the event for a renamed window with the old and the new name.
+unsafe fn window_fire_renamed(w: *mut window, old_name: &[u8]) {
+    unsafe {
+        let mut ep = event_payload_create();
+        let mut fs: cmd_find_state = zeroed();
+
+        cmd_find_from_window(&raw mut fs, w, cmd_find_flags::empty());
+        event_payload_set_target(&mut ep, &raw const fs);
+        event_payload_set_window(&mut ep, "window", w);
+        event_payload_set_string(&mut ep, "old_name", old_name);
+        event_payload_set_string(&mut ep, "new_name", CStr::from_ptr((*w).name.cast()).to_bytes());
+        events_fire("window-renamed", ep);
+    }
+}
+
+/// Fire the event for a new active pane of a window, with the pane that was active before it.
+unsafe fn window_fire_pane_changed(w: *mut window, wp: *mut window_pane, lastwp: *mut window_pane) {
+    unsafe {
+        let mut ep = event_payload_create();
+        let mut fs: cmd_find_state = zeroed();
+
+        cmd_find_from_pane(&raw mut fs, wp, cmd_find_flags::empty());
+        event_payload_set_target(&mut ep, &raw const fs);
+        event_payload_set_window(&mut ep, "window", w);
+        event_payload_set_pane(&mut ep, "pane", wp);
+        event_payload_set_pane(&mut ep, "new_pane", wp);
+        if !lastwp.is_null() {
+            event_payload_set_pane(&mut ep, "old_pane", lastwp);
+        }
+        events_fire("window-pane-changed", ep);
+    }
+}
+
+/// Fire the event for a change of the mode of a pane: the name of the mode before and after it,
+/// each missing if the pane has none, and if a mode was entered or left.
+unsafe fn window_fire_pane_mode_changed(
+    name: &str,
+    wp: *mut window_pane,
+    previous: Option<&str>,
+    current: Option<&str>,
+    entered: bool,
+) {
+    unsafe {
+        let mut ep = event_payload_create();
+        let mut fs: cmd_find_state = zeroed();
+
+        cmd_find_from_pane(&raw mut fs, wp, cmd_find_flags::empty());
+        event_payload_set_target(&mut ep, &raw const fs);
+        event_payload_set_pane(&mut ep, "pane", wp);
+        event_payload_set_window(&mut ep, "window", (*wp).window);
+
+        if let Some(current) = current {
+            event_payload_set_string(&mut ep, "current_mode", current.as_bytes());
+        }
+        if let Some(previous) = previous {
+            event_payload_set_string(&mut ep, "previous_mode", previous.as_bytes());
+        }
+        event_payload_set_int(&mut ep, "mode_entered", entered as i32);
+
+        events_fire(name, ep);
+    }
+}
+
 pub unsafe fn window_set_name(w: *mut window, new_name: *const u8, untrusted: bool) {
     unsafe {
         if let Some(name) = clean_name(new_name, untrusted) {
+            let last = CStr::from_ptr((*w).name.cast()).to_bytes().to_vec();
             free_((*w).name);
             (*w).name = xstrdup__(&name);
-            events_fire_window("window-renamed", w);
+            window_fire_renamed(w, &last);
         }
     }
 }
@@ -634,7 +698,7 @@ pub unsafe fn window_set_active_pane(w: *mut window, wp: *mut window_pane, notif
         server_redraw_window(w);
 
         if notify != 0 {
-            events_fire_window("window-pane-changed", w);
+            window_fire_pane_changed(w, (*w).active, lastwp);
         }
     }
     1
@@ -1511,8 +1575,14 @@ pub unsafe fn window_pane_set_mode(
     args: *mut args,
 ) -> i32 {
     unsafe {
-        if !tailq_empty(&raw mut (*wp).modes) && (*tailq_first(&raw mut (*wp).modes)).mode == mode {
-            return 1;
+        let name = (*mode).name;
+        let mut p = None;
+
+        if !tailq_empty(&raw mut (*wp).modes) {
+            if (*tailq_first(&raw mut (*wp).modes)).mode == mode {
+                return 1;
+            }
+            p = Some((*(*tailq_first(&raw mut (*wp).modes)).mode).name);
         }
 
         let mut wme: *mut window_mode_entry = tailq_foreach(&raw mut (*wp).modes)
@@ -1542,7 +1612,7 @@ pub unsafe fn window_pane_set_mode(
 
         server_redraw_window_borders((*wp).window);
         server_status_window((*wp).window);
-        events_fire_pane("pane-mode-changed", wp);
+        window_fire_pane_mode_changed("pane-mode-changed", wp, p, Some(name), true);
 
         0
     }
@@ -1556,20 +1626,23 @@ pub unsafe fn window_pane_reset_mode(wp: *mut window_pane) {
         }
 
         let wme = tailq_first(&raw mut (*wp).modes);
+        let p = (*(*wme).mode).name;
         let kill = (*wme).kill;
         tailq_remove::<_, ()>(&raw mut (*wp).modes, wme);
         ((*(*wme).mode).free)(NonNull::new(wme).unwrap());
         free(wme as _);
 
-        if let Some(next) = NonNull::new(tailq_first(&raw mut (*wp).modes)) {
+        let name = if let Some(next) = NonNull::new(tailq_first(&raw mut (*wp).modes)) {
             log_debug!("{}: next mode is {}", func, (*(*next.as_ptr()).mode).name);
             (*wp).screen = (*next.as_ptr()).screen;
             ((*(*next.as_ptr()).mode).resize)(next, (*wp).sx, (*wp).sy);
+            Some((*(*next.as_ptr()).mode).name)
         } else {
             (*wp).flags &= !window_pane_flags::PANE_UNSEENCHANGES;
             log_debug!("{}: no next mode", func);
             (*wp).screen = &raw mut (*wp).base;
-        }
+            None
+        };
 
         (*wp).flags |= window_pane_flags::PANE_REDRAW
             | window_pane_flags::PANE_REDRAWSCROLLBAR
@@ -1578,7 +1651,7 @@ pub unsafe fn window_pane_reset_mode(wp: *mut window_pane) {
 
         server_redraw_window_borders((*wp).window);
         server_status_window((*wp).window);
-        events_fire_pane("pane-mode-changed", wp);
+        window_fire_pane_mode_changed("pane-mode-changed", wp, Some(p), name, false);
 
         if kill {
             server_kill_pane(wp);
