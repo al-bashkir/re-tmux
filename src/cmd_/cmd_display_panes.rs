@@ -166,7 +166,7 @@ unsafe fn cmd_display_panes_draw_pane(ctx: *mut cmd_display_panes_ctx, wp: *mut 
         let c = (*ctx).c;
         let tty = &raw mut (*c).tty;
         let s = (*c).session;
-        let oo = &*(*s).options;
+        let oo = (*s).options;
         let w = (*wp).window;
 
         'out: {
@@ -237,18 +237,18 @@ unsafe fn cmd_display_panes_draw_pane(ctx: *mut cmd_display_panes_ctx, wp: *mut 
                 return;
             }
 
-            let colour: i32 = options_get_number___(oo, "display-panes-colour");
-            let active_colour: i32 = options_get_number___(oo, "display-panes-active-colour");
-
-            let mut fgc = GRID_DEFAULT_CELL;
-            let mut bgc = GRID_DEFAULT_CELL;
-            if (*w).active == wp {
-                fgc.fg = active_colour;
-                bgc.bg = active_colour;
+            let name = if (*w).active == wp {
+                c!("display-panes-active-colour")
             } else {
-                fgc.fg = colour;
-                bgc.bg = colour;
-            }
+                c!("display-panes-colour")
+            };
+            let mut fgc = GRID_DEFAULT_CELL;
+            let ft = format_create_defaults(null_mut(), c, s, null_mut(), wp);
+            style_apply(&raw mut fgc, oo, name, ft);
+            format_free(ft);
+
+            let mut bgc = GRID_DEFAULT_CELL;
+            bgc.bg = fgc.fg;
 
             let mut lbuf = [0i8; 16];
             let llen: usize = if pane > 9 && pane < 35 {

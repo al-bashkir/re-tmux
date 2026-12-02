@@ -265,8 +265,13 @@ pub unsafe fn window_clock_draw_screen(wme: NonNull<window_mode_entry>) {
         let y: u32;
         let mut idx: u32;
 
-        let colour: i32 = options_get_number_((*(*wp).window).options, "clock-mode-colour") as i32;
-        let style: i32 = options_get_number_((*(*wp).window).options, "clock-mode-style") as i32;
+        let w = (*wp).window;
+        let mut gc: grid_cell = zeroed();
+        let ft = format_create_defaults(null_mut(), null_mut(), null_mut(), null_mut(), wp);
+        style_apply(&raw mut gc, (*w).options, c!("clock-mode-colour"), ft);
+        format_free(ft);
+        let colour: i32 = gc.fg;
+        let style: i32 = options_get_number_((*w).options, "clock-mode-style") as i32;
 
         screen_write_start(&raw mut ctx, s);
 

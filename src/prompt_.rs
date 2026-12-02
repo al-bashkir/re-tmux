@@ -1206,7 +1206,9 @@ pub unsafe fn prompt_set_options(pd: &mut prompt_create_data, s: *mut session) {
         screen_set_cursor_style(n as u32, &raw mut pd.cstyle, &raw mut pd.cmode);
         let n = options_get_number_(oo, "prompt-command-cursor-style");
         screen_set_cursor_style(n as u32, &raw mut pd.command_cstyle, &raw mut pd.command_cmode);
-        pd.ccolour = options_get_number_(oo, "prompt-cursor-colour") as i32;
+        let mut gc: grid_cell = zeroed();
+        style_apply(&raw mut gc, oo, c!("prompt-cursor-colour"), null_mut());
+        pd.ccolour = gc.fg;
         pd.message_format = options_get_string_(oo, "message-format");
         pd.keys = modekey::try_from(options_get_number_(oo, "status-keys") as i32)
             .unwrap_or(modekey::MODEKEY_EMACS);

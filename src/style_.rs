@@ -519,6 +519,25 @@ pub unsafe fn style_apply(
     }
 }
 
+/// Parse a single colour into a style.
+pub unsafe fn style_parse_colour(sy: *mut style, base: *const grid_cell, s: *const u8) -> i32 {
+    unsafe {
+        style_set(sy, base);
+
+        if *s == b'\0' {
+            (*sy).gc.fg = -1;
+            return 0;
+        }
+
+        let c = colour_fromstring(&cstr_to_str(s));
+        if c == -1 {
+            return -1;
+        }
+        (*sy).gc.fg = if c == 8 { (*base).fg } else { c };
+        0
+    }
+}
+
 pub unsafe fn style_set(sy: *mut style, gc: *const grid_cell) {
     unsafe {
         memcpy__(sy, &raw const STYLE_DEFAULT);
@@ -541,15 +560,20 @@ pub unsafe fn style_set_scrollbar_style_from_option(sb_style: *mut style, oo: *m
             fatalx("missing pane-scrollbars-style");
         }
         let oe = options_table_entry(o);
-        let default_str = std::ffi::CString::new((*oe).default_str.unwrap_or_default()).unwrap_or_default();
-        if style_parse(sb_style, &raw const GRID_DEFAULT_CELL, default_str.as_ptr().cast()) != 0 {
+        let style = format_single(null_mut(), (*oe).default_str.unwrap_or_default(), null_mut(), null_mut(), null_mut(), null_mut());
+        if style_parse(sb_style, &raw const GRID_DEFAULT_CELL, style) != 0 {
             fatalx("bad pane-scrollbars-style default");
         }
 
         let s = options_get_string(oo, "pane-scrollbars-style");
-        if !s.is_null() && style_parse(sb_style, &raw const GRID_DEFAULT_CELL, s) != 0 {
-            style_parse(sb_style, &raw const GRID_DEFAULT_CELL, default_str.as_ptr().cast());
+        if !s.is_null() {
+            let expanded = format_single(null_mut(), &cstr_to_str(s), null_mut(), null_mut(), null_mut(), null_mut());
+            if style_parse(sb_style, &raw const GRID_DEFAULT_CELL, expanded) != 0 {
+                style_parse(sb_style, &raw const GRID_DEFAULT_CELL, style);
+            }
+            free_(expanded);
         }
+        free_(style);
         if (*sb_style).width < 1 {
             (*sb_style).width = PANE_SCROLLBARS_DEFAULT_WIDTH;
         }

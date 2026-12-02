@@ -1014,6 +1014,24 @@ unsafe fn window_customize_draw_option(
                     break 'out;
                 }
             }
+            if !oe.is_null() && (*oe).flags & OPTIONS_TABLE_IS_COLOUR != 0 {
+                if !screen_write_text!(
+                    ctx,
+                    cx,
+                    sx,
+                    sy - ((*s).cy - cy),
+                    1,
+                    &raw const GRID_DEFAULT_CELL,
+                    "This is a colour option: ",
+                ) {
+                    break 'out;
+                }
+                style_apply(&raw mut gc, (*item).oo, name, ft);
+                if !screen_write_text!(ctx, cx, sx, sy - ((*s).cy - cy), 0, &raw mut gc, "EXAMPLE")
+                {
+                    break 'out;
+                }
+            }
             if !oe.is_null() && (*oe).flags & OPTIONS_TABLE_IS_STYLE != 0 {
                 if !screen_write_text!(
                     ctx,

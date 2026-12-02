@@ -1173,19 +1173,28 @@ pub unsafe fn options_string_to_style(
             return &mut (*o).style;
         }
         let s = (*o).value.string;
+        let oe = (*o).tableentry;
+        let is_colour = !oe.is_null() && (*oe).flags & OPTIONS_TABLE_IS_COLOUR != 0;
         log_debug!("{}: {} is '{}'", _s(__func__), name, _s(s));
 
         style_set(&mut (*o).style, &GRID_DEFAULT_CELL);
         (*o).cached = !cstr_to_str(s).contains("#{") as i32;
 
+        let parse = |text: *const u8| {
+            if is_colour {
+                style_parse_colour(&mut (*o).style, &GRID_DEFAULT_CELL, text)
+            } else {
+                style_parse(&mut (*o).style, &GRID_DEFAULT_CELL, text)
+            }
+        };
         if !ft.is_null() && (*o).cached == 0 {
             let expanded = format_expand(ft, s);
-            if style_parse(&mut (*o).style, &GRID_DEFAULT_CELL, expanded) != 0 {
-                free_(expanded);
+            let failed = parse(expanded);
+            free_(expanded);
+            if failed != 0 {
                 return null_mut();
             }
-            free_(expanded);
-        } else if style_parse(&mut (*o).style, &GRID_DEFAULT_CELL, s) != 0 {
+        } else if parse(s) != 0 {
             return null_mut();
         }
         &mut (*o).style
@@ -1213,6 +1222,12 @@ unsafe fn options_from_string_check(
             && style_parse(&mut sy, &GRID_DEFAULT_CELL, value) != 0
         {
             return Err(CString::new(format!("invalid style: {}", _s(value))).unwrap());
+        }
+        if ((*oe).flags & OPTIONS_TABLE_IS_COLOUR) != 0
+            && !cstr_to_str(value).contains("#{")
+            && style_parse_colour(&mut sy, &GRID_DEFAULT_CELL, value) != 0
+        {
+            return Err(CString::new(format!("invalid colour: {}", _s(value))).unwrap());
         }
         Ok(())
     }

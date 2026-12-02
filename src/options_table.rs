@@ -324,9 +324,10 @@ pub static OPTIONS_TABLE: [options_table_entry; 222] = [
     },
     options_table_entry {
         name: "cursor-colour",
-        type_: options_table_type::OPTIONS_TABLE_COLOUR,
+        type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE,
-        default_num: -1,
+        flags: OPTIONS_TABLE_IS_COLOUR,
+        default_str: Some(""),
         text: c!("Colour of the cursor."),
         ..options_table_entry::const_default()
     },
@@ -663,17 +664,19 @@ pub static OPTIONS_TABLE: [options_table_entry; 222] = [
     },
     options_table_entry {
         name: "display-panes-active-colour",
-        type_: options_table_type::OPTIONS_TABLE_COLOUR,
+        type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_SESSION,
-        default_num: 1,
+        flags: OPTIONS_TABLE_IS_COLOUR,
+        default_str: Some("red"),
         text: c!("Colour of the active pane for 'display-panes'."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
         name: "display-panes-colour",
-        type_: options_table_type::OPTIONS_TABLE_COLOUR,
+        type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_SESSION,
-        default_num: 4,
+        flags: OPTIONS_TABLE_IS_COLOUR,
+        default_str: Some("blue"),
         text: c!("Colour of not active panes for 'display-panes'."),
         ..options_table_entry::const_default()
     },
@@ -1036,9 +1039,10 @@ pub static OPTIONS_TABLE: [options_table_entry; 222] = [
     },
     options_table_entry {
         name: "prompt-cursor-colour",
-        type_: options_table_type::OPTIONS_TABLE_COLOUR,
+        type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_SESSION,
-        default_num: -1,
+        flags: OPTIONS_TABLE_IS_COLOUR,
+        default_str: Some(""),
         text: c!("Colour of the cursor when in the command prompt."),
         ..options_table_entry::const_default()
     },
@@ -1220,9 +1224,10 @@ pub static OPTIONS_TABLE: [options_table_entry; 222] = [
     },
     options_table_entry {
         name: "clock-mode-colour",
-        type_: options_table_type::OPTIONS_TABLE_COLOUR,
+        type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_WINDOW,
-        default_num: 4,
+        flags: OPTIONS_TABLE_IS_COLOUR,
+        default_str: Some("blue"),
         text: c!("Colour of the clock in clock mode."),
         ..options_table_entry::const_default()
     },

@@ -195,8 +195,9 @@ pub unsafe fn screen_reset_tabs(s: *mut screen) {
 /// Set the default cursor colour and style of a screen from options.
 pub unsafe fn screen_set_default_cursor(s: *mut screen, oo: *mut options) {
     unsafe {
-        let c: i32 = options_get_number___::<i32>(&*oo, "cursor-colour");
-        (*s).default_ccolour = c;
+        let mut gc: grid_cell = zeroed();
+        style_apply(&raw mut gc, oo, c!("cursor-colour"), null_mut());
+        (*s).default_ccolour = gc.fg;
 
         let c: i32 = options_get_number___::<i32>(&*oo, "cursor-style");
         (*s).default_mode = mode_flag::empty();
