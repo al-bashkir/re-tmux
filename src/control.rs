@@ -1093,6 +1093,21 @@ pub unsafe fn control_discard(c: *mut client) {
     }
 }
 
+/// Discard all tmux-owned queued control blocks and stop writing.
+pub unsafe fn control_discard_all(c: *mut client) {
+    unsafe {
+        let cs = (*c).control_state;
+
+        control_discard(c);
+        for cb in
+            tailq_foreach::<_, discr_all_entry>(&raw mut (*cs).all_blocks).map(NonNull::as_ptr)
+        {
+            control_free_block(cs, cb);
+        }
+        bufferevent_disable((*cs).write_event, EV_WRITE);
+    }
+}
+
 pub unsafe fn control_stop(c: *mut client) {
     unsafe {
         let cs = (*c).control_state;

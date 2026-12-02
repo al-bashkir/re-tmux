@@ -284,6 +284,11 @@ pub unsafe fn server_client_create(fd: i32) -> *mut client {
             server_client_click_timer,
             NonNull::new_unchecked(c),
         );
+        evtimer_set(
+            &raw mut (*c).exit_timer,
+            server_client_exit_timer,
+            NonNull::new_unchecked(c),
+        );
 
         (*c).click_wp = -1;
 
@@ -522,6 +527,7 @@ pub unsafe fn server_client_lost(c: *mut client) {
 
         evtimer_del(&raw mut (*c).repeat_timer);
         evtimer_del(&raw mut (*c).click_timer);
+        evtimer_del(&raw mut (*c).exit_timer);
         if event_initialized(&raw const (*c).cycle_timer) != 0 {
             evtimer_del(&raw mut (*c).cycle_timer);
         }
@@ -1963,7 +1969,7 @@ pub unsafe fn server_client_loop() {
 
         // Check clients.
         for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
-            server_client_check_exit(c);
+            server_client_check_exit(c, 0);
             if !(*c).session.is_null() && !(*(*c).session).curw.is_null() {
                 server_client_check_modes(c);
                 server_client_check_redraw(c);
@@ -2484,8 +2490,48 @@ pub unsafe extern "C-unwind" fn server_client_click_timer(
     }
 }
 
-/// Check if client should be exited.
-pub unsafe fn server_client_check_exit(c: *mut client) {
+/// Start client exit timer.
+unsafe fn server_client_start_exit_timer(c: *mut client) {
+    unsafe {
+        let tv = libc::timeval {
+            tv_sec: 10,
+            tv_usec: 0,
+        };
+
+        if evtimer_pending(&raw mut (*c).exit_timer, null_mut()) == 0 {
+            evtimer_add(&raw mut (*c).exit_timer, &raw const tv);
+        }
+    }
+}
+
+/// Exit timer has expired: stop waiting for the client.
+pub unsafe extern "C-unwind" fn server_client_exit_timer(
+    _fd: i32,
+    _events: i16,
+    c: NonNull<client>,
+) {
+    unsafe {
+        let c = c.as_ptr();
+
+        if (*c)
+            .flags
+            .intersects(client_flag::DEAD | client_flag::SUSPENDED)
+        {
+            return;
+        }
+
+        if (*c).flags.intersects(client_flag::EXITED) {
+            log_debug!("server_client_exit_timer: {} took too long to exit", _s((*c).name));
+            server_client_lost(c);
+        } else if (*c).flags.intersects(client_flag::EXIT) {
+            log_debug!("server_client_exit_timer: {} took too long to flush", _s((*c).name));
+            server_client_check_exit(c, 1);
+        }
+    }
+}
+
+/// Check if client should be exited, abandoning buffered output if forced.
+pub unsafe fn server_client_check_exit(c: *mut client, force: i32) {
     unsafe {
         let name = (*c).exit_session;
 
@@ -2500,17 +2546,28 @@ pub unsafe fn server_client_check_exit(c: *mut client) {
         }
 
         if (*c).flags.intersects(client_flag::CONTROL) && !(*c).control_state.is_null() {
-            control_discard(c);
-            if control_all_done(c) == 0 {
-                return;
+            if force != 0 {
+                control_discard_all(c);
+            } else {
+                control_discard(c);
+                if control_all_done(c) == 0 {
+                    server_client_start_exit_timer(c);
+                    return;
+                }
             }
         }
-        for cf in rb_foreach(&raw mut (*c).files).map(NonNull::as_ptr) {
-            if EVBUFFER_LENGTH((*cf).buffer) != 0 {
-                return;
+        if force == 0 {
+            for cf in rb_foreach(&raw mut (*c).files).map(NonNull::as_ptr) {
+                if EVBUFFER_LENGTH((*cf).buffer) != 0 {
+                    server_client_start_exit_timer(c);
+                    return;
+                }
             }
         }
         (*c).flags |= client_flag::EXITED;
+
+        evtimer_del(&raw mut (*c).exit_timer);
+        server_client_start_exit_timer(c);
 
         match (*c).exit_type {
             exit_type::CLIENT_EXIT_RETURN => {

@@ -2641,6 +2641,8 @@ struct client {
     click_timer: event,
     click_loc: c_int,
     click_wp: c_int,
+
+    exit_timer: event,
     click_button: c_uint,
     click_event: mouse_event,
 
