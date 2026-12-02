@@ -2649,6 +2649,68 @@ pub unsafe fn format_cb_pane_tty(ft: *mut format_tree) -> format_table_type {
     }
 }
 
+/// Callback for `pane_unzoomed_height`.
+pub unsafe fn format_cb_pane_unzoomed_height(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        let wp = (*ft).wp;
+        if wp.is_null() {
+            return format_table_type::None;
+        }
+        let w = (*wp).window;
+
+        let mut lc = (*wp).saved_layout_cell;
+        if lc.is_null() {
+            lc = (*wp).layout_cell;
+        }
+        if lc.is_null() {
+            return format_table_type::None;
+        }
+        let mut sy = (*lc).g.sy;
+
+        let mut root = (*w).saved_layout_root;
+        if root.is_null() {
+            root = (*w).layout_root;
+        }
+        let status: pane_status = pane_status::try_from(window_pane_get_pane_status(wp)).unwrap();
+        if !window_pane_is_floating(wp) && !root.is_null() && layout_add_horizontal_border(root, lc, status) && sy > 1 {
+            sy -= 1;
+        }
+
+        format!("{sy}").into()
+    }
+}
+
+/// Callback for `pane_unzoomed_width`.
+pub unsafe fn format_cb_pane_unzoomed_width(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        let wp = (*ft).wp;
+        if wp.is_null() {
+            return format_table_type::None;
+        }
+
+        let mut lc = (*wp).saved_layout_cell;
+        if lc.is_null() {
+            lc = (*wp).layout_cell;
+        }
+        if lc.is_null() {
+            return format_table_type::None;
+        }
+        let mut sx = (*lc).g.sx;
+
+        if window_pane_scrollbar_reserve(wp) {
+            let sb_w = (*wp).scrollbar_style.width.max(1);
+            let sb_pad = (*wp).scrollbar_style.pad.max(0);
+            if i64::from(sx) - i64::from(sb_w) - i64::from(sb_pad) < i64::from(PANE_MINIMUM) {
+                sx = PANE_MINIMUM;
+            } else {
+                sx -= (sb_w + sb_pad) as u32;
+            }
+        }
+
+        format!("{sx}").into()
+    }
+}
+
 /// Callback for `pane_width`.
 pub unsafe fn format_cb_pane_width(ft: *mut format_tree) -> format_table_type {
     unsafe {
@@ -3646,6 +3708,8 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("pane_top", format_cb_pane_top),
     format_table_entry::new("pane_tty", format_cb_pane_tty),
     format_table_entry::new("pane_unseen_changes", format_cb_pane_unseen_changes),
+    format_table_entry::new("pane_unzoomed_height", format_cb_pane_unzoomed_height),
+    format_table_entry::new("pane_unzoomed_width", format_cb_pane_unzoomed_width),
     format_table_entry::new("pane_width", format_cb_pane_width),
     format_table_entry::new("pane_x", format_cb_pane_x),
     format_table_entry::new("pane_y", format_cb_pane_y),

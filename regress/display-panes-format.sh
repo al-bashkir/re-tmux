@@ -26,10 +26,10 @@ $TMUX2 new -d -x80 -y24 -s a "env TERM=xterm-256color $TMUX attach" || exit 1
 sleep 1
 
 # The default: the size of the pane, at the right end of its first line. The
-# mode zooms its pane, so the size is the zoomed one.
+# mode zooms its pane, so the size is the unzoomed one.
 panes
 line=$($TMUX2 capture-pane -p -t a | sed -n 1p)
-want="$(printf '%75s80x24' '')"
+want="$(printf '%75s80x12' '')"
 [ "$line" = "$want" ] || fail "default: row 1 is '$line', not '$want'"
 $TMUX send-keys Escape
 sleep 0.5

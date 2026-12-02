@@ -1444,7 +1444,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 269] = [
         name: "display-panes-format",
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_WINDOW,
-        default_str: Some("#[align=right]#{pane_width}x#{pane_height}"),
+        default_str: Some("#[align=right]#{pane_unzoomed_width}x#{pane_unzoomed_height}"),
         text: c!("Format of text shown by 'display-panes', expanded for each pane."),
         ..options_table_entry::const_default()
     },
