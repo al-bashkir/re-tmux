@@ -227,12 +227,17 @@ unsafe fn hooks_event_cb(name: &str, ep: &event_payload, _sink_data: *mut c_void
 
 /// Add a hook event sink.
 pub fn hooks_add_event(name: &str) {
-    if HOOKS_EVENTS.with_borrow(|names| names.iter().any(|n| n == name)) {
+    if hooks_is_event(name) {
         return;
     }
 
     events_add_sink(name, hooks_event_cb, null_mut());
     HOOKS_EVENTS.with_borrow_mut(|names| names.push(name.to_string()));
+}
+
+/// Return if a hook event sink exists.
+pub fn hooks_is_event(name: &str) -> bool {
+    HOOKS_EVENTS.with_borrow(|names| names.iter().any(|n| n == name))
 }
 
 /// Return if an event name can be fired through the hooks path.

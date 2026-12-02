@@ -687,6 +687,9 @@ const COLOUR_FLAG_THEME: i32 = 0x04000000;
 /// and magenta (the index of a colour with `COLOUR_FLAG_THEME`).
 const COLOUR_THEME_COUNT: usize = 10;
 
+/// The index of the theme colour light grey.
+const COLOUR_THEME_LIGHT_GREY: i32 = 2;
+
 /// The index of the theme colour cyan.
 const COLOUR_THEME_CYAN: i32 = 8;
 

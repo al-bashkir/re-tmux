@@ -441,6 +441,7 @@ pub unsafe fn mode_tree_expand_current(mtd: *mut mode_tree_data) {
     }
 }
 
+#[expect(dead_code, reason = "no mode collapses the current item any more")]
 pub unsafe fn mode_tree_collapse_current(mtd: *mut mode_tree_data) {
     unsafe {
         if (*(&(*mtd).line_list)[(*mtd).current as usize].item).expanded {
