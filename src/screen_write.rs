@@ -475,11 +475,15 @@ unsafe fn screen_write_initctx(
         }
 
         if (*ctx).flags & SCREEN_WRITE_SYNC == 0 {
-            // For the active pane or for an overlay (no pane), we want to
-            // only use synchronized updates if requested (commands that
-            // move the cursor); for other panes, always use it, since the
-            // cursor will have to move.
-            if !(*ctx).wp.is_null() && (*ctx).wp != (*(*(*ctx).wp).window).active {
+            // For the active pane showing its base screen or for an
+            // overlay (no pane), only use synchronized updates if
+            // requested (commands that move the cursor); for other panes
+            // or a pane in a mode, always use it, since the cursor will
+            // have to move.
+            if !(*ctx).wp.is_null()
+                && ((*ctx).wp != (*(*(*ctx).wp).window).active
+                    || (*(*ctx).wp).screen != &raw mut (*(*ctx).wp).base)
+            {
                 (*ttyctx).flags |= tty_ctx_flags::TTY_CTX_SYNC;
             } else {
                 if (*ctx).wp.is_null() {
