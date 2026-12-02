@@ -3145,6 +3145,32 @@ pub unsafe fn format_cb_window_width(ft: *mut format_tree) -> format_table_type 
     }
 }
 
+/// The manual size of the window, as text; empty if window-size is not manual.
+unsafe fn format_window_manual_size(ft: *mut format_tree, size: fn(*mut window) -> u32) -> format_table_type {
+    unsafe {
+        let w = (*ft).w;
+        if w.is_null() {
+            return format_table_type::None;
+        }
+        if options_get_number_((*w).options, "window-size") != window_size_option::WINDOW_SIZE_MANUAL as i64 {
+            return "".into();
+        }
+        size(w).to_string().into()
+    }
+}
+
+/// Callback for `window_manual_height`.
+pub unsafe fn format_cb_window_manual_height(ft: *mut format_tree) -> format_table_type {
+    // SAFETY: the window is valid while the format tree has it.
+    unsafe { format_window_manual_size(ft, |w| (*w).manual_sy) }
+}
+
+/// Callback for `window_manual_width`.
+pub unsafe fn format_cb_window_manual_width(ft: *mut format_tree) -> format_table_type {
+    // SAFETY: the window is valid while the format tree has it.
+    unsafe { format_window_manual_size(ft, |w| (*w).manual_sx) }
+}
+
 /// Callback for `window_zoomed_flag`.
 pub unsafe fn format_cb_window_zoomed_flag(ft: *mut format_tree) -> format_table_type {
     unsafe {
@@ -3529,6 +3555,8 @@ static FORMAT_TABLE: &[format_table_entry] = &[
         "window_linked_sessions_list",
         format_cb_window_linked_sessions_list,
     ),
+    format_table_entry::new("window_manual_height", format_cb_window_manual_height),
+    format_table_entry::new("window_manual_width", format_cb_window_manual_width),
     format_table_entry::new("window_marked_flag", format_cb_window_marked_flag),
     format_table_entry::new("window_name", format_cb_window_name),
     format_table_entry::new("window_offset_x", format_cb_window_offset_x),
