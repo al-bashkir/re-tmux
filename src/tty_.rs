@@ -398,10 +398,37 @@ pub unsafe fn tty_start_tty(tty: *mut tty) {
             libc::tcflush((*c).fd, libc::TCOFLUSH);
         }
 
-        tty_putcode(tty, tty_code_code::TTYC_SMCUP);
-
+        if options_get_number_(GLOBAL_OPTIONS, "clear-on-attach") != 0 {
+            tty_putcode(tty, tty_code_code::TTYC_SMCUP);
+            tty_putcode(tty, tty_code_code::TTYC_CLEAR);
+        } else {
+            tty_putcode_ii(
+                tty,
+                tty_code_code::TTYC_CSR,
+                0,
+                (*tty).sy.wrapping_sub(1) as i32,
+            );
+            tty_putcode_ii(
+                tty,
+                tty_code_code::TTYC_CUP,
+                0,
+                (*tty).sy.wrapping_sub(1) as i32,
+            );
+            if tty_term_has((*tty).term, tty_code_code::TTYC_INDN) {
+                tty_putcode_i(
+                    tty,
+                    tty_code_code::TTYC_INDN,
+                    (*tty).sy.wrapping_add(1) as i32,
+                );
+            } else if tty_term_has((*tty).term, tty_code_code::TTYC_IND) {
+                for _ in 0..(*tty).sy.wrapping_add(1) {
+                    tty_putcode(tty, tty_code_code::TTYC_IND);
+                }
+            } else {
+                tty_putcode(tty, tty_code_code::TTYC_CLEAR);
+            }
+        }
         tty_putcode(tty, tty_code_code::TTYC_SMKX);
-        tty_putcode(tty, tty_code_code::TTYC_CLEAR);
 
         if tty_acs_needed(tty) {
             // log_debug("%s: using capabilities for ACS", (*c).name);
@@ -544,7 +571,9 @@ pub unsafe fn tty_stop_tty(tty: *mut tty) {
         }
         tty_raw(tty, tty_term_string((*tty).term, tty_code_code::TTYC_SGR0));
         tty_raw(tty, tty_term_string((*tty).term, tty_code_code::TTYC_RMKX));
-        tty_raw(tty, tty_term_string((*tty).term, tty_code_code::TTYC_CLEAR));
+        if options_get_number_(GLOBAL_OPTIONS, "clear-on-attach") != 0 {
+            tty_raw(tty, tty_term_string((*tty).term, tty_code_code::TTYC_CLEAR));
+        }
         if (*tty).cstyle != screen_cursor_style::SCREEN_CURSOR_DEFAULT {
             if tty_term_has((*tty).term, tty_code_code::TTYC_SE) {
                 tty_raw(tty, tty_term_string((*tty).term, tty_code_code::TTYC_SE));
@@ -577,7 +606,11 @@ pub unsafe fn tty_stop_tty(tty: *mut tty) {
         if tty_use_margin(tty) {
             tty_raw(tty, tty_term_string((*tty).term, tty_code_code::TTYC_DSMG));
         }
-        tty_raw(tty, tty_term_string((*tty).term, tty_code_code::TTYC_RMCUP));
+        if options_get_number_(GLOBAL_OPTIONS, "clear-on-attach") != 0 {
+            tty_raw(tty, tty_term_string((*tty).term, tty_code_code::TTYC_RMCUP));
+        } else {
+            tty_raw(tty, tty_term_string((*tty).term, tty_code_code::TTYC_CLEAR));
+        }
 
         if (*(*tty).term).flags.intersects(term_flags::TERM_VT100LIKE) {
             tty_raw(tty, b"\x1b[?2031l");

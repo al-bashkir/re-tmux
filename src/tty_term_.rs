@@ -60,8 +60,8 @@ impl tty_term_code_entry {
 }
 
 #[rustfmt::skip]
-static TTY_TERM_CODES: [tty_term_code_entry; 233] = const {
-    let mut tmp: [tty_term_code_entry; 233] = unsafe { zeroed() };
+static TTY_TERM_CODES: [tty_term_code_entry; 234] = const {
+    let mut tmp: [tty_term_code_entry; 234] = unsafe { zeroed() };
 
     tmp[tty_code_code::TTYC_ACSC as usize] = tty_term_code_entry::new(tty_code_type::String, c"acsc");
     tmp[tty_code_code::TTYC_AM as usize] = tty_term_code_entry::new(tty_code_type::Flag, c"am");
@@ -117,6 +117,7 @@ static TTY_TERM_CODES: [tty_term_code_entry; 233] = const {
     tmp[tty_code_code::TTYC_ICH as usize] = tty_term_code_entry::new(tty_code_type::String, c"ich");
     tmp[tty_code_code::TTYC_IL1 as usize] = tty_term_code_entry::new(tty_code_type::String, c"il1");
     tmp[tty_code_code::TTYC_IL as usize] = tty_term_code_entry::new(tty_code_type::String, c"il");
+    tmp[tty_code_code::TTYC_IND as usize] = tty_term_code_entry::new(tty_code_type::String, c"ind");
     tmp[tty_code_code::TTYC_INDN as usize] = tty_term_code_entry::new(tty_code_type::String, c"indn");
     tmp[tty_code_code::TTYC_INVIS as usize] = tty_term_code_entry::new(tty_code_type::String, c"invis");
     tmp[tty_code_code::TTYC_KCBT as usize] = tty_term_code_entry::new(tty_code_type::String, c"kcbt");

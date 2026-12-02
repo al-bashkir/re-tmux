@@ -443,6 +443,7 @@ enum tty_code_code {
     TTYC_ICH1,
     TTYC_IL,
     TTYC_IL1,
+    TTYC_IND,
     TTYC_INDN,
     TTYC_INVIS,
     TTYC_KCBT,
