@@ -589,7 +589,7 @@ unsafe fn redraw_mark_border_cell(
         // Floating panes may mark any existing cell type. All cells are reset except borders that
         // already belong to this pane, they need to be merged.
         let mut b = match *bc {
-            redraw_span_data::Empty if !floating => redraw_border::EMPTY,
+            redraw_span_data::Empty | redraw_span_data::Outside if !floating => redraw_border::EMPTY,
             redraw_span_data::Border(b) if !floating => b,
             _ if !floating => return,
             redraw_span_data::Border(b) if b.has_pane(wp) => b,
