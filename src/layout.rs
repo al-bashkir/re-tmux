@@ -418,7 +418,9 @@ pub unsafe fn layout_fix_panes(w: *mut window, skip: *mut window_pane) {
                 if status == pane_status::PANE_STATUS_TOP {
                     (*wp).yoff += 1;
                 }
-                sy -= 1;
+                if sy > 1 {
+                    sy -= 1;
+                }
             }
 
             if window_pane_scrollbar_reserve(wp) {
