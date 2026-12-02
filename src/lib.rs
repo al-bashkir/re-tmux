@@ -126,6 +126,7 @@ cfg_pub_mods! {
     mod window_clock;
     mod window_copy;
     mod window_customize;
+    mod window_panes_;
     mod window_switch;
     mod window_tree;
     mod window_visible;
@@ -237,7 +238,8 @@ use crate::{
     window_clock::{WINDOW_CLOCK_MODE, WINDOW_CLOCK_TABLE},
     window_copy::{window_copy_add, *},
     window_customize::WINDOW_CUSTOMIZE_MODE,
-    window_switch::WINDOW_SWITCH_MODE,
+    window_panes_::WINDOW_PANES_MODE,
+    window_switch::{WINDOW_SWITCH_MODE, window_switch_zoom},
     window_tree::WINDOW_TREE_MODE,
     window_visible::*,
     xmalloc::*,
@@ -1242,6 +1244,11 @@ struct menu {
 }
 type menu_choice_cb = Option<unsafe fn(*mut menu, u32, key_code, *mut c_void)>;
 
+/// Window mode flag: the pane status line is hidden while the pane is zoomed.
+const WINDOW_MODE_HIDE_PANE_STATUS: i32 = 0x1;
+/// Window mode flag: setting another mode replaces this one instead of stacking on it.
+const WINDOW_MODE_NO_STACK: i32 = 0x2;
+
 #[expect(clippy::type_complexity)]
 /// Window mode. Windows can be in several modes and this is used to call the
 /// right function to handle input and output.
@@ -1249,6 +1256,9 @@ type menu_choice_cb = Option<unsafe fn(*mut menu, u32, key_code, *mut c_void)>;
 struct window_mode {
     name: &'static str,
     default_format: Option<&'static str>,
+
+    /// `WINDOW_MODE_*`.
+    flags: i32,
 
     init: unsafe fn(
         NonNull<window_mode_entry>,

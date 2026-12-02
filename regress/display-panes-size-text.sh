@@ -18,7 +18,7 @@ $TMUX new -d -x80 -y24 -s main 'sleep 100' || exit 1
 $TMUX set -g status off || exit 1
 $TMUX2 new -d -x80 -y24 -s a "env TERM=xterm-256color $TMUX attach" || exit 1
 sleep 1
-$TMUX display-panes -b -d 0 || fail "display-panes"
+$TMUX display-panes -d 0 || fail "display-panes"
 sleep 1
 
 line=$($TMUX2 capture-pane -p -t a | sed -n 1p)

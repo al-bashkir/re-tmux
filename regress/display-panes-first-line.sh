@@ -15,9 +15,8 @@ $TMUX2 kill-server 2>/dev/null
 
 fail() { echo "$1"; $TMUX kill-server 2>/dev/null; $TMUX2 kill-server 2>/dev/null; exit 1; }
 
-# display-panes is an overlay that -b leaves at once (3.8 has no -b: it is a mode).
 panes() {
-	$TMUX display-panes -b -d 0 2>/dev/null || $TMUX display-panes -d 0 || fail "display-panes"
+	$TMUX display-panes -d 0 || fail "display-panes"
 	sleep 1
 }
 

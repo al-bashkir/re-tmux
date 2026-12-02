@@ -1653,6 +1653,11 @@ pub unsafe fn window_pane_set_mode(
             if (*tailq_first(&raw mut (*wp).modes)).mode == mode {
                 return 1;
             }
+            if (*(*tailq_first(&raw mut (*wp).modes)).mode).flags & WINDOW_MODE_NO_STACK != 0 {
+                window_pane_reset_mode(wp);
+            }
+        }
+        if !tailq_empty(&raw mut (*wp).modes) {
             p = Some((*(*tailq_first(&raw mut (*wp).modes)).mode).name);
         }
 
@@ -1672,6 +1677,11 @@ pub unsafe fn window_pane_set_mode(
             (*wme).prefix = 1;
             tailq_insert_head(&raw mut (*wp).modes, wme);
             (*wme).screen = ((*(*wme).mode).init)(NonNull::new_unchecked(wme), item, fs, args);
+            if (*wme).screen.is_null() {
+                tailq_remove::<_, ()>(&raw mut (*wp).modes, wme);
+                free_(wme);
+                return 1;
+            }
         }
         (*wme).kill = !args.is_null() && args_has(args, 'k');
         (*wp).screen = (*wme).screen;
@@ -2935,6 +2945,14 @@ pub unsafe fn window_get_pane_status(w: *mut window) -> i32 {
 /// Get the pane-border-status setting of a pane: a floating pane has its own.
 pub unsafe fn window_pane_get_pane_status(wp: *mut window_pane) -> i32 {
     unsafe {
+        let wme = tailq_first(&raw mut (*wp).modes);
+        if !wme.is_null()
+            && (*(*wme).mode).flags & WINDOW_MODE_HIDE_PANE_STATUS != 0
+            && (*wp).flags.intersects(window_pane_flags::PANE_ZOOMED)
+        {
+            return pane_status::PANE_STATUS_OFF as i32;
+        }
+
         if !window_pane_is_floating(wp) {
             return window_get_pane_status((*wp).window);
         }

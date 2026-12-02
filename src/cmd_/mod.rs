@@ -34,7 +34,6 @@ pub mod cmd_copy_mode;
 pub mod cmd_detach_client;
 pub mod cmd_display_menu;
 pub mod cmd_display_message;
-pub mod cmd_display_panes;
 pub mod cmd_find;
 pub mod cmd_find_window;
 pub mod cmd_if_shell;
@@ -94,7 +93,7 @@ use cmd_break_pane::CMD_BREAK_PANE_ENTRY;
 use cmd_capture_pane::{CMD_CAPTURE_PANE_ENTRY, CMD_CLEAR_HISTORY_ENTRY};
 use cmd_choose_tree::{
     CMD_CHOOSE_BUFFER_ENTRY, CMD_CHOOSE_CLIENT_ENTRY, CMD_CHOOSE_TREE_ENTRY,
-    CMD_CUSTOMIZE_MODE_ENTRY, CMD_SWITCH_MODE_ENTRY,
+    CMD_CUSTOMIZE_MODE_ENTRY, CMD_DISPLAY_PANES_ENTRY, CMD_SWITCH_MODE_ENTRY,
 };
 use cmd_command_prompt::CMD_COMMAND_PROMPT_ENTRY;
 use cmd_confirm_before::CMD_CONFIRM_BEFORE_ENTRY;
@@ -103,7 +102,6 @@ use cmd_detach_client::CMD_DETACH_CLIENT_ENTRY;
 use cmd_detach_client::CMD_SUSPEND_CLIENT_ENTRY;
 use cmd_display_menu::{CMD_DISPLAY_MENU_ENTRY, CMD_DISPLAY_POPUP_ENTRY};
 use cmd_display_message::CMD_DISPLAY_MESSAGE_ENTRY;
-use cmd_display_panes::CMD_DISPLAY_PANES_ENTRY;
 use cmd_find_window::CMD_FIND_WINDOW_ENTRY;
 use cmd_if_shell::CMD_IF_SHELL_ENTRY;
 use cmd_join_pane::{CMD_JOIN_PANE_ENTRY, CMD_MOVE_PANE_ENTRY};

@@ -116,6 +116,7 @@ static WINDOW_CLIENT_MENU_ITEMS: [menu_item; 8] = [
 
 pub static WINDOW_CLIENT_MODE: window_mode = window_mode {
     name: "client-mode",
+    flags: 0,
     default_format: Some(WINDOW_CLIENT_DEFAULT_FORMAT),
 
     init: window_client_init,

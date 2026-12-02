@@ -31,6 +31,7 @@ const WINDOW_SWITCH_DEFAULT_FORMAT: &str = concat!(
 
 pub static WINDOW_SWITCH_MODE: window_mode = window_mode {
     name: "switch-mode",
+    flags: 0,
     default_format: Some(WINDOW_SWITCH_DEFAULT_FORMAT),
 
     init: window_switch_init,
@@ -406,7 +407,7 @@ unsafe fn window_switch_arguments(args: *mut args) -> (window_switch_type, CStri
 }
 
 /// Zoom the window of the pane if it is not zoomed. Returns if it was zoomed before.
-unsafe fn window_switch_zoom(wp: *mut window_pane) -> bool {
+pub(crate) unsafe fn window_switch_zoom(wp: *mut window_pane) -> bool {
     unsafe {
         let zoomed = (*(*wp).window).flags.intersects(window_flag::ZOOMED);
         if !zoomed && window_zoom(wp) == 0 {

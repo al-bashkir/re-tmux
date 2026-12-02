@@ -148,6 +148,11 @@ pub unsafe fn cmdq_free(queue: *mut cmdq_list) {
     }
 }
 
+/// Get item command.
+pub unsafe fn cmdq_get_cmd(item: *mut cmdq_item) -> *mut cmd {
+    unsafe { (*item).cmd }
+}
+
 pub unsafe fn cmdq_get_client(item: *mut cmdq_item) -> *mut client {
     unsafe { (*item).client }
 }

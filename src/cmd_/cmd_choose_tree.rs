@@ -84,6 +84,20 @@ pub static CMD_SWITCH_MODE_ENTRY: cmd_entry = cmd_entry {
     exec: cmd_choose_tree_exec,
 };
 
+pub static CMD_DISPLAY_PANES_ENTRY: cmd_entry = cmd_entry {
+    name: "display-panes",
+    alias: Some("displayp"),
+
+    args: args_parse::new("d:kNs:t:Z", 0, 1, Some(cmd_choose_tree_args_parse)),
+    usage: "[-kNZ] [-d duration] [-s source-window] [-t target-pane] [template]",
+
+    source: cmd_entry_flag::new(b's', cmd_find_type::CMD_FIND_WINDOW, cmd_find_flags::empty()),
+    target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
+
+    flags: cmd_flag::CMD_AFTERHOOK,
+    exec: cmd_choose_tree_exec,
+};
+
 fn cmd_choose_tree_args_parse(
     _args: *mut args,
     _idx: u32,
@@ -116,6 +130,8 @@ unsafe fn cmd_choose_tree_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
             &raw const WINDOW_CUSTOMIZE_MODE
         } else if std::ptr::eq(cmd_get_entry(self_), &CMD_SWITCH_MODE_ENTRY) {
             &raw const WINDOW_SWITCH_MODE
+        } else if std::ptr::eq(cmd_get_entry(self_), &CMD_DISPLAY_PANES_ENTRY) {
+            &raw const WINDOW_PANES_MODE
         } else {
             &raw const WINDOW_TREE_MODE
         };

@@ -16,6 +16,7 @@ use crate::options_::*;
 
 pub static WINDOW_CLOCK_MODE: window_mode = window_mode {
     name: "clock-mode",
+    flags: 0,
 
     init: window_clock_init,
     free: window_clock_free,

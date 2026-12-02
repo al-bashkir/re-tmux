@@ -16,6 +16,7 @@ use crate::*;
 
 pub static WINDOW_COPY_MODE: window_mode = window_mode {
     name: "copy-mode",
+    flags: 0,
     init: window_copy_init,
     free: window_copy_free,
     resize: window_copy_resize,
@@ -31,6 +32,7 @@ pub static WINDOW_COPY_MODE: window_mode = window_mode {
 
 pub static WINDOW_VIEW_MODE: window_mode = window_mode {
     name: "view-mode",
+    flags: 0,
     init: window_copy_view_init,
     free: window_copy_free,
     resize: window_copy_resize,

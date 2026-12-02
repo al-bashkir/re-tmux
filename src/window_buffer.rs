@@ -40,6 +40,7 @@ static WINDOW_BUFFER_MENU_ITEMS: [menu_item; 11] = [
 
 pub static WINDOW_BUFFER_MODE: window_mode = window_mode {
     name: "buffer-mode",
+    flags: 0,
     default_format: Some(WINDOW_BUFFER_DEFAULT_FORMAT),
 
     init: window_buffer_init,

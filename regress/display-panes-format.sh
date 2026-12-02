@@ -14,9 +14,8 @@ $TMUX2 kill-server 2>/dev/null
 
 fail() { echo "$1"; $TMUX kill-server 2>/dev/null; $TMUX2 kill-server 2>/dev/null; exit 1; }
 
-# display-panes is an overlay that -b leaves at once (3.8 has no -b: it is a mode).
 panes() {
-	$TMUX display-panes -b -d 0 2>/dev/null || $TMUX display-panes -d 0 || fail "display-panes"
+	$TMUX display-panes -d 0 || fail "display-panes"
 	sleep 1
 }
 
@@ -26,10 +25,11 @@ $TMUX splitw -d 'sleep 100' || exit 1
 $TMUX2 new -d -x80 -y24 -s a "env TERM=xterm-256color $TMUX attach" || exit 1
 sleep 1
 
-# The default: the size of the pane, at the right end of its first line.
+# The default: the size of the pane, at the right end of its first line. The
+# mode zooms its pane, so the size is the zoomed one.
 panes
 line=$($TMUX2 capture-pane -p -t a | sed -n 1p)
-want="$(printf '%75s80x12' '')"
+want="$(printf '%75s80x24' '')"
 [ "$line" = "$want" ] || fail "default: row 1 is '$line', not '$want'"
 $TMUX send-keys Escape
 sleep 0.5

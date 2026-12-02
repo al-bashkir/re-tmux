@@ -16,10 +16,9 @@ fail() { echo "$1"; $TMUX kill-server 2>/dev/null; $TMUX2 kill-server 2>/dev/nul
 
 # The tiled pane (80x24) shows its size, 80x24, in the top right corner, at the
 # columns 76 to 80 (1-based). The floating pane is 14x3 at column 63, row 1
-# (1-based): with its borders it covers the columns 62 to 77, so the cells of
-# "80" are hidden and "x24" is the visible part. (The cell of a floating pane
-# has no border inside it here; in tmux 3.8 it has, and display-panes is a
-# mode there, so the script is for this build only.)
+# (1-based): with its borders it covers the columns 62 to 77 and shows its own
+# size, 14x3, at the right end of its first line, so the cells of "80" are
+# hidden and "x24" is the visible part of the tiled pane.
 $TMUX new -d -x80 -y24 -s main 'sleep 100' || exit 1
 $TMUX set -g status off || exit 1
 # -x and -y are the size with the border and -X -Y the position of the border:
@@ -27,11 +26,11 @@ $TMUX set -g status off || exit 1
 $TMUX new-pane -d -x 16 -y 5 -X 61 -Y -1 "sleep 100" || fail "new-pane"
 $TMUX2 new -d -x80 -y24 -s a "env TERM=xterm-256color $TMUX attach" || exit 1
 sleep 1
-$TMUX display-panes -b -d 0 || fail "display-panes"
+$TMUX display-panes -d 0 || fail "display-panes"
 sleep 1
 
 line=$($TMUX2 capture-pane -p -t a | sed -n 1p)
-want="$(printf '%61s\342\224\202%14s\342\224\202x24' '' '')"
+want="$(printf '%61s\342\224\202%10s14x3\342\224\202x24' '' '')"
 [ "$line" = "$want" ] || { $TMUX2 capture-pane -p -t a; fail "row 1 is '$line', not '$want'"; }
 
 $TMUX kill-server 2>/dev/null
