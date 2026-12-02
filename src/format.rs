@@ -109,6 +109,7 @@ bitflags::bitflags! {
         const FORMAT_CLIENT_ENVIRON = 0x4000000;
         const FORMAT_COLOUR_ESC_FG = 0x8000000;
         const FORMAT_COLOUR_ESC_BG = 0x10000000;
+        const FORMAT_QUOTE_SHELL_SQ = 0x20000000;
     }
 }
 
@@ -3769,6 +3770,30 @@ pub unsafe fn format_quote_shell(s: *const u8) -> *mut u8 {
     }
 }
 
+/// Quote a string with POSIX shell single quotes: the string is in single quotes and each single
+/// quote in it is written as `'\''`.
+fn quote_shell_single(s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len() + 2);
+    out.push(b'\'');
+    for &c in s {
+        if c == b'\'' {
+            out.extend_from_slice(b"'\\''");
+        } else {
+            out.push(c);
+        }
+    }
+    out.push(b'\'');
+    out
+}
+
+/// Quote string with POSIX shell single quotes.
+pub unsafe fn format_quote_shell_single(s: *const u8) -> *mut u8 {
+    unsafe {
+        let quoted = quote_shell_single(CStr::from_ptr(s.cast()).to_bytes());
+        xstrndup(quoted.as_ptr(), quoted.len()).as_ptr()
+    }
+}
+
 /// Quote #s in string.
 pub unsafe fn format_quote_style(s: *const u8) -> *mut u8 {
     unsafe {
@@ -4012,6 +4037,11 @@ fn format_find(
         if modifiers.intersects(format_modifiers::FORMAT_QUOTE_SHELL) {
             saved = found;
             found = format_quote_shell(saved);
+            free_(saved);
+        }
+        if modifiers.intersects(format_modifiers::FORMAT_QUOTE_SHELL_SQ) {
+            saved = found;
+            found = format_quote_shell_single(saved);
             free_(saved);
         }
         if modifiers.intersects(format_modifiers::FORMAT_QUOTE_STYLE) {
@@ -5254,6 +5284,8 @@ pub unsafe fn format_replace(
                             b'q' => {
                                 if (*fm).argc < 1 {
                                     modifiers |= format_modifiers::FORMAT_QUOTE_SHELL;
+                                } else if !strchr(*(*fm).argv, b's' as i32).is_null() {
+                                    modifiers |= format_modifiers::FORMAT_QUOTE_SHELL_SQ;
                                 } else if !strchr(*(*fm).argv, b'e' as i32).is_null()
                                     || !strchr(*(*fm).argv, b'h' as i32).is_null()
                                 {
@@ -6442,5 +6474,31 @@ mod relative_time_tests {
     fn extreme_times_do_not_overflow() {
         assert!(format_relative_text(i64::MAX, i64::MIN).is_some());
         assert_eq!(format_relative_text(i64::MIN, i64::MAX), None);
+    }
+}
+
+#[cfg(test)]
+mod quote_shell_single_tests {
+    use super::quote_shell_single;
+
+    #[test]
+    fn a_single_quote_closes_and_opens_the_quotes() {
+        for (value, want) in [
+            ("", "''"),
+            ("abc", "'abc'"),
+            ("a b", "'a b'"),
+            ("a'b", "'a'\\''b'"),
+            ("'", "''\\'''"),
+            ("''", "''\\'''\\'''"),
+            ("#{pane_id} $(id) `id` \"x\" \\n {}", "'#{pane_id} $(id) `id` \"x\" \\n {}'"),
+            ("a\nb", "'a\nb'"),
+        ] {
+            assert_eq!(quote_shell_single(value.as_bytes()), want.as_bytes(), "value {value:?}");
+        }
+    }
+
+    #[test]
+    fn bytes_that_are_not_utf8_are_kept() {
+        assert_eq!(quote_shell_single(b"a\xffb'"), b"'a\xffb'\\'''");
     }
 }
