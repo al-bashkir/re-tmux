@@ -889,6 +889,30 @@ pub unsafe fn format_cb_start_command(ft: *mut format_tree) -> format_table_type
     }
 }
 
+/// The arguments of a command in single quotes, separated by blanks.
+fn quote_command_list<'a>(argv: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
+    let quoted: Vec<Vec<u8>> = argv.into_iter().map(quote_shell_single).collect();
+    quoted.join(&b' ')
+}
+
+/// Callback for `pane_start_command_list`.
+pub unsafe fn format_cb_start_command_list(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        let wp = (*ft).wp;
+
+        if wp.is_null() {
+            return format_table_type::None;
+        }
+        if (*wp).argc <= 0 || (*wp).argv.is_null() {
+            return "".into();
+        }
+
+        // SAFETY: argv has argc strings, each ends with a NUL.
+        let argv = (0..(*wp).argc as usize).map(|i| CStr::from_ptr((*(*wp).argv.add(i)).cast()).to_bytes());
+        format_table_type::Bytes(quote_command_list(argv))
+    }
+}
+
 /// Callback for `pane_start_path`.
 pub unsafe fn format_cb_start_path(ft: *mut format_tree) -> format_table_type {
     unsafe {
@@ -2416,7 +2440,7 @@ pub unsafe fn format_cb_pane_pb_state(ft: *mut format_tree) -> format_table_type
 /// Callback for `pane_pid`.
 pub unsafe fn format_cb_pane_pid(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
+        if !(*ft).wp.is_null() && (*(*ft).wp).fd != -1 {
             return format!("{}", (*(*ft).wp).pid as i64).into();
         }
         format_table_type::None
@@ -3320,7 +3344,22 @@ pub enum format_table_type {
     #[default]
     None,
     String(Cow<'static, str>),
+    /// Text that may have bytes that are not UTF-8; it ends at the first NUL.
+    Bytes(Vec<u8>),
     Time(timeval),
+}
+
+impl format_table_type {
+    /// The value as a C string for the format tree. A time has no text.
+    fn into_c_string(self) -> *mut u8 {
+        match self {
+            format_table_type::None => CString::default().into_raw().cast(),
+            format_table_type::String(cow) => CString::new(cow.into_owned()).unwrap().into_raw().cast(),
+            // SAFETY: the pointer and the length are those of the vector, which lives for the call.
+            format_table_type::Bytes(bytes) => unsafe { xstrndup(bytes.as_ptr(), bytes.len()).as_ptr() },
+            format_table_type::Time(_timeval) => unreachable!("unreachable?"),
+        }
+    }
 }
 
 impl From<Cow<'static, str>> for format_table_type {
@@ -3468,6 +3507,7 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("pane_right", format_cb_pane_right),
     format_table_entry::new("pane_search_string", format_cb_pane_search_string),
     format_table_entry::new("pane_start_command", format_cb_start_command),
+    format_table_entry::new("pane_start_command_list", format_cb_start_command_list),
     format_table_entry::new("pane_start_path", format_cb_start_path),
     format_table_entry::new("pane_synchronized", format_cb_pane_synchronized),
     format_table_entry::new("pane_tabs", format_cb_pane_tabs),
@@ -3679,6 +3719,9 @@ pub unsafe fn format_each<T>(ft: *mut format_tree, cb: unsafe fn(&str, &str, *mu
                 format_table_type::String(string) => {
                     cb(fte.key, &string, arg);
                 }
+                format_table_type::Bytes(bytes) => {
+                    cb(fte.key, &String::from_utf8_lossy(&bytes), arg);
+                }
             }
         }
 
@@ -3690,13 +3733,7 @@ pub unsafe fn format_each<T>(ft: *mut format_tree, cb: unsafe fn(&str, &str, *mu
                 if let Some(fe_cb) = (*fe).cb
                     && (*fe).value.is_null()
                 {
-                    (*fe).value = match fe_cb(ft) {
-                        format_table_type::None => CString::default().into_raw().cast(),
-                        format_table_type::String(cow) => {
-                            CString::new(cow.into_owned()).unwrap().into_raw().cast()
-                        }
-                        format_table_type::Time(_timeval) => unreachable!("unreachable?"),
-                    }
+                    (*fe).value = fe_cb(ft).into_c_string();
                 }
                 cb(&cstr_to_str((*fe).key), &cstr_to_str((*fe).value), arg);
             }
@@ -3971,8 +4008,8 @@ fn format_find(
             if let Some(fte) = format_table_get(key) {
                 match (fte.cb)(ft) {
                     format_table_type::Time(tv) => t = tv.tv_sec,
-                    format_table_type::String(string) => {
-                        found = CString::new(string.into_owned()).unwrap().into_raw().cast();
+                    value @ (format_table_type::String(_) | format_table_type::Bytes(_)) => {
+                        found = value.into_c_string();
                     }
                     format_table_type::None => found = null_mut(),
                 }
@@ -3989,13 +4026,7 @@ fn format_find(
                 if let Some(cb) = (*fe).cb
                     && (*fe).value.is_null()
                 {
-                    (*fe).value = match cb(ft) {
-                        format_table_type::None => CString::default().into_raw().cast(),
-                        format_table_type::String(cow) => {
-                            CString::new(cow.into_owned()).unwrap().into_raw().cast()
-                        }
-                        format_table_type::Time(_timeval) => unreachable!("unreachable?"),
-                    };
+                    (*fe).value = cb(ft).into_c_string();
                 }
                 found = xstrdup((*fe).value).as_ptr();
                 break 'found;
@@ -6514,7 +6545,7 @@ mod relative_time_tests {
 
 #[cfg(test)]
 mod quote_shell_single_tests {
-    use super::quote_shell_single;
+    use super::{quote_command_list, quote_shell_single};
 
     #[test]
     fn a_single_quote_closes_and_opens_the_quotes() {
@@ -6535,5 +6566,12 @@ mod quote_shell_single_tests {
     #[test]
     fn bytes_that_are_not_utf8_are_kept() {
         assert_eq!(quote_shell_single(b"a\xffb'"), b"'a\xffb'\\'''");
+    }
+
+    #[test]
+    fn a_command_has_each_argument_quoted() {
+        let argv: [&[u8]; 4] = [b"sh", b"-c", b"echo 'a b'", b""];
+        assert_eq!(quote_command_list(argv), b"'sh' '-c' 'echo '\\''a b'\\''' ''");
+        assert_eq!(quote_command_list([]), b"");
     }
 }
