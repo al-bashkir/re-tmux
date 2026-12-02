@@ -373,7 +373,8 @@ pub unsafe fn menu_key(c: *mut client, md: *mut menu_data, mut event: *mut key_e
                 if name.is_empty() || name.starts_with('-') {
                     continue;
                 }
-                if ((*event).key & !KEYC_MASK_FLAGS) == (&(*menu).items)[i].key {
+                let key = (*event).key & !KEYC_MASK_FLAGS;
+                if key == ((&(*menu).items)[i].key & !KEYC_MASK_FLAGS) {
                     (*md).choice = i as i32;
                     break 'chosen;
                 }
