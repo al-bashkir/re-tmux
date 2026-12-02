@@ -1238,7 +1238,10 @@ unsafe fn redraw_draw_border_span(
         };
 
         if wp.is_null() {
-            let pane_lines = redraw_get_default_border_style(dctx, &raw mut gc);
+            let mut pane_lines = redraw_get_default_border_style(dctx, &raw mut gc);
+            if !matches!(span.data, redraw_span_data::Border(_)) {
+                pane_lines = pane_lines::PANE_LINES_SINGLE;
+            }
             window_get_border_cell(w, null_mut(), pane_lines, cell_type, &raw mut gc);
         } else {
             window_pane_get_border_style(wp, c, &raw mut gc);
