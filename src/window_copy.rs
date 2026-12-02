@@ -804,7 +804,7 @@ unsafe fn window_copy_scroll1(
             }
         }
 
-        if scroll_exit && (*data).oy == 0 {
+        if scroll_exit && (*data).oy == 0 && (*data).screen.sel.is_null() {
             window_pane_reset_mode(wp);
             return;
         }
@@ -930,7 +930,7 @@ pub unsafe fn window_copy_pagedown1(
             }
         }
 
-        if scroll_exit && (*data).oy == 0 {
+        if scroll_exit && (*data).oy == 0 && (*data).screen.sel.is_null() {
             return true;
         }
         if !(*data).searchmark.is_null() && (*data).timeout == 0 {
@@ -2562,7 +2562,7 @@ pub unsafe fn window_copy_cmd_scroll_down(
             window_copy_cursor_down(wme, 1);
             np -= 1;
         }
-        if (*data).scroll_exit && (*data).oy == 0 {
+        if (*data).scroll_exit && (*data).oy == 0 && (*data).screen.sel.is_null() {
             window_copy_cmd_action::WINDOW_COPY_CMD_CANCEL
         } else {
             window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
