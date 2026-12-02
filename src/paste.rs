@@ -212,7 +212,7 @@ pub unsafe fn paste_add(mut prefix: *const u8, data: *mut u8, size: usize) {
 fn paste_clean_name(name: &str) -> Option<String> {
     let name = std::ffi::CString::new(name).ok()?;
     // SAFETY: name is a NUL terminated string that lives until the end of the call.
-    unsafe { clean_name(name.as_ptr().cast(), "") }
+    unsafe { clean_name(name.as_ptr().cast(), false) }
 }
 
 pub unsafe fn paste_rename(

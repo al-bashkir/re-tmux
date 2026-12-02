@@ -102,7 +102,7 @@ pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
             return cmd_break_pane_float(item, args, w, wp);
         }
 
-        if !name.is_null() && !check_name(name, WINDOW_NAME_FORBID) {
+        if !name.is_null() && !check_name(name) {
             cmdq_error!(item, "invalid window name: {}", _s(name));
             return cmd_retval::CMD_RETURN_ERROR;
         }
@@ -136,7 +136,7 @@ pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
                 return cmd_retval::CMD_RETURN_ERROR;
             }
             if !name.is_null() {
-                window_set_name(w, name, WINDOW_NAME_FORBID);
+                window_set_name(w, name, false);
                 options_set_number((*w).options, "automatic-rename", 0);
             }
             server_unlink_window(src_s, wl);
@@ -174,10 +174,10 @@ pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
                 .unwrap()
                 .into_raw()
                 .cast();
-            window_set_name(w, newname, WINDOW_NAME_FORBID);
+            window_set_name(w, newname, false);
             free_(newname);
         } else {
-            window_set_name(w, name, WINDOW_NAME_FORBID);
+            window_set_name(w, name, false);
             options_set_number((*w).options, "automatic-rename", 0);
         }
 

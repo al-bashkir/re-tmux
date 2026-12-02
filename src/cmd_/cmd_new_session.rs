@@ -108,24 +108,24 @@ unsafe fn cmd_new_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
             tmp = args_get_(args, 'n');
             if !tmp.is_null() {
                 ename = format_single(item, &cstr_to_str(tmp), c, null_mut(), null_mut(), null_mut());
-                if !check_name(ename, WINDOW_NAME_FORBID) {
+                if !check_name(ename) {
                     cmdq_error!(item, "invalid window name: {}", _s(ename));
                     free_(ename);
                     return cmd_retval::CMD_RETURN_ERROR;
                 }
-                wname = xstrdup__(&clean_name(ename, WINDOW_NAME_FORBID).unwrap_or_default());
+                wname = xstrdup__(&clean_name(ename, false).unwrap_or_default());
                 free_(ename);
             }
             let mut sname = None;
             tmp = args_get_(args, 's');
             if !tmp.is_null() {
                 ename = format_single(item, &cstr_to_str(tmp), c, null_mut(), null_mut(), null_mut());
-                if !check_name(ename, SESSION_NAME_FORBID) {
+                if !check_name(ename) {
                     cmdq_error!(item, "invalid session name: {}", _s(ename));
                     free_(ename);
                     break 'fail;
                 }
-                sname = clean_name(ename, SESSION_NAME_FORBID);
+                sname = clean_name(ename, false);
                 free_(ename);
             }
             if args_has(args, 'A') {
@@ -170,11 +170,11 @@ unsafe fn cmd_new_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
                 } else if !groupwith.is_null() {
                     prefix = xstrdup__(&(*groupwith).name);
                 } else {
-                    if !check_name(group, SESSION_NAME_FORBID) {
+                    if !check_name(group) {
                         cmdq_error!(item, "invalid session group name: {}", _s(group));
                         break 'fail;
                     }
-                    prefix = xstrdup__(&clean_name(group, SESSION_NAME_FORBID).unwrap_or_default());
+                    prefix = xstrdup__(&clean_name(group, false).unwrap_or_default());
                 }
             }
 

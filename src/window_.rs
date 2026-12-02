@@ -421,9 +421,9 @@ pub unsafe fn window_remove_ref(w: *mut window, from: *const u8) {
     }
 }
 
-pub unsafe fn window_set_name(w: *mut window, new_name: *const u8, forbid: &str) {
+pub unsafe fn window_set_name(w: *mut window, new_name: *const u8, untrusted: bool) {
     unsafe {
-        if let Some(name) = clean_name(new_name, forbid) {
+        if let Some(name) = clean_name(new_name, untrusted) {
             free_((*w).name);
             (*w).name = xstrdup__(&name);
             notify_window(c"window-renamed", w);

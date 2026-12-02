@@ -311,16 +311,6 @@ struct discr_tree_entry;
 struct discr_wentry;
 struct discr_zentry;
 
-/// Forbidden characters in names.
-const WINDOW_NAME_FORBID: &str = ":.";
-const WINDOW_NAME_FORBID_EXT: &str = ":.#";
-const SESSION_NAME_FORBID: &str = ":.";
-#[expect(
-    dead_code,
-    reason = "used by the later commits that change the session name rules"
-)]
-const SESSION_NAME_FORBID_EXT: &str = ":.#";
-
 /// Minimum and maximum layout cell size, NOT including border lines.
 const PANE_MINIMUM: u32 = 1;
 const PANE_MAXIMUM: u32 = 10_000;

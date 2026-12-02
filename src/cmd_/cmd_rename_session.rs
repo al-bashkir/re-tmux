@@ -40,13 +40,13 @@ unsafe fn cmd_rename_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
         let s = (*target).s;
 
         let tmp = format_single_from_target(item, args_string(args, 0));
-        if !check_name(tmp, SESSION_NAME_FORBID) {
+        if !check_name(tmp) {
             cmdq_error!(item, "invalid session name: {}", _s(tmp));
             free_(tmp);
             return cmd_retval::CMD_RETURN_ERROR;
         }
         // check_name has seen it is valid UTF-8, so clean_name gives a name.
-        let newname = clean_name(tmp, SESSION_NAME_FORBID).unwrap_or_default();
+        let newname = clean_name(tmp, false).unwrap_or_default();
         free_(tmp);
         if newname == (*s).name {
             return cmd_retval::CMD_RETURN_NORMAL;

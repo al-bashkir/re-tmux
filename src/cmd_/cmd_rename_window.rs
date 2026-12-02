@@ -39,13 +39,13 @@ unsafe fn cmd_rename_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
         let wl = (*target).wl;
 
         let name = format_single_from_target(item, args_string(args, 0));
-        if !check_name(name, WINDOW_NAME_FORBID) {
+        if !check_name(name) {
             cmdq_error!(item, "invalid window name: {}", _s(name));
             free_(name);
             return cmd_retval::CMD_RETURN_ERROR;
         }
 
-        window_set_name((*wl).window, name, WINDOW_NAME_FORBID);
+        window_set_name((*wl).window, name, false);
         options_set_number((*(*wl).window).options, "automatic-rename", 0);
         free_(name);
 

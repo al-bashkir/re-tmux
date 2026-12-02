@@ -55,13 +55,13 @@ unsafe fn cmd_new_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retv
         let mut wname: *mut u8 = null_mut();
         if !name.is_null() {
             let expanded = format_single(item, &cstr_to_str(name), c, s, null_mut(), null_mut());
-            if !check_name(expanded, WINDOW_NAME_FORBID) {
+            if !check_name(expanded) {
                 cmdq_error!(item, "invalid window name: {}", _s(expanded));
                 free_(expanded);
                 return cmd_retval::CMD_RETURN_ERROR;
             }
             // check_name has seen it is valid UTF-8, so clean_name gives a name.
-            wname = xstrdup__(&clean_name(expanded, WINDOW_NAME_FORBID).unwrap_or_default());
+            wname = xstrdup__(&clean_name(expanded, false).unwrap_or_default());
             free_(expanded);
         }
         if args_has(args, 'S') && !wname.is_null() && (*target).idx == -1 {

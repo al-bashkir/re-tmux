@@ -312,23 +312,20 @@ pub unsafe fn get_timer() -> u64 {
     }
 }
 
-/// Clean a name or title: None if it is not valid UTF-8, otherwise the characters in forbid are
-/// replaced by `_` and the non-printable ones are escaped (so no C0 characters get through). A `#`
-/// in forbid only changes a `#` that is followed by `(`. An empty name is a name.
-pub unsafe fn clean_name(name: *const u8, forbid: &str) -> Option<String> {
+/// Clean a name or title: None if it is not valid UTF-8, otherwise the non-printable characters
+/// are escaped (so no C0 characters get through). A name from a program (`untrusted`) has every
+/// `#(` changed to `_(`: it runs a command; `#[` is a style and is useful. An empty name is a name.
+pub unsafe fn clean_name(name: *const u8, untrusted: bool) -> Option<String> {
     unsafe {
         if !utf8_isvalid(name) {
             return None;
         }
         let mut copy = std::slice::from_raw_parts(name, strlen(name)).to_vec();
-        for i in 0..copy.len() {
-            if copy[i] == b'#' && forbid.as_bytes().contains(&b'#') {
-                // Only #( is forbidden (it runs a command); #[ is a style and is useful.
-                if copy.get(i + 1) == Some(&b'(') {
+        if untrusted {
+            for i in 0..copy.len() {
+                if copy[i] == b'#' && copy.get(i + 1) == Some(&b'(') {
                     copy[i] = b'_';
                 }
-            } else if forbid.as_bytes().contains(&copy[i]) {
-                copy[i] = b'_';
             }
         }
         copy.push(b'\0');
@@ -340,18 +337,11 @@ pub unsafe fn clean_name(name: *const u8, forbid: &str) -> Option<String> {
     }
 }
 
-/// Check a name given by a command: reject it if it is not valid UTF-8 or contains a forbidden
-/// character (an empty name is allowed). Other characters that `clean_name` would change (for
-/// example with `utf8_stravis`) are allowed and fixed silently.
-pub unsafe fn check_name(name: *const u8, forbid: &str) -> bool {
-    unsafe {
-        if !utf8_isvalid(name) {
-            return false;
-        }
-        !std::slice::from_raw_parts(name, strlen(name))
-            .iter()
-            .any(|b| forbid.as_bytes().contains(b))
-    }
+/// Check a name given by a command: reject it if it is not valid UTF-8 (an empty name is
+/// allowed). Other characters that `clean_name` would change (for example with `utf8_stravis`)
+/// are allowed and fixed silently.
+pub unsafe fn check_name(name: *const u8) -> bool {
+    unsafe { utf8_isvalid(name) }
 }
 
 pub fn find_cwd() -> Option<PathBuf> {
@@ -627,73 +617,71 @@ pub unsafe fn tmux_main(mut argc: i32, mut argv: *mut *mut u8, _env: *mut *mut u
 mod tests {
     use super::*;
 
-    fn clean(name: &[u8], forbid: &str) -> Option<String> {
+    fn clean(name: &[u8], untrusted: bool) -> Option<String> {
         let mut name = name.to_vec();
         name.push(b'\0');
         // SAFETY: name is a NUL terminated string.
-        unsafe { clean_name(name.as_ptr(), forbid) }
+        unsafe { clean_name(name.as_ptr(), untrusted) }
     }
 
+    // : and . are allowed in every name; # is kept unless it starts #( in an untrusted name.
     #[test]
-    fn clean_name_replaces_the_forbidden_characters() {
-        assert_eq!(clean(b"abc", "#:."), Some("abc".into()));
-        assert_eq!(clean(b"a#b:c.d", "#:."), Some("a#b_c_d".into()));
-        assert_eq!(clean(b"a#b:c.d", "#"), Some("a#b:c.d".into()));
-        assert_eq!(clean(b"a#b", ""), Some("a#b".into()));
-        assert_eq!(clean(b"a\\b", ""), Some("a\\\\b".into()));
+    fn clean_name_keeps_colon_and_dot() {
+        for untrusted in [false, true] {
+            assert_eq!(clean(b"abc", untrusted), Some("abc".into()));
+            assert_eq!(clean(b"a#b:c.d", untrusted), Some("a#b:c.d".into()));
+            assert_eq!(clean(b"a\\b", untrusted), Some("a\\\\b".into()));
+        }
     }
 
-    // Only #( is forbidden with # in forbid: it runs a command. #[ is a style, #{ is not
+    // Only #( is changed in an untrusted name: it runs a command. #[ is a style, #{ is not
     // expanded again, and a # before another # is not a start.
     #[test]
-    fn clean_name_forbids_only_a_hash_before_a_parenthesis() {
-        assert_eq!(clean(b"a#(b)", "#"), Some("a_(b)".into()));
-        assert_eq!(clean(b"#(", "#"), Some("_(".into()));
-        assert_eq!(clean(b"a#[fg=red]b", "#"), Some("a#[fg=red]b".into()));
-        assert_eq!(clean(b"a#{b}", "#"), Some("a#{b}".into()));
-        assert_eq!(clean(b"a##(b)", "#"), Some("a#_(b)".into()));
-        assert_eq!(clean(b"a#", "#"), Some("a#".into()));
-        assert_eq!(clean(b"a#(b)", ""), Some("a#(b)".into()));
-        assert_eq!(clean(b"a#(b:c)", "#:."), Some("a_(b_c)".into()));
+    fn clean_name_changes_only_a_hash_before_a_parenthesis() {
+        assert_eq!(clean(b"a#(b)", true), Some("a_(b)".into()));
+        assert_eq!(clean(b"#(", true), Some("_(".into()));
+        assert_eq!(clean(b"a#[fg=red]b", true), Some("a#[fg=red]b".into()));
+        assert_eq!(clean(b"a#{b}", true), Some("a#{b}".into()));
+        assert_eq!(clean(b"a##(b)", true), Some("a#_(b)".into()));
+        assert_eq!(clean(b"a#", true), Some("a#".into()));
+        assert_eq!(clean(b"a#(b)", false), Some("a#(b)".into()));
+        assert_eq!(clean(b"a#(b:c)", true), Some("a_(b:c)".into()));
     }
 
     // utf8_isvalid does not take C0 characters or DEL (no escape sequences in a name).
     #[test]
     fn clean_name_refuses_control_characters() {
         for bad in [&b"a\x01b"[..], b"a\tb", b"a\nb", b"a\x1b[31mb", b"a\x7fb"] {
-            assert_eq!(clean(bad, ""), None, "{bad:?}");
+            assert_eq!(clean(bad, false), None, "{bad:?}");
         }
     }
 
     #[test]
     fn clean_name_refuses_invalid_utf8() {
-        assert_eq!(clean(b"a\xffb", ""), None);
-        assert_eq!(clean(b"a\xc3", ""), None);
-        assert_eq!(clean(b"\xed\xa0\x80", ""), None);
+        assert_eq!(clean(b"a\xffb", false), None);
+        assert_eq!(clean(b"a\xc3", false), None);
+        assert_eq!(clean(b"\xed\xa0\x80", false), None);
     }
 
-    fn check(name: &[u8], forbid: &str) -> bool {
+    fn check(name: &[u8]) -> bool {
         let mut name = name.to_vec();
         name.push(b'\0');
         // SAFETY: name is a NUL terminated string.
-        unsafe { check_name(name.as_ptr(), forbid) }
+        unsafe { check_name(name.as_ptr()) }
     }
 
     #[test]
-    fn check_name_refuses_invalid_and_forbidden() {
-        assert!(check(b"abc", ":."));
-        assert!(check(b"a#b", ":."));
-        assert!(check(b"", ""));
-        assert!(check(b"", ":."));
-        assert!(!check(b"a:b", ":."));
-        assert!(!check(b"a.b", ":."));
-        assert!(!check(b"a#b", ":.#"));
-        assert!(!check(b"a\xffb", ""));
-        assert!(!check(b"a\tb", ""));
+    fn check_name_refuses_only_invalid_names() {
+        assert!(check(b"abc"));
+        assert!(check(b"a#b"));
+        assert!(check(b"a:b.c"));
+        assert!(check(b""));
+        assert!(!check(b"a\xffb"));
+        assert!(!check(b"a\tb"));
     }
 
     #[test]
     fn clean_name_of_nothing_is_nothing() {
-        assert_eq!(clean(b"", "#"), Some(String::new()));
+        assert_eq!(clean(b"", true), Some(String::new()));
     }
 }

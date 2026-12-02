@@ -2884,11 +2884,11 @@ unsafe fn input_exit_rename(ictx: *mut input_ctx) {
                 _ = options_remove_or_default(o.as_ptr(), -1);
             }
             if options_get_number_((*w).options, "automatic-rename") == 0 {
-                window_set_name(w, c!(""), WINDOW_NAME_FORBID_EXT);
+                window_set_name(w, c!(""), true);
             }
         } else {
             options_set_number((*w).options, "automatic-rename", 0);
-            window_set_name(w, (*ictx).input_buf.cast(), WINDOW_NAME_FORBID_EXT);
+            window_set_name(w, (*ictx).input_buf.cast(), true);
         }
         server_redraw_window_borders(w);
         server_status_window(w);
