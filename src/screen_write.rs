@@ -3085,7 +3085,7 @@ pub unsafe fn screen_write_combine(ctx: *mut screen_write_ctx, gc: *const grid_c
 
         // Check if this combined character would be too long.
         if last.data.size + (*ud).size > UTF8_SIZE as u8 {
-            return 0;
+            return zero_width;
         }
 
         // Combining; flush any pending output.
