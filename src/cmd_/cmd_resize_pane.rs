@@ -278,7 +278,7 @@ unsafe fn cmd_resize_pane_mouse_resize_move_floating(c: *mut client, m: *mut mou
         let sb_pos = options_get_number_((*w).options, "pane-scrollbars-position") as i32;
         let mut left = wxoff - 1;
         let mut right = wxoff + sx;
-        if window_pane_show_scrollbar(wp, scrollbars) {
+        if window_pane_scrollbar_reserve(wp, scrollbars) {
             let sb = ((*wp).scrollbar_style.width + (*wp).scrollbar_style.pad) as i64;
             if sb_pos == PANE_SCROLLBARS_LEFT {
                 left -= sb;

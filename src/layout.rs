@@ -418,7 +418,7 @@ pub unsafe fn layout_fix_panes(w: *mut window, skip: *mut window_pane) {
                 sy -= 1;
             }
 
-            if window_pane_show_scrollbar(wp, scrollbars) {
+            if window_pane_scrollbar_reserve(wp, scrollbars) {
                 let sb_w = (*wp).scrollbar_style.width.max(1);
                 let sb_pad = (*wp).scrollbar_style.pad.max(0);
                 if sb_pos == PANE_SCROLLBARS_LEFT {
@@ -483,7 +483,7 @@ pub unsafe fn layout_resize_check(w: *mut window, lc: *mut layout_cell, type_: l
             // Space available in this cell only.
             if type_ == layout_type::LAYOUT_LEFTRIGHT {
                 available = (*lc).sx;
-                if scrollbars != 0 {
+                if scrollbars == PANE_SCROLLBARS_ALWAYS as i64 {
                     let (sb_w, sb_pad) = layout_scrollbar_size((*w).active);
                     minimum = PANE_MINIMUM.wrapping_add(sb_w).wrapping_add(sb_pad);
                 } else {
@@ -1318,7 +1318,7 @@ pub unsafe fn layout_split_check_space(wp: *mut window_pane, lc: *mut layout_cel
 
         match type_ {
             layout_type::LAYOUT_LEFTRIGHT => {
-                let minimum = if scrollbars != 0 {
+                let minimum = if scrollbars == PANE_SCROLLBARS_ALWAYS as i64 {
                     let (sb_w, sb_pad) = layout_scrollbar_size(wp);
                     (PANE_MINIMUM * 2).wrapping_add(sb_w).wrapping_add(sb_pad)
                 } else {

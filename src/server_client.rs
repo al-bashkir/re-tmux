@@ -594,6 +594,61 @@ pub unsafe fn server_client_exec(c: *mut client, cmd: *const u8) {
     }
 }
 
+/// Is this point inside the area of an auto-hide scrollbar that reacts to the mouse?
+unsafe fn server_client_in_scrollbar_area(wp: *mut window_pane, px: i64, py: i64) -> bool {
+    unsafe {
+        let w = (*wp).window;
+
+        let sb = options_get_number_((*w).options, "pane-scrollbars") as i32;
+        if !window_pane_scrollbar_overlay(wp, sb) {
+            return false;
+        }
+        let (yoff, psy) = (i64::from((*wp).yoff), i64::from((*wp).sy));
+        if py < yoff || py >= yoff + psy {
+            return false;
+        }
+
+        let psx = i64::from((*wp).sx);
+        let mut total = i64::from((*wp).scrollbar_style.width) + i64::from((*wp).scrollbar_style.pad);
+        if total == 0 || total > psx {
+            total = psx;
+        }
+
+        let xoff = i64::from((*wp).xoff);
+        let (start, end) = if options_get_number_((*w).options, "pane-scrollbars-position") as i32
+            == PANE_SCROLLBARS_LEFT
+        {
+            (xoff, xoff + total - 1)
+        } else {
+            let end = xoff + psx - 1;
+            (end - total + 1, end)
+        };
+        px >= start && px <= end
+    }
+}
+
+/// Show the auto-hide scrollbars the mouse is over, and start the timer of the others, when the
+/// mouse moves.
+unsafe fn server_client_update_scrollbar_hover(c: *mut client, type_: key_code_type, px: i64, py: i64) {
+    unsafe {
+        if type_ != key_code_type::KEYC_TYPE_MOUSEMOVE {
+            return;
+        }
+
+        let w = (*(*(*c).session).curw).window;
+        for wp in tailq_foreach::<window_pane, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+            if !window_pane_is_visible(wp) {
+                continue;
+            }
+            if server_client_in_scrollbar_area(wp, px, py) {
+                window_pane_scrollbar_show(wp, true);
+            } else {
+                window_pane_scrollbar_start_timer(wp);
+            }
+        }
+    }
+}
+
 /// Work out where a position in the window is: pane, scrollbar, border or nowhere.
 unsafe fn server_client_check_mouse_in_pane(
     wp: *mut window_pane,
@@ -616,7 +671,8 @@ unsafe fn server_client_check_mouse_in_pane(
         let (px, py) = (px as i64, py as i64);
         let floating = window_pane_is_floating(wp);
 
-        let (sb_w, sb_pad) = if window_pane_show_scrollbar(wp, sb) {
+        let sb_overlay = window_pane_scrollbar_overlay(wp, sb);
+        let (mut sb_w, sb_pad) = if window_pane_scrollbar_visible(wp, sb) {
             (
                 (*wp).scrollbar_style.width as i64,
                 (*wp).scrollbar_style.pad as i64,
@@ -624,6 +680,9 @@ unsafe fn server_client_check_mouse_in_pane(
         } else {
             (0, 0)
         };
+        if sb_overlay && sb_w > psx {
+            sb_w = psx;
+        }
 
         let pane_status_line = if pane_status == pane_status::PANE_STATUS_TOP as i32 {
             yoff - 1
@@ -633,8 +692,32 @@ unsafe fn server_client_check_mouse_in_pane(
             -1 // not used
         };
         let mut bdr_left = xoff - 1;
-        if sb_pos == PANE_SCROLLBARS_LEFT {
+        if !sb_overlay && sb_pos == PANE_SCROLLBARS_LEFT {
             bdr_left -= sb_pad + sb_w;
+        }
+
+        // An overlay scrollbar is inside the pane: the rest of the pane has no border.
+        if sb_overlay && sb_w != 0 && py >= yoff && py < yoff + psy && px >= xoff && px < xoff + psx {
+            let (sb_start, sb_end) = if sb_pos == PANE_SCROLLBARS_LEFT {
+                (xoff, xoff + sb_w - 1)
+            } else {
+                let sb_end = xoff + psx - 1;
+                (sb_end - sb_w + 1, sb_end)
+            };
+            if px >= sb_start && px <= sb_end {
+                let slider_y = (*wp).sb_slider_y as i64;
+                let sl_top = yoff + slider_y;
+                let sl_bottom = yoff + slider_y + (*wp).sb_slider_h as i64 - 1;
+                return if py < sl_top {
+                    KEYC_MOUSE_LOCATION_SCROLLBAR_UP
+                } else if py <= sl_bottom {
+                    *sl_mpos = (py - slider_y - yoff) as u32;
+                    KEYC_MOUSE_LOCATION_SCROLLBAR_SLIDER
+                } else {
+                    KEYC_MOUSE_LOCATION_SCROLLBAR_DOWN
+                };
+            }
+            return KEYC_MOUSE_LOCATION_PANE;
         }
 
         // Check if point is within the pane or scrollbar.
@@ -692,7 +775,7 @@ unsafe fn server_client_check_mouse_in_pane(
                 let (fxoff, fyoff) = ((*fwp).xoff as i64, (*fwp).yoff as i64);
                 let (fsx, fsy) = ((*fwp).sx as i64, (*fwp).sy as i64);
                 // The borders are outside the scrollbar of that pane.
-                let (sb_w, sb_pad) = if window_pane_show_scrollbar(fwp, sb) {
+                let (sb_w, sb_pad) = if window_pane_scrollbar_reserve(fwp, sb) {
                     (
                         (*fwp).scrollbar_style.width as i64,
                         (*fwp).scrollbar_style.pad as i64,
@@ -981,10 +1064,12 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                     sy
                 );
                 if px > sx || py > sy {
+                    server_client_update_scrollbar_hover(c, type_, -1, -1);
                     return KEYC_UNKNOWN;
                 }
                 px += (*m).ox;
                 py += (*m).oy;
+                server_client_update_scrollbar_hover(c, type_, i64::from(px), i64::from(py));
 
                 have_pos = true;
 
@@ -1019,6 +1104,8 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                 (*m).wp = (*wp).id as i32;
                 (*m).w = (*(*wp).window).id as i32;
             }
+        } else {
+            server_client_update_scrollbar_hover(c, type_, -1, -1);
         }
 
         // Reset click type or add a click timer if needed.
@@ -2110,6 +2197,21 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
                 if !window_position_is_visible(Some(&r), wcx as u32) {
                     cursor = 0;
                 }
+
+                // The cursor must not be under an overlay scrollbar.
+                if window_pane_scrollbar_overlay_visible(wp) {
+                    let sb_w = ((*wp).scrollbar_style.width.max(0) as u32).min((*wp).sx);
+                    if sb_w != 0
+                        && options_get_number_((*w).options, "pane-scrollbars-position") as i32
+                            == PANE_SCROLLBARS_LEFT
+                    {
+                        if (*s).cx < sb_w {
+                            cursor = 0;
+                        }
+                    } else if sb_w != 0 && (*s).cx >= (*wp).sx - sb_w {
+                        cursor = 0;
+                    }
+                }
             }
             if pane_mode.intersects(mode_flag::MODE_SYNC) || cursor == 0 {
                 mode &= !mode_flag::MODE_CURSOR;
@@ -2141,7 +2243,11 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
                     }
                 }
             }
-            if options_get_number_(oo, "focus-follows-mouse") != 0 {
+            let sb = options_get_number_((*w).options, "pane-scrollbars") as i32;
+            if options_get_number_(oo, "focus-follows-mouse") != 0
+                || sb == PANE_SCROLLBARS_MODAL
+                || sb == PANE_SCROLLBARS_AUTOHIDE
+            {
                 mode |= mode_flag::MODE_MOUSE_ALL;
             } else if !mode.intersects(mode_flag::MODE_MOUSE_ALL) {
                 mode |= mode_flag::MODE_MOUSE_BUTTON;

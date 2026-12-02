@@ -64,6 +64,7 @@ const REDRAW_BORDER_D: i32 = 0x8;
 const REDRAW_BORDER_IS_ARROW: i32 = 0x1;
 const REDRAW_SCROLLBAR_LEFT: i32 = 0x2;
 const REDRAW_SCROLLBAR_RIGHT: i32 = 0x4;
+const REDRAW_SCROLLBAR_OVERLAY: i32 = 0x8;
 
 // Draw operations.
 const REDRAW_PANE: i32 = 0x1;
@@ -512,6 +513,7 @@ unsafe fn redraw_mark_pane_scrollbar(
     wp: *mut window_pane,
     sb_w: i64,
     sb_left: bool,
+    overlay: bool,
 ) {
     unsafe {
         if sb_w <= 0 {
@@ -520,17 +522,26 @@ unsafe fn redraw_mark_pane_scrollbar(
         let (xoff, yoff) = (i64::from((*wp).xoff), i64::from((*wp).yoff));
         let (psx, psy) = (i64::from((*wp).sx), i64::from((*wp).sy));
 
-        let (sx, ex) = if sb_left {
+        // An overlay scrollbar is inside the pane, at its left or right edge.
+        let (sx, ex) = if overlay && sb_left {
+            (xoff, xoff + sb_w - 1)
+        } else if overlay {
+            let ex = xoff + psx - 1;
+            (ex - sb_w + 1, ex)
+        } else if sb_left {
             (xoff - sb_w, xoff - 1)
         } else {
             let sx = xoff + psx;
             (sx, sx + sb_w - 1)
         };
-        let flags = if sb_left {
+        let mut flags = if sb_left {
             REDRAW_SCROLLBAR_LEFT
         } else {
             REDRAW_SCROLLBAR_RIGHT
         };
+        if overlay {
+            flags |= REDRAW_SCROLLBAR_OVERLAY;
+        }
 
         // Only the part of the scrollbar that is in the scene can be marked.
         let columns = bctx.scene_columns(sx, ex);
@@ -809,21 +820,27 @@ unsafe fn redraw_mark_pane(bctx: &mut redraw_build_ctx, wp: *mut window_pane) {
     unsafe {
         let mut sb_w = 0;
         let mut sb_left = false;
+        let mut overlay = false;
 
         if !window_pane_is_visible(wp) {
             return;
         }
 
-        if window_pane_show_scrollbar(wp, bctx.sb) {
+        if window_pane_scrollbar_visible(wp, bctx.sb) {
+            overlay = window_pane_scrollbar_overlay(wp, bctx.sb);
             sb_w = i64::from((*wp).scrollbar_style.width) + i64::from((*wp).scrollbar_style.pad);
+            // An overlay scrollbar is cut to the pane.
+            if overlay && sb_w > i64::from((*wp).sx) {
+                sb_w = i64::from((*wp).scrollbar_style.width).min(i64::from((*wp).sx));
+            }
         }
         if sb_w != 0 && bctx.sbp == PANE_SCROLLBARS_LEFT {
             sb_left = true;
         }
 
         redraw_mark_pane_inside(bctx, wp);
-        redraw_mark_pane_borders(bctx, wp, sb_w, sb_left);
-        redraw_mark_pane_scrollbar(bctx, wp, sb_w, sb_left);
+        redraw_mark_pane_borders(bctx, wp, if overlay { 0 } else { sb_w }, sb_left);
+        redraw_mark_pane_scrollbar(bctx, wp, sb_w, sb_left, overlay);
     }
 }
 
@@ -1306,6 +1323,8 @@ unsafe fn redraw_draw_scrollbar_span(
         let mut slgc = gc;
         slgc.fg = gc.bg;
         slgc.bg = gc.fg;
+        let mut pad_gc: grid_cell = zeroed();
+        tty_default_colours(&raw mut pad_gc, wp, null_mut());
 
         let sb_w = u64::try_from((*sb_style).width).unwrap_or(0);
         let sb_pad = u64::try_from((*sb_style).pad).unwrap_or(0);
@@ -1320,7 +1339,7 @@ unsafe fn redraw_draw_scrollbar_span(
                 off + i < sb_pad
             };
             if in_padding {
-                tty_cell(tty, &raw const GRID_DEFAULT_CELL, null());
+                tty_cell(tty, &raw const pad_gc, null());
                 continue;
             }
 

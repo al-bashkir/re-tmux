@@ -41,7 +41,7 @@ static OPTIONS_TABLE_CURSOR_STYLE_LIST: [&str; 7] = [
     "blinking-bar",
     "bar",
 ];
-static OPTIONS_TABLE_PANE_SCROLLBARS_LIST: [&str; 3] = ["off", "modal", "on"];
+static OPTIONS_TABLE_PANE_SCROLLBARS_LIST: [&str; 4] = ["off", "modal", "on", "auto-hide"];
 static OPTIONS_TABLE_PANE_SCROLLBARS_POSITION_LIST: [&str; 2] = ["right", "left"];
 static OPTIONS_TABLE_PANE_STATUS_LIST: [&str; 5] =
     ["off", "top", "bottom", "top-floating", "bottom-floating"];
@@ -270,7 +270,7 @@ macro_rules! options_table_window_hook {
     };
 }
 
-pub static OPTIONS_TABLE: [options_table_entry; 247] = [
+pub static OPTIONS_TABLE: [options_table_entry; 248] = [
     options_table_entry {
         name: "backspace",
         type_: options_table_type::OPTIONS_TABLE_KEY,
@@ -1695,7 +1695,18 @@ pub static OPTIONS_TABLE: [options_table_entry; 247] = [
         scope: OPTIONS_TABLE_WINDOW,
         choices: &OPTIONS_TABLE_PANE_SCROLLBARS_LIST,
         default_num: PANE_SCROLLBARS_OFF as i64,
-        text: c!("Pane scrollbar state."),
+        text: c!("Pane scrollbar state: off, on, modal, or auto-hide."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "pane-scrollbars-timeout",
+        type_: options_table_type::OPTIONS_TABLE_NUMBER,
+        scope: OPTIONS_TABLE_WINDOW,
+        minimum: 0,
+        maximum: i32::MAX as u32,
+        default_num: 500,
+        unit: c!("milliseconds"),
+        text: c!("Time before modal and auto-hide pane scrollbars disappear."),
         ..options_table_entry::const_default()
     },
     options_table_entry {

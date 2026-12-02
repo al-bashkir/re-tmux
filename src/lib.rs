@@ -1358,6 +1358,8 @@ struct window_pane {
 
     sb_slider_y: u32,
     sb_slider_h: u32,
+    sb_auto_visible: bool,
+    sb_auto_timer: event,
 
     scrollbar_style: style,
 
@@ -1593,6 +1595,7 @@ enum pane_status {
 const PANE_SCROLLBARS_OFF: i32 = 0;
 const PANE_SCROLLBARS_MODAL: i32 = 1;
 const PANE_SCROLLBARS_ALWAYS: i32 = 2;
+const PANE_SCROLLBARS_AUTOHIDE: i32 = 3;
 
 /// Pane scrollbars position option.
 const PANE_SCROLLBARS_RIGHT: i32 = 0;

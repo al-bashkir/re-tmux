@@ -813,6 +813,7 @@ unsafe fn window_copy_scroll1(
             window_copy_search_marks(wme, null_mut(), (*data).searchregex, 1);
         }
         window_copy_update_selection(wme, 1, 0);
+        window_pane_scrollbar_show(wp, true);
         window_copy_redraw_screen(wme);
     }
 }
@@ -870,6 +871,7 @@ pub unsafe fn window_copy_pageup1(wme: *mut window_mode_entry, half_page: i32) {
             window_copy_search_marks(wme, null_mut(), (*data).searchregex, 1);
         }
         window_copy_update_selection(wme, 1, 0);
+        window_pane_scrollbar_show((*wme).wp, true);
         window_copy_redraw_screen(wme);
     }
 }
@@ -935,6 +937,7 @@ pub unsafe fn window_copy_pagedown1(
             window_copy_search_marks(wme, null_mut(), (*data).searchregex, 1);
         }
         window_copy_update_selection(wme, 1, 0);
+        window_pane_scrollbar_show((*wme).wp, true);
         window_copy_redraw_screen(wme);
 
         false
@@ -1885,6 +1888,7 @@ pub unsafe fn window_copy_cmd_history_bottom(
         let wme: *mut window_mode_entry = (*cs).wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let s: *mut screen = (*data).backing;
+        let old_oy = (*data).oy;
 
         let oy = screen_hsize(s) + (*data).cy - (*data).oy;
         if (*data).lineflag == line_sel::LINE_SEL_RIGHT_LEFT && oy == (*data).endsely {
@@ -1899,6 +1903,9 @@ pub unsafe fn window_copy_cmd_history_bottom(
             window_copy_search_marks(wme, null_mut(), (*data).searchregex, 1);
         }
         window_copy_update_selection(wme, 1, 0);
+        if (*data).oy != old_oy {
+            window_pane_scrollbar_show((*wme).wp, true);
+        }
         window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
     }
 }
@@ -1909,6 +1916,7 @@ pub unsafe fn window_copy_cmd_history_top(
     unsafe {
         let wme: *mut window_mode_entry = (*cs).wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
+        let old_oy = (*data).oy;
 
         let oy = screen_hsize((*data).backing) + (*data).cy - (*data).oy;
         if (*data).lineflag == line_sel::LINE_SEL_LEFT_RIGHT && oy == (*data).sely {
@@ -1923,6 +1931,9 @@ pub unsafe fn window_copy_cmd_history_top(
             window_copy_search_marks(wme, null_mut(), (*data).searchregex, 1);
         }
         window_copy_update_selection(wme, 1, 0);
+        if (*data).oy != old_oy {
+            window_pane_scrollbar_show((*wme).wp, true);
+        }
         window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
     }
 }
@@ -4164,6 +4175,7 @@ pub unsafe fn window_copy_scroll_to(
     unsafe {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let gd: *mut grid = (*(*data).backing).grid;
+        let old_oy = (*data).oy;
 
         (*data).cx = px;
 
@@ -4189,6 +4201,9 @@ pub unsafe fn window_copy_scroll_to(
             window_copy_search_marks(wme, null_mut(), (*data).searchregex, 1);
         }
         window_copy_update_selection(wme, 1, 0);
+        if (*data).oy != old_oy {
+            window_pane_scrollbar_show((*wme).wp, true);
+        }
         if !no_redraw {
             window_copy_redraw_screen(wme);
         }
@@ -5970,7 +5985,12 @@ pub unsafe fn window_copy_redraw_lines(wme: *mut window_mode_entry, py: u32, ny:
             return;
         }
 
-        screen_write_start_pane(&raw mut ctx, wp, null_mut());
+        // Under an overlay scrollbar the pane is redrawn by the scene, not written to the tty.
+        if window_pane_scrollbar_overlay_visible(wp) {
+            screen_write_start(&raw mut ctx, &raw mut (*data).screen);
+        } else {
+            screen_write_start_pane(&raw mut ctx, wp, null_mut());
+        }
         for i in py..(py + ny) {
             window_copy_write_line(wme, &raw mut ctx, i);
         }
@@ -7409,6 +7429,7 @@ pub unsafe fn window_copy_scroll_up(wme: *mut window_mode_entry, mut ny: u32) {
             return;
         }
         (*data).oy -= ny;
+        window_pane_scrollbar_show(wp, true);
 
         if !(*data).searchmark.is_null() && (*data).timeout == 0 {
             window_copy_search_marks(wme, null_mut(), (*data).searchregex, 1);
@@ -7447,7 +7468,11 @@ pub unsafe fn window_copy_scroll_up(wme: *mut window_mode_entry, mut ny: u32) {
             return;
         }
 
-        screen_write_start_pane(&raw mut ctx, wp, null_mut());
+        if window_pane_scrollbar_overlay_visible(wp) {
+            screen_write_start(&raw mut ctx, &raw mut (*data).screen);
+        } else {
+            screen_write_start_pane(&raw mut ctx, wp, null_mut());
+        }
         screen_write_cursormove(&raw mut ctx, 0, 0, 0);
         screen_write_deleteline(&raw mut ctx, ny, 8);
         window_copy_write_lines(wme, &raw mut ctx, screen_size_y(s) - ny, ny);
@@ -7490,6 +7515,7 @@ pub unsafe fn window_copy_scroll_down(wme: *mut window_mode_entry, mut ny: u32) 
             return;
         }
         (*data).oy += ny;
+        window_pane_scrollbar_show(wp, true);
 
         if !(*data).searchmark.is_null() && (*data).timeout == 0 {
             window_copy_search_marks(wme, null_mut(), (*data).searchregex, 1);
@@ -7523,7 +7549,11 @@ pub unsafe fn window_copy_scroll_down(wme: *mut window_mode_entry, mut ny: u32) 
             return;
         }
 
-        screen_write_start_pane(&raw mut ctx, wp, null_mut());
+        if window_pane_scrollbar_overlay_visible(wp) {
+            screen_write_start(&raw mut ctx, &raw mut (*data).screen);
+        } else {
+            screen_write_start_pane(&raw mut ctx, wp, null_mut());
+        }
         screen_write_cursormove(&raw mut ctx, 0, 0, 0);
         screen_write_insertline(&raw mut ctx, ny, 8);
         window_copy_write_lines(wme, &raw mut ctx, 0, ny);

@@ -1468,6 +1468,7 @@ pub unsafe fn options_push_changes(name: &str) {
                 | "pane-border-lines"
                 | "pane-border-status"
                 | "pane-scrollbars"
+                | "pane-scrollbars-timeout"
                 | "pane-scrollbars-position"
                 | "pane-scrollbars-style"
         ) {
@@ -1503,6 +1504,12 @@ pub unsafe fn options_push_changes(name: &str) {
         {
             for w in rb_foreach(&raw mut WINDOWS) {
                 layout_fix_panes(w.as_ptr(), null_mut());
+            }
+        }
+
+        if name == "pane-scrollbars" {
+            for wp in rb_foreach(&raw mut ALL_WINDOW_PANES).map(NonNull::as_ptr) {
+                window_pane_scrollbar_hide(wp);
             }
         }
 

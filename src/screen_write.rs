@@ -2379,6 +2379,11 @@ unsafe fn screen_write_collect_flush_scrolled(ctx: *mut screen_write_ctx) -> boo
             window_pane_scrollbar_redraw(wp);
             return false;
         }
+        // The scrolled lines would go under an overlay scrollbar: redraw the pane.
+        if !wp.is_null() && window_pane_scrollbar_overlay_visible(wp) {
+            (*wp).flags |= window_pane_flags::PANE_REDRAW;
+            return false;
+        }
 
         log_debug!(
             "screen_write_collect_flush_scrolled: scrolled {} (region {}-{})",

@@ -94,7 +94,7 @@ pub unsafe fn window_visible_ranges(
                 continue;
             }
 
-            let (sb_w, sb_pos) = if window_pane_show_scrollbar(wp, sb) {
+            let (sb_w, sb_pos) = if window_pane_scrollbar_reserve(wp, sb) {
                 (
                     (*wp).scrollbar_style.width + (*wp).scrollbar_style.pad,
                     sb_pos,
