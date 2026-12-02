@@ -2666,13 +2666,19 @@ pub unsafe fn format_cb_pane_unzoomed_height(ft: *mut format_tree) -> format_tab
             return format_table_type::None;
         }
         let mut sy = (*lc).g.sy;
+        let floating = (*lc).flags & LAYOUT_CELL_FLOATING != 0;
 
         let mut root = (*w).saved_layout_root;
         if root.is_null() {
             root = (*w).layout_root;
         }
-        let status: pane_status = pane_status::try_from(window_pane_get_pane_status(wp)).unwrap();
-        if !window_pane_is_floating(wp) && !root.is_null() && layout_add_horizontal_border(root, lc, status) && sy > 1 {
+        let status = if lc == (*wp).saved_layout_cell && !floating {
+            window_get_pane_status(w)
+        } else {
+            window_pane_get_pane_status(wp)
+        };
+        let status: pane_status = pane_status::try_from(status).unwrap();
+        if !floating && !root.is_null() && layout_add_horizontal_border(root, lc, status) && sy > 1 {
             sy -= 1;
         }
 
