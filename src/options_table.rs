@@ -294,7 +294,7 @@ macro_rules! options_table_after_hook {
     };
 }
 
-pub static OPTIONS_TABLE: [options_table_entry; 270] = [
+pub static OPTIONS_TABLE: [options_table_entry; 271] = [
     options_table_entry {
         name: "backspace",
         type_: options_table_type::OPTIONS_TABLE_KEY,
@@ -2080,6 +2080,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 270] = [
     options_table_after_hook!("show-messages"),
     options_table_after_hook!("show-options"),
     options_table_after_hook!("split-window"),
+    options_table_after_hook!("swap-window"),
     options_table_after_hook!("unbind-key"),
     options_table_hook!("alert-activity", "", "Run when a window has activity."),
     options_table_hook!(
