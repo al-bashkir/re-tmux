@@ -415,7 +415,7 @@ unsafe fn key_bindings_init_done(_item: *mut cmdq_item, _data: *mut c_void) -> c
 
 pub unsafe fn key_bindings_init() {
     #[rustfmt::skip]
-    static DEFAULTS: [&str; 307] = [
+    static DEFAULTS: [&str; 308] = [
         // Prefix keys.
         "bind -N 'Send the prefix key' C-b { send-prefix }",
         "bind -N 'Rotate through the panes' C-o { rotate-window }",
@@ -454,6 +454,7 @@ pub unsafe fn key_bindings_init() {
         "bind -N 'Spread panes out evenly' E { select-layout -E }",
         "bind -N 'Switch to the last client' L { switch-client -l }",
         "bind -N 'Clear the marked pane' M { select-pane -M }",
+        "bind -N 'Change the pane title' T { command-prompt -I'#T' { select-pane -T '%%' } }",
         "bind -N 'Enter copy mode' [ { copy-mode }",
         "bind -N 'Paste the most recent paste buffer' ] { paste-buffer -p }",
         "bind -N 'Create a new window' c { new-window }",
