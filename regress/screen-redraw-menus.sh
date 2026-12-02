@@ -103,6 +103,12 @@ compare menu-basic
 # Menu over a split: drawn on top of the pane border.
 setup 40 14
 $TMUX2 splitw -h "$C" || exit 1
+# Wait for the output of the new pane: it must not arrive after the menu.
+n=0
+while [ "$($TMUX2 capturep -p | grep -c MENU12)" != 1 ] && [ $n -lt 50 ]; do
+	sleep 0.2
+	n=$((n + 1))
+done
 menu -x8 -y9
 compare menu-over-split
 
