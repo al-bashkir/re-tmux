@@ -329,7 +329,15 @@ unsafe fn window_destroy(w: *mut window) {
             (*w).references
         );
 
-        window_unzoom(w, 0);
+        // Reset the zoom by hand: window_unzoom can fire events, which can release the last
+        // reference to the window and destroy it again.
+        if (*w).flags.intersects(window_flag::ZOOMED) {
+            (*w).flags &= !window_flag::ZOOMED;
+            for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+                (*wp).flags &= !window_pane_flags::PANE_ZOOMED;
+                (*wp).saved_layout_cell = null_mut();
+            }
+        }
         rb_remove(&raw mut WINDOWS, w);
 
         if !(*w).layout_root.is_null() {
