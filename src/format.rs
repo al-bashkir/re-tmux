@@ -2704,6 +2704,7 @@ pub unsafe fn format_cb_pane_unzoomed_width(ft: *mut format_tree) -> format_tabl
         }
 
         let mut lc = (*wp).saved_layout_cell;
+        let saved = !lc.is_null();
         if lc.is_null() {
             lc = (*wp).layout_cell;
         }
@@ -2712,7 +2713,11 @@ pub unsafe fn format_cb_pane_unzoomed_width(ft: *mut format_tree) -> format_tabl
         }
         let mut sx = (*lc).g.sx;
 
-        if window_pane_scrollbar_reserve(wp) {
+        if (saved
+            && !SCREEN_IS_ALTERNATE(&raw mut (*wp).base)
+            && (*(*wp).window).sb == PANE_SCROLLBARS_ALWAYS)
+            || (!saved && window_pane_scrollbar_reserve(wp))
+        {
             let sb_w = (*wp).scrollbar_style.width.max(1);
             let sb_pad = (*wp).scrollbar_style.pad.max(0);
             if i64::from(sx) - i64::from(sb_w) - i64::from(sb_pad) < i64::from(PANE_MINIMUM) {

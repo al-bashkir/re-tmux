@@ -1,7 +1,8 @@
 #!/bin/sh
 
 # display-panes zooms the window and hides the scrollbars while it is open:
-# the zoomed pane has the width of the window.
+# the zoomed pane has the width of the window, and the unzoomed width still
+# counts the scrollbar of the pane.
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -49,5 +50,6 @@ $TMUX display-panes -d 0 -t m:0.0 || fail "display-panes failed"
 wait_format m:0.0 '#{pane_mode}' panes-mode
 wait_format m:0.0 '#{window_zoomed_flag}' 1
 wait_format m:0.0 '#{pane_width}x#{pane_height}' 80x24
+wait_format m:0.0 '#{pane_unzoomed_width}x#{pane_unzoomed_height}' 37x24
 
 exit 0
