@@ -326,6 +326,49 @@ unsafe fn window_customize_write_value(
     }
 }
 
+/// Write how often a hook has fired and when it last fired.
+unsafe fn window_customize_write_hook_fire(
+    ctx: *mut screen_write_ctx,
+    cx: u32,
+    sx: u32,
+    sy: u32,
+    o: *mut options_entry,
+) -> bool {
+    unsafe {
+        let (fire_count, fire_time) = if !options_get_monitor_data(o).is_null() {
+            (hooks_monitor_get_fire_count(o), hooks_monitor_get_fire_time(o))
+        } else {
+            (options_get_fire_count(o), options_get_fire_time(o))
+        };
+        if fire_time != 0 {
+            let fire_time_string = format_pretty_time(fire_time, 0);
+            let ok = screen_write_text!(
+                ctx,
+                cx,
+                sx,
+                sy,
+                0,
+                &raw const GRID_DEFAULT_CELL,
+                "This hook has been fired {} times, last {}.",
+                fire_count,
+                _s(fire_time_string),
+            );
+            free_(fire_time_string);
+            return ok;
+        }
+        screen_write_text!(
+            ctx,
+            cx,
+            sx,
+            sy,
+            0,
+            &raw const GRID_DEFAULT_CELL,
+            "This hook has been fired {} times.",
+            fire_count,
+        )
+    }
+}
+
 unsafe fn window_customize_free_item(item: *mut window_customize_itemdata) {
     unsafe {
         free_((*item).table);
@@ -1305,6 +1348,24 @@ unsafe fn window_customize_draw_option(
             if !oe.is_null() && (*oe).flags & OPTIONS_TABLE_IS_ARRAY != 0 {
                 if is_hook {
                     if array_key.is_none() {
+                        if !screen_write_text!(
+                            ctx,
+                            cx,
+                            sx,
+                            sy - ((*s).cy - cy),
+                            0,
+                            &raw const GRID_DEFAULT_CELL,
+                            "This is an array hook.",
+                        ) {
+                            break 'out;
+                        }
+                        window_customize_write_hook_fire(
+                            ctx,
+                            cx,
+                            sx,
+                            sy - ((*s).cy - cy),
+                            o,
+                        );
                         break 'out;
                     }
                 } else if let Some(array_key) = &array_key {
@@ -1360,6 +1421,11 @@ unsafe fn window_customize_draw_option(
                 },
                 format_args!("{}{}{}", _s(value), _s(space), _s(unit)),
             ) {
+                break 'out;
+            }
+            if (is_hook || is_monitor || is_user_hook)
+                && !window_customize_write_hook_fire(ctx, cx, sx, sy - ((*s).cy - cy), o)
+            {
                 break 'out;
             }
             if oe.is_null() || (*oe).type_ == options_table_type::OPTIONS_TABLE_STRING {
