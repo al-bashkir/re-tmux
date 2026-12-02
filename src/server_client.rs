@@ -18,11 +18,6 @@ use crate::{
 };
 use crate::options_::*;
 
-/// Compare client windows.
-pub fn server_client_window_cmp(cw1: &client_window, cw2: &client_window) -> std::cmp::Ordering {
-    cw1.window.cmp(&cw2.window)
-}
-
 /// Number of attached clients.
 pub unsafe fn server_client_how_many() -> u32 {
     unsafe {
@@ -266,7 +261,6 @@ pub unsafe fn server_client_create(fd: i32) -> *mut client {
         (*c).out_fd = -1;
 
         (*c).queue = cmdq_new().as_ptr();
-        rb_init(&raw mut (*c).windows);
         rb_init(&raw mut (*c).files);
 
         (*c).tty.sx = 80;
@@ -490,10 +484,6 @@ pub unsafe fn server_client_lost(c: *mut client) {
         for cf in rb_foreach(&raw mut (*c).files).map(NonNull::as_ptr) {
             (*cf).error = libc::EINTR;
             file_fire_done(cf);
-        }
-        for cw in rb_foreach(&raw mut (*c).windows).map(NonNull::as_ptr) {
-            rb_remove(&raw mut (*c).windows, cw);
-            free_(cw);
         }
 
         tailq_remove(&raw mut CLIENTS, c);
@@ -2264,7 +2254,7 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
     unsafe {
         let tty = &raw mut (*c).tty;
         let w = (*(*(*c).session).curw).window;
-        let wp = server_client_get_pane(c);
+        let wp = (*w).active;
         let mut s = null_mut();
         let oo = (*(*c).session).options;
         let mut mode = mode_flag::empty();
@@ -3349,8 +3339,6 @@ pub unsafe fn server_client_set_flags(c: *mut client, flags: *const u8) {
                 flag = client_flag::READONLY;
             } else if streq_(next, "ignore-size") {
                 flag = client_flag::IGNORESIZE;
-            } else if streq_(next, "active-pane") {
-                flag = client_flag::ACTIVEPANE;
             } else if streq_(next, "no-detach-on-destroy") {
                 flag = client_flag::NO_DETACH_ON_DESTROY;
             }
@@ -3424,9 +3412,6 @@ pub unsafe fn server_client_get_flags(c: *mut client) -> *const u8 {
         if (*c).flags.intersects(client_flag::READONLY) {
             strlcat((&raw mut S).cast(), c!("read-only,"), SIZEOF_S);
         }
-        if (*c).flags.intersects(client_flag::ACTIVEPANE) {
-            strlcat((&raw mut S).cast(), c!("active-pane,"), SIZEOF_S);
-        }
         if (*c).flags.intersects(client_flag::SUSPENDED) {
             strlcat((&raw mut S).cast(), c!("suspended,"), SIZEOF_S);
         }
@@ -3440,85 +3425,10 @@ pub unsafe fn server_client_get_flags(c: *mut client) -> *const u8 {
     }
 }
 
-/// Get client window.
-pub unsafe fn server_client_get_client_window(c: *mut client, id: u32) -> *mut client_window {
-    unsafe {
-        let mut cw: client_window = client_window {
-            window: id,
-            ..zeroed()
-        };
-
-        rb_find(&raw mut (*c).windows, &raw mut cw)
-    }
-}
-
-/// Add client window.
-pub unsafe fn server_client_add_client_window(c: *mut client, id: u32) -> NonNull<client_window> {
-    unsafe {
-        if let Some(cw) = NonNull::new(server_client_get_client_window(c, id)) {
-            cw
-        } else {
-            let cw: &mut client_window = xcalloc1();
-            cw.window = id;
-            rb_insert(&raw mut (*c).windows, cw);
-            NonNull::new(cw).unwrap()
-        }
-    }
-}
-
-/// Get client active pane.
-pub unsafe fn server_client_get_pane(c: *mut client) -> *mut window_pane {
-    unsafe {
-        let s = (*c).session;
-
-        if s.is_null() {
-            return null_mut();
-        }
-
-        let w = (*(*s).curw).window;
-        if !(*w).modal.is_null() {
-            return (*w).modal;
-        }
-        if !(*c).flags.intersects(client_flag::ACTIVEPANE) {
-            return (*w).active;
-        }
-        let cw = server_client_get_client_window(c, (*w).id);
-        if cw.is_null() {
-            return (*w).active;
-        }
-        (*cw).pane
-    }
-}
-
-// Set client active pane.
-pub unsafe fn server_client_set_pane(c: *mut client, wp: *mut window_pane) {
-    unsafe {
-        let s = (*c).session;
-
-        if s.is_null() {
-            return;
-        }
-        if !(*(*wp).window).modal.is_null() && wp != (*(*wp).window).modal {
-            return;
-        }
-
-        let cw = server_client_add_client_window(c, (*(*(*s).curw).window).id).as_ptr();
-        (*cw).pane = wp;
-        // log_debug("%s pane now %%%u", (*c).name, (*wp).id);
-    }
-}
-
-/// Remove pane from client lists.
+/// Remove pane from client state.
 pub unsafe fn server_client_remove_pane(wp: *mut window_pane) {
     unsafe {
-        let w = (*wp).window;
-
         for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
-            let cw = server_client_get_client_window(c, (*w).id);
-            if !cw.is_null() && (*cw).pane == wp {
-                rb_remove(&raw mut (*c).windows, cw);
-                free_(cw);
-            }
             if (*c).tty.mouse_last_pane == (*wp).id as i32 {
                 (*c).tty.mouse_last_pane = -1;
                 (*c).tty.mouse_drag_update = None;
@@ -3574,7 +3484,7 @@ pub unsafe fn server_client_print(c: *mut client, parse: i32, evb: *mut evbuffer
                 break 'out;
             }
 
-            let wp = server_client_get_pane(c);
+            let wp = (*(*(*(*c).session).curw).window).active;
             let wme = tailq_first(&raw mut (*wp).modes);
             if wme.is_null() || !std::ptr::eq((*wme).mode, &raw const WINDOW_VIEW_MODE) {
                 window_pane_set_mode(

@@ -75,8 +75,8 @@ pub unsafe fn cmd_run_shell_print(job: *mut job, msg: *const u8) {
                 cmdq_print!((*cdata).item, "{}", _s(msg));
                 return;
             }
-            if !(*cdata).item.is_null() && !(*cdata).client.is_null() {
-                wp = server_client_get_pane((*cdata).client);
+            if !(*cdata).client.is_null() && !(*(*cdata).client).session.is_null() {
+                wp = (*(*(*(*(*cdata).client).session).curw).window).active;
             }
             if wp.is_null() && cmd_find_from_nothing(&raw mut fs, cmd_find_flags::empty()) == 0 {
                 wp = fs.wp;

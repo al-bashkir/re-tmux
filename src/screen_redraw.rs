@@ -1566,7 +1566,7 @@ unsafe fn redraw_set_draw_context<'a>(
         redraw_draw_ctx {
             c,
             scene,
-            active: server_client_get_pane(c),
+            active: (*(*(*s).curw).window).active,
             marked,
             status_lines: status_line_size(c),
             pane_lines: pane_lines::PANE_LINES_SINGLE,

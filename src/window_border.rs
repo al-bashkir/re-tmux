@@ -93,7 +93,7 @@ pub unsafe fn window_pane_get_border_style(
     unsafe {
         let s = (*c).session;
 
-        let (flag, saved, option) = if wp == server_client_get_pane(c) {
+        let (flag, saved, option) = if wp == (*(*(*s).curw).window).active {
             (
                 &raw mut (*wp).active_border_gc_set,
                 &raw mut (*wp).active_border_gc,

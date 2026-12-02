@@ -912,7 +912,7 @@ pub unsafe fn cmd_find_from_client(
             if !(*c).session.is_null() {
                 cmd_find_clear_state(fs, flags);
 
-                (*fs).wp = server_client_get_pane(c);
+                (*fs).wp = (*(*(*(*c).session).curw).window).active;
                 if (*fs).wp.is_null() {
                     cmd_find_from_session(fs, (*c).session, flags);
                     return 0;

@@ -1129,7 +1129,7 @@ pub unsafe fn tty_window_offset1(
     unsafe {
         let c = (*tty).client;
         let w = (*(*(*c).session).curw).window;
-        let wp = server_client_get_pane(c);
+        let wp = (*w).active;
         let cx: u32;
         let cy: u32;
 

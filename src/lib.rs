@@ -2420,23 +2420,6 @@ struct client_file {
 type client_files = rb_head<client_file>;
 RB_GENERATE!(client_files, client_file, entry, discr_entry, file_cmp);
 
-// Client window.
-#[repr(C)]
-struct client_window {
-    window: u32,
-    pane: *mut window_pane,
-
-    entry: rb_entry<client_window>,
-}
-type client_windows = rb_head<client_window>;
-RB_GENERATE!(
-    client_windows,
-    client_window,
-    entry,
-    discr_entry,
-    server_client_window_cmp
-);
-
 /// Visible range array element.
 #[derive(Copy, Clone)]
 struct visible_range {
@@ -2532,9 +2515,7 @@ bitflags::bitflags! {
         const STARTSERVER        = 0x0010000000u64;
         const REDRAWMENU         = 0x0020000000u64;
         const NOFORK           = 0x0040000000u64;
-        // C 3.8 uses 0x80000000 here; ACTIVEPANE (removed in 1ce000062a) still has that bit.
-        const REDRAWSCROLLBARS   = 0x4000000000000u64;
-        const ACTIVEPANE        = 0x0080000000u64;
+        const REDRAWSCROLLBARS   = 0x0080000000u64;
         const CONTROL_PAUSEAFTER = 0x0100000000u64;
         const CONTROL_WAITEXIT   = 0x0200000000u64;
         const WINDOWSIZECHANGED  = 0x0400000000u64;
@@ -2588,8 +2569,6 @@ struct client {
     peer: *mut tmuxpeer,
     user: *const u8,
     queue: *mut cmdq_list,
-
-    windows: client_windows,
 
     control_state: *mut control_state,
     pause_age: c_uint,
