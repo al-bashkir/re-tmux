@@ -350,7 +350,11 @@ pub unsafe fn menu_key_cb(c: *mut client, data: *mut c_void, mut event: *mut key
 
         'chosen: {
             if KEYC_IS_MOUSE((*event).key) {
-                if (*md).flags.intersects(menu_flags::MENU_NOMOUSE) {
+                // A mouse move with no button held reports as a release, so treat it as
+                // highlight-only: it must never select or close the menu, otherwise a menu opened
+                // without a button already down (such as a submenu opened from another menu) would
+                // vanish as soon as the mouse moved over it.
+                let move_ = MOUSE_DRAG((*m).b) && MOUSE_RELEASE((*m).b);                if (*md).flags.intersects(menu_flags::MENU_NOMOUSE) {
                     if MOUSE_BUTTONS((*m).b) != MOUSE_BUTTON_1 {
                         return 1;
                     }
@@ -362,7 +366,7 @@ pub unsafe fn menu_key_cb(c: *mut client, data: *mut c_void, mut event: *mut key
                     || (*m).y > (*md).py + 1 + count as u32 - 1
                 {
                     if !(*md).flags.intersects(menu_flags::MENU_STAYOPEN) {
-                        if MOUSE_RELEASE((*m).b) {
+                        if !move_ && MOUSE_RELEASE((*m).b) {
                             return 1;
                         }
                     } else if !MOUSE_RELEASE((*m).b) && !MOUSE_WHEEL((*m).b) && !MOUSE_DRAG((*m).b)
@@ -376,7 +380,7 @@ pub unsafe fn menu_key_cb(c: *mut client, data: *mut c_void, mut event: *mut key
                     return 0;
                 }
                 if !(*md).flags.intersects(MENU_STAYOPEN) {
-                    if MOUSE_RELEASE((*m).b) {
+                    if !move_ && MOUSE_RELEASE((*m).b) {
                         break 'chosen;
                     }
                 } else if !MOUSE_WHEEL((*m).b) && !MOUSE_DRAG((*m).b) {
@@ -642,6 +646,10 @@ pub unsafe fn menu_prepare(
         if py + (*menu).items.len() as u32 + 2 > (*c).tty.sy {
             py = (*c).tty.sy - (*menu).items.len() as u32 - 2;
         }
+
+        // Remember where this menu is so -x/-y L can reuse the position.
+        (*c).menu_last_px = px;
+        (*c).menu_last_py = py;
 
         if lines == box_lines::BOX_LINES_DEFAULT {
             lines =

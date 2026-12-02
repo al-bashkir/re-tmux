@@ -2633,6 +2633,9 @@ struct client {
     overlay_data: *mut c_void,
     overlay_timer: event,
 
+    menu_last_px: c_uint,
+    menu_last_py: c_uint,
+
     files: client_files,
     source_file_depth: c_uint,
 

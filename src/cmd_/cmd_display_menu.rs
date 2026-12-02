@@ -122,6 +122,10 @@ unsafe fn cmd_display_menu_get_position(
             format_add!(ft, "popup_mouse_y", "{}", (*event).m.y);
         }
 
+        // Position of the previous menu, for -x/-y L.
+        format_add!(ft, "popup_last_x", "{}", (*tc).menu_last_px);
+        format_add!(ft, "popup_last_y", "{}", (*tc).menu_last_py.wrapping_add(h));
+
         // If there are any status lines, add this window position and the
         // status line position.
         let mut top = status_at_line(tc);
@@ -257,6 +261,8 @@ unsafe fn cmd_display_menu_get_position(
             xp = c!("#{popup_pane_left}");
         } else if streq_(xp, "M") {
             xp = c!("#{popup_mouse_centre_x}");
+        } else if streq_(xp, "L") {
+            xp = c!("#{popup_last_x}");
         } else if streq_(xp, "W") {
             xp = c!("#{popup_window_status_line_x}");
         }
@@ -286,6 +292,8 @@ unsafe fn cmd_display_menu_get_position(
             yp = c!("#{popup_pane_bottom}");
         } else if streq_(yp, "M") {
             yp = c!("#{popup_mouse_top}");
+        } else if streq_(yp, "L") {
+            yp = c!("#{popup_last_y}");
         } else if streq_(yp, "S") {
             yp = c!("#{popup_status_line_y}");
         } else if streq_(yp, "W") {
