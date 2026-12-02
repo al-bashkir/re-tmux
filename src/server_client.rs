@@ -525,6 +525,8 @@ pub unsafe fn server_client_lost(c: *mut client) {
         free_((*c).title);
         free_((*c).path);
         free_((*c).cwd.cast_mut()); // TODO cast away const
+        free_((*c).exit_session);
+        free_((*c).exit_message);
 
         evtimer_del(&raw mut (*c).repeat_timer);
         evtimer_del(&raw mut (*c).click_timer);
@@ -2648,8 +2650,6 @@ pub unsafe fn server_client_check_exit(c: *mut client, force: i32) {
                 );
             }
         }
-        free_((*c).exit_session);
-        free_((*c).exit_message);
     }
 }
 
