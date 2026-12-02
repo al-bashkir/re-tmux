@@ -1877,9 +1877,80 @@ pub unsafe fn grid_line_length(gd: *mut grid, py: u32) -> u32 {
     }
 }
 
+/// Join the names of the flags that are set, or give NONE.
+fn grid_flags_string(names: &[(bool, &str)]) -> String {
+    let list: Vec<&str> = names.iter().filter(|(set, _)| *set).map(|(_, name)| *name).collect();
+    if list.is_empty() { "NONE".to_string() } else { list.join(",") }
+}
+
+/// Line flags to string.
+pub fn grid_line_flags_string(flags: grid_line_flag) -> String {
+    grid_flags_string(&[
+        (flags.intersects(grid_line_flag::WRAPPED), "WRAPPED"),
+        (flags.intersects(grid_line_flag::EXTENDED), "EXTENDED"),
+        (flags.intersects(grid_line_flag::DEAD), "DEAD"),
+        (flags.intersects(grid_line_flag::START_PROMPT), "START_PROMPT"),
+        (flags.intersects(grid_line_flag::START_OUTPUT), "START_OUTPUT"),
+        (flags.intersects(grid_line_flag::HYPERLINK), "HYPERLINK"),
+    ])
+}
+
+/// Cell flags to string.
+pub fn grid_cell_flags_string(flags: grid_flag) -> String {
+    grid_flags_string(&[
+        (flags.intersects(grid_flag::FG256), "FG256"),
+        (flags.intersects(grid_flag::BG256), "BG256"),
+        (flags.intersects(grid_flag::PADDING), "PADDING"),
+        (flags.intersects(grid_flag::EXTENDED), "EXTENDED"),
+        (flags.intersects(grid_flag::SELECTED), "SELECTED"),
+        (flags.intersects(grid_flag::CLEARED), "CLEARED"),
+        (flags.intersects(grid_flag::TAB), "TAB"),
+        (flags.intersects(grid_flag::NOPALETTE), "NOPALETTE"),
+    ])
+}
+
+/// Cell attributes to string.
+pub fn grid_cell_attr_string(attr: grid_attr) -> String {
+    grid_flags_string(&[
+        (attr.intersects(grid_attr::GRID_ATTR_CHARSET), "CHARSET"),
+        (attr.intersects(grid_attr::GRID_ATTR_BRIGHT), "BRIGHT"),
+        (attr.intersects(grid_attr::GRID_ATTR_DIM), "DIM"),
+        (attr.intersects(grid_attr::GRID_ATTR_UNDERSCORE), "UNDERSCORE"),
+        (attr.intersects(grid_attr::GRID_ATTR_BLINK), "BLINK"),
+        (attr.intersects(grid_attr::GRID_ATTR_REVERSE), "REVERSE"),
+        (attr.intersects(grid_attr::GRID_ATTR_HIDDEN), "HIDDEN"),
+        (attr.intersects(grid_attr::GRID_ATTR_ITALICS), "ITALICS"),
+        (attr.intersects(grid_attr::GRID_ATTR_STRIKETHROUGH), "STRIKETHROUGH"),
+        (attr.intersects(grid_attr::GRID_ATTR_UNDERSCORE_2), "UNDERSCORE_2"),
+        (attr.intersects(grid_attr::GRID_ATTR_UNDERSCORE_3), "UNDERSCORE_3"),
+        (attr.intersects(grid_attr::GRID_ATTR_UNDERSCORE_4), "UNDERSCORE_4"),
+        (attr.intersects(grid_attr::GRID_ATTR_UNDERSCORE_5), "UNDERSCORE_5"),
+        (attr.intersects(grid_attr::GRID_ATTR_OVERLINE), "OVERLINE"),
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flag_strings_list_the_set_flags_in_order() {
+        assert_eq!(grid_line_flags_string(grid_line_flag::empty()), "NONE");
+        assert_eq!(
+            grid_line_flags_string(grid_line_flag::HYPERLINK | grid_line_flag::WRAPPED),
+            "WRAPPED,HYPERLINK"
+        );
+        assert_eq!(grid_cell_flags_string(grid_flag::empty()), "NONE");
+        assert_eq!(
+            grid_cell_flags_string(grid_flag::TAB | grid_flag::FG256 | grid_flag::CLEARED),
+            "FG256,CLEARED,TAB"
+        );
+        assert_eq!(grid_cell_attr_string(grid_attr::empty()), "NONE");
+        assert_eq!(
+            grid_cell_attr_string(grid_attr::GRID_ATTR_OVERLINE | grid_attr::GRID_ATTR_CHARSET),
+            "CHARSET,OVERLINE"
+        );
+    }
 
     /// A wrapped line followed only by empty wrapped lines has nothing to join.
     #[test]

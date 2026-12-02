@@ -19,8 +19,8 @@ pub static CMD_CAPTURE_PANE_ENTRY: cmd_entry = cmd_entry {
     name: "capture-pane",
     alias: Some("capturep"),
 
-    args: args_parse::new("ab:CeE:FHJLMNpPqS:Tt:", 0, 0, None),
-    usage: "[-aCeFHJLMNpPqT] [-b buffer-name] [-E end-line] [-S start-line] [-t target-pane]",
+    args: args_parse::new("ab:CeE:FHJLMNpPqRS:Tt:", 0, 0, None),
+    usage: "[-aCeFHJLMNpPqRT] [-b buffer-name] [-E end-line] [-S start-line] [-t target-pane]",
 
     source: cmd_entry_flag::zeroed(),
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
@@ -57,6 +57,111 @@ unsafe fn cmd_capture_pane_append(
         buf = xrealloc_(buf, *len + linelen + 1).as_ptr();
         memcpy_(buf.add(*len), line, linelen);
         *len += linelen;
+        buf
+    }
+}
+
+/// One cell of the raw grid output.
+unsafe fn cmd_capture_pane_cell(s: *mut screen, xx: u32, yy: u32) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+
+    unsafe {
+        let gd = (*s).grid;
+        let mut gc: grid_cell = zeroed();
+        grid_get_cell(gd, xx, yy, &raw mut gc);
+
+        // The data stops at a NUL byte, as a C string would.
+        let data = gc.data.initialized_slice();
+        let data = &data[..data.iter().position(|&b| b == 0).unwrap_or(data.len())];
+        let mut vis = Vec::new();
+        utf8_strvis_(
+            &mut vis,
+            data.as_ptr(),
+            data.len(),
+            vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE | vis_flags::VIS_TAB | vis_flags::VIS_NL,
+        );
+
+        let mut uri: *const u8 = null();
+        let mut iid: *const u8 = null();
+        let (link, linkid) = if gc.link != 0
+            && !(*s).hyperlinks.is_null()
+            && hyperlinks_get((*s).hyperlinks, gc.link, &raw mut uri, &raw mut iid, null_mut())
+        {
+            let linkid = if !iid.is_null() && *iid != b'\0' {
+                cstr_to_os(iid).as_bytes().to_vec()
+            } else {
+                b"NONE".to_vec()
+            };
+            (cstr_to_os(uri).as_bytes().to_vec(), linkid)
+        } else {
+            (b"NONE".to_vec(), b"NONE".to_vec())
+        };
+
+        let mut flags = gc.flags;
+        if gc.fg & COLOUR_FLAG_256 != 0 {
+            flags |= grid_flag::FG256;
+        }
+        if gc.bg & COLOUR_FLAG_256 != 0 {
+            flags |= grid_flag::BG256;
+        }
+
+        let mut line = format!(
+            "\t\tC {yy},{xx} data=({},{},",
+            gc.data.width, gc.data.size
+        )
+        .into_bytes();
+        line.extend_from_slice(&vis);
+        line.extend_from_slice(
+            format!(
+                ") flags={}[{:x}] attr={}[{:x}] fg={}[{:x}] bg={}[{:x}] us={}[{:x}] link=",
+                grid_cell_flags_string(flags),
+                flags.bits(),
+                grid_cell_attr_string(gc.attr),
+                gc.attr.bits(),
+                colour_tostring(gc.fg),
+                gc.fg,
+                colour_tostring(gc.bg),
+                gc.bg,
+                colour_tostring(gc.us),
+                gc.us,
+            )
+            .as_bytes(),
+        );
+        line.extend_from_slice(&link);
+        line.extend_from_slice(b" linkid=");
+        line.extend_from_slice(&linkid);
+        line.push(b'\n');
+        line
+    }
+}
+
+/// The raw grid of a pane, for debugging and regression tests.
+unsafe fn cmd_capture_pane_grid(wp: *mut window_pane, len: *mut usize) -> *mut u8 {
+    unsafe {
+        let s = &raw mut (*wp).base;
+        let gd = (*s).grid;
+        let mut buf = xstrdup(c!("")).as_ptr();
+
+        let line = format!("G {}x{} ({}/{})\n", (*gd).sx, (*gd).sy, (*gd).hsize, (*gd).hlimit);
+        buf = cmd_capture_pane_append(buf, len, line.as_ptr(), line.len());
+
+        for yy in 0..(*gd).hsize + (*gd).sy {
+            let gl = grid_get_line(gd, yy);
+            let p = if yy < (*gd).hsize { "-".to_string() } else { (yy - (*gd).hsize).to_string() };
+            let line = format!(
+                "\tL {yy} ({p}) flags={}[{:x}] {}/{}\n",
+                grid_line_flags_string((*gl).flags),
+                (*gl).flags.bits(),
+                (*gl).cellused,
+                (*gl).cellsize,
+            );
+            buf = cmd_capture_pane_append(buf, len, line.as_ptr(), line.len());
+
+            for xx in 0..(*gd).sx {
+                let line = cmd_capture_pane_cell(s, xx, yy);
+                buf = cmd_capture_pane_append(buf, len, line.as_ptr(), line.len());
+            }
+        }
         buf
     }
 }
@@ -338,7 +443,9 @@ unsafe fn cmd_capture_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         }
 
         let mut len = 0;
-        let buf = if args_has(args, 'P') && !args_has(args, 'H') {
+        let buf = if args_has(args, 'R') {
+            cmd_capture_pane_grid(wp, &raw mut len)
+        } else if args_has(args, 'P') && !args_has(args, 'H') {
             cmd_capture_pane_pending(args, wp, &raw mut len)
         } else {
             cmd_capture_pane_history(args, item, wp, &raw mut len)
