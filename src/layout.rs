@@ -1910,23 +1910,22 @@ pub unsafe fn layout_remove_tile(w: *mut window, lc: *mut layout_cell) -> i32 {
 }
 
 /// Inserts a cell back into the tiled layout by taking half the space from its nearest neighbour.
-/// Return 1, or 0 if there is no space.
-#[expect(dead_code, reason = "join-pane of a floating pane (fa2c9f45, a later commit) is the first caller")]
+/// Return 0, or -1 if the cell is tiled already or there is no space.
 pub unsafe fn layout_insert_tile(w: *mut window, lc: *mut layout_cell) -> i32 {
     unsafe {
         if lc.is_null() {
             fatalx("layout cell cannot be null when tiling");
         }
 
-        let lcparent = (*lc).parent;
-        if (*lc).flags & LAYOUT_CELL_FLOATING != 0 {
-            return 1;
+        if layout_cell_is_tiled(lc) {
+            return -1;
         }
 
+        let lcparent = (*lc).parent;
         if lcparent.is_null() {
             // Only pane in the layout.
             layout_set_size(lc, (*w).sx, (*w).sy, 0, 0);
-            return 1;
+            return 0;
         }
 
         let mut type_ = (*lcparent).type_;
@@ -1946,7 +1945,7 @@ pub unsafe fn layout_insert_tile(w: *mut window, lc: *mut layout_cell) -> i32 {
             // to check for space.
             let lctiled = layout_cell_get_first_tiled(lcneighbour);
             if lctiled.is_null() || !layout_split_check_space((*lctiled).wp, lcneighbour, type_) {
-                return 0;
+                return -1;
             }
             let (size1, size2, _) = layout_split_sizes(lcneighbour, -1, false, type_);
             layout_resize_set_size(w, lc, type_, size1);
@@ -1963,7 +1962,7 @@ pub unsafe fn layout_insert_tile(w: *mut window, lc: *mut layout_cell) -> i32 {
         };
         layout_resize_set_size(w, lc, type_, size1);
 
-        1
+        0
     }
 }
 

@@ -361,6 +361,50 @@ unsafe fn cmd_join_pane_zindex(
     }
 }
 
+/// Put a floating pane in the tiled layout again (join-pane with the same source and target).
+unsafe fn cmd_join_pane_tile(
+    item: *mut cmdq_item,
+    args: *mut args,
+    w: *mut window,
+    wp: *mut window_pane,
+) -> cmd_retval {
+    unsafe {
+        let lc = (*wp).layout_cell;
+
+        if !window_pane_is_floating(wp) {
+            cmdq_error!(item, "pane is not floating");
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+        if (*w).flags.intersects(window_flag::ZOOMED) {
+            cmdq_error!(item, "can't tile a pane while window is zoomed");
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+
+        (*lc).saved_sx = (*lc).sx;
+        (*lc).saved_sy = (*lc).sy;
+        (*lc).saved_xoff = (*lc).xoff;
+        (*lc).saved_yoff = (*lc).yoff;
+        if layout_insert_tile(w, lc) != 0 {
+            cmdq_error!(item, "no space for a new pane");
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+        (*lc).flags &= !LAYOUT_CELL_FLOATING;
+
+        tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+        tailq_insert_tail::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+
+        if !args_has(args, 'd') {
+            window_set_active_pane(w, wp, 1);
+        }
+        layout_fix_offsets(w);
+        layout_fix_panes(w, null_mut());
+        notify_window(c"window-layout-changed", w);
+        server_redraw_window(w);
+
+        cmd_retval::CMD_RETURN_NORMAL
+    }
+}
+
 unsafe fn cmd_join_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
     unsafe {
         let args = cmd_get_args(self_);
@@ -405,6 +449,9 @@ unsafe fn cmd_join_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
         server_unzoom_window(src_w);
 
         if src_wp == dst_wp {
+            if window_pane_is_floating(src_wp) {
+                return cmd_join_pane_tile(item, args, src_w, src_wp);
+            }
             cmdq_error!(item, "source and target panes must be different");
             return cmd_retval::CMD_RETURN_ERROR;
         }
