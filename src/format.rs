@@ -2165,6 +2165,52 @@ pub unsafe fn format_cb_synchronized_output_flag(ft: *mut format_tree) -> format
     }
 }
 
+/// Callback for `pane_private_modes`: the DEC private modes that are on, in table order.
+pub unsafe fn format_cb_pane_private_modes(ft: *mut format_tree) -> format_table_type {
+    const TABLE: [(mode_flag, u32); 14] = [
+        (mode_flag::MODE_KCURSOR, 1),           // DECCKM
+        (mode_flag::MODE_ORIGIN, 6),            // DECOM
+        (mode_flag::MODE_WRAP, 7),              // DECAWM
+        (mode_flag::MODE_CURSOR_BLINKING, 12),  // cursor blinking
+        (mode_flag::MODE_CURSOR, 25),           // DECTCEM
+        (mode_flag::MODE_MOUSE_STANDARD, 1000), // mouse normal tracking
+        (mode_flag::MODE_MOUSE_BUTTON, 1002),   // mouse button tracking
+        (mode_flag::MODE_MOUSE_ALL, 1003),      // mouse any tracking
+        (mode_flag::MODE_FOCUSON, 1004),        // focus reporting
+        (mode_flag::MODE_MOUSE_UTF8, 1005),     // mouse: UTF-8
+        (mode_flag::MODE_MOUSE_SGR, 1006),      // mouse: SGR
+        (mode_flag::MODE_BRACKETPASTE, 2004),   // bracketed paste
+        (mode_flag::MODE_SYNC, 2026),           // synchronized output
+        (mode_flag::MODE_THEME_UPDATES, 2031),  // theme update notifications
+    ];
+
+    unsafe {
+        if (*ft).wp.is_null() {
+            return format_table_type::None;
+        }
+        let mode = (*(*ft).wp).base.mode;
+
+        let mut value = String::new();
+        for (flag, number) in TABLE {
+            if !mode.contains(flag) {
+                continue;
+            }
+            // Only report cursor blinking when set by the application, not when it comes from
+            // the cursor-style option.
+            if flag == mode_flag::MODE_CURSOR_BLINKING
+                && !mode.contains(mode_flag::MODE_CURSOR_BLINKING_SET)
+            {
+                continue;
+            }
+            if !value.is_empty() {
+                value.push(',');
+            }
+            value.push_str(&number.to_string());
+        }
+        value.into()
+    }
+}
+
 /// Callback for `pane_active`.
 pub unsafe fn format_cb_pane_active(ft: *mut format_tree) -> format_table_type {
     unsafe {
@@ -3717,6 +3763,7 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("pane_pid", format_cb_pane_pid),
     format_table_entry::new("pane_pipe", format_cb_pane_pipe),
     format_table_entry::new("pane_pipe_pid", format_cb_pane_pipe_pid),
+    format_table_entry::new("pane_private_modes", format_cb_pane_private_modes),
     format_table_entry::new("pane_right", format_cb_pane_right),
     format_table_entry::new("pane_search_string", format_cb_pane_search_string),
     format_table_entry::new("pane_start_command", format_cb_start_command),
