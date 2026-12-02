@@ -1878,7 +1878,11 @@ pub unsafe fn redraw_screen(c: *mut client) {
         let mut flags = 0;
 
         if (*c).flags.intersects(client_flag::REDRAWWINDOW) {
-            redraw_draw(c, null_mut(), REDRAW_ALL);
+            if (*c).flags.intersects(client_flag::REDRAWOVERLAY) {
+                redraw_draw(c, null_mut(), REDRAW_ALL);
+            } else {
+                redraw_draw(c, null_mut(), REDRAW_ALL & !REDRAW_OVERLAY);
+            }
         } else {
             if (*c).flags.intersects(client_flag::REDRAWBORDERS) {
                 flags |= REDRAW_PANE_BORDER | REDRAW_PANE_STATUS;
