@@ -1194,6 +1194,7 @@ unsafe fn window_panes_run_command(data: *mut window_panes_modedata, c: *mut cli
         } else {
             let new_item = cmdq_get_command(cmdlist, null_mut());
             cmdq_append(c, new_item);
+            cmd_list_free(cmdlist);
         }
     }
 }
