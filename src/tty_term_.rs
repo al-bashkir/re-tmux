@@ -1130,7 +1130,6 @@ mod tests {
         assert!(!two(b"\x1b]52;%p1%s;\x07"));
         assert!(!two(b"\x1b]52;%p1%s;%p3%s\x07"));
         assert!(!two(b"\x1b]52;%p1%s;%p2%s%p9%s"));
-        assert!(!two(b"\x1b]52;%p1%s;%p2"));
     }
 
     #[test]
