@@ -575,6 +575,29 @@ pub unsafe fn tty_term_apply_overrides(term: *mut tty_term) {
             (*term).acs[acs[0] as usize][0] = acs[1];
             acs = &acs[2..];
         }
+
+        tty_term_validate(term);
+    }
+}
+
+/// Remove the Ms capability if it does not expand to a string (for example it has no %p1) and
+/// remember that in the flags.
+unsafe fn tty_term_validate(term: *mut tty_term) {
+    unsafe {
+        let code = (*term).codes.add(tty_code_code::TTYC_MS as usize);
+
+        if (*code).type_ != tty_code_type::String {
+            return;
+        }
+        if !tty_term_string_ss(term, tty_code_code::TTYC_MS, c!("c"), c!("?")).is_empty() {
+            (*term).flags &= !term_flags::TERM_INVALIDMS;
+            return;
+        }
+
+        log_debug!("removing invalid Ms capability");
+        (*term).flags |= term_flags::TERM_INVALIDMS;
+        free_((*code).value.string);
+        (*code).type_ = tty_code_type::None;
     }
 }
 
@@ -945,6 +968,32 @@ pub unsafe fn tty_term_string_s(term: *mut tty_term, code: tty_code_code, a: *co
     }
 }
 
+/// Does the capability use the first and the second parameter and no other? C tmux gets the
+/// answer from tiparm_s, which refuses a string that uses any other number of parameters.
+fn tty_term_uses_two_params(x: &[u8]) -> bool {
+    let mut used = [false; 10];
+    let mut i = 0;
+    while i < x.len() {
+        if x[i] != b'%' {
+            i += 1;
+            continue;
+        }
+        match x.get(i + 1) {
+            Some(b'p') => {
+                if let Some(n @ b'1'..=b'9') = x.get(i + 2) {
+                    used[(n - b'0') as usize] = true;
+                }
+                i += 3;
+            }
+            // A constant: %{number} or %'c'.
+            Some(b'{') => i = x[i..].iter().position(|&ch| ch == b'}').map_or(x.len(), |p| i + p + 1),
+            Some(b'\'') => i += 4,
+            _ => i += 2,
+        }
+    }
+    used[1] && used[2] && !used[3..].iter().any(|&u| u)
+}
+
 pub unsafe fn tty_term_string_ss(
     term: *mut tty_term,
     code: tty_code_code,
@@ -953,6 +1002,13 @@ pub unsafe fn tty_term_string_ss(
 ) -> Vec<u8> {
     unsafe {
         let x = tty_term_string(term, code);
+        if !tty_term_uses_two_params(x) {
+            log_debug!(
+                "could not expand {}: not two parameters",
+                _s(TTY_TERM_CODES[code as usize].name),
+            );
+            return vec![];
+        }
         let parameters = [
             Parameter::from(std::slice::from_raw_parts(a, libc::strlen(a))),
             Parameter::from(std::slice::from_raw_parts(b, libc::strlen(b))),
@@ -1060,6 +1116,22 @@ pub unsafe fn tty_term_describe(term: *mut tty_term, code: tty_code_code) -> *co
 #[cfg(test)]
 mod tests {
     use super::tty_term_colorterm_feature as feature;
+    use super::tty_term_uses_two_params as two;
+
+    #[test]
+    fn two_params() {
+        assert!(two(b"\x1b]52;%p1%s;%p2%s\x07"));
+        assert!(two(b"\x1b]52;%p2%s%p1%s\x07"));
+        assert!(two(b"\x1b]52;%p1%s%p1%s;%p2%s"));
+        assert!(two(b"\x1b]52;%p1%s%%p3;%{3}%p2%s"));
+        assert!(!two(b""));
+        assert!(!two(b"xyz"));
+        assert!(!two(b"\x1b]52;;%p2%s\x07"));
+        assert!(!two(b"\x1b]52;%p1%s;\x07"));
+        assert!(!two(b"\x1b]52;%p1%s;%p3%s\x07"));
+        assert!(!two(b"\x1b]52;%p1%s;%p2%s%p9%s"));
+        assert!(!two(b"\x1b]52;%p1%s;%p2"));
+    }
 
     #[test]
     fn colorterm_feature() {

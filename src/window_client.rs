@@ -95,8 +95,8 @@ static WINDOW_CLIENT_INFO_LINES: &[&str] = &[
     "#[#{E:tree-mode-border-style},acs]qqqqqqqqqqqqqqn#{R:q,#{window_width}}#[default]",
     "#[fg=themelightgrey]prefix        #[#{E:tree-mode-border-style},acs]x#[default] #{prefix}",
     "#[fg=themelightgrey]mouse         #[#{E:tree-mode-border-style},acs]x#[default] #{?mouse,#{?#{I/c:kmous},,#[fg=themered]}on,#[fg=themelightgrey]off} #{?#{I/c:kmous},,#[align=right]unavailable: [kmous] missing}",
-    "#[fg=themelightgrey]set-clipboard #[#{E:tree-mode-border-style},acs]x#[default] #{?#{!=:#{set-clipboard},off},#{?#{I/f:clipboard},,#[fg=themered]}#{set-clipboard},#[fg=themelightgrey]off} #{?#{I/f:clipboard},,#[align=right]unavailable: [Ms] missing}",
-    "#[fg=themelightgrey]get-clipboard #[#{E:tree-mode-border-style},acs]x#[default] #{?#{!=:#{get-clipboard},off},#{?#{I/f:clipboard},,#[fg=themered]}#{get-clipboard},#[fg=themelightgrey]off} #{?#{I/f:clipboard},,#[align=right]unavailable: [Ms] missing}",
+    "#[fg=themelightgrey]set-clipboard #[#{E:tree-mode-border-style},acs]x#[default] #{?#{!=:#{set-clipboard},off},#{?#{I/c:Ms},,#[fg=themered]}#{set-clipboard},#[fg=themelightgrey]off} #{?#{I/c:Ms},,#[align=right]unavailable: [Ms] #{?clipboard_invalid,invalid,missing}}",
+    "#[fg=themelightgrey]get-clipboard #[#{E:tree-mode-border-style},acs]x#[default] #{?#{!=:#{get-clipboard},off},#{?#{I/c:Ms},,#[fg=themered]}#{get-clipboard},#[fg=themelightgrey]off} #{?#{I/c:Ms},,#[align=right]unavailable: [Ms] #{?clipboard_invalid,invalid,missing}}",
     "#[fg=themelightgrey]focus-events  #[#{E:tree-mode-border-style},acs]x#[default] #{?focus-events,#{?#{I/f:focus},,#[fg=themered]}on,#[fg=themelightgrey]off} #{?#{I/f:focus},,#[align=right]unavailable: [Enfcs] or [Dcfcs] missing}",
     "#[fg=themelightgrey]extended-keys #[#{E:tree-mode-border-style},acs]x#[default] #{?#{!=:#{extended-keys},off},#{?#{I/f:extkeys},,#[fg=themered]}#{extended-keys},#[fg=themelightgrey]off} #{?#{I/f:extkeys},,#[align=right]unavailable: [Eneks] or [Dseks] missing}",
     "#[fg=themelightgrey]set-titles    #[#{E:tree-mode-border-style},acs]x#[default] #{?set-titles,on,#[fg=themelightgrey]off}",
@@ -253,6 +253,11 @@ unsafe fn window_client_draw_info(
         let (cx, cy) = ((*s).cx, (*s).cy);
 
         let ft = format_create_defaults(null_mut(), c, null_mut(), null_mut(), null_mut());
+        if (*(*c).tty.term).flags.intersects(term_flags::TERM_INVALIDMS) {
+            format_add!(ft, "clipboard_invalid", "1");
+        } else {
+            format_add!(ft, "clipboard_invalid", "0");
+        }
 
         screen_write_cursormove(ctx, cx as i32, cy as i32, 0);
         for (i, line) in WINDOW_CLIENT_INFO_LINES.iter().enumerate() {

@@ -1902,6 +1902,7 @@ bitflags::bitflags! {
         const TERM_RGBCOLOURS = 0x10;
         const TERM_VT100LIKE = 0x20;
         const TERM_SIXEL = 0x40;
+        const TERM_INVALIDMS = 0x80;
     }
 }
 
