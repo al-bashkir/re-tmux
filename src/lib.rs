@@ -1508,7 +1508,7 @@ struct window {
     last_new_pane_y: u32,
 
     /// Cache of the options pane-scrollbars and pane-scrollbars-position (a lookup is slow when
-    /// the visible ranges are worked out); options_push_changes keeps them up to date.
+    /// the visible ranges are worked out); `options_push_changes` keeps them up to date.
     sb: i32,
     sb_pos: i32,
 

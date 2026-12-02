@@ -221,7 +221,7 @@ pub fn colour_dim(c: i32, dim: u32) -> i32 {
 }
 
 /// Convert a colour that is not a theme colour to an SGR escape sequence for a terminal with the
-/// colour flags `flags` (TERM_256COLOURS and TERM_RGBCOLOURS): a colour the terminal does not have
+/// colour flags `flags` (`TERM_256COLOURS` and `TERM_RGBCOLOURS`): a colour the terminal does not have
 /// is changed to the nearest one it has. None for a colour with no sequence.
 fn colour_to_sgr(mut colour: i32, bg: bool, flags: term_flags) -> Option<String> {
     let o: i32 = if bg { 40 } else { 30 };
