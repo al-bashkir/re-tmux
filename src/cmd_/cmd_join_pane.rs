@@ -396,6 +396,7 @@ unsafe fn cmd_join_pane_tile(
         }
         layout_fix_offsets(w);
         layout_fix_panes(w, null_mut());
+        redraw_invalidate_scene(w);
         events_fire_window("window-layout-changed", w);
         server_redraw_window(w);
 
