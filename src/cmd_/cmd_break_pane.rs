@@ -191,15 +191,16 @@ pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
             idx = -1 - options_get_number___::<i32>(&*(*dst_s).options, "base-index");
         }
         wl = session_attach(dst_s, w, idx, &raw mut cause);
-        window_remove_ref(w, c!("cmd_break_pane_exec"));
-        events_fire_window("window-created", w);
-        window_fire_pane_moved(wp, old_w, old_idx, w, (*wl).idx);
 
-        // After session_attach, as master: layout_init resizes the pane and
-        // its mode (customize-mode) needs the window in a session to rebuild.
+        // After session_attach: layout_init resizes the pane and its mode (customize-mode) needs
+        // the window in a session to rebuild.
         layout_init(w, wp);
         (*wp).flags |= window_pane_flags::PANE_CHANGED;
         colour_palette_from_option(Some(&mut (*wp).palette), (*wp).options);
+
+        window_remove_ref(w, c!("cmd_break_pane_exec"));
+        events_fire_window("window-created", w);
+        window_fire_pane_moved(wp, old_w, old_idx, w, (*wl).idx);
         if !args_has(args, 'd') {
             session_select(dst_s, (*wl).idx);
             cmd_find_from_session(current, dst_s, cmd_find_flags::empty());
