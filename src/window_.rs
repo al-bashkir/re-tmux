@@ -2655,13 +2655,8 @@ pub unsafe fn window_pane_get_theme(wp: *mut window_pane) -> client_theme {
         let mut found_light = false;
         let mut found_dark = false;
 
-        // Derive theme from pane background color, if it's not the default colour.
-        let theme = colour_totheme(window_pane_get_bg(wp));
-        if theme != client_theme::THEME_UNKNOWN {
-            return theme;
-        }
-
-        // Try to find a client that has a theme.
+        // Prefer a theme reported by an attached client with mode 2031 or DSR 996: the terminal
+        // knows its own light or dark mode.
         for loop_ in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
             if (*loop_).flags.intersects(CLIENT_UNATTACHEDFLAGS) {
                 continue;
@@ -2681,7 +2676,9 @@ pub unsafe fn window_pane_get_theme(wp: *mut window_pane) -> client_theme {
         } else if found_light && !found_dark {
             client_theme::THEME_LIGHT
         } else {
-            client_theme::THEME_UNKNOWN
+            // Otherwise guess from the pane background colour, for terminals which do not report
+            // a theme themselves.
+            colour_totheme(window_pane_get_bg(wp))
         }
     }
 }
