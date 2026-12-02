@@ -333,10 +333,10 @@ unsafe fn window_destroy(w: *mut window) {
         rb_remove(&raw mut WINDOWS, w);
 
         if !(*w).layout_root.is_null() {
-            layout_free_cell((*w).layout_root);
+            layout_free_cell((*w).layout_root, false);
         }
         if !(*w).saved_layout_root.is_null() {
-            layout_free_cell((*w).saved_layout_root);
+            layout_free_cell((*w).saved_layout_root, false);
         }
         free((*w).old_layout as _);
 
@@ -838,7 +838,7 @@ pub unsafe fn window_unzoom(w: *mut window, notify: i32) -> i32 {
         }
 
         (*w).flags &= !window_flag::ZOOMED;
-        layout_free(w);
+        layout_free(w, false);
         (*w).layout_root = (*w).saved_layout_root;
         (*w).saved_layout_root = null_mut();
 

@@ -54,18 +54,24 @@ pub unsafe fn layout_create_cell(lcparent: *mut layout_cell) -> *mut layout_cell
     }
 }
 
-pub unsafe fn layout_free_cell(lc: *mut layout_cell) {
+/// Free a layout cell and the cells below it. With `only_nodes` only the nodes are freed: the
+/// leaf cells (the ones of the panes) are kept, but are no longer in the lists of the nodes.
+pub unsafe fn layout_free_cell(lc: *mut layout_cell, only_nodes: bool) {
     unsafe {
-        if lc.is_null() {
+        if lc.is_null() || (only_nodes && (*lc).type_ == layout_type::LAYOUT_WINDOWPANE) {
             return;
         }
 
         match (*lc).type_ {
             layout_type::LAYOUT_LEFTRIGHT | layout_type::LAYOUT_TOPBOTTOM => {
-                while !tailq_empty(&raw mut (*lc).cells) {
-                    let lcchild = tailq_first(&raw mut (*lc).cells);
-                    tailq_remove(&raw mut (*lc).cells, lcchild);
-                    layout_free_cell(lcchild);
+                let mut lcchild = tailq_first(&raw mut (*lc).cells);
+                while !lcchild.is_null() {
+                    let lcnext = tailq_next(lcchild);
+                    if !only_nodes || (*lcchild).type_ != layout_type::LAYOUT_WINDOWPANE {
+                        tailq_remove(&raw mut (*lc).cells, lcchild);
+                        layout_free_cell(lcchild, only_nodes);
+                    }
+                    lcchild = lcnext;
                 }
             }
             layout_type::LAYOUT_WINDOWPANE => {
@@ -218,7 +224,7 @@ pub unsafe fn layout_fix_zindexes(w: *mut window, lc: *mut layout_cell) {
 }
 
 /// Is this cell a leaf that is drawn as part of the tiled layout?
-unsafe fn layout_cell_is_tiled(lc: *mut layout_cell) -> bool {
+pub unsafe fn layout_cell_is_tiled(lc: *mut layout_cell) -> bool {
     unsafe { (*lc).type_ == layout_type::LAYOUT_WINDOWPANE && (*lc).flags & LAYOUT_CELL_FLOATING == 0 }
 }
 
@@ -650,13 +656,13 @@ pub unsafe fn layout_destroy_cell(
             if !(*lc).wp.is_null() {
                 *lcroot = std::ptr::null_mut();
             }
-            layout_free_cell(lc);
+            layout_free_cell(lc, false);
             return;
         }
 
         if !layout_cell_is_tiled(lc) {
             tailq_remove(&mut (*lcparent).cells, lc);
-            layout_free_cell(lc);
+            layout_free_cell(lc, false);
         } else {
             let lcother = layout_cell_get_neighbour(lc);
             if !lcother.is_null() {
@@ -672,7 +678,7 @@ pub unsafe fn layout_destroy_cell(
 
             // Remove this from the parent's list
             tailq_remove(&mut (*lcparent).cells, lc);
-            layout_free_cell(lc);
+            layout_free_cell(lc, false);
         }
 
         // If the parent now has one cell, remove the parent from the tree and
@@ -692,7 +698,7 @@ pub unsafe fn layout_destroy_cell(
                 tailq_replace(&mut (*(*lc).parent).cells, lcparent, lc);
             }
 
-            layout_free_cell(lcparent);
+            layout_free_cell(lcparent, false);
         }
     }
 }
@@ -707,9 +713,9 @@ pub unsafe fn layout_init(w: *mut window, wp: *mut window_pane) {
     }
 }
 
-pub unsafe fn layout_free(w: *mut window) {
+pub unsafe fn layout_free(w: *mut window, only_nodes: bool) {
     unsafe {
-        layout_free_cell((*w).layout_root);
+        layout_free_cell((*w).layout_root, only_nodes);
     }
 }
 
@@ -1522,8 +1528,10 @@ pub unsafe fn layout_close_pane(wp: *mut window_pane) {
 /// Spread cells evenly within a parent cell
 pub unsafe fn layout_spread_cell(w: *mut window, parent: *mut layout_cell) -> c_int {
     unsafe {
-        // Count number of cells
-        let number = tailq_foreach(&raw mut (*parent).cells).count() as u32;
+        // Count number of tiled cells
+        let number = tailq_foreach(&raw mut (*parent).cells)
+            .filter(|lc| layout_cell_is_tiled(lc.as_ptr()))
+            .count() as u32;
         if number <= 1 {
             return 0;
         }
@@ -1557,6 +1565,9 @@ pub unsafe fn layout_spread_cell(w: *mut window, parent: *mut layout_cell) -> c_
 
         let mut changed = 0;
         for lc in tailq_foreach(&raw mut (*parent).cells).map(NonNull::as_ptr) {
+            if !layout_cell_is_tiled(lc) {
+                continue;
+            }
             let change = match (*parent).type_ {
                 layout_type::LAYOUT_LEFTRIGHT => {
                     let mut change = each as i32 - (*lc).sx as i32;
@@ -1990,7 +2001,7 @@ mod tests {
             let lc = layout_create_cell(null_mut());
             layout_set_size(lc, sx, sy, 0, 0);
             let result = layout_split_sizes(lc, size, before, type_);
-            layout_free_cell(lc);
+            layout_free_cell(lc, false);
             result
         }
     }

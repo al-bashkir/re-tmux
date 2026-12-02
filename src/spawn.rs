@@ -100,7 +100,7 @@ pub unsafe fn spawn_window(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut 
             (*sc).wp0 = tailq_first(&raw mut (*w).panes);
             tailq_remove::<_, discr_entry>(&raw mut (*w).panes, (*sc).wp0);
 
-            layout_free(w);
+            layout_free(w, false);
             window_destroy_panes(w);
 
             tailq_insert_head::<_, discr_entry>(&raw mut (*w).panes, (*sc).wp0);

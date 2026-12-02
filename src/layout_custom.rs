@@ -276,7 +276,7 @@ pub unsafe fn layout_parse(w: *mut window, mut layout: *const u8, cause: *mut *m
             }
 
             // Destroy the old layout and swap to the new.
-            layout_free_cell((*w).layout_root);
+            layout_free_cell((*w).layout_root, false);
             (*w).layout_root = tiled_lc;
 
             // Assign the panes into the cells.
@@ -303,7 +303,7 @@ pub unsafe fn layout_parse(w: *mut window, mut layout: *const u8, cause: *mut *m
             return 0;
         }
         // fail:
-        layout_free_cell(tiled_lc);
+        layout_free_cell(tiled_lc, false);
         -1
     }
 }
@@ -466,7 +466,7 @@ unsafe fn layout_construct(
             return 0;
         }
         // fail:
-        layout_free_cell(*lc);
+        layout_free_cell(*lc, false);
         *lc = null_mut();
         -1
     }
