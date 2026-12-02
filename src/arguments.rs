@@ -154,6 +154,17 @@ pub unsafe fn args_parse_flag_argument(
                 return -1;
             }
 
+            // A word that looks like another flag (- then - or a letter) is not the value.
+            if optional_argument && (*argument).type_ == args_type::ARGS_STRING {
+                let as_ = (*argument).union_.string;
+                if *as_ == b'-' && (*as_.add(1) == b'-' || (*as_.add(1)).is_ascii_alphabetic()) {
+                    args_free_value(new);
+                    free(new as _);
+                    log_debug!("{}: -{} (optional)", "args_parse_flag_argument", flag);
+                    args_set(args, flag as c_uchar, null_mut(), ARGS_ENTRY_OPTIONAL_VALUE);
+                    return 0;
+                }
+            }
             args_copy_value(new, argument);
             (*i) += 1;
 
