@@ -617,7 +617,6 @@ pub unsafe fn window_resize(w: *mut window, sx: u32, sy: u32, mut xpixel: i32, m
         (*w).sy = sy;
         if !(*w).menu.is_null() {
             menu_resize((*w).menu, w);
-            redraw_invalidate_scene(w);
             server_redraw_window(w);
         }
         if xpixel != -1 {
