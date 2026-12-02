@@ -248,7 +248,7 @@ pub unsafe fn cfg_print_causes(item: *mut cmdq_item) {
 
         for cause in CFG_CAUSES.lock().unwrap().drain(..) {
             if !c.is_null() && (*c).flags.intersects(client_flag::CONTROL) {
-                control_write!(c, "%config-error {}", cause.to_string_lossy());
+                control_notify_write!(c, "%config-error {}", cause.to_string_lossy());
             } else {
                 cmdq_print!(item, "{}", cause.to_string_lossy());
             }
@@ -266,7 +266,7 @@ pub unsafe fn cfg_show_causes(mut s: *mut session) {
 
         if !c.is_null() && (*c).flags.intersects(client_flag::CONTROL) {
             for cause in CFG_CAUSES.lock().unwrap().drain(..) {
-                control_write!(c, "%config-error {}", cause.to_string_lossy());
+                control_notify_write!(c, "%config-error {}", cause.to_string_lossy());
             }
             return;
         }

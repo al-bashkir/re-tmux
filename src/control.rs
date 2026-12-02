@@ -36,6 +36,22 @@ impl crate::compat::queue::Entry<control_block, discr_all_entry> for control_blo
     }
 }
 
+/// A notification line deferred because it was generated while the %begin/%end guard block of a
+/// command was open. Notifications must never appear inside a guard block, so they are held here
+/// and flushed once the block closes.
+#[repr(C)]
+pub struct control_line {
+    pub line: *mut u8,
+
+    pub entry: tailq_entry<control_line>,
+}
+
+impl crate::compat::queue::Entry<control_line, discr_entry> for control_line {
+    unsafe fn entry(this: *mut Self) -> *mut tailq_entry<control_line> {
+        unsafe { &raw mut (*this).entry }
+    }
+}
+
 pub const CONTROL_PANE_OFF: i32 = 1;
 pub const CONTROL_PANE_PAUSED: i32 = 2;
 
@@ -89,6 +105,11 @@ pub struct control_state {
     pub write_event: *mut bufferevent,
 
     pub subs: *mut monitor_set,
+
+    /// Depth of open %begin/%end guard blocks and notifications deferred until the outermost
+    /// block closes.
+    pub guard_depth: i32,
+    pub deferred: tailq_head<control_line>,
 }
 
 /// Low and high watermarks.
@@ -338,7 +359,7 @@ pub unsafe fn control_continue_pane(c: *mut client, wp: *mut window_pane) {
             (*cp).flags &= !CONTROL_PANE_PAUSED;
             memcpy__(&raw mut (*cp).offset, &raw const (*wp).offset);
             memcpy__(&raw mut (*cp).queued, &raw const (*wp).offset);
-            control_write!(c, "%continue %{}", (*wp).id);
+            control_notify_write!(c, "%continue %{}", (*wp).id);
         }
     }
 }
@@ -349,31 +370,64 @@ pub unsafe fn control_pause_pane(c: *mut client, wp: *mut window_pane) {
         if !(*cp).flags & CONTROL_PANE_PAUSED != 0 {
             (*cp).flags |= CONTROL_PANE_PAUSED;
             control_discard_pane(c, cp);
-            control_write!(c, "%pause %{}", (*wp).id);
+            control_notify_write!(c, "%pause %{}", (*wp).id);
         }
     }
 }
 
-pub unsafe fn control_vwrite(c: *mut client, args: std::fmt::Arguments) {
+/// Write an already-formatted line (a C string that is freed or stored), queueing it behind
+/// %output if needed.
+unsafe fn control_write_line(c: *mut client, line: *mut u8) {
     unsafe {
         let cs = (*c).control_state;
 
-        let s = args.to_string();
+        if tailq_empty(&raw mut (*cs).all_blocks) {
+            log_debug!(
+                "{}: {}: writing line: {}",
+                "control_write_line",
+                _s((*c).name),
+                _s(line)
+            );
+
+            bufferevent_write((*cs).write_event, line.cast(), strlen(line));
+            bufferevent_write((*cs).write_event, c!("\n").cast(), 1);
+
+            bufferevent_enable((*cs).write_event, EV_WRITE);
+            free_(line);
+            return;
+        }
+
+        let cb = xcalloc_::<control_block>(1).as_ptr();
+        (*cb).line = line;
+        tailq_insert_tail::<_, discr_all_entry>(&raw mut (*cs).all_blocks, cb);
+        (*cb).t = get_timer();
 
         log_debug!(
-            "{}: {}: writing line: {}",
-            "control_vwrite",
+            "{}: {}: storing line: {}",
+            "control_write_line",
             _s((*c).name),
-            s
+            _s((*cb).line)
         );
-
-        bufferevent_write((*cs).write_event, s.as_bytes().as_ptr().cast(), s.len());
-        bufferevent_write((*cs).write_event, c!("\n").cast(), 1);
-
         bufferevent_enable((*cs).write_event, EV_WRITE);
     }
 }
 
+/// Flush notifications that were deferred while a guard block was open.
+unsafe fn control_flush_deferred(c: *mut client) {
+    unsafe {
+        let cs = (*c).control_state;
+
+        for cl in tailq_foreach(&raw mut (*cs).deferred).map(NonNull::as_ptr) {
+            tailq_remove(&raw mut (*cs).deferred, cl);
+            control_write_line(c, (*cl).line);
+            free_(cl);
+        }
+    }
+}
+
+/// Write a line of command output or error text. This is a sink for arbitrary user-controlled
+/// text (command output, capture-pane, error messages), so it must never try to interpret the
+/// content: guard tracking is done only in control_write_guard.
 macro_rules! control_write {
    ($c:expr, $fmt:literal $(, $args:expr)* $(,)?) => {
         crate::control::control_write_($c, format_args!($fmt $(, $args)*))
@@ -383,30 +437,82 @@ pub(crate) use control_write;
 
 pub unsafe fn control_write_(c: *mut client, args: std::fmt::Arguments) {
     unsafe {
+        if (*c).control_state.is_null() {
+            return;
+        }
+
+        control_write_line(c, xstrdup__(&args.to_string()));
+    }
+}
+
+/// Write a %begin, %end or %error guard around the output of a command. This is the only place
+/// guard lines are produced, so the block depth is maintained here; when the outermost block
+/// closes any deferred notifications are flushed after it. `guard` is always one of the fixed
+/// strings from cmdq_guard, never user text.
+pub unsafe fn control_write_guard(
+    c: *mut client,
+    guard: *const u8,
+    t: time_t,
+    number: u32,
+    flags: i32,
+) {
+    unsafe {
         let cs = (*c).control_state;
         if cs.is_null() {
             return;
         }
 
-        if tailq_empty(&raw mut (*cs).all_blocks) {
-            control_vwrite(c, args);
+        let begin = libc::strcmp(guard, c!("begin")) == 0;
+        if begin {
+            (*cs).guard_depth += 1;
+        }
+
+        control_write_line(
+            c,
+            xstrdup__(&format!("%{} {} {} {}", _s(guard), t, number, flags)),
+        );
+
+        if !begin && (*cs).guard_depth > 0 {
+            (*cs).guard_depth -= 1;
+            if (*cs).guard_depth == 0 {
+                control_flush_deferred(c);
+            }
+        }
+    }
+}
+
+/// Write a notification line. Notifications must never appear inside the %begin/%end guard block
+/// of a command, so if one is open the line is deferred until it closes.
+macro_rules! control_notify_write {
+   ($c:expr, $fmt:literal $(, $args:expr)* $(,)?) => {
+        crate::control::control_notify_write_($c, format_args!($fmt $(, $args)*))
+    };
+}
+pub(crate) use control_notify_write;
+
+pub unsafe fn control_notify_write_(c: *mut client, args: std::fmt::Arguments) {
+    unsafe {
+        let cs = (*c).control_state;
+        if cs.is_null() {
             return;
         }
 
-        let cb = xcalloc_::<control_block>(1).as_ptr();
-        let mut value = args.to_string();
-        value.push('\0');
-        (*cb).line = value.leak().as_mut_ptr().cast();
-        tailq_insert_tail::<_, discr_all_entry>(&raw mut (*cs).all_blocks, cb);
-        (*cb).t = get_timer();
+        let line = xstrdup__(&args.to_string());
+
+        if (*cs).guard_depth == 0 {
+            control_write_line(c, line);
+            return;
+        }
 
         log_debug!(
-            "{}: {}: storing line: {}",
-            "control_write",
+            "{}: {}: deferring notification: {}",
+            "control_notify_write",
             _s((*c).name),
-            _s((*cb).line)
+            _s(line)
         );
-        bufferevent_enable((*cs).write_event, EV_WRITE);
+        let cl = xcalloc_::<control_line>(1).as_ptr();
+        (*cl).line = line;
+        tailq_insert_tail(&raw mut (*cs).deferred, cl);
     }
 }
 
@@ -441,7 +547,7 @@ pub unsafe fn control_check_age(
             }
             (*cp).flags |= CONTROL_PANE_PAUSED;
             control_discard_pane(c, cp);
-            control_write!(c, "%pause %{}", (*wp).id);
+            control_notify_write!(c, "%pause %{}", (*wp).id);
         } else {
             if age < CONTROL_MAXIMUM_AGE {
                 return 0;
@@ -885,7 +991,7 @@ unsafe fn control_sub_change(change: *mut monitor_change, _data: *mut c_void) {
 
         if !wp.is_null() {
             let w = (*wp).window;
-            control_write!(
+            control_notify_write!(
                 c,
                 "%subscription-changed {} ${} @{} {} %{} : {}",
                 _s((*change).name),
@@ -897,7 +1003,7 @@ unsafe fn control_sub_change(change: *mut monitor_change, _data: *mut c_void) {
             );
         } else if !wl.is_null() {
             let w = (*wl).window;
-            control_write!(
+            control_notify_write!(
                 c,
                 "%subscription-changed {} ${} @{} {} - : {}",
                 _s((*change).name),
@@ -907,7 +1013,7 @@ unsafe fn control_sub_change(change: *mut monitor_change, _data: *mut c_void) {
                 _s((*change).value),
             );
         } else {
-            control_write!(
+            control_notify_write!(
                 c,
                 "%subscription-changed {} ${} - - - : {}",
                 _s((*change).name),
@@ -934,6 +1040,7 @@ pub unsafe fn control_start(c: *mut client) {
         rb_init(&raw mut (*cs).windows);
         tailq_init(&raw mut (*cs).pending_list);
         tailq_init(&raw mut (*cs).all_blocks);
+        tailq_init(&raw mut (*cs).deferred);
         (*cs).subs = monitor_create_client(c, control_sub_change, null_mut());
 
         (*cs).read_event = bufferevent_new(
@@ -994,6 +1101,12 @@ pub unsafe fn control_stop(c: *mut client) {
         }
 
         monitor_destroy((*cs).subs);
+
+        for cl in tailq_foreach(&raw mut (*cs).deferred).map(NonNull::as_ptr) {
+            tailq_remove(&raw mut (*cs).deferred, cl);
+            free_((*cl).line);
+            free_(cl);
+        }
 
         if !(*c).flags.intersects(client_flag::CONTROLCONTROL) {
             bufferevent_free((*cs).write_event);

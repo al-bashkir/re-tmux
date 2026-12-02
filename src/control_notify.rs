@@ -35,7 +35,7 @@ unsafe fn control_pane_mode_changed_cb(_name: &str, ep: &event_payload, _sink_da
             if !CONTROL_SHOULD_NOTIFY_CLIENT!(c) {
                 continue;
             }
-            control_write!(c, "%pane-mode-changed %{}", (*wp.as_ptr()).id);
+            control_notify_write!(c, "%pane-mode-changed %{}", (*wp.as_ptr()).id);
         }
     }
 }
@@ -66,7 +66,7 @@ unsafe fn control_window_layout_changed_cb(_name: &str, ep: &event_payload, _sin
             }
             let s = (*c).session;
             if !winlink_find_by_window_id(&raw mut (*s).windows, (*w).id).is_null() {
-                control_write!(c, "{}", _s(cp));
+                control_notify_write!(c, "{}", _s(cp));
             }
         }
         free_(cp);
@@ -88,7 +88,7 @@ unsafe fn control_window_pane_changed_cb(_name: &str, ep: &event_payload, _sink_
                 continue;
             }
 
-            control_write!(c, "%window-pane-changed @{} %{}", (*w).id, (*(*w).active).id);
+            control_notify_write!(c, "%window-pane-changed @{} %{}", (*w).id, (*(*w).active).id);
         }
     }
 }
@@ -108,9 +108,9 @@ unsafe fn control_window_cb(ep: &event_payload, linked: &str, unlinked: &str) {
             let cs = (*c).session;
 
             if !winlink_find_by_window_id(&raw mut (*cs).windows, (*w).id).is_null() {
-                control_write!(c, "%{} @{}", linked, (*w).id);
+                control_notify_write!(c, "%{} @{}", linked, (*w).id);
             } else {
-                control_write!(c, "%{} @{}", unlinked, (*w).id);
+                control_notify_write!(c, "%{} @{}", unlinked, (*w).id);
             }
         }
     }
@@ -140,9 +140,9 @@ unsafe fn control_window_renamed_cb(_name: &str, ep: &event_payload, _sink_data:
             let cs = (*c).session;
 
             if !winlink_find_by_window_id(&raw mut (*cs).windows, (*w).id).is_null() {
-                control_write!(c, "%window-renamed @{} {}", (*w).id, _s((*w).name));
+                control_notify_write!(c, "%window-renamed @{} {}", (*w).id, _s((*w).name));
             } else {
-                control_write!(c, "%unlinked-window-renamed @{} {}", (*w).id, _s((*w).name));
+                control_notify_write!(c, "%unlinked-window-renamed @{} {}", (*w).id, _s((*w).name));
             }
         }
     }
@@ -166,9 +166,9 @@ unsafe fn control_client_session_changed_cb(_name: &str, ep: &event_payload, _si
             }
 
             if cc == c {
-                control_write!(c, "%session-changed ${} {}", (*s).id, (*s).name);
+                control_notify_write!(c, "%session-changed ${} {}", (*s).id, (*s).name);
             } else {
-                control_write!(
+                control_notify_write!(
                     c,
                     "%client-session-changed {} ${} {}",
                     _s((*cc).name),
@@ -188,7 +188,7 @@ unsafe fn control_client_detached_cb(_name: &str, ep: &event_payload, _sink_data
         };
         for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
             if CONTROL_SHOULD_NOTIFY_CLIENT!(c) {
-                control_write!(c, "%client-detached {}", _s((*cc.as_ptr()).name));
+                control_notify_write!(c, "%client-detached {}", _s((*cc.as_ptr()).name));
             }
         }
     }
@@ -206,7 +206,7 @@ unsafe fn control_session_renamed_cb(_name: &str, ep: &event_payload, _sink_data
                 continue;
             }
 
-            control_write!(c, "%session-renamed ${} {}", (*s).id, (*s).name);
+            control_notify_write!(c, "%session-renamed ${} {}", (*s).id, (*s).name);
         }
     }
 }
@@ -219,7 +219,7 @@ unsafe fn control_sessions_changed_cb(_name: &str, _ep: &event_payload, _sink_da
                 continue;
             }
 
-            control_write!(c, "%sessions-changed");
+            control_notify_write!(c, "%sessions-changed");
         }
     }
 }
@@ -243,7 +243,7 @@ unsafe fn control_session_window_changed_cb(_name: &str, ep: &event_payload, _si
                 continue;
             }
 
-            control_write!(c, "%session-window-changed ${} @{}", (*s).id, (*(*(*s).curw).window).id);
+            control_notify_write!(c, "%session-window-changed ${} @{}", (*s).id, (*(*(*s).curw).window).id);
         }
     }
 }
@@ -260,7 +260,7 @@ unsafe fn control_paste_buffer_cb(name: &str, ep: &event_payload, _sink_data: *m
                 continue;
             }
 
-            control_write!(c, "%{} {}", name, pbname.to_string_lossy());
+            control_notify_write!(c, "%{} {}", name, pbname.to_string_lossy());
         }
     }
 }
