@@ -43,6 +43,21 @@ click()
 	sleep 0.5
 }
 
+# meta_drag COL ROW COL ROW: an SGR drag of button 1 with the meta key, from the
+# first to the second position (1-based) in the outer pane.
+meta_drag()
+{
+	seq=$(printf '\033[<8;%s;%sM' "$1" "$2")
+	$TMUX2 send-keys -t "$OUTER" -l "$seq" 2>/dev/null
+	sleep 0.2
+	seq=$(printf '\033[<40;%s;%sM' "$3" "$4")
+	$TMUX2 send-keys -t "$OUTER" -l "$seq" 2>/dev/null
+	sleep 0.2
+	seq=$(printf '\033[<8;%s;%sm' "$3" "$4")
+	$TMUX2 send-keys -t "$OUTER" -l "$seq" 2>/dev/null
+	sleep 1
+}
+
 cleanup
 
 $TMUX new-session -d -s inner -x 80 -y 24 'sleep 100' || exit 1
@@ -129,6 +144,45 @@ must_equal "$($TMUX display-message -p '#{pane_id}')" "%1" \
 must_equal "$($TMUX new-pane -L -O 2>&1)" "modal pane must be floating" \
 	"modal tiled pane"
 must_equal "$($TMUX list-panes | wc -l | tr -d ' ')" "2" "panes after -L -O"
+
+# new-pane -K (tmux b28b1b7b9a) does nothing without -O.
+ignored=$($TMUX new-pane -KdPF '#{pane_id}' -t %0 'cat') ||
+	fail "new-pane -K without -O failed"
+$TMUX kill-pane -t "$ignored" || fail "kill-pane of the -K pane failed"
+
+# A modal pane made with -OK gets every key: the prefix and the root table are
+# not looked at, and a drag with the meta key still moves the pane.
+$TMUX set -g @modal-prefix no
+$TMUX set -g @modal-root no
+$TMUX bind -n z set -g @modal-root yes
+modal=$($TMUX new-pane -OKPF '#{pane_id}' -t %0 -x 20 -y 5 -X 20 -Y 10 'cat') ||
+	fail "new-pane -OK failed"
+sleep 1
+$TMUX2 send-keys -t "$OUTER" C-b x z Enter
+sleep 1
+must_equal "$($TMUX show -gv @modal-prefix)" "no" "prefix in a capturing modal pane"
+must_equal "$($TMUX show -gv @modal-root)" "no" "root key in a capturing modal pane"
+case "$($TMUX capture-pane -pt "$modal")" in
+*xz*) ;;
+*) fail "keys did not reach the key-capturing modal pane" ;;
+esac
+left=$($TMUX display-message -p -t "$modal" '#{pane_left}')
+top=$($TMUX display-message -p -t "$modal" '#{pane_top}')
+meta_drag $((left + 2)) $((top + 2)) $((left + 7)) $((top + 4))
+new_left=$($TMUX display-message -p -t "$modal" '#{pane_left}')
+new_top=$($TMUX display-message -p -t "$modal" '#{pane_top}')
+[ "$new_left" -gt "$left" ] || [ "$new_top" -gt "$top" ] ||
+	fail "key-capturing modal pane did not move"
+$TMUX kill-pane -t "$modal" || fail "kill-pane of the -OK pane failed"
+
+# Without -K the keys go to the prefix and the root table as before.
+modal=$($TMUX new-pane -OPF '#{pane_id}' -t %0 -x 20 -y 5 -X 20 -Y 10 'cat') ||
+	fail "new-pane -O failed"
+sleep 1
+$TMUX2 send-keys -t "$OUTER" z
+sleep 1
+must_equal "$($TMUX show -gv @modal-root)" "yes" "root key in a modal pane"
+$TMUX kill-pane -t "$modal" || fail "kill-pane of the -O pane failed"
 
 cleanup
 exit 0

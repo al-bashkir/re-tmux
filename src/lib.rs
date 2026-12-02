@@ -1387,6 +1387,7 @@ bitflags::bitflags! {
         const PANE_CMDRUNNING = 0x20000;
         const PANE_ACTIVITY = 0x40000;
         const PANE_CLOSEONCLICK = 0x80000;
+        const PANE_CAPTUREALLKEYS = 0x100000;
     }
 }
 

@@ -1471,6 +1471,23 @@ pub unsafe fn server_client_update_latest(c: *mut client) {
 }
 
 /// Handle data key input from client. This owns and can modify the key event it is given and is responsible for freeing it.
+/// Handle a key press on a dead pane waiting for a key.
+unsafe fn server_client_handle_dead_key(wp: *mut window_pane, key: key_code) -> bool {
+    unsafe {
+        if wp.is_null()
+            || !(*wp).flags.intersects(window_pane_flags::PANE_EXITED)
+            || KEYC_IS_MOUSE(key)
+            || KEYC_IS_PASTE(key)
+            || options_get_number_((*wp).options, "remain-on-exit") != 3
+        {
+            return false;
+        }
+        options_set_number((*wp).options, "remain-on-exit", 0);
+        server_destroy_pane(wp, 0);
+        true
+    }
+}
+
 pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void) -> cmd_retval {
     unsafe {
         let event = data as *mut key_event;
@@ -1562,6 +1579,16 @@ pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void
                     && server_client_is_assume_paste(c)
                 {
                     break 'paste_key;
+                }
+
+                // Forward keys directly if this pane is capturing all keys.
+                if !wp.is_null()
+                    && (*wp).flags.intersects(window_pane_flags::PANE_CAPTUREALLKEYS)
+                    && !(*wp).flags.intersects(window_pane_flags::PANE_EXITED)
+                    && !KEYC_IS_MOUSE(key)
+                    && tailq_empty(&raw mut (*wp).modes)
+                {
+                    break 'forward_key;
                 }
 
                 // Work out the current key table. If the pane is in a mode, use
@@ -1749,14 +1776,8 @@ pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void
             } // forward_key:
             // Not for a read-only client (C closes the pane before the check).
             if !(*c).flags.intersects(client_flag::READONLY)
-                && !wp.is_null()
-                && (*wp).flags.intersects(window_pane_flags::PANE_EXITED)
-                && !KEYC_IS_MOUSE(key)
-                && !KEYC_IS_PASTE(key)
-                && options_get_number_((*wp).options, "remain-on-exit") == 3
+                && server_client_handle_dead_key(wp, key)
             {
-                options_set_number((*wp).options, "remain-on-exit", 0);
-                server_destroy_pane(wp, 0);
                 break 'out;
             }
             if (*c).flags.intersects(client_flag::READONLY) {
@@ -1880,6 +1901,32 @@ unsafe fn server_client_handle_key0(
                 }
             }
             server_client_clear_overlay(c);
+
+            // A pane that captures all keys gets them at once, not through the queue.
+            let capture = (*(*(*s).curw).window).active;
+            if !capture.is_null()
+                && (*capture)
+                    .flags
+                    .intersects(window_pane_flags::PANE_CAPTUREALLKEYS)
+                && tailq_empty(&raw mut (*capture).modes)
+                && !KEYC_IS_MOUSE((*event).key)
+            {
+                if server_client_handle_dead_key(capture, (*event).key) {
+                    return 0;
+                }
+                if !(*capture).flags.intersects(window_pane_flags::PANE_EXITED) {
+                    window_pane_key(
+                        capture,
+                        c,
+                        s,
+                        (*s).curw,
+                        (*event).key,
+                        &raw mut (*event).m,
+                    );
+                    return 0;
+                }
+            }
+
             if server_client_handle_menu_key(c, event) {
                 return 0;
             }
