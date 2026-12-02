@@ -1001,7 +1001,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 248] = [
         name: "mouse",
         type_: options_table_type::OPTIONS_TABLE_FLAG,
         scope: OPTIONS_TABLE_SESSION,
-        default_num: 0,
+        default_num: TMUX_MOUSE,
         text: c!(
             "Whether the mouse is recognised and mouse key bindings are executed. Applications inside panes can use the mouse even when 'off'."
         ),
