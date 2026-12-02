@@ -143,7 +143,7 @@ unsafe fn cmd_capture_pane_grid(wp: *mut window_pane, len: *mut usize) -> *mut u
         let mut buf = xstrdup(c!("")).as_ptr();
 
         let line = format!("G {}x{} ({}/{})\n", (*gd).sx, (*gd).sy, (*gd).hsize, (*gd).hlimit);
-        buf = cmd_capture_pane_append(buf, len, line.as_ptr(), line.len());
+        buf = cmd_capture_pane_append(buf, len, line.as_bytes().as_ptr(), line.len());
 
         for yy in 0..(*gd).hsize + (*gd).sy {
             let gl = grid_get_line(gd, yy);
@@ -155,7 +155,7 @@ unsafe fn cmd_capture_pane_grid(wp: *mut window_pane, len: *mut usize) -> *mut u
                 (*gl).cellused,
                 (*gl).cellsize,
             );
-            buf = cmd_capture_pane_append(buf, len, line.as_ptr(), line.len());
+            buf = cmd_capture_pane_append(buf, len, line.as_bytes().as_ptr(), line.len());
 
             for xx in 0..(*gd).sx {
                 let line = cmd_capture_pane_cell(s, xx, yy);
