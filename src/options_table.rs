@@ -227,9 +227,20 @@ pub static mut OPTIONS_TABLE_STATUS_FORMAT_DEFAULT: [*const u8; 4] = [
     null(),
 ];
 
+// The text of a hook as a C string. Unlike c!, it takes concat! as well.
+macro_rules! options_table_hook_text {
+    ($text:expr) => {{
+        const S: &str = concat!($text, "\0");
+        // SAFETY: S ends with one NUL and has no other NUL.
+        unsafe { std::ffi::CStr::from_bytes_with_nul_unchecked(S.as_bytes()) }
+            .as_ptr()
+            .cast::<u8>()
+    }};
+}
+
 // Helpers for hook options.
 macro_rules! options_table_hook {
-    ($hook_name:expr, $default_value:expr) => {
+    ($hook_name:expr, $default_value:expr, $hook_text:expr) => {
         options_table_entry {
             name: $hook_name,
             type_: options_table_type::OPTIONS_TABLE_COMMAND,
@@ -237,13 +248,14 @@ macro_rules! options_table_hook {
             flags: OPTIONS_TABLE_IS_ARRAY | OPTIONS_TABLE_IS_HOOK,
             default_str: Some($default_value),
             separator: c!(""),
+            text: options_table_hook_text!($hook_text),
             ..options_table_entry::const_default()
         }
     };
 }
 
 macro_rules! options_table_pane_hook {
-    ($hook_name:expr, $default_value:expr) => {
+    ($hook_name:expr, $default_value:expr, $hook_text:expr) => {
         options_table_entry {
             name: $hook_name,
             type_: options_table_type::OPTIONS_TABLE_COMMAND,
@@ -251,13 +263,14 @@ macro_rules! options_table_pane_hook {
             flags: OPTIONS_TABLE_IS_ARRAY | OPTIONS_TABLE_IS_HOOK,
             default_str: Some($default_value),
             separator: c!(""),
+            text: options_table_hook_text!($hook_text),
             ..options_table_entry::const_default()
         }
     };
 }
 
 macro_rules! options_table_window_hook {
-    ($hook_name:expr, $default_value:expr) => {
+    ($hook_name:expr, $default_value:expr, $hook_text:expr) => {
         options_table_entry {
             name: $hook_name,
             type_: options_table_type::OPTIONS_TABLE_COMMAND,
@@ -265,12 +278,23 @@ macro_rules! options_table_window_hook {
             flags: OPTIONS_TABLE_IS_ARRAY | OPTIONS_TABLE_IS_HOOK,
             default_str: Some($default_value),
             separator: c!(""),
+            text: options_table_hook_text!($hook_text),
             ..options_table_entry::const_default()
         }
     };
 }
 
-pub static OPTIONS_TABLE: [options_table_entry; 269] = [
+macro_rules! options_table_after_hook {
+    ($command_name:literal) => {
+        options_table_hook!(
+            concat!("after-", $command_name),
+            "",
+            concat!("Run after the ", $command_name, " command completes.")
+        )
+    };
+}
+
+pub static OPTIONS_TABLE: [options_table_entry; 268] = [
     options_table_entry {
         name: "backspace",
         type_: options_table_type::OPTIONS_TABLE_KEY,
@@ -2000,93 +2024,220 @@ pub static OPTIONS_TABLE: [options_table_entry; 269] = [
         ..options_table_entry::const_default()
     },
     // Hook options.
-    options_table_hook!("after-bind-key", ""),
-    options_table_hook!("after-capture-pane", ""),
-    options_table_hook!("after-copy-mode", ""),
-    options_table_hook!("after-display-message", ""),
-    options_table_hook!("after-display-panes", ""),
-    options_table_hook!("after-kill-pane", ""),
-    options_table_hook!("after-list-buffers", ""),
-    options_table_hook!("after-list-clients", ""),
-    options_table_hook!("after-list-keys", ""),
-    options_table_hook!("after-list-panes", ""),
-    options_table_hook!("after-list-sessions", ""),
-    options_table_hook!("after-list-windows", ""),
-    options_table_hook!("after-load-buffer", ""),
-    options_table_hook!("after-lock-server", ""),
-    options_table_hook!("after-new-session", ""),
-    options_table_hook!("after-new-window", ""),
-    options_table_hook!("after-paste-buffer", ""),
-    options_table_hook!("after-pipe-pane", ""),
-    options_table_hook!("after-queue", ""),
-    options_table_hook!("after-refresh-client", ""),
-    options_table_hook!("after-rename-session", ""),
-    options_table_hook!("after-rename-window", ""),
-    options_table_hook!("after-resize-pane", ""),
-    options_table_hook!("after-resize-window", ""),
-    options_table_hook!("after-save-buffer", ""),
-    options_table_hook!("after-select-layout", ""),
-    options_table_hook!("after-select-pane", ""),
-    options_table_hook!("after-select-window", ""),
-    options_table_hook!("after-send-keys", ""),
-    options_table_hook!("after-set-buffer", ""),
-    options_table_hook!("after-set-environment", ""),
-    options_table_hook!("after-set-hook", ""),
-    options_table_hook!("after-set-option", ""),
-    options_table_hook!("after-show-environment", ""),
-    options_table_hook!("after-show-messages", ""),
-    options_table_hook!("after-show-options", ""),
-    options_table_hook!("after-split-window", ""),
-    options_table_hook!("after-unbind-key", ""),
-    options_table_hook!("alert-activity", ""),
-    options_table_hook!("alert-bell", ""),
-    options_table_hook!("alert-silence", ""),
-    options_table_hook!("client-active", ""),
-    options_table_hook!("client-attached", ""),
-    options_table_hook!("client-created", ""),
-    options_table_hook!("client-closed", ""),
-    options_table_hook!("client-detached", ""),
-    options_table_hook!("client-focus-in", ""),
-    options_table_hook!("client-focus-out", ""),
-    options_table_hook!("client-resized", ""),
-    options_table_hook!("client-session-changed", ""),
-    options_table_hook!("client-light-theme", ""),
-    options_table_hook!("client-dark-theme", ""),
-    options_table_hook!("command-error", ""),
-    options_table_hook!("marked-pane-changed", ""),
-    options_table_pane_hook!("pane-activity", ""),
-    options_table_pane_hook!("pane-bell", ""),
-    options_table_pane_hook!("pane-command-finished", ""),
-    options_table_pane_hook!("pane-command-started", ""),
-    options_table_pane_hook!("pane-created", ""),
-    options_table_pane_hook!("pane-died", ""),
-    options_table_pane_hook!("pane-exited", ""),
-    options_table_pane_hook!("pane-focus-in", ""),
-    options_table_pane_hook!("pane-focus-out", ""),
-    options_table_pane_hook!("pane-mode-changed", ""),
-    options_table_pane_hook!("pane-mode-entered", ""),
-    options_table_pane_hook!("pane-mode-exited", ""),
-    options_table_pane_hook!("pane-moved", ""),
-    options_table_pane_hook!("pane-prompt-closed", ""),
-    options_table_pane_hook!("pane-prompt-opened", ""),
-    options_table_pane_hook!("pane-resized", ""),
-    options_table_pane_hook!("pane-set-clipboard", ""),
-    options_table_pane_hook!("pane-shell-prompt", ""),
-    options_table_pane_hook!("pane-title-changed", ""),
-    options_table_hook!("session-closed", ""),
-    options_table_hook!("session-created", ""),
-    options_table_hook!("session-added-to-group", ""),
-    options_table_hook!("session-renamed", ""),
-    options_table_hook!("session-removed-from-group", ""),
-    options_table_hook!("session-window-changed", ""),
-    options_table_window_hook!("window-created", ""),
-    options_table_window_hook!("window-closed", ""),
-    options_table_window_hook!("window-layout-changed", ""),
-    options_table_hook!("window-linked", ""),
-    options_table_window_hook!("window-pane-changed", ""),
-    options_table_window_hook!("window-renamed", ""),
-    options_table_window_hook!("window-resized", ""),
-    options_table_window_hook!("window-unzoomed", ""),
-    options_table_window_hook!("window-zoomed", ""),
-    options_table_hook!("window-unlinked", ""),
+    options_table_after_hook!("bind-key"),
+    options_table_after_hook!("capture-pane"),
+    options_table_after_hook!("copy-mode"),
+    options_table_after_hook!("display-message"),
+    options_table_after_hook!("display-panes"),
+    options_table_after_hook!("kill-pane"),
+    options_table_after_hook!("list-buffers"),
+    options_table_after_hook!("list-clients"),
+    options_table_after_hook!("list-keys"),
+    options_table_after_hook!("list-panes"),
+    options_table_after_hook!("list-sessions"),
+    options_table_after_hook!("list-windows"),
+    options_table_after_hook!("load-buffer"),
+    options_table_after_hook!("lock-server"),
+    options_table_after_hook!("new-session"),
+    options_table_after_hook!("new-window"),
+    options_table_after_hook!("paste-buffer"),
+    options_table_after_hook!("pipe-pane"),
+    options_table_after_hook!("refresh-client"),
+    options_table_after_hook!("rename-session"),
+    options_table_after_hook!("rename-window"),
+    options_table_after_hook!("resize-pane"),
+    options_table_after_hook!("resize-window"),
+    options_table_after_hook!("save-buffer"),
+    options_table_after_hook!("select-layout"),
+    options_table_after_hook!("select-pane"),
+    options_table_after_hook!("select-window"),
+    options_table_after_hook!("send-keys"),
+    options_table_after_hook!("set-buffer"),
+    options_table_after_hook!("set-environment"),
+    options_table_after_hook!("set-hook"),
+    options_table_after_hook!("set-option"),
+    options_table_after_hook!("show-environment"),
+    options_table_after_hook!("show-messages"),
+    options_table_after_hook!("show-options"),
+    options_table_after_hook!("split-window"),
+    options_table_after_hook!("unbind-key"),
+    options_table_hook!("alert-activity", "", "Run when a window has activity."),
+    options_table_hook!(
+        "alert-bell",
+        "",
+        "Run when a window has received a bell."
+    ),
+    options_table_hook!("alert-silence", "", "Run when a window has been silent."),
+    options_table_hook!(
+        "client-active",
+        "",
+        "Run when a client becomes the latest active client of its session."
+    ),
+    options_table_hook!("client-attached", "", "Run when a client is attached."),
+    options_table_hook!("client-created", "", "Run when a client is created."),
+    options_table_hook!("client-closed", "", "Run when a client is closed."),
+    options_table_hook!("client-detached", "", "Run when a client is detached."),
+    options_table_hook!("client-focus-in", "", "Run when focus enters a client."),
+    options_table_hook!("client-focus-out", "", "Run when focus exits a client."),
+    options_table_hook!("client-resized", "", "Run when a client is resized."),
+    options_table_hook!(
+        "client-session-changed",
+        "",
+        "Run when a client's attached session is changed."
+    ),
+    options_table_hook!(
+        "client-light-theme",
+        "",
+        "Run when a client switches to a light theme."
+    ),
+    options_table_hook!(
+        "client-dark-theme",
+        "",
+        "Run when a client switches to a dark theme."
+    ),
+    options_table_hook!("command-error", "", "Run when a command fails."),
+    options_table_hook!(
+        "marked-pane-changed",
+        "",
+        "Run when the marked pane is set or cleared."
+    ),
+    options_table_pane_hook!(
+        "pane-activity",
+        "",
+        "Run when there is new output in a pane."
+    ),
+    options_table_pane_hook!("pane-bell", "", "Run when a pane receives a bell."),
+    options_table_pane_hook!(
+        "pane-command-finished",
+        "",
+        "Run when an OSC 133 command finishes in a pane."
+    ),
+    options_table_pane_hook!(
+        "pane-command-started",
+        "",
+        "Run when an OSC 133 command starts in a pane."
+    ),
+    options_table_pane_hook!(
+        "pane-created",
+        "",
+        "Run when a pane is created or respawned."
+    ),
+    options_table_pane_hook!(
+        "pane-died",
+        "",
+        "Run when the program running in a pane exits, but remain-on-exit is on so the pane has not closed."
+    ),
+    options_table_pane_hook!(
+        "pane-exited",
+        "",
+        "Run when the program running in a pane exits."
+    ),
+    options_table_pane_hook!(
+        "pane-focus-in",
+        "",
+        "Run when the focus enters a pane, if the focus-events option is on."
+    ),
+    options_table_pane_hook!(
+        "pane-focus-out",
+        "",
+        "Run when the focus exits a pane, if the focus-events option is on."
+    ),
+    options_table_pane_hook!(
+        "pane-mode-changed",
+        "",
+        "Run when a pane changes mode."
+    ),
+    options_table_pane_hook!(
+        "pane-mode-entered",
+        "",
+        "Run when a pane enters a mode."
+    ),
+    options_table_pane_hook!(
+        "pane-mode-exited",
+        "",
+        "Run when a pane exits a mode."
+    ),
+    options_table_pane_hook!(
+        "pane-moved",
+        "",
+        "Run when a pane is moved to another window."
+    ),
+    options_table_pane_hook!(
+        "pane-prompt-closed",
+        "",
+        "Run when a prompt in a pane is closed."
+    ),
+    options_table_pane_hook!(
+        "pane-prompt-opened",
+        "",
+        "Run when a prompt is opened in a pane."
+    ),
+    options_table_pane_hook!("pane-resized", "", "Run when a pane is resized."),
+    options_table_pane_hook!(
+        "pane-set-clipboard",
+        "",
+        "Run when the terminal clipboard is set using the xterm escape sequence."
+    ),
+    options_table_pane_hook!(
+        "pane-shell-prompt",
+        "",
+        "Run when an OSC 133 shell prompt starts in a pane."
+    ),
+    options_table_pane_hook!(
+        "pane-title-changed",
+        "",
+        "Run when a pane title is changed."
+    ),
+    options_table_hook!("session-closed", "", "Run when a session is closed."),
+    options_table_hook!(
+        "session-created",
+        "",
+        "Run when a new session is created."
+    ),
+    options_table_hook!(
+        "session-added-to-group",
+        "",
+        "Run when a session is added to a session group."
+    ),
+    options_table_hook!("session-renamed", "", "Run when a session is renamed."),
+    options_table_hook!(
+        "session-removed-from-group",
+        "",
+        "Run when a session is removed from a session group."
+    ),
+    options_table_hook!(
+        "session-window-changed",
+        "",
+        "Run when a session changes its active window."
+    ),
+    options_table_window_hook!("window-created", "", "Run when a window is created."),
+    options_table_window_hook!("window-closed", "", "Run when a window is closed."),
+    options_table_window_hook!(
+        "window-layout-changed",
+        "",
+        "Run when a window layout is changed."
+    ),
+    options_table_hook!(
+        "window-linked",
+        "",
+        "Run when a window is linked into a session."
+    ),
+    options_table_window_hook!(
+        "window-pane-changed",
+        "",
+        "Run when a window changes its active pane."
+    ),
+    options_table_window_hook!("window-renamed", "", "Run when a window is renamed."),
+    options_table_window_hook!(
+        "window-resized",
+        "",
+        "Run when a window is resized. This may be after the client-resized hook is run."
+    ),
+    options_table_window_hook!("window-unzoomed", "", "Run when a window is unzoomed."),
+    options_table_window_hook!("window-zoomed", "", "Run when a window is zoomed."),
+    options_table_hook!(
+        "window-unlinked",
+        "",
+        "Run when a window is unlinked from a session."
+    ),
 ];
