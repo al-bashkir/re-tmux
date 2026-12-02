@@ -1798,6 +1798,9 @@ unsafe fn server_client_handle_menu_key(c: *mut client, event: *mut key_event) -
         let mut new_event: key_event = std::ptr::read(event);
         if KEYC_IS_MOUSE((*event).key) {
             let m = &raw mut new_event.m;
+            (*m).statusat = status_at_line(c);
+            (*m).statuslines = status_line_size(c);
+
             tty_window_offset(&raw mut (*c).tty, &mut ox, &mut oy, &mut sx, &mut sy);
             (*m).x = (*m).x.wrapping_add(ox);
             if (*m).statusat == 0 {
