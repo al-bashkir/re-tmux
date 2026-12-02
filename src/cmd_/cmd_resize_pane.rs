@@ -35,7 +35,6 @@ unsafe fn cmd_resize_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
         let wp = (*target).wp;
         let wl = (*target).wl;
         let w = (*wl).window;
-        let lc = (*wp).layout_cell;
         let mut cause: *mut u8 = null_mut();
         let x: i32;
         let mut y: i32;
@@ -69,6 +68,7 @@ unsafe fn cmd_resize_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
             return cmd_retval::CMD_RETURN_NORMAL;
         }
         server_unzoom_window(w);
+        let lc = (*wp).layout_cell; // may have been replaced by unzoom
 
         if args_has(args, 'x') {
             x = args_percentage(
