@@ -112,6 +112,7 @@ bitflags::bitflags! {
         const FORMAT_QUOTE_SHELL_SQ = 0x20000000;
         const FORMAT_OPTIONS = 0x40000000;
         const FORMAT_ENVIRON = 0x80000000;
+        const FORMAT_DIFFERENCE = 0x100000000;
     }
 }
 
@@ -3984,6 +3985,11 @@ fn format_relative_time(t: time_t) -> *mut u8 {
     }
 }
 
+/// Make a time difference in seconds.
+fn format_time_difference(t: time_t) -> *mut u8 {
+    xstrdup__(&format!("{}", libc::time(null_mut()).wrapping_sub(t)))
+}
+
 /// Find a format entry.
 fn format_find(
     ft: *mut format_tree,
@@ -4077,6 +4083,8 @@ fn format_find(
             }
             if modifiers.intersects(format_modifiers::FORMAT_RELATIVE) {
                 found = format_relative_time(t);
+            } else if modifiers.intersects(format_modifiers::FORMAT_DIFFERENCE) {
+                found = format_time_difference(t);
             } else if modifiers.intersects(format_modifiers::FORMAT_PRETTY) {
                 found = format_pretty_time(t, 0);
             } else {
@@ -5601,6 +5609,8 @@ pub unsafe fn format_replace(
                                         modifiers |= format_modifiers::FORMAT_PRETTY;
                                     } else if !strchr(*(*fm).argv, b'r' as i32).is_null() {
                                         modifiers |= format_modifiers::FORMAT_RELATIVE;
+                                    } else if !strchr(*(*fm).argv, b'd' as i32).is_null() {
+                                        modifiers |= format_modifiers::FORMAT_DIFFERENCE;
                                     } else if (*fm).argc >= 2
                                         && !strchr(*(*fm).argv, b'f' as i32).is_null()
                                     {
