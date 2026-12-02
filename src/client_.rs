@@ -714,7 +714,10 @@ unsafe fn client_dispatch_wait(imsg: *mut imsg) {
         let data: *mut u8 = (*imsg).data as _;
         let datalen = (*imsg).hdr.len as usize - IMSG_HEADER_SIZE;
 
-        let msg_hdr_type: msgtype = (*imsg).hdr.type_.try_into().expect("invalid enum variant"); // TODO
+        let Ok(msg_hdr_type) = msgtype::try_from((*imsg).hdr.type_) else {
+            log_debug!("unknown message type {}", (*imsg).hdr.type_);
+            return;
+        };
         match msg_hdr_type {
             msgtype::MSG_EXIT | msgtype::MSG_SHUTDOWN => {
                 client_dispatch_exit_message(data, datalen);
@@ -797,7 +800,7 @@ unsafe fn client_dispatch_wait(imsg: *mut imsg) {
                 c_eprintln!("server version is too old for client");
                 proc_exit(CLIENT_PROC);
             }
-            _ => (), // TODO
+            _ => log_debug!("unknown message type {}", (*imsg).hdr.type_),
         }
     }
 }
@@ -809,7 +812,10 @@ unsafe fn client_dispatch_attached(imsg: *mut imsg) {
         let data: *mut u8 = (*imsg).data as _;
         let datalen = (*imsg).hdr.len as usize - IMSG_HEADER_SIZE;
 
-        let mht: msgtype = (*imsg).hdr.type_.try_into().expect("invalid enum variant"); // TODO
+        let Ok(mht) = msgtype::try_from((*imsg).hdr.type_) else {
+            log_debug!("unknown message type {}", (*imsg).hdr.type_);
+            return;
+        };
         match mht {
             msgtype::MSG_FLAGS => {
                 if datalen != size_of::<u64>() {
@@ -897,7 +903,7 @@ unsafe fn client_dispatch_attached(imsg: *mut imsg) {
                 system(data.cast());
                 proc_send(CLIENT_PEER, msgtype::MSG_UNLOCK, -1, null_mut(), 0);
             }
-            _ => (),
+            _ => log_debug!("unknown message type {}", (*imsg).hdr.type_),
         }
     }
 }
