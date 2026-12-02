@@ -4609,7 +4609,8 @@ pub unsafe fn format_session_name(es: *mut format_expand_state, fmt: *const u8) 
 
 /// Sort criteria from the argument of a loop modifier (S, W, P or L): n is the name, t the
 /// activity, i or no letter is `default` (the id of a session, the order of a list for W and L, the
-/// pane ID for P), and r reverses it. `fields` is false for P, which has `default` only.
+/// pane ID for P), and r reverses it. `fields` is false for P, which has i (the index) and z (the Z
+/// order) and otherwise `default`.
 unsafe fn format_loop_sort_arg(
     fm: *const format_modifier,
     default: sort_order,
@@ -4631,6 +4632,12 @@ unsafe fn format_loop_sort_arg(
                 sc.order = SORT_NAME;
             } else if has(b't') {
                 sc.order = SORT_ACTIVITY;
+            }
+        } else if !fields {
+            if has(b'i') {
+                sc.order = SORT_INDEX;
+            } else if has(b'z') {
+                sc.order = SORT_Z;
             }
         }
         sc.reversed = has(b'r');
