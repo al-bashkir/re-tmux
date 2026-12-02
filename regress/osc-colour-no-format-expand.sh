@@ -55,6 +55,18 @@ ls "$OUT" | grep -q . && fail "the cursor colour option ran a shell: $(ls "$OUT"
 out=$($TMUX display -p -t:1 '#{cursor_colour}')
 [ "$out" = red ] || fail "cursor colour option: '$out'"
 
+# A terminal that answers the colour queries of the client with format text
+# (OSC 10, 11 and 4 replies): the text is not a colour and is not expanded.
+if command -v socat >/dev/null; then
+	$TMUX set -s theme detect || exit 1
+	(sleep 1; printf '\033]10;#(touch %s/reply10)\033\\' "$OUT"; \
+	    printf '\033]11;#{pane_id}#(touch %s/reply11)\033\\' "$OUT"; \
+	    printf '\033]4;1;#(touch %s/reply4)\033\\' "$OUT"; sleep 2) |
+	    socat - "EXEC:env TERM=xterm-256color $TEST_TMUX -f/dev/null -Ltest attach,pty,setsid,ctty,rawer" \
+	    >/dev/null 2>&1
+	ls "$OUT" | grep -q . && fail "a reply of the terminal ran a shell: $(ls "$OUT")"
+fi
+
 $TMUX kill-server 2>/dev/null
 rm -rf "$DIR"
 exit 0
