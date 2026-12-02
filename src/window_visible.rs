@@ -37,8 +37,10 @@ pub unsafe fn window_visible_ranges(
 ) -> visible_ranges {
     unsafe {
         // Cut the width to the window (C wraps when px is beyond it).
-        // A line below the window has no visible cells.
-        if !base_wp.is_null() && py >= (*(*base_wp).window).sy {
+        // A line below the window or a column after it has no visible cells.
+        if !base_wp.is_null()
+            && (py >= (*(*base_wp).window).sy || px >= (*(*base_wp).window).sx)
+        {
             return visible_ranges { ranges: Vec::new() };
         }
         let width = match (base_wp.is_null(), r) {
