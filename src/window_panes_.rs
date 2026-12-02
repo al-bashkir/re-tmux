@@ -48,6 +48,9 @@ struct window_panes_modedata {
     source_session: u32,
     source_window: u32,
     screen: screen,
+    /// The screen of the pane from before the window was zoomed, drawn in its place in the
+    /// preview; None if the window was zoomed already.
+    preview: Option<Box<screen>>,
 
     timer: event,
 
@@ -586,8 +589,8 @@ unsafe fn window_panes_mark_pane_status_borders(
     }
 }
 
-/// The frame of a floating pane in the preview, if the pane is floating.
-unsafe fn window_panes_get_floating_frame(
+/// The borders of a floating pane in the preview, if the pane is floating.
+unsafe fn window_panes_get_floating_borders(
     wp: *mut window_pane,
     osx: u32,
     osy: u32,
@@ -604,7 +607,7 @@ unsafe fn window_panes_get_floating_frame(
 }
 
 /// Cut the body of a floating pane to the inside of its frame.
-unsafe fn window_panes_clip_floating_body(
+unsafe fn window_panes_clip_floating_pane(
     wp: *mut window_pane,
     osx: u32,
     osy: u32,
@@ -613,7 +616,7 @@ unsafe fn window_panes_clip_floating_body(
     body: (u32, u32, u32, u32),
 ) -> Option<(u32, u32, u32, u32)> {
     unsafe {
-        match window_panes_get_floating_frame(wp, osx, osy, dsx, dsy) {
+        match window_panes_get_floating_borders(wp, osx, osy, dsx, dsy) {
             Some(frame) => window_panes_clip(frame, body, dsx, dsy),
             None => Some(body),
         }
@@ -677,7 +680,7 @@ unsafe fn window_panes_draw_floating_border(
         if dsx == 0 || dsy == 0 {
             return;
         }
-        let Some((x, y, x2, y2)) = window_panes_get_floating_frame(wp, osx, osy, dsx, dsy) else {
+        let Some((x, y, x2, y2)) = window_panes_get_floating_borders(wp, osx, osy, dsx, dsy) else {
             return;
         };
 
@@ -701,7 +704,7 @@ unsafe fn window_panes_clear_floating_area(
     dsy: u32,
 ) {
     unsafe {
-        let Some((mut x, mut y, mut x2, mut y2)) = window_panes_get_floating_frame(wp, osx, osy, dsx, dsy) else {
+        let Some((mut x, mut y, mut x2, mut y2)) = window_panes_get_floating_borders(wp, osx, osy, dsx, dsy) else {
             return;
         };
 
@@ -923,6 +926,28 @@ unsafe fn window_panes_draw_digit(ctx: *mut screen_write_ctx, bgc: &grid_cell, i
     }
 }
 
+/// Copy the screen of the pane of the mode, from before the window is zoomed: the zoom resizes
+/// the pane, and then its screen shows other lines.
+unsafe fn window_panes_set_preview(data: *mut window_panes_modedata) {
+    unsafe {
+        let src = &raw mut (*(*data).wp).base;
+        let sx = screen_size_x(src);
+        let sy = screen_size_y(src);
+
+        // SAFETY: a zeroed screen is only used after screen_init and is freed with screen_free.
+        let mut dst: Box<screen> = Box::new(zeroed());
+        screen_init(&raw mut *dst, sx, sy, 0);
+        let mut ctx: screen_write_ctx = zeroed();
+        screen_write_start(&raw mut ctx, &raw mut *dst);
+        screen_write_fast_copy(&raw mut ctx, src, 0, (*(*src).grid).hsize, sx, sy);
+        screen_write_stop(&raw mut ctx);
+        dst.mode = (*src).mode;
+        dst.cx = (*src).cx;
+        dst.cy = (*src).cy;
+        (*data).preview = Some(dst);
+    }
+}
+
 unsafe fn window_panes_draw_pane(
     data: *mut window_panes_modedata,
     ctx: *mut screen_write_ctx,
@@ -940,7 +965,7 @@ unsafe fn window_panes_draw_pane(
         let Some(body) = window_panes_get_geometry(wp, root, osx, osy, dsx, dsy) else {
             return;
         };
-        let Some((x, y, sx, sy)) = window_panes_clip_floating_body(wp, osx, osy, dsx, dsy, body) else {
+        let Some((x, y, sx, sy)) = window_panes_clip_floating_pane(wp, osx, osy, dsx, dsy, body) else {
             return;
         };
         let mut pane = 0;
@@ -956,10 +981,18 @@ unsafe fn window_panes_draw_pane(
         });
 
         screen_write_cursormove(ctx, x as i32, y as i32, 0);
+        let mut s = &raw mut (*wp).base;
+        if let Some(preview) = (*data).preview.as_deref_mut()
+            && wp == (*data).wp
+            && sx <= screen_size_x(preview)
+            && sy <= screen_size_y(preview)
+        {
+            s = preview;
+        }
         if osx <= dsx && osy <= dsy {
-            screen_write_fast_copy(ctx, &raw mut (*wp).base, 0, (*(*wp).base.grid).hsize, sx, sy);
+            screen_write_fast_copy(ctx, s, 0, (*(*s).grid).hsize, sx, sy);
         } else {
-            screen_write_preview(ctx, &raw mut (*wp).base, sx, sy);
+            screen_write_preview(ctx, s, sx, sy);
         }
         window_panes_draw_number(data, ctx, wp, pane, x, y, sx, sy);
     }
@@ -1062,6 +1095,7 @@ unsafe fn window_panes_init(
             source_session: 0,
             source_window: 0,
             screen: zeroed(),
+            preview: None,
             timer: zeroed(),
             state: null_mut(),
             delay,
@@ -1086,6 +1120,9 @@ unsafe fn window_panes_init(
         }
 
         if !args_has(args, 'Z') {
+            if !(*w).flags.intersects(window_flag::ZOOMED) {
+                window_panes_set_preview(data);
+            }
             (*data).zoomed = Some(window_switch_zoom(wp));
         }
 
@@ -1111,6 +1148,7 @@ unsafe fn window_panes_free(wme: NonNull<window_mode_entry>) {
         evtimer_del(&raw mut (*data).timer);
 
         if (*data).zoomed == Some(false) {
+            (*(*wme.as_ptr()).wp).flags |= window_pane_flags::PANE_NORESIZETRIM;
             server_unzoom_window(w);
         }
         server_redraw_window(w);
@@ -1119,6 +1157,9 @@ unsafe fn window_panes_free(wme: NonNull<window_mode_entry>) {
 
         if !(*data).state.is_null() {
             args_make_commands_free((*data).state);
+        }
+        if let Some(mut preview) = (*data).preview.take() {
+            screen_free(&raw mut *preview);
         }
         screen_free(&raw mut (*data).screen);
         session_remove_ref((*data).session, c!("window_panes_free"));
@@ -1229,6 +1270,9 @@ unsafe fn window_panes_key(
         }
 
         if (*(*wp).window).flags.intersects(window_flag::ZOOMED) {
+            if (*data).zoomed == Some(false) {
+                (*wp).flags |= window_pane_flags::PANE_NORESIZETRIM;
+            }
             window_unzoom((*wp).window, 1);
         }
         window_panes_run_command(data, c, target);
