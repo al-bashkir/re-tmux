@@ -892,10 +892,19 @@ pub unsafe fn cmd_mouse_pane(
     }
 }
 
-/// Replace the first %% or %idx in template by s.
+/// Replace the first %% or any %idx in template by s. %% is intended for use in single quotes, so
+/// ' is escaped. %%% and %idx% are for double quotes, so a list of special characters is escaped.
+/// %idx is left unescaped.
 pub unsafe fn cmd_template_replace(template: *const u8, s: Option<&str>, idx: c_int) -> *mut u8 {
+    #[derive(PartialEq)]
+    enum Quote {
+        Nq,
+        Sq,
+        Dq,
+    }
+
     unsafe {
-        let quote = c!("\"\\$;~");
+        let dquote = c!("\"\\$;~");
 
         if strchr(template, b'%' as i32).is_null() {
             return xstrdup(template).as_ptr();
@@ -911,28 +920,43 @@ pub unsafe fn cmd_template_replace(template: *const u8, s: Option<&str>, idx: c_
             ptr = ptr.add(1);
             'switch: {
                 if matches!(ch, b'%') {
-                    if *ptr < b'1' || *ptr > b'9' || *ptr as i32 - b'0' as i32 != idx {
+                    let mut quote;
+                    if *ptr >= b'1' && *ptr <= b'9' && *ptr as i32 - b'0' as i32 == idx {
+                        ptr = ptr.add(1);
+                        quote = Quote::Nq;
+                        if *ptr == b'%' {
+                            quote = Quote::Dq;
+                            ptr = ptr.add(1);
+                        }
+                    } else {
                         if *ptr != b'%' || replaced != 0 {
                             break 'switch;
                         }
                         replaced = 1;
-                    }
-                    ptr = ptr.add(1);
-
-                    let quoted = *ptr == b'%';
-                    if quoted {
                         ptr = ptr.add(1);
+                        quote = Quote::Sq;
+                        if *ptr == b'%' {
+                            quote = Quote::Dq;
+                            ptr = ptr.add(1);
+                        }
                     }
 
                     let slen = s.map_or(0, str::len);
-                    if slen >= usize::MAX / 3 || len > usize::MAX - (slen * 3) - 1 {
+                    if slen >= usize::MAX / 4 || len > usize::MAX - (slen * 4) - 1 {
                         fatalx("argument too long");
                     }
-                    buf = xrealloc_(buf, len + (slen * 3) + 1).as_ptr();
+                    buf = xrealloc_(buf, len + (slen * 4) + 1).as_ptr();
                     // The bytes of the text, as C: a character of more than one byte is not one
                     // of the quote set.
                     for c in s.unwrap_or_default().bytes() {
-                        if quoted && !strchr(quote, c as i32).is_null() {
+                        if quote == Quote::Sq && c == b'\'' {
+                            for b in *b"'\\''" {
+                                *buf.add(len) = b;
+                                len += 1;
+                            }
+                            continue;
+                        }
+                        if quote == Quote::Dq && !strchr(dquote, c as i32).is_null() {
                             *buf.add(len) = b'\\';
                             len += 1;
                         }
@@ -952,6 +976,7 @@ pub unsafe fn cmd_template_replace(template: *const u8, s: Option<&str>, idx: c_
             *buf.add(len) = b'\0';
         }
 
+        log_debug!("cmd_template_replace: {} -> {}", _s(template), _s(buf));
         buf
     }
 }
@@ -1031,5 +1056,26 @@ mod test {
         assert_eq!(replace(b"set '%%%'", "a\"b\\c$d;e~f"), b"set 'a\\\"b\\\\c\\$d\\;e\\~f'");
         assert_eq!(replace(b"set '%%%'", "\u{e9}\"\u{4e16}"), "set '\u{e9}\\\"\u{4e16}'".as_bytes());
         assert_eq!(replace(b"%%", ""), b"");
+    }
+
+    /// %% escapes a single quote, %%% and %1% escape the double quote set, %1 escapes nothing.
+    #[test]
+    fn template_replace_quotes() {
+        let replace = |template: &[u8], s: &str| {
+            let template = [template, b"\0"].concat();
+            // SAFETY: the template is NUL-terminated; the result is freed.
+            unsafe {
+                let out = cmd_template_replace(template.as_ptr(), Some(s), 1);
+                let bytes = CStr::from_ptr(out.cast()).to_bytes().to_vec();
+                free_(out);
+                bytes
+            }
+        };
+        assert_eq!(replace(b"set '%%'", "it's \"$x\""), b"set 'it'\\''s \"$x\"'");
+        assert_eq!(replace(b"set \"%%%\"", "it's \"$x\""), b"set \"it's \\\"\\$x\\\"\"");
+        assert_eq!(replace(b"set \"%1%\"", "it's \"$x\""), b"set \"it's \\\"\\$x\\\"\"");
+        assert_eq!(replace(b"set %1", "it's \"$x\""), b"set it's \"$x\"");
+        // Only the first %% is replaced; another index is left alone.
+        assert_eq!(replace(b"'%%' '%%' %2", "a'b"), b"'a'\\''b' '%%' %2");
     }
 }
