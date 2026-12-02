@@ -5670,6 +5670,9 @@ pub unsafe fn window_copy_write_one(
             if fx + gc.data.width as u32 <= nx {
                 window_copy_update_style(wme, fx, fy, &raw mut gc, mgc, cgc, mkgc);
                 screen_write_cell(ctx, &raw mut gc);
+            } else {
+                // A character that does not fit is a space, so no text of an old line stays.
+                screen_write_putc(ctx, &GRID_DEFAULT_CELL, b' ');
             }
         }
     }
