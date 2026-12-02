@@ -2836,6 +2836,8 @@ bitflags::bitflags! {
         const SPAWN_EMPTY = 0x40;
         const SPAWN_ZOOM = 0x80;
         const SPAWN_FLOATING = 0x100;
+        const SPAWN_HORIZONTAL = 0x200;
+        const SPAWN_SPLIT = 0x400;
     }
 }
 

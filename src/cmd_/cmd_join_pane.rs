@@ -455,6 +455,9 @@ unsafe fn cmd_join_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
         }
 
         let mut flags: spawn_flags = spawn_flags::empty();
+        if args_has(args, 'h') {
+            flags |= spawn_flags::SPAWN_HORIZONTAL;
+        }
         if args_has(args, 'b') {
             flags |= SPAWN_BEFORE;
         }

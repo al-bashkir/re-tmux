@@ -1623,7 +1623,7 @@ pub unsafe fn layout_get_tiled_cell(
     args: *mut args,
     w: *mut window,
     wp: *mut window_pane,
-    mut flags: spawn_flags,
+    flags: spawn_flags,
     cause: *mut *mut u8,
 ) -> *mut layout_cell {
     unsafe {
@@ -1636,14 +1636,14 @@ pub unsafe fn layout_get_tiled_cell(
             return null_mut();
         }
 
-        let type_ = if args_has(args, 'h') {
+        let type_ = if flags.intersects(spawn_flags::SPAWN_HORIZONTAL) {
             layout_type::LAYOUT_LEFTRIGHT
         } else {
             layout_type::LAYOUT_TOPBOTTOM
         };
 
         if args_has(args, 'l') || args_has(args, 'p') {
-            curval = match (args_has(args, 'f'), type_) {
+            curval = match (flags.intersects(SPAWN_FULLSIZE), type_) {
                 (true, layout_type::LAYOUT_TOPBOTTOM) => (*w).sy,
                 (true, _) => (*w).sx,
                 (false, layout_type::LAYOUT_TOPBOTTOM) => (*wp).sy,
@@ -1673,14 +1673,7 @@ pub unsafe fn layout_get_tiled_cell(
             return null_mut();
         }
 
-        if args_has(args, 'b') {
-            flags |= SPAWN_BEFORE;
-        }
-        if args_has(args, 'f') {
-            flags |= SPAWN_FULLSIZE;
-        }
-
-        window_push_zoom(w, true, args_has(args, 'Z'));
+        window_push_zoom(w, true, flags.intersects(SPAWN_ZOOM));
         let lc = layout_split_pane(wp, type_, size, flags);
         if lc.is_null() {
             *cause = xstrdup_(c"no space for a new pane").as_ptr();
@@ -1727,16 +1720,158 @@ pub unsafe fn layout_get_floating_cell(
     lines: pane_lines,
     w: *mut window,
     wp: *mut window_pane,
+    flags: spawn_flags,
     cause: *mut *mut u8,
 ) -> *mut layout_cell {
     unsafe {
         let mut fg = layout_geometry_init();
 
-        if layout_floating_args_parse(item, args, lines, w, &raw mut fg, cause) != 0 {
+        if flags.intersects(spawn_flags::SPAWN_SPLIT) {
+            if layout_split_floating_cell((*wp).layout_cell, w, &raw mut fg, lines, flags, cause)
+                != 0
+            {
+                return null_mut();
+            }
+        } else if layout_floating_args_parse(item, args, lines, w, &raw mut fg, cause) != 0 {
             return null_mut();
         }
 
         layout_floating_pane(w, wp, &raw mut fg)
+    }
+}
+
+/// Work out the geometry of a new floating cell that splits the floating cell `lc`: next to it,
+/// before it with `SPAWN_BEFORE`, to the right (or before) with `SPAWN_HORIZONTAL`, as large as
+/// the window with `SPAWN_FULLSIZE`. The cell `lc` is moved inside the window first. If the new cell
+/// would not fit, the space is shared by both cells. The offsets are the start of the pane
+/// contents, so the borders are taken from the space. The sums are done in 64 bits and cut to the
+/// width of the C `int` (what C gets for the wrap of unsigned numbers).
+pub unsafe fn layout_split_floating_cell(
+    lc: *mut layout_cell,
+    w: *mut window,
+    out: *mut layout_geometry,
+    lines: pane_lines,
+    flags: spawn_flags,
+    cause: *mut *mut u8,
+) -> i32 {
+    // The unsigned size as C reads it, an int.
+    fn int(v: u32) -> i64 {
+        v as i32 as i64
+    }
+
+    unsafe {
+        let tborder: i64 = 1;
+        let bborder = (*w).sy as i32 as i64 - 1;
+        let lborder: i64 = 3;
+        let rborder = (*w).sx as i32 as i64 - 3;
+        let border = i64::from(lines != pane_lines::PANE_LINES_NONE);
+        let horizontal = flags.intersects(spawn_flags::SPAWN_HORIZONTAL);
+        let before = flags.intersects(SPAWN_BEFORE);
+
+        // First, move the target cell in-bounds.
+        let mut old = (*lc).g;
+        if lborder > old.xoff as i64 - border {
+            old.xoff = (lborder + border) as i32;
+        }
+        if rborder < old.xoff as i64 + int(old.sx) + border {
+            old.xoff = (rborder - int(old.sx) - border) as i32;
+        }
+        if tborder > old.yoff as i64 - border {
+            old.yoff = (tborder + border) as i32;
+        }
+        if bborder < old.yoff as i64 + int(old.sy) + border {
+            old.yoff = (bborder - int(old.sy) - border) as i32;
+        }
+
+        // Move the new cell to its ideal position.
+        let mut new = old;
+        if horizontal {
+            let step = old.sx as i64 + 2 * border;
+            new.xoff = (new.xoff as i64 + if before { -step } else { step }) as i32;
+        } else {
+            let step = old.sy as i64 + 2 * border;
+            new.yoff = (new.yoff as i64 + if before { -step } else { step }) as i32;
+        }
+
+        // The position of the new cell is checked to see if it is in bounds. If it is not, the
+        // available space is split and given equally to both cells. Only one border is checked
+        // because the target cell is in bounds already. One is added to the space in case it is
+        // odd; if the space was even, the cell that is last in the window is one smaller.
+        if lborder > new.xoff as i64 - border {
+            let space = (old.xoff as i64 + old.sx as i64 - lborder - 3 * border + 1) as i32 as i64;
+            let size = space / 2;
+            new.sx = size as u32;
+            old.sx = size as u32;
+            new.xoff = (lborder + border) as i32;
+            old.xoff = (new.xoff as i64 + new.sx as i64 + 2 * border) as i32;
+            if space % 2 == 0 {
+                old.sx = old.sx.wrapping_sub(1);
+            }
+        } else if rborder < new.xoff as i64 + int(new.sx) + border {
+            let space = (rborder - old.xoff as i64 - 3 * border + 1) as i32 as i64;
+            let size = space / 2;
+            new.sx = size as u32;
+            old.sx = size as u32;
+            new.xoff = (old.xoff as i64 + old.sx as i64 + 2 * border) as i32;
+            if space % 2 == 0 {
+                new.sx = new.sx.wrapping_sub(1);
+            }
+        } else if tborder > new.yoff as i64 - border {
+            let space = (old.sy as i64 + old.yoff as i64 - tborder - 3 * border + 1) as i32 as i64;
+            let size = space / 2;
+            new.sy = size as u32;
+            old.sy = size as u32;
+            new.yoff = (tborder + border) as i32;
+            old.yoff = (new.yoff as i64 + new.sy as i64 + 2 * border) as i32;
+            if space % 2 == 0 {
+                old.sy = old.sy.wrapping_sub(1);
+            }
+        } else if bborder < new.yoff as i64 + int(new.sy) + border {
+            let space = (bborder - old.yoff as i64 - 3 * border + 1) as i32 as i64;
+            let size = space / 2;
+            new.sy = size as u32;
+            old.sy = size as u32;
+            new.yoff = (old.yoff as i64 + old.sy as i64 + 2 * border) as i32;
+            if space % 2 == 0 {
+                new.sy = new.sy.wrapping_sub(1);
+            }
+        }
+
+        // Expand the cell to occupy the whole available space where it was spawned.
+        if flags.intersects(SPAWN_FULLSIZE) {
+            if horizontal {
+                new.yoff = (tborder + border) as i32;
+                new.sy = (bborder - tborder - 2 * border) as u32;
+                if before {
+                    new.xoff = (lborder + border) as i32;
+                    new.sx = (old.xoff as i64 - new.xoff as i64 - 2 * border) as u32;
+                } else {
+                    new.sx = (rborder - new.xoff as i64 - border) as u32;
+                }
+            } else {
+                new.xoff = (lborder + border) as i32;
+                new.sx = (rborder - lborder - 2 * border) as u32;
+                if before {
+                    new.yoff = (tborder + border) as i32;
+                    new.sy = (old.yoff as i64 - new.yoff as i64 - 2 * border) as u32;
+                } else {
+                    new.sy = (bborder - new.yoff as i64 - border) as u32;
+                }
+            }
+        }
+
+        if new.sx < PANE_MINIMUM
+            || new.sy < PANE_MINIMUM
+            || old.sx < PANE_MINIMUM
+            || old.sy < PANE_MINIMUM
+        {
+            *cause = xstrdup_(c"no space for a new pane").as_ptr();
+            return -1;
+        }
+
+        layout_set_size(lc, old.sx, old.sy, old.xoff, old.yoff);
+        *out = new;
+        0
     }
 }
 
