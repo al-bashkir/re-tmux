@@ -566,6 +566,7 @@ pub unsafe fn layout_resize_adjust(
         // Child cell runs in the same direction. Adjust each child equally
         // until no further change is possible.
         while change != 0 {
+            let mut changed = false;
             for lcchild in tailq_foreach(&raw mut (*lc).cells) {
                 if change == 0 {
                     break;
@@ -576,12 +577,17 @@ pub unsafe fn layout_resize_adjust(
                 if change > 0 {
                     layout_resize_adjust(w, lcchild.as_ptr(), type_, 1);
                     change -= 1;
+                    changed = true;
                     continue;
                 }
                 if layout_resize_check(w, lcchild.as_ptr(), type_) > 0 {
                     layout_resize_adjust(w, lcchild.as_ptr(), type_, -1);
                     change += 1;
+                    changed = true;
                 }
+            }
+            if !changed {
+                break;
             }
         }
     }
