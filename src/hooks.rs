@@ -19,7 +19,7 @@ use crate::*;
 
 /// Hook monitor state owned by an option entry: a hook that is run when the value of a
 /// subscription changes (set-hook -B).
-pub struct hook_monitor {
+pub struct hooks_monitor {
     oo: *mut options,
 
     set: *mut monitor_set,
@@ -134,6 +134,7 @@ unsafe fn hooks_insert(mut item: *mut cmdq_item, hd: &hooks_data) {
             log_debug!("{}: hook {} not found", __func__, hd.name);
             return;
         }
+        options_hook_fired(o);
 
         let state = if item.is_null() {
             cmdq_new_state(&raw const fs, null(), cmdq_state_flags::CMDQ_STATE_NOHOOKS)
@@ -208,7 +209,7 @@ unsafe fn hooks_insert_event(
 /// Handle an event for hooks.
 unsafe fn hooks_event_cb(name: &str, ep: &event_payload, _sink_data: *mut c_void) {
     unsafe {
-        if !event_payload_get_pointer(ep, "_hook_monitor").is_null() {
+        if !event_payload_get_pointer(ep, "_hooks_monitor").is_null() {
             return;
         }
 
@@ -278,7 +279,7 @@ pub unsafe fn hooks_run(item: *mut cmdq_item, name: &str) {
 }
 
 /// Free a hook monitor.
-pub unsafe fn hooks_monitor_free(hm: *mut hook_monitor) {
+pub unsafe fn hooks_monitor_free(hm: *mut hooks_monitor) {
     unsafe {
         events_remove_sink((*hm).sink);
         monitor_destroy((*hm).set);
@@ -305,9 +306,9 @@ pub unsafe fn hooks_monitor_remove(oo: *mut options, name: &str) {
 /// Handle a hook monitor event.
 unsafe fn hooks_monitor_hook_cb(name: &str, ep: &event_payload, sink_data: *mut c_void) {
     unsafe {
-        let hm: *mut hook_monitor = sink_data.cast();
+        let hm: *mut hooks_monitor = sink_data.cast();
 
-        if event_payload_get_pointer(ep, "_hook_monitor") == sink_data {
+        if event_payload_get_pointer(ep, "_hooks_monitor") == sink_data {
             hooks_insert_event(cmdq_running(null_mut()), name, ep, (*hm).oo, true);
         }
     }
@@ -328,13 +329,13 @@ unsafe fn hooks_bytes<'a>(s: *const u8) -> &'a [u8] {
 /// subscription do not start jobs, and neither do the formats that expand the hook.
 unsafe fn hooks_monitor_cb(change: *mut monitor_change, data: *mut c_void) {
     unsafe {
-        let hm: *mut hook_monitor = data.cast();
+        let hm: *mut hooks_monitor = data.cast();
         let mut ep = event_payload_create();
         let wl = (*change).wl;
         let wp = (*change).wp;
         let mut fs: cmd_find_state = zeroed();
 
-        event_payload_set_pointer(&mut ep, "_hook_monitor", data);
+        event_payload_set_pointer(&mut ep, "_hooks_monitor", data);
 
         cmd_find_clear_state(&raw mut fs, cmd_find_flags::empty());
         if !wl.is_null() && !wp.is_null() && (*wp).window == (*wl).window {
@@ -399,7 +400,7 @@ pub unsafe fn hooks_monitor_add(
             o = options_set_string!(oo, name, false, "");
         }
 
-        let hm = Box::into_raw(Box::new(hook_monitor {
+        let hm = Box::into_raw(Box::new(hooks_monitor {
             oo,
             set: null_mut(),
             sink: null_mut(),
@@ -413,6 +414,34 @@ pub unsafe fn hooks_monitor_add(
         (*hm).sink = events_add_sink(name, hooks_monitor_hook_cb, hm.cast());
         options_set_monitor_data(o, hm);
         monitor_add((*hm).set, cname.as_ptr().cast(), type_, id, (*hm).format.as_ptr().cast(), flags);
+    }
+}
+
+/// Get the number of times the subscription of a hook has fired.
+pub unsafe fn hooks_monitor_get_fire_count(o: *mut options_entry) -> u32 {
+    unsafe {
+        let hm = options_get_monitor_data(o);
+        if hm.is_null() {
+            return 0;
+        }
+        let Ok(name) = CString::new(options_name(o)) else {
+            return 0;
+        };
+        monitor_get_fire_count((*hm).set, name.as_ptr().cast())
+    }
+}
+
+/// Get the time the subscription of a hook last fired.
+pub unsafe fn hooks_monitor_get_fire_time(o: *mut options_entry) -> time_t {
+    unsafe {
+        let hm = options_get_monitor_data(o);
+        if hm.is_null() {
+            return 0;
+        }
+        let Ok(name) = CString::new(options_name(o)) else {
+            return 0;
+        };
+        monitor_get_fire_time((*hm).set, name.as_ptr().cast())
     }
 }
 

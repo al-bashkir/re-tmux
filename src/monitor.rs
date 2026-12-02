@@ -51,6 +51,9 @@ struct monitor_item {
     panes: monitor_panes,
     windows: monitor_windows,
 
+    fire_count: u32,
+    fire_time: time_t,
+
     entry: rb_entry<monitor_item>,
 }
 type monitor_items = rb_head<monitor_item>;
@@ -189,6 +192,10 @@ unsafe fn monitor_report(
             _s((*me).name),
             _s(value),
         );
+
+        (*me).fire_count = (*me).fire_count.wrapping_add(1);
+        (*me).fire_time = CURRENT_TIME;
+
         ((*ms).cb)(&raw mut change, (*ms).data);
     }
 }
@@ -683,6 +690,32 @@ pub unsafe fn monitor_remove(ms: *mut monitor_set, name: *const u8) {
         if rb_empty(&raw mut (*ms).items) && evtimer_initialized(&raw mut (*ms).timer) {
             evtimer_del(&raw mut (*ms).timer);
         }
+    }
+}
+
+/// Get the number of times a subscription has fired.
+pub unsafe fn monitor_get_fire_count(ms: *mut monitor_set, name: *const u8) -> u32 {
+    unsafe {
+        let mut find: monitor_item = zeroed();
+        find.name = name.cast_mut();
+        let me = rb_find(&raw mut (*ms).items, &raw mut find);
+        if me.is_null() {
+            return 0;
+        }
+        (*me).fire_count
+    }
+}
+
+/// Get the time a subscription last fired.
+pub unsafe fn monitor_get_fire_time(ms: *mut monitor_set, name: *const u8) -> time_t {
+    unsafe {
+        let mut find: monitor_item = zeroed();
+        find.name = name.cast_mut();
+        let me = rb_find(&raw mut (*ms).items, &raw mut find);
+        if me.is_null() {
+            return 0;
+        }
+        (*me).fire_time
     }
 }
 

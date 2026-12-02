@@ -221,6 +221,19 @@ unsafe fn cmd_show_hooks_print_monitor(self_: *mut cmd, item: *mut cmdq_item, o:
         format_add!(ft, "option_has_array_key", "0");
         format_add!(ft, "hook_monitor_target", "{}", target);
         format_add_cstr(ft, "hook_monitor_format", format.as_ptr().cast());
+
+        let fire_count = hooks_monitor_get_fire_count(o);
+        format_add!(ft, "hook_fire_count", "{}", fire_count);
+
+        let fire_time = hooks_monitor_get_fire_time(o);
+        if fire_time != 0 {
+            let tv = timeval {
+                tv_sec: fire_time,
+                tv_usec: 0,
+            };
+            format_add_tv(ft, c!("hook_fire_time"), &tv);
+        }
+
         let line = format_expand(ft, template);
         format_free(ft);
 
@@ -286,6 +299,19 @@ pub unsafe fn cmd_show_options_print(
         format_add!(ft, "option_is_hook", "{}", is_hook);
         format_add!(ft, "option_is_user", "{}", is_user);
         format_add!(ft, "option_has_value", "{}", has_value);
+        if std::ptr::eq(cmd_get_entry(self_), &CMD_SHOW_HOOKS_ENTRY) {
+            let fire_count = options_get_fire_count(o);
+            format_add!(ft, "hook_fire_count", "{}", fire_count);
+
+            let fire_time = options_get_fire_time(o);
+            if fire_time != 0 {
+                let tv = timeval {
+                    tv_sec: fire_time,
+                    tv_usec: 0,
+                };
+                format_add_tv(ft, c!("hook_fire_time"), &tv);
+            }
+        }
         if let Some(key) = array_key {
             format_add!(ft, "option_array_key", "{}", key);
             format_add!(ft, "option_has_array_key", "1");

@@ -95,7 +95,9 @@ pub struct options_entry {
     value: options_value,
     cached: i32,
     style: style,
-    monitor_data: *mut hook_monitor,
+    monitor_data: *mut hooks_monitor,
+    fire_count: u32,
+    fire_time: time_t,
     entry: rb_entry<options_entry>,
 }
 
@@ -472,6 +474,8 @@ unsafe fn options_add(oo: *mut options, name: &str) -> *mut options_entry {
                 cached: 0,
                 style: zeroed(),
                 monitor_data: null_mut(),
+                fire_count: 0,
+                fire_time: 0,
                 entry: rb_entry::default(),
             }
         ));
@@ -507,14 +511,30 @@ pub unsafe fn options_owner(o: *mut options_entry) -> *mut options {
     unsafe { (*o).owner }
 }
 
-pub unsafe fn options_get_monitor_data(o: *mut options_entry) -> *mut hook_monitor {
+pub unsafe fn options_get_monitor_data(o: *mut options_entry) -> *mut hooks_monitor {
     unsafe { (*o).monitor_data }
 }
 
-pub unsafe fn options_set_monitor_data(o: *mut options_entry, data: *mut hook_monitor) {
+pub unsafe fn options_set_monitor_data(o: *mut options_entry, data: *mut hooks_monitor) {
     unsafe {
         (*o).monitor_data = data;
     }
+}
+
+/// Count a hook as fired now.
+pub unsafe fn options_hook_fired(o: *mut options_entry) {
+    unsafe {
+        (*o).fire_count = (*o).fire_count.wrapping_add(1);
+        (*o).fire_time = CURRENT_TIME;
+    }
+}
+
+pub unsafe fn options_get_fire_count(o: *mut options_entry) -> u32 {
+    unsafe { (*o).fire_count }
+}
+
+pub unsafe fn options_get_fire_time(o: *mut options_entry) -> time_t {
+    unsafe { (*o).fire_time }
 }
 
 pub unsafe fn options_table_entry(o: *mut options_entry) -> *const options_table_entry {
