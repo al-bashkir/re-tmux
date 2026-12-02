@@ -51,15 +51,15 @@ pub unsafe fn cmd_refresh_client_update_subscription(tc: *mut client, value: *co
             split = split.add(1);
 
             let subtype = if streq_(what, "%*") {
-                control_sub_type::CONTROL_SUB_ALL_PANES
+                monitor_type::MONITOR_ALL_PANES
             } else if sscanf(what.cast(), c"%%%d".as_ptr(), &subid) == 1 && subid >= 0 {
-                control_sub_type::CONTROL_SUB_PANE
+                monitor_type::MONITOR_PANE
             } else if streq_(what, "@*") {
-                control_sub_type::CONTROL_SUB_ALL_WINDOWS
+                monitor_type::MONITOR_ALL_WINDOWS
             } else if sscanf(what.cast(), c"@%d".as_ptr(), &subid) == 1 && subid >= 0 {
-                control_sub_type::CONTROL_SUB_WINDOW
+                monitor_type::MONITOR_WINDOW
             } else {
-                control_sub_type::CONTROL_SUB_SESSION
+                monitor_type::MONITOR_SESSION
             };
             control_add_sub(tc, name, subtype, subid, split);
         }

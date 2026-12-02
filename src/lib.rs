@@ -82,6 +82,7 @@ cfg_pub_mods! {
     mod layout_set;
     mod menu_;
     mod mode_tree;
+    mod monitor;
     mod names;
     mod notify;
     mod options_;
@@ -186,6 +187,7 @@ use crate::{
     layout_set::*,
     menu_::*,
     mode_tree::*,
+    monitor::*,
     names::*,
     notify::*,
     options_::{options, options_array_item},
@@ -2635,16 +2637,27 @@ struct client {
 }
 type clients = tailq_head<client>;
 
-/// Control mode subscription type.
+/// Monitor.
 #[repr(i32)]
 #[derive(Copy, Clone, Eq, PartialEq)]
-enum control_sub_type {
-    CONTROL_SUB_SESSION,
-    CONTROL_SUB_PANE,
-    CONTROL_SUB_ALL_PANES,
-    CONTROL_SUB_WINDOW,
-    CONTROL_SUB_ALL_WINDOWS,
+enum monitor_type {
+    MONITOR_SESSION,
+    MONITOR_PANE,
+    MONITOR_ALL_PANES,
+    MONITOR_WINDOW,
+    MONITOR_ALL_WINDOWS,
 }
+#[repr(C)]
+struct monitor_change {
+    name: *const u8,
+    value: *const u8,
+
+    c: *mut client,
+    s: *mut session,
+    wl: *mut winlink,
+    wp: *mut window_pane,
+}
+type monitor_cb = unsafe fn(*mut monitor_change, *mut c_void);
 
 const KEY_BINDING_REPEAT: i32 = 0x1;
 
