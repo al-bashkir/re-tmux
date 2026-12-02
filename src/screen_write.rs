@@ -897,8 +897,8 @@ pub unsafe fn screen_write_fast_copy(
             // is not visible, which leaves the rest of the line out of the screen.
             let visible = screen_write_visible_ranges(ctx, cx, (*s).cy, nx);
             for xx in px..(px + nx) {
-                if xx >= (*grid_get_line(gd, yy)).cellsize
-                    && (*s).cx >= (*grid_get_line((*s).grid, (*s).cy)).cellsize
+                if xx >= (*grid_get_line(gd, yy)).cellsize as u32
+                    && (*s).cx >= (*grid_get_line((*s).grid, (*s).cy)).cellsize as u32
                 {
                     break;
                 }
@@ -1840,10 +1840,12 @@ pub unsafe fn screen_write_clearline(ctx: *mut screen_write_ctx, bg: u32) {
             }
         }
 
-        let flags = (*gl).flags & (grid_line_flag::START_PROMPT | grid_line_flag::START_OUTPUT);
+        let flags = (*gl).flags & grid_line_flag::OSC133_FLAGS;
+        let od = (*gl).osc133_data;
         grid_view_clear((*s).grid, 0, (*s).cy, sx, 1, bg);
         let gl = grid_get_line((*s).grid, (*(*s).grid).hsize + (*s).cy);
         (*gl).flags |= flags;
+        (*gl).osc133_data = od;
 
         screen_write_collect_clear(ctx, (*s).cy, 1);
         (*ci).x = 0;
@@ -1871,7 +1873,7 @@ pub unsafe fn screen_write_clearendofline(ctx: *mut screen_write_ctx, bg: u32) {
         }
 
         let gl = grid_get_line((*s).grid, (*(*s).grid).hsize + (*s).cy);
-        if (*s).cx > sx - 1 || ((*s).cx >= (*gl).cellsize && COLOUR_DEFAULT(bg as i32)) {
+        if (*s).cx > sx - 1 || ((*s).cx >= (*gl).cellsize as u32 && COLOUR_DEFAULT(bg as i32)) {
             return;
         }
 
@@ -2918,8 +2920,8 @@ pub unsafe fn screen_write_cell(ctx: *mut screen_write_ctx, gc: *const grid_cell
 
         // If no change, do not draw.
         if skip {
-            if (*s).cx >= (*gl).cellsize {
-                skip = grid_cells_equal(gc, &GRID_DEFAULT_CELL);
+            if (*s).cx >= (*gl).cellsize as u32 {
+                skip =grid_cells_equal(gc, &GRID_DEFAULT_CELL);
             } else {
                 gce = (*gl).celldata.add((*s).cx as usize);
                 if (*gce).flags.intersects(grid_flag::EXTENDED)

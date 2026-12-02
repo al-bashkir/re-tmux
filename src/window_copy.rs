@@ -1097,7 +1097,8 @@ pub unsafe fn window_copy_formats(wme: *mut window_mode_entry, ft: *mut format_t
         let hsize = screen_hsize((*data).backing);
 
         let gl = grid_get_line((*(*data).backing).grid, hsize - (*data).oy);
-        format_add!(ft, "top_line_time", "{}", (*gl).time as u64);
+        let t = grid_line_time(gl);
+        format_add!(ft, "top_line_time", "{}", t as u64);
 
         format_add!(ft, "scroll_position", "{}", (*data).oy);
         let (position, limit) = if window_copy_line_number_is_absolute(wme) {
@@ -2220,7 +2221,7 @@ pub unsafe fn window_copy_cmd_next_matching_bracket(
                             np -= 1;
                             continue 'outer;
                         }
-                        if (*gl).cellsize > (*(*s).grid).sx {
+                        if (*gl).cellsize as u32 > (*(*s).grid).sx {
                             np -= 1;
                             continue 'outer;
                         }
@@ -4568,7 +4569,7 @@ pub unsafe fn window_copy_cellstring(
     unsafe {
         // struct grid_cell_entry *gce;
 
-        if px >= (*gl).cellsize {
+        if px >= (*gl).cellsize as u32 {
             *size = 1;
             *allocated = 0;
             return c!(" ") as *mut u8; // TODO think of a better type-safe way to represent returning a MaybeAllocated type
@@ -6853,13 +6854,13 @@ pub unsafe fn window_copy_copy_line(
 
         // Work out if the line was wrapped at the screen edge and all of it is on screen.
         let gl = grid_get_line(gd, sy);
-        if (*gl).flags.intersects(grid_line_flag::WRAPPED) && (*gl).cellsize <= (*gd).sx {
+        if (*gl).flags.intersects(grid_line_flag::WRAPPED) && (*gl).cellsize as u32 <= (*gd).sx {
             wrapped = true;
         }
 
         // If the line was wrapped, don't strip spaces (use the full length).
         let xx = if wrapped {
-            (*gl).cellsize
+            (*gl).cellsize as u32
         } else {
             window_copy_find_length(wme, sy)
         };

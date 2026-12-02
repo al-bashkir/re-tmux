@@ -3374,12 +3374,31 @@ unsafe fn input_fire_command_event(wp: *mut window_pane, name: &str) {
     }
 }
 
+/// Parse the OSC 133 D exit status.
+unsafe fn input_osc_133_exit_status(p: *const u8) -> i32 {
+    // SAFETY: p is the NUL terminated string of the sequence.
+    let s = unsafe { std::slice::from_raw_parts(p, strlen(p)) };
+    if s.get(1) != Some(&b';') || s.len() < 3 {
+        return 0;
+    }
+    let arg = &s[2..];
+    let arg = &arg[..arg.iter().position(|&b| b == b';').unwrap_or(arg.len())];
+    if arg.is_empty() || arg.contains(&b'=') {
+        return 0;
+    }
+    match std::str::from_utf8(arg).map(|arg| crate::compat::strtonum_(arg, 0, 255)) {
+        Ok(Ok(status)) => status,
+        _ => 255,
+    }
+}
+
 /// Handle the OSC 133 sequence.
 unsafe fn input_osc_133(ictx: *mut input_ctx, p: *const u8) {
     unsafe {
         let wp = (*ictx).wp;
-        let gd = (*(*ictx).ctx.s).grid;
-        let line = (*(*ictx).ctx.s).cy + (*gd).hsize;
+        let s = (*ictx).ctx.s;
+        let gd = (*s).grid;
+        let line = (*s).cy + (*gd).hsize;
         let mut gl = null_mut();
 
         if line < (*gd).hsize + (*gd).sy {
@@ -3387,8 +3406,10 @@ unsafe fn input_osc_133(ictx: *mut input_ctx, p: *const u8) {
         }
 
         match *p {
-            b'A' => {
+            b'A' | b'N' => {
                 if !gl.is_null() {
+                    (*gl).osc133_data = osc133_data::default();
+                    (*gl).osc133_data.prompt_col = (*s).cx as u16;
                     (*gl).flags |= grid_line_flag::START_PROMPT;
                 }
                 if !wp.is_null() {
@@ -3396,9 +3417,28 @@ unsafe fn input_osc_133(ictx: *mut input_ctx, p: *const u8) {
                     events_fire_pane("pane-shell-prompt", wp);
                 }
             }
+            b'P' => {
+                if !gl.is_null() {
+                    let arg = CStr::from_ptr(p.cast()).to_bytes();
+                    match arg.windows(4).position(|w| w == b";k=s") {
+                        Some(i) if matches!(arg.get(i + 4), None | Some(b';')) => {
+                            (*gl).flags |= grid_line_flag::SECOND_PROMPT;
+                        }
+                        _ => (*gl).flags |= grid_line_flag::START_PROMPT,
+                    }
+                    (*gl).osc133_data.prompt_col = (*s).cx as u16;
+                }
+            }
+            b'B' | b'I' => {
+                if !gl.is_null() {
+                    (*gl).flags |= grid_line_flag::START_COMMAND;
+                    (*gl).osc133_data.cmd_col = (*s).cx as u16;
+                }
+            }
             b'C' => {
                 if !gl.is_null() {
                     (*gl).flags |= grid_line_flag::START_OUTPUT;
+                    (*gl).osc133_data.out_start_col = (*s).cx as u16;
                 }
                 if !wp.is_null() {
                     (*wp).cmd_start_time = libc::time(null_mut());
@@ -3408,17 +3448,19 @@ unsafe fn input_osc_133(ictx: *mut input_ctx, p: *const u8) {
                     input_fire_command_event(wp, "pane-command-started");
                 }
             }
-            b'D' if !wp.is_null() => {
-                (*wp).cmd_end_time = libc::time(null_mut());
-                (*wp).flags &= !window_pane_flags::PANE_CMDRUNNING;
-                (*wp).cmd_status = -1;
-                if *p.add(1) == b';'
-                    && *p.add(2) != b'\0'
-                    && let Ok(status) = strtonum(p.add(2), 0, i32::MAX)
-                {
+            b'D' => {
+                let status = input_osc_133_exit_status(p);
+                if !wp.is_null() {
+                    (*wp).cmd_end_time = libc::time(null_mut());
+                    (*wp).flags &= !window_pane_flags::PANE_CMDRUNNING;
                     (*wp).cmd_status = status;
+                    input_fire_command_event(wp, "pane-command-finished");
                 }
-                input_fire_command_event(wp, "pane-command-finished");
+                if !gl.is_null() {
+                    (*gl).flags |= grid_line_flag::END_OUTPUT;
+                    (*gl).osc133_data.out_end_col = (*s).cx as u16;
+                    (*gl).osc133_data.exit_status = status as u8;
+                }
             }
             _ => (),
         }
@@ -3897,6 +3939,32 @@ unsafe fn input_report_current_theme(ictx: *mut input_ctx) {
 mod tests {
     use super::*;
     use progress_bar_state::*;
+
+    #[test]
+    fn osc_133_exit_status() {
+        for (seq, want) in [
+            (&b"D"[..], 0),
+            (b"D;", 0),
+            (b"D;0", 0),
+            (b"D;7", 7),
+            (b"D;255", 255),
+            (b"D;7;aid=1", 7),
+            (b"D;;x", 0),
+            (b"D;=1", 0),
+            (b"D;7=1", 0),
+            (b"D;aid=1", 0),
+            (b"D;256", 255),
+            (b"D;-1", 255),
+            (b"D;x", 255),
+            (b"D;\xff", 255),
+            (b"Dx7", 0),
+        ] {
+            let mut z = seq.to_vec();
+            z.push(0);
+            // SAFETY: z is NUL terminated.
+            assert_eq!(unsafe { input_osc_133_exit_status(z.as_ptr()) }, want, "{seq:?}");
+        }
+    }
 
     #[test]
     fn osc_9_4_good() {

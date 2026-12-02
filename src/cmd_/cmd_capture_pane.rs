@@ -148,13 +148,21 @@ unsafe fn cmd_capture_pane_grid(wp: *mut window_pane, len: *mut usize) -> *mut u
         for yy in 0..(*gd).hsize + (*gd).sy {
             let gl = grid_get_line(gd, yy);
             let p = if yy < (*gd).hsize { "-".to_string() } else { (yy - (*gd).hsize).to_string() };
-            let line = format!(
-                "\tL {yy} ({p}) flags={}[{:x}] {}/{}\n",
+            let od = (*gl).osc133_data;
+            let mut line = format!(
+                "\tL {yy} ({p}) flags={}[{:x}] {}/{}",
                 grid_line_flags_string((*gl).flags),
                 (*gl).flags.bits(),
                 (*gl).cellused,
                 (*gl).cellsize,
             );
+            if (*gl).flags.intersects(grid_line_flag::OSC133_FLAGS) {
+                line.push_str(&format!(
+                    " osc133={},{},{},{},{}",
+                    od.prompt_col, od.cmd_col, od.out_start_col, od.out_end_col, od.exit_status
+                ));
+            }
+            line.push('\n');
             buf = cmd_capture_pane_append(buf, len, line.as_bytes().as_ptr(), line.len());
 
             for xx in 0..(*gd).sx {
@@ -222,7 +230,7 @@ unsafe fn cmd_capture_pane_hyperlinks(
             return line;
         }
 
-        for i in 0..(*gl).cellused {
+        for i in 0..(*gl).cellused as u32 {
             grid_get_cell(gd, i, py, &raw mut gc);
             if gc.link == 0 || links.contains(&gc.link) {
                 continue;

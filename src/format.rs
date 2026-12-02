@@ -1010,12 +1010,12 @@ pub unsafe fn format_cb_history_all_bytes(ft: *mut format_tree) -> format_table_
 
         let gd = (*wp).base.grid;
         let lines = (*gd).hsize + (*gd).sy;
-        let mut cells = 0;
+        let mut cells = 0u32;
         let mut extended_cells = 0;
 
         for i in 0..lines {
             let gl = grid_get_line(gd, i);
-            cells += (*gl).cellsize;
+            cells += (*gl).cellsize as u32;
             extended_cells += (*gl).extdsize;
         }
 

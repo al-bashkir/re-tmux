@@ -753,13 +753,23 @@ bitflags::bitflags! {
     /// Grid line flags.
     #[repr(transparent)]
     #[derive(Copy, Clone, Eq, PartialEq)]
-    struct grid_line_flag: i32 {
-        const WRAPPED      = 1 << 0; // 0x1
-        const EXTENDED     = 1 << 1; // 0x2
-        const DEAD         = 1 << 2; // 0x4
-        const START_PROMPT = 1 << 3; // 0x8
-        const START_OUTPUT = 1 << 4; // 0x10
-        const HYPERLINK    = 1 << 5; // 0x20
+    struct grid_line_flag: u16 {
+        const WRAPPED       = 1 << 0; // 0x1
+        const EXTENDED      = 1 << 1; // 0x2
+        const DEAD          = 1 << 2; // 0x4
+        const START_PROMPT  = 1 << 3; // 0x8
+        const SECOND_PROMPT = 1 << 4; // 0x10
+        const START_COMMAND = 1 << 5; // 0x20
+        const START_OUTPUT  = 1 << 6; // 0x40
+        const END_OUTPUT    = 1 << 7; // 0x80
+        const HYPERLINK     = 1 << 8; // 0x100
+
+        /// All OSC 133 flags.
+        const OSC133_FLAGS = Self::START_PROMPT.bits()
+            | Self::SECOND_PROMPT.bits()
+            | Self::START_COMMAND.bits()
+            | Self::START_OUTPUT.bits()
+            | Self::END_OUTPUT.bits();
     }
 }
 
@@ -873,18 +883,31 @@ struct grid_cell_entry {
     flags: grid_flag,
 }
 
+/// OSC 133 data for a grid line.
+#[derive(Copy, Clone, Default)]
+#[repr(C)]
+struct osc133_data {
+    prompt_col: u16,
+    cmd_col: u16,
+    out_start_col: u16,
+    out_end_col: u16,
+    exit_status: u8,
+}
+
 /// Grid line.
 #[repr(C)]
 struct grid_line {
     celldata: *mut grid_cell_entry,
-    cellused: u32,
-    cellsize: u32,
-
     extddata: *mut grid_extd_entry,
+
+    cellused: u16,
+    cellsize: u16,
     extdsize: u32,
 
+    /// Seconds since the server start plus one; 0 is no time (see grid_line_time).
+    time: u32,
+    osc133_data: osc133_data,
     flags: grid_line_flag,
-    time: time_t,
 }
 
 const GRID_HISTORY: i32 = 0x1; // scroll lines into history

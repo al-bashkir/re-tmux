@@ -201,7 +201,7 @@ pub unsafe fn tty_draw_line(
 
         // Clamp the width to cellsize - note this is not cellused, because there may be empty
         // background cells after it (from BCE).
-        let cellsize = (*grid_get_line(gd, (*gd).hsize + py)).cellsize;
+        let cellsize = (*grid_get_line(gd, (*gd).hsize + py)).cellsize as u32;
         let ex = if screen_size_x(s) > cellsize {
             cellsize
         } else {
