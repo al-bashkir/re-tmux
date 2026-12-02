@@ -2879,13 +2879,14 @@ pub unsafe fn window_pane_scrollbar_hide(wp: *mut window_pane) {
 /// Ask for a redraw of the scrollbar of a pane, if it has one.
 pub unsafe fn window_pane_scrollbar_redraw(wp: *mut window_pane) {
     unsafe {
+        if !window_pane_scrollbar_visible(wp) {
+            return;
+        }
         if window_pane_scrollbar_overlay_visible(wp) {
             (*wp).flags |= window_pane_flags::PANE_REDRAW;
             return;
         }
-        if window_pane_show_scrollbar(wp) {
-            (*wp).flags |= window_pane_flags::PANE_REDRAWSCROLLBAR;
-        }
+        (*wp).flags |= window_pane_flags::PANE_REDRAWSCROLLBAR;
     }
 }
 
