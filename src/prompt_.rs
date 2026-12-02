@@ -241,7 +241,7 @@ impl Drop for prompt {
 
 /// Get prompt flags as a string.
 fn prompt_flags_to_string(flags: prompt_flags) -> String {
-    const NAMES: [(prompt_flags, &str); 12] = [
+    const NAMES: [(prompt_flags, &str); 13] = [
         (prompt_flags::PROMPT_SINGLE, "SINGLE"),
         (prompt_flags::PROMPT_NUMERIC, "NUMERIC"),
         (prompt_flags::PROMPT_INCREMENTAL, "INCREMENTAL"),
@@ -254,6 +254,7 @@ fn prompt_flags_to_string(flags: prompt_flags) -> String {
         (prompt_flags::PROMPT_COMMANDMODE, "COMMANDMODE"),
         (prompt_flags::PROMPT_ISPANE, "ISPANE"),
         (prompt_flags::PROMPT_ISMODE, "ISMODE"),
+        (prompt_flags::PROMPT_EDITARROWS, "EDITARROWS"),
     ];
     NAMES
         .iter()
@@ -1129,7 +1130,9 @@ impl prompt {
 
         if !append {
             // A movement key is for the owner of an incremental prompt.
-            if self.flags.intersects(prompt_flags::PROMPT_INCREMENTAL) && is_movement_key(key) {
+            if self.flags.intersects(prompt_flags::PROMPT_INCREMENTAL)
+                && is_movement_key(key, self.flags)
+            {
                 return Step::Move(buffer_bytes(&self.buffer));
             }
 
@@ -1161,17 +1164,14 @@ fn quoted_key(key: key_code) -> Option<key_code> {
     }
 }
 
-/// Is this a key that moves the cursor of an incremental prompt by a line or a page?
-fn is_movement_key(key: key_code) -> bool {
-    matches!(
-        key,
-        code::KEYC_UP
-            | code::KEYC_DOWN
-            | code::KEYC_LEFT
-            | code::KEYC_RIGHT
-            | code::KEYC_PPAGE
-            | code::KEYC_NPAGE
-    )
+/// Is this a key that moves the cursor of an incremental prompt by a line or a page? The keys Left
+/// and Right edit the text instead if the prompt has the flag `PROMPT_EDITARROWS`.
+fn is_movement_key(key: key_code, flags: prompt_flags) -> bool {
+    match key {
+        code::KEYC_UP | code::KEYC_DOWN | code::KEYC_PPAGE | code::KEYC_NPAGE => true,
+        code::KEYC_LEFT | code::KEYC_RIGHT => !flags.intersects(prompt_flags::PROMPT_EDITARROWS),
+        _ => false,
+    }
 }
 
 /// The values of the command-alias option.
@@ -1684,9 +1684,6 @@ pub unsafe fn prompt_mouse(
     unsafe {
         if x < ax || x >= ax.saturating_add(aw) {
             return PROMPT_KEY_NOT_HANDLED;
-        }
-        if (*pr).flags.intersects(prompt_flags::PROMPT_INCREMENTAL) {
-            return PROMPT_KEY_HANDLED;
         }
 
         let start = prompt_width(pr, aw);
@@ -2367,6 +2364,34 @@ mod tests {
             press(&mut p, code::R_CTRL),
             Step::Return(prompt_key_result::PROMPT_KEY_HANDLED)
         ));
+    }
+
+    #[test]
+    fn arrows_edit_the_text_when_the_prompt_asks_for_it() {
+        let flags = prompt_flags::PROMPT_INCREMENTAL | prompt_flags::PROMPT_EDITARROWS;
+        let mut p = make("ab", flags, modekey::MODEKEY_EMACS);
+        // The keys for a line or a page are still for the owner.
+        for key in [code::KEYC_UP, code::KEYC_DOWN, code::KEYC_PPAGE, code::KEYC_NPAGE] {
+            assert!(matches!(press(&mut p, key), Step::Move(_)));
+        }
+        // Left and Right move the cursor in the text, which the owner sees as a change only when
+        // a character is typed.
+        assert!(matches!(
+            press(&mut p, code::KEYC_LEFT),
+            Step::Return(prompt_key_result::PROMPT_KEY_HANDLED)
+        ));
+        assert_eq!(p.index, 1);
+        assert!(matches!(press(&mut p, 'X' as key_code), Step::Changed { .. }));
+        assert_eq!(text(&p), "aXb");
+        assert!(matches!(
+            press(&mut p, code::KEYC_RIGHT),
+            Step::Return(prompt_key_result::PROMPT_KEY_HANDLED)
+        ));
+        assert_eq!(p.index, 3);
+        // Without the flag they are for the owner.
+        let mut p = make("ab", prompt_flags::PROMPT_INCREMENTAL, modekey::MODEKEY_EMACS);
+        assert!(matches!(press(&mut p, code::KEYC_LEFT), Step::Move(_)));
+        assert_eq!(p.index, 2);
     }
 
     #[test]

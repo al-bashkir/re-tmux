@@ -2519,6 +2519,7 @@ bitflags::bitflags! {
         const PROMPT_COMMANDMODE = 0x200;
         const PROMPT_ISPANE = 0x400;
         const PROMPT_ISMODE = 0x800;
+        const PROMPT_EDITARROWS = 0x1000;
     }
 }
 
