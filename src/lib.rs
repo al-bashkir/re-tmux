@@ -2651,10 +2651,13 @@ enum monitor_type {
     MONITOR_WINDOW,
     MONITOR_ALL_WINDOWS,
 }
+/// Report the first value of a subscription as a change.
+const MONITOR_NOTIFY_INITIAL: u32 = 0x1;
 #[repr(C)]
 struct monitor_change {
     name: *const u8,
     value: *const u8,
+    last: *const u8,
 
     c: *mut client,
     s: *mut session,

@@ -29,43 +29,15 @@ pub static CMD_REFRESH_CLIENT_ENTRY: cmd_entry = cmd_entry {
 
 pub unsafe fn cmd_refresh_client_update_subscription(tc: *mut client, value: *const u8) {
     unsafe {
-        let subid = -1;
-        let copy;
-        'out: {
-            let name = xstrdup(value).as_ptr();
-            copy = name;
-            let mut split = strchr(copy, ':' as i32);
-            if split.is_null() {
-                control_remove_sub(tc, copy);
-                break 'out;
-            }
-            *split = b'\0' as _;
-            split = split.add(1);
-
-            let what = split;
-            split = strchr(what, ':' as i32);
-            if split.is_null() {
-                break 'out;
-            }
-            *split = b'\0';
-            split = split.add(1);
-
-            let subtype = if streq_(what, "%*") {
-                monitor_type::MONITOR_ALL_PANES
-            } else if sscanf(what.cast(), c"%%%d".as_ptr(), &subid) == 1 && subid >= 0 {
-                monitor_type::MONITOR_PANE
-            } else if streq_(what, "@*") {
-                monitor_type::MONITOR_ALL_WINDOWS
-            } else if sscanf(what.cast(), c"@%d".as_ptr(), &subid) == 1 && subid >= 0 {
-                monitor_type::MONITOR_WINDOW
-            } else {
-                monitor_type::MONITOR_SESSION
-            };
-            control_add_sub(tc, name, subtype, subid, split);
-        }
-
-        // out:
-        free_(copy);
+        let Some((name, type_, id, format)) = monitor_parse(&cstr_to_str(value)) else {
+            control_remove_sub(tc, value.cast_mut());
+            return;
+        };
+        // A name or a format has no NUL: it came from a C string.
+        let (Ok(name), Ok(format)) = (CString::new(name), CString::new(format)) else {
+            return;
+        };
+        control_add_sub(tc, name.as_ptr().cast_mut().cast(), type_, id, format.as_ptr().cast());
     }
 }
 

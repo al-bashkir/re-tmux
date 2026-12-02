@@ -19,12 +19,51 @@ pub struct notify_entry {
     pub name: *mut u8,
     pub fs: cmd_find_state,
     pub formats: *mut format_tree,
+    pub oo: *mut options,
 
     pub client: *mut client,
     pub session: *mut session,
     pub window: *mut window,
     pub pane: i32,
     pub pbname: *mut u8,
+    pub expand: bool,
+}
+
+/// A hook that is run when the value of a subscription changes (set-hook -B).
+pub struct notify_monitor {
+    oo: *mut options,
+
+    set: *mut monitor_set,
+    fs: cmd_find_state,
+
+    type_: monitor_type,
+    id: i32,
+    format: CString,
+}
+
+/// Parse the value of a hook. If the entry has to be expanded, the value is expanded first with
+/// the state of the hook and the values of the entry.
+unsafe fn notify_parse_hook(
+    ne: *mut notify_entry,
+    fs: *mut cmd_find_state,
+    value: *const u8,
+) -> Result<*mut cmd_list, *mut u8> {
+    unsafe {
+        if !(*ne).expand {
+            return cmd_parse_from_string(&cstr_to_str(value), None);
+        }
+
+        let ft = format_create_defaults(null_mut(), (*ne).client, (*fs).s, (*fs).wl, (*fs).wp);
+        if !(*ne).formats.is_null() {
+            format_merge(ft, (*ne).formats);
+        }
+        let expanded = format_expand(ft, value);
+        format_free(ft);
+
+        let pr = cmd_parse_from_string(&cstr_to_str(expanded), None);
+        free_(expanded);
+        pr
+    }
 }
 
 pub unsafe fn notify_insert_one_hook(
@@ -48,7 +87,10 @@ pub unsafe fn notify_insert_one_hook(
             free_(s);
         }
         let new_item = cmdq_get_command(cmdlist, state);
-        cmdq_insert_after(item, new_item)
+        if !item.is_null() {
+            return cmdq_insert_after(item, new_item);
+        }
+        cmdq_append(null_mut(), new_item)
     }
 }
 
@@ -67,19 +109,26 @@ pub unsafe fn notify_insert_hook(mut item: *mut cmdq_item, ne: *mut notify_entry
             cmd_find_copy_state(&raw mut fs, &raw mut (*ne).fs);
         }
 
-        let mut oo = if fs.s.is_null() {
-            GLOBAL_S_OPTIONS
+        let mut oo;
+        let mut o;
+        if !(*ne).oo.is_null() {
+            oo = (*ne).oo;
+            o = options_get_only(oo, &cstr_to_str((*ne).name));
         } else {
-            (*fs.s).options
-        };
-        let mut o = options_get(&mut *oo, &cstr_to_str((*ne).name));
-        if o.is_null() && !fs.wp.is_null() {
-            oo = (*fs.wp).options;
+            oo = if fs.s.is_null() {
+                GLOBAL_S_OPTIONS
+            } else {
+                (*fs.s).options
+            };
             o = options_get(&mut *oo, &cstr_to_str((*ne).name));
-        }
-        if o.is_null() && !fs.wl.is_null() {
-            oo = (*(*fs.wl).window).options;
-            o = options_get(&mut *oo, &cstr_to_str((*ne).name));
+            if o.is_null() && !fs.wp.is_null() {
+                oo = (*fs.wp).options;
+                o = options_get(&mut *oo, &cstr_to_str((*ne).name));
+            }
+            if o.is_null() && !fs.wl.is_null() {
+                oo = (*(*fs.wl).window).options;
+                o = options_get(&mut *oo, &cstr_to_str((*ne).name));
+            }
         }
         if o.is_null() {
             log_debug!("{}: hook {} not found", __func__, _s((*ne).name));
@@ -95,7 +144,7 @@ pub unsafe fn notify_insert_hook(mut item: *mut cmdq_item, ne: *mut notify_entry
 
         if *(*ne).name == b'@' {
             let value = options_get_string(oo, &cstr_to_str((*ne).name));
-            match cmd_parse_from_string(&cstr_to_str(value), None) {
+            match notify_parse_hook(ne, &raw mut fs, value) {
                 Err(error) => {
                     log_debug!(
                         "{}: can't parse hook {}: {}",
@@ -198,6 +247,140 @@ pub unsafe fn notify_callback(item: *mut cmdq_item, data: *mut c_void) -> cmd_re
     }
 
     cmd_retval::CMD_RETURN_NORMAL
+}
+
+/// Free a hook subscription and its monitor.
+pub unsafe fn notify_monitor_free(nhm: *mut notify_monitor) {
+    unsafe {
+        monitor_destroy((*nhm).set);
+        drop(Box::from_raw(nhm));
+    }
+}
+
+/// Remove the subscription of a hook, if it has one.
+pub unsafe fn notify_monitor_remove(oo: *mut options, name: &str) {
+    unsafe {
+        let o = options_get_only(oo, name);
+        if o.is_null() {
+            return;
+        }
+
+        let nhm = options_get_monitor_data(o);
+        if !nhm.is_null() {
+            options_set_monitor_data(o, null_mut());
+            notify_monitor_free(nhm);
+        }
+    }
+}
+
+/// A subscription of a hook has changed: run the hook. The formats of the subscription do not
+/// start jobs, and neither do the formats that expand the hook.
+unsafe fn notify_monitor_cb(change: *mut monitor_change, data: *mut c_void) {
+    unsafe {
+        let nhm: *mut notify_monitor = data.cast();
+        let mut ne: notify_entry = zeroed();
+
+        let item = cmdq_running(null_mut());
+        if !item.is_null() && cmdq_get_flags(item).intersects(cmdq_state_flags::CMDQ_STATE_NOHOOKS)
+        {
+            return;
+        }
+
+        ne.name = (*change).name.cast_mut();
+        ne.oo = (*nhm).oo;
+        ne.client = (*change).c;
+        ne.expand = true;
+        if !(*change).wp.is_null() && !(*change).wl.is_null() {
+            cmd_find_from_winlink_pane(&raw mut ne.fs, (*change).wl, (*change).wp, cmd_find_flags::empty());
+        } else if !(*change).wl.is_null() {
+            cmd_find_from_winlink(&raw mut ne.fs, (*change).wl, cmd_find_flags::empty());
+        } else if !(*change).s.is_null() {
+            cmd_find_from_session(&raw mut ne.fs, (*change).s, cmd_find_flags::empty());
+        } else {
+            cmd_find_copy_state(&raw mut ne.fs, &raw mut (*nhm).fs);
+        }
+        ne.formats = format_create((*change).c, item, FORMAT_NONE, format_flags::FORMAT_NOJOBS);
+        format_add!(ne.formats, "hook", "{}", _s((*change).name));
+        format_add!(ne.formats, "hook_value", "{}", _s((*change).value));
+        let last = if (*change).last.is_null() {
+            String::new()
+        } else {
+            _s((*change).last).to_string()
+        };
+        format_add!(ne.formats, "hook_last", "{}", last);
+        if !(*change).s.is_null() {
+            format_add!(ne.formats, "hook_session", "${}", (*(*change).s).id);
+            format_add!(ne.formats, "hook_session_name", "{}", (*(*change).s).name);
+        }
+        if !(*change).wl.is_null() {
+            let w = (*(*change).wl).window;
+            format_add!(ne.formats, "hook_window", "@{}", (*w).id);
+            format_add!(ne.formats, "hook_window_name", "{}", _s((*w).name));
+            format_add!(ne.formats, "hook_window_index", "{}", (*(*change).wl).idx);
+        }
+        if !(*change).wp.is_null() {
+            format_add!(ne.formats, "hook_pane", "%{}", (*(*change).wp).id);
+        }
+
+        notify_insert_hook(item, &raw mut ne);
+        format_free(ne.formats);
+    }
+}
+
+/// Add a subscription to a hook: when the value of the format changes, the hook runs.
+pub unsafe fn notify_monitor_add(
+    oo: *mut options,
+    name: &str,
+    type_: monitor_type,
+    id: i32,
+    format: &str,
+    fs: *mut cmd_find_state,
+    s: *mut session,
+) {
+    unsafe {
+        let (Ok(cname), Ok(cformat)) = (CString::new(name), CString::new(format)) else {
+            return;
+        };
+
+        notify_monitor_remove(oo, name);
+        let mut o = options_get_only(oo, name);
+        if o.is_null() {
+            o = options_set_string!(oo, name, false, "");
+        }
+
+        let nhm = Box::into_raw(Box::new(notify_monitor {
+            oo,
+            set: null_mut(),
+            fs: zeroed(),
+            type_,
+            id,
+            format: cformat,
+        }));
+        cmd_find_copy_state(&raw mut (*nhm).fs, fs);
+        (*nhm).set = monitor_create_session(s, notify_monitor_cb, nhm.cast());
+        options_set_monitor_data(o, nhm);
+        monitor_add((*nhm).set, cname.as_ptr().cast(), type_, id, (*nhm).format.as_ptr().cast(), 0);
+    }
+}
+
+/// Convert the subscription of a hook to the text that sets it, or None if it has none.
+pub unsafe fn notify_monitor_to_string(o: *mut options_entry) -> Option<String> {
+    unsafe {
+        let nhm = options_get_monitor_data(o);
+        if nhm.is_null() {
+            return None;
+        }
+        let name = options_name(o);
+        let format = (*nhm).format.to_string_lossy();
+
+        Some(match (*nhm).type_ {
+            monitor_type::MONITOR_SESSION => format!("{name}::{format}"),
+            monitor_type::MONITOR_PANE => format!("{name}:%{}:{format}", (*nhm).id),
+            monitor_type::MONITOR_ALL_PANES => format!("{name}:%*:{format}"),
+            monitor_type::MONITOR_WINDOW => format!("{name}:@{}:{format}", (*nhm).id),
+            monitor_type::MONITOR_ALL_WINDOWS => format!("{name}:@*:{format}"),
+        })
+    }
 }
 
 pub unsafe fn notify_add(

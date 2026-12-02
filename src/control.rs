@@ -803,7 +803,7 @@ pub unsafe fn control_start(c: *mut client) {
         rb_init(&raw mut (*cs).panes);
         tailq_init(&raw mut (*cs).pending_list);
         tailq_init(&raw mut (*cs).all_blocks);
-        (*cs).subs = monitor_create(c, control_sub_change, null_mut());
+        (*cs).subs = monitor_create_client(c, control_sub_change, null_mut());
 
         (*cs).read_event = bufferevent_new(
             (*c).fd,
@@ -893,7 +893,7 @@ pub unsafe fn control_add_sub(
     unsafe {
         let cs = (*c).control_state;
 
-        monitor_add((*cs).subs, name, type_, id, format);
+        monitor_add((*cs).subs, name, type_, id, format, MONITOR_NOTIFY_INITIAL);
     }
 }
 

@@ -19,6 +19,7 @@ struct monitor_pane {
     pane: u32,
     idx: u32,
     last: *mut u8,
+    generation: u32,
 
     entry: rb_entry<monitor_pane>,
 }
@@ -30,6 +31,7 @@ struct monitor_window {
     window: u32,
     idx: u32,
     last: *mut u8,
+    generation: u32,
 
     entry: rb_entry<monitor_window>,
 }
@@ -43,6 +45,7 @@ struct monitor_item {
 
     type_: monitor_type,
     id: u32,
+    flags: u32,
 
     last: *mut u8,
     panes: monitor_panes,
@@ -56,11 +59,46 @@ type monitor_items = rb_head<monitor_item>;
 #[repr(C)]
 pub struct monitor_set {
     client: *mut client,
+    session: *mut session,
     cb: monitor_cb,
     data: *mut c_void,
 
     items: monitor_items,
     timer: event,
+    generation: u32,
+}
+
+/// Get the session for this monitor set.
+unsafe fn monitor_get_session(ms: *mut monitor_set) -> *mut session {
+    unsafe {
+        if !(*ms).client.is_null() {
+            return (*(*ms).client).session;
+        }
+        let s = (*ms).session;
+        if s.is_null() {
+            return rb_min::<_, discr_entry>(&raw mut SESSIONS);
+        }
+        // The set holds a reference, so the session can be dead but not freed.
+        if session_find_by_id((*s).id).map(NonNull::as_ptr) != Some(s) {
+            return null_mut();
+        }
+        s
+    }
+}
+
+/// Create a format tree for a subscription. A subscription is checked by the server, not for a
+/// command, so it must not start jobs.
+unsafe fn monitor_create_formats(
+    c: *mut client,
+    s: *mut session,
+    wl: *mut winlink,
+    wp: *mut window_pane,
+) -> *mut format_tree {
+    unsafe {
+        let ft = format_create(null_mut(), null_mut(), 0, format_flags::FORMAT_NOJOBS);
+        format_defaults(ft, c, NonNull::new(s), NonNull::new(wl), NonNull::new(wp));
+        ft
+    }
 }
 
 /// Compare subscriptions.
@@ -133,11 +171,13 @@ unsafe fn monitor_report(
     wl: *mut winlink,
     wp: *mut window_pane,
     value: *const u8,
+    last: *const u8,
 ) {
     unsafe {
         let mut change = monitor_change {
             name: (*me).name,
             value,
+            last,
             c: (*ms).client,
             s,
             wl,
@@ -153,6 +193,36 @@ unsafe fn monitor_report(
     }
 }
 
+/// Check a value against its last value and report if changed. This takes the value.
+unsafe fn monitor_check_value(
+    ms: *mut monitor_set,
+    me: *mut monitor_item,
+    s: *mut session,
+    wl: *mut winlink,
+    wp: *mut window_pane,
+    value: *mut u8,
+    last: *mut *mut u8,
+) {
+    unsafe {
+        if (*last).is_null() {
+            *last = value;
+            if (*me).flags & MONITOR_NOTIFY_INITIAL != 0 {
+                monitor_report(ms, me, s, wl, wp, value, null());
+            }
+            return;
+        }
+
+        if libc::strcmp(value, *last) == 0 {
+            free_(value);
+            return;
+        }
+
+        monitor_report(ms, me, s, wl, wp, value, *last);
+        free_(*last);
+        *last = value;
+    }
+}
+
 /// Check session subscription.
 unsafe fn monitor_check_session(
     ms: *mut monitor_set,
@@ -160,18 +230,11 @@ unsafe fn monitor_check_session(
     ft: *mut format_tree,
 ) {
     unsafe {
-        let s = (*(*ms).client).session;
+        let s = monitor_get_session(ms);
 
         let value = format_expand(ft, (*me).format);
 
-        if !(*me).last.is_null() && libc::strcmp(value, (*me).last) == 0 {
-            free_(value);
-            return;
-        }
-
-        monitor_report(ms, me, s, null_mut(), null_mut(), value);
-        free_((*me).last);
-        (*me).last = value;
+        monitor_check_value(ms, me, s, null_mut(), null_mut(), value, &raw mut (*me).last);
     }
 }
 
@@ -179,7 +242,7 @@ unsafe fn monitor_check_session(
 unsafe fn monitor_check_pane(ms: *mut monitor_set, me: *mut monitor_item) {
     unsafe {
         let c = (*ms).client;
-        let s = (*c).session;
+        let s = monitor_get_session(ms);
         let mut find: monitor_pane = zeroed();
 
         let wp = window_pane_find_by_id((*me).id);
@@ -193,7 +256,7 @@ unsafe fn monitor_check_pane(ms: *mut monitor_set, me: *mut monitor_item) {
                 continue;
             }
 
-            let ft = format_create_defaults(null_mut(), c, s, wl, wp);
+            let ft = monitor_create_formats(c, s, wl, wp);
             let value = format_expand(ft, (*me).format);
             format_free(ft);
 
@@ -207,14 +270,7 @@ unsafe fn monitor_check_pane(ms: *mut monitor_set, me: *mut monitor_item) {
                 rb_insert(&raw mut (*me).panes, mp);
             }
 
-            if !(*mp).last.is_null() && libc::strcmp(value, (*mp).last) == 0 {
-                free_(value);
-                continue;
-            }
-
-            monitor_report(ms, me, s, wl, wp, value);
-            free_((*mp).last);
-            (*mp).last = value;
+            monitor_check_value(ms, me, s, wl, wp, value, &raw mut (*mp).last);
         }
     }
 }
@@ -228,7 +284,7 @@ unsafe fn monitor_check_all_panes_one(
     wp: *mut window_pane,
 ) {
     unsafe {
-        let s = (*(*ms).client).session;
+        let s = monitor_get_session(ms);
         let mut find: monitor_pane = zeroed();
 
         let value = format_expand(ft, (*me).format);
@@ -242,15 +298,23 @@ unsafe fn monitor_check_all_panes_one(
             (*mp).idx = (*wl).idx as u32;
             rb_insert(&raw mut (*me).panes, mp);
         }
+        (*mp).generation = (*ms).generation;
 
-        if !(*mp).last.is_null() && libc::strcmp(value, (*mp).last) == 0 {
-            free_(value);
-            return;
+        monitor_check_value(ms, me, s, wl, wp, value, &raw mut (*mp).last);
+    }
+}
+
+/// Remove all-panes entries not seen during the current scan.
+unsafe fn monitor_sweep_all_panes(me: *mut monitor_item, generation: u32) {
+    unsafe {
+        for mp in rb_foreach(&raw mut (*me).panes).map(NonNull::as_ptr) {
+            if (*mp).generation == generation {
+                continue;
+            }
+            rb_remove(&raw mut (*me).panes, mp);
+            free_((*mp).last);
+            free_(mp);
         }
-
-        monitor_report(ms, me, s, wl, wp, value);
-        free_((*mp).last);
-        (*mp).last = value;
     }
 }
 
@@ -258,7 +322,7 @@ unsafe fn monitor_check_all_panes_one(
 unsafe fn monitor_check_window(ms: *mut monitor_set, me: *mut monitor_item) {
     unsafe {
         let c = (*ms).client;
-        let s = (*c).session;
+        let s = monitor_get_session(ms);
         let mut find: monitor_window = zeroed();
 
         let w = window_find_by_id((*me).id);
@@ -273,7 +337,7 @@ unsafe fn monitor_check_window(ms: *mut monitor_set, me: *mut monitor_item) {
                 continue;
             }
 
-            let ft = format_create_defaults(null_mut(), c, s, wl, null_mut());
+            let ft = monitor_create_formats(c, s, wl, null_mut());
             let value = format_expand(ft, (*me).format);
             format_free(ft);
 
@@ -287,14 +351,7 @@ unsafe fn monitor_check_window(ms: *mut monitor_set, me: *mut monitor_item) {
                 rb_insert(&raw mut (*me).windows, mw);
             }
 
-            if !(*mw).last.is_null() && libc::strcmp(value, (*mw).last) == 0 {
-                free_(value);
-                continue;
-            }
-
-            monitor_report(ms, me, s, wl, null_mut(), value);
-            free_((*mw).last);
-            (*mw).last = value;
+            monitor_check_value(ms, me, s, wl, null_mut(), value, &raw mut (*mw).last);
         }
     }
 }
@@ -307,7 +364,7 @@ unsafe fn monitor_check_all_windows_one(
     wl: *mut winlink,
 ) {
     unsafe {
-        let s = (*(*ms).client).session;
+        let s = monitor_get_session(ms);
         let w = (*wl).window;
         let mut find: monitor_window = zeroed();
 
@@ -322,15 +379,23 @@ unsafe fn monitor_check_all_windows_one(
             (*mw).idx = (*wl).idx as u32;
             rb_insert(&raw mut (*me).windows, mw);
         }
+        (*mw).generation = (*ms).generation;
 
-        if !(*mw).last.is_null() && libc::strcmp(value, (*mw).last) == 0 {
-            free_(value);
-            return;
+        monitor_check_value(ms, me, s, wl, null_mut(), value, &raw mut (*mw).last);
+    }
+}
+
+/// Remove all-windows entries not seen during the current scan.
+unsafe fn monitor_sweep_all_windows(me: *mut monitor_item, generation: u32) {
+    unsafe {
+        for mw in rb_foreach(&raw mut (*me).windows).map(NonNull::as_ptr) {
+            if (*mw).generation == generation {
+                continue;
+            }
+            rb_remove(&raw mut (*me).windows, mw);
+            free_((*mw).last);
+            free_(mw);
         }
-
-        monitor_report(ms, me, s, wl, null_mut(), value);
-        free_((*mw).last);
-        (*mw).last = value;
     }
 }
 
@@ -338,9 +403,9 @@ unsafe fn monitor_check_all_windows_one(
 unsafe fn monitor_check_sessions(ms: *mut monitor_set) {
     unsafe {
         let c = (*ms).client;
-        let s = (*c).session;
+        let s = monitor_get_session(ms);
 
-        let ft = format_create_defaults(null_mut(), c, s, null_mut(), null_mut());
+        let ft = monitor_create_formats(c, s, null_mut(), null_mut());
         for me in rb_foreach(&raw mut (*ms).items).map(NonNull::as_ptr) {
             if (*me).type_ == monitor_type::MONITOR_SESSION {
                 monitor_check_session(ms, me, ft);
@@ -369,13 +434,20 @@ unsafe fn monitor_check_panes_windows(ms: *mut monitor_set) {
 unsafe fn monitor_check_all_panes(ms: *mut monitor_set) {
     unsafe {
         let c = (*ms).client;
-        let s = (*c).session;
+        let s = monitor_get_session(ms);
+        if s.is_null() {
+            return;
+        }
 
+        (*ms).generation = (*ms).generation.wrapping_add(1);
+        if (*ms).generation == 0 {
+            (*ms).generation = 1;
+        }
         for wl in rb_foreach(&raw mut (*s).windows).map(NonNull::as_ptr) {
             for wp in tailq_foreach::<_, discr_entry>(&raw mut (*(*wl).window).panes)
                 .map(NonNull::as_ptr)
             {
-                let ft = format_create_defaults(null_mut(), c, s, wl, wp);
+                let ft = monitor_create_formats(c, s, wl, wp);
                 for me in rb_foreach(&raw mut (*ms).items).map(NonNull::as_ptr) {
                     if (*me).type_ != monitor_type::MONITOR_ALL_PANES {
                         continue;
@@ -385,6 +457,11 @@ unsafe fn monitor_check_all_panes(ms: *mut monitor_set) {
                 format_free(ft);
             }
         }
+        for me in rb_foreach(&raw mut (*ms).items).map(NonNull::as_ptr) {
+            if (*me).type_ == monitor_type::MONITOR_ALL_PANES {
+                monitor_sweep_all_panes(me, (*ms).generation);
+            }
+        }
     }
 }
 
@@ -392,10 +469,17 @@ unsafe fn monitor_check_all_panes(ms: *mut monitor_set) {
 unsafe fn monitor_check_all_windows(ms: *mut monitor_set) {
     unsafe {
         let c = (*ms).client;
-        let s = (*c).session;
+        let s = monitor_get_session(ms);
+        if s.is_null() {
+            return;
+        }
 
+        (*ms).generation = (*ms).generation.wrapping_add(1);
+        if (*ms).generation == 0 {
+            (*ms).generation = 1;
+        }
         for wl in rb_foreach(&raw mut (*s).windows).map(NonNull::as_ptr) {
-            let ft = format_create_defaults(null_mut(), c, s, wl, null_mut());
+            let ft = monitor_create_formats(c, s, wl, null_mut());
             for me in rb_foreach(&raw mut (*ms).items).map(NonNull::as_ptr) {
                 if (*me).type_ != monitor_type::MONITOR_ALL_WINDOWS {
                     continue;
@@ -404,6 +488,11 @@ unsafe fn monitor_check_all_windows(ms: *mut monitor_set) {
             }
             format_free(ft);
         }
+        for me in rb_foreach(&raw mut (*ms).items).map(NonNull::as_ptr) {
+            if (*me).type_ == monitor_type::MONITOR_ALL_WINDOWS {
+                monitor_sweep_all_windows(me, (*ms).generation);
+            }
+        }
     }
 }
 
@@ -411,7 +500,6 @@ unsafe fn monitor_check_all_windows(ms: *mut monitor_set) {
 unsafe extern "C-unwind" fn monitor_timer(_fd: i32, _events: i16, ms: NonNull<monitor_set>) {
     unsafe {
         let ms: *mut monitor_set = ms.as_ptr();
-        let c = (*ms).client;
         let mut tv = timeval {
             tv_sec: 1,
             tv_usec: 0,
@@ -423,7 +511,7 @@ unsafe extern "C-unwind" fn monitor_timer(_fd: i32, _events: i16, ms: NonNull<mo
         log_debug!("{}: timer fired", "monitor_timer");
         evtimer_add(&raw mut (*ms).timer, &raw mut tv);
 
-        if (*c).session.is_null() {
+        if monitor_get_session(ms).is_null() {
             return;
         }
 
@@ -450,17 +538,41 @@ unsafe extern "C-unwind" fn monitor_timer(_fd: i32, _events: i16, ms: NonNull<mo
 }
 
 /// Create a monitor set.
-pub unsafe fn monitor_create(
+unsafe fn monitor_create(cb: monitor_cb, data: *mut c_void) -> *mut monitor_set {
+    unsafe {
+        let ms = xcalloc_::<monitor_set>(1).as_ptr();
+        (*ms).cb = cb;
+        (*ms).data = data;
+        rb_init(&raw mut (*ms).items);
+        ms
+    }
+}
+
+/// Create a client monitor set.
+pub unsafe fn monitor_create_client(
     c: *mut client,
     cb: monitor_cb,
     data: *mut c_void,
 ) -> *mut monitor_set {
     unsafe {
-        let ms = xcalloc_::<monitor_set>(1).as_ptr();
+        let ms = monitor_create(cb, data);
         (*ms).client = c;
-        (*ms).cb = cb;
-        (*ms).data = data;
-        rb_init(&raw mut (*ms).items);
+        ms
+    }
+}
+
+/// Create a monitor set for a session.
+pub unsafe fn monitor_create_session(
+    s: *mut session,
+    cb: monitor_cb,
+    data: *mut c_void,
+) -> *mut monitor_set {
+    unsafe {
+        let ms = monitor_create(cb, data);
+        (*ms).session = s;
+        if !s.is_null() {
+            session_add_ref(s, c!("monitor_create_session"));
+        }
         ms
     }
 }
@@ -478,8 +590,40 @@ pub unsafe fn monitor_destroy(ms: *mut monitor_set) {
         for me in rb_foreach(&raw mut (*ms).items).map(NonNull::as_ptr) {
             monitor_free_item(ms, me);
         }
+        if !(*ms).session.is_null() {
+            session_remove_ref((*ms).session, c!("monitor_destroy"));
+        }
         free_(ms);
     }
+}
+
+/// Parse a subscription of the form name:what:format. What is %*, %N, @* or @N; anything else
+/// is a session subscription.
+pub fn monitor_parse(value: &str) -> Option<(String, monitor_type, i32, String)> {
+    let (name, rest) = value.split_once(':')?;
+    let (what, format) = rest.split_once(':')?;
+
+    // Like sscanf "%d" and a test for an id of 0 or more: the digits may follow white space and
+    // a plus sign, and text after them is ignored.
+    let number = |text: &str| {
+        let text = text.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        let text = text.strip_prefix('+').unwrap_or(text);
+        let end = text.bytes().take_while(u8::is_ascii_digit).count();
+        text[..end].parse::<i32>().ok()
+    };
+
+    let (type_, id) = if what == "%*" {
+        (monitor_type::MONITOR_ALL_PANES, -1)
+    } else if let Some(id) = what.strip_prefix('%').and_then(number) {
+        (monitor_type::MONITOR_PANE, id)
+    } else if what == "@*" {
+        (monitor_type::MONITOR_ALL_WINDOWS, -1)
+    } else if let Some(id) = what.strip_prefix('@').and_then(number) {
+        (monitor_type::MONITOR_WINDOW, id)
+    } else {
+        (monitor_type::MONITOR_SESSION, -1)
+    };
+    Some((name.to_string(), type_, id, format.to_string()))
 }
 
 /// Add a subscription.
@@ -489,6 +633,7 @@ pub unsafe fn monitor_add(
     type_: monitor_type,
     id: i32,
     format: *const u8,
+    flags: u32,
 ) {
     unsafe {
         let tv = timeval {
@@ -508,6 +653,7 @@ pub unsafe fn monitor_add(
         (*me).format = xstrdup(format).as_ptr();
         (*me).type_ = type_;
         (*me).id = id as u32;
+        (*me).flags = flags;
         rb_init(&raw mut (*me).panes);
         rb_init(&raw mut (*me).windows);
         rb_insert(&raw mut (*ms).items, me);
@@ -533,5 +679,54 @@ pub unsafe fn monitor_remove(ms: *mut monitor_set, name: *const u8) {
         if rb_empty(&raw mut (*ms).items) && evtimer_initialized(&raw mut (*ms).timer) {
             evtimer_del(&raw mut (*ms).timer);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn needs_two_colons() {
+        assert!(monitor_parse("name").is_none());
+        assert!(monitor_parse("name:%*").is_none());
+        assert!(monitor_parse("").is_none());
+    }
+
+    #[test]
+    fn what_gives_the_type() {
+        let cases = [
+            ("n:%*:f", monitor_type::MONITOR_ALL_PANES, -1),
+            ("n:%12:f", monitor_type::MONITOR_PANE, 12),
+            ("n:@*:f", monitor_type::MONITOR_ALL_WINDOWS, -1),
+            ("n:@3:f", monitor_type::MONITOR_WINDOW, 3),
+            ("n::f", monitor_type::MONITOR_SESSION, -1),
+            ("n:x:f", monitor_type::MONITOR_SESSION, -1),
+            ("n:%-1:f", monitor_type::MONITOR_SESSION, -1),
+            ("n:@:f", monitor_type::MONITOR_SESSION, -1),
+        ];
+        for (value, type_, id) in cases {
+            let (name, got_type, got_id, format) = monitor_parse(value).unwrap();
+            assert_eq!((name.as_str(), format.as_str()), ("n", "f"), "{value}");
+            assert!(got_type == type_, "{value}");
+            assert_eq!(got_id, id, "{value}");
+        }
+    }
+
+    #[test]
+    fn format_keeps_colons_and_name_may_be_empty() {
+        let (name, _, _, format) = monitor_parse(":%*:a:b").unwrap();
+        assert_eq!((name.as_str(), format.as_str()), ("", "a:b"));
+    }
+
+    #[test]
+    fn id_is_read_like_scanf() {
+        // White space and a plus sign are skipped, and text after the digits is ignored.
+        let (_, type_, id, _) = monitor_parse("n:% +7x:f").unwrap();
+        assert!(type_ == monitor_type::MONITOR_PANE);
+        assert_eq!(id, 7);
+        // A number that does not fit an int is not an id.
+        let (_, type_, _, _) = monitor_parse("n:%99999999999:f").unwrap();
+        assert!(type_ == monitor_type::MONITOR_SESSION);
     }
 }

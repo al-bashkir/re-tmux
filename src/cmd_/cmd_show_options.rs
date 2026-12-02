@@ -55,8 +55,8 @@ pub static CMD_SHOW_HOOKS_ENTRY: cmd_entry = cmd_entry {
     name: "show-hooks",
     alias: None,
 
-    args: args_parse::new("gpt:w", 0, 1, None),
-    usage: "[-gpw] [-t target-pane] [hook]",
+    args: args_parse::new("Bgpt:w", 0, 1, None),
+    usage: "[-Bgpw] [-t target-pane] [hook]",
 
     target: cmd_entry_flag::new(
         b't',
@@ -98,6 +98,9 @@ unsafe fn cmd_show_options_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
                         free_(cause);
                         return cmd_retval::CMD_RETURN_ERROR;
                     }
+                    if std::ptr::eq(cmd_get_entry(self_), &CMD_SHOW_HOOKS_ENTRY) && args_has(args, 'B') {
+                        return cmd_show_hooks_monitor(item, oo);
+                    }
                     return cmd_show_options_all(self_, item, scope, oo);
                 }
                 argument = format_single_from_target(item, args_string(args, 0));
@@ -137,7 +140,11 @@ unsafe fn cmd_show_options_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
                     parent = 0;
                 }
                 if !o.is_null() {
-                    cmd_show_options_print(self_, item, o, idx, parent);
+                    if std::ptr::eq(cmd_get_entry(self_), &CMD_SHOW_HOOKS_ENTRY) && args_has(args, 'B') {
+                        cmd_show_hooks_print_monitor(item, o);
+                    } else {
+                        cmd_show_options_print(self_, item, o, idx, parent);
+                    }
                 } else if name.starts_with('@') {
                     if args_has(args, 'q') {
                         break 'out;
@@ -153,6 +160,27 @@ unsafe fn cmd_show_options_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         // fail:
         free_(argument);
         cmd_retval::CMD_RETURN_ERROR
+    }
+}
+
+/// Print the subscription of a hook, if it has one.
+unsafe fn cmd_show_hooks_print_monitor(item: *mut cmdq_item, o: *mut options_entry) {
+    unsafe {
+        if let Some(value) = notify_monitor_to_string(o) {
+            cmdq_print!(item, "{}", value);
+        }
+    }
+}
+
+/// Show all the subscriptions of hooks.
+unsafe fn cmd_show_hooks_monitor(item: *mut cmdq_item, oo: *mut options) -> cmd_retval {
+    unsafe {
+        let mut o = options_first(oo);
+        while !o.is_null() {
+            cmd_show_hooks_print_monitor(item, o);
+            o = options_next(o);
+        }
+        cmd_retval::CMD_RETURN_NORMAL
     }
 }
 

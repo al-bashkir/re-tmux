@@ -55,8 +55,8 @@ pub static CMD_SET_HOOK_ENTRY: cmd_entry = cmd_entry {
     name: "set-hook",
     alias: None,
 
-    args: args_parse::new("agpRt:uw", 1, 2, Some(cmd_set_option_args_parse)),
-    usage: "[-agpRuw] [-t target-pane] hook [command]",
+    args: args_parse::new("agpRt:uB:w", 0, 2, Some(cmd_set_option_args_parse)),
+    usage: "[-agpRuw] [-B name:what:format] [-t target-pane] [hook] [command]",
 
     target: cmd_entry_flag::new(
         b't',
@@ -70,13 +70,74 @@ pub static CMD_SET_HOOK_ENTRY: cmd_entry = cmd_entry {
 };
 
 pub fn cmd_set_option_args_parse(
-    _args: *mut args,
+    args: *mut args,
     idx: u32,
     _cause: *mut *mut u8,
 ) -> args_parse_type {
+    // With -B the only argument is the command.
+    if unsafe { args_has(args, 'B') } {
+        return args_parse_type::ARGS_PARSE_COMMANDS_OR_STRING;
+    }
     match idx {
         1 => args_parse_type::ARGS_PARSE_COMMANDS_OR_STRING,
         _ => args_parse_type::ARGS_PARSE_STRING,
+    }
+}
+
+/// set-hook -B: install a subscription that runs a hook when the value of a format changes, or
+/// remove it with -u.
+unsafe fn cmd_set_hook_monitor_exec(item: *mut cmdq_item, args: *mut args) -> cmd_retval {
+    unsafe {
+        let target = cmdq_get_target(item);
+        let mut oo: *mut options = null_mut();
+        let mut cause: *mut u8 = null_mut();
+
+        if args_count(args) > 1 {
+            cmdq_error!(item, "too many arguments");
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+
+        let value = cstr_to_str(args_get(args, b'B')).into_owned();
+        let (name, type_, id, format) = match monitor_parse(&value) {
+            Some((name, type_, id, format)) if !args_has(args, 'u') => (name, type_, id, format),
+            Some((name, type_, id, _)) => (name, type_, id, String::new()),
+            None if args_has(args, 'u') => (value.clone(), monitor_type::MONITOR_SESSION, -1, String::new()),
+            None => {
+                cmdq_error!(item, "invalid subscription: {}", value);
+                return cmd_retval::CMD_RETURN_ERROR;
+            }
+        };
+
+        if !name.starts_with('@') {
+            cmdq_error!(item, "monitor hook name must start with @");
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+
+        let scope = options_scope_from_name(args, 0, &name, target, &raw mut oo, &raw mut cause);
+        if scope == OPTIONS_TABLE_NONE {
+            cmdq_error!(item, "{}", _s(cause));
+            free_(cause);
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+        let mut fs: cmd_find_state = zeroed();
+        cmd_find_copy_state(&raw mut fs, target);
+
+        if args_has(args, 'u') {
+            notify_monitor_remove(oo, &name);
+            return cmd_retval::CMD_RETURN_NORMAL;
+        }
+
+        if args_count(args) != 0 {
+            let mut command = cstr_to_str(args_string(args, 0)).into_owned();
+            if args_has(args, 'a') && !options_get_only(oo, &name).is_null() {
+                command = format!("{}{command}", _s(options_get_string(oo, &name)));
+            }
+            options_set_string!(oo, &name, false, "{}", command);
+            options_push_changes(&name);
+        }
+
+        notify_monitor_add(oo, &name, type_, id, &format, &raw mut fs, (*target).s);
+        cmd_retval::CMD_RETURN_NORMAL
     }
 }
 
@@ -100,6 +161,13 @@ pub unsafe fn cmd_set_option_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
             'out: {
                 let window =
                     std::ptr::eq(cmd_get_entry(self_), &CMD_SET_WINDOW_OPTION_ENTRY) as i32;
+                if std::ptr::eq(cmd_get_entry(self_), &CMD_SET_HOOK_ENTRY) && args_has(args, 'B') {
+                    return cmd_set_hook_monitor_exec(item, args);
+                }
+                if args_count(args) == 0 {
+                    cmdq_error!(item, "missing argument");
+                    return cmd_retval::CMD_RETURN_ERROR;
+                }
 
                 // Expand argument.
                 argument = format_single_from_target(item, args_string(args, 0));
