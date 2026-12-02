@@ -247,14 +247,17 @@ pub unsafe fn cmd_show_options_all(
         let mut o: *mut options_entry;
         let mut parent;
 
-        if !std::ptr::eq(cmd_get_entry(self_), &CMD_SHOW_HOOKS_ENTRY) {
-            o = options_first(oo);
-            while !o.is_null() {
-                if options_table_entry(o).is_null() {
+        o = options_first(oo);
+        while !o.is_null() {
+            if options_table_entry(o).is_null() {
+                let name = options_name(o);
+                if !std::ptr::eq(cmd_get_entry(self_), &CMD_SHOW_HOOKS_ENTRY)
+                    || (name.starts_with('@') && (hooks_is_event(name) || !options_get_monitor_data(o).is_null()))
+                {
                     cmd_show_options_print(self_, item, o, None, 0);
                 }
-                o = options_next(o);
             }
+            o = options_next(o);
         }
 
         for oe in &OPTIONS_TABLE {
