@@ -1434,6 +1434,9 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
                     if (*tty)
                         .flags
                         .intersects(tty_flags::TTY_WAITFG | tty_flags::TTY_WAITBG)
+                        || (*tty)
+                            .flags
+                            .intersects(tty_flags::TTY_OSC52QUERY | tty_flags::TTY_WINSIZEQUERY)
                         || !(*tty).flags.contains(TTY_ALL_REQUEST_FLAGS)
                         || !tailq_empty(&raw mut (*c).input_requests)
                     {
