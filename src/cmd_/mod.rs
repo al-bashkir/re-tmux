@@ -922,8 +922,11 @@ pub unsafe fn cmd_template_replace(template: *const u8, s: Option<&str>, idx: c_
                         ptr = ptr.add(1);
                     }
 
-                    buf = xrealloc_(buf, len + (s.map(str::len).unwrap_or_default() * 3) + 1)
-                        .as_ptr();
+                    let slen = s.map_or(0, str::len);
+                    if slen >= usize::MAX / 3 || len > usize::MAX - (slen * 3) - 1 {
+                        fatalx("argument too long");
+                    }
+                    buf = xrealloc_(buf, len + (slen * 3) + 1).as_ptr();
                     // The bytes of the text, as C: a character of more than one byte is not one
                     // of the quote set.
                     for c in s.unwrap_or_default().bytes() {
@@ -938,6 +941,9 @@ pub unsafe fn cmd_template_replace(template: *const u8, s: Option<&str>, idx: c_
                     continue 'outer;
                 }
             } // 'switch
+            if len > usize::MAX - 2 {
+                fatalx("argument too long");
+            }
             buf = xrealloc_(buf, len + 2).as_ptr();
             *buf.add(len) = ch;
             len += 1;

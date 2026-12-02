@@ -189,7 +189,7 @@ pub unsafe fn job_run(
                         } else if std::env::set_current_dir(Path::new("/")).is_ok() {
                             environ_set!(env, c!("PWD"), environ_flags::empty(), "/");
                         } else {
-                            fatal("chdir failed");
+                            ::libc::_exit(1);
                         }
                     }
 
@@ -198,25 +198,25 @@ pub unsafe fn job_run(
 
                     if !flags.intersects(job_flag::JOB_PTY) {
                         if dup2(out[1], STDIN_FILENO) == -1 {
-                            fatal("dup2 failed");
+                            ::libc::_exit(1);
                         }
                         do_close = do_close && out[1] != STDIN_FILENO;
                         if dup2(out[1], STDOUT_FILENO) == -1 {
-                            fatal("dup2 failed");
+                            ::libc::_exit(1);
                         }
                         do_close = do_close && out[1] != STDOUT_FILENO;
                         if flags.intersects(job_flag::JOB_SHOWSTDERR) {
                             if dup2(out[1], STDERR_FILENO) == -1 {
-                                fatal("dup2 failed");
+                                ::libc::_exit(1);
                             }
                             do_close = do_close && out[1] != STDERR_FILENO;
                         } else {
                             nullfd = open(_PATH_DEVNULL, O_RDWR, 0);
                             if nullfd == -1 {
-                                fatal("open failed");
+                                ::libc::_exit(1);
                             }
                             if dup2(nullfd, STDERR_FILENO) == -1 {
-                                fatal("dup2 failed");
+                                ::libc::_exit(1);
                             }
                             if nullfd != STDERR_FILENO {
                                 close(nullfd);
@@ -240,11 +240,11 @@ pub unsafe fn job_run(
                             cmd,
                             null_mut::<c_void>(),
                         );
-                        fatal("execl failed");
+                        ::libc::_exit(1);
                     } else {
                         argvp = cmd_copy_argv(argc, argv);
                         execvp((*argvp).cast(), argvp.cast());
-                        fatal("execvp failed");
+                        ::libc::_exit(1);
                     }
                 }
                 _ => (),
