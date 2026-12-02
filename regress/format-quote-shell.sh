@@ -3,7 +3,9 @@
 # The q modifier puts a backslash before the characters that the shell treats
 # as special, which includes a newline and a tab (tmux d57d75deee "Include \n
 # and \t in shell special characters"). A tab comes back as it was; a newline
-# after a backslash is a line continuation, so the shell joins the two lines.
+# after a backslash is a line continuation, so the shell joins the two lines. It
+# also covers { and } (tmux 402d366bba "Add {} to shell escape characters"), which
+# the shell uses for brace expansion.
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -35,5 +37,7 @@ check "$(printf '\t\t')" "$(printf '\t\t')"
 check "a
 b" "ab"
 check "$(printf 'x\ty\nz')" "$(printf 'x\tyz')"
+check '{a,b}' '{a,b}'
+check 'a{b}c' 'a{b}c'
 
 exit 0

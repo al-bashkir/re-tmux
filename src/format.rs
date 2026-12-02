@@ -4104,7 +4104,7 @@ pub unsafe fn format_quote_shell(s: *const u8) -> *mut u8 {
         let mut at = out;
         let mut cp = s;
         while *cp != b'\0' {
-            if !strchr(c!("|&;<>()$`\\\"'*?[# =%\n\t"), *cp as i32).is_null() {
+            if !strchr(c!("|&;<>(){}$`\\\"'*?[# =%\n\t"), *cp as i32).is_null() {
                 *at = b'\\';
                 at = at.add(1);
             }
