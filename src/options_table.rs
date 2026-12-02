@@ -270,7 +270,7 @@ macro_rules! options_table_window_hook {
     };
 }
 
-pub static OPTIONS_TABLE: [options_table_entry; 245] = [
+pub static OPTIONS_TABLE: [options_table_entry; 246] = [
     options_table_entry {
         name: "backspace",
         type_: options_table_type::OPTIONS_TABLE_KEY,
@@ -1825,6 +1825,16 @@ pub static OPTIONS_TABLE: [options_table_entry; 245] = [
         flags: OPTIONS_TABLE_IS_STYLE,
         separator: c!(","),
         text: c!("Style of preview indicator in tree mode."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "tree-mode-selection-style",
+        type_: options_table_type::OPTIONS_TABLE_STRING,
+        scope: OPTIONS_TABLE_WINDOW,
+        default_str: Some("#{E:mode-style}"),
+        flags: OPTIONS_TABLE_IS_STYLE,
+        separator: c!(","),
+        text: c!("Style of the selected line in tree mode."),
         ..options_table_entry::const_default()
     },
     options_table_entry {

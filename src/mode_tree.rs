@@ -881,7 +881,7 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
 
             memcpy__(&raw mut gc0, &raw const GRID_DEFAULT_CELL);
             memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
-            style_apply(&raw mut gc, oo, c!("mode-style"), null_mut());
+            style_apply(&raw mut gc, oo, c!("tree-mode-selection-style"), null_mut());
             memcpy__(&raw mut box_gc, &raw const GRID_DEFAULT_CELL);
             style_apply(&raw mut box_gc, oo, c!("tree-mode-border-style"), null_mut());
 
