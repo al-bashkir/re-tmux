@@ -36,6 +36,26 @@ pub static CMD_SWAP_PANE_ENTRY: cmd_entry = cmd_entry {
     exec: cmd_swap_pane_exec,
 };
 
+/// The first pane from `wp` on, in the list order, with a tiled cell, or null.
+unsafe fn cmd_swap_pane_next_tiled_pane(mut wp: *mut window_pane) -> *mut window_pane {
+    unsafe {
+        while !wp.is_null() && !layout_cell_is_tiled((*wp).layout_cell) {
+            wp = tailq_next::<_, _, discr_entry>(wp);
+        }
+        wp
+    }
+}
+
+/// The first pane from `wp` back, in the list order, with a tiled cell, or null.
+unsafe fn cmd_swap_pane_prev_tiled_pane(mut wp: *mut window_pane) -> *mut window_pane {
+    unsafe {
+        while !wp.is_null() && !layout_cell_is_tiled((*wp).layout_cell) {
+            wp = tailq_prev::<_, _, discr_entry>(wp);
+        }
+        wp
+    }
+}
+
 unsafe fn cmd_swap_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
     unsafe {
         let args = cmd_get_args(self_);
@@ -54,16 +74,26 @@ unsafe fn cmd_swap_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
         let mut retval = cmd_retval::CMD_RETURN_NORMAL;
         'out: {
             if args_has(args, 'D') {
+                if window_pane_is_floating(dst_wp) {
+                    cmdq_error!(item, "cannot swap down on floating pane");
+                    retval = cmd_retval::CMD_RETURN_ERROR;
+                    break 'out;
+                }
                 src_w = dst_w;
-                src_wp = tailq_next::<_, _, discr_entry>(dst_wp);
+                src_wp = cmd_swap_pane_next_tiled_pane(tailq_next::<_, _, discr_entry>(dst_wp));
                 if src_wp.is_null() {
-                    src_wp = tailq_first(&raw mut (*dst_w).panes);
+                    src_wp = cmd_swap_pane_next_tiled_pane(tailq_first(&raw mut (*dst_w).panes));
                 }
             } else if args_has(args, 'U') {
+                if window_pane_is_floating(dst_wp) {
+                    cmdq_error!(item, "cannot swap up on floating pane");
+                    retval = cmd_retval::CMD_RETURN_ERROR;
+                    break 'out;
+                }
                 src_w = dst_w;
-                src_wp = tailq_prev::<_, _, discr_entry>(dst_wp);
+                src_wp = cmd_swap_pane_prev_tiled_pane(tailq_prev::<_, _, discr_entry>(dst_wp));
                 if src_wp.is_null() {
-                    src_wp = tailq_last(&raw mut (*dst_w).panes);
+                    src_wp = cmd_swap_pane_prev_tiled_pane(tailq_last(&raw mut (*dst_w).panes));
                 }
             }
 
@@ -72,13 +102,6 @@ unsafe fn cmd_swap_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
             }
 
             if src_wp == dst_wp {
-                break 'out;
-            }
-
-            if window_pane_is_floating(src_wp) || window_pane_is_floating(dst_wp) {
-                // C returns here and leaves the zoom state pushed; go through the pop below.
-                cmdq_error!(item, "cannot swap floating panes");
-                retval = cmd_retval::CMD_RETURN_ERROR;
                 break 'out;
             }
 
