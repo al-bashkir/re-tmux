@@ -11,7 +11,6 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::options_::*;
 use crate::*;
 
 /// Check if a single character is within a visible range (not obscured by a floating pane). No
@@ -57,8 +56,6 @@ pub unsafe fn window_visible_ranges(
         }
 
         let w = (*base_wp).window;
-        let sb: i32 = options_get_number___(&*(*w).options, "pane-scrollbars");
-        let sb_pos: i32 = options_get_number___(&*(*w).options, "pane-scrollbars-position");
 
         let mut found_self = false;
         for wp in tailq_foreach_reverse::<_, discr_zentry>(&raw mut (*w).z_index)
@@ -94,10 +91,10 @@ pub unsafe fn window_visible_ranges(
                 continue;
             }
 
-            let (sb_w, sb_pos) = if window_pane_scrollbar_reserve(wp, sb) {
+            let (sb_w, sb_pos) = if window_pane_scrollbar_reserve(wp) {
                 (
                     (*wp).scrollbar_style.width + (*wp).scrollbar_style.pad,
-                    sb_pos,
+                    (*w).sb_pos,
                 )
             } else {
                 (0, 0)

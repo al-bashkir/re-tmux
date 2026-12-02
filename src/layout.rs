@@ -13,7 +13,6 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use crate::*;
-use crate::options_::*;
 
 /// Width and padding of the scrollbar of a pane (the active pane of a window,
 /// in most callers). A window without a pane gets the default sizes.
@@ -391,8 +390,6 @@ unsafe fn layout_add_horizontal_border(w: *mut window, lc: *mut layout_cell, sta
 pub unsafe fn layout_fix_panes(w: *mut window, skip: *mut window_pane) {
     unsafe {
         let status: pane_status = pane_status::try_from(window_get_pane_status(w)).unwrap();
-        let scrollbars = options_get_number_((*w).options, "pane-scrollbars") as i32;
-        let sb_pos = options_get_number_((*w).options, "pane-scrollbars-position") as i32;
         let mut changed = false;
 
         for wp in tailq_foreach::<window_pane, discr_entry>(&raw mut (*w).panes) {
@@ -418,10 +415,10 @@ pub unsafe fn layout_fix_panes(w: *mut window, skip: *mut window_pane) {
                 sy -= 1;
             }
 
-            if window_pane_scrollbar_reserve(wp, scrollbars) {
+            if window_pane_scrollbar_reserve(wp) {
                 let sb_w = (*wp).scrollbar_style.width.max(1);
                 let sb_pad = (*wp).scrollbar_style.pad.max(0);
-                if sb_pos == PANE_SCROLLBARS_LEFT {
+                if (*w).sb_pos == PANE_SCROLLBARS_LEFT {
                     if (sx as i32).wrapping_sub(sb_w).wrapping_sub(sb_pad) < PANE_MINIMUM as i32 {
                         (*wp).xoff = (*wp).xoff.wrapping_add(sx as i32 - PANE_MINIMUM as i32);
                         sx = PANE_MINIMUM;
@@ -477,13 +474,12 @@ pub unsafe fn layout_resize_check(w: *mut window, lc: *mut layout_cell, type_: l
         let mut minimum: u32;
 
         let status: pane_status = pane_status::try_from(window_get_pane_status(w)).unwrap();
-        let scrollbars = options_get_number_((*w).options, "pane-scrollbars");
 
         if (*lc).type_ == layout_type::LAYOUT_WINDOWPANE {
             // Space available in this cell only.
             if type_ == layout_type::LAYOUT_LEFTRIGHT {
                 available = (*lc).sx;
-                if scrollbars == PANE_SCROLLBARS_ALWAYS as i64 {
+                if (*w).sb == PANE_SCROLLBARS_ALWAYS {
                     let (sb_w, sb_pad) = layout_scrollbar_size((*w).active);
                     minimum = PANE_MINIMUM.wrapping_add(sb_w).wrapping_add(sb_pad);
                 } else {
@@ -1314,11 +1310,10 @@ pub unsafe fn layout_split_check_space(wp: *mut window_pane, lc: *mut layout_cel
         }
 
         let status = pane_status::try_from(window_get_pane_status((*wp).window)).unwrap();
-        let scrollbars = options_get_number_((*(*wp).window).options, "pane-scrollbars");
 
         match type_ {
             layout_type::LAYOUT_LEFTRIGHT => {
-                let minimum = if scrollbars == PANE_SCROLLBARS_ALWAYS as i64 {
+                let minimum = if (*(*wp).window).sb == PANE_SCROLLBARS_ALWAYS {
                     let (sb_w, sb_pad) = layout_scrollbar_size(wp);
                     (PANE_MINIMUM * 2).wrapping_add(sb_w).wrapping_add(sb_pad)
                 } else {

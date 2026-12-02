@@ -13,7 +13,6 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use crate::compat::queue::tailq_empty;
 use crate::*;
-use crate::options_::*;
 
 pub static CMD_RESIZE_PANE_ENTRY: cmd_entry = cmd_entry {
     name: "resize-pane",
@@ -274,11 +273,10 @@ unsafe fn cmd_resize_pane_mouse_resize_move_floating(c: *mut client, m: *mut mou
         let (lcxoff, lcyoff) = ((*lc).xoff as i64, (*lc).yoff as i64);
 
         // The left and right borders are outside the scrollbar.
-        let scrollbars = options_get_number_((*w).options, "pane-scrollbars") as i32;
-        let sb_pos = options_get_number_((*w).options, "pane-scrollbars-position") as i32;
+        let sb_pos = (*w).sb_pos;
         let mut left = wxoff - 1;
         let mut right = wxoff + sx;
-        if window_pane_scrollbar_reserve(wp, scrollbars) {
+        if window_pane_scrollbar_reserve(wp) {
             let sb = ((*wp).scrollbar_style.width + (*wp).scrollbar_style.pad) as i64;
             if sb_pos == PANE_SCROLLBARS_LEFT {
                 left -= sb;

@@ -248,8 +248,6 @@ struct redraw_build_ctx {
     sx: u32,
     sy: u32,
 
-    sb: i32,
-    sbp: i32,
     ind: i32,
 
     cells: Vec<redraw_span_data>,
@@ -323,8 +321,6 @@ unsafe fn redraw_set_context(c: *mut client) -> redraw_build_ctx {
             oy,
             sx,
             sy,
-            sb: options_get_number_(oo, "pane-scrollbars") as i32,
-            sbp: options_get_number_(oo, "pane-scrollbars-position") as i32,
             ind: options_get_number_(oo, "pane-border-indicators") as i32,
             cells: Vec::new(),
         }
@@ -826,15 +822,15 @@ unsafe fn redraw_mark_pane(bctx: &mut redraw_build_ctx, wp: *mut window_pane) {
             return;
         }
 
-        if window_pane_scrollbar_visible(wp, bctx.sb) {
-            overlay = window_pane_scrollbar_overlay(wp, bctx.sb);
+        if window_pane_scrollbar_visible(wp) {
+            overlay = window_pane_scrollbar_overlay(wp);
             sb_w = i64::from((*wp).scrollbar_style.width) + i64::from((*wp).scrollbar_style.pad);
             // An overlay scrollbar is cut to the pane.
             if overlay && sb_w > i64::from((*wp).sx) {
                 sb_w = i64::from((*wp).scrollbar_style.width).min(i64::from((*wp).sx));
             }
         }
-        if sb_w != 0 && bctx.sbp == PANE_SCROLLBARS_LEFT {
+        if sb_w != 0 && (*bctx.w).sb_pos == PANE_SCROLLBARS_LEFT {
             sb_left = true;
         }
 

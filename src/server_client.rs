@@ -599,8 +599,7 @@ unsafe fn server_client_in_scrollbar_area(wp: *mut window_pane, px: i64, py: i64
     unsafe {
         let w = (*wp).window;
 
-        let sb = options_get_number_((*w).options, "pane-scrollbars") as i32;
-        if !window_pane_scrollbar_overlay(wp, sb) {
+        if !window_pane_scrollbar_overlay(wp) {
             return false;
         }
         let (yoff, psy) = (i64::from((*wp).yoff), i64::from((*wp).sy));
@@ -615,9 +614,7 @@ unsafe fn server_client_in_scrollbar_area(wp: *mut window_pane, px: i64, py: i64
         }
 
         let xoff = i64::from((*wp).xoff);
-        let (start, end) = if options_get_number_((*w).options, "pane-scrollbars-position") as i32
-            == PANE_SCROLLBARS_LEFT
-        {
+        let (start, end) = if (*w).sb_pos == PANE_SCROLLBARS_LEFT {
             (xoff, xoff + total - 1)
         } else {
             let end = xoff + psx - 1;
@@ -659,10 +656,7 @@ unsafe fn server_client_check_mouse_in_pane(
     use crate::key_code_mouse_location::*;
     unsafe {
         let w = (*wp).window;
-        let wo = (*w).options;
-
-        let sb = options_get_number_(wo, "pane-scrollbars") as i32;
-        let sb_pos = options_get_number_(wo, "pane-scrollbars-position") as i32;
+        let sb_pos = (*w).sb_pos;
         let pane_status = window_pane_get_pane_status(wp);
 
         // Positions are signed (like the ints of C): a border can be at -1.
@@ -671,8 +665,8 @@ unsafe fn server_client_check_mouse_in_pane(
         let (px, py) = (px as i64, py as i64);
         let floating = window_pane_is_floating(wp);
 
-        let sb_overlay = window_pane_scrollbar_overlay(wp, sb);
-        let (mut sb_w, sb_pad) = if window_pane_scrollbar_visible(wp, sb) {
+        let sb_overlay = window_pane_scrollbar_overlay(wp);
+        let (mut sb_w, sb_pad) = if window_pane_scrollbar_visible(wp) {
             (
                 (*wp).scrollbar_style.width as i64,
                 (*wp).scrollbar_style.pad as i64,
@@ -775,7 +769,7 @@ unsafe fn server_client_check_mouse_in_pane(
                 let (fxoff, fyoff) = ((*fwp).xoff as i64, (*fwp).yoff as i64);
                 let (fsx, fsy) = ((*fwp).sx as i64, (*fwp).sy as i64);
                 // The borders are outside the scrollbar of that pane.
-                let (sb_w, sb_pad) = if window_pane_scrollbar_reserve(fwp, sb) {
+                let (sb_w, sb_pad) = if window_pane_scrollbar_reserve(fwp) {
                     (
                         (*fwp).scrollbar_style.width as i64,
                         (*fwp).scrollbar_style.pad as i64,
@@ -2201,10 +2195,7 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
                 // The cursor must not be under an overlay scrollbar.
                 if window_pane_scrollbar_overlay_visible(wp) {
                     let sb_w = ((*wp).scrollbar_style.width.max(0) as u32).min((*wp).sx);
-                    if sb_w != 0
-                        && options_get_number_((*w).options, "pane-scrollbars-position") as i32
-                            == PANE_SCROLLBARS_LEFT
-                    {
+                    if sb_w != 0 && (*w).sb_pos == PANE_SCROLLBARS_LEFT {
                         if (*s).cx < sb_w {
                             cursor = 0;
                         }
@@ -2243,10 +2234,9 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
                     }
                 }
             }
-            let sb = options_get_number_((*w).options, "pane-scrollbars") as i32;
             if options_get_number_(oo, "focus-follows-mouse") != 0
-                || sb == PANE_SCROLLBARS_MODAL
-                || sb == PANE_SCROLLBARS_AUTOHIDE
+                || (*w).sb == PANE_SCROLLBARS_MODAL
+                || (*w).sb == PANE_SCROLLBARS_AUTOHIDE
             {
                 mode |= mode_flag::MODE_MOUSE_ALL;
             } else if !mode.intersects(mode_flag::MODE_MOUSE_ALL) {

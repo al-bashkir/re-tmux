@@ -1503,6 +1503,8 @@ pub unsafe fn options_push_changes(name: &str) {
             || name == "pane-scrollbars-position"
         {
             for w in rb_foreach(&raw mut WINDOWS) {
+                (*w.as_ptr()).sb = options_get_number_((*w.as_ptr()).options, "pane-scrollbars") as i32;
+                (*w.as_ptr()).sb_pos = options_get_number_((*w.as_ptr()).options, "pane-scrollbars-position") as i32;
                 layout_fix_panes(w.as_ptr(), null_mut());
             }
         }

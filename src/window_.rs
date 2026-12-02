@@ -292,6 +292,8 @@ pub unsafe fn window_create(sx: u32, sy: u32, mut xpixel: u32, mut ypixel: u32) 
         (*w).ypixel = ypixel;
 
         (*w).options = options_create(GLOBAL_W_OPTIONS);
+        (*w).sb = options_get_number___(&*(*w).options, "pane-scrollbars");
+        (*w).sb_pos = options_get_number___(&*(*w).options, "pane-scrollbars-position");
 
         (*w).references = 0;
         tailq_init(&raw mut (*w).winlinks);
@@ -1901,15 +1903,13 @@ unsafe fn window_pane_choose_best(list: *mut *mut window_pane, size: u32) -> *mu
 unsafe fn window_pane_full_size_offset(wp: *mut window_pane) -> (i32, i32, u32, u32) {
     unsafe {
         let w = (*wp).window;
-        let pane_scrollbars: i32 = options_get_number___(&*(*w).options, "pane-scrollbars");
-        let sb_pos: i32 = options_get_number___(&*(*w).options, "pane-scrollbars-position");
 
-        let sb_w = if window_pane_scrollbar_reserve(wp, pane_scrollbars) {
+        let sb_w = if window_pane_scrollbar_reserve(wp) {
             ((*wp).scrollbar_style.width + (*wp).scrollbar_style.pad) as u32
         } else {
             0
         };
-        let xoff = if sb_pos == PANE_SCROLLBARS_LEFT {
+        let xoff = if (*w).sb_pos == PANE_SCROLLBARS_LEFT {
             (*wp).xoff.wrapping_sub(sb_w as i32)
         } else {
             // sb_pos == PANE_SCROLLBARS_RIGHT
@@ -2352,11 +2352,12 @@ pub unsafe fn window_pane_default_cursor(wp: *mut window_pane) {
 }
 
 /// Return true if scrollbar is or should be displayed.
-pub unsafe fn window_pane_show_scrollbar(wp: *mut window_pane, sb_option: i32) -> bool {
+pub unsafe fn window_pane_show_scrollbar(wp: *mut window_pane) -> bool {
     unsafe {
         if SCREEN_IS_ALTERNATE(&raw mut (*wp).base) {
             return false;
         }
+        let sb_option = (*(*wp).window).sb;
         sb_option == PANE_SCROLLBARS_ALWAYS
             || sb_option == PANE_SCROLLBARS_AUTOHIDE
             || (sb_option == PANE_SCROLLBARS_MODAL && window_pane_mode(wp) != WINDOW_PANE_NO_MODE)
@@ -2365,27 +2366,27 @@ pub unsafe fn window_pane_show_scrollbar(wp: *mut window_pane, sb_option: i32) -
 
 /// Does the scrollbar take space from the pane? Only a scrollbar that is always on does: an
 /// auto-hide or modal scrollbar is drawn over the pane.
-pub unsafe fn window_pane_scrollbar_reserve(wp: *mut window_pane, sb_option: i32) -> bool {
-    unsafe { window_pane_show_scrollbar(wp, sb_option) && sb_option == PANE_SCROLLBARS_ALWAYS }
+pub unsafe fn window_pane_scrollbar_reserve(wp: *mut window_pane) -> bool {
+    unsafe { window_pane_show_scrollbar(wp) && (*(*wp).window).sb == PANE_SCROLLBARS_ALWAYS }
 }
 
 /// Is the scrollbar of the pane a modal or auto-hide one (so it hides again after a timeout)?
 unsafe fn window_pane_scrollbar_auto_hide(wp: *mut window_pane) -> bool {
     unsafe {
-        let sb_option: i32 = options_get_number___(&*(*(*wp).window).options, "pane-scrollbars");
+        let sb_option = (*(*wp).window).sb;
         sb_option == PANE_SCROLLBARS_MODAL || sb_option == PANE_SCROLLBARS_AUTOHIDE
     }
 }
 
 /// Is the scrollbar drawn over the pane (it can be hidden) rather than beside it?
-pub unsafe fn window_pane_scrollbar_overlay(wp: *mut window_pane, sb_option: i32) -> bool {
-    unsafe { window_pane_show_scrollbar(wp, sb_option) && window_pane_scrollbar_auto_hide(wp) }
+pub unsafe fn window_pane_scrollbar_overlay(wp: *mut window_pane) -> bool {
+    unsafe { window_pane_show_scrollbar(wp) && window_pane_scrollbar_auto_hide(wp) }
 }
 
 /// Is the scrollbar drawn now? An auto-hide scrollbar is drawn only while it is shown.
-pub unsafe fn window_pane_scrollbar_visible(wp: *mut window_pane, sb_option: i32) -> bool {
+pub unsafe fn window_pane_scrollbar_visible(wp: *mut window_pane) -> bool {
     unsafe {
-        if !window_pane_show_scrollbar(wp, sb_option) {
+        if !window_pane_show_scrollbar(wp) {
             return false;
         }
         if !window_pane_scrollbar_auto_hide(wp) {
@@ -2397,10 +2398,7 @@ pub unsafe fn window_pane_scrollbar_visible(wp: *mut window_pane, sb_option: i32
 
 /// Is an overlay scrollbar drawn over the pane now?
 pub unsafe fn window_pane_scrollbar_overlay_visible(wp: *mut window_pane) -> bool {
-    unsafe {
-        let sb_option = options_get_number___(&*(*(*wp).window).options, "pane-scrollbars");
-        window_pane_scrollbar_overlay(wp, sb_option) && window_pane_scrollbar_visible(wp, sb_option)
-    }
+    unsafe { window_pane_scrollbar_overlay(wp) && window_pane_scrollbar_visible(wp) }
 }
 
 /// The timer of an auto-hide scrollbar ended: hide it.
@@ -2443,8 +2441,7 @@ pub unsafe fn window_pane_scrollbar_show(wp: *mut window_pane, start_timer: bool
         if !window_pane_scrollbar_auto_hide(wp) {
             return;
         }
-        let sb_option = options_get_number___(&*(*(*wp).window).options, "pane-scrollbars");
-        if !window_pane_show_scrollbar(wp, sb_option) {
+        if !window_pane_show_scrollbar(wp) {
             return;
         }
         let changed = !(*wp).sb_auto_visible;
@@ -2480,8 +2477,7 @@ pub unsafe fn window_pane_scrollbar_redraw(wp: *mut window_pane) {
             (*wp).flags |= window_pane_flags::PANE_REDRAW;
             return;
         }
-        let sb_option = options_get_number___(&*(*(*wp).window).options, "pane-scrollbars");
-        if window_pane_show_scrollbar(wp, sb_option) {
+        if window_pane_show_scrollbar(wp) {
             (*wp).flags |= window_pane_flags::PANE_REDRAWSCROLLBAR;
         }
     }
