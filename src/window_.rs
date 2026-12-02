@@ -1653,7 +1653,10 @@ pub unsafe fn window_pane_set_mode(
             if (*tailq_first(&raw mut (*wp).modes)).mode == mode {
                 return 1;
             }
-            if (*(*tailq_first(&raw mut (*wp).modes)).mode).flags & WINDOW_MODE_NO_STACK != 0 {
+            let head = tailq_first(&raw mut (*wp).modes);
+            if (*(*head).mode).flags & WINDOW_MODE_NO_STACK != 0 {
+                // C kills the pane here (display-panes -k) and goes on to use it.
+                (*head).kill = false;
                 window_pane_reset_mode(wp);
             }
         }
