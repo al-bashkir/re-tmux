@@ -894,7 +894,8 @@ unsafe fn grid_string_cells_fg(gc: *const grid_cell, values: *mut c_int) -> usiz
         let mut n: usize = 0;
 
         if (*gc).fg & COLOUR_FLAG_THEME != 0 {
-            *values.add(n) = 39;
+            let c = colour_theme_terminal_colour(((*gc).fg & 0xff) as u32);
+            *values.add(n) = if c == 8 { 39 } else { c + 30 };
             n += 1;
         } else if (*gc).fg & COLOUR_FLAG_256 != 0 {
             *values.add(n) = 38;
@@ -942,7 +943,8 @@ unsafe fn grid_string_cells_bg(gc: *const grid_cell, values: *mut c_int) -> usiz
         let mut n: usize = 0;
 
         if (*gc).bg & COLOUR_FLAG_THEME != 0 {
-            *values.add(n) = 49;
+            let c = colour_theme_terminal_colour(((*gc).bg & 0xff) as u32);
+            *values.add(n) = if c == 8 { 49 } else { c + 40 };
             n += 1;
         } else if (*gc).bg & COLOUR_FLAG_256 != 0 {
             *values.add(n) = 48;
@@ -989,8 +991,18 @@ unsafe fn grid_string_cells_us(gc: *const grid_cell, values: *mut c_int) -> usiz
     unsafe {
         let mut n: usize = 0;
         if (*gc).us & COLOUR_FLAG_THEME != 0 {
-            *values.add(n) = 59;
-            n += 1;
+            let c = colour_theme_terminal_colour(((*gc).us & 0xff) as u32);
+            if c == 8 {
+                *values.add(n) = 59;
+                n += 1;
+            } else {
+                *values.add(n) = 58;
+                n += 1;
+                *values.add(n) = 5;
+                n += 1;
+                *values.add(n) = c;
+                n += 1;
+            }
         } else if (*gc).us & COLOUR_FLAG_256 != 0 {
             *values.add(n) = 58;
             n += 1;
@@ -1953,7 +1965,8 @@ mod tests {
     }
 
     /// A theme colour does not fit a compact cell: the cell keeps it in an extended entry, in the
-    /// foreground, background, underscore and cleared background, and prints as the default colour.
+    /// foreground, background, underscore and cleared background, and prints as the colour that the
+    /// theme has on a terminal with no theme.
     #[test]
     fn theme_colours_are_kept_and_print_as_default() {
         // SAFETY: the grid is created and destroyed here; the cells used are inside its line, and
@@ -1977,7 +1990,24 @@ mod tests {
             grid_get_cell(gd, 3, 0, &raw mut out);
             assert_eq!(out.bg, theme_bg as i32);
 
+            // The colours print as the colour that the theme has on a terminal with no theme:
+            // red (6), green (4) and yellow (5).
             let mut values = [0; 8];
+            assert_eq!(grid_string_cells_fg(&raw const gc, values.as_mut_ptr()), 1);
+            assert_eq!(values[0], 31);
+            assert_eq!(grid_string_cells_bg(&raw const gc, values.as_mut_ptr()), 1);
+            assert_eq!(values[0], 42);
+            assert_eq!(grid_string_cells_us(&raw const gc, values.as_mut_ptr()), 3);
+            assert_eq!(values[..3], [58, 5, 3]);
+
+            // Light grey is the same as white; a theme colour with no terminal colour is the
+            // default colour.
+            gc.fg = 2 | COLOUR_FLAG_THEME;
+            assert_eq!(grid_string_cells_fg(&raw const gc, values.as_mut_ptr()), 1);
+            assert_eq!(values[0], 37);
+            gc.fg = 200 | COLOUR_FLAG_THEME;
+            gc.bg = 200 | COLOUR_FLAG_THEME;
+            gc.us = 200 | COLOUR_FLAG_THEME;
             assert_eq!(grid_string_cells_fg(&raw const gc, values.as_mut_ptr()), 1);
             assert_eq!(values[0], 39);
             assert_eq!(grid_string_cells_bg(&raw const gc, values.as_mut_ptr()), 1);
