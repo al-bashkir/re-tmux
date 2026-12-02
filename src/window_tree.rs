@@ -475,7 +475,8 @@ unsafe fn window_tree_draw_label(
     py: u32,
     sx: u32,
     sy: u32,
-    gc: *mut grid_cell,
+    border_gc: *const grid_cell,
+    label_gc: *const grid_cell,
     label: *const u8,
 ) {
     unsafe {
@@ -503,13 +504,21 @@ unsafe fn window_tree_draw_label(
             width + 4,
             3,
             box_lines::BOX_LINES_DEFAULT,
-            null_mut(),
+            border_gc,
             None,
         );
         screen_write_cursormove(ctx, (px + ox - 1) as i32, (py + oy) as i32, 0);
-        screen_write_clearcharacter(ctx, width + 2, 8);
+        screen_write_clearcharacter(ctx, width + 2, (*border_gc).bg as u32);
         screen_write_cursormove(ctx, (px + ox) as i32, (py + oy) as i32, 0);
-        format_draw(ctx, gc, width, &label, null_mut(), 0);
+        format_draw(ctx, label_gc, width, &label, null_mut(), 0);
+    }
+}
+
+/// Get the cell of the borders of the preview: the style tree-mode-border-style.
+unsafe fn window_tree_border_cell(gc: *mut grid_cell, oo: *mut options, ft: *mut format_tree) {
+    unsafe {
+        memcpy__(gc, &raw const GRID_DEFAULT_CELL);
+        style_apply(gc, oo, c!("tree-mode-border-style"), ft);
     }
 }
 
@@ -535,6 +544,7 @@ unsafe fn window_tree_draw_session(
         let mut i: u32;
 
         let mut gc: grid_cell = zeroed();
+        let mut label_gc: grid_cell = zeroed();
 
         let total = winlink_count(&raw mut (*s).windows);
 
@@ -595,21 +605,22 @@ unsafe fn window_tree_draw_session(
             return;
         }
 
+        window_tree_border_cell(&raw mut gc, (*(*(*data).wp).window).options, null_mut());
         if left {
             (*data).left = (cx + 2) as i32;
             screen_write_cursormove(ctx, (cx + 2) as i32, cy as i32, 0);
-            screen_write_vline(ctx, sy, 0, 0);
+            screen_write_vline(ctx, sy, 0, 0, &raw const gc);
             screen_write_cursormove(ctx, cx as i32, (cy + sy / 2) as i32, 0);
-            screen_write_puts!(ctx, &raw const GRID_DEFAULT_CELL, "<");
+            screen_write_puts!(ctx, &raw const gc, "<");
         } else {
             (*data).left = -1;
         }
         if right {
             (*data).right = (cx + sx - 3) as i32;
             screen_write_cursormove(ctx, (cx + sx - 3) as i32, cy as i32, 0);
-            screen_write_vline(ctx, sy, 0, 0);
+            screen_write_vline(ctx, sy, 0, 0, &raw const gc);
             screen_write_cursormove(ctx, (cx + sx - 1) as i32, (cy + sy / 2) as i32, 0);
-            screen_write_puts!(ctx, &raw const GRID_DEFAULT_CELL, ">");
+            screen_write_puts!(ctx, &raw const gc, ">");
         } else {
             (*data).right = -1;
         }
@@ -634,8 +645,10 @@ unsafe fn window_tree_draw_session(
             let ft = format_create(null_mut(), null_mut(), (FORMAT_WINDOW | (*w).id) as i32, format_flags::empty());
             format_defaults(ft, null_mut(), NonNull::new(s), NonNull::new(wl), None);
 
-            memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
-            style_apply(&raw mut gc, oo, c!("tree-mode-preview-style"), ft);
+            window_tree_border_cell(&raw mut gc, oo, ft);
+            memcpy__(&raw mut label_gc, &raw const GRID_DEFAULT_CELL);
+            style_apply(&raw mut label_gc, oo, c!("tree-mode-preview-style"), ft);
+            label_gc.bg = gc.bg;
 
             if left {
                 offset = 3 + (i * each);
@@ -655,7 +668,7 @@ unsafe fn window_tree_draw_session(
             if *format != b'\0' {
                 let label = format_expand(ft, format);
                 if *label != b'\0' {
-                    window_tree_draw_label(ctx, cx + offset, cy, width, sy, &raw mut gc, label);
+                    window_tree_draw_label(ctx, cx + offset, cy, width, sy, &raw const gc, &raw const label_gc, label);
                 }
                 free_(label);
             }
@@ -663,7 +676,7 @@ unsafe fn window_tree_draw_session(
 
             if loop_ != end - 1 {
                 screen_write_cursormove(ctx, (cx + offset + width) as i32, cy as i32, 0);
-                screen_write_vline(ctx, sy, 0, 0);
+                screen_write_vline(ctx, sy, 0, 0, &raw const gc);
             }
             loop_ += 1;
 
@@ -685,6 +698,7 @@ unsafe fn window_tree_draw_window(
         let cx = (*(*ctx).s).cx;
         let cy = (*(*ctx).s).cy;
         let mut gc: grid_cell = zeroed();
+        let mut label_gc: grid_cell = zeroed();
 
         let mut total = window_count_panes(w, true);
         if (*data).hide_preview_this_pane && (*(*data).wp).window == w {
@@ -753,21 +767,22 @@ unsafe fn window_tree_draw_window(
             return;
         }
 
+        window_tree_border_cell(&raw mut gc, (*(*(*data).wp).window).options, null_mut());
         if left {
             (*data).left = (cx + 2) as i32;
             screen_write_cursormove(ctx, (cx + 2) as i32, cy as i32, 0);
-            screen_write_vline(ctx, sy, 0, 0);
+            screen_write_vline(ctx, sy, 0, 0, &raw const gc);
             screen_write_cursormove(ctx, cx as i32, (cy + sy / 2) as i32, 0);
-            screen_write_puts!(ctx, &raw const GRID_DEFAULT_CELL, "<");
+            screen_write_puts!(ctx, &raw const gc, "<");
         } else {
             (*data).left = -1;
         }
         if right {
             (*data).right = (cx + sx - 3) as i32;
             screen_write_cursormove(ctx, (cx + sx - 3) as i32, cy as i32, 0);
-            screen_write_vline(ctx, sy, 0, 0);
+            screen_write_vline(ctx, sy, 0, 0, &raw const gc);
             screen_write_cursormove(ctx, (cx + sx - 1) as i32, (cy + sy / 2) as i32, 0);
-            screen_write_puts!(ctx, &raw const GRID_DEFAULT_CELL, ">");
+            screen_write_puts!(ctx, &raw const gc, ">");
         } else {
             (*data).right = -1;
         }
@@ -795,8 +810,10 @@ unsafe fn window_tree_draw_window(
             let ft = format_create(null_mut(), null_mut(), (FORMAT_PANE | (*wp).id) as i32, format_flags::empty());
             format_defaults(ft, null_mut(), NonNull::new(s), NonNull::new(wl), NonNull::new(wp));
 
-            memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
-            style_apply(&raw mut gc, oo, c!("tree-mode-preview-style"), ft);
+            window_tree_border_cell(&raw mut gc, oo, ft);
+            memcpy__(&raw mut label_gc, &raw const GRID_DEFAULT_CELL);
+            style_apply(&raw mut label_gc, oo, c!("tree-mode-preview-style"), ft);
+            label_gc.bg = gc.bg;
 
             let offset = if left { 3 + (i * each) } else { i * each };
             let width = if loop_ == end - 1 {
@@ -812,7 +829,7 @@ unsafe fn window_tree_draw_window(
             if *format != b'\0' {
                 let label = format_expand(ft, format);
                 if *label != b'\0' {
-                    window_tree_draw_label(ctx, cx + offset, cy, width, sy, &raw mut gc, label);
+                    window_tree_draw_label(ctx, cx + offset, cy, width, sy, &raw const gc, &raw const label_gc, label);
                 }
                 free_(label);
             }
@@ -820,7 +837,7 @@ unsafe fn window_tree_draw_window(
 
             if loop_ != end - 1 {
                 screen_write_cursormove(ctx, (cx + offset + width) as i32, cy as i32, 0);
-                screen_write_vline(ctx, sy, 0, 0);
+                screen_write_vline(ctx, sy, 0, 0, &raw const gc);
             }
             loop_ += 1;
 
@@ -1037,18 +1054,18 @@ unsafe fn window_tree_swap(
 }
 
 const WINDOW_TREE_HELP_LINES: [&str; 12] = [
-    "#[bold]      Enter #[default]#[acs]x#[default] Choose selected item",
-    "#[bold]       S-Up #[default]#[acs]x#[default] Swap current and previous window",
-    "#[bold]     S-Down #[default]#[acs]x#[default] Swap current and next window",
-    "#[bold]          x #[default]#[acs]x#[default] Kill selected item",
-    "#[bold]          X #[default]#[acs]x#[default] Kill tagged items",
-    "#[bold]          < #[default]#[acs]x#[default] Scroll previews left",
-    "#[bold]          > #[default]#[acs]x#[default] Scroll previews right",
-    "#[bold]          m #[default]#[acs]x#[default] Set the marked pane",
-    "#[bold]          M #[default]#[acs]x#[default] Clear the marked pane",
-    "#[bold]          : #[default]#[acs]x#[default] Run a command for each tagged item",
-    "#[bold]          f #[default]#[acs]x#[default] Enter a format",
-    "#[bold]          H #[default]#[acs]x#[default] Jump to the starting pane",
+    "#[fg=themelightgrey]      Enter #[#{E:tree-mode-border-style},acs]x#[default] Choose selected item",
+    "#[fg=themelightgrey]       S-Up #[#{E:tree-mode-border-style},acs]x#[default] Swap current and previous window",
+    "#[fg=themelightgrey]     S-Down #[#{E:tree-mode-border-style},acs]x#[default] Swap current and next window",
+    "#[fg=themelightgrey]          x #[#{E:tree-mode-border-style},acs]x#[default] Kill selected item",
+    "#[fg=themelightgrey]          X #[#{E:tree-mode-border-style},acs]x#[default] Kill tagged items",
+    "#[fg=themelightgrey]          < #[#{E:tree-mode-border-style},acs]x#[default] Scroll previews left",
+    "#[fg=themelightgrey]          > #[#{E:tree-mode-border-style},acs]x#[default] Scroll previews right",
+    "#[fg=themelightgrey]          m #[#{E:tree-mode-border-style},acs]x#[default] Set the marked pane",
+    "#[fg=themelightgrey]          M #[#{E:tree-mode-border-style},acs]x#[default] Clear the marked pane",
+    "#[fg=themelightgrey]          : #[#{E:tree-mode-border-style},acs]x#[default] Run a command for each tagged item",
+    "#[fg=themelightgrey]          f #[#{E:tree-mode-border-style},acs]x#[default] Enter a format",
+    "#[fg=themelightgrey]          H #[#{E:tree-mode-border-style},acs]x#[default] Jump to the starting pane",
 ];
 
 fn window_tree_help() -> (u32, &'static str, &'static [&'static str]) {

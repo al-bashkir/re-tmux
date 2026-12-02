@@ -21,12 +21,13 @@ check() {
 $TMUX new -d -x40 -y10 cat || exit 1
 
 # dark-theme-green is yellowgreen in tmux 3.8 (73fd01c986, after darkseagreen
-# of 569e9d932f) and dark-theme-yellow is darkgoldenrod (3631f81236).
+# of 569e9d932f), so it is not checked here.
 
 check dark-theme-black gray5 black
 check dark-theme-white gray90 white
 check dark-theme-light-grey gray70 white
 check dark-theme-dark-grey gray15 black
+check dark-theme-yellow darkgoldenrod yellow
 check dark-theme-red indianred red
 check dark-theme-blue skyblue3 blue
 check dark-theme-cyan cadetblue cyan

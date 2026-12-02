@@ -308,13 +308,13 @@ pub unsafe fn window_buffer_get_key(
 }
 
 const WINDOW_BUFFER_HELP_LINES: [&str; 7] = [
-    "#[bold]      Enter #[default]#[acs]x#[default] Paste selected %1",
-    "#[bold]          p #[default]#[acs]x#[default] Paste selected %1",
-    "#[bold]          P #[default]#[acs]x#[default] Paste tagged %1s",
-    "#[bold]          d #[default]#[acs]x#[default] Delete selected %1",
-    "#[bold]          D #[default]#[acs]x#[default] Delete tagged %1s",
-    "#[bold]          e #[default]#[acs]x#[default] Open %1 in editor",
-    "#[bold]          f #[default]#[acs]x#[default] Enter a filter",
+    "#[fg=themelightgrey]      Enter #[#{E:tree-mode-border-style},acs]x#[default] Paste selected %1",
+    "#[fg=themelightgrey]          p #[#{E:tree-mode-border-style},acs]x#[default] Paste selected %1",
+    "#[fg=themelightgrey]          P #[#{E:tree-mode-border-style},acs]x#[default] Paste tagged %1s",
+    "#[fg=themelightgrey]          d #[#{E:tree-mode-border-style},acs]x#[default] Delete selected %1",
+    "#[fg=themelightgrey]          D #[#{E:tree-mode-border-style},acs]x#[default] Delete tagged %1s",
+    "#[fg=themelightgrey]          e #[#{E:tree-mode-border-style},acs]x#[default] Open %1 in editor",
+    "#[fg=themelightgrey]          f #[#{E:tree-mode-border-style},acs]x#[default] Enter a filter",
 ];
 
 fn window_buffer_help() -> (u32, &'static str, &'static [&'static str]) {

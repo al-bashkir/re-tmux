@@ -18,13 +18,13 @@ static WINDOW_CLIENT_DEFAULT_FORMAT: &str = "#{t/p:client_activity}: session #{s
 static WINDOW_CLIENT_DEFAULT_KEY_FORMAT: &str =
     "#{?#{e|<:#{line},10},#{line},#{e|<:#{line},36},M-#{a:#{e|+:97,#{e|-:#{line},10}}}}";
 
-/// One terminal feature in the info view: green if the client has it, dim if not.
+/// One terminal feature in the info view: green if the client has it, grey if not.
 macro_rules! window_client_feature {
     ($f:literal) => {
         concat!(
             "#{?#{I/f:",
             $f,
-            "},#[fg=green],#[dim]}#{p/15:#{l:",
+            "},#[fg=themegreen],#[fg=themelightgrey]}#{p/15:#{l:",
             $f,
             "}}#[default]"
         )
@@ -33,16 +33,16 @@ macro_rules! window_client_feature {
 
 /// The lines of the info view.
 static WINDOW_CLIENT_INFO_LINES: &[&str] = &[
-    "Client Name   #[acs]x#[default] #{client_name} #[dim](PID #{client_pid})#[default]",
-    "Session       #[acs]x#[default] #{session_name}",
-    "Attach Time   #[acs]x#[default] #{t:client_created} #[dim](#{t/r:client_created})#[default]",
-    "Activity Time #[acs]x#[default] #{t:client_activity} #[dim](#{t/r:client_activity})#[default]",
-    "Terminal Type #[acs]x#[default] #{?client_termtype,#{client_termtype},Unknown}",
-    "TERM          #[acs]x#[default] #{client_termname}",
-    "Size          #[acs]x#[default] #{client_width}x#{client_height} #[dim](cell #{client_cell_width}x#{client_cell_height})#[default]",
-    "Bytes Written #[acs]x#[default] #{client_written} #[dim](#{client_discarded} discarded)#[default]",
+    "Client Name   #[#{E:tree-mode-border-style},acs]x#[default] #{client_name} #[fg=themelightgrey](PID #{client_pid})#[default]",
+    "Session       #[#{E:tree-mode-border-style},acs]x#[default] #{session_name}",
+    "Attach Time   #[#{E:tree-mode-border-style},acs]x#[default] #{t:client_created} #[fg=themelightgrey](#{t/r:client_created})#[default]",
+    "Activity Time #[#{E:tree-mode-border-style},acs]x#[default] #{t:client_activity} #[fg=themelightgrey](#{t/r:client_activity})#[default]",
+    "Terminal Type #[#{E:tree-mode-border-style},acs]x#[default] #{?client_termtype,#{client_termtype},Unknown}",
+    "TERM          #[#{E:tree-mode-border-style},acs]x#[default] #{client_termname}",
+    "Size          #[#{E:tree-mode-border-style},acs]x#[default] #{client_width}x#{client_height} #[fg=themelightgrey](cell #{client_cell_width}x#{client_cell_height})#[default]",
+    "Bytes Written #[#{E:tree-mode-border-style},acs]x#[default] #{client_written} #[fg=themelightgrey](#{client_discarded} discarded)#[default]",
     concat!(
-        "Features      #[acs]x#[default] ",
+        "Features      #[#{E:tree-mode-border-style},acs]x#[default] ",
         window_client_feature!("256"),
         " ",
         window_client_feature!("RGB"),
@@ -52,7 +52,7 @@ static WINDOW_CLIENT_INFO_LINES: &[&str] = &[
         window_client_feature!("ccolour")
     ),
     concat!(
-        "              #[acs]x#[default] ",
+        "              #[#{E:tree-mode-border-style},acs]x#[default] ",
         window_client_feature!("clipboard"),
         " ",
         window_client_feature!("cstyle"),
@@ -62,7 +62,7 @@ static WINDOW_CLIENT_INFO_LINES: &[&str] = &[
         window_client_feature!("focus")
     ),
     concat!(
-        "              #[acs]x#[default] ",
+        "              #[#{E:tree-mode-border-style},acs]x#[default] ",
         window_client_feature!("hyperlinks"),
         " ",
         window_client_feature!("ignorefkeys"),
@@ -72,7 +72,7 @@ static WINDOW_CLIENT_INFO_LINES: &[&str] = &[
         window_client_feature!("mouse")
     ),
     concat!(
-        "              #[acs]x#[default] ",
+        "              #[#{E:tree-mode-border-style},acs]x#[default] ",
         window_client_feature!("osc7"),
         " ",
         window_client_feature!("overline"),
@@ -82,7 +82,7 @@ static WINDOW_CLIENT_INFO_LINES: &[&str] = &[
         window_client_feature!("rectfill")
     ),
     concat!(
-        "              #[acs]x#[default] ",
+        "              #[#{E:tree-mode-border-style},acs]x#[default] ",
         window_client_feature!("sixel"),
         " ",
         window_client_feature!("strikethrough"),
@@ -91,16 +91,16 @@ static WINDOW_CLIENT_INFO_LINES: &[&str] = &[
         " ",
         window_client_feature!("title")
     ),
-    concat!("              #[acs]x#[default] ", window_client_feature!("usstyle")),
-    "#[acs]qqqqqqqqqqqqqqn#{R:q,#{window_width}}#[default]",
-    "prefix        #[acs]x#[default] #{prefix}",
-    "mouse         #[acs]x#[default] #{?mouse,#{?#{I/c:kmous},,#[fg=red]}on,#[dim]off} #{?#{I/c:kmous},,#[align=right]unavailable: [kmous] missing}",
-    "set-clipboard #[acs]x#[default] #{?#{!=:#{set-clipboard},off},#{?#{I/f:clipboard},,#[fg=red]}#{set-clipboard},#[dim]off} #{?#{I/f:clipboard},,#[align=right]unavailable: [Ms] missing}",
-    "get-clipboard #[acs]x#[default] #{?#{!=:#{get-clipboard},off},#{?#{I/f:clipboard},,#[fg=red]}#{get-clipboard},#[dim]off} #{?#{I/f:clipboard},,#[align=right]unavailable: [Ms] missing}",
-    "focus-events  #[acs]x#[default] #{?focus-events,#{?#{I/f:focus},,#[fg=red]}on,#[dim]off} #{?#{I/f:focus},,#[align=right]unavailable: [Enfcs] or [Dcfcs] missing}",
-    "extended-keys #[acs]x#[default] #{?#{!=:#{extended-keys},off},#{?#{I/f:extkeys},,#[fg=red]}#{extended-keys},#[dim]off} #{?#{I/f:extkeys},,#[align=right]unavailable: [Eneks] or [Dseks] missing}",
-    "set-titles    #[acs]x#[default] #{?set-titles,on,#[dim]off}",
-    "escape-time   #[acs]x#[default] #{escape-time} ms",
+    concat!("              #[#{E:tree-mode-border-style},acs]x#[default] ", window_client_feature!("usstyle")),
+    "#[#{E:tree-mode-border-style},acs]qqqqqqqqqqqqqqn#{R:q,#{window_width}}#[default]",
+    "prefix        #[#{E:tree-mode-border-style},acs]x#[default] #{prefix}",
+    "mouse         #[#{E:tree-mode-border-style},acs]x#[default] #{?mouse,#{?#{I/c:kmous},,#[fg=themered]}on,#[fg=themelightgrey]off} #{?#{I/c:kmous},,#[align=right]unavailable: [kmous] missing}",
+    "set-clipboard #[#{E:tree-mode-border-style},acs]x#[default] #{?#{!=:#{set-clipboard},off},#{?#{I/f:clipboard},,#[fg=themered]}#{set-clipboard},#[fg=themelightgrey]off} #{?#{I/f:clipboard},,#[align=right]unavailable: [Ms] missing}",
+    "get-clipboard #[#{E:tree-mode-border-style},acs]x#[default] #{?#{!=:#{get-clipboard},off},#{?#{I/f:clipboard},,#[fg=themered]}#{get-clipboard},#[fg=themelightgrey]off} #{?#{I/f:clipboard},,#[align=right]unavailable: [Ms] missing}",
+    "focus-events  #[#{E:tree-mode-border-style},acs]x#[default] #{?focus-events,#{?#{I/f:focus},,#[fg=themered]}on,#[fg=themelightgrey]off} #{?#{I/f:focus},,#[align=right]unavailable: [Enfcs] or [Dcfcs] missing}",
+    "extended-keys #[#{E:tree-mode-border-style},acs]x#[default] #{?#{!=:#{extended-keys},off},#{?#{I/f:extkeys},,#[fg=themered]}#{extended-keys},#[fg=themelightgrey]off} #{?#{I/f:extkeys},,#[align=right]unavailable: [Eneks] or [Dseks] missing}",
+    "set-titles    #[#{E:tree-mode-border-style},acs]x#[default] #{?set-titles,on,#[fg=themelightgrey]off}",
+    "escape-time   #[#{E:tree-mode-border-style},acs]x#[default] #{escape-time} ms",
 ];
 
 static WINDOW_CLIENT_MENU_ITEMS: [menu_item; 8] = [
@@ -257,6 +257,17 @@ unsafe fn window_client_draw_info(
             free_(expanded);
         }
 
+        // Continue the line of the table to the bottom of the preview.
+        let drawn = WINDOW_CLIENT_INFO_LINES.len().min(sy as usize) as u32;
+        if sx > 14 && drawn < sy {
+            let w = (*(*(*c).session).curw).window;
+            let mut gc: grid_cell = zeroed();
+            memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
+            style_apply(&raw mut gc, (*w).options, c!("tree-mode-border-style"), null_mut());
+            screen_write_cursormove(ctx, (cx + 14) as i32, (cy + drawn) as i32, 0);
+            screen_write_vline(ctx, sy - drawn, 0, 0, &raw const gc);
+        }
+
         format_free(ft);
     }
 }
@@ -306,7 +317,10 @@ pub unsafe fn window_client_draw(
         } else {
             screen_write_cursormove(ctx, cx as i32, (cy + sy - 1 - lines) as i32, 0);
         }
-        screen_write_hline(ctx, sx, 0, 0, box_lines::BOX_LINES_DEFAULT, null());
+        let mut gc: grid_cell = zeroed();
+        memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
+        style_apply(&raw mut gc, (*w).options, c!("tree-mode-border-style"), null_mut());
+        screen_write_hline(ctx, sx, 0, 0, box_lines::BOX_LINES_DEFAULT, &raw const gc);
 
         if at != 0 {
             screen_write_cursormove(ctx, cx as i32, cy as i32, 0);
@@ -352,15 +366,15 @@ pub unsafe fn window_client_get_key(
 }
 
 const WINDOW_CLIENT_HELP_LINES: [&str; 9] = [
-    "#[bold]          i #[default]#[acs]x#[default] Toggle info view",
-    "#[bold]      Enter #[default]#[acs]x#[default] Choose selected %1",
-    "#[bold]          d #[default]#[acs]x#[default] Detach selected %1",
-    "#[bold]          D #[default]#[acs]x#[default] Detach tagged %1s",
-    "#[bold]          x #[default]#[acs]x#[default] Detach selected %1",
-    "#[bold]          X #[default]#[acs]x#[default] Detach tagged %1s",
-    "#[bold]          z #[default]#[acs]x#[default] Suspend selected %1",
-    "#[bold]          Z #[default]#[acs]x#[default] Suspend tagged %1s",
-    "#[bold]          f #[default]#[acs]x#[default] Enter a filter",
+    "#[fg=themelightgrey]          i #[#{E:tree-mode-border-style},acs]x#[default] Toggle info view",
+    "#[fg=themelightgrey]      Enter #[#{E:tree-mode-border-style},acs]x#[default] Choose selected %1",
+    "#[fg=themelightgrey]          d #[#{E:tree-mode-border-style},acs]x#[default] Detach selected %1",
+    "#[fg=themelightgrey]          D #[#{E:tree-mode-border-style},acs]x#[default] Detach tagged %1s",
+    "#[fg=themelightgrey]          x #[#{E:tree-mode-border-style},acs]x#[default] Detach selected %1",
+    "#[fg=themelightgrey]          X #[#{E:tree-mode-border-style},acs]x#[default] Detach tagged %1s",
+    "#[fg=themelightgrey]          z #[#{E:tree-mode-border-style},acs]x#[default] Suspend selected %1",
+    "#[fg=themelightgrey]          Z #[#{E:tree-mode-border-style},acs]x#[default] Suspend tagged %1s",
+    "#[fg=themelightgrey]          f #[#{E:tree-mode-border-style},acs]x#[default] Enter a filter",
 ];
 
 fn window_client_help() -> (u32, &'static str, &'static [&'static str]) {

@@ -268,7 +268,7 @@ macro_rules! options_table_window_hook {
     };
 }
 
-pub static OPTIONS_TABLE: [options_table_entry; 243] = [
+pub static OPTIONS_TABLE: [options_table_entry; 244] = [
     options_table_entry {
         name: "backspace",
         type_: options_table_type::OPTIONS_TABLE_KEY,
@@ -611,7 +611,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 243] = [
         name: "dark-theme-yellow",
         scope: OPTIONS_TABLE_SERVER,
         flags: OPTIONS_TABLE_IS_COLOUR,
-        default_str: Some("#{?#{e|>=:#{client_colours},256},darkkhaki,yellow}"),
+        default_str: Some("#{?#{e|>=:#{client_colours},256},darkgoldenrod,yellow}"),
         text: c!("Dark theme colour for yellow."),
         ..options_table_entry::const_default()
     },
@@ -1718,7 +1718,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 243] = [
         name: "popup-border-style",
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_WINDOW,
-        default_str: Some("fg=themelightgrey"),
+        default_str: Some("bg=themedarkgrey,fg=themelightgrey"),
         flags: OPTIONS_TABLE_IS_STYLE,
         separator: c!(","),
         text: c!("Default style of popup borders."),
@@ -1784,6 +1784,16 @@ pub static OPTIONS_TABLE: [options_table_entry; 243] = [
         maximum: u16::MAX as u32,
         default_num: 0,
         text: c!("Maximum number of columns in the 'tiled' layout. A value of 0 means no limit."),
+        ..options_table_entry::const_default()
+    },
+    options_table_entry {
+        name: "tree-mode-border-style",
+        type_: options_table_type::OPTIONS_TABLE_STRING,
+        scope: OPTIONS_TABLE_WINDOW,
+        default_str: Some("bg=themedarkgrey,fg=themelightgrey"),
+        flags: OPTIONS_TABLE_IS_STYLE,
+        separator: c!(","),
+        text: c!("Style of borders in tree mode."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
