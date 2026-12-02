@@ -646,7 +646,8 @@ pub unsafe fn screen_check_selection(s: *mut screen, px: u32, py: u32) -> c_int 
                     }
 
                     if (*sel).modekeys == modekey::MODEKEY_EMACS {
-                        xx = (*sel).sx - 1;
+                        // C u_int: wraps when sx is 0 (the test below then returns).
+                        xx = (*sel).sx.wrapping_sub(1);
                     } else {
                         xx = (*sel).sx;
                     }
