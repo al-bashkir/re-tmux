@@ -188,7 +188,7 @@ pub unsafe fn spawn_window(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut 
         if !(*sc).flags.intersects(SPAWN_RESPAWN) {
             free_((*w).name);
             // The name was checked, expanded and cleaned by the command.
-            if !(*sc).name.is_null() && *(*sc).name != b'\0' {
+            if !(*sc).name.is_null() {
                 (*w).name = xstrdup((*sc).name).as_ptr();
                 options_set_number((*w).options, "automatic-rename", 0);
             } else {

@@ -314,10 +314,7 @@ pub unsafe fn get_timer() -> u64 {
 
 /// Clean a name or title: None if it is not valid UTF-8, otherwise the characters in forbid are
 /// replaced by `_` and the non-printable ones are escaped (so no C0 characters get through). A `#`
-/// in forbid only changes a `#` that is followed by `(`.
-///
-/// Unlike C (d339ab51eb) an empty name is not refused here: the callers that cannot take one (the
-/// session names) check for it, so that an empty title or window name still works as in tmux 3.8.
+/// in forbid only changes a `#` that is followed by `(`. An empty name is a name.
 pub unsafe fn clean_name(name: *const u8, forbid: &str) -> Option<String> {
     unsafe {
         if !utf8_isvalid(name) {
@@ -343,12 +340,12 @@ pub unsafe fn clean_name(name: *const u8, forbid: &str) -> Option<String> {
     }
 }
 
-/// Check a name given by a command: reject it if it is empty, not valid UTF-8, or contains a
-/// forbidden character. Other characters that `clean_name` would change (for example with
-/// `utf8_stravis`) are allowed and fixed silently.
+/// Check a name given by a command: reject it if it is not valid UTF-8 or contains a forbidden
+/// character (an empty name is allowed). Other characters that `clean_name` would change (for
+/// example with `utf8_stravis`) are allowed and fixed silently.
 pub unsafe fn check_name(name: *const u8, forbid: &str) -> bool {
     unsafe {
-        if *name == b'\0' || !utf8_isvalid(name) {
+        if !utf8_isvalid(name) {
             return false;
         }
         !std::slice::from_raw_parts(name, strlen(name))
@@ -683,10 +680,11 @@ mod tests {
     }
 
     #[test]
-    fn check_name_refuses_empty_invalid_and_forbidden() {
+    fn check_name_refuses_invalid_and_forbidden() {
         assert!(check(b"abc", ":."));
         assert!(check(b"a#b", ":."));
-        assert!(!check(b"", ""));
+        assert!(check(b"", ""));
+        assert!(check(b"", ":."));
         assert!(!check(b"a:b", ":."));
         assert!(!check(b"a.b", ":."));
         assert!(!check(b"a#b", ":.#"));

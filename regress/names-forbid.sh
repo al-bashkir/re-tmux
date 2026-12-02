@@ -1,9 +1,10 @@
 #!/bin/sh
 
-# A window name or a session name with : or ., or an empty one, is refused by
-# the commands with an error that names it, and nothing is changed; a name with
-# a control character is refused too. (tmux 3.7 64e83caf04; /usr/bin/tmux 3.8
-# allows : and . with later commits, see deferred-tests.md.)
+# A window name or a session name with : or . is refused by the commands with
+# an error that names it, and nothing is changed; a name with a control
+# character is refused too. An empty name is allowed (tmux 5df51a06f5, see
+# names-empty.sh). (tmux 3.7 64e83caf04; /usr/bin/tmux 3.8 allows : and . with
+# a later commit, see deferred-tests.md.)
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -25,13 +26,10 @@ $TMUX new -d -x40 -y10 -s s1 -n w1 'sleep 100' || exit 1
 
 refused "rename-window a:b" "invalid window name: a:b" rename-window 'a:b'
 refused "rename-window a.b" "invalid window name: a.b" rename-window 'a.b'
-refused "rename-window empty" "invalid window name: " rename-window ''
 refused "new-window -n a:b" "invalid window name: a:b" new-window -d -n 'a:b' 'sleep 100'
-refused "new-window -n empty" "invalid window name: " new-window -d -n '' 'sleep 100'
 refused "new-session -n a.b" "invalid window name: a.b" new-session -d -s n1 -n 'a.b' 'sleep 100'
 refused "rename-session a:b" "invalid session name: a:b" rename-session 'a:b'
 refused "rename-session a.b" "invalid session name: a.b" rename-session 'a.b'
-refused "rename-session empty" "invalid session name: " rename-session ''
 refused "new-session -s a:b" "invalid session name: a:b" new-session -d -s 'a:b' 'sleep 100'
 refused "new-session -s a.b" "invalid session name: a.b" new-session -d -s 'a.b' 'sleep 100'
 $TMUX rename-window "$(printf 'a\tb')" 2>/dev/null && fail "rename-window with a tab: not refused"
