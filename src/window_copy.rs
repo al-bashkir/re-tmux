@@ -68,6 +68,7 @@ pub enum window_copy_rel_pos {
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub enum window_copy_cmd_action {
     WINDOW_COPY_CMD_NOTHING,
+    WINDOW_COPY_CMD_MOVE,
     WINDOW_COPY_CMD_REDRAW,
     WINDOW_COPY_CMD_CANCEL,
 }
@@ -1305,7 +1306,7 @@ pub unsafe fn window_copy_cmd_back_to_indentation(
 ) -> window_copy_cmd_action {
     unsafe {
         window_copy_cursor_back_to_indentation((*cs).wme);
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -1320,7 +1321,7 @@ pub unsafe fn window_copy_cmd_begin_selection(
 
         if !m.is_null() {
             window_copy_start_drag(c, m);
-            return window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING;
+            return window_copy_cmd_action::WINDOW_COPY_CMD_MOVE;
         }
 
         (*data).lineflag = line_sel::LINE_SEL_NONE;
@@ -1340,7 +1341,7 @@ pub unsafe fn window_copy_cmd_stop_selection(
         (*data).cursordrag = cursordrag::CURSORDRAG_NONE;
         (*data).lineflag = line_sel::LINE_SEL_NONE;
         (*data).selflag = selflag::SEL_CHAR;
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -1622,7 +1623,7 @@ pub unsafe fn window_copy_cmd_cursor_down(
             window_copy_cursor_down(wme, 0);
             np -= 1;
         }
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -1643,7 +1644,7 @@ pub unsafe fn window_copy_cmd_cursor_down_and_cancel(
         if cy == (*data).cy && (*data).oy == 0 {
             window_copy_cmd_action::WINDOW_COPY_CMD_CANCEL
         } else {
-            window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+            window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
         }
     }
 }
@@ -1659,7 +1660,7 @@ pub unsafe fn window_copy_cmd_cursor_left(
             window_copy_cursor_left(wme);
             np -= 1;
         }
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -1678,7 +1679,7 @@ pub unsafe fn window_copy_cmd_cursor_right(
             );
             np -= 1;
         }
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -1759,7 +1760,7 @@ pub unsafe fn window_copy_cmd_scroll_to_mouse(
             );
             window_copy_scroll(wp, (*c).tty.mouse_slider_mpos, (*m).y, tty_oy, scroll_exit);
         }
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -1778,7 +1779,7 @@ pub unsafe fn window_copy_cmd_cursor_up(cs: *mut window_copy_cmd_state) -> windo
             window_copy_cursor_up(wme, 0);
             np -= 1;
         }
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -1815,7 +1816,7 @@ pub unsafe fn window_copy_cmd_end_of_line(
         let wme = (*cs).wme;
 
         window_copy_cursor_end_of_line(wme);
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -1833,7 +1834,7 @@ pub unsafe fn window_copy_cmd_halfpage_down(
             }
             np -= 1;
         }
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -1850,7 +1851,7 @@ pub unsafe fn window_copy_cmd_halfpage_down_and_cancel(
             }
             np -= 1;
         }
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -1865,7 +1866,7 @@ pub unsafe fn window_copy_cmd_halfpage_up(
             window_copy_pageup1(wme, 1);
             np -= 1;
         }
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -1971,7 +1972,7 @@ pub unsafe fn window_copy_cmd_jump_again(cs: *mut window_copy_cmd_state) -> wind
             }
             _ => (),
         }
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -2010,7 +2011,7 @@ pub unsafe fn window_copy_cmd_jump_reverse(
             }
             _ => (),
         }
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -2126,7 +2127,7 @@ pub unsafe fn window_copy_cmd_previous_matching_bracket(
             np -= 1;
         }
 
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -2265,7 +2266,7 @@ pub unsafe fn window_copy_cmd_next_matching_bracket(
             np -= 1;
         }
 
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -2280,7 +2281,7 @@ pub unsafe fn window_copy_cmd_next_paragraph(
             window_copy_next_paragraph(wme);
             np -= 1;
         }
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -2293,7 +2294,7 @@ pub unsafe fn window_copy_cmd_next_space(cs: *mut window_copy_cmd_state) -> wind
             window_copy_cursor_next_word(wme, c!(""));
             np -= 1;
         }
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -2308,7 +2309,7 @@ pub unsafe fn window_copy_cmd_next_space_end(
             window_copy_cursor_next_word_end(wme, c!(""), 0);
             np -= 1;
         }
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -2323,7 +2324,7 @@ pub unsafe fn window_copy_cmd_next_word(cs: *mut window_copy_cmd_state) -> windo
             window_copy_cursor_next_word(wme, separators);
             np -= 1;
         }
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -2340,7 +2341,7 @@ pub unsafe fn window_copy_cmd_next_word_end(
             window_copy_cursor_next_word_end(wme, separators, 0);
             np -= 1;
         }
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -2354,7 +2355,7 @@ pub unsafe fn window_copy_cmd_other_end(cs: *mut window_copy_cmd_state) -> windo
         if !np.is_multiple_of(2) {
             window_copy_other_end(wme);
         }
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -2375,7 +2376,7 @@ pub unsafe fn window_copy_cmd_selection_mode(
         } else if strcaseeq_(s, "line") || strcaseeq_(s, "l") {
             (*data).selflag = selflag::SEL_LINE;
         }
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -2391,7 +2392,7 @@ pub unsafe fn window_copy_cmd_page_down(cs: *mut window_copy_cmd_state) -> windo
             }
             np -= 1;
         }
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -2408,7 +2409,7 @@ pub unsafe fn window_copy_cmd_page_down_and_cancel(
             }
             np -= 1;
         }
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -2421,7 +2422,7 @@ pub unsafe fn window_copy_cmd_page_up(cs: *mut window_copy_cmd_state) -> window_
             window_copy_pageup1(wme, 0);
             np -= 1;
         }
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -2436,7 +2437,7 @@ pub unsafe fn window_copy_cmd_previous_paragraph(
             window_copy_previous_paragraph(wme);
             np -= 1;
         }
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -2451,7 +2452,7 @@ pub unsafe fn window_copy_cmd_previous_space(
             window_copy_cursor_previous_word(wme, c!(""), 1);
             np -= 1;
         }
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -2468,7 +2469,7 @@ pub unsafe fn window_copy_cmd_previous_word(
             window_copy_cursor_previous_word(wme, separators, 1);
             np -= 1;
         }
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -2482,7 +2483,7 @@ pub unsafe fn window_copy_cmd_rectangle_on(
         (*data).lineflag = line_sel::LINE_SEL_NONE;
         window_copy_rectangle_set(wme, true);
 
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -2496,7 +2497,7 @@ pub unsafe fn window_copy_cmd_rectangle_off(
         (*data).lineflag = line_sel::LINE_SEL_NONE;
         window_copy_rectangle_set(wme, false);
 
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -2510,7 +2511,7 @@ pub unsafe fn window_copy_cmd_rectangle_toggle(
         (*data).lineflag = line_sel::LINE_SEL_NONE;
         window_copy_rectangle_set(wme, !(*data).rectflag);
 
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -2522,7 +2523,7 @@ pub unsafe fn window_copy_cmd_scroll_exit_on(
 
         (*data).scroll_exit = true;
 
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -2534,7 +2535,7 @@ pub unsafe fn window_copy_cmd_scroll_exit_off(
 
         (*data).scroll_exit = false;
 
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -2546,7 +2547,7 @@ pub unsafe fn window_copy_cmd_scroll_exit_toggle(
 
         (*data).scroll_exit = !(*data).scroll_exit;
 
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -2558,6 +2559,14 @@ pub unsafe fn window_copy_cmd_scroll_down(
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let mut np = (*wme).prefix;
 
+        // If at the bottom and scroll_exit is active with no selection, cancel/exit copy-mode.
+        // Otherwise nothing can change, so return WINDOW_COPY_CMD_NOTHING.
+        if (*data).oy == 0 {
+            if (*data).scroll_exit && (*data).screen.sel.is_null() {
+                return window_copy_cmd_action::WINDOW_COPY_CMD_CANCEL;
+            }
+            return window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING;
+        }
         while np != 0 {
             window_copy_cursor_down(wme, 1);
             np -= 1;
@@ -2565,7 +2574,7 @@ pub unsafe fn window_copy_cmd_scroll_down(
         if (*data).scroll_exit && (*data).oy == 0 && (*data).screen.sel.is_null() {
             window_copy_cmd_action::WINDOW_COPY_CMD_CANCEL
         } else {
-            window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+            window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
         }
     }
 }
@@ -2585,7 +2594,7 @@ pub unsafe fn window_copy_cmd_scroll_down_and_cancel(
         if (*data).oy == 0 {
             window_copy_cmd_action::WINDOW_COPY_CMD_CANCEL
         } else {
-            window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+            window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
         }
     }
 }
@@ -2593,13 +2602,19 @@ pub unsafe fn window_copy_cmd_scroll_down_and_cancel(
 pub unsafe fn window_copy_cmd_scroll_up(cs: *mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
         let wme: *mut window_mode_entry = (*cs).wme;
+        let data: *mut window_copy_mode_data = (*wme).data.cast();
         let mut np = (*wme).prefix;
 
+        // If at the top, nothing can change, so return WINDOW_COPY_CMD_NOTHING and do not repaint
+        // anything.
+        if (*data).oy == screen_hsize((*data).backing) {
+            return window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING;
+        }
         while np != 0 {
             window_copy_cursor_up(wme, 1);
             np -= 1;
         }
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -2622,7 +2637,7 @@ pub unsafe fn window_copy_cmd_search_again(
                 np -= 1;
             }
         }
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -2645,7 +2660,7 @@ pub unsafe fn window_copy_cmd_search_reverse(
                 np -= 1;
             }
         }
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -2754,7 +2769,7 @@ pub unsafe fn window_copy_cmd_start_of_line(
 ) -> window_copy_cmd_action {
     unsafe {
         window_copy_cursor_start_of_line((*cs).wme);
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -2842,7 +2857,7 @@ pub unsafe fn window_copy_cmd_pipe_no_clear(
         window_copy_pipe(wme, s, command);
         free_(command);
 
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -2876,7 +2891,7 @@ pub unsafe fn window_copy_cmd_goto_line(cs: *mut window_copy_cmd_state) -> windo
         if *arg0 != b'\0' {
             window_copy_goto_line(wme, arg0);
         }
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -2898,7 +2913,7 @@ pub unsafe fn window_copy_cmd_jump_backward(
                 np -= 1;
             }
         }
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -2920,7 +2935,7 @@ pub unsafe fn window_copy_cmd_jump_forward(
                 np -= 1;
             }
         }
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -2942,7 +2957,7 @@ pub unsafe fn window_copy_cmd_jump_to_backward(
                 np -= 1;
             }
         }
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -2964,7 +2979,7 @@ pub unsafe fn window_copy_cmd_jump_to_forward(
                 np -= 1;
             }
         }
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -2975,7 +2990,7 @@ pub unsafe fn window_copy_cmd_jump_to_mark(
         let wme: *mut window_mode_entry = (*cs).wme;
 
         window_copy_jump_to_mark(wme);
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -2986,7 +3001,7 @@ pub unsafe fn window_copy_cmd_next_prompt(
         let wme: *mut window_mode_entry = (*cs).wme;
 
         window_copy_cursor_prompt(wme, 1, args_has((*cs).wargs, 'o'));
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -2997,7 +3012,7 @@ pub unsafe fn window_copy_cmd_previous_prompt(
         let wme: *mut window_mode_entry = (*cs).wme;
 
         window_copy_cursor_prompt(wme, 0, args_has((*cs).wargs, 'o'));
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -3010,7 +3025,7 @@ pub unsafe fn window_copy_cmd_search_backward(
         let mut np = (*wme).prefix;
 
         if !window_copy_expand_search_string(cs) {
-            return window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING;
+            return window_copy_cmd_action::WINDOW_COPY_CMD_MOVE;
         }
 
         if !(*data).searchstr.is_null() {
@@ -3022,7 +3037,7 @@ pub unsafe fn window_copy_cmd_search_backward(
                 np -= 1;
             }
         }
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -3035,7 +3050,7 @@ pub unsafe fn window_copy_cmd_search_backward_text(
         let mut np = (*wme).prefix;
 
         if !window_copy_expand_search_string(cs) {
-            return window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING;
+            return window_copy_cmd_action::WINDOW_COPY_CMD_MOVE;
         }
 
         if !(*data).searchstr.is_null() {
@@ -3047,7 +3062,7 @@ pub unsafe fn window_copy_cmd_search_backward_text(
                 np -= 1;
             }
         }
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -3060,7 +3075,7 @@ pub unsafe fn window_copy_cmd_search_forward(
         let mut np = (*wme).prefix;
 
         if !window_copy_expand_search_string(cs) {
-            return window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING;
+            return window_copy_cmd_action::WINDOW_COPY_CMD_MOVE;
         }
 
         if !(*data).searchstr.is_null() {
@@ -3072,7 +3087,7 @@ pub unsafe fn window_copy_cmd_search_forward(
                 np -= 1;
             }
         }
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -3085,7 +3100,7 @@ pub unsafe fn window_copy_cmd_search_forward_text(
         let mut np = (*wme).prefix;
 
         if !window_copy_expand_search_string(cs) {
-            return window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING;
+            return window_copy_cmd_action::WINDOW_COPY_CMD_MOVE;
         }
 
         if !(*data).searchstr.is_null() {
@@ -3097,7 +3112,7 @@ pub unsafe fn window_copy_cmd_search_forward_text(
                 np -= 1;
             }
         }
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -3109,7 +3124,7 @@ pub unsafe fn window_copy_cmd_search_backward_incremental(
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let mut arg1 = args_string((*cs).wargs, 0);
         let ss = (*data).searchstr;
-        let mut action = window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING;
+        let mut action = window_copy_cmd_action::WINDOW_COPY_CMD_MOVE;
 
         (*data).timeout = 0;
 
@@ -3172,7 +3187,7 @@ pub unsafe fn window_copy_cmd_search_forward_incremental(
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let mut arg1 = args_string((*cs).wargs, 0);
         let ss = (*data).searchstr;
-        let mut action = window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING;
+        let mut action = window_copy_cmd_action::WINDOW_COPY_CMD_MOVE;
 
         (*data).timeout = 0;
 
@@ -3345,14 +3360,14 @@ unsafe fn window_copy_refresh_stop(wme: *mut window_mode_entry) {
 pub unsafe fn window_copy_cmd_refresh_on(cs: *mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
         window_copy_refresh_start((*cs).wme);
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
 pub unsafe fn window_copy_cmd_refresh_off(cs: *mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
         window_copy_refresh_stop((*cs).wme);
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -3367,7 +3382,7 @@ pub unsafe fn window_copy_cmd_refresh_toggle(
         } else {
             window_copy_refresh_start((*cs).wme);
         }
-        window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
@@ -4102,7 +4117,7 @@ pub unsafe fn window_copy_command(
         cs.s = s;
         cs.wl = wl;
 
-        let mut action = window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING;
+        let mut action = window_copy_cmd_action::WINDOW_COPY_CMD_MOVE;
         for window_copy_cmd_table_i in &WINDOW_COPY_CMD_TABLE {
             if libc::streq_(command, window_copy_cmd_table_i.command) {
                 if !c.is_null()
@@ -4147,7 +4162,7 @@ pub unsafe fn window_copy_command(
                 (*data).searchx = -1;
                 (*data).searchy = -1;
             }
-            if action == window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING {
+            if action == window_copy_cmd_action::WINDOW_COPY_CMD_MOVE {
                 action = window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW;
             }
         }
@@ -4157,10 +4172,9 @@ pub unsafe fn window_copy_command(
             window_pane_reset_mode(wp);
         } else if action == window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW {
             window_copy_redraw_screen(wme);
-        } else if action == window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING {
-            // Nothing is not actually nothing - most commands at least move the cursor (what would
-            // be the point of a command that literally does nothing?) and in that case we need to
-            // redraw the first line to update the indicator.
+        } else if action == window_copy_cmd_action::WINDOW_COPY_CMD_MOVE {
+            // If the cursor moves or a similar trivial change is made, only redraw the first line
+            // to update the indicator.
             window_copy_redraw_lines(wme, 0, 1);
         }
     }
