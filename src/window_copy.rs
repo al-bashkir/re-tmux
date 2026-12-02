@@ -5750,7 +5750,23 @@ pub unsafe fn window_copy_write_one(
             grid_get_cell(gd, fx, fy, &raw mut gc);
             if fx + gc.data.width as u32 <= nx {
                 window_copy_update_style(wme, fx, fy, &raw mut gc, mgc, cgc, mkgc);
-                screen_write_cell(ctx, &raw mut gc);
+                if gc.flags.intersects(grid_flag::PADDING) {
+                    // The padding cell is drawn as a space only if the character before it did
+                    // not move the cursor past it.
+                    if (*(*ctx).s).cy == py && (*(*ctx).s).cx <= px + fx {
+                        gc.flags &= !grid_flag::PADDING;
+                        screen_write_cursormove(ctx, (px + fx) as i32, py as i32, 0);
+                        screen_write_putc(ctx, &raw const gc, b' ');
+                    }
+                } else if gc.flags.intersects(grid_flag::TAB) {
+                    let width = gc.data.width;
+                    gc.flags &= !grid_flag::TAB;
+                    for _ in 0..width {
+                        screen_write_putc(ctx, &raw const gc, b' ');
+                    }
+                } else {
+                    screen_write_cell(ctx, &raw mut gc);
+                }
             } else {
                 // A character that does not fit is a space, so no text of an old line stays.
                 screen_write_putc(ctx, &GRID_DEFAULT_CELL, b' ');

@@ -1,0 +1,58 @@
+#!/bin/sh
+
+# Copy mode draws the padding cell of a wide character as a space when the
+# character before it was not drawn (after a resize the padding cell can
+# start a line), and a tab as spaces (a rectangle selection can start or end
+# inside a tab). The outer client shows the screen of copy mode.
+
+PATH=/bin:/usr/bin
+TERM=screen
+
+[ -z "$TEST_TMUX" ] && TEST_TMUX=$(readlink -f ../tmux)
+TMUX="$TEST_TMUX -f/dev/null -Ltest"
+TMUX2="${OUTER_TMUX:-$TEST_TMUX} -f/dev/null -Ltest2"
+$TMUX kill-server 2>/dev/null
+$TMUX2 kill-server 2>/dev/null
+
+fail() { echo "$1"; $TMUX kill-server 2>/dev/null; $TMUX2 kill-server 2>/dev/null; exit 1; }
+
+start() {
+	$TMUX kill-server 2>/dev/null
+	$TMUX2 kill-server 2>/dev/null
+	$TMUX new -d -x40 -y8 -s s "$1; cat" || exit 1
+	$TMUX set -s escape-time 0 || exit 1
+	$TMUX set -g mode-style bg=red,fg=white || exit 1
+	$TMUX2 new -d -x40 -y9 "env TERM=xterm-256color $TMUX attach -t s:0" || exit 1
+	sleep 1
+}
+
+# The padding cell that starts the line after a resize is a space before the x.
+start 'printf "12345678901234567890123456789012345678\344\275\240x\n"'
+$TMUX copy-mode -t s:0 || fail "copy-mode failed"
+$TMUX resize-window -t s:0 -x 20 || fail "resize-window failed"
+$TMUX2 resize-window -t 0 -x 20
+sleep 1
+screen=$($TMUX2 capture-pane -p -t 0)
+echo "$screen" | grep -q '^ x$' ||
+	fail "no space before the x after the padding cell: $screen"
+
+# A rectangle selection from column 1 to column 3 of the tab line: the tab
+# is drawn as spaces, so only the columns of the rectangle are selected.
+start 'printf "a\tb\n\tx\n"'
+$TMUX copy-mode -t s:0 || fail "copy-mode failed"
+$TMUX send-keys -t s:0 -X top-line || exit 1
+$TMUX send-keys -t s:0 -X start-of-line || exit 1
+$TMUX send-keys -t s:0 -X cursor-right || exit 1
+$TMUX send-keys -t s:0 -X begin-selection || exit 1
+$TMUX send-keys -t s:0 -X rectangle-toggle || exit 1
+$TMUX send-keys -t s:0 -X cursor-right || exit 1
+$TMUX send-keys -t s:0 -X cursor-right || exit 1
+$TMUX send-keys -t s:0 -X cursor-down || exit 1
+sleep 0.5
+row=$($TMUX2 capture-pane -p -e -t 0 | sed -n 2p)
+want=$(printf '\033[39m\033[49m \033[37m\033[41m       x')
+[ "$row" = "$want" ] || fail "second line with the rectangle: got $(echo "$row" | cat -v)"
+
+$TMUX kill-server 2>/dev/null
+$TMUX2 kill-server 2>/dev/null
+exit 0
