@@ -116,6 +116,44 @@ test_editor_waiting()
 	wait_mode 0
 }
 
+test_editor_waiting_clear()
+{
+	start_client
+
+	editor="$TMP/clear-editor.sh"
+	{
+		echo '#!/bin/sh'
+		echo 'sleep 3'
+	} > "$editor" || fail "write clear editor helper failed"
+	chmod +x "$editor" || fail "chmod clear editor helper failed"
+	$TMUX set-option -g editor "$editor" || fail "set clear editor failed"
+
+	# Fill the tree so that text lies under the waiting message.
+	i=0
+	while [ "$i" -lt 30 ]; do
+		$TMUX set-option -g "@cm_fill_$i" x || fail "set fill option failed"
+		i=$((i + 1))
+	done
+	fill=ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ
+	$TMUX customize-mode -t cm:0 -F "$fill" \
+		-f '#{m:@cm_fill_*,#{option_name}}' || fail "customize-mode failed"
+	wait_mode 1
+	settle
+	send j Right j e
+	settle
+	panes=$($TMUX list-panes -F '#{pane_floating_flag}' | tr -d '\n')
+	assert_equals "$panes" "01" "the editor runs in a floating pane"
+	$TMUX resize-pane -t %1 -x 20 -y 5 || fail "resize-pane"
+	$TMUX move-pane -t %1 -P bottom-right || fail "move-pane"
+	settle
+	screen=$(capture)
+	# The cells inside the box next to the text are blank, not the tree.
+	echo "$screen" | grep -q ' WAITING FOR EDITOR (PID [0-9]*) ' ||
+		fail "the waiting message does not clear its box in '$screen'"
+	send q
+	wait_mode 0
+}
+
 test_editor_not_editable()
 {
 	start_client
@@ -207,6 +245,7 @@ test_editor_invalidation()
 cleanup_servers
 test_editor
 test_editor_waiting
+test_editor_waiting_clear
 test_editor_not_editable
 test_editor_invalidation
 cleanup

@@ -753,6 +753,8 @@ pub unsafe fn spawn_editor_draw_waiting(wp: *mut window_pane, es: *mut spawn_edi
             &gc,
             None,
         );
+        screen_write_cursormove(&raw mut ctx, x as i32 + 1, y as i32 + 1, 0);
+        screen_write_clearcharacter(&raw mut ctx, box_w - 2, gc.bg as u32);
         screen_write_cursormove(&raw mut ctx, text_x as i32, y as i32 + 1, 0);
         screen_write_nputs!(&raw mut ctx, (box_w - 2) as isize, &raw mut gc, "{}", text);
         screen_write_stop(&raw mut ctx);
