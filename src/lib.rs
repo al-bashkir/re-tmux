@@ -1965,6 +1965,8 @@ struct tty {
     mouse_last_y: u32,
     mouse_last_b: u32,
     mouse_drag_flag: i32,
+    mouse_drag_x: u32,
+    mouse_drag_y: u32,
     mouse_scrolling_flag: i32,
     mouse_slider_mpos: i32,
     mouse_last_pane: i32,

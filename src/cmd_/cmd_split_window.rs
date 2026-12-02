@@ -11,6 +11,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+use crate::cmd_resize_pane::cmd_resize_pane_mouse_position;
 use crate::options_::{options_find_choice, options_search, options_set_number, options_set_string};
 use crate::*;
 
@@ -20,8 +21,8 @@ pub static CMD_NEW_PANE_ENTRY: cmd_entry = cmd_entry {
     name: "new-pane",
     alias: Some("newp"),
 
-    args: args_parse::new("bB:c:de:EfF:hIkl:Lm:p:PR:s:S:t:T:vWx:X:y:Y:Z", 0, -1, None),
-    usage: "[-bdefhIklPvWZ] [-B border-lines] [-c start-directory] [-e environment] [-F format] [-l size] [-m message] [-p percentage] [-s style] [-S active-border-style] [-R inactive-border-style] [-T title] [-x width] [-y height] [-X x-position] [-Y y-position] [-t target-pane] [shell-command [argument ...]]",
+    args: args_parse::new("bB:c:de:EfF:hIkl:LMm:p:PR:s:S:t:T:vWx:X:y:Y:Z", 0, -1, None),
+    usage: "[-bdefhIklMPvWZ] [-B border-lines] [-c start-directory] [-e environment] [-F format] [-l size] [-m message] [-p percentage] [-s style] [-S active-border-style] [-R inactive-border-style] [-T title] [-x width] [-y height] [-X x-position] [-Y y-position] [-t target-pane] [shell-command [argument ...]]",
 
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
 
@@ -134,6 +135,13 @@ unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
             flags |= spawn_flags::SPAWN_SPLIT;
             window_pane_is_floating(wp)
         };
+
+        if args_has(args, 'M') && is_floating {
+            let event = cmdq_get_event(item);
+            if event.is_null() || !(*event).m.valid || tc.is_null() {
+                return cmd_retval::CMD_RETURN_NORMAL;
+            }
+        }
 
         if is_floating {
             flags |= spawn_flags::SPAWN_FLOATING;
@@ -268,6 +276,12 @@ unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         }
         server_redraw_session(s);
 
+        if args_has(args, 'M') && is_floating {
+            (*tc).tty.mouse_last_pane = (*new_wp).id as i32;
+            (*tc).tty.mouse_drag_update = Some(cmd_split_window_mouse_resize);
+            cmd_split_window_mouse_resize(tc, &raw mut (*cmdq_get_event(item)).m);
+        }
+
         if args_has(args, 'P') {
             let mut template = args_get_(args, 'F');
             if template.is_null() {
@@ -297,5 +311,58 @@ unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
             return cmd_retval::CMD_RETURN_WAIT;
         }
         cmd_retval::CMD_RETURN_NORMAL
+    }
+}
+
+/// Size and move the floating pane that new-pane -M made so that it fills the rectangle between
+/// the place where the mouse drag started and the mouse. The sums are made in 64 bits and the
+/// results are kept in the window: a client can send any position.
+unsafe fn cmd_split_window_mouse_resize(c: *mut client, m: *mut mouse_event) {
+    unsafe {
+        if (*c).tty.mouse_last_pane == -1 {
+            return;
+        }
+        let wp = window_pane_find_by_id((*c).tty.mouse_last_pane as u32);
+        if wp.is_null() || !window_pane_is_floating(wp) {
+            (*c).tty.mouse_drag_update = None;
+            return;
+        }
+        let w = (*wp).window;
+        let lc = (*wp).layout_cell;
+        if lc.is_null() {
+            return;
+        }
+
+        let (x, y) = cmd_resize_pane_mouse_position(&*m, (*m).x, (*m).y);
+        let border = i64::from(window_pane_get_pane_lines(wp) != pane_lines::PANE_LINES_NONE);
+        let min = i64::from(PANE_MINIMUM);
+
+        // The rectangle between the drag start and the mouse, on one axis: where it starts and
+        // how long it is.
+        let span = |start: u32, pos: i64| {
+            let start = i64::from(start);
+            if pos >= start {
+                (start + border, pos - start + 1)
+            } else {
+                let size = start - pos + 1;
+                (start - size + 1 + border, size)
+            }
+        };
+        let (xoff, mut sx) = span((*c).tty.mouse_drag_x, x);
+        let (yoff, mut sy) = span((*c).tty.mouse_drag_y, y);
+
+        if border != 0 {
+            sx = if sx <= 2 { min } else { sx - 2 };
+            sy = if sy <= 2 { min } else { sy - 2 };
+        }
+        let sx = sx.clamp(min, i64::from((*w).sx).max(min)) as u32;
+        let sy = sy.clamp(min, i64::from((*w).sy).max(min)) as u32;
+        let xoff = xoff.clamp(0, i64::from((*w).sx)) as i32;
+        let yoff = yoff.clamp(0, i64::from((*w).sy)) as i32;
+
+        layout_set_size(lc, sx, sy, xoff, yoff);
+        layout_fix_panes(w, null_mut());
+        server_redraw_window(w);
+        server_redraw_window_borders(w);
     }
 }

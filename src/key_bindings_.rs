@@ -523,9 +523,9 @@ pub unsafe fn key_bindings_init() {
         concat!( "bind -N 'Display pane menu' > { display-menu -xP -yP -T '#[align=centre]#{pane_index} ", "(#{pane_id})' ", DEFAULT_PANE_MENU!(), " }"),
         // Mouse button 1 down on pane.
         "bind -n MouseDown1Pane { select-pane -t=; send -M }",
-        "bind -n C-MouseDown1Pane { swap-pane -s@ }",
         /* Mouse button 1 drag on pane. */
         "bind -n MouseDrag1Pane { if -F '#{||:#{pane_in_mode},#{mouse_any_flag}}' { send -M } { copy-mode -M } }",
+        "bind -n C-MouseDrag1Pane { new-pane -M }",
         "bind -n M-MouseDrag1Pane { move-pane -M }",
         /* Mouse wheel up on pane. */
         "bind -n WheelUpPane { if -F '#{||:#{alternate_on},#{pane_in_mode},#{mouse_any_flag}}' { send -M } { copy-mode -e } }",

@@ -1252,7 +1252,12 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
             // Begin a drag by setting the flag to a non-zero value that
             // corresponds to the mouse button in use. If starting to drag
             // the scrollbar, store the relative position in the slider
-            // where the user grabbed.
+            // where the user grabbed. (px and py are 0 after an event on the status line, where
+            // C reads them unset.)
+            if (*c).tty.mouse_drag_flag == 0 {
+                (*c).tty.mouse_drag_x = px;
+                (*c).tty.mouse_drag_y = py;
+            }
             (*c).tty.mouse_drag_flag = MOUSE_BUTTONS(b) as i32 + 1;
 
             // Only change pane if not already dragging a pane border. (C does not check for a
