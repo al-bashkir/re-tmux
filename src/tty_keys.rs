@@ -1999,7 +1999,6 @@ unsafe fn tty_keys_device_attributes(
 ) -> i32 {
     unsafe {
         let c = (*tty).client;
-        let features = &raw mut (*c).term_features;
         let mut n: u32 = 0;
         let mut tmp: [u8; 128] = [0; 128];
         let mut endptr: *mut u8 = null_mut();
@@ -2074,16 +2073,16 @@ unsafe fn tty_keys_device_attributes(
             for i in 1..n {
                 // log_debug( c!("%s: DA feature: %d\0"), (*c).name, p[i as usize]);
                 if p[i as usize] == 4 {
-                    tty_add_features(features, "sixel", c!(","));
+                    tty_parse_client_features(c,"sixel", c!(","));
                 }
                 if p[i as usize] == 21 {
-                    tty_add_features(features, "margins", c!(","));
+                    tty_parse_client_features(c,"margins", c!(","));
                 }
                 if p[i as usize] == 28 {
-                    tty_add_features(features, "rectfill", c!(","));
+                    tty_parse_client_features(c,"rectfill", c!(","));
                 }
                 if p[i as usize] == 52 {
-                    tty_add_features(features, "clipboard", c!(","));
+                    tty_parse_client_features(c,"clipboard", c!(","));
                 }
             }
         }
@@ -2105,7 +2104,6 @@ unsafe fn tty_keys_device_attributes2(
 ) -> i32 {
     unsafe {
         let c = (*tty).client;
-        let features = &raw mut (*c).term_features;
         let mut n: u32 = 0;
         let mut tmp: [u8; 128] = [0; 128];
         let mut endptr: *mut u8 = null_mut();
@@ -2180,15 +2178,15 @@ unsafe fn tty_keys_device_attributes2(
         match p[0] as u8 {
             b'M' => {
                 // mintty
-                tty_default_features(features, c!("mintty"), 0);
+                tty_default_features(c,c!("mintty"), 0);
             }
             b'T' => {
                 // tmux
-                tty_default_features(features, c!("tmux"), 0);
+                tty_default_features(c,c!("tmux"), 0);
             }
             b'U' => {
                 // rxvt-unicode
-                tty_default_features(features, c!("rxvt-unicode"), 0);
+                tty_default_features(c,c!("rxvt-unicode"), 0);
             }
             _ => {}
         }
@@ -2212,7 +2210,6 @@ unsafe fn tty_keys_extended_device_attributes(
 ) -> i32 {
     unsafe {
         let c = (*tty).client;
-        let features = &raw mut (*c).term_features;
         let mut i: usize = 0;
         let mut tmp: [u8; 128] = [0; 128];
 
@@ -2268,21 +2265,21 @@ unsafe fn tty_keys_extended_device_attributes(
 
         // Add terminal features.
         if libc::strncmp(tmp.as_ptr(), c!("iTerm2 "), 7) == 0 {
-            tty_default_features(features, c!("iTerm2"), 0);
+            tty_default_features(c,c!("iTerm2"), 0);
         } else if libc::strncmp(tmp.as_ptr(), c!("tmux "), 5) == 0 {
-            tty_default_features(features, c!("tmux"), 0);
+            tty_default_features(c,c!("tmux"), 0);
         } else if libc::strncmp(tmp.as_ptr(), c!("XTerm("), 6) == 0 {
-            tty_default_features(features, c!("XTerm"), 0);
+            tty_default_features(c,c!("XTerm"), 0);
         } else if libc::strncmp(tmp.as_ptr(), c!("mintty "), 7) == 0 {
-            tty_default_features(features, c!("mintty"), 0);
+            tty_default_features(c,c!("mintty"), 0);
         } else if libc::strncmp(tmp.as_ptr(), c!("foot("), 5) == 0 {
-            tty_default_features(features, c!("foot"), 0);
+            tty_default_features(c,c!("foot"), 0);
         } else if libc::strncmp(tmp.as_ptr(), c!("WezTerm "), 7) == 0 {
-            tty_default_features(features, c!("WezTerm"), 0);
+            tty_default_features(c,c!("WezTerm"), 0);
         } else if libc::strncmp(tmp.as_ptr(), c!("ghostty "), 8) == 0 {
-            tty_default_features(features, c!("ghostty"), 0);
+            tty_default_features(c,c!("ghostty"), 0);
         } else if libc::strncmp(tmp.as_ptr(), c!("Rio "), 4) == 0 {
-            tty_default_features(features, c!("Rio"), 0);
+            tty_default_features(c,c!("Rio"), 0);
         }
         // log_debug( c!("%s: received extended DA %.*s\0"), (*c).name, *size as i32, buf);
 

@@ -617,10 +617,10 @@ pub unsafe fn tty_term_create(
     name: *mut u8,
     caps: *mut *mut u8,
     ncaps: u32,
-    feat: *mut i32,
     cause: *mut *mut u8,
 ) -> *mut tty_term {
     unsafe {
+        let c = (*tty).client;
         log_debug!("adding term {}", _s(name));
         let term = xcalloc1::<tty_term>() as *mut tty_term;
         (*term).tty = tty;
@@ -684,25 +684,21 @@ pub unsafe fn tty_term_create(
                 let mut offset = 0;
                 let first = tty_term_override_next(&cstr_to_str(s), &raw mut offset);
                 if !first.is_null() && fnmatch(first, (*term).name, 0) == 0 {
-                    tty_add_features(feat, &cstr_to_str(s.add(offset)), c!(":"));
+                    tty_parse_client_features(c, &cstr_to_str(s.add(offset)), c!(":"));
                 }
                 a = options_array_next(a);
             }
 
             // Check for COLORTERM.
-            let envent = environ_find((*(*tty).client).environ, c!("COLORTERM"));
+            let envent = environ_find((*c).environ, c!("COLORTERM"));
             if !envent.is_null()
                 && let Some(value) = (*envent).value
             {
-                log_debug!(
-                    "{} COLORTERM={}",
-                    _s((*(*tty).client).name),
-                    _s(value.as_ptr())
-                );
+                log_debug!("{} COLORTERM={}", _s((*c).name), _s(value.as_ptr()));
                 // SAFETY: environment values are NUL-terminated strings.
                 let value = CStr::from_ptr(value.as_ptr().cast()).to_bytes();
                 if let Some(feature) = tty_term_colorterm_feature(value) {
-                    tty_add_features(feat, feature, c!(","));
+                    tty_parse_client_features(c, feature, c!(","));
                 }
             }
 
@@ -732,7 +728,7 @@ pub unsafe fn tty_term_create(
             let s = tty_term_string(term, tty_code_code::TTYC_CLEAR);
             if tty_term_flag(term, tty_code_code::TTYC_XT) != 0 || &s[0..2] == b"\x1b[" {
                 (*term).flags |= term_flags::TERM_VT100LIKE;
-                tty_add_features(feat, "bpaste,focus,title", c!(","));
+                tty_parse_client_features(c, "bpaste,focus,title", c!(","));
             }
 
             // Add RGB feature if terminal has RGB colours.
@@ -741,11 +737,11 @@ pub unsafe fn tty_term_create(
                 && (!tty_term_has(term, tty_code_code::TTYC_SETRGBF)
                     || !tty_term_has(term, tty_code_code::TTYC_SETRGBB))
             {
-                tty_add_features(feat, "RGB", c!(","));
+                tty_parse_client_features(c, "RGB", c!(","));
             }
 
             // Apply the features and overrides again.
-            if tty_apply_features(term, *feat) {
+            if tty_apply_features(term) {
                 tty_term_apply_overrides(term);
             }
 

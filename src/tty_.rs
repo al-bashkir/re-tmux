@@ -269,7 +269,6 @@ pub unsafe fn tty_open(tty: *mut tty, cause: *mut *mut u8) -> i32 {
             (*c).term_name,
             (*c).term_caps,
             (*c).term_ncaps,
-            &raw mut (*c).term_features,
             cause,
         );
         if (*tty).term.is_null() {
@@ -618,7 +617,7 @@ pub unsafe fn tty_update_features(tty: *mut tty) {
     unsafe {
         let c = (*tty).client;
 
-        if tty_apply_features((*tty).term, (*c).term_features) {
+        if tty_apply_features((*tty).term) {
             tty_term_apply_overrides((*tty).term);
         }
 

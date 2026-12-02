@@ -1911,7 +1911,7 @@ bitflags::bitflags! {
 struct tty_term {
     name: *mut u8,
     tty: *mut tty,
-    features: i32,
+    applied_features: i32,
 
     acs: [[u8; 2]; c_uchar::MAX as usize + 1],
 
@@ -2624,6 +2624,7 @@ struct client {
 
     term_name: *mut u8,
     term_features: c_int,
+    term_nofeatures: c_int,
     term_type: *mut u8,
     term_caps: *mut *mut u8,
     term_ncaps: c_uint,

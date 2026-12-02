@@ -452,7 +452,7 @@ pub unsafe fn tmux_main(mut argc: i32, mut argv: *mut *mut u8, _env: *mut *mut u
 
         while let Some(opt) = getopt(argc, argv.cast(), c!("2c:CDdf:hlL:NqS:T:uUvV")) {
             match opt {
-                b'2' => tty_add_features(&raw mut feat, "256", c!(":,")),
+                b'2' => tty_parse_features("256", c!(":,"), &raw mut feat, null_mut()),
                 b'c' => SHELL_COMMAND = OPTARG.cast(),
                 b'D' => flags |= client_flag::NOFORK,
                 b'C' => {
@@ -489,7 +489,12 @@ pub unsafe fn tmux_main(mut argc: i32, mut argv: *mut *mut u8, _env: *mut *mut u
                     free(path as _);
                     path = xstrdup(OPTARG.cast()).cast().as_ptr();
                 }
-                b'T' => tty_add_features(&raw mut feat, &cstr_to_str(OPTARG.cast()), c!(":,")),
+                b'T' => tty_parse_features(
+                    &cstr_to_str(OPTARG.cast()),
+                    c!(":,"),
+                    &raw mut feat,
+                    null_mut(),
+                ),
                 b'u' => flags |= client_flag::UTF8,
                 b'v' => log_add_level(),
                 _ => usage(1),

@@ -247,7 +247,26 @@ static TTY_FEATURES: [&tty_feature; 21] = [
     &TTY_FEATURE_USSTYLE,
 ];
 
-pub unsafe fn tty_add_features(feat: *mut i32, s: &str, separators: *const u8) {
+/// Parse features for a client.
+pub unsafe fn tty_parse_client_features(c: *mut client, s: &str, sep: *const u8) {
+    unsafe {
+        tty_parse_features(
+            s,
+            sep,
+            &raw mut (*c).term_features,
+            &raw mut (*c).term_nofeatures,
+        );
+    }
+}
+
+/// Parse a features list: a name ending in `@` is removed from `enabled` and added to
+/// `disabled` (when there is one); a feature in `disabled` is not added.
+pub unsafe fn tty_parse_features(
+    s: &str,
+    sep: *const u8,
+    enabled: *mut i32,
+    disabled: *mut i32,
+) {
     unsafe {
         log_debug!("adding terminal features {}", s);
 
@@ -256,9 +275,13 @@ pub unsafe fn tty_add_features(feat: *mut i32, s: &str, separators: *const u8) {
         let mut next;
 
         while {
-            next = strsep(&raw mut loop_, separators);
+            next = strsep(&raw mut loop_, sep);
             !next.is_null()
         } {
+            let remove = *next != b'\0' && *next.add(strlen(next) - 1) == b'@';
+            if remove {
+                *next.add(strlen(next) - 1) = b'\0';
+            }
             let Some(i) = TTY_FEATURES
                 .iter()
                 .position(|tf| libc::strcaseeq_(next, tf.name))
@@ -268,9 +291,20 @@ pub unsafe fn tty_add_features(feat: *mut i32, s: &str, separators: *const u8) {
             };
 
             let tf = TTY_FEATURES[i];
-            if !(*feat) & (1 << i) != 0 {
+            if remove {
+                log_debug!("removing terminal feature: {}", tf.name);
+                *enabled &= !(1 << i);
+                if !disabled.is_null() {
+                    *disabled |= 1 << i;
+                }
+                continue;
+            }
+            if !disabled.is_null() && *disabled & (1 << i) != 0 {
+                continue;
+            }
+            if !(*enabled) & (1 << i) != 0 {
                 log_debug!("adding terminal feature: {}", tf.name);
-                (*feat) |= 1 << i;
+                (*enabled) |= 1 << i;
             }
         }
         free_(copy);
@@ -314,7 +348,7 @@ pub unsafe fn tty_feature_present(term: *mut tty_term, name: &str) -> bool {
             return false;
         };
 
-        if (*term).features & (1 << i) != 0 {
+        if (*term).applied_features & (1 << i) != 0 {
             return true;
         }
 
@@ -333,16 +367,17 @@ pub unsafe fn tty_feature_present(term: *mut tty_term, name: &str) -> bool {
     }
 }
 
-pub unsafe fn tty_apply_features(term: *mut tty_term, feat: i32) -> bool {
-    if feat == 0 {
-        return false;
-    }
-
+pub unsafe fn tty_apply_features(term: *mut tty_term) -> bool {
     unsafe {
+        let c = (*(*term).tty).client;
+        let feat = (*c).term_features & !(*c).term_nofeatures;
+        if feat == 0 {
+            return false;
+        }
         log_debug!("applying terminal features: {}", _s(tty_get_features(feat)));
 
         for (i, tf) in TTY_FEATURES.iter().copied().enumerate() {
-            if ((*term).features & (1 << i) != 0) || (!feat & (1 << i)) != 0 {
+            if ((*term).applied_features & (1 << i) != 0) || (!feat & (1 << i)) != 0 {
                 continue;
             }
 
@@ -353,16 +388,16 @@ pub unsafe fn tty_apply_features(term: *mut tty_term, feat: i32) -> bool {
             }
             (*term).flags |= tf.flags;
         }
-        if ((*term).features | feat) == (*term).features {
+        if ((*term).applied_features | feat) == (*term).applied_features {
             return false;
         }
-        (*term).features |= feat;
+        (*term).applied_features |= feat;
     }
 
     true
 }
 
-pub unsafe fn tty_default_features(feat: *mut i32, name: *const u8, version: u32) {
+pub unsafe fn tty_default_features(c: *mut client, name: *const u8, version: u32) {
     struct entry {
         name: &'static CStr,
         version: u32,
@@ -399,7 +434,7 @@ pub unsafe fn tty_default_features(feat: *mut i32, name: *const u8, version: u32
             if version != 0 && version < e.version {
                 continue;
             }
-            tty_add_features(feat, e.features, c!(","));
+            tty_parse_client_features(c, e.features, c!(","));
         }
     }
 }
@@ -408,16 +443,65 @@ pub unsafe fn tty_default_features(feat: *mut i32, name: *const u8, version: u32
 mod tests {
     use super::*;
 
+    // tty_get_features writes a static buffer: one test at a time.
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn default_features(name: &str) -> String {
-        // tty_get_features writes a static buffer: one test at a time.
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let name = std::ffi::CString::new(name).unwrap();
-        let mut feat = 0;
-        // SAFETY: feat is a valid int and name is a NUL-terminated string.
+        // SAFETY: a zeroed client has no features; name is a NUL-terminated string.
         unsafe {
-            tty_default_features(&raw mut feat, name.as_ptr().cast(), 0);
-            _s(tty_get_features(feat)).to_string()
+            let mut c: client = zeroed();
+            tty_default_features(&raw mut c, name.as_ptr().cast(), 0);
+            _s(tty_get_features(c.term_features)).to_string()
+        }
+    }
+
+    fn parse(sep: &CStr, lists: &[&str]) -> (String, String) {
+        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: a zeroed client has no features; sep is a NUL-terminated string.
+        unsafe {
+            let mut c: client = zeroed();
+            for list in lists {
+                tty_parse_client_features(&raw mut c, list, sep.as_ptr().cast());
+            }
+            (
+                _s(tty_get_features(c.term_features)).to_string(),
+                _s(tty_get_features(c.term_nofeatures)).to_string(),
+            )
+        }
+    }
+
+    #[test]
+    fn at_suffix_removes_and_blocks_a_feature() {
+        let (on, off) = parse(c":", &["mouse:sync", "sync@:title"]);
+        assert_eq!(on, "mouse,title");
+        assert_eq!(off, "sync");
+        // A disabled feature is not added again, also with another case.
+        let (on, off) = parse(c":", &["MOUSE@", "mouse:sync"]);
+        assert_eq!(on, "sync");
+        assert_eq!(off, "mouse");
+    }
+
+    #[test]
+    fn unknown_feature_ends_the_list() {
+        // A lone @ is the empty name: unknown, as C.
+        let (on, off) = parse(c",", &["mouse,nothing,sync", "@,title"]);
+        assert_eq!(on, "mouse");
+        assert_eq!(off, "");
+    }
+
+    #[test]
+    fn at_without_disabled_list_only_removes() {
+        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut feat = 0;
+        // SAFETY: feat is a valid int and the strings are NUL-terminated.
+        unsafe {
+            tty_parse_features("mouse,sync", c!(","), &raw mut feat, null_mut());
+            tty_parse_features("sync@,title", c!(","), &raw mut feat, null_mut());
+            assert_eq!(_s(tty_get_features(feat)).to_string(), "mouse,title");
+            tty_parse_features("sync", c!(","), &raw mut feat, null_mut());
+            assert_eq!(_s(tty_get_features(feat)).to_string(), "mouse,sync,title");
         }
     }
 
