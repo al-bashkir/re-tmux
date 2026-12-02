@@ -969,6 +969,10 @@ unsafe fn window_panes_draw_screen(wme: NonNull<window_mode_entry>) {
     unsafe {
         let data = (*wme.as_ptr()).data as *mut window_panes_modedata;
 
+        // The session was destroyed and only the reference of the mode keeps it.
+        if (*(*data).session).curw.is_null() {
+            return;
+        }
         let Some((_, _, w)) = window_panes_get_source(data) else {
             return;
         };
@@ -1066,6 +1070,7 @@ unsafe fn window_panes_init(
             areas: Vec::new(),
         })) as *mut window_panes_modedata;
         (*wme.as_ptr()).data = data.cast();
+        session_add_ref(s, c!("window_panes_init"));
 
         // The screen is needed before the zoom, which resizes the pane and so the mode.
         screen_init(&raw mut (*data).screen, sx, sy, 0);
@@ -1116,6 +1121,7 @@ unsafe fn window_panes_free(wme: NonNull<window_mode_entry>) {
             args_make_commands_free((*data).state);
         }
         screen_free(&raw mut (*data).screen);
+        session_remove_ref((*data).session, c!("window_panes_free"));
 
         // SAFETY: the data was made by Box::leak in window_panes_init and is freed once.
         drop(Box::from_raw(data));
@@ -1179,7 +1185,7 @@ unsafe fn window_panes_get_target(
         let data = (*wme.as_ptr()).data as *mut window_panes_modedata;
         let (mut x, mut y) = (0, 0);
 
-        if (*data).ignore_keys {
+        if (*data).ignore_keys || (*(*data).session).curw.is_null() {
             return null_mut();
         }
 
