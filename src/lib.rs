@@ -1948,11 +1948,13 @@ bitflags::bitflags! {
         const TTY_WAITFG = 0x2000;
         const TTY_WAITBG = 0x4000;
         const TTY_BRACKETPASTE = 0x8000;
+        const TTY_HAVESYNC = 0x10000;
     }
 }
 const TTY_ALL_REQUEST_FLAGS: tty_flags = tty_flags::TTY_HAVEDA
     .union(tty_flags::TTY_HAVEDA2)
-    .union(tty_flags::TTY_HAVEXDA);
+    .union(tty_flags::TTY_HAVEXDA)
+    .union(tty_flags::TTY_HAVESYNC);
 
 /// Terminal style context: the default cell, the palette and the hyperlinks that apply to what is
 /// drawn. A null palette or hyperlinks means none.

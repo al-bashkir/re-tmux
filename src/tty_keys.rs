@@ -1173,6 +1173,18 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
                                 _ => (),
                             }
 
+                            // Is this a synchronized update mode response?
+                            match tty_keys_sync(tty, buf.cast(), len, &raw mut size) {
+                                0 => {
+                                    // yes
+                                    key = KEYC_UNKNOWN;
+                                    break 'complete_key;
+                                }
+                                -1 => (),                // no, or not valid
+                                1 => break 'partial_key, // partial
+                                _ => (),
+                            }
+
                             // Is this a primary device attributes response?
                             match tty_keys_device_attributes(tty, buf.cast(), len, &raw mut size) {
                                 0 =>
@@ -2095,6 +2107,69 @@ unsafe fn tty_keys_device_attributes(
     }
 }
 
+/// Handle a synchronized update mode response. Returns 0 for success, -1 for failure, 1 for
+/// partial.
+unsafe fn tty_keys_sync(tty: *mut tty, buf: *const u8, len: usize, size: *mut usize) -> i32 {
+    // The response is always \033[?2026;Ps$y.
+    const PREFIX: &[u8] = b"\x1b[?2026;";
+
+    unsafe {
+        let c = (*tty).client;
+
+        *size = 0;
+        if (*tty).flags.intersects(tty_flags::TTY_HAVESYNC) {
+            return -1;
+        }
+
+        let mut i = 0;
+        while i < PREFIX.len() {
+            if i == len {
+                return 1;
+            }
+            if *buf.add(i) != PREFIX[i] {
+                return -1;
+            }
+            i += 1;
+        }
+        if i == len {
+            return 1;
+        }
+        if !(b'0'..=b'4').contains(&*buf.add(i)) {
+            return -1;
+        }
+        let status = *buf.add(i) - b'0';
+        i += 1;
+        if i == len {
+            return 1;
+        }
+        if *buf.add(i) != b'$' {
+            return -1;
+        }
+        i += 1;
+        if i == len {
+            return 1;
+        }
+        if *buf.add(i) != b'y' {
+            return -1;
+        }
+        i += 1;
+        *size = i;
+
+        if matches!(status, 1..=3) {
+            tty_parse_client_features(c, "sync", c!(","));
+            tty_update_features(tty);
+        }
+        log_debug!(
+            "{}: received DECRPM {}",
+            _s((*c).name),
+            String::from_utf8_lossy(std::slice::from_raw_parts(buf, *size))
+        );
+        (*tty).flags |= tty_flags::TTY_HAVESYNC;
+
+        0
+    }
+}
+
 /// Handle secondary device attributes input. Returns 0 for success, -1 for failure, 1 for partial.
 unsafe fn tty_keys_device_attributes2(
     tty: *mut tty,
@@ -2608,6 +2683,45 @@ mod tests {
                 tty_keys_device_attributes(&raw mut t, input.as_ptr(), input.len(), &raw mut size)
             }
         }
+    }
+
+    /// Run `tty_keys_sync` on `input`: the return value, the size and the tty. Only a status that
+    /// adds no feature is used for a complete reply (a feature updates the terminal).
+    fn sync(input: &[u8], have: bool) -> (i32, usize, tty) {
+        // SAFETY: an all-zero tty and client are blank; a reply that adds no feature does not
+        // touch the terminal.
+        unsafe {
+            let mut c: client = zeroed();
+            let mut t: tty = zeroed();
+            t.client = &raw mut c;
+            if have {
+                t.flags |= tty_flags::TTY_HAVESYNC;
+            }
+            let mut size = 99;
+            let rc = tty_keys_sync(&raw mut t, input.as_ptr(), input.len(), &raw mut size);
+            (rc, size, t)
+        }
+    }
+
+    #[test]
+    fn sync_reply_is_checked_byte_by_byte() {
+        let reply = b"\x1b[?2026;0$y";
+        // A prefix of the reply is partial, all of it is complete.
+        for n in 1..reply.len() {
+            assert_eq!(sync(&reply[..n], false).0, 1, "prefix {n}");
+        }
+        let (rc, size, t) = sync(reply, false);
+        assert_eq!((rc, size), (0, 11));
+        assert!(t.flags.intersects(tty_flags::TTY_HAVESYNC));
+        // Status 4 is also known and gives no feature.
+        assert_eq!(sync(b"\x1b[?2026;4$y", false).0, 0);
+        // Other input, a status above 4 or a reply after the first one is not for this parser.
+        assert_eq!(sync(b"\x1b[?2027;0$y", false).0, -1);
+        assert_eq!(sync(b"\x1b[?2026;5$y", false).0, -1);
+        assert_eq!(sync(b"\x1b[?2026;0$z", false).0, -1);
+        assert_eq!(sync(b"\x1b[?2026;0x", false).0, -1);
+        let (rc, size, _) = sync(reply, true);
+        assert_eq!((rc, size), (-1, 0));
     }
 
     #[test]

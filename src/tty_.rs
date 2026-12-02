@@ -455,6 +455,9 @@ pub unsafe fn tty_send_requests(tty: *mut tty) {
             if !(*tty).flags.intersects(tty_flags::TTY_HAVEXDA) {
                 tty_puts(tty, c!("\x1b[>q"));
             }
+            if !(*tty).flags.intersects(tty_flags::TTY_HAVESYNC) {
+                tty_puts(tty, c!("\x1b[?2026$p"));
+            }
             tty_puts(tty, c!("\x1b]10;?\x1b\\\x1b]11;?\x1b\\"));
             (*tty).flags |= tty_flags::TTY_WAITBG | tty_flags::TTY_WAITFG;
         } else {
