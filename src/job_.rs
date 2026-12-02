@@ -310,37 +310,6 @@ pub unsafe fn job_run(
     }
 }
 
-pub unsafe fn job_transfer(job: *mut job, pid: *mut pid_t, tty: *mut u8, ttylen: usize) -> c_int {
-    unsafe {
-        let fd = (*job).fd;
-
-        log_debug!("transfer job {:p}: {}", job, _s((*job).cmd));
-
-        if !pid.is_null() {
-            *pid = (*job).pid;
-        }
-        if !tty.is_null() {
-            strlcpy(tty, ((*job).tty).as_mut_ptr(), ttylen);
-        }
-
-        list_remove(job);
-        free_((*job).cmd);
-
-        if let Some(freecb) = (*job).freecb
-            && !(*job).data.is_null()
-        {
-            freecb((*job).data);
-        }
-
-        if !(*job).event.is_null() {
-            bufferevent_free((*job).event);
-        }
-
-        free_(job);
-        fd
-    }
-}
-
 pub unsafe fn job_free(job: *mut job) {
     unsafe {
         log_debug!("free job {:p}: {}", job, _s((*job).cmd));

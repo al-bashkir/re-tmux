@@ -52,17 +52,12 @@ pub struct popup_data {
 
     /// Set by `popup_display` and dropped by `popup_free_cb`.
     pub r: visible_ranges,
-    pub or: [visible_ranges; 2],
 
     pub job: *mut job,
     pub ictx: *mut input_ctx,
     pub status: i32,
     pub cb: popup_close_cb,
     pub arg: *mut c_void,
-
-    pub menu: *mut menu,
-    pub md: *mut menu_data,
-    pub close: i32,
 
     // Current position and size
     pub px: u32,
@@ -84,21 +79,6 @@ pub struct popup_data {
     pub ly: u32,
     pub lb: u32,
 }
-
-static POPUP_MENU_ITEMS: [menu_item; 8] = [
-    menu_item::new("Close", 'q' as u64, null_mut()),
-    menu_item::new(
-        "#{?buffer_name,Paste #[underscore]#{buffer_name},}",
-        'p' as u64,
-        null_mut(),
-    ),
-    menu_item::new("", KEYC_NONE, null_mut()),
-    menu_item::new("Fill Space", 'F' as u64, null_mut()),
-    menu_item::new("Centre", 'C' as u64, null_mut()),
-    menu_item::new("", KEYC_NONE, null_mut()),
-    menu_item::new("To Horizontal Pane", 'h' as u64, null_mut()),
-    menu_item::new("To Vertical Pane", 'v' as u64, null_mut()),
-];
 
 pub unsafe fn popup_redraw_cb(ttyctx: *const tty_ctx) {
     unsafe {
@@ -154,17 +134,13 @@ pub unsafe fn popup_init_ctx_cb(ctx: *mut screen_write_ctx, ttyctx: *mut tty_ctx
 }
 
 pub unsafe fn popup_mode_cb(
-    c: *mut client,
+    _c: *mut client,
     data: *mut c_void,
     cx: *mut u32,
     cy: *mut u32,
 ) -> *mut screen {
     unsafe {
         let pd = data.cast::<popup_data>();
-
-        if !(*pd).md.is_null() {
-            return menu_mode_cb(c, (*pd).md.cast(), cx, cy);
-        }
 
         if (*pd).border_lines == box_lines::BOX_LINES_NONE {
             *cx = (*pd).px + (*pd).s.cx;
@@ -179,7 +155,7 @@ pub unsafe fn popup_mode_cb(
 
 /// Return parts of the input range which are not obstructed by the popup.
 pub unsafe fn popup_check_cb(
-    c: *mut client,
+    _c: *mut client,
     data: *mut c_void,
     px: u32,
     py: u32,
@@ -188,44 +164,6 @@ pub unsafe fn popup_check_cb(
     unsafe {
         let pd = data.cast::<popup_data>();
         let r = &raw mut (*pd).r;
-
-        if !(*pd).md.is_null() {
-            // Work out the visible ranges for the menu (that is, the ranges not covered by the
-            // menu). A menu has at most two ranges and we rely on this being the case.
-            let mr = menu_check_cb(c, (*pd).md.cast(), px, py, nx);
-            if (*mr).ranges.len() > 2 {
-                fatalx("too many menu ranges");
-            }
-
-            // Walk the ranges still visible under the menu and check if each is visible under
-            // the popup as well. At most there can be three ranges in total if popup and menu do
-            // not intersect.
-            for (i, mrr) in (*mr).ranges.iter().enumerate() {
-                server_client_overlay_range(
-                    (*pd).px,
-                    (*pd).py,
-                    (*pd).sx,
-                    (*pd).sy,
-                    mrr.px,
-                    py,
-                    mrr.nx,
-                    &mut (*pd).or[i],
-                );
-            }
-
-            // We now have non-overlapping ranges from left to right. Combine them together into
-            // the output.
-            (*r).ranges.clear();
-            for or in &(&(*pd).or)[..(*mr).ranges.len()] {
-                for orr in or.ranges.iter().filter(|orr| orr.nx != 0) {
-                    if (*r).ranges.len() >= 3 {
-                        fatalx("too many popup & menu ranges");
-                    }
-                    (*r).ranges.push(*orr);
-                }
-            }
-            return r;
-        }
 
         server_client_overlay_range((*pd).px, (*pd).py, (*pd).sx, (*pd).sy, px, py, nx, &mut *r);
         r
@@ -315,14 +253,8 @@ pub unsafe fn popup_draw_cb(c: *mut client, data: *mut c_void) {
             hyperlinks: (*s.as_ptr()).hyperlinks,
         };
 
-        if !(*pd).md.is_null() {
-            (*c).overlay_check = Some(menu_check_cb);
-            (*c).overlay_data = (*pd).md.cast();
-        } else {
-            (*c).overlay_check = None;
-            (*c).overlay_data = null_mut();
-        }
-
+        (*c).overlay_check = None;
+        (*c).overlay_data = null_mut();
         for i in 0..(*pd).sy {
             tty_draw_line_visible(
                 tty,
@@ -337,26 +269,15 @@ pub unsafe fn popup_draw_cb(c: *mut client, data: *mut c_void) {
         }
 
         screen_free(s.as_mut_ptr());
-
-        if !(*pd).md.is_null() {
-            (*c).overlay_check = None;
-            (*c).overlay_data = null_mut();
-            menu_draw_cb(c, (*pd).md.cast());
-        }
-
         (*c).overlay_check = Some(popup_check_cb);
         (*c).overlay_data = pd.cast();
     }
 }
 
-pub fn popup_free_cb(c: *mut client, data: *mut c_void) {
+pub fn popup_free_cb(_c: *mut client, data: *mut c_void) {
     unsafe {
         let pd = data as *mut popup_data;
         let item = (*pd).item;
-
-        if !(*pd).md.is_null() {
-            menu_free_cb(c, (*pd).md.cast());
-        }
 
         if let Some(cb) = (*pd).cb {
             cb((*pd).status, (*pd).arg);
@@ -387,7 +308,6 @@ unsafe fn popup_free(pd: *mut popup_data) {
         }
 
         std::ptr::drop_in_place(&raw mut (*pd).r);
-        std::ptr::drop_in_place(&raw mut (*pd).or);
         screen_free(&mut (*pd).s);
         colour_palette_free(Some(&mut (*pd).palette));
 
@@ -398,7 +318,7 @@ unsafe fn popup_free(pd: *mut popup_data) {
     }
 }
 
-pub fn popup_resize_cb(c: *mut client, data: *mut c_void) {
+pub fn popup_resize_cb(_c: *mut client, data: *mut c_void) {
     unsafe {
         let pd = data as *mut popup_data;
         if pd.is_null() {
@@ -406,10 +326,6 @@ pub fn popup_resize_cb(c: *mut client, data: *mut c_void) {
         }
 
         let tty = &raw mut (*(*pd).c).tty;
-
-        if !(*pd).md.is_null() {
-            menu_free_cb(c, (*pd).md.cast());
-        }
 
         // Adjust position and size
         (*pd).sy = (*pd).psy.min((*tty).sy);
@@ -438,92 +354,6 @@ pub fn popup_resize_cb(c: *mut client, data: *mut c_void) {
             if !(*pd).job.is_null() {
                 job_resize((*pd).job, (*pd).sx - 2, (*pd).sy - 2);
             }
-        }
-    }
-}
-
-pub fn popup_make_pane(pd: *mut popup_data, type_: layout_type) {
-    unsafe {
-        let c = (*pd).c;
-        let s = (*c).session;
-        let w = (*(*s).curw).window;
-        let wp = (*w).active;
-
-        window_unzoom(w, 1);
-
-        let lc = layout_split_pane(wp, type_, -1, spawn_flags::empty());
-        if lc.is_null() {
-            return;
-        }
-        let hlimit = options_get_number_((*s).options, "history-limit") as u32;
-        let new_wp = window_add_pane((*wp).window, null_mut(), hlimit, spawn_flags::empty());
-        layout_assign_pane(lc, new_wp, 0);
-
-        if !(*pd).job.is_null() {
-            (*new_wp).fd = job_transfer(
-                (*pd).job,
-                &mut (*new_wp).pid,
-                (*new_wp).tty.as_mut_ptr(),
-                TTY_NAME_MAX,
-            );
-            (*pd).job = null_mut();
-        }
-
-        screen_set_title(&raw mut (*pd).s, (*new_wp).base.title, false);
-        screen_free(&raw mut (*new_wp).base);
-        memcpy__(&raw mut (*new_wp).base, &raw const (*pd).s);
-        screen_resize(&raw mut (*new_wp).base, (*new_wp).sx, (*new_wp).sy, 1);
-        screen_init(&raw mut (*pd).s, 1, 1, 0);
-
-        let mut shell = options_get_string_((*s).options, "default-shell");
-        if !checkshell_(shell) {
-            shell = _PATH_BSHELL;
-        }
-        (*new_wp).shell = xstrdup(shell).as_ptr();
-
-        window_pane_set_event(new_wp);
-        window_set_active_pane(w, new_wp, 1);
-        (*new_wp).flags |= window_pane_flags::PANE_CHANGED;
-
-        (*pd).close = 1;
-    }
-}
-
-pub fn popup_menu_done(_menu: *mut menu, _choice: u32, key: key_code, data: *mut c_void) {
-    unsafe {
-        let pd = data as *mut popup_data;
-        let c = (*pd).c;
-
-        (*pd).md = null_mut();
-        (*pd).menu = null_mut();
-        server_redraw_client((*pd).c);
-
-        match u8::try_from(key).ok() {
-            Some(b'p') => {
-                if let Some(pb) = NonNull::new(paste_get_top(null_mut()))
-                    && !(*pd).job.is_null()
-                {
-                    let mut len: usize = 0;
-                    let buf = paste_buffer_data_(pb, &mut len);
-                    bufferevent_write(job_get_event((*pd).job), buf as *const c_void, len);
-                }
-            }
-            Some(b'F') => {
-                (*pd).sx = (*c).tty.sx;
-                (*pd).sy = (*c).tty.sy;
-                (*pd).px = 0;
-                (*pd).py = 0;
-                server_redraw_client(c);
-            }
-            Some(b'C') => {
-                (*pd).px = (*c).tty.sx / 2 - (*pd).sx / 2;
-                (*pd).py = (*c).tty.sy / 2 - (*pd).sy / 2;
-                server_redraw_client(c);
-            }
-            Some(b'h') => popup_make_pane(pd, layout_type::LAYOUT_LEFTRIGHT),
-            Some(b'v') => popup_make_pane(pd, layout_type::LAYOUT_TOPBOTTOM),
-            Some(b'q') => (*pd).close = 1,
-            _ => {}
         }
     }
 }
@@ -602,146 +432,106 @@ pub unsafe fn popup_key_cb(c: *mut client, data: *mut c_void, event: *mut key_ev
         let mut len = 0;
 
         'out: {
-            'menu: {
-                #[repr(i32)]
-                #[derive(Copy, Clone, Eq, PartialEq)]
-                enum Border {
-                    None,
-                    Left,
-                    Right,
-                    Top,
-                    Bottom,
-                }
-                let mut border = Border::None;
+            #[repr(i32)]
+            #[derive(Copy, Clone, Eq, PartialEq)]
+            enum Border {
+                None,
+                Left,
+                Right,
+                Top,
+                Bottom,
+            }
+            let mut border = Border::None;
 
-                if !(*pd).md.is_null() {
-                    if menu_key_cb(c, (*pd).md.cast(), event) == 1 {
-                        (*pd).md = null_mut();
-                        (*pd).menu = null_mut();
-                        if (*pd).close != 0 {
-                            server_client_clear_overlay(c);
-                        } else {
-                            server_redraw_client(c);
-                        }
-                    }
+            if KEYC_IS_MOUSE((*event).key) {
+                if (*pd).dragging != dragging_state::Off {
+                    popup_handle_drag(c, pd, m);
+                    break 'out;
+                }
+                if (*m).x < (*pd).px
+                    || (*m).x > (*pd).px + (*pd).sx - 1
+                    || (*m).y < (*pd).py
+                    || (*m).y > (*pd).py + (*pd).sy - 1
+                {
                     return 0;
                 }
-
-                if KEYC_IS_MOUSE((*event).key) {
-                    if (*pd).dragging != dragging_state::Off {
-                        popup_handle_drag(c, pd, m);
+                if (*pd).border_lines != box_lines::BOX_LINES_NONE {
+                    if (*m).x == (*pd).px {
+                        border = Border::Left;
+                    } else if (*m).x == (*pd).px + (*pd).sx - 1 {
+                        border = Border::Right;
+                    } else if (*m).y == (*pd).py {
+                        border = Border::Top;
+                    } else if (*m).y == (*pd).py + (*pd).sy - 1 {
+                        border = Border::Bottom;
+                    }
+                }
+                if ((*m).b & MOUSE_MASK_MODIFIERS) == 0
+                    && MOUSE_BUTTONS((*m).b) == MOUSE_BUTTON_3
+                    && (border == Border::Left || border == Border::Top)
+                {
+                    break 'out;
+                }
+                if (((*m).b & MOUSE_MASK_MODIFIERS) == MOUSE_MASK_META)
+                    || (border != Border::None && !MOUSE_DRAG((*m).lb))
+                {
+                    if !MOUSE_DRAG((*m).b) {
                         break 'out;
                     }
-                    if (*m).x < (*pd).px
-                        || (*m).x > (*pd).px + (*pd).sx - 1
-                        || (*m).y < (*pd).py
-                        || (*m).y > (*pd).py + (*pd).sy - 1
-                    {
-                        if MOUSE_BUTTONS((*m).b) == MOUSE_BUTTON_3 {
-                            break 'menu;
-                        }
-                        return 0;
+                    if MOUSE_BUTTONS((*m).lb) == MOUSE_BUTTON_1 {
+                        (*pd).dragging = dragging_state::Move;
+                    } else if MOUSE_BUTTONS((*m).lb) == MOUSE_BUTTON_3 {
+                        (*pd).dragging = dragging_state::Size;
                     }
-                    if (*pd).border_lines != box_lines::BOX_LINES_NONE {
-                        if (*m).x == (*pd).px {
-                            border = Border::Left;
-                        } else if (*m).x == (*pd).px + (*pd).sx - 1 {
-                            border = Border::Right;
-                        } else if (*m).y == (*pd).py {
-                            border = Border::Top;
-                        } else if (*m).y == (*pd).py + (*pd).sy - 1 {
-                            border = Border::Bottom;
-                        }
-                    }
-                    if ((*m).b & MOUSE_MASK_MODIFIERS) == 0
-                        && MOUSE_BUTTONS((*m).b) == MOUSE_BUTTON_3
-                        && (border == Border::Left || border == Border::Top)
-                    {
-                        break 'menu;
-                    }
-                    if (((*m).b & MOUSE_MASK_MODIFIERS) == MOUSE_MASK_META)
-                        || (border != Border::None && !MOUSE_DRAG((*m).lb))
-                    {
-                        if !MOUSE_DRAG((*m).b) {
-                            break 'out;
-                        }
-                        if MOUSE_BUTTONS((*m).lb) == MOUSE_BUTTON_1 {
-                            (*pd).dragging = dragging_state::Move;
-                        } else if MOUSE_BUTTONS((*m).lb) == MOUSE_BUTTON_3 {
-                            (*pd).dragging = dragging_state::Size;
-                        }
-                        (*pd).dx = (*m).lx - (*pd).px;
-                        (*pd).dy = (*m).ly - (*pd).py;
-                        break 'out;
-                    }
+                    (*pd).dx = (*m).lx - (*pd).px;
+                    (*pd).dy = (*m).ly - (*pd).py;
+                    break 'out;
                 }
-                if ((!(*pd)
-                    .flags
-                    .intersects(popup_flag::POPUP_CLOSEEXIT | popup_flag::POPUP_CLOSEEXITZERO))
-                    || (*pd).job.is_null())
-                    && ((*event).key == b'\x1b' as u64 || (*event).key == (b'c' as u64 | KEYC_CTRL))
-                {
-                    return 1;
-                }
-                if (*pd).job.is_null()
-                    && (*pd).flags.intersects(popup_flag::POPUP_CLOSEANYKEY)
-                    && !KEYC_IS_MOUSE((*event).key)
-                    && !KEYC_IS_PASTE((*event).key)
-                {
-                    return 1;
-                }
-                if !(*pd).job.is_null() {
-                    if KEYC_IS_MOUSE((*event).key) {
-                        // Inside the popup, checked already, but on the border when a drag
-                        // that started inside goes over it: C wraps the coordinates then.
-                        let (px, py) = if (*pd).border_lines == box_lines::BOX_LINES_NONE {
-                            ((*m).x.wrapping_sub((*pd).px), (*m).y.wrapping_sub((*pd).py))
-                        } else {
-                            (
-                                (*m).x.wrapping_sub((*pd).px).wrapping_sub(1),
-                                (*m).y.wrapping_sub((*pd).py).wrapping_sub(1),
-                            )
-                        };
-                        if input_key_get_mouse(
-                            &raw mut (*pd).s,
-                            m,
-                            px,
-                            py,
-                            &raw mut buf,
-                            &raw mut len,
-                        ) == 0
-                        {
-                            return 0;
-                        }
-                        bufferevent_write(job_get_event((*pd).job), buf.cast(), len);
-                        return 0;
-                    }
-                    input_key(&raw mut (*pd).s, job_get_event((*pd).job), (*event).key);
-                }
-                return 0;
             }
-            // menu:
-            (*pd).menu = Box::leak(menu_create(""));
-            menu_add_items((*pd).menu, &POPUP_MENU_ITEMS, null_mut(), c, null_mut());
-            #[expect(clippy::manual_midpoint, reason = "not really being used as midpoint calculation")]
-            let x = (*m).x.saturating_sub(((*(*pd).menu).width + 4) / 2);
-            (*pd).md = menu_prepare(
-                (*pd).menu,
-                menu_flags::empty(),
-                0,
-                null_mut(),
-                x,
-                (*m).y,
-                c,
-                box_lines::BOX_LINES_DEFAULT,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                Some(popup_menu_done),
-                pd.cast(),
-            );
-            (*c).flags |= client_flag::REDRAWOVERLAY;
+            if ((!(*pd)
+                .flags
+                .intersects(popup_flag::POPUP_CLOSEEXIT | popup_flag::POPUP_CLOSEEXITZERO))
+                || (*pd).job.is_null())
+                && ((*event).key == b'\x1b' as u64 || (*event).key == (b'c' as u64 | KEYC_CTRL))
+            {
+                return 1;
+            }
+            if (*pd).job.is_null()
+                && (*pd).flags.intersects(popup_flag::POPUP_CLOSEANYKEY)
+                && !KEYC_IS_MOUSE((*event).key)
+                && !KEYC_IS_PASTE((*event).key)
+            {
+                return 1;
+            }
+            if !(*pd).job.is_null() {
+                if KEYC_IS_MOUSE((*event).key) {
+                    // Inside the popup, checked already, but on the border when a drag
+                    // that started inside goes over it: C wraps the coordinates then.
+                    let (px, py) = if (*pd).border_lines == box_lines::BOX_LINES_NONE {
+                        ((*m).x.wrapping_sub((*pd).px), (*m).y.wrapping_sub((*pd).py))
+                    } else {
+                        (
+                            (*m).x.wrapping_sub((*pd).px).wrapping_sub(1),
+                            (*m).y.wrapping_sub((*pd).py).wrapping_sub(1),
+                        )
+                    };
+                    if input_key_get_mouse(
+                        &raw mut (*pd).s,
+                        m,
+                        px,
+                        py,
+                        &raw mut buf,
+                        &raw mut len,
+                    ) == 0
+                    {
+                        return 0;
+                    }
+                    bufferevent_write(job_get_event((*pd).job), buf.cast(), len);
+                    return 0;
+                }
+                input_key(&raw mut (*pd).s, job_get_event((*pd).job), (*event).key);
+            }
+            return 0;
         }
         // out:
         (*pd).lx = (*m).x;
@@ -764,13 +554,8 @@ pub unsafe fn popup_job_update_cb(job: *mut job) {
             return;
         }
 
-        if !(*pd).md.is_null() {
-            (*c).overlay_check = Some(menu_check_cb);
-            (*c).overlay_data = (*pd).md.cast();
-        } else {
-            (*c).overlay_check = None;
-            (*c).overlay_data = null_mut();
-        }
+        (*c).overlay_check = None;
+        (*c).overlay_data = null_mut();
         input_parse_screen(
             (*pd).ictx,
             s,
@@ -930,7 +715,6 @@ pub unsafe fn popup_display(
 
         let pd = xcalloc1::<popup_data>() as *mut popup_data;
         std::ptr::write(&raw mut (*pd).r, visible_ranges::default());
-        std::ptr::write(&raw mut (*pd).or, Default::default());
         (*pd).item = item;
         (*pd).flags = flags;
         if !title.is_null() {
