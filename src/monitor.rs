@@ -206,7 +206,9 @@ unsafe fn monitor_check_value(
     unsafe {
         if (*last).is_null() {
             *last = value;
-            if (*me).flags & MONITOR_NOTIFY_INITIAL != 0 {
+            if (*me).flags & MONITOR_NOTIFY_INITIAL != 0
+                && ((*me).flags & MONITOR_NOTIFY_TRUE == 0 || format_true(value))
+            {
                 monitor_report(ms, me, s, wl, wp, value, null());
             }
             return;
@@ -217,7 +219,9 @@ unsafe fn monitor_check_value(
             return;
         }
 
-        monitor_report(ms, me, s, wl, wp, value, *last);
+        if (*me).flags & MONITOR_NOTIFY_TRUE == 0 || format_true(value) {
+            monitor_report(ms, me, s, wl, wp, value, *last);
+        }
         free_(*last);
         *last = value;
     }

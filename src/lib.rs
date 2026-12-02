@@ -2657,6 +2657,8 @@ enum monitor_type {
 }
 /// Report the first value of a subscription as a change.
 const MONITOR_NOTIFY_INITIAL: u32 = 0x1;
+/// Report only a value that is true.
+const MONITOR_NOTIFY_TRUE: u32 = 0x2;
 #[repr(C)]
 struct monitor_change {
     name: *const u8,

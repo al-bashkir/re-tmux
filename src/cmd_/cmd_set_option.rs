@@ -55,8 +55,8 @@ pub static CMD_SET_HOOK_ENTRY: cmd_entry = cmd_entry {
     name: "set-hook",
     alias: None,
 
-    args: args_parse::new("agpRt:uB:w", 0, 2, Some(cmd_set_option_args_parse)),
-    usage: "[-agpRuw] [-B name:what:format] [-t target-pane] [hook] [command]",
+    args: args_parse::new("agpRTt:uB:w", 0, 2, Some(cmd_set_option_args_parse)),
+    usage: "[-agpRTuw] [-B name:what:format] [-t target-pane] [hook] [command]",
 
     target: cmd_entry_flag::new(
         b't',
@@ -136,7 +136,13 @@ unsafe fn cmd_set_hook_monitor_exec(item: *mut cmdq_item, args: *mut args) -> cm
             options_push_changes(&name);
         }
 
-        notify_monitor_add(oo, &name, type_, id, &format, &raw mut fs, (*target).s);
+        let s = if oo != GLOBAL_OPTIONS && oo != GLOBAL_S_OPTIONS && oo != GLOBAL_W_OPTIONS {
+            (*target).s
+        } else {
+            null_mut()
+        };
+        let flags = if args_has(args, 'T') { MONITOR_NOTIFY_TRUE } else { 0 };
+        notify_monitor_add(oo, &name, type_, id, &format, flags, &raw mut fs, s);
         cmd_retval::CMD_RETURN_NORMAL
     }
 }

@@ -334,6 +334,7 @@ pub unsafe fn notify_monitor_add(
     type_: monitor_type,
     id: i32,
     format: &str,
+    flags: u32,
     fs: *mut cmd_find_state,
     s: *mut session,
 ) {
@@ -359,7 +360,7 @@ pub unsafe fn notify_monitor_add(
         cmd_find_copy_state(&raw mut (*nhm).fs, fs);
         (*nhm).set = monitor_create_session(s, notify_monitor_cb, nhm.cast());
         options_set_monitor_data(o, nhm);
-        monitor_add((*nhm).set, cname.as_ptr().cast(), type_, id, (*nhm).format.as_ptr().cast(), 0);
+        monitor_add((*nhm).set, cname.as_ptr().cast(), type_, id, (*nhm).format.as_ptr().cast(), flags);
     }
 }
 
