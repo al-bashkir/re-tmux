@@ -3,7 +3,8 @@
 # The prefix of a line of a tree mode is a format: the key, then for each level
 # below the first a bar (or spaces if the parent is the last child), the
 # branch and the - or + of an item with children. choose-tree with panes has
-# three levels. (tmux 3.8 draws an arrow where this shows >; both are accepted.)
+# three levels. The branch ends in an arrow of the ACS characters (tmux
+# e56a042153 "Use ACS arrows for tree mode").
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -40,15 +41,15 @@ $TMUX2 send-keys M-+
 sleep 1
 
 line 1 '^\(0\) - main: 2 windows'
-line 2 '^\(1\) ├─[>→] - 0: '
-line 3 '^\(2\) │   ├─[>→] 0: cat'
-line 4 '^\(3\) │   └─[>→] 1: cat'
-line 5 '^\(4\) └─[>→] - 1: second'
-line 6 '^\(5\)     ├─[>→] 0: cat'
-line 7 '^\(6\)     └─[>→] 1: cat'
+line 2 '^\(1\) ├─→ - 0: '
+line 3 '^\(2\) │   ├─→ 0: cat'
+line 4 '^\(3\) │   └─→ 1: cat'
+line 5 '^\(4\) └─→ - 1: second'
+line 6 '^\(5\)     ├─→ 0: cat'
+line 7 '^\(6\)     └─→ 1: cat'
 line 8 '^\(7\) - other: 1 windows'
-line 9 '^\(8\) └─[>→] - 0: '
-line 10 '^\(9\)     └─[>→] 0: cat'
+line 9 '^\(8\) └─→ - 0: '
+line 10 '^\(9\)     └─→ 0: cat'
 
 $TMUX kill-server 2>/dev/null
 $TMUX2 kill-server 2>/dev/null
