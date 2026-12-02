@@ -509,7 +509,12 @@ pub unsafe fn screen_write_make_list(s: *mut screen) {
 pub unsafe fn screen_write_free_list(s: *mut screen) {
     unsafe {
         for y in 0..screen_size_y(s) {
-            free_((*(*s).write_list.add(y as usize)).data);
+            let cl = (*s).write_list.add(y as usize);
+            for ci in tailq_foreach(&raw mut (*cl).items).map(NonNull::as_ptr) {
+                tailq_remove(&raw mut (*cl).items, ci);
+                screen_write_free_citem(ci);
+            }
+            free_((*cl).data);
         }
         free_((*s).write_list);
     }
