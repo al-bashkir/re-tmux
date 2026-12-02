@@ -2437,7 +2437,7 @@ pub unsafe fn window_pane_scrollbar_start_timer(wp: *mut window_pane) {
     }
 }
 
-/// Show an auto-hide scrollbar, and hide it again after the timeout if start_timer is true.
+/// Show an auto-hide scrollbar, and hide it again after the timeout if `start_timer` is true.
 pub unsafe fn window_pane_scrollbar_show(wp: *mut window_pane, start_timer: bool) {
     unsafe {
         if !window_pane_scrollbar_auto_hide(wp) {
