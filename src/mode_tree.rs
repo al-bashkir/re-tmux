@@ -156,14 +156,11 @@ struct mode_tree_menu {
     line: u32,
 }
 
-/// The style of the prefix of a line: the style of the mode for the selected line, grey on the
-/// default background for the others.
+/// The style of the prefix of a line: grey on the default background. The selected line is drawn
+/// with the default colours of its style, so it has the colours of the mode instead.
 macro_rules! mode_tree_prefix_style {
     () => {
-        concat!(
-            "#{?mode_tree_selected,#[default]#[noacs],",
-            "#[fg=themelightgrey]#[bg=default]#[noacs]}"
-        )
+        "#[fg=themelightgrey]#[bg=default]#[noacs]"
     };
 }
 
@@ -1001,24 +998,24 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
                 }
 
                 let row = i as i32 - mtd.offset as i32;
-                let (line_gc, bg) = if i as u32 != mtd.current {
-                    (&raw mut gc0, 8)
+                // The prefix is drawn with the default cell: its own styles reset to it. The
+                // selected line is drawn with the style of the mode and the default colours of
+                // that style, so that every style in the line gives way to it.
+                let (line_gc, prefix_gc, bg, default_colours) = if i as u32 != mtd.current {
+                    (&raw mut gc0, &raw const GRID_DEFAULT_CELL, 8, 0)
                 } else {
-                    (&raw mut gc, gc.bg as u32)
+                    (&raw mut gc, &raw const gc, gc.bg as u32, 1)
                 };
                 screen_write_clearendofline(&raw mut ctx, bg);
-                // The prefix is drawn with the default cell: its own styles reset to it, to the
-                // style of the mode for the selected line.
-                let prefix_gc = if i as u32 != mtd.current { &raw const GRID_DEFAULT_CELL } else { line_gc.cast_const() };
-                format_draw(&raw mut ctx, prefix_gc, prefix_width, &prefix, null_mut(), 0);
+                format_draw(&raw mut ctx, prefix_gc, prefix_width, &prefix, null_mut(), default_colours);
                 if left != 0 {
                     screen_write_cursormove(&raw mut ctx, prefix_width as i32, row, 0);
-                    format_draw(&raw mut ctx, line_gc, left, &text, null_mut(), 0);
+                    format_draw(&raw mut ctx, line_gc, left, &text, null_mut(), default_colours);
                     if let Some(item_text) = cstr_to_str_((*mti).text)
                         && width < w
                     {
                         screen_write_cursormove(&raw mut ctx, width as i32, row, 0);
-                        format_draw(&raw mut ctx, line_gc, w - width, &item_text, null_mut(), 0);
+                        format_draw(&raw mut ctx, line_gc, w - width, &item_text, null_mut(), default_colours);
                     }
                 }
 
