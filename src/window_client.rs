@@ -136,6 +136,8 @@ static WINDOW_CLIENT_ORDER_SEQ: [sort_order; 4] =
 #[repr(C)]
 pub struct window_client_itemdata {
     c: *mut client,
+    // A copy: the client frees its own name when it is lost, while the item holds a reference.
+    ttyname: *mut u8,
 }
 
 #[repr(C)]
@@ -167,6 +169,7 @@ pub unsafe fn window_client_add_item(
 pub unsafe fn window_client_free_item(item: *mut window_client_itemdata) {
     unsafe {
         server_client_unref((*item).c);
+        free_((*item).ttyname);
         free_(item);
     }
 }
@@ -193,6 +196,11 @@ pub unsafe fn window_client_build(
 
             let item = window_client_add_item(data);
             (*item).c = c;
+            (*item).ttyname = if (*c).ttyname.is_null() {
+                xstrdup_(c"").as_ptr()
+            } else {
+                xstrdup((*c).ttyname).as_ptr()
+            };
 
             (*c).references += 1;
         }
@@ -546,7 +554,7 @@ pub unsafe fn window_client_key(
                     c,
                     null_mut(),
                     (*data).command,
-                    cstr_to_str_((*(*item.as_ptr()).c).ttyname).as_deref(),
+                    cstr_to_str_((*item.as_ptr()).ttyname).as_deref(),
                 );
                 finished = true;
             }
