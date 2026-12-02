@@ -589,6 +589,10 @@ pub unsafe fn cmdq_fire_command(item: *mut cmdq_item) -> cmd_retval {
         let mut quiet = 0;
         let flags;
 
+        if !(*item).client.is_null() && (*(*item).client).flags.intersects(client_flag::DEAD) {
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+
         'out: {
             if CFG_FINISHED.load(atomic::Ordering::Acquire) {
                 cmdq_add_message(item);

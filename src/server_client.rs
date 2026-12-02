@@ -437,6 +437,9 @@ pub unsafe fn server_client_lost(c: *mut client) {
         tailq_remove(&raw mut CLIENTS, c);
         log_debug!("lost client {:p}", c);
 
+        cmd_wait_for_client_lost(c);
+        cmdq_next(c);
+
         if (*c).flags.intersects(client_flag::ATTACHED) {
             server_client_attached_lost(c);
             events_fire_client("client-detached", c);
@@ -2994,7 +2997,7 @@ pub unsafe fn server_client_dispatch_identify(c: *mut client, imsg: *mut imsg) -
                     return -1;
                 }
                 memcpy__(&raw mut (*c).pid, data.cast());
-                // log_debug("client %p IDENTIFY_CLIENTPID %ld", c, (long)(*c).pid);
+                log_debug!("client {:p} IDENTIFY_CLIENTPID {}", c, (*c).pid);
             }
             _ => (),
         }

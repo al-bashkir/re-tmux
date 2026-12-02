@@ -482,6 +482,38 @@ pub unsafe fn cmd_wait_for_unlock(
     cmd_retval::CMD_RETURN_NORMAL
 }
 
+/// Release the waiters and lockers that belong to a client that is gone.
+pub unsafe fn cmd_wait_for_client_lost(c: *mut client) {
+    unsafe {
+        for wei in cmd_wait_for_event_items() {
+            let wei = wei.as_ptr();
+            if cmdq_get_client((*wei).item) == c {
+                WAIT_EVENT_ITEMS.with_borrow_mut(|items| items.retain(|&i| i.as_ptr() != wei));
+                cmdq_continue((*wei).item);
+                cmd_wait_for_event_free(wei);
+            }
+        }
+
+        for wc in rb_foreach(&raw mut WAIT_CHANNELS).map(NonNull::as_ptr) {
+            for wi in tailq_foreach(&raw mut (*wc).waiters).map(NonNull::as_ptr) {
+                if cmdq_get_client((*wi).item) == c {
+                    cmdq_continue((*wi).item);
+                    tailq_remove(&raw mut (*wc).waiters, wi);
+                    free_(wi);
+                }
+            }
+            for wi in tailq_foreach(&raw mut (*wc).lockers).map(NonNull::as_ptr) {
+                if cmdq_get_client((*wi).item) == c {
+                    cmdq_continue((*wi).item);
+                    tailq_remove(&raw mut (*wc).lockers, wi);
+                    free_(wi);
+                }
+            }
+            cmd_wait_for_remove_empty(wc);
+        }
+    }
+}
+
 pub unsafe fn cmd_wait_for_flush() {
     unsafe {
         for wei in cmd_wait_for_event_items() {
