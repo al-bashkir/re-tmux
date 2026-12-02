@@ -107,7 +107,7 @@ send()
 
 send_literal()
 {
-	$TMUX send-keys -t cm:0 -l "$1" || fail "send literal failed: $1"
+	$TMUX send-keys -t cm:0 -l -- "$1" || fail "send literal failed: $1"
 }
 
 repeat_key()

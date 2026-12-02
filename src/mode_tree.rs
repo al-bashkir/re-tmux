@@ -428,8 +428,14 @@ pub unsafe fn mode_tree_get_current(mtd: *mut mode_tree_data) -> NonNull<c_void>
     NonNull::new(unsafe { mode_tree_get_current_ptr(mtd) }).unwrap()
 }
 
+/// The name of the current line; null if there are no lines (C reads it through a null pointer).
 pub unsafe fn mode_tree_get_current_name(mtd: *mut mode_tree_data) -> *const u8 {
-    unsafe { (*(&(*mtd).line_list)[(*mtd).current as usize].item).name }
+    unsafe {
+        let line_list = &(*mtd).line_list;
+        line_list
+            .get((*mtd).current as usize)
+            .map_or(null(), |line| (*line.item).name)
+    }
 }
 
 pub unsafe fn mode_tree_expand_current(mtd: *mut mode_tree_data) {

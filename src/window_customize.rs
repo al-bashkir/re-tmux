@@ -1866,6 +1866,206 @@ pub unsafe fn window_customize_set_option_callback(
     }
 }
 
+/// Split the answer of an add prompt into the first word and what follows the blanks after it.
+/// None if there is no first word or nothing after it.
+fn window_customize_split_word(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let end = bytes
+        .iter()
+        .position(|&b| b == b' ' || b == b'\t')
+        .unwrap_or(bytes.len());
+    if end == 0 || end == bytes.len() {
+        return None;
+    }
+    let rest = &bytes[end..];
+    let skip = rest.iter().position(|&b| b != b' ' && b != b'\t')?;
+    Some((&bytes[..end], &rest[skip..]))
+}
+
+unsafe fn window_customize_add_option_callback(
+    c: *mut client,
+    item: NonNull<window_customize_itemdata>,
+    s: *const u8,
+    _key: prompt_key_result,
+) -> prompt_result {
+    unsafe {
+        let item = item.as_ptr();
+        let data: *mut window_customize_modedata = (*item).data;
+
+        if s.is_null() || *s == b'\0' || (*data).dead != 0 {
+            return prompt_result::PROMPT_CLOSE;
+        }
+        if !window_customize_check_item(data, item, null_mut()) {
+            return prompt_result::PROMPT_CLOSE;
+        }
+
+        let Some((word, value)) = window_customize_split_word(CStr::from_ptr(s.cast()).to_bytes())
+        else {
+            status_message_set!(c, -1, 1, false, false, "User option must be @name value");
+            return prompt_result::PROMPT_CLOSE;
+        };
+
+        let mut array_key = None;
+        let mut ambiguous = 0;
+        let name = options_match(&String::from_utf8_lossy(word), &mut array_key, &mut ambiguous);
+        let Some(name) = name.filter(|name| name.starts_with('@') && array_key.is_none()) else {
+            let what = if (*item).option_type == window_customize_option_type::WINDOW_CUSTOMIZE_HOOKS {
+                "hook"
+            } else {
+                "option"
+            };
+            status_message_set!(c, -1, 1, false, false, "User {} name must start with @", what);
+            return prompt_result::PROMPT_CLOSE;
+        };
+
+        options_set_string!((*item).oo, &name, false, "{}", String::from_utf8_lossy(value));
+        if (*item).option_type == window_customize_option_type::WINDOW_CUSTOMIZE_HOOKS {
+            hooks_add_event(&name);
+        }
+        options_push_changes(&name);
+
+        mode_tree_build((*data).data);
+        mode_tree_draw(&mut *(*data).data);
+        (*(*data).wp).flags |= window_pane_flags::PANE_REDRAW;
+
+        prompt_result::PROMPT_CLOSE
+    }
+}
+
+/// Ask for a new user option or hook in the options `oo`.
+unsafe fn window_customize_add_option(
+    c: *mut client,
+    data: *mut window_customize_modedata,
+    scope: window_customize_scope,
+    oo: *mut options,
+    type_: window_customize_option_type,
+) {
+    unsafe {
+        let what = if type_ == window_customize_option_type::WINDOW_CUSTOMIZE_HOOKS {
+            "hook"
+        } else {
+            "option"
+        };
+        let prompt = format_nul!("New user {}: ", what);
+
+        // The prompt has its own item, which frees what it holds.
+        let new_item = Box::new(window_customize_itemdata {
+            data,
+            type_: window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION,
+            option_type: type_,
+            scope,
+            oo,
+            environ: null_mut(),
+            environ_flags: environ_flags::empty(),
+            name: null_mut(),
+            array_key: null_mut(),
+            table: null_mut(),
+            key: 0,
+        });
+
+        (*data).references += 1;
+        mode_tree_set_prompt(
+            (*data).data,
+            c,
+            prompt,
+            c!("@"),
+            prompt_type::PROMPT_TYPE_COMMAND,
+            prompt_flags::PROMPT_NOFORMAT,
+            window_customize_add_option_callback,
+            Some(window_customize_free_item_callback),
+            Box::into_raw(new_item),
+        );
+
+        free_(prompt);
+    }
+}
+
+unsafe fn window_customize_add_environment_callback(
+    c: *mut client,
+    item: NonNull<window_customize_itemdata>,
+    s: *const u8,
+    _key: prompt_key_result,
+) -> prompt_result {
+    unsafe {
+        let item = item.as_ptr();
+        let data: *mut window_customize_modedata = (*item).data;
+
+        if s.is_null() || *s == b'\0' || (*data).dead != 0 {
+            return prompt_result::PROMPT_CLOSE;
+        }
+        if !window_customize_check_item(data, item, null_mut()) {
+            return prompt_result::PROMPT_CLOSE;
+        }
+
+        let bytes = CStr::from_ptr(s.cast()).to_bytes();
+        if bytes[0] == b'-' {
+            if bytes.len() == 1 || bytes[1..].contains(&b'=') {
+                status_message_set!(c, -1, 1, false, false, "Bad environment variable: {}", cstr_to_str(s));
+                return prompt_result::PROMPT_CLOSE;
+            }
+            environ_clear((*item).environ, s.add(1));
+        } else {
+            let Some(eq) = bytes.iter().position(|&b| b == b'=').filter(|&eq| eq != 0) else {
+                status_message_set!(c, -1, 1, false, false, "Environment variable must be NAME=value");
+                return prompt_result::PROMPT_CLOSE;
+            };
+
+            let name = xstrndup(s, eq).as_ptr();
+            environ_set!(
+                (*item).environ,
+                name,
+                environ_flags::empty(),
+                "{}",
+                cstr_to_str(s.add(eq + 1))
+            );
+            free_(name);
+        }
+
+        mode_tree_build((*data).data);
+        mode_tree_draw(&mut *(*data).data);
+        (*(*data).wp).flags |= window_pane_flags::PANE_REDRAW;
+
+        prompt_result::PROMPT_CLOSE
+    }
+}
+
+/// Ask for a new environment variable in `env`.
+unsafe fn window_customize_add_environment(
+    c: *mut client,
+    data: *mut window_customize_modedata,
+    scope: window_customize_scope,
+    env: *mut environ,
+) {
+    unsafe {
+        // The prompt has its own item, which frees what it holds.
+        let new_item = Box::new(window_customize_itemdata {
+            data,
+            type_: window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_ENVIRONMENT,
+            option_type: window_customize_option_type::WINDOW_CUSTOMIZE_OPTIONS,
+            scope,
+            oo: null_mut(),
+            environ: env,
+            environ_flags: environ_flags::empty(),
+            name: null_mut(),
+            array_key: null_mut(),
+            table: null_mut(),
+            key: 0,
+        });
+
+        (*data).references += 1;
+        mode_tree_set_prompt(
+            (*data).data,
+            c,
+            c!("New environment: "),
+            c!(""),
+            prompt_type::PROMPT_TYPE_COMMAND,
+            prompt_flags::PROMPT_NOFORMAT,
+            window_customize_add_environment_callback,
+            Some(window_customize_free_item_callback),
+            Box::into_raw(new_item),
+        );
+    }
+}
+
 pub unsafe fn window_customize_set_option(
     c: *mut client,
     data: *mut window_customize_modedata,
@@ -2448,6 +2648,95 @@ pub unsafe fn window_customize_set_key(
     }
 }
 
+unsafe fn window_customize_add_key_callback(
+    c: *mut client,
+    item: NonNull<window_customize_itemdata>,
+    s: *const u8,
+    _key: prompt_key_result,
+) -> prompt_result {
+    unsafe {
+        let item = item.as_ptr();
+        let data: *mut window_customize_modedata = (*item).data;
+
+        if s.is_null() || *s == b'\0' || (*data).dead != 0 {
+            return prompt_result::PROMPT_CLOSE;
+        }
+
+        let Some((word, command)) = window_customize_split_word(CStr::from_ptr(s.cast()).to_bytes())
+        else {
+            status_message_set!(c, -1, 1, false, false, "Key binding must be key command");
+            return prompt_result::PROMPT_CLOSE;
+        };
+
+        let keystr = xstrndup(s, word.len()).as_ptr();
+        let key = key_string_lookup_string(keystr);
+        if key == KEYC_NONE || key == KEYC_UNKNOWN {
+            status_message_set!(c, -1, 1, false, false, "Unknown key: {}", _s(keystr));
+            free_(keystr);
+            return prompt_result::PROMPT_CLOSE;
+        }
+        free_(keystr);
+
+        match cmd_parse_from_string(&String::from_utf8_lossy(command), None) {
+            Err(error) => {
+                *error = (*error).to_ascii_uppercase();
+                status_message_set!(c, -1, 1, false, false, "{}", _s(error));
+                free_(error);
+            }
+            Ok(cmdlist) => {
+                key_bindings_add((*item).table, key, null_mut(), false, cmdlist);
+
+                mode_tree_build((*data).data);
+                mode_tree_draw(&mut *(*data).data);
+                (*(*data).wp).flags |= window_pane_flags::PANE_REDRAW;
+            }
+        }
+
+        prompt_result::PROMPT_CLOSE
+    }
+}
+
+/// Ask for a new key binding in the table `table`.
+unsafe fn window_customize_add_key(
+    c: *mut client,
+    data: *mut window_customize_modedata,
+    table: *const u8,
+) {
+    unsafe {
+        let prompt = format_nul!("New key in {}: ", _s(table));
+
+        // The prompt has its own item, which frees what it holds.
+        let new_item = Box::new(window_customize_itemdata {
+            data,
+            type_: window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_KEY,
+            option_type: window_customize_option_type::WINDOW_CUSTOMIZE_OPTIONS,
+            scope: window_customize_scope::WINDOW_CUSTOMIZE_KEY,
+            oo: null_mut(),
+            environ: null_mut(),
+            environ_flags: environ_flags::empty(),
+            name: null_mut(),
+            array_key: null_mut(),
+            table: xstrdup(table).as_ptr(),
+            key: 0,
+        });
+
+        (*data).references += 1;
+        mode_tree_set_prompt(
+            (*data).data,
+            c,
+            prompt,
+            c!(""),
+            prompt_type::PROMPT_TYPE_COMMAND,
+            prompt_flags::PROMPT_NOFORMAT,
+            window_customize_add_key_callback,
+            Some(window_customize_free_item_callback),
+            Box::into_raw(new_item),
+        );
+
+        free_(prompt);
+    }
+}
+
 pub unsafe fn window_customize_unset_key(
     data: *mut window_customize_modedata,
     item: *mut window_customize_itemdata,
@@ -2622,6 +2911,84 @@ pub unsafe fn window_customize_change_tagged_callback(
     }
 }
 
+/// Ask for a new item in the tree that is the current line, if it is a title. Return if it is.
+unsafe fn window_customize_add_current(c: *mut client, data: *mut window_customize_modedata) -> bool {
+    unsafe {
+        let mut fs: cmd_find_state = zeroed();
+
+        // C reads the name of a line of an empty list (a null pointer); there is nothing to add.
+        let name = mode_tree_get_current_name((*data).data);
+        if name.is_null() {
+            return false;
+        }
+        let name = cstr_to_str(name);
+        if cmd_find_valid_state(&raw mut (*data).fs) {
+            cmd_find_copy_state(&raw mut fs, &raw mut (*data).fs);
+        } else {
+            cmd_find_from_pane(&raw mut fs, (*data).wp, cmd_find_flags::empty());
+        }
+
+        match &*name {
+            "Server Options" => window_customize_add_option(
+                c,
+                data,
+                window_customize_scope::WINDOW_CUSTOMIZE_SERVER,
+                GLOBAL_OPTIONS,
+                window_customize_option_type::WINDOW_CUSTOMIZE_OPTIONS,
+            ),
+            "Session Options" => window_customize_add_option(
+                c,
+                data,
+                window_customize_scope::WINDOW_CUSTOMIZE_SESSION,
+                (*fs.s).options,
+                window_customize_option_type::WINDOW_CUSTOMIZE_OPTIONS,
+            ),
+            "Window & Pane Options" => window_customize_add_option(
+                c,
+                data,
+                window_customize_scope::WINDOW_CUSTOMIZE_PANE,
+                (*fs.wp).options,
+                window_customize_option_type::WINDOW_CUSTOMIZE_OPTIONS,
+            ),
+            "Session Hooks" => window_customize_add_option(
+                c,
+                data,
+                window_customize_scope::WINDOW_CUSTOMIZE_SESSION,
+                (*fs.s).options,
+                window_customize_option_type::WINDOW_CUSTOMIZE_HOOKS,
+            ),
+            "Window & Pane Hooks" => window_customize_add_option(
+                c,
+                data,
+                window_customize_scope::WINDOW_CUSTOMIZE_PANE,
+                (*fs.wp).options,
+                window_customize_option_type::WINDOW_CUSTOMIZE_HOOKS,
+            ),
+            "Global Environment" => window_customize_add_environment(
+                c,
+                data,
+                window_customize_scope::WINDOW_CUSTOMIZE_GLOBAL_ENVIRONMENT,
+                GLOBAL_ENVIRON,
+            ),
+            "Session Environment" => window_customize_add_environment(
+                c,
+                data,
+                window_customize_scope::WINDOW_CUSTOMIZE_SESSION_ENVIRONMENT,
+                (*fs.s).environ,
+            ),
+            _ => {
+                let Some(table) = name.strip_prefix("Key Table - ") else {
+                    return false;
+                };
+                let table = format_nul!("{}", table);
+                window_customize_add_key(c, data, table);
+                free_(table);
+            }
+        }
+        true
+    }
+}
+
 pub unsafe fn window_customize_key(
     wme: NonNull<window_mode_entry>,
     c: *mut client,
@@ -2653,7 +3020,11 @@ pub unsafe fn window_customize_key(
                 }
             }
             b'\r' | b's' => {
-                if !item.is_null() {
+                if item.is_null() {
+                    if window_customize_add_current(c, data) {
+                        mode_tree_build((*data).data);
+                    }
+                } else {
                     match (*item).type_ {
                         window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_KEY => {
                             window_customize_set_key(c, data, item);
@@ -2802,5 +3173,22 @@ pub unsafe fn window_customize_key(
             mode_tree_draw(&mut *(*data).data);
             (*wp).flags |= window_pane_flags::PANE_REDRAW;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_add_answer_is_a_word_and_a_value() {
+        let split = window_customize_split_word;
+
+        assert_eq!(split(b"@name value"), Some((&b"@name"[..], &b"value"[..])));
+        assert_eq!(split(b"a \t  b c "), Some((&b"a"[..], &b"b c "[..])));
+        assert_eq!(split(b"name"), None);
+        assert_eq!(split(b"name  \t"), None);
+        assert_eq!(split(b" name value"), None);
+        assert_eq!(split(b""), None);
     }
 }
