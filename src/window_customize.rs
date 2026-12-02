@@ -28,8 +28,9 @@ static WINDOW_CUSTOMIZE_DEFAULT_FORMAT: &str = concat!(
     "}"
 );
 
-static WINDOW_CUSTOMIZE_MENU_ITEMS: [menu_item; 10] = [
+static WINDOW_CUSTOMIZE_MENU_ITEMS: [menu_item; 11] = [
     menu_item::new("Select", '\r' as key_code, null_mut()),
+    menu_item::new("Edit", 'e' as key_code, null_mut()),
     menu_item::new("Expand", keyc::KEYC_RIGHT as key_code, null_mut()),
     menu_item::new("", KEYC_NONE, null_mut()),
     menu_item::new("Tag", 't' as key_code, null_mut()),
@@ -49,7 +50,7 @@ pub static WINDOW_CUSTOMIZE_MODE: window_mode = window_mode {
     free: window_customize_free,
     resize: window_customize_resize,
     key: Some(window_customize_key),
-    update: None,
+    update: Some(window_customize_update),
     style_changed: None,
     key_table: None,
     command: None,
@@ -94,6 +95,15 @@ enum window_customize_item_type {
     WINDOW_CUSTOMIZE_ITEM_ENVIRONMENT,
 }
 
+#[repr(i32)]
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum window_customize_edit_type {
+    WINDOW_CUSTOMIZE_EDIT_OPTION,
+    WINDOW_CUSTOMIZE_EDIT_KEY_COMMAND,
+    WINDOW_CUSTOMIZE_EDIT_KEY_NOTE,
+    WINDOW_CUSTOMIZE_EDIT_ENVIRONMENT,
+}
+
 #[repr(C)]
 pub struct window_customize_itemdata {
     data: *mut window_customize_modedata,
@@ -119,6 +129,9 @@ pub struct window_customize_modedata {
     references: i32,
 
     data: *mut mode_tree_data,
+    /// The editor that is open for an item, with the data for its callback.
+    editor: *mut spawn_editor_state,
+    edit: *mut window_customize_editdata,
     format: *mut u8,
     hide_global: bool,
     hide_default: bool,
@@ -129,6 +142,13 @@ pub struct window_customize_modedata {
 
     fs: cmd_find_state,
     change: window_customize_change,
+}
+
+pub struct window_customize_editdata {
+    wp_id: u32,
+    edit_type: window_customize_edit_type,
+    item: *mut window_customize_itemdata,
+    editor: *mut spawn_editor_state,
 }
 
 unsafe fn window_customize_get_tag(
@@ -1681,7 +1701,7 @@ unsafe fn window_customize_height(_modedata: *mut c_void, _height: u32) -> u32 {
     12
 }
 
-const WINDOW_CUSTOMIZE_HELP_LINES: [&str; 11] = [
+const WINDOW_CUSTOMIZE_HELP_LINES: [&str; 12] = [
     "#[fg=themelightgrey]   Enter, s #[#{E:tree-mode-border-style},acs]x#[default] Set %1 value",
     "#[fg=themelightgrey]          S #[#{E:tree-mode-border-style},acs]x#[default] Set global %1 value",
     "#[fg=themelightgrey]          w #[#{E:tree-mode-border-style},acs]x#[default] Set window %1 value",
@@ -1690,6 +1710,7 @@ const WINDOW_CUSTOMIZE_HELP_LINES: [&str; 11] = [
     "#[fg=themelightgrey]          u #[#{E:tree-mode-border-style},acs]x#[default] Unset an %1",
     "#[fg=themelightgrey]          U #[#{E:tree-mode-border-style},acs]x#[default] Unset tagged %1s",
     "#[fg=themelightgrey]          a #[#{E:tree-mode-border-style},acs]x#[default] Change array key",
+    "#[fg=themelightgrey]          e #[#{E:tree-mode-border-style},acs]x#[default] Open %1 value in editor",
     "#[fg=themelightgrey]          f #[#{E:tree-mode-border-style},acs]x#[default] Enter a filter",
     "#[fg=themelightgrey]          C #[#{E:tree-mode-border-style},acs]x#[default] Toggle only changed items",
     "#[fg=themelightgrey]          v #[#{E:tree-mode-border-style},acs]x#[default] Toggle information",
@@ -1776,6 +1797,11 @@ pub unsafe fn window_customize_free(wme: NonNull<window_mode_entry>) {
         }
 
         (*data).dead = 1;
+        // The editor goes on in its pane, but nobody wants the text any more.
+        if !(*data).editor.is_null() {
+            spawn_cancel_editor((*data).editor);
+            window_customize_finish_edit((*data).edit);
+        }
         mode_tree_free((*data).data);
         window_customize_destroy(data);
     }
@@ -1786,6 +1812,14 @@ pub unsafe fn window_customize_resize(wme: NonNull<window_mode_entry>, sx: u32, 
         let data: *mut window_customize_modedata = (*wme.as_ptr()).data.cast();
 
         mode_tree_resize((*data).data, sx, sy);
+    }
+}
+
+pub unsafe fn window_customize_update(wme: NonNull<window_mode_entry>) {
+    unsafe {
+        let data: *mut window_customize_modedata = (*wme.as_ptr()).data.cast();
+
+        spawn_editor_draw_waiting((*data).wp, (*data).editor);
     }
 }
 
@@ -1863,6 +1897,319 @@ pub unsafe fn window_customize_set_option_callback(
         (*(*data).wp).flags |= window_pane_flags::PANE_REDRAW;
 
         prompt_result::PROMPT_CLOSE
+    }
+}
+
+/// Make a copy of an item that an editor can keep after the mode has built its items again.
+unsafe fn window_customize_copy_item(
+    item: *mut window_customize_itemdata,
+) -> *mut window_customize_itemdata {
+    unsafe {
+        let copy = |p: *mut u8| {
+            if p.is_null() {
+                null_mut()
+            } else {
+                xstrdup(p).as_ptr()
+            }
+        };
+
+        Box::into_raw(Box::new(window_customize_itemdata {
+            data: (*item).data,
+            type_: (*item).type_,
+            option_type: (*item).option_type,
+            scope: (*item).scope,
+            table: copy((*item).table),
+            key: (*item).key,
+            oo: (*item).oo,
+            environ: (*item).environ,
+            environ_flags: (*item).environ_flags,
+            name: copy((*item).name),
+            array_key: copy((*item).array_key),
+        }))
+    }
+}
+
+unsafe fn window_customize_finish_edit(ed: *mut window_customize_editdata) {
+    unsafe {
+        window_customize_free_item((*ed).item);
+        drop(Box::from_raw(ed));
+    }
+}
+
+/// Set an option, or an item of an array option, to a value from the editor.
+unsafe fn window_customize_set_option_value(
+    item: *mut window_customize_itemdata,
+    s: *const u8,
+) -> Result<(), ()> {
+    unsafe {
+        let oo = (*item).oo;
+        let name = cstr_to_str((*item).name);
+
+        let o = options_get(&mut *oo, &name);
+        if o.is_null() {
+            return Err(());
+        }
+        let oe = options_table_entry(o);
+
+        if !oe.is_null() && (*oe).flags & OPTIONS_TABLE_IS_ARRAY != 0 {
+            let array_key = match cstr_to_str_((*item).array_key) {
+                Some(array_key) => array_key.into_owned(),
+                // A new item has the first number that is not a key.
+                None => (0..i32::MAX)
+                    .find(|idx| options_array_get_index(o, *idx as u32).is_null())
+                    .unwrap_or(i32::MAX)
+                    .to_string(),
+            };
+            options_array_set(o, &array_key, Some(&cstr_to_str(s)), false).map_err(|_| ())?;
+        } else {
+            options_from_string(oo, oe, &name, s, false).map_err(|_| ())?;
+        }
+        if (*item).option_type == window_customize_option_type::WINDOW_CUSTOMIZE_HOOKS
+            && name.starts_with('@')
+        {
+            hooks_add_event(&name);
+        }
+
+        options_push_changes(&name);
+        Ok(())
+    }
+}
+
+/// Return if the value of the option of an item can be edited as text.
+unsafe fn window_customize_option_editable(
+    data: *mut window_customize_modedata,
+    item: *mut window_customize_itemdata,
+) -> bool {
+    unsafe {
+        if (*item).type_ != window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION
+            || !window_customize_check_item(data, item, null_mut())
+        {
+            return false;
+        }
+
+        let o = options_get(&mut *(*item).oo, &cstr_to_str((*item).name));
+        if o.is_null() {
+            return false;
+        }
+        let oe = options_table_entry(o);
+        if oe.is_null() {
+            return true;
+        }
+        !matches!(
+            (*oe).type_,
+            options_table_type::OPTIONS_TABLE_FLAG | options_table_type::OPTIONS_TABLE_CHOICE
+        )
+    }
+}
+
+/// Set the command of a key binding to a value from the editor.
+unsafe fn window_customize_set_command_value(
+    item: *mut window_customize_itemdata,
+    s: *const u8,
+) -> Result<(), ()> {
+    unsafe {
+        let mut bd: *mut key_binding = null_mut();
+
+        if window_customize_get_key(item, null_mut(), &raw mut bd) == 0 {
+            return Err(());
+        }
+
+        match cmd_parse_from_string(&cstr_to_str(s), None) {
+            Err(error) => {
+                free_(error);
+                Err(())
+            }
+            Ok(cmdlist) => {
+                cmd_list_free((*bd).cmdlist);
+                (*bd).cmdlist = cmdlist;
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Set the note of a key binding to a value from the editor.
+unsafe fn window_customize_set_note_value(
+    item: *mut window_customize_itemdata,
+    s: *const u8,
+) -> Result<(), ()> {
+    unsafe {
+        let mut bd: *mut key_binding = null_mut();
+
+        if window_customize_get_key(item, null_mut(), &raw mut bd) == 0 {
+            return Err(());
+        }
+
+        free_((*bd).note);
+        if *s == b'\0' {
+            (*bd).note = null_mut();
+        } else {
+            (*bd).note = xstrdup(s).as_ptr();
+        }
+        Ok(())
+    }
+}
+
+/// Set an environment variable to a value from the editor.
+unsafe fn window_customize_set_environment_value(item: *mut window_customize_itemdata, s: *const u8) {
+    unsafe {
+        let mut flags = (*item).environ_flags;
+        let envent = environ_find((*item).environ, (*item).name);
+        if !envent.is_null() {
+            flags = (*envent).flags;
+        }
+        environ_set!((*item).environ, (*item).name, flags, "{}", _s(s));
+    }
+}
+
+/// The editor has exited: set the value of the item that was edited, if it is still there.
+unsafe fn window_customize_edit_close_cb(buf: *mut u8, mut len: usize, arg: *mut c_void) {
+    unsafe {
+        let ed = arg as *mut window_customize_editdata;
+        let item = (*ed).item;
+        let mut data: *mut window_customize_modedata = null_mut();
+
+        // The mode does not wait for this editor any more.
+        let wp = window_pane_find_by_id((*ed).wp_id);
+        if !wp.is_null() {
+            let wme = tailq_first(&raw mut (*wp).modes);
+            if !wme.is_null() && (*wme).mode == &raw const WINDOW_CUSTOMIZE_MODE {
+                data = (*wme).data.cast();
+                if (*data).editor == (*ed).editor {
+                    (*data).editor = null_mut();
+                    (*data).edit = null_mut();
+                }
+            }
+        }
+
+        if buf.is_null() || len == 0 || data.is_null() || (*data).dead != 0 {
+            free_(buf);
+            window_customize_finish_edit(ed);
+            return;
+        }
+        if *buf.add(len - 1) == b'\n' {
+            len -= 1;
+        }
+        // The value is a C string: a NUL in the text ends it.
+        let value = xmalloc(len + 1).as_ptr().cast::<u8>();
+        std::ptr::copy_nonoverlapping(buf, value, len);
+        *value.add(len) = b'\0';
+        free_(buf);
+
+        'out: {
+            match (*ed).edit_type {
+                window_customize_edit_type::WINDOW_CUSTOMIZE_EDIT_OPTION => {
+                    if window_customize_option_editable(data, item)
+                        && window_customize_set_option_value(item, value).is_err()
+                    {
+                        break 'out;
+                    }
+                }
+                window_customize_edit_type::WINDOW_CUSTOMIZE_EDIT_KEY_COMMAND => {
+                    if window_customize_set_command_value(item, value).is_err() {
+                        break 'out;
+                    }
+                }
+                window_customize_edit_type::WINDOW_CUSTOMIZE_EDIT_KEY_NOTE => {
+                    if window_customize_set_note_value(item, value).is_err() {
+                        break 'out;
+                    }
+                }
+                window_customize_edit_type::WINDOW_CUSTOMIZE_EDIT_ENVIRONMENT => {
+                    if !window_customize_check_item(data, item, null_mut()) {
+                        break 'out;
+                    }
+                    window_customize_set_environment_value(item, value);
+                }
+            }
+
+            mode_tree_build((*data).data);
+            mode_tree_draw(&mut *(*data).data);
+            (*wp).flags |= window_pane_flags::PANE_REDRAW;
+        }
+        free_(value);
+        window_customize_finish_edit(ed);
+    }
+}
+
+/// Open the value of an item in the editor.
+unsafe fn window_customize_start_edit(
+    data: *mut window_customize_modedata,
+    item: *mut window_customize_itemdata,
+    c: *mut client,
+) {
+    unsafe {
+        let mut bd: *mut key_binding = null_mut();
+
+        if !(*data).editor.is_null() || item.is_null() {
+            return;
+        }
+
+        let value: *mut u8;
+        let edit_type;
+        match (*item).type_ {
+            window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION => {
+                if !window_customize_option_editable(data, item) {
+                    return;
+                }
+                let o = options_get(&mut *(*item).oo, &cstr_to_str((*item).name));
+                if o.is_null() {
+                    return;
+                }
+                value = options_to_string(o, cstr_to_str_((*item).array_key).as_deref(), 0);
+                edit_type = window_customize_edit_type::WINDOW_CUSTOMIZE_EDIT_OPTION;
+            }
+            window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_KEY => {
+                let name = mode_tree_get_current_name((*data).data);
+                if window_customize_get_key(item, null_mut(), &raw mut bd) == 0 {
+                    return;
+                }
+                if streq_(name, "Command") {
+                    value = cmd_list_print(&*(*bd).cmdlist, 0);
+                    edit_type = window_customize_edit_type::WINDOW_CUSTOMIZE_EDIT_KEY_COMMAND;
+                } else if streq_(name, "Note") {
+                    value = if (*bd).note.is_null() {
+                        xstrdup(c!("")).as_ptr()
+                    } else {
+                        xstrdup((*bd).note).as_ptr()
+                    };
+                    edit_type = window_customize_edit_type::WINDOW_CUSTOMIZE_EDIT_KEY_NOTE;
+                } else {
+                    return;
+                }
+            }
+            window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_ENVIRONMENT => {
+                if !window_customize_check_item(data, item, null_mut()) {
+                    return;
+                }
+                let envent = environ_find((*item).environ, (*item).name);
+                if envent.is_null() || (*envent).value.is_none() {
+                    return;
+                }
+                value = xstrdup(transmute_ptr((*envent).value)).as_ptr();
+                edit_type = window_customize_edit_type::WINDOW_CUSTOMIZE_EDIT_ENVIRONMENT;
+            }
+        }
+
+        let ed = Box::into_raw(Box::new(window_customize_editdata {
+            wp_id: (*(*data).wp).id,
+            edit_type,
+            item: window_customize_copy_item(item),
+            editor: null_mut(),
+        }));
+
+        let mut buf = CStr::from_ptr(value.cast()).to_bytes();
+        if buf.is_empty() {
+            buf = b"\n";
+        }
+        (*ed).editor = spawn_editor(c, buf, Some(window_customize_edit_close_cb), ed.cast());
+        free_(value);
+        if (*ed).editor.is_null() {
+            window_customize_finish_edit(ed);
+        } else {
+            (*data).editor = (*ed).editor;
+            (*data).edit = ed;
+        }
     }
 }
 
@@ -3003,15 +3350,25 @@ pub unsafe fn window_customize_key(
         let mut item: *mut window_customize_itemdata =
             mode_tree_get_current_ptr((*data).data).cast();
         let prompt: *mut u8;
-        let finished: i32 = mode_tree_key((*data).data, c, &raw mut key, m, null_mut(), null_mut());
+        let finished: i32;
 
-        let new_item: *mut window_customize_itemdata =
-            mode_tree_get_current_ptr((*data).data).cast();
-        if item != new_item {
-            item = new_item;
-        }
+        'out: {
+            // While an editor is open, only the keys that end the mode are used.
+            if !(*data).editor.is_null() {
+                finished = (key == b'q' as u64 || key == b'\x1b' as u64 || key == b'\x03' as u64) as i32;
+                break 'out;
+            }
 
-        match key as u8 {
+            finished = mode_tree_key((*data).data, c, &raw mut key, m, null_mut(), null_mut());
+
+            let new_item: *mut window_customize_itemdata =
+                mode_tree_get_current_ptr((*data).data).cast();
+            if item != new_item {
+                item = new_item;
+            }
+
+            match key as u8 {
+            b'e' => window_customize_start_edit(data, item, c),
             b'a' => {
                 if !(item.is_null()
                     || (*item).type_ != window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION)
@@ -3166,11 +3523,14 @@ pub unsafe fn window_customize_key(
                 mode_tree_build((*data).data);
             }
             _ => (),
+            }
         }
+        // out:
         if finished != 0 {
             window_pane_reset_mode(wp);
         } else {
             mode_tree_draw(&mut *(*data).data);
+            spawn_editor_draw_waiting(wp, (*data).editor);
             (*wp).flags |= window_pane_flags::PANE_REDRAW;
         }
     }

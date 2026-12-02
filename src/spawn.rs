@@ -710,6 +710,55 @@ pub unsafe fn spawn_get_editor_pid(es: *mut spawn_editor_state) -> pid_t {
     }
 }
 
+/// While an editor is open, say so in the middle of the screen of the mode of the pane.
+pub unsafe fn spawn_editor_draw_waiting(wp: *mut window_pane, es: *mut spawn_editor_state) {
+    unsafe {
+        if es.is_null() {
+            return;
+        }
+        let s = (*wp).screen;
+        let sx = screen_size_x(s);
+        let sy = screen_size_y(s);
+        if sx == 0 || sy == 0 {
+            return;
+        }
+
+        let pid = spawn_get_editor_pid(es);
+        let text = if pid == -1 {
+            "WAITING FOR EDITOR".to_string()
+        } else {
+            format!("WAITING FOR EDITOR (PID {pid})")
+        };
+
+        let textlen = text.len() as u32;
+        let box_w = textlen + 4;
+        let box_h = 3;
+        if sx < box_w || sy < box_h {
+            return;
+        }
+        let x = (sx - box_w) / 2;
+        let y = (sy - box_h) / 2;
+        let text_x = x + (box_w - textlen) / 2;
+
+        let mut gc: grid_cell = zeroed();
+        memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
+        let mut ctx: screen_write_ctx = zeroed();
+        screen_write_start(&raw mut ctx, s);
+        screen_write_cursormove(&raw mut ctx, x as i32, y as i32, 0);
+        screen_write_box(
+            &raw mut ctx,
+            box_w,
+            box_h,
+            box_lines::BOX_LINES_DEFAULT,
+            &gc,
+            None,
+        );
+        screen_write_cursormove(&raw mut ctx, text_x as i32, y as i32 + 1, 0);
+        screen_write_nputs!(&raw mut ctx, (box_w - 2) as isize, &raw mut gc, "{}", text);
+        screen_write_stop(&raw mut ctx);
+    }
+}
+
 /// The pane of an editor has exited: read the file and call the callback.
 pub unsafe fn spawn_editor_finish(wp: *mut window_pane) {
     unsafe {
