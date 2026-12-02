@@ -523,6 +523,7 @@ pub unsafe fn server_client_lost(c: *mut client) {
         input_cancel_requests(c);
 
         free_((*c).title);
+        free_((*c).path);
         free_((*c).cwd.cast_mut()); // TODO cast away const
 
         evtimer_del(&raw mut (*c).repeat_timer);
