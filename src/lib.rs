@@ -904,7 +904,7 @@ struct grid_line {
     cellsize: u16,
     extdsize: u32,
 
-    /// Seconds since the server start plus one; 0 is no time (see grid_line_time).
+    /// Seconds since the server start plus one; 0 is no time (see `grid_line_time`).
     time: u32,
     osc133_data: osc133_data,
     flags: grid_line_flag,
