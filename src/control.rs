@@ -380,7 +380,7 @@ pub unsafe fn control_write_output(c: *mut client, wp: *mut window_pane) {
                 return;
             }
 
-            if (*c).flags.intersects(CONTROL_IGNORE_FLAGS) {
+            if (*c).flags.intersects(CONTROL_IGNORE_FLAGS | client_flag::EXIT) {
                 cp = control_get_pane(c, wp);
                 if !cp.is_null() {
                     break 'ignore;
