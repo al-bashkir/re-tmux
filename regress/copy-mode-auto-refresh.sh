@@ -1,7 +1,8 @@
 #!/bin/sh
 
 # Copy mode can update itself as the pane changes (tmux 8cb4aabb8b, GitHub
-# issue 5165): refresh-on and refresh-off, and refresh-toggle for the key r.
+# issue 5165): refresh-on and refresh-off, refresh-toggle, and refresh-now for
+# the key r.
 # This replaces refresh-from-pane. The view stays on the same lines when it is
 # scrolled back, and follows the output when it is at the bottom.
 
@@ -55,6 +56,24 @@ echo new5 >&3
 sleep 0.5
 shows new5 && fail "new5 shown after toggle off"
 
+$TMUX send-keys -X cancel
+
+# refresh-now updates the mode once and leaves the refresh off; the key r is
+# bound to it (tmux 4a9dbac435 "Add a refresh-now command and change the r
+# binding back to it in copy mode").
+$TMUX copy-mode || exit 1
+echo once1 >&3
+sleep 0.5
+shows once1 && fail "once1 shown without refresh"
+$TMUX send-keys -X refresh-now || fail "refresh-now"
+shows once1 || fail "once1 not shown after refresh-now"
+echo once2 >&3
+sleep 0.5
+shows once2 && fail "once2 shown: refresh-now turned the refresh on"
+$TMUX send-keys r
+sleep 0.5
+shows once2 || fail "once2 not shown after the r key"
+[ "$($TMUX display -p '#{refresh_active}')" = 0 ] || fail "the r key turned the refresh on"
 $TMUX send-keys -X cancel
 
 # Scrolled back: the view stays on the same lines while the history grows.

@@ -3373,13 +3373,21 @@ unsafe extern "C-unwind" fn window_copy_refresh_timer(
     }
 }
 
-unsafe fn window_copy_refresh_start(wme: *mut window_mode_entry) {
+unsafe fn window_copy_refresh_allowed(wme: *mut window_mode_entry) -> bool {
     unsafe {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
 
         // Do not refresh a view of another pane (copy-mode -s): the source may disappear and
         // changes are not tracked on this pane.
-        if (*data).viewmode != 0 || (*wme).swp != (*wme).wp || (*data).refresh_active {
+        !((*data).viewmode != 0 || (*wme).swp != (*wme).wp)
+    }
+}
+
+unsafe fn window_copy_refresh_start(wme: *mut window_mode_entry) {
+    unsafe {
+        let data: *mut window_copy_mode_data = (*wme).data.cast();
+
+        if !window_copy_refresh_allowed(wme) || (*data).refresh_active {
             return;
         }
         (*data).refresh_active = true;
@@ -3393,6 +3401,24 @@ unsafe fn window_copy_refresh_stop(wme: *mut window_mode_entry) {
 
         (*data).refresh_active = false;
         evtimer_del(&raw mut (*data).refresh_timer);
+    }
+}
+
+pub unsafe fn window_copy_cmd_refresh_now(cs: *mut window_copy_cmd_state) -> window_copy_cmd_action {
+    unsafe {
+        let wme = (*cs).wme;
+        let data: *mut window_copy_mode_data = (*wme).data.cast();
+        let wp = (*wme).wp;
+
+        if !window_copy_refresh_allowed(wme) {
+            return window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING;
+        }
+
+        let follow = (*data).oy == 0 && (*data).cy == screen_size_y(&raw mut (*data).screen) - 1;
+        window_copy_do_refresh(wme, follow);
+        (*wp).flags &= !window_pane_flags::PANE_UNSEENCHANGES;
+
+        window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
     }
 }
 
@@ -3548,7 +3574,7 @@ const WINDOW_COPY_CMD_NOT_READONLY: [&str; 43] = [
     "stop-selection",
 ];
 
-static WINDOW_COPY_CMD_TABLE: [window_copy_cmd_table_entry; 98] = [
+static WINDOW_COPY_CMD_TABLE: [window_copy_cmd_table_entry; 99] = [
     window_copy_cmd_table_entry {
         command: "append-selection",
         args: args_parse::new("", 0, 0, None),
@@ -3974,6 +4000,12 @@ static WINDOW_COPY_CMD_TABLE: [window_copy_cmd_table_entry; 98] = [
         args: args_parse::new("", 0, 0, None),
         clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_NEVER,
         f: window_copy_cmd_refresh_off,
+    },
+    window_copy_cmd_table_entry {
+        command: "refresh-now",
+        args: args_parse::new("", 0, 0, None),
+        clear: window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_NEVER,
+        f: window_copy_cmd_refresh_now,
     },
     window_copy_cmd_table_entry {
         command: "refresh-toggle",
