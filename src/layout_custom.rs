@@ -107,19 +107,24 @@ pub unsafe fn layout_client_flags(c: *mut client) -> i32 {
     }
 }
 
-/// Dump layout as a string. None if there is nothing to dump or the layout cannot be written.
+/// Dump layout as a string. None if there is nothing to dump or the layout cannot be written in
+/// the JSON format; the version 1 format gives "0000," then (an empty string makes old iTerm2
+/// versions crash).
 pub unsafe fn layout_dump(_w: *mut window, lcroot: *mut layout_cell, flags: i32) -> Option<String> {
     unsafe {
-        if lcroot.is_null() {
-            return None;
-        }
+        let old_format = flags & LAYOUT_CUSTOM_OLD_FORMAT != 0;
 
-        if flags & LAYOUT_CUSTOM_OLD_FORMAT != 0 {
-            let layout = layout_append_v1_root(lcroot)?;
-            Some(format!("{:04x},{layout}", layout_checksum(layout.as_bytes())))
+        let dumped = if lcroot.is_null() {
+            None
+        } else if old_format {
+            layout_append_v1_root(lcroot).map(|layout| format!("{:04x},{layout}", layout_checksum(layout.as_bytes())))
         } else {
-            layout_json_dump(&layout_json_cell(lcroot)?)
+            layout_json_cell(lcroot).and_then(|cell| layout_json_dump(&cell))
+        };
+        if dumped.is_none() && old_format {
+            return Some("0000,".to_string());
         }
+        dumped
     }
 }
 
