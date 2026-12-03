@@ -514,7 +514,9 @@ unsafe fn cmd_join_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
         layout_close_pane(src_wp);
 
         server_client_remove_pane(src_wp);
-        window_lost_pane(src_w, src_wp);
+        if src_w != dst_w {
+            window_lost_pane(src_w, src_wp);
+        }
         tailq_remove::<_, discr_entry>(&raw mut (*src_w).panes, src_wp);
         tailq_remove::<_, discr_zentry>(&raw mut (*src_w).z_index, src_wp);
 
