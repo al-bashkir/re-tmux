@@ -158,7 +158,7 @@ pub unsafe fn cmd_run_shell_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
             (*(*cdata).client).references += 1;
         }
         if args_has(args, 'c') {
-            (*cdata).cwd = xstrdup(args_get_(args, 'c')).as_ptr();
+            (*cdata).cwd = format_single_from_target(item, args_get_(args, 'c'));
         } else {
             (*cdata).cwd = xstrdup(server_client_get_cwd(c, s)).as_ptr();
         }
