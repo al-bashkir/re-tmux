@@ -4229,8 +4229,9 @@ pub unsafe fn format_pretty_time(t: time_t, seconds: i32) -> *mut u8 {
         let mut tm = MaybeUninit::<tm>::uninit();
         let tm = tm.as_mut_ptr();
 
-        localtime_r(&raw const now, now_tm);
-        localtime_r(&raw const t, tm);
+        if localtime_r(&raw const now, now_tm).is_null() || localtime_r(&raw const t, tm).is_null() {
+            return xstrdup(c!("")).as_ptr();
+        }
 
         // Last 24 hours.
         const SIZEOF_S: usize = 9;
@@ -4408,10 +4409,14 @@ fn format_find(
                     let mut tm = MaybeUninit::<tm>::uninit();
                     let tm = tm.as_mut_ptr();
 
-                    localtime_r(&raw const t, tm);
+                    if localtime_r(&raw const t, tm).is_null() {
+                        return null_mut();
+                    }
                     strftime(s, SIZEOF_S, time_format, tm);
                 } else {
-                    ctime_r(&raw const t, s.cast());
+                    if ctime_r(&raw const t, s.cast()).is_null() {
+                        return null_mut();
+                    }
                     *s.add(strcspn(s, c!("\n"))) = b'\0';
                 }
                 found = xstrdup(s).as_ptr();
