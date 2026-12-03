@@ -203,7 +203,7 @@ pub unsafe fn winlink_previous_by_number(
         for _ in 0..n {
             wl = rb_prev(wl);
             if wl.is_null() {
-                wl = rb_min(&raw mut (*s).windows);
+                wl = rb_max(&raw mut (*s).windows);
             }
         }
     }
