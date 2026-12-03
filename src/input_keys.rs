@@ -296,7 +296,7 @@ pub unsafe fn input_key_extended(bev: *mut bufferevent, mut key: key_code) -> i3
             _ = xsnprintf_!(
                 tmp.as_mut_ptr().cast(),
                 sizeof_tmp,
-                "\x1b[{};{}",
+                "\x1b[{};{}u",
                 key,
                 modifier as char,
             );
