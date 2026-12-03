@@ -2,7 +2,7 @@
 
 # -V and #{version} give the tmux version tmux-rs matches (3.8), so
 # #{tmux_rs_version} gives the tmux-rs build version (the crate version), for
-# bug reports. This format is a tmux-rs extra: tmux 3.8 has no such format.
+# bug reports. Fails on tmux 3.8 on purpose: the format is a tmux-rs extra.
 
 PATH=/bin:/usr/bin
 TERM=screen

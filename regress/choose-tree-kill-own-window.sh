@@ -2,8 +2,9 @@
 
 # choose-tree kills the window (or the pane) that it is in: x y on its own
 # line, and X y with its own window tagged before another window. The server
-# must stay alive. (The prompt, the mode data and the tree data are freed inside
-# the prompt callback; /usr/bin/tmux 3.8 stops the server here.)
+# must stay alive. Fails on tmux 3.8 on purpose: C frees the prompt, the mode
+# data and the tree data inside the prompt callback and then uses them, so the
+# server stops.
 
 PATH=/bin:/usr/bin
 TERM=screen

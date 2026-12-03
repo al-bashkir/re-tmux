@@ -2,6 +2,8 @@
 
 # A read-only control client may run only read-only commands, as a read-only
 # client on the command line: other commands give "client is read-only".
+# Fails on tmux 3.8 on purpose: C 3.8 runs every command of a read-only control
+# client (tmux fixed it after 3.8 in 610bf013).
 
 PATH=/bin:/usr/bin
 TERM=screen

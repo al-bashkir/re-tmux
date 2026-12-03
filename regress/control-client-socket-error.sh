@@ -2,7 +2,8 @@
 
 # A control client that cannot create the socket exits before it has
 # control state; the server side must cope and the client must report the
-# error.
+# error. Fails on tmux 3.8 on purpose: C discards the control state that does
+# not exist (a NULL pointer) and the server stops.
 
 PATH=/bin:/usr/bin
 TERM=screen

@@ -4,7 +4,9 @@
 # replaces panes mode is not the end of it: the pane stays, in the new mode,
 # and the commands that go on with the pane (copy-mode, the output of
 # run-shell) work on a pane that is there. The server runs with freed memory
-# filled, so a use of a killed pane shows.
+# filled, so a use of a killed pane shows. Fails on tmux 3.8 on purpose: C kills
+# the pane when the new mode replaces panes mode, then uses the freed pane, and
+# the server stops.
 
 PATH=/bin:/usr/bin
 TERM=screen

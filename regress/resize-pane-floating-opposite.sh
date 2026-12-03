@@ -2,8 +2,8 @@
 
 # resize-pane on a floating pane with more than one of -L -R -U -D: only -L
 # and -U move the top left corner. C 3.8 keeps the "opposite" flag of -U for -D
-# (and of -L for -R), so `-U 2 -D 3` moves the top by 5; /usr/bin/tmux fails
-# this script on purpose (differences.md).
+# (and of -L for -R), so `-U 2 -D 3` moves the top by 5.
+# Fails on tmux 3.8 on purpose (a kept difference).
 
 PATH=/bin:/usr/bin
 TERM=screen

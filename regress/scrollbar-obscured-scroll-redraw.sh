@@ -5,7 +5,8 @@
 # line because it is obscured, and 95afd7549c no longer redraws scrollbars with
 # the borders, so the pane has to ask for the scrollbar itself. The scrollbar on
 # the outer screen must be the same as on the screen of a client that attaches
-# afterwards.
+# afterwards. Fails on tmux 3.8 on purpose: C 3.8 leaves the slider where it
+# was until the pane is redrawn.
 
 PATH=/bin:/usr/bin
 TERM=screen

@@ -2,7 +2,9 @@
 
 # The menu of choose-tree was opened by a client that is gone. Another client
 # on the window uses the menu. The server does not stop. The server fills
-# freed memory, so a use of the client shows.
+# freed memory, so a use of the client shows. Fails on tmux 3.8 on purpose: C
+# uses the freed client and the server stops (tmux fixed it after 3.8 in
+# f42b171f).
 
 PATH=/bin:/usr/bin
 TERM=screen

@@ -3,6 +3,8 @@
 # A read-only client must not send keys to a pane or use the copy commands
 # through a key binding that names another (writable) client with -c.
 # A read-only client can still enter copy mode and scroll.
+# Fails on tmux 3.8 on purpose: C 3.8 checks only the target client (tmux fixed
+# it after 3.8 in 90ac7184).
 
 PATH=/bin:/usr/bin
 TERM=screen

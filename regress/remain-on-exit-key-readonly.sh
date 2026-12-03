@@ -2,6 +2,8 @@
 
 # With remain-on-exit key, a key typed by a read-only client does not close
 # the exited pane; a key typed by a normal client does.
+# Fails on tmux 3.8 on purpose: C 3.8 lets the key of a read-only client close
+# the pane (reported as tmux/tmux#5958).
 
 PATH=/bin:/usr/bin
 TERM=screen
