@@ -27,7 +27,17 @@ $TMUX new -d -x80 -y24 'sleep 100' || exit 1
 $TMUX splitw -d 'sleep 100' || exit 1
 
 refused window $TMUX break-pane -d -n "$bad" -s :.1
-[ "$($TMUX list-windows | wc -l)" = 1 ] || fail "break-pane made a window"
+refused window $TMUX new-window -d -n "$bad"
+refused window $TMUX rename-window "$bad"
+refused window $TMUX new-session -d -n "$bad" -s other
+refused session $TMUX new-session -d -s "$bad"
+refused session $TMUX rename-session "$bad"
+refused "session group" $TMUX new-session -d -t "$bad"
+
+[ "$($TMUX list-windows | wc -l)" = 1 ] || fail "a window was made"
+[ "$($TMUX list-sessions | wc -l)" = 1 ] || fail "a session was made"
+# The names that were refused did not change the old ones.
+[ "$($TMUX display -p '#{window_name}')" != "$bad" ] || fail "window renamed"
 
 $TMUX kill-server 2>/dev/null
 exit 0

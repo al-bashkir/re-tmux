@@ -2,9 +2,8 @@
 
 # Bytes that are not UTF-8 must not crash the client or the server: in
 # arguments, in shell output and in the client working directory.
-# C tmux keeps such bytes. tmux-rs formats work on Rust strings, so a bad
-# byte in a name becomes U+FFFD (then escaped by session_check_name); only
-# check that the name keeps its valid parts. Paths keep their raw bytes.
+# As tmux 3.8 does, a session or window name with such a byte is refused,
+# while a path and the text of a command keep their raw bytes.
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -25,12 +24,26 @@ check() {
 	$TMUX has 2>/dev/null || exit 1
 }
 
-check $TMUX -f/dev/null new -d -s "$bad" -x80 -y24
-case "$($TMUX ls -F '#{session_name}')" in a?*b) ;; *) exit 1 ;; esac
-check $TMUX neww -d -n "$bad"
-check $TMUX renamew "$bad"
+# refuse COMMAND...: the command fails, the server does not crash and it has
+# the one session and window it had.
+refuse() {
+	"$@" >/dev/null 2>$TMP && { echo "$*: not refused"; exit 1; }
+	grep -q panicked $TMP && { cat $TMP; exit 1; }
+	grep -q '^invalid .* name: ' $TMP || { echo "$*: got $(cat $TMP)"; exit 1; }
+	$TMUX has 2>/dev/null || exit 1
+	[ "$($TMUX ls | wc -l)" = 1 ] || exit 1
+	[ "$($TMUX lsw | wc -l)" = 1 ] || exit 1
+}
+
+check $TMUX -f/dev/null new -d -s ok -x80 -y24
+refuse $TMUX new -d -s "$bad"
+refuse $TMUX neww -d -n "$bad"
+refuse $TMUX renamew "$bad"
 check $TMUX run "printf '$bad'"
-check $TMUX if true "set -g @y $bad"
+# The command text is parsed with a byte that is not UTF-8: only no crash.
+$TMUX if true "set -g @y $bad" >/dev/null 2>$TMP
+grep -q panicked $TMP && { cat $TMP; exit 1; }
+$TMUX has 2>/dev/null || exit 1
 
 mkdir "$DIR/$bad" || exit 1
 (cd "$DIR/$bad" && check $TMUX neww -d "pwd >$DIR/out; sleep 1") || exit 1

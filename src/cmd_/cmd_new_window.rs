@@ -61,7 +61,7 @@ unsafe fn cmd_new_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retv
         let name = args_get(args, b'n');
         let mut wname: *mut u8 = null_mut();
         if !name.is_null() {
-            let expanded = format_single(item, &cstr_to_str(name), c, s, null_mut(), null_mut());
+            let expanded = format_single_cstr(item, name, c, s, null_mut(), null_mut());
             if !check_name(expanded) {
                 invalid_name_error(item, "window", expanded);
                 free_(expanded);

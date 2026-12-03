@@ -6860,10 +6860,24 @@ pub unsafe fn format_single(
     wp: *mut window_pane,
 ) -> *mut u8 {
     unsafe {
-        let ft = format_create_defaults(item, c, s, wl, wp);
         let fmt = CString::new(fmt).unwrap(); // TODO shim to not have to rewrite
                                                        // format_expand now, remove later
-        let expanded: *mut u8 = format_expand(ft, fmt.as_ptr().cast());
+        format_single_cstr(item, fmt.as_ptr().cast(), c, s, wl, wp)
+    }
+}
+
+/// Expand a single C string. The bytes that are not valid UTF-8 stay as they are.
+pub unsafe fn format_single_cstr(
+    item: *mut cmdq_item,
+    fmt: *const u8,
+    c: *mut client,
+    s: *mut session,
+    wl: *mut winlink,
+    wp: *mut window_pane,
+) -> *mut u8 {
+    unsafe {
+        let ft = format_create_defaults(item, c, s, wl, wp);
+        let expanded: *mut u8 = format_expand(ft, fmt);
         format_free(ft);
         expanded
     }
@@ -6883,8 +6897,9 @@ pub unsafe fn format_single_from_state(
 pub unsafe fn format_single_from_target(item: *mut cmdq_item, fmt: *const u8) -> *mut u8 {
     unsafe {
         let tc = cmdq_get_target_client(item);
+        let fs = cmdq_get_target(item);
 
-        format_single_from_state(item, &cstr_to_str(fmt), tc, cmdq_get_target(item))
+        format_single_cstr(item, fmt, tc, (*fs).s, (*fs).wl, (*fs).wp)
     }
 }
 

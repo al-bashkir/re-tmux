@@ -107,7 +107,7 @@ unsafe fn cmd_new_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
             // check_name has seen that a name is valid UTF-8, so clean_name gives a name.
             tmp = args_get_(args, 'n');
             if !tmp.is_null() {
-                ename = format_single(item, &cstr_to_str(tmp), c, null_mut(), null_mut(), null_mut());
+                ename = format_single_cstr(item, tmp, c, null_mut(), null_mut(), null_mut());
                 if !check_name(ename) {
                     invalid_name_error(item, "window", ename);
                     free_(ename);
@@ -119,7 +119,7 @@ unsafe fn cmd_new_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
             let mut sname = None;
             tmp = args_get_(args, 's');
             if !tmp.is_null() {
-                ename = format_single(item, &cstr_to_str(tmp), c, null_mut(), null_mut(), null_mut());
+                ename = format_single_cstr(item, tmp, c, null_mut(), null_mut(), null_mut());
                 if !check_name(ename) {
                     invalid_name_error(item, "session", ename);
                     free_(ename);

@@ -45,6 +45,12 @@ check "display #{E}" 'a\377b\n' $TMUX display -p '#{E}'
 $TMUX setenv -gh H "$bad" || fail "setenv -h"
 check "showenv -gh H" 'H=a\377b\n' $TMUX showenv -gh H
 
+# The text that a -F option expands keeps its bytes too.
+$TMUX set -gF @p "x$bad" || fail "set -F"
+check "show -gv @p" 'xa\377b\n' $TMUX show -gv @p
+$TMUX setenv -gF F "x$bad" || fail "setenv -F"
+check "showenv -g F" 'F=xa\377b\n' $TMUX showenv -g F
+
 # A job gets a copy of the global environment.
 tmp=$(mktemp) || exit 1
 trap 'rm -f $tmp' 0
