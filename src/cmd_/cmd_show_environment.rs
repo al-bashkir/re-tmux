@@ -73,33 +73,39 @@ unsafe fn cmd_show_environment_print(
             return;
         }
 
+        // The name and the value are printed with their bytes as they are.
+        let name = CStr::from_ptr((*envent).name.unwrap().as_ptr().cast()).to_bytes();
+
         if !args_has(args, 's') {
+            let mut line = Vec::new();
             if let Some(value) = (*envent).value {
-                cmdq_print!(
-                    item,
-                    "{}={}",
-                    _s(transmute_ptr((*envent).name)),
-                    _s(value.as_ptr())
-                );
+                line.extend_from_slice(name);
+                line.push(b'=');
+                line.extend_from_slice(CStr::from_ptr(value.as_ptr().cast()).to_bytes());
             } else {
-                cmdq_print!(item, "-{}", _s(transmute_ptr((*envent).name)));
+                line.push(b'-');
+                line.extend_from_slice(name);
             }
+            cmdq_print_bytes(item, &line);
             return;
         }
 
+        let mut line = Vec::new();
         if (*envent).value.is_some() {
             let escaped = cmd_show_environment_escape(envent);
-            cmdq_print!(
-                item,
-                "{}=\"{}\"; export {};",
-                _s(transmute_ptr((*envent).name)),
-                _s(escaped),
-                _s(transmute_ptr((*envent).name)),
-            );
+            line.extend_from_slice(name);
+            line.extend_from_slice(b"=\"");
+            line.extend_from_slice(CStr::from_ptr(escaped.cast()).to_bytes());
+            line.extend_from_slice(b"\"; export ");
+            line.extend_from_slice(name);
+            line.push(b';');
             free_(escaped);
         } else {
-            cmdq_print!(item, "unset {};", _s(transmute_ptr((*envent).name)));
+            line.extend_from_slice(b"unset ");
+            line.extend_from_slice(name);
+            line.push(b';');
         }
+        cmdq_print_bytes(item, &line);
     }
 }
 

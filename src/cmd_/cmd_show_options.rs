@@ -237,7 +237,7 @@ unsafe fn cmd_show_hooks_print_monitor(self_: *mut cmd, item: *mut cmdq_item, o:
         let line = format_expand(ft, template);
         format_free(ft);
 
-        cmdq_print!(item, "{}", _s(line));
+        cmdq_print_bytes(item, CStr::from_ptr(line.cast()).to_bytes());
         free_(line);
     }
 }
@@ -322,7 +322,7 @@ pub unsafe fn cmd_show_options_print(
         let line = format_expand(ft, template);
         format_free(ft);
 
-        cmdq_print!(item, "{}", _s(line));
+        cmdq_print_bytes(item, CStr::from_ptr(line.cast()).to_bytes());
         free_(line);
         free_(value);
     }

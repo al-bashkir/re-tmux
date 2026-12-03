@@ -329,7 +329,7 @@ pub unsafe fn cmd_set_option_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
                         cmdq_error!(item, "empty value");
                         break 'fail;
                     }
-                    options_set_string!(oo, &name, append, "{}", _s(value));
+                    options_set_string_cstr(oo, &name, append, value);
                     if std::ptr::eq(cmd_get_entry(self_), &CMD_SET_HOOK_ENTRY) {
                         hooks_add_event(&name);
                     }

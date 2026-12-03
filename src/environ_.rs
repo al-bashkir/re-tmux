@@ -58,12 +58,11 @@ pub unsafe fn environ_copy(srcenv: *mut environ, dstenv: *mut environ) {
     unsafe {
         for envent in rb_foreach(srcenv).map(NonNull::as_ptr) {
             if let Some(value) = (*envent).value {
-                environ_set!(
+                environ_set_cstr(
                     dstenv,
                     (*envent).name.unwrap().as_ptr(),
                     (*envent).flags,
-                    "{}",
-                    _s(value.as_ptr()),
+                    value.as_ptr(),
                 );
             } else {
                 environ_clear(dstenv, transmute_ptr((*envent).name));
@@ -97,10 +96,22 @@ pub unsafe fn environ_set_(
     args: std::fmt::Arguments,
 ) {
     unsafe {
-        let mut envent = environ_find(env, name);
         let mut s = args.to_string();
         s.push('\0');
-        let s = NonNull::new(s.leak().as_mut_ptr().cast());
+        environ_set_cstr(env, name, flags, s.as_ptr());
+    }
+}
+
+/// Set a variable from a C string, keeping its bytes as they are.
+pub unsafe fn environ_set_cstr(
+    env: *mut environ,
+    name: *const u8,
+    flags: environ_flags,
+    value: *const u8,
+) {
+    unsafe {
+        let mut envent = environ_find(env, name);
+        let s = Some(xstrdup(value));
 
         if !envent.is_null() {
             (*envent).flags = flags;
@@ -147,7 +158,7 @@ pub unsafe fn environ_put(env: *mut environ, var: *const u8, flags: environ_flag
         let name: *mut u8 = xstrdup(var).cast().as_ptr();
         *name.add(libc::strcspn(name, c!("="))) = b'\0';
 
-        environ_set!(env, name, flags, "{}", _s(value));
+        environ_set_cstr(env, name, flags, value);
         free_(name);
     }
 }

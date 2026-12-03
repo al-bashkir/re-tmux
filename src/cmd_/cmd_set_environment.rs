@@ -99,9 +99,9 @@ unsafe fn cmd_set_environment_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd
                 }
 
                 if args_has(args, 'h') {
-                    environ_set!(env, name, ENVIRON_HIDDEN, "{}", _s(value));
+                    environ_set_cstr(env, name, ENVIRON_HIDDEN, value);
                 } else {
-                    environ_set!(env, name, environ_flags::empty(), "{}", _s(value));
+                    environ_set_cstr(env, name, environ_flags::empty(), value);
                 }
             }
         }
