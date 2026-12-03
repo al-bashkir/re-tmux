@@ -753,7 +753,7 @@ unsafe fn redraw_mark_pane_borders(
         } else {
             mark_right = right <= w_sx;
             mark_bottom = bottom <= w_sy;
-            if pane_status == pane_status::PANE_STATUS_TOP as i32 {
+            if pane_status == pane_status::PANE_STATUS_TOP as i32 && bottom < w_sy {
                 mark_bottom = false;
             } else if pane_status == pane_status::PANE_STATUS_BOTTOM as i32 {
                 mark_top = false;
