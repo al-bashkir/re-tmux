@@ -243,7 +243,7 @@ mod tests {
 
     #[test]
     fn sinks_run_in_order_and_by_name() {
-        let a = events_add_sink("x", cb_say, 1 as *mut c_void);
+        let a = events_add_sink("x", cb_say, std::ptr::dangling_mut::<c_void>());
         let b = events_add_sink("x", cb_say, 2 as *mut c_void);
         let c = events_add_sink("y", cb_say, 3 as *mut c_void);
         fire("x");
@@ -259,7 +259,7 @@ mod tests {
             events_remove_sink(c);
             events_remove_sink(null_mut());
         }
-        assert!(EVENTS_SINKS.with_borrow(|sinks| sinks.is_empty()));
+        assert!(EVENTS_SINKS.with_borrow(std::vec::Vec::is_empty));
     }
 
     /// Adds a sink while the event is dispatched.
@@ -283,7 +283,7 @@ mod tests {
             assert_eq!(log(), ["x/x/9"]);
             events_remove_sink(added);
         }
-        assert!(EVENTS_SINKS.with_borrow(|sinks| sinks.is_empty()));
+        assert!(EVENTS_SINKS.with_borrow(std::vec::Vec::is_empty));
     }
 
     /// Removes the sink that the place in data has, while the event is dispatched.
@@ -300,10 +300,10 @@ mod tests {
         fire("x");
         // The victim ran before the remover removed it.
         assert_eq!(log(), ["x/x/5", "remove"]);
-        assert_eq!(EVENTS_SINKS.with_borrow(|sinks| sinks.len()), 1);
+        assert_eq!(EVENTS_SINKS.with_borrow(std::vec::Vec::len), 1);
         // SAFETY: the sink is valid and no event is dispatched.
         unsafe { events_remove_sink(remover) };
-        assert_eq!(EVENTS_SINKS.with_borrow(|sinks| sinks.len()), 0);
+        assert_eq!(EVENTS_SINKS.with_borrow(std::vec::Vec::len), 0);
     }
 
     #[test]
@@ -313,10 +313,10 @@ mod tests {
         victim.set(events_add_sink("x", cb_say, 7 as *mut c_void));
         fire("x");
         assert_eq!(log(), ["remove"]);
-        assert_eq!(EVENTS_SINKS.with_borrow(|sinks| sinks.len()), 1);
+        assert_eq!(EVENTS_SINKS.with_borrow(std::vec::Vec::len), 1);
         // SAFETY: the sink is valid and no event is dispatched.
         unsafe { events_remove_sink(remover) };
-        assert_eq!(EVENTS_SINKS.with_borrow(|sinks| sinks.len()), 0);
+        assert_eq!(EVENTS_SINKS.with_borrow(std::vec::Vec::len), 0);
     }
 
     /// Fires an event inside the event.
@@ -336,6 +336,6 @@ mod tests {
             events_remove_sink(a);
             events_remove_sink(b);
         }
-        assert_eq!(EVENTS_SINKS.with_borrow(|sinks| sinks.len()), 0);
+        assert_eq!(EVENTS_SINKS.with_borrow(std::vec::Vec::len), 0);
     }
 }

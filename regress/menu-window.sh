@@ -1,5 +1,7 @@
 #!/bin/sh
 
+. ./regress-common.inc
+
 # A menu belongs to a window, not to the client that opened it: display-menu
 # does not wait for the menu, a new menu replaces the open one, the menu is
 # hidden while another window is shown and every client that shows the window
@@ -71,11 +73,11 @@ $TMUX2 capture-pane -p | sed -n 2p | grep -q 'Item0' || fail "large menu not at 
 $TMUX2 send-keys Escape
 sleep 1
 $TMUX2 capture-pane -p | grep -q 'Item0' && fail "large menu not closed"
-$TMUX2 kill-server
+stop_server $TMUX2
 
 # The menu of a mode opens next to the pane of the mode: choose-tree in the
 # right pane, right button on its first line.
-$TMUX kill-server 2>/dev/null
+stop_server $TMUX
 sleep 1
 $TMUX new -d -x60 -y20 cat || exit 1
 $TMUX set -g status off || exit 1

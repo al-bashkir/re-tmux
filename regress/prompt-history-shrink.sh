@@ -3,6 +3,8 @@
 # The history of the prompts is shared by the clients. When it shrinks under a
 # prompt that has walked back in it (the history is cleared and another client
 # adds one line), Up and Down must not read outside the list.
+# Fails on tmux 3.8 on purpose: C reads outside the list (the index wraps) and
+# the server stops.
 
 PATH=/bin:/usr/bin
 TERM=screen

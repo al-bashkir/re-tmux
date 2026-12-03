@@ -1058,7 +1058,6 @@ pub unsafe fn cmd_find_target(
         }
 
         // The current window or active pane of the client.
-        #[allow(clippy::literal_string_with_formatting_args)]
         const CURRENT_TARGETS: [&str; 3] = ["@", "{active}", "{current}"];
         if CURRENT_TARGETS.contains(&target) {
             let c = cmdq_get_client(item);

@@ -1,5 +1,7 @@
 #!/bin/sh
 
+. ./regress-common.inc
+
 # New panes get COLORTERM=truecolor. A client sends its COLORTERM to the
 # server, which logs it when it creates the terminal for the client.
 
@@ -22,7 +24,7 @@ fail() { echo "$1"; exit 1; }
 $TMUX new -d -x40 -y10 "echo \$COLORTERM >$TMP; sleep 100" || exit 1
 sleep 1
 [ "$(cat $TMP)" = truecolor ] || fail "pane COLORTERM: '$(cat $TMP)'"
-$TMUX kill-server
+stop_server $TMUX
 
 # The client environment, from a pane of the outer server.
 cd $DIR || exit 1
@@ -31,6 +33,6 @@ $TMUX new -d -x40 -y10 "env COLORTERM=24bit $TEST_TMUX -f/dev/null -Ltest2 attac
 sleep 1
 $TMUX kill-server
 $TMUX2 kill-server
-grep -q ' COLORTERM=24bit$' $DIR/tmux-server-*.log || fail "no COLORTERM in the log"
+grep -q ' COLORTERM=24bit\( \[[^]]*\]\)\?$' $DIR/tmux-server-*.log || fail "no COLORTERM in the log"
 
 exit 0

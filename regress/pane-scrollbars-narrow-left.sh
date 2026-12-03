@@ -1,5 +1,7 @@
 #!/bin/sh
 
+. ./regress-common.inc
+
 # A left scrollbar with a pad must leave PANE_MINIMUM columns for the pane
 # (the pad counts), and a pane-scrollbars-style that sets only some of the
 # parameters keeps the others from the default of the option (bg=black,
@@ -24,7 +26,7 @@ $TMUX set -wg pane-scrollbars on || exit 1
 $TMUX set -wg pane-scrollbars-position left || exit 1
 $TMUX set -wg pane-scrollbars-style 'bg=red,width=2,pad=1' || exit 1
 [ "$(geom :.0)" = "1 2" ] || fail "narrow left: $(geom :.0)"
-$TMUX kill-server
+stop_server $TMUX
 
 # A style with only fg and width: the other colour comes from the default of
 # the option, so the slider cell has a foreground colour set before the red

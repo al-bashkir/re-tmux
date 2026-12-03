@@ -4,6 +4,8 @@
 # session that owns a linked window is killed while the mode is up, then the
 # window is resized (the mode draws again) and a key picks a pane. The server
 # runs with freed memory filled, so a read of the gone session shows.
+# Fails on tmux 3.8 on purpose: C keeps a plain pointer to the session and the
+# server stops (tmux fixed it after 3.8 in 5d3e0587).
 
 PATH=/bin:/usr/bin
 TERM=screen

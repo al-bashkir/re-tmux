@@ -267,7 +267,8 @@ macro_rules! env_or {
         }
     };
 }
-const TMUX_VERSION: &str = env_or!("TMUX_VERSION", env!("CARGO_PKG_VERSION"));
+// The tmux version tmux-rs matches (not the crate version): plugins and scripts check it.
+const TMUX_VERSION: &str = env_or!("TMUX_VERSION", "3.8");
 const TMUX_CONF: &str = env_or!(
     "TMUX_CONF",
     "/etc/tmux.conf:~/.tmux.conf:$XDG_CONFIG_HOME/tmux/tmux.conf:~/.config/tmux/tmux.conf"
@@ -276,7 +277,7 @@ const TMUX_SOCK: &str = env_or!("TMUX_SOCK", "$TMUX_TMPDIR:/tmp/");
 /// Mode bits that must not be set on the socket directory (default o+rwx).
 const TMUX_SOCK_PERM: ::libc::mode_t = 7;
 const TMUX_TERM: &str = env_or!("TMUX_TERM", "screen");
-/// Whether the mouse option is on by default (tmux builds with TMUX_MOUSE=1).
+/// Whether the mouse option is on by default (tmux builds with `TMUX_MOUSE=1`).
 const TMUX_MOUSE: i64 = 1;
 const TMUX_LOCK_CMD: &str = env_or!("TMUX_LOCK_CMD", "lock -np");
 
@@ -814,12 +815,8 @@ enum cell_type {
 }
 
 /// Cell borders.
-const CELL_BORDERS: [u8; 13] = [
-    b' ', b'x', b'q', b'l', b'k', b'm', b'j', b'w', b'v', b't', b'u', b'n', b'~',
-];
-const SIMPLE_BORDERS: [u8; 13] = [
-    b' ', b'|', b'-', b'+', b'+', b'+', b'+', b'+', b'+', b'+', b'+', b'+', b'.',
-];
+const CELL_BORDERS: [u8; 13] = *b" xqlkmjwvtun~";
+const SIMPLE_BORDERS: [u8; 13] = *b" |-+++++++++.";
 const PADDED_BORDERS: [u8; 13] = [b' '; 13];
 
 /// Grid cell data.
@@ -2502,7 +2499,7 @@ enum prompt_result {
     PROMPT_CLOSE,
 }
 
-/// What a key did in a prompt (the result of status_prompt_key), and why the input callback is
+/// What a key did in a prompt (the result of `status_prompt_key`), and why the input callback is
 /// called.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum prompt_key_result {
@@ -3112,6 +3109,15 @@ pub(crate) unsafe fn cstr_to_str_<'a>(ptr: *const u8) -> Option<Cow<'a, str>> {
 
         Some(String::from_utf8_lossy(bytes))
     }
+}
+
+/// The bytes of a C string, none for a null pointer.
+///
+/// # Safety
+/// `p` is null or a NUL-terminated string which lives as long as `'a`.
+pub(crate) unsafe fn cstr_bytes<'a>(p: *const u8) -> Option<&'a [u8]> {
+    // SAFETY: as the caller says.
+    (!p.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(p.cast()) }.to_bytes())
 }
 
 /// The raw bytes as an `OsStr`, for paths and environment values, which must

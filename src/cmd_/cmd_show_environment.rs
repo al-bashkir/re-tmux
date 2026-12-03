@@ -73,33 +73,39 @@ unsafe fn cmd_show_environment_print(
             return;
         }
 
+        // The name and the value are printed with their bytes as they are.
+        let name = CStr::from_ptr((*envent).name.unwrap().as_ptr().cast()).to_bytes();
+
         if !args_has(args, 's') {
+            let mut line = Vec::new();
             if let Some(value) = (*envent).value {
-                cmdq_print!(
-                    item,
-                    "{}={}",
-                    _s(transmute_ptr((*envent).name)),
-                    _s(value.as_ptr())
-                );
+                line.extend_from_slice(name);
+                line.push(b'=');
+                line.extend_from_slice(CStr::from_ptr(value.as_ptr().cast()).to_bytes());
             } else {
-                cmdq_print!(item, "-{}", _s(transmute_ptr((*envent).name)));
+                line.push(b'-');
+                line.extend_from_slice(name);
             }
+            cmdq_print_bytes(item, &line);
             return;
         }
 
+        let mut line = Vec::new();
         if (*envent).value.is_some() {
             let escaped = cmd_show_environment_escape(envent);
-            cmdq_print!(
-                item,
-                "{}=\"{}\"; export {};",
-                _s(transmute_ptr((*envent).name)),
-                _s(escaped),
-                _s(transmute_ptr((*envent).name)),
-            );
+            line.extend_from_slice(name);
+            line.extend_from_slice(b"=\"");
+            line.extend_from_slice(CStr::from_ptr(escaped.cast()).to_bytes());
+            line.extend_from_slice(b"\"; export ");
+            line.extend_from_slice(name);
+            line.push(b';');
             free_(escaped);
         } else {
-            cmdq_print!(item, "unset {};", _s(transmute_ptr((*envent).name)));
+            line.extend_from_slice(b"unset ");
+            line.extend_from_slice(name);
+            line.push(b';');
         }
+        cmdq_print_bytes(item, &line);
     }
 }
 
@@ -107,7 +113,6 @@ unsafe fn cmd_show_environment_exec(self_: *mut cmd, item: *mut cmdq_item) -> cm
     unsafe {
         let args = cmd_get_args(self_);
         let target = cmdq_get_target(item);
-        let env: *mut environ;
         let name = args_string(args, 0);
 
         let mut tflag = args_get_(args, 't');
@@ -116,8 +121,8 @@ unsafe fn cmd_show_environment_exec(self_: *mut cmd, item: *mut cmdq_item) -> cm
             return cmd_retval::CMD_RETURN_ERROR;
         }
 
-        if args_has(args, 'g') {
-            env = GLOBAL_ENVIRON;
+        let env: *mut environ = if args_has(args, 'g') {
+            GLOBAL_ENVIRON
         } else {
             if (*target).s.is_null() {
                 tflag = args_get_(args, 't');
@@ -128,8 +133,8 @@ unsafe fn cmd_show_environment_exec(self_: *mut cmd, item: *mut cmdq_item) -> cm
                 }
                 return cmd_retval::CMD_RETURN_ERROR;
             }
-            env = (*(*target).s).environ;
-        }
+            (*(*target).s).environ
+        };
 
         let mut envent;
         if !name.is_null() {

@@ -971,7 +971,7 @@ pub unsafe fn tty_term_string_s(term: *mut tty_term, code: tty_code_code, a: *co
 }
 
 /// Does the capability use the first and the second parameter and no other? C tmux gets the
-/// answer from tiparm_s, which refuses a string that uses any other number of parameters.
+/// answer from `tiparm_s`, which refuses a string that uses any other number of parameters.
 fn tty_term_uses_two_params(x: &[u8]) -> bool {
     let mut used = [false; 10];
     let mut i = 0;

@@ -20,7 +20,7 @@ use crate::options_::*;
 
 pub static mut STYLE_DEFAULT: style = style {
     gc: grid_cell::new(
-        utf8_data::new([b' '], 0, 1, 1),
+        utf8_data::new(*b" ", 0, 1, 1),
         grid_attr::empty(),
         grid_flag::empty(),
         8,

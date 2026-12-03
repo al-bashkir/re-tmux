@@ -344,6 +344,16 @@ pub unsafe fn check_name(name: *const u8) -> bool {
     unsafe { utf8_isvalid(name) }
 }
 
+/// Report "invalid WHAT name: NAME" for a name that `check_name` refused. NAME has its bytes as
+/// they are, which are not valid UTF-8.
+pub unsafe fn invalid_name_error(item: *mut cmdq_item, what: &str, name: *const u8) {
+    unsafe {
+        let mut msg = format!("invalid {what} name: ").into_bytes();
+        msg.extend_from_slice(CStr::from_ptr(name.cast()).to_bytes());
+        cmdq_error_bytes(item, &msg);
+    }
+}
+
 pub fn find_cwd() -> Option<PathBuf> {
     let cwd = std::env::current_dir().ok()?;
 
@@ -475,7 +485,7 @@ pub unsafe fn tmux_main(mut argc: i32, mut argv: *mut *mut u8, _env: *mut *mut u
                 }
                 b'h' => usage(0),
                 b'V' => {
-                    c_println!("tmux-rs {}", getversion());
+                    c_println!("tmux {}", getversion());
                     std::process::exit(0);
                 }
                 b'l' => flags |= client_flag::LOGIN,

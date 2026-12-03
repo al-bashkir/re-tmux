@@ -320,7 +320,7 @@ unsafe fn event_payload_item_print(value: &event_payload_value) -> Vec<u8> {
     unsafe {
         match value {
             event_payload_value::String(s) => s.as_bytes().to_vec(),
-            event_payload_value::Time(t) => format!("{}", i64::from(*t)).into_bytes(),
+            event_payload_value::Time(t) => format!("{}", (*t)).into_bytes(),
             event_payload_value::Int(n) => format!("{n}").into_bytes(),
             event_payload_value::Uint(n) => format!("{n}").into_bytes(),
             event_payload_value::Client(c) => {

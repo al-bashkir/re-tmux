@@ -1,5 +1,7 @@
 #!/bin/sh
 
+. ./regress-common.inc
+
 # The style of a menu and of a popup is evaluated again when they are drawn, so
 # a change of menu-style or popup-style shows in a menu or popup that is open.
 
@@ -30,8 +32,8 @@ $TMUX set -wg menu-style 'bg=blue'
 $TMUX refresh-client
 sleep 1
 line 3 | grep -q '44m' || fail "menu blue: $(line 3 | od -c | head -3)"
-$TMUX kill-server 2>/dev/null
-$TMUX2 kill-server 2>/dev/null
+stop_server $TMUX2
+stop_server $TMUX
 
 $TMUX new -d -x80 -y24 cat || exit 1
 $TMUX set -g status off

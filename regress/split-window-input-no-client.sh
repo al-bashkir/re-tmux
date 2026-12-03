@@ -2,7 +2,8 @@
 
 # split-window -I (and new-pane -I) from the configuration file, where there is
 # no client to read the input from, makes an empty pane and does not stop the
-# server.
+# server. Fails on tmux 3.8 on purpose: C reads the flags of the missing client
+# and the server stops.
 
 PATH=/bin:/usr/bin
 TERM=screen

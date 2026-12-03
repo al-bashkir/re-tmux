@@ -2,7 +2,9 @@
 
 # respawn-pane -E -k and respawn-window -E -k of a pane with a running process
 # keep the pane: when the old process has gone, the pane is still there, empty,
-# and can be respawned with a command again.
+# and can be respawned with a command again. Fails on tmux 3.8 on purpose: C
+# keeps the pid of the old process, so the empty pane is destroyed when that
+# process exits (a kept difference).
 
 PATH=/bin:/usr/bin
 TERM=screen

@@ -3,6 +3,8 @@
 # The pane that a menu was opened for is killed while the menu is open. The
 # menu stays open and is drawn again, and the server does not stop. The
 # server fills freed memory, so a use of the pane shows.
+# Fails on tmux 3.8 on purpose: C uses the freed pane and the server stops
+# (tmux fixed it after 3.8 in 5bfa83d1).
 
 PATH=/bin:/usr/bin
 TERM=screen

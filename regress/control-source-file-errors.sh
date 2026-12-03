@@ -1,5 +1,7 @@
 #!/bin/sh
 
+. ./regress-common.inc
+
 # In control mode the errors of source-file are %config-error lines and -v
 # prints nothing.
 
@@ -23,7 +25,7 @@ grep -q "^%config-error $D/f.conf:2: unknown command: bogus-command\$" "$D/out" 
 grep -q "set-option" "$D/out" && { echo "verbose output"; cat "$D/out"; exit 1; }
 
 # There is no client while the configuration file of the server is read.
-$TMUX kill-server 2>/dev/null
+stop_server $TMUX
 echo "source-file -v $D/f.conf" >"$D/boot.conf"
 $TMUX -f"$D/boot.conf" new -d "sleep 5" || exit 1
 $TMUX has || exit 1

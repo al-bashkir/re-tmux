@@ -1039,26 +1039,38 @@ pub unsafe fn options_set_string_(
     args: std::fmt::Arguments,
 ) -> *mut options_entry {
     unsafe {
-        let mut separator = c!("");
-        let value: *mut u8;
+        let mut s = args.to_string().into_bytes();
+        s.push(b'\0');
+        options_set_string_cstr(oo, name, append, s.as_ptr())
+    }
+}
 
-        let mut s = args.to_string();
-        s.push('\0');
-        let s = s.leak().as_mut_ptr().cast();
+/// Set a string option from a C string, keeping its bytes as they are.
+pub unsafe fn options_set_string_cstr(
+    oo: *mut options,
+    name: &str,
+    append: bool,
+    new: *const u8,
+) -> *mut options_entry {
+    unsafe {
+        let mut separator = c!("");
 
         let mut o = options_get_only(oo, name);
-        if !o.is_null() && append && OPTIONS_IS_STRING(o) {
+        let value = if !o.is_null() && append && OPTIONS_IS_STRING(o) {
             if !name.starts_with('@') {
                 separator = (*(*o).tableentry).separator;
                 if separator.is_null() {
                     separator = c!("");
                 }
             }
-            value = format_nul!("{}{}{}", _s((*o).value.string), _s(separator), _s(s),);
-            free_(s);
+            let mut joined = CStr::from_ptr((*o).value.string.cast()).to_bytes().to_vec();
+            joined.extend_from_slice(CStr::from_ptr(separator.cast()).to_bytes());
+            joined.extend_from_slice(CStr::from_ptr(new.cast()).to_bytes());
+            joined.push(b'\0');
+            xstrdup(joined.as_ptr()).as_ptr()
         } else {
-            value = s;
-        }
+            xstrdup(new).as_ptr()
+        };
 
         if o.is_null() && name.starts_with('@') {
             o = options_add(oo, name);
@@ -1449,31 +1461,31 @@ pub unsafe fn options_from_string(
         match type_ {
             options_table_type::OPTIONS_TABLE_STRING => {
                 old = xstrdup(options_get_string(oo, name)).as_ptr();
-                options_set_string!(oo, name, append, "{}", _s(value));
+                options_set_string_cstr(oo, name, append, value);
 
                 new = options_get_string(oo, name);
                 if let Err(err) = options_from_string_check(oe, new) {
-                    options_set_string!(oo, name, false, "{}", _s(old));
+                    options_set_string_cstr(oo, name, false, old);
                     free_(old);
                     return Err(err);
                 }
                 free_(old);
-                return Ok(());
+                Ok(())
             }
 
             options_table_type::OPTIONS_TABLE_NUMBER => {
                 match strtonum(value, (*oe).minimum as i64, (*oe).maximum as i64) {
                     Ok(number) => {
                         options_set_number(oo, name, number);
-                        return Ok(());
+                        Ok(())
                     }
                     Err(errstr) => {
-                        return Err(CString::new(format!(
+                        Err(CString::new(format!(
                             "value is {}: {}",
                             _s(errstr.as_ptr()),
                             _s(value)
                         ))
-                        .unwrap());
+                        .unwrap())
                     }
                 }
             }
@@ -1484,7 +1496,7 @@ pub unsafe fn options_from_string(
                     return Err(CString::new(format!("bad key: {}", _s(value))).unwrap());
                 }
                 options_set_number(oo, name, key as i64);
-                return Ok(());
+                Ok(())
             }
 
             options_table_type::OPTIONS_TABLE_COLOUR => {
@@ -1493,15 +1505,15 @@ pub unsafe fn options_from_string(
                     return Err(CString::new(format!("bad colour: {}", _s(value))).unwrap());
                 }
                 options_set_number(oo, name, number);
-                return Ok(());
+                Ok(())
             }
 
             options_table_type::OPTIONS_TABLE_FLAG => {
-                return options_from_string_flag(oo, name, value);
+                options_from_string_flag(oo, name, value)
             }
 
             options_table_type::OPTIONS_TABLE_CHOICE => {
-                return options_from_string_choice(oe, oo, name, value);
+                options_from_string_choice(oe, oo, name, value)
             }
 
             options_table_type::OPTIONS_TABLE_COMMAND => {

@@ -107,9 +107,9 @@ unsafe fn cmd_new_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
             // check_name has seen that a name is valid UTF-8, so clean_name gives a name.
             tmp = args_get_(args, 'n');
             if !tmp.is_null() {
-                ename = format_single(item, &cstr_to_str(tmp), c, null_mut(), null_mut(), null_mut());
+                ename = format_single_cstr(item, tmp, c, null_mut(), null_mut(), null_mut());
                 if !check_name(ename) {
-                    cmdq_error!(item, "invalid window name: {}", _s(ename));
+                    invalid_name_error(item, "window", ename);
                     free_(ename);
                     return cmd_retval::CMD_RETURN_ERROR;
                 }
@@ -119,9 +119,9 @@ unsafe fn cmd_new_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
             let mut sname = None;
             tmp = args_get_(args, 's');
             if !tmp.is_null() {
-                ename = format_single(item, &cstr_to_str(tmp), c, null_mut(), null_mut(), null_mut());
+                ename = format_single_cstr(item, tmp, c, null_mut(), null_mut(), null_mut());
                 if !check_name(ename) {
-                    cmdq_error!(item, "invalid session name: {}", _s(ename));
+                    invalid_name_error(item, "session", ename);
                     free_(ename);
                     break 'fail;
                 }
@@ -171,7 +171,7 @@ unsafe fn cmd_new_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
                     prefix = xstrdup__(&(*groupwith).name);
                 } else {
                     if !check_name(group) {
-                        cmdq_error!(item, "invalid session group name: {}", _s(group));
+                        invalid_name_error(item, "session group", group);
                         break 'fail;
                     }
                     prefix = xstrdup__(&clean_name(group, false).unwrap_or_default());

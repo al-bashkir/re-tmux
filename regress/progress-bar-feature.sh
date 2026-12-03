@@ -1,5 +1,7 @@
 #!/bin/sh
 
+. ./regress-common.inc
+
 # The terminal feature "progressbar" lets the client pass the OSC 9;4 progress
 # bar of the active pane to the outside terminal. Without the feature nothing
 # is passed on. The outer server sees the sequence as its own pane's progress.
@@ -34,8 +36,8 @@ state=$($TMUX2 display -p '#{pane_pb_state} #{pane_pb_progress}')
 [ "$state" = "normal 42" ] || fail "after select-pane: $state"
 
 # Without the feature the outside terminal gets nothing.
-$TMUX kill-server 2>/dev/null
-$TMUX2 kill-server 2>/dev/null
+stop_server $TMUX2
+stop_server $TMUX
 $TMUX -f/dev/null new -d -x40 -y10 -- sh -c "printf '\\033]9;4;1;42\\033\\\\'; sleep 100" || exit 1
 $TMUX2 -f/dev/null new -d -x40 -y10 "env TERM=xterm-256color $TMUX -u attach" || exit 1
 sleep 1

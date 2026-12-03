@@ -3,6 +3,8 @@
 # A key of a menu runs a function that destroys the window of the menu (the
 # Cancel item of the menu of choose-tree -k kills the window). The server does
 # not stop. The server fills freed memory, so a use of the window shows.
+# Fails on tmux 3.8 on purpose: C uses the freed window and the server stops
+# (tmux fixed it after 3.8 in 4054188d).
 
 PATH=/bin:/usr/bin
 TERM=screen

@@ -1,7 +1,8 @@
 #!/bin/sh
 
 # show-buffer in a config file runs without a client; it must not crash
-# the server.
+# the server. Fails on tmux 3.8 on purpose: C reads the session of the missing
+# client and the server stops.
 
 PATH=/bin:/usr/bin
 TERM=screen

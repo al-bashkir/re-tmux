@@ -1,7 +1,11 @@
 #!/bin/sh
 
+. ./regress-common.inc
+
 # With remain-on-exit key, a key typed by a read-only client does not close
 # the exited pane; a key typed by a normal client does.
+# Fails on tmux 3.8 on purpose: C 3.8 lets the key of a read-only client close
+# the pane (reported as tmux/tmux#5958).
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -29,7 +33,7 @@ sleep 1
 $TMUX2 send-keys x
 sleep 1
 [ "$(panes)" -eq 2 ] || fail "a read-only client closed the pane"
-$TMUX2 kill-server
+stop_server $TMUX2
 
 # A normal client.
 $TMUX2 new -d -x40 -y10 "env -u TMUX TERM=xterm-256color $TMUX attach" || exit 1

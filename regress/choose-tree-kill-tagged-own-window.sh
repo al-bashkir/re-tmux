@@ -2,7 +2,8 @@
 
 # choose-tree with its own pane tagged before another pane: X y. Killing the
 # own pane frees the mode while mode_tree_each_tagged walks the lines of the
-# tree. The server must stay alive.
+# tree. The server must stay alive. Fails on tmux 3.8 on purpose: C goes on
+# with the freed lines and the server stops.
 
 PATH=/bin:/usr/bin
 TERM=screen

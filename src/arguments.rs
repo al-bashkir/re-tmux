@@ -886,8 +886,7 @@ pub unsafe fn args_make_commands_free(state: *mut args_command_state) {
             (*state)
                 .pi
                 .file
-                .map(str::as_ptr)
-                .unwrap_or_default()
+                .map_or_default(str::as_ptr)
                 .cast_mut(),
         ); // TODO casting away const
         free_((*state).cmd);

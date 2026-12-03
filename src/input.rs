@@ -1124,7 +1124,7 @@ pub unsafe fn input_set_state(ictx: *mut input_ctx, itr: *const input_transition
             exit(ictx);
         }
 
-        (*ictx).state = (*itr).state.map(|e| &raw const *e).unwrap_or_default();
+        (*ictx).state = (*itr).state.map_or_default(|e| &raw const *e);
 
         if let Some(enter) = (*(*ictx).state).enter {
             enter(ictx);
@@ -1183,7 +1183,7 @@ fn input_parse(ictx: *mut input_ctx, buf: *const u8, len: usize) {
 
             // And switch state, if necessary.
             if itr.as_ref().unwrap().state.is_some() {
-                input_set_state(ictx, itr.map(|e| &raw const *e).unwrap_or_default());
+                input_set_state(ictx, itr.map_or_default(|e| &raw const *e));
             }
 
             // If not in ground state, save input.
@@ -2476,10 +2476,8 @@ unsafe fn input_csi_dispatch_sgr_colon(ictx: *mut input_ctx, mut i: u32) {
                     }
                 }
             }
-            5 => {
-                if n >= 3 {
-                    input_csi_dispatch_sgr_256_do(ictx, p[0], p[2]);
-                }
+            5 if n >= 3 => {
+                input_csi_dispatch_sgr_256_do(ictx, p[0], p[2]);
             }
             _ => (),
         }

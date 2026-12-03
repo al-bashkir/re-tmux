@@ -1,5 +1,7 @@
 #!/bin/sh
 
+. ./regress-common.inc
+
 # A terminal whose Ms capability does not use both of its parameters (%p1 for
 # the clipboard name, %p2 for the data) cannot set the clipboard: tmux ignores
 # the capability and the info view of choose-client says "unavailable: [Ms]
@@ -12,16 +14,16 @@ TERM=screen
 [ -z "$TEST_TMUX" ] && TEST_TMUX=$(readlink -f ../tmux)
 TMUX="$TEST_TMUX -f/dev/null -Ltest"
 TMUX2="${OUTER_TMUX:-$TEST_TMUX} -f/dev/null -Ltest2"
-$TMUX kill-server 2>/dev/null
-$TMUX2 kill-server 2>/dev/null
 
-fail() { echo "$1"; $TMUX2 capture-pane -p -t a; $TMUX kill-server 2>/dev/null; $TMUX2 kill-server 2>/dev/null; exit 1; }
+stop() { stop_server $TMUX2; stop_server $TMUX; }
+stop
+
+fail() { echo "$1"; $TMUX2 capture-pane -p -t a; stop; exit 1; }
 
 # run_case OVERRIDE: attach a client with the override for Ms (an empty
 # override leaves the Ms of the terminal) and show the info view of the client.
 run_case() {
-	$TMUX kill-server 2>/dev/null
-	$TMUX2 kill-server 2>/dev/null
+	stop
 	$TMUX new -d -x100 -y60 -s main cat || exit 1
 	$TMUX set -g status off || exit 1
 	[ -z "$1" ] || $TMUX set -ga terminal-overrides ",xterm-256color:$1" || exit 1
@@ -55,6 +57,5 @@ run_case 'Ms@'
 [ "$(count 'unavailable: \[Ms\] missing')" = 2 ] || fail "removed: not missing"
 [ "$(count 'unavailable: \[Ms\] invalid')" = 0 ] || fail "removed: invalid"
 
-$TMUX kill-server 2>/dev/null
-$TMUX2 kill-server 2>/dev/null
+stop
 exit 0

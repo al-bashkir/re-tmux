@@ -1370,8 +1370,7 @@ pub unsafe fn format_cb_mouse_hyperlink(ft: *mut format_tree) -> format_table_ty
         }
         let gd = (*wp.as_ptr()).base.grid;
         format_grid_hyperlink(gd, x, (*gd).hsize + y, (*wp.as_ptr()).screen)
-            .map(Into::into)
-            .unwrap_or_default()
+            .map_or_default(Into::into)
     }
 }
 
@@ -1433,17 +1432,13 @@ pub unsafe fn format_cb_mouse_status_range(ft: *mut format_tree) -> format_table
             return format_table_type::None;
         }
 
-        let x;
-        let y;
-        if (*ft).m.statusat == 0 && (*ft).m.y < (*ft).m.statuslines {
-            x = (*ft).m.x;
-            y = (*ft).m.y;
+        let (x, y) = if (*ft).m.statusat == 0 && (*ft).m.y < (*ft).m.statuslines {
+            ((*ft).m.x, (*ft).m.y)
         } else if (*ft).m.statusat > 0 && (*ft).m.y >= (*ft).m.statusat as u32 {
-            x = (*ft).m.x;
-            y = (*ft).m.y - (*ft).m.statusat as u32;
+            ((*ft).m.x, (*ft).m.y - (*ft).m.statusat as u32)
         } else {
             return format_table_type::None;
-        }
+        };
 
         let sr = status_get_range((*ft).c, x, y);
         if sr.is_null() {
@@ -3118,6 +3113,12 @@ pub fn format_cb_version(_ft: *mut format_tree) -> format_table_type {
     getversion().into()
 }
 
+/// Callback for `tmux_rs_version`: the tmux-rs build version (a tmux-rs extra;
+/// `version` gives the tmux version that tmux-rs matches).
+pub fn format_cb_tmux_rs_version(_ft: *mut format_tree) -> format_table_type {
+    env!("CARGO_PKG_VERSION").into()
+}
+
 /// Callback for `sixel_support`.
 pub fn format_cb_sixel_support(_ft: *mut format_tree) -> format_table_type {
     if cfg!(feature = "sixel") { "1" } else { "0" }.into()
@@ -3875,6 +3876,7 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("socket_path", format_cb_socket_path),
     format_table_entry::new("start_time", format_cb_start_time),
     format_table_entry::new("synchronized_output_flag", format_cb_synchronized_output_flag),
+    format_table_entry::new("tmux_rs_version", format_cb_tmux_rs_version),
     format_table_entry::new("tree_mode_format", format_cb_tree_mode_format),
     format_table_entry::new("uid", format_cb_uid),
     format_table_entry::new("user", format_cb_user),
@@ -4689,7 +4691,7 @@ pub unsafe fn format_build_modifiers(
         let mut end: *const u8;
         let mut list: *mut format_modifier = null_mut();
 
-        let mut last: [u8; 4] = [b'X', b';', b':', b'\0'];
+        let mut last: [u8; 4] = *b"X;:\0";
         let last: *mut u8 = last.as_mut_ptr();
 
         // char c, last[] = "X;:", **argv, *value;
@@ -5623,30 +5625,28 @@ pub unsafe fn format_replace_expression(
                 LessThanEqual,
             }
 
-            let operator;
-
-            if streq_(*(*mexp).argv, "+") {
-                operator = Operator::Add;
+            let operator = if streq_(*(*mexp).argv, "+") {
+                Operator::Add
             } else if streq_(*(*mexp).argv, "-") {
-                operator = Operator::Subtract;
+                Operator::Subtract
             } else if streq_(*(*mexp).argv, "*") {
-                operator = Operator::Multiply;
+                Operator::Multiply
             } else if streq_(*(*mexp).argv, "/") {
-                operator = Operator::Divide;
+                Operator::Divide
             } else if streq_(*(*mexp).argv, "%") || streq_(*(*mexp).argv, "m") {
-                operator = Operator::Modulus;
+                Operator::Modulus
             } else if streq_(*(*mexp).argv, "==") {
-                operator = Operator::Equal;
+                Operator::Equal
             } else if streq_(*(*mexp).argv, "!=") {
-                operator = Operator::NotEqual;
+                Operator::NotEqual
             } else if streq_(*(*mexp).argv, ">") {
-                operator = Operator::GreaterThan;
+                Operator::GreaterThan
             } else if streq_(*(*mexp).argv, "<") {
-                operator = Operator::LessThan;
+                Operator::LessThan
             } else if streq_(*(*mexp).argv, ">=") {
-                operator = Operator::GreaterThanEqual;
+                Operator::GreaterThanEqual
             } else if streq_(*(*mexp).argv, "<=") {
-                operator = Operator::LessThanEqual;
+                Operator::LessThanEqual
             } else {
                 format_log1!(
                     es,
@@ -5655,7 +5655,7 @@ pub unsafe fn format_replace_expression(
                     _s(*(*mexp).argv),
                 );
                 break 'fail;
-            }
+            };
 
             // The second argument may be flags.
             if argc >= 2 && !strchr(*(*mexp).argv.add(1), b'f' as i32).is_null() {
@@ -6853,10 +6853,24 @@ pub unsafe fn format_single(
     wp: *mut window_pane,
 ) -> *mut u8 {
     unsafe {
-        let ft = format_create_defaults(item, c, s, wl, wp);
         let fmt = CString::new(fmt).unwrap(); // TODO shim to not have to rewrite
                                                        // format_expand now, remove later
-        let expanded: *mut u8 = format_expand(ft, fmt.as_ptr().cast());
+        format_single_cstr(item, fmt.as_ptr().cast(), c, s, wl, wp)
+    }
+}
+
+/// Expand a single C string. The bytes that are not valid UTF-8 stay as they are.
+pub unsafe fn format_single_cstr(
+    item: *mut cmdq_item,
+    fmt: *const u8,
+    c: *mut client,
+    s: *mut session,
+    wl: *mut winlink,
+    wp: *mut window_pane,
+) -> *mut u8 {
+    unsafe {
+        let ft = format_create_defaults(item, c, s, wl, wp);
+        let expanded: *mut u8 = format_expand(ft, fmt);
         format_free(ft);
         expanded
     }
@@ -6876,8 +6890,9 @@ pub unsafe fn format_single_from_state(
 pub unsafe fn format_single_from_target(item: *mut cmdq_item, fmt: *const u8) -> *mut u8 {
     unsafe {
         let tc = cmdq_get_target_client(item);
+        let fs = cmdq_get_target(item);
 
-        format_single_from_state(item, &cstr_to_str(fmt), tc, cmdq_get_target(item))
+        format_single_cstr(item, fmt, tc, (*fs).s, (*fs).wl, (*fs).wp)
     }
 }
 

@@ -1948,18 +1948,17 @@ unsafe fn server_client_handle_key0(
                     .intersects(window_pane_flags::PANE_CAPTUREALLKEYS)
                 && tailq_empty(&raw mut (*capture).modes)
                 && !KEYC_IS_MOUSE((*event).key)
+                && !(*capture).flags.intersects(window_pane_flags::PANE_EXITED)
             {
-                if !(*capture).flags.intersects(window_pane_flags::PANE_EXITED) {
-                    window_pane_key(
-                        capture,
-                        c,
-                        s,
-                        (*s).curw,
-                        (*event).key,
-                        &raw mut (*event).m,
-                    );
-                    return 0;
-                }
+                window_pane_key(
+                    capture,
+                    c,
+                    s,
+                    (*s).curw,
+                    (*event).key,
+                    &raw mut (*event).m,
+                );
+                return 0;
             }
 
             if server_client_handle_menu_key(c, event) {
@@ -3622,10 +3621,11 @@ pub unsafe fn server_client_print(c: *mut client, parse: i32, evb: *mut evbuffer
             } else if size == 0 {
                 msg = c!("").cast_mut();
             } else {
-                msg = EVBUFFER_DATA(evb).cast();
-                if *msg.add(size - 1) != b'\0' {
+                if *EVBUFFER_DATA(evb).add(size - 1) != b'\0' {
                     evbuffer_add(evb, c!("").cast(), 1);
                 }
+                // Read the data after the add, which can move it.
+                msg = EVBUFFER_DATA(evb).cast();
             }
             log_debug!("server_client_print: {}", _s(msg));
 
@@ -3642,10 +3642,15 @@ pub unsafe fn server_client_print(c: *mut client, parse: i32, evb: *mut evbuffer
                         file_print!(c, "{}\n", _s(sanitized));
                     }
                     free_(sanitized);
-                } else if (*c).flags.intersects(client_flag::CONTROL) {
-                    control_write!(c, "{}", _s(msg));
                 } else {
-                    file_print!(c, "{}\n", _s(msg));
+                    // SAFETY: msg is NUL-terminated (checked above) and the bytes are written as they are.
+                    let mut line = CStr::from_ptr(msg.cast()).to_bytes().to_vec();
+                    if (*c).flags.intersects(client_flag::CONTROL) {
+                        control_write_bytes(c, &line);
+                    } else {
+                        line.push(b'\n');
+                        file_print_buffer(c, line.as_mut_ptr().cast(), line.len());
+                    }
                 }
                 break 'out;
             }

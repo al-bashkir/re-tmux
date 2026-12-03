@@ -1,5 +1,7 @@
 #!/bin/sh
 
+. ./regress-common.inc
+
 # OSC 133 from a program in a pane sets the formats pane_last_output_time
 # (any output), pane_last_prompt_time (A), pane_command_start_time,
 # pane_command_running and pane_command_duration (C), and
@@ -22,7 +24,7 @@ F='#{pane_command_running}|#{pane_command_status}|#{?pane_command_start_time,S,-
 # $1: name, $2: printf text, $3: wanted formats (unset: no check, only that the
 # server answers).
 run() {
-	$TMUX kill-server 2>/dev/null
+	stop_server $TMUX
 	sleep 0.2
 	$TMUX new -d -x40 -y5 "printf '$2'; sleep 100" || fail "$1: new"
 	sleep 0.5
@@ -81,7 +83,7 @@ done
 
 # A command that runs for a while: the duration of a finished command is the
 # time between C and D, and it does not grow.
-$TMUX kill-server 2>/dev/null
+stop_server $TMUX
 sleep 0.2
 $TMUX new -d -x40 -y5 "printf '\\033]133;C\\007'; sleep 2; printf '\\033]133;D;0\\007'; sleep 100" || fail "duration: new"
 sleep 0.5
