@@ -3118,6 +3118,12 @@ pub fn format_cb_version(_ft: *mut format_tree) -> format_table_type {
     getversion().into()
 }
 
+/// Callback for tmux_rs_version: the tmux-rs build version (a tmux-rs extra;
+/// version gives the tmux version that tmux-rs matches).
+pub fn format_cb_tmux_rs_version(_ft: *mut format_tree) -> format_table_type {
+    env!("CARGO_PKG_VERSION").into()
+}
+
 /// Callback for `sixel_support`.
 pub fn format_cb_sixel_support(_ft: *mut format_tree) -> format_table_type {
     if cfg!(feature = "sixel") { "1" } else { "0" }.into()
@@ -3875,6 +3881,7 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("socket_path", format_cb_socket_path),
     format_table_entry::new("start_time", format_cb_start_time),
     format_table_entry::new("synchronized_output_flag", format_cb_synchronized_output_flag),
+    format_table_entry::new("tmux_rs_version", format_cb_tmux_rs_version),
     format_table_entry::new("tree_mode_format", format_cb_tree_mode_format),
     format_table_entry::new("uid", format_cb_uid),
     format_table_entry::new("user", format_cb_user),
