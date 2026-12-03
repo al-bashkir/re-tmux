@@ -29,6 +29,8 @@ kill = sys.argv[1].split()
 pid, fd = pty.fork()
 if pid == 0:
     os.execvp(sys.argv[2], sys.argv[2:])
+# A write that finds the pty full must not block: the client may be gone.
+os.set_blocking(fd, False)
 start = time.time()
 killed = False
 while time.time() < start + 4:
@@ -36,11 +38,15 @@ while time.time() < start + 4:
         try:
             if not os.read(fd, 65536):
                 break
+        except BlockingIOError:
+            pass
         except OSError:
             break
     if time.time() > start + 1:
         try:
             os.write(fd, b"\033[I\033[O" * 100)
+        except BlockingIOError:
+            pass
         except OSError:
             break
         if not killed:
