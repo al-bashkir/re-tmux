@@ -376,7 +376,10 @@ pub unsafe fn cmd_find_get_window_with_session(fs: *mut cmd_find_state, window: 
 
         if !exact && (window.starts_with('+') || window.starts_with('-')) {
             let n = if window.len() > 1 {
-                strtonum_(&window[1..], 1, i32::MAX).unwrap_or_default()
+                let Ok(n) = strtonum_(&window[1..], 1, i32::MAX) else {
+                    return -1;
+                };
+                n
             } else {
                 1
             };
@@ -633,7 +636,10 @@ pub unsafe fn cmd_find_get_pane_with_window(fs: *mut cmd_find_state, pane: &str)
 
         if pane.starts_with('+') || pane.starts_with('-') {
             let n = if pane.len() > 1 {
-                strtonum_(&pane[1..], 1, i32::MAX).unwrap_or_default() as u32
+                let Ok(n) = strtonum_(&pane[1..], 1, i32::MAX) else {
+                    return -1;
+                };
+                n as u32
             } else {
                 1
             };
