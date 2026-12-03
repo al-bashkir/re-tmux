@@ -37,11 +37,17 @@ difference is on purpose and is in the "Differences kept for now" list of
   Use the debug build: it stops on integer overflow, so it finds more bugs.
 - Run the same script with `TEST_TMUX=/path/to/tmux-3.8` to see what C tmux
   does. A new script must pass on tmux 3.8, unless it tests a difference on
-  purpose (then say so in its first comment).
-- Every script uses the socket `-Ltest` (some also `-Ltest2`). Run one script
-  at a time, or give each run its own `TMUX_TMPDIR`. Never use the default
-  socket, and never stop processes by name (`pkill`, `killall`): a tmux
-  server of the user can run on the same machine.
+  purpose: then its first comment says `Fails on tmux 3.8 on purpose:` and
+  why, on one line, so `grep` finds it.
+- A script must pass whatever the login shell of the user is: tests also run
+  with `SHELL=/bin/sh`. Wait for a state (a loop with a limit), not a time.
+- Scripts use the sockets `-Ltest`, `-Ltest2` and so on (copies of tmux 3.8
+  scripts keep their own names). `kill-server` returns before the server has
+  exited: to start a server again on the same socket, use `stop_server $TMUX`
+  from `regress-common.inc`. Run one script at a time, or give each run its
+  own `TMUX_TMPDIR`. Never use the default socket, and never stop processes
+  by name (`pkill`, `killall`): a tmux server of the user can run on the
+  same machine.
 
 ## How to change code
 
