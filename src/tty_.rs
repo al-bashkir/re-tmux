@@ -1554,6 +1554,8 @@ pub unsafe fn tty_clamp_area(
             panic!("tty_clamp_area: x too big, {} > {}", *rx, nx);
         }
 
+        // yoff is in window coordinates; ctx->yoff - ctx->ryoff is the number of status lines above
+        // the window on the terminal.
         if yoff >= (*ctx).woy && yoff + ny <= (*ctx).woy + (*ctx).wsy {
             // All visible.
             *j = 0;
@@ -1561,19 +1563,19 @@ pub unsafe fn tty_clamp_area(
             *ry = ny;
         } else if yoff < (*ctx).woy && yoff + ny > (*ctx).woy + (*ctx).wsy {
             // Both top and bottom not visible.
-            *j = (*ctx).woy;
-            *y = 0;
+            *j = (*ctx).woy.wrapping_sub(yoff);
+            *y = (*ctx).yoff.wrapping_sub((*ctx).ryoff);
             *ry = (*ctx).wsy;
         } else if yoff < (*ctx).woy {
             // Top not visible.
-            *j = (*ctx).woy - ((*ctx).yoff + py);
-            *y = 0;
-            *ry = ny - *j;
+            *j = (*ctx).woy.wrapping_sub(yoff);
+            *y = (*ctx).yoff.wrapping_sub((*ctx).ryoff);
+            *ry = ny.wrapping_sub(*j);
         } else {
             // Bottom not visible.
             *j = 0;
             *y = ((*ctx).yoff + py) - (*ctx).woy;
-            *ry = (*ctx).wsy - *y;
+            *ry = ((*ctx).woy + (*ctx).wsy).wrapping_sub(yoff);
         }
         if *ry > ny {
             panic!("tty_clamp_area: y too big, {} > {}", *ry, ny);
