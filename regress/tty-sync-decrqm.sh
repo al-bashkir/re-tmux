@@ -49,7 +49,14 @@ EOF
 # features STATUS: the client features after the terminal answered DECRQM 2026
 # with the status.
 features() {
+	# Wait for the old server to exit: until then it refuses new clients.
+	pid=$($TMUX display -p '#{pid}' 2>/dev/null)
 	$TMUX kill-server 2>/dev/null
+	n=0
+	while [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && [ $n -lt 100 ]; do
+		sleep 0.1
+		n=$((n + 1))
+	done
 	$TMUX new -d -x40 -y10 'sleep 100' || exit 1
 	env TERM=xterm-256color python3 -I "$DIR/term.py" "$1" \
 		$TEST_TMUX -f/dev/null -Ltest attach >/dev/null 2>"$DIR/err" &
