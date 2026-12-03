@@ -6726,6 +6726,20 @@ pub unsafe fn format_expand1(es: *mut format_expand_state, mut fmt: *const u8) -
                         fmt = ptr.add(1);
                         continue;
                     }
+                    if ch == b'#' {
+                        while len - off < (n / 2) + 1 {
+                            buf = xreallocarray(buf.cast(), 2, len).as_ptr().cast();
+                            len *= 2;
+                        }
+                        memset(buf.add(off).cast(), b'#' as i32, n / 2);
+                        off += n / 2;
+                        if n % 2 != 0 {
+                            fmt = ptr.sub(1);
+                        } else {
+                            fmt = ptr;
+                        }
+                        continue;
+                    }
                     // FALLTHROUGH
                     format_log1!(es, c!("format_expand1"), "found #{}", ch as char);
                     while len - off < 2 {
