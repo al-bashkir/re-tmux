@@ -852,7 +852,7 @@ impl grid_cell {
 }
 
 /// Grid extended cell entry.
-#[repr(C)]
+#[repr(C, packed)]
 struct grid_extd_entry {
     data: utf8_char,
     attr: u16,
@@ -864,7 +864,7 @@ struct grid_extd_entry {
 }
 
 #[derive(Copy, Clone)]
-#[repr(C, align(4))]
+#[repr(C)]
 struct grid_cell_entry_data {
     attr: u8,
     fg: u8,
@@ -878,7 +878,7 @@ union grid_cell_entry_union {
     data: grid_cell_entry_data,
 }
 
-#[repr(C)]
+#[repr(C, packed)]
 struct grid_cell_entry {
     union_: grid_cell_entry_union,
     flags: grid_flag,

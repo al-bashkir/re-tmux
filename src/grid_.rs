@@ -2001,6 +2001,13 @@ mod tests {
         );
     }
 
+    /// Cell entries are packed as in tmux, so the history byte formats give the same sizes.
+    #[test]
+    fn cell_entry_sizes() {
+        assert_eq!(std::mem::size_of::<grid_cell_entry>(), 5);
+        assert_eq!(std::mem::size_of::<grid_extd_entry>(), 23);
+    }
+
     /// The new field sizes keep the size of a line, and the time counts from the server start.
     #[test]
     fn line_size_and_time() {

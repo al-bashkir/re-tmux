@@ -999,8 +999,8 @@ pub unsafe fn format_cb_history_bytes(ft: *mut format_tree) -> format_table_type
 
         for i in 0..((*gd).hsize + (*gd).sy) {
             let gl = grid_get_line(gd, i);
-            size += (*gl).cellsize as usize * std::mem::size_of::<grid_cell>();
-            size += (*gl).extdsize as usize * std::mem::size_of::<grid_cell>();
+            size += (*gl).cellsize as usize * std::mem::size_of::<grid_cell_entry>();
+            size += (*gl).extdsize as usize * std::mem::size_of::<grid_extd_entry>();
         }
         size += ((*gd).hsize + (*gd).sy) as usize * std::mem::size_of::<grid_line>();
 
@@ -1033,9 +1033,9 @@ pub unsafe fn format_cb_history_all_bytes(ft: *mut format_tree) -> format_table_
             lines,
             lines as usize * std::mem::size_of::<grid_line>(),
             cells,
-            cells as usize * std::mem::size_of::<grid_cell>(),
+            cells as usize * std::mem::size_of::<grid_cell_entry>(),
             extended_cells,
-            extended_cells as usize * std::mem::size_of::<grid_cell>(),
+            extended_cells as usize * std::mem::size_of::<grid_extd_entry>(),
         )
         .into()
     }
