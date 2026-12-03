@@ -1394,6 +1394,7 @@ bitflags::bitflags! {
         const PANE_CLOSEONCLICK = 0x80000;
         const PANE_CAPTUREALLKEYS = 0x100000;
         const PANE_FLOATOVERZOOM = 0x200000;
+        const PANE_CLOSEONCANCEL = 0x400000;
     }
 }
 

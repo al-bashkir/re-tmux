@@ -1472,15 +1472,18 @@ pub unsafe fn server_client_update_latest(c: *mut client) {
 }
 
 /// Handle data key input from client. This owns and can modify the key event it is given and is responsible for freeing it.
-/// Handle a key press on a dead pane waiting for a key.
+/// Handle a key press which closes a dead pane.
 unsafe fn server_client_handle_dead_key(wp: *mut window_pane, key: key_code) -> bool {
     unsafe {
         if wp.is_null()
             || !(*wp).flags.intersects(window_pane_flags::PANE_EXITED)
             || KEYC_IS_MOUSE(key)
             || KEYC_IS_PASTE(key)
-            || options_get_number_((*wp).options, "remain-on-exit") != 3
         {
+            return false;
+        }
+        let remain_on_exit = options_get_number_((*wp).options, "remain-on-exit");
+        if remain_on_exit != 3 && remain_on_exit != 4 {
             return false;
         }
         options_set_number((*wp).options, "remain-on-exit", 0);
@@ -1886,9 +1889,10 @@ unsafe fn server_client_handle_key0(
             return 0;
         }
 
-        // Key presses in overlay mode and the command prompt are a special
-        // case. The queue might be blocked so they need to be processed
-        // immediately rather than queued.
+        // Key presses in overlay mode, dead panes waiting for a key, modal cancel
+        // keys, panes capturing all keys and the command prompt are special cases.
+        // The queue might be blocked so they need to be processed immediately
+        // rather than queued.
         if !(*c).flags.intersects(client_flag::READONLY) {
             if !(*c).message_string.is_null() {
                 if (*c).message_ignore_keys != 0 {
@@ -1908,8 +1912,23 @@ unsafe fn server_client_handle_key0(
             }
             server_client_clear_overlay(c);
 
-            // A pane that captures all keys gets them at once, not through the queue.
+            // A dead pane that waits for a key, the cancel keys of a modal pane and a pane that
+            // captures all keys get them at once, not through the queue.
             let capture = (*(*(*s).curw).window).active;
+            if server_client_handle_dead_key(capture, (*event).key) {
+                return 0;
+            }
+            if !capture.is_null()
+                && capture == (*(*capture).window).modal
+                && (*capture)
+                    .flags
+                    .intersects(window_pane_flags::PANE_CLOSEONCANCEL)
+                && ((*event).key == '\u{1b}' as key_code
+                    || (*event).key == ('c' as key_code | KEYC_CTRL))
+            {
+                server_kill_pane(capture);
+                return 0;
+            }
             if !capture.is_null()
                 && (*capture)
                     .flags
@@ -1917,9 +1936,6 @@ unsafe fn server_client_handle_key0(
                 && tailq_empty(&raw mut (*capture).modes)
                 && !KEYC_IS_MOUSE((*event).key)
             {
-                if server_client_handle_dead_key(capture, (*event).key) {
-                    return 0;
-                }
                 if !(*capture).flags.intersects(window_pane_flags::PANE_EXITED) {
                     window_pane_key(
                         capture,
