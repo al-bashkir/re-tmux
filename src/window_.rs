@@ -896,6 +896,14 @@ pub unsafe fn window_get_active_at(w: *mut window, x: u32, y: u32) -> *mut windo
             return null_mut();
         }
 
+        // A floating pane is above every tiled pane, including their status lines, so check those
+        // first.
+        for wp in tailq_foreach::<_, discr_zentry>(&raw mut (*w).z_index).map(NonNull::as_ptr) {
+            if window_pane_is_floating(wp) && window_pane_contains(wp, x, y) {
+                return wp;
+            }
+        }
+
         // When panes share a border, prefer the pane for which the border is the status line.
         // Without it the pane above gets the click and the mouse controls on the status line of the
         // lower pane stop working.
