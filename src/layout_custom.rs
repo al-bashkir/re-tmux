@@ -23,7 +23,10 @@ use crate::*;
 type CChar = std::ffi::c_char;
 
 // Layouts can be represented as strings in a JSON format (version 2, see layout_json.rs). The
-// legacy format (version 1) will be removed in the future and should no longer be used.
+// version 1 format will be removed in the future and should no longer be used.
+
+/// Maximum nesting depth for version 1 layouts.
+const LAYOUT_V1_MAX_DEPTH: u32 = 1000;
 
 /// A pane cell of a layout that is parsed, with what the layout says about its pane.
 struct LayoutCctx {
@@ -166,7 +169,7 @@ unsafe fn layout_json_cell(lc: *mut layout_cell) -> Option<LayoutJsonCell> {
     }
 }
 
-/// Write a cell and the cells below it in the legacy (version 1) format. False if a cell is missing.
+/// Write a cell and the cells below it in the version 1 format. False if a cell is missing.
 unsafe fn layout_append_v1(lc: *mut layout_cell, out: &mut String) -> bool {
     unsafe {
         if lc.is_null() {
@@ -289,7 +292,7 @@ unsafe fn layout_custom_free_compat(lcroot: *mut layout_cell) {
     }
 }
 
-/// Write a layout in the legacy (version 1) format.
+/// Write a layout in the version 1 format.
 unsafe fn layout_append_v1_root(lcroot: *mut layout_cell) -> Option<String> {
     unsafe {
         if !layout_cell_is_tiled(lcroot) && !layout_cell_has_tiled_child(lcroot) {
@@ -569,7 +572,7 @@ unsafe fn layout_assign(w: *mut window, pctx: &mut LayoutParseCtx) {
     }
 }
 
-/// Construct one cell from the start of a layout string in the legacy (version 1) format, or return
+/// Construct one cell from the start of a layout string in the version 1 format, or return
 /// null if there is none.
 unsafe fn layout_construct_cell(lcparent: *mut layout_cell, layout: *mut *const u8) -> *mut layout_cell {
     unsafe {
@@ -641,11 +644,19 @@ unsafe fn layout_construct_cell(lcparent: *mut layout_cell, layout: *mut *const 
     }
 }
 
-/// Given a character string layout in the legacy (version 1) format, recursively construct cells.
+/// Given a character string layout in the version 1 format, recursively construct cells.
 /// Return the cell, which is a pane cell with no children or a node cell with children, or null on
 /// error (the cells made are freed).
-unsafe fn layout_construct_v1(lcparent: *mut layout_cell, layout: *mut *const u8) -> *mut layout_cell {
+unsafe fn layout_construct_v1(
+    lcparent: *mut layout_cell,
+    layout: *mut *const u8,
+    depth: u32,
+) -> *mut layout_cell {
     unsafe {
+        if depth > LAYOUT_V1_MAX_DEPTH {
+            return null_mut();
+        }
+
         let lc = layout_construct_cell(lcparent, layout);
         if lc.is_null() {
             return null_mut();
@@ -661,7 +672,7 @@ unsafe fn layout_construct_v1(lcparent: *mut layout_cell, layout: *mut *const u8
 
             loop {
                 (*layout) = (*layout).add(1);
-                let lcchild = layout_construct_v1(lc, layout);
+                let lcchild = layout_construct_v1(lc, layout, depth + 1);
                 if lcchild.is_null() {
                     break 'fail;
                 }
@@ -736,7 +747,7 @@ unsafe fn layout_construct(mut input: *const u8, pctx: &mut LayoutParseCtx) -> R
             if csum != layout_checksum(CStr::from_ptr(input.cast()).to_bytes()) {
                 return Err("invalid layout checksum".to_string());
             }
-            pctx.root = layout_construct_v1(null_mut(), &raw mut input);
+            pctx.root = layout_construct_v1(null_mut(), &raw mut input, 0);
             if pctx.root.is_null() {
                 return Err("invalid layout".to_string());
             }
