@@ -201,7 +201,7 @@ pub const OPTIONS_TABLE_STATUS_FORMAT3: *const u8 = concat!(
     "#{E:session-status-style}",
     "]",
     "#[push-default]",
-    "#S#{session_alert}",
+    "#S#{q/h:session_alert}",
     "#[pop-default]",
     "#[norange list=on default]  ",
     ",",
@@ -212,7 +212,7 @@ pub const OPTIONS_TABLE_STATUS_FORMAT3: *const u8 = concat!(
     "}",
     "]",
     "#[push-default]",
-    "#S*#{session_alert}",
+    "#S*#{q/h:session_alert}",
     "#[pop-default]",
     "#[norange list=on default] ",
     "}\0"
