@@ -96,8 +96,8 @@ pub unsafe fn environ_set_(
     args: std::fmt::Arguments,
 ) {
     unsafe {
-        let mut s = args.to_string();
-        s.push('\0');
+        let mut s = args.to_string().into_bytes();
+        s.push(b'\0');
         environ_set_cstr(env, name, flags, s.as_ptr());
     }
 }

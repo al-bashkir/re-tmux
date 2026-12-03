@@ -3113,8 +3113,8 @@ pub fn format_cb_version(_ft: *mut format_tree) -> format_table_type {
     getversion().into()
 }
 
-/// Callback for tmux_rs_version: the tmux-rs build version (a tmux-rs extra;
-/// version gives the tmux version that tmux-rs matches).
+/// Callback for `tmux_rs_version`: the tmux-rs build version (a tmux-rs extra;
+/// `version` gives the tmux version that tmux-rs matches).
 pub fn format_cb_tmux_rs_version(_ft: *mut format_tree) -> format_table_type {
     env!("CARGO_PKG_VERSION").into()
 }

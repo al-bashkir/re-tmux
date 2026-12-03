@@ -1039,8 +1039,8 @@ pub unsafe fn options_set_string_(
     args: std::fmt::Arguments,
 ) -> *mut options_entry {
     unsafe {
-        let mut s = args.to_string();
-        s.push('\0');
+        let mut s = args.to_string().into_bytes();
+        s.push(b'\0');
         options_set_string_cstr(oo, name, append, s.as_ptr())
     }
 }
@@ -1054,10 +1054,9 @@ pub unsafe fn options_set_string_cstr(
 ) -> *mut options_entry {
     unsafe {
         let mut separator = c!("");
-        let value: *mut u8;
 
         let mut o = options_get_only(oo, name);
-        if !o.is_null() && append && OPTIONS_IS_STRING(o) {
+        let value = if !o.is_null() && append && OPTIONS_IS_STRING(o) {
             if !name.starts_with('@') {
                 separator = (*(*o).tableentry).separator;
                 if separator.is_null() {
@@ -1068,10 +1067,10 @@ pub unsafe fn options_set_string_cstr(
             joined.extend_from_slice(CStr::from_ptr(separator.cast()).to_bytes());
             joined.extend_from_slice(CStr::from_ptr(new.cast()).to_bytes());
             joined.push(b'\0');
-            value = xstrdup(joined.as_ptr()).as_ptr();
+            xstrdup(joined.as_ptr()).as_ptr()
         } else {
-            value = xstrdup(new).as_ptr();
-        }
+            xstrdup(new).as_ptr()
+        };
 
         if o.is_null() && name.starts_with('@') {
             o = options_add(oo, name);
