@@ -245,10 +245,24 @@ unsafe fn mode_tree_free_items(mtl: *mut mode_tree_list) {
 
 unsafe fn mode_tree_check_selected(mtd: *mut mode_tree_data) {
     unsafe {
-        // If the current line would now be off screen reset the offset to the
-        // last visible line. The height is 0 if the height callback asks for
-        // more than the screen has; C relies on the unsigned wrap there.
-        if (*mtd).current > (*mtd).height.wrapping_sub(1) {
+        let line_size = (*mtd).line_list.len() as u32;
+
+        if (*mtd).height == 0 {
+            return;
+        }
+
+        // If the list has shrunk, do not leave empty lines at the bottom.
+        if line_size <= (*mtd).height {
+            (*mtd).offset = 0;
+        } else if (*mtd).offset > line_size - (*mtd).height {
+            (*mtd).offset = line_size - (*mtd).height;
+        }
+
+        // If the current line would now be off screen move the offset so it is
+        // visible.
+        if (*mtd).current < (*mtd).offset {
+            (*mtd).offset = (*mtd).current;
+        } else if (*mtd).current > (*mtd).offset + (*mtd).height - 1 {
             (*mtd).offset = (*mtd).current - (*mtd).height + 1;
         }
     }
@@ -481,12 +495,7 @@ pub unsafe fn mode_tree_set_current(mtd: *mut mode_tree_data, tag: u64) -> bool 
     unsafe {
         if let Some(found) = mode_tree_get_tag(&*mtd, tag) {
             (*mtd).current = found as u32;
-            // TODO does this same problem exist in upstream?
-            if (*mtd).current > (*mtd).height.saturating_sub(1) {
-                (*mtd).offset = (*mtd).current - (*mtd).height + 1;
-            } else {
-                (*mtd).offset = 0;
-            }
+            mode_tree_check_selected(mtd);
             return true;
         }
         let line_size = (*mtd).line_list.len() as u32;
@@ -495,11 +504,7 @@ pub unsafe fn mode_tree_set_current(mtd: *mut mode_tree_data, tag: u64) -> bool 
                 return false;
             }
             (*mtd).current = line_size - 1;
-            (*mtd).offset = if (*mtd).height != 0 && (*mtd).current > (*mtd).height - 1 {
-                (*mtd).current - (*mtd).height + 1
-            } else {
-                0
-            };
+            mode_tree_check_selected(mtd);
         }
         false
     }
@@ -728,7 +733,6 @@ pub unsafe fn mode_tree_build(mtd: *mut mode_tree_data) {
         if !(*mtd).line_list.is_empty() && tag == u64::MAX {
             tag = (*(&(*mtd).line_list)[(*mtd).current as usize].item).tag;
         }
-        mode_tree_set_current(mtd, tag);
 
         (*mtd).width = screen_size_x(s);
         if (*mtd).preview != mode_tree_preview::MODE_TREE_PREVIEW_OFF {
@@ -736,6 +740,7 @@ pub unsafe fn mode_tree_build(mtd: *mut mode_tree_data) {
         } else {
             (*mtd).height = screen_size_y(s);
         }
+        mode_tree_set_current(mtd, tag);
         mode_tree_check_selected(mtd);
     }
 }
