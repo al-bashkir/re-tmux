@@ -76,7 +76,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
 too_many_arguments                  = "allow" # match upstream code
 
 # cargo = { level = "warn", priority = -1 }
-multiple_crate_versions             = "warn"
+multiple_crate_versions             = "allow" # num_enum_derive 0.7 needs syn 2 and thiserror-impl 2 needs syn 3; no newer num_enum exists yet
 
 # Disabled by Default (nursery): enabled
 # nursery     = { level = "warn", priority = -1 }
