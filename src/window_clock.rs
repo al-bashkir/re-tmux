@@ -16,6 +16,7 @@ use crate::options_::*;
 
 pub static WINDOW_CLOCK_MODE: window_mode = window_mode {
     name: "clock-mode",
+    flags: 0,
 
     init: window_clock_init,
     free: window_clock_free,
@@ -23,9 +24,11 @@ pub static WINDOW_CLOCK_MODE: window_mode = window_mode {
     key: Some(window_clock_key),
     default_format: None,
     update: None,
+    style_changed: None,
     key_table: None,
     command: None,
     formats: None,
+    get_screen: None,
 };
 
 #[repr(C)]
@@ -137,6 +140,27 @@ pub static WINDOW_CLOCK_TABLE: [[[u8; 5]; 5]; 14] = [
     ],
 ];
 
+/// Start the timer for the next second.
+unsafe fn window_clock_start_timer(wme: NonNull<window_mode_entry>) {
+    unsafe {
+        let data = (*wme.as_ptr()).data as *mut window_clock_mode_data;
+        let mut ts: libc::timespec = zeroed();
+
+        libc::clock_gettime(libc::CLOCK_REALTIME, &raw mut ts);
+        let delay = 1_000_000 - (ts.tv_nsec as i64 / 1000);
+
+        let mut tv = timeval {
+            tv_sec: delay / 1_000_000,
+            tv_usec: delay % 1_000_000,
+        };
+        if tv.tv_sec < 0 || (tv.tv_sec == 0 && tv.tv_usec <= 0) {
+            tv.tv_sec = 1;
+            tv.tv_usec = 0;
+        }
+        evtimer_add(&raw mut (*data).timer, &tv);
+    }
+}
+
 pub unsafe extern "C-unwind" fn window_clock_timer_callback(
     _fd: i32,
     _events: i16,
@@ -148,43 +172,31 @@ pub unsafe extern "C-unwind" fn window_clock_timer_callback(
         let mut now: libc::tm = zeroed();
         let mut then: libc::tm = zeroed();
         let mut t: time_t;
-        let tv: timeval = timeval {
-            tv_sec: 1,
-            tv_usec: 0,
-        };
 
         evtimer_del(&raw mut (*data).timer);
-        evtimer_add(&raw mut (*data).timer, &tv);
-
-        if tailq_first(&raw mut (*wp).modes) != wme.as_ptr() {
-            return;
-        }
 
         t = libc::time(null_mut());
         libc::gmtime_r(&raw mut t, &raw mut now);
         libc::gmtime_r(&raw mut (*data).tim, &raw mut then);
-        if now.tm_min == then.tm_min {
-            return;
-        }
-        (*data).tim = t;
 
-        window_clock_draw_screen(wme);
-        (*wp).flags |= window_pane_flags::PANE_REDRAW;
+        if now.tm_sec != then.tm_sec {
+            (*data).tim = t;
+            window_clock_draw_screen(wme);
+            (*wp).flags |= window_pane_flags::PANE_REDRAW;
+        }
+
+        window_clock_start_timer(wme);
     }
 }
 
 pub unsafe fn window_clock_init(
     wme: NonNull<window_mode_entry>,
+    _item: *mut cmdq_item,
     _fs: *mut cmd_find_state,
     _args: *mut args,
 ) -> *mut screen {
     unsafe {
         let wp: *mut window_pane = (*wme.as_ptr()).wp;
-        let mut tv = timeval {
-            tv_sec: 1,
-            tv_usec: 0,
-        };
-
         let data = Box::leak(Box::new(window_clock_mode_data {
             screen: zeroed(),
             tim: libc::time(null_mut()),
@@ -193,9 +205,9 @@ pub unsafe fn window_clock_init(
         (*wme.as_ptr()).data = data.cast();
 
         evtimer_set(&raw mut (*data).timer, window_clock_timer_callback, wme);
-        evtimer_add(&raw mut (*data).timer, &raw mut tv);
+        window_clock_start_timer(wme);
 
-        let s = &raw mut (*data).screen;
+        let s =&raw mut (*data).screen;
         screen_init(
             s,
             screen_size_x(&raw mut (*wp).base),
@@ -255,18 +267,28 @@ pub unsafe fn window_clock_draw_screen(wme: NonNull<window_mode_entry>) {
         let y: u32;
         let mut idx: u32;
 
-        let colour: i32 = options_get_number_((*(*wp).window).options, "clock-mode-colour") as i32;
-        let style: i32 = options_get_number_((*(*wp).window).options, "clock-mode-style") as i32;
+        let w = (*wp).window;
+        let mut gc: grid_cell = zeroed();
+        let ft = format_create_defaults(null_mut(), null_mut(), null_mut(), null_mut(), wp);
+        style_apply(&raw mut gc, (*w).options, c!("clock-mode-colour"), ft);
+        format_free(ft);
+        let colour: i32 = gc.fg;
+        let style: i32 = options_get_number_((*w).options, "clock-mode-style") as i32;
 
         screen_write_start(&raw mut ctx, s);
 
         let mut t = libc::time(null_mut());
         let tm = libc::localtime(&raw mut t);
-        if style == 0 {
+        if style == 0 || style == 2 {
+            let timeformat = if style == 2 {
+                c!("%l:%M:%S ")
+            } else {
+                c!("%l:%M ")
+            };
             libc::strftime(
                 &raw mut tim as _,
                 SIZEOF_TIM,
-                c!("%l:%M "),
+                timeformat,
                 libc::localtime(&raw mut t),
             );
             if (*tm).tm_hour >= 12 {
@@ -275,7 +297,12 @@ pub unsafe fn window_clock_draw_screen(wme: NonNull<window_mode_entry>) {
                 strlcat(&raw mut tim as _, c!("AM"), SIZEOF_TIM);
             }
         } else {
-            libc::strftime(&raw mut tim as _, SIZEOF_TIM, c!("%H:%M"), tm);
+            let timeformat = if style == 3 {
+                c!("%H:%M:%S")
+            } else {
+                c!("%H:%M")
+            };
+            libc::strftime(&raw mut tim as _, SIZEOF_TIM, timeformat, tm);
         }
 
         screen_write_clearscreen(&raw mut ctx, 8);
@@ -309,6 +336,7 @@ pub unsafe fn window_clock_draw_screen(wme: NonNull<window_mode_entry>) {
         gc.write(GRID_DEFAULT_CELL);
         (*gc.as_mut_ptr()).flags |= grid_flag::NOPALETTE;
         (*gc.as_mut_ptr()).bg = colour as i32;
+        (*gc.as_mut_ptr()).fg = colour;
         let mut ptr = &raw mut tim as *mut u8;
         while *ptr != b'\0' {
             if *ptr >= b'0' && *ptr <= b'9' {
@@ -331,7 +359,7 @@ pub unsafe fn window_clock_draw_screen(wme: NonNull<window_mode_entry>) {
                 for i in 0..5 {
                     screen_write_cursormove(&raw mut ctx, (x + i) as i32, (y + j) as i32, 0);
                     if WINDOW_CLOCK_TABLE[idx as usize][j as usize][i as usize] != 0 {
-                        screen_write_putc(&raw mut ctx, gc.as_ptr(), b' ');
+                        screen_write_putc(&raw mut ctx, gc.as_ptr(), b'#');
                     }
                 }
             }

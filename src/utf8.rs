@@ -15,11 +15,15 @@ use std::{
     cell::RefCell,
     collections::BTreeMap,
     fmt::{self, Display},
+    ops::RangeInclusive,
     slice,
 };
 
 use crate::compat::vis;
 use crate::libc::{memcpy, memset};
+use crate::options_::{
+    options_array_first, options_array_item_value, options_array_next, options_get,
+};
 use crate::*;
 
 #[cfg(feature = "utf8proc")]
@@ -35,7 +39,7 @@ pub(crate) type utf8_char = c_uint;
 // An expanded UTF-8 character. UTF8_SIZE must be big enough to hold combining
 // characters as well. It can't be more than 32 bytes without changes to how
 // characters are stored.
-pub(crate) const UTF8_SIZE: usize = 21;
+pub(crate) const UTF8_SIZE: usize = 32;
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -82,12 +86,10 @@ pub(crate) enum utf8_state {
     UTF8_ERROR,
 }
 
-static UTF8_FORCE_WIDE: [wchar_t; 162] = [
-    0x0261D, 0x026F9, 0x0270A, 0x0270B, 0x0270C, 0x0270D, 0x1F1E6, 0x1F1E7, 0x1F1E8, 0x1F1E9,
-    0x1F1EA, 0x1F1EB, 0x1F1EC, 0x1F1ED, 0x1F1EE, 0x1F1EF, 0x1F1F0, 0x1F1F1, 0x1F1F2, 0x1F1F3,
-    0x1F1F4, 0x1F1F5, 0x1F1F6, 0x1F1F7, 0x1F1F8, 0x1F1F9, 0x1F1FA, 0x1F1FB, 0x1F1FC, 0x1F1FD,
-    0x1F1FE, 0x1F1FF, 0x1F385, 0x1F3C2, 0x1F3C3, 0x1F3C4, 0x1F3C7, 0x1F3CA, 0x1F3CB, 0x1F3CC,
-    0x1F3FB, 0x1F3FC, 0x1F3FD, 0x1F3FE, 0x1F3FF, 0x1F442, 0x1F443, 0x1F446, 0x1F447, 0x1F448,
+/// Codepoints that are two cells wide unless the codepoint-widths option says otherwise.
+static UTF8_DEFAULT_WIDE: [wchar_t; 136] = [
+    0x0261D, 0x026F9, 0x0270A, 0x0270B, 0x0270C, 0x0270D, 0x1F385, 0x1F3C2, 0x1F3C3, 0x1F3C4,
+    0x1F3C7, 0x1F3CA, 0x1F3CB, 0x1F3CC, 0x1F3FB, 0x1F3FC, 0x1F3FD, 0x1F3FE, 0x1F3FF, 0x1F442, 0x1F443, 0x1F446, 0x1F447, 0x1F448,
     0x1F449, 0x1F44A, 0x1F44B, 0x1F44C, 0x1F44D, 0x1F44E, 0x1F44F, 0x1F450, 0x1F466, 0x1F467,
     0x1F468, 0x1F469, 0x1F46B, 0x1F46C, 0x1F46D, 0x1F46E, 0x1F470, 0x1F471, 0x1F472, 0x1F473,
     0x1F474, 0x1F475, 0x1F476, 0x1F477, 0x1F478, 0x1F47C, 0x1F481, 0x1F482, 0x1F483, 0x1F485,
@@ -157,6 +159,90 @@ fn utf8_data_cmp(ui1: &utf8_item_data, ui2: &utf8_item_data) -> std::cmp::Orderi
 thread_local! {
     static UTF8_DATA_TREE: RefCell<BTreeMap<utf8_item_data, utf8_item_index>> = const { RefCell::new(BTreeMap::new()) };
     static UTF8_INDEX_TREE: RefCell<BTreeMap<utf8_item_index, utf8_item_data>> = const { RefCell::new(BTreeMap::new()) };
+    /// Width of single codepoints, from the default list and the codepoint-widths option.
+    static UTF8_WIDTH_CACHE: RefCell<BTreeMap<wchar_t, u32>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+/// The most codepoints one entry of the codepoint-widths option may give (C has no limit and
+/// would loop up to `WCHAR_MAX` times).
+const UTF8_WIDTH_RANGE_LIMIT: wchar_t = 0x110000;
+
+/// Parse the hex digits of `U+hex`: not zero and not above `WCHAR_MAX`.
+fn utf8_parse_width_codepoint(hex: &[u8]) -> Option<wchar_t> {
+    if hex.is_empty() || !hex.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let n = u64::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?;
+    if n == 0 || n > wchar_t::MAX as u64 {
+        return None;
+    }
+    Some(n as wchar_t)
+}
+
+/// Parse one entry of the codepoint-widths option: a character, `U+hex` or a range
+/// `U+hex-U+hex`, `=`, then 0, 1 or 2.
+fn utf8_parse_width_entry(s: &[u8]) -> Option<(RangeInclusive<wchar_t>, u32)> {
+    let eq = s.iter().position(|&b| b == b'=')?;
+    let (key, value) = (&s[..eq], &s[eq + 1..]);
+
+    let width = std::str::from_utf8(value).ok()?.trim_start().parse::<i64>().ok()?;
+    let width = u32::try_from(width).ok().filter(|&w| w <= 2)?;
+
+    let range = if let Some(hex) = key.strip_prefix(b"U+") {
+        match hex.iter().position(|&b| b == b'-') {
+            None => {
+                let wc = utf8_parse_width_codepoint(hex)?;
+                wc..=wc
+            }
+            Some(dash) => {
+                let start = utf8_parse_width_codepoint(&hex[..dash])?;
+                let end = utf8_parse_width_codepoint(hex[dash + 1..].strip_prefix(b"U+")?)?;
+                if end < start || end - start >= UTF8_WIDTH_RANGE_LIMIT {
+                    return None;
+                }
+                start..=end
+            }
+        }
+    } else {
+        let mut chars = std::str::from_utf8(key).ok()?.chars();
+        let c = chars.next()?;
+        if chars.next().is_some() {
+            return None;
+        }
+        c as wchar_t..=c as wchar_t
+    };
+    Some((range, width))
+}
+
+/// Rebuild the cache of widths from the default list and the codepoint-widths option.
+pub unsafe fn utf8_update_width_cache() {
+    unsafe {
+        let mut cache = BTreeMap::new();
+        for wc in UTF8_DEFAULT_WIDE {
+            cache.insert(wc, 2);
+        }
+        // A regional indicator is one cell wide; two of them combine into a wide flag.
+        for wc in 0x1F1E6..=0x1F1FF {
+            cache.insert(wc, 1);
+        }
+
+        let o = options_get(&mut *GLOBAL_OPTIONS, "codepoint-widths");
+        let mut a = options_array_first(o);
+        while !a.is_null() {
+            let s = (*options_array_item_value(a)).string;
+            // SAFETY: an array item of a string option holds a NUL-terminated string.
+            if let Some((range, width)) = utf8_parse_width_entry(CStr::from_ptr(s.cast()).to_bytes())
+            {
+                for wc in range {
+                    log_debug!("Unicode width cache: {:08X}={}", wc, width);
+                    cache.insert(wc, width);
+                }
+            }
+            a = options_array_next(a);
+        }
+
+        UTF8_WIDTH_CACHE.with(|c| *c.borrow_mut() = cache);
+    }
 }
 
 static mut UTF8_NEXT_INDEX: u32 = 0;
@@ -165,7 +251,8 @@ fn utf8_get_size(uc: utf8_char) -> u8 {
     (((uc) >> 24) & 0x1f) as u8
 }
 fn utf8_get_width(uc: utf8_char) -> u8 {
-    (((uc) >> 29) - 1) as u8
+    // A key that is a byte of 0x80 or more is not a utf8_char (no width), as in C the result wraps.
+    ((uc) >> 29).wrapping_sub(1) as u8
 }
 fn utf8_set_size(size: u8) -> utf8_char {
     (size as utf8_char) << 24
@@ -221,10 +308,6 @@ pub unsafe fn utf8_put_item(data: *const [u8; UTF8_SIZE], size: usize, index: *m
         );
         0
     }
-}
-
-pub fn utf8_in_table(find: wchar_t, table: &[wchar_t]) -> bool {
-    table.binary_search(&find).is_ok()
 }
 
 pub unsafe fn utf8_from_data(ud: *const utf8_data, uc: *mut utf8_char) -> utf8_state {
@@ -341,8 +424,9 @@ pub unsafe fn utf8_width(ud: *mut utf8_data, width: *mut i32) -> utf8_state {
         if utf8_towc(ud, &raw mut wc) != utf8_state::UTF8_DONE {
             return utf8_state::UTF8_ERROR;
         }
-        if utf8_in_table(wc, &UTF8_FORCE_WIDE) {
-            *width = 2;
+        if let Some(w) = UTF8_WIDTH_CACHE.with(|c| c.borrow().get(&wc).copied()) {
+            *width = w as i32;
+            log_debug!("cached width for {:08X} is {}", wc, *width);
             return utf8_state::UTF8_DONE;
         }
         if cfg!(feature = "utf8proc") {
@@ -387,7 +471,7 @@ pub unsafe fn utf8_towc(ud: *const utf8_data, wc: *mut wchar_t) -> utf8_state {
             _ => (),
         }
         log_debug!(
-            "UTF-8 {1:0$} is {2:5X}",
+            "UTF-8 {1:0$} is U+{2:06X}",
             (*ud).size as usize,
             _s((&raw const (*ud).data).cast::<u8>()),
             *wc as u32,
@@ -395,6 +479,60 @@ pub unsafe fn utf8_towc(ud: *const utf8_data, wc: *mut wchar_t) -> utf8_state {
     }
 
     utf8_state::UTF8_DONE
+}
+
+/// Check for a Unicode whitespace character.
+pub fn utf8_has_whitespace(ud: &utf8_data) -> bool {
+    let data = ud.initialized_slice();
+    let mut offset = 0usize;
+
+    while offset < data.len() {
+        let ch = data[offset];
+        let (wc, size): (wchar_t, usize) = if ch < 0x80 {
+            (ch as wchar_t, 1)
+        } else {
+            let size = match ch {
+                0xc2..=0xdf => 2,
+                0xe0..=0xef => 3,
+                0xf0..=0xf4 => 4,
+                _ => return false,
+            };
+            if size > data.len() - offset {
+                return false;
+            }
+
+            // SAFETY: utf8_data is plain bytes, all zero is valid.
+            let mut tmp: utf8_data = unsafe { std::mem::zeroed() };
+            tmp.data[..size].copy_from_slice(&data[offset..offset + size]);
+            tmp.size = size as u8;
+            tmp.have = size as u8;
+            let mut wc: wchar_t = 0;
+            // SAFETY: tmp and wc are valid for the call.
+            if unsafe { utf8_towc(&tmp, &mut wc) } != utf8_state::UTF8_DONE {
+                return false;
+            }
+            (wc, size)
+        };
+        offset += size;
+
+        if matches!(
+            wc,
+            0x0009..=0x000d
+                | 0x0020
+                | 0x0085
+                | 0x00a0
+                | 0x1680
+                | 0x2000..=0x200a
+                | 0x2028
+                | 0x2029
+                | 0x202f
+                | 0x205f
+                | 0x3000
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 pub unsafe fn utf8_fromwc(wc: wchar_t, ud: *mut utf8_data) -> utf8_state {
@@ -478,7 +616,7 @@ pub unsafe fn utf8_strvis(
     mut src: *const u8,
     len: usize,
     flag: vis_flags,
-) -> i32 {
+) -> usize {
     unsafe {
         let mut ud: utf8_data = zeroed();
         let start = dst;
@@ -488,8 +626,11 @@ pub unsafe fn utf8_strvis(
         while src < end {
             more = utf8_open(&raw mut ud, *src);
             if more == utf8_state::UTF8_MORE {
-                src = src.add(1);
-                while src < end && more == utf8_state::UTF8_MORE {
+                loop {
+                    src = src.add(1);
+                    if src >= end || more != utf8_state::UTF8_MORE {
+                        break;
+                    }
                     more = utf8_append(&raw mut ud, *src);
                 }
                 if more == utf8_state::UTF8_DONE {
@@ -519,7 +660,7 @@ pub unsafe fn utf8_strvis(
             src = src.add(1);
         }
         *dst = b'\0';
-        (dst.addr() - start.addr()) as i32
+        dst.addr() - start.addr()
     }
 }
 
@@ -532,8 +673,11 @@ pub unsafe fn utf8_strvis_(dst: &mut Vec<u8>, mut src: *const u8, len: usize, fl
         while src < end {
             more = utf8_open(&raw mut ud, *src);
             if more == utf8_state::UTF8_MORE {
-                src = src.add(1);
-                while src < end && more == utf8_state::UTF8_MORE {
+                loop {
+                    src = src.add(1);
+                    if src >= end || more != utf8_state::UTF8_MORE {
+                        break;
+                    }
                     more = utf8_append(&raw mut ud, *src);
                 }
                 if more == utf8_state::UTF8_DONE {
@@ -560,12 +704,12 @@ pub unsafe fn utf8_strvis_(dst: &mut Vec<u8>, mut src: *const u8, len: usize, fl
     }
 }
 
-pub unsafe fn utf8_stravis(dst: *mut *mut u8, src: *const u8, flag: vis_flags) -> i32 {
+pub unsafe fn utf8_stravis(dst: *mut *mut u8, src: *const u8, flag: vis_flags) -> usize {
     unsafe {
         let buf = xreallocarray(null_mut(), 4, strlen(src) + 1);
         let len = utf8_strvis(buf.as_ptr().cast(), src, strlen(src), flag);
 
-        *dst = xrealloc(buf.as_ptr(), len as usize + 1).as_ptr().cast();
+        *dst = xrealloc(buf.as_ptr(), len + 1).as_ptr().cast();
         len
     }
 }
@@ -584,12 +728,12 @@ pub unsafe fn utf8_stravisx(
     src: *const u8,
     srclen: usize,
     flag: vis_flags,
-) -> i32 {
+) -> usize {
     unsafe {
         let buf = xreallocarray(null_mut(), 4, srclen + 1);
         let len = utf8_strvis(buf.as_ptr().cast(), src, srclen, flag);
 
-        *dst = xrealloc(buf.as_ptr(), len as usize + 1).as_ptr().cast();
+        *dst = xrealloc(buf.as_ptr(), len + 1).as_ptr().cast();
         len
     }
 }
@@ -664,35 +808,6 @@ pub unsafe fn utf8_sanitize(mut src: *const u8) -> *mut u8 {
     }
 }
 
-pub unsafe fn utf8_strlen(s: *const utf8_data) -> usize {
-    let mut i = 0;
-
-    unsafe {
-        while (*s.add(i)).size != 0 {
-            i += 1;
-        }
-    }
-
-    i
-}
-
-pub unsafe fn utf8_strwidth(s: *const utf8_data, n: isize) -> u32 {
-    unsafe {
-        let mut width: u32 = 0;
-
-        let mut i: isize = 0;
-        while (*s.add(i as usize)).size != 0 {
-            if n != -1 && n == i {
-                break;
-            }
-            width += (*s.add(i as usize)).width as u32;
-            i += 1;
-        }
-
-        width
-    }
-}
-
 pub unsafe fn utf8_fromcstr(mut src: *const u8) -> *mut utf8_data {
     unsafe {
         let mut dst: *mut utf8_data = null_mut();
@@ -725,28 +840,7 @@ pub unsafe fn utf8_fromcstr(mut src: *const u8) -> *mut utf8_data {
     }
 }
 
-pub unsafe fn utf8_tocstr(mut src: *const utf8_data) -> *mut u8 {
-    unsafe {
-        let mut dst = null_mut::<u8>();
-        let mut n: usize = 0;
-
-        while (*src).size != 0 {
-            dst = xreallocarray_(dst, n + (*src).size as usize).as_ptr();
-            memcpy(
-                dst.add(n).cast(),
-                (*src).data.as_ptr().cast(),
-                (*src).size as usize,
-            );
-            n += (*src).size as usize;
-            src = src.add(1);
-        }
-        dst = xreallocarray_(dst, n + 1).as_ptr();
-        *dst.add(n) = b'\0';
-        dst
-    }
-}
-
-// unlike utf8_tocstr, this can handle the empty vec case
+// this can handle the empty vec case
 // but perhaps an explicit check may speed up this common case
 pub fn utf8_to_string(src: &[utf8_data]) -> String {
     let mut dst: Vec<u8> = Vec::new();
@@ -826,7 +920,7 @@ pub unsafe fn utf8_rpadcstr(s: *const u8, width: u32) -> *mut u8 {
         let slen = strlen(s);
         let out: *mut u8 = xmalloc(slen + 1 + (width - n) as usize).as_ptr().cast();
         let mut i = 0;
-        while i < width {
+        while i < width - n {
             *out.add(i as usize) = b' ';
             i += 1;
         }
@@ -862,5 +956,136 @@ pub unsafe fn utf8_cstrhas(s: *const u8, ud: *const utf8_data) -> bool {
         free_(copy);
 
         found
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// utf8_strvis and utf8_strvis_ keep complete UTF-8 characters and encode the rest.
+    #[test]
+    fn strvis_keeps_utf8_characters() {
+        let flag = vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE;
+        // SAFETY: both locale names are NUL-terminated.
+        unsafe {
+            if crate::libc::setlocale(crate::libc::LC_CTYPE, c!("C.UTF-8")).is_null() {
+                crate::libc::setlocale(crate::libc::LC_CTYPE, c!("en_US.UTF-8"));
+            }
+        }
+        for (src, want) in [
+            ("a\u{e9}b", "a\u{e9}b"),
+            ("x\u{4e2d}\u{6587}y", "x\u{4e2d}\u{6587}y"),
+            ("\u{1f600}!", "\u{1f600}!"),
+            ("a\x1bb", "a\\033b"),
+            ("\u{4e2d}\x1b", "\u{4e2d}\\033"),
+        ] {
+            let src = format!("{src}\0");
+            let mut buf = vec![0u8; src.len() * 4 + 1];
+            // SAFETY: src ends with NUL and buf has room for four bytes per input byte.
+            let n = unsafe { utf8_strvis(buf.as_mut_ptr(), src.as_ptr(), src.len() - 1, flag) };
+            assert_eq!(&buf[..n], want.as_bytes(), "{want:?}");
+
+            let mut v = Vec::new();
+            // SAFETY: src ends with NUL.
+            unsafe { utf8_strvis_(&mut v, src.as_ptr(), src.len() - 1, flag) };
+            assert_eq!(v, want.as_bytes(), "{want:?}");
+        }
+    }
+
+    /// utf8_has_whitespace finds the White_Space characters and nothing else.
+    #[test]
+    fn has_whitespace_finds_unicode_whitespace() {
+        // SAFETY: both locale names are NUL-terminated.
+        unsafe {
+            if crate::libc::setlocale(crate::libc::LC_CTYPE, c!("C.UTF-8")).is_null() {
+                crate::libc::setlocale(crate::libc::LC_CTYPE, c!("en_US.UTF-8"));
+            }
+        }
+        let ud = |bytes: &[u8]| {
+            // SAFETY: utf8_data is plain bytes, all zero is valid.
+            let mut ud: utf8_data = unsafe { std::mem::zeroed() };
+            ud.data[..bytes.len()].copy_from_slice(bytes);
+            ud.size = bytes.len() as u8;
+            ud.have = bytes.len() as u8;
+            ud
+        };
+        for (s, want) in [
+            ("a", false),
+            (" ", true),
+            ("\t", true),
+            ("\u{a0}", true),
+            ("\u{85}", true),
+            ("\u{3000}", true),
+            ("\u{2029}", true),
+            ("\u{200b}", false),
+            ("\u{e9}", false),
+            ("x\u{a0}", true),
+            ("\u{1f600}", false),
+        ] {
+            assert_eq!(utf8_has_whitespace(&ud(s.as_bytes())), want, "{s:?}");
+        }
+        // A lead byte with a missing tail and a stray continuation byte are not whitespace.
+        assert!(!utf8_has_whitespace(&ud(&[0xe3, 0x80])));
+        assert!(!utf8_has_whitespace(&ud(&[0x80])));
+        assert!(!utf8_has_whitespace(&ud(&[])));
+    }
+
+    #[test]
+    fn width_entry_character_and_number() {
+        assert_eq!(utf8_parse_width_entry("α=2".as_bytes()), Some((0x3b1..=0x3b1, 2)));
+        assert_eq!(utf8_parse_width_entry(b"U+3b1=1"), Some((0x3b1..=0x3b1, 1)));
+        assert_eq!(utf8_parse_width_entry(b"U+1F600=0"), Some((0x1f600..=0x1f600, 0)));
+        assert_eq!(utf8_parse_width_entry(b"a=2"), Some((0x61..=0x61, 2)));
+        assert_eq!(utf8_parse_width_entry(b"U+7FFFFFFF=1"), Some((i32::MAX..=i32::MAX, 1)));
+    }
+
+    #[test]
+    fn width_entry_range() {
+        assert_eq!(utf8_parse_width_entry(b"U+3b1-U+3b5=2"), Some((0x3b1..=0x3b5, 2)));
+        assert_eq!(utf8_parse_width_entry(b"U+3b1-U+3b1=2"), Some((0x3b1..=0x3b1, 2)));
+        for bad in [
+            &b"U+3b5-U+3b1=2"[..],
+            b"U+3b1-3b5=2",
+            b"U+3b1-=2",
+            b"U+-U+3b5=2",
+            b"U+3b1-U+0=2",
+            b"U+3b1-U+3b5-U+3b6=2",
+            b"U+1-U+7FFFFFFF=2",
+            b"a-b=2",
+        ] {
+            assert_eq!(utf8_parse_width_entry(bad), None, "{:?}", String::from_utf8_lossy(bad));
+        }
+    }
+
+    #[test]
+    fn width_entry_rejects_bad_input() {
+        for bad in [
+            &b""[..],
+            b"=2",
+            b"a",
+            b"a=",
+            b"a=3",
+            b"a=-1",
+            b"a=x",
+            b"a=1x",
+            b"ab=1",
+            b"U+=1",
+            b"U+0=1",
+            b"U+=",
+            b"U++1=1",
+            b"U+1G=1",
+            b"U+80000000=1",
+            b"U+FFFFFFFFFFFFFFFFF=1",
+            b"\xff=1",
+        ] {
+            assert_eq!(utf8_parse_width_entry(bad), None, "{:?}", String::from_utf8_lossy(bad));
+        }
+    }
+
+    #[test]
+    fn width_entry_splits_at_first_equals() {
+        assert_eq!(utf8_parse_width_entry(b"==1"), None);
+        assert_eq!(utf8_parse_width_entry(b"U+3d=2"), Some((0x3d..=0x3d, 2)));
     }
 }

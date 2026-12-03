@@ -210,7 +210,7 @@ pub unsafe fn session_destroy(s: *mut session, notify: i32, from: *const u8) {
 
         rb_remove(&raw mut SESSIONS, s);
         if notify != 0 {
-            notify_session(c"session-closed", s);
+            events_fire_session("session-closed", s);
         }
 
         free_((*s).tio);
@@ -226,36 +226,13 @@ pub unsafe fn session_destroy(s: *mut session, notify: i32, from: *const u8) {
         }
         while !rb_empty(&raw mut (*s).windows) {
             let wl = rb_root(&raw mut (*s).windows);
-            notify_session_window(c"window-unlinked", s, (*wl).window);
+            events_fire_winlink("window-unlinked", wl);
             winlink_remove(&raw mut (*s).windows, wl);
         }
 
         free_((*s).cwd);
 
         session_remove_ref(s, __func__);
-    }
-}
-
-/// Sanitize session name.
-pub unsafe fn session_check_name(name: *const u8) -> Option<String> {
-    unsafe {
-        if *name == b'\0' {
-            return None;
-        }
-        let copy = xstrdup(name).as_ptr();
-        let mut cp = copy;
-        while *cp != b'\0' {
-            if *cp == b':' || *cp == b'.' {
-                *cp = b'_';
-            }
-            cp = cp.add(1);
-        }
-        let new_name = utf8_stravis_(
-            copy,
-            vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE | vis_flags::VIS_TAB | vis_flags::VIS_NL,
-        );
-        free_(copy);
-        Some(String::from_utf8(new_name).unwrap())
     }
 }
 
@@ -280,9 +257,6 @@ pub unsafe extern "C-unwind" fn session_lock_timer(_fd: i32, _events: i16, s: No
 /// Update activity time.
 pub unsafe fn session_update_activity(s: *mut session, from: *mut timeval) {
     unsafe {
-        let last = &raw mut (*s).last_activity_time;
-
-        memcpy__(last, &raw mut (*s).activity_time);
         if from.is_null() {
             libc::gettimeofday(&raw mut (*s).activity_time, null_mut());
         } else {
@@ -290,13 +264,11 @@ pub unsafe fn session_update_activity(s: *mut session, from: *mut timeval) {
         }
 
         log_debug!(
-            "session ${} {} activity {}.{:06} (last {}.{:06})",
+            "session ${} {} activity {}.{:06}",
             (*s).id,
             (*s).name,
             (*s).activity_time.tv_sec,
             (*s).activity_time.tv_usec,
-            (*last).tv_sec,
-            (*last).tv_usec,
         );
 
         if evtimer_initialized(&raw mut (*s).lock_timer) {
@@ -322,40 +294,35 @@ pub unsafe fn session_update_activity(s: *mut session, from: *mut timeval) {
     }
 }
 
-/// Find the next usable session.
-pub unsafe fn session_next_session(s: *mut session) -> *mut session {
+/// Find the next usable session in the sort order.
+pub unsafe fn session_next_session(s: *mut session, sort_crit: &sort_criteria) -> *mut session {
     unsafe {
         if rb_empty(&raw mut SESSIONS) || !session_alive(s) {
             return null_mut();
         }
 
-        let mut s2 = rb_next(s);
-        if s2.is_null() {
-            s2 = rb_min(&raw mut SESSIONS);
-        }
-        if s2 == s {
-            return null_mut();
-        }
-
-        s2
+        let l = sort_get_sessions(sort_crit);
+        let Some(i) = l.iter().position(|&s2| s2 == s) else {
+            fatalx_!("session {} not found in sorted list", (*s).name);
+        };
+        // The one after the last is the first.
+        l[(i + 1) % l.len()]
     }
 }
 
-/// Find the previous usable session.
-pub unsafe fn session_previous_session(s: *mut session) -> *mut session {
+/// Find the previous usable session in the sort order.
+pub unsafe fn session_previous_session(s: *mut session, sort_crit: &sort_criteria) -> *mut session {
     unsafe {
         if rb_empty(&raw mut SESSIONS) || !session_alive(s) {
             return null_mut();
         }
 
-        let mut s2 = rb_prev(s);
-        if s2.is_null() {
-            s2 = rb_max(&raw mut SESSIONS);
-        }
-        if s2 == s {
-            return null_mut();
-        }
-        s2
+        let l = sort_get_sessions(sort_crit);
+        let Some(i) = l.iter().position(|&s2| s2 == s) else {
+            fatalx_!("session {} not found in sorted list", (*s).name);
+        };
+        // The one before the first is the last.
+        l[(i + l.len() - 1) % l.len()]
     }
 }
 
@@ -375,30 +342,32 @@ pub unsafe fn session_attach(
         }
         (*wl).session = s;
         winlink_set_window(wl, w);
-        notify_session_window(c"window-linked", s, w);
+        events_fire_winlink("window-linked", wl);
 
         session_group_synchronize_from(s);
         wl
     }
 }
 
-/// Detach a window from a session.
+/// Detach a window from a session. Returns 1 if the window has not been detached - the caller
+/// must destroy the session.
 pub unsafe fn session_detach(s: *mut session, wl: *mut winlink) -> i32 {
     unsafe {
+        if rb_min(&raw mut (*s).windows) == wl && rb_max(&raw mut (*s).windows) == wl {
+            return 1;
+        }
+
         if (*s).curw == wl && session_last(s) != 0 && session_previous(s, false) != 0 {
             session_next(s, false);
         }
 
         (*wl).flags &= !WINLINK_ALERTFLAGS;
-        notify_session_window(c"window-unlinked", s, (*wl).window);
+        events_fire_winlink("window-unlinked", wl);
         winlink_stack_remove(&raw mut (*s).lastw, wl);
         winlink_remove(&raw mut (*s).windows, wl);
 
         session_group_synchronize_from(s);
 
-        if rb_empty(&raw mut (*s).windows) {
-            return 1;
-        }
         0
     }
 }
@@ -545,8 +514,29 @@ pub unsafe fn session_set_current(s: *mut session, wl: *mut winlink) -> i32 {
         winlink_clear_flags(wl);
         window_update_activity(NonNull::new_unchecked((*wl).window));
         tty_update_window_offset((*wl).window);
-        notify_session(c"session-window-changed", s);
+        session_fire_window_changed(s, wl, old);
         0
+    }
+}
+
+/// Fire the event for a new current window of a session, with the window that was current before.
+unsafe fn session_fire_window_changed(s: *mut session, wl: *mut winlink, old: *mut winlink) {
+    unsafe {
+        let mut ep = event_payload_create();
+        let mut fs: cmd_find_state = zeroed();
+
+        cmd_find_from_winlink(&raw mut fs, wl, cmd_find_flags::empty());
+        event_payload_set_target(&mut ep, &raw const fs);
+        event_payload_set_session(&mut ep, "session", s);
+        event_payload_set_window(&mut ep, "window", (*wl).window);
+        event_payload_set_window(&mut ep, "new_window", (*wl).window);
+        event_payload_set_int(&mut ep, "window_index", (*wl).idx);
+        event_payload_set_int(&mut ep, "new_window_index", (*wl).idx);
+        if !old.is_null() {
+            event_payload_set_window(&mut ep, "old_window", (*old).window);
+            event_payload_set_int(&mut ep, "old_window_index", (*old).idx);
+        }
+        events_fire("session-window-changed", ep);
     }
 }
 
@@ -598,7 +588,26 @@ pub unsafe fn session_group_add(sg: *mut session_group, s: *mut session) {
     unsafe {
         if session_group_contains(s).is_null() {
             tailq_insert_tail(&raw mut (*sg).sessions, s);
+            session_group_fire("session-added-to-group", sg, s);
         }
+    }
+}
+
+/// Fire the event for a session that joined or left a session group, with the name and the size
+/// of the group.
+unsafe fn session_group_fire(name: &str, sg: *mut session_group, s: *mut session) {
+    unsafe {
+        let mut ep = event_payload_create();
+        let mut fs: cmd_find_state = zeroed();
+
+        if session_alive(s) {
+            cmd_find_from_session(&raw mut fs, s, cmd_find_flags::empty());
+            event_payload_set_target(&mut ep, &raw const fs);
+        }
+        event_payload_set_session(&mut ep, "session", s);
+        event_payload_set_string(&mut ep, "group", (*sg).name.as_bytes());
+        event_payload_set_uint(&mut ep, "group_size", session_group_count(sg));
+        events_fire(name, ep);
     }
 }
 
@@ -610,6 +619,7 @@ pub unsafe fn session_group_remove(s: *mut session) {
         if sg.is_null() {
             return;
         }
+        session_group_fire("session-removed-from-group", sg, s);
         tailq_remove(&raw mut (*sg).sessions, s);
         if tailq_empty(&raw mut (*sg).sessions) {
             rb_remove(&raw mut SESSION_GROUPS, sg);
@@ -698,15 +708,18 @@ pub unsafe fn session_group_synchronize1(target: *mut session, s: *mut session) 
             let wl2 = winlink_add(&raw mut (*s).windows, (*wl).idx);
             (*wl2).session = s;
             winlink_set_window(wl2, (*wl).window);
-            notify_session_window(c"window-linked", s, (*wl2).window);
+            events_fire_winlink("window-linked", wl2);
             (*wl2).flags |= (*wl).flags & WINLINK_ALERTFLAGS;
         }
 
         // Fix up the current window.
         if !(*s).curw.is_null() {
             (*s).curw = winlink_find_by_index(&raw mut (*s).windows, (*(*s).curw).idx);
-        } else {
+        } else if !(*target).curw.is_null() {
             (*s).curw = winlink_find_by_index(&raw mut (*s).windows, (*(*target).curw).idx);
+        }
+        if (*s).curw.is_null() {
+            (*s).curw = rb_min(&raw mut (*s).windows);
         }
 
         // Fix up the last window stack.
@@ -726,7 +739,7 @@ pub unsafe fn session_group_synchronize1(target: *mut session, s: *mut session) 
             let wl = rb_root(old_windows.as_mut_ptr());
             let wl2 = winlink_find_by_window_id(&raw mut (*s).windows, (*(*wl).window).id);
             if wl2.is_null() {
-                notify_session_window(c"window-unlinked", s, (*wl).window);
+                events_fire_winlink("window-unlinked", wl);
             }
             winlink_remove(old_windows.as_mut_ptr(), wl);
         }
@@ -797,6 +810,47 @@ pub unsafe fn session_renumber_windows(s: *mut session) {
         // Free the old winlinks (reducing window references too).
         for wl in rb_foreach(old_wins.as_mut_ptr()).map(std::ptr::NonNull::as_ptr) {
             winlink_remove(old_wins.as_mut_ptr(), wl);
+        }
+    }
+}
+
+/// Update history for all panes.
+pub unsafe fn session_update_history(s: *mut session) {
+    unsafe {
+        let limit = options_get_number_((*s).options, "history-limit") as u32;
+
+        for wl in rb_foreach(&raw mut (*s).windows).map(std::ptr::NonNull::as_ptr) {
+            for wp in tailq_foreach::<_, discr_entry>(&raw mut (*(*wl).window).panes)
+                .map(std::ptr::NonNull::as_ptr)
+            {
+                let gd = (*wp).base.grid;
+
+                let osize = (*gd).hsize;
+                (*gd).hlimit = limit;
+                grid_collect_history(gd, true);
+
+                if (*gd).hsize != osize {
+                    log_debug!("session_update_history: %{} {} -> {}", (*wp).id, osize, (*gd).hsize);
+                }
+            }
+        }
+    }
+}
+
+/// Set the `PANE_THEMECHANGED` flag for every pane in this session.
+pub unsafe fn session_theme_changed(s: *mut session) {
+    unsafe {
+        // A client that has not attached yet has no session.
+        if s.is_null() {
+            return;
+        }
+
+        for wl in rb_foreach(&raw mut (*s).windows).map(std::ptr::NonNull::as_ptr) {
+            for wp in tailq_foreach::<_, discr_entry>(&raw mut (*(*wl).window).panes)
+                .map(std::ptr::NonNull::as_ptr)
+            {
+                (*wp).flags |= window_pane_flags::PANE_THEMECHANGED;
+            }
         }
     }
 }

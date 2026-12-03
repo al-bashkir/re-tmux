@@ -47,7 +47,7 @@ unsafe fn cfg_done(_item: *mut cmdq_item, _data: *mut c_void) -> cmd_retval {
             cmdq_continue(CFG_ITEM);
         }
 
-        status_prompt_load_history();
+        prompt_load_history();
 
         cmd_retval::CMD_RETURN_NORMAL
     }
@@ -243,9 +243,15 @@ pub fn cfg_add_cause_(args: std::fmt::Arguments) {
 }
 
 pub unsafe fn cfg_print_causes(item: *mut cmdq_item) {
-    for cause in CFG_CAUSES.lock().unwrap().drain(..) {
-        unsafe {
-            cmdq_print!(item, "{}", cause.to_string_lossy());
+    unsafe {
+        let c = cmdq_get_client(item);
+
+        for cause in CFG_CAUSES.lock().unwrap().drain(..) {
+            if !c.is_null() && (*c).flags.intersects(client_flag::CONTROL) {
+                control_notify_write!(c, "%config-error {}", cause.to_string_lossy());
+            } else {
+                cmdq_print!(item, "{}", cause.to_string_lossy());
+            }
         }
     }
 }
@@ -260,7 +266,7 @@ pub unsafe fn cfg_show_causes(mut s: *mut session) {
 
         if !c.is_null() && (*c).flags.intersects(client_flag::CONTROL) {
             for cause in CFG_CAUSES.lock().unwrap().drain(..) {
-                control_write!(c, "%config-error {}", cause.to_string_lossy());
+                control_notify_write!(c, "%config-error {}", cause.to_string_lossy());
             }
             return;
         }
@@ -283,6 +289,7 @@ pub unsafe fn cfg_show_causes(mut s: *mut session) {
                 wp,
                 null_mut(),
                 &raw const WINDOW_VIEW_MODE,
+                null_mut(),
                 null_mut(),
                 null_mut(),
             );

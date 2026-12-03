@@ -18,7 +18,6 @@ use crate::compat::queue::{
 };
 use crate::xmalloc::xcalloc1;
 use crate::*;
-use crate::options_::*;
 
 // #define cmdq_get_callback(cb, data) cmdq_get_callback1(#cb, cb, data)
 macro_rules! cmdq_get_callback {
@@ -149,8 +148,9 @@ pub unsafe fn cmdq_free(queue: *mut cmdq_list) {
     }
 }
 
-pub unsafe fn cmdq_get_name(item: *mut cmdq_item) -> *mut u8 {
-    unsafe { (*item).name }
+/// Get item command.
+pub unsafe fn cmdq_get_cmd(item: *mut cmdq_item) -> *mut cmd {
+    unsafe { (*item).cmd }
 }
 
 pub unsafe fn cmdq_get_client(item: *mut cmdq_item) -> *mut client {
@@ -367,20 +367,16 @@ macro_rules! cmdq_insert_hook {
 pub(crate) use cmdq_insert_hook;
 
 pub unsafe fn cmdq_insert_hook_(
-    s: *mut session,
-    mut item: *mut cmdq_item,
+    _session: *mut session,
+    item: *mut cmdq_item,
     current: *mut cmd_find_state,
     format_args: std::fmt::Arguments,
 ) {
     unsafe {
-        let state = (*item).state;
         let cmd = (*item).cmd;
         let args = cmd_get_args(cmd);
         let mut ae: *mut args_entry = null_mut();
         let mut flag: u8;
-        const SIZEOF_TMP: usize = 32;
-        let mut buf: [u8; 32] = zeroed();
-        let tmp = &raw mut buf as *mut u8;
 
         if (*(*item).state)
             .flags
@@ -388,53 +384,38 @@ pub unsafe fn cmdq_insert_hook_(
         {
             return;
         }
-        let oo = if s.is_null() {
-            GLOBAL_S_OPTIONS
-        } else {
-            (*s).options
-        };
 
         let name: String = format_args.to_string();
 
-        let o = options_get(&mut *oo, &name);
-        if o.is_null() {
-            return;
+        let mut ep = event_payload_create();
+        if !current.is_null() {
+            event_payload_set_target(&mut ep, current);
         }
-        log_debug!("running hook {} (parent {:p})", name, item);
-
-        // The hooks get a new state because they should not update the current
-        // target or formats for any subsequent commands.
-        let new_state = cmdq_new_state(
-            current,
-            &raw mut (*state).event,
-            cmdq_state_flags::CMDQ_STATE_NOHOOKS,
-        );
-        cmdq_add_format!(new_state, c!("hook"), "{}", name);
+        event_payload_set_pointer(&mut ep, "_cmdq_item", item.cast());
 
         let arguments = args_print(args);
-        cmdq_add_format!(new_state, c!("hook_arguments"), "{}", _s(arguments),);
+        event_payload_set_string(&mut ep, "arguments", CStr::from_ptr(arguments.cast()).to_bytes());
         free_(arguments);
 
         for i in 0..args_count(args) {
-            _ = xsnprintf_!(tmp, SIZEOF_TMP, "hook_argument_{}", i);
-            cmdq_add_format!(new_state, tmp, "{}", _s(args_string(args, i)));
+            let value = CStr::from_ptr(args_string(args, i).cast()).to_bytes();
+            event_payload_set_string(&mut ep, &format!("argument_{i}"), value);
         }
         flag = args_first(args, &raw mut ae);
         while flag != 0 {
             let value = args_get(args, flag);
+            let key = format!("flag_{}", flag as char);
             if value.is_null() {
-                _ = xsnprintf_!(tmp, SIZEOF_TMP, "hook_flag_{}", flag as char);
-                cmdq_add_format!(new_state, tmp, "1");
+                event_payload_set_string(&mut ep, &key, b"1");
             } else {
-                _ = xsnprintf_!(tmp, SIZEOF_TMP, "hook_flag_{}", flag as char);
-                cmdq_add_format!(new_state, tmp, "{}", _s(value));
+                event_payload_set_string(&mut ep, &key, CStr::from_ptr(value.cast()).to_bytes());
             }
 
             let mut i = 0;
             let mut av = args_first_value(args, flag);
             while !av.is_null() {
-                _ = xsnprintf_!(tmp, SIZEOF_TMP, "hook_flag_{}_{}", flag as char, i);
-                cmdq_add_format!(new_state, tmp, "{}", _s((*av).union_.string));
+                let key = format!("flag_{}_{}", flag as char, i);
+                event_payload_set_string(&mut ep, &key, CStr::from_ptr((*av).union_.string.cast()).to_bytes());
                 i += 1;
                 av = args_next_value(av);
             }
@@ -442,21 +423,7 @@ pub unsafe fn cmdq_insert_hook_(
             flag = args_next(&raw mut ae);
         }
 
-        let mut a = options_array_first(o);
-        while !a.is_null() {
-            let cmdlist = (*options_array_item_value(a)).cmdlist;
-            if !cmdlist.is_null() {
-                let new_item = cmdq_get_command(cmdlist, new_state);
-                if !item.is_null() {
-                    item = cmdq_insert_after(item, new_item);
-                } else {
-                    item = cmdq_append(null_mut(), new_item);
-                }
-            }
-            a = options_array_next(a);
-        }
-
-        cmdq_free_state(new_state);
+        events_fire(&name, ep);
     }
 }
 
@@ -626,6 +593,10 @@ pub unsafe fn cmdq_fire_command(item: *mut cmdq_item) -> cmd_retval {
         let mut fsp: *mut cmd_find_state;
         let mut quiet = 0;
         let flags;
+
+        if !(*item).client.is_null() && (*(*item).client).flags.intersects(client_flag::DEAD) {
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
 
         'out: {
             if CFG_FINISHED.load(atomic::Ordering::Acquire) {
@@ -858,14 +829,14 @@ pub unsafe fn cmdq_guard(item: *mut cmdq_item, guard: *const u8, flags: bool) {
         let number = (*item).number;
 
         if !c.is_null() && (*c).flags.intersects(client_flag::CONTROL) {
-            control_write!(c, "%{} {} {} {}", _s(guard), t, number, flags as i32);
+            control_write_guard(c, guard, t, number, flags as i32);
         }
     }
 }
 
-pub unsafe fn cmdq_print_data(item: *mut cmdq_item, parse: i32, evb: *mut evbuffer) {
+pub unsafe fn cmdq_print_data(item: *mut cmdq_item, evb: *mut evbuffer) {
     unsafe {
-        server_client_print((*item).client, parse, evb);
+        server_client_print((*item).client, 1, evb);
     }
 }
 
@@ -884,7 +855,7 @@ pub unsafe fn cmdq_print_(item: *mut cmdq_item, args: std::fmt::Arguments) {
 
         evbuffer_add_vprintf(evb, args);
 
-        cmdq_print_data(item, 0, evb);
+        cmdq_print_data(item, evb);
         evbuffer_free(evb);
     }
 }
@@ -910,7 +881,17 @@ pub unsafe fn cmdq_error_(item: *mut cmdq_item, args: std::fmt::Arguments) {
 
         if c.is_null() {
             cmd_get_source(cmd, &raw mut file, &line);
-            cfg_add_cause!("{}:{}: {}", _s(file), line.into_inner(), _s(msg));
+            if !CFG_FINISHED.load(atomic::Ordering::Acquire) {
+                if !file.is_null() {
+                    cfg_add_cause!("{}:{}: {}", _s(file), line.into_inner(), _s(msg));
+                } else {
+                    cfg_add_cause!("{}", _s(msg));
+                }
+            } else if !file.is_null() {
+                server_add_message!("message: {}:{}: {}", _s(file), line.into_inner(), _s(msg));
+            } else {
+                server_add_message!("message: {}", _s(msg));
+            }
         } else if (*c).session.is_null() || (*c).flags.intersects(client_flag::CONTROL) {
             server_add_message!("{} message: {}", _s((*c).name), _s(msg));
             if !(*c).flags.intersects(client_flag::UTF8) {
@@ -926,7 +907,7 @@ pub unsafe fn cmdq_error_(item: *mut cmdq_item, args: std::fmt::Arguments) {
             (*c).retval = 1;
         } else {
             *msg = (*msg).to_ascii_uppercase();
-            status_message_set!(c, -1, 1, false, "{}", _s(msg));
+            status_message_set!(c, -1, 1, false, false, "{}", _s(msg));
         }
 
         free_(msg);

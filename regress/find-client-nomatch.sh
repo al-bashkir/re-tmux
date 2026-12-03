@@ -14,7 +14,8 @@ $TMUX -f/dev/null new -d || exit 1
 (sleep 3) | $TMUX -C attach >/dev/null 2>&1 &
 sleep 1
 [ "$($TMUX lsc | wc -l)" -ge 1 ] || exit 1
-$TMUX show-messages -t nosuchclient >/dev/null 2>&1 && exit 1
+# refresh-client needs its client (show-messages may run without one since 3.6).
+$TMUX refresh-client -t nosuchclient >/dev/null 2>&1 && exit 1
 
 $TMUX kill-server 2>/dev/null
 exit 0

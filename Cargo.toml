@@ -8,7 +8,7 @@ include      = ["/src", "COPYING", "README.md", "build.rs"]
 keywords     = ["tmux"]
 license      = "ISC"
 repository   = "https://github.com/richardscollin/tmux-rs"
-rust-version = "1.88" # let chains
+rust-version = "1.100"
 description  = "A Rust port of tmux"
 
 # Note: most of these features are not supported yet
@@ -33,16 +33,15 @@ static      = []
 dynamic     = []
 
 [dependencies]
-bitflags     = { version = "2.9.1" }
-lalrpop-util = { version = "0.22.2", default-features = false, features = ["unicode"] }
-libc         = { version = "0.2.174" }
-memchr       = { version = "2.7.6" }
-num_enum     = { version = "0.7.4" }
-paste        = { version = "1.0.15" }
+bitflags     = { version = "2.13.2" }
+lalrpop-util = { version = "0.23.2", default-features = false, features = ["unicode"] }
+libc         = { version = "0.2.191" }
+memchr       = { version = "2.8.3" }
+num_enum     = { version = "0.7.6" }
 terminfo-lean = { version = "0.1.2" }
 
 [build-dependencies]
-lalrpop      = { version = "0.22.2", default-features = false }
+lalrpop      = { version = "0.23.2", default-features = false }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }

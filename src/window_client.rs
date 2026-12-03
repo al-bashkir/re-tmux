@@ -11,13 +11,102 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::libc::strcmp;
 use crate::*;
 
 static WINDOW_CLIENT_DEFAULT_COMMAND: &str = "detach-client -t '%%'";
-static WINDOW_CLIENT_DEFAULT_FORMAT: &str = "#{t/p:client_activity}: session #{session_name}";
+static WINDOW_CLIENT_DEFAULT_FORMAT: &str = "#[fg=themelightgrey]#{t/p:client_activity}: session #[default]#{session_name}";
 static WINDOW_CLIENT_DEFAULT_KEY_FORMAT: &str =
-    "#{?#{e|<:#{line},10},#{line},#{?#{e|<:#{line},36},M-#{a:#{e|+:97,#{e|-:#{line},10}}},}}";
+    "#{?#{e|<:#{line},10},#{line},#{e|<:#{line},36},M-#{a:#{e|+:97,#{e|-:#{line},10}}}}";
+
+/// One terminal feature in the info view: green if the client has it, grey if not.
+macro_rules! window_client_feature {
+    ($f:literal) => {
+        concat!(
+            "#{?#{I/f:",
+            $f,
+            "},#[fg=themegreen],#[fg=themelightgrey]}#{p/15:#{l:",
+            $f,
+            "}}#[default]"
+        )
+    };
+}
+
+/// The lines of the info view.
+static WINDOW_CLIENT_INFO_LINES: &[&str] = &[
+    "#[fg=themelightgrey]Client Name   #[#{E:tree-mode-border-style},acs]x#[default] #{client_name} #[fg=themelightgrey]#[fg=themelightgrey](PID #{client_pid})#[default]",
+    "#[fg=themelightgrey]Session       #[#{E:tree-mode-border-style},acs]x#[default] #{session_name}",
+    "#[fg=themelightgrey]Attach Time   #[#{E:tree-mode-border-style},acs]x#[default] #{t:client_created} #[fg=themelightgrey](#{t/r:client_created})#[default]",
+    "#[fg=themelightgrey]Activity Time #[#{E:tree-mode-border-style},acs]x#[default] #{t:client_activity} #[fg=themelightgrey](#{t/r:client_activity})#[default]",
+    "#[fg=themelightgrey]Terminal Type #[#{E:tree-mode-border-style},acs]x#[default] #{?client_termtype,#{client_termtype},Unknown}",
+    "#[fg=themelightgrey]TERM          #[#{E:tree-mode-border-style},acs]x#[default] #{client_termname}",
+    "#[fg=themelightgrey]Size          #[#{E:tree-mode-border-style},acs]x#[default] #{client_width}x#{client_height} #[fg=themelightgrey](cell #{client_cell_width}x#{client_cell_height})#[default]",
+    "#[fg=themelightgrey]Bytes Written #[#{E:tree-mode-border-style},acs]x#[default] #{client_written} #[fg=themelightgrey](#{client_discarded} discarded)#[default]",
+    concat!(
+        "#[fg=themelightgrey]Features      #[#{E:tree-mode-border-style},acs]x#[default] ",
+        window_client_feature!("256"),
+        " ",
+        window_client_feature!("RGB"),
+        " ",
+        window_client_feature!("bpaste"),
+        " ",
+        window_client_feature!("ccolour")
+    ),
+    concat!(
+        "              #[#{E:tree-mode-border-style},acs]x#[default] ",
+        window_client_feature!("clipboard"),
+        " ",
+        window_client_feature!("cstyle"),
+        " ",
+        window_client_feature!("extkeys"),
+        " ",
+        window_client_feature!("focus")
+    ),
+    concat!(
+        "              #[#{E:tree-mode-border-style},acs]x#[default] ",
+        window_client_feature!("hyperlinks"),
+        " ",
+        window_client_feature!("ignorefkeys"),
+        " ",
+        window_client_feature!("margins"),
+        " ",
+        window_client_feature!("mouse")
+    ),
+    concat!(
+        "              #[#{E:tree-mode-border-style},acs]x#[default] ",
+        window_client_feature!("osc7"),
+        " ",
+        window_client_feature!("overline"),
+        " ",
+        window_client_feature!("progressbar"),
+        " ",
+        window_client_feature!("rectfill")
+    ),
+    concat!(
+        "              #[#{E:tree-mode-border-style},acs]x#[default] ",
+        window_client_feature!("sixel"),
+        " ",
+        window_client_feature!("strikethrough"),
+        " ",
+        window_client_feature!("sync"),
+        " ",
+        window_client_feature!("title")
+    ),
+    concat!(
+        "              #[#{E:tree-mode-border-style},acs]x#[default] ",
+        window_client_feature!("usstyle"),
+        " ",
+        window_client_feature!("utf8")
+    ),
+    "#[#{E:tree-mode-border-style},acs]qqqqqqqqqqqqqqn#{R:q,#{window_width}}#[default]",
+    "#[fg=themelightgrey]prefix        #[#{E:tree-mode-border-style},acs]x#[default] #{prefix}",
+    "#[fg=themelightgrey]mouse         #[#{E:tree-mode-border-style},acs]x#[default] #{?mouse,#{?#{I/c:kmous},,#[fg=themered]}on,#[fg=themelightgrey]off} #{?#{I/c:kmous},,#[align=right]unavailable: [kmous] missing}",
+    "#[fg=themelightgrey]set-clipboard #[#{E:tree-mode-border-style},acs]x#[default] #{?#{!=:#{set-clipboard},off},#{?#{I/c:Ms},,#[fg=themered]}#{set-clipboard},#[fg=themelightgrey]off} #{?#{I/c:Ms},,#[align=right]unavailable: [Ms] #{?clipboard_invalid,invalid,missing}}",
+    "#[fg=themelightgrey]get-clipboard #[#{E:tree-mode-border-style},acs]x#[default] #{?#{!=:#{get-clipboard},off},#{?#{I/c:Ms},,#[fg=themered]}#{get-clipboard},#[fg=themelightgrey]off} #{?#{I/c:Ms},,#[align=right]unavailable: [Ms] #{?clipboard_invalid,invalid,missing}}",
+    "#[fg=themelightgrey]focus-events  #[#{E:tree-mode-border-style},acs]x#[default] #{?focus-events,#{?#{I/f:focus},,#[fg=themered]}on,#[fg=themelightgrey]off} #{?#{I/f:focus},,#[align=right]unavailable: [Enfcs] or [Dcfcs] missing}",
+    "#[fg=themelightgrey]extended-keys #[#{E:tree-mode-border-style},acs]x#[default] #{?#{!=:#{extended-keys},off},#{?#{I/f:extkeys},,#[fg=themered]}#{extended-keys},#[fg=themelightgrey]off} #{?#{I/f:extkeys},,#[align=right]unavailable: [Eneks] or [Dseks] missing}",
+    "#[fg=themelightgrey]set-titles    #[#{E:tree-mode-border-style},acs]x#[default] #{?set-titles,on,#[fg=themelightgrey]off}",
+    "#[fg=themelightgrey]escape-time   #[#{E:tree-mode-border-style},acs]x#[default] #{escape-time} ms",
+];
 
 static WINDOW_CLIENT_MENU_ITEMS: [menu_item; 8] = [
     menu_item::new("Detach", b'd' as _, null()),
@@ -32,31 +121,29 @@ static WINDOW_CLIENT_MENU_ITEMS: [menu_item; 8] = [
 
 pub static WINDOW_CLIENT_MODE: window_mode = window_mode {
     name: "client-mode",
+    flags: 0,
     default_format: Some(WINDOW_CLIENT_DEFAULT_FORMAT),
 
     init: window_client_init,
     free: window_client_free,
     resize: window_client_resize,
     update: Some(window_client_update),
+    style_changed: None,
     key: Some(window_client_key),
     key_table: None,
     command: None,
     formats: None,
+    get_screen: None,
 };
 
-#[derive(num_enum::TryFromPrimitive)]
-#[repr(u32)]
-pub enum window_client_sort_type {
-    WINDOW_CLIENT_BY_NAME,
-    WINDOW_CLIENT_BY_SIZE,
-    WINDOW_CLIENT_BY_CREATION_TIME,
-    WINDOW_CLIENT_BY_ACTIVITY_TIME,
-}
-static WINDOW_CLIENT_SORT_LIST: [&str; 4] = ["name", "size", "creation", "activity"];
+static WINDOW_CLIENT_ORDER_SEQ: [sort_order; 4] =
+    [SORT_NAME, SORT_SIZE, SORT_CREATION, SORT_ACTIVITY];
 
 #[repr(C)]
 pub struct window_client_itemdata {
     c: *mut client,
+    // A copy: the client frees its own name when it is lost, while the item holds a reference.
+    ttyname: *mut u8,
 }
 
 #[repr(C)]
@@ -67,6 +154,8 @@ pub struct window_client_modedata {
     format: *mut u8,
     key_format: *mut u8,
     command: *mut u8,
+    hide_preview_this_pane: bool,
+    preview_is_info: bool,
 
     item_list: Vec<*mut window_client_itemdata>,
 }
@@ -86,13 +175,14 @@ pub unsafe fn window_client_add_item(
 pub unsafe fn window_client_free_item(item: *mut window_client_itemdata) {
     unsafe {
         server_client_unref((*item).c);
+        free_((*item).ttyname);
         free_(item);
     }
 }
 
 pub unsafe fn window_client_build(
     modedata: NonNull<c_void>,
-    sort_crit: *mut mode_tree_sort_criteria,
+    sort_crit: *mut sort_criteria,
     _tag: *mut u64,
     filter: *const u8,
 ) {
@@ -105,64 +195,20 @@ pub unsafe fn window_client_build(
         }
         (*data).item_list = Vec::new();
 
-        for c in crate::compat::queue::tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+        for c in sort_get_clients(&*sort_crit) {
             if (*c).session.is_null() || (*c).flags.intersects(CLIENT_UNATTACHEDFLAGS) {
                 continue;
             }
 
             let item = window_client_add_item(data);
             (*item).c = c;
+            (*item).ttyname = if (*c).ttyname.is_null() {
+                xstrdup_(c"").as_ptr()
+            } else {
+                xstrdup((*c).ttyname).as_ptr()
+            };
 
             (*c).references += 1;
-        }
-
-        // TODO double check this ordering is correct
-        match window_client_sort_type::try_from((*sort_crit).field) {
-            Ok(window_client_sort_type::WINDOW_CLIENT_BY_SIZE) => {
-                (*data).item_list.sort_by(|itema, itemb| {
-                    let ca = (**itema).c;
-                    let cb = (**itemb).c;
-
-                    (*ca)
-                        .tty
-                        .sx
-                        .cmp(&(*cb).tty.sx)
-                        .then_with(|| (*ca).tty.sy.cmp(&(*cb).tty.sy))
-                        .then_with(|| i32_to_ordering(strcmp((*ca).name, (*cb).name)))
-                        .maybe_reverse((*sort_crit).reversed)
-                });
-            }
-            Ok(window_client_sort_type::WINDOW_CLIENT_BY_CREATION_TIME) => {
-                (*data).item_list.sort_by(|itema, itemb| {
-                    let ca = (**itema).c;
-                    let cb = (**itemb).c;
-
-                    timer::new(&raw const (*cb).creation_time)
-                        .cmp(&timer::new(&raw const (*ca).creation_time))
-                        .then_with(|| i32_to_ordering(strcmp((*ca).name, (*cb).name)))
-                        .maybe_reverse((*sort_crit).reversed)
-                });
-            }
-            Ok(window_client_sort_type::WINDOW_CLIENT_BY_ACTIVITY_TIME) => {
-                (*data).item_list.sort_by(|itema, itemb| {
-                    let ca = (**itema).c;
-                    let cb = (**itemb).c;
-
-                    timer::new(&raw const (*cb).activity_time)
-                        .cmp(&timer::new(&raw const (*ca).activity_time))
-                        .then_with(|| i32_to_ordering(strcmp((*ca).name, (*cb).name)))
-                        .maybe_reverse((*sort_crit).reversed)
-                });
-            }
-            // C uses name order as the default and as the tie breaker.
-            Ok(window_client_sort_type::WINDOW_CLIENT_BY_NAME) | Err(_) => {
-                (*data).item_list.sort_by(|itema, itemb| {
-                    let ca = (**itema).c;
-                    let cb = (**itemb).c;
-
-                    i32_to_ordering(strcmp((*ca).name, (*cb).name)).maybe_reverse((*sort_crit).reversed)
-                });
-            }
         }
 
         for item in (*data).item_list.iter().copied() {
@@ -199,14 +245,61 @@ pub unsafe fn window_client_build(
     }
 }
 
+/// Draw the info view: a summary of the terminal of the client and some options that depend on it.
+unsafe fn window_client_draw_info(
+    itemdata: NonNull<window_client_itemdata>,
+    ctx: *mut screen_write_ctx,
+    sx: u32,
+    sy: u32,
+) {
+    unsafe {
+        let c = (*itemdata.as_ptr()).c;
+        let s = (*ctx).s;
+        let (cx, cy) = ((*s).cx, (*s).cy);
+
+        let ft = format_create_defaults(null_mut(), c, null_mut(), null_mut(), null_mut());
+        if (*(*c).tty.term).flags.intersects(term_flags::TERM_INVALIDMS) {
+            format_add!(ft, "clipboard_invalid", "1");
+        } else {
+            format_add!(ft, "clipboard_invalid", "0");
+        }
+
+        screen_write_cursormove(ctx, cx as i32, cy as i32, 0);
+        for (i, line) in WINDOW_CLIENT_INFO_LINES.iter().enumerate() {
+            if i as u32 == sy {
+                break;
+            }
+            let template = CString::new(*line).unwrap();
+            let expanded = format_expand(ft, template.as_ptr().cast());
+            screen_write_cursormove(ctx, cx as i32, (cy + i as u32) as i32, 0);
+            format_draw(ctx, &GRID_DEFAULT_CELL, sx, &cstr_to_str(expanded), null_mut(), 0);
+            free_(expanded);
+        }
+
+        // Continue the line of the table to the bottom of the preview.
+        let drawn = WINDOW_CLIENT_INFO_LINES.len().min(sy as usize) as u32;
+        if sx > 14 && drawn < sy {
+            let w = (*(*(*c).session).curw).window;
+            let mut gc: grid_cell = zeroed();
+            memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
+            style_apply(&raw mut gc, (*w).options, c!("tree-mode-border-style"), null_mut());
+            screen_write_cursormove(ctx, (cx + 14) as i32, (cy + drawn) as i32, 0);
+            screen_write_vline(ctx, sy - drawn, 0, 0, &raw const gc);
+        }
+
+        format_free(ft);
+    }
+}
+
 pub unsafe fn window_client_draw(
-    _modedata: *mut c_void,
+    modedata: *mut c_void,
     itemdata: Option<NonNull<c_void>>,
     ctx: *mut screen_write_ctx,
     sx: u32,
     sy: u32,
 ) {
     unsafe {
+        let data: *mut window_client_modedata = modedata.cast();
         let item: Option<NonNull<window_client_itemdata>> = itemdata.map(NonNull::cast);
         let c = (*item.unwrap().as_ptr()).c;
         let s = (*ctx).s;
@@ -217,7 +310,15 @@ pub unsafe fn window_client_draw(
         if (*c).session.is_null() || (*c).flags.intersects(CLIENT_UNATTACHEDFLAGS) {
             return;
         }
-        let wp = (*(*(*(*c).session).curw).window).active;
+        if (*data).preview_is_info {
+            window_client_draw_info(item.unwrap(), ctx, sx, sy);
+            return;
+        }
+        let w = (*(*(*c).session).curw).window;
+        let mut wp = (*w).active;
+        if (*data).hide_preview_this_pane && wp == (*data).wp {
+            wp = tailq_first(&raw mut (*w).last_panes);
+        }
 
         let mut lines = status_line_size(c);
         if lines >= sy {
@@ -226,14 +327,19 @@ pub unsafe fn window_client_draw(
         let at = if status_at_line(c) == 0 { lines } else { 0 };
 
         screen_write_cursormove(ctx, cx as i32, (cy + at) as i32, 0);
-        screen_write_preview(ctx, &raw mut (*wp).base, sx, sy - 2 - lines);
+        if !wp.is_null() {
+            screen_write_preview(ctx, &raw mut (*wp).base, sx, sy - 2 - lines);
+        }
 
         if at != 0 {
             screen_write_cursormove(ctx, cx as i32, (cy + 2) as i32, 0);
         } else {
             screen_write_cursormove(ctx, cx as i32, (cy + sy - 1 - lines) as i32, 0);
         }
-        screen_write_hline(ctx, sx, 0, 0, box_lines::BOX_LINES_DEFAULT, null());
+        let mut gc: grid_cell = zeroed();
+        memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
+        style_apply(&raw mut gc, (*w).options, c!("tree-mode-border-style"), null_mut());
+        screen_write_hline(ctx, sx, 0, 0, box_lines::BOX_LINES_DEFAULT, &raw const gc);
 
         if at != 0 {
             screen_write_cursormove(ctx, cx as i32, cy as i32, 0);
@@ -278,8 +384,29 @@ pub unsafe fn window_client_get_key(
     }
 }
 
+const WINDOW_CLIENT_HELP_LINES: [&str; 9] = [
+    "#[fg=themelightgrey]          i #[#{E:tree-mode-border-style},acs]x#[default] Toggle info view",
+    "#[fg=themelightgrey]      Enter #[#{E:tree-mode-border-style},acs]x#[default] Choose selected %1",
+    "#[fg=themelightgrey]          d #[#{E:tree-mode-border-style},acs]x#[default] Detach selected %1",
+    "#[fg=themelightgrey]          D #[#{E:tree-mode-border-style},acs]x#[default] Detach tagged %1s",
+    "#[fg=themelightgrey]          x #[#{E:tree-mode-border-style},acs]x#[default] Detach selected %1",
+    "#[fg=themelightgrey]          X #[#{E:tree-mode-border-style},acs]x#[default] Detach tagged %1s",
+    "#[fg=themelightgrey]          z #[#{E:tree-mode-border-style},acs]x#[default] Suspend selected %1",
+    "#[fg=themelightgrey]          Z #[#{E:tree-mode-border-style},acs]x#[default] Suspend tagged %1s",
+    "#[fg=themelightgrey]          f #[#{E:tree-mode-border-style},acs]x#[default] Enter a filter",
+];
+
+fn window_client_help() -> (u32, &'static str, &'static [&'static str]) {
+    (0, "client", &WINDOW_CLIENT_HELP_LINES)
+}
+
+fn window_client_sort(sort_crit: &mut sort_criteria) {
+    sort_use_order_seq(sort_crit, &WINDOW_CLIENT_ORDER_SEQ);
+}
+
 pub unsafe fn window_client_init(
     wme: NonNull<window_mode_entry>,
+    _item: *mut cmdq_item,
     _fs: *mut cmd_find_state,
     args: *mut args,
 ) -> *mut screen {
@@ -292,6 +419,8 @@ pub unsafe fn window_client_init(
         std::ptr::write(&raw mut (*data).item_list, Vec::new()); // xcalloc leaves a null Vec
         (*wme.as_ptr()).data = data.cast();
         (*data).wp = wp;
+        (*data).hide_preview_this_pane = !args.is_null() && args_has(args, 'h');
+        (*data).preview_is_info = !args.is_null() && args_has(args, 'i');
 
         if args.is_null() || !args_has(args, 'F') {
             (*data).format = xstrdup__(WINDOW_CLIENT_DEFAULT_FORMAT);
@@ -318,12 +447,16 @@ pub unsafe fn window_client_init(
             Some(window_client_menu),
             None,
             Some(window_client_get_key),
+            None,
+            Some(window_client_sort),
+            Some(window_client_help),
             data.cast(),
             WINDOW_CLIENT_MENU_ITEMS.as_slice(),
-            &WINDOW_CLIENT_SORT_LIST,
             &raw mut s,
         );
         mode_tree_zoom((*data).data, args);
+
+        mode_tree_view_name((*data).data, if (*data).preview_is_info { "info" } else { "preview" });
 
         mode_tree_build((*data).data);
         mode_tree_draw(&mut *(*data).data);
@@ -412,23 +545,28 @@ pub unsafe fn window_client_key(
         let mtd: *mut mode_tree_data = (*data).data;
 
         let mut finished = mode_tree_key(mtd, c, &raw mut key, m, null_mut(), null_mut()) != 0;
-        match key as u8 {
-            b'd' | b'x' | b'z' => {
+        match u8::try_from(key).ok() {
+            Some(b'd' | b'x' | b'z') => {
                 let item: NonNull<window_client_itemdata> = mode_tree_get_current(mtd).cast();
                 window_client_do_detach(NonNull::new(data.cast()).unwrap(), item.cast(), c, key);
                 mode_tree_build(mtd);
             }
-            b'D' | b'X' | b'Z' => {
+            Some(b'D' | b'X' | b'Z') => {
                 mode_tree_each_tagged(mtd, Some(window_client_do_detach), c, key, 0);
                 mode_tree_build(mtd);
             }
-            b'\r' => {
+            Some(b'i') => {
+                (*data).preview_is_info = !(*data).preview_is_info;
+                mode_tree_view_name(mtd, if (*data).preview_is_info { "info" } else { "preview" });
+                mode_tree_build(mtd);
+            }
+            Some(b'\r') => {
                 let item: NonNull<window_client_itemdata> = mode_tree_get_current(mtd).cast();
                 mode_tree_run_command(
                     c,
                     null_mut(),
                     (*data).command,
-                    cstr_to_str_((*(*item.as_ptr()).c).ttyname).as_deref(),
+                    cstr_to_str_((*item.as_ptr()).ttyname).as_deref(),
                 );
                 finished = true;
             }

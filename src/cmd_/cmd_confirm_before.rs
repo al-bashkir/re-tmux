@@ -18,7 +18,7 @@ pub static CMD_CONFIRM_BEFORE_ENTRY: cmd_entry = cmd_entry {
     alias: Some("confirm"),
 
     args: args_parse::new("bc:p:t:y", 1, 1, Some(cmd_confirm_before_args_parse)),
-    usage: "[-by] [-c confirm_key] [-p prompt] [-t target-pane] command",
+    usage: "[-by] [-c confirm-key] [-p prompt] [-t target-client] command",
 
     flags: cmd_flag::CMD_CLIENT_TFLAG,
     exec: cmd_confirm_before_exec,
@@ -63,7 +63,7 @@ unsafe fn cmd_confirm_before_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
                 cdata.confirm_key = *confirm_key as _;
             } else {
                 cmdq_error!(item, "invalid confirm key");
-                // free_(cdata);
+                cmd_list_free(cdata.cmdlist);
                 return cmd_retval::CMD_RETURN_ERROR;
             }
         } else {
@@ -102,8 +102,8 @@ unsafe fn cmd_confirm_before_callback(
     c: *mut client,
     cdata: NonNull<cmd_confirm_before_data>,
     s: *const u8,
-    _done: i32,
-) -> i32 {
+    _key: prompt_key_result,
+) -> prompt_result {
     unsafe {
         let item = (*cdata.as_ptr()).item;
         let mut retcode: i32 = 1;
@@ -117,7 +117,7 @@ unsafe fn cmd_confirm_before_callback(
                 break 'out;
             }
             if *s != (*cdata.as_ptr()).confirm_key
-                && (*s != b'\0' || !(*cdata.as_ptr()).default_yes)
+                && (*s != b'\r' || !(*cdata.as_ptr()).default_yes)
             {
                 break 'out;
             }
@@ -140,7 +140,7 @@ unsafe fn cmd_confirm_before_callback(
             }
             cmdq_continue(item);
         }
-        0
+        prompt_result::PROMPT_CLOSE
     }
 }
 

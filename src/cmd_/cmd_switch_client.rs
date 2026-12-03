@@ -18,8 +18,8 @@ pub static CMD_SWITCH_CLIENT_ENTRY: cmd_entry = cmd_entry {
     name: "switch-client",
     alias: Some("switchc"),
 
-    args: args_parse::new("lc:EFnpt:rT:Z", 0, 0, None),
-    usage: "[-ElnprZ] [-c target-client] [-t target-session] [-T key-table]",
+    args: args_parse::new("c:EFlnO:pt:rT:Z", 0, 0, None),
+    usage: "[-ElnprZ] [-c target-client] [-t target-session] [-T key-table] [-O order]",
 
     flags: cmd_flag::CMD_READONLY.union(cmd_flag::CMD_CLIENT_CFLAG),
     exec: cmd_switch_client_exec,
@@ -37,7 +37,9 @@ unsafe fn cmd_switch_client_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
 
         let type_: cmd_find_type;
         let flags: cmd_find_flags;
-        if !tflag.is_null() && *tflag.add(strcspn(tflag, c!(":.%"))) != b'\0' {
+        if !tflag.is_null()
+            && (*tflag.add(strcspn(tflag, c!(":.%"))) != b'\0' || streq_(tflag, "="))
+        {
             type_ = cmd_find_type::CMD_FIND_PANE;
             flags = cmd_find_flags::empty();
         } else {
@@ -52,6 +54,16 @@ unsafe fn cmd_switch_client_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
         let wp = target.wp;
 
         if args_has(args, 'r') {
+            // A client of another user that is read-only must not make itself or another client
+            // read-write. (C reads the issuing client without a check for NULL.)
+            let c = cmdq_get_client(item);
+            if (*tc).flags.intersects(client_flag::READONLY)
+                && !c.is_null()
+                && proc_get_peer_uid((*c).peer) != libc::getuid()
+            {
+                cmdq_error!(item, "client is read-only");
+                return cmd_retval::CMD_RETURN_ERROR;
+            }
             if (*tc).flags.intersects(client_flag::READONLY) {
                 (*tc).flags &= !(client_flag::READONLY | client_flag::IGNORESIZE);
             } else {
@@ -72,14 +84,18 @@ unsafe fn cmd_switch_client_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
             return cmd_retval::CMD_RETURN_NORMAL;
         }
 
+        let Some(sort_crit) = sort_criteria_from_args_checked(args, item) else {
+            return cmd_retval::CMD_RETURN_ERROR;
+        };
+
         if args_has(args, 'n') {
-            s = session_next_session((*tc).session);
+            s = session_next_session((*tc).session, &sort_crit);
             if s.is_null() {
                 cmdq_error!(item, "can't find next session");
                 return cmd_retval::CMD_RETURN_ERROR;
             }
         } else if args_has(args, 'p') {
-            s = session_previous_session((*tc).session);
+            s = session_previous_session((*tc).session, &sort_crit);
             if s.is_null() {
                 cmdq_error!(item, "can't find previous session");
                 return cmd_retval::CMD_RETURN_ERROR;
@@ -100,12 +116,17 @@ unsafe fn cmd_switch_client_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
             }
             if !wl.is_null() && !wp.is_null() && wp != (*(*wl).window).active {
                 let w = (*wl).window;
-                if window_push_zoom(w, false, args_has(args, 'Z')) {
+                let visible = if !(*w).modal.is_null() && wp != (*w).modal {
+                    true
+                } else {
+                    window_pane_is_visible(wp)
+                };
+                if !visible && window_push_zoom(w, false, args_has(args, 'Z')) {
                     server_redraw_window(w);
                 }
                 window_redraw_active_switch(w, wp);
                 window_set_active_pane(w, wp, 1);
-                if window_pop_zoom(w) {
+                if !visible && window_pop_zoom(w) {
                     server_redraw_window(w);
                 }
             }

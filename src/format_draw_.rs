@@ -36,7 +36,8 @@ fn format_is_type(fr: &format_range, sy: &style) -> bool {
     match fr.type_ {
         style_range_type::STYLE_RANGE_NONE
         | style_range_type::STYLE_RANGE_LEFT
-        | style_range_type::STYLE_RANGE_RIGHT => true,
+        | style_range_type::STYLE_RANGE_RIGHT
+        | style_range_type::STYLE_RANGE_CONTROL => true,
         style_range_type::STYLE_RANGE_PANE
         | style_range_type::STYLE_RANGE_WINDOW
         | style_range_type::STYLE_RANGE_SESSION => fr.argument == sy.range_argument,
@@ -908,6 +909,7 @@ pub unsafe fn format_draw(
         let mut list_align = style_align::STYLE_ALIGN_DEFAULT;
 
         let mut gc: grid_cell = zeroed();
+        let mut base_default: grid_cell = zeroed();
         let mut current_default: grid_cell = zeroed();
         let mut sy: style = zeroed();
         let mut saved_sy: style = zeroed();
@@ -917,7 +919,10 @@ pub unsafe fn format_draw(
         let mut fr = null_mut();
         let mut frs: format_ranges = zeroed();
 
+        memcpy__(&raw mut base_default, base);
         memcpy__(&raw mut current_default, base);
+        // From here the default is the copy, which set-default can change.
+        let base: *const grid_cell = &raw const base_default;
         style_set(&raw mut sy, &raw mut current_default);
         tailq_init(&raw mut frs);
         // log_debug("%s: %s", __func__, expanded);
@@ -1032,6 +1037,15 @@ pub unsafe fn format_draw(
                     sy.gc.fg = (*base).fg;
                 }
 
+                // Resolve any hyperlink and store it in the cell. The URI doubles as the internal
+                // ID so repeated links share one entry and the ID stays stable across redraws.
+                let link_uri = style_link(&raw const sy);
+                sy.gc.link = if !link_uri.is_null() && !(*os).hyperlinks.is_null() {
+                    hyperlinks_put((*os).hyperlinks, link_uri, link_uri)
+                } else {
+                    0
+                };
+
                 // If this style has a fill colour, store it for later.
                 if sy.fill != 8 {
                     fill = sy.fill;
@@ -1043,6 +1057,10 @@ pub unsafe fn format_draw(
                     sy.default_type = style_default_type::STYLE_DEFAULT_BASE;
                 } else if sy.default_type == style_default_type::STYLE_DEFAULT_POP {
                     memcpy__(&raw mut current_default, base);
+                    sy.default_type = style_default_type::STYLE_DEFAULT_BASE;
+                } else if sy.default_type == style_default_type::STYLE_DEFAULT_SET {
+                    memcpy__(&raw mut base_default, &raw const saved_sy.gc);
+                    memcpy__(&raw mut current_default, &raw const saved_sy.gc);
                     sy.default_type = style_default_type::STYLE_DEFAULT_BASE;
                 }
 
@@ -1149,7 +1167,7 @@ pub unsafe fn format_draw(
                 if !srs.is_null() {
                     if !fr.is_null() && !format_is_type(&*fr, &sy) {
                         if s[current as usize].cx != (*fr).start {
-                            (*fr).end = s[current as usize].cx + 1;
+                            (*fr).end = s[current as usize].cx;
                             tailq_insert_tail(&raw mut frs, fr);
                         } else {
                             free_(fr);
@@ -1351,6 +1369,15 @@ pub unsafe fn format_draw(
                             sr.end
                         );
                     }
+                    style_range_type::STYLE_RANGE_CONTROL => {
+                        log_debug!(
+                            "{}: range control|{} at {}-{}",
+                            func,
+                            sr.argument,
+                            sr.start,
+                            sr.end
+                        );
+                    }
                 }
                 format_free_range(&raw mut frs, fr);
             }
@@ -1404,8 +1431,6 @@ pub unsafe fn format_width(expanded: &str) -> u32 {
                 }
                 if more == utf8_state::UTF8_DONE {
                     width += ud.width as u32;
-                } else {
-                    cp = cp.wrapping_sub(ud.have as usize);
                 }
             } else if *cp > 0x1f && *cp < 0x7f {
                 width += 1;

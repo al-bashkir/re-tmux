@@ -18,8 +18,8 @@ pub static CMD_CHOOSE_TREE_ENTRY: cmd_entry = cmd_entry {
     name: "choose-tree",
     alias: None,
 
-    args: args_parse::new("F:f:GK:NO:rst:wZ", 0, 1, Some(cmd_choose_tree_args_parse)),
-    usage: "[-GNrswZ] [-F format] [-f filter] [-K key-format] [-O sort-order] [-t target-pane] [template]",
+    args: args_parse::new("F:f:GhK:kNO:rst:wyZ", 0, 1, Some(cmd_choose_tree_args_parse)),
+    usage: "[-GhkNrswZ] [-F format] [-f filter] [-K key-format] [-O sort-order] [-t target-pane] [template]",
 
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
     source: cmd_entry_flag::zeroed(),
@@ -32,8 +32,8 @@ pub static CMD_CHOOSE_CLIENT_ENTRY: cmd_entry = cmd_entry {
     name: "choose-client",
     alias: None,
 
-    args: args_parse::new("F:f:K:NO:rt:Z", 0, 1, Some(cmd_choose_tree_args_parse)),
-    usage: "[-NrZ] [-F format] [-f filter] [-K key-format] [-O sort-order] [-t target-pane] [template]",
+    args: args_parse::new("F:f:hiK:kNO:rt:yZ", 0, 1, Some(cmd_choose_tree_args_parse)),
+    usage: "[-hikNrZ] [-F format] [-f filter] [-K key-format] [-O sort-order] [-t target-pane] [template]",
 
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
     source: cmd_entry_flag::zeroed(),
@@ -46,8 +46,8 @@ pub static CMD_CHOOSE_BUFFER_ENTRY: cmd_entry = cmd_entry {
     name: "choose-buffer",
     alias: None,
 
-    args: args_parse::new("F:f:K:NO:rt:Z", 0, 1, Some(cmd_choose_tree_args_parse)),
-    usage: "[-NrZ] [-F format] [-f filter] [-K key-format] [-O sort-order] [-t target-pane] [template]",
+    args: args_parse::new("F:f:K:kNO:rt:yZ", 0, 1, Some(cmd_choose_tree_args_parse)),
+    usage: "[-kNrZ] [-F format] [-f filter] [-K key-format] [-O sort-order] [-t target-pane] [template]",
 
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
     source: cmd_entry_flag::zeroed(),
@@ -60,13 +60,41 @@ pub static CMD_CUSTOMIZE_MODE_ENTRY: cmd_entry = cmd_entry {
     name: "customize-mode",
     alias: None,
 
-    args: args_parse::new("F:f:Nt:Z", 0, 0, None),
-    usage: "[-NZ] [-F format] [-f filter] [-t target-pane]",
+    args: args_parse::new("F:f:kNt:yZ", 0, 0, None),
+    usage: "[-kNZ] [-F format] [-f filter] [-t target-pane]",
 
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
     source: cmd_entry_flag::zeroed(),
 
     flags: cmd_flag::empty(),
+    exec: cmd_choose_tree_exec,
+};
+
+pub static CMD_SWITCH_MODE_ENTRY: cmd_entry = cmd_entry {
+    name: "switch-mode",
+    alias: None,
+
+    args: args_parse::new("F:kst:wZ", 0, 1, Some(cmd_choose_tree_args_parse)),
+    usage: "[-kswZ] [-F format] [-t target-pane] [command]",
+
+    target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
+    source: cmd_entry_flag::zeroed(),
+
+    flags: cmd_flag::empty(),
+    exec: cmd_choose_tree_exec,
+};
+
+pub static CMD_DISPLAY_PANES_ENTRY: cmd_entry = cmd_entry {
+    name: "display-panes",
+    alias: Some("displayp"),
+
+    args: args_parse::new("d:kNs:t:Z", 0, 1, Some(cmd_choose_tree_args_parse)),
+    usage: "[-kNZ] [-d duration] [-s source-window] [-t target-pane] [template]",
+
+    source: cmd_entry_flag::new(b's', cmd_find_type::CMD_FIND_WINDOW, cmd_find_flags::empty()),
+    target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
+
+    flags: cmd_flag::CMD_AFTERHOOK,
     exec: cmd_choose_tree_exec,
 };
 
@@ -84,6 +112,10 @@ unsafe fn cmd_choose_tree_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
         let target = cmdq_get_target(item);
         let wp = (*target).wp;
 
+        if sort_criteria_from_args_checked(args, item).is_none() {
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+
         let mode = if std::ptr::eq(cmd_get_entry(self_), &CMD_CHOOSE_BUFFER_ENTRY) {
             if paste_is_empty() {
                 return cmd_retval::CMD_RETURN_NORMAL;
@@ -96,11 +128,15 @@ unsafe fn cmd_choose_tree_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
             &raw const WINDOW_CLIENT_MODE
         } else if std::ptr::eq(cmd_get_entry(self_), &CMD_CUSTOMIZE_MODE_ENTRY) {
             &raw const WINDOW_CUSTOMIZE_MODE
+        } else if std::ptr::eq(cmd_get_entry(self_), &CMD_SWITCH_MODE_ENTRY) {
+            &raw const WINDOW_SWITCH_MODE
+        } else if std::ptr::eq(cmd_get_entry(self_), &CMD_DISPLAY_PANES_ENTRY) {
+            &raw const WINDOW_PANES_MODE
         } else {
             &raw const WINDOW_TREE_MODE
         };
 
-        window_pane_set_mode(wp, null_mut(), mode, target, args);
+        window_pane_set_mode(wp, null_mut(), mode, item, target, args);
         cmd_retval::CMD_RETURN_NORMAL
     }
 }

@@ -191,7 +191,7 @@ fn alerts_check_bell(w: &window) -> window_flag {
             if !alerts_action_applies(&*wl, "bell-action") {
                 continue;
             }
-            notify_winlink(c"alert-bell", wl);
+            events_fire_winlink("alert-bell", wl);
 
             if (*s).flags & SESSION_ALERTED != 0 {
                 continue;
@@ -222,6 +222,9 @@ fn alerts_check_activity(w: &window) -> window_flag {
         for wl in tailq_foreach_const::<_, crate::discr_wentry>(&raw const w.winlinks)
             .map(NonNull::as_ptr)
         {
+            if (*wl).flags.intersects(winlink_flags::WINLINK_ACTIVITY) {
+                continue;
+            }
             let s = (*wl).session;
             if (*s).curw != wl || (*s).attached == 0 {
                 (*wl).flags |= winlink_flags::WINLINK_ACTIVITY;
@@ -230,7 +233,7 @@ fn alerts_check_activity(w: &window) -> window_flag {
             if !alerts_action_applies(&*wl, "activity-action") {
                 continue;
             }
-            notify_winlink(c"alert-activity", wl);
+            events_fire_winlink("alert-activity", wl);
 
             if (*s).flags & SESSION_ALERTED != 0 {
                 continue;
@@ -272,7 +275,7 @@ fn alerts_check_silence(w: &window) -> window_flag {
             if !alerts_action_applies(&*wl, "silence-action") {
                 continue;
             }
-            notify_winlink(c"alert-silence", wl);
+            events_fire_winlink("alert-silence", wl);
 
             if (*s).flags & SESSION_ALERTED != 0 {
                 continue;
@@ -306,9 +309,9 @@ fn alerts_set_message(wl: &winlink, type_: &str, option: &str) {
                 continue;
             }
             if std::ptr::eq((*(*c).session).curw, wl) {
-                status_message_set!(c, -1, 1, false, "{type_} in current window",);
+                status_message_set!(c, -1, 1, false, false, "{type_} in current window",);
             } else {
-                status_message_set!(c, -1, 1, false, "{type_} in window {}", wl.idx);
+                status_message_set!(c, -1, 1, false, false, "{type_} in window {}", wl.idx);
             }
         }
     }

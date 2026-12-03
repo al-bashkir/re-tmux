@@ -47,12 +47,14 @@ RB_GENERATE!(
 );
 static mut INPUT_KEY_TREE: input_key_tree = rb_initializer();
 
-const INPUT_KEY_DEFAULTS_LEN: usize = 83;
+const INPUT_KEY_DEFAULTS_LEN: usize = 85;
 
-static mut INPUT_KEY_DEFAULTS: [input_key_entry; 83] = [
+static mut INPUT_KEY_DEFAULTS: [input_key_entry; 85] = [
     // Paste keys.
     input_key_entry::new(keyc::KEYC_PASTE_START as u64, c"\x1b[200~"),
+    input_key_entry::new(keyc::KEYC_PASTE_START as u64 | KEYC_IMPLIED_META, c"\x1b[200~"),
     input_key_entry::new(keyc::KEYC_PASTE_END as u64, c"\x1b[201~"),
+    input_key_entry::new(keyc::KEYC_PASTE_END as u64 | KEYC_IMPLIED_META, c"\x1b[201~"),
     // Function keys.
     input_key_entry::new(keyc::KEYC_F1 as u64, c"\x1bOP"),
     input_key_entry::new(keyc::KEYC_F2 as u64, c"\x1bOQ"),
@@ -294,7 +296,7 @@ pub unsafe fn input_key_extended(bev: *mut bufferevent, mut key: key_code) -> i3
             _ = xsnprintf_!(
                 tmp.as_mut_ptr().cast(),
                 sizeof_tmp,
-                "\x1b[{};{}",
+                "\x1b[{};{}u",
                 key,
                 modifier as char,
             );
@@ -343,9 +345,12 @@ pub unsafe fn input_key_vt10x(bev: *mut bufferevent, mut key: key_code) -> i32 {
             return 0;
         }
 
-        /* Prevent TAB and RET from being swallowed by C0 remapping logic. */
+        /*
+         * Prevent TAB, CR and LF from being swallowed by the C0 remapping
+         * logic.
+         */
         let onlykey: key_code = key & KEYC_MASK_KEY;
-        if onlykey == b'\r' as u64 || onlykey == b'\t' as u64 {
+        if onlykey == b'\r' as u64 || onlykey == b'\n' as u64 || onlykey == b'\t' as u64 {
             key &= !KEYC_CTRL;
         }
 
@@ -387,9 +392,14 @@ pub unsafe fn input_key_mode1(bev: *mut bufferevent, key: key_code) -> i32 {
     unsafe {
         log_debug!("{}: key in {}", "input_key_mode1", key);
 
+        // A regular or shifted key + Meta.
+        if (key & (KEYC_CTRL | KEYC_META)) == KEYC_META {
+            return input_key_vt10x(bev, key);
+        }
+
         // As per https://invisible-island.net/xterm/modified-keys-us-pc105.html.
         let onlykey = key & KEYC_MASK_KEY;
-        if (key & (KEYC_META | KEYC_CTRL)) == KEYC_CTRL
+        if key & KEYC_CTRL != 0
             && (onlykey == ' ' as u64
                 || onlykey == '/' as u64
                 || onlykey == '@' as u64
@@ -397,11 +407,6 @@ pub unsafe fn input_key_mode1(bev: *mut bufferevent, key: key_code) -> i32 {
                 || (onlykey >= '2' as u64 && onlykey <= '8' as u64)
                 || (onlykey >= '@' as u64 && onlykey <= '~' as u64))
         {
-            return input_key_vt10x(bev, key);
-        }
-
-        // A regular key + Meta. In the absence of a standard to back this, we mimic what iTerm 2 does.
-        if (key & (KEYC_CTRL | KEYC_META)) == KEYC_META {
             return input_key_vt10x(bev, key);
         }
     }
@@ -430,16 +435,38 @@ pub unsafe fn input_key(s: *mut screen, bev: *mut bufferevent, mut key: key_code
 
         // Is this backspace?
         if (key & KEYC_MASK_KEY) == keyc::KEYC_BSPACE as u64 {
-            let mut newkey = options_get_number_(GLOBAL_OPTIONS, "backspace") as key_code;
-            if newkey >= 0x7f {
-                newkey = '\x7f' as u64;
+            let newkey = options_get_number_(GLOBAL_OPTIONS, "backspace") as key_code;
+            log_debug!(
+                "{}: key 0x{:x} is backspace -> 0x{:x}",
+                _s(__func__),
+                key,
+                newkey
+            );
+            if (key & KEYC_MASK_MODIFIERS) == 0 {
+                ud.data[0] = 255;
+                if (newkey & KEYC_MASK_MODIFIERS) == 0 {
+                    ud.data[0] = newkey as u8;
+                } else if (newkey & KEYC_MASK_MODIFIERS) == KEYC_CTRL {
+                    let newkey = newkey & KEYC_MASK_KEY;
+                    if newkey == b'?' as u64 {
+                        ud.data[0] = 0x7f;
+                    } else if (b'@' as u64..=b'_' as u64).contains(&newkey) {
+                        ud.data[0] = (newkey - 0x40) as u8;
+                    } else if (b'a' as u64..=b'z' as u64).contains(&newkey) {
+                        ud.data[0] = (newkey - 0x60) as u8;
+                    }
+                }
+                if ud.data[0] != 255 {
+                    input_key_write(__func__, bev, ud.data.as_ptr().cast(), 1);
+                }
+                return 0;
             }
-            key = newkey | (key & (KEYC_MASK_MODIFIERS | KEYC_MASK_FLAGS));
+            key = newkey | (key & (KEYC_MASK_FLAGS | KEYC_MASK_MODIFIERS));
         }
 
         // Is this backtab?
         if (key & KEYC_MASK_KEY) == keyc::KEYC_BTAB as u64 {
-            if (*s).mode.intersects(EXTENDED_KEY_MODES) {
+            if (*s).mode.intersects(mode_flag::MODE_KEYS_EXTENDED_2) {
                 // When in xterm extended mode, remap into S-Tab.
                 key = '\x09' as u64 | (key & !KEYC_MASK_KEY) | KEYC_SHIFT;
             } else {
@@ -495,9 +522,7 @@ pub unsafe fn input_key(s: *mut screen, bev: *mut bufferevent, mut key: key_code
                 key,
                 _s((*ike).data)
             );
-            if (key == keyc::KEYC_PASTE_START as u64 || key == keyc::KEYC_PASTE_END as u64)
-                && !(*s).mode.intersects(mode_flag::MODE_BRACKETPASTE)
-            {
+            if KEYC_IS_PASTE(key) && !(*s).mode.intersects(mode_flag::MODE_BRACKETPASTE) {
                 return 0;
             }
             if (key & KEYC_META != 0) && (!key & KEYC_IMPLIED_META != 0) {
@@ -508,9 +533,7 @@ pub unsafe fn input_key(s: *mut screen, bev: *mut bufferevent, mut key: key_code
         }
 
         // Ignore internal function key codes.
-        if (key >= KEYC_BASE && key < keyc::KEYC_BASE_END as u64)
-            || (KEYC_USER..KEYC_USER_END).contains(&key)
-        {
+        if KEYC_IS_USER(key) || KEYC_IS_SPECIAL(key) || KEYC_IS_MOUSE(key) {
             log_debug!("{}: ignoring key 0x{}", _s(__func__), key);
             return 0;
         }
@@ -609,12 +632,11 @@ pub unsafe fn input_key_get_mouse(
                 sizeof_buf,
                 "\x1b[<{};{};{}{}",
                 (*m).sgr_b,
-                x + 1,
-                y + 1,
+                x.wrapping_add(1),
+                y.wrapping_add(1),
                 (*m).sgr_type as u8 as char,
             )
-            .unwrap() as usize
-                - 1;
+            .unwrap() as usize;
         } else if (*s).mode.intersects(mode_flag::MODE_MOUSE_UTF8) {
             if (*m).b > (MOUSE_PARAM_UTF8_MAX - MOUSE_PARAM_BTN_OFF)
                 || x > (MOUSE_PARAM_UTF8_MAX - MOUSE_PARAM_POS_OFF)
@@ -638,18 +660,18 @@ pub unsafe fn input_key_get_mouse(
             // The incoming x and y may be out of the range which can be
             // supported by the "normal" mouse protocol. Clamp the
             // coordinates to the supported range.
-            if x + MOUSE_PARAM_POS_OFF > MOUSE_PARAM_MAX {
+            if x.wrapping_add(MOUSE_PARAM_POS_OFF) > MOUSE_PARAM_MAX {
                 BUF[len] = MOUSE_PARAM_MAX as u8;
                 len += 1;
             } else {
-                BUF[len] = x as u8 + MOUSE_PARAM_POS_OFF as u8;
+                BUF[len] = x.wrapping_add(MOUSE_PARAM_POS_OFF) as u8;
                 len += 1;
             }
-            if y + MOUSE_PARAM_POS_OFF > MOUSE_PARAM_MAX {
+            if y.wrapping_add(MOUSE_PARAM_POS_OFF) > MOUSE_PARAM_MAX {
                 BUF[len] = MOUSE_PARAM_MAX as u8;
                 len += 1;
             } else {
-                BUF[len] = y as u8 + MOUSE_PARAM_POS_OFF as u8;
+                BUF[len] = y.wrapping_add(MOUSE_PARAM_POS_OFF) as u8;
                 len += 1;
             }
         }
@@ -677,7 +699,7 @@ pub unsafe fn input_key_mouse(wp: *mut window_pane, m: *mut mouse_event) {
         if cmd_mouse_at(wp, m, &raw mut x, &raw mut y, 0) != 0 {
             return;
         }
-        if !window_pane_visible(wp) {
+        if !window_pane_is_visible(wp) {
             return;
         }
         if input_key_get_mouse(s, m, x, y, &raw mut buf, &raw mut len) == 0 {
@@ -685,5 +707,53 @@ pub unsafe fn input_key_mouse(wp: *mut window_pane, m: *mut mouse_event) {
         }
         log_debug!("writing mouse {1:0$} to %{2}", len, _s(buf), (*wp).id);
         input_key_write(__func__, (*wp).event, buf, len);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_keys_have_names() {
+        let _lock = lookup_key_lock();
+        // SAFETY: the table has INPUT_KEY_DEFAULTS_LEN entries and nothing writes it while the tests run.
+        let defaults = unsafe {
+            std::slice::from_raw_parts(
+                (&raw const INPUT_KEY_DEFAULTS).cast::<input_key_entry>(),
+                INPUT_KEY_DEFAULTS_LEN,
+            )
+        };
+        for ike in defaults {
+            let key = ike.key;
+            assert_eq!(key & !(KEYC_MASK_KEY | KEYC_MASK_MODIFIERS | KEYC_MASK_FLAGS), 0);
+            let base = key & KEYC_MASK_KEY;
+            assert!(base < 0x80 || KEYC_IS_SPECIAL(base), "key {key:#x}");
+            // SAFETY: the result is a NUL terminated string in a static buffer, copied under the lock.
+            let s = unsafe { cstr_to_str(key_string_lookup_key(base, 0)).into_owned() };
+            assert!(!s.starts_with("Invalid#"), "key {key:#x} is {s}");
+        }
+    }
+
+    #[test]
+    fn ignored_internal_keys() {
+        // Keys that stand for no byte sequence are dropped by input_key.
+        for key in [
+            KEYC_USER,
+            KEYC_USER + 5,
+            KEYC_NONE,
+            KEYC_UNKNOWN,
+            keyc::KEYC_FOCUS_IN as u64,
+            keyc::KEYC_ANY as u64,
+            keyc::KEYC_MOUSE as u64,
+            keyc::KEYC_DRAGGING as u64,
+            KEYC_MOUSEDOWN1_PANE,
+            KEYC_WHEELUP_PANE | KEYC_CTRL,
+        ] {
+            assert!(KEYC_IS_USER(key) || KEYC_IS_SPECIAL(key) || KEYC_IS_MOUSE(key));
+        }
+        for key in [b'a' as u64, 0x7f, 0xe9, 0x10ffff, b'a' as u64 | KEYC_CTRL] {
+            assert!(!(KEYC_IS_USER(key) || KEYC_IS_SPECIAL(key) || KEYC_IS_MOUSE(key)));
+        }
     }
 }

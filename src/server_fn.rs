@@ -12,9 +12,31 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use crate::compat::imsg::{IMSG_HEADER_SIZE, MAX_IMSGSIZE};
-use crate::libc::{WEXITSTATUS, WIFEXITED, close, gettimeofday};
+use crate::libc::{WEXITSTATUS, WIFEXITED, WIFSIGNALED, WTERMSIG, close, gettimeofday};
 use crate::*;
 use crate::options_::*;
+
+/// Fire the event for a pane that has exited or died, with its exit status or the signal that
+/// ended it. The signal is a number, as `sig2name` gives it where there is no `sys_signame`.
+unsafe fn server_fire_pane_exit(name: &str, wp: *mut window_pane) {
+    unsafe {
+        let status = (*wp).status;
+        let mut ep = event_payload_create();
+        let mut fs: cmd_find_state = zeroed();
+
+        cmd_find_from_pane(&raw mut fs, wp, cmd_find_flags::empty());
+        event_payload_set_target(&mut ep, &raw const fs);
+        event_payload_set_pane(&mut ep, "pane", wp);
+        event_payload_set_window(&mut ep, "window", (*wp).window);
+        if WIFEXITED(status) {
+            event_payload_set_int(&mut ep, "exit_status", WEXITSTATUS(status));
+        } else if WIFSIGNALED(status) {
+            event_payload_set_string(&mut ep, "exit_signal", WTERMSIG(status).to_string().as_bytes());
+        }
+        event_payload_set_int(&mut ep, "exit_success", (status == 0) as i32);
+        events_fire(name, ep);
+    }
+}
 
 pub unsafe fn server_redraw_client(c: *mut client) {
     unsafe {
@@ -77,8 +99,24 @@ pub unsafe fn server_status_session_group(s: *mut session) {
 pub unsafe fn server_redraw_window(w: *mut window) {
     unsafe {
         for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
-            if !(*c).session.is_null() && (*(*(*c).session).curw).window == w {
+            if !(*c).session.is_null()
+                && !(*(*c).session).curw.is_null()
+                && (*(*(*c).session).curw).window == w
+            {
                 server_redraw_client(c);
+            }
+        }
+    }
+}
+
+pub unsafe fn server_redraw_window_menu(w: *mut window) {
+    unsafe {
+        for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+            if !(*c).session.is_null()
+                && !(*(*c).session).curw.is_null()
+                && (*(*(*c).session).curw).window == w
+            {
+                (*c).flags |= client_flag::REDRAWMENU;
             }
         }
     }
@@ -87,7 +125,10 @@ pub unsafe fn server_redraw_window(w: *mut window) {
 pub unsafe fn server_redraw_window_borders(w: *mut window) {
     unsafe {
         for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
-            if !(*c).session.is_null() && (*(*(*c).session).curw).window == w {
+            if !(*c).session.is_null()
+                && !(*(*c).session).curw.is_null()
+                && (*(*(*c).session).curw).window == w
+            {
                 (*c).flags |= client_flag::REDRAWBORDERS;
             }
         }
@@ -172,14 +213,21 @@ pub unsafe fn server_kill_pane(wp: *mut window_pane) {
     unsafe {
         let w = (*wp).window;
 
-        if window_count_panes(w) == 1 {
+        if window_count_panes(w, true) == 1 {
             server_kill_window(w, 1);
             recalculate_sizes();
         } else {
-            server_unzoom_window(w);
+            window_push_zoom(
+                w,
+                false,
+                (*wp)
+                    .flags
+                    .intersects(window_pane_flags::PANE_FLOATOVERZOOM),
+            );
             server_client_remove_pane(wp);
             layout_close_pane(wp);
             window_remove_pane(w, wp);
+            window_pop_zoom(w);
             server_redraw_window(w);
         }
     }
@@ -187,6 +235,7 @@ pub unsafe fn server_kill_pane(wp: *mut window_pane) {
 
 pub unsafe fn server_kill_window(w: *mut window, renumber: i32) {
     unsafe {
+        window_add_ref(w, c!("server_kill_window"));
         for s in rb_foreach(&raw mut SESSIONS).map(NonNull::as_ptr) {
             if !session_has(s, w) {
                 continue;
@@ -207,6 +256,7 @@ pub unsafe fn server_kill_window(w: *mut window, renumber: i32) {
         }
 
         recalculate_sizes();
+        window_remove_ref(w, c!("server_kill_window"));
     }
 }
 
@@ -261,9 +311,8 @@ pub unsafe fn server_link_window(
                 return -1;
             }
             if killflag {
-                // Can't use session_detach as it will destroy session
-                // if this makes it empty.
-                notify_session_window(c"window-unlinked", dst, (*dstwl).window);
+                // Can't use session_detach as it won't detach the only window.
+                events_fire_winlink("window-unlinked", dstwl);
                 (*dstwl).flags &= !WINLINK_ALERTFLAGS;
                 winlink_stack_remove(&raw mut (*dst).lastw, dstwl);
                 winlink_remove(&raw mut (*dst).windows, dstwl);
@@ -284,6 +333,9 @@ pub unsafe fn server_link_window(
             return -1;
         }
 
+        if MARKED_PANE.wl == srcwl {
+            MARKED_PANE.wl = dstwl;
+        }
         if selectflag {
             session_select(dst, (*dstwl).idx);
         }
@@ -319,6 +371,7 @@ pub unsafe fn server_destroy_pane(wp: *mut window_pane, notify: i32) {
             #[cfg(feature = "utempter")]
             {
                 utempter_remove_record((*wp).fd);
+                libc::kill(libc::getpid(), libc::SIGCHLD);
             }
             bufferevent_free((*wp).event);
             (*wp).event = null_mut();
@@ -333,15 +386,15 @@ pub unsafe fn server_destroy_pane(wp: *mut window_pane, notify: i32) {
             (*wp).pipe_fd = -1;
         }
 
-        let remain_on_exit = options_get_number_((*wp).options, "remain-on-exit");
-        if remain_on_exit != 0 && !(*wp).flags.intersects(window_pane_flags::PANE_STATUSREADY) {
+        if !(*wp).flags.intersects(window_pane_flags::PANE_STATUSREADY) {
             return;
         }
+        let remain_on_exit = options_get_number_((*wp).options, "remain-on-exit");
         'out: {
             match remain_on_exit {
                 0 => (),
-                1 | 2 => {
-                    if remain_on_exit == 2
+                1..=4 => {
+                    if (remain_on_exit == 2 || remain_on_exit == 4)
                         && WIFEXITED((*wp).status)
                         && WEXITSTATUS((*wp).status) == 0
                     {
@@ -354,7 +407,7 @@ pub unsafe fn server_destroy_pane(wp: *mut window_pane, notify: i32) {
 
                     gettimeofday(&raw mut (*wp).dead_time, null_mut());
                     if notify != 0 {
-                        notify_pane(c"pane-died", wp);
+                        server_fire_pane_exit("pane-died", wp);
                     }
 
                     let s = options_get_string_((*wp).options, "remain-on-exit-format");
@@ -382,10 +435,16 @@ pub unsafe fn server_destroy_pane(wp: *mut window_pane, notify: i32) {
         }
 
         if notify != 0 {
-            notify_pane(c"pane-exited", wp);
+            server_fire_pane_exit("pane-exited", wp);
         }
 
-        server_unzoom_window(w);
+        window_push_zoom(
+            w,
+            false,
+            (*wp)
+                .flags
+                .intersects(window_pane_flags::PANE_FLOATOVERZOOM),
+        );
         server_client_remove_pane(wp);
         layout_close_pane(wp);
         window_remove_pane(w, wp);
@@ -393,6 +452,7 @@ pub unsafe fn server_destroy_pane(wp: *mut window_pane, notify: i32) {
         if tailq_empty(&raw mut (*w).panes) {
             server_kill_window(w, 1);
         } else {
+            window_pop_zoom(w);
             server_redraw_window(w);
         }
     }
@@ -420,7 +480,7 @@ pub unsafe fn server_find_session(
     unsafe {
         let mut s_out: *mut session = null_mut();
         for s_loop in rb_foreach(&raw mut SESSIONS).map(NonNull::as_ptr) {
-            if s_loop != s && (s_out.is_null() || f(s_loop, s_out) != 0) {
+            if s_loop != s && f(s_loop, s_out) != 0 {
                 s_out = s_loop;
             }
         }
@@ -430,6 +490,9 @@ pub unsafe fn server_find_session(
 
 pub unsafe fn server_newer_session(s_loop: *mut session, s_out: *mut session) -> i32 {
     unsafe {
+        if s_out.is_null() {
+            return 1;
+        }
         (timer::new(&raw const (*s_loop).activity_time)
             > timer::new(&raw const (*s_out).activity_time)) as i32
     }
@@ -447,15 +510,20 @@ pub unsafe fn server_newer_detached_session(s_loop: *mut session, s_out: *mut se
 pub unsafe fn server_destroy_session(s: *mut session) {
     unsafe {
         let detach_on_destroy = options_get_number_((*s).options, "detach-on-destroy");
+        let sort_crit = sort_criteria {
+            order: SORT_NAME,
+            reversed: false,
+            order_seq: None,
+        };
 
         let mut s_new: *mut session = if detach_on_destroy == 0 {
             server_find_session(s, server_newer_session)
         } else if detach_on_destroy == 2 {
             server_find_session(s, server_newer_detached_session)
         } else if detach_on_destroy == 3 {
-            session_previous_session(s)
+            session_previous_session(s, &sort_crit)
         } else if detach_on_destroy == 4 {
-            session_next_session(s)
+            session_next_session(s, &sort_crit)
         } else {
             null_mut()
         };
@@ -463,14 +531,27 @@ pub unsafe fn server_destroy_session(s: *mut session) {
         if s_new == s {
             s_new = null_mut();
         }
+
+        // If no suitable new session was found above, then look for any
+        // session as an alternative in case a client needs it.
+        let mut cs_new: *mut session = null_mut();
+        if s_new.is_null() && (detach_on_destroy == 1 || detach_on_destroy == 2) {
+            cs_new = server_find_session(s, server_newer_session);
+        }
+
         for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
             if (*c).session != s {
                 continue;
             }
+            let mut use_s = s_new;
+            if use_s.is_null() && (*c).flags.intersects(client_flag::NO_DETACH_ON_DESTROY) {
+                use_s = cs_new;
+            }
+
             (*c).session = null_mut();
             (*c).last_session = null_mut();
-            server_client_set_session(c, s_new);
-            if s_new.is_null() {
+            server_client_set_session(c, use_s);
+            if use_s.is_null() {
                 (*c).flags |= client_flag::EXIT;
             }
         }
@@ -503,6 +584,7 @@ pub unsafe fn server_check_unattached() {
                 }
                 _ => (),
             }
+            server_destroy_session(s);
             session_destroy(s, 1, c!("server_check_unattached"));
         }
     }

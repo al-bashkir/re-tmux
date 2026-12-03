@@ -11,15 +11,15 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::compat::{queue::tailq_foreach, tree::rb_foreach};
+use crate::compat::tree::rb_foreach;
 use crate::*;
 
 pub static CMD_LIST_PANES_ENTRY: cmd_entry = cmd_entry {
     name: "list-panes",
     alias: Some("lsp"),
 
-    args: args_parse::new("asF:f:t:", 0, 0, None),
-    usage: "[-as] [-F format] [-f filter] [-t target-window]",
+    args: args_parse::new("aF:f:O:rst:", 0, 0, None),
+    usage: "[-asr] [-F format] [-f filter] [-O order][-t target-window]",
 
     target: cmd_entry_flag::new(
         b't',
@@ -38,6 +38,10 @@ unsafe fn cmd_list_panes_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retv
         let target = cmdq_get_target(item);
         let s = (*target).s;
         let wl = (*target).wl;
+
+        if sort_criteria_from_args_checked(args, item).is_none() {
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
 
         if args_has(args, 'a') {
             cmd_list_panes_server(self_, item);
@@ -81,6 +85,7 @@ fn cmd_list_panes_window(
 ) {
     unsafe {
         let args = cmd_get_args(self_);
+        let c = cmdq_get_client(item);
 
         let mut template = args_get_(args, 'F');
         if template.is_null() {
@@ -88,7 +93,9 @@ fn cmd_list_panes_window(
                 0 => {
                     template = cstring_concat!(
                         "#{pane_index}: ",
-                        "[#{pane_width}x#{pane_height}] [history ",
+                        "[#{pane_width}x#{pane_height}",
+                        "#{?pane_floating_flag, ",
+                        "#{pane_x}#,#{pane_y}#,#{pane_z}}] [history ",
                         "#{history_size}/#{history_limit}, ",
                         "#{history_bytes} bytes] #{pane_id}",
                         "#{?pane_active, (active),}#{?pane_dead, (dead),}"
@@ -99,7 +106,9 @@ fn cmd_list_panes_window(
                 1 => {
                     template = cstring_concat!(
                         "#{window_index}.#{pane_index}: ",
-                        "[#{pane_width}x#{pane_height}] [history ",
+                        "[#{pane_width}x#{pane_height}",
+                        "#{?pane_floating_flag, ",
+                        "#{pane_x}#,#{pane_y}#,#{pane_z}}] [history ",
                         "#{history_size}/#{history_limit}, ",
                         "#{history_bytes} bytes] #{pane_id}",
                         "#{?pane_active, (active),}#{?pane_dead, (dead),}"
@@ -110,8 +119,10 @@ fn cmd_list_panes_window(
                 2 => {
                     template = cstring_concat!(
                         "#{session_name}:#{window_index}.",
-                        "#{pane_index}: [#{pane_width}x#{pane_height}] ",
-                        "[history #{history_size}/#{history_limit}, ",
+                        "#{pane_index}: [#{pane_width}x#{pane_height}",
+                        "#{?pane_floating_flag, ",
+                        "#{pane_x}#,#{pane_y}#,#{pane_z}}] [history ",
+                        "#{history_size}/#{history_limit}, ",
                         "#{history_bytes} bytes] #{pane_id}",
                         "#{?pane_active, (active),}#{?pane_dead, (dead),}"
                     )
@@ -123,7 +134,12 @@ fn cmd_list_panes_window(
         }
         let filter = args_get_(args, 'f');
 
-        for (n, wp) in tailq_foreach::<_, discr_entry>(&raw mut (*(*wl).window).panes).enumerate() {
+        let sort_crit = sort_criteria_from_args(args);
+
+        let l = sort_get_panes_window((*wl).window, &sort_crit);
+        // tmux 3.8 sets line to the count of the list, not the index.
+        let n = l.len();
+        for wp in l {
             let ft = format_create(
                 cmdq_get_client(item),
                 item,
@@ -131,7 +147,7 @@ fn cmd_list_panes_window(
                 format_flags::empty(),
             );
             format_add!(ft, "line", "{n}");
-            format_defaults(ft, null_mut(), NonNull::new(s), NonNull::new(wl), Some(wp));
+            format_defaults(ft, c, NonNull::new(s), NonNull::new(wl), NonNull::new(wp));
 
             let flag;
             if !filter.is_null() {

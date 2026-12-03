@@ -79,7 +79,7 @@ pub fn format_job_cmp(fj1: &format_job, fj2: &format_job) -> cmp::Ordering {
 bitflags::bitflags! {
     #[repr(transparent)]
     #[derive(Copy, Clone)]
-    pub struct format_modifiers : i32 {
+    pub struct format_modifiers : u64 {
         const FORMAT_TIMESTRING = 0x1;
         const FORMAT_BASENAME   = 0x2;
         const FORMAT_DIRNAME    = 0x4;
@@ -99,11 +99,47 @@ bitflags::bitflags! {
         const FORMAT_CHARACTER = 0x10000;
         const FORMAT_COLOUR = 0x20000;
         const FORMAT_CLIENTS = 0x40000;
+        const FORMAT_NOT = 0x80000;
+        const FORMAT_NOT_NOT = 0x100000;
+        const FORMAT_REPEAT = 0x200000;
+        const FORMAT_QUOTE_ARGUMENTS = 0x400000;
+        const FORMAT_RELATIVE = 0x800000;
+        const FORMAT_CLIENT_TERMCAP = 0x1000000;
+        const FORMAT_CLIENT_TERMFEAT = 0x2000000;
+        const FORMAT_CLIENT_ENVIRON = 0x4000000;
+        const FORMAT_COLOUR_ESC_FG = 0x8000000;
+        const FORMAT_COLOUR_ESC_BG = 0x10000000;
+        const FORMAT_QUOTE_SHELL_SQ = 0x20000000;
+        const FORMAT_OPTIONS = 0x40000000;
+        const FORMAT_ENVIRON = 0x80000000;
+        const FORMAT_DIFFERENCE = 0x100000000;
+        const FORMAT_CYCLE = 0x200000000;
     }
 }
 
+/// Maximum pad and trim width.
+const FORMAT_MAX_WIDTH: i32 = 10000;
+
+/// Maximum repeat count.
+const FORMAT_MAX_REPEAT: i32 = 10000;
+
+/// Maximum repeat result size in bytes.
+const FORMAT_MAX_REPEAT_SIZE: usize = 65536;
+
+/// Maximum precision.
+const FORMAT_MAX_PRECISION: i32 = 100;
+
 /// Limit on recursion.
 const FORMAT_LOOP_LIMIT: i32 = 100;
+
+/// Limit on time taken (milliseconds).
+const FORMAT_TIME_LIMIT: u64 = 100;
+
+/// How often to check the time in long loops.
+const FORMAT_TIME_LOOP_CHECK: u32 = 10000;
+
+/// Fixed animation period (ms): redraw interval and shortest frame step.
+const FORMAT_CYCLE_PERIOD: u32 = 100;
 
 bitflags::bitflags! {
     /// Format expand flags.
@@ -112,6 +148,7 @@ bitflags::bitflags! {
     pub struct format_expand_flags: i32 {
         const FORMAT_EXPAND_TIME = 0x1;
         const FORMAT_EXPAND_NOJOBS = 0x2;
+        const FORMAT_EXPAND_NOCYCLE = 0x4;
     }
 }
 
@@ -168,9 +205,11 @@ RB_GENERATE!(
 pub struct format_expand_state {
     pub ft: *mut format_tree,
     pub loop_: u32,
+    pub start_time: u64,
+    pub flags: format_expand_flags,
+
     pub time: time_t,
     pub tm: tm,
-    pub flags: format_expand_flags,
 }
 
 /// Format modifier.
@@ -269,6 +308,7 @@ pub unsafe fn format_copy_state(
         (*to).time = (*from).time;
         memcpy__(&raw mut (*to).tm, &raw const (*from).tm);
         (*to).flags = (*from).flags | flags;
+        (*to).start_time = (*from).start_time;
     }
 }
 
@@ -385,7 +425,11 @@ pub unsafe fn format_job_get(es: *mut format_expand_state, cmd: *mut u8) -> *mut
 
         let mut next = MaybeUninit::<format_expand_state>::uninit();
         let next = next.as_mut_ptr();
-        format_copy_state(next, es, format_expand_flags::FORMAT_EXPAND_NOJOBS);
+        format_copy_state(
+            next,
+            es,
+            format_expand_flags::FORMAT_EXPAND_NOJOBS | format_expand_flags::FORMAT_EXPAND_NOCYCLE,
+        );
         (*next).flags &= !format_expand_flags::FORMAT_EXPAND_TIME;
 
         let expanded = format_expand1(next, cmd);
@@ -544,12 +588,39 @@ pub unsafe fn format_cb_session_attached_list(ft: *mut format_tree) -> format_ta
 
         let size = EVBUFFER_LENGTH(buffer);
         let result = if size != 0 {
-            format!("{1:0$}", size, _s(EVBUFFER_DATA(buffer).cast::<u8>())).into()
+            evbuffer_to_string(buffer).into()
         } else {
             format_table_type::None
         };
         evbuffer_free(buffer);
         result
+    }
+}
+
+/// Callback for `session_alert`.
+pub unsafe fn format_cb_session_alert(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        let s: *mut session = (*ft).s;
+        if s.is_null() {
+            return format_table_type::None;
+        }
+
+        // One character for each kind of alert, once.
+        let mut alerted = winlink_flags::empty();
+        let mut alerts = String::new();
+        for wl in rb_foreach(&raw mut (*s).windows).map(NonNull::as_ptr) {
+            for (flag, ch) in [
+                (winlink_flags::WINLINK_ACTIVITY, '#'),
+                (winlink_flags::WINLINK_BELL, '!'),
+                (winlink_flags::WINLINK_SILENCE, '~'),
+            ] {
+                if !alerted.intersects(flag) && (*wl).flags.intersects(flag) {
+                    alerts.push(ch);
+                    alerted |= flag;
+                }
+            }
+        }
+        alerts.into()
     }
 }
 
@@ -670,7 +741,7 @@ pub unsafe fn format_cb_window_linked_sessions_list(ft: *mut format_tree) -> for
         let mut value = format_table_type::None;
         if size != 0 {
             value = format_table_type::String(
-                format!("{1:0$}", size, _s(EVBUFFER_DATA(buffer).cast::<u8>())).into(),
+                evbuffer_to_string(buffer).into(),
             );
         }
         evbuffer_free(buffer);
@@ -720,7 +791,7 @@ pub unsafe fn format_cb_window_active_sessions_list(ft: *mut format_tree) -> for
         let mut value = format_table_type::None;
         if size != 0 {
             value = format_table_type::String(
-                format!("{1:0$}", size, _s(EVBUFFER_DATA(buffer).cast::<u8>())).into(),
+                evbuffer_to_string(buffer).into(),
             );
         }
         evbuffer_free(buffer);
@@ -783,7 +854,7 @@ pub unsafe fn format_cb_window_active_clients_list(ft: *mut format_tree) -> form
         let mut value = format_table_type::None;
         if size != 0 {
             value = format_table_type::String(
-                format!("{1:0$}", size, _s(EVBUFFER_DATA(buffer).cast::<u8>())).into(),
+                evbuffer_to_string(buffer).into(),
             );
         }
         evbuffer_free(buffer);
@@ -794,35 +865,34 @@ pub unsafe fn format_cb_window_active_clients_list(ft: *mut format_tree) -> form
 /// Callback for `window_layout`.
 pub unsafe fn format_cb_window_layout(ft: *mut format_tree) -> format_table_type {
     unsafe {
+        let c = (*ft).client;
         let w = (*ft).w;
 
         if w.is_null() {
             return format_table_type::None;
         }
 
-        if !(*w).saved_layout_root.is_null() {
-            return layout_dump((*w).saved_layout_root)
-                .map(Into::into)
-                .unwrap_or_default();
-        }
-        layout_dump((*w).layout_root)
-            .map(Into::into)
-            .unwrap_or_default()
+        let lcroot = if !(*w).saved_layout_root.is_null() {
+            (*w).saved_layout_root
+        } else {
+            (*w).layout_root
+        };
+
+        layout_dump(w, lcroot, layout_client_flags(c)).map_or_default(Into::into)
     }
 }
 
 /// Callback for `window_visible_layout`.
 pub unsafe fn format_cb_window_visible_layout(ft: *mut format_tree) -> format_table_type {
     unsafe {
+        let c = (*ft).client;
         let w = (*ft).w;
 
         if w.is_null() {
             return format_table_type::None;
         }
 
-        layout_dump((*w).layout_root)
-            .map(Into::into)
-            .unwrap_or_default()
+        layout_dump(w, (*w).layout_root, layout_client_flags(c)).map_or_default(Into::into)
     }
 }
 
@@ -836,6 +906,30 @@ pub unsafe fn format_cb_start_command(ft: *mut format_tree) -> format_table_type
         }
 
         cmd_stringify_argv((*wp).argc, (*wp).argv).into()
+    }
+}
+
+/// The arguments of a command in single quotes, separated by blanks.
+fn quote_command_list<'a>(argv: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
+    let quoted: Vec<Vec<u8>> = argv.into_iter().map(quote_shell_single).collect();
+    quoted.join(&b' ')
+}
+
+/// Callback for `pane_start_command_list`.
+pub unsafe fn format_cb_start_command_list(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        let wp = (*ft).wp;
+
+        if wp.is_null() {
+            return format_table_type::None;
+        }
+        if (*wp).argc <= 0 || (*wp).argv.is_null() {
+            return "".into();
+        }
+
+        // SAFETY: argv has argc strings, each ends with a NUL.
+        let argv = (0..(*wp).argc as usize).map(|i| CStr::from_ptr((*(*wp).argv.add(i)).cast()).to_bytes());
+        format_table_type::Bytes(quote_command_list(argv))
     }
 }
 
@@ -913,8 +1007,8 @@ pub unsafe fn format_cb_history_bytes(ft: *mut format_tree) -> format_table_type
 
         for i in 0..((*gd).hsize + (*gd).sy) {
             let gl = grid_get_line(gd, i);
-            size += (*gl).cellsize as usize * std::mem::size_of::<grid_cell>();
-            size += (*gl).extdsize as usize * std::mem::size_of::<grid_cell>();
+            size += (*gl).cellsize as usize * std::mem::size_of::<grid_cell_entry>();
+            size += (*gl).extdsize as usize * std::mem::size_of::<grid_extd_entry>();
         }
         size += ((*gd).hsize + (*gd).sy) as usize * std::mem::size_of::<grid_line>();
 
@@ -933,12 +1027,12 @@ pub unsafe fn format_cb_history_all_bytes(ft: *mut format_tree) -> format_table_
 
         let gd = (*wp).base.grid;
         let lines = (*gd).hsize + (*gd).sy;
-        let mut cells = 0;
+        let mut cells = 0u32;
         let mut extended_cells = 0;
 
         for i in 0..lines {
             let gl = grid_get_line(gd, i);
-            cells += (*gl).cellsize;
+            cells += (*gl).cellsize as u32;
             extended_cells += (*gl).extdsize;
         }
 
@@ -947,9 +1041,9 @@ pub unsafe fn format_cb_history_all_bytes(ft: *mut format_tree) -> format_table_
             lines,
             lines as usize * std::mem::size_of::<grid_line>(),
             cells,
-            cells as usize * std::mem::size_of::<grid_cell>(),
+            cells as usize * std::mem::size_of::<grid_cell_entry>(),
             extended_cells,
-            extended_cells as usize * std::mem::size_of::<grid_cell>(),
+            extended_cells as usize * std::mem::size_of::<grid_extd_entry>(),
         )
         .into()
     }
@@ -984,7 +1078,7 @@ pub unsafe fn format_cb_pane_tabs(ft: *mut format_tree) -> format_table_type {
 
         let size = EVBUFFER_LENGTH(buffer);
         let result = if size != 0 {
-            format!("{}", _s(EVBUFFER_DATA(buffer).cast::<u8>())).into()
+            evbuffer_to_string(buffer).into()
         } else {
             format_table_type::None
         };
@@ -1003,9 +1097,49 @@ pub unsafe fn format_cb_pane_fg(ft: *mut format_tree) -> format_table_type {
             return format_table_type::None;
         }
 
-        tty_default_colours(gc.as_mut_ptr(), wp);
+        tty_default_colours(gc.as_mut_ptr(), wp, null_mut());
 
         colour_tostring((*gc.as_ptr()).fg).into()
+    }
+}
+
+/// Callback for `pane_flags`.
+pub unsafe fn format_cb_pane_flags(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        if !(*ft).wp.is_null() {
+            return window_pane_printable_flags((*ft).wp).into();
+        }
+        format_table_type::None
+    }
+}
+
+/// Callback for `pane_floating_flag`.
+pub unsafe fn format_cb_pane_floating_flag(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        let wp = (*ft).wp;
+
+        if !wp.is_null() {
+            if window_pane_is_floating(wp) {
+                return "1".into();
+            }
+            return "0".into();
+        }
+        format_table_type::None
+    }
+}
+
+/// Callback for `pane_modal_flag`.
+pub unsafe fn format_cb_pane_modal_flag(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        let wp = (*ft).wp;
+
+        if !wp.is_null() {
+            if wp == (*(*wp).window).modal {
+                return "1".into();
+            }
+            return "0".into();
+        }
+        format_table_type::None
     }
 }
 
@@ -1019,7 +1153,7 @@ pub unsafe fn format_cb_pane_bg(ft: *mut format_tree) -> format_table_type {
             return format_table_type::None;
         }
 
-        tty_default_colours(gc.as_mut_ptr(), wp);
+        tty_default_colours(gc.as_mut_ptr(), wp, null_mut());
 
         colour_tostring((*gc.as_ptr()).bg).into()
     }
@@ -1052,7 +1186,7 @@ pub unsafe fn format_cb_session_group_list(ft: *mut format_tree) -> format_table
 
         let size = EVBUFFER_LENGTH(buffer);
         let result = if size != 0 {
-            format!("{1:0$}", size, _s(EVBUFFER_DATA(buffer).cast::<u8>())).into()
+            evbuffer_to_string(buffer).into()
         } else {
             format_table_type::None
         };
@@ -1097,7 +1231,7 @@ pub unsafe fn format_cb_session_group_attached_list(ft: *mut format_tree) -> for
 
         let size = EVBUFFER_LENGTH(buffer);
         let result = if size != 0 {
-            format!("{1:0$}", size, _s(EVBUFFER_DATA(buffer).cast::<u8>())).into()
+            evbuffer_to_string(buffer).into()
         } else {
             format_table_type::None
         };
@@ -1128,15 +1262,14 @@ pub unsafe fn format_cb_pane_at_top(ft: *mut format_tree) -> format_table_type {
             return format_table_type::None;
         }
 
-        let w = (*wp).window;
-        let status: i64 = options_get_number___(&*(*w).options, "pane-border-status");
+        let status = i64::from(window_pane_get_pane_status(wp));
         let flag = if status == pane_status::PANE_STATUS_TOP as i64 {
             (*wp).yoff == 1
         } else {
             (*wp).yoff == 0
         };
 
-        format!("{flag}").into()
+        if flag { "1" } else { "0" }.into()
     }
 }
 
@@ -1149,14 +1282,15 @@ pub unsafe fn format_cb_pane_at_bottom(ft: *mut format_tree) -> format_table_typ
         }
 
         let w = (*wp).window;
-        let status: i64 = options_get_number___(&*(*w).options, "pane-border-status");
+        let status = i64::from(window_pane_get_pane_status(wp));
+        let bottom =(*wp).yoff as i64 + (*wp).sy as i64;
         let flag = if status == pane_status::PANE_STATUS_BOTTOM as i64 {
-            (*wp).yoff + (*wp).sy == (*w).sy - 1
+            bottom == (*w).sy as i64 - 1
         } else {
-            (*wp).yoff + (*wp).sy == (*w).sy
+            bottom == (*w).sy as i64
         };
 
-        format!("{flag}").into()
+        if flag { "1" } else { "0" }.into()
     }
 }
 
@@ -1225,6 +1359,13 @@ pub unsafe fn format_cb_mouse_hyperlink(ft: *mut format_tree) -> format_table_ty
         let mut x = 0;
         let mut y = 0;
         if cmd_mouse_at(wp.as_ptr(), &raw mut (*ft).m, &mut x, &mut y, 0) != 0 {
+            return format_table_type::None;
+        }
+
+        if !tailq_empty(&raw mut (*wp.as_ptr()).modes) {
+            if window_pane_mode(wp.as_ptr()) != WINDOW_PANE_NO_MODE {
+                return window_copy_get_hyperlink(wp.as_ptr(), x, y).map_or_default(Into::into);
+            }
             return format_table_type::None;
         }
         let gd = (*wp.as_ptr()).base.grid;
@@ -1317,6 +1458,7 @@ pub unsafe fn format_cb_mouse_status_range(ft: *mut format_tree) -> format_table
             style_range_type::STYLE_RANGE_WINDOW => "window".into(),
             style_range_type::STYLE_RANGE_SESSION => "session".into(),
             style_range_type::STYLE_RANGE_USER => format!("{}", _s((*sr).string.as_ptr())).into(),
+            style_range_type::STYLE_RANGE_CONTROL => "control".into(),
         }
     }
 }
@@ -1351,6 +1493,19 @@ pub unsafe fn format_cb_alternate_saved_y(ft: *mut format_tree) -> format_table_
     }
 }
 
+/// Callback for `bracket_paste_flag`.
+pub unsafe fn format_cb_bracket_paste_flag(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        if !(*ft).wp.is_null() && !(*(*ft).wp).screen.is_null() {
+            if (*(*(*ft).wp).screen).mode.intersects(mode_flag::MODE_BRACKETPASTE) {
+                return "1".into();
+            }
+            return "0".into();
+        }
+        format_table_type::None
+    }
+}
+
 pub unsafe fn format_cb_buffer_name(ft: *mut format_tree) -> format_table_type {
     unsafe {
         if let Some(pb) = NonNull::new((*ft).pb) {
@@ -1364,6 +1519,23 @@ pub unsafe fn format_cb_buffer_sample(ft: *mut format_tree) -> format_table_type
     unsafe {
         if !(*ft).pb.is_null() {
             return paste_make_sample((*ft).pb).into();
+        }
+        format_table_type::None
+    }
+}
+
+/// Callback for `buffer_full`.
+pub unsafe fn format_cb_buffer_full(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        if !(*ft).pb.is_null() {
+            let mut size = 0usize;
+            let s = paste_buffer_data((*ft).pb, &mut size);
+            if !s.is_null() {
+                // SAFETY: the paste buffer owns size bytes at s. Like xstrndup, stop at a NUL.
+                let data = std::slice::from_raw_parts(s, size);
+                let end = data.iter().position(|&b| b == 0).unwrap_or(size);
+                return String::from_utf8_lossy(&data[..end]).into_owned().into();
+            }
         }
         format_table_type::None
     }
@@ -1395,6 +1567,29 @@ pub unsafe fn format_cb_client_cell_width(ft: *mut format_tree) -> format_table_
             return format!("{}", (*(*ft).c).tty.xpixel).into();
         }
         format_table_type::None
+    }
+}
+
+/// Callback for `client_colours`.
+pub unsafe fn format_cb_client_colours(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        if (*ft).c.is_null() || !(*(*ft).c).tty.flags.intersects(tty_flags::TTY_STARTED) {
+            return format_table_type::None;
+        }
+        let term = (*(*ft).c).tty.term;
+
+        let colours = if (*term).flags.intersects(term_flags::TERM_RGBCOLOURS) {
+            16777216
+        } else if (*term).flags.intersects(term_flags::TERM_256COLOURS) {
+            256
+        } else {
+            match tty_term_number(term, tty_code_code::TTYC_COLORS) as u32 {
+                0..8 => 2,
+                8..16 => 8,
+                _ => 16,
+            }
+        };
+        format!("{colours}").into()
     }
 }
 
@@ -1460,7 +1655,7 @@ pub unsafe fn format_cb_client_last_session(ft: *mut format_tree) -> format_tabl
 
 pub unsafe fn format_cb_client_name(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).c.is_null() {
+        if !(*ft).c.is_null() && !(*(*ft).c).name.is_null() {
             return format!("{}", _s((*(*ft).c).name)).into();
         }
         format_table_type::None
@@ -1522,7 +1717,7 @@ pub unsafe fn format_cb_client_termfeatures(ft: *mut format_tree) -> format_tabl
 
 pub unsafe fn format_cb_client_termname(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).c.is_null() {
+        if !(*ft).c.is_null() && !(*(*ft).c).term_name.is_null() {
             return format!("{}", _s((*(*ft).c).term_name)).into();
         }
         format_table_type::None
@@ -1541,9 +1736,23 @@ pub unsafe fn format_cb_client_termtype(ft: *mut format_tree) -> format_table_ty
     }
 }
 
-pub unsafe fn format_cb_client_tty(ft: *mut format_tree) -> format_table_type {
+/// Callback for `client_theme`.
+pub unsafe fn format_cb_client_theme(ft: *mut format_tree) -> format_table_type {
     unsafe {
         if !(*ft).c.is_null() {
+            match (*(*ft).c).theme {
+                client_theme::THEME_DARK => return "dark".into(),
+                client_theme::THEME_LIGHT => return "light".into(),
+                client_theme::THEME_UNKNOWN => return format_table_type::None,
+            }
+        }
+        format_table_type::None
+    }
+}
+
+pub unsafe fn format_cb_client_tty(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        if !(*ft).c.is_null() && !(*(*ft).c).ttyname.is_null() {
             return format!("{}", _s((*(*ft).c).ttyname)).into();
         }
         format_table_type::None
@@ -1564,12 +1773,17 @@ pub unsafe fn format_cb_client_uid(ft: *mut format_tree) -> format_table_type {
 
 pub unsafe fn format_cb_client_user(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).c.is_null() {
-            let uid = proc_get_peer_uid((*(*ft).c).peer);
+        let c = (*ft).c;
+        if !c.is_null() {
+            if !(*c).user.is_null() {
+                return format!("{}", _s((*c).user)).into();
+            }
+            let uid = proc_get_peer_uid((*c).peer);
             if uid != -1_i32 as uid_t
                 && let Some(pw) = NonNull::new(libc::getpwuid(uid))
             {
-                return format!("{}", _s((*pw.as_ptr()).pw_name)).into();
+                (*c).user = xstrdup((*pw.as_ptr()).pw_name.cast()).as_ptr();
+                return format!("{}", _s((*c).user)).into();
             }
         }
         format_table_type::None
@@ -1608,14 +1822,80 @@ pub unsafe fn format_cb_client_written(ft: *mut format_tree) -> format_table_typ
 
 /// Callback for `config_files`.
 pub unsafe fn format_cb_config_files(_ft: *mut format_tree) -> format_table_type {
-    let mut s = String::new();
+    CFG_FILES
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|file| file.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(",")
+        .into()
+}
 
-    for file in CFG_FILES.lock().unwrap().iter() {
-        s.push_str(&file.to_string_lossy());
-        s.push(',');
+/// Callback for `cursor_colour`.
+pub unsafe fn format_cb_cursor_colour(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        let wp = (*ft).wp;
+        if wp.is_null() || (*wp).screen.is_null() {
+            return format_table_type::None;
+        }
+
+        let screen = (*wp).screen;
+        if (*screen).ccolour != -1 {
+            colour_tostring((*screen).ccolour).into_owned().into()
+        } else {
+            colour_tostring((*screen).default_ccolour).into_owned().into()
+        }
     }
+}
 
-    s.into()
+/// Callback for `cursor_shape`.
+pub unsafe fn format_cb_cursor_shape(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        let wp = (*ft).wp;
+        if wp.is_null() || (*wp).screen.is_null() {
+            return format_table_type::None;
+        }
+
+        match (*(*wp).screen).cstyle {
+            screen_cursor_style::SCREEN_CURSOR_BLOCK => "block".into(),
+            screen_cursor_style::SCREEN_CURSOR_UNDERLINE => "underline".into(),
+            screen_cursor_style::SCREEN_CURSOR_BAR => "bar".into(),
+            _ => "default".into(),
+        }
+    }
+}
+
+/// Callback for `cursor_very_visible`.
+pub unsafe fn format_cb_cursor_very_visible(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        let wp = (*ft).wp;
+        if wp.is_null() || (*wp).screen.is_null() {
+            return format_table_type::None;
+        }
+
+        if (*(*wp).screen).mode.intersects(mode_flag::MODE_CURSOR_VERY_VISIBLE) {
+            "1".into()
+        } else {
+            "0".into()
+        }
+    }
+}
+
+/// Callback for `cursor_blinking`.
+pub unsafe fn format_cb_cursor_blinking(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        let wp = (*ft).wp;
+        if wp.is_null() || (*wp).screen.is_null() {
+            return format_table_type::None;
+        }
+
+        if (*(*wp).screen).mode.intersects(mode_flag::MODE_CURSOR_BLINKING) {
+            "1".into()
+        } else {
+            "0".into()
+        }
+    }
 }
 
 /// Callback for `cursor_flag`.
@@ -1646,6 +1926,36 @@ pub unsafe fn format_cb_cursor_y(ft: *mut format_tree) -> format_table_type {
     unsafe {
         if !(*ft).wp.is_null() {
             return format!("{}", (*(*ft).wp).base.cy).into();
+        }
+        format_table_type::None
+    }
+}
+
+/// Callback for `history_added`.
+pub unsafe fn format_cb_history_added(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        if !(*ft).wp.is_null() {
+            return format!("{}", (*(*(*ft).wp).base.grid).scroll_added).into();
+        }
+        format_table_type::None
+    }
+}
+
+/// Callback for `history_collected`.
+pub unsafe fn format_cb_history_collected(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        if !(*ft).wp.is_null() {
+            return format!("{}", (*(*(*ft).wp).base.grid).scroll_collected).into();
+        }
+        format_table_type::None
+    }
+}
+
+/// Callback for `history_generation`.
+pub unsafe fn format_cb_history_generation(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        if !(*ft).wp.is_null() {
+            return format!("{}", (*(*(*ft).wp).base.grid).scroll_generation).into();
         }
         format_table_type::None
     }
@@ -1880,6 +2190,65 @@ pub unsafe fn format_cb_origin_flag(ft: *mut format_tree) -> format_table_type {
     }
 }
 
+/// Callback for `synchronized_output_flag`.
+pub unsafe fn format_cb_synchronized_output_flag(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        if !(*ft).wp.is_null() {
+            if (*(*ft).wp).base.mode.intersects(mode_flag::MODE_SYNC) {
+                return "1".into();
+            }
+            return "0".into();
+        }
+        format_table_type::None
+    }
+}
+
+/// Callback for `pane_private_modes`: the DEC private modes that are on, in table order.
+pub unsafe fn format_cb_pane_private_modes(ft: *mut format_tree) -> format_table_type {
+    const TABLE: [(mode_flag, u32); 14] = [
+        (mode_flag::MODE_KCURSOR, 1),           // DECCKM
+        (mode_flag::MODE_ORIGIN, 6),            // DECOM
+        (mode_flag::MODE_WRAP, 7),              // DECAWM
+        (mode_flag::MODE_CURSOR_BLINKING, 12),  // cursor blinking
+        (mode_flag::MODE_CURSOR, 25),           // DECTCEM
+        (mode_flag::MODE_MOUSE_STANDARD, 1000), // mouse normal tracking
+        (mode_flag::MODE_MOUSE_BUTTON, 1002),   // mouse button tracking
+        (mode_flag::MODE_MOUSE_ALL, 1003),      // mouse any tracking
+        (mode_flag::MODE_FOCUSON, 1004),        // focus reporting
+        (mode_flag::MODE_MOUSE_UTF8, 1005),     // mouse: UTF-8
+        (mode_flag::MODE_MOUSE_SGR, 1006),      // mouse: SGR
+        (mode_flag::MODE_BRACKETPASTE, 2004),   // bracketed paste
+        (mode_flag::MODE_SYNC, 2026),           // synchronized output
+        (mode_flag::MODE_THEME_UPDATES, 2031),  // theme update notifications
+    ];
+
+    unsafe {
+        if (*ft).wp.is_null() {
+            return format_table_type::None;
+        }
+        let mode = (*(*ft).wp).base.mode;
+
+        let mut value = String::new();
+        for (flag, number) in TABLE {
+            if !mode.contains(flag) {
+                continue;
+            }
+            // Only report cursor blinking when set by the application, not when it comes from
+            // the cursor-style option.
+            if flag == mode_flag::MODE_CURSOR_BLINKING
+                && !mode.contains(mode_flag::MODE_CURSOR_BLINKING_SET)
+            {
+                continue;
+            }
+            if !value.is_empty() {
+                value.push(',');
+            }
+            value.push_str(&number.to_string());
+        }
+        value.into()
+    }
+}
+
 /// Callback for `pane_active`.
 pub unsafe fn format_cb_pane_active(ft: *mut format_tree) -> format_table_type {
     unsafe {
@@ -1910,7 +2279,7 @@ pub unsafe fn format_cb_pane_at_left(ft: *mut format_tree) -> format_table_type 
 pub unsafe fn format_cb_pane_at_right(ft: *mut format_tree) -> format_table_type {
     unsafe {
         if !(*ft).wp.is_null() {
-            if (*(*ft).wp).xoff + (*(*ft).wp).sx == (*(*(*ft).wp).window).sx {
+            if (*(*ft).wp).xoff as i64 + (*(*ft).wp).sx as i64 == (*(*(*ft).wp).window).sx as i64 {
                 return "1".into();
             }
             return "0".into();
@@ -1923,7 +2292,7 @@ pub unsafe fn format_cb_pane_at_right(ft: *mut format_tree) -> format_table_type
 pub unsafe fn format_cb_pane_bottom(ft: *mut format_tree) -> format_table_type {
     unsafe {
         if !(*ft).wp.is_null() {
-            return format!("{}", (*(*ft).wp).yoff + (*(*ft).wp).sy - 1).into();
+            return format!("{}", (*(*ft).wp).yoff + (*(*ft).wp).sy as i32 - 1).into();
         }
         format_table_type::None
     }
@@ -1932,8 +2301,10 @@ pub unsafe fn format_cb_pane_bottom(ft: *mut format_tree) -> format_table_type {
 /// Callback for `pane_dead`.
 pub unsafe fn format_cb_pane_dead(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            if (*(*ft).wp).fd == -1 {
+        let wp = (*ft).wp;
+
+        if !wp.is_null() {
+            if (*wp).fd == -1 && (*wp).flags.intersects(window_pane_flags::PANE_STATUSREADY) {
                 return "1".into();
             }
             return "0".into();
@@ -1980,6 +2351,112 @@ pub unsafe fn format_cb_pane_dead_time(ft: *mut format_tree) -> format_table_typ
         let wp = (*ft).wp;
         if !wp.is_null() && (*wp).flags.intersects(window_pane_flags::PANE_STATUSDRAWN) {
             return format_table_type::Time((*wp).dead_time);
+        }
+        format_table_type::None
+    }
+}
+
+/// Time of a pane as a format table value, or none if it is not set.
+fn format_pane_time(t: time_t) -> format_table_type {
+    if t != 0 {
+        return format_table_type::Time(timeval { tv_sec: t, tv_usec: 0 });
+    }
+    format_table_type::None
+}
+
+/// Callback for `pane_last_output_time`.
+pub unsafe fn format_cb_pane_last_output_time(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        let wp = (*ft).wp;
+        if wp.is_null() {
+            return format_table_type::None;
+        }
+        format_pane_time((*wp).last_output_time)
+    }
+}
+
+/// Callback for `pane_output_generation`.
+pub unsafe fn format_cb_pane_output_generation(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        let wp = (*ft).wp;
+        if wp.is_null() {
+            return format_table_type::None;
+        }
+        format!("{}", (*wp).output_generation).into()
+    }
+}
+
+/// Callback for `pane_last_prompt_time`.
+pub unsafe fn format_cb_pane_last_prompt_time(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        let wp = (*ft).wp;
+        if wp.is_null() {
+            return format_table_type::None;
+        }
+        format_pane_time((*wp).last_prompt_time)
+    }
+}
+
+/// Callback for `pane_command_start_time`.
+pub unsafe fn format_cb_pane_command_start_time(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        let wp = (*ft).wp;
+        if wp.is_null() {
+            return format_table_type::None;
+        }
+        format_pane_time((*wp).cmd_start_time)
+    }
+}
+
+/// Callback for `pane_command_end_time`.
+pub unsafe fn format_cb_pane_command_end_time(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        let wp = (*ft).wp;
+        if wp.is_null() {
+            return format_table_type::None;
+        }
+        format_pane_time((*wp).cmd_end_time)
+    }
+}
+
+/// Callback for `pane_command_running`.
+pub unsafe fn format_cb_pane_command_running(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        let wp = (*ft).wp;
+        if !wp.is_null() {
+            return format!("{}", (*wp).flags.intersects(window_pane_flags::PANE_CMDRUNNING) as i32)
+                .into();
+        }
+        format_table_type::None
+    }
+}
+
+/// Callback for `pane_command_duration`.
+pub unsafe fn format_cb_pane_command_duration(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        let wp = (*ft).wp;
+        if wp.is_null() || (*wp).cmd_start_time == 0 {
+            return format_table_type::None;
+        }
+        let mut end = if (*wp).flags.intersects(window_pane_flags::PANE_CMDRUNNING) {
+            libc::time(null_mut())
+        } else {
+            (*wp).cmd_end_time
+        };
+        if end < (*wp).cmd_start_time {
+            end = (*wp).cmd_start_time;
+        }
+        // end >= start, and both are positive times: no overflow
+        format!("{}", end - (*wp).cmd_start_time).into()
+    }
+}
+
+/// Callback for `pane_command_status`.
+pub unsafe fn format_cb_pane_command_status(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        let wp = (*ft).wp;
+        if !wp.is_null() && (*wp).cmd_status != -1 {
+            return format!("{}", (*wp).cmd_status).into();
         }
         format_table_type::None
     }
@@ -2150,10 +2627,37 @@ pub unsafe fn format_cb_pane_path(ft: *mut format_tree) -> format_table_type {
     }
 }
 
+/// Callback for `pane_pb_progress`.
+pub unsafe fn format_cb_pane_pb_progress(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        if !(*ft).wp.is_null() {
+            return format!("{}", (*(*ft).wp).base.progress_bar.progress).into();
+        }
+        format_table_type::None
+    }
+}
+
+/// Callback for `pane_pb_state`.
+pub unsafe fn format_cb_pane_pb_state(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        if !(*ft).wp.is_null() {
+            return match (*(*ft).wp).base.progress_bar.state {
+                progress_bar_state::PROGRESS_BAR_HIDDEN => "hidden",
+                progress_bar_state::PROGRESS_BAR_NORMAL => "normal",
+                progress_bar_state::PROGRESS_BAR_ERROR => "error",
+                progress_bar_state::PROGRESS_BAR_INDETERMINATE => "indeterminate",
+                progress_bar_state::PROGRESS_BAR_PAUSED => "paused",
+            }
+            .into();
+        }
+        format_table_type::None
+    }
+}
+
 /// Callback for `pane_pid`.
 pub unsafe fn format_cb_pane_pid(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
+        if !(*ft).wp.is_null() && (*(*ft).wp).fd != -1 {
             return format!("{}", (*(*ft).wp).pid as i64).into();
         }
         format_table_type::None
@@ -2173,11 +2677,21 @@ pub unsafe fn format_cb_pane_pipe(ft: *mut format_tree) -> format_table_type {
     }
 }
 
+/// Callback for `pane_pipe_pid`.
+pub unsafe fn format_cb_pane_pipe_pid(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        if !(*ft).wp.is_null() && (*(*ft).wp).pipe_fd != -1 {
+            return format!("{}", (*(*ft).wp).pipe_pid as i64).into();
+        }
+        format_table_type::None
+    }
+}
+
 /// Callback for `pane_right`.
 pub unsafe fn format_cb_pane_right(ft: *mut format_tree) -> format_table_type {
     unsafe {
         if !(*ft).wp.is_null() {
-            return format!("{}", (*(*ft).wp).xoff + (*(*ft).wp).sx - 1).into();
+            return format!("{}", (*(*ft).wp).xoff + (*(*ft).wp).sx as i32 - 1).into();
         }
         format_table_type::None
     }
@@ -2239,11 +2753,131 @@ pub unsafe fn format_cb_pane_tty(ft: *mut format_tree) -> format_table_type {
     }
 }
 
+/// Callback for `pane_unzoomed_height`.
+pub unsafe fn format_cb_pane_unzoomed_height(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        let wp = (*ft).wp;
+        if wp.is_null() {
+            return format_table_type::None;
+        }
+        let w = (*wp).window;
+
+        let mut lc = (*wp).saved_layout_cell;
+        if lc.is_null() {
+            lc = (*wp).layout_cell;
+        }
+        if lc.is_null() {
+            return format_table_type::None;
+        }
+        let mut sy = (*lc).g.sy;
+        let floating = (*lc).flags & LAYOUT_CELL_FLOATING != 0;
+
+        let mut root = (*w).saved_layout_root;
+        if root.is_null() {
+            root = (*w).layout_root;
+        }
+        let status = if lc == (*wp).saved_layout_cell && !floating {
+            window_get_pane_status(w)
+        } else {
+            window_pane_get_pane_status(wp)
+        };
+        let status: pane_status = pane_status::try_from(status).unwrap();
+        if !floating && !root.is_null() && layout_add_horizontal_border(root, lc, status) && sy > 1 {
+            sy -= 1;
+        }
+
+        format!("{sy}").into()
+    }
+}
+
+/// Callback for `pane_unzoomed_width`.
+pub unsafe fn format_cb_pane_unzoomed_width(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        let wp = (*ft).wp;
+        if wp.is_null() {
+            return format_table_type::None;
+        }
+
+        let mut lc = (*wp).saved_layout_cell;
+        let saved = !lc.is_null();
+        if lc.is_null() {
+            lc = (*wp).layout_cell;
+        }
+        if lc.is_null() {
+            return format_table_type::None;
+        }
+        let mut sx = (*lc).g.sx;
+
+        if (saved
+            && !SCREEN_IS_ALTERNATE(&raw mut (*wp).base)
+            && (*(*wp).window).sb == PANE_SCROLLBARS_ALWAYS)
+            || (!saved && window_pane_scrollbar_reserve(wp))
+        {
+            let sb_w = (*wp).scrollbar_style.width.max(1);
+            let sb_pad = (*wp).scrollbar_style.pad.max(0);
+            if i64::from(sx) - i64::from(sb_w) - i64::from(sb_pad) < i64::from(PANE_MINIMUM) {
+                sx = PANE_MINIMUM;
+            } else {
+                sx -= (sb_w + sb_pad) as u32;
+            }
+        }
+
+        format!("{sx}").into()
+    }
+}
+
 /// Callback for `pane_width`.
 pub unsafe fn format_cb_pane_width(ft: *mut format_tree) -> format_table_type {
     unsafe {
         if !(*ft).wp.is_null() {
             return format!("{}", (*(*ft).wp).sx).into();
+        }
+        format_table_type::None
+    }
+}
+
+/// Callback for `pane_x`.
+pub unsafe fn format_cb_pane_x(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        if !(*ft).wp.is_null() {
+            return format!("{}", (*(*ft).wp).xoff).into();
+        }
+        format_table_type::None
+    }
+}
+
+/// Callback for `pane_y`.
+pub unsafe fn format_cb_pane_y(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        if !(*ft).wp.is_null() {
+            return format!("{}", (*(*ft).wp).yoff).into();
+        }
+        format_table_type::None
+    }
+}
+
+/// Callback for `pane_z`.
+pub unsafe fn format_cb_pane_z(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        let mut idx = 0;
+
+        if !(*ft).wp.is_null() && window_pane_zindex((*ft).wp, &raw mut idx) == 0 {
+            return format!("{idx}").into();
+        }
+        format_table_type::None
+    }
+}
+
+/// Callback for `pane_zoomed_flag`.
+pub unsafe fn format_cb_pane_zoomed_flag(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        let wp = (*ft).wp;
+
+        if !wp.is_null() {
+            if (*wp).flags.intersects(window_pane_flags::PANE_ZOOMED) {
+                return "1".into();
+            }
+            return "0".into();
         }
         format_table_type::None
     }
@@ -2275,6 +2909,49 @@ pub unsafe fn format_cb_server_sessions(_ft: *mut format_tree) -> format_table_t
         let n: u32 = rb_foreach(&raw mut SESSIONS).count() as u32;
         format!("{n}").into()
     }
+}
+
+/// Callback for `session_active`.
+pub unsafe fn format_cb_session_active(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        if (*ft).s.is_null() || (*ft).c.is_null() {
+            return format_table_type::None;
+        }
+        if (*(*ft).c).session == (*ft).s {
+            return "1".into();
+        }
+        "0".into()
+    }
+}
+
+/// Is any window of the session of `ft` flagged with `flag`? (None without a session.)
+unsafe fn format_session_alert_flag(ft: *mut format_tree, flag: winlink_flags) -> format_table_type {
+    unsafe {
+        if (*ft).s.is_null() {
+            return format_table_type::None;
+        }
+        if rb_foreach(&raw mut (*(*ft).s).windows)
+            .any(|wl| (*wl.as_ptr()).flags.intersects(flag))
+        {
+            return "1".into();
+        }
+        "0".into()
+    }
+}
+
+/// Callback for `session_activity_flag`.
+pub unsafe fn format_cb_session_activity_flag(ft: *mut format_tree) -> format_table_type {
+    unsafe { format_session_alert_flag(ft, winlink_flags::WINLINK_ACTIVITY) }
+}
+
+/// Callback for `session_bell_flag`.
+pub unsafe fn format_cb_session_bell_flag(ft: *mut format_tree) -> format_table_type {
+    unsafe { format_session_alert_flag(ft, winlink_flags::WINLINK_BELL) }
+}
+
+/// Callback for `session_silence_flag`.
+pub unsafe fn format_cb_session_silence_flag(ft: *mut format_tree) -> format_table_type {
+    unsafe { format_session_alert_flag(ft, winlink_flags::WINLINK_SILENCE) }
 }
 
 /// Callback for `session_attached`.
@@ -2439,6 +3116,11 @@ pub unsafe fn format_cb_socket_path(_ft: *mut format_tree) -> format_table_type 
 /// Callback for version.
 pub fn format_cb_version(_ft: *mut format_tree) -> format_table_type {
     getversion().into()
+}
+
+/// Callback for `sixel_support`.
+pub fn format_cb_sixel_support(_ft: *mut format_tree) -> format_table_type {
+    if cfg!(feature = "sixel") { "1" } else { "0" }.into()
 }
 
 /// Callback for `active_window_index`.
@@ -2621,8 +3303,17 @@ pub unsafe fn format_cb_window_last_flag(ft: *mut format_tree) -> format_table_t
 pub unsafe fn format_cb_window_linked(ft: *mut format_tree) -> format_table_type {
     unsafe {
         if !(*ft).wl.is_null() {
-            if session_is_linked((*(*ft).wl).session, (*(*ft).wl).window) {
-                return "1".into();
+            // Do not use the window reference count: it is also held by notifications.
+            let mut found = false;
+            for s in rb_foreach(&raw mut SESSIONS).map(NonNull::as_ptr) {
+                for wl in rb_foreach(&raw mut (*s).windows).map(NonNull::as_ptr) {
+                    if (*wl).window == (*(*ft).wl).window {
+                        if found {
+                            return "1".into();
+                        }
+                        found = true;
+                    }
+                }
             }
             return "0".into();
         }
@@ -2633,10 +3324,27 @@ pub unsafe fn format_cb_window_linked(ft: *mut format_tree) -> format_table_type
 /// Callback for `window_linked_sessions`.
 pub unsafe fn format_cb_window_linked_sessions(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wl.is_null() {
-            return format!("{}", (*(*(*ft).wl).window).references).into();
+        if (*ft).wl.is_null() {
+            return format_table_type::None;
         }
-        format_table_type::None
+        let w = (*(*ft).wl).window;
+        let mut n: u32 = 0;
+
+        for sg in rb_foreach(&raw mut SESSION_GROUPS).map(NonNull::as_ptr) {
+            let s = tailq_first(&raw mut (*sg).sessions);
+            if winlink_find_by_window(&raw mut (*s).windows, w).is_some() {
+                n += 1;
+            }
+        }
+        for s in rb_foreach(&raw mut SESSIONS).map(NonNull::as_ptr) {
+            if !session_group_contains(s).is_null() {
+                continue;
+            }
+            if winlink_find_by_window(&raw mut (*s).windows, w).is_some() {
+                n += 1;
+            }
+        }
+        format!("{n}").into()
     }
 }
 
@@ -2648,6 +3356,16 @@ pub unsafe fn format_cb_window_marked_flag(ft: *mut format_tree) -> format_table
                 return "1".into();
             }
             return "0".into();
+        }
+        format_table_type::None
+    }
+}
+
+/// Callback for `window_modal_pane`.
+pub unsafe fn format_cb_window_modal_pane(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        if !(*ft).w.is_null() && !(*(*ft).w).modal.is_null() {
+            return format!("%{}", (*(*(*ft).w).modal).id).into();
         }
         format_table_type::None
     }
@@ -2699,7 +3417,7 @@ pub unsafe fn format_cb_window_offset_y(ft: *mut format_tree) -> format_table_ty
 pub unsafe fn format_cb_window_panes(ft: *mut format_tree) -> format_table_type {
     unsafe {
         if !(*ft).w.is_null() {
-            return format!("{}", window_count_panes((*ft).w)).into();
+            return format!("{}", window_count_panes((*ft).w, true)).into();
         }
         format_table_type::None
     }
@@ -2749,6 +3467,32 @@ pub unsafe fn format_cb_window_width(ft: *mut format_tree) -> format_table_type 
         }
         format_table_type::None
     }
+}
+
+/// The manual size of the window, as text; empty if window-size is not manual.
+unsafe fn format_window_manual_size(ft: *mut format_tree, size: fn(*mut window) -> u32) -> format_table_type {
+    unsafe {
+        let w = (*ft).w;
+        if w.is_null() {
+            return format_table_type::None;
+        }
+        if options_get_number_((*w).options, "window-size") != window_size_option::WINDOW_SIZE_MANUAL as i64 {
+            return "".into();
+        }
+        size(w).to_string().into()
+    }
+}
+
+/// Callback for `window_manual_height`.
+pub unsafe fn format_cb_window_manual_height(ft: *mut format_tree) -> format_table_type {
+    // SAFETY: the window is valid while the format tree has it.
+    unsafe { format_window_manual_size(ft, |w| (*w).manual_sy) }
+}
+
+/// Callback for `window_manual_width`.
+pub unsafe fn format_cb_window_manual_width(ft: *mut format_tree) -> format_table_type {
+    // SAFETY: the window is valid while the format tree has it.
+    unsafe { format_window_manual_size(ft, |w| (*w).manual_sx) }
 }
 
 /// Callback for `window_zoomed_flag`.
@@ -2878,13 +3622,18 @@ pub unsafe fn format_cb_uid(_ft: *mut format_tree) -> format_table_type {
 
 /// Callback for user.
 pub unsafe fn format_cb_user(_ft: *mut format_tree) -> format_table_type {
+    // The name is cached because getpwuid can be very expensive on some platforms.
+    static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
     unsafe {
-        if let Some(pw) = NonNull::new(getpwuid(getuid())) {
-            cstr_to_str((*pw.as_ptr()).pw_name.cast())
-                .to_string()
-                .into()
-        } else {
-            format_table_type::None
+        if CACHED.get().is_none()
+            && let Some(pw) = NonNull::new(getpwuid(getuid()))
+        {
+            let _ = CACHED.set(cstr_to_str((*pw.as_ptr()).pw_name.cast()).into_owned());
+        }
+        match CACHED.get() {
+            Some(user) => user.clone().into(),
+            None => format_table_type::None,
         }
     }
 }
@@ -2895,7 +3644,22 @@ pub enum format_table_type {
     #[default]
     None,
     String(Cow<'static, str>),
+    /// Text that may have bytes that are not UTF-8; it ends at the first NUL.
+    Bytes(Vec<u8>),
     Time(timeval),
+}
+
+impl format_table_type {
+    /// The value as a C string for the format tree. A time has no text.
+    fn into_c_string(self) -> *mut u8 {
+        match self {
+            format_table_type::None => CString::default().into_raw().cast(),
+            format_table_type::String(cow) => CString::new(cow.into_owned()).unwrap().into_raw().cast(),
+            // SAFETY: the pointer and the length are those of the vector, which lives for the call.
+            format_table_type::Bytes(bytes) => unsafe { xstrndup(bytes.as_ptr(), bytes.len()).as_ptr() },
+            format_table_type::Time(_timeval) => unreachable!("unreachable?"),
+        }
+    }
 }
 
 impl From<Cow<'static, str>> for format_table_type {
@@ -2937,7 +3701,9 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("alternate_on", format_cb_alternate_on),
     format_table_entry::new("alternate_saved_x", format_cb_alternate_saved_x),
     format_table_entry::new("alternate_saved_y", format_cb_alternate_saved_y),
+    format_table_entry::new("bracket_paste_flag", format_cb_bracket_paste_flag),
     format_table_entry::new("buffer_created", format_cb_buffer_created),
+    format_table_entry::new("buffer_full", format_cb_buffer_full),
     format_table_entry::new("buffer_mode_format", format_cb_buffer_mode_format),
     format_table_entry::new("buffer_name", format_cb_buffer_name),
     format_table_entry::new("buffer_sample", format_cb_buffer_sample),
@@ -2945,6 +3711,7 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("client_activity", format_cb_client_activity),
     format_table_entry::new("client_cell_height", format_cb_client_cell_height),
     format_table_entry::new("client_cell_width", format_cb_client_cell_width),
+    format_table_entry::new("client_colours", format_cb_client_colours),
     format_table_entry::new("client_control_mode", format_cb_client_control_mode),
     format_table_entry::new("client_created", format_cb_client_created),
     format_table_entry::new("client_discarded", format_cb_client_discarded),
@@ -2961,6 +3728,7 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("client_termfeatures", format_cb_client_termfeatures),
     format_table_entry::new("client_termname", format_cb_client_termname),
     format_table_entry::new("client_termtype", format_cb_client_termtype),
+    format_table_entry::new("client_theme", format_cb_client_theme),
     format_table_entry::new("client_tty", format_cb_client_tty),
     format_table_entry::new("client_uid", format_cb_client_uid),
     format_table_entry::new("client_user", format_cb_client_user),
@@ -2968,12 +3736,19 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("client_width", format_cb_client_width),
     format_table_entry::new("client_written", format_cb_client_written),
     format_table_entry::new("config_files", format_cb_config_files),
+    format_table_entry::new("cursor_blinking", format_cb_cursor_blinking),
     format_table_entry::new("cursor_character", format_cb_cursor_character),
+    format_table_entry::new("cursor_colour", format_cb_cursor_colour),
     format_table_entry::new("cursor_flag", format_cb_cursor_flag),
+    format_table_entry::new("cursor_shape", format_cb_cursor_shape),
+    format_table_entry::new("cursor_very_visible", format_cb_cursor_very_visible),
     format_table_entry::new("cursor_x", format_cb_cursor_x),
     format_table_entry::new("cursor_y", format_cb_cursor_y),
+    format_table_entry::new("history_added", format_cb_history_added),
     format_table_entry::new("history_all_bytes", format_cb_history_all_bytes),
     format_table_entry::new("history_bytes", format_cb_history_bytes),
+    format_table_entry::new("history_collected", format_cb_history_collected),
+    format_table_entry::new("history_generation", format_cb_history_generation),
     format_table_entry::new("history_limit", format_cb_history_limit),
     format_table_entry::new("history_size", format_cb_history_size),
     format_table_entry::new("host", format_cb_host),
@@ -3005,6 +3780,11 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("pane_at_top", format_cb_pane_at_top),
     format_table_entry::new("pane_bg", format_cb_pane_bg),
     format_table_entry::new("pane_bottom", format_cb_pane_bottom),
+    format_table_entry::new("pane_command_duration", format_cb_pane_command_duration),
+    format_table_entry::new("pane_command_end_time", format_cb_pane_command_end_time),
+    format_table_entry::new("pane_command_running", format_cb_pane_command_running),
+    format_table_entry::new("pane_command_start_time", format_cb_pane_command_start_time),
+    format_table_entry::new("pane_command_status", format_cb_pane_command_status),
     format_table_entry::new("pane_current_command", format_cb_current_command),
     format_table_entry::new("pane_current_path", format_cb_current_path),
     format_table_entry::new("pane_dead", format_cb_pane_dead),
@@ -3012,6 +3792,8 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("pane_dead_status", format_cb_pane_dead_status),
     format_table_entry::new("pane_dead_time", format_cb_pane_dead_time),
     format_table_entry::new("pane_fg", format_cb_pane_fg),
+    format_table_entry::new("pane_flags", format_cb_pane_flags),
+    format_table_entry::new("pane_floating_flag", format_cb_pane_floating_flag),
     format_table_entry::new("pane_format", format_cb_pane_format),
     format_table_entry::new("pane_height", format_cb_pane_height),
     format_table_entry::new("pane_id", format_cb_pane_id),
@@ -3020,16 +3802,25 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("pane_input_off", format_cb_pane_input_off),
     format_table_entry::new("pane_key_mode", format_cb_pane_key_mode),
     format_table_entry::new("pane_last", format_cb_pane_last),
+    format_table_entry::new("pane_last_output_time", format_cb_pane_last_output_time),
+    format_table_entry::new("pane_last_prompt_time", format_cb_pane_last_prompt_time),
     format_table_entry::new("pane_left", format_cb_pane_left),
     format_table_entry::new("pane_marked", format_cb_pane_marked),
     format_table_entry::new("pane_marked_set", format_cb_pane_marked_set),
+    format_table_entry::new("pane_modal_flag", format_cb_pane_modal_flag),
     format_table_entry::new("pane_mode", format_cb_pane_mode),
+    format_table_entry::new("pane_output_generation", format_cb_pane_output_generation),
     format_table_entry::new("pane_path", format_cb_pane_path),
+    format_table_entry::new("pane_pb_progress", format_cb_pane_pb_progress),
+    format_table_entry::new("pane_pb_state", format_cb_pane_pb_state),
     format_table_entry::new("pane_pid", format_cb_pane_pid),
     format_table_entry::new("pane_pipe", format_cb_pane_pipe),
+    format_table_entry::new("pane_pipe_pid", format_cb_pane_pipe_pid),
+    format_table_entry::new("pane_private_modes", format_cb_pane_private_modes),
     format_table_entry::new("pane_right", format_cb_pane_right),
     format_table_entry::new("pane_search_string", format_cb_pane_search_string),
     format_table_entry::new("pane_start_command", format_cb_start_command),
+    format_table_entry::new("pane_start_command_list", format_cb_start_command_list),
     format_table_entry::new("pane_start_path", format_cb_start_path),
     format_table_entry::new("pane_synchronized", format_cb_pane_synchronized),
     format_table_entry::new("pane_tabs", format_cb_pane_tabs),
@@ -3037,15 +3828,25 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("pane_top", format_cb_pane_top),
     format_table_entry::new("pane_tty", format_cb_pane_tty),
     format_table_entry::new("pane_unseen_changes", format_cb_pane_unseen_changes),
+    format_table_entry::new("pane_unzoomed_height", format_cb_pane_unzoomed_height),
+    format_table_entry::new("pane_unzoomed_width", format_cb_pane_unzoomed_width),
     format_table_entry::new("pane_width", format_cb_pane_width),
+    format_table_entry::new("pane_x", format_cb_pane_x),
+    format_table_entry::new("pane_y", format_cb_pane_y),
+    format_table_entry::new("pane_z", format_cb_pane_z),
+    format_table_entry::new("pane_zoomed_flag", format_cb_pane_zoomed_flag),
     format_table_entry::new("pid", format_cb_pid),
     format_table_entry::new("scroll_region_lower", format_cb_scroll_region_lower),
     format_table_entry::new("scroll_region_upper", format_cb_scroll_region_upper),
     format_table_entry::new("server_sessions", format_cb_server_sessions),
+    format_table_entry::new("session_active", format_cb_session_active),
     format_table_entry::new("session_activity", format_cb_session_activity),
+    format_table_entry::new("session_activity_flag", format_cb_session_activity_flag),
+    format_table_entry::new("session_alert", format_cb_session_alert),
     format_table_entry::new("session_alerts", format_cb_session_alerts),
     format_table_entry::new("session_attached", format_cb_session_attached),
     format_table_entry::new("session_attached_list", format_cb_session_attached_list),
+    format_table_entry::new("session_bell_flag", format_cb_session_bell_flag),
     format_table_entry::new("session_created", format_cb_session_created),
     format_table_entry::new("session_format", format_cb_session_format),
     format_table_entry::new("session_group", format_cb_session_group),
@@ -3067,10 +3868,13 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("session_marked", format_cb_session_marked),
     format_table_entry::new("session_name", format_cb_session_name),
     format_table_entry::new("session_path", format_cb_session_path),
+    format_table_entry::new("session_silence_flag", format_cb_session_silence_flag),
     format_table_entry::new("session_stack", format_cb_session_stack),
     format_table_entry::new("session_windows", format_cb_session_windows),
+    format_table_entry::new("sixel_support", format_cb_sixel_support),
     format_table_entry::new("socket_path", format_cb_socket_path),
     format_table_entry::new("start_time", format_cb_start_time),
+    format_table_entry::new("synchronized_output_flag", format_cb_synchronized_output_flag),
     format_table_entry::new("tree_mode_format", format_cb_tree_mode_format),
     format_table_entry::new("uid", format_cb_uid),
     format_table_entry::new("user", format_cb_user),
@@ -3106,7 +3910,10 @@ static FORMAT_TABLE: &[format_table_entry] = &[
         "window_linked_sessions_list",
         format_cb_window_linked_sessions_list,
     ),
+    format_table_entry::new("window_manual_height", format_cb_window_manual_height),
+    format_table_entry::new("window_manual_width", format_cb_window_manual_width),
     format_table_entry::new("window_marked_flag", format_cb_window_marked_flag),
+    format_table_entry::new("window_modal_pane", format_cb_window_modal_pane),
     format_table_entry::new("window_name", format_cb_window_name),
     format_table_entry::new("window_offset_x", format_cb_window_offset_x),
     format_table_entry::new("window_offset_y", format_cb_window_offset_y),
@@ -3211,6 +4018,9 @@ pub unsafe fn format_log_debug_cb(key: &str, value: &str, prefix: *mut u8) {
 
 pub unsafe fn format_log_debug(ft: *mut format_tree, prefix: *const u8) {
     unsafe {
+        if log_get_level() == 0 {
+            return;
+        }
         format_each(ft, format_log_debug_cb, prefix.cast_mut());
     }
 }
@@ -3228,6 +4038,9 @@ pub unsafe fn format_each<T>(ft: *mut format_tree, cb: unsafe fn(&str, &str, *mu
                 format_table_type::String(string) => {
                     cb(fte.key, &string, arg);
                 }
+                format_table_type::Bytes(bytes) => {
+                    cb(fte.key, &String::from_utf8_lossy(&bytes), arg);
+                }
             }
         }
 
@@ -3239,13 +4052,7 @@ pub unsafe fn format_each<T>(ft: *mut format_tree, cb: unsafe fn(&str, &str, *mu
                 if let Some(fe_cb) = (*fe).cb
                     && (*fe).value.is_null()
                 {
-                    (*fe).value = match fe_cb(ft) {
-                        format_table_type::None => CString::default().into_raw().cast(),
-                        format_table_type::String(cow) => {
-                            CString::new(cow.into_owned()).unwrap().into_raw().cast()
-                        }
-                        format_table_type::Time(_timeval) => unreachable!("unreachable?"),
-                    }
+                    (*fe).value = fe_cb(ft).into_c_string();
                 }
                 cb(&cstr_to_str((*fe).key), &cstr_to_str((*fe).value), arg);
             }
@@ -3261,7 +4068,8 @@ macro_rules! format_add {
 pub(crate) use format_add;
 
 /// Add a key-value pair.
-pub unsafe fn format_add_(ft: *mut format_tree, key: &str, args: std::fmt::Arguments) {
+/// The entry for `key` in the format tree, new or not, with no value.
+unsafe fn format_add_entry(ft: *mut format_tree, key: &str) -> *mut format_entry {
     unsafe {
         let fe = Box::leak(Box::new(format_entry {
             key: xstrdup__(key),
@@ -3271,19 +4079,34 @@ pub unsafe fn format_add_(ft: *mut format_tree, key: &str, args: std::fmt::Argum
             entry: zeroed(),
         })) as *mut format_entry;
 
-        let fe = match rb_insert(&raw mut (*ft).tree, fe) {
+        match rb_insert(&raw mut (*ft).tree, fe) {
             fe_now if !fe_now.is_null() => {
                 free_((*fe).key);
                 free_(fe);
                 free_((*fe_now).value);
+                (*fe_now).value = null_mut();
                 fe_now
             }
             _ => fe,
-        };
+        }
+    }
+}
+
+pub unsafe fn format_add_(ft: *mut format_tree, key: &str, args: std::fmt::Arguments) {
+    unsafe {
+        let fe = format_add_entry(ft, key);
 
         let mut value = args.to_string();
         value.push('\0');
         (*fe).value = value.leak().as_mut_ptr().cast();
+    }
+}
+
+/// Add a value that is a C string, so that bytes that are not UTF-8 stay in it.
+pub(crate) unsafe fn format_add_cstr(ft: *mut format_tree, key: &str, value: *const u8) {
+    unsafe {
+        let fe = format_add_entry(ft, key);
+        (*fe).value = xstrdup(value).as_ptr();
     }
 }
 
@@ -3334,7 +4157,7 @@ pub unsafe fn format_quote_shell(s: *const u8) -> *mut u8 {
         let mut at = out;
         let mut cp = s;
         while *cp != b'\0' {
-            if !strchr(c!("|&;<>()$`\\\"'*?[# =%"), *cp as i32).is_null() {
+            if !strchr(c!("|&;<>(){}$`\\\"'*?[# =%\n\t"), *cp as i32).is_null() {
                 *at = b'\\';
                 at = at.add(1);
             }
@@ -3344,6 +4167,30 @@ pub unsafe fn format_quote_shell(s: *const u8) -> *mut u8 {
         }
         *at = b'\0';
         out
+    }
+}
+
+/// Quote a string with POSIX shell single quotes: the string is in single quotes and each single
+/// quote in it is written as `'\''`.
+fn quote_shell_single(s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len() + 2);
+    out.push(b'\'');
+    for &c in s {
+        if c == b'\'' {
+            out.extend_from_slice(b"'\\''");
+        } else {
+            out.push(c);
+        }
+    }
+    out.push(b'\'');
+    out
+}
+
+/// Quote string with POSIX shell single quotes.
+pub unsafe fn format_quote_shell_single(s: *const u8) -> *mut u8 {
+    unsafe {
+        let quoted = quote_shell_single(CStr::from_ptr(s.cast()).to_bytes());
+        xstrndup(quoted.as_ptr(), quoted.len()).as_ptr()
     }
 }
 
@@ -3382,8 +4229,9 @@ pub unsafe fn format_pretty_time(t: time_t, seconds: i32) -> *mut u8 {
         let mut tm = MaybeUninit::<tm>::uninit();
         let tm = tm.as_mut_ptr();
 
-        localtime_r(&raw const now, now_tm);
-        localtime_r(&raw const t, tm);
+        if localtime_r(&raw const now, now_tm).is_null() || localtime_r(&raw const t, tm).is_null() {
+            return xstrdup(c!("")).as_ptr();
+        }
 
         // Last 24 hours.
         const SIZEOF_S: usize = 9;
@@ -3419,6 +4267,46 @@ pub unsafe fn format_pretty_time(t: time_t, seconds: i32) -> *mut u8 {
     }
 }
 
+/// The text for a time `t` seen from `now`: at most two units (days and hours, hours and minutes,
+/// minutes and seconds), the second only when it is not zero. None for a time in the future.
+fn format_relative_text(now: time_t, t: time_t) -> Option<String> {
+    if t > now {
+        return None;
+    }
+    if t == now {
+        return Some("0s".to_string());
+    }
+    let age = now.abs_diff(t);
+
+    let d = age / 86400;
+    let h = (age % 86400) / 3600;
+    let m = (age % 3600) / 60;
+    let s = age % 60;
+
+    Some(if d != 0 {
+        if h != 0 { format!("{d}d{h}h") } else { format!("{d}d") }
+    } else if h != 0 {
+        if m != 0 { format!("{h}h{m}m") } else { format!("{h}h") }
+    } else if m != 0 {
+        if s != 0 { format!("{m}m{s}s") } else { format!("{m}m") }
+    } else {
+        format!("{s}s")
+    })
+}
+
+/// Make a relative time, null for a time in the future.
+fn format_relative_time(t: time_t) -> *mut u8 {
+    match format_relative_text(libc::time(null_mut()), t) {
+        Some(text) => xstrdup__(&text),
+        None => null_mut(),
+    }
+}
+
+/// Make a time difference in seconds.
+fn format_time_difference(t: time_t) -> *mut u8 {
+    xstrdup__(&format!("{}", libc::time(null_mut()).wrapping_sub(t)))
+}
+
 /// Find a format entry.
 fn format_find(
     ft: *mut format_tree,
@@ -3433,36 +4321,36 @@ fn format_find(
 
         const SIZEOF_S: usize = 512;
         let mut t: time_t = 0;
-        let mut idx = 0;
+        let mut array_key = None;
         let mut found = null_mut();
 
         'found: {
-            let mut o = options_parse_get(GLOBAL_OPTIONS, &cstr_to_str(key), &raw mut idx, 0);
+            let mut o = options_parse_get(GLOBAL_OPTIONS, &cstr_to_str(key), &mut array_key, 0);
             if o.is_null() && !(*ft).wp.is_null() {
-                o = options_parse_get((*(*ft).wp).options, &cstr_to_str(key), &raw mut idx, 0);
+                o = options_parse_get((*(*ft).wp).options, &cstr_to_str(key), &mut array_key, 0);
             }
             if o.is_null() && !(*ft).w.is_null() {
-                o = options_parse_get((*(*ft).w).options, &cstr_to_str(key), &raw mut idx, 0);
+                o = options_parse_get((*(*ft).w).options, &cstr_to_str(key), &mut array_key, 0);
             }
             if o.is_null() {
-                o = options_parse_get(GLOBAL_W_OPTIONS, &cstr_to_str(key), &raw mut idx, 0);
+                o = options_parse_get(GLOBAL_W_OPTIONS, &cstr_to_str(key), &mut array_key, 0);
             }
             if o.is_null() && !(*ft).s.is_null() {
-                o = options_parse_get((*(*ft).s).options, &cstr_to_str(key), &raw mut idx, 0);
+                o = options_parse_get((*(*ft).s).options, &cstr_to_str(key), &mut array_key, 0);
             }
             if o.is_null() {
-                o = options_parse_get(GLOBAL_S_OPTIONS, &cstr_to_str(key), &raw mut idx, 0);
+                o = options_parse_get(GLOBAL_S_OPTIONS, &cstr_to_str(key), &mut array_key, 0);
             }
             if !o.is_null() {
-                found = options_to_string(o, idx, 1);
+                found = options_to_string(o, array_key.as_deref(), 1);
                 break 'found;
             }
 
             if let Some(fte) = format_table_get(key) {
                 match (fte.cb)(ft) {
                     format_table_type::Time(tv) => t = tv.tv_sec,
-                    format_table_type::String(string) => {
-                        found = CString::new(string.into_owned()).unwrap().into_raw().cast();
+                    value @ (format_table_type::String(_) | format_table_type::Bytes(_)) => {
+                        found = value.into_c_string();
                     }
                     format_table_type::None => found = null_mut(),
                 }
@@ -3479,13 +4367,7 @@ fn format_find(
                 if let Some(cb) = (*fe).cb
                     && (*fe).value.is_null()
                 {
-                    (*fe).value = match cb(ft) {
-                        format_table_type::None => CString::default().into_raw().cast(),
-                        format_table_type::String(cow) => {
-                            CString::new(cow.into_owned()).unwrap().into_raw().cast()
-                        }
-                        format_table_type::Time(_timeval) => unreachable!("unreachable?"),
-                    };
+                    (*fe).value = cb(ft).into_c_string();
                 }
                 found = xstrdup((*fe).value).as_ptr();
                 break 'found;
@@ -3516,17 +4398,25 @@ fn format_find(
             if t == 0 {
                 return null_mut();
             }
-            if modifiers.intersects(format_modifiers::FORMAT_PRETTY) {
+            if modifiers.intersects(format_modifiers::FORMAT_RELATIVE) {
+                found = format_relative_time(t);
+            } else if modifiers.intersects(format_modifiers::FORMAT_DIFFERENCE) {
+                found = format_time_difference(t);
+            } else if modifiers.intersects(format_modifiers::FORMAT_PRETTY) {
                 found = format_pretty_time(t, 0);
             } else {
                 if !time_format.is_null() {
                     let mut tm = MaybeUninit::<tm>::uninit();
                     let tm = tm.as_mut_ptr();
 
-                    localtime_r(&raw const t, tm);
+                    if localtime_r(&raw const t, tm).is_null() {
+                        return null_mut();
+                    }
                     strftime(s, SIZEOF_S, time_format, tm);
                 } else {
-                    ctime_r(&raw const t, s.cast());
+                    if ctime_r(&raw const t, s.cast()).is_null() {
+                        return null_mut();
+                    }
                     *s.add(strcspn(s, c!("\n"))) = b'\0';
                 }
                 found = xstrdup(s).as_ptr();
@@ -3555,9 +4445,19 @@ fn format_find(
             found = format_quote_shell(saved);
             free_(saved);
         }
+        if modifiers.intersects(format_modifiers::FORMAT_QUOTE_SHELL_SQ) {
+            saved = found;
+            found = format_quote_shell_single(saved);
+            free_(saved);
+        }
         if modifiers.intersects(format_modifiers::FORMAT_QUOTE_STYLE) {
             saved = found;
             found = format_quote_style(saved);
+            free_(saved);
+        }
+        if modifiers.intersects(format_modifiers::FORMAT_QUOTE_ARGUMENTS) {
+            saved = found;
+            found = args_escape(saved);
             free_(saved);
         }
         found
@@ -3565,19 +4465,29 @@ fn format_find(
 }
 
 /// Unescape escaped characters.
-pub unsafe fn format_unescape(mut s: *const u8) -> *mut u8 {
+pub unsafe fn format_unescape(
+    es: *mut format_expand_state,
+    mut s: *const u8,
+    n: usize,
+) -> *mut u8 {
     unsafe {
-        let mut cp = xmalloc(strlen(s) + 1).as_ptr().cast();
+        let end = s.add(n);
+        let mut cp = xmalloc(n + 1).as_ptr().cast();
         let out = cp;
         let mut brackets = 0;
-        while *s != b'\0' {
-            if *s == b'#' && *s.add(1) == b'{' {
+        let mut check = 0;
+        while s != end {
+            if !format_check_time(es, Some(&mut check)) {
+                free_(out);
+                return xstrdup(c!("")).as_ptr();
+            }
+            if *s == b'#' && s.add(1) != end && *s.add(1) == b'{' {
                 brackets += 1;
             }
-            // strchr also matches the NUL, so a trailing '#' must not skip it.
+            // strchr also matches the NUL, so the end of the text is tested first.
             if brackets == 0
                 && *s == b'#'
-                && *s.add(1) != b'\0'
+                && s.add(1) != end
                 && !strchr(c!(",#{}:"), *s.add(1) as i32).is_null()
             {
                 s = s.add(1);
@@ -3599,13 +4509,18 @@ pub unsafe fn format_unescape(mut s: *const u8) -> *mut u8 {
 }
 
 /// Remove escaped characters.
-pub unsafe fn format_strip(mut s: *const u8) -> *mut u8 {
+pub unsafe fn format_strip(es: *mut format_expand_state, mut s: *const u8) -> *mut u8 {
     unsafe {
         let out = xmalloc(strlen(s) + 1).as_ptr().cast();
         let mut cp = out;
         let mut brackets = 0;
+        let mut check = 0;
 
         while *s != b'\0' {
+            if !format_check_time(es, Some(&mut check)) {
+                free_(out);
+                return xstrdup(c!("")).as_ptr();
+            }
             if *s == b'#' && *s.add(1) == b'{' {
                 brackets += 1;
             }
@@ -3629,12 +4544,20 @@ pub unsafe fn format_strip(mut s: *const u8) -> *mut u8 {
     }
 }
 
-/// Skip until end.
-pub unsafe fn format_skip(mut s: *const u8, end: *const u8) -> *const u8 {
+/// Skip until end, giving up (NULL) if es is not NULL and the format has run out of time.
+unsafe fn format_skip1(es: *mut format_expand_state, mut s: *const u8, end: *const u8) -> *const u8 {
     unsafe {
         let mut brackets = 0;
+        let mut check = 0;
+
+        if !es.is_null() && !format_check_time(es, None) {
+            return null_mut();
+        }
 
         while *s != b'\0' {
+            if !es.is_null() && !format_check_time(es, Some(&mut check)) {
+                return null_mut();
+            }
             if *s == b'#' && *s.add(1) == b'{' {
                 brackets += 1;
             }
@@ -3658,6 +4581,11 @@ pub unsafe fn format_skip(mut s: *const u8, end: *const u8) -> *const u8 {
     }
 }
 
+/// Skip until end.
+pub unsafe fn format_skip(s: *const u8, end: *const u8) -> *const u8 {
+    unsafe { format_skip1(null_mut(), s, end) }
+}
+
 /// Return left and right alternatives separated by commas.
 pub unsafe fn format_choose(
     es: *mut format_expand_state,
@@ -3667,7 +4595,7 @@ pub unsafe fn format_choose(
     expand: c_int,
 ) -> c_int {
     unsafe {
-        let cp: *const u8 = format_skip(s, c!(","));
+        let cp: *const u8 = format_skip1(es, s, c!(","));
         if cp.is_null() {
             return -1;
         }
@@ -3684,6 +4612,26 @@ pub unsafe fn format_choose(
             *right = right0;
         }
         0
+    }
+}
+
+/// Check format has not taken too long. With a loop counter, the time is read only once in
+/// `FORMAT_TIME_LOOP_CHECK` calls.
+unsafe fn format_check_time(es: *mut format_expand_state, check: Option<&mut u32>) -> bool {
+    unsafe {
+        if let Some(check) = check {
+            *check = check.wrapping_add(1);
+            if *check % FORMAT_TIME_LOOP_CHECK != 0 {
+                return true;
+            }
+        }
+
+        let t = get_timer().wrapping_sub((*es).start_time);
+        if t < FORMAT_TIME_LIMIT {
+            return true;
+        }
+        format_log1!(es, c!("format_check_time"), "reached time limit ({})", t);
+        false
     }
 }
 
@@ -3748,7 +4696,7 @@ pub unsafe fn format_build_modifiers(
         // int argc;
 
         // Modifiers are a ; separated list of the forms:
-        //      l,m,C,a,b,c,d,n,t,w,q,E,T,S,W,P,<,>
+        //      l,m,C,a,b,c,d,I,n,t,w,q,E,T,S,W,P,O,V,R,A,<,>
         // 	=a
         // 	=/a
         //      =/a/
@@ -3763,9 +4711,12 @@ pub unsafe fn format_build_modifiers(
             if *cp == b';' {
                 cp = cp.add(1);
             }
+            if *cp == b'\0' {
+                break;
+            }
 
             // Check single character modifiers with no arguments.
-            if !strchr(c!("labcdnwETSWPL<>"), *cp as i32).is_null() && format_is_end(*cp.add(1)) {
+            if !strchr(c!("labdnwETSWPOVL!<>A"), *cp as i32).is_null() && format_is_end(*cp.add(1)) {
                 format_add_modifier(&raw mut list, count, cp, 1, null_mut(), 0);
                 cp = cp.add(1);
                 continue;
@@ -3774,6 +4725,7 @@ pub unsafe fn format_build_modifiers(
             // Then try double character with no arguments.
             if (memcmp(c!("||").cast(), cp.cast(), 2) == 0
                 || memcmp(c!("&&").cast(), cp.cast(), 2) == 0
+                || memcmp(c!("!!").cast(), cp.cast(), 2) == 0
                 || memcmp(c!("!=").cast(), cp.cast(), 2) == 0
                 || memcmp(c!("==").cast(), cp.cast(), 2) == 0
                 || memcmp(c!("<=").cast(), cp.cast(), 2) == 0
@@ -3786,7 +4738,7 @@ pub unsafe fn format_build_modifiers(
             }
 
             // Now try single character with arguments.
-            if strchr(c!("mCNst=peq"), *cp as i32).is_null() {
+            if strchr(c!("ImCLNPSOVst=pReqWcA"), *cp as i32).is_null() {
                 break;
             }
             let mut c = *cp;
@@ -3802,13 +4754,13 @@ pub unsafe fn format_build_modifiers(
 
             // Single argument with no wrapper character.
             if ispunct(*cp.add(1) as i32) == 0 || *cp.add(1) == b'-' {
-                end = format_skip(cp.add(1), c!(":;"));
+                end = format_skip1(es, cp.add(1), c!(":;"));
                 if end.is_null() {
                     break;
                 }
 
                 argv = xcalloc1();
-                let value = xstrndup(cp.add(1), end.offset_from(cp.add(1)) as usize).as_ptr();
+                let value = format_unescape(es, cp.add(1), end.offset_from(cp.add(1)) as usize);
                 *argv = format_expand1(es, value);
                 free_(value);
                 argc = 1;
@@ -3826,14 +4778,14 @@ pub unsafe fn format_build_modifiers(
                     cp = cp.add(1);
                     break;
                 }
-                end = format_skip(cp.add(1), last);
+                end = format_skip1(es, cp.add(1), last);
                 if end.is_null() {
                     break;
                 }
                 cp = cp.add(1);
 
                 argv = xreallocarray_(argv, argc as usize + 1).as_ptr();
-                let value = xstrndup(cp, end.offset_from(cp) as usize).as_ptr();
+                let value = format_unescape(es, cp, end.offset_from(cp) as usize);
                 *argv.add(argc as usize) = format_expand1(es, value);
                 argc += 1;
                 free_(value);
@@ -3855,6 +4807,36 @@ pub unsafe fn format_build_modifiers(
     }
 }
 
+/// Match using the fuzzy matcher: "1" or "0", or with positions the comma separated columns of the
+/// matched characters ("" for no match).
+unsafe fn format_match_fuzzy(pattern: *const u8, text: *const u8, positions: bool) -> *mut u8 {
+    // SAFETY: both are C strings.
+    let (pattern, text) = unsafe {
+        (
+            CStr::from_ptr(pattern.cast()).to_bytes(),
+            CStr::from_ptr(text.cast()).to_bytes(),
+        )
+    };
+
+    // Bytes that are not UTF-8 are not drawn and have no width.
+    let drawn: String = text.utf8_chunks().map(|chunk| chunk.valid()).collect();
+    // SAFETY: format_width only reads the string.
+    let width = unsafe { format_width(&drawn) }.max(1);
+
+    let value = match fuzzy_match(pattern, text, width) {
+        None if positions => String::new(),
+        None => "0".to_string(),
+        Some(_) if !positions => "1".to_string(),
+        Some(result) => result
+            .columns
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(","),
+    };
+    xstrdup__(&value)
+}
+
 pub unsafe fn format_match(
     fm: *mut format_modifier,
     pattern: *const u8,
@@ -3868,6 +4850,12 @@ pub unsafe fn format_match(
 
         if (*fm).argc >= 1 {
             s = *(*fm).argv;
+        }
+        if !strchr(s, b'p' as i32).is_null() {
+            return format_match_fuzzy(pattern, text, true);
+        }
+        if !strchr(s, b'z' as i32).is_null() {
+            return format_match_fuzzy(pattern, text, false);
         }
         if strchr(s, b'r' as i32).is_null() {
             if !strchr(s, b'i' as i32).is_null() {
@@ -3936,6 +4924,55 @@ pub unsafe fn format_search(
     }
 }
 
+/// Handle unary boolean operators, "!" and "!!".
+unsafe fn format_bool_op_1(es: *mut format_expand_state, fmt: *const u8, not: bool) -> *mut u8 {
+    unsafe {
+        let expanded = format_expand1(es, fmt);
+        let result = format_true(expanded) != not;
+        free_(expanded);
+
+        xstrdup(if result { c!("1") } else { c!("0") }).as_ptr()
+    }
+}
+
+/// Handle n-ary boolean operators, "&&" and "||".
+unsafe fn format_bool_op_n(es: *mut format_expand_state, fmt: *const u8, and: bool) -> *mut u8 {
+    unsafe {
+        let mut result = and;
+        let mut cp1 = fmt;
+
+        // Stop at the first operand that decides the result.
+        while result == and {
+            let cp2 = format_skip1(es, cp1, c!(","));
+
+            let raw = if cp2.is_null() {
+                xstrdup(cp1).as_ptr()
+            } else {
+                xstrndup(cp1, cp2.offset_from(cp1) as usize).as_ptr()
+            };
+            let expanded = format_expand1(es, raw);
+            free_(raw);
+            format_log1!(
+                es,
+                c!("format_bool_op_n"),
+                "operator {} has operand: {}",
+                if and { "&&" } else { "||" },
+                _s(expanded),
+            );
+
+            result = format_true(expanded);
+            free_(expanded);
+
+            if cp2.is_null() {
+                break;
+            }
+            cp1 = cp2.add(1);
+        }
+
+        xstrdup(if result { c!("1") } else { c!("0") }).as_ptr()
+    }
+}
+
 pub unsafe fn format_session_name(es: *mut format_expand_state, fmt: *const u8) -> *mut u8 {
     unsafe {
         let name = format_expand1(es, fmt);
@@ -3952,31 +4989,119 @@ pub unsafe fn format_session_name(es: *mut format_expand_state, fmt: *const u8) 
     }
 }
 
-pub unsafe fn format_loop_sessions(es: *mut format_expand_state, fmt: *const u8) -> *mut u8 {
+/// Sort criteria from the argument of a loop modifier (S, W, P or L): n is the name, t the
+/// activity, i or no letter is `default` (the id of a session, the order of a list for W and L, the
+/// pane ID for P), and r reverses it. `fields` is false for P, which has i (the index) and z (the Z
+/// order) and otherwise `default`.
+unsafe fn format_loop_sort_arg(
+    fm: *const format_modifier,
+    default: sort_order,
+    fields: bool,
+) -> sort_criteria {
+    unsafe {
+        let mut sc = sort_criteria {
+            order: default,
+            reversed: false,
+            order_seq: None,
+        };
+        if (*fm).argc < 1 {
+            return sc;
+        }
+        let arg = *(*fm).argv;
+        let has = |ch: u8| !strchr(arg, ch as i32).is_null();
+        if fields && !has(b'i') {
+            if has(b'n') {
+                sc.order = SORT_NAME;
+            } else if has(b't') {
+                sc.order = SORT_ACTIVITY;
+            }
+        } else if !fields {
+            if has(b'i') {
+                sc.order = SORT_INDEX;
+            } else if has(b'z') {
+                sc.order = SORT_Z;
+            }
+        }
+        sc.reversed = has(b'r');
+        sc
+    }
+}
+
+/// Add `loop_index` and `loop_last_flag` to the format of item `i` of `n` in a loop.
+unsafe fn format_loop_add(nft: *mut format_tree, i: usize, n: usize) {
+    unsafe {
+        format_add!(nft, "loop_index", "{}", i);
+        format_add!(nft, "loop_last_flag", "{}", (i + 1 == n) as i32);
+    }
+}
+
+/// Loop over sessions.
+/// Copy the text of the buffer of a loop to a new string and free the buffer.
+unsafe fn format_loop_value(buffer: *mut evbuffer) -> *mut u8 {
+    unsafe {
+        let size = EVBUFFER_LENGTH(buffer);
+        let value = if size != 0 {
+            xstrndup(EVBUFFER_DATA(buffer), size).as_ptr()
+        } else {
+            xstrdup(c!("")).as_ptr()
+        };
+        evbuffer_free(buffer);
+        value
+    }
+}
+
+pub unsafe fn format_loop_sessions(
+    es: *mut format_expand_state,
+    fmt: *const u8,
+    sc: &sort_criteria,
+) -> *mut u8 {
     unsafe {
         let ft = (*es).ft;
         let c = (*ft).client;
         let item = (*ft).item;
-        let mut value: *mut u8 = xcalloc(1, 1).as_ptr().cast();
-        let mut valuelen = 1;
+        let mut all: *mut u8 = null_mut();
+        let mut active: *mut u8 = null_mut();
 
-        for s in rb_foreach(&raw mut SESSIONS).map(NonNull::as_ptr) {
+        if format_choose(es, fmt, &mut all, &mut active, 0) != 0 {
+            all = xstrdup(fmt).as_ptr();
+            active = null_mut();
+        }
+
+        let buffer = evbuffer_new();
+        if buffer.is_null() {
+            fatalx("out of memory");
+        }
+
+        let l = sort_get_sessions(sc);
+        let n = l.len();
+        for (i, s) in l.into_iter().enumerate() {
             format_log1!(es, c!("format_loop_sessions"), "session loop: ${}", (*s).id,);
+            // The session of the client, if there is one.
+            let use_ = if !active.is_null()
+                && !(*ft).c.is_null()
+                && !(*(*ft).c).session.is_null()
+                && (*s).id == (*(*(*ft).c).session).id
+            {
+                active
+            } else {
+                all
+            };
             let nft = format_create(c, item, FORMAT_NONE, (*ft).flags);
+            format_loop_add(nft, i, n);
             format_defaults(nft, (*ft).c, NonNull::new(s), None, None);
             let mut next = zeroed();
             format_copy_state(&mut next, es, format_expand_flags::empty());
             next.ft = nft;
-            let expanded = format_expand1(&mut next, fmt);
+            let expanded = format_expand1(&mut next, use_);
             format_free(next.ft);
 
-            valuelen += strlen(expanded);
-            value = xrealloc(value.cast(), valuelen).as_ptr().cast();
-            strlcat(value, expanded, valuelen);
+            evbuffer_add(buffer, expanded.cast(), strlen(expanded));
             free_(expanded);
         }
 
-        value
+        free_(active);
+        free_(all);
+        format_loop_value(buffer)
     }
 }
 
@@ -4000,15 +5125,41 @@ pub unsafe fn format_window_name(es: *mut format_expand_state, fmt: *const u8) -
     }
 }
 
-pub unsafe fn format_loop_windows(es: *mut format_expand_state, fmt: *const u8) -> *mut u8 {
+/// Add neighbour window variables to the format tree.
+unsafe fn format_add_window_neighbour(
+    nft: *mut format_tree,
+    wl: *mut winlink,
+    s: *mut session,
+    prefix: &str,
+) {
+    unsafe {
+        format_add!(nft, &format!("{prefix}_window_index"), "{}", (*wl).idx);
+        format_add!(nft, &format!("{prefix}_window_active"), "{}", (wl == (*s).curw) as i32);
+
+        let mut o = options_first((*(*wl).window).options);
+        while !o.is_null() {
+            let oname = options_name(o);
+            if oname.starts_with('@') {
+                let oval = options_to_string(o, None, 1);
+                format_add!(nft, &format!("{prefix}_{oname}"), "{}", _s(oval));
+                free_(oval);
+            }
+            o = options_next(o);
+        }
+    }
+}
+
+pub unsafe fn format_loop_windows(
+    es: *mut format_expand_state,
+    fmt: *const u8,
+    sc: &sort_criteria,
+) -> *mut u8 {
     unsafe {
         let ft = (*es).ft;
         let c = (*ft).client;
         let item = (*ft).item;
         let mut all: *mut u8 = null_mut();
         let mut active: *mut u8 = null_mut();
-        let mut value: *mut u8 = xcalloc(1, 1).as_ptr().cast();
-        let mut valuelen = 1;
 
         if (*ft).s.is_null() {
             format_log1!(es, c!("format_loop_windows"), "window loop but no session",);
@@ -4020,7 +5171,14 @@ pub unsafe fn format_loop_windows(es: *mut format_expand_state, fmt: *const u8) 
             active = null_mut();
         }
 
-        for wl in rb_foreach(&raw mut (*(*ft).s).windows).map(NonNull::as_ptr) {
+        let buffer = evbuffer_new();
+        if buffer.is_null() {
+            fatalx("out of memory");
+        }
+
+        let l = sort_get_winlinks_session((*ft).s, sc);
+        let n = l.len();
+        for (i, wl) in l.iter().copied().enumerate() {
             let w = (*wl).window;
             format_log1!(
                 es,
@@ -4035,28 +5193,48 @@ pub unsafe fn format_loop_windows(es: *mut format_expand_state, fmt: *const u8) 
                 all
             };
 
-            let nft = format_create(c, item, FORMAT_WINDOW as i32 | (*w).id as i32, (*ft).flags);
+            let nft = format_create(
+                c,
+                item,
+                FORMAT_WINDOW as i32 | (*w).id as i32,
+                (*ft).flags,
+            );
+            format_loop_add(nft, i, n);
             format_defaults(nft, (*ft).c, NonNull::new((*ft).s), NonNull::new(wl), None);
+
+            // Add neighbour window data to the format tree.
+            let curw = (*(*ft).s).curw;
+            format_add!(nft, "window_after_active", "{}", (i > 0 && l[i - 1] == curw) as i32);
+            format_add!(nft, "window_before_active", "{}", (i + 1 < n && l[i + 1] == curw) as i32);
+            if i + 1 < n {
+                format_add_window_neighbour(nft, l[i + 1], (*ft).s, "next");
+            }
+            if i > 0 {
+                format_add_window_neighbour(nft, l[i - 1], (*ft).s, "prev");
+            }
+
             let mut next = zeroed();
             format_copy_state(&raw mut next, es, format_expand_flags::empty());
             next.ft = nft;
             let expanded = format_expand1(&mut next, use_);
             format_free(nft);
 
-            valuelen += strlen(expanded);
-            value = xrealloc(value.cast(), valuelen).as_ptr().cast();
-            strlcat(value, expanded, valuelen);
+            evbuffer_add(buffer, expanded.cast(), strlen(expanded));
             free_(expanded);
         }
 
         free_(active);
         free_(all);
-        value
+        format_loop_value(buffer)
     }
 }
 
 /// Loop over panes.
-pub unsafe fn format_loop_panes(es: *mut format_expand_state, fmt: *const u8) -> *mut u8 {
+pub unsafe fn format_loop_panes(
+    es: *mut format_expand_state,
+    fmt: *const u8,
+    sc: &sort_criteria,
+) -> *mut u8 {
     unsafe {
         let ft = (*es).ft;
         let c = (*ft).client;
@@ -4074,19 +5252,29 @@ pub unsafe fn format_loop_panes(es: *mut format_expand_state, fmt: *const u8) ->
             active = null_mut();
         }
 
-        let mut value: *mut u8 = xcalloc(1, 1).as_ptr().cast();
-        let mut valuelen = 1;
+        let buffer = evbuffer_new();
+        if buffer.is_null() {
+            fatalx("out of memory");
+        }
 
         let mut next = MaybeUninit::<format_expand_state>::uninit();
         let next = next.as_mut_ptr();
-        for wp in tailq_foreach::<_, discr_entry>(&raw mut (*(*ft).w).panes).map(NonNull::as_ptr) {
+        let l = sort_get_panes_window((*ft).w, sc);
+        let n = l.len();
+        for (i, wp) in l.into_iter().enumerate() {
             format_log1!(es, c!("format_loop_panes"), "pane loop: %{}", (*wp).id,);
             let use_ = if !active.is_null() && wp == (*(*ft).w).active {
                 active
             } else {
                 all
             };
-            let nft = format_create(c, item, FORMAT_PANE as i32 | (*wp).id as i32, (*ft).flags);
+            let nft = format_create(
+                c,
+                item,
+                FORMAT_PANE as i32 | (*wp).id as i32,
+                (*ft).flags,
+            );
+            format_loop_add(nft, i, n);
             format_defaults(
                 nft,
                 (*ft).c,
@@ -4099,32 +5287,279 @@ pub unsafe fn format_loop_panes(es: *mut format_expand_state, fmt: *const u8) ->
             let expanded = format_expand1(next, use_);
             format_free(nft);
 
-            valuelen += strlen(expanded);
-            value = xrealloc(value.cast(), valuelen).as_ptr().cast();
-
-            strlcat(value, expanded, valuelen);
+            evbuffer_add(buffer, expanded.cast(), strlen(expanded));
             free_(expanded);
         }
 
         free_(active);
         free_(all);
 
-        value
+        format_loop_value(buffer)
+    }
+}
+
+/// Expand `fmt` for one item of a loop, in a tree with the values added by `add`, and append the
+/// text to `buffer`.
+unsafe fn format_loop_expand(
+    es: *mut format_expand_state,
+    fmt: *const u8,
+    buffer: *mut evbuffer,
+    add: impl FnOnce(*mut format_tree),
+) {
+    unsafe {
+        let ft = (*es).ft;
+        let nft = format_create((*ft).client, (*ft).item, FORMAT_NONE, (*ft).flags);
+        add(nft);
+        format_defaults(
+            nft,
+            (*ft).c,
+            NonNull::new((*ft).s),
+            NonNull::new((*ft).wl),
+            NonNull::new((*ft).wp),
+        );
+
+        let mut next = MaybeUninit::<format_expand_state>::uninit();
+        let next = next.as_mut_ptr();
+        format_copy_state(next, es, format_expand_flags::empty());
+        (*next).ft = nft;
+        let expanded = format_expand1(next, fmt);
+        format_free(nft);
+
+        evbuffer_add(buffer, expanded.cast(), strlen(expanded));
+        free_(expanded);
+    }
+}
+
+/// Add the values that are the same for an option or an item of an array option.
+unsafe fn format_loop_add_option_values(nft: *mut format_tree, o: *mut options_entry, value: *const u8) {
+    unsafe {
+        let oe = options_table_entry(o);
+        format_add!(nft, "option_name", "{}", options_name(o));
+        format_add_cstr(nft, "option_value", value);
+        format_add!(
+            nft,
+            "option_is_hook",
+            "{}",
+            (!oe.is_null() && (*oe).flags & OPTIONS_TABLE_IS_HOOK != 0) as i32
+        );
+        format_add!(nft, "option_is_user", "{}", oe.is_null() as i32);
+    }
+}
+
+/// Add an option to an options loop.
+unsafe fn format_loop_add_option(
+    es: *mut format_expand_state,
+    fmt: *const u8,
+    buffer: *mut evbuffer,
+    o: *mut options_entry,
+    n: u32,
+    i: u32,
+) {
+    unsafe {
+        format_log1!(es, c!("format_loop_options"), "option loop: {}", options_name(o));
+        let is_array = options_is_array(o) as i32;
+        format_loop_expand(es, fmt, buffer, |nft| {
+            let s = options_to_string(o, None, 0);
+            format_loop_add_option_values(nft, o, s);
+            free_(s);
+
+            format_add!(nft, "option_is_array", "{}", is_array);
+            format_add!(nft, "option_array_key", "");
+            format_add!(nft, "option_array_index", "");
+            format_add!(nft, "option_array_first", "{}", is_array);
+            format_add!(nft, "option_array_last", "{}", is_array);
+            format_add!(nft, "option_array_count", "{}", n);
+
+            format_add!(nft, "loop_last_flag", "{}", options_next(o).is_null() as i32);
+            format_add!(nft, "loop_index", "{}", i);
+        });
+    }
+}
+
+/// Add an array option item to an options loop.
+unsafe fn format_loop_add_array_item(
+    es: *mut format_expand_state,
+    fmt: *const u8,
+    buffer: *mut evbuffer,
+    o: *mut options_entry,
+    a: *mut options_array_item,
+    n: u32,
+    i: u32,
+) {
+    unsafe {
+        let array_key = options_array_item_key(a);
+        format_log1!(es, c!("format_loop_options"), "option loop: {}[{}]", options_name(o), array_key);
+        format_loop_expand(es, fmt, buffer, |nft| {
+            let s = options_to_string(o, Some(array_key), 0);
+            format_loop_add_option_values(nft, o, s);
+            free_(s);
+
+            format_add!(nft, "option_is_array", "1");
+            format_add!(nft, "option_array_key", "{}", array_key);
+            format_add!(nft, "option_array_index", "{}", array_key);
+            format_add!(nft, "option_array_first", "{}", (a == options_array_first(o)) as i32);
+            format_add!(nft, "option_array_last", "{}", options_array_next(a).is_null() as i32);
+            format_add!(nft, "option_array_count", "{}", n);
+
+            let last = options_array_next(a).is_null() && options_next(o).is_null();
+            format_add!(nft, "loop_last_flag", "{}", last as i32);
+            format_add!(nft, "loop_index", "{}", i);
+        });
+    }
+}
+
+/// The options that a loop over options (O) goes through: `flags` is v for the server options, or
+/// g for the global ones and s, w or p for the session, window or pane options (s is the default).
+/// Null if there are none.
+unsafe fn format_loop_options_tree(ft: *mut format_tree, flags: &[u8]) -> *mut options {
+    unsafe {
+        let flags = if flags.is_empty() { b"s".as_slice() } else { flags };
+        let has = |ch: u8| flags.contains(&ch);
+
+        if has(b'v') {
+            return GLOBAL_OPTIONS;
+        }
+        let global = has(b'g');
+        if has(b'w') {
+            if global {
+                GLOBAL_W_OPTIONS
+            } else if !(*ft).w.is_null() {
+                (*(*ft).w).options
+            } else {
+                null_mut()
+            }
+        } else if has(b's') {
+            if global {
+                GLOBAL_S_OPTIONS
+            } else if !(*ft).s.is_null() {
+                (*(*ft).s).options
+            } else {
+                null_mut()
+            }
+        } else if has(b'p') {
+            // There are no global pane options.
+            if !global && !(*ft).wp.is_null() {
+                (*(*ft).wp).options
+            } else {
+                null_mut()
+            }
+        } else if global {
+            GLOBAL_S_OPTIONS
+        } else {
+            null_mut()
+        }
+    }
+}
+
+/// Loop over options.
+unsafe fn format_loop_options(es: *mut format_expand_state, fmt: *const u8, flags: *const u8) -> *mut u8 {
+    unsafe {
+        let ft = (*es).ft;
+        let oo = format_loop_options_tree(ft, CStr::from_ptr(flags.cast()).to_bytes());
+        if oo.is_null() {
+            return xstrdup(c!("")).as_ptr();
+        }
+
+        let buffer = evbuffer_new();
+        if buffer.is_null() {
+            fatalx("out of memory");
+        }
+
+        let mut i = 0;
+        let mut o = options_first(oo);
+        while !o.is_null() {
+            let mut n = 0;
+            let mut a = options_array_first(o);
+            while !a.is_null() {
+                n += 1;
+                a = options_array_next(a);
+            }
+
+            if !options_is_array(o) || n == 0 {
+                format_loop_add_option(es, fmt, buffer, o, n, i);
+                i += 1;
+            } else {
+                let mut a = options_array_first(o);
+                while !a.is_null() {
+                    format_loop_add_array_item(es, fmt, buffer, o, a, n, i);
+                    i += 1;
+                    a = options_array_next(a);
+                }
+            }
+            o = options_next(o);
+        }
+
+        format_loop_value(buffer)
+    }
+}
+
+/// Loop over an environment.
+unsafe fn format_loop_environ(es: *mut format_expand_state, fmt: *const u8, flags: *const u8) -> *mut u8 {
+    unsafe {
+        let ft = (*es).ft;
+        let env = match CStr::from_ptr(flags.cast()).to_bytes() {
+            b"" | b"s" if !(*ft).s.is_null() => (*(*ft).s).environ,
+            b"g" => GLOBAL_ENVIRON,
+            b"c" if !(*ft).client.is_null() => (*(*ft).client).environ,
+            _ => null_mut(),
+        };
+        if env.is_null() {
+            return xstrdup(c!("")).as_ptr();
+        }
+
+        let buffer = evbuffer_new();
+        if buffer.is_null() {
+            fatalx("out of memory");
+        }
+
+        let mut i = 0;
+        let mut envent = environ_first(env);
+        while !envent.is_null() {
+            let (Some(name), value) = ((*envent).name, (*envent).value) else {
+                envent = environ_next(envent);
+                continue;
+            };
+            format_log1!(es, c!("format_loop_environ"), "environment loop: {}", _s(name.as_ptr()));
+            let hidden = (*envent).flags.intersects(environ_flags::ENVIRON_HIDDEN);
+            let last = environ_next(envent).is_null();
+            format_loop_expand(es, fmt, buffer, |nft| {
+                format_add_cstr(nft, "environ_name", name.as_ptr());
+                format_add_cstr(nft, "environ_value", value.map_or(c!(""), |v| v.as_ptr().cast_const()));
+                format_add!(nft, "environ_hidden", "{}", hidden as i32);
+                format_add!(nft, "environ_removed", "{}", value.is_none() as i32);
+
+                format_add!(nft, "loop_last_flag", "{}", last as i32);
+                format_add!(nft, "loop_index", "{}", i);
+            });
+
+            i += 1;
+            envent = environ_next(envent);
+        }
+
+        format_loop_value(buffer)
     }
 }
 
 /// Loop over clients.
-pub unsafe fn format_loop_clients(es: *mut format_expand_state, fmt: *const u8) -> *mut u8 {
+pub unsafe fn format_loop_clients(
+    es: *mut format_expand_state,
+    fmt: *const u8,
+    sc: &sort_criteria,
+) -> *mut u8 {
     unsafe {
         let ft = (*es).ft;
         let item = (*ft).item;
         let mut next = MaybeUninit::<format_expand_state>::uninit();
         let next = next.as_mut_ptr();
 
-        let mut value = xcalloc(1, 1).as_ptr();
-        let mut valuelen = 1;
+        let buffer = evbuffer_new();
+        if buffer.is_null() {
+            fatalx("out of memory");
+        }
 
-        for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+        let l = sort_get_clients(sc);
+        let n = l.len();
+        for (i, c) in l.into_iter().enumerate() {
             format_log1!(
                 es,
                 c!("format_loop_clients"),
@@ -4132,6 +5567,7 @@ pub unsafe fn format_loop_clients(es: *mut format_expand_state, fmt: *const u8) 
                 _s((*c).name),
             );
             let nft = format_create(c, item, 0, (*ft).flags);
+            format_loop_add(nft, i, n);
             format_defaults(
                 nft,
                 c,
@@ -4144,14 +5580,11 @@ pub unsafe fn format_loop_clients(es: *mut format_expand_state, fmt: *const u8) 
             let expanded = format_expand1(next, fmt);
             format_free(nft);
 
-            valuelen += strlen(expanded);
-            value = xrealloc(value.cast(), valuelen).as_ptr().cast();
-
-            strlcat(value.cast(), expanded, valuelen);
+            evbuffer_add(buffer, expanded.cast(), strlen(expanded));
             free_(expanded);
         }
 
-        value.cast()
+        format_loop_value(buffer)
     }
 }
 
@@ -4171,7 +5604,7 @@ pub unsafe fn format_replace_expression(
 
         'fail: {
             let mut use_fp: i32 = 0;
-            let mut prec: u32 = 0;
+            let mut prec: i32 = 0;
 
             let mut mleft: f64;
             let mut mright: f64;
@@ -4232,8 +5665,12 @@ pub unsafe fn format_replace_expression(
 
             // The third argument may be precision.
             if argc >= 3 {
-                prec = match strtonum(*(*mexp).argv.add(2), i32::MIN, i32::MAX) {
-                    Ok(value) => value as u32,
+                prec = match strtonum(
+                    *(*mexp).argv.add(2),
+                    -FORMAT_MAX_PRECISION,
+                    FORMAT_MAX_PRECISION,
+                ) {
+                    Ok(value) => value,
                     Err(errstr) => {
                         format_log1!(
                             es,
@@ -4282,18 +5719,20 @@ pub unsafe fn format_replace_expression(
                 mleft = (mleft as c_longlong) as f64;
                 mright = (mright as c_longlong) as f64;
             }
+            // Like printf, a negative precision means the default of 6 digits.
+            let prec = if prec < 0 { 6 } else { prec as usize };
             format_log1!(
                 es,
                 c!("format_replace_expression"),
                 "expression left side is: {1:0$}",
-                prec as usize,
+                prec,
                 mleft,
             );
             format_log1!(
                 es,
                 c!("format_replace_expression"),
                 "expression right side is: {1:0$}",
-                prec as usize,
+                prec,
                 mright,
             );
 
@@ -4312,9 +5751,9 @@ pub unsafe fn format_replace_expression(
             };
 
             value = if use_fp != 0 {
-                format_nul!("{:.*}", prec as usize, result)
+                format_nul!("{:.*}", prec, result)
             } else {
-                format_nul!("{:.*}", prec as usize, (result as c_longlong) as f64)
+                format_nul!("{:.*}", prec, (result as c_longlong) as f64)
             };
             format_log1!(
                 es,
@@ -4335,6 +5774,64 @@ pub unsafe fn format_replace_expression(
     }
 }
 
+/// Callback for the cycle timer: redraw the status line.
+unsafe extern "C-unwind" fn format_cycle_callback(_fd: i32, _events: i16, c: NonNull<client>) {
+    unsafe {
+        let c = c.as_ptr();
+
+        if (*c).message_string.is_null() && (*c).prompt.is_null() {
+            (*c).flags |= client_flag::REDRAWSTATUS;
+        }
+    }
+}
+
+/// Arm the cycle timer to redraw the status line if it is not already.
+unsafe fn format_cycle_start_timer(c: *mut client) {
+    unsafe {
+        let tv = libc::timeval {
+            tv_sec: (FORMAT_CYCLE_PERIOD / 1000) as libc::time_t,
+            tv_usec: ((FORMAT_CYCLE_PERIOD % 1000) * 1000) as libc::suseconds_t,
+        };
+
+        if event_initialized(&raw const (*c).cycle_timer) == 0 {
+            evtimer_set(&raw mut (*c).cycle_timer, format_cycle_callback, NonNull::new_unchecked(c));
+        }
+        if evtimer_pending(&raw const (*c).cycle_timer, null_mut()) == 0 {
+            evtimer_add(&raw mut (*c).cycle_timer, &raw const tv);
+        }
+    }
+}
+
+/// Expand the "A" animation modifier: the frame in the comma separated list that is current.
+unsafe fn format_cycle(es: *mut format_expand_state, frames: *const u8, count: u32) -> *mut u8 {
+    unsafe {
+        let ft = (*es).ft;
+
+        // A cycle is only expanded in a status format, and never in the command or output of #()
+        // where it would change on every frame and make the job run again.
+        if !(*ft).flags.intersects(format_flags::FORMAT_STATUS)
+            || (*es).flags.intersects(format_expand_flags::FORMAT_EXPAND_NOCYCLE)
+            || *frames == b'\0'
+        {
+            return xstrdup(c!("")).as_ptr();
+        }
+
+        // There is at least one frame.
+        let frames = CStr::from_ptr(frames.cast()).to_bytes();
+        let n = frames.iter().filter(|&&b| b == b',').count() + 1;
+        let index = (*es).start_time / u64::from(count.wrapping_mul(FORMAT_CYCLE_PERIOD)) % n as u64;
+
+        // Redraw the status line so the frames advance on their own; a single frame never changes
+        // so there is nothing to redraw for.
+        if n > 1 && !(*ft).client.is_null() {
+            format_cycle_start_timer((*ft).client);
+        }
+
+        let frame = frames.split(|&b| b == b',').nth(index as usize).unwrap_or_default();
+        xstrndup(frame.as_ptr(), frame.len()).as_ptr()
+    }
+}
+
 /// Replace a key.
 pub unsafe fn format_replace(
     es: *mut format_expand_state,
@@ -4350,13 +5847,11 @@ pub unsafe fn format_replace(
         let ft = (*es).ft;
         let wp = (*ft).wp;
         let mut copy: *const u8;
-        let cp: *const u8;
         let mut marker: *const u8 = null();
 
-        let mut time_format: *const u8 = null();
+        let mut time_format: *mut u8 = null_mut();
 
         let copy0: *mut u8;
-        let condition: *mut u8;
         let mut found: *mut u8;
         let mut new: *mut u8;
         let mut value: *mut u8 = null_mut();
@@ -4368,11 +5863,21 @@ pub unsafe fn format_replace(
         let mut modifiers: format_modifiers = format_modifiers::empty();
         let mut limit: i32 = 0;
         let mut width: i32 = 0;
+        let mut cycle_count: u32 = 1;
 
         let mut c;
 
         let list: *mut format_modifier;
         let mut cmp: *mut format_modifier = null_mut();
+        let mut bool_op_n: *mut format_modifier = null_mut();
+        // The flags of an options or environment loop.
+        let mut loop_flags: *const u8 = c!("");
+        // Sorting defaults.
+        let mut sort_crit = sort_criteria {
+            order: SORT_ORDER,
+            reversed: false,
+            order_seq: None,
+        };
         let mut search: *mut format_modifier = null_mut();
 
         let mut sub: *mut *mut format_modifier = null_mut();
@@ -4417,6 +5922,7 @@ pub unsafe fn format_replace(
                     if (*fm).size == 1 {
                         match (*fm).modifier[0] {
                             b'm' | b'<' | b'>' => cmp = fm,
+                            b'!' => modifiers |= format_modifiers::FORMAT_NOT,
                             b'C' => search = fm,
                             b's' => {
                                 if (*fm).argc < 2 {
@@ -4429,7 +5935,7 @@ pub unsafe fn format_replace(
                             b'=' => {
                                 if (*fm).argc < 1 {
                                 } else {
-                                    limit = strtonum(*(*fm).argv, i32::MIN, i32::MAX)
+                                    limit = strtonum(*(*fm).argv, -FORMAT_MAX_WIDTH, FORMAT_MAX_WIDTH)
                                         .unwrap_or_default();
                                     if (*fm).argc >= 2 && !(*(*fm).argv.add(1)).is_null() {
                                         marker = *(*fm).argv.add(1);
@@ -4440,8 +5946,14 @@ pub unsafe fn format_replace(
                                 if (*fm).argc < 1 {
                                     break;
                                 } else {
-                                    width = strtonum(*(*fm).argv, i32::MIN, i32::MAX)
+                                    width = strtonum(*(*fm).argv, -FORMAT_MAX_WIDTH, FORMAT_MAX_WIDTH)
                                         .unwrap_or_default();
+                                }
+                            }
+                            b'A' => {
+                                modifiers |= format_modifiers::FORMAT_CYCLE;
+                                if (*fm).argc >= 1 {
+                                    cycle_count = strtonum(*(*fm).argv, 1, 100).unwrap_or(1);
                                 }
                             }
                             b'w' => modifiers |= format_modifiers::FORMAT_WIDTH,
@@ -4454,28 +5966,60 @@ pub unsafe fn format_replace(
                             b'l' => modifiers |= format_modifiers::FORMAT_LITERAL,
                             b'a' => modifiers |= format_modifiers::FORMAT_CHARACTER,
                             b'b' => modifiers |= format_modifiers::FORMAT_BASENAME,
-                            b'c' => modifiers |= format_modifiers::FORMAT_COLOUR,
+                            b'c' => {
+                                modifiers |= format_modifiers::FORMAT_COLOUR;
+                                if (*fm).argc >= 1 {
+                                    if !strchr(*(*fm).argv, b'f' as i32).is_null() {
+                                        modifiers |= format_modifiers::FORMAT_COLOUR_ESC_FG;
+                                    }
+                                    if !strchr(*(*fm).argv, b'b' as i32).is_null() {
+                                        modifiers |= format_modifiers::FORMAT_COLOUR_ESC_BG;
+                                    }
+                                }
+                            }
                             b'd' => modifiers |= format_modifiers::FORMAT_DIRNAME,
                             b'n' => modifiers |= format_modifiers::FORMAT_LENGTH,
+                            b'I' => {
+                                if (*fm).argc >= 1 {
+                                    if !strchr(*(*fm).argv, b'f' as i32).is_null() {
+                                        modifiers |= format_modifiers::FORMAT_CLIENT_TERMFEAT;
+                                    }
+                                    if !strchr(*(*fm).argv, b'c' as i32).is_null() {
+                                        modifiers |= format_modifiers::FORMAT_CLIENT_TERMCAP;
+                                    }
+                                    if !strchr(*(*fm).argv, b'e' as i32).is_null() {
+                                        modifiers |= format_modifiers::FORMAT_CLIENT_ENVIRON;
+                                    }
+                                }
+                            }
                             b't' => {
                                 modifiers |= format_modifiers::FORMAT_TIMESTRING;
                                 if (*fm).argc >= 1 {
                                     if !strchr(*(*fm).argv, b'p' as i32).is_null() {
                                         modifiers |= format_modifiers::FORMAT_PRETTY;
+                                    } else if !strchr(*(*fm).argv, b'r' as i32).is_null() {
+                                        modifiers |= format_modifiers::FORMAT_RELATIVE;
+                                    } else if !strchr(*(*fm).argv, b'd' as i32).is_null() {
+                                        modifiers |= format_modifiers::FORMAT_DIFFERENCE;
                                     } else if (*fm).argc >= 2
                                         && !strchr(*(*fm).argv, b'f' as i32).is_null()
                                     {
-                                        time_format = format_strip(*(*fm).argv.add(1));
+                                        free_(time_format);
+                                        time_format = format_strip(es, *(*fm).argv.add(1));
                                     }
                                 }
                             }
                             b'q' => {
                                 if (*fm).argc < 1 {
                                     modifiers |= format_modifiers::FORMAT_QUOTE_SHELL;
+                                } else if !strchr(*(*fm).argv, b's' as i32).is_null() {
+                                    modifiers |= format_modifiers::FORMAT_QUOTE_SHELL_SQ;
                                 } else if !strchr(*(*fm).argv, b'e' as i32).is_null()
                                     || !strchr(*(*fm).argv, b'h' as i32).is_null()
                                 {
                                     modifiers |= format_modifiers::FORMAT_QUOTE_STYLE;
+                                } else if !strchr(*(*fm).argv, b'a' as i32).is_null() {
+                                    modifiers |= format_modifiers::FORMAT_QUOTE_ARGUMENTS;
                                 }
                             }
                             b'E' => modifiers |= format_modifiers::FORMAT_EXPAND,
@@ -4487,28 +6031,100 @@ pub unsafe fn format_replace(
                                     modifiers |= format_modifiers::FORMAT_SESSION_NAME;
                                 }
                             }
-                            b'S' => modifiers |= format_modifiers::FORMAT_SESSIONS,
-                            b'W' => modifiers |= format_modifiers::FORMAT_WINDOWS,
-                            b'P' => modifiers |= format_modifiers::FORMAT_PANES,
-                            b'L' => modifiers |= format_modifiers::FORMAT_CLIENTS,
+                            b'S' => {
+                                modifiers |= format_modifiers::FORMAT_SESSIONS;
+                                sort_crit = format_loop_sort_arg(fm, SORT_INDEX, true);
+                            }
+                            b'W' => {
+                                modifiers |= format_modifiers::FORMAT_WINDOWS;
+                                sort_crit = format_loop_sort_arg(fm, SORT_ORDER, true);
+                            }
+                            b'P' => {
+                                modifiers |= format_modifiers::FORMAT_PANES;
+                                sort_crit = format_loop_sort_arg(fm, SORT_CREATION, false);
+                            }
+                            b'O' => {
+                                modifiers |= format_modifiers::FORMAT_OPTIONS;
+                                if (*fm).argc == 1 {
+                                    loop_flags = *(*fm).argv;
+                                }
+                            }
+                            b'V' => {
+                                modifiers |= format_modifiers::FORMAT_ENVIRON;
+                                if (*fm).argc == 1 {
+                                    loop_flags = *(*fm).argv;
+                                }
+                            }
+                            b'L' => {
+                                modifiers |= format_modifiers::FORMAT_CLIENTS;
+                                sort_crit = format_loop_sort_arg(fm, SORT_ORDER, true);
+                            }
+                            b'R' => modifiers |= format_modifiers::FORMAT_REPEAT,
                             _ => (),
                         }
-                    } else if (*fm).size == 2
-                        && (streq_((*fm).modifier.as_ptr(), "||")
+                    } else if (*fm).size == 2 {
+                        if streq_((*fm).modifier.as_ptr(), "||")
                             || streq_((*fm).modifier.as_ptr(), "&&")
-                            || streq_((*fm).modifier.as_ptr(), "==")
+                        {
+                            bool_op_n = fm;
+                        } else if streq_((*fm).modifier.as_ptr(), "!!") {
+                            modifiers |= format_modifiers::FORMAT_NOT_NOT;
+                        } else if streq_((*fm).modifier.as_ptr(), "==")
                             || streq_((*fm).modifier.as_ptr(), "!=")
                             || streq_((*fm).modifier.as_ptr(), ">=")
-                            || streq_((*fm).modifier.as_ptr(), "<="))
-                    {
-                        cmp = fm;
+                            || streq_((*fm).modifier.as_ptr(), "<=")
+                        {
+                            cmp = fm;
+                        }
                     }
+                }
+
+                // Look up client capability, feature or environment.
+                if modifiers.intersects(
+                    format_modifiers::FORMAT_CLIENT_TERMCAP
+                        | format_modifiers::FORMAT_CLIENT_TERMFEAT
+                        | format_modifiers::FORMAT_CLIENT_ENVIRON,
+                ) {
+                    let c = (*ft).c;
+                    if c.is_null()
+                        || (*c).tty.term.is_null()
+                        || (*c).flags.intersects(CLIENT_UNATTACHEDFLAGS)
+                    {
+                        value = xstrdup(c!("")).as_ptr();
+                        break 'done;
+                    }
+                    let name = cstr_to_str(copy);
+                    if modifiers.intersects(format_modifiers::FORMAT_CLIENT_TERMCAP) {
+                        let present = tty_term_has_name((*c).tty.term, &name);
+                        value = xstrdup(if present { c!("1") } else { c!("0") }).as_ptr();
+                    }
+                    if modifiers.intersects(format_modifiers::FORMAT_CLIENT_TERMFEAT) {
+                        free_(value);
+                        let present = tty_feature_present((*c).tty.term, &name);
+                        value = xstrdup(if present { c!("1") } else { c!("0") }).as_ptr();
+                    }
+                    if modifiers.intersects(format_modifiers::FORMAT_CLIENT_ENVIRON) {
+                        free_(value);
+                        let envent = environ_find((*c).environ, copy);
+                        value = match (!envent.is_null()).then(|| (*envent).value).flatten() {
+                            Some(v) => xstrdup(v.as_ptr()).as_ptr(),
+                            None => xstrdup(c!("")).as_ptr(),
+                        };
+                    }
+                    break 'done;
+                }
+
+                // Is this an animation cycle?
+                if modifiers.intersects(format_modifiers::FORMAT_CYCLE) {
+                    value = format_cycle(es, copy, cycle_count);
+                    format_log1!(es, __func__, "cycle '{}' is: {}", _s(copy), _s(value));
+                    break 'done;
                 }
 
                 // Is this a literal string?
                 if modifiers.intersects(format_modifiers::FORMAT_LITERAL) {
                     format_log1!(es, __func__, "literal string is '{}'", _s(copy));
-                    value = format_unescape(copy);
+                    value = format_unescape(es, copy, strlen(copy));
                     break 'done;
                 }
 
@@ -4526,41 +6142,63 @@ pub unsafe fn format_replace(
                 // Is this a colour?
                 if modifiers.intersects(format_modifiers::FORMAT_COLOUR) {
                     new = format_expand1(es, copy);
-                    c = colour_fromstring(&cstr_to_str(new));
-                    value = if c == -1
-                        || ({
-                            c = colour_force_rgb(c);
-                            c == -1
-                        }) {
-                        xstrdup(c!("")).as_ptr()
+                    if modifiers.intersects(
+                        format_modifiers::FORMAT_COLOUR_ESC_FG | format_modifiers::FORMAT_COLOUR_ESC_BG,
+                    ) {
+                        let name = cstr_to_str(new);
+                        c = colour_fromstring(&name);
+                        value = if name.eq_ignore_ascii_case("none") {
+                            xstrdup(c!("\x1b[0m")).as_ptr()
+                        } else if c == -1 {
+                            xstrdup(c!("")).as_ptr()
+                        } else {
+                            let bg = modifiers.intersects(format_modifiers::FORMAT_COLOUR_ESC_BG);
+                            match colour_toescape((*ft).c, c, bg) {
+                                Some(sgr) => xstrdup__(&sgr),
+                                None => xstrdup(c!("")).as_ptr(),
+                            }
+                        };
                     } else {
-                        format_nul!("{:06x}", c & 0xffffff)
-                    };
+                        c = colour_fromstring(&cstr_to_str(new));
+                        value = if c == -1
+                            || ({
+                                c = colour_force_rgb(c);
+                                c == -1
+                            }) {
+                            xstrdup(c!("")).as_ptr()
+                        } else {
+                            format_nul!("{:06x}", c & 0xffffff)
+                        };
+                    }
                     free_(new);
                     break 'done;
                 }
 
                 // Is this a loop, comparison or condition?
                 if modifiers.intersects(format_modifiers::FORMAT_SESSIONS) {
-                    value = format_loop_sessions(es, copy);
+                    value = format_loop_sessions(es, copy, &sort_crit);
                     if value.is_null() {
                         break 'fail;
                     }
                 } else if modifiers.intersects(format_modifiers::FORMAT_WINDOWS) {
-                    value = format_loop_windows(es, copy);
+                    value = format_loop_windows(es, copy, &sort_crit);
                     if value.is_null() {
                         break 'fail;
                     }
                 } else if modifiers.intersects(format_modifiers::FORMAT_PANES) {
-                    value = format_loop_panes(es, copy);
+                    value = format_loop_panes(es, copy, &sort_crit);
                     if value.is_null() {
                         break 'fail;
                     }
                 } else if modifiers.intersects(format_modifiers::FORMAT_CLIENTS) {
-                    value = format_loop_clients(es, copy);
+                    value = format_loop_clients(es, copy, &sort_crit);
                     if value.is_null() {
                         break 'fail;
                     }
+                } else if modifiers.intersects(format_modifiers::FORMAT_OPTIONS) {
+                    value = format_loop_options(es, copy, loop_flags);
+                } else if modifiers.intersects(format_modifiers::FORMAT_ENVIRON) {
+                    value = format_loop_environ(es, copy, loop_flags);
                 } else if modifiers.intersects(format_modifiers::FORMAT_WINDOW_NAME) {
                     value = format_window_name(es, copy);
                     if value.is_null() {
@@ -4582,6 +6220,39 @@ pub unsafe fn format_replace(
                         value = format_search(search, wp, new);
                     }
                     free_(new);
+                } else if modifiers.intersects(format_modifiers::FORMAT_REPEAT) {
+                    // Repeat multiple times.
+                    if format_choose(es, copy, &raw mut left, &raw mut right, 1) != 0 {
+                        format_log1!(es, __func__, "repeat syntax error: {}", _s(copy));
+                        break 'fail;
+                    }
+                    value = match strtonum::<i32>(right, 1, FORMAT_MAX_REPEAT) {
+                        Err(_) => xstrdup(c!("")).as_ptr(),
+                        Ok(nrep) => {
+                            let left_bytes = CStr::from_ptr(left.cast()).to_bytes();
+                            let n = left_bytes.len();
+                            if n != 0 && nrep as usize > FORMAT_MAX_REPEAT_SIZE / n {
+                                format_log1!(es, __func__, "repeat is too long: {}", _s(copy));
+                                xstrdup(c!("")).as_ptr()
+                            } else {
+                                let repeated = left_bytes.repeat(nrep as usize);
+                                xstrndup(repeated.as_ptr(), repeated.len()).as_ptr()
+                            }
+                        }
+                    };
+                    free_(right);
+                    free_(left);
+                } else if modifiers.intersects(format_modifiers::FORMAT_NOT) {
+                    value = format_bool_op_1(es, copy, true);
+                } else if modifiers.intersects(format_modifiers::FORMAT_NOT_NOT) {
+                    value = format_bool_op_1(es, copy, false);
+                } else if !bool_op_n.is_null() {
+                    // n-ary boolean operator.
+                    if streq_((*bool_op_n).modifier.as_ptr(), "||") {
+                        value = format_bool_op_n(es, copy, false);
+                    } else if streq_((*bool_op_n).modifier.as_ptr(), "&&") {
+                        value = format_bool_op_n(es, copy, true);
+                    }
                 } else if !cmp.is_null() {
                     // Comparison of left and right.
                     if format_choose(es, copy, &raw mut left, &raw mut right, 1) != 0 {
@@ -4609,19 +6280,7 @@ pub unsafe fn format_replace(
                         _s(right),
                     );
 
-                    if streq_((*cmp).modifier.as_ptr(), "||") {
-                        if format_true(left) || format_true(right) {
-                            value = xstrdup(c!("1")).as_ptr();
-                        } else {
-                            value = xstrdup(c!("0")).as_ptr();
-                        }
-                    } else if streq_((*cmp).modifier.as_ptr(), "&&") {
-                        if format_true(left) && format_true(right) {
-                            value = xstrdup(c!("1")).as_ptr();
-                        } else {
-                            value = xstrdup(c!("0")).as_ptr();
-                        }
-                    } else if streq_((*cmp).modifier.as_ptr(), "==") {
+                    if streq_((*cmp).modifier.as_ptr(), "==") {
                         if strcmp(left, right) == 0 {
                             value = xstrdup(c!("1")).as_ptr();
                         } else {
@@ -4664,65 +6323,88 @@ pub unsafe fn format_replace(
                     free_(right);
                     free_(left);
                 } else if *copy == b'?' {
-                    // Conditional: check first and choose second or third.
-                    cp = format_skip(copy.add(1), c!(","));
-                    if cp.is_null() {
-                        format_log1!(es, __func__, "condition syntax error: {}", _s(copy.add(1)),);
-                        break 'fail;
-                    }
-                    condition =
-                        xstrndup(copy.add(1), cp.offset_from(copy.add(1)) as usize).as_ptr();
-                    format_log1!(es, __func__, "condition is: {}", _s(condition));
-
-                    found = format_find(ft, condition, modifiers, time_format);
-                    if found.is_null() {
-                        // If the condition not found, try to expand it. If
-                        // the expansion doesn't have any effect, then assume
-                        // false.
-                        found = format_expand1(es, condition);
-                        if strcmp(found, condition) == 0 {
-                            free_(found);
-                            found = xstrdup(c!("")).as_ptr();
+                    // Conditional: For each pair of (condition, value), check the
+                    // condition and return the value if true. If no condition
+                    // matches, return the last unpaired arg if there is one, or the
+                    // empty string if not.
+                    let mut cp = copy.add(1);
+                    loop {
+                        let mut cp2 = format_skip1(es, cp, c!(","));
+                        if cp2.is_null() {
                             format_log1!(
                                 es,
                                 __func__,
-                                "condition '{}' not found; assuming false",
+                                "no condition matched in '{}'; using last arg",
+                                _s(copy.add(1)),
+                            );
+                            value = format_expand1(es, cp);
+                            break;
+                        }
+
+                        let condition =
+                            xstrndup(cp, cp2.offset_from(cp) as usize).as_ptr();
+                        format_log1!(es, __func__, "condition is: {}", _s(condition));
+
+                        found = format_find(ft, condition, modifiers, time_format);
+                        if found.is_null() {
+                            // If the condition not found, try to expand it. If
+                            // the expansion doesn't have any effect, then assume
+                            // false.
+                            found = format_expand1(es, condition);
+                            if strcmp(found, condition) == 0 {
+                                free_(found);
+                                found = xstrdup(c!("")).as_ptr();
+                                format_log1!(
+                                    es,
+                                    __func__,
+                                    "condition '{}' not found; assuming false",
+                                    _s(condition),
+                                );
+                            }
+                        } else {
+                            format_log1!(
+                                es,
+                                __func__,
+                                "condition '{}' found: {}",
                                 _s(condition),
+                                _s(found),
                             );
                         }
-                    } else {
-                        format_log1!(
-                            es,
-                            __func__,
-                            "condition '{}' found: {}",
-                            _s(condition),
-                            _s(found),
-                        );
-                    }
 
-                    if format_choose(es, cp.add(1), &raw mut left, &raw mut right, 0) != 0 {
-                        format_log1!(
-                            es,
-                            __func__,
-                            "condition '{}' syntax error: {}",
-                            _s(condition),
-                            _s(cp.add(1)),
-                        );
+                        cp = cp2.add(1);
+                        cp2 = format_skip1(es, cp, c!(","));
+                        if format_true(found) {
+                            format_log1!(es, __func__, "condition '{}' is true", _s(condition));
+                            if cp2.is_null() {
+                                value = format_expand1(es, cp);
+                            } else {
+                                right = xstrndup(cp, cp2.offset_from(cp) as usize).as_ptr();
+                                value = format_expand1(es, right);
+                                free_(right);
+                            }
+                            free_(condition);
+                            free_(found);
+                            break;
+                        } else {
+                            format_log1!(es, __func__, "condition '{}' is false", _s(condition));
+                        }
+
+                        free_(condition);
                         free_(found);
-                        break 'fail;
-                    }
-                    if format_true(found) {
-                        format_log1!(es, __func__, "condition '{}' is true", _s(condition));
-                        value = format_expand1(es, left);
-                    } else {
-                        format_log1!(es, __func__, "condition '{}' is false", _s(condition));
-                        value = format_expand1(es, right);
-                    }
-                    free_(right);
-                    free_(left);
 
-                    free_(condition);
-                    free_(found);
+                        if cp2.is_null() {
+                            format_log1!(
+                                es,
+                                __func__,
+                                "no condition matched in '{}'; using empty string",
+                                _s(copy.add(1)),
+                            );
+                            value = xstrdup(c!("")).as_ptr();
+                            break;
+                        }
+
+                        cp = cp2.add(1);
+                    }
                 } else if !mexp.is_null() {
                     value = format_replace_expression(mexp, es, copy);
                     if value.is_null() {
@@ -4779,7 +6461,9 @@ pub unsafe fn format_replace(
                 new = format_trim_left(value, limit as u32);
                 value = if !marker.is_null() && strcmp(new, value) != 0 {
                     free_(value);
-                    format_nul!("{}{}", _s(new), _s(marker))
+                    let marked = format_nul!("{}{}", _s(new), _s(marker));
+                    free_(new);
+                    marked
                 } else {
                     free_(value);
                     new
@@ -4795,7 +6479,9 @@ pub unsafe fn format_replace(
                 new = format_trim_right(value, (-limit) as u32);
                 value = if !marker.is_null() && strcmp(new, value) != 0 {
                     free_(value);
-                    format_nul!("{}{}", _s(marker), _s(new))
+                    let marked = format_nul!("{}{}", _s(marker), _s(new));
+                    free_(new);
+                    marked
                 } else {
                     free_(value);
                     new
@@ -4869,6 +6555,7 @@ pub unsafe fn format_replace(
             free_(sub);
             format_free_modifiers(list, count);
             free_(copy0);
+            free_(time_format);
             return 0;
         }
 
@@ -4878,6 +6565,7 @@ pub unsafe fn format_replace(
         free_(sub);
         format_free_modifiers(list, count);
         free_(copy0);
+        free_(time_format);
         -1
     }
 }
@@ -4895,10 +6583,9 @@ pub unsafe fn format_expand1(es: *mut format_expand_state, mut fmt: *const u8) -
         let mut expanded = MaybeUninit::<[u8; SIZEOF_EXPANDED]>::uninit();
         let expanded = expanded.as_mut_ptr() as *mut u8;
 
-        if fmt.is_null() || *fmt == b'\0' {
+        if fmt.is_null() || *fmt == b'\0' || !format_check_time(es, None) {
             return xstrdup(c!("")).as_ptr();
         }
-
         if (*es).loop_ == FORMAT_LOOP_LIMIT as u32 {
             format_log1!(
                 es,
@@ -4953,6 +6640,9 @@ pub unsafe fn format_expand1(es: *mut format_expand_state, mut fmt: *const u8) -
                 continue;
             }
             fmt = fmt.add(1);
+            if *fmt == b'\0' {
+                break;
+            }
 
             let ch: u8 = *fmt;
             fmt = fmt.add(1);
@@ -5012,7 +6702,7 @@ pub unsafe fn format_expand1(es: *mut format_expand_state, mut fmt: *const u8) -
                     continue;
                 }
                 b'{' => {
-                    ptr = format_skip(fmt.sub(2), c!("}"));
+                    ptr = format_skip1(es, fmt.sub(2), c!("}"));
                     if ptr.is_null() {
                         break;
                     }
@@ -5035,7 +6725,7 @@ pub unsafe fn format_expand1(es: *mut format_expand_state, mut fmt: *const u8) -
                         n += 1;
                     }
                     if *ptr == b'[' {
-                        style_end = format_skip(fmt.sub(2), c!("]"));
+                        style_end = format_skip1(es, fmt.sub(2), c!("]"));
                         format_log1!(es, c!("format_expand1"), "found #*{}[", n);
                         while len - off < n + 2 {
                             buf = xreallocarray(buf.cast(), 2, len).as_ptr().cast();
@@ -5044,6 +6734,20 @@ pub unsafe fn format_expand1(es: *mut format_expand_state, mut fmt: *const u8) -
                         memcpy(buf.add(off).cast(), fmt.sub(2).cast(), n + 1);
                         off += n + 1;
                         fmt = ptr.add(1);
+                        continue;
+                    }
+                    if ch == b'#' {
+                        while len - off < (n / 2) + 1 {
+                            buf = xreallocarray(buf.cast(), 2, len).as_ptr().cast();
+                            len *= 2;
+                        }
+                        memset(buf.add(off).cast(), b'#' as i32, n / 2);
+                        off += n / 2;
+                        if n % 2 != 0 {
+                            fmt = ptr.sub(1);
+                        } else {
+                            fmt = ptr;
+                        }
                         continue;
                     }
                     // FALLTHROUGH
@@ -5120,6 +6824,7 @@ pub unsafe fn format_expand_time(ft: *mut format_tree, fmt: *const u8) -> *mut u
         memset0(es);
         (*es).ft = ft;
         (*es).flags = format_expand_flags::FORMAT_EXPAND_TIME;
+        (*es).start_time = get_timer();
         format_expand1(es, fmt)
     }
 }
@@ -5133,6 +6838,7 @@ pub unsafe fn format_expand(ft: *mut format_tree, fmt: *const u8) -> *mut u8 {
         memset0(es);
         (*es).ft = ft;
         (*es).flags = format_expand_flags::empty();
+        (*es).start_time = get_timer();
         format_expand1(es, fmt)
     }
 }
@@ -5352,6 +7058,18 @@ pub unsafe fn format_defaults_paste_buffer(ft: *mut format_tree, pb: *mut paste_
     }
 }
 
+unsafe fn format_is_word_separator(ws: *const u8, gc: *const grid_cell) -> bool {
+    unsafe {
+        if utf8_cstrhas(ws, &raw const (*gc).data) {
+            return true;
+        }
+        if (*gc).flags.intersects(grid_flag::TAB) {
+            return true;
+        }
+        (*gc).data.size == 1 && (*gc).data.data[0] == b' '
+    }
+}
+
 /// Return word at given coordinates. Caller frees.
 pub unsafe fn format_grid_word(gd: *mut grid, mut x: u32, mut y: u32) -> String {
     unsafe {
@@ -5364,12 +7082,7 @@ pub unsafe fn format_grid_word(gd: *mut grid, mut x: u32, mut y: u32) -> String 
 
         loop {
             grid_get_cell(gd, x, y, gc);
-            if (*gc).flags.intersects(grid_flag::PADDING) {
-                break;
-            }
-            if utf8_cstrhas(ws, &raw const (*gc).data)
-                || ((*gc).data.size == 1 && (*gc).data.data[0] == b' ')
-            {
+            if !(*gc).flags.intersects(grid_flag::PADDING) && format_is_word_separator(ws, gc) {
                 found = true;
                 break;
             }
@@ -5411,11 +7124,9 @@ pub unsafe fn format_grid_word(gd: *mut grid, mut x: u32, mut y: u32) -> String 
 
             grid_get_cell(gd, x, y, gc);
             if (*gc).flags.intersects(grid_flag::PADDING) {
-                break;
+                continue;
             }
-            if utf8_cstrhas(ws, &raw mut (*gc).data)
-                || ((*gc).data.size == 1 && (*gc).data.data[0] == b' ')
-            {
+            if format_is_word_separator(ws, gc) {
                 break;
             }
 
@@ -5435,10 +7146,16 @@ pub unsafe fn format_grid_line(gd: *mut grid, y: u32) -> String {
         for x in 0..grid_line_length(gd, y) {
             grid_get_cell(gd, x, y, gc);
             if (*gc).flags.intersects(grid_flag::PADDING) {
-                break;
+                continue;
             }
 
-            ud.push((*gc).data);
+            if (*gc).flags.intersects(grid_flag::TAB) {
+                let mut tab: utf8_data = zeroed();
+                utf8_set(&raw mut tab, b'\t');
+                ud.push(tab);
+            } else {
+                ud.push((*gc).data);
+            }
         }
         utf8_to_string(&ud)
     }
@@ -5447,7 +7164,7 @@ pub unsafe fn format_grid_line(gd: *mut grid, y: u32) -> String {
 /// Return hyperlink at given coordinates. Caller frees.
 pub unsafe fn format_grid_hyperlink(
     gd: *mut grid,
-    x: u32,
+    mut x: u32,
     y: u32,
     s: *mut screen,
 ) -> Option<String> {
@@ -5456,9 +7173,16 @@ pub unsafe fn format_grid_hyperlink(
         let mut gc = MaybeUninit::<grid_cell>::uninit();
         let gc = gc.as_mut_ptr();
 
-        grid_get_cell(gd, x, y, gc);
-        if (*gc).flags.intersects(grid_flag::PADDING) {
-            return None;
+        // Skip back over the padding cells of a wide character.
+        loop {
+            grid_get_cell(gd, x, y, gc);
+            if !(*gc).flags.intersects(grid_flag::PADDING) {
+                break;
+            }
+            if x == 0 {
+                return None;
+            }
+            x -= 1;
         }
         if (*s).hyperlinks.is_null() || (*gc).link == 0 {
             return None;
@@ -5473,5 +7197,111 @@ pub unsafe fn format_grid_hyperlink(
             return None;
         }
         Some(cstr_to_str(uri).to_string())
+    }
+}
+
+#[cfg(test)]
+mod relative_time_tests {
+    use super::format_relative_text;
+
+    #[test]
+    fn units_without_sign() {
+        let now = 1_000_000_000;
+        for (offset, want) in [
+            (0, "0s"),
+            (-1, "1s"),
+            (-59, "59s"),
+            (-60, "1m"),
+            (-125, "2m5s"),
+            (-3600, "1h"),
+            (-3700, "1h1m"),
+            (-86400, "1d"),
+            (-(86400 + 3600), "1d1h"),
+            (-(2 * 86400 + 3 * 3600 + 59), "2d3h"),
+            (-(3 * 86400 + 30), "3d"),
+        ] {
+            assert_eq!(format_relative_text(now, now + offset).as_deref(), Some(want), "offset {offset}");
+        }
+    }
+
+    #[test]
+    fn a_time_in_the_future_has_no_text() {
+        let now = 1_000_000_000;
+        for offset in [1, 59, 3600, 86400 + 3600] {
+            assert_eq!(format_relative_text(now, now + offset), None, "offset {offset}");
+        }
+    }
+
+    #[test]
+    fn extreme_times_do_not_overflow() {
+        assert!(format_relative_text(i64::MAX, i64::MIN).is_some());
+        assert_eq!(format_relative_text(i64::MIN, i64::MAX), None);
+    }
+}
+
+#[cfg(test)]
+mod quote_shell_single_tests {
+    use super::{quote_command_list, quote_shell_single};
+
+    #[test]
+    fn a_single_quote_closes_and_opens_the_quotes() {
+        for (value, want) in [
+            ("", "''"),
+            ("abc", "'abc'"),
+            ("a b", "'a b'"),
+            ("a'b", "'a'\\''b'"),
+            ("'", "''\\'''"),
+            ("''", "''\\'''\\'''"),
+            ("#{pane_id} $(id) `id` \"x\" \\n {}", "'#{pane_id} $(id) `id` \"x\" \\n {}'"),
+            ("a\nb", "'a\nb'"),
+        ] {
+            assert_eq!(quote_shell_single(value.as_bytes()), want.as_bytes(), "value {value:?}");
+        }
+    }
+
+    #[test]
+    fn bytes_that_are_not_utf8_are_kept() {
+        assert_eq!(quote_shell_single(b"a\xffb'"), b"'a\xffb'\\'''");
+    }
+
+    #[test]
+    fn a_command_has_each_argument_quoted() {
+        let argv: [&[u8]; 4] = [b"sh", b"-c", b"echo 'a b'", b""];
+        assert_eq!(quote_command_list(argv), b"'sh' '-c' 'echo '\\''a b'\\''' ''");
+        assert_eq!(quote_command_list([]), b"");
+    }
+}
+
+#[cfg(test)]
+mod client_not_identified_tests {
+    use super::*;
+
+    /// The name, terminal name and tty of a client that has not sent its identify messages yet
+    /// are not set: the formats for them have no value, not the text "(null)".
+    #[test]
+    fn a_client_that_is_not_identified_has_no_name_terminal_or_tty() {
+        // SAFETY: an all-zero client is a valid blank client; the callbacks only read it.
+        unsafe {
+            let mut c: Box<client> = Box::new(zeroed());
+            let ft = format_create(null_mut(), null_mut(), 0, format_flags::empty());
+            (*ft).c = &raw mut *c;
+            assert!(matches!(format_cb_client_name(ft), format_table_type::None));
+            assert!(matches!(format_cb_client_termname(ft), format_table_type::None));
+            assert!(matches!(format_cb_client_tty(ft), format_table_type::None));
+
+            c.name = c!("main").cast();
+            c.term_name = xstrdup(c!("xterm")).as_ptr();
+            c.ttyname = xstrdup(c!("/dev/pts/9")).as_ptr();
+            assert!(matches!(format_cb_client_name(ft), format_table_type::String(s) if s == "main"));
+            assert!(
+                matches!(format_cb_client_termname(ft), format_table_type::String(s) if s == "xterm")
+            );
+            assert!(
+                matches!(format_cb_client_tty(ft), format_table_type::String(s) if s == "/dev/pts/9")
+            );
+            free_(c.term_name);
+            free_(c.ttyname);
+            format_free(ft);
+        }
     }
 }

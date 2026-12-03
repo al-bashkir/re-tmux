@@ -133,6 +133,13 @@ pub unsafe fn cmd_find_session_better(
     }
 }
 
+/// Can this session be usefully targeted?
+unsafe fn cmd_find_session_valid(s: *mut session) -> bool {
+    unsafe {
+        session_alive(s) && !(*s).curw.is_null() && !(*(*s).curw).window.is_null() && !(*(*(*s).curw).window).active.is_null()
+    }
+}
+
 pub unsafe fn cmd_find_best_session(
     slist: *const *mut session,
     ssize: u32,
@@ -144,12 +151,18 @@ pub unsafe fn cmd_find_best_session(
         let mut s = null_mut();
         if !slist.is_null() {
             for i in 0..ssize {
+                if !cmd_find_session_valid(*slist.add(i as usize)) {
+                    continue;
+                }
                 if cmd_find_session_better(*slist.add(i as usize), s, flags) != 0 {
                     s = *slist.add(i as usize);
                 }
             }
         } else {
             for s_loop in rb_foreach(&raw mut SESSIONS).map(std::ptr::NonNull::as_ptr) {
+                if !cmd_find_session_valid(s_loop) {
+                    continue;
+                }
                 if cmd_find_session_better(s_loop, s, flags) != 0 {
                     s = s_loop;
                 }
@@ -363,7 +376,10 @@ pub unsafe fn cmd_find_get_window_with_session(fs: *mut cmd_find_state, window: 
 
         if !exact && (window.starts_with('+') || window.starts_with('-')) {
             let n = if window.len() > 1 {
-                strtonum_(&window[1..], 1, i32::MAX).unwrap_or_default()
+                let Ok(n) = strtonum_(&window[1..], 1, i32::MAX) else {
+                    return -1;
+                };
+                n
             } else {
                 1
             };
@@ -620,7 +636,10 @@ pub unsafe fn cmd_find_get_pane_with_window(fs: *mut cmd_find_state, pane: &str)
 
         if pane.starts_with('+') || pane.starts_with('-') {
             let n = if pane.len() > 1 {
-                strtonum_(&pane[1..], 1, i32::MAX).unwrap_or_default() as u32
+                let Ok(n) = strtonum_(&pane[1..], 1, i32::MAX) else {
+                    return -1;
+                };
+                n as u32
             } else {
                 1
             };
@@ -899,7 +918,7 @@ pub unsafe fn cmd_find_from_client(
             if !(*c).session.is_null() {
                 cmd_find_clear_state(fs, flags);
 
-                (*fs).wp = server_client_get_pane(c);
+                (*fs).wp = (*(*(*(*c).session).curw).window).active;
                 if (*fs).wp.is_null() {
                     cmd_find_from_session(fs, (*c).session, flags);
                     return 0;
@@ -1036,6 +1055,22 @@ pub unsafe fn cmd_find_target(
         };
         if target.is_empty() {
             current!(fs, flags);
+        }
+
+        // The current window or active pane of the client.
+        #[allow(clippy::literal_string_with_formatting_args)]
+        const CURRENT_TARGETS: [&str; 3] = ["@", "{active}", "{current}"];
+        if CURRENT_TARGETS.contains(&target) {
+            let c = cmdq_get_client(item);
+            if c.is_null() || (*c).session.is_null() {
+                cmdq_error!(item, "no current client");
+                return_error!(fs, flags);
+            }
+            (*fs).s = (*c).session;
+            (*fs).wl = (*(*c).session).curw;
+            (*fs).wp = (*(*(*(*c).session).curw).window).active;
+            (*fs).w = (*(*(*c).session).curw).window;
+            found!(fs);
         }
 
         // Mouse target is a plain = or {mouse}.

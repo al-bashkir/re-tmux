@@ -13,9 +13,8 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use crate::*;
 
-pub type mode_tree_build_cb = Option<
-    unsafe fn(_: NonNull<c_void>, _: *mut mode_tree_sort_criteria, _: *mut u64, _: *const u8),
->;
+pub type mode_tree_build_cb =
+    Option<unsafe fn(_: NonNull<c_void>, _: *mut sort_criteria, _: *mut u64, _: *const u8)>;
 pub type mode_tree_draw_cb = Option<
     unsafe fn(
         _: *mut c_void,
@@ -25,12 +24,21 @@ pub type mode_tree_draw_cb = Option<
         _: c_uint,
     ),
 >;
+/// Search an item for a string, ignoring the case if the last argument is true.
 pub type mode_tree_search_cb =
-    Option<unsafe fn(_: *mut c_void, _: NonNull<c_void>, _: *const u8) -> bool>;
+    Option<unsafe fn(_: *mut c_void, _: NonNull<c_void>, _: *const u8, _: bool) -> bool>;
 pub type mode_tree_menu_cb = Option<unsafe fn(_: NonNull<c_void>, _: *mut client, _: key_code)>;
 pub type mode_tree_height_cb = Option<unsafe fn(_: *mut c_void, _: c_uint) -> c_uint>;
 pub type mode_tree_key_cb =
     Option<unsafe fn(_: NonNull<c_void>, _: NonNull<c_void>, _: c_uint) -> key_code>;
+/// Swap two items of the tree, the sort order is passed because windows keep no sort state.
+pub type mode_tree_swap_cb =
+    Option<unsafe fn(_: NonNull<c_void>, _: NonNull<c_void>, _: *mut sort_criteria) -> bool>;
+/// Set the list of sort orders of a mode, and the order if there is none.
+pub type mode_tree_sort_cb = Option<fn(_: &mut sort_criteria)>;
+/// The help of a mode: the width it needs (0 for the default), the name of an item (for %1 in the
+/// lines) and the lines.
+pub type mode_tree_help_cb = Option<fn() -> (u32, &'static str, &'static [&'static str])>;
 pub type mode_tree_each_cb =
     Option<unsafe fn(_: NonNull<c_void>, _: NonNull<c_void>, _: *mut client, _: key_code)>;
 
@@ -39,6 +47,14 @@ pub type mode_tree_each_cb =
 enum mode_tree_search_dir {
     MODE_TREE_SEARCH_FORWARD,
     MODE_TREE_SEARCH_BACKWARD,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum mode_tree_preview {
+    MODE_TREE_PREVIEW_OFF,
+    MODE_TREE_PREVIEW_NORMAL,
+    MODE_TREE_PREVIEW_BIG,
 }
 
 pub type mode_tree_list = tailq_head<mode_tree_item>;
@@ -53,8 +69,10 @@ pub struct mode_tree_data {
     modedata: *mut c_void,
     menu: &'static [menu_item],
 
-    sort_list: &'static [&'static str],
-    sort_crit: mode_tree_sort_criteria,
+    sort_crit: sort_criteria,
+    /// The name of the view, shown in the title of the box (a client mode has a preview and an info
+    /// view).
+    view_name: Option<&'static str>,
 
     buildcb: mode_tree_build_cb,
     drawcb: mode_tree_draw_cb,
@@ -62,6 +80,9 @@ pub struct mode_tree_data {
     menucb: mode_tree_menu_cb,
     heightcb: mode_tree_height_cb,
     keycb: mode_tree_key_cb,
+    swapcb: mode_tree_swap_cb,
+    sortcb: mode_tree_sort_cb,
+    helpcb: mode_tree_help_cb,
 
     children: mode_tree_list,
     saved: mode_tree_list,
@@ -69,6 +90,7 @@ pub struct mode_tree_data {
     line_list: Vec<mode_tree_line>,
 
     depth: u32,
+    maxdepth: u32,
 
     width: u32,
     height: u32,
@@ -77,12 +99,20 @@ pub struct mode_tree_data {
     current: u32,
 
     screen: screen,
+    /// The prompt of the mode, drawn over its last line (the first one when the status line is
+    /// at the top). The mode holds a reference while there is a prompt: `mode_tree_clear_prompt`
+    /// is the only place that frees it.
+    prompt: *mut prompt,
+    prompt_cx: u32,
+    prompt_top: bool,
 
-    preview: bool,
+    preview: mode_tree_preview,
     search: *mut u8,
     filter: *mut u8,
     no_matches: i32,
     search_dir: mode_tree_search_dir,
+    search_icase: bool,
+    help: bool,
 }
 
 #[repr(C)]
@@ -104,6 +134,7 @@ pub struct mode_tree_item {
 
     draw_as_parent: i32,
     no_tag: i32,
+    align: i32,
 
     children: mode_tree_list,
     entry: tailq_entry<mode_tree_item>,
@@ -123,6 +154,50 @@ struct mode_tree_menu {
     data: *mut mode_tree_data,
     c: *mut client,
     line: u32,
+}
+
+/// The style of the prefix of a line: grey on the default background. The selected line is drawn
+/// with the default colours of its style, so it has the colours of the mode instead.
+macro_rules! mode_tree_prefix_style {
+    () => {
+        "#[fg=themelightgrey]#[bg=default]#[noacs]"
+    };
+}
+
+/// The format of the prefix of a line (NUL terminated): the key, the lines of the tree and the
+/// + or - of an item with children.
+const MODE_TREE_PREFIX_FORMAT: &str = concat!(
+    mode_tree_prefix_style!(),
+    "#{p/#{mode_tree_key_width}:",
+    "#{?#{!=:#{mode_tree_key},},(#{mode_tree_key}),}}",
+    "#{R:#{?mode_tree_parent_last,    ,",
+    "#[acs]x",
+    mode_tree_prefix_style!(),
+    "   },",
+    "#{mode_tree_repeat}}",
+    "#{?mode_tree_branch,",
+    "#[acs]#{?mode_tree_last,mq,tq}+",
+    mode_tree_prefix_style!(),
+    " ,}",
+    "#{?mode_tree_has_children,",
+    "#{?mode_tree_expanded,#[fg=themered]-",
+    mode_tree_prefix_style!(),
+    " ,",
+    "#[fg=themegreen]+",
+    mode_tree_prefix_style!(),
+    " },",
+    "#{?mode_tree_flat,,  }}",
+    "\0"
+);
+
+/// Expand the prefix of a line from the values of the line in the format tree.
+unsafe fn mode_tree_prefix(ft: *mut format_tree) -> String {
+    unsafe {
+        let expanded = format_expand(ft, MODE_TREE_PREFIX_FORMAT.as_bytes().as_ptr());
+        let prefix = cstr_to_str(expanded).into_owned();
+        free_(expanded);
+        prefix
+    }
 }
 
 static MODE_TREE_MENU_ITEMS: [menu_item; 4] = [
@@ -170,9 +245,24 @@ unsafe fn mode_tree_free_items(mtl: *mut mode_tree_list) {
 
 unsafe fn mode_tree_check_selected(mtd: *mut mode_tree_data) {
     unsafe {
-        // If the current line would now be off screen reset the offset to the
-        // last visible line.
-        if (*mtd).current > (*mtd).height - 1 {
+        let line_size = (*mtd).line_list.len() as u32;
+
+        if (*mtd).height == 0 {
+            return;
+        }
+
+        // If the list has shrunk, do not leave empty lines at the bottom.
+        if line_size <= (*mtd).height {
+            (*mtd).offset = 0;
+        } else if (*mtd).offset > line_size - (*mtd).height {
+            (*mtd).offset = line_size - (*mtd).height;
+        }
+
+        // If the current line would now be off screen move the offset so it is
+        // visible.
+        if (*mtd).current < (*mtd).offset {
+            (*mtd).offset = (*mtd).current;
+        } else if (*mtd).current > (*mtd).offset + (*mtd).height - 1 {
             (*mtd).offset = (*mtd).current - (*mtd).height + 1;
         }
     }
@@ -189,6 +279,9 @@ unsafe fn mode_tree_build_lines(mtd: *mut mode_tree_data, mtl: *mut mode_tree_li
         let mut flat = 1;
 
         (*mtd).depth = depth;
+        if depth > (*mtd).maxdepth {
+            (*mtd).maxdepth = depth;
+        }
         for mti in tailq_foreach(mtl).map(NonNull::as_ptr) {
             (*mtd).line_list.push(mode_tree_line {
                 item: mti,
@@ -250,6 +343,9 @@ unsafe fn mode_tree_clear_tagged(mtl: *mut mode_tree_list) {
 
 pub unsafe fn mode_tree_up(mtd: *mut mode_tree_data, wrap: i32) {
     unsafe {
+        if (*mtd).line_list.is_empty() {
+            return;
+        }
         if (*mtd).current == 0 {
             if wrap != 0 {
                 (*mtd).current = (*mtd).line_list.len() as u32 - 1;
@@ -268,6 +364,9 @@ pub unsafe fn mode_tree_up(mtd: *mut mode_tree_data, wrap: i32) {
 
 pub unsafe fn mode_tree_down(mtd: *mut mode_tree_data, wrap: i32) -> bool {
     unsafe {
+        if (*mtd).line_list.is_empty() {
+            return false;
+        }
         if (*mtd).current == (*mtd).line_list.len() as u32 - 1 {
             if wrap != 0 {
                 (*mtd).current = 0;
@@ -277,12 +376,55 @@ pub unsafe fn mode_tree_down(mtd: *mut mode_tree_data, wrap: i32) -> bool {
             }
         } else {
             (*mtd).current += 1;
-            if (*mtd).current > (*mtd).offset + (*mtd).height - 1 {
+            if (*mtd).current > ((*mtd).offset + (*mtd).height).wrapping_sub(1) {
                 (*mtd).offset += 1;
             }
         }
 
         true
+    }
+}
+
+/// Swap the current item with the next one (`direction` 1) or previous one (-1) at the same depth
+/// and with the same parent, if the mode allows it.
+unsafe fn mode_tree_swap(mtd: *mut mode_tree_data, direction: isize) {
+    unsafe {
+        let Some(swapcb) = (*mtd).swapcb else {
+            return;
+        };
+        let line_list = &(*mtd).line_list;
+        let Some(current) = line_list.get((*mtd).current as usize) else {
+            return;
+        };
+        let current_depth = current.depth;
+
+        // Find the next line at the same depth with the same parent.
+        let mut swap_with = (*mtd).current as usize;
+        let swap_with_depth = loop {
+            match swap_with.checked_add_signed(direction) {
+                Some(next) if next < line_list.len() => swap_with = next,
+                _ => return,
+            }
+            let depth = line_list[swap_with].depth;
+            if depth <= current_depth {
+                break depth;
+            }
+        };
+        if swap_with_depth != current_depth {
+            return;
+        }
+
+        let cur_itemdata = (*current.item).itemdata;
+        let other_itemdata = (*line_list[swap_with].item).itemdata;
+        let (Some(cur_itemdata), Some(other_itemdata)) =
+            (NonNull::new(cur_itemdata), NonNull::new(other_itemdata))
+        else {
+            return;
+        };
+        if swapcb(cur_itemdata, other_itemdata, &raw mut (*mtd).sort_crit) {
+            (*mtd).current = swap_with as u32;
+            mode_tree_build(mtd);
+        }
     }
 }
 
@@ -300,8 +442,14 @@ pub unsafe fn mode_tree_get_current(mtd: *mut mode_tree_data) -> NonNull<c_void>
     NonNull::new(unsafe { mode_tree_get_current_ptr(mtd) }).unwrap()
 }
 
+/// The name of the current line; null if there are no lines (C reads it through a null pointer).
 pub unsafe fn mode_tree_get_current_name(mtd: *mut mode_tree_data) -> *const u8 {
-    unsafe { (*(&(*mtd).line_list)[(*mtd).current as usize].item).name }
+    unsafe {
+        let line_list = &(*mtd).line_list;
+        line_list
+            .get((*mtd).current as usize)
+            .map_or(null(), |line| (*line.item).name)
+    }
 }
 
 pub unsafe fn mode_tree_expand_current(mtd: *mut mode_tree_data) {
@@ -313,6 +461,7 @@ pub unsafe fn mode_tree_expand_current(mtd: *mut mode_tree_data) {
     }
 }
 
+#[expect(dead_code, reason = "no mode collapses the current item any more")]
 pub unsafe fn mode_tree_collapse_current(mtd: *mut mode_tree_data) {
     unsafe {
         if (*(&(*mtd).line_list)[(*mtd).current as usize].item).expanded {
@@ -346,16 +495,17 @@ pub unsafe fn mode_tree_set_current(mtd: *mut mode_tree_data, tag: u64) -> bool 
     unsafe {
         if let Some(found) = mode_tree_get_tag(&*mtd, tag) {
             (*mtd).current = found as u32;
-            // TODO does this same problem exist in upstream?
-            if (*mtd).current > (*mtd).height.saturating_sub(1) {
-                (*mtd).offset = (*mtd).current - (*mtd).height + 1;
-            } else {
-                (*mtd).offset = 0;
-            }
+            mode_tree_check_selected(mtd);
             return true;
         }
-        (*mtd).current = 0;
-        (*mtd).offset = 0;
+        let line_size = (*mtd).line_list.len() as u32;
+        if (*mtd).current >= line_size {
+            if line_size == 0 {
+                return false;
+            }
+            (*mtd).current = line_size - 1;
+            mode_tree_check_selected(mtd);
+        }
         false
     }
 }
@@ -379,8 +529,14 @@ pub unsafe fn mode_tree_each_tagged(
 ) {
     unsafe {
         let mut fired = false;
-        for line in &mut (*mtd).line_list {
-            let mti = line.item;
+        // A callback can kill the window of the mode itself: mode_tree_free then
+        // frees the items and the line list. Hold a reference so that the data
+        // stays readable, and stop when it is dead.
+        (*mtd).references += 1;
+        let mut i = 0;
+        while (*mtd).dead == 0 && i < (*mtd).line_list.len() {
+            let mti = (&(*mtd).line_list)[i].item;
+            i += 1;
             if (*mti).tagged != 0 {
                 fired = true;
                 cb.unwrap()(
@@ -391,7 +547,7 @@ pub unsafe fn mode_tree_each_tagged(
                 );
             }
         }
-        if !fired && current != 0 {
+        if (*mtd).dead == 0 && !fired && current != 0 {
             let mti = (&(*mtd).line_list)[(*mtd).current as usize].item;
             cb.unwrap()(
                 NonNull::new((*mtd).modedata).unwrap(),
@@ -400,6 +556,7 @@ pub unsafe fn mode_tree_each_tagged(
                 key,
             );
         }
+        mode_tree_remove_ref(mtd);
     }
 }
 
@@ -412,9 +569,11 @@ pub unsafe fn mode_tree_start(
     menucb: mode_tree_menu_cb,
     heightcb: mode_tree_height_cb,
     keycb: mode_tree_key_cb,
+    swapcb: mode_tree_swap_cb,
+    sortcb: mode_tree_sort_cb,
+    helpcb: mode_tree_help_cb,
     modedata: *mut c_void,
     menu: &'static [menu_item],
-    sort_list: &'static [&'static str],
     s: *mut *mut screen,
 ) -> *mut mode_tree_data {
     unsafe {
@@ -423,8 +582,12 @@ pub unsafe fn mode_tree_start(
             wp,
             modedata,
             menu,
-            sort_list,
-            preview: !args_has(args, 'N'),
+            preview: match args_has_count(args, b'N') {
+                _ if drawcb.is_none() => mode_tree_preview::MODE_TREE_PREVIEW_OFF,
+                0 => mode_tree_preview::MODE_TREE_PREVIEW_NORMAL,
+                1 => mode_tree_preview::MODE_TREE_PREVIEW_OFF,
+                _ => mode_tree_preview::MODE_TREE_PREVIEW_BIG,
+            },
 
             buildcb,
             drawcb,
@@ -432,18 +595,26 @@ pub unsafe fn mode_tree_start(
             menucb,
             heightcb,
             keycb,
+            swapcb,
+            sortcb,
+            helpcb,
             dead: 0,
             zoomed: 0,
-            sort_crit: mode_tree_sort_criteria::default(),
+            sort_crit: sort_criteria_from_args(args),
+            view_name: None,
             children: zeroed(),
             saved: zeroed(),
             line_list: Vec::default(),
             depth: Default::default(),
+            maxdepth: Default::default(),
             width: Default::default(),
             height: Default::default(),
             offset: Default::default(),
             current: Default::default(),
             screen: zeroed(),
+            prompt: null_mut(),
+            prompt_cx: 0,
+            prompt_top: false,
             search: Default::default(),
             filter: if args_has(args, 'f') {
                 xstrdup(args_get_(args, 'f')).as_ptr()
@@ -452,15 +623,9 @@ pub unsafe fn mode_tree_start(
             },
             no_matches: Default::default(),
             search_dir: zeroed(),
+            search_icase: false,
+            help: false,
         });
-
-        let sort = args_get_(args, 'O');
-        if !sort.is_null()
-            && let Some(pos) = mtd.sort_list.iter().position(|e| strcaseeq_(sort, e))
-        {
-            mtd.sort_crit.field = pos as u32;
-        }
-        mtd.sort_crit.reversed = args_has(args, 'r');
 
         tailq_init(&mut mtd.children);
 
@@ -501,13 +666,23 @@ pub unsafe fn mode_tree_set_height(mtd: *mut mode_tree_data) {
             if height < screen_size_y(s) {
                 (*mtd).height = screen_size_y(s) - height;
             }
-        } else {
+        } else if (*mtd).preview == mode_tree_preview::MODE_TREE_PREVIEW_NORMAL {
             (*mtd).height = (screen_size_y(s) / 3) * 2;
             if (*mtd).height > (*mtd).line_list.len() as u32 {
                 (*mtd).height = screen_size_y(s) / 2;
             }
-        }
-        if (*mtd).height < 10 {
+            if (*mtd).height < 10 {
+                (*mtd).height = screen_size_y(s);
+            }
+        } else if (*mtd).preview == mode_tree_preview::MODE_TREE_PREVIEW_BIG {
+            (*mtd).height = screen_size_y(s) / 4;
+            if (*mtd).height > (*mtd).line_list.len() as u32 {
+                (*mtd).height = (*mtd).line_list.len() as u32;
+            }
+            if (*mtd).height < 2 {
+                (*mtd).height = 2;
+            }
+        } else {
             (*mtd).height = screen_size_y(s);
         }
         if screen_size_y(s) - (*mtd).height < 2 {
@@ -529,6 +704,9 @@ pub unsafe fn mode_tree_build(mtd: *mut mode_tree_data) {
         tailq_concat(&raw mut (*mtd).saved, &raw mut (*mtd).children);
         tailq_init(&raw mut (*mtd).children);
 
+        if let Some(sortcb) = (*mtd).sortcb {
+            sortcb(&mut (*mtd).sort_crit);
+        }
         (*mtd).buildcb.unwrap()(
             NonNull::new((*mtd).modedata).unwrap(),
             &raw mut (*mtd).sort_crit,
@@ -549,19 +727,20 @@ pub unsafe fn mode_tree_build(mtd: *mut mode_tree_data) {
         tailq_init(&raw mut (*mtd).saved);
 
         mode_tree_clear_lines(mtd);
+        (*mtd).maxdepth = 0;
         mode_tree_build_lines(mtd, &raw mut (*mtd).children, 0);
 
         if !(*mtd).line_list.is_empty() && tag == u64::MAX {
             tag = (*(&(*mtd).line_list)[(*mtd).current as usize].item).tag;
         }
-        mode_tree_set_current(mtd, tag);
 
         (*mtd).width = screen_size_x(s);
-        if (*mtd).preview {
+        if (*mtd).preview != mode_tree_preview::MODE_TREE_PREVIEW_OFF {
             mode_tree_set_height(mtd);
         } else {
             (*mtd).height = screen_size_y(s);
         }
+        mode_tree_set_current(mtd, tag);
         mode_tree_check_selected(mtd);
     }
 }
@@ -583,6 +762,7 @@ pub unsafe fn mode_tree_free(mtd: *mut mode_tree_data) {
             server_unzoom_window((*wp).window);
         }
 
+        mode_tree_clear_prompt(mtd);
         mode_tree_free_items(&raw mut (*mtd).children);
         mode_tree_clear_lines(mtd);
         screen_free(&raw mut (*mtd).screen);
@@ -605,6 +785,13 @@ pub unsafe fn mode_tree_resize(mtd: *mut mode_tree_data, sx: u32, sy: u32) {
         mode_tree_draw(&mut *mtd);
 
         (*(*mtd).wp).flags |= window_pane_flags::PANE_REDRAW;
+    }
+}
+
+/// Set the name of the view that is shown in the title of the box.
+pub unsafe fn mode_tree_view_name(mtd: *mut mode_tree_data, name: &'static str) {
+    unsafe {
+        (*mtd).view_name = Some(name);
     }
 }
 
@@ -664,6 +851,14 @@ pub unsafe fn mode_tree_no_tag(mti: *mut mode_tree_item) {
     }
 }
 
+/// Set the alignment of the name of an item: -1 to align left, 0 (default) to not align, or 1 to
+/// align right.
+pub unsafe fn mode_tree_align(mti: *mut mode_tree_item, align: i32) {
+    unsafe {
+        (*mti).align = align;
+    }
+}
+
 pub unsafe fn mode_tree_remove(mtd: *mut mode_tree_data, mti: *mut mode_tree_item) {
     unsafe {
         let parent: *mut mode_tree_item = (*mti).parent;
@@ -686,21 +881,31 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
 
         let mut gc0: grid_cell = zeroed();
         let mut gc: grid_cell = zeroed();
+        let mut box_gc: grid_cell = zeroed();
 
         'done: {
             if mtd.line_list.is_empty() {
                 return;
             }
 
-            memcpy__(&raw mut gc0, &raw const GRID_DEFAULT_CELL);
-            memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
-            style_apply(&raw mut gc, oo, c!("mode-style"), null_mut());
-
             let w = mtd.width;
             let h = mtd.height;
+            if w == 0 || h == 0 {
+                return;
+            }
+
+            memcpy__(&raw mut gc0, &raw const GRID_DEFAULT_CELL);
+            memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
+            style_apply(&raw mut gc, oo, c!("tree-mode-selection-style"), null_mut());
+            memcpy__(&raw mut box_gc, &raw const GRID_DEFAULT_CELL);
+            style_apply(&raw mut box_gc, oo, c!("tree-mode-border-style"), null_mut());
+
+            let dfg = gc.fg;
+            let dfg0 = gc0.fg;
 
             screen_write_start(&raw mut ctx, s);
             screen_write_clearscreen(&raw mut ctx, 8);
+            let ft = format_create_defaults(null_mut(), null_mut(), null_mut(), null_mut(), wp);
 
             let mut keylen: i32 = 0;
             for line in &mtd.line_list {
@@ -713,118 +918,135 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
                 }
             }
 
+            // Width in bytes (like strlen) of the longest aligned name at each depth.
+            let mut alignlen = vec![0usize; mtd.maxdepth as usize + 1];
+            for line in &mtd.line_list {
+                let len = strlen((*line.item).name);
+                if (*line.item).align != 0
+                    && let Some(max) = alignlen.get_mut(line.depth as usize)
+                    && len > *max
+                {
+                    *max = len;
+                }
+            }
+
             for i in 0..mtd.line_list.len() {
                 // line = &mtd.line_list[i] // but we don't want to borrow
                 if (i as u32) < mtd.offset {
                     continue;
                 }
-                if i as u32 > mtd.offset + h - 1 {
+                if i as u32 > (mtd.offset + h).wrapping_sub(1) {
                     break;
                 }
                 let mti = mtd.line_list[i].item;
 
                 screen_write_cursormove(&raw mut ctx, 0, i as i32 - mtd.offset as i32, 0);
 
-                let pad = keylen - 2 - (*mti).keylen as i32;
-                let key = if (*mti).key != KEYC_NONE {
-                    format_nul!("({0}){2:>1$}", _s((*mti).keystr), pad as usize, "")
+                // The prefix (the key, the lines of the tree and the + or -) is a format with the
+                // values of the line; only the text of the program is expanded.
+                if (*mti).key != KEYC_NONE {
+                    format_add!(ft, "mode_tree_key", "{}", _s((*mti).keystr));
                 } else {
-                    xstrdup_(c"").as_ptr()
-                };
-
-                let symbol = if mtd.line_list[i].flat != 0 {
-                    c!("")
-                } else if tailq_empty(&raw const (*mti).children) {
-                    c!("  ")
-                } else if (*mti).expanded {
-                    c!("- ")
+                    format_add!(ft, "mode_tree_key", "");
+                }
+                format_add!(ft, "mode_tree_key_width", "{}", keylen);
+                format_add!(ft, "mode_tree_selected", "{}", (i as u32 == mtd.current) as i32);
+                let depth = mtd.line_list[i].depth;
+                if depth == 0 {
+                    format_add!(ft, "mode_tree_repeat", "{}", 0);
+                    format_add!(ft, "mode_tree_branch", "0");
+                    format_add!(ft, "mode_tree_parent_last", "0");
                 } else {
-                    c!("+ ")
-                };
-
-                let start: *mut u8;
-                if mtd.line_list[i].depth == 0 {
-                    start = xstrdup(symbol).as_ptr();
-                } else {
-                    let size = (4 * mtd.line_list[i].depth as usize) + 32;
-
-                    start = xcalloc(1, size).as_ptr().cast();
-                    for _ in 1..mtd.line_list[i].depth {
-                        if !(*mti).parent.is_null()
-                            && mtd.line_list[(*(*mti).parent).line as usize].last != 0
-                        {
-                            strlcat(start, c!("    "), size);
-                        } else {
-                            strlcat(start, c!("\x01x\x01   "), size);
-                        }
-                    }
-                    if mtd.line_list[i].last != 0 {
-                        strlcat(start, c!("\x01mq\x01> "), size);
+                    format_add!(ft, "mode_tree_repeat", "{}", depth - 1);
+                    format_add!(ft, "mode_tree_branch", "1");
+                    if !(*mti).parent.is_null()
+                        && mtd.line_list[(*(*mti).parent).line as usize].last != 0
+                    {
+                        format_add!(ft, "mode_tree_parent_last", "1");
                     } else {
-                        strlcat(start, c!("\x01tq\x01> "), size);
+                        format_add!(ft, "mode_tree_parent_last", "0");
                     }
-                    strlcat(start, symbol, size);
                 }
-
-                let tag = if (*mti).tagged != 0 { c!("*") } else { c!("") };
-                let text = format_nul!(
-                    "{1:<0$}{2}{3}{4}{5}",
-                    keylen as usize,
-                    _s(key),
-                    _s(start),
-                    _s((*mti).name),
-                    _s(tag),
-                    if !(*mti).text.is_null() { ": " } else { "" },
-                );
-                let mut width = utf8_cstrwidth(text);
-                if width > w {
-                    width = w;
-                }
-                free_(start);
-
-                if (*mti).tagged != 0 {
-                    gc.attr ^= grid_attr::GRID_ATTR_BRIGHT;
-                    gc0.attr ^= grid_attr::GRID_ATTR_BRIGHT;
-                }
-
-                if i as u32 != mtd.current {
-                    screen_write_clearendofline(&raw mut ctx, 8);
-                    screen_write_nputs!(&raw mut ctx, w as isize, &raw mut gc0, "{}", _s(text),);
-                    if let Some(text) = cstr_to_str_((*mti).text) {
-                        format_draw(
-                            &raw mut ctx,
-                            &raw mut gc0,
-                            w - width,
-                            &text,
-                            null_mut(),
-                            0,
-                        );
-                    }
+                if tailq_empty(&raw const (*mti).children) {
+                    format_add!(ft, "mode_tree_has_children", "0");
                 } else {
-                    screen_write_clearendofline(&raw mut ctx, gc.bg as u32);
-                    screen_write_nputs!(&raw mut ctx, w as isize, &raw mut gc, "{}", _s(text));
-                    if !(*mti).text.is_null() {
-                        format_draw(
-                            &raw mut ctx,
-                            &raw mut gc,
-                            w - width,
-                            &cstr_to_str((*mti).text),
-                            null_mut(),
-                            0,
-                        );
-                    }
+                    format_add!(ft, "mode_tree_has_children", "1");
                 }
-                free_(text);
-                free_(key);
+                format_add!(ft, "mode_tree_last", "{}", mtd.line_list[i].last);
+                format_add!(ft, "mode_tree_expanded", "{}", (*mti).expanded as i32);
+                format_add!(ft, "mode_tree_flat", "{}", mtd.line_list[i].flat);
+                let prefix = mode_tree_prefix(ft);
+                let prefix_width = format_width(&prefix).min(w);
+
+                let tag = if (*mti).tagged != 0 { "*" } else { "" };
+                // Like "%*s": padded on the left for a positive align, on the right for a
+                // negative one.
+                let name_pad = match (*mti).align {
+                    0 => 0,
+                    _ => alignlen
+                        .get(mtd.line_list[i].depth as usize)
+                        .map_or(0, |len| len.saturating_sub(strlen((*mti).name))),
+                };
+                let (pad_left, pad_right) = if (*mti).align < 0 {
+                    (0, name_pad)
+                } else {
+                    (name_pad, 0)
+                };
+                let separator = if (*mti).text.is_null() {
+                    ""
+                } else {
+                    "#[fg=themelightgrey]: #[default]"
+                };
+                let text = format!(
+                    "{}{}{}{tag}{separator}",
+                    " ".repeat(pad_left),
+                    cstr_to_str((*mti).name),
+                    " ".repeat(pad_right),
+                );
+                let left = w.saturating_sub(prefix_width);
+                let text_width = format_width(&text).min(left);
+                let width = prefix_width + text_width;
 
                 if (*mti).tagged != 0 {
-                    gc.attr ^= grid_attr::GRID_ATTR_BRIGHT;
-                    gc0.attr ^= grid_attr::GRID_ATTR_BRIGHT;
+                    gc.fg = COLOUR_THEME_CYAN | COLOUR_FLAG_THEME;
+                    gc0.fg = COLOUR_THEME_CYAN | COLOUR_FLAG_THEME;
                 }
+
+                let row = i as i32 - mtd.offset as i32;
+                // The prefix is drawn with the default cell: its own styles reset to it. The
+                // selected line is drawn with the style of the mode and the default colours of
+                // that style, so that every style in the line gives way to it.
+                let (line_gc, prefix_gc, bg, default_colours) = if i as u32 != mtd.current {
+                    (&raw mut gc0, &raw const GRID_DEFAULT_CELL, 8, 0)
+                } else {
+                    (&raw mut gc, &raw const gc, gc.bg as u32, 1)
+                };
+                screen_write_clearendofline(&raw mut ctx, bg);
+                format_draw(&raw mut ctx, prefix_gc, prefix_width, &prefix, null_mut(), default_colours);
+                if left != 0 {
+                    screen_write_cursormove(&raw mut ctx, prefix_width as i32, row, 0);
+                    format_draw(&raw mut ctx, line_gc, left, &text, null_mut(), default_colours);
+                    if let Some(item_text) = cstr_to_str_((*mti).text)
+                        && width < w
+                    {
+                        screen_write_cursormove(&raw mut ctx, width as i32, row, 0);
+                        format_draw(&raw mut ctx, line_gc, w - width, &item_text, null_mut(), default_colours);
+                    }
+                }
+
+                if (*mti).tagged != 0 {
+                    gc.fg = dfg;
+                    gc0.fg = dfg0;
+                }
+            }
+            format_free(ft);
+
+            if mtd.preview == mode_tree_preview::MODE_TREE_PREVIEW_OFF {
+                break 'done;
             }
 
             let sy = screen_size_y(s);
-            if !mtd.preview || sy <= 4 || h <= 4 || sy - h <= 4 || w <= 4 {
+            if sy <= 4 || h < 2 || sy - h <= 4 || w <= 4 {
                 break 'done;
             }
 
@@ -840,27 +1062,29 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
                 w,
                 sy - h,
                 box_lines::BOX_LINES_DEFAULT,
-                null(),
+                &raw const box_gc,
                 None,
             );
 
-            let text = if !mtd.sort_list.is_empty() {
+            let text = if mtd.sort_crit.order_seq.is_some() {
                 format_nul!(
-                    " {} (sort: {}{})",
+                    " {} (sort: {}{}){}",
                     _s((*mti).name),
-                    mtd.sort_list[mtd.sort_crit.field as usize],
+                    sort_order_to_string(mtd.sort_crit.order).unwrap_or_default(),
                     if mtd.sort_crit.reversed {
                         ", reversed"
                     } else {
                         ""
                     },
+                    mtd.view_name
+                        .map_or_else(String::new, |name| format!(" (view: {name})")),
                 )
             } else {
                 format_nul!(" {}", _s((*mti).name))
             };
             if w - 2 >= strlen(text) as u32 {
                 screen_write_cursormove(&raw mut ctx, 1, h as i32, 0);
-                screen_write_puts!(&raw mut ctx, &raw mut gc0, "{}", _s(text));
+                screen_write_puts!(&raw mut ctx, &raw mut box_gc, "{}", _s(text));
 
                 let n = if mtd.no_matches != 0 {
                     "no matches".len()
@@ -869,15 +1093,15 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
                 };
 
                 if !mtd.filter.is_null() && w as usize - 2 >= strlen(text) + 10 + n + 2 {
-                    screen_write_puts!(&raw mut ctx, &raw mut gc0, " (filter: ");
+                    screen_write_puts!(&raw mut ctx, &raw mut box_gc, " (filter: ");
                     if mtd.no_matches != 0 {
-                        screen_write_puts!(&raw mut ctx, &raw mut gc, "no matches");
+                        screen_write_puts!(&raw mut ctx, &raw mut box_gc, "no matches");
                     } else {
-                        screen_write_puts!(&raw mut ctx, &raw mut gc0, "active");
+                        screen_write_puts!(&raw mut ctx, &raw mut box_gc, "active");
                     }
-                    screen_write_puts!(&raw mut ctx, &raw mut gc0, ") ");
+                    screen_write_puts!(&raw mut ctx, &raw mut box_gc, ") ");
                 } else {
-                    screen_write_puts!(&raw mut ctx, &raw mut gc0, " ");
+                    screen_write_puts!(&raw mut ctx, &raw mut box_gc, " ");
                 }
             }
             free_(text);
@@ -885,9 +1109,13 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
             let box_x = w - 4;
             let box_y = sy - h - 2;
 
-            if box_x != 0 && box_y != 0 {
+            // The v key can turn the preview on for a mode that has no draw callback.
+            if box_x != 0
+                && box_y != 0
+                && let Some(drawcb) = mtd.drawcb
+            {
                 screen_write_cursormove(&raw mut ctx, 2, h as i32 + 1, 0);
-                mtd.drawcb.unwrap()(
+                drawcb(
                     mtd.modedata,
                     NonNull::new((*mti).itemdata),
                     &raw mut ctx,
@@ -897,8 +1125,168 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
             }
         }
         // done:
-        screen_write_cursormove(&raw mut ctx, 0, mtd.current as i32 - mtd.offset as i32, 0);
+        if mtd.help {
+            mode_tree_draw_help(mtd, &raw mut ctx);
+        }
+        if !mtd.prompt.is_null() {
+            mode_tree_draw_prompt(mtd, &raw mut ctx);
+        } else {
+            (*s).mode &= !mode_flag::MODE_CURSOR;
+            screen_write_cursormove(&raw mut ctx, 0, mtd.current as i32 - mtd.offset as i32, 0);
+        }
         screen_write_stop(&raw mut ctx);
+    }
+}
+
+/// Draw the prompt over the last line of the mode (the first one when the status line is at the
+/// top).
+unsafe fn mode_tree_draw_prompt(mtd: &mut mode_tree_data, ctx: *mut screen_write_ctx) {
+    unsafe {
+        let s: *mut screen = &raw mut mtd.screen;
+        let (sx, sy) = (screen_size_x(s), screen_size_y(s));
+
+        if sx == 0 || sy == 0 {
+            return;
+        }
+        let py = if mtd.prompt_top { 0 } else { sy - 1 };
+
+        let mut pdd = prompt_draw_data {
+            ctx,
+            cursor_x: &raw mut mtd.prompt_cx,
+            area_x: 0,
+            area_width: sx,
+            prompt_line: py,
+        };
+
+        (*s).mode |= mode_flag::MODE_CURSOR;
+        prompt_draw(mtd.prompt, &mut pdd);
+        screen_write_cursormove(ctx, mtd.prompt_cx as i32, py as i32, 0);
+    }
+}
+
+/// A mouse event for the prompt of the mode: only a click of the first button on the line of the
+/// prompt is for it.
+unsafe fn mode_tree_prompt_mouse(
+    mtd: *mut mode_tree_data,
+    m: *mut mouse_event,
+    redraw: &mut bool,
+) -> prompt_key_result {
+    unsafe {
+        let (mut x, mut y) = (0, 0);
+
+        if m.is_null()
+            || MOUSE_BUTTONS((*m).b) != MOUSE_BUTTON_1
+            || MOUSE_DRAG((*m).b)
+            || MOUSE_RELEASE((*m).b)
+            || cmd_mouse_at((*mtd).wp, m, &raw mut x, &raw mut y, 0) != 0
+        {
+            return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
+        }
+        let sx = screen_size_x(&raw mut (*mtd).screen);
+        let py = if (*mtd).prompt_top {
+            Some(0)
+        } else {
+            screen_size_y(&raw mut (*mtd).screen).checked_sub(1)
+        };
+        if py != Some(y) {
+            return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
+        }
+        prompt_mouse((*mtd).prompt, x, 0, sx, redraw)
+    }
+}
+
+/// Close the prompt of the mode and let go of the reference that it holds.
+pub unsafe fn mode_tree_clear_prompt(mtd: *mut mode_tree_data) {
+    unsafe {
+        let prompt = (*mtd).prompt;
+
+        if !prompt.is_null() {
+            (*mtd).prompt = null_mut();
+            prompt_free(prompt);
+            // The reference is the last thing: it can be the last one.
+            (*mtd).screen.mode &= !mode_flag::MODE_CURSOR;
+            mode_tree_remove_ref(mtd);
+        }
+    }
+}
+
+/// Accept the prompt as if the key y was typed (a single key prompt with ACCEPT), from the queue
+/// so that the client that runs the command is known. Releases the reference of the item.
+unsafe fn mode_tree_prompt_accept(item: *mut cmdq_item, data: *mut c_void) -> cmd_retval {
+    unsafe {
+        let mtd: *mut mode_tree_data = data.cast();
+        let c = cmdq_get_client(item);
+        let mut key: key_code = 'y' as key_code;
+
+        if (*mtd).dead == 0 && !(*mtd).prompt.is_null() && !c.is_null() {
+            mode_tree_key(mtd, c, &raw mut key, null_mut(), null_mut(), null_mut());
+        }
+
+        mode_tree_remove_ref(mtd);
+        cmd_retval::CMD_RETURN_NORMAL
+    }
+}
+
+/// Open a prompt for the mode: the callbacks get `c`, the client that types. `freecb` is called
+/// when the prompt goes (None for no call).
+pub unsafe fn mode_tree_set_prompt<T>(
+    mtd: *mut mode_tree_data,
+    c: *mut client,
+    prompt: *const u8,
+    input: *const u8,
+    type_: prompt_type,
+    flags: prompt_flags,
+    inputcb: unsafe fn(*mut client, NonNull<T>, *const u8, prompt_key_result) -> prompt_result,
+    freecb: Option<unsafe fn(NonNull<T>)>,
+    data: *mut T,
+) {
+    unsafe fn no_free<T>(_: NonNull<T>) {}
+
+    unsafe {
+        let (s, oo) = if !c.is_null() && !(*c).session.is_null() {
+            ((*c).session, (*(*c).session).options)
+        } else {
+            (null_mut(), GLOBAL_S_OPTIONS)
+        };
+
+        mode_tree_clear_prompt(mtd);
+
+        (*mtd).references += 1;
+        (*mtd).prompt_top = crate::options_::options_get_number_(oo, "status-position") == 0;
+
+        let mut pd = prompt_create_data::new();
+        prompt_set_options(&mut pd, s);
+        pd.prompt = prompt;
+        pd.input = input;
+        pd.type_ = type_;
+        pd.flags = flags | prompt_flags::PROMPT_ISMODE;
+        pd.set_callbacks(inputcb, freecb.unwrap_or(no_free::<T>), data);
+        (*mtd).prompt = prompt_create(&pd);
+
+        mode_tree_draw(&mut *mtd);
+        (*(*mtd).wp).flags |= window_pane_flags::PANE_REDRAW;
+
+        if flags.intersects(prompt_flags::PROMPT_SINGLE)
+            && flags.intersects(prompt_flags::PROMPT_ACCEPT)
+            && !c.is_null()
+        {
+            (*mtd).references += 1;
+            cmdq_append(c, cmdq_get_callback!(mode_tree_prompt_accept, mtd.cast()).as_ptr());
+        }
+    }
+}
+
+/// A search text with no capital letter ignores the case, as in copy mode.
+fn mode_tree_is_lowercase(s: &[u8]) -> bool {
+    s.iter().all(|b| !b.is_ascii_uppercase())
+}
+
+/// Whether `needle` is in `haystack`, ignoring the case of ASCII letters if `icase`.
+pub fn mode_tree_find(haystack: &[u8], needle: &[u8], icase: bool) -> bool {
+    if icase {
+        needle.is_empty() || haystack.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+    } else {
+        memchr::memmem::find(haystack, needle).is_some()
     }
 }
 
@@ -907,6 +1295,7 @@ pub unsafe fn mode_tree_search_backward(mtd: *mut mode_tree_data) -> *mut mode_t
         if (*mtd).search.is_null() {
             return null_mut();
         }
+        let icase = (*mtd).search_icase;
 
         let last = (&(*mtd).line_list)[(*mtd).current as usize].item;
         let mut mti = last;
@@ -937,7 +1326,11 @@ pub unsafe fn mode_tree_search_backward(mtd: *mut mode_tree_data) -> *mut mode_t
             }
 
             let Some(searchcb) = (*mtd).searchcb else {
-                if cstr_to_str((*mti).name).contains(&*cstr_to_str((*mtd).search)) {
+                if mode_tree_find(
+                    CStr::from_ptr((*mti).name.cast()).to_bytes(),
+                    CStr::from_ptr((*mtd).search.cast()).to_bytes(),
+                    icase,
+                ) {
                     return mti;
                 }
                 continue;
@@ -946,6 +1339,7 @@ pub unsafe fn mode_tree_search_backward(mtd: *mut mode_tree_data) -> *mut mode_t
                 (*mtd).modedata,
                 NonNull::new((*mti).itemdata).unwrap(),
                 (*mtd).search,
+                icase,
             ) {
                 return mti;
             }
@@ -959,6 +1353,7 @@ pub unsafe fn mode_tree_search_forward(mtd: *mut mode_tree_data) -> *mut mode_tr
         if (*mtd).search.is_null() {
             return null_mut();
         }
+        let icase = (*mtd).search_icase;
 
         let last = (&(*mtd).line_list)[(*mtd).current as usize].item;
         let mut mti = last;
@@ -988,7 +1383,11 @@ pub unsafe fn mode_tree_search_forward(mtd: *mut mode_tree_data) -> *mut mode_tr
             }
 
             let Some(searchcb) = (*mtd).searchcb else {
-                if cstr_to_str((*mti).name).contains(&*cstr_to_str((*mtd).search)) {
+                if mode_tree_find(
+                    CStr::from_ptr((*mti).name.cast()).to_bytes(),
+                    CStr::from_ptr((*mtd).search.cast()).to_bytes(),
+                    icase,
+                ) {
                     return mti;
                 }
                 continue;
@@ -997,6 +1396,7 @@ pub unsafe fn mode_tree_search_forward(mtd: *mut mode_tree_data) -> *mut mode_tr
                 (*mtd).modedata,
                 NonNull::new((*mti).itemdata).unwrap(),
                 (*mtd).search,
+                icase,
             ) {
                 return mti;
             }
@@ -1033,30 +1433,28 @@ pub unsafe fn mode_tree_search_callback(
     _c: *mut client,
     mtd: NonNull<mode_tree_data>,
     s: *const u8,
-    _done: i32,
-) -> i32 {
+    key: prompt_key_result,
+) -> prompt_result {
     unsafe {
         let mtd: *mut mode_tree_data = mtd.as_ptr();
 
         if (*mtd).dead != 0 {
-            return 0;
+            return prompt_result::PROMPT_CLOSE;
         }
 
         free_((*mtd).search);
         if s.is_null() || *s == b'\0' {
             (*mtd).search = null_mut();
-            return 0;
+        } else {
+            (*mtd).search = xstrdup(s).as_ptr();
+            (*mtd).search_icase = mode_tree_is_lowercase(CStr::from_ptr(s.cast()).to_bytes());
+            mode_tree_search_set(mtd);
         }
-        (*mtd).search = xstrdup(s).as_ptr();
-        mode_tree_search_set(mtd);
 
-        0
-    }
-}
-
-pub unsafe fn mode_tree_search_free(data: NonNull<mode_tree_data>) {
-    unsafe {
-        mode_tree_remove_ref(data.cast().as_ptr());
+        if key == prompt_key_result::PROMPT_KEY_HANDLED {
+            return prompt_result::PROMPT_CONTINUE;
+        }
+        prompt_result::PROMPT_CLOSE
     }
 }
 
@@ -1064,13 +1462,13 @@ pub unsafe fn mode_tree_filter_callback(
     _c: *mut client,
     data: NonNull<mode_tree_data>,
     s: *const u8,
-    _done: i32,
-) -> i32 {
+    key: prompt_key_result,
+) -> prompt_result {
     unsafe {
         let mtd: *mut mode_tree_data = data.as_ptr();
 
         if (*mtd).dead != 0 {
-            return 0;
+            return prompt_result::PROMPT_CLOSE;
         }
 
         if !(*mtd).filter.is_null() {
@@ -1086,13 +1484,21 @@ pub unsafe fn mode_tree_filter_callback(
         mode_tree_draw(&mut *mtd);
         (*(*mtd).wp).flags |= window_pane_flags::PANE_REDRAW;
 
-        0
+        if key == prompt_key_result::PROMPT_KEY_HANDLED {
+            return prompt_result::PROMPT_CONTINUE;
+        }
+        prompt_result::PROMPT_CLOSE
     }
 }
 
-pub unsafe fn mode_tree_filter_free(data: NonNull<mode_tree_data>) {
+unsafe fn mode_tree_clear_filter(mtd: *mut mode_tree_data) {
     unsafe {
-        mode_tree_remove_ref(data.cast().as_ptr());
+        free_((*mtd).filter);
+        (*mtd).filter = null_mut();
+
+        mode_tree_build(mtd);
+        mode_tree_draw(&mut *mtd);
+        (*(*mtd).wp).flags |= window_pane_flags::PANE_REDRAW;
     }
 }
 
@@ -1107,7 +1513,7 @@ pub unsafe fn mode_tree_menu_callback(
         let mtd: *mut mode_tree_data = (*mtm).data.cast();
 
         'out: {
-            if (*mtd).dead != 0 || key == KEYC_NONE {
+            if (*mtd).dead != 0 || (*(*mtm).c).flags.intersects(client_flag::DEAD) || key == KEYC_NONE {
                 break 'out;
             }
 
@@ -1118,8 +1524,107 @@ pub unsafe fn mode_tree_menu_callback(
             (*mtd).menucb.unwrap()(NonNull::new((*mtd).modedata).unwrap(), (*mtm).c, key);
         }
         // out:
+        server_client_unref((*mtm).c);
         mode_tree_remove_ref(mtd);
         free_(mtm);
+    }
+}
+
+const MODE_TREE_HELP_START: [&str; 20] = [
+    "#[fg=themelightgrey]      Up, k #[#{E:tree-mode-border-style},acs]x#[default] Move cursor up",
+    "#[fg=themelightgrey]    Down, j #[#{E:tree-mode-border-style},acs]x#[default] Move cursor down",
+    "#[fg=themelightgrey]          g #[#{E:tree-mode-border-style},acs]x#[default] Go to top",
+    "#[fg=themelightgrey]          G #[#{E:tree-mode-border-style},acs]x#[default] Go to bottom",
+    "#[fg=themelightgrey] PPage, C-b #[#{E:tree-mode-border-style},acs]x#[default] Page up",
+    "#[fg=themelightgrey] NPage, C-f #[#{E:tree-mode-border-style},acs]x#[default] Page down",
+    "#[fg=themelightgrey]    Left, h #[#{E:tree-mode-border-style},acs]x#[default] Collapse %1",
+    "#[fg=themelightgrey]   Right, l #[#{E:tree-mode-border-style},acs]x#[default] Expand %1",
+    "#[fg=themelightgrey]        M-- #[#{E:tree-mode-border-style},acs]x#[default] Collapse all %1s",
+    "#[fg=themelightgrey]        M-+ #[#{E:tree-mode-border-style},acs]x#[default] Expand all %1s",
+    "#[fg=themelightgrey]          t #[#{E:tree-mode-border-style},acs]x#[default] Toggle %1 tag",
+    "#[fg=themelightgrey]          T #[#{E:tree-mode-border-style},acs]x#[default] Untag all %1s",
+    "#[fg=themelightgrey]        C-t #[#{E:tree-mode-border-style},acs]x#[default] Tag all %1s",
+    "#[fg=themelightgrey]        C-s #[#{E:tree-mode-border-style},acs]x#[default] Search forward",
+    "#[fg=themelightgrey]          n #[#{E:tree-mode-border-style},acs]x#[default] Repeat search forward",
+    "#[fg=themelightgrey]          N #[#{E:tree-mode-border-style},acs]x#[default] Repeat search backward",
+    "#[fg=themelightgrey]          f #[#{E:tree-mode-border-style},acs]x#[default] Filter %1s",
+    "#[fg=themelightgrey]          O #[#{E:tree-mode-border-style},acs]x#[default] Change sort order",
+    "#[fg=themelightgrey]          r #[#{E:tree-mode-border-style},acs]x#[default] Reverse sort order",
+    "#[fg=themelightgrey]          v #[#{E:tree-mode-border-style},acs]x#[default] Toggle preview",
+];
+const MODE_TREE_HELP_END: [&str; 1] =
+    ["#[fg=themelightgrey]  q, Escape #[#{E:tree-mode-border-style},acs]x#[default] Exit mode"];
+const MODE_TREE_HELP_DEFAULT_WIDTH: u32 = 39;
+
+/// Draw one line of the help.
+unsafe fn mode_tree_draw_help_line(
+    ctx: *mut screen_write_ctx,
+    gc: *const grid_cell,
+    ft: *mut format_tree,
+    line: &str,
+    item: &str,
+    x: u32,
+    y: u32,
+    w: u32,
+) {
+    unsafe {
+        // The lines are text of the program and the item is a name of the program: only the
+        // option tree-mode-border-style (set by the user) is expanded.
+        let replaced = CString::new(line.replace("%1", item)).unwrap_or_default();
+        let expanded = format_expand(ft, replaced.as_ptr().cast());
+        screen_write_cursormove(ctx, x as i32, y as i32, 0);
+        screen_write_clearcharacter(ctx, w, (*gc).bg as u32);
+        screen_write_cursormove(ctx, x as i32, y as i32, 0);
+        format_draw(ctx, gc, w, &cstr_to_str(expanded), null_mut(), 0);
+        free_(expanded);
+    }
+}
+
+/// Draw the help of the mode in a box in the middle of the screen of the mode.
+unsafe fn mode_tree_draw_help(mtd: &mut mode_tree_data, ctx: *mut screen_write_ctx) {
+    unsafe {
+        let s = &raw mut mtd.screen;
+        let (mut w, item, lines) = match mtd.helpcb {
+            None => (MODE_TREE_HELP_DEFAULT_WIDTH, "item", &[][..]),
+            Some(helpcb) => helpcb(),
+        };
+        w = w.max(MODE_TREE_HELP_DEFAULT_WIDTH);
+        let sx = screen_size_x(s);
+        let sy = screen_size_y(s);
+        let h = (MODE_TREE_HELP_START.len() + lines.len() + MODE_TREE_HELP_END.len()) as u32;
+
+        let box_w = w + 2;
+        let box_h = h + 2;
+        if sx < box_w || sy < box_h {
+            return;
+        }
+        let mut x = (sx - box_w) / 2;
+        let mut y = (sy - box_h) / 2;
+
+        let mut box_gc: grid_cell = zeroed();
+        memcpy__(&raw mut box_gc, &raw const GRID_DEFAULT_CELL);
+        style_apply(&raw mut box_gc, (*(*mtd.wp).window).options, c!("tree-mode-border-style"), null_mut());
+        let mut gc: grid_cell = zeroed();
+        memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
+        let ft = format_create_defaults(null_mut(), null_mut(), null_mut(), null_mut(), mtd.wp);
+        screen_write_cursormove(ctx, x as i32, y as i32, 0);
+        screen_write_box(ctx, box_w, box_h, box_lines::BOX_LINES_DEFAULT, &box_gc, None);
+
+        y += 1;
+        x += 1;
+        for line in MODE_TREE_HELP_START.iter().chain(lines).chain(&MODE_TREE_HELP_END) {
+            mode_tree_draw_help_line(ctx, &gc, ft, line, item, x, y, w);
+            y += 1;
+        }
+        format_free(ft);
+    }
+}
+
+/// Show the help of the mode; the next key closes it.
+unsafe fn mode_tree_display_help(mtd: *mut mode_tree_data) {
+    unsafe {
+        (*mtd).help = true;
+        mode_tree_draw(&mut *mtd);
     }
 }
 
@@ -1154,6 +1659,7 @@ pub unsafe fn mode_tree_display_menu(
             c,
             line,
         })) as *mut mode_tree_menu;
+        (*c).references += 1;
         (*mtd).references += 1;
 
         #[expect(clippy::manual_midpoint, reason = "not really being used as midpoint calculation")]
@@ -1162,6 +1668,9 @@ pub unsafe fn mode_tree_display_menu(
         } else {
             x = 0;
         }
+        // The menu is in window positions: the position is relative to the pane.
+        x = x.wrapping_add((*(*mtd).wp).xoff as u32);
+        let y = y.wrapping_add((*(*mtd).wp).yoff as u32);
         if menu_display(
             menu,
             menu_flags::empty(),
@@ -1179,6 +1688,9 @@ pub unsafe fn mode_tree_display_menu(
             mtm.cast(),
         ) != 0
         {
+            server_client_unref(c);
+            mode_tree_remove_ref(mtd);
+            free_(mtm);
             menu_free(menu);
         }
     }
@@ -1196,6 +1708,58 @@ pub unsafe fn mode_tree_key(
         let mut x: u32 = 0;
         let mut y: u32 = 0;
 
+        if (*mtd).line_list.is_empty() {
+            *key = KEYC_NONE;
+            return 1;
+        }
+
+        if !(*mtd).prompt.is_null() {
+            // A callback can end the mode and free it (the kill of its own window): hold a
+            // reference, and leave when it is dead.
+            (*mtd).references += 1;
+            let prompt = (*mtd).prompt;
+            let alive = prompt_alive(prompt);
+            let mut redraw = false;
+            let result = if KEYC_IS_MOUSE(*key) {
+                mode_tree_prompt_mouse(mtd, m, &mut redraw)
+            } else {
+                prompt_key(prompt, c, *key, &mut redraw)
+            };
+
+            // Only an explicit close or the prompt marking itself closed ends it; cursor
+            // movement and editing keep it open.
+            if alive.get()
+                && (result == prompt_key_result::PROMPT_KEY_CLOSE || prompt_closed(prompt))
+            {
+                mode_tree_clear_prompt(mtd);
+            }
+            let dead = (*mtd).dead != 0;
+            if !dead && (redraw || !alive.get()) {
+                mode_tree_draw(&mut *mtd);
+                (*(*mtd).wp).flags |= window_pane_flags::PANE_REDRAW;
+            }
+            mode_tree_remove_ref(mtd);
+            if dead || result != prompt_key_result::PROMPT_KEY_NOT_HANDLED {
+                *key = KEYC_NONE;
+                return 0;
+            }
+        }
+
+        // A key closes the help and is not used for anything else; the mouse is ignored.
+        if (*mtd).help {
+            if KEYC_IS_MOUSE(*key)
+                || *key == keyc::KEYC_FOCUS_IN as u64
+                || *key == keyc::KEYC_FOCUS_OUT as u64
+            {
+                *key = KEYC_NONE;
+                return 0;
+            }
+            (*mtd).help = false;
+            mode_tree_draw(&mut *mtd);
+            *key = KEYC_NONE;
+            return 0;
+        }
+
         if KEYC_IS_MOUSE(*key) && !m.is_null() {
             if cmd_mouse_at((*mtd).wp, m, &raw mut x, &raw mut y, 0) != 0 {
                 *key = KEYC_NONE;
@@ -1208,31 +1772,33 @@ pub unsafe fn mode_tree_key(
                 *yp = y;
             }
             if x > (*mtd).width || y > (*mtd).height {
-                if *key == keyc::KEYC_MOUSEDOWN3_PANE as u64 {
+                // The menu can end the mode and free mtd: read what is needed first.
+                let preview = (*mtd).preview;
+                if *key == KEYC_MOUSEDOWN3_PANE {
                     mode_tree_display_menu(mtd, c, x, y, 1);
                 }
-                if !(*mtd).preview {
+                if preview == mode_tree_preview::MODE_TREE_PREVIEW_OFF {
                     *key = KEYC_NONE;
                 }
                 return 0;
             }
             if (*mtd).offset + y < (*mtd).line_list.len() as u32 {
-                if *key == keyc::KEYC_MOUSEDOWN1_PANE as u64
-                    || *key == keyc::KEYC_MOUSEDOWN3_PANE as u64
-                    || *key == keyc::KEYC_DOUBLECLICK1_PANE as u64
+                if *key == KEYC_MOUSEDOWN1_PANE
+                    || *key == KEYC_MOUSEDOWN3_PANE
+                    || *key == KEYC_DOUBLECLICK1_PANE
                 {
                     (*mtd).current = (*mtd).offset + y;
                 }
-                if *key == keyc::KEYC_DOUBLECLICK1_PANE as u64 {
+                if *key == KEYC_DOUBLECLICK1_PANE {
                     *key = b'\r' as u64;
                 } else {
-                    if *key == keyc::KEYC_MOUSEDOWN3_PANE as u64 {
+                    if *key == KEYC_MOUSEDOWN3_PANE {
                         mode_tree_display_menu(mtd, c, x, y, 0);
                     }
                     *key = KEYC_NONE;
                 }
             } else {
-                if *key == keyc::KEYC_MOUSEDOWN3_PANE as u64 {
+                if *key == KEYC_MOUSEDOWN3_PANE {
                     mode_tree_display_menu(mtd, c, x, y, 0);
                 }
                 *key = KEYC_NONE;
@@ -1262,7 +1828,10 @@ pub unsafe fn mode_tree_key(
 
             pub const Q: u64 = 'q' as u64;
             pub const ESC: u64 = '\x1b' as u64;
+            pub const BRACKET_CTRL: u64 = '[' as u64 | KEYC_CTRL;
             pub const G_CTRL: u64 = 'g' as u64 | KEYC_CTRL;
+            pub const H_CTRL: u64 = 'h' as u64 | KEYC_CTRL;
+            pub const KEYC_F1: u64 = keyc::KEYC_F1 as u64;
 
             pub const K: u64 = 'k' as u64;
             pub const P_CTRL: u64 = 'p' as u64 | KEYC_CTRL;
@@ -1270,6 +1839,7 @@ pub unsafe fn mode_tree_key(
             pub const J: u64 = 'j' as u64;
 
             pub const F: u64 = 'f' as u64;
+            pub const C: u64 = 'c' as u64;
             pub const V: u64 = 'v' as u64;
 
             pub const N: u64 = 'n' as u64;
@@ -1304,9 +1874,13 @@ pub unsafe fn mode_tree_key(
 
             pub const KEYC_UP: u64 = keyc::KEYC_UP as u64;
             pub const KEYC_DOWN: u64 = keyc::KEYC_DOWN as u64;
+            pub const KEYC_UP_SHIFT: u64 = keyc::KEYC_UP as u64 | KEYC_SHIFT;
+            pub const KEYC_DOWN_SHIFT: u64 = keyc::KEYC_DOWN as u64 | KEYC_SHIFT;
+            pub const K_UPPER: u64 = 'K' as u64;
+            pub const J_UPPER: u64 = 'J' as u64;
 
-            pub const KEYC_WHEELUP_PANE: u64 = keyc::KEYC_WHEELUP_PANE as u64;
-            pub const KEYC_WHEELDOWN_PANE: u64 = keyc::KEYC_WHEELDOWN_PANE as u64;
+            pub const KEYC_WHEELUP_PANE: u64 = crate::KEYC_WHEELUP_PANE;
+            pub const KEYC_WHEELDOWN_PANE: u64 = crate::KEYC_WHEELDOWN_PANE;
 
             pub const KEYC_PPAGE: u64 = keyc::KEYC_PPAGE as u64;
             pub const KEYC_NPAGE: u64 = keyc::KEYC_NPAGE as u64;
@@ -1318,7 +1892,9 @@ pub unsafe fn mode_tree_key(
         }
 
         match *key {
-            code::Q | code::ESC | code::G_CTRL => return 1,
+            code::Q | code::ESC | code::BRACKET_CTRL | code::G_CTRL => return 1,
+
+            code::KEYC_F1 | code::H_CTRL => mode_tree_display_help(mtd),
 
             code::KEYC_UP | code::K | code::KEYC_WHEELUP_PANE | code::P_CTRL => {
                 mode_tree_up(mtd, 1);
@@ -1327,6 +1903,10 @@ pub unsafe fn mode_tree_key(
             code::KEYC_DOWN | code::J | code::KEYC_WHEELDOWN_PANE | code::N_CTRL => {
                 mode_tree_down(mtd, 1);
             }
+
+            code::KEYC_UP_SHIFT | code::K_UPPER => mode_tree_swap(mtd, -1),
+
+            code::KEYC_DOWN_SHIFT | code::J_UPPER => mode_tree_swap(mtd, 1),
 
             code::KEYC_PPAGE | code::B_CTRL => {
                 for _ in 0..(*mtd).height {
@@ -1350,7 +1930,7 @@ pub unsafe fn mode_tree_key(
             }
             code::G_UPPER | code::KEYC_END => {
                 (*mtd).current = (*mtd).line_list.len() as u32 - 1;
-                if (*mtd).current > (*mtd).height - 1 {
+                if (*mtd).current > (*mtd).height.wrapping_sub(1) {
                     (*mtd).offset = (*mtd).current - (*mtd).height + 1;
                 } else {
                     (*mtd).offset = 0;
@@ -1392,12 +1972,8 @@ pub unsafe fn mode_tree_key(
                     }
                 }
             }
-            #[expect(clippy::needless_borrow, reason = "false positive")]
             code::O_UPPER => {
-                (*mtd).sort_crit.field += 1;
-                if (*mtd).sort_crit.field >= (&(*mtd).sort_list).len() as u32 {
-                    (*mtd).sort_crit.field = 0;
-                }
+                sort_next_order(&mut (*mtd).sort_crit);
                 mode_tree_build(mtd);
             }
             code::R => {
@@ -1437,17 +2013,17 @@ pub unsafe fn mode_tree_key(
                 mode_tree_build(mtd);
             }
             code::QUESTION_MARK | code::SLASH | code::S_CTRL => {
-                (*mtd).references += 1;
-                status_prompt_set(
+                (*mtd).search_dir = mode_tree_search_dir::MODE_TREE_SEARCH_FORWARD;
+                mode_tree_set_prompt(
+                    mtd,
                     c,
-                    null_mut(),
                     c!("(search) "),
                     c!(""),
-                    mode_tree_search_callback,
-                    mode_tree_search_free,
-                    mtd,
-                    prompt_flags::PROMPT_NOFORMAT,
                     prompt_type::PROMPT_TYPE_SEARCH,
+                    prompt_flags::PROMPT_NOFORMAT,
+                    mode_tree_search_callback,
+                    None,
+                    mtd,
                 );
             }
             code::N => {
@@ -1459,23 +2035,36 @@ pub unsafe fn mode_tree_key(
                 mode_tree_search_set(mtd);
             }
             code::F => {
-                (*mtd).references += 1;
-                status_prompt_set(
+                mode_tree_set_prompt(
+                    mtd,
                     c,
-                    null_mut(),
                     c!("(filter) "),
                     (*mtd).filter,
-                    mode_tree_filter_callback,
-                    mode_tree_filter_free,
-                    mtd,
-                    prompt_flags::PROMPT_NOFORMAT,
                     prompt_type::PROMPT_TYPE_SEARCH,
+                    prompt_flags::PROMPT_NOFORMAT,
+                    mode_tree_filter_callback,
+                    None,
+                    mtd,
                 );
             }
+            code::C => {
+                mode_tree_clear_prompt(mtd);
+                mode_tree_clear_filter(mtd);
+            }
             code::V => {
-                (*mtd).preview = !(*mtd).preview;
+                (*mtd).preview = match (*mtd).preview {
+                    mode_tree_preview::MODE_TREE_PREVIEW_OFF => {
+                        mode_tree_preview::MODE_TREE_PREVIEW_BIG
+                    }
+                    mode_tree_preview::MODE_TREE_PREVIEW_NORMAL => {
+                        mode_tree_preview::MODE_TREE_PREVIEW_OFF
+                    }
+                    mode_tree_preview::MODE_TREE_PREVIEW_BIG => {
+                        mode_tree_preview::MODE_TREE_PREVIEW_NORMAL
+                    }
+                };
                 mode_tree_build(mtd);
-                if (*mtd).preview {
+                if (*mtd).preview != mode_tree_preview::MODE_TREE_PREVIEW_OFF {
                     mode_tree_check_selected(mtd);
                 }
             }
@@ -1501,12 +2090,36 @@ pub unsafe fn mode_tree_run_command(
             if status == cmd_parse_status::CMD_PARSE_ERROR {
                 if !c.is_null() {
                     *error = (*error).to_ascii_uppercase();
-                    status_message_set!(c, -1, 1, false, "{}", _s(error));
+                    status_message_set!(c, -1, 1, false, false, "{}", _s(error));
                 }
                 free_(error);
             }
             cmdq_free_state(state);
         }
         free_(command);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lowercase_search_ignores_case() {
+        assert!(mode_tree_is_lowercase(b"beta 1-2"));
+        assert!(mode_tree_is_lowercase(b""));
+        assert!(!mode_tree_is_lowercase(b"Beta"));
+        assert!(!mode_tree_is_lowercase(b"betA"));
+    }
+
+    #[test]
+    fn find_with_and_without_case() {
+        assert!(mode_tree_find(b"Alpha Beta", b"beta", true));
+        assert!(!mode_tree_find(b"Alpha Beta", b"beta", false));
+        assert!(mode_tree_find(b"Alpha Beta", b"Beta", false));
+        assert!(!mode_tree_find(b"Alpha", b"alphabet", true));
+        // A byte which is not UTF-8 is compared as a byte.
+        assert!(mode_tree_find(b"a\xffB", b"\xffb", true));
+        assert!(!mode_tree_find(b"a\xffB", b"\xfeb", true));
     }
 }

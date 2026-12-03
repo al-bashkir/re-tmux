@@ -26,7 +26,7 @@ pub static CMD_DISPLAY_MENU_ENTRY: cmd_entry = cmd_entry {
         -1,
         Some(cmd_display_menu_args_parse),
     ),
-    usage: "[-MO] [-b border-lines] [-c target-client] [-C starting-choice] [-H selected-style] [-s style] [-S border-style] [-t target-pane][-T title] [-x position] [-y position] name key command ...",
+    usage: "[-MO] [-b border-lines] [-c target-client] [-C starting-choice] [-H selected-style] [-s style] [-S border-style] [-t target-pane] [-T title] [-x position] [-y position] name [key] [command] ...",
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
 
     flags: cmd_flag::CMD_AFTERHOOK.union(cmd_flag::CMD_CLIENT_CFLAG),
@@ -38,8 +38,8 @@ pub static CMD_DISPLAY_POPUP_ENTRY: cmd_entry = cmd_entry {
     name: "display-popup",
     alias: Some("popup"),
 
-    args: args_parse::new("Bb:Cc:d:e:Eh:s:S:t:T:w:x:y:", 0, -1, None),
-    usage: "[-BCE] [-b border-lines] [-c target-client] [-d start-directory] [-e environment] [-h height] [-s style] [-S border-style] [-t target-pane][-T title] [-w width] [-x position] [-y position] [shell-command]",
+    args: args_parse::new("Bb:Cc:d:e:Eh:kNs:S:t:T:w:x:y:", 0, -1, None),
+    usage: "[-BCEkN] [-b border-lines] [-c target-client] [-d start-directory] [-e environment] [-h height] [-s style] [-S border-style] [-t target-pane] [-T title] [-w width] [-x position] [-y position] [shell-command [argument ...]]",
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
 
     flags: cmd_flag::CMD_AFTERHOOK.union(cmd_flag::CMD_CLIENT_CFLAG),
@@ -84,7 +84,7 @@ unsafe fn cmd_display_menu_args_parse(
     type_
 }
 
-unsafe fn cmd_display_menu_get_position(
+unsafe fn cmd_display_menu_get_popup_pos(
     tc: *mut client,
     item: *mut cmdq_item,
     args: *mut args,
@@ -121,6 +121,10 @@ unsafe fn cmd_display_menu_get_position(
             format_add!(ft, "popup_mouse_x", "{}", (*event).m.x);
             format_add!(ft, "popup_mouse_y", "{}", (*event).m.y);
         }
+
+        // Position of the previous menu, for -x/-y L.
+        format_add!(ft, "popup_last_x", "{}", (*(*target).w).menu_last_px);
+        format_add!(ft, "popup_last_y", "{}", (*(*target).w).menu_last_py.wrapping_add(h));
 
         // If there are any status lines, add this window position and the
         // status line position.
@@ -198,7 +202,8 @@ unsafe fn cmd_display_menu_get_position(
             } else {
                 format_add!(ft, "popup_mouse_centre_x", "{n}");
             }
-            n = ((*event).m.y - h / 2) as i64;
+            // C does these two sums with u_int, so they wrap.
+            n = (*event).m.y.wrapping_sub(h / 2) as i64;
             if n + h as c_long >= (*tty).sy as i64 {
                 format_add!(ft, "popup_mouse_centre_y", "{}", (*tty).sy - h,);
             } else {
@@ -210,7 +215,7 @@ unsafe fn cmd_display_menu_get_position(
             } else {
                 format_add!(ft, "popup_mouse_top", "{n}");
             }
-            n = ((*event).m.y - h) as c_long;
+            n = (*event).m.y.wrapping_sub(h) as c_long;
             if n < 0 {
                 format_add!(ft, "popup_mouse_bottom", "0");
             } else {
@@ -236,9 +241,9 @@ unsafe fn cmd_display_menu_get_position(
             ft,
             "popup_pane_bottom",
             "{}",
-            top + (*wp).yoff as i32 + (*wp).sy as i32 - oy as i32,
+            top + (*wp).yoff + (*wp).sy as i32 - oy as i32,
         );
-        format_add!(ft, "popup_pane_left", "{}", (*wp).xoff - ox,);
+        format_add!(ft, "popup_pane_left", "{}", ((*wp).xoff as u32).wrapping_sub(ox),);
         n = (*wp).xoff as c_long + (*wp).sx as i64 - ox as i64 - w as i64;
         if n < 0 {
             format_add!(ft, "popup_pane_right", "0");
@@ -256,6 +261,8 @@ unsafe fn cmd_display_menu_get_position(
             xp = c!("#{popup_pane_left}");
         } else if streq_(xp, "M") {
             xp = c!("#{popup_mouse_centre_x}");
+        } else if streq_(xp, "L") {
+            xp = c!("#{popup_last_x}");
         } else if streq_(xp, "W") {
             xp = c!("#{popup_window_status_line_x}");
         }
@@ -269,7 +276,7 @@ unsafe fn cmd_display_menu_get_position(
         *px = n as u32;
         log_debug!(
             "{}: -x: {} = {} = {} (-w {})",
-            "cmd_display_menu_get_position",
+            "cmd_display_menu_get_popup_pos",
             _s(xp),
             _s(p),
             *px,
@@ -285,6 +292,8 @@ unsafe fn cmd_display_menu_get_position(
             yp = c!("#{popup_pane_bottom}");
         } else if streq_(yp, "M") {
             yp = c!("#{popup_mouse_top}");
+        } else if streq_(yp, "L") {
+            yp = c!("#{popup_last_y}");
         } else if streq_(yp, "S") {
             yp = c!("#{popup_status_line_y}");
         } else if streq_(yp, "W") {
@@ -305,7 +314,235 @@ unsafe fn cmd_display_menu_get_position(
         *py = n as u32;
         log_debug!(
             "{}: -y: {} = {} = {} (-h {})",
-            "cmd_display_menu_get_position",
+            "cmd_display_menu_get_popup_pos",
+            _s(yp),
+            _s(p),
+            *py,
+            h,
+        );
+        free_(p);
+
+        format_free(ft);
+        1
+    }
+}
+
+/// Work out the position of a menu in its window from the -x and -y arguments. The sums are done as
+/// in C: `long` is i64, `u_int` wraps.
+unsafe fn cmd_display_menu_get_menu_pos(
+    tc: *mut client,
+    item: *mut cmdq_item,
+    args: *mut args,
+    px: *mut u32,
+    py: *mut u32,
+    w: u32,
+    h: u32,
+) -> i32 {
+    unsafe {
+        let target = cmdq_get_target(item);
+        let event = cmdq_get_event(item);
+        let s = (*tc).session;
+        let wl = (*target).wl;
+        let window = (*target).w;
+        let wp = (*target).wp;
+        let mut sr = null_mut();
+        let mut ox: u32 = 0;
+        let mut oy: u32 = 0;
+        let mut sx: u32 = 0;
+        let mut sy: u32 = 0;
+        let mut mouse_x: i64 = 0;
+        let mut mouse_y: i64 = 0;
+
+        let max_x = if (*window).sx > w { ((*window).sx - w) as i64 } else { 0 };
+        let max_y = if (*window).sy > h { ((*window).sy - h) as i64 } else { 0 };
+
+        tty_window_offset(
+            &raw mut (*tc).tty,
+            &raw mut ox,
+            &raw mut oy,
+            &raw mut sx,
+            &raw mut sy,
+        );
+
+        let ft = format_create_from_target(item);
+        if (*event).m.valid {
+            let m = &(*event).m;
+            mouse_x = m.x.wrapping_add(ox) as i64;
+            if m.statusat == 0 {
+                if m.y >= m.statuslines {
+                    mouse_y = m.y.wrapping_sub(m.statuslines).wrapping_add(oy) as i64;
+                } else {
+                    mouse_y = oy as i64;
+                }
+            } else if m.statusat > 0 && m.y >= m.statusat as u32 {
+                mouse_y = oy.wrapping_add(sy).wrapping_sub(1) as i64;
+            } else {
+                mouse_y = m.y.wrapping_add(oy) as i64;
+            }
+            format_add!(ft, "popup_mouse_x", "{mouse_x}");
+            format_add!(ft, "popup_mouse_y", "{mouse_y}");
+        }
+
+        // Position of the previous menu, for -x/-y L.
+        format_add!(ft, "popup_last_x", "{}", (*window).menu_last_px);
+        format_add!(ft, "popup_last_y", "{}", (*window).menu_last_py.wrapping_add(h));
+
+        // If there are any status lines, add this window position and the status line position.
+        let lines = status_line_size(tc);
+        let position = options_get_number___::<i64>(&*(*s).options, "status-position");
+        if status_at_line(tc) != -1 && lines != 0 {
+            for line in 0..lines {
+                let ranges = &raw mut (*tc).status.entries[line as usize].ranges;
+                sr = tailq_foreach(ranges)
+                    .map(std::ptr::NonNull::as_ptr)
+                    .find(|&sr| {
+                        (*sr).type_ == style_range_type::STYLE_RANGE_WINDOW
+                            && (*sr).argument == (*wl).idx as u32
+                    })
+                    .unwrap_or(null_mut());
+                if !sr.is_null() {
+                    break;
+                }
+            }
+            if !sr.is_null() {
+                format_add!(ft, "popup_window_status_line_x", "{}", (*sr).start.wrapping_add(ox));
+                if position == 0 {
+                    format_add!(ft, "popup_window_status_line_y", "{h}");
+                } else {
+                    format_add!(ft, "popup_window_status_line_y", "{}", (*window).sy);
+                }
+            }
+            if position == 0 {
+                format_add!(ft, "popup_status_line_y", "{h}");
+            } else {
+                format_add!(ft, "popup_status_line_y", "{}", (*window).sy);
+            }
+        }
+
+        format_add!(ft, "popup_width", "{w}");
+        format_add!(ft, "popup_height", "{h}");
+
+        let mut n: i64 = ((*window).sx as i64 - 1) / 2 - (w / 2) as i64;
+        if n < 0 {
+            format_add!(ft, "popup_centre_x", "0");
+        } else {
+            format_add!(ft, "popup_centre_x", "{n}");
+        }
+        n = ((*window).sy as i64 - 1) / 2 + (h / 2) as i64;
+        if n >= (*window).sy as i64 {
+            format_add!(ft, "popup_centre_y", "{max_y}");
+        } else {
+            format_add!(ft, "popup_centre_y", "{n}");
+        }
+
+        if (*event).m.valid {
+            n = mouse_x - (w / 2) as i64;
+            if n < 0 {
+                format_add!(ft, "popup_mouse_centre_x", "0");
+            } else {
+                format_add!(ft, "popup_mouse_centre_x", "{n}");
+            }
+            n = mouse_y - (h / 2) as i64;
+            if n + h as i64 >= (*window).sy as i64 {
+                format_add!(ft, "popup_mouse_centre_y", "{max_y}");
+            } else {
+                format_add!(ft, "popup_mouse_centre_y", "{n}");
+            }
+            n = mouse_y + h as i64;
+            if n >= (*window).sy as i64 {
+                format_add!(ft, "popup_mouse_top", "{}", (*window).sy.wrapping_sub(1));
+            } else {
+                format_add!(ft, "popup_mouse_top", "{n}");
+            }
+            n = mouse_y - h as i64;
+            if n < 0 {
+                format_add!(ft, "popup_mouse_bottom", "0");
+            } else {
+                format_add!(ft, "popup_mouse_bottom", "{n}");
+            }
+        }
+
+        n = ((*wp).yoff as u32).wrapping_add(h) as i64;
+        if n >= (*window).sy as i64 {
+            format_add!(ft, "popup_pane_top", "{max_y}");
+        } else {
+            format_add!(ft, "popup_pane_top", "{n}");
+        }
+        format_add!(ft, "popup_pane_bottom", "{}", ((*wp).yoff as u32).wrapping_add((*wp).sy));
+        format_add!(ft, "popup_pane_left", "{}", (*wp).xoff as u32);
+        n = (*wp).xoff as i64 + (*wp).sx as i64 - w as i64;
+        if n < 0 {
+            format_add!(ft, "popup_pane_right", "0");
+        } else {
+            format_add!(ft, "popup_pane_right", "{n}");
+        }
+
+        // Expand horizontal position.
+        let mut xp = args_get_(args, 'x');
+        if xp.is_null() || streq_(xp, "C") {
+            xp = c!("#{popup_centre_x}");
+        } else if streq_(xp, "R") {
+            xp = c!("#{popup_pane_right}");
+        } else if streq_(xp, "P") {
+            xp = c!("#{popup_pane_left}");
+        } else if streq_(xp, "M") {
+            xp = c!("#{popup_mouse_centre_x}");
+        } else if streq_(xp, "L") {
+            xp = c!("#{popup_last_x}");
+        } else if streq_(xp, "W") {
+            xp = c!("#{popup_window_status_line_x}");
+        }
+        let p = format_expand(ft, xp);
+        n = strtol(p, null_mut(), 10);
+        if n < 0 {
+            n = 0;
+        }
+        if n > max_x {
+            n = max_x;
+        }
+        *px = n as u32;
+        log_debug!(
+            "{}: -x: {} = {} = {} (-w {})",
+            "cmd_display_menu_get_menu_pos",
+            _s(xp),
+            _s(p),
+            *px,
+            w,
+        );
+        free_(p);
+
+        // Expand vertical position.
+        let mut yp = args_get_(args, 'y');
+        if yp.is_null() || streq_(yp, "C") {
+            yp = c!("#{popup_centre_y}");
+        } else if streq_(yp, "P") {
+            yp = c!("#{popup_pane_bottom}");
+        } else if streq_(yp, "M") {
+            yp = c!("#{popup_mouse_top}");
+        } else if streq_(yp, "L") {
+            yp = c!("#{popup_last_y}");
+        } else if streq_(yp, "S") {
+            yp = c!("#{popup_status_line_y}");
+        } else if streq_(yp, "W") {
+            yp = c!("#{popup_window_status_line_y}");
+        }
+        let p = format_expand(ft, yp);
+        n = strtol(p, null_mut(), 10);
+        if n < h as i64 {
+            n = 0;
+        } else {
+            n -= h as i64;
+        }
+        if n < 0 {
+            n = 0;
+        }
+        if n > max_y {
+            n = max_y;
+        }
+        *py = n as u32;
+        log_debug!(
+            "{}: -y: {} = {} = {} (-h {})",
+            "cmd_display_menu_get_menu_pos",
             _s(yp),
             _s(p),
             *py,
@@ -328,7 +565,7 @@ unsafe fn cmd_display_menu_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         let style = args_get_(args, 's');
         let border_style = args_get_(args, 'S');
         let selected_style = args_get_(args, 'H');
-        let lines = box_lines::BOX_LINES_DEFAULT;
+        let mut lines = box_lines::BOX_LINES_DEFAULT;
 
         let mut cause = null_mut();
         let mut flags = menu_flags::empty();
@@ -337,10 +574,6 @@ unsafe fn cmd_display_menu_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         let mut py: u32 = 0;
         let count = args_count(args);
         let o = (*(*(*(*target).s).curw).window).options;
-
-        if (*tc).overlay_draw.is_some() {
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
 
         if args_has(args, 'C') {
             if streq_(args_get(args, b'C'), "-") {
@@ -398,7 +631,7 @@ unsafe fn cmd_display_menu_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
             menu_free(menu);
             return cmd_retval::CMD_RETURN_NORMAL;
         }
-        if cmd_display_menu_get_position(
+        if cmd_display_menu_get_menu_pos(
             tc,
             item,
             args,
@@ -415,9 +648,13 @@ unsafe fn cmd_display_menu_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         let value = args_get_(args, 'b');
         if !value.is_null() {
             let oe = options_get(&mut *o, "menu-border-lines");
-            if let Err(cause) = options_find_choice(options_table_entry(oe), value) {
-                cmdq_error!(item, "menu-border-lines {}", cause.to_str().unwrap());
-                return cmd_retval::CMD_RETURN_ERROR;
+            match options_find_choice(options_table_entry(oe), value) {
+                Ok(ok) => lines = box_lines::try_from(ok).unwrap(),
+                Err(cause) => {
+                    cmdq_error!(item, "menu-border-lines {}", cause.to_str().unwrap());
+                    menu_free(menu);
+                    return cmd_retval::CMD_RETURN_ERROR;
+                }
             }
         }
 
@@ -444,9 +681,10 @@ unsafe fn cmd_display_menu_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
             null_mut(),
         ) != 0
         {
+            menu_free(menu);
             return cmd_retval::CMD_RETURN_NORMAL;
         }
-        cmd_retval::CMD_RETURN_WAIT
+        cmd_retval::CMD_RETURN_NORMAL
     }
 }
 
@@ -467,60 +705,103 @@ unsafe fn cmd_display_popup_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
         let count = args_count(args);
         let mut env = null_mut();
         let o = (*(*(*s).curw).window).options;
+        let modify = popup_present(tc);
+        let mut cwd = null_mut();
+        let mut argv = null_mut();
+        let mut shellcmd = null();
+        let mut h: u32 = 0;
+        let mut w: u32 = 0;
 
         if args_has(args, 'C') {
             server_client_clear_overlay(tc);
             return cmd_retval::CMD_RETURN_NORMAL;
         }
-        if (*tc).overlay_draw.is_some() {
+        if (*tc).flags.intersects(client_flag::CONTROL) {
+            return cmd_retval::CMD_RETURN_NORMAL;
+        }
+        if !modify && (*tc).overlay_draw.is_some() {
             return cmd_retval::CMD_RETURN_NORMAL;
         }
 
-        let mut h: u32 = (*tty).sy / 2;
-        if args_has(args, 'h') {
-            h = args_percentage(
-                args,
-                b'h',
-                1,
-                (*tty).sy as i64,
-                (*tty).sy as i64,
-                &raw mut cause,
-            ) as u32;
-            if !cause.is_null() {
-                cmdq_error!(item, "height {}", _s(cause));
-                free_(cause);
-                return cmd_retval::CMD_RETURN_ERROR;
+        if !modify {
+            h = (*tty).sy / 2;
+            if args_has(args, 'h') {
+                h = args_percentage(
+                    args,
+                    b'h',
+                    1,
+                    (*tty).sy as i64,
+                    (*tty).sy as i64,
+                    &raw mut cause,
+                ) as u32;
+                if !cause.is_null() {
+                    cmdq_error!(item, "height {}", _s(cause));
+                    free_(cause);
+                    return cmd_retval::CMD_RETURN_ERROR;
+                }
+            }
+
+            w = (*tty).sx / 2;
+            if args_has(args, 'w') {
+                w = args_percentage(
+                    args,
+                    b'w',
+                    1,
+                    (*tty).sx as i64,
+                    (*tty).sx as i64,
+                    &raw mut cause,
+                ) as u32;
+                if !cause.is_null() {
+                    cmdq_error!(item, "width {}", _s(cause));
+                    free_(cause);
+                    return cmd_retval::CMD_RETURN_ERROR;
+                }
+            }
+
+            if w > (*tty).sx {
+                w = (*tty).sx;
+            }
+            if h > (*tty).sy {
+                h = (*tty).sy;
+            }
+            if cmd_display_menu_get_popup_pos(tc, item, args, &raw mut px, &raw mut py, w, h) == 0 {
+                return cmd_retval::CMD_RETURN_NORMAL;
+            }
+
+            let value = args_get(args, b'd');
+            cwd = if !value.is_null() {
+                format_single_from_target(item, value)
+            } else {
+                xstrdup(server_client_get_cwd(tc, s)).as_ptr()
+            };
+            if count == 0 {
+                shellcmd = options_get_string_((*s).options, "default-command");
+            } else if count == 1 {
+                shellcmd = args_string(args, 0);
+            }
+
+            if count <= 1 && (shellcmd.is_null() || *shellcmd == b'\0') {
+                shellcmd = null_mut();
+                let mut shell = options_get_string_((*s).options, "default-shell");
+                if !checkshell_(shell) {
+                    shell = _PATH_BSHELL;
+                }
+                cmd_append_argv(&raw mut argc, &raw mut argv, shell);
+            } else {
+                args_to_vector(args, &raw mut argc, &raw mut argv);
+            }
+
+            if args_has(args, 'e') {
+                env = environ_create().as_ptr();
+                let mut av = args_first_value(args, b'e');
+                while !av.is_null() {
+                    environ_put(env, (*av).union_.string, environ_flags::empty());
+                    av = args_next_value(av);
+                }
             }
         }
 
-        let mut w = (*tty).sx / 2;
-        if args_has(args, 'w') {
-            w = args_percentage(
-                args,
-                b'w',
-                1,
-                (*tty).sx as i64,
-                (*tty).sx as i64,
-                &raw mut cause,
-            ) as u32;
-            if !cause.is_null() {
-                cmdq_error!(item, "width {}", _s(cause));
-                free_(cause);
-                return cmd_retval::CMD_RETURN_ERROR;
-            }
-        }
-
-        if w > (*tty).sx {
-            w = (*tty).sx;
-        }
-        if h > (*tty).sy {
-            h = (*tty).sy;
-        }
-        if cmd_display_menu_get_position(tc, item, args, &raw mut px, &raw mut py, w, h) == 0 {
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-
-        let mut value = args_get(args, b'b');
+        let value = args_get(args, b'b');
         if args_has(args, 'B') {
             lines = box_lines::BOX_LINES_NONE as i32;
         } else if !value.is_null() {
@@ -529,44 +810,14 @@ unsafe fn cmd_display_popup_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
                 Ok(ok) => ok,
                 Err(cause) => {
                     cmdq_error!(item, "popup-border-lines {}", cause.to_str().unwrap());
+                    cmd_free_argv(argc, argv);
+                    if !env.is_null() {
+                        environ_free(env);
+                    }
+                    free_(cwd);
                     return cmd_retval::CMD_RETURN_ERROR;
                 }
             };
-        }
-
-        value = args_get(args, b'd');
-        let cwd = if !value.is_null() {
-            format_single_from_target(item, value)
-        } else {
-            xstrdup(server_client_get_cwd(tc, s)).as_ptr()
-        };
-        let mut shellcmd = null();
-        if count == 0 {
-            shellcmd = options_get_string_((*s).options, "default-command");
-        } else if count == 1 {
-            shellcmd = args_string(args, 0);
-        }
-
-        let mut argv = null_mut();
-
-        if count <= 1 && (shellcmd.is_null() || *shellcmd == b'\0') {
-            shellcmd = null_mut();
-            let mut shell = options_get_string_((*s).options, "default-shell");
-            if !checkshell_(shell) {
-                shell = _PATH_BSHELL;
-            }
-            cmd_append_argv(&raw mut argc, &raw mut argv, shell);
-        } else {
-            args_to_vector(args, &raw mut argc, &raw mut argv);
-        }
-
-        if args_has(args, 'e') {
-            env = environ_create().as_ptr();
-            let mut av = args_first_value(args, b'e');
-            while !av.is_null() {
-                environ_put(env, (*av).union_.string, environ_flags::empty());
-                av = args_next_value(av);
-            }
         }
 
         let title = if args_has(args, 'T') {
@@ -574,14 +825,35 @@ unsafe fn cmd_display_popup_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
         } else {
             xstrdup_(c"").as_ptr()
         };
-        let mut flags = popup_flag::empty();
+
+        // None leaves the flags of the popup as they are, when it is modified.
+        let mut flags = None;
+        if args_has(args, 'N') || !modify {
+            flags = Some(popup_flag::empty());
+        }
         if args_has_count(args, b'E') > 1 {
-            flags |= popup_flag::POPUP_CLOSEEXITZERO;
+            *flags.get_or_insert(popup_flag::empty()) |= popup_flag::POPUP_CLOSEEXITZERO;
         } else if args_has(args, 'E') {
-            flags |= popup_flag::POPUP_CLOSEEXIT;
+            *flags.get_or_insert(popup_flag::empty()) |= popup_flag::POPUP_CLOSEEXIT;
+        }
+        if args_has(args, 'k') {
+            *flags.get_or_insert(popup_flag::empty()) |= popup_flag::POPUP_CLOSEANYKEY;
+        }
+
+        if modify {
+            popup_modify(
+                tc,
+                title,
+                style,
+                border_style,
+                box_lines::try_from(lines).unwrap(),
+                flags,
+            );
+            free_(title);
+            return cmd_retval::CMD_RETURN_NORMAL;
         }
         if popup_display(
-            flags,
+            flags.unwrap_or_else(popup_flag::empty),
             box_lines::try_from(lines).unwrap(),
             item,
             px,

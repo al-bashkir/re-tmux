@@ -19,8 +19,8 @@ pub static CMD_CAPTURE_PANE_ENTRY: cmd_entry = cmd_entry {
     name: "capture-pane",
     alias: Some("capturep"),
 
-    args: args_parse::new("ab:CeE:JNpPqS:Tt:", 0, 0, None),
-    usage: "[-aCeJNpPqT] [-b buffer-name] [-E end-line] [-S start-line] [-t target-pane]",
+    args: args_parse::new("ab:CeE:FHIJLMNpPqRS:Tt:", 0, 0, None),
+    usage: "[-aCeFHIJLMNpPqRT] [-b buffer-name] [-E end-line] [-S start-line] [-t target-pane]",
 
     source: cmd_entry_flag::zeroed(),
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
@@ -61,6 +61,119 @@ unsafe fn cmd_capture_pane_append(
     }
 }
 
+/// One cell of the raw grid output.
+unsafe fn cmd_capture_pane_cell(s: *mut screen, xx: u32, yy: u32) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+
+    unsafe {
+        let gd = (*s).grid;
+        let mut gc: grid_cell = zeroed();
+        grid_get_cell(gd, xx, yy, &raw mut gc);
+
+        // The data stops at a NUL byte, as a C string would.
+        let data = gc.data.initialized_slice();
+        let data = &data[..data.iter().position(|&b| b == 0).unwrap_or(data.len())];
+        let mut vis = Vec::new();
+        utf8_strvis_(
+            &mut vis,
+            data.as_ptr(),
+            data.len(),
+            vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE | vis_flags::VIS_TAB | vis_flags::VIS_NL,
+        );
+
+        let mut uri: *const u8 = null();
+        let mut iid: *const u8 = null();
+        let (link, linkid) = if gc.link != 0
+            && !(*s).hyperlinks.is_null()
+            && hyperlinks_get((*s).hyperlinks, gc.link, &raw mut uri, &raw mut iid, null_mut())
+        {
+            let linkid = if !iid.is_null() && *iid != b'\0' {
+                cstr_to_os(iid).as_bytes().to_vec()
+            } else {
+                b"NONE".to_vec()
+            };
+            (cstr_to_os(uri).as_bytes().to_vec(), linkid)
+        } else {
+            (b"NONE".to_vec(), b"NONE".to_vec())
+        };
+
+        let mut flags = gc.flags;
+        if gc.fg & COLOUR_FLAG_256 != 0 {
+            flags |= grid_flag::FG256;
+        }
+        if gc.bg & COLOUR_FLAG_256 != 0 {
+            flags |= grid_flag::BG256;
+        }
+
+        let mut line = format!(
+            "\t\tC {yy},{xx} data=({},{},",
+            gc.data.width, gc.data.size
+        )
+        .into_bytes();
+        line.extend_from_slice(&vis);
+        line.extend_from_slice(
+            format!(
+                ") flags={}[{:x}] attr={}[{:x}] fg={}[{:x}] bg={}[{:x}] us={}[{:x}] link=",
+                grid_cell_flags_string(flags),
+                flags.bits(),
+                grid_cell_attr_string(gc.attr),
+                gc.attr.bits(),
+                colour_tostring(gc.fg),
+                gc.fg,
+                colour_tostring(gc.bg),
+                gc.bg,
+                colour_tostring(gc.us),
+                gc.us,
+            )
+            .as_bytes(),
+        );
+        line.extend_from_slice(&link);
+        line.extend_from_slice(b" linkid=");
+        line.extend_from_slice(&linkid);
+        line.push(b'\n');
+        line
+    }
+}
+
+/// The raw grid of a pane, for debugging and regression tests.
+unsafe fn cmd_capture_pane_grid(wp: *mut window_pane, len: *mut usize) -> *mut u8 {
+    unsafe {
+        let s = &raw mut (*wp).base;
+        let gd = (*s).grid;
+        let mut buf = xstrdup(c!("")).as_ptr();
+
+        let line = format!("G {}x{} ({}/{})\n", (*gd).sx, (*gd).sy, (*gd).hsize, (*gd).hlimit);
+        buf = cmd_capture_pane_append(buf, len, line.as_bytes().as_ptr(), line.len());
+
+        for yy in 0..(*gd).hsize + (*gd).sy {
+            let gl = grid_get_line(gd, yy);
+            let p = if yy < (*gd).hsize { "-".to_string() } else { (yy - (*gd).hsize).to_string() };
+            let od = (*gl).osc133_data;
+            let mut line = format!(
+                "\tL {yy} ({p}) flags={}[{:x}] {}/{}",
+                grid_line_flags_string((*gl).flags),
+                (*gl).flags.bits(),
+                (*gl).cellused,
+                (*gl).cellsize,
+            );
+            if (*gl).flags.intersects(grid_line_flag::OSC133_FLAGS) {
+                line.push_str(&format!(
+                    " osc133={},{},{},{},{}",
+                    od.prompt_col, od.cmd_col, od.out_start_col, od.out_end_col, od.exit_status
+                ));
+            }
+            line.push('\n');
+            buf = cmd_capture_pane_append(buf, len, line.as_bytes().as_ptr(), line.len());
+
+            for xx in 0..(*gd).sx {
+                let line = cmd_capture_pane_cell(s, xx, yy);
+                buf = cmd_capture_pane_append(buf, len, line.as_ptr(), line.len());
+            }
+        }
+        buf
+    }
+}
+
 unsafe fn cmd_capture_pane_pending(
     args: *mut args,
     wp: *const window_pane,
@@ -96,6 +209,50 @@ unsafe fn cmd_capture_pane_pending(
     }
 }
 
+/// The distinct hyperlinks of the cells of a line, as text separated by blanks. `links` has the ones
+/// found on the lines before, so that each is shown once.
+unsafe fn cmd_capture_pane_hyperlinks(
+    gd: *mut grid,
+    s: *mut screen,
+    py: u32,
+    links: &mut Vec<u32>,
+    len: *mut usize,
+) -> *mut u8 {
+    unsafe {
+        let gl = grid_peek_line(gd, py);
+        let mut gc: grid_cell = zeroed();
+        let mut uri: *const u8 = null();
+        let mut line = xstrdup(c!("")).as_ptr();
+
+        *len = 0;
+
+        if (*s).hyperlinks.is_null() || !(*gl).flags.intersects(grid_line_flag::HYPERLINK) {
+            return line;
+        }
+
+        for i in 0..(*gl).cellused as u32 {
+            grid_get_cell(gd, i, py, &raw mut gc);
+            if gc.link == 0 || links.contains(&gc.link) {
+                continue;
+            }
+            if !hyperlinks_get((*s).hyperlinks, gc.link, &raw mut uri, null_mut(), null_mut()) {
+                continue;
+            }
+
+            if links.len() as u32 == (*gd).sx {
+                break;
+            }
+            links.push(gc.link);
+
+            if *len != 0 {
+                line = cmd_capture_pane_append(line, len, c!(" "), 1);
+            }
+            line = cmd_capture_pane_append(line, len, uri, strlen(uri));
+        }
+        line
+    }
+}
+
 unsafe fn cmd_capture_pane_history(
     args: *mut args,
     item: *mut cmdq_item,
@@ -104,6 +261,7 @@ unsafe fn cmd_capture_pane_history(
 ) -> *mut u8 {
     unsafe {
         let gd: *mut grid;
+        let s: *mut screen;
         let mut gl: *const grid_line;
         let mut gc: *mut grid_cell = null_mut();
         let mut n;
@@ -114,7 +272,7 @@ unsafe fn cmd_capture_pane_history(
         let mut cause: *mut u8 = null_mut();
         let mut line: *mut u8;
 
-        let mut linelen: usize;
+        let mut linelen: usize = 0;
 
         let sx = screen_size_x(&raw mut (*wp).base);
         if args_has(args, 'a') {
@@ -126,7 +284,20 @@ unsafe fn cmd_capture_pane_history(
                 }
                 return xstrdup(c!("")).as_ptr();
             }
+            s = &raw mut (*wp).base;
+        } else if args_has(args, 'M') {
+            let wme = tailq_first(&raw mut (*wp).modes);
+            if !wme.is_null()
+                && let Some(get_screen) = (*(*wme).mode).get_screen
+            {
+                s = get_screen(wme);
+                gd = (*s).grid;
+            } else {
+                s = &raw mut (*wp).base;
+                gd = (*wp).base.grid;
+            }
         } else {
+            s = &raw mut (*wp).base;
             gd = (*wp).base.grid;
         }
 
@@ -149,7 +320,8 @@ unsafe fn cmd_capture_pane_history(
             } else if n < 0 && (-n) as u32 > (*gd).hsize {
                 top = 0;
             } else {
-                top = (*gd).hsize + n as u32;
+                // Signed, as C: n may be negative down to -hsize.
+                top = ((*gd).hsize as i64 + n) as u32;
             }
             if top > (*gd).hsize + (*gd).sy - 1 {
                 top = (*gd).hsize + (*gd).sy - 1;
@@ -174,7 +346,7 @@ unsafe fn cmd_capture_pane_history(
             } else if n < 0 && (-n) as u32 > (*gd).hsize {
                 bottom = 0;
             } else {
-                bottom = (*gd).hsize + n as u32;
+                bottom = ((*gd).hsize as i64 + n) as u32;
             }
             if bottom > (*gd).hsize + (*gd).sy - 1 {
                 bottom = (*gd).hsize + (*gd).sy - 1;
@@ -201,20 +373,68 @@ unsafe fn cmd_capture_pane_history(
             flags |= grid_string_flags::GRID_STRING_TRIM_SPACES;
         }
 
+        let number_lines = args_has(args, 'L');
+        let show_flags = args_has(args, 'F');
+        let show_time = args_has(args, 'I');
+        let hyperlinks = args_has(args, 'H');
+        let mut links: Vec<u32> = Vec::new();
+
         let mut buf = null_mut();
         for i in top..=bottom {
-            line = grid_string_cells(gd, 0, i, sx, &raw mut gc, flags, (*wp).screen);
-            linelen = strlen(line);
-
-            buf = cmd_capture_pane_append(buf, len, line, linelen);
+            if hyperlinks {
+                line = cmd_capture_pane_hyperlinks(gd, s, i, &mut links, &raw mut linelen);
+            } else {
+                line = grid_string_cells(gd, 0, i, sx, &raw mut gc, flags, s);
+                linelen = strlen(line);
+            }
+            if hyperlinks && linelen == 0 {
+                free_(line);
+                continue;
+            }
 
             gl = grid_peek_line(gd, i);
+
+            if number_lines {
+                // Lines of the history are negative.
+                let n = i as i32 - (*gd).hsize as i32;
+                let b = format!("{n} ");
+                buf = cmd_capture_pane_append(buf, len, b.as_bytes().as_ptr(), b.len());
+            }
+            if show_time {
+                let b = format!("{} ", grid_line_time(gl) as u64);
+                buf = cmd_capture_pane_append(buf, len, b.as_bytes().as_ptr(), b.len());
+            }
+            if show_flags {
+                let mut b = String::new();
+                for (flag, c) in [
+                    (grid_line_flag::DEAD, 'D'),
+                    (grid_line_flag::HYPERLINK, 'H'),
+                    (grid_line_flag::START_OUTPUT, 'O'),
+                    (grid_line_flag::START_PROMPT, 'P'),
+                    (grid_line_flag::WRAPPED, 'W'),
+                    (grid_line_flag::EXTENDED, 'X'),
+                ] {
+                    if (*gl).flags.intersects(flag) {
+                        b.push(c);
+                    }
+                }
+                if b.is_empty() {
+                    b.push('-');
+                }
+                b.push(' ');
+                buf = cmd_capture_pane_append(buf, len, b.as_bytes().as_ptr(), b.len());
+            }
+            buf = cmd_capture_pane_append(buf, len, line, linelen);
+
             if !join_lines || !(*gl).flags.intersects(grid_line_flag::WRAPPED) {
                 *buf.add(*len) = b'\n' as _;
                 (*len) += 1;
             }
 
             free_(line);
+        }
+        if buf.is_null() {
+            buf = xstrdup(c!("")).as_ptr();
         }
         buf
     }
@@ -232,11 +452,14 @@ unsafe fn cmd_capture_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
             if args_has(args, 'H') {
                 screen_reset_hyperlinks((*wp).screen);
             }
+            server_redraw_window((*wp).window);
             return cmd_retval::CMD_RETURN_NORMAL;
         }
 
         let mut len = 0;
-        let buf = if args_has(args, 'P') {
+        let buf = if args_has(args, 'R') {
+            cmd_capture_pane_grid(wp, &raw mut len)
+        } else if args_has(args, 'P') && !args_has(args, 'H') {
             cmd_capture_pane_pending(args, wp, &raw mut len)
         } else {
             cmd_capture_pane_history(args, item, wp, &raw mut len)
@@ -259,8 +482,8 @@ unsafe fn cmd_capture_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
                 }
                 file_print_buffer(c, buf as _, len);
                 file_print!(c, "\n");
-                free_(buf);
             }
+            free_(buf);
         } else {
             let mut bufname = None;
             let mut cause = null_mut();

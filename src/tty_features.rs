@@ -62,7 +62,7 @@ static TTY_FEATURE_CLIPBOARD: tty_feature = tty_feature::new(
 /// Terminal supports OSC 8 hyperlinks.
 // tmux gates this on ncurses > 5.8 for the %l operator; terminfo-lean has it.
 static TTY_FEATURE_HYPERLINKS_CAPABILITIES: &[&str] =
-    &["*:Hls=\\E]8;%?%p1%l%tid=%p1%s%;;%p2%s\\E\\\\"];
+    &["Hls=\\E]8;%?%p1%l%tid=%p1%s%;;%p2%s\\E\\\\"];
 static TTY_FEATURE_HYPERLINKS: tty_feature = tty_feature::new(
     "hyperlinks",
     TTY_FEATURE_HYPERLINKS_CAPABILITIES,
@@ -131,12 +131,20 @@ static TTY_FEATURE_FOCUS_CAPABILITIES: &[&str] = &["Enfcs=\\E[?1004h", "Dsfcs=\\
 static TTY_FEATURE_FOCUS: tty_feature =
     tty_feature::new("focus", TTY_FEATURE_FOCUS_CAPABILITIES, term_flags::empty());
 
+/// Terminal supports application escape key mode.
+static TTY_FEATURE_APPESC_CAPABILITIES: &[&str] = &["Enesc=\\E[?7727h", "Dsesc=\\E[?7727l"];
+static TTY_FEATURE_APPESC: tty_feature = tty_feature::new(
+    "appesc",
+    TTY_FEATURE_APPESC_CAPABILITIES,
+    term_flags::empty(),
+);
+
 /// Terminal supports cursor styles.
 static TTY_FEATURE_CSTYLE_CAPABILITIES: &[&str] = &["Ss=\\E[%p1%d q", "Se=\\E[2 q"];
 static TTY_FEATURE_CSTYLE: tty_feature = tty_feature::new(
     "cstyle",
     TTY_FEATURE_CSTYLE_CAPABILITIES,
-    term_flags::empty(),
+    term_flags::TERM_NOREPLACE,
 );
 
 /// Terminal supports cursor colours.
@@ -214,9 +222,21 @@ static TTY_FEATURE_SIXEL: tty_feature = tty_feature::new(
     term_flags::TERM_SIXEL,
 );
 
+/// Terminal supports the OSC 9;4 progress bar.
+static TTY_FEATURE_PROGRESSBAR_CAPABILITIES: &[&str] = &["Spb=\\E]9;4;%p1%d;%p2%d\\E\\\\"];
+static TTY_FEATURE_PROGRESSBAR: tty_feature = tty_feature::new(
+    "progressbar",
+    TTY_FEATURE_PROGRESSBAR_CAPABILITIES,
+    term_flags::empty(),
+);
+
+/// Terminal supports UTF-8.
+static TTY_FEATURE_UTF8: tty_feature = tty_feature::new("utf8", &[], term_flags::empty());
+
 /// Available terminal features.
-static TTY_FEATURES: [&tty_feature; 20] = [
+static TTY_FEATURES: [&tty_feature; 23] = [
     &TTY_FEATURE_256,
+    &TTY_FEATURE_APPESC,
     &TTY_FEATURE_BPASTE,
     &TTY_FEATURE_CCOLOUR,
     &TTY_FEATURE_CLIPBOARD,
@@ -229,6 +249,7 @@ static TTY_FEATURES: [&tty_feature; 20] = [
     &TTY_FEATURE_MOUSE,
     &TTY_FEATURE_OSC7,
     &TTY_FEATURE_OVERLINE,
+    &TTY_FEATURE_PROGRESSBAR,
     &TTY_FEATURE_RECTFILL,
     &TTY_FEATURE_RGB,
     &TTY_FEATURE_SIXEL,
@@ -236,9 +257,29 @@ static TTY_FEATURES: [&tty_feature; 20] = [
     &TTY_FEATURE_SYNC,
     &TTY_FEATURE_TITLE,
     &TTY_FEATURE_USSTYLE,
+    &TTY_FEATURE_UTF8,
 ];
 
-pub unsafe fn tty_add_features(feat: *mut i32, s: &str, separators: *const u8) {
+/// Parse features for a client.
+pub unsafe fn tty_parse_client_features(c: *mut client, s: &str, sep: *const u8) {
+    unsafe {
+        tty_parse_features(
+            s,
+            sep,
+            &raw mut (*c).term_features,
+            &raw mut (*c).term_nofeatures,
+        );
+    }
+}
+
+/// Parse a features list: a name ending in `@` is removed from `enabled` and added to
+/// `disabled` (when there is one); a feature in `disabled` is not added.
+pub unsafe fn tty_parse_features(
+    s: &str,
+    sep: *const u8,
+    enabled: *mut i32,
+    disabled: *mut i32,
+) {
     unsafe {
         log_debug!("adding terminal features {}", s);
 
@@ -247,9 +288,13 @@ pub unsafe fn tty_add_features(feat: *mut i32, s: &str, separators: *const u8) {
         let mut next;
 
         while {
-            next = strsep(&raw mut loop_, separators);
+            next = strsep(&raw mut loop_, sep);
             !next.is_null()
         } {
+            let remove = *next != b'\0' && *next.add(strlen(next) - 1) == b'@';
+            if remove {
+                *next.add(strlen(next) - 1) = b'\0';
+            }
             let Some(i) = TTY_FEATURES
                 .iter()
                 .position(|tf| libc::strcaseeq_(next, tf.name))
@@ -259,9 +304,20 @@ pub unsafe fn tty_add_features(feat: *mut i32, s: &str, separators: *const u8) {
             };
 
             let tf = TTY_FEATURES[i];
-            if !(*feat) & (1 << i) != 0 {
+            if remove {
+                log_debug!("removing terminal feature: {}", tf.name);
+                *enabled &= !(1 << i);
+                if !disabled.is_null() {
+                    *disabled |= 1 << i;
+                }
+                continue;
+            }
+            if !disabled.is_null() && *disabled & (1 << i) != 0 {
+                continue;
+            }
+            if !(*enabled) & (1 << i) != 0 {
                 log_debug!("adding terminal feature: {}", tf.name);
-                (*feat) |= 1 << i;
+                (*enabled) |= 1 << i;
             }
         }
         free_(copy);
@@ -291,36 +347,79 @@ pub unsafe fn tty_get_features(feat: i32) -> *const u8 {
     }
 }
 
-pub unsafe fn tty_apply_features(term: *mut tty_term, feat: i32) -> bool {
-    if feat == 0 {
-        return false;
-    }
-
+/// Does the terminal have the feature `name`: either the feature flag is set, or all the
+/// capabilities of the feature are there. An unknown name is not present (C compares with the
+/// last feature in that case, because it tests `tf == NULL` after a loop that sets `tf` each time).
+pub unsafe fn tty_feature_present(term: *mut tty_term, name: &str) -> bool {
     unsafe {
+        if name == "utf8" {
+            return (*(*(*term).tty).client)
+                .flags
+                .intersects(client_flag::UTF8);
+        }
+
+        let Some((i, tf)) = TTY_FEATURES
+            .iter()
+            .copied()
+            .enumerate()
+            .find(|(_, tf)| tf.name == name)
+        else {
+            return false;
+        };
+
+        if (*term).applied_features & (1 << i) != 0 {
+            return true;
+        }
+
+        // We don't just have the feature flag set. Check if the capabilities supported by the
+        // client are actually set instead.
+        if tf.capabilities.is_empty() || name == "ignorefkeys" {
+            return false;
+        }
+        if !tf.flags.is_empty() && !(*term).flags.contains(tf.flags) {
+            return false;
+        }
+        tf.capabilities.iter().all(|capability| {
+            let capability = capability.split('=').next().unwrap_or_default();
+            tty_term_has_name(term, capability)
+        })
+    }
+}
+
+pub unsafe fn tty_apply_features(term: *mut tty_term) -> bool {
+    unsafe {
+        let c = (*(*term).tty).client;
+        let feat = (*c).term_features & !(*c).term_nofeatures;
+        if feat == 0 {
+            return false;
+        }
         log_debug!("applying terminal features: {}", _s(tty_get_features(feat)));
 
         for (i, tf) in TTY_FEATURES.iter().copied().enumerate() {
-            if ((*term).features & (1 << i) != 0) || (!feat & (1 << i)) != 0 {
+            if ((*term).applied_features & (1 << i) != 0) || (!feat & (1 << i)) != 0 {
                 continue;
             }
 
             log_debug!("applying terminal feature: {}", tf.name);
             for capability in tf.capabilities {
                 log_debug!("adding capability: {}", capability);
-                tty_term_apply(term, capability, 1);
+                tty_term_apply(term, capability, 1, tf.flags);
             }
-            (*term).flags |= tf.flags;
+            (*term).flags |= tf.flags & !term_flags::TERM_NOREPLACE;
+            if std::ptr::eq(tf, &TTY_FEATURE_UTF8) {
+                (*c).flags |= client_flag::UTF8;
+            }
         }
-        if ((*term).features | feat) == (*term).features {
+        if ((*term).applied_features | feat) == (*term).applied_features {
             return false;
         }
-        (*term).features |= feat;
+        (*term).applied_features |= feat;
     }
 
     true
 }
 
-pub unsafe fn tty_default_features(feat: *mut i32, name: *const u8, version: u32) {
+pub unsafe fn tty_default_features(c: *mut client, name: *const u8, version: u32) {
     struct entry {
         name: &'static CStr,
         version: u32,
@@ -335,10 +434,14 @@ pub unsafe fn tty_default_features(feat: *mut i32, name: *const u8, version: u32
     // TODO note version isn't init in the C code
     #[rustfmt::skip]
     static TABLE: &[entry] = &[
-        entry { name: c"mintty", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,margins,overline,usstyle"), version: 0, },
-        entry { name: c"tmux", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,focus,overline,usstyle,hyperlinks"), version: 0, },
+        entry { name: c"mintty", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",appesc,ccolour,cstyle,extkeys,margins,overline,usstyle"), version: 0, },
+        entry { name: c"tmux", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,focus,overline,usstyle,hyperlinks,progressbar"), version: 0, },
         entry { name: c"rxvt-unicode", features: "256,bpaste,ccolour,cstyle,mouse,title,ignorefkeys", version: 0, },
-        entry { name: c"iTerm2", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",cstyle,extkeys,margins,usstyle,sync,osc7,hyperlinks"), version: 0, },
+        entry { name: c"iTerm2", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",cstyle,extkeys,margins,usstyle,sync,osc7,hyperlinks,progressbar"), version: 0, },
+        entry { name: c"foot", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,usstyle,sync,osc7,hyperlinks"), version: 0, },
+        entry { name: c"WezTerm", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,focus,hyperlinks,margins,usstyle"), version: 0, },
+        entry { name: c"ghostty", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,focus,margins,overline,hyperlinks,osc7,sync,usstyle,progressbar"), version: 0, },
+        entry { name: c"Rio", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,focus,overline,hyperlinks,osc7,sync,usstyle,progressbar"), version: 0, },
         // xterm also supports DECSLRM and DECFRA, but they can be
         // disabled so not set it here - they will be added if
         // secondary DA shows VT420.
@@ -353,7 +456,127 @@ pub unsafe fn tty_default_features(feat: *mut i32, name: *const u8, version: u32
             if version != 0 && version < e.version {
                 continue;
             }
-            tty_add_features(feat, e.features, c!(","));
+            tty_parse_client_features(c, e.features, c!(","));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // tty_get_features writes a static buffer: one test at a time.
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn default_features(name: &str) -> String {
+        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let name = std::ffi::CString::new(name).unwrap();
+        // SAFETY: a zeroed client has no features; name is a NUL-terminated string.
+        unsafe {
+            let mut c: client = zeroed();
+            tty_default_features(&raw mut c, name.as_ptr().cast(), 0);
+            _s(tty_get_features(c.term_features)).to_string()
+        }
+    }
+
+    fn parse(sep: &CStr, lists: &[&str]) -> (String, String) {
+        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: a zeroed client has no features; sep is a NUL-terminated string.
+        unsafe {
+            let mut c: client = zeroed();
+            for list in lists {
+                tty_parse_client_features(&raw mut c, list, sep.as_ptr().cast());
+            }
+            (
+                _s(tty_get_features(c.term_features)).to_string(),
+                _s(tty_get_features(c.term_nofeatures)).to_string(),
+            )
+        }
+    }
+
+    #[test]
+    fn at_suffix_removes_and_blocks_a_feature() {
+        let (on, off) = parse(c":", &["mouse:sync", "sync@:title"]);
+        assert_eq!(on, "mouse,title");
+        assert_eq!(off, "sync");
+        // A disabled feature is not added again, also with another case.
+        let (on, off) = parse(c":", &["MOUSE@", "mouse:sync"]);
+        assert_eq!(on, "sync");
+        assert_eq!(off, "mouse");
+    }
+
+    #[test]
+    fn unknown_feature_ends_the_list() {
+        // A lone @ is the empty name: unknown, as C.
+        let (on, off) = parse(c",", &["mouse,nothing,sync", "@,title"]);
+        assert_eq!(on, "mouse");
+        assert_eq!(off, "");
+    }
+
+    #[test]
+    fn at_without_disabled_list_only_removes() {
+        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut feat = 0;
+        // SAFETY: feat is a valid int and the strings are NUL-terminated.
+        unsafe {
+            tty_parse_features("mouse,sync", c!(","), &raw mut feat, null_mut());
+            tty_parse_features("sync@,title", c!(","), &raw mut feat, null_mut());
+            assert_eq!(_s(tty_get_features(feat)).to_string(), "mouse,title");
+            tty_parse_features("sync", c!(","), &raw mut feat, null_mut());
+            assert_eq!(_s(tty_get_features(feat)).to_string(), "mouse,sync,title");
+        }
+    }
+
+    #[test]
+    fn foot_has_extended_keys() {
+        let features = default_features("foot");
+        for f in ["256", "RGB", "ccolour", "cstyle", "extkeys", "usstyle", "sync", "osc7", "hyperlinks"] {
+            assert!(features.split(',').any(|x| x == f), "{f} not in {features}");
+        }
+    }
+
+    #[test]
+    fn wezterm_features() {
+        let features = default_features("WezTerm");
+        for f in [
+            "256", "RGB", "clipboard", "mouse", "title", "ccolour", "cstyle", "extkeys", "focus", "hyperlinks", "margins",
+            "usstyle",
+        ] {
+            assert!(features.split(',').any(|x| x == f), "{f} not in {features}");
+        }
+        // No overline in the list of WezTerm.
+        assert!(!features.split(',').any(|x| x == "overline"), "overline in {features}");
+    }
+
+    #[test]
+    fn ghostty_features() {
+        let features = default_features("ghostty");
+        for f in [
+            "256", "RGB", "clipboard", "mouse", "title", "ccolour", "cstyle", "extkeys", "focus", "margins", "overline",
+            "hyperlinks", "osc7", "sync", "usstyle", "progressbar",
+        ] {
+            assert!(features.split(',').any(|x| x == f), "{f} not in {features}");
+        }
+    }
+
+    #[test]
+    fn rio_features() {
+        let features = default_features("Rio");
+        for f in [
+            "256", "RGB", "clipboard", "mouse", "title", "ccolour", "cstyle", "focus", "overline",
+            "hyperlinks", "osc7", "sync", "usstyle", "progressbar",
+        ] {
+            assert!(features.split(',').any(|x| x == f), "{f} not in {features}");
+        }
+        assert!(!features.split(',').any(|x| x == "extkeys"), "extkeys in {features}");
+    }
+
+    // A nested tmux asks the outer one for extended keys.
+    #[test]
+    fn tmux_has_extended_keys() {
+        let features = default_features("tmux");
+        for f in ["256", "RGB", "extkeys", "focus", "hyperlinks"] {
+            assert!(features.split(',').any(|x| x == f), "{f} not in {features}");
         }
     }
 }

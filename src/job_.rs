@@ -90,6 +90,7 @@ pub unsafe fn job_run(
         let nullfd: i32;
         let mut out: [i32; 2] = [0; 2];
         let mut master: i32 = 0;
+        let mut do_close = true;
         let mut shell: *const u8;
         let mut set = MaybeUninit::<sigset_t>::uninit();
         let mut oldset = MaybeUninit::<sigset_t>::uninit();
@@ -172,13 +173,24 @@ pub unsafe fn job_run(
                     proc_clear_signals(SERVER_PROC, 1);
                     sigprocmask(SIG_SETMASK, oldset.as_mut_ptr(), null_mut());
 
-                    if (cwd.is_null() || std::env::set_current_dir(cstr_to_os(cwd)).is_err())
-                        && find_home().is_none_or(|home| {
-                            std::env::set_current_dir(cstr_to_os(home.as_ptr().cast())).is_err()
-                        })
-                        && std::env::set_current_dir(Path::new("/")).is_err()
-                    {
-                        fatal("chdir failed");
+                    if !cwd.is_null() {
+                        if std::env::set_current_dir(cstr_to_os(cwd)).is_ok() {
+                            environ_set!(env, c!("PWD"), environ_flags::empty(), "{}", _s(cwd));
+                        } else if let Some(home) = find_home()
+                            && std::env::set_current_dir(cstr_to_os(home.as_ptr().cast())).is_ok()
+                        {
+                            environ_set!(
+                                env,
+                                c!("PWD"),
+                                environ_flags::empty(),
+                                "{}",
+                                home.to_string_lossy()
+                            );
+                        } else if std::env::set_current_dir(Path::new("/")).is_ok() {
+                            environ_set!(env, c!("PWD"), environ_flags::empty(), "/");
+                        } else {
+                            ::libc::_exit(1);
+                        }
                     }
 
                     environ_push(env);
@@ -186,31 +198,41 @@ pub unsafe fn job_run(
 
                     if !flags.intersects(job_flag::JOB_PTY) {
                         if dup2(out[1], STDIN_FILENO) == -1 {
-                            fatal("dup2 failed");
+                            ::libc::_exit(1);
                         }
+                        do_close = do_close && out[1] != STDIN_FILENO;
                         if dup2(out[1], STDOUT_FILENO) == -1 {
-                            fatal("dup2 failed");
+                            ::libc::_exit(1);
                         }
-                        if out[1] != STDIN_FILENO && out[1] != STDOUT_FILENO {
+                        do_close = do_close && out[1] != STDOUT_FILENO;
+                        if flags.intersects(job_flag::JOB_SHOWSTDERR) {
+                            if dup2(out[1], STDERR_FILENO) == -1 {
+                                ::libc::_exit(1);
+                            }
+                            do_close = do_close && out[1] != STDERR_FILENO;
+                        } else {
+                            nullfd = open(_PATH_DEVNULL, O_RDWR, 0);
+                            if nullfd == -1 {
+                                ::libc::_exit(1);
+                            }
+                            if dup2(nullfd, STDERR_FILENO) == -1 {
+                                ::libc::_exit(1);
+                            }
+                            if nullfd != STDERR_FILENO {
+                                close(nullfd);
+                            }
+                        }
+                        if do_close {
                             close(out[1]);
                         }
                         close(out[0]);
-
-                        nullfd = open(_PATH_DEVNULL, O_RDWR, 0);
-                        if nullfd == -1 {
-                            fatal("open failed");
-                        }
-                        if dup2(nullfd, STDERR_FILENO) == -1 {
-                            fatal("dup2 failed");
-                        }
-                        if nullfd != STDERR_FILENO {
-                            close(nullfd);
-                        }
                     }
                     closefrom(STDERR_FILENO + 1);
 
                     if !cmd.is_null() {
-                        std::env::set_var("SHELL", cstr_to_os(shell));
+                        if flags.intersects(job_flag::JOB_DEFAULTSHELL) {
+                            std::env::set_var("SHELL", cstr_to_os(shell));
+                        }
                         execl(
                             shell.cast(),
                             argv0.cast(),
@@ -218,11 +240,11 @@ pub unsafe fn job_run(
                             cmd,
                             null_mut::<c_void>(),
                         );
-                        fatal("execl failed");
+                        ::libc::_exit(1);
                     } else {
                         argvp = cmd_copy_argv(argc, argv);
                         execvp((*argvp).cast(), argvp.cast());
-                        fatal("execvp failed");
+                        ::libc::_exit(1);
                     }
                 }
                 _ => (),
@@ -285,37 +307,6 @@ pub unsafe fn job_run(
         environ_free(env);
         free_(argv0);
         null_mut()
-    }
-}
-
-pub unsafe fn job_transfer(job: *mut job, pid: *mut pid_t, tty: *mut u8, ttylen: usize) -> c_int {
-    unsafe {
-        let fd = (*job).fd;
-
-        log_debug!("transfer job {:p}: {}", job, _s((*job).cmd));
-
-        if !pid.is_null() {
-            *pid = (*job).pid;
-        }
-        if !tty.is_null() {
-            strlcpy(tty, ((*job).tty).as_mut_ptr(), ttylen);
-        }
-
-        list_remove(job);
-        free_((*job).cmd);
-
-        if let Some(freecb) = (*job).freecb
-            && !(*job).data.is_null()
-        {
-            freecb((*job).data);
-        }
-
-        if !(*job).event.is_null() {
-            bufferevent_free((*job).event);
-        }
-
-        free_(job);
-        fd
     }
 }
 

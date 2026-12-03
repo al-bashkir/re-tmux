@@ -23,7 +23,7 @@ pub static CMD_SWAP_PANE_ENTRY: cmd_entry = cmd_entry {
     alias: Some("swapp"),
 
     args: args_parse::new("dDs:t:UZ", 0, 0, None),
-    usage: "[-dDUZ] [-s src-window] [-t dst-window]",
+    usage: "[-dDUZ] [-s src-pane] [-t dst-pane]",
 
     source: cmd_entry_flag::new(
         b's',
@@ -36,6 +36,26 @@ pub static CMD_SWAP_PANE_ENTRY: cmd_entry = cmd_entry {
     exec: cmd_swap_pane_exec,
 };
 
+/// The first pane from `wp` on, in the list order, with a tiled cell, or null.
+unsafe fn cmd_swap_pane_next_tiled_pane(mut wp: *mut window_pane) -> *mut window_pane {
+    unsafe {
+        while !wp.is_null() && !layout_cell_is_tiled((*wp).layout_cell) {
+            wp = tailq_next::<_, _, discr_entry>(wp);
+        }
+        wp
+    }
+}
+
+/// The first pane from `wp` back, in the list order, with a tiled cell, or null.
+unsafe fn cmd_swap_pane_prev_tiled_pane(mut wp: *mut window_pane) -> *mut window_pane {
+    unsafe {
+        while !wp.is_null() && !layout_cell_is_tiled((*wp).layout_cell) {
+            wp = tailq_prev::<_, _, discr_entry>(wp);
+        }
+        wp
+    }
+}
+
 unsafe fn cmd_swap_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
     unsafe {
         let args = cmd_get_args(self_);
@@ -46,23 +66,41 @@ unsafe fn cmd_swap_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
         let dst_wp = (*target).wp;
         let mut src_w = (*(*source).wl).window;
         let mut src_wp = (*source).wp;
+        let dst_idx = (*(*target).wl).idx;
+        let src_idx = (*(*source).wl).idx;
+
+        if src_wp == (*src_w).modal || dst_wp == (*dst_w).modal {
+            cmdq_error!(item, "pane is modal");
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
 
         if window_push_zoom(dst_w, false, args_has(args, 'Z')) {
             server_redraw_window(dst_w);
         }
 
+        let mut retval = cmd_retval::CMD_RETURN_NORMAL;
         'out: {
             if args_has(args, 'D') {
+                if window_pane_is_floating(dst_wp) {
+                    cmdq_error!(item, "cannot swap down on floating pane");
+                    retval = cmd_retval::CMD_RETURN_ERROR;
+                    break 'out;
+                }
                 src_w = dst_w;
-                src_wp = tailq_next::<_, _, discr_entry>(dst_wp);
+                src_wp = cmd_swap_pane_next_tiled_pane(tailq_next::<_, _, discr_entry>(dst_wp));
                 if src_wp.is_null() {
-                    src_wp = tailq_first(&raw mut (*dst_w).panes);
+                    src_wp = cmd_swap_pane_next_tiled_pane(tailq_first(&raw mut (*dst_w).panes));
                 }
             } else if args_has(args, 'U') {
+                if window_pane_is_floating(dst_wp) {
+                    cmdq_error!(item, "cannot swap up on floating pane");
+                    retval = cmd_retval::CMD_RETURN_ERROR;
+                    break 'out;
+                }
                 src_w = dst_w;
-                src_wp = tailq_prev::<_, _, discr_entry>(dst_wp);
+                src_wp = cmd_swap_pane_prev_tiled_pane(tailq_prev::<_, _, discr_entry>(dst_wp));
                 if src_wp.is_null() {
-                    src_wp = tailq_last(&raw mut (*dst_w).panes);
+                    src_wp = cmd_swap_pane_prev_tiled_pane(tailq_last(&raw mut (*dst_w).panes));
                 }
             }
 
@@ -89,6 +127,20 @@ unsafe fn cmd_swap_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
                 tailq_insert_after::<_, discr_entry>(&raw mut (*dst_w).panes, tmp_wp, src_wp);
             }
 
+            // From 3b19536df9 (a later commit): swap the panes on the Z index list as well. The
+            // redraw code walks that list and stops only at the pane it started from.
+            tmp_wp = tailq_prev::<_, _, discr_zentry>(dst_wp);
+            tailq_remove::<_, discr_zentry>(&raw mut (*dst_w).z_index, dst_wp);
+            tailq_replace::<_, discr_zentry>(&raw mut (*src_w).z_index, src_wp, dst_wp);
+            if tmp_wp == src_wp {
+                tmp_wp = dst_wp;
+            }
+            if tmp_wp.is_null() {
+                tailq_insert_head::<_, discr_zentry>(&raw mut (*dst_w).z_index, src_wp);
+            } else {
+                tailq_insert_after::<_, discr_zentry>(&raw mut (*dst_w).z_index, tmp_wp, src_wp);
+            }
+
             let src_lc = (*src_wp).layout_cell;
             let dst_lc = (*dst_wp).layout_cell;
             (*src_lc).wp = dst_wp;
@@ -98,10 +150,12 @@ unsafe fn cmd_swap_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
 
             (*src_wp).window = dst_w;
             options_set_parent(&mut *(*src_wp).options, (*dst_w).options);
-            (*src_wp).flags |= window_pane_flags::PANE_STYLECHANGED;
+            (*src_wp).flags |=
+                window_pane_flags::PANE_STYLECHANGED | window_pane_flags::PANE_THEMECHANGED;
             (*dst_wp).window = src_w;
             options_set_parent(&mut *(*dst_wp).options, (*src_w).options);
-            (*dst_wp).flags |= window_pane_flags::PANE_STYLECHANGED;
+            (*dst_wp).flags |=
+                window_pane_flags::PANE_STYLECHANGED | window_pane_flags::PANE_THEMECHANGED;
 
             let sx = (*src_wp).sx;
             let sy = (*src_wp).sy;
@@ -135,12 +189,20 @@ unsafe fn cmd_swap_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
                 window_pane_stack_remove(&raw mut (*dst_w).last_panes, dst_wp);
                 colour_palette_from_option(Some(&mut (*src_wp).palette), (*src_wp).options);
                 colour_palette_from_option(Some(&mut (*dst_wp).palette), (*dst_wp).options);
+                layout_fix_panes(src_w, null_mut());
+                redraw_invalidate_scene(src_w);
+                server_redraw_window(src_w);
             }
-            server_redraw_window(src_w);
+            layout_fix_panes(dst_w, null_mut());
+            redraw_invalidate_scene(dst_w);
             server_redraw_window(dst_w);
-            notify_window(c"window-layout-changed", src_w);
             if src_w != dst_w {
-                notify_window(c"window-layout-changed", dst_w);
+                window_fire_pane_moved(src_wp, src_w, src_idx, dst_w, dst_idx);
+                window_fire_pane_moved(dst_wp, dst_w, dst_idx, src_w, src_idx);
+            }
+            events_fire_window("window-layout-changed", src_w);
+            if src_w != dst_w {
+                events_fire_window("window-layout-changed", dst_w);
             }
         }
 
@@ -151,6 +213,6 @@ unsafe fn cmd_swap_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
             server_redraw_window(dst_w);
         }
 
-        cmd_retval::CMD_RETURN_NORMAL
+        retval
     }
 }

@@ -12,41 +12,35 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use crate::*;
-use crate::{cmd_::cmd_queue::cmdq_get_callback1, options_::options_get_number_};
+use crate::{cmd_::cmd_queue::cmdq_get_callback1, options_::options_get_string_};
 
 const WINDOW_TREE_DEFAULT_COMMAND: &str = "switch-client -Zt '%%'";
 const WINDOW_TREE_DEFAULT_FORMAT: &str = concat!(
     "#{?pane_format,",
-    "#{?pane_marked,#[reverse],}",
-    "#{pane_current_command}#{?pane_active,*,}#{?pane_marked,M,}",
+    "#{?pane_marked,#[fg=thememagenta],}#{?pane_floating_flag,#[underscore],}",
+    "#{pane_current_command}#[fg=themelightgrey]#{pane_flags}",
     "#{?#{&&:#{pane_title},#{!=:#{pane_title},#{host_short}}},: ",
     "\"#{pane_title}\",}",
-    ",",
-    "#{?window_format,",
-    "#{?window_marked_flag,#[reverse],}",
-    "#{window_name}#{window_flags}",
+    ",window_format,",
+    "#{?window_marked_flag,#[fg=thememagenta],}",
+    "#{window_name}#[fg=themelightgrey]#{window_flags}",
     "#{?#{&&:#{==:#{window_panes},1},#{&&:#{pane_title},#{!=:#{pane_title},#{",
     "host_short}}}},: \"#{pane_title}\",}",
     ",",
-    "#{session_windows} windows",
+    "#[fg=themelightgrey]#{session_windows} windows",
     "#{?session_grouped, ",
     "(group #{session_group}: ",
     "#{session_group_list}),",
     "}",
     "#{?session_attached, (attached),}",
-    "}",
     "}"
 );
 
 const WINDOW_TREE_DEFAULT_KEY_FORMAT: &CStr = cstring_concat!(
     "#{?#{e|<:#{line},10},",
     "#{line}",
-    ",",
-    "#{?#{e|<:#{line},36},",
+    ",#{e|<:#{line},36},",
     "M-#{a:#{e|+:97,#{e|-:#{line},10}}}",
-    ",",
-    "",
-    "}",
     "}"
 );
 
@@ -67,27 +61,22 @@ static WINDOW_TREE_MENU_ITEMS: [menu_item; 12] = [
 
 pub static WINDOW_TREE_MODE: window_mode = window_mode {
     name: "tree-mode",
+    flags: 0,
     default_format: Some(WINDOW_TREE_DEFAULT_FORMAT),
 
     init: window_tree_init,
     free: window_tree_free,
     resize: window_tree_resize,
     update: Some(window_tree_update),
+    style_changed: None,
     key: Some(window_tree_key),
     key_table: None,
     command: None,
     formats: None,
+    get_screen: None,
 };
 
-#[derive(num_enum::TryFromPrimitive)]
-#[repr(i32)]
-enum window_tree_sort_type {
-    WINDOW_TREE_BY_INDEX,
-    WINDOW_TREE_BY_NAME,
-    WINDOW_TREE_BY_TIME,
-}
-
-static WINDOW_TREE_SORT_LIST: [&str; 3] = ["index", "name", "time"];
+static WINDOW_TREE_ORDER_SEQ: [sort_order; 4] = [SORT_INDEX, SORT_NAME, SORT_ACTIVITY, SORT_Z];
 
 #[repr(i32)]
 #[derive(Eq, PartialEq)]
@@ -117,6 +106,9 @@ struct window_tree_modedata {
     key_format: *mut u8,
     command: *mut u8,
     squash_groups: bool,
+    hide_preview_this_pane: bool,
+    preview_is_info: bool,
+    prompt_flags: prompt_flags,
 
     item_list: *mut *mut window_tree_itemdata,
     item_size: u32,
@@ -207,6 +199,30 @@ unsafe fn window_tree_free_item(item: *mut window_tree_itemdata) {
     }
 }
 
+/// Expand the format of the tree for one item. The tag is the pane, so that a job in the format is
+/// run once for each pane and not once for all of the items. The tag is NULL for a window with no
+/// active pane (a pane is taken out of it before the window is destroyed): `FORMAT_NONE`, as in C.
+unsafe fn window_tree_expand(
+    fmt: *const u8,
+    tag: *mut window_pane,
+    s: *mut session,
+    wl: *mut winlink,
+    wp: *mut window_pane,
+) -> *mut u8 {
+    unsafe {
+        let tag = if tag.is_null() {
+            FORMAT_NONE
+        } else {
+            (FORMAT_PANE | (*tag).id) as i32
+        };
+        let ft = format_create(null_mut(), null_mut(), tag, format_flags::empty());
+        format_defaults(ft, null_mut(), NonNull::new(s), NonNull::new(wl), NonNull::new(wp));
+        let text = format_expand(ft, fmt);
+        format_free(ft);
+        text
+    }
+}
+
 unsafe fn window_tree_build_pane(
     s: *mut session,
     wl: *mut winlink,
@@ -226,11 +242,10 @@ unsafe fn window_tree_build_pane(
         (*item).winlink = (*wl).idx;
         (*item).pane = (*wp).id as i32;
 
-        let text: *mut u8 =
-            format_single(null_mut(), &cstr_to_str((*data.as_ptr()).format), null_mut(), s, wl, wp);
+        let text = window_tree_expand((*data.as_ptr()).format, wp, s, wl, wp);
         let name = format_nul!("{idx}");
 
-        mode_tree_add(
+        let mti = mode_tree_add(
             (*data.as_ptr()).data,
             parent,
             item.cast(),
@@ -241,6 +256,7 @@ unsafe fn window_tree_build_pane(
         );
         free_(text);
         free_(name);
+        mode_tree_align(mti, 1);
     }
 }
 
@@ -267,7 +283,7 @@ unsafe fn window_tree_build_window(
     s: *mut session,
     wl: *mut winlink,
     modedata: NonNull<c_void>,
-    sort_crit: *mut mode_tree_sort_criteria,
+    sort_crit: *mut sort_criteria,
     parent: *mut mode_tree_item,
     filter: *const u8,
 ) -> i32 {
@@ -279,10 +295,6 @@ unsafe fn window_tree_build_window(
         let name: *mut u8;
         let text: *mut u8;
 
-        let mut l: *mut *mut window_pane;
-
-        let mut n: u32;
-
         'empty: {
             item = window_tree_add_item(data);
             (*item).type_ = window_tree_type::WINDOW_TREE_WINDOW;
@@ -290,10 +302,9 @@ unsafe fn window_tree_build_window(
             (*item).winlink = (*wl).idx;
             (*item).pane = -1;
 
-            text = format_single(
-                null_mut(),
-                &cstr_to_str((*data.as_ptr()).format),
-                null_mut(),
+            text = window_tree_expand(
+                (*data.as_ptr()).format,
+                (*(*wl).window).active,
                 s,
                 wl,
                 null_mut(),
@@ -316,58 +327,23 @@ unsafe fn window_tree_build_window(
             );
             free_(text);
             free_(name);
+            mode_tree_align(mti, 1);
 
-            let wp = tailq_first(&raw mut (*(*wl).window).panes);
-            if wp.is_null() {
+            let filter = cstr_to_str_(filter);
+            let panes: Vec<_> = sort_get_panes_window((*wl).window, &*sort_crit)
+                .into_iter()
+                .filter(|&wp| window_tree_filter_pane(s, wl, wp, filter.as_deref()))
+                .collect();
+            if panes.is_empty() {
                 break 'empty;
             }
-            if tailq_next::<_, window_pane, discr_entry>(wp).is_null() {
-                if !window_tree_filter_pane(s, wl, wp, cstr_to_str_(filter).as_deref()) {
-                    break 'empty;
-                }
-                return 1;
-            }
 
-            l = null_mut();
-            n = 0;
-
-            for wp in
-                tailq_foreach::<_, discr_entry>(&raw mut (*(*wl).window).panes).map(NonNull::as_ptr)
-            {
-                if !window_tree_filter_pane(s, wl, wp, cstr_to_str_(filter).as_deref()) {
+            for wp in panes {
+                if (*data.as_ptr()).hide_preview_this_pane && wp == (*data.as_ptr()).wp {
                     continue;
                 }
-                l = xreallocarray_(l, n as usize + 1).as_ptr();
-                *l.add(n as usize) = wp;
-                n += 1;
+                window_tree_build_pane(s, wl, wp, modedata, mti);
             }
-            if n == 0 {
-                break 'empty;
-            }
-
-            let pane_list = std::slice::from_raw_parts_mut(l, n as usize);
-            if (*sort_crit).field == window_tree_sort_type::WINDOW_TREE_BY_TIME as u32 {
-                pane_list.sort_by(|a, b| {
-                    i32_to_ordering(
-                        ((**a).active_point as i32).wrapping_sub((**b).active_point as i32),
-                    )
-                    .maybe_reverse((*sort_crit).reversed)
-                });
-            } else {
-                // Panes don't have names, so use number order for any other sort field.
-                pane_list.sort_by(|a, b| {
-                    let mut ai: u32 = 0;
-                    let mut bi: u32 = 0;
-                    window_pane_index(*a, &raw mut ai);
-                    window_pane_index(*b, &raw mut bi);
-                    i32_to_ordering(ai as i32 - bi as i32).maybe_reverse((*sort_crit).reversed)
-                });
-            }
-
-            for i in 0..n {
-                window_tree_build_pane(s, wl, *l.add(i as usize), modedata, mti);
-            }
-            free_(l);
             return 1;
         }
         // empty:
@@ -381,7 +357,7 @@ unsafe fn window_tree_build_window(
 unsafe fn window_tree_build_session(
     s: *mut session,
     modedata: NonNull<c_void>,
-    sort_crit: *mut mode_tree_sort_criteria,
+    sort_crit: *mut sort_criteria,
     filter: *const u8,
 ) {
     unsafe {
@@ -394,10 +370,14 @@ unsafe fn window_tree_build_session(
         (*item).winlink = -1;
         (*item).pane = -1;
 
-        let text = format_single(
-            null_mut(),
-            &cstr_to_str((*data).format),
-            null_mut(),
+        let tag = if (*s).curw.is_null() {
+            null_mut()
+        } else {
+            (*(*(*s).curw).window).active
+        };
+        let text = window_tree_expand(
+            (*data).format,
+            tag,
             s,
             null_mut(),
             null_mut(),
@@ -415,65 +395,24 @@ unsafe fn window_tree_build_session(
         );
         free_(text);
 
-        let mut l: *mut *mut winlink = null_mut();
-        let mut n = 0;
-        for wl in rb_foreach(&raw mut (*s).windows).map(NonNull::as_ptr) {
-            l = xreallocarray_(l, n + 1).as_ptr();
-            *l.add(n) = wl;
-            n += 1;
-        }
-
-        // l is NULL when n == 0
-        let winlink_list: &mut [*mut winlink] = if n == 0 {
-            &mut []
-        } else {
-            std::slice::from_raw_parts_mut(l, n)
-        };
-        match window_tree_sort_type::try_from((*sort_crit).field as i32) {
-            Ok(window_tree_sort_type::WINDOW_TREE_BY_INDEX) => {
-                winlink_list.sort_by(|a, b| {
-                    i32_to_ordering((**a).idx - (**b).idx).maybe_reverse((*sort_crit).reversed)
-                });
-            }
-            Ok(window_tree_sort_type::WINDOW_TREE_BY_TIME) => {
-                winlink_list.sort_by(|a, b| {
-                    let wa = (**a).window;
-                    let wb = (**b).window;
-                    timer::new(&raw const (*wb).activity_time)
-                        .cmp(&timer::new(&raw const (*wa).activity_time))
-                        .then_with(|| i32_to_ordering(libc::strcmp((*wa).name, (*wb).name)))
-                        .maybe_reverse((*sort_crit).reversed)
-                });
-            }
-            Ok(window_tree_sort_type::WINDOW_TREE_BY_NAME) => {
-                winlink_list.sort_by(|a, b| {
-                    let wa = (**a).window;
-                    let wb = (**b).window;
-                    i32_to_ordering(libc::strcmp((*wa).name, (*wb).name))
-                        .maybe_reverse((*sort_crit).reversed)
-                });
-            }
-            Err(_) => (),
-        }
-
+        let l = sort_get_winlinks_session(s, &*sort_crit);
         let mut empty = 0;
-        for i in 0..n {
-            if window_tree_build_window(s, *l.add(i), modedata, sort_crit, mti, filter) == 0 {
+        for &wl in &l {
+            if window_tree_build_window(s, wl, modedata, sort_crit, mti, filter) == 0 {
                 empty += 1;
             }
         }
-        if empty == n {
+        if empty == l.len() {
             window_tree_free_item(item);
             (*data).item_size -= 1;
             mode_tree_remove((*data).data, mti);
         }
-        free_(l);
     }
 }
 
 unsafe fn window_tree_build(
     modedata: NonNull<c_void>,
-    sort_crit: *mut mode_tree_sort_criteria,
+    sort_crit: *mut sort_criteria,
     tag: *mut u64,
     filter: *const u8,
 ) {
@@ -493,9 +432,7 @@ unsafe fn window_tree_build(
         (*data).item_list = null_mut();
         (*data).item_size = 0;
 
-        let mut l: *mut *mut session = null_mut();
-        let mut n: u32 = 0;
-        for s in rb_foreach(&raw mut SESSIONS).map(NonNull::as_ptr) {
+        for s in sort_get_sessions(&*sort_crit) {
             if (*data).squash_groups
                 && ({
                     sg = session_group_contains(s);
@@ -506,51 +443,15 @@ unsafe fn window_tree_build(
             {
                 continue;
             }
-            l = xreallocarray_(l, n as usize + 1).as_ptr();
-            *l.add(n as usize) = s;
-            n += 1;
+            window_tree_build_session(s, modedata, sort_crit, filter);
         }
-
-        // l is NULL when n == 0
-        let session_list: &mut [*mut session] = if n == 0 {
-            &mut []
-        } else {
-            std::slice::from_raw_parts_mut(l, n as usize)
-        };
-        match window_tree_sort_type::try_from((*sort_crit).field as i32) {
-            Ok(window_tree_sort_type::WINDOW_TREE_BY_INDEX) => {
-                session_list.sort_by(|a, b| {
-                    i32_to_ordering(((**a).id as i32).wrapping_sub((**b).id as i32))
-                        .maybe_reverse((*sort_crit).reversed)
-                });
-            }
-            Ok(window_tree_sort_type::WINDOW_TREE_BY_TIME) => {
-                session_list.sort_by(|a, b| {
-                    timer::new(&raw const (**b).activity_time)
-                        .cmp(&timer::new(&raw const (**a).activity_time))
-                        .then_with(|| (**a).name.cmp(&(**b).name))
-                        .maybe_reverse((*sort_crit).reversed)
-                });
-            }
-            Ok(window_tree_sort_type::WINDOW_TREE_BY_NAME) => {
-                session_list.sort_by(|a, b| {
-                    (**a).name.cmp(&(**b).name).maybe_reverse((*sort_crit).reversed)
-                });
-            }
-            Err(_) => (),
-        }
-
-        for i in 0..n {
-            window_tree_build_session(*l.add(i as usize), modedata, sort_crit, filter);
-        }
-        free_(l);
 
         match (*data).type_ {
             window_tree_type::WINDOW_TREE_NONE => (),
             window_tree_type::WINDOW_TREE_SESSION => *tag = (*data).fs.s as u64,
             window_tree_type::WINDOW_TREE_WINDOW => *tag = (*data).fs.wl as u64,
             window_tree_type::WINDOW_TREE_PANE => {
-                if window_count_panes((*(*data).fs.wl).window) == 1 {
+                if window_count_panes((*(*data).fs.wl).window, true) == 1 {
                     *tag = (*data).fs.wl as u64;
                 } else {
                     *tag = (*data).fs.wp as u64;
@@ -566,30 +467,50 @@ unsafe fn window_tree_draw_label(
     py: u32,
     sx: u32,
     sy: u32,
-    gc: *mut grid_cell,
+    border_gc: *const grid_cell,
+    label_gc: *const grid_cell,
     label: *const u8,
 ) {
     unsafe {
-        let len = strlen(label);
-        if sx == 0 || sy == 1 || len as u32 > sx {
+        if sx < 5 || sy < 3 {
             return;
         }
-        let ox = (sx - len as u32).div_ceil(2);
+        let orig_label = label;
+        let mut label = cstr_to_str(orig_label).into_owned();
+        let mut width = format_width(&label);
+        if width > sx - 4 {
+            let new_label = format_trim_left(orig_label, sx - 4);
+            label = cstr_to_str(new_label).into_owned();
+            free_(new_label);
+            width = format_width(&label);
+        }
+        if width == 0 || width > sx - 4 {
+            return;
+        }
+        let ox = (sx - width).div_ceil(2);
         let oy = sy.div_ceil(2);
 
-        if ox > 1 && (ox + len as u32) < sx - 1 && sy >= 3 {
-            screen_write_cursormove(ctx, (px + ox - 1) as i32, (py + oy - 1) as i32, 0);
-            screen_write_box(
-                ctx,
-                len as u32 + 2,
-                3,
-                box_lines::BOX_LINES_DEFAULT,
-                null_mut(),
-                None,
-            );
-        }
+        screen_write_cursormove(ctx, (px + ox - 2) as i32, (py + oy - 1) as i32, 0);
+        screen_write_box(
+            ctx,
+            width + 4,
+            3,
+            box_lines::BOX_LINES_DEFAULT,
+            border_gc,
+            None,
+        );
+        screen_write_cursormove(ctx, (px + ox - 1) as i32, (py + oy) as i32, 0);
+        screen_write_clearcharacter(ctx, width + 2, (*border_gc).bg as u32);
         screen_write_cursormove(ctx, (px + ox) as i32, (py + oy) as i32, 0);
-        screen_write_puts!(ctx, gc, "{}", _s(label));
+        format_draw(ctx, label_gc, width, &label, null_mut(), 0);
+    }
+}
+
+/// Get the cell of the borders of the preview: the style tree-mode-border-style.
+unsafe fn window_tree_border_cell(gc: *mut grid_cell, oo: *mut options, ft: *mut format_tree) {
+    unsafe {
+        memcpy__(gc, &raw const GRID_DEFAULT_CELL);
+        style_apply(gc, oo, c!("tree-mode-border-style"), ft);
     }
 }
 
@@ -601,8 +522,6 @@ unsafe fn window_tree_draw_session(
     sy: u32,
 ) {
     unsafe {
-        let oo = (*s).options;
-
         let cx: u32 = (*(*ctx).s).cx;
         let cy: u32 = (*(*ctx).s).cy;
         let mut loop_: u32;
@@ -617,13 +536,9 @@ unsafe fn window_tree_draw_session(
         let mut i: u32;
 
         let mut gc: grid_cell = zeroed();
-        let mut label: *mut u8;
+        let mut label_gc: grid_cell = zeroed();
 
         let total = winlink_count(&raw mut (*s).windows);
-
-        memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
-        let colour = options_get_number_(oo, "display-panes-colour");
-        let active_colour = options_get_number_(oo, "display-panes-active-colour");
 
         if sx / total < 24 {
             visible = sx / 24;
@@ -682,21 +597,22 @@ unsafe fn window_tree_draw_session(
             return;
         }
 
+        window_tree_border_cell(&raw mut gc, (*(*(*data).wp).window).options, null_mut());
         if left {
             (*data).left = (cx + 2) as i32;
             screen_write_cursormove(ctx, (cx + 2) as i32, cy as i32, 0);
-            screen_write_vline(ctx, sy, 0, 0);
+            screen_write_vline(ctx, sy, 0, 0, &raw const gc);
             screen_write_cursormove(ctx, cx as i32, (cy + sy / 2) as i32, 0);
-            screen_write_puts!(ctx, &raw const GRID_DEFAULT_CELL, "<");
+            screen_write_puts!(ctx, &raw const gc, "<");
         } else {
             (*data).left = -1;
         }
         if right {
             (*data).right = (cx + sx - 3) as i32;
             screen_write_cursormove(ctx, (cx + sx - 3) as i32, cy as i32, 0);
-            screen_write_vline(ctx, sy, 0, 0);
+            screen_write_vline(ctx, sy, 0, 0, &raw const gc);
             screen_write_cursormove(ctx, (cx + sx - 1) as i32, (cy + sy / 2) as i32, 0);
-            screen_write_puts!(ctx, &raw const GRID_DEFAULT_CELL, ">");
+            screen_write_puts!(ctx, &raw const gc, ">");
         } else {
             (*data).right = -1;
         }
@@ -716,12 +632,15 @@ unsafe fn window_tree_draw_session(
                 continue;
             }
             let w = (*wl).window;
+            let oo = (*w).options;
 
-            if wl == (*s).curw {
-                gc.fg = active_colour as i32;
-            } else {
-                gc.fg = colour as i32;
-            }
+            let ft = format_create(null_mut(), null_mut(), (FORMAT_WINDOW | (*w).id) as i32, format_flags::empty());
+            format_defaults(ft, null_mut(), NonNull::new(s), NonNull::new(wl), None);
+
+            window_tree_border_cell(&raw mut gc, oo, ft);
+            memcpy__(&raw mut label_gc, &raw const GRID_DEFAULT_CELL);
+            style_apply(&raw mut label_gc, oo, c!("tree-mode-preview-style"), ft);
+            label_gc.bg = gc.bg;
 
             if left {
                 offset = 3 + (i * each);
@@ -737,16 +656,19 @@ unsafe fn window_tree_draw_session(
             screen_write_cursormove(ctx, (cx + offset) as i32, cy as i32, 0);
             screen_write_preview(ctx, &raw mut (*(*w).active).base, width, sy);
 
-            label = format_nul!(" {}:{} ", (*wl).idx, _s((*w).name));
-            if strlen(label) > width as usize {
-                label = format_nul!(" {} ", (*wl).idx);
+            let format = options_get_string_(oo, "tree-mode-preview-format");
+            if *format != b'\0' {
+                let label = format_expand(ft, format);
+                if *label != b'\0' {
+                    window_tree_draw_label(ctx, cx + offset, cy, width, sy, &raw const gc, &raw const label_gc, label);
+                }
+                free_(label);
             }
-            window_tree_draw_label(ctx, cx + offset, cy, width, sy, &raw mut gc, label);
-            free_(label);
+            format_free(ft);
 
             if loop_ != end - 1 {
                 screen_write_cursormove(ctx, (cx + offset + width) as i32, cy as i32, 0);
-                screen_write_vline(ctx, sy, 0, 0);
+                screen_write_vline(ctx, sy, 0, 0, &raw const gc);
             }
             loop_ += 1;
 
@@ -758,28 +680,25 @@ unsafe fn window_tree_draw_session(
 unsafe fn window_tree_draw_window(
     data: *mut window_tree_modedata,
     s: *mut session,
-    w: *mut window,
+    wl: *mut winlink,
     ctx: *mut screen_write_ctx,
     sx: u32,
     sy: u32,
 ) {
     unsafe {
-        let oo = (*s).options;
-        // struct window_pane *wp;
+        let w = (*wl).window;
         let cx = (*(*ctx).s).cx;
         let cy = (*(*ctx).s).cy;
-        // u_int loop_, total, visible, each, width, offset;
-        // u_int current, start, end, remaining, i, pane_idx;
-        // struct grid_cell gc;
         let mut gc: grid_cell = zeroed();
-        // int colour, active_colour, left, right;
-        // char *label;
+        let mut label_gc: grid_cell = zeroed();
 
-        let total = window_count_panes(w);
-
-        memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
-        let colour: i32 = options_get_number_(oo, "display-panes-colour") as i32;
-        let active_colour: i32 = options_get_number_(oo, "display-panes-active-colour") as i32;
+        let mut total = window_count_panes(w, true);
+        if (*data).hide_preview_this_pane && (*(*data).wp).window == w {
+            total = total.saturating_sub(1);
+        }
+        if total == 0 {
+            return;
+        }
 
         let visible = if sx / total < 24 {
             if sx / 24 != 0 { sx / 24 } else { 1 }
@@ -789,6 +708,9 @@ unsafe fn window_tree_draw_window(
 
         let mut current: u32 = 0;
         for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+            if (*data).hide_preview_this_pane && wp == (*data).wp {
+                continue;
+            }
             if wp == (*w).active {
                 break;
             }
@@ -837,21 +759,22 @@ unsafe fn window_tree_draw_window(
             return;
         }
 
+        window_tree_border_cell(&raw mut gc, (*(*(*data).wp).window).options, null_mut());
         if left {
             (*data).left = (cx + 2) as i32;
             screen_write_cursormove(ctx, (cx + 2) as i32, cy as i32, 0);
-            screen_write_vline(ctx, sy, 0, 0);
+            screen_write_vline(ctx, sy, 0, 0, &raw const gc);
             screen_write_cursormove(ctx, cx as i32, (cy + sy / 2) as i32, 0);
-            screen_write_puts!(ctx, &raw const GRID_DEFAULT_CELL, "<");
+            screen_write_puts!(ctx, &raw const gc, "<");
         } else {
             (*data).left = -1;
         }
         if right {
             (*data).right = (cx + sx - 3) as i32;
             screen_write_cursormove(ctx, (cx + sx - 3) as i32, cy as i32, 0);
-            screen_write_vline(ctx, sy, 0, 0);
+            screen_write_vline(ctx, sy, 0, 0, &raw const gc);
             screen_write_cursormove(ctx, (cx + sx - 1) as i32, (cy + sy / 2) as i32, 0);
-            screen_write_puts!(ctx, &raw const GRID_DEFAULT_CELL, ">");
+            screen_write_puts!(ctx, &raw const gc, ">");
         } else {
             (*data).right = -1;
         }
@@ -863,6 +786,9 @@ unsafe fn window_tree_draw_window(
         let mut i = 0;
         let mut loop_ = 0;
         for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+            if (*data).hide_preview_this_pane && wp == (*data).wp {
+                continue;
+            }
             if loop_ == end {
                 break;
             }
@@ -871,11 +797,15 @@ unsafe fn window_tree_draw_window(
                 continue;
             }
 
-            if wp == (*w).active {
-                gc.fg = active_colour;
-            } else {
-                gc.fg = colour;
-            }
+            let oo = (*wp).options;
+
+            let ft = format_create(null_mut(), null_mut(), (FORMAT_PANE | (*wp).id) as i32, format_flags::empty());
+            format_defaults(ft, null_mut(), NonNull::new(s), NonNull::new(wl), NonNull::new(wp));
+
+            window_tree_border_cell(&raw mut gc, oo, ft);
+            memcpy__(&raw mut label_gc, &raw const GRID_DEFAULT_CELL);
+            style_apply(&raw mut label_gc, oo, c!("tree-mode-preview-style"), ft);
+            label_gc.bg = gc.bg;
 
             let offset = if left { 3 + (i * each) } else { i * each };
             let width = if loop_ == end - 1 {
@@ -887,23 +817,201 @@ unsafe fn window_tree_draw_window(
             screen_write_cursormove(ctx, (cx + offset) as i32, cy as i32, 0);
             screen_write_preview(ctx, &raw mut (*wp).base, width, sy);
 
-            let mut pane_idx: u32 = 0;
-
-            if window_pane_index(wp, &raw mut pane_idx) != 0 {
-                pane_idx = loop_;
+            let format = options_get_string_(oo, "tree-mode-preview-format");
+            if *format != b'\0' {
+                let label = format_expand(ft, format);
+                if *label != b'\0' {
+                    window_tree_draw_label(ctx, cx + offset, cy, width, sy, &raw const gc, &raw const label_gc, label);
+                }
+                free_(label);
             }
-            let label = format_nul!(" {} ", pane_idx);
-            window_tree_draw_label(ctx, cx + offset, cy, each, sy, &raw mut gc, label);
-            free_(label);
+            format_free(ft);
 
             if loop_ != end - 1 {
                 screen_write_cursormove(ctx, (cx + offset + width) as i32, cy as i32, 0);
-                screen_write_vline(ctx, sy, 0, 0);
+                screen_write_vline(ctx, sy, 0, 0, &raw const gc);
             }
             loop_ += 1;
 
             i += 1;
         }
+    }
+}
+
+/// One flag in the info view: green if the condition is true, grey if not.
+macro_rules! window_tree_flag {
+    ($label:literal, $cond:literal) => {
+        concat!("#{?", $cond, ",#[fg=themegreen],#[fg=themelightgrey]}", $label, "#[default]")
+    };
+}
+
+/// A row of the info view: a grey label, a border and the value.
+macro_rules! window_tree_info_row {
+    ($label:literal, $($value:expr),+) => {
+        concat!("#[fg=themelightgrey]", $label, " #[#{E:tree-mode-border-style},acs]x#[default] ", $($value),+)
+    };
+}
+
+static WINDOW_TREE_PANE_INFO_LINES: &[&str] = &[
+    window_tree_info_row!("Pane         ", "#{pane_index} #[fg=themelightgrey](#{pane_id})#[default]"),
+    window_tree_info_row!("Title        ", "#{pane_title}"),
+    window_tree_info_row!("Command      ", "#{pane_current_command} #[fg=themelightgrey](PID #{pane_pid})#[default]"),
+    window_tree_info_row!("Path         ", "#{pane_current_path}"),
+    window_tree_info_row!("TTY          ", "#{pane_tty}"),
+    window_tree_info_row!("Position     ", "#{pane_x},#{pane_y} #{pane_width}x#{pane_height}"),
+    window_tree_info_row!("Mode         ", "#{?pane_in_mode,#{pane_mode},none}"),
+    window_tree_info_row!(
+        "Flags        ",
+        window_tree_flag!("active", "pane_active"),
+        " ",
+        window_tree_flag!("zoomed", "window_zoomed_flag"),
+        " ",
+        window_tree_flag!("marked", "pane_marked"),
+        " ",
+        window_tree_flag!("sync", "pane_synchronized"),
+        " ",
+        window_tree_flag!("dead", "pane_dead"),
+        " ",
+        window_tree_flag!("piped", "pane_pipe")
+    ),
+];
+
+static WINDOW_TREE_WINDOW_INFO_LINES: &[&str] = &[
+    window_tree_info_row!("Window       ", "#{window_index}: #{window_name} #[fg=themelightgrey](#{window_id})#[default]"),
+    window_tree_info_row!("Size         ", "#{window_width}x#{window_height}"),
+    window_tree_info_row!("Panes        ", "#{window_panes}"),
+    window_tree_info_row!(
+        "Activity Time",
+        "#{t:window_activity} #[fg=themelightgrey](#{t/r:window_activity})#[default]"
+    ),
+    window_tree_info_row!("Sessions     ", "#{s/,/ /:window_linked_sessions_list}"),
+    window_tree_info_row!(
+        "Flags        ",
+        window_tree_flag!("active", "window_active"),
+        " ",
+        window_tree_flag!("last", "window_last_flag"),
+        " ",
+        window_tree_flag!("bell", "window_bell_flag"),
+        " ",
+        window_tree_flag!("activity", "window_activity_flag"),
+        " ",
+        window_tree_flag!("silence", "window_silence_flag"),
+        " ",
+        window_tree_flag!("zoomed", "window_zoomed_flag"),
+        " ",
+        window_tree_flag!("marked", "window_marked_flag")
+    ),
+];
+
+static WINDOW_TREE_SESSION_INFO_LINES: &[&str] = &[
+    window_tree_info_row!("Session      ", "#{session_name} #[fg=themelightgrey](#{session_id})#[default]"),
+    window_tree_info_row!(
+        "Created Time ",
+        "#{t:session_created} #[fg=themelightgrey](#{t/r:session_created})#[default]"
+    ),
+    window_tree_info_row!(
+        "Activity Time",
+        "#{t:session_activity} #[fg=themelightgrey](#{t/r:session_activity})#[default]"
+    ),
+    window_tree_info_row!(
+        "Attached Time",
+        "#{?#{t:session_last_attached},#{t:session_last_attached} ",
+        "#[fg=themelightgrey](#{t/r:session_last_attached})#[default],never}"
+    ),
+    window_tree_info_row!("Clients      ", "#{s/,/ /:session_attached_list}"),
+    window_tree_info_row!("Windows      ", "#{session_windows}"),
+    window_tree_info_row!("Path         ", "#{session_path}"),
+    window_tree_info_row!("Group        ", "#{?session_grouped,#{session_group} (#{session_group_size}),none}"),
+    window_tree_info_row!(
+        "Flags        ",
+        window_tree_flag!("attached", "session_attached"),
+        " ",
+        window_tree_flag!("grouped", "session_grouped"),
+        " ",
+        window_tree_flag!("marked", "session_marked"),
+        " ",
+        window_tree_flag!("bell", "session_bell_flag"),
+        " ",
+        window_tree_flag!("activity", "session_activity_flag"),
+        " ",
+        window_tree_flag!("silence", "session_silence_flag")
+    ),
+];
+
+/// Draw the info view: the lines of the pane, window and session of the item, one group each.
+unsafe fn window_tree_draw_info(
+    data: *mut window_tree_modedata,
+    item: NonNull<window_tree_itemdata>,
+    ctx: *mut screen_write_ctx,
+    sx: u32,
+    sy: u32,
+) {
+    unsafe {
+        let s = (*ctx).s;
+        let (cx, cy) = ((*s).cx, (*s).cy);
+        let mut gc: grid_cell = zeroed();
+
+        let mut sp = None;
+        let mut wl = None;
+        let mut wp = None;
+        window_tree_pull_item(item, &raw mut sp, &raw mut wl, &raw mut wp);
+        if sp.is_none() || wp.is_none() {
+            return;
+        }
+
+        let mut groups: Vec<&[&str]> = Vec::with_capacity(3);
+        if (*item.as_ptr()).type_ == window_tree_type::WINDOW_TREE_PANE {
+            groups.push(WINDOW_TREE_PANE_INFO_LINES);
+        }
+        if matches!(
+            (*item.as_ptr()).type_,
+            window_tree_type::WINDOW_TREE_PANE | window_tree_type::WINDOW_TREE_WINDOW
+        ) {
+            groups.push(WINDOW_TREE_WINDOW_INFO_LINES);
+        }
+        groups.push(WINDOW_TREE_SESSION_INFO_LINES);
+
+        let ft = format_create(null_mut(), null_mut(), FORMAT_NONE, format_flags::empty());
+        format_defaults(ft, null_mut(), sp, wl, wp);
+
+        let mut i: u32 = 0;
+        'groups: for (j, lines) in groups.iter().enumerate() {
+            if j != 0 {
+                if i == sy {
+                    break;
+                }
+                window_tree_border_cell(&raw mut gc, (*(*(*data).wp).window).options, null_mut());
+                screen_write_cursormove(ctx, cx as i32, (cy + i) as i32, 0);
+                screen_write_hline(ctx, sx, 0, 0, box_lines::BOX_LINES_DEFAULT, &raw const gc);
+                if sx > 14 {
+                    gc.attr |= grid_attr::GRID_ATTR_CHARSET;
+                    screen_write_cursormove(ctx, (cx + 14) as i32, (cy + i) as i32, 0);
+                    screen_write_putc(ctx, &raw const gc, b'n');
+                }
+                i += 1;
+            }
+            for line in *lines {
+                if i == sy {
+                    break 'groups;
+                }
+                let template = CString::new(*line).unwrap();
+                let expanded = format_expand(ft, template.as_ptr().cast());
+                screen_write_cursormove(ctx, cx as i32, (cy + i) as i32, 0);
+                format_draw(ctx, &GRID_DEFAULT_CELL, sx, &cstr_to_str(expanded), null_mut(), 0);
+                free_(expanded);
+                i += 1;
+            }
+            if i == sy {
+                break;
+            }
+        }
+        if sx > 14 && i < sy {
+            window_tree_border_cell(&raw mut gc, (*(*(*data).wp).window).options, null_mut());
+            screen_write_cursormove(ctx, (cx + 14) as i32, (cy + i) as i32, 0);
+            screen_write_vline(ctx, sy - i, 0, 0, &raw const gc);
+        }
+
+        format_free(ft);
     }
 }
 
@@ -925,6 +1033,11 @@ unsafe fn window_tree_draw(
             return;
         };
 
+        if (*modedata.cast::<window_tree_modedata>()).preview_is_info {
+            window_tree_draw_info(modedata.cast(), item.unwrap(), ctx, sx, sy);
+            return;
+        }
+
         match (*item.unwrap().as_ptr()).type_ {
             window_tree_type::WINDOW_TREE_NONE => (),
             window_tree_type::WINDOW_TREE_SESSION => {
@@ -933,13 +1046,16 @@ unsafe fn window_tree_draw(
             window_tree_type::WINDOW_TREE_WINDOW => window_tree_draw_window(
                 modedata.cast(),
                 transmute_ptr(sp),
-                (*transmute_ptr(wlp)).window,
+                transmute_ptr(wlp),
                 ctx,
                 sx,
                 sy,
             ),
             window_tree_type::WINDOW_TREE_PANE => {
-                screen_write_preview(ctx, &raw mut (*wp.as_ptr()).base, sx, sy);
+                let data: *mut window_tree_modedata = modedata.cast();
+                if !(*data).hide_preview_this_pane || wp.as_ptr() != (*data).wp {
+                    screen_write_preview(ctx, &raw mut (*wp.as_ptr()).base, sx, sy);
+                }
             }
         }
     }
@@ -949,8 +1065,10 @@ unsafe fn window_tree_search(
     _modedata: *mut c_void,
     itemdata: NonNull<c_void>,
     ss: *const u8,
+    icase: bool,
 ) -> bool {
     unsafe {
+        let ss = CStr::from_ptr(ss.cast()).to_bytes();
         let item: NonNull<window_tree_itemdata> = itemdata.cast();
         let mut s: Option<NonNull<session>> = None;
         let mut wl: Option<NonNull<winlink>> = None;
@@ -961,12 +1079,16 @@ unsafe fn window_tree_search(
             window_tree_type::WINDOW_TREE_NONE => return false,
             window_tree_type::WINDOW_TREE_SESSION => {
                 if let Some(s) = s {
-                    return (*s.as_ptr()).name.find(&*cstr_to_str(ss)).is_some();
+                    return mode_tree_find((*s.as_ptr()).name.as_bytes(), ss, icase);
                 }
             }
             window_tree_type::WINDOW_TREE_WINDOW => {
                 if let (Some(_s), Some(wl)) = (s, wl) {
-                    return !libc::strstr((*(*wl.as_ptr()).window).name, ss).is_null();
+                    return mode_tree_find(
+                        CStr::from_ptr((*(*wl.as_ptr()).window).name.cast()).to_bytes(),
+                        ss,
+                        icase,
+                    );
                 }
             }
             window_tree_type::WINDOW_TREE_PANE => {
@@ -974,9 +1096,10 @@ unsafe fn window_tree_search(
                     let cmd: *mut u8 =
                         osdep_get_name((*wp.as_ptr()).fd, (&raw const (*wp.as_ptr()).tty).cast());
                     if cmd.is_null() || *cmd == b'\0' {
+                        free_(cmd);
                         return false;
                     } else {
-                        let retval = !libc::strstr(cmd, ss).is_null();
+                        let retval = mode_tree_find(CStr::from_ptr(cmd.cast()).to_bytes(), ss, icase);
                         free_(cmd);
                         return retval;
                     }
@@ -1033,8 +1156,104 @@ unsafe fn window_tree_get_key(
     }
 }
 
+/// Swap the windows of two winlinks of one session, so they change places in the tree.
+unsafe fn window_tree_swap(
+    cur_itemdata: NonNull<c_void>,
+    other_itemdata: NonNull<c_void>,
+    sort_crit: *mut sort_criteria,
+) -> bool {
+    unsafe {
+        let cur: NonNull<window_tree_itemdata> = cur_itemdata.cast();
+        let other: NonNull<window_tree_itemdata> = other_itemdata.cast();
+        let mut cur_session = None;
+        let mut cur_winlink = None;
+        let mut cur_pane = None;
+        let mut other_session = None;
+        let mut other_winlink = None;
+        let mut other_pane = None;
+
+        if (*cur.as_ptr()).type_ != (*other.as_ptr()).type_ {
+            return false;
+        }
+        if (*cur.as_ptr()).type_ != window_tree_type::WINDOW_TREE_WINDOW {
+            return false;
+        }
+
+        window_tree_pull_item(cur, &raw mut cur_session, &raw mut cur_winlink, &raw mut cur_pane);
+        window_tree_pull_item(
+            other,
+            &raw mut other_session,
+            &raw mut other_winlink,
+            &raw mut other_pane,
+        );
+        let (Some(cur_session), Some(cur_winlink), Some(other_session), Some(other_winlink)) =
+            (cur_session, cur_winlink, other_session, other_winlink)
+        else {
+            return false;
+        };
+        let (cur_session, cur_winlink) = (cur_session.as_ptr(), cur_winlink.as_ptr());
+        let (other_session, other_winlink) = (other_session.as_ptr(), other_winlink.as_ptr());
+
+        if cur_session != other_session {
+            return false;
+        }
+
+        // Swapping indexes would not swap positions in the tree, so prevent swapping to avoid
+        // confusing the user.
+        if sort_would_window_tree_swap(&*sort_crit, cur_winlink, other_winlink) {
+            return false;
+        }
+
+        let other_window = (*other_winlink).window;
+        tailq_remove::<_, discr_wentry>(&raw mut (*other_window).winlinks, other_winlink);
+        let cur_window = (*cur_winlink).window;
+        tailq_remove::<_, discr_wentry>(&raw mut (*cur_window).winlinks, cur_winlink);
+
+        (*other_winlink).window = cur_window;
+        tailq_insert_tail::<_, discr_wentry>(&raw mut (*cur_window).winlinks, other_winlink);
+        (*cur_winlink).window = other_window;
+        tailq_insert_tail::<_, discr_wentry>(&raw mut (*other_window).winlinks, cur_winlink);
+
+        if (*cur_session).curw == cur_winlink {
+            session_set_current(cur_session, other_winlink);
+        } else if (*cur_session).curw == other_winlink {
+            session_set_current(cur_session, cur_winlink);
+        }
+        session_group_synchronize_from(cur_session);
+        server_redraw_session_group(cur_session);
+        recalculate_sizes();
+
+        true
+    }
+}
+
+const WINDOW_TREE_HELP_LINES: [&str; 13] = [
+    "#[fg=themelightgrey]      Enter #[#{E:tree-mode-border-style},acs]x#[default] Choose selected item",
+    "#[fg=themelightgrey]       S-Up #[#{E:tree-mode-border-style},acs]x#[default] Swap current and previous window",
+    "#[fg=themelightgrey]     S-Down #[#{E:tree-mode-border-style},acs]x#[default] Swap current and next window",
+    "#[fg=themelightgrey]          x #[#{E:tree-mode-border-style},acs]x#[default] Kill selected item",
+    "#[fg=themelightgrey]          X #[#{E:tree-mode-border-style},acs]x#[default] Kill tagged items",
+    "#[fg=themelightgrey]          < #[#{E:tree-mode-border-style},acs]x#[default] Scroll previews left",
+    "#[fg=themelightgrey]          > #[#{E:tree-mode-border-style},acs]x#[default] Scroll previews right",
+    "#[fg=themelightgrey]          m #[#{E:tree-mode-border-style},acs]x#[default] Set the marked pane",
+    "#[fg=themelightgrey]          M #[#{E:tree-mode-border-style},acs]x#[default] Clear the marked pane",
+    "#[fg=themelightgrey]          i #[#{E:tree-mode-border-style},acs]x#[default] Toggle session, window and pane information",
+    "#[fg=themelightgrey]          : #[#{E:tree-mode-border-style},acs]x#[default] Run a command for each tagged item",
+    "#[fg=themelightgrey]          f #[#{E:tree-mode-border-style},acs]x#[default] Enter a format",
+    "#[fg=themelightgrey]          H #[#{E:tree-mode-border-style},acs]x#[default] Jump to the starting pane",
+];
+
+fn window_tree_help() -> (u32, &'static str, &'static [&'static str]) {
+    (51, "item", &WINDOW_TREE_HELP_LINES)
+}
+
+fn window_tree_sort(sort_crit: &mut sort_criteria) {
+    sort_use_order_seq(sort_crit, &WINDOW_TREE_ORDER_SEQ);
+}
+
 unsafe fn window_tree_init(
     wme: NonNull<window_mode_entry>,
+    _item: *mut cmdq_item,
     fs: *mut cmd_find_state,
     args: *mut args,
 ) -> *mut screen {
@@ -1074,6 +1293,10 @@ unsafe fn window_tree_init(
             (*data).command = xstrdup(args_string(args, 0)).as_ptr();
         }
         (*data).squash_groups = !args_has(args, 'G');
+        (*data).hide_preview_this_pane = args_has(args, 'h');
+        if args_has(args, 'y') {
+            (*data).prompt_flags = prompt_flags::PROMPT_ACCEPT;
+        }
 
         (*data).data = mode_tree_start(
             wp,
@@ -1084,12 +1307,15 @@ unsafe fn window_tree_init(
             Some(window_tree_menu),
             None,
             Some(window_tree_get_key),
+            Some(window_tree_swap),
+            Some(window_tree_sort),
+            Some(window_tree_help),
             data.cast(),
             WINDOW_TREE_MENU_ITEMS.as_slice(),
-            &WINDOW_TREE_SORT_LIST,
             &raw mut s,
         );
         mode_tree_zoom((*data).data, args);
+        mode_tree_view_name((*data).data, "preview");
 
         mode_tree_build((*data).data);
         mode_tree_draw(&mut *(*data).data);
@@ -1235,13 +1461,16 @@ unsafe fn window_tree_command_callback(
     c: *mut client,
     data: NonNull<window_tree_modedata>,
     s: *const u8,
-    _done: i32,
-) -> i32 {
+    _key: prompt_key_result,
+) -> prompt_result {
     unsafe {
         if s.is_null() || *s == b'\0' || (*data.as_ptr()).dead != 0 {
-            return 0;
+            return prompt_result::PROMPT_CLOSE;
         }
 
+        // The reference is for the command that is queued below. It is taken first: the commands
+        // can end the mode (and its prompt, which holds the other reference).
+        (*data.as_ptr()).references += 1;
         (*data.as_ptr()).entered = s;
         mode_tree_each_tagged(
             (*data.as_ptr()).data,
@@ -1252,14 +1481,13 @@ unsafe fn window_tree_command_callback(
         );
         (*data.as_ptr()).entered = null_mut();
 
-        (*data.as_ptr()).references += 1;
         let data = data.as_ptr();
         cmdq_append(
             c,
             cmdq_get_callback!(window_tree_command_done, data.cast()).as_ptr(),
         );
 
-        0
+        prompt_result::PROMPT_CLOSE
     }
 }
 
@@ -1309,28 +1537,30 @@ unsafe fn window_tree_kill_current_callback(
     c: *mut client,
     data: NonNull<window_tree_modedata>,
     s: *const u8,
-    _: i32,
-) -> i32 {
+    _key: prompt_key_result,
+) -> prompt_result {
     unsafe {
         let mtd: *mut mode_tree_data = (*data.as_ptr()).data;
 
         if s.is_null() || *s == b'\0' || (*data.as_ptr()).dead != 0 {
-            return 0;
+            return prompt_result::PROMPT_CLOSE;
         }
         if !(*s).eq_ignore_ascii_case(&b'y') || *s.add(1) != b'\0' {
-            return 0;
+            return prompt_result::PROMPT_CLOSE;
         }
 
+        // The reference is for the command that is queued below. It is taken first: the kill can
+        // end the mode (the window of the tree) and with it the prompt that runs this function.
+        (*data.as_ptr()).references += 1;
         window_tree_kill_each(data.cast(), mode_tree_get_current(mtd), c, KEYC_NONE);
         server_renumber_all();
 
-        (*data.as_ptr()).references += 1;
         cmdq_append(
             c,
             cmdq_get_callback!(window_tree_command_done, data.as_ptr().cast()).as_ptr(),
         );
 
-        0
+        prompt_result::PROMPT_CLOSE
     }
 }
 
@@ -1338,22 +1568,23 @@ unsafe fn window_tree_kill_tagged_callback(
     c: *mut client,
     data: NonNull<window_tree_modedata>,
     s: *const u8,
-    _: i32,
-) -> i32 {
+    _key: prompt_key_result,
+) -> prompt_result {
     unsafe {
         let mtd: *mut mode_tree_data = (*data.as_ptr()).data;
 
         if s.is_null() || *s == b'\0' || (*data.as_ptr()).dead != 0 {
-            return 0;
+            return prompt_result::PROMPT_CLOSE;
         }
         if !(*s).eq_ignore_ascii_case(&b'y') || *s.add(1) != b'\0' {
-            return 0;
+            return prompt_result::PROMPT_CLOSE;
         }
 
+        // The reference is for the command that is queued below (see the other kill callback).
+        (*data.as_ptr()).references += 1;
         mode_tree_each_tagged(mtd, Some(window_tree_kill_each), c, KEYC_NONE, 1);
         server_renumber_all();
 
-        (*data.as_ptr()).references += 1;
         cmdq_append(
             c,
             cmdq_get_callback1(
@@ -1364,7 +1595,7 @@ unsafe fn window_tree_kill_tagged_callback(
             .as_ptr(),
         );
 
-        0
+        prompt_result::PROMPT_CLOSE
     }
 }
 
@@ -1379,7 +1610,7 @@ unsafe fn window_tree_mouse(
         let mut wl = None;
         let mut wp = None;
 
-        if key != keyc::KEYC_MOUSEDOWN1_PANE as u64 {
+        if key != KEYC_MOUSEDOWN1_PANE {
             return KEYC_NONE;
         }
 
@@ -1472,7 +1703,15 @@ unsafe fn window_tree_key(
 
         let mut item: NonNull<window_tree_itemdata> = mode_tree_get_current((*data).data).cast();
 
+        // A prompt callback in mode_tree_key can end this mode (a kill of the own window): hold
+        // a reference, and leave when the mode is gone.
+        (*data).references += 1;
         let mut finished = mode_tree_key((*data).data, c, &raw mut key, m, &raw mut x, &raw mut y);
+        let dead = (*data).dead != 0;
+        window_tree_destroy(NonNull::new_unchecked(data));
+        if dead {
+            return;
+        }
 
         'again: loop {
             let new_item: NonNull<window_tree_itemdata> =
@@ -1486,26 +1725,30 @@ unsafe fn window_tree_key(
                 continue 'again;
             }
 
-            match key as u8 {
-                b'<' => (*data).offset -= 1,
-                b'>' => (*data).offset += 1,
-                b'H' => {
+            match u8::try_from(key).ok() {
+                Some(b'<') => (*data).offset -= 1,
+                Some(b'>') => (*data).offset += 1,
+                Some(b'H') => {
                     mode_tree_expand((*data).data, (*fsp).s as u64);
                     mode_tree_expand((*data).data, (*fsp).wl as u64);
                     if !mode_tree_set_current((*data).data, (*wme.as_ptr()).wp as u64) {
                         mode_tree_set_current((*data).data, (*fsp).wl as u64);
                     }
                 }
-                b'm' => {
+                Some(b'm') => {
                     window_tree_pull_item(item, &raw mut ns, &raw mut nwl, &raw mut nwp);
                     server_set_marked(transmute_ptr(ns), transmute_ptr(nwl), transmute_ptr(nwp));
                     mode_tree_build((*data).data);
                 }
-                b'M' => {
+                Some(b'M') => {
                     server_clear_marked();
                     mode_tree_build((*data).data);
                 }
-                b'x' => {
+                Some(b'i') => {
+                    (*data).preview_is_info = !(*data).preview_is_info;
+                    mode_tree_view_name((*data).data, if (*data).preview_is_info { "info" } else { "preview" });
+                }
+                Some(b'x') => {
                     window_tree_pull_item(item, &raw mut ns, &raw mut nwl, &raw mut nwp);
                     // TODO there were breaks here which would have broken out
                     match (*item.as_ptr()).type_ {
@@ -1532,40 +1775,44 @@ unsafe fn window_tree_key(
                         break;
                     }
                     (*data).references += 1;
-                    status_prompt_set(
+                    mode_tree_set_prompt(
+                        (*data).data,
                         c,
-                        null_mut(),
                         prompt,
                         c!(""),
-                        window_tree_kill_current_callback,
-                        window_tree_command_free,
-                        data,
-                        prompt_flags::PROMPT_SINGLE | prompt_flags::PROMPT_NOFORMAT,
                         prompt_type::PROMPT_TYPE_COMMAND,
+                        prompt_flags::PROMPT_SINGLE
+                            | prompt_flags::PROMPT_NOFORMAT
+                            | (*data).prompt_flags,
+                        window_tree_kill_current_callback,
+                        Some(window_tree_command_free),
+                        data,
                     );
                     free_(prompt);
                 }
-                b'X' => {
+                Some(b'X') => {
                     tagged = mode_tree_count_tagged((*data).data);
                     if tagged == 0 {
                         break;
                     }
                     prompt = format_nul!("Kill {} tagged? ", tagged);
                     (*data).references += 1;
-                    status_prompt_set(
+                    mode_tree_set_prompt(
+                        (*data).data,
                         c,
-                        null_mut(),
                         prompt,
                         c!(""),
-                        window_tree_kill_tagged_callback,
-                        window_tree_command_free,
-                        data,
-                        prompt_flags::PROMPT_SINGLE | prompt_flags::PROMPT_NOFORMAT,
                         prompt_type::PROMPT_TYPE_COMMAND,
+                        prompt_flags::PROMPT_SINGLE
+                            | prompt_flags::PROMPT_NOFORMAT
+                            | (*data).prompt_flags,
+                        window_tree_kill_tagged_callback,
+                        Some(window_tree_command_free),
+                        data,
                     );
                     free_(prompt);
                 }
-                b':' => {
+                Some(b':') => {
                     tagged = mode_tree_count_tagged((*data).data);
                     prompt = if tagged != 0 {
                         format_nul!("({} tagged) ", tagged)
@@ -1573,20 +1820,20 @@ unsafe fn window_tree_key(
                         format_nul!("(current) ")
                     };
                     (*data).references += 1;
-                    status_prompt_set(
+                    mode_tree_set_prompt(
+                        (*data).data,
                         c,
-                        null_mut(),
                         prompt,
                         c!(""),
-                        window_tree_command_callback,
-                        window_tree_command_free,
-                        data,
-                        prompt_flags::PROMPT_NOFORMAT,
                         prompt_type::PROMPT_TYPE_COMMAND,
+                        prompt_flags::PROMPT_NOFORMAT,
+                        window_tree_command_callback,
+                        Some(window_tree_command_free),
+                        data,
                     );
                     free_(prompt);
                 }
-                b'\r' => {
+                Some(b'\r') => {
                     if let Some(name) = window_tree_get_target(item, &raw mut fs) {
                         mode_tree_run_command(c, null_mut(), (*data).command, Some(&name));
                     }

@@ -16,16 +16,49 @@ use crate::*;
 static mut ALL_IMAGES: images = TAILQ_HEAD_INITIALIZER!(ALL_IMAGES);
 
 static mut ALL_IMAGES_COUNT: u32 = 0;
+const MAX_IMAGE_COUNT: u32 = 20;
+
+unsafe fn image_log(im: NonNull<image>, from: &str, msg: Option<std::fmt::Arguments>) {
+    unsafe {
+        if log_get_level() == 0 {
+            return;
+        }
+
+        let im = im.as_ptr();
+        match msg {
+            None => log_debug!(
+                "{}: {:p} ({}x{} {},{})",
+                from,
+                im,
+                (*im).sx,
+                (*im).sy,
+                (*im).px,
+                (*im).py
+            ),
+            Some(msg) => log_debug!(
+                "{}: {:p} ({}x{} {},{}): {}",
+                from,
+                im,
+                (*im).sx,
+                (*im).sy,
+                (*im).px,
+                (*im).py,
+                msg
+            ),
+        }
+    }
+}
 
 unsafe fn image_free(im: NonNull<image>) {
     unsafe {
+        image_log(im, "image_free", None);
+
         let im = im.as_ptr();
-        let s = (*im).s;
 
         tailq_remove::<_, discr_all_entry>(&raw mut ALL_IMAGES, im);
         ALL_IMAGES_COUNT -= 1;
 
-        tailq_remove::<_, discr_entry>(&raw mut (*s).images, im);
+        tailq_remove::<_, discr_entry>((*im).list, im);
         crate::image_sixel::sixel_free((*im).data);
         free_((*im).fallback);
         free_(im);
@@ -36,6 +69,9 @@ pub unsafe fn image_free_all(s: *mut screen) -> bool {
     unsafe {
         let redraw = !tailq_empty(&raw mut (*s).images);
 
+        if redraw {
+            log_debug!("image_free_all");
+        }
         for im in tailq_foreach::<_, discr_entry>(&raw mut (*s).images) {
             image_free(im);
         }
@@ -45,6 +81,9 @@ pub unsafe fn image_free_all(s: *mut screen) -> bool {
 
 /// Create text placeholder for an image.
 pub fn image_fallback(sx: u32, sy: u32) -> CString {
+    if sy == 0 {
+        return CString::default();
+    }
     let sx = sx as usize;
     let sy = sy as usize;
 
@@ -86,18 +125,20 @@ pub unsafe fn image_store(s: *mut screen, si: *mut sixel_image) -> *mut image {
             sx: 0,
             sy: 0,
             fallback: null_mut(),
-            all_entry: zeroed(),
+            list: &raw mut (*s).images,
             entry: zeroed(),
+            all_entry: zeroed(),
         });
 
         (im.sx, im.sy) = crate::image_sixel::sixel_size_in_cells(&*si);
 
         im.fallback = image_fallback(im.sx, im.sy).into_raw().cast();
 
+        image_log(NonNull::from(&mut *im), "image_store", None);
         tailq_insert_tail::<image, discr_entry>(&raw mut (*s).images, &mut *im);
         tailq_insert_tail::<image, discr_all_entry>(&raw mut ALL_IMAGES, &mut *im);
         ALL_IMAGES_COUNT += 1;
-        if ALL_IMAGES_COUNT == 10 {
+        if ALL_IMAGES_COUNT == MAX_IMAGE_COUNT {
             image_free(NonNull::new(tailq_first::<image>(&raw mut ALL_IMAGES)).unwrap());
         }
 
@@ -110,7 +151,13 @@ pub unsafe fn image_check_line(s: *mut screen, py: u32, ny: u32) -> bool {
         let mut redraw = false;
 
         for im in tailq_foreach::<_, discr_entry>(&raw mut (*s).images) {
-            if py + ny > (*im.as_ptr()).py && py < (*im.as_ptr()).py + (*im.as_ptr()).sy {
+            let in_ = py + ny > (*im.as_ptr()).py && py < (*im.as_ptr()).py + (*im.as_ptr()).sy;
+            image_log(
+                im,
+                "image_check_line",
+                Some(format_args!("py={py}, ny={ny}, in={}", in_ as i32)),
+            );
+            if in_ {
                 image_free(im);
                 redraw = true;
             }
@@ -124,14 +171,19 @@ pub unsafe fn image_check_area(s: *mut screen, px: u32, py: u32, nx: u32, ny: u3
         let mut redraw = false;
 
         for im in tailq_foreach::<_, discr_entry>(&raw mut (*s).images) {
-            if py + ny <= (*im.as_ptr()).py || py >= (*im.as_ptr()).py + (*im.as_ptr()).sy {
-                continue;
+            let in_ = py < (*im.as_ptr()).py + (*im.as_ptr()).sy
+                && py + ny > (*im.as_ptr()).py
+                && px < (*im.as_ptr()).px + (*im.as_ptr()).sx
+                && px + nx > (*im.as_ptr()).px;
+            image_log(
+                im,
+                "image_check_area",
+                Some(format_args!("py={py}, ny={ny}, in={}", in_ as i32)),
+            );
+            if in_ {
+                image_free(im);
+                redraw = true;
             }
-            if px + nx <= (*im.as_ptr()).px || px >= (*im.as_ptr()).px + (*im.as_ptr()).sx {
-                continue;
-            }
-            image_free(im);
-            redraw = true;
         }
         redraw
     }
@@ -143,17 +195,32 @@ pub unsafe fn image_scroll_up(s: *mut screen, lines: u32) -> bool {
 
         for im in tailq_foreach::<_, discr_entry>(&raw mut (*s).images) {
             if (*im.as_ptr()).py >= lines {
+                image_log(
+                    im,
+                    "image_scroll_up",
+                    Some(format_args!("1, lines={lines}")),
+                );
                 (*im.as_ptr()).py -= lines;
                 redraw = true;
                 continue;
             }
             if (*im.as_ptr()).py + (*im.as_ptr()).sy <= lines {
+                image_log(
+                    im,
+                    "image_scroll_up",
+                    Some(format_args!("2, lines={lines}")),
+                );
                 image_free(im);
                 redraw = true;
                 continue;
             }
             let sx = (*im.as_ptr()).sx;
             let sy = ((*im.as_ptr()).py + (*im.as_ptr()).sy) - lines;
+            image_log(
+                im,
+                "image_scroll_up",
+                Some(format_args!("3, lines={lines}, sy={sy}")),
+            );
 
             let new = crate::image_sixel::sixel_scale(
                 (*im.as_ptr()).data,
@@ -179,5 +246,26 @@ pub unsafe fn image_scroll_up(s: *mut screen, lines: u32) -> bool {
             redraw = true;
         }
         redraw
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::image_fallback;
+
+    #[test]
+    fn fallback_of_zero_height_is_empty() {
+        assert_eq!(image_fallback(10, 0).to_bytes(), b"");
+        assert_eq!(image_fallback(0, 0).to_bytes(), b"");
+    }
+
+    #[test]
+    fn fallback_has_one_line_per_row() {
+        let text = image_fallback(30, 3);
+        let lines: Vec<&[u8]> = text.to_bytes().split(|&b| b == b'\n').collect();
+        // Three rows end in "\r\n", so the split leaves an empty last piece.
+        assert_eq!(lines.len(), 4);
+        assert!(lines[0].starts_with(b"SIXEL IMAGE (30x3)"));
+        assert_eq!(lines[1], format!("{}\r", "+".repeat(30)).as_bytes());
     }
 }

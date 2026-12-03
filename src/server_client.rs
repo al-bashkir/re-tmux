@@ -18,11 +18,6 @@ use crate::{
 };
 use crate::options_::*;
 
-/// Compare client windows.
-pub fn server_client_window_cmp(cw1: &client_window, cw2: &client_window) -> std::cmp::Ordering {
-    cw1.window.cmp(&cw2.window)
-}
-
 /// Number of attached clients.
 pub unsafe fn server_client_how_many() -> u32 {
     unsafe {
@@ -94,6 +89,9 @@ pub unsafe fn server_client_set_overlay(
         if (*c).overlay_mode.is_none() {
             (*c).tty.flags |= tty_flags::TTY_NOCURSOR;
         }
+        if !(*c).session.is_null() {
+            window_update_focus((*(*(*c).session).curw).window);
+        }
         server_redraw_client(c);
     }
 }
@@ -118,15 +116,25 @@ pub unsafe fn server_client_clear_overlay(c: *mut client) {
         (*c).overlay_draw = None;
         (*c).overlay_key = None;
         (*c).overlay_free = None;
+        (*c).overlay_resize = None;
         (*c).overlay_data = null_mut();
 
         (*c).tty.flags &= !(tty_flags::TTY_FREEZE | tty_flags::TTY_NOCURSOR);
+        if !(*c).session.is_null() {
+            window_update_focus((*(*(*c).session).curw).window);
+        }
         server_redraw_client(c);
     }
 }
 
-/// Given overlay position and dimensions, return parts of the input range which are visible.
-pub unsafe fn server_client_overlay_range(
+/// Are these ranges empty? That is, nothing is visible.
+pub fn server_client_ranges_is_empty(r: &visible_ranges) -> bool {
+    r.ranges.iter().all(|rr| rr.nx == 0)
+}
+
+/// Given overlay position and dimensions, return parts of the input range which are visible. The
+/// result is one range, or two (left and right of the overlay) of which one or both may be empty.
+pub fn server_client_overlay_range(
     x: u32,
     y: u32,
     sx: u32,
@@ -134,48 +142,37 @@ pub unsafe fn server_client_overlay_range(
     px: u32,
     py: u32,
     nx: u32,
-    r: *mut overlay_ranges,
+    r: &mut visible_ranges,
 ) {
-    unsafe {
-        // Return up to 2 ranges.
-        (*r).px[2] = 0;
-        (*r).nx[2] = 0;
+    r.ranges.clear();
 
-        // Trivial case of no overlap in the y direction.
-        if py < y || py > y + sy - 1 {
-            (*r).px[0] = px;
-            (*r).nx[0] = nx;
-            (*r).px[1] = 0;
-            (*r).nx[1] = 0;
-            return;
-        }
-
-        // Visible bit to the left of the popup.
-        if px < x {
-            (*r).px[0] = px;
-            (*r).nx[0] = x - px;
-            if (*r).nx[0] > nx {
-                (*r).nx[0] = nx;
-            }
-        } else {
-            (*r).px[0] = 0;
-            (*r).nx[0] = 0;
-        }
-
-        // Visible bit to the right of the popup.
-        let mut ox = x + sx;
-        if px > ox {
-            ox = px;
-        }
-        let onx = px + nx;
-        if onx > ox {
-            (*r).px[1] = ox;
-            (*r).nx[1] = onx - ox;
-        } else {
-            (*r).px[1] = 0;
-            (*r).nx[1] = 0;
-        }
+    // Trivial case of no overlap in the y direction.
+    if py < y || py >= y.saturating_add(sy) {
+        r.ranges.push(visible_range { px, nx });
+        return;
     }
+
+    // Visible bit to the left of the popup.
+    r.ranges.push(if px < x {
+        visible_range {
+            px,
+            nx: cmp::min(x - px, nx),
+        }
+    } else {
+        visible_range { px: 0, nx: 0 }
+    });
+
+    // Visible bit to the right of the popup.
+    let ox = cmp::max(x.saturating_add(sx), px);
+    let onx = px.saturating_add(nx);
+    r.ranges.push(if onx > ox {
+        visible_range {
+            px: ox,
+            nx: onx - ox,
+        }
+    } else {
+        visible_range { px: 0, nx: 0 }
+    });
 }
 
 /// Check if this client is inside this server.
@@ -264,11 +261,12 @@ pub unsafe fn server_client_create(fd: i32) -> *mut client {
         (*c).out_fd = -1;
 
         (*c).queue = cmdq_new().as_ptr();
-        rb_init(&raw mut (*c).windows);
         rb_init(&raw mut (*c).files);
 
         (*c).tty.sx = 80;
         (*c).tty.sy = 24;
+        (*c).theme_colours = [8; COLOUR_THEME_COUNT];
+        (*c).theme = client_theme::THEME_UNKNOWN;
 
         status_init(c);
         (*c).flags |= client_flag::FOCUSED;
@@ -286,6 +284,15 @@ pub unsafe fn server_client_create(fd: i32) -> *mut client {
             server_client_click_timer,
             NonNull::new_unchecked(c),
         );
+        evtimer_set(
+            &raw mut (*c).exit_timer,
+            server_client_exit_timer,
+            NonNull::new_unchecked(c),
+        );
+
+        (*c).click_wp = -1;
+
+        tailq_init(&raw mut (*c).input_requests);
 
         tailq_insert_tail(&raw mut CLIENTS, c);
         log_debug!("new client {:p}", c);
@@ -335,6 +342,7 @@ pub unsafe fn server_client_open(c: *mut client, cause: *mut *mut u8) -> i32 {
             return -1;
         }
 
+        server_client_update_theme_colours(c);
         0
     }
 }
@@ -371,6 +379,65 @@ pub unsafe fn server_client_attached_lost(c: *mut client) {
     }
 }
 
+/// Add the session, window, window index and pane of the target of a client event to a payload.
+unsafe fn server_client_add_target(ep: &mut event_payload, fs: &cmd_find_state) {
+    unsafe {
+        if !fs.w.is_null() {
+            event_payload_set_window(ep, "window", fs.w);
+        }
+        if !fs.wl.is_null() {
+            event_payload_set_int(ep, "window_index", (*fs.wl).idx);
+        } else if fs.idx != -1 {
+            event_payload_set_int(ep, "window_index", fs.idx);
+        }
+        if !fs.wp.is_null() {
+            event_payload_set_pane(ep, "pane", fs.wp);
+        }
+    }
+}
+
+/// Fire the event for a client that is attached to another session, with the old and new session.
+unsafe fn server_client_fire_session_changed(c: *mut client, old: *mut session) {
+    unsafe {
+        let mut ep = event_payload_create();
+        let mut fs: cmd_find_state = zeroed();
+
+        cmd_find_from_client(&raw mut fs, c, cmd_find_flags::empty());
+        event_payload_set_target(&mut ep, &raw const fs);
+        event_payload_set_client(&mut ep, "client", c);
+        if !fs.s.is_null() {
+            event_payload_set_session(&mut ep, "session", fs.s);
+            event_payload_set_session(&mut ep, "new_session", fs.s);
+        }
+        if !old.is_null() {
+            event_payload_set_session(&mut ep, "old_session", old);
+        }
+        server_client_add_target(&mut ep, &fs);
+        events_fire("client-session-changed", ep);
+    }
+}
+
+/// Fire the event for a resized client, with the size before and after.
+unsafe fn server_client_fire_resized(c: *mut client, old_sx: u32, old_sy: u32) {
+    unsafe {
+        let mut ep = event_payload_create();
+        let mut fs: cmd_find_state = zeroed();
+
+        cmd_find_from_client(&raw mut fs, c, cmd_find_flags::empty());
+        event_payload_set_target(&mut ep, &raw const fs);
+        event_payload_set_client(&mut ep, "client", c);
+        if !fs.s.is_null() {
+            event_payload_set_session(&mut ep, "session", fs.s);
+        }
+        server_client_add_target(&mut ep, &fs);
+        event_payload_set_uint(&mut ep, "width", (*c).tty.sx);
+        event_payload_set_uint(&mut ep, "height", (*c).tty.sy);
+        event_payload_set_uint(&mut ep, "old_width", old_sx);
+        event_payload_set_uint(&mut ep, "old_height", old_sy);
+        events_fire("client-resized", ep);
+    }
+}
+
 /// Set client session.
 pub unsafe fn server_client_set_session(c: *mut client, s: *mut session) {
     unsafe {
@@ -388,16 +455,17 @@ pub unsafe fn server_client_set_session(c: *mut client, s: *mut session) {
             window_update_focus((*(*old).curw).window);
         }
         if !s.is_null() {
+            (*(*(*s).curw).window).latest = c.cast();
             recalculate_sizes();
             window_update_focus((*(*s).curw).window);
             session_update_activity(s, null_mut());
+            session_theme_changed(s);
             libc::gettimeofday(&raw mut (*s).last_attached_time, null_mut());
             (*(*s).curw).flags &= !WINLINK_ALERTFLAGS;
-            (*(*(*s).curw).window).latest = c.cast();
             alerts_check_session(&*s);
             tty_update_client_offset(c);
             status_timer_start(NonNull::new_unchecked(c));
-            notify_client(c"client-session-changed", c);
+            server_client_fire_session_changed(c, old);
             server_redraw_client(c);
         }
 
@@ -409,6 +477,9 @@ pub unsafe fn server_client_set_session(c: *mut client, s: *mut session) {
 /// Lost a client.
 pub unsafe fn server_client_lost(c: *mut client) {
     unsafe {
+        if CFG_CLIENT == c {
+            CFG_CLIENT = null_mut();
+        }
         (*c).flags |= client_flag::DEAD;
 
         server_client_clear_overlay(c);
@@ -419,17 +490,21 @@ pub unsafe fn server_client_lost(c: *mut client) {
             (*cf).error = libc::EINTR;
             file_fire_done(cf);
         }
-        for cw in rb_foreach(&raw mut (*c).windows).map(NonNull::as_ptr) {
-            rb_remove(&raw mut (*c).windows, cw);
-            free_(cw);
-        }
 
         tailq_remove(&raw mut CLIENTS, c);
         log_debug!("lost client {:p}", c);
 
+        cmd_wait_for_client_lost(c);
+        cmdq_next(c);
+
         if (*c).flags.intersects(client_flag::ATTACHED) {
             server_client_attached_lost(c);
-            notify_client(c"client-detached", c);
+            events_fire_client("client-detached", c);
+        }
+        if !(*c).name.is_null()
+            && (*c).flags.intersects(client_flag::CONTROL | client_flag::TERMINAL)
+        {
+            events_fire_client("client-closed", c);
         }
 
         if (*c).flags.intersects(client_flag::CONTROL) {
@@ -439,19 +514,26 @@ pub unsafe fn server_client_lost(c: *mut client) {
             tty_free(&raw mut (*c).tty);
         }
         free_((*c).ttyname);
-        free_((*c).clipboard_panes);
 
         free_((*c).term_name);
         free_((*c).term_type);
         tty_term_free_list((*c).term_caps, (*c).term_ncaps);
 
         status_free(c);
+        input_cancel_requests(c);
 
         free_((*c).title);
+        free_((*c).path);
         free_((*c).cwd.cast_mut()); // TODO cast away const
+        free_((*c).exit_session);
+        free_((*c).exit_message);
 
         evtimer_del(&raw mut (*c).repeat_timer);
         evtimer_del(&raw mut (*c).click_timer);
+        evtimer_del(&raw mut (*c).exit_timer);
+        if event_initialized(&raw const (*c).cycle_timer) != 0 {
+            evtimer_del(&raw mut (*c).cycle_timer);
+        }
 
         key_bindings_unref_table((*c).keytable);
 
@@ -459,10 +541,6 @@ pub unsafe fn server_client_lost(c: *mut client) {
         if event_initialized(&raw mut (*c).message_timer) != 0 {
             evtimer_del(&raw mut (*c).message_timer);
         }
-
-        free_((*c).prompt_saved);
-        free_((*c).prompt_string);
-        free_((*c).prompt_buffer);
 
         format_lost_client(c);
         environ_free((*c).environ);
@@ -511,10 +589,12 @@ pub unsafe extern "C-unwind" fn server_client_free(_fd: i32, _events: i16, arg: 
         let c: *mut client = arg.cast();
         log_debug!("free client {:p} ({} references)", c, (*c).references);
 
+        drop((*c).redraw_scene.take());
         cmdq_free((*c).queue);
 
         if (*c).references == 0 {
             free_((*c).name.cast_mut());
+            free_((*c).user.cast_mut());
             free_(c);
         }
     }
@@ -586,14 +666,226 @@ pub unsafe fn server_client_exec(c: *mut client, cmd: *const u8) {
     }
 }
 
+/// Is this point inside the area of an auto-hide scrollbar that reacts to the mouse?
+unsafe fn server_client_in_scrollbar_area(wp: *mut window_pane, px: i64, py: i64) -> bool {
+    unsafe {
+        let w = (*wp).window;
+
+        if !window_pane_scrollbar_overlay(wp) {
+            return false;
+        }
+        let (yoff, psy) = (i64::from((*wp).yoff), i64::from((*wp).sy));
+        if py < yoff || py >= yoff + psy {
+            return false;
+        }
+
+        let psx = i64::from((*wp).sx);
+        let mut total = i64::from((*wp).scrollbar_style.width) + i64::from((*wp).scrollbar_style.pad);
+        if total == 0 || total > psx {
+            total = psx;
+        }
+
+        let xoff = i64::from((*wp).xoff);
+        let (start, end) = if (*w).sb_pos == PANE_SCROLLBARS_LEFT {
+            (xoff, xoff + total - 1)
+        } else {
+            let end = xoff + psx - 1;
+            (end - total + 1, end)
+        };
+        px >= start && px <= end
+    }
+}
+
+/// Show the auto-hide scrollbars the mouse is over, and start the timer of the others, when the
+/// mouse moves.
+unsafe fn server_client_update_scrollbar_hover(c: *mut client, type_: key_code_type, px: i64, py: i64) {
+    unsafe {
+        if type_ != key_code_type::KEYC_TYPE_MOUSEMOVE {
+            return;
+        }
+
+        let w = (*(*(*c).session).curw).window;
+        for wp in tailq_foreach::<window_pane, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+            if !window_pane_is_visible(wp) {
+                continue;
+            }
+            if server_client_in_scrollbar_area(wp, px, py) {
+                window_pane_scrollbar_show(wp, true);
+            } else {
+                window_pane_scrollbar_start_timer(wp);
+            }
+        }
+    }
+}
+
+/// Work out where a position in the window is: pane, scrollbar, border or nowhere.
+unsafe fn server_client_check_mouse_in_pane(
+    wp: *mut window_pane,
+    px: u32,
+    py: u32,
+    sl_mpos: &mut u32,
+) -> key_code_mouse_location {
+    use crate::key_code_mouse_location::*;
+    unsafe {
+        let w = (*wp).window;
+        let sb_pos = (*w).sb_pos;
+        let pane_status = window_pane_get_pane_status(wp);
+
+        // Positions are signed (like the ints of C): a border can be at -1.
+        let (xoff, yoff) = ((*wp).xoff as i64, (*wp).yoff as i64);
+        let (psx, psy) = ((*wp).sx as i64, (*wp).sy as i64);
+        let (px, py) = (px as i64, py as i64);
+        let floating = window_pane_is_floating(wp);
+
+        let sb_overlay = window_pane_scrollbar_overlay(wp);
+        let (mut sb_w, sb_pad) = if window_pane_scrollbar_visible(wp) {
+            (
+                (*wp).scrollbar_style.width as i64,
+                (*wp).scrollbar_style.pad as i64,
+            )
+        } else {
+            (0, 0)
+        };
+        if sb_overlay && sb_w > psx {
+            sb_w = psx;
+        }
+
+        let pane_status_line = if pane_status == pane_status::PANE_STATUS_TOP as i32 {
+            yoff - 1
+        } else if pane_status == pane_status::PANE_STATUS_BOTTOM as i32 {
+            yoff + psy
+        } else {
+            -1 // not used
+        };
+        let mut bdr_left = xoff - 1;
+        if !sb_overlay && sb_pos == PANE_SCROLLBARS_LEFT {
+            bdr_left -= sb_pad + sb_w;
+        }
+
+        // An overlay scrollbar is inside the pane: the rest of the pane has no border.
+        if sb_overlay && sb_w != 0 && py >= yoff && py < yoff + psy && px >= xoff && px < xoff + psx {
+            let (sb_start, sb_end) = if sb_pos == PANE_SCROLLBARS_LEFT {
+                (xoff, xoff + sb_w - 1)
+            } else {
+                let sb_end = xoff + psx - 1;
+                (sb_end - sb_w + 1, sb_end)
+            };
+            if px >= sb_start && px <= sb_end {
+                let slider_y = (*wp).sb_slider_y as i64;
+                let sl_top = yoff + slider_y;
+                let sl_bottom = yoff + slider_y + (*wp).sb_slider_h as i64 - 1;
+                return if py < sl_top {
+                    KEYC_MOUSE_LOCATION_SCROLLBAR_UP
+                } else if py <= sl_bottom {
+                    *sl_mpos = (py - slider_y - yoff) as u32;
+                    KEYC_MOUSE_LOCATION_SCROLLBAR_SLIDER
+                } else {
+                    KEYC_MOUSE_LOCATION_SCROLLBAR_DOWN
+                };
+            }
+            return KEYC_MOUSE_LOCATION_PANE;
+        }
+
+        // Check if point is within the pane or scrollbar.
+        if ((pane_status != pane_status::PANE_STATUS_OFF as i32
+            && py != pane_status_line
+            && py != yoff + psy)
+            || (yoff == 0 && py < psy)
+            || (py >= yoff && py < yoff + psy))
+            && ((sb_pos == PANE_SCROLLBARS_RIGHT && px < xoff + psx + sb_pad + sb_w)
+                || (sb_pos == PANE_SCROLLBARS_LEFT && px < xoff + psx - sb_pad - sb_w))
+        {
+            // Check if in the scrollbar.
+            if (sb_pos == PANE_SCROLLBARS_RIGHT
+                && (px >= xoff + psx + sb_pad && px < xoff + psx + sb_pad + sb_w))
+                || (sb_pos == PANE_SCROLLBARS_LEFT
+                    && (px >= xoff - sb_pad - sb_w && px < xoff - sb_pad))
+            {
+                // Check where inside the scrollbar.
+                let slider_y = (*wp).sb_slider_y as i64;
+                let sl_top = yoff + slider_y;
+                let sl_bottom = yoff + slider_y + (*wp).sb_slider_h as i64 - 1;
+                if py < sl_top {
+                    KEYC_MOUSE_LOCATION_SCROLLBAR_UP
+                } else if py >= sl_top && py <= sl_bottom {
+                    *sl_mpos = (py - slider_y - yoff) as u32;
+                    KEYC_MOUSE_LOCATION_SCROLLBAR_SLIDER
+                } else {
+                    // py > sl_bottom
+                    KEYC_MOUSE_LOCATION_SCROLLBAR_DOWN
+                }
+            } else if floating
+                && window_pane_get_pane_lines(wp) != pane_lines::PANE_LINES_NONE
+                && (px == bdr_left || py == yoff - 1 || py == yoff + psy)
+            {
+                // Floating pane left, bottom or top border.
+                KEYC_MOUSE_LOCATION_BORDER
+            } else {
+                // Must be inside the pane.
+                KEYC_MOUSE_LOCATION_PANE
+            }
+        } else {
+            // Try the pane borders.
+            let border = tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).any(|fwp| {
+                let fwp = fwp.as_ptr();
+                if !window_pane_is_visible(fwp) {
+                    return false;
+                }
+                if window_pane_is_floating(fwp)
+                    && window_pane_get_pane_lines(fwp) == pane_lines::PANE_LINES_NONE
+                {
+                    return false;
+                }
+                let (fxoff, fyoff) = ((*fwp).xoff as i64, (*fwp).yoff as i64);
+                let (fsx, fsy) = ((*fwp).sx as i64, (*fwp).sy as i64);
+                // The borders are outside the scrollbar of that pane.
+                let (sb_w, sb_pad) = if window_pane_scrollbar_reserve(fwp) {
+                    (
+                        (*fwp).scrollbar_style.width as i64,
+                        (*fwp).scrollbar_style.pad as i64,
+                    )
+                } else {
+                    (0, 0)
+                };
+                let bdr_top = fyoff - 1;
+                let bdr_bottom = fyoff + fsy;
+                let mut bdr_left = fxoff - 1;
+                let bdr_right = if sb_pos == PANE_SCROLLBARS_LEFT {
+                    bdr_left -= sb_pad + sb_w;
+                    fxoff + fsx
+                } else {
+                    // PANE_SCROLLBARS_RIGHT or none.
+                    fxoff + fsx + sb_pad + sb_w
+                };
+                // C 3.7 (9aa9a92f72) checks the top border only for a floating pane here, which
+                // would make the top border of a tiled pane with a status line "nowhere"; 3.8
+                // checks it for all panes.
+                (py >= fyoff - 1
+                    && py <= fyoff + fsy
+                    && (px == bdr_right
+                        // Floating pane, check left border.
+                        || (floating && px == bdr_left)))
+                    || (px >= bdr_left && px <= fxoff + fsx && (py == bdr_bottom || py == bdr_top))
+            });
+            if border {
+                KEYC_MOUSE_LOCATION_BORDER
+            } else {
+                KEYC_MOUSE_LOCATION_NOWHERE
+            }
+        }
+    }
+}
+
 /// Check for mouse keys.
 pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -> key_code {
     unsafe {
         let m = &raw mut (*event).m;
         let s = (*c).session;
+        let w = (*(*s).curw).window;
         let fs: *mut session;
 
         let fwl: *mut winlink;
+        let mut wp: *mut window_pane = null_mut();
         let fwp: *mut window_pane;
 
         // u_int x, y, b, sx, sy, px, py;
@@ -602,222 +894,223 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
         let mut b: u32 = 0;
         let mut sx: u32 = 0;
         let mut sy: u32 = 0;
-        let mut px: u32;
-        let mut py: u32;
+        let mut px: u32 = 0;
+        let mut py: u32 = 0;
+        // Are px and py the position of the event in the window? (C reads them unset after a
+        // status line event.)
+        let mut have_pos = false;
+        let mut sl_mpos: u32 = 0;
+        let mut lwp: *mut window_pane = null_mut();
 
         let mut ignore = 0;
 
-        let mut key: key_code = 0;
+        let mut key: key_code;
         let mut tv: libc::timeval = zeroed();
         let sr: *mut style_range;
 
-        #[derive(Copy, Clone, Eq, PartialEq)]
-        enum type_ {
-            NoType,
-            Move,
-            Down,
-            Up,
-            Drag,
-            Wheel,
-            Second,
-            Double,
-            Triple,
-        }
-        let mut type_ = type_::NoType;
+        let mut type_ = key_code_type::KEYC_TYPE_NOTYPE;
+        let mut loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_NOWHERE;
 
-        #[derive(Copy, Clone, Eq, PartialEq)]
-        enum where_ {
-            Nowhere,
-            Pane,
-            Status,
-            StatusLeft,
-            StatusRight,
-            StatusDefault,
-            Border,
-        }
-        let mut where_ = where_::Nowhere;
+        'have_event: {
+            log_debug!(
+                "{} mouse 0x{:02x} at {},{} (last {},{}) ({})",
+                _s((*c).name),
+                (*m).b,
+                (*m).x,
+                (*m).y,
+                (*m).lx,
+                (*m).ly,
+                (*c).tty.mouse_drag_flag
+            );
 
-        'out: {
-            'have_event: {
-                log_debug!(
-                    "{} mouse 0x{:02x} at {},{} (last {},{}) ({})",
-                    _s((*c).name),
-                    (*m).b,
-                    (*m).x,
-                    (*m).y,
-                    (*m).lx,
-                    (*m).ly,
-                    (*c).tty.mouse_drag_flag
-                );
+            // Find last pane, if any.
+            if (*c).tty.mouse_last_pane != -1 {
+                lwp = window_pane_find_by_id((*c).tty.mouse_last_pane as u32);
+                if !lwp.is_null() {
+                    log_debug!("{} mouse last pane %%{}", _s((*c).name), (*lwp).id);
+                }
+            }
 
-                // What type of event is this?
-                if (*event).key == keyc::KEYC_DOUBLECLICK as u64 {
-                    type_ = type_::Double;
+            // What type of event is this?
+            if (*event).key == keyc::KEYC_DOUBLECLICK as u64 {
+                type_ = key_code_type::KEYC_TYPE_DOUBLECLICK;
+                x = (*m).x;
+                y = (*m).y;
+                b = (*m).b;
+                ignore = 1;
+                log_debug!("double-click at {x},{y}");
+            } else if ((*m).sgr_type != b' ' as u32
+                && MOUSE_DRAG((*m).sgr_b)
+                && MOUSE_RELEASE((*m).sgr_b))
+                || ((*m).sgr_type == b' ' as u32
+                    && MOUSE_DRAG((*m).b)
+                    && MOUSE_RELEASE((*m).b)
+                    && MOUSE_RELEASE((*m).lb))
+            {
+                type_ = key_code_type::KEYC_TYPE_MOUSEMOVE;
+                x = (*m).x;
+                y = (*m).y;
+                b = 0;
+                log_debug!("move at {x},{y}");
+            } else if MOUSE_DRAG((*m).b) {
+                type_ = key_code_type::KEYC_TYPE_MOUSEDRAG;
+                if (*c).tty.mouse_drag_flag != 0 {
                     x = (*m).x;
                     y = (*m).y;
                     b = (*m).b;
-                    ignore = 1;
-                    log_debug!("double-click at {x},{y}");
-                } else if ((*m).sgr_type != b' ' as u32
-                    && MOUSE_DRAG((*m).sgr_b)
-                    && MOUSE_RELEASE((*m).sgr_b))
-                    || ((*m).sgr_type == b' ' as u32
-                        && MOUSE_DRAG((*m).b)
-                        && MOUSE_RELEASE((*m).b)
-                        && MOUSE_RELEASE((*m).lb))
-                {
-                    type_ = type_::Move;
+                    if x == (*m).lx && y == (*m).ly {
+                        return KEYC_UNKNOWN;
+                    }
+                    if (*c).tty.mouse_drag_status != 0 {
+                        x = (*c).tty.mouse_drag_x;
+                        y = (*c).tty.mouse_drag_y;
+                    }
+                    log_debug!("drag update at {x},{y}");
+                } else {
+                    x = (*m).lx;
+                    y = (*m).ly;
+                    b = (*m).lb;
+                    (*c).tty.mouse_drag_status = 0;
+                    log_debug!("drag start at {x},{y}");
+                }
+            } else if MOUSE_WHEEL((*m).b) {
+                type_ = if ((*m).b & MOUSE_MASK_BUTTONS) == MOUSE_WHEEL_UP {
+                    key_code_type::KEYC_TYPE_WHEELUP
+                } else {
+                    key_code_type::KEYC_TYPE_WHEELDOWN
+                };
+                x = (*m).x;
+                y = (*m).y;
+                b = (*m).b;
+                log_debug!("wheel at {},{}", x, y);
+            } else if MOUSE_RELEASE((*m).b) {
+                type_ = key_code_type::KEYC_TYPE_MOUSEUP;
+                x = (*m).x;
+                y = (*m).y;
+                b = (*m).lb;
+                if (*m).sgr_type == b'm' as u32 {
+                    b = (*m).sgr_b;
+                }
+                log_debug!("up at {},{}", x, y);
+            } else {
+                if (*c).flags.intersects(client_flag::DOUBLECLICK) {
+                    evtimer_del(&raw mut (*c).click_timer);
+                    (*c).flags &= !client_flag::DOUBLECLICK;
+                    type_ = key_code_type::KEYC_TYPE_SECONDCLICK;
                     x = (*m).x;
                     y = (*m).y;
-                    b = 0;
-                    log_debug!("move at {x},{y}");
-                } else if MOUSE_DRAG((*m).b) {
-                    type_ = type_::Drag;
-                    if (*c).tty.mouse_drag_flag != 0 {
-                        x = (*m).x;
-                        y = (*m).y;
-                        b = (*m).b;
-                        if x == (*m).lx && y == (*m).ly {
+                    b = (*m).b;
+                    log_debug!("second-click at {},{}", x, y);
+                    (*c).flags |= client_flag::TRIPLECLICK;
+                } else if (*c).flags.intersects(client_flag::TRIPLECLICK) {
+                    evtimer_del(&raw mut (*c).click_timer);
+                    (*c).flags &= !client_flag::TRIPLECLICK;
+                    type_ = key_code_type::KEYC_TYPE_TRIPLECLICK;
+                    x = (*m).x;
+                    y = (*m).y;
+                    b = (*m).b;
+                    log_debug!("triple-click at {},{}", x, y);
+                    break 'have_event;
+                }
+
+                // DOWN is the only remaining event type.
+                if type_ == key_code_type::KEYC_TYPE_NOTYPE {
+                    type_ = key_code_type::KEYC_TYPE_MOUSEDOWN;
+                    x = (*m).x;
+                    y = (*m).y;
+                    b = (*m).b;
+                    log_debug!("down at {},{}", x, y);
+                    (*c).flags |= client_flag::DOUBLECLICK;
+                }
+            }
+        } // have_event:
+        if type_ == key_code_type::KEYC_TYPE_NOTYPE {
+            return KEYC_UNKNOWN;
+        }
+
+        // Save the session.
+        (*m).s = (*s).id as i32;
+        (*m).w = -1;
+        (*m).wp = -1;
+        (*m).ignore = ignore;
+
+        // Is this on the status line?
+        (*m).statusat = status_at_line(c);
+        (*m).statuslines = status_line_size(c);
+        if (*m).statusat != -1
+            && y >= (*m).statusat as u32
+            && y < (*m).statusat as u32 + (*m).statuslines
+        {
+            if type_ == key_code_type::KEYC_TYPE_MOUSEDRAG && (*c).tty.mouse_drag_flag == 0 {
+                (*c).tty.mouse_drag_status = 1;
+            }
+            sr = status_get_range(c, x, y - (*m).statusat as u32);
+            if sr.is_null() {
+                loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS_DEFAULT;
+            } else {
+                match (*sr).type_ {
+                    style_range_type::STYLE_RANGE_NONE => return KEYC_UNKNOWN,
+                    style_range_type::STYLE_RANGE_LEFT => {
+                        log_debug!("mouse range: left");
+                        loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS_LEFT;
+                    }
+                    style_range_type::STYLE_RANGE_RIGHT => {
+                        log_debug!("mouse range: right");
+                        loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS_RIGHT;
+                    }
+                    style_range_type::STYLE_RANGE_PANE => {
+                        fwp = window_pane_find_by_id((*sr).argument);
+                        if fwp.is_null() {
                             return KEYC_UNKNOWN;
                         }
-                        log_debug!("drag update at {x},{y}");
-                    } else {
-                        x = (*m).lx;
-                        y = (*m).ly;
-                        b = (*m).lb;
-                        log_debug!("drag start at {x},{y}");
+                        (*m).wp = (*sr).argument as i32;
+
+                        log_debug!("mouse range: pane %%{}", (*m).wp);
+                        loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS;
                     }
-                } else if MOUSE_WHEEL((*m).b) {
-                    type_ = type_::Wheel;
-                    x = (*m).x;
-                    y = (*m).y;
-                    b = (*m).b;
-                    log_debug!("wheel at {},{}", x, y);
-                } else if MOUSE_RELEASE((*m).b) {
-                    type_ = type_::Up;
-                    x = (*m).x;
-                    y = (*m).y;
-                    b = (*m).lb;
-                    if (*m).sgr_type == b'm' as u32 {
-                        b = (*m).sgr_b;
+                    style_range_type::STYLE_RANGE_WINDOW => {
+                        fwl = winlink_find_by_index(&raw mut (*s).windows, (*sr).argument as i32);
+                        if fwl.is_null() {
+                            return KEYC_UNKNOWN;
+                        }
+                        (*m).w = (*(*fwl).window).id as i32;
+
+                        log_debug!("mouse range: window @{}", (*m).w);
+                        loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS;
                     }
-                    log_debug!("up at {},{}", x, y);
-                } else {
-                    if (*c).flags.intersects(client_flag::DOUBLECLICK) {
-                        evtimer_del(&raw mut (*c).click_timer);
-                        (*c).flags &= !client_flag::DOUBLECLICK;
-                        if (*m).b == (*c).click_button {
-                            type_ = type_::Second;
-                            x = (*m).x;
-                            y = (*m).y;
-                            b = (*m).b;
-                            log_debug!("second-click at {},{}", x, y);
-                            (*c).flags |= client_flag::TRIPLECLICK;
+                    style_range_type::STYLE_RANGE_SESSION => {
+                        fs = transmute_ptr(session_find_by_id((*sr).argument));
+                        if fs.is_null() {
+                            return KEYC_UNKNOWN;
                         }
-                    } else if (*c).flags.intersects(client_flag::TRIPLECLICK) {
-                        evtimer_del(&raw mut (*c).click_timer);
-                        (*c).flags &= !client_flag::TRIPLECLICK;
-                        if (*m).b == (*c).click_button {
-                            type_ = type_::Triple;
-                            x = (*m).x;
-                            y = (*m).y;
-                            b = (*m).b;
-                            log_debug!("triple-click at {},{}", x, y);
-                            break 'have_event;
-                        }
+                        (*m).s = (*sr).argument as i32;
+
+                        log_debug!("mouse range: session ${}", (*m).s);
+                        loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS;
                     }
-
-                    // DOWN is the only remaining event type.
-                    if type_ == type_::NoType {
-                        type_ = type_::Down;
-                        x = (*m).x;
-                        y = (*m).y;
-                        b = (*m).b;
-                        log_debug!("down at {},{}", x, y);
-                        (*c).flags |= client_flag::DOUBLECLICK;
+                    style_range_type::STYLE_RANGE_USER => {
+                        log_debug!("mouse range: user");
+                        loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS;
                     }
-
-                    if KEYC_CLICK_TIMEOUT != 0 {
-                        memcpy__(&raw mut (*c).click_event, m);
-                        (*c).click_button = (*m).b;
-
-                        log_debug!("click timer started");
-                        tv.tv_sec = KEYC_CLICK_TIMEOUT as i64 / 1000;
-                        tv.tv_usec = ((KEYC_CLICK_TIMEOUT % 1000) * 1000) as libc::suseconds_t;
-                        evtimer_del(&raw mut (*c).click_timer);
-                        evtimer_add(&raw mut (*c).click_timer, &raw const tv);
-                    }
-                }
-            } // have_event:
-            if type_ == type_::NoType {
-                return KEYC_UNKNOWN;
-            }
-
-            // Save the session.
-            (*m).s = (*s).id as i32;
-            (*m).w = -1;
-            (*m).wp = -1;
-            (*m).ignore = ignore;
-
-            // Is this on the status line?
-            (*m).statusat = status_at_line(c);
-            (*m).statuslines = status_line_size(c);
-            if (*m).statusat != -1
-                && y >= (*m).statusat as u32
-                && y < (*m).statusat as u32 + (*m).statuslines
-            {
-                sr = status_get_range(c, x, y - (*m).statusat as u32);
-                if sr.is_null() {
-                    where_ = where_::StatusDefault;
-                } else {
-                    match (*sr).type_ {
-                        style_range_type::STYLE_RANGE_NONE => return KEYC_UNKNOWN,
-                        style_range_type::STYLE_RANGE_LEFT => {
-                            log_debug!("mouse range: left");
-                            where_ = where_::StatusLeft;
-                        }
-                        style_range_type::STYLE_RANGE_RIGHT => {
-                            log_debug!("mouse range: right");
-                            where_ = where_::StatusRight;
-                        }
-                        style_range_type::STYLE_RANGE_PANE => {
-                            fwp = window_pane_find_by_id((*sr).argument);
-                            if fwp.is_null() {
-                                return KEYC_UNKNOWN;
-                            }
-                            (*m).wp = (*sr).argument as i32;
-
-                            log_debug!("mouse range: pane %%{}", (*m).wp);
-                            where_ = where_::Status;
-                        }
-                        style_range_type::STYLE_RANGE_WINDOW => {
-                            fwl =
-                                winlink_find_by_index(&raw mut (*s).windows, (*sr).argument as i32);
-                            if fwl.is_null() {
-                                return KEYC_UNKNOWN;
-                            }
-                            (*m).w = (*(*fwl).window).id as i32;
-
-                            log_debug!("mouse range: window @{}", (*m).w);
-                            where_ = where_::Status;
-                        }
-                        style_range_type::STYLE_RANGE_SESSION => {
-                            fs = transmute_ptr(session_find_by_id((*sr).argument));
-                            if fs.is_null() {
-                                return KEYC_UNKNOWN;
-                            }
-                            (*m).s = (*sr).argument as i32;
-
-                            log_debug!("mouse range: session ${}", (*m).s);
-                            where_ = where_::Status;
-                        }
-                        style_range_type::STYLE_RANGE_USER => where_ = where_::Status,
+                    style_range_type::STYLE_RANGE_CONTROL => {
+                        let n = (*sr).argument; // parsing keeps this < 10
+                        log_debug!("mouse range: control {}", n);
+                        loc = keyc_mouse_location_control(n);
                     }
                 }
             }
+        }
 
-            // Not on status line. Adjust position and check for border or pane.
-            if where_ == where_::Nowhere {
+        // Not on status line. Adjust position and check for border, pane, or
+        // scrollbar.
+        if loc == key_code_mouse_location::KEYC_MOUSE_LOCATION_NOWHERE {
+            if (*c).tty.mouse_scrolling_flag != 0 {
+                if !lwp.is_null() {
+                    loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_SCROLLBAR_SLIDER;
+                    (*m).wp = (*lwp).id as i32;
+                    (*m).w = (*(*lwp).window).id as i32;
+                }
+            } else {
                 px = x;
                 if (*m).statusat == 0 && y >= (*m).statuslines {
                     py = y - (*m).statuslines;
@@ -843,875 +1136,229 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                     sy
                 );
                 if px > sx || py > sy {
+                    server_client_update_scrollbar_hover(c, type_, -1, -1);
                     return KEYC_UNKNOWN;
                 }
                 px += (*m).ox;
                 py += (*m).oy;
-
-                let mut wp = null_mut();
-
-                // Try the pane borders if not zoomed.
-                if !(*(*(*s).curw).window).flags.intersects(window_flag::ZOOMED)
-                    && let Some(wp_) = tailq_foreach::<_, discr_entry>(
-                        &raw mut (*(*(*s).curw).window).panes,
-                    )
-                    .find(|wp| {
-                        let wp = wp.as_ptr();
-                        ((*wp).xoff + (*wp).sx == px
-                            && (*wp).yoff <= 1 + py
-                            && (*wp).yoff + (*wp).sy >= py)
-                            || ((*wp).yoff + (*wp).sy == py
-                                && (*wp).xoff <= 1 + px
-                                && (*wp).xoff + (*wp).sx >= px)
-                    })
-                {
-                    wp = wp_.as_ptr();
-                    where_ = where_::Border;
-                }
-
-                // Otherwise try inside the pane.
-                if where_ == where_::Nowhere {
-                    wp = window_get_active_at((*(*s).curw).window, px, py);
-                    if !wp.is_null() {
-                        where_ = where_::Pane;
+                let mut modal_drag = false;
+                if !(*w).modal.is_null() && !window_pane_contains((*w).modal, px, py) {
+                    if lwp == (*w).modal
+                        && (*c).tty.mouse_drag_flag != 0
+                        && matches!(
+                            type_,
+                            key_code_type::KEYC_TYPE_MOUSEDRAG | key_code_type::KEYC_TYPE_MOUSEUP
+                        )
+                    {
+                        modal_drag = true;
+                        wp = lwp;
+                        loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_PANE;
+                        (*m).wp = (*wp).id as i32;
+                        (*m).w = (*(*wp).window).id as i32;
                     } else {
+                        server_client_update_scrollbar_hover(c, type_, -1, -1);
+                        (*c).tty.mouse_drag_update = None;
+                        (*c).tty.mouse_drag_release = None;
+                        (*c).tty.mouse_drag_flag = 0;
+                        (*c).tty.mouse_scrolling_flag = 0;
+                        (*c).tty.mouse_slider_mpos = -1;
+                        (*c).tty.mouse_last_pane = -1;
+                        if (*(*w).modal).flags.intersects(window_pane_flags::PANE_CLOSEONCLICK)
+                            && matches!(
+                                type_,
+                                key_code_type::KEYC_TYPE_MOUSEDOWN
+                                    | key_code_type::KEYC_TYPE_SECONDCLICK
+                                    | key_code_type::KEYC_TYPE_TRIPLECLICK
+                            )
+                        {
+                            server_kill_pane((*w).modal);
+                        }
                         return KEYC_UNKNOWN;
                     }
                 }
-                if where_ == where_::Pane {
-                    log_debug!("mouse {},{} on pane %%{}", x, y, (*wp).id);
-                } else if where_ == where_::Border {
-                    log_debug!("mouse on pane %%{} border", (*wp).id);
+                server_client_update_scrollbar_hover(c, type_, i64::from(px), i64::from(py));
+
+                have_pos = true;
+
+                if modal_drag {
+                    // Keep the drag with the modal pane.
+                } else if type_ == key_code_type::KEYC_TYPE_MOUSEDRAG && !lwp.is_null() {
+                    // Use pane from last mouse event.
+                    wp = lwp;
+                } else {
+                    // Try inside the pane.
+                    wp = window_get_active_at((*(*s).curw).window, px, py);
                 }
-                (*m).wp = (*wp).id as i32;
-                (*m).w = (*(*wp).window).id as i32;
+                if wp.is_null() {
+                    loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_EMPTY;
+                    (*m).w = (*(*(*s).curw).window).id as i32;
+                    log_debug!("mouse {},{} on empty area", x, y);
+                } else {
+                    if !modal_drag {
+                        loc = server_client_check_mouse_in_pane(wp, px, py, &mut sl_mpos);
+                    }
+
+                    if loc == key_code_mouse_location::KEYC_MOUSE_LOCATION_PANE {
+                        log_debug!("mouse {},{} on pane %%{}", x, y, (*wp).id);
+                    } else if loc == key_code_mouse_location::KEYC_MOUSE_LOCATION_BORDER {
+                        let sr = window_pane_status_get_range(wp, px, py);
+                        if !sr.is_null() {
+                            loc = keyc_mouse_location_control((*sr).argument);
+                        }
+                        log_debug!("mouse on pane %%{} border", (*wp).id);
+                    } else if matches!(
+                        loc,
+                        key_code_mouse_location::KEYC_MOUSE_LOCATION_SCROLLBAR_UP
+                            | key_code_mouse_location::KEYC_MOUSE_LOCATION_SCROLLBAR_SLIDER
+                            | key_code_mouse_location::KEYC_MOUSE_LOCATION_SCROLLBAR_DOWN
+                    ) {
+                        log_debug!("mouse on pane %%{} scrollbar", (*wp).id);
+                    }
+                    (*m).wp = (*wp).id as i32;
+                    (*m).w = (*(*wp).window).id as i32;
+                }
+            }
+        } else {
+            server_client_update_scrollbar_hover(c, type_, -1, -1);
+        }
+
+        // Reset click type or add a click timer if needed.
+        if matches!(
+            type_,
+            key_code_type::KEYC_TYPE_MOUSEDOWN
+                | key_code_type::KEYC_TYPE_SECONDCLICK
+                | key_code_type::KEYC_TYPE_TRIPLECLICK
+        ) {
+            if type_ != key_code_type::KEYC_TYPE_MOUSEDOWN
+                && ((*m).b != (*c).click_button
+                    || loc as i32 != (*c).click_loc
+                    || (*m).wp != (*c).click_wp)
+            {
+                type_ = key_code_type::KEYC_TYPE_MOUSEDOWN;
+                log_debug!("click sequence reset at {},{}", x, y);
+                (*c).flags &= !client_flag::TRIPLECLICK;
+                (*c).flags |= client_flag::DOUBLECLICK;
             }
 
-            // Stop dragging if needed.
-            if !matches!(type_, type_::Drag | type_::Wheel) && (*c).tty.mouse_drag_flag != 0 {
-                if let Some(mouse_drag_release) = (*c).tty.mouse_drag_release {
-                    mouse_drag_release(c, m);
-                }
+            if type_ != key_code_type::KEYC_TYPE_TRIPLECLICK && KEYC_CLICK_TIMEOUT != 0 {
+                memcpy__(&raw mut (*c).click_event, m);
+                (*c).click_button = (*m).b;
+                (*c).click_loc = loc as i32;
+                (*c).click_wp = (*m).wp;
 
-                (*c).tty.mouse_drag_update = None;
-                (*c).tty.mouse_drag_release = None;
+                log_debug!("click timer started");
+                tv.tv_sec = KEYC_CLICK_TIMEOUT as i64 / 1000;
+                tv.tv_usec = ((KEYC_CLICK_TIMEOUT % 1000) * 1000) as libc::suseconds_t;
+                evtimer_del(&raw mut (*c).click_timer);
+                evtimer_add(&raw mut (*c).click_timer, &raw const tv);
+            }
+        }
 
-                // End a mouse drag by passing a MouseDragEnd key corresponding to the button that started the drag.
-                match ((*c).tty.mouse_drag_flag - 1) as u32 {
-                    crate::MOUSE_BUTTON_1 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_MOUSEDRAGEND1_PANE as u64,
-                            where_::Status => keyc::KEYC_MOUSEDRAGEND1_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_MOUSEDRAGEND1_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_MOUSEDRAGEND1_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_MOUSEDRAGEND1_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_MOUSEDRAGEND1_BORDER as u64,
-                            where_::Nowhere => key,
-                        }
-                    }
-                    crate::MOUSE_BUTTON_2 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_MOUSEDRAGEND2_PANE as u64,
-                            where_::Status => keyc::KEYC_MOUSEDRAGEND2_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_MOUSEDRAGEND2_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_MOUSEDRAGEND2_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_MOUSEDRAGEND2_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_MOUSEDRAGEND2_BORDER as u64,
-                            where_::Nowhere => key,
-                        }
-                    }
-                    crate::MOUSE_BUTTON_3 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_MOUSEDRAGEND3_PANE as u64,
-                            where_::Status => keyc::KEYC_MOUSEDRAGEND3_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_MOUSEDRAGEND3_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_MOUSEDRAGEND3_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_MOUSEDRAGEND3_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_MOUSEDRAGEND3_BORDER as u64,
-                            where_::Nowhere => key,
-                        }
-                    }
-                    crate::MOUSE_BUTTON_6 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_MOUSEDRAGEND6_PANE as u64,
-                            where_::Status => keyc::KEYC_MOUSEDRAGEND6_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_MOUSEDRAGEND6_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_MOUSEDRAGEND6_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_MOUSEDRAGEND6_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_MOUSEDRAGEND6_BORDER as u64,
-                            where_::Nowhere => key,
-                        }
-                    }
-                    crate::MOUSE_BUTTON_7 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_MOUSEDRAGEND7_PANE as u64,
-                            where_::Status => keyc::KEYC_MOUSEDRAGEND7_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_MOUSEDRAGEND7_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_MOUSEDRAGEND7_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_MOUSEDRAGEND7_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_MOUSEDRAGEND7_BORDER as u64,
-                            where_::Nowhere => key,
-                        }
-                    }
-                    crate::MOUSE_BUTTON_8 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_MOUSEDRAGEND8_PANE as u64,
-                            where_::Status => keyc::KEYC_MOUSEDRAGEND8_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_MOUSEDRAGEND8_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_MOUSEDRAGEND8_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_MOUSEDRAGEND8_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_MOUSEDRAGEND8_BORDER as u64,
-                            where_::Nowhere => key,
-                        }
-                    }
-                    crate::MOUSE_BUTTON_9 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_MOUSEDRAGEND9_PANE as u64,
-                            where_::Status => keyc::KEYC_MOUSEDRAGEND9_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_MOUSEDRAGEND9_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_MOUSEDRAGEND9_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_MOUSEDRAGEND9_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_MOUSEDRAGEND9_BORDER as u64,
-                            where_::Nowhere => key,
-                        }
-                    }
-                    crate::MOUSE_BUTTON_10 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_MOUSEDRAGEND10_PANE as u64,
-                            where_::Status => keyc::KEYC_MOUSEDRAGEND10_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_MOUSEDRAGEND10_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_MOUSEDRAGEND10_STATUS_RIGHT as u64,
-                            where_::StatusDefault => {
-                                keyc::KEYC_MOUSEDRAGEND10_STATUS_DEFAULT as u64
-                            }
-                            where_::Border => keyc::KEYC_MOUSEDRAGEND10_BORDER as u64,
-                            where_::Nowhere => key,
-                        }
-                    }
-                    crate::MOUSE_BUTTON_11 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_MOUSEDRAGEND11_PANE as u64,
-                            where_::Status => keyc::KEYC_MOUSEDRAGEND11_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_MOUSEDRAGEND11_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_MOUSEDRAGEND11_STATUS_RIGHT as u64,
-                            where_::StatusDefault => {
-                                keyc::KEYC_MOUSEDRAGEND11_STATUS_DEFAULT as u64
-                            }
-                            where_::Border => keyc::KEYC_MOUSEDRAGEND11_BORDER as u64,
-                            where_::Nowhere => key,
-                        }
-                    }
-                    _ => key = keyc::KEYC_MOUSE as u64,
-                }
-                (*c).tty.mouse_drag_flag = 0;
-                break 'out;
+        key = KEYC_UNKNOWN;
+
+        // Stop dragging if needed.
+        if !matches!(
+            type_,
+            key_code_type::KEYC_TYPE_MOUSEDRAG
+                | key_code_type::KEYC_TYPE_WHEELUP
+                | key_code_type::KEYC_TYPE_WHEELDOWN
+                | key_code_type::KEYC_TYPE_DOUBLECLICK
+                | key_code_type::KEYC_TYPE_TRIPLECLICK
+        ) && (*c).tty.mouse_drag_flag != 0
+        {
+            if let Some(mouse_drag_release) = (*c).tty.mouse_drag_release {
+                mouse_drag_release(c, m);
             }
 
-            // Convert to a key binding.
-            key = KEYC_UNKNOWN;
-            match type_ {
-                type_::NoType => (),
-                type_::Move => {
-                    key = match where_ {
-                        where_::Pane => keyc::KEYC_MOUSEMOVE_PANE as u64,
-                        where_::Status => keyc::KEYC_MOUSEMOVE_STATUS as u64,
-                        where_::StatusLeft => keyc::KEYC_MOUSEMOVE_STATUS_LEFT as u64,
-                        where_::StatusRight => keyc::KEYC_MOUSEMOVE_STATUS_RIGHT as u64,
-                        where_::StatusDefault => keyc::KEYC_MOUSEMOVE_STATUS_DEFAULT as u64,
-                        where_::Border => keyc::KEYC_MOUSEMOVE_BORDER as u64,
-                        where_::Nowhere => key,
-                    };
-                }
-                type_::Drag => {
-                    if (*c).tty.mouse_drag_update.is_some() {
-                        key = keyc::KEYC_DRAGGING as u64;
-                    } else {
-                        match MOUSE_BUTTONS(b) {
-                            crate::MOUSE_BUTTON_1 => {
-                                key = match where_ {
-                                    where_::Pane => keyc::KEYC_MOUSEDRAG1_PANE as u64,
-                                    where_::Status => keyc::KEYC_MOUSEDRAG1_STATUS as u64,
-                                    where_::StatusLeft => keyc::KEYC_MOUSEDRAG1_STATUS_LEFT as u64,
-                                    where_::StatusRight => {
-                                        keyc::KEYC_MOUSEDRAG1_STATUS_RIGHT as u64
-                                    }
-                                    where_::StatusDefault => {
-                                        keyc::KEYC_MOUSEDRAG1_STATUS_DEFAULT as u64
-                                    }
-                                    where_::Border => keyc::KEYC_MOUSEDRAG1_BORDER as u64,
-                                    where_::Nowhere => key,
-                                };
-                            }
-                            crate::MOUSE_BUTTON_2 => {
-                                key = match where_ {
-                                    where_::Pane => keyc::KEYC_MOUSEDRAG2_PANE as u64,
-                                    where_::Status => keyc::KEYC_MOUSEDRAG2_STATUS as u64,
-                                    where_::StatusLeft => keyc::KEYC_MOUSEDRAG2_STATUS_LEFT as u64,
-                                    where_::StatusRight => {
-                                        keyc::KEYC_MOUSEDRAG2_STATUS_RIGHT as u64
-                                    }
-                                    where_::StatusDefault => {
-                                        keyc::KEYC_MOUSEDRAG2_STATUS_DEFAULT as u64
-                                    }
-                                    where_::Border => keyc::KEYC_MOUSEDRAG2_BORDER as u64,
-                                    where_::Nowhere => key,
-                                };
-                            }
-                            crate::MOUSE_BUTTON_3 => {
-                                key = match where_ {
-                                    where_::Pane => keyc::KEYC_MOUSEDRAG3_PANE as u64,
-                                    where_::Status => keyc::KEYC_MOUSEDRAG3_STATUS as u64,
-                                    where_::StatusLeft => keyc::KEYC_MOUSEDRAG3_STATUS_LEFT as u64,
-                                    where_::StatusRight => {
-                                        keyc::KEYC_MOUSEDRAG3_STATUS_RIGHT as u64
-                                    }
-                                    where_::StatusDefault => {
-                                        keyc::KEYC_MOUSEDRAG3_STATUS_DEFAULT as u64
-                                    }
-                                    where_::Border => keyc::KEYC_MOUSEDRAG3_BORDER as u64,
-                                    where_::Nowhere => key,
-                                };
-                            }
-                            crate::MOUSE_BUTTON_6 => {
-                                key = match where_ {
-                                    where_::Pane => keyc::KEYC_MOUSEDRAG6_PANE as u64,
-                                    where_::Status => keyc::KEYC_MOUSEDRAG6_STATUS as u64,
-                                    where_::StatusLeft => keyc::KEYC_MOUSEDRAG6_STATUS_LEFT as u64,
-                                    where_::StatusRight => {
-                                        keyc::KEYC_MOUSEDRAG6_STATUS_RIGHT as u64
-                                    }
-                                    where_::StatusDefault => {
-                                        keyc::KEYC_MOUSEDRAG6_STATUS_DEFAULT as u64
-                                    }
-                                    where_::Border => keyc::KEYC_MOUSEDRAG6_BORDER as u64,
-                                    where_::Nowhere => key,
-                                };
-                            }
-                            crate::MOUSE_BUTTON_7 => {
-                                key = match where_ {
-                                    where_::Pane => keyc::KEYC_MOUSEDRAG7_PANE as u64,
-                                    where_::Status => keyc::KEYC_MOUSEDRAG7_STATUS as u64,
-                                    where_::StatusLeft => keyc::KEYC_MOUSEDRAG7_STATUS_LEFT as u64,
-                                    where_::StatusRight => {
-                                        keyc::KEYC_MOUSEDRAG7_STATUS_RIGHT as u64
-                                    }
-                                    where_::StatusDefault => {
-                                        keyc::KEYC_MOUSEDRAG7_STATUS_DEFAULT as u64
-                                    }
-                                    where_::Border => keyc::KEYC_MOUSEDRAG7_BORDER as u64,
-                                    where_::Nowhere => key,
-                                };
-                            }
-                            crate::MOUSE_BUTTON_8 => {
-                                key = match where_ {
-                                    where_::Pane => keyc::KEYC_MOUSEDRAG8_PANE as u64,
-                                    where_::Status => keyc::KEYC_MOUSEDRAG8_STATUS as u64,
-                                    where_::StatusLeft => keyc::KEYC_MOUSEDRAG8_STATUS_LEFT as u64,
-                                    where_::StatusRight => {
-                                        keyc::KEYC_MOUSEDRAG8_STATUS_RIGHT as u64
-                                    }
-                                    where_::StatusDefault => {
-                                        keyc::KEYC_MOUSEDRAG8_STATUS_DEFAULT as u64
-                                    }
-                                    where_::Border => keyc::KEYC_MOUSEDRAG8_BORDER as u64,
-                                    where_::Nowhere => key,
-                                };
-                            }
-                            crate::MOUSE_BUTTON_9 => {
-                                key = match where_ {
-                                    where_::Pane => keyc::KEYC_MOUSEDRAG9_PANE as u64,
-                                    where_::Status => keyc::KEYC_MOUSEDRAG9_STATUS as u64,
-                                    where_::StatusLeft => keyc::KEYC_MOUSEDRAG9_STATUS_LEFT as u64,
-                                    where_::StatusRight => {
-                                        keyc::KEYC_MOUSEDRAG9_STATUS_RIGHT as u64
-                                    }
-                                    where_::StatusDefault => {
-                                        keyc::KEYC_MOUSEDRAG9_STATUS_DEFAULT as u64
-                                    }
-                                    where_::Border => keyc::KEYC_MOUSEDRAG9_BORDER as u64,
-                                    where_::Nowhere => key,
-                                };
-                            }
-                            crate::MOUSE_BUTTON_10 => {
-                                key = match where_ {
-                                    where_::Pane => keyc::KEYC_MOUSEDRAG10_PANE as u64,
-                                    where_::Status => keyc::KEYC_MOUSEDRAG10_STATUS as u64,
-                                    where_::StatusLeft => keyc::KEYC_MOUSEDRAG10_STATUS_LEFT as u64,
-                                    where_::StatusRight => {
-                                        keyc::KEYC_MOUSEDRAG10_STATUS_RIGHT as u64
-                                    }
-                                    where_::StatusDefault => {
-                                        keyc::KEYC_MOUSEDRAG10_STATUS_DEFAULT as u64
-                                    }
-                                    where_::Border => keyc::KEYC_MOUSEDRAG10_BORDER as u64,
-                                    where_::Nowhere => key,
-                                };
-                            }
-                            crate::MOUSE_BUTTON_11 => {
-                                key = match where_ {
-                                    where_::Pane => keyc::KEYC_MOUSEDRAG11_PANE as u64,
-                                    where_::Status => keyc::KEYC_MOUSEDRAG11_STATUS as u64,
-                                    where_::StatusLeft => keyc::KEYC_MOUSEDRAG11_STATUS_LEFT as u64,
-                                    where_::StatusRight => {
-                                        keyc::KEYC_MOUSEDRAG11_STATUS_RIGHT as u64
-                                    }
-                                    where_::StatusDefault => {
-                                        keyc::KEYC_MOUSEDRAG11_STATUS_DEFAULT as u64
-                                    }
-                                    where_::Border => keyc::KEYC_MOUSEDRAG11_BORDER as u64,
-                                    where_::Nowhere => key,
-                                };
-                            }
-                            _ => (),
-                        }
-                    }
+            (*c).tty.mouse_drag_update = None;
+            (*c).tty.mouse_drag_release = None;
+            (*c).tty.mouse_scrolling_flag = 0;
 
-                    // Begin a drag by setting the flag to a non-zero value that
-                    // corresponds to the mouse button in use.
-                    (*c).tty.mouse_drag_flag = MOUSE_BUTTONS(b) as i32 + 1;
-                }
-                type_::Wheel => {
-                    if MOUSE_BUTTONS(b) == MOUSE_WHEEL_UP {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_WHEELUP_PANE as u64,
-                            where_::Status => keyc::KEYC_WHEELUP_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_WHEELUP_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_WHEELUP_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_WHEELUP_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_WHEELUP_BORDER as u64,
-                            where_::Nowhere => key,
-                        };
-                    } else {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_WHEELDOWN_PANE as u64,
-                            where_::Status => keyc::KEYC_WHEELDOWN_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_WHEELDOWN_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_WHEELDOWN_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_WHEELDOWN_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_WHEELDOWN_BORDER as u64,
-                            where_::Nowhere => key,
-                        };
-                    }
-                }
-                type_::Up => {
-                    match MOUSE_BUTTONS(b) {
-                        crate::MOUSE_BUTTON_1 => {
-                            key = match where_ {
-                                where_::Pane => keyc::KEYC_MOUSEUP1_PANE as u64,
-                                where_::Status => keyc::KEYC_MOUSEUP1_STATUS as u64,
-                                where_::StatusLeft => keyc::KEYC_MOUSEUP1_STATUS_LEFT as u64,
-                                where_::StatusRight => keyc::KEYC_MOUSEUP1_STATUS_RIGHT as u64,
-                                where_::StatusDefault => keyc::KEYC_MOUSEUP1_STATUS_DEFAULT as u64,
-                                where_::Border => keyc::KEYC_MOUSEUP1_BORDER as u64,
-                                where_::Nowhere => key,
-                            };
-                        }
-                        crate::MOUSE_BUTTON_2 => {
-                            key = match where_ {
-                                where_::Pane => keyc::KEYC_MOUSEUP2_PANE as u64,
-                                where_::Status => keyc::KEYC_MOUSEUP2_STATUS as u64,
-                                where_::StatusLeft => keyc::KEYC_MOUSEUP2_STATUS_LEFT as u64,
-                                where_::StatusRight => keyc::KEYC_MOUSEUP2_STATUS_RIGHT as u64,
-                                where_::StatusDefault => keyc::KEYC_MOUSEUP2_STATUS_DEFAULT as u64,
-                                where_::Border => keyc::KEYC_MOUSEUP2_BORDER as u64,
-                                where_::Nowhere => key,
-                            };
-                        }
-                        crate::MOUSE_BUTTON_3 => {
-                            key = match where_ {
-                                where_::Pane => keyc::KEYC_MOUSEUP3_PANE as u64,
-                                where_::Status => keyc::KEYC_MOUSEUP3_STATUS as u64,
-                                where_::StatusLeft => keyc::KEYC_MOUSEUP3_STATUS_LEFT as u64,
-                                where_::StatusRight => keyc::KEYC_MOUSEUP3_STATUS_RIGHT as u64,
-                                where_::StatusDefault => keyc::KEYC_MOUSEUP3_STATUS_DEFAULT as u64,
-                                where_::Border => keyc::KEYC_MOUSEUP3_BORDER as u64,
-                                where_::Nowhere => key,
-                            };
-                        }
-                        crate::MOUSE_BUTTON_6 => {
-                            key = match where_ {
-                                where_::Pane => keyc::KEYC_MOUSEUP6_PANE as u64,
-                                where_::Status => keyc::KEYC_MOUSEUP6_STATUS as u64,
-                                where_::StatusLeft => keyc::KEYC_MOUSEUP6_STATUS_LEFT as u64,
-                                where_::StatusRight => keyc::KEYC_MOUSEUP6_STATUS_RIGHT as u64,
-                                where_::StatusDefault => keyc::KEYC_MOUSEUP6_STATUS_DEFAULT as u64,
-                                where_::Border => keyc::KEYC_MOUSEUP6_BORDER as u64,
-                                where_::Nowhere => key,
-                            };
-                        }
-                        crate::MOUSE_BUTTON_7 => {
-                            key = match where_ {
-                                where_::Pane => keyc::KEYC_MOUSEUP7_PANE as u64,
-                                where_::Status => keyc::KEYC_MOUSEUP7_STATUS as u64,
-                                where_::StatusLeft => keyc::KEYC_MOUSEUP7_STATUS_LEFT as u64,
-                                where_::StatusRight => keyc::KEYC_MOUSEUP7_STATUS_RIGHT as u64,
-                                where_::StatusDefault => keyc::KEYC_MOUSEUP7_STATUS_DEFAULT as u64,
-                                where_::Border => keyc::KEYC_MOUSEUP7_BORDER as u64,
-                                where_::Nowhere => key,
-                            };
-                        }
-                        crate::MOUSE_BUTTON_8 => {
-                            key = match where_ {
-                                where_::Pane => keyc::KEYC_MOUSEUP8_PANE as u64,
-                                where_::Status => keyc::KEYC_MOUSEUP8_STATUS as u64,
-                                where_::StatusLeft => keyc::KEYC_MOUSEUP8_STATUS_LEFT as u64,
-                                where_::StatusRight => keyc::KEYC_MOUSEUP8_STATUS_RIGHT as u64,
-                                where_::StatusDefault => keyc::KEYC_MOUSEUP8_STATUS_DEFAULT as u64,
-                                where_::Border => keyc::KEYC_MOUSEUP8_BORDER as u64,
-                                where_::Nowhere => key,
-                            };
-                        }
-                        crate::MOUSE_BUTTON_9 => {
-                            key = match where_ {
-                                where_::Pane => keyc::KEYC_MOUSEUP9_PANE as u64,
-                                where_::Status => keyc::KEYC_MOUSEUP9_STATUS as u64,
-                                where_::StatusLeft => keyc::KEYC_MOUSEUP9_STATUS_LEFT as u64,
-                                where_::StatusRight => keyc::KEYC_MOUSEUP9_STATUS_RIGHT as u64,
-                                where_::StatusDefault => keyc::KEYC_MOUSEUP9_STATUS_DEFAULT as u64,
-                                where_::Border => keyc::KEYC_MOUSEUP9_BORDER as u64,
-                                where_::Nowhere => key,
-                            };
-                        }
-                        crate::MOUSE_BUTTON_10 => {
-                            // TODO why is this mouseup1 and not mouse up 10, is that a typo?
-                            key = match where_ {
-                                where_::Pane => keyc::KEYC_MOUSEUP1_PANE as u64,
-                                where_::Status => keyc::KEYC_MOUSEUP1_STATUS as u64,
-                                where_::StatusLeft => keyc::KEYC_MOUSEUP1_STATUS_LEFT as u64,
-                                where_::StatusRight => keyc::KEYC_MOUSEUP1_STATUS_RIGHT as u64,
-                                where_::StatusDefault => keyc::KEYC_MOUSEUP1_STATUS_DEFAULT as u64,
-                                where_::Border => keyc::KEYC_MOUSEUP1_BORDER as u64,
-                                where_::Nowhere => key,
-                            };
-                        }
-                        crate::MOUSE_BUTTON_11 => {
-                            key = match where_ {
-                                where_::Pane => keyc::KEYC_MOUSEUP11_PANE as u64,
-                                where_::Status => keyc::KEYC_MOUSEUP11_STATUS as u64,
-                                where_::StatusLeft => keyc::KEYC_MOUSEUP11_STATUS_LEFT as u64,
-                                where_::StatusRight => keyc::KEYC_MOUSEUP11_STATUS_RIGHT as u64,
-                                where_::StatusDefault => keyc::KEYC_MOUSEUP11_STATUS_DEFAULT as u64,
-                                where_::Border => keyc::KEYC_MOUSEUP11_BORDER as u64,
-                                where_::Nowhere => key,
-                            };
-                        }
-                        _ => (),
-                    }
-                }
-                type_::Down => match MOUSE_BUTTONS(b) {
-                    crate::MOUSE_BUTTON_1 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_MOUSEDOWN1_PANE as u64,
-                            where_::Status => keyc::KEYC_MOUSEDOWN1_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_MOUSEDOWN1_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_MOUSEDOWN1_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_MOUSEDOWN1_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_MOUSEDOWN1_BORDER as u64,
-                            where_::Nowhere => key,
-                        };
-                    }
-                    crate::MOUSE_BUTTON_2 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_MOUSEDOWN2_PANE as u64,
-                            where_::Status => keyc::KEYC_MOUSEDOWN2_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_MOUSEDOWN2_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_MOUSEDOWN2_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_MOUSEDOWN2_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_MOUSEDOWN2_BORDER as u64,
-                            where_::Nowhere => key,
-                        };
-                    }
-                    crate::MOUSE_BUTTON_3 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_MOUSEDOWN3_PANE as u64,
-                            where_::Status => keyc::KEYC_MOUSEDOWN3_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_MOUSEDOWN3_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_MOUSEDOWN3_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_MOUSEDOWN3_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_MOUSEDOWN3_BORDER as u64,
-                            where_::Nowhere => key,
-                        };
-                    }
-                    crate::MOUSE_BUTTON_6 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_MOUSEDOWN6_PANE as u64,
-                            where_::Status => keyc::KEYC_MOUSEDOWN6_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_MOUSEDOWN6_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_MOUSEDOWN6_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_MOUSEDOWN6_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_MOUSEDOWN6_BORDER as u64,
-                            where_::Nowhere => key,
-                        };
-                    }
-                    crate::MOUSE_BUTTON_7 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_MOUSEDOWN7_PANE as u64,
-                            where_::Status => keyc::KEYC_MOUSEDOWN7_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_MOUSEDOWN7_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_MOUSEDOWN7_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_MOUSEDOWN7_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_MOUSEDOWN7_BORDER as u64,
-                            where_::Nowhere => key,
-                        };
-                    }
-                    crate::MOUSE_BUTTON_8 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_MOUSEDOWN8_PANE as u64,
-                            where_::Status => keyc::KEYC_MOUSEDOWN8_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_MOUSEDOWN8_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_MOUSEDOWN8_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_MOUSEDOWN8_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_MOUSEDOWN8_BORDER as u64,
-                            where_::Nowhere => key,
-                        };
-                    }
-                    crate::MOUSE_BUTTON_9 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_MOUSEDOWN9_PANE as u64,
-                            where_::Status => keyc::KEYC_MOUSEDOWN9_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_MOUSEDOWN9_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_MOUSEDOWN9_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_MOUSEDOWN9_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_MOUSEDOWN9_BORDER as u64,
-                            where_::Nowhere => key,
-                        };
-                    }
-                    crate::MOUSE_BUTTON_10 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_MOUSEDOWN10_PANE as u64,
-                            where_::Status => keyc::KEYC_MOUSEDOWN10_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_MOUSEDOWN10_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_MOUSEDOWN10_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_MOUSEDOWN10_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_MOUSEDOWN10_BORDER as u64,
-                            where_::Nowhere => key,
-                        };
-                    }
-                    crate::MOUSE_BUTTON_11 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_MOUSEDOWN11_PANE as u64,
-                            where_::Status => keyc::KEYC_MOUSEDOWN11_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_MOUSEDOWN11_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_MOUSEDOWN11_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_MOUSEDOWN11_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_MOUSEDOWN11_BORDER as u64,
-                            where_::Nowhere => key,
-                        };
-                    }
-                    _ => (),
-                },
-                type_::Second => match MOUSE_BUTTONS(b) {
-                    crate::MOUSE_BUTTON_1 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_SECONDCLICK1_PANE as u64,
-                            where_::Status => keyc::KEYC_SECONDCLICK1_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_SECONDCLICK1_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_SECONDCLICK1_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_SECONDCLICK1_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_SECONDCLICK1_BORDER as u64,
-                            where_::Nowhere => key,
-                        };
-                    }
-                    crate::MOUSE_BUTTON_2 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_SECONDCLICK2_PANE as u64,
-                            where_::Status => keyc::KEYC_SECONDCLICK2_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_SECONDCLICK2_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_SECONDCLICK2_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_SECONDCLICK2_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_SECONDCLICK2_BORDER as u64,
-                            where_::Nowhere => key,
-                        };
-                    }
-                    crate::MOUSE_BUTTON_3 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_SECONDCLICK3_PANE as u64,
-                            where_::Status => keyc::KEYC_SECONDCLICK3_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_SECONDCLICK3_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_SECONDCLICK3_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_SECONDCLICK3_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_SECONDCLICK3_BORDER as u64,
-                            where_::Nowhere => key,
-                        };
-                    }
-                    crate::MOUSE_BUTTON_6 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_SECONDCLICK6_PANE as u64,
-                            where_::Status => keyc::KEYC_SECONDCLICK6_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_SECONDCLICK6_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_SECONDCLICK6_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_SECONDCLICK6_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_SECONDCLICK6_BORDER as u64,
-                            where_::Nowhere => key,
-                        };
-                    }
-                    crate::MOUSE_BUTTON_7 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_SECONDCLICK7_PANE as u64,
-                            where_::Status => keyc::KEYC_SECONDCLICK7_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_SECONDCLICK7_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_SECONDCLICK7_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_SECONDCLICK7_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_SECONDCLICK7_BORDER as u64,
-                            where_::Nowhere => key,
-                        };
-                    }
-                    crate::MOUSE_BUTTON_8 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_SECONDCLICK8_PANE as u64,
-                            where_::Status => keyc::KEYC_SECONDCLICK8_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_SECONDCLICK8_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_SECONDCLICK8_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_SECONDCLICK8_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_SECONDCLICK8_BORDER as u64,
-                            where_::Nowhere => key,
-                        };
-                    }
-                    crate::MOUSE_BUTTON_9 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_SECONDCLICK9_PANE as u64,
-                            where_::Status => keyc::KEYC_SECONDCLICK9_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_SECONDCLICK9_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_SECONDCLICK9_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_SECONDCLICK9_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_SECONDCLICK9_BORDER as u64,
-                            where_::Nowhere => key,
-                        };
-                    }
-                    crate::MOUSE_BUTTON_10 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_SECONDCLICK10_PANE as u64,
-                            where_::Status => keyc::KEYC_SECONDCLICK10_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_SECONDCLICK10_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_SECONDCLICK10_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_SECONDCLICK10_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_SECONDCLICK10_BORDER as u64,
-                            where_::Nowhere => key,
-                        };
-                    }
-                    crate::MOUSE_BUTTON_11 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_SECONDCLICK11_PANE as u64,
-                            where_::Status => keyc::KEYC_SECONDCLICK11_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_SECONDCLICK11_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_SECONDCLICK11_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_SECONDCLICK11_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_SECONDCLICK11_BORDER as u64,
-                            where_::Nowhere => key,
-                        };
-                    }
-                    _ => (),
-                },
-                type_::Double => match MOUSE_BUTTONS(b) {
-                    crate::MOUSE_BUTTON_1 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_DOUBLECLICK1_PANE as u64,
-                            where_::Status => keyc::KEYC_DOUBLECLICK1_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_DOUBLECLICK1_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_DOUBLECLICK1_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_DOUBLECLICK1_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_DOUBLECLICK1_BORDER as u64,
-                            where_::Nowhere => key,
-                        };
-                    }
-                    crate::MOUSE_BUTTON_2 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_DOUBLECLICK2_PANE as u64,
-                            where_::Status => keyc::KEYC_DOUBLECLICK2_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_DOUBLECLICK2_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_DOUBLECLICK2_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_DOUBLECLICK2_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_DOUBLECLICK2_BORDER as u64,
-                            where_::Nowhere => key,
-                        };
-                    }
-                    crate::MOUSE_BUTTON_3 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_DOUBLECLICK3_PANE as u64,
-                            where_::Status => keyc::KEYC_DOUBLECLICK3_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_DOUBLECLICK3_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_DOUBLECLICK3_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_DOUBLECLICK3_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_DOUBLECLICK3_BORDER as u64,
-                            where_::Nowhere => key,
-                        };
-                    }
-                    crate::MOUSE_BUTTON_6 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_DOUBLECLICK6_PANE as u64,
-                            where_::Status => keyc::KEYC_DOUBLECLICK6_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_DOUBLECLICK6_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_DOUBLECLICK6_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_DOUBLECLICK6_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_DOUBLECLICK6_BORDER as u64,
-                            where_::Nowhere => key,
-                        };
-                    }
-                    crate::MOUSE_BUTTON_7 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_DOUBLECLICK7_PANE as u64,
-                            where_::Status => keyc::KEYC_DOUBLECLICK7_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_DOUBLECLICK7_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_DOUBLECLICK7_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_DOUBLECLICK7_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_DOUBLECLICK7_BORDER as u64,
-                            where_::Nowhere => key,
-                        };
-                    }
-                    crate::MOUSE_BUTTON_8 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_DOUBLECLICK8_PANE as u64,
-                            where_::Status => keyc::KEYC_DOUBLECLICK8_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_DOUBLECLICK8_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_DOUBLECLICK8_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_DOUBLECLICK8_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_DOUBLECLICK8_BORDER as u64,
-                            where_::Nowhere => key,
-                        };
-                    }
-                    crate::MOUSE_BUTTON_9 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_DOUBLECLICK9_PANE as u64,
-                            where_::Status => keyc::KEYC_DOUBLECLICK9_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_DOUBLECLICK9_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_DOUBLECLICK9_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_DOUBLECLICK9_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_DOUBLECLICK9_BORDER as u64,
-                            where_::Nowhere => key,
-                        };
-                    }
-                    crate::MOUSE_BUTTON_10 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_DOUBLECLICK10_PANE as u64,
-                            where_::Status => keyc::KEYC_DOUBLECLICK10_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_DOUBLECLICK10_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_DOUBLECLICK10_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_DOUBLECLICK10_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_DOUBLECLICK10_BORDER as u64,
-                            where_::Nowhere => key,
-                        };
-                    }
-                    crate::MOUSE_BUTTON_11 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_DOUBLECLICK11_PANE as u64,
-                            where_::Status => keyc::KEYC_DOUBLECLICK11_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_DOUBLECLICK11_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_DOUBLECLICK11_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_DOUBLECLICK11_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_DOUBLECLICK11_BORDER as u64,
-                            where_::Nowhere => key,
-                        };
-                    }
-                    _ => (),
-                },
-                type_::Triple => match MOUSE_BUTTONS(b) {
-                    crate::MOUSE_BUTTON_1 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_TRIPLECLICK1_PANE as u64,
-                            where_::Status => keyc::KEYC_TRIPLECLICK1_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_TRIPLECLICK1_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_TRIPLECLICK1_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_TRIPLECLICK1_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_TRIPLECLICK1_BORDER as u64,
-                            where_::Nowhere => key,
-                        };
-                    }
-                    crate::MOUSE_BUTTON_2 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_TRIPLECLICK2_PANE as u64,
-                            where_::Status => keyc::KEYC_TRIPLECLICK2_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_TRIPLECLICK2_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_TRIPLECLICK2_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_TRIPLECLICK2_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_TRIPLECLICK2_BORDER as u64,
-                            where_::Nowhere => key,
-                        };
-                    }
-                    crate::MOUSE_BUTTON_3 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_TRIPLECLICK3_PANE as u64,
-                            where_::Status => keyc::KEYC_TRIPLECLICK3_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_TRIPLECLICK3_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_TRIPLECLICK3_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_TRIPLECLICK3_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_TRIPLECLICK3_BORDER as u64,
-                            where_::Nowhere => key,
-                        };
-                    }
-                    crate::MOUSE_BUTTON_6 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_TRIPLECLICK6_PANE as u64,
-                            where_::Status => keyc::KEYC_TRIPLECLICK6_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_TRIPLECLICK6_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_TRIPLECLICK6_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_TRIPLECLICK6_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_TRIPLECLICK6_BORDER as u64,
-                            where_::Nowhere => key,
-                        };
-                    }
-                    crate::MOUSE_BUTTON_7 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_TRIPLECLICK7_PANE as u64,
-                            where_::Status => keyc::KEYC_TRIPLECLICK7_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_TRIPLECLICK7_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_TRIPLECLICK7_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_TRIPLECLICK7_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_TRIPLECLICK7_BORDER as u64,
-                            where_::Nowhere => key,
-                        };
-                    }
-                    crate::MOUSE_BUTTON_8 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_TRIPLECLICK8_PANE as u64,
-                            where_::Status => keyc::KEYC_TRIPLECLICK8_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_TRIPLECLICK8_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_TRIPLECLICK8_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_TRIPLECLICK8_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_TRIPLECLICK8_BORDER as u64,
-                            where_::Nowhere => key,
-                        };
-                    }
-                    crate::MOUSE_BUTTON_9 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_TRIPLECLICK9_PANE as u64,
-                            where_::Status => keyc::KEYC_TRIPLECLICK9_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_TRIPLECLICK9_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_TRIPLECLICK9_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_TRIPLECLICK9_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_TRIPLECLICK9_BORDER as u64,
-                            where_::Nowhere => key,
-                        };
-                    }
-                    crate::MOUSE_BUTTON_10 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_TRIPLECLICK10_PANE as u64,
-                            where_::Status => keyc::KEYC_TRIPLECLICK10_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_TRIPLECLICK10_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_TRIPLECLICK10_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_TRIPLECLICK10_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_TRIPLECLICK10_BORDER as u64,
-                            where_::Nowhere => key,
-                        };
-                    }
-                    crate::MOUSE_BUTTON_11 => {
-                        key = match where_ {
-                            where_::Pane => keyc::KEYC_TRIPLECLICK11_PANE as u64,
-                            where_::Status => keyc::KEYC_TRIPLECLICK11_STATUS as u64,
-                            where_::StatusLeft => keyc::KEYC_TRIPLECLICK11_STATUS_LEFT as u64,
-                            where_::StatusRight => keyc::KEYC_TRIPLECLICK11_STATUS_RIGHT as u64,
-                            where_::StatusDefault => keyc::KEYC_TRIPLECLICK11_STATUS_DEFAULT as u64,
-                            where_::Border => keyc::KEYC_TRIPLECLICK11_BORDER as u64,
-                            where_::Nowhere => key,
-                        };
-                    }
-                    _ => (),
-                },
+            // End a mouse drag by passing a MouseDragEnd key corresponding
+            // to the button that started the drag.
+            type_ = key_code_type::KEYC_TYPE_MOUSEDRAGEND;
+            (*c).tty.mouse_drag_flag = 0;
+            (*c).tty.mouse_slider_mpos = -1;
+            (*c).tty.mouse_last_pane = -1;
+        }
+
+        // Convert to a key binding.
+        if type_ == key_code_type::KEYC_TYPE_MOUSEMOVE
+            && loc == key_code_mouse_location::KEYC_MOUSE_LOCATION_PANE
+        {
+            key = KEYC_MOUSEMOVE_PANE;
+            if !wp.is_null()
+                && wp != (*w).active
+                && options_get_number_((*s).options, "focus-follows-mouse") != 0
+            {
+                window_redraw_active_switch(w, wp);
+                window_set_active_pane(w, wp, 1);
+                server_redraw_window_borders(w);
+                server_status_window(w);
+            }
+        }
+        if type_ == key_code_type::KEYC_TYPE_MOUSEDRAG {
+            if (*c).tty.mouse_drag_update.is_some() {
+                key = keyc::KEYC_DRAGGING as u64;
             }
 
-            if key == KEYC_UNKNOWN {
-                return KEYC_UNKNOWN;
+            // Begin a drag by setting the flag to a non-zero value that
+            // corresponds to the mouse button in use. If starting to drag
+            // the scrollbar, store the relative position in the slider
+            // where the user grabbed. (px and py are 0 after an event on the status line, where
+            // C reads them unset.)
+            if (*c).tty.mouse_drag_flag == 0 {
+                if (*c).tty.mouse_drag_status != 0 {
+                    (*c).tty.mouse_drag_x = x;
+                    (*c).tty.mouse_drag_y = y;
+                } else {
+                    (*c).tty.mouse_drag_x = px;
+                    (*c).tty.mouse_drag_y = py;
+                }
             }
-        } // out:
+            (*c).tty.mouse_drag_flag = MOUSE_BUTTONS(b) as i32 + 1;
+
+            // Change the pane if the drag did not start on status line. (C does not check for a
+            // missing pane or for an event on the status line, where px and py are not set.)
+            if (*c).tty.mouse_drag_status == 0 && lwp.is_null() && have_pos {
+                let first_wp = window_get_active_at(w, px, py);
+                if !first_wp.is_null() {
+                    (*c).tty.mouse_last_pane = (*first_wp).id as i32;
+                }
+            }
+            if (*c).tty.mouse_scrolling_flag == 0
+                && loc == key_code_mouse_location::KEYC_MOUSE_LOCATION_SCROLLBAR_SLIDER
+            {
+                (*c).tty.mouse_scrolling_flag = 1;
+                if (*m).statusat == 0 {
+                    (*c).tty.mouse_slider_mpos = sl_mpos as i32 + (*m).statuslines as i32;
+                } else {
+                    (*c).tty.mouse_slider_mpos = sl_mpos as i32;
+                }
+            }
+        }
+
+        if key == KEYC_UNKNOWN {
+            // Adjust the button number. A move has no button: b is 0 here, which
+            // is MOUSE_BUTTON_1, and KEYC_MOUSEMOVE_* are the keys with button 0.
+            let bn = if type_ == key_code_type::KEYC_TYPE_MOUSEMOVE {
+                0
+            } else {
+                match MOUSE_BUTTONS(b) {
+                    crate::MOUSE_BUTTON_1 => 1,
+                    crate::MOUSE_BUTTON_2 => 2,
+                    crate::MOUSE_BUTTON_3 => 3,
+                    crate::MOUSE_BUTTON_6 => 6,
+                    crate::MOUSE_BUTTON_7 => 7,
+                    crate::MOUSE_BUTTON_8 => 8,
+                    crate::MOUSE_BUTTON_9 => 9,
+                    crate::MOUSE_BUTTON_10 => 10,
+                    crate::MOUSE_BUTTON_11 => 11,
+                    _ => 0,
+                }
+            };
+            key = KEYC_MAKE_MOUSE_KEY(type_, bn, loc);
+        }
 
         // Apply modifiers if any.
         if b & MOUSE_MASK_META != 0 {
@@ -1733,18 +1380,19 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
 }
 
 /// Is this a bracket paste key?
-pub unsafe fn server_client_is_bracket_pasting(c: *mut client, key: key_code) -> bool {
+pub unsafe fn server_client_is_bracket_paste(c: *mut client, key: key_code) -> bool {
     unsafe {
-        if key == keyc::KEYC_PASTE_START as u64 {
+        if (key & KEYC_MASK_KEY) == keyc::KEYC_PASTE_START as u64 {
             (*c).flags |= client_flag::BRACKETPASTING;
+            (*c).paste_time = CURRENT_TIME;
             log_debug!("{}: bracket paste on", _s((*c).name));
-            return true;
+            return false;
         }
 
-        if key == keyc::KEYC_PASTE_END as u64 {
+        if (key & KEYC_MASK_KEY) == keyc::KEYC_PASTE_END as u64 {
             (*c).flags &= !client_flag::BRACKETPASTING;
             log_debug!("{}: bracket paste off", _s((*c).name));
-            return true;
+            return false;
         }
 
         (*c).flags.intersects(client_flag::BRACKETPASTING)
@@ -1752,36 +1400,64 @@ pub unsafe fn server_client_is_bracket_pasting(c: *mut client, key: key_code) ->
 }
 
 /// Is this fast enough to probably be a paste?
-pub unsafe fn server_client_assume_paste(s: *mut session) -> bool {
+pub unsafe fn server_client_is_assume_paste(c: *mut client) -> bool {
     unsafe {
+        let s = (*c).session;
         let mut tv: timeval = zeroed();
-        let t: i32 = options_get_number_((*s).options, "assume-paste-time") as i32;
 
+        if (*c).flags.intersects(client_flag::BRACKETPASTING) {
+            return false;
+        }
+        let t: i32 = options_get_number_((*s).options, "assume-paste-time") as i32;
         if t == 0 {
+            return false;
+        }
+        if tty_term_has((*c).tty.term, tty_code_code::TTYC_ENBP) {
             return false;
         }
 
         timersub(
-            &raw const (*s).activity_time,
-            &raw const (*s).last_activity_time,
+            &raw const (*c).activity_time,
+            &raw const (*c).last_activity_time,
             &raw mut tv,
         );
         if tv.tv_sec == 0 && tv.tv_usec < t as libc::suseconds_t * 1000 {
-            log_debug!(
-                "session {} pasting (flag {})",
-                (*s).name,
-                ((*s).flags & SESSION_PASTING != 0) as i32
-            );
-            if (*s).flags & SESSION_PASTING != 0 {
+            if (*c).flags.intersects(client_flag::ASSUMEPASTING) {
                 return true;
             }
-            (*s).flags |= SESSION_PASTING;
+            (*c).flags |= client_flag::ASSUMEPASTING;
+            (*c).paste_time = CURRENT_TIME;
+            log_debug!("{}: assume paste on", _s((*c).name));
             return false;
         }
-        log_debug!("session {} not pasting", (*s).name);
-        (*s).flags &= !SESSION_PASTING;
+        if (*c).flags.intersects(client_flag::ASSUMEPASTING) {
+            (*c).flags &= !client_flag::ASSUMEPASTING;
+            log_debug!("{}: assume paste off", _s((*c).name));
+        }
 
         false
+    }
+}
+
+/// Get repeat time.
+unsafe fn server_client_repeat_time(c: *mut client, bd: *mut key_binding) -> u32 {
+    unsafe {
+        let s = (*c).session;
+
+        if (*bd).flags & KEY_BINDING_REPEAT == 0 {
+            return 0;
+        }
+        let mut repeat = options_get_number_((*s).options, "repeat-time") as u32;
+        if repeat == 0 {
+            return 0;
+        }
+        if !(*c).flags.intersects(client_flag::REPEAT) || (*bd).key != (*c).last_key {
+            let initial = options_get_number_((*s).options, "initial-repeat-time") as u32;
+            if initial != 0 {
+                repeat = initial;
+            }
+        }
+        repeat
     }
 }
 
@@ -1804,15 +1480,37 @@ pub unsafe fn server_client_update_latest(c: *mut client) {
             recalculate_size(w, 0);
         }
 
-        notify_client(c"client-active", c);
+        events_fire_client("client-active", c);
     }
 }
 
 /// Handle data key input from client. This owns and can modify the key event it is given and is responsible for freeing it.
+/// Handle a key press which closes a dead pane.
+unsafe fn server_client_handle_dead_key(wp: *mut window_pane, key: key_code) -> bool {
+    unsafe {
+        if wp.is_null()
+            || !(*wp).flags.intersects(window_pane_flags::PANE_EXITED)
+            || KEYC_IS_MOUSE(key)
+            || KEYC_IS_PASTE(key)
+        {
+            return false;
+        }
+        let remain_on_exit = options_get_number_((*wp).options, "remain-on-exit");
+        if remain_on_exit != 3 && remain_on_exit != 4 {
+            return false;
+        }
+        options_set_number((*wp).options, "remain-on-exit", 0);
+        server_destroy_pane(wp, 0);
+        true
+    }
+}
+
 pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void) -> cmd_retval {
     unsafe {
-        let c = cmdq_get_client(item);
         let event = data as *mut key_event;
+        // The client of a key from send-keys -K is not the client of the queue.
+        let ec = (*event).client;
+        let c = if ec.is_null() { cmdq_get_client(item) } else { ec };
         let mut key = (*event).key;
         let m = &raw mut (*event).m;
         let s = (*c).session;
@@ -1826,7 +1524,7 @@ pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void
         let wl: *mut winlink;
         let wp: *mut window_pane;
 
-        let xtimeout: i32;
+        let repeat: u32;
         let mut flags: client_flag;
         let mut prefix_delay: u64;
         let mut key0: key_code;
@@ -1834,6 +1532,7 @@ pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void
         let mut prefix2: key_code;
 
         'out: {
+            'paste_key: {
             'forward_key: {
                 // Check the client is good to accept input.
                 if s.is_null() || (*c).flags.intersects(CLIENT_UNATTACHEDFLAGS) {
@@ -1842,6 +1541,7 @@ pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void
                 wl = (*s).curw;
 
                 // Update the activity timer.
+                (*c).last_activity_time = (*c).activity_time;
                 if libc::gettimeofday(&raw mut (*c).activity_time, null_mut()) != 0 {
                     fatal("gettimeofday failed");
                 }
@@ -1884,12 +1584,32 @@ pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void
                 }
 
                 // Forward if bracket pasting.
-                if server_client_is_bracket_pasting(c, key) {
-                    break 'forward_key;
+                if server_client_is_bracket_paste(c, key) {
+                    break 'paste_key;
                 }
 
                 // Treat everything as a regular key when pasting is detected.
-                if !KEYC_IS_MOUSE(key) && (!key & KEYC_SENT) != 0 && server_client_assume_paste(s) {
+                if !KEYC_IS_MOUSE(key)
+                    && key != keyc::KEYC_FOCUS_IN as u64
+                    && key != keyc::KEYC_FOCUS_OUT as u64
+                    && (!key & KEYC_SENT) != 0
+                    && server_client_is_assume_paste(c)
+                {
+                    break 'paste_key;
+                }
+
+                // Forward keys directly if this pane is capturing all keys.
+                if !wp.is_null()
+                    && (*wp).flags.intersects(window_pane_flags::PANE_CAPTUREALLKEYS)
+                    && !(*wp).flags.intersects(window_pane_flags::PANE_EXITED)
+                    && !KEYC_IS_MOUSE(key)
+                    && tailq_empty(&raw mut (*wp).modes)
+                {
+                    break 'forward_key;
+                }
+
+                // Focus events are not keys and cannot be bound.
+                if key == keyc::KEYC_FOCUS_IN as u64 || key == keyc::KEYC_FOCUS_OUT as u64 {
                     break 'forward_key;
                 }
 
@@ -1999,12 +1719,13 @@ pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void
                              * If this is a repeating key, start the timer. Otherwise reset
                              * the client back to the root table.
                              */
-                            xtimeout = options_get_number_((*s).options, "repeat-time") as i32;
-                            if xtimeout != 0 && (*bd).flags & KEY_BINDING_REPEAT != 0 {
+                            repeat = server_client_repeat_time(c, bd);
+                            if repeat != 0 {
                                 (*c).flags |= client_flag::REPEAT;
+                                (*c).last_key = (*bd).key;
 
-                                tv.tv_sec = xtimeout as libc::time_t / 1000;
-                                tv.tv_usec = (xtimeout as libc::suseconds_t % 1000) * 1000;
+                                tv.tv_sec = (repeat / 1000) as libc::time_t;
+                                tv.tv_usec = (repeat % 1000) as libc::suseconds_t * 1000;
                                 evtimer_del(&raw mut (*c).repeat_timer);
                                 evtimer_add(&raw mut (*c).repeat_timer, &tv);
                             } else {
@@ -2031,12 +1752,12 @@ pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void
                          * Binding movement keys is useless since we only turn them on when the
                          * application requests, so don't let them exit the prefix table.
                          */
-                        if key == keyc::KEYC_MOUSEMOVE_PANE as u64
-                            || key == keyc::KEYC_MOUSEMOVE_STATUS as u64
-                            || key == keyc::KEYC_MOUSEMOVE_STATUS_LEFT as u64
-                            || key == keyc::KEYC_MOUSEMOVE_STATUS_RIGHT as u64
-                            || key == keyc::KEYC_MOUSEMOVE_STATUS_DEFAULT as u64
-                            || key == keyc::KEYC_MOUSEMOVE_BORDER as u64
+                        if key == KEYC_MOUSEMOVE_PANE
+                            || key == KEYC_MOUSEMOVE_STATUS
+                            || key == KEYC_MOUSEMOVE_STATUS_LEFT
+                            || key == KEYC_MOUSEMOVE_STATUS_RIGHT
+                            || key == KEYC_MOUSEMOVE_STATUS_DEFAULT
+                            || key == KEYC_MOUSEMOVE_BORDER
                         {
                             break 'forward_key;
                         }
@@ -2075,23 +1796,94 @@ pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void
                     break;
                 } // 'table_changed
             } // forward_key:
+            // Not for a read-only client (C closes the pane before the check).
+            if !(*c).flags.intersects(client_flag::READONLY)
+                && server_client_handle_dead_key(wp, key)
+            {
+                break 'out;
+            }
             if (*c).flags.intersects(client_flag::READONLY) {
                 break 'out;
             }
             if !wp.is_null() {
                 window_pane_key(wp, c, s, wl, key, m);
             }
+            break 'out;
+            } // paste_key:
+            if (*c).flags.intersects(client_flag::READONLY) {
+                break 'out;
+            }
+            if !(*event).buf.is_null() && !wp.is_null() {
+                window_pane_paste(wp, key, (*event).buf, (*event).len);
+            }
+            key = KEYC_NONE;
         } // 'out:
         if !s.is_null() && key != keyc::KEYC_FOCUS_OUT as u64 {
             server_client_update_latest(c);
         }
+        if !ec.is_null() {
+            server_client_unref(ec);
+        }
+        free_((*event).buf);
         free_(event);
         cmd_retval::CMD_RETURN_NORMAL
     }
 }
 
-/// Handle a key event.
-pub unsafe fn server_client_handle_key(c: *mut client, event: *mut key_event) -> i32 {
+/// Handle a key event for the menu of the window, if there is one.
+unsafe fn server_client_handle_menu_key(c: *mut client, event: *mut key_event) -> bool {
+    unsafe {
+        let w = (*(*(*c).session).curw).window;
+        let mut ox: u32 = 0;
+        let mut oy: u32 = 0;
+        let mut sx: u32 = 0;
+        let mut sy: u32 = 0;
+
+        if (*w).menu.is_null() {
+            return false;
+        }
+
+        // A shallow copy, as in C: it is never freed, the event keeps its buffer and client.
+        let mut new_event: key_event = std::ptr::read(event);
+        if KEYC_IS_MOUSE((*event).key) {
+            let m = &raw mut new_event.m;
+            (*m).statusat = status_at_line(c);
+            (*m).statuslines = status_line_size(c);
+
+            tty_window_offset(&raw mut (*c).tty, &mut ox, &mut oy, &mut sx, &mut sy);
+            (*m).x = (*m).x.wrapping_add(ox);
+            if (*m).statusat == 0 {
+                if (*m).y < (*m).statuslines {
+                    (*m).x = u32::MAX;
+                    (*m).y = u32::MAX;
+                } else {
+                    (*m).y = (*m).y.wrapping_sub((*m).statuslines).wrapping_add(oy);
+                }
+            } else if (*m).statusat > 0 && (*m).y >= (*m).statusat as u32 {
+                (*m).x = u32::MAX;
+                (*m).y = u32::MAX;
+            } else {
+                (*m).y = (*m).y.wrapping_add(oy);
+            }
+        }
+
+        // The key may destroy the window (C closes the menu of the freed window then).
+        let id = (*w).id;
+        if menu_key(c, (*w).menu, &raw mut new_event) == 1 && window_find_by_id(id) == w {
+            menu_close(w);
+        }
+        true
+    }
+}
+
+/// Handle a key event. With `after`, the key is run after that queue item (and the new item is
+/// given back in `next`) instead of at the end of the queue of the client.
+unsafe fn server_client_handle_key0(
+    c: *mut client,
+    event: *mut key_event,
+    after: *mut cmdq_item,
+    next: *mut *mut cmdq_item,
+) -> i32 {
     unsafe {
         let s = (*c).session;
 
@@ -2100,9 +1892,20 @@ pub unsafe fn server_client_handle_key(c: *mut client, event: *mut key_event) ->
             return 0;
         }
 
-        // Key presses in overlay mode and the command prompt are a special
-        // case. The queue might be blocked so they need to be processed
-        // immediately rather than queued.
+        // Handle theme reporting keys before overlays so they work even when a popup is open.
+        if (*event).key == keyc::KEYC_REPORT_LIGHT_THEME as u64 {
+            server_client_report_theme(c, client_theme::THEME_LIGHT);
+            return 0;
+        }
+        if (*event).key == keyc::KEYC_REPORT_DARK_THEME as u64 {
+            server_client_report_theme(c, client_theme::THEME_DARK);
+            return 0;
+        }
+
+        // Key presses in overlay mode, dead panes waiting for a key, modal cancel
+        // keys, panes capturing all keys and the command prompt are special cases.
+        // The queue might be blocked so they need to be processed immediately
+        // rather than queued.
         if !(*c).flags.intersects(client_flag::READONLY) {
             if !(*c).message_string.is_null() {
                 if (*c).message_ignore_keys != 0 {
@@ -2121,16 +1924,109 @@ pub unsafe fn server_client_handle_key(c: *mut client, event: *mut key_event) ->
                 }
             }
             server_client_clear_overlay(c);
-            if !(*c).prompt_string.is_null() && status_prompt_key(c, (*event).key) == 0 {
+
+            // A dead pane that waits for a key, the cancel keys of a modal pane and a pane that
+            // captures all keys get them at once, not through the queue.
+            let capture = (*(*(*s).curw).window).active;
+            if server_client_handle_dead_key(capture, (*event).key) {
                 return 0;
+            }
+            if !capture.is_null()
+                && capture == (*(*capture).window).modal
+                && (*capture)
+                    .flags
+                    .intersects(window_pane_flags::PANE_CLOSEONCANCEL)
+                && ((*event).key == '\u{1b}' as key_code
+                    || (*event).key == ('c' as key_code | KEYC_CTRL))
+            {
+                server_kill_pane(capture);
+                return 0;
+            }
+            if !capture.is_null()
+                && (*capture)
+                    .flags
+                    .intersects(window_pane_flags::PANE_CAPTUREALLKEYS)
+                && tailq_empty(&raw mut (*capture).modes)
+                && !KEYC_IS_MOUSE((*event).key)
+            {
+                if !(*capture).flags.intersects(window_pane_flags::PANE_EXITED) {
+                    window_pane_key(
+                        capture,
+                        c,
+                        s,
+                        (*s).curw,
+                        (*event).key,
+                        &raw mut (*event).m,
+                    );
+                    return 0;
+                }
+            }
+
+            if server_client_handle_menu_key(c, event) {
+                return 0;
+            }
+            if !(*c).prompt.is_null() {
+                match status_prompt_key(c, (*event).key, &raw mut (*event).m) {
+                    prompt_key_result::PROMPT_KEY_HANDLED | prompt_key_result::PROMPT_KEY_CLOSE => {
+                        return 0;
+                    }
+                    prompt_key_result::PROMPT_KEY_NOT_HANDLED | prompt_key_result::PROMPT_KEY_MOVE => (),
+                }
+            }
+
+            // A prompt of a pane: the active pane first, else a visible pane that has one. The
+            // keys of a read-only client never get here.
+            let w = (*(*s).curw).window;
+            let mut wp = (*w).active;
+            if wp.is_null() || !window_pane_has_prompt(wp) {
+                wp = tailq_foreach::<_, discr_entry>(&raw mut (*w).panes)
+                    .map(NonNull::as_ptr)
+                    .find(|&loop_| window_pane_has_prompt(loop_) && window_pane_is_visible(loop_))
+                    .unwrap_or(null_mut());
+            }
+            if !wp.is_null() && window_pane_has_prompt(wp) && window_pane_is_visible(wp) {
+                match window_pane_prompt_key(wp, c, (*event).key, &raw mut (*event).m) {
+                    prompt_key_result::PROMPT_KEY_HANDLED
+                    | prompt_key_result::PROMPT_KEY_CLOSE
+                    | prompt_key_result::PROMPT_KEY_MOVE => return 0,
+                    prompt_key_result::PROMPT_KEY_NOT_HANDLED => {
+                        if KEYC_IS_MOUSE((*event).key) {
+                            return 0;
+                        }
+                    }
+                }
             }
         }
 
         // Add the key to the queue so it happens after any commands queued by previous keys.
         let item = cmdq_get_callback!(server_client_key_callback, event.cast());
+        if !after.is_null() {
+            (*event).client = c;
+            (*c).references += 1;
+            let item = cmdq_insert_after(after, item.as_ptr());
+            if !next.is_null() {
+                *next = item;
+            }
+            return 1;
+        }
         cmdq_append(c, item.as_ptr());
         1
     }
+}
+
+/// Handle a key event: queue it at the end of the queue of the client.
+pub unsafe fn server_client_handle_key(c: *mut client, event: *mut key_event) -> i32 {
+    unsafe { server_client_handle_key0(c, event, null_mut(), null_mut()) }
+}
+
+/// Handle a key event: run it after a queue item (send-keys -K) and give back the last new item.
+pub unsafe fn server_client_handle_key_after(
+    c: *mut client,
+    event: *mut key_event,
+    after: *mut cmdq_item,
+    next: *mut *mut cmdq_item,
+) -> i32 {
+    unsafe { server_client_handle_key0(c, event, after, next) }
 }
 
 /// Client functions that need to happen every loop.
@@ -2141,10 +2037,22 @@ pub unsafe fn server_client_loop() {
             server_client_check_window_resize(w);
         }
 
+        // Notify modes that pane styles may have changed.
+        for w in rb_foreach(&raw mut WINDOWS).map(NonNull::as_ptr) {
+            for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+                if (*wp).flags.intersects(window_pane_flags::PANE_STYLECHANGED)
+                    && let Some(wme) = NonNull::new(tailq_first(&raw mut (*wp).modes))
+                    && let Some(style_changed) = (*(*wme.as_ptr()).mode).style_changed
+                {
+                    style_changed(wme);
+                }
+            }
+        }
+
         // Check clients.
         for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
-            server_client_check_exit(c);
-            if !(*c).session.is_null() {
+            server_client_check_exit(c, 0);
+            if !(*c).session.is_null() && !(*(*c).session).curw.is_null() {
                 server_client_check_modes(c);
                 server_client_check_redraw(c);
                 server_client_reset_state(c);
@@ -2158,9 +2066,18 @@ pub unsafe fn server_client_loop() {
                     server_client_check_pane_resize(wp);
                     server_client_check_pane_buffer(wp);
                 }
-                (*wp).flags &= !window_pane_flags::PANE_REDRAW;
+                (*wp).flags &= !(window_pane_flags::PANE_REDRAW
+                    | window_pane_flags::PANE_REDRAWSCROLLBAR
+                    | window_pane_flags::PANE_ACTIVITY);
             }
             check_window_name(w);
+        }
+
+        // Send theme updates.
+        for w in rb_foreach(&raw mut WINDOWS).map(NonNull::as_ptr) {
+            for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+                window_pane_send_theme_update(wp);
+            }
         }
     }
 }
@@ -2269,10 +2186,7 @@ pub unsafe fn server_client_check_pane_resize(wp: *mut window_pane) {
         } else if (*last).sx != (*first).osx || (*last).sy != (*first).osy {
             // Multiple resizes ending up with a different size.
             window_pane_send_resize(wp, (*last).sx, (*last).sy);
-            for r in tailq_foreach(&raw mut (*wp).resize_queue).map(NonNull::as_ptr) {
-                tailq_remove(&raw mut (*wp).resize_queue, r);
-                free_(r);
-            }
+            window_pane_clear_resizes(wp, null_mut());
         } else {
             // Multiple resizes ending up with the same size. There will
             // not be more than one to the same size in succession so we
@@ -2281,13 +2195,7 @@ pub unsafe fn server_client_check_pane_resize(wp: *mut window_pane) {
             // a long delay between the resizes.
             let r = tailq_prev(last);
             window_pane_send_resize(wp, (*r).sx, (*r).sy);
-            for r in tailq_foreach(&raw mut (*wp).resize_queue).map(NonNull::as_ptr) {
-                if r == last {
-                    break;
-                }
-                tailq_remove(&raw mut (*wp).resize_queue, r);
-                free_(r);
-            }
+            window_pane_clear_resizes(wp, last);
             tv.tv_usec = 10000;
         }
         evtimer_add(&raw mut (*wp).resize_timer, &raw const tv);
@@ -2393,6 +2301,52 @@ pub unsafe fn server_client_check_pane_buffer(wp: *mut window_pane) {
     }
 }
 
+/// Move the cursor for the prompt of a pane. Returns false if the pane has no prompt. The cursor
+/// of the pane is off; it is on only when the cursor of the prompt can be seen.
+unsafe fn server_client_prompt_cursor(
+    c: *mut client,
+    wp: *mut window_pane,
+    mode: &mut mode_flag,
+    cx: &mut u32,
+    cy: &mut u32,
+) -> bool {
+    unsafe {
+        let tty = &raw mut (*c).tty;
+        let (mut ox, mut oy, mut sx, mut sy) = (0, 0, 0, 0);
+
+        if !window_pane_has_prompt(wp) {
+            return false;
+        }
+        *mode &= !mode_flag::MODE_CURSOR;
+
+        // The positions are signed: a floating pane can be partly outside the window.
+        tty_window_offset(tty, &raw mut ox, &raw mut oy, &raw mut sx, &raw mut sy);
+        let (ox, oy, sx, sy) = (ox as i64, oy as i64, sx as i64, sy as i64);
+        let py = if status_at_line(c) == 0 {
+            (*wp).yoff as i64
+        } else {
+            (*wp).yoff as i64 + (*wp).sy as i64 - 1
+        };
+        let px = (*wp).xoff as i64 + (*wp).prompt_cx as i64;
+        if px < ox || px > ox + sx || py < oy || py > oy + sy {
+            return true;
+        }
+
+        *cx = (px - ox) as u32;
+        *cy = (py - oy) as u32;
+
+        // The cursor must not be under a floating pane (the ranges are in window positions).
+        let r = window_visible_ranges(wp, px as u32, py as u32, 1, None);
+        if window_position_is_visible(Some(&r), px as u32) {
+            if status_at_line(c) == 0 {
+                *cy += status_line_size(c);
+            }
+            *mode |= mode_flag::MODE_CURSOR;
+        }
+        true
+    }
+}
+
 /// Update cursor position and mode settings. The scroll region and attributes
 /// are cleared when idle (waiting for an event) as this is the most likely time
 /// a user may interrupt tmux, for example with ~^Z in ssh(1). This is a
@@ -2404,13 +2358,13 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
     unsafe {
         let tty = &raw mut (*c).tty;
         let w = (*(*(*c).session).curw).window;
-        let wp = server_client_get_pane(c);
+        let wp = (*w).active;
         let mut s = null_mut();
         let oo = (*(*c).session).options;
         let mut mode = mode_flag::empty();
+        let mut pane_mode = mode_flag::empty();
         let mut cursor;
-
-        let mut n: i32;
+        let mut prompt = false;
 
         let mut cx = 0;
         let mut cy = 0;
@@ -2435,8 +2389,13 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
             if let Some(overlay_mode) = (*c).overlay_mode {
                 s = overlay_mode(c, (*c).overlay_data, &raw mut cx, &raw mut cy);
             }
-        } else {
+        } else if !(*w).menu.is_null() {
+            menu_get_cursor((*w).menu, &raw mut cx, &raw mut cy);
+            s = &raw mut (*(*w).menu).s;
+        } else if !wp.is_null() && (*c).prompt.is_null() {
             s = (*wp).screen;
+        } else {
+            s = (*c).status.active;
         }
         if !s.is_null() {
             mode = (*s).mode;
@@ -2450,48 +2409,92 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
         tty_margin_off(tty);
 
         // Move cursor to pane cursor and offset.
-        if !(*c).prompt_string.is_null() {
-            n = options_get_number_((*(*c).session).options, "status-position") as i32;
-            if n == 0 {
-                cy = 0;
-            } else {
-                n = status_line_size(c) as i32;
-                if n == 0 {
-                    cy = (*tty).sy - 1;
+        if !(*c).prompt.is_null() {
+            prompt = true;
+            (cx, cy) = status_prompt_cursor(c);
+        } else if !wp.is_null() && (*c).overlay_draw.is_none() {
+            if !(*w).menu.is_null() {
+                tty_window_offset(tty, &raw mut ox, &raw mut oy, &raw mut sx, &raw mut sy);
+                if cx < ox
+                    || cx >= ox.wrapping_add(sx)
+                    || cy < oy
+                    || cy >= oy.wrapping_add(sy)
+                {
+                    mode &= !mode_flag::MODE_CURSOR;
                 } else {
-                    cy = (*tty).sy - n as u32;
+                    cx -= ox;
+                    cy -= oy;
+                    if status_at_line(c) == 0 {
+                        cy += status_line_size(c);
+                    }
                 }
+                prompt = true;
+            } else {
+                prompt = server_client_prompt_cursor(c, wp, &mut mode, &mut cx, &mut cy);
             }
-            cx = (*c).prompt_cursor as u32;
-            mode &= !mode_flag::MODE_CURSOR;
-        } else if (*c).overlay_draw.is_none() {
+            if !prompt {
             cursor = 0;
+            pane_mode = (*s).mode;
+
             tty_window_offset(tty, &raw mut ox, &raw mut oy, &raw mut sx, &raw mut sy);
-            if (*wp).xoff + (*s).cx >= ox
-                && (*wp).xoff + (*s).cx <= ox + sx
-                && (*wp).yoff + (*s).cy >= oy
-                && (*wp).yoff + (*s).cy <= oy + sy
+            // The pane offsets are signed (a floating pane can be partly outside the window).
+            let wcx = (*wp).xoff as i64 + (*s).cx as i64;
+            let wcy = (*wp).yoff as i64 + (*s).cy as i64;
+            if wcx >= ox as i64
+                && wcx <= ox as i64 + sx as i64
+                && wcy >= oy as i64
+                && wcy <= oy as i64 + sy as i64
             {
                 cursor = 1;
 
-                cx = (*wp).xoff + (*s).cx - ox;
-                cy = (*wp).yoff + (*s).cy - oy;
+                cx = (wcx - ox as i64) as u32;
+                cy = (wcy - oy as i64) as u32;
 
                 if status_at_line(c) == 0 {
                     cy += status_line_size(c);
+                }
+
+                // The cursor must not be under a floating pane. The ranges are in window
+                // positions (differences.md).
+                let r = window_visible_ranges(wp, wcx as u32, wcy as u32, 1, None);
+                if !window_position_is_visible(Some(&r), wcx as u32) {
+                    cursor = 0;
+                }
+
+                // The cursor must not be under an overlay scrollbar.
+                if window_pane_scrollbar_overlay_visible(wp) {
+                    let sb_w = ((*wp).scrollbar_style.width.max(0) as u32).min((*wp).sx);
+                    if sb_w != 0 && (*w).sb_pos == PANE_SCROLLBARS_LEFT {
+                        if (*s).cx < sb_w {
+                            cursor = 0;
+                        }
+                    } else if sb_w != 0 && (*s).cx >= (*wp).sx - sb_w {
+                        cursor = 0;
+                    }
                 }
             }
             if cursor == 0 {
                 mode &= !mode_flag::MODE_CURSOR;
             }
+            }
+        } else if (*c).overlay_mode.is_none() || s.is_null() {
+            mode &= !mode_flag::MODE_CURSOR;
         }
-        // log_debug!("%s: cursor to %u,%u", __func__, cx, cy);
-        tty_cursor(tty, cx, cy);
+        if !pane_mode.intersects(mode_flag::MODE_SYNC) {
+            // log_debug!("%s: cursor to %u,%u", __func__, cx, cy);
+            tty_cursor(tty, cx, cy);
+        } else {
+            mode &= !CURSOR_MODES;
+            mode |= (*tty).mode & CURSOR_MODES;
+            s = null_mut();
+        }
 
         // Set mouse mode if requested. To support dragging, always use button
         // mode.
+        // For focus-follows-mouse, we need all-motion mode to receive
+        // movement events.
         if options_get_number_(oo, "mouse") != 0 {
-            if (*c).overlay_draw.is_none() {
+            if (*c).overlay_draw.is_none() && (*w).menu.is_null() {
                 mode &= !ALL_MOUSE_MODES;
                 for loop_ in
                     tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr)
@@ -2504,13 +2507,18 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
                     }
                 }
             }
-            if !mode.intersects(mode_flag::MODE_MOUSE_ALL) {
+            if options_get_number_(oo, "focus-follows-mouse") != 0
+                || (*w).sb == PANE_SCROLLBARS_MODAL
+                || (*w).sb == PANE_SCROLLBARS_AUTOHIDE
+            {
+                mode |= mode_flag::MODE_MOUSE_ALL;
+            } else if !mode.intersects(mode_flag::MODE_MOUSE_ALL) {
                 mode |= mode_flag::MODE_MOUSE_BUTTON;
             }
         }
 
         // Clear bracketed paste mode if at the prompt.
-        if (*c).overlay_draw.is_none() && !(*c).prompt_string.is_null() {
+        if (*c).overlay_draw.is_none() && prompt {
             mode &= !mode_flag::MODE_BRACKETPASTE;
         }
 
@@ -2554,8 +2562,11 @@ pub unsafe extern "C-unwind" fn server_client_click_timer(
         if (*c).flags.intersects(client_flag::TRIPLECLICK) {
             // Waiting for a third click that hasn't happened, so this must have been a double click.
             let event = Box::leak(Box::new(key_event {
+                client: null_mut(),
                 key: keyc::KEYC_DOUBLECLICK as u64,
                 m: (*c).click_event,
+                buf: null_mut(),
+                len: 0,
             })) as *mut key_event;
             if server_client_handle_key(c, event) == 0 {
                 free_(event);
@@ -2565,8 +2576,48 @@ pub unsafe extern "C-unwind" fn server_client_click_timer(
     }
 }
 
-/// Check if client should be exited.
-pub unsafe fn server_client_check_exit(c: *mut client) {
+/// Start client exit timer.
+unsafe fn server_client_start_exit_timer(c: *mut client) {
+    unsafe {
+        let tv = libc::timeval {
+            tv_sec: 10,
+            tv_usec: 0,
+        };
+
+        if evtimer_pending(&raw mut (*c).exit_timer, null_mut()) == 0 {
+            evtimer_add(&raw mut (*c).exit_timer, &raw const tv);
+        }
+    }
+}
+
+/// Exit timer has expired: stop waiting for the client.
+pub unsafe extern "C-unwind" fn server_client_exit_timer(
+    _fd: i32,
+    _events: i16,
+    c: NonNull<client>,
+) {
+    unsafe {
+        let c = c.as_ptr();
+
+        if (*c)
+            .flags
+            .intersects(client_flag::DEAD | client_flag::SUSPENDED)
+        {
+            return;
+        }
+
+        if (*c).flags.intersects(client_flag::EXITED) {
+            log_debug!("server_client_exit_timer: {} took too long to exit", _s((*c).name));
+            server_client_lost(c);
+        } else if (*c).flags.intersects(client_flag::EXIT) {
+            log_debug!("server_client_exit_timer: {} took too long to flush", _s((*c).name));
+            server_client_check_exit(c, 1);
+        }
+    }
+}
+
+/// Check if client should be exited, abandoning buffered output if forced.
+pub unsafe fn server_client_check_exit(c: *mut client, force: i32) {
     unsafe {
         let name = (*c).exit_session;
 
@@ -2581,17 +2632,28 @@ pub unsafe fn server_client_check_exit(c: *mut client) {
         }
 
         if (*c).flags.intersects(client_flag::CONTROL) && !(*c).control_state.is_null() {
-            control_discard(c);
-            if control_all_done(c) == 0 {
-                return;
+            if force != 0 {
+                control_discard_all(c);
+            } else {
+                control_discard(c);
+                if control_all_done(c) == 0 {
+                    server_client_start_exit_timer(c);
+                    return;
+                }
             }
         }
-        for cf in rb_foreach(&raw mut (*c).files).map(NonNull::as_ptr) {
-            if EVBUFFER_LENGTH((*cf).buffer) != 0 {
-                return;
+        if force == 0 {
+            for cf in rb_foreach(&raw mut (*c).files).map(NonNull::as_ptr) {
+                if EVBUFFER_LENGTH((*cf).buffer) != 0 {
+                    server_client_start_exit_timer(c);
+                    return;
+                }
             }
         }
         (*c).flags |= client_flag::EXITED;
+
+        evtimer_del(&raw mut (*c).exit_timer);
+        server_client_start_exit_timer(c);
 
         match (*c).exit_type {
             exit_type::CLIENT_EXIT_RETURN => {
@@ -2626,8 +2688,6 @@ pub unsafe fn server_client_check_exit(c: *mut client) {
                 );
             }
         }
-        free_((*c).exit_session);
-        free_((*c).exit_message);
     }
 }
 
@@ -2661,23 +2721,37 @@ pub unsafe fn server_client_check_modes(c: *mut client) {
     }
 }
 
+/// Check if any panes need to be redrawn.
+unsafe fn server_client_any_pane_redraw(c: *mut client) -> bool {
+    unsafe {
+        let w = (*(*(*c).session).curw).window;
+
+        if (*c).flags.intersects(client_flag::REDRAWWINDOW) {
+            return true;
+        }
+        tailq_foreach::<_, discr_entry>(&raw mut (*w).panes)
+            .map(NonNull::as_ptr)
+            .any(|wp| {
+                (*wp).flags.intersects(
+                    window_pane_flags::PANE_REDRAW | window_pane_flags::PANE_REDRAWSCROLLBAR,
+                )
+            })
+    }
+}
+
 /// Check for client redraws.
 pub unsafe fn server_client_check_redraw(c: *mut client) {
     static mut EV: event = unsafe { zeroed() };
     unsafe {
         let s = (*c).session;
         let tty = &raw mut (*c).tty;
-        let w = (*(*(*c).session).curw).window;
+        let w = (*(*s).curw).window;
 
         let mode = (*tty).mode;
-        let mut client_flags: client_flag = client_flag::empty();
-        let mut redraw;
-        let mut bit: u32 = 0;
         let tv = libc::timeval {
             tv_sec: 0,
             tv_usec: 1000,
         };
-        let left;
 
         if (*c)
             .flags
@@ -2686,38 +2760,57 @@ pub unsafe fn server_client_check_redraw(c: *mut client) {
             return;
         }
         if (*c).flags.intersects(CLIENT_ALLREDRAWFLAGS) {
-            // log_debug("%s: redraw%s%s%s%s%s", (*c).name,
-            //           ((*c).flags & CLIENT_REDRAWWINDOW) ? " window" : "",
-            //           ((*c).flags & CLIENT_REDRAWSTATUS) ? " status" : "",
-            //           ((*c).flags & CLIENT_REDRAWBORDERS) ? " borders" : "",
-            //           ((*c).flags & CLIENT_REDRAWOVERLAY) ? " overlay" : "",
-            //           ((*c).flags & CLIENT_REDRAWPANES) ? " panes" : "");
+            log_debug!(
+                "{}: redraw{}{}{}{}{}",
+                _s((*c).name),
+                if (*c).flags.intersects(client_flag::REDRAWWINDOW) {
+                    " window"
+                } else {
+                    ""
+                },
+                if (*c).flags.intersects(client_flag::REDRAWSTATUS) {
+                    " status"
+                } else {
+                    ""
+                },
+                if (*c).flags.intersects(client_flag::REDRAWBORDERS) {
+                    " borders"
+                } else {
+                    ""
+                },
+                if (*c).flags.intersects(client_flag::REDRAWOVERLAY) {
+                    " overlay"
+                } else {
+                    ""
+                },
+                if (*c).flags.intersects(client_flag::REDRAWMENU) {
+                    " menu"
+                } else {
+                    ""
+                },
+            );
+        }
+
+        // Work out if a redraw is actually needed.
+        let needed = (*c)
+            .flags
+            .intersects(CLIENT_ALLREDRAWFLAGS | client_flag::REDRAWSCROLLBARS)
+            || server_client_any_pane_redraw(c);
+        if !needed {
+            (*c).flags &= !client_flag::STATUSFORCE;
+            return;
         }
 
         // If there is outstanding data, defer the redraw until it has been
         // consumed. We can just add a timer to get out of the event loop and
         // end up back here.
-        let mut needed = false;
-        if (*c).flags.intersects(CLIENT_ALLREDRAWFLAGS) {
-            needed = true;
-        } else {
-            for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
-                if (*wp).flags.intersects(window_pane_flags::PANE_REDRAW) {
-                    needed = true;
-                    break;
-                }
+        let n = EVBUFFER_LENGTH((*tty).out);
+        if n != 0 || (*tty).flags.intersects(tty_flags::TTY_BLOCK) {
+            if n != 0 {
+                log_debug!("{}: redraw deferred ({} left)", _s((*c).name), n);
+            } else {
+                log_debug!("{}: redraw deferred (blocked)", _s((*c).name));
             }
-            if needed {
-                client_flags |= client_flag::REDRAWPANES;
-            }
-        }
-        if needed
-            && ({
-                left = EVBUFFER_LENGTH((*tty).out);
-                left != 0
-            })
-        {
-            // log_debug("%s: redraw deferred (%zu left)", (*c).name, left);
             if !evtimer_initialized(&raw mut EV) {
                 evtimer_set_no_args(&raw mut EV, server_client_redraw_timer);
             }
@@ -2725,83 +2818,78 @@ pub unsafe fn server_client_check_redraw(c: *mut client) {
                 log_debug!("redraw timer started");
                 evtimer_add(&raw mut EV, &raw const tv);
             }
-
-            if !(*c).flags.intersects(client_flag::REDRAWWINDOW) {
-                for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr)
-                {
-                    if (*wp).flags.intersects(window_pane_flags::PANE_REDRAW) {
-                        // log_debug("%s: pane %%%u needs redraw", (*c).name, (*wp).id);
-                        (*c).redraw_panes |= 1 << bit;
-                    }
-                    bit += 1;
-                    if bit == 64 {
-                        // If more that 64 panes, give up and
-                        // just redraw the window.
-                        client_flags &= client_flag::REDRAWPANES;
-                        client_flags |= client_flag::REDRAWWINDOW;
-                        break;
-                    }
+            // Check the panes again, so the flag is set if a pane wants a redraw: the pane flags
+            // are cleared at the end of the loop, the client flag stays. A pane that wants only
+            // its scrollbar redrawn does not redraw the whole window.
+            for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+                if (*wp).flags.intersects(window_pane_flags::PANE_REDRAW) {
+                    (*c).flags |= client_flag::REDRAWWINDOW;
+                    break;
                 }
-                if (*c).redraw_panes != 0 {
-                    (*c).flags |= client_flag::REDRAWPANES;
+                if (*wp)
+                    .flags
+                    .intersects(window_pane_flags::PANE_REDRAWSCROLLBAR)
+                {
+                    (*c).flags |= client_flag::REDRAWSCROLLBARS;
                 }
             }
-            (*c).flags |= client_flags;
             return;
-        } else if needed {
-            // log_debug("%s: redraw needed", (*c).name);
         }
 
-        let tty_flags_ =
+        // Unfreeze the tty and turn off the cursor.
+        log_debug!("{}: redraw needed", _s((*c).name));
+        let tflags =
             (*tty).flags & (tty_flags::TTY_BLOCK | tty_flags::TTY_FREEZE | tty_flags::TTY_NOCURSOR);
         (*tty).flags = ((*tty).flags & !(tty_flags::TTY_BLOCK | tty_flags::TTY_FREEZE))
             | tty_flags::TTY_NOCURSOR;
 
+        // If not redrawing the entire window, check whether each pane needs to
+        // be redrawn.
         if !(*c).flags.intersects(client_flag::REDRAWWINDOW) {
-            // If not redrawing the entire window, check whether each pane
-            // needs to be redrawn.
             for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
-                redraw = false;
                 if (*wp).flags.intersects(window_pane_flags::PANE_REDRAW) {
-                    redraw = true;
-                } else if (*c).flags.intersects(client_flag::REDRAWPANES) {
-                    redraw = ((*c).redraw_panes & (1 << bit)) != 0;
+                    log_debug!("{}: redraw pane %{}", "server_client_check_redraw", (*wp).id);
+                    redraw_pane(c, wp);
+                } else if (*wp)
+                    .flags
+                    .intersects(window_pane_flags::PANE_REDRAWSCROLLBAR)
+                    || (*c).flags.intersects(client_flag::REDRAWSCROLLBARS)
+                {
+                    log_debug!(
+                        "{}: redraw scrollbar %{}",
+                        "server_client_check_redraw",
+                        (*wp).id
+                    );
+                    redraw_pane_scrollbar(c, wp);
                 }
-                bit += 1;
-                if !redraw {
-                    continue;
-                }
-                // log_debug("%s: redrawing pane %%%u", __func__, (*wp).id);
-                screen_redraw_pane(c, wp);
             }
-            (*c).redraw_panes = 0;
-            (*c).flags &= !client_flag::REDRAWPANES;
         }
 
+        // Set titles etc and do the redraw if there are redraw flags (and we
+        // aren't here just to redraw panes).
         if (*c).flags.intersects(CLIENT_ALLREDRAWFLAGS) {
             if options_get_number_((*s).options, "set-titles") != 0 {
                 server_client_set_title(c);
                 server_client_set_path(c);
             }
-            screen_redraw_screen(c);
+            server_client_set_progress_bar(c);
+            redraw_screen(c);
         }
 
+        // Put the tty back how it was.
         (*tty).flags =
-            ((*tty).flags & !tty_flags::TTY_NOCURSOR) | (tty_flags_ & tty_flags::TTY_NOCURSOR);
+            ((*tty).flags & !tty_flags::TTY_NOCURSOR) | (tflags & tty_flags::TTY_NOCURSOR);
         tty_update_mode(tty, mode, null_mut());
         (*tty).flags = ((*tty).flags
             & !(tty_flags::TTY_BLOCK | tty_flags::TTY_FREEZE | tty_flags::TTY_NOCURSOR))
-            | tty_flags_;
+            | tflags;
 
-        (*c).flags &= !(CLIENT_ALLREDRAWFLAGS | client_flag::STATUSFORCE);
-
-        if needed {
-            // We would have deferred the redraw unless the output buffer
-            // was empty, so we can record how many bytes the redraw
-            // generated.
-            (*c).redraw = EVBUFFER_LENGTH((*tty).out);
-            // log_debug("%s: redraw added %zu bytes", (*c).name, (*c).redraw);
-        }
+        // All the redraw flags can now be cleared. Also record how many bytes
+        // were written.
+        (*c).flags &=
+            !(CLIENT_ALLREDRAWFLAGS | client_flag::REDRAWSCROLLBARS | client_flag::STATUSFORCE);
+        (*c).redraw = EVBUFFER_LENGTH((*tty).out);
+        log_debug!("{}: redraw added {} bytes", _s((*c).name), (*c).redraw);
     }
 }
 
@@ -2832,7 +2920,7 @@ pub unsafe fn server_client_set_path(c: *mut client) {
     unsafe {
         let s = (*c).session;
 
-        if (*s).curw.is_null() {
+        if (*s).curw.is_null() || (*(*(*s).curw).window).active.is_null() {
             return;
         }
         let path = if (*(*(*(*s).curw).window).active).base.path.is_null() {
@@ -2845,6 +2933,24 @@ pub unsafe fn server_client_set_path(c: *mut client) {
             (*c).path = xstrdup(path).as_ptr();
             tty_set_path(&raw mut (*c).tty, (*c).path);
         }
+    }
+}
+
+/// Set client progress bar.
+unsafe fn server_client_set_progress_bar(c: *mut client) {
+    unsafe {
+        let s = (*c).session;
+
+        if (*s).curw.is_null() || (*(*(*s).curw).window).active.is_null() {
+            return;
+        }
+        let pane_pb = (*(*(*(*s).curw).window).active).base.progress_bar;
+        if pane_pb.state == (*c).progress_bar.state && pane_pb.progress == (*c).progress_bar.progress
+        {
+            return;
+        }
+        (*c).progress_bar = pane_pb;
+        tty_set_progress_bar(&raw mut (*c).tty, &raw const (*c).progress_bar);
     }
 }
 
@@ -2862,58 +2968,74 @@ pub unsafe fn server_client_dispatch(imsg: *mut imsg, arg: *mut c_void) {
             return;
         }
 
-        let datalen = (*imsg).hdr.len - IMSG_HEADER_SIZE as u16;
+        let datalen = (*imsg).hdr.len as usize - IMSG_HEADER_SIZE;
 
-        match msgtype::try_from((*imsg).hdr.type_).expect("unexpected msgtype") {
-            msgtype::MSG_IDENTIFY_CLIENTPID
-            | msgtype::MSG_IDENTIFY_CWD
-            | msgtype::MSG_IDENTIFY_ENVIRON
-            | msgtype::MSG_IDENTIFY_FEATURES
-            | msgtype::MSG_IDENTIFY_FLAGS
-            | msgtype::MSG_IDENTIFY_LONGFLAGS
-            | msgtype::MSG_IDENTIFY_STDIN
-            | msgtype::MSG_IDENTIFY_STDOUT
-            | msgtype::MSG_IDENTIFY_TERM
-            | msgtype::MSG_IDENTIFY_TERMINFO
-            | msgtype::MSG_IDENTIFY_TTYNAME
-            | msgtype::MSG_IDENTIFY_DONE => server_client_dispatch_identify(c, imsg),
-            msgtype::MSG_COMMAND => server_client_dispatch_command(c, imsg),
-            msgtype::MSG_RESIZE => {
-                if datalen != 0 {
-                    fatalx("bad MSG_RESIZE size");
+        // A type which is not known is ignored, as for the types handled elsewhere.
+        let Ok(type_) = msgtype::try_from((*imsg).hdr.type_) else {
+            return;
+        };
+        // A message which is not valid disconnects the client, the server does not exit.
+        'bad: {
+            match type_ {
+                msgtype::MSG_IDENTIFY_CLIENTPID
+                | msgtype::MSG_IDENTIFY_CWD
+                | msgtype::MSG_IDENTIFY_ENVIRON
+                | msgtype::MSG_IDENTIFY_FEATURES
+                | msgtype::MSG_IDENTIFY_FLAGS
+                | msgtype::MSG_IDENTIFY_LONGFLAGS
+                | msgtype::MSG_IDENTIFY_STDIN
+                | msgtype::MSG_IDENTIFY_STDOUT
+                | msgtype::MSG_IDENTIFY_TERM
+                | msgtype::MSG_IDENTIFY_TERMINFO
+                | msgtype::MSG_IDENTIFY_TTYNAME
+                | msgtype::MSG_IDENTIFY_DONE => {
+                    if server_client_dispatch_identify(c, imsg) != 0 {
+                        break 'bad;
+                    }
                 }
+                msgtype::MSG_COMMAND => {
+                    if server_client_dispatch_command(c, imsg) != 0 {
+                        break 'bad;
+                    }
+                }
+                msgtype::MSG_RESIZE => {
+                    if datalen != 0 {
+                        break 'bad;
+                    }
 
-                if !(*c).flags.intersects(client_flag::CONTROL) {
-                    server_client_update_latest(c);
-                    tty_resize(&raw mut (*c).tty);
-                    tty_repeat_requests(&raw mut (*c).tty);
+                    if !(*c).flags.intersects(client_flag::CONTROL) {
+                        server_client_update_latest(c);
+                        let old_sx = (*c).tty.sx;
+                        let old_sy = (*c).tty.sy;
+                        tty_resize(&raw mut (*c).tty);
+                        tty_repeat_requests(&raw mut (*c).tty, false);
+                        recalculate_sizes();
+                        if let Some(overlay_resize) = (*c).overlay_resize {
+                            overlay_resize(c, (*c).overlay_data);
+                        } else {
+                            server_client_clear_overlay(c);
+                        }
+                        server_redraw_client(c);
+                        if !(*c).session.is_null() {
+                            server_client_fire_resized(c, old_sx, old_sy);
+                        }
+                    }
+                }
+                msgtype::MSG_EXITING => {
+                    if datalen != 0 {
+                        break 'bad;
+                    }
+                    server_client_set_session(c, null_mut());
                     recalculate_sizes();
-                    if let Some(overlay_resize) = (*c).overlay_resize {
-                        overlay_resize(c, (*c).overlay_data);
-                    } else {
-                        server_client_clear_overlay(c);
+                    tty_close(&raw mut (*c).tty);
+                    proc_send((*c).peer, msgtype::MSG_EXITED, -1, null_mut(), 0);
+                }
+                msgtype::MSG_WAKEUP | msgtype::MSG_UNLOCK => {
+                    if datalen != 0 {
+                        break 'bad;
                     }
-                    server_redraw_client(c);
-                    if !(*c).session.is_null() {
-                        notify_client(c"client-resized", c);
-                    }
-                }
-            }
-            msgtype::MSG_EXITING => {
-                if datalen != 0 {
-                    fatalx("bad MSG_EXITING size");
-                }
-                server_client_set_session(c, null_mut());
-                recalculate_sizes();
-                tty_close(&raw mut (*c).tty);
-                proc_send((*c).peer, msgtype::MSG_EXITED, -1, null_mut(), 0);
-            }
-            msgtype::MSG_WAKEUP | msgtype::MSG_UNLOCK => {
-                if datalen != 0 {
-                    fatalx("bad MSG_WAKEUP size");
-                }
 
-                if !(*c).flags.intersects(client_flag::SUSPENDED) {
+                    if !(*c).flags.intersects(client_flag::SUSPENDED) {
                     return;
                 }
                 (*c).flags &= !client_flag::SUSPENDED;
@@ -2935,18 +3057,41 @@ pub unsafe fn server_client_dispatch(imsg: *mut imsg, arg: *mut c_void) {
                     session_update_activity(s, &raw mut (*c).activity_time);
                 }
             }
-            msgtype::MSG_SHELL => {
-                if datalen != 0 {
-                    fatalx("bad MSG_SHELL size");
+                msgtype::MSG_SHELL => {
+                    if datalen != 0 {
+                        break 'bad;
+                    }
+                    if server_client_dispatch_shell(c) != 0 {
+                        break 'bad;
+                    }
                 }
-
-                server_client_dispatch_shell(c);
+                msgtype::MSG_WRITE_READY
+                | msgtype::MSG_WRITE_DONE
+                | msgtype::MSG_READ
+                | msgtype::MSG_READ_DONE => {
+                    let files = &raw mut (*c).files;
+                    let error = match type_ {
+                        msgtype::MSG_WRITE_READY => file_write_ready(files, imsg),
+                        msgtype::MSG_WRITE_DONE => file_write_done(files, imsg),
+                        msgtype::MSG_READ => file_read_data(files, imsg),
+                        _ => file_read_done(files, imsg),
+                    };
+                    if error != 0 {
+                        break 'bad;
+                    }
+                }
+                _ => (),
             }
-            msgtype::MSG_WRITE_READY => file_write_ready(&raw mut (*c).files, imsg),
-            msgtype::MSG_READ => file_read_data(&raw mut (*c).files, imsg),
-            msgtype::MSG_READ_DONE => file_read_done(&raw mut (*c).files, imsg),
-            _ => (),
+
+            return;
         }
+
+        log_debug!(
+            "client {:p} invalid message type {}",
+            c,
+            (*imsg).hdr.type_
+        );
+        proc_kill_peer((*c).peer);
     }
 }
 
@@ -2955,6 +3100,25 @@ pub unsafe fn server_client_read_only(item: *mut cmdq_item, _data: *mut c_void) 
     unsafe {
         cmdq_error!(item, "client is read-only");
         cmd_retval::CMD_RETURN_ERROR
+    }
+}
+
+/// Callback for default command.
+unsafe fn server_client_default_command(item: *mut cmdq_item, _data: *mut c_void) -> cmd_retval {
+    unsafe {
+        let c = cmdq_get_client(item);
+        let cmdlist =
+            options_get_command(GLOBAL_OPTIONS, "default-client-command") as *mut cmd_list;
+
+        let new_item = if (*c).flags.intersects(client_flag::READONLY)
+            && !cmd_list_all_have(cmdlist, cmd_flag::CMD_READONLY)
+        {
+            cmdq_get_callback!(server_client_read_only, null_mut()).as_ptr()
+        } else {
+            cmdq_get_command(cmdlist, null_mut())
+        };
+        cmdq_insert_after(item, new_item);
+        cmd_retval::CMD_RETURN_NORMAL
     }
 }
 
@@ -2975,13 +3139,14 @@ pub unsafe fn server_client_command_done(item: *mut cmdq_item, _data: *mut c_voi
     }
 }
 
-/// Handle command message.
-pub unsafe fn server_client_dispatch_command(c: *mut client, imsg: *mut imsg) {
+/// Handle command message. Returns 0, or -1 if the message is not valid.
+pub unsafe fn server_client_dispatch_command(c: *mut client, imsg: *mut imsg) -> i32 {
     unsafe {
         let mut data: msg_command = zeroed();
         let buf;
         let len: usize;
-        let mut argc;
+        // Not set until the argument vector is unpacked, since cmd_unpack_argv frees it on failure.
+        let mut argc = 0;
         let mut argv: *mut *mut u8 = null_mut();
         let cause: *mut u8;
         let values;
@@ -2989,50 +3154,50 @@ pub unsafe fn server_client_dispatch_command(c: *mut client, imsg: *mut imsg) {
 
         'error: {
             if (*c).flags.intersects(client_flag::EXIT) {
-                return;
+                return 0;
             }
 
-            if (*imsg).hdr.len as usize - IMSG_HEADER_SIZE < size_of::<msg_command>() {
-                fatalx("bad MSG_COMMAND size");
+            if ((*imsg).hdr.len as usize) - IMSG_HEADER_SIZE < size_of::<msg_command>() {
+                return -1;
             }
             memcpy__(&raw mut data, (*imsg).data.cast());
 
             buf = (*imsg).data.cast::<u8>().add(size_of::<msg_command>());
             len = (*imsg).hdr.len as usize - IMSG_HEADER_SIZE - size_of::<msg_command>();
             if len > 0 && *buf.add(len - 1) != b'\0' {
-                fatalx("bad MSG_COMMAND string");
+                return -1;
             }
 
-            argc = data.argc;
-            if cmd_unpack_argv(buf, len, argc, &raw mut argv) != 0 {
+            if cmd_unpack_argv(buf, len, data.argc, &raw mut argv) != 0 {
                 cause = xstrdup(c!("command too long")).as_ptr();
                 break 'error;
             }
+            argc = data.argc;
 
             if argc == 0 {
-                argc = 1;
-                argv = xcalloc1();
-                *argv = xstrdup(c!("new-session")).as_ptr();
-            }
-
-            values = args_from_vector(argc, argv);
-            let cmdlist = match cmd_parse_from_arguments(values, argc as u32, None) {
-                Ok(cmdlist) => cmdlist,
-                Err(err) => {
-                    cause = err;
-                    break 'error;
-                }
-            };
-            args_free_values(values, argc as u32);
-            free_(values);
-            cmd_free_argv(argc, argv);
-
-            if (*c).flags.intersects(client_flag::READONLY)
-                && !cmd_list_all_have(cmdlist, cmd_flag::CMD_READONLY)
-            {
-                new_item = cmdq_get_callback!(server_client_read_only, null_mut()).as_ptr();
+                new_item =
+                    cmdq_get_callback!(server_client_default_command, null_mut()).as_ptr();
             } else {
-                new_item = cmdq_get_command(cmdlist, null_mut());
+                values = args_from_vector(argc, argv);
+                let cmdlist = match cmd_parse_from_arguments(values, argc as u32, None) {
+                    Ok(cmdlist) => cmdlist,
+                    Err(err) => {
+                        cause = err;
+                        break 'error;
+                    }
+                };
+                args_free_values(values, argc as u32);
+                free_(values);
+                cmd_free_argv(argc, argv);
+
+                if (*c).flags.intersects(client_flag::READONLY)
+                    && !cmd_list_all_have(cmdlist, cmd_flag::CMD_READONLY)
+                {
+                    new_item = cmdq_get_callback!(server_client_read_only, null_mut()).as_ptr();
+                } else {
+                    new_item = cmdq_get_command(cmdlist, null_mut());
+                }
+                cmd_list_free(cmdlist);
             }
             cmdq_append(c, new_item);
             cmdq_append(
@@ -3040,8 +3205,7 @@ pub unsafe fn server_client_dispatch_command(c: *mut client, imsg: *mut imsg) {
                 cmdq_get_callback!(server_client_command_done, null_mut()).as_ptr(),
             );
 
-            cmd_list_free(cmdlist);
-            return;
+            return 0;
         }
         // error:
         cmd_free_argv(argc, argv);
@@ -3050,62 +3214,62 @@ pub unsafe fn server_client_dispatch_command(c: *mut client, imsg: *mut imsg) {
         free_(cause);
 
         (*c).flags |= client_flag::EXIT;
+        0
     }
 }
 
-/// Handle identify message.
-pub unsafe fn server_client_dispatch_identify(c: *mut client, imsg: *mut imsg) {
+/// Handle identify message. Returns 0, or -1 if the message is not valid.
+pub unsafe fn server_client_dispatch_identify(c: *mut client, imsg: *mut imsg) -> i32 {
     unsafe {
         let mut feat: i32 = 0;
         let mut flags: i32 = 0;
         let mut longflags: u64 = 0;
 
         if (*c).flags.intersects(client_flag::IDENTIFIED) {
-            fatalx("out-of-order identify message");
+            return -1;
         }
 
         let data = (*imsg).data;
-        let datalen = (*imsg).hdr.len - IMSG_HEADER_SIZE as u16;
+        let datalen = (*imsg).hdr.len as usize - IMSG_HEADER_SIZE;
+        // The data of a string is not null when it is not empty, and ends with a NUL.
+        let bad_string = datalen == 0 || *data.cast::<u8>().add(datalen - 1) != b'\0';
 
-        match msgtype::try_from((*imsg).hdr.type_).expect("unexpectd msgtype") {
-            msgtype::MSG_IDENTIFY_FEATURES => {
-                if datalen != size_of::<i32>() as u16 {
-                    fatalx("bad MSG_IDENTIFY_FEATURES size");
+        match msgtype::try_from((*imsg).hdr.type_) {
+            Ok(msgtype::MSG_IDENTIFY_FEATURES) => {
+                if datalen != size_of::<i32>() {
+                    return -1;
                 }
                 memcpy__(&raw mut feat, data.cast());
                 (*c).term_features |= feat;
                 // log_debug("client %p IDENTIFY_FEATURES %s", c, tty_get_features(feat));
             }
-            msgtype::MSG_IDENTIFY_FLAGS => {
-                if datalen != size_of::<i32>() as u16 {
-                    fatalx("bad MSG_IDENTIFY_FLAGS size");
+            Ok(msgtype::MSG_IDENTIFY_FLAGS) => {
+                if datalen != size_of::<i32>() {
+                    return -1;
                 }
                 memcpy__(&raw mut flags, data.cast());
                 (*c).flags |= client_flag::from_bits_truncate(flags as u64);
                 // log_debug("client %p IDENTIFY_FLAGS %#x", c, flags);
             }
-            msgtype::MSG_IDENTIFY_LONGFLAGS => {
-                if datalen != size_of::<u64>() as u16 {
-                    fatalx("bad MSG_IDENTIFY_LONGFLAGS size");
+            Ok(msgtype::MSG_IDENTIFY_LONGFLAGS) => {
+                if datalen != size_of::<u64>() {
+                    return -1;
                 }
                 memcpy__(&raw mut longflags, data.cast());
                 (*c).flags |= client_flag::from_bits_truncate(longflags);
                 // log_debug("client %p IDENTIFY_LONGFLAGS %#llx", c, (unsigned long long)longflags);
             }
-            msgtype::MSG_IDENTIFY_TERM => {
-                if datalen == 0 || *data.cast::<u8>().add((datalen - 1) as usize) != b'\0' {
-                    fatalx("bad MSG_IDENTIFY_TERM string");
+            Ok(msgtype::MSG_IDENTIFY_TERM) => {
+                if bad_string {
+                    return -1;
                 }
-                if *data.cast::<u8>() == b'\0' {
-                    (*c).term_name = xstrdup(c!("unknown")).as_ptr();
-                } else {
-                    (*c).term_name = xstrdup(data.cast()).as_ptr();
-                }
+                free_((*c).term_name);
+                (*c).term_name = xstrdup(data.cast()).as_ptr();
                 // log_debug("client %p IDENTIFY_TERM %s", c, data);
             }
-            msgtype::MSG_IDENTIFY_TERMINFO => {
-                if datalen == 0 || *data.cast::<u8>().add((datalen - 1) as usize) != b'\0' {
-                    fatalx("bad MSG_IDENTIFY_TERMINFO string");
+            Ok(msgtype::MSG_IDENTIFY_TERMINFO) => {
+                if bad_string {
+                    return -1;
                 }
                 (*c).term_caps =
                     xreallocarray_((*c).term_caps, (*c).term_ncaps as usize + 1).as_ptr();
@@ -3113,17 +3277,19 @@ pub unsafe fn server_client_dispatch_identify(c: *mut client, imsg: *mut imsg) {
                 (*c).term_ncaps += 1;
                 // log_debug("client %p IDENTIFY_TERMINFO %s", c, data);
             }
-            msgtype::MSG_IDENTIFY_TTYNAME => {
-                if datalen == 0 || *data.cast::<u8>().add((datalen - 1) as usize) != b'\0' {
-                    fatalx("bad MSG_IDENTIFY_TTYNAME string");
+            Ok(msgtype::MSG_IDENTIFY_TTYNAME) => {
+                if bad_string {
+                    return -1;
                 }
+                free_((*c).ttyname);
                 (*c).ttyname = xstrdup(data.cast()).as_ptr();
                 // log_debug("client %p IDENTIFY_TTYNAME %s", c, data);
             }
-            msgtype::MSG_IDENTIFY_CWD => {
-                if datalen == 0 || *data.cast::<u8>().add((datalen - 1) as usize) != b'\0' {
-                    // fatalx("bad MSG_IDENTIFY_CWD string");
+            Ok(msgtype::MSG_IDENTIFY_CWD) => {
+                if bad_string {
+                    return -1;
                 }
+                free_((*c).cwd.cast_mut());
                 if libc::access(data.cast(), libc::X_OK) == 0 {
                     (*c).cwd = xstrdup(data.cast()).as_ptr();
                 } else if let Some(home) = find_home() {
@@ -3133,44 +3299,50 @@ pub unsafe fn server_client_dispatch_identify(c: *mut client, imsg: *mut imsg) {
                 }
                 // log_debug("client %p IDENTIFY_CWD %s", c, data);
             }
-            msgtype::MSG_IDENTIFY_STDIN => {
+            Ok(msgtype::MSG_IDENTIFY_STDIN) => {
                 if datalen != 0 {
-                    fatalx("bad MSG_IDENTIFY_STDIN size");
+                    return -1;
                 }
                 (*c).fd = imsg_get_fd(imsg);
                 // log_debug("client %p IDENTIFY_STDIN %d", c, (*c).fd);
             }
-            msgtype::MSG_IDENTIFY_STDOUT => {
+            Ok(msgtype::MSG_IDENTIFY_STDOUT) => {
                 if datalen != 0 {
-                    fatalx("bad MSG_IDENTIFY_STDOUT size");
+                    return -1;
                 }
                 (*c).out_fd = imsg_get_fd(imsg);
                 // log_debug("client %p IDENTIFY_STDOUT %d", c, (*c).out_fd);
             }
-            msgtype::MSG_IDENTIFY_ENVIRON => {
-                if datalen == 0 || *data.cast::<u8>().add((datalen - 1) as usize) != b'\0' {
-                    fatalx("bad MSG_IDENTIFY_ENVIRON string");
+            Ok(msgtype::MSG_IDENTIFY_ENVIRON) => {
+                if bad_string {
+                    return -1;
                 }
                 if !libc::strchr(data.cast(), b'=' as i32).is_null() {
                     environ_put((*c).environ, data.cast(), environ_flags::empty());
                 }
                 // log_debug("client %p IDENTIFY_ENVIRON %s", c, data);
             }
-            msgtype::MSG_IDENTIFY_CLIENTPID => {
-                if datalen != size_of::<i32>() as u16 {
-                    fatalx("bad MSG_IDENTIFY_CLIENTPID size");
+            Ok(msgtype::MSG_IDENTIFY_CLIENTPID) => {
+                if datalen != size_of::<i32>() {
+                    return -1;
                 }
                 memcpy__(&raw mut (*c).pid, data.cast());
-                // log_debug("client %p IDENTIFY_CLIENTPID %ld", c, (long)(*c).pid);
+                log_debug!("client {:p} IDENTIFY_CLIENTPID {}", c, (*c).pid);
             }
             _ => (),
         }
 
         if (*imsg).hdr.type_ != msgtype::MSG_IDENTIFY_DONE as u32 {
-            return;
+            return 0;
         }
         (*c).flags |= client_flag::IDENTIFIED;
 
+        if (*c).term_name.is_null() || *(*c).term_name == b'\0' {
+            free_((*c).term_name);
+            (*c).term_name = xstrdup(c!("unknown")).as_ptr();
+        }
+
+        // Other code compares the name of the terminal, so it is never null (C 3.8 allows null).
         if (*c).ttyname.is_null() {
             (*c).ttyname = xstrdup(c!("")).as_ptr();
         }
@@ -3197,8 +3369,27 @@ pub unsafe fn server_client_dispatch_identify(c: *mut client, imsg: *mut imsg) {
                 tty_resize(&raw mut (*c).tty);
                 (*c).flags |= client_flag::TERMINAL;
             }
-            libc::close((*c).out_fd);
+            if (*c).out_fd != -1 {
+                libc::close((*c).out_fd);
+            }
             (*c).out_fd = -1;
+        }
+        if (*c)
+            .flags
+            .intersects(client_flag::CONTROL | client_flag::TERMINAL)
+        {
+            events_fire_client("client-created", c);
+        }
+
+        // If pasting has taken too long, turn it off. (As in C 3.8 this runs only when the client
+        // is identified, when it cannot be pasting yet.)
+        if (*c)
+            .flags
+            .intersects(client_flag::BRACKETPASTING | client_flag::ASSUMEPASTING)
+            && CURRENT_TIME - (*c).paste_time > CLIENT_PASTE_TIME_LIMIT
+        {
+            log_debug!("{}: paste time limit exceeded", _s((*c).name));
+            (*c).flags &= !(client_flag::BRACKETPASTING | client_flag::ASSUMEPASTING);
         }
 
         // If this is the first client, load configuration files. Any later
@@ -3210,11 +3401,13 @@ pub unsafe fn server_client_dispatch_identify(c: *mut client, imsg: *mut imsg) {
         {
             start_cfg();
         }
+
+        0
     }
 }
 
-/// Handle shell message.
-pub unsafe fn server_client_dispatch_shell(c: *mut client) {
+/// Handle shell message. Returns 0, or -1 if the message is not valid.
+pub unsafe fn server_client_dispatch_shell(c: *mut client) -> i32 {
     unsafe {
         let mut shell = options_get_string_(GLOBAL_S_OPTIONS, "default-shell");
         if !checkshell_(shell) {
@@ -3229,6 +3422,7 @@ pub unsafe fn server_client_dispatch_shell(c: *mut client) {
         );
 
         proc_kill_peer((*c).peer);
+        0
     }
 }
 
@@ -3273,6 +3467,8 @@ pub unsafe fn server_client_control_flags(c: *mut client, next: *const u8) -> cl
             client_flag::CONTROL_NOOUTPUT
         } else if streq_(next, "wait-exit") {
             client_flag::CONTROL_WAITEXIT
+        } else if streq_(next, "new-layouts") {
+            client_flag::CONTROL_NEWLAYOUTS
         } else {
             client_flag::empty()
         }
@@ -3290,7 +3486,7 @@ pub unsafe fn server_client_set_flags(c: *mut client, flags: *const u8) {
         let mut s = copy;
         while {
             next = strsep(&raw mut s, c!(","));
-            next.is_null()
+            !next.is_null()
         } {
             not = *next == b'!';
             if not {
@@ -3306,8 +3502,8 @@ pub unsafe fn server_client_set_flags(c: *mut client, flags: *const u8) {
                 flag = client_flag::READONLY;
             } else if streq_(next, "ignore-size") {
                 flag = client_flag::IGNORESIZE;
-            } else if streq_(next, "active-pane") {
-                flag = client_flag::ACTIVEPANE;
+            } else if streq_(next, "no-detach-on-destroy") {
+                flag = client_flag::NO_DETACH_ON_DESTROY;
             }
             if flag == client_flag::empty() {
                 continue;
@@ -3358,11 +3554,17 @@ pub unsafe fn server_client_get_flags(c: *mut client) -> *const u8 {
         if (*c).flags.intersects(client_flag::IGNORESIZE) {
             strlcat((&raw mut S).cast(), c!("ignore-size,"), SIZEOF_S);
         }
+        if (*c).flags.intersects(client_flag::NO_DETACH_ON_DESTROY) {
+            strlcat((&raw mut S).cast(), c!("no-detach-on-destroy,"), SIZEOF_S);
+        }
         if (*c).flags.intersects(client_flag::CONTROL_NOOUTPUT) {
             strlcat((&raw mut S).cast(), c!("no-output,"), SIZEOF_S);
         }
         if (*c).flags.intersects(client_flag::CONTROL_WAITEXIT) {
             strlcat((&raw mut S).cast(), c!("wait-exit,"), SIZEOF_S);
+        }
+        if (*c).flags.intersects(client_flag::CONTROL_NEWLAYOUTS) {
+            strlcat((&raw mut S).cast(), c!("new-layouts,"), SIZEOF_S);
         }
         if (*c).flags.intersects(client_flag::CONTROL_PAUSEAFTER) {
             _ = xsnprintf_!(
@@ -3375,9 +3577,6 @@ pub unsafe fn server_client_get_flags(c: *mut client) -> *const u8 {
         }
         if (*c).flags.intersects(client_flag::READONLY) {
             strlcat((&raw mut S).cast(), c!("read-only,"), SIZEOF_S);
-        }
-        if (*c).flags.intersects(client_flag::ACTIVEPANE) {
-            strlcat((&raw mut S).cast(), c!("active-pane,"), SIZEOF_S);
         }
         if (*c).flags.intersects(client_flag::SUSPENDED) {
             strlcat((&raw mut S).cast(), c!("suspended,"), SIZEOF_S);
@@ -3392,77 +3591,14 @@ pub unsafe fn server_client_get_flags(c: *mut client) -> *const u8 {
     }
 }
 
-/// Get client window.
-pub unsafe fn server_client_get_client_window(c: *mut client, id: u32) -> *mut client_window {
-    unsafe {
-        let mut cw: client_window = client_window {
-            window: id,
-            ..zeroed()
-        };
-
-        rb_find(&raw mut (*c).windows, &raw mut cw)
-    }
-}
-
-/// Add client window.
-pub unsafe fn server_client_add_client_window(c: *mut client, id: u32) -> NonNull<client_window> {
-    unsafe {
-        if let Some(cw) = NonNull::new(server_client_get_client_window(c, id)) {
-            cw
-        } else {
-            let cw: &mut client_window = xcalloc1();
-            cw.window = id;
-            rb_insert(&raw mut (*c).windows, cw);
-            NonNull::new(cw).unwrap()
-        }
-    }
-}
-
-/// Get client active pane.
-pub unsafe fn server_client_get_pane(c: *mut client) -> *mut window_pane {
-    unsafe {
-        let s = (*c).session;
-
-        if s.is_null() {
-            return null_mut();
-        }
-
-        if !(*c).flags.intersects(client_flag::ACTIVEPANE) {
-            return (*(*(*s).curw).window).active;
-        }
-        let cw = server_client_get_client_window(c, (*(*(*s).curw).window).id);
-        if cw.is_null() {
-            return (*(*(*s).curw).window).active;
-        }
-        (*cw).pane
-    }
-}
-
-// Set client active pane.
-pub unsafe fn server_client_set_pane(c: *mut client, wp: *mut window_pane) {
-    unsafe {
-        let s = (*c).session;
-
-        if s.is_null() {
-            return;
-        }
-
-        let cw = server_client_add_client_window(c, (*(*(*s).curw).window).id).as_ptr();
-        (*cw).pane = wp;
-        // log_debug("%s pane now %%%u", (*c).name, (*wp).id);
-    }
-}
-
-/// Remove pane from client lists.
+/// Remove pane from client state.
 pub unsafe fn server_client_remove_pane(wp: *mut window_pane) {
     unsafe {
-        let w = (*wp).window;
-
         for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
-            let cw = server_client_get_client_window(c, (*w).id);
-            if !cw.is_null() && (*cw).pane == wp {
-                rb_remove(&raw mut (*c).windows, cw);
-                free_(cw);
+            if (*c).tty.mouse_last_pane == (*wp).id as i32 {
+                (*c).tty.mouse_last_pane = -1;
+                (*c).tty.mouse_drag_update = None;
+                (*c).tty.mouse_scrolling_flag = 0;
             }
         }
     }
@@ -3483,13 +3619,15 @@ pub unsafe fn server_client_print(c: *mut client, parse: i32, evb: *mut evbuffer
                     size,
                     vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE | vis_flags::VIS_NOSLASH,
                 );
-                // log_debug("%s: %s", __func__, msg);
+            } else if size == 0 {
+                msg = c!("").cast_mut();
             } else {
                 msg = EVBUFFER_DATA(evb).cast();
                 if *msg.add(size - 1) != b'\0' {
                     evbuffer_add(evb, c!("").cast(), 1);
                 }
             }
+            log_debug!("server_client_print: {}", _s(msg));
 
             if c.is_null() {
                 break 'out;
@@ -3512,13 +3650,14 @@ pub unsafe fn server_client_print(c: *mut client, parse: i32, evb: *mut evbuffer
                 break 'out;
             }
 
-            let wp = server_client_get_pane(c);
+            let wp = (*(*(*(*c).session).curw).window).active;
             let wme = tailq_first(&raw mut (*wp).modes);
             if wme.is_null() || !std::ptr::eq((*wme).mode, &raw const WINDOW_VIEW_MODE) {
                 window_pane_set_mode(
                     wp,
                     null_mut(),
                     &raw const WINDOW_VIEW_MODE,
+                    null_mut(),
                     null_mut(),
                     null_mut(),
                 );
@@ -3539,7 +3678,7 @@ pub unsafe fn server_client_print(c: *mut client, parse: i32, evb: *mut evbuffer
                 size = EVBUFFER_LENGTH(evb);
                 if size != 0 {
                     let line = EVBUFFER_DATA(evb);
-                    window_copy_add!(wp, 1, "{:1$}", _s(line), size);
+                    window_copy_add!(wp, 1, "{:.1$}", _s(line), size);
                 }
             } else {
                 window_copy_add!(wp, 0, "{}", _s(msg));
@@ -3547,6 +3686,232 @@ pub unsafe fn server_client_print(c: *mut client, parse: i32, evb: *mut evbuffer
         } // out:
         if parse == 0 {
             free_(msg);
+        }
+    }
+}
+
+/// Update the theme colours of a client from the server options.
+pub unsafe fn server_client_update_theme_colours(c: *mut client) {
+    unsafe {
+        if c.is_null() {
+            return;
+        }
+
+        let option = options_get_number_(GLOBAL_OPTIONS, "theme");
+        if option == 1 {
+            for i in 0..COLOUR_THEME_COUNT {
+                (*c).theme_colours[i] = colour_theme_terminal_colour(i as u32);
+            }
+            return;
+        }
+
+        let ft = format_create(c, null_mut(), FORMAT_NONE, format_flags::FORMAT_NOJOBS);
+        format_defaults(ft, c, None, None, None);
+
+        // Without a theme report from the terminal, use the theme of its background colour.
+        let mut theme = (*c).theme;
+        if theme == client_theme::THEME_UNKNOWN {
+            theme = colour_totheme((*c).tty.bg);
+        }
+        match option {
+            2 => theme = client_theme::THEME_LIGHT,
+            3 => theme = client_theme::THEME_DARK,
+            _ => (),
+        }
+        for i in 0..COLOUR_THEME_COUNT {
+            (*c).theme_colours[i] = 8;
+            let Some(name) = colour_theme_option(i as u32, theme) else {
+                continue;
+            };
+            let value = options_get_string(GLOBAL_OPTIONS, name);
+            let expanded = format_expand(ft, value);
+            let colour = colour_fromstring(&cstr_to_str(expanded));
+            free_(expanded);
+            if colour == -1 || colour & COLOUR_FLAG_THEME != 0 {
+                continue;
+            }
+            (*c).theme_colours[i] = colour;
+        }
+
+        format_free(ft);
+    }
+}
+
+/// A client terminal has reported its theme.
+unsafe fn server_client_report_theme(c: *mut client, theme: client_theme) {
+    unsafe {
+        let old = (*c).theme;
+
+        if theme == client_theme::THEME_LIGHT {
+            (*c).theme = client_theme::THEME_LIGHT;
+            events_fire_client("client-light-theme", c);
+        } else {
+            (*c).theme = client_theme::THEME_DARK;
+            events_fire_client("client-dark-theme", c);
+        }
+
+        // If the theme has changed, update the theme colours and redraw the client.
+        if (*c).theme != old {
+            server_client_update_theme_colours(c);
+            if (*c).tty.flags.intersects(tty_flags::TTY_OPENED) {
+                tty_invalidate(&raw mut (*c).tty);
+            }
+            server_redraw_client(c);
+        }
+
+        // Request foreground and background colour again. Don't forward 2031 to panes until a
+        // response is received.
+        tty_repeat_requests(&raw mut (*c).tty, true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The ranges of the line `py`, from `px` for `nx` cells, outside of an overlay at 10,5 of
+    /// 20x3 cells, as (start, length) pairs.
+    fn overlay_range(px: u32, py: u32, nx: u32) -> Vec<(u32, u32)> {
+        let mut r = visible_ranges::default();
+        server_client_overlay_range(10, 5, 20, 3, px, py, nx, &mut r);
+        r.ranges.iter().map(|rr| (rr.px, rr.nx)).collect()
+    }
+
+    #[test]
+    fn overlay_range_other_line_is_all_visible() {
+        assert_eq!(overlay_range(0, 4, 80), [(0, 80)]);
+        assert_eq!(overlay_range(0, 8, 80), [(0, 80)]);
+    }
+
+    #[test]
+    fn overlay_range_splits_in_two_around_the_overlay() {
+        assert_eq!(overlay_range(0, 5, 80), [(0, 10), (30, 50)]);
+        assert_eq!(overlay_range(0, 7, 80), [(0, 10), (30, 50)]);
+        // Next to the overlay on each side.
+        assert_eq!(overlay_range(5, 6, 30), [(5, 5), (30, 5)]);
+    }
+
+    #[test]
+    fn overlay_range_keeps_empty_ranges() {
+        // Entirely left of the overlay: nothing on the right.
+        assert_eq!(overlay_range(2, 5, 6), [(2, 6), (0, 0)]);
+        // Entirely right of the overlay: nothing on the left.
+        assert_eq!(overlay_range(40, 5, 6), [(0, 0), (40, 6)]);
+        // Entirely under the overlay.
+        assert_eq!(overlay_range(12, 5, 6), [(0, 0), (0, 0)]);
+        // Ends where the overlay starts, starts where it ends.
+        assert_eq!(overlay_range(4, 5, 6), [(4, 6), (0, 0)]);
+        assert_eq!(overlay_range(30, 5, 4), [(0, 0), (30, 4)]);
+    }
+
+    #[test]
+    fn overlay_range_does_not_overflow() {
+        assert_eq!(overlay_range(0, 5, u32::MAX), [(0, 10), (30, u32::MAX - 30)]);
+        let mut r = visible_ranges::default();
+        server_client_overlay_range(u32::MAX, 0, u32::MAX, 0, 1, 1, 1, &mut r);
+        assert_eq!(r.ranges.len(), 1);
+    }
+
+    #[test]
+    fn ranges_is_empty_when_no_range_has_cells() {
+        let mut r = visible_ranges::default();
+        assert!(server_client_ranges_is_empty(&r));
+        server_client_overlay_range(10, 5, 20, 3, 12, 5, 6, &mut r);
+        assert!(server_client_ranges_is_empty(&r));
+        server_client_overlay_range(10, 5, 20, 3, 8, 5, 6, &mut r);
+        assert!(!server_client_ranges_is_empty(&r));
+    }
+
+    /// Make an imsg header of `type_` with no data, and dispatch it to a blank client.
+    fn dispatch_no_data(type_: u32) {
+        // SAFETY: an all-zero client is a valid blank client (no flags, no session) and the
+        // messages used here are ignored or rejected before they use anything else of it.
+        unsafe {
+            let mut c: client = zeroed();
+            let mut m: imsg = zeroed();
+            m.hdr.type_ = type_;
+            m.hdr.len = IMSG_HEADER_SIZE as u32;
+            m.fd = -1;
+            server_client_dispatch(&raw mut m, (&raw mut c).cast());
+        }
+    }
+
+    #[test]
+    fn unknown_message_type_is_ignored() {
+        dispatch_no_data(4000);
+        dispatch_no_data(0xffff_ffff);
+    }
+
+    /// A blank client without a terminal, as before its identify messages.
+    fn blank_client() -> Box<client> {
+        // SAFETY: an all-zero client is a valid blank client.
+        let mut c: Box<client> = unsafe { Box::new(zeroed()) };
+        c.fd = -1;
+        c.out_fd = -1;
+        c
+    }
+
+    /// Dispatch an identify message of `type_` with `data` to `c`: the return value.
+    fn identify(c: &mut client, type_: msgtype, data: &[u8]) -> i32 {
+        // SAFETY: the imsg only points to data, which lives until the call returns.
+        unsafe {
+            let mut m: imsg = zeroed();
+            m.hdr.type_ = type_ as u32;
+            m.hdr.len = (IMSG_HEADER_SIZE + data.len()) as u32;
+            m.fd = -1;
+            if !data.is_empty() {
+                m.data = data.as_ptr().cast_mut().cast();
+            }
+            server_client_dispatch_identify(c, &raw mut m)
+        }
+    }
+
+    #[test]
+    fn identify_rejects_bad_strings_and_sizes() {
+        let mut c = blank_client();
+        // No NUL at the end, and no data at all (the data pointer is null).
+        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_TERM, b"xterm"), -1);
+        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_TTYNAME, b""), -1);
+        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_CWD, b""), -1);
+        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_ENVIRON, b"A=b"), -1);
+        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_TERMINFO, b""), -1);
+        // A wrong size for a number, or data where there must be none.
+        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_FLAGS, b"\0"), -1);
+        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_FEATURES, b"\0\0"), -1);
+        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_LONGFLAGS, b"\0\0\0\0"), -1);
+        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_CLIENTPID, b"\0"), -1);
+        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_STDIN, b"\0"), -1);
+        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_STDOUT, b"\0"), -1);
+        // None of them identified the client.
+        assert!(!c.flags.intersects(client_flag::IDENTIFIED));
+    }
+
+    #[test]
+    fn identify_done_sets_a_term_name_once() {
+        // SAFETY: the name strings are set by the dispatch and are NUL-terminated.
+        unsafe {
+            // No TERM message, then an empty one: both are "unknown".
+            let mut c = blank_client();
+            assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_DONE, b""), 0);
+            assert_eq!(cstr_to_str(c.term_name), "unknown");
+            // The name of the client comes from the process ID with no terminal name.
+            assert_eq!(cstr_to_str(c.name), "client-0");
+
+            let mut c = blank_client();
+            assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_TERM, b"\0"), 0);
+            assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_TTYNAME, b"/dev/x\0"), 0);
+            assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_DONE, b""), 0);
+            assert_eq!(cstr_to_str(c.term_name), "unknown");
+            assert_eq!(cstr_to_str(c.name), "/dev/x");
+
+            let mut c = blank_client();
+            assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_TERM, b"xterm\0"), 0);
+            assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_DONE, b""), 0);
+            assert_eq!(cstr_to_str(c.term_name), "xterm");
+            // A message after the end of the identification is out of order.
+            assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_TERM, b"vt100\0"), -1);
+            assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_DONE, b""), -1);
+            assert_eq!(cstr_to_str(c.term_name), "xterm");
         }
     }
 }

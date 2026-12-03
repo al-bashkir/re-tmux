@@ -17,8 +17,8 @@ pub static CMD_COMMAND_PROMPT_ENTRY: cmd_entry = cmd_entry {
     name: "command-prompt",
     alias: None,
 
-    args: args_parse::new("1bFkiI:Np:t:T:", 0, 1, Some(cmd_command_prompt_args_parse)),
-    usage: "[-1bFkiN] [-I inputs] [-p prompts] [-t target-pane] [-T type] [template]",
+    args: args_parse::new("1CbeFiklI:NPp:t:T:", 0, 1, Some(cmd_command_prompt_args_parse)),
+    usage: "[-1CbeFiklNP] [-I inputs] [-p prompts] [-t target-client] [-T prompt-type] [template]",
 
     flags: cmd_flag::CMD_CLIENT_TFLAG,
     exec: cmd_command_prompt_exec,
@@ -38,6 +38,9 @@ struct cmd_command_prompt_cdata<'a> {
 
     flags: prompt_flags,
     prompt_type: prompt_type,
+
+    /// The id of the pane that has the prompt (-P): the pane is looked up when it is used.
+    wp_id: Option<u32>,
 
     prompts: *mut cmd_command_prompt_prompt,
     count: u32,
@@ -69,8 +72,14 @@ unsafe fn cmd_command_prompt_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
         let count = args_count(args);
         let mut wait = !args_has(args, 'b');
         let mut space = 1;
+        let wp = (*target).wp;
+        let pane = args_has(args, 'P');
 
-        if !(*tc).prompt_string.is_null() {
+        if pane {
+            if wp.is_null() || window_pane_has_prompt(wp) {
+                return cmd_retval::CMD_RETURN_NORMAL;
+            }
+        } else if !(*tc).prompt.is_null() {
             return cmd_retval::CMD_RETURN_NORMAL;
         }
         if args_has(args, 'i') {
@@ -80,6 +89,9 @@ unsafe fn cmd_command_prompt_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
         let mut cdata: Box<cmd_command_prompt_cdata> = Box::default();
         if wait {
             cdata.item = item;
+        }
+        if pane {
+            cdata.wp_id = Some((*wp).id);
         }
         cdata.state =
             args_make_commands_prepare(self_, item, 0, c!("%1"), wait, args_has(args, 'F'));
@@ -106,41 +118,49 @@ unsafe fn cmd_command_prompt_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
         } else {
             next_input = null_mut();
         }
-        while {
-            prompt = strsep(&raw mut next_prompt as _, c!(","));
-            !prompt.is_null()
-        } {
-            cdata.prompts = xreallocarray_::<cmd_command_prompt_prompt>(
-                cdata.prompts,
-                cdata.count as usize + 1,
-            )
-            .as_ptr();
-            tmp = if space == 0 {
-                xstrdup(prompt).as_ptr()
-            } else {
-                format_nul!("{} ", _s(prompt))
-            };
-            (*cdata.prompts.add(cdata.count as usize)).prompt = tmp;
+        if args_has(args, 'l') {
+            // One prompt, which owns the strings: no splitting at commas.
+            cdata.prompts = xcalloc_::<cmd_command_prompt_prompt>(1).as_ptr();
+            (*cdata.prompts).prompt = prompts;
+            (*cdata.prompts).input = inputs;
+            cdata.count = 1;
+        } else {
+            while {
+                prompt = strsep(&raw mut next_prompt as _, c!(","));
+                !prompt.is_null()
+            } {
+                cdata.prompts = xreallocarray_::<cmd_command_prompt_prompt>(
+                    cdata.prompts,
+                    cdata.count as usize + 1,
+                )
+                .as_ptr();
+                tmp = if space == 0 {
+                    xstrdup(prompt).as_ptr()
+                } else {
+                    format_nul!("{} ", _s(prompt))
+                };
+                (*cdata.prompts.add(cdata.count as usize)).prompt = tmp;
 
-            let mut input: *const u8;
-            if !next_input.is_null() {
-                input = strsep(&raw mut next_input as _, c!(","));
-                if input.is_null() {
+                let mut input: *const u8;
+                if !next_input.is_null() {
+                    input = strsep(&raw mut next_input as _, c!(","));
+                    if input.is_null() {
+                        input = c!("");
+                    }
+                } else {
                     input = c!("");
                 }
-            } else {
-                input = c!("");
-            }
-            (*cdata.prompts.add(cdata.count as usize)).input = xstrdup(input).as_ptr();
+                (*cdata.prompts.add(cdata.count as usize)).input = xstrdup(input).as_ptr();
 
-            cdata.count += 1;
+                cdata.count += 1;
+            }
+            free_(inputs);
+            free_(prompts);
         }
-        free_(inputs);
-        free_(prompts);
 
         let type_ = args_get(args, b'T');
         if !type_.is_null() {
-            cdata.prompt_type = status_prompt_type(type_);
+            cdata.prompt_type = prompt_type(&cstr_to_str(type_));
             if cdata.prompt_type == prompt_type::PROMPT_TYPE_INVALID {
                 cmdq_error!(item, "unknown type: {}", _s(type_));
                 cmd_command_prompt_free(NonNull::new_unchecked(Box::into_raw(cdata)));
@@ -158,21 +178,45 @@ unsafe fn cmd_command_prompt_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
             cdata.flags |= prompt_flags::PROMPT_INCREMENTAL;
         } else if args_has(args, 'k') {
             cdata.flags |= prompt_flags::PROMPT_KEY;
+        } else if args_has(args, 'e') {
+            cdata.flags |= prompt_flags::PROMPT_BSPACE_EXIT;
+        }
+        if args_has(args, 'C') {
+            cdata.flags |= prompt_flags::PROMPT_NOFREEZE;
         }
 
+        if pane {
+            cdata.flags |= prompt_flags::PROMPT_ISPANE;
+        }
         let flags = cdata.flags;
         let prompt_type = cdata.prompt_type;
-        status_prompt_set(
-            tc,
-            target,
-            (*cdata.prompts).prompt,
-            (*cdata.prompts).input,
-            cmd_command_prompt_callback,
-            cmd_command_prompt_free,
-            Box::into_raw(cdata),
-            flags,
-            prompt_type,
-        );
+        let (prompt, input) = ((*cdata.prompts).prompt, (*cdata.prompts).input);
+        if pane {
+            window_pane_set_prompt(
+                wp,
+                tc,
+                target,
+                prompt,
+                input,
+                cmd_command_prompt_callback,
+                cmd_command_prompt_free,
+                Box::into_raw(cdata),
+                flags,
+                prompt_type,
+            );
+        } else {
+            status_prompt_set(
+                tc,
+                target,
+                prompt,
+                input,
+                cmd_command_prompt_callback,
+                cmd_command_prompt_free,
+                Box::into_raw(cdata),
+                flags,
+                prompt_type,
+            );
+        }
 
         if !wait {
             return cmd_retval::CMD_RETURN_NORMAL;
@@ -185,19 +229,19 @@ unsafe fn cmd_command_prompt_callback(
     c: *mut client,
     cdata: NonNull<cmd_command_prompt_cdata>,
     s: *const u8,
-    done: i32,
-) -> i32 {
+    key: prompt_key_result,
+) -> prompt_result {
     unsafe {
         let cdata = cdata.as_ptr();
         let mut error: *mut u8 = null_mut();
         let item: *mut cmdq_item = (*cdata).item;
 
         'out: {
-            if s.is_null() {
+            if s.is_null() || key == prompt_key_result::PROMPT_KEY_MOVE {
                 break 'out;
             }
 
-            if done != 0 {
+            if key == prompt_key_result::PROMPT_KEY_CLOSE {
                 if (*cdata).flags.intersects(prompt_flags::PROMPT_INCREMENTAL) {
                     break 'out;
                 }
@@ -205,18 +249,24 @@ unsafe fn cmd_command_prompt_callback(
                 (*cdata).current += 1;
                 if (*cdata).current != (*cdata).count {
                     let prompt = (*cdata).prompts.add((*cdata).current as usize);
-                    status_prompt_update(c, (*prompt).prompt, (*prompt).input);
-                    return 1;
+                    match (*cdata).wp_id {
+                        Some(wp_id) => {
+                            let wp = window_pane_find_by_id(wp_id);
+                            if !wp.is_null() {
+                                window_pane_update_prompt(wp, (*prompt).prompt, (*prompt).input);
+                            }
+                        }
+                        None => status_prompt_update(c, (*prompt).prompt, (*prompt).input),
+                    }
+                    return prompt_result::PROMPT_CONTINUE;
                 }
             }
 
             let mut argc = (*cdata).argc;
             let mut argv = cmd_copy_argv((*cdata).argc, (*cdata).argv);
-            if done == 0 {
+            if key != prompt_key_result::PROMPT_KEY_CLOSE {
                 cmd_append_argv(&raw mut argc, &raw mut argv, s);
-            }
-
-            if done != 0 {
+            } else {
                 cmd_free_argv((*cdata).argc, (*cdata).argv);
                 (*cdata).argc = argc;
                 (*cdata).argv = cmd_copy_argv(argc, argv);
@@ -229,29 +279,39 @@ unsafe fn cmd_command_prompt_callback(
             } else if item.is_null() {
                 let new_item = cmdq_get_command(cmdlist, null_mut());
                 cmdq_append(c, new_item);
+                cmd_list_free(cmdlist);
             } else {
                 let new_item = cmdq_get_command(cmdlist, cmdq_get_state(item));
                 cmdq_insert_after(item, new_item);
+                cmd_list_free(cmdlist);
             }
             cmd_free_argv(argc, argv);
 
-            // Check for intervening call to status_prompt_set()
-            if (*c).prompt_data != cdata.cast() {
-                return 1;
+            // An incremental prompt fires its callback on every edit but must stay open for
+            // further typing; only an explicit close (handled above) ends it.
+            if (*cdata).flags.intersects(prompt_flags::PROMPT_INCREMENTAL) {
+                return prompt_result::PROMPT_CONTINUE;
             }
 
             break 'out;
         }
         // out:
         if !item.is_null() {
+            (*cdata).item = null_mut();
             cmdq_continue(item);
         }
-        0
+        prompt_result::PROMPT_CLOSE
     }
 }
 
 unsafe fn cmd_command_prompt_free(cdata: NonNull<cmd_command_prompt_cdata>) {
     unsafe {
+        // A prompt that is cleared (not closed by a key) must not leave the command waiting.
+        if !(*cdata.as_ptr()).item.is_null() {
+            cmdq_continue((*cdata.as_ptr()).item);
+            (*cdata.as_ptr()).item = null_mut();
+        }
+
         for i in 0u32..(*cdata.as_ptr()).count {
             free_((*(*cdata.as_ptr()).prompts.add(i as usize)).prompt);
             free_((*(*cdata.as_ptr()).prompts.add(i as usize)).input);

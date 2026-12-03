@@ -34,7 +34,7 @@ pub enum tty_code_type {
 #[repr(C)]
 pub union tty_code_union {
     string: *mut u8,
-    number: i32,
+    pub number: i32,
     flag: i32,
 }
 
@@ -60,8 +60,8 @@ impl tty_term_code_entry {
 }
 
 #[rustfmt::skip]
-static TTY_TERM_CODES: [tty_term_code_entry; 232] = const {
-    let mut tmp: [tty_term_code_entry; 232] = unsafe { zeroed() };
+static TTY_TERM_CODES: [tty_term_code_entry; 236] = const {
+    let mut tmp: [tty_term_code_entry; 236] = unsafe { zeroed() };
 
     tmp[tty_code_code::TTYC_ACSC as usize] = tty_term_code_entry::new(tty_code_type::String, c"acsc");
     tmp[tty_code_code::TTYC_AM as usize] = tty_term_code_entry::new(tty_code_type::Flag, c"am");
@@ -96,7 +96,8 @@ static TTY_TERM_CODES: [tty_term_code_entry; 232] = const {
     tmp[tty_code_code::TTYC_DL1 as usize] = tty_term_code_entry::new(tty_code_type::String, c"dl1");
     tmp[tty_code_code::TTYC_DL as usize] = tty_term_code_entry::new(tty_code_type::String, c"dl");
     tmp[tty_code_code::TTYC_DSEKS as usize] = tty_term_code_entry::new(tty_code_type::String, c"Dseks");
-    tmp[tty_code_code::TTYC_DSFCS as usize] = tty_term_code_entry::new(tty_code_type::String, c"Dsfcs");
+    tmp[tty_code_code::TTYC_DSESC as usize] = tty_term_code_entry::new(tty_code_type::String, c"Dsesc");
+    tmp[tty_code_code::TTYC_DSFCS as usize] =tty_term_code_entry::new(tty_code_type::String, c"Dsfcs");
     tmp[tty_code_code::TTYC_DSBP as usize] = tty_term_code_entry::new(tty_code_type::String, c"Dsbp");
     tmp[tty_code_code::TTYC_DSMG as usize] = tty_term_code_entry::new(tty_code_type::String, c"Dsmg");
     tmp[tty_code_code::TTYC_E3 as usize] = tty_term_code_entry::new(tty_code_type::String, c"E3");
@@ -107,7 +108,8 @@ static TTY_TERM_CODES: [tty_term_code_entry; 232] = const {
     tmp[tty_code_code::TTYC_ENACS as usize] = tty_term_code_entry::new(tty_code_type::String, c"enacs");
     tmp[tty_code_code::TTYC_ENBP as usize] = tty_term_code_entry::new(tty_code_type::String, c"Enbp");
     tmp[tty_code_code::TTYC_ENEKS as usize] = tty_term_code_entry::new(tty_code_type::String, c"Eneks");
-    tmp[tty_code_code::TTYC_ENFCS as usize] = tty_term_code_entry::new(tty_code_type::String, c"Enfcs");
+    tmp[tty_code_code::TTYC_ENESC as usize] = tty_term_code_entry::new(tty_code_type::String, c"Enesc");
+    tmp[tty_code_code::TTYC_ENFCS as usize] =tty_term_code_entry::new(tty_code_type::String, c"Enfcs");
     tmp[tty_code_code::TTYC_ENMG as usize] = tty_term_code_entry::new(tty_code_type::String, c"Enmg");
     tmp[tty_code_code::TTYC_FSL as usize] = tty_term_code_entry::new(tty_code_type::String, c"fsl");
     tmp[tty_code_code::TTYC_HLS as usize] = tty_term_code_entry::new(tty_code_type::String, c"Hls");
@@ -117,6 +119,7 @@ static TTY_TERM_CODES: [tty_term_code_entry; 232] = const {
     tmp[tty_code_code::TTYC_ICH as usize] = tty_term_code_entry::new(tty_code_type::String, c"ich");
     tmp[tty_code_code::TTYC_IL1 as usize] = tty_term_code_entry::new(tty_code_type::String, c"il1");
     tmp[tty_code_code::TTYC_IL as usize] = tty_term_code_entry::new(tty_code_type::String, c"il");
+    tmp[tty_code_code::TTYC_IND as usize] = tty_term_code_entry::new(tty_code_type::String, c"ind");
     tmp[tty_code_code::TTYC_INDN as usize] = tty_term_code_entry::new(tty_code_type::String, c"indn");
     tmp[tty_code_code::TTYC_INVIS as usize] = tty_term_code_entry::new(tty_code_type::String, c"invis");
     tmp[tty_code_code::TTYC_KCBT as usize] = tty_term_code_entry::new(tty_code_type::String, c"kcbt");
@@ -287,6 +290,7 @@ static TTY_TERM_CODES: [tty_term_code_entry; 232] = const {
     tmp[tty_code_code::TTYC_SMULX as usize] = tty_term_code_entry::new(tty_code_type::String, c"Smulx");
     tmp[tty_code_code::TTYC_SMUL as usize] = tty_term_code_entry::new(tty_code_type::String, c"smul");
     tmp[tty_code_code::TTYC_SMXX as usize] = tty_term_code_entry::new(tty_code_type::String, c"smxx");
+    tmp[tty_code_code::TTYC_SPB as usize] = tty_term_code_entry::new(tty_code_type::String, c"Spb");
     tmp[tty_code_code::TTYC_SS as usize] = tty_term_code_entry::new(tty_code_type::String, c"Ss");
     tmp[tty_code_code::TTYC_SWD as usize] = tty_term_code_entry::new(tty_code_type::String, c"Swd");
     tmp[tty_code_code::TTYC_SYNC as usize] = tty_term_code_entry::new(tty_code_type::String, c"Sync");
@@ -384,7 +388,7 @@ pub unsafe fn tty_term_override_next(s: &str, offset: *mut usize) -> *mut u8 {
     }
 }
 
-pub unsafe fn tty_term_apply(term: *mut tty_term, capabilities: &str, quiet: i32) {
+pub unsafe fn tty_term_apply(term: *mut tty_term, capabilities: &str, quiet: i32, flags: term_flags) {
     unsafe {
         let mut code: *mut tty_code;
         let mut offset = 0usize;
@@ -436,6 +440,9 @@ pub unsafe fn tty_term_apply(term: *mut tty_term, capabilities: &str, quiet: i32
                     continue;
                 }
                 code = (*term).codes.add(i as usize);
+                if flags.intersects(term_flags::TERM_NOREPLACE) && (*code).type_ != tty_code_type::None {
+                    continue;
+                }
 
                 if remove != 0 {
                     (*code).type_ = tty_code_type::None;
@@ -486,7 +493,7 @@ pub unsafe fn tty_term_apply_overrides(term: *mut tty_term) {
             offset = 0;
             first = tty_term_override_next(&cstr_to_str(s), &raw mut offset);
             if !first.is_null() && fnmatch(first, (*term).name, 0) == 0 {
-                tty_term_apply(term, &cstr_to_str(s.add(offset)), 0);
+                tty_term_apply(term, &cstr_to_str(s.add(offset)), 0, term_flags::empty());
             }
             a = options_array_next(a);
         }
@@ -574,6 +581,40 @@ pub unsafe fn tty_term_apply_overrides(term: *mut tty_term) {
             (*term).acs[acs[0] as usize][0] = acs[1];
             acs = &acs[2..];
         }
+
+        tty_term_validate(term);
+    }
+}
+
+/// Remove the Ms capability if it does not expand to a string (for example it has no %p1) and
+/// remember that in the flags.
+unsafe fn tty_term_validate(term: *mut tty_term) {
+    unsafe {
+        let code = (*term).codes.add(tty_code_code::TTYC_MS as usize);
+
+        if (*code).type_ != tty_code_type::String {
+            return;
+        }
+        if !tty_term_string_ss(term, tty_code_code::TTYC_MS, c!("c"), c!("?")).is_empty() {
+            (*term).flags &= !term_flags::TERM_INVALIDMS;
+            return;
+        }
+
+        log_debug!("removing invalid Ms capability");
+        (*term).flags |= term_flags::TERM_INVALIDMS;
+        free_((*code).value.string);
+        (*code).type_ = tty_code_type::None;
+    }
+}
+
+/// The terminal feature a COLORTERM value hints at.
+fn tty_term_colorterm_feature(value: &[u8]) -> Option<&'static str> {
+    if value.eq_ignore_ascii_case(b"truecolor") || value.eq_ignore_ascii_case(b"24bit") {
+        Some("RGB")
+    } else if value.windows(3).any(|w| w == b"256") {
+        Some("256")
+    } else {
+        None
     }
 }
 
@@ -582,10 +623,10 @@ pub unsafe fn tty_term_create(
     name: *mut u8,
     caps: *mut *mut u8,
     ncaps: u32,
-    feat: *mut i32,
     cause: *mut *mut u8,
 ) -> *mut tty_term {
     unsafe {
+        let c = (*tty).client;
         log_debug!("adding term {}", _s(name));
         let term = xcalloc1::<tty_term>() as *mut tty_term;
         (*term).tty = tty;
@@ -649,9 +690,22 @@ pub unsafe fn tty_term_create(
                 let mut offset = 0;
                 let first = tty_term_override_next(&cstr_to_str(s), &raw mut offset);
                 if !first.is_null() && fnmatch(first, (*term).name, 0) == 0 {
-                    tty_add_features(feat, &cstr_to_str(s.add(offset)), c!(":"));
+                    tty_parse_client_features(c, &cstr_to_str(s.add(offset)), c!(":"));
                 }
                 a = options_array_next(a);
+            }
+
+            // Check for COLORTERM.
+            let envent = environ_find((*c).environ, c!("COLORTERM"));
+            if !envent.is_null()
+                && let Some(value) = (*envent).value
+            {
+                log_debug!("{} COLORTERM={}", _s((*c).name), _s(value.as_ptr()));
+                // SAFETY: environment values are NUL-terminated strings.
+                let value = CStr::from_ptr(value.as_ptr().cast()).to_bytes();
+                if let Some(feature) = tty_term_colorterm_feature(value) {
+                    tty_parse_client_features(c, feature, c!(","));
+                }
             }
 
             // Apply overrides so any capabilities used for features are changed.
@@ -680,7 +734,7 @@ pub unsafe fn tty_term_create(
             let s = tty_term_string(term, tty_code_code::TTYC_CLEAR);
             if tty_term_flag(term, tty_code_code::TTYC_XT) != 0 || &s[0..2] == b"\x1b[" {
                 (*term).flags |= term_flags::TERM_VT100LIKE;
-                tty_add_features(feat, "bpaste,focus,title", c!(","));
+                tty_parse_client_features(c, "bpaste,focus,title", c!(","));
             }
 
             // Add RGB feature if terminal has RGB colours.
@@ -689,11 +743,11 @@ pub unsafe fn tty_term_create(
                 && (!tty_term_has(term, tty_code_code::TTYC_SETRGBF)
                     || !tty_term_has(term, tty_code_code::TTYC_SETRGBB))
             {
-                tty_add_features(feat, "RGB", c!(","));
+                tty_parse_client_features(c, "RGB", c!(","));
             }
 
             // Apply the features and overrides again.
-            if tty_apply_features(term, *feat) {
+            if tty_apply_features(term) {
                 tty_term_apply_overrides(term);
             }
 
@@ -810,6 +864,17 @@ pub unsafe fn tty_term_has(term: *mut tty_term, code: tty_code_code) -> bool {
     unsafe { (*(*term).codes.add(code as usize)).type_ != tty_code_type::None }
 }
 
+/// Does the terminal have the capability with this name (kmous, Ms)? A name that is not a code
+/// of tmux is not a capability.
+pub unsafe fn tty_term_has_name(term: *mut tty_term, name: &str) -> bool {
+    unsafe {
+        TTY_TERM_CODES
+            .iter()
+            .position(|ent| !ent.name.as_ptr().is_null() && *cstr_to_str(ent.name.as_ptr()) == *name)
+            .is_some_and(|i| (*(*term).codes.add(i)).type_ != tty_code_type::None)
+    }
+}
+
 pub unsafe fn tty_term_string(term: *mut tty_term, code: tty_code_code) -> &'static [u8] {
     unsafe {
         if !tty_term_has(term, code) {
@@ -905,6 +970,32 @@ pub unsafe fn tty_term_string_s(term: *mut tty_term, code: tty_code_code, a: *co
     }
 }
 
+/// Does the capability use the first and the second parameter and no other? C tmux gets the
+/// answer from tiparm_s, which refuses a string that uses any other number of parameters.
+fn tty_term_uses_two_params(x: &[u8]) -> bool {
+    let mut used = [false; 10];
+    let mut i = 0;
+    while i < x.len() {
+        if x[i] != b'%' {
+            i += 1;
+            continue;
+        }
+        match x.get(i + 1) {
+            Some(b'p') => {
+                if let Some(n @ b'1'..=b'9') = x.get(i + 2) {
+                    used[(n - b'0') as usize] = true;
+                }
+                i += 3;
+            }
+            // A constant: %{number} or %'c'.
+            Some(b'{') => i = x[i..].iter().position(|&ch| ch == b'}').map_or(x.len(), |p| i + p + 1),
+            Some(b'\'') => i += 4,
+            _ => i += 2,
+        }
+    }
+    used[1] && used[2] && !used[3..].iter().any(|&u| u)
+}
+
 pub unsafe fn tty_term_string_ss(
     term: *mut tty_term,
     code: tty_code_code,
@@ -913,6 +1004,13 @@ pub unsafe fn tty_term_string_ss(
 ) -> Vec<u8> {
     unsafe {
         let x = tty_term_string(term, code);
+        if !tty_term_uses_two_params(x) {
+            log_debug!(
+                "could not expand {}: not two parameters",
+                _s(TTY_TERM_CODES[code as usize].name),
+            );
+            return vec![];
+        }
         let parameters = [
             Parameter::from(std::slice::from_raw_parts(a, libc::strlen(a))),
             Parameter::from(std::slice::from_raw_parts(b, libc::strlen(b))),
@@ -1014,5 +1112,36 @@ pub unsafe fn tty_term_describe(term: *mut tty_term, code: tty_code_code) -> *co
         }
 
         &raw const S as *const u8
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tty_term_colorterm_feature as feature;
+    use super::tty_term_uses_two_params as two;
+
+    #[test]
+    fn two_params() {
+        assert!(two(b"\x1b]52;%p1%s;%p2%s\x07"));
+        assert!(two(b"\x1b]52;%p2%s%p1%s\x07"));
+        assert!(two(b"\x1b]52;%p1%s%p1%s;%p2%s"));
+        assert!(two(b"\x1b]52;%p1%s%%p3;%{3}%p2%s"));
+        assert!(!two(b""));
+        assert!(!two(b"xyz"));
+        assert!(!two(b"\x1b]52;;%p2%s\x07"));
+        assert!(!two(b"\x1b]52;%p1%s;\x07"));
+        assert!(!two(b"\x1b]52;%p1%s;%p3%s\x07"));
+        assert!(!two(b"\x1b]52;%p1%s;%p2%s%p9%s"));
+    }
+
+    #[test]
+    fn colorterm_feature() {
+        assert_eq!(feature(b"truecolor"), Some("RGB"));
+        assert_eq!(feature(b"24BIT"), Some("RGB"));
+        assert_eq!(feature(b"xterm-256color"), Some("256"));
+        assert_eq!(feature(b"256"), Some("256"));
+        assert_eq!(feature(b"25"), None);
+        assert_eq!(feature(b""), None);
+        assert_eq!(feature(b"yes"), None);
     }
 }

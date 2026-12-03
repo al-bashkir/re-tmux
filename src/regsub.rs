@@ -44,7 +44,7 @@ pub unsafe fn regsub_expand(
     unsafe {
         let mut cp = with;
         while *cp != b'\0' {
-            if *cp == b'\\' {
+            if *cp == b'\\' && *cp.add(1) != b'\0' {
                 cp = cp.add(1);
                 if *cp >= b'0' as _ && *cp <= b'9' as _ {
                     let i = (*cp - b'0') as u32;
@@ -56,6 +56,8 @@ pub unsafe fn regsub_expand(
                             (*m.add(i as _)).rm_so as usize,
                             (*m.add(i as _)).rm_eo as usize,
                         );
+                        // Skip the digit as well (the for loop of C does it).
+                        cp = cp.add(1);
                         continue;
                     }
                 }
@@ -84,6 +86,9 @@ pub unsafe fn regsub(
 
         if *text == b'\0' {
             return xstrdup(c!("")).cast().as_ptr();
+        }
+        if *pattern == b'\0' {
+            return xstrdup(text).as_ptr();
         }
         if regcomp(&raw mut r, pattern, flags) != 0 {
             return null_mut();
@@ -122,6 +127,27 @@ pub unsafe fn regsub(
                 (m[0].rm_so as isize + start) as usize,
             );
 
+            // For anchored patterns, replace the first match only.
+            if *pattern == b'^' {
+                regsub_expand(
+                    &raw mut buf,
+                    &raw mut len,
+                    with,
+                    text.offset(start),
+                    m.as_mut_ptr(),
+                    m.len() as u32,
+                );
+                last = start + m[0].rm_eo as isize;
+                regsub_copy(
+                    &raw mut buf,
+                    &raw mut len,
+                    text,
+                    last as usize,
+                    end as usize,
+                );
+                break;
+            }
+
             // If the last match was empty and this one isn't (it is either
             // later or has matched text), expand this match. If it is
             // empty, move on one character and try again from there.
@@ -142,18 +168,6 @@ pub unsafe fn regsub(
                 last = start + m[0].rm_eo as isize;
                 start += (m[0].rm_eo + 1) as isize;
                 empty = 1;
-            }
-
-            // Stop now if anchored to start.
-            if *pattern == b'^' {
-                regsub_copy(
-                    &raw mut buf,
-                    &raw mut len,
-                    text,
-                    start as usize,
-                    end as usize,
-                );
-                break;
             }
         }
         *buf.offset(len) = b'\0' as _;

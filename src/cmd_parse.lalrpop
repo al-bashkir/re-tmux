@@ -77,7 +77,7 @@ pub Expanded: NonNull<u8> = {
         cmd_find_from_client(fs.as_mut_ptr(), c, cmd_find_flags::empty());
         fs.as_ptr()
       };
-      let ft = format_create(null_mut(), (*pi).item, FORMAT_NONE, flags);
+      let ft = format_create(c, (*pi).item, FORMAT_NONE, flags);
       format_defaults(ft, c, NonNull::new((*fsp).s), NonNull::new((*fsp).wl), NonNull::new((*fsp).wp));
 
       let value = format_expand(ft, arg1.as_ptr());
@@ -90,22 +90,16 @@ pub Expanded: NonNull<u8> = {
 pub OptionalAssignment: () = { Assignment? };
 
 pub Assignment: () = {
-    <arg1:equals> => unsafe {
-      let flags = &(*ps.as_ptr()).input.as_ref().unwrap().flags;
-      if !flags.intersects(cmd_parse_input_flags::CMD_PARSE_PARSEONLY) && (*ps.as_ptr()).scope.as_ref().is_none_or(|scope| scope.flag) {
-        environ_put(GLOBAL_ENVIRON, transmute_ptr(arg1), environ_flags::empty());
-      }
-      free_(transmute_ptr(arg1));
+    <arg1:equals> =>? unsafe {
+      crate::cmd_parse::cmd_parse_assignment(&mut *ps.as_ptr(), transmute_ptr(arg1), environ_flags::empty())
+        .map_err(|error| lalrpop_util::ParseError::User { error })
     }
 };
 
 pub HiddenAssignment: () = {
-    "%hidden" <arg2:equals> => unsafe {
-      let flags = &(*ps.as_ptr()).input.as_ref().unwrap().flags;
-      if !flags.intersects(cmd_parse_input_flags::CMD_PARSE_PARSEONLY) && (*ps.as_ptr()).scope.as_ref().is_none_or(|scope|scope .flag) {
-        environ_put(GLOBAL_ENVIRON, transmute_ptr(arg2), ENVIRON_HIDDEN);
-      }
-      free_(transmute_ptr(arg2));
+    "%hidden" <arg2:equals> =>? unsafe {
+      crate::cmd_parse::cmd_parse_assignment(&mut *ps.as_ptr(), transmute_ptr(arg2), ENVIRON_HIDDEN)
+        .map_err(|error| lalrpop_util::ParseError::User { error })
     }
 };
 

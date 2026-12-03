@@ -49,6 +49,7 @@ pub enum msgtype {
     MSG_WRITE_READY,
     MSG_WRITE_CLOSE,
     MSG_READ_CANCEL,
+    MSG_WRITE_DONE,
 }
 
 #[derive(Debug)]
@@ -100,6 +101,7 @@ impl TryFrom<u32> for msgtype {
             305 => msgtype::MSG_WRITE_READY,
             306 => msgtype::MSG_WRITE_CLOSE,
             307 => msgtype::MSG_READ_CANCEL,
+            308 => msgtype::MSG_WRITE_DONE,
             _ => return Err(InvalidEnumValue),
         })
     }
@@ -153,4 +155,10 @@ pub struct msg_write_ready {
 #[repr(C)]
 pub struct msg_write_close {
     pub stream: i32,
+}
+
+#[repr(C)]
+pub struct msg_write_done {
+    pub stream: i32,
+    pub error: i32,
 }

@@ -18,8 +18,8 @@ pub static CMD_BREAK_PANE_ENTRY: cmd_entry = cmd_entry {
     name: "break-pane",
     alias: Some("breakp"),
 
-    args: args_parse::new("abdPF:n:s:t:", 0, 0, None),
-    usage: "[-abdP] [-F format] [-n window-name] [-s src-pane] [-t dst-window]",
+    args: args_parse::new("abdPF:n:s:t:Wx:X:y:Y:", 0, 0, None),
+    usage: "[-abdPW] [-F format] [-n window-name] [-s src-pane] [-t dst-window] [-x width] [-y height] [-X x-position] [-Y y-position]",
 
     source: cmd_entry_flag::new(b's', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
     target: cmd_entry_flag::new(
@@ -31,6 +31,54 @@ pub static CMD_BREAK_PANE_ENTRY: cmd_entry = cmd_entry {
     flags: cmd_flag::empty(),
     exec: cmd_break_pane_exec,
 };
+
+/// Lift a tiled pane out of the layout and make it floating (break-pane -W). The size and the
+/// position are the ones saved in the cell when the pane was floating before, or the defaults,
+/// and then the arguments.
+unsafe fn cmd_break_pane_float(
+    item: *mut cmdq_item,
+    args: *mut args,
+    w: *mut window,
+    wp: *mut window_pane,
+) -> cmd_retval {
+    unsafe {
+        let lc = (*wp).layout_cell;
+        let mut cause: *mut u8 = null_mut();
+        let lines = window_get_pane_lines(w);
+        let fg = &raw mut (*lc).fg;
+
+        if window_pane_is_floating(wp) {
+            cmdq_error!(item, "pane is already floating");
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+        if (*w).flags.intersects(window_flag::ZOOMED) {
+            cmdq_error!(item, "can't float a pane while window is zoomed");
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+
+        if layout_floating_args_parse(item, args, lines, w, fg, &raw mut cause) != 0 {
+            cmdq_error!(item, "failed to float pane: {}", _s(cause));
+            free_(cause);
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+        layout_remove_tile(w, lc);
+        layout_set_size(lc, (*fg).sx, (*fg).sy, (*fg).xoff, (*fg).yoff);
+
+        (*lc).flags |= LAYOUT_CELL_FLOATING;
+        tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+        tailq_insert_head::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+
+        if !args_has(args, 'd') {
+            window_set_active_pane(w, wp, 1);
+        }
+        layout_fix_offsets(w);
+        layout_fix_panes(w, null_mut());
+        events_fire_window("window-layout-changed", w);
+        server_redraw_window(w);
+
+        cmd_retval::CMD_RETURN_NORMAL
+    }
+}
 
 pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
     unsafe {
@@ -44,12 +92,26 @@ pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
         let dst_s = (*target).s;
         let wp = (*source).wp;
         let mut w = (*wl).window;
+        let old_w = w;
+        let old_idx = (*wl).idx;
 
-        let name: *mut u8;
+        let name = args_get(args, b'n');
         let mut cause: *mut u8 = null_mut();
-        let cp: *mut u8;
         let mut idx = (*target).idx;
-        let mut template: *const u8;
+
+        if wp == (*w).modal {
+            cmdq_error!(item, "pane is modal");
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+
+        if args_has(args, 'W') {
+            return cmd_break_pane_float(item, args, w, wp);
+        }
+
+        if !name.is_null() && !check_name(name) {
+            cmdq_error!(item, "invalid window name: {}", _s(name));
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
 
         let before = args_has(args, 'b');
         if args_has(args, 'a') || before {
@@ -64,7 +126,7 @@ pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
         }
         server_unzoom_window(w);
 
-        if window_count_panes(w) == 1 {
+        if window_count_panes(w, true) == 1 {
             if server_link_window(
                 src_s,
                 wl,
@@ -79,12 +141,17 @@ pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
                 free_(cause);
                 return cmd_retval::CMD_RETURN_ERROR;
             }
-            if args_has(args, 'n') {
-                window_set_name(w, args_get(args, b'n'));
+            if !name.is_null() {
+                window_set_name(w, name, false);
                 options_set_number((*w).options, "automatic-rename", 0);
             }
             server_unlink_window(src_s, wl);
-            return cmd_retval::CMD_RETURN_NORMAL;
+            // The window is now linked in the destination session.
+            let Some(dst_wl) = winlink_find_by_window(&raw mut (*dst_s).windows, w) else {
+                return cmd_retval::CMD_RETURN_ERROR;
+            };
+            window_fire_pane_moved(wp, old_w, old_idx, w, (*dst_wl.as_ptr()).idx);
+            return cmd_break_pane_print(item, args, tc, dst_s, dst_wl.as_ptr(), wp);
         }
         if idx != -1 && !winlink_find_by_index(&raw mut (*dst_s).windows, idx).is_null() {
             cmdq_error!(item, "index in use: {}", idx);
@@ -92,41 +159,48 @@ pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
         }
 
         tailq_remove::<_, discr_entry>(&raw mut (*w).panes, wp);
+        tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
         server_client_remove_pane(wp);
         window_lost_pane(w, wp);
         layout_close_pane(wp);
 
         (*wp).window = window_create((*w).sx, (*w).sy, (*w).xpixel, (*w).ypixel);
         w = (*wp).window;
+        window_add_ref(w, c!("cmd_break_pane_exec"));
 
         options_set_parent(&mut *(*wp).options, (*w).options);
-        (*wp).flags |= window_pane_flags::PANE_STYLECHANGED;
+        (*wp).flags |=
+            window_pane_flags::PANE_STYLECHANGED | window_pane_flags::PANE_THEMECHANGED;
         tailq_insert_head::<_, discr_entry>(&raw mut (*w).panes, wp);
+        tailq_insert_head::<_, discr_zentry>(&raw mut (*w).z_index, wp);
         (*w).active = wp;
         (*w).latest = tc as *mut c_void;
 
-        if !args_has(args, 'n') {
-            name = CString::new(default_window_name(w))
-                .unwrap()
-                .into_raw()
-                .cast();
-            window_set_name(w, name);
-            free_(name);
+        // (C 3.7 64e83caf04 has the test the wrong way round here, with a NULL forbid.)
+        free_((*w).name);
+        if name.is_null() {
+            (*w).name = xstrdup__(&default_window_name(w));
         } else {
-            window_set_name(w, args_get(args, b'n'));
+            // check_name has accepted the name, so clean_name gives one.
+            (*w).name = xstrdup__(&clean_name(name, false).unwrap_or_default());
             options_set_number((*w).options, "automatic-rename", 0);
         }
+        window_set_fill_cells(w);
 
         if idx == -1 {
             idx = -1 - options_get_number___::<i32>(&*(*dst_s).options, "base-index");
         }
         wl = session_attach(dst_s, w, idx, &raw mut cause);
 
-        // After session_attach, as master: layout_init resizes the pane and
-        // its mode (customize-mode) needs the window in a session to rebuild.
+        // After session_attach: layout_init resizes the pane and its mode (customize-mode) needs
+        // the window in a session to rebuild.
         layout_init(w, wp);
         (*wp).flags |= window_pane_flags::PANE_CHANGED;
         colour_palette_from_option(Some(&mut (*wp).palette), (*wp).options);
+
+        window_remove_ref(w, c!("cmd_break_pane_exec"));
+        events_fire_window("window-created", w);
+        window_fire_pane_moved(wp, old_w, old_idx, w, (*wl).idx);
         if !args_has(args, 'd') {
             session_select(dst_s, (*wl).idx);
             cmd_find_from_session(current, dst_s, cmd_find_flags::empty());
@@ -141,12 +215,26 @@ pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
             server_status_session_group(dst_s);
         }
 
+        cmd_break_pane_print(item, args, tc, dst_s, wl, wp)
+    }
+}
+
+/// Print the new pane for -P.
+unsafe fn cmd_break_pane_print(
+    item: *mut cmdq_item,
+    args: *mut args,
+    tc: *mut client,
+    dst_s: *mut session,
+    wl: *mut winlink,
+    wp: *mut window_pane,
+) -> cmd_retval {
+    unsafe {
         if args_has(args, 'P') {
-            template = args_get(args, b'F');
+            let mut template = args_get(args, b'F');
             if template.is_null() {
                 template = c!("#{session_name}:#{window_index}.#{pane_index}");
             }
-            cp = format_single(item, &cstr_to_str(template), tc, dst_s, wl, wp);
+            let cp = format_single(item, &cstr_to_str(template), tc, dst_s, wl, wp);
             cmdq_print!(item, "{}", _s(cp));
             free_(cp);
         }

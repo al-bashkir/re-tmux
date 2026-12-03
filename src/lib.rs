@@ -28,6 +28,7 @@
 mod libc;
 pub(crate) use crate::libc::errno;
 pub(crate) use crate::libc::*;
+pub(crate) use crate::libc::{c_eprintln, c_println};
 pub(crate) use crate::libc::{free_, memcpy_, memcpy__, streq_};
 
 // libevent2
@@ -62,31 +63,40 @@ cfg_pub_mods! {
     mod control;
     mod control_notify;
     mod environ_;
+    mod events;
+    mod events_payload;
     mod file;
     mod format;
     mod format_draw_;
+    mod fuzzy;
     mod grid_;
     mod grid_reader_;
     mod grid_view;
+    mod hooks;
     mod hyperlinks_;
     mod input;
     mod input_keys;
     mod job_;
+    mod json;
     mod key_bindings_;
     mod key_string;
+    mod keycode;
     mod layout;
     mod layout_custom;
+    mod layout_json;
     mod layout_set;
     mod menu_;
     mod mode_tree;
+    mod monitor;
     mod names;
-    mod notify;
     mod options_;
     mod options_table;
     mod osdep;
     mod paste;
     mod popup;
     mod proc;
+    mod prompt_;
+    mod prompt_history;
     mod regsub;
     mod resize;
     mod screen_;
@@ -97,6 +107,7 @@ cfg_pub_mods! {
     mod server_client;
     mod server_fn;
     mod session_;
+    mod sort;
     mod spawn;
     mod status;
     mod style_;
@@ -104,18 +115,23 @@ cfg_pub_mods! {
     mod tmux_protocol;
     mod tty_;
     mod tty_acs;
+    mod tty_draw;
     mod tty_features;
     mod tty_keys;
     mod tty_term_;
     mod utf8;
     mod utf8_combined;
     mod window_;
+    mod window_border;
     mod window_buffer;
     mod window_client;
     mod window_clock;
     mod window_copy;
     mod window_customize;
+    mod window_panes_;
+    mod window_switch;
     mod window_tree;
+    mod window_visible;
     mod xmalloc;
 }
 
@@ -148,40 +164,53 @@ use crate::{
     cfg_::*,
     client_::*,
     cmd_::{
-        cmd_attach_session::cmd_attach_session, cmd_find::*, cmd_log_argv, cmd_queue::*,
-        cmd_wait_for::cmd_wait_for_flush, *,
+        cmd_attach_session::cmd_attach_session,
+        cmd_find::*,
+        cmd_log_argv,
+        cmd_queue::*,
+        cmd_wait_for::{cmd_wait_for_client_lost, cmd_wait_for_flush},
+        *,
     },
     cmd_parse::*,
     colour::*,
     compat::{imsg::imsg, queue::*, strtonum, tree::*, *}, /* strtonum need to disambiguate from libc on macos */
-    control::{control_write, *},
+    control::{control_notify_write, control_write, *},
     control_notify::*,
     environ_::*,
+    events::*,
+    events_payload::*,
     file::*,
     format::*,
     format_draw_::*,
+    fuzzy::*,
     grid_::*,
     grid_reader_::*,
     grid_view::*,
+    hooks::*,
     hyperlinks_::*,
     input::*,
     input_keys::*,
     job_::*,
+    json::*,
     key_bindings_::*,
     key_string::*,
+    keycode::*,
     layout::*,
     layout_custom::*,
+    layout_json::*,
     layout_set::*,
     menu_::*,
     mode_tree::*,
+    monitor::*,
     names::*,
-    notify::*,
     options_::{options, options_array_item},
     options_table::*,
     osdep::*,
     paste::*,
     popup::*,
     proc::*,
+    prompt_::*,
+    prompt_history::*,
     regsub::regsub,
     resize::*,
     screen_::*,
@@ -192,6 +221,7 @@ use crate::{
     server_client::*,
     server_fn::*,
     session_::*,
+    sort::*,
     spawn::*,
     status::*,
     style_::*,
@@ -199,18 +229,23 @@ use crate::{
     tmux_protocol::*,
     tty_::*,
     tty_acs::*,
+    tty_draw::*,
     tty_features::*,
     tty_keys::*,
     tty_term_::*,
     utf8::*,
     utf8_combined::*,
     window_::*,
+    window_border::*,
     window_buffer::WINDOW_BUFFER_MODE,
     window_client::WINDOW_CLIENT_MODE,
     window_clock::{WINDOW_CLOCK_MODE, WINDOW_CLOCK_TABLE},
     window_copy::{window_copy_add, *},
     window_customize::WINDOW_CUSTOMIZE_MODE,
+    window_panes_::WINDOW_PANES_MODE,
+    window_switch::{WINDOW_SWITCH_MODE, window_switch_zoom},
     window_tree::WINDOW_TREE_MODE,
+    window_visible::*,
     xmalloc::*,
 };
 
@@ -238,7 +273,11 @@ const TMUX_CONF: &str = env_or!(
     "/etc/tmux.conf:~/.tmux.conf:$XDG_CONFIG_HOME/tmux/tmux.conf:~/.config/tmux/tmux.conf"
 );
 const TMUX_SOCK: &str = env_or!("TMUX_SOCK", "$TMUX_TMPDIR:/tmp/");
+/// Mode bits that must not be set on the socket directory (default o+rwx).
+const TMUX_SOCK_PERM: ::libc::mode_t = 7;
 const TMUX_TERM: &str = env_or!("TMUX_TERM", "screen");
+/// Whether the mouse option is on by default (tmux builds with TMUX_MOUSE=1).
+const TMUX_MOUSE: i64 = 1;
 const TMUX_LOCK_CMD: &str = env_or!("TMUX_LOCK_CMD", "lock -np");
 
 // /usr/include/paths.h
@@ -278,6 +317,7 @@ const unsafe fn ptr_to_mut_ref<'a, T>(value: *mut T) -> Option<&'a mut T> {
 
 // discriminant structs
 struct discr_all_entry;
+struct discr_centry;
 struct discr_by_uri_entry;
 struct discr_by_inner_entry;
 struct discr_entry;
@@ -287,9 +327,11 @@ struct discr_sentry;
 struct discr_time_entry;
 struct discr_tree_entry;
 struct discr_wentry;
+struct discr_zentry;
 
-/// Minimum layout cell size, NOT including border lines.
+/// Minimum and maximum layout cell size, NOT including border lines.
 const PANE_MINIMUM: u32 = 1;
+const PANE_MAXIMUM: u32 = 10_000;
 
 /// Automatic name refresh interval, in microseconds. Must be < 1 second.
 const NAME_INTERVAL: libc::suseconds_t = 500000;
@@ -303,62 +345,8 @@ enum visual_option {
     VISUAL_BOTH,
 }
 
-// No key or unknown key.
-const KEYC_NONE: c_ulonglong = 0x000ff000000000;
-const KEYC_UNKNOWN: c_ulonglong = 0x000fe000000000;
-
-// Base for special (that is, not Unicode) keys. An enum must be at most a
-// signed int, so these are based in the highest Unicode PUA.
-const KEYC_BASE: c_ulonglong = 0x0000000010e000;
-const KEYC_USER: c_ulonglong = 0x0000000010f000;
-const KEYC_USER_END: c_ulonglong = KEYC_USER + KEYC_NUSER;
-
-// Key modifier bits
-const KEYC_META: c_ulonglong = 0x00100000000000;
-const KEYC_CTRL: c_ulonglong = 0x00200000000000;
-const KEYC_SHIFT: c_ulonglong = 0x00400000000000;
-
-// Key flag bits.
-const KEYC_LITERAL: c_ulonglong = 0x01000000000000;
-const KEYC_KEYPAD: c_ulonglong = 0x02000000000000;
-const KEYC_CURSOR: c_ulonglong = 0x04000000000000;
-const KEYC_IMPLIED_META: c_ulonglong = 0x08000000000000;
-const KEYC_BUILD_MODIFIERS: c_ulonglong = 0x10000000000000;
-const KEYC_VI: c_ulonglong = 0x20000000000000;
-const KEYC_SENT: c_ulonglong = 0x40000000000000;
-
-// Masks for key bits.
-const KEYC_MASK_MODIFIERS: c_ulonglong = 0x00f00000000000;
-const KEYC_MASK_FLAGS: c_ulonglong = 0xff000000000000;
-const KEYC_MASK_KEY: c_ulonglong = 0x000fffffffffff;
-
-const KEYC_NUSER: c_ulonglong = 1000;
-
-#[expect(non_snake_case)]
-#[inline]
-fn KEYC_IS_MOUSE(key: key_code) -> bool {
-    const KEYC_MOUSE: c_ulonglong = keyc::KEYC_MOUSE as c_ulonglong;
-    const KEYC_BSPACE: c_ulonglong = keyc::KEYC_BSPACE as c_ulonglong;
-
-    (key & KEYC_MASK_KEY) >= KEYC_MOUSE && (key & KEYC_MASK_KEY) < KEYC_BSPACE
-}
-
-#[expect(non_snake_case)]
-#[inline]
-fn KEYC_IS_UNICODE(key: key_code) -> bool {
-    const KEYC_BASE_END: c_ulonglong = keyc::KEYC_BASE_END as c_ulonglong;
-
-    let masked = key & KEYC_MASK_KEY;
-
-    masked > 0x7f
-        && !(KEYC_BASE..KEYC_BASE_END).contains(&masked)
-        && !(KEYC_USER..KEYC_USER_END).contains(&masked)
-}
-
-const KEYC_CLICK_TIMEOUT: i32 = 300;
-
-/// A single key. This can be ASCII or Unicode or one of the keys between
-/// `KEYC_BASE` and `KEYC_BASE_END`.
+/// A single key: ASCII, Unicode, a user key, a function key or a mouse key,
+/// with modifiers and flags. The bit layout is in `keycode.rs`.
 type key_code = core::ffi::c_ulonglong;
 
 // skipped C0 control characters
@@ -401,17 +389,6 @@ enum c0 {
     C0_US,
 }
 
-// idea write a custom top level macro
-// which allows me to annotate a variant
-// that should be converted to mouse key
-// enum mouse_keys {
-// KEYC_MOUSE,
-//
-// #[keyc_mouse_key]
-// MOUSEMOVE,
-// }
-include!("keyc_mouse_key.rs");
-
 /// Termcap codes.
 #[repr(u32)]
 #[derive(Copy, Clone, num_enum::TryFromPrimitive)]
@@ -450,6 +427,7 @@ enum tty_code_code {
     TTYC_DL1,
     TTYC_DSBP,
     TTYC_DSEKS,
+    TTYC_DSESC,
     TTYC_DSFCS,
     TTYC_DSMG,
     TTYC_E3,
@@ -460,6 +438,7 @@ enum tty_code_code {
     TTYC_ENACS,
     TTYC_ENBP,
     TTYC_ENEKS,
+    TTYC_ENESC,
     TTYC_ENFCS,
     TTYC_ENMG,
     TTYC_FSL,
@@ -470,6 +449,7 @@ enum tty_code_code {
     TTYC_ICH1,
     TTYC_IL,
     TTYC_IL1,
+    TTYC_IND,
     TTYC_INDN,
     TTYC_INVIS,
     TTYC_KCBT,
@@ -639,6 +619,7 @@ enum tty_code_code {
     TTYC_SMUL,
     TTYC_SMULX,
     TTYC_SMXX,
+    TTYC_SPB,
     TTYC_SXL,
     TTYC_SS,
     TTYC_SWD,
@@ -650,7 +631,7 @@ enum tty_code_code {
     TTYC_XT,
 }
 
-const WHITESPACE: *const u8 = c!(" ");
+const WHITESPACE: *const u8 = c!("\t ");
 
 #[repr(i32)]
 #[derive(Copy, Clone, Eq, PartialEq, num_enum::TryFromPrimitive)]
@@ -683,6 +664,8 @@ bitflags::bitflags! {
         const MODE_CURSOR_VERY_VISIBLE = 0x10000;
         const MODE_CURSOR_BLINKING_SET = 0x20000;
         const MODE_KEYS_EXTENDED_2 = 0x40000;
+        const MODE_THEME_UPDATES = 0x80000;
+        const MODE_SYNC = 0x100000;
     }
 }
 
@@ -707,6 +690,17 @@ const MOUSE_PARAM_POS_OFF: u32 = 0x21;
 // Colour flags.
 const COLOUR_FLAG_256: i32 = 0x01000000;
 const COLOUR_FLAG_RGB: i32 = 0x02000000;
+const COLOUR_FLAG_THEME: i32 = 0x04000000;
+
+/// The number of theme colours: black, white, light grey, dark grey, green, yellow, red, blue, cyan
+/// and magenta (the index of a colour with `COLOUR_FLAG_THEME`).
+const COLOUR_THEME_COUNT: usize = 10;
+
+/// The index of the theme colour light grey.
+const COLOUR_THEME_LIGHT_GREY: i32 = 2;
+
+/// The index of the theme colour cyan.
+const COLOUR_THEME_CYAN: i32 = 8;
 
 /// Special colours.
 #[expect(non_snake_case)]
@@ -735,6 +729,7 @@ bitflags::bitflags! {
         const GRID_ATTR_UNDERSCORE_4 = 0x800;
         const GRID_ATTR_UNDERSCORE_5 = 0x1000;
         const GRID_ATTR_OVERLINE = 0x2000;
+        const GRID_ATTR_NOATTR = 0x4000;
     }
 }
 
@@ -757,6 +752,7 @@ bitflags::bitflags! {
         const SELECTED = 0x10;
         const NOPALETTE = 0x20;
         const CLEARED = 0x40;
+        const TAB = 0x80;
     }
 }
 
@@ -764,12 +760,23 @@ bitflags::bitflags! {
     /// Grid line flags.
     #[repr(transparent)]
     #[derive(Copy, Clone, Eq, PartialEq)]
-    struct grid_line_flag: i32 {
-        const WRAPPED      = 1 << 0; // 0x1
-        const EXTENDED     = 1 << 1; // 0x2
-        const DEAD         = 1 << 2; // 0x4
-        const START_PROMPT = 1 << 3; // 0x8
-        const START_OUTPUT = 1 << 4; // 0x10
+    struct grid_line_flag: u16 {
+        const WRAPPED       = 1 << 0; // 0x1
+        const EXTENDED      = 1 << 1; // 0x2
+        const DEAD          = 1 << 2; // 0x4
+        const START_PROMPT  = 1 << 3; // 0x8
+        const SECOND_PROMPT = 1 << 4; // 0x10
+        const START_COMMAND = 1 << 5; // 0x20
+        const START_OUTPUT  = 1 << 6; // 0x40
+        const END_OUTPUT    = 1 << 7; // 0x80
+        const HYPERLINK     = 1 << 8; // 0x100
+
+        /// All OSC 133 flags.
+        const OSC133_FLAGS = Self::START_PROMPT.bits()
+            | Self::SECOND_PROMPT.bits()
+            | Self::START_COMMAND.bits()
+            | Self::START_OUTPUT.bits()
+            | Self::END_OUTPUT.bits();
     }
 }
 
@@ -786,23 +793,24 @@ bitflags::bitflags! {
     }
 }
 
-/// Cell positions.
+/// Cell border characters. Border cells are named for the directions they connect to: U for up, D
+/// for down, L for left and R for right.
 #[repr(i32)]
-#[derive(Copy, Clone, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum cell_type {
     CELL_INSIDE = 0,
-    CELL_TOPBOTTOM = 1,
-    CELL_LEFTRIGHT = 2,
-    CELL_TOPLEFT = 3,
-    CELL_TOPRIGHT = 4,
-    CELL_BOTTOMLEFT = 5,
-    CELL_BOTTOMRIGHT = 6,
-    CELL_TOPJOIN = 7,
-    CELL_BOTTOMJOIN = 8,
-    CELL_LEFTJOIN = 9,
-    CELL_RIGHTJOIN = 10,
-    CELL_JOIN = 11,
-    CELL_OUTSIDE = 12,
+    CELL_UD = 1,
+    CELL_LR = 2,
+    CELL_RD = 3,
+    CELL_LD = 4,
+    CELL_RU = 5,
+    CELL_LU = 6,
+    CELL_LRD = 7,
+    CELL_LRU = 8,
+    CELL_URD = 9,
+    CELL_ULD = 10,
+    CELL_LRUD = 11,
+    CELL_NONE = 12,
 }
 
 /// Cell borders.
@@ -850,7 +858,7 @@ impl grid_cell {
 }
 
 /// Grid extended cell entry.
-#[repr(C)]
+#[repr(C, packed)]
 struct grid_extd_entry {
     data: utf8_char,
     attr: u16,
@@ -862,7 +870,7 @@ struct grid_extd_entry {
 }
 
 #[derive(Copy, Clone)]
-#[repr(C, align(4))]
+#[repr(C)]
 struct grid_cell_entry_data {
     attr: u8,
     fg: u8,
@@ -876,24 +884,37 @@ union grid_cell_entry_union {
     data: grid_cell_entry_data,
 }
 
-#[repr(C)]
+#[repr(C, packed)]
 struct grid_cell_entry {
     union_: grid_cell_entry_union,
     flags: grid_flag,
+}
+
+/// OSC 133 data for a grid line.
+#[derive(Copy, Clone, Default)]
+#[repr(C)]
+struct osc133_data {
+    prompt_col: u16,
+    cmd_col: u16,
+    out_start_col: u16,
+    out_end_col: u16,
+    exit_status: u8,
 }
 
 /// Grid line.
 #[repr(C)]
 struct grid_line {
     celldata: *mut grid_cell_entry,
-    cellused: u32,
-    cellsize: u32,
-
     extddata: *mut grid_extd_entry,
+
+    cellused: u16,
+    cellsize: u16,
     extdsize: u32,
 
+    /// Seconds since the server start plus one; 0 is no time (see `grid_line_time`).
+    time: u32,
+    osc133_data: osc133_data,
     flags: grid_line_flag,
-    time: time_t,
 }
 
 const GRID_HISTORY: i32 = 0x1; // scroll lines into history
@@ -909,6 +930,13 @@ struct grid {
     hscrolled: u32,
     hsize: u32,
     hlimit: u32,
+
+    /// Counters of the lines that scrolled into the history and that were collected from it, and
+    /// of the changes that make the line indexes useless (a clear, a reflow); copy mode compares
+    /// them with a snapshot to update its copy of the history without cloning it. They wrap.
+    scroll_added: u32,
+    scroll_collected: u32,
+    scroll_generation: u32,
 
     linedata: *mut grid_line,
 }
@@ -954,6 +982,7 @@ enum style_range_type {
     STYLE_RANGE_WINDOW,
     STYLE_RANGE_SESSION,
     STYLE_RANGE_USER,
+    STYLE_RANGE_CONTROL,
 }
 
 impl_tailq_entry!(style_range, entry, tailq_entry<style_range>);
@@ -972,6 +1001,17 @@ struct style_range {
 }
 type style_ranges = tailq_head<style_range>;
 
+/// Ranges connected with a status line.
+#[repr(C)]
+struct style_line_entry {
+    expanded: *mut u8,
+    ranges: style_ranges,
+}
+
+/// Default style width and pad.
+const STYLE_WIDTH_DEFAULT: i32 = -1;
+const STYLE_PAD_DEFAULT: i32 = -1;
+
 /// Style default.
 #[repr(i32)]
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -979,6 +1019,7 @@ enum style_default_type {
     STYLE_DEFAULT_BASE,
     STYLE_DEFAULT_PUSH,
     STYLE_DEFAULT_POP,
+    STYLE_DEFAULT_SET,
 }
 
 /// Style option.
@@ -987,6 +1028,7 @@ enum style_default_type {
 struct style {
     gc: grid_cell,
     ignore: i32,
+    dim: i32,
 
     fill: i32,
     align: style_align,
@@ -996,7 +1038,14 @@ struct style {
     range_argument: u32,
     range_string: [u8; 16],
 
+    width: i32,
+    width_percentage: i32,
+    pad: i32,
+
     default_type: style_default_type,
+
+    /// The number of the hyperlink of the style in the set of the styles (0 for none).
+    link: u32,
 }
 
 #[cfg(feature = "sixel")]
@@ -1023,8 +1072,11 @@ struct image {
     sx: u32,
     sy: u32,
 
-    all_entry: tailq_entry<image>,
+    /// The list of the screen (`images` or `saved_images`) that holds the image.
+    list: *mut images,
     entry: tailq_entry<image>,
+
+    all_entry: tailq_entry<image>,
 }
 
 #[cfg(feature = "sixel")]
@@ -1040,6 +1092,24 @@ enum screen_cursor_style {
     SCREEN_CURSOR_BAR,
 }
 
+/// Progress bar, OSC 9;4.
+#[repr(i32)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum progress_bar_state {
+    PROGRESS_BAR_HIDDEN = 0,
+    PROGRESS_BAR_NORMAL = 1,
+    PROGRESS_BAR_ERROR = 2,
+    PROGRESS_BAR_INDETERMINATE = 3,
+    PROGRESS_BAR_PAUSED = 4,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct progress_bar {
+    state: progress_bar_state,
+    progress: i32,
+}
+
 /// Virtual screen.
 #[repr(C)]
 #[derive(Clone)]
@@ -1047,6 +1117,7 @@ struct screen {
     title: *mut u8,
     path: *mut u8,
     titles: *mut screen_titles,
+    ntitles: u32,
 
     /// grid data
     grid: *mut grid,
@@ -1083,13 +1154,19 @@ struct screen {
 
     #[cfg(feature = "sixel")]
     images: images,
+    #[cfg(feature = "sixel")]
+    saved_images: images,
 
     write_list: *mut screen_write_cline,
 
     hyperlinks: *mut hyperlinks,
+    progress_bar: progress_bar,
 }
 
 const SCREEN_WRITE_SYNC: i32 = 0x1;
+/// A floating pane overlaps the pane (valid only with `SCREEN_WRITE_CHECKED_IF_OBSCURED`).
+const SCREEN_WRITE_OBSCURED: i32 = 0x2;
+const SCREEN_WRITE_CHECKED_IF_OBSCURED: i32 = 0x4;
 
 // Screen write context.
 type screen_write_init_ctx_cb = Option<unsafe fn(*mut screen_write_ctx, *mut tty_ctx)>;
@@ -1134,6 +1211,8 @@ enum pane_lines {
     PANE_LINES_HEAVY,
     PANE_LINES_SIMPLE,
     PANE_LINES_NUMBER,
+    PANE_LINES_SPACES,
+    PANE_LINES_NONE,
 }
 
 #[repr(i32)]
@@ -1150,31 +1229,17 @@ const WINDOW_PANE_NO_MODE: i32 = 0;
 const WINDOW_PANE_COPY_MODE: i32 = 1;
 const WINDOW_PANE_VIEW_MODE: i32 = 2;
 
-// Screen redraw context.
-#[repr(C)]
-struct screen_redraw_ctx {
-    c: *mut client,
-
-    statuslines: u32,
-    statustop: i32,
-
-    pane_status: pane_status,
-    pane_lines: pane_lines,
-
-    no_pane_gc: grid_cell,
-    no_pane_gc_set: i32,
-
-    sx: u32,
-    sy: u32,
-    ox: u32,
-    oy: u32,
-}
-
 unsafe fn screen_size_x(s: *const screen) -> u32 {
     unsafe { (*(*s).grid).sx }
 }
 unsafe fn screen_size_y(s: *const screen) -> u32 {
     unsafe { (*(*s).grid).sy }
+}
+
+/// True if screen in alternate screen.
+#[expect(non_snake_case)]
+unsafe fn SCREEN_IS_ALTERNATE(s: *const screen) -> bool {
+    unsafe { !(*s).saved_grid.is_null() }
 }
 unsafe fn screen_hsize(s: *const screen) -> u32 {
     unsafe { (*(*s).grid).hsize }
@@ -1209,6 +1274,15 @@ struct menu {
 }
 type menu_choice_cb = Option<unsafe fn(*mut menu, u32, key_code, *mut c_void)>;
 
+/// Window mode flag: the pane status line is hidden while the pane is zoomed.
+const WINDOW_MODE_HIDE_PANE_STATUS: i32 = 0x1;
+/// Window mode flag: setting another mode replaces this one instead of stacking on it.
+const WINDOW_MODE_NO_STACK: i32 = 0x2;
+/// Window mode flag: the mode fills the window.
+const WINDOW_MODE_FILL_WINDOW: i32 = 0x4;
+/// Window mode flag: the scrollbars are hidden while the window is zoomed with this mode active.
+const WINDOW_MODE_HIDE_SCROLLBARS: i32 = 0x8;
+
 #[expect(clippy::type_complexity)]
 /// Window mode. Windows can be in several modes and this is used to call the
 /// right function to handle input and output.
@@ -1217,10 +1291,19 @@ struct window_mode {
     name: &'static str,
     default_format: Option<&'static str>,
 
-    init: unsafe fn(NonNull<window_mode_entry>, *mut cmd_find_state, *mut args) -> *mut screen,
+    /// `WINDOW_MODE_*`.
+    flags: i32,
+
+    init: unsafe fn(
+        NonNull<window_mode_entry>,
+        *mut cmdq_item,
+        *mut cmd_find_state,
+        *mut args,
+    ) -> *mut screen,
     free: unsafe fn(NonNull<window_mode_entry>),
     resize: unsafe fn(NonNull<window_mode_entry>, u32, u32),
     update: Option<unsafe fn(NonNull<window_mode_entry>)>,
+    style_changed: Option<unsafe fn(NonNull<window_mode_entry>)>,
     key: Option<
         unsafe fn(
             NonNull<window_mode_entry>,
@@ -1244,6 +1327,7 @@ struct window_mode {
         ),
     >,
     formats: Option<unsafe fn(*mut window_mode_entry, *mut format_tree)>,
+    get_screen: Option<unsafe fn(*mut window_mode_entry) -> *mut screen>,
 }
 
 // Active window mode.
@@ -1258,6 +1342,8 @@ struct window_mode_entry {
 
     screen: *mut screen,
     prefix: u32,
+
+    kill: bool,
 
     // #[entry]
     entry: tailq_entry<window_mode_entry>,
@@ -1292,8 +1378,8 @@ bitflags::bitflags! {
         const PANE_DROP = 0x2;
         const PANE_FOCUSED = 0x4;
         const PANE_VISITED = 0x8;
-        /* 0x10 unused */
-        /* 0x20 unused */
+        const PANE_ZOOMED = 0x10;
+        const PANE_NEWSTATUS = 0x20;
         const PANE_INPUTOFF = 0x40;
         const PANE_CHANGED = 0x80;
         const PANE_EXITED = 0x100;
@@ -1301,7 +1387,16 @@ bitflags::bitflags! {
         const PANE_STATUSDRAWN = 0x400;
         const PANE_EMPTY = 0x800;
         const PANE_STYLECHANGED = 0x1000;
-        const PANE_UNSEENCHANGES = 0x2000;
+        const PANE_THEMECHANGED = 0x2000;
+        const PANE_UNSEENCHANGES = 0x4000;
+        const PANE_REDRAWSCROLLBAR = 0x8000;
+        const PANE_DESTROYED = 0x10000;
+        const PANE_CMDRUNNING = 0x20000;
+        const PANE_ACTIVITY = 0x40000;
+        const PANE_CLOSEONCLICK = 0x80000;
+        const PANE_CAPTUREALLKEYS = 0x100000;
+        const PANE_FLOATOVERZOOM = 0x200000;
+        const PANE_CLOSEONCANCEL = 0x400000;
     }
 }
 
@@ -1309,6 +1404,7 @@ bitflags::bitflags! {
 #[repr(C)]
 struct window_pane {
     id: u32,
+    references: i32,
     active_point: u32,
 
     window: *mut window,
@@ -1320,10 +1416,17 @@ struct window_pane {
     sx: u32,
     sy: u32,
 
-    xoff: u32,
-    yoff: u32,
+    xoff: i32,
+    yoff: i32,
 
     flags: window_pane_flags,
+
+    sb_slider_y: u32,
+    sb_slider_h: u32,
+    sb_auto_visible: bool,
+    sb_auto_timer: event,
+
+    scrollbar_style: style,
 
     argc: i32,
     argv: *mut *mut u8,
@@ -1334,6 +1437,17 @@ struct window_pane {
     tty: [u8; TTY_NAME_MAX],
     status: i32,
     dead_time: timeval,
+    /// new-pane -W: the command queue item that waits for the pane to exit.
+    wait_item: *mut cmdq_item,
+    /// The editor that runs in this pane (see `spawn_editor`).
+    editor: *mut spawn_editor_state,
+
+    output_generation: u64,
+    last_output_time: time_t,
+    last_prompt_time: time_t,
+    cmd_start_time: time_t,
+    cmd_end_time: time_t,
+    cmd_status: i32,
 
     fd: i32,
     event: *mut bufferevent,
@@ -1343,14 +1457,23 @@ struct window_pane {
 
     resize_queue: window_pane_resizes,
     resize_timer: event,
+    sync_timer: event,
+    /// The lines (one byte each, 1 for dirty) that were changed while the pane was in sync mode.
+    sync_dirty: *mut u8,
+    sync_dirty_size: u32,
 
     ictx: *mut input_ctx,
 
     cached_gc: grid_cell,
     cached_active_gc: grid_cell,
+    cached_dim: u32,
+    cached_active_dim: u32,
     palette: colour_palette,
+    last_theme: client_theme,
+    border_status_line: style_line_entry,
 
     pipe_fd: i32,
+    pipe_pid: pid_t,
     pipe_event: *mut bufferevent,
     pipe_offset: window_pane_offset,
 
@@ -1358,15 +1481,19 @@ struct window_pane {
     base: screen,
 
     status_screen: screen,
-    status_size: usize,
 
     modes: tailq_head<window_mode_entry>,
 
     searchstr: *mut u8,
     searchregex: i32,
 
+    prompt: *mut prompt,
+    prompt_cx: u32,
+
     border_gc_set: i32,
     border_gc: grid_cell,
+    active_border_gc_set: i32,
+    active_border_gc: grid_cell,
 
     control_bg: i32,
     control_fg: i32,
@@ -1375,6 +1502,8 @@ struct window_pane {
     entry: tailq_entry<window_pane>,
     /// link in list of last visited
     sentry: tailq_entry<window_pane>,
+    /// z-index link in list of all panes
+    zentry: tailq_entry<window_pane>,
     tree_entry: rb_entry<window_pane>,
 }
 type window_panes = tailq_head<window_pane>;
@@ -1388,6 +1517,11 @@ impl Entry<window_pane, discr_entry> for window_pane {
 impl Entry<window_pane, discr_sentry> for window_pane {
     unsafe fn entry(this: *mut Self) -> *mut tailq_entry<window_pane> {
         unsafe { &raw mut (*this).sentry }
+    }
+}
+impl Entry<window_pane, discr_zentry> for window_pane {
+    unsafe fn entry(this: *mut Self) -> *mut tailq_entry<window_pane> {
+        unsafe { &raw mut (*this).zentry }
     }
 }
 
@@ -1421,9 +1555,18 @@ struct window {
     offset_timer: event,
 
     activity_time: timeval,
+    creation_time: timeval,
 
     active: *mut window_pane,
+    /// The modal pane (a floating pane that takes the keys and the mouse), or null.
+    modal: *mut window_pane,
+    /// The pane that was active when the modal pane was made.
+    modal_last: *mut window_pane,
+    /// The pane that was zoomed before `window_push_zoom`, or null.
+    was_zoomed: *mut window_pane,
     last_panes: window_panes,
+    /// the panes in z-index order, floating panes first
+    z_index: window_panes,
     panes: window_panes,
 
     lastlayout: i32,
@@ -1443,7 +1586,24 @@ struct window {
     new_xpixel: u32,
     new_ypixel: u32,
 
-    fill_character: *mut utf8_data,
+    /// Increased when the layout changes, so the redraw scenes cached by clients are rebuilt.
+    redraw_scene_generation: u64,
+
+    /// The menu shown on the window, or null.
+    menu: *mut menu_data,
+    menu_last_px: u32,
+    menu_last_py: u32,
+
+    last_new_pane_x: u32,
+    last_new_pane_y: u32,
+
+    /// Cache of the options pane-scrollbars and pane-scrollbars-position (a lookup is slow when
+    /// the visible ranges are worked out); `options_push_changes` keeps them up to date.
+    sb: i32,
+    sb_pos: i32,
+
+    inside_cell: grid_cell,
+    outside_cell: grid_cell,
     flags: window_flag,
 
     alerts_queued: i32,
@@ -1519,15 +1679,48 @@ enum pane_status {
     PANE_STATUS_OFF,
     PANE_STATUS_TOP,
     PANE_STATUS_BOTTOM,
+    PANE_STATUS_TOP_FLOATING,
+    PANE_STATUS_BOTTOM_FLOATING,
 }
+
+/// Pane scrollbars option.
+const PANE_SCROLLBARS_OFF: i32 = 0;
+const PANE_SCROLLBARS_MODAL: i32 = 1;
+const PANE_SCROLLBARS_ALWAYS: i32 = 2;
+const PANE_SCROLLBARS_AUTOHIDE: i32 = 3;
+
+/// Pane scrollbars position option.
+const PANE_SCROLLBARS_RIGHT: i32 = 0;
+const PANE_SCROLLBARS_LEFT: i32 = 1;
+
+/// Pane scrollbars width, padding and fill character.
+const PANE_SCROLLBARS_DEFAULT_PADDING: i32 = 0;
+const PANE_SCROLLBARS_DEFAULT_WIDTH: i32 = 1;
+const PANE_SCROLLBARS_CHARACTER: u8 = b' ';
 
 /// Layout direction.
 #[repr(i32)]
-#[derive(Copy, Clone, Eq, PartialEq, num_enum::TryFromPrimitive)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, num_enum::TryFromPrimitive)]
 enum layout_type {
     LAYOUT_LEFTRIGHT,
     LAYOUT_TOPBOTTOM,
     LAYOUT_WINDOWPANE,
+}
+
+/// The layout cell is of a floating pane (it is a child of the root cell, outside the tiling).
+const LAYOUT_CELL_FLOATING: i32 = 0x1;
+
+/// Dump a layout in the old (version 1) string format.
+const LAYOUT_CUSTOM_OLD_FORMAT: i32 = 0x1;
+
+/// Layout cell sizes and position.
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct layout_geometry {
+    sx: u32,
+    sy: u32,
+    xoff: i32,
+    yoff: i32,
 }
 
 /// Layout cells queue.
@@ -1539,13 +1732,14 @@ impl_tailq_entry!(layout_cell, entry, tailq_entry<layout_cell>);
 struct layout_cell {
     type_: layout_type,
 
+    /// `LAYOUT_CELL_FLOATING`.
+    flags: i32,
+
     parent: *mut layout_cell,
 
-    sx: u32,
-    sy: u32,
-
-    xoff: u32,
-    yoff: u32,
+    g: layout_geometry,
+    /// Size and position the cell had as a floating cell (`u32::MAX` / `i32::MAX`: none).
+    fg: layout_geometry,
 
     wp: *mut window_pane,
     cells: layout_cells,
@@ -1582,8 +1776,7 @@ struct session_group {
 }
 type session_groups = rb_head<session_group>;
 
-const SESSION_PASTING: i32 = 0x1;
-const SESSION_ALERTED: i32 = 0x2;
+const SESSION_ALERTED: i32 = 0x1;
 
 #[repr(C)]
 struct session {
@@ -1701,8 +1894,16 @@ struct mouse_event {
 /// Key event.
 #[repr(C)]
 struct key_event {
+    /// The client that handles the key, if it is not the client of the command queue item that
+    /// runs the key (send-keys -K): holds a reference.
+    client: *mut client,
+
     key: key_code,
     m: mouse_event,
+
+    /// The bytes the key was parsed from (malloc'd), or null.
+    buf: *mut u8,
+    len: usize,
 }
 
 bitflags::bitflags! {
@@ -1716,6 +1917,8 @@ bitflags::bitflags! {
         const TERM_RGBCOLOURS = 0x10;
         const TERM_VT100LIKE = 0x20;
         const TERM_SIXEL = 0x40;
+        const TERM_INVALIDMS = 0x80;
+        const TERM_NOREPLACE = 0x100;
     }
 }
 
@@ -1724,7 +1927,7 @@ bitflags::bitflags! {
 struct tty_term {
     name: *mut u8,
     tty: *mut tty,
-    features: i32,
+    applied_features: i32,
 
     acs: [[u8; 2]; c_uchar::MAX as usize + 1],
 
@@ -1753,15 +1956,32 @@ bitflags::bitflags! {
         const TTY_OPENED = 0x20;
         const TTY_OSC52QUERY = 0x40;
         const TTY_BLOCK = 0x80;
-        const TTY_HAVEDA = 0x100; // Primary DA.
+        const TTY_HAVEDA = 0x100;
         const TTY_HAVEXDA = 0x200;
         const TTY_SYNCING = 0x400;
-        const TTY_HAVEDA2 = 0x800; // Secondary DA.
+        const TTY_HAVEDA2 = 0x800;
+        const TTY_WINSIZEQUERY = 0x1000;
+        const TTY_WAITFG = 0x2000;
+        const TTY_WAITBG = 0x4000;
+        const TTY_BRACKETPASTE = 0x8000;
+        const TTY_HAVESYNC = 0x10000;
     }
 }
 const TTY_ALL_REQUEST_FLAGS: tty_flags = tty_flags::TTY_HAVEDA
     .union(tty_flags::TTY_HAVEDA2)
-    .union(tty_flags::TTY_HAVEXDA);
+    .union(tty_flags::TTY_HAVEXDA)
+    .union(tty_flags::TTY_HAVESYNC);
+
+/// Terminal style context: the default cell, the palette and the hyperlinks that apply to what is
+/// drawn. A null palette or hyperlinks means none.
+#[derive(Copy, Clone)]
+#[repr(C)]
+struct tty_style_ctx {
+    defaults: *const grid_cell,
+    palette: *const colour_palette,
+    dim: u32,
+    hyperlinks: *mut hyperlinks,
+}
 
 /// Client terminal.
 #[repr(C)]
@@ -1806,6 +2026,9 @@ struct tty {
     discarded: usize,
 
     tio: termios,
+    /// The ranges of `tty_check_overlay_range` when there is no overlay, made when first used.
+    /// Boxed so that a zeroed tty is valid.
+    r: Option<Box<visible_ranges>>,
 
     cell: grid_cell,
     last_cell: grid_cell,
@@ -1818,6 +2041,12 @@ struct tty {
     mouse_last_y: u32,
     mouse_last_b: u32,
     mouse_drag_flag: i32,
+    mouse_drag_status: i32,
+    mouse_drag_x: u32,
+    mouse_drag_y: u32,
+    mouse_scrolling_flag: i32,
+    mouse_slider_mpos: i32,
+    mouse_last_pane: i32,
     mouse_drag_update: Option<unsafe fn(*mut client, *mut mouse_event)>,
     mouse_drag_release: Option<unsafe fn(*mut client, *mut mouse_event)>,
 
@@ -1828,6 +2057,58 @@ struct tty {
 type tty_ctx_redraw_cb = Option<unsafe fn(*const tty_ctx)>;
 type tty_ctx_set_client_cb = Option<unsafe fn(*mut tty_ctx, *mut client) -> i32>;
 
+bitflags::bitflags! {
+    /// Special values of a `tty_ctx`.
+    #[repr(transparent)]
+    #[derive(Copy, Clone)]
+    struct tty_ctx_flags: i32 {
+        /// The cells come from a wrapped line.
+        const TTY_CTX_WRAPPED = 0x1;
+        /// Send the command even when the pane is not visible (passthrough when allow-passthrough
+        /// is "all").
+        const TTY_CTX_INVISIBLE_PANES = 0x2;
+        /// The window is bigger than the client.
+        const TTY_CTX_WINDOW_BIGGER = 0x4;
+        const TTY_CTX_SYNC = 0x8;
+        const TTY_CTX_OVERLAY_SYNC = 0x10;
+        /// Reset the cached cursor position after the cell.
+        const TTY_CTX_CELL_INVALIDATE = 0x20;
+        /// A floating pane overlaps the pane.
+        const TTY_CTX_PANE_OBSCURED = 0x40;
+    }
+}
+
+/// The data a command of a `tty_ctx` works on (a union in C). `None` (all zero bits, as in a
+/// zeroed `tty_ctx`) is what C sees as a count of 0.
+#[derive(Copy, Clone)]
+#[repr(u32)]
+enum tty_ctx_data {
+    #[expect(dead_code, reason = "only made by zeroing the tty_ctx")]
+    None,
+    /// A count: characters, lines, columns.
+    N(u32),
+    /// Cells or raw bytes.
+    Data { data: *const u8, size: usize },
+    /// A selection: clipboard flags, data.
+    Sel {
+        clip: *const u8,
+        data: *const u8,
+        size: usize,
+    },
+    #[cfg(feature = "sixel")]
+    Image(*mut image),
+}
+
+impl tty_ctx_data {
+    /// The count, 0 if there is none.
+    fn n(&self) -> u32 {
+        match *self {
+            tty_ctx_data::N(n) => n,
+            _ => 0,
+        }
+    }
+}
+
 #[repr(C)]
 struct tty_ctx {
     s: *mut screen,
@@ -1837,13 +2118,9 @@ struct tty_ctx {
     arg: *mut c_void,
 
     cell: *const grid_cell,
-    wrapped: bool,
+    flags: tty_ctx_flags,
 
-    num: u32,
-    ptr: *mut c_void,
-    ptr2: *mut c_void,
-
-    allow_invisible_panes: i32,
+    data: tty_ctx_data,
 
     // Cursor and region position before the screen was updated - this is
     // where the command should be applied; the values in the screen have
@@ -1865,12 +2142,12 @@ struct tty_ctx {
     // The background colour used for clearing (erasing).
     bg: u32,
 
-    // The default colours and palette.
+    // The default colours and palette. style_ctx.defaults points at defaults (see
+    // screen_write_initctx), so a tty_ctx must not be moved after it is set up.
     defaults: grid_cell,
-    palette: *const colour_palette,
+    style_ctx: tty_style_ctx,
 
     // Containing region (usually window) offset and size.
-    bigger: i32,
     wox: u32,
     woy: u32,
     wsx: u32,
@@ -2035,6 +2312,10 @@ impl From<cmd_parse_input_flags> for AtomicCmdParseInputFlags {
     }
 }
 impl AtomicCmdParseInputFlags {
+    fn load(&self) -> cmd_parse_input_flags {
+        cmd_parse_input_flags::from_bits_retain(self.0.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
     fn intersects(&self, rhs: cmd_parse_input_flags) -> bool {
         cmd_parse_input_flags::from_bits(self.0.load(std::sync::atomic::Ordering::SeqCst))
             .unwrap()
@@ -2137,11 +2418,6 @@ struct cmd_entry {
 // Status line.
 const STATUS_LINES_LIMIT: usize = 5;
 #[repr(C)]
-struct status_line_entry {
-    expanded: *mut u8,
-    ranges: style_ranges,
-}
-#[repr(C)]
 struct status_line {
     timer: event,
 
@@ -2149,20 +2425,20 @@ struct status_line {
     active: *mut screen,
     references: c_int,
 
+    prompt_cx: u32,
+
     style: grid_cell,
-    entries: [status_line_entry; STATUS_LINES_LIMIT],
+    entries: [style_line_entry; STATUS_LINES_LIMIT],
 }
 
 /// Prompt type.
-const PROMPT_NTYPES: u32 = 4;
+const PROMPT_NTYPES: u32 = 2;
 #[repr(u32)]
-#[derive(Copy, Clone, Default, Eq, PartialEq, num_enum::TryFromPrimitive)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, num_enum::TryFromPrimitive)]
 enum prompt_type {
     #[default]
     PROMPT_TYPE_COMMAND = 0,
     PROMPT_TYPE_SEARCH,
-    PROMPT_TYPE_TARGET,
-    PROMPT_TYPE_WINDOW_TARGET,
     PROMPT_TYPE_INVALID = 0xff,
 }
 
@@ -2193,42 +2469,62 @@ struct client_file {
 type client_files = rb_head<client_file>;
 RB_GENERATE!(client_files, client_file, entry, discr_entry, file_cmp);
 
-// Client window.
-#[repr(C)]
-struct client_window {
-    window: u32,
-    pane: *mut window_pane,
-
-    sx: u32,
-    sy: u32,
-
-    entry: rb_entry<client_window>,
-}
-type client_windows = rb_head<client_window>;
-RB_GENERATE!(
-    client_windows,
-    client_window,
-    entry,
-    discr_entry,
-    server_client_window_cmp
-);
-
-// Visible areas not obstructed by overlays.
-const OVERLAY_MAX_RANGES: usize = 3;
-#[repr(C)]
-struct overlay_ranges {
-    px: [u32; OVERLAY_MAX_RANGES],
-    nx: [u32; OVERLAY_MAX_RANGES],
+/// Visible range array element.
+#[derive(Copy, Clone)]
+struct visible_range {
+    /// Start.
+    px: u32,
+    /// Length.
+    nx: u32,
 }
 
-type prompt_input_cb = Option<unsafe fn(*mut client, NonNull<c_void>, *const u8, i32) -> i32>;
+/// Visible areas not obstructed. The ranges are in order from left to right.
+#[derive(Default, Clone)]
+struct visible_ranges {
+    ranges: Vec<visible_range>,
+}
+
+/// Client theme, this is worked out from the background colour if not reported by terminal.
+#[repr(i32)]
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum client_theme {
+    THEME_UNKNOWN,
+    THEME_LIGHT,
+    THEME_DARK,
+}
+
+/// What a prompt callback tells the prompt to do.
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum prompt_result {
+    /// Keep the prompt open.
+    PROMPT_CONTINUE,
+    /// Close the prompt.
+    PROMPT_CLOSE,
+}
+
+/// What a key did in a prompt (the result of status_prompt_key), and why the input callback is
+/// called.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum prompt_key_result {
+    /// The key is for the caller.
+    PROMPT_KEY_NOT_HANDLED,
+    /// The prompt used the key (the callback is called for each change of an incremental prompt).
+    PROMPT_KEY_HANDLED,
+    /// The prompt is closed (the callback is called with this when the input is done).
+    PROMPT_KEY_CLOSE,
+    /// A movement key in an incremental prompt.
+    PROMPT_KEY_MOVE,
+}
+
+type prompt_input_cb =
+    Option<unsafe fn(*mut client, NonNull<c_void>, *const u8, prompt_key_result) -> prompt_result>;
 type prompt_free_cb = Option<unsafe fn(NonNull<c_void>)>;
 
 type overlay_check_cb =
-    Option<unsafe fn(*mut client, *mut c_void, u32, u32, u32, *mut overlay_ranges)>;
+    Option<unsafe fn(*mut client, *mut c_void, u32, u32, u32) -> *mut visible_ranges>;
 type overlay_mode_cb =
     Option<unsafe fn(*mut client, *mut c_void, *mut u32, *mut u32) -> *mut screen>;
-type overlay_draw_cb = Option<unsafe fn(*mut client, *mut c_void, *mut screen_redraw_ctx)>;
+type overlay_draw_cb = Option<unsafe fn(*mut client, *mut c_void)>;
 type overlay_key_cb = Option<unsafe fn(*mut client, *mut c_void, *mut key_event) -> i32>;
 type overlay_free_cb = Option<unsafe fn(*mut client, *mut c_void)>;
 type overlay_resize_cb = Option<unsafe fn(*mut client, *mut c_void)>;
@@ -2266,14 +2562,18 @@ bitflags::bitflags! {
         const CONTROL_NOOUTPUT   = 0x0004000000u64;
         const DEFAULTSOCKET      = 0x0008000000u64;
         const STARTSERVER        = 0x0010000000u64;
-        const REDRAWPANES        = 0x0020000000u64;
-        const NOFORK             = 0x0040000000u64;
-        const ACTIVEPANE         = 0x0080000000u64;
+        const REDRAWMENU         = 0x0020000000u64;
+        const NOFORK           = 0x0040000000u64;
+        const REDRAWSCROLLBARS   = 0x0080000000u64;
         const CONTROL_PAUSEAFTER = 0x0100000000u64;
         const CONTROL_WAITEXIT   = 0x0200000000u64;
         const WINDOWSIZECHANGED  = 0x0400000000u64;
-        const CLIPBOARDBUFFER    = 0x0800000000u64;
-        const BRACKETPASTING     = 0x1000000000u64;
+        const CONTROL_NEWLAYOUTS = 0x0800000000u64;
+        const BRACKETPASTING    = 0x1000000000u64;
+        const ASSUMEPASTING      = 0x2000000000u64;
+        const WRITE_ACK          = 0x4000000000u64;
+        const NO_DETACH_ON_DESTROY = 0x8000000000u64;
+        const CONTROL_DISCARD    = 0x10000000000u64;
     }
 }
 
@@ -2282,7 +2582,7 @@ const CLIENT_ALLREDRAWFLAGS: client_flag = client_flag::REDRAWWINDOW
     .union(client_flag::REDRAWSTATUSALWAYS)
     .union(client_flag::REDRAWBORDERS)
     .union(client_flag::REDRAWOVERLAY)
-    .union(client_flag::REDRAWPANES);
+    .union(client_flag::REDRAWMENU);
 const CLIENT_UNATTACHEDFLAGS: client_flag = client_flag::DEAD
     .union(client_flag::SUSPENDED)
     .union(client_flag::EXIT);
@@ -2290,6 +2590,9 @@ const CLIENT_NODETACHFLAGS: client_flag = client_flag::DEAD.union(client_flag::E
 const CLIENT_NOSIZEFLAGS: client_flag = client_flag::DEAD
     .union(client_flag::SUSPENDED)
     .union(client_flag::EXIT);
+
+/// Maximum time to be pasting.
+const CLIENT_PASTE_TIME_LIMIT: time_t = 5;
 
 bitflags::bitflags! {
     #[repr(transparent)]
@@ -2300,6 +2603,14 @@ bitflags::bitflags! {
         const PROMPT_INCREMENTAL = 0x4;
         const PROMPT_NOFORMAT = 0x8;
         const PROMPT_KEY = 0x10;
+        const PROMPT_ACCEPT = 0x20;
+        const PROMPT_QUOTENEXT = 0x40;
+        const PROMPT_BSPACE_EXIT = 0x80;
+        const PROMPT_NOFREEZE = 0x100;
+        const PROMPT_COMMANDMODE = 0x200;
+        const PROMPT_ISPANE = 0x400;
+        const PROMPT_ISMODE = 0x800;
+        const PROMPT_EDITARROWS = 0x1000;
     }
 }
 
@@ -2308,9 +2619,8 @@ impl_tailq_entry!(client, entry, tailq_entry<client>);
 struct client {
     name: *const u8,
     peer: *mut tmuxpeer,
+    user: *const u8,
     queue: *mut cmdq_list,
-
-    windows: client_windows,
 
     control_state: *mut control_state,
     pause_age: c_uint,
@@ -2323,6 +2633,7 @@ struct client {
 
     creation_time: timeval,
     activity_time: timeval,
+    last_activity_time: timeval,
 
     environ: *mut environ,
     jobs: *mut format_job_tree,
@@ -2330,9 +2641,11 @@ struct client {
     title: *mut u8,
     path: *mut u8,
     cwd: *const u8,
+    progress_bar: progress_bar,
 
     term_name: *mut u8,
     term_features: c_int,
+    term_nofeatures: c_int,
     term_type: *mut u8,
     term_caps: *mut *mut u8,
     term_ncaps: c_uint,
@@ -2344,13 +2657,26 @@ struct client {
     discarded: usize,
     redraw: usize,
 
+    /// The cached scene of the window the client draws (see `screen_redraw.rs`).
+    redraw_scene: Option<Box<redraw_scene>>,
+
     repeat_timer: event,
 
     click_timer: event,
+    click_loc: c_int,
+    click_wp: c_int,
+
+    exit_timer: event,
     click_button: c_uint,
     click_event: mouse_event,
 
     status: status_line,
+    cycle_timer: event,
+    theme: client_theme,
+    /// The terminal colour for each theme colour, 8 (default) if none.
+    theme_colours: [i32; COLOUR_THEME_COUNT],
+
+    input_requests: tailq_head<input_request>,
 
     flags: client_flag,
 
@@ -2360,28 +2686,15 @@ struct client {
     exit_message: *mut u8,
 
     keytable: *mut key_table,
-
-    redraw_panes: u64,
+    last_key: key_code,
+    paste_time: time_t,
 
     message_ignore_keys: c_int,
     message_ignore_styles: c_int,
     message_string: *mut u8,
     message_timer: event,
 
-    prompt_string: *mut u8,
-    prompt_buffer: *mut utf8_data,
-    prompt_last: *mut u8,
-    prompt_index: usize,
-    prompt_inputcb: prompt_input_cb,
-    prompt_freecb: prompt_free_cb,
-    prompt_data: *mut c_void,
-    prompt_hindex: [c_uint; 4],
-    prompt_mode: prompt_mode,
-    prompt_saved: *mut utf8_data,
-
-    prompt_flags: prompt_flags,
-    prompt_type: prompt_type,
-    prompt_cursor: c_int,
+    prompt: *mut prompt,
 
     session: *mut session,
     last_session: *mut session,
@@ -2402,24 +2715,39 @@ struct client {
     overlay_timer: event,
 
     files: client_files,
-
-    clipboard_panes: *mut c_uint,
-    clipboard_npanes: c_uint,
+    source_file_depth: c_uint,
 
     // #[entry]
     entry: tailq_entry<client>,
 }
 type clients = tailq_head<client>;
 
-/// Control mode subscription type.
+/// Monitor.
 #[repr(i32)]
-enum control_sub_type {
-    CONTROL_SUB_SESSION,
-    CONTROL_SUB_PANE,
-    CONTROL_SUB_ALL_PANES,
-    CONTROL_SUB_WINDOW,
-    CONTROL_SUB_ALL_WINDOWS,
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum monitor_type {
+    MONITOR_SESSION,
+    MONITOR_PANE,
+    MONITOR_ALL_PANES,
+    MONITOR_WINDOW,
+    MONITOR_ALL_WINDOWS,
 }
+/// Report the first value of a subscription as a change.
+const MONITOR_NOTIFY_INITIAL: u32 = 0x1;
+/// Report only a value that is true.
+const MONITOR_NOTIFY_TRUE: u32 = 0x2;
+#[repr(C)]
+struct monitor_change {
+    name: *const u8,
+    value: *const u8,
+    last: *const u8,
+
+    c: *mut client,
+    s: *mut session,
+    wl: *mut winlink,
+    wp: *mut window_pane,
+}
+type monitor_cb = unsafe fn(*mut monitor_change, *mut c_void);
 
 const KEY_BINDING_REPEAT: i32 = 0x1;
 
@@ -2429,6 +2757,8 @@ struct key_binding {
     key: key_code,
     cmdlist: *mut cmd_list,
     note: *mut u8,
+    /// The name of the table which has the binding (the table owns it).
+    tablename: *const u8,
 
     flags: i32,
 
@@ -2484,6 +2814,7 @@ const OPTIONS_TABLE_PANE: i32 = 0x8;
 const OPTIONS_TABLE_IS_ARRAY: i32 = 0x1;
 const OPTIONS_TABLE_IS_HOOK: i32 = 0x2;
 const OPTIONS_TABLE_IS_STYLE: i32 = 0x4;
+const OPTIONS_TABLE_IS_COLOUR: i32 = 0x8;
 
 unsafe impl Sync for options_table_entry {}
 
@@ -2566,6 +2897,11 @@ bitflags::bitflags! {
         const SPAWN_FULLSIZE = 0x20;
         const SPAWN_EMPTY = 0x40;
         const SPAWN_ZOOM = 0x80;
+        const SPAWN_FLOATING = 0x100;
+        const SPAWN_HORIZONTAL = 0x200;
+        const SPAWN_SPLIT = 0x400;
+        const SPAWN_MODAL = 0x800;
+        const SPAWN_FLOATOVERZOOM = 0x1000;
     }
 }
 
@@ -2602,14 +2938,6 @@ struct spawn_context {
     flags: spawn_flags,
 }
 
-/// Mode tree sort order.
-#[repr(C)]
-#[derive(Default)]
-struct mode_tree_sort_criteria {
-    field: u32,
-    reversed: bool,
-}
-
 const WINDOW_MINIMUM: u32 = PANE_MINIMUM;
 const WINDOW_MAXIMUM: u32 = 10_000;
 
@@ -2621,13 +2949,6 @@ enum exit_type {
     CLIENT_EXIT_DETACH,
 }
 
-#[repr(i32)]
-#[derive(Copy, Clone, Eq, PartialEq)]
-enum prompt_mode {
-    PROMPT_ENTRY,
-    PROMPT_COMMAND,
-}
-
 bitflags::bitflags! {
     #[repr(transparent)]
     #[derive(Copy, Clone, Default, Eq, PartialEq)]
@@ -2636,6 +2957,7 @@ bitflags::bitflags! {
         const JOB_KEEPWRITE = 2;
         const JOB_PTY = 4;
         const JOB_DEFAULTSHELL = 8;
+        const JOB_SHOWSTDERR = 0x10;
     }
 }
 

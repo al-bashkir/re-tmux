@@ -22,7 +22,7 @@ pub fn attributes_tostring(attr: grid_attr) -> Cow<'static, str> {
     }
 
     Cow::Owned(format!(
-        "{}{}{}{}{}{}{}{}{}{}{}{}{}{}",
+        "{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}",
         if attr.intersects(grid_attr::GRID_ATTR_CHARSET) { "acs," } else { "" },
         if attr.intersects(grid_attr::GRID_ATTR_BRIGHT) { "bright," } else { "" },
         if attr.intersects(grid_attr::GRID_ATTR_DIM ) { "dim," } else { "" },
@@ -37,6 +37,7 @@ pub fn attributes_tostring(attr: grid_attr) -> Cow<'static, str> {
         if attr.intersects(grid_attr::GRID_ATTR_UNDERSCORE_4) { "dotted-underscore," } else { "" },
         if attr.intersects(grid_attr::GRID_ATTR_UNDERSCORE_5) { "dashed-underscore," } else { "" },
         if attr.intersects(grid_attr::GRID_ATTR_OVERLINE) { "overline," } else { "" },
+        if attr.intersects(grid_attr::GRID_ATTR_NOATTR) { "noattr," } else { "" },
     ))
 }
 

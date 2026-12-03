@@ -1,3 +1,6 @@
+// Cargo reads build script directives from stdout, so println! is right here.
+#![allow(clippy::disallowed_macros)]
+
 fn main() {
     println!("cargo::rerun-if-changed=src/cmd_parse.lalrpop");
     lalrpop::process_root().unwrap();

@@ -108,11 +108,14 @@ pub unsafe fn cmd_pipe_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
         // Fork the child.
         sigfillset(&raw mut set);
         sigprocmask(SIG_BLOCK, &raw const set, &raw mut oldset);
-        match libc::fork() {
+        (*wp).pipe_pid = libc::fork();
+        match (*wp).pipe_pid {
             -1 => {
                 sigprocmask(SIG_SETMASK, &raw const oldset, null_mut());
                 cmdq_error!(item, "fork error: {}", strerror(errno!()));
 
+                close(pipe_fd[0]);
+                close(pipe_fd[1]);
                 free_(cmd);
                 cmd_retval::CMD_RETURN_ERROR
             }
@@ -120,6 +123,10 @@ pub unsafe fn cmd_pipe_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
                 proc_clear_signals(SERVER_PROC, 1);
                 sigprocmask(SIG_SETMASK, &oldset, null_mut());
                 close(pipe_fd[0]);
+
+                if libc::setpgid(0, 0) == -1 {
+                    _exit(1);
+                }
 
                 let null_fd = open(_PATH_DEVNULL, O_WRONLY, 0);
                 #[expect(clippy::collapsible_else_if)]

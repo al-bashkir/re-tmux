@@ -20,7 +20,7 @@ use crate::compat::getopt::{OPTARG, OPTIND, getopt};
 use crate::compat::{S_ISDIR, fdforkpty::getptmfd, getprogname::getprogname};
 use crate::libc::{
     CLOCK_MONOTONIC, CLOCK_REALTIME, CODESET, EEXIST, F_GETFL, F_SETFL, LC_CTYPE, LC_TIME,
-    O_NONBLOCK, S_IRWXO, S_IRWXU, X_OK, access, clock_gettime, fcntl, getpwuid, getuid, lstat,
+    O_NONBLOCK, S_IRWXU, X_OK, access, clock_gettime, fcntl, getpwuid, getuid, lstat,
     mkdir, nl_langinfo, setlocale, stat, strchr, strcspn, strerror, strncmp, strrchr, timespec,
 };
 use crate::*;
@@ -42,11 +42,14 @@ pub static mut PTM_FD: c_int = -1;
 
 pub static mut SHELL_COMMAND: *mut u8 = null_mut();
 
-pub fn usage() -> ! {
-    eprintln!(
-        "usage: tmux-rs [-2CDlNuVv] [-c shell-command] [-f file] [-L socket-name]\n               [-S socket-path] [-T features] [command [flags]]\n"
-    );
-    std::process::exit(1)
+pub fn usage(status: i32) -> ! {
+    let text = "usage: tmux-rs [-2CDhlNuVv] [-c shell-command] [-f file] [-L socket-name]\n               [-S socket-path] [-T features] [command [flags]]";
+    if status != 0 {
+        c_eprintln!("{text}");
+    } else {
+        c_println!("{text}");
+    }
+    std::process::exit(status)
 }
 
 unsafe fn getshell() -> Cow<'static, CStr> {
@@ -155,7 +158,7 @@ unsafe fn expand_path(path: *const u8, home: Option<&CStr>) -> Option<CString> {
     }
 }
 
-unsafe fn expand_paths(s: &str, paths: &mut Vec<CString>, ignore_errors: i32) {
+unsafe fn expand_paths(s: &str, paths: &mut Vec<CString>, no_realpath: bool) {
     unsafe {
         let home = find_home();
         let mut path: CString;
@@ -176,22 +179,22 @@ unsafe fn expand_paths(s: &str, paths: &mut Vec<CString>, ignore_errors: i32) {
                 continue;
             };
 
-            match PathBuf::from(cstr_to_os(expanded.as_ptr().cast())).canonicalize() {
-                Ok(resolved) => {
-                    path = CString::new(std::os::unix::ffi::OsStringExt::into_vec(resolved.into_os_string())).unwrap();
-                    // free_(expanded);
-                }
-                Err(_) => {
-                    log_debug!(
-                        "{func}: realpath(\"{}\") failed: {}",
-                        expanded.to_string_lossy(),
-                        strerror(errno!()),
-                    );
-                    if ignore_errors != 0 {
+            if no_realpath {
+                path = expanded;
+            } else {
+                match PathBuf::from(cstr_to_os(expanded.as_ptr().cast())).canonicalize() {
+                    Ok(resolved) => {
+                        path = CString::new(std::os::unix::ffi::OsStringExt::into_vec(resolved.into_os_string())).unwrap();
                         // free_(expanded);
+                    }
+                    Err(_) => {
+                        log_debug!(
+                            "{func}: realpath(\"{}\") failed: {}",
+                            expanded.to_string_lossy(),
+                            strerror(errno!()),
+                        );
                         continue;
                     }
-                    path = expanded;
                 }
             }
 
@@ -220,7 +223,7 @@ unsafe fn make_label(mut label: *const u8, cause: *mut *mut u8) -> *const u8 {
             }
             let uid = getuid();
 
-            expand_paths(TMUX_SOCK, &mut paths, 1);
+            expand_paths(TMUX_SOCK, &mut paths, false);
             if paths.is_empty() {
                 *cause = format_nul!("no suitable socket path");
                 return null_mut();
@@ -250,7 +253,7 @@ unsafe fn make_label(mut label: *const u8, cause: *mut *mut u8) -> *const u8 {
                 *cause = format_nul!("{} is not a directory", _s(base));
                 break 'fail;
             }
-            if sb.st_uid != uid || (sb.st_mode & S_IRWXO) != 0 {
+            if sb.st_uid != uid || (sb.st_mode & TMUX_SOCK_PERM) != 0 {
                 *cause = format_nul!("directory {} has unsafe permissions", _s(base));
                 break 'fail;
             }
@@ -309,6 +312,38 @@ pub unsafe fn get_timer() -> u64 {
     }
 }
 
+/// Clean a name or title: None if it is not valid UTF-8, otherwise the non-printable characters
+/// are escaped (so no C0 characters get through). A name from a program (`untrusted`) has every
+/// `#(` changed to `_(`: it runs a command; `#[` is a style and is useful. An empty name is a name.
+pub unsafe fn clean_name(name: *const u8, untrusted: bool) -> Option<String> {
+    unsafe {
+        if !utf8_isvalid(name) {
+            return None;
+        }
+        let mut copy = std::slice::from_raw_parts(name, strlen(name)).to_vec();
+        if untrusted {
+            for i in 0..copy.len() {
+                if copy[i] == b'#' && copy.get(i + 1) == Some(&b'(') {
+                    copy[i] = b'_';
+                }
+            }
+        }
+        copy.push(b'\0');
+        let new_name = utf8_stravis_(
+            copy.as_ptr(),
+            vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE | vis_flags::VIS_TAB | vis_flags::VIS_NL,
+        );
+        Some(String::from_utf8_lossy(&new_name).into_owned())
+    }
+}
+
+/// Check a name given by a command: reject it if it is not valid UTF-8 (an empty name is
+/// allowed). Other characters that `clean_name` would change (for example with `utf8_stravis`)
+/// are allowed and fixed silently.
+pub unsafe fn check_name(name: *const u8) -> bool {
+    unsafe { utf8_isvalid(name) }
+}
+
 pub fn find_cwd() -> Option<PathBuf> {
     let cwd = std::env::current_dir().ok()?;
 
@@ -358,10 +393,12 @@ pub fn getversion() -> &'static str {
 /// This code is work in progress. There is no guarantee that the code is safe.
 /// This function should only be called by the tmux binary crate to start tmux.
 pub unsafe fn tmux_main(mut argc: i32, mut argv: *mut *mut u8, _env: *mut *mut u8) {
-    std::panic::set_hook(Box::new(|_panic_info| {
-        let backtrace = std::backtrace::Backtrace::capture();
-        let err_str = format!("{backtrace:#?}");
-        _ = std::fs::write("client-panic.txt", err_str);
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic_info| {
+        // Keep the "panicked at" message on stderr, or client panics are silent.
+        default_hook(panic_info);
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        _ = std::fs::write("client-panic.txt", format!("{panic_info}\n{backtrace:#?}"));
     }));
 
     unsafe {
@@ -377,12 +414,12 @@ pub unsafe fn tmux_main(mut argc: i32, mut argv: *mut *mut u8, _env: *mut *mut u
             && setlocale(LC_CTYPE, c!("C.UTF-8")).is_null()
         {
             if setlocale(LC_CTYPE, c!("")).is_null() {
-                eprintln!("invalid LC_ALL, LC_CTYPE or LANG");
+                c_eprintln!("invalid LC_ALL, LC_CTYPE or LANG");
                 std::process::exit(1);
             }
             let s: *mut u8 = nl_langinfo(CODESET).cast();
             if !strcaseeq_(s, "UTF-8") && !strcaseeq_(s, "UTF8") {
-                eprintln!("need UTF-8 locale (LC_CTYPE) but have {}", _s(s));
+                c_eprintln!("need UTF-8 locale (LC_CTYPE) but have {}", _s(s));
                 std::process::exit(1);
             }
         }
@@ -411,11 +448,11 @@ pub unsafe fn tmux_main(mut argc: i32, mut argv: *mut *mut u8, _env: *mut *mut u
                 cwd.to_string_lossy()
             );
         }
-        expand_paths(TMUX_CONF, &mut CFG_FILES.lock().unwrap(), 1);
+        expand_paths(TMUX_CONF, &mut CFG_FILES.lock().unwrap(), true);
 
-        while let Some(opt) = getopt(argc, argv.cast(), c!("2c:CDdf:lL:NqS:T:uUvV")) {
+        while let Some(opt) = getopt(argc, argv.cast(), c!("2c:CDdf:hlL:NqS:T:uUvV")) {
             match opt {
-                b'2' => tty_add_features(&raw mut feat, "256", c!(":,")),
+                b'2' => tty_parse_features("256", c!(":,"), &raw mut feat, null_mut()),
                 b'c' => SHELL_COMMAND = OPTARG.cast(),
                 b'D' => flags |= client_flag::NOFORK,
                 b'C' => {
@@ -436,8 +473,9 @@ pub unsafe fn tmux_main(mut argc: i32, mut argv: *mut *mut u8, _env: *mut *mut u
                         .push(CStr::from_ptr(OPTARG.cast()).to_owned());
                     CFG_QUIET.store(false, atomic::Ordering::Relaxed);
                 }
+                b'h' => usage(0),
                 b'V' => {
-                    println!("tmux-rs {}", getversion());
+                    c_println!("tmux-rs {}", getversion());
                     std::process::exit(0);
                 }
                 b'l' => flags |= client_flag::LOGIN,
@@ -451,25 +489,30 @@ pub unsafe fn tmux_main(mut argc: i32, mut argv: *mut *mut u8, _env: *mut *mut u
                     free(path as _);
                     path = xstrdup(OPTARG.cast()).cast().as_ptr();
                 }
-                b'T' => tty_add_features(&raw mut feat, &cstr_to_str(OPTARG.cast()), c!(":,")),
+                b'T' => tty_parse_features(
+                    &cstr_to_str(OPTARG.cast()),
+                    c!(":,"),
+                    &raw mut feat,
+                    null_mut(),
+                ),
                 b'u' => flags |= client_flag::UTF8,
                 b'v' => log_add_level(),
-                _ => usage(),
+                _ => usage(1),
             }
         }
         argc -= OPTIND;
         argv = argv.add(OPTIND as usize);
 
         if !SHELL_COMMAND.is_null() && argc != 0 {
-            usage();
+            usage(1);
         }
         if flags.intersects(client_flag::NOFORK) && argc != 0 {
-            usage();
+            usage(1);
         }
 
         PTM_FD = getptmfd();
         if PTM_FD == -1 {
-            eprintln!("getptmfd failed!");
+            c_eprintln!("getptmfd failed!");
             std::process::exit(1);
         }
 
@@ -560,7 +603,7 @@ pub unsafe fn tmux_main(mut argc: i32, mut argv: *mut *mut u8, _env: *mut *mut u
             path = make_label(label.cast(), &raw mut cause);
             if path.is_null() {
                 if !cause.is_null() {
-                    eprintln!("{}", _s(cause));
+                    c_eprintln!("{}", _s(cause));
                     free(cause as _);
                 }
                 std::process::exit(1);
@@ -572,5 +615,78 @@ pub unsafe fn tmux_main(mut argc: i32, mut argv: *mut *mut u8, _env: *mut *mut u
 
         // Pass control to the client.
         std::process::exit(client_main(osdep_event_init(), argc, argv, flags, feat))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn clean(name: &[u8], untrusted: bool) -> Option<String> {
+        let mut name = name.to_vec();
+        name.push(b'\0');
+        // SAFETY: name is a NUL terminated string.
+        unsafe { clean_name(name.as_ptr(), untrusted) }
+    }
+
+    // : and . are allowed in every name; # is kept unless it starts #( in an untrusted name.
+    #[test]
+    fn clean_name_keeps_colon_and_dot() {
+        for untrusted in [false, true] {
+            assert_eq!(clean(b"abc", untrusted), Some("abc".into()));
+            assert_eq!(clean(b"a#b:c.d", untrusted), Some("a#b:c.d".into()));
+            assert_eq!(clean(b"a\\b", untrusted), Some("a\\\\b".into()));
+        }
+    }
+
+    // Only #( is changed in an untrusted name: it runs a command. #[ is a style, #{ is not
+    // expanded again, and a # before another # is not a start.
+    #[test]
+    fn clean_name_changes_only_a_hash_before_a_parenthesis() {
+        assert_eq!(clean(b"a#(b)", true), Some("a_(b)".into()));
+        assert_eq!(clean(b"#(", true), Some("_(".into()));
+        assert_eq!(clean(b"a#[fg=red]b", true), Some("a#[fg=red]b".into()));
+        assert_eq!(clean(b"a#{b}", true), Some("a#{b}".into()));
+        assert_eq!(clean(b"a##(b)", true), Some("a#_(b)".into()));
+        assert_eq!(clean(b"a#", true), Some("a#".into()));
+        assert_eq!(clean(b"a#(b)", false), Some("a#(b)".into()));
+        assert_eq!(clean(b"a#(b:c)", true), Some("a_(b:c)".into()));
+    }
+
+    // utf8_isvalid does not take C0 characters or DEL (no escape sequences in a name).
+    #[test]
+    fn clean_name_refuses_control_characters() {
+        for bad in [&b"a\x01b"[..], b"a\tb", b"a\nb", b"a\x1b[31mb", b"a\x7fb"] {
+            assert_eq!(clean(bad, false), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn clean_name_refuses_invalid_utf8() {
+        assert_eq!(clean(b"a\xffb", false), None);
+        assert_eq!(clean(b"a\xc3", false), None);
+        assert_eq!(clean(b"\xed\xa0\x80", false), None);
+    }
+
+    fn check(name: &[u8]) -> bool {
+        let mut name = name.to_vec();
+        name.push(b'\0');
+        // SAFETY: name is a NUL terminated string.
+        unsafe { check_name(name.as_ptr()) }
+    }
+
+    #[test]
+    fn check_name_refuses_only_invalid_names() {
+        assert!(check(b"abc"));
+        assert!(check(b"a#b"));
+        assert!(check(b"a:b.c"));
+        assert!(check(b""));
+        assert!(!check(b"a\xffb"));
+        assert!(!check(b"a\tb"));
+    }
+
+    #[test]
+    fn clean_name_of_nothing_is_nothing() {
+        assert_eq!(clean(b"", true), Some(String::new()));
     }
 }

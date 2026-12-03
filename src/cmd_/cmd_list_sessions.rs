@@ -11,15 +11,14 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::compat::tree::rb_foreach;
 use crate::*;
 
 pub static CMD_LIST_SESSIONS_ENTRY: cmd_entry = cmd_entry {
     name: "list-sessions",
     alias: Some("ls"),
 
-    args: args_parse::new("F:f:", 0, 0, None),
-    usage: "[-F format] [-f filter]",
+    args: args_parse::new("F:f:O:r", 0, 0, None),
+    usage: "[-r] [-F format] [-f filter] [-O order]",
 
     flags: cmd_flag::CMD_AFTERHOOK,
     exec: cmd_list_sessions_exec,
@@ -34,6 +33,7 @@ const LIST_SESSIONS_TEMPLATE: *const u8 = c!(
 unsafe fn cmd_list_sessions_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
     unsafe {
         let args = cmd_get_args(self_);
+        let c = cmdq_get_client(item);
 
         let mut template = args_get(args, b'F');
         if template.is_null() {
@@ -41,7 +41,11 @@ unsafe fn cmd_list_sessions_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
         }
         let filter = args_get(args, b'f');
 
-        for (n, s) in rb_foreach(&raw mut SESSIONS).enumerate() {
+        let Some(sort_crit) = sort_criteria_from_args_checked(args, item) else {
+            return cmd_retval::CMD_RETURN_ERROR;
+        };
+
+        for (n, s) in sort_get_sessions(&sort_crit).into_iter().enumerate() {
             let ft = format_create(
                 cmdq_get_client(item),
                 item,
@@ -49,7 +53,7 @@ unsafe fn cmd_list_sessions_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
                 format_flags::empty(),
             );
             format_add!(ft, "line", "{n}");
-            format_defaults(ft, null_mut(), Some(s), None, None);
+            format_defaults(ft, c, NonNull::new(s), None, None);
 
             let flag;
             if !filter.is_null() {

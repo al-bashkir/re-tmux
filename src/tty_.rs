@@ -79,6 +79,7 @@ pub unsafe fn tty_init(tty: *mut tty, c: *mut client) -> i32 {
         (*tty).ccolour = -1;
         (*tty).fg = -1;
         (*tty).bg = -1;
+        (*tty).mouse_last_pane = -1;
 
         if libc::tcgetattr((*c).fd, &raw mut (*tty).tio) != 0 {
             return -1;
@@ -111,6 +112,15 @@ pub unsafe fn tty_resize(tty: *mut tty) {
                 ypixel = 0;
             } else {
                 ypixel = ws.ws_ypixel as u32 / sy;
+            }
+
+            if (xpixel == 0 || ypixel == 0)
+                && !(*tty).out.is_null()
+                && !(*tty).flags.intersects(tty_flags::TTY_WINSIZEQUERY)
+                && (*(*tty).term).flags.intersects(term_flags::TERM_VT100LIKE)
+            {
+                tty_puts_(tty, b"\x1b[18t\x1b[14t");
+                (*tty).flags |= tty_flags::TTY_WINSIZEQUERY;
             }
         } else {
             sx = 80;
@@ -259,7 +269,6 @@ pub unsafe fn tty_open(tty: *mut tty, cause: *mut *mut u8) -> i32 {
             (*c).term_name,
             (*c).term_caps,
             (*c).term_ncaps,
-            &raw mut (*c).term_features,
             cause,
         );
         if (*tty).term.is_null() {
@@ -298,6 +307,16 @@ pub unsafe fn tty_open(tty: *mut tty, cause: *mut *mut u8) -> i32 {
         }
 
         evtimer_set(
+            &raw mut (*tty).clipboard_timer,
+            tty_clipboard_query_callback,
+            NonNull::new_unchecked(tty),
+        );
+        evtimer_set(
+            &raw mut (*tty).start_timer,
+            tty_start_timer_callback,
+            NonNull::new_unchecked(tty),
+        );
+        evtimer_set(
             &raw mut (*tty).timer,
             tty_timer_callback,
             NonNull::new_unchecked(tty),
@@ -320,13 +339,29 @@ pub unsafe extern "C-unwind" fn tty_start_timer_callback(
         let c = (*tty).client;
 
         log_debug!("{}: start timer fired", _s((*c).name));
-        if (*tty)
+        if !(*tty)
             .flags
             .intersects(tty_flags::TTY_HAVEDA | tty_flags::TTY_HAVEDA2 | tty_flags::TTY_HAVEXDA)
         {
             tty_update_features(tty);
         }
         (*tty).flags |= TTY_ALL_REQUEST_FLAGS;
+
+        (*tty).flags &= !(tty_flags::TTY_WAITBG | tty_flags::TTY_WAITFG);
+    }
+}
+
+unsafe fn tty_start_start_timer(tty: *mut tty) {
+    unsafe {
+        let c = (*tty).client;
+        let tv = libc::timeval {
+            tv_sec: TTY_QUERY_TIMEOUT as i64,
+            tv_usec: 0,
+        };
+
+        log_debug!("{}: start timer started", _s((*c).name));
+        evtimer_del(&raw mut (*tty).start_timer);
+        evtimer_add(&raw mut (*tty).start_timer, &raw const tv);
     }
 }
 
@@ -334,10 +369,6 @@ pub unsafe fn tty_start_tty(tty: *mut tty) {
     unsafe {
         let c = (*tty).client;
         let mut tio: libc::termios = zeroed();
-        let tv = libc::timeval {
-            tv_sec: TTY_QUERY_TIMEOUT as i64,
-            tv_usec: 0,
-        };
 
         setblocking((*c).fd, 0);
         event_add(&raw mut (*tty).event_in, null_mut());
@@ -367,10 +398,37 @@ pub unsafe fn tty_start_tty(tty: *mut tty) {
             libc::tcflush((*c).fd, libc::TCOFLUSH);
         }
 
-        tty_putcode(tty, tty_code_code::TTYC_SMCUP);
-
+        if options_get_number_(GLOBAL_OPTIONS, "clear-on-attach") != 0 {
+            tty_putcode(tty, tty_code_code::TTYC_SMCUP);
+            tty_putcode(tty, tty_code_code::TTYC_CLEAR);
+        } else {
+            tty_putcode_ii(
+                tty,
+                tty_code_code::TTYC_CSR,
+                0,
+                (*tty).sy.wrapping_sub(1) as i32,
+            );
+            tty_putcode_ii(
+                tty,
+                tty_code_code::TTYC_CUP,
+                0,
+                (*tty).sy.wrapping_sub(1) as i32,
+            );
+            if tty_term_has((*tty).term, tty_code_code::TTYC_INDN) {
+                tty_putcode_i(
+                    tty,
+                    tty_code_code::TTYC_INDN,
+                    (*tty).sy.wrapping_add(1) as i32,
+                );
+            } else if tty_term_has((*tty).term, tty_code_code::TTYC_IND) {
+                for _ in 0..(*tty).sy.wrapping_add(1) {
+                    tty_putcode(tty, tty_code_code::TTYC_IND);
+                }
+            } else {
+                tty_putcode(tty, tty_code_code::TTYC_CLEAR);
+            }
+        }
         tty_putcode(tty, tty_code_code::TTYC_SMKX);
-        tty_putcode(tty, tty_code_code::TTYC_CLEAR);
 
         if tty_acs_needed(tty) {
             // log_debug("%s: using capabilities for ACS", (*c).name);
@@ -388,12 +446,12 @@ pub unsafe fn tty_start_tty(tty: *mut tty) {
             tty_putcode(tty, tty_code_code::TTYC_ENBP);
         }
 
-        evtimer_set(
-            &raw mut (*tty).start_timer,
-            tty_start_timer_callback,
-            NonNull::new_unchecked(tty),
-        );
-        evtimer_add(&raw mut (*tty).start_timer, &raw const tv);
+        if (*(*tty).term).flags.intersects(term_flags::TERM_VT100LIKE) {
+            // Subscribe to theme changes and request theme now.
+            tty_puts(tty, c!("\x1b[?2031h\x1b[?996n"));
+        }
+
+        tty_start_start_timer(tty);
 
         (*tty).flags |= tty_flags::TTY_STARTED;
         tty_invalidate(tty);
@@ -415,7 +473,6 @@ pub unsafe fn tty_send_requests(tty: *mut tty) {
         }
 
         if (*(*tty).term).flags.intersects(term_flags::TERM_VT100LIKE) {
-            // TODO I think the original C code has a bug and it should be as follows, double check
             if !(*tty).flags.intersects(tty_flags::TTY_HAVEDA) {
                 tty_puts(tty, c!("\x1b[c"));
             }
@@ -425,8 +482,11 @@ pub unsafe fn tty_send_requests(tty: *mut tty) {
             if !(*tty).flags.intersects(tty_flags::TTY_HAVEXDA) {
                 tty_puts(tty, c!("\x1b[>q"));
             }
-            tty_puts(tty, c!("\x1b]10;?\x1b\\"));
-            tty_puts(tty, c!("\x1b]11;?\x1b\\"));
+            if !(*tty).flags.intersects(tty_flags::TTY_HAVESYNC) {
+                tty_puts(tty, c!("\x1b[?2026$p"));
+            }
+            tty_puts(tty, c!("\x1b]10;?\x1b\\\x1b]11;?\x1b\\"));
+            (*tty).flags |= tty_flags::TTY_WAITBG | tty_flags::TTY_WAITFG;
         } else {
             (*tty).flags |= TTY_ALL_REQUEST_FLAGS;
         }
@@ -434,23 +494,37 @@ pub unsafe fn tty_send_requests(tty: *mut tty) {
     }
 }
 
-pub unsafe fn tty_repeat_requests(tty: *mut tty) {
+pub unsafe fn tty_repeat_requests(tty: *mut tty, force: bool) {
     unsafe {
+        let c = (*tty).client;
         let t = libc::time(null_mut());
+        let n = t.wrapping_sub((*tty).last_requests) as u32;
 
         if !(*tty).flags.intersects(tty_flags::TTY_STARTED) {
             return;
         }
 
-        if t - (*tty).last_requests <= TTY_REQUEST_LIMIT as i64 {
+        if !force && n <= TTY_REQUEST_LIMIT as u32 {
+            log_debug!(
+                "{}: not repeating requests ({} seconds)",
+                _s((*c).name),
+                n
+            );
             return;
         }
+        log_debug!(
+            "{}: {}repeating requests ({} seconds)",
+            _s((*c).name),
+            if force { "(force) " } else { "" },
+            n
+        );
         (*tty).last_requests = t;
 
         if (*(*tty).term).flags.intersects(term_flags::TERM_VT100LIKE) {
-            tty_puts(tty, c!("\x1b]10;?\x1b\\"));
-            tty_puts(tty, c!("\x1b]11;?\x1b\\"));
+            tty_puts(tty, c!("\x1b]10;?\x1b\\\x1b]11;?\x1b\\"));
+            (*tty).flags |= tty_flags::TTY_WAITBG | tty_flags::TTY_WAITFG;
         }
+        tty_start_start_timer(tty);
     }
 }
 
@@ -465,6 +539,7 @@ pub unsafe fn tty_stop_tty(tty: *mut tty) {
         (*tty).flags &= !tty_flags::TTY_STARTED;
 
         evtimer_del(&raw mut (*tty).start_timer);
+        evtimer_del(&raw mut (*tty).clipboard_timer);
 
         event_del(&raw mut (*tty).timer);
         (*tty).flags &= !tty_flags::TTY_BLOCK;
@@ -496,7 +571,9 @@ pub unsafe fn tty_stop_tty(tty: *mut tty) {
         }
         tty_raw(tty, tty_term_string((*tty).term, tty_code_code::TTYC_SGR0));
         tty_raw(tty, tty_term_string((*tty).term, tty_code_code::TTYC_RMKX));
-        tty_raw(tty, tty_term_string((*tty).term, tty_code_code::TTYC_CLEAR));
+        if options_get_number_(GLOBAL_OPTIONS, "clear-on-attach") != 0 {
+            tty_raw(tty, tty_term_string((*tty).term, tty_code_code::TTYC_CLEAR));
+        }
         if (*tty).cstyle != screen_cursor_style::SCREEN_CURSOR_DEFAULT {
             if tty_term_has((*tty).term, tty_code_code::TTYC_SE) {
                 tty_raw(tty, tty_term_string((*tty).term, tty_code_code::TTYC_SE));
@@ -520,16 +597,22 @@ pub unsafe fn tty_stop_tty(tty: *mut tty) {
             tty_raw(tty, tty_term_string((*tty).term, tty_code_code::TTYC_DSBP));
         }
 
-        if (*(*tty).term).flags.intersects(term_flags::TERM_VT100LIKE) {
-            tty_raw(tty, b"\x1b[?7727l");
-        }
+        tty_raw(tty, tty_term_string((*tty).term, tty_code_code::TTYC_DSESC));
         tty_raw(tty, tty_term_string((*tty).term, tty_code_code::TTYC_DSFCS));
         tty_raw(tty, tty_term_string((*tty).term, tty_code_code::TTYC_DSEKS));
 
         if tty_use_margin(tty) {
             tty_raw(tty, tty_term_string((*tty).term, tty_code_code::TTYC_DSMG));
         }
-        tty_raw(tty, tty_term_string((*tty).term, tty_code_code::TTYC_RMCUP));
+        if options_get_number_(GLOBAL_OPTIONS, "clear-on-attach") != 0 {
+            tty_raw(tty, tty_term_string((*tty).term, tty_code_code::TTYC_RMCUP));
+        } else {
+            tty_raw(tty, tty_term_string((*tty).term, tty_code_code::TTYC_CLEAR));
+        }
+
+        if (*(*tty).term).flags.intersects(term_flags::TERM_VT100LIKE) {
+            tty_raw(tty, b"\x1b[?2031l");
+        }
 
         setblocking((*c).fd, 1);
     }
@@ -559,6 +642,8 @@ pub unsafe fn tty_close(tty: *mut tty) {
 pub unsafe fn tty_free(tty: *mut tty) {
     unsafe {
         tty_close(tty);
+
+        (*tty).r = None;
     }
 }
 
@@ -566,7 +651,7 @@ pub unsafe fn tty_update_features(tty: *mut tty) {
     unsafe {
         let c = (*tty).client;
 
-        if tty_apply_features((*tty).term, (*c).term_features) {
+        if tty_apply_features((*tty).term) {
             tty_term_apply_overrides((*tty).term);
         }
 
@@ -579,9 +664,7 @@ pub unsafe fn tty_update_features(tty: *mut tty) {
         if options_get_number_(GLOBAL_OPTIONS, "focus-events") != 0 {
             tty_puts_(tty, tty_term_string((*tty).term, tty_code_code::TTYC_ENFCS));
         }
-        if (*(*tty).term).flags.intersects(term_flags::TERM_VT100LIKE) {
-            tty_puts(tty, c!("\x1b[?7727h"));
-        }
+        tty_puts_(tty, tty_term_string((*tty).term, tty_code_code::TTYC_ENESC));
 
         // Features might have changed since the first draw during attach. For
         // example, this happens when DA responses are received.
@@ -675,7 +758,9 @@ pub unsafe fn tty_add(tty: *mut tty, buf: *const u8, len: usize) {
         if TTY_LOG_FD != -1 {
             libc::write(TTY_LOG_FD, buf.cast(), len);
         }
-        if (*tty).flags.intersects(tty_flags::TTY_STARTED) {
+        if (*tty).flags.intersects(tty_flags::TTY_STARTED)
+            && event_pending(&raw mut (*tty).event_out, EV_WRITE, null_mut()) == 0
+        {
             event_add(&raw mut (*tty).event_out, null_mut());
         }
     }
@@ -795,6 +880,14 @@ pub unsafe fn tty_set_title(tty: *mut tty, title: *const u8) {
     }
 }
 
+pub unsafe fn tty_set_progress_bar(tty: *mut tty, pb: *const progress_bar) {
+    unsafe {
+        if tty_term_has((*tty).term, tty_code_code::TTYC_SPB) {
+            tty_putcode_ii(tty, tty_code_code::TTYC_SPB, (*pb).state as i32, (*pb).progress);
+        }
+    }
+}
+
 pub unsafe fn tty_set_path(tty: *mut tty, title: *const u8) {
     unsafe {
         if !tty_term_has((*tty).term, tty_code_code::TTYC_SWD)
@@ -814,6 +907,7 @@ pub unsafe fn tty_force_cursor_colour(tty: *mut tty, mut c: i32) {
         let mut s: [u8; 13] = [0; 13];
 
         if c != -1 {
+            c = tty_map_theme_colour(tty, c);
             c = colour_force_rgb(c);
         }
         if c == (*tty).ccolour {
@@ -1066,7 +1160,7 @@ pub unsafe fn tty_window_offset1(
     unsafe {
         let c = (*tty).client;
         let w = (*(*(*c).session).curw).window;
-        let wp = server_client_get_pane(c);
+        let wp = (*w).active;
         let cx: u32;
         let cy: u32;
 
@@ -1105,8 +1199,8 @@ pub unsafe fn tty_window_offset1(
             *ox = 0;
             *oy = 0;
         } else {
-            cx = (*wp).xoff + (*(*wp).screen).cx;
-            cy = (*wp).yoff + (*(*wp).screen).cy;
+            cx = ((*wp).xoff as u32).wrapping_add((*(*wp).screen).cx);
+            cy = ((*wp).yoff as u32).wrapping_add((*(*wp).screen).cy);
 
             if cx < *sx {
                 *ox = 0;
@@ -1121,7 +1215,7 @@ pub unsafe fn tty_window_offset1(
             } else if cy > (*w).sy - *sy {
                 *oy = (*w).sy - *sy;
             } else {
-                *oy = cy - *sy / 2;
+                *oy = (cy - *sy).wrapping_add(1);
             }
         }
 
@@ -1218,12 +1312,18 @@ pub unsafe fn tty_redraw_region(tty: *mut tty, ctx: *const tty_ctx) {
 
         // If region is large, schedule a redraw.
         // In most cases this is likely to be followed by some more scrolling.
-        if tty_large_region(tty, ctx) {
-            log_debug!("tty_redraw_region: {} large redraw", _s((*c).name));
+        if tty_large_region(tty, ctx) || (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
+            log_debug!("tty_redraw_region: {} large region redraw", _s((*c).name));
             (*ctx).redraw_cb.unwrap()(ctx);
             return;
         }
 
+        log_debug!(
+            "tty_redraw_region: {} small region redraw ({}-{})",
+            _s((*c).name),
+            (*ctx).orupper,
+            (*ctx).orlower
+        );
         for i in (*ctx).orupper..=(*ctx).orlower {
             tty_draw_pane(tty, ctx, i);
         }
@@ -1244,7 +1344,7 @@ pub unsafe fn tty_is_visible(
         let xoff = (*ctx).rxoff + px;
         let yoff = (*ctx).ryoff + py;
 
-        if (*ctx).bigger == 0 {
+        if !(*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER) {
             true
         } else if xoff + nx <= (*ctx).wox
             || xoff >= (*ctx).wox + (*ctx).wsx
@@ -1271,24 +1371,26 @@ pub unsafe fn tty_clamp_line(
     ry: *mut u32,
 ) -> bool {
     unsafe {
-        let xoff = (*ctx).rxoff + px;
+        // The offset is signed (as C 3.7 does): a floating pane can be partly outside the window.
+        let xoff = (*ctx).rxoff.wrapping_add(px) as i32;
+        let xend = (xoff as u32).wrapping_add(nx);
 
         if !tty_is_visible(tty, ctx, px, py, nx, 1) {
             return false;
         }
         *ry = (*ctx).yoff + py - (*ctx).woy;
 
-        if xoff >= (*ctx).wox && xoff + nx <= (*ctx).wox + (*ctx).wsx {
+        if xoff >= (*ctx).wox as i32 && xend <= (*ctx).wox + (*ctx).wsx {
             // All visible.
             *i = 0;
             *x = (*ctx).xoff + px - (*ctx).wox;
             *rx = nx;
-        } else if xoff < (*ctx).wox && xoff + nx > (*ctx).wox + (*ctx).wsx {
+        } else if xoff < (*ctx).wox as i32 && xend > (*ctx).wox + (*ctx).wsx {
             // Both left and right not visible.
             *i = (*ctx).wox;
             *x = 0;
             *rx = (*ctx).wsx;
-        } else if xoff < (*ctx).wox {
+        } else if xoff < (*ctx).wox as i32 {
             // Left not visible.
             *i = (*ctx).wox - ((*ctx).xoff + px);
             *x = 0;
@@ -1318,9 +1420,6 @@ pub unsafe fn tty_clear_line(
 ) {
     unsafe {
         let c = (*tty).client;
-        let mut r: overlay_ranges = zeroed();
-        // struct overlay_ranges r;
-        // u_int i;
 
         // log_debug("%s: %s, %u at %u,%u", __func__, (*c).name, nx, px, py);
 
@@ -1355,13 +1454,13 @@ pub unsafe fn tty_clear_line(
 
         // Couldn't use an escape sequence, use spaces. Clear only the visible
         // bit if there is an overlay.
-        tty_check_overlay_range(tty, px, py, nx, &raw mut r);
-        for i in 0..OVERLAY_MAX_RANGES {
-            if r.nx[i] == 0 {
-                continue;
+        let r = tty_check_overlay_range(tty, px, py, nx);
+        for i in 0..(*r).ranges.len() {
+            let rr = (&(*r).ranges)[i];
+            if rr.nx != 0 {
+                tty_cursor(tty, rr.px, py);
+                tty_repeat_space(tty, rr.nx);
             }
-            tty_cursor(tty, r.px[i], py);
-            tty_repeat_space(tty, r.nx[i]);
         }
     }
 }
@@ -1455,6 +1554,8 @@ pub unsafe fn tty_clamp_area(
             panic!("tty_clamp_area: x too big, {} > {}", *rx, nx);
         }
 
+        // yoff is in window coordinates; ctx->yoff - ctx->ryoff is the number of status lines above
+        // the window on the terminal.
         if yoff >= (*ctx).woy && yoff + ny <= (*ctx).woy + (*ctx).wsy {
             // All visible.
             *j = 0;
@@ -1462,19 +1563,19 @@ pub unsafe fn tty_clamp_area(
             *ry = ny;
         } else if yoff < (*ctx).woy && yoff + ny > (*ctx).woy + (*ctx).wsy {
             // Both top and bottom not visible.
-            *j = (*ctx).woy;
-            *y = 0;
+            *j = (*ctx).woy.wrapping_sub(yoff);
+            *y = (*ctx).yoff.wrapping_sub((*ctx).ryoff);
             *ry = (*ctx).wsy;
         } else if yoff < (*ctx).woy {
             // Top not visible.
-            *j = (*ctx).woy - ((*ctx).yoff + py);
-            *y = 0;
-            *ry = ny - *j;
+            *j = (*ctx).woy.wrapping_sub(yoff);
+            *y = (*ctx).yoff.wrapping_sub((*ctx).ryoff);
+            *ry = ny.wrapping_sub(*j);
         } else {
             // Bottom not visible.
             *j = 0;
             *y = ((*ctx).yoff + py) - (*ctx).woy;
-            *ry = (*ctx).wsy - *y;
+            *ry = ((*ctx).woy + (*ctx).wsy).wrapping_sub(yoff);
         }
         if *ry > ny {
             panic!("tty_clamp_area: y too big, {} > {}", *ry, ny);
@@ -1487,7 +1588,7 @@ pub unsafe fn tty_clamp_area(
 /// Clear an area, adjusting to visible part of pane.
 pub unsafe fn tty_clear_area(
     tty: *mut tty,
-    defaults: *const grid_cell,
+    ctx: *const tty_ctx,
     py: u32,
     ny: u32,
     px: u32,
@@ -1496,6 +1597,7 @@ pub unsafe fn tty_clear_area(
 ) {
     unsafe {
         let c = (*tty).client;
+        let defaults: *const grid_cell = &raw const (*ctx).defaults;
         const SIZEOF_TMP: usize = 64;
         let mut tmp: [u8; SIZEOF_TMP] = [0; SIZEOF_TMP];
 
@@ -1605,7 +1707,7 @@ pub unsafe fn tty_clear_pane_area(
             &raw mut rx,
             &raw mut ry,
         ) {
-            tty_clear_area(tty, &raw const (*ctx).defaults, y, ry, x, rx, bg);
+            tty_clear_area(tty, ctx, y, ry, x, rx, bg);
         }
     }
 }
@@ -1619,10 +1721,10 @@ pub unsafe fn tty_draw_pane(tty: *mut tty, ctx: *const tty_ctx, py: u32) {
         let mut rx: u32 = 0;
         let mut ry: u32 = 0;
 
-        // log_debug("%s: %s %u %d", __func__, (*(*tty).client).name, py, (*ctx).bigger);
+        // log_debug("%s: %s %u", __func__, (*(*tty).client).name, py);
 
-        if (*ctx).bigger == 0 {
-            tty_draw_line(
+        if !(*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER) {
+            tty_draw_line_visible(
                 tty,
                 s,
                 0,
@@ -1630,8 +1732,7 @@ pub unsafe fn tty_draw_pane(tty: *mut tty, ctx: *const tty_ctx, py: u32) {
                 nx,
                 (*ctx).xoff,
                 (*ctx).yoff + py,
-                &raw const (*ctx).defaults,
-                (*ctx).palette,
+                &raw const (*ctx).style_ctx,
             );
             return;
         }
@@ -1646,7 +1747,7 @@ pub unsafe fn tty_draw_pane(tty: *mut tty, ctx: *const tty_ctx, py: u32) {
             &raw mut rx,
             &raw mut ry,
         ) {
-            tty_draw_line(
+            tty_draw_line_visible(
                 tty,
                 s,
                 i,
@@ -1654,8 +1755,7 @@ pub unsafe fn tty_draw_pane(tty: *mut tty, ctx: *const tty_ctx, py: u32) {
                 rx,
                 x,
                 ry,
-                &raw const (*ctx).defaults,
-                (*ctx).palette,
+                &raw const (*ctx).style_ctx,
             );
         }
     }
@@ -1666,6 +1766,9 @@ pub unsafe fn tty_check_codeset(tty: *mut tty, gc: *const grid_cell) -> *const g
     unsafe {
         // Characters less than 0x7f are always fine, no matter what.
         if (*gc).data.size == 1 && (*gc).data.data[0] < 0x7f {
+            return gc;
+        }
+        if (*gc).flags.intersects(grid_flag::TAB) {
             return gc;
         }
 
@@ -1701,16 +1804,13 @@ pub unsafe fn tty_check_codeset(tty: *mut tty, gc: *const grid_cell) -> *const g
     }
 }
 
-/// Check if a single character is obstructed by the overlay and return a boolean.
+/// Check if a single character is covered by the overlay.
 pub unsafe fn tty_check_overlay(tty: *mut tty, px: u32, py: u32) -> bool {
     unsafe {
-        let mut r: overlay_ranges = zeroed();
-
-        // A unit width range will always return nx[2] == 0 from a check, even
-        // with multiple overlays, so it's sufficient to check just the first
-        // two entries.
-        tty_check_overlay_range(tty, px, py, 1, &raw mut r);
-        r.nx[0] + r.nx[1] != 0
+        // With a single character, if there is anything visible (that is, the range is not
+        // empty), it must be that character.
+        let r = tty_check_overlay_range(tty, px, py, 1);
+        !server_client_ranges_is_empty(&*r)
     }
 }
 
@@ -1720,219 +1820,17 @@ pub unsafe fn tty_check_overlay_range(
     px: u32,
     py: u32,
     nx: u32,
-    r: *mut overlay_ranges,
-) {
+) -> *mut visible_ranges {
     unsafe {
         let c = (*tty).client;
 
         if let Some(overlay_check) = (*c).overlay_check {
-            overlay_check(c, (*c).overlay_data, px, py, nx, r);
-        } else {
-            (*r).px[0] = px;
-            (*r).nx[0] = nx;
-            (*r).px[1] = 0;
-            (*r).nx[1] = 0;
-            (*r).px[2] = 0;
-            (*r).nx[2] = 0;
+            return overlay_check(c, (*c).overlay_data, px, py, nx);
         }
-    }
-}
-
-pub unsafe fn tty_draw_line(
-    tty: *mut tty,
-    s: *mut screen,
-    px: u32,
-    py: u32,
-    mut nx: u32,
-    atx: u32,
-    aty: u32,
-    defaults: *const grid_cell,
-    palette: *const colour_palette,
-) {
-    unsafe {
-        let gd = (*s).grid;
-        let mut gc: grid_cell = zeroed();
-        let mut last: grid_cell = zeroed();
-        let c = (*tty).client;
-
-        let mut r: overlay_ranges = zeroed();
-        let mut cleared = 0;
-        let mut wrapped = false;
-        const SIZEOF_BUF: usize = 512;
-        let mut buf: [u8; SIZEOF_BUF] = [0; SIZEOF_BUF];
-
-        // log_debug("%s: px=%u py=%u nx=%u atx=%u aty=%u", __func__, px, py, nx, atx, aty);
-        // log_debug("%s: defaults: fg=%d, bg=%d", __func__, (*defaults).fg, (*defaults).bg);
-
-        // py is the line in the screen to draw.
-        // px is the start x and nx is the width to draw.
-        // atx,aty is the line on the terminal to draw it.
-
-        let flags = (*tty).flags & tty_flags::TTY_NOCURSOR;
-        (*tty).flags |= tty_flags::TTY_NOCURSOR;
-        tty_update_mode(tty, (*tty).mode, s);
-
-        tty_region_off(tty);
-        tty_margin_off(tty);
-
-        // Clamp the width to cellsize - note this is not cellused, because
-        // there may be empty background cells after it (from BCE).
-        let mut sx = screen_size_x(s);
-        if nx > sx {
-            nx = sx;
-        }
-
-        let cellsize = (*grid_get_line(gd, (*gd).hsize + py)).cellsize;
-        if sx > cellsize {
-            sx = cellsize;
-        }
-        if sx > (*tty).sx {
-            sx = (*tty).sx;
-        }
-        if sx > nx {
-            sx = nx;
-        }
-        let mut ux = 0;
-
-        let gl = if py == 0 {
-            null_mut()
-        } else {
-            grid_get_line(gd, (*gd).hsize + py - 1)
-        };
-        if gl.is_null()
-            || !(*gl).flags.intersects(grid_line_flag::WRAPPED)
-            || atx != 0
-            || (*tty).cx < (*tty).sx
-            || nx < (*tty).sx
-        {
-            if nx < (*tty).sx
-                && atx == 0
-                && px + sx != nx
-                && tty_term_has((*tty).term, tty_code_code::TTYC_EL1)
-                && !tty_fake_bce(tty, defaults, 8)
-                && (*c).overlay_check.is_none()
-            {
-                tty_default_attributes(tty, defaults, palette, 8, (*s).hyperlinks);
-                tty_cursor(tty, nx - 1, aty);
-                tty_putcode(tty, tty_code_code::TTYC_EL1);
-                cleared = 1;
-            }
-        } else {
-            // log_debug("%s: wrapped line %u", __func__, aty);
-            wrapped = true;
-        }
-
-        memcpy__(&raw mut last, &raw const GRID_DEFAULT_CELL);
-        let mut len = 0;
-        let mut width = 0;
-
-        for i in 0..sx {
-            grid_view_get_cell(gd, px + i, py, &raw mut gc);
-            let gcp = tty_check_codeset(tty, &gc);
-            if len != 0
-                && (!tty_check_overlay(tty, atx + ux + width, aty)
-                    || (*gcp).attr.intersects(grid_attr::GRID_ATTR_CHARSET)
-                    || (*gcp).flags != last.flags
-                    || (*gcp).attr != last.attr
-                    || (*gcp).fg != last.fg
-                    || (*gcp).bg != last.bg
-                    || (*gcp).us != last.us
-                    || (*gcp).link != last.link
-                    || ux + width + (*gcp).data.width as u32 > nx
-                    || (SIZEOF_BUF) - len < (*gcp).data.size as usize)
-            {
-                tty_attributes(tty, &last, defaults, palette, (*s).hyperlinks);
-                if last.flags.intersects(grid_flag::CLEARED) {
-                    // log_debug("%s: %zu cleared", __func__, len);
-                    tty_clear_line(tty, defaults, aty, atx + ux, width, last.bg as u32);
-                } else {
-                    if !wrapped || atx != 0 || ux != 0 {
-                        tty_cursor(tty, atx + ux, aty);
-                    }
-                    tty_putn(tty, (&raw const buf).cast(), len, width);
-                }
-                ux += width;
-
-                len = 0;
-                width = 0;
-                wrapped = false;
-            }
-
-            if (*gcp).flags.intersects(grid_flag::SELECTED) {
-                screen_select_cell(s, &raw mut last, gcp);
-            } else {
-                memcpy__(&raw mut last, gcp);
-            }
-
-            tty_check_overlay_range(tty, atx + ux, aty, (*gcp).data.width as u32, &raw mut r);
-            let mut hidden = 0;
-            for j in 0..OVERLAY_MAX_RANGES {
-                hidden += r.nx[j];
-            }
-            hidden = (*gcp).data.width as u32 - hidden;
-            if hidden != 0 && hidden == (*gcp).data.width as u32 {
-                if !(*gcp).flags.intersects(grid_flag::PADDING) {
-                    ux += (*gcp).data.width as u32;
-                }
-            } else if hidden != 0 || ux + (*gcp).data.width as u32 > nx {
-                if !(*gcp).flags.intersects(grid_flag::PADDING) {
-                    tty_attributes(tty, &raw mut last, defaults, palette, (*s).hyperlinks);
-                    for j in 0..OVERLAY_MAX_RANGES {
-                        if r.nx[j] == 0 {
-                            continue;
-                        }
-                        // Effective width drawn so far.
-                        let eux = r.px[j] - atx;
-                        if eux < nx {
-                            tty_cursor(tty, r.px[j], aty);
-                            let nxx = nx - eux;
-                            if r.nx[j] > nxx {
-                                r.nx[j] = nxx;
-                            }
-                            tty_repeat_space(tty, r.nx[j]);
-                            ux = eux + r.nx[j];
-                        }
-                    }
-                }
-            } else if (*gcp).attr.intersects(grid_attr::GRID_ATTR_CHARSET) {
-                tty_attributes(tty, &raw mut last, defaults, palette, (*s).hyperlinks);
-                tty_cursor(tty, atx + ux, aty);
-                for j in 0..(*gcp).data.size {
-                    tty_putc(tty, (*gcp).data.data[j as usize]);
-                }
-                ux += (*gcp).data.width as u32;
-            } else if !(*gcp).flags.intersects(grid_flag::PADDING) {
-                libc::memcpy(
-                    (&raw mut buf as *mut i8).add(len).cast(),
-                    (&raw const (*gcp).data.data).cast(),
-                    (*gcp).data.size as usize,
-                );
-                len += (*gcp).data.size as usize;
-                width += (*gcp).data.width as u32;
-            }
-        }
-        if len != 0 && ((!last.flags.intersects(grid_flag::CLEARED)) || last.bg != 8) {
-            tty_attributes(tty, &raw mut last, defaults, palette, (*s).hyperlinks);
-            if last.flags.intersects(grid_flag::CLEARED) {
-                // log_debug("%s: %zu cleared (end)", __func__, len);
-                tty_clear_line(tty, defaults, aty, atx + ux, width, last.bg as u32);
-            } else {
-                if !wrapped || atx != 0 || ux != 0 {
-                    tty_cursor(tty, atx + ux, aty);
-                }
-                tty_putn(tty, (&raw const buf).cast(), len, width);
-            }
-            ux += width;
-        }
-
-        if cleared == 0 && ux < nx {
-            // log_debug( "%s: %u to end of line (%zu cleared)", __func__, nx - ux, len,);
-            tty_default_attributes(tty, defaults, palette, 8, (*s).hyperlinks);
-            tty_clear_line(tty, defaults, aty, atx + ux, nx - ux, 8);
-        }
-
-        (*tty).flags = ((*tty).flags & !tty_flags::TTY_NOCURSOR) | flags;
-        tty_update_mode(tty, (*tty).mode, s);
+        let r = &mut **(*tty).r.get_or_insert_default();
+        r.ranges.clear();
+        r.ranges.push(visible_range { px, nx });
+        r
     }
 }
 
@@ -1950,16 +1848,21 @@ pub unsafe fn tty_set_client_cb(ttyctx: *mut tty_ctx, c: *mut client) -> i32 {
         }
 
         // Set the properties relevant to the current client.
-        (*ttyctx).bigger = tty_window_offset(
+        if tty_window_offset(
             &raw mut (*c).tty,
             &raw mut (*ttyctx).wox,
             &raw mut (*ttyctx).woy,
             &raw mut (*ttyctx).wsx,
             &raw mut (*ttyctx).wsy,
-        );
+        ) != 0
+        {
+            (*ttyctx).flags |= tty_ctx_flags::TTY_CTX_WINDOW_BIGGER;
+        } else {
+            (*ttyctx).flags &= !tty_ctx_flags::TTY_CTX_WINDOW_BIGGER;
+        }
 
-        (*ttyctx).yoff = (*wp).yoff;
-        (*ttyctx).ryoff = (*wp).yoff;
+        (*ttyctx).yoff = (*wp).yoff as u32;
+        (*ttyctx).ryoff = (*wp).yoff as u32;
         if status_at_line(c) == 0 {
             (*ttyctx).yoff += status_line_size(c);
         }
@@ -1969,8 +1872,9 @@ pub unsafe fn tty_set_client_cb(ttyctx: *mut tty_ctx, c: *mut client) -> i32 {
 }
 
 #[cfg(feature = "sixel")]
-pub unsafe fn tty_draw_images(c: *mut client, wp: *mut window_pane, s: *mut screen) {
+pub unsafe fn tty_draw_images(c: *mut client, wp: *mut window_pane) {
     unsafe {
+        let s = (*wp).screen;
         for im in tailq_foreach::<image, discr_entry>(&raw mut (*s).images).map(NonNull::as_ptr) {
             let mut ttyctx: tty_ctx = zeroed();
             memset0(&raw mut ttyctx);
@@ -1982,15 +1886,15 @@ pub unsafe fn tty_draw_images(c: *mut client, wp: *mut window_pane, s: *mut scre
             ttyctx.orlower = (*s).rlower;
             ttyctx.orupper = (*s).rupper;
 
-            ttyctx.xoff = (*wp).xoff;
-            ttyctx.rxoff = (*wp).xoff;
+            ttyctx.xoff = (*wp).xoff as u32;
+            ttyctx.rxoff = (*wp).xoff as u32;
             ttyctx.sx = (*wp).sx;
             ttyctx.sy = (*wp).sy;
 
-            ttyctx.ptr = im.cast();
+            ttyctx.data = tty_ctx_data::Image(im);
             ttyctx.arg = wp.cast();
             ttyctx.set_client_cb = Some(tty_set_client_cb);
-            ttyctx.allow_invisible_panes = 1;
+            ttyctx.flags |= tty_ctx_flags::TTY_CTX_INVISIBLE_PANES;
             tty_write_one(tty_cmd_sixelimage, c, &raw mut ttyctx);
         }
     }
@@ -2041,7 +1945,7 @@ pub unsafe fn tty_client_ready(ctx: *const tty_ctx, c: *mut client) -> bool {
 
         // If invisible panes are allowed (used for passthrough), don't care if
         // redrawing or frozen.
-        if (*ctx).allow_invisible_panes != 0 {
+        if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_INVISIBLE_PANES) {
             return true;
         }
 
@@ -2097,7 +2001,7 @@ pub unsafe fn tty_cmd_insertcharacter(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
         let c = (*tty).client;
 
-        if (*ctx).bigger != 0
+        if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
             || !tty_full_width(tty, ctx)
             || tty_fake_bce(tty, &(*ctx).defaults, (*ctx).bg)
             || (!tty_term_has((*tty).term, tty_code_code::TTYC_ICH)
@@ -2108,13 +2012,7 @@ pub unsafe fn tty_cmd_insertcharacter(tty: *mut tty, ctx: *const tty_ctx) {
             return;
         }
 
-        tty_default_attributes(
-            tty,
-            &raw const (*ctx).defaults,
-            (*ctx).palette,
-            (*ctx).bg,
-            (*(*ctx).s).hyperlinks,
-        );
+        tty_default_attributes(tty, (*ctx).bg, &raw const (*ctx).style_ctx);
 
         tty_cursor_pane(tty, ctx, (*ctx).ocx, (*ctx).ocy);
 
@@ -2122,7 +2020,7 @@ pub unsafe fn tty_cmd_insertcharacter(tty: *mut tty, ctx: *const tty_ctx) {
             tty,
             tty_code_code::TTYC_ICH,
             tty_code_code::TTYC_ICH1,
-            (*ctx).num,
+            (*ctx).data.n(),
         );
     }
 }
@@ -2131,7 +2029,7 @@ pub unsafe fn tty_cmd_deletecharacter(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
         let c = (*tty).client;
 
-        if (*ctx).bigger != 0
+        if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
             || !tty_full_width(tty, ctx)
             || tty_fake_bce(tty, &raw const (*ctx).defaults, (*ctx).bg)
             || (!tty_term_has((*tty).term, tty_code_code::TTYC_DCH)
@@ -2142,13 +2040,7 @@ pub unsafe fn tty_cmd_deletecharacter(tty: *mut tty, ctx: *const tty_ctx) {
             return;
         }
 
-        tty_default_attributes(
-            tty,
-            &raw const (*ctx).defaults,
-            (*ctx).palette,
-            (*ctx).bg,
-            (*(*ctx).s).hyperlinks,
-        );
+        tty_default_attributes(tty, (*ctx).bg, &raw const (*ctx).style_ctx);
 
         tty_cursor_pane(tty, ctx, (*ctx).ocx, (*ctx).ocy);
 
@@ -2156,22 +2048,16 @@ pub unsafe fn tty_cmd_deletecharacter(tty: *mut tty, ctx: *const tty_ctx) {
             tty,
             tty_code_code::TTYC_DCH,
             tty_code_code::TTYC_DCH1,
-            (*ctx).num,
+            (*ctx).data.n(),
         );
     }
 }
 
 pub unsafe fn tty_cmd_clearcharacter(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
-        tty_default_attributes(
-            tty,
-            &raw const (*ctx).defaults,
-            (*ctx).palette,
-            (*ctx).bg,
-            (*(*ctx).s).hyperlinks,
-        );
+        tty_default_attributes(tty, (*ctx).bg, &raw const (*ctx).style_ctx);
 
-        tty_clear_pane_line(tty, ctx, (*ctx).ocy, (*ctx).ocx, (*ctx).num, (*ctx).bg);
+        tty_clear_pane_line(tty, ctx, (*ctx).ocy, (*ctx).ocx, (*ctx).data.n(), (*ctx).bg);
     }
 }
 
@@ -2179,7 +2065,7 @@ pub unsafe fn tty_cmd_insertline(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
         let c = (*tty).client;
 
-        if (*ctx).bigger != 0
+        if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
             || !tty_full_width(tty, ctx)
             || tty_fake_bce(tty, &raw const (*ctx).defaults, (*ctx).bg)
             || !tty_term_has((*tty).term, tty_code_code::TTYC_CSR)
@@ -2192,13 +2078,7 @@ pub unsafe fn tty_cmd_insertline(tty: *mut tty, ctx: *const tty_ctx) {
             return;
         }
 
-        tty_default_attributes(
-            tty,
-            &(*ctx).defaults,
-            (*ctx).palette,
-            (*ctx).bg,
-            (*(*ctx).s).hyperlinks,
-        );
+        tty_default_attributes(tty, (*ctx).bg, &raw const (*ctx).style_ctx);
 
         tty_region_pane(tty, ctx, (*ctx).orupper, (*ctx).orlower);
         tty_margin_off(tty);
@@ -2208,7 +2088,7 @@ pub unsafe fn tty_cmd_insertline(tty: *mut tty, ctx: *const tty_ctx) {
             tty,
             tty_code_code::TTYC_IL,
             tty_code_code::TTYC_IL1,
-            (*ctx).num,
+            (*ctx).data.n(),
         );
         (*tty).cx = u32::MAX;
         (*tty).cy = u32::MAX;
@@ -2219,7 +2099,7 @@ pub unsafe fn tty_cmd_deleteline(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
         let c = (*tty).client;
 
-        if (*ctx).bigger != 0
+        if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
             || !tty_full_width(tty, ctx)
             || tty_fake_bce(tty, &raw const (*ctx).defaults, (*ctx).bg)
             || !tty_term_has((*tty).term, tty_code_code::TTYC_CSR)
@@ -2232,13 +2112,7 @@ pub unsafe fn tty_cmd_deleteline(tty: *mut tty, ctx: *const tty_ctx) {
             return;
         }
 
-        tty_default_attributes(
-            tty,
-            &(*ctx).defaults,
-            (*ctx).palette,
-            (*ctx).bg,
-            (*(*ctx).s).hyperlinks,
-        );
+        tty_default_attributes(tty, (*ctx).bg, &raw const (*ctx).style_ctx);
 
         tty_region_pane(tty, ctx, (*ctx).orupper, (*ctx).orlower);
         tty_margin_off(tty);
@@ -2248,7 +2122,7 @@ pub unsafe fn tty_cmd_deleteline(tty: *mut tty, ctx: *const tty_ctx) {
             tty,
             tty_code_code::TTYC_DL,
             tty_code_code::TTYC_DL1,
-            (*ctx).num,
+            (*ctx).data.n(),
         );
         (*tty).cx = u32::MAX;
         (*tty).cy = u32::MAX;
@@ -2258,13 +2132,7 @@ pub unsafe fn tty_cmd_deleteline(tty: *mut tty, ctx: *const tty_ctx) {
 #[expect(dead_code)]
 unsafe fn tty_cmd_clearline(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
-        tty_default_attributes(
-            tty,
-            &raw const (*ctx).defaults,
-            (*ctx).palette,
-            (*ctx).bg,
-            (*(*ctx).s).hyperlinks,
-        );
+        tty_default_attributes(tty, (*ctx).bg, &raw const (*ctx).style_ctx);
 
         tty_clear_pane_line(tty, ctx, (*ctx).ocy, 0, (*ctx).sx, (*ctx).bg);
     }
@@ -2275,13 +2143,7 @@ unsafe fn tty_cmd_clearendofline(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
         let nx = (*ctx).sx - (*ctx).ocx;
 
-        tty_default_attributes(
-            tty,
-            &raw const (*ctx).defaults,
-            (*ctx).palette,
-            (*ctx).bg,
-            (*(*ctx).s).hyperlinks,
-        );
+        tty_default_attributes(tty, (*ctx).bg, &raw const (*ctx).style_ctx);
 
         tty_clear_pane_line(tty, ctx, (*ctx).ocy, (*ctx).ocx, nx, (*ctx).bg);
     }
@@ -2290,13 +2152,7 @@ unsafe fn tty_cmd_clearendofline(tty: *mut tty, ctx: *const tty_ctx) {
 #[expect(dead_code)]
 unsafe fn tty_cmd_clearstartofline(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
-        tty_default_attributes(
-            tty,
-            &raw const (*ctx).defaults,
-            (*ctx).palette,
-            (*ctx).bg,
-            (*(*ctx).s).hyperlinks,
-        );
+        tty_default_attributes(tty, (*ctx).bg, &raw const (*ctx).style_ctx);
 
         tty_clear_pane_line(tty, ctx, (*ctx).ocy, 0, (*ctx).ocx + 1, (*ctx).bg);
     }
@@ -2310,7 +2166,7 @@ pub unsafe fn tty_cmd_reverseindex(tty: *mut tty, ctx: *const tty_ctx) {
             return;
         }
 
-        if (*ctx).bigger != 0
+        if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
             || (!tty_full_width(tty, ctx) && !tty_use_margin(tty))
             || tty_fake_bce(tty, &raw const (*ctx).defaults, 8)
             || !tty_term_has((*tty).term, tty_code_code::TTYC_CSR)
@@ -2324,13 +2180,7 @@ pub unsafe fn tty_cmd_reverseindex(tty: *mut tty, ctx: *const tty_ctx) {
             return;
         }
 
-        tty_default_attributes(
-            tty,
-            &raw const (*ctx).defaults,
-            (*ctx).palette,
-            (*ctx).bg,
-            (*(*ctx).s).hyperlinks,
-        );
+        tty_default_attributes(tty, (*ctx).bg, &raw const (*ctx).style_ctx);
 
         tty_region_pane(tty, ctx, (*ctx).orupper, (*ctx).orlower);
         tty_margin_pane(tty, ctx);
@@ -2353,7 +2203,7 @@ unsafe fn tty_cmd_linefeed(tty: *mut tty, ctx: *const tty_ctx) {
             return;
         }
 
-        if (*ctx).bigger != 0
+        if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
             || (!tty_full_width(tty, ctx) && !tty_use_margin(tty))
             || tty_fake_bce(tty, &raw const (*ctx).defaults, 8)
             || !tty_term_has((*tty).term, tty_code_code::TTYC_CSR)
@@ -2365,13 +2215,7 @@ unsafe fn tty_cmd_linefeed(tty: *mut tty, ctx: *const tty_ctx) {
             return;
         }
 
-        tty_default_attributes(
-            tty,
-            &(*ctx).defaults,
-            (*ctx).palette,
-            (*ctx).bg,
-            (*(*ctx).s).hyperlinks,
-        );
+        tty_default_attributes(tty, (*ctx).bg, &raw const (*ctx).style_ctx);
 
         tty_region_pane(tty, ctx, (*ctx).orupper, (*ctx).orlower);
         tty_margin_pane(tty, ctx);
@@ -2399,7 +2243,7 @@ pub unsafe fn tty_cmd_scrollup(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
         let c = (*tty).client;
 
-        if (*ctx).bigger != 0
+        if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
             || (!tty_full_width(tty, ctx) && !tty_use_margin(tty))
             || tty_fake_bce(tty, &raw const (*ctx).defaults, 8)
             || !tty_term_has((*tty).term, tty_code_code::TTYC_CSR)
@@ -2411,24 +2255,18 @@ pub unsafe fn tty_cmd_scrollup(tty: *mut tty, ctx: *const tty_ctx) {
             return;
         }
 
-        tty_default_attributes(
-            tty,
-            &(*ctx).defaults,
-            (*ctx).palette,
-            (*ctx).bg,
-            (*(*ctx).s).hyperlinks,
-        );
+        tty_default_attributes(tty, (*ctx).bg, &raw const (*ctx).style_ctx);
 
         tty_region_pane(tty, ctx, (*ctx).orupper, (*ctx).orlower);
         tty_margin_pane(tty, ctx);
 
-        if (*ctx).num == 1 || !tty_term_has((*tty).term, tty_code_code::TTYC_INDN) {
+        if (*ctx).data.n() == 1 || !tty_term_has((*tty).term, tty_code_code::TTYC_INDN) {
             if !tty_use_margin(tty) {
                 tty_cursor(tty, 0, (*tty).rlower);
             } else {
                 tty_cursor(tty, (*tty).rright, (*tty).rlower);
             }
-            for _ in 0..(*ctx).num {
+            for _ in 0..(*ctx).data.n() {
                 tty_putc(tty, b'\n');
             }
         } else {
@@ -2437,7 +2275,7 @@ pub unsafe fn tty_cmd_scrollup(tty: *mut tty, ctx: *const tty_ctx) {
             } else {
                 tty_cursor(tty, 0, (*tty).cy);
             }
-            tty_putcode_i(tty, tty_code_code::TTYC_INDN, (*ctx).num as i32);
+            tty_putcode_i(tty, tty_code_code::TTYC_INDN, (*ctx).data.n() as i32);
         }
     }
 }
@@ -2446,7 +2284,7 @@ pub unsafe fn tty_cmd_scrolldown(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
         let c = (*tty).client;
 
-        if (*ctx).bigger != 0
+        if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
             || (!tty_full_width(tty, ctx) && !tty_use_margin(tty))
             || tty_fake_bce(tty, &raw const (*ctx).defaults, 8)
             || !tty_term_has((*tty).term, tty_code_code::TTYC_CSR)
@@ -2460,22 +2298,16 @@ pub unsafe fn tty_cmd_scrolldown(tty: *mut tty, ctx: *const tty_ctx) {
             return;
         }
 
-        tty_default_attributes(
-            tty,
-            &(*ctx).defaults,
-            (*ctx).palette,
-            (*ctx).bg,
-            (*(*ctx).s).hyperlinks,
-        );
+        tty_default_attributes(tty, (*ctx).bg, &raw const (*ctx).style_ctx);
 
         tty_region_pane(tty, ctx, (*ctx).orupper, (*ctx).orlower);
         tty_margin_pane(tty, ctx);
         tty_cursor_pane(tty, ctx, (*ctx).ocx, (*ctx).orupper);
 
         if tty_term_has((*tty).term, tty_code_code::TTYC_RIN) {
-            tty_putcode_i(tty, tty_code_code::TTYC_RIN, (*ctx).num as i32);
+            tty_putcode_i(tty, tty_code_code::TTYC_RIN, (*ctx).data.n() as i32);
         } else {
-            for _ in 0..(*ctx).num {
+            for _ in 0..(*ctx).data.n() {
                 tty_putcode(tty, tty_code_code::TTYC_RI);
             }
         }
@@ -2484,13 +2316,7 @@ pub unsafe fn tty_cmd_scrolldown(tty: *mut tty, ctx: *const tty_ctx) {
 
 pub unsafe fn tty_cmd_clearendofscreen(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
-        tty_default_attributes(
-            tty,
-            &raw const (*ctx).defaults,
-            (*ctx).palette,
-            (*ctx).bg,
-            (*(*ctx).s).hyperlinks,
-        );
+        tty_default_attributes(tty, (*ctx).bg, &raw const (*ctx).style_ctx);
 
         tty_region_pane(tty, ctx, 0, (*ctx).sy - 1);
         tty_margin_off(tty);
@@ -2512,13 +2338,7 @@ pub unsafe fn tty_cmd_clearendofscreen(tty: *mut tty, ctx: *const tty_ctx) {
 
 pub unsafe fn tty_cmd_clearstartofscreen(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
-        tty_default_attributes(
-            tty,
-            &raw const (*ctx).defaults,
-            (*ctx).palette,
-            (*ctx).bg,
-            (*(*ctx).s).hyperlinks,
-        );
+        tty_default_attributes(tty, (*ctx).bg, &raw const (*ctx).style_ctx);
 
         tty_region_pane(tty, ctx, 0, (*ctx).sy - 1);
         tty_margin_off(tty);
@@ -2540,13 +2360,7 @@ pub unsafe fn tty_cmd_clearstartofscreen(tty: *mut tty, ctx: *const tty_ctx) {
 
 pub unsafe fn tty_cmd_clearscreen(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
-        tty_default_attributes(
-            tty,
-            &raw const (*ctx).defaults,
-            (*ctx).palette,
-            (*ctx).bg,
-            (*(*ctx).s).hyperlinks,
-        );
+        tty_default_attributes(tty, (*ctx).bg, &raw const (*ctx).style_ctx);
 
         tty_region_pane(tty, ctx, 0, (*ctx).sy - 1);
         tty_margin_off(tty);
@@ -2562,7 +2376,9 @@ pub unsafe fn tty_cmd_clearscreen(tty: *mut tty, ctx: *const tty_ctx) {
 
 pub unsafe fn tty_cmd_alignmenttest(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
-        if (*ctx).bigger != 0 {
+        let c = (*tty).client;
+
+        if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER) || (*c).overlay_check.is_some() {
             (*ctx).redraw_cb.unwrap()(ctx);
             return;
         }
@@ -2570,9 +2386,7 @@ pub unsafe fn tty_cmd_alignmenttest(tty: *mut tty, ctx: *const tty_ctx) {
         tty_attributes(
             tty,
             &raw const GRID_DEFAULT_CELL,
-            &raw const (*ctx).defaults,
-            (*ctx).palette,
-            (*(*ctx).s).hyperlinks,
+            &raw const (*ctx).style_ctx,
         );
 
         tty_region_pane(tty, ctx, 0, (*ctx).sy - 1);
@@ -2591,7 +2405,6 @@ pub unsafe fn tty_cmd_cell(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
         let gcp = (*ctx).cell;
         let s = (*ctx).s;
-        let mut r: overlay_ranges = zeroed();
         let mut vis: u32 = 0;
 
         let px = (*ctx).xoff + (*ctx).ocx - (*ctx).wox;
@@ -2604,12 +2417,12 @@ pub unsafe fn tty_cmd_cell(tty: *mut tty, ctx: *const tty_ctx) {
 
         // Handle partially obstructed wide characters.
         if (*gcp).data.width > 1 {
-            tty_check_overlay_range(tty, px, py, (*gcp).data.width as u32, &raw mut r);
-            for i in 0..OVERLAY_MAX_RANGES {
-                vis += r.nx[i];
+            let r = tty_check_overlay_range(tty, px, py, (*gcp).data.width as u32);
+            for rr in &(*r).ranges {
+                vis += rr.nx;
             }
             if vis < (*gcp).data.width as u32 {
-                tty_draw_line(
+                tty_draw_line_visible(
                     tty,
                     s,
                     (*s).cx,
@@ -2617,8 +2430,7 @@ pub unsafe fn tty_cmd_cell(tty: *mut tty, ctx: *const tty_ctx) {
                     (*gcp).data.width as u32,
                     px,
                     py,
-                    &raw const (*ctx).defaults,
-                    (*ctx).palette,
+                    &raw const (*ctx).style_ctx,
                 );
                 return;
             }
@@ -2632,17 +2444,14 @@ pub unsafe fn tty_cmd_cell(tty: *mut tty, ctx: *const tty_ctx) {
         }
 
         tty_margin_off(tty);
+        if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_CELL_INVALIDATE) {
+            tty_invalidate(tty);
+        }
         tty_cursor_pane_unless_wrap(tty, ctx, (*ctx).ocx, (*ctx).ocy);
 
-        tty_cell(
-            tty,
-            (*ctx).cell,
-            &raw const (*ctx).defaults,
-            (*ctx).palette,
-            (*(*ctx).s).hyperlinks,
-        );
+        tty_cell(tty, (*ctx).cell, &raw const (*ctx).style_ctx);
 
-        if (*ctx).num == 1 {
+        if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_CELL_INVALIDATE) {
             tty_invalidate(tty);
         }
     }
@@ -2650,18 +2459,21 @@ pub unsafe fn tty_cmd_cell(tty: *mut tty, ctx: *const tty_ctx) {
 
 pub unsafe fn tty_cmd_cells(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
-        let mut r: overlay_ranges = zeroed();
-        let cp: *mut u8 = (*ctx).ptr.cast();
+        let tty_ctx_data::Data { data: cp, size } = (*ctx).data else {
+            return;
+        };
+        // The cells of one line: the size is the number of cells.
+        let n = size as u32;
 
-        if !tty_is_visible(tty, ctx, (*ctx).ocx, (*ctx).ocy, (*ctx).num, 1) {
+        if !tty_is_visible(tty, ctx, (*ctx).ocx, (*ctx).ocy, n, 1) {
             return;
         }
 
-        if (*ctx).bigger != 0
+        if (*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
             && ((*ctx).xoff + (*ctx).ocx < (*ctx).wox
-                || (*ctx).xoff + (*ctx).ocx + (*ctx).num > (*ctx).wox + (*ctx).wsx)
+                || (*ctx).xoff + (*ctx).ocx + n > (*ctx).wox + (*ctx).wsx)
         {
-            if !(*ctx).wrapped
+            if !(*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WRAPPED)
                 || !tty_full_width(tty, ctx)
                 || ((*(*tty).term).flags.intersects(term_flags::TERM_NOAM))
                 || (*ctx).xoff + (*ctx).ocx != 0
@@ -2678,31 +2490,56 @@ pub unsafe fn tty_cmd_cells(tty: *mut tty, ctx: *const tty_ctx) {
 
         tty_margin_off(tty);
         tty_cursor_pane_unless_wrap(tty, ctx, (*ctx).ocx, (*ctx).ocy);
-        tty_attributes(
-            tty,
-            (*ctx).cell,
-            &raw const (*ctx).defaults,
-            (*ctx).palette,
-            (*(*ctx).s).hyperlinks,
-        );
+        tty_attributes(tty, (*ctx).cell, &raw const (*ctx).style_ctx);
 
         // Get tty position from pane position for overlay check.
         let px = (*ctx).xoff + (*ctx).ocx - (*ctx).wox;
         let py = (*ctx).yoff + (*ctx).ocy - (*ctx).woy;
 
-        tty_check_overlay_range(tty, px, py, (*ctx).num, &raw mut r);
-        for i in 0..OVERLAY_MAX_RANGES {
-            if r.nx[i] == 0 {
-                continue;
+        let r = tty_check_overlay_range(tty, px, py, n);
+        for i in 0..(*r).ranges.len() {
+            let rr = (&(*r).ranges)[i];
+            if rr.nx != 0 {
+                // Convert back to pane position for printing.
+                let cx = rr.px - (*ctx).xoff + (*ctx).wox;
+                tty_cursor_pane_unless_wrap(tty, ctx, cx, (*ctx).ocy);
+                tty_putn(
+                    tty,
+                    cp.add(rr.px as usize - px as usize).cast(),
+                    rr.nx as usize,
+                    rr.nx,
+                );
             }
-            // Convert back to pane position for printing.
-            let cx = r.px[i] - (*ctx).xoff + (*ctx).wox;
-            tty_cursor_pane_unless_wrap(tty, ctx, cx, (*ctx).ocy);
-            tty_putn(
+        }
+    }
+}
+
+/// Redraw a line of `ctx.data.n()` cells of the pane from `ocx,ocy` as a line, the cells that are
+/// on the client and not under an overlay.
+pub unsafe fn tty_cmd_redrawline(tty: *mut tty, ctx: *const tty_ctx) {
+    unsafe {
+        let (mut i, mut x, mut rx, mut ry) = (0, 0, 0, 0);
+
+        if tty_clamp_line(
+            tty,
+            ctx,
+            (*ctx).ocx,
+            (*ctx).ocy,
+            (*ctx).data.n(),
+            &raw mut i,
+            &raw mut x,
+            &raw mut rx,
+            &raw mut ry,
+        ) {
+            tty_draw_line_visible(
                 tty,
-                cp.add(r.px[i] as usize - px as usize).cast(),
-                r.nx[i] as usize,
-                r.nx[i],
+                (*ctx).s,
+                (*ctx).ocx + i,
+                (*ctx).ocy,
+                rx,
+                x,
+                ry,
+                &raw const (*ctx).style_ctx,
             );
         }
     }
@@ -2710,12 +2547,9 @@ pub unsafe fn tty_cmd_cells(tty: *mut tty, ctx: *const tty_ctx) {
 
 pub unsafe fn tty_cmd_setselection(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
-        tty_set_selection(
-            tty,
-            (*ctx).ptr2.cast(),
-            (*ctx).ptr.cast(),
-            (*ctx).num as usize,
-        );
+        if let tty_ctx_data::Sel { clip, data, size } = (*ctx).data {
+            tty_set_selection(tty, clip, data, size);
+        }
     }
 }
 
@@ -2741,8 +2575,11 @@ pub unsafe fn tty_set_selection(tty: *mut tty, flags: *const u8, buf: *const u8,
 
 pub unsafe fn tty_cmd_rawstring(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
+        let tty_ctx_data::Data { data, size } = (*ctx).data else {
+            return;
+        };
         (*tty).flags |= tty_flags::TTY_NOBLOCK;
-        tty_add(tty, (*ctx).ptr.cast(), (*ctx).num as usize);
+        tty_add(tty, data, size);
         tty_invalidate(tty);
     }
 }
@@ -2752,7 +2589,9 @@ pub unsafe fn tty_cmd_sixelimage(tty: *mut tty, ctx: *const tty_ctx) {
     use crate::image_sixel::{sixel_free, sixel_print, sixel_scale, sixel_size_in_cells};
 
     unsafe {
-        let im: *mut image = (*ctx).ptr.cast();
+        let tty_ctx_data::Image(im) = (*ctx).data else {
+            return;
+        };
         let si: *mut sixel_image = (*im).data;
         let mut new: *mut sixel_image = null_mut();
         let data: *mut u8;
@@ -2828,30 +2667,23 @@ pub unsafe fn tty_cmd_sixelimage(tty: *mut tty, ctx: *const tty_ctx) {
 
 pub unsafe fn tty_cmd_syncstart(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
-        if (*ctx).num == 0x11 {
-            /*
-             * This is an overlay and a command that moves the cursor so
-             * start synchronized updates.
-             */
+        let c = (*tty).client;
+        let flags = (*ctx).flags;
+
+        if flags.contains(tty_ctx_flags::TTY_CTX_OVERLAY_SYNC | tty_ctx_flags::TTY_CTX_SYNC) {
+            // This is an overlay and a command that moves the cursor so start synchronized
+            // updates.
             tty_sync_start(tty);
-        } else if !(*ctx).num & 0x10 != 0
-            && ((*ctx).num != 0 || (*(*tty).client).overlay_draw.is_some())
-        {
-            tty_sync_start(tty);
-        } /*
-         * This is a pane. If there is an overlay, always start;
-         * otherwise, only if requested.
-         */
+        } else if !flags.intersects(tty_ctx_flags::TTY_CTX_OVERLAY_SYNC) {
+            // This is a pane. If there is an overlay, always start; otherwise, only if requested.
+            if flags.intersects(tty_ctx_flags::TTY_CTX_SYNC) || (*c).overlay_draw.is_some() {
+                tty_sync_start(tty);
+            }
+        }
     }
 }
 
-pub unsafe fn tty_cell(
-    tty: *mut tty,
-    gc: *const grid_cell,
-    defaults: *const grid_cell,
-    palette: *const colour_palette,
-    hl: *mut hyperlinks,
-) {
+pub unsafe fn tty_cell(tty: *mut tty, gc: *const grid_cell, style_ctx: *const tty_style_ctx) {
     unsafe {
         // Skip last character if terminal is stupid.
         if ((*(*tty).term).flags.intersects(term_flags::TERM_NOAM))
@@ -2866,13 +2698,17 @@ pub unsafe fn tty_cell(
             return;
         }
 
+        // Check if character is covered by overlay or floating pane.
+        if !tty_check_overlay(tty, (*tty).cx, (*tty).cy) {
+            return;
+        }
+
         // Check the output codeset and apply attributes.
         let gcp = tty_check_codeset(tty, gc);
-        tty_attributes(tty, gcp, defaults, palette, hl);
+        tty_attributes(tty, gcp, style_ctx);
 
         // If it is a single character, write with putc to handle ACS.
         if (*gcp).data.size == 1 {
-            tty_attributes(tty, gcp, defaults, palette, hl);
             if (*gcp).data.data[0] < 0x20 || (*gcp).data.data[0] == 0x7f {
                 return;
             }
@@ -3002,11 +2838,18 @@ pub unsafe fn tty_margin_off(tty: *mut tty) {
 /// Set margin inside pane.
 pub unsafe fn tty_margin_pane(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
-        tty_margin(
-            tty,
-            (*ctx).xoff - (*ctx).wox,
-            (*ctx).xoff + (*ctx).sx - 1 - (*ctx).wox,
-        );
+        // The offsets are signed (a floating pane can be partly outside the window) and the
+        // margins stay inside the window.
+        let wsx = (*ctx).wsx as i32;
+        let l = ((*ctx).xoff.wrapping_sub((*ctx).wox) as i32).clamp(0, wsx);
+        let r = ((*ctx)
+            .xoff
+            .wrapping_add((*ctx).sx)
+            .wrapping_sub(1)
+            .wrapping_sub((*ctx).wox) as i32)
+            .clamp(0, wsx);
+
+        tty_margin(tty, l as u32, r as u32);
     }
 }
 
@@ -3046,7 +2889,7 @@ pub unsafe fn tty_margin(tty: *mut tty, rleft: u32, rright: u32) {
 
 pub unsafe fn tty_cursor_pane_unless_wrap(tty: *mut tty, ctx: *const tty_ctx, cx: u32, cy: u32) {
     unsafe {
-        if !(*ctx).wrapped
+        if !(*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WRAPPED)
             || !tty_full_width(tty, ctx)
             || (*(*tty).term).flags.intersects(term_flags::TERM_NOAM)
             || (*ctx).xoff + cx != 0
@@ -3247,25 +3090,92 @@ pub unsafe fn tty_hyperlink(tty: *mut tty, gc: *const grid_cell, hl: *mut hyperl
     }
 }
 
-pub unsafe fn tty_attributes(
-    tty: *mut tty,
-    gc: *const grid_cell,
-    defaults: *const grid_cell,
-    palette: *const colour_palette,
-    hl: *mut hyperlinks,
-) {
+/// Work out the real colour of a default colour, so that it can be dimmed.
+unsafe fn tty_dim_default_colour(tty: *mut tty, c: i32, foreground: bool) -> i32 {
+    unsafe {
+        if !COLOUR_DEFAULT(c) {
+            return c;
+        }
+
+        if foreground && (*tty).fg != -1 {
+            return (*tty).fg;
+        }
+        if !foreground && (*tty).bg != -1 {
+            return (*tty).bg;
+        }
+
+        match (*(*tty).client).theme {
+            client_theme::THEME_DARK => {
+                if foreground {
+                    7
+                } else {
+                    0
+                }
+            }
+            client_theme::THEME_LIGHT => {
+                if foreground {
+                    0
+                } else {
+                    7
+                }
+            }
+            _ => c,
+        }
+    }
+}
+
+/// Set the attributes of a cell on the terminal. A null `style_ctx` means the default cell, no
+/// palette and no hyperlinks.
+pub unsafe fn tty_attributes(tty: *mut tty, gc: *const grid_cell, style_ctx: *const tty_style_ctx) {
     unsafe {
         let tc = &raw mut (*tty).cell;
         let mut gc2: grid_cell = zeroed();
+
+        // Use default style if not given.
+        let default_style_ctx = tty_style_ctx {
+            defaults: &raw const GRID_DEFAULT_CELL,
+            palette: null(),
+            dim: 0,
+            hyperlinks: null_mut(),
+        };
+        let style_ctx = if style_ctx.is_null() {
+            &raw const default_style_ctx
+        } else {
+            style_ctx
+        };
+        let palette = (*style_ctx).palette;
 
         // Copy cell and update default colours.
         memcpy__(&raw mut gc2, gc);
         if !(*gc).flags.intersects(grid_flag::NOPALETTE) {
             if gc2.fg == 8 {
-                gc2.fg = (*defaults).fg;
+                gc2.fg = (*(*style_ctx).defaults).fg;
             }
             if gc2.bg == 8 {
-                gc2.bg = (*defaults).bg;
+                gc2.bg = (*(*style_ctx).defaults).bg;
+            }
+            let mut changed = colour_palette_get(ptr_to_ref(palette), gc2.fg);
+            if changed != -1 {
+                gc2.fg = changed;
+            }
+            changed = colour_palette_get(ptr_to_ref(palette), gc2.bg);
+            if changed != -1 {
+                gc2.bg = changed;
+            }
+        }
+        gc2.fg = tty_map_theme_colour(tty, gc2.fg);
+        gc2.bg = tty_map_theme_colour(tty, gc2.bg);
+        gc2.us = tty_map_theme_colour(tty, gc2.us);
+        if (*style_ctx).dim != 0 {
+            gc2.fg = tty_dim_default_colour(tty, gc2.fg, true);
+            gc2.bg = tty_dim_default_colour(tty, gc2.bg, false);
+            let mut changed = colour_dim(gc2.fg, (*style_ctx).dim);
+            if changed != -1 {
+                gc2.fg = changed;
+            }
+            changed = colour_dim(gc2.bg, (*style_ctx).dim);
+            if changed != -1 {
+                gc2.bg = changed;
             }
         }
 
@@ -3322,9 +3232,7 @@ pub unsafe fn tty_attributes(
             tty_set_italics(tty);
         }
         if changed.intersects(GRID_ATTR_ALL_UNDERSCORE) {
-            if (changed.intersects(grid_attr::GRID_ATTR_UNDERSCORE))
-                || !tty_term_has((*tty).term, tty_code_code::TTYC_SMULX)
-            {
+            if changed.intersects(grid_attr::GRID_ATTR_UNDERSCORE) {
                 tty_putcode(tty, tty_code_code::TTYC_SMUL);
             } else if changed.intersects(grid_attr::GRID_ATTR_UNDERSCORE_2) {
                 tty_putcode_i(tty, tty_code_code::TTYC_SMULX, 2);
@@ -3360,7 +3268,7 @@ pub unsafe fn tty_attributes(
         }
 
         // Set hyperlink if any.
-        tty_hyperlink(tty, gc, hl);
+        tty_hyperlink(tty, gc, (*style_ctx).hyperlinks);
 
         memcpy__(&raw mut (*tty).last_cell, &raw const gc2);
     }
@@ -3419,6 +3327,26 @@ pub unsafe fn tty_colours(tty: *mut tty, gc: *const grid_cell) {
     }
 }
 
+/// Map a theme colour to the colour that the client has for it. Other colours stay as they are.
+unsafe fn tty_map_theme_colour(tty: *const tty, colour: i32) -> i32 {
+    unsafe {
+        if colour & COLOUR_FLAG_THEME == 0 {
+            return colour;
+        }
+
+        let n = (colour & 0xff) as usize;
+        if n >= COLOUR_THEME_COUNT || tty.is_null() || (*tty).client.is_null() {
+            return 8;
+        }
+
+        let m = (*(*tty).client).theme_colours[n];
+        if m == -1 || m & COLOUR_FLAG_THEME != 0 {
+            return 8;
+        }
+        m
+    }
+}
+
 pub unsafe fn tty_check_fg(tty: *const tty, palette: *const colour_palette, gc: *mut grid_cell) {
     unsafe {
         let mut c: i32;
@@ -3439,6 +3367,7 @@ pub unsafe fn tty_check_fg(tty: *const tty, palette: *const colour_palette, gc: 
                 (*gc).fg = c;
             }
         }
+        (*gc).fg = tty_map_theme_colour(tty, (*gc).fg);
 
         // Is this a 24-bit colour?
         if (*gc).fg & COLOUR_FLAG_RGB != 0 {
@@ -3460,14 +3389,22 @@ pub unsafe fn tty_check_fg(tty: *const tty, palette: *const colour_palette, gc: 
         // Is this a 256-colour colour?
         if (*gc).fg & COLOUR_FLAG_256 != 0 {
             // And not a 256 colour mode?
-            if colours < 256 {
-                (*gc).fg = colour_256to16((*gc).fg);
-                if ((*gc).fg & 8) != 0 {
-                    (*gc).fg &= 7;
-                    if colours >= 16 {
-                        (*gc).fg += 90;
-                    }
-                }
+            if colours >= 256 {
+                return;
+            }
+            (*gc).fg = colour_256to16((*gc).fg);
+            if (*gc).fg & 8 == 0 {
+                return;
+            }
+            (*gc).fg &= 7;
+            if colours >= 16 {
+                (*gc).fg += 90;
+            } else if (*gc).fg == 0 && (*gc).bg == 0 {
+                // Mapping to black-on-black or white-on-white is not much use, so
+                // change the foreground.
+                (*gc).fg = 7;
+            } else if (*gc).fg == 7 && (*gc).bg == 7 {
+                (*gc).fg = 0;
             }
             return;
         }
@@ -3491,6 +3428,7 @@ pub unsafe fn tty_check_bg(tty: *const tty, palette: *const colour_palette, gc: 
                 (*gc).bg = c;
             }
         }
+        (*gc).bg = tty_map_theme_colour(tty, (*gc).bg);
 
         // Is this a 24-bit colour?
         if (*gc).bg & COLOUR_FLAG_RGB != 0 {
@@ -3514,14 +3452,16 @@ pub unsafe fn tty_check_bg(tty: *const tty, palette: *const colour_palette, gc: 
             // And not a 256 colour mode? Translate to 16-colour
             // palette. Bold background doesn't exist portably, so just
             // discard the bold bit if set.
-            if colours < 256 {
-                (*gc).bg = colour_256to16((*gc).bg);
-                if (*gc).bg & 8 != 0 {
-                    (*gc).bg &= 7;
-                    if colours >= 16 {
-                        (*gc).bg += 90;
-                    }
-                }
+            if colours >= 256 {
+                return;
+            }
+            (*gc).bg = colour_256to16((*gc).bg);
+            if (*gc).bg & 8 == 0 {
+                return;
+            }
+            (*gc).bg &= 7;
+            if colours >= 16 {
+                (*gc).bg += 90;
             }
             return;
         }
@@ -3544,6 +3484,7 @@ pub unsafe fn tty_check_us(tty: *const tty, palette: *const colour_palette, gc: 
                 (*gc).us = c;
             }
         }
+        (*gc).us = tty_map_theme_colour(tty, (*gc).us);
 
         // Convert underscore colour if only RGB can be supported.
         if !tty_term_has((*tty).term, tty_code_code::TTYC_SETULC1) {
@@ -3566,7 +3507,7 @@ pub unsafe fn tty_colours_fg(tty: *mut tty, gc: *const grid_cell) {
         'save: {
             // If the current colour is an aixterm bright colour and the new is not,
             // reset because some terminals do not clear bright correctly.
-            if (*tty).cell.fg >= 90 && (*tty).cell.bg <= 97 && ((*gc).fg < 90 || (*gc).fg > 97) {
+            if (*tty).cell.fg >= 90 && (*tty).cell.fg <= 97 && ((*gc).fg < 90 || (*gc).fg > 97) {
                 tty_reset(tty);
             }
 
@@ -3728,65 +3669,74 @@ pub unsafe fn tty_window_default_style(gc: *mut grid_cell, wp: *mut window_pane)
     }
 }
 
-pub unsafe fn tty_default_colours(gc: *mut grid_cell, wp: *mut window_pane) {
+unsafe fn tty_style_changed(wp: *mut window_pane) {
     unsafe {
         let oo = (*wp).options;
 
-        memcpy__(gc, &raw const GRID_DEFAULT_CELL);
+        // log_debug("%%%u: style changed", (*wp).id);
+        (*wp).flags &= !window_pane_flags::PANE_STYLECHANGED;
 
+        let ft = format_create(
+            null_mut(),
+            null_mut(),
+            (FORMAT_PANE | (*wp).id) as i32,
+            format_flags::FORMAT_NOJOBS,
+        );
+        format_defaults(ft, null_mut(), None, None, NonNull::new(wp));
+
+        tty_window_default_style(&raw mut (*wp).cached_active_gc, wp);
+        let sy = style_add(
+            &raw mut (*wp).cached_active_gc,
+            oo,
+            c!("window-active-style"),
+            ft,
+        );
+        (*wp).cached_active_dim = (*sy).dim as u32;
+
+        tty_window_default_style(&raw mut (*wp).cached_gc, wp);
+        let sy = style_add(&raw mut (*wp).cached_gc, oo, c!("window-style"), ft);
+        (*wp).cached_dim = (*sy).dim as u32;
+
+        format_free(ft);
+    }
+}
+
+/// Get the default colours of a pane. If `dim` is not null, it is set to the dim percentage of
+/// the pane style.
+pub unsafe fn tty_default_colours(gc: *mut grid_cell, wp: *mut window_pane, dim: *mut u32) {
+    unsafe {
         if (*wp).flags.intersects(window_pane_flags::PANE_STYLECHANGED) {
-            // log_debug("%%%u: style changed", (*wp).id);
-            (*wp).flags &= !window_pane_flags::PANE_STYLECHANGED;
-
-            let ft = format_create(
-                null_mut(),
-                null_mut(),
-                (FORMAT_PANE | (*wp).id) as i32,
-                format_flags::FORMAT_NOJOBS,
-            );
-            format_defaults(ft, null_mut(), None, None, NonNull::new(wp));
-            tty_window_default_style(&raw mut (*wp).cached_active_gc, wp);
-            style_add(
-                &raw mut (*wp).cached_active_gc,
-                oo,
-                c!("window-active-style"),
-                ft,
-            );
-            tty_window_default_style(&raw mut (*wp).cached_gc, wp);
-            style_add(&raw mut (*wp).cached_gc, oo, c!("window-style"), ft);
-            format_free(ft);
+            tty_style_changed(wp);
         }
 
-        if (*gc).fg == 8 {
-            if wp == (*(*wp).window).active && (*wp).cached_active_gc.fg != 8 {
-                (*gc).fg = (*wp).cached_active_gc.fg;
-            } else {
-                (*gc).fg = (*wp).cached_gc.fg;
-            }
+        memcpy__(gc, &raw const GRID_DEFAULT_CELL);
+        if wp == (*(*wp).window).active && (*wp).cached_active_gc.fg != 8 {
+            (*gc).fg = (*wp).cached_active_gc.fg;
+        } else {
+            (*gc).fg = (*wp).cached_gc.fg;
+        }
+        if wp == (*(*wp).window).active && (*wp).cached_active_gc.bg != 8 {
+            (*gc).bg = (*wp).cached_active_gc.bg;
+        } else {
+            (*gc).bg = (*wp).cached_gc.bg;
         }
 
-        if (*gc).bg == 8 {
-            if wp == (*(*wp).window).active && (*wp).cached_active_gc.bg != 8 {
-                (*gc).bg = (*wp).cached_active_gc.bg;
+        if !dim.is_null() {
+            *dim = if wp == (*(*wp).window).active {
+                (*wp).cached_active_dim
             } else {
-                (*gc).bg = (*wp).cached_gc.bg;
-            }
+                (*wp).cached_dim
+            };
         }
     }
 }
 
-pub unsafe fn tty_default_attributes(
-    tty: *mut tty,
-    defaults: *const grid_cell,
-    palette: *const colour_palette,
-    bg: u32,
-    hl: *mut hyperlinks,
-) {
+pub unsafe fn tty_default_attributes(tty: *mut tty, bg: u32, style_ctx: *const tty_style_ctx) {
     unsafe {
         let mut gc: grid_cell = zeroed();
         memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
         gc.bg = bg as i32;
-        tty_attributes(tty, &gc, defaults, palette, hl);
+        tty_attributes(tty, &gc, style_ctx);
     }
 }
 
@@ -3796,13 +3746,6 @@ pub unsafe extern "C-unwind" fn tty_clipboard_query_callback(
     tty: NonNull<tty>,
 ) {
     unsafe {
-        let c = (*tty.as_ptr()).client;
-
-        (*c).flags &= !client_flag::CLIPBOARDBUFFER;
-        free_((*c).clipboard_panes);
-        (*c).clipboard_panes = null_mut();
-        (*c).clipboard_npanes = 0;
-
         (*tty.as_ptr()).flags &= !tty_flags::TTY_OSC52QUERY;
     }
 }
@@ -3814,19 +3757,116 @@ pub unsafe fn tty_clipboard_query(tty: *mut tty) {
             tv_usec: 0,
         };
 
-        if (!(*tty).flags.intersects(tty_flags::TTY_STARTED))
-            || ((*tty).flags.intersects(tty_flags::TTY_OSC52QUERY))
+        if (*tty).flags.intersects(tty_flags::TTY_STARTED)
+            && !(*tty).flags.intersects(tty_flags::TTY_OSC52QUERY)
         {
-            return;
+            tty_putcode_ss(tty, tty_code_code::TTYC_MS, c!(""), c!("?"));
+            (*tty).flags |= tty_flags::TTY_OSC52QUERY;
+            evtimer_add(&raw mut (*tty).clipboard_timer, &tv);
         }
-        tty_putcode_ss(tty, tty_code_code::TTYC_MS, c!(""), c!("?"));
+    }
+}
 
-        (*tty).flags |= tty_flags::TTY_OSC52QUERY;
-        evtimer_set(
-            &raw mut (*tty).clipboard_timer,
-            tty_clipboard_query_callback,
-            NonNull::new_unchecked(tty),
-        );
-        evtimer_add(&raw mut (*tty).clipboard_timer, &tv);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Colour of `tty_check_fg` for a 256-colour `fg` on `bg`, on a terminal with `colours` colours.
+    fn check_fg(colours: i32, fg: i32, bg: i32) -> i32 {
+        // SAFETY: an all-zero tty_code is TTY_CODE_NONE and the zero tty is only read for its term.
+        unsafe {
+            let mut codes: Vec<tty_code> = (0..=tty_code_code::TTYC_XT as usize)
+                .map(|_| zeroed())
+                .collect();
+            codes[tty_code_code::TTYC_COLORS as usize] = tty_code {
+                type_: tty_code_type::Number,
+                value: tty_code_union { number: colours },
+            };
+            let mut term: tty_term = zeroed();
+            term.codes = codes.as_mut_ptr();
+            let mut t: tty = zeroed();
+            t.term = &raw mut term;
+            let mut gc = GRID_DEFAULT_CELL;
+            gc.flags |= grid_flag::NOPALETTE;
+            gc.fg = fg | COLOUR_FLAG_256;
+            gc.bg = bg;
+            tty_check_fg(&raw const t, null(), &raw mut gc);
+            gc.fg
+        }
+    }
+
+    #[test]
+    fn bright_black_on_black_becomes_white_with_eight_colours() {
+        assert_eq!(check_fg(8, 8, 0), 7);
+    }
+
+    #[test]
+    fn bright_black_is_kept_when_background_is_not_black() {
+        assert_eq!(check_fg(8, 8, 1), 0);
+        assert_eq!(check_fg(8, 8, 8), 0);
+    }
+
+    #[test]
+    fn bright_black_is_aixterm_with_sixteen_colours() {
+        assert_eq!(check_fg(16, 8, 0), 90);
+    }
+
+    #[test]
+    fn bright_white_on_white_becomes_black_with_eight_colours() {
+        assert_eq!(check_fg(8, 15, 7), 0);
+    }
+
+    #[test]
+    fn bright_white_is_kept_when_background_is_not_white() {
+        assert_eq!(check_fg(8, 15, 0), 7);
+        assert_eq!(check_fg(8, 15, 6), 7);
+    }
+
+    #[test]
+    fn white_on_white_without_the_bright_bit_is_not_changed() {
+        assert_eq!(check_fg(8, 7, 7), 7);
+    }
+
+    /// Is the bright attribute of the terminal cell still set after `tty_colours_fg` moves the
+    /// cell from the foreground colour `old` to `new`? It is gone only if the terminal was reset.
+    fn bright_kept_by_fg_change(old: i32, new: i32) -> bool {
+        // SAFETY: an all-zero tty_code is TTY_CODE_NONE, so no code is written, and the zero
+        // tty is only read for its term and its cell.
+        unsafe {
+            let mut codes: Vec<tty_code> = (0..=tty_code_code::TTYC_XT as usize)
+                .map(|_| zeroed())
+                .collect();
+            let mut term: tty_term = zeroed();
+            term.codes = codes.as_mut_ptr();
+            let mut t: tty = zeroed();
+            t.term = &raw mut term;
+            memcpy__(&raw mut t.cell, &raw const GRID_DEFAULT_CELL);
+            t.cell.attr = grid_attr::GRID_ATTR_BRIGHT;
+            t.cell.fg = old;
+            let mut gc = GRID_DEFAULT_CELL;
+            gc.fg = new;
+            tty_colours_fg(&raw mut t, &raw const gc);
+            t.cell.attr.intersects(grid_attr::GRID_ATTR_BRIGHT)
+        }
+    }
+
+    #[test]
+    fn a_bright_aixterm_colour_is_reset_when_the_new_colour_is_not_bright() {
+        assert!(!bright_kept_by_fg_change(91, 1));
+        assert!(!bright_kept_by_fg_change(97, 7));
+        assert!(!bright_kept_by_fg_change(97, 256 | COLOUR_FLAG_256));
+    }
+
+    #[test]
+    fn a_colour_that_is_not_aixterm_bright_is_not_reset() {
+        assert!(bright_kept_by_fg_change(1, 2));
+        assert!(bright_kept_by_fg_change(98, 1));
+        assert!(bright_kept_by_fg_change(100 | COLOUR_FLAG_256, 2));
+        assert!(bright_kept_by_fg_change(200 | COLOUR_FLAG_256, 100 | COLOUR_FLAG_256));
+    }
+
+    #[test]
+    fn a_bright_aixterm_colour_is_kept_for_another_bright_aixterm_colour() {
+        assert!(bright_kept_by_fg_change(91, 92));
     }
 }

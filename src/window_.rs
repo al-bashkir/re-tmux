@@ -19,7 +19,7 @@ use crate::libc::{
 #[cfg(feature = "utempter")]
 use crate::utempter::utempter_remove_record;
 use crate::*;
-use crate::options_::{options_create, options_free, options_get_number___, options_get_string_};
+use crate::options_::{options_create, options_free, options_get_number___};
 
 /// Default pixel cell sizes.
 pub const DEFAULT_XPIXEL: u32 = 16;
@@ -203,7 +203,7 @@ pub unsafe fn winlink_previous_by_number(
         for _ in 0..n {
             wl = rb_prev(wl);
             if wl.is_null() {
-                wl = rb_min(&raw mut (*s).windows);
+                wl = rb_max(&raw mut (*s).windows);
             }
         }
     }
@@ -277,6 +277,7 @@ pub unsafe fn window_create(sx: u32, sy: u32, mut xpixel: u32, mut ypixel: u32) 
         (*w).flags = window_flag::empty();
 
         tailq_init(&raw mut (*w).panes);
+        tailq_init(&raw mut (*w).z_index);
         tailq_init(&raw mut (*w).last_panes);
         (*w).active = null_mut();
 
@@ -291,6 +292,8 @@ pub unsafe fn window_create(sx: u32, sy: u32, mut xpixel: u32, mut ypixel: u32) 
         (*w).ypixel = ypixel;
 
         (*w).options = options_create(GLOBAL_W_OPTIONS);
+        (*w).sb = options_get_number___(&*(*w).options, "pane-scrollbars");
+        (*w).sb_pos = options_get_number___(&*(*w).options, "pane-scrollbars-position");
 
         (*w).references = 0;
         tailq_init(&raw mut (*w).winlinks);
@@ -298,7 +301,9 @@ pub unsafe fn window_create(sx: u32, sy: u32, mut xpixel: u32, mut ypixel: u32) 
         (*w).id = NEXT_WINDOW_ID.fetch_add(1, atomic::Ordering::Relaxed);
         rb_insert(&raw mut WINDOWS, w);
 
-        window_set_fill_character(NonNull::new_unchecked(w));
+        if gettimeofday(&raw mut (*w).creation_time, null_mut()) != 0 {
+            fatal("gettimeofday failed");
+        }
         window_update_activity(NonNull::new_unchecked(w));
 
         log_debug!(
@@ -322,17 +327,26 @@ unsafe fn window_destroy(w: *mut window) {
             (*w).references
         );
 
-        window_unzoom(w, 0);
+        // Reset the zoom by hand: window_unzoom can fire events, which can release the last
+        // reference to the window and destroy it again.
+        if (*w).flags.intersects(window_flag::ZOOMED) {
+            (*w).flags &= !window_flag::ZOOMED;
+            for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+                (*wp).flags &= !window_pane_flags::PANE_ZOOMED;
+                (*wp).saved_layout_cell = null_mut();
+            }
+        }
         rb_remove(&raw mut WINDOWS, w);
 
         if !(*w).layout_root.is_null() {
-            layout_free_cell((*w).layout_root);
+            layout_free_cell((*w).layout_root, false);
         }
         if !(*w).saved_layout_root.is_null() {
-            layout_free_cell((*w).saved_layout_root);
+            layout_free_cell((*w).saved_layout_root, false);
         }
         free((*w).old_layout as _);
 
+        menu_destroy(w);
         window_destroy_panes(w);
 
         if event_initialized(&raw mut (*w).name_event) != 0 {
@@ -347,7 +361,6 @@ unsafe fn window_destroy(w: *mut window) {
         }
 
         options_free((*w).options);
-        free((*w).fill_character as _);
 
         free((*w).name as _);
         free(w as _);
@@ -357,16 +370,28 @@ unsafe fn window_destroy(w: *mut window) {
 pub unsafe fn window_pane_destroy_ready(wp: *mut window_pane) -> bool {
     let mut n = 0;
     unsafe {
-        if (*wp).pipe_fd != -1 {
-            if EVBUFFER_LENGTH((*(*wp).pipe_event).output) != 0 {
-                return false;
-            }
-            if ioctl((*wp).fd, FIONREAD, &raw mut n) != -1 && n > 0 {
-                return false;
-            }
+        if (*wp).pipe_fd != -1 && EVBUFFER_LENGTH((*(*wp).pipe_event).output) != 0 {
+            return false;
+        }
+        // Not while the pty still has output to read, piped or not.
+        if ioctl((*wp).fd, FIONREAD, &raw mut n) != -1 && n > 0 {
+            return false;
         }
 
         if !(*wp).flags.intersects(window_pane_flags::PANE_EXITED) {
+            return false;
+        }
+
+        // If a command queue item is blocked on this pane, wait for the exit status of the child
+        // before destroying it.
+        if !(*wp).wait_item.is_null()
+            && !(*wp).flags.intersects(window_pane_flags::PANE_STATUSREADY)
+        {
+            return false;
+        }
+        // The same for an editor, which needs the status to know if it has finished.
+        if !(*wp).editor.is_null() && !(*wp).flags.intersects(window_pane_flags::PANE_STATUSREADY)
+        {
             return false;
         }
     }
@@ -389,6 +414,10 @@ pub unsafe fn window_add_ref(w: *mut window, from: *const u8) {
 
 pub unsafe fn window_remove_ref(w: *mut window, from: *const u8) {
     unsafe {
+        if (*w).references == 1 {
+            events_fire_window("window-closed", w);
+        }
+
         (*w).references -= 1;
         log_debug!(
             "{}: @{} {}, now {}",
@@ -404,15 +433,153 @@ pub unsafe fn window_remove_ref(w: *mut window, from: *const u8) {
     }
 }
 
-pub unsafe fn window_set_name(w: *mut window, new_name: *const u8) {
+/// Take a reference to a pane: it is freed when the last reference is removed, not when it is
+/// destroyed.
+pub unsafe fn window_pane_add_ref(wp: *mut window_pane, from: *const u8) {
     unsafe {
-        free_((*w).name);
-        utf8_stravis(
-            &raw mut (*w).name,
-            new_name,
-            vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE | vis_flags::VIS_TAB | vis_flags::VIS_NL,
+        (*wp).references += 1;
+        log_debug!(
+            "{}: %{} {}, now {}",
+            "window_pane_add_ref",
+            (*wp).id,
+            _s(from),
+            (*wp).references,
         );
-        notify_window(c"window-renamed", w);
+    }
+}
+
+pub unsafe fn window_pane_remove_ref(wp: *mut window_pane, from: *const u8) {
+    unsafe {
+        (*wp).references -= 1;
+        log_debug!(
+            "{}: %{} {}, now {}",
+            "window_pane_remove_ref",
+            (*wp).id,
+            _s(from),
+            (*wp).references,
+        );
+
+        if (*wp).references == 0 {
+            window_pane_free(wp);
+        }
+    }
+}
+
+/// Fire the event for a renamed window with the old and the new name.
+unsafe fn window_fire_renamed(w: *mut window, old_name: &[u8]) {
+    unsafe {
+        let mut ep = event_payload_create();
+        let mut fs: cmd_find_state = zeroed();
+
+        cmd_find_from_window(&raw mut fs, w, cmd_find_flags::empty());
+        event_payload_set_target(&mut ep, &raw const fs);
+        event_payload_set_window(&mut ep, "window", w);
+        event_payload_set_string(&mut ep, "old_name", old_name);
+        event_payload_set_string(&mut ep, "new_name", CStr::from_ptr((*w).name.cast()).to_bytes());
+        events_fire("window-renamed", ep);
+    }
+}
+
+/// Fire the event for a new active pane of a window, with the pane that was active before it.
+unsafe fn window_fire_pane_changed(w: *mut window, wp: *mut window_pane, lastwp: *mut window_pane) {
+    unsafe {
+        let mut ep = event_payload_create();
+        let mut fs: cmd_find_state = zeroed();
+
+        cmd_find_from_pane(&raw mut fs, wp, cmd_find_flags::empty());
+        event_payload_set_target(&mut ep, &raw const fs);
+        event_payload_set_window(&mut ep, "window", w);
+        event_payload_set_pane(&mut ep, "pane", wp);
+        event_payload_set_pane(&mut ep, "new_pane", wp);
+        if !lastwp.is_null() {
+            event_payload_set_pane(&mut ep, "old_pane", lastwp);
+        }
+        events_fire("window-pane-changed", ep);
+    }
+}
+
+/// Fire the event for a pane that moved to another window, with the old and new window and index.
+pub(crate) unsafe fn window_fire_pane_moved(
+    wp: *mut window_pane,
+    old_w: *mut window,
+    old_idx: i32,
+    new_w: *mut window,
+    new_idx: i32,
+) {
+    unsafe {
+        let mut ep = event_payload_create();
+        let mut fs: cmd_find_state = zeroed();
+
+        cmd_find_from_pane(&raw mut fs, wp, cmd_find_flags::empty());
+        event_payload_set_target(&mut ep, &raw const fs);
+        event_payload_set_pane(&mut ep, "pane", wp);
+        event_payload_set_window(&mut ep, "window", new_w);
+        event_payload_set_window(&mut ep, "old_window", old_w);
+        event_payload_set_window(&mut ep, "new_window", new_w);
+        if old_idx != -1 {
+            event_payload_set_int(&mut ep, "old_window_index", old_idx);
+        }
+        if new_idx != -1 {
+            event_payload_set_int(&mut ep, "window_index", new_idx);
+            event_payload_set_int(&mut ep, "new_window_index", new_idx);
+        }
+        events_fire("pane-moved", ep);
+    }
+}
+
+/// Fire the event for a prompt that was opened or closed in a pane, with its type.
+unsafe fn window_fire_pane_prompt(name: &str, wp: *mut window_pane, type_: prompt_type) {
+    unsafe {
+        let mut ep = event_payload_create();
+        let mut fs: cmd_find_state = zeroed();
+
+        cmd_find_from_pane(&raw mut fs, wp, cmd_find_flags::empty());
+        event_payload_set_target(&mut ep, &raw const fs);
+        event_payload_set_pane(&mut ep, "pane", wp);
+        event_payload_set_window(&mut ep, "window", (*wp).window);
+        event_payload_set_string(&mut ep, "prompt_type", prompt_type_string(type_).as_bytes());
+        events_fire(name, ep);
+    }
+}
+
+/// Fire the event for a change of the mode of a pane: the name of the mode before and after it,
+/// each missing if the pane has none, and if a mode was entered or left.
+unsafe fn window_fire_pane_mode_changed(
+    name: &str,
+    wp: *mut window_pane,
+    previous: Option<&str>,
+    current: Option<&str>,
+    entered: bool,
+) {
+    unsafe {
+        let mut ep = event_payload_create();
+        let mut fs: cmd_find_state = zeroed();
+
+        cmd_find_from_pane(&raw mut fs, wp, cmd_find_flags::empty());
+        event_payload_set_target(&mut ep, &raw const fs);
+        event_payload_set_pane(&mut ep, "pane", wp);
+        event_payload_set_window(&mut ep, "window", (*wp).window);
+
+        if let Some(current) = current {
+            event_payload_set_string(&mut ep, "current_mode", current.as_bytes());
+        }
+        if let Some(previous) = previous {
+            event_payload_set_string(&mut ep, "previous_mode", previous.as_bytes());
+        }
+        event_payload_set_int(&mut ep, "mode_entered", entered as i32);
+
+        events_fire(name, ep);
+    }
+}
+
+pub unsafe fn window_set_name(w: *mut window, new_name: *const u8, untrusted: bool) {
+    unsafe {
+        if let Some(name) = clean_name(new_name, untrusted) {
+            let last = CStr::from_ptr((*w).name.cast()).to_bytes().to_vec();
+            free_((*w).name);
+            (*w).name = xstrdup__(&name);
+            window_fire_renamed(w, &last);
+        }
     }
 }
 
@@ -445,12 +612,17 @@ pub unsafe fn window_resize(w: *mut window, sx: u32, sy: u32, mut xpixel: i32, m
 
         (*w).sx = sx;
         (*w).sy = sy;
+        if !(*w).menu.is_null() {
+            menu_resize((*w).menu, w);
+            server_redraw_window(w);
+        }
         if xpixel != -1 {
             (*w).xpixel = xpixel as u32;
         }
         if ypixel != -1 {
             (*w).ypixel = ypixel as u32;
         }
+        redraw_invalidate_scene(w);
     }
 }
 
@@ -475,8 +647,9 @@ pub unsafe fn window_pane_send_resize(wp: *mut window_pane, sx: u32, sy: u32) {
 
         ws.ws_col = sx as u16;
         ws.ws_row = sy as u16;
-        ws.ws_xpixel = (*w).xpixel as u16 * ws.ws_col;
-        ws.ws_ypixel = (*w).ypixel as u16 * ws.ws_row;
+        // C makes these sums in unsigned int and truncates them to 16 bits.
+        ws.ws_xpixel = ((*w).xpixel as u16).wrapping_mul(ws.ws_col);
+        ws.ws_ypixel = ((*w).ypixel as u16).wrapping_mul(ws.ws_row);
 
         // TODO sun ifdef
 
@@ -486,8 +659,51 @@ pub unsafe fn window_pane_send_resize(wp: *mut window_pane, sx: u32, sy: u32) {
     }
 }
 
+pub unsafe fn window_has_floating_panes(w: *mut window) -> bool {
+    unsafe {
+        tailq_foreach::<_, discr_entry>(&raw mut (*w).panes)
+            .any(|wp| window_pane_is_floating(wp.as_ptr()))
+    }
+}
+
 pub unsafe fn window_has_pane(w: *mut window, wp: *mut window_pane) -> bool {
     unsafe { tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).any(|wp1| wp1.as_ptr() == wp) }
+}
+
+/// Is the cell at x,y inside the pane, borders of a floating pane included?
+pub unsafe fn window_pane_contains(wp: *mut window_pane, x: u32, y: u32) -> bool {
+    unsafe {
+        if !window_pane_is_visible(wp) {
+            return false;
+        }
+
+        let (xoff, yoff, sx, sy) = window_pane_full_size_offset(wp);
+        let (xoff, yoff, sx, sy) = (xoff as i64, yoff as i64, sx as i64, sy as i64);
+        let (x, y) = (x as i64, y as i64);
+        if !window_pane_is_floating(wp) {
+            if x < xoff || x > xoff + sx {
+                return false;
+            }
+            if y < yoff || y > yoff + sy {
+                return false;
+            }
+        } else if window_pane_get_pane_lines(wp) == pane_lines::PANE_LINES_NONE {
+            if x < xoff || x >= xoff + sx {
+                return false;
+            }
+            if y < yoff || y >= yoff + sy {
+                return false;
+            }
+        } else {
+            if x < xoff - 1 || x > xoff + sx {
+                return false;
+            }
+            if y < yoff - 1 || y > yoff + sy {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 pub unsafe fn window_update_focus(w: *mut window) {
@@ -512,6 +728,8 @@ pub unsafe fn window_pane_update_focus(wp: *mut window_pane) {
                         && (*(*c).session).attached != 0
                         && (*c).flags.intersects(client_flag::FOCUSED)
                         && (*(*(*c).session).curw).window == (*wp).window
+                        && (*c).overlay_draw.is_none()
+                        && (*(*wp).window).menu.is_null()
                     {
                         focused = true;
                         break;
@@ -523,14 +741,14 @@ pub unsafe fn window_pane_update_focus(wp: *mut window_pane) {
                 if (*wp).base.mode.intersects(mode_flag::MODE_FOCUSON) {
                     bufferevent_write((*wp).event, c!("\x1b[O") as _, 3);
                 }
-                notify_pane(c"pane-focus-out", wp);
+                events_fire_pane("pane-focus-out", wp);
                 (*wp).flags &= !window_pane_flags::PANE_FOCUSED;
             } else if focused && !(*wp).flags.intersects(window_pane_flags::PANE_FOCUSED) {
                 log_debug!("{}: %%{} focus in", "window_pane_update_focus", (*wp).id);
                 if (*wp).base.mode.intersects(mode_flag::MODE_FOCUSON) {
                     bufferevent_write((*wp).event, c!("\x1b[I") as _, 3);
                 }
-                notify_pane(c"pane-focus-in", wp);
+                events_fire_pane("pane-focus-in", wp);
                 (*wp).flags |= window_pane_flags::PANE_FOCUSED;
             } else {
                 log_debug!(
@@ -553,6 +771,12 @@ pub unsafe fn window_set_active_pane(w: *mut window, wp: *mut window_pane, notif
         if wp == (*w).active {
             return 0;
         }
+        if !(*w).modal.is_null() && wp != (*w).modal {
+            return 0;
+        }
+        if (*w).flags.intersects(window_flag::ZOOMED) && !window_pane_is_visible(wp) {
+            window_unzoom(w, 1);
+        }
         lastwp = (*w).active;
 
         window_pane_stack_remove(&raw mut (*w).last_panes, wp);
@@ -568,9 +792,10 @@ pub unsafe fn window_set_active_pane(w: *mut window, wp: *mut window_pane, notif
         }
 
         tty_update_window_offset(w);
+        server_redraw_window(w);
 
         if notify != 0 {
-            notify_window(c"window-pane-changed", w);
+            window_fire_pane_changed(w, (*w).active, lastwp);
         }
     }
     1
@@ -586,6 +811,9 @@ fn window_pane_get_palette(wp: Option<&window_pane>, c: i32) -> i32 {
 
 pub unsafe fn window_redraw_active_switch(w: *mut window, mut wp: *mut window_pane) {
     unsafe {
+        if !(*w).modal.is_null() && wp != (*w).modal {
+            return;
+        }
         if wp == (*w).active {
             return;
         }
@@ -596,6 +824,8 @@ pub unsafe fn window_redraw_active_switch(w: *mut window, mut wp: *mut window_pa
             let gc1 = &raw mut (*wp).cached_gc;
             let gc2 = &raw mut (*wp).cached_active_gc;
             if grid_cells_look_equal(gc1, gc2) == 0 {
+                (*wp).flags |= window_pane_flags::PANE_REDRAW;
+            } else if (*wp).cached_dim != (*wp).cached_active_dim {
                 (*wp).flags |= window_pane_flags::PANE_REDRAW;
             } else {
                 let mut c1 = window_pane_get_palette(ptr_to_ref(wp), (*gc1).fg);
@@ -613,22 +843,123 @@ pub unsafe fn window_redraw_active_switch(w: *mut window, mut wp: *mut window_pa
             if wp == (*w).active {
                 break;
             }
+
+            // If the pane is floating, move to the front.
+            if window_pane_is_floating(wp) {
+                tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+                tailq_insert_head::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+                (*wp).flags |= window_pane_flags::PANE_REDRAW;
+                redraw_invalidate_scene(w);
+            }
+
             wp = (*w).active;
+            if wp.is_null() {
+                break;
+            }
         }
+    }
+}
+
+/// Does a floating pane, including its borders and scrollbar, overlap any cell of another pane,
+/// including its scrollbar?
+pub unsafe fn window_pane_floating_overlaps(fwp: *mut window_pane, wp: *mut window_pane) -> bool {
+    unsafe {
+        if !window_pane_is_floating(fwp) {
+            return false;
+        }
+
+        let (fxoff, fyoff, fsx, fsy) = window_pane_full_size_offset(fwp);
+        let (xoff, yoff, sx, sy) = window_pane_full_size_offset(wp);
+        // The sums are in 64 bits: a pane may start outside the window.
+        let (fxoff, fyoff, fsx, fsy) = (fxoff as i64, fyoff as i64, fsx as i64, fsy as i64);
+        let (xoff, yoff, sx, sy) = (xoff as i64, yoff as i64, sx as i64, sy as i64);
+        let border = i64::from(window_pane_get_pane_lines(fwp) != pane_lines::PANE_LINES_NONE);
+
+        if fxoff - border >= xoff + sx || fxoff + fsx + border <= xoff {
+            return false;
+        }
+        if fyoff - border >= yoff + sy || fyoff + fsy + border <= yoff {
+            return false;
+        }
+        true
     }
 }
 
 pub unsafe fn window_get_active_at(w: *mut window, x: u32, y: u32) -> *mut window_pane {
     unsafe {
-        for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
-            if !window_pane_visible(wp) {
+        let pane_status = window_get_pane_status(w);
+
+        if !(*w).modal.is_null() {
+            if window_pane_contains((*w).modal, x, y) {
+                return (*w).modal;
+            }
+            return null_mut();
+        }
+
+        // A floating pane is above every tiled pane, including their status lines, so check those
+        // first.
+        for wp in tailq_foreach::<_, discr_zentry>(&raw mut (*w).z_index).map(NonNull::as_ptr) {
+            if window_pane_is_floating(wp) && window_pane_contains(wp, x, y) {
+                return wp;
+            }
+        }
+
+        // When panes share a border, prefer the pane for which the border is the status line.
+        // Without it the pane above gets the click and the mouse controls on the status line of the
+        // lower pane stop working.
+        if pane_status == pane_status::PANE_STATUS_TOP as i32 {
+            for wp in tailq_foreach::<_, discr_zentry>(&raw mut (*w).z_index).map(NonNull::as_ptr) {
+                if !window_pane_is_visible(wp)
+                    || window_pane_is_floating(wp)
+                {
+                    continue;
+                }
+                let (xoff, yoff, sx, _) = window_pane_full_size_offset(wp);
+                if (x as i64) < xoff as i64 || x as i64 > xoff as i64 + sx as i64 {
+                    continue;
+                }
+                if y as i64 == yoff as i64 - 1 {
+                    return wp;
+                }
+            }
+        }
+
+        for wp in tailq_foreach::<_, discr_zentry>(&raw mut (*w).z_index).map(NonNull::as_ptr) {
+            if !window_pane_is_visible(wp) {
                 continue;
             }
-            if x < (*wp).xoff || x > (*wp).xoff + (*wp).sx {
-                continue;
-            }
-            if y < (*wp).yoff || y > (*wp).yoff + (*wp).sy {
-                continue;
+            let (xoff, yoff, sx, sy) = window_pane_full_size_offset(wp);
+            // The offsets are signed: a pane with a scrollbar on the left may start before 0.
+            let (xoff, yoff) = (xoff as i64, yoff as i64);
+            let (x, y, sx, sy) = (x as i64, y as i64, sx as i64, sy as i64);
+            if !window_pane_is_floating(wp) {
+                // Tiled - to and including the right border, excluding the bottom border.
+                if x < xoff || x > xoff + sx {
+                    continue;
+                }
+                if pane_status == pane_status::PANE_STATUS_TOP as i32 {
+                    if y < yoff - 1 || y > yoff + sy {
+                        continue;
+                    }
+                } else if y < yoff || y > yoff + sy {
+                    continue;
+                }
+            } else if window_pane_get_pane_lines(wp) == pane_lines::PANE_LINES_NONE {
+                // Floating with no border.
+                if x < xoff || x >= xoff + sx {
+                    continue;
+                }
+                if y < yoff || y >= yoff + sy {
+                    continue;
+                }
+            } else {
+                // Floating - include all borders.
+                if x < xoff - 1 || x > xoff + sx {
+                    continue;
+                }
+                if y < yoff - 1 || y > yoff + sy {
+                    continue;
+                }
             }
             return wp;
         }
@@ -644,8 +975,7 @@ pub unsafe fn window_find_string(w: *mut window, s: &str) -> *mut window_pane {
         let mut x = (*w).sx / 2;
         let mut y = (*w).sy / 2;
 
-        let status: Result<pane_status, _> =
-            options_get_number___::<i32>(&*(*w).options, "pane-border-status").try_into();
+        let status: Result<pane_status, _> = window_get_pane_status(w).try_into();
         match status {
             Ok(pane_status::PANE_STATUS_TOP) => top += 1,
             Ok(pane_status::PANE_STATUS_BOTTOM) => bottom -= 1,
@@ -688,13 +1018,20 @@ pub unsafe fn window_zoom(wp: *mut window_pane) -> i32 {
             return -1;
         }
 
-        if window_count_panes(w) == 1 {
+        if window_count_panes(w, true) == 1 {
             return -1;
         }
 
-        if (*w).active != wp {
+        if (*w).active != wp
+            && ((*w).active.is_null()
+                || !(*(*w).active)
+                    .flags
+                    .intersects(window_pane_flags::PANE_FLOATOVERZOOM)
+                || !window_pane_is_floating((*w).active))
+        {
             window_set_active_pane(w, wp, 1);
         }
+        (*wp).flags |= window_pane_flags::PANE_ZOOMED;
 
         for wp1 in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
             (*wp1).saved_layout_cell = (*wp1).layout_cell;
@@ -703,40 +1040,141 @@ pub unsafe fn window_zoom(wp: *mut window_pane) -> i32 {
 
         (*w).saved_layout_root = (*w).layout_root;
         layout_init(w, wp);
+        for wp1 in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+            let lc = (*wp1).saved_layout_cell;
+            if wp1 == wp
+                || !(*wp1)
+                    .flags
+                    .intersects(window_pane_flags::PANE_FLOATOVERZOOM)
+                || lc.is_null()
+                || (*lc).flags & LAYOUT_CELL_FLOATING == 0
+            {
+                continue;
+            }
+            let mut lg = (*lc).g;
+            let lc = layout_floating_pane(w, wp, &raw mut lg);
+            layout_assign_pane(lc, wp1, 0);
+        }
+        // A floating zoom target is now tiled, so put it behind the floats.
+        let slc = (*wp).saved_layout_cell;
+        if !slc.is_null() && (*slc).flags & LAYOUT_CELL_FLOATING != 0 {
+            tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+            tailq_insert_tail::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+        }
         (*w).flags |= window_flag::ZOOMED;
-        notify_window(c"window-layout-changed", w);
+        events_fire_window("window-zoomed", w);
+        events_fire_window("window-layout-changed", w);
 
+        redraw_invalidate_scene(w);
         0
     }
 }
 
 pub unsafe fn window_unzoom(w: *mut window, notify: i32) -> i32 {
     unsafe {
+        let mut zoomed: *mut window_pane = null_mut();
+
         if !(*w).flags.intersects(window_flag::ZOOMED) {
             return -1;
         }
 
+        for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+            if (*wp).flags.intersects(window_pane_flags::PANE_ZOOMED) {
+                zoomed = wp;
+            }
+            if !(*wp)
+                .flags
+                .intersects(window_pane_flags::PANE_FLOATOVERZOOM)
+            {
+                continue;
+            }
+            if (*wp).flags.intersects(window_pane_flags::PANE_ZOOMED) {
+                continue;
+            }
+            let slc = (*wp).saved_layout_cell;
+            if slc.is_null() || (*wp).layout_cell.is_null() {
+                continue;
+            }
+            (*slc).g = (*(*wp).layout_cell).g;
+            (*slc).fg = (*(*wp).layout_cell).fg;
+        }
+
         (*w).flags &= !window_flag::ZOOMED;
-        layout_free(w);
+        layout_free(w, false);
         (*w).layout_root = (*w).saved_layout_root;
         (*w).saved_layout_root = null_mut();
 
         for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
             (*wp).layout_cell = (*wp).saved_layout_cell;
             (*wp).saved_layout_cell = null_mut();
+            (*wp).flags &= !window_pane_flags::PANE_ZOOMED;
+        }
+        // Put a floating zoom target back into the floating part of the list.
+        if !zoomed.is_null() && window_pane_is_floating(zoomed) {
+            tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, zoomed);
+            if zoomed == (*w).active {
+                tailq_insert_head::<_, discr_zentry>(&raw mut (*w).z_index, zoomed);
+            } else {
+                let wp = tailq_foreach::<_, discr_zentry>(&raw mut (*w).z_index)
+                    .map(NonNull::as_ptr)
+                    .find(|&wp| !window_pane_is_floating(wp))
+                    .unwrap_or(null_mut());
+                if wp.is_null() {
+                    tailq_insert_tail::<_, discr_zentry>(&raw mut (*w).z_index, zoomed);
+                } else {
+                    tailq_insert_before::<_, discr_zentry>(wp, zoomed);
+                }
+            }
         }
         layout_fix_panes(w, null_mut());
 
         if notify != 0 {
-            notify_window(c"window-layout-changed", w);
+            events_fire_window("window-unzoomed", w);
+            events_fire_window("window-layout-changed", w);
         }
 
+        redraw_invalidate_scene(w);
         0
+    }
+}
+
+/// The pane the window is zoomed on: the last tiled pane in the z-order, or null if the window is
+/// not zoomed.
+pub unsafe fn window_zoomed_pane(w: *mut window) -> *mut window_pane {
+    unsafe {
+        if !(*w).flags.intersects(window_flag::ZOOMED) {
+            return null_mut();
+        }
+        tailq_foreach_reverse::<_, discr_zentry>(&raw mut (*w).z_index)
+            .map(NonNull::as_ptr)
+            .find(|&wp| !(*wp).layout_cell.is_null() && !window_pane_is_floating(wp))
+            .unwrap_or(null_mut())
+    }
+}
+
+/// Is the active pane a floating pane that stays above the zoom?
+pub unsafe fn window_active_pane_is_over_zoom(w: *mut window) -> bool {
+    unsafe {
+        if !(*w).flags.intersects(window_flag::ZOOMED) {
+            return false;
+        }
+        if (*w).active.is_null() {
+            return false;
+        }
+        if !(*(*w).active)
+            .flags
+            .intersects(window_pane_flags::PANE_FLOATOVERZOOM)
+        {
+            return false;
+        }
+        window_pane_is_floating((*w).active)
     }
 }
 
 pub unsafe fn window_push_zoom(w: *mut window, always: bool, flag: bool) -> bool {
     unsafe {
+        let wp = window_zoomed_pane(w);
+
         log_debug!(
             "{}: @{} {}",
             "window_push_zoom",
@@ -748,13 +1186,19 @@ pub unsafe fn window_push_zoom(w: *mut window, always: bool, flag: bool) -> bool
         } else {
             (*w).flags &= !window_flag::WASZOOMED;
         }
-
+        if (*w).flags.intersects(window_flag::WASZOOMED) {
+            (*w).was_zoomed = wp;
+        } else {
+            (*w).was_zoomed = null_mut();
+        }
         window_unzoom(w, 1) == 0
     }
 }
 
 pub unsafe fn window_pop_zoom(w: *mut window) -> bool {
     unsafe {
+        let mut wp = (*w).was_zoomed;
+
         log_debug!(
             "{}: @{} {}",
             "window_pop_zoom",
@@ -762,7 +1206,22 @@ pub unsafe fn window_pop_zoom(w: *mut window) -> bool {
             (*w).flags.intersects(window_flag::WASZOOMED) as i32,
         );
         if (*w).flags.intersects(window_flag::WASZOOMED) {
-            return window_zoom((*w).active) == 0;
+            (*w).flags &= !window_flag::WASZOOMED;
+            (*w).was_zoomed = null_mut();
+            if !(*w).active.is_null()
+                && (!(*(*w).active)
+                    .flags
+                    .intersects(window_pane_flags::PANE_FLOATOVERZOOM)
+                    || !window_pane_is_floating((*w).active))
+            {
+                wp = (*w).active;
+            }
+            if wp.is_null() || !window_has_pane(w, wp) {
+                wp = (*w).active;
+            }
+            if !wp.is_null() {
+                return window_zoom(wp) == 0;
+            }
         }
     }
 
@@ -794,13 +1253,21 @@ pub unsafe fn window_add_pane(
             }
         } else {
             log_debug!("{}: @{} after %%{}", func, (*w).id, (*wp).id);
-            if flags.intersects(SPAWN_FULLSIZE) {
+            if flags.intersects(SPAWN_FULLSIZE | spawn_flags::SPAWN_FLOATING) {
                 tailq_insert_tail::<_, discr_entry>(&raw mut (*w).panes, wp);
             } else {
                 tailq_insert_after::<_, discr_entry>(&raw mut (*w).panes, other, wp);
             }
         }
+        if !flags.intersects(spawn_flags::SPAWN_FLOATING) {
+            tailq_insert_tail::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+        } else if !(*w).modal.is_null() {
+            tailq_insert_after::<_, discr_zentry>(&raw mut (*w).z_index, (*w).modal, wp);
+        } else {
+            tailq_insert_head::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+        }
 
+        redraw_invalidate_scene(w);
         wp
     }
 }
@@ -812,10 +1279,26 @@ pub unsafe fn window_lost_pane(w: *mut window, wp: *mut window_pane) {
         if wp == MARKED_PANE.wp {
             server_clear_marked();
         }
+        if wp == (*w).modal_last {
+            (*w).modal_last = null_mut();
+        }
+        if wp == (*w).was_zoomed {
+            (*w).was_zoomed = null_mut();
+        }
 
         window_pane_stack_remove(&raw mut (*w).last_panes, wp);
         if wp == (*w).active {
-            (*w).active = tailq_first(&raw mut (*w).last_panes);
+            let mut lastwp = null_mut();
+            if wp == (*w).modal {
+                lastwp = (*w).modal_last;
+                (*w).modal = null_mut();
+                (*w).modal_last = null_mut();
+            }
+            if !lastwp.is_null() && window_has_pane(w, lastwp) {
+                (*w).active = lastwp;
+            } else {
+                (*w).active = tailq_first(&raw mut (*w).last_panes);
+            }
             if (*w).active.is_null() {
                 (*w).active = tailq_prev::<_, _, discr_entry>(wp);
                 if (*w).active.is_null() {
@@ -825,10 +1308,14 @@ pub unsafe fn window_lost_pane(w: *mut window, wp: *mut window_pane) {
             if !(*w).active.is_null() {
                 window_pane_stack_remove(&raw mut (*w).last_panes, (*w).active);
                 (*(*w).active).flags |= window_pane_flags::PANE_CHANGED;
-                notify_window(c"window-pane-changed", w);
+                window_fire_pane_changed(w, (*w).active, wp);
                 window_update_focus(w);
             }
+        } else if wp == (*w).modal {
+            (*w).modal = null_mut();
+            (*w).modal_last = null_mut();
         }
+        redraw_invalidate_scene(w);
     }
 }
 
@@ -837,6 +1324,8 @@ pub unsafe fn window_remove_pane(w: *mut window, wp: *mut window_pane) {
         window_lost_pane(w, wp);
 
         tailq_remove::<_, discr_entry>(&raw mut (*w).panes, wp);
+        tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+        redraw_invalidate_scene(w);
         window_pane_destroy(wp);
     }
 }
@@ -905,8 +1394,73 @@ pub unsafe fn window_pane_index(wp: *mut window_pane, i: *mut u32) -> i32 {
     }
 }
 
-pub unsafe fn window_count_panes(w: *mut window) -> u32 {
-    unsafe { tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).count() as u32 }
+/// Whether a pane is floating: the flag is in its layout cell.
+pub unsafe fn window_pane_is_floating(wp: *mut window_pane) -> bool {
+    unsafe {
+        let lc = (*wp).layout_cell;
+
+        !lc.is_null() && (*lc).flags & LAYOUT_CELL_FLOATING != 0
+    }
+}
+
+/// Is the pane floating, also when it is hidden (it has no cell and its floating cell is saved)?
+pub unsafe fn window_pane_is_floating_with_hidden(wp: *mut window_pane) -> bool {
+    unsafe {
+        let mut lc = (*wp).layout_cell;
+
+        if lc.is_null() {
+            lc = (*wp).saved_layout_cell;
+        }
+        !lc.is_null() && (*lc).flags & LAYOUT_CELL_FLOATING != 0
+    }
+}
+
+/// The place of a pane in the stacking order: the number of floating panes in front of it, and one
+/// more for a tiled pane (which is behind all of them). -1 if the pane is not in the window.
+pub unsafe fn window_pane_zindex(wp: *mut window_pane, i: *mut u32) -> i32 {
+    unsafe {
+        let w = (*wp).window;
+
+        *i = 0;
+        for wq in tailq_foreach::<_, discr_zentry>(&raw mut (*w).z_index).map(NonNull::as_ptr) {
+            if wq == wp {
+                if !window_pane_is_floating(wp) {
+                    *i += 1;
+                }
+                return 0;
+            }
+            if window_pane_is_floating(wq) {
+                *i += 1;
+            }
+        }
+        -1
+    }
+}
+
+/// The place of a pane in the list of the last panes of its window, the most recent first. -1 if the
+/// pane is not in the list.
+pub unsafe fn window_pane_last_index(wp: *mut window_pane, i: *mut u32) -> i32 {
+    unsafe {
+        let w = (*wp).window;
+
+        *i = 0;
+        for wq in tailq_foreach::<_, discr_sentry>(&raw mut (*w).last_panes).map(NonNull::as_ptr) {
+            if wq == wp {
+                return 0;
+            }
+            *i += 1;
+        }
+        -1
+    }
+}
+
+/// Count the panes of a window, with the floating panes if `with_floating` is set.
+pub unsafe fn window_count_panes(w: *mut window, with_floating: bool) -> u32 {
+    unsafe {
+        tailq_foreach::<_, discr_entry>(&raw mut (*w).panes)
+            .filter(|wp| with_floating || !window_pane_is_floating(wp.as_ptr()))
+            .count() as u32
+    }
 }
 
 pub unsafe fn window_destroy_panes(w: *mut window) {
@@ -920,8 +1474,11 @@ pub unsafe fn window_destroy_panes(w: *mut window) {
         while !tailq_empty(&raw mut (*w).panes) {
             wp = tailq_first(&raw mut (*w).panes);
             tailq_remove::<_, discr_entry>(&raw mut (*w).panes, wp);
+            tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
             window_pane_destroy(wp);
         }
+        // The cached scenes point to the panes that are gone.
+        redraw_invalidate_scene(w);
     }
 }
 
@@ -960,12 +1517,44 @@ pub unsafe fn window_printable_flags(wl: *mut winlink, escape: i32) -> *const u8
             FLAGS[pos] = b'M';
             pos += 1;
         }
+        if !(*(*wl).window).modal.is_null() {
+            FLAGS[pos] = b'O';
+            pos += 1;
+        }
         if (*(*wl).window).flags.intersects(window_flag::ZOOMED) {
             FLAGS[pos] = b'Z';
             pos += 1;
         }
         FLAGS[pos] = b'\0';
         &raw mut FLAGS as *mut u8
+    }
+}
+
+/// The flags of a pane for the `pane_flags` format: * active, - last, Z zoomed, F floating, O modal.
+pub unsafe fn window_pane_printable_flags(wp: *mut window_pane) -> String {
+    unsafe {
+        let w = (*wp).window;
+        let mut flags = String::new();
+
+        if wp == (*w).active {
+            flags.push('*');
+        }
+        if wp == tailq_first(&raw mut (*w).last_panes) {
+            flags.push('-');
+        }
+        if (*wp).flags.intersects(window_pane_flags::PANE_ZOOMED) {
+            flags.push('Z');
+        }
+        if window_pane_is_floating(wp) {
+            flags.push('F');
+        }
+        if (*wp).flags.intersects(window_pane_flags::PANE_FLOATOVERZOOM) {
+            flags.push('A');
+        }
+        if wp == (*w).modal {
+            flags.push('O');
+        }
+        flags
     }
 }
 
@@ -1001,9 +1590,11 @@ pub unsafe fn window_pane_create(
     unsafe {
         let mut host: [u8; HOST_NAME_MAX + 1] = zeroed();
         let wp: *mut window_pane = xcalloc_::<window_pane>(1).as_ptr();
+        (*wp).references = 1;
         (*wp).window = w;
         (*wp).options = options_create((*w).options);
         (*wp).flags = window_pane_flags::PANE_STYLECHANGED;
+        (*wp).cmd_status = -1;
 
         (*wp).id = NEXT_WINDOW_PANE_ID.fetch_add(1, atomic::Ordering::Relaxed);
 
@@ -1023,6 +1614,8 @@ pub unsafe fn window_pane_create(
         (*wp).control_bg = -1;
         (*wp).control_fg = -1;
 
+        style_set_scrollbar_style_from_option(&raw mut (*wp).scrollbar_style, (*wp).options);
+
         (*wp).palette = colour_palette_init();
         colour_palette_from_option(Some(&mut (*wp).palette), (*wp).options);
 
@@ -1031,56 +1624,129 @@ pub unsafe fn window_pane_create(
         window_pane_default_cursor(wp);
 
         screen_init(&raw mut (*wp).status_screen, 1, 1, 0);
+        style_ranges_init(&raw mut (*wp).border_status_line.ranges);
+        evtimer_set(
+            &raw mut (*wp).sb_auto_timer,
+            window_pane_scrollbar_timer,
+            NonNull::new_unchecked(wp),
+        );
 
         if gethostname(host.as_mut_ptr(), size_of_val(&host)) == 0 {
-            screen_set_title(&raw mut (*wp).base, host.as_ptr());
+            screen_set_title(&raw mut (*wp).base, host.as_ptr(), false);
         }
 
         wp
     }
 }
 
+/// Continue the command queue item that waits for the pane to exit (new-pane -W), with the exit
+/// status of the pane as the status of the client.
+pub unsafe fn window_pane_wait_finish(wp: *mut window_pane) {
+    unsafe {
+        let item = (*wp).wait_item;
+        if item.is_null() {
+            return;
+        }
+        (*wp).wait_item = null_mut();
+
+        let mut retval = 128 + libc::SIGHUP;
+        if (*wp).flags.intersects(window_pane_flags::PANE_STATUSREADY) {
+            if libc::WIFEXITED((*wp).status) {
+                retval = libc::WEXITSTATUS((*wp).status);
+            } else if libc::WIFSIGNALED((*wp).status) {
+                retval = libc::WTERMSIG((*wp).status) + 128;
+            }
+        }
+
+        let c = cmdq_get_client(item);
+        if !c.is_null() && (*c).session.is_null() {
+            (*c).retval = retval;
+        }
+        cmdq_continue(item);
+    }
+}
+
+// Free the modes without window_pane_reset_mode, which may try to destroy the pane again.
+unsafe fn window_pane_free_modes(wp: *mut window_pane) {
+    unsafe {
+        while let Some(wme) = NonNull::new(tailq_first(&raw mut (*wp).modes)) {
+            tailq_remove::<_, ()>(&raw mut (*wp).modes, wme.as_ptr());
+            ((*(*wme.as_ptr()).mode).free)(wme);
+            free(wme.as_ptr() as _);
+        }
+
+        (*wp).screen = &raw mut (*wp).base;
+    }
+}
+
 unsafe fn window_pane_destroy(wp: *mut window_pane) {
     unsafe {
-        window_pane_reset_mode_all(wp);
-        free((*wp).searchstr as _);
+        window_pane_wait_finish(wp);
+        spawn_editor_finish(wp);
+
+        rb_remove(&raw mut ALL_WINDOW_PANES, wp);
+        (*wp).flags |= window_pane_flags::PANE_DESTROYED;
+        window_pane_clear_prompt(wp);
+
+        window_pane_free_modes(wp);
+        screen_write_clear_dirty(wp);
 
         if (*wp).fd != -1 {
             #[cfg(feature = "utempter")]
             {
                 utempter_remove_record((*wp).fd);
+                libc::kill(libc::getpid(), libc::SIGCHLD);
             }
             bufferevent_free((*wp).event);
+            (*wp).event = null_mut();
             close((*wp).fd);
+            (*wp).fd = -1;
         }
         if !(*wp).ictx.is_null() {
             input_free((*wp).ictx);
+            (*wp).ictx = null_mut();
         }
-
-        screen_free(&raw mut (*wp).status_screen);
-
-        screen_free(&raw mut (*wp).base);
 
         if (*wp).pipe_fd != -1 {
             bufferevent_free((*wp).pipe_event);
+            (*wp).pipe_event = null_mut();
             close((*wp).pipe_fd);
+            (*wp).pipe_fd = -1;
         }
 
         if event_initialized(&raw mut (*wp).resize_timer) != 0 {
             event_del(&raw mut (*wp).resize_timer);
         }
-        for r in tailq_foreach(&raw mut (*wp).resize_queue).map(NonNull::as_ptr) {
-            tailq_remove::<_, ()>(&raw mut (*wp).resize_queue, r);
-            free_(r);
+        if event_initialized(&raw mut (*wp).sync_timer) != 0 {
+            event_del(&raw mut (*wp).sync_timer);
         }
+        if event_initialized(&raw mut (*wp).sb_auto_timer) != 0 {
+            event_del(&raw mut (*wp).sb_auto_timer);
+        }
+        window_pane_clear_resizes(wp, null_mut());
 
-        rb_remove(&raw mut ALL_WINDOW_PANES, wp);
+        window_pane_remove_ref(wp, c!("window_pane_destroy"));
+    }
+}
+
+/// Free a pane when the last reference is gone.
+unsafe fn window_pane_free(wp: *mut window_pane) {
+    unsafe {
+        log_debug!("pane %{} freed ({} references)", (*wp).id, (*wp).references);
+
+        free((*wp).searchstr as _);
+
+        screen_free(&raw mut (*wp).status_screen);
+
+        screen_free(&raw mut (*wp).base);
 
         options_free((*wp).options);
         free((*wp).cwd as _);
         free((*wp).shell as _);
         cmd_free_argv((*wp).argc, (*wp).argv);
         colour_palette_free(Some(&mut (*wp).palette));
+        style_ranges_free(&raw mut (*wp).border_status_line.ranges);
+        free_((*wp).border_status_line.expanded);
         free(wp as _);
     }
 }
@@ -1142,9 +1808,22 @@ pub unsafe fn window_pane_set_event(wp: *mut window_pane) {
         if (*wp).event.is_null() {
             fatalx("out of memory");
         }
-        (*wp).ictx = input_init(wp, (*wp).event, &raw mut (*wp).palette);
+        (*wp).ictx = input_init(wp, (*wp).event, &raw mut (*wp).palette, null_mut());
 
         bufferevent_enable((*wp).event, EV_READ | EV_WRITE);
+    }
+}
+
+/// Free the queue of pending resizes of a pane, except the entry `except` (it may be null).
+pub unsafe fn window_pane_clear_resizes(wp: *mut window_pane, except: *mut window_pane_resize) {
+    unsafe {
+        for r in tailq_foreach(&raw mut (*wp).resize_queue).map(NonNull::as_ptr) {
+            if r == except {
+                continue;
+            }
+            tailq_remove::<_, ()>(&raw mut (*wp).resize_queue, r);
+            free_(r);
+        }
     }
 }
 
@@ -1153,6 +1832,8 @@ pub unsafe fn window_pane_resize(wp: *mut window_pane, sx: u32, sy: u32) {
         if sx == (*wp).sx && sy == (*wp).sy {
             return;
         }
+
+        screen_write_stop_sync(wp);
 
         let r = Box::leak(Box::new(window_pane_resize {
             sx,
@@ -1173,16 +1854,23 @@ pub unsafe fn window_pane_resize(wp: *mut window_pane, sx: u32, sy: u32) {
             sx,
             sy,
         );
-        screen_resize(
-            &raw mut (*wp).base,
-            sx,
-            sy,
-            (*wp).base.saved_grid.is_null() as i32,
-        );
+        screen_resize(&raw mut (*wp).base, sx, sy, (*wp).base.saved_grid.is_null() as i32);
 
         if let Some(wme) = NonNull::new(tailq_first(&raw mut (*wp).modes)) {
             ((*(*wme.as_ptr()).mode).resize)(wme, sx, sy);
         }
+
+        let mut ep = event_payload_create();
+        let mut fs: cmd_find_state = zeroed();
+        cmd_find_from_pane(&raw mut fs, wp, cmd_find_flags::empty());
+        event_payload_set_target(&mut ep, &raw const fs);
+        event_payload_set_pane(&mut ep, "pane", wp);
+        event_payload_set_window(&mut ep, "window", (*wp).window);
+        event_payload_set_uint(&mut ep, "width", sx);
+        event_payload_set_uint(&mut ep, "height", sy);
+        event_payload_set_uint(&mut ep, "old_width", r.osx);
+        event_payload_set_uint(&mut ep, "old_height", r.osy);
+        events_fire("pane-resized", ep);
     }
 }
 
@@ -1190,12 +1878,27 @@ pub unsafe fn window_pane_set_mode(
     wp: *mut window_pane,
     swp: *mut window_pane,
     mode: *const window_mode,
+    item: *mut cmdq_item,
     fs: *mut cmd_find_state,
     args: *mut args,
 ) -> i32 {
     unsafe {
-        if !tailq_empty(&raw mut (*wp).modes) && (*tailq_first(&raw mut (*wp).modes)).mode == mode {
-            return 1;
+        let name = (*mode).name;
+        let mut p = None;
+
+        if !tailq_empty(&raw mut (*wp).modes) {
+            if (*tailq_first(&raw mut (*wp).modes)).mode == mode {
+                return 1;
+            }
+            let head = tailq_first(&raw mut (*wp).modes);
+            if (*(*head).mode).flags & WINDOW_MODE_NO_STACK != 0 {
+                // C kills the pane here (display-panes -k) and goes on to use it.
+                (*head).kill = false;
+                window_pane_reset_mode(wp);
+            }
+        }
+        if !tailq_empty(&raw mut (*wp).modes) {
+            p = Some((*(*tailq_first(&raw mut (*wp).modes)).mode).name);
         }
 
         let mut wme: *mut window_mode_entry = tailq_foreach(&raw mut (*wp).modes)
@@ -1213,15 +1916,25 @@ pub unsafe fn window_pane_set_mode(
             (*wme).mode = mode;
             (*wme).prefix = 1;
             tailq_insert_head(&raw mut (*wp).modes, wme);
-            (*wme).screen = ((*(*wme).mode).init)(NonNull::new_unchecked(wme), fs, args);
+            (*wme).screen = ((*(*wme).mode).init)(NonNull::new_unchecked(wme), item, fs, args);
+            if (*wme).screen.is_null() {
+                tailq_remove::<_, ()>(&raw mut (*wp).modes, wme);
+                free_(wme);
+                return 1;
+            }
         }
-
+        (*wme).kill = !args.is_null() && args_has(args, 'k');
         (*wp).screen = (*wme).screen;
-        (*wp).flags |= window_pane_flags::PANE_REDRAW | window_pane_flags::PANE_CHANGED;
+
+        (*wp).flags |= window_pane_flags::PANE_REDRAW
+            | window_pane_flags::PANE_REDRAWSCROLLBAR
+            | window_pane_flags::PANE_CHANGED;
+        layout_fix_panes((*wp).window, null_mut());
 
         server_redraw_window_borders((*wp).window);
         server_status_window((*wp).window);
-        notify_pane(c"pane-mode-changed", wp);
+        window_fire_pane_mode_changed("pane-mode-entered", wp, p, Some(name), true);
+        window_fire_pane_mode_changed("pane-mode-changed", wp, p, Some(name), true);
 
         0
     }
@@ -1235,31 +1948,215 @@ pub unsafe fn window_pane_reset_mode(wp: *mut window_pane) {
         }
 
         let wme = tailq_first(&raw mut (*wp).modes);
+        let p = (*(*wme).mode).name;
+        let kill = (*wme).kill;
         tailq_remove::<_, ()>(&raw mut (*wp).modes, wme);
         ((*(*wme).mode).free)(NonNull::new(wme).unwrap());
         free(wme as _);
 
-        if let Some(next) = NonNull::new(tailq_first(&raw mut (*wp).modes)) {
+        let name = if let Some(next) = NonNull::new(tailq_first(&raw mut (*wp).modes)) {
             log_debug!("{}: next mode is {}", func, (*(*next.as_ptr()).mode).name);
             (*wp).screen = (*next.as_ptr()).screen;
             ((*(*next.as_ptr()).mode).resize)(next, (*wp).sx, (*wp).sy);
+            Some((*(*next.as_ptr()).mode).name)
         } else {
             (*wp).flags &= !window_pane_flags::PANE_UNSEENCHANGES;
             log_debug!("{}: no next mode", func);
             (*wp).screen = &raw mut (*wp).base;
-        }
-        (*wp).flags |= window_pane_flags::PANE_REDRAW | window_pane_flags::PANE_CHANGED;
+            None
+        };
+
+        (*wp).flags |= window_pane_flags::PANE_REDRAW
+            | window_pane_flags::PANE_REDRAWSCROLLBAR
+            | window_pane_flags::PANE_CHANGED;
+        layout_fix_panes((*wp).window, null_mut());
 
         server_redraw_window_borders((*wp).window);
         server_status_window((*wp).window);
-        notify_pane(c"pane-mode-changed", wp);
+        window_fire_pane_mode_changed("pane-mode-exited", wp, Some(p), name, false);
+        window_fire_pane_mode_changed("pane-mode-changed", wp, Some(p), name, false);
+
+        if kill {
+            server_kill_pane(wp);
+        }
     }
 }
 
 pub unsafe fn window_pane_reset_mode_all(wp: *mut window_pane) {
     unsafe {
+        // The callers (pane destroy, respawn, clear-history) go on using wp: do not kill it here.
+        for wme in tailq_foreach(&raw mut (*wp).modes).map(NonNull::as_ptr) {
+            (*wme).kill = false;
+        }
         while !tailq_empty(&raw mut (*wp).modes) {
             window_pane_reset_mode(wp);
+        }
+    }
+}
+
+/// Open a prompt owned by a pane, drawn over the pane instead of the status line. `c` is the
+/// client that opens it (the callbacks get the client that types).
+pub unsafe fn window_pane_set_prompt<T>(
+    wp: *mut window_pane,
+    c: *mut client,
+    fs: *mut cmd_find_state,
+    msg: *const u8,
+    input: *const u8,
+    inputcb: unsafe fn(*mut client, NonNull<T>, *const u8, prompt_key_result) -> prompt_result,
+    freecb: unsafe fn(NonNull<T>),
+    data: *mut T,
+    flags: prompt_flags,
+    prompt_type: prompt_type,
+) {
+    unsafe {
+        let s = if c.is_null() { null_mut() } else { (*c).session };
+
+        window_pane_clear_prompt(wp);
+
+        let mut pd = prompt_create_data::new();
+        prompt_set_options(&mut pd, s);
+        pd.fs = fs;
+        pd.prompt = msg;
+        pd.input = input;
+        pd.type_ = prompt_type;
+        pd.flags = flags;
+        pd.set_callbacks(inputcb, freecb, data);
+        (*wp).prompt = prompt_create(&pd);
+        (*wp).flags |= window_pane_flags::PANE_REDRAW;
+
+        prompt_incremental_start((*wp).prompt, c);
+        window_fire_pane_prompt("pane-prompt-opened", wp, prompt_type);
+    }
+}
+
+/// Close a pane prompt.
+pub unsafe fn window_pane_clear_prompt(wp: *mut window_pane) {
+    unsafe {
+        let prompt = (*wp).prompt;
+
+        if prompt.is_null() {
+            return;
+        }
+        let type_ = prompt_get_type(prompt);
+
+        // The free callback runs with no prompt on the pane.
+        (*wp).prompt = null_mut();
+        prompt_free(prompt);
+        (*wp).flags |= window_pane_flags::PANE_REDRAW;
+
+        if !(*wp).flags.intersects(window_pane_flags::PANE_DESTROYED) {
+            window_fire_pane_prompt("pane-prompt-closed", wp, type_);
+        }
+    }
+}
+
+/// Does this pane have an open prompt?
+pub unsafe fn window_pane_has_prompt(wp: *mut window_pane) -> bool {
+    unsafe { !(*wp).prompt.is_null() }
+}
+
+/// Replace the message and input of an open pane prompt.
+pub unsafe fn window_pane_update_prompt(wp: *mut window_pane, msg: *const u8, input: *const u8) {
+    unsafe {
+        if !(*wp).prompt.is_null() {
+            prompt_update((*wp).prompt, msg, input);
+            (*wp).flags |= window_pane_flags::PANE_REDRAW;
+        }
+    }
+}
+
+/// A mouse event for the prompt of a pane: only a click of the first button on the row of the
+/// prompt is for it.
+unsafe fn window_pane_prompt_mouse(
+    wp: *mut window_pane,
+    c: *mut client,
+    prompt: *mut prompt,
+    m: *mut mouse_event,
+    redraw: &mut bool,
+) -> prompt_key_result {
+    unsafe {
+        let (mut x, mut y) = (0, 0);
+
+        if m.is_null()
+            || MOUSE_BUTTONS((*m).b) != MOUSE_BUTTON_1
+            || MOUSE_DRAG((*m).b)
+            || MOUSE_RELEASE((*m).b)
+            || cmd_mouse_at(wp, m, &raw mut x, &raw mut y, 0) != 0
+        {
+            return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
+        }
+        // The prompt is on the last row of the pane, the first one with the status line at the top.
+        let py = if !c.is_null() && status_at_line(c) == 0 {
+            Some(0)
+        } else {
+            (*wp).sy.checked_sub(1)
+        };
+        if py != Some(y) {
+            return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
+        }
+        prompt_mouse(prompt, x, 0, (*wp).sx, redraw)
+    }
+}
+
+/// Pass a key to a pane prompt. `c` is the client that types: the callback gets it. The prompt or
+/// the pane can be freed by the callback. `m` is the mouse event of a mouse key: a click of the
+/// first button on the row of the prompt moves the cursor or takes a completion.
+pub unsafe fn window_pane_prompt_key(
+    wp: *mut window_pane,
+    c: *mut client,
+    key: key_code,
+    m: *mut mouse_event,
+) -> prompt_key_result {
+    unsafe {
+        let prompt = (*wp).prompt;
+        if prompt.is_null() {
+            return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
+        }
+        let wp_id = (*wp).id;
+        let alive = prompt_alive(prompt);
+        let mut redraw = false;
+
+        let result = if KEYC_IS_MOUSE(key) {
+            window_pane_prompt_mouse(wp, c, prompt, m, &mut redraw)
+        } else {
+            prompt_key(prompt, c, key, &mut redraw)
+        };
+
+        let wp = window_pane_find_by_id(wp_id);
+        if wp.is_null() {
+            return result;
+        }
+
+        // Only an explicit close or the prompt marking itself closed ends it; cursor movement
+        // and editing keep it open.
+        if alive.get() && (result == prompt_key_result::PROMPT_KEY_CLOSE || prompt_closed(prompt)) {
+            window_pane_clear_prompt(wp);
+        }
+        if redraw || !alive.get() {
+            (*wp).flags |= window_pane_flags::PANE_REDRAW;
+        }
+        result
+    }
+}
+
+unsafe fn window_pane_copy_paste(wp: *mut window_pane, buf: *mut u8, len: usize) {
+    unsafe {
+        for loop_ in
+            tailq_foreach::<_, discr_entry>(&raw mut (*(*wp).window).panes).map(NonNull::as_ptr)
+        {
+            if loop_ != wp
+                && tailq_empty(&raw mut (*loop_).modes)
+                && (*loop_).fd != -1
+                && !(*loop_).flags.intersects(window_pane_flags::PANE_INPUTOFF)
+                && window_pane_is_visible(loop_)
+                && options_get_number___::<i64>(&*(*loop_).options, "synchronize-panes") != 0
+            {
+                log_debug!(
+                    "window_pane_copy_paste: {}",
+                    String::from_utf8_lossy(std::slice::from_raw_parts(buf, len))
+                );
+                bufferevent_write((*loop_).event, buf.cast(), len);
+            }
         }
     }
 }
@@ -1273,11 +2170,38 @@ unsafe fn window_pane_copy_key(wp: *mut window_pane, key: key_code) {
                 && tailq_empty(&raw mut (*loop_).modes)
                 && (*loop_).fd != -1
                 && !(*loop_).flags.intersects(window_pane_flags::PANE_INPUTOFF)
-                && window_pane_visible(loop_)
+                && window_pane_is_visible(loop_)
                 && options_get_number___::<i64>(&*(*loop_).options, "synchronize-panes") != 0
             {
                 input_key_pane(loop_, key, null_mut());
             }
+        }
+    }
+}
+
+/// Write pasted data to the pane exactly as it was received.
+pub unsafe fn window_pane_paste(wp: *mut window_pane, key: key_code, buf: *mut u8, len: usize) {
+    unsafe {
+        if !tailq_empty(&raw mut (*wp).modes) {
+            return;
+        }
+
+        if (*wp).fd == -1 || (*wp).flags.intersects(window_pane_flags::PANE_INPUTOFF) {
+            return;
+        }
+
+        if KEYC_IS_PASTE(key) && !(*(*wp).screen).mode.intersects(mode_flag::MODE_BRACKETPASTE) {
+            return;
+        }
+
+        log_debug!(
+            "window_pane_paste: {}",
+            String::from_utf8_lossy(std::slice::from_raw_parts(buf, len))
+        );
+        bufferevent_write((*wp).event, buf.cast(), len);
+
+        if options_get_number___::<i64>(&*(*wp).options, "synchronize-panes") != 0 {
+            window_pane_copy_paste(wp, buf, len);
         }
     }
 }
@@ -1294,6 +2218,14 @@ pub unsafe fn window_pane_key(
         return -1;
     }
     unsafe {
+        // No mode uses mouse motion events, so drop them here rather than passing them on and
+        // causing a redraw on every movement.
+        if !tailq_empty(&raw mut (*wp).modes)
+            && (key & KEYC_MASK_TYPE) == KEYC_SHIFT_TYPE(key_code_type::KEYC_TYPE_MOUSEMOVE)
+        {
+            return 0;
+        }
+
         if let Some(wme) = NonNull::new(tailq_first(&raw mut (*wp).modes))
             && let Some(key_fn) = (*(*wme.as_ptr()).mode).key
             && !c.is_null()
@@ -1322,12 +2254,12 @@ pub unsafe fn window_pane_key(
     0
 }
 
-pub unsafe fn window_pane_visible(wp: *const window_pane) -> bool {
+pub unsafe fn window_pane_is_visible(wp: *const window_pane) -> bool {
     unsafe {
         if !(*(*wp).window).flags.intersects(window_flag::ZOOMED) {
             return true;
         }
-        std::ptr::eq(wp, (*(*wp).window).active)
+        !(*wp).layout_cell.is_null()
     }
 }
 
@@ -1419,6 +2351,27 @@ unsafe fn window_pane_choose_best(list: *mut *mut window_pane, size: u32) -> *mu
     }
 }
 
+/// Get full size and offset of a window pane including the area of the scrollbars if they were
+/// visible but not including the border(s). Returns (xoff, yoff, sx, sy).
+unsafe fn window_pane_full_size_offset(wp: *mut window_pane) -> (i32, i32, u32, u32) {
+    unsafe {
+        let w = (*wp).window;
+
+        let sb_w = if window_pane_scrollbar_reserve(wp) {
+            ((*wp).scrollbar_style.width + (*wp).scrollbar_style.pad) as u32
+        } else {
+            0
+        };
+        let xoff = if (*w).sb_pos == PANE_SCROLLBARS_LEFT {
+            (*wp).xoff.wrapping_sub(sb_w as i32)
+        } else {
+            // sb_pos == PANE_SCROLLBARS_RIGHT
+            (*wp).xoff
+        };
+        (xoff, (*wp).yoff, (*wp).sx + sb_w, (*wp).sy)
+    }
+}
+
 /// Find the pane directly above another. We build a list of those adjacent to top edge and then choose the best.
 pub unsafe fn window_pane_find_up(wp: *mut window_pane) -> *mut window_pane {
     unsafe {
@@ -1426,49 +2379,50 @@ pub unsafe fn window_pane_find_up(wp: *mut window_pane) -> *mut window_pane {
             return null_mut();
         }
         let w = (*wp).window;
-        let status: pane_status = options_get_number___::<i32>(&*(*w).options, "pane-border-status")
-            .try_into()
-            .unwrap();
+        let status: pane_status = window_get_pane_status(w).try_into().unwrap();
 
         let mut list: *mut *mut window_pane = null_mut();
         let mut size = 0;
 
-        let mut edge = (*wp).yoff;
+        let (xoff, yoff, sx, _sy) = window_pane_full_size_offset(wp);
+
+        let mut edge = yoff;
         match status {
             pane_status::PANE_STATUS_TOP => {
                 if edge == 1 {
-                    edge = (*w).sy + 1;
+                    edge = (*w).sy as i32 + 1;
                 }
             }
             pane_status::PANE_STATUS_BOTTOM => {
                 if edge == 0 {
-                    edge = (*w).sy;
+                    edge = (*w).sy as i32;
                 }
             }
             _ => {
                 if edge == 0 {
-                    edge = (*w).sy + 1;
+                    edge = (*w).sy as i32 + 1;
                 }
             }
         }
 
-        let left = (*wp).xoff;
-        let right = (*wp).xoff + (*wp).sx;
+        let left = xoff;
+        let right = xoff.wrapping_add(sx as i32);
 
         for next in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+            let (xoff, yoff, sx, sy) = window_pane_full_size_offset(next);
             if next == wp {
                 continue;
             }
-            if (*next).yoff + (*next).sy + 1 != edge {
+            if yoff.wrapping_add(sy as i32).wrapping_add(1) != edge {
                 continue;
             }
-            let end = (*next).xoff + (*next).sx - 1;
+            let end = xoff.wrapping_add(sx as i32).wrapping_sub(1);
 
             let mut found = 0;
             #[expect(clippy::if_same_then_else)]
-            if (*next).xoff < left && end > right {
+            if xoff < left && end > right {
                 found = 1;
-            } else if (*next).xoff >= left && (*next).xoff <= right {
+            } else if xoff >= left && xoff <= right {
                 found = 1;
             } else if end >= left && end <= right {
                 found = 1;
@@ -1494,49 +2448,50 @@ pub unsafe fn window_pane_find_down(wp: *mut window_pane) -> *mut window_pane {
             return null_mut();
         }
         let w = (*wp).window;
-        let status: pane_status = options_get_number___::<i32>(&*(*w).options, "pane-border-status")
-            .try_into()
-            .unwrap();
+        let status: pane_status = window_get_pane_status(w).try_into().unwrap();
 
         let mut list: *mut *mut window_pane = null_mut();
         let mut size = 0;
 
-        let mut edge = (*wp).yoff + (*wp).sy + 1;
+        let (_, yoff, _, sy) = window_pane_full_size_offset(wp);
+
+        let mut edge = yoff.wrapping_add(sy as i32).wrapping_add(1);
         match status {
             pane_status::PANE_STATUS_TOP => {
-                if edge >= (*w).sy {
+                if edge >= (*w).sy as i32 {
                     edge = 1;
                 }
             }
             pane_status::PANE_STATUS_BOTTOM => {
-                if edge >= (*w).sy - 1 {
+                if edge >= (*w).sy as i32 - 1 {
                     edge = 0;
                 }
             }
             _ => {
-                if edge >= (*w).sy {
+                if edge >= (*w).sy as i32 {
                     edge = 0;
                 }
             }
         }
 
         let left = (*wp).xoff;
-        let right = (*wp).xoff + (*wp).sx;
+        let right = left.wrapping_add((*wp).sx as i32);
 
         for next in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+            let (xoff, yoff, sx, _sy) = window_pane_full_size_offset(next);
             if next == wp {
                 continue;
             }
-            if (*next).yoff != edge {
+            if yoff != edge {
                 continue;
             }
-            let end = (*next).xoff + (*next).sx - 1;
+            let end = xoff.wrapping_add(sx as i32).wrapping_sub(1);
 
             let mut found = 0;
             #[expect(clippy::if_same_then_else)]
-            if (*next).xoff < left && end > right {
+            if xoff < left && end > right {
                 found = 1;
-            } else if (*next).xoff >= left && (*next).xoff <= right {
+            } else if xoff >= left && xoff <= right {
                 found = 1;
             } else if end >= left && end <= right {
                 found = 1;
@@ -1566,28 +2521,31 @@ pub unsafe fn window_pane_find_left(wp: *mut window_pane) -> *mut window_pane {
         let mut list: *mut *mut window_pane = null_mut();
         let mut size = 0;
 
-        let mut edge = (*wp).xoff;
+        let (xoff, yoff, _sx, sy) = window_pane_full_size_offset(wp);
+
+        let mut edge = xoff;
         if edge == 0 {
-            edge = (*w).sx + 1;
+            edge = (*w).sx as i32 + 1;
         }
 
-        let top = (*wp).yoff;
-        let bottom = (*wp).yoff + (*wp).sy;
+        let top = yoff;
+        let bottom = yoff.wrapping_add(sy as i32);
 
         for next in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+            let (xoff, yoff, sx, sy) = window_pane_full_size_offset(next);
             if next == wp {
                 continue;
             }
-            if (*next).xoff + (*next).sx + 1 != edge {
+            if xoff.wrapping_add(sx as i32).wrapping_add(1) != edge {
                 continue;
             }
-            let end = (*next).yoff + (*next).sy - 1;
+            let end = yoff.wrapping_add(sy as i32).wrapping_sub(1);
 
             let mut found = false;
             #[expect(clippy::if_same_then_else)]
-            if (*next).yoff < top && end > bottom {
+            if yoff < top && end > bottom {
                 found = true;
-            } else if (*next).yoff >= top && (*next).yoff <= bottom {
+            } else if yoff >= top && yoff <= bottom {
                 found = true;
             } else if end >= top && end <= bottom {
                 found = true;
@@ -1617,28 +2575,31 @@ pub unsafe fn window_pane_find_right(wp: *mut window_pane) -> *mut window_pane {
         let mut list: *mut *mut window_pane = null_mut();
         let mut size = 0;
 
-        let mut edge = (*wp).xoff + (*wp).sx + 1;
-        if edge >= (*w).sx {
+        let (xoff, _yoff, sx, _sy) = window_pane_full_size_offset(wp);
+
+        let mut edge = xoff.wrapping_add(sx as i32).wrapping_add(1);
+        if edge >= (*w).sx as i32 {
             edge = 0;
         }
 
         let top = (*wp).yoff;
-        let bottom = (*wp).yoff + (*wp).sy;
+        let bottom = top.wrapping_add((*wp).sy as i32);
 
         for next in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+            let (xoff, yoff, _sx, sy) = window_pane_full_size_offset(next);
             if next == wp {
                 continue;
             }
-            if (*next).xoff != edge {
+            if xoff != edge {
                 continue;
             }
-            let end = (*next).yoff + (*next).sy - 1;
+            let end = yoff.wrapping_add(sy as i32).wrapping_sub(1);
 
             let mut found = false;
             #[expect(clippy::if_same_then_else)]
-            if (*next).yoff < top && end > bottom {
+            if yoff < top && end > bottom {
                 found = true;
-            } else if (*next).yoff >= top && (*next).yoff <= bottom {
+            } else if yoff >= top && yoff <= bottom {
                 found = true;
             } else if end >= top && end <= bottom {
                 found = true;
@@ -1767,9 +2728,11 @@ pub unsafe fn window_pane_start_input(
             *cause = xstrdup(c!("pane is not empty")).cast().as_ptr();
             return -1;
         }
-        if (*c)
-            .flags
-            .intersects(client_flag::DEAD | client_flag::EXITED)
+        // From the configuration file there is no client to read from (C dereferences it).
+        if c.is_null()
+            || (*c)
+                .flags
+                .intersects(client_flag::DEAD | client_flag::EXITED)
         {
             return 1;
         }
@@ -1817,36 +2780,149 @@ pub unsafe fn window_pane_update_used_data(
     }
 }
 
-pub unsafe fn window_set_fill_character(w: NonNull<window>) {
-    let w = w.as_ptr();
+pub unsafe fn window_pane_default_cursor(wp: *mut window_pane) {
     unsafe {
-        free((*w).fill_character as _);
-        (*w).fill_character = null_mut();
+        screen_set_default_cursor((*wp).screen, (*wp).options);
+    }
+}
 
-        let value = options_get_string_((*w).options, "fill-character");
-        if *value != b'\0' && utf8_isvalid(value) {
-            let ud = utf8_fromcstr(value);
-            if !ud.is_null() && (*ud).width == 1 {
-                (*w).fill_character = ud;
+/// Return true if scrollbar is or should be displayed.
+pub unsafe fn window_pane_show_scrollbar(wp: *mut window_pane) -> bool {
+    unsafe {
+        if SCREEN_IS_ALTERNATE(&raw mut (*wp).base) {
+            return false;
+        }
+        let w = (*wp).window;
+        if (*w).flags.intersects(window_flag::ZOOMED) && !(*w).active.is_null() {
+            let wme = tailq_first(&raw mut (*(*w).active).modes);
+            if !wme.is_null() && (*(*wme).mode).flags & WINDOW_MODE_HIDE_SCROLLBARS != 0 {
+                return false;
             }
+        }
+        let sb_option = (*w).sb;
+        sb_option == PANE_SCROLLBARS_ALWAYS
+            || sb_option == PANE_SCROLLBARS_AUTOHIDE
+            || (sb_option == PANE_SCROLLBARS_MODAL && window_pane_mode(wp) != WINDOW_PANE_NO_MODE)
+    }
+}
+
+/// Does the scrollbar take space from the pane? Only a scrollbar that is always on does: an
+/// auto-hide or modal scrollbar is drawn over the pane.
+pub unsafe fn window_pane_scrollbar_reserve(wp: *mut window_pane) -> bool {
+    unsafe { window_pane_show_scrollbar(wp) && (*(*wp).window).sb == PANE_SCROLLBARS_ALWAYS }
+}
+
+/// Is the scrollbar of the pane a modal or auto-hide one (so it hides again after a timeout)?
+unsafe fn window_pane_scrollbar_auto_hide(wp: *mut window_pane) -> bool {
+    unsafe {
+        let sb_option = (*(*wp).window).sb;
+        sb_option == PANE_SCROLLBARS_MODAL || sb_option == PANE_SCROLLBARS_AUTOHIDE
+    }
+}
+
+/// Is the scrollbar drawn over the pane (it can be hidden) rather than beside it?
+pub unsafe fn window_pane_scrollbar_overlay(wp: *mut window_pane) -> bool {
+    unsafe { window_pane_show_scrollbar(wp) && window_pane_scrollbar_auto_hide(wp) }
+}
+
+/// Is the scrollbar drawn now? An auto-hide scrollbar is drawn only while it is shown.
+pub unsafe fn window_pane_scrollbar_visible(wp: *mut window_pane) -> bool {
+    unsafe {
+        if !window_pane_show_scrollbar(wp) {
+            return false;
+        }
+        if !window_pane_scrollbar_auto_hide(wp) {
+            return true;
+        }
+        (*wp).sb_auto_visible
+    }
+}
+
+/// Is an overlay scrollbar drawn over the pane now?
+pub unsafe fn window_pane_scrollbar_overlay_visible(wp: *mut window_pane) -> bool {
+    unsafe { window_pane_scrollbar_overlay(wp) && window_pane_scrollbar_visible(wp) }
+}
+
+/// The timer of an auto-hide scrollbar ended: hide it.
+unsafe extern "C-unwind" fn window_pane_scrollbar_timer(_fd: i32, _events: i16, wp: NonNull<window_pane>) {
+    unsafe {
+        window_pane_scrollbar_hide(wp.as_ptr());
+    }
+}
+
+/// The visibility of an auto-hide scrollbar changed: the scene and the pane must be redrawn.
+unsafe fn window_pane_scrollbar_redraw_visibility(wp: *mut window_pane) {
+    unsafe {
+        redraw_invalidate_scene((*wp).window);
+        (*wp).flags |= window_pane_flags::PANE_REDRAW;
+        server_redraw_window((*wp).window);
+    }
+}
+
+/// Start the timer that hides an auto-hide scrollbar.
+pub unsafe fn window_pane_scrollbar_start_timer(wp: *mut window_pane) {
+    unsafe {
+        if !window_pane_scrollbar_auto_hide(wp) || !(*wp).sb_auto_visible {
+            return;
+        }
+
+        let delay: u32 = options_get_number___(&*(*(*wp).window).options, "pane-scrollbars-timeout");
+        let delay = u64::from(delay);
+        let tv = timeval {
+            tv_sec: (delay / 1000) as _,
+            tv_usec: ((delay % 1000) * 1000) as _,
+        };
+        evtimer_del(&raw mut (*wp).sb_auto_timer);
+        evtimer_add(&raw mut (*wp).sb_auto_timer, &tv);
+    }
+}
+
+/// Show an auto-hide scrollbar, and hide it again after the timeout if `start_timer` is true.
+pub unsafe fn window_pane_scrollbar_show(wp: *mut window_pane, start_timer: bool) {
+    unsafe {
+        if !window_pane_scrollbar_auto_hide(wp) {
+            return;
+        }
+        if !window_pane_show_scrollbar(wp) {
+            return;
+        }
+        let changed = !(*wp).sb_auto_visible;
+        (*wp).sb_auto_visible = true;
+        evtimer_del(&raw mut (*wp).sb_auto_timer);
+        if start_timer {
+            window_pane_scrollbar_start_timer(wp);
+        }
+        if changed {
+            window_pane_scrollbar_redraw_visibility(wp);
         }
     }
 }
 
-pub unsafe fn window_pane_default_cursor(wp: *mut window_pane) {
+/// Hide an auto-hide scrollbar now.
+pub unsafe fn window_pane_scrollbar_hide(wp: *mut window_pane) {
     unsafe {
-        let s = (*wp).screen;
+        if event_initialized(&raw mut (*wp).sb_auto_timer) != 0 {
+            evtimer_del(&raw mut (*wp).sb_auto_timer);
+        }
+        if !(*wp).sb_auto_visible {
+            return;
+        }
+        (*wp).sb_auto_visible = false;
+        window_pane_scrollbar_redraw_visibility(wp);
+    }
+}
 
-        let c: i32 = options_get_number___::<i32>(&*(*wp).options, "cursor-colour");
-        (*s).default_ccolour = c;
-
-        let c: i32 = options_get_number___::<i32>(&*(*wp).options, "cursor-style");
-        (*s).default_mode = mode_flag::empty();
-        screen_set_cursor_style(
-            c as u32,
-            &raw mut (*s).default_cstyle,
-            &raw mut (*s).default_mode,
-        );
+/// Ask for a redraw of the scrollbar of a pane, if it has one.
+pub unsafe fn window_pane_scrollbar_redraw(wp: *mut window_pane) {
+    unsafe {
+        if !window_pane_scrollbar_visible(wp) {
+            return;
+        }
+        if window_pane_scrollbar_overlay_visible(wp) {
+            (*wp).flags |= window_pane_flags::PANE_REDRAW;
+            return;
+        }
+        (*wp).flags |= window_pane_flags::PANE_REDRAWSCROLLBAR;
     }
 }
 
@@ -1867,3 +2943,261 @@ pub unsafe fn window_pane_mode(wp: *mut window_pane) -> i32 {
         WINDOW_PANE_NO_MODE
     }
 }
+
+/// Get the background colour of a pane: from a control client, the style of the pane or a client.
+pub unsafe fn window_pane_get_bg(wp: *mut window_pane) -> i32 {
+    unsafe {
+        let mut c = window_pane_get_bg_control_client(wp);
+        if c == -1 {
+            let mut defaults: grid_cell = zeroed();
+            tty_default_colours(&raw mut defaults, wp, null_mut());
+            if COLOUR_DEFAULT(defaults.bg) {
+                c = window_get_bg_client(wp);
+            } else {
+                c = defaults.bg;
+            }
+        }
+        c
+    }
+}
+
+/// Get a client with a background for the pane.
+pub unsafe fn window_get_bg_client(wp: *mut window_pane) -> i32 {
+    unsafe {
+        let w = (*wp).window;
+
+        for loop_ in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+            if (*loop_).flags.intersects(CLIENT_UNATTACHEDFLAGS) {
+                continue;
+            }
+            if (*loop_).session.is_null() || !session_has((*loop_).session, w) {
+                continue;
+            }
+            if (*loop_).tty.bg == -1 {
+                continue;
+            }
+            return (*loop_).tty.bg;
+        }
+        -1
+    }
+}
+
+/// If any control mode client exists that has provided a bg color, return it. Otherwise, return -1.
+pub unsafe fn window_pane_get_bg_control_client(wp: *mut window_pane) -> i32 {
+    unsafe {
+        if (*wp).control_bg == -1 {
+            return -1;
+        }
+
+        if tailq_foreach(&raw mut CLIENTS)
+            .any(|c| (*c.as_ptr()).flags.intersects(client_flag::CONTROL))
+        {
+            return (*wp).control_bg;
+        }
+        -1
+    }
+}
+
+/// Get a client with a foreground for the pane. There isn't much to choose between them so just
+/// use the first.
+pub unsafe fn window_pane_get_fg(wp: *mut window_pane) -> i32 {
+    unsafe {
+        let w = (*wp).window;
+
+        for loop_ in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+            if (*loop_).flags.intersects(CLIENT_UNATTACHEDFLAGS) {
+                continue;
+            }
+            if (*loop_).session.is_null() || !session_has((*loop_).session, w) {
+                continue;
+            }
+            if (*loop_).tty.fg == -1 {
+                continue;
+            }
+            return (*loop_).tty.fg;
+        }
+        -1
+    }
+}
+
+/// If any control mode client exists that has provided a fg color, return it. Otherwise, return -1.
+pub unsafe fn window_pane_get_fg_control_client(wp: *mut window_pane) -> i32 {
+    unsafe {
+        if (*wp).control_fg == -1 {
+            return -1;
+        }
+
+        if tailq_foreach(&raw mut CLIENTS)
+            .any(|c| (*c.as_ptr()).flags.intersects(client_flag::CONTROL))
+        {
+            return (*wp).control_fg;
+        }
+        -1
+    }
+}
+
+/// Get the theme of a pane: from its background colour or else from the clients that show it.
+pub unsafe fn window_pane_get_theme(wp: *mut window_pane) -> client_theme {
+    unsafe {
+        if wp.is_null() {
+            return client_theme::THEME_UNKNOWN;
+        }
+        let w = (*wp).window;
+        let mut found_light = false;
+        let mut found_dark = false;
+
+        // Prefer a theme reported by an attached client with mode 2031 or DSR 996: the terminal
+        // knows its own light or dark mode.
+        for loop_ in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+            if (*loop_).flags.intersects(CLIENT_UNATTACHEDFLAGS) {
+                continue;
+            }
+            if (*loop_).session.is_null() || !session_has((*loop_).session, w) {
+                continue;
+            }
+            match (*loop_).theme {
+                client_theme::THEME_LIGHT => found_light = true,
+                client_theme::THEME_DARK => found_dark = true,
+                client_theme::THEME_UNKNOWN => (),
+            }
+        }
+
+        if found_dark && !found_light {
+            client_theme::THEME_DARK
+        } else if found_light && !found_dark {
+            client_theme::THEME_LIGHT
+        } else {
+            // Otherwise guess from the pane background colour, for terminals which do not report
+            // a theme themselves.
+            colour_totheme(window_pane_get_bg(wp))
+        }
+    }
+}
+
+/// Tell the pane about a change of theme, if it has asked for them.
+pub unsafe fn window_pane_send_theme_update(wp: *mut window_pane) {
+    unsafe {
+        if wp.is_null() || window_pane_exited(wp) {
+            return;
+        }
+        if !(*wp).flags.intersects(window_pane_flags::PANE_THEMECHANGED) {
+            return;
+        }
+        if !(*(*wp).screen).mode.intersects(mode_flag::MODE_THEME_UPDATES) {
+            return;
+        }
+
+        let theme = window_pane_get_theme(wp);
+        if theme == (*wp).last_theme {
+            return;
+        }
+        (*wp).last_theme = theme;
+        (*wp).flags &= !window_pane_flags::PANE_THEMECHANGED;
+
+        match theme {
+            client_theme::THEME_LIGHT => {
+                log_debug!("window_pane_send_theme_update: %{} light theme", (*wp).id);
+                bufferevent_write((*wp).event, c!("\x1b[?997;2n") as _, 9);
+            }
+            client_theme::THEME_DARK => {
+                log_debug!("window_pane_send_theme_update: %{} dark theme", (*wp).id);
+                bufferevent_write((*wp).event, c!("\x1b[?997;1n") as _, 9);
+            }
+            client_theme::THEME_UNKNOWN => {
+                log_debug!("window_pane_send_theme_update: %{} unknown theme", (*wp).id);
+            }
+        }
+    }
+}
+
+/// Get the range at a position of the pane border status line, if there is one there.
+pub unsafe fn window_pane_status_get_range(wp: *mut window_pane, x: u32, y: u32) -> *mut style_range {
+    unsafe {
+        if wp.is_null() {
+            return null_mut();
+        }
+        let srs = &raw mut (*wp).border_status_line.ranges;
+
+        let pane_status = window_pane_get_pane_status(wp);
+        let line = if pane_status == pane_status::PANE_STATUS_TOP as i32 {
+            ((*wp).yoff as u32).wrapping_sub(1)
+        } else if pane_status == pane_status::PANE_STATUS_BOTTOM as i32 {
+            ((*wp).yoff as u32).wrapping_add((*wp).sy)
+        } else {
+            return null_mut();
+        };
+        if line != y {
+            return null_mut();
+        }
+
+        // The border formats start 2 off but that isn't reflected in the stored bounds of the
+        // range.
+        style_ranges_get_range(srs, x.wrapping_sub((*wp).xoff as u32).wrapping_sub(2))
+    }
+}
+
+/// Get the pane-border-lines setting of a window.
+pub unsafe fn window_get_pane_lines(w: *mut window) -> pane_lines {
+    unsafe {
+        // The option is a choice, so the value is in range.
+        pane_lines::try_from(options_get_number___::<i32>(&*(*w).options, "pane-border-lines"))
+            .unwrap_or_default()
+    }
+}
+
+/// Get the pane-border-lines setting of a pane: a floating pane has its own.
+pub unsafe fn window_pane_get_pane_lines(wp: *mut window_pane) -> pane_lines {
+    unsafe {
+        let oo = if window_pane_is_floating(wp) {
+            (*wp).options
+        } else {
+            (*(*wp).window).options
+        };
+        // The option is a choice, so the value is in range.
+        pane_lines::try_from(options_get_number___::<i32>(&*oo, "pane-border-lines"))
+            .unwrap_or_default()
+    }
+}
+
+/// Get the pane-border-status setting of a window, for its tiled panes.
+pub unsafe fn window_get_pane_status(w: *mut window) -> i32 {
+    unsafe {
+        let status = options_get_number___(&*(*w).options, "pane-border-status");
+        if status == pane_status::PANE_STATUS_TOP_FLOATING as i32
+            || status == pane_status::PANE_STATUS_BOTTOM_FLOATING as i32
+        {
+            return pane_status::PANE_STATUS_OFF as i32;
+        }
+        status
+    }
+}
+
+/// Get the pane-border-status setting of a pane: a floating pane has its own.
+pub unsafe fn window_pane_get_pane_status(wp: *mut window_pane) -> i32 {
+    unsafe {
+        let wme = tailq_first(&raw mut (*wp).modes);
+        if !wme.is_null()
+            && (*(*wme).mode).flags & WINDOW_MODE_HIDE_PANE_STATUS != 0
+            && (*wp).flags.intersects(window_pane_flags::PANE_ZOOMED)
+        {
+            return pane_status::PANE_STATUS_OFF as i32;
+        }
+
+        if !window_pane_is_floating(wp) {
+            return window_get_pane_status((*wp).window);
+        }
+        if window_pane_get_pane_lines(wp) == pane_lines::PANE_LINES_NONE {
+            return pane_status::PANE_STATUS_OFF as i32;
+        }
+
+        let status = options_get_number___(&*(*wp).options, "pane-border-status");
+        if status == pane_status::PANE_STATUS_TOP_FLOATING as i32 {
+            return pane_status::PANE_STATUS_TOP as i32;
+        }
+        if status == pane_status::PANE_STATUS_BOTTOM_FLOATING as i32 {
+            return pane_status::PANE_STATUS_BOTTOM as i32;
+        }
+        status
+    }
+}
+

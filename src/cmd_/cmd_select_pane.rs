@@ -70,27 +70,100 @@ pub unsafe fn cmd_select_pane_redraw(w: *mut window) {
     }
 }
 
+/// select-pane -m or -M: change the marked pane and fire the event with the pane that is marked
+/// now (if there is one) and the pane that was marked before.
+unsafe fn cmd_select_pane_marked_pane(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
+    unsafe {
+        let args = cmd_get_args(self_);
+        let target = cmdq_get_target(item);
+        let wl = (*target).wl;
+        let wp = (*target).wp;
+        let s = (*target).s;
+        let mut lwp = null_mut();
+
+        if args_has(args, 'm') && !window_pane_is_visible(wp) {
+            return cmd_retval::CMD_RETURN_NORMAL;
+        }
+        if server_check_marked() {
+            lwp = MARKED_PANE.wp;
+        }
+
+        if args_has(args, 'M') || server_is_marked(s, wl, wp) {
+            server_clear_marked();
+        } else {
+            server_set_marked(s, wl, wp);
+        }
+        let mwp = MARKED_PANE.wp;
+
+        let mut ep = event_payload_create();
+        let mut fs: cmd_find_state = zeroed();
+        if !mwp.is_null() {
+            cmd_find_from_pane(&raw mut fs, mwp, cmd_find_flags::empty());
+        } else if !lwp.is_null() {
+            cmd_find_from_pane(&raw mut fs, lwp, cmd_find_flags::empty());
+        } else {
+            cmd_find_from_pane(&raw mut fs, wp, cmd_find_flags::empty());
+        }
+        event_payload_set_target(&mut ep, &raw const fs);
+        if !mwp.is_null() {
+            event_payload_set_pane(&mut ep, "pane", mwp);
+            event_payload_set_pane(&mut ep, "new_pane", mwp);
+            event_payload_set_window(&mut ep, "window", (*mwp).window);
+        } else if !lwp.is_null() {
+            event_payload_set_pane(&mut ep, "pane", lwp);
+            event_payload_set_window(&mut ep, "window", (*lwp).window);
+        } else {
+            event_payload_set_pane(&mut ep, "pane", wp);
+            event_payload_set_window(&mut ep, "window", (*wp).window);
+        }
+        if !lwp.is_null() {
+            event_payload_set_pane(&mut ep, "old_pane", lwp);
+        }
+        event_payload_set_int(&mut ep, "marked", !mwp.is_null() as i32);
+        events_fire("marked-pane-changed", ep);
+
+        if !lwp.is_null() {
+            (*lwp).flags |= window_pane_flags::PANE_REDRAW
+                | window_pane_flags::PANE_STYLECHANGED
+                | window_pane_flags::PANE_THEMECHANGED;
+            server_redraw_window_borders((*lwp).window);
+            server_status_window((*lwp).window);
+        }
+        if !mwp.is_null() {
+            (*mwp).flags |= window_pane_flags::PANE_REDRAW
+                | window_pane_flags::PANE_STYLECHANGED
+                | window_pane_flags::PANE_THEMECHANGED;
+            server_redraw_window_borders((*mwp).window);
+            server_status_window((*mwp).window);
+        }
+        if window_pane_is_floating(wp) {
+            window_redraw_active_switch((*wp).window, wp);
+            window_set_active_pane((*wp).window, wp, 1);
+        }
+    }
+    cmd_retval::CMD_RETURN_NORMAL
+}
+
 pub unsafe fn cmd_select_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
     unsafe {
         let args = cmd_get_args(self_);
         let entry = cmd_get_entry(self_);
         let current = cmdq_get_current(item);
         let target = cmdq_get_target(item);
-        let c = cmdq_get_client(item);
         let wl = (*target).wl;
         let w = (*wl).window;
         let s = (*target).s;
         let mut wp = (*target).wp;
         let oo = (*wp).options;
+        let zflag = args_has(args, 'Z');
 
         let mut lastwp: *mut window_pane;
-        let markedwp;
 
         if std::ptr::eq(entry, &CMD_LAST_PANE_ENTRY) || args_has(args, 'l') {
             // Check for no last pane found in case the other pane was
             // spawned without being visited (for example split-window -d).
             lastwp = tailq_first(&raw mut (*w).last_panes);
-            if lastwp.is_null() && window_count_panes(w) == 2 {
+            if lastwp.is_null() && window_count_panes(w, true) == 2 {
                 lastwp = tailq_prev::<_, _, discr_entry>((*w).active);
                 if lastwp.is_null() {
                     lastwp = tailq_next::<_, _, discr_entry>((*w).active);
@@ -109,7 +182,12 @@ pub unsafe fn cmd_select_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd
                 server_redraw_window_borders((*lastwp).window);
                 server_status_window((*lastwp).window);
             } else {
-                if window_push_zoom(w, false, args_has(args, 'Z')) {
+                let visible = if !(*w).modal.is_null() && lastwp != (*w).modal {
+                    true
+                } else {
+                    window_pane_is_visible(lastwp)
+                };
+                if !visible && window_push_zoom(w, false, zflag) {
                     server_redraw_window(w);
                 }
                 window_redraw_active_switch(w, lastwp);
@@ -117,7 +195,7 @@ pub unsafe fn cmd_select_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd
                     cmd_find_from_winlink(current, wl, cmd_find_flags::empty());
                     cmd_select_pane_redraw(w);
                 }
-                if window_pop_zoom(w) {
+                if !visible && window_pop_zoom(w) {
                     server_redraw_window(w);
                 }
             }
@@ -125,35 +203,7 @@ pub unsafe fn cmd_select_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd
         }
 
         if args_has(args, 'm') || args_has(args, 'M') {
-            if args_has(args, 'm') && !window_pane_visible(wp) {
-                return cmd_retval::CMD_RETURN_NORMAL;
-            }
-            if server_check_marked() {
-                lastwp = MARKED_PANE.wp;
-            } else {
-                lastwp = null_mut();
-            }
-
-            if args_has(args, 'M') || server_is_marked(s, wl, wp) {
-                server_clear_marked();
-            } else {
-                server_set_marked(s, wl, wp);
-            }
-            markedwp = MARKED_PANE.wp;
-
-            if !lastwp.is_null() {
-                (*lastwp).flags |=
-                    window_pane_flags::PANE_REDRAW | window_pane_flags::PANE_STYLECHANGED;
-                server_redraw_window_borders((*lastwp).window);
-                server_status_window((*lastwp).window);
-            }
-            if !markedwp.is_null() {
-                (*markedwp).flags |=
-                    window_pane_flags::PANE_REDRAW | window_pane_flags::PANE_STYLECHANGED;
-                server_redraw_window_borders((*markedwp).window);
-                server_status_window((*markedwp).window);
-            }
-            return cmd_retval::CMD_RETURN_NORMAL;
+            return cmd_select_pane_marked_pane(self_, item);
         }
 
         let style = args_get(args, b'P');
@@ -164,7 +214,9 @@ pub unsafe fn cmd_select_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd
                 return cmd_retval::CMD_RETURN_ERROR;
             }
             options_set_string!(oo, "window-active-style", false, "{}", _s(style),);
-            (*wp).flags |= window_pane_flags::PANE_REDRAW | window_pane_flags::PANE_STYLECHANGED;
+            (*wp).flags |= window_pane_flags::PANE_REDRAW
+                | window_pane_flags::PANE_STYLECHANGED
+                | window_pane_flags::PANE_THEMECHANGED;
         }
         if args_has(args, 'g') {
             cmdq_print!(item, "{}", _s(options_get_string_(oo, "window-style")),);
@@ -207,8 +259,8 @@ pub unsafe fn cmd_select_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd
 
         if args_has(args, 'T') {
             let title = format_single_from_target(item, args_get_(args, 'T'));
-            if screen_set_title(&raw mut (*wp).base, title) != 0 {
-                notify_pane(c"pane-title-changed", wp);
+            if screen_set_title(&raw mut (*wp).base, title, false) != 0 {
+                input_fire_pane_title_changed(wp, title);
                 server_redraw_window_borders((*wp).window);
                 server_status_window((*wp).window);
             }
@@ -216,32 +268,24 @@ pub unsafe fn cmd_select_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd
             return cmd_retval::CMD_RETURN_NORMAL;
         }
 
-        let activewp = if !c.is_null()
-            && !(*c).session.is_null()
-            && ((*c).flags.intersects(client_flag::ACTIVEPANE))
-        {
-            server_client_get_pane(c)
-        } else {
-            (*w).active
-        };
-        if wp == activewp {
+        if wp == (*w).active {
             return cmd_retval::CMD_RETURN_NORMAL;
         }
-        if window_push_zoom(w, false, args_has(args, 'Z')) {
+        let visible = if !(*w).modal.is_null() && wp != (*w).modal {
+            true
+        } else {
+            window_pane_is_visible(wp)
+        };
+        if !visible && window_push_zoom(w, false, zflag) {
             server_redraw_window(w);
         }
         window_redraw_active_switch(w, wp);
-        if !c.is_null()
-            && !(*c).session.is_null()
-            && ((*c).flags.intersects(client_flag::ACTIVEPANE))
-        {
-            server_client_set_pane(c, wp);
-        } else if window_set_active_pane(w, wp, 1) != 0 {
+        if window_set_active_pane(w, wp, 1) != 0 {
             cmd_find_from_winlink_pane(current, wl, wp, cmd_find_flags::empty());
         }
         cmdq_insert_hook!(s, item, current, "after-select-pane");
         cmd_select_pane_redraw(w);
-        if window_pop_zoom(w) {
+        if !visible && window_pop_zoom(w) {
             server_redraw_window(w);
         }
 

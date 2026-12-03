@@ -38,6 +38,8 @@ fn yyparse(ps: &mut cmd_parse_state) -> Result<Option<&'static mut cmd_parse_com
         Ok(cmds) => Ok(cmds),
         Err(parse_err) => {
             log_debug!("parsing error {parse_err:?}");
+            // C: yacc calls yyerror("syntax error"); the first error wins.
+            unsafe { yyerror_(&mut *ps.as_ptr(), format_args!("syntax error")) };
             Err(())
         }
     }
@@ -316,6 +318,7 @@ pub unsafe fn cmd_parse_expand_alias<'a>(
         let last = tailq_last(cmds);
         if last.is_null() {
             *pr = Ok(cmd_list_new());
+            cmd_parse_free_commands(cmds);
             return true;
         }
 
@@ -331,6 +334,7 @@ pub unsafe fn cmd_parse_expand_alias<'a>(
         (&pi.flags).bitor_assign(cmd_parse_input_flags::CMD_PARSE_NOALIAS);
         cmd_parse_build_commands(cmds, pi, pr);
         (&pi.flags).bitand_assign(!cmd_parse_input_flags::CMD_PARSE_NOALIAS);
+        cmd_parse_free_commands(cmds);
         true
     }
 }
@@ -382,6 +386,7 @@ pub unsafe fn cmd_parse_build_command(
                 count,
                 pi.file,
                 pi.line.load(atomic::Ordering::SeqCst),
+                pi.flags.load(),
             ) {
                 Ok(add) => {
                     let cmdlist = cmd_list_new();
@@ -681,7 +686,8 @@ mod lexer {
 
     #[derive(Debug)]
     pub enum LexicalError {
-        // Not possible
+        /// An assignment over the length limit (the error text is already set).
+        EnvironTooLong,
     }
     type Loc = usize;
     impl Iterator for Lexer<'_> {
@@ -706,13 +712,45 @@ unsafe fn yyerror_(ps: &mut cmd_parse_state, args: std::fmt::Arguments) -> i32 {
 
         let pi = ps.input.as_mut().unwrap();
 
-        let mut error = args.to_string();
-        error.push('\0');
+        let error = args.to_string();
 
         ps.error = cmd_parse_get_error(pi.file, pi.line.load(atomic::Ordering::SeqCst), &error)
             .into_raw()
             .cast();
         0
+    }
+}
+
+const CMD_PARSE_MAX_ENVIRON_LEN: usize = 16384;
+
+/// Handle `NAME=value` (an assignment token): free `value`; set it in the global environment
+/// if every %if on the scope stack is true and this is not a parse-only run.
+unsafe fn cmd_parse_assignment(
+    ps: &mut cmd_parse_state,
+    value: *mut u8,
+    flags: environ_flags,
+) -> Result<(), lexer::LexicalError> {
+    unsafe {
+        let parse_only = ps
+            .input
+            .as_ref()
+            .unwrap()
+            .flags
+            .intersects(cmd_parse_input_flags::CMD_PARSE_PARSEONLY);
+        let flag = ps.scope.as_ref().is_none_or(|scope| {
+            scope.flag && tailq_foreach(&raw mut ps.stack).all(|s| (*s.as_ptr()).flag)
+        });
+
+        if libc::strlen(value) > CMD_PARSE_MAX_ENVIRON_LEN {
+            yyerror!(ps, "environment variable is too long");
+            free_(value);
+            return Err(lexer::LexicalError::EnvironTooLong);
+        }
+        if !parse_only && flag {
+            environ_put(GLOBAL_ENVIRON, value, flags);
+        }
+        free_(value);
+        Ok(())
     }
 }
 
@@ -1096,8 +1134,10 @@ unsafe fn yylex_token_tilde(ps: &mut cmd_parse_state, buf: &mut Vec<u8>) -> bool
 
         if name[0] == b'\0' {
             let envent = environ_find(GLOBAL_ENVIRON, c!("HOME"));
-            if !envent.is_null() && (*(*envent).value.unwrap().as_ptr()) != b'\0' {
-                home = transmute_ptr((*envent).value);
+            if let Some(value) = NonNull::new(envent).and_then(|e| (*e.as_ptr()).value)
+                && *value.as_ptr() != b'\0'
+            {
+                home = value.as_ptr();
             } else if let Some(pw) = NonNull::new(libc::getpwuid(libc::getuid())) {
                 home = (*pw.as_ptr()).pw_dir.cast();
             }
@@ -1164,6 +1204,11 @@ unsafe fn yylex_token(ps: &mut cmd_parse_state, mut ch: i32) -> *mut u8 {
                         // Spaces and comments inside quotes after \n are removed but
                         // the \n is left.
                         if ch == '\n' as i32 && state != State::None {
+                            ps.input
+                                .as_mut()
+                                .unwrap()
+                                .line
+                                .fetch_add(1, atomic::Ordering::SeqCst);
                             yylex_append1(&mut buf, b'\n');
                             while ({
                                 ch = yylex_getc(ps);

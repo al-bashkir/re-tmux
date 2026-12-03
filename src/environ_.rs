@@ -264,6 +264,13 @@ pub unsafe fn environ_for_session(s: *mut session, no_term: c_int) -> *mut envir
                 "{}",
                 getversion()
             );
+            environ_set!(
+                env,
+                c!("COLORTERM"),
+                environ_flags::empty(),
+                "{}",
+                "truecolor"
+            );
         }
 
         #[cfg(feature = "systemd")]

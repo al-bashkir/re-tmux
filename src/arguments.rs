@@ -154,6 +154,17 @@ pub unsafe fn args_parse_flag_argument(
                 return -1;
             }
 
+            // A word that looks like another flag (- then - or a letter) is not the value.
+            if optional_argument && (*argument).type_ == args_type::ARGS_STRING {
+                let as_ = (*argument).union_.string;
+                if *as_ == b'-' && (*as_.add(1) == b'-' || (*as_.add(1)).is_ascii_alphabetic()) {
+                    args_free_value(new);
+                    free(new as _);
+                    log_debug!("{}: -{} (optional)", "args_parse_flag_argument", flag);
+                    args_set(args, flag as c_uchar, null_mut(), ARGS_ENTRY_OPTIONAL_VALUE);
+                    return 0;
+                }
+            }
             args_copy_value(new, argument);
             (*i) += 1;
 
@@ -748,8 +759,6 @@ pub unsafe fn args_make_commands_now(
         if cmdlist.is_null() {
             cmdq_error!(item, "{}", _s(error));
             free_(error);
-        } else {
-            (*cmdlist).references += 1;
         }
         args_make_commands_free(state);
         cmdlist
@@ -824,6 +833,7 @@ pub unsafe fn args_make_commands(
     unsafe {
         if !(*state).cmdlist.is_null() {
             if argc == 0 {
+                (*(*state).cmdlist).references += 1;
                 return (*state).cmdlist;
             }
             return cmd_list_copy(&*(*state).cmdlist, argc, argv);
@@ -1037,7 +1047,7 @@ pub unsafe fn args_string_percentage(
             copy = xstrdup(value).as_ptr();
             *copy.add(valuelen - 1) = b'\0';
 
-            let tmp = strtonum(copy, 0, 100);
+            let tmp = strtonum(copy, 0, 1000);
             free_(copy);
             ll = match tmp {
                 Ok(n) => n,
@@ -1109,12 +1119,13 @@ pub unsafe fn args_string_percentage_and_expand(
         let mut ll: i64;
         let f: *mut u8;
 
-        if *value.add(valuelen - 1) == b'%' {
+        // C reads value[-1] for an empty value; here it is a number like any other (invalid).
+        if valuelen != 0 && *value.add(valuelen - 1) == b'%' {
             let copy = xstrdup(value).as_ptr();
             *copy.add(valuelen - 1) = b'\0';
 
             f = format_single_from_target(item, copy);
-            let tmp = strtonum(f, 0, 100);
+            let tmp = strtonum(f, 0, 1000);
             free_(f);
             free_(copy);
             ll = match tmp {

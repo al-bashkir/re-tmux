@@ -67,6 +67,7 @@ unsafe fn cmd_select_layout_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
     unsafe {
         let args = cmd_get_args(self_);
         let target = cmdq_get_target(item);
+        let c = cmdq_get_target_client(item);
         let wl = (*target).wl;
         let w = (*wl).window;
         let wp = (*target).wp;
@@ -86,9 +87,8 @@ unsafe fn cmd_select_layout_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
                 }
 
                 oldlayout = (*w).old_layout;
-                (*w).old_layout = layout_dump((*w).layout_root)
-                    .map(|s| CString::new(s).unwrap().into_raw().cast())
-                    .unwrap_or_default();
+                (*w).old_layout = layout_dump(w, (*w).layout_root, layout_client_flags(c))
+                    .map_or_default(|s| CString::new(s).unwrap().into_raw().cast());
 
                 if next || previous {
                     if next {
@@ -142,7 +142,7 @@ unsafe fn cmd_select_layout_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
             free_(oldlayout);
             recalculate_sizes();
             server_redraw_window(w);
-            notify_window(c"window-layout-changed", w);
+            events_fire_window("window-layout-changed", w);
             return cmd_retval::CMD_RETURN_NORMAL;
         }
 

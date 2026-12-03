@@ -18,7 +18,7 @@ use std::{
 
 use crate::{
     compat::{reallocarray::reallocarray, recallocarray::recallocarray},
-    fatalx,
+    fatal, fatalx,
 };
 
 pub fn xmalloc(size: usize) -> NonNull<c_void> {
@@ -36,8 +36,11 @@ pub fn xmalloc(size: usize) -> NonNull<c_void> {
 pub fn xcalloc(nmemb: usize, size: usize) -> NonNull<c_void> {
     debug_assert!(size != 0 && nmemb != 0, "xcalloc: zero size");
 
+    if nmemb != 0 && usize::MAX / nmemb < size {
+        fatalx("xcalloc: nmemb * size > SIZE_MAX");
+    }
     NonNull::new(unsafe { ::libc::calloc(nmemb, size) })
-        .unwrap_or_else(|| panic!("xcalloc: allocating {nmemb} * {size}"))
+        .unwrap_or_else(|| fatal(&format!("xcalloc: allocating {} bytes", size * nmemb)))
 }
 
 pub fn xcalloc_<T>(nmemb: usize) -> NonNull<T> {
@@ -68,7 +71,10 @@ pub unsafe fn xreallocarray_old<T>(ptr: *mut T, nmemb: usize, size: usize) -> No
         }
 
         match NonNull::new(reallocarray(ptr as _, nmemb, size)) {
-            None => fatalx("xreallocarray: allocating "),
+            None => fatal(&format!(
+                "xreallocarray: allocating {} bytes",
+                size.wrapping_mul(nmemb)
+            )),
             Some(new_ptr) => new_ptr.cast(),
         }
     }
@@ -82,7 +88,10 @@ pub unsafe fn xreallocarray_<T>(ptr: *mut T, nmemb: usize) -> NonNull<T> {
         }
 
         match NonNull::new(reallocarray(ptr as _, nmemb, size)) {
-            None => fatalx("xreallocarray: allocating"),
+            None => fatal(&format!(
+                "xreallocarray: allocating {} bytes",
+                size.wrapping_mul(nmemb)
+            )),
             Some(new_ptr) => new_ptr.cast(),
         }
     }
@@ -108,7 +117,12 @@ pub unsafe fn xrecallocarray_<T>(
     }
 
     NonNull::new(unsafe { recallocarray(ptr as *mut c_void, oldnmemb, nmemb, size) })
-        .unwrap_or_else(|| panic!("xrecallocarray: allocating {nmemb} * {size}"))
+        .unwrap_or_else(|| {
+            fatal(&format!(
+                "xrecallocarray: allocating {} bytes",
+                size.wrapping_mul(nmemb)
+            ))
+        })
         .cast()
 }
 
@@ -119,12 +133,17 @@ pub unsafe fn xrecallocarray__<T>(ptr: *mut T, oldnmemb: usize, nmemb: usize) ->
     }
 
     NonNull::new(unsafe { recallocarray(ptr as *mut c_void, oldnmemb, nmemb, size) })
-        .unwrap_or_else(|| panic!("xrecallocarray: allocating {nmemb} * {size}"))
+        .unwrap_or_else(|| {
+            fatal(&format!(
+                "xrecallocarray: allocating {} bytes",
+                size.wrapping_mul(nmemb)
+            ))
+        })
         .cast()
 }
 
 pub unsafe fn xstrdup(str: *const u8) -> NonNull<u8> {
-    NonNull::new(unsafe { crate::libc::strdup(str) }).unwrap()
+    NonNull::new(unsafe { crate::libc::strdup(str) }).unwrap_or_else(|| fatal("xstrdup"))
 }
 
 pub fn xstrdup_(str: &CStr) -> NonNull<u8> {
@@ -144,7 +163,7 @@ pub fn xstrdup___(str: Option<&str>) -> *mut u8 {
 }
 
 pub unsafe fn xstrndup(str: *const u8, maxlen: usize) -> NonNull<u8> {
-    NonNull::new(unsafe { crate::libc::strndup(str, maxlen) }).unwrap()
+    NonNull::new(unsafe { crate::libc::strndup(str, maxlen) }).unwrap_or_else(|| fatal("xstrndup"))
 }
 
 macro_rules! format_nul {
@@ -209,11 +228,55 @@ pub(crate) unsafe fn xsnprintf__(
         }
     }
 
-    let mut adapter = WriteAdapter::new(out, len);
-    adapter.write_fmt(args)?;
-    if adapter.write(&[0])? == 0 {
+    if len == 0 {
         return Err(std::io::ErrorKind::WriteZero.into());
     }
+    // As snprintf: keep one byte for the NUL, always terminate, and return
+    // the length of the text. A text that does not fit is cut (Err).
+    let mut adapter = WriteAdapter::new(out, len - 1);
+    let result = adapter.write_fmt(args);
+    // SAFETY: written <= len - 1, so the NUL is inside the buffer.
+    unsafe { *out.add(adapter.written) = 0 };
+    result.map(|()| adapter.written)
+}
 
-    Ok(adapter.written)
+#[cfg(test)]
+mod tests {
+    /// The text in `buf` up to its first NUL, or None if it has no NUL.
+    fn cstr(buf: &[u8]) -> Option<&[u8]> {
+        buf.iter().position(|&b| b == 0).map(|n| &buf[..n])
+    }
+
+    #[test]
+    fn returns_the_text_length_like_c() {
+        let mut buf = [0xffu8; 16];
+        // SAFETY: buf has 16 bytes.
+        let n = unsafe { xsnprintf_!(buf.as_mut_ptr(), buf.len(), "a{}c", 'b') };
+        assert_eq!(n.unwrap(), 3);
+        assert_eq!(cstr(&buf), Some(&b"abc"[..]));
+    }
+
+    #[test]
+    fn a_text_that_does_not_fit_is_cut_and_still_terminated() {
+        let mut buf = [0xffu8; 4];
+        // SAFETY: buf has 4 bytes.
+        let n = unsafe { xsnprintf_!(buf.as_mut_ptr(), buf.len(), "abcd") };
+        assert!(n.is_err());
+        assert_eq!(cstr(&buf), Some(&b"abc"[..]));
+
+        let mut buf = [0xffu8; 4];
+        // SAFETY: buf has 4 bytes.
+        let n = unsafe { xsnprintf_!(buf.as_mut_ptr(), buf.len(), "abcdefgh") };
+        assert!(n.is_err());
+        assert_eq!(cstr(&buf), Some(&b"abc"[..]));
+    }
+
+    #[test]
+    fn an_exact_fit_leaves_room_for_the_nul() {
+        let mut buf = [0xffu8; 4];
+        // SAFETY: buf has 4 bytes.
+        let n = unsafe { xsnprintf_!(buf.as_mut_ptr(), buf.len(), "abc") };
+        assert_eq!(n.unwrap(), 3);
+        assert_eq!(cstr(&buf), Some(&b"abc"[..]));
+    }
 }

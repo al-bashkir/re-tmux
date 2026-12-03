@@ -34,7 +34,6 @@ pub mod cmd_copy_mode;
 pub mod cmd_detach_client;
 pub mod cmd_display_menu;
 pub mod cmd_display_message;
-pub mod cmd_display_panes;
 pub mod cmd_find;
 pub mod cmd_find_window;
 pub mod cmd_if_shell;
@@ -45,6 +44,7 @@ pub mod cmd_kill_session;
 pub mod cmd_kill_window;
 pub mod cmd_list_buffers;
 pub mod cmd_list_clients;
+pub mod cmd_list_commands;
 pub mod cmd_list_keys;
 pub mod cmd_list_panes;
 pub mod cmd_list_sessions;
@@ -93,7 +93,7 @@ use cmd_break_pane::CMD_BREAK_PANE_ENTRY;
 use cmd_capture_pane::{CMD_CAPTURE_PANE_ENTRY, CMD_CLEAR_HISTORY_ENTRY};
 use cmd_choose_tree::{
     CMD_CHOOSE_BUFFER_ENTRY, CMD_CHOOSE_CLIENT_ENTRY, CMD_CHOOSE_TREE_ENTRY,
-    CMD_CUSTOMIZE_MODE_ENTRY,
+    CMD_CUSTOMIZE_MODE_ENTRY, CMD_DISPLAY_PANES_ENTRY, CMD_SWITCH_MODE_ENTRY,
 };
 use cmd_command_prompt::CMD_COMMAND_PROMPT_ENTRY;
 use cmd_confirm_before::CMD_CONFIRM_BEFORE_ENTRY;
@@ -102,7 +102,6 @@ use cmd_detach_client::CMD_DETACH_CLIENT_ENTRY;
 use cmd_detach_client::CMD_SUSPEND_CLIENT_ENTRY;
 use cmd_display_menu::{CMD_DISPLAY_MENU_ENTRY, CMD_DISPLAY_POPUP_ENTRY};
 use cmd_display_message::CMD_DISPLAY_MESSAGE_ENTRY;
-use cmd_display_panes::CMD_DISPLAY_PANES_ENTRY;
 use cmd_find_window::CMD_FIND_WINDOW_ENTRY;
 use cmd_if_shell::CMD_IF_SHELL_ENTRY;
 use cmd_join_pane::{CMD_JOIN_PANE_ENTRY, CMD_MOVE_PANE_ENTRY};
@@ -114,7 +113,8 @@ use cmd_kill_window::CMD_KILL_WINDOW_ENTRY;
 use cmd_kill_window::CMD_UNLINK_WINDOW_ENTRY;
 use cmd_list_buffers::CMD_LIST_BUFFERS_ENTRY;
 use cmd_list_clients::CMD_LIST_CLIENTS_ENTRY;
-use cmd_list_keys::{CMD_LIST_COMMANDS_ENTRY, CMD_LIST_KEYS_ENTRY};
+use cmd_list_commands::CMD_LIST_COMMANDS_ENTRY;
+use cmd_list_keys::CMD_LIST_KEYS_ENTRY;
 use cmd_list_panes::CMD_LIST_PANES_ENTRY;
 use cmd_list_sessions::CMD_LIST_SESSIONS_ENTRY;
 use cmd_list_windows::CMD_LIST_WINDOWS_ENTRY;
@@ -163,14 +163,14 @@ use cmd_show_options::CMD_SHOW_OPTIONS_ENTRY;
 use cmd_show_options::CMD_SHOW_WINDOW_OPTIONS_ENTRY;
 use cmd_show_prompt_history::{CMD_CLEAR_PROMPT_HISTORY_ENTRY, CMD_SHOW_PROMPT_HISTORY_ENTRY};
 use cmd_source_file::CMD_SOURCE_FILE_ENTRY;
-use cmd_split_window::CMD_SPLIT_WINDOW_ENTRY;
+use cmd_split_window::{CMD_NEW_PANE_ENTRY, CMD_SPLIT_WINDOW_ENTRY};
 use cmd_swap_pane::CMD_SWAP_PANE_ENTRY;
 use cmd_swap_window::CMD_SWAP_WINDOW_ENTRY;
 use cmd_switch_client::CMD_SWITCH_CLIENT_ENTRY;
 use cmd_unbind_key::CMD_UNBIND_KEY_ENTRY;
 use cmd_wait_for::CMD_WAIT_FOR_ENTRY;
 
-pub static CMD_TABLE: [&cmd_entry; 90] = [
+pub static CMD_TABLE: [&cmd_entry; 92] = [
     &CMD_ATTACH_SESSION_ENTRY,
     &CMD_BIND_KEY_ENTRY,
     &CMD_BREAK_PANE_ENTRY,
@@ -215,6 +215,7 @@ pub static CMD_TABLE: [&cmd_entry; 90] = [
     &CMD_LOCK_SESSION_ENTRY,
     &CMD_MOVE_PANE_ENTRY,
     &CMD_MOVE_WINDOW_ENTRY,
+    &CMD_NEW_PANE_ENTRY,
     &CMD_NEW_SESSION_ENTRY,
     &CMD_NEW_WINDOW_ENTRY,
     &CMD_NEXT_LAYOUT_ENTRY,
@@ -258,6 +259,7 @@ pub static CMD_TABLE: [&cmd_entry; 90] = [
     &CMD_SWAP_PANE_ENTRY,
     &CMD_SWAP_WINDOW_ENTRY,
     &CMD_SWITCH_CLIENT_ENTRY,
+    &CMD_SWITCH_MODE_ENTRY,
     &CMD_UNBIND_KEY_ENTRY,
     &CMD_UNLINK_WINDOW_ENTRY,
     &CMD_WAIT_FOR_ENTRY,
@@ -271,6 +273,7 @@ pub struct cmd {
     pub group: u32,
     pub file: *mut u8,
     pub line: u32,
+    pub parse_flags: cmd_parse_input_flags,
 
     pub qentry: tailq_entry<cmd>,
 }
@@ -347,6 +350,13 @@ pub unsafe fn cmd_unpack_argv(
     unsafe {
         if argc == 0 {
             return 0;
+        }
+        if !(0..=1000).contains(&argc) {
+            return -1;
+        }
+        // There must be a byte to terminate the last string with.
+        if len == 0 {
+            return -1;
         }
         *argv = xcalloc_::<*mut u8>(argc as usize).as_ptr();
 
@@ -447,6 +457,11 @@ pub unsafe fn cmd_get_source(cmd: *mut cmd, file: *mut *const u8, line: &AtomicU
     }
 }
 
+/// Get parse flags for command.
+pub unsafe fn cmd_get_parse_flags(cmd: *mut cmd) -> cmd_parse_input_flags {
+    unsafe { (*cmd).parse_flags }
+}
+
 pub unsafe fn cmd_get_alias(name: *const u8) -> *mut u8 {
     unsafe {
         let o = options_get_only(GLOBAL_OPTIONS, "command-alias");
@@ -527,6 +542,7 @@ pub unsafe fn cmd_parse(
     count: c_uint,
     file: Option<&str>,
     line: c_uint,
+    parse_flags: cmd_parse_input_flags,
 ) -> Result<*mut cmd, String> {
     unsafe {
         let mut error: *mut u8 = null_mut();
@@ -552,6 +568,7 @@ pub unsafe fn cmd_parse(
             group: 0,
             file: null_mut(),
             line: 0,
+            parse_flags,
             qentry: tailq_entry {
                 tqe_next: null_mut(),
                 tqe_prev: null_mut(),
@@ -586,6 +603,7 @@ pub unsafe fn cmd_copy(cmd: *mut cmd, argc: c_int, argv: *mut *mut u8) -> *mut c
             group: 0,
             file: null_mut(),
             line: 0,
+            parse_flags: cmd_parse_input_flags::empty(),
             qentry: tailq_entry {
                 tqe_next: null_mut(),
                 tqe_prev: null_mut(),
@@ -700,10 +718,15 @@ pub unsafe fn cmd_list_copy(
     }
 }
 
-pub fn cmd_list_print(cmdlist: &cmd_list, escaped: c_int) -> *mut u8 {
+pub const CMD_LIST_PRINT_ESCAPED: c_int = 0x1;
+pub const CMD_LIST_PRINT_NO_GROUPS: c_int = 0x2;
+
+pub fn cmd_list_print(cmdlist: &cmd_list, flags: c_int) -> *mut u8 {
     unsafe {
         let mut len = 1;
         let mut buf: *mut u8 = xcalloc(1, len).cast().as_ptr();
+        let escaped = flags & CMD_LIST_PRINT_ESCAPED;
+        let no_groups = flags & CMD_LIST_PRINT_NO_GROUPS;
 
         let single_separator = if escaped != 0 { c!(" \\; ") } else { c!(" ; ") };
         let double_separator = if escaped != 0 {
@@ -722,7 +745,7 @@ pub fn cmd_list_print(cmdlist: &cmd_list, escaped: c_int) -> *mut u8 {
 
             let next = tailq_next::<_, _, qentry>(cmd);
             if !next.is_null() {
-                let separator = if (*cmd).group != (*next).group {
+                let separator = if no_groups == 0 && (*cmd).group != (*next).group {
                     double_separator
                 } else {
                     single_separator
@@ -787,19 +810,20 @@ pub unsafe fn cmd_mouse_at(
             y -= (*m).statuslines;
         }
 
-        if x < (*wp).xoff || x >= (*wp).xoff + (*wp).sx {
+        // The offsets are signed and may be negative; the positions are not.
+        if (x as i32) < (*wp).xoff || (x as i32) >= (*wp).xoff.wrapping_add((*wp).sx as i32) {
             return -1;
         }
 
-        if y < (*wp).yoff || y >= (*wp).yoff + (*wp).sy {
+        if (y as i32) < (*wp).yoff || (y as i32) >= (*wp).yoff.wrapping_add((*wp).sy as i32) {
             return -1;
         }
 
         if !xp.is_null() {
-            *xp = x - (*wp).xoff;
+            *xp = x.wrapping_sub((*wp).xoff as u32);
         }
         if !yp.is_null() {
-            *yp = y - (*wp).yoff;
+            *yp = y.wrapping_sub((*wp).yoff as u32);
         }
         0
     }
@@ -856,6 +880,10 @@ pub unsafe fn cmd_mouse_pane(
                 return None;
             }
         }
+        let modal = (*(*wl.as_ptr()).window).modal;
+        if !modal.is_null() && wp.map(NonNull::as_ptr) != Some(modal) {
+            return None;
+        }
 
         if !wlp.is_null() {
             *wlp = wl.as_ptr();
@@ -864,10 +892,19 @@ pub unsafe fn cmd_mouse_pane(
     }
 }
 
-/// Replace the first %% or %idx in template by s.
+/// Replace the first %% or any %idx in template by s. %% is intended for use in single quotes, so
+/// ' is escaped. %%% and %idx% are for double quotes, so a list of special characters is escaped.
+/// %idx is left unescaped.
 pub unsafe fn cmd_template_replace(template: *const u8, s: Option<&str>, idx: c_int) -> *mut u8 {
+    #[derive(PartialEq)]
+    enum Quote {
+        Nq,
+        Sq,
+        Dq,
+    }
+
     unsafe {
-        let quote = c!("\"\\$;~");
+        let dquote = c!("\"\\$;~");
 
         if strchr(template, b'%' as i32).is_null() {
             return xstrdup(template).as_ptr();
@@ -883,39 +920,63 @@ pub unsafe fn cmd_template_replace(template: *const u8, s: Option<&str>, idx: c_
             ptr = ptr.add(1);
             'switch: {
                 if matches!(ch, b'%') {
-                    if *ptr < b'1' || *ptr > b'9' || *ptr as i32 - b'0' as i32 != idx {
+                    let mut quote;
+                    if *ptr >= b'1' && *ptr <= b'9' && *ptr as i32 - b'0' as i32 == idx {
+                        ptr = ptr.add(1);
+                        quote = Quote::Nq;
+                        if *ptr == b'%' {
+                            quote = Quote::Dq;
+                            ptr = ptr.add(1);
+                        }
+                    } else {
                         if *ptr != b'%' || replaced != 0 {
                             break 'switch;
                         }
                         replaced = 1;
-                    }
-                    ptr = ptr.add(1);
-
-                    let quoted = *ptr == b'%';
-                    if quoted {
                         ptr = ptr.add(1);
+                        quote = Quote::Sq;
+                        if *ptr == b'%' {
+                            quote = Quote::Dq;
+                            ptr = ptr.add(1);
+                        }
                     }
 
-                    buf = xrealloc_(buf, len + (s.map(str::len).unwrap_or_default() * 3) + 1)
-                        .as_ptr();
-                    for c in s.unwrap_or_default().chars() {
-                        if quoted && !strchr(quote, c as i32).is_null() {
+                    let slen = s.map_or(0, str::len);
+                    if slen >= usize::MAX / 4 || len > usize::MAX - (slen * 4) - 1 {
+                        fatalx("argument too long");
+                    }
+                    buf = xrealloc_(buf, len + (slen * 4) + 1).as_ptr();
+                    // The bytes of the text, as C: a character of more than one byte is not one
+                    // of the quote set.
+                    for c in s.unwrap_or_default().bytes() {
+                        if quote == Quote::Sq && c == b'\'' {
+                            for b in *b"'\\''" {
+                                *buf.add(len) = b;
+                                len += 1;
+                            }
+                            continue;
+                        }
+                        if quote == Quote::Dq && !strchr(dquote, c as i32).is_null() {
                             *buf.add(len) = b'\\';
                             len += 1;
                         }
-                        *buf.add(len) = c as u8;
+                        *buf.add(len) = c;
                         len += 1;
                     }
                     *buf.add(len) = b'\0';
                     continue 'outer;
                 }
             } // 'switch
+            if len > usize::MAX - 2 {
+                fatalx("argument too long");
+            }
             buf = xrealloc_(buf, len + 2).as_ptr();
             *buf.add(len) = ch;
             len += 1;
             *buf.add(len) = b'\0';
         }
 
+        log_debug!("cmd_template_replace: {} -> {}", _s(template), _s(buf));
         buf
     }
 }
@@ -923,6 +984,41 @@ pub unsafe fn cmd_template_replace(template: *const u8, s: Option<&str>, idx: c_
 #[cfg(test)]
 mod test {
     use super::*;
+
+    /// Unpack `buf` (kept as is) as `argc` arguments: the return value and the arguments.
+    fn unpack(buf: &[u8], argc: c_int) -> (c_int, Vec<String>) {
+        let mut copy = buf.to_vec();
+        let mut argv: *mut *mut u8 = null_mut();
+        // SAFETY: copy is a writable buffer of the length passed; the arguments are freed.
+        unsafe {
+            let rc = cmd_unpack_argv(copy.as_mut_ptr(), copy.len(), argc, &raw mut argv);
+            let args = if rc == 0 && argc > 0 {
+                (0..argc as usize)
+                    .map(|i| cstr_to_str(*argv.add(i)).into_owned())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if rc == 0 {
+                cmd_free_argv(argc, argv);
+            }
+            (rc, args)
+        }
+    }
+
+    #[test]
+    fn unpack_argv() {
+        assert_eq!(unpack(b"a\0bc\0", 2), (0, vec!["a".into(), "bc".into()]));
+        assert_eq!(unpack(b"", 0), (0, vec![]));
+        // Fewer strings than arguments.
+        assert_eq!(unpack(b"a\0", 2).0, -1);
+        // No data at all for an argument: nothing to read or terminate.
+        assert_eq!(unpack(b"", 1).0, -1);
+        // The argument count must be between 0 and 1000.
+        assert_eq!(unpack(b"a\0", -1).0, -1);
+        assert_eq!(unpack(&b"a\0".repeat(1001), 1001).0, -1);
+        assert_eq!(unpack(&b"a\0".repeat(1000), 1000).0, 0);
+    }
 
     // <https://github.com/richardscollin/tmux-rs/issues/50>
     #[test]
@@ -939,5 +1035,47 @@ mod test {
 
             assert_eq!(n, m);
         }
+    }
+
+    /// A text of more than one byte per character comes through as it is, and a quoted one gets
+    /// a backslash only before the characters of the quote set.
+    #[test]
+    fn template_replace_keeps_the_bytes_of_a_character() {
+        let replace = |template: &[u8], s: &str| {
+            let template = [template, b"\0"].concat();
+            // SAFETY: the template is NUL-terminated; the result is freed.
+            unsafe {
+                let out = cmd_template_replace(template.as_ptr(), Some(s), 1);
+                let bytes = CStr::from_ptr(out.cast()).to_bytes().to_vec();
+                free_(out);
+                bytes
+            }
+        };
+        assert_eq!(replace(b"set '%%'", "a\u{e9}\u{4e16}b"), "set 'a\u{e9}\u{4e16}b'".as_bytes());
+        assert_eq!(replace(b"x%1y", "\u{1f600}"), "x\u{1f600}y".as_bytes());
+        assert_eq!(replace(b"set '%%%'", "a\"b\\c$d;e~f"), b"set 'a\\\"b\\\\c\\$d\\;e\\~f'");
+        assert_eq!(replace(b"set '%%%'", "\u{e9}\"\u{4e16}"), "set '\u{e9}\\\"\u{4e16}'".as_bytes());
+        assert_eq!(replace(b"%%", ""), b"");
+    }
+
+    /// %% escapes a single quote, %%% and %1% escape the double quote set, %1 escapes nothing.
+    #[test]
+    fn template_replace_quotes() {
+        let replace = |template: &[u8], s: &str| {
+            let template = [template, b"\0"].concat();
+            // SAFETY: the template is NUL-terminated; the result is freed.
+            unsafe {
+                let out = cmd_template_replace(template.as_ptr(), Some(s), 1);
+                let bytes = CStr::from_ptr(out.cast()).to_bytes().to_vec();
+                free_(out);
+                bytes
+            }
+        };
+        assert_eq!(replace(b"set '%%'", "it's \"$x\""), b"set 'it'\\''s \"$x\"'");
+        assert_eq!(replace(b"set \"%%%\"", "it's \"$x\""), b"set \"it's \\\"\\$x\\\"\"");
+        assert_eq!(replace(b"set \"%1%\"", "it's \"$x\""), b"set \"it's \\\"\\$x\\\"\"");
+        assert_eq!(replace(b"set %1", "it's \"$x\""), b"set it's \"$x\"");
+        // Only the first %% is replaced; another index is left alone.
+        assert_eq!(replace(b"'%%' '%%' %2", "a'b"), b"'a'\\''b' '%%' %2");
     }
 }

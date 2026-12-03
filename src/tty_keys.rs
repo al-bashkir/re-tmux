@@ -46,7 +46,7 @@ impl tty_default_key_raw {
     }
 }
 
-static TTY_DEFAULT_RAW_KEYS: [tty_default_key_raw; 100] = [
+static TTY_DEFAULT_RAW_KEYS: [tty_default_key_raw; 102] = [
     // Application escape.
     tty_default_key_raw::new(c"\x1bO[", '\x1b' as u64),
     // Numeric keypad. Just use the vt100 escape sequences here and always
@@ -193,10 +193,13 @@ static TTY_DEFAULT_RAW_KEYS: [tty_default_key_raw; 100] = [
     tty_default_key_raw::new(c"\x1b[I", keyc::KEYC_FOCUS_IN as u64),
     tty_default_key_raw::new(c"\x1b[O", keyc::KEYC_FOCUS_OUT as u64),
     // Paste keys.
-    tty_default_key_raw::new(c"\x1b[200~", keyc::KEYC_PASTE_START as u64),
-    tty_default_key_raw::new(c"\x1b[201~", keyc::KEYC_PASTE_END as u64),
+    tty_default_key_raw::new(c"\x1b[200~", keyc::KEYC_PASTE_START as u64 | KEYC_IMPLIED_META),
+    tty_default_key_raw::new(c"\x1b[201~", keyc::KEYC_PASTE_END as u64 | KEYC_IMPLIED_META),
     // Extended keys.
     tty_default_key_raw::new(c"\x1b[1;5Z", '\x09' as u64 | KEYC_CTRL | KEYC_SHIFT),
+    // Theme reporting.
+    tty_default_key_raw::new(c"\x1b[?997;1n", keyc::KEYC_REPORT_DARK_THEME as u64),
+    tty_default_key_raw::new(c"\x1b[?997;2n", keyc::KEYC_REPORT_LIGHT_THEME as u64),
 ];
 
 /// Default xterm keys.
@@ -881,12 +884,11 @@ pub unsafe fn tty_keys_build(tty: *mut tty) {
 
         let o = options_get(&mut *GLOBAL_OPTIONS, "user-keys");
         if !o.is_null() {
-            let mut a = options_array_first(o);
-            while !a.is_null() {
-                let i = options_array_item_index(a) as u64;
-                let ov = options_array_item_value(a);
-                tty_keys_add_(tty, (*ov).string, KEYC_USER + i);
-                a = options_array_next(a);
+            for i in 0..=KEYC_NUSER as u32 {
+                let ov = options_array_get_index(o, i);
+                if !ov.is_null() {
+                    tty_keys_add_(tty, (*ov).string, KEYC_USER + i as u64);
+                }
             }
         }
     }
@@ -970,6 +972,13 @@ unsafe fn tty_keys_find1(
     }
 }
 
+/// Is the buffer the start of a bracketed paste end key, but not all of it?
+fn tty_keys_partial_paste_end(buf: &[u8]) -> bool {
+    const PASTE_END: &[u8] = b"\x1b[201~";
+
+    !buf.is_empty() && buf.len() < PASTE_END.len() && PASTE_END.starts_with(buf)
+}
+
 unsafe fn tty_keys_next1(
     tty: *mut tty,
     buf: *const u8,
@@ -1001,6 +1010,11 @@ unsafe fn tty_keys_next1(
                 return 1;
             }
             *key = (*tk).key;
+            if (*key & KEYC_MASK_KEY) == keyc::KEYC_PASTE_START as u64 {
+                (*tty).flags |= tty_flags::TTY_BRACKETPASTE;
+            } else if (*key & KEYC_MASK_KEY) == keyc::KEYC_PASTE_END as u64 {
+                (*tty).flags &= !tty_flags::TTY_BRACKETPASTE;
+            }
             return 0;
         }
 
@@ -1034,6 +1048,90 @@ unsafe fn tty_keys_next1(
     }
 }
 
+// Process window size change escape sequences.
+unsafe fn tty_keys_winsz(tty: *mut tty, buf: *const u8, len: usize, size: *mut usize) -> i32 {
+    unsafe {
+        let c = (*tty).client;
+        let mut tmp: [u8; 64] = [0; 64];
+        let (mut sx, mut sy, mut xpixel, mut ypixel): (u32, u32, u32, u32) = (0, 0, 0, 0);
+
+        *size = 0;
+
+        // If we did not request this, ignore it.
+        if !(*tty).flags.intersects(tty_flags::TTY_WINSIZEQUERY) {
+            return -1;
+        }
+
+        // First two bytes are always \033[.
+        if *buf != b'\x1b' {
+            return -1;
+        }
+        if len == 1 {
+            return 1;
+        }
+        if *buf.add(1) != b'[' {
+            return -1;
+        }
+        if len == 2 {
+            return 1;
+        }
+
+        // Stop at either 't' or anything that isn't a number or ';'.
+        let mut end = 2;
+        while end < len && end != tmp.len() {
+            if *buf.add(end) == b't' {
+                break;
+            }
+            if !(*buf.add(end)).is_ascii_digit() && *buf.add(end) != b';' {
+                break;
+            }
+            end += 1;
+        }
+        if end == len {
+            return 1;
+        }
+        if end == tmp.len() || *buf.add(end) != b't' {
+            return -1;
+        }
+
+        // Copy to the buffer.
+        std::ptr::copy_nonoverlapping(buf.add(2), tmp.as_mut_ptr(), end - 2);
+        tmp[end - 2] = b'\0';
+
+        // Try to parse the window size sequence.
+        if libc::sscanf(tmp.as_ptr().cast(), c"8;%u;%u".as_ptr(), &raw mut sy, &raw mut sx) == 2 {
+            // Window size in characters.
+            tty_set_size(tty, sx, sy, (*tty).xpixel, (*tty).ypixel);
+
+            *size = end + 1;
+            0
+        } else if libc::sscanf(
+            tmp.as_ptr().cast(),
+            c"4;%u;%u".as_ptr(),
+            &raw mut ypixel,
+            &raw mut xpixel,
+        ) == 2
+        {
+            // Window size in pixels.
+            let char_x = if xpixel != 0 && (*tty).sx != 0 { xpixel / (*tty).sx } else { 0 };
+            let char_y = if ypixel != 0 && (*tty).sy != 0 { ypixel / (*tty).sy } else { 0 };
+            tty_set_size(tty, (*tty).sx, (*tty).sy, char_x, char_y);
+            tty_invalidate(tty);
+
+            (*tty).flags &= !tty_flags::TTY_WINSIZEQUERY;
+            *size = end + 1;
+            0
+        } else {
+            log_debug!(
+                "{}: unrecognized window size sequence: {}",
+                _s((*c).name),
+                _s(tmp.as_ptr())
+            );
+            -1
+        }
+    }
+}
+
 // Process at least one key in the buffer. Return 0 if no keys present.
 
 pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
@@ -1045,6 +1143,7 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
         let mut key: key_code = 0;
         let mut onlykey: key_code;
         let mut m: mouse_event = zeroed();
+        let bg = (*tty).bg;
 
         // Get key buffer.
         let buf = EVBUFFER_DATA((*tty).in_);
@@ -1053,6 +1152,17 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
             return 0;
         }
         // log_debug("%s: keys are %zu (%.*s)", (*c).name, len, (int)len, buf);
+
+        // If the client has no session, there is nowhere to send input.
+        if (*c).session.is_null() {
+            log_debug!("{}: discard keys with no session", _s((*c).name));
+            if event_initialized(&raw const (*tty).key_timer) != 0 {
+                evtimer_del(&raw mut (*tty).key_timer);
+            }
+            (*tty).flags &= !tty_flags::TTY_TIMER;
+            evbuffer_drain((*tty).in_, len);
+            return 1;
+        }
 
         let mut start = true;
         'first_key: loop {
@@ -1064,6 +1174,18 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
 
                             // Is this a clipboard response?
                             match tty_keys_clipboard(tty, buf.cast(), len, &raw mut size) {
+                                0 => {
+                                    // yes
+                                    key = KEYC_UNKNOWN;
+                                    break 'complete_key;
+                                }
+                                -1 => (),                // no, or not valid
+                                1 => break 'partial_key, // partial
+                                _ => (),
+                            }
+
+                            // Is this a synchronized update mode response?
+                            match tty_keys_sync(tty, buf.cast(), len, &raw mut size) {
                                 0 => {
                                     // yes
                                     key = KEYC_UNKNOWN;
@@ -1128,6 +1250,28 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
                                 0 => {
                                     // yes
                                     key = KEYC_UNKNOWN;
+                                    if (*tty).bg != bg {
+                                        server_client_update_theme_colours(c);
+                                    }
+                                    session_theme_changed((*(*tty).client).session);
+                                    break 'complete_key;
+                                }
+                                -1 => (), // no, or not valid
+                                1 => {
+                                    if (*tty).bg != bg {
+                                        server_client_update_theme_colours(c);
+                                    }
+                                    session_theme_changed((*(*tty).client).session);
+                                    break 'partial_key;
+                                }
+                                _ => (),
+                            }
+
+                            // Is this a palette response?
+                            match tty_keys_palette(tty, buf.cast(), len, &raw mut size) {
+                                0 => {
+                                    // yes
+                                    key = KEYC_UNKNOWN;
                                     break 'complete_key;
                                 }
                                 -1 => (), // no, or not valid
@@ -1163,6 +1307,18 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
                             ) {
                                 0 => {
                                     // yes
+                                    break 'complete_key;
+                                }
+                                -1 => (), // no, or not valid
+                                1 => break 'partial_key,
+                                _ => (),
+                            }
+
+                            // Check for window size query.
+                            match tty_keys_winsz(tty, buf.cast(), len, &raw mut size) {
+                                0 => {
+                                    // yes
+                                    key = KEYC_UNKNOWN;
                                     break 'complete_key;
                                 }
                                 -1 => (), // no, or not valid
@@ -1238,6 +1394,21 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
                             key = b' ' as u64 | KEYC_CTRL | (key & KEYC_META);
                         }
 
+                        // Check for backspace key using termios VERASE - the terminfo
+                        // kbs entry is extremely unreliable, so cannot be safely
+                        // used. termios should have a better idea.
+                        let bspace: libc::cc_t = (*tty).tio.c_cc[libc::VERASE];
+                        if bspace != libc::_POSIX_VDISABLE {
+                            if key == bspace as u64 {
+                                log_debug!("{}: key {:#x} is BSpace", _s((*c).name), key);
+                                key = keyc::KEYC_BSPACE as u64;
+                            }
+                            if key == (bspace as u64 | KEYC_META) {
+                                log_debug!("{}: key {:#x} is M-BSpace", _s((*c).name), key);
+                                key = keyc::KEYC_BSPACE as u64 | KEYC_META;
+                            }
+                        }
+
                         // Fix up all C0 control codes that don't have a dedicated key into
                         // corresponding Ctrl keys. Convert characters in the A-Z range into
                         // lowercase, so ^A becomes a|CTRL.
@@ -1274,6 +1445,27 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
                     if delay == 0 {
                         delay = 1;
                     }
+                    // Some terminals send the end of a paste in parts: wait longer for the rest.
+                    if (*tty).flags.intersects(tty_flags::TTY_BRACKETPASTE)
+                        && tty_keys_partial_paste_end(std::slice::from_raw_parts(buf, len))
+                    {
+                        log_debug!("{}: increasing delay (partial paste end)", _s((*c).name));
+                        delay = delay.max(500);
+                    }
+                    // Some terminals are slow to answer a query, so wait longer while one is
+                    // active.
+                    if (*tty)
+                        .flags
+                        .intersects(tty_flags::TTY_WAITFG | tty_flags::TTY_WAITBG)
+                        || (*tty)
+                            .flags
+                            .intersects(tty_flags::TTY_OSC52QUERY | tty_flags::TTY_WINSIZEQUERY)
+                        || !(*tty).flags.contains(TTY_ALL_REQUEST_FLAGS)
+                        || !tailq_empty(&raw mut (*c).input_requests)
+                    {
+                        log_debug!("{}: increasing delay (active query)", _s((*c).name));
+                        delay = delay.max(500);
+                    }
                     tv.tv_sec = delay / 1000;
                     tv.tv_usec = ((delay % 1000) * 1000) as libc::suseconds_t;
 
@@ -1294,19 +1486,6 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
                 // complete_key:
                 // log_debug("%s: complete key %.*s %#llx", (*c).name, (int)size, buf, key);
 
-                // Check for backspace key using termios VERASE - the terminfo
-                // kbs entry is extremely unreliable, so cannot be safely
-                // used. termios should have a better idea.
-
-                let bspace: libc::cc_t = (*tty).tio.c_cc[libc::VERASE];
-                if bspace != libc::_POSIX_VDISABLE && (key & KEYC_MASK_KEY) as libc::cc_t == bspace
-                {
-                    key = (key & KEYC_MASK_MODIFIERS) | keyc::KEYC_BSPACE as u64;
-                }
-
-                // Remove data from buffer.
-                evbuffer_drain((*tty).in_, size);
-
                 // Remove key timer.
                 if event_initialized(&raw const (*tty).key_timer) != 0 {
                     evtimer_del(&raw mut (*tty).key_timer);
@@ -1317,20 +1496,33 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
                 if key == keyc::KEYC_FOCUS_OUT as u64 {
                     (*c).flags &= !client_flag::FOCUSED;
                     window_update_focus((*(*(*c).session).curw).window);
-                    notify_client(c"client-focus-out", c);
+                    events_fire_client("client-focus-out", c);
                 } else if key == keyc::KEYC_FOCUS_IN as u64 {
                     (*c).flags |= client_flag::FOCUSED;
-                    notify_client(c"client-focus-in", c);
+                    events_fire_client("client-focus-in", c);
                     window_update_focus((*(*(*c).session).curw).window);
                 }
 
                 // Fire the key.
                 if key != KEYC_UNKNOWN {
-                    let event = Box::leak(Box::new(key_event { key, m })) as *mut key_event;
+                    // Keep the bytes the key came from, so a paste can be written as received.
+                    let copy: *mut u8 = xmalloc(size).as_ptr().cast();
+                    libc::memcpy(copy.cast(), buf.cast(), size);
+                    let event = Box::leak(Box::new(key_event {
+                        client: null_mut(),
+                        key,
+                        m,
+                        buf: copy,
+                        len: size,
+                    })) as *mut key_event;
                     if server_client_handle_key(c, event) == 0 {
+                        free_(copy);
                         free_(event);
                     }
                 }
+
+                // Remove data from buffer.
+                evbuffer_drain((*tty).in_, size);
 
                 return 1;
             }
@@ -1411,8 +1603,8 @@ unsafe fn tty_keys_extended_key(
         }
 
         // Copy to the buffer.
-        libc::memcpy(tmp.as_mut_ptr().cast(), buf.add(2).cast(), end);
-        tmp[end] = 0;
+        libc::memcpy(tmp.as_mut_ptr().cast(), buf.add(2).cast(), end - 2);
+        tmp[end - 2] = 0;
 
         // Try to parse either form of key.
         if *buf.add(end) == b'~' {
@@ -1603,7 +1795,8 @@ unsafe fn tty_keys_mouse(
                 if !ch.is_ascii_digit() {
                     return -1;
                 }
-                sgr_b = 10 * sgr_b + (ch - b'0') as u32;
+                // Numbers from the terminal wrap as the u_int of C does.
+                sgr_b = sgr_b.wrapping_mul(10).wrapping_add((ch - b'0') as u32);
             }
             loop {
                 if len <= *size {
@@ -1617,7 +1810,7 @@ unsafe fn tty_keys_mouse(
                 if !ch.is_ascii_digit() {
                     return -1;
                 }
-                x = 10 * x + (ch - b'0') as u32;
+                x = x.wrapping_mul(10).wrapping_add((ch - b'0') as u32);
             }
             loop {
                 if len <= *size {
@@ -1631,7 +1824,7 @@ unsafe fn tty_keys_mouse(
                 if !ch.is_ascii_digit() {
                     return -1;
                 }
-                y = 10 * y + (ch - b'0') as u32;
+                y = y.wrapping_mul(10).wrapping_add((ch - b'0') as u32);
             }
             log_debug!(
                 "{0}: mouse input (SGR): {2:1$}",
@@ -1695,9 +1888,9 @@ unsafe fn tty_keys_clipboard(
 ) -> i32 {
     unsafe {
         let c = (*tty).client;
-        let mut wp: *mut window_pane;
         let mut end: usize;
         let mut terminator: usize = 0;
+        let mut clip: u8 = 0;
 
         *size = 0;
 
@@ -1758,7 +1951,13 @@ unsafe fn tty_keys_clipboard(
         // Adjust end so that it points to the start of the terminator.
         end -= terminator - 1;
 
-        // Get the second argument.
+        // Save which clipboard was used from the second argument. If more than one is specified
+        // (should not happen), ignore the argument.
+        if end >= 2 && *buf != b';' && *buf.add(1) == b';' {
+            clip = *buf;
+        }
+
+        // Skip the second argument.
         while end != 0 && *buf != b';' {
             buf = buf.add(1);
             end -= 1;
@@ -1769,22 +1968,19 @@ unsafe fn tty_keys_clipboard(
         buf = buf.add(1);
         end -= 1;
 
-        // If we did not request this, ignore it.
-        if !(*tty).flags.intersects(tty_flags::TTY_OSC52QUERY) {
-            return 0;
-        }
-        (*tty).flags &= !tty_flags::TTY_OSC52QUERY;
-        evtimer_del(&raw mut (*tty).clipboard_timer);
-
         // It has to be a string so copy it.
         let copy: *mut u8 = xmalloc(end + 1).as_ptr().cast();
         libc::memcpy(copy.cast(), buf.cast(), end);
         *copy.add(end) = b'\0';
 
         // Convert from base64.
-        let needed: usize = (end / 4) * 3;
+        let needed: usize = end.div_ceil(4) * 3;
+        if needed == 0 {
+            free_(copy);
+            return 0;
+        }
         let out: *mut u8 = xmalloc(needed).as_ptr().cast();
-        let outlen: i32 = b64_pton(copy, out.cast(), len);
+        let outlen: i32 = b64_pton(copy, out.cast(), needed);
         if outlen == -1 {
             free_(out);
             free_(copy);
@@ -1792,23 +1988,24 @@ unsafe fn tty_keys_clipboard(
         }
         free_(copy);
 
-        // Create a new paste buffer and forward to panes.
         // log_debug( c!("%s: %.*s\0"), __func__, outlen, out);
-        if (*c).flags.intersects(client_flag::CLIPBOARDBUFFER) {
+
+        // Set reply if any.
+        let mut cd = input_request_clipboard_data {
+            buf: out,
+            len: outlen as usize,
+            clip,
+        };
+        input_request_reply(c, input_request_type::INPUT_REQUEST_CLIPBOARD, (&raw mut cd).cast());
+
+        // Create a buffer if requested.
+        if (*tty).flags.intersects(tty_flags::TTY_OSC52QUERY) {
             paste_add(null_mut(), out, outlen as usize);
-            (*c).flags &= !client_flag::CLIPBOARDBUFFER;
+            evtimer_del(&raw mut (*tty).clipboard_timer);
+            (*tty).flags &= !tty_flags::TTY_OSC52QUERY;
+        } else {
+            free_(out);
         }
-        let mut i: u32 = 0;
-        while i < (*c).clipboard_npanes {
-            wp = window_pane_find_by_id(*(*c).clipboard_panes.add(i as usize));
-            if !wp.is_null() {
-                input_reply_clipboard((*wp).event, out, outlen as usize, c!("\x1b\\"));
-            }
-            i += 1;
-        }
-        free_((*c).clipboard_panes);
-        (*c).clipboard_panes = null_mut();
-        (*c).clipboard_npanes = 0;
 
         0
     }
@@ -1825,7 +2022,6 @@ unsafe fn tty_keys_device_attributes(
 ) -> i32 {
     unsafe {
         let c = (*tty).client;
-        let features = &raw mut (*c).term_features;
         let mut n: u32 = 0;
         let mut tmp: [u8; 128] = [0; 128];
         let mut endptr: *mut u8 = null_mut();
@@ -1864,13 +2060,14 @@ unsafe fn tty_keys_device_attributes(
             if 3 + i == len {
                 return 1;
             }
-            if *buf.add(3 + i) == b'c' {
+            if (*buf.add(3 + i)).is_ascii_lowercase() {
                 found = true;
                 break;
             }
             tmp[i] = *buf.add(3 + i);
         }
-        if !found {
+        // Only accept c, so a reply of another kind (such as a theme report) is not taken for DA.
+        if !found || *buf.add(3 + i) != b'c' {
             return -1;
         }
         tmp[i] = b'\0';
@@ -1899,13 +2096,16 @@ unsafe fn tty_keys_device_attributes(
             for i in 1..n {
                 // log_debug( c!("%s: DA feature: %d\0"), (*c).name, p[i as usize]);
                 if p[i as usize] == 4 {
-                    tty_add_features(features, "sixel", c!(","));
+                    tty_parse_client_features(c,"sixel", c!(","));
                 }
                 if p[i as usize] == 21 {
-                    tty_add_features(features, "margins", c!(","));
+                    tty_parse_client_features(c,"margins", c!(","));
                 }
                 if p[i as usize] == 28 {
-                    tty_add_features(features, "rectfill", c!(","));
+                    tty_parse_client_features(c,"rectfill", c!(","));
+                }
+                if p[i as usize] == 52 {
+                    tty_parse_client_features(c,"clipboard", c!(","));
                 }
             }
         }
@@ -1913,6 +2113,69 @@ unsafe fn tty_keys_device_attributes(
 
         tty_update_features(tty);
         (*tty).flags |= tty_flags::TTY_HAVEDA;
+
+        0
+    }
+}
+
+/// Handle a synchronized update mode response. Returns 0 for success, -1 for failure, 1 for
+/// partial.
+unsafe fn tty_keys_sync(tty: *mut tty, buf: *const u8, len: usize, size: *mut usize) -> i32 {
+    // The response is always \033[?2026;Ps$y.
+    const PREFIX: &[u8] = b"\x1b[?2026;";
+
+    unsafe {
+        let c = (*tty).client;
+
+        *size = 0;
+        if (*tty).flags.intersects(tty_flags::TTY_HAVESYNC) {
+            return -1;
+        }
+
+        let mut i = 0;
+        while i < PREFIX.len() {
+            if i == len {
+                return 1;
+            }
+            if *buf.add(i) != PREFIX[i] {
+                return -1;
+            }
+            i += 1;
+        }
+        if i == len {
+            return 1;
+        }
+        if !(b'0'..=b'4').contains(&*buf.add(i)) {
+            return -1;
+        }
+        let status = *buf.add(i) - b'0';
+        i += 1;
+        if i == len {
+            return 1;
+        }
+        if *buf.add(i) != b'$' {
+            return -1;
+        }
+        i += 1;
+        if i == len {
+            return 1;
+        }
+        if *buf.add(i) != b'y' {
+            return -1;
+        }
+        i += 1;
+        *size = i;
+
+        if matches!(status, 1..=3) {
+            tty_parse_client_features(c, "sync", c!(","));
+            tty_update_features(tty);
+        }
+        log_debug!(
+            "{}: received DECRPM {}",
+            _s((*c).name),
+            String::from_utf8_lossy(std::slice::from_raw_parts(buf, *size))
+        );
+        (*tty).flags |= tty_flags::TTY_HAVESYNC;
 
         0
     }
@@ -1927,7 +2190,6 @@ unsafe fn tty_keys_device_attributes2(
 ) -> i32 {
     unsafe {
         let c = (*tty).client;
-        let features = &raw mut (*c).term_features;
         let mut n: u32 = 0;
         let mut tmp: [u8; 128] = [0; 128];
         let mut endptr: *mut u8 = null_mut();
@@ -1966,13 +2228,14 @@ unsafe fn tty_keys_device_attributes2(
             if 3 + i == len {
                 return 1;
             }
-            if *buf.add(3 + i) == b'c' {
+            if (*buf.add(3 + i)).is_ascii_lowercase() {
                 found = true;
                 break;
             }
             tmp[i] = *buf.add(3 + i);
         }
-        if !found {
+        // Only accept c, so a reply of another kind (such as a theme report) is not taken for DA.
+        if !found || *buf.add(3 + i) != b'c' {
             return -1;
         }
         tmp[i] = b'\0';
@@ -2001,15 +2264,15 @@ unsafe fn tty_keys_device_attributes2(
         match p[0] as u8 {
             b'M' => {
                 // mintty
-                tty_default_features(features, c!("mintty"), 0);
+                tty_default_features(c,c!("mintty"), 0);
             }
             b'T' => {
                 // tmux
-                tty_default_features(features, c!("tmux"), 0);
+                tty_default_features(c,c!("tmux"), 0);
             }
             b'U' => {
                 // rxvt-unicode
-                tty_default_features(features, c!("rxvt-unicode"), 0);
+                tty_default_features(c,c!("rxvt-unicode"), 0);
             }
             _ => {}
         }
@@ -2033,7 +2296,6 @@ unsafe fn tty_keys_extended_device_attributes(
 ) -> i32 {
     unsafe {
         let c = (*tty).client;
-        let features = &raw mut (*c).term_features;
         let mut i: usize = 0;
         let mut tmp: [u8; 128] = [0; 128];
 
@@ -2089,13 +2351,21 @@ unsafe fn tty_keys_extended_device_attributes(
 
         // Add terminal features.
         if libc::strncmp(tmp.as_ptr(), c!("iTerm2 "), 7) == 0 {
-            tty_default_features(features, c!("iTerm2"), 0);
+            tty_default_features(c,c!("iTerm2"), 0);
         } else if libc::strncmp(tmp.as_ptr(), c!("tmux "), 5) == 0 {
-            tty_default_features(features, c!("tmux"), 0);
+            tty_default_features(c,c!("tmux"), 0);
         } else if libc::strncmp(tmp.as_ptr(), c!("XTerm("), 6) == 0 {
-            tty_default_features(features, c!("XTerm"), 0);
+            tty_default_features(c,c!("XTerm"), 0);
         } else if libc::strncmp(tmp.as_ptr(), c!("mintty "), 7) == 0 {
-            tty_default_features(features, c!("mintty"), 0);
+            tty_default_features(c,c!("mintty"), 0);
+        } else if libc::strncmp(tmp.as_ptr(), c!("foot("), 5) == 0 {
+            tty_default_features(c,c!("foot"), 0);
+        } else if libc::strncmp(tmp.as_ptr(), c!("WezTerm "), 7) == 0 {
+            tty_default_features(c,c!("WezTerm"), 0);
+        } else if libc::strncmp(tmp.as_ptr(), c!("ghostty "), 8) == 0 {
+            tty_default_features(c,c!("ghostty"), 0);
+        } else if libc::strncmp(tmp.as_ptr(), c!("Rio "), 4) == 0 {
+            tty_default_features(c,c!("Rio"), 0);
         }
         // log_debug( c!("%s: received extended DA %.*s\0"), (*c).name, *size as i32, buf);
 
@@ -2179,12 +2449,15 @@ pub unsafe fn tty_keys_colours(
         if !found {
             return -1;
         }
+        *size = 6 + i;
+        if i == 0 {
+            return 0;
+        }
         if tmp[i - 1] == b'\x1b' {
             tmp[i - 1] = b'\0';
         } else {
             tmp[i] = b'\0';
         }
-        *size = 6 + i;
 
         let n: i32 = colour_parse_x11(tmp.as_ptr());
         if n != -1 && *buf.add(3) == b'0' {
@@ -2194,6 +2467,7 @@ pub unsafe fn tty_keys_colours(
                 // log_debug( c!("fg is %s\0"), colour_tostring(n));
             }
             *fg = n;
+            (*tty).flags &= !tty_flags::TTY_WAITFG;
         } else if n != -1 {
             if !c.is_null() {
                 // log_debug( c!("%s bg is %s\0"), (*c).name, colour_tostring(n));
@@ -2201,8 +2475,332 @@ pub unsafe fn tty_keys_colours(
                 // log_debug( c!("bg is %s\0"), colour_tostring(n));
             }
             *bg = n;
+            (*tty).flags &= !tty_flags::TTY_WAITBG;
         }
 
         0
+    }
+}
+
+/// The answer of `tty_keys_palette_parse`.
+#[derive(Debug, Eq, PartialEq)]
+enum palette_parse {
+    /// Not a palette response.
+    No,
+    /// The start of a palette response: more input is needed.
+    Partial,
+    /// A response of `size` bytes: `text` is the colour of palette entry `idx`.
+    Yes {
+        size: usize,
+        idx: i32,
+        text: Vec<u8>,
+    },
+}
+
+/// Look for an OSC 4 palette response, \x1b]4;idx;colour, ended by \x1b\ or \x07, at the start of
+/// `buf`.
+fn tty_keys_palette_parse(buf: &[u8]) -> palette_parse {
+    // The start is always \x1b]4;.
+    for (i, &want) in b"\x1b]4;".iter().enumerate() {
+        match buf.get(i) {
+            None => return palette_parse::Partial,
+            Some(&b) if b != want => return palette_parse::No,
+            Some(_) => (),
+        }
+    }
+    if buf.len() == 4 {
+        return palette_parse::Partial;
+    }
+
+    // Parse the index, up to 255.
+    let digits = buf[4..].iter().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 || digits > 3 {
+        return palette_parse::No;
+    }
+    let start = 4 + digits + 1;
+    match buf.get(4 + digits) {
+        None => return palette_parse::Partial,
+        Some(&b';') => (),
+        Some(_) => return palette_parse::No,
+    }
+    let Ok(idx) = std::str::from_utf8(&buf[4..4 + digits])
+        .unwrap_or_default()
+        .parse::<i32>()
+    else {
+        return palette_parse::No;
+    };
+    if idx > 255 {
+        return palette_parse::No;
+    }
+
+    // The rest up to \x1b\ or \x07.
+    for i in start..buf.len() {
+        if i - start >= 128 {
+            return palette_parse::No;
+        }
+        if (buf[i] == b'\\' && buf[i - 1] == b'\x1b') || buf[i] == b'\x07' {
+            let mut end = i;
+            if end > start && buf[end - 1] == b'\x1b' {
+                end -= 1;
+            }
+            return palette_parse::Yes {
+                size: i + 1,
+                idx,
+                text: buf[start..end].to_vec(),
+            };
+        }
+    }
+    palette_parse::Partial
+}
+
+/// Handle OSC 4 palette colour responses. Returns 0 for success, -1 for failure, 1 for partial.
+unsafe fn tty_keys_palette(tty: *mut tty, buf: *const u8, len: usize, size: *mut usize) -> i32 {
+    unsafe {
+        *size = 0;
+
+        // SAFETY: buf is the input buffer of the terminal, len bytes long.
+        match tty_keys_palette_parse(std::slice::from_raw_parts(buf, len)) {
+            palette_parse::No => -1,
+            palette_parse::Partial => 1,
+            palette_parse::Yes {
+                size: n,
+                idx,
+                mut text,
+            } => {
+                *size = n;
+
+                // Work out the colour.
+                text.truncate(text.iter().position(|&b| b == 0).unwrap_or(text.len()));
+                text.push(0);
+                let c = colour_parse_x11(text.as_ptr());
+                if c == -1 {
+                    return 0;
+                }
+                let mut pd = input_request_palette_data { idx, c };
+                input_request_reply(
+                    (*tty).client,
+                    input_request_type::INPUT_REQUEST_PALETTE,
+                    (&raw mut pd).cast(),
+                );
+
+                0
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_paste_end() {
+        assert!(!tty_keys_partial_paste_end(b""));
+        assert!(tty_keys_partial_paste_end(b"\x1b"));
+        assert!(tty_keys_partial_paste_end(b"\x1b[20"));
+        assert!(tty_keys_partial_paste_end(b"\x1b[201"));
+        assert!(!tty_keys_partial_paste_end(b"\x1b[201~"));
+        assert!(!tty_keys_partial_paste_end(b"\x1b[202"));
+        assert!(!tty_keys_partial_paste_end(b"a"));
+    }
+
+    #[test]
+    fn palette_parse_complete() {
+        let p = |buf: &[u8]| tty_keys_palette_parse(buf);
+        assert_eq!(
+            p(b"\x1b]4;1;rgb:ffff/0000/0000\x1b\\x"),
+            palette_parse::Yes {
+                size: 26,
+                idx: 1,
+                text: b"rgb:ffff/0000/0000".to_vec()
+            }
+        );
+        assert_eq!(
+            p(b"\x1b]4;255;rgb:11/22/33\x07"),
+            palette_parse::Yes {
+                size: 21,
+                idx: 255,
+                text: b"rgb:11/22/33".to_vec()
+            }
+        );
+    }
+
+    #[test]
+    fn palette_parse_partial() {
+        for buf in [
+            &b"\x1b"[..],
+            b"\x1b]",
+            b"\x1b]4",
+            b"\x1b]4;",
+            b"\x1b]4;12",
+            b"\x1b]4;12;",
+            b"\x1b]4;12;rgb:ff",
+            b"\x1b]4;12;rgb:ff\x1b",
+        ] {
+            assert_eq!(tty_keys_palette_parse(buf), palette_parse::Partial, "{buf:?}");
+        }
+    }
+
+    #[test]
+    fn palette_parse_no() {
+        for buf in [
+            &b"x"[..],
+            b"\x1b[",
+            b"\x1b]5;",
+            b"\x1b]4x",
+            b"\x1b]4;x",
+            b"\x1b]4;1x",
+            b"\x1b]4;256;rgb:ff/ff/ff\x07",
+            b"\x1b]4;1234;rgb:ff/ff/ff\x07",
+        ] {
+            assert_eq!(tty_keys_palette_parse(buf), palette_parse::No, "{buf:?}");
+        }
+        // Too long a value is not a response, without a terminator in 128 bytes.
+        let mut long = b"\x1b]4;1;".to_vec();
+        long.extend(std::iter::repeat_n(b'a', 200));
+        assert_eq!(tty_keys_palette_parse(&long), palette_parse::No);
+    }
+
+    /// Run `tty_keys_winsz` on `input` for a tty of 80x24 cells.
+    fn winsz(input: &[u8], query: bool) -> (i32, usize, tty) {
+        // SAFETY: an all-zero tty is a valid blank tty; the zero client is only used for logging.
+        unsafe {
+            let mut c: client = zeroed();
+            let mut t: tty = zeroed();
+            t.client = &raw mut c;
+            t.sx = 80;
+            t.sy = 24;
+            if query {
+                t.flags |= tty_flags::TTY_WINSIZEQUERY;
+            }
+            let mut size = 99;
+            let rc = tty_keys_winsz(&raw mut t, input.as_ptr(), input.len(), &raw mut size);
+            (rc, size, t)
+        }
+    }
+
+    /// Run `tty_keys_device_attributes` or the secondary one on `input`: the return value.
+    fn da(input: &[u8], secondary: bool) -> i32 {
+        // SAFETY: an all-zero tty and client are blank; only the parser is run, and the tests only
+        // use input which it does not accept or which is partial (it does not touch the terminal).
+        unsafe {
+            let mut c: client = zeroed();
+            let mut t: tty = zeroed();
+            t.client = &raw mut c;
+            let mut size = 99;
+            if secondary {
+                tty_keys_device_attributes2(&raw mut t, input.as_ptr(), input.len(), &raw mut size)
+            } else {
+                tty_keys_device_attributes(&raw mut t, input.as_ptr(), input.len(), &raw mut size)
+            }
+        }
+    }
+
+    /// Run `tty_keys_sync` on `input`: the return value, the size and the tty. Only a status that
+    /// adds no feature is used for a complete reply (a feature updates the terminal).
+    fn sync(input: &[u8], have: bool) -> (i32, usize, tty) {
+        // SAFETY: an all-zero tty and client are blank; a reply that adds no feature does not
+        // touch the terminal.
+        unsafe {
+            let mut c: client = zeroed();
+            let mut t: tty = zeroed();
+            t.client = &raw mut c;
+            if have {
+                t.flags |= tty_flags::TTY_HAVESYNC;
+            }
+            let mut size = 99;
+            let rc = tty_keys_sync(&raw mut t, input.as_ptr(), input.len(), &raw mut size);
+            (rc, size, t)
+        }
+    }
+
+    #[test]
+    fn sync_reply_is_checked_byte_by_byte() {
+        let reply = b"\x1b[?2026;0$y";
+        // A prefix of the reply is partial, all of it is complete.
+        for n in 1..reply.len() {
+            assert_eq!(sync(&reply[..n], false).0, 1, "prefix {n}");
+        }
+        let (rc, size, t) = sync(reply, false);
+        assert_eq!((rc, size), (0, 11));
+        assert!(t.flags.intersects(tty_flags::TTY_HAVESYNC));
+        // Status 4 is also known and gives no feature.
+        assert_eq!(sync(b"\x1b[?2026;4$y", false).0, 0);
+        // Other input, a status above 4 or a reply after the first one is not for this parser.
+        assert_eq!(sync(b"\x1b[?2027;0$y", false).0, -1);
+        assert_eq!(sync(b"\x1b[?2026;5$y", false).0, -1);
+        assert_eq!(sync(b"\x1b[?2026;0$z", false).0, -1);
+        assert_eq!(sync(b"\x1b[?2026;0x", false).0, -1);
+        let (rc, size, _) = sync(reply, true);
+        assert_eq!((rc, size), (-1, 0));
+    }
+
+    #[test]
+    fn da_ends_in_c_only() {
+        // A theme report ends in n, not c: not a device attributes reply.
+        assert_eq!(da(b"\x1b[?997;1n", false), -1);
+        assert_eq!(da(b"\x1b[>997;1n", true), -1);
+        // Any other lower case letter is not either.
+        assert_eq!(da(b"\x1b[?62;4x", false), -1);
+        assert_eq!(da(b"\x1b[>1;2;3z", true), -1);
+        // Still waiting for the c.
+        assert_eq!(da(b"\x1b[?62;4", false), 1);
+        assert_eq!(da(b"\x1b[>1;2", true), 1);
+    }
+
+    #[test]
+    fn winsz_ignored_when_not_requested() {
+        assert_eq!(winsz(b"\x1b[8;30;100t", false).0, -1);
+    }
+
+    #[test]
+    fn winsz_chars() {
+        let (rc, size, t) = winsz(b"\x1b[8;30;100t", true);
+        assert_eq!((rc, size, t.sx, t.sy), (0, 11, 100, 30));
+        // Still waiting for the pixel reply.
+        assert!(t.flags.intersects(tty_flags::TTY_WINSIZEQUERY));
+    }
+
+    #[test]
+    fn winsz_pixels_clear_the_query() {
+        let (rc, size, t) = winsz(b"\x1b[4;480;800t", true);
+        assert_eq!((rc, size, t.xpixel, t.ypixel), (0, 12, 10, 20));
+        assert!(!t.flags.intersects(tty_flags::TTY_WINSIZEQUERY));
+    }
+
+    #[test]
+    fn winsz_partial_and_invalid() {
+        assert_eq!(winsz(b"\x1b", true).0, 1);
+        assert_eq!(winsz(b"\x1b[8;3", true).0, 1);
+        assert_eq!(winsz(b"x", true).0, -1);
+        assert_eq!(winsz(b"\x1b[8;3x", true).0, -1);
+        assert_eq!(winsz(b"\x1b[9;3;4t", true).0, -1);
+    }
+
+    // Every key in the default tables is a key of the new layout with a name.
+    fn check_named(key: key_code) {
+        assert_eq!(key & !(KEYC_MASK_KEY | KEYC_MASK_MODIFIERS | KEYC_MASK_FLAGS), 0);
+        let base = key & KEYC_MASK_KEY;
+        assert!(base < 0x80 || KEYC_IS_SPECIAL(base), "key {key:#x}");
+        // SAFETY: the result is a NUL terminated string in a static buffer, copied under the lock.
+        let s = unsafe { cstr_to_str(key_string_lookup_key(base, 0)).into_owned() };
+        assert!(!s.starts_with("Invalid#"), "key {key:#x} is {s}");
+    }
+
+    #[test]
+    fn default_keys_have_names() {
+        let _lock = lookup_key_lock();
+        for e in &TTY_DEFAULT_RAW_KEYS {
+            check_named(e.key);
+        }
+        for e in &TTY_DEFAULT_XTERM_KEYS {
+            check_named(e.key);
+            for m in &TTY_DEFAULT_XTERM_MODIFIERS {
+                check_named(e.key | m);
+            }
+        }
+        for e in &TTY_DEFAULT_CODE_KEYS {
+            check_named(e.key);
+        }
     }
 }

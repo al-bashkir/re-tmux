@@ -13,14 +13,13 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use crate::compat::queue::tailq_empty;
 use crate::*;
-use crate::options_::*;
 
 pub static CMD_RESIZE_PANE_ENTRY: cmd_entry = cmd_entry {
     name: "resize-pane",
     alias: Some("resizep"),
 
-    args: args_parse::new("DLMRTt:Ux:y:Z", 0, 1, None),
-    usage: "[-DLMRTUZ] [-x width] [-y height] [-t target-pane] [adjustment]",
+    args: args_parse::new("D::L::MR::Tt:U::x:y:Z", 0, 1, None),
+    usage: "[-MTZ] [-D lines] [-L columns] [-R columns] [-U lines] [-x width] [-y height] [-t target-pane]",
 
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
 
@@ -33,14 +32,10 @@ unsafe fn cmd_resize_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
     unsafe {
         let args = cmd_get_args(self_);
         let target = cmdq_get_target(item);
-        let event = cmdq_get_event(item);
         let wp = (*target).wp;
         let wl = (*target).wl;
         let w = (*wl).window;
-        let c = cmdq_get_client(item);
-        let mut s = (*target).s;
         let mut cause: *mut u8 = null_mut();
-        let mut adjust;
         let x: i32;
         let mut y: i32;
         let gd = (*wp).base.grid;
@@ -49,26 +44,18 @@ unsafe fn cmd_resize_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
             if !tailq_empty(&raw mut (*wp).modes) {
                 return cmd_retval::CMD_RETURN_NORMAL;
             }
-            adjust = screen_size_y(&raw mut (*wp).base) - 1 - (*wp).base.cy;
-            if adjust > (*gd).hsize {
-                adjust = (*gd).hsize;
+            let mut lines = screen_size_y(&raw mut (*wp).base) - 1 - (*wp).base.cy;
+            if lines > (*gd).hsize {
+                lines = (*gd).hsize;
             }
-            grid_remove_history(gd, adjust);
-            (*wp).base.cy += adjust;
+            grid_remove_history(gd, lines);
+            (*wp).base.cy += lines;
             (*wp).flags |= window_pane_flags::PANE_REDRAW;
             return cmd_retval::CMD_RETURN_NORMAL;
         }
 
         if args_has(args, 'M') {
-            if !(*event).m.valid || cmd_mouse_window(&raw mut (*event).m, &raw mut s).is_none() {
-                return cmd_retval::CMD_RETURN_NORMAL;
-            }
-            if c.is_null() || (*c).session != s {
-                return cmd_retval::CMD_RETURN_NORMAL;
-            }
-            (*c).tty.mouse_drag_update = Some(cmd_resize_pane_mouse_update);
-            cmd_resize_pane_mouse_update(c, &raw mut (*event).m);
-            return cmd_retval::CMD_RETURN_NORMAL;
+            return cmd_resize_pane_mouse_update(item);
         }
 
         if args_has(args, 'Z') {
@@ -80,26 +67,17 @@ unsafe fn cmd_resize_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
             server_redraw_window(w);
             return cmd_retval::CMD_RETURN_NORMAL;
         }
-        server_unzoom_window(w);
-
-        let adjust = if args_count(args) == 0 {
-            1
-        } else {
-            match strtonum(args_string(args, 0), 1, i32::MAX) {
-                Ok(n) => n,
-                Err(errstr) => {
-                    cmdq_error!(item, "adjustment {}", _s(errstr.as_ptr()));
-                    return cmd_retval::CMD_RETURN_ERROR;
-                }
-            }
-        };
+        if !window_pane_is_floating(wp) {
+            server_unzoom_window(w);
+        }
+        let lc = (*wp).layout_cell; // may have been replaced by unzoom
 
         if args_has(args, 'x') {
             x = args_percentage(
                 args,
                 b'x',
                 0,
-                i32::MAX as i64,
+                PANE_MAXIMUM as i64,
                 (*w).sx as i64,
                 &raw mut cause,
             ) as i32;
@@ -108,14 +86,28 @@ unsafe fn cmd_resize_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
                 free_(cause);
                 return cmd_retval::CMD_RETURN_ERROR;
             }
-            layout_resize_pane_to(wp, layout_type::LAYOUT_LEFTRIGHT, x as u32);
+            if window_pane_is_floating(wp) {
+                if layout_resize_floating_pane_to(
+                    wp,
+                    layout_type::LAYOUT_LEFTRIGHT,
+                    x as u32,
+                    &raw mut cause,
+                ) != 0
+                {
+                    cmdq_error!(item, "size {}", _s(cause));
+                    free_(cause);
+                    return cmd_retval::CMD_RETURN_ERROR;
+                }
+            } else {
+                layout_resize_pane_to(wp, layout_type::LAYOUT_LEFTRIGHT, x as u32);
+            }
         }
         if args_has(args, 'y') {
             y = args_percentage(
                 args,
                 b'y',
                 0,
-                i32::MAX as i64,
+                PANE_MAXIMUM as i64,
                 (*w).sy as i64,
                 &raw mut cause,
             ) as i32;
@@ -125,7 +117,7 @@ unsafe fn cmd_resize_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
                 return cmd_retval::CMD_RETURN_ERROR;
             }
 
-            let status: i32 = options_get_number___(&*(*w).options, "pane-border-status");
+            let status = window_get_pane_status(w);
             match pane_status::try_from(status) {
                 Ok(pane_status::PANE_STATUS_TOP) => {
                     if y != i32::MAX && (*wp).yoff == 1 {
@@ -133,31 +125,256 @@ unsafe fn cmd_resize_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
                     }
                 }
                 Ok(pane_status::PANE_STATUS_BOTTOM) => {
-                    if y != i32::MAX && (*wp).yoff + (*wp).sy == (*w).sy - 1 {
+                    if y != i32::MAX && (*wp).yoff as i64 + (*wp).sy as i64 == (*w).sy as i64 - 1 {
                         y += 1;
                     }
                 }
-                Ok(pane_status::PANE_STATUS_OFF) | Err(_) => (),
+                Ok(
+                    pane_status::PANE_STATUS_OFF
+                    | pane_status::PANE_STATUS_TOP_FLOATING
+                    | pane_status::PANE_STATUS_BOTTOM_FLOATING,
+                )
+                | Err(_) => (),
             }
-            layout_resize_pane_to(wp, layout_type::LAYOUT_TOPBOTTOM, y as u32);
+            if window_pane_is_floating(wp) {
+                if layout_resize_floating_pane_to(
+                    wp,
+                    layout_type::LAYOUT_TOPBOTTOM,
+                    y as u32,
+                    &raw mut cause,
+                ) != 0
+                {
+                    cmdq_error!(item, "size {}", _s(cause));
+                    free_(cause);
+                    return cmd_retval::CMD_RETURN_ERROR;
+                }
+            } else {
+                layout_resize_pane_to(wp, layout_type::LAYOUT_TOPBOTTOM, y as u32);
+            }
         }
 
-        if args_has(args, 'L') {
-            layout_resize_pane(wp, layout_type::LAYOUT_LEFTRIGHT, -(adjust as i32), 1);
-        } else if args_has(args, 'R') {
-            layout_resize_pane(wp, layout_type::LAYOUT_LEFTRIGHT, adjust as i32, 1);
-        } else if args_has(args, 'U') {
-            layout_resize_pane(wp, layout_type::LAYOUT_TOPBOTTOM, -(adjust as i32), 1);
-        } else if args_has(args, 'D') {
-            layout_resize_pane(wp, layout_type::LAYOUT_TOPBOTTOM, adjust as i32, 1);
+        for &flag in b"UDLR" {
+            if !args_has(args, flag as char) {
+                continue;
+            }
+
+            let mut argval = args_get(args, flag);
+            if argval.is_null() {
+                argval = if args_count(args) == 0 { c!("1") } else { args_string(args, 0) };
+            }
+
+            let mut adjust = match strtonum(argval, i32::MIN, i32::MAX) {
+                Ok(n) => n,
+                Err(errstr) => {
+                    cmdq_error!(item, "adjustment {}", _s(errstr.as_ptr()));
+                    return cmd_retval::CMD_RETURN_ERROR;
+                }
+            };
+
+            let type_ = if flag == b'L' || flag == b'R' {
+                layout_type::LAYOUT_LEFTRIGHT
+            } else {
+                layout_type::LAYOUT_TOPBOTTOM
+            };
+
+            if window_pane_is_floating(wp) {
+                let opposite = flag == b'L' || flag == b'U';
+
+                if layout_resize_floating_pane(wp, type_, adjust, opposite, &raw mut cause) != 0 {
+                    cmdq_error!(item, "adjustment {}", _s(cause));
+                    free_(cause);
+                    return cmd_retval::CMD_RETURN_ERROR;
+                }
+            } else {
+                if flag == b'L' || flag == b'U' {
+                    // C negates an int that can be INT_MIN.
+                    adjust = adjust.wrapping_neg();
+                }
+                layout_resize_pane(wp, type_, adjust, 1);
+            }
         }
-        server_redraw_window((*wl).window);
+
+        if !(*lc).parent.is_null() {
+            layout_fix_offsets(w);
+        }
+        layout_fix_panes(w, null_mut());
+        events_fire_window("window-layout-changed", w);
+        server_redraw_window(w);
     }
 
     cmd_retval::CMD_RETURN_NORMAL
 }
 
-unsafe fn cmd_resize_pane_mouse_update(c: *mut client, m: *mut mouse_event) {
+unsafe fn cmd_resize_pane_mouse_update(item: *mut cmdq_item) -> cmd_retval {
+    unsafe {
+        let target = cmdq_get_target(item);
+        let event = cmdq_get_event(item);
+        let w = (*(*target).wl).window;
+        let c = cmdq_get_client(item);
+        let mut s = (*target).s;
+
+        if !(*event).m.valid {
+            return cmd_retval::CMD_RETURN_NORMAL;
+        }
+        let Some(wp) = cmd_mouse_pane(&raw mut (*event).m, &raw mut s, null_mut()) else {
+            return cmd_retval::CMD_RETURN_NORMAL;
+        };
+        let wp = wp.as_ptr();
+        if c.is_null() || (*c).session != s {
+            return cmd_retval::CMD_RETURN_NORMAL;
+        }
+
+        if !window_pane_is_floating(wp) {
+            (*c).tty.mouse_drag_update = Some(cmd_resize_pane_mouse_resize_tiled);
+            cmd_resize_pane_mouse_resize_tiled(c, &raw mut (*event).m);
+            return cmd_retval::CMD_RETURN_NORMAL;
+        }
+
+        window_redraw_active_switch(w, wp);
+        window_set_active_pane(w, wp, 1);
+
+        (*c).tty.mouse_drag_update = Some(cmd_resize_pane_mouse_resize_move_floating);
+        cmd_resize_pane_mouse_resize_move_floating(c, &raw mut (*event).m);
+        cmd_retval::CMD_RETURN_NORMAL
+    }
+}
+
+/// Move the position of the mouse in the client to a position in the window: `m.x + m.ox` and so
+/// on, less the status lines. The sums are made in 64 bits, a client can send any position.
+pub fn cmd_resize_pane_mouse_position(m: &mouse_event, x: u32, y: u32) -> (i64, i64) {
+    let mut y = y as i64 + m.oy as i64;
+    let x = x as i64 + m.ox as i64;
+    if m.statusat == 0 && y >= m.statuslines as i64 {
+        y -= m.statuslines as i64;
+    } else if m.statusat > 0 && y >= m.statusat as i64 {
+        y = m.statusat as i64 - 1;
+    }
+    (x, y)
+}
+
+/// Resize or move a floating pane (the pane the drag started in) with the mouse. A corner or border
+/// of the pane is dragged; the top border moves the pane.
+unsafe fn cmd_resize_pane_mouse_resize_move_floating(c: *mut client, m: *mut mouse_event) {
+    unsafe {
+        let min = PANE_MINIMUM as i64;
+
+        let mut wl: *mut winlink = null_mut();
+        let Some(wp) = cmd_mouse_pane(m, null_mut(), &raw mut wl) else {
+            (*c).tty.mouse_drag_update = None;
+            return;
+        };
+        let wp = wp.as_ptr();
+        let w = (*wl).window;
+        let lc = (*wp).layout_cell;
+        if lc.is_null() {
+            return;
+        }
+        let (sx, sy) = ((*wp).sx as i64, (*wp).sy as i64);
+        let (wxoff, wyoff) = ((*wp).xoff as i64, (*wp).yoff as i64);
+        let (lcsx, lcsy) = ((*lc).g.sx as i64, (*lc).g.sy as i64);
+        let (lcxoff, lcyoff) = ((*lc).g.xoff as i64, (*lc).g.yoff as i64);
+
+        // The left and right borders are outside the scrollbar.
+        let sb_pos = (*w).sb_pos;
+        let mut left = wxoff - 1;
+        let mut right = wxoff + sx;
+        if window_pane_scrollbar_reserve(wp) {
+            let sb = ((*wp).scrollbar_style.width + (*wp).scrollbar_style.pad) as i64;
+            if sb_pos == PANE_SCROLLBARS_LEFT {
+                left -= sb;
+            } else if sb_pos == PANE_SCROLLBARS_RIGHT {
+                right += sb;
+            }
+        }
+
+        let (x, y) = cmd_resize_pane_mouse_position(&*m, (*m).x, (*m).y);
+        let (lx, ly) = cmd_resize_pane_mouse_position(&*m, (*m).lx, (*m).ly);
+
+        // A client can send any position: keep the sizes and offsets in the window (positions
+        // that are not in the window would be a pane of any size).
+        let size_x = |v: i64| v.max(min).min(((*w).sx as i64).max(min)) as u32;
+        let size_y = |v: i64| v.max(min).min(((*w).sy as i64).max(min)) as u32;
+        // The tty code adds the pane offsets as unsigned numbers (a pane has no negative offset
+        // yet), so the pane stays at 0 or more.
+        let off_x = |v: i64| v.clamp(0, (*w).sx as i64) as i32;
+        let off_y = |v: i64| v.clamp(0, (*w).sy as i64) as i32;
+
+        let new_sx;
+        let new_sy;
+        let new_xoff;
+        let new_yoff;
+        if (lx == left || lx == left + 1) && ly == wyoff - 1 {
+            // Top left corner.
+            new_sx = size_x(lcsx + (lx - x));
+            new_sy = size_y(lcsy + (ly - y));
+            new_xoff = off_x(x + 1); // because mouse is on border at xoff - 1
+            new_yoff = off_y(y + 1);
+        } else if (lx == right + 1 || lx == right) && ly == wyoff - 1 {
+            // Top right corner.
+            new_sx = size_x(x - lcxoff);
+            new_sy = size_y(lcsy + (ly - y));
+            new_xoff = lcxoff as i32;
+            new_yoff = off_y(y + 1);
+        } else if (lx == left || lx == left + 1) && ly == wyoff + sy {
+            // Bottom left corner.
+            new_sx = size_x(lcsx + (lx - x));
+            if y - lcyoff < min {
+                return;
+            }
+            new_sy = size_y(y - lcyoff);
+            new_xoff = off_x(x + 1);
+            new_yoff = lcyoff as i32;
+        } else if (lx == right + 1 || lx == right) && ly == wyoff + sy {
+            // Bottom right corner.
+            new_sx = size_x(x - lcxoff);
+            new_sy = size_y(y - lcyoff);
+            new_xoff = lcxoff as i32;
+            new_yoff = lcyoff as i32;
+        } else if lx == right {
+            // Right border.
+            if x - lcxoff < min {
+                return;
+            }
+            new_sx = size_x(x - lcxoff);
+            new_sy = lcsy as u32;
+            new_xoff = lcxoff as i32;
+            new_yoff = lcyoff as i32;
+        } else if lx == left {
+            // Left border.
+            if lcsx + (lx - x) < min {
+                return;
+            }
+            new_sx = size_x(lcsx + (lx - x));
+            new_sy = lcsy as u32;
+            new_xoff = off_x(x + 1);
+            new_yoff = lcyoff as i32;
+        } else if ly == wyoff + sy {
+            // Bottom border.
+            if y - lcyoff < min {
+                return;
+            }
+            new_sx = lcsx as u32;
+            new_sy = size_y(y - lcyoff);
+            new_xoff = lcxoff as i32;
+            new_yoff = lcyoff as i32;
+        } else if ly == wyoff - 1 {
+            // Top border (move instead of resize).
+            new_sx = lcsx as u32;
+            new_sy = lcsy as u32;
+            new_xoff = off_x(lcxoff + (x - lx));
+            new_yoff = off_y(y + 1);
+        } else {
+            return;
+        }
+
+        layout_set_size(lc, new_sx, new_sy, new_xoff, new_yoff);
+        layout_fix_panes(w, null_mut());
+        server_redraw_window(w);
+        server_redraw_window_borders(w);
+    }
+}
+
+unsafe fn cmd_resize_pane_mouse_resize_tiled(c: *mut client, m: *mut mouse_event) {
     unsafe {
         let mut y: u32;
         let mut ly: u32;

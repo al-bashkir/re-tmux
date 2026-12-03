@@ -15,15 +15,35 @@ use crate::libc::sscanf;
 use crate::*;
 use crate::options_::*;
 
+/// Fire the event for a resized window, with the size before and after.
+unsafe fn resize_fire_window_resized(w: *mut window, old_sx: u32, old_sy: u32) {
+    unsafe {
+        let mut ep = event_payload_create();
+        let mut fs: cmd_find_state = zeroed();
+
+        cmd_find_from_window(&raw mut fs, w, cmd_find_flags::empty());
+        event_payload_set_target(&mut ep, &raw const fs);
+        event_payload_set_window(&mut ep, "window", w);
+        event_payload_set_uint(&mut ep, "width", (*w).sx);
+        event_payload_set_uint(&mut ep, "height", (*w).sy);
+        event_payload_set_uint(&mut ep, "old_width", old_sx);
+        event_payload_set_uint(&mut ep, "old_height", old_sy);
+        events_fire("window-resized", ep);
+    }
+}
+
 pub unsafe fn resize_window(w: *mut window, mut sx: u32, mut sy: u32, xpixel: i32, ypixel: i32) {
     unsafe {
+        let old_sx = (*w).sx;
+        let old_sy = (*w).sy;
+
         // Check size limits.
         sx = sx.clamp(WINDOW_MINIMUM, WINDOW_MAXIMUM);
         sy = sy.clamp(WINDOW_MINIMUM, WINDOW_MAXIMUM);
 
         // If the window is zoomed, unzoom.
-        let zoomed = (*w).flags.intersects(window_flag::ZOOMED);
-        if zoomed {
+        let zwp = window_zoomed_pane(w);
+        if !zwp.is_null() {
             window_unzoom(w, 1);
         }
 
@@ -31,11 +51,11 @@ pub unsafe fn resize_window(w: *mut window, mut sx: u32, mut sy: u32, xpixel: i3
         layout_resize(w, sx, sy);
 
         // Resize the window, it can be no smaller than the layout.
-        if sx < (*(*w).layout_root).sx {
-            sx = (*(*w).layout_root).sx;
+        if sx < (*(*w).layout_root).g.sx {
+            sx = (*(*w).layout_root).g.sx;
         }
-        if sy < (*(*w).layout_root).sy {
-            sy = (*(*w).layout_root).sy;
+        if sy < (*(*w).layout_root).g.sy {
+            sy = (*(*w).layout_root).g.sy;
         }
         window_resize(w, sx, sy, xpixel, ypixel);
         log_debug!(
@@ -44,19 +64,19 @@ pub unsafe fn resize_window(w: *mut window, mut sx: u32, mut sy: u32, xpixel: i3
             (*w).id,
             sx,
             sy,
-            (*(*w).layout_root).sx,
-            (*(*w).layout_root).sy,
+            (*(*w).layout_root).g.sx,
+            (*(*w).layout_root).g.sy,
         );
 
         // Restore the window zoom state.
-        if zoomed {
-            window_zoom((*w).active);
+        if !zwp.is_null() && window_has_pane(w, zwp) {
+            window_zoom(zwp);
         }
 
         tty_update_window_offset(w);
         server_redraw_window(w);
-        notify_window(c"window-layout-changed", w);
-        notify_window(c"window-resized", w);
+        events_fire_window("window-layout-changed", w);
+        resize_fire_window_resized(w, old_sx, old_sy);
         (*w).flags &= !window_flag::RESIZE;
     }
 }
@@ -128,9 +148,8 @@ pub unsafe fn clients_calculate_size(
     xpixel: *mut u32,
     ypixel: *mut u32,
 ) -> bool {
-    let mut cx;
-    let mut cy;
-    let mut cw;
+    let mut cx = 0;
+    let mut cy = 0;
     let mut n = 0;
     let __func__ = "clients_calculate_size";
 
@@ -185,19 +204,12 @@ pub unsafe fn clients_calculate_size(
                     continue;
                 }
 
-                // If the client has a per-window size, use this instead if it is
-                // smaller.
-                if !w.is_null() {
-                    cw = server_client_get_client_window(loop_, (*w).id);
-                } else {
-                    cw = null_mut();
-                }
-
                 // Work out this client's size.
-                if !cw.is_null() && (*cw).sx != 0 && (*cw).sy != 0 {
-                    cx = (*cw).sx;
-                    cy = (*cw).sy;
-                } else {
+                if w.is_null()
+                    || !control_get_window_size(loop_, (*w).id, &raw mut cx, &raw mut cy)
+                    || cx == 0
+                    || cy == 0
+                {
                     cx = (*loop_).tty.sx;
                     cy = (*loop_).tty.sy - status_line_size(loop_);
                 }
@@ -255,8 +267,7 @@ pub unsafe fn clients_calculate_size(
                 if !(*loop_).flags.intersects(client_flag::WINDOWSIZECHANGED) {
                     continue;
                 }
-                cw = server_client_get_client_window(loop_, (*w).id);
-                if cw.is_null() {
+                if !control_get_window_size(loop_, (*w).id, &raw mut cx, &raw mut cy) {
                     continue;
                 }
 
@@ -266,14 +277,14 @@ pub unsafe fn clients_calculate_size(
                     __func__,
                     _s((*loop_).name),
                     (*w).id,
-                    (*cw).sx,
-                    (*cw).sy,
+                    cx,
+                    cy,
                 );
-                if (*cw).sx != 0 && *sx > (*cw).sx {
-                    *sx = (*cw).sx;
+                if cx != 0 && *sx > cx {
+                    *sx = cx;
                 }
-                if (*cw).sy != 0 && *sy > (*cw).sy {
-                    *sy = (*cw).sy;
+                if cy != 0 && *sy > cy {
+                    *sy = cy;
                 }
             }
         }
@@ -303,18 +314,12 @@ pub unsafe fn clients_calculate_size(
 
 pub unsafe fn default_window_size_skip_client(
     loop_: *mut client,
-    type_: window_size_option,
+    _type: window_size_option,
     _current: bool,
     s: *mut session,
     w: *mut window,
 ) -> bool {
     unsafe {
-        // Latest checks separately, so do not check here. Otherwise only
-        // include clients where the session contains the window or where the
-        // session is the given session.
-        if type_ == window_size_option::WINDOW_SIZE_LATEST {
-            return false;
-        }
         if !w.is_null() && !session_has((*loop_).session, w) {
             return true;
         }

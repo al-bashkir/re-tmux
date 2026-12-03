@@ -39,7 +39,9 @@ pub unsafe fn server_set_marked(s: *mut session, wl: *mut winlink, wp: *mut wind
         cmd_find_clear_state(&raw mut MARKED_PANE, cmd_find_flags::empty());
         MARKED_PANE.s = s;
         MARKED_PANE.wl = wl;
-        MARKED_PANE.w = (*wl).window;
+        if !wl.is_null() {
+            MARKED_PANE.w = (*wl).window;
+        }
         MARKED_PANE.wp = wp;
     }
 }
@@ -100,6 +102,7 @@ pub unsafe fn server_create_socket(flags: client_flag, cause: *mut *mut u8) -> c
             let saved_errno: c_int;
             if bind(fd, &raw const sa as _, size_of::<sockaddr_un>() as _) == -1 {
                 saved_errno = errno!();
+                umask(mask);
                 close(fd);
                 errno!() = saved_errno;
                 break 'fail;
@@ -212,7 +215,7 @@ pub unsafe fn server_start(
             if let Err(err) =
                 std::fs::write(format!("server-panic-{}.txt", std::process::id()), err_str)
             {
-                eprintln!("error in panic handler! {err}");
+                c_eprintln!("error in panic handler! {err}");
             }
         }));
 
@@ -235,11 +238,14 @@ pub unsafe fn server_start(
         // TODO pledge
 
         input_key_build();
+        utf8_update_width_cache();
         rb_init(&raw mut WINDOWS);
         rb_init(&raw mut ALL_WINDOW_PANES);
         tailq_init(&raw mut CLIENTS);
         rb_init(&raw mut SESSIONS);
         key_bindings_init();
+        control_build_events();
+        hooks_build_events();
         tailq_init(&raw mut MESSAGE_LOG);
         gettimeofday(&raw mut START_TIME, null_mut());
 
@@ -268,9 +274,10 @@ pub unsafe fn server_start(
         if !cause.is_null() {
             if !c.is_null() {
                 (*c).exit_message = cause;
+                (*c).retval = 1;
                 (*c).flags |= client_flag::EXIT;
             } else {
-                eprintln!("{}", _s(cause));
+                c_eprintln!("{}", _s(cause));
                 libc::exit(1);
             }
         }
@@ -284,7 +291,7 @@ pub unsafe fn server_start(
         proc_loop(SERVER_PROC, Some(server_loop));
 
         job_kill_all();
-        status_prompt_save_history();
+        prompt_save_history();
 
         libc::exit(0)
     }
@@ -428,6 +435,7 @@ unsafe extern "C-unwind" fn server_accept(fd: i32, events: i16, _data: *mut c_vo
         let c = server_client_create(newfd);
         if server_acl_join(c) == 0 {
             (*c).exit_message = xmalloc::xstrdup(c!("access not allowed")).cast().as_ptr();
+            (*c).retval = 1;
             (*c).flags |= client_flag::EXIT;
         }
     }
@@ -539,6 +547,9 @@ unsafe fn server_child_exited(pid: pid_t, status: i32) {
 
                     log_debug!("%%{} exited", (*wp).id);
                     (*wp).flags |= window_pane_flags::PANE_EXITED;
+
+                    window_pane_wait_finish(wp);
+                    spawn_editor_finish(wp);
 
                     if window_pane_destroy_ready(wp) {
                         server_destroy_pane(wp, 1);

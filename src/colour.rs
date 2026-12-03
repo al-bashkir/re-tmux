@@ -15,10 +15,99 @@
 use std::borrow::Cow;
 
 use crate::*;
-use crate::options_::{options, options_array_first, options_array_item_index, options_array_item_value, options_array_next, options_get};
+use crate::options_::{options, options_array_first, options_array_get_index, options_get};
 
 const COLOUR_FLAG_256: i32 = 0x01000000;
 const COLOUR_FLAG_RGB: i32 = 0x02000000;
+const COLOUR_FLAG_THEME: i32 = 0x04000000;
+
+/// A theme colour slot: its name, the server options that give its colour in the dark and in the
+/// light theme, and its colour on a terminal that uses ANSI colours.
+struct colour_theme_entry {
+    name: &'static str,
+    dark_option: &'static str,
+    light_option: &'static str,
+    terminal_colour: i32,
+}
+
+const COLOUR_THEME_TABLE: [colour_theme_entry; COLOUR_THEME_COUNT] = [
+    colour_theme_entry {
+        name: "themeblack",
+        dark_option: "dark-theme-black",
+        light_option: "light-theme-black",
+        terminal_colour: 0,
+    },
+    colour_theme_entry {
+        name: "themewhite",
+        dark_option: "dark-theme-white",
+        light_option: "light-theme-white",
+        terminal_colour: 7,
+    },
+    colour_theme_entry {
+        name: "themelightgrey",
+        dark_option: "dark-theme-light-grey",
+        light_option: "light-theme-light-grey",
+        terminal_colour: 7,
+    },
+    colour_theme_entry {
+        name: "themedarkgrey",
+        dark_option: "dark-theme-dark-grey",
+        light_option: "light-theme-dark-grey",
+        terminal_colour: 0,
+    },
+    colour_theme_entry {
+        name: "themegreen",
+        dark_option: "dark-theme-green",
+        light_option: "light-theme-green",
+        terminal_colour: 2,
+    },
+    colour_theme_entry {
+        name: "themeyellow",
+        dark_option: "dark-theme-yellow",
+        light_option: "light-theme-yellow",
+        terminal_colour: 3,
+    },
+    colour_theme_entry {
+        name: "themered",
+        dark_option: "dark-theme-red",
+        light_option: "light-theme-red",
+        terminal_colour: 1,
+    },
+    colour_theme_entry {
+        name: "themeblue",
+        dark_option: "dark-theme-blue",
+        light_option: "light-theme-blue",
+        terminal_colour: 4,
+    },
+    colour_theme_entry {
+        name: "themecyan",
+        dark_option: "dark-theme-cyan",
+        light_option: "light-theme-cyan",
+        terminal_colour: 6,
+    },
+    colour_theme_entry {
+        name: "thememagenta",
+        dark_option: "dark-theme-magenta",
+        light_option: "light-theme-magenta",
+        terminal_colour: 5,
+    },
+];
+
+/// Get the name of the server option that has the colour of a theme colour in a theme.
+pub fn colour_theme_option(n: u32, theme: client_theme) -> Option<&'static str> {
+    let entry = COLOUR_THEME_TABLE.get(n as usize)?;
+    if theme == client_theme::THEME_LIGHT {
+        Some(entry.light_option)
+    } else {
+        Some(entry.dark_option)
+    }
+}
+
+/// Get the ANSI colour that a theme colour has on a terminal with no theme (8, default, for an
+/// index that is not a theme colour).
+pub fn colour_theme_terminal_colour(n: u32) -> i32 {
+    COLOUR_THEME_TABLE.get(n as usize).map_or(8, |entry| entry.terminal_colour)
+}
 
 fn colour_dist_sq(r1: i32, g1: i32, b1: i32, r2: i32, g2: i32, b2: i32) -> i32 {
     (r1 - r2) * (r1 - r2) + (g1 - g2) * (g1 - g2) + (b1 - b2) * (b1 - b2)
@@ -113,10 +202,90 @@ pub fn colour_force_rgb(c: i32) -> i32 {
     }
 }
 
+/// Dim colour by a percentage.
+pub fn colour_dim(c: i32, dim: u32) -> i32 {
+    if dim == 0 || COLOUR_DEFAULT(c) || c & COLOUR_FLAG_THEME != 0 {
+        return c;
+    }
+    if dim >= 100 {
+        return colour_join_rgb(0, 0, 0);
+    }
+
+    let c = colour_force_rgb(c);
+    if c == -1 {
+        return -1;
+    }
+    let (r, g, b) = colour_split_rgb(c);
+    let dimmer = |v: u8| (v as u32 * (100 - dim) / 100) as u8;
+    colour_join_rgb(dimmer(r), dimmer(g), dimmer(b))
+}
+
+/// Convert a colour that is not a theme colour to an SGR escape sequence for a terminal with the
+/// colour flags `flags` (`TERM_256COLOURS` and `TERM_RGBCOLOURS`): a colour the terminal does not have
+/// is changed to the nearest one it has. None for a colour with no sequence.
+fn colour_to_sgr(mut colour: i32, bg: bool, flags: term_flags) -> Option<String> {
+    let o: i32 = if bg { 40 } else { 30 };
+
+    if colour == 8 || colour == 9 {
+        return Some(format!("\x1b[{}m", o + 9));
+    }
+
+    if !flags.intersects(term_flags::TERM_RGBCOLOURS) && colour & COLOUR_FLAG_RGB != 0 {
+        let (r, g, b) = colour_split_rgb(colour);
+        colour = colour_find_rgb(r, g, b);
+    }
+    if !flags.intersects(term_flags::TERM_256COLOURS) && colour & COLOUR_FLAG_256 != 0 {
+        colour = colour_256to16(colour);
+    }
+
+    if colour & COLOUR_FLAG_RGB != 0 {
+        let (r, g, b) = colour_split_rgb(colour);
+        return Some(format!("\x1b[{};2;{r};{g};{b}m", o + 8));
+    }
+    if colour & COLOUR_FLAG_256 != 0 {
+        return Some(format!("\x1b[{};5;{}m", o + 8, colour & 0xff));
+    }
+    if (0..=7).contains(&colour) {
+        return Some(format!("\x1b[{}m", colour + o));
+    }
+    if (90..=97).contains(&colour) {
+        return Some(format!("\x1b[{}m", colour + o - 30));
+    }
+    None
+}
+
+/// Convert colour to an SGR escape sequence for the terminal of a client (a theme colour is the
+/// one that the client has for it). With no client or no open terminal, the terminal has 256 and
+/// RGB colours.
+pub unsafe fn colour_toescape(c: *mut client, mut colour: i32, bg: bool) -> Option<String> {
+    unsafe {
+        let mut flags = term_flags::TERM_256COLOURS | term_flags::TERM_RGBCOLOURS;
+
+        if !c.is_null() && (*c).tty.flags.intersects(tty_flags::TTY_OPENED) && !(*c).tty.term.is_null() {
+            flags = (*(*c).tty.term).flags;
+        }
+
+        if colour & COLOUR_FLAG_THEME != 0 {
+            let n = (colour & 0xff) as u32;
+            colour = if !c.is_null() && (n as usize) < COLOUR_THEME_COUNT {
+                (*c).theme_colours[n as usize]
+            } else {
+                colour_theme_terminal_colour(n)
+            };
+        }
+
+        colour_to_sgr(colour, bg, flags)
+    }
+}
+
 /// Convert colour to a string.
 pub fn colour_tostring(c: i32) -> Cow<'static, str> {
     if c == -1 {
         return Cow::Borrowed("none");
+    }
+
+    if c & COLOUR_FLAG_THEME != 0 {
+        return Cow::Borrowed(COLOUR_THEME_TABLE.get((c & 0xff) as usize).map_or("invalid", |entry| entry.name));
     }
 
     if c & COLOUR_FLAG_RGB != 0 {
@@ -149,6 +318,35 @@ pub fn colour_tostring(c: i32) -> Cow<'static, str> {
         97 => "brightwhite",
         _ => "invalid",
     })
+}
+
+/// Convert background colour to theme.
+pub fn colour_totheme(c: i32) -> client_theme {
+    if c == -1 {
+        return client_theme::THEME_UNKNOWN;
+    }
+
+    if c & COLOUR_FLAG_RGB != 0 {
+        let (r, g, b) = colour_split_rgb(c);
+        let brightness = r as u32 + g as u32 + b as u32;
+        return if brightness > 382 {
+            client_theme::THEME_LIGHT
+        } else {
+            client_theme::THEME_DARK
+        };
+    }
+
+    if c & COLOUR_FLAG_256 != 0 {
+        return colour_totheme(colour_256_to_rgb(c));
+    }
+
+    match c {
+        0 | 90 => client_theme::THEME_DARK,
+        7 | 97 => client_theme::THEME_LIGHT,
+        1..=6 => colour_totheme(colour_256_to_rgb(c)),
+        91..=96 => colour_totheme(colour_256_to_rgb(8 + c - 90)),
+        _ => client_theme::THEME_UNKNOWN,
+    }
 }
 
 /// Convert colour from string.
@@ -229,6 +427,12 @@ pub fn colour_fromstring(s: &str) -> i32 {
     ] {
         if s.eq_ignore_ascii_case(colour_name) {
             return colour_code;
+        }
+    }
+
+    for (i, entry) in COLOUR_THEME_TABLE.iter().enumerate() {
+        if s.eq_ignore_ascii_case(entry.name) {
+            return i as i32 | COLOUR_FLAG_THEME;
         }
     }
 
@@ -870,7 +1074,10 @@ pub fn colour_byname(name: &str) -> i32 {
         ("yellow4", 0x8b8b00),
     ];
 
-    if name.starts_with("grey") || name.starts_with("gray") {
+    // The first four bytes are ASCII if they match, so `name[4..]` is a valid slice.
+    if name.as_bytes().get(..4).is_some_and(|p| {
+        p.eq_ignore_ascii_case(b"grey") || p.eq_ignore_ascii_case(b"gray")
+    }) {
         if name.len() == 4 {
             return 0xbebebe | COLOUR_FLAG_RGB;
         }
@@ -968,7 +1175,7 @@ pub fn colour_palette_set(p: Option<&mut colour_palette>, n: i32, c: i32) -> i32
     let Some(p) = p else {
         return 0;
     };
-    if n > 255 {
+    if !(0..=255).contains(&n) {
         return 0;
     }
 
@@ -992,8 +1199,7 @@ pub unsafe fn colour_palette_from_option(p: Option<&mut colour_palette>, oo: *mu
 
         let o = options_get(&mut *oo, "pane-colours");
 
-        let mut a = options_array_first(o);
-        if a.is_null() {
+        if options_array_first(o).is_null() {
             p.default_palette.take();
             return;
         }
@@ -1003,13 +1209,12 @@ pub unsafe fn colour_palette_from_option(p: Option<&mut colour_palette>, oo: *mu
             Some(palette) => palette.fill(-1),
         }
 
-        while !a.is_null() {
-            let n = options_array_item_index(a);
-            if n < 256 {
-                let c = (*options_array_item_value(a)).number as i32;
-                (p.default_palette.as_mut().unwrap())[n as usize] = c;
+        let palette = p.default_palette.as_mut().unwrap();
+        for (n, colour) in palette.iter_mut().enumerate() {
+            let ov = options_array_get_index(o, n as u32);
+            if !ov.is_null() {
+                *colour = (*ov).number as i32;
             }
-            a = options_array_next(a);
         }
     }
 }
@@ -1116,5 +1321,167 @@ pub unsafe fn colour_parse_x11(mut p: *const u8) -> i32 {
             colour_tostring(colour)
         );
         colour
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sgr_for_each_kind_of_colour() {
+        let all = term_flags::TERM_256COLOURS | term_flags::TERM_RGBCOLOURS;
+        let sgr = |c: &str, bg: bool, flags| colour_to_sgr(colour_fromstring(c), bg, flags);
+        assert_eq!(sgr("red", false, all).as_deref(), Some("\x1b[31m"));
+        assert_eq!(sgr("red", true, all).as_deref(), Some("\x1b[41m"));
+        assert_eq!(sgr("brightred", false, all).as_deref(), Some("\x1b[91m"));
+        assert_eq!(sgr("brightred", true, all).as_deref(), Some("\x1b[101m"));
+        assert_eq!(sgr("default", false, all).as_deref(), Some("\x1b[39m"));
+        assert_eq!(sgr("terminal", true, all).as_deref(), Some("\x1b[49m"));
+        assert_eq!(sgr("colour123", false, all).as_deref(), Some("\x1b[38;5;123m"));
+        assert_eq!(sgr("#ff8000", true, all).as_deref(), Some("\x1b[48;2;255;128;0m"));
+        // A number that is not a colour (the format code does not call this for -1).
+        assert_eq!(colour_to_sgr(50, false, all), None);
+    }
+
+    // A terminal with fewer colours gets the nearest colour it has. As in C, a colour that maps
+    // to 8 to 15 of the 16 colours has no sequence (those are not 0 to 7 or 90 to 97).
+    #[test]
+    fn sgr_for_a_terminal_with_fewer_colours() {
+        let no_rgb = term_flags::TERM_256COLOURS;
+        let none = term_flags::empty();
+        assert_eq!(colour_to_sgr(colour_fromstring("#ff0000"), false, no_rgb).as_deref(), Some("\x1b[38;5;196m"));
+        assert_eq!(colour_to_sgr(colour_fromstring("colour22"), false, none).as_deref(), Some("\x1b[32m"));
+        assert_eq!(colour_to_sgr(colour_fromstring("colour16"), true, none).as_deref(), Some("\x1b[40m"));
+        assert_eq!(colour_to_sgr(colour_fromstring("colour196"), true, none), None);
+        assert_eq!(colour_to_sgr(colour_fromstring("#ff0000"), false, none), None);
+    }
+
+    #[test]
+    fn theme_colour_with_no_client_is_its_terminal_colour() {
+        // SAFETY: a null client is allowed.
+        let sgr = unsafe { colour_toescape(std::ptr::null_mut(), colour_fromstring("themegreen"), false) };
+        assert_eq!(sgr.as_deref(), Some("\x1b[32m"));
+    }
+
+    #[test]
+    fn byname_grey_any_case() {
+        for name in ["grey", "gray", "Grey", "GRAY", "gRaY"] {
+            assert_eq!(colour_byname(name), 0xbebebe | COLOUR_FLAG_RGB, "{name}");
+        }
+        for name in ["grey50", "Gray50", "GREY50"] {
+            assert_eq!(colour_byname(name), colour_join_rgb(127, 127, 127), "{name}");
+        }
+        assert_eq!(colour_byname("Grey101"), -1);
+        assert_eq!(colour_byname("greyish"), -1);
+    }
+
+    #[test]
+    fn theme_colour_names_round_trip() {
+        for (i, name) in [
+            "themeblack",
+            "themewhite",
+            "themelightgrey",
+            "themedarkgrey",
+            "themegreen",
+            "themeyellow",
+            "themered",
+            "themeblue",
+            "themecyan",
+            "thememagenta",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let c = colour_fromstring(name);
+            assert_eq!(c, i as i32 | COLOUR_FLAG_THEME, "{name}");
+            assert_eq!(colour_tostring(c), name);
+            assert_eq!(colour_fromstring(&name.to_uppercase()), c, "{name}");
+        }
+        assert_eq!(colour_fromstring("themepink"), -1);
+        assert_eq!(colour_tostring(10 | COLOUR_FLAG_THEME), "invalid");
+        assert_eq!(colour_tostring(0x1ff | COLOUR_FLAG_THEME), "invalid");
+    }
+
+    #[test]
+    fn theme_colours_have_options_and_ansi_colours() {
+        let dark = client_theme::THEME_DARK;
+        let light = client_theme::THEME_LIGHT;
+        assert_eq!(colour_theme_option(4, dark), Some("dark-theme-green"));
+        assert_eq!(colour_theme_option(4, light), Some("light-theme-green"));
+        assert_eq!(colour_theme_option(4, client_theme::THEME_UNKNOWN), Some("dark-theme-green"));
+        assert_eq!(colour_theme_option(2, dark), Some("dark-theme-light-grey"));
+        assert_eq!(colour_theme_option(10, dark), None);
+        assert_eq!(colour_theme_terminal_colour(6), 1); // red
+        assert_eq!(colour_theme_terminal_colour(2), 7); // light grey
+        assert_eq!(colour_theme_terminal_colour(10), 8);
+    }
+
+    #[test]
+    fn dim_leaves_theme_colours() {
+        let c = 6 | COLOUR_FLAG_THEME;
+        assert_eq!(colour_dim(c, 50), c);
+        assert_eq!(colour_dim(c, 100), c);
+    }
+
+    #[test]
+    fn dim_colours() {
+        let rgb = colour_join_rgb(200, 100, 50);
+        assert_eq!(colour_dim(rgb, 0), rgb);
+        assert_eq!(colour_dim(rgb, 50), colour_join_rgb(100, 50, 25));
+        assert_eq!(colour_dim(rgb, 40), colour_join_rgb(120, 60, 30));
+        assert_eq!(colour_dim(rgb, 100), colour_join_rgb(0, 0, 0));
+        assert_eq!(colour_dim(rgb, u32::MAX), colour_join_rgb(0, 0, 0));
+        // Default colours stay as they are, a colour that is not known gives -1.
+        assert_eq!(colour_dim(8, 50), 8);
+        assert_eq!(colour_dim(9, 50), 9);
+        assert_eq!(colour_dim(-1, 50), -1);
+        assert_eq!(colour_dim(1, 40), colour_dim(colour_force_rgb(1), 40));
+        assert_eq!(colour_dim(196 | COLOUR_FLAG_256, 40), colour_join_rgb(153, 0, 0));
+    }
+
+    #[test]
+    fn totheme_unknown() {
+        assert!(colour_totheme(-1) == client_theme::THEME_UNKNOWN);
+        // 8 is the default colour and 9 the terminal colour: no theme.
+        assert!(colour_totheme(8) == client_theme::THEME_UNKNOWN);
+        assert!(colour_totheme(9) == client_theme::THEME_UNKNOWN);
+        assert!(colour_totheme(98) == client_theme::THEME_UNKNOWN);
+    }
+
+    #[test]
+    fn totheme_basic_colours() {
+        for c in [0, 90, 1, 4] {
+            assert!(colour_totheme(c) == client_theme::THEME_DARK, "{c}");
+        }
+        for c in [7, 97, 93, 96] {
+            assert!(colour_totheme(c) == client_theme::THEME_LIGHT, "{c}");
+        }
+    }
+
+    #[test]
+    fn totheme_rgb_brightness_limit() {
+        // The sum of the components must be more than 382 for light.
+        assert!(colour_totheme(colour_join_rgb(0x7f, 0x7f, 0x80)) == client_theme::THEME_DARK);
+        assert!(colour_totheme(colour_join_rgb(0x7f, 0x80, 0x80)) == client_theme::THEME_LIGHT);
+        assert!(colour_totheme(colour_join_rgb(0, 0, 0)) == client_theme::THEME_DARK);
+        assert!(colour_totheme(colour_join_rgb(255, 255, 255)) == client_theme::THEME_LIGHT);
+    }
+
+    #[test]
+    fn palette_set_out_of_range() {
+        let mut p = colour_palette_init();
+        assert_eq!(colour_palette_set(Some(&mut p), -1, 5), 0);
+        assert_eq!(colour_palette_set(Some(&mut p), 256, 5), 0);
+        assert!(p.palette.is_none());
+        assert_eq!(colour_palette_set(Some(&mut p), 255, 5), 1);
+        assert_eq!(colour_palette_get(Some(&p), 255 | COLOUR_FLAG_256), 5);
+    }
+
+    #[test]
+    fn totheme_256_colours() {
+        assert!(colour_totheme(16 | COLOUR_FLAG_256) == client_theme::THEME_DARK);
+        assert!(colour_totheme(231 | COLOUR_FLAG_256) == client_theme::THEME_LIGHT);
+        assert!(colour_totheme(255 | COLOUR_FLAG_256) == client_theme::THEME_LIGHT);
     }
 }

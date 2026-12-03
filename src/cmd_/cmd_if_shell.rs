@@ -75,6 +75,7 @@ unsafe fn cmd_if_shell_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval
             }
             let new_item = cmdq_get_command(cmdlist, cmdq_get_state(item));
             cmdq_insert_after(item, new_item);
+            cmd_list_free(cmdlist);
             return cmd_retval::CMD_RETURN_NORMAL;
         }
 
@@ -114,7 +115,7 @@ unsafe fn cmd_if_shell_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval
         {
             cmdq_error!(item, "failed to run command: {}", _s(shellcmd));
             free_(shellcmd);
-            free_(cdata);
+            cmd_if_shell_free(cdata as _);
             return cmd_retval::CMD_RETURN_ERROR;
         }
         free_(shellcmd);
@@ -150,7 +151,7 @@ unsafe fn cmd_if_shell_callback(job: *mut job) {
             if cmdlist.is_null() {
                 if (*cdata).item.is_null() {
                     *error = (*error).to_ascii_uppercase();
-                    status_message_set!(c, -1, 1, false, "{}", _s(error));
+                    status_message_set!(c, -1, 1, false, false, "{}", _s(error));
                 } else {
                     cmdq_error!((*cdata).item, "{}", _s(error));
                 }
@@ -158,9 +159,11 @@ unsafe fn cmd_if_shell_callback(job: *mut job) {
             } else if item.is_null() {
                 let new_item = cmdq_get_command(cmdlist, null_mut());
                 cmdq_append(c, new_item);
+                cmd_list_free(cmdlist);
             } else {
                 let new_item = cmdq_get_command(cmdlist, cmdq_get_state(item));
                 cmdq_insert_after(item, new_item);
+                cmd_list_free(cmdlist);
             }
         }
 

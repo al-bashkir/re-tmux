@@ -27,6 +27,8 @@ pub struct screen_sel {
     pub ex: u32,
     pub ey: u32,
 
+    pub clipx: u32,
+
     pub cell: grid_cell,
 }
 
@@ -56,6 +58,7 @@ pub unsafe fn screen_free_titles(s: *mut screen) {
 
         free_((*s).titles);
         (*s).titles = null_mut();
+        (*s).ntitles = 0;
     }
 }
 
@@ -67,6 +70,7 @@ pub unsafe fn screen_init(s: *mut screen, sx: u32, sy: u32, hlimit: u32) {
 
         (*s).title = xstrdup_(c"").as_ptr();
         (*s).titles = null_mut();
+        (*s).ntitles = 0;
         (*s).path = null_mut();
 
         (*s).cstyle = screen_cursor_style::SCREEN_CURSOR_DEFAULT;
@@ -80,7 +84,10 @@ pub unsafe fn screen_init(s: *mut screen, sx: u32, sy: u32, hlimit: u32) {
         (*s).sel = null_mut();
 
         #[cfg(feature = "sixel")]
-        tailq_init(&raw mut (*s).images);
+        {
+            tailq_init(&raw mut (*s).images);
+            tailq_init(&raw mut (*s).saved_images);
+        }
 
         (*s).write_list = null_mut();
         (*s).hyperlinks = null_mut();
@@ -105,7 +112,7 @@ pub unsafe fn screen_reinit(s: *mut screen) {
             (*s).mode = ((*s).mode & !EXTENDED_KEY_MODES) | mode_flag::MODE_KEYS_EXTENDED;
         }
 
-        if !(*s).saved_grid.is_null() {
+        if SCREEN_IS_ALTERNATE(s) {
             screen_alternate_off(s, null_mut(), 0);
         }
         (*s).saved_cx = u32::MAX;
@@ -117,6 +124,7 @@ pub unsafe fn screen_reinit(s: *mut screen) {
 
         screen_clear_selection(s);
         screen_free_titles(s);
+        screen_set_progress_bar(s, progress_bar_state::PROGRESS_BAR_HIDDEN, 0);
 
         #[cfg(feature = "sixel")]
         crate::image_::image_free_all(s);
@@ -148,7 +156,7 @@ pub unsafe fn screen_free(s: *mut screen) {
             screen_write_free_list(s);
         }
 
-        if !(*s).saved_grid.is_null() {
+        if SCREEN_IS_ALTERNATE(s) {
             grid_destroy((*s).saved_grid);
         }
         grid_destroy((*s).grid);
@@ -158,8 +166,16 @@ pub unsafe fn screen_free(s: *mut screen) {
         }
         screen_free_titles(s);
 
+        // Images saved when entering the alternate screen stay linked in the
+        // global list: move them back so they are freed and unlinked here.
         #[cfg(feature = "sixel")]
-        crate::image_::image_free_all(s);
+        {
+            tailq_concat::<_, discr_entry>(&raw mut (*s).images, &raw mut (*s).saved_images);
+            for im in tailq_foreach::<_, discr_entry>(&raw mut (*s).images) {
+                (*im.as_ptr()).list = &raw mut (*s).images;
+            }
+            crate::image_::image_free_all(s);
+        }
     }
 }
 
@@ -173,6 +189,23 @@ pub unsafe fn screen_reset_tabs(s: *mut screen) {
             (*s).tabs.as_ref().unwrap().borrow_mut().bit_set(i);
             i += 8;
         }
+    }
+}
+
+/// Set the default cursor colour and style of a screen from options.
+pub unsafe fn screen_set_default_cursor(s: *mut screen, oo: *mut options) {
+    unsafe {
+        let mut gc: grid_cell = zeroed();
+        style_apply(&raw mut gc, oo, c!("cursor-colour"), null_mut());
+        (*s).default_ccolour = gc.fg;
+
+        let c: i32 = options_get_number___::<i32>(&*oo, "cursor-style");
+        (*s).default_mode = mode_flag::empty();
+        screen_set_cursor_style(
+            c as u32,
+            &raw mut (*s).default_cstyle,
+            &raw mut (*s).default_mode,
+        );
     }
 }
 
@@ -221,33 +254,45 @@ pub unsafe fn screen_set_cursor_colour(s: *mut screen, colour: c_int) {
     }
 }
 
-/// Set screen title.
-pub unsafe fn screen_set_title(s: *mut screen, title: *const u8) -> c_int {
+/// Set screen title. A title that comes from an escape sequence (`untrusted`) cannot have a # (it
+/// could start a format); one set by a command can.
+pub unsafe fn screen_set_title(s: *mut screen, title: *const u8, untrusted: bool) -> c_int {
     unsafe {
-        if !utf8_isvalid(title) {
+        let Some(new_title) = clean_name(title, untrusted) else {
             return 0;
-        }
+        };
         free_((*s).title);
-        (*s).title = xstrdup(title).as_ptr();
+        (*s).title = xstrdup__(&new_title);
         1
     }
 }
 
-/// Set screen path.
-pub unsafe fn screen_set_path(s: *mut screen, path: *const u8) {
+/// Set screen path. Returns 0 if the path is not valid.
+pub unsafe fn screen_set_path(s: *mut screen, path: *const u8, untrusted: bool) -> c_int {
     unsafe {
+        let Some(new_path) = clean_name(path, untrusted) else {
+            return 0;
+        };
         free_((*s).path);
-        utf8_stravis(
-            &mut (*s).path,
-            path,
-            vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE | vis_flags::VIS_TAB | vis_flags::VIS_NL,
-        );
+        (*s).path = xstrdup__(&new_path);
+        1
     }
 }
 
 /// Push the current title onto the stack.
 pub unsafe fn screen_push_title(s: *mut screen) {
     unsafe {
+        log_debug!("screen_push_title: {}", (*s).ntitles);
+
+        // Keep at most 10 titles: drop the oldest ones.
+        while (*s).ntitles >= 10 {
+            let title_entry = tailq_last((*s).titles);
+            tailq_remove((*s).titles, title_entry);
+            free_((*title_entry).text);
+            free_(title_entry);
+            (*s).ntitles -= 1;
+        }
+
         if (*s).titles.is_null() {
             (*s).titles = Box::leak(Box::new(screen_titles {
                 tqh_first: null_mut(),
@@ -261,6 +306,7 @@ pub unsafe fn screen_push_title(s: *mut screen) {
             entry: tailq_entry::default(),
         }));
         tailq_insert_head((*s).titles, title_entry);
+        (*s).ntitles += 1;
     }
 }
 
@@ -271,12 +317,25 @@ pub unsafe fn screen_pop_title(s: *mut screen) {
             return;
         }
 
-        if let Some(title_entry) = NonNull::new(tailq_first((*s).titles)) {
-            screen_set_title(s, (*title_entry.as_ptr()).text);
+        log_debug!("screen_pop_title: {}", (*s).ntitles);
 
+        if let Some(title_entry) = NonNull::new(tailq_first((*s).titles)) {
+            // The title was cleaned when it was set: do not clean it again.
+            free_((*s).title);
+            (*s).title = (*title_entry.as_ptr()).text;
             tailq_remove((*s).titles, title_entry.as_ptr());
-            free_((*title_entry.as_ptr()).text);
             free_(title_entry.as_ptr());
+            (*s).ntitles -= 1;
+        }
+    }
+}
+
+/// Set the progress bar state and progress. The progress is not updated if p is negative.
+pub unsafe fn screen_set_progress_bar(s: *mut screen, pbs: progress_bar_state, p: i32) {
+    unsafe {
+        (*s).progress_bar.state = pbs;
+        if p >= 0 && pbs != progress_bar_state::PROGRESS_BAR_INDETERMINATE {
+            (*s).progress_bar.progress = p;
         }
     }
 }
@@ -456,6 +515,7 @@ pub unsafe fn screen_set_selection(
     ex: u32,
     ey: u32,
     rectangle: u32,
+    clipx: u32,
     modekeys: modekey,
     gc: *mut grid_cell,
 ) {
@@ -473,6 +533,7 @@ pub unsafe fn screen_set_selection(
         (*(*s).sel).sy = sy;
         (*(*s).sel).ex = ex;
         (*(*s).sel).ey = ey;
+        (*(*s).sel).clipx = clipx;
     }
 }
 
@@ -500,6 +561,9 @@ pub unsafe fn screen_check_selection(s: *mut screen, px: u32, py: u32) -> c_int 
         let xx: u32;
 
         if sel.is_null() || (*sel).hidden != 0 {
+            return 0;
+        }
+        if px < (*sel).clipx {
             return 0;
         }
 
@@ -582,7 +646,8 @@ pub unsafe fn screen_check_selection(s: *mut screen, px: u32, py: u32) -> c_int 
                     }
 
                     if (*sel).modekeys == modekey::MODEKEY_EMACS {
-                        xx = (*sel).sx - 1;
+                        // C u_int: wraps when sx is 0 (the test below then returns).
+                        xx = (*sel).sx.wrapping_sub(1);
                     } else {
                         xx = (*sel).sx;
                     }
@@ -626,18 +691,32 @@ pub unsafe fn screen_check_selection(s: *mut screen, px: u32, py: u32) -> c_int 
 }
 
 /// Get selected grid cell.
-pub unsafe fn screen_select_cell(s: *mut screen, dst: *mut grid_cell, src: *const grid_cell) {
+pub unsafe fn screen_select_cell(
+    s: *mut screen,
+    dst: *mut grid_cell,
+    src: *const grid_cell,
+) -> bool {
     unsafe {
         if (*s).sel.is_null() || (*(*s).sel).hidden != 0 {
-            return;
+            return false;
         }
 
         memcpy__(dst, &raw const (*(*s).sel).cell);
-
+        if COLOUR_DEFAULT((*dst).fg) {
+            (*dst).fg = (*src).fg;
+        }
+        if COLOUR_DEFAULT((*dst).bg) {
+            (*dst).bg = (*src).bg;
+        }
         utf8_copy(&mut (*dst).data, &(*src).data);
-        (*dst).attr &= !grid_attr::GRID_ATTR_CHARSET;
-        (*dst).attr |= (*src).attr & grid_attr::GRID_ATTR_CHARSET;
         (*dst).flags = (*src).flags;
+
+        if (*dst).attr.intersects(grid_attr::GRID_ATTR_NOATTR) {
+            (*dst).attr |= (*src).attr & grid_attr::GRID_ATTR_CHARSET;
+        } else {
+            (*dst).attr |= (*src).attr;
+        }
+        true
     }
 }
 
@@ -673,10 +752,10 @@ unsafe fn screen_reflow(s: *mut screen, new_x: u32, cx: *mut u32, cy: *mut u32, 
 
 /// Enter alternative screen mode. A copy of the visible screen is saved and the
 /// history is not updated.
-pub unsafe fn screen_alternate_on(s: *mut screen, gc: *mut grid_cell, cursor: i32) {
+pub unsafe fn screen_alternate_on(s: *mut screen, gc: *mut grid_cell, cursor: i32) -> bool {
     unsafe {
-        if !(*s).saved_grid.is_null() {
-            return;
+        if SCREEN_IS_ALTERNATE(s) {
+            return false;
         }
         let sx = screen_size_x(s);
         let sy = screen_size_y(s);
@@ -689,22 +768,32 @@ pub unsafe fn screen_alternate_on(s: *mut screen, gc: *mut grid_cell, cursor: i3
         }
         memcpy__(&raw mut (*s).saved_cell, gc);
 
+        #[cfg(feature = "sixel")]
+        {
+            tailq_concat::<_, discr_entry>(&raw mut (*s).saved_images, &raw mut (*s).images);
+            for im in tailq_foreach::<_, discr_entry>(&raw mut (*s).saved_images) {
+                (*im.as_ptr()).list = &raw mut (*s).saved_images;
+            }
+        }
+
         grid_view_clear((*s).grid, 0, 0, sx, sy, 8);
 
         (*s).saved_flags = (*(*s).grid).flags;
         (*(*s).grid).flags &= !GRID_HISTORY;
+
+        true
     }
 }
 
 /// Exit alternate screen mode and restore the copied grid.
-pub unsafe fn screen_alternate_off(s: *mut screen, gc: *mut grid_cell, cursor: i32) {
+pub unsafe fn screen_alternate_off(s: *mut screen, gc: *mut grid_cell, cursor: i32) -> bool {
     unsafe {
         let sx = screen_size_x(s);
         let sy = screen_size_y(s);
 
         // If the current size is different, temporarily resize to the old size
         // before copying back.
-        if !(*s).saved_grid.is_null() {
+        if SCREEN_IS_ALTERNATE(s) {
             screen_resize(s, (*(*s).saved_grid).sx, (*(*s).saved_grid).sy, 0);
         }
 
@@ -719,14 +808,14 @@ pub unsafe fn screen_alternate_off(s: *mut screen, gc: *mut grid_cell, cursor: i
         }
 
         // If not in the alternate screen, do nothing more.
-        if (*s).saved_grid.is_null() {
+        if !SCREEN_IS_ALTERNATE(s) {
             if (*s).cx > screen_size_x(s) - 1 {
                 (*s).cx = screen_size_x(s) - 1;
             }
             if (*s).cy > screen_size_y(s) - 1 {
                 (*s).cy = screen_size_y(s) - 1;
             }
-            return;
+            return false;
         }
 
         // Restore the saved grid.
@@ -748,12 +837,23 @@ pub unsafe fn screen_alternate_off(s: *mut screen, gc: *mut grid_cell, cursor: i
         grid_destroy((*s).saved_grid);
         (*s).saved_grid = null_mut();
 
+        #[cfg(feature = "sixel")]
+        {
+            crate::image_::image_free_all(s);
+            tailq_concat::<_, discr_entry>(&raw mut (*s).images, &raw mut (*s).saved_images);
+            for im in tailq_foreach::<_, discr_entry>(&raw mut (*s).images) {
+                (*im.as_ptr()).list = &raw mut (*s).images;
+            }
+        }
+
         if (*s).cx > screen_size_x(s) - 1 {
             (*s).cx = screen_size_x(s) - 1;
         }
         if (*s).cy > screen_size_y(s) - 1 {
             (*s).cy = screen_size_y(s) - 1;
         }
+
+        true
     }
 }
 
@@ -803,6 +903,13 @@ pub unsafe fn screen_mode_to_string(mode: mode_flag) -> *const u8 {
                 TMP_LEN,
             );
         }
+        if mode.intersects(mode_flag::MODE_CURSOR_BLINKING_SET) {
+            strlcat(
+                addr_of_mut!(TMP).cast(),
+                c!("CURSOR_BLINKING_SET,"),
+                TMP_LEN,
+            );
+        }
         if mode.intersects(mode_flag::MODE_MOUSE_UTF8) {
             strlcat(addr_of_mut!(TMP).cast(), c!("MOUSE_UTF8,"), TMP_LEN);
         }
@@ -829,6 +936,12 @@ pub unsafe fn screen_mode_to_string(mode: mode_flag) -> *const u8 {
         }
         if mode.intersects(mode_flag::MODE_KEYS_EXTENDED_2) {
             strlcat(addr_of_mut!(TMP).cast(), c!("KEYS_EXTENDED_2,"), TMP_LEN);
+        }
+        if mode.intersects(mode_flag::MODE_THEME_UPDATES) {
+            strlcat(addr_of_mut!(TMP).cast(), c!("THEME_UPDATES,"), TMP_LEN);
+        }
+        if mode.intersects(mode_flag::MODE_SYNC) {
+            strlcat(addr_of_mut!(TMP).cast(), c!("SYNC,"), TMP_LEN);
         }
 
         let len = strlen(addr_of!(TMP).cast());

@@ -26,6 +26,8 @@ pub const EVLOOP_NO_EXIT_ON_EMPTY: i32 = 0x04;
 pub const EVLOOP_NONBLOCK: i32 = 0x02;
 pub const EVLOOP_ONCE: i32 = 0x01;
 
+/// What a bufferevent error callback gets for an error (`BEV_EVENT_ERROR`).
+pub const EVBUFFER_ERROR: i16 = 0x20;
 pub const EV_CLOSED: i16 = 0x80;
 pub const EV_ET: i16 = 0x20;
 pub const EV_FINALIZE: i16 = 0x40;
@@ -114,6 +116,18 @@ pub unsafe fn EVBUFFER_LENGTH(x: *mut evbuffer) -> usize {
 #[inline]
 pub unsafe fn EVBUFFER_DATA(x: *mut evbuffer) -> *mut u8 {
     unsafe { evbuffer_pullup(x, -1) }
+}
+
+/// The text of the buffer, up to its length: an evbuffer has no NUL at its
+/// end. Bytes that are not UTF-8 become U+FFFD.
+pub unsafe fn evbuffer_to_string(x: *mut evbuffer) -> String {
+    unsafe {
+        let len = EVBUFFER_LENGTH(x);
+        if len == 0 {
+            return String::new();
+        }
+        String::from_utf8_lossy(std::slice::from_raw_parts(EVBUFFER_DATA(x), len)).into_owned()
+    }
 }
 
 #[expect(non_snake_case)]

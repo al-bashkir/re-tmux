@@ -14,6 +14,9 @@
 use crate::libc::{EINVAL, ENOENT, ENOMEM, GLOB_NOMATCH, GLOB_NOSPACE, glob, glob_t, globfree};
 use crate::*;
 
+const CMD_SOURCE_FILE_DEPTH_LIMIT: u32 = 50;
+static CMD_SOURCE_FILE_DEPTH: AtomicU32 = AtomicU32::new(0);
+
 pub static CMD_SOURCE_FILE_ENTRY: cmd_entry = cmd_entry {
     name: "source-file",
     alias: Some("source"),
@@ -35,6 +38,7 @@ pub static CMD_SOURCE_FILE_ENTRY: cmd_entry = cmd_entry {
 #[repr(C)]
 pub struct cmd_source_file_data {
     pub item: *mut cmdq_item,
+    pub client: *mut client,
     pub flags: cmd_parse_input_flags,
 
     pub after: *mut cmdq_item,
@@ -45,36 +49,64 @@ pub struct cmd_source_file_data {
     pub nfiles: u32,
 }
 
-unsafe fn cmd_source_file_complete_cb(item: *mut cmdq_item, _data: *mut c_void) -> cmd_retval {
+unsafe fn cmd_source_file_free_data(cdata: *mut cmd_source_file_data) {
     unsafe {
-        cfg_print_causes(item);
-        cmd_retval::CMD_RETURN_NORMAL
-    }
-}
-
-unsafe fn cmd_source_file_complete(c: *mut client, cdata: *mut cmd_source_file_data) {
-    unsafe {
-        if CFG_FINISHED.load(atomic::Ordering::Acquire) {
-            if (*cdata).retval == cmd_retval::CMD_RETURN_ERROR
-                && !c.is_null()
-                && (*c).session.is_null()
-            {
-                (*c).retval = 1;
-            }
-            let new_item = cmdq_get_callback!(cmd_source_file_complete_cb, null_mut()).as_ptr();
-            cmdq_insert_after((*cdata).after, new_item);
-        }
-
         for i in 0..(*cdata).nfiles {
             free_(*(*cdata).files.add(i as usize));
         }
         free_((*cdata).files);
+        if !(*cdata).client.is_null() {
+            server_client_unref((*cdata).client);
+        }
         free_(cdata);
     }
 }
 
+unsafe fn cmd_source_file_complete_cb(item: *mut cmdq_item, data: *mut c_void) -> cmd_retval {
+    unsafe {
+        let cdata = data as *mut cmd_source_file_data;
+        let c = (*cdata).client;
+
+        if c.is_null() {
+            let depth = CMD_SOURCE_FILE_DEPTH.fetch_sub(1, atomic::Ordering::Relaxed);
+            log_debug!(
+                "cmd_source_file_complete_cb: depth now {}",
+                depth.wrapping_sub(1)
+            );
+        } else {
+            (*c).source_file_depth = (*c).source_file_depth.saturating_sub(1);
+            log_debug!(
+                "cmd_source_file_complete_cb: depth now {}",
+                (*c).source_file_depth
+            );
+        }
+
+        cfg_print_causes(item);
+        cmd_source_file_free_data(cdata);
+        cmd_retval::CMD_RETURN_NORMAL
+    }
+}
+
+unsafe fn cmd_source_file_complete(cdata: *mut cmd_source_file_data) {
+    unsafe {
+        let c = (*cdata).client;
+
+        if !CFG_FINISHED.load(atomic::Ordering::Acquire) {
+            cmd_source_file_free_data(cdata);
+            return;
+        }
+
+        if (*cdata).retval == cmd_retval::CMD_RETURN_ERROR && !c.is_null() && (*c).session.is_null()
+        {
+            (*c).retval = 1;
+        }
+        let new_item = cmdq_get_callback!(cmd_source_file_complete_cb, cdata.cast()).as_ptr();
+        cmdq_insert_after((*cdata).after, new_item);
+    }
+}
+
 unsafe fn cmd_source_file_done(
-    c: *mut client,
+    _oc: *mut client,
     path: *mut u8,
     error: i32,
     closed: i32,
@@ -84,6 +116,7 @@ unsafe fn cmd_source_file_done(
     unsafe {
         let cdata = data as *mut cmd_source_file_data;
         let item = (*cdata).item;
+        let c = (*cdata).client;
         let bdata = EVBUFFER_DATA(buffer);
         let bsize = EVBUFFER_LENGTH(buffer);
         let mut new_item: *mut cmdq_item = null_mut();
@@ -94,7 +127,7 @@ unsafe fn cmd_source_file_done(
         }
 
         if error != 0 {
-            cmdq_error!(item, "{}: {}", _s(path), strerror(error));
+            cmdq_error!(item, "{}: {}", strerror(error), _s(path));
         } else if bsize != 0 {
             if load_cfg_from_buffer(
                 std::slice::from_raw_parts(bdata, bsize),
@@ -122,7 +155,7 @@ unsafe fn cmd_source_file_done(
                 cdata.cast(),
             );
         } else {
-            cmd_source_file_complete(c, cdata);
+            cmd_source_file_complete(cdata);
             cmdq_continue(item);
         }
     }
@@ -173,8 +206,29 @@ unsafe fn cmd_source_file_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
         let mut g = MaybeUninit::<glob_t>::uninit();
         let mut result;
 
+        if c.is_null() {
+            if CMD_SOURCE_FILE_DEPTH.load(atomic::Ordering::Relaxed) >= CMD_SOURCE_FILE_DEPTH_LIMIT
+            {
+                cmdq_error!(item, "too many nested files");
+                return cmd_retval::CMD_RETURN_ERROR;
+            }
+            let depth = CMD_SOURCE_FILE_DEPTH.fetch_add(1, atomic::Ordering::Relaxed) + 1;
+            log_debug!("{}: depth now {}", __func__, depth);
+        } else {
+            if (*c).source_file_depth >= CMD_SOURCE_FILE_DEPTH_LIMIT {
+                cmdq_error!(item, "too many nested files");
+                return cmd_retval::CMD_RETURN_ERROR;
+            }
+            (*c).source_file_depth += 1;
+            log_debug!("{}: depth now {}", __func__, (*c).source_file_depth);
+        }
+
         let cdata = xcalloc_::<cmd_source_file_data>(1).as_ptr();
         (*cdata).item = item;
+        (*cdata).client = c;
+        if !c.is_null() {
+            (*c).references += 1;
+        }
 
         if args_has(args, 'q') {
             (*cdata).flags |= cmd_parse_input_flags::CMD_PARSE_QUIET;
@@ -182,8 +236,12 @@ unsafe fn cmd_source_file_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
         if args_has(args, 'n') {
             (*cdata).flags |= cmd_parse_input_flags::CMD_PARSE_PARSEONLY;
         }
-        if args_has(args, 'v') {
-            (*cdata).flags |= cmd_parse_input_flags::CMD_PARSE_VERBOSE;
+        if c.is_null() || !(*c).flags.intersects(client_flag::CONTROL) {
+            let parse_flags = cmd_get_parse_flags(self_);
+            if args_has(args, 'v') || parse_flags.intersects(cmd_parse_input_flags::CMD_PARSE_VERBOSE)
+            {
+                (*cdata).flags |= cmd_parse_input_flags::CMD_PARSE_VERBOSE;
+            }
         }
 
         let cwd = cmd_source_file_quote_for_glob(server_client_get_cwd(c, null_mut()));
@@ -221,7 +279,7 @@ unsafe fn cmd_source_file_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
                     } else {
                         strerror(EINVAL)
                     };
-                    cmdq_error!(item, "{}: {}", _s(path), error);
+                    cmdq_error!(item, "{}: {}", error, _s(path));
                     retval = cmd_retval::CMD_RETURN_ERROR;
                 }
                 globfree(g.as_mut_ptr());
@@ -244,7 +302,7 @@ unsafe fn cmd_source_file_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
             file_read(c, *(*cdata).files, Some(cmd_source_file_done), cdata as _);
             retval = cmd_retval::CMD_RETURN_WAIT;
         } else {
-            cmd_source_file_complete(c, cdata);
+            cmd_source_file_complete(cdata);
         }
 
         free_(cwd);

@@ -20,8 +20,8 @@ pub static CMD_RUN_SHELL_ENTRY: cmd_entry = cmd_entry {
     name: "run-shell",
     alias: Some("run"),
 
-    args: args_parse::new("bd:Ct:c:", 0, 2, Some(cmd_run_shell_args_parse)),
-    usage: "[-bC] [-c start-directory] [-d delay] [-t target-pane] [shell-command]",
+    args: args_parse::new("bd:Ct:Es:c:", 0, -1, Some(cmd_run_shell_args_parse)),
+    usage: "[-bCE] [-c start-directory] [-d delay] [-t target-pane] [shell-command [argument ...]]",
 
     target: cmd_entry_flag::new(
         b't',
@@ -75,8 +75,8 @@ pub unsafe fn cmd_run_shell_print(job: *mut job, msg: *const u8) {
                 cmdq_print!((*cdata).item, "{}", _s(msg));
                 return;
             }
-            if !(*cdata).item.is_null() && !(*cdata).client.is_null() {
-                wp = server_client_get_pane((*cdata).client);
+            if !(*cdata).client.is_null() && !(*(*cdata).client).session.is_null() {
+                wp = (*(*(*(*(*cdata).client).session).curw).window).active;
             }
             if wp.is_null() && cmd_find_from_nothing(&raw mut fs, cmd_find_flags::empty()) == 0 {
                 wp = fs.wp;
@@ -92,6 +92,7 @@ pub unsafe fn cmd_run_shell_print(job: *mut job, msg: *const u8) {
                 wp,
                 null_mut(),
                 &raw const WINDOW_VIEW_MODE,
+                null_mut(),
                 null_mut(),
                 null_mut(),
             );
@@ -128,7 +129,13 @@ pub unsafe fn cmd_run_shell_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
         if !args_has(args, 'C') {
             let cmd = args_string(args, 0);
             if !cmd.is_null() {
-                (*cdata).cmd = format_single_from_target(item, cmd);
+                // The arguments after the command are the formats 1, 2 and so on.
+                let ft = format_create_from_target(item);
+                for i in 1..args_count(args) {
+                    format_add!(ft, &i.to_string(), "{}", _s(args_string(args, i)));
+                }
+                (*cdata).cmd = format_expand(ft, cmd);
+                format_free(ft);
             }
         } else {
             (*cdata).state = args_make_commands_prepare(self_, item, 0, null_mut(), wait, true);
@@ -151,9 +158,13 @@ pub unsafe fn cmd_run_shell_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
             (*(*cdata).client).references += 1;
         }
         if args_has(args, 'c') {
-            (*cdata).cwd = xstrdup(args_get_(args, 'c')).as_ptr();
+            (*cdata).cwd = format_single_from_target(item, args_get_(args, 'c'));
         } else {
             (*cdata).cwd = xstrdup(server_client_get_cwd(c, s)).as_ptr();
+        }
+
+        if args_has(args, 'E') {
+            (*cdata).flags |= job_flag::JOB_SHOWSTDERR;
         }
 
         (*cdata).s = s;
@@ -220,6 +231,12 @@ pub unsafe extern "C-unwind" fn cmd_run_shell_timer(
             )
             .is_null()
             {
+                if (*cdata).item.is_null() {
+                    status_message_set!(c, -1, 1, false, false, "failed to run command: {}", _s(cmd));
+                } else {
+                    cmdq_error!((*cdata).item, "failed to run command: {}", _s(cmd));
+                    cmdq_continue((*cdata).item);
+                }
                 cmd_run_shell_free(cdata.cast());
             }
             return;
@@ -229,7 +246,7 @@ pub unsafe extern "C-unwind" fn cmd_run_shell_timer(
         if cmdlist.is_null() {
             if (*cdata).item.is_null() {
                 *error = (*error).to_ascii_uppercase();
-                status_message_set!(c, -1, 1, false, "{}", _s(error));
+                status_message_set!(c, -1, 1, false, false, "{}", _s(error));
             } else {
                 cmdq_error!((*cdata).item, "{}", _s(error));
             }
@@ -237,9 +254,11 @@ pub unsafe extern "C-unwind" fn cmd_run_shell_timer(
         } else if item.is_null() {
             let new_item = cmdq_get_command(cmdlist, null_mut());
             cmdq_append(c, new_item);
+            cmd_list_free(cmdlist);
         } else {
             let new_item = cmdq_get_command(cmdlist, cmdq_get_state(item));
             cmdq_insert_after(item, new_item);
+            cmd_list_free(cmdlist);
         }
 
         if !(*cdata).item.is_null() {

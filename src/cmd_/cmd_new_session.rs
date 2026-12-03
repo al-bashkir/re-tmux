@@ -23,7 +23,7 @@ pub static CMD_NEW_SESSION_ENTRY: cmd_entry = cmd_entry {
     alias: Some("new"),
 
     args: args_parse::new("Ac:dDe:EF:f:n:Ps:t:x:Xy:", 0, -1, None),
-    usage: "[-AdDEPX] [-c start-directory] [-e environment] [-F format] [-f flags] [-n window-name] [-s session-name] [-t target-session] [-x width] [-y height] [shell-command]",
+    usage: "[-AdDEPX] [-c start-directory] [-e environment] [-F format] [-f flags] [-n window-name] [-s session-name] [-t target-session] [-x width] [-y height] [shell-command [argument ...]]",
 
     target: cmd_entry_flag::new(
         b't',
@@ -77,7 +77,8 @@ unsafe fn cmd_new_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
         let mut cause = null_mut();
         let mut cwd = null_mut();
         let cp;
-        let name;
+        let mut ename: *mut u8;
+        let mut wname: *mut u8 = null_mut();
         let mut prefix = null_mut();
         let mut detached;
         let mut already_attached;
@@ -103,19 +104,32 @@ unsafe fn cmd_new_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
                 return cmd_retval::CMD_RETURN_ERROR;
             }
 
-            let mut newname = None;
-            tmp = args_get_(args, 's');
+            // check_name has seen that a name is valid UTF-8, so clean_name gives a name.
+            tmp = args_get_(args, 'n');
             if !tmp.is_null() {
-                name = format_single(item, &cstr_to_str(tmp), c, null_mut(), null_mut(), null_mut());
-                newname = session_check_name(name);
-                if newname.is_none() {
-                    cmdq_error!(item, "invalid session: {}", _s(name));
-                    free_(name);
+                ename = format_single(item, &cstr_to_str(tmp), c, null_mut(), null_mut(), null_mut());
+                if !check_name(ename) {
+                    cmdq_error!(item, "invalid window name: {}", _s(ename));
+                    free_(ename);
                     return cmd_retval::CMD_RETURN_ERROR;
                 }
+                wname = xstrdup__(&clean_name(ename, false).unwrap_or_default());
+                free_(ename);
+            }
+            let mut sname = None;
+            tmp = args_get_(args, 's');
+            if !tmp.is_null() {
+                ename = format_single(item, &cstr_to_str(tmp), c, null_mut(), null_mut(), null_mut());
+                if !check_name(ename) {
+                    cmdq_error!(item, "invalid session name: {}", _s(ename));
+                    free_(ename);
+                    break 'fail;
+                }
+                sname = clean_name(ename, false);
+                free_(ename);
             }
             if args_has(args, 'A') {
-                as_ = if let Some(nn) = newname.as_deref() {
+                as_ = if let Some(nn) = sname.as_deref() {
                     session_find(nn)
                 } else {
                     (*target).s
@@ -127,17 +141,18 @@ unsafe fn cmd_new_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
                         args_has(args, 'D'),
                         args_has(args, 'X'),
                         false,
-                        null(),
+                        args_get(args, b'c'),
                         args_has(args, 'E'),
                         args_get(args, b'f'),
                     );
+                    free_(wname);
                     return retval;
                 }
             }
-            if let Some(newname) = newname.as_deref()
-                && !session_find(newname).is_null()
+            if let Some(sname) = sname.as_deref()
+                && !session_find(sname).is_null()
             {
-                cmdq_error!(item, "duplicate session: {newname}");
+                cmdq_error!(item, "duplicate session: {sname}");
                 break 'fail;
             }
 
@@ -155,13 +170,11 @@ unsafe fn cmd_new_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
                 } else if !groupwith.is_null() {
                     prefix = xstrdup__(&(*groupwith).name);
                 } else {
-                    prefix = session_check_name(group)
-                        .map(|s| CString::new(s).unwrap().into_raw().cast())
-                        .unwrap_or_default();
-                    if prefix.is_null() {
-                        cmdq_error!(item, "invalid session group: {}", _s(group));
+                    if !check_name(group) {
+                        cmdq_error!(item, "invalid session group name: {}", _s(group));
                         break 'fail;
                     }
+                    prefix = xstrdup__(&clean_name(group, false).unwrap_or_default());
                 }
             }
 
@@ -302,7 +315,7 @@ unsafe fn cmd_new_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
                 environ_put(env, (*av).union_.string, environ_flags::empty());
                 av = args_next_value(av);
             }
-            s = session_create(prefix, newname.as_deref(), cwd, env, oo, tiop);
+            s = session_create(prefix, sname.as_deref(), cwd, env, oo, tiop);
 
             // Spawn the initial window.
             sc.item = item;
@@ -311,7 +324,7 @@ unsafe fn cmd_new_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
                 sc.tc = c;
             }
 
-            sc.name = args_get_(args, 'n');
+            sc.name = wname;
             args_to_vector(args, &raw mut sc.argc, &raw mut sc.argv);
 
             sc.idx = -1;
@@ -341,7 +354,7 @@ unsafe fn cmd_new_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
                 session_group_synchronize_to(s);
                 session_select(s, (*rb_min::<winlink, _>(&raw mut (*s).windows)).idx);
             }
-            notify_session(c"session-created", s);
+            events_fire_session("session-created", s);
 
             // Set the client to the new session. If a command client exists, it is
             // taking this session and needs to get MSG_READY and stay around.
@@ -392,7 +405,8 @@ unsafe fn cmd_new_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
                 cmd_free_argv(sc.argc, sc.argv);
             }
             free_(cwd);
-            drop(newname);
+            free_(wname);
+            drop(sname);
             free_(prefix);
             return cmd_retval::CMD_RETURN_NORMAL;
         }
@@ -403,7 +417,7 @@ unsafe fn cmd_new_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
         }
 
         free_(cwd);
-        // newname = None;
+        free_(wname);
         free_(prefix);
         cmd_retval::CMD_RETURN_ERROR
     }

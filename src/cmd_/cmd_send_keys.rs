@@ -21,13 +21,14 @@ pub static CMD_SEND_KEYS_ENTRY: cmd_entry = cmd_entry {
     alias: Some("send"),
 
     args: args_parse::new("c:FHKlMN:Rt:X", 0, -1, None),
-    usage: "[-FHKlMRX] [-c target-client] [-N repeat-count] -t target-pane key ...",
+    usage: "[-FHKlMRX] [-c target-client] [-N repeat-count] [-t target-pane] [key ...]",
 
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
 
     flags: cmd_flag::CMD_AFTERHOOK
         .union(cmd_flag::CMD_CLIENT_CFLAG)
-        .union(cmd_flag::CMD_CLIENT_CANFAIL),
+        .union(cmd_flag::CMD_CLIENT_CANFAIL)
+        .union(cmd_flag::CMD_READONLY),
     exec: cmd_send_keys_exec,
 
     source: cmd_entry_flag::zeroed(),
@@ -38,7 +39,7 @@ pub static CMD_SEND_PREFIX_ENTRY: cmd_entry = cmd_entry {
     alias: None,
 
     args: args_parse::new("2t:", 0, 0, None),
-    usage: "[-2] -t target-pane",
+    usage: "[-2] [-t target-pane]",
 
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
 
@@ -65,12 +66,22 @@ pub unsafe fn cmd_send_keys_inject_key(
                 return item;
             }
             let event = Box::leak(Box::new(key_event {
+                client: null_mut(),
                 key: key | KEYC_SENT,
                 m: zeroed(),
+                buf: null_mut(),
+                len: 0,
             })) as *mut key_event;
-            if server_client_handle_key(tc, event) == 0 {
-                free_(event);
+            let mut new_after = after;
+            if after.is_null() {
+                if server_client_handle_key(tc, event) != 0 {
+                    return item;
+                }
+            } else if server_client_handle_key_after(tc, event, after, &raw mut new_after) != 0 {
+                return new_after;
             }
+            free_((*event).buf);
+            free_(event);
             return item;
         }
 
@@ -165,6 +176,17 @@ pub unsafe fn cmd_send_keys_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
         let count = args_count(args);
         let mut cause: *mut u8 = null_mut();
 
+        // A read-only client must not send keys: check the client that runs the command as well
+        // as the target client (with -c or the best client they are not the same).
+        let issuer = cmdq_get_client(item);
+        let issuer_readonly = !issuer.is_null() && (*issuer).flags.intersects(client_flag::READONLY);
+        if (issuer_readonly || (!tc.is_null() && (*tc).flags.intersects(client_flag::READONLY)))
+            && !args_has(args, 'X')
+        {
+            cmdq_error!(item, "client is read-only");
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+
         if args_has(args, 'N') {
             np = args_strtonum_and_expand(args, b'N', 1, u32::MAX as i64, item, &raw mut cause)
                 as u32;
@@ -190,7 +212,9 @@ pub unsafe fn cmd_send_keys_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
             if !(*m).valid {
                 m = null_mut();
             }
-            (*(*wme).mode).command.unwrap()(NonNull::new_unchecked(wme), tc, s, wl, args, m);
+            // The mode refuses the copy commands for a read-only client: give it the issuer then.
+            let c = if issuer_readonly { issuer } else { tc };
+            (*(*wme).mode).command.unwrap()(NonNull::new_unchecked(wme), c, s, wl, args, m);
             return cmd_retval::CMD_RETURN_NORMAL;
         }
 
@@ -217,15 +241,18 @@ pub unsafe fn cmd_send_keys_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
         if args_has(args, 'R') {
             colour_palette_clear(Some(&mut (*wp).palette));
             input_reset((*wp).ictx, 1);
-            (*wp).flags |= window_pane_flags::PANE_STYLECHANGED | window_pane_flags::PANE_REDRAW;
+            (*wp).flags |= window_pane_flags::PANE_STYLECHANGED
+                | window_pane_flags::PANE_THEMECHANGED
+                | window_pane_flags::PANE_REDRAW;
         }
 
         if count == 0 {
             if args_has(args, 'N') || args_has(args, 'R') {
                 return cmd_retval::CMD_RETURN_NORMAL;
             }
+            after = if args_has(args, 'K') { item } else { null_mut() };
             while np != 0 {
-                cmd_send_keys_inject_key(item, null_mut(), args, (*event).key);
+                after = cmd_send_keys_inject_key(item, after, args, (*event).key);
                 np -= 1;
             }
             return cmd_retval::CMD_RETURN_NORMAL;

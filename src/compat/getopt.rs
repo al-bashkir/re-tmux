@@ -56,6 +56,12 @@ pub unsafe fn getopt(nargc: i32, nargv: *const *mut u8, ostr: *const u8) -> Opti
                 *PLACE == b'-'
             } {
                 if *PLACE.add(1) != 0 {
+                    // A long option is the unknown option "-", as in getopt_long.
+                    OPTOPT = b'-';
+                    PLACE = PLACE.add(1);
+                    if OPTERR != 0 && *ostr != b':' {
+                        crate::c_eprintln!("tmux-rs: unknown option -- -");
+                    }
                     return Some(b'?');
                 }
                 OPTIND += 1;
@@ -78,7 +84,7 @@ pub unsafe fn getopt(nargc: i32, nargv: *const *mut u8, ostr: *const u8) -> Opti
             }
             if OPTERR != 0 && *ostr != b':' {
                 let tmp = OPTOPT;
-                eprintln!("tmux-rs: unknown option -- {}", tmp as char);
+                crate::c_eprintln!("tmux-rs: unknown option -- {}", tmp as char);
             }
             return Some(b'?');
         }
@@ -100,7 +106,7 @@ pub unsafe fn getopt(nargc: i32, nargv: *const *mut u8, ostr: *const u8) -> Opti
                     }
                     if OPTERR != 0 {
                         let tmp = OPTOPT;
-                        eprintln!("tmux-rs: option requires an argument -- {}", tmp as char);
+                        crate::c_eprintln!("tmux-rs: option requires an argument -- {}", tmp as char);
                     }
                     return Some(b'?');
                 } else {

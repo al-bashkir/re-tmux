@@ -1,0 +1,14 @@
+MENU00 abcdefghij   <ESC>[38;2;179;179;179m│<ESC>[39mMENU00 abcdefghij
+MENU01 abcdefghij   <ESC>[38;2;179;179;179m│<ESC>[39mMENU01 abcdefghij
+MENU02 abcdefghij   <ESC>[38;2;179;179;179m│<ESC>[39mMENU02 abcdefghij
+MENU03 a<ESC>[38;5;45m<ESC>[48;5;235m┌─Menu───────────┐<ESC>[39m<ESC>[49m3 abcdefghij
+MENU04 a<ESC>[38;5;45m<ESC>[48;5;235m│<ESC>[38;5;250m Alpha item (a) <ESC>[38;5;45m│<ESC>[39m<ESC>[49m4 abcdefghij
+MENU05 a<ESC>[38;5;45m<ESC>[48;5;235m│<ESC>[38;5;16m<ESC>[48;5;220m Beta item  (b) <ESC>[38;5;45m<ESC>[48;5;235m│<ESC>[39m<ESC>[49m5 abcdefghij
+MENU06 a<ESC>[38;5;45m<ESC>[48;5;235m├────────────────┤<ESC>[39m<ESC>[49m6 abcdefghij
+MENU07 a<ESC>[38;5;45m<ESC>[48;5;235m│<ESC>[38;5;250m Gamma item (g) <ESC>[38;5;45m│<ESC>[39m<ESC>[49m7 abcdefghij
+MENU08 a<ESC>[38;5;45m<ESC>[48;5;235m└────────────────┘<ESC>[39m<ESC>[49m8 abcdefghij
+MENU09 abcdefghij   <ESC>[38;2;154;205;50m│<ESC>[39mMENU09 abcdefghij
+MENU10 abcdefghij   <ESC>[38;2;154;205;50m│<ESC>[39mMENU10 abcdefghij
+MENU11 abcdefghij   <ESC>[38;2;154;205;50m│<ESC>[39mMENU11 abcdefghij
+MENU12 abcdefghij   <ESC>[38;2;154;205;50m│<ESC>[39mMENU12 abcdefghij
+                    <ESC>[38;2;154;205;50m│<ESC>[39m

@@ -36,6 +36,22 @@ impl crate::compat::queue::Entry<control_block, discr_all_entry> for control_blo
     }
 }
 
+/// A notification line deferred because it was generated while the %begin/%end guard block of a
+/// command was open. Notifications must never appear inside a guard block, so they are held here
+/// and flushed once the block closes.
+#[repr(C)]
+pub struct control_line {
+    pub line: *mut u8,
+
+    pub entry: tailq_entry<control_line>,
+}
+
+impl crate::compat::queue::Entry<control_line, discr_entry> for control_line {
+    unsafe fn entry(this: *mut Self) -> *mut tailq_entry<control_line> {
+        unsafe { &raw mut (*this).entry }
+    }
+}
+
 pub const CONTROL_PANE_OFF: i32 = 1;
 pub const CONTROL_PANE_PAUSED: i32 = 2;
 
@@ -57,6 +73,17 @@ pub struct control_pane {
 }
 pub type control_panes = rb_head<control_pane>;
 
+/// Control client window size.
+#[repr(C)]
+pub struct control_window {
+    pub window: u32,
+    pub sx: u32,
+    pub sy: u32,
+
+    pub entry: rb_entry<control_window>,
+}
+pub type control_windows = rb_head<control_window>;
+
 impl Entry<control_pane, discr_pending_entry> for control_pane {
     unsafe fn entry(this: *mut Self) -> *mut tailq_entry<control_pane> {
         unsafe { &raw mut (*this).pending_entry }
@@ -64,56 +91,26 @@ impl Entry<control_pane, discr_pending_entry> for control_pane {
 }
 
 #[repr(C)]
-pub struct control_sub_pane {
-    pane: u32,
-    idx: u32,
-    last: *mut u8,
-
-    entry: rb_entry<control_sub_pane>,
-}
-pub type control_sub_panes = rb_head<control_sub_pane>;
-
-#[repr(C)]
-pub struct control_sub_window {
-    window: u32,
-    idx: u32,
-    last: *mut u8,
-
-    entry: rb_entry<control_sub_window>,
-}
-pub type control_sub_windows = rb_head<control_sub_window>;
-
-#[repr(C)]
-pub struct control_sub {
-    pub name: *mut u8,
-    pub format: *mut u8,
-    pub type_: control_sub_type,
-    pub id: u32,
-
-    pub last: *mut u8,
-
-    pub panes: control_sub_panes,
-    pub windows: control_sub_windows,
-
-    pub entry: rb_entry<control_sub>,
-}
-pub type control_subs = rb_head<control_sub>;
-
-#[repr(C)]
 pub struct control_state {
     pub panes: control_panes,
+    pub windows: control_windows,
 
     pub pending_list: tailq_head<control_pane>,
 
     pub pending_count: u32,
 
     pub all_blocks: tailq_head<control_block>,
+    pub queued_reply_bytes: usize,
 
     pub read_event: *mut bufferevent,
     pub write_event: *mut bufferevent,
 
-    pub subs: control_subs,
-    pub subs_timer: event,
+    pub subs: *mut monitor_set,
+
+    /// Depth of open %begin/%end guard blocks and notifications deferred until the outermost
+    /// block closes.
+    pub guard_depth: i32,
+    pub deferred: tailq_head<control_line>,
 }
 
 /// Low and high watermarks.
@@ -125,6 +122,9 @@ pub const CONTROL_WRITE_MINIMUM: i32 = 32;
 
 /// Maximum age for clients that are not using pause mode.
 pub const CONTROL_MAXIMUM_AGE: u64 = 300000;
+
+/// Maximum buffered command replies for a client that is not reading.
+pub const CONTROL_MAXIMUM_REPLY_BUFFER: usize = 64 * 1024 * 1024;
 
 pub const CONTROL_IGNORE_FLAGS: client_flag =
     client_flag::CONTROL_NOOUTPUT.union(CLIENT_UNATTACHEDFLAGS);
@@ -140,67 +140,27 @@ RB_GENERATE!(
     control_pane_cmp
 );
 
-pub fn control_sub_cmp(csub1: &control_sub, csub2: &control_sub) -> cmp::Ordering {
-    unsafe { i32_to_ordering(libc::strcmp(csub1.name, csub2.name)) }
+pub fn control_window_cmp(cw1: &control_window, cw2: &control_window) -> cmp::Ordering {
+    cw1.window.cmp(&cw2.window)
 }
 RB_GENERATE!(
-    control_subs,
-    control_sub,
+    control_windows,
+    control_window,
     entry,
     discr_entry,
-    control_sub_cmp
+    control_window_cmp
 );
-
-pub fn control_sub_pane_cmp(csp1: &control_sub_pane, csp2: &control_sub_pane) -> cmp::Ordering {
-    csp1.pane
-        .cmp(&csp2.pane)
-        .then_with(|| csp1.idx.cmp(&csp2.idx))
-}
-RB_GENERATE!(
-    control_sub_panes,
-    control_sub_pane,
-    entry,
-    discr_entry,
-    control_sub_pane_cmp
-);
-
-pub fn control_sub_window_cmp(
-    csw1: &control_sub_window,
-    csw2: &control_sub_window,
-) -> cmp::Ordering {
-    csw1.window
-        .cmp(&csw2.window)
-        .then_with(|| csw1.idx.cmp(&csw2.idx))
-}
-RB_GENERATE!(
-    control_sub_windows,
-    control_sub_window,
-    entry,
-    discr_entry,
-    control_sub_window_cmp
-);
-
-pub unsafe fn control_free_sub(cs: *mut control_state, csub: *mut control_sub) {
-    unsafe {
-        for csp in rb_foreach(&raw mut (*csub).panes).map(NonNull::as_ptr) {
-            rb_remove(&raw mut (*csub).panes, csp);
-            free_(csp);
-        }
-        for csw in rb_foreach(&raw mut (*csub).windows).map(NonNull::as_ptr) {
-            rb_remove(&raw mut (*csub).windows, csw);
-            free_(csw);
-        }
-        free_((*csub).last);
-
-        rb_remove(&raw mut (*cs).subs, csub);
-        free_((*csub).name);
-        free_((*csub).format);
-        free_(csub);
-    }
-}
 
 pub unsafe fn control_free_block(cs: *mut control_state, cb: *mut control_block) {
     unsafe {
+        if (*cb).size == 0 && !(*cb).line.is_null() {
+            let size = strlen((*cb).line) + 1;
+            if (*cs).queued_reply_bytes > size {
+                (*cs).queued_reply_bytes -= size;
+            } else {
+                (*cs).queued_reply_bytes = 0;
+            }
+        }
         free_((*cb).line);
         tailq_remove::<_, discr_all_entry>(&raw mut (*cs).all_blocks, cb);
         free_(cb);
@@ -233,6 +193,70 @@ pub unsafe fn control_add_pane(c: *mut client, wp: *mut window_pane) -> NonNull<
         tailq_init(&raw mut (*cp.as_ptr()).blocks);
 
         cp
+    }
+}
+
+/// Get window for this client.
+unsafe fn control_get_window(c: *mut client, window: u32) -> *mut control_window {
+    unsafe {
+        let cs = (*c).control_state;
+        if cs.is_null() {
+            return null_mut();
+        }
+        let mut cw = MaybeUninit::<control_window>::uninit();
+        (*cw.as_mut_ptr()).window = window;
+        rb_find(&raw mut (*cs).windows, cw.as_mut_ptr())
+    }
+}
+
+/// Set window size for this client.
+pub unsafe fn control_set_window_size(c: *mut client, window: u32, sx: u32, sy: u32) {
+    unsafe {
+        let cs = (*c).control_state;
+        if cs.is_null() {
+            return;
+        }
+        let mut cw = control_get_window(c, window);
+        if cw.is_null() {
+            cw = xcalloc_::<control_window>(1).as_ptr();
+            (*cw).window = window;
+            rb_insert(&raw mut (*cs).windows, cw);
+        }
+        (*cw).sx = sx;
+        (*cw).sy = sy;
+    }
+}
+
+/// Get window size for this client.
+pub unsafe fn control_get_window_size(
+    c: *mut client,
+    window: u32,
+    sx: *mut u32,
+    sy: *mut u32,
+) -> bool {
+    unsafe {
+        let cw = control_get_window(c, window);
+        if cw.is_null() {
+            return false;
+        }
+        *sx = (*cw).sx;
+        *sy = (*cw).sy;
+        true
+    }
+}
+
+/// Clear window size for this client.
+pub unsafe fn control_clear_window_size(c: *mut client, window: u32) {
+    unsafe {
+        let cs = (*c).control_state;
+        if cs.is_null() {
+            return;
+        }
+        let cw = control_get_window(c, window);
+        if !cw.is_null() {
+            rb_remove(&raw mut (*cs).windows, cw);
+            free_(cw);
+        }
     }
 }
 
@@ -282,6 +306,7 @@ pub unsafe fn control_reset_offsets(c: *mut client) {
         let cs = (*c).control_state;
 
         for cp in rb_foreach(&raw mut (*cs).panes).map(NonNull::as_ptr) {
+            control_discard_pane(c, cp);
             rb_remove(&raw mut (*cs).panes, cp);
             free_(cp);
         }
@@ -332,6 +357,9 @@ pub unsafe fn control_set_pane_on(c: *mut client, wp: *mut window_pane) {
 pub unsafe fn control_set_pane_off(c: *mut client, wp: *mut window_pane) {
     unsafe {
         let cp = control_add_pane(c, wp);
+        control_discard_pane(c, cp.as_ptr());
+        memcpy__(&raw mut (*cp.as_ptr()).offset, &raw const (*wp).offset);
+        memcpy__(&raw mut (*cp.as_ptr()).queued, &raw const (*wp).offset);
         (*cp.as_ptr()).flags |= CONTROL_PANE_OFF;
     }
 }
@@ -343,7 +371,7 @@ pub unsafe fn control_continue_pane(c: *mut client, wp: *mut window_pane) {
             (*cp).flags &= !CONTROL_PANE_PAUSED;
             memcpy__(&raw mut (*cp).offset, &raw const (*wp).offset);
             memcpy__(&raw mut (*cp).queued, &raw const (*wp).offset);
-            control_write!(c, "%continue %{}", (*wp).id);
+            control_notify_write!(c, "%continue %{}", (*wp).id);
         }
     }
 }
@@ -354,31 +382,104 @@ pub unsafe fn control_pause_pane(c: *mut client, wp: *mut window_pane) {
         if !(*cp).flags & CONTROL_PANE_PAUSED != 0 {
             (*cp).flags |= CONTROL_PANE_PAUSED;
             control_discard_pane(c, cp);
-            control_write!(c, "%pause %{}", (*wp).id);
+            control_notify_write!(c, "%pause %{}", (*wp).id);
         }
     }
 }
 
-pub unsafe fn control_vwrite(c: *mut client, args: std::fmt::Arguments) {
+/// Check if the replies buffered for a client, including one about to be added, have grown too
+/// large and kill it if so. Returns 1 if further output for the client should be dropped.
+unsafe fn control_check_reply_buffer(c: *mut client, added: usize) -> i32 {
+    let __func__ = "control_check_reply_buffer";
     unsafe {
         let cs = (*c).control_state;
 
-        let s = args.to_string();
+        if (*c).flags.intersects(client_flag::CONTROL_DISCARD) {
+            return 1;
+        }
+        let size = EVBUFFER_LENGTH((*(*cs).write_event).output)
+            .wrapping_add((*cs).queued_reply_bytes)
+            .wrapping_add(added);
+        if size < CONTROL_MAXIMUM_REPLY_BUFFER {
+            return 0;
+        }
 
         log_debug!(
-            "{}: {}: writing line: {}",
-            "control_vwrite",
+            "{}: {}: {} bytes of replies buffered",
+            __func__,
             _s((*c).name),
-            s
+            size
         );
+        if !(*c).flags.intersects(client_flag::EXIT) {
+            (*c).exit_message = xstrdup_(c"too far behind").as_ptr();
+            (*c).flags |= client_flag::EXIT;
+            control_discard(c);
+        }
+        (*c).flags |= client_flag::CONTROL_DISCARD;
+        1
+    }
+}
 
-        bufferevent_write((*cs).write_event, s.as_bytes().as_ptr().cast(), s.len());
-        bufferevent_write((*cs).write_event, c!("\n").cast(), 1);
+/// Write an already-formatted line (a C string that is freed or stored), queueing it behind
+/// %output if needed.
+unsafe fn control_write_line(c: *mut client, line: *mut u8) {
+    unsafe {
+        let cs = (*c).control_state;
+        let size = strlen(line) + 1;
 
+        if control_check_reply_buffer(c, size) != 0 {
+            free_(line);
+            return;
+        }
+
+        if tailq_empty(&raw mut (*cs).all_blocks) {
+            log_debug!(
+                "{}: {}: writing line: {}",
+                "control_write_line",
+                _s((*c).name),
+                _s(line)
+            );
+
+            bufferevent_write((*cs).write_event, line.cast(), size - 1);
+            bufferevent_write((*cs).write_event, c!("\n").cast(), 1);
+
+            bufferevent_enable((*cs).write_event, EV_WRITE);
+            free_(line);
+            return;
+        }
+
+        let cb = xcalloc_::<control_block>(1).as_ptr();
+        (*cb).line = line;
+        tailq_insert_tail::<_, discr_all_entry>(&raw mut (*cs).all_blocks, cb);
+        (*cs).queued_reply_bytes = (*cs).queued_reply_bytes.wrapping_add(size);
+        (*cb).t = get_timer();
+
+        log_debug!(
+            "{}: {}: storing line: {}",
+            "control_write_line",
+            _s((*c).name),
+            _s((*cb).line)
+        );
         bufferevent_enable((*cs).write_event, EV_WRITE);
     }
 }
 
+/// Flush notifications that were deferred while a guard block was open.
+unsafe fn control_flush_deferred(c: *mut client) {
+    unsafe {
+        let cs = (*c).control_state;
+
+        for cl in tailq_foreach(&raw mut (*cs).deferred).map(NonNull::as_ptr) {
+            tailq_remove(&raw mut (*cs).deferred, cl);
+            control_write_line(c, (*cl).line);
+            free_(cl);
+        }
+    }
+}
+
+/// Write a line of command output or error text. This is a sink for arbitrary user-controlled
+/// text (command output, capture-pane, error messages), so it must never try to interpret the
+/// content: guard tracking is done only in `control_write_guard`.
 macro_rules! control_write {
    ($c:expr, $fmt:literal $(, $args:expr)* $(,)?) => {
         crate::control::control_write_($c, format_args!($fmt $(, $args)*))
@@ -388,30 +489,82 @@ pub(crate) use control_write;
 
 pub unsafe fn control_write_(c: *mut client, args: std::fmt::Arguments) {
     unsafe {
+        if (*c).control_state.is_null() {
+            return;
+        }
+
+        control_write_line(c, xstrdup__(&args.to_string()));
+    }
+}
+
+/// Write a %begin, %end or %error guard around the output of a command. This is the only place
+/// guard lines are produced, so the block depth is maintained here; when the outermost block
+/// closes any deferred notifications are flushed after it. `guard` is always one of the fixed
+/// strings from `cmdq_guard`, never user text.
+pub unsafe fn control_write_guard(
+    c: *mut client,
+    guard: *const u8,
+    t: time_t,
+    number: u32,
+    flags: i32,
+) {
+    unsafe {
         let cs = (*c).control_state;
         if cs.is_null() {
             return;
         }
 
-        if tailq_empty(&raw mut (*cs).all_blocks) {
-            control_vwrite(c, args);
+        let begin = libc::strcmp(guard, c!("begin")) == 0;
+        if begin {
+            (*cs).guard_depth += 1;
+        }
+
+        control_write_line(
+            c,
+            xstrdup__(&format!("%{} {} {} {}", _s(guard), t, number, flags)),
+        );
+
+        if !begin && (*cs).guard_depth > 0 {
+            (*cs).guard_depth -= 1;
+            if (*cs).guard_depth == 0 {
+                control_flush_deferred(c);
+            }
+        }
+    }
+}
+
+/// Write a notification line. Notifications must never appear inside the %begin/%end guard block
+/// of a command, so if one is open the line is deferred until it closes.
+macro_rules! control_notify_write {
+   ($c:expr, $fmt:literal $(, $args:expr)* $(,)?) => {
+        crate::control::control_notify_write_($c, format_args!($fmt $(, $args)*))
+    };
+}
+pub(crate) use control_notify_write;
+
+pub unsafe fn control_notify_write_(c: *mut client, args: std::fmt::Arguments) {
+    unsafe {
+        let cs = (*c).control_state;
+        if cs.is_null() {
             return;
         }
 
-        let cb = xcalloc_::<control_block>(1).as_ptr();
-        let mut value = args.to_string();
-        value.push('\0');
-        (*cb).line = value.leak().as_mut_ptr().cast();
-        tailq_insert_tail::<_, discr_all_entry>(&raw mut (*cs).all_blocks, cb);
-        (*cb).t = get_timer();
+        let line = xstrdup__(&args.to_string());
+
+        if (*cs).guard_depth == 0 {
+            control_write_line(c, line);
+            return;
+        }
 
         log_debug!(
-            "{}: {}: storing line: {}",
-            "control_write",
+            "{}: {}: deferring notification: {}",
+            "control_notify_write",
             _s((*c).name),
-            _s((*cb).line)
+            _s(line)
         );
-        bufferevent_enable((*cs).write_event, EV_WRITE);
+        let cl = xcalloc_::<control_line>(1).as_ptr();
+        (*cl).line = line;
+        tailq_insert_tail(&raw mut (*cs).deferred, cl);
     }
 }
 
@@ -446,7 +599,7 @@ pub unsafe fn control_check_age(
             }
             (*cp).flags |= CONTROL_PANE_PAUSED;
             control_discard_pane(c, cp);
-            control_write!(c, "%pause %{}", (*wp).id);
+            control_notify_write!(c, "%pause %{}", (*wp).id);
         } else {
             if age < CONTROL_MAXIMUM_AGE {
                 return 0;
@@ -472,7 +625,7 @@ pub unsafe fn control_write_output(c: *mut client, wp: *mut window_pane) {
                 return;
             }
 
-            if (*c).flags.intersects(CONTROL_IGNORE_FLAGS) {
+            if (*c).flags.intersects(CONTROL_IGNORE_FLAGS | client_flag::EXIT) {
                 cp = control_get_pane(c, wp);
                 if !cp.is_null() {
                     break 'ignore;
@@ -547,6 +700,18 @@ pub unsafe fn control_error(item: *mut cmdq_item, data: *mut c_void) -> cmd_retv
     cmd_retval::CMD_RETURN_NORMAL
 }
 
+/// Refuse a command line from a read-only control client.
+pub unsafe fn control_read_only(item: *mut cmdq_item, _data: *mut c_void) -> cmd_retval {
+    unsafe {
+        let c = cmdq_get_client(item);
+
+        cmdq_guard(item, c!("begin"), true);
+        control_write!(c, "client is read-only");
+        cmdq_guard(item, c!("error"), true);
+    }
+    cmd_retval::CMD_RETURN_NORMAL
+}
+
 pub unsafe extern "C-unwind" fn control_error_callback(
     _bufev: *mut bufferevent,
     _what: i16,
@@ -566,7 +731,6 @@ pub unsafe extern "C-unwind" fn control_read_callback(_bufev: *mut bufferevent, 
     unsafe {
         let cs = (*c).control_state;
         let buffer = (*(*cs).read_event).input;
-        let mut error = null_mut();
 
         loop {
             let line = evbuffer_readln(buffer, null_mut(), evbuffer_eol_style::EVBUFFER_EOL_LF);
@@ -582,9 +746,23 @@ pub unsafe extern "C-unwind" fn control_read_callback(_bufev: *mut bufferevent, 
 
             let state =
                 cmdq_new_state(null_mut(), null_mut(), cmdq_state_flags::CMDQ_STATE_CONTROL);
-            let status = cmd_parse_and_append(&cstr_to_str(line), None, c, state, &raw mut error);
-            if status == cmd_parse_status::CMD_PARSE_ERROR {
-                cmdq_append(c, cmdq_get_callback!(control_error, error).as_ptr());
+            match cmd_parse_from_string(&cstr_to_str(line), None) {
+                Err(err) => {
+                    cmdq_append(c, cmdq_get_callback!(control_error, err).as_ptr());
+                }
+                Ok(cmdlist) => {
+                    // A read-only client runs only read-only commands, as on the
+                    // command line.
+                    let item = if (*c).flags.intersects(client_flag::READONLY)
+                        && !cmd_list_all_have(cmdlist, cmd_flag::CMD_READONLY)
+                    {
+                        cmdq_get_callback!(control_read_only, null_mut()).as_ptr()
+                    } else {
+                        cmdq_get_command(cmdlist, state)
+                    };
+                    cmdq_append(c, item);
+                    cmd_list_free(cmdlist);
+                }
             }
             cmdq_free_state(state);
 
@@ -601,6 +779,49 @@ pub unsafe fn control_all_done(c: *mut client) -> i32 {
             return 0;
         }
         (EVBUFFER_LENGTH((*(*cs).write_event).output) == 0) as i32
+    }
+}
+
+/// Wait for the terminal to send an empty line or close, used by a control client after printing
+/// %exit so a wrapping terminal (such as iTerm2) can finish reading.
+pub unsafe fn control_wait_exit(fd: i32) {
+    unsafe {
+        let evb = evbuffer_new();
+        if evb.is_null() {
+            fatalx("out of memory");
+        }
+
+        loop {
+            let line = evbuffer_readln(evb, null_mut(), evbuffer_eol_style::EVBUFFER_EOL_LF);
+            if !line.is_null() {
+                let empty = *line == b'\0';
+                free_(line);
+                if empty {
+                    break;
+                }
+                continue; // drain buffered lines first
+            }
+
+            let mut pfd: libc::pollfd = zeroed();
+            pfd.fd = fd;
+            pfd.events = libc::POLLIN;
+            if libc::poll(&raw mut pfd, 1, -1) == -1 {
+                if errno!() == EINTR {
+                    continue;
+                }
+                break;
+            }
+
+            let n = evbuffer_read(evb, fd, -1);
+            if n == 0 {
+                break;
+            }
+            if n == -1 && errno!() != EAGAIN && errno!() != EINTR {
+                break;
+            }
+        }
+
+        evbuffer_free(evb);
     }
 }
 
@@ -656,12 +877,19 @@ pub unsafe fn control_append_data(
         if new_size < size {
             fatalx_!("not enough data: {} < {}", new_size, size);
         }
-        for i in 0..size {
+        let mut i = 0;
+        while i < size {
             if *new_data.add(i) < b' ' || *new_data.add(i) == b'\\' {
                 evbuffer_add_printf!(message, "\\{:03o}", *new_data.add(i) as i32);
             } else {
-                evbuffer_add_printf!(message, "{}", *new_data.add(i) as char);
+                // Add a run of printable bytes in one call.
+                let start = i;
+                while i + 1 < size && *new_data.add(i + 1) >= b' ' && *new_data.add(i + 1) != b'\\' {
+                    i += 1;
+                }
+                evbuffer_add(message, new_data.add(start).cast(), i - start + 1);
             }
+            i += 1;
         }
         window_pane_update_used_data(wp, &raw mut (*cp).offset, size);
         message
@@ -673,10 +901,9 @@ pub unsafe fn control_write_data(c: *mut client, message: *mut evbuffer) {
         let cs = (*c).control_state;
 
         log_debug!(
-            "control_write_data: {0}: {2:1$}",
+            "control_write_data: {}: {}",
             _s((*c).name),
-            EVBUFFER_LENGTH(message),
-            _s(EVBUFFER_DATA(message).cast::<u8>()),
+            evbuffer_to_string(message),
         );
 
         evbuffer_add(message, c!("\n").cast(), 1);
@@ -806,6 +1033,49 @@ pub unsafe extern "C-unwind" fn control_write_callback(
     }
 }
 
+/// Write a subscription change.
+unsafe fn control_sub_change(change: *mut monitor_change, _data: *mut c_void) {
+    unsafe {
+        let c = (*change).c;
+        let s = (*change).s;
+        let wl = (*change).wl;
+        let wp = (*change).wp;
+
+        if !wp.is_null() {
+            let w = (*wp).window;
+            control_notify_write!(
+                c,
+                "%subscription-changed {} ${} @{} {} %{} : {}",
+                _s((*change).name),
+                (*s).id,
+                (*w).id,
+                (*wl).idx,
+                (*wp).id,
+                _s((*change).value),
+            );
+        } else if !wl.is_null() {
+            let w = (*wl).window;
+            control_notify_write!(
+                c,
+                "%subscription-changed {} ${} @{} {} - : {}",
+                _s((*change).name),
+                (*s).id,
+                (*w).id,
+                (*wl).idx,
+                _s((*change).value),
+            );
+        } else {
+            control_notify_write!(
+                c,
+                "%subscription-changed {} ${} - - - : {}",
+                _s((*change).name),
+                (*s).id,
+                _s((*change).value),
+            );
+        }
+    }
+}
+
 pub unsafe fn control_start(c: *mut client) {
     unsafe {
         if (*c).flags.intersects(client_flag::CONTROLCONTROL) {
@@ -819,9 +1089,11 @@ pub unsafe fn control_start(c: *mut client) {
         (*c).control_state = xcalloc_::<control_state>(1).as_ptr();
         let cs = (*c).control_state;
         rb_init(&raw mut (*cs).panes);
+        rb_init(&raw mut (*cs).windows);
         tailq_init(&raw mut (*cs).pending_list);
         tailq_init(&raw mut (*cs).all_blocks);
-        rb_init(&raw mut (*cs).subs);
+        tailq_init(&raw mut (*cs).deferred);
+        (*cs).subs = monitor_create_client(c, control_sub_change, null_mut());
 
         (*cs).read_event = bufferevent_new(
             (*c).fd,
@@ -873,332 +1145,97 @@ pub unsafe fn control_discard(c: *mut client) {
     }
 }
 
-pub unsafe fn control_stop(c: *mut client) {
+/// Discard all tmux-owned queued control blocks and stop writing.
+pub unsafe fn control_discard_all(c: *mut client) {
     unsafe {
         let cs = (*c).control_state;
-        if !(*c).flags.intersects(client_flag::CONTROLCONTROL) {
-            bufferevent_free((*cs).write_event);
-        }
-        bufferevent_free((*cs).read_event);
 
-        for csub in rb_foreach(&raw mut (*cs).subs).map(NonNull::as_ptr) {
-            control_free_sub(cs, csub);
-        }
-        if evtimer_initialized(&raw mut (*cs).subs_timer) {
-            evtimer_del(&raw mut (*cs).subs_timer);
-        }
-
+        control_discard(c);
         for cb in
             tailq_foreach::<_, discr_all_entry>(&raw mut (*cs).all_blocks).map(NonNull::as_ptr)
         {
             control_free_block(cs, cb);
         }
+        (*cs).queued_reply_bytes = 0;
+        bufferevent_disable((*cs).write_event, EV_WRITE);
+    }
+}
+
+pub unsafe fn control_stop(c: *mut client) {
+    unsafe {
+        let cs = (*c).control_state;
+        if cs.is_null() {
+            return;
+        }
+
+        monitor_destroy((*cs).subs);
+
+        for cl in tailq_foreach(&raw mut (*cs).deferred).map(NonNull::as_ptr) {
+            tailq_remove(&raw mut (*cs).deferred, cl);
+            free_((*cl).line);
+            free_(cl);
+        }
+
+        if !(*c).flags.intersects(client_flag::CONTROLCONTROL) {
+            bufferevent_free((*cs).write_event);
+        }
+        bufferevent_free((*cs).read_event);
+
+        // The panes list their blocks, so reset them before the blocks are freed.
         control_reset_offsets(c);
+        for cw in rb_foreach(&raw mut (*cs).windows).map(NonNull::as_ptr) {
+            rb_remove(&raw mut (*cs).windows, cw);
+            free_(cw);
+        }
+        for cb in
+            tailq_foreach::<_, discr_all_entry>(&raw mut (*cs).all_blocks).map(NonNull::as_ptr)
+        {
+            control_free_block(cs, cb);
+        }
 
         (*c).control_state = null_mut();
         free_(cs);
     }
 }
 
-pub unsafe fn control_check_subs_session(c: *mut client, csub: *mut control_sub) {
-    unsafe {
-        let s = (*c).session;
-
-        let ft = format_create_defaults(null_mut(), c, s, null_mut(), null_mut());
-        let value = format_expand(ft, (*csub).format);
-        format_free(ft);
-
-        if !(*csub).last.is_null() && libc::strcmp(value, (*csub).last) == 0 {
-            free_(value);
-            return;
-        }
-        control_write!(
-            c,
-            "%subscription-changed {} ${} - - - : {}",
-            _s((*csub).name),
-            (*s).id,
-            _s(value),
-        );
-        free_((*csub).last);
-        (*csub).last = value;
-    }
-}
-
-pub unsafe fn control_check_subs_pane(c: *mut client, csub: *mut control_sub) {
-    unsafe {
-        let s = (*c).session;
-        let mut find: control_sub_pane = zeroed(); //TODO uninit
-
-        let wp = window_pane_find_by_id((*csub).id);
-        if wp.is_null() || (*wp).fd == -1 {
-            return;
-        }
-        let w = (*wp).window;
-
-        for wl in tailq_foreach::<_, discr_wentry>(&raw mut (*w).winlinks).map(NonNull::as_ptr) {
-            if (*wl).session != s {
-                continue;
-            }
-
-            let ft = format_create_defaults(null_mut(), c, s, wl, wp);
-            let value = format_expand(ft, (*csub).format);
-            format_free(ft);
-
-            find.pane = (*wp).id;
-            find.idx = (*wl).idx as u32;
-
-            let mut csp = rb_find(&raw mut (*csub).panes, &raw mut find);
-            if csp.is_null() {
-                csp = xcalloc_::<control_sub_pane>(1).as_ptr();
-                (*csp).pane = (*wp).id;
-                (*csp).idx = (*wl).idx as u32;
-                rb_insert(&raw mut (*csub).panes, csp);
-            }
-
-            if !(*csp).last.is_null() && libc::strcmp(value, (*csp).last) == 0 {
-                free_(value);
-                continue;
-            }
-            control_write!(
-                c,
-                "%subscription-changed {} ${} @{} {} %{} : {}",
-                _s((*csub).name),
-                (*s).id,
-                (*w).id,
-                (*wl).idx,
-                (*wp).id,
-                _s(value),
-            );
-            free_((*csp).last);
-            (*csp).last = value;
-        }
-    }
-}
-
-pub unsafe fn control_check_subs_all_panes(c: *mut client, csub: *mut control_sub) {
-    unsafe {
-        let s = (*c).session;
-        let mut find: control_sub_pane = zeroed();
-
-        for wl in rb_foreach(&raw mut (*s).windows).map(NonNull::as_ptr) {
-            let w = (*wl).window;
-            for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
-                let ft = format_create_defaults(null_mut(), c, s, wl, wp);
-                let value = format_expand(ft, (*csub).format);
-                format_free(ft);
-
-                find.pane = (*wp).id;
-                find.idx = (*wl).idx as u32;
-
-                let mut csp = rb_find(&raw mut (*csub).panes, &raw mut find);
-                if csp.is_null() {
-                    csp = xcalloc_::<control_sub_pane>(1).as_ptr();
-                    (*csp).pane = (*wp).id;
-                    (*csp).idx = (*wl).idx as u32;
-                    rb_insert(&raw mut (*csub).panes, csp);
-                }
-
-                if !(*csp).last.is_null() && libc::strcmp(value, (*csp).last) == 0 {
-                    free_(value);
-                    continue;
-                }
-                control_write!(
-                    c,
-                    "%subscription-changed {} ${} @{} {} %{} : {}",
-                    _s((*csub).name),
-                    (*s).id,
-                    (*w).id,
-                    (*wl).idx,
-                    (*wp).id,
-                    _s(value),
-                );
-                free_((*csp).last);
-                (*csp).last = value;
-            }
-        }
-    }
-}
-
-pub unsafe fn control_check_subs_window(c: *mut client, csub: *mut control_sub) {
-    unsafe {
-        let s = (*c).session;
-        let mut find: control_sub_window = zeroed(); // TODO uninit
-
-        let w = window_find_by_id((*csub).id);
-        if w.is_null() {
-            return;
-        }
-
-        for wl in
-            tailq_foreach::<winlink, discr_wentry>(&raw mut (*w).winlinks).map(NonNull::as_ptr)
-        {
-            if (*wl).session != s {
-                continue;
-            }
-
-            let ft = format_create_defaults(null_mut(), c, s, wl, null_mut());
-            let value = format_expand(ft, (*csub).format);
-            format_free(ft);
-
-            find.window = (*w).id;
-            find.idx = (*wl).idx as u32;
-
-            let mut csw = rb_find(&raw mut (*csub).windows, &raw mut find);
-            if csw.is_null() {
-                csw = xcalloc_::<control_sub_window>(1).as_ptr();
-                (*csw).window = (*w).id;
-                (*csw).idx = (*wl).idx as u32;
-                rb_insert(&raw mut (*csub).windows, csw);
-            }
-
-            if !(*csw).last.is_null() && libc::strcmp(value, (*csw).last) == 0 {
-                free_(value);
-                continue;
-            }
-            control_write!(
-                c,
-                "%subscription-changed {} ${} @{} {} - : {}",
-                _s((*csub).name),
-                (*s).id,
-                (*w).id,
-                (*wl).idx,
-                _s(value),
-            );
-            free_((*csw).last);
-            (*csw).last = value;
-        }
-    }
-}
-
-pub unsafe fn control_check_subs_all_windows(c: *mut client, csub: *mut control_sub) {
-    unsafe {
-        let s = (*c).session;
-        let mut find: control_sub_window = zeroed();
-
-        for wl in rb_foreach(&raw mut (*s).windows).map(NonNull::as_ptr) {
-            let w = (*wl).window;
-
-            let ft = format_create_defaults(null_mut(), c, s, wl, null_mut());
-            let value = format_expand(ft, (*csub).format);
-            format_free(ft);
-
-            find.window = (*w).id;
-            find.idx = (*wl).idx as u32;
-
-            let mut csw = rb_find(&raw mut (*csub).windows, &raw mut find);
-            if csw.is_null() {
-                csw = xcalloc_::<control_sub_window>(1).as_ptr();
-                (*csw).window = (*w).id;
-                (*csw).idx = (*wl).idx as u32;
-                rb_insert(&raw mut (*csub).windows, csw);
-            }
-
-            if !(*csw).last.is_null() && libc::strcmp(value, (*csw).last) == 0 {
-                free_(value);
-                continue;
-            }
-            control_write!(
-                c,
-                "%subscription-changed {} ${} @{} {} - : {}",
-                _s((*csub).name),
-                (*s).id,
-                (*w).id,
-                (*wl).idx,
-                _s(value),
-            );
-            free_((*csw).last);
-            (*csw).last = value;
-        }
-    }
-}
-
-pub unsafe extern "C-unwind" fn control_check_subs_timer(
-    _fd: i32,
-    _events: i16,
-    c: NonNull<client>,
-) {
-    unsafe {
-        let c: *mut client = c.as_ptr();
-        let cs = (*c).control_state;
-        let mut tv = timeval {
-            tv_sec: 1,
-            tv_usec: 0,
-        };
-
-        log_debug!("{}: timer fired", "control_check_subs_timer");
-        evtimer_add(&raw mut (*cs).subs_timer, &raw mut tv);
-
-        for csub in rb_foreach(&raw mut (*cs).subs).map(NonNull::as_ptr) {
-            match (*csub).type_ {
-                control_sub_type::CONTROL_SUB_SESSION => control_check_subs_session(c, csub),
-                control_sub_type::CONTROL_SUB_PANE => control_check_subs_pane(c, csub),
-                control_sub_type::CONTROL_SUB_ALL_PANES => control_check_subs_all_panes(c, csub),
-                control_sub_type::CONTROL_SUB_WINDOW => control_check_subs_window(c, csub),
-                control_sub_type::CONTROL_SUB_ALL_WINDOWS => {
-                    control_check_subs_all_windows(c, csub);
-                }
-            }
-        }
-    }
-}
-
+/// Add a subscription.
 pub unsafe fn control_add_sub(
     c: *mut client,
     name: *mut u8,
-    type_: control_sub_type,
+    type_: monitor_type,
     id: i32,
     format: *const u8,
 ) {
     unsafe {
         let cs = (*c).control_state;
-        let tv = timeval {
-            tv_sec: 1,
-            tv_usec: 0,
-        };
 
-        let mut find: control_sub = zeroed();
-
-        find.name = name.cast();
-        let mut csub = rb_find(&raw mut (*cs).subs, &raw mut find);
-        if !csub.is_null() {
-            control_free_sub(cs, csub);
-        }
-
-        csub = xcalloc_::<control_sub>(1).as_ptr();
-        (*csub).name = xstrdup(name).as_ptr();
-        (*csub).type_ = type_;
-        (*csub).id = id as u32;
-        (*csub).format = xstrdup(format).as_ptr();
-        rb_insert(&raw mut (*cs).subs, csub);
-
-        rb_init(&raw mut (*csub).panes);
-        rb_init(&raw mut (*csub).windows);
-
-        if !evtimer_initialized(&raw mut (*cs).subs_timer) {
-            evtimer_set(
-                &raw mut (*cs).subs_timer,
-                control_check_subs_timer,
-                NonNull::new(c).unwrap(),
-            );
-        }
-        if evtimer_pending(&raw mut (*cs).subs_timer, null_mut()) == 0 {
-            evtimer_add(&raw mut (*cs).subs_timer, &tv);
-        }
+        monitor_add((*cs).subs, name, type_, id, format, MONITOR_NOTIFY_INITIAL);
     }
 }
 
+/// Remove a subscription.
 pub unsafe fn control_remove_sub(c: *mut client, name: *mut u8) {
     unsafe {
         let cs = (*c).control_state;
 
-        let mut find: control_sub = zeroed();
-        find.name = name.cast();
-        let csub = rb_find(&raw mut (*cs).subs, &raw mut find);
-        if !csub.is_null() {
-            control_free_sub(cs, csub);
-        }
-        if rb_empty(&raw mut (*cs).subs) {
-            evtimer_del(&raw mut (*cs).subs_timer);
+        monitor_remove((*cs).subs, name);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A control client that is stopped before control_start made its state (it was lost while
+    // identifying) has no control_state: stopping it does nothing.
+    #[test]
+    fn control_stop_without_state() {
+        // SAFETY: a zeroed client has no state, no peer and no events.
+        unsafe {
+            let mut c: client = zeroed();
+            c.flags = client_flag::CONTROL;
+            control_stop(&raw mut c);
+            assert!(c.control_state.is_null());
         }
     }
 }

@@ -17,16 +17,67 @@ use crate::*;
 
 // Option handling; each option has a name, type and value and is stored in a red-black tree.
 
+/// An item of an array option. The key is a string; a key that is a number is kept in its
+/// plain form ("007" is "7"), sorts before the other keys and by its value.
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct options_array_item {
-    pub index: u32,
+    /// A C string made from a `&str`, so it is valid UTF-8.
+    pub key: *mut u8,
     pub value: options_value,
     pub entry: rb_entry<options_array_item>,
 }
 
+impl options_array_item {
+    unsafe fn key(&self) -> &str {
+        unsafe { std::str::from_utf8_unchecked(CStr::from_ptr(self.key.cast()).to_bytes()) }
+    }
+}
+
+/// What an array key is.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+enum options_array_key_kind {
+    /// A number that fits an unsigned int.
+    Number(u32),
+    /// Any other text.
+    Text,
+    /// Not a key: empty, or a number that is too large.
+    Invalid,
+}
+
+fn options_array_key_to_number(key: &str) -> options_array_key_kind {
+    if key.is_empty() {
+        return options_array_key_kind::Invalid;
+    }
+    if !key.bytes().all(|b| b.is_ascii_digit()) {
+        return options_array_key_kind::Text;
+    }
+    match key.parse::<u32>() {
+        Ok(n) => options_array_key_kind::Number(n),
+        Err(_) => options_array_key_kind::Invalid,
+    }
+}
+
+/// The key as it is stored: a number without leading zeros. None if it is not a key.
+fn options_array_correct_key(key: &str) -> Option<String> {
+    match options_array_key_to_number(key) {
+        options_array_key_kind::Invalid => None,
+        options_array_key_kind::Number(n) => Some(n.to_string()),
+        options_array_key_kind::Text => Some(key.to_string()),
+    }
+}
+
 fn options_array_cmp(a1: &options_array_item, a2: &options_array_item) -> cmp::Ordering {
-    a1.index.cmp(&a2.index)
+    use options_array_key_kind::Number;
+
+    // SAFETY: the keys are C strings made from a &str.
+    let (k1, k2) = unsafe { (a1.key(), a2.key()) };
+    match (options_array_key_to_number(k1), options_array_key_to_number(k2)) {
+        (Number(i1), Number(i2)) => i1.cmp(&i2),
+        (Number(_), _) => cmp::Ordering::Less,
+        (_, Number(_)) => cmp::Ordering::Greater,
+        _ => k1.cmp(k2),
+    }
 }
 RB_GENERATE!(
     options_array,
@@ -44,6 +95,9 @@ pub struct options_entry {
     value: options_value,
     cached: i32,
     style: style,
+    monitor_data: *mut hooks_monitor,
+    fire_count: u32,
+    fire_time: time_t,
     entry: rb_entry<options_entry>,
 }
 
@@ -345,7 +399,7 @@ pub unsafe fn options_default(
             while !(*(*oe).default_arr.add(i)).is_null() {
                 _ = options_array_set(
                     o,
-                    i as u32,
+                    &i.to_string(),
                     Some(&cstr_to_str(*(*oe).default_arr.add(i))),
                     false,
                 );
@@ -357,6 +411,12 @@ pub unsafe fn options_default(
         match (*oe).type_ {
             options_table_type::OPTIONS_TABLE_STRING => {
                 (*ov).string = xstrdup___((*oe).default_str);
+            }
+            options_table_type::OPTIONS_TABLE_COMMAND => {
+                match cmd_parse_from_string((*oe).default_str.unwrap_or_default(), None) {
+                    Err(error) => free_(error),
+                    Ok(cmdlist) => (*ov).cmdlist = cmdlist,
+                }
             }
             _ => {
                 (*ov).number = (*oe).default_num;
@@ -413,6 +473,9 @@ unsafe fn options_add(oo: *mut options, name: &str) -> *mut options_entry {
                 value: options_value {number: 0},
                 cached: 0,
                 style: zeroed(),
+                monitor_data: null_mut(),
+                fire_count: 0,
+                fire_time: 0,
                 entry: rb_entry::default(),
             }
         ));
@@ -431,6 +494,9 @@ unsafe fn options_remove(o: *mut options_entry) {
         } else {
             options_value_free(o, &mut (*o).value);
         }
+        if !(*o).monitor_data.is_null() {
+            hooks_monitor_free((*o).monitor_data);
+        }
         rb_remove(&mut (*oo).tree, o);
         (*o).name = Cow::Borrowed("");
         free_(o);
@@ -445,24 +511,56 @@ pub unsafe fn options_owner(o: *mut options_entry) -> *mut options {
     unsafe { (*o).owner }
 }
 
+pub unsafe fn options_get_monitor_data(o: *mut options_entry) -> *mut hooks_monitor {
+    unsafe { (*o).monitor_data }
+}
+
+pub unsafe fn options_set_monitor_data(o: *mut options_entry, data: *mut hooks_monitor) {
+    unsafe {
+        (*o).monitor_data = data;
+    }
+}
+
+/// Count a hook as fired now.
+pub unsafe fn options_hook_fired(o: *mut options_entry) {
+    unsafe {
+        (*o).fire_count = (*o).fire_count.wrapping_add(1);
+        (*o).fire_time = CURRENT_TIME;
+    }
+}
+
+pub unsafe fn options_get_fire_count(o: *mut options_entry) -> u32 {
+    unsafe { (*o).fire_count }
+}
+
+pub unsafe fn options_get_fire_time(o: *mut options_entry) -> time_t {
+    unsafe { (*o).fire_time }
+}
+
 pub unsafe fn options_table_entry(o: *mut options_entry) -> *const options_table_entry {
     unsafe { (*o).tableentry }
 }
 
-unsafe fn options_array_item(o: *mut options_entry, idx: c_uint) -> *mut options_array_item {
+/// Find an item by its key, which has to be a key as it is stored (see
+/// `options_array_correct_key`).
+unsafe fn options_array_item(o: *mut options_entry, key: &str) -> *mut options_array_item {
     unsafe {
+        let key = xstrdup__(key);
         let mut a = options_array_item {
-            index: idx,
-            ..zeroed() // TODO use uninit
+            key,
+            value: options_value { number: 0 },
+            entry: rb_entry::default(),
         };
-        rb_find(&raw mut (*o).value.array, &raw mut a)
+        let found = rb_find(&raw mut (*o).value.array, &raw mut a);
+        free_(key);
+        found
     }
 }
 
-unsafe fn options_array_new(o: *mut options_entry, idx: c_uint) -> *mut options_array_item {
+unsafe fn options_array_new(o: *mut options_entry, key: &str) -> *mut options_array_item {
     unsafe {
         let a = xcalloc1::<options_array_item>() as *mut options_array_item;
-        (*a).index = idx;
+        (*a).key = xstrdup__(key);
         rb_insert(&mut (*o).value.array, a);
         a
     }
@@ -472,6 +570,7 @@ unsafe fn options_array_free(o: *mut options_entry, a: *mut options_array_item) 
     unsafe {
         options_value_free(o, &mut (*a).value);
         rb_remove(&mut (*o).value.array, a);
+        free_((*a).key);
         free_(a);
     }
 }
@@ -491,12 +590,16 @@ pub unsafe fn options_array_clear(o: *mut options_entry) {
     }
 }
 
-pub unsafe fn options_array_get(o: *mut options_entry, idx: u32) -> *mut options_value {
+/// The value of the item with this key (a key may be a number with leading zeros), or null.
+pub unsafe fn options_array_get(o: *mut options_entry, key: &str) -> *mut options_value {
     unsafe {
         if !options_is_array(o) {
             return null_mut();
         }
-        let a = options_array_item(o, idx);
+        let Some(key) = options_array_correct_key(key) else {
+            return null_mut();
+        };
+        let a = options_array_item(o, &key);
         if a.is_null() {
             return null_mut();
         }
@@ -504,9 +607,14 @@ pub unsafe fn options_array_get(o: *mut options_entry, idx: u32) -> *mut options
     }
 }
 
+/// The value of the item with a numeric key, or null.
+pub unsafe fn options_array_get_index(o: *mut options_entry, idx: u32) -> *mut options_value {
+    unsafe { options_array_get(o, &idx.to_string()) }
+}
+
 pub unsafe fn options_array_set(
     o: *mut options_entry,
-    idx: u32,
+    key: &str,
     value: Option<&str>,
     append: bool,
 ) -> Result<(), CString> {
@@ -515,8 +623,13 @@ pub unsafe fn options_array_set(
             return Err(CString::new("not an array").unwrap());
         }
 
+        let Some(new_key) = options_array_correct_key(key) else {
+            return Err(CString::new(format!("bad array key: {key}")).unwrap_or_default());
+        };
+        let key = new_key.as_str();
+
         let Some(value) = value else {
-            let a = options_array_item(o, idx);
+            let a = options_array_item(o, key);
             if !a.is_null() {
                 options_array_free(o, a);
             }
@@ -531,9 +644,9 @@ pub unsafe fn options_array_set(
                 Ok(cmdlist) => cmdlist,
             };
 
-            let mut a = options_array_item(o, idx);
+            let mut a = options_array_item(o, key);
             if a.is_null() {
-                a = options_array_new(o, idx);
+                a = options_array_new(o, key);
             } else {
                 options_value_free(o, &raw mut (*a).value);
             }
@@ -542,7 +655,7 @@ pub unsafe fn options_array_set(
         }
 
         if OPTIONS_IS_STRING(o) {
-            let mut a = options_array_item(o, idx);
+            let mut a = options_array_item(o, key);
             let new = if !a.is_null() && append {
                 format_nul!("{}{}", _s((*a).value.string), value)
             } else {
@@ -550,7 +663,7 @@ pub unsafe fn options_array_set(
             };
 
             if a.is_null() {
-                a = options_array_new(o, idx);
+                a = options_array_new(o, key);
             } else {
                 options_value_free(o, &mut (*a).value);
             }
@@ -565,9 +678,9 @@ pub unsafe fn options_array_set(
             if number == -1 {
                 return Err(CString::new(format!("bad colour: {value}")).unwrap());
             }
-            let mut a = options_array_item(o, idx);
+            let mut a = options_array_item(o, key);
             if a.is_null() {
-                a = options_array_new(o, idx);
+                a = options_array_new(o, key);
             } else {
                 options_value_free(o, &raw mut (*a).value);
             }
@@ -576,6 +689,20 @@ pub unsafe fn options_array_set(
         }
 
         Err(CString::new("wrong array type").unwrap())
+    }
+}
+
+/// The first number that is not the key of an item, or `u32::MAX` if there is none.
+unsafe fn options_array_free_index(o: *mut options_entry) -> u32 {
+    unsafe {
+        let mut i = 0;
+        while i < u32::MAX {
+            if options_array_item(o, &i.to_string()).is_null() {
+                break;
+            }
+            i += 1;
+        }
+        i
     }
 }
 
@@ -590,14 +717,8 @@ pub unsafe fn options_array_assign(o: *mut options_entry, s: &str) -> Result<(),
             if s.is_empty() {
                 return Ok(());
             }
-            let mut i = 0;
-            while i < u32::MAX {
-                if options_array_item(o, i).is_null() {
-                    break;
-                }
-                i += 1;
-            }
-            return options_array_set(o, i, Some(s), false);
+            let i = options_array_free_index(o);
+            return options_array_set(o, &i.to_string(), Some(s), false);
         }
 
         if s.is_empty() {
@@ -610,17 +731,13 @@ pub unsafe fn options_array_assign(o: *mut options_entry, s: &str) -> Result<(),
             if *next == 0 {
                 continue;
             }
-            let mut i = 0;
-            while i < u32::MAX {
-                if options_array_item(o, i).is_null() {
-                    break;
-                }
-                i += 1;
-            }
+            let i = options_array_free_index(o);
             if i == u32::MAX {
                 break;
             }
-            if let Err(cause) = options_array_set(o, i, Some(&cstr_to_str(next)), false) {
+            if let Err(cause) =
+                options_array_set(o, &i.to_string(), Some(&cstr_to_str(next)), false)
+            {
                 free_(copy);
                 return Err(cause);
             }
@@ -643,8 +760,8 @@ pub unsafe fn options_array_next(a: *mut options_array_item) -> *mut options_arr
     unsafe { rb_next(a) }
 }
 
-pub unsafe fn options_array_item_index(a: *mut options_array_item) -> u32 {
-    unsafe { (*a).index }
+pub unsafe fn options_array_item_key<'a>(a: *mut options_array_item) -> &'a str {
+    unsafe { (*a).key() }
 }
 
 pub unsafe fn options_array_item_value(a: *mut options_array_item) -> *mut options_value {
@@ -659,10 +776,10 @@ pub unsafe fn options_is_string(o: *mut options_entry) -> bool {
     unsafe { OPTIONS_IS_STRING(o) }
 }
 
-pub unsafe fn options_to_string(o: *mut options_entry, idx: i32, numeric: i32) -> *mut u8 {
+pub unsafe fn options_to_string(o: *mut options_entry, key: Option<&str>, numeric: i32) -> *mut u8 {
     unsafe {
         if OPTIONS_IS_ARRAY(o) {
-            if idx == -1 {
+            let Some(key) = key else {
                 let mut result = null_mut();
                 let mut last: *mut u8 = null_mut();
 
@@ -691,9 +808,12 @@ pub unsafe fn options_to_string(o: *mut options_entry, idx: i32, numeric: i32) -
                     return xstrdup(c!("")).as_ptr();
                 }
                 return result;
-            }
+            };
 
-            let a = options_array_item(o, idx as u32);
+            let Some(key) = options_array_correct_key(key) else {
+                return xstrdup(c!("")).as_ptr();
+            };
+            let a = options_array_item(o, &key);
             if a.is_null() {
                 return xstrdup(c!("")).as_ptr();
             }
@@ -704,57 +824,65 @@ pub unsafe fn options_to_string(o: *mut options_entry, idx: i32, numeric: i32) -
     }
 }
 
-pub fn options_parse(name: &str) -> Option<(String, i32)> {
+/// Split an option name into the name and the key of an array item: `name[key]`. The key is in
+/// its stored form (see `options_array_correct_key`). None if the name is empty or the brackets
+/// or the key are not valid.
+pub fn options_parse(name: &str) -> Option<(String, Option<String>)> {
     if name.is_empty() {
         return None;
     }
 
-    let mut copy = name.to_string();
-
-    let Some(cp) = copy.find('[') else {
-        return Some((copy, -1));
+    let Some(cp) = name.find('[') else {
+        return Some((name.to_string(), None));
     };
 
-    let end = copy[cp+1..].find(']').map(|end| end + cp + 1)?;
+    let end = name[cp + 1..].find(']').map(|end| end + cp + 1)?;
 
-    if end != copy.len() - 1 || !copy.as_bytes()[end - 1].is_ascii_digit() {
+    if end != name.len() - 1 || end == cp + 1 {
         return None;
     }
 
-    let Ok(parsed_idx) = copy[cp+1..end].parse::<i32>() else {
-        return None;
-    };
-
-    copy.truncate(cp);
-    Some((copy, parsed_idx))
+    let key = options_array_correct_key(&name[cp + 1..end])?;
+    Some((name[..cp].to_string(), Some(key)))
 }
 
+/// Get the option of a name with a key. The key is None if the name has none, or if there is no
+/// option.
 pub unsafe fn options_parse_get(
     oo: *mut options,
     s: &str,
-    idx: *mut i32,
+    array_key: &mut Option<String>,
     only: i32,
 ) -> *mut options_entry {
     unsafe {
-        let Some((name, idx_value)) = options_parse(s) else {
+        *array_key = None;
+        let Some((name, key)) = options_parse(s) else {
             return null_mut();
         };
-        *idx = idx_value;
 
-        if only != 0 {
+        let o = if only != 0 {
             options_get_only(oo, &name)
         } else {
             options_get(&mut *oo, &name)
+        };
+        if !o.is_null() {
+            *array_key = key;
         }
+        o
     }
 }
 
-pub unsafe fn options_match(s: &str, idx: *mut i32, ambiguous: *mut i32) -> Option<String> {
+pub unsafe fn options_match(
+    s: &str,
+    array_key: &mut Option<String>,
+    ambiguous: *mut i32,
+) -> Option<String> {
     unsafe {
-        let (parsed, idx_value) = options_parse(s)?;
-        *idx = idx_value;
+        *array_key = None;
+        let (parsed, key) = options_parse(s)?;
 
         if parsed.starts_with('@') {
+            *array_key = key;
             *ambiguous = 0;
             return Some(parsed);
         }
@@ -782,6 +910,7 @@ pub unsafe fn options_match(s: &str, idx: *mut i32, ambiguous: *mut i32) -> Opti
             return None;
         }
 
+        *array_key = key;
         Some((*found).name.to_string())
     }
 }
@@ -790,21 +919,25 @@ pub unsafe fn options_match(s: &str, idx: *mut i32, ambiguous: *mut i32) -> Opti
 unsafe fn options_match_get(
     oo: *mut options,
     s: &str,
-    idx: *mut i32,
+    array_key: &mut Option<String>,
     only: i32,
     ambiguous: *mut i32,
 ) -> *mut options_entry {
     unsafe {
-        let Some(name) = options_match(s, idx, ambiguous) else {
+        let Some(name) = options_match(s, array_key, ambiguous) else {
             return null_mut();
         };
 
         *ambiguous = 0;
-        if only != 0 {
+        let o = if only != 0 {
             options_get_only(oo, &name)
         } else {
             options_get(&mut *oo, &name)
+        };
+        if o.is_null() {
+            *array_key = None;
         }
+        o
     }
 }
 
@@ -831,6 +964,19 @@ pub unsafe fn options_get_string_(oo: *const options, name: &str) -> *const u8 {
             fatalx_!("option {name} is not a string");
         }
         (*o).value.string
+    }
+}
+
+pub unsafe fn options_get_command(oo: *mut options, name: &str) -> *const cmd_list {
+    unsafe {
+        let o = options_get(&mut *oo, name);
+        if o.is_null() {
+            fatalx_!("missing option {name}");
+        }
+        if !OPTIONS_IS_COMMAND(o) {
+            fatalx_!("option {name} is not a command");
+        }
+        (*o).value.cmdlist
     }
 }
 
@@ -955,6 +1101,35 @@ pub unsafe fn options_set_number(
             panic!("option {name} is not a number");
         }
         (*o).value.number = value;
+        o
+    }
+}
+
+pub unsafe fn options_set_command(
+    oo: *mut options,
+    name: &str,
+    value: *mut cmd_list,
+) -> *mut options_entry {
+    unsafe {
+        if name.starts_with('@') {
+            panic!("user option {name} must be a string");
+        }
+
+        let mut o = options_get_only(oo, name);
+        if o.is_null() {
+            o = options_default(oo, options_parent_table_entry(oo, name));
+            if o.is_null() {
+                return null_mut();
+            }
+        }
+
+        if !OPTIONS_IS_COMMAND(o) {
+            panic!("option {name} is not a command");
+        }
+        if !(*o).value.cmdlist.is_null() {
+            cmd_list_free((*o).value.cmdlist);
+        }
+        (*o).value.cmdlist = value;
         o
     }
 }
@@ -1125,19 +1300,28 @@ pub unsafe fn options_string_to_style(
             return &mut (*o).style;
         }
         let s = (*o).value.string;
+        let oe = (*o).tableentry;
+        let is_colour = !oe.is_null() && (*oe).flags & OPTIONS_TABLE_IS_COLOUR != 0;
         log_debug!("{}: {} is '{}'", _s(__func__), name, _s(s));
 
         style_set(&mut (*o).style, &GRID_DEFAULT_CELL);
-        (*o).cached = cstr_to_str(s).contains("#{") as i32;
+        (*o).cached = !cstr_to_str(s).contains("#{") as i32;
 
+        let parse = |text: *const u8| {
+            if is_colour {
+                style_parse_colour(&mut (*o).style, &GRID_DEFAULT_CELL, text)
+            } else {
+                style_parse(&mut (*o).style, &GRID_DEFAULT_CELL, text)
+            }
+        };
         if !ft.is_null() && (*o).cached == 0 {
             let expanded = format_expand(ft, s);
-            if style_parse(&mut (*o).style, &GRID_DEFAULT_CELL, expanded) != 0 {
-                free_(expanded);
+            let failed = parse(expanded);
+            free_(expanded);
+            if failed != 0 {
                 return null_mut();
             }
-            free_(expanded);
-        } else if style_parse(&mut (*o).style, &GRID_DEFAULT_CELL, s) != 0 {
+        } else if parse(s) != 0 {
             return null_mut();
         }
         &mut (*o).style
@@ -1166,6 +1350,12 @@ unsafe fn options_from_string_check(
         {
             return Err(CString::new(format!("invalid style: {}", _s(value))).unwrap());
         }
+        if ((*oe).flags & OPTIONS_TABLE_IS_COLOUR) != 0
+            && !cstr_to_str(value).contains("#{")
+            && style_parse_colour(&mut sy, &GRID_DEFAULT_CELL, value) != 0
+        {
+            return Err(CString::new(format!("invalid colour: {}", _s(value))).unwrap());
+        }
         Ok(())
     }
 }
@@ -1188,6 +1378,11 @@ unsafe fn options_from_string_flag(
         options_set_number(oo, name, flag as i64);
         Ok(())
     }
+}
+
+/// Find an entry in the options table by its exact name.
+pub fn options_search(name: &str) -> Option<&'static options_table_entry> {
+    OPTIONS_TABLE.iter().find(|oe| oe.name == name)
 }
 
 pub unsafe fn options_find_choice(
@@ -1309,10 +1504,24 @@ pub unsafe fn options_from_string(
                 return options_from_string_choice(oe, oo, name, value);
             }
 
-            options_table_type::OPTIONS_TABLE_COMMAND => {}
+            options_table_type::OPTIONS_TABLE_COMMAND => {
+                match cmd_parse_from_string(&cstr_to_str(value), None) {
+                    Err(error) => {
+                        let cause = if error.is_null() {
+                            CString::default()
+                        } else {
+                            CString::new(cstr_to_str(error).into_owned()).unwrap_or_default()
+                        };
+                        free_(error);
+                        Err(cause)
+                    }
+                    Ok(cmdlist) => {
+                        options_set_command(oo, name, cmdlist);
+                        Ok(())
+                    }
+                }
+            }
         }
-
-        Err(CString::new("").unwrap())
     }
 }
 
@@ -1320,6 +1529,16 @@ pub unsafe fn options_push_changes(name: &str) {
     let __func__ = c!("options_push_changes");
     unsafe {
         log_debug!("{}: {}", _s(__func__), name);
+
+        if name == "theme" || name.starts_with("dark-theme-") || name.starts_with("light-theme-") {
+            for loop_ in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+                server_client_update_theme_colours(loop_);
+                if (*loop_).tty.flags.intersects(tty_flags::TTY_OPENED) {
+                    tty_invalidate(&raw mut (*loop_).tty);
+                }
+                server_redraw_client(loop_);
+            }
+        }
 
         if name == "automatic-rename" {
             for w in rb_foreach(&raw mut WINDOWS).map(NonNull::as_ptr) {
@@ -1346,7 +1565,7 @@ pub unsafe fn options_push_changes(name: &str) {
 
         if name == "fill-character" {
             for w in rb_foreach(&raw mut WINDOWS) {
-                window_set_fill_character(w);
+                window_set_fill_cells(w.as_ptr());
             }
         }
 
@@ -1368,11 +1587,33 @@ pub unsafe fn options_push_changes(name: &str) {
             status_timer_start_all();
         }
 
+        if matches!(
+            name,
+            "status"
+                | "status-position"
+                | "pane-border-indicators"
+                | "pane-border-lines"
+                | "pane-border-status"
+                | "pane-scrollbars"
+                | "pane-scrollbars-timeout"
+                | "pane-scrollbars-position"
+                | "pane-scrollbars-style"
+        ) {
+            redraw_invalidate_all_scenes();
+        }
+
         if name == "monitor-silence" {
             alerts_reset_all();
         }
 
         if name == "window-style" || name == "window-active-style" {
+            for wp in rb_foreach(&raw mut ALL_WINDOW_PANES) {
+                (*wp.as_ptr()).flags |=
+                    window_pane_flags::PANE_STYLECHANGED | window_pane_flags::PANE_THEMECHANGED;
+            }
+        }
+
+        if name.starts_with('@') {
             for wp in rb_foreach(&raw mut ALL_WINDOW_PANES) {
                 (*wp.as_ptr()).flags |= window_pane_flags::PANE_STYLECHANGED;
             }
@@ -1384,12 +1625,43 @@ pub unsafe fn options_push_changes(name: &str) {
             }
         }
 
-        if name == "pane-border-status" {
+        if name == "pane-border-status"
+            || name == "pane-scrollbars"
+            || name == "pane-scrollbars-position"
+        {
+            for w in rb_foreach(&raw mut WINDOWS) {
+                (*w.as_ptr()).sb = options_get_number_((*w.as_ptr()).options, "pane-scrollbars") as i32;
+                (*w.as_ptr()).sb_pos = options_get_number_((*w.as_ptr()).options, "pane-scrollbars-position") as i32;
+                layout_fix_panes(w.as_ptr(), null_mut());
+            }
+        }
+
+        if name == "pane-scrollbars" {
+            for wp in rb_foreach(&raw mut ALL_WINDOW_PANES).map(NonNull::as_ptr) {
+                window_pane_scrollbar_hide(wp);
+            }
+        }
+
+        if name == "pane-scrollbars-style" {
+            for wp in rb_foreach(&raw mut ALL_WINDOW_PANES).map(NonNull::as_ptr) {
+                style_set_scrollbar_style_from_option(&raw mut (*wp).scrollbar_style, (*wp).options);
+            }
             for w in rb_foreach(&raw mut WINDOWS) {
                 layout_fix_panes(w.as_ptr(), null_mut());
             }
         }
 
+        if name == "codepoint-widths" {
+            utf8_update_width_cache();
+        }
+        if name == "input-buffer-size" {
+            input_set_buffer_size(options_get_number(GLOBAL_OPTIONS, name) as usize);
+        }
+        if name == "history-limit" {
+            for s in rb_foreach(&raw mut SESSIONS) {
+                session_update_history(s.as_ptr());
+            }
+        }
         for s in rb_foreach(&raw mut SESSIONS) {
             status_update_cache(s.as_ptr());
         }
@@ -1405,11 +1677,14 @@ pub unsafe fn options_push_changes(name: &str) {
 }
 
 // note one difference was that this function previously could avoid allocation on error
-pub unsafe fn options_remove_or_default(o: *mut options_entry, idx: i32) -> Result<(), CString> {
+pub unsafe fn options_remove_or_default(
+    o: *mut options_entry,
+    key: Option<&str>,
+) -> Result<(), CString> {
     unsafe {
         let oo = (*o).owner;
 
-        if idx == -1 {
+        let Some(key) = key else {
             if !(*o).tableentry.is_null()
                 && (oo == GLOBAL_OPTIONS || oo == GLOBAL_S_OPTIONS || oo == GLOBAL_W_OPTIONS)
             {
@@ -1417,9 +1692,74 @@ pub unsafe fn options_remove_or_default(o: *mut options_entry, idx: i32) -> Resu
             } else {
                 options_remove(o);
             }
-        } else {
-            options_array_set(o, idx as u32, None, false)?;
+            return Ok(());
+        };
+        options_array_set(o, key, None, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(key: &str) -> options_array_item {
+        options_array_item {
+            key: xstrdup__(key),
+            value: options_value { number: 0 },
+            entry: rb_entry::default(),
         }
-        Ok(())
+    }
+
+    fn order(k1: &str, k2: &str) -> cmp::Ordering {
+        options_array_cmp(&item(k1), &item(k2))
+    }
+
+    #[test]
+    fn keys_are_numbers_text_or_invalid() {
+        use options_array_key_kind::*;
+        assert_eq!(options_array_key_to_number("0"), Number(0));
+        assert_eq!(options_array_key_to_number("0042"), Number(42));
+        assert_eq!(options_array_key_to_number("4294967295"), Number(u32::MAX));
+        assert_eq!(options_array_key_to_number("4294967296"), Invalid);
+        assert_eq!(options_array_key_to_number(""), Invalid);
+        assert_eq!(options_array_key_to_number("zoom"), Text);
+        assert_eq!(options_array_key_to_number("1a"), Text);
+        assert_eq!(options_array_key_to_number("-1"), Text);
+    }
+
+    #[test]
+    fn numbers_are_stored_plain() {
+        assert_eq!(options_array_correct_key("007").as_deref(), Some("7"));
+        assert_eq!(options_array_correct_key("zoom").as_deref(), Some("zoom"));
+        assert_eq!(options_array_correct_key("99999999999"), None);
+        assert_eq!(options_array_correct_key(""), None);
+    }
+
+    #[test]
+    fn numbers_sort_first_and_by_value() {
+        assert_eq!(order("2", "10"), cmp::Ordering::Less);
+        assert_eq!(order("10", "2"), cmp::Ordering::Greater);
+        assert_eq!(order("10", "a"), cmp::Ordering::Less);
+        assert_eq!(order("a", "10"), cmp::Ordering::Greater);
+        assert_eq!(order("a", "b"), cmp::Ordering::Less);
+        assert_eq!(order("b", "b"), cmp::Ordering::Equal);
+    }
+
+    #[test]
+    fn name_and_key_are_split() {
+        assert_eq!(options_parse("status"), Some(("status".to_string(), None)));
+        assert_eq!(
+            options_parse("command-alias[zoom]"),
+            Some(("command-alias".to_string(), Some("zoom".to_string())))
+        );
+        assert_eq!(
+            options_parse("status-format[007]"),
+            Some(("status-format".to_string(), Some("7".to_string())))
+        );
+        assert_eq!(options_parse("a[]"), None);
+        assert_eq!(options_parse("a[b"), None);
+        assert_eq!(options_parse("a[b]c"), None);
+        assert_eq!(options_parse("a[99999999999]"), None);
+        assert_eq!(options_parse(""), None);
     }
 }

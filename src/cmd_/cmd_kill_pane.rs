@@ -18,8 +18,8 @@ pub static CMD_KILL_PANE_ENTRY: cmd_entry = cmd_entry {
     name: "kill-pane",
     alias: Some("killp"),
 
-    args: args_parse::new("at:", 0, 0, None),
-    usage: "[-a] [-t target-client]",
+    args: args_parse::new("af:t:", 0, 0, None),
+    usage: "[-a] [-f filter] [-t target-pane]",
 
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
 
@@ -32,26 +32,87 @@ unsafe fn cmd_kill_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
     unsafe {
         let args = cmd_get_args(self_);
         let target = cmdq_get_target(item);
+        let wp = (*target).wp;
+        let filter = args_get_(args, 'f');
+
+        if !filter.is_null() && !args_has(args, 'a') {
+            cmdq_error!(item, "-f only valid with -a");
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+
+        if args_has(args, 'a') {
+            return cmd_kill_pane_all(item, filter);
+        }
+
+        if wp.is_null() {
+            cmdq_error!(item, "no active pane to kill");
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+        server_kill_pane(wp);
+        cmd_retval::CMD_RETURN_NORMAL
+    }
+}
+
+/// Kill all panes except the target, or those of them for which `filter` is true.
+unsafe fn cmd_kill_pane_all(item: *mut cmdq_item, filter: *const u8) -> cmd_retval {
+    unsafe {
+        let target = cmdq_get_target(item);
+        let s = (*target).s;
         let wl = (*target).wl;
         let wp = (*target).wp;
 
-        if args_has(args, 'a') {
-            server_unzoom_window((*wl).window);
-            for loopwp in
-                tailq_foreach::<_, discr_entry>(&raw mut (*(*wl).window).panes).map(NonNull::as_ptr)
-            {
-                if loopwp == wp {
-                    continue;
-                }
-                server_client_remove_pane(loopwp);
-                layout_close_pane(loopwp);
-                window_remove_pane((*wl).window, loopwp);
+        server_unzoom_window((*wl).window);
+        for loopwp in
+            tailq_foreach::<_, discr_entry>(&raw mut (*(*wl).window).panes).map(NonNull::as_ptr)
+        {
+            if loopwp == wp {
+                continue;
             }
-            server_redraw_window((*wl).window);
-            return cmd_retval::CMD_RETURN_NORMAL;
+            if !cmd_kill_filter(item, s, wl, loopwp, filter) {
+                continue;
+            }
+            server_client_remove_pane(loopwp);
+            layout_close_pane(loopwp);
+            window_remove_pane((*wl).window, loopwp);
+        }
+        server_redraw_window((*wl).window);
+        cmd_retval::CMD_RETURN_NORMAL
+    }
+}
+
+/// True if there is no filter or the filter format is true for the session, window and pane (the
+/// window and pane may be null). C has one copy of this per kill command.
+pub unsafe fn cmd_kill_filter(
+    item: *mut cmdq_item,
+    s: *mut session,
+    wl: *mut winlink,
+    wp: *mut window_pane,
+    filter: *const u8,
+) -> bool {
+    unsafe {
+        if filter.is_null() {
+            return true;
         }
 
-        server_kill_pane(wp);
-        cmd_retval::CMD_RETURN_NORMAL
+        let ft = format_create(
+            cmdq_get_client(item),
+            item,
+            FORMAT_NONE,
+            format_flags::empty(),
+        );
+        format_defaults(
+            ft,
+            null_mut(),
+            NonNull::new(s),
+            NonNull::new(wl),
+            NonNull::new(wp),
+        );
+
+        let expanded = format_expand(ft, filter);
+        let flag = format_true(expanded);
+        free_(expanded);
+
+        format_free(ft);
+        flag
     }
 }

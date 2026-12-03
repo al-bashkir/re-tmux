@@ -40,11 +40,13 @@ unsafe fn cmd_rename_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
         let s = (*target).s;
 
         let tmp = format_single_from_target(item, args_string(args, 0));
-        let Some(newname) = session_check_name(tmp) else {
-            cmdq_error!(item, "invalid session: {}", _s(tmp));
+        if !check_name(tmp) {
+            cmdq_error!(item, "invalid session name: {}", _s(tmp));
             free_(tmp);
             return cmd_retval::CMD_RETURN_ERROR;
-        };
+        }
+        // check_name has seen it is valid UTF-8, so clean_name gives a name.
+        let newname = clean_name(tmp, false).unwrap_or_default();
         free_(tmp);
         if newname == (*s).name {
             return cmd_retval::CMD_RETURN_NORMAL;
@@ -54,12 +56,20 @@ unsafe fn cmd_rename_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
             return cmd_retval::CMD_RETURN_ERROR;
         }
 
+        let mut ep = event_payload_create();
+        let mut fs: cmd_find_state = zeroed();
+        cmd_find_from_session(&raw mut fs, s, cmd_find_flags::empty());
+        event_payload_set_target(&mut ep, &raw const fs);
+        event_payload_set_session(&mut ep, "session", s);
+        event_payload_set_string(&mut ep, "old_name", (*s).name.as_bytes());
+        event_payload_set_string(&mut ep, "new_name", newname.as_bytes());
+
         rb_remove(&raw mut SESSIONS, s);
         (*s).name = newname.into();
         rb_insert(&raw mut SESSIONS, s);
 
         server_status_session(s);
-        notify_session(c"session-renamed", s);
+        events_fire("session-renamed", ep);
     }
 
     cmd_retval::CMD_RETURN_NORMAL

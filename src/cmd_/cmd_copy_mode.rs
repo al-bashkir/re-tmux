@@ -18,13 +18,13 @@ pub static CMD_COPY_MODE_ENTRY: cmd_entry = cmd_entry {
     name: "copy-mode",
     alias: None,
 
-    args: args_parse::new("deHMs:t:uq", 0, 0, None),
-    usage: "[-deHMuq] [-s src-pane] [-t target-pane]",
+    args: args_parse::new("dekHMqSs:t:u", 0, 0, None),
+    usage: "[-dekHMqSu] [-s src-pane] [-t target-pane]",
 
     source: cmd_entry_flag::new(b's', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
 
-    flags: cmd_flag::CMD_AFTERHOOK,
+    flags: cmd_flag::CMD_AFTERHOOK.union(cmd_flag::CMD_READONLY),
     exec: cmd_copy_mode_exec,
 };
 
@@ -72,6 +72,7 @@ unsafe fn cmd_copy_mode_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
                 wp,
                 null_mut(),
                 &raw const WINDOW_CLOCK_MODE,
+                item,
                 null_mut(),
                 null_mut(),
             );
@@ -83,16 +84,41 @@ unsafe fn cmd_copy_mode_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
         } else {
             wp
         };
-        if window_pane_set_mode(wp, swp, &raw const WINDOW_COPY_MODE, null_mut(), args) == 0
-            && args_has(args, 'M')
-        {
-            window_copy_start_drag(c, &raw mut (*event).m);
+        let line_numbers = event.is_null() || !KEYC_IS_MOUSE((*event).key);
+        if window_pane_set_mode(wp, swp, &raw const WINDOW_COPY_MODE, item, null_mut(), args) == 0 {
+            window_copy_set_line_numbers(wp, line_numbers);
+            if args_has(args, 'M') {
+                window_copy_start_drag(c, &raw mut (*event).m);
+            }
+        } else {
+            window_copy_set_line_numbers(wp, line_numbers);
         }
         if args_has(args, 'u') {
             window_copy_pageup(wp, 0);
         }
         if args_has(args, 'd') {
             window_copy_pagedown(wp, 0, args_has(args, 'e'));
+        }
+        if args_has(args, 'S') {
+            // Without a client there is no slider position to follow.
+            if !c.is_null() {
+                let (mut tty_ox, mut tty_oy, mut tty_sx, mut tty_sy) = (0, 0, 0, 0);
+                tty_window_offset(
+                    &raw mut (*c).tty,
+                    &mut tty_ox,
+                    &mut tty_oy,
+                    &mut tty_sx,
+                    &mut tty_sy,
+                );
+                window_copy_scroll(
+                    wp,
+                    (*c).tty.mouse_slider_mpos,
+                    (*event).m.y,
+                    tty_oy,
+                    args_has(args, 'e'),
+                );
+            }
+            return cmd_retval::CMD_RETURN_NORMAL;
         }
 
         cmd_retval::CMD_RETURN_NORMAL

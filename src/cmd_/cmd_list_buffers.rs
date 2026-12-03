@@ -18,8 +18,8 @@ pub static CMD_LIST_BUFFERS_ENTRY: cmd_entry = cmd_entry {
     name: "list-buffers",
     alias: Some("lsb"),
 
-    args: args_parse::new("F:f:", 0, 0, None),
-    usage: "[-F format] [-f filter]",
+    args: args_parse::new("F:f:O:r", 0, 0, None),
+    usage: "[-F format] [-f filter] [-O order]",
 
     flags: cmd_flag::CMD_AFTERHOOK,
     exec: cmd_list_buffers_exec,
@@ -37,11 +37,11 @@ unsafe fn cmd_list_buffers_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         }
         let filter = args_get(args, b'f');
 
-        let mut pb = null_mut();
-        while {
-            pb = paste_walk(pb);
-            !pb.is_null()
-        } {
+        let Some(sort_crit) = sort_criteria_from_args_checked(args, item) else {
+            return cmd_retval::CMD_RETURN_ERROR;
+        };
+
+        for pb in sort_get_buffers(&sort_crit) {
             let ft = format_create(
                 cmdq_get_client(item),
                 item,

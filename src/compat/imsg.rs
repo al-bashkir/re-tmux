@@ -25,7 +25,8 @@ pub const IBUF_READ_SIZE: usize = 65535;
 pub const IMSG_HEADER_SIZE: usize = size_of::<imsg_hdr>();
 pub const MAX_IMSGSIZE: usize = 16384;
 
-const IMSGF_HASFD: u16 = 1; // this needs to be u16, i think, but it's u32 in auto generated header
+/// The high bit of len on the wire says the message carries an fd (as in tmux 3.8).
+const IMSG_FD_MARK: u32 = 0x8000_0000;
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -73,8 +74,7 @@ pub struct imsgbuf {
 #[derive(Debug, Copy, Clone)]
 pub struct imsg_hdr {
     pub type_: u32,
-    pub len: u16,
-    pub flags: u16,
+    pub len: u32,
     pub peerid: u32,
     pub pid: u32,
 }
@@ -215,7 +215,9 @@ pub unsafe fn imsg_get(imsgbuf: *mut imsgbuf, imsg: *mut imsg) -> isize {
             (*imsgbuf).r.buf.as_ptr() as *const c_void,
             size_of::<imsg_hdr>(),
         );
-        if ((*m).hdr.len as usize) < IMSG_HEADER_SIZE || (*m).hdr.len > MAX_IMSGSIZE as u16 {
+        let has_fd = (*m).hdr.len & IMSG_FD_MARK != 0;
+        (*m).hdr.len &= !IMSG_FD_MARK;
+        if ((*m).hdr.len as usize) < IMSG_HEADER_SIZE || (*m).hdr.len as usize > MAX_IMSGSIZE {
             errno!() = ERANGE;
             return -1;
         }
@@ -242,7 +244,7 @@ pub unsafe fn imsg_get(imsgbuf: *mut imsgbuf, imsg: *mut imsg) -> isize {
             (*m).data = ibuf_data((*m).buf);
         }
 
-        if (*m).hdr.flags & IMSGF_HASFD != 0 {
+        if has_fd {
             (*m).fd = imsg_dequeue_fd(imsgbuf);
         }
 
@@ -396,8 +398,7 @@ pub unsafe fn imsg_compose_ibuf(
 
             let mut hdr: imsg_hdr = imsg_hdr {
                 type_,
-                len: (ibuf_size(buf) + IMSG_HEADER_SIZE) as u16,
-                flags: 0,
+                len: (ibuf_size(buf) + IMSG_HEADER_SIZE) as u32,
                 peerid: id,
                 pid: if pid != 0 {
                     pid as u32
@@ -478,7 +479,6 @@ pub unsafe fn imsg_create(
 
         let hdr: imsg_hdr = imsg_hdr {
             type_,
-            flags: 0,
             peerid: id,
             pid: if pid != 0 {
                 pid as u32
@@ -514,11 +514,10 @@ pub unsafe fn imsg_close(imsgbuf: *mut imsgbuf, msg: *mut ibuf) {
     unsafe {
         let hdr: *mut imsg_hdr = (*msg).buf as *mut imsg_hdr;
 
-        (*hdr).flags &= !IMSGF_HASFD;
+        (*hdr).len = ibuf_size(msg) as u32;
         if ibuf_fd_avail(msg) != 0 {
-            (*hdr).flags |= IMSGF_HASFD;
+            (*hdr).len |= IMSG_FD_MARK;
         }
-        (*hdr).len = ibuf_size(msg) as u16;
 
         ibuf_close(&raw mut (*imsgbuf).w, msg);
     }
@@ -565,6 +564,120 @@ pub unsafe fn imsg_clear(imsgbuf: *mut imsgbuf) {
             fd != -1
         } {
             close(fd);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// tmux 3.8 marks a message that carries an fd with the high bit of len.
+    const FD_MARK: u32 = 0x8000_0000;
+
+    fn socketpair() -> [c_int; 2] {
+        let mut sv = [-1; 2];
+        let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) };
+        assert_eq!(rc, 0);
+        sv
+    }
+
+    fn devnull() -> c_int {
+        let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) };
+        assert_ne!(fd, -1);
+        fd
+    }
+
+    /// An imsgbuf in zeroed memory, as proc_add_peer gets it from xcalloc.
+    fn new_imsgbuf(fd: c_int) -> *mut imsgbuf {
+        let ibuf = Box::into_raw(Box::new(MaybeUninit::<imsgbuf>::zeroed())).cast::<imsgbuf>();
+        unsafe { imsg_init(ibuf, fd) };
+        ibuf
+    }
+
+    unsafe fn free_imsgbuf(ibuf: *mut imsgbuf) {
+        unsafe {
+            imsg_clear(ibuf);
+            close((*ibuf).fd);
+            drop(Box::from_raw(ibuf.cast::<MaybeUninit<imsgbuf>>()));
+        }
+    }
+
+    unsafe fn send_with_fd(sock: c_int, data: &[u8], fd: c_int) {
+        unsafe {
+            let mut iov = iovec {
+                iov_base: data.as_ptr() as *mut c_void,
+                iov_len: data.len(),
+            };
+            let mut cbuf = [0u64; 4];
+            let mut msg: msghdr = core::mem::zeroed();
+            msg.msg_iov = &raw mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = cbuf.as_mut_ptr().cast();
+            msg.msg_controllen = CMSG_SPACE(size_of::<c_int>() as u32) as _;
+            let cmsg = CMSG_FIRSTHDR(&raw const msg);
+            (*cmsg).cmsg_len = libc::CMSG_LEN(size_of::<c_int>() as u32) as _;
+            (*cmsg).cmsg_level = SOL_SOCKET;
+            (*cmsg).cmsg_type = SCM_RIGHTS;
+            *CMSG_DATA(cmsg).cast::<c_int>() = fd;
+            assert_eq!(libc::sendmsg(sock, &raw const msg, 0), data.len() as isize);
+            close(fd);
+        }
+    }
+
+    #[test]
+    fn the_len_of_a_message_with_an_fd_has_the_fd_mark() {
+        unsafe {
+            let sv = socketpair();
+            let ibuf = new_imsgbuf(sv[0]);
+            let data = 7u32;
+            let p = (&raw const data).cast();
+            assert_eq!(imsg_compose(ibuf, 104, 8, 0, devnull(), p, 4), 1);
+            assert_eq!(imsg_compose(ibuf, 200, 8, 0, -1, p, 4), 1);
+            assert_eq!(imsg_flush(ibuf), 0);
+
+            let mut wire = [0u8; 40];
+            let mut got = 0;
+            while got < wire.len() {
+                let n = libc::read(sv[1], wire[got..].as_mut_ptr().cast(), wire.len() - got);
+                assert!(n > 0);
+                got += n as usize;
+            }
+            let len = |at: usize| u32::from_ne_bytes(wire[at + 4..at + 8].try_into().unwrap());
+            assert_eq!(len(0), FD_MARK | 20);
+            assert_eq!(len(20), 20);
+
+            free_imsgbuf(ibuf);
+            close(sv[1]);
+        }
+    }
+
+    /// A message from tmux 3.8 with the fd mark gets the fd sent with it, and len
+    /// without the mark.
+    #[test]
+    fn a_message_with_the_fd_mark_gets_its_fd() {
+        unsafe {
+            let sv = socketpair();
+            let mut wire = [0u8; 20];
+            for (i, v) in [104, FD_MARK | 20, 8, 1, 7].into_iter().enumerate() {
+                wire[i * 4..i * 4 + 4].copy_from_slice(&u32::to_ne_bytes(v));
+            }
+            send_with_fd(sv[1], &wire, devnull());
+
+            let ibuf = new_imsgbuf(sv[0]);
+            assert!(imsg_read(ibuf) > 0);
+            let mut m = MaybeUninit::<imsg>::zeroed();
+            let m = m.as_mut_ptr();
+            assert_eq!(imsg_get(ibuf, m), 20);
+            assert_eq!((*m).hdr.len, 20);
+            assert_eq!(imsg_get_len(m), 4);
+            let fd = imsg_get_fd(m);
+            assert_ne!(fd, -1);
+            close(fd);
+            imsg_free(m);
+
+            free_imsgbuf(ibuf);
+            close(sv[1]);
         }
     }
 }

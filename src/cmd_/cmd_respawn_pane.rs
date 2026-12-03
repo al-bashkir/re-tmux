@@ -18,8 +18,8 @@ pub static CMD_RESPAWN_PANE_ENTRY: cmd_entry = cmd_entry {
     name: "respawn-pane",
     alias: Some("respawnp"),
 
-    args: args_parse::new("c:e:kt:", 0, -1, None),
-    usage: "[-k] [-c start-directory] [-e environment] [-t target-pane] [shell-command]",
+    args: args_parse::new("c:e:Ekt:", 0, -1, None),
+    usage: "[-Ek] [-c start-directory] [-e environment] [-t target-pane] [shell-command [argument ...]]",
 
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
 
@@ -57,6 +57,9 @@ unsafe fn cmd_respawn_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         sc.cwd = args_get(args, b'c');
 
         sc.flags = SPAWN_RESPAWN;
+        if args_has(args, 'E') {
+            sc.flags |= SPAWN_EMPTY;
+        }
         if args_has(args, 'k') {
             sc.flags |= SPAWN_KILL;
         }
