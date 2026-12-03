@@ -862,7 +862,7 @@ pub unsafe fn format_cb_window_active_clients_list(ft: *mut format_tree) -> form
 /// Callback for `window_layout`.
 pub unsafe fn format_cb_window_layout(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let c = (*ft).c;
+        let c = (*ft).client;
         let w = (*ft).w;
 
         if w.is_null() {
@@ -896,7 +896,7 @@ unsafe fn format_layout_flags(c: *mut client) -> i32 {
 /// Callback for `window_visible_layout`.
 pub unsafe fn format_cb_window_visible_layout(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let c = (*ft).c;
+        let c = (*ft).client;
         let w = (*ft).w;
 
         if w.is_null() {
