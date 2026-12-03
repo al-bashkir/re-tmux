@@ -222,6 +222,9 @@ fn alerts_check_activity(w: &window) -> window_flag {
         for wl in tailq_foreach_const::<_, crate::discr_wentry>(&raw const w.winlinks)
             .map(NonNull::as_ptr)
         {
+            if (*wl).flags.intersects(winlink_flags::WINLINK_ACTIVITY) {
+                continue;
+            }
             let s = (*wl).session;
             if (*s).curw != wl || (*s).attached == 0 {
                 (*wl).flags |= winlink_flags::WINLINK_ACTIVITY;
