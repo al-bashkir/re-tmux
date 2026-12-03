@@ -29,8 +29,10 @@ $TMUX set-hook -g pane-exited \
 	'set -gF @st "#{hook_exit_status} #{hook_exit_success}"' || exit 1
 
 # The process closes its terminal first, so tmux sees the end of the output
-# before the process exits.
-$TMUX new-window -d -t keep 'exec 0<&- 1>&- 2>&-; sleep 1; exit 3' || exit 1
+# before the process exits. It ignores SIGHUP: the hangup of the terminal
+# would stop it at once (zsh keeps a descriptor of the terminal, bash does not).
+$TMUX new-window -d -t keep \
+	"trap '' HUP; exec 0<&- 1>&- 2>&-; sleep 1; exit 3" || exit 1
 sleep 0.5
 [ "$($TMUX list-windows -t keep | wc -l)" -eq 2 ] ||
 	fail "the pane was destroyed before its process exited"
