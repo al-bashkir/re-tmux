@@ -6218,16 +6218,14 @@ pub unsafe fn format_replace(
                         Err(_) => xstrdup(c!("")).as_ptr(),
                         Ok(nrep) => {
                             let left_bytes = CStr::from_ptr(left.cast()).to_bytes();
-                            let mut repeated = Vec::new();
-                            for _ in 0..nrep {
-                                if !format_check_time(es, None) {
-                                    free_(right);
-                                    free_(left);
-                                    break 'fail;
-                                }
-                                repeated.extend_from_slice(left_bytes);
+                            let n = left_bytes.len();
+                            if n != 0 && nrep as usize > (usize::MAX - 1) / n {
+                                format_log1!(es, __func__, "repeat is too long: {}", _s(copy));
+                                xstrdup(c!("")).as_ptr()
+                            } else {
+                                let repeated = left_bytes.repeat(nrep as usize);
+                                xstrndup(repeated.as_ptr(), repeated.len()).as_ptr()
                             }
-                            xstrndup(repeated.as_ptr(), repeated.len()).as_ptr()
                         }
                     };
                     free_(right);
