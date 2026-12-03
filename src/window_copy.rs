@@ -2382,6 +2382,66 @@ pub unsafe fn window_copy_cmd_selection_mode(
             (*data).selflag = selflag::SEL_WORD;
         } else if strcaseeq_(s, "line") || strcaseeq_(s, "l") {
             (*data).selflag = selflag::SEL_LINE;
+            if (*data).screen.sel.is_null() {
+                return window_copy_cmd_action::WINDOW_COPY_CMD_MOVE;
+            }
+
+            // Line selection normally starts with select-line, which sets up the reset positions
+            // used when the cursor changes direction. Do the same when changing an existing
+            // selection to line mode.
+            let (fx, fy) = if (*data).cursordrag == cursordrag::CURSORDRAG_SEL {
+                ((*data).endselx, (*data).endsely)
+            } else {
+                ((*data).selx, (*data).sely)
+            };
+
+            let mut sx = (*data).selx;
+            let mut sy = (*data).sely;
+            let mut ex = (*data).endselx;
+            let mut ey = (*data).endsely;
+            if ey < sy || (ey == sy && ex < sx) {
+                std::mem::swap(&mut sx, &mut ex);
+                std::mem::swap(&mut sy, &mut ey);
+            }
+            let mut gr: grid_reader = zeroed();
+            grid_reader_start(&raw mut gr, (*(*data).backing).grid, sx, sy);
+            grid_reader_cursor_start_of_line(&raw mut gr, 1);
+            grid_reader_get_cursor(&raw mut gr, &raw mut sx, &raw mut sy);
+            grid_reader_start(&raw mut gr, (*(*data).backing).grid, ex, ey);
+            grid_reader_cursor_end_of_line(&raw mut gr, 1, 0);
+            grid_reader_get_cursor(&raw mut gr, &raw mut ex, &raw mut ey);
+
+            (*data).rectflag = false;
+            (*data).selx = sx;
+            (*data).selrx = sx;
+            (*data).sely = sy;
+            (*data).selry = sy;
+            (*data).endselx = ex;
+            (*data).endselrx = ex;
+            (*data).endsely = ey;
+            (*data).endselry = ey;
+
+            let x = (*data).cx;
+            let y = screen_hsize((*data).backing) + (*data).cy - (*data).oy;
+            (*data).dx = fx;
+            (*data).dy = fy;
+            if (*data).cursordrag != cursordrag::CURSORDRAG_NONE && (y < fy || (y == fy && x < fx))
+            {
+                (*data).lineflag = line_sel::LINE_SEL_RIGHT_LEFT;
+                (*data).cursordrag = cursordrag::CURSORDRAG_SEL;
+                window_copy_scroll_to(wme, sx, sy, true);
+            } else {
+                (*data).lineflag = line_sel::LINE_SEL_LEFT_RIGHT;
+                if (*data).cursordrag != cursordrag::CURSORDRAG_NONE {
+                    (*data).cursordrag = cursordrag::CURSORDRAG_ENDSEL;
+                    let x = window_copy_cursor_limit(wme, ey, false);
+                    window_copy_scroll_to(wme, x, ey, true);
+                }
+            }
+            if (*data).cursordrag == cursordrag::CURSORDRAG_NONE {
+                window_copy_set_selection(wme, 0, 0);
+            }
+            return window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW;
         }
         window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
