@@ -732,6 +732,49 @@ pub unsafe fn layout_free(w: *mut window, only_nodes: bool) {
     }
 }
 
+/// Move and resize floating panes so they stay inside the window.
+unsafe fn layout_clamp_floating_panes(w: *mut window, sx: u32, sy: u32) {
+    unsafe {
+        for wp in tailq_foreach::<_, discr_zentry>(&raw mut (*w).z_index).map(NonNull::as_ptr) {
+            let lc = (*wp).layout_cell;
+            if lc.is_null() || (*lc).flags & LAYOUT_CELL_FLOATING == 0 {
+                continue;
+            }
+            let pad = u32::from(window_pane_get_pane_lines(wp) != pane_lines::PANE_LINES_NONE);
+
+            let mut csx = (*lc).g.sx;
+            let mut avail = if sx > 2 * pad { sx - 2 * pad } else { 0 };
+            if csx > avail {
+                csx = avail.max(PANE_MINIMUM);
+            }
+            let mut csy = (*lc).g.sy;
+            avail = if sy > 2 * pad { sy - 2 * pad } else { 0 };
+            if csy > avail {
+                csy = avail.max(PANE_MINIMUM);
+            }
+            if csx != (*lc).g.sx || csy != (*lc).g.sy {
+                layout_set_size(lc, csx, csy, (*lc).g.xoff, (*lc).g.yoff);
+            }
+
+            // The sums are C unsigned (an offset below zero wraps and so is outside the window).
+            if ((*lc).g.xoff as u32).wrapping_add((*lc).g.sx).wrapping_add(pad) > sx {
+                if (*lc).g.sx.wrapping_add(2 * pad) >= sx {
+                    (*lc).g.xoff = pad as i32;
+                } else {
+                    (*lc).g.xoff = sx.wrapping_sub((*lc).g.sx).wrapping_sub(pad) as i32;
+                }
+            }
+            if ((*lc).g.yoff as u32).wrapping_add((*lc).g.sy).wrapping_add(pad) > sy {
+                if (*lc).g.sy.wrapping_add(2 * pad) >= sy {
+                    (*lc).g.yoff = pad as i32;
+                } else {
+                    (*lc).g.yoff = sy.wrapping_sub((*lc).g.sy).wrapping_sub(pad) as i32;
+                }
+            }
+        }
+    }
+}
+
 /// Resize the entire layout after window resize.
 pub unsafe fn layout_resize(w: *mut window, sx: c_uint, sy: c_uint) {
     unsafe {
@@ -749,6 +792,8 @@ pub unsafe fn layout_resize(w: *mut window, sx: c_uint, sy: c_uint) {
         // out proportionately - this should leave the layout fitting the new
         // window size.
         if (*lc).type_ == layout_type::LAYOUT_WINDOWPANE && (*lc).flags & LAYOUT_CELL_FLOATING != 0 {
+            layout_clamp_floating_panes(w, sx, sy);
+            layout_fix_panes(w, std::ptr::null_mut());
             return;
         }
         let mut xchange = sx as c_int - (*lc).g.sx as c_int;
@@ -788,6 +833,7 @@ pub unsafe fn layout_resize(w: *mut window, sx: c_uint, sy: c_uint) {
 
         // Fix cell offsets.
         layout_fix_offsets(w);
+        layout_clamp_floating_panes(w, sx, sy);
         layout_fix_panes(w, std::ptr::null_mut());
     }
 }
