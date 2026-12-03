@@ -31,6 +31,6 @@ $TMUX new -d -x40 -y10 "env COLORTERM=24bit $TEST_TMUX -f/dev/null -Ltest2 attac
 sleep 1
 $TMUX kill-server
 $TMUX2 kill-server
-grep -q ' COLORTERM=24bit$' $DIR/tmux-server-*.log || fail "no COLORTERM in the log"
+grep -q ' COLORTERM=24bit\( \[[^]]*\]\)\?$' $DIR/tmux-server-*.log || fail "no COLORTERM in the log"
 
 exit 0

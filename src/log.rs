@@ -144,8 +144,9 @@ fn log_vwrite_rs(args: std::fmt::Arguments, prefix: &str) {
             let location = std::panic::Location::caller();
             let file = location.file();
             let line = location.line();
+            // The location goes last, so the fields before it are the same as in tmux.
             let _ = f.write_fmt(format_args!(
-                "{secs}.{micros:06} {file}:{line} {prefix}{str_out}\n"
+                "{secs}.{micros:06} {prefix}{str_out} [{file}:{line}]\n"
             ));
         }
 
