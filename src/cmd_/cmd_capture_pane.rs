@@ -19,8 +19,8 @@ pub static CMD_CAPTURE_PANE_ENTRY: cmd_entry = cmd_entry {
     name: "capture-pane",
     alias: Some("capturep"),
 
-    args: args_parse::new("ab:CeE:FHJLMNpPqRS:Tt:", 0, 0, None),
-    usage: "[-aCeFHJLMNpPqRT] [-b buffer-name] [-E end-line] [-S start-line] [-t target-pane]",
+    args: args_parse::new("ab:CeE:FHIJLMNpPqRS:Tt:", 0, 0, None),
+    usage: "[-aCeFHIJLMNpPqRT] [-b buffer-name] [-E end-line] [-S start-line] [-t target-pane]",
 
     source: cmd_entry_flag::zeroed(),
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
@@ -375,6 +375,7 @@ unsafe fn cmd_capture_pane_history(
 
         let number_lines = args_has(args, 'L');
         let show_flags = args_has(args, 'F');
+        let show_time = args_has(args, 'I');
         let hyperlinks = args_has(args, 'H');
         let mut links: Vec<u32> = Vec::new();
 
@@ -391,13 +392,18 @@ unsafe fn cmd_capture_pane_history(
                 continue;
             }
 
+            gl = grid_peek_line(gd, i);
+
             if number_lines {
                 // Lines of the history are negative.
                 let n = i as i32 - (*gd).hsize as i32;
                 let b = format!("{n} ");
                 buf = cmd_capture_pane_append(buf, len, b.as_bytes().as_ptr(), b.len());
             }
-            gl = grid_peek_line(gd, i);
+            if show_time {
+                let b = format!("{} ", grid_line_time(gl) as u64);
+                buf = cmd_capture_pane_append(buf, len, b.as_bytes().as_ptr(), b.len());
+            }
             if show_flags {
                 let mut b = String::new();
                 for (flag, c) in [
