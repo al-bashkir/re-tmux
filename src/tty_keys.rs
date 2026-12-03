@@ -1153,6 +1153,17 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
         }
         // log_debug("%s: keys are %zu (%.*s)", (*c).name, len, (int)len, buf);
 
+        // If the client has no session, there is nowhere to send input.
+        if (*c).session.is_null() {
+            log_debug!("{}: discard keys with no session", _s((*c).name));
+            if event_initialized(&raw const (*tty).key_timer) != 0 {
+                evtimer_del(&raw mut (*tty).key_timer);
+            }
+            (*tty).flags &= !tty_flags::TTY_TIMER;
+            evbuffer_drain((*tty).in_, len);
+            return 1;
+        }
+
         let mut start = true;
         'first_key: loop {
             'discard_key: {
