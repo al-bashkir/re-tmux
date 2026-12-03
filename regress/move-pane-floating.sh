@@ -1,5 +1,7 @@
 #!/bin/sh
 
+. ./regress-common.inc
+
 # move-pane moves a floating pane (tmux aa2fd3a151, 19393e13db, 56779f9542 and
 # 654758e622): -U -D -L -R move it by a number of cells (1 if omitted), -X -Y
 # put it at a position, -P puts it at a place (top-left, centre, ...) or in the
@@ -142,7 +144,7 @@ zchk %3 '-z 2' '%1 %2 %3 %0'
 zchk %1 '-z 99' '%2 %3 %1 %0'
 
 # Without these flags move-pane is join-pane.
-$TMUX kill-server
+stop_server $TMUX
 sleep 1
 $TMUX new -d -x80 -y24 'sleep 100' || fail "new 2"
 $TMUX splitw -d 'sleep 100' || fail "splitw"

@@ -1,5 +1,7 @@
 #!/bin/sh
 
+. ./regress-common.inc
+
 # When a tiled pane is closed, its space goes to the next tiled cell, or to
 # the previous one for the last cell (tmux b1b184cdb8, layout_cell_get_neighbour;
 # it was the previous cell for any cell but the first). A floating pane in the
@@ -27,7 +29,7 @@ $TMUX split-window -h -t %1 'sleep 100' || fail "split 2"
 check '%0:40x24 %1:19x24 %2:19x24' "three panes"
 $TMUX kill-pane -t %1 || fail "kill middle"
 check '%0:40x24 %2:39x24' "middle closed"
-$TMUX kill-server
+stop_server $TMUX
 sleep 1
 
 # Closing the last one gives it to the previous one.
@@ -37,7 +39,7 @@ $TMUX split-window -h -t %0 'sleep 100' || fail "split 3"
 $TMUX split-window -h -t %1 'sleep 100' || fail "split 4"
 $TMUX kill-pane -t %2 || fail "kill last"
 check '%0:40x24 %1:39x24' "last closed"
-$TMUX kill-server
+stop_server $TMUX
 sleep 1
 
 # The same with a floating pane after the tiled ones: it gets no space.

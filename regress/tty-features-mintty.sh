@@ -1,5 +1,7 @@
 #!/bin/sh
 
+. ./regress-common.inc
+
 # The application escape key mode of mintty (\E[?7727h and \E[?7727l) is the
 # appesc terminal feature (tmux 15a7944576 "Add a feature for mintty's
 # application escape"): a terminal that answers the extended device attributes
@@ -56,7 +58,7 @@ env TERM=xterm-256color python3 -I "$DIR/term.py" "$DIR/mintty.out" '\033P>|mint
 sleep 3
 got=$($TMUX lsc -F '#{client_termfeatures}')
 case ",$got," in *",appesc,"*) ;; *) fail "no appesc in: $got";; esac
-$TMUX kill-server 2>/dev/null
+stop_server $TMUX
 sleep 3
 grep -aq '\[?7727h' "$DIR/mintty.out" || fail "mintty: the mode was not set"
 grep -aq '\[?7727l' "$DIR/mintty.out" || fail "mintty: the mode was not reset"

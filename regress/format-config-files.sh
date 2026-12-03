@@ -1,5 +1,7 @@
 #!/bin/sh
 
+. ./regress-common.inc
+
 # #{config_files} lists the loaded configuration files separated by commas,
 # with no comma after the last one.
 
@@ -20,7 +22,7 @@ fail() { echo "$1"; $TMUX kill-server 2>/dev/null; exit 1; }
 $TMUX -f/dev/null new -d -x80 -y24 || exit 1
 got=$($TMUX display -p '#{config_files}')
 [ "$got" = /dev/null ] || fail "one file: '$got', expected '/dev/null'"
-$TMUX kill-server 2>/dev/null
+stop_server $TMUX
 
 $TMUX -f"$TMP/a.conf" -f"$TMP/b.conf" new -d -x80 -y24 || exit 1
 got=$($TMUX display -p '#{config_files}')

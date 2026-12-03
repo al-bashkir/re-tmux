@@ -1,5 +1,7 @@
 #!/bin/sh
 
+. ./regress-common.inc
+
 # join-pane with the same source and target tiles a floating pane: the pane
 # takes half the space of its neighbour, goes last in the Z order and becomes
 # the active pane unless -d is given. It fails with "no space for a new pane"
@@ -33,7 +35,7 @@ want='%0 fl=0 80x11 @0,0 act=1|%1 fl=0 80x12 @0,12 act=0|'
 # It is not floating now.
 out=$($TMUX join-pane -s %1 -t %1 2>&1) && fail "tiled a tiled pane"
 [ "$out" = "source and target panes must be different" ] || fail "tiled pane: $out"
-$TMUX kill-server
+stop_server $TMUX
 sleep 0.3
 
 # Without -d the pane is active; the new cell takes the place of the floating one.
@@ -44,7 +46,7 @@ $TMUX new-pane -d -x 20 -y 10 -X 5 -Y 3 'sleep 100' || exit 1
 $TMUX join-pane -s %2 -t %2 || fail "tile"
 want='%0 fl=0 80x12 @0,0 act=0|%1 fl=0 80x5 @0,19 act=0|%2 fl=0 80x5 @0,13 act=1|'
 [ "$(state)" = "$want" ] || fail "tile: $(state)"
-$TMUX kill-server
+stop_server $TMUX
 sleep 0.3
 
 # Too many panes: no space, and the pane stays where it was.

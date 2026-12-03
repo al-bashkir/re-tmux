@@ -1,5 +1,7 @@
 #!/bin/sh
 
+. ./regress-common.inc
+
 # A new floating pane without -X and -Y is placed 4 columns and 2 rows right
 # and below the last one. The start is back at +4+2 when the window has no
 # floating pane, and it is back there when the step would put any part of the
@@ -46,7 +48,7 @@ expect "$(newpane -x20 -y8)" '8+4' 'second pane'
 $TMUX kill-pane -t %2 || fail 'kill-pane failed'
 $TMUX kill-pane -t %3 || fail 'kill-pane failed'
 expect "$(newpane -x20 -y8)" '4+2' 'pane after all floating panes were killed'
-$TMUX kill-server
+stop_server $TMUX
 sleep 1
 
 # Panes 28 wide with a border (30 columns): the step starts again when the
@@ -55,7 +57,7 @@ $TMUX new -d -x80 -y24 'sleep 100' || exit 1
 expect "$(places 14 -x30 -y8)" \
     '4+2 8+4 12+6 16+8 20+10 24+12 28+14 32+16 36+2 40+4 44+6 48+8 4+10 8+12' \
     'panes with a border'
-$TMUX kill-server
+stop_server $TMUX
 sleep 1
 
 # The same without a border.
@@ -63,7 +65,7 @@ $TMUX new -d -x80 -y24 'sleep 100' || exit 1
 expect "$(places 14 -B none -x30 -y8)" \
     '4+2 8+4 12+6 16+8 20+10 24+12 28+14 32+16 36+2 40+4 44+6 48+8 4+10 8+12' \
     'panes with no border'
-$TMUX kill-server
+stop_server $TMUX
 sleep 1
 
 # A small window.

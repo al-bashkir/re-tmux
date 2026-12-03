@@ -1,5 +1,7 @@
 #!/bin/sh
 
+. ./regress-common.inc
+
 # break-pane -W lifts a tiled pane out of the layout and makes it floating
 # (tmux d0bf3bf06d). -x -y -X -Y give the size and the position as for new-pane
 # (the size includes the border; the default is half the window width and a
@@ -52,7 +54,7 @@ $TMUX break-pane -W -s %0 || fail "last tiled pane"
 [ "$(info %0 | cut -d' ' -f2)" = f1 ] || fail "last tiled pane not floating"
 
 # Errors: zoomed window, sizes that are not valid.
-$TMUX kill-server 2>/dev/null
+stop_server $TMUX
 sleep 1
 $TMUX new -d -x80 -y24 'sleep 100' || exit 1
 $TMUX splitw -h 'sleep 100' || fail "splitw 3"
