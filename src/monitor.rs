@@ -615,12 +615,16 @@ pub fn monitor_parse(value: &str) -> Option<(String, monitor_type, i32, String)>
     let (what, format) = rest.split_once(':')?;
 
     // Like sscanf "%d" and a test for an id of 0 or more: the digits may follow white space and
-    // a plus sign, and text after them is ignored.
+    // a sign (so "-0" is 0), and text after them is ignored.
     let number = |text: &str| {
         let text = text.trim_start_matches(|c: char| c.is_ascii_whitespace());
-        let text = text.strip_prefix('+').unwrap_or(text);
+        let (negative, text) = match text.strip_prefix('-') {
+            Some(text) => (true, text),
+            None => (false, text.strip_prefix('+').unwrap_or(text)),
+        };
         let end = text.bytes().take_while(u8::is_ascii_digit).count();
-        text[..end].parse::<i32>().ok()
+        let id = text[..end].parse::<i32>().ok()?;
+        (!negative || id == 0).then_some(id)
     };
 
     let (type_, id) = if what == "%*" {
@@ -768,6 +772,10 @@ mod tests {
         let (_, type_, id, _) = monitor_parse("n:% +7x:f").unwrap();
         assert!(type_ == monitor_type::MONITOR_PANE);
         assert_eq!(id, 7);
+        // A minus sign gives an id only for 0.
+        let (_, type_, id, _) = monitor_parse("n:@-0:f").unwrap();
+        assert!(type_ == monitor_type::MONITOR_WINDOW);
+        assert_eq!(id, 0);
         // A number that does not fit an int is not an id.
         assert!(monitor_parse("n:%99999999999:f").is_none());
     }
