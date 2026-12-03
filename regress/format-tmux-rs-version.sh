@@ -11,11 +11,17 @@ TERM=screen
 TMUX="$TEST_TMUX -f/dev/null -Ltest"
 $TMUX kill-server 2>/dev/null
 
-want=$(sed -n 's/^version *= *"\(.*\)"/\1/p' ../Cargo.toml | head -n 1)
-[ -n "$want" ] || { echo "no version in Cargo.toml"; exit 1; }
-
 $TMUX new -d 'sleep 100' || exit 1
 got=$($TMUX display -p '#{tmux_rs_version}')
 $TMUX kill-server 2>/dev/null
-[ "$got" = "$want" ] || { echo "#{tmux_rs_version}: got '$got', want '$want'"; exit 1; }
+
+case "$got" in
+[0-9]*.[0-9]*.[0-9]*) ;;
+*) echo "#{tmux_rs_version}: got '$got', want a version"; exit 1 ;;
+esac
+# In the source tree, it is the version in Cargo.toml.
+if [ -f ../Cargo.toml ]; then
+	want=$(sed -n 's/^version *= *"\(.*\)"/\1/p' ../Cargo.toml | head -n 1)
+	[ "$got" = "$want" ] || { echo "#{tmux_rs_version}: got '$got', want '$want'"; exit 1; }
+fi
 exit 0
