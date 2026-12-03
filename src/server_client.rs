@@ -2968,7 +2968,7 @@ pub unsafe fn server_client_dispatch(imsg: *mut imsg, arg: *mut c_void) {
             return;
         }
 
-        let datalen = (*imsg).hdr.len - IMSG_HEADER_SIZE as u16;
+        let datalen = (*imsg).hdr.len as usize - IMSG_HEADER_SIZE;
 
         // A type which is not known is ignored, as for the types handled elsewhere.
         let Ok(type_) = msgtype::try_from((*imsg).hdr.type_) else {
@@ -3230,13 +3230,13 @@ pub unsafe fn server_client_dispatch_identify(c: *mut client, imsg: *mut imsg) -
         }
 
         let data = (*imsg).data;
-        let datalen = (*imsg).hdr.len - IMSG_HEADER_SIZE as u16;
+        let datalen = (*imsg).hdr.len as usize - IMSG_HEADER_SIZE;
         // The data of a string is not null when it is not empty, and ends with a NUL.
-        let bad_string = datalen == 0 || *data.cast::<u8>().add((datalen - 1) as usize) != b'\0';
+        let bad_string = datalen == 0 || *data.cast::<u8>().add(datalen - 1) != b'\0';
 
         match msgtype::try_from((*imsg).hdr.type_) {
             Ok(msgtype::MSG_IDENTIFY_FEATURES) => {
-                if datalen != size_of::<i32>() as u16 {
+                if datalen != size_of::<i32>() {
                     return -1;
                 }
                 memcpy__(&raw mut feat, data.cast());
@@ -3244,7 +3244,7 @@ pub unsafe fn server_client_dispatch_identify(c: *mut client, imsg: *mut imsg) -
                 // log_debug("client %p IDENTIFY_FEATURES %s", c, tty_get_features(feat));
             }
             Ok(msgtype::MSG_IDENTIFY_FLAGS) => {
-                if datalen != size_of::<i32>() as u16 {
+                if datalen != size_of::<i32>() {
                     return -1;
                 }
                 memcpy__(&raw mut flags, data.cast());
@@ -3252,7 +3252,7 @@ pub unsafe fn server_client_dispatch_identify(c: *mut client, imsg: *mut imsg) -
                 // log_debug("client %p IDENTIFY_FLAGS %#x", c, flags);
             }
             Ok(msgtype::MSG_IDENTIFY_LONGFLAGS) => {
-                if datalen != size_of::<u64>() as u16 {
+                if datalen != size_of::<u64>() {
                     return -1;
                 }
                 memcpy__(&raw mut longflags, data.cast());
@@ -3323,7 +3323,7 @@ pub unsafe fn server_client_dispatch_identify(c: *mut client, imsg: *mut imsg) -
                 // log_debug("client %p IDENTIFY_ENVIRON %s", c, data);
             }
             Ok(msgtype::MSG_IDENTIFY_CLIENTPID) => {
-                if datalen != size_of::<i32>() as u16 {
+                if datalen != size_of::<i32>() {
                     return -1;
                 }
                 memcpy__(&raw mut (*c).pid, data.cast());
@@ -3830,7 +3830,7 @@ mod tests {
             let mut c: client = zeroed();
             let mut m: imsg = zeroed();
             m.hdr.type_ = type_;
-            m.hdr.len = IMSG_HEADER_SIZE as u16;
+            m.hdr.len = IMSG_HEADER_SIZE as u32;
             m.fd = -1;
             server_client_dispatch(&raw mut m, (&raw mut c).cast());
         }
@@ -3857,7 +3857,7 @@ mod tests {
         unsafe {
             let mut m: imsg = zeroed();
             m.hdr.type_ = type_ as u32;
-            m.hdr.len = (IMSG_HEADER_SIZE + data.len()) as u16;
+            m.hdr.len = (IMSG_HEADER_SIZE + data.len()) as u32;
             m.fd = -1;
             if !data.is_empty() {
                 m.data = data.as_ptr().cast_mut().cast();
