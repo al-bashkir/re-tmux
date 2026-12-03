@@ -488,12 +488,20 @@ macro_rules! control_write {
 pub(crate) use control_write;
 
 pub unsafe fn control_write_(c: *mut client, args: std::fmt::Arguments) {
+    unsafe { control_write_bytes(c, args.to_string().as_bytes()) }
+}
+
+/// Write a line as it is, without a check that it is valid UTF-8. The line ends at the first NUL.
+pub unsafe fn control_write_bytes(c: *mut client, msg: &[u8]) {
     unsafe {
         if (*c).control_state.is_null() {
             return;
         }
 
-        control_write_line(c, xstrdup__(&args.to_string()));
+        let mut line = Vec::with_capacity(msg.len() + 1);
+        line.extend_from_slice(msg);
+        line.push(b'\0');
+        control_write_line(c, xstrdup(line.as_ptr()).as_ptr());
     }
 }
 

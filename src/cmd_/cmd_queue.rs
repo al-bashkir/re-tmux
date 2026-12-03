@@ -847,13 +847,18 @@ macro_rules! cmdq_print {
 }
 pub(crate) use cmdq_print;
 pub unsafe fn cmdq_print_(item: *mut cmdq_item, args: std::fmt::Arguments) {
+    unsafe { cmdq_print_bytes(item, args.to_string().as_bytes()) }
+}
+
+/// Print a message as it is, without a check that it is valid UTF-8.
+pub unsafe fn cmdq_print_bytes(item: *mut cmdq_item, msg: &[u8]) {
     unsafe {
         let evb = evbuffer_new();
         if evb.is_null() {
             fatalx("out of memory");
         }
 
-        evbuffer_add_vprintf(evb, args);
+        evbuffer_add(evb, msg.as_ptr().cast(), msg.len());
 
         cmdq_print_data(item, evb);
         evbuffer_free(evb);
