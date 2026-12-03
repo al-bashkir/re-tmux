@@ -1923,6 +1923,36 @@ pub unsafe fn format_cb_cursor_y(ft: *mut format_tree) -> format_table_type {
     }
 }
 
+/// Callback for `history_added`.
+pub unsafe fn format_cb_history_added(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        if !(*ft).wp.is_null() {
+            return format!("{}", (*(*(*ft).wp).base.grid).scroll_added).into();
+        }
+        format_table_type::None
+    }
+}
+
+/// Callback for `history_collected`.
+pub unsafe fn format_cb_history_collected(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        if !(*ft).wp.is_null() {
+            return format!("{}", (*(*(*ft).wp).base.grid).scroll_collected).into();
+        }
+        format_table_type::None
+    }
+}
+
+/// Callback for `history_generation`.
+pub unsafe fn format_cb_history_generation(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        if !(*ft).wp.is_null() {
+            return format!("{}", (*(*(*ft).wp).base.grid).scroll_generation).into();
+        }
+        format_table_type::None
+    }
+}
+
 /// Callback for `history_limit`.
 pub unsafe fn format_cb_history_limit(ft: *mut format_tree) -> format_table_type {
     unsafe {
@@ -3695,8 +3725,11 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("cursor_very_visible", format_cb_cursor_very_visible),
     format_table_entry::new("cursor_x", format_cb_cursor_x),
     format_table_entry::new("cursor_y", format_cb_cursor_y),
+    format_table_entry::new("history_added", format_cb_history_added),
     format_table_entry::new("history_all_bytes", format_cb_history_all_bytes),
     format_table_entry::new("history_bytes", format_cb_history_bytes),
+    format_table_entry::new("history_collected", format_cb_history_collected),
+    format_table_entry::new("history_generation", format_cb_history_generation),
     format_table_entry::new("history_limit", format_cb_history_limit),
     format_table_entry::new("history_size", format_cb_history_size),
     format_table_entry::new("host", format_cb_host),
