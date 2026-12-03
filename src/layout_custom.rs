@@ -626,12 +626,19 @@ unsafe fn layout_construct_cell(lcparent: *mut layout_cell, layout: *mut *const 
             }
             if sscanf(
                 (*layout).cast(),
-                c"%ux%u,%d,%d".as_ptr(),
+                c"%5ux%5u,%5d,%5d".as_ptr(),
                 &raw mut sx,
                 &raw mut sy,
                 &raw mut xoff,
                 &raw mut yoff,
             ) != 4
+            {
+                return null_mut();
+            }
+            if !(PANE_MINIMUM..=PANE_MAXIMUM).contains(&sx)
+                || !(PANE_MINIMUM..=PANE_MAXIMUM).contains(&sy)
+                || !(0..=WINDOW_MAXIMUM as i32).contains(&xoff)
+                || !(0..=WINDOW_MAXIMUM as i32).contains(&yoff)
             {
                 return null_mut();
             }
