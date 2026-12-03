@@ -2,7 +2,7 @@
 
 # A terminal that answers the extended device attributes request with
 # "ghostty " gets the default features of Ghostty, with overline (tmux
-# f8674cc993, e69950a9ca). The terminal is a small python program on a pty, so
+# f8674cc993, e69950a9ca) and margins (tmux 3f3a9eb7b9). The terminal is a small python program on a pty, so
 # nothing else answers the request first.
 
 PATH=/bin:/usr/bin
@@ -44,7 +44,7 @@ env TERM=xterm-256color python3 -I "$DIR/term.py" $TEST_TMUX -f/dev/null -Ltest 
 sleep 3
 
 got=$($TMUX lsc -F '#{client_termfeatures}')
-for f in 256 RGB bpaste clipboard mouse strikethrough title ccolour cstyle extkeys focus overline \
+for f in 256 RGB bpaste clipboard mouse strikethrough title ccolour cstyle extkeys focus margins overline \
     hyperlinks osc7 sync usstyle progressbar; do
 	case ",$got," in *",$f,"*) ;; *) fail "no $f in: $got";; esac
 done

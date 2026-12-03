@@ -439,8 +439,8 @@ pub unsafe fn tty_default_features(c: *mut client, name: *const u8, version: u32
         entry { name: c"rxvt-unicode", features: "256,bpaste,ccolour,cstyle,mouse,title,ignorefkeys", version: 0, },
         entry { name: c"iTerm2", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",cstyle,extkeys,margins,usstyle,sync,osc7,hyperlinks,progressbar"), version: 0, },
         entry { name: c"foot", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,usstyle,sync,osc7,hyperlinks"), version: 0, },
-        entry { name: c"WezTerm", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,focus,hyperlinks,usstyle"), version: 0, },
-        entry { name: c"ghostty", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,focus,overline,hyperlinks,osc7,sync,usstyle,progressbar"), version: 0, },
+        entry { name: c"WezTerm", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,focus,hyperlinks,margins,usstyle"), version: 0, },
+        entry { name: c"ghostty", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,focus,margins,overline,hyperlinks,osc7,sync,usstyle,progressbar"), version: 0, },
         entry { name: c"Rio", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,focus,overline,hyperlinks,osc7,sync,usstyle,progressbar"), version: 0, },
         // xterm also supports DECSLRM and DECFRA, but they can be
         // disabled so not set it here - they will be added if
@@ -539,7 +539,8 @@ mod tests {
     fn wezterm_features() {
         let features = default_features("WezTerm");
         for f in [
-            "256", "RGB", "clipboard", "mouse", "title", "ccolour", "cstyle", "extkeys", "focus", "hyperlinks", "usstyle",
+            "256", "RGB", "clipboard", "mouse", "title", "ccolour", "cstyle", "extkeys", "focus", "hyperlinks", "margins",
+            "usstyle",
         ] {
             assert!(features.split(',').any(|x| x == f), "{f} not in {features}");
         }
@@ -551,7 +552,7 @@ mod tests {
     fn ghostty_features() {
         let features = default_features("ghostty");
         for f in [
-            "256", "RGB", "clipboard", "mouse", "title", "ccolour", "cstyle", "extkeys", "focus", "overline",
+            "256", "RGB", "clipboard", "mouse", "title", "ccolour", "cstyle", "extkeys", "focus", "margins", "overline",
             "hyperlinks", "osc7", "sync", "usstyle", "progressbar",
         ] {
             assert!(features.split(',').any(|x| x == f), "{f} not in {features}");
