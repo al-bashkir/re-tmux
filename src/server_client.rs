@@ -2444,7 +2444,7 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
                     }
                 }
             }
-            if pane_mode.intersects(mode_flag::MODE_SYNC) || cursor == 0 {
+            if cursor == 0 {
                 mode &= !mode_flag::MODE_CURSOR;
             }
             }
@@ -2454,6 +2454,10 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
         if !pane_mode.intersects(mode_flag::MODE_SYNC) {
             // log_debug!("%s: cursor to %u,%u", __func__, cx, cy);
             tty_cursor(tty, cx, cy);
+        } else {
+            mode &= !CURSOR_MODES;
+            mode |= (*tty).mode & CURSOR_MODES;
+            s = null_mut();
         }
 
         // Set mouse mode if requested. To support dragging, always use button
