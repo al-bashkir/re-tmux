@@ -1641,7 +1641,7 @@ pub unsafe fn window_pane_wait_finish(wp: *mut window_pane) {
         }
         (*wp).wait_item = null_mut();
 
-        let mut retval = 0;
+        let mut retval = 128 + libc::SIGHUP;
         if (*wp).flags.intersects(window_pane_flags::PANE_STATUSREADY) {
             if libc::WIFEXITED((*wp).status) {
                 retval = libc::WEXITSTATUS((*wp).status);
