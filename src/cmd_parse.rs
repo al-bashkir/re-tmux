@@ -318,6 +318,7 @@ pub unsafe fn cmd_parse_expand_alias<'a>(
         let last = tailq_last(cmds);
         if last.is_null() {
             *pr = Ok(cmd_list_new());
+            cmd_parse_free_commands(cmds);
             return true;
         }
 
@@ -333,6 +334,7 @@ pub unsafe fn cmd_parse_expand_alias<'a>(
         (&pi.flags).bitor_assign(cmd_parse_input_flags::CMD_PARSE_NOALIAS);
         cmd_parse_build_commands(cmds, pi, pr);
         (&pi.flags).bitand_assign(!cmd_parse_input_flags::CMD_PARSE_NOALIAS);
+        cmd_parse_free_commands(cmds);
         true
     }
 }
