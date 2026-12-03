@@ -156,8 +156,7 @@ pub unsafe fn spawn_window(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut 
                 return null_mut();
             }
             if !wl.is_null() {
-                // Can't use session_detach as it will destroy session
-                // if this makes it empty.
+                // Can't use session_detach as it won't detach the only window.
                 (*wl).flags &= !WINLINK_ALERTFLAGS;
                 events_fire_winlink("window-unlinked", wl);
                 winlink_stack_remove(&raw mut (*s).lastw, wl);

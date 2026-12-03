@@ -349,9 +349,14 @@ pub unsafe fn session_attach(
     }
 }
 
-/// Detach a window from a session.
+/// Detach a window from a session. Returns 1 if the window has not been detached - the caller
+/// must destroy the session.
 pub unsafe fn session_detach(s: *mut session, wl: *mut winlink) -> i32 {
     unsafe {
+        if rb_min(&raw mut (*s).windows) == wl && rb_max(&raw mut (*s).windows) == wl {
+            return 1;
+        }
+
         if (*s).curw == wl && session_last(s) != 0 && session_previous(s, false) != 0 {
             session_next(s, false);
         }
@@ -363,9 +368,6 @@ pub unsafe fn session_detach(s: *mut session, wl: *mut winlink) -> i32 {
 
         session_group_synchronize_from(s);
 
-        if rb_empty(&raw mut (*s).windows) {
-            return 1;
-        }
         0
     }
 }

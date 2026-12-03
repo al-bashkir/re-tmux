@@ -311,8 +311,7 @@ pub unsafe fn server_link_window(
                 return -1;
             }
             if killflag {
-                // Can't use session_detach as it will destroy session
-                // if this makes it empty.
+                // Can't use session_detach as it won't detach the only window.
                 events_fire_winlink("window-unlinked", dstwl);
                 (*dstwl).flags &= !WINLINK_ALERTFLAGS;
                 winlink_stack_remove(&raw mut (*dst).lastw, dstwl);
