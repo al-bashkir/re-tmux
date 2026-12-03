@@ -1,7 +1,7 @@
 [package]
 name         = "tmux-rs"
 version      = "0.0.3"
-authors      = ["Collin Richards <richardscollin@gatech.edu>"]
+authors      = ["Collin Richards <richardscollin@gatech.edu>", "Al Bashkir"]
 categories   = ["command-line-utilities"]
 edition      = "2024"
 include      = ["/src", "COPYING", "README.md", "build.rs"]
