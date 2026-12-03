@@ -6219,9 +6219,8 @@ pub unsafe fn format_replace(
                         Ok(nrep) => {
                             let left_bytes = CStr::from_ptr(left.cast()).to_bytes();
                             let mut repeated = Vec::new();
-                            let mut check = 0;
                             for _ in 0..nrep {
-                                if !format_check_time(es, Some(&mut check)) {
+                                if !format_check_time(es, None) {
                                     free_(right);
                                     free_(left);
                                     break 'fail;
