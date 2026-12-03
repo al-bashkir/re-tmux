@@ -498,6 +498,11 @@ pub unsafe fn layout_resize_check(w: *mut window, lc: *mut layout_cell, type_: l
 
         let status: pane_status = pane_status::try_from(window_get_pane_status(w)).unwrap();
 
+        // Floating cells do not take space from the tiled layout.
+        if !layout_cell_takes_part(lc) {
+            return 0;
+        }
+
         if (*lc).type_ == layout_type::LAYOUT_WINDOWPANE {
             // Space available in this cell only.
             if type_ == layout_type::LAYOUT_LEFTRIGHT {
@@ -531,6 +536,9 @@ pub unsafe fn layout_resize_check(w: *mut window, lc: *mut layout_cell, type_: l
             // Different type: minimum of available space in child cells.
             minimum = u32::MAX;
             for lcchild in tailq_foreach(&raw mut (*lc).cells) {
+                if !layout_cell_takes_part(lcchild.as_ptr()) {
+                    continue;
+                }
                 available = layout_resize_check(w, lcchild.as_ptr(), type_);
                 if available < minimum {
                     minimum = available;
@@ -825,7 +833,7 @@ pub unsafe fn layout_resize_pane_to(wp: *mut window_pane, type_: layout_type, ne
             (*lc).g.sy
         };
 
-        let change = if lc == tailq_last(&raw mut (*lcparent).cells) {
+        let change = if layout_cell_is_last_tiled(lc) {
             size as i32 - new_size as i32
         } else {
             new_size as i32 - size as i32
@@ -991,17 +999,11 @@ pub unsafe fn layout_resize_pane(
             return;
         }
 
-        // If this is the last cell, move back one, skipping floating cells
-        if lc == tailq_last(&raw mut (*lcparent).cells) {
-            loop {
-                lc = tailq_prev(lc);
-                // C reads the flags of a cell that is not there when the first cell is the last.
-                if lc.is_null() {
-                    return;
-                }
-                if (*lc).flags & LAYOUT_CELL_FLOATING == 0 {
-                    break;
-                }
+        // If this is the last tiled cell, move back one.
+        if layout_cell_is_last_tiled(lc) {
+            lc = layout_cell_get_neighbour_dir(lc, false);
+            if lc.is_null() {
+                return;
             }
         }
 
@@ -1024,24 +1026,24 @@ pub unsafe fn layout_resize_pane_grow(
         let lcadd = lc;
 
         // Look towards the tail for a suitable cell for reduction
-        let mut lcremove = tailq_next(lc);
+        let mut lcremove = layout_cell_get_neighbour_dir(lc, true);
         while !lcremove.is_null() {
             size = layout_resize_check(w, lcremove, type_);
             if size > 0 {
                 break;
             }
-            lcremove = tailq_next(lcremove);
+            lcremove = layout_cell_get_neighbour_dir(lcremove, true);
         }
 
         // If none found, look towards the head
         if opposite != 0 && lcremove.is_null() {
-            lcremove = tailq_prev(lc);
+            lcremove = layout_cell_get_neighbour_dir(lc, false);
             while !lcremove.is_null() {
                 size = layout_resize_check(w, lcremove, type_);
                 if size > 0 {
                     break;
                 }
-                lcremove = tailq_prev(lcremove);
+                lcremove = layout_cell_get_neighbour_dir(lcremove, false);
             }
         }
         if lcremove.is_null() {
@@ -1075,7 +1077,7 @@ pub unsafe fn layout_resize_pane_shrink(
             if size != 0 {
                 break;
             }
-            lcremove = tailq_prev(lcremove);
+            lcremove = layout_cell_get_neighbour_dir(lcremove, false);
             if lcremove.is_null() {
                 break;
             }
@@ -1085,7 +1087,7 @@ pub unsafe fn layout_resize_pane_shrink(
         }
 
         // And add onto the next cell (from the original cell)
-        let lcadd = tailq_next(lc);
+        let lcadd = layout_cell_get_neighbour_dir(lc, true);
         if lcadd.is_null() {
             return 0;
         }
