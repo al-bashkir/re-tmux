@@ -1,5 +1,7 @@
 #!/bin/sh
 
+. ./regress-common.inc
+
 # A terminal whose Ms capability does not use both of its parameters (%p1 for
 # the clipboard name, %p2 for the data) cannot set the clipboard: tmux ignores
 # the capability and the info view of choose-client says "unavailable: [Ms]
@@ -13,22 +15,7 @@ TERM=screen
 TMUX="$TEST_TMUX -f/dev/null -Ltest"
 TMUX2="${OUTER_TMUX:-$TEST_TMUX} -f/dev/null -Ltest2"
 
-# stop: kill both servers and wait until their processes are gone. A server
-# that is still stopping closes new connections, so a command sent to it fails
-# with "server exited unexpectedly". The pids are read first, because the outer
-# server also stops by itself when the inner client exits.
-stop() {
-	pids="$($TMUX display -p '#{pid}' 2>/dev/null) $($TMUX2 display -p '#{pid}' 2>/dev/null)"
-	$TMUX kill-server 2>/dev/null
-	$TMUX2 kill-server 2>/dev/null
-	for pid in $pids; do
-		n=0
-		while kill -0 "$pid" 2>/dev/null && [ $n -lt 100 ]; do
-			sleep 0.1
-			n=$((n + 1))
-		done
-	done
-}
+stop() { stop_server $TMUX2; stop_server $TMUX; }
 stop
 
 fail() { echo "$1"; $TMUX2 capture-pane -p -t a; stop; exit 1; }
