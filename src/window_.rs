@@ -1418,6 +1418,23 @@ pub unsafe fn window_pane_zindex(wp: *mut window_pane, i: *mut u32) -> i32 {
     }
 }
 
+/// The place of a pane in the list of the last panes of its window, the most recent first. -1 if the
+/// pane is not in the list.
+pub unsafe fn window_pane_last_index(wp: *mut window_pane, i: *mut u32) -> i32 {
+    unsafe {
+        let w = (*wp).window;
+
+        *i = 0;
+        for wq in tailq_foreach::<_, discr_sentry>(&raw mut (*w).last_panes).map(NonNull::as_ptr) {
+            if wq == wp {
+                return 0;
+            }
+            *i += 1;
+        }
+        -1
+    }
+}
+
 /// Count the panes of a window, with the floating panes if `with_floating` is set.
 pub unsafe fn window_count_panes(w: *mut window, with_floating: bool) -> u32 {
     unsafe {

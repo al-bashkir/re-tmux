@@ -204,36 +204,13 @@ pub unsafe fn layout_make_node(lc: *mut layout_cell, type_: layout_type) {
     }
 }
 
-/// Fix Z indexes.
-pub unsafe fn layout_fix_zindexes(w: *mut window, lc: *mut layout_cell) {
-    unsafe {
-        if lc.is_null() {
-            return;
-        }
-
-        match (*lc).type_ {
-            layout_type::LAYOUT_WINDOWPANE => {
-                // A parsed layout has a pane in every cell; C does not check.
-                if !(*lc).wp.is_null() {
-                    tailq_insert_tail::<_, discr_zentry>(&raw mut (*w).z_index, (*lc).wp);
-                }
-            }
-            layout_type::LAYOUT_LEFTRIGHT | layout_type::LAYOUT_TOPBOTTOM => {
-                for lcchild in tailq_foreach(&raw mut (*lc).cells) {
-                    layout_fix_zindexes(w, lcchild.as_ptr());
-                }
-            }
-        }
-    }
-}
-
 /// Is this cell a leaf that is drawn as part of the tiled layout?
 pub unsafe fn layout_cell_is_tiled(lc: *mut layout_cell) -> bool {
     unsafe { (*lc).type_ == layout_type::LAYOUT_WINDOWPANE && (*lc).flags & LAYOUT_CELL_FLOATING == 0 }
 }
 
 /// Does this node have a tiled leaf anywhere below it?
-unsafe fn layout_cell_has_tiled_child(lc: *mut layout_cell) -> bool {
+pub unsafe fn layout_cell_has_tiled_child(lc: *mut layout_cell) -> bool {
     unsafe {
         if (*lc).type_ == layout_type::LAYOUT_WINDOWPANE {
             return false;
@@ -246,7 +223,7 @@ unsafe fn layout_cell_has_tiled_child(lc: *mut layout_cell) -> bool {
 }
 
 /// Is this cell tiled, or a node with a tiled cell below it?
-unsafe fn layout_cell_takes_part(lc: *mut layout_cell) -> bool {
+pub unsafe fn layout_cell_takes_part(lc: *mut layout_cell) -> bool {
     unsafe { layout_cell_is_tiled(lc) || layout_cell_has_tiled_child(lc) }
 }
 
@@ -474,15 +451,20 @@ pub unsafe fn layout_fix_panes(w: *mut window, skip: *mut window_pane) {
     }
 }
 
-/// Count the number of available cells in a layout.
-pub unsafe fn layout_count_cells(lc: *mut layout_cell) -> u32 {
+/// Count the number of available cells in a layout, with the floating cells if `with_floating` is set.
+pub unsafe fn layout_count_cells(lc: *mut layout_cell, with_floating: bool) -> u32 {
     unsafe {
         match (*lc).type_ {
-            layout_type::LAYOUT_WINDOWPANE => 1,
+            layout_type::LAYOUT_WINDOWPANE => {
+                if (*lc).flags & LAYOUT_CELL_FLOATING != 0 && !with_floating {
+                    return 0;
+                }
+                1
+            }
             layout_type::LAYOUT_LEFTRIGHT | layout_type::LAYOUT_TOPBOTTOM => {
                 let mut count = 0;
                 for lcchild in tailq_foreach(&raw mut (*lc).cells) {
-                    count += layout_count_cells(lcchild.as_ptr());
+                    count += layout_count_cells(lcchild.as_ptr(), with_floating);
                 }
                 count
             }
@@ -684,7 +666,7 @@ pub unsafe fn layout_destroy_cell(
 
         // If no parent, this is the last pane in a window.
         if lcparent.is_null() {
-            if !(*lc).wp.is_null() {
+            if *lcroot == lc {
                 *lcroot = std::ptr::null_mut();
             }
             layout_free_cell(lc, false);

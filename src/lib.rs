@@ -83,6 +83,7 @@ cfg_pub_mods! {
     mod keycode;
     mod layout;
     mod layout_custom;
+    mod layout_json;
     mod layout_set;
     mod menu_;
     mod mode_tree;
@@ -196,6 +197,7 @@ use crate::{
     keycode::*,
     layout::*,
     layout_custom::*,
+    layout_json::*,
     layout_set::*,
     menu_::*,
     mode_tree::*,
@@ -1695,7 +1697,7 @@ const PANE_SCROLLBARS_CHARACTER: u8 = b' ';
 
 /// Layout direction.
 #[repr(i32)]
-#[derive(Copy, Clone, Eq, PartialEq, num_enum::TryFromPrimitive)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, num_enum::TryFromPrimitive)]
 enum layout_type {
     LAYOUT_LEFTRIGHT,
     LAYOUT_TOPBOTTOM,

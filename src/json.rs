@@ -432,6 +432,66 @@ pub fn json_to_string(node: &JsonNode) -> Vec<u8> {
     out
 }
 
+/// Find a field of an object node. None if the node is not an object or has no such field.
+pub fn json_find<'a>(jn: &'a JsonNode, key: &str) -> Option<&'a JsonNode> {
+    match jn {
+        JsonNode::Object(fields) => fields.get(key.as_bytes()),
+        _ => None,
+    }
+}
+
+/// Find a field and read it with `get`. The errors say that the key is missing or what type it was
+/// expected to have.
+fn json_find_as<'a, T>(
+    jn: &'a JsonNode,
+    key: &str,
+    expected: &str,
+    get: impl FnOnce(&'a JsonNode) -> Option<T>,
+) -> Result<T, String> {
+    let field = json_find(jn, key).ok_or_else(|| format!("key \"{key}\" not found"))?;
+    get(field).ok_or_else(|| format!("key \"{key}\" expected {expected}"))
+}
+
+/// The string value of a field of an object node, as written (escapes are not decoded).
+pub fn json_find_string<'a>(jn: &'a JsonNode, key: &str) -> Result<&'a [u8], String> {
+    json_find_as(jn, key, "a string", |field| match field {
+        JsonNode::String(s) => Some(s.as_slice()),
+        _ => None,
+    })
+}
+
+/// The number value of a field of an object node.
+pub fn json_find_number(jn: &JsonNode, key: &str) -> Result<i64, String> {
+    json_find_as(jn, key, "a number", |field| match field {
+        JsonNode::Number(n) => Some(*n),
+        _ => None,
+    })
+}
+
+/// The boolean value of a field of an object node.
+pub fn json_find_boolean(jn: &JsonNode, key: &str) -> Result<bool, String> {
+    json_find_as(jn, key, "a boolean", |field| match field {
+        JsonNode::Boolean(b) => Some(*b),
+        _ => None,
+    })
+}
+
+/// A field of an object node that is an object itself.
+pub fn json_find_object<'a>(jn: &'a JsonNode, key: &str) -> Result<&'a JsonNode, String> {
+    json_find_as(jn, key, "an object", |field| match field {
+        JsonNode::Object(_) => Some(field),
+        _ => None,
+    })
+}
+
+/// The members of a field of an object node that is an array.
+pub fn json_find_array<'a>(jn: &'a JsonNode, key: &str) -> Result<&'a [JsonNode], String> {
+    json_find_as(jn, key, "an array", |field| match field {
+        JsonNode::Array(members) => Some(members.as_slice()),
+        _ => None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -681,5 +741,50 @@ mod tests {
         let many: String = (0..3000).map(|i| format!("\"k{i}\":[{{}}],")).collect();
         let jn = json_parse(format!("{{{many}\"z\":1}}").as_bytes()).unwrap();
         assert!(matches!(jn, JsonNode::Object(f) if f.len() == 3001));
+    }
+
+    #[test]
+    fn find_gives_the_field_of_an_object_only() {
+        let jn = json_parse(br#"{"s":"a","l":[{"n":1},{}]}"#).unwrap();
+        assert_eq!(json_find(&jn, "s"), Some(&JsonNode::String(b"a".to_vec())));
+        assert_eq!(json_find(&jn, "x"), None);
+        assert_eq!(json_find(&jn, ""), None);
+        let JsonNode::Array(members) = json_find(&jn, "l").unwrap() else {
+            panic!("not an array")
+        };
+        assert_eq!(json_find(&members[0], "n"), Some(&JsonNode::Number(1)));
+        assert_eq!(json_find(&members[1], "n"), None);
+        assert_eq!(json_find(json_find(&jn, "s").unwrap(), "s"), None);
+        assert_eq!(json_find(json_find(&jn, "l").unwrap(), "n"), None);
+    }
+
+    #[test]
+    fn find_typed_fields() {
+        let jn = json_parse(br#"{"s":"a~n","n":-7,"b":false,"o":{"k":true},"a":[{},{}]}"#).unwrap();
+        assert_eq!(json_find_string(&jn, "s"), Ok(&b"a~n"[..]));
+        assert_eq!(json_find_number(&jn, "n"), Ok(-7));
+        assert_eq!(json_find_boolean(&jn, "b"), Ok(false));
+        assert_eq!(json_find_boolean(json_find_object(&jn, "o").unwrap(), "k"), Ok(true));
+        assert_eq!(json_find_array(&jn, "a").map(<[JsonNode]>::len), Ok(2));
+    }
+
+    #[test]
+    fn find_typed_errors_name_the_key_and_the_type() {
+        let jn = json_parse(br#"{"s":"a","n":1,"b":true,"o":{},"a":[]}"#).unwrap();
+        assert_eq!(json_find_string(&jn, "x"), Err("key \"x\" not found".to_string()));
+        assert_eq!(json_find_number(&jn, "x"), Err("key \"x\" not found".to_string()));
+        assert_eq!(json_find_boolean(&jn, "x"), Err("key \"x\" not found".to_string()));
+        assert_eq!(json_find_object(&jn, "x").map(drop), Err("key \"x\" not found".to_string()));
+        assert_eq!(json_find_array(&jn, "x"), Err("key \"x\" not found".to_string()));
+        assert_eq!(json_find_string(&jn, "n"), Err("key \"n\" expected a string".to_string()));
+        assert_eq!(json_find_number(&jn, "s"), Err("key \"s\" expected a number".to_string()));
+        assert_eq!(json_find_boolean(&jn, "n"), Err("key \"n\" expected a boolean".to_string()));
+        assert_eq!(json_find_object(&jn, "a").map(drop), Err("key \"a\" expected an object".to_string()));
+        assert_eq!(json_find_array(&jn, "o"), Err("key \"o\" expected an array".to_string()));
+        // A node that is not an object has no fields.
+        assert_eq!(
+            json_find_number(json_find(&jn, "s").unwrap(), "n"),
+            Err("key \"n\" not found".to_string())
+        );
     }
 }
