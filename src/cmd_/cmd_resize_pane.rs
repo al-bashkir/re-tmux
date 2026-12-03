@@ -67,7 +67,9 @@ unsafe fn cmd_resize_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
             server_redraw_window(w);
             return cmd_retval::CMD_RETURN_NORMAL;
         }
-        server_unzoom_window(w);
+        if !window_pane_is_floating(wp) {
+            server_unzoom_window(w);
+        }
         let lc = (*wp).layout_cell; // may have been replaced by unzoom
 
         if args_has(args, 'x') {

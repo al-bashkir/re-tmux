@@ -1395,6 +1395,18 @@ pub unsafe fn window_pane_is_floating(wp: *mut window_pane) -> bool {
     }
 }
 
+/// Is the pane floating, also when it is hidden (it has no cell and its floating cell is saved)?
+pub unsafe fn window_pane_is_floating_with_hidden(wp: *mut window_pane) -> bool {
+    unsafe {
+        let mut lc = (*wp).layout_cell;
+
+        if lc.is_null() {
+            lc = (*wp).saved_layout_cell;
+        }
+        !lc.is_null() && (*lc).flags & LAYOUT_CELL_FLOATING != 0
+    }
+}
+
 /// The place of a pane in the stacking order: the number of floating panes in front of it, and one
 /// more for a tiled pane (which is behind all of them). -1 if the pane is not in the window.
 pub unsafe fn window_pane_zindex(wp: *mut window_pane, i: *mut u32) -> i32 {
