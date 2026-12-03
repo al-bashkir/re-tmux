@@ -1822,14 +1822,14 @@ pub unsafe fn format_cb_client_written(ft: *mut format_tree) -> format_table_typ
 
 /// Callback for `config_files`.
 pub unsafe fn format_cb_config_files(_ft: *mut format_tree) -> format_table_type {
-    let mut s = String::new();
-
-    for file in CFG_FILES.lock().unwrap().iter() {
-        s.push_str(&file.to_string_lossy());
-        s.push(',');
-    }
-
-    s.into()
+    CFG_FILES
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|file| file.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(",")
+        .into()
 }
 
 /// Callback for `cursor_colour`.
