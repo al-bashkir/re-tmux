@@ -24,7 +24,7 @@ Q=$Q'\033[0 q\033[?12$p'		# default again
 Q=$Q'\033[?2004$p\033[?2004h\033[?2004$p'
 Q=$Q'\033[?1004$p\033[?1004h\033[?1004$p'
 Q=$Q'\033[?1006$p\033[?1006h\033[?1006$p'
-$TMUX new -d -x80 -y24 "stty raw -echo; printf '$Q'; timeout 3 dd bs=1 count=1000 of=$OUT 2>/dev/null" || exit 1
+$TMUX new -d -x80 -y24 "stty raw -echo; printf '$Q'; timeout --foreground 3 dd bs=1 count=1000 of=$OUT 2>/dev/null" || exit 1
 sleep 4
 $TMUX kill-server 2>/dev/null
 

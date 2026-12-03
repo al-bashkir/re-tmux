@@ -19,7 +19,7 @@ trap "rm -f $OUT" 0 1 15
 # The pane waits for the client to attach, asks for the palette entry 200 and
 # then for the status (DSR 5), and reads both answers (28 + 4 bytes).
 $TMUX new -d -x80 -y24 \
-	"stty raw -echo; sleep 2; printf '\033]4;200;?\033\\\\\033[5n'; timeout 4 dd bs=1 count=32 of=$OUT 2>/dev/null" ||
+	"stty raw -echo; sleep 2; printf '\033]4;200;?\033\\\\\033[5n'; timeout --foreground 4 dd bs=1 count=32 of=$OUT 2>/dev/null" ||
 	exit 1
 # The outer server is the terminal of the client: it knows the colour.
 $TMUX2 new -d -x80 -y24 "env TERM=xterm-256color $TMUX attach" || exit 1
