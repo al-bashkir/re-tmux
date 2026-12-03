@@ -6,6 +6,9 @@ on:
     branches: [main]
 name: build
 
+permissions:
+  contents: read
+
 jobs:
   asan-test:
     runs-on: ubuntu-latest
