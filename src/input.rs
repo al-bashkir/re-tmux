@@ -1216,6 +1216,7 @@ pub unsafe fn input_parse_buffer(wp: *mut window_pane, buf: *const u8, len: usiz
             return;
         }
 
+        (*wp).output_generation = (*wp).output_generation.wrapping_add(1);
         window_update_activity(NonNull::new((*wp).window).unwrap());
         if !(*wp).flags.intersects(window_pane_flags::PANE_ACTIVITY) {
             (*wp).flags |= window_pane_flags::PANE_ACTIVITY;

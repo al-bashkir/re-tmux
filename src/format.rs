@@ -2367,6 +2367,17 @@ pub unsafe fn format_cb_pane_last_output_time(ft: *mut format_tree) -> format_ta
     }
 }
 
+/// Callback for `pane_output_generation`.
+pub unsafe fn format_cb_pane_output_generation(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        let wp = (*ft).wp;
+        if wp.is_null() {
+            return format_table_type::None;
+        }
+        format!("{}", (*wp).output_generation).into()
+    }
+}
+
 /// Callback for `pane_last_prompt_time`.
 pub unsafe fn format_cb_pane_last_prompt_time(ft: *mut format_tree) -> format_table_type {
     unsafe {
@@ -3790,6 +3801,7 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("pane_marked_set", format_cb_pane_marked_set),
     format_table_entry::new("pane_modal_flag", format_cb_pane_modal_flag),
     format_table_entry::new("pane_mode", format_cb_pane_mode),
+    format_table_entry::new("pane_output_generation", format_cb_pane_output_generation),
     format_table_entry::new("pane_path", format_cb_pane_path),
     format_table_entry::new("pane_pb_progress", format_cb_pane_pb_progress),
     format_table_entry::new("pane_pb_state", format_cb_pane_pb_state),

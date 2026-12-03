@@ -1435,6 +1435,7 @@ struct window_pane {
     /// The editor that runs in this pane (see `spawn_editor`).
     editor: *mut spawn_editor_state,
 
+    output_generation: u64,
     last_output_time: time_t,
     last_prompt_time: time_t,
     cmd_start_time: time_t,
