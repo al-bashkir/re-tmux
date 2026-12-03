@@ -1852,26 +1852,38 @@ pub unsafe fn grid_in_set(gd: *mut grid, px: u32, py: u32, set: *const u8) -> u3
         let mut gc: grid_cell = zeroed();
         let mut tmp_gc: grid_cell = zeroed();
 
+        let has_tab = !strchr(set, b'\t' as i32).is_null();
+        let has_space = !strchr(set, b' ' as i32).is_null();
+
         grid_get_cell(gd, px, py, &raw mut gc);
-        if !strchr(set, b'\t' as i32).is_null() {
-            if gc.flags.intersects(grid_flag::PADDING) {
-                let mut pxx = px;
-                loop {
-                    pxx = pxx.saturating_sub(1);
-                    grid_get_cell(gd, pxx, py, &raw mut tmp_gc);
-                    if !(pxx > 0 && tmp_gc.flags.intersects(grid_flag::PADDING)) {
-                        break;
-                    }
-                }
-                if tmp_gc.flags.intersects(grid_flag::TAB) {
-                    return (tmp_gc.data.width as u32).saturating_sub(px - pxx);
-                }
-            } else if gc.flags.intersects(grid_flag::TAB) {
-                return gc.data.width as u32;
-            }
-        }
         if gc.flags.intersects(grid_flag::PADDING) {
+            if !has_tab && !has_space {
+                return 0;
+            }
+            let mut pxx = px;
+            loop {
+                pxx = pxx.saturating_sub(1);
+                grid_get_cell(gd, pxx, py, &raw mut tmp_gc);
+                if !(pxx > 0 && tmp_gc.flags.intersects(grid_flag::PADDING)) {
+                    break;
+                }
+            }
+            if ((has_tab || has_space) && tmp_gc.flags.intersects(grid_flag::TAB))
+                || (has_space && utf8_has_whitespace(&tmp_gc.data))
+            {
+                return (tmp_gc.data.width as u32).wrapping_sub(px - pxx);
+            }
             return 0;
+        }
+        if (has_tab || has_space) && gc.flags.intersects(grid_flag::TAB) {
+            return gc.data.width as u32;
+        }
+        if has_space && utf8_has_whitespace(&gc.data) {
+            return if gc.data.width == 0 {
+                1
+            } else {
+                gc.data.width as u32
+            };
         }
         utf8_cstrhas(set, &raw mut gc.data) as u32
     }

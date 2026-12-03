@@ -481,6 +481,60 @@ pub unsafe fn utf8_towc(ud: *const utf8_data, wc: *mut wchar_t) -> utf8_state {
     utf8_state::UTF8_DONE
 }
 
+/// Check for a Unicode whitespace character.
+pub fn utf8_has_whitespace(ud: &utf8_data) -> bool {
+    let data = ud.initialized_slice();
+    let mut offset = 0usize;
+
+    while offset < data.len() {
+        let ch = data[offset];
+        let (wc, size): (wchar_t, usize) = if ch < 0x80 {
+            (ch as wchar_t, 1)
+        } else {
+            let size = match ch {
+                0xc2..=0xdf => 2,
+                0xe0..=0xef => 3,
+                0xf0..=0xf4 => 4,
+                _ => return false,
+            };
+            if size > data.len() - offset {
+                return false;
+            }
+
+            // SAFETY: utf8_data is plain bytes, all zero is valid.
+            let mut tmp: utf8_data = unsafe { std::mem::zeroed() };
+            tmp.data[..size].copy_from_slice(&data[offset..offset + size]);
+            tmp.size = size as u8;
+            tmp.have = size as u8;
+            let mut wc: wchar_t = 0;
+            // SAFETY: tmp and wc are valid for the call.
+            if unsafe { utf8_towc(&tmp, &mut wc) } != utf8_state::UTF8_DONE {
+                return false;
+            }
+            (wc, size)
+        };
+        offset += size;
+
+        if matches!(
+            wc,
+            0x0009..=0x000d
+                | 0x0020
+                | 0x0085
+                | 0x00a0
+                | 0x1680
+                | 0x2000..=0x200a
+                | 0x2028
+                | 0x2029
+                | 0x202f
+                | 0x205f
+                | 0x3000
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
 pub unsafe fn utf8_fromwc(wc: wchar_t, ud: *mut utf8_data) -> utf8_state {
     unsafe {
         let mut width: i32 = 0;
@@ -937,6 +991,44 @@ mod tests {
             unsafe { utf8_strvis_(&mut v, src.as_ptr(), src.len() - 1, flag) };
             assert_eq!(v, want.as_bytes(), "{want:?}");
         }
+    }
+
+    /// utf8_has_whitespace finds the White_Space characters and nothing else.
+    #[test]
+    fn has_whitespace_finds_unicode_whitespace() {
+        // SAFETY: both locale names are NUL-terminated.
+        unsafe {
+            if crate::libc::setlocale(crate::libc::LC_CTYPE, c!("C.UTF-8")).is_null() {
+                crate::libc::setlocale(crate::libc::LC_CTYPE, c!("en_US.UTF-8"));
+            }
+        }
+        let ud = |bytes: &[u8]| {
+            // SAFETY: utf8_data is plain bytes, all zero is valid.
+            let mut ud: utf8_data = unsafe { std::mem::zeroed() };
+            ud.data[..bytes.len()].copy_from_slice(bytes);
+            ud.size = bytes.len() as u8;
+            ud.have = bytes.len() as u8;
+            ud
+        };
+        for (s, want) in [
+            ("a", false),
+            (" ", true),
+            ("\t", true),
+            ("\u{a0}", true),
+            ("\u{85}", true),
+            ("\u{3000}", true),
+            ("\u{2029}", true),
+            ("\u{200b}", false),
+            ("\u{e9}", false),
+            ("x\u{a0}", true),
+            ("\u{1f600}", false),
+        ] {
+            assert_eq!(utf8_has_whitespace(&ud(s.as_bytes())), want, "{s:?}");
+        }
+        // A lead byte with a missing tail and a stray continuation byte are not whitespace.
+        assert!(!utf8_has_whitespace(&ud(&[0xe3, 0x80])));
+        assert!(!utf8_has_whitespace(&ud(&[0x80])));
+        assert!(!utf8_has_whitespace(&ud(&[])));
     }
 
     #[test]

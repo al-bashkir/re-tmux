@@ -1337,7 +1337,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_SESSION,
         default_str: Some("!\"#$%&'()*+,-./:;<=>?@[\\]^`{|}~"),
-        text: c!("Characters considered to separate words."),
+        text: c!("Characters considered to separate words; a space matches any character with the Unicode White_Space property."),
         ..options_table_entry::const_default()
     },
     // Window options
