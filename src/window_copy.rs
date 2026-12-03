@@ -6945,7 +6945,7 @@ pub unsafe fn window_copy_append_selection(wme: *mut window_mode_entry) {
             libc::memcpy(buf.cast(), bufdata.cast(), bufsize);
             len += bufsize;
         }
-        if paste_set(buf, len, bufname.as_deref(), null_mut()) != 0 {
+        if paste_set(buf, len, bufname.as_deref().map(str::as_bytes), null_mut()) != 0 {
             free_(buf);
         }
     }

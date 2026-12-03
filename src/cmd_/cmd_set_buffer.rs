@@ -86,8 +86,8 @@ unsafe fn cmd_set_buffer_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retv
                 cmdq_error!(item, "no buffer");
                 return cmd_retval::CMD_RETURN_ERROR;
             }
-            if paste_rename(bufname.as_deref(), cstr_to_str_(args_get_(args, 'n')).as_deref(), &raw mut cause) != 0 {
-                cmdq_error!(item, "{}", _s(cause));
+            if paste_rename(bufname.as_deref(), cstr_bytes(args_get_(args, 'n')), &raw mut cause) != 0 {
+                cmdq_error_bytes(item, cstr_bytes(cause).unwrap_or_default());
                 free_(cause);
                 return cmd_retval::CMD_RETURN_ERROR;
             }
@@ -118,8 +118,9 @@ unsafe fn cmd_set_buffer_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retv
         memcpy_(bufdata.add(bufsize), args_string(args, 0), newsize);
         bufsize += newsize;
 
-        if paste_set(bufdata, bufsize, bufname.as_deref(), &raw mut cause) != 0 {
-            cmdq_error!(item, "{}", _s(cause));
+        // The name of a new buffer is checked on its bytes as they are.
+        if paste_set(bufdata, bufsize, cstr_bytes(args_get_(args, 'b')), &raw mut cause) != 0 {
+            cmdq_error_bytes(item, cstr_bytes(cause).unwrap_or_default());
             free_(bufdata);
             free_(cause);
             return cmd_retval::CMD_RETURN_ERROR;

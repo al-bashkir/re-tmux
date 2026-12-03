@@ -3111,6 +3111,15 @@ pub(crate) unsafe fn cstr_to_str_<'a>(ptr: *const u8) -> Option<Cow<'a, str>> {
     }
 }
 
+/// The bytes of a C string, none for a null pointer.
+///
+/// # Safety
+/// `p` is null or a NUL-terminated string which lives as long as `'a`.
+pub(crate) unsafe fn cstr_bytes<'a>(p: *const u8) -> Option<&'a [u8]> {
+    // SAFETY: as the caller says.
+    (!p.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(p.cast()) }.to_bytes())
+}
+
 /// The raw bytes as an `OsStr`, for paths and environment values, which must
 /// not change (`cstr_to_str` would replace bytes that are not UTF-8).
 pub(crate) unsafe fn cstr_to_os<'a>(ptr: *const u8) -> &'a std::ffi::OsStr {

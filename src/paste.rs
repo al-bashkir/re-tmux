@@ -216,15 +216,25 @@ pub unsafe fn paste_add(mut prefix: *const u8, data: *mut u8, size: usize) {
 }
 
 /// Clean a buffer name as other names are; None if it is not valid.
-fn paste_clean_name(name: &str) -> Option<String> {
+fn paste_clean_name(name: &[u8]) -> Option<String> {
     let name = std::ffi::CString::new(name).ok()?;
     // SAFETY: name is a NUL terminated string that lives until the end of the call.
     unsafe { clean_name(name.as_ptr().cast(), false) }
 }
 
+/// The cause for a name that `paste_clean_name` refuses, with its bytes as
+/// they are.
+fn paste_invalid_name(name: &[u8]) -> *mut u8 {
+    let mut msg = b"invalid buffer name: ".to_vec();
+    msg.extend_from_slice(name);
+    msg.push(b'\0');
+    // SAFETY: msg ends with a NUL byte and lives until xstrdup has copied it.
+    unsafe { xstrdup(msg.as_ptr()).as_ptr() }
+}
+
 pub unsafe fn paste_rename(
     oldname: Option<&str>,
-    newname: Option<&str>,
+    newname: Option<&[u8]>,
     cause: *mut *mut u8,
 ) -> i32 {
     unsafe {
@@ -238,7 +248,7 @@ pub unsafe fn paste_rename(
             }
             return -1;
         }
-        if newname.is_none_or(str::is_empty) {
+        if newname.is_none_or(<[u8]>::is_empty) {
             if !cause.is_null() {
                 *cause = xstrdup_(c"new name is empty").as_ptr();
             }
@@ -248,7 +258,7 @@ pub unsafe fn paste_rename(
         let newname = newname.unwrap();
         let Some(name) = paste_clean_name(newname) else {
             if !cause.is_null() {
-                *cause = format_nul!("invalid buffer name: {}", newname);
+                *cause = paste_invalid_name(newname);
             }
             return -1;
         };
@@ -289,7 +299,7 @@ pub unsafe fn paste_rename(
 pub unsafe fn paste_set(
     data: *mut u8,
     size: usize,
-    name: Option<&str>,
+    name: Option<&[u8]>,
     cause: *mut *mut u8,
 ) -> i32 {
     unsafe {
@@ -315,7 +325,7 @@ pub unsafe fn paste_set(
 
         let Some(name) = paste_clean_name(name) else {
             if !cause.is_null() {
-                *cause = format_nul!("invalid buffer name: {}", name);
+                *cause = paste_invalid_name(name);
             }
             return -1;
         };

@@ -1,7 +1,7 @@
 #!/bin/sh
 
-# A session or window name that is not valid UTF-8 is refused, and the error
-# shows the name with its bytes as they are, as tmux 3.8 does.
+# A session, window or buffer name that is not valid UTF-8 is refused, and the
+# error shows the name with its bytes as they are, as tmux 3.8 does.
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -12,7 +12,8 @@ export LC_ALL
 TMUX="$TEST_TMUX -f/dev/null -Ltest"
 $TMUX kill-server 2>/dev/null
 
-fail() { echo "$1"; $TMUX kill-server 2>/dev/null; exit 1; }
+TMP=$(mktemp) || exit 1
+fail() { echo "$1"; $TMUX kill-server 2>/dev/null; rm -f "$TMP"; exit 1; }
 # refused WHAT COMMAND...: the command must fail with the exact error.
 refused() {
 	what=$1; shift
@@ -39,5 +40,17 @@ refused "session group" $TMUX new-session -d -t "$bad"
 # The names that were refused did not change the old ones.
 [ "$($TMUX display -p '#{window_name}')" != "$bad" ] || fail "window renamed"
 
+# A buffer name is checked when a buffer is made or renamed. load-buffer
+# needs data: tmux checks no name for an empty buffer.
+printf data > "$TMP"
+$TMUX set-buffer -b good data || exit 1
+refused buffer $TMUX set-buffer -b "$bad" data
+refused buffer $TMUX set-buffer -b good -n "$bad"
+refused buffer $TMUX load-buffer -b "$bad" "$TMP"
+refused buffer $TMUX capture-pane -b "$bad"
+[ "$($TMUX list-buffers -F '#{buffer_name}')" = good ] ||
+	fail "a buffer was made or renamed"
+
 $TMUX kill-server 2>/dev/null
+rm -f "$TMP"
 exit 0

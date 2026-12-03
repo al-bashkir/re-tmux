@@ -15,7 +15,7 @@
 //! Sorting of buffers, clients, sessions, windows and panes, shared by the formats, the list
 //! commands and the modes. Each `sort_get_*` function collects the objects, builds a small key
 //! for each one, and sorts the keys; only the key builders read the core structures.
-use std::{cmp::Ordering, ffi::CStr};
+use std::cmp::Ordering;
 
 use crate::*;
 
@@ -238,15 +238,6 @@ fn sort_key_binding_cmp(
     }
     .then_with(|| cmp_ignore_case(a.table, b.table))
     .then_with(|| a.key.cmp(&b.key))
-}
-
-/// The bytes of a C string, none for a null pointer.
-///
-/// # Safety
-/// `p` is null or a NUL-terminated string which lives as long as `'a`.
-unsafe fn cstr_bytes<'a>(p: *const u8) -> Option<&'a [u8]> {
-    // SAFETY: as the caller says.
-    (!p.is_null()).then(|| unsafe { CStr::from_ptr(p.cast()) }.to_bytes())
 }
 
 /// The key of a winlink. `wl` and its window must be valid.

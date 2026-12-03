@@ -63,11 +63,11 @@ unsafe fn cmd_load_buffer_done(
             if paste_set(
                 copy as _,
                 bsize,
-                cstr_to_str_((*cdata).name).as_deref(),
+                cstr_bytes((*cdata).name),
                 &raw mut cause,
             ) != 0
             {
-                cmdq_error!(item, "{}", _s(cause));
+                cmdq_error_bytes(item, cstr_bytes(cause).unwrap_or_default());
                 free_(cause);
                 free_(copy);
             } else if !tc.is_null()
