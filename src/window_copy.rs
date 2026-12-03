@@ -4750,7 +4750,7 @@ pub unsafe fn window_copy_stringify(
             if dlen == 1 {
                 *buf.add(bx as usize) = *d;
                 bx += 1;
-            } else {
+            } else if dlen != 0 {
                 libc::memcpy(buf.add(bx as usize).cast(), d.cast(), dlen);
                 bx += dlen as u32;
             }
