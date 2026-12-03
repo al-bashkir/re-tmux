@@ -3438,6 +3438,8 @@ pub unsafe fn server_client_control_flags(c: *mut client, next: *const u8) -> cl
             client_flag::CONTROL_NOOUTPUT
         } else if streq_(next, "wait-exit") {
             client_flag::CONTROL_WAITEXIT
+        } else if streq_(next, "new-layouts") {
+            client_flag::CONTROL_NEWLAYOUTS
         } else {
             client_flag::empty()
         }
@@ -3531,6 +3533,9 @@ pub unsafe fn server_client_get_flags(c: *mut client) -> *const u8 {
         }
         if (*c).flags.intersects(client_flag::CONTROL_WAITEXIT) {
             strlcat((&raw mut S).cast(), c!("wait-exit,"), SIZEOF_S);
+        }
+        if (*c).flags.intersects(client_flag::CONTROL_NEWLAYOUTS) {
+            strlcat((&raw mut S).cast(), c!("new-layouts,"), SIZEOF_S);
         }
         if (*c).flags.intersects(client_flag::CONTROL_PAUSEAFTER) {
             _ = xsnprintf_!(

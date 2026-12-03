@@ -862,29 +862,48 @@ pub unsafe fn format_cb_window_active_clients_list(ft: *mut format_tree) -> form
 /// Callback for `window_layout`.
 pub unsafe fn format_cb_window_layout(ft: *mut format_tree) -> format_table_type {
     unsafe {
+        let c = (*ft).c;
         let w = (*ft).w;
 
         if w.is_null() {
             return format_table_type::None;
         }
 
-        if !(*w).saved_layout_root.is_null() {
-            return layout_dump(w, (*w).saved_layout_root).map_or_default(Into::into);
+        let lcroot = if !(*w).saved_layout_root.is_null() {
+            (*w).saved_layout_root
+        } else {
+            (*w).layout_root
+        };
+
+        layout_dump(w, lcroot, format_layout_flags(c)).map_or_default(Into::into)
+    }
+}
+
+/// The layout format a client gets: a control client that did not ask for the new layouts gets the
+/// old format.
+unsafe fn format_layout_flags(c: *mut client) -> i32 {
+    unsafe {
+        if !c.is_null()
+            && (*c).flags.intersects(client_flag::CONTROL)
+            && !(*c).flags.intersects(client_flag::CONTROL_NEWLAYOUTS)
+        {
+            return LAYOUT_CUSTOM_OLD_FORMAT;
         }
-        layout_dump(w, (*w).layout_root).map_or_default(Into::into)
+        0
     }
 }
 
 /// Callback for `window_visible_layout`.
 pub unsafe fn format_cb_window_visible_layout(ft: *mut format_tree) -> format_table_type {
     unsafe {
+        let c = (*ft).c;
         let w = (*ft).w;
 
         if w.is_null() {
             return format_table_type::None;
         }
 
-        layout_dump(w, (*w).layout_root).map_or_default(Into::into)
+        layout_dump(w, (*w).layout_root, format_layout_flags(c)).map_or_default(Into::into)
     }
 }
 

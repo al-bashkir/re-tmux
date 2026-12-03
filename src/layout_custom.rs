@@ -37,7 +37,7 @@ pub unsafe fn layout_checksum(mut layout: *const u8) -> u16 {
 }
 
 /// Dump layout as a string.
-pub unsafe fn layout_dump(w: *mut window, root: *mut layout_cell) -> Option<String> {
+pub unsafe fn layout_dump(w: *mut window, root: *mut layout_cell, _flags: i32) -> Option<String> {
     unsafe {
         let mut layout: MaybeUninit<[u8; 8192]> = MaybeUninit::<[u8; 8192]>::uninit();
         let layout = layout.as_mut_ptr() as *mut u8;

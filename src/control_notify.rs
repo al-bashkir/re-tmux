@@ -54,22 +54,28 @@ unsafe fn control_window_layout_changed_cb(_name: &str, ep: &event_payload, _sin
 
         // When the last pane in a window is closed it won't have a layout root and we don't need
         // to inform the client about the layout change because the whole window will go away soon.
-        let wl = tailq_first(&raw mut (*w).winlinks);
-        if wl.is_null() || (*w).layout_root.is_null() {
+        if tailq_first(&raw mut (*w).winlinks).is_null() || (*w).layout_root.is_null() {
             return;
         }
-        let cp = format_single(null_mut(), &cstr_to_str(template), null_mut(), null_mut(), wl, null_mut());
 
         for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
             if !CONTROL_SHOULD_NOTIFY_CLIENT!(c) || (*c).session.is_null() {
                 continue;
             }
             let s = (*c).session;
-            if !winlink_find_by_window_id(&raw mut (*s).windows, (*w).id).is_null() {
-                control_notify_write!(c, "{}", _s(cp));
+            let wl = winlink_find_by_window_id(&raw mut (*s).windows, (*w).id);
+            if wl.is_null() {
+                continue;
             }
+
+            let ft = format_create(c, null_mut(), FORMAT_NONE, format_flags::empty());
+            format_defaults(ft, c, NonNull::new(s), NonNull::new(wl), None);
+            let cp = format_expand(ft, template);
+            format_free(ft);
+
+            control_notify_write!(c, "{}", _s(cp));
+            free_(cp);
         }
-        free_(cp);
     }
 }
 

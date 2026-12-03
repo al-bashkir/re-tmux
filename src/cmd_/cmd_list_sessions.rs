@@ -33,6 +33,7 @@ const LIST_SESSIONS_TEMPLATE: *const u8 = c!(
 unsafe fn cmd_list_sessions_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
     unsafe {
         let args = cmd_get_args(self_);
+        let c = cmdq_get_client(item);
 
         let mut template = args_get(args, b'F');
         if template.is_null() {
@@ -52,7 +53,7 @@ unsafe fn cmd_list_sessions_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
                 format_flags::empty(),
             );
             format_add!(ft, "line", "{n}");
-            format_defaults(ft, null_mut(), NonNull::new(s), None, None);
+            format_defaults(ft, c, NonNull::new(s), None, None);
 
             let flag;
             if !filter.is_null() {

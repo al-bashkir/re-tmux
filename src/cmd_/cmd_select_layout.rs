@@ -86,7 +86,7 @@ unsafe fn cmd_select_layout_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
                 }
 
                 oldlayout = (*w).old_layout;
-                (*w).old_layout = layout_dump(w, (*w).layout_root)
+                (*w).old_layout = layout_dump(w, (*w).layout_root, 0)
                     .map_or_default(|s| CString::new(s).unwrap().into_raw().cast());
 
                 if next || previous {

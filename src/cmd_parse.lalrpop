@@ -77,7 +77,7 @@ pub Expanded: NonNull<u8> = {
         cmd_find_from_client(fs.as_mut_ptr(), c, cmd_find_flags::empty());
         fs.as_ptr()
       };
-      let ft = format_create(null_mut(), (*pi).item, FORMAT_NONE, flags);
+      let ft = format_create(c, (*pi).item, FORMAT_NONE, flags);
       format_defaults(ft, c, NonNull::new((*fsp).s), NonNull::new((*fsp).wl), NonNull::new((*fsp).wp));
 
       let value = format_expand(ft, arg1.as_ptr());

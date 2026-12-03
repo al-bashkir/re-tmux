@@ -42,6 +42,7 @@ unsafe fn cmd_list_windows_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
     unsafe {
         let args = cmd_get_args(self_);
         let target = cmdq_get_target(item);
+        let c = cmdq_get_client(item);
 
         let mut template = args_get(args, b'F');
         let filter = args_get(args, b'f');
@@ -71,7 +72,7 @@ unsafe fn cmd_list_windows_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
                 format_flags::empty(),
             );
             format_add!(ft, "line", "{n}");
-            format_defaults(ft, null_mut(), NonNull::new(s), NonNull::new(wl), None);
+            format_defaults(ft, c, NonNull::new(s), NonNull::new(wl), None);
 
             let flag;
             if !filter.is_null() {

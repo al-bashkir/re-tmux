@@ -85,6 +85,7 @@ fn cmd_list_panes_window(
 ) {
     unsafe {
         let args = cmd_get_args(self_);
+        let c = cmdq_get_client(item);
 
         let mut template = args_get_(args, 'F');
         if template.is_null() {
@@ -143,7 +144,7 @@ fn cmd_list_panes_window(
                 format_flags::empty(),
             );
             format_add!(ft, "line", "{n}");
-            format_defaults(ft, null_mut(), NonNull::new(s), NonNull::new(wl), NonNull::new(wp));
+            format_defaults(ft, c, NonNull::new(s), NonNull::new(wl), NonNull::new(wp));
 
             let flag;
             if !filter.is_null() {

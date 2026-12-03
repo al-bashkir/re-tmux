@@ -1705,6 +1705,9 @@ enum layout_type {
 /// The layout cell is of a floating pane (it is a child of the root cell, outside the tiling).
 const LAYOUT_CELL_FLOATING: i32 = 0x1;
 
+/// Dump a layout in the old (version 1) string format.
+const LAYOUT_CUSTOM_OLD_FORMAT: i32 = 0x1;
+
 /// Layout cell sizes and position.
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -2558,7 +2561,8 @@ bitflags::bitflags! {
         const CONTROL_PAUSEAFTER = 0x0100000000u64;
         const CONTROL_WAITEXIT   = 0x0200000000u64;
         const WINDOWSIZECHANGED  = 0x0400000000u64;
-        const BRACKETPASTING     = 0x1000000000u64;
+        const CONTROL_NEWLAYOUTS = 0x0800000000u64;
+        const BRACKETPASTING    = 0x1000000000u64;
         const ASSUMEPASTING      = 0x2000000000u64;
         const WRITE_ACK          = 0x4000000000u64;
         const NO_DETACH_ON_DESTROY = 0x8000000000u64;
