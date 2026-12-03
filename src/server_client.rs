@@ -2421,7 +2421,7 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
             }
             if !prompt {
             cursor = 0;
-            pane_mode = (*wp).base.mode;
+            pane_mode = (*s).mode;
 
             tty_window_offset(tty, &raw mut ox, &raw mut oy, &raw mut sx, &raw mut sy);
             // The pane offsets are signed (a floating pane can be partly outside the window).
