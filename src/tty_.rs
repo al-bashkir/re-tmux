@@ -2407,8 +2407,9 @@ pub unsafe fn tty_cmd_cell(tty: *mut tty, ctx: *const tty_ctx) {
         let s = (*ctx).s;
         let mut vis: u32 = 0;
 
-        let px = (*ctx).xoff + (*ctx).ocx - (*ctx).wox;
-        let py = (*ctx).yoff + (*ctx).ocy - (*ctx).woy;
+        // u_int sums as in C: they wrap for a cell outside the view, which returns below.
+        let px = (*ctx).xoff.wrapping_add((*ctx).ocx).wrapping_sub((*ctx).wox);
+        let py = (*ctx).yoff.wrapping_add((*ctx).ocy).wrapping_sub((*ctx).woy);
         if !tty_is_visible(tty, ctx, (*ctx).ocx, (*ctx).ocy, 1, 1)
             || ((*gcp).data.width == 1 && !tty_check_overlay(tty, px, py))
         {
