@@ -659,7 +659,6 @@ pub unsafe fn window_pane_send_resize(wp: *mut window_pane, sx: u32, sy: u32) {
     }
 }
 
-#[expect(dead_code, reason = "the first caller is a later layout commit (3.8 layout.c)")]
 pub unsafe fn window_has_floating_panes(w: *mut window) -> bool {
     unsafe {
         tailq_foreach::<_, discr_entry>(&raw mut (*w).panes)

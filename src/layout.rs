@@ -1984,24 +1984,38 @@ pub unsafe fn layout_floating_args_parse(
             }
         }
 
-        // A position that is not given is a step right and down from the last new pane.
+        // A position that is not given is a step right and down from the last new pane, which
+        // starts again when there is no floating pane or when the step would put any part of the
+        // new pane outside the window.
+        if !window_has_floating_panes(w) {
+            (*w).last_new_pane_x = 0;
+            (*w).last_new_pane_y = 0;
+        }
         if ox == i32::MAX {
-            ox = if (*w).last_new_pane_x == 0 || (*w).last_new_pane_x > (*w).sx {
-                4
+            if (*w).last_new_pane_x == 0 {
+                ox = 4;
             } else {
-                (*w).last_new_pane_x as i32 + 4
-            };
+                let pad = i32::from(lines != pane_lines::PANE_LINES_NONE);
+                ox = (*w).last_new_pane_x as i32 + 4;
+                if ox.wrapping_add(sx).wrapping_add(pad) > (*w).sx as i32 {
+                    ox = 4;
+                }
+            }
             (*w).last_new_pane_x = ox as u32;
         } else if args_has(args, 'X') && lines != pane_lines::PANE_LINES_NONE {
             // The position given is the position of the border.
             ox = ox.saturating_add(1);
         }
         if oy == i32::MAX {
-            oy = if (*w).last_new_pane_y == 0 || (*w).last_new_pane_y > (*w).sy {
-                2
+            if (*w).last_new_pane_y == 0 {
+                oy = 2;
             } else {
-                (*w).last_new_pane_y as i32 + 2
-            };
+                let pad = i32::from(lines != pane_lines::PANE_LINES_NONE);
+                oy = (*w).last_new_pane_y as i32 + 2;
+                if oy.wrapping_add(sy).wrapping_add(pad) > (*w).sy as i32 {
+                    oy = 2;
+                }
+            }
             (*w).last_new_pane_y = oy as u32;
         } else if args_has(args, 'Y') && lines != pane_lines::PANE_LINES_NONE {
             oy = oy.saturating_add(1);
