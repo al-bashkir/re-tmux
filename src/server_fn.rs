@@ -387,10 +387,10 @@ pub unsafe fn server_destroy_pane(wp: *mut window_pane, notify: i32) {
             (*wp).pipe_fd = -1;
         }
 
-        let remain_on_exit = options_get_number_((*wp).options, "remain-on-exit");
-        if remain_on_exit != 0 && !(*wp).flags.intersects(window_pane_flags::PANE_STATUSREADY) {
+        if !(*wp).flags.intersects(window_pane_flags::PANE_STATUSREADY) {
             return;
         }
+        let remain_on_exit = options_get_number_((*wp).options, "remain-on-exit");
         'out: {
             match remain_on_exit {
                 0 => (),
