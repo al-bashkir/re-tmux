@@ -77,6 +77,7 @@ cfg_pub_mods! {
     mod input;
     mod input_keys;
     mod job_;
+    mod json;
     mod key_bindings_;
     mod key_string;
     mod keycode;
@@ -189,6 +190,7 @@ use crate::{
     input::*,
     input_keys::*,
     job_::*,
+    json::*,
     key_bindings_::*,
     key_string::*,
     keycode::*,

@@ -22,8 +22,8 @@ pub static CMD_DISPLAY_MESSAGE_ENTRY: cmd_entry = cmd_entry {
     name: "display-message",
     alias: Some("display"),
 
-    args: args_parse::new("aCc:d:lINpt:F:v", 0, 1, None),
-    usage: "[-aCIlNpv] [-c target-client] [-d delay] [-F format] [-t target-pane] [message]",
+    args: args_parse::new("aCc:d:jlINpt:F:v", 0, 1, None),
+    usage: "[-aCIjlNpv] [-c target-client] [-d delay] [-F format] [-t target-pane] [message]",
 
     target: cmd_entry_flag::new(
         b't',
@@ -57,8 +57,9 @@ unsafe fn cmd_display_message_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd
         let nflag = args_has(args, 'N');
         let cflag = args_has(args, 'C');
         let count = args_count(args);
+        let jflag = args_has(args, 'j');
 
-        if args_has(args, 'I') {
+        if args_has(args, 'I') && !jflag {
             if wp.is_null() {
                 return cmd_retval::CMD_RETURN_NORMAL;
             }
@@ -98,7 +99,11 @@ unsafe fn cmd_display_message_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd
             args_get_(args, 'F')
         };
         if template.is_null() {
-            template = DISPLAY_MESSAGE_TEMPLATE;
+            template = if jflag {
+                c!("")
+            } else {
+                DISPLAY_MESSAGE_TEMPLATE
+            };
         }
 
         // -c is intended to be the client where the message should be
@@ -121,17 +126,35 @@ unsafe fn cmd_display_message_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd
         let ft = format_create(cmdq_get_client(item), item, FORMAT_NONE, flags);
         format_defaults(ft, c, NonNull::new(s), NonNull::new(wl), NonNull::new(wp));
 
-        if args_has(args, 'a') {
+        if args_has(args, 'a') && !jflag {
             format_each(ft, cmd_display_message_each, item);
             format_free(ft);
             return cmd_retval::CMD_RETURN_NORMAL;
         }
 
-        let msg = if args_has(args, 'l') {
+        let mut msg = if args_has(args, 'l') {
             xstrdup(template).as_ptr()
         } else {
             format_expand_time(ft, template)
         };
+        if jflag {
+            // SAFETY: msg is a NUL-terminated string from xstrdup or format_expand_time.
+            let input = CStr::from_ptr(msg.cast()).to_bytes();
+            let jn = match json_parse(input) {
+                Ok(jn) => jn,
+                Err(cause) => {
+                    cmdq_error!(item, "{}", cause);
+                    free_(msg);
+                    format_free(ft);
+                    return cmd_retval::CMD_RETURN_ERROR;
+                }
+            };
+            free_(msg);
+            let mut out = json_to_string(&jn);
+            out.push(b'\0');
+            // SAFETY: out is NUL-terminated and has no other NUL (a parsed string has none).
+            msg = xstrdup(out.as_ptr()).as_ptr();
+        }
 
         if cmdq_get_client(item).is_null() {
             cmdq_error!(item, "{}", _s(msg));
