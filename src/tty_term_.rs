@@ -386,7 +386,7 @@ pub unsafe fn tty_term_override_next(s: &str, offset: *mut usize) -> *mut u8 {
     }
 }
 
-pub unsafe fn tty_term_apply(term: *mut tty_term, capabilities: &str, quiet: i32) {
+pub unsafe fn tty_term_apply(term: *mut tty_term, capabilities: &str, quiet: i32, flags: term_flags) {
     unsafe {
         let mut code: *mut tty_code;
         let mut offset = 0usize;
@@ -438,6 +438,9 @@ pub unsafe fn tty_term_apply(term: *mut tty_term, capabilities: &str, quiet: i32
                     continue;
                 }
                 code = (*term).codes.add(i as usize);
+                if flags.intersects(term_flags::TERM_NOREPLACE) && (*code).type_ != tty_code_type::None {
+                    continue;
+                }
 
                 if remove != 0 {
                     (*code).type_ = tty_code_type::None;
@@ -488,7 +491,7 @@ pub unsafe fn tty_term_apply_overrides(term: *mut tty_term) {
             offset = 0;
             first = tty_term_override_next(&cstr_to_str(s), &raw mut offset);
             if !first.is_null() && fnmatch(first, (*term).name, 0) == 0 {
-                tty_term_apply(term, &cstr_to_str(s.add(offset)), 0);
+                tty_term_apply(term, &cstr_to_str(s.add(offset)), 0, term_flags::empty());
             }
             a = options_array_next(a);
         }

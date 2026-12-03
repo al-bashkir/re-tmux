@@ -136,7 +136,7 @@ static TTY_FEATURE_CSTYLE_CAPABILITIES: &[&str] = &["Ss=\\E[%p1%d q", "Se=\\E[2 
 static TTY_FEATURE_CSTYLE: tty_feature = tty_feature::new(
     "cstyle",
     TTY_FEATURE_CSTYLE_CAPABILITIES,
-    term_flags::empty(),
+    term_flags::TERM_NOREPLACE,
 );
 
 /// Terminal supports cursor colours.
@@ -394,9 +394,9 @@ pub unsafe fn tty_apply_features(term: *mut tty_term) -> bool {
             log_debug!("applying terminal feature: {}", tf.name);
             for capability in tf.capabilities {
                 log_debug!("adding capability: {}", capability);
-                tty_term_apply(term, capability, 1);
+                tty_term_apply(term, capability, 1, tf.flags);
             }
-            (*term).flags |= tf.flags;
+            (*term).flags |= tf.flags & !term_flags::TERM_NOREPLACE;
             if std::ptr::eq(tf, &TTY_FEATURE_UTF8) {
                 (*c).flags |= client_flag::UTF8;
             }
