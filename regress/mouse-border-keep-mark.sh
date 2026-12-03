@@ -1,9 +1,8 @@
 #!/bin/sh
 
-# tmux 3.7 binds MouseDown1Border to "select-pane -M" in the root table, so a
-# click on a pane border clears the marked pane (floating panes are selected
-# by it). tmux 3.8 binds it to "select-pane -t =" and keeps the mark, so this
-# script does not pass on 3.8.
+# MouseDown1Border is bound to "select-pane -t =" in the root table (tmux
+# ff7d45ad05 "Do not cancel mark when click on border"): a click on a pane
+# border selects the pane under the mouse and keeps the marked pane.
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -25,16 +24,18 @@ $TMUX split-window -h cat || exit 1
 $TMUX2 new -d -x81 -y21 "env TERM=xterm-256color $TMUX attach" || exit 1
 sleep 1
 
-$TMUX list-keys -T root | grep -q 'MouseDown1Border .*select-pane -M' ||
+$TMUX list-keys -T root | grep -q 'MouseDown1Border .*select-pane -t =$' ||
 	fail "no MouseDown1Border binding"
 
-# A click on a pane keeps the mark; a click on the border (column 41) clears it.
-$TMUX select-pane -m -t:.0 || exit 1
-[ "$($TMUX display -p -t:.0 '#{pane_marked}')" = 1 ] || fail "pane not marked"
+# The split-window pane (1) is active; the border is at column 41. Mark the
+# active pane and click on the border: the mark stays.
+$TMUX select-pane -m -t:.1 || exit 1
+[ "$($TMUX display -p -t:.1 '#{pane_marked}')" = 1 ] || fail "pane not marked"
 click 10 5
-[ "$($TMUX display -p -t:.0 '#{pane_marked}')" = 1 ] || fail "click on a pane cleared the mark"
+[ "$($TMUX display -p -t:.0 '#{pane_active}')" = 1 ] || fail "click on a pane did not select it"
+[ "$($TMUX display -p -t:.1 '#{pane_marked}')" = 1 ] || fail "click on a pane cleared the mark"
 click 41 5
-[ "$($TMUX display -p -t:.0 '#{pane_marked}')" = 0 ] || fail "click on the border kept the mark"
+[ "$($TMUX display -p -t:.1 '#{pane_marked}')" = 1 ] || fail "click on the border cleared the mark"
 
 $TMUX kill-server 2>/dev/null
 $TMUX2 kill-server 2>/dev/null
