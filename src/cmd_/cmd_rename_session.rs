@@ -41,7 +41,7 @@ unsafe fn cmd_rename_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
 
         let tmp = format_single_from_target(item, args_string(args, 0));
         if !check_name(tmp) {
-            cmdq_error!(item, "invalid session name: {}", _s(tmp));
+            invalid_name_error(item, "session", tmp);
             free_(tmp);
             return cmd_retval::CMD_RETURN_ERROR;
         }

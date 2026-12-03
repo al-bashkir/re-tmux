@@ -40,7 +40,7 @@ unsafe fn cmd_rename_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
 
         let name = format_single_from_target(item, args_string(args, 0));
         if !check_name(name) {
-            cmdq_error!(item, "invalid window name: {}", _s(name));
+            invalid_name_error(item, "window", name);
             free_(name);
             return cmd_retval::CMD_RETURN_ERROR;
         }

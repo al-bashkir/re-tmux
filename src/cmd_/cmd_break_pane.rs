@@ -109,7 +109,7 @@ pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
         }
 
         if !name.is_null() && !check_name(name) {
-            cmdq_error!(item, "invalid window name: {}", _s(name));
+            invalid_name_error(item, "window", name);
             return cmd_retval::CMD_RETURN_ERROR;
         }
 

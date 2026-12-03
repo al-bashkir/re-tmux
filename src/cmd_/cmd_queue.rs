@@ -872,15 +872,22 @@ macro_rules! cmdq_error {
 }
 pub(crate) use cmdq_error;
 pub unsafe fn cmdq_error_(item: *mut cmdq_item, args: std::fmt::Arguments) {
+    unsafe { cmdq_error_bytes(item, args.to_string().as_bytes()) }
+}
+
+/// Report an error. A client that gets the text on its output (not in the status line) gets
+/// the bytes as they are, also when they are not valid UTF-8.
+pub unsafe fn cmdq_error_bytes(item: *mut cmdq_item, text: &[u8]) {
     unsafe {
         let c = (*item).client;
         let cmd = (*item).cmd;
         let mut file = null();
         let line = AtomicU32::new(0);
 
-        let mut msg = args.to_string();
-        msg.push('\0');
-        let mut msg = msg.leak().as_mut_ptr().cast();
+        let mut msg = Vec::with_capacity(text.len() + 1);
+        msg.extend_from_slice(text);
+        msg.push(b'\0');
+        let mut msg = msg.leak().as_mut_ptr();
 
         log_debug!("cmdq_error: {}", _s(msg));
 
@@ -904,10 +911,13 @@ pub unsafe fn cmdq_error_(item: *mut cmdq_item, args: std::fmt::Arguments) {
                 msg = utf8_sanitize(tmp);
                 free_(tmp);
             }
+            // SAFETY: msg is NUL-terminated.
+            let mut line = CStr::from_ptr(msg.cast()).to_bytes().to_vec();
             if (*c).flags.intersects(client_flag::CONTROL) {
-                control_write!(c, "{}", _s(msg));
+                control_write_bytes(c, &line);
             } else {
-                file_error!(c, "{}\n", _s(msg));
+                line.push(b'\n');
+                file_error_buffer(c, line.as_mut_ptr().cast(), line.len());
             }
             (*c).retval = 1;
         } else {

@@ -220,6 +220,21 @@ pub unsafe fn file_vprint(c: *mut client, args: std::fmt::Arguments) {
 }
 
 pub unsafe fn file_print_buffer(c: *mut client, data: *mut c_void, size: usize) {
+    unsafe { file_write_stream_buffer(c, 1, STDOUT_FILENO, data, size) }
+}
+
+/// Write bytes to the standard error of a client, as they are.
+pub unsafe fn file_error_buffer(c: *mut client, data: *mut c_void, size: usize) {
+    unsafe { file_write_stream_buffer(c, 2, STDERR_FILENO, data, size) }
+}
+
+unsafe fn file_write_stream_buffer(
+    c: *mut client,
+    stream: i32,
+    fd: c_int,
+    data: *mut c_void,
+    size: usize,
+) {
     unsafe {
         let mut find: client_file = zeroed();
         let mut msg: msg_write_open = zeroed();
@@ -228,17 +243,17 @@ pub unsafe fn file_print_buffer(c: *mut client, data: *mut c_void, size: usize) 
             return;
         }
 
-        find.stream = 1;
+        find.stream = stream;
 
         let mut cf = rb_find(&raw mut (*c).files, &raw mut find);
         if cf.is_null() {
-            cf = file_create_with_client(c, 1, None, null_mut());
+            cf = file_create_with_client(c, stream, None, null_mut());
             (*cf).path = xstrdup(c!("-")).as_ptr();
 
             evbuffer_add((*cf).buffer, data, size);
 
-            msg.stream = 1;
-            msg.fd = STDOUT_FILENO;
+            msg.stream = stream;
+            msg.fd = fd;
             msg.flags = 0;
             proc_send(
                 (*c).peer,
@@ -254,45 +269,6 @@ pub unsafe fn file_print_buffer(c: *mut client, data: *mut c_void, size: usize) 
     }
 }
 
-macro_rules! file_error {
-   ($client:expr, $fmt:literal $(, $args:expr)* $(,)?) => {
-        crate::file::file_error_($client, format_args!($fmt $(, $args)*))
-    };
-}
-pub(crate) use file_error;
-pub unsafe fn file_error_(c: *mut client, args: std::fmt::Arguments) {
-    unsafe {
-        let mut find: client_file = zeroed();
-        let mut msg: msg_write_open = zeroed();
-
-        if !file_can_print(c) {
-            return;
-        }
-
-        find.stream = 2;
-        let mut cf = rb_find(&raw mut (*c).files, &raw mut find);
-        if cf.is_null() {
-            cf = file_create_with_client(c, 2, None, null_mut());
-            (*cf).path = xstrdup(c!("-")).as_ptr();
-
-            evbuffer_add_vprintf((*cf).buffer, args);
-
-            msg.stream = 2;
-            msg.fd = STDERR_FILENO;
-            msg.flags = 0;
-            proc_send(
-                (*c).peer,
-                msgtype::MSG_WRITE_OPEN,
-                -1,
-                &raw mut msg as _,
-                size_of::<msg_write_open>(),
-            );
-        } else {
-            evbuffer_add_vprintf((*cf).buffer, args);
-            file_push(cf);
-        }
-    }
-}
 
 pub unsafe fn file_write(
     c: *mut client,
