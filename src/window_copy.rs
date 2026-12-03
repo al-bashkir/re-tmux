@@ -5432,6 +5432,8 @@ pub unsafe fn window_copy_search_marks(
                 }
                 if libc::regcomp(&raw mut reg, sbuf, cflags) != 0 {
                     free_(sbuf);
+                    free_((*data).searchmark);
+                    (*data).searchmark = null_mut();
                     return false;
                 }
                 free_(sbuf);
