@@ -91,7 +91,12 @@ static WINDOW_CLIENT_INFO_LINES: &[&str] = &[
         " ",
         window_client_feature!("title")
     ),
-    concat!("              #[#{E:tree-mode-border-style},acs]x#[default] ", window_client_feature!("usstyle")),
+    concat!(
+        "              #[#{E:tree-mode-border-style},acs]x#[default] ",
+        window_client_feature!("usstyle"),
+        " ",
+        window_client_feature!("utf8")
+    ),
     "#[#{E:tree-mode-border-style},acs]qqqqqqqqqqqqqqn#{R:q,#{window_width}}#[default]",
     "#[fg=themelightgrey]prefix        #[#{E:tree-mode-border-style},acs]x#[default] #{prefix}",
     "#[fg=themelightgrey]mouse         #[#{E:tree-mode-border-style},acs]x#[default] #{?mouse,#{?#{I/c:kmous},,#[fg=themered]}on,#[fg=themelightgrey]off} #{?#{I/c:kmous},,#[align=right]unavailable: [kmous] missing}",

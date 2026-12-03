@@ -222,8 +222,11 @@ static TTY_FEATURE_PROGRESSBAR: tty_feature = tty_feature::new(
     term_flags::empty(),
 );
 
+/// Terminal supports UTF-8.
+static TTY_FEATURE_UTF8: tty_feature = tty_feature::new("utf8", &[], term_flags::empty());
+
 /// Available terminal features.
-static TTY_FEATURES: [&tty_feature; 21] = [
+static TTY_FEATURES: [&tty_feature; 22] = [
     &TTY_FEATURE_256,
     &TTY_FEATURE_BPASTE,
     &TTY_FEATURE_CCOLOUR,
@@ -245,6 +248,7 @@ static TTY_FEATURES: [&tty_feature; 21] = [
     &TTY_FEATURE_SYNC,
     &TTY_FEATURE_TITLE,
     &TTY_FEATURE_USSTYLE,
+    &TTY_FEATURE_UTF8,
 ];
 
 /// Parse features for a client.
@@ -339,6 +343,12 @@ pub unsafe fn tty_get_features(feat: i32) -> *const u8 {
 /// last feature in that case, because it tests `tf == NULL` after a loop that sets `tf` each time).
 pub unsafe fn tty_feature_present(term: *mut tty_term, name: &str) -> bool {
     unsafe {
+        if name == "utf8" {
+            return (*(*(*term).tty).client)
+                .flags
+                .intersects(client_flag::UTF8);
+        }
+
         let Some((i, tf)) = TTY_FEATURES
             .iter()
             .copied()
@@ -354,7 +364,7 @@ pub unsafe fn tty_feature_present(term: *mut tty_term, name: &str) -> bool {
 
         // We don't just have the feature flag set. Check if the capabilities supported by the
         // client are actually set instead.
-        if name == "ignorefkeys" {
+        if tf.capabilities.is_empty() || name == "ignorefkeys" {
             return false;
         }
         if !tf.flags.is_empty() && !(*term).flags.contains(tf.flags) {
@@ -387,6 +397,9 @@ pub unsafe fn tty_apply_features(term: *mut tty_term) -> bool {
                 tty_term_apply(term, capability, 1);
             }
             (*term).flags |= tf.flags;
+            if std::ptr::eq(tf, &TTY_FEATURE_UTF8) {
+                (*c).flags |= client_flag::UTF8;
+            }
         }
         if ((*term).applied_features | feat) == (*term).applied_features {
             return false;
