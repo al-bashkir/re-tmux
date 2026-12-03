@@ -1655,7 +1655,7 @@ pub unsafe fn format_cb_client_last_session(ft: *mut format_tree) -> format_tabl
 
 pub unsafe fn format_cb_client_name(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).c.is_null() {
+        if !(*ft).c.is_null() && !(*(*ft).c).name.is_null() {
             return format!("{}", _s((*(*ft).c).name)).into();
         }
         format_table_type::None
@@ -1717,7 +1717,7 @@ pub unsafe fn format_cb_client_termfeatures(ft: *mut format_tree) -> format_tabl
 
 pub unsafe fn format_cb_client_termname(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).c.is_null() {
+        if !(*ft).c.is_null() && !(*(*ft).c).term_name.is_null() {
             return format!("{}", _s((*(*ft).c).term_name)).into();
         }
         format_table_type::None
@@ -1752,7 +1752,7 @@ pub unsafe fn format_cb_client_theme(ft: *mut format_tree) -> format_table_type 
 
 pub unsafe fn format_cb_client_tty(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).c.is_null() {
+        if !(*ft).c.is_null() && !(*(*ft).c).ttyname.is_null() {
             return format!("{}", _s((*(*ft).c).ttyname)).into();
         }
         format_table_type::None
@@ -7265,5 +7265,39 @@ mod quote_shell_single_tests {
         let argv: [&[u8]; 4] = [b"sh", b"-c", b"echo 'a b'", b""];
         assert_eq!(quote_command_list(argv), b"'sh' '-c' 'echo '\\''a b'\\''' ''");
         assert_eq!(quote_command_list([]), b"");
+    }
+}
+
+#[cfg(test)]
+mod client_not_identified_tests {
+    use super::*;
+
+    /// The name, terminal name and tty of a client that has not sent its identify messages yet
+    /// are not set: the formats for them have no value, not the text "(null)".
+    #[test]
+    fn a_client_that_is_not_identified_has_no_name_terminal_or_tty() {
+        // SAFETY: an all-zero client is a valid blank client; the callbacks only read it.
+        unsafe {
+            let mut c: Box<client> = Box::new(zeroed());
+            let ft = format_create(null_mut(), null_mut(), 0, format_flags::empty());
+            (*ft).c = &raw mut *c;
+            assert!(matches!(format_cb_client_name(ft), format_table_type::None));
+            assert!(matches!(format_cb_client_termname(ft), format_table_type::None));
+            assert!(matches!(format_cb_client_tty(ft), format_table_type::None));
+
+            c.name = c!("main").cast();
+            c.term_name = xstrdup(c!("xterm")).as_ptr();
+            c.ttyname = xstrdup(c!("/dev/pts/9")).as_ptr();
+            assert!(matches!(format_cb_client_name(ft), format_table_type::String(s) if s == "main"));
+            assert!(
+                matches!(format_cb_client_termname(ft), format_table_type::String(s) if s == "xterm")
+            );
+            assert!(
+                matches!(format_cb_client_tty(ft), format_table_type::String(s) if s == "/dev/pts/9")
+            );
+            free_(c.term_name);
+            free_(c.ttyname);
+            format_free(ft);
+        }
     }
 }
