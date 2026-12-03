@@ -631,8 +631,10 @@ pub fn monitor_parse(value: &str) -> Option<(String, monitor_type, i32, String)>
         (monitor_type::MONITOR_ALL_WINDOWS, -1)
     } else if let Some(id) = what.strip_prefix('@').and_then(number) {
         (monitor_type::MONITOR_WINDOW, id)
-    } else {
+    } else if what.is_empty() {
         (monitor_type::MONITOR_SESSION, -1)
+    } else {
+        return None;
     };
     Some((name.to_string(), type_, id, format.to_string()))
 }
@@ -738,15 +740,19 @@ mod tests {
             ("n:@*:f", monitor_type::MONITOR_ALL_WINDOWS, -1),
             ("n:@3:f", monitor_type::MONITOR_WINDOW, 3),
             ("n::f", monitor_type::MONITOR_SESSION, -1),
-            ("n:x:f", monitor_type::MONITOR_SESSION, -1),
-            ("n:%-1:f", monitor_type::MONITOR_SESSION, -1),
-            ("n:@:f", monitor_type::MONITOR_SESSION, -1),
         ];
         for (value, type_, id) in cases {
             let (name, got_type, got_id, format) = monitor_parse(value).unwrap();
             assert_eq!((name.as_str(), format.as_str()), ("n", "f"), "{value}");
             assert!(got_type == type_, "{value}");
             assert_eq!(got_id, id, "{value}");
+        }
+    }
+
+    #[test]
+    fn unknown_what_is_refused() {
+        for value in ["n:x:f", "n:%-1:f", "n:@:f", "n:%x:f", "n:@x:f"] {
+            assert!(monitor_parse(value).is_none(), "{value}");
         }
     }
 
@@ -763,7 +769,6 @@ mod tests {
         assert!(type_ == monitor_type::MONITOR_PANE);
         assert_eq!(id, 7);
         // A number that does not fit an int is not an id.
-        let (_, type_, _, _) = monitor_parse("n:%99999999999:f").unwrap();
-        assert!(type_ == monitor_type::MONITOR_SESSION);
+        assert!(monitor_parse("n:%99999999999:f").is_none());
     }
 }
