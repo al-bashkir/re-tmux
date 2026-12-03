@@ -1803,6 +1803,7 @@ pub unsafe fn grid_unwrap_position(
     unsafe {
         let mut ay = 0;
         let mut yy = 0;
+        let ey = (*gd).hsize + (*gd).sy - 1;
 
         while yy < (*gd).hsize + (*gd).sy - 1 {
             if ay == wy {
@@ -1820,9 +1821,10 @@ pub unsafe fn grid_unwrap_position(
         // yy is now 0 on unwrapped line containing wx
         // Walk forwards until we find end or line now containing wx
         if wx == u32::MAX {
-            while (*(*gd).linedata.add(yy as usize))
-                .flags
-                .intersects(grid_line_flag::WRAPPED)
+            while yy < ey
+                && (*(*gd).linedata.add(yy as usize))
+                    .flags
+                    .intersects(grid_line_flag::WRAPPED)
             {
                 yy += 1;
             }
