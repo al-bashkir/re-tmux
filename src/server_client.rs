@@ -961,11 +961,16 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                     if x == (*m).lx && y == (*m).ly {
                         return KEYC_UNKNOWN;
                     }
+                    if (*c).tty.mouse_drag_status != 0 {
+                        x = (*c).tty.mouse_drag_x;
+                        y = (*c).tty.mouse_drag_y;
+                    }
                     log_debug!("drag update at {x},{y}");
                 } else {
                     x = (*m).lx;
                     y = (*m).ly;
                     b = (*m).lb;
+                    (*c).tty.mouse_drag_status = 0;
                     log_debug!("drag start at {x},{y}");
                 }
             } else if MOUSE_WHEEL((*m).b) {
@@ -1036,6 +1041,9 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
             && y >= (*m).statusat as u32
             && y < (*m).statusat as u32 + (*m).statuslines
         {
+            if type_ == key_code_type::KEYC_TYPE_MOUSEDRAG && (*c).tty.mouse_drag_flag == 0 {
+                (*c).tty.mouse_drag_status = 1;
+            }
             sr = status_get_range(c, x, y - (*m).statusat as u32);
             if sr.is_null() {
                 loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS_DEFAULT;
@@ -1300,14 +1308,19 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
             // where the user grabbed. (px and py are 0 after an event on the status line, where
             // C reads them unset.)
             if (*c).tty.mouse_drag_flag == 0 {
-                (*c).tty.mouse_drag_x = px;
-                (*c).tty.mouse_drag_y = py;
+                if (*c).tty.mouse_drag_status != 0 {
+                    (*c).tty.mouse_drag_x = x;
+                    (*c).tty.mouse_drag_y = y;
+                } else {
+                    (*c).tty.mouse_drag_x = px;
+                    (*c).tty.mouse_drag_y = py;
+                }
             }
             (*c).tty.mouse_drag_flag = MOUSE_BUTTONS(b) as i32 + 1;
 
-            // Only change pane if not already dragging a pane border. (C does not check for a
+            // Change the pane if the drag did not start on status line. (C does not check for a
             // missing pane or for an event on the status line, where px and py are not set.)
-            if lwp.is_null() && have_pos {
+            if (*c).tty.mouse_drag_status == 0 && lwp.is_null() && have_pos {
                 let first_wp = window_get_active_at(w, px, py);
                 if !first_wp.is_null() {
                     (*c).tty.mouse_last_pane = (*first_wp).id as i32;
