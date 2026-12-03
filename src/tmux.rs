@@ -475,7 +475,7 @@ pub unsafe fn tmux_main(mut argc: i32, mut argv: *mut *mut u8, _env: *mut *mut u
                 }
                 b'h' => usage(0),
                 b'V' => {
-                    c_println!("tmux-rs {}", getversion());
+                    c_println!("tmux {}", getversion());
                     std::process::exit(0);
                 }
                 b'l' => flags |= client_flag::LOGIN,

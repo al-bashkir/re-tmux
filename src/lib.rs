@@ -267,7 +267,8 @@ macro_rules! env_or {
         }
     };
 }
-const TMUX_VERSION: &str = env_or!("TMUX_VERSION", env!("CARGO_PKG_VERSION"));
+// The tmux version tmux-rs matches (not the crate version): plugins and scripts check it.
+const TMUX_VERSION: &str = env_or!("TMUX_VERSION", "3.8");
 const TMUX_CONF: &str = env_or!(
     "TMUX_CONF",
     "/etc/tmux.conf:~/.tmux.conf:$XDG_CONFIG_HOME/tmux/tmux.conf:~/.config/tmux/tmux.conf"
