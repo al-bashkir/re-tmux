@@ -469,7 +469,7 @@ mod tests {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn default_features(name: &str) -> String {
-        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let name = std::ffi::CString::new(name).unwrap();
         // SAFETY: a zeroed client has no features; name is a NUL-terminated string.
         unsafe {
@@ -480,7 +480,7 @@ mod tests {
     }
 
     fn parse(sep: &CStr, lists: &[&str]) -> (String, String) {
-        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // SAFETY: a zeroed client has no features; sep is a NUL-terminated string.
         unsafe {
             let mut c: client = zeroed();
@@ -515,7 +515,7 @@ mod tests {
 
     #[test]
     fn at_without_disabled_list_only_removes() {
-        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut feat = 0;
         // SAFETY: feat is a valid int and the strings are NUL-terminated.
         unsafe {

@@ -123,14 +123,13 @@ pub unsafe fn spawn_window(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut 
         // panes except one.
         if (*sc).flags.intersects(spawn_flags::SPAWN_RESPAWN) {
             w = (*(*sc).wl).window;
-            if !(*sc).flags.intersects(SPAWN_KILL) {
-                if tailq_foreach::<_, discr_entry>(&raw mut (*w).panes)
+            if !(*sc).flags.intersects(SPAWN_KILL)
+                && tailq_foreach::<_, discr_entry>(&raw mut (*w).panes)
                     .map(NonNull::as_ptr)
                     .any(|wp| (*wp).fd != -1)
-                {
-                    *cause = format_nul!("window {}:{} still active", (*s).name, (*(*sc).wl).idx,);
-                    return null_mut();
-                }
+            {
+                *cause = format_nul!("window {}:{} still active", (*s).name, (*(*sc).wl).idx,);
+                return null_mut();
             }
 
             (*sc).wp0 = tailq_first(&raw mut (*w).panes);

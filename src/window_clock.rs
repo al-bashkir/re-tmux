@@ -311,7 +311,7 @@ pub unsafe fn window_clock_draw_screen(wme: NonNull<window_mode_entry>) {
         let tim_len = strlen(&raw const tim as _) as u32;
         if screen_size_x(s) < 6 * tim_len || screen_size_y(s) < 6 {
             if screen_size_x(s) >= tim_len && screen_size_y(s) != 0 {
-                x = (screen_size_x(s) / 2) - (tim_len / 2) as u32;
+                x = (screen_size_x(s) / 2) - (tim_len / 2);
                 y = screen_size_y(s) / 2;
                 screen_write_cursormove(&raw mut ctx, x as i32, y as i32, 0);
 

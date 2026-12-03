@@ -1948,18 +1948,17 @@ unsafe fn server_client_handle_key0(
                     .intersects(window_pane_flags::PANE_CAPTUREALLKEYS)
                 && tailq_empty(&raw mut (*capture).modes)
                 && !KEYC_IS_MOUSE((*event).key)
+                && !(*capture).flags.intersects(window_pane_flags::PANE_EXITED)
             {
-                if !(*capture).flags.intersects(window_pane_flags::PANE_EXITED) {
-                    window_pane_key(
-                        capture,
-                        c,
-                        s,
-                        (*s).curw,
-                        (*event).key,
-                        &raw mut (*event).m,
-                    );
-                    return 0;
-                }
+                window_pane_key(
+                    capture,
+                    c,
+                    s,
+                    (*s).curw,
+                    (*event).key,
+                    &raw mut (*event).m,
+                );
+                return 0;
             }
 
             if server_client_handle_menu_key(c, event) {

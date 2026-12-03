@@ -2350,7 +2350,12 @@ mod tests {
         complete_add(&mut list, "a");
         assert_eq!(list, ["a", "b"]);
         let prefix = |items: &[&str]| {
-            complete_prefix(&items.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+            complete_prefix(
+                &items
+                    .iter()
+                    .map(std::string::ToString::to_string)
+                    .collect::<Vec<_>>(),
+            )
         };
         assert_eq!(prefix(&["new-window", "new-session"]), "new-");
         assert_eq!(prefix(&["list-keys"]), "list-keys");
@@ -2791,7 +2796,7 @@ mod tests {
         unsafe {
             let mut pr = make("", prompt_flags::empty(), modekey::MODEKEY_EMACS);
             pr.inputcb = Some(never_close);
-            pr.data = 1 as *mut c_void;
+            pr.data = std::ptr::dangling_mut::<c_void>();
             let pr = Box::into_raw(Box::new(pr));
             let mut redraw = false;
             assert!(prompt_key(pr, null_mut(), 'a' as key_code, &mut redraw) == prompt_key_result::PROMPT_KEY_HANDLED);

@@ -307,8 +307,7 @@ pub unsafe extern "C-unwind" fn client_main(
         }
 
         let termname = std::env::var("TERM")
-            .map(|s| CString::new(s).unwrap())
-            .unwrap_or_default();
+            .map_or_default(|s| CString::new(s).unwrap());
 
         /*
             // TODO no pledge

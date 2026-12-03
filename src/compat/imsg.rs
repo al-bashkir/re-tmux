@@ -588,7 +588,7 @@ mod tests {
         fd
     }
 
-    /// An imsgbuf in zeroed memory, as proc_add_peer gets it from xcalloc.
+    /// An imsgbuf in zeroed memory, as `proc_add_peer` gets it from xcalloc.
     fn new_imsgbuf(fd: c_int) -> *mut imsgbuf {
         let ibuf = Box::into_raw(Box::new(MaybeUninit::<imsgbuf>::zeroed())).cast::<imsgbuf>();
         unsafe { imsg_init(ibuf, fd) };

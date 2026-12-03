@@ -351,7 +351,8 @@ mod tests {
 
     #[test]
     fn the_history_file_is_an_absolute_path_or_in_the_home_directory() {
-        let path = |s: &[u8], h: Option<&[u8]>| history_path(s, h).map(|p| p.into_os_string());
+        let path =
+            |s: &[u8], h: Option<&[u8]>| history_path(s, h).map(std::path::PathBuf::into_os_string);
         assert_eq!(path(b"/a/b", None).unwrap(), "/a/b");
         assert_eq!(path(b"~/h", Some(b"/home/u")).unwrap(), "/home/u/h");
         assert_eq!(path(b"~/h", None), None);

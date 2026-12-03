@@ -293,8 +293,6 @@ pub unsafe fn window_copy_clone_screen(
         let mut wx: u32 = 0;
         let mut wy: u32 = 0;
 
-        let reflow;
-
         let dst: *mut screen = xcalloc1();
 
         let mut sy = screen_hsize(src) + screen_size_y(src);
@@ -327,13 +325,13 @@ pub unsafe fn window_copy_clone_screen(
             (*dst).cy = (*src).cy;
         }
 
-        if !cx.is_null() && !cy.is_null() {
+        let reflow = if !cx.is_null() && !cy.is_null() {
             *cx = (*dst).cx;
             *cy = screen_hsize(dst) + (*dst).cy;
-            reflow = screen_size_x(hint) != screen_size_x(dst);
+            screen_size_x(hint) != screen_size_x(dst)
         } else {
-            reflow = false;
-        }
+            false
+        };
         if reflow {
             grid_wrap_position((*dst).grid, *cx, *cy, &raw mut wx, &raw mut wy);
         }
@@ -1046,8 +1044,7 @@ pub unsafe fn window_copy_cursor_hyperlink_cb(ft: *mut format_tree) -> format_ta
             (*gd).hsize + (*data).cy,
             &raw mut (*data).screen,
         )
-        .map(Into::into)
-        .unwrap_or_default()
+        .map_or_default(Into::into)
     }
 }
 
@@ -1078,8 +1075,7 @@ pub unsafe fn window_copy_search_match_cb(ft: *mut format_tree) -> format_table_
         let data: *mut window_copy_mode_data = (*wme).data.cast();
 
         window_copy_match_at_cursor(data)
-            .map(Into::into)
-            .unwrap_or_default()
+            .map_or_default(Into::into)
     }
 }
 
@@ -2045,8 +2041,8 @@ pub unsafe fn window_copy_cmd_previous_matching_bracket(
         let mut np = (*wme).prefix;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let s: *mut screen = (*data).backing;
-        let open: [u8; 4] = [b'{', b'[', b'(', b'\0'];
-        let close: [u8; 4] = [b'}', b']', b')', b'\0'];
+        let open: [u8; 4] = *b"{[(\0";
+        let close: [u8; 4] = *b"}])\0";
 
         let mut found: u8 = b'\0';
         let mut cp: *mut u8;
@@ -2146,8 +2142,8 @@ pub unsafe fn window_copy_cmd_next_matching_bracket(
         let mut np = (*wme).prefix;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let s: *mut screen = (*data).backing;
-        let open: [u8; 4] = [b'{', b'[', b'(', b'\0'];
-        let close: [u8; 4] = [b'}', b']', b')', b'\0'];
+        let open: [u8; 4] = *b"{[(\0";
+        let close: [u8; 4] = *b"}])\0";
 
         let mut found = b'\0';
         let mut gc: grid_cell = zeroed();
@@ -3251,7 +3247,7 @@ pub unsafe fn window_copy_cmd_search_backward_incremental(
             window_copy_clear_marks(wme);
             return window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW;
         }
-        match prefix as u8 {
+        match prefix {
             b'=' | b'-' => {
                 (*data).searchtype = window_copy::WINDOW_COPY_SEARCHUP;
                 (*data).searchregex = 0;
@@ -3314,7 +3310,7 @@ pub unsafe fn window_copy_cmd_search_forward_incremental(
             window_copy_clear_marks(wme);
             return window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW;
         }
-        match prefix as u8 {
+        match prefix {
             b'=' | b'+' => {
                 (*data).searchtype = window_copy::WINDOW_COPY_SEARCHDOWN;
                 (*data).searchregex = 0;
@@ -6695,8 +6691,7 @@ pub unsafe fn window_copy_get_selection(wme: *mut window_mode_entry, len: *mut u
 
         if (*data).screen.sel.is_null() && (*data).lineflag == line_sel::LINE_SEL_NONE {
             buf = window_copy_match_at_cursor(data)
-                .map(|s| String::leak(s).as_mut_ptr())
-                .unwrap_or_default();
+                .map_or_default(|s| String::leak(s).as_mut_ptr());
             if !buf.is_null() {
                 *len = strlen(buf);
             } else {

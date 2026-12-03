@@ -15,7 +15,7 @@ use crate::*;
 
 /// Default grid cell data.
 pub static GRID_DEFAULT_CELL: grid_cell = grid_cell::new(
-    utf8_data::new([b' '], 0, 1, 1),
+    utf8_data::new(*b" ", 0, 1, 1),
     grid_attr::empty(),
     grid_flag::empty(),
     8,
@@ -27,7 +27,7 @@ pub static GRID_DEFAULT_CELL: grid_cell = grid_cell::new(
 /// Padding grid cell data. Padding cells are the only zero width cell that
 /// appears in the grid - because of this, they are always extended cells.
 pub static GRID_PADDING_CELL: grid_cell = grid_cell::new(
-    utf8_data::new([b'!'], 0, 0, 0),
+    utf8_data::new(*b"!", 0, 0, 0),
     grid_attr::empty(),
     grid_flag::PADDING,
     8,
@@ -38,7 +38,7 @@ pub static GRID_PADDING_CELL: grid_cell = grid_cell::new(
 
 /// Cleared grid cell data.
 pub static GRID_CLEARED_CELL: grid_cell = grid_cell::new(
-    utf8_data::new([b' '], 0, 1, 1),
+    utf8_data::new(*b" ", 0, 1, 1),
     grid_attr::empty(),
     grid_flag::CLEARED,
     8,
@@ -1411,7 +1411,7 @@ pub unsafe fn grid_string_cells(
         }
 
         if flags.intersects(grid_string_flags::GRID_STRING_TRIM_SPACES) {
-            while off > 0 && *buf.add(off - 1) as u8 == b' ' {
+            while off > 0 && *buf.add(off - 1) == b' ' {
                 off -= 1;
             }
         }

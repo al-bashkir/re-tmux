@@ -277,7 +277,7 @@ const TMUX_SOCK: &str = env_or!("TMUX_SOCK", "$TMUX_TMPDIR:/tmp/");
 /// Mode bits that must not be set on the socket directory (default o+rwx).
 const TMUX_SOCK_PERM: ::libc::mode_t = 7;
 const TMUX_TERM: &str = env_or!("TMUX_TERM", "screen");
-/// Whether the mouse option is on by default (tmux builds with TMUX_MOUSE=1).
+/// Whether the mouse option is on by default (tmux builds with `TMUX_MOUSE=1`).
 const TMUX_MOUSE: i64 = 1;
 const TMUX_LOCK_CMD: &str = env_or!("TMUX_LOCK_CMD", "lock -np");
 
@@ -815,12 +815,8 @@ enum cell_type {
 }
 
 /// Cell borders.
-const CELL_BORDERS: [u8; 13] = [
-    b' ', b'x', b'q', b'l', b'k', b'm', b'j', b'w', b'v', b't', b'u', b'n', b'~',
-];
-const SIMPLE_BORDERS: [u8; 13] = [
-    b' ', b'|', b'-', b'+', b'+', b'+', b'+', b'+', b'+', b'+', b'+', b'+', b'.',
-];
+const CELL_BORDERS: [u8; 13] = *b" xqlkmjwvtun~";
+const SIMPLE_BORDERS: [u8; 13] = *b" |-+++++++++.";
 const PADDED_BORDERS: [u8; 13] = [b' '; 13];
 
 /// Grid cell data.
@@ -2503,7 +2499,7 @@ enum prompt_result {
     PROMPT_CLOSE,
 }
 
-/// What a key did in a prompt (the result of status_prompt_key), and why the input callback is
+/// What a key did in a prompt (the result of `status_prompt_key`), and why the input callback is
 /// called.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum prompt_key_result {

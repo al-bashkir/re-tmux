@@ -197,16 +197,14 @@ pub unsafe fn server_start(
                 log_debug!(
                     "panic{}: {s}",
                     location
-                        .map(|loc| format!(" at {}:{}", loc.file(), loc.line()))
-                        .unwrap_or_default()
+                        .map_or_default(|loc| format!(" at {}:{}", loc.file(), loc.line()))
                 );
             } else if let Some(s) = panic_info.payload().downcast_ref::<String>() {
                 _ = write!(&mut err_str, "panic! {s:?}\n{backtrace:#?}");
                 log_debug!(
                     "panic{}: {s}",
                     location
-                        .map(|loc| format!(" at {}:{}", loc.file(), loc.line()))
-                        .unwrap_or_default()
+                        .map_or_default(|loc| format!(" at {}:{}", loc.file(), loc.line()))
                 );
             }
 
