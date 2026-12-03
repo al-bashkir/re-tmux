@@ -4550,6 +4550,10 @@ unsafe fn format_skip1(es: *mut format_expand_state, mut s: *const u8, end: *con
         let mut brackets = 0;
         let mut check = 0;
 
+        if !es.is_null() && !format_check_time(es, None) {
+            return null_mut();
+        }
+
         while *s != b'\0' {
             if !es.is_null() && !format_check_time(es, Some(&mut check)) {
                 return null_mut();
