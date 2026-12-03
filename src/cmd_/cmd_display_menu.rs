@@ -716,6 +716,9 @@ unsafe fn cmd_display_popup_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
             server_client_clear_overlay(tc);
             return cmd_retval::CMD_RETURN_NORMAL;
         }
+        if (*tc).flags.intersects(client_flag::CONTROL) {
+            return cmd_retval::CMD_RETURN_NORMAL;
+        }
         if !modify && (*tc).overlay_draw.is_some() {
             return cmd_retval::CMD_RETURN_NORMAL;
         }
