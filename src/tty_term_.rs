@@ -60,8 +60,8 @@ impl tty_term_code_entry {
 }
 
 #[rustfmt::skip]
-static TTY_TERM_CODES: [tty_term_code_entry; 234] = const {
-    let mut tmp: [tty_term_code_entry; 234] = unsafe { zeroed() };
+static TTY_TERM_CODES: [tty_term_code_entry; 236] = const {
+    let mut tmp: [tty_term_code_entry; 236] = unsafe { zeroed() };
 
     tmp[tty_code_code::TTYC_ACSC as usize] = tty_term_code_entry::new(tty_code_type::String, c"acsc");
     tmp[tty_code_code::TTYC_AM as usize] = tty_term_code_entry::new(tty_code_type::Flag, c"am");
@@ -96,7 +96,8 @@ static TTY_TERM_CODES: [tty_term_code_entry; 234] = const {
     tmp[tty_code_code::TTYC_DL1 as usize] = tty_term_code_entry::new(tty_code_type::String, c"dl1");
     tmp[tty_code_code::TTYC_DL as usize] = tty_term_code_entry::new(tty_code_type::String, c"dl");
     tmp[tty_code_code::TTYC_DSEKS as usize] = tty_term_code_entry::new(tty_code_type::String, c"Dseks");
-    tmp[tty_code_code::TTYC_DSFCS as usize] = tty_term_code_entry::new(tty_code_type::String, c"Dsfcs");
+    tmp[tty_code_code::TTYC_DSESC as usize] = tty_term_code_entry::new(tty_code_type::String, c"Dsesc");
+    tmp[tty_code_code::TTYC_DSFCS as usize] =tty_term_code_entry::new(tty_code_type::String, c"Dsfcs");
     tmp[tty_code_code::TTYC_DSBP as usize] = tty_term_code_entry::new(tty_code_type::String, c"Dsbp");
     tmp[tty_code_code::TTYC_DSMG as usize] = tty_term_code_entry::new(tty_code_type::String, c"Dsmg");
     tmp[tty_code_code::TTYC_E3 as usize] = tty_term_code_entry::new(tty_code_type::String, c"E3");
@@ -107,7 +108,8 @@ static TTY_TERM_CODES: [tty_term_code_entry; 234] = const {
     tmp[tty_code_code::TTYC_ENACS as usize] = tty_term_code_entry::new(tty_code_type::String, c"enacs");
     tmp[tty_code_code::TTYC_ENBP as usize] = tty_term_code_entry::new(tty_code_type::String, c"Enbp");
     tmp[tty_code_code::TTYC_ENEKS as usize] = tty_term_code_entry::new(tty_code_type::String, c"Eneks");
-    tmp[tty_code_code::TTYC_ENFCS as usize] = tty_term_code_entry::new(tty_code_type::String, c"Enfcs");
+    tmp[tty_code_code::TTYC_ENESC as usize] = tty_term_code_entry::new(tty_code_type::String, c"Enesc");
+    tmp[tty_code_code::TTYC_ENFCS as usize] =tty_term_code_entry::new(tty_code_type::String, c"Enfcs");
     tmp[tty_code_code::TTYC_ENMG as usize] = tty_term_code_entry::new(tty_code_type::String, c"Enmg");
     tmp[tty_code_code::TTYC_FSL as usize] = tty_term_code_entry::new(tty_code_type::String, c"fsl");
     tmp[tty_code_code::TTYC_HLS as usize] = tty_term_code_entry::new(tty_code_type::String, c"Hls");

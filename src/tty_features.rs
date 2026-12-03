@@ -131,6 +131,14 @@ static TTY_FEATURE_FOCUS_CAPABILITIES: &[&str] = &["Enfcs=\\E[?1004h", "Dsfcs=\\
 static TTY_FEATURE_FOCUS: tty_feature =
     tty_feature::new("focus", TTY_FEATURE_FOCUS_CAPABILITIES, term_flags::empty());
 
+/// Terminal supports application escape key mode.
+static TTY_FEATURE_APPESC_CAPABILITIES: &[&str] = &["Enesc=\\E[?7727h", "Dsesc=\\E[?7727l"];
+static TTY_FEATURE_APPESC: tty_feature = tty_feature::new(
+    "appesc",
+    TTY_FEATURE_APPESC_CAPABILITIES,
+    term_flags::empty(),
+);
+
 /// Terminal supports cursor styles.
 static TTY_FEATURE_CSTYLE_CAPABILITIES: &[&str] = &["Ss=\\E[%p1%d q", "Se=\\E[2 q"];
 static TTY_FEATURE_CSTYLE: tty_feature = tty_feature::new(
@@ -226,8 +234,9 @@ static TTY_FEATURE_PROGRESSBAR: tty_feature = tty_feature::new(
 static TTY_FEATURE_UTF8: tty_feature = tty_feature::new("utf8", &[], term_flags::empty());
 
 /// Available terminal features.
-static TTY_FEATURES: [&tty_feature; 22] = [
+static TTY_FEATURES: [&tty_feature; 23] = [
     &TTY_FEATURE_256,
+    &TTY_FEATURE_APPESC,
     &TTY_FEATURE_BPASTE,
     &TTY_FEATURE_CCOLOUR,
     &TTY_FEATURE_CLIPBOARD,
@@ -425,7 +434,7 @@ pub unsafe fn tty_default_features(c: *mut client, name: *const u8, version: u32
     // TODO note version isn't init in the C code
     #[rustfmt::skip]
     static TABLE: &[entry] = &[
-        entry { name: c"mintty", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,margins,overline,usstyle"), version: 0, },
+        entry { name: c"mintty", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",appesc,ccolour,cstyle,extkeys,margins,overline,usstyle"), version: 0, },
         entry { name: c"tmux", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,focus,overline,usstyle,hyperlinks,progressbar"), version: 0, },
         entry { name: c"rxvt-unicode", features: "256,bpaste,ccolour,cstyle,mouse,title,ignorefkeys", version: 0, },
         entry { name: c"iTerm2", features: concat!( TTY_FEATURES_BASE_MODERN_XTERM!(), ",cstyle,extkeys,margins,usstyle,sync,osc7,hyperlinks,progressbar"), version: 0, },
