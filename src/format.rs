@@ -120,8 +120,11 @@ bitflags::bitflags! {
 /// Maximum pad and trim width.
 const FORMAT_MAX_WIDTH: i32 = 10000;
 
-/// Maximum repeat size.
+/// Maximum repeat count.
 const FORMAT_MAX_REPEAT: i32 = 10000;
+
+/// Maximum repeat result size in bytes.
+const FORMAT_MAX_REPEAT_SIZE: usize = 65536;
 
 /// Maximum precision.
 const FORMAT_MAX_PRECISION: i32 = 100;
@@ -6219,7 +6222,7 @@ pub unsafe fn format_replace(
                         Ok(nrep) => {
                             let left_bytes = CStr::from_ptr(left.cast()).to_bytes();
                             let n = left_bytes.len();
-                            if n != 0 && nrep as usize > (usize::MAX - 1) / n {
+                            if n != 0 && nrep as usize > FORMAT_MAX_REPEAT_SIZE / n {
                                 format_log1!(es, __func__, "repeat is too long: {}", _s(copy));
                                 xstrdup(c!("")).as_ptr()
                             } else {
