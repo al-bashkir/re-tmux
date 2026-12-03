@@ -3587,8 +3587,8 @@ struct window_copy_cmd_table_entry {
 }
 
 /// The commands a read-only client may not use (C 3.8 has a flag for the others in its table):
-/// copying, pipes, selections, jumps and searches.
-const WINDOW_COPY_CMD_NOT_READONLY: [&str; 43] = [
+/// copying, pipes, selections, jumps, searches and the scroll exit switches.
+const WINDOW_COPY_CMD_NOT_READONLY: [&str; 46] = [
     "append-selection",
     "append-selection-and-cancel",
     "begin-selection",
@@ -3620,6 +3620,9 @@ const WINDOW_COPY_CMD_NOT_READONLY: [&str; 43] = [
     "rectangle-on",
     "rectangle-off",
     "rectangle-toggle",
+    "scroll-exit-on",
+    "scroll-exit-off",
+    "scroll-exit-toggle",
     "search-again",
     "search-backward",
     "search-backward-text",
