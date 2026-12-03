@@ -55,8 +55,9 @@ unsafe fn cmd_new_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retv
             return cmd_retval::CMD_RETURN_ERROR;
         }
 
-        // If -S and -n are given and -t is not and a single window with this
-        // name already exists, select it.
+        // If -S is given, select an existing window instead of creating a new one: preferring -t if
+        // it already points at a window, or otherwise -n if one exists with that name. If neither
+        // matches, fall through and create a window as normal.
         let name = args_get(args, b'n');
         let mut wname: *mut u8 = null_mut();
         if !name.is_null() {
@@ -70,35 +71,40 @@ unsafe fn cmd_new_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retv
             wname = xstrdup__(&clean_name(expanded, false).unwrap_or_default());
             free_(expanded);
         }
-        if args_has(args, 'S') && !wname.is_null() && (*target).idx == -1 {
-            // The name is expanded already (C expands it a second time here).
-            for wl in rb_foreach(&raw mut (*s).windows).map(NonNull::as_ptr) {
-                if libc::strcmp((*(*wl).window).name, wname) != 0 {
-                    continue;
+        if args_has(args, 'S') {
+            if idx != -1 {
+                new_wl = winlink_find_by_index(&raw mut (*s).windows, idx);
+            } else if !wname.is_null() {
+                // The name is expanded already (C expands it a second time here).
+                for wl in rb_foreach(&raw mut (*s).windows).map(NonNull::as_ptr) {
+                    if libc::strcmp((*(*wl).window).name, wname) != 0 {
+                        continue;
+                    }
+                    if new_wl.is_null() {
+                        new_wl = wl;
+                        continue;
+                    }
+                    cmdq_error!(item, "multiple windows named {}", _s(wname));
+                    free_(wname);
+                    return cmd_retval::CMD_RETURN_ERROR;
                 }
-                if new_wl.is_null() {
-                    new_wl = wl;
-                    continue;
-                }
-                cmdq_error!(item, "multiple windows named {}", _s(wname));
-                free_(wname);
-                return cmd_retval::CMD_RETURN_ERROR;
             }
+        }
 
-            if !new_wl.is_null() {
-                free_(wname);
-                if args_has(args, 'd') {
-                    return cmd_retval::CMD_RETURN_NORMAL;
-                }
-                if session_set_current(s, new_wl) == 0 {
-                    server_redraw_session(s);
-                }
-                if !c.is_null() && !(*c).session.is_null() {
-                    (*(*(*s).curw).window).latest = c as _;
-                }
-                recalculate_sizes();
+        // Found an existing window to select instead of creating a new one.
+        if !new_wl.is_null() {
+            free_(wname);
+            if args_has(args, 'd') {
                 return cmd_retval::CMD_RETURN_NORMAL;
             }
+            if session_set_current(s, new_wl) == 0 {
+                server_redraw_session(s);
+            }
+            if !c.is_null() && !(*c).session.is_null() {
+                (*(*(*s).curw).window).latest = c as _;
+            }
+            recalculate_sizes();
+            return cmd_retval::CMD_RETURN_NORMAL;
         }
 
         let before = args_has(args, 'b');
