@@ -128,6 +128,39 @@ pub unsafe fn layout_dump(_w: *mut window, lcroot: *mut layout_cell, flags: i32)
     }
 }
 
+/// The z-index of a floating pane cell in the layout that is dumped: the number of floating cells
+/// in front of it in the same layout (the saved one when the window is zoomed).
+unsafe fn layout_cell_zindex(lc: *mut layout_cell) -> u32 {
+    unsafe {
+        let wp = (*lc).wp;
+        let w = (*wp).window;
+        let saved = lc == (*wp).saved_layout_cell;
+        let mut i = 0;
+
+        if saved
+            && !(*w).active.is_null()
+            && (*(*w).active).flags.intersects(window_pane_flags::PANE_ZOOMED)
+            && !(*(*w).active).saved_layout_cell.is_null()
+            && (*(*(*w).active).saved_layout_cell).flags & LAYOUT_CELL_FLOATING != 0
+        {
+            if wp == (*w).active {
+                return 0;
+            }
+            i += 1;
+        }
+        for wq in tailq_foreach::<_, discr_zentry>(&raw mut (*w).z_index).map(NonNull::as_ptr) {
+            if wq == wp {
+                break;
+            }
+            let other = if saved { (*wq).saved_layout_cell } else { (*wq).layout_cell };
+            if !other.is_null() && (*other).flags & LAYOUT_CELL_FLOATING != 0 {
+                i += 1;
+            }
+        }
+        i
+    }
+}
+
 /// Make the values for a cell in the JSON (version 2) format, with the cells below it.
 unsafe fn layout_json_cell(lc: *mut layout_cell) -> Option<LayoutJsonCell> {
     unsafe {
@@ -157,7 +190,7 @@ unsafe fn layout_json_cell(lc: *mut layout_cell) -> Option<LayoutJsonCell> {
             if window_pane_index(wp, &mut index) != 0 {
                 return None;
             }
-            let zindex = ((*lc).flags & LAYOUT_CELL_FLOATING != 0 && window_pane_zindex(wp, &mut i) == 0).then_some(i);
+            let zindex = ((*lc).flags & LAYOUT_CELL_FLOATING != 0).then(|| layout_cell_zindex(lc));
             cell.leaf = Some(LayoutJsonLeaf {
                 id: Some((*wp).id),
                 active,
