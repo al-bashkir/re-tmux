@@ -162,7 +162,8 @@ pub const OPTIONS_TABLE_STATUS_FORMAT1: *const u8 = concat!(
 
 #[expect(clippy::disallowed_methods)]
 pub const OPTIONS_TABLE_STATUS_FORMAT2: *const u8 = concat!(
-    "#[align=left]#{R: ,#{n:#{session_name}}}P: ",
+    "#[align=left]",
+    "#{R: ,#{e|-:#{w;T;=/#{status-left-length}:status-left},3}}P: ",
     "#[norange default]",
     "#[list=on align=#{status-justify}]",
     "#[list=left-marker]<#[list=right-marker]>#[list=on]",
@@ -173,7 +174,8 @@ pub const OPTIONS_TABLE_STATUS_FORMAT2: *const u8 = concat!(
     "#[push-default]",
     "#{T:window-pane-status-format}",
     "#[pop-default]",
-    "#[norange list=on default]  ",
+    "#[norange list=on default]",
+    "#{?loop_last_flag,,#{E:window-status-separator}}",
     ",",
     "#[range=pane|#{pane_id} list=focus ",
     "#{?#{!=:#{E:pane-status-current-style},default},",
@@ -184,7 +186,8 @@ pub const OPTIONS_TABLE_STATUS_FORMAT2: *const u8 = concat!(
     "#[push-default]",
     "#{T:window-pane-current-status-format}",
     "#[pop-default]",
-    "#[norange list=on default] ",
+    "#[norange list=on default]",
+    "#{?loop_last_flag,,#{E:window-status-separator}}",
     "}\0"
 )
 .as_ptr()
@@ -192,7 +195,8 @@ pub const OPTIONS_TABLE_STATUS_FORMAT2: *const u8 = concat!(
 
 #[expect(clippy::disallowed_methods)]
 pub const OPTIONS_TABLE_STATUS_FORMAT3: *const u8 = concat!(
-    "#[align=left]#{R: ,#{n:#{session_name}}}S: ",
+    "#[align=left]",
+    "#{R: ,#{e|-:#{w;T;=/#{status-left-length}:status-left},3}}S: ",
     "#[norange default]",
     "#[list=on align=#{status-justify}]",
     "#[list=left-marker]<#[list=right-marker]>#[list=on]",
