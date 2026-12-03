@@ -136,7 +136,10 @@ fn cmd_list_panes_window(
 
         let sort_crit = sort_criteria_from_args(args);
 
-        for (n, wp) in sort_get_panes_window((*wl).window, &sort_crit).into_iter().enumerate() {
+        let l = sort_get_panes_window((*wl).window, &sort_crit);
+        // tmux 3.8 sets line to the count of the list, not the index.
+        let n = l.len();
+        for wp in l {
             let ft = format_create(
                 cmdq_get_client(item),
                 item,

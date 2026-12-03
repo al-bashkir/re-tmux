@@ -63,7 +63,9 @@ unsafe fn cmd_list_windows_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
             sort_get_winlinks_session((*target).s, &sort_crit)
         };
 
-        for (n, wl) in l.into_iter().enumerate() {
+        // tmux 3.8 sets line to the count of the list, not the index.
+        let n = l.len();
+        for wl in l {
             let s = (*wl).session;
             let ft = format_create(
                 cmdq_get_client(item),
