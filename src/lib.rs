@@ -2568,6 +2568,7 @@ bitflags::bitflags! {
         const ASSUMEPASTING      = 0x2000000000u64;
         const WRITE_ACK          = 0x4000000000u64;
         const NO_DETACH_ON_DESTROY = 0x8000000000u64;
+        const CONTROL_DISCARD    = 0x10000000000u64;
     }
 }
 

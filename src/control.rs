@@ -100,6 +100,7 @@ pub struct control_state {
     pub pending_count: u32,
 
     pub all_blocks: tailq_head<control_block>,
+    pub queued_reply_bytes: usize,
 
     pub read_event: *mut bufferevent,
     pub write_event: *mut bufferevent,
@@ -121,6 +122,9 @@ pub const CONTROL_WRITE_MINIMUM: i32 = 32;
 
 /// Maximum age for clients that are not using pause mode.
 pub const CONTROL_MAXIMUM_AGE: u64 = 300000;
+
+/// Maximum buffered command replies for a client that is not reading.
+pub const CONTROL_MAXIMUM_REPLY_BUFFER: usize = 64 * 1024 * 1024;
 
 pub const CONTROL_IGNORE_FLAGS: client_flag =
     client_flag::CONTROL_NOOUTPUT.union(CLIENT_UNATTACHEDFLAGS);
@@ -149,6 +153,14 @@ RB_GENERATE!(
 
 pub unsafe fn control_free_block(cs: *mut control_state, cb: *mut control_block) {
     unsafe {
+        if (*cb).size == 0 && !(*cb).line.is_null() {
+            let size = strlen((*cb).line) + 1;
+            if (*cs).queued_reply_bytes > size {
+                (*cs).queued_reply_bytes -= size;
+            } else {
+                (*cs).queued_reply_bytes = 0;
+            }
+        }
         free_((*cb).line);
         tailq_remove::<_, discr_all_entry>(&raw mut (*cs).all_blocks, cb);
         free_(cb);
@@ -375,11 +387,50 @@ pub unsafe fn control_pause_pane(c: *mut client, wp: *mut window_pane) {
     }
 }
 
+/// Check if the replies buffered for a client, including one about to be added, have grown too
+/// large and kill it if so. Returns 1 if further output for the client should be dropped.
+unsafe fn control_check_reply_buffer(c: *mut client, added: usize) -> i32 {
+    let __func__ = "control_check_reply_buffer";
+    unsafe {
+        let cs = (*c).control_state;
+
+        if (*c).flags.intersects(client_flag::CONTROL_DISCARD) {
+            return 1;
+        }
+        let size = EVBUFFER_LENGTH((*(*cs).write_event).output)
+            .wrapping_add((*cs).queued_reply_bytes)
+            .wrapping_add(added);
+        if size < CONTROL_MAXIMUM_REPLY_BUFFER {
+            return 0;
+        }
+
+        log_debug!(
+            "{}: {}: {} bytes of replies buffered",
+            __func__,
+            _s((*c).name),
+            size
+        );
+        if !(*c).flags.intersects(client_flag::EXIT) {
+            (*c).exit_message = xstrdup_(c"too far behind").as_ptr();
+            (*c).flags |= client_flag::EXIT;
+            control_discard(c);
+        }
+        (*c).flags |= client_flag::CONTROL_DISCARD;
+        1
+    }
+}
+
 /// Write an already-formatted line (a C string that is freed or stored), queueing it behind
 /// %output if needed.
 unsafe fn control_write_line(c: *mut client, line: *mut u8) {
     unsafe {
         let cs = (*c).control_state;
+        let size = strlen(line) + 1;
+
+        if control_check_reply_buffer(c, size) != 0 {
+            free_(line);
+            return;
+        }
 
         if tailq_empty(&raw mut (*cs).all_blocks) {
             log_debug!(
@@ -389,7 +440,7 @@ unsafe fn control_write_line(c: *mut client, line: *mut u8) {
                 _s(line)
             );
 
-            bufferevent_write((*cs).write_event, line.cast(), strlen(line));
+            bufferevent_write((*cs).write_event, line.cast(), size - 1);
             bufferevent_write((*cs).write_event, c!("\n").cast(), 1);
 
             bufferevent_enable((*cs).write_event, EV_WRITE);
@@ -400,6 +451,7 @@ unsafe fn control_write_line(c: *mut client, line: *mut u8) {
         let cb = xcalloc_::<control_block>(1).as_ptr();
         (*cb).line = line;
         tailq_insert_tail::<_, discr_all_entry>(&raw mut (*cs).all_blocks, cb);
+        (*cs).queued_reply_bytes = (*cs).queued_reply_bytes.wrapping_add(size);
         (*cb).t = get_timer();
 
         log_debug!(
@@ -1104,6 +1156,7 @@ pub unsafe fn control_discard_all(c: *mut client) {
         {
             control_free_block(cs, cb);
         }
+        (*cs).queued_reply_bytes = 0;
         bufferevent_disable((*cs).write_event, EV_WRITE);
     }
 }
