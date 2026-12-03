@@ -823,9 +823,7 @@ pub unsafe fn window_redraw_active_switch(w: *mut window, mut wp: *mut window_pa
             // need to redraw the panes.
             let gc1 = &raw mut (*wp).cached_gc;
             let gc2 = &raw mut (*wp).cached_active_gc;
-            if grid_cells_look_equal(gc1, gc2) == 0 {
-                (*wp).flags |= window_pane_flags::PANE_REDRAW;
-            } else if (*wp).cached_dim != (*wp).cached_active_dim {
+            if grid_cells_look_equal(gc1, gc2) == 0 || (*wp).cached_dim != (*wp).cached_active_dim {
                 (*wp).flags |= window_pane_flags::PANE_REDRAW;
             } else {
                 let mut c1 = window_pane_get_palette(ptr_to_ref(wp), (*gc1).fg);
@@ -1332,13 +1330,15 @@ pub unsafe fn window_remove_pane(w: *mut window, wp: *mut window_pane) {
 
 pub unsafe fn window_pane_at_index(w: *mut window, idx: u32) -> *mut window_pane {
     unsafe {
-        let mut n: u32 = options_get_number___::<u32>(&*(*w).options, "pane-base-index");
+        let n: u32 = options_get_number___::<u32>(&*(*w).options, "pane-base-index");
 
-        for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+        for (wp, n) in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes)
+            .map(NonNull::as_ptr)
+            .zip(n..)
+        {
             if n == idx {
                 return wp;
             }
-            n += 1;
         }
 
         null_mut()

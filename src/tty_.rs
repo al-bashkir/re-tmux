@@ -100,18 +100,18 @@ pub unsafe fn tty_resize(tty: *mut tty) {
 
         if libc::ioctl((*c).fd, libc::TIOCGWINSZ, &raw mut ws) != -1 {
             sx = ws.ws_col as u32;
-            if sx == 0 {
+            if let Some(v) = (ws.ws_xpixel as u32).checked_div(sx) {
+                xpixel = v;
+            } else {
                 sx = 80;
                 xpixel = 0;
-            } else {
-                xpixel = ws.ws_xpixel as u32 / sx;
             }
             sy = ws.ws_row as u32;
-            if sy == 0 {
+            if let Some(v) = (ws.ws_ypixel as u32).checked_div(sy) {
+                ypixel = v;
+            } else {
                 sy = 24;
                 ypixel = 0;
-            } else {
-                ypixel = ws.ws_ypixel as u32 / sy;
             }
 
             if (xpixel == 0 || ypixel == 0)

@@ -963,7 +963,7 @@ pub unsafe fn utf8_cstrhas(s: *const u8, ud: *const utf8_data) -> bool {
 mod tests {
     use super::*;
 
-    /// utf8_strvis and utf8_strvis_ keep complete UTF-8 characters and encode the rest.
+    /// `utf8_strvis` and `utf8_strvis_` keep complete UTF-8 characters and encode the rest.
     #[test]
     fn strvis_keeps_utf8_characters() {
         let flag = vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE;
@@ -983,17 +983,24 @@ mod tests {
             let src = format!("{src}\0");
             let mut buf = vec![0u8; src.len() * 4 + 1];
             // SAFETY: src ends with NUL and buf has room for four bytes per input byte.
-            let n = unsafe { utf8_strvis(buf.as_mut_ptr(), src.as_ptr(), src.len() - 1, flag) };
+            let n = unsafe {
+                utf8_strvis(
+                    buf.as_mut_ptr(),
+                    src.as_bytes().as_ptr(),
+                    src.len() - 1,
+                    flag,
+                )
+            };
             assert_eq!(&buf[..n], want.as_bytes(), "{want:?}");
 
             let mut v = Vec::new();
             // SAFETY: src ends with NUL.
-            unsafe { utf8_strvis_(&mut v, src.as_ptr(), src.len() - 1, flag) };
+            unsafe { utf8_strvis_(&mut v, src.as_bytes().as_ptr(), src.len() - 1, flag) };
             assert_eq!(v, want.as_bytes(), "{want:?}");
         }
     }
 
-    /// utf8_has_whitespace finds the White_Space characters and nothing else.
+    /// `utf8_has_whitespace` finds the `White_Space` characters and nothing else.
     #[test]
     fn has_whitespace_finds_unicode_whitespace() {
         // SAFETY: both locale names are NUL-terminated.
