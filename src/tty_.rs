@@ -3505,7 +3505,7 @@ pub unsafe fn tty_colours_fg(tty: *mut tty, gc: *const grid_cell) {
         'save: {
             // If the current colour is an aixterm bright colour and the new is not,
             // reset because some terminals do not clear bright correctly.
-            if (*tty).cell.fg >= 90 && (*tty).cell.bg <= 97 && ((*gc).fg < 90 || (*gc).fg > 97) {
+            if (*tty).cell.fg >= 90 && (*tty).cell.fg <= 97 && ((*gc).fg < 90 || (*gc).fg > 97) {
                 tty_reset(tty);
             }
 
@@ -3823,5 +3823,48 @@ mod tests {
     #[test]
     fn white_on_white_without_the_bright_bit_is_not_changed() {
         assert_eq!(check_fg(8, 7, 7), 7);
+    }
+
+    /// Is the bright attribute of the terminal cell still set after `tty_colours_fg` moves the
+    /// cell from the foreground colour `old` to `new`? It is gone only if the terminal was reset.
+    fn bright_kept_by_fg_change(old: i32, new: i32) -> bool {
+        // SAFETY: an all-zero tty_code is TTY_CODE_NONE, so no code is written, and the zero
+        // tty is only read for its term and its cell.
+        unsafe {
+            let mut codes: Vec<tty_code> = (0..=tty_code_code::TTYC_XT as usize)
+                .map(|_| zeroed())
+                .collect();
+            let mut term: tty_term = zeroed();
+            term.codes = codes.as_mut_ptr();
+            let mut t: tty = zeroed();
+            t.term = &raw mut term;
+            memcpy__(&raw mut t.cell, &raw const GRID_DEFAULT_CELL);
+            t.cell.attr = grid_attr::GRID_ATTR_BRIGHT;
+            t.cell.fg = old;
+            let mut gc = GRID_DEFAULT_CELL;
+            gc.fg = new;
+            tty_colours_fg(&raw mut t, &raw const gc);
+            t.cell.attr.intersects(grid_attr::GRID_ATTR_BRIGHT)
+        }
+    }
+
+    #[test]
+    fn a_bright_aixterm_colour_is_reset_when_the_new_colour_is_not_bright() {
+        assert!(!bright_kept_by_fg_change(91, 1));
+        assert!(!bright_kept_by_fg_change(97, 7));
+        assert!(!bright_kept_by_fg_change(97, 256 | COLOUR_FLAG_256));
+    }
+
+    #[test]
+    fn a_colour_that_is_not_aixterm_bright_is_not_reset() {
+        assert!(bright_kept_by_fg_change(1, 2));
+        assert!(bright_kept_by_fg_change(98, 1));
+        assert!(bright_kept_by_fg_change(100 | COLOUR_FLAG_256, 2));
+        assert!(bright_kept_by_fg_change(200 | COLOUR_FLAG_256, 100 | COLOUR_FLAG_256));
+    }
+
+    #[test]
+    fn a_bright_aixterm_colour_is_kept_for_another_bright_aixterm_colour() {
+        assert!(bright_kept_by_fg_change(91, 92));
     }
 }
