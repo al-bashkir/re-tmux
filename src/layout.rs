@@ -743,12 +743,12 @@ unsafe fn layout_clamp_floating_panes(w: *mut window, sx: u32, sy: u32) {
             let pad = u32::from(window_pane_get_pane_lines(wp) != pane_lines::PANE_LINES_NONE);
 
             let mut csx = (*lc).g.sx;
-            let mut avail = if sx > 2 * pad { sx - 2 * pad } else { 0 };
+            let mut avail = sx.saturating_sub(2 * pad);
             if csx > avail {
                 csx = avail.max(PANE_MINIMUM);
             }
             let mut csy = (*lc).g.sy;
-            avail = if sy > 2 * pad { sy - 2 * pad } else { 0 };
+            avail = sy.saturating_sub(2 * pad);
             if csy > avail {
                 csy = avail.max(PANE_MINIMUM);
             }
