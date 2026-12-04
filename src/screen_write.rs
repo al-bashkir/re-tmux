@@ -2531,6 +2531,10 @@ unsafe fn screen_write_collect_flush_line(ctx: *mut screen_write_ctx, y: u32) ->
         let mut items = 0;
         let mut ttyctx: tty_ctx = zeroed();
 
+        // C finds the ranges also for a line with nothing to write, but without an allocation.
+        if tailq_empty(&raw mut (*cl).items) {
+            return 0;
+        }
         let ranges = screen_write_visible_ranges(ctx, 0, y, screen_size_x(s));
         for ci in tailq_foreach(&raw mut (*cl).items).map(NonNull::as_ptr) {
             log_debug!(
