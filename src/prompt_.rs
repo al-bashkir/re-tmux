@@ -2031,9 +2031,7 @@ mod tests {
     /// The key of a character of more than one byte: its UTF-8 character number.
     fn unicode_key(ch: &str) -> key_code {
         let ud = buffer_from(ch.as_bytes())[0];
-        let mut uc: utf8_char = 0;
-        // SAFETY: utf8_from_data only reads the item.
-        unsafe { utf8_from_data(&raw const ud, &raw mut uc) };
+        let (_, uc) = utf8_from_data(&ud);
         uc as key_code
     }
 

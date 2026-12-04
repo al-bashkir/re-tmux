@@ -11,13 +11,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use std::{
-    cell::RefCell,
-    collections::BTreeMap,
-    fmt::{self, Display},
-    ops::RangeInclusive,
-    slice,
-};
+use std::{cell::RefCell, collections::BTreeMap, ops::RangeInclusive};
 
 use crate::compat::vis;
 use crate::libc::memcpy;
@@ -109,63 +103,56 @@ static UTF8_DEFAULT_WIDE: [wchar_t; 136] = [
     0x1FAF3, 0x1FAF4, 0x1FAF5, 0x1FAF6, 0x1FAF7, 0x1FAF8,
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct utf8_item_index {
-    pub index: u32,
+/// The most characters that the intern table holds: the index has 24 bits.
+const UTF8_ITEM_LIMIT: usize = 0xffffff + 1;
+
+/// The tables of this thread. A character of more than 3 bytes does not fit in a `utf8_char`:
+/// it is kept here and its index is in the `utf8_char`. Do not call other code while the store
+/// is borrowed.
+struct Utf8Store {
+    /// The bytes of each item. The index of an item is its position, and an item is never removed.
+    items: Vec<Box<[u8]>>,
+    /// The index of each item, by its bytes.
+    by_data: BTreeMap<Box<[u8]>, u32>,
+    /// Width of single codepoints, from the default list and the codepoint-widths option.
+    widths: BTreeMap<wchar_t, u32>,
 }
 
-#[derive(Clone, Copy)] // TODO investigate manual clone
-pub struct utf8_item_data {
-    data: [MaybeUninit<u8>; UTF8_SIZE],
-    size: u8,
+/// How `Utf8Store::put` found the index.
+enum Utf8Put {
+    Found(u32),
+    Added(u32),
+    /// The table is full.
+    Full,
 }
 
-impl utf8_item_data {
-    fn new(bytes: &[u8]) -> Self {
-        assert!(bytes.len() <= UTF8_SIZE);
-
-        let mut data = [MaybeUninit::new(0); UTF8_SIZE];
-        for (i, ch) in bytes.iter().enumerate() {
-            data[i] = MaybeUninit::new(*ch);
-        }
+impl Utf8Store {
+    const fn new() -> Self {
         Self {
-            data,
-            size: bytes.len() as u8,
+            items: Vec::new(),
+            by_data: BTreeMap::new(),
+            widths: BTreeMap::new(),
         }
     }
-}
 
-impl Display for utf8_item_data {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(
-            std::str::from_utf8(self.initialized_slice())
-                .unwrap_or("invalid utf8 in utf8_item_data"),
-        )
+    fn put(&mut self, bytes: &[u8]) -> Utf8Put {
+        if let Some(&index) = self.by_data.get(bytes) {
+            return Utf8Put::Found(index);
+        }
+        if self.items.len() >= UTF8_ITEM_LIMIT {
+            return Utf8Put::Full;
+        }
+        // The limit is 24 bits: the index fits in a u32.
+        let index = self.items.len() as u32;
+        let item: Box<[u8]> = bytes.into();
+        self.items.push(item.clone());
+        self.by_data.insert(item, index);
+        Utf8Put::Added(index)
     }
-}
-
-/// once stabilized use: <https://doc.rust-lang.org/std/primitive.slice.html#method.assume_init_ref>
-unsafe fn assume_init_ref<T>(data: &[MaybeUninit<T>]) -> &[T] {
-    unsafe { std::slice::from_raw_parts(data.as_ptr().cast(), data.len()) }
-}
-impl utf8_item_data {
-    fn initialized_slice(&self) -> &[u8] {
-        // SAFETY: type invariant utf8_item_data.data should be initialized until self.size
-        unsafe { assume_init_ref(&self.data[..self.size as usize]) }
-    }
-}
-
-impl_ord!(utf8_item_data as utf8_data_cmp);
-
-fn utf8_data_cmp(ui1: &utf8_item_data, ui2: &utf8_item_data) -> std::cmp::Ordering {
-    ui1.initialized_slice().cmp(ui2.initialized_slice())
 }
 
 thread_local! {
-    static UTF8_DATA_TREE: RefCell<BTreeMap<utf8_item_data, utf8_item_index>> = const { RefCell::new(BTreeMap::new()) };
-    static UTF8_INDEX_TREE: RefCell<BTreeMap<utf8_item_index, utf8_item_data>> = const { RefCell::new(BTreeMap::new()) };
-    /// Width of single codepoints, from the default list and the codepoint-widths option.
-    static UTF8_WIDTH_CACHE: RefCell<BTreeMap<wchar_t, u32>> = const { RefCell::new(BTreeMap::new()) };
+    static UTF8_STORE: RefCell<Utf8Store> = const { RefCell::new(Utf8Store::new()) };
 }
 
 /// The most codepoints one entry of the codepoint-widths option may give (C has no limit and
@@ -251,11 +238,9 @@ pub unsafe fn utf8_update_width_cache() {
             a = options_array_next(a);
         }
 
-        UTF8_WIDTH_CACHE.with(|c| *c.borrow_mut() = cache);
+        UTF8_STORE.with(|store| store.borrow_mut().widths = cache);
     }
 }
-
-static mut UTF8_NEXT_INDEX: u32 = 0;
 
 fn utf8_get_size(uc: utf8_char) -> u8 {
     (((uc) >> 24) & 0x1f) as u8
@@ -271,100 +256,71 @@ fn utf8_set_width(width: u8) -> utf8_char {
     (width as utf8_char + 1) << 29
 }
 
-pub fn utf8_item_by_data(item: &utf8_item_data) -> Option<utf8_item_index> {
-    UTF8_DATA_TREE.with(|tree| tree.borrow().get(item).copied())
-}
-
-pub fn utf8_item_by_index(index: u32) -> Option<utf8_item_data> {
-    let ui = utf8_item_index { index };
-
-    UTF8_INDEX_TREE.with(|tree| tree.borrow().get(&ui).copied())
-}
-
-pub unsafe fn utf8_put_item(data: *const [u8; UTF8_SIZE], size: usize, index: *mut u32) -> i32 {
-    unsafe {
-        let ud = &utf8_item_data::new(slice::from_raw_parts(data.cast(), size));
-        let ui = utf8_item_by_data(ud);
-        if let Some(ui) = ui {
-            *index = ui.index;
+/// Give the index of a character of more than 3 bytes, or add it. `None` if there are no more
+/// indexes (or the bytes are more than a character holds).
+pub fn utf8_put_item(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() > UTF8_SIZE {
+        return None;
+    }
+    let put = UTF8_STORE.with(|store| store.borrow_mut().put(bytes));
+    match put {
+        Utf8Put::Found(index) => {
             log_debug!(
                 "utf8_put_item: found {1:0$} = {2}",
-                size,
-                _s((&raw const data).cast::<u8>()),
-                *index,
+                bytes.len(),
+                _b(bytes),
+                index
             );
-            return 0;
+            Some(index)
         }
-
-        if UTF8_NEXT_INDEX == 0xffffff + 1 {
-            return -1;
+        Utf8Put::Added(index) => {
+            log_debug!(
+                "utf8_put_item: added {1:0$} = {2}",
+                bytes.len(),
+                _b(bytes),
+                index
+            );
+            Some(index)
         }
-
-        let ui_index = utf8_item_index {
-            index: UTF8_NEXT_INDEX,
-        };
-        UTF8_NEXT_INDEX += 1;
-
-        let ui_data = *ud;
-        UTF8_INDEX_TREE.with(|tree| tree.borrow_mut().insert(ui_index, ui_data));
-        UTF8_DATA_TREE.with(|tree| tree.borrow_mut().insert(ui_data, ui_index));
-
-        *index = ui_index.index;
-        log_debug!(
-            "utf8_put_item: added {1:0$} = {2}",
-            size,
-            _s((&raw const data).cast::<u8>()),
-            *index,
-        );
-        0
+        Utf8Put::Full => None,
     }
 }
 
-pub unsafe fn utf8_from_data(ud: *const utf8_data, uc: *mut utf8_char) -> utf8_state {
-    unsafe {
-        let mut index: u32 = 0;
-        'fail: {
-            if (*ud).width > 2 {
-                fatalx_!("invalid UTF-8 width: {}", (*ud).width);
-            }
-
-            if (*ud).size > UTF8_SIZE as u8 {
-                break 'fail;
-            }
-            if (*ud).size <= 3 {
-                index = (((*ud).data[2] as u32) << 16)
-                    | (((*ud).data[1] as u32) << 8)
-                    | ((*ud).data[0] as u32);
-            } else if utf8_put_item(
-                (&raw const (*ud).data).cast(),
-                (*ud).size as usize,
-                &raw mut index,
-            ) != 0
-            {
-                break 'fail;
-            }
-            *uc = utf8_set_size((*ud).size) | utf8_set_width((*ud).width) | index;
-            log_debug!(
-                "utf8_from_data: ({0} {1} {3:2$}) -> {4:08x}",
-                (*ud).width,
-                (*ud).size,
-                (*ud).size as usize,
-                _s((&raw const (*ud).data).cast::<u8>()),
-                *uc,
-            );
-            return utf8_state::UTF8_DONE;
-        }
-
-        // fail:
-        *uc = if (*ud).width == 0 {
-            utf8_set_size(0) | utf8_set_width(0)
-        } else if (*ud).width == 1 {
-            utf8_set_size(1) | utf8_set_width(1) | 0x20
-        } else {
-            utf8_set_size(1) | utf8_set_width(1) | 0x2020
-        };
-        utf8_state::UTF8_ERROR
+/// The `utf8_char` of a character. `UTF8_ERROR` (and a space of its width as the `utf8_char`) if
+/// it does not fit.
+pub fn utf8_from_data(ud: &utf8_data) -> (utf8_state, utf8_char) {
+    if ud.width > 2 {
+        fatalx_!("invalid UTF-8 width: {}", ud.width);
     }
+
+    let index = if ud.size > UTF8_SIZE as u8 {
+        None
+    } else if ud.size <= 3 {
+        Some((u32::from(ud.data[2]) << 16) | (u32::from(ud.data[1]) << 8) | u32::from(ud.data[0]))
+    } else {
+        utf8_put_item(&ud.data[..usize::from(ud.size)])
+    };
+    if let Some(index) = index {
+        let uc = utf8_set_size(ud.size) | utf8_set_width(ud.width) | index;
+        log_debug!(
+            "utf8_from_data: ({0} {1} {3:2$}) -> {4:08x}",
+            ud.width,
+            ud.size,
+            usize::from(ud.size),
+            _b(&ud.data),
+            uc,
+        );
+        return (utf8_state::UTF8_DONE, uc);
+    }
+
+    let uc = if ud.width == 0 {
+        utf8_set_size(0) | utf8_set_width(0)
+    } else if ud.width == 1 {
+        utf8_set_size(1) | utf8_set_width(1) | 0x20
+    } else {
+        utf8_set_size(1) | utf8_set_width(1) | 0x2020
+    };
+    (utf8_state::UTF8_ERROR, uc)
 }
 
 pub fn utf8_to_data(uc: utf8_char) -> utf8_data {
@@ -381,10 +337,17 @@ pub fn utf8_to_data(uc: utf8_char) -> utf8_data {
         ud.data[0] = (uc & 0xff) as u8;
     } else {
         let index = uc & 0xffffff;
-        if let Some(ui) = utf8_item_by_index(index) {
-            ud.data[..ud.size as usize].copy_from_slice(ui.initialized_slice());
-        } else {
-            ud.data[..ud.size as usize].fill(b' ');
+        let size = ud.size as usize;
+        // The item is copied inside the borrow: no allocation, and no other code runs.
+        let found = UTF8_STORE.with(|store| match store.borrow().items.get(index as usize) {
+            Some(item) => {
+                ud.data[..size].copy_from_slice(item);
+                true
+            }
+            None => false,
+        });
+        if !found {
+            ud.data[..size].fill(b' ');
         }
     }
 
@@ -437,7 +400,7 @@ pub fn utf8_copy(to: &mut utf8_data, from: &utf8_data) {
 /// valid width.
 pub fn utf8_width(ud: &utf8_data) -> Option<i32> {
     let wc = utf8_towc(ud)?;
-    if let Some(width) = UTF8_WIDTH_CACHE.with(|c| c.borrow().get(&wc).copied()) {
+    if let Some(width) = UTF8_STORE.with(|store| store.borrow().widths.get(&wc).copied()) {
         log_debug!("cached width for {:08X} is {}", wc, width);
         return Some(width as i32);
     }
@@ -1197,5 +1160,68 @@ mod tests {
         assert!(utf8_append(&mut ud, 0xad) == utf8_state::UTF8_ERROR);
         assert_eq!(ud.have, 3);
         assert_eq!(ud.width, 0xff);
+    }
+
+    #[test]
+    fn put_item_gives_one_index_for_the_same_bytes() {
+        let a = utf8_put_item(b"abcd").unwrap();
+        let b = utf8_put_item(b"abcde").unwrap();
+        assert_ne!(a, b);
+        assert_eq!(utf8_put_item(b"abcd"), Some(a));
+        assert_eq!(utf8_put_item(b"abcde"), Some(b));
+        // Too long for a character.
+        assert_eq!(utf8_put_item(&[b'x'; UTF8_SIZE + 1]), None);
+    }
+
+    #[test]
+    fn from_data_and_to_data_round_trip() {
+        // Up to 3 bytes: the bytes are in the utf8_char itself.
+        let small = utf8_data::new(*b"\xe4\xb8\xad", 3, 3, 2);
+        let (state, uc) = utf8_from_data(&small);
+        assert!(state == utf8_state::UTF8_DONE);
+        assert_eq!(uc, utf8_set_size(3) | utf8_set_width(2) | 0xad_b8_e4);
+        let back = utf8_to_data(uc);
+        assert_eq!(
+            (back.initialized_slice(), back.have, back.width),
+            (small.initialized_slice(), 3, 2)
+        );
+        // More than 3 bytes: the index of the item is in it.
+        let big = utf8_data::new(*b"e\xcc\x81xy", 5, 5, 1);
+        let (state, uc) = utf8_from_data(&big);
+        assert!(state == utf8_state::UTF8_DONE);
+        assert_eq!(utf8_get_size(uc), 5);
+        let back = utf8_to_data(uc);
+        assert_eq!(
+            (back.initialized_slice(), back.have, back.width),
+            (big.initialized_slice(), 5, 1)
+        );
+        // The same bytes give the same utf8_char.
+        assert_eq!(utf8_from_data(&big).1, uc);
+    }
+
+    #[test]
+    fn from_data_of_a_too_long_character_is_a_space() {
+        let mut ud = utf8_data {
+            size: UTF8_SIZE as u8 + 1,
+            ..Default::default()
+        };
+        for (width, want) in [(0, 0), (1, 0x20), (2, 0x2020)] {
+            ud.width = width;
+            let (state, uc) = utf8_from_data(&ud);
+            let tail = if width == 0 {
+                utf8_set_size(0) | utf8_set_width(0)
+            } else {
+                utf8_set_size(1) | utf8_set_width(1) | want
+            };
+            assert!(state == utf8_state::UTF8_ERROR);
+            assert_eq!(uc, tail);
+        }
+    }
+
+    #[test]
+    fn to_data_of_an_unknown_index_is_spaces() {
+        let uc = utf8_set_size(4) | utf8_set_width(1) | 0xfffff0;
+        let ud = utf8_to_data(uc);
+        assert_eq!((ud.initialized_slice(), ud.width), (&b"    "[..], 1));
     }
 }

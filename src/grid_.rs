@@ -145,9 +145,7 @@ unsafe fn grid_extended_cell(
         let uc = if (*gc).flags.intersects(grid_flag::TAB) {
             (*gc).data.width as utf8_char
         } else {
-            let mut uc = MaybeUninit::<utf8_char>::uninit();
-            utf8_from_data(&raw const (*gc).data, uc.as_mut_ptr());
-            uc.assume_init()
+            utf8_from_data(&(*gc).data).1
         };
 
         let gee = &mut *(*gl).extddata.offset((*gce).union_.offset as isize);

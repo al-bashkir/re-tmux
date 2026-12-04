@@ -997,7 +997,6 @@ unsafe fn tty_keys_next1(
         let c = (*tty).client;
         let mut ud: utf8_data = zeroed();
         let mut more: utf8_state;
-        let mut uc: utf8_char = zeroed();
 
         // log_debug!("{}: next key is {} (%.*s) (expired=%d)", _s((*c).name), len, len as i32, buf, expired);
 
@@ -1041,7 +1040,8 @@ unsafe fn tty_keys_next1(
                 return -1;
             }
 
-            if utf8_from_data(&raw const ud, &raw mut uc) != utf8_state::UTF8_DONE {
+            let (state, uc) = utf8_from_data(&ud);
+            if state != utf8_state::UTF8_DONE {
                 return -1;
             }
             *key = uc as u64;
@@ -1586,7 +1586,6 @@ unsafe fn tty_keys_extended_key(
         let mut tmp: [u8; 64] = [0; 64];
 
         let mut ud: utf8_data = zeroed();
-        let mut uc: utf8_char = zeroed();
 
         *size = 0;
 
@@ -1660,13 +1659,14 @@ unsafe fn tty_keys_extended_key(
 
         // Convert UTF-32 codepoint into internal representation.
         if nkey != keyc::KEYC_BSPACE as key_code && (nkey & !0x7f) != 0 {
-            if utf8_fromwc(nkey as wchar_t, &mut ud) == utf8_state::UTF8_DONE
-                && utf8_from_data(&raw const ud, &raw mut uc) == utf8_state::UTF8_DONE
-            {
-                nkey = uc as key_code;
-            } else {
+            if utf8_fromwc(nkey as wchar_t, &mut ud) != utf8_state::UTF8_DONE {
                 return -1;
             }
+            let (state, uc) = utf8_from_data(&ud);
+            if state != utf8_state::UTF8_DONE {
+                return -1;
+            }
+            nkey = uc as key_code;
         }
 
         // Update the modifiers.

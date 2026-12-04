@@ -421,7 +421,6 @@ pub unsafe fn key_string_lookup_string(mut string: *const u8) -> key_code {
         let mut modifiers: key_code = 0;
         let mut u: u32 = 0;
         let mut ud: utf8_data = zeroed();
-        let mut uc: utf8_char = 0;
 
         let mut m = [MaybeUninit::<u8>::uninit(); MB_LEN_MAX + 1];
 
@@ -448,15 +447,15 @@ pub unsafe fn key_string_lookup_string(mut string: *const u8) -> key_code {
             m[mlen as usize].write(b'\0');
 
             let udp: *mut utf8_data = utf8_fromcstr(m.as_slice().as_ptr().cast());
-            if udp.is_null()
-                || (*udp).size == 0
-                || (*udp.add(1)).size != 0
-                || utf8_from_data(udp, &raw mut uc) != utf8_state::UTF8_DONE
-            {
+            if udp.is_null() || (*udp).size == 0 || (*udp.add(1)).size != 0 {
                 free_(udp);
                 return KEYC_UNKNOWN;
             }
+            let (state, uc) = utf8_from_data(&*udp);
             free_(udp);
+            if state != utf8_state::UTF8_DONE {
+                return KEYC_UNKNOWN;
+            }
             return uc as u64;
         }
 
@@ -494,7 +493,8 @@ pub unsafe fn key_string_lookup_string(mut string: *const u8) -> key_code {
                 if more != utf8_state::UTF8_DONE {
                     return KEYC_UNKNOWN;
                 }
-                if utf8_from_data(&raw const ud, &raw mut uc) != utf8_state::UTF8_DONE {
+                let (state, uc) = utf8_from_data(&ud);
+                if state != utf8_state::UTF8_DONE {
                     return KEYC_UNKNOWN;
                 }
                 return uc as u64 | modifiers;
