@@ -1805,9 +1805,7 @@ struct session {
     references: i32,
 
     gentry: tailq_entry<session>,
-    entry: rb_entry<session>,
 }
-type sessions = rb_head<session>;
 impl_tailq_entry!(session, gentry, tailq_entry<session>);
 
 const MOUSE_MASK_BUTTONS: u32 = 195;

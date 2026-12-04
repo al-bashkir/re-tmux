@@ -2900,10 +2900,8 @@ pub unsafe fn format_cb_scroll_region_upper(ft: *mut format_tree) -> format_tabl
 
 /// Callback for `server_sessions`.
 pub unsafe fn format_cb_server_sessions(_ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        let n: u32 = rb_foreach(&raw mut SESSIONS).count() as u32;
-        format!("{n}").into()
-    }
+    let n: u32 = with_state(|s| s.sessions.count_live()) as u32;
+    format!("{n}").into()
 }
 
 /// Callback for `session_active`.
@@ -3306,7 +3304,7 @@ pub unsafe fn format_cb_window_linked(ft: *mut format_tree) -> format_table_type
         if !(*ft).wl.is_null() {
             // Do not use the window reference count: it is also held by notifications.
             let mut found = false;
-            for s in rb_foreach(&raw mut SESSIONS).map(NonNull::as_ptr) {
+            for s in all_sessions().map(NonNull::as_ptr) {
                 for wl in rb_foreach(&raw mut (*s).windows).map(NonNull::as_ptr) {
                     if (*wl).window == (*(*ft).wl).window {
                         if found {
@@ -3337,7 +3335,7 @@ pub unsafe fn format_cb_window_linked_sessions(ft: *mut format_tree) -> format_t
                 n += 1;
             }
         }
-        for s in rb_foreach(&raw mut SESSIONS).map(NonNull::as_ptr) {
+        for s in all_sessions().map(NonNull::as_ptr) {
             if !session_group_contains(s).is_null() {
                 continue;
             }
@@ -4979,7 +4977,7 @@ pub unsafe fn format_session_name(es: *mut format_expand_state, fmt: *const u8) 
     unsafe {
         let name = format_expand1(es, fmt);
 
-        for s in rb_foreach(&raw mut SESSIONS).map(NonNull::as_ptr) {
+        for s in all_sessions().map(NonNull::as_ptr) {
             if streq_(name, &(*s).name) {
                 free_(name);
                 return xstrdup(c!("1")).as_ptr();

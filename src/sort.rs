@@ -432,12 +432,8 @@ unsafe fn session_key_of<'a>(s: *mut session) -> (session_key<'a>, *mut session)
 
 /// The sessions, sorted.
 pub unsafe fn sort_get_sessions(sort_crit: &sort_criteria) -> Vec<*mut session> {
-    // SAFETY: the sessions in the tree are valid.
-    let l = unsafe {
-        rb_foreach(&raw mut SESSIONS)
-            .map(|s| session_key_of(s.as_ptr()))
-            .collect()
-    };
+    // SAFETY: the live sessions are valid.
+    let l = unsafe { all_sessions().map(|s| session_key_of(s.as_ptr())).collect() };
     sort_qsort(l, sort_crit, sort_session_cmp)
 }
 
@@ -457,9 +453,9 @@ pub unsafe fn sort_get_panes_window(
 
 /// The winlinks of all the sessions, sorted.
 pub unsafe fn sort_get_winlinks(sort_crit: &sort_criteria) -> Vec<*mut winlink> {
-    // SAFETY: the sessions in the tree, their winlinks and windows are valid.
+    // SAFETY: the live sessions, their winlinks and windows are valid.
     let l = unsafe {
-        rb_foreach(&raw mut SESSIONS)
+        all_sessions()
             .flat_map(|s| rb_foreach(&raw mut (*s.as_ptr()).windows))
             .map(|wl| winlink_key_of(wl.as_ptr()))
             .collect()

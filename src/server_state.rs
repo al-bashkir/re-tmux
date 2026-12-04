@@ -6,11 +6,15 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ptr::NonNull;
+use std::rc::Rc;
 
-use crate::{window, window_pane};
+use crate::{session, window, window_pane};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WindowId(pub u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SessionId(pub u32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PaneId(pub u32);
@@ -98,13 +102,6 @@ impl<K: Ord + Copy, T> Table<K, T> {
         self.first_live().is_none()
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "used when a table needs its number of live entries"
-        )
-    )]
     pub fn count_live(&self) -> usize {
         self.map
             .borrow()
@@ -117,6 +114,9 @@ impl<K: Ord + Copy, T> Table<K, T> {
 pub struct ServerState {
     pub windows: Table<WindowId, window>,
     pub panes: Table<PaneId, window_pane>,
+    pub sessions: Table<SessionId, session>,
+    /// Live sessions by name. `str` order is byte order, the order of C `strcmp`.
+    session_names: RefCell<BTreeMap<Rc<str>, SessionId>>,
 }
 
 impl ServerState {
@@ -124,7 +124,20 @@ impl ServerState {
         Self {
             windows: Table::new(),
             panes: Table::new(),
+            sessions: Table::new(),
+            session_names: RefCell::new(BTreeMap::new()),
         }
+    }
+
+    /// The first live session with a name greater than `after` (the first one for `None`), with
+    /// its name.
+    fn next_session(&self, after: Option<&str>) -> Option<(Rc<str>, NonNull<session>)> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let names = self.session_names.borrow();
+        let lower = after.map_or(Unbounded, Excluded);
+        names
+            .range::<str, _>((lower, Unbounded))
+            .find_map(|(name, &id)| self.sessions.find(id).map(|p| (Rc::clone(name), p)))
     }
 }
 
@@ -153,6 +166,60 @@ pub fn all_panes() -> impl Iterator<Item = NonNull<window_pane>> {
     std::iter::from_fn(move || {
         let (id, p) = with_state(|s| s.panes.next_live(cur))?;
         cur = Some(id);
+        Some(p)
+    })
+}
+
+/// Add a session to the table and to the name index.
+pub fn insert_session(id: SessionId, name: &str, s: NonNull<session>) {
+    with_state(|st| {
+        st.sessions.insert(id, s);
+        let old = st.session_names.borrow_mut().insert(name.into(), id);
+        debug_assert!(old.is_none(), "session name inserted twice");
+    });
+}
+
+/// Take a session out of the name index and mark its entry closed. `name` is its current name.
+pub fn close_session(id: SessionId, name: &str) {
+    with_state(|st| {
+        st.sessions.close(id);
+        let old = st.session_names.borrow_mut().remove(name);
+        debug_assert_eq!(old, Some(id), "closed session has another name");
+    });
+}
+
+/// End the entry of a session: call it right before the free.
+pub fn remove_session(id: SessionId) -> Option<NonNull<session>> {
+    with_state(|st| st.sessions.remove(id))
+}
+
+/// Change the name of a live session in the name index.
+pub fn rename_session(id: SessionId, old: &str, new: &str) {
+    with_state(|st| {
+        let mut names = st.session_names.borrow_mut();
+        let removed = names.remove(old);
+        debug_assert_eq!(removed, Some(id), "renamed session has another name");
+        let prev = names.insert(new.into(), id);
+        debug_assert!(prev.is_none(), "session name inserted twice");
+    });
+}
+
+/// The live session with this name.
+pub fn find_session_by_name(name: &str) -> Option<NonNull<session>> {
+    with_state(|st| {
+        let id = *st.session_names.borrow().get(name)?;
+        st.sessions.find(id)
+    })
+}
+
+/// All live sessions in name order. A cursor like `all_windows`: it keeps the name of the last
+/// session and asks for the first live name after it, so a loop body can close or remove the
+/// current session or the next one.
+pub fn all_sessions() -> impl Iterator<Item = NonNull<session>> {
+    let mut cur: Option<Rc<str>> = None;
+    std::iter::from_fn(move || {
+        let (name, p) = with_state(|s| s.next_session(cur.as_deref()))?;
+        cur = Some(name);
         Some(p)
     })
 }
@@ -278,5 +345,75 @@ mod tests {
             s.windows.remove(WindowId(3));
         });
         assert!(with_state(|s| s.windows.is_empty_live()));
+    }
+
+    // Never dereferenced: the address says which session the cursor gave.
+    fn session_at(k: u32) -> NonNull<session> {
+        NonNull::new((k as usize * 0x100) as *mut session).unwrap()
+    }
+
+    fn session_ids() -> Vec<u32> {
+        all_sessions()
+            .map(|p| (p.as_ptr() as usize / 0x100) as u32)
+            .collect()
+    }
+
+    #[test]
+    fn sessions_by_name_order_and_rename() {
+        // Byte order: "10" < "B" < "a" < "b". Case folding would put "B" after "a".
+        for (id, name) in [(1, "b"), (2, "a"), (3, "10"), (5, "B")] {
+            insert_session(SessionId(id), name, session_at(id));
+        }
+        assert_eq!(session_ids(), [3, 5, 2, 1]);
+
+        rename_session(SessionId(2), "a", "z");
+        assert_eq!(session_ids(), [3, 5, 1, 2]);
+        assert_eq!(find_session_by_name("a"), None);
+        assert_eq!(find_session_by_name("z"), Some(session_at(2)));
+
+        close_session(SessionId(1), "b");
+        assert_eq!(session_ids(), [3, 5, 2]);
+        assert_eq!(find_session_by_name("b"), None);
+        assert_eq!(with_state(|s| s.sessions.find(SessionId(1))), None);
+        assert_eq!(
+            with_state(|s| s.sessions.get(SessionId(1))),
+            Some(session_at(1))
+        );
+
+        // The name of a closed session is free again.
+        insert_session(SessionId(4), "b", session_at(4));
+        assert_eq!(session_ids(), [3, 5, 4, 2]);
+        assert_eq!(find_session_by_name("b"), Some(session_at(4)));
+
+        for (id, name) in [(1, ""), (2, "z"), (3, "10"), (4, "b"), (5, "B")] {
+            if id != 1 {
+                close_session(SessionId(id), name);
+            }
+            assert_eq!(remove_session(SessionId(id)), Some(session_at(id)));
+        }
+        assert_eq!(session_ids(), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn all_sessions_survives_close_in_body() {
+        for (id, name) in [(1, "a"), (2, "b"), (3, "c")] {
+            insert_session(SessionId(id), name, session_at(id));
+        }
+        let mut visited = Vec::new();
+        // take(): a broken cursor fails the test instead of looping for ever.
+        for p in all_sessions().take(5) {
+            visited.push((p.as_ptr() as usize / 0x100) as u32);
+            if visited.len() == 1 {
+                // Close the current session and the next one in the loop body.
+                close_session(SessionId(1), "a");
+                close_session(SessionId(2), "b");
+            }
+        }
+        assert_eq!(visited, [1, 3]);
+        close_session(SessionId(3), "c");
+        for id in 1..=3 {
+            remove_session(SessionId(id));
+        }
+        assert_eq!(session_ids(), Vec::<u32>::new());
     }
 }

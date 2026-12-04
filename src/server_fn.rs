@@ -141,7 +141,7 @@ pub unsafe fn server_status_window(w: *mut window) {
         // clients containing this window rather than anywhere it is the
         // current window.
 
-        for s in rb_foreach(&raw mut SESSIONS).map(NonNull::as_ptr) {
+        for s in all_sessions().map(NonNull::as_ptr) {
             if session_has(s, w) {
                 server_status_session(s);
             }
@@ -236,7 +236,7 @@ pub unsafe fn server_kill_pane(wp: *mut window_pane) {
 pub unsafe fn server_kill_window(w: *mut window, renumber: i32) {
     unsafe {
         window_add_ref(w, c!("server_kill_window"));
-        for s in rb_foreach(&raw mut SESSIONS).map(NonNull::as_ptr) {
+        for s in all_sessions().map(NonNull::as_ptr) {
             if !session_has(s, w) {
                 continue;
             }
@@ -277,7 +277,7 @@ pub unsafe fn server_renumber_session(s: *mut session) {
 
 pub unsafe fn server_renumber_all() {
     unsafe {
-        for s in rb_foreach(&raw mut SESSIONS) {
+        for s in all_sessions() {
             server_renumber_session(s.as_ptr());
         }
     }
@@ -479,7 +479,7 @@ pub unsafe fn server_find_session(
 ) -> *mut session {
     unsafe {
         let mut s_out: *mut session = null_mut();
-        for s_loop in rb_foreach(&raw mut SESSIONS).map(NonNull::as_ptr) {
+        for s_loop in all_sessions().map(NonNull::as_ptr) {
             if s_loop != s && f(s_loop, s_out) != 0 {
                 s_out = s_loop;
             }
@@ -561,7 +561,7 @@ pub unsafe fn server_destroy_session(s: *mut session) {
 
 pub unsafe fn server_check_unattached() {
     unsafe {
-        for s in rb_foreach(&raw mut SESSIONS).map(NonNull::as_ptr) {
+        for s in all_sessions().map(NonNull::as_ptr) {
             if (*s).attached != 0 {
                 continue;
             }

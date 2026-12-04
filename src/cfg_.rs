@@ -275,7 +275,7 @@ pub unsafe fn cfg_show_causes(mut s: *mut session) {
             if !c.is_null() && !(*c).session.is_null() {
                 s = (*c).session;
             } else {
-                s = rb_min(&raw mut SESSIONS);
+                s = all_sessions().next().map_or(null_mut(), NonNull::as_ptr);
             }
         }
         if s.is_null() || (*s).attached == 0 {

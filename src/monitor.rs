@@ -79,7 +79,7 @@ unsafe fn monitor_get_session(ms: *mut monitor_set) -> *mut session {
         }
         let s = (*ms).session;
         if s.is_null() {
-            return rb_min::<_, discr_entry>(&raw mut SESSIONS);
+            return all_sessions().next().map_or(null_mut(), NonNull::as_ptr);
         }
         // The set holds a reference, so the session can be dead but not freed.
         if session_find_by_id((*s).id).map(NonNull::as_ptr) != Some(s) {

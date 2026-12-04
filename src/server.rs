@@ -238,7 +238,6 @@ pub unsafe fn server_start(
         input_key_build();
         utf8_update_width_cache();
         tailq_init(&raw mut CLIENTS);
-        rb_init(&raw mut SESSIONS);
         key_bindings_init();
         control_build_events();
         hooks_build_events();
@@ -317,7 +316,7 @@ pub unsafe fn server_loop() -> i32 {
         }
 
         if options_get_number_(GLOBAL_OPTIONS, "exit-unattached") == 0
-            && !rb_empty(&raw mut SESSIONS)
+            && all_sessions().next().is_some()
         {
             return 0;
         }
@@ -357,7 +356,7 @@ unsafe fn server_send_exit() {
             (*c).session = null_mut();
         }
 
-        for s in rb_foreach(&raw mut SESSIONS).map(NonNull::as_ptr) {
+        for s in all_sessions().map(NonNull::as_ptr) {
             session_destroy(s, 1, c!("server_send_exit"));
         }
     }
@@ -369,7 +368,7 @@ pub unsafe fn server_update_socket() {
         let mut sb: stat = zeroed(); // TODO remove unecessary init
 
         let mut n = 0;
-        for s in rb_foreach(&raw mut SESSIONS).map(std::ptr::NonNull::as_ptr) {
+        for s in all_sessions().map(std::ptr::NonNull::as_ptr) {
             if (*s).attached != 0 {
                 n += 1;
                 break;
