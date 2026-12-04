@@ -14,7 +14,6 @@
 use crate::*;
 use crate::options_::*;
 
-RB_GENERATE!(sessions, session, entry, discr_entry, session_cmp);
 RB_GENERATE!(
     session_groups,
     session_group,
@@ -23,33 +22,23 @@ RB_GENERATE!(
     session_group_cmp
 );
 
-pub static mut SESSIONS: sessions = unsafe { zeroed() };
-
 pub static NEXT_SESSION_ID: AtomicU32 = AtomicU32::new(0);
 
 pub static mut SESSION_GROUPS: session_groups = rb_initializer();
-
-pub fn session_cmp(s1: &session, s2: &session) -> cmp::Ordering {
-    s1.name.cmp(&s2.name)
-}
 
 pub fn session_group_cmp(s1: &session_group, s2: &session_group) -> cmp::Ordering {
     s1.name.cmp(&s2.name)
 }
 
+/// True if `s` is a live session. It compares pointers and never reads `*s`: the memory can be
+/// freed already.
 pub unsafe fn session_alive(s: *mut session) -> bool {
-    unsafe { rb_foreach(&raw mut SESSIONS).any(|s_loop| s_loop.as_ptr() == s) }
+    all_sessions().any(|p| p.as_ptr() == s)
 }
 
 /// Find session by name.
 pub unsafe fn session_find(name: &str) -> *mut session {
-    let mut s = MaybeUninit::<session>::uninit();
-    let s = s.as_mut_ptr();
-
-    unsafe {
-        std::ptr::write(&raw mut (*s).name, Cow::Borrowed(std::mem::transmute::<&str, &'static str>(name)));
-        rb_find(&raw mut SESSIONS, s)
-    }
+    find_session_by_name(name).map_or(null_mut(), NonNull::as_ptr)
 }
 
 /// Find session by id parsed from a string.
@@ -68,7 +57,7 @@ pub unsafe fn session_find_by_id_str(s: &str) -> *mut session {
 
 /// Find session by id.
 pub unsafe fn session_find_by_id(id: u32) -> Option<NonNull<session>> {
-    unsafe { rb_foreach(&raw mut SESSIONS).find(|s| (*s.as_ptr()).id == id) }
+    with_state(|st| st.sessions.find(SessionId(id)))
 }
 
 impl session {
@@ -112,13 +101,11 @@ impl session {
                         format!("{}", s.id).into()
                     };
 
-                    if rb_find(&raw mut SESSIONS, s.as_mut()).is_null() {
+                    if find_session_by_name(&s.name).is_none() {
                         break;
                     }
                 }
             }
-            rb_insert(&raw mut SESSIONS, s.as_mut());
-
             log_debug!("new session {} ${}", s.name, s.id);
 
             if libc::gettimeofday(&raw mut s.creation_time, null_mut()) != 0 {
@@ -140,7 +127,11 @@ pub unsafe fn session_create(
     oo: *mut options,
     tio: *mut termios,
 ) -> *mut session {
-    unsafe { Box::leak(session::create(prefix, name, cwd, env, oo, tio)) }
+    unsafe {
+        let sn = NonNull::from(Box::leak(session::create(prefix, name, cwd, env, oo, tio)));
+        insert_session(SessionId((*sn.as_ptr()).id), &(*sn.as_ptr()).name, sn);
+        sn.as_ptr()
+    }
 }
 
 /// Add a reference to a session.
@@ -192,6 +183,8 @@ pub unsafe extern "C-unwind" fn session_free(_fd: i32, _events: i16, arg: *mut c
             environ_free((*s).environ);
             options_free((*s).options);
             (*s).name = Cow::Borrowed("");
+            let removed = remove_session(SessionId((*s).id));
+            debug_assert_eq!(removed, NonNull::new(s));
             free_(s);
         }
     }
@@ -208,7 +201,7 @@ pub unsafe fn session_destroy(s: *mut session, notify: i32, from: *const u8) {
         }
         (*s).curw = null_mut();
 
-        rb_remove(&raw mut SESSIONS, s);
+        close_session(SessionId((*s).id), &(*s).name);
         if notify != 0 {
             events_fire_session("session-closed", s);
         }
@@ -297,7 +290,7 @@ pub unsafe fn session_update_activity(s: *mut session, from: *mut timeval) {
 /// Find the next usable session in the sort order.
 pub unsafe fn session_next_session(s: *mut session, sort_crit: &sort_criteria) -> *mut session {
     unsafe {
-        if rb_empty(&raw mut SESSIONS) || !session_alive(s) {
+        if all_sessions().next().is_none() || !session_alive(s) {
             return null_mut();
         }
 
@@ -313,7 +306,7 @@ pub unsafe fn session_next_session(s: *mut session, sort_crit: &sort_criteria) -
 /// Find the previous usable session in the sort order.
 pub unsafe fn session_previous_session(s: *mut session, sort_crit: &sort_criteria) -> *mut session {
     unsafe {
-        if rb_empty(&raw mut SESSIONS) || !session_alive(s) {
+        if all_sessions().next().is_none() || !session_alive(s) {
             return null_mut();
         }
 

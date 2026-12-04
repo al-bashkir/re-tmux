@@ -516,7 +516,7 @@ pub unsafe fn recalculate_sizes_now(now: i32) {
 
         // Clear attached count and update saved status line information for
         // each session.
-        for s in rb_foreach(&raw mut SESSIONS).map(NonNull::as_ptr) {
+        for s in all_sessions().map(NonNull::as_ptr) {
             (*s).attached = 0;
             status_update_cache(s);
         }

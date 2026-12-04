@@ -1670,11 +1670,11 @@ pub unsafe fn options_push_changes(name: &str) {
             input_set_buffer_size(options_get_number(GLOBAL_OPTIONS, name) as usize);
         }
         if name == "history-limit" {
-            for s in rb_foreach(&raw mut SESSIONS) {
+            for s in all_sessions() {
                 session_update_history(s.as_ptr());
             }
         }
-        for s in rb_foreach(&raw mut SESSIONS) {
+        for s in all_sessions() {
             status_update_cache(s.as_ptr());
         }
 

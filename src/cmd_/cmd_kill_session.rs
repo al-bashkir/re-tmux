@@ -74,7 +74,7 @@ unsafe fn cmd_kill_session_all(item: *mut cmdq_item, filter: *const u8) -> cmd_r
     unsafe {
         let s = (*cmdq_get_target(item)).s;
 
-        for sloop in rb_foreach(&raw mut SESSIONS).map(NonNull::as_ptr) {
+        for sloop in all_sessions().map(NonNull::as_ptr) {
             if sloop == s {
                 continue;
             }

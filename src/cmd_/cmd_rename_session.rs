@@ -12,7 +12,6 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
-use crate::compat::tree::{rb_insert, rb_remove};
 use crate::*;
 
 pub static CMD_RENAME_SESSION_ENTRY: cmd_entry = cmd_entry {
@@ -64,9 +63,8 @@ unsafe fn cmd_rename_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
         event_payload_set_string(&mut ep, "old_name", (*s).name.as_bytes());
         event_payload_set_string(&mut ep, "new_name", newname.as_bytes());
 
-        rb_remove(&raw mut SESSIONS, s);
+        rename_session(SessionId((*s).id), &(*s).name, &newname);
         (*s).name = newname.into();
-        rb_insert(&raw mut SESSIONS, s);
 
         server_status_session(s);
         events_fire("session-renamed", ep);
