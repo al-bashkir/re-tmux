@@ -695,38 +695,21 @@ pub unsafe fn utf8_stravisx(
     }
 }
 
-pub unsafe fn utf8_fromcstr(mut src: *const u8) -> *mut utf8_data {
-    unsafe {
-        let mut dst: *mut utf8_data = null_mut();
-        let mut n = 0;
-
-        while *src != b'\0' {
-            dst = xreallocarray_(dst, n + 1).as_ptr();
-            let mut more = utf8_open(&mut *dst.add(n), *src);
-            if more == utf8_state::UTF8_MORE {
-                while {
-                    src = src.add(1);
-                    *src != b'\0' && more == utf8_state::UTF8_MORE
-                } {
-                    more = utf8_append(&mut *dst.add(n), *src);
-                }
-                if more == utf8_state::UTF8_DONE {
-                    n += 1;
-                    continue;
-                }
-                src = src.sub((*dst.add(n)).have as usize);
-            }
-            utf8_set(&mut *dst.add(n), *src);
-            n += 1;
-            src = src.add(1);
+/// The characters of the bytes. A byte that is not part of a complete, valid character is a
+/// one byte character of its own.
+pub fn utf8_from_bytes(mut s: &[u8]) -> Vec<utf8_data> {
+    let mut out = Vec::new();
+    while let Some(&first) = s.first() {
+        let mut ud = utf8_data::default();
+        let (next, used) = utf8_decode(s, &mut ud);
+        if next == Utf8Next::Byte {
+            utf8_set(&mut ud, first);
         }
-        dst = xreallocarray_(dst, n + 1).as_ptr();
-        (*dst.add(n)).size = 0;
-
-        dst
+        out.push(ud);
+        s = &s[used..];
     }
+    out
 }
-
 // this can handle the empty vec case
 // but perhaps an explicit check may speed up this common case
 pub fn utf8_to_string(src: &[utf8_data]) -> String {
@@ -1278,5 +1261,45 @@ mod tests {
         // No character is no match.
         assert!(!utf8_cstrhas(s, &ud(b"")));
         assert!(!utf8_cstrhas(b"", &ud(b"a")));
+    }
+
+    #[test]
+    fn from_bytes_splits_characters() {
+        utf8_locale();
+        let chars = utf8_from_bytes("a\u{4e2d}\u{e9}".as_bytes());
+        let seen: Vec<(&[u8], u8)> = chars
+            .iter()
+            .map(|c| (c.initialized_slice(), c.width))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (&b"a"[..], 1),
+                ("\u{4e2d}".as_bytes(), 2),
+                ("\u{e9}".as_bytes(), 1)
+            ]
+        );
+        assert!(utf8_from_bytes(b"").is_empty());
+    }
+
+    #[test]
+    fn from_bytes_makes_a_character_of_a_bad_byte() {
+        utf8_locale();
+        // A stray continuation byte, a byte that is no lead byte, and a character that is cut:
+        // each byte is a character of width 1 and nothing is skipped.
+        for bytes in [&b"\x80"[..], b"\xff", b"\xc3", b"\xe4\xb8", b"\xc3("] {
+            let chars = utf8_from_bytes(bytes);
+            let back: Vec<u8> = chars
+                .iter()
+                .flat_map(|c| c.initialized_slice().to_vec())
+                .collect();
+            assert_eq!(back, bytes, "{bytes:?}");
+            assert!(
+                chars
+                    .iter()
+                    .all(|c| c.size == 1 && c.width == 1 && c.have == 1)
+            );
+        }
+        assert_eq!(utf8_from_bytes(b"\xc3(").len(), 2);
     }
 }

@@ -711,39 +711,37 @@ pub unsafe fn screen_write_text_(
         let mut gc: grid_cell = zeroed();
         memcpy__(&raw mut gc, gcp);
 
-        let mut tmp = args.to_string();
-        tmp.push('\0');
-        let tmp = tmp.as_mut_ptr().cast();
-        let text = utf8_fromcstr(tmp);
+        // The text ends at a NUL, as a C string does.
+        let tmp = args.to_string();
+        let text = utf8_from_bytes(tmp.split('\0').next().unwrap_or_default().as_bytes());
+        let is = |i: usize, ch: u8| text.get(i).is_some_and(|t| t.size == 1 && t.data[0] == ch);
 
         let mut left = (cx + width) - (*s).cx;
         loop {
             // Find the end of what can fit on the line.
             let mut at = 0;
             let mut end = idx;
-            while (*text.add(end)).size != 0 {
-                if (*text.add(end)).size == 1 && (*text.add(end)).data[0] == b'\n' {
+            while let Some(t) = text.get(end) {
+                if is(end, b'\n') {
                     break;
                 }
-                if at + (*text.add(end)).width as u32 > left {
+                if at + t.width as u32 > left {
                     break;
                 }
-                at += (*text.add(end)).width as u32;
+                at += t.width as u32;
                 end += 1;
             }
 
             // If we're on a space, that's the end. If not, walk back to
             // try and find one.
-            let next = if (*text.add(end)).size == 0 {
+            let next = if end >= text.len() {
                 end
-            } else if ((*text.add(end)).size == 1 && (*text.add(end)).data[0] == b'\n')
-                || ((*text.add(end)).size == 1 && (*text.add(end)).data[0] == b' ')
-            {
+            } else if is(end, b'\n') || is(end, b' ') {
                 end + 1
             } else {
                 let mut i = end;
                 while i > idx {
-                    if (*text.add(i)).size == 1 && (*text.add(i)).data[0] == b' ' {
+                    if is(i, b' ') {
                         break;
                     }
                     i -= 1;
@@ -757,14 +755,14 @@ pub unsafe fn screen_write_text_(
             };
 
             // Print the line.
-            for i in idx..end {
-                utf8_copy(&mut gc.data, &*text.add(i));
+            for t in text.get(idx..end).unwrap_or_default() {
+                utf8_copy(&mut gc.data, t);
                 screen_write_cell(ctx, &gc);
             }
 
             // If at the bottom, stop.
             idx = next;
-            if (*s).cy == cy + lines - 1 || (*text.add(idx)).size == 0 {
+            if (*s).cy == cy + lines - 1 || idx >= text.len() {
                 break;
             }
 
@@ -774,13 +772,9 @@ pub unsafe fn screen_write_text_(
 
         // Fail if on the last line and there is more to come or at the end, or
         // if the text was not entirely consumed.
-        if ((*s).cy == cy + lines - 1 && (!more || (*s).cx == cx + width))
-            || (*text.add(idx)).size != 0
-        {
-            free_(text);
+        if ((*s).cy == cy + lines - 1 && (!more || (*s).cx == cx + width)) || idx < text.len() {
             return false;
         }
-        free_(text);
 
         // If no more to come, move to the next line. Otherwise, leave on
         // the same line (except if at the end).

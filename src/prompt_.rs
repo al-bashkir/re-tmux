@@ -291,20 +291,7 @@ fn item(b: u8) -> utf8_data {
 
 /// The items of a string. A byte that does not start a UTF-8 character is an item of its own.
 fn buffer_from(s: &[u8]) -> Vec<utf8_data> {
-    let s = cstring(s);
-    // SAFETY: utf8_fromcstr gives an array that ends with an item of size 0, and we free it.
-    unsafe {
-        let ud = utf8_fromcstr(s.as_ptr().cast());
-        let mut out = Vec::new();
-        for i in 0.. {
-            if (*ud.add(i)).size == 0 {
-                break;
-            }
-            out.push(*ud.add(i));
-        }
-        free_(ud);
-        out
-    }
+    utf8_from_bytes(cstring(s).to_bytes())
 }
 
 /// The text of the items, up to the first NUL.

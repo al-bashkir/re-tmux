@@ -446,13 +446,11 @@ pub unsafe fn key_string_lookup_string(mut string: *const u8) -> key_code {
             }
             m[mlen as usize].write(b'\0');
 
-            let udp: *mut utf8_data = utf8_fromcstr(m.as_slice().as_ptr().cast());
-            if udp.is_null() || (*udp).size == 0 || (*udp.add(1)).size != 0 {
-                free_(udp);
+            let chars = utf8_from_bytes(CStr::from_ptr(m.as_ptr().cast()).to_bytes());
+            let [ud] = chars.as_slice() else {
                 return KEYC_UNKNOWN;
-            }
-            let (state, uc) = utf8_from_data(&*udp);
-            free_(udp);
+            };
+            let (state, uc) = utf8_from_data(ud);
             if state != utf8_state::UTF8_DONE {
                 return KEYC_UNKNOWN;
             }

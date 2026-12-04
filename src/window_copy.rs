@@ -2990,6 +2990,18 @@ pub unsafe fn window_copy_cmd_goto_line(cs: *mut window_copy_cmd_state) -> windo
     }
 }
 
+/// The characters of a string as an array in new memory that ends with an item of size 0 (adapter
+/// for `jumpchar`, which the grid reader walks as an array and the mode data frees).
+unsafe fn window_copy_jumpchar(arg: *const u8) -> *mut utf8_data {
+    // SAFETY: arg is a NUL-terminated string.
+    let chars = utf8_from_bytes(unsafe { CStr::from_ptr(arg.cast()) }.to_bytes());
+    // The memory is zeroed, so the last item has size 0.
+    let out = xcalloc_::<utf8_data>(chars.len() + 1).as_ptr();
+    // SAFETY: out has room for all the items and is new memory.
+    unsafe { std::ptr::copy_nonoverlapping(chars.as_ptr(), out, chars.len()) };
+    out
+}
+
 pub unsafe fn window_copy_cmd_jump_backward(
     cs: *mut window_copy_cmd_state,
 ) -> window_copy_cmd_action {
@@ -3002,7 +3014,7 @@ pub unsafe fn window_copy_cmd_jump_backward(
         if *arg0 != b'\0' {
             (*data).jumptype = window_copy::WINDOW_COPY_JUMPBACKWARD;
             free_((*data).jumpchar);
-            (*data).jumpchar = utf8_fromcstr(arg0);
+            (*data).jumpchar = window_copy_jumpchar(arg0);
             while np != 0 {
                 window_copy_cursor_jump_back(wme);
                 np -= 1;
@@ -3024,7 +3036,7 @@ pub unsafe fn window_copy_cmd_jump_forward(
         if *arg0 != b'\0' {
             (*data).jumptype = window_copy::WINDOW_COPY_JUMPFORWARD;
             free_((*data).jumpchar);
-            (*data).jumpchar = utf8_fromcstr(arg0);
+            (*data).jumpchar = window_copy_jumpchar(arg0);
             while np != 0 {
                 window_copy_cursor_jump(wme);
                 np -= 1;
@@ -3046,7 +3058,7 @@ pub unsafe fn window_copy_cmd_jump_to_backward(
         if *arg0 != b'\0' {
             (*data).jumptype = window_copy::WINDOW_COPY_JUMPTOBACKWARD;
             free_((*data).jumpchar);
-            (*data).jumpchar = utf8_fromcstr(arg0);
+            (*data).jumpchar = window_copy_jumpchar(arg0);
             while np != 0 {
                 window_copy_cursor_jump_to_back(wme);
                 np -= 1;
@@ -3068,7 +3080,7 @@ pub unsafe fn window_copy_cmd_jump_to_forward(
         if *arg0 != b'\0' {
             (*data).jumptype = window_copy::WINDOW_COPY_JUMPTOFORWARD;
             free_((*data).jumpchar);
-            (*data).jumpchar = utf8_fromcstr(arg0);
+            (*data).jumpchar = window_copy_jumpchar(arg0);
             while np != 0 {
                 window_copy_cursor_jump_to(wme);
                 np -= 1;
