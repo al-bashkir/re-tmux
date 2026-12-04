@@ -237,7 +237,6 @@ pub unsafe fn server_start(
 
         input_key_build();
         utf8_update_width_cache();
-        rb_init(&raw mut ALL_WINDOW_PANES);
         tailq_init(&raw mut CLIENTS);
         rb_init(&raw mut SESSIONS);
         key_bindings_init();

@@ -25,8 +25,6 @@ use crate::options_::{options_create, options_free, options_get_number___};
 pub const DEFAULT_XPIXEL: u32 = 16;
 pub const DEFAULT_YPIXEL: u32 = 32;
 
-pub static mut ALL_WINDOW_PANES: window_pane_tree = unsafe { std::mem::zeroed() };
-
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct window_pane_input_data {
@@ -36,20 +34,9 @@ pub struct window_pane_input_data {
 }
 
 RB_GENERATE!(winlinks, winlink, entry, discr_entry, winlink_cmp);
-RB_GENERATE!(
-    window_pane_tree,
-    window_pane,
-    tree_entry,
-    discr_tree_entry,
-    window_pane_cmp
-);
 
 pub fn winlink_cmp(wl1: &winlink, wl2: &winlink) -> cmp::Ordering {
     wl1.idx.cmp(&wl2.idx)
-}
-
-pub fn window_pane_cmp(wp1: &window_pane, wp2: &window_pane) -> cmp::Ordering {
-    wp1.id.cmp(&wp2.id)
 }
 
 pub unsafe fn winlink_find_by_window(
@@ -1563,11 +1550,7 @@ pub unsafe fn window_pane_find_by_id_str(s: &str) -> *mut window_pane {
 }
 
 pub unsafe fn window_pane_find_by_id(id: u32) -> *mut window_pane {
-    unsafe {
-        let mut wp: window_pane = zeroed();
-        wp.id = id;
-        rb_find(&raw mut ALL_WINDOW_PANES, &raw mut wp)
-    }
+    with_state(|s| s.panes.find(PaneId(id))).map_or(null_mut(), NonNull::as_ptr)
 }
 
 pub unsafe fn window_pane_create(
@@ -1580,7 +1563,8 @@ pub unsafe fn window_pane_create(
 
     unsafe {
         let mut host: [u8; HOST_NAME_MAX + 1] = zeroed();
-        let wp: *mut window_pane = xcalloc_::<window_pane>(1).as_ptr();
+        let wpn = xcalloc_::<window_pane>(1);
+        let wp: *mut window_pane = wpn.as_ptr();
         (*wp).references = 1;
         (*wp).window = w;
         (*wp).options = options_create((*w).options);
@@ -1589,7 +1573,7 @@ pub unsafe fn window_pane_create(
 
         (*wp).id = NEXT_WINDOW_PANE_ID.fetch_add(1, atomic::Ordering::Relaxed);
 
-        rb_insert(&raw mut ALL_WINDOW_PANES, wp);
+        with_state(|s| s.panes.insert(PaneId((*wp).id), wpn));
 
         (*wp).fd = -1;
 
@@ -1675,7 +1659,7 @@ unsafe fn window_pane_destroy(wp: *mut window_pane) {
         window_pane_wait_finish(wp);
         spawn_editor_finish(wp);
 
-        rb_remove(&raw mut ALL_WINDOW_PANES, wp);
+        with_state(|s| s.panes.close(PaneId((*wp).id)));
         (*wp).flags |= window_pane_flags::PANE_DESTROYED;
         window_pane_clear_prompt(wp);
 
@@ -1738,6 +1722,8 @@ unsafe fn window_pane_free(wp: *mut window_pane) {
         colour_palette_free(Some(&mut (*wp).palette));
         style_ranges_free(&raw mut (*wp).border_status_line.ranges);
         free_((*wp).border_status_line.expanded);
+        let removed = with_state(|s| s.panes.remove(PaneId((*wp).id)));
+        debug_assert_eq!(removed, NonNull::new(wp));
         free(wp as _);
     }
 }

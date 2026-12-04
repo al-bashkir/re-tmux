@@ -54,7 +54,7 @@ pub unsafe fn cmd_find_inside_pane(c: *mut client) -> *mut window_pane {
             return null_mut();
         }
 
-        let mut wp: *mut window_pane = rb_foreach(&raw mut ALL_WINDOW_PANES)
+        let mut wp: *mut window_pane = all_panes()
             .map(NonNull::as_ptr)
             .find(|&wp| (*wp).fd != -1 && strcmp((*wp).tty.as_ptr(), (*c).ttyname) == 0)
             .unwrap_or(null_mut());

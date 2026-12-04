@@ -1564,13 +1564,13 @@ pub unsafe fn options_push_changes(name: &str) {
         }
 
         if name == "cursor-colour" {
-            for wp in rb_foreach(&raw mut ALL_WINDOW_PANES) {
+            for wp in all_panes() {
                 window_pane_default_cursor(wp.as_ptr());
             }
         }
 
         if name == "cursor-style" {
-            for wp in rb_foreach(&raw mut ALL_WINDOW_PANES) {
+            for wp in all_panes() {
                 window_pane_default_cursor(wp.as_ptr());
             }
         }
@@ -1619,20 +1619,20 @@ pub unsafe fn options_push_changes(name: &str) {
         }
 
         if name == "window-style" || name == "window-active-style" {
-            for wp in rb_foreach(&raw mut ALL_WINDOW_PANES) {
+            for wp in all_panes() {
                 (*wp.as_ptr()).flags |=
                     window_pane_flags::PANE_STYLECHANGED | window_pane_flags::PANE_THEMECHANGED;
             }
         }
 
         if name.starts_with('@') {
-            for wp in rb_foreach(&raw mut ALL_WINDOW_PANES) {
+            for wp in all_panes() {
                 (*wp.as_ptr()).flags |= window_pane_flags::PANE_STYLECHANGED;
             }
         }
 
         if name == "pane-colours" {
-            for wp in rb_foreach(&raw mut ALL_WINDOW_PANES).map(NonNull::as_ptr) {
+            for wp in all_panes().map(NonNull::as_ptr) {
                 colour_palette_from_option(Some(&mut (*wp).palette), (*wp).options);
             }
         }
@@ -1649,13 +1649,13 @@ pub unsafe fn options_push_changes(name: &str) {
         }
 
         if name == "pane-scrollbars" {
-            for wp in rb_foreach(&raw mut ALL_WINDOW_PANES).map(NonNull::as_ptr) {
+            for wp in all_panes().map(NonNull::as_ptr) {
                 window_pane_scrollbar_hide(wp);
             }
         }
 
         if name == "pane-scrollbars-style" {
-            for wp in rb_foreach(&raw mut ALL_WINDOW_PANES).map(NonNull::as_ptr) {
+            for wp in all_panes().map(NonNull::as_ptr) {
                 style_set_scrollbar_style_from_option(&raw mut (*wp).scrollbar_style, (*wp).options);
             }
             for w in all_windows() {

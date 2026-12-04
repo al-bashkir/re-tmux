@@ -328,7 +328,6 @@ struct discr_name_entry;
 struct discr_pending_entry;
 struct discr_sentry;
 struct discr_time_entry;
-struct discr_tree_entry;
 struct discr_wentry;
 struct discr_zentry;
 
@@ -1503,10 +1502,8 @@ struct window_pane {
     sentry: tailq_entry<window_pane>,
     /// z-index link in list of all panes
     zentry: tailq_entry<window_pane>,
-    tree_entry: rb_entry<window_pane>,
 }
 type window_panes = tailq_head<window_pane>;
-type window_pane_tree = rb_head<window_pane>;
 
 impl Entry<window_pane, discr_entry> for window_pane {
     unsafe fn entry(this: *mut Self) -> *mut tailq_entry<window_pane> {
