@@ -35,12 +35,23 @@ configuration, scripts and plugins work.
   [comparison report](docs/retmux-vs-tmux-report.html) lists them, and the
   results of the test suites.
 
+## retmux.conf (retmux only)
+
+Without `-f`, retmux reads the tmux configuration files and then these files,
+if they exist: `/etc/retmux.conf`, `~/.retmux.conf`,
+`$XDG_CONFIG_HOME/retmux/retmux.conf` and `~/.config/retmux/retmux.conf`. They
+use the tmux command language. Put retmux-only settings and commands there,
+so that your `tmux.conf` stays good for tmux 3.8. A setting in `retmux.conf`
+wins over the same setting in `tmux.conf`. With `-f`, retmux reads only the
+files that `-f` gives. `#{config_files}` lists only the tmux files, as in
+tmux 3.8.
+
 ## Agents (retmux only)
 
 retmux can show the AI coding agents that run in its panes, as
 [herdr](https://github.com/ogulcancelik/herdr) does. tmux 3.8 does not have
 this feature. If no pane runs an agent and the sidebar is hidden, retmux does
-what tmux 3.8 does.
+what tmux 3.8 does. Only `display-message -a` lists two more formats.
 
 - **The sidebar.** `prefix a` (the command `toggle-agents`) shows a column on
   the left. It lists the agents of all sessions, windows and panes of the
@@ -53,24 +64,66 @@ what tmux 3.8 does.
   Another key ends the focus and goes to the pane. The prefix and the key
   bindings work as usual. `prefix a` closes a focused sidebar, and it gives
   the focus to a sidebar that does not have it. If `mouse` is on, a click on
-  an agent goes to it, and the wheel moves the selection.
+  an agent goes to it, and the wheel moves the selection. `@agents-width`
+  sets the most columns of the sidebar (default 30, at most a third of the
+  terminal). `@agents-colour-working`, `-blocked`, `-done` and `-idle` set
+  the colours of the dots.
+- **Go to the next agent.** `next-agent` and `previous-agent` go to the next
+  or the previous agent in the order of the sidebar, and wrap around at the
+  end. With `-a`, they go only to agents that are `blocked` or `done`. They
+  have no default key: bind them in `retmux.conf`, for example
+  `bind N next-agent` and `bind P previous-agent`.
 - **States.** `working`: the agent writes output now. `blocked`: it needs
   input. `done`: it stopped while you did not look at it. `idle`: it stopped,
-  and you saw it. The format `#{pane_agent_state}` gives the state of a pane
-  (empty if the pane does not run an agent), for example for the status line.
-- **Notifications.** When an agent in a window that you do not see becomes
-  `done` or `blocked`, each client shows a message such as
-  `agent claude in main:1.0 is done`.
-- **How retmux finds agents.** A pane is an agent pane if the name of its
-  foreground program is `claude`, `codex`, `gemini`, `opencode`, `aider`,
-  `cursor-agent`, `copilot`, `goose`, `amp`, `crush` or `qwen` (Linux only:
-  retmux reads `/proc`). The state comes from the pane output: output makes
-  it `working`, 3 seconds without output make it `done` or `idle`, and a
-  bell makes it `blocked`. This is a guess. An agent can report its true
+  and you saw it. `#{pane_agent_state}` gives the state of a pane (empty if
+  the pane does not run an agent). `#{window_agent_state}` gives the most
+  urgent state of the agents of a window (`blocked`, then `done`, `working`,
+  `idle`), for example for the window list. A status line that shows them
+  changes at once when an agent changes.
+- **Notifications.** When an agent in a window that no client shows becomes
+  `done` or `blocked`, retmux tells you in the ways that `@agents-notify`
+  gives (words, separated by spaces or commas; default `terminal`):
+  - `terminal`: a desktop notification through the terminal of each client:
+    OSC 9 for Ghostty, iTerm2 and WezTerm, OSC 99 for kitty, OSC 777 for
+    foot. retmux finds the terminal from `TERM_PROGRAM`, `LC_TERMINAL` and
+    `KITTY_WINDOW_ID` of the client, then from the version reply of the
+    terminal (this also works over ssh), then from `TERM`. Other terminals,
+    and a client inside another tmux, get no notification: use `message` or
+    a hook there.
+  - `message`: a message in the status line, such as
+    `agent claude in main:1.0 is done`.
+  - The user hooks `@agent-done` and `@agent-blocked` run on each notice,
+    whatever `@agents-notify` is. They run for the pane of the agent, with
+    the formats `hook_agent_name`, `hook_agent_state`, `hook_pane`,
+    `hook_window`, `hook_window_index`, `hook_session` and
+    `hook_session_name`. `wait-for -E @agent-done` waits for the next one.
+- **How retmux finds agents.** A pane is an agent pane if its foreground job
+  runs a known agent: the agents that herdr knows (for example `claude`,
+  `codex`, `gemini`, `opencode`, `agy` for Antigravity, `omp` for Oh My Pi,
+  `pi`, `cursor-agent`, `copilot`, `amp`, `qwen`), and `aider`, `goose` and
+  `crush`. `@agents-names` adds names. retmux also finds an agent that runs
+  under `node`, `bun`, `python` or a shell, or that a launcher script starts.
+  On Linux it reads `/proc` (at most 32 processes of the job); on macOS it
+  uses `libproc` and `sysctl`. The state comes from the pane output: output
+  makes it `working`, 3 seconds without output make it `done` or `idle`, and
+  a bell makes it `blocked`. This is a guess. An agent can report its true
   state: `retmux set-agent-state -t "$TMUX_PANE" STATE`, with the state
   `working`, `blocked`, `done` or `idle`. `none` stops the reports, so retmux
   guesses again. Always give `-t "$TMUX_PANE"`. Without it, the command acts
   on the active pane of the current window, as tmux commands do.
+
+An example `~/.config/retmux/retmux.conf`:
+
+```
+set -g @agents-width 36                 # the most columns of the sidebar
+set -g @agents-names 'my-agent'         # more program names of agents
+set -g @agents-notify 'terminal message'
+set -g @agents-colour-done brightgreen  # also -working, -blocked, -idle
+set -g window-status-format '#I:#W#{?window_agent_state, [#{window_agent_state}],}'
+bind N next-agent
+bind P previous-agent
+set-hook -g @agent-done 'run-shell -b "notify-send retmux #{q:hook_agent_name}"'
+```
 
 For Claude Code, add these hooks to `~/.claude/settings.json`:
 
