@@ -1392,7 +1392,7 @@ unsafe fn window_copy_expand(cs: *mut window_copy_cmd_state, arg: *const u8) -> 
     // SAFETY: `cs` is the live state of the running command and `arg` is a C string.
     unsafe {
         let (c, s, wl, wp) = ((*cs).c, (*cs).s, (*cs).wl, (*(*cs).wme).wp);
-        format_single(null_mut(), &cstr_to_str(arg), c, s, wl, wp)
+        format_single_cstr(null_mut(), arg, c, s, wl, wp)
     }
 }
 
