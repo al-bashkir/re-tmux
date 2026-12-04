@@ -35,6 +35,56 @@ configuration, scripts and plugins work.
   [comparison report](docs/retmux-vs-tmux-report.html) lists them, and the
   results of the test suites.
 
+## Agents (retmux only)
+
+retmux can show the AI coding agents that run in its panes, as
+[herdr](https://github.com/ogulcancelik/herdr) does. tmux 3.8 does not have
+this feature. If no pane runs an agent and the sidebar is hidden, retmux does
+what tmux 3.8 does.
+
+- **The sidebar.** `prefix a` (the command `toggle-agents`) shows a column on
+  the left. It lists the agents of all sessions, windows and panes of the
+  server. Each agent has a coloured dot, its name, its state, and its place
+  (`session:window.pane`). The windows are narrower while the sidebar shows.
+  The status line keeps the full width.
+- **Keys.** When the sidebar opens, it has the focus. `Up`/`k` and `Down`/`j`
+  move the selection. `Enter` goes to the selected agent (`switch-client`),
+  `Escape` gives the focus back to the pane, and `q` closes the sidebar.
+  Another key ends the focus and goes to the pane. The prefix and the key
+  bindings work as usual. `prefix a` closes a focused sidebar, and it gives
+  the focus to a sidebar that does not have it. If `mouse` is on, a click on
+  an agent goes to it, and the wheel moves the selection.
+- **States.** `working`: the agent writes output now. `blocked`: it needs
+  input. `done`: it stopped while you did not look at it. `idle`: it stopped,
+  and you saw it. The format `#{pane_agent_state}` gives the state of a pane
+  (empty if the pane does not run an agent), for example for the status line.
+- **Notifications.** When an agent in a window that you do not see becomes
+  `done` or `blocked`, each client shows a message such as
+  `agent claude in main:1.0 is done`.
+- **How retmux finds agents.** A pane is an agent pane if the name of its
+  foreground program is `claude`, `codex`, `gemini`, `opencode`, `aider`,
+  `cursor-agent`, `copilot`, `goose`, `amp`, `crush` or `qwen` (Linux only:
+  retmux reads `/proc`). The state comes from the pane output: output makes
+  it `working`, 3 seconds without output make it `done` or `idle`, and a
+  bell makes it `blocked`. This is a guess. An agent can report its true
+  state: `retmux set-agent-state -t "$TMUX_PANE" STATE`, with the state
+  `working`, `blocked`, `done` or `idle`. `none` stops the reports, so retmux
+  guesses again. Always give `-t "$TMUX_PANE"`. Without it, the command acts
+  on the active pane of the current window, as tmux commands do.
+
+For Claude Code, add these hooks to `~/.claude/settings.json`:
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "[ -z \"$TMUX_PANE\" ] || retmux set-agent-state -t \"$TMUX_PANE\" working"}]}],
+    "PreToolUse": [{"hooks": [{"type": "command", "command": "[ -z \"$TMUX_PANE\" ] || retmux set-agent-state -t \"$TMUX_PANE\" working"}]}],
+    "Notification": [{"hooks": [{"type": "command", "command": "[ -z \"$TMUX_PANE\" ] || retmux set-agent-state -t \"$TMUX_PANE\" blocked"}]}],
+    "Stop": [{"hooks": [{"type": "command", "command": "[ -z \"$TMUX_PANE\" ] || retmux set-agent-state -t \"$TMUX_PANE\" done"}]}]
+  }
+}
+```
+
 ## Installation
 
 ### Linux
