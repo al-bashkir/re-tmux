@@ -351,6 +351,162 @@ unsafe fn agents_fire_event(
     }
 }
 
+/// The escape sequence that shows a desktop notification on a terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NotifyOsc {
+    Osc9,
+    Osc99,
+    Osc777,
+}
+
+/// What the server knows about the terminal of a client.
+struct TerminalInfo<'a> {
+    /// `TERM_PROGRAM` and `LC_TERMINAL` of the client environment, empty if not set.
+    term_program: &'a [u8],
+    lc_terminal: &'a [u8],
+    /// `KITTY_WINDOW_ID` is set and not empty.
+    kitty: bool,
+    /// The XTVERSION reply (`client.term_type`), empty if none yet.
+    term_type: &'a [u8],
+    /// TERM of the client (`client.term_name`).
+    term: &'a [u8],
+}
+
+/// The sequence that the terminal of a client understands, if one is known. The environment goes
+/// first (local and exact), then the XTVERSION reply (it covers ssh, where the environment is not
+/// sent), then TERM. A terminal that is tmux gets none: the outer terminal is not known, and
+/// passthrough is off by default.
+fn terminal_osc(t: &TerminalInfo) -> Option<NotifyOsc> {
+    match t.term_program {
+        b"tmux" => return None,
+        b"ghostty" | b"iTerm.app" | b"WezTerm" => return Some(NotifyOsc::Osc9),
+        _ => (),
+    }
+    if t.lc_terminal == b"iTerm2" {
+        return Some(NotifyOsc::Osc9);
+    }
+    if t.kitty {
+        return Some(NotifyOsc::Osc99);
+    }
+    let ty = t.term_type;
+    if ty.starts_with(b"tmux ") {
+        return None;
+    }
+    if ty.starts_with(b"kitty(") {
+        return Some(NotifyOsc::Osc99);
+    }
+    if [&b"ghostty "[..], b"iTerm2 ", b"WezTerm "]
+        .iter()
+        .any(|p| ty.starts_with(p))
+    {
+        return Some(NotifyOsc::Osc9);
+    }
+    if ty.starts_with(b"foot(") {
+        return Some(NotifyOsc::Osc777);
+    }
+    match t.term {
+        b"xterm-kitty" => Some(NotifyOsc::Osc99),
+        b"xterm-ghostty" => Some(NotifyOsc::Osc9),
+        term if term.windows(7).any(|w| w == b"wezterm") => Some(NotifyOsc::Osc9),
+        term if term.starts_with(b"foot") => Some(NotifyOsc::Osc777),
+        _ => None,
+    }
+}
+
+/// The text for a notification: the text goes into an escape sequence of the terminal, so only
+/// text that ends nothing stays (as `fit` in the sidebar). New line, return and tab become a
+/// space; other control characters (C0, DEL, C1, also U+009C) and bytes that are not UTF-8 are
+/// dropped. This is the trust boundary, not the storage.
+fn osc_text(text: &[u8]) -> Vec<u8> {
+    let mut out = String::new();
+    for chunk in text.utf8_chunks() {
+        out.extend(chunk.valid().chars().filter_map(|ch| {
+            if matches!(ch, '\n' | '\r' | '\t') {
+                Some(' ')
+            } else {
+                (!ch.is_control()).then_some(ch)
+            }
+        }));
+    }
+    out.into_bytes()
+}
+
+/// The sequence that shows `text` as a notification.
+fn osc_sequence(osc: NotifyOsc, text: &[u8]) -> Vec<u8> {
+    let head: &[u8] = match osc {
+        NotifyOsc::Osc9 => b"\x1b]9;",
+        NotifyOsc::Osc99 => b"\x1b]99;;",
+        NotifyOsc::Osc777 => b"\x1b]777;notify;retmux;",
+    };
+    [head, &osc_text(text), b"\x1b\\"].concat()
+}
+
+/// The ways to tell a client about a notice.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct NotifyChannels {
+    /// A desktop notification through the terminal of the client.
+    terminal: bool,
+    /// A message in the status line.
+    message: bool,
+}
+
+/// The channels that the value of `@agents-notify` names: words split at spaces, commas and tabs.
+/// Not set: the terminal only. A value with no known word: no channel.
+fn notify_channels(value: Option<&[u8]>) -> NotifyChannels {
+    let Some(value) = value else {
+        return NotifyChannels {
+            terminal: true,
+            message: false,
+        };
+    };
+    let mut channels = NotifyChannels::default();
+    for word in value.split(|b| matches!(b, b' ' | b',' | b'\t')) {
+        match word {
+            b"terminal" => channels.terminal = true,
+            b"message" => channels.message = true,
+            _ => (),
+        }
+    }
+    channels
+}
+
+/// The value of the variable `name` in the environment of a client, empty if it is not set.
+unsafe fn client_env<'a>(c: *mut client, name: &CStr) -> &'a [u8] {
+    // SAFETY: the client and its environment are valid; an entry and its value stay valid while
+    // the client does not change them.
+    unsafe {
+        let env = (*c).environ;
+        if env.is_null() {
+            return b"";
+        }
+        let envent = environ_find(env, name.as_ptr().cast());
+        if envent.is_null() {
+            return b"";
+        }
+        cstr_bytes((*envent).value.map_or(null(), |v| v.as_ptr())).unwrap_or_default()
+    }
+}
+
+/// Show `text` as a desktop notification on the terminal of the client, if the terminal is
+/// known.
+unsafe fn notify_terminal(c: *mut client, text: &[u8]) {
+    // SAFETY: the client is valid; the tty buffers the bytes for the event loop.
+    unsafe {
+        let info = TerminalInfo {
+            term_program: client_env(c, c"TERM_PROGRAM"),
+            lc_terminal: client_env(c, c"LC_TERMINAL"),
+            kitty: !client_env(c, c"KITTY_WINDOW_ID").is_empty(),
+            term_type: cstr_bytes((*c).term_type).unwrap_or_default(),
+            term: cstr_bytes((*c).term_name).unwrap_or_default(),
+        };
+        if let Some(osc) = terminal_osc(&info)
+            && (*c).tty.flags.intersects(tty_flags::TTY_STARTED)
+        {
+            tty_puts_(&raw mut (*c).tty, &osc_sequence(osc, text));
+        }
+    }
+}
+
 /// Tell the attached clients that the agent in pane `id` is done or blocked.
 unsafe fn agents_notify(id: PaneId, state: AgentState) {
     // SAFETY: find gives a live pane; the sessions and the winlinks are valid while they are
@@ -386,7 +542,13 @@ unsafe fn agents_notify(id: PaneId, state: AgentState) {
             {
                 continue;
             }
-            status_message_set_bytes(c, -1, 1, false, false, &text);
+            let channels = notify_channels(options_get_user(client_options(&*c), "@agents-notify"));
+            if channels.terminal {
+                notify_terminal(c, &text);
+            }
+            if channels.message {
+                status_message_set_bytes(c, -1, 1, false, false, &text);
+            }
         }
     }
 }
@@ -796,6 +958,98 @@ mod tests {
             notice_text(b"c\xffx", "a b", 12, 3, Blocked),
             b"agent c\xffx in a b:12.3 needs input"
         );
+    }
+
+    #[test]
+    fn channels_of_the_option() {
+        let both = NotifyChannels {
+            terminal: true,
+            message: true,
+        };
+        let terminal = NotifyChannels {
+            terminal: true,
+            message: false,
+        };
+        let message = NotifyChannels {
+            terminal: false,
+            message: true,
+        };
+        assert_eq!(notify_channels(None), terminal);
+        assert_eq!(notify_channels(Some(b"message")), message);
+        assert_eq!(notify_channels(Some(b"terminal,message")), both);
+        assert_eq!(notify_channels(Some(b"terminal message")), both);
+        assert_eq!(notify_channels(Some(b"none")), NotifyChannels::default());
+        assert_eq!(notify_channels(Some(b"")), NotifyChannels::default());
+        assert_eq!(notify_channels(Some(b"bogus terminal")), terminal);
+    }
+
+    /// The terminal of a client from the environment words (program, `LC_TERMINAL`), the kitty
+    /// variable, the XTVERSION reply and TERM.
+    fn osc_of(program: &str, lc: &str, kitty: bool, ty: &str, term: &str) -> Option<NotifyOsc> {
+        terminal_osc(&TerminalInfo {
+            term_program: program.as_bytes(),
+            lc_terminal: lc.as_bytes(),
+            kitty,
+            term_type: ty.as_bytes(),
+            term: term.as_bytes(),
+        })
+    }
+
+    #[test]
+    fn terminals_and_their_sequences() {
+        use NotifyOsc::*;
+        // The environment.
+        assert_eq!(osc_of("ghostty", "", false, "", ""), Some(Osc9));
+        assert_eq!(osc_of("iTerm.app", "", false, "", ""), Some(Osc9));
+        assert_eq!(osc_of("WezTerm", "", false, "", ""), Some(Osc9));
+        assert_eq!(osc_of("tmux", "", false, "", ""), None);
+        assert_eq!(osc_of("", "iTerm2", false, "", ""), Some(Osc9));
+        assert_eq!(osc_of("", "", true, "", ""), Some(Osc99));
+        assert_eq!(osc_of("tmux", "", true, "", ""), None);
+        // The XTVERSION reply.
+        assert_eq!(osc_of("", "", false, "tmux 3.8", ""), None);
+        assert_eq!(osc_of("", "", false, "kitty(0.35.2)", ""), Some(Osc99));
+        assert_eq!(osc_of("", "", false, "ghostty 1.0.0", ""), Some(Osc9));
+        assert_eq!(osc_of("", "", false, "iTerm2 3.5.0", ""), Some(Osc9));
+        assert_eq!(osc_of("", "", false, "WezTerm 2024", ""), Some(Osc9));
+        assert_eq!(osc_of("", "", false, "foot(1.18.0)", ""), Some(Osc777));
+        assert_eq!(osc_of("", "", false, "tmux 3.8", "xterm-kitty"), None);
+        // TERM.
+        assert_eq!(osc_of("", "", false, "", "xterm-kitty"), Some(Osc99));
+        assert_eq!(osc_of("", "", false, "", "xterm-ghostty"), Some(Osc9));
+        assert_eq!(osc_of("", "", false, "", "wezterm"), Some(Osc9));
+        assert_eq!(osc_of("", "", false, "", "foot-direct"), Some(Osc777));
+        assert_eq!(osc_of("", "", false, "", "xterm-256color"), None);
+        assert_eq!(
+            osc_of("vscode", "", false, "xterm.js(5.0)", "xterm-256color"),
+            None
+        );
+        // The environment wins over the reply.
+        assert_eq!(osc_of("ghostty", "", false, "tmux 3.8", ""), Some(Osc9));
+
+        let text = b"agent claude in main:1.0 is done";
+        assert_eq!(
+            osc_sequence(Osc9, text),
+            b"\x1b]9;agent claude in main:1.0 is done\x1b\\"
+        );
+        assert_eq!(
+            osc_sequence(Osc99, text),
+            b"\x1b]99;;agent claude in main:1.0 is done\x1b\\"
+        );
+        assert_eq!(
+            osc_sequence(Osc777, text),
+            b"\x1b]777;notify;retmux;agent claude in main:1.0 is done\x1b\\"
+        );
+    }
+
+    #[test]
+    fn text_of_a_notification() {
+        assert_eq!(osc_text(b"a\x1bb\x07c"), b"abc");
+        assert_eq!(osc_text(b"a\nb\tc"), b"a b c");
+        assert_eq!(osc_text("\u{9c}x".as_bytes()), b"x");
+        assert_eq!(osc_text(b"\xffok"), b"ok");
+        assert_eq!(osc_text(b"\xd1\x9c"), b"\xd1\x9c");
+        assert_eq!(osc_text(b"a\x7fb"), b"ab");
     }
 
     #[test]

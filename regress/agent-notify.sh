@@ -3,8 +3,8 @@
 # Fails on tmux 3.8 on purpose: retmux feature, tmux 3.8 has no agent notifications.
 #
 # When an agent that nobody sees is done or needs input, the attached clients get
-# a message in the status line. An agent in the window that a client shows gives no
-# message.
+# a message in the status line (the channel "message" of @agents-notify, which the script sets:
+# the default is "terminal"). An agent in the window that a client shows gives no message.
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -50,6 +50,7 @@ wait_state() {
 
 $TMUX new -d -x80 -y24 -s main cat || { cleanup; exit 1; }
 $TMUX set -g display-time 60000 || fail "set failed"
+$TMUX set -g @agents-notify message || fail "set failed"
 # The agent of window 1 is not seen: the client shows window 0.
 $TMUX neww -d "$D/claude" || fail "neww failed"
 $TMUX2 new -d -x80 -y24 "env TERM=xterm-256color LC_ALL=C.UTF-8 $TMUX -u attach" || fail "new failed"
