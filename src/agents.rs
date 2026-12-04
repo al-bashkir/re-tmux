@@ -326,6 +326,11 @@ pub fn agent_state(id: PaneId) -> Option<AgentState> {
     AGENTS.with_borrow(|map| map.get(&id).map(|a| a.state))
 }
 
+/// The name and the state of the agent in pane `id`, if the pane is an agent.
+pub fn agent_get(id: PaneId) -> Option<(Vec<u8>, AgentState)> {
+    AGENTS.with_borrow(|map| map.get(&id).map(|a| (a.name.clone(), a.state)))
+}
+
 /// True if the pane with this ID is seen. A pane that is gone counts as seen: nobody needs a
 /// message about it.
 fn pane_id_seen(id: PaneId) -> bool {
@@ -414,6 +419,7 @@ unsafe fn agents_notify(id: PaneId, state: AgentState) {
 /// the panes that get a message.
 fn agents_changed(notices: &[(PaneId, AgentState)]) {
     log_debug!("agents changed");
+    agent_sidebar_changed();
     for &(id, state) in notices {
         // SAFETY: no object pointer is kept; the function looks the pane up.
         unsafe { agents_notify(id, state) };

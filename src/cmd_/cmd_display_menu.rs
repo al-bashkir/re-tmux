@@ -255,9 +255,12 @@ unsafe fn cmd_display_menu_get_popup_pos(
             ft,
             "popup_pane_left",
             "{}",
-            ((*wp).xoff as u32).wrapping_sub(ox),
+            ((*wp).xoff as u32)
+                .wrapping_sub(ox)
+                .wrapping_add(sidebar_width(&*tc)),
         );
-        n = (*wp).xoff as c_long + (*wp).sx as i64 - ox as i64 - w as i64;
+        n = (*wp).xoff as c_long + (*wp).sx as i64 - ox as i64 - w as i64
+            + sidebar_width(&*tc) as i64;
         if n < 0 {
             format_add!(ft, "popup_pane_right", "0");
         } else {

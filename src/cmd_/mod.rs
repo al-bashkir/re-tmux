@@ -85,6 +85,7 @@ pub mod cmd_split_window;
 pub mod cmd_swap_pane;
 pub mod cmd_swap_window;
 pub mod cmd_switch_client;
+pub mod cmd_toggle_agents;
 pub mod cmd_unbind_key;
 pub mod cmd_wait_for;
 
@@ -169,10 +170,11 @@ use cmd_split_window::{CMD_NEW_PANE_ENTRY, CMD_SPLIT_WINDOW_ENTRY};
 use cmd_swap_pane::CMD_SWAP_PANE_ENTRY;
 use cmd_swap_window::CMD_SWAP_WINDOW_ENTRY;
 use cmd_switch_client::CMD_SWITCH_CLIENT_ENTRY;
+use cmd_toggle_agents::CMD_TOGGLE_AGENTS_ENTRY;
 use cmd_unbind_key::CMD_UNBIND_KEY_ENTRY;
 use cmd_wait_for::CMD_WAIT_FOR_ENTRY;
 
-pub static CMD_TABLE: [&cmd_entry; 93] = [
+pub static CMD_TABLE: [&cmd_entry; 94] = [
     &CMD_ATTACH_SESSION_ENTRY,
     &CMD_BIND_KEY_ENTRY,
     &CMD_BREAK_PANE_ENTRY,
@@ -263,6 +265,7 @@ pub static CMD_TABLE: [&cmd_entry; 93] = [
     &CMD_SWAP_WINDOW_ENTRY,
     &CMD_SWITCH_CLIENT_ENTRY,
     &CMD_SWITCH_MODE_ENTRY,
+    &CMD_TOGGLE_AGENTS_ENTRY,
     &CMD_UNBIND_KEY_ENTRY,
     &CMD_UNLINK_WINDOW_ENTRY,
     &CMD_WAIT_FOR_ENTRY,

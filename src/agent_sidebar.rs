@@ -1,0 +1,475 @@
+// retmux only, tmux 3.8 has nothing like it.
+//
+// The agents sidebar: a column on the left of the window area of one client that lists the agents
+// of every session (src/agents.rs has the model). The sidebar takes columns of the terminal as
+// the status line takes rows: the window area starts after them.
+use std::{cmp::min, collections::BTreeSet};
+
+use crate::*;
+
+/// The most columns of the sidebar, the border included.
+const MAX_WIDTH: u32 = 30;
+
+/// The agents sidebar of a client. All zero (xcalloc) means hidden.
+#[derive(Clone, Copy, Default)]
+pub struct AgentSidebar {
+    pub shown: bool,
+    /// The selected entry shows. Only a focused sidebar shows a selection.
+    pub focused: bool,
+    /// The index of the selected entry.
+    pub selected: u32,
+}
+
+/// The columns of a sidebar that is `shown`, on a terminal that is `sx` wide: at most a third of
+/// the terminal, so the window area is never empty.
+fn width(shown: bool, control: bool, sx: u32) -> u32 {
+    if shown && !control {
+        min(MAX_WIDTH, sx / 3)
+    } else {
+        0
+    }
+}
+
+/// The columns of the sidebar of a client: the column where the window area starts. 0 when the
+/// sidebar is hidden, and for a control client.
+pub fn sidebar_width(c: &client) -> u32 {
+    width(
+        c.agent_sidebar.shown,
+        c.flags.intersects(client_flag::CONTROL),
+        c.tty.sx,
+    )
+}
+
+/// One agent in the list.
+struct Entry {
+    name: Vec<u8>,
+    state: AgentState,
+    /// `session:window.pane`.
+    label: Vec<u8>,
+}
+
+/// The agents of the server: each pane once, by session name, window index and pane order.
+fn agent_entries() -> Vec<Entry> {
+    let mut seen = BTreeSet::new();
+    let mut entries = Vec::new();
+    // SAFETY: the sessions, the winlinks and the panes are valid while they are found in the
+    // tables, and nothing here changes them.
+    unsafe {
+        for s in all_sessions().map(NonNull::as_ptr) {
+            for wl in rb_foreach(&raw mut (*s).windows).map(NonNull::as_ptr) {
+                let w = (*wl).window;
+                for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr)
+                {
+                    let Some((name, state)) = agent_get(PaneId((*wp).id)) else {
+                        continue;
+                    };
+                    let mut index = 0;
+                    if !seen.insert((*wp).id) || window_pane_index(wp, &mut index) != 0 {
+                        continue;
+                    }
+                    let label = [
+                        (*s).name.as_bytes(),
+                        format!(":{}.{}", (*wl).idx, index).as_bytes(),
+                    ]
+                    .concat();
+                    entries.push(Entry { name, state, label });
+                }
+            }
+        }
+    }
+    entries
+}
+
+/// A run of cells with one style.
+#[derive(Debug, PartialEq, Eq)]
+struct Run {
+    text: String,
+    /// Foreground colour, 8 is the default one.
+    fg: i32,
+    reverse: bool,
+}
+
+/// The cells of one row of the sidebar, without the border.
+type Row = Vec<Run>;
+
+/// The width of a character in cells. A wide character is two, a combining one 0.
+fn char_width(ch: char) -> usize {
+    if ch.is_ascii() {
+        return 1;
+    }
+    // SAFETY: the data is made from the bytes of one valid character.
+    unsafe { utf8_data_of(ch).map_or(1, |ud| ud.width as usize) }
+}
+
+/// The `utf8_data` of a character, with its width.
+unsafe fn utf8_data_of(ch: char) -> Option<utf8_data> {
+    // SAFETY: an all-zero utf8_data is valid; utf8_open and utf8_append fill it.
+    unsafe {
+        let mut buf = [0; 4];
+        let bytes = ch.encode_utf8(&mut buf).as_bytes();
+        let mut ud: utf8_data = zeroed();
+        if utf8_open(&raw mut ud, bytes[0]) != utf8_state::UTF8_MORE {
+            return None;
+        }
+        let mut state = utf8_state::UTF8_MORE;
+        for &b in &bytes[1..] {
+            state = utf8_append(&raw mut ud, b);
+        }
+        (state == utf8_state::UTF8_DONE).then_some(ud)
+    }
+}
+
+/// The part of `text` that fits in `max` cells, and its width. Like the cells of a pane, bytes
+/// that are not valid UTF-8 and control characters are not shown.
+fn fit(text: &[u8], max: usize) -> (String, usize) {
+    let mut out = String::new();
+    let mut width = 0;
+    for chunk in text.utf8_chunks() {
+        for ch in chunk.valid().chars().filter(|ch| !ch.is_control()) {
+            let w = char_width(ch);
+            if width + w > max {
+                return (out, width);
+            }
+            out.push(ch);
+            width += w;
+        }
+    }
+    (out, width)
+}
+
+/// Builds a row that is `cells` cells wide.
+struct RowBuilder {
+    runs: Row,
+    width: usize,
+    cells: usize,
+    reverse: bool,
+}
+
+impl RowBuilder {
+    fn new(cells: usize, reverse: bool) -> Self {
+        Self {
+            runs: Vec::new(),
+            width: 0,
+            cells,
+            reverse,
+        }
+    }
+
+    /// Add as much of `text` as fits in the row.
+    fn push(&mut self, text: &[u8], fg: i32) {
+        let (text, width) = fit(text, self.cells - self.width);
+        if width != 0 {
+            self.width += width;
+            self.runs.push(Run {
+                text,
+                fg,
+                reverse: self.reverse,
+            });
+        }
+    }
+
+    /// Add spaces up to column `to`.
+    fn pad_to(&mut self, to: usize) {
+        let to = min(to, self.cells);
+        if to > self.width {
+            self.push(" ".repeat(to - self.width).as_bytes(), 8);
+        }
+    }
+
+    fn finish(mut self) -> Row {
+        self.pad_to(self.cells);
+        self.runs
+    }
+}
+
+/// The colour of the dot of a state.
+fn state_colour(state: AgentState) -> i32 {
+    match state {
+        AgentState::Working => 3,
+        AgentState::Blocked => 1,
+        AgentState::Done => 2,
+        // Bright black.
+        AgentState::Idle => 90,
+    }
+}
+
+/// The first row: the title.
+fn title_row(cells: usize) -> Row {
+    let mut row = RowBuilder::new(cells, false);
+    row.push(b" Agents", 8);
+    row.finish()
+}
+
+/// The two rows of an entry in `cells` cells: the dot, the name and the state at the right, then
+/// the label. A name that does not fit with the state is cut; when even a short name does not
+/// fit with the state, the state is left out.
+fn entry_rows(entry: &Entry, cells: usize, selected: bool) -> [Row; 2] {
+    let state = entry.state.as_str();
+
+    let mut top = RowBuilder::new(cells, selected);
+    top.push("●".as_bytes(), state_colour(entry.state));
+    top.push(b" ", 8);
+    // The dot and a space before the name, and a space between the name and the state.
+    let name_cells = cells.saturating_sub(2 + 1 + state.len());
+    if name_cells == 0 {
+        top.push(&entry.name, 8);
+    } else {
+        top.push(fit(&entry.name, name_cells).0.as_bytes(), 8);
+        top.pad_to(cells - state.len());
+        top.push(state.as_bytes(), 8);
+    }
+
+    let mut bottom = RowBuilder::new(cells, selected);
+    bottom.push(b"  ", 8);
+    bottom.push(&entry.label, 8);
+
+    [top.finish(), bottom.finish()]
+}
+
+/// The number of entries that fit in `rows` rows: the title takes one, an entry two.
+fn per_page(rows: u32) -> usize {
+    (rows.saturating_sub(1) / 2) as usize
+}
+
+/// The index of the first entry that shows, so the selected one is the last one of the page when
+/// it is past the first page.
+fn first_visible(selected: usize, per_page: usize) -> usize {
+    selected.saturating_sub(per_page.saturating_sub(1))
+}
+
+/// Write the character `ch` at the cursor of the context.
+unsafe fn put_char(ctx: *mut screen_write_ctx, gc: &mut grid_cell, ch: char) {
+    // SAFETY: the caller gives a valid context and the cell is a copy.
+    unsafe {
+        if ch.is_ascii() {
+            screen_write_putc(ctx, gc, ch as u8);
+        } else if let Some(ud) = utf8_data_of(ch) {
+            gc.data = ud;
+            screen_write_cell(ctx, gc);
+        }
+    }
+}
+
+/// Write the row at the line `y` of the context.
+unsafe fn write_row(ctx: *mut screen_write_ctx, y: u32, row: &Row) {
+    // SAFETY: the caller gives a valid context.
+    unsafe {
+        screen_write_cursormove(ctx, 0, y as i32, 0);
+        for run in row {
+            let mut gc = GRID_DEFAULT_CELL;
+            gc.fg = run.fg;
+            if run.reverse {
+                gc.attr |= grid_attr::GRID_ATTR_REVERSE;
+            }
+            for ch in run.text.chars() {
+                put_char(ctx, &mut gc, ch);
+            }
+        }
+    }
+}
+
+/// Draw the sidebar of the client in `rows` rows of the tty from row `top`. The rows are the
+/// window area, so a popup over the sidebar stays on top.
+pub unsafe fn agent_sidebar_draw(c: *mut client, top: u32, rows: u32) {
+    // SAFETY: the caller gives a valid client with a session; the screen and the context are
+    // made here and freed at the end.
+    unsafe {
+        let w = sidebar_width(&*c);
+        if w == 0 || rows == 0 {
+            return;
+        }
+        let cells = (w - 1) as usize;
+        let tty = &raw mut (*c).tty;
+
+        let entries = agent_entries();
+        let sidebar = (*c).agent_sidebar;
+        let selected = min(sidebar.selected as usize, entries.len().saturating_sub(1));
+        let page = per_page(rows);
+        let first = first_visible(selected, page);
+
+        let mut lines = vec![title_row(cells)];
+        for (i, entry) in entries.iter().enumerate().skip(first).take(page) {
+            lines.extend(entry_rows(entry, cells, sidebar.focused && i == selected));
+        }
+
+        let mut screen: screen = zeroed();
+        let mut ctx: screen_write_ctx = zeroed();
+        screen_init(&raw mut screen, w, rows, 0);
+        screen_write_start(&raw mut ctx, &raw mut screen);
+        for (y, row) in lines.iter().enumerate() {
+            write_row(&raw mut ctx, y as u32, row);
+        }
+        // The border is the last column.
+        screen_write_cursormove(&raw mut ctx, w as i32 - 1, 0, 0);
+        screen_write_vline(&raw mut ctx, rows, 0, 0, null());
+        screen_write_stop(&raw mut ctx);
+
+        for y in 0..rows {
+            tty_draw_line_visible(tty, &raw mut screen, 0, y, w, 0, top + y, null());
+        }
+        screen_free(&raw mut screen);
+    }
+}
+
+/// What a toggle of the sidebar needs next.
+#[derive(Debug, PartialEq, Eq)]
+enum Toggle {
+    /// The window area changes size.
+    Resize,
+    /// Only the sidebar changes.
+    Redraw,
+}
+
+/// Toggle: hidden becomes shown and focused, shown and focused becomes hidden, shown and not
+/// focused becomes focused.
+fn toggle(sidebar: &mut AgentSidebar) -> Toggle {
+    if !sidebar.shown {
+        sidebar.shown = true;
+        sidebar.focused = true;
+        Toggle::Resize
+    } else if sidebar.focused {
+        sidebar.shown = false;
+        sidebar.focused = false;
+        Toggle::Resize
+    } else {
+        sidebar.focused = true;
+        Toggle::Redraw
+    }
+}
+
+/// Toggle the sidebar of the client.
+pub unsafe fn agent_sidebar_toggle(c: *mut client) {
+    // SAFETY: the caller gives a valid client with a session.
+    unsafe {
+        match toggle(&mut (*c).agent_sidebar) {
+            Toggle::Resize => {
+                recalculate_sizes();
+                tty_update_client_offset(c);
+                server_redraw_client(c);
+            }
+            Toggle::Redraw => server_status_client(c),
+        }
+    }
+}
+
+/// Called when an agent changed: redraw the sidebar of each client that shows it.
+pub fn agent_sidebar_changed() {
+    // SAFETY: the clients are valid while they are found in the table.
+    unsafe {
+        for c in all_clients().map(NonNull::as_ptr) {
+            if (*c).agent_sidebar.shown {
+                server_status_client(c);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(name: &str, state: AgentState) -> Entry {
+        Entry {
+            name: name.as_bytes().to_vec(),
+            state,
+            label: b"main:1.0".to_vec(),
+        }
+    }
+
+    fn text(row: &Row) -> String {
+        row.iter().map(|run| run.text.as_str()).collect()
+    }
+
+    #[test]
+    fn the_sidebar_is_a_third_of_the_terminal_and_at_most_30_columns() {
+        assert_eq!(width(true, false, 80), 26);
+        assert_eq!(width(true, false, 120), 30);
+        assert_eq!(width(true, false, 300), 30);
+        assert_eq!(width(true, false, 2), 0);
+    }
+
+    #[test]
+    fn a_hidden_sidebar_and_a_control_client_have_no_columns() {
+        assert_eq!(width(false, false, 80), 0);
+        assert_eq!(width(true, true, 80), 0);
+        assert!(!AgentSidebar::default().shown);
+    }
+
+    #[test]
+    fn the_title_fills_the_row() {
+        assert_eq!(text(&title_row(25)), format!(" Agents{}", " ".repeat(18)));
+        assert_eq!(text(&title_row(4)), " Age");
+    }
+
+    #[test]
+    fn the_state_is_at_the_right_edge() {
+        let [top, bottom] = entry_rows(&entry("claude", AgentState::Done), 25, false);
+        assert_eq!(text(&top), "● claude             done");
+        assert_eq!(text(&bottom), format!("  main:1.0{}", " ".repeat(15)));
+        assert_eq!(top[0].fg, 2);
+        assert!(top.iter().all(|run| !run.reverse));
+    }
+
+    #[test]
+    fn a_long_name_is_cut_to_leave_a_space_before_the_state() {
+        let [top, _] = entry_rows(
+            &entry("a-very-long-agent-name", AgentState::Working),
+            25,
+            false,
+        );
+        assert_eq!(text(&top), "● a-very-long-age working");
+        assert_eq!(text(&top).chars().count(), 25);
+    }
+
+    #[test]
+    fn the_state_is_left_out_when_no_name_fits_with_it() {
+        let [top, _] = entry_rows(&entry("claude", AgentState::Working), 8, false);
+        assert_eq!(text(&top), "● claude");
+        let [top, _] = entry_rows(&entry("claude", AgentState::Working), 5, false);
+        assert_eq!(text(&top), "● cla");
+        let [top, bottom] = entry_rows(&entry("claude", AgentState::Working), 0, false);
+        assert!(top.is_empty() && bottom.is_empty());
+    }
+
+    #[test]
+    fn the_selected_entry_is_reversed_on_both_rows() {
+        let rows = entry_rows(&entry("claude", AgentState::Idle), 25, true);
+        for row in &rows {
+            assert!(row.iter().all(|run| run.reverse));
+            assert_eq!(text(row).chars().count(), 25);
+        }
+        assert_eq!(rows[0][0].fg, 90);
+    }
+
+    #[test]
+    fn the_name_keeps_bytes_that_are_text_and_drops_the_others() {
+        let (text, width) = fit(b"cl\xffau\x1bde", 25);
+        assert_eq!((text.as_str(), width), ("claude", 6));
+        assert_eq!(fit(b"abc", 2), ("ab".to_string(), 2));
+    }
+
+    #[test]
+    fn the_page_scrolls_when_the_selection_is_past_it() {
+        // 24 rows: a title and 11 entries.
+        assert_eq!(per_page(23), 11);
+        assert_eq!(per_page(1), 0);
+        assert_eq!(per_page(0), 0);
+        assert_eq!(first_visible(0, 3), 0);
+        assert_eq!(first_visible(2, 3), 0);
+        assert_eq!(first_visible(3, 3), 1);
+        assert_eq!(first_visible(10, 3), 8);
+        assert_eq!(first_visible(5, 0), 5);
+    }
+
+    #[test]
+    fn a_toggle_goes_hidden_shown_hidden_and_a_blurred_sidebar_gets_the_focus() {
+        let mut sidebar = AgentSidebar::default();
+        assert_eq!(toggle(&mut sidebar), Toggle::Resize);
+        assert!(sidebar.shown && sidebar.focused);
+        sidebar.focused = false;
+        assert_eq!(toggle(&mut sidebar), Toggle::Redraw);
+        assert!(sidebar.shown && sidebar.focused);
+        assert_eq!(toggle(&mut sidebar), Toggle::Resize);
+        assert!(!sidebar.shown && !sidebar.focused);
+    }
+}

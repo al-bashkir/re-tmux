@@ -2339,7 +2339,7 @@ unsafe fn server_client_prompt_cursor(
             return true;
         }
 
-        *cx = (px - ox) as u32;
+        *cx = (px - ox) as u32 + sidebar_width(&*c);
         *cy = (py - oy) as u32;
 
         // The cursor must not be under a floating pane (the ranges are in window positions).
@@ -2425,7 +2425,7 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
                 if cx < ox || cx >= ox.wrapping_add(sx) || cy < oy || cy >= oy.wrapping_add(sy) {
                     mode &= !mode_flag::MODE_CURSOR;
                 } else {
-                    cx -= ox;
+                    cx = cx - ox + sidebar_width(&*c);
                     cy -= oy;
                     if status_at_line(c) == 0 {
                         cy += status_line_size(c);
@@ -2450,7 +2450,7 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
                 {
                     cursor = 1;
 
-                    cx = (wcx - ox as i64) as u32;
+                    cx = (wcx - ox as i64) as u32 + sidebar_width(&*c);
                     cy = (wcy - oy as i64) as u32;
 
                     if status_at_line(c) == 0 {
