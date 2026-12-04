@@ -5,6 +5,7 @@
 // of the pane, its silence and its bells.
 use std::{cell::RefCell, collections::BTreeMap};
 
+use crate::options_::options_get_user;
 use crate::*;
 
 /// What an agent does.
@@ -85,71 +86,18 @@ const QUIET_MS: u64 = 3000;
 /// How long a name check is good for.
 const CHECK_MS: u64 = 1000;
 
-// shortcut: a constant list; an option when users ask.
-/// The names of the programs that are agents.
-const KNOWN_NAMES: [&[u8]; 11] = [
-    b"claude",
-    b"codex",
-    b"gemini",
-    b"opencode",
-    b"aider",
-    b"cursor-agent",
-    b"copilot",
-    b"goose",
-    b"amp",
-    b"crush",
-    b"qwen",
-];
-
-/// The name of a program from one word of its command line: the base name up to the first dot,
-/// so "/usr/lib/x/codex.js" gives "codex".
-fn program_name(arg: &[u8]) -> &[u8] {
-    let base = arg.rsplit(|&b| b == b'/').next().unwrap_or_default();
-    base.split(|&b| b == b'.').next().unwrap_or_default()
-}
-
-/// The known agent name in the first two words of a command line (the words are separated by
-/// NUL), if there is one. The second word is for "node /usr/lib/x/codex.js".
-fn agent_name(cmdline: &[u8]) -> Option<&'static [u8]> {
-    cmdline.split(|&b| b == 0).take(2).find_map(|arg| {
-        let name = program_name(arg);
-        KNOWN_NAMES.iter().copied().find(|&known| known == name)
-    })
-}
-
-/// The command line of the foreground process of the terminal `fd`: the words are separated by
-/// NUL. Linux only: other systems have no guessed agents.
-fn foreground_cmdline(fd: i32) -> Option<Vec<u8>> {
-    #[cfg(target_os = "linux")]
-    {
-        if fd == -1 {
-            return None;
-        }
-        // SAFETY: tcgetpgrp only reads the state of the descriptor, and a bad descriptor is an
-        // error.
-        let pgrp = unsafe { libc::tcgetpgrp(fd) };
-        if pgrp <= 0 {
-            return None;
-        }
-        std::fs::read(format!("/proc/{pgrp}/cmdline")).ok()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = fd;
-        None
-    }
-}
-
-/// The agent name of the foreground process of the terminal `fd`.
-fn foreground_agent_name(fd: i32) -> Option<Vec<u8>> {
-    agent_name(&foreground_cmdline(fd)?).map(<[u8]>::to_vec)
-}
-
-/// The name of the program of a command line, for an agent that has no known name: the base name
-/// of its first word.
-fn command_name(cmdline: &[u8]) -> &[u8] {
-    let word = cmdline.split(|&b| b == 0).next().unwrap_or_default();
-    word.rsplit(|&b| b == b'/').next().unwrap_or_default()
+/// The names that the user adds to the known agent names: the words of the global user option
+/// @agents-names, as it is.
+fn agents_names() -> Vec<u8> {
+    // SAFETY: the global session options are set when the server starts and never freed before it
+    // ends.
+    let oo = unsafe {
+        let global = GLOBAL_S_OPTIONS;
+        &*global
+    };
+    options_get_user(oo, "@agents-names")
+        .unwrap_or_default()
+        .to_vec()
 }
 
 /// One agent pane.
@@ -231,17 +179,6 @@ fn apply_output(
 fn apply_bell(map: &mut AgentMap, id: PaneId, seen: bool) -> bool {
     map.get_mut(&id)
         .is_some_and(|a| a.apply(AgentEvent::Bell, seen))
-}
-
-/// The name of an agent that a program reported, from the command line of the foreground process
-/// of its pane: a known agent name, else the name of the program.
-fn report_name(cmdline: &[u8]) -> Vec<u8> {
-    let name = agent_name(cmdline).unwrap_or_else(|| command_name(cmdline));
-    if name.is_empty() {
-        b"agent".to_vec()
-    } else {
-        name.to_vec()
-    }
 }
 
 /// Apply a report for pane `id`: `None` takes the pane out of the map (guessing starts again at
@@ -440,12 +377,13 @@ fn agents_update(change: impl FnOnce(&mut AgentMap) -> bool) {
 /// A program reports the state of pane `wp`: `None` takes the state away.
 pub unsafe fn agents_report(wp: *mut window_pane, state: Option<AgentState>) {
     // SAFETY: the caller gives a valid pane. get_timer has no requirements.
-    let (id, fd, now) = unsafe { (PaneId((*wp).id), (*wp).fd, get_timer()) };
+    let (id, fd, pid, now) = unsafe { (PaneId((*wp).id), (*wp).fd, (*wp).pid, get_timer()) };
     let known = AGENTS.with_borrow(|map| map.contains_key(&id));
     let name = if known || state.is_none() {
         Vec::new()
     } else {
-        report_name(&foreground_cmdline(fd).unwrap_or_default())
+        foreground_agent_name(fd, pid, &agents_names())
+            .unwrap_or_else(|| command_name(&foreground_cmdline(fd).unwrap_or_default()))
     };
     // SAFETY: the caller gives a valid pane.
     let seen = state.is_some() && unsafe { pane_seen(wp) };
@@ -459,7 +397,7 @@ unsafe fn agents_pane_event(ep: &event_payload, event: AgentEvent) {
     };
     let wp = wp.as_ptr();
     // SAFETY: the payload keeps a reference to the pane.
-    let (id, fd) = unsafe { (PaneId((*wp).id), (*wp).fd) };
+    let (id, fd, pid) = unsafe { (PaneId((*wp).id), (*wp).fd, (*wp).pid) };
     // SAFETY: get_timer has no requirements.
     let now = unsafe { get_timer() };
 
@@ -471,7 +409,7 @@ unsafe fn agents_pane_event(ep: &event_payload, event: AgentEvent) {
                 // SAFETY: the payload keeps a reference to the pane.
                 unsafe { (*wp).agent_checked = now };
             }
-            let name = due.then(|| foreground_agent_name(fd));
+            let name = due.then(|| foreground_agent_name(fd, pid, &agents_names()));
             // Most panes are not agents: look for the clients only for an agent.
             let agent = matches!(name, Some(Some(_)))
                 || (name.is_none() && AGENTS.with_borrow(|map| map.contains_key(&id)));
@@ -525,6 +463,7 @@ unsafe extern "C-unwind" fn agents_timer_cb(_fd: i32, _events: i16, _arg: *mut c
     let ids: Vec<(PaneId, bool)> =
         AGENTS.with_borrow(|map| map.iter().map(|(id, a)| (*id, a.reported)).collect());
 
+    let names = agents_names();
     let mut infos = BTreeMap::new();
     for (id, reported) in ids {
         // SAFETY: find gives a live pane, and the pane stays valid in this callback.
@@ -538,7 +477,7 @@ unsafe extern "C-unwind" fn agents_timer_cb(_fd: i32, _events: i16, _arg: *mut c
             let name = if reported {
                 None
             } else {
-                foreground_agent_name((*wp).fd)
+                foreground_agent_name((*wp).fd, (*wp).pid, &names)
             };
             infos.insert(
                 id,
@@ -628,26 +567,6 @@ mod tests {
     fn state_names() {
         let names: Vec<_> = STATES.iter().map(|s| s.as_str()).collect();
         assert_eq!(names, ["working", "blocked", "done", "idle"]);
-    }
-
-    #[test]
-    fn names_in_command_lines() {
-        assert_eq!(agent_name(b"claude\0--resume\0"), Some(&b"claude"[..]));
-        assert_eq!(agent_name(b"/usr/bin/aider\0"), Some(&b"aider"[..]));
-        assert_eq!(
-            agent_name(b"node\0/usr/lib/x/codex.js\0--flag\0"),
-            Some(&b"codex"[..])
-        );
-        assert_eq!(agent_name(b"cursor-agent\0"), Some(&b"cursor-agent"[..]));
-        assert_eq!(agent_name(b"/bin/sh\0"), None);
-        assert_eq!(agent_name(b"bash\0-l\0"), None);
-        // Only the first two words count.
-        assert_eq!(agent_name(b"sh\0-c\0claude\0"), None);
-        // The base name is compared whole: no prefix match, and not a directory name.
-        assert_eq!(agent_name(b"claudette\0"), None);
-        assert_eq!(agent_name(b"/opt/claude/bin/tool\0"), None);
-        assert_eq!(agent_name(b""), None);
-        assert_eq!(agent_name(b"\xff\xfe\0"), None);
     }
 
     fn agent(state: AgentState, reported: bool, last_output: u64) -> Agent {
@@ -844,14 +763,6 @@ mod tests {
         assert_eq!(AgentState::parse_report(b"Working"), Err(()));
         assert_eq!(AgentState::parse_report(b""), Err(()));
         assert_eq!(AgentState::parse_report(b"\xff"), Err(()));
-    }
-
-    #[test]
-    fn report_names() {
-        assert_eq!(report_name(b"node\0/usr/lib/x/codex.js\0"), b"codex");
-        assert_eq!(report_name(b"/usr/bin/vim\0file\0"), b"vim");
-        assert_eq!(report_name(b""), b"agent");
-        assert_eq!(report_name(b"/\0"), b"agent");
     }
 
     #[test]

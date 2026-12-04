@@ -50,6 +50,7 @@ macro_rules! cfg_pub_mods {
 }
 
 cfg_pub_mods! {
+    mod agent_detect;
     mod agent_sidebar;
     mod agents;
     mod alerts;
@@ -160,6 +161,7 @@ use std::{
 use crate::log::*;
 pub use crate::tmux::tmux_main;
 use crate::{
+    agent_detect::*,
     agent_sidebar::*,
     agents::*,
     alerts::*,
