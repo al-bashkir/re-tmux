@@ -961,6 +961,19 @@ pub unsafe fn options_get_string_(oo: *const options, name: &str) -> *const u8 {
     }
 }
 
+/// The value of the user option `name` (it starts with @) in `oo` or a parent, None if it is not
+/// set.
+pub fn options_get_user<'a>(oo: &'a options, name: &str) -> Option<&'a [u8]> {
+    // SAFETY: the entries of a valid options tree are valid; a user option holds a string.
+    unsafe {
+        let o = options_get_const(oo, name);
+        if o.is_null() || !OPTIONS_IS_STRING(o) || (*o).value.string.is_null() {
+            return None;
+        }
+        Some(CStr::from_ptr((*o).value.string.cast()).to_bytes())
+    }
+}
+
 pub unsafe fn options_get_command(oo: *mut options, name: &str) -> *const cmd_list {
     unsafe {
         let o = options_get(&mut *oo, name);
