@@ -391,16 +391,20 @@ pub fn find_cwd() -> Option<PathBuf> {
     Some(pwd)
 }
 
+/// The home directory: `HOME` if it is set and not empty, else the one of the password entry of
+/// the user. The bytes of `HOME` are kept, also when they are not valid UTF-8.
 pub fn find_home() -> Option<&'static CStr> {
-    unsafe {
-        static HOME: OnceLock<Option<CString>> = OnceLock::new();
-        HOME.get_or_init(|| match std::env::var("HOME") {
-            Ok(home) if !home.is_empty() => Some(CString::new(home).unwrap()),
-            _ => NonNull::new(getpwuid(getuid()))
-                .map(|pw| CStr::from_ptr((*pw.as_ptr()).pw_dir).to_owned()),
-        })
-        .as_deref()
-    }
+    static HOME: OnceLock<Option<CString>> = OnceLock::new();
+    HOME.get_or_init(|| match std::env::var_os("HOME") {
+        // An environment value has no NUL byte, so CString::new does not fail.
+        Some(home) if !home.is_empty() => CString::new(home.into_encoded_bytes()).ok(),
+        // SAFETY: getpwuid gives NULL or a valid entry; pw_dir is a NUL-terminated C string.
+        _ => unsafe {
+            NonNull::new(getpwuid(getuid()))
+                .map(|pw| CStr::from_ptr((*pw.as_ptr()).pw_dir).to_owned())
+        },
+    })
+    .as_deref()
 }
 
 pub fn getversion() -> &'static str {
