@@ -55,8 +55,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install system dependencies (ubuntu)
         run: *ubuntu-install-cmd
+      # nightly rustfmt can change its layout from one day to the next: keep a fixed date, and
+      # change it together with a format of every file (see AGENTS.md)
       - uses: dtolnay/rust-toolchain@6a52aad76a94a5fbc50d567bb5be24419801c1fb # nightly
         with:
+          toolchain: nightly-2026-12-04
           components: rustfmt
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
@@ -64,7 +67,7 @@ jobs:
       # should format cleanly on nightly and stable (stable warns about the unstable options)
       # cargo fmt does not see the modules declared inside the cfg_pub_mods! macro: check every file
       - run: git ls-files '*.rs' | xargs rustfmt +stable --check --edition 2024
-      - run: git ls-files '*.rs' | xargs rustfmt +nightly --check --edition 2024
+      - run: git ls-files '*.rs' | xargs rustfmt +nightly-2026-12-04 --check --edition 2024
 
   build:
     runs-on: ${{ matrix.os }}
