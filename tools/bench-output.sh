@@ -7,7 +7,8 @@
 # in PATH) on its own socket; its speed changes the result, so compare only
 # runs with the same host. BENCH_HOST= (empty) skips the client inputs.
 # Each round runs every BIN in turn (interleaved), so a change of machine load
-# hits all binaries alike. Prints "NAME INPUT MS" per run, then one
+# hits all binaries alike, and each round starts with the next BIN, so no BIN
+# always runs last. Prints "NAME INPUT MS" per run, then one
 # "MEDIAN NAME INPUT MS" line per NAME and INPUT. Linux only (/proc).
 # Example: sh tools/bench-output.sh 3 old=/usr/bin/tmux new=target/release/retmux
 [ -d /proc/self ] || { echo "bench-output: needs /proc (Linux only)" >&2; exit 1; }
@@ -90,6 +91,9 @@ while [ $i -lt $N ]; do
 			bench_one "${nb%%=*}" "${nb#*=}" $m
 		done
 	done
+	# A binary that runs later in a round can be slower (the CPU heats up),
+	# so each round starts with the next binary.
+	first=$1; shift; set -- "$@" "$first"
 	i=$((i + 1))
 done
 nm=$(echo $MODES | wc -w)
