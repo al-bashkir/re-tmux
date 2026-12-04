@@ -2603,7 +2603,6 @@ bitflags::bitflags! {
     }
 }
 
-impl_tailq_entry!(client, entry, tailq_entry<client>);
 #[repr(C)]
 struct client {
     name: *const u8,
@@ -2706,10 +2705,9 @@ struct client {
     files: client_files,
     source_file_depth: c_uint,
 
-    // #[entry]
-    entry: tailq_entry<client>,
+    /// Internal ID: the key in the client table, in arrival order.
+    id: u64,
 }
-type clients = tailq_head<client>;
 
 /// Monitor.
 #[repr(i32)]

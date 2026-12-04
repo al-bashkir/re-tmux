@@ -395,7 +395,7 @@ pub unsafe fn sort_get_clients(sort_crit: &sort_criteria) -> Vec<*mut client> {
     // SAFETY: the clients are valid and so are their names; the keys only live until the sort is
     // done.
     let l = unsafe {
-        tailq_foreach(&raw mut CLIENTS)
+        all_clients()
             .map(NonNull::as_ptr)
             .filter(|&c| {
                 !(*c).flags.intersects(CLIENT_UNATTACHEDFLAGS)

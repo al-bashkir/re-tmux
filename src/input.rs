@@ -3762,7 +3762,7 @@ unsafe fn input_add_request(ictx: *mut input_ctx, type_: input_request_type, idx
         }
         let w = (*wp).window;
 
-        for loop_ in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+        for loop_ in all_clients().map(NonNull::as_ptr) {
             if (*loop_).flags.intersects(CLIENT_UNATTACHEDFLAGS) {
                 continue;
             }

@@ -22,7 +22,6 @@ use crate::libc::{
 use crate::*;
 use crate::options_::*;
 
-pub static mut CLIENTS: clients = unsafe { zeroed() };
 pub static mut SERVER_PROC: *mut tmuxproc = null_mut();
 pub static mut SERVER_FD: c_int = -1;
 pub static mut SERVER_CLIENT_FLAGS: client_flag = client_flag::empty();
@@ -237,7 +236,6 @@ pub unsafe fn server_start(
 
         input_key_build();
         utf8_update_width_cache();
-        tailq_init(&raw mut CLIENTS);
         key_bindings_init();
         control_build_events();
         hooks_build_events();
@@ -298,7 +296,7 @@ pub unsafe fn server_loop() -> i32 {
 
         loop {
             let mut items = cmdq_next(null_mut());
-            for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+            for c in all_clients().map(NonNull::as_ptr) {
                 if (*c).flags.intersects(client_flag::IDENTIFIED) {
                     items += cmdq_next(c);
                 }
@@ -321,7 +319,7 @@ pub unsafe fn server_loop() -> i32 {
             return 0;
         }
 
-        for c in tailq_foreach(&raw mut CLIENTS) {
+        for c in all_clients() {
             if !(*c.as_ptr()).session.is_null() {
                 return 0;
             }
@@ -330,7 +328,7 @@ pub unsafe fn server_loop() -> i32 {
         // No attached clients therefore want to exit - flush any waiting
         // clients but don't actually exit until they've gone.
         cmd_wait_for_flush();
-        if !tailq_empty(&raw const CLIENTS) {
+        if !with_state(|s| s.clients.is_empty_live()) {
             return 0;
         }
 
@@ -346,7 +344,7 @@ unsafe fn server_send_exit() {
     unsafe {
         cmd_wait_for_flush();
 
-        for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+        for c in all_clients().map(NonNull::as_ptr) {
             if (*c).flags.intersects(client_flag::SUSPENDED) {
                 server_client_lost(c);
             } else {

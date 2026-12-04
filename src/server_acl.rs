@@ -101,7 +101,7 @@ unsafe fn server_acl_check(c: *mut client) -> *mut server_acl_entry {
 /// or not as their entry says.
 unsafe fn server_acl_update() {
     unsafe {
-        for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+        for c in all_clients().map(NonNull::as_ptr) {
             let entry = server_acl_check(c);
             if entry.is_null() {
                 free_((*c).exit_message);
@@ -255,8 +255,8 @@ mod tests {
     /// The state is the global list, so everything is one test.
     #[test]
     fn lookup_rules() {
-        // SAFETY: only this test uses the list; CLIENTS is empty in the test process, so no client
-        // is touched by the updates.
+        // SAFETY: only this test uses the list; the client table is empty in the test process, so
+        // no client is touched by the updates.
         unsafe {
             rb_init(&raw mut SERVER_ACL_ENTRIES);
             let user_of = |uid, gid| server_acl_check_ids(uid, gid);

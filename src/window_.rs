@@ -701,7 +701,7 @@ pub unsafe fn window_pane_update_focus(wp: *mut window_pane) {
             if wp != (*(*wp).window).active {
                 focused = false;
             } else {
-                for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+                for c in all_clients().map(NonNull::as_ptr) {
                     if !(*c).session.is_null()
                         && (*(*c).session).attached != 0
                         && (*c).flags.intersects(client_flag::FOCUSED)
@@ -1745,7 +1745,7 @@ unsafe extern "C-unwind" fn window_pane_read_callback(_bufev: *mut bufferevent, 
         }
 
         log_debug!("%%{} has {} bytes", (*wp).id, size);
-        for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+        for c in all_clients().map(NonNull::as_ptr) {
             if !(*c).session.is_null() && (*c).flags.intersects(client_flag::CONTROL) {
                 control_write_output(c, wp);
             }
@@ -2943,7 +2943,7 @@ pub unsafe fn window_get_bg_client(wp: *mut window_pane) -> i32 {
     unsafe {
         let w = (*wp).window;
 
-        for loop_ in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+        for loop_ in all_clients().map(NonNull::as_ptr) {
             if (*loop_).flags.intersects(CLIENT_UNATTACHEDFLAGS) {
                 continue;
             }
@@ -2966,9 +2966,7 @@ pub unsafe fn window_pane_get_bg_control_client(wp: *mut window_pane) -> i32 {
             return -1;
         }
 
-        if tailq_foreach(&raw mut CLIENTS)
-            .any(|c| (*c.as_ptr()).flags.intersects(client_flag::CONTROL))
-        {
+        if all_clients().any(|c| (*c.as_ptr()).flags.intersects(client_flag::CONTROL)) {
             return (*wp).control_bg;
         }
         -1
@@ -2981,7 +2979,7 @@ pub unsafe fn window_pane_get_fg(wp: *mut window_pane) -> i32 {
     unsafe {
         let w = (*wp).window;
 
-        for loop_ in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+        for loop_ in all_clients().map(NonNull::as_ptr) {
             if (*loop_).flags.intersects(CLIENT_UNATTACHEDFLAGS) {
                 continue;
             }
@@ -3004,9 +3002,7 @@ pub unsafe fn window_pane_get_fg_control_client(wp: *mut window_pane) -> i32 {
             return -1;
         }
 
-        if tailq_foreach(&raw mut CLIENTS)
-            .any(|c| (*c.as_ptr()).flags.intersects(client_flag::CONTROL))
-        {
+        if all_clients().any(|c| (*c.as_ptr()).flags.intersects(client_flag::CONTROL)) {
             return (*wp).control_fg;
         }
         -1
@@ -3025,7 +3021,7 @@ pub unsafe fn window_pane_get_theme(wp: *mut window_pane) -> client_theme {
 
         // Prefer a theme reported by an attached client with mode 2031 or DSR 996: the terminal
         // knows its own light or dark mode.
-        for loop_ in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+        for loop_ in all_clients().map(NonNull::as_ptr) {
             if (*loop_).flags.intersects(CLIENT_UNATTACHEDFLAGS) {
                 continue;
             }

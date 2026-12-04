@@ -31,7 +31,7 @@ unsafe fn control_pane_mode_changed_cb(_name: &str, ep: &event_payload, _sink_da
         let Some(wp) = event_payload_get_pane(ep, "pane") else {
             return;
         };
-        for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+        for c in all_clients().map(NonNull::as_ptr) {
             if !CONTROL_SHOULD_NOTIFY_CLIENT!(c) {
                 continue;
             }
@@ -58,7 +58,7 @@ unsafe fn control_window_layout_changed_cb(_name: &str, ep: &event_payload, _sin
             return;
         }
 
-        for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+        for c in all_clients().map(NonNull::as_ptr) {
             if !CONTROL_SHOULD_NOTIFY_CLIENT!(c) || (*c).session.is_null() {
                 continue;
             }
@@ -89,7 +89,7 @@ unsafe fn control_window_pane_changed_cb(_name: &str, ep: &event_payload, _sink_
         if (*w).active.is_null() {
             return;
         }
-        for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+        for c in all_clients().map(NonNull::as_ptr) {
             if !CONTROL_SHOULD_NOTIFY_CLIENT!(c) {
                 continue;
             }
@@ -107,7 +107,7 @@ unsafe fn control_window_cb(ep: &event_payload, linked: &str, unlinked: &str) {
             return;
         };
         let w = w.as_ptr();
-        for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+        for c in all_clients().map(NonNull::as_ptr) {
             if !CONTROL_SHOULD_NOTIFY_CLIENT!(c) || (*c).session.is_null() {
                 continue;
             }
@@ -139,7 +139,7 @@ unsafe fn control_window_renamed_cb(_name: &str, ep: &event_payload, _sink_data:
             return;
         };
         let w = w.as_ptr();
-        for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+        for c in all_clients().map(NonNull::as_ptr) {
             if !CONTROL_SHOULD_NOTIFY_CLIENT!(c) || (*c).session.is_null() {
                 continue;
             }
@@ -166,7 +166,7 @@ unsafe fn control_client_session_changed_cb(_name: &str, ep: &event_payload, _si
         }
         let s = (*cc).session;
 
-        for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+        for c in all_clients().map(NonNull::as_ptr) {
             if !CONTROL_SHOULD_NOTIFY_CLIENT!(c) || (*c).session.is_null() {
                 continue;
             }
@@ -192,7 +192,7 @@ unsafe fn control_client_detached_cb(_name: &str, ep: &event_payload, _sink_data
         let Some(cc) = event_payload_get_client(ep, "client") else {
             return;
         };
-        for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+        for c in all_clients().map(NonNull::as_ptr) {
             if CONTROL_SHOULD_NOTIFY_CLIENT!(c) {
                 control_notify_write!(c, "%client-detached {}", _s((*cc.as_ptr()).name));
             }
@@ -207,7 +207,7 @@ unsafe fn control_session_renamed_cb(_name: &str, ep: &event_payload, _sink_data
             return;
         };
         let s = s.as_ptr();
-        for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+        for c in all_clients().map(NonNull::as_ptr) {
             if !CONTROL_SHOULD_NOTIFY_CLIENT!(c) {
                 continue;
             }
@@ -220,7 +220,7 @@ unsafe fn control_session_renamed_cb(_name: &str, ep: &event_payload, _sink_data
 /// Notify control clients that sessions changed.
 unsafe fn control_sessions_changed_cb(_name: &str, _ep: &event_payload, _sink_data: *mut c_void) {
     unsafe {
-        for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+        for c in all_clients().map(NonNull::as_ptr) {
             if !CONTROL_SHOULD_NOTIFY_CLIENT!(c) {
                 continue;
             }
@@ -244,7 +244,7 @@ unsafe fn control_session_window_changed_cb(_name: &str, ep: &event_payload, _si
             return;
         }
 
-        for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+        for c in all_clients().map(NonNull::as_ptr) {
             if !CONTROL_SHOULD_NOTIFY_CLIENT!(c) {
                 continue;
             }
@@ -261,7 +261,7 @@ unsafe fn control_paste_buffer_cb(name: &str, ep: &event_payload, _sink_data: *m
         let Some(pbname) = event_payload_get_string(ep, "paste_buffer") else {
             return;
         };
-        for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+        for c in all_clients().map(NonNull::as_ptr) {
             if !CONTROL_SHOULD_NOTIFY_CLIENT!(c) {
                 continue;
             }

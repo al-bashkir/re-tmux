@@ -12,7 +12,7 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use crate::compat::{
-    queue::{tailq_first, tailq_foreach},
+    queue::tailq_first,
     strlcat,
     tree::{rb_foreach, rb_foreach_const, rb_max, rb_min},
 };
@@ -94,7 +94,7 @@ pub unsafe fn cmd_find_best_client(mut s: *const session) -> *mut client {
         }
 
         let mut c = null_mut();
-        for c_loop in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+        for c_loop in all_clients().map(NonNull::as_ptr) {
             if (*c_loop).session.is_null() {
                 continue;
             }
@@ -1403,7 +1403,7 @@ pub unsafe fn cmd_find_client(
         let copy = target.strip_suffix(':').unwrap_or(target);
 
         // Check name and path of each client.
-        let c: *mut client = tailq_foreach(&raw mut CLIENTS)
+        let c: *mut client = all_clients()
             .map(NonNull::as_ptr)
             .find(|&c| {
                 if (*c).session.is_null() {
