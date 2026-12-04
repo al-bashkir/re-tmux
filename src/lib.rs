@@ -1866,6 +1866,8 @@ struct mouse_event {
 
     statusat: i32,
     statuslines: u32,
+    /// The columns of the agents sidebar: the window area starts at this terminal column.
+    sidebar: u32,
 
     x: u32,
     y: u32,

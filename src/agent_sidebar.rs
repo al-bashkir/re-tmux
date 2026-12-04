@@ -491,6 +491,54 @@ pub unsafe fn agent_sidebar_key(c: *mut client, key: key_code) -> bool {
     }
 }
 
+/// The index of the entry on `row` of the sidebar, in a list of `len` entries with the entry
+/// `selected` and `rows` rows. The title is row 0; an entry takes two rows. None for the title,
+/// the rows after the last entry and the rows that are too few for an entry.
+fn entry_at_row(row: u32, rows: u32, selected: usize, len: usize) -> Option<usize> {
+    let page = per_page(rows);
+    let line = (row.checked_sub(1)? / 2) as usize;
+    if line >= page {
+        return None;
+    }
+    let index = first_visible(min(selected, len.saturating_sub(1)), page) + line;
+    (index < len).then_some(index)
+}
+
+/// A mouse event in the sidebar, on `row` of the window area (the first row is the title). A click
+/// of button 1 on an entry selects it and does what Enter does; the wheel moves the selection.
+pub unsafe fn agent_sidebar_mouse(c: *mut client, type_: key_code_type, b: u32, row: u32) {
+    // SAFETY: the caller gives a valid client with a session.
+    unsafe {
+        match type_ {
+            // A second click that follows a click in a pane at once is a click here too.
+            key_code_type::KEYC_TYPE_MOUSEDOWN
+            | key_code_type::KEYC_TYPE_SECONDCLICK
+            | key_code_type::KEYC_TYPE_TRIPLECLICK
+                if MOUSE_BUTTONS(b) == MOUSE_BUTTON_1 =>
+            {
+                let entries = agent_entries();
+                let rows = (*c).tty.sy.saturating_sub(status_line_size(c));
+                let selected = (*c).agent_sidebar.selected as usize;
+                if let Some(index) = entry_at_row(row, rows, selected, entries.len()) {
+                    (*c).agent_sidebar.selected = index as u32;
+                    switch_to(c, &entries[index]);
+                }
+            }
+            key_code_type::KEYC_TYPE_WHEELUP | key_code_type::KEYC_TYPE_WHEELDOWN => {
+                let len = agent_entries().len();
+                let sidebar = &mut (*c).agent_sidebar;
+                sidebar.selected = move_selection(
+                    sidebar.selected,
+                    len,
+                    type_ == key_code_type::KEYC_TYPE_WHEELDOWN,
+                );
+                server_status_client(c);
+            }
+            _ => (),
+        }
+    }
+}
+
 /// Called when an agent changed: redraw the sidebar of each client that shows it.
 pub fn agent_sidebar_changed() {
     // SAFETY: the clients are valid while they are found in the table.
@@ -634,6 +682,28 @@ mod tests {
         assert_eq!(move_selection(9, 3, false), 1);
         assert_eq!(move_selection(5, 0, true), 0);
         assert_eq!(move_selection(5, 0, false), 0);
+    }
+
+    #[test]
+    fn a_row_of_the_sidebar_is_an_entry_or_nothing() {
+        // 24 rows with the status line: 23 rows, a title and 11 entries.
+        let at = |row| entry_at_row(row, 23, 0, 5);
+        assert_eq!(at(0), None);
+        assert_eq!((at(1), at(2)), (Some(0), Some(0)));
+        assert_eq!((at(3), at(4)), (Some(1), Some(1)));
+        assert_eq!((at(9), at(10)), (Some(4), Some(4)));
+        // Past the last of 5 entries.
+        assert_eq!((at(11), at(22)), (None, None));
+        // The page scrolled: the selected entry is the last one that shows.
+        assert_eq!(entry_at_row(1, 7, 4, 5), Some(2));
+        assert_eq!(entry_at_row(5, 7, 4, 5), Some(4));
+        assert_eq!(entry_at_row(6, 7, 4, 5), Some(4));
+        assert_eq!(entry_at_row(7, 7, 4, 5), None);
+        // A selection past the end of a list that got shorter counts as the last entry.
+        assert_eq!(entry_at_row(5, 7, 40, 5), Some(4));
+        // No room for an entry, and no entries.
+        assert_eq!(entry_at_row(1, 2, 0, 5), None);
+        assert_eq!(entry_at_row(1, 23, 0, 0), None);
     }
 
     #[test]

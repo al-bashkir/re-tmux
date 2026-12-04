@@ -788,11 +788,12 @@ pub fn mouse_at(wp: &window_pane, m: &mouse_event, last: bool) -> Option<(u32, u
     let x: u32;
     let mut y: u32;
 
+    // The window area starts after the sidebar; a drag that goes into it stays at the left edge.
     if last {
-        x = m.lx + m.ox;
+        x = m.lx.saturating_sub(m.sidebar) + m.ox;
         y = m.ly + m.oy;
     } else {
-        x = m.x + m.ox;
+        x = m.x.saturating_sub(m.sidebar) + m.ox;
         y = m.y + m.oy;
     }
     log_debug!(
@@ -1085,6 +1086,21 @@ mod test {
             mouse_in_pane((-3, 0, 10, 4), (0, 0), (0, 0), 0),
             Some((3, 0))
         );
+    }
+
+    #[test]
+    fn the_window_area_starts_after_the_sidebar() {
+        // SAFETY: as in mouse_in_pane.
+        let (mut wp, mut m): (window_pane, mouse_event) = unsafe { (zeroed(), zeroed()) };
+        (wp.xoff, wp.sx, wp.sy) = (10, 20, 5);
+        m.sidebar = 26;
+        (m.x, m.lx) = (26 + 12, 26 + 15);
+        assert_eq!(mouse_at(&wp, &m, false), Some((2, 0)));
+        assert_eq!(mouse_at(&wp, &m, true), Some((5, 0)));
+        // A drag that goes into the sidebar stays at the left edge of the window.
+        (m.x, m.lx) = (3, 3);
+        wp.xoff = 0;
+        assert_eq!(mouse_at(&wp, &m, false), Some((0, 0)));
     }
 
     #[test]

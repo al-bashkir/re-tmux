@@ -244,10 +244,12 @@ unsafe fn cmd_resize_pane_mouse_update(item: *mut cmdq_item) -> cmd_retval {
 }
 
 /// Move the position of the mouse in the client to a position in the window: `m.x + m.ox` and so
-/// on, less the status lines. The sums are made in 64 bits, a client can send any position.
+/// on, less the status lines and the sidebar. The sums are made in 64 bits, a client can send any
+/// position.
 pub fn cmd_resize_pane_mouse_position(m: &mouse_event, x: u32, y: u32) -> (i64, i64) {
     let mut y = y as i64 + m.oy as i64;
-    let x = x as i64 + m.ox as i64;
+    // A drag that goes into the sidebar stays at the left edge of the window.
+    let x = (x as i64 - m.sidebar as i64).max(0) + m.ox as i64;
     if m.statusat == 0 && y >= m.statuslines as i64 {
         y -= m.statuslines as i64;
     } else if m.statusat > 0 && y >= m.statusat as i64 {
@@ -396,14 +398,14 @@ unsafe fn cmd_resize_pane_mouse_resize_tiled(c: *mut client, m: *mut mouse_event
         let w: *mut window = (*wl).window;
 
         y = (*m).y + (*m).oy;
-        let x: u32 = (*m).x + (*m).ox;
+        let x: u32 = (*m).x.saturating_sub((*m).sidebar) + (*m).ox;
         if (*m).statusat == 0 && y >= (*m).statuslines {
             y -= (*m).statuslines;
         } else if (*m).statusat > 0 && y >= (*m).statusat as u32 {
             y = ((*m).statusat - 1) as u32;
         }
         ly = (*m).ly + (*m).oy;
-        let lx: u32 = (*m).lx + (*m).ox;
+        let lx: u32 = (*m).lx.saturating_sub((*m).sidebar) + (*m).ox;
         if (*m).statusat == 0 && ly >= (*m).statuslines {
             ly -= (*m).statuslines;
         } else if (*m).statusat > 0 && ly >= (*m).statusat as u32 {
@@ -450,5 +452,22 @@ unsafe fn cmd_resize_pane_mouse_resize_tiled(c: *mut client, m: *mut mouse_event
         if resizes != 0 {
             server_redraw_window(w);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_window_position_of_the_mouse_is_after_the_sidebar_and_the_status_line() {
+        // SAFETY: an all-zero mouse event is valid.
+        let mut m: mouse_event = unsafe { zeroed() };
+        (m.ox, m.oy, m.statusat, m.statuslines) = (2, 3, 0, 1);
+        assert_eq!(cmd_resize_pane_mouse_position(&m, 10, 5), (12, 7));
+        m.sidebar = 26;
+        assert_eq!(cmd_resize_pane_mouse_position(&m, 36, 5), (12, 7));
+        // A drag that goes into the sidebar stays at the left edge of the window.
+        assert_eq!(cmd_resize_pane_mouse_position(&m, 3, 5), (2, 7));
     }
 }

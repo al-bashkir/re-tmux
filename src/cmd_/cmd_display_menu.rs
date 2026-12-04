@@ -391,7 +391,8 @@ unsafe fn cmd_display_menu_get_menu_pos(
         let ft = format_create_from_target(item);
         if (*event).m.valid {
             let m = &(*event).m;
-            mouse_x = m.x.wrapping_add(ox) as i64;
+            // The menu is in the window: its columns start after the sidebar.
+            mouse_x = m.x.saturating_sub(m.sidebar).wrapping_add(ox) as i64;
             if m.statusat == 0 {
                 if m.y >= m.statuslines {
                     mouse_y = m.y.wrapping_sub(m.statuslines).wrapping_add(oy) as i64;
@@ -438,7 +439,10 @@ unsafe fn cmd_display_menu_get_menu_pos(
                     ft,
                     "popup_window_status_line_x",
                     "{}",
-                    (*sr).start.wrapping_add(ox)
+                    (*sr)
+                        .start
+                        .saturating_sub(sidebar_width(&*tc))
+                        .wrapping_add(ox)
                 );
                 if position == 0 {
                     format_add!(ft, "popup_window_status_line_y", "{h}");
