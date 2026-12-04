@@ -55,7 +55,11 @@ unsafe fn cmd_load_buffer_done(
         }
 
         if error != 0 {
-            cmdq_error!(item, "{}: {}", strerror(error), _s(path));
+            let path = cstr_bytes(path).unwrap_or(b"(null)");
+            cmdq_error_bytes(
+                item,
+                &[strerror(error).to_string().as_bytes(), b": ", path].concat(),
+            );
         } else if bsize != 0 {
             let copy = xmalloc(bsize).as_ptr();
             memcpy_(copy, bdata as _, bsize);
