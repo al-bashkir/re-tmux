@@ -15,7 +15,7 @@ use std::io::BufWriter;
 use std::{
     fs::File,
     io::{LineWriter, Write},
-    sync::atomic::{AtomicI32, Ordering},
+    sync::atomic::{AtomicBool, AtomicI32, Ordering},
 };
 
 use crate::compat::{stravis, vis_flags};
@@ -30,6 +30,8 @@ pub(crate) use log_debug;
 // can't use File because it's open before fork which causes issues with how file works
 static LOG_FILE: Mutex<Option<LineWriter<File>>> = Mutex::new(None);
 static LOG_LEVEL: AtomicI32 = AtomicI32::new(0);
+// Set while LOG_FILE is open: log_debug reads it instead of locking, as C reads log_file.
+static LOG_OPEN: AtomicBool = AtomicBool::new(false);
 
 const DEFAULT_ORDERING: Ordering = Ordering::SeqCst;
 
@@ -62,6 +64,7 @@ pub fn log_open(name: &CStr) {
     };
 
     *LOG_FILE.lock().unwrap() = Some(LineWriter::new(file));
+    LOG_OPEN.store(true, DEFAULT_ORDERING);
     unsafe { event_set_log_callback(Some(log_event_cb)) };
 }
 
@@ -80,6 +83,7 @@ pub fn log_close() {
     // Because of this and our use of fork, extra care has to be made when closing the file.
     // see std::sys::pal::unix::fs::debug_assert_fd_is_open;
     use std::os::fd::AsRawFd;
+    LOG_OPEN.store(false, DEFAULT_ORDERING);
     if let Some(mut old_handle) = LOG_FILE.lock().unwrap().take() {
         let _flush_err = old_handle.flush(); // TODO
         match old_handle.into_inner() {
@@ -110,7 +114,7 @@ pub fn log_close() {
 
 #[track_caller]
 pub fn log_debug_rs(args: std::fmt::Arguments) {
-    if LOG_FILE.lock().unwrap().is_none() {
+    if !LOG_OPEN.load(Ordering::Relaxed) {
         return;
     }
     log_vwrite_rs(args, "");
