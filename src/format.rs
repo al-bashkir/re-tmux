@@ -945,7 +945,7 @@ pub unsafe fn format_cb_start_path(ft: *mut format_tree) -> format_table_type {
         if (*wp).cwd.is_null() {
             return "".into();
         }
-        format!("{}", _s((*wp).cwd)).into()
+        format_table_type::Bytes(CStr::from_ptr((*wp).cwd.cast()).to_bytes().to_vec())
     }
 }
 
@@ -989,7 +989,7 @@ pub unsafe fn format_cb_current_path(ft: *mut format_tree) -> format_table_type 
         if cwd.is_null() {
             return format_table_type::None;
         }
-        format!("{}", _s(cwd)).into()
+        format_table_type::Bytes(CStr::from_ptr(cwd.cast()).to_bytes().to_vec())
     }
 }
 
@@ -3087,7 +3087,7 @@ pub unsafe fn format_cb_session_name(ft: *mut format_tree) -> format_table_type 
 pub unsafe fn format_cb_session_path(ft: *mut format_tree) -> format_table_type {
     unsafe {
         if !(*ft).s.is_null() {
-            return format!("{}", _s((*(*ft).s).cwd)).into();
+            return format_table_type::Bytes(CStr::from_ptr((*(*ft).s).cwd.cast()).to_bytes().to_vec());
         }
         format_table_type::None
     }
