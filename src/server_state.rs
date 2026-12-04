@@ -38,9 +38,17 @@ pub enum Life {
 /// `find`, `get` and the cursors are not checked. Code inside `f` that reaches the object through
 /// a raw pointer is not seen either: that is the duty of the caller (see `with` and `with_mut`).
 pub struct Table<K, T> {
-    map: RefCell<BTreeMap<K, (NonNull<T>, Life)>>,
+    /// Entries sorted by key. IDs come from counters that only go up, so `insert` adds at the
+    /// end. For the tens of objects of a server a sorted `Vec` is faster than a tree, also for
+    /// the cursor step that `tty_write` does for each drawn cell.
+    entries: RefCell<Vec<(K, NonNull<T>, Life)>>,
     /// -1 while a `with_mut` is active, else the number of active `with`.
     borrows: Cell<isize>,
+}
+
+/// The index of `id` in the sorted entries, or the index where it goes.
+fn position<K: Ord, T>(entries: &[(K, NonNull<T>, Life)], id: &K) -> Result<usize, usize> {
+    entries.binary_search_by(|e| e.0.cmp(id))
 }
 
 /// Undoes the change of `Table::borrows` on drop, also when `f` panics.
@@ -59,7 +67,7 @@ impl Drop for BorrowGuard<'_> {
 impl<K: Ord + Copy, T> Table<K, T> {
     pub const fn new() -> Self {
         Self {
-            map: RefCell::new(BTreeMap::new()),
+            entries: RefCell::new(Vec::new()),
             borrows: Cell::new(0),
         }
     }
@@ -86,7 +94,14 @@ impl<K: Ord + Copy, T> Table<K, T> {
     /// `ptr` points to a `T` that is initialized before any `with` or `with_mut` on this ID, and
     /// stays valid until `remove(id)` returns.
     pub unsafe fn insert(&self, id: K, ptr: NonNull<T>) {
-        let old = self.map.borrow_mut().insert(id, (ptr, Life::Live));
+        let mut v = self.entries.borrow_mut();
+        let old = match position(&v, &id) {
+            Ok(i) => Some(std::mem::replace(&mut v[i], (id, ptr, Life::Live))),
+            Err(i) => {
+                v.insert(i, (id, ptr, Life::Live));
+                None
+            }
+        };
         debug_assert!(old.is_none(), "ID inserted twice");
     }
 
@@ -94,8 +109,9 @@ impl<K: Ord + Copy, T> Table<K, T> {
     /// panics while any `with` or `with_mut` of this table runs.
     pub fn close(&self, id: K) {
         assert_eq!(self.borrows.get(), 0, "close: a with or with_mut is active");
-        if let Some(e) = self.map.borrow_mut().get_mut(&id) {
-            e.1 = Life::Closed;
+        let mut v = self.entries.borrow_mut();
+        if let Ok(i) = position(&v, &id) {
+            v[i].2 = Life::Closed;
         }
     }
 
@@ -106,7 +122,8 @@ impl<K: Ord + Copy, T> Table<K, T> {
             0,
             "remove: a with or with_mut is active"
         );
-        self.map.borrow_mut().remove(&id).map(|e| e.0)
+        let mut v = self.entries.borrow_mut();
+        position(&v, &id).ok().map(|i| v.remove(i).1)
     }
 
     /// Run `f` on the live object with this ID. The map is not borrowed while `f` runs. Every
@@ -150,8 +167,9 @@ impl<K: Ord + Copy, T> Table<K, T> {
 
     /// The live entry with this ID.
     pub fn find(&self, id: K) -> Option<NonNull<T>> {
-        match self.map.borrow().get(&id) {
-            Some(&(p, Life::Live)) => Some(p),
+        let v = self.entries.borrow();
+        match position(&v, &id) {
+            Ok(i) if v[i].2 == Life::Live => Some(v[i].1),
             _ => None,
         }
     }
@@ -162,17 +180,18 @@ impl<K: Ord + Copy, T> Table<K, T> {
         expect(dead_code, reason = "used when a lookup must also see closed entries")
     )]
     pub fn get(&self, id: K) -> Option<NonNull<T>> {
-        self.map.borrow().get(&id).map(|e| e.0)
+        let v = self.entries.borrow();
+        position(&v, &id).ok().map(|i| v[i].1)
     }
 
     /// The first live entry with a key greater than `after` (the first live entry for `None`).
     pub fn next_live(&self, after: Option<K>) -> Option<(K, NonNull<T>)> {
-        use std::ops::Bound::{Excluded, Unbounded};
-        let map = self.map.borrow();
-        let lower = after.map_or(Unbounded, Excluded);
-        map.range((lower, Unbounded))
-            .find(|(_, e)| e.1 == Life::Live)
-            .map(|(k, e)| (*k, e.0))
+        let v = self.entries.borrow();
+        let start = after.map_or(0, |k| v.partition_point(|e| e.0 <= k));
+        v[start..]
+            .iter()
+            .find(|e| e.2 == Life::Live)
+            .map(|e| (e.0, e.1))
     }
 
     /// The first live entry in key order. For clients the key order is arrival order. Sessions
@@ -187,11 +206,19 @@ impl<K: Ord + Copy, T> Table<K, T> {
     }
 
     pub fn count_live(&self) -> usize {
-        self.map
+        self.entries
             .borrow()
-            .values()
-            .filter(|e| e.1 == Life::Live)
+            .iter()
+            .filter(|e| e.2 == Life::Live)
             .count()
+    }
+
+    /// True if `p` is the pointer of a live entry. It compares pointers and never reads `*p`.
+    pub fn contains_live(&self, p: *const T) -> bool {
+        self.entries
+            .borrow()
+            .iter()
+            .any(|e| e.2 == Life::Live && std::ptr::eq(e.1.as_ptr(), p))
     }
 }
 
@@ -252,38 +279,33 @@ pub fn with_state<R>(f: impl FnOnce(&ServerState) -> R) -> R {
     STATE.with(f)
 }
 
-/// All live windows in window ID order. A cursor, not a copy: the body of a loop can close or
-/// remove the current window or the next one.
+/// The live entries of one table in key order. A cursor, not a copy: each step asks the table
+/// again, so the body of a loop can close or remove the current entry or the next one.
+fn live_cursor<K: Ord + Copy, T>(
+    table: impl Fn(&ServerState) -> &Table<K, T>,
+) -> impl Iterator<Item = NonNull<T>> {
+    let mut cur = None;
+    std::iter::from_fn(move || {
+        let (id, p) = with_state(|s| table(s).next_live(cur))?;
+        cur = Some(id);
+        Some(p)
+    })
+}
+
+/// All live windows in window ID order (a cursor).
 pub fn all_windows() -> impl Iterator<Item = NonNull<window>> {
-    let mut cur: Option<WindowId> = None;
-    std::iter::from_fn(move || {
-        let (id, p) = with_state(|s| s.windows.next_live(cur))?;
-        cur = Some(id);
-        Some(p)
-    })
+    live_cursor(|s| &s.windows)
 }
 
-/// All live panes in pane ID order. A cursor like `all_windows`.
+/// All live panes in pane ID order (a cursor).
 pub fn all_panes() -> impl Iterator<Item = NonNull<window_pane>> {
-    let mut cur: Option<PaneId> = None;
-    std::iter::from_fn(move || {
-        let (id, p) = with_state(|s| s.panes.next_live(cur))?;
-        cur = Some(id);
-        Some(p)
-    })
+    live_cursor(|s| &s.panes)
 }
 
-/// All live clients in arrival order. A cursor like `all_windows`: the body of a loop can close or
-/// remove the current client or the next one.
+/// All live clients in arrival order (a cursor).
 pub fn all_clients() -> impl Iterator<Item = NonNull<client>> {
-    let mut cur: Option<ClientId> = None;
-    std::iter::from_fn(move || {
-        let (id, p) = with_state(|s| s.clients.next_live(cur))?;
-        cur = Some(id);
-        Some(p)
-    })
+    live_cursor(|s| &s.clients)
 }
-
 /// Add a session to the table and to the name index.
 ///
 /// # Safety
@@ -348,13 +370,7 @@ pub fn all_sessions() -> impl Iterator<Item = NonNull<session>> {
 /// True if `s` is a live session. One pass over the table in one borrow, in ID order. It compares
 /// pointers and never reads `*s`: the memory can be freed already.
 pub fn session_is_live(s: *const session) -> bool {
-    with_state(|st| {
-        st.sessions
-            .map
-            .borrow()
-            .values()
-            .any(|&(p, life)| life == Life::Live && std::ptr::eq(p.as_ptr(), s))
-    })
+    with_state(|st| st.sessions.contains_live(s))
 }
 
 /// Add a session group under its name.
@@ -412,13 +428,51 @@ mod tests {
     }
 
     fn live_keys(t: &Table<WindowId, u32>) -> Vec<u32> {
+        walk(t, |_| ())
+    }
+
+    /// Walk `t` and run `body` on each key before the next step.
+    fn walk(t: &Table<WindowId, u32>, mut body: impl FnMut(u32)) -> Vec<u32> {
         let mut out = Vec::new();
         let mut cur = None;
         while let Some((k, _)) = t.next_live(cur) {
             out.push(k.0);
+            body(k.0);
             cur = Some(k);
         }
         out
+    }
+
+    #[test]
+    fn walk_survives_insert_before_current() {
+        let t = Table::<WindowId, u32>::new();
+        for k in [2, 4, 6] {
+            insert_fake(&t, WindowId(k), ptr());
+        }
+        // The insert moves the current entry to a higher index: the step must not repeat it.
+        let out = walk(&t, |k| {
+            if k == 4 {
+                insert_fake(&t, WindowId(1), ptr());
+            }
+        });
+        assert_eq!(out, [2, 4, 6]);
+    }
+
+    #[test]
+    fn walk_survives_removal_before_current() {
+        let t = Table::<WindowId, u32>::new();
+        for k in [1, 2, 3, 4] {
+            insert_fake(&t, WindowId(k), ptr());
+        }
+        // The removal moves the next entry to the index of the current one: it must not be
+        // skipped.
+        let out = walk(&t, |k| {
+            if k == 3 {
+                t.close(WindowId(1));
+                t.remove(WindowId(1));
+            }
+        });
+        assert_eq!(out, [1, 2, 3, 4]);
     }
 
     #[test]
@@ -461,18 +515,14 @@ mod tests {
         for k in 1..=5 {
             insert_fake(&t, WindowId(k), ptr());
         }
-        let mut out = Vec::new();
-        let mut cur = None;
-        while let Some((k, _)) = t.next_live(cur) {
-            out.push(k.0);
-            if k.0 == 2 {
+        let out = walk(&t, |k| {
+            if k == 2 {
                 for g in [2, 3] {
                     t.close(WindowId(g));
                     t.remove(WindowId(g));
                 }
             }
-            cur = Some(k);
-        }
+        });
         assert_eq!(out, [1, 2, 4, 5]);
     }
 
