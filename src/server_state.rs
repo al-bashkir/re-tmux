@@ -7,10 +7,13 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ptr::NonNull;
 
-use crate::window;
+use crate::{window, window_pane};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WindowId(pub u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PaneId(pub u32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Life {
@@ -113,12 +116,14 @@ impl<K: Ord + Copy, T> Table<K, T> {
 
 pub struct ServerState {
     pub windows: Table<WindowId, window>,
+    pub panes: Table<PaneId, window_pane>,
 }
 
 impl ServerState {
     pub const fn new() -> Self {
         Self {
             windows: Table::new(),
+            panes: Table::new(),
         }
     }
 }
@@ -137,6 +142,16 @@ pub fn all_windows() -> impl Iterator<Item = NonNull<window>> {
     let mut cur: Option<WindowId> = None;
     std::iter::from_fn(move || {
         let (id, p) = with_state(|s| s.windows.next_live(cur))?;
+        cur = Some(id);
+        Some(p)
+    })
+}
+
+/// All live panes in pane ID order. A cursor like `all_windows`.
+pub fn all_panes() -> impl Iterator<Item = NonNull<window_pane>> {
+    let mut cur: Option<PaneId> = None;
+    std::iter::from_fn(move || {
+        let (id, p) = with_state(|s| s.panes.next_live(cur))?;
         cur = Some(id);
         Some(p)
     })
@@ -222,6 +237,18 @@ mod tests {
         let t = Table::<WindowId, u32>::new();
         t.insert(WindowId(1), ptr());
         t.insert(WindowId(1), ptr());
+    }
+
+    #[test]
+    fn pane_table_is_separate_from_windows() {
+        let s = ServerState::new();
+        let w = NonNull::<window>::dangling();
+        let wp = NonNull::<window_pane>::dangling();
+        s.windows.insert(WindowId(1), w);
+        s.panes.insert(PaneId(1), wp);
+        s.panes.close(PaneId(1));
+        assert_eq!(s.windows.find(WindowId(1)), Some(w));
+        assert_eq!(s.panes.find(PaneId(1)), None);
     }
 
     #[test]
