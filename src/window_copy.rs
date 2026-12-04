@@ -1387,6 +1387,43 @@ pub unsafe fn window_copy_cmd_clear_selection(
     }
 }
 
+/// Expand a format argument of a copy mode command in the context of the command.
+unsafe fn window_copy_expand(cs: *mut window_copy_cmd_state, arg: *const u8) -> *mut u8 {
+    // SAFETY: `cs` is the live state of the running command and `arg` is a C string.
+    unsafe {
+        let (c, s, wl, wp) = ((*cs).c, (*cs).s, (*cs).wl, (*(*cs).wme).wp);
+        format_single(null_mut(), &cstr_to_str(arg), c, s, wl, wp)
+    }
+}
+
+/// The expanded prefix and pipe command (each can be null) of copy-end-of-line and copy-line:
+/// with `pipe`, argument 1 is the prefix and argument 0 the command, else argument 0 is the prefix.
+unsafe fn window_copy_prefix_command(
+    cs: *mut window_copy_cmd_state,
+    pipe: bool,
+) -> (*mut u8, *mut u8) {
+    // SAFETY: `cs` is the live state of the running command; arguments exist for `count`.
+    unsafe {
+        let count = args_count((*cs).wargs);
+        let arg0 = args_string((*cs).wargs, 0);
+        let arg1 = args_string((*cs).wargs, 1);
+        let mut prefix = null_mut();
+        let mut command = null_mut();
+
+        if pipe {
+            if count == 2 {
+                prefix = window_copy_expand(cs, arg1);
+            }
+            if !(*cs).s.is_null() && count > 0 && *arg0 != b'\0' {
+                command = window_copy_expand(cs, arg0);
+            }
+        } else if count == 1 {
+            prefix = window_copy_expand(cs, arg0);
+        }
+        (prefix, command)
+    }
+}
+
 pub unsafe fn window_copy_do_copy_end_of_line(
     cs: *mut window_copy_cmd_state,
     pipe: i32,
@@ -1394,30 +1431,12 @@ pub unsafe fn window_copy_do_copy_end_of_line(
 ) -> window_copy_cmd_action {
     unsafe {
         let wme = (*cs).wme;
-        let c = (*cs).c;
         let s = (*cs).s;
-        let wl = (*cs).wl;
-        let wp = (*wme).wp;
-        let count = args_count((*cs).wargs);
         let mut np = (*wme).prefix;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let mut prefix = null_mut();
-        let mut command = null_mut();
-        let arg0 = args_string((*cs).wargs, 0);
-        let arg1 = args_string((*cs).wargs, 1);
         let set_paste = !args_has((*cs).wargs, 'P');
         let set_clip = !args_has((*cs).wargs, 'C');
-
-        if pipe != 0 {
-            if count == 2 {
-                prefix = format_single(null_mut(), &cstr_to_str(arg1), c, s, wl, wp);
-            }
-            if !s.is_null() && count > 0 && *arg0 != b'\0' {
-                command = format_single(null_mut(), &cstr_to_str(arg0), c, s, wl, wp);
-            }
-        } else if count == 1 {
-            prefix = format_single(null_mut(), &cstr_to_str(arg0), c, s, wl, wp);
-        }
+        let (prefix, command) = window_copy_prefix_command(cs, pipe != 0);
 
         let ocx = (*data).cx;
         let ocy = (*data).cy;
@@ -1486,32 +1505,13 @@ pub unsafe fn window_copy_do_copy_line(
 ) -> window_copy_cmd_action {
     unsafe {
         let wme: *mut window_mode_entry = (*cs).wme;
-        let c = (*cs).c;
         let s = (*cs).s;
-        let wl = (*cs).wl;
-        let wp = (*wme).wp;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let count = args_count((*cs).wargs);
         let mut np = (*wme).prefix;
         // ocx, ocy, ooy;
-        let mut prefix = null_mut();
-        let mut command = null_mut();
-
-        let arg0 = args_string((*cs).wargs, 0);
-        let arg1 = args_string((*cs).wargs, 1);
         let set_paste = !args_has((*cs).wargs, 'P');
         let set_clip = !args_has((*cs).wargs, 'C');
-
-        if pipe != 0 {
-            if count == 2 {
-                prefix = format_single(null_mut(), &cstr_to_str(arg1), c, s, wl, wp);
-            }
-            if !s.is_null() && count > 0 && *arg0 != b'\0' {
-                command = format_single(null_mut(), &cstr_to_str(arg0), c, s, wl, wp);
-            }
-        } else if count == 1 {
-            prefix = format_single(null_mut(), &cstr_to_str(arg0), c, s, wl, wp);
-        }
+        let (prefix, command) = window_copy_prefix_command(cs, pipe != 0);
 
         let ocx = (*data).cx;
         let ocy = (*data).cy;
@@ -1578,17 +1578,14 @@ pub unsafe fn window_copy_cmd_copy_selection_no_clear(
 ) -> window_copy_cmd_action {
     unsafe {
         let wme: *mut window_mode_entry = (*cs).wme;
-        let c: *mut client = (*cs).c;
         let s: *mut session = (*cs).s;
-        let wl: *mut winlink = (*cs).wl;
-        let wp: *mut window_pane = (*wme).wp;
         let mut prefix = null_mut();
         let arg0 = args_string((*cs).wargs, 0);
         let set_paste = !args_has((*cs).wargs, 'P');
         let set_clip = !args_has((*cs).wargs, 'C');
 
         if !arg0.is_null() {
-            prefix = format_single(null_mut(), &cstr_to_str(arg0), c, s, wl, wp);
+            prefix = window_copy_expand(cs, arg0);
         }
 
         if !s.is_null() {
@@ -2895,10 +2892,7 @@ pub unsafe fn window_copy_cmd_copy_pipe_no_clear(
 ) -> window_copy_cmd_action {
     unsafe {
         let wme: *mut window_mode_entry = (*cs).wme;
-        let c: *mut client = (*cs).c;
         let s: *mut session = (*cs).s;
-        let wl: *mut winlink = (*cs).wl;
-        let wp: *mut window_pane = (*wme).wp;
         let mut command = null_mut();
         let mut prefix = null_mut();
         let arg0 = args_string((*cs).wargs, 0);
@@ -2907,11 +2901,11 @@ pub unsafe fn window_copy_cmd_copy_pipe_no_clear(
         let set_clip = !args_has((*cs).wargs, 'C');
 
         if !arg1.is_null() {
-            prefix = format_single(null_mut(), &cstr_to_str(arg1), c, s, wl, wp);
+            prefix = window_copy_expand(cs, arg1);
         }
 
         if !s.is_null() && !arg0.is_null() && *arg0 != b'\0' {
-            command = format_single(null_mut(), &cstr_to_str(arg0), c, s, wl, wp);
+            command = window_copy_expand(cs, arg0);
         }
         window_copy_copy_pipe(wme, s, prefix, command, set_paste, set_clip);
         free_(command);
@@ -2948,15 +2942,12 @@ pub unsafe fn window_copy_cmd_pipe_no_clear(
 ) -> window_copy_cmd_action {
     unsafe {
         let wme: *mut window_mode_entry = (*cs).wme;
-        let c: *mut client = (*cs).c;
         let s: *mut session = (*cs).s;
-        let wl: *mut winlink = (*cs).wl;
-        let wp: *mut window_pane = (*wme).wp;
         let mut command = null_mut();
         let arg0 = args_string((*cs).wargs, 0);
 
         if !s.is_null() && !arg0.is_null() && *arg0 != b'\0' {
-            command = format_single(null_mut(), &cstr_to_str(arg0), c, s, wl, wp);
+            command = window_copy_expand(cs, arg0);
         }
         window_copy_pipe(wme, s, command);
         free_(command);
