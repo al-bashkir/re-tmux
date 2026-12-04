@@ -38,6 +38,10 @@ touches it (see "How to change code").
   directory: see "From source" in `README.md`.
 - `cargo build` must have 0 warnings. `cargo fmt --check` and
   `cargo clippy --all-targets` must be clean.
+- `cargo fmt --check` does not see modules declared inside the `cfg_pub_mods!`
+  macro. Run `rustfmt --check --edition 2024 FILE` on each new file, and
+  format changed lines of old files by hand (never reformat a whole old
+  file).
 
 ## Tests
 
@@ -85,16 +89,25 @@ touches it (see "How to change code").
    Callers that the change does not touch keep their code and call the new
    signature through a small adapter. A mechanical edit at a call site, made
    only to fit a rewritten API, is not a touch. A `refactor` commit changes no
-   behaviour: `tools/regress-suite.sh` passes before and after it.
+   behaviour: `tools/regress-suite.sh` passes before and after it. If a
+   rewrite cannot keep a C result (for example a C walk over the stale links
+   of a removed node), the commit body says so and the report lists the
+   difference.
 5. Sessions, windows, panes and clients are in the tables of `ServerState`
-   (`src/server_state.rs`). Rewritten code refers to them by ID, gets an
-   object for a short scope (`with`, `with_mut`) and does not call code that
-   looks up objects inside that scope (debug builds panic on a second mutable
-   borrow). `find` gives only live objects; a closed object (destroyed, but
-   references remain) is for code that holds a reference.
+   (`src/server_state.rs`). Rewritten code refers to them by ID and gets an
+   object for a short scope (`with`, `with_mut`). Inside a scope, call no
+   other server code: copy out the IDs and values you need first, then call
+   on. Old code may reach the same object through a raw-pointer field
+   (`wp.window`, `c.session`, and so on); no check sees that. Every build
+   panics on a nested `with_mut`, on `with` during `with_mut`, and on `close`
+   or `remove` of the table inside a scope; `find`, `get` and the `all_*`
+   cursors are not checked. Libevent callbacks of rewritten code get an ID,
+   not an object pointer, and look the object up when they run. `find` gives
+   only live objects; a closed object (destroyed, but references remain) is
+   for code that holds a reference.
 6. New code is safe Rust. New `unsafe` is only for FFI (libc, libevent,
-   terminfo) and for adapters between old and rewritten code. Each `unsafe`
-   block gets a `// SAFETY:` comment.
+   terminfo) and for adapters and accessors between old and rewritten code.
+   Each `unsafe` block gets a `// SAFETY:` comment.
 7. Bytes that are not valid UTF-8 are data: keep them (`&[u8]`, `CStr`), do not
    convert a C string to `String` on the way to storage or output.
 8. A change in `grid_.rs`, `grid_view.rs`, `input.rs`, `screen_write.rs`,
@@ -113,7 +126,7 @@ ported, it becomes the reference.
 
 ## Commits
 
-- One fix or one ported C commit per commit.
+- One change per commit: a fix, a ported C commit, or a refactor.
 - Subject: `type(scope): what changed` (`port`, `fix`, `feat`, `refactor`,
   `test`, `style`, `docs`, `build`). For a port, name the tmux commit in the
   body.
