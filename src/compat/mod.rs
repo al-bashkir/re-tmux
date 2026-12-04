@@ -33,15 +33,6 @@ pub use strtonum::{strtonum, strtonum_};
 pub use unvis::strunvis;
 pub use vis::*;
 
-// #[rustfmt::skip]
-// unsafe extern "C" {
-//     pub static mut optreset: c_int;
-//     pub static mut optarg: *mut c_char;
-//     pub static mut optind: c_int;
-//     pub fn getopt(___argc: c_int, ___argv: *const *mut c_char, __shortopts: *const c_char) -> c_int;
-//     pub fn bsd_getopt(argc: c_int, argv: *const *mut c_char, shortopts: *const c_char) -> c_int;
-// }
-
 pub const HOST_NAME_MAX: usize = 255;
 
 pub const WAIT_ANY: libc::pid_t = -1;
