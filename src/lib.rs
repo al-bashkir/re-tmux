@@ -279,6 +279,11 @@ const TMUX_CONF: &str = env_or!(
     "TMUX_CONF",
     "/etc/tmux.conf:~/.tmux.conf:$XDG_CONFIG_HOME/tmux/tmux.conf:~/.config/tmux/tmux.conf"
 );
+/// The configuration files that only retmux reads, after `TMUX_CONF` (not with `-f`).
+const RETMUX_CONF: &str = env_or!(
+    "RETMUX_CONF",
+    "/etc/retmux.conf:~/.retmux.conf:$XDG_CONFIG_HOME/retmux/retmux.conf:~/.config/retmux/retmux.conf"
+);
 const TMUX_SOCK: &str = env_or!("TMUX_SOCK", "$TMUX_TMPDIR:/tmp/");
 /// Mode bits that must not be set on the socket directory (default o+rwx).
 const TMUX_SOCK_PERM: ::libc::mode_t = 7;

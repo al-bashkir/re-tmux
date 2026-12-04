@@ -474,6 +474,7 @@ pub unsafe fn tmux_main(mut argc: i32, mut argv: *mut *mut u8, _env: *mut *mut u
             );
         }
         expand_paths(TMUX_CONF, &mut CFG_FILES.lock().unwrap(), true);
+        expand_paths(RETMUX_CONF, &mut RETMUX_CFG_FILES.lock().unwrap(), true);
 
         while let Some(opt) = getopt(argc, argv.cast(), c!("2c:CDdf:hlL:NqS:T:uUvV")) {
             match opt {
@@ -491,6 +492,7 @@ pub unsafe fn tmux_main(mut argc: i32, mut argv: *mut *mut u8, _env: *mut *mut u
                     if fflag == 0 {
                         fflag = 1;
                         CFG_FILES.lock().unwrap().clear();
+                        RETMUX_CFG_FILES.lock().unwrap().clear();
                     }
                     CFG_FILES
                         .lock()

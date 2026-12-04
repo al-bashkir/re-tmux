@@ -26,6 +26,10 @@ pub static CFG_QUIET: AtomicBool = AtomicBool::new(true);
 
 pub static CFG_FILES: Mutex<Vec<CString>> = Mutex::new(Vec::new());
 
+/// The retmux-only configuration files, read after `CFG_FILES`. They are not in
+/// `#{config_files}`, so that format gives what tmux 3.8 gives.
+pub static RETMUX_CFG_FILES: Mutex<Vec<CString>> = Mutex::new(Vec::new());
+
 fn cfg_client_done(_item: *mut cmdq_item, _data: *mut c_void) -> cmd_retval {
     if !CFG_FINISHED.load(atomic::Ordering::Acquire) {
         cmd_retval::CMD_RETURN_WAIT
@@ -77,7 +81,9 @@ pub fn start_cfg() {
             cmd_parse_input_flags::empty()
         };
 
-        for file in CFG_FILES.lock().unwrap().iter() {
+        let files = CFG_FILES.lock().unwrap();
+        let retmux_files = RETMUX_CFG_FILES.lock().unwrap();
+        for file in files.iter().chain(retmux_files.iter()) {
             load_cfg(
                 &file.to_string_lossy(),
                 c,
