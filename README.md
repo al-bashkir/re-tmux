@@ -102,7 +102,7 @@ with `TEST_TMUX=/usr/bin/tmux` to see what C tmux does.
 ## Authors
 
 - Collin Richards: started the project and wrote the port of tmux 3.5a.
-- Al Bashkir: port of tmux 3.6, 3.7 and 3.8.
+- Pavel Aksenov: port of tmux 3.6, 3.7 and 3.8.
 - Other contributors: see `git log`.
 
 tmux itself is written by Nicholas Marriott and the tmux contributors.
