@@ -42,8 +42,10 @@ touches it (see "How to change code").
   `git ls-files '*.rs' | xargs rustfmt --check --edition 2024`.
   `cargo fmt --check` is not enough: it does not see the modules declared
   inside the `cfg_pub_mods!` macro. `rustfmt.toml` has nightly-only options,
-  and CI checks with stable and with nightly rustfmt, so format with nightly
-  rustfmt when you have it.
+  and CI checks with stable rustfmt and with the fixed nightly
+  `nightly-2026-12-04` (`.github/workflows/build.yml`), so format with that
+  nightly when you have it. A new nightly can change the layout: move CI to
+  it only in a commit that formats every file with it.
 
 ## Tests
 
