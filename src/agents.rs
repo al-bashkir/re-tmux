@@ -326,9 +326,109 @@ pub fn agent_state(id: PaneId) -> Option<AgentState> {
     AGENTS.with_borrow(|map| map.get(&id).map(|a| a.state))
 }
 
-/// Called when the state of any agent changed (also when an agent appeared or went away).
-fn agents_changed() {
+/// True if the pane with this ID is seen. A pane that is gone counts as seen: nobody needs a
+/// message about it.
+fn pane_id_seen(id: PaneId) -> bool {
+    // SAFETY: find gives a live pane.
+    unsafe { with_state(|s| s.panes.find(id)).is_none_or(|wp| pane_seen(wp.as_ptr())) }
+}
+
+/// The state of each agent.
+fn states(map: &AgentMap) -> BTreeMap<PaneId, AgentState> {
+    map.iter().map(|(id, a)| (*id, a.state)).collect()
+}
+
+/// The panes that get a message after a change, with the state they got: the agents whose state
+/// is now done or blocked, and was another one (or none), and that nobody sees.
+fn notices(
+    before: &BTreeMap<PaneId, AgentState>,
+    after: &BTreeMap<PaneId, AgentState>,
+    seen: impl Fn(PaneId) -> bool,
+) -> Vec<(PaneId, AgentState)> {
+    after
+        .iter()
+        .filter(|&(id, &state)| {
+            matches!(state, AgentState::Done | AgentState::Blocked)
+                && before.get(id) != Some(&state)
+                && !seen(*id)
+        })
+        .map(|(id, &state)| (*id, state))
+        .collect()
+}
+
+/// The text of a message for an agent in `session:window.pane` that is done or blocked.
+fn notice_text(name: &[u8], session: &str, window: i32, pane: u32, state: AgentState) -> Vec<u8> {
+    let what = if state == AgentState::Blocked {
+        "needs input"
+    } else {
+        "is done"
+    };
+    [
+        b"agent ",
+        name,
+        format!(" in {session}:{window}.{pane} {what}").as_bytes(),
+    ]
+    .concat()
+}
+
+/// Tell the attached clients that the agent in pane `id` is done or blocked.
+unsafe fn agents_notify(id: PaneId, state: AgentState) {
+    // SAFETY: find gives a live pane; the sessions and the winlinks are valid while they are
+    // found in the tables.
+    unsafe {
+        let Some(wp) = with_state(|s| s.panes.find(id)).map(NonNull::as_ptr) else {
+            return;
+        };
+        let Some(name) = AGENTS.with_borrow(|map| map.get(&id).map(|a| a.name.clone())) else {
+            return;
+        };
+
+        // The first session by name that has the window of the pane.
+        let w = (*wp).window;
+        let Some((s, wl)) = all_sessions().find_map(|s| {
+            winlink_find_by_window(&raw mut (*s.as_ptr()).windows, w).map(|wl| (s.as_ptr(), wl))
+        }) else {
+            return;
+        };
+        let mut pane = 0;
+        if window_pane_index(wp, &raw mut pane) != 0 {
+            return;
+        }
+
+        let text = notice_text(&name, &(*s).name, (*wl.as_ptr()).idx, pane, state);
+        // No client shows the window of the pane: the pane is not seen, or no message is made.
+        for c in all_clients().map(NonNull::as_ptr) {
+            if (*c).session.is_null()
+                || (*c)
+                    .flags
+                    .intersects(CLIENT_UNATTACHEDFLAGS | client_flag::CONTROL)
+            {
+                continue;
+            }
+            status_message_set_bytes(c, -1, 1, false, false, &text);
+        }
+    }
+}
+
+/// Called when the state of any agent changed (also when an agent appeared or went away), with
+/// the panes that get a message.
+fn agents_changed(notices: &[(PaneId, AgentState)]) {
     log_debug!("agents changed");
+    for &(id, state) in notices {
+        // SAFETY: no object pointer is kept; the function looks the pane up.
+        unsafe { agents_notify(id, state) };
+    }
+}
+
+/// Run `change` on the map: it says if something visible changed. Then tell what changed, and
+/// run the timer if there are agents.
+fn agents_update(change: impl FnOnce(&mut AgentMap) -> bool) {
+    let before = AGENTS.with_borrow(states);
+    if AGENTS.with_borrow_mut(change) {
+        let after = AGENTS.with_borrow(states);
+        agents_changed(&notices(&before, &after, pane_id_seen));
+    }
+    agents_timer_update();
 }
 
 /// A program reports the state of pane `wp`: `None` takes the state away.
@@ -343,10 +443,7 @@ pub unsafe fn agents_report(wp: *mut window_pane, state: Option<AgentState>) {
     };
     // SAFETY: the caller gives a valid pane.
     let seen = state.is_some() && unsafe { pane_seen(wp) };
-    if AGENTS.with_borrow_mut(|map| apply_report(map, id, state, &name, now, seen)) {
-        agents_changed();
-    }
-    agents_timer_update();
+    agents_update(|map| apply_report(map, id, state, &name, now, seen));
 }
 
 /// Handle a pane event with the pane of its payload.
@@ -360,7 +457,7 @@ unsafe fn agents_pane_event(ep: &event_payload, event: AgentEvent) {
     // SAFETY: get_timer has no requirements.
     let now = unsafe { get_timer() };
 
-    let changed = match event {
+    match event {
         AgentEvent::Output => {
             // SAFETY: the payload keeps a reference to the pane.
             let due = unsafe { name_check_due((*wp).agent_checked, now) };
@@ -374,20 +471,16 @@ unsafe fn agents_pane_event(ep: &event_payload, event: AgentEvent) {
                 || (name.is_none() && AGENTS.with_borrow(|map| map.contains_key(&id)));
             // SAFETY: the payload keeps a reference to the pane.
             let seen = agent && unsafe { pane_seen(wp) };
-            AGENTS.with_borrow_mut(|map| apply_output(map, id, name, now, seen))
+            agents_update(|map| apply_output(map, id, name, now, seen));
         }
         AgentEvent::Bell => {
             let agent = AGENTS.with_borrow(|map| map.contains_key(&id));
             // SAFETY: the payload keeps a reference to the pane.
             let seen = agent && unsafe { pane_seen(wp) };
-            AGENTS.with_borrow_mut(|map| apply_bell(map, id, seen))
+            agents_update(|map| apply_bell(map, id, seen));
         }
-        _ => false,
-    };
-    if changed {
-        agents_changed();
+        _ => (),
     }
-    agents_timer_update();
 }
 
 unsafe fn agents_activity_cb(_name: &str, ep: &event_payload, _sink_data: *mut c_void) {
@@ -453,10 +546,7 @@ unsafe extern "C-unwind" fn agents_timer_cb(_fd: i32, _events: i16, _arg: *mut c
 
     // SAFETY: get_timer has no requirements.
     let now = unsafe { get_timer() };
-    if AGENTS.with_borrow_mut(|map| apply_tick(map, now, &infos)) {
-        agents_changed();
-    }
-    agents_timer_update();
+    agents_update(|map| apply_tick(map, now, &infos));
 }
 
 /// Set the timer and the event sinks: once, when the server starts.
@@ -685,6 +775,57 @@ mod tests {
         infos.insert(PaneId(1), info(None, true));
         assert!(!apply_tick(&mut map, 100_000, &infos));
         assert_eq!(map[&PaneId(1)].state, Working);
+    }
+
+    fn snapshot(states: &[(u32, AgentState)]) -> BTreeMap<PaneId, AgentState> {
+        states.iter().map(|&(id, s)| (PaneId(id), s)).collect()
+    }
+
+    #[test]
+    fn notices_are_for_new_done_and_blocked_states_of_unseen_panes() {
+        let before = snapshot(&[
+            (1, Working),
+            (2, Working),
+            (3, Done),
+            (4, Working),
+            (5, Idle),
+        ]);
+        let after = snapshot(&[
+            (1, Done),
+            (2, Blocked),
+            (3, Done),
+            (4, Idle),
+            (5, Working),
+            (6, Blocked),
+            (7, Working),
+        ]);
+        let got = notices(&before, &after, |_| false);
+        // 3 did not change, 4 and 5 and 7 are not done or blocked, 6 is new.
+        assert_eq!(
+            got,
+            [
+                (PaneId(1), Done),
+                (PaneId(2), Blocked),
+                (PaneId(6), Blocked)
+            ]
+        );
+        // The panes that are seen get no message.
+        let got = notices(&before, &after, |id| id == PaneId(2));
+        assert_eq!(got, [(PaneId(1), Done), (PaneId(6), Blocked)]);
+        // A pane that went away gets none.
+        assert!(notices(&after, &before, |_| false).is_empty());
+    }
+
+    #[test]
+    fn notice_texts() {
+        assert_eq!(
+            notice_text(b"claude", "main", 1, 0, Done),
+            b"agent claude in main:1.0 is done"
+        );
+        assert_eq!(
+            notice_text(b"c\xffx", "a b", 12, 3, Blocked),
+            b"agent c\xffx in a b:12.3 needs input"
+        );
     }
 
     #[test]
