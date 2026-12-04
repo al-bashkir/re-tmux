@@ -1,10 +1,14 @@
 #!/bin/sh
 # usage: sh tools/bench-output.sh ROUNDS NAME=BIN...
 # Speed test for the output path: server CPU milliseconds (utime + stime) to
-# show an input in a pane with no client attached. Four inputs are made in a
-# temp dir. Each round runs every BIN in turn (interleaved), so a change of
-# machine load hits all binaries alike. Prints "NAME INPUT MS" per run, then
-# one "MEDIAN NAME INPUT MS" line per NAME and INPUT. Linux only (/proc).
+# show an input in a pane. Four inputs are made in a temp dir. Each input runs
+# with no client attached (INPUT) and with one attached client (INPUT+client).
+# The client's terminal is a pane of the tmux binary BENCH_HOST (default: tmux
+# in PATH) on its own socket; its speed changes the result, so compare only
+# runs with the same host. BENCH_HOST= (empty) skips the client inputs.
+# Each round runs every BIN in turn (interleaved), so a change of machine load
+# hits all binaries alike. Prints "NAME INPUT MS" per run, then one
+# "MEDIAN NAME INPUT MS" line per NAME and INPUT. Linux only (/proc).
 # Example: sh tools/bench-output.sh 3 old=/usr/bin/tmux new=target/release/retmux
 [ -d /proc/self ] || { echo "bench-output: needs /proc (Linux only)" >&2; exit 1; }
 N=${1:?usage: bench-output.sh ROUNDS NAME=BIN...}; shift
@@ -15,11 +19,22 @@ done
 
 # The socket dir must be short: a Unix socket path is at most 108 bytes.
 D=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/retmux-bench.XXXXXX") || exit 1
-trap '[ -n "$T" ] && $T kill-server 2>/dev/null; rm -rf "$D"' EXIT
+trap '[ -n "$T" ] && $T kill-server 2>/dev/null; [ -n "$H" ] && $H kill-server 2>/dev/null; rm -rf "$D"' EXIT
 trap 'exit 130' INT TERM
 export TMUX_TMPDIR=$D
 unset TMUX
 HZ=$(getconf CLK_TCK)
+
+HOST=${BENCH_HOST-$(command -v tmux)}
+MODES="none client"
+if [ -z "$HOST" ]; then
+	echo "bench-output: no BENCH_HOST and no tmux in PATH: client inputs skipped" >&2
+	MODES=none
+elif [ ! -x "$HOST" ]; then
+	echo "bench-output: BENCH_HOST $HOST is not executable" >&2
+	exit 1
+fi
+H=
 
 seq 1 3000000 > "$D/plain"
 awk 'BEGIN { for (i = 0; i < 300000; i++)
@@ -31,11 +46,25 @@ awk 'BEGIN { for (i = 0; i < 300000; i++)
 
 ticks() { sed 's/.*) //' /proc/$1/stat | awk '{print $12 + $13}'; }
 
-# bench_one NAME BIN: print "NAME INPUT MS" for each input.
+# bench_one NAME BIN MODE: print "NAME INPUT MS" for each input; MODE client
+# attaches one client first and adds "+client" to the input names.
 bench_one() {
 	T="$2 -f/dev/null -Lretmux-bench"
 	$T new -d -x120 -y40 'sleep 1000' \; set -g history-limit 100000 || { echo "bench-output: $2 failed to start" >&2; exit 1; }
 	P=$($T display -p '#{pid}')
+	sfx=
+	if [ "$3" = client ]; then
+		sfx=+client
+		H="$HOST -f/dev/null -Lretmux-bench-host"
+		$H new -d -x120 -y40 "env -u TMUX TERM=xterm-256color $T attach" || { echo "bench-output: host $HOST failed to start" >&2; exit 1; }
+		HP=$($H display -p '#{pid}')
+		n=0
+		until [ -n "$($T list-clients 2>/dev/null)" ]; do
+			n=$((n + 1))
+			[ $n -le 100 ] || { echo "bench-output: client of $1 did not attach" >&2; exit 1; }
+			sleep 0.05
+		done
+	fi
 	for f in plain utf8 colour sgr; do
 		t0=$(ticks $P)
 		$T new-window "cat $D/$f; $T wait-for -S w; sleep 1000"
@@ -43,20 +72,28 @@ bench_one() {
 		a=$(ticks $P); sleep 0.3; b=$(ticks $P)
 		while [ "$a" != "$b" ]; do a=$b; sleep 0.3; b=$(ticks $P); done
 		[ -n "$t0" ] && [ -n "$b" ] || { echo "bench-output: server of $1 is gone" >&2; exit 1; }
-		echo "$1 $f $(((b - t0) * 1000 / HZ))" | tee -a "$D/results"
+		echo "$1 $f$sfx $(((b - t0) * 1000 / HZ))" | tee -a "$D/results"
 	done
 	$T kill-server
 	while kill -0 $P 2>/dev/null; do sleep 0.05; done
+	if [ -n "$H" ]; then
+		$H kill-server 2>/dev/null
+		while kill -0 $HP 2>/dev/null; do sleep 0.05; done
+		H=
+	fi
 }
 
 i=0
 while [ $i -lt $N ]; do
 	for nb in "$@"; do
-		bench_one "${nb%%=*}" "${nb#*=}"
+		for m in $MODES; do
+			bench_one "${nb%%=*}" "${nb#*=}" $m
+		done
 	done
 	i=$((i + 1))
 done
-[ "$(wc -l < "$D/results")" -eq $((N * $# * 4)) ] || { echo "bench-output: missing results" >&2; exit 1; }
+nm=$(echo $MODES | wc -w)
+[ "$(wc -l < "$D/results")" -eq $((N * $# * 4 * nm)) ] || { echo "bench-output: missing results" >&2; exit 1; }
 
 # Median per NAME and INPUT (mean of the two middle values for an even count).
 sort -k1,1 -k2,2 -k3,3n "$D/results" | awk '
