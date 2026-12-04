@@ -104,7 +104,11 @@ touches it (see "How to change code").
    cursors are not checked. Libevent callbacks of rewritten code get an ID,
    not an object pointer, and look the object up when they run. `find` gives
    only live objects; a closed object (destroyed, but references remain) is
-   for code that holds a reference.
+   for code that holds a reference. A loop uses an `all_*` cursor: its body
+   may destroy objects. Only a hot loop whose body adds, closes and removes
+   nothing in the table (as a plain `TAILQ_FOREACH` of C) may use
+   `for_each_live`: one borrow for the whole walk, and a panic if the body
+   changes the table.
 6. New code is safe Rust. New `unsafe` is only for FFI (libc, libevent,
    terminfo) and for adapters and accessors between old and rewritten code.
    Each `unsafe` block gets a `// SAFETY:` comment.
