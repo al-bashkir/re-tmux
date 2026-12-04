@@ -928,7 +928,7 @@ pub unsafe fn cmdq_error_bytes(item: *mut cmdq_item, text: &[u8]) {
             server_add_message_bytes(&[name, b" message: ", text].concat());
             if !(*c).flags.intersects(client_flag::UTF8) {
                 let tmp = msg;
-                msg = utf8_sanitize(tmp);
+                msg = xstrdup_bytes(&utf8_sanitize(CStr::from_ptr(tmp.cast()).to_bytes())).as_ptr();
                 free_(tmp);
             }
             // SAFETY: msg is NUL-terminated.

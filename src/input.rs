@@ -2902,7 +2902,7 @@ unsafe fn input_exit_rename(ictx: *mut input_ctx) {
             _s((*ictx).input_buf.cast::<u8>())
         );
 
-        if !utf8_isvalid((*ictx).input_buf.cast()) {
+        if !utf8_isvalid(CStr::from_ptr((*ictx).input_buf.cast()).to_bytes()) {
             return;
         }
         let w = (*wp).window;

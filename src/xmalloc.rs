@@ -150,6 +150,18 @@ pub fn xstrdup_(str: &CStr) -> NonNull<u8> {
     unsafe { xstrdup(str.as_ptr().cast()) }
 }
 
+/// Copy the bytes to new memory, with a NUL after them: for code that still frees a string with
+/// `free_`.
+pub fn xstrdup_bytes(bytes: &[u8]) -> NonNull<u8> {
+    let out = xmalloc(bytes.len() + 1).cast::<u8>();
+    // SAFETY: out has room for the bytes and the NUL, and it is new memory.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_ptr(), bytes.len());
+        out.as_ptr().add(bytes.len()).write(b'\0');
+    }
+    out
+}
+
 pub fn xstrdup__(str: &str) -> *mut u8 {
     let mut out = str.to_string();
     out.push('\0');

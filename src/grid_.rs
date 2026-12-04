@@ -1884,7 +1884,7 @@ pub unsafe fn grid_in_set(gd: *mut grid, px: u32, py: u32, set: *const u8) -> u3
                 gc.data.width as u32
             };
         }
-        utf8_cstrhas(set, &raw mut gc.data) as u32
+        utf8_cstrhas(CStr::from_ptr(set.cast()).to_bytes(), &gc.data) as u32
     }
 }
 

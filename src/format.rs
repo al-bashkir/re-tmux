@@ -6601,7 +6601,11 @@ pub unsafe fn format_replace(
 
             // Pad the value if needed.
             if width > 0 {
-                new = utf8_padcstr(value, width as u32);
+                new = xstrdup_bytes(&utf8_padcstr(
+                    CStr::from_ptr(value.cast()).to_bytes(),
+                    width as u32,
+                ))
+                .as_ptr();
                 free_(value);
                 value = new;
                 format_log1!(
@@ -6612,7 +6616,11 @@ pub unsafe fn format_replace(
                     _s(value),
                 );
             } else if width < 0 {
-                new = utf8_rpadcstr(value, (-width) as u32);
+                new = xstrdup_bytes(&utf8_rpadcstr(
+                    CStr::from_ptr(value.cast()).to_bytes(),
+                    (-width) as u32,
+                ))
+                .as_ptr();
                 free_(value);
                 value = new;
                 format_log1!(
@@ -7179,7 +7187,7 @@ pub unsafe fn format_defaults_paste_buffer(ft: *mut format_tree, pb: *mut paste_
 
 unsafe fn format_is_word_separator(ws: *const u8, gc: *const grid_cell) -> bool {
     unsafe {
-        if utf8_cstrhas(ws, &raw const (*gc).data) {
+        if utf8_cstrhas(CStr::from_ptr(ws.cast()).to_bytes(), &(*gc).data) {
             return true;
         }
         if (*gc).flags.intersects(grid_flag::TAB) {

@@ -3645,13 +3645,12 @@ pub unsafe fn server_client_print(c: *mut client, parse: i32, evb: *mut evbuffer
 
             if (*c).session.is_null() || (*c).flags.intersects(client_flag::CONTROL) {
                 if !(*c).flags.intersects(client_flag::UTF8) {
-                    let sanitized = utf8_sanitize(msg);
+                    let sanitized = utf8_sanitize(CStr::from_ptr(msg.cast()).to_bytes());
                     if (*c).flags.intersects(client_flag::CONTROL) {
-                        control_write!(c, "{}", _s(sanitized));
+                        control_write!(c, "{}", _b(&sanitized));
                     } else {
-                        file_print!(c, "{}\n", _s(sanitized));
+                        file_print!(c, "{}\n", _b(&sanitized));
                     }
-                    free_(sanitized);
                 } else {
                     // SAFETY: msg is NUL-terminated (checked above) and the bytes are written as they are.
                     let mut line = CStr::from_ptr(msg.cast()).to_bytes().to_vec();

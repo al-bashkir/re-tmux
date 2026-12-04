@@ -14,7 +14,6 @@
 use std::{cell::RefCell, collections::BTreeMap, ops::RangeInclusive};
 
 use crate::compat::vis;
-use crate::libc::memcpy;
 use crate::options_::{
     options_array_first, options_array_item_value, options_array_next, options_get,
 };
@@ -696,76 +695,6 @@ pub unsafe fn utf8_stravisx(
     }
 }
 
-pub unsafe fn utf8_isvalid(mut s: *const u8) -> bool {
-    unsafe {
-        let mut ud = utf8_data::default();
-
-        let end = s.add(strlen(s));
-        while s < end {
-            let mut more = utf8_open(&mut ud, *s);
-            if more == utf8_state::UTF8_MORE {
-                while {
-                    s = s.add(1);
-                    s < end && more == utf8_state::UTF8_MORE
-                } {
-                    more = utf8_append(&mut ud, *s);
-                }
-                if more == utf8_state::UTF8_DONE {
-                    continue;
-                }
-                return false;
-            }
-            if *s < 0x20 || *s > 0x7e {
-                return false;
-            }
-            s = s.add(1);
-        }
-    }
-
-    true
-}
-
-pub unsafe fn utf8_sanitize(mut src: *const u8) -> *mut u8 {
-    unsafe {
-        let mut dst: *mut u8 = null_mut();
-        let mut n: usize = 0;
-        let mut ud = utf8_data::default();
-
-        while *src != b'\0' {
-            dst = xreallocarray_(dst, n + 1).as_ptr();
-            let mut more = utf8_open(&mut ud, *src);
-            if more == utf8_state::UTF8_MORE {
-                while {
-                    src = src.add(1);
-                    *src != b'\0' && more == utf8_state::UTF8_MORE
-                } {
-                    more = utf8_append(&mut ud, *src);
-                }
-                if more == utf8_state::UTF8_DONE {
-                    dst = xreallocarray_(dst, n + ud.width as usize).as_ptr();
-                    for _ in 0..ud.width {
-                        *dst.add(n) = b'_';
-                        n += 1;
-                    }
-                    continue;
-                }
-                src = src.sub(ud.have as usize);
-            }
-            if *src > 0x1f && *src < 0x7f {
-                *dst.add(n) = *src;
-                n += 1;
-            } else {
-                *dst.add(n) = b'_';
-                n += 1;
-            }
-            src = src.add(1);
-        }
-        dst = xreallocarray_(dst, n + 1).as_ptr();
-        *dst.add(n) = b'\0';
-        dst
-    }
-}
-
 pub unsafe fn utf8_fromcstr(mut src: *const u8) -> *mut utf8_data {
     unsafe {
         let mut dst: *mut utf8_data = null_mut();
@@ -818,103 +747,129 @@ pub fn utf8_to_string(src: &[utf8_data]) -> String {
     String::from_utf8(dst).unwrap()
 }
 
-pub unsafe fn utf8_cstrwidth(mut s: *const u8) -> u32 {
-    unsafe {
-        let mut tmp = utf8_data::default();
+/// What `utf8_decode` found at the start of some bytes.
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum Utf8Next {
+    /// A complete, valid character: it is in the `utf8_data`.
+    Char,
+    /// The first byte is not part of a complete, valid character. It stands alone.
+    Byte,
+}
 
-        let mut width: u32 = 0;
-        while *s != b'\0' {
-            let mut more = utf8_open(&mut tmp, *s);
-            if more == utf8_state::UTF8_MORE {
-                while {
-                    s = s.add(1);
-                    *s != b'\0' && more == utf8_state::UTF8_MORE
-                } {
-                    more = utf8_append(&mut tmp, *s);
+/// Decode the character at the start of `s` (which is not empty) into `ud`. Gives what it found and
+/// the number of bytes that it took.
+fn utf8_decode(s: &[u8], ud: &mut utf8_data) -> (Utf8Next, usize) {
+    if let Some(&first) = s.first()
+        && utf8_open(ud, first) == utf8_state::UTF8_MORE
+    {
+        let mut more = utf8_state::UTF8_MORE;
+        let mut used = 0;
+        loop {
+            used += 1;
+            match s.get(used) {
+                Some(&byte) if more == utf8_state::UTF8_MORE => more = utf8_append(ud, byte),
+                _ => break,
+            }
+        }
+        if more == utf8_state::UTF8_DONE {
+            return (Utf8Next::Char, used);
+        }
+    }
+    (Utf8Next::Byte, 1)
+}
+
+/// Are the bytes valid UTF-8 characters and printable ASCII (no C0 or DEL)?
+pub fn utf8_isvalid(mut s: &[u8]) -> bool {
+    let mut ud = utf8_data::default();
+    while let Some(&first) = s.first() {
+        let (next, used) = utf8_decode(s, &mut ud);
+        if next == Utf8Next::Byte && !(0x20..=0x7e).contains(&first) {
+            return false;
+        }
+        s = &s[used..];
+    }
+    true
+}
+
+/// The bytes with each character that is not printable ASCII changed to underscores, as many as
+/// its width. A byte that is not part of a character is one underscore.
+pub fn utf8_sanitize(mut s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut ud = utf8_data::default();
+    while let Some(&first) = s.first() {
+        let (next, used) = utf8_decode(s, &mut ud);
+        match next {
+            Utf8Next::Char => out.resize(out.len() + usize::from(ud.width), b'_'),
+            Utf8Next::Byte => out.push(if first > 0x1f && first < 0x7f {
+                first
+            } else {
+                b'_'
+            }),
+        }
+        s = &s[used..];
+    }
+    out
+}
+
+/// The width of the bytes in cells.
+pub fn utf8_cstrwidth(mut s: &[u8]) -> u32 {
+    let mut ud = utf8_data::default();
+    let mut width: u32 = 0;
+    while let Some(&first) = s.first() {
+        let (next, used) = utf8_decode(s, &mut ud);
+        match next {
+            Utf8Next::Char => width += u32::from(ud.width),
+            Utf8Next::Byte => {
+                if first > 0x1f && first != 0x7f {
+                    width += 1;
                 }
-                if more == utf8_state::UTF8_DONE {
-                    width += tmp.width as u32;
-                    continue;
-                }
-                s = s.sub(tmp.have as usize);
             }
-            if *s > 0x1f && *s != 0x7f {
-                width += 1;
-            }
-            s = s.add(1);
         }
-        width
+        s = &s[used..];
     }
+    width
 }
 
-pub unsafe fn utf8_padcstr(s: *const u8, width: u32) -> *mut u8 {
-    unsafe {
-        let n = utf8_cstrwidth(s);
-        if n >= width {
-            return xstrdup(s).as_ptr();
-        }
-
-        let mut slen = strlen(s);
-        let out: *mut u8 = xmalloc(slen + 1 + (width - n) as usize).as_ptr().cast();
-        memcpy(out.cast(), s.cast(), slen);
-        let mut i = n;
-        while i < width {
-            *out.add(slen) = b' ';
-            slen += 1;
-            i += 1;
-        }
-        *out.add(slen) = b'\0';
-        out
+/// The bytes with spaces after them up to `width` cells.
+pub fn utf8_padcstr(s: &[u8], width: u32) -> Vec<u8> {
+    let n = utf8_cstrwidth(s);
+    let mut out = s.to_vec();
+    if n < width {
+        out.resize(s.len() + (width - n) as usize, b' ');
     }
+    out
 }
 
-pub unsafe fn utf8_rpadcstr(s: *const u8, width: u32) -> *mut u8 {
-    unsafe {
-        let n = utf8_cstrwidth(s);
-        if n >= width {
-            return xstrdup(s).as_ptr();
-        }
-
-        let slen = strlen(s);
-        let out: *mut u8 = xmalloc(slen + 1 + (width - n) as usize).as_ptr().cast();
-        let mut i = 0;
-        while i < width - n {
-            *out.add(i as usize) = b' ';
-            i += 1;
-        }
-        memcpy(out.add(i as usize).cast(), s.cast(), slen);
-        *out.add(i as usize + slen) = b'\0';
-        out
+/// The bytes with spaces before them up to `width` cells.
+pub fn utf8_rpadcstr(s: &[u8], width: u32) -> Vec<u8> {
+    let n = utf8_cstrwidth(s);
+    if n >= width {
+        return s.to_vec();
     }
+    let pad = (width - n) as usize;
+    let mut out = Vec::with_capacity(pad + s.len());
+    out.resize(pad, b' ');
+    out.extend_from_slice(s);
+    out
 }
 
-pub unsafe fn utf8_cstrhas(s: *const u8, ud: *const utf8_data) -> bool {
-    let mut found = false;
-
-    unsafe {
-        let copy = utf8_fromcstr(s);
-        let mut loop_ = copy;
-        while (*loop_).size != 0 {
-            if (*loop_).size != (*ud).size {
-                loop_ = loop_.add(1);
-                continue;
-            }
-            if memcmp(
-                (*loop_).data.as_ptr().cast(),
-                (*ud).data.as_ptr().cast(),
-                (*loop_).size as usize,
-            ) == 0
-            {
-                found = true;
-                break;
-            }
-            loop_ = loop_.add(1);
+/// Is the character `ud` one of the characters of the bytes? A byte that is not part of a
+/// character is a character of its own.
+pub fn utf8_cstrhas(mut s: &[u8], ud: &utf8_data) -> bool {
+    let want = ud.data.get(..usize::from(ud.size));
+    let mut tmp = utf8_data::default();
+    while let Some(&first) = s.first() {
+        let (next, used) = utf8_decode(s, &mut tmp);
+        let found = match next {
+            Utf8Next::Char => want == Some(tmp.initialized_slice()),
+            Utf8Next::Byte => want == Some(&[first][..]),
+        };
+        if found {
+            return true;
         }
-
-        free_(copy);
-
-        found
+        s = &s[used..];
     }
+    false
 }
 
 #[cfg(test)]
@@ -1223,5 +1178,105 @@ mod tests {
         let uc = utf8_set_size(4) | utf8_set_width(1) | 0xfffff0;
         let ud = utf8_to_data(uc);
         assert_eq!((ud.initialized_slice(), ud.width), (&b"    "[..], 1));
+    }
+
+    #[test]
+    fn isvalid_takes_utf8_and_printable_ascii() {
+        utf8_locale();
+        for ok in ["", "abc", "a b~", "\u{e9}", "\u{4e2d}x", "\u{1f600}"] {
+            assert!(utf8_isvalid(ok.as_bytes()), "{ok:?}");
+        }
+        for bad in [
+            &b"a\x01"[..],
+            b"a\x7f",
+            b"\t",
+            b"\xff",
+            b"\x80",
+            b"\xc3",
+            b"\xe4\xb8",
+            b"a\xc3(",
+            b"\xed\xa0\x80",
+        ] {
+            assert!(!utf8_isvalid(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn sanitize_changes_each_character_to_its_width_in_underscores() {
+        utf8_locale();
+        for (s, want) in [
+            (&b"abc d"[..], &b"abc d"[..]),
+            ("a\u{e9}b".as_bytes(), b"a_b"),
+            ("\u{4e2d}".as_bytes(), b"__"),
+            ("x\u{301}y".as_bytes(), b"xy"),
+            (b"a\x1bb", b"a_b"),
+            (b"a\tb\x7f", b"a_b_"),
+            (b"\xff", b"_"),
+            (b"a\xc3", b"a_"),
+            (b"\xe4\xb8x", b"__x"),
+            (b"", b""),
+        ] {
+            assert_eq!(utf8_sanitize(s), want, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn cstrwidth_counts_cells() {
+        utf8_locale();
+        for (s, want) in [
+            (&b""[..], 0),
+            (b"abc", 3),
+            ("\u{4e2d}a".as_bytes(), 3),
+            ("a\u{e9}".as_bytes(), 2),
+            ("\u{301}".as_bytes(), 0),
+            // A C0 byte and DEL have no width; a byte that is no character is one cell.
+            (b"\x01a\x7f", 1),
+            (b"\xffa", 2),
+            (b"\xe4\xb8", 2),
+        ] {
+            assert_eq!(utf8_cstrwidth(s), want, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn padding_adds_spaces_up_to_the_width() {
+        utf8_locale();
+        assert_eq!(utf8_padcstr(b"ab", 5), b"ab   ");
+        assert_eq!(utf8_rpadcstr(b"ab", 5), b"   ab");
+        assert_eq!(
+            utf8_padcstr("\u{4e2d}".as_bytes(), 4),
+            "\u{4e2d}  ".as_bytes()
+        );
+        assert_eq!(
+            utf8_rpadcstr("\u{4e2d}".as_bytes(), 4),
+            "  \u{4e2d}".as_bytes()
+        );
+        // Wide enough already: the same bytes.
+        assert_eq!(utf8_padcstr(b"abc", 3), b"abc");
+        assert_eq!(utf8_rpadcstr(b"abc", 2), b"abc");
+        assert_eq!(utf8_padcstr(b"", 2), b"  ");
+    }
+
+    #[test]
+    fn cstrhas_looks_for_a_character() {
+        utf8_locale();
+        let ud = |bytes: &[u8]| {
+            let mut ud = utf8_data::default();
+            ud.data[..bytes.len()].copy_from_slice(bytes);
+            ud.size = bytes.len() as u8;
+            ud.have = ud.size;
+            ud
+        };
+        let s = "a\u{4e2d}b\u{ff}".as_bytes();
+        assert!(utf8_cstrhas(s, &ud("\u{4e2d}".as_bytes())));
+        assert!(utf8_cstrhas(s, &ud(b"b")));
+        assert!(!utf8_cstrhas(s, &ud(b"z")));
+        // Part of a character is not the character.
+        assert!(!utf8_cstrhas(s, &ud(&"\u{4e2d}".as_bytes()[..2])));
+        // A byte that is no character is a character of its own.
+        assert!(utf8_cstrhas(b"a\xffb", &ud(b"\xff")));
+        // No character is no match.
+        assert!(!utf8_cstrhas(s, &ud(b"")));
+        assert!(!utf8_cstrhas(b"", &ud(b"a")));
     }
 }

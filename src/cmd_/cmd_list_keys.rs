@@ -60,7 +60,11 @@ unsafe fn cmd_list_keys_get_width(l: &[*mut key_binding]) -> u32 {
     // SAFETY: the bindings in the list are valid.
     unsafe {
         l.iter()
-            .map(|&bd| utf8_cstrwidth(key_string_lookup_key((*bd).key, 0)))
+            .map(|&bd| {
+                utf8_cstrwidth(
+                    CStr::from_ptr(key_string_lookup_key((*bd).key, 0).cast()).to_bytes(),
+                )
+            })
             .max()
             .unwrap_or(0)
     }
@@ -71,7 +75,7 @@ unsafe fn cmd_list_keys_get_table_width(l: &[*mut key_binding]) -> u32 {
     // SAFETY: the bindings in the list are valid and so are the names of their tables.
     unsafe {
         l.iter()
-            .map(|&bd| utf8_cstrwidth((*bd).tablename))
+            .map(|&bd| utf8_cstrwidth(CStr::from_ptr((*bd).tablename.cast()).to_bytes()))
             .max()
             .unwrap_or(0)
     }

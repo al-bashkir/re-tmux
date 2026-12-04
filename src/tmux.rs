@@ -328,7 +328,7 @@ pub unsafe fn get_timer() -> u64 {
 /// `#(` changed to `_(`: it runs a command; `#[` is a style and is useful. An empty name is a name.
 pub unsafe fn clean_name(name: *const u8, untrusted: bool) -> Option<String> {
     unsafe {
-        if !utf8_isvalid(name) {
+        if !utf8_isvalid(CStr::from_ptr(name.cast()).to_bytes()) {
             return None;
         }
         let mut copy = std::slice::from_raw_parts(name, strlen(name)).to_vec();
@@ -352,7 +352,7 @@ pub unsafe fn clean_name(name: *const u8, untrusted: bool) -> Option<String> {
 /// allowed). Other characters that `clean_name` would change (for example with `utf8_stravis`)
 /// are allowed and fixed silently.
 pub unsafe fn check_name(name: *const u8) -> bool {
-    unsafe { utf8_isvalid(name) }
+    unsafe { utf8_isvalid(CStr::from_ptr(name.cast()).to_bytes()) }
 }
 
 /// Report "invalid WHAT name: NAME" for a name that `check_name` refused. NAME has its bytes as
