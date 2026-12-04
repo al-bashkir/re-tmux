@@ -28,6 +28,8 @@
 // tokenizer is as lax as the C one (a value is read up to the next comma,
 // bracket, brace or white space), so the error texts and the places they point
 // at are the same as in tmux 3.8.
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 
 const ERROR_CTX_LEN: usize = 8;
