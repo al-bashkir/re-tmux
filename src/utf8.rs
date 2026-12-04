@@ -13,7 +13,7 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use std::{cell::RefCell, collections::BTreeMap, ops::RangeInclusive};
 
-use crate::compat::vis;
+use crate::compat::vis__;
 use crate::options_::{
     options_array_first, options_array_item_value, options_array_next, options_get,
 };
@@ -568,131 +568,41 @@ pub fn utf8_append(ud: &mut utf8_data, ch: c_uchar) -> utf8_state {
     utf8_state::UTF8_DONE
 }
 
-pub unsafe fn utf8_strvis(
-    mut dst: *mut u8,
-    mut src: *const u8,
-    len: usize,
-    flag: vis_flags,
-) -> usize {
-    unsafe {
-        let mut ud = utf8_data::default();
-        let start = dst;
-        let end = src.add(len);
-        let mut more: utf8_state;
-
-        while src < end {
-            more = utf8_open(&mut ud, *src);
-            if more == utf8_state::UTF8_MORE {
-                loop {
-                    src = src.add(1);
-                    if src >= end || more != utf8_state::UTF8_MORE {
-                        break;
-                    }
-                    more = utf8_append(&mut ud, *src);
-                }
-                if more == utf8_state::UTF8_DONE {
-                    // UTF-8 character finished.
-                    for i in 0..ud.size {
-                        *dst = ud.data[i as usize];
-                        dst = dst.add(1);
-                    }
-                    continue;
-                }
-                // Not a complete, valid UTF-8 character.
-                src = src.sub(ud.have as usize);
-            }
-            if flag.intersects(vis_flags::VIS_DQ) && *src == b'$' && src < end.sub(1) {
-                if (*src.add(1)).is_ascii_alphabetic() || *src.add(1) == b'_' || *src.add(1) == b'{'
-                {
-                    *dst = b'\\';
-                    dst = dst.add(1);
-                }
-                *dst = b'$';
-                dst = dst.add(1);
-            } else if src < end.sub(1) {
-                dst = vis(dst, *src as i32, flag, *src.add(1) as i32);
-            } else if src < end {
-                dst = vis(dst, *src as i32, flag, b'\0' as i32);
-            }
-            src = src.add(1);
+/// Add the bytes to `dst` with the bytes that are not printable encoded (as `vis`). A complete,
+/// valid UTF-8 character is kept as it is.
+pub fn utf8_strvis(dst: &mut Vec<u8>, src: &[u8], flag: vis_flags) {
+    let mut ud = utf8_data::default();
+    let mut i = 0;
+    while i < src.len() {
+        let (next, used) = utf8_decode(&src[i..], &mut ud);
+        if next == Utf8Next::Char {
+            dst.extend(ud.initialized_slice());
+            i += used;
+            continue;
         }
-        *dst = b'\0';
-        dst.addr() - start.addr()
-    }
-}
 
-pub unsafe fn utf8_strvis_(dst: &mut Vec<u8>, mut src: *const u8, len: usize, flag: vis_flags) {
-    unsafe {
-        let mut ud = utf8_data::default();
-        let end = src.add(len);
-        let mut more: utf8_state;
-
-        while src < end {
-            more = utf8_open(&mut ud, *src);
-            if more == utf8_state::UTF8_MORE {
-                loop {
-                    src = src.add(1);
-                    if src >= end || more != utf8_state::UTF8_MORE {
-                        break;
-                    }
-                    more = utf8_append(&mut ud, *src);
-                }
-                if more == utf8_state::UTF8_DONE {
-                    // UTF-8 character finished.
-                    dst.extend(ud.initialized_slice());
-                    continue;
-                }
-                // Not a complete, valid UTF-8 character.
-                src = src.sub(ud.have as usize);
-            }
-            if flag.intersects(vis_flags::VIS_DQ) && *src == b'$' && src < end.sub(1) {
-                if (*src.add(1)).is_ascii_alphabetic() || *src.add(1) == b'_' || *src.add(1) == b'{'
-                {
+        // Not a complete, valid UTF-8 character: encode the byte.
+        let c = src[i];
+        let following = src.get(i + 1).copied();
+        match following {
+            Some(n) if flag.intersects(vis_flags::VIS_DQ) && c == b'$' => {
+                if n.is_ascii_alphabetic() || n == b'_' || n == b'{' {
                     dst.push(b'\\');
                 }
                 dst.push(b'$');
-            } else if src < end.sub(1) {
-                vis__(dst, *src as i32, flag, *src.add(1) as i32);
-            } else if src < end {
-                vis__(dst, *src as i32, flag, b'\0' as i32);
             }
-            src = src.add(1);
+            _ => vis__(dst, c as i32, flag, following.unwrap_or(b'\0') as i32),
         }
+        i += 1;
     }
 }
 
-pub unsafe fn utf8_stravis(dst: *mut *mut u8, src: *const u8, flag: vis_flags) -> usize {
-    unsafe {
-        let buf = xreallocarray(null_mut(), 4, strlen(src) + 1);
-        let len = utf8_strvis(buf.as_ptr().cast(), src, strlen(src), flag);
-
-        *dst = xrealloc(buf.as_ptr(), len + 1).as_ptr().cast();
-        len
-    }
-}
-
-pub unsafe fn utf8_stravis_(src: *const u8, flag: vis_flags) -> Vec<u8> {
-    unsafe {
-        let mut buf: Vec<u8> = Vec::with_capacity(4 * (strlen(src) + 1));
-        utf8_strvis_(&mut buf, src, strlen(src), flag);
-        buf.shrink_to_fit();
-        buf
-    }
-}
-
-pub unsafe fn utf8_stravisx(
-    dst: *mut *mut u8,
-    src: *const u8,
-    srclen: usize,
-    flag: vis_flags,
-) -> usize {
-    unsafe {
-        let buf = xreallocarray(null_mut(), 4, srclen + 1);
-        let len = utf8_strvis(buf.as_ptr().cast(), src, srclen, flag);
-
-        *dst = xrealloc(buf.as_ptr(), len + 1).as_ptr().cast();
-        len
-    }
+/// The bytes with the bytes that are not printable encoded (see `utf8_strvis`).
+pub fn utf8_stravis(src: &[u8], flag: vis_flags) -> Vec<u8> {
+    let mut buf: Vec<u8> = Vec::with_capacity(4 * (src.len() + 1));
+    utf8_strvis(&mut buf, src, flag);
+    buf.shrink_to_fit();
+    buf
 }
 
 /// The characters of the bytes. A byte that is not part of a complete, valid character is a
@@ -859,7 +769,7 @@ pub fn utf8_cstrhas(mut s: &[u8], ud: &utf8_data) -> bool {
 mod tests {
     use super::*;
 
-    /// `utf8_strvis` and `utf8_strvis_` keep complete UTF-8 characters and encode the rest.
+    /// `utf8_strvis` keeps complete UTF-8 characters and encodes the rest.
     #[test]
     fn strvis_keeps_utf8_characters() {
         let flag = vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE;
@@ -876,24 +786,35 @@ mod tests {
             ("a\x1bb", "a\\033b"),
             ("\u{4e2d}\x1b", "\u{4e2d}\\033"),
         ] {
-            let src = format!("{src}\0");
-            let mut buf = vec![0u8; src.len() * 4 + 1];
-            // SAFETY: src ends with NUL and buf has room for four bytes per input byte.
-            let n = unsafe {
-                utf8_strvis(
-                    buf.as_mut_ptr(),
-                    src.as_bytes().as_ptr(),
-                    src.len() - 1,
-                    flag,
-                )
-            };
-            assert_eq!(&buf[..n], want.as_bytes(), "{want:?}");
-
             let mut v = Vec::new();
-            // SAFETY: src ends with NUL.
-            unsafe { utf8_strvis_(&mut v, src.as_bytes().as_ptr(), src.len() - 1, flag) };
+            utf8_strvis(&mut v, src.as_bytes(), flag);
             assert_eq!(v, want.as_bytes(), "{want:?}");
+            assert_eq!(utf8_stravis(src.as_bytes(), flag), want.as_bytes());
         }
+    }
+
+    #[test]
+    fn strvis_encodes_bad_bytes_and_dollar() {
+        utf8_locale();
+        let vis = |src: &[u8], flag| {
+            let mut v = Vec::new();
+            utf8_strvis(&mut v, src, flag);
+            v
+        };
+        let flag = vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE;
+        // A byte that is no character is encoded, and the bytes after it are read again.
+        assert_eq!(vis(b"a\xffb", flag), b"a\\377b");
+        assert_eq!(vis(b"\xc3(", flag), b"\\303(");
+        assert_eq!(vis(b"\xe4\xb8", flag), b"\\344\\270");
+        assert_eq!(vis(b"\0", flag), b"\\0");
+        // Octal digit after a NUL: the form has three digits.
+        assert_eq!(vis(b"\x001", flag), b"\\0001");
+        assert_eq!(vis(b"", flag), b"");
+        // A dollar before a name or a brace gets a backslash with VIS_DQ, and not at the end.
+        let dq = flag | vis_flags::VIS_DQ;
+        assert_eq!(vis(b"$a $_ ${ $1 $", dq), b"\\$a \\$_ \\${ $1 $");
+        assert_eq!(vis(b"$a", flag), b"$a");
+        assert_eq!(vis(b"say \"hi\"", dq), b"say \\\"hi\\\"");
     }
 
     /// `utf8_has_whitespace` finds the `White_Space` characters and nothing else.

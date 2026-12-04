@@ -594,8 +594,6 @@ pub unsafe fn args_escape(s: *const u8) -> *mut u8 {
         let dquoted: *const u8 = c!(" #';${}%");
         let squoted: *const u8 = c!(" \"");
 
-        let mut escaped: *mut u8 = null_mut();
-
         if *s == b'\0' {
             return format_nul!("''");
         }
@@ -608,7 +606,7 @@ pub unsafe fn args_escape(s: *const u8) -> *mut u8 {
         };
 
         if *s != b' ' && *s.add(1) == b'\0' && (quotes.is_some() || *s == b'~') {
-            escaped = format_nul!("\\{}", *s as char);
+            let escaped: *mut u8 = format_nul!("\\{}", *s as char);
             return escaped;
         }
 
@@ -617,7 +615,8 @@ pub unsafe fn args_escape(s: *const u8) -> *mut u8 {
         if quotes == Some('"') {
             flags |= vis_flags::VIS_DQ;
         }
-        utf8_stravis(&raw mut escaped, s, flags);
+        let escaped: *mut u8 =
+            xstrdup_bytes(&utf8_stravis(CStr::from_ptr(s.cast()).to_bytes(), flags)).as_ptr();
 
         let result = if quotes == Some('\'') {
             format_nul!("'{}'", _s(escaped))

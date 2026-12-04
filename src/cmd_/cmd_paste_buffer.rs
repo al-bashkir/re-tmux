@@ -31,15 +31,14 @@ pub static CMD_PASTE_BUFFER_ENTRY: cmd_entry = cmd_entry {
 /// the bracket end sequence.
 unsafe fn cmd_paste_buffer_paste(wp: *mut window_pane, buf: *const u8, len: usize) {
     unsafe {
-        let mut cp: *mut u8 = null_mut();
-        let n = utf8_stravisx(
-            &raw mut cp,
-            buf,
-            len,
-            vis_flags::VIS_SAFE | vis_flags::VIS_NOSLASH,
-        );
-        bufferevent_write((*wp).event, cp.cast(), n);
-        free_(cp);
+        let data: &[u8] = if len == 0 {
+            &[]
+        } else {
+            // SAFETY: the caller gives len bytes at buf.
+            std::slice::from_raw_parts(buf, len)
+        };
+        let vis = utf8_stravis(data, vis_flags::VIS_SAFE | vis_flags::VIS_NOSLASH);
+        bufferevent_write((*wp).event, vis.as_ptr().cast(), vis.len());
     }
 }
 

@@ -3618,16 +3618,21 @@ pub unsafe fn server_client_print(c: *mut client, parse: i32, evb: *mut evbuffer
     unsafe {
         let data = EVBUFFER_DATA(evb);
         let mut size = EVBUFFER_LENGTH(evb);
-        let mut msg = null_mut();
+        let msg: *mut u8;
 
         'out: {
             if parse == 0 {
-                utf8_stravisx(
-                    &raw mut msg,
-                    data.cast(),
-                    size,
+                // SAFETY: the evbuffer owns size bytes at data.
+                let bytes: &[u8] = if size == 0 {
+                    &[]
+                } else {
+                    std::slice::from_raw_parts(data.cast::<u8>(), size)
+                };
+                msg = xstrdup_bytes(&utf8_stravis(
+                    bytes,
                     vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE | vis_flags::VIS_NOSLASH,
-                );
+                ))
+                .as_ptr();
             } else if size == 0 {
                 msg = c!("").cast_mut();
             } else {

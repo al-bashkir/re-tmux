@@ -195,10 +195,6 @@ pub unsafe fn stravis(outp: *mut *mut u8, src: *const u8, flag: vis_flags) -> i3
     }
 }
 
-pub unsafe fn vis(dst: *mut u8, c: c_int, flag: vis_flags, nextc: c_int) -> *mut u8 {
-    unsafe { vis_(dst, c, flag, nextc) }
-}
-
 #[cfg(test)]
 mod test {
     use super::*;
@@ -268,7 +264,7 @@ mod test {
                         for nextc in [b'\0' as i32, b'0' as i32] {
                             let flag = f1 | f2;
                             let rs_out = vis_(rs_dst, ch as i32, flag, nextc);
-                            let c_out = vis(c_dst, ch as i32, flag, nextc);
+                            let c_out = vis_(c_dst, ch as i32, flag, nextc);
 
                             assert_eq!(
                                 c_dst_arr,

@@ -113,9 +113,6 @@ pub unsafe fn hyperlinks_put(
     mut internal_id_in: *const u8,
 ) -> u32 {
     unsafe {
-        let mut uri = null_mut();
-        let mut internal_id = null_mut();
-
         // Anonymous URI are stored with an empty internal ID and the tree
         // comparator will make sure they never match each other (so each
         // anonymous URI is unique).
@@ -123,21 +120,21 @@ pub unsafe fn hyperlinks_put(
             internal_id_in = c!("");
         }
 
-        utf8_stravis(
-            &raw mut uri,
-            uri_in,
+        let uri: *mut u8 = xstrdup_bytes(&utf8_stravis(
+            CStr::from_ptr(uri_in.cast()).to_bytes(),
             vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE,
-        );
+        ))
+        .as_ptr();
         if strlen(uri) > MAX_HYPERLINK_URI {
             free_(uri);
             return 0;
         }
 
-        utf8_stravis(
-            &raw mut internal_id,
-            internal_id_in,
+        let internal_id: *mut u8 = xstrdup_bytes(&utf8_stravis(
+            CStr::from_ptr(internal_id_in.cast()).to_bytes(),
             vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE,
-        );
+        ))
+        .as_ptr();
 
         if *internal_id != b'\0' {
             let mut find = MaybeUninit::<hyperlinks_uri>::uninit();

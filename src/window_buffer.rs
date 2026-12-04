@@ -198,40 +198,43 @@ pub unsafe fn window_buffer_draw(
         };
 
         let mut psize: usize = 0;
-        let mut buf: *mut u8 = null_mut();
-        let mut end = paste_buffer_data_(pb, &mut psize);
-        let pdata = end;
+        let pdata = paste_buffer_data_(pb, &mut psize);
+        let data: &[u8] = if psize == 0 {
+            &[]
+        } else {
+            // SAFETY: the paste buffer owns psize bytes at pdata.
+            std::slice::from_raw_parts(pdata, psize)
+        };
+        let mut vis = Vec::new();
+        let mut end = 0;
         for i in 0..sy {
             let start = end;
-            while end != pdata.add(psize) && *end != b'\n' {
-                end = end.add(1);
-            }
-            buf = xreallocarray(buf.cast(), 4, end.offset_from(start) as usize + 1)
-                .as_ptr()
-                .cast();
+            end = data[start..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(data.len(), |n| start + n);
+            vis.clear();
             utf8_strvis(
-                buf,
-                start,
-                end.offset_from(start) as usize,
+                &mut vis,
+                &data[start..end],
                 vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE | vis_flags::VIS_TAB,
             );
-            if *buf != b'\0' {
+            if !vis.is_empty() {
                 screen_write_cursormove(ctx, cx as i32, (cy + i) as i32, 0);
                 screen_write_nputs!(
                     ctx,
                     sx as isize,
                     &raw const GRID_DEFAULT_CELL,
                     "{}",
-                    _s(buf),
+                    _b(&vis),
                 );
             }
 
-            if end == pdata.add(psize) {
+            if end == data.len() {
                 break;
             }
-            end = end.add(1);
+            end += 1;
         }
-        free_(buf);
     }
 }
 

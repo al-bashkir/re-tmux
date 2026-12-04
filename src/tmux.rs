@@ -339,9 +339,8 @@ pub unsafe fn clean_name(name: *const u8, untrusted: bool) -> Option<String> {
                 }
             }
         }
-        copy.push(b'\0');
-        let new_name = utf8_stravis_(
-            copy.as_ptr(),
+        let new_name = utf8_stravis(
+            &copy,
             vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE | vis_flags::VIS_TAB | vis_flags::VIS_NL,
         );
         Some(String::from_utf8_lossy(&new_name).into_owned())

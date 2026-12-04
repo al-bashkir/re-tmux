@@ -74,10 +74,9 @@ unsafe fn cmd_capture_pane_cell(s: *mut screen, xx: u32, yy: u32) -> Vec<u8> {
         let data = gc.data.initialized_slice();
         let data = &data[..data.iter().position(|&b| b == 0).unwrap_or(data.len())];
         let mut vis = Vec::new();
-        utf8_strvis_(
+        utf8_strvis(
             &mut vis,
-            data.as_ptr(),
-            data.len(),
+            data,
             vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE | vis_flags::VIS_TAB | vis_flags::VIS_NL,
         );
 

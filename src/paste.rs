@@ -377,10 +377,15 @@ pub unsafe fn paste_make_sample(pb: *mut paste_buffer) -> String {
         }
         let mut buf: Vec<u8> = Vec::with_capacity(len * (4 + 4));
 
-        utf8_strvis_(
+        let data: &[u8] = if len == 0 {
+            &[]
+        } else {
+            // SAFETY: the paste buffer owns size bytes at data.
+            std::slice::from_raw_parts((*pb).data, len)
+        };
+        utf8_strvis(
             &mut buf,
-            (*pb).data,
-            len,
+            data,
             vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE | vis_flags::VIS_TAB | vis_flags::VIS_NL,
         );
         if (*pb).size > width || buf.len() > width {
