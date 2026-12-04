@@ -54,6 +54,7 @@ pub mod cmd_lock_server;
 pub mod cmd_move_window;
 pub mod cmd_new_session;
 pub mod cmd_new_window;
+pub mod cmd_next_agent;
 pub mod cmd_paste_buffer;
 pub mod cmd_pipe_pane;
 pub mod cmd_queue;
@@ -127,6 +128,8 @@ use cmd_move_window::CMD_MOVE_WINDOW_ENTRY;
 use cmd_new_session::CMD_HAS_SESSION_ENTRY;
 use cmd_new_session::CMD_NEW_SESSION_ENTRY;
 use cmd_new_window::CMD_NEW_WINDOW_ENTRY;
+use cmd_next_agent::CMD_NEXT_AGENT_ENTRY;
+use cmd_next_agent::CMD_PREVIOUS_AGENT_ENTRY;
 use cmd_paste_buffer::CMD_PASTE_BUFFER_ENTRY;
 use cmd_pipe_pane::CMD_PIPE_PANE_ENTRY;
 use cmd_refresh_client::CMD_REFRESH_CLIENT_ENTRY;
@@ -174,7 +177,7 @@ use cmd_toggle_agents::CMD_TOGGLE_AGENTS_ENTRY;
 use cmd_unbind_key::CMD_UNBIND_KEY_ENTRY;
 use cmd_wait_for::CMD_WAIT_FOR_ENTRY;
 
-pub static CMD_TABLE: [&cmd_entry; 94] = [
+pub static CMD_TABLE: [&cmd_entry; 96] = [
     &CMD_ATTACH_SESSION_ENTRY,
     &CMD_BIND_KEY_ENTRY,
     &CMD_BREAK_PANE_ENTRY,
@@ -222,10 +225,12 @@ pub static CMD_TABLE: [&cmd_entry; 94] = [
     &CMD_NEW_PANE_ENTRY,
     &CMD_NEW_SESSION_ENTRY,
     &CMD_NEW_WINDOW_ENTRY,
+    &CMD_NEXT_AGENT_ENTRY,
     &CMD_NEXT_LAYOUT_ENTRY,
     &CMD_NEXT_WINDOW_ENTRY,
     &CMD_PASTE_BUFFER_ENTRY,
     &CMD_PIPE_PANE_ENTRY,
+    &CMD_PREVIOUS_AGENT_ENTRY,
     &CMD_PREVIOUS_LAYOUT_ENTRY,
     &CMD_PREVIOUS_WINDOW_ENTRY,
     &CMD_REFRESH_CLIENT_ENTRY,
