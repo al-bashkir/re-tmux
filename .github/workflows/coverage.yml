@@ -34,6 +34,9 @@ jobs:
           mv ./target/nextest/ci/junit.xml junit.xml
 
           source <(cargo llvm-cov show-env --export-prefix --branch)
+          # %p gives each process its own .profraw file, and the regress scripts start
+          # thousands of processes: that filled the disk. Without %p, all merge into 8 files.
+          export LLVM_PROFILE_FILE="${LLVM_PROFILE_FILE/-%p-/-}"
           cargo +nightly build
           make -C regress
 
