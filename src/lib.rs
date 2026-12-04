@@ -3027,6 +3027,30 @@ impl std::fmt::Display for DisplayCStrPtr {
     }
 }
 
+/// The safe twin of `_s` for bytes that are not a C string pointer. It prints
+/// by the same rules (see `DisplayCStrPtr`): it stops at the first NUL, a
+/// precision or a width is the most bytes it prints, and bytes that are not
+/// valid UTF-8 print as `%s-invalid-utf8`.
+fn _b(bytes: &[u8]) -> DisplayBytes<'_> {
+    DisplayBytes(bytes)
+}
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the callers move to it one by one")
+)]
+struct DisplayBytes<'a>(&'a [u8]);
+impl std::fmt::Display for DisplayBytes<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let len = self.0.iter().position(|&b| b == 0).unwrap_or(self.0.len());
+        let len = f
+            .precision()
+            .or(f.width())
+            .map_or(len, |most| most.min(len));
+        let s = std::str::from_utf8(self.0.split_at(len).0).unwrap_or("%s-invalid-utf8");
+        f.write_str(s)
+    }
+}
+
 // TOOD make usable in const context
 // https://stackoverflow.com/a/63904992
 macro_rules! function_name {
@@ -3206,9 +3230,18 @@ mod display_string_tests {
         }
     }
 
-    const RENDERERS: &[(&str, Render)] = &[("_s", render_s)];
+    fn render_b(bytes: &[u8], spec: Spec) -> String {
+        match spec {
+            Spec::Plain => format!("{}", _b(bytes)),
+            Spec::Precision(p) => format!("{:.*}", p, _b(bytes)),
+            Spec::Width(w) => format!("{:w$}", _b(bytes)),
+            Spec::WidthPrecision(w, p) => format!("{:w$.p$}", _b(bytes)),
+        }
+    }
 
-    /// The result of `_s` today, also where it looks wrong: a width cuts the
+    const RENDERERS: &[(&str, Render)] = &[("_s", render_s), ("_b", render_b)];
+
+    /// The result of `_s` today and of `_b`, also where it looks wrong: a width cuts the
     /// string like a precision does and never pads, and bytes that are not
     /// valid UTF-8 (after the cut) give a fixed text.
     #[test]
