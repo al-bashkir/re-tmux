@@ -550,14 +550,24 @@ macro_rules! control_notify_write {
 }
 pub(crate) use control_notify_write;
 
+/// Write a notification line (adapter for the callers that have text).
 pub unsafe fn control_notify_write_(c: *mut client, args: std::fmt::Arguments) {
+    unsafe { control_notify_write_bytes(c, args.to_string().as_bytes()) }
+}
+
+/// Write a notification line as it is, also when it is not valid UTF-8. The line ends at the
+/// first NUL.
+pub unsafe fn control_notify_write_bytes(c: *mut client, text: &[u8]) {
     unsafe {
         let cs = (*c).control_state;
         if cs.is_null() {
             return;
         }
 
-        let line = xstrdup__(&args.to_string());
+        let mut line = Vec::with_capacity(text.len() + 1);
+        line.extend_from_slice(text);
+        line.push(b'\0');
+        let line = xstrdup(line.as_ptr()).as_ptr();
 
         if (*cs).guard_depth == 0 {
             control_write_line(c, line);
