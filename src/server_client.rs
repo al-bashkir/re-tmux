@@ -298,6 +298,7 @@ pub unsafe fn server_client_create(fd: i32) -> *mut client {
         tailq_init(&raw mut (*c).input_requests);
 
         (*c).id = NEXT_CLIENT_ID.fetch_add(1, atomic::Ordering::Relaxed);
+        // SAFETY: `cn` is the client just allocated, valid until server_client_free calls remove.
         with_state(|s| s.clients.insert(ClientId((*c).id), cn));
         log_debug!("new client {:p}", c);
         c
