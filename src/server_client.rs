@@ -1850,46 +1850,49 @@ pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void
     }
 }
 
-/// Handle a key event for the menu of the window, if there is one.
-unsafe fn server_client_handle_menu_key(c: *mut client, event: *mut key_event) -> bool {
-    unsafe {
-        let w = (*(*(*c).session).curw).window;
-        let mut ox: u32 = 0;
-        let mut oy: u32 = 0;
-        let mut sx: u32 = 0;
-        let mut sy: u32 = 0;
-
-        if (*w).menu.is_null() {
-            return false;
+/// Move a mouse event of the terminal to the window: the cells of the window area, scrolled by
+/// (`ox`, `oy`). A position on a status line goes to (`u32::MAX`, `u32::MAX`). `m.statusat` and
+/// `m.statuslines` tell where the status lines are.
+fn mouse_to_window(m: &mut mouse_event, ox: u32, oy: u32) {
+    m.x = m.x.wrapping_add(ox);
+    if m.statusat == 0 {
+        if m.y < m.statuslines {
+            m.x = u32::MAX;
+            m.y = u32::MAX;
+        } else {
+            m.y = m.y.wrapping_sub(m.statuslines).wrapping_add(oy);
         }
+    } else if m.statusat > 0 && m.y >= m.statusat as u32 {
+        m.x = u32::MAX;
+        m.y = u32::MAX;
+    } else {
+        m.y = m.y.wrapping_add(oy);
+    }
+}
+
+/// Handle a key event for the menu of the window, if there is one.
+unsafe fn server_client_handle_menu_key(c: &mut client, event: &key_event) -> bool {
+    // SAFETY: the client has a session with a current window; the pointers that the other
+    // functions get are made from the references, and the window is found again after the key.
+    unsafe {
+        let c_ptr = &raw mut *c;
+        let w = (*(*c.session).curw).window;
+        let Some(menu) = NonNull::new((*w).menu) else {
+            return false;
+        };
 
         // A shallow copy, as in C: it is never freed, the event keeps its buffer and client.
         let mut new_event: key_event = std::ptr::read(event);
-        if KEYC_IS_MOUSE((*event).key) {
-            let m = &raw mut new_event.m;
-            (*m).statusat = status_at_line(c);
-            (*m).statuslines = status_line_size(c);
-
-            tty_window_offset(&raw mut (*c).tty, &mut ox, &mut oy, &mut sx, &mut sy);
-            (*m).x = (*m).x.wrapping_add(ox);
-            if (*m).statusat == 0 {
-                if (*m).y < (*m).statuslines {
-                    (*m).x = u32::MAX;
-                    (*m).y = u32::MAX;
-                } else {
-                    (*m).y = (*m).y.wrapping_sub((*m).statuslines).wrapping_add(oy);
-                }
-            } else if (*m).statusat > 0 && (*m).y >= (*m).statusat as u32 {
-                (*m).x = u32::MAX;
-                (*m).y = u32::MAX;
-            } else {
-                (*m).y = (*m).y.wrapping_add(oy);
-            }
+        if KEYC_IS_MOUSE(event.key) {
+            let m = &mut new_event.m;
+            m.statusat = status_at_line(c_ptr);
+            m.statuslines = status_line_size(c_ptr);
+            mouse_to_window(m, c.tty.oox, c.tty.ooy);
         }
 
         // The key may destroy the window (C closes the menu of the freed window then).
         let id = (*w).id;
-        if menu_key(c, (*w).menu, &raw mut new_event) == 1 && window_find_by_id(id) == w {
+        if menu_key(c_ptr, menu.as_ptr(), &raw mut new_event) == 1 && window_find_by_id(id) == w {
             menu_close(w);
         }
         true
@@ -1974,7 +1977,7 @@ unsafe fn server_client_handle_key0(
                 return 0;
             }
 
-            if server_client_handle_menu_key(c, event) {
+            if server_client_handle_menu_key(&mut *c, &*event) {
                 return 0;
             }
             if !(*c).prompt.is_null() {
@@ -3796,6 +3799,30 @@ mod tests {
         let mut r = visible_ranges::default();
         server_client_overlay_range(10, 5, 20, 3, px, py, nx, &mut r);
         r.ranges.iter().map(|rr| (rr.px, rr.nx)).collect()
+    }
+
+    /// The position (x, y) of a mouse event after `mouse_to_window` with the status lines at
+    /// `statusat` (`statuslines` of them) and the window scrolled by (ox, oy).
+    fn to_window(x: u32, y: u32, statusat: i32, statuslines: u32, ox: u32, oy: u32) -> (u32, u32) {
+        // SAFETY: an all-zero mouse event is valid.
+        let mut m: mouse_event = unsafe { zeroed() };
+        (m.x, m.y, m.statusat, m.statuslines) = (x, y, statusat, statuslines);
+        mouse_to_window(&mut m, ox, oy);
+        (m.x, m.y)
+    }
+
+    #[test]
+    fn a_menu_mouse_position_is_in_the_window_cells() {
+        const GONE: (u32, u32) = (u32::MAX, u32::MAX);
+        // No status line: the window is scrolled by the offset.
+        assert_eq!(to_window(4, 6, -1, 0, 2, 3), (6, 9));
+        // The status line at the top takes the first rows; a click on it is outside.
+        assert_eq!(to_window(4, 0, 0, 1, 2, 3), GONE);
+        assert_eq!(to_window(4, 1, 0, 1, 2, 3), (6, 3));
+        assert_eq!(to_window(4, 3, 0, 2, 0, 0), (4, 1));
+        // The status line at the bottom: a click on it is outside, the rows above are the window.
+        assert_eq!(to_window(4, 23, 23, 1, 2, 3), GONE);
+        assert_eq!(to_window(4, 22, 23, 1, 2, 3), (6, 25));
     }
 
     #[test]
