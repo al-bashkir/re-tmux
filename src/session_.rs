@@ -19,7 +19,7 @@ pub static NEXT_SESSION_ID: AtomicU32 = AtomicU32::new(0);
 /// True if `s` is a live session. It compares pointers and never reads `*s`: the memory can be
 /// freed already.
 pub unsafe fn session_alive(s: *mut session) -> bool {
-    all_sessions().any(|p| p.as_ptr() == s)
+    session_is_live(s)
 }
 
 /// Find session by name.

@@ -345,6 +345,18 @@ pub fn all_sessions() -> impl Iterator<Item = NonNull<session>> {
     })
 }
 
+/// True if `s` is a live session. One pass over the table in one borrow, in ID order. It compares
+/// pointers and never reads `*s`: the memory can be freed already.
+pub fn session_is_live(s: *const session) -> bool {
+    with_state(|st| {
+        st.sessions
+            .map
+            .borrow()
+            .values()
+            .any(|&(p, life)| life == Life::Live && std::ptr::eq(p.as_ptr(), s))
+    })
+}
+
 /// Add a session group under its name.
 pub fn insert_session_group(name: &str, g: NonNull<session_group>) {
     with_state(|st| {
@@ -676,6 +688,24 @@ mod tests {
             assert_eq!(remove_session(SessionId(id)), Some(session_at(id)));
         }
         assert_eq!(session_ids(), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn session_is_live_by_pointer() {
+        insert_fake_session(SessionId(1), "a", session_at(1));
+        insert_fake_session(SessionId(2), "b", session_at(2));
+        assert!(session_is_live(session_at(1).as_ptr()));
+        assert!(session_is_live(session_at(2).as_ptr()));
+        close_session(SessionId(1), "a");
+        assert!(!session_is_live(session_at(1).as_ptr()));
+        assert!(session_is_live(session_at(2).as_ptr()));
+        remove_session(SessionId(1));
+        assert!(!session_is_live(session_at(1).as_ptr()));
+        // A pointer that was never inserted.
+        assert!(!session_is_live(session_at(9).as_ptr()));
+        close_session(SessionId(2), "b");
+        remove_session(SessionId(2));
+        assert!(!session_is_live(session_at(2).as_ptr()));
     }
 
     // Never dereferenced: the address says which group the cursor gave.
