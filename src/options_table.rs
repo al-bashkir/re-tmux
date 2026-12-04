@@ -235,11 +235,8 @@ pub static mut OPTIONS_TABLE_STATUS_FORMAT_DEFAULT: [*const u8; 4] = [
 // The text of a hook as a C string. Unlike c!, it takes concat! as well.
 macro_rules! options_table_hook_text {
     ($text:expr) => {{
-        const S: &str = concat!($text, "\0");
-        // SAFETY: S ends with one NUL and has no other NUL.
-        unsafe { std::ffi::CStr::from_bytes_with_nul_unchecked(S.as_bytes()) }
-            .as_ptr()
-            .cast::<u8>()
+        const S: &::core::ffi::CStr = $crate::cstring_concat!($text);
+        S.as_ptr().cast::<u8>()
     }};
 }
 

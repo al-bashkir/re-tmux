@@ -3121,15 +3121,9 @@ pub(crate) unsafe fn cstr_to_os<'a>(ptr: *const u8) -> &'a std::ffi::OsStr {
 // unfortunately, some platforms people use have
 macro_rules! c {
     ($s:literal) => {{
-        const S: &str = concat!($s, "\0");
-        #[allow(clippy::allow_attributes)]
-        #[allow(
-            unused_unsafe,
-            reason = "this macro should work in safe and unsafe blocks"
-        )]
-        unsafe { std::ffi::CStr::from_bytes_with_nul_unchecked(S.as_bytes()) }
-            .as_ptr()
-            .cast::<u8>()
+        // Checked at compile time: a literal with a NUL inside does not build.
+        const S: &::core::ffi::CStr = $crate::cstring_concat!($s);
+        S.as_ptr().cast::<u8>()
     }};
 }
 pub(crate) use c;
@@ -3168,7 +3162,7 @@ pub(crate) use const_unwrap_result;
 
 macro_rules! cstring_concat {
     ($($e:expr),* $(,)?) => {
-        const_unwrap_result!(::core::ffi::CStr::from_bytes_with_nul(concat!($($e),*, "\0").as_bytes()))
+        $crate::const_unwrap_result!(::core::ffi::CStr::from_bytes_with_nul(concat!($($e),*, "\0").as_bytes()))
     };
 }
 pub(crate) use cstring_concat;
