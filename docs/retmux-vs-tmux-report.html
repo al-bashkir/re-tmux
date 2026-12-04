@@ -117,12 +117,12 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12.5px
     <code>#{I/f:…}</code> with an unknown feature name gives 0;
     <code>e</code> in buffer mode with an empty <code>editor</code> option starts nothing;
     panes mode and menus hold references, so a destroyed session, pane or client does not crash (tmux 3.8 crashes), and menus drop a leading or doubled separator;
+    the free of a session or a client gets its ID, not a pointer: when the references go 0, 1, 0 and the free is scheduled twice, the second one finds nothing and does nothing, and a client queue is freed once (tmux 3.8 reads or frees freed memory there, or stops with "queue not empty");
     <code>-O</code> in the list commands keeps the list order for equal keys (the qsort order of tmux 3.8 is not fixed);
     a tiled pane under a floating pane that clears from the start of the screen to the cursor (<code>ESC [ 1 J</code>): retmux redraws the cleared cells on the client, tmux 3.8 leaves the old cells on the terminal until the next redraw (the pane contents are the same);
     <code>style_tostring</code> writes <code>range=control|N</code> (debug log only);
     <code>getdtablecount</code> counts one more file descriptor (the directory it reads; log only);
     <b><code>kill-window</code> over a session group:</b> when <code>server_kill_window</code> destroys a session group, C 3.8 walks the session tree with a next pointer that it reads before the body. If the body unlinks the next session, the walk follows the stale links of the unlinked node and, for some tree shapes, can skip a live session outside the group that also links the window, which then stays linked there. retmux walks the live sessions by name with a cursor, so it unlinks the window from every session that links it. No regress script pins this difference, because the case depends on the shape of the session tree.</li>
-  <li><b>Open issue: a possible double free.</b> A session or a client whose reference count goes 0, 1, 0 before the scheduled free runs can be scheduled for free twice (<code>event_once</code> with <code>session_free</code> in <code>src/session_.rs</code> near line 153, and <code>event_once</code> in <code>src/server_client.rs</code> near line 580). C tmux 3.8 has the same pattern.</li>
   <li><b>Tests: two scripts depend on time.</b> <code>menu-client-gone.sh</code> and <code>sync-mode-defer.sh</code> can fail under heavy machine load, because they wait with <code>sleep</code> (a time) and not in a loop that waits for a state. Both pass when run alone on every build tested.</li>
 </ul>
 

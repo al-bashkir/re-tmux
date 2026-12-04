@@ -176,10 +176,6 @@ impl<K: Ord + Copy, T> Table<K, T> {
     }
 
     /// The entry with this ID, live or closed.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used when a lookup must also see closed entries")
-    )]
     pub fn get(&self, id: K) -> Option<NonNull<T>> {
         let v = self.entries.borrow();
         position(&v, &id).ok().map(|i| v[i].1)
@@ -290,6 +286,22 @@ thread_local! {
 
 pub fn with_state<R>(f: impl FnOnce(&ServerState) -> R) -> R {
     STATE.with(f)
+}
+
+/// The argument of a libevent callback that gets an object ID, not an object pointer: the
+/// callback looks the object up when it runs, so it does not touch an object freed before.
+pub fn id_arg<K>(id: K) -> *mut std::ffi::c_void {
+    Box::into_raw(Box::new(id)).cast()
+}
+
+/// The ID in an argument made by [`id_arg`].
+///
+/// # Safety
+///
+/// `arg` comes from `id_arg::<K>`, and this is the only call for it.
+pub unsafe fn take_id_arg<K>(arg: *mut std::ffi::c_void) -> K {
+    // SAFETY: the caller gives a Box made by id_arg::<K> that was not taken before.
+    unsafe { *Box::from_raw(arg.cast::<K>()) }
 }
 
 /// The live entries of one table in key order. A cursor, not a copy: each step asks the table

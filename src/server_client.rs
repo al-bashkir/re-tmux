@@ -579,30 +579,33 @@ pub unsafe fn server_client_unref(c: *mut client) {
 
         (*c).references -= 1;
         if (*c).references == 0 {
-            event_once(
-                -1,
-                EV_TIMEOUT,
-                Some(server_client_free),
-                c.cast(),
-                null_mut(),
-            );
+            let arg = id_arg(ClientId((*c).id));
+            event_once(-1, EV_TIMEOUT, Some(server_client_free), arg, null_mut());
         }
     }
 }
 
-/// Free dead client.
+/// Free a dead client that has no references (`arg` is an [`id_arg`] of its ID). A client with a
+/// reference again is freed when that reference goes. When the references go 0, 1, 0, the free is
+/// scheduled twice: the second call finds no client and does nothing. C frees the queue on each
+/// call, so it frees it twice, or stops on a queue that is not empty yet.
 pub unsafe extern "C-unwind" fn server_client_free(_fd: i32, _events: i16, arg: *mut c_void) {
+    // SAFETY: `arg` comes from id_arg in server_client_unref, and libevent calls this once for it.
+    let id: ClientId = unsafe { take_id_arg(arg) };
+    let Some(c) = with_state(|s| s.clients.get(id)) else {
+        return;
+    };
+    let c = c.as_ptr();
+    // SAFETY: the table holds `c` until the remove below, so it is valid here.
     unsafe {
-        let c: *mut client = arg.cast();
         log_debug!("free client {:p} ({} references)", c, (*c).references);
 
-        drop((*c).redraw_scene.take());
-        cmdq_free((*c).queue);
-
         if (*c).references == 0 {
+            drop((*c).redraw_scene.take());
+            cmdq_free((*c).queue);
             free_((*c).name.cast_mut());
             free_((*c).user.cast_mut());
-            let removed = with_state(|s| s.clients.remove(ClientId((*c).id)));
+            let removed = with_state(|s| s.clients.remove(id));
             debug_assert_eq!(removed, NonNull::new(c));
             free_(c);
         }
