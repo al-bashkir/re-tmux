@@ -7270,7 +7270,7 @@ pub unsafe fn format_grid_line(gd: *mut grid, y: u32) -> String {
 
             if (*gc).flags.intersects(grid_flag::TAB) {
                 let mut tab: utf8_data = zeroed();
-                utf8_set(&raw mut tab, b'\t');
+                utf8_set(&mut tab, b'\t');
                 ud.push(tab);
             } else {
                 ud.push((*gc).data);

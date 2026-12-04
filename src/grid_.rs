@@ -2092,7 +2092,7 @@ mod tests {
             let gd = grid_create(10, 3, 0);
             let mut gc: grid_cell = zeroed();
             memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
-            utf8_set(&raw mut gc.data, b'a');
+            utf8_set(&mut gc.data, b'a');
             grid_set_cell(gd, 0, 0, &gc);
             (*(*gd).linedata.add(0)).flags |= grid_line_flag::WRAPPED;
             (*(*gd).linedata.add(1)).flags |= grid_line_flag::WRAPPED;
@@ -2112,7 +2112,7 @@ mod tests {
             let gd = grid_create(10, 2, 100);
             let mut gc: grid_cell = zeroed();
             memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
-            utf8_set(&raw mut gc.data, b'a');
+            utf8_set(&mut gc.data, b'a');
             for _ in 0..4 {
                 grid_scroll_history(gd, 8);
             }
@@ -2177,7 +2177,7 @@ mod tests {
             let gd = grid_create(10, 2, 0);
             let mut gc: grid_cell = zeroed();
             memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
-            utf8_set(&raw mut gc.data, b'a');
+            utf8_set(&mut gc.data, b'a');
             gc.fg = 6 | COLOUR_FLAG_THEME;
             gc.bg = 4 | COLOUR_FLAG_THEME;
             gc.us = 5 | COLOUR_FLAG_THEME;

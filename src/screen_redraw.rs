@@ -1258,7 +1258,7 @@ unsafe fn redraw_draw_border_arrow(
             return;
         };
 
-        utf8_set(&raw mut (*gc).data, ch);
+        utf8_set(&mut (*gc).data, ch);
         (*gc).attr |= grid_attr::GRID_ATTR_CHARSET;
     }
 }

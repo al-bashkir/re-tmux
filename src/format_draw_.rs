@@ -835,7 +835,7 @@ unsafe fn format_leading_hashes(cp: *const u8, n: *mut u32, width: *mut u32) -> 
 /// Draw multiple characters.
 unsafe fn format_draw_many(ctx: *mut screen_write_ctx, sy: *mut style, ch: u8, n: u32) {
     unsafe {
-        utf8_set(&raw mut (*sy).gc.data, ch);
+        utf8_set(&mut (*sy).gc.data, ch);
         for _ in 0..n {
             screen_write_cell(ctx, &raw mut (*sy).gc);
         }
@@ -963,7 +963,7 @@ pub unsafe fn format_draw(
                     format_draw_many(&raw mut ctx[current as usize], &raw mut sy, b'#', n / 2);
                     width[current as usize] += n / 2;
                     if even {
-                        utf8_set(ud, b'[');
+                        utf8_set(&mut *ud, b'[');
                         screen_write_cell(&raw mut ctx[current as usize], &raw mut sy.gc);
                         width[current as usize] += 1;
                     }
@@ -994,7 +994,7 @@ pub unsafe fn format_draw(
                             cp = cp.add(1);
                             continue;
                         }
-                        utf8_set(ud, *cp);
+                        utf8_set(&mut *ud, *cp);
                         cp = cp.add(1);
                     }
 

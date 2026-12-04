@@ -669,7 +669,7 @@ unsafe fn window_panes_draw_map(
                 let cell_type = window_panes_border_cell_type(mask);
                 let mut border_gc = *gc;
                 border_gc.attr |= grid_attr::GRID_ATTR_CHARSET;
-                utf8_set(&raw mut border_gc.data, CELL_BORDERS[cell_type as usize]);
+                utf8_set(&mut border_gc.data, CELL_BORDERS[cell_type as usize]);
                 screen_write_cursormove(ctx, xx as i32, yy as i32, 0);
                 screen_write_cell(ctx, &raw const border_gc);
             }

@@ -1783,7 +1783,8 @@ pub unsafe fn tty_check_codeset(tty: *mut tty, gc: *const grid_cell) -> *const g
             (*gc).data.size as usize,
         );
         if c != -1 {
-            utf8_set(&raw mut NEW.data, c as u8);
+            let new_data = &raw mut NEW.data;
+            utf8_set(&mut *new_data, c as u8);
             NEW.attr |= grid_attr::GRID_ATTR_CHARSET;
             return &raw const NEW;
         }

@@ -52,6 +52,18 @@ pub(crate) struct utf8_data {
     pub(crate) width: u8,
 }
 
+/// All zero: no character (size 0 is the end mark of a `utf8_data` array).
+impl Default for utf8_data {
+    fn default() -> Self {
+        Self {
+            data: [0; UTF8_SIZE],
+            have: 0,
+            size: 0,
+            width: 0,
+        }
+    }
+}
+
 impl utf8_data {
     pub(crate) const fn new<const N: usize>(data: [u8; N], have: u8, size: u8, width: u8) -> Self {
         if N >= UTF8_SIZE {
@@ -398,28 +410,34 @@ pub fn utf8_build_one(ch: c_uchar) -> u32 {
     utf8_set_size(1) | utf8_set_width(1) | ch as u32
 }
 
-pub unsafe fn utf8_set(ud: *mut utf8_data, ch: c_uchar) {
-    static EMPTY: utf8_data = utf8_data {
-        data: unsafe { zeroed() },
-        have: 1,
-        size: 1,
-        width: 1,
-    };
-
-    unsafe {
-        memcpy__(ud, &raw const EMPTY);
-        (*ud).data[0] = ch;
-    }
+/// Make `ud` the one byte character `ch` (width 1).
+pub fn utf8_set(ud: &mut utf8_data, ch: c_uchar) {
+    ud.data = [0; UTF8_SIZE];
+    ud.data[0] = ch;
+    ud.have = 1;
+    ud.size = 1;
+    ud.width = 1;
 }
 
-pub unsafe fn utf8_copy(to: *mut utf8_data, from: *const utf8_data) {
-    unsafe {
-        memcpy__(to, from);
-
-        for i in (*to).size..(UTF8_SIZE as u8) {
-            (*to).data[i as usize] = b'\0';
+/// Copy `from` to `to` and clear the bytes after its size.
+pub fn utf8_copy(to: &mut utf8_data, from: &utf8_data) {
+    // One store per 16 bytes, with the bytes after the size masked off: a variable length fill is
+    // a memset call, which is slow for a few bytes. A size of UTF8_SIZE or more clears nothing.
+    let size = from.size as usize;
+    let mask = |keep: usize| {
+        if keep >= 16 {
+            u128::MAX
+        } else {
+            (1u128 << (keep * 8)) - 1
         }
-    }
+    };
+    let (src, _) = from.data.as_chunks::<16>();
+    let (dst, _) = to.data.as_chunks_mut::<16>();
+    dst[0] = (u128::from_le_bytes(src[0]) & mask(size)).to_le_bytes();
+    dst[1] = (u128::from_le_bytes(src[1]) & mask(size.saturating_sub(16))).to_le_bytes();
+    to.have = from.have;
+    to.size = from.size;
+    to.width = from.width;
 }
 
 pub unsafe fn utf8_width(ud: *mut utf8_data, width: *mut i32) -> utf8_state {
@@ -506,8 +524,7 @@ pub fn utf8_has_whitespace(ud: &utf8_data) -> bool {
                 return false;
             }
 
-            // SAFETY: utf8_data is plain bytes, all zero is valid.
-            let mut tmp: utf8_data = unsafe { std::mem::zeroed() };
+            let mut tmp = utf8_data::default();
             tmp.data[..size].copy_from_slice(&data[offset..offset + size]);
             tmp.size = size as u8;
             tmp.have = size as u8;
@@ -623,7 +640,7 @@ pub unsafe fn utf8_strvis(
     flag: vis_flags,
 ) -> usize {
     unsafe {
-        let mut ud: utf8_data = zeroed();
+        let mut ud = utf8_data::default();
         let start = dst;
         let end = src.add(len);
         let mut more: utf8_state;
@@ -671,7 +688,7 @@ pub unsafe fn utf8_strvis(
 
 pub unsafe fn utf8_strvis_(dst: &mut Vec<u8>, mut src: *const u8, len: usize, flag: vis_flags) {
     unsafe {
-        let mut ud: utf8_data = zeroed();
+        let mut ud = utf8_data::default();
         let end = src.add(len);
         let mut more: utf8_state;
 
@@ -745,7 +762,7 @@ pub unsafe fn utf8_stravisx(
 
 pub unsafe fn utf8_isvalid(mut s: *const u8) -> bool {
     unsafe {
-        let mut ud: utf8_data = zeroed();
+        let mut ud = utf8_data::default();
 
         let end = s.add(strlen(s));
         while s < end {
@@ -776,7 +793,7 @@ pub unsafe fn utf8_sanitize(mut src: *const u8) -> *mut u8 {
     unsafe {
         let mut dst: *mut u8 = null_mut();
         let mut n: usize = 0;
-        let mut ud: utf8_data = zeroed();
+        let mut ud = utf8_data::default();
 
         while *src != b'\0' {
             dst = xreallocarray_(dst, n + 1).as_ptr();
@@ -834,7 +851,7 @@ pub unsafe fn utf8_fromcstr(mut src: *const u8) -> *mut utf8_data {
                 }
                 src = src.sub((*dst.add(n)).have as usize);
             }
-            utf8_set(dst.add(n), *src);
+            utf8_set(&mut *dst.add(n), *src);
             n += 1;
             src = src.add(1);
         }
@@ -867,7 +884,7 @@ pub fn utf8_to_string(src: &[utf8_data]) -> String {
 
 pub unsafe fn utf8_cstrwidth(mut s: *const u8) -> u32 {
     unsafe {
-        let mut tmp: utf8_data = zeroed();
+        let mut tmp = utf8_data::default();
 
         let mut width: u32 = 0;
         while *s != b'\0' {
@@ -1015,8 +1032,7 @@ mod tests {
             }
         }
         let ud = |bytes: &[u8]| {
-            // SAFETY: utf8_data is plain bytes, all zero is valid.
-            let mut ud: utf8_data = unsafe { std::mem::zeroed() };
+            let mut ud = utf8_data::default();
             ud.data[..bytes.len()].copy_from_slice(bytes);
             ud.size = bytes.len() as u8;
             ud.have = bytes.len() as u8;
@@ -1124,5 +1140,40 @@ mod tests {
     fn width_entry_splits_at_first_equals() {
         assert_eq!(utf8_parse_width_entry(b"==1"), None);
         assert_eq!(utf8_parse_width_entry(b"U+3d=2"), Some((0x3d..=0x3d, 2)));
+    }
+
+    #[test]
+    fn set_makes_a_one_byte_character() {
+        let mut ud = utf8_data::new(*b"\xe4\xb8\xad", 3, 3, 2);
+        utf8_set(&mut ud, b'x');
+        assert_eq!(ud.initialized_slice(), b"x");
+        assert_eq!((ud.have, ud.size, ud.width), (1, 1, 1));
+        // The old bytes are gone.
+        assert!(ud.data[1..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn copy_clears_the_bytes_after_the_size() {
+        let from = utf8_data::new(*b"\xe4\xb8\xad", 3, 3, 2);
+        let mut to = utf8_data::new(*b"abcdefgh", 8, 8, 1);
+        utf8_copy(&mut to, &from);
+        assert_eq!(to.initialized_slice(), from.initialized_slice());
+        assert_eq!((to.have, to.size, to.width), (3, 3, 2));
+        assert!(to.data[3..].iter().all(|&b| b == 0));
+        // A size of 32 or more has nothing to clear.
+        let full = utf8_data {
+            data: [b'z'; UTF8_SIZE],
+            size: UTF8_SIZE as u8,
+            ..Default::default()
+        };
+        utf8_copy(&mut to, &full);
+        assert_eq!(to.data, [b'z'; UTF8_SIZE]);
+    }
+
+    #[test]
+    fn default_is_the_empty_character() {
+        let ud = utf8_data::default();
+        assert_eq!((ud.have, ud.size, ud.width), (0, 0, 0));
+        assert_eq!(ud.data, [0; UTF8_SIZE]);
     }
 }

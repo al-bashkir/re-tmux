@@ -631,7 +631,7 @@ pub unsafe fn screen_write_putc(ctx: *mut screen_write_ctx, gcp: *const grid_cel
         let mut gc: grid_cell = zeroed();
         memcpy__(&raw mut gc, gcp);
 
-        utf8_set(&raw mut gc.data, ch);
+        utf8_set(&mut gc.data, ch);
         screen_write_cell(ctx, &raw mut gc);
     }
 }
@@ -758,7 +758,7 @@ pub unsafe fn screen_write_text_(
 
             // Print the line.
             for i in idx..end {
-                utf8_copy(&raw mut gc.data, text.add(i));
+                utf8_copy(&mut gc.data, &*text.add(i));
                 screen_write_cell(ctx, &gc);
             }
 
@@ -949,27 +949,27 @@ unsafe fn screen_write_box_border_set(lines: box_lines, cell_type: cell_type, gc
             box_lines::BOX_LINES_NONE => (),
             box_lines::BOX_LINES_DOUBLE => {
                 (*gc).attr &= !grid_attr::GRID_ATTR_CHARSET;
-                utf8_copy(&raw mut (*gc).data, tty_acs_double_borders(cell_type));
+                utf8_copy(&mut (*gc).data, tty_acs_double_borders(cell_type));
             }
             box_lines::BOX_LINES_HEAVY => {
                 (*gc).attr &= !grid_attr::GRID_ATTR_CHARSET;
-                utf8_copy(&raw mut (*gc).data, tty_acs_heavy_borders(cell_type));
+                utf8_copy(&mut (*gc).data, tty_acs_heavy_borders(cell_type));
             }
             box_lines::BOX_LINES_ROUNDED => {
                 (*gc).attr &= !grid_attr::GRID_ATTR_CHARSET;
-                utf8_copy(&raw mut (*gc).data, tty_acs_rounded_borders(cell_type));
+                utf8_copy(&mut (*gc).data, tty_acs_rounded_borders(cell_type));
             }
             box_lines::BOX_LINES_SIMPLE => {
                 (*gc).attr &= !grid_attr::GRID_ATTR_CHARSET;
-                utf8_set(&raw mut (*gc).data, SIMPLE_BORDERS[cell_type as usize]);
+                utf8_set(&mut (*gc).data, SIMPLE_BORDERS[cell_type as usize]);
             }
             box_lines::BOX_LINES_PADDED => {
                 (*gc).attr &= !grid_attr::GRID_ATTR_CHARSET;
-                utf8_set(&raw mut (*gc).data, PADDED_BORDERS[cell_type as usize]);
+                utf8_set(&mut (*gc).data, PADDED_BORDERS[cell_type as usize]);
             }
             box_lines::BOX_LINES_SINGLE | box_lines::BOX_LINES_DEFAULT => {
                 (*gc).attr |= grid_attr::GRID_ATTR_CHARSET;
-                utf8_set(&raw mut (*gc).data, CELL_BORDERS[cell_type as usize]);
+                utf8_set(&mut (*gc).data, CELL_BORDERS[cell_type as usize]);
             }
         }
     }
@@ -1504,7 +1504,7 @@ pub unsafe fn screen_write_alignmenttest(ctx: *mut screen_write_ctx) {
         let mut gc: grid_cell = zeroed();
 
         memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
-        utf8_set(&raw mut gc.data, b'E');
+        utf8_set(&mut gc.data, b'E');
 
         #[cfg(feature = "sixel")]
         {
@@ -3102,7 +3102,7 @@ pub unsafe fn screen_write_cell(ctx: *mut screen_write_ctx, gc: *const grid_cell
 
         // Otherwise this is a wide character or tab partly obscured. Write spaces in the visible
         // regions.
-        utf8_set(&raw mut tmp_gc.data, b' ');
+        utf8_set(&mut tmp_gc.data, b' ');
         for (cx, nx) in ranges {
             for n in 0..nx {
                 ttyctx.ocx = cx + n;
@@ -3532,7 +3532,7 @@ mod tests {
             s.grid = grid_create(sx, 1, 0);
             for (x, ch) in text.iter().enumerate() {
                 let mut gc: grid_cell = GRID_DEFAULT_CELL;
-                utf8_set(&raw mut gc.data, *ch);
+                utf8_set(&mut gc.data, *ch);
                 grid_set_cell(s.grid, x as u32, 0, &gc);
             }
             s

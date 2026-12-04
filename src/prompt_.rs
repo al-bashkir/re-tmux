@@ -284,7 +284,7 @@ fn item(b: u8) -> utf8_data {
     // SAFETY: utf8_set writes the whole item.
     unsafe {
         let mut ud: utf8_data = zeroed();
-        utf8_set(&raw mut ud, b);
+        utf8_set(&mut ud, b);
         ud
     }
 }
@@ -1468,7 +1468,7 @@ unsafe fn prompt_redraw_character(
             gc.data.have = 2;
             gc.data.width = 2;
         } else {
-            utf8_copy(&raw mut gc.data, ud);
+            utf8_copy(&mut gc.data, ud);
         }
         screen_write_cell(ctx, gc);
         true
@@ -1529,7 +1529,7 @@ unsafe fn prompt_draw_complete(
             if width + u32::from(ud.width) > avail {
                 break;
             }
-            utf8_copy(&raw mut gc.data, &ud);
+            utf8_copy(&mut gc.data, &ud);
             screen_write_cell(ctx, &gc);
             width += u32::from(ud.width);
         }

@@ -634,7 +634,7 @@ pub unsafe fn style_set_scrollbar_style_from_option(sb_style: *mut style, oo: *m
         if (*sb_style).pad < 0 {
             (*sb_style).pad = PANE_SCROLLBARS_DEFAULT_PADDING;
         }
-        utf8_set(&raw mut (*sb_style).gc.data, PANE_SCROLLBARS_CHARACTER);
+        utf8_set(&mut (*sb_style).gc.data, PANE_SCROLLBARS_CHARACTER);
     }
 }
 

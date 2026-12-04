@@ -941,7 +941,7 @@ unsafe fn input_stop_utf8(ictx: *mut input_ctx) {
         let sctx = &raw mut (*ictx).ctx;
 
         if (*ictx).utf8started != 0 {
-            utf8_copy(&raw mut (*ictx).cell.cell.data, &REPLACEMENT_CHARACTER);
+            utf8_copy(&mut (*ictx).cell.cell.data, &REPLACEMENT_CHARACTER);
             screen_write_collect_add(sctx, &raw mut (*ictx).cell.cell);
         }
         (*ictx).utf8started = 0;
@@ -1436,10 +1436,10 @@ unsafe fn input_print(ictx: *mut input_ctx) -> i32 {
             (*ictx).cell.cell.attr &= !grid_attr::GRID_ATTR_CHARSET;
         }
 
-        utf8_set(&raw mut (*ictx).cell.cell.data, (*ictx).ch as u8);
+        utf8_set(&mut (*ictx).cell.cell.data, (*ictx).ch as u8);
         screen_write_collect_add(sctx, &(*ictx).cell.cell);
 
-        utf8_copy(&raw mut (*ictx).last, &raw mut (*ictx).cell.cell.data);
+        utf8_copy(&mut (*ictx).last, &(*ictx).cell.cell.data);
         (*ictx).flags |= input_flags::INPUT_LAST;
 
         (*ictx).cell.cell.attr &= !grid_attr::GRID_ATTR_CHARSET;
@@ -1976,7 +1976,7 @@ unsafe fn input_csi_dispatch(ictx: *mut input_ctx) -> i32 {
                         } else {
                             (*ictx).cell.cell.attr &= !grid_attr::GRID_ATTR_CHARSET;
                         }
-                        utf8_copy(&raw mut (*ictx).cell.cell.data, &raw const (*ictx).last);
+                        utf8_copy(&mut (*ictx).cell.cell.data, &(*ictx).last);
                         for _ in 0..n {
                             screen_write_collect_add(sctx, &raw const (*ictx).cell.cell);
                         }
@@ -2951,10 +2951,10 @@ unsafe fn input_top_bit_set(ictx: *mut input_ctx) -> i32 {
 
         // log_debug!("input_top_bit_set {} '%*s' (width {})", (*ud).size, (int)(*ud).size, (*ud).data, (*ud).width);
 
-        utf8_copy(&raw mut (*ictx).cell.cell.data, ud);
+        utf8_copy(&mut (*ictx).cell.cell.data, &*ud);
         screen_write_collect_add(sctx, &raw mut (*ictx).cell.cell);
 
-        utf8_copy(&raw mut (*ictx).last, &raw mut (*ictx).cell.cell.data);
+        utf8_copy(&mut (*ictx).last, &(*ictx).cell.cell.data);
         (*ictx).flags |= input_flags::INPUT_LAST;
 
         0

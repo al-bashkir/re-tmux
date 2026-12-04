@@ -136,7 +136,7 @@ fn fuzzy_decode_one(bytes: &[u8]) -> (utf8_data, usize) {
                 return (ud, used);
             }
         }
-        utf8_set(&raw mut ud, first);
+        utf8_set(&mut ud, first);
     }
     (ud, 1)
 }
@@ -183,7 +183,7 @@ fn fuzzy_ascii(ch: u8) -> utf8_data {
     // SAFETY: utf8_data is plain data and utf8_set fills it.
     unsafe {
         let mut ud: utf8_data = zeroed();
-        utf8_set(&raw mut ud, ch);
+        utf8_set(&mut ud, ch);
         ud
     }
 }
