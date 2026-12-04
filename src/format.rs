@@ -4038,51 +4038,47 @@ pub unsafe fn format_free(ft: *mut format_tree) {
     }
 }
 
-pub unsafe fn format_log_debug_cb(key: &str, value: &str, prefix: *mut u8) {
-    unsafe {
-        log_debug!("{}: {}={}", _s(prefix), key, value);
-    }
-}
-
 pub unsafe fn format_log_debug(ft: *mut format_tree, prefix: *const u8) {
     unsafe {
         if log_get_level() == 0 {
             return;
         }
-        format_each(ft, format_log_debug_cb, prefix.cast_mut());
+        format_each(ft, |key, value| {
+            log_debug!(
+                "{}: {}={}",
+                _s(prefix),
+                String::from_utf8_lossy(key),
+                String::from_utf8_lossy(value)
+            );
+        });
     }
 }
 
-pub unsafe fn format_each<T>(ft: *mut format_tree, cb: unsafe fn(&str, &str, *mut T), arg: *mut T) {
+/// Call `cb` with the key and the value of each format of `ft`: the table formats that have a
+/// value, then the formats of the tree. They are bytes: a value need not be valid UTF-8.
+pub unsafe fn format_each(ft: *mut format_tree, mut cb: impl FnMut(&[u8], &[u8])) {
     unsafe {
         for fte in FORMAT_TABLE {
-            let value = (fte.cb)(ft);
-            match value {
-                format_table_type::None => continue,
-                format_table_type::Time(tv) => {
-                    let s = format!("{}", tv.tv_sec);
-                    cb(fte.key, &s, arg);
-                }
-                format_table_type::String(string) => {
-                    cb(fte.key, &string, arg);
-                }
-                format_table_type::Bytes(bytes) => {
-                    cb(fte.key, &String::from_utf8_lossy(&bytes), arg);
-                }
+            let key = fte.key.as_bytes();
+            match (fte.cb)(ft) {
+                format_table_type::None => {}
+                format_table_type::Time(tv) => cb(key, tv.tv_sec.to_string().as_bytes()),
+                format_table_type::String(string) => cb(key, string.as_bytes()),
+                format_table_type::Bytes(bytes) => cb(key, &bytes),
             }
         }
 
         for fe in rb_foreach(&raw mut (*ft).tree).map(NonNull::as_ptr) {
+            let key = cstr_bytes((*fe).key).unwrap_or_default();
             if (*fe).time != 0 {
-                let s = format!("{}", (*fe).time);
-                cb(&cstr_to_str((*fe).key), &s, arg);
+                cb(key, (*fe).time.to_string().as_bytes());
             } else {
                 if let Some(fe_cb) = (*fe).cb
                     && (*fe).value.is_null()
                 {
                     (*fe).value = fe_cb(ft).into_c_string();
                 }
-                cb(&cstr_to_str((*fe).key), &cstr_to_str((*fe).value), arg);
+                cb(key, cstr_bytes((*fe).value).unwrap_or_default());
             }
         }
     }

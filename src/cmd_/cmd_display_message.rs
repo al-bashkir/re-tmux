@@ -38,12 +38,6 @@ pub static CMD_DISPLAY_MESSAGE_ENTRY: cmd_entry = cmd_entry {
     source: cmd_entry_flag::zeroed(),
 };
 
-unsafe fn cmd_display_message_each(key: &str, value: &str, item: *mut cmdq_item) {
-    unsafe {
-        cmdq_print!(item, "{}={}", key, value);
-    }
-}
-
 unsafe fn cmd_display_message_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
     unsafe {
         let args = cmd_get_args(self_);
@@ -127,7 +121,10 @@ unsafe fn cmd_display_message_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd
         format_defaults(ft, c, NonNull::new(s), NonNull::new(wl), NonNull::new(wp));
 
         if args_has(args, 'a') && !jflag {
-            format_each(ft, cmd_display_message_each, item);
+            format_each(ft, |key, value| {
+                let (key, value) = (String::from_utf8_lossy(key), String::from_utf8_lossy(value));
+                cmdq_print!(item, "{}={}", key, value);
+            });
             format_free(ft);
             return cmd_retval::CMD_RETURN_NORMAL;
         }
