@@ -72,6 +72,7 @@ pub mod cmd_select_pane;
 pub mod cmd_select_window;
 pub mod cmd_send_keys;
 pub mod cmd_server_access;
+pub mod cmd_set_agent_state;
 pub mod cmd_set_buffer;
 pub mod cmd_set_environment;
 pub mod cmd_set_option;
@@ -150,6 +151,7 @@ use cmd_select_window::CMD_SELECT_WINDOW_ENTRY;
 use cmd_send_keys::CMD_SEND_KEYS_ENTRY;
 use cmd_send_keys::CMD_SEND_PREFIX_ENTRY;
 use cmd_server_access::CMD_SERVER_ACCESS_ENTRY;
+use cmd_set_agent_state::CMD_SET_AGENT_STATE_ENTRY;
 use cmd_set_buffer::CMD_DELETE_BUFFER_ENTRY;
 use cmd_set_buffer::CMD_SET_BUFFER_ENTRY;
 use cmd_set_environment::CMD_SET_ENVIRONMENT_ENTRY;
@@ -170,7 +172,7 @@ use cmd_switch_client::CMD_SWITCH_CLIENT_ENTRY;
 use cmd_unbind_key::CMD_UNBIND_KEY_ENTRY;
 use cmd_wait_for::CMD_WAIT_FOR_ENTRY;
 
-pub static CMD_TABLE: [&cmd_entry; 92] = [
+pub static CMD_TABLE: [&cmd_entry; 93] = [
     &CMD_ATTACH_SESSION_ENTRY,
     &CMD_BIND_KEY_ENTRY,
     &CMD_BREAK_PANE_ENTRY,
@@ -240,6 +242,7 @@ pub static CMD_TABLE: [&cmd_entry; 92] = [
     &CMD_SEND_KEYS_ENTRY,
     &CMD_SEND_PREFIX_ENTRY,
     &CMD_SERVER_ACCESS_ENTRY,
+    &CMD_SET_AGENT_STATE_ENTRY,
     &CMD_SET_BUFFER_ENTRY,
     &CMD_SET_ENVIRONMENT_ENTRY,
     &CMD_SET_HOOK_ENTRY,
