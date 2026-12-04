@@ -158,18 +158,12 @@ pub unsafe fn menu_add_item(
 
         let cmd: *const u8 = item.as_ref().unwrap().command.as_ptr();
         let s1: *mut u8 = if !cmd.is_null() {
-            if !fs.is_null() {
-                format_single_from_state(qitem, &cstr_to_str(cmd), c, fs)
+            let (s, wl, wp) = if fs.is_null() {
+                (null_mut(), null_mut(), null_mut())
             } else {
-                format_single(
-                    qitem,
-                    &cstr_to_str(cmd),
-                    c,
-                    null_mut(),
-                    null_mut(),
-                    null_mut(),
-                )
-            }
+                ((*fs).s, (*fs).wl, (*fs).wp)
+            };
+            format_single_cstr(qitem, cmd, c, s, wl, wp)
         } else {
             null_mut()
         };
