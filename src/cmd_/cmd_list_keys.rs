@@ -219,7 +219,7 @@ unsafe fn cmd_list_keys_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
             if single && !tc.is_null() && !(*tc).flags.intersects(client_flag::CONTROL) {
                 status_message_set!(tc, -1, 1, false, false, "{}", _s(line));
             } else if *line != b'\0' {
-                cmdq_print!(item, "{}", _s(line));
+                cmdq_print_bytes(item, CStr::from_ptr(line.cast()).to_bytes());
             }
             free_(line);
         }

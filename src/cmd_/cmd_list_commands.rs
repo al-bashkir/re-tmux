@@ -51,7 +51,7 @@ unsafe fn cmd_list_single_command(
 
         let line = format_expand(ft, template);
         if *line != b'\0' {
-            cmdq_print!(item, "{}", _s(line));
+            cmdq_print_bytes(item, CStr::from_ptr(line.cast()).to_bytes());
         }
         free_(line);
     }

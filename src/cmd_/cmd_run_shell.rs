@@ -72,7 +72,7 @@ pub unsafe fn cmd_run_shell_print(job: *mut job, msg: *const u8) {
         }
         if wp.is_null() {
             if !(*cdata).item.is_null() {
-                cmdq_print!((*cdata).item, "{}", _s(msg));
+                cmdq_print_bytes((*cdata).item, CStr::from_ptr(msg.cast()).to_bytes());
                 return;
             }
             if !(*cdata).client.is_null() && !(*(*cdata).client).session.is_null() {
