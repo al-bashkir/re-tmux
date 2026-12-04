@@ -572,11 +572,8 @@ unsafe fn window_customize_build_option(
         format_add!(ft, "option_scope", "{}", _s(text));
         free_(text);
 
-        if !oe.is_null() && !(*oe).unit.is_null() {
-            format_add!(ft, "option_unit", "{}", _s((*oe).unit));
-        } else {
-            format_add!(ft, "option_unit", "{}", "");
-        }
+        let unit = if oe.is_null() { None } else { (*oe).unit };
+        format_add!(ft, "option_unit", "{}", unit.unwrap_or(""));
 
         let monitor = if is_monitor {
             hooks_monitor_to_string(o)
@@ -1222,8 +1219,8 @@ unsafe fn window_customize_draw_option(
         let cy = (*s).cy;
 
         let mut gc: grid_cell = zeroed();
-        let mut space: *const u8 = c!("");
-        let mut unit: *const u8 = c!("");
+        let mut space = "";
+        let mut unit = "";
 
         let expanded: *mut u8;
         let mut value: *mut u8 = null_mut();
@@ -1249,34 +1246,22 @@ unsafe fn window_customize_draw_option(
             let is_monitor = !options_get_monitor_data(o).is_null();
             let is_user_hook = name_str.starts_with('@') && hooks_is_event(&name_str);
 
-            if !oe.is_null() && !(*oe).unit.is_null() {
-                space = c!(" ");
-                unit = (*oe).unit;
+            if !oe.is_null()
+                && let Some(entry_unit) = (*oe).unit
+            {
+                space = " ";
+                unit = entry_unit;
             }
             ft = format_create_from_state(null_mut(), null_mut(), &raw mut fs);
 
-            let mut text = if oe.is_null() || (*oe).text.is_null() {
-                if is_monitor {
-                    c!("This hook runs when a monitor changes.")
-                } else if is_user_hook {
-                    c!("This hook doesn't have a description.")
-                } else {
-                    c!("This option doesn't have a description.")
-                }
-            } else {
-                (*oe).text
+            let mut text = match if oe.is_null() { None } else { (*oe).text } {
+                Some(text) => text,
+                None if is_monitor => "This hook runs when a monitor changes.",
+                None if is_user_hook => "This hook doesn't have a description.",
+                None => "This option doesn't have a description.",
             };
 
-            if !screen_write_text!(
-                ctx,
-                cx,
-                sx,
-                sy,
-                0,
-                &raw const GRID_DEFAULT_CELL,
-                "{}",
-                _s(text),
-            ) {
+            if !screen_write_text!(ctx, cx, sx, sy, 0, &raw const GRID_DEFAULT_CELL, "{}", text,) {
                 break 'out;
             }
             screen_write_cursormove(ctx, cx as i32, (*s).cy as i32 + 1, 0); // skip line
@@ -1298,17 +1283,17 @@ unsafe fn window_customize_draw_option(
                 }
             } else {
                 if oe.is_null() {
-                    text = c!("user");
+                    text = "user";
                 } else if ((*oe).scope & (OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE))
                     == (OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE)
                 {
-                    text = c!("window and pane");
+                    text = "window and pane";
                 } else if (*oe).scope & OPTIONS_TABLE_WINDOW != 0 {
-                    text = c!("window");
+                    text = "window";
                 } else if (*oe).scope & OPTIONS_TABLE_SESSION != 0 {
-                    text = c!("session");
+                    text = "session";
                 } else {
-                    text = c!("server");
+                    text = "server";
                 }
                 if is_user_hook {
                     if !screen_write_text!(
@@ -1330,7 +1315,7 @@ unsafe fn window_customize_draw_option(
                     0,
                     &raw const GRID_DEFAULT_CELL,
                     "This is a {} {}.",
-                    _s(text),
+                    text,
                     if is_hook { "hook" } else { "option" },
                 ) {
                     break 'out;
@@ -1418,7 +1403,7 @@ unsafe fn window_customize_draw_option(
                 } else {
                     "Option value: "
                 },
-                format_args!("{}{}{}", _s(value), _s(space), _s(unit)),
+                format_args!("{}{}{}", _s(value), space, unit),
             ) {
                 break 'out;
             }
@@ -1535,7 +1520,7 @@ unsafe fn window_customize_draw_option(
                     sy - ((*s).cy - cy),
                     0,
                     "The default is: ",
-                    format_args!("{}{}{}", _s(default_value), _s(space), _s(unit)),
+                    format_args!("{}{}{}", _s(default_value), space, unit),
                 )
             {
                 break 'out;
@@ -1571,7 +1556,7 @@ unsafe fn window_customize_draw_option(
                         sy - ((*s).cy - cy),
                         0,
                         &format!("Window value (from window {}): ", (*fs.wl).idx),
-                        format_args!("{}{}{}", _s(value), _s(space), _s(unit)),
+                        format_args!("{}{}{}", _s(value), space, unit),
                     ) {
                         break 'out;
                     }
@@ -1588,7 +1573,7 @@ unsafe fn window_customize_draw_option(
                         sy - ((*s).cy - cy),
                         0,
                         "Global value: ",
-                        format_args!("{}{}{}", _s(value), _s(space), _s(unit)),
+                        format_args!("{}{}{}", _s(value), space, unit),
                     ) {
                         break 'out;
                     }

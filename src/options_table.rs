@@ -218,12 +218,11 @@ pub const OPTIONS_TABLE_STATUS_FORMAT3: &str = concat!(
     "}"
 );
 
-// The text of a hook as a C string. Unlike c!, it takes concat! as well.
+// The text of a hook. Unlike a plain literal, it takes concat! as well.
 macro_rules! options_table_hook_text {
-    ($text:expr) => {{
-        const S: &::core::ffi::CStr = $crate::cstring_concat!($text);
-        S.as_ptr().cast::<u8>()
-    }};
+    ($text:expr) => {
+        Some(concat!($text))
+    };
 }
 
 // Helpers for hook options.
@@ -235,7 +234,7 @@ macro_rules! options_table_hook {
             scope: OPTIONS_TABLE_SESSION,
             flags: OPTIONS_TABLE_IS_ARRAY | OPTIONS_TABLE_IS_HOOK,
             default_str: Some($default_value),
-            separator: c!(""),
+            separator: Some(""),
             text: options_table_hook_text!($hook_text),
             ..options_table_entry::const_default()
         }
@@ -250,7 +249,7 @@ macro_rules! options_table_pane_hook {
             scope: OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE,
             flags: OPTIONS_TABLE_IS_ARRAY | OPTIONS_TABLE_IS_HOOK,
             default_str: Some($default_value),
-            separator: c!(""),
+            separator: Some(""),
             text: options_table_hook_text!($hook_text),
             ..options_table_entry::const_default()
         }
@@ -265,7 +264,7 @@ macro_rules! options_table_window_hook {
             scope: OPTIONS_TABLE_WINDOW,
             flags: OPTIONS_TABLE_IS_ARRAY | OPTIONS_TABLE_IS_HOOK,
             default_str: Some($default_value),
-            separator: c!(""),
+            separator: Some(""),
             text: options_table_hook_text!($hook_text),
             ..options_table_entry::const_default()
         }
@@ -288,7 +287,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_KEY,
         scope: OPTIONS_TABLE_SERVER,
         default_num: b'\x7f' as i64,
-        text: c!("The key to send for backspace."),
+        text: Some("The key to send for backspace."),
         choices: &[],
         ..options_table_entry::const_default()
     },
@@ -299,8 +298,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         minimum: 1,
         maximum: i32::MAX as u32,
         default_num: 50,
-        text: c!(
-            "The maximum number of automatic buffers. When this is reached, the oldest buffer is deleted."
+        text: Some(
+            "The maximum number of automatic buffers. When this is reached, the oldest buffer is deleted.",
         ),
         choices: &[],
         ..options_table_entry::const_default()
@@ -310,8 +309,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_FLAG,
         scope: OPTIONS_TABLE_SERVER,
         default_num: 1,
-        text: c!(
-            "Whether to use the alternate screen and clear it when a client is attached. When disabled, tmux does not enter the alternate screen on attach so terminal content before tmux remains in scrollback."
+        text: Some(
+            "Whether to use the alternate screen and clear it when a client is attached. When disabled, tmux does not enter the alternate screen on attach so terminal content before tmux remains in scrollback.",
         ),
         ..options_table_entry::const_default()
     },
@@ -323,9 +322,9 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         default_str: Some(
             "split-pane=split-window,splitp=split-window,server-info=show-messages -JT,info=show-messages -JT,choose-window=choose-tree -w,choose-session=choose-tree -s",
         ),
-        separator: c!(","),
-        text: c!(
-            "Array of command aliases. Each entry is an alias and a command separated by '='."
+        separator: Some(","),
+        text: Some(
+            "Array of command aliases. Each entry is an alias and a command separated by '='.",
         ),
         ..options_table_entry::const_default()
     },
@@ -335,8 +334,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SERVER,
         flags: OPTIONS_TABLE_IS_ARRAY,
         default_str: Some(""),
-        separator: c!(","),
-        text: c!("Array of override widths for Unicode codepoints."),
+        separator: Some(","),
+        text: Some("Array of override widths for Unicode codepoints."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -344,7 +343,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_SERVER,
         default_str: Some(""),
-        text: c!("Shell command run when text is copied. If empty, no command is run."),
+        text: Some("Shell command run when text is copied. If empty, no command is run."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -353,7 +352,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE,
         flags: OPTIONS_TABLE_IS_COLOUR,
         default_str: Some(""),
-        text: c!("Colour of the cursor."),
+        text: Some("Colour of the cursor."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -362,7 +361,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE,
         choices: &OPTIONS_TABLE_CURSOR_STYLE_LIST,
         default_num: 0,
-        text: c!("Style of the cursor."),
+        text: Some("Style of the cursor."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -370,7 +369,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_COMMAND,
         scope: OPTIONS_TABLE_SERVER,
         default_str: Some("new-session"),
-        text: c!("Default command to run when tmux is run without a command."),
+        text: Some("Default command to run when tmux is run without a command."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -378,7 +377,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_SERVER,
         default_str: Some(TMUX_TERM),
-        text: c!("Default for the 'TERM' environment variable."),
+        text: Some("Default for the 'TERM' environment variable."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -386,7 +385,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_SERVER,
         default_str: Some(_PATH_VI),
-        text: c!("Editor run to edit files."),
+        text: Some("Editor run to edit files."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -396,8 +395,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         minimum: 0,
         maximum: i32::MAX as u32,
         default_num: 10,
-        unit: c!("milliseconds"),
-        text: c!("Time to wait before assuming a key is Escape."),
+        unit: Some("milliseconds"),
+        text: Some("Time to wait before assuming a key is Escape."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -405,7 +404,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_FLAG,
         scope: OPTIONS_TABLE_SERVER,
         default_num: 1,
-        text: c!("Whether the server should exit if there are no sessions."),
+        text: Some("Whether the server should exit if there are no sessions."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -413,7 +412,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_FLAG,
         scope: OPTIONS_TABLE_SERVER,
         default_num: 0,
-        text: c!("Whether the server should exit if there are no attached clients."),
+        text: Some("Whether the server should exit if there are no attached clients."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -422,7 +421,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SERVER,
         choices: &OPTIONS_TABLE_EXTENDED_KEYS_LIST,
         default_num: 0,
-        text: c!("Whether to request extended key sequences from terminals that support it."),
+        text: Some("Whether to request extended key sequences from terminals that support it."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -431,7 +430,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SERVER,
         choices: &OPTIONS_TABLE_EXTENDED_KEYS_FORMAT_LIST,
         default_num: 1,
-        text: c!("The format of emitted extended key sequences."),
+        text: Some("The format of emitted extended key sequences."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -439,7 +438,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_FLAG,
         scope: OPTIONS_TABLE_SERVER,
         default_num: 0,
-        text: c!("Whether to send focus events to applications."),
+        text: Some("Whether to send focus events to applications."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -448,8 +447,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SERVER,
         choices: &OPTIONS_TABLE_GET_CLIPBOARD_LIST,
         default_num: 1,
-        text: c!(
-            "When an application requests the clipboard, whether to ignore the request ('off'); respond with the newest buffer ('buffer'); request the clipboard from the most recently used terminal ('request'); or to request the clipboard, create a buffer, and send it to the application ('both')."
+        text: Some(
+            "When an application requests the clipboard, whether to ignore the request ('off'); respond with the newest buffer ('buffer'); request the clipboard from the most recently used terminal ('request'); or to request the clipboard, create a buffer, and send it to the application ('both').",
         ),
         ..options_table_entry::const_default()
     },
@@ -458,8 +457,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_SERVER,
         default_str: Some(""),
-        text: c!(
-            "Location of the command prompt history file. Empty does not write a history file."
+        text: Some(
+            "Location of the command prompt history file. Empty does not write a history file.",
         ),
         ..options_table_entry::const_default()
     },
@@ -470,7 +469,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         minimum: INPUT_BUF_DEFAULT_SIZE as u32,
         maximum: u32::MAX,
         default_num: INPUT_BUF_DEFAULT_SIZE as i64,
-        text: c!("Number of bytes accepted in a single input before dropping."),
+        text: Some("Number of bytes accepted in a single input before dropping."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -479,8 +478,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW,
         flags: OPTIONS_TABLE_IS_STYLE,
         default_str: Some("bg=themedarkgrey,fg=themewhite"),
-        separator: c!(","),
-        text: c!("Default style of menu."),
+        separator: Some(","),
+        text: Some("Default style of menu."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -489,8 +488,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW,
         flags: OPTIONS_TABLE_IS_STYLE,
         default_str: Some("bg=themeyellow,fg=themeblack"),
-        separator: c!(","),
-        text: c!("Default style of selected menu item."),
+        separator: Some(","),
+        text: Some("Default style of selected menu item."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -499,8 +498,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW,
         default_str: Some("bg=themedarkgrey,fg=themelightgrey"),
         flags: OPTIONS_TABLE_IS_STYLE,
-        separator: c!(","),
-        text: c!("Default style of menu borders."),
+        separator: Some(","),
+        text: Some("Default style of menu borders."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -509,8 +508,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW,
         choices: &OPTIONS_TABLE_POPUP_BORDER_LINES_LIST,
         default_num: box_lines::BOX_LINES_SINGLE as i64,
-        text: c!(
-            "Type of characters used to draw menu border lines. Some of these are only supported on terminals with UTF-8 support."
+        text: Some(
+            "Type of characters used to draw menu border lines. Some of these are only supported on terminals with UTF-8 support.",
         ),
         ..options_table_entry::const_default()
     },
@@ -521,7 +520,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         minimum: 0,
         maximum: i32::MAX as u32,
         default_num: 1000,
-        text: c!("Maximum number of server messages to keep."),
+        text: Some("Maximum number of server messages to keep."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -531,9 +530,9 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         minimum: 0,
         maximum: i32::MAX as u32,
         default_num: 0,
-        unit: c!("milliseconds"),
-        text: c!(
-            "The timeout for the prefix key if no subsequent key is pressed. Zero means disabled."
+        unit: Some("milliseconds"),
+        text: Some(
+            "The timeout for the prefix key if no subsequent key is pressed. Zero means disabled.",
         ),
         ..options_table_entry::const_default()
     },
@@ -544,7 +543,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         minimum: 0,
         maximum: i32::MAX as u32,
         default_num: 100,
-        text: c!("Maximum number of commands to keep in history."),
+        text: Some("Maximum number of commands to keep in history."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -553,8 +552,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SERVER,
         choices: &OPTIONS_TABLE_SET_CLIPBOARD_LIST,
         default_num: 1,
-        text: c!(
-            "Whether to attempt to set the system clipboard ('on' or 'external') and whether to allow applications to create paste buffers with an escape sequence ('on' only)."
+        text: Some(
+            "Whether to attempt to set the system clipboard ('on' or 'external') and whether to allow applications to create paste buffers with an escape sequence ('on' only).",
         ),
         ..options_table_entry::const_default()
     },
@@ -564,8 +563,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SERVER,
         flags: OPTIONS_TABLE_IS_ARRAY,
         default_str: Some("linux*:AX@"),
-        separator: c!(","),
-        text: c!("List of terminal capabilities overrides."),
+        separator: Some(","),
+        text: Some("List of terminal capabilities overrides."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -576,8 +575,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         default_str: Some(
             "xterm*:clipboard:ccolour:cstyle:focus:title,screen*:title,rxvt*:ignorefkeys",
         ),
-        separator: c!(","),
-        text: c!("List of terminal features, used if they cannot be automatically detected."),
+        separator: Some(","),
+        text: Some("List of terminal features, used if they cannot be automatically detected."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -586,8 +585,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SERVER,
         choices: &OPTIONS_TABLE_THEME_LIST,
         default_num: 0,
-        text: c!(
-            "Whether tmux should detect the terminal theme, use terminal ANSI colours, or force the light or dark theme."
+        text: Some(
+            "Whether tmux should detect the terminal theme, use terminal ANSI colours, or force the light or dark theme.",
         ),
         ..options_table_entry::const_default()
     },
@@ -596,7 +595,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SERVER,
         flags: OPTIONS_TABLE_IS_COLOUR,
         default_str: Some("#{?#{e|>=:#{client_colours},256},gray5,black}"),
-        text: c!("Dark theme colour for black."),
+        text: Some("Dark theme colour for black."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -604,7 +603,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SERVER,
         flags: OPTIONS_TABLE_IS_COLOUR,
         default_str: Some("#{?#{e|>=:#{client_colours},256},gray90,white}"),
-        text: c!("Dark theme colour for white."),
+        text: Some("Dark theme colour for white."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -612,7 +611,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SERVER,
         flags: OPTIONS_TABLE_IS_COLOUR,
         default_str: Some("#{?#{e|>=:#{client_colours},256},gray70,white}"),
-        text: c!("Dark theme colour for light grey."),
+        text: Some("Dark theme colour for light grey."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -620,7 +619,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SERVER,
         flags: OPTIONS_TABLE_IS_COLOUR,
         default_str: Some("#{?#{e|>=:#{client_colours},256},gray15,black}"),
-        text: c!("Dark theme colour for dark grey."),
+        text: Some("Dark theme colour for dark grey."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -628,7 +627,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SERVER,
         flags: OPTIONS_TABLE_IS_COLOUR,
         default_str: Some("#{?#{e|>=:#{client_colours},256},yellowgreen,green}"),
-        text: c!("Dark theme colour for green."),
+        text: Some("Dark theme colour for green."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -636,7 +635,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SERVER,
         flags: OPTIONS_TABLE_IS_COLOUR,
         default_str: Some("#{?#{e|>=:#{client_colours},256},darkgoldenrod,yellow}"),
-        text: c!("Dark theme colour for yellow."),
+        text: Some("Dark theme colour for yellow."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -644,7 +643,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SERVER,
         flags: OPTIONS_TABLE_IS_COLOUR,
         default_str: Some("#{?#{e|>=:#{client_colours},256},indianred,red}"),
-        text: c!("Dark theme colour for red."),
+        text: Some("Dark theme colour for red."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -652,7 +651,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SERVER,
         flags: OPTIONS_TABLE_IS_COLOUR,
         default_str: Some("#{?#{e|>=:#{client_colours},256},skyblue3,blue}"),
-        text: c!("Dark theme colour for blue."),
+        text: Some("Dark theme colour for blue."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -660,7 +659,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SERVER,
         flags: OPTIONS_TABLE_IS_COLOUR,
         default_str: Some("#{?#{e|>=:#{client_colours},256},cadetblue,cyan}"),
-        text: c!("Dark theme colour for cyan."),
+        text: Some("Dark theme colour for cyan."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -668,7 +667,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SERVER,
         flags: OPTIONS_TABLE_IS_COLOUR,
         default_str: Some("#{?#{e|>=:#{client_colours},256},mediumpurple,magenta}"),
-        text: c!("Dark theme colour for magenta."),
+        text: Some("Dark theme colour for magenta."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -676,7 +675,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SERVER,
         flags: OPTIONS_TABLE_IS_COLOUR,
         default_str: Some("#{?#{e|>=:#{client_colours},256},gray10,black}"),
-        text: c!("Light theme colour for black."),
+        text: Some("Light theme colour for black."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -684,7 +683,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SERVER,
         flags: OPTIONS_TABLE_IS_COLOUR,
         default_str: Some("#{?#{e|>=:#{client_colours},256},gray95,white}"),
-        text: c!("Light theme colour for white."),
+        text: Some("Light theme colour for white."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -692,7 +691,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SERVER,
         flags: OPTIONS_TABLE_IS_COLOUR,
         default_str: Some("#{?#{e|>=:#{client_colours},256},gray80,white}"),
-        text: c!("Light theme colour for light grey."),
+        text: Some("Light theme colour for light grey."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -700,7 +699,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SERVER,
         flags: OPTIONS_TABLE_IS_COLOUR,
         default_str: Some("#{?#{e|>=:#{client_colours},256},gray45,black}"),
-        text: c!("Light theme colour for dark grey."),
+        text: Some("Light theme colour for dark grey."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -708,7 +707,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SERVER,
         flags: OPTIONS_TABLE_IS_COLOUR,
         default_str: Some("#{?#{e|>=:#{client_colours},256},seagreen,green}"),
-        text: c!("Light theme colour for green."),
+        text: Some("Light theme colour for green."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -716,7 +715,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SERVER,
         flags: OPTIONS_TABLE_IS_COLOUR,
         default_str: Some("#{?#{e|>=:#{client_colours},256},darkgoldenrod,yellow}"),
-        text: c!("Light theme colour for yellow."),
+        text: Some("Light theme colour for yellow."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -724,7 +723,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SERVER,
         flags: OPTIONS_TABLE_IS_COLOUR,
         default_str: Some("#{?#{e|>=:#{client_colours},256},indianred4,red}"),
-        text: c!("Light theme colour for red."),
+        text: Some("Light theme colour for red."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -732,7 +731,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SERVER,
         flags: OPTIONS_TABLE_IS_COLOUR,
         default_str: Some("#{?#{e|>=:#{client_colours},256},steelblue,blue}"),
-        text: c!("Light theme colour for blue."),
+        text: Some("Light theme colour for blue."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -740,7 +739,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SERVER,
         flags: OPTIONS_TABLE_IS_COLOUR,
         default_str: Some("#{?#{e|>=:#{client_colours},256},darkcyan,cyan}"),
-        text: c!("Light theme colour for cyan."),
+        text: Some("Light theme colour for cyan."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -748,7 +747,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SERVER,
         flags: OPTIONS_TABLE_IS_COLOUR,
         default_str: Some("#{?#{e|>=:#{client_colours},256},purple4,magenta}"),
-        text: c!("Light theme colour for magenta."),
+        text: Some("Light theme colour for magenta."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -757,9 +756,9 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SERVER,
         flags: OPTIONS_TABLE_IS_ARRAY,
         default_str: Some(""),
-        separator: c!(","),
-        text: c!(
-            "User key assignments. Each sequence in the list is translated into a key: 'User0', 'User1' and so on."
+        separator: Some(","),
+        text: Some(
+            "User key assignments. Each sequence in the list is translated into a key: 'User0', 'User1' and so on.",
         ),
         ..options_table_entry::const_default()
     },
@@ -768,7 +767,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_FLAG,
         scope: OPTIONS_TABLE_SERVER,
         default_num: 1,
-        text: c!("If the Unicode VS16 codepoint should always be treated as a wide character."),
+        text: Some("If the Unicode VS16 codepoint should always be treated as a wide character."),
         ..options_table_entry::const_default()
     },
     // Session options.
@@ -778,7 +777,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SESSION,
         choices: &OPTIONS_TABLE_BELL_ACTION_LIST,
         default_num: alert_option::ALERT_OTHER as i64,
-        text: c!("Action to take on an activity alert."),
+        text: Some("Action to take on an activity alert."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -788,8 +787,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         minimum: 0,
         maximum: i32::MAX as u32,
         default_num: 1,
-        unit: c!("milliseconds"),
-        text: c!("Maximum time between input to assume it is pasting rather than typing."),
+        unit: Some("milliseconds"),
+        text: Some("Maximum time between input to assume it is pasting rather than typing."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -799,7 +798,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         minimum: 0,
         maximum: i32::MAX as u32,
         default_num: 0,
-        text: c!("Default index of the first window in each session."),
+        text: Some("Default index of the first window in each session."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -808,7 +807,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SESSION,
         choices: &OPTIONS_TABLE_BELL_ACTION_LIST,
         default_num: alert_option::ALERT_ANY as i64,
-        text: c!("Action to take on a bell alert."),
+        text: Some("Action to take on a bell alert."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -816,7 +815,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_SESSION,
         default_str: Some(""),
-        text: c!("Default command to run in new panes. If empty, a shell is started."),
+        text: Some("Default command to run in new panes. If empty, a shell is started."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -824,16 +823,16 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_SESSION,
         default_str: Some(_PATH_BSHELL_STR),
-        text: c!("Location of default shell."),
+        text: Some("Location of default shell."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
         name: "default-size",
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_SESSION,
-        pattern: c!("[0-9]*x[0-9]*"),
+        pattern: Some(c"[0-9]*x[0-9]*"),
         default_str: Some("80x24"),
-        text: c!("Initial size of new sessions."),
+        text: Some("Initial size of new sessions."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -842,8 +841,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SESSION,
         choices: &OPTIONS_TABLE_DESTROY_UNATTACHED_LIST,
         default_num: 0,
-        text: c!(
-            "Whether to destroy sessions when they have no attached clients, or keep the last session whether in the group."
+        text: Some(
+            "Whether to destroy sessions when they have no attached clients, or keep the last session whether in the group.",
         ),
         ..options_table_entry::const_default()
     },
@@ -853,8 +852,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SESSION,
         choices: &OPTIONS_TABLE_DETACH_ON_DESTROY_LIST,
         default_num: 1,
-        text: c!(
-            "Whether to detach when a session is destroyed, or switch the client to another session if any exist."
+        text: Some(
+            "Whether to detach when a session is destroyed, or switch the client to another session if any exist.",
         ),
         ..options_table_entry::const_default()
     },
@@ -865,8 +864,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         minimum: 0,
         maximum: i32::MAX as u32,
         default_num: 750,
-        unit: c!("milliseconds"),
-        text: c!("Time for which status line messages should appear."),
+        unit: Some("milliseconds"),
+        text: Some("Time for which status line messages should appear."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -874,7 +873,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_FLAG,
         scope: OPTIONS_TABLE_SESSION,
         default_num: 0,
-        text: c!("Whether moving the mouse into a pane selects it."),
+        text: Some("Whether moving the mouse into a pane selects it."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -884,9 +883,9 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         minimum: 0,
         maximum: i32::MAX as u32,
         default_num: 2000,
-        unit: c!("lines"),
-        text: c!(
-            "Maximum number of lines to keep in the history for each pane. If changed, the new value applies only to new panes."
+        unit: Some("lines"),
+        text: Some(
+            "Maximum number of lines to keep in the history for each pane. If changed, the new value applies only to new panes.",
         ),
         ..options_table_entry::const_default()
     },
@@ -897,9 +896,9 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         minimum: 0,
         maximum: 2000000,
         default_num: 0,
-        unit: c!("milliseconds"),
-        text: c!(
-            "Time to wait for a key binding to repeat the first time the key is pressed, if it is bound with the '-r' flag. Subsequent presses use the 'repeat-time' option."
+        unit: Some("milliseconds"),
+        text: Some(
+            "Time to wait for a key binding to repeat the first time the key is pressed, if it is bound with the '-r' flag. Subsequent presses use the 'repeat-time' option.",
         ),
         ..options_table_entry::const_default()
     },
@@ -908,7 +907,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_SESSION,
         default_str: Some("root"),
-        text: c!("Default key table. Key presses are first looked up in this table."),
+        text: Some("Default key table. Key presses are first looked up in this table."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -918,8 +917,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         minimum: 0,
         maximum: i32::MAX as u32,
         default_num: 0,
-        unit: c!("seconds"),
-        text: c!("Time after which a client is locked if not used."),
+        unit: Some("seconds"),
+        text: Some("Time after which a client is locked if not used."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -927,7 +926,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_SESSION,
         default_str: Some(TMUX_LOCK_CMD),
-        text: c!("Shell command to run to lock a client."),
+        text: Some("Shell command to run to lock a client."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -938,9 +937,9 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
             "bg=themeblack,fg=themeyellow,#{?#{m/r:(^|#,)IS(PANE|MODE)($|#,),#{prompt_flags}},,fill=themeblack}",
         ),
         flags: OPTIONS_TABLE_IS_STYLE,
-        separator: c!(","),
-        text: c!(
-            "Style of the command prompt when in command mode, if 'status-keys' is set to 'vi'."
+        separator: Some(","),
+        text: Some(
+            "Style of the command prompt when in command mode, if 'status-keys' is set to 'vi'.",
         ),
         ..options_table_entry::const_default()
     },
@@ -954,8 +953,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
             "#{E:message-style}}]",
             "#{message}"
         )),
-        text: c!(
-            "Format string for the prompt and message area. The '#{message}' placeholder is replaced with the content."
+        text: Some(
+            "Format string for the prompt and message area. The '#{message}' placeholder is replaced with the content.",
         ),
         ..options_table_entry::const_default()
     },
@@ -965,7 +964,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SESSION,
         choices: &OPTIONS_TABLE_MESSAGE_LINE_LIST,
         default_num: 0,
-        text: c!("Position (line) of messages and the command prompt."),
+        text: Some("Position (line) of messages and the command prompt."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -976,9 +975,9 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
             "bg=themeyellow,fg=themeblack,#{?#{m/r:(^|#,)IS(PANE|MODE)($|#,),#{prompt_flags}},,fill=themeyellow}",
         ),
         flags: OPTIONS_TABLE_IS_STYLE,
-        separator: c!(","),
-        text: c!(
-            "Style of messages and the command prompt. A 'fill' attribute controls background clearing and a 'width' attribute (fixed or percentage) constrains the prompt area width."
+        separator: Some(","),
+        text: Some(
+            "Style of messages and the command prompt. A 'fill' attribute controls background clearing and a 'width' attribute (fixed or percentage) constrains the prompt area width.",
         ),
         ..options_table_entry::const_default()
     },
@@ -987,8 +986,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_FLAG,
         scope: OPTIONS_TABLE_SESSION,
         default_num: TMUX_MOUSE,
-        text: c!(
-            "Whether the mouse is recognised and mouse key bindings are executed. Applications inside panes can use the mouse even when 'off'."
+        text: Some(
+            "Whether the mouse is recognised and mouse key bindings are executed. Applications inside panes can use the mouse even when 'off'.",
         ),
         ..options_table_entry::const_default()
     },
@@ -997,7 +996,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_KEY,
         scope: OPTIONS_TABLE_SESSION,
         default_num: b'b' as i64 | KEYC_CTRL as i64,
-        text: c!("The prefix key."),
+        text: Some("The prefix key."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1005,7 +1004,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_KEY,
         scope: OPTIONS_TABLE_SESSION,
         default_num: KEYC_NONE as i64,
-        text: c!("A second prefix key."),
+        text: Some("A second prefix key."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1013,7 +1012,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_FLAG,
         scope: OPTIONS_TABLE_SESSION,
         default_num: 0,
-        text: c!("Whether windows are automatically renumbered rather than leaving gaps."),
+        text: Some("Whether windows are automatically renumbered rather than leaving gaps."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1023,8 +1022,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         minimum: 0,
         maximum: 2000000,
         default_num: 500,
-        unit: c!("milliseconds"),
-        text: c!("Time to wait for a key binding to repeat, if it is bound with the '-r' flag."),
+        unit: Some("milliseconds"),
+        text: Some("Time to wait for a key binding to repeat, if it is bound with the '-r' flag."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1032,7 +1031,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_FLAG,
         scope: OPTIONS_TABLE_SESSION,
         default_num: 0,
-        text: c!("Whether to set the terminal title, if supported."),
+        text: Some("Whether to set the terminal title, if supported."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1040,7 +1039,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_SESSION,
         default_str: Some("#S:#I:#W - \"#T\" #{session_alerts}"),
-        text: c!("Format of the terminal title to set."),
+        text: Some("Format of the terminal title to set."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1049,7 +1048,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SESSION,
         choices: &OPTIONS_TABLE_BELL_ACTION_LIST,
         default_num: alert_option::ALERT_OTHER as i64,
-        text: c!("Action to take on a silence alert."),
+        text: Some("Action to take on a silence alert."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1058,7 +1057,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SESSION,
         choices: &OPTIONS_TABLE_STATUS_LIST,
         default_num: 1,
-        text: c!("Number of lines in the status line."),
+        text: Some("Number of lines in the status line."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1066,8 +1065,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_COLOUR,
         scope: OPTIONS_TABLE_SESSION,
         default_num: 8,
-        text: c!(
-            "Background colour of the status line. This option is deprecated, use 'status-style' instead."
+        text: Some(
+            "Background colour of the status line. This option is deprecated, use 'status-style' instead.",
         ),
         ..options_table_entry::const_default()
     },
@@ -1076,8 +1075,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_COLOUR,
         scope: OPTIONS_TABLE_SESSION,
         default_num: 8,
-        text: c!(
-            "Foreground colour of the status line. This option is deprecated, use 'status-style' instead."
+        text: Some(
+            "Foreground colour of the status line. This option is deprecated, use 'status-style' instead.",
         ),
         ..options_table_entry::const_default()
     },
@@ -1091,8 +1090,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
             OPTIONS_TABLE_STATUS_FORMAT2,
             OPTIONS_TABLE_STATUS_FORMAT3,
         ],
-        text: c!(
-            "Formats for the status lines. Each array member is the format for one status line. The default status line is made up of several components which may be configured individually with other options such as 'status-left'."
+        text: Some(
+            "Formats for the status lines. Each array member is the format for one status line. The default status line is made up of several components which may be configured individually with other options such as 'status-left'.",
         ),
         ..options_table_entry::const_default()
     },
@@ -1103,8 +1102,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         minimum: 0,
         maximum: i32::MAX as u32,
         default_num: 15,
-        unit: c!("seconds"),
-        text: c!("Number of seconds between status line updates."),
+        unit: Some("seconds"),
+        text: Some("Number of seconds between status line updates."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1113,7 +1112,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SESSION,
         choices: &OPTIONS_TABLE_STATUS_JUSTIFY_LIST,
         default_num: 0,
-        text: c!("Position of the window list in the status line."),
+        text: Some("Position of the window list in the status line."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1122,7 +1121,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SESSION,
         choices: &OPTIONS_TABLE_STATUS_KEYS_LIST,
         default_num: modekey::MODEKEY_EMACS as i64,
-        text: c!("Key set to use at the command prompt."),
+        text: Some("Key set to use at the command prompt."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1130,7 +1129,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_SESSION,
         default_str: Some("[#{session_name}] "),
-        text: c!("Contents of the left side of the status line."),
+        text: Some("Contents of the left side of the status line."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1140,7 +1139,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         minimum: 0,
         maximum: i16::MAX as u32,
         default_num: 10,
-        text: c!("Maximum width of the left side of the status line."),
+        text: Some("Maximum width of the left side of the status line."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1149,8 +1148,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SESSION,
         default_str: Some("default"),
         flags: OPTIONS_TABLE_IS_STYLE,
-        separator: c!(","),
-        text: c!("Style of the left side of the status line."),
+        separator: Some(","),
+        text: Some("Style of the left side of the status line."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1159,7 +1158,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SESSION,
         choices: &OPTIONS_TABLE_STATUS_POSITION_LIST,
         default_num: 1,
-        text: c!("Position of the status line."),
+        text: Some("Position of the status line."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1169,7 +1168,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         default_str: Some(
             "#{?window_bigger,[#{window_offset_x}#,#{window_offset_y}] ,}\"#{=21:pane_title}\" %H:%M %d-%b-%y",
         ),
-        text: c!("Contents of the right side of the status line."),
+        text: Some("Contents of the right side of the status line."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1179,7 +1178,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         minimum: 0,
         maximum: i16::MAX as u32,
         default_num: 40,
-        text: c!("Maximum width of the right side of the status line."),
+        text: Some("Maximum width of the right side of the status line."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1188,8 +1187,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SESSION,
         default_str: Some("default"),
         flags: OPTIONS_TABLE_IS_STYLE,
-        separator: c!(","),
-        text: c!("Style of the right side of the status line."),
+        separator: Some(","),
+        text: Some("Style of the right side of the status line."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1198,8 +1197,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SESSION,
         default_str: Some("bg=themegreen,fg=themeblack"),
         flags: OPTIONS_TABLE_IS_STYLE,
-        separator: c!(","),
-        text: c!("Style of the status line."),
+        separator: Some(","),
+        text: Some("Style of the status line."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1208,7 +1207,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SESSION,
         flags: OPTIONS_TABLE_IS_COLOUR,
         default_str: Some(""),
-        text: c!("Colour of the cursor when in the command prompt."),
+        text: Some("Colour of the cursor when in the command prompt."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1217,8 +1216,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SESSION,
         flags: OPTIONS_TABLE_IS_COLOUR,
         default_str: Some(""),
-        text: c!(
-            "Colour of the cursor in the command prompt when in command mode, if 'status-keys' is set to 'vi'."
+        text: Some(
+            "Colour of the cursor in the command prompt when in command mode, if 'status-keys' is set to 'vi'.",
         ),
         ..options_table_entry::const_default()
     },
@@ -1228,7 +1227,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SESSION,
         choices: &OPTIONS_TABLE_CURSOR_STYLE_LIST,
         default_num: 0,
-        text: c!("Style of the cursor when in the command prompt."),
+        text: Some("Style of the cursor when in the command prompt."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1237,8 +1236,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SESSION,
         choices: &OPTIONS_TABLE_CURSOR_STYLE_LIST,
         default_num: 0,
-        text: c!(
-            "Style of the cursor in the command prompt when in command mode, if 'status-keys' is set to 'vi'."
+        text: Some(
+            "Style of the cursor in the command prompt when in command mode, if 'status-keys' is set to 'vi'.",
         ),
         ..options_table_entry::const_default()
     },
@@ -1248,8 +1247,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW,
         default_str: Some("underscore"),
         flags: OPTIONS_TABLE_IS_STYLE,
-        separator: c!(","),
-        text: c!("Style of the current pane in the status line."),
+        separator: Some(","),
+        text: Some("Style of the current pane in the status line."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1258,8 +1257,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW,
         default_str: Some("default"),
         flags: OPTIONS_TABLE_IS_STYLE,
-        separator: c!(","),
-        text: c!("Style of panes in the status line, except the current pane."),
+        separator: Some(","),
+        text: Some("Style of panes in the status line, except the current pane."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1268,8 +1267,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW,
         default_str: Some("underscore"),
         flags: OPTIONS_TABLE_IS_STYLE,
-        separator: c!(","),
-        text: c!("Style of the current session in the status line."),
+        separator: Some(","),
+        text: Some("Style of the current session in the status line."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1278,8 +1277,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW,
         default_str: Some("default"),
         flags: OPTIONS_TABLE_IS_STYLE,
-        separator: c!(","),
-        text: c!("Style of sessions in the status line, except the current session."),
+        separator: Some(","),
+        text: Some("Style of sessions in the status line, except the current session."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1290,8 +1289,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         default_str: Some(
             "DISPLAY KRB5CCNAME MSYSTEM SSH_ASKPASS SSH_AUTH_SOCK SSH_AGENT_PID SSH_CONNECTION WAYLAND_DISPLAY WINDOWID XAUTHORITY XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP XDG_SESSION_TYPE",
         ),
-        text: c!(
-            "List of environment variables to update in the session environment when a client is attached."
+        text: Some(
+            "List of environment variables to update in the session environment when a client is attached.",
         ),
         ..options_table_entry::const_default()
     },
@@ -1301,8 +1300,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SESSION,
         choices: &OPTIONS_TABLE_VISUAL_BELL_LIST,
         default_num: visual_option::VISUAL_OFF as i64,
-        text: c!(
-            "How activity alerts should be shown: a message ('on'), a message and a bell ('both') or nothing ('off')."
+        text: Some(
+            "How activity alerts should be shown: a message ('on'), a message and a bell ('both') or nothing ('off').",
         ),
         ..options_table_entry::const_default()
     },
@@ -1312,8 +1311,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SESSION,
         choices: &OPTIONS_TABLE_VISUAL_BELL_LIST,
         default_num: visual_option::VISUAL_OFF as i64,
-        text: c!(
-            "How bell alerts should be shown: a message ('on'), a message and a bell ('both') or nothing ('off')."
+        text: Some(
+            "How bell alerts should be shown: a message ('on'), a message and a bell ('both') or nothing ('off').",
         ),
         ..options_table_entry::const_default()
     },
@@ -1323,8 +1322,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SESSION,
         choices: &OPTIONS_TABLE_VISUAL_BELL_LIST,
         default_num: visual_option::VISUAL_OFF as i64,
-        text: c!(
-            "How silence alerts should be shown: a message ('on'), a message and a bell ('both') or nothing ('off')."
+        text: Some(
+            "How silence alerts should be shown: a message ('on'), a message and a bell ('both') or nothing ('off').",
         ),
         ..options_table_entry::const_default()
     },
@@ -1333,8 +1332,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_SESSION,
         default_str: Some("!\"#$%&'()*+,-./:;<=>?@[\\]^`{|}~"),
-        text: c!(
-            "Characters considered to separate words; a space matches any character with the Unicode White_Space property."
+        text: Some(
+            "Characters considered to separate words; a space matches any character with the Unicode White_Space property.",
         ),
         ..options_table_entry::const_default()
     },
@@ -1344,8 +1343,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_FLAG,
         scope: OPTIONS_TABLE_WINDOW,
         default_num: 0,
-        text: c!(
-            "When 'window-size' is 'smallest', whether the maximum size of a window is the smallest attached session where it is the current window ('on') or the smallest session it is linked to ('off')."
+        text: Some(
+            "When 'window-size' is 'smallest', whether the maximum size of a window is the smallest attached session where it is the current window ('on') or the smallest session it is linked to ('off').",
         ),
         ..options_table_entry::const_default()
     },
@@ -1355,8 +1354,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE,
         choices: &OPTIONS_TABLE_ALLOW_PASSTHROUGH_LIST,
         default_num: 0,
-        text: c!(
-            "Whether applications are allowed to use the escape sequence to bypass tmux. Can be 'off' (disallowed), 'on' (allowed if the pane is visible), or 'all' (allowed even if the pane is invisible)."
+        text: Some(
+            "Whether applications are allowed to use the escape sequence to bypass tmux. Can be 'off' (disallowed), 'on' (allowed if the pane is visible), or 'all' (allowed even if the pane is invisible).",
         ),
         ..options_table_entry::const_default()
     },
@@ -1365,7 +1364,9 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_FLAG,
         scope: OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE,
         default_num: 0,
-        text: c!("Whether applications are allowed to use the escape sequence to rename windows."),
+        text: Some(
+            "Whether applications are allowed to use the escape sequence to rename windows.",
+        ),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1373,8 +1374,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_FLAG,
         scope: OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE,
         default_num: 1,
-        text: c!(
-            "Whether applications are allowed to use the escape sequence to set the pane title."
+        text: Some(
+            "Whether applications are allowed to use the escape sequence to set the pane title.",
         ),
         ..options_table_entry::const_default()
     },
@@ -1383,7 +1384,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_FLAG,
         scope: OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE,
         default_num: 1,
-        text: c!("Whether applications are allowed to use the alternate screen."),
+        text: Some("Whether applications are allowed to use the alternate screen."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1391,7 +1392,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_FLAG,
         scope: OPTIONS_TABLE_WINDOW,
         default_num: 1,
-        text: c!("Whether windows are automatically renamed."),
+        text: Some("Whether windows are automatically renamed."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1399,7 +1400,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_WINDOW,
         default_str: Some("#{?pane_in_mode,[tmux],#{pane_current_command}}#{?pane_dead,[dead],}"),
-        text: c!("Format used to automatically rename windows."),
+        text: Some("Format used to automatically rename windows."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1408,7 +1409,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW,
         flags: OPTIONS_TABLE_IS_COLOUR,
         default_str: Some("themeblue"),
-        text: c!("Colour of the clock in clock mode."),
+        text: Some("Colour of the clock in clock mode."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1417,7 +1418,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW,
         choices: &OPTIONS_TABLE_CLOCK_MODE_STYLE_LIST,
         default_num: 1,
-        text: c!("Time format of the clock in clock mode."),
+        text: Some("Time format of the clock in clock mode."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1426,7 +1427,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW,
         flags: OPTIONS_TABLE_IS_COLOUR,
         default_str: Some("themered"),
-        text: c!("Colour of the active pane for 'display-panes'."),
+        text: Some("Colour of the active pane for 'display-panes'."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1435,8 +1436,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW,
         default_str: Some("bg=themedarkgrey,fg=themelightgrey"),
         flags: OPTIONS_TABLE_IS_STYLE,
-        separator: c!(","),
-        text: c!("Style of the pane borders in 'display-panes'."),
+        separator: Some(","),
+        text: Some("Style of the pane borders in 'display-panes'."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1445,7 +1446,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW,
         flags: OPTIONS_TABLE_IS_COLOUR,
         default_str: Some("themeblue"),
-        text: c!("Colour of not active panes for 'display-panes'."),
+        text: Some("Colour of not active panes for 'display-panes'."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1453,7 +1454,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_WINDOW,
         default_str: Some("#[align=right]#{pane_unzoomed_width}x#{pane_unzoomed_height}"),
-        text: c!("Format of text shown by 'display-panes', expanded for each pane."),
+        text: Some("Format of text shown by 'display-panes', expanded for each pane."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1463,8 +1464,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         minimum: 1,
         maximum: i32::MAX as u32,
         default_num: 1000,
-        unit: c!("milliseconds"),
-        text: c!("Time for which 'display-panes' should show pane numbers."),
+        unit: Some("milliseconds"),
+        text: Some("Time for which 'display-panes' should show pane numbers."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1473,8 +1474,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW,
         default_str: Some("bg=themecyan,fg=themeblack"),
         flags: OPTIONS_TABLE_IS_STYLE,
-        separator: c!(","),
-        text: c!("Style of search matches in copy mode."),
+        separator: Some(","),
+        text: Some("Style of search matches in copy mode."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1483,8 +1484,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW,
         default_str: Some("bg=thememagenta,fg=themeblack"),
         flags: OPTIONS_TABLE_IS_STYLE,
-        separator: c!(","),
-        text: c!("Style of the current search match in copy mode."),
+        separator: Some(","),
+        text: Some("Style of the current search match in copy mode."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1493,8 +1494,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW,
         default_str: Some("bg=themeyellow,fg=themeblack"),
         flags: OPTIONS_TABLE_IS_STYLE,
-        separator: c!(","),
-        text: c!("Style of the marked line in copy mode."),
+        separator: Some(","),
+        text: Some("Style of the marked line in copy mode."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1504,7 +1505,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         default_str: Some(
             "#[align=right]#{t/p:top_line_time}#{?#{e|>:#{top_line_time},0}, ,}[#{copy_position}/#{copy_position_limit}]#{?search_timed_out, (timed out),#{?search_count, (#{search_count}#{?search_count_partial,+,} results),}}",
         ),
-        text: c!("Format of the position indicator in copy mode."),
+        text: Some("Format of the position indicator in copy mode."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1513,8 +1514,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW,
         default_str: Some("#{E:mode-style}"),
         flags: OPTIONS_TABLE_IS_STYLE,
-        separator: c!(","),
-        text: c!("Style of position indicator in copy mode."),
+        separator: Some(","),
+        text: Some("Style of position indicator in copy mode."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1523,8 +1524,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW,
         default_str: Some("#{E:mode-style}"),
         flags: OPTIONS_TABLE_IS_STYLE,
-        separator: c!(","),
-        text: c!("Style of selection in copy mode."),
+        separator: Some(","),
+        text: Some("Style of selection in copy mode."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1533,8 +1534,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW,
         default_str: Some("fg=themeyellow"),
         flags: OPTIONS_TABLE_IS_STYLE,
-        separator: c!(","),
-        text: c!("Style of current line number in copy mode."),
+        separator: Some(","),
+        text: Some("Style of current line number in copy mode."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1543,8 +1544,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW,
         default_str: Some("default"),
         flags: OPTIONS_TABLE_IS_STYLE,
-        separator: c!(","),
-        text: c!("Style of the line containing the cursor in copy mode."),
+        separator: Some(","),
+        text: Some("Style of the line containing the cursor in copy mode."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1553,8 +1554,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW,
         default_str: Some("fg=themelightgrey,dim"),
         flags: OPTIONS_TABLE_IS_STYLE,
-        separator: c!(","),
-        text: c!("Style of line numbers in copy mode."),
+        separator: Some(","),
+        text: Some("Style of line numbers in copy mode."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1563,7 +1564,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW,
         choices: &OPTIONS_TABLE_COPY_MODE_LINE_NUMBERS_LIST,
         default_num: 0,
-        text: c!("Line number mode in copy mode."),
+        text: Some("Line number mode in copy mode."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1571,7 +1572,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_WINDOW,
         default_str: Some("#{?is_inside,#[bg=themedarkgrey] ,#[fg=themelightgrey]#[acs]~}"),
-        text: c!("Format used to fill unused parts of window."),
+        text: Some("Format used to fill unused parts of window."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1579,8 +1580,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_WINDOW,
         default_str: Some("24"),
-        text: c!(
-            "Height of the main pane in the 'main-horizontal' layout. This may be a percentage, for example '10%'."
+        text: Some(
+            "Height of the main pane in the 'main-horizontal' layout. This may be a percentage, for example '10%'.",
         ),
         ..options_table_entry::const_default()
     },
@@ -1589,8 +1590,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_WINDOW,
         default_str: Some("80"),
-        text: c!(
-            "Width of the main pane in the 'main-vertical' layout. This may be a percentage, for example '10%'."
+        text: Some(
+            "Width of the main pane in the 'main-vertical' layout. This may be a percentage, for example '10%'.",
         ),
         ..options_table_entry::const_default()
     },
@@ -1600,7 +1601,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW,
         choices: &OPTIONS_TABLE_MODE_KEYS_LIST,
         default_num: modekey::MODEKEY_EMACS as i64,
-        text: c!("Key set used in copy mode."),
+        text: Some("Key set used in copy mode."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1609,8 +1610,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW,
         flags: OPTIONS_TABLE_IS_STYLE,
         default_str: Some("noattr,bg=themeyellow,fg=themeblack"),
-        separator: c!(","),
-        text: c!("Style of indicators and highlighting in modes."),
+        separator: Some(","),
+        text: Some("Style of indicators and highlighting in modes."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1618,7 +1619,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_FLAG,
         scope: OPTIONS_TABLE_WINDOW,
         default_num: 0,
-        text: c!("Whether an alert is triggered by activity."),
+        text: Some("Whether an alert is triggered by activity."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1626,7 +1627,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_FLAG,
         scope: OPTIONS_TABLE_WINDOW,
         default_num: 1,
-        text: c!("Whether an alert is triggered by a bell."),
+        text: Some("Whether an alert is triggered by a bell."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1636,7 +1637,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         minimum: 0,
         maximum: i32::MAX as u32,
         default_num: 0,
-        text: c!("Time after which an alert is triggered by silence. Zero means no alert."),
+        text: Some("Time after which an alert is triggered by silence. Zero means no alert."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1644,8 +1645,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_WINDOW,
         default_str: Some("0"),
-        text: c!(
-            "Height of the other panes in the 'main-horizontal' layout. This may be a percentage, for example '10%'."
+        text: Some(
+            "Height of the other panes in the 'main-horizontal' layout. This may be a percentage, for example '10%'.",
         ),
         ..options_table_entry::const_default()
     },
@@ -1654,8 +1655,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_WINDOW,
         default_str: Some("0"),
-        text: c!(
-            "Height of the other panes in the 'main-vertical' layout. This may be a percentage, for example '10%'."
+        text: Some(
+            "Height of the other panes in the 'main-vertical' layout. This may be a percentage, for example '10%'.",
         ),
         ..options_table_entry::const_default()
     },
@@ -1667,8 +1668,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
             "fg=#{?pane_modal_flag,themeblue,#{?pane_marked,thememagenta,#{?synchronize-panes,themered,#{?pane_in_mode,themeyellow,themegreen}}}}",
         ),
         flags: OPTIONS_TABLE_IS_STYLE,
-        separator: c!(","),
-        text: c!("Style of the active pane border."),
+        separator: Some(","),
+        text: Some("Style of the active pane border."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1678,7 +1679,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         minimum: 0,
         maximum: u16::MAX as u32,
         default_num: 0,
-        text: c!("Index of the first pane in each window."),
+        text: Some("Index of the first pane in each window."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1688,7 +1689,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         default_str: Some(
             "#{?pane_active,#[reverse],}#{pane_index}#[default] \"#{pane_title}\"#{?#{mouse},#[align=right]#[range=control|7][#{?#{pane_floating_flag},t,f}]#[norange]#[range=control|8][#{?#{window_zoomed_flag},u,z}]#[norange]#[range=control|9][x]#[norange],}",
         ),
-        text: c!("Format of text in the pane status lines."),
+        text: Some("Format of text in the pane status lines."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1697,8 +1698,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW,
         choices: &OPTIONS_TABLE_PANE_BORDER_INDICATORS_LIST,
         default_num: pane_border_indicator::PANE_BORDER_COLOUR as i64,
-        text: c!(
-            "Whether to indicate the active pane by colouring border or displaying arrow markers."
+        text: Some(
+            "Whether to indicate the active pane by colouring border or displaying arrow markers.",
         ),
         ..options_table_entry::const_default()
     },
@@ -1708,8 +1709,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE,
         choices: &OPTIONS_TABLE_PANE_BORDER_LINES_LIST,
         default_num: pane_lines::PANE_LINES_SINGLE as i64,
-        text: c!(
-            "Type of characters used to draw pane border lines. Some of these are only supported on terminals with UTF-8 support."
+        text: Some(
+            "Type of characters used to draw pane border lines. Some of these are only supported on terminals with UTF-8 support.",
         ),
         ..options_table_entry::const_default()
     },
@@ -1719,7 +1720,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE,
         choices: &OPTIONS_TABLE_PANE_STATUS_LIST,
         default_num: pane_status::PANE_STATUS_OFF as i64,
-        text: c!("Position of the pane status lines."),
+        text: Some("Position of the pane status lines."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1728,8 +1729,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE,
         default_str: Some("fg=themelightgrey"),
         flags: OPTIONS_TABLE_IS_STYLE,
-        separator: c!(","),
-        text: c!("Style of the pane status lines."),
+        separator: Some(","),
+        text: Some("Style of the pane status lines."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1738,7 +1739,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE,
         default_str: Some(""),
         flags: OPTIONS_TABLE_IS_ARRAY,
-        text: c!("The default colour palette for colours zero to 255."),
+        text: Some("The default colour palette for colours zero to 255."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1747,7 +1748,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW,
         choices: &OPTIONS_TABLE_PANE_SCROLLBARS_LIST,
         default_num: PANE_SCROLLBARS_OFF as i64,
-        text: c!("Pane scrollbar state: off, on, modal, or auto-hide."),
+        text: Some("Pane scrollbar state: off, on, modal, or auto-hide."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1757,8 +1758,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         minimum: 0,
         maximum: i32::MAX as u32,
         default_num: 500,
-        unit: c!("milliseconds"),
-        text: c!("Time before modal and auto-hide pane scrollbars disappear."),
+        unit: Some("milliseconds"),
+        text: Some("Time before modal and auto-hide pane scrollbars disappear."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1767,8 +1768,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE,
         default_str: Some("bg=themedarkgrey,fg=themelightgrey,width=1,pad=0"),
         flags: OPTIONS_TABLE_IS_STYLE,
-        separator: c!(","),
-        text: c!("Style of the pane scrollbar."),
+        separator: Some(","),
+        text: Some("Style of the pane scrollbar."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1777,7 +1778,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW,
         choices: &OPTIONS_TABLE_PANE_SCROLLBARS_POSITION_LIST,
         default_num: PANE_SCROLLBARS_RIGHT as i64,
-        text: c!("Pane scrollbar position."),
+        text: Some("Pane scrollbar position."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1786,8 +1787,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW,
         default_str: Some("bg=themedarkgrey,fg=themewhite"),
         flags: OPTIONS_TABLE_IS_STYLE,
-        separator: c!(","),
-        text: c!("Default style of popups."),
+        separator: Some(","),
+        text: Some("Default style of popups."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1796,8 +1797,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW,
         default_str: Some("bg=themedarkgrey,fg=themelightgrey"),
         flags: OPTIONS_TABLE_IS_STYLE,
-        separator: c!(","),
-        text: c!("Default style of popup borders."),
+        separator: Some(","),
+        text: Some("Default style of popup borders."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1806,8 +1807,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW,
         choices: &OPTIONS_TABLE_POPUP_BORDER_LINES_LIST,
         default_num: box_lines::BOX_LINES_SINGLE as i64,
-        text: c!(
-            "Type of characters used to draw popup border lines. Some of these are only supported on terminals with UTF-8 support."
+        text: Some(
+            "Type of characters used to draw popup border lines. Some of these are only supported on terminals with UTF-8 support.",
         ),
         ..options_table_entry::const_default()
     },
@@ -1817,8 +1818,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE,
         choices: &OPTIONS_TABLE_REMAIN_ON_EXIT_LIST,
         default_num: 0,
-        text: c!(
-            "Whether panes should remain ('on'), remain until a key is pressed after any exit ('key') or after a failure ('failed-key'), or be automatically killed ('off' or 'failed') when the program inside exits."
+        text: Some(
+            "Whether panes should remain ('on'), remain until a key is pressed after any exit ('key') or after a failure ('failed-key'), or be automatically killed ('off' or 'failed') when the program inside exits.",
         ),
         ..options_table_entry::const_default()
     },
@@ -1829,8 +1830,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         default_str: Some(
             "Pane is dead (#{?#{!=:#{pane_dead_status},},status #{pane_dead_status},}#{?#{!=:#{pane_dead_signal},},signal #{pane_dead_signal},}, #{t:pane_dead_time})",
         ),
-        text: c!(
-            "Message shown after the program in a pane has exited, if remain-on-exit is enabled."
+        text: Some(
+            "Message shown after the program in a pane has exited, if remain-on-exit is enabled.",
         ),
         ..options_table_entry::const_default()
     },
@@ -1839,8 +1840,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_FLAG,
         scope: OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE,
         default_num: 1,
-        text: c!(
-            "Whether the contents of the screen should be scrolled into history when clearing the whole screen."
+        text: Some(
+            "Whether the contents of the screen should be scrolled into history when clearing the whole screen.",
         ),
         ..options_table_entry::const_default()
     },
@@ -1850,8 +1851,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE,
         default_str: Some("bg=cyan fg=black"),
         flags: OPTIONS_TABLE_IS_STYLE,
-        separator: c!(","),
-        text: c!("Style of matched characters in switch mode."),
+        separator: Some(","),
+        text: Some("Style of matched characters in switch mode."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1859,7 +1860,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_FLAG,
         scope: OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE,
         default_num: 0,
-        text: c!("Whether typing should be sent to all panes simultaneously."),
+        text: Some("Whether typing should be sent to all panes simultaneously."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1869,7 +1870,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         minimum: 0,
         maximum: u16::MAX as u32,
         default_num: 0,
-        text: c!("Maximum number of columns in the 'tiled' layout. A value of 0 means no limit."),
+        text: Some("Maximum number of columns in the 'tiled' layout. A value of 0 means no limit."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1878,8 +1879,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW,
         default_str: Some("bg=themedarkgrey,fg=themelightgrey"),
         flags: OPTIONS_TABLE_IS_STYLE,
-        separator: c!(","),
-        text: c!("Style of borders in tree mode."),
+        separator: Some(","),
+        text: Some("Style of borders in tree mode."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1889,7 +1890,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         default_str: Some(
             "#{?pane_format,#{pane_index}:#{pane_title},#{window_index}:#{window_name}}",
         ),
-        text: c!("Format of the preview indicator in tree mode."),
+        text: Some("Format of the preview indicator in tree mode."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1900,8 +1901,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
             "fg=#{?#{||:#{&&:#{pane_format},#{pane_active}},#{&&:#{window_format},#{window_active}}},themered,themeblue}",
         ),
         flags: OPTIONS_TABLE_IS_STYLE,
-        separator: c!(","),
-        text: c!("Style of preview indicator in tree mode."),
+        separator: Some(","),
+        text: Some("Style of preview indicator in tree mode."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1910,8 +1911,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW,
         default_str: Some("#{E:mode-style}"),
         flags: OPTIONS_TABLE_IS_STYLE,
-        separator: c!(","),
-        text: c!("Style of the selected line in tree mode."),
+        separator: Some(","),
+        text: Some("Style of the selected line in tree mode."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1920,8 +1921,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE,
         default_str: Some("default"),
         flags: OPTIONS_TABLE_IS_STYLE,
-        separator: c!(","),
-        text: c!("Default style of the active pane."),
+        separator: Some(","),
+        text: Some("Default style of the active pane."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1929,7 +1930,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_WINDOW,
         default_str: Some("#P:[#T]#{?pane_flags,#{pane_flags}, }"),
-        text: c!("Format of the current window pane in the status line."),
+        text: Some("Format of the current window pane in the status line."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1937,7 +1938,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_WINDOW,
         default_str: Some("#P:[#T]#{?pane_flags,#{pane_flags}, }"),
-        text: c!("Format of window panes in the status line, except the current pane."),
+        text: Some("Format of window panes in the status line, except the current pane."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1946,8 +1947,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW,
         choices: &OPTIONS_TABLE_WINDOW_SIZE_LIST,
         default_num: window_size_option::WINDOW_SIZE_LATEST as i64,
-        text: c!(
-            "How window size is calculated. 'latest' uses the size of the most recently used client, 'largest' the largest client, 'smallest' the smallest client and 'manual' a size set by the 'resize-window' command."
+        text: Some(
+            "How window size is calculated. 'latest' uses the size of the most recently used client, 'largest' the largest client, 'smallest' the smallest client and 'manual' a size set by the 'resize-window' command.",
         ),
         ..options_table_entry::const_default()
     },
@@ -1957,8 +1958,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE,
         default_str: Some("default"),
         flags: OPTIONS_TABLE_IS_STYLE,
-        separator: c!(","),
-        text: c!("Default style of panes that are not the active pane."),
+        separator: Some(","),
+        text: Some("Default style of panes that are not the active pane."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1967,8 +1968,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW,
         default_str: Some("reverse"),
         flags: OPTIONS_TABLE_IS_STYLE,
-        separator: c!(","),
-        text: c!("Style of windows in the status line with an activity alert."),
+        separator: Some(","),
+        text: Some("Style of windows in the status line with an activity alert."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1977,8 +1978,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW,
         default_str: Some("reverse"),
         flags: OPTIONS_TABLE_IS_STYLE,
-        separator: c!(","),
-        text: c!("Style of windows in the status line with a bell alert."),
+        separator: Some(","),
+        text: Some("Style of windows in the status line with a bell alert."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1986,7 +1987,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_WINDOW,
         default_str: Some("#I:#W#{?window_flags,#{window_flags}, }"),
-        text: c!("Format of the current window in the status line."),
+        text: Some("Format of the current window in the status line."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1995,8 +1996,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW,
         default_str: Some("underscore"),
         flags: OPTIONS_TABLE_IS_STYLE,
-        separator: c!(","),
-        text: c!("Style of the current window in the status line."),
+        separator: Some(","),
+        text: Some("Style of the current window in the status line."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -2004,7 +2005,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_WINDOW,
         default_str: Some("#I:#W#{?window_flags,#{window_flags}, }"),
-        text: c!("Format of windows in the status line, except the current window."),
+        text: Some("Format of windows in the status line, except the current window."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -2013,8 +2014,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW,
         default_str: Some("default"),
         flags: OPTIONS_TABLE_IS_STYLE,
-        separator: c!(","),
-        text: c!("Style of the last window in the status line."),
+        separator: Some(","),
+        text: Some("Style of the last window in the status line."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -2022,7 +2023,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_WINDOW,
         default_str: Some(" "),
-        text: c!("Separator between windows in the status line."),
+        text: Some("Separator between windows in the status line."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -2031,8 +2032,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_WINDOW,
         default_str: Some("default"),
         flags: OPTIONS_TABLE_IS_STYLE,
-        separator: c!(","),
-        text: c!("Style of windows in the status line, except the current and last windows."),
+        separator: Some(","),
+        text: Some("Style of windows in the status line, except the current and last windows."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -2040,7 +2041,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_FLAG,
         scope: OPTIONS_TABLE_WINDOW,
         default_num: 1,
-        text: c!("Whether searching in copy mode should wrap at the top or bottom."),
+        text: Some("Whether searching in copy mode should wrap at the top or bottom."),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -2048,8 +2049,8 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_FLAG,
         scope: OPTIONS_TABLE_WINDOW,
         default_num: 1,
-        text: c!(
-            "Whether xterm-style function key sequences should be sent. This option is no longer used."
+        text: Some(
+            "Whether xterm-style function key sequences should be sent. This option is no longer used.",
         ),
         ..options_table_entry::const_default()
     },

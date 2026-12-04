@@ -2803,12 +2803,9 @@ const OPTIONS_TABLE_IS_HOOK: i32 = 0x2;
 const OPTIONS_TABLE_IS_STYLE: i32 = 0x4;
 const OPTIONS_TABLE_IS_COLOUR: i32 = 0x8;
 
-unsafe impl Sync for options_table_entry {}
-
 #[repr(C)]
 struct options_table_entry {
     name: &'static str,
-    alternative_name: *mut u8,
     type_: options_table_type,
     scope: i32,
     flags: i32,
@@ -2822,18 +2819,17 @@ struct options_table_entry {
     /// The items of an array option; empty for an option that uses `default_str`.
     default_arr: &'static [&'static str],
 
-    separator: *const u8,
-    pattern: *const u8,
+    separator: Option<&'static str>,
+    pattern: Option<&'static CStr>,
 
-    text: *const u8,
-    unit: *const u8,
+    text: Option<&'static str>,
+    unit: Option<&'static str>,
 }
 
 impl options_table_entry {
     pub const fn const_default() -> Self {
         Self {
             name: "",
-            alternative_name: null_mut(),
             type_: options_table_type::OPTIONS_TABLE_STRING,
             scope: 0,
             flags: 0,
@@ -2843,10 +2839,10 @@ impl options_table_entry {
             default_str: None,
             default_num: 0,
             default_arr: &[],
-            separator: null(),
-            pattern: null(),
-            text: null(),
-            unit: null(),
+            separator: None,
+            pattern: None,
+            text: None,
+            unit: None,
         }
     }
 }

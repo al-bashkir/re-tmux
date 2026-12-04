@@ -697,11 +697,8 @@ unsafe fn options_array_free_index(o: *mut options_entry) -> u32 {
 // note one difference was that this function previously could avoid allocation on error
 pub unsafe fn options_array_assign(o: *mut options_entry, s: &str) -> Result<(), CString> {
     unsafe {
-        let mut separator = (*(*o).tableentry).separator;
-        if separator.is_null() {
-            separator = c!(" ,");
-        }
-        if *separator == 0 {
+        let separator = (*(*o).tableentry).separator.unwrap_or(" ,");
+        if separator.is_empty() {
             if s.is_empty() {
                 return Ok(());
             }
@@ -714,7 +711,9 @@ pub unsafe fn options_array_assign(o: *mut options_entry, s: &str) -> Result<(),
         }
         let copy = xstrdup__(s);
         let mut string = copy;
-        while let Some(next) = NonNull::new(strsep(&raw mut string, separator)) {
+        // The separators of the table have no NUL, so this keeps all of them.
+        let separator = CString::new(separator).unwrap_or_default();
+        while let Some(next) = NonNull::new(strsep(&raw mut string, separator.as_ptr().cast())) {
             let next = next.as_ptr();
             if *next == 0 {
                 continue;
@@ -1041,18 +1040,15 @@ pub unsafe fn options_set_string_cstr(
     new: *const u8,
 ) -> *mut options_entry {
     unsafe {
-        let mut separator = c!("");
+        let mut separator = "";
 
         let mut o = options_get_only(oo, name);
         let value = if !o.is_null() && append && OPTIONS_IS_STRING(o) {
             if !name.starts_with('@') {
-                separator = (*(*o).tableentry).separator;
-                if separator.is_null() {
-                    separator = c!("");
-                }
+                separator = (*(*o).tableentry).separator.unwrap_or("");
             }
             let mut joined = CStr::from_ptr((*o).value.string.cast()).to_bytes().to_vec();
-            joined.extend_from_slice(CStr::from_ptr(separator.cast()).to_bytes());
+            joined.extend_from_slice(separator.as_bytes());
             joined.extend_from_slice(CStr::from_ptr(new.cast()).to_bytes());
             joined.push(b'\0');
             xstrdup(joined.as_ptr()).as_ptr()
@@ -1337,7 +1333,9 @@ unsafe fn options_from_string_check(
         if (*oe).name == "default-shell" && !checkshell_(value) {
             return Err(CString::new(format!("not a suitable shell: {}", _s(value))).unwrap());
         }
-        if !(*oe).pattern.is_null() && fnmatch((*oe).pattern, value, 0) != 0 {
+        if let Some(pattern) = (*oe).pattern
+            && fnmatch(pattern.as_ptr().cast(), value, 0) != 0
+        {
             return Err(CString::new(format!("value is invalid: {}", _s(value))).unwrap());
         }
         if ((*oe).flags & OPTIONS_TABLE_IS_STYLE) != 0
