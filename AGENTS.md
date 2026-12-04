@@ -36,12 +36,14 @@ touches it (see "How to change code").
 - Needs libevent 2 (`libevent_core`) and a terminfo database.
 - If only the versioned `libevent_core-2.1.so.7` is installed, add a link
   directory: see "From source" in `README.md`.
-- `cargo build` must have 0 warnings. `cargo fmt --check` and
-  `cargo clippy --all-targets` must be clean.
-- `cargo fmt --check` does not see modules declared inside the `cfg_pub_mods!`
-  macro. Run `rustfmt --check --edition 2024 FILE` on each new file, and
-  format changed lines of old files by hand (never reformat a whole old
-  file).
+- `cargo build` must have 0 warnings. `cargo clippy --all-targets` must be
+  clean.
+- Every Rust file must be in rustfmt form:
+  `git ls-files '*.rs' | xargs rustfmt --check --edition 2024`.
+  `cargo fmt --check` is not enough: it does not see the modules declared
+  inside the `cfg_pub_mods!` macro. `rustfmt.toml` has nightly-only options,
+  and CI checks with stable and with nightly rustfmt, so format with nightly
+  rustfmt when you have it.
 
 ## Tests
 
