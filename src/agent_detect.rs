@@ -62,11 +62,19 @@ const KNOWN_NAMES: &[&[u8]] = &[
     b"crush",
 ];
 /// Most processes that one name check looks at.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 const JOB_MAX: usize = 32;
 /// Most bytes read from one /proc file: the words that count are at the start.
 #[cfg(target_os = "linux")]
 const READ_MAX: usize = 4096;
+/// Most bytes that the arguments and the environment of one process can have on macOS, for the
+/// process to be read.
+#[cfg(target_os = "macos")]
+const PROCARGS_MAX: usize = 1 << 20;
+/// The kind of `proc_listpids` that lists the processes of one process group (libproc.h; the libc
+/// crate has the function, not the constant).
+#[cfg(target_os = "macos")]
+const PROC_PGRP_ONLY: u32 = 2;
 
 /// The name of a program from one word of its command line: the base name, without the dash of a
 /// login shell, up to the first dot (so "/usr/lib/x/codex.js" gives "codex"; a dot at the start
@@ -289,8 +297,72 @@ fn read_proc(pid: i32, file: &str) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// The command line from a `KERN_PROCARGS2` buffer of macOS: the words are separated by NUL, as in
+/// /proc/PID/cmdline. The buffer has the number of arguments (a native `i32`), the path of the
+/// program, NUL padding, the arguments and then the environment. If the buffer has fewer words
+/// than the number says, the words that are there count. None if there is no word.
+#[cfg(any(target_os = "macos", test))]
+fn procargs2_argv(buf: &[u8]) -> Option<Vec<u8>> {
+    let (argc, rest) = buf.split_first_chunk::<4>()?;
+    let argc = usize::try_from(i32::from_ne_bytes(*argc))
+        .ok()?
+        .min(buf.len());
+    if argc == 0 {
+        return None;
+    }
+    let path_end = rest.iter().position(|&b| b == 0)?;
+    let rest = &rest[path_end..];
+    let rest = &rest[rest.iter().position(|&b| b != 0).unwrap_or(rest.len())..];
+    let mut argv = Vec::new();
+    for word in rest.split_inclusive(|&b| b == 0).take(argc) {
+        argv.extend_from_slice(word.strip_suffix(&[0]).unwrap_or(word));
+        argv.push(0);
+    }
+    (!argv.is_empty()).then_some(argv)
+}
+
+/// The command line of the process `pid` on macOS (see `procargs2_argv`).
+#[cfg(target_os = "macos")]
+fn procargs(pid: libc::pid_t) -> Option<Vec<u8>> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    let mut size = 0;
+    // SAFETY: mib has the 3 integers that the call reads; with a null buffer the call only gives
+    // the size.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || size == 0 || size > PROCARGS_MAX {
+        return None;
+    }
+    let mut buf = vec![0u8; size];
+    // SAFETY: buf has `size` bytes, and the call writes at most that many and sets `size` to the
+    // number it wrote.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            buf.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    buf.truncate(size);
+    procargs2_argv(&buf)
+}
+
 /// The process group of the foreground job of the terminal `fd`.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn foreground_pgrp(fd: i32) -> Option<i32> {
     if fd == -1 {
         return None;
@@ -327,15 +399,48 @@ pub fn foreground_cmdline(fd: i32) -> Option<Vec<u8>> {
     read_proc(foreground_pgrp(fd)?, "cmdline")
 }
 
+/// The agent name of the foreground job of the terminal `fd` on macOS: the leader of the process
+/// group, then the other processes of the group (at most `JOB_MAX`).
+#[cfg(target_os = "macos")]
+pub fn foreground_agent_name(fd: i32, _shell: i32, extra: &[u8]) -> Option<Vec<u8>> {
+    let pgrp = foreground_pgrp(fd)?;
+    let mut pids = [0 as libc::pid_t; JOB_MAX];
+    // SAFETY: pids has the number of bytes that is given; the call writes at most that many.
+    let bytes = unsafe {
+        libc::proc_listpids(
+            PROC_PGRP_ONLY,
+            pgrp as u32,
+            pids.as_mut_ptr().cast(),
+            size_of_val(&pids) as i32,
+        )
+    };
+    // The call gives the number of bytes it wrote.
+    let n = (bytes.max(0) as usize / size_of::<libc::pid_t>()).min(JOB_MAX);
+    std::iter::once(pgrp)
+        .chain(
+            pids[..n]
+                .iter()
+                .copied()
+                .filter(|&pid| pid > 0 && pid != pgrp),
+        )
+        .find_map(|pid| agent_name(&procargs(pid)?, extra))
+}
+
+/// The command line of the leader of the foreground job of the terminal `fd` on macOS.
+#[cfg(target_os = "macos")]
+pub fn foreground_cmdline(fd: i32) -> Option<Vec<u8>> {
+    procargs(foreground_pgrp(fd)?)
+}
+
 /// Other systems have no guessed agents.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn foreground_agent_name(fd: i32, shell: i32, extra: &[u8]) -> Option<Vec<u8>> {
     let _ = (fd, shell, extra);
     None
 }
 
 /// Other systems have no guessed agents.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn foreground_cmdline(fd: i32) -> Option<Vec<u8>> {
     let _ = fd;
     None
@@ -440,6 +545,31 @@ mod tests {
         );
         assert!(parse_stat(b"bad").is_none());
         assert!(parse_stat(b"1 (x) S 1").is_none());
+    }
+
+    /// A buffer of `KERN_PROCARGS2`: argc, the path of the program, then NUL padding, then the
+    /// arguments and the environment.
+    fn buffer(argc: i32, rest: &[u8]) -> Vec<u8> {
+        [&argc.to_ne_bytes()[..], rest].concat()
+    }
+
+    #[test]
+    fn arguments_of_a_macos_process() {
+        let rest = b"/usr/local/bin/node\0\0\0\0node\0/x/codex.js\0HOME=/u\0";
+        assert_eq!(
+            procargs2_argv(&buffer(2, rest)),
+            Some(b"node\0/x/codex.js\0".to_vec())
+        );
+        // More arguments than the buffer has: the words that are there.
+        assert_eq!(
+            procargs2_argv(&buffer(5, b"/bin/sh\0\0sh\0-c\0")),
+            Some(b"sh\0-c\0".to_vec())
+        );
+        assert_eq!(procargs2_argv(&buffer(0, rest)), None);
+        assert_eq!(procargs2_argv(&buffer(-1, rest)), None);
+        assert_eq!(procargs2_argv(&[2, 0, 0]), None);
+        assert_eq!(procargs2_argv(&buffer(2, b"/usr/bin/node")), None);
+        assert_eq!(procargs2_argv(&buffer(2, b"/usr/bin/node\0\0\0")), None);
     }
 
     #[test]
