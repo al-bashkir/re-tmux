@@ -3901,6 +3901,7 @@ mod tests {
             assert_eq!(cstr_to_str(c.term_name), "unknown");
             // The name of the client comes from the process ID with no terminal name.
             assert_eq!(cstr_to_str(c.name), "client-0");
+            free_identified(&c);
 
             let mut c = blank_client();
             assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_TERM, b"\0"), 0);
@@ -3908,6 +3909,7 @@ mod tests {
             assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_DONE, b""), 0);
             assert_eq!(cstr_to_str(c.term_name), "unknown");
             assert_eq!(cstr_to_str(c.name), "/dev/x");
+            free_identified(&c);
 
             let mut c = blank_client();
             assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_TERM, b"xterm\0"), 0);
@@ -3917,6 +3919,18 @@ mod tests {
             assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_TERM, b"vt100\0"), -1);
             assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_DONE, b""), -1);
             assert_eq!(cstr_to_str(c.term_name), "xterm");
+            free_identified(&c);
+        }
+    }
+
+    /// Free the strings that the identify messages stored in `c`.
+    unsafe fn free_identified(c: &client) {
+        // SAFETY: each one is null or was allocated by server_client_dispatch_identify.
+        unsafe {
+            free_(c.term_name);
+            free_(c.ttyname);
+            free_(c.name.cast_mut());
+            free_(c.cwd.cast_mut());
         }
     }
 }

@@ -1723,7 +1723,14 @@ mod tests {
     }
 
     fn order(k1: &str, k2: &str) -> cmp::Ordering {
-        options_array_cmp(&item(k1), &item(k2))
+        let (a, b) = (item(k1), item(k2));
+        let ordering = options_array_cmp(&a, &b);
+        // SAFETY: item allocated both keys with xstrdup__.
+        unsafe {
+            free_(a.key);
+            free_(b.key);
+        }
+        ordering
     }
 
     #[test]
