@@ -993,6 +993,34 @@ pub unsafe fn options_get_number_(oo: *const options, name: &str) -> i64 {
     }
 }
 
+/// The global options, for the readers below.
+fn options_global() -> *const options {
+    // SAFETY: GLOBAL_OPTIONS is set once at the start of the process and read in the server
+    // thread only.
+    let oo = unsafe { GLOBAL_OPTIONS };
+    if oo.is_null() {
+        fatalx_!("the global options are not set up");
+    }
+    oo
+}
+
+/// The value of a number option of the global options. It stops the process, as
+/// `options_get_number_`, for a name that is not an option or not a number.
+pub fn options_global_number(name: &str) -> i64 {
+    // SAFETY: `options_global` gives a valid options tree, which lives as long as the process.
+    unsafe { options_get_number_(options_global(), name) }
+}
+
+/// The bytes of a string option of the global options (up to the first NUL). It stops the process,
+/// as `options_get_string_`, for a name that is not an option or not a string.
+pub fn options_global_string(name: &str) -> Vec<u8> {
+    // SAFETY: as above; the value of a string option is a valid C string, and it is copied before
+    // any other code can change the option.
+    unsafe { CStr::from_ptr(options_get_string_(options_global(), name).cast()) }
+        .to_bytes()
+        .to_vec()
+}
+
 /// panics if internally stored value is out of range of returned type
 #[track_caller]
 pub fn options_get_number___<T: TryFrom<i64>>(oo: &options, name: &str) -> T {
