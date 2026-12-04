@@ -237,7 +237,6 @@ pub unsafe fn server_start(
 
         input_key_build();
         utf8_update_width_cache();
-        rb_init(&raw mut WINDOWS);
         rb_init(&raw mut ALL_WINDOW_PANES);
         tailq_init(&raw mut CLIENTS);
         rb_init(&raw mut SESSIONS);
@@ -537,7 +536,7 @@ unsafe fn server_child_signal() {
 
 unsafe fn server_child_exited(pid: pid_t, status: i32) {
     unsafe {
-        for w in rb_foreach(&raw mut WINDOWS).map(NonNull::as_ptr) {
+        for w in all_windows().map(NonNull::as_ptr) {
             for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
                 if (*wp).pid == pid {
                     (*wp).status = status;
@@ -566,7 +565,7 @@ unsafe fn server_child_stopped(pid: pid_t, status: i32) {
             return;
         }
 
-        for w in rb_foreach(&raw mut WINDOWS).map(NonNull::as_ptr) {
+        for w in all_windows().map(NonNull::as_ptr) {
             for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
                 if (*wp).pid == pid && killpg(pid, SIGCONT) != 0 {
                     kill(pid, SIGCONT);
