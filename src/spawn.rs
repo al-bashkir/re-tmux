@@ -298,15 +298,16 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
                 cwd = if item.is_null() {
                     xstrdup((*sc).cwd).as_ptr()
                 } else {
-                    format_single(item, &cstr_to_str((*sc).cwd), c, ts, null_mut(), null_mut())
+                    format_single_cstr(item, (*sc).cwd, c, ts, null_mut(), null_mut())
                 };
                 if *cwd != b'/' {
-                    new_cwd = format_nul!(
-                        "{}{}{}",
-                        _s(server_client_get_cwd(c, ts)),
-                        if *cwd != b'\0' { "/" } else { "" },
-                        _s(cwd)
-                    );
+                    let mut joined = CStr::from_ptr(server_client_get_cwd(c, ts).cast()).to_bytes().to_vec();
+                    if *cwd != b'\0' {
+                        joined.push(b'/');
+                    }
+                    joined.extend_from_slice(CStr::from_ptr(cwd.cast()).to_bytes());
+                    joined.push(b'\0');
+                    new_cwd = xstrdup(joined.as_ptr()).as_ptr();
                     free_(cwd);
                     cwd = new_cwd;
                 }
