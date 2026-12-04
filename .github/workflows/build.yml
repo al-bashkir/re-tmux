@@ -37,7 +37,7 @@ jobs:
         if: matrix.os == 'macos-latest'
         run: |
           brew update
-          brew install ncurses # libevent is already installed in github runner
+          brew install ncurses libevent # build.rs links libevent statically from brew
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
@@ -68,6 +68,7 @@ jobs:
   build:
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, ubuntu-24.04-arm]
     steps:
