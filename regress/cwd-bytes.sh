@@ -65,5 +65,20 @@ check '#{session_path}' s4 /
 $TMUX -C attach -t s4 -c "$DIR/$bad" </dev/null >/dev/null || fail "attach -c"
 check '#{session_path}' s4 "$DIR/$bad"
 
+# PWD of the new process keeps the bytes. This reads /proc, so it works only
+# on Linux. A command with 3 arguments has no shell that could set PWD again.
+if [ -r /proc/self/environ ]; then
+	$TMUX set -g remain-on-exit on || fail "set remain-on-exit"
+	id=$($TMUX neww -d -P -F '#{pane_id}' -c "$DIR/$bad" cp /proc/self/environ "$DIR/env") ||
+		fail "neww cp"
+	i=0
+	while [ "$($TMUX display -p -t "$id" '#{pane_dead}')" != 1 ] && [ $i -lt 50 ]; do
+		sleep 0.1
+		i=$((i + 1))
+	done
+	got=$(tr '\0' '\n' <"$DIR/env" | grep -a '^PWD=')
+	[ "$got" = "PWD=$DIR/$bad" ] || fail "PWD: got '$got', want 'PWD=$DIR/$bad'"
+fi
+
 $TMUX kill-server 2>/dev/null
 exit 0

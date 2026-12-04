@@ -510,21 +510,21 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
             // Store current working directory and change to new one.
             let home = find_home();
             let path = std::env::current_dir();
-            let mut actual_cwd: Option<String> = None;
+            let mut actual_cwd: *const u8 = std::ptr::null();
             if path.is_ok() {
                 if std::env::set_current_dir(cstr_to_os((*new_wp).cwd)).is_ok() {
-                    actual_cwd = Some(cstr_to_str((*new_wp).cwd).into_owned());
+                    actual_cwd = (*new_wp).cwd;
                 } else if let Some(home) = home
                     && std::env::set_current_dir(cstr_to_os(home.as_ptr().cast())).is_ok()
                 {
-                    actual_cwd = Some(home.to_string_lossy().into_owned());
+                    actual_cwd = home.as_ptr().cast();
                 } else if std::env::set_current_dir("/").is_ok() {
-                    actual_cwd = Some("/".to_string());
+                    actual_cwd = c!("/");
                 }
             }
             // Change back to the old working directory, or home, or /.
             let restore_cwd = || {
-                if actual_cwd.is_some()
+                if !actual_cwd.is_null()
                     && !path
                         .as_ref()
                         .is_ok_and(|p| std::env::set_current_dir(p).is_ok())
@@ -579,8 +579,8 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
             }
 
             // Child process. Set PWD to the working directory.
-            if let Some(actual_cwd) = &actual_cwd {
-                environ_set!(child, c!("PWD"), environ_flags::empty(), "{}", actual_cwd);
+            if !actual_cwd.is_null() {
+                environ_set_cstr(child, c!("PWD"), environ_flags::empty(), actual_cwd);
             }
 
             // Update terminal escape characters from the session if available and
