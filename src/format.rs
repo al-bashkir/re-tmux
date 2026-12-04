@@ -3329,7 +3329,7 @@ pub unsafe fn format_cb_window_linked_sessions(ft: *mut format_tree) -> format_t
         let w = (*(*ft).wl).window;
         let mut n: u32 = 0;
 
-        for sg in rb_foreach(&raw mut SESSION_GROUPS).map(NonNull::as_ptr) {
+        for sg in all_session_groups().map(NonNull::as_ptr) {
             let s = tailq_first(&raw mut (*sg).sessions);
             if winlink_find_by_window(&raw mut (*s).windows, w).is_some() {
                 n += 1;

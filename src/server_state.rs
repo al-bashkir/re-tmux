@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::ptr::NonNull;
 use std::rc::Rc;
 
-use crate::{session, window, window_pane};
+use crate::{session, session_group, window, window_pane};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WindowId(pub u32);
@@ -117,6 +117,9 @@ pub struct ServerState {
     pub sessions: Table<SessionId, session>,
     /// Live sessions by name. `str` order is byte order, the order of C `strcmp`.
     session_names: RefCell<BTreeMap<Rc<str>, SessionId>>,
+    /// Session groups by name, in `strcmp` order. A group is freed as soon as it is removed, and
+    /// its name never changes.
+    session_groups: RefCell<BTreeMap<Rc<str>, NonNull<session_group>>>,
 }
 
 impl ServerState {
@@ -126,6 +129,7 @@ impl ServerState {
             panes: Table::new(),
             sessions: Table::new(),
             session_names: RefCell::new(BTreeMap::new()),
+            session_groups: RefCell::new(BTreeMap::new()),
         }
     }
 
@@ -138,6 +142,18 @@ impl ServerState {
         names
             .range::<str, _>((lower, Unbounded))
             .find_map(|(name, &id)| self.sessions.find(id).map(|p| (Rc::clone(name), p)))
+    }
+
+    /// The first session group with a name greater than `after` (the first one for `None`), with
+    /// its name.
+    fn next_session_group(&self, after: Option<&str>) -> Option<(Rc<str>, NonNull<session_group>)> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let groups = self.session_groups.borrow();
+        let lower = after.map_or(Unbounded, Excluded);
+        groups
+            .range::<str, _>((lower, Unbounded))
+            .next()
+            .map(|(name, &p)| (Rc::clone(name), p))
     }
 }
 
@@ -219,6 +235,35 @@ pub fn all_sessions() -> impl Iterator<Item = NonNull<session>> {
     let mut cur: Option<Rc<str>> = None;
     std::iter::from_fn(move || {
         let (name, p) = with_state(|s| s.next_session(cur.as_deref()))?;
+        cur = Some(name);
+        Some(p)
+    })
+}
+
+/// Add a session group under its name.
+pub fn insert_session_group(name: &str, g: NonNull<session_group>) {
+    with_state(|st| {
+        let old = st.session_groups.borrow_mut().insert(name.into(), g);
+        debug_assert!(old.is_none(), "session group name inserted twice");
+    });
+}
+
+/// Take a session group out of the map: call it right before the free, with the name the group
+/// was inserted under.
+pub fn remove_session_group(name: &str) -> Option<NonNull<session_group>> {
+    with_state(|st| st.session_groups.borrow_mut().remove(name))
+}
+
+/// The session group with this name.
+pub fn find_session_group(name: &str) -> Option<NonNull<session_group>> {
+    with_state(|st| st.session_groups.borrow().get(name).copied())
+}
+
+/// All session groups in name order. A cursor like `all_sessions`.
+pub fn all_session_groups() -> impl Iterator<Item = NonNull<session_group>> {
+    let mut cur: Option<Rc<str>> = None;
+    std::iter::from_fn(move || {
+        let (name, p) = with_state(|s| s.next_session_group(cur.as_deref()))?;
         cur = Some(name);
         Some(p)
     })
@@ -392,6 +437,61 @@ mod tests {
             assert_eq!(remove_session(SessionId(id)), Some(session_at(id)));
         }
         assert_eq!(session_ids(), Vec::<u32>::new());
+    }
+
+    // Never dereferenced: the address says which group the cursor gave.
+    fn group_at(k: usize) -> NonNull<session_group> {
+        NonNull::new((k * 0x100) as *mut session_group).unwrap()
+    }
+
+    fn group_ids() -> Vec<usize> {
+        all_session_groups()
+            .map(|p| p.as_ptr() as usize / 0x100)
+            .collect()
+    }
+
+    #[test]
+    fn session_groups_by_name() {
+        // Byte order: "B" < "a" < "b".
+        for (k, name) in [(1, "b"), (2, "a"), (3, "B")] {
+            insert_session_group(name, group_at(k));
+        }
+        assert_eq!(group_ids(), [3, 2, 1]);
+        assert_eq!(find_session_group("a"), Some(group_at(2)));
+
+        assert_eq!(remove_session_group("a"), Some(group_at(2)));
+        assert_eq!(find_session_group("a"), None);
+        assert_eq!(group_ids(), [3, 1]);
+        assert_eq!(remove_session_group("a"), None);
+
+        // The name of a removed group is free again.
+        insert_session_group("a", group_at(4));
+        assert_eq!(group_ids(), [3, 4, 1]);
+
+        for name in ["a", "b", "B"] {
+            assert!(remove_session_group(name).is_some());
+        }
+        assert_eq!(group_ids(), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn all_session_groups_survives_remove_in_body() {
+        for (k, name) in [(1, "a"), (2, "b"), (3, "c")] {
+            insert_session_group(name, group_at(k));
+        }
+        let mut visited = Vec::new();
+        // take(): a broken cursor fails the test instead of looping for ever.
+        for p in all_session_groups().take(5) {
+            visited.push(p.as_ptr() as usize / 0x100);
+            if visited.len() == 1 {
+                // Remove the current group and the next one in the loop body.
+                remove_session_group("a");
+                remove_session_group("b");
+            }
+        }
+        assert_eq!(visited, [1, 3]);
+        remove_session_group("c");
+        assert_eq!(group_ids(), Vec::<usize>::new());
     }
 
     #[test]
