@@ -11,7 +11,9 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::{utf8_data, utf8_state, utf8_towc, wchar_t};
+#![forbid(unsafe_code)]
+
+use crate::{utf8_data, utf8_towc, wchar_t};
 
 /// Does the character end with a zero width joiner (U+200D)?
 pub fn utf8_has_zwj(ud: &utf8_data) -> bool {
@@ -79,16 +81,12 @@ fn utf8_regional_count(data: &[u8]) -> usize {
 
 /// Should these two characters combine?
 pub fn utf8_should_combine(with: &utf8_data, add: &utf8_data) -> bool {
-    let (mut w, mut a): (wchar_t, wchar_t) = (0, 0);
-    // SAFETY: with and add are valid references; w and a are valid for writes.
-    unsafe {
-        if utf8_towc(with, &raw mut w) != utf8_state::UTF8_DONE {
-            return false;
-        }
-        if utf8_towc(add, &raw mut a) != utf8_state::UTF8_DONE {
-            return false;
-        }
-    }
+    let Some(w) = utf8_towc(with) else {
+        return false;
+    };
+    let Some(a) = utf8_towc(add) else {
+        return false;
+    };
     should_combine_data(w, a, with.initialized_slice(), add.initialized_slice())
 }
 

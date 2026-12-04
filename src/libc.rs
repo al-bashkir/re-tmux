@@ -153,19 +153,11 @@ pub(crate) use errno;
 
 /// The `errno` of this thread.
 #[cfg(target_os = "linux")]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the callers move to it one by one")
-)]
 pub fn get_errno() -> i32 {
     // SAFETY: __errno_location always gives the valid errno of this thread.
     unsafe { *::libc::__errno_location() }
 }
 #[cfg(target_os = "macos")]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the callers move to it one by one")
-)]
 pub fn get_errno() -> i32 {
     // SAFETY: __error always gives the valid errno of this thread.
     unsafe { *::libc::__error() }
@@ -210,30 +202,112 @@ macro_rules! c_eprintln {
 }
 pub(crate) use c_eprintln;
 
-#[cfg(target_os = "linux")]
-#[expect(non_snake_case)]
-#[inline]
-pub fn MB_CUR_MAX() -> usize {
-    unsafe extern "C" {
-        unsafe fn __ctype_get_mb_cur_max() -> usize;
-    }
-    unsafe { __ctype_get_mb_cur_max() }
-}
-
-#[cfg(target_os = "macos")]
-#[expect(non_snake_case)]
-#[inline]
-pub fn MB_CUR_MAX() -> usize {
-    unsafe extern "C" {
-        unsafe fn ___mb_cur_max() -> i32;
-    }
-    unsafe { ___mb_cur_max() as usize }
-}
-
 unsafe extern "C" {
-    pub fn wcwidth(c: wchar_t) -> i32;
-    pub fn mbtowc(pwc: *mut wchar_t, s: *const u8, n: usize) -> i32;
+    #[link_name = "wcwidth"]
+    fn c_wcwidth(c: wchar_t) -> i32;
+    #[link_name = "mbrtowc"]
+    fn c_mbrtowc(pwc: *mut wchar_t, s: *const u8, n: usize, ps: *mut MbState) -> usize;
+    #[link_name = "wcrtomb"]
+    fn c_wcrtomb(s: *mut u8, wc: wchar_t, ps: *mut MbState) -> usize;
     pub fn wctomb(s: *mut u8, wc: wchar_t) -> i32;
+}
+
+#[cfg(feature = "utf8proc")]
+unsafe extern "C" {
+    fn utf8proc_wcwidth(_: wchar_t) -> i32;
+    fn utf8proc_mbtowc(_: *mut wchar_t, _: *const u8, _: usize) -> i32;
+    fn utf8proc_wctomb(_: *mut u8, _: wchar_t) -> i32;
+}
+
+/// A multibyte conversion state, all zero: the initial state. It is bigger than `mbstate_t` of
+/// glibc (8 bytes) and of macOS (128 bytes).
+#[repr(C, align(16))]
+struct MbState([u8; 128]);
+
+impl MbState {
+    const fn new() -> Self {
+        Self([0; 128])
+    }
+}
+
+/// The longest multibyte character of any locale (`MB_LEN_MAX` of glibc is 16).
+const MB_LEN_MAX: usize = 32;
+
+/// Result of reading one character with [`mbrtowc`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum MbChar {
+    /// A character.
+    Char(wchar_t),
+    /// A NUL character.
+    Nul,
+    /// Not a character, or only the start of one. Holds the `errno` after the call.
+    Invalid(i32),
+}
+
+/// Read the first character of `s` in the locale of `LC_CTYPE`, from a fresh state (as
+/// `mbtowc` after a reset). A character that is cut by the end of `s` is `Invalid`, as for
+/// `mbtowc`: `mbrtowc` says "incomplete" for it and `errno` is not set.
+pub fn mbrtowc(s: &[u8]) -> MbChar {
+    let mut wc: wchar_t = 0;
+    #[cfg(feature = "utf8proc")]
+    // SAFETY: wc is valid for a write and s is valid for s.len() bytes.
+    let value = unsafe { utf8proc_mbtowc(&raw mut wc, s.as_ptr(), s.len()) };
+    #[cfg(not(feature = "utf8proc"))]
+    let value = {
+        let mut state = MbState::new();
+        // SAFETY: wc is valid for a write, s is valid for s.len() bytes and state is a zeroed
+        // buffer that is big enough for an mbstate_t.
+        let n = unsafe { c_mbrtowc(&raw mut wc, s.as_ptr(), s.len(), &raw mut state) };
+        // (size_t)-1 is an invalid sequence and (size_t)-2 an incomplete one: both are -1.
+        if n >= usize::MAX - 1 { -1 } else { n as i32 }
+    };
+    match value {
+        -1 => MbChar::Invalid(get_errno()),
+        0 => MbChar::Nul,
+        _ => MbChar::Char(wc),
+    }
+}
+
+/// Write the bytes of the character `wc` in the locale of `LC_CTYPE`, from a fresh state, to
+/// the start of `out`. Gives the number of bytes, or the `errno` if `wc` is not a character.
+/// A character that does not fit in `out` is an `EILSEQ` error (nothing is written).
+pub fn wcrtomb(wc: wchar_t, out: &mut [u8]) -> Result<usize, i32> {
+    let mut buf = [0u8; MB_LEN_MAX];
+    #[cfg(feature = "utf8proc")]
+    // SAFETY: buf is valid for the bytes of one character.
+    let n = unsafe { utf8proc_wctomb(buf.as_mut_ptr(), wc) };
+    #[cfg(not(feature = "utf8proc"))]
+    let n = {
+        let mut state = MbState::new();
+        // SAFETY: buf is as long as the longest character and state is a zeroed buffer that is
+        // big enough for an mbstate_t.
+        let n = unsafe { c_wcrtomb(buf.as_mut_ptr(), wc, &raw mut state) };
+        if n == usize::MAX { -1 } else { n as i32 }
+    };
+    if n < 0 {
+        return Err(get_errno());
+    }
+    let n = n as usize;
+    match (buf.get(..n), out.get_mut(..n)) {
+        (Some(from), Some(to)) => {
+            to.copy_from_slice(from);
+            Ok(n)
+        }
+        _ => Err(::libc::EILSEQ),
+    }
+}
+
+/// The width of a character in cells: -1 if it cannot be printed (`wcwidth`).
+pub fn wcwidth(wc: wchar_t) -> i32 {
+    // SAFETY: the function only reads its argument.
+    unsafe { c_wcwidth(wc) }
+}
+
+/// The width of a character in cells, from utf8proc.
+#[cfg(feature = "utf8proc")]
+pub fn utf8proc_width(wc: wchar_t) -> i32 {
+    // SAFETY: the function only reads its argument.
+    unsafe { utf8proc_wcwidth(wc) }
 }
 
 #[inline]
@@ -419,5 +493,89 @@ mod errno_tests {
         let fd = unsafe { ::libc::open(c"/nonexistent/retmux".as_ptr(), ::libc::O_RDONLY) };
         assert_eq!(fd, -1);
         assert_eq!(get_errno(), ::libc::ENOENT);
+    }
+}
+
+#[cfg(test)]
+mod multibyte_tests {
+    use super::*;
+
+    fn utf8_locale() {
+        // SAFETY: both locale names are NUL-terminated.
+        unsafe {
+            if setlocale(LC_CTYPE, crate::c!("C.UTF-8")).is_null() {
+                setlocale(LC_CTYPE, crate::c!("en_US.UTF-8"));
+            }
+        }
+    }
+
+    #[test]
+    fn mbrtowc_reads_the_first_character() {
+        utf8_locale();
+        assert_eq!(mbrtowc(b"a"), MbChar::Char('a' as wchar_t));
+        assert_eq!(mbrtowc("\u{e9}".as_bytes()), MbChar::Char(0xe9));
+        assert_eq!(mbrtowc("\u{4e2d}x".as_bytes()), MbChar::Char(0x4e2d));
+        assert_eq!(mbrtowc("\u{1f600}".as_bytes()), MbChar::Char(0x1f600));
+        // As mbtowc did: a value above U+10FFFF with a valid 4 byte form is a character.
+        assert_eq!(mbrtowc(b"\xf4\x90\x80\x80"), MbChar::Char(0x110000));
+        assert_eq!(mbrtowc(b"\0a"), MbChar::Nul);
+    }
+
+    #[test]
+    fn mbrtowc_rejects_bad_bytes() {
+        utf8_locale();
+        let bad = |s: &[u8]| matches!(mbrtowc(s), MbChar::Invalid(_));
+        // Cut in the middle of a character (mbrtowc says "incomplete"), also with no bytes.
+        assert!(bad(b"\xe4\xb8"));
+        assert!(bad(b"\xf0\x9f\x98"));
+        assert!(bad(b""));
+        // Stray continuation byte, overlong form, surrogate, byte that never starts one.
+        assert!(bad(b"\x80"));
+        assert!(bad(b"\xc0\x80"));
+        assert!(bad(b"\xed\xa0\x80"));
+        assert!(bad(b"\xff"));
+        // A failed read does not change the next one (no state is kept).
+        assert_eq!(mbrtowc("\u{4e2d}".as_bytes()), MbChar::Char(0x4e2d));
+        assert_eq!(mbrtowc(b"a"), MbChar::Char('a' as wchar_t));
+    }
+
+    #[test]
+    fn mbrtowc_gives_errno_of_an_invalid_sequence() {
+        utf8_locale();
+        assert_eq!(mbrtowc(b"\xff"), MbChar::Invalid(::libc::EILSEQ));
+    }
+
+    #[test]
+    fn wcrtomb_writes_the_bytes() {
+        utf8_locale();
+        let mut out = [0xaau8; 8];
+        assert_eq!(wcrtomb('a' as wchar_t, &mut out), Ok(1));
+        assert_eq!(out[..2], [b'a', 0xaa]);
+        assert_eq!(wcrtomb(0x4e2d, &mut out), Ok(3));
+        assert_eq!(out[..4], [0xe4, 0xb8, 0xad, 0xaa]);
+        assert_eq!(wcrtomb(0x1f600, &mut out), Ok(4));
+        assert_eq!(out[..4], "\u{1f600}".as_bytes()[..]);
+        // As wctomb did: NUL is one byte, above U+10FFFF has 4 bytes, a surrogate is an error.
+        assert_eq!(wcrtomb(0, &mut out), Ok(1));
+        assert_eq!(wcrtomb(0x110000, &mut out), Ok(4));
+        assert_eq!(wcrtomb(0xd800, &mut out), Err(::libc::EILSEQ));
+        assert_eq!(wcrtomb(-1, &mut out), Err(::libc::EILSEQ));
+    }
+
+    #[test]
+    fn wcrtomb_does_not_write_past_a_short_buffer() {
+        utf8_locale();
+        let mut out = [0xaau8; 2];
+        assert_eq!(wcrtomb(0x4e2d, &mut out), Err(::libc::EILSEQ));
+        assert_eq!(out, [0xaa; 2]);
+    }
+
+    #[test]
+    fn wcwidth_of_common_characters() {
+        utf8_locale();
+        assert_eq!(wcwidth('a' as wchar_t), 1);
+        assert_eq!(wcwidth(0x4e2d), 2);
+        assert_eq!(wcwidth(0x0301), 0);
+        assert_eq!(wcwidth(0x9f), -1);
     }
 }

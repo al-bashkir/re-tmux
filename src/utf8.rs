@@ -26,13 +26,6 @@ use crate::options_::{
 };
 use crate::*;
 
-#[cfg(feature = "utf8proc")]
-unsafe extern "C" {
-    fn utf8proc_wcwidth(_: wchar_t) -> i32;
-    fn utf8proc_mbtowc(_: *mut wchar_t, _: *const u8, _: usize) -> i32;
-    fn utf8proc_wctomb(_: *mut char, _: wchar_t) -> i32;
-}
-
 // A single UTF-8 character.
 pub(crate) type utf8_char = c_uint;
 
@@ -440,68 +433,59 @@ pub fn utf8_copy(to: &mut utf8_data, from: &utf8_data) {
     to.width = from.width;
 }
 
-pub unsafe fn utf8_width(ud: *mut utf8_data, width: *mut i32) -> utf8_state {
-    unsafe {
-        let mut wc: wchar_t = 0;
-
-        if utf8_towc(ud, &raw mut wc) != utf8_state::UTF8_DONE {
-            return utf8_state::UTF8_ERROR;
-        }
-        if let Some(w) = UTF8_WIDTH_CACHE.with(|c| c.borrow().get(&wc).copied()) {
-            *width = w as i32;
-            log_debug!("cached width for {:08X} is {}", wc, *width);
-            return utf8_state::UTF8_DONE;
-        }
-        if cfg!(feature = "utf8proc") {
-            #[cfg(feature = "utf8proc")]
-            {
-                *width = utf8proc_wcwidth(wc);
-                log_debug!("utf8proc_wcwidth({:05X}) returned {}", wc, *width);
-            }
-        } else {
-            *width = wcwidth(wc);
-            log_debug!("wcwidth({:05X}) returned {}", wc, *width);
-            #[expect(clippy::bool_to_int_with_if, reason = "more readable this way")]
-            if *width < 0 {
-                *width = if (0x80..=0x9f).contains(&wc) { 0 } else { 1 };
-            }
-        }
-        if *width >= 0 && *width <= 0xff {
-            return utf8_state::UTF8_DONE;
-        }
-        utf8_state::UTF8_ERROR
+/// The width in cells of the character in `ud`, or `None` if it is not a character or has no
+/// valid width.
+pub fn utf8_width(ud: &utf8_data) -> Option<i32> {
+    let wc = utf8_towc(ud)?;
+    if let Some(width) = UTF8_WIDTH_CACHE.with(|c| c.borrow().get(&wc).copied()) {
+        log_debug!("cached width for {:08X} is {}", wc, width);
+        return Some(width as i32);
     }
+    #[cfg(feature = "utf8proc")]
+    let width = {
+        let width = crate::libc::utf8proc_width(wc);
+        log_debug!("utf8proc_wcwidth({:05X}) returned {}", wc, width);
+        width
+    };
+    #[cfg(not(feature = "utf8proc"))]
+    let width = {
+        let width = crate::libc::wcwidth(wc);
+        log_debug!("wcwidth({:05X}) returned {}", wc, width);
+        if width < 0 {
+            // A control character of C1 has no width, any other character that wcwidth does not
+            // know is one cell.
+            i32::from(!(0x80..=0x9f).contains(&wc))
+        } else {
+            width
+        }
+    };
+    (0..=0xff).contains(&width).then_some(width)
 }
 
-pub unsafe fn utf8_towc(ud: *const utf8_data, wc: *mut wchar_t) -> utf8_state {
-    unsafe {
-        #[cfg(feature = "utf8proc")]
-        let value = utf8proc_mbtowc(wc, (*ud).data.as_ptr().cast(), (*ud).size as usize);
-        #[cfg(not(feature = "utf8proc"))]
-        let value = mbtowc(wc, (*ud).data.as_ptr().cast(), (*ud).size as usize);
-
-        match value {
-            -1 => {
-                log_debug!(
-                    "UTF-8 {}, mbtowc() {}",
-                    String::from_utf8_lossy((*ud).initialized_slice()),
-                    errno!(),
-                );
-                mbtowc(null_mut(), null(), MB_CUR_MAX());
-                return utf8_state::UTF8_ERROR;
-            }
-            0 => return utf8_state::UTF8_ERROR,
-            _ => (),
+/// The code point of the character in `ud`, or `None` if its bytes are not one character.
+pub fn utf8_towc(ud: &utf8_data) -> Option<wchar_t> {
+    // The size is a u8 but the data is UTF8_SIZE bytes: C would read past the end.
+    let bytes = &ud.data[..usize::from(ud.size).min(UTF8_SIZE)];
+    match mbrtowc(bytes) {
+        MbChar::Invalid(errno) => {
+            log_debug!(
+                "UTF-8 {}, mbtowc() {}",
+                String::from_utf8_lossy(bytes),
+                errno
+            );
+            None
         }
-        log_debug!(
-            "UTF-8 {1:0$} is U+{2:06X}",
-            (*ud).size as usize,
-            _s((&raw const (*ud).data).cast::<u8>()),
-            *wc as u32,
-        );
+        MbChar::Nul => None,
+        MbChar::Char(wc) => {
+            log_debug!(
+                "UTF-8 {1:0$} is U+{2:06X}",
+                bytes.len(),
+                _b(bytes),
+                wc as u32
+            );
+            Some(wc)
+        }
     }
-
-    utf8_state::UTF8_DONE
 }
 
 /// Check for a Unicode whitespace character.
@@ -528,11 +512,9 @@ pub fn utf8_has_whitespace(ud: &utf8_data) -> bool {
             tmp.data[..size].copy_from_slice(&data[offset..offset + size]);
             tmp.size = size as u8;
             tmp.have = size as u8;
-            let mut wc: wchar_t = 0;
-            // SAFETY: tmp and wc are valid for the call.
-            if unsafe { utf8_towc(&tmp, &mut wc) } != utf8_state::UTF8_DONE {
+            let Some(wc) = utf8_towc(&tmp) else {
                 return false;
-            }
+            };
             (wc, size)
         };
         offset += size;
@@ -557,31 +539,24 @@ pub fn utf8_has_whitespace(ud: &utf8_data) -> bool {
     false
 }
 
-pub unsafe fn utf8_fromwc(wc: wchar_t, ud: *mut utf8_data) -> utf8_state {
-    unsafe {
-        let mut width: i32 = 0;
-
-        #[cfg(feature = "utf8proc")]
-        let size = utf8proc_wctomb((*ud).data.as_mut_ptr().cast(), wc);
-        #[cfg(not(feature = "utf8proc"))]
-        let size = wctomb((*ud).data.as_mut_ptr().cast(), wc);
-
-        if size < 0 {
-            log_debug!("UTF-8 {}, wctomb() {}", wc, errno!());
-            wctomb(null_mut(), 0);
+pub fn utf8_fromwc(wc: wchar_t, ud: &mut utf8_data) -> utf8_state {
+    let size = match wcrtomb(wc, &mut ud.data) {
+        Err(errno) => {
+            log_debug!("UTF-8 {}, wctomb() {}", wc, errno);
             return utf8_state::UTF8_ERROR;
         }
-        if size == 0 {
-            return utf8_state::UTF8_ERROR;
+        Ok(0) => return utf8_state::UTF8_ERROR,
+        Ok(size) => size,
+    };
+    ud.have = size as u8;
+    ud.size = size as u8;
+    match utf8_width(ud) {
+        Some(width) => {
+            ud.width = width as u8;
+            utf8_state::UTF8_DONE
         }
-        (*ud).have = size as u8;
-        (*ud).size = size as u8;
-        if utf8_width(ud, &raw mut width) == utf8_state::UTF8_DONE {
-            (*ud).width = width as u8;
-            return utf8_state::UTF8_DONE;
-        }
+        None => utf8_state::UTF8_ERROR,
     }
-    utf8_state::UTF8_ERROR
 }
 
 pub unsafe fn utf8_open(ud: *mut utf8_data, ch: c_uchar) -> utf8_state {
@@ -603,8 +578,6 @@ pub unsafe fn utf8_open(ud: *mut utf8_data, ch: c_uchar) -> utf8_state {
 
 pub unsafe fn utf8_append(ud: *mut utf8_data, ch: c_uchar) -> utf8_state {
     unsafe {
-        let mut width: i32 = 0;
-
         if (*ud).have >= (*ud).size {
             fatalx("UTF-8 character overflow");
         }
@@ -625,9 +598,9 @@ pub unsafe fn utf8_append(ud: *mut utf8_data, ch: c_uchar) -> utf8_state {
         if (*ud).width == 0xff {
             return utf8_state::UTF8_ERROR;
         }
-        if utf8_width(ud, &raw mut width) != utf8_state::UTF8_DONE {
+        let Some(width) = utf8_width(&*ud) else {
             return utf8_state::UTF8_ERROR;
-        }
+        };
         (*ud).width = width as u8;
     }
     utf8_state::UTF8_DONE

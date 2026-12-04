@@ -1660,7 +1660,7 @@ unsafe fn tty_keys_extended_key(
 
         // Convert UTF-32 codepoint into internal representation.
         if nkey != keyc::KEYC_BSPACE as key_code && (nkey & !0x7f) != 0 {
-            if utf8_fromwc(nkey as wchar_t, &raw mut ud) == utf8_state::UTF8_DONE
+            if utf8_fromwc(nkey as wchar_t, &mut ud) == utf8_state::UTF8_DONE
                 && utf8_from_data(&raw const ud, &raw mut uc) == utf8_state::UTF8_DONE
             {
                 nkey = uc as key_code;

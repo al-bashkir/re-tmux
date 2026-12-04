@@ -3034,10 +3034,6 @@ impl std::fmt::Display for DisplayCStrPtr {
 fn _b(bytes: &[u8]) -> DisplayBytes<'_> {
     DisplayBytes(bytes)
 }
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the callers move to it one by one")
-)]
 struct DisplayBytes<'a>(&'a [u8]);
 impl std::fmt::Display for DisplayBytes<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

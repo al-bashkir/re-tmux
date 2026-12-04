@@ -261,7 +261,6 @@ pub unsafe fn input_key_extended(bev: *mut bufferevent, mut key: key_code) -> i3
     unsafe {
         let sizeof_tmp = 64;
         let mut tmp = MaybeUninit::<[u8; 64]>::uninit();
-        let mut wc: wchar_t = 0;
 
         const KEYC_SHIFT_OR_META: u64 = KEYC_SHIFT | KEYC_META;
         const KEYC_SHIFT_OR_CTRL: u64 = KEYC_SHIFT | KEYC_CTRL;
@@ -281,7 +280,7 @@ pub unsafe fn input_key_extended(bev: *mut bufferevent, mut key: key_code) -> i3
 
         if KEYC_IS_UNICODE(key) {
             let ud = utf8_to_data((key & KEYC_MASK_KEY) as u32);
-            if utf8_towc(&ud, &raw mut wc) == utf8_state::UTF8_DONE {
+            if let Some(wc) = utf8_towc(&ud) {
                 key = wc as u64;
             } else {
                 return -1;
