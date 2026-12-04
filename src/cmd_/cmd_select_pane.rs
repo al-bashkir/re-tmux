@@ -56,7 +56,7 @@ pub unsafe fn cmd_select_pane_redraw(w: *mut window) {
             if (*c).session.is_null() || ((*c).flags.intersects(client_flag::CONTROL)) {
                 continue;
             }
-            if (*(*(*c).session).curw).window == w && tty_window_bigger(&raw mut (*c).tty) {
+            if (*(*(*c).session).curw).window == w && tty_window_bigger(&*c) {
                 server_redraw_client(c);
             } else {
                 if (*(*(*c).session).curw).window == w {

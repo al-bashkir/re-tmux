@@ -310,15 +310,16 @@ fn redraw_flags_to_string(flags: i32) -> String {
 }
 
 /// Get window offset and expand size to cover any part outside the window.
-unsafe fn redraw_get_window_offset(c: *mut client) -> (u32, u32, u32, u32) {
+unsafe fn redraw_get_window_offset(c: &client) -> (u32, u32, u32, u32) {
     unsafe {
-        let (mut ox, mut oy, mut sx, mut sy) = (0u32, 0u32, 0u32, 0u32);
+        // The offset and size that tty_window_offset gives.
+        let tty = &c.tty;
+        let (ox, oy, sx, sy) = (tty.oox, tty.ooy, tty.osx, tty.osy);
 
-        tty_window_offset(&raw mut (*c).tty, &mut ox, &mut oy, &mut sx, &mut sy);
-
-        let tty_sx = (*c).tty.sx;
-        let tty_sy = (*c).tty.sy.saturating_sub(status_line_size(c));
-        (ox, oy, max(sx, tty_sx), max(sy, tty_sy))
+        // SAFETY: status_line_size only reads the client.
+        let lines = status_line_size(std::ptr::from_ref(c).cast_mut());
+        let tty_sy = tty.sy.saturating_sub(lines);
+        (ox, oy, max(sx, tty.sx), max(sy, tty_sy))
     }
 }
 
@@ -328,7 +329,7 @@ unsafe fn redraw_set_context(c: *mut client) -> redraw_build_ctx {
         let s = (*c).session;
         let w = (*(*s).curw).window;
         let oo = (*w).options;
-        let (ox, oy, sx, sy) = redraw_get_window_offset(c);
+        let (ox, oy, sx, sy) = redraw_get_window_offset(&*c);
 
         redraw_build_ctx {
             w,
@@ -1131,7 +1132,7 @@ unsafe fn redraw_get_scene(c: *mut client) -> Option<Box<redraw_scene>> {
     unsafe {
         let scene = (*c).redraw_scene.take();
         let w = (*(*(*c).session).curw).window;
-        let (ox, oy, sx, sy) = redraw_get_window_offset(c);
+        let (ox, oy, sx, sy) = redraw_get_window_offset(&*c);
 
         let reason = match &scene {
             None => Some("missing"),
