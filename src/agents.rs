@@ -313,6 +313,44 @@ fn notice_text(name: &[u8], session: &str, window: i32, pane: u32, state: AgentS
     .concat()
 }
 
+/// The user event that a notice for `state` fires.
+fn agent_event(state: AgentState) -> &'static str {
+    if state == AgentState::Blocked {
+        "@agent-blocked"
+    } else {
+        "@agent-done"
+    }
+}
+
+/// Fire the user event of a notice, for the agent `name` in pane `wp`, seen as window `wl` of
+/// session `s`. The target of the event is the pane; the payload has the session, window, window
+/// index, pane, agent name and agent state, so a hook (`set-hook -g @agent-done ...`) has them as
+/// the formats `hook_session`, `hook_window`, `hook_window_index`, `hook_pane`, `hook_agent_name`
+/// and `hook_agent_state`.
+unsafe fn agents_fire_event(
+    s: *mut session,
+    wl: *mut winlink,
+    wp: *mut window_pane,
+    name: &[u8],
+    state: AgentState,
+) {
+    // SAFETY: the caller gives a valid session, winlink and pane; the payload takes its own
+    // references. The sinks only queue commands, so nothing changes the objects here.
+    unsafe {
+        let mut ep = event_payload_create();
+        let mut fs: cmd_find_state = zeroed();
+        cmd_find_from_winlink_pane(&raw mut fs, wl, wp, cmd_find_flags::empty());
+        event_payload_set_target(&mut ep, &raw const fs);
+        event_payload_set_session(&mut ep, "session", s);
+        event_payload_set_window(&mut ep, "window", (*wl).window);
+        event_payload_set_int(&mut ep, "window_index", (*wl).idx);
+        event_payload_set_pane(&mut ep, "pane", wp);
+        event_payload_set_string(&mut ep, "agent_name", name);
+        event_payload_set_string(&mut ep, "agent_state", state.as_str().as_bytes());
+        events_fire(agent_event(state), ep);
+    }
+}
+
 /// Tell the attached clients that the agent in pane `id` is done or blocked.
 unsafe fn agents_notify(id: PaneId, state: AgentState) {
     // SAFETY: find gives a live pane; the sessions and the winlinks are valid while they are
@@ -338,6 +376,7 @@ unsafe fn agents_notify(id: PaneId, state: AgentState) {
         }
 
         let text = notice_text(&name, &(*s).name, (*wl.as_ptr()).idx, pane, state);
+        agents_fire_event(s, wl.as_ptr(), wp, &name, state);
         // No client shows the window of the pane: the pane is not seen, or no message is made.
         for c in all_clients().map(NonNull::as_ptr) {
             if (*c).session.is_null()
@@ -739,6 +778,12 @@ mod tests {
         assert_eq!(got, [(PaneId(1), Done), (PaneId(6), Blocked)]);
         // A pane that went away gets none.
         assert!(notices(&after, &before, |_| false).is_empty());
+    }
+
+    #[test]
+    fn events_of_states() {
+        assert_eq!(agent_event(Blocked), "@agent-blocked");
+        assert_eq!(agent_event(Done), "@agent-done");
     }
 
     #[test]
