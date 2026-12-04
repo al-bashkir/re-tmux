@@ -2,7 +2,7 @@
 
 # A server log line (-v) is "TIME MESSAGE", as in tmux 3.8, so scripts can
 # read fixed fields of it: the free of a client is
-# "TIME free client ADDRESS (0 references)". tmux-rs may add the source
+# "TIME free client ADDRESS (0 references)". retmux may add the source
 # location at the end of the line only.
 
 PATH=/bin:/usr/bin

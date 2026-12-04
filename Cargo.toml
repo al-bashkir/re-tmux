@@ -1,5 +1,5 @@
 [package]
-name         = "tmux-rs"
+name         = "retmux"
 version      = "0.0.3"
 authors      = ["Collin Richards <richardscollin@gatech.edu>", "Al Bashkir"]
 categories   = ["command-line-utilities"]
@@ -7,7 +7,7 @@ edition      = "2024"
 include      = ["/src", "COPYING", "README.md", "build.rs"]
 keywords     = ["tmux"]
 license      = "ISC"
-repository   = "https://github.com/richardscollin/tmux-rs"
+repository   = "https://github.com/al-bashkir/re-tmux"
 rust-version = "1.100"
 description  = "A Rust port of tmux"
 

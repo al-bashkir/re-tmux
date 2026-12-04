@@ -45,7 +45,7 @@ fn main() {
     // passing null_mut() as env is ok for now because setproctitle call was removed
     // a similar shim will need to be added when that call is re-added
     unsafe {
-        tmux_rs::tmux_main(
+        retmux::tmux_main(
             args.len() as i32,
             args.as_mut_slice().as_mut_ptr(),
             std::ptr::null_mut(),

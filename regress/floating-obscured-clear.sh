@@ -4,7 +4,7 @@
 # new-pane) covers a part of it must not clear the floating pane too: the clear
 # is done on the visible cells only. Fails on tmux 3.8 on purpose: after
 # ESC [ 1 J, C 3.8 does not redraw the cleared cells on the client until the
-# next redraw; tmux-rs redraws them (a kept difference).
+# next redraw; retmux redraws them (a kept difference).
 
 PATH=/bin:/usr/bin
 TERM=screen

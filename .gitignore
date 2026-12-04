@@ -16,6 +16,6 @@ cobertura.xml
 tarpaulin-report.*
 *.profraw
 
-# Panic dumps written by tmux-rs (client cwd, server)
+# Panic dumps written by retmux (client cwd, server)
 client-panic.txt
 server-panic-*.txt

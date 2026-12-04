@@ -1,6 +1,6 @@
 #!/bin/sh
 
-# tmux-rs reports the tmux version it matches: -V, #{version}, the
+# retmux reports the tmux version it matches: -V, #{version}, the
 # TERM_PROGRAM_VERSION of a pane and the XTVERSION reply all say 3.8, so
 # plugins and scripts that check the version work as with tmux 3.8.
 

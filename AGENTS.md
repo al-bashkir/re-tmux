@@ -1,14 +1,14 @@
 # AGENTS.md
 
-Rules for people and coding agents who change tmux-rs.
+Rules for people and coding agents who change retmux.
 
 ## What this project is
 
-tmux-rs is a Rust port of C tmux. The reference is C tmux 3.8: the source at
+retmux is a Rust port of C tmux. The reference is C tmux 3.8: the source at
 tag `3.8` of https://github.com/tmux/tmux and the `tmux` 3.8 binary. When
-tmux-rs and tmux 3.8 do different things, tmux-rs is wrong, unless the
+retmux and tmux 3.8 do different things, retmux is wrong, unless the
 difference is on purpose and is in the "Differences kept for now" list of
-`docs/tmux-rs-vs-tmux-report.html`.
+`docs/retmux-vs-tmux-report.html`.
 
 ## Code layout
 
@@ -18,7 +18,7 @@ difference is on purpose and is in the "Differences kept for now" list of
   ported line by line.
 - `src/cmd_parse.lalrpop` is the command parser (C: `cmd-parse.y`).
 - `regress/` has the shell test scripts (as in tmux, plus many new ones).
-- `docs/tmux-rs-vs-tmux-report.html` compares tmux-rs with tmux 3.8.
+- `docs/retmux-vs-tmux-report.html` compares retmux with tmux 3.8.
 
 ## Build
 
@@ -33,7 +33,7 @@ difference is on purpose and is in the "Differences kept for now" list of
 
 - `cargo test` runs the unit tests.
 - A regress script runs against the binary in `TEST_TMUX`:
-  `cd regress && TEST_TMUX=$PWD/../target/debug/tmux-rs sh NAME.sh`.
+  `cd regress && TEST_TMUX=$PWD/../target/debug/retmux sh NAME.sh`.
   Use the debug build: it stops on integer overflow, so it finds more bugs.
 - Run the same script with `TEST_TMUX=/path/to/tmux-3.8` to see what C tmux
   does. A new script must pass on tmux 3.8, unless it tests a difference on
@@ -52,7 +52,7 @@ difference is on purpose and is in the "Differences kept for now" list of
 ## How to change code
 
 1. Behaviour of C tmux 3.8 first. Port what C does, also when it looks odd.
-   Make an improvement (hardening, a C bug that tmux-rs does not copy) a
+   Make an improvement (hardening, a C bug that retmux does not copy) a
    separate change, and add it to the list of differences in the report.
 2. Undefined behaviour of C is not copied: a C read out of bounds, a use after
    free or an overflow becomes a safe check with the same visible result. C

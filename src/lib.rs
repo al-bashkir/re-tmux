@@ -267,7 +267,7 @@ macro_rules! env_or {
         }
     };
 }
-// The tmux version tmux-rs matches (not the crate version): plugins and scripts check it.
+// The tmux version retmux matches (not the crate version): plugins and scripts check it.
 const TMUX_VERSION: &str = env_or!("TMUX_VERSION", "3.8");
 const TMUX_CONF: &str = env_or!(
     "TMUX_CONF",

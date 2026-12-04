@@ -2,7 +2,7 @@
 
 # A floating pane that is completely outside the window (to the right or to the
 # left, far away) does not cover or delete anything of the panes below it, and
-# the redraw ends. The redraw code of tmux-rs once split the visible ranges of a
+# the redraw ends. The redraw code of retmux once split the visible ranges of a
 # line for ever when the left edge of the pane was beyond the right edge of the
 # window, and it hid the whole line for a pane that was completely left of the
 # window. The server runs with a memory limit so that a loop ends in a failure.

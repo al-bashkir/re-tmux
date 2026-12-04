@@ -36,7 +36,7 @@ if [ "$down" -ge "$up" ]; then
 fi
 
 $TMUX bind -n User1000 display-message x || exit 1
-# (C tmux 3.8 prints the name cut to User100; tmux-rs prints User1000.)
+# (C tmux 3.8 prints the name cut to User100; retmux prints User1000.)
 $TMUX list-keys -T root | grep -q 'root *User100.* display-message x' || exit 1
 $TMUX bind -n User1001 display-message x 2>/dev/null && exit 1
 

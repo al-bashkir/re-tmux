@@ -2,6 +2,11 @@
 
 ## main
 
+- Hard fork of tmux-rs: the project, crate, library and binary are now `retmux`
+- Change the socket path to /tmp/retmux-UID/
+- Rename the format `#{tmux_rs_version}` to `#{retmux_version}`
+- Rename the build variable `TMUX_RS_DISABLE_HOMEBREW_LIBS` to `RETMUX_DISABLE_HOMEBREW_LIBS`
+
 ## 0.0.3
 
 - Add sixel support

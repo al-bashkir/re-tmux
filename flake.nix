@@ -46,7 +46,7 @@
           strictDeps = true;
         };
 
-        tmux-rs = craneLib.buildPackage (
+        retmux = craneLib.buildPackage (
           commonArgs
           // {
             cargoArtifacts = craneLib.buildDepsOnly commonArgs;
@@ -62,12 +62,12 @@
       in
       {
         checks = {
-          inherit tmux-rs;
+          inherit retmux;
         };
 
-        packages.default = tmux-rs;
+        packages.default = retmux;
         apps.default = flake-utils.lib.mkApp {
-          drv = tmux-rs;
+          drv = retmux;
         };
         devShells.default = craneLib.devShell {
           checks = self.checks.${system};

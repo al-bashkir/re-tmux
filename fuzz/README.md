@@ -1,6 +1,6 @@
-# Fuzzing tmux-rs
+# Fuzzing retmux
 
-Commands should be run from the root of the tmux-rs repo.
+Commands should be run from the root of the retmux repo.
 
 List available fuzz targets:
 

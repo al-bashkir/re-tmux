@@ -14,9 +14,15 @@
 
 </section>
 
-# tmux-rs
+# retmux
 
 A rust port of [tmux](https://github.com/tmux/tmux).
+
+retmux is a hard fork of
+[richardscollin/tmux-rs](https://github.com/richardscollin/tmux-rs). It is
+an independent project: it has its own name, binary (`retmux`), socket
+directory and version format. The original code and its history stay, under
+the ISC licence (see `COPYING`), with thanks to Collin Richards.
 
 ## Why?
 
@@ -27,19 +33,19 @@ not something else.
 
 ## Status
 
-tmux-rs has the features of tmux 3.8: every tmux commit up to tag `3.8` is
+retmux has the features of tmux 3.8: every tmux commit up to tag `3.8` is
 ported. The target is the behaviour of C tmux 3.8, so your tmux 3.8
 configuration, scripts and plugins work.
 
-- `tmux-rs -V` prints `tmux 3.8` and `#{version}` is `3.8`, because plugins
-  check the tmux version. `#{tmux_rs_version}` gives the tmux-rs version.
+- `retmux -V` prints `tmux 3.8` and `#{version}` is `3.8`, because plugins
+  check the tmux version. `#{retmux_version}` gives the retmux version.
 - The client and server use the tmux 3.8 protocol: a tmux 3.8 client can talk
-  to a tmux-rs server, and the other way round.
-- By default the socket is in `/tmp/tmux-rs-UID/`, so tmux-rs does not use
+  to a retmux server, and the other way round.
+- By default the socket is in `/tmp/retmux-UID/`, so retmux does not use
   the server of a C tmux that runs on the same machine.
 - A few differences from tmux 3.8 are on purpose (for example extra checks for
   read-only clients). The
-  [comparison report](docs/tmux-rs-vs-tmux-report.html) lists them, and the
+  [comparison report](docs/retmux-vs-tmux-report.html) lists them, and the
   results of the test suites.
 
 ## Installation
@@ -50,22 +56,21 @@ Like `tmux`, it requires `libevent2` and terminfo database (usually packaged wit
 
 ```sh
 sudo apt-get install libncurses libevent-dev
-cargo install tmux-rs
-tmux-rs
+cargo install --git https://github.com/al-bashkir/re-tmux retmux
+retmux
 ```
 
 ### macOS
 
 ```sh
 brew install libevent ncurses
-cargo install tmux-rs
-tmux-rs
+cargo install --git https://github.com/al-bashkir/re-tmux retmux
+retmux
 ```
 
 ### From source
 
-The version on crates.io can be older than this repository. To build the
-current code you need Rust 1.100 or later:
+To build a local copy of the code you need Rust 1.100 or later:
 
 ```sh
 cargo install --path .
@@ -87,7 +92,7 @@ RUSTFLAGS="-L $HOME/.cache/libevent-link" cargo build --release
 cargo test                  # unit tests
 cargo build                 # debug build, used by the regress scripts
 cd regress
-TEST_TMUX=$PWD/../target/debug/tmux-rs sh new-session-size.sh   # one script
+TEST_TMUX=$PWD/../target/debug/retmux sh new-session-size.sh   # one script
 make                        # all scripts, one after the other
 ```
 

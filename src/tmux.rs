@@ -43,7 +43,7 @@ pub static mut PTM_FD: c_int = -1;
 pub static mut SHELL_COMMAND: *mut u8 = null_mut();
 
 pub fn usage(status: i32) -> ! {
-    let text = "usage: tmux-rs [-2CDhlNuVv] [-c shell-command] [-f file] [-L socket-name]\n               [-S socket-path] [-T features] [command [flags]]";
+    let text = "usage: retmux [-2CDhlNuVv] [-c shell-command] [-f file] [-L socket-name]\n               [-S socket-path] [-T features] [command [flags]]";
     if status != 0 {
         c_eprintln!("{text}");
     } else {
@@ -232,7 +232,7 @@ unsafe fn make_label(mut label: *const u8, cause: *mut *mut u8) -> *const u8 {
             paths.truncate(1);
             let mut path = paths.pop().unwrap(); /* can only have one socket! */
 
-            base = format_nul!("{}/tmux-rs-{}", path.to_string_lossy(), uid);
+            base = format_nul!("{}/retmux-{}", path.to_string_lossy(), uid);
             if mkdir(base.cast(), S_IRWXU) != 0 && errno!() != EEXIST {
                 *cause = format_nul!(
                     "couldn't create directory {} ({})",

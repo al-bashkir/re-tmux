@@ -2,7 +2,7 @@
 
 # Copy mode uses the cursor-style and cursor-colour of the global options. The
 # outer server must read the cursor_colour and cursor_shape formats
-# (OUTER_TMUX=/usr/bin/tmux until tmux-rs has them).
+# (OUTER_TMUX=/usr/bin/tmux until retmux has them).
 
 PATH=/bin:/usr/bin
 TERM=screen

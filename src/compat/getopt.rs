@@ -60,7 +60,7 @@ pub unsafe fn getopt(nargc: i32, nargv: *const *mut u8, ostr: *const u8) -> Opti
                     OPTOPT = b'-';
                     PLACE = PLACE.add(1);
                     if OPTERR != 0 && *ostr != b':' {
-                        crate::c_eprintln!("tmux-rs: unknown option -- -");
+                        crate::c_eprintln!("retmux: unknown option -- -");
                     }
                     return Some(b'?');
                 }
@@ -84,7 +84,7 @@ pub unsafe fn getopt(nargc: i32, nargv: *const *mut u8, ostr: *const u8) -> Opti
             }
             if OPTERR != 0 && *ostr != b':' {
                 let tmp = OPTOPT;
-                crate::c_eprintln!("tmux-rs: unknown option -- {}", tmp as char);
+                crate::c_eprintln!("retmux: unknown option -- {}", tmp as char);
             }
             return Some(b'?');
         }
@@ -106,7 +106,7 @@ pub unsafe fn getopt(nargc: i32, nargv: *const *mut u8, ostr: *const u8) -> Opti
                     }
                     if OPTERR != 0 {
                         let tmp = OPTOPT;
-                        crate::c_eprintln!("tmux-rs: option requires an argument -- {}", tmp as char);
+                        crate::c_eprintln!("retmux: option requires an argument -- {}", tmp as char);
                     }
                     return Some(b'?');
                 } else {

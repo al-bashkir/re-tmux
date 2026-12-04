@@ -22,9 +22,9 @@ fn main() {
             PathBuf::from(path.trim()).join("lib")
         }
 
-        println!("cargo::rerun-if-env-changed=TMUX_RS_DISABLE_HOMEBREW_LIBS");
+        println!("cargo::rerun-if-env-changed=RETMUX_DISABLE_HOMEBREW_LIBS");
         if matches!(
-            std::env::var("TMUX_RS_DISABLE_HOMEBREW_LIBS"),
+            std::env::var("RETMUX_DISABLE_HOMEBREW_LIBS"),
             Err(std::env::VarError::NotPresent)
         ) {
             println!(

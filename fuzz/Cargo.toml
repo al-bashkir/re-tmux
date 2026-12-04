@@ -1,5 +1,5 @@
 [package]
-name = "tmux-rs-fuzz"
+name = "retmux-fuzz"
 version = "0.0.0"
 publish = false
 edition = "2024"
@@ -12,7 +12,8 @@ arbitrary = { version = "1.4.2", features = ["derive"] }
 libfuzzer-sys = { version = "0.4.10" }
 
 # fuzz two different versions. these may need to be manually tweeked
-tmux-rs-new = { path = "..", package = "tmux-rs" }
+retmux-new = { path = "..", package = "retmux" }
+# "old" is the upstream project this repository forked from
 tmux-rs-old = { git = "https://github.com/richardscollin/tmux-rs", package = "tmux-rs", branch = "main" }
 # tmux-rs-old = { path = "../../tmux-rs-old", package = "tmux-rs-old" }
 
