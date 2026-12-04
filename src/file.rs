@@ -22,25 +22,31 @@ use crate::*;
 
 pub static FILE_NEXT_STREAM: atomic::AtomicI32 = atomic::AtomicI32::new(3);
 
+/// The path of `file` for a command of client `c`, as a new C string (adapter for the old callers).
 pub unsafe fn file_get_path(c: *mut client, file: *const u8) -> NonNull<u8> {
+    // SAFETY: `file` and the working directory of the client are NUL-terminated C strings.
     unsafe {
-        let path = if strncmp(file, c!("~/"), 2) != 0 {
-            xstrdup(file)
-        } else {
-            let home = find_home().unwrap_or_default();
-            NonNull::new(format_nul!("{}{}", _s(home.as_ptr()), _s(file.add(1)))).unwrap()
-        };
-        if *path.as_ptr() == b'/' {
-            return path;
-        }
-        let full_path = NonNull::new(format_nul!(
-            "{}/{}",
-            _s(server_client_get_cwd(c, null_mut())),
-            _s(path.as_ptr())
-        ))
-        .unwrap();
-        free_(path.as_ptr());
-        full_path
+        let cwd = CStr::from_ptr(server_client_get_cwd(c, null_mut()).cast());
+        let path = file_path(
+            CStr::from_ptr(file.cast()).to_bytes(),
+            find_home().map(CStr::to_bytes),
+            cwd.to_bytes(),
+        );
+        xstrndup(path.as_ptr(), path.len())
+    }
+}
+
+/// `~/` at the start of `file` is the home directory (none: the root), and a relative path is
+/// relative to `cwd`. Paths are bytes, so a name that is not valid UTF-8 keeps its bytes.
+fn file_path(file: &[u8], home: Option<&[u8]>, cwd: &[u8]) -> Vec<u8> {
+    let path = match file.strip_prefix(b"~") {
+        Some(rest) if rest.starts_with(b"/") => [home.unwrap_or_default(), rest].concat(),
+        _ => file.to_vec(),
+    };
+    if path.starts_with(b"/") {
+        path
+    } else {
+        [cwd, b"/", &path].concat()
     }
 }
 
@@ -1059,5 +1065,24 @@ pub unsafe fn file_read_done(files: *mut client_files, imsg: *mut imsg) -> i32 {
         (*cf).error = (*msg).error;
         file_fire_done(cf);
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::file_path;
+
+    #[test]
+    fn file_path_keeps_bytes_and_expands_home() {
+        let cwd: &[u8] = b"/w/a\xffb";
+        assert_eq!(file_path(b"/abs/x", Some(b"/h"), cwd), b"/abs/x");
+        assert_eq!(file_path(b"in", Some(b"/h"), cwd), b"/w/a\xffb/in");
+        assert_eq!(file_path(b"~/in", Some(b"/h/c\xffd"), cwd), b"/h/c\xffd/in");
+        assert_eq!(file_path(b"~/in", None, cwd), b"/in");
+        // Only ~/ is the home directory: ~in and ~ are relative names.
+        assert_eq!(file_path(b"~in", Some(b"/h"), cwd), b"/w/a\xffb/~in");
+        assert_eq!(file_path(b"~", Some(b"/h"), cwd), b"/w/a\xffb/~");
+        // A relative home gives a path relative to cwd.
+        assert_eq!(file_path(b"~/in", Some(b"h"), cwd), b"/w/a\xffb/h/in");
     }
 }
