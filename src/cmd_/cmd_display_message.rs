@@ -122,8 +122,7 @@ unsafe fn cmd_display_message_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd
 
         if args_has(args, 'a') && !jflag {
             format_each(ft, |key, value| {
-                let (key, value) = (String::from_utf8_lossy(key), String::from_utf8_lossy(value));
-                cmdq_print!(item, "{}={}", key, value);
+                cmdq_print_bytes(item, &[key, b"=", value].concat());
             });
             format_free(ft);
             return cmd_retval::CMD_RETURN_NORMAL;
