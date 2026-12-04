@@ -584,10 +584,9 @@ pub unsafe fn menu_key(c: *mut client, md: *mut menu_data, mut event: *mut key_e
         }
         let state = cmdq_new_state(&raw mut (*md).fs, event, cmdq_state_flags::empty());
 
-        let ptr = item.command.as_ptr();
-        let cmd_str =
-            std::str::from_utf8(std::slice::from_raw_parts(ptr.cast(), libc::strlen(ptr))).unwrap();
-        let status = cmd_parse_and_append(cmd_str, None, c, state, &raw mut error);
+        // SAFETY: the command of a chosen item is a NUL-terminated C string (see menu_add_item).
+        let cmd = CStr::from_ptr(item.command.as_ptr().cast()).to_bytes();
+        let status = cmd_parse_and_append_bytes(cmd, None, c, state, &raw mut error);
         if status == cmd_parse_status::CMD_PARSE_ERROR {
             cmdq_append(c, cmdq_get_error(error).as_ptr());
             free_(error);
