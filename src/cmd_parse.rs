@@ -499,16 +499,23 @@ pub unsafe fn cmd_parse_from_file<'a>(
     }
 }
 
+/// Parse a command string (adapter for the callers that have text; see `cmd_parse_from_bytes`).
 pub unsafe fn cmd_parse_from_string(s: &str, pi: Option<&cmd_parse_input>) -> cmd_parse_result {
+    unsafe { cmd_parse_from_bytes(s.as_bytes(), pi) }
+}
+
+/// Parse a command string. The bytes that are not valid UTF-8 stay as they are.
+pub unsafe fn cmd_parse_from_bytes(s: &[u8], pi: Option<&cmd_parse_input>) -> cmd_parse_result {
     unsafe {
         let input: cmd_parse_input = cmd_parse_input::default();
         let pi = pi.unwrap_or(&input);
 
         (&pi.flags).bitor_assign(cmd_parse_input_flags::CMD_PARSE_ONEGROUP);
-        cmd_parse_from_buffer(s.as_bytes(), Some(pi))
+        cmd_parse_from_buffer(s, Some(pi))
     }
 }
 
+/// Parse a command string and queue it (adapter for the callers that have text).
 pub unsafe fn cmd_parse_and_append(
     s: &str,
     pi: Option<&cmd_parse_input>,
@@ -516,8 +523,19 @@ pub unsafe fn cmd_parse_and_append(
     state: *mut cmdq_state,
     error: *mut *mut u8,
 ) -> cmd_parse_status {
+    unsafe { cmd_parse_and_append_bytes(s.as_bytes(), pi, c, state, error) }
+}
+
+/// Parse a command string and queue it. The bytes that are not valid UTF-8 stay as they are.
+pub unsafe fn cmd_parse_and_append_bytes(
+    s: &[u8],
+    pi: Option<&cmd_parse_input>,
+    c: *mut client,
+    state: *mut cmdq_state,
+    error: *mut *mut u8,
+) -> cmd_parse_status {
     unsafe {
-        match cmd_parse_from_string(s, pi) {
+        match cmd_parse_from_bytes(s, pi) {
             Err(err) => {
                 if !error.is_null() {
                     *error = err;
