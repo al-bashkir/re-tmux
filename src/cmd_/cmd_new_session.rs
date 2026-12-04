@@ -195,7 +195,7 @@ unsafe fn cmd_new_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
             // Get the new session working directory.
             tmp = args_get_(args, 'c');
             cwd = if !tmp.is_null() {
-                format_single(item, &cstr_to_str(tmp), c, null_mut(), null_mut(), null_mut())
+                format_single_cstr(item, tmp, c, null_mut(), null_mut(), null_mut())
             } else {
                 xstrdup(server_client_get_cwd(c, null_mut())).as_ptr()
             };

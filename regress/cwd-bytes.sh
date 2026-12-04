@@ -57,5 +57,13 @@ check '#{pane_current_path}' "$wid" "$DIR/$bad"
 id=$(cd "$DIR" && $TMUX neww -d -P -F '#{pane_id}' -c "$bad" 'sleep 100') || fail "neww -c relative"
 check '#{pane_current_path}' "$id" "$DIR/$bad"
 
+# The session directory of new -c and attach -c keeps its bytes.
+$TMUX new -d -s s3 -c "$DIR/$bad" 'sleep 100' || fail "new -s s3 -c"
+check '#{session_path}' s3 "$DIR/$bad"
+$TMUX new -d -s s4 'sleep 100' || fail "new -s s4"
+check '#{session_path}' s4 /
+$TMUX -C attach -t s4 -c "$DIR/$bad" </dev/null >/dev/null || fail "attach -c"
+check '#{session_path}' s4 "$DIR/$bad"
+
 $TMUX kill-server 2>/dev/null
 exit 0
