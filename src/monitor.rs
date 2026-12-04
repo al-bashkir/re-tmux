@@ -118,9 +118,7 @@ RB_GENERATE!(
 
 /// Compare subscription panes.
 fn monitor_pane_cmp(mp1: &monitor_pane, mp2: &monitor_pane) -> cmp::Ordering {
-    mp1.pane
-        .cmp(&mp2.pane)
-        .then_with(|| mp1.idx.cmp(&mp2.idx))
+    mp1.pane.cmp(&mp2.pane).then_with(|| mp1.idx.cmp(&mp2.idx))
 }
 RB_GENERATE!(
     monitor_panes,
@@ -235,17 +233,21 @@ unsafe fn monitor_check_value(
 }
 
 /// Check session subscription.
-unsafe fn monitor_check_session(
-    ms: *mut monitor_set,
-    me: *mut monitor_item,
-    ft: *mut format_tree,
-) {
+unsafe fn monitor_check_session(ms: *mut monitor_set, me: *mut monitor_item, ft: *mut format_tree) {
     unsafe {
         let s = monitor_get_session(ms);
 
         let value = format_expand(ft, (*me).format);
 
-        monitor_check_value(ms, me, s, null_mut(), null_mut(), value, &raw mut (*me).last);
+        monitor_check_value(
+            ms,
+            me,
+            s,
+            null_mut(),
+            null_mut(),
+            value,
+            &raw mut (*me).last,
+        );
     }
 }
 
@@ -455,8 +457,8 @@ unsafe fn monitor_check_all_panes(ms: *mut monitor_set) {
             (*ms).generation = 1;
         }
         for wl in rb_foreach(&raw mut (*s).windows).map(NonNull::as_ptr) {
-            for wp in tailq_foreach::<_, discr_entry>(&raw mut (*(*wl).window).panes)
-                .map(NonNull::as_ptr)
+            for wp in
+                tailq_foreach::<_, discr_entry>(&raw mut (*(*wl).window).panes).map(NonNull::as_ptr)
             {
                 let ft = monitor_create_formats(c, s, wl, wp);
                 for me in rb_foreach(&raw mut (*ms).items).map(NonNull::as_ptr) {
@@ -676,7 +678,11 @@ pub unsafe fn monitor_add(
         rb_insert(&raw mut (*ms).items, me);
 
         if !evtimer_initialized(&raw mut (*ms).timer) {
-            evtimer_set(&raw mut (*ms).timer, monitor_timer, NonNull::new_unchecked(ms));
+            evtimer_set(
+                &raw mut (*ms).timer,
+                monitor_timer,
+                NonNull::new_unchecked(ms),
+            );
         }
         if evtimer_pending(&raw mut (*ms).timer, null_mut()) == 0 {
             evtimer_add(&raw mut (*ms).timer, &tv);

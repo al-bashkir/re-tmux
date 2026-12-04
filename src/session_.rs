@@ -11,8 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::*;
 use crate::options_::*;
+use crate::*;
 
 pub static NEXT_SESSION_ID: AtomicU32 = AtomicU32::new(0);
 
@@ -702,7 +702,9 @@ pub unsafe fn session_group_synchronize1(target: *mut session, s: *mut session) 
         memcpy__(old_lastw.as_mut_ptr(), &raw mut (*s).lastw);
         tailq_init(&raw mut (*s).lastw);
 
-        for wl in tailq_foreach::<_, discr_sentry>(old_lastw.as_mut_ptr()).map(std::ptr::NonNull::as_ptr) {
+        for wl in
+            tailq_foreach::<_, discr_sentry>(old_lastw.as_mut_ptr()).map(std::ptr::NonNull::as_ptr)
+        {
             if let Some(wl2) = NonNull::new(winlink_find_by_index(&raw mut (*s).windows, (*wl).idx))
             {
                 tailq_insert_tail::<_, discr_sentry>(&raw mut (*s).lastw, wl2.as_ptr());
@@ -765,7 +767,9 @@ pub unsafe fn session_renumber_windows(s: *mut session) {
         // Fix the stack of last windows now.
         memcpy__(old_lastw.as_mut_ptr(), &raw mut (*s).lastw);
         tailq_init(&raw mut (*s).lastw);
-        for wl in tailq_foreach::<_, discr_sentry>(old_lastw.as_mut_ptr()).map(std::ptr::NonNull::as_ptr) {
+        for wl in
+            tailq_foreach::<_, discr_sentry>(old_lastw.as_mut_ptr()).map(std::ptr::NonNull::as_ptr)
+        {
             (*wl).flags &= !winlink_flags::WINLINK_VISITED;
 
             if let Some(wl_new) = winlink_find_by_window(&raw mut (*s).windows, (*wl).window) {
@@ -806,7 +810,12 @@ pub unsafe fn session_update_history(s: *mut session) {
                 grid_collect_history(gd, true);
 
                 if (*gd).hsize != osize {
-                    log_debug!("session_update_history: %{} {} -> {}", (*wp).id, osize, (*gd).hsize);
+                    log_debug!(
+                        "session_update_history: %{} {} -> {}",
+                        (*wp).id,
+                        osize,
+                        (*gd).hsize
+                    );
                 }
             }
         }

@@ -38,9 +38,7 @@ pub unsafe fn window_visible_ranges(
     unsafe {
         // Cut the width to the window (C wraps when px is beyond it).
         // A line below the window or a column after it has no visible cells.
-        if !base_wp.is_null()
-            && (py >= (*(*base_wp).window).sy || px >= (*(*base_wp).window).sx)
-        {
+        if !base_wp.is_null() && (py >= (*(*base_wp).window).sy || px >= (*(*base_wp).window).sx) {
             return visible_ranges { ranges: Vec::new() };
         }
         let width = match (base_wp.is_null(), r) {
@@ -60,8 +58,8 @@ pub unsafe fn window_visible_ranges(
         let w = (*base_wp).window;
 
         let mut found_self = false;
-        for wp in tailq_foreach_reverse::<_, discr_zentry>(&raw mut (*w).z_index)
-            .map(NonNull::as_ptr)
+        for wp in
+            tailq_foreach_reverse::<_, discr_zentry>(&raw mut (*w).z_index).map(NonNull::as_ptr)
         {
             if wp == base_wp {
                 found_self = true;

@@ -388,7 +388,12 @@ pub unsafe fn tty_term_override_next(s: &str, offset: *mut usize) -> *mut u8 {
     }
 }
 
-pub unsafe fn tty_term_apply(term: *mut tty_term, capabilities: &str, quiet: i32, flags: term_flags) {
+pub unsafe fn tty_term_apply(
+    term: *mut tty_term,
+    capabilities: &str,
+    quiet: i32,
+    flags: term_flags,
+) {
     unsafe {
         let mut code: *mut tty_code;
         let mut offset = 0usize;
@@ -440,7 +445,9 @@ pub unsafe fn tty_term_apply(term: *mut tty_term, capabilities: &str, quiet: i32
                     continue;
                 }
                 code = (*term).codes.add(i as usize);
-                if flags.intersects(term_flags::TERM_NOREPLACE) && (*code).type_ != tty_code_type::None {
+                if flags.intersects(term_flags::TERM_NOREPLACE)
+                    && (*code).type_ != tty_code_type::None
+                {
                     continue;
                 }
 
@@ -870,7 +877,9 @@ pub unsafe fn tty_term_has_name(term: *mut tty_term, name: &str) -> bool {
     unsafe {
         TTY_TERM_CODES
             .iter()
-            .position(|ent| !ent.name.as_ptr().is_null() && *cstr_to_str(ent.name.as_ptr()) == *name)
+            .position(|ent| {
+                !ent.name.as_ptr().is_null() && *cstr_to_str(ent.name.as_ptr()) == *name
+            })
             .is_some_and(|i| (*(*term).codes.add(i)).type_ != tty_code_type::None)
     }
 }
@@ -988,7 +997,12 @@ fn tty_term_uses_two_params(x: &[u8]) -> bool {
                 i += 3;
             }
             // A constant: %{number} or %'c'.
-            Some(b'{') => i = x[i..].iter().position(|&ch| ch == b'}').map_or(x.len(), |p| i + p + 1),
+            Some(b'{') => {
+                i = x[i..]
+                    .iter()
+                    .position(|&ch| ch == b'}')
+                    .map_or(x.len(), |p| i + p + 1);
+            }
             Some(b'\'') => i += 4,
             _ => i += 2,
         }

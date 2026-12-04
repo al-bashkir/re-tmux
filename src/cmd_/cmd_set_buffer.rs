@@ -86,7 +86,12 @@ unsafe fn cmd_set_buffer_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retv
                 cmdq_error!(item, "no buffer");
                 return cmd_retval::CMD_RETURN_ERROR;
             }
-            if paste_rename(bufname.as_deref(), cstr_bytes(args_get_(args, 'n')), &raw mut cause) != 0 {
+            if paste_rename(
+                bufname.as_deref(),
+                cstr_bytes(args_get_(args, 'n')),
+                &raw mut cause,
+            ) != 0
+            {
                 cmdq_error_bytes(item, cstr_bytes(cause).unwrap_or_default());
                 free_(cause);
                 return cmd_retval::CMD_RETURN_ERROR;
@@ -119,7 +124,13 @@ unsafe fn cmd_set_buffer_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retv
         bufsize += newsize;
 
         // The name of a new buffer is checked on its bytes as they are.
-        if paste_set(bufdata, bufsize, cstr_bytes(args_get_(args, 'b')), &raw mut cause) != 0 {
+        if paste_set(
+            bufdata,
+            bufsize,
+            cstr_bytes(args_get_(args, 'b')),
+            &raw mut cause,
+        ) != 0
+        {
             cmdq_error_bytes(item, cstr_bytes(cause).unwrap_or_default());
             free_(bufdata);
             free_(cause);

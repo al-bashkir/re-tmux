@@ -11,8 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::*;
 use crate::options_::{options_get_number_, options_get_string_};
+use crate::*;
 
 struct layout_sets_entry {
     name: SyncCharPtr,
@@ -178,7 +178,13 @@ unsafe fn layout_set_finish(w: *mut window, func: *const u8) {
 
         layout_print_cell((*w).layout_root, func, 1);
 
-        window_resize(w, (*(*w).layout_root).g.sx, (*(*w).layout_root).g.sy, -1, -1);
+        window_resize(
+            w,
+            (*(*w).layout_root).g.sx,
+            (*(*w).layout_root).g.sy,
+            -1,
+            -1,
+        );
         events_fire_window("window-layout-changed", w);
         server_redraw_window(w);
     }

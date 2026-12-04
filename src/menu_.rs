@@ -11,8 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::*;
 use crate::options_::*;
+use crate::*;
 
 bitflags::bitflags! {
     #[repr(transparent)]
@@ -81,7 +81,12 @@ pub unsafe fn menu_add_item(
         if line && (*menu).items.is_empty() {
             return;
         }
-        if line && (*menu).items.last().is_some_and(|last| last.name.is_empty()) {
+        if line
+            && (*menu)
+                .items
+                .last()
+                .is_some_and(|last| last.name.is_empty())
+        {
             return;
         }
 
@@ -113,7 +118,10 @@ pub unsafe fn menu_add_item(
 
         let mut key = null();
         let slen: usize = strlen(s0);
-        if *s0 != b'-' && item.as_ref().unwrap().key != KEYC_UNKNOWN && item.as_ref().unwrap().key != KEYC_NONE {
+        if *s0 != b'-'
+            && item.as_ref().unwrap().key != KEYC_UNKNOWN
+            && item.as_ref().unwrap().key != KEYC_NONE
+        {
             key = key_string_lookup_key(item.as_ref().unwrap().key, 0);
             let keylen: usize = strlen(key) + 3;
 
@@ -153,7 +161,14 @@ pub unsafe fn menu_add_item(
             if !fs.is_null() {
                 format_single_from_state(qitem, &cstr_to_str(cmd), c, fs)
             } else {
-                format_single(qitem, &cstr_to_str(cmd), c, null_mut(), null_mut(), null_mut())
+                format_single(
+                    qitem,
+                    &cstr_to_str(cmd),
+                    c,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                )
             }
         } else {
             null_mut()
@@ -206,7 +221,13 @@ unsafe fn menu_reapply_styles(md: *mut menu_data) {
             wp = (*md).fs.wp;
         }
         let ft = format_create_defaults(null_mut(), null_mut(), s, wl, wp);
-        menu_set_style(o, ft, &raw mut (*md).style_gc, (*md).style, c!("menu-style"));
+        menu_set_style(
+            o,
+            ft,
+            &raw mut (*md).style_gc,
+            (*md).style,
+            c!("menu-style"),
+        );
         menu_set_style(
             o,
             ft,
@@ -418,7 +439,8 @@ pub unsafe fn menu_key(c: *mut client, md: *mut menu_data, mut event: *mut key_e
                                 (*md).choice -= 1;
                             }
                             let name = &(&(*menu).items)[(*md).choice as usize].name;
-                            if !((name.is_empty() || name.starts_with('-')) && (*md).choice != old) {
+                            if !((name.is_empty() || name.starts_with('-')) && (*md).choice != old)
+                            {
                                 break;
                             }
                         }
@@ -450,7 +472,8 @@ pub unsafe fn menu_key(c: *mut client, md: *mut menu_data, mut event: *mut key_e
                                 (*md).choice += 1;
                             }
                             let name = &(&(*menu).items)[(*md).choice as usize].name;
-                            if !((name.is_empty() || name.starts_with('-')) && (*md).choice != old) {
+                            if !((name.is_empty() || name.starts_with('-')) && (*md).choice != old)
+                            {
                                 break;
                             }
                         }
@@ -465,7 +488,8 @@ pub unsafe fn menu_key(c: *mut client, md: *mut menu_data, mut event: *mut key_e
                             while i > 0 {
                                 (*md).choice -= 1;
                                 let name = &(&(*menu).items)[(*md).choice as usize].name;
-                                if (*md).choice != 0 && (!name.is_empty() && !name.starts_with('-')) {
+                                if (*md).choice != 0 && (!name.is_empty() && !name.starts_with('-'))
+                                {
                                     i -= 1;
                                 } else if (*md).choice == 0 {
                                     break;
@@ -505,7 +529,9 @@ pub unsafe fn menu_key(c: *mut client, md: *mut menu_data, mut event: *mut key_e
                     G | HOME => {
                         (*md).choice = 0;
                         let mut name = &(&(*menu).items)[(*md).choice as usize].name;
-                        while (name.is_empty() || name.starts_with('-')) && (*md).choice != count as i32 - 1 {
+                        while (name.is_empty() || name.starts_with('-'))
+                            && (*md).choice != count as i32 - 1
+                        {
                             (*md).choice += 1;
                             name = &(&(*menu).items)[(*md).choice as usize].name;
                         }

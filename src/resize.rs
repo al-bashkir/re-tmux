@@ -12,8 +12,8 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use crate::libc::sscanf;
-use crate::*;
 use crate::options_::*;
+use crate::*;
 
 /// Fire the event for a resized window, with the size before and after.
 unsafe fn resize_fire_window_resized(w: *mut window, old_sx: u32, old_sy: u32) {

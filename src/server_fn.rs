@@ -13,8 +13,8 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use crate::compat::imsg::{IMSG_HEADER_SIZE, MAX_IMSGSIZE};
 use crate::libc::{WEXITSTATUS, WIFEXITED, WIFSIGNALED, WTERMSIG, close, gettimeofday};
-use crate::*;
 use crate::options_::*;
+use crate::*;
 
 /// Fire the event for a pane that has exited or died, with its exit status or the signal that
 /// ended it. The signal is a number, as `sig2name` gives it where there is no `sys_signame`.
@@ -31,7 +31,11 @@ unsafe fn server_fire_pane_exit(name: &str, wp: *mut window_pane) {
         if WIFEXITED(status) {
             event_payload_set_int(&mut ep, "exit_status", WEXITSTATUS(status));
         } else if WIFSIGNALED(status) {
-            event_payload_set_string(&mut ep, "exit_signal", WTERMSIG(status).to_string().as_bytes());
+            event_payload_set_string(
+                &mut ep,
+                "exit_signal",
+                WTERMSIG(status).to_string().as_bytes(),
+            );
         }
         event_payload_set_int(&mut ep, "exit_success", (status == 0) as i32);
         events_fire(name, ep);
@@ -418,8 +422,14 @@ pub unsafe fn server_destroy_pane(wp: *mut window_pane, notify: i32) {
                         screen_write_linefeed(ctx, true, 8);
                         memcpy_(gc, &raw const GRID_DEFAULT_CELL, size_of::<grid_cell>());
 
-                        let expanded =
-                            format_single(null_mut(), &cstr_to_str(s), null_mut(), null_mut(), null_mut(), wp);
+                        let expanded = format_single(
+                            null_mut(),
+                            &cstr_to_str(s),
+                            null_mut(),
+                            null_mut(),
+                            null_mut(),
+                            wp,
+                        );
                         format_draw(ctx, gc, sx, &cstr_to_str(expanded), null_mut(), 0);
                         free_(expanded);
 

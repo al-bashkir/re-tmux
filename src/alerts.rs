@@ -11,8 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+use crate::options_::options_get_number___;
 use crate::*;
-use crate::options_::{options_get_number___};
 
 /// Alert option values
 #[repr(i32)]
@@ -291,8 +291,10 @@ fn alerts_check_silence(w: &window) -> window_flag {
 
 fn alerts_set_message(wl: &winlink, type_: &str, option: &str) {
     unsafe {
-        let visual =
-            visual_option::try_from(options_get_number___::<i32>(&*(*wl.session).options, option));
+        let visual = visual_option::try_from(options_get_number___::<i32>(
+            &*(*wl.session).options,
+            option,
+        ));
 
         for c in all_clients().map(NonNull::as_ptr) {
             if (*c).session != wl.session || (*c).flags.intersects(client_flag::CONTROL) {

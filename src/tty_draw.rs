@@ -47,7 +47,8 @@ unsafe fn tty_draw_line_clear(
             && !tty_fake_bce(tty, defaults, bg)
         {
             // Off the end of the line, use EL if available.
-            if px.saturating_add(nx) >= (*tty).sx && tty_term_has((*tty).term, tty_code_code::TTYC_EL)
+            if px.saturating_add(nx) >= (*tty).sx
+                && tty_term_has((*tty).term, tty_code_code::TTYC_EL)
             {
                 tty_cursor(tty, px, py);
                 tty_putcode(tty, tty_code_code::TTYC_EL);
@@ -129,16 +130,7 @@ pub unsafe fn tty_draw_line_visible(
         let ranges = (*tty_check_overlay_range(tty, atx, aty, nx)).ranges.clone();
         for rr in ranges {
             if rr.nx != 0 {
-                tty_draw_line(
-                    tty,
-                    s,
-                    px + (rr.px - atx),
-                    py,
-                    rr.nx,
-                    rr.px,
-                    aty,
-                    style_ctx,
-                );
+                tty_draw_line(tty, s, px + (rr.px - atx), py, rr.nx, rr.px, aty, style_ctx);
             }
         }
     }

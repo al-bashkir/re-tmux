@@ -34,11 +34,7 @@ macro_rules! KEYC_MOUSE_ENTRY {
     ($string:expr, $t:ident, $b:expr, $l:ident) => {
         key_string_table_entry {
             string: $string,
-            key: KEYC_MAKE_MOUSE_KEY(
-                key_code_type::$t,
-                $b,
-                key_code_mouse_location::$l,
-            ),
+            key: KEYC_MAKE_MOUSE_KEY(key_code_type::$t, $b, key_code_mouse_location::$l),
         }
     };
 }
@@ -49,12 +45,42 @@ macro_rules! KEYC_MOUSE_STRING {
         [
             KEYC_MOUSE_ENTRY!(concat!($s, "Pane"), $t, 0, KEYC_MOUSE_LOCATION_PANE),
             KEYC_MOUSE_ENTRY!(concat!($s, "Status"), $t, 0, KEYC_MOUSE_LOCATION_STATUS),
-            KEYC_MOUSE_ENTRY!(concat!($s, "StatusLeft"), $t, 0, KEYC_MOUSE_LOCATION_STATUS_LEFT),
-            KEYC_MOUSE_ENTRY!(concat!($s, "StatusRight"), $t, 0, KEYC_MOUSE_LOCATION_STATUS_RIGHT),
-            KEYC_MOUSE_ENTRY!(concat!($s, "StatusDefault"), $t, 0, KEYC_MOUSE_LOCATION_STATUS_DEFAULT),
-            KEYC_MOUSE_ENTRY!(concat!($s, "ScrollbarUp"), $t, 0, KEYC_MOUSE_LOCATION_SCROLLBAR_UP),
-            KEYC_MOUSE_ENTRY!(concat!($s, "ScrollbarSlider"), $t, 0, KEYC_MOUSE_LOCATION_SCROLLBAR_SLIDER),
-            KEYC_MOUSE_ENTRY!(concat!($s, "ScrollbarDown"), $t, 0, KEYC_MOUSE_LOCATION_SCROLLBAR_DOWN),
+            KEYC_MOUSE_ENTRY!(
+                concat!($s, "StatusLeft"),
+                $t,
+                0,
+                KEYC_MOUSE_LOCATION_STATUS_LEFT
+            ),
+            KEYC_MOUSE_ENTRY!(
+                concat!($s, "StatusRight"),
+                $t,
+                0,
+                KEYC_MOUSE_LOCATION_STATUS_RIGHT
+            ),
+            KEYC_MOUSE_ENTRY!(
+                concat!($s, "StatusDefault"),
+                $t,
+                0,
+                KEYC_MOUSE_LOCATION_STATUS_DEFAULT
+            ),
+            KEYC_MOUSE_ENTRY!(
+                concat!($s, "ScrollbarUp"),
+                $t,
+                0,
+                KEYC_MOUSE_LOCATION_SCROLLBAR_UP
+            ),
+            KEYC_MOUSE_ENTRY!(
+                concat!($s, "ScrollbarSlider"),
+                $t,
+                0,
+                KEYC_MOUSE_LOCATION_SCROLLBAR_SLIDER
+            ),
+            KEYC_MOUSE_ENTRY!(
+                concat!($s, "ScrollbarDown"),
+                $t,
+                0,
+                KEYC_MOUSE_LOCATION_SCROLLBAR_DOWN
+            ),
             KEYC_MOUSE_ENTRY!(concat!($s, "Empty"), $t, 0, KEYC_MOUSE_LOCATION_EMPTY),
             KEYC_MOUSE_ENTRY!(concat!($s, "Border"), $t, 0, KEYC_MOUSE_LOCATION_BORDER),
             KEYC_MOUSE_ENTRY!(concat!($s, "Control0"), $t, 0, KEYC_MOUSE_LOCATION_CONTROL0),
@@ -88,25 +114,115 @@ macro_rules! KEYC_MOUSE_STRING_I {
     ($t:ident, $s:literal, $i:literal) => {
         [
             KEYC_MOUSE_ENTRY!(concat!($s, $i, "Pane"), $t, $i, KEYC_MOUSE_LOCATION_PANE),
-            KEYC_MOUSE_ENTRY!(concat!($s, $i, "Status"), $t, $i, KEYC_MOUSE_LOCATION_STATUS),
-            KEYC_MOUSE_ENTRY!(concat!($s, $i, "StatusLeft"), $t, $i, KEYC_MOUSE_LOCATION_STATUS_LEFT),
-            KEYC_MOUSE_ENTRY!(concat!($s, $i, "StatusRight"), $t, $i, KEYC_MOUSE_LOCATION_STATUS_RIGHT),
-            KEYC_MOUSE_ENTRY!(concat!($s, $i, "StatusDefault"), $t, $i, KEYC_MOUSE_LOCATION_STATUS_DEFAULT),
-            KEYC_MOUSE_ENTRY!(concat!($s, $i, "ScrollbarUp"), $t, $i, KEYC_MOUSE_LOCATION_SCROLLBAR_UP),
-            KEYC_MOUSE_ENTRY!(concat!($s, $i, "ScrollbarSlider"), $t, $i, KEYC_MOUSE_LOCATION_SCROLLBAR_SLIDER),
-            KEYC_MOUSE_ENTRY!(concat!($s, $i, "ScrollbarDown"), $t, $i, KEYC_MOUSE_LOCATION_SCROLLBAR_DOWN),
+            KEYC_MOUSE_ENTRY!(
+                concat!($s, $i, "Status"),
+                $t,
+                $i,
+                KEYC_MOUSE_LOCATION_STATUS
+            ),
+            KEYC_MOUSE_ENTRY!(
+                concat!($s, $i, "StatusLeft"),
+                $t,
+                $i,
+                KEYC_MOUSE_LOCATION_STATUS_LEFT
+            ),
+            KEYC_MOUSE_ENTRY!(
+                concat!($s, $i, "StatusRight"),
+                $t,
+                $i,
+                KEYC_MOUSE_LOCATION_STATUS_RIGHT
+            ),
+            KEYC_MOUSE_ENTRY!(
+                concat!($s, $i, "StatusDefault"),
+                $t,
+                $i,
+                KEYC_MOUSE_LOCATION_STATUS_DEFAULT
+            ),
+            KEYC_MOUSE_ENTRY!(
+                concat!($s, $i, "ScrollbarUp"),
+                $t,
+                $i,
+                KEYC_MOUSE_LOCATION_SCROLLBAR_UP
+            ),
+            KEYC_MOUSE_ENTRY!(
+                concat!($s, $i, "ScrollbarSlider"),
+                $t,
+                $i,
+                KEYC_MOUSE_LOCATION_SCROLLBAR_SLIDER
+            ),
+            KEYC_MOUSE_ENTRY!(
+                concat!($s, $i, "ScrollbarDown"),
+                $t,
+                $i,
+                KEYC_MOUSE_LOCATION_SCROLLBAR_DOWN
+            ),
             KEYC_MOUSE_ENTRY!(concat!($s, $i, "Empty"), $t, $i, KEYC_MOUSE_LOCATION_EMPTY),
-            KEYC_MOUSE_ENTRY!(concat!($s, $i, "Border"), $t, $i, KEYC_MOUSE_LOCATION_BORDER),
-            KEYC_MOUSE_ENTRY!(concat!($s, $i, "Control0"), $t, $i, KEYC_MOUSE_LOCATION_CONTROL0),
-            KEYC_MOUSE_ENTRY!(concat!($s, $i, "Control1"), $t, $i, KEYC_MOUSE_LOCATION_CONTROL1),
-            KEYC_MOUSE_ENTRY!(concat!($s, $i, "Control2"), $t, $i, KEYC_MOUSE_LOCATION_CONTROL2),
-            KEYC_MOUSE_ENTRY!(concat!($s, $i, "Control3"), $t, $i, KEYC_MOUSE_LOCATION_CONTROL3),
-            KEYC_MOUSE_ENTRY!(concat!($s, $i, "Control4"), $t, $i, KEYC_MOUSE_LOCATION_CONTROL4),
-            KEYC_MOUSE_ENTRY!(concat!($s, $i, "Control5"), $t, $i, KEYC_MOUSE_LOCATION_CONTROL5),
-            KEYC_MOUSE_ENTRY!(concat!($s, $i, "Control6"), $t, $i, KEYC_MOUSE_LOCATION_CONTROL6),
-            KEYC_MOUSE_ENTRY!(concat!($s, $i, "Control7"), $t, $i, KEYC_MOUSE_LOCATION_CONTROL7),
-            KEYC_MOUSE_ENTRY!(concat!($s, $i, "Control8"), $t, $i, KEYC_MOUSE_LOCATION_CONTROL8),
-            KEYC_MOUSE_ENTRY!(concat!($s, $i, "Control9"), $t, $i, KEYC_MOUSE_LOCATION_CONTROL9),
+            KEYC_MOUSE_ENTRY!(
+                concat!($s, $i, "Border"),
+                $t,
+                $i,
+                KEYC_MOUSE_LOCATION_BORDER
+            ),
+            KEYC_MOUSE_ENTRY!(
+                concat!($s, $i, "Control0"),
+                $t,
+                $i,
+                KEYC_MOUSE_LOCATION_CONTROL0
+            ),
+            KEYC_MOUSE_ENTRY!(
+                concat!($s, $i, "Control1"),
+                $t,
+                $i,
+                KEYC_MOUSE_LOCATION_CONTROL1
+            ),
+            KEYC_MOUSE_ENTRY!(
+                concat!($s, $i, "Control2"),
+                $t,
+                $i,
+                KEYC_MOUSE_LOCATION_CONTROL2
+            ),
+            KEYC_MOUSE_ENTRY!(
+                concat!($s, $i, "Control3"),
+                $t,
+                $i,
+                KEYC_MOUSE_LOCATION_CONTROL3
+            ),
+            KEYC_MOUSE_ENTRY!(
+                concat!($s, $i, "Control4"),
+                $t,
+                $i,
+                KEYC_MOUSE_LOCATION_CONTROL4
+            ),
+            KEYC_MOUSE_ENTRY!(
+                concat!($s, $i, "Control5"),
+                $t,
+                $i,
+                KEYC_MOUSE_LOCATION_CONTROL5
+            ),
+            KEYC_MOUSE_ENTRY!(
+                concat!($s, $i, "Control6"),
+                $t,
+                $i,
+                KEYC_MOUSE_LOCATION_CONTROL6
+            ),
+            KEYC_MOUSE_ENTRY!(
+                concat!($s, $i, "Control7"),
+                $t,
+                $i,
+                KEYC_MOUSE_LOCATION_CONTROL7
+            ),
+            KEYC_MOUSE_ENTRY!(
+                concat!($s, $i, "Control8"),
+                $t,
+                $i,
+                KEYC_MOUSE_LOCATION_CONTROL8
+            ),
+            KEYC_MOUSE_ENTRY!(
+                concat!($s, $i, "Control9"),
+                $t,
+                $i,
+                KEYC_MOUSE_LOCATION_CONTROL9
+            ),
         ]
     };
 }
@@ -235,7 +351,11 @@ static KEY_STRING_TABLE: [key_string_table_entry; 1379] = const {
     KEYC_MOUSE_STRING11!(out, out_i, KEYC_TYPE_MOUSEDRAG, "MouseDrag");
     KEYC_MOUSE_STRING11!(out, out_i, KEYC_TYPE_MOUSEDRAGEND, "MouseDragEnd");
     concat_array!(out, out_i, KEYC_MOUSE_STRING!(KEYC_TYPE_WHEELUP, "WheelUp"));
-    concat_array!(out, out_i, KEYC_MOUSE_STRING!(KEYC_TYPE_WHEELDOWN, "WheelDown"));
+    concat_array!(
+        out,
+        out_i,
+        KEYC_MOUSE_STRING!(KEYC_TYPE_WHEELDOWN, "WheelDown")
+    );
     KEYC_MOUSE_STRING11!(out, out_i, KEYC_TYPE_SECONDCLICK, "SecondClick");
     KEYC_MOUSE_STRING11!(out, out_i, KEYC_TYPE_DOUBLECLICK, "DoubleClick");
     KEYC_MOUSE_STRING11!(out, out_i, KEYC_TYPE_TRIPLECLICK, "TripleClick");
@@ -253,7 +373,8 @@ pub unsafe fn key_string_search_table(string: *const u8) -> key_code {
         }
 
         let mut user = 0u32;
-        if sscanf(string.cast(), c"User%u".as_ptr(), &raw mut user) == 1 && user <= KEYC_NUSER as u32
+        if sscanf(string.cast(), c"User%u".as_ptr(), &raw mut user) == 1
+            && user <= KEYC_NUSER as u32
         {
             return KEYC_USER + user as u64;
         }
@@ -602,13 +723,15 @@ pub unsafe fn key_string_lookup_key(mut key: key_code, with_flags: i32) -> *cons
 #[cfg(test)]
 pub(crate) fn lookup_key_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::ffi::CString;
+
+    use super::*;
 
     // Names and numbers are written out here with plain numbers, not with
     // the constants of keycode.rs, so these tests check the layout.
@@ -699,14 +822,23 @@ mod tests {
         // All of them are in the table and nothing else is a mouse key there.
         assert_eq!(n, 20 * (7 * 9 + 2));
         assert_eq!(
-            KEY_STRING_TABLE.iter().filter(|e| KEYC_IS_MOUSE(e.key)).count(),
+            KEY_STRING_TABLE
+                .iter()
+                .filter(|e| KEYC_IS_MOUSE(e.key))
+                .count(),
             n
         );
 
         // Modifiers and flags go on top and do not change the key.
         let key = (4u64 << 32) | (1 << 8);
-        assert_eq!(parse("C-M-S-MouseDown1Pane"), key | KEYC_CTRL | KEYC_META | KEYC_SHIFT);
-        assert_eq!(name(key | KEYC_CTRL | KEYC_META | KEYC_SHIFT, 0), "C-M-S-MouseDown1Pane");
+        assert_eq!(
+            parse("C-M-S-MouseDown1Pane"),
+            key | KEYC_CTRL | KEYC_META | KEYC_SHIFT
+        );
+        assert_eq!(
+            name(key | KEYC_CTRL | KEYC_META | KEYC_SHIFT, 0),
+            "C-M-S-MouseDown1Pane"
+        );
         assert_eq!(name(key | KEYC_SENT, 1), "MouseDown1Pane[S]");
     }
 

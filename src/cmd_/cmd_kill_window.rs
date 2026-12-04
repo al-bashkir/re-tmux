@@ -102,7 +102,8 @@ unsafe fn cmd_kill_window_all(item: *mut cmdq_item, filter: *const u8) -> cmd_re
         loop {
             found = 0;
             for loop_ in rb_foreach(&raw mut (*s).windows).map(NonNull::as_ptr) {
-                if (*loop_).window != (*wl).window && cmd_kill_filter(item, s, loop_, null_mut(), filter)
+                if (*loop_).window != (*wl).window
+                    && cmd_kill_filter(item, s, loop_, null_mut(), filter)
                 {
                     server_kill_window((*loop_).window, 0);
                     found += 1;

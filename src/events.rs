@@ -46,7 +46,9 @@ unsafe fn events_free_sink(es: *mut events_sink) {
 unsafe fn events_free_dead() {
     let dead: Vec<_> = EVENTS_SINKS.with_borrow_mut(|sinks| {
         // SAFETY: the sinks in the list are valid.
-        let (dead, live) = sinks.drain(..).partition(|es| unsafe { (*es.as_ptr()).dead });
+        let (dead, live) = sinks
+            .drain(..)
+            .partition(|es| unsafe { (*es.as_ptr()).dead });
         *sinks = live;
         dead
     });
@@ -237,7 +239,11 @@ mod tests {
 
     /// The data of the sink is the number that it says.
     unsafe fn cb_say(name: &str, ep: &event_payload, data: *mut c_void) {
-        let event = event_payload_get_string(ep, "event").unwrap().to_str().unwrap().to_string();
+        let event = event_payload_get_string(ep, "event")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
         say(format!("{name}/{event}/{}", data as usize));
     }
 

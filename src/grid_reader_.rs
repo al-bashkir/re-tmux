@@ -180,9 +180,7 @@ pub unsafe fn grid_reader_handle_wrap(gr: *mut grid_reader, xx: *mut u32, yy: *m
 }
 
 pub unsafe fn grid_reader_in_set(gr: *mut grid_reader, set: *const u8) -> bool {
-    unsafe {
-        grid_in_set((*gr).gd, (*gr).cx, (*gr).cy, set) != 0
-    }
+    unsafe { grid_in_set((*gr).gd, (*gr).cx, (*gr).cy, set) != 0 }
 }
 
 pub unsafe fn grid_reader_cursor_next_word(gr: *mut grid_reader, separators: *const u8) {

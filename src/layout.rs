@@ -19,7 +19,10 @@ use crate::*;
 unsafe fn layout_scrollbar_size(wp: *mut window_pane) -> (u32, u32) {
     unsafe {
         let (width, pad) = if wp.is_null() {
-            (PANE_SCROLLBARS_DEFAULT_WIDTH, PANE_SCROLLBARS_DEFAULT_PADDING)
+            (
+                PANE_SCROLLBARS_DEFAULT_WIDTH,
+                PANE_SCROLLBARS_DEFAULT_PADDING,
+            )
         } else {
             ((*wp).scrollbar_style.width, (*wp).scrollbar_style.pad)
         };
@@ -152,12 +155,16 @@ pub unsafe fn layout_search_by_border(lc: *mut layout_cell, x: u32, y: u32) -> *
 
             match (*lc).type_ {
                 layout_type::LAYOUT_LEFTRIGHT => {
-                    if (x as i32) < (*lcchild).g.xoff && x as i32 >= (*last).g.xoff + (*last).g.sx as i32 {
+                    if (x as i32) < (*lcchild).g.xoff
+                        && x as i32 >= (*last).g.xoff + (*last).g.sx as i32
+                    {
                         return last;
                     }
                 }
                 layout_type::LAYOUT_TOPBOTTOM => {
-                    if (y as i32) < (*lcchild).g.yoff && y as i32 >= (*last).g.yoff + (*last).g.sy as i32 {
+                    if (y as i32) < (*lcchild).g.yoff
+                        && y as i32 >= (*last).g.yoff + (*last).g.sy as i32
+                    {
                         return last;
                     }
                 }
@@ -206,7 +213,9 @@ pub unsafe fn layout_make_node(lc: *mut layout_cell, type_: layout_type) {
 
 /// Is this cell a leaf that is drawn as part of the tiled layout?
 pub unsafe fn layout_cell_is_tiled(lc: *mut layout_cell) -> bool {
-    unsafe { (*lc).type_ == layout_type::LAYOUT_WINDOWPANE && (*lc).flags & LAYOUT_CELL_FLOATING == 0 }
+    unsafe {
+        (*lc).type_ == layout_type::LAYOUT_WINDOWPANE && (*lc).flags & LAYOUT_CELL_FLOATING == 0
+    }
 }
 
 /// Does this node have a tiled leaf anywhere below it?
@@ -405,7 +414,8 @@ pub unsafe fn layout_fix_panes(w: *mut window, skip: *mut window_pane) {
             let mut sx = (*lc).g.sx;
             let mut sy = (*lc).g.sy;
 
-            let status: pane_status = pane_status::try_from(window_pane_get_pane_status(wp)).unwrap();
+            let status: pane_status =
+                pane_status::try_from(window_pane_get_pane_status(wp)).unwrap();
             if !window_pane_is_floating(wp) && layout_add_horizontal_border(root, lc, status) {
                 if status == pane_status::PANE_STATUS_TOP {
                     (*wp).yoff += 1;
@@ -426,7 +436,8 @@ pub unsafe fn layout_fix_panes(w: *mut window, skip: *mut window_pane) {
                         sx = sx.wrapping_sub(sb_w as u32).wrapping_sub(sb_pad as u32);
                         (*wp).xoff += sb_w + sb_pad;
                     }
-                } else if (sx as i32).wrapping_sub(sb_w).wrapping_sub(sb_pad) < PANE_MINIMUM as i32 {
+                } else if (sx as i32).wrapping_sub(sb_w).wrapping_sub(sb_pad) < PANE_MINIMUM as i32
+                {
                     // sb_pos == PANE_SCROLLBARS_RIGHT
                     sx = PANE_MINIMUM;
                 } else {
@@ -601,7 +612,12 @@ pub unsafe fn layout_resize_adjust(
 }
 
 /// Resize a cell to a specified size.
-pub unsafe fn layout_resize_set_size(w: *mut window, lc: *mut layout_cell, type_: layout_type, size: u32) {
+pub unsafe fn layout_resize_set_size(
+    w: *mut window,
+    lc: *mut layout_cell,
+    type_: layout_type,
+    size: u32,
+) {
     unsafe {
         let change = if type_ == layout_type::LAYOUT_LEFTRIGHT {
             size.wrapping_sub((*lc).g.sx)
@@ -757,14 +773,22 @@ unsafe fn layout_clamp_floating_panes(w: *mut window, sx: u32, sy: u32) {
             }
 
             // The sums are C unsigned (an offset below zero wraps and so is outside the window).
-            if ((*lc).g.xoff as u32).wrapping_add((*lc).g.sx).wrapping_add(pad) > sx {
+            if ((*lc).g.xoff as u32)
+                .wrapping_add((*lc).g.sx)
+                .wrapping_add(pad)
+                > sx
+            {
                 if (*lc).g.sx.wrapping_add(2 * pad) >= sx {
                     (*lc).g.xoff = pad as i32;
                 } else {
                     (*lc).g.xoff = sx.wrapping_sub((*lc).g.sx).wrapping_sub(pad) as i32;
                 }
             }
-            if ((*lc).g.yoff as u32).wrapping_add((*lc).g.sy).wrapping_add(pad) > sy {
+            if ((*lc).g.yoff as u32)
+                .wrapping_add((*lc).g.sy)
+                .wrapping_add(pad)
+                > sy
+            {
                 if (*lc).g.sy.wrapping_add(2 * pad) >= sy {
                     (*lc).g.yoff = pad as i32;
                 } else {
@@ -791,7 +815,8 @@ pub unsafe fn layout_resize(w: *mut window, sx: c_uint, sy: c_uint) {
         // Instead, spread the difference between the minimum and the new size
         // out proportionately - this should leave the layout fitting the new
         // window size.
-        if (*lc).type_ == layout_type::LAYOUT_WINDOWPANE && (*lc).flags & LAYOUT_CELL_FLOATING != 0 {
+        if (*lc).type_ == layout_type::LAYOUT_WINDOWPANE && (*lc).flags & LAYOUT_CELL_FLOATING != 0
+        {
             layout_clamp_floating_panes(w, sx, sy);
             layout_fix_panes(w, std::ptr::null_mut());
             return;
@@ -1340,7 +1365,11 @@ pub unsafe fn layout_resize_child_cells(w: *mut window, lc: *mut layout_cell) {
 
 /// Replace the cell with a new node of the type and insert the cell into it. Used when creating
 /// new cells needs a different layout type, or when the root layout is a window pane.
-pub unsafe fn layout_replace_with_node(w: *mut window, lc: *mut layout_cell, type_: layout_type) -> *mut layout_cell {
+pub unsafe fn layout_replace_with_node(
+    w: *mut window,
+    lc: *mut layout_cell,
+    type_: layout_type,
+) -> *mut layout_cell {
     unsafe {
         let lcparent = layout_create_cell((*lc).parent);
         layout_make_node(lcparent, type_);
@@ -1360,7 +1389,11 @@ pub unsafe fn layout_replace_with_node(w: *mut window, lc: *mut layout_cell, typ
 }
 
 /// Check if there is enough space for two new panes.
-pub unsafe fn layout_split_check_space(wp: *mut window_pane, lc: *mut layout_cell, type_: layout_type) -> bool {
+pub unsafe fn layout_split_check_space(
+    wp: *mut window_pane,
+    lc: *mut layout_cell,
+    type_: layout_type,
+) -> bool {
     unsafe {
         let (sx, sy) = ((*lc).g.sx, (*lc).g.sy);
 
@@ -1381,11 +1414,12 @@ pub unsafe fn layout_split_check_space(wp: *mut window_pane, lc: *mut layout_cel
                 sx >= minimum
             }
             layout_type::LAYOUT_TOPBOTTOM => {
-                let minimum = if layout_add_horizontal_border((*(*wp).window).layout_root, lc, status) {
-                    PANE_MINIMUM * 2 + 2
-                } else {
-                    PANE_MINIMUM * 2 + 1
-                };
+                let minimum =
+                    if layout_add_horizontal_border((*(*wp).window).layout_root, lc, status) {
+                        PANE_MINIMUM * 2 + 2
+                    } else {
+                        PANE_MINIMUM * 2 + 1
+                    };
                 sy >= minimum
             }
             _ => fatalx("bad layout type"),
@@ -1396,7 +1430,12 @@ pub unsafe fn layout_split_check_space(wp: *mut window_pane, lc: *mut layout_cel
 /// Calculate the new cell sizes when splitting a cell of the type. size is the target size or -1
 /// for a middle split. Return the size of the top/left cell, the size of the bottom/right cell and
 /// the size that is split.
-pub unsafe fn layout_split_sizes(lc: *mut layout_cell, size: i32, before: bool, type_: layout_type) -> (u32, u32, u32) {
+pub unsafe fn layout_split_sizes(
+    lc: *mut layout_cell,
+    size: i32,
+    before: bool,
+    type_: layout_type,
+) -> (u32, u32, u32) {
     unsafe {
         let ss = if type_ == layout_type::LAYOUT_LEFTRIGHT {
             (*lc).g.sx
@@ -1456,7 +1495,8 @@ pub unsafe fn layout_split_pane(
 
         // Calculate new cell sizes. size is the target size or -1 for middle
         // split, size1 is the size of the top/left and size2 the bottom/right.
-        let (size1, size2, saved_size) = layout_split_sizes(lc, size, flags.intersects(SPAWN_BEFORE), type_);
+        let (size1, size2, saved_size) =
+            layout_split_sizes(lc, size, flags.intersects(SPAWN_BEFORE), type_);
 
         // Which size are we using?
         let new_size = if flags.intersects(SPAWN_BEFORE) {
@@ -1736,7 +1776,11 @@ pub unsafe fn layout_floating_pane(
     lg: *mut layout_geometry,
 ) -> *mut layout_cell {
     unsafe {
-        let mut lc = if wp.is_null() { null_mut() } else { (*wp).layout_cell };
+        let mut lc = if wp.is_null() {
+            null_mut()
+        } else {
+            (*wp).layout_cell
+        };
         if lc.is_null() {
             lc = (*w).layout_root;
         }
@@ -1781,8 +1825,7 @@ pub unsafe fn layout_get_floating_cell(
             return null_mut();
         }
 
-        if flags.intersects(spawn_flags::SPAWN_FLOATOVERZOOM)
-            || window_active_pane_is_over_zoom(w)
+        if flags.intersects(spawn_flags::SPAWN_FLOATOVERZOOM) || window_active_pane_is_over_zoom(w)
         {
             window_push_zoom((*wp).window, false, true);
         } else {
@@ -2214,24 +2257,45 @@ mod tests {
 
     #[test]
     fn split_sizes_default_is_half() {
-        assert_eq!(sizes(80, 24, -1, false, layout_type::LAYOUT_TOPBOTTOM), (12, 11, 24));
-        assert_eq!(sizes(80, 24, -1, false, layout_type::LAYOUT_LEFTRIGHT), (40, 39, 80));
+        assert_eq!(
+            sizes(80, 24, -1, false, layout_type::LAYOUT_TOPBOTTOM),
+            (12, 11, 24)
+        );
+        assert_eq!(
+            sizes(80, 24, -1, false, layout_type::LAYOUT_LEFTRIGHT),
+            (40, 39, 80)
+        );
     }
 
     #[test]
     fn split_sizes_take_the_size_of_the_new_cell() {
-        assert_eq!(sizes(80, 24, 10, false, layout_type::LAYOUT_LEFTRIGHT), (69, 10, 80));
+        assert_eq!(
+            sizes(80, 24, 10, false, layout_type::LAYOUT_LEFTRIGHT),
+            (69, 10, 80)
+        );
         // Before: the new cell is the first one, size1 is the size that is asked for.
-        assert_eq!(sizes(80, 24, 10, true, layout_type::LAYOUT_LEFTRIGHT), (10, 69, 80));
+        assert_eq!(
+            sizes(80, 24, 10, true, layout_type::LAYOUT_LEFTRIGHT),
+            (10, 69, 80)
+        );
     }
 
     #[test]
     fn split_sizes_are_cut_to_the_split_side() {
         // The height is the split side of a top-bottom split: 30 is more than the 24 rows, even
         // if it is less than the 80 columns.
-        assert_eq!(sizes(80, 24, 30, false, layout_type::LAYOUT_TOPBOTTOM), (1, 22, 24));
-        assert_eq!(sizes(80, 24, 0, false, layout_type::LAYOUT_TOPBOTTOM), (22, 1, 24));
+        assert_eq!(
+            sizes(80, 24, 30, false, layout_type::LAYOUT_TOPBOTTOM),
+            (1, 22, 24)
+        );
+        assert_eq!(
+            sizes(80, 24, 0, false, layout_type::LAYOUT_TOPBOTTOM),
+            (22, 1, 24)
+        );
         // A size larger than the cell with `before` wraps in C; it is cut the same way.
-        assert_eq!(sizes(80, 24, 100, true, layout_type::LAYOUT_TOPBOTTOM), (1, 22, 24));
+        assert_eq!(
+            sizes(80, 24, 100, true, layout_type::LAYOUT_TOPBOTTOM),
+            (1, 22, 24)
+        );
     }
 }

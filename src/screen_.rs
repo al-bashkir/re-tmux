@@ -11,8 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::*;
 use crate::options_::*;
+use crate::*;
 
 /// Selected area in screen.
 #[repr(C)]
@@ -612,7 +612,6 @@ pub unsafe fn screen_check_selection(s: *mut screen, px: u32, py: u32) -> c_int 
                 }
             }
         } else {
-
             // Like emacs, keep the top-left-most character, and drop the
             // bottom-right-most, regardless of copy direction.
             match (*sel).sy.cmp(&((*sel).ey)) {

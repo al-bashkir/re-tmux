@@ -228,12 +228,15 @@ pub unsafe fn args_parse_flags(
                 *cause = format_nul!("unknown flag -{}", flag as char);
                 return -1;
             };
-            if found + 1 >= (&(*parse).template).len() || (*parse).template.as_bytes()[found + 1] != b':' {
+            if found + 1 >= (&(*parse).template).len()
+                || (*parse).template.as_bytes()[found + 1] != b':'
+            {
                 log_debug!("{}: -{}", __func__, flag as char);
                 args_set(args, flag, null_mut(), 0);
                 continue;
             }
-            let optional_argument = found + 2 < (&(*parse).template).len() && (*parse).template.as_bytes()[found + 2] == b':';
+            let optional_argument = found + 2 < (&(*parse).template).len()
+                && (*parse).template.as_bytes()[found + 2] == b':';
             return args_parse_flag_argument(
                 values,
                 count,
@@ -362,8 +365,11 @@ pub unsafe fn args_copy_copy_value(
             args_type::ARGS_STRING => {
                 let mut expanded = xstrdup((*from).union_.string).as_ptr();
                 for i in 0..argc {
-                    let s =
-                        cmd_template_replace(expanded, cstr_to_str_(*argv.add(i as usize)).as_deref(), i + 1);
+                    let s = cmd_template_replace(
+                        expanded,
+                        cstr_to_str_(*argv.add(i as usize)).as_deref(),
+                        i + 1,
+                    );
                     free_(expanded);
                     expanded = s;
                 }
@@ -460,8 +466,7 @@ pub unsafe fn args_to_vector(args: *const args, argc: *mut i32, argv: *mut *mut 
                     cmd_append_argv(argc, argv, (*(*args).values.add(i as usize)).union_.string);
                 }
                 args_type::ARGS_COMMANDS => {
-                    let s =
-                        cmd_list_print(&*(*(*args).values.add(i as usize)).union_.cmdlist, 0);
+                    let s = cmd_list_print(&*(*(*args).values.add(i as usize)).union_.cmdlist, 0);
                     cmd_append_argv(argc, argv, s);
                     free_(s);
                 }
@@ -843,7 +848,8 @@ pub unsafe fn args_make_commands(
         log_debug!("{}: {}", __func__, _s(cmd));
         cmd_log_argv!(argc, argv, "args_make_commands");
         for i in 0..argc {
-            let new_cmd = cmd_template_replace(cmd, cstr_to_str_(*argv.add(i as usize)).as_deref(), i + 1);
+            let new_cmd =
+                cmd_template_replace(cmd, cstr_to_str_(*argv.add(i as usize)).as_deref(), i + 1);
             log_debug!(
                 "{}: %%{} {}: {}",
                 __func__,
@@ -882,13 +888,7 @@ pub unsafe fn args_make_commands_free(state: *mut args_command_state) {
         if !(*state).pi.c.is_null() {
             server_client_unref((*state).pi.c);
         }
-        free_(
-            (*state)
-                .pi
-                .file
-                .map_or_default(str::as_ptr)
-                .cast_mut(),
-        ); // TODO casting away const
+        free_((*state).pi.file.map_or_default(str::as_ptr).cast_mut()); // TODO casting away const
         free_((*state).cmd);
         free_(state);
     }

@@ -15,16 +15,17 @@ use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-
 use crate::compat::getopt::{OPTARG, OPTIND, getopt};
 use crate::compat::{S_ISDIR, fdforkpty::getptmfd, getprogname::getprogname};
 use crate::libc::{
     CLOCK_MONOTONIC, CLOCK_REALTIME, CODESET, EEXIST, F_GETFL, F_SETFL, LC_CTYPE, LC_TIME,
-    O_NONBLOCK, S_IRWXU, X_OK, access, clock_gettime, fcntl, getpwuid, getuid, lstat,
-    mkdir, nl_langinfo, setlocale, stat, strchr, strcspn, strerror, strncmp, strrchr, timespec,
+    O_NONBLOCK, S_IRWXU, X_OK, access, clock_gettime, fcntl, getpwuid, getuid, lstat, mkdir,
+    nl_langinfo, setlocale, stat, strchr, strcspn, strerror, strncmp, strrchr, timespec,
+};
+use crate::options_::{
+    options, options_create, options_default, options_set_number, options_set_string,
 };
 use crate::*;
-use crate::options_::{options, options_create, options_default, options_set_number, options_set_string};
 
 pub static mut GLOBAL_OPTIONS: *mut options = null_mut();
 pub static mut GLOBAL_S_OPTIONS: *mut options = null_mut();
@@ -128,7 +129,14 @@ unsafe fn expand_path(path: *const u8, home: Option<&CStr>) -> Option<CString> {
     unsafe {
         if strncmp(path, c!("~/"), 2) == 0 {
             return Some(
-                CString::new([home?.to_bytes(), CStr::from_ptr(path.add(1).cast()).to_bytes()].concat()).unwrap(),
+                CString::new(
+                    [
+                        home?.to_bytes(),
+                        CStr::from_ptr(path.add(1).cast()).to_bytes(),
+                    ]
+                    .concat(),
+                )
+                .unwrap(),
             );
         }
 
@@ -184,7 +192,10 @@ unsafe fn expand_paths(s: &str, paths: &mut Vec<CString>, no_realpath: bool) {
             } else {
                 match PathBuf::from(cstr_to_os(expanded.as_ptr().cast())).canonicalize() {
                     Ok(resolved) => {
-                        path = CString::new(std::os::unix::ffi::OsStringExt::into_vec(resolved.into_os_string())).unwrap();
+                        path = CString::new(std::os::unix::ffi::OsStringExt::into_vec(
+                            resolved.into_os_string(),
+                        ))
+                        .unwrap();
                         // free_(expanded);
                     }
                     Err(_) => {
@@ -230,7 +241,7 @@ unsafe fn make_label(mut label: *const u8, cause: *mut *mut u8) -> *const u8 {
             }
 
             paths.truncate(1);
-            let mut path = paths.pop().unwrap(); /* can only have one socket! */
+            let mut path = paths.pop().unwrap(); // can only have one socket!
 
             base = format_nul!("{}/retmux-{}", path.to_string_lossy(), uid);
             if mkdir(base.cast(), S_IRWXU) != 0 && errno!() != EEXIST {

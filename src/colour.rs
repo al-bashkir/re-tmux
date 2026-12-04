@@ -14,8 +14,8 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use std::borrow::Cow;
 
-use crate::*;
 use crate::options_::{options, options_array_first, options_array_get_index, options_get};
+use crate::*;
 
 const COLOUR_FLAG_256: i32 = 0x01000000;
 const COLOUR_FLAG_RGB: i32 = 0x02000000;
@@ -106,7 +106,9 @@ pub fn colour_theme_option(n: u32, theme: client_theme) -> Option<&'static str> 
 /// Get the ANSI colour that a theme colour has on a terminal with no theme (8, default, for an
 /// index that is not a theme colour).
 pub fn colour_theme_terminal_colour(n: u32) -> i32 {
-    COLOUR_THEME_TABLE.get(n as usize).map_or(8, |entry| entry.terminal_colour)
+    COLOUR_THEME_TABLE
+        .get(n as usize)
+        .map_or(8, |entry| entry.terminal_colour)
 }
 
 fn colour_dist_sq(r1: i32, g1: i32, b1: i32, r2: i32, g2: i32, b2: i32) -> i32 {
@@ -261,7 +263,10 @@ pub unsafe fn colour_toescape(c: *mut client, mut colour: i32, bg: bool) -> Opti
     unsafe {
         let mut flags = term_flags::TERM_256COLOURS | term_flags::TERM_RGBCOLOURS;
 
-        if !c.is_null() && (*c).tty.flags.intersects(tty_flags::TTY_OPENED) && !(*c).tty.term.is_null() {
+        if !c.is_null()
+            && (*c).tty.flags.intersects(tty_flags::TTY_OPENED)
+            && !(*c).tty.term.is_null()
+        {
             flags = (*(*c).tty.term).flags;
         }
 
@@ -285,7 +290,11 @@ pub fn colour_tostring(c: i32) -> Cow<'static, str> {
     }
 
     if c & COLOUR_FLAG_THEME != 0 {
-        return Cow::Borrowed(COLOUR_THEME_TABLE.get((c & 0xff) as usize).map_or("invalid", |entry| entry.name));
+        return Cow::Borrowed(
+            COLOUR_THEME_TABLE
+                .get((c & 0xff) as usize)
+                .map_or("invalid", |entry| entry.name),
+        );
     }
 
     if c & COLOUR_FLAG_RGB != 0 {
@@ -1075,9 +1084,11 @@ pub fn colour_byname(name: &str) -> i32 {
     ];
 
     // The first four bytes are ASCII if they match, so `name[4..]` is a valid slice.
-    if name.as_bytes().get(..4).is_some_and(|p| {
-        p.eq_ignore_ascii_case(b"grey") || p.eq_ignore_ascii_case(b"gray")
-    }) {
+    if name
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"grey") || p.eq_ignore_ascii_case(b"gray"))
+    {
         if name.len() == 4 {
             return 0xbebebe | COLOUR_FLAG_RGB;
         }
@@ -1338,8 +1349,14 @@ mod tests {
         assert_eq!(sgr("brightred", true, all).as_deref(), Some("\x1b[101m"));
         assert_eq!(sgr("default", false, all).as_deref(), Some("\x1b[39m"));
         assert_eq!(sgr("terminal", true, all).as_deref(), Some("\x1b[49m"));
-        assert_eq!(sgr("colour123", false, all).as_deref(), Some("\x1b[38;5;123m"));
-        assert_eq!(sgr("#ff8000", true, all).as_deref(), Some("\x1b[48;2;255;128;0m"));
+        assert_eq!(
+            sgr("colour123", false, all).as_deref(),
+            Some("\x1b[38;5;123m")
+        );
+        assert_eq!(
+            sgr("#ff8000", true, all).as_deref(),
+            Some("\x1b[48;2;255;128;0m")
+        );
         // A number that is not a colour (the format code does not call this for -1).
         assert_eq!(colour_to_sgr(50, false, all), None);
     }
@@ -1350,17 +1367,34 @@ mod tests {
     fn sgr_for_a_terminal_with_fewer_colours() {
         let no_rgb = term_flags::TERM_256COLOURS;
         let none = term_flags::empty();
-        assert_eq!(colour_to_sgr(colour_fromstring("#ff0000"), false, no_rgb).as_deref(), Some("\x1b[38;5;196m"));
-        assert_eq!(colour_to_sgr(colour_fromstring("colour22"), false, none).as_deref(), Some("\x1b[32m"));
-        assert_eq!(colour_to_sgr(colour_fromstring("colour16"), true, none).as_deref(), Some("\x1b[40m"));
-        assert_eq!(colour_to_sgr(colour_fromstring("colour196"), true, none), None);
-        assert_eq!(colour_to_sgr(colour_fromstring("#ff0000"), false, none), None);
+        assert_eq!(
+            colour_to_sgr(colour_fromstring("#ff0000"), false, no_rgb).as_deref(),
+            Some("\x1b[38;5;196m")
+        );
+        assert_eq!(
+            colour_to_sgr(colour_fromstring("colour22"), false, none).as_deref(),
+            Some("\x1b[32m")
+        );
+        assert_eq!(
+            colour_to_sgr(colour_fromstring("colour16"), true, none).as_deref(),
+            Some("\x1b[40m")
+        );
+        assert_eq!(
+            colour_to_sgr(colour_fromstring("colour196"), true, none),
+            None
+        );
+        assert_eq!(
+            colour_to_sgr(colour_fromstring("#ff0000"), false, none),
+            None
+        );
     }
 
     #[test]
     fn theme_colour_with_no_client_is_its_terminal_colour() {
         // SAFETY: a null client is allowed.
-        let sgr = unsafe { colour_toescape(std::ptr::null_mut(), colour_fromstring("themegreen"), false) };
+        let sgr = unsafe {
+            colour_toescape(std::ptr::null_mut(), colour_fromstring("themegreen"), false)
+        };
         assert_eq!(sgr.as_deref(), Some("\x1b[32m"));
     }
 
@@ -1370,7 +1404,11 @@ mod tests {
             assert_eq!(colour_byname(name), 0xbebebe | COLOUR_FLAG_RGB, "{name}");
         }
         for name in ["grey50", "Gray50", "GREY50"] {
-            assert_eq!(colour_byname(name), colour_join_rgb(127, 127, 127), "{name}");
+            assert_eq!(
+                colour_byname(name),
+                colour_join_rgb(127, 127, 127),
+                "{name}"
+            );
         }
         assert_eq!(colour_byname("Grey101"), -1);
         assert_eq!(colour_byname("greyish"), -1);
@@ -1409,7 +1447,10 @@ mod tests {
         let light = client_theme::THEME_LIGHT;
         assert_eq!(colour_theme_option(4, dark), Some("dark-theme-green"));
         assert_eq!(colour_theme_option(4, light), Some("light-theme-green"));
-        assert_eq!(colour_theme_option(4, client_theme::THEME_UNKNOWN), Some("dark-theme-green"));
+        assert_eq!(
+            colour_theme_option(4, client_theme::THEME_UNKNOWN),
+            Some("dark-theme-green")
+        );
         assert_eq!(colour_theme_option(2, dark), Some("dark-theme-light-grey"));
         assert_eq!(colour_theme_option(10, dark), None);
         assert_eq!(colour_theme_terminal_colour(6), 1); // red
@@ -1437,7 +1478,10 @@ mod tests {
         assert_eq!(colour_dim(9, 50), 9);
         assert_eq!(colour_dim(-1, 50), -1);
         assert_eq!(colour_dim(1, 40), colour_dim(colour_force_rgb(1), 40));
-        assert_eq!(colour_dim(196 | COLOUR_FLAG_256, 40), colour_join_rgb(153, 0, 0));
+        assert_eq!(
+            colour_dim(196 | COLOUR_FLAG_256, 40),
+            colour_join_rgb(153, 0, 0)
+        );
     }
 
     #[test]

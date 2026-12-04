@@ -81,8 +81,12 @@ unsafe fn cmd_list_keys_get_table_width(l: &[*mut key_binding]) -> u32 {
 unsafe fn cmd_list_keys_get_root_and_prefix(sort_crit: &sort_criteria) -> Vec<*mut key_binding> {
     // SAFETY: a null table (there is none of that name) gives no bindings.
     unsafe {
-        let mut l = sort_get_key_bindings_table(key_bindings_get_table(c!("prefix"), false), sort_crit);
-        l.extend(sort_get_key_bindings_table(key_bindings_get_table(c!("root"), false), sort_crit));
+        let mut l =
+            sort_get_key_bindings_table(key_bindings_get_table(c!("prefix"), false), sort_crit);
+        l.extend(sort_get_key_bindings_table(
+            key_bindings_get_table(c!("root"), false),
+            sort_crit,
+        ));
         l
     }
 }
@@ -125,7 +129,12 @@ unsafe fn cmd_list_keys_format_add_key_binding(
         format_add!(ft, "key_prefix", "{}", prefix);
         format_add!(ft, "key_table", "{}", _s((*bd).tablename));
 
-        format_add!(ft, "key_string", "{}", _s(key_string_lookup_key((*bd).key, 0)));
+        format_add!(
+            ft,
+            "key_string",
+            "{}",
+            _s(key_string_lookup_key((*bd).key, 0))
+        );
 
         let s = cmd_list_print(
             &*(*bd).cmdlist,
@@ -204,7 +213,12 @@ unsafe fn cmd_list_keys_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
         );
         format_defaults(ft, tc, None, None, None);
         format_add!(ft, "notes_only", "{}", notes_only as i32);
-        format_add!(ft, "key_has_repeat", "{}", key_bindings_has_repeat(&l) as i32);
+        format_add!(
+            ft,
+            "key_has_repeat",
+            "{}",
+            key_bindings_has_repeat(&l) as i32
+        );
         format_add!(ft, "key_string_width", "{}", cmd_list_keys_get_width(&l));
         format_add!(
             ft,

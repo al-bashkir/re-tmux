@@ -19,9 +19,9 @@ use crate::compat::{
     strlcat, strlcpy,
 };
 use crate::libc::{strchr, strlen, strncmp};
+use crate::options_::*;
 use crate::xmalloc::{xrealloc_, xreallocarray_};
 use crate::*;
-use crate::options_::*;
 
 pub mod cmd_attach_session;
 pub mod cmd_bind_key;
@@ -688,11 +688,7 @@ pub unsafe fn cmd_list_free(cmdlist: *mut cmd_list) {
     }
 }
 
-pub unsafe fn cmd_list_copy(
-    cmdlist: &cmd_list,
-    argc: c_int,
-    argv: *mut *mut u8,
-) -> *mut cmd_list {
+pub unsafe fn cmd_list_copy(cmdlist: &cmd_list, argc: c_int, argv: *mut *mut u8) -> *mut cmd_list {
     unsafe {
         let mut group: u32 = cmdlist.group;
         let s = cmd_list_print(cmdlist, 0);
@@ -1051,10 +1047,19 @@ mod test {
                 bytes
             }
         };
-        assert_eq!(replace(b"set '%%'", "a\u{e9}\u{4e16}b"), "set 'a\u{e9}\u{4e16}b'".as_bytes());
+        assert_eq!(
+            replace(b"set '%%'", "a\u{e9}\u{4e16}b"),
+            "set 'a\u{e9}\u{4e16}b'".as_bytes()
+        );
         assert_eq!(replace(b"x%1y", "\u{1f600}"), "x\u{1f600}y".as_bytes());
-        assert_eq!(replace(b"set '%%%'", "a\"b\\c$d;e~f"), b"set 'a\\\"b\\\\c\\$d\\;e\\~f'");
-        assert_eq!(replace(b"set '%%%'", "\u{e9}\"\u{4e16}"), "set '\u{e9}\\\"\u{4e16}'".as_bytes());
+        assert_eq!(
+            replace(b"set '%%%'", "a\"b\\c$d;e~f"),
+            b"set 'a\\\"b\\\\c\\$d\\;e\\~f'"
+        );
+        assert_eq!(
+            replace(b"set '%%%'", "\u{e9}\"\u{4e16}"),
+            "set '\u{e9}\\\"\u{4e16}'".as_bytes()
+        );
         assert_eq!(replace(b"%%", ""), b"");
     }
 
@@ -1071,9 +1076,18 @@ mod test {
                 bytes
             }
         };
-        assert_eq!(replace(b"set '%%'", "it's \"$x\""), b"set 'it'\\''s \"$x\"'");
-        assert_eq!(replace(b"set \"%%%\"", "it's \"$x\""), b"set \"it's \\\"\\$x\\\"\"");
-        assert_eq!(replace(b"set \"%1%\"", "it's \"$x\""), b"set \"it's \\\"\\$x\\\"\"");
+        assert_eq!(
+            replace(b"set '%%'", "it's \"$x\""),
+            b"set 'it'\\''s \"$x\"'"
+        );
+        assert_eq!(
+            replace(b"set \"%%%\"", "it's \"$x\""),
+            b"set \"it's \\\"\\$x\\\"\""
+        );
+        assert_eq!(
+            replace(b"set \"%1%\"", "it's \"$x\""),
+            b"set \"it's \\\"\\$x\\\"\""
+        );
         assert_eq!(replace(b"set %1", "it's \"$x\""), b"set it's \"$x\"");
         // Only the first %% is replaced; another index is left alone.
         assert_eq!(replace(b"'%%' '%%' %2", "a'b"), b"'a'\\''b' '%%' %2");

@@ -84,7 +84,10 @@ macro_rules! DEFAULT_MOVE_RESIZE_MENU {
 
 macro_rules! DEFAULT_EMPTY_MENU {
     () => {
-        concat!(" 'New Pane' 'p' {new-pane; join-pane}", " 'New Window' 'w' {new-window}")
+        concat!(
+            " 'New Pane' 'p' {new-pane; join-pane}",
+            " 'New Window' 'w' {new-window}"
+        )
     };
 }
 
@@ -175,7 +178,7 @@ pub unsafe fn key_bindings_get_table(name: *const u8, create: bool) -> *mut key_
             },
             key_bindings: rb_initializer(),
             default_key_bindings: rb_initializer(),
-            references: 1, /* one reference in key_tables */
+            references: 1, // one reference in key_tables
             entry: rb_entry::default(),
         }));
         rb_insert(&raw mut KEY_TABLES, table);
@@ -244,7 +247,8 @@ pub unsafe fn key_bindings_next(_table: *mut key_table, bd: *mut key_binding) ->
 /// Does any of the bindings repeat?
 pub unsafe fn key_bindings_has_repeat(l: &[*mut key_binding]) -> bool {
     // SAFETY: the bindings in the list are valid.
-    l.iter().any(|&bd| unsafe { (*bd).flags } & KEY_BINDING_REPEAT != 0)
+    l.iter()
+        .any(|&bd| unsafe { (*bd).flags } & KEY_BINDING_REPEAT != 0)
 }
 
 pub unsafe fn key_bindings_add(

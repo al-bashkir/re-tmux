@@ -147,11 +147,7 @@ pub unsafe fn event_payload_get_target(ep: &event_payload, fs: *mut cmd_find_sta
         let mut wl = null_mut();
         let flags = (*fs).flags;
 
-        if (*t).idx != -1
-            && !(*t).s.is_null()
-            && !(*t).w.is_null()
-            && session_alive((*t).s)
-        {
+        if (*t).idx != -1 && !(*t).s.is_null() && !(*t).w.is_null() && session_alive((*t).s) {
             wl = winlink_find_by_index(&raw mut (*(*t).s).windows, (*t).idx);
             if !wl.is_null() && (*wl).window != (*t).w {
                 wl = null_mut();
@@ -434,7 +430,10 @@ mod tests {
         event_payload_set_string(&mut ep, "a", b"ab\0cd");
         event_payload_set_string(&mut ep, "b", b"caf\xc3\xa9\xff");
         assert_eq!(event_payload_get_string(&ep, "a"), Some(c"ab"));
-        assert_eq!(event_payload_get_string(&ep, "b").map(CStr::to_bytes), Some(&b"caf\xc3\xa9\xff"[..]));
+        assert_eq!(
+            event_payload_get_string(&ep, "b").map(CStr::to_bytes),
+            Some(&b"caf\xc3\xa9\xff"[..])
+        );
     }
 
     #[test]

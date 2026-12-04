@@ -238,7 +238,8 @@ unsafe fn cmd_source_file_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
         }
         if c.is_null() || !(*c).flags.intersects(client_flag::CONTROL) {
             let parse_flags = cmd_get_parse_flags(self_);
-            if args_has(args, 'v') || parse_flags.intersects(cmd_parse_input_flags::CMD_PARSE_VERBOSE)
+            if args_has(args, 'v')
+                || parse_flags.intersects(cmd_parse_input_flags::CMD_PARSE_VERBOSE)
             {
                 (*cdata).flags |= cmd_parse_input_flags::CMD_PARSE_VERBOSE;
             }

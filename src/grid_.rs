@@ -111,11 +111,7 @@ unsafe fn grid_need_extended_cell(gce: *const grid_cell_entry, gc: *const grid_c
 }
 
 /// Get an extended cell.
-unsafe fn grid_get_extended_cell(
-    gl: *mut grid_line,
-    gce: *mut grid_cell_entry,
-    flags: grid_flag,
-) {
+unsafe fn grid_get_extended_cell(gl: *mut grid_line, gce: *mut grid_cell_entry, flags: grid_flag) {
     unsafe {
         let at = (*gl).extdsize + 1;
 
@@ -234,7 +230,11 @@ pub unsafe fn grid_line_time(gl: *const grid_line) -> time_t {
 unsafe fn grid_line_set_time(gl: *mut grid_line) {
     unsafe {
         // C stores the difference in a u_int, so it is cut to 32 bits.
-        (*gl).time = if CURRENT_TIME == 0 { 0 } else { (CURRENT_TIME - START_TIME.tv_sec + 1) as u32 };
+        (*gl).time = if CURRENT_TIME == 0 {
+            0
+        } else {
+            (CURRENT_TIME - START_TIME.tv_sec + 1) as u32
+        };
     }
 }
 
@@ -1355,7 +1355,8 @@ pub unsafe fn grid_string_cells(
                 continue;
             }
 
-            if !lastgc.is_null() && flags.intersects(grid_string_flags::GRID_STRING_WITH_SEQUENCES) {
+            if !lastgc.is_null() && flags.intersects(grid_string_flags::GRID_STRING_WITH_SEQUENCES)
+            {
                 grid_string_cells_code(
                     *lastgc,
                     &gc,
@@ -1933,8 +1934,16 @@ pub unsafe fn grid_line_limit(gd: *mut grid, py: u32) -> u32 {
 
 /// Join the names of the flags that are set, or give NONE.
 fn grid_flags_string(names: &[(bool, &str)]) -> String {
-    let list: Vec<&str> = names.iter().filter(|(set, _)| *set).map(|(_, name)| *name).collect();
-    if list.is_empty() { "NONE".to_string() } else { list.join(",") }
+    let list: Vec<&str> = names
+        .iter()
+        .filter(|(set, _)| *set)
+        .map(|(_, name)| *name)
+        .collect();
+    if list.is_empty() {
+        "NONE".to_string()
+    } else {
+        list.join(",")
+    }
 }
 
 /// Line flags to string.
@@ -1943,10 +1952,22 @@ pub fn grid_line_flags_string(flags: grid_line_flag) -> String {
         (flags.intersects(grid_line_flag::WRAPPED), "WRAPPED"),
         (flags.intersects(grid_line_flag::EXTENDED), "EXTENDED"),
         (flags.intersects(grid_line_flag::DEAD), "DEAD"),
-        (flags.intersects(grid_line_flag::START_PROMPT), "START_PROMPT"),
-        (flags.intersects(grid_line_flag::SECOND_PROMPT), "SECOND_PROMPT"),
-        (flags.intersects(grid_line_flag::START_COMMAND), "START_COMMAND"),
-        (flags.intersects(grid_line_flag::START_OUTPUT), "START_OUTPUT"),
+        (
+            flags.intersects(grid_line_flag::START_PROMPT),
+            "START_PROMPT",
+        ),
+        (
+            flags.intersects(grid_line_flag::SECOND_PROMPT),
+            "SECOND_PROMPT",
+        ),
+        (
+            flags.intersects(grid_line_flag::START_COMMAND),
+            "START_COMMAND",
+        ),
+        (
+            flags.intersects(grid_line_flag::START_OUTPUT),
+            "START_OUTPUT",
+        ),
         (flags.intersects(grid_line_flag::END_OUTPUT), "END_OUTPUT"),
         (flags.intersects(grid_line_flag::HYPERLINK), "HYPERLINK"),
     ])
@@ -1972,16 +1993,34 @@ pub fn grid_cell_attr_string(attr: grid_attr) -> String {
         (attr.intersects(grid_attr::GRID_ATTR_CHARSET), "CHARSET"),
         (attr.intersects(grid_attr::GRID_ATTR_BRIGHT), "BRIGHT"),
         (attr.intersects(grid_attr::GRID_ATTR_DIM), "DIM"),
-        (attr.intersects(grid_attr::GRID_ATTR_UNDERSCORE), "UNDERSCORE"),
+        (
+            attr.intersects(grid_attr::GRID_ATTR_UNDERSCORE),
+            "UNDERSCORE",
+        ),
         (attr.intersects(grid_attr::GRID_ATTR_BLINK), "BLINK"),
         (attr.intersects(grid_attr::GRID_ATTR_REVERSE), "REVERSE"),
         (attr.intersects(grid_attr::GRID_ATTR_HIDDEN), "HIDDEN"),
         (attr.intersects(grid_attr::GRID_ATTR_ITALICS), "ITALICS"),
-        (attr.intersects(grid_attr::GRID_ATTR_STRIKETHROUGH), "STRIKETHROUGH"),
-        (attr.intersects(grid_attr::GRID_ATTR_UNDERSCORE_2), "UNDERSCORE_2"),
-        (attr.intersects(grid_attr::GRID_ATTR_UNDERSCORE_3), "UNDERSCORE_3"),
-        (attr.intersects(grid_attr::GRID_ATTR_UNDERSCORE_4), "UNDERSCORE_4"),
-        (attr.intersects(grid_attr::GRID_ATTR_UNDERSCORE_5), "UNDERSCORE_5"),
+        (
+            attr.intersects(grid_attr::GRID_ATTR_STRIKETHROUGH),
+            "STRIKETHROUGH",
+        ),
+        (
+            attr.intersects(grid_attr::GRID_ATTR_UNDERSCORE_2),
+            "UNDERSCORE_2",
+        ),
+        (
+            attr.intersects(grid_attr::GRID_ATTR_UNDERSCORE_3),
+            "UNDERSCORE_3",
+        ),
+        (
+            attr.intersects(grid_attr::GRID_ATTR_UNDERSCORE_4),
+            "UNDERSCORE_4",
+        ),
+        (
+            attr.intersects(grid_attr::GRID_ATTR_UNDERSCORE_5),
+            "UNDERSCORE_5",
+        ),
         (attr.intersects(grid_attr::GRID_ATTR_OVERLINE), "OVERLINE"),
     ])
 }

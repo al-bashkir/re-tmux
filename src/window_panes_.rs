@@ -117,7 +117,12 @@ struct window_panes_line {
 
 impl window_panes_line {
     fn new(axis: window_panes_axis, at: i32, start: i32, end: i32) -> Self {
-        Self { axis, at, start, end }
+        Self {
+            axis,
+            at,
+            start,
+            end,
+        }
     }
 }
 
@@ -203,11 +208,21 @@ impl window_panes_borders {
     }
 
     fn vline(&mut self, x: i32, y: i32, y2: i32) {
-        self.mark_line(&window_panes_line::new(window_panes_axis::Vertical, x, y, y2));
+        self.mark_line(&window_panes_line::new(
+            window_panes_axis::Vertical,
+            x,
+            y,
+            y2,
+        ));
     }
 
     fn hline(&mut self, x: i32, x2: i32, y: i32) {
-        self.mark_line(&window_panes_line::new(window_panes_axis::Horizontal, y, x, x2));
+        self.mark_line(&window_panes_line::new(
+            window_panes_axis::Horizontal,
+            y,
+            x,
+            x2,
+        ));
     }
 }
 
@@ -296,7 +311,13 @@ fn window_panes_place(
 
 /// The frame of a floating cell in the preview as left, top, right and bottom: the frame is
 /// around the cell, so it is at -1 for a cell on the edge of the window.
-fn window_panes_frame(g: &layout_geometry, osx: u32, osy: u32, dsx: u32, dsy: u32) -> (i32, i32, i32, i32) {
+fn window_panes_frame(
+    g: &layout_geometry,
+    osx: u32,
+    osy: u32,
+    dsx: u32,
+    dsy: u32,
+) -> (i32, i32, i32, i32) {
     let x = if g.xoff == 0 {
         -1
     } else {
@@ -387,13 +408,15 @@ unsafe fn window_panes_get_source(
         let mut s = session_find_by_id((*data).source_session).map_or(null_mut(), NonNull::as_ptr);
         let mut wl = null_mut();
         if !s.is_null() {
-            wl = winlink_find_by_window(&raw mut (*s).windows, w).map_or(null_mut(), NonNull::as_ptr);
+            wl = winlink_find_by_window(&raw mut (*s).windows, w)
+                .map_or(null_mut(), NonNull::as_ptr);
         }
         if wl.is_null() {
             s = (*data).session;
         }
         if !s.is_null() {
-            wl = winlink_find_by_window(&raw mut (*s).windows, w).map_or(null_mut(), NonNull::as_ptr);
+            wl = winlink_find_by_window(&raw mut (*s).windows, w)
+                .map_or(null_mut(), NonNull::as_ptr);
         }
         Some((s, wl, w))
     }
@@ -401,7 +424,9 @@ unsafe fn window_panes_get_source(
 
 /// The session and winlink to expand formats for: the source of the preview, else the session
 /// where the mode started.
-unsafe fn window_panes_get_session(data: *mut window_panes_modedata) -> (*mut session, *mut winlink) {
+unsafe fn window_panes_get_session(
+    data: *mut window_panes_modedata,
+) -> (*mut session, *mut winlink) {
     unsafe {
         match window_panes_get_source(data) {
             Some((s, wl, _)) => (s, wl),
@@ -449,7 +474,8 @@ unsafe fn window_panes_get_geometry(
         }
         let (x, mut y, sx, mut sy) = window_panes_place(&(*lc).g, osx, osy, dsx, dsy)?;
 
-        let status = pane_status::try_from(window_get_pane_status((*wp).window)).unwrap_or(pane_status::PANE_STATUS_OFF);
+        let status = pane_status::try_from(window_get_pane_status((*wp).window))
+            .unwrap_or(pane_status::PANE_STATUS_OFF);
         if layout_add_horizontal_border(root, lc, status) && sy > 1 {
             if status == pane_status::PANE_STATUS_TOP {
                 y += 1;
@@ -564,7 +590,8 @@ unsafe fn window_panes_mark_pane_status_borders(
     dsy: u32,
 ) {
     unsafe {
-        let status = pane_status::try_from(window_get_pane_status(w)).unwrap_or(pane_status::PANE_STATUS_OFF);
+        let status = pane_status::try_from(window_get_pane_status(w))
+            .unwrap_or(pane_status::PANE_STATUS_OFF);
         if status != pane_status::PANE_STATUS_TOP && status != pane_status::PANE_STATUS_BOTTOM {
             return;
         }
@@ -627,7 +654,11 @@ unsafe fn window_panes_clip_floating_pane(
 }
 
 /// Draw each cell that has a border bit with the character for its bits.
-unsafe fn window_panes_draw_map(ctx: *mut screen_write_ctx, borders: &window_panes_borders, gc: &grid_cell) {
+unsafe fn window_panes_draw_map(
+    ctx: *mut screen_write_ctx,
+    borders: &window_panes_borders,
+    gc: &grid_cell,
+) {
     unsafe {
         for yy in 0..borders.sy {
             for xx in 0..borders.sx {
@@ -707,7 +738,9 @@ unsafe fn window_panes_clear_floating_area(
     dsy: u32,
 ) {
     unsafe {
-        let Some((mut x, mut y, mut x2, mut y2)) = window_panes_get_floating_borders(wp, osx, osy, dsx, dsy) else {
+        let Some((mut x, mut y, mut x2, mut y2)) =
+            window_panes_get_floating_borders(wp, osx, osy, dsx, dsy)
+        else {
             return;
         };
 
@@ -771,7 +804,12 @@ unsafe fn window_panes_draw_format(
 enum window_panes_number_layout {
     /// As text at the offset (x, y) in the area; the letter goes after the number if there is room,
     /// and the format in the first line.
-    Text { x: u32, y: u32, letter: bool, format: bool },
+    Text {
+        x: u32,
+        y: u32,
+        letter: bool,
+        format: bool,
+    },
     /// As big digits from the offset (x, y); the format and the letter go in the lines below if
     /// there is room.
     Digits { x: u32, y: u32, below: bool },
@@ -809,7 +847,12 @@ unsafe fn window_panes_draw_number(
                 letter: show_letter,
                 format,
             } => {
-                screen_write_cursormove(ctx, x.wrapping_add(ox) as i32, y.wrapping_add(oy) as i32, 0);
+                screen_write_cursormove(
+                    ctx,
+                    x.wrapping_add(ox) as i32,
+                    y.wrapping_add(oy) as i32,
+                    0,
+                );
                 screen_write_puts!(ctx, &raw const fgc, "{}", buf);
                 if let Some(letter) = letter.filter(|_| show_letter) {
                     screen_write_puts!(ctx, &raw const fgc, " {}", letter);
@@ -818,9 +861,17 @@ unsafe fn window_panes_draw_number(
                     window_panes_draw_format(data, ctx, wp, x, y, sx, &fgc);
                 }
             }
-            window_panes_number_layout::Digits { x: ox, y: oy, below } => {
+            window_panes_number_layout::Digits {
+                x: ox,
+                y: oy,
+                below,
+            } => {
                 let mut px = ox;
-                for idx in buf.bytes().filter(u8::is_ascii_digit).map(|b| usize::from(b - b'0')) {
+                for idx in buf
+                    .bytes()
+                    .filter(u8::is_ascii_digit)
+                    .map(|b| usize::from(b - b'0'))
+                {
                     window_panes_draw_digit(ctx, &bgc, idx, x.wrapping_add(px), y.wrapping_add(oy));
                     px += 6;
                 }
@@ -910,7 +961,13 @@ unsafe fn window_panes_get_number_colours(
 }
 
 /// Draw a big digit with its top left cell at the column x and row y.
-unsafe fn window_panes_draw_digit(ctx: *mut screen_write_ctx, bgc: &grid_cell, idx: usize, x: u32, y: u32) {
+unsafe fn window_panes_draw_digit(
+    ctx: *mut screen_write_ctx,
+    bgc: &grid_cell,
+    idx: usize,
+    x: u32,
+    y: u32,
+) {
     unsafe {
         for (j, row) in WINDOW_CLOCK_TABLE[idx].iter().enumerate() {
             for (i, &on) in row.iter().enumerate() {
@@ -968,7 +1025,8 @@ unsafe fn window_panes_draw_pane(
         let Some(body) = window_panes_get_geometry(wp, root, osx, osy, dsx, dsy) else {
             return;
         };
-        let Some((x, y, sx, sy)) = window_panes_clip_floating_pane(wp, osx, osy, dsx, dsy, body) else {
+        let Some((x, y, sx, sy)) = window_panes_clip_floating_pane(wp, osx, osy, dsx, dsy, body)
+        else {
             return;
         };
         let mut pane = 0;
@@ -1036,7 +1094,9 @@ unsafe fn window_panes_draw_screen(wme: NonNull<window_mode_entry>) {
         }
         let border_gc = window_panes_get_border_cell(data);
         window_panes_draw_borders(&raw mut ctx, w, root, &border_gc, osx, osy, sx, sy);
-        for wp in tailq_foreach_reverse::<_, discr_zentry>(&raw mut (*w).z_index).map(NonNull::as_ptr) {
+        for wp in
+            tailq_foreach_reverse::<_, discr_zentry>(&raw mut (*w).z_index).map(NonNull::as_ptr)
+        {
             if !window_panes_pane_floating(wp) {
                 continue;
             }
@@ -1050,7 +1110,11 @@ unsafe fn window_panes_draw_screen(wme: NonNull<window_mode_entry>) {
     }
 }
 
-unsafe extern "C-unwind" fn window_panes_timer_callback(_fd: i32, _events: i16, wme: NonNull<window_mode_entry>) {
+unsafe extern "C-unwind" fn window_panes_timer_callback(
+    _fd: i32,
+    _events: i16,
+    wme: NonNull<window_mode_entry>,
+) {
     unsafe { window_pane_reset_mode((*wme.as_ptr()).wp) }
 }
 
@@ -1113,7 +1177,8 @@ unsafe fn window_panes_init(
         screen_init(&raw mut (*data).screen, sx, sy, 0);
         (*data).screen.mode &= !mode_flag::MODE_CURSOR;
 
-        (*data).state = args_make_commands_prepare(self_, item, 0, c!("select-pane -t \"%%%\""), false, false);
+        (*data).state =
+            args_make_commands_prepare(self_, item, 0, c!("select-pane -t \"%%%\""), false, false);
         if args_has(args, 's') {
             (*data).source_session = (*(*source).s).id;
             (*data).source_window = (*(*source).w).id;
@@ -1181,7 +1246,11 @@ unsafe fn window_panes_resize(wme: NonNull<window_mode_entry>, sx: u32, sy: u32)
 }
 
 /// Run the template for the pane, for the client that pressed the key.
-unsafe fn window_panes_run_command(data: *mut window_panes_modedata, c: *mut client, wp: *mut window_pane) {
+unsafe fn window_panes_run_command(
+    data: *mut window_panes_modedata,
+    c: *mut client,
+    wp: *mut window_pane,
+) {
     unsafe {
         let expanded = CString::new(format!("%{}", (*wp).id)).unwrap_or_default();
         let mut argv = [expanded.as_ptr().cast_mut().cast::<u8>()];
@@ -1199,7 +1268,11 @@ unsafe fn window_panes_run_command(data: *mut window_panes_modedata, c: *mut cli
     }
 }
 
-unsafe fn window_panes_find_pane(data: *mut window_panes_modedata, x: u32, y: u32) -> *mut window_pane {
+unsafe fn window_panes_find_pane(
+    data: *mut window_panes_modedata,
+    x: u32,
+    y: u32,
+) -> *mut window_pane {
     unsafe {
         match window_panes_find_area(&(*data).areas, x, y) {
             Some(id) => window_pane_find_by_id(id),
@@ -1208,7 +1281,10 @@ unsafe fn window_panes_find_pane(data: *mut window_panes_modedata, x: u32, y: u3
     }
 }
 
-unsafe fn window_panes_key_pane(data: *mut window_panes_modedata, key: key_code) -> *mut window_pane {
+unsafe fn window_panes_key_pane(
+    data: *mut window_panes_modedata,
+    key: key_code,
+) -> *mut window_pane {
     unsafe {
         let Some(index) = window_panes_key_index(key) else {
             return null_mut();
@@ -1298,7 +1374,10 @@ mod tests {
         assert_eq!(window_panes_map(7, 80, 100), 7);
         assert_eq!(window_panes_map(40, 80, 40), 20);
         // The product wraps as an unsigned int does in C.
-        assert_eq!(window_panes_map(u32::MAX, 80, 40), (u32::MAX.wrapping_mul(40) / 80) as i32);
+        assert_eq!(
+            window_panes_map(u32::MAX, 80, 40),
+            (u32::MAX.wrapping_mul(40) / 80) as i32
+        );
     }
 
     #[test]
@@ -1314,7 +1393,10 @@ mod tests {
         let g = geometry(40, 12, 40, 12);
         assert_eq!(window_panes_place(&g, 80, 24, 40, 12), Some((20, 6, 20, 6)));
         // A cell that scales to nothing is one cell big.
-        assert_eq!(window_panes_place(&geometry(1, 1, 1, 1), 80, 24, 8, 4), Some((0, 0, 1, 1)));
+        assert_eq!(
+            window_panes_place(&geometry(1, 1, 1, 1), 80, 24, 8, 4),
+            Some((0, 0, 1, 1))
+        );
     }
 
     #[test]
@@ -1324,16 +1406,31 @@ mod tests {
         assert_eq!(window_panes_place(&g, 80, 0, 80, 24), None);
         assert_eq!(window_panes_place(&g, 80, 24, 0, 24), None);
         assert_eq!(window_panes_place(&g, 80, 24, 80, 0), None);
-        assert_eq!(window_panes_place(&geometry(80, 0, 4, 4), 80, 24, 80, 24), None);
+        assert_eq!(
+            window_panes_place(&geometry(80, 0, 4, 4), 80, 24, 80, 24),
+            None
+        );
         // A negative offset wraps to a big one, as in C.
-        assert_eq!(window_panes_place(&geometry(-1, 0, 4, 4), 80, 24, 80, 24), None);
+        assert_eq!(
+            window_panes_place(&geometry(-1, 0, 4, 4), 80, 24, 80, 24),
+            None
+        );
     }
 
     #[test]
     fn frame_of_a_floating_cell_is_around_it() {
-        assert_eq!(window_panes_frame(&geometry(10, 5, 20, 8), 80, 24, 80, 24), (9, 4, 30, 13));
-        assert_eq!(window_panes_frame(&geometry(0, 0, 20, 8), 80, 24, 80, 24), (-1, -1, 20, 8));
-        assert_eq!(window_panes_frame(&geometry(1, 1, 20, 8), 80, 24, 80, 24), (0, 0, 21, 9));
+        assert_eq!(
+            window_panes_frame(&geometry(10, 5, 20, 8), 80, 24, 80, 24),
+            (9, 4, 30, 13)
+        );
+        assert_eq!(
+            window_panes_frame(&geometry(0, 0, 20, 8), 80, 24, 80, 24),
+            (-1, -1, 20, 8)
+        );
+        assert_eq!(
+            window_panes_frame(&geometry(1, 1, 20, 8), 80, 24, 80, 24),
+            (0, 0, 21, 9)
+        );
     }
 
     #[test]
@@ -1358,7 +1455,10 @@ mod tests {
             None
         );
         // the edge of the preview is outside it
-        assert_eq!(window_panes_place(&geometry(4, 0, 1, 1), 8, 8, 4, 4), Some((2, 0, 1, 1)));
+        assert_eq!(
+            window_panes_place(&geometry(4, 0, 1, 1), 8, 8, 4, 4),
+            Some((2, 0, 1, 1))
+        );
         assert_eq!(window_panes_place(&geometry(4, 0, 1, 1), 4, 8, 4, 8), None);
         assert_eq!(window_panes_place(&geometry(0, 4, 1, 1), 8, 4, 8, 4), None);
         assert_eq!(window_panes_place(&geometry(0, 0, 1, 1), 8, 8, 0, 4), None);
@@ -1368,18 +1468,39 @@ mod tests {
     fn clip_boundaries() {
         let f = (2, 2, 10, 10);
         // the body starts on the frame: moved in
-        assert_eq!(window_panes_clip(f, (2, 5, 3, 3), 20, 20), Some((3, 5, 2, 3)));
-        assert_eq!(window_panes_clip(f, (5, 2, 3, 3), 20, 20), Some((5, 3, 3, 2)));
+        assert_eq!(
+            window_panes_clip(f, (2, 5, 3, 3), 20, 20),
+            Some((3, 5, 2, 3))
+        );
+        assert_eq!(
+            window_panes_clip(f, (5, 2, 3, 3), 20, 20),
+            Some((5, 3, 3, 2))
+        );
         // a frame at 0 is a side too
-        assert_eq!(window_panes_clip((0, 0, 10, 10), (0, 0, 3, 3), 20, 20), Some((1, 1, 2, 2)));
+        assert_eq!(
+            window_panes_clip((0, 0, 10, 10), (0, 0, 3, 3), 20, 20),
+            Some((1, 1, 2, 2))
+        );
         // a body inside the frame is as it was
-        assert_eq!(window_panes_clip(f, (5, 5, 3, 3), 20, 20), Some((5, 5, 3, 3)));
+        assert_eq!(
+            window_panes_clip(f, (5, 5, 3, 3), 20, 20),
+            Some((5, 5, 3, 3))
+        );
         // the body ends on the frame: moved in
-        assert_eq!(window_panes_clip(f, (5, 5, 6, 6), 20, 20), Some((5, 5, 5, 5)));
+        assert_eq!(
+            window_panes_clip(f, (5, 5, 6, 6), 20, 20),
+            Some((5, 5, 5, 5))
+        );
         // the frame is at the edge of the preview: no side
-        assert_eq!(window_panes_clip((2, 2, 20, 20), (15, 15, 11, 11), 20, 20), Some((15, 15, 11, 11)));
+        assert_eq!(
+            window_panes_clip((2, 2, 20, 20), (15, 15, 11, 11), 20, 20),
+            Some((15, 15, 11, 11))
+        );
         // one cell is left
-        assert_eq!(window_panes_clip((-1, -1, 10, 10), (5, 5, 1, 1), 20, 20), Some((5, 5, 1, 1)));
+        assert_eq!(
+            window_panes_clip((-1, -1, 10, 10), (5, 5, 1, 1), 20, 20),
+            Some((5, 5, 1, 1))
+        );
         // nothing is left in one direction
         assert_eq!(window_panes_clip(f, (0, 5, 2, 3), 20, 20), None);
         assert_eq!(window_panes_clip(f, (5, 0, 3, 2), 20, 20), None);
@@ -1400,15 +1521,30 @@ mod tests {
     fn clip_cuts_the_body_to_the_inside_of_the_frame() {
         let frame = (9, 4, 30, 13);
         // The body is the whole cell: the frame is outside it.
-        assert_eq!(window_panes_clip(frame, (10, 5, 20, 8), 80, 24), Some((10, 5, 20, 8)));
+        assert_eq!(
+            window_panes_clip(frame, (10, 5, 20, 8), 80, 24),
+            Some((10, 5, 20, 8))
+        );
         // The body is the cell with the frame: it is cut at each side.
-        assert_eq!(window_panes_clip(frame, (9, 4, 22, 10), 80, 24), Some((10, 5, 20, 8)));
+        assert_eq!(
+            window_panes_clip(frame, (9, 4, 22, 10), 80, 24),
+            Some((10, 5, 20, 8))
+        );
         // A frame on the edge of the window has no left or top side to cut.
-        assert_eq!(window_panes_clip((-1, -1, 20, 8), (0, 0, 21, 9), 80, 24), Some((0, 0, 20, 8)));
+        assert_eq!(
+            window_panes_clip((-1, -1, 20, 8), (0, 0, 21, 9), 80, 24),
+            Some((0, 0, 20, 8))
+        );
         // A frame at the edge of the preview has no right or bottom side to cut.
-        assert_eq!(window_panes_clip((-1, -1, 20, 8), (0, 0, 20, 8), 20, 8), Some((0, 0, 20, 8)));
+        assert_eq!(
+            window_panes_clip((-1, -1, 20, 8), (0, 0, 20, 8), 20, 8),
+            Some((0, 0, 20, 8))
+        );
         // Nothing is left.
-        assert_eq!(window_panes_clip((10, 4, 11, 13), (10, 5, 1, 8), 80, 24), None);
+        assert_eq!(
+            window_panes_clip((10, 4, 11, 13), (10, 5, 1, 8), 80, 24),
+            None
+        );
     }
 
     #[test]
@@ -1457,9 +1593,15 @@ mod tests {
         assert_eq!(b.get(0, 2), WINDOW_PANES_BORDER_R);
         assert_eq!(
             b.get(2, 2),
-            WINDOW_PANES_BORDER_U | WINDOW_PANES_BORDER_D | WINDOW_PANES_BORDER_L | WINDOW_PANES_BORDER_R
+            WINDOW_PANES_BORDER_U
+                | WINDOW_PANES_BORDER_D
+                | WINDOW_PANES_BORDER_L
+                | WINDOW_PANES_BORDER_R
         );
-        assert_eq!(window_panes_border_cell_type(b.get(2, 2)), cell_type::CELL_LRUD);
+        assert_eq!(
+            window_panes_border_cell_type(b.get(2, 2)),
+            cell_type::CELL_LRUD
+        );
     }
 
     #[test]
@@ -1499,9 +1641,15 @@ mod tests {
             start: 1,
             end: 5,
         });
-        assert_eq!(b.get(2, 0), WINDOW_PANES_BORDER_L | WINDOW_PANES_BORDER_R | WINDOW_PANES_BORDER_D);
+        assert_eq!(
+            b.get(2, 0),
+            WINDOW_PANES_BORDER_L | WINDOW_PANES_BORDER_R | WINDOW_PANES_BORDER_D
+        );
         assert_eq!(b.get(2, 1), WINDOW_PANES_BORDER_U | WINDOW_PANES_BORDER_D);
-        assert_eq!(window_panes_border_cell_type(b.get(2, 0)), cell_type::CELL_LRD);
+        assert_eq!(
+            window_panes_border_cell_type(b.get(2, 0)),
+            cell_type::CELL_LRD
+        );
 
         let mut b = window_panes_borders::new(5, 5);
         b.vline(0, 0, 5);
@@ -1512,7 +1660,10 @@ mod tests {
             start: 1,
             end: 5,
         });
-        assert_eq!(b.get(0, 2), WINDOW_PANES_BORDER_U | WINDOW_PANES_BORDER_D | WINDOW_PANES_BORDER_R);
+        assert_eq!(
+            b.get(0, 2),
+            WINDOW_PANES_BORDER_U | WINDOW_PANES_BORDER_D | WINDOW_PANES_BORDER_R
+        );
         assert_eq!(b.get(1, 2), WINDOW_PANES_BORDER_L | WINDOW_PANES_BORDER_R);
     }
 
@@ -1594,37 +1745,69 @@ mod tests {
         // room for big digits, none below them
         assert_eq!(
             window_panes_number_layout(1, 0, 5, 5, false),
-            Some(Digits { x: 0, y: 0, below: false })
+            Some(Digits {
+                x: 0,
+                y: 0,
+                below: false
+            })
         );
         // room for the format line and the letter below the digits
         assert_eq!(
             window_panes_number_layout(2, 1, 20, 9, true),
-            Some(Digits { x: 4, y: 2, below: true })
+            Some(Digits {
+                x: 4,
+                y: 2,
+                below: true
+            })
         );
         // the format needs 7 lines: fall back to text, in the middle, with the letter
         assert_eq!(
             window_panes_number_layout(2, 1, 20, 5, true),
-            Some(Text { x: 8, y: 2, letter: true, format: true })
+            Some(Text {
+                x: 8,
+                y: 2,
+                letter: true,
+                format: true
+            })
         );
         // as wide as the number: text
         assert_eq!(
             window_panes_number_layout(2, 0, 2, 1, false),
-            Some(Text { x: 0, y: 0, letter: false, format: false })
+            Some(Text {
+                x: 0,
+                y: 0,
+                letter: false,
+                format: false
+            })
         );
         // six lines are enough for digits and no more
         assert_eq!(
             window_panes_number_layout(1, 0, 5, 6, false),
-            Some(Digits { x: 0, y: 0, below: false })
+            Some(Digits {
+                x: 0,
+                y: 0,
+                below: false
+            })
         );
         // the width of the number and the letter is rounded down in the middle
         assert_eq!(
             window_panes_number_layout(2, 1, 21, 5, true),
-            Some(Text { x: 8, y: 2, letter: true, format: true })
+            Some(Text {
+                x: 8,
+                y: 2,
+                letter: true,
+                format: true
+            })
         );
         // no room for the letter, one line: no format
         assert_eq!(
             window_panes_number_layout(2, 1, 3, 1, true),
-            Some(Text { x: 0, y: 0, letter: false, format: false })
+            Some(Text {
+                x: 0,
+                y: 0,
+                letter: false,
+                format: false
+            })
         );
     }
 

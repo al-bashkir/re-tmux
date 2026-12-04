@@ -13,8 +13,8 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use crate::event_::{event_add, event_initialized};
 use crate::libc::{gettimeofday, memcpy, strchr, strcmp, strcspn, strlen, strncmp};
-use crate::*;
 use crate::options_::*;
+use crate::*;
 
 pub unsafe extern "C-unwind" fn name_time_callback(
     _fd: c_int,
@@ -168,10 +168,7 @@ pub unsafe fn parse_window_name(in_: *const u8) -> String {
 
         if *name != b'\0' {
             ptr = name.add(strlen(name) - 1);
-            while ptr > name
-                && !(*ptr).is_ascii_alphanumeric()
-                && !(*ptr).is_ascii_punctuation()
-            {
+            while ptr > name && !(*ptr).is_ascii_alphanumeric() && !(*ptr).is_ascii_punctuation() {
                 *ptr = b'\0';
                 ptr = ptr.wrapping_sub(1);
             }

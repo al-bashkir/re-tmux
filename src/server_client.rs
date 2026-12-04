@@ -11,12 +11,12 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+use crate::options_::*;
 use crate::*;
 use crate::{
     compat::imsg::{IMSG_HEADER_SIZE, imsg_get_fd},
     options_::options_get_number_,
 };
-use crate::options_::*;
 
 /// Number of attached clients.
 pub unsafe fn server_client_how_many() -> u32 {
@@ -507,7 +507,9 @@ pub unsafe fn server_client_lost(c: *mut client) {
             events_fire_client("client-detached", c);
         }
         if !(*c).name.is_null()
-            && (*c).flags.intersects(client_flag::CONTROL | client_flag::TERMINAL)
+            && (*c)
+                .flags
+                .intersects(client_flag::CONTROL | client_flag::TERMINAL)
         {
             events_fire_client("client-closed", c);
         }
@@ -562,7 +564,7 @@ pub unsafe fn server_client_lost(c: *mut client) {
         }
         server_client_unref(c);
 
-        server_add_accept(0); /* may be more file descriptors now */
+        server_add_accept(0); // may be more file descriptors now
 
         recalculate_sizes();
         server_check_unattached();
@@ -687,7 +689,8 @@ unsafe fn server_client_in_scrollbar_area(wp: *mut window_pane, px: i64, py: i64
         }
 
         let psx = i64::from((*wp).sx);
-        let mut total = i64::from((*wp).scrollbar_style.width) + i64::from((*wp).scrollbar_style.pad);
+        let mut total =
+            i64::from((*wp).scrollbar_style.width) + i64::from((*wp).scrollbar_style.pad);
         if total == 0 || total > psx {
             total = psx;
         }
@@ -705,14 +708,21 @@ unsafe fn server_client_in_scrollbar_area(wp: *mut window_pane, px: i64, py: i64
 
 /// Show the auto-hide scrollbars the mouse is over, and start the timer of the others, when the
 /// mouse moves.
-unsafe fn server_client_update_scrollbar_hover(c: *mut client, type_: key_code_type, px: i64, py: i64) {
+unsafe fn server_client_update_scrollbar_hover(
+    c: *mut client,
+    type_: key_code_type,
+    px: i64,
+    py: i64,
+) {
     unsafe {
         if type_ != key_code_type::KEYC_TYPE_MOUSEMOVE {
             return;
         }
 
         let w = (*(*(*c).session).curw).window;
-        for wp in tailq_foreach::<window_pane, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+        for wp in
+            tailq_foreach::<window_pane, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr)
+        {
             if !window_pane_is_visible(wp) {
                 continue;
             }
@@ -770,7 +780,8 @@ unsafe fn server_client_check_mouse_in_pane(
         }
 
         // An overlay scrollbar is inside the pane: the rest of the pane has no border.
-        if sb_overlay && sb_w != 0 && py >= yoff && py < yoff + psy && px >= xoff && px < xoff + psx {
+        if sb_overlay && sb_w != 0 && py >= yoff && py < yoff + psy && px >= xoff && px < xoff + psx
+        {
             let (sb_start, sb_end) = if sb_pos == PANE_SCROLLBARS_LEFT {
                 (xoff, xoff + sb_w - 1)
             } else {
@@ -1170,7 +1181,9 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                         (*c).tty.mouse_scrolling_flag = 0;
                         (*c).tty.mouse_slider_mpos = -1;
                         (*c).tty.mouse_last_pane = -1;
-                        if (*(*w).modal).flags.intersects(window_pane_flags::PANE_CLOSEONCLICK)
+                        if (*(*w).modal)
+                            .flags
+                            .intersects(window_pane_flags::PANE_CLOSEONCLICK)
                             && matches!(
                                 type_,
                                 key_code_type::KEYC_TYPE_MOUSEDOWN
@@ -1517,7 +1530,11 @@ pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void
         let event = data as *mut key_event;
         // The client of a key from send-keys -K is not the client of the queue.
         let ec = (*event).client;
-        let c = if ec.is_null() { cmdq_get_client(item) } else { ec };
+        let c = if ec.is_null() {
+            cmdq_get_client(item)
+        } else {
+            ec
+        };
         let mut key = (*event).key;
         let m = &raw mut (*event).m;
         let s = (*c).session;
@@ -1540,282 +1557,269 @@ pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void
 
         'out: {
             'paste_key: {
-            'forward_key: {
-                // Check the client is good to accept input.
-                if s.is_null() || (*c).flags.intersects(CLIENT_UNATTACHEDFLAGS) {
+                'forward_key: {
+                    // Check the client is good to accept input.
+                    if s.is_null() || (*c).flags.intersects(CLIENT_UNATTACHEDFLAGS) {
+                        break 'out;
+                    }
+                    wl = (*s).curw;
+
+                    // Update the activity timer.
+                    (*c).last_activity_time = (*c).activity_time;
+                    if libc::gettimeofday(&raw mut (*c).activity_time, null_mut()) != 0 {
+                        fatal("gettimeofday failed");
+                    }
+                    session_update_activity(s, &raw mut (*c).activity_time);
+
+                    // Check for mouse keys.
+                    (*m).valid = false;
+                    if key == keyc::KEYC_MOUSE as u64 || key == keyc::KEYC_DOUBLECLICK as u64 {
+                        if (*c).flags.intersects(client_flag::READONLY) {
+                            break 'out;
+                        }
+                        key = server_client_check_mouse(c, event);
+                        if key == KEYC_UNKNOWN {
+                            break 'out;
+                        }
+
+                        (*m).valid = true;
+                        (*m).key = key;
+
+                        // Mouse drag is in progress, so fire the callback (now that
+                        // the mouse event is valid).
+                        if (key & KEYC_MASK_KEY) == keyc::KEYC_DRAGGING as u64 {
+                            (*c).tty.mouse_drag_update.unwrap()(c, m);
+                            break 'out;
+                        }
+                        (*event).key = key;
+                    }
+
+                    // Find affected pane.
+                    if !KEYC_IS_MOUSE(key)
+                        || cmd_find_from_mouse(&raw mut fs, m, cmd_find_flags::empty()) != 0
+                    {
+                        cmd_find_from_client(&raw mut fs, c, cmd_find_flags::empty());
+                    }
+                    wp = fs.wp;
+
+                    // Forward mouse keys if disabled.
+                    if KEYC_IS_MOUSE(key) && options_get_number_((*s).options, "mouse") == 0 {
+                        break 'forward_key;
+                    }
+
+                    // Forward if bracket pasting.
+                    if server_client_is_bracket_paste(c, key) {
+                        break 'paste_key;
+                    }
+
+                    // Treat everything as a regular key when pasting is detected.
+                    if !KEYC_IS_MOUSE(key)
+                        && key != keyc::KEYC_FOCUS_IN as u64
+                        && key != keyc::KEYC_FOCUS_OUT as u64
+                        && (!key & KEYC_SENT) != 0
+                        && server_client_is_assume_paste(c)
+                    {
+                        break 'paste_key;
+                    }
+
+                    // Forward keys directly if this pane is capturing all keys.
+                    if !wp.is_null()
+                        && (*wp)
+                            .flags
+                            .intersects(window_pane_flags::PANE_CAPTUREALLKEYS)
+                        && !(*wp).flags.intersects(window_pane_flags::PANE_EXITED)
+                        && !KEYC_IS_MOUSE(key)
+                        && tailq_empty(&raw mut (*wp).modes)
+                    {
+                        break 'forward_key;
+                    }
+
+                    // Focus events are not keys and cannot be bound.
+                    if key == keyc::KEYC_FOCUS_IN as u64 || key == keyc::KEYC_FOCUS_OUT as u64 {
+                        break 'forward_key;
+                    }
+
+                    // Work out the current key table. If the pane is in a mode, use
+                    // the mode table instead of the default key table.
+                    table = if server_client_is_default_key_table(c, (*c).keytable)
+                        && !wp.is_null()
+                        && ({
+                            wme = tailq_first(&raw mut (*wp).modes);
+                            !wme.is_null()
+                        })
+                        && (*(*wme).mode).key_table.is_some()
+                    {
+                        key_bindings_get_table((*(*wme).mode).key_table.unwrap()(wme), true)
+                    } else {
+                        (*c).keytable
+                    };
+                    first = table;
+
+                    'table_changed: loop {
+                        // The prefix always takes precedence and forces a switch to the prefix
+                        // table, unless we are already there.
+                        prefix = options_get_number_((*s).options, "prefix") as key_code;
+                        prefix2 = options_get_number_((*s).options, "prefix2") as key_code;
+                        key0 = key & (KEYC_MASK_KEY | KEYC_MASK_MODIFIERS);
+                        if (key0 == (prefix & (KEYC_MASK_KEY | KEYC_MASK_MODIFIERS))
+                            || key0 == (prefix2 & (KEYC_MASK_KEY | KEYC_MASK_MODIFIERS)))
+                            && !streq_((*table).name, "prefix")
+                        {
+                            server_client_set_key_table(c, c!("prefix"));
+                            server_status_client(c);
+                            break 'out;
+                        }
+                        flags = (*c).flags;
+
+                        'try_again: loop {
+                            // Log key table.
+                            if wp.is_null() {
+                                log_debug!("key table {} (no pane)", _s((*table).name));
+                            } else {
+                                log_debug!("key table {} (pane %%{})", _s((*table).name), (*wp).id);
+                            }
+                            if (*c).flags.intersects(client_flag::REPEAT) {
+                                log_debug!("currently repeating");
+                            }
+
+                            bd = key_bindings_get(
+                                NonNull::new(table).expect("just dereferenced"),
+                                key0,
+                            );
+
+                            // If prefix-timeout is enabled and we're in the prefix table, see if
+                            // the timeout has been exceeded. Revert to the root table if so.
+                            prefix_delay =
+                                options_get_number_(GLOBAL_OPTIONS, "prefix-timeout") as u64;
+                            if prefix_delay > 0
+                                && streq_((*table).name, "prefix")
+                                && server_client_key_table_activity_diff(c) > prefix_delay
+                            {
+                                if !bd.is_null()
+                                    && (*c).flags.intersects(client_flag::REPEAT)
+                                    && (*bd).flags & KEY_BINDING_REPEAT != 0
+                                {
+                                    log_debug!("prefix timeout ignored, repeat is active");
+                                } else {
+                                    log_debug!("prefix timeout exceeded");
+                                    server_client_set_key_table(c, null_mut());
+                                    table = (*c).keytable;
+                                    first = (*c).keytable;
+                                    server_status_client(c);
+                                    continue 'table_changed;
+                                }
+                            } // If repeating is active and this is a repeating binding,
+                            // ignore the timeout.
+
+                            // Try to see if there is a key binding in the current table.
+                            if !bd.is_null() {
+                                // Key was matched in this table. If currently repeating but a
+                                // non-repeating binding was found, stop repeating and try
+                                // again in the root table.
+                                if (*c).flags.intersects(client_flag::REPEAT)
+                                    && (*bd).flags & KEY_BINDING_REPEAT == 0
+                                {
+                                    log_debug!(
+                                        "found in key table {} (not repeating)",
+                                        _s((*table).name)
+                                    );
+                                    server_client_set_key_table(c, null_mut());
+                                    table = (*c).keytable;
+                                    first = (*c).keytable;
+                                    (*c).flags &= !client_flag::REPEAT;
+                                    server_status_client(c);
+                                    continue 'table_changed;
+                                }
+                                log_debug!("found in key table {}", _s((*table).name));
+
+                                // Take a reference to this table to make sure the key binding
+                                // doesn't disappear.
+                                (*table).references += 1;
+
+                                // If this is a repeating key, start the timer. Otherwise reset
+                                // the client back to the root table.
+                                repeat = server_client_repeat_time(c, bd);
+                                if repeat != 0 {
+                                    (*c).flags |= client_flag::REPEAT;
+                                    (*c).last_key = (*bd).key;
+
+                                    tv.tv_sec = (repeat / 1000) as libc::time_t;
+                                    tv.tv_usec = (repeat % 1000) as libc::suseconds_t * 1000;
+                                    evtimer_del(&raw mut (*c).repeat_timer);
+                                    evtimer_add(&raw mut (*c).repeat_timer, &tv);
+                                } else {
+                                    (*c).flags &= !client_flag::REPEAT;
+                                    server_client_set_key_table(c, null_mut());
+                                }
+                                server_status_client(c);
+
+                                // Execute the key binding.
+                                key_bindings_dispatch(bd, item, c, event, &raw mut fs);
+                                key_bindings_unref_table(table);
+                                break 'out;
+                            }
+
+                            // No match, try the ANY key.
+                            if key0 != keyc::KEYC_ANY as u64 {
+                                key0 = keyc::KEYC_ANY as u64;
+                                continue 'try_again;
+                            }
+
+                            // Binding movement keys is useless since we only turn them on when the
+                            // application requests, so don't let them exit the prefix table.
+                            if key == KEYC_MOUSEMOVE_PANE
+                                || key == KEYC_MOUSEMOVE_STATUS
+                                || key == KEYC_MOUSEMOVE_STATUS_LEFT
+                                || key == KEYC_MOUSEMOVE_STATUS_RIGHT
+                                || key == KEYC_MOUSEMOVE_STATUS_DEFAULT
+                                || key == KEYC_MOUSEMOVE_BORDER
+                            {
+                                break 'forward_key;
+                            }
+
+                            // No match in this table. If not in the root table or if repeating
+                            // switch the client back to the root table and try again.
+                            log_debug!("not found in key table {}", _s((*table).name));
+                            if !server_client_is_default_key_table(c, table)
+                                || (*c).flags.intersects(client_flag::REPEAT)
+                            {
+                                log_debug!("trying in root table");
+                                server_client_set_key_table(c, null_mut());
+                                table = (*c).keytable;
+                                if (*c).flags.intersects(client_flag::REPEAT) {
+                                    first = table;
+                                }
+                                (*c).flags &= !client_flag::REPEAT;
+                                server_status_client(c);
+                                continue 'table_changed;
+                            }
+
+                            // No match in the root table either. If this wasn't the first table
+                            // tried, don't pass the key to the pane.
+                            if first != table && !flags.intersects(client_flag::REPEAT) {
+                                server_client_set_key_table(c, null_mut());
+                                server_status_client(c);
+                                break 'out;
+                            }
+
+                            break;
+                        } // 'try_again
+                        break;
+                    } // 'table_changed
+                } // forward_key:
+                // Not for a read-only client (C closes the pane before the check).
+                if !(*c).flags.intersects(client_flag::READONLY)
+                    && server_client_handle_dead_key(wp, key)
+                {
                     break 'out;
                 }
-                wl = (*s).curw;
-
-                // Update the activity timer.
-                (*c).last_activity_time = (*c).activity_time;
-                if libc::gettimeofday(&raw mut (*c).activity_time, null_mut()) != 0 {
-                    fatal("gettimeofday failed");
+                if (*c).flags.intersects(client_flag::READONLY) {
+                    break 'out;
                 }
-                session_update_activity(s, &raw mut (*c).activity_time);
-
-                // Check for mouse keys.
-                (*m).valid = false;
-                if key == keyc::KEYC_MOUSE as u64 || key == keyc::KEYC_DOUBLECLICK as u64 {
-                    if (*c).flags.intersects(client_flag::READONLY) {
-                        break 'out;
-                    }
-                    key = server_client_check_mouse(c, event);
-                    if key == KEYC_UNKNOWN {
-                        break 'out;
-                    }
-
-                    (*m).valid = true;
-                    (*m).key = key;
-
-                    // Mouse drag is in progress, so fire the callback (now that
-                    // the mouse event is valid).
-                    if (key & KEYC_MASK_KEY) == keyc::KEYC_DRAGGING as u64 {
-                        (*c).tty.mouse_drag_update.unwrap()(c, m);
-                        break 'out;
-                    }
-                    (*event).key = key;
+                if !wp.is_null() {
+                    window_pane_key(wp, c, s, wl, key, m);
                 }
-
-                // Find affected pane.
-                if !KEYC_IS_MOUSE(key)
-                    || cmd_find_from_mouse(&raw mut fs, m, cmd_find_flags::empty()) != 0
-                {
-                    cmd_find_from_client(&raw mut fs, c, cmd_find_flags::empty());
-                }
-                wp = fs.wp;
-
-                // Forward mouse keys if disabled.
-                if KEYC_IS_MOUSE(key) && options_get_number_((*s).options, "mouse") == 0 {
-                    break 'forward_key;
-                }
-
-                // Forward if bracket pasting.
-                if server_client_is_bracket_paste(c, key) {
-                    break 'paste_key;
-                }
-
-                // Treat everything as a regular key when pasting is detected.
-                if !KEYC_IS_MOUSE(key)
-                    && key != keyc::KEYC_FOCUS_IN as u64
-                    && key != keyc::KEYC_FOCUS_OUT as u64
-                    && (!key & KEYC_SENT) != 0
-                    && server_client_is_assume_paste(c)
-                {
-                    break 'paste_key;
-                }
-
-                // Forward keys directly if this pane is capturing all keys.
-                if !wp.is_null()
-                    && (*wp).flags.intersects(window_pane_flags::PANE_CAPTUREALLKEYS)
-                    && !(*wp).flags.intersects(window_pane_flags::PANE_EXITED)
-                    && !KEYC_IS_MOUSE(key)
-                    && tailq_empty(&raw mut (*wp).modes)
-                {
-                    break 'forward_key;
-                }
-
-                // Focus events are not keys and cannot be bound.
-                if key == keyc::KEYC_FOCUS_IN as u64 || key == keyc::KEYC_FOCUS_OUT as u64 {
-                    break 'forward_key;
-                }
-
-                // Work out the current key table. If the pane is in a mode, use
-                // the mode table instead of the default key table.
-                table = if server_client_is_default_key_table(c, (*c).keytable)
-                    && !wp.is_null()
-                    && ({
-                        wme = tailq_first(&raw mut (*wp).modes);
-                        !wme.is_null()
-                    })
-                    && (*(*wme).mode).key_table.is_some()
-                {
-                    key_bindings_get_table((*(*wme).mode).key_table.unwrap()(wme), true)
-                } else {
-                    (*c).keytable
-                };
-                first = table;
-
-                'table_changed: loop {
-                    // The prefix always takes precedence and forces a switch to the prefix
-                    // table, unless we are already there.
-                    prefix = options_get_number_((*s).options, "prefix") as key_code;
-                    prefix2 = options_get_number_((*s).options, "prefix2") as key_code;
-                    key0 = key & (KEYC_MASK_KEY | KEYC_MASK_MODIFIERS);
-                    if (key0 == (prefix & (KEYC_MASK_KEY | KEYC_MASK_MODIFIERS))
-                        || key0 == (prefix2 & (KEYC_MASK_KEY | KEYC_MASK_MODIFIERS)))
-                        && !streq_((*table).name, "prefix")
-                    {
-                        server_client_set_key_table(c, c!("prefix"));
-                        server_status_client(c);
-                        break 'out;
-                    }
-                    flags = (*c).flags;
-
-                    'try_again: loop {
-                        /* Log key table. */
-                        if wp.is_null() {
-                            log_debug!("key table {} (no pane)", _s((*table).name));
-                        } else {
-                            log_debug!("key table {} (pane %%{})", _s((*table).name), (*wp).id);
-                        }
-                        if (*c).flags.intersects(client_flag::REPEAT) {
-                            log_debug!("currently repeating");
-                        }
-
-                        bd =
-                            key_bindings_get(NonNull::new(table).expect("just dereferenced"), key0);
-
-                        /*
-                         * If prefix-timeout is enabled and we're in the prefix table, see if
-                         * the timeout has been exceeded. Revert to the root table if so.
-                         */
-                        prefix_delay = options_get_number_(GLOBAL_OPTIONS, "prefix-timeout") as u64;
-                        if prefix_delay > 0
-                            && streq_((*table).name, "prefix")
-                            && server_client_key_table_activity_diff(c) > prefix_delay
-                        {
-                            if !bd.is_null()
-                                && (*c).flags.intersects(client_flag::REPEAT)
-                                && (*bd).flags & KEY_BINDING_REPEAT != 0
-                            {
-                                log_debug!("prefix timeout ignored, repeat is active");
-                            } else {
-                                log_debug!("prefix timeout exceeded");
-                                server_client_set_key_table(c, null_mut());
-                                table = (*c).keytable;
-                                first = (*c).keytable;
-                                server_status_client(c);
-                                continue 'table_changed;
-                            }
-                        } /*
-                         * If repeating is active and this is a repeating binding,
-                         * ignore the timeout.
-                         */
-
-                        /* Try to see if there is a key binding in the current table. */
-                        if !bd.is_null() {
-                            /*
-                             * Key was matched in this table. If currently repeating but a
-                             * non-repeating binding was found, stop repeating and try
-                             * again in the root table.
-                             */
-                            if (*c).flags.intersects(client_flag::REPEAT)
-                                && (*bd).flags & KEY_BINDING_REPEAT == 0
-                            {
-                                log_debug!(
-                                    "found in key table {} (not repeating)",
-                                    _s((*table).name)
-                                );
-                                server_client_set_key_table(c, null_mut());
-                                table = (*c).keytable;
-                                first = (*c).keytable;
-                                (*c).flags &= !client_flag::REPEAT;
-                                server_status_client(c);
-                                continue 'table_changed;
-                            }
-                            log_debug!("found in key table {}", _s((*table).name));
-
-                            /*
-                             * Take a reference to this table to make sure the key binding
-                             * doesn't disappear.
-                             */
-                            (*table).references += 1;
-
-                            /*
-                             * If this is a repeating key, start the timer. Otherwise reset
-                             * the client back to the root table.
-                             */
-                            repeat = server_client_repeat_time(c, bd);
-                            if repeat != 0 {
-                                (*c).flags |= client_flag::REPEAT;
-                                (*c).last_key = (*bd).key;
-
-                                tv.tv_sec = (repeat / 1000) as libc::time_t;
-                                tv.tv_usec = (repeat % 1000) as libc::suseconds_t * 1000;
-                                evtimer_del(&raw mut (*c).repeat_timer);
-                                evtimer_add(&raw mut (*c).repeat_timer, &tv);
-                            } else {
-                                (*c).flags &= !client_flag::REPEAT;
-                                server_client_set_key_table(c, null_mut());
-                            }
-                            server_status_client(c);
-
-                            /* Execute the key binding. */
-                            key_bindings_dispatch(bd, item, c, event, &raw mut fs);
-                            key_bindings_unref_table(table);
-                            break 'out;
-                        }
-
-                        /*
-                         * No match, try the ANY key.
-                         */
-                        if key0 != keyc::KEYC_ANY as u64 {
-                            key0 = keyc::KEYC_ANY as u64;
-                            continue 'try_again;
-                        }
-
-                        /*
-                         * Binding movement keys is useless since we only turn them on when the
-                         * application requests, so don't let them exit the prefix table.
-                         */
-                        if key == KEYC_MOUSEMOVE_PANE
-                            || key == KEYC_MOUSEMOVE_STATUS
-                            || key == KEYC_MOUSEMOVE_STATUS_LEFT
-                            || key == KEYC_MOUSEMOVE_STATUS_RIGHT
-                            || key == KEYC_MOUSEMOVE_STATUS_DEFAULT
-                            || key == KEYC_MOUSEMOVE_BORDER
-                        {
-                            break 'forward_key;
-                        }
-
-                        /*
-                         * No match in this table. If not in the root table or if repeating
-                         * switch the client back to the root table and try again.
-                         */
-                        log_debug!("not found in key table {}", _s((*table).name));
-                        if !server_client_is_default_key_table(c, table)
-                            || (*c).flags.intersects(client_flag::REPEAT)
-                        {
-                            log_debug!("trying in root table");
-                            server_client_set_key_table(c, null_mut());
-                            table = (*c).keytable;
-                            if (*c).flags.intersects(client_flag::REPEAT) {
-                                first = table;
-                            }
-                            (*c).flags &= !client_flag::REPEAT;
-                            server_status_client(c);
-                            continue 'table_changed;
-                        }
-
-                        /*
-                         * No match in the root table either. If this wasn't the first table
-                         * tried, don't pass the key to the pane.
-                         */
-                        if first != table && !flags.intersects(client_flag::REPEAT) {
-                            server_client_set_key_table(c, null_mut());
-                            server_status_client(c);
-                            break 'out;
-                        }
-
-                        break;
-                    } // 'try_again
-                    break;
-                } // 'table_changed
-            } // forward_key:
-            // Not for a read-only client (C closes the pane before the check).
-            if !(*c).flags.intersects(client_flag::READONLY)
-                && server_client_handle_dead_key(wp, key)
-            {
                 break 'out;
-            }
-            if (*c).flags.intersects(client_flag::READONLY) {
-                break 'out;
-            }
-            if !wp.is_null() {
-                window_pane_key(wp, c, s, wl, key, m);
-            }
-            break 'out;
             } // paste_key:
             if (*c).flags.intersects(client_flag::READONLY) {
                 break 'out;
@@ -1957,14 +1961,7 @@ unsafe fn server_client_handle_key0(
                 && !KEYC_IS_MOUSE((*event).key)
                 && !(*capture).flags.intersects(window_pane_flags::PANE_EXITED)
             {
-                window_pane_key(
-                    capture,
-                    c,
-                    s,
-                    (*s).curw,
-                    (*event).key,
-                    &raw mut (*event).m,
-                );
+                window_pane_key(capture, c, s, (*s).curw, (*event).key, &raw mut (*event).m);
                 return 0;
             }
 
@@ -1976,7 +1973,8 @@ unsafe fn server_client_handle_key0(
                     prompt_key_result::PROMPT_KEY_HANDLED | prompt_key_result::PROMPT_KEY_CLOSE => {
                         return 0;
                     }
-                    prompt_key_result::PROMPT_KEY_NOT_HANDLED | prompt_key_result::PROMPT_KEY_MOVE => (),
+                    prompt_key_result::PROMPT_KEY_NOT_HANDLED
+                    | prompt_key_result::PROMPT_KEY_MOVE => (),
                 }
             }
 
@@ -2421,11 +2419,7 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
         } else if !wp.is_null() && (*c).overlay_draw.is_none() {
             if !(*w).menu.is_null() {
                 tty_window_offset(tty, &raw mut ox, &raw mut oy, &raw mut sx, &raw mut sy);
-                if cx < ox
-                    || cx >= ox.wrapping_add(sx)
-                    || cy < oy
-                    || cy >= oy.wrapping_add(sy)
-                {
+                if cx < ox || cx >= ox.wrapping_add(sx) || cy < oy || cy >= oy.wrapping_add(sy) {
                     mode &= !mode_flag::MODE_CURSOR;
                 } else {
                     cx -= ox;
@@ -2439,49 +2433,49 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
                 prompt = server_client_prompt_cursor(c, wp, &mut mode, &mut cx, &mut cy);
             }
             if !prompt {
-            cursor = 0;
-            pane_mode = (*s).mode;
+                cursor = 0;
+                pane_mode = (*s).mode;
 
-            tty_window_offset(tty, &raw mut ox, &raw mut oy, &raw mut sx, &raw mut sy);
-            // The pane offsets are signed (a floating pane can be partly outside the window).
-            let wcx = (*wp).xoff as i64 + (*s).cx as i64;
-            let wcy = (*wp).yoff as i64 + (*s).cy as i64;
-            if wcx >= ox as i64
-                && wcx <= ox as i64 + sx as i64
-                && wcy >= oy as i64
-                && wcy <= oy as i64 + sy as i64
-            {
-                cursor = 1;
+                tty_window_offset(tty, &raw mut ox, &raw mut oy, &raw mut sx, &raw mut sy);
+                // The pane offsets are signed (a floating pane can be partly outside the window).
+                let wcx = (*wp).xoff as i64 + (*s).cx as i64;
+                let wcy = (*wp).yoff as i64 + (*s).cy as i64;
+                if wcx >= ox as i64
+                    && wcx <= ox as i64 + sx as i64
+                    && wcy >= oy as i64
+                    && wcy <= oy as i64 + sy as i64
+                {
+                    cursor = 1;
 
-                cx = (wcx - ox as i64) as u32;
-                cy = (wcy - oy as i64) as u32;
+                    cx = (wcx - ox as i64) as u32;
+                    cy = (wcy - oy as i64) as u32;
 
-                if status_at_line(c) == 0 {
-                    cy += status_line_size(c);
-                }
+                    if status_at_line(c) == 0 {
+                        cy += status_line_size(c);
+                    }
 
-                // The cursor must not be under a floating pane. The ranges are in window
-                // positions (differences.md).
-                let r = window_visible_ranges(wp, wcx as u32, wcy as u32, 1, None);
-                if !window_position_is_visible(Some(&r), wcx as u32) {
-                    cursor = 0;
-                }
-
-                // The cursor must not be under an overlay scrollbar.
-                if window_pane_scrollbar_overlay_visible(wp) {
-                    let sb_w = ((*wp).scrollbar_style.width.max(0) as u32).min((*wp).sx);
-                    if sb_w != 0 && (*w).sb_pos == PANE_SCROLLBARS_LEFT {
-                        if (*s).cx < sb_w {
-                            cursor = 0;
-                        }
-                    } else if sb_w != 0 && (*s).cx >= (*wp).sx - sb_w {
+                    // The cursor must not be under a floating pane. The ranges are in window
+                    // positions (differences.md).
+                    let r = window_visible_ranges(wp, wcx as u32, wcy as u32, 1, None);
+                    if !window_position_is_visible(Some(&r), wcx as u32) {
                         cursor = 0;
                     }
+
+                    // The cursor must not be under an overlay scrollbar.
+                    if window_pane_scrollbar_overlay_visible(wp) {
+                        let sb_w = ((*wp).scrollbar_style.width.max(0) as u32).min((*wp).sx);
+                        if sb_w != 0 && (*w).sb_pos == PANE_SCROLLBARS_LEFT {
+                            if (*s).cx < sb_w {
+                                cursor = 0;
+                            }
+                        } else if sb_w != 0 && (*s).cx >= (*wp).sx - sb_w {
+                            cursor = 0;
+                        }
+                    }
                 }
-            }
-            if cursor == 0 {
-                mode &= !mode_flag::MODE_CURSOR;
-            }
+                if cursor == 0 {
+                    mode &= !mode_flag::MODE_CURSOR;
+                }
             }
         } else if (*c).overlay_mode.is_none() || s.is_null() {
             mode &= !mode_flag::MODE_CURSOR;
@@ -2613,10 +2607,16 @@ pub unsafe extern "C-unwind" fn server_client_exit_timer(
         }
 
         if (*c).flags.intersects(client_flag::EXITED) {
-            log_debug!("server_client_exit_timer: {} took too long to exit", _s((*c).name));
+            log_debug!(
+                "server_client_exit_timer: {} took too long to exit",
+                _s((*c).name)
+            );
             server_client_lost(c);
         } else if (*c).flags.intersects(client_flag::EXIT) {
-            log_debug!("server_client_exit_timer: {} took too long to flush", _s((*c).name));
+            log_debug!(
+                "server_client_exit_timer: {} took too long to flush",
+                _s((*c).name)
+            );
             server_client_check_exit(c, 1);
         }
     }
@@ -2854,7 +2854,11 @@ pub unsafe fn server_client_check_redraw(c: *mut client) {
         if !(*c).flags.intersects(client_flag::REDRAWWINDOW) {
             for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
                 if (*wp).flags.intersects(window_pane_flags::PANE_REDRAW) {
-                    log_debug!("{}: redraw pane %{}", "server_client_check_redraw", (*wp).id);
+                    log_debug!(
+                        "{}: redraw pane %{}",
+                        "server_client_check_redraw",
+                        (*wp).id
+                    );
                     redraw_pane(c, wp);
                 } else if (*wp)
                     .flags
@@ -2951,7 +2955,8 @@ unsafe fn server_client_set_progress_bar(c: *mut client) {
             return;
         }
         let pane_pb = (*(*(*(*s).curw).window).active).base.progress_bar;
-        if pane_pb.state == (*c).progress_bar.state && pane_pb.progress == (*c).progress_bar.progress
+        if pane_pb.state == (*c).progress_bar.state
+            && pane_pb.progress == (*c).progress_bar.progress
         {
             return;
         }
@@ -3042,27 +3047,27 @@ pub unsafe fn server_client_dispatch(imsg: *mut imsg, arg: *mut c_void) {
                     }
 
                     if !(*c).flags.intersects(client_flag::SUSPENDED) {
-                    return;
+                        return;
+                    }
+                    (*c).flags &= !client_flag::SUSPENDED;
+
+                    if (*c).fd == -1 || (*c).session.is_null() {
+                        return;
+                    } // exited already
+                    let s = (*c).session;
+
+                    if libc::gettimeofday(&raw mut (*c).activity_time, null_mut()) != 0 {
+                        fatal("gettimeofday failed");
+                    }
+
+                    tty_start_tty(&raw mut (*c).tty);
+                    server_redraw_client(c);
+                    recalculate_sizes();
+
+                    if !s.is_null() {
+                        session_update_activity(s, &raw mut (*c).activity_time);
+                    }
                 }
-                (*c).flags &= !client_flag::SUSPENDED;
-
-                if (*c).fd == -1 || (*c).session.is_null() {
-                    return;
-                } /* exited already */
-                let s = (*c).session;
-
-                if libc::gettimeofday(&raw mut (*c).activity_time, null_mut()) != 0 {
-                    fatal("gettimeofday failed");
-                }
-
-                tty_start_tty(&raw mut (*c).tty);
-                server_redraw_client(c);
-                recalculate_sizes();
-
-                if !s.is_null() {
-                    session_update_activity(s, &raw mut (*c).activity_time);
-                }
-            }
                 msgtype::MSG_SHELL => {
                     if datalen != 0 {
                         break 'bad;
@@ -3092,11 +3097,7 @@ pub unsafe fn server_client_dispatch(imsg: *mut imsg, arg: *mut c_void) {
             return;
         }
 
-        log_debug!(
-            "client {:p} invalid message type {}",
-            c,
-            (*imsg).hdr.type_
-        );
+        log_debug!("client {:p} invalid message type {}", c, (*imsg).hdr.type_);
         proc_kill_peer((*c).peer);
     }
 }
@@ -3181,8 +3182,7 @@ pub unsafe fn server_client_dispatch_command(c: *mut client, imsg: *mut imsg) ->
             argc = data.argc;
 
             if argc == 0 {
-                new_item =
-                    cmdq_get_callback!(server_client_default_command, null_mut()).as_ptr();
+                new_item = cmdq_get_callback!(server_client_default_command, null_mut()).as_ptr();
             } else {
                 values = args_from_vector(argc, argv);
                 let cmdlist = match cmd_parse_from_arguments(values, argc as u32, None) {
@@ -3818,7 +3818,10 @@ mod tests {
 
     #[test]
     fn overlay_range_does_not_overflow() {
-        assert_eq!(overlay_range(0, 5, u32::MAX), [(0, 10), (30, u32::MAX - 30)]);
+        assert_eq!(
+            overlay_range(0, 5, u32::MAX),
+            [(0, 10), (30, u32::MAX - 30)]
+        );
         let mut r = visible_ranges::default();
         server_client_overlay_range(u32::MAX, 0, u32::MAX, 0, 1, 1, 1, &mut r);
         assert_eq!(r.ranges.len(), 1);
@@ -3889,8 +3892,14 @@ mod tests {
         assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_TERMINFO, b""), -1);
         // A wrong size for a number, or data where there must be none.
         assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_FLAGS, b"\0"), -1);
-        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_FEATURES, b"\0\0"), -1);
-        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_LONGFLAGS, b"\0\0\0\0"), -1);
+        assert_eq!(
+            identify(&mut c, msgtype::MSG_IDENTIFY_FEATURES, b"\0\0"),
+            -1
+        );
+        assert_eq!(
+            identify(&mut c, msgtype::MSG_IDENTIFY_LONGFLAGS, b"\0\0\0\0"),
+            -1
+        );
         assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_CLIENTPID, b"\0"), -1);
         assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_STDIN, b"\0"), -1);
         assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_STDOUT, b"\0"), -1);
@@ -3912,7 +3921,10 @@ mod tests {
 
             let mut c = blank_client();
             assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_TERM, b"\0"), 0);
-            assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_TTYNAME, b"/dev/x\0"), 0);
+            assert_eq!(
+                identify(&mut c, msgtype::MSG_IDENTIFY_TTYNAME, b"/dev/x\0"),
+                0
+            );
             assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_DONE, b""), 0);
             assert_eq!(cstr_to_str(c.term_name), "unknown");
             assert_eq!(cstr_to_str(c.name), "/dev/x");

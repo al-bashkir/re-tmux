@@ -12,8 +12,8 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use crate::cmd_::cmd_queue::cmdq_get_callback;
-use crate::*;
 use crate::options_::*;
+use crate::*;
 
 /// Status timer callback.
 unsafe extern "C-unwind" fn status_timer_callback(_fd: i32, _events: i16, c: NonNull<client>) {
@@ -424,7 +424,7 @@ pub unsafe fn status_message_clear(c: NonNull<client>) {
         if (*c).prompt.is_null() {
             (*c).tty.flags &= !(tty_flags::TTY_NOCURSOR | tty_flags::TTY_FREEZE);
         }
-        (*c).flags |= CLIENT_ALLREDRAWFLAGS; /* was frozen and may have changed */
+        (*c).flags |= CLIENT_ALLREDRAWFLAGS; // was frozen and may have changed
 
         status_pop_screen(c);
     }
@@ -515,7 +515,12 @@ pub unsafe fn status_message_redraw(c: *mut client) -> i32 {
         // Set #{message} in the format tree. If styles should be ignored in the message
         // content, escape # characters so format_draw treats them as literal text.
         if (*c).message_ignore_styles != 0 {
-            format_add!(ft, "message", "{}", status_message_escape(&cstr_to_str((*c).message_string)));
+            format_add!(
+                ft,
+                "message",
+                "{}",
+                status_message_escape(&cstr_to_str((*c).message_string))
+            );
         } else {
             format_add!(ft, "message", "{}", _s((*c).message_string));
         }
@@ -535,7 +540,14 @@ pub unsafe fn status_message_redraw(c: *mut client) -> i32 {
             lines,
         );
         screen_write_cursormove(&raw mut ctx, ax as i32, messageline as i32, 0);
-        format_draw(&raw mut ctx, &raw const gc, aw, &cstr_to_str(expanded), null_mut(), 0);
+        format_draw(
+            &raw mut ctx,
+            &raw const gc,
+            aw,
+            &cstr_to_str(expanded),
+            null_mut(),
+            0,
+        );
         screen_write_stop(&raw mut ctx);
 
         free_(expanded);
@@ -623,7 +635,7 @@ pub unsafe fn status_prompt_clear(c: *mut client) {
         prompt_free(pr);
 
         (*c).tty.flags &= !(tty_flags::TTY_NOCURSOR | tty_flags::TTY_FREEZE);
-        (*c).flags |= CLIENT_ALLREDRAWFLAGS; /* was frozen and may have changed */
+        (*c).flags |= CLIENT_ALLREDRAWFLAGS; // was frozen and may have changed
 
         status_pop_screen(c);
     }

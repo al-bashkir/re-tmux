@@ -343,7 +343,10 @@ mod tests {
             prompt_up_history(&mut idx, prompt_type::PROMPT_TYPE_COMMAND).unwrap(),
             b"cmd"
         );
-        assert_eq!(prompt_up_history(&mut idx, prompt_type::PROMPT_TYPE_INVALID), None);
+        assert_eq!(
+            prompt_up_history(&mut idx, prompt_type::PROMPT_TYPE_INVALID),
+            None
+        );
         prompt_history_clear(prompt_type::PROMPT_TYPE_COMMAND);
         assert_eq!(prompt_history_size(prompt_type::PROMPT_TYPE_COMMAND), 0);
         assert_eq!(prompt_history_size(prompt_type::PROMPT_TYPE_SEARCH), 1);
@@ -360,7 +363,10 @@ mod tests {
             assert_eq!(path(s, Some(b"/home/u")), None, "{s:?}");
         }
         // The bytes of a path are kept.
-        assert_eq!(history_path(b"/\xff", None).unwrap().as_os_str().as_bytes(), b"/\xff");
+        assert_eq!(
+            history_path(b"/\xff", None).unwrap().as_os_str().as_bytes(),
+            b"/\xff"
+        );
     }
 
     #[test]

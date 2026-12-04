@@ -41,7 +41,11 @@ unsafe fn control_pane_mode_changed_cb(_name: &str, ep: &event_payload, _sink_da
 }
 
 /// Notify control clients that window layout changed.
-unsafe fn control_window_layout_changed_cb(_name: &str, ep: &event_payload, _sink_data: *mut c_void) {
+unsafe fn control_window_layout_changed_cb(
+    _name: &str,
+    ep: &event_payload,
+    _sink_data: *mut c_void,
+) {
     let template = c!(
         "%layout-change #{window_id} #{window_layout} #{window_visible_layout} #{window_raw_flags}"
     );
@@ -94,7 +98,12 @@ unsafe fn control_window_pane_changed_cb(_name: &str, ep: &event_payload, _sink_
                 continue;
             }
 
-            control_notify_write!(c, "%window-pane-changed @{} %{}", (*w).id, (*(*w).active).id);
+            control_notify_write!(
+                c,
+                "%window-pane-changed @{} %{}",
+                (*w).id,
+                (*(*w).active).id
+            );
         }
     }
 }
@@ -155,7 +164,11 @@ unsafe fn control_window_renamed_cb(_name: &str, ep: &event_payload, _sink_data:
 }
 
 /// Notify control clients that a client changed session.
-unsafe fn control_client_session_changed_cb(_name: &str, ep: &event_payload, _sink_data: *mut c_void) {
+unsafe fn control_client_session_changed_cb(
+    _name: &str,
+    ep: &event_payload,
+    _sink_data: *mut c_void,
+) {
     unsafe {
         let Some(cc) = event_payload_get_client(ep, "client") else {
             return;
@@ -231,7 +244,11 @@ unsafe fn control_sessions_changed_cb(_name: &str, _ep: &event_payload, _sink_da
 }
 
 /// Notify control clients that the current window changed.
-unsafe fn control_session_window_changed_cb(_name: &str, ep: &event_payload, _sink_data: *mut c_void) {
+unsafe fn control_session_window_changed_cb(
+    _name: &str,
+    ep: &event_payload,
+    _sink_data: *mut c_void,
+) {
     unsafe {
         // A deferred session-window-changed notification can fire after the session has been
         // destroyed (which sets curw to NULL) but is kept alive by the notification's reference.
@@ -249,7 +266,12 @@ unsafe fn control_session_window_changed_cb(_name: &str, ep: &event_payload, _si
                 continue;
             }
 
-            control_notify_write!(c, "%session-window-changed ${} @{}", (*s).id, (*(*(*s).curw).window).id);
+            control_notify_write!(
+                c,
+                "%session-window-changed ${} @{}",
+                (*s).id,
+                (*(*(*s).curw).window).id
+            );
         }
     }
 }

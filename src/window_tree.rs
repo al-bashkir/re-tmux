@@ -216,7 +216,13 @@ unsafe fn window_tree_expand(
             (FORMAT_PANE | (*tag).id) as i32
         };
         let ft = format_create(null_mut(), null_mut(), tag, format_flags::empty());
-        format_defaults(ft, null_mut(), NonNull::new(s), NonNull::new(wl), NonNull::new(wp));
+        format_defaults(
+            ft,
+            null_mut(),
+            NonNull::new(s),
+            NonNull::new(wl),
+            NonNull::new(wp),
+        );
         let text = format_expand(ft, fmt);
         format_free(ft);
         text
@@ -375,13 +381,7 @@ unsafe fn window_tree_build_session(
         } else {
             (*(*(*s).curw).window).active
         };
-        let text = window_tree_expand(
-            (*data).format,
-            tag,
-            s,
-            null_mut(),
-            null_mut(),
-        );
+        let text = window_tree_expand((*data).format, tag, s, null_mut(), null_mut());
 
         let expanded = (*data).type_ != window_tree_type::WINDOW_TREE_SESSION;
         let mti = mode_tree_add(
@@ -633,7 +633,12 @@ unsafe fn window_tree_draw_session(
             let w = (*wl).window;
             let oo = (*w).options;
 
-            let ft = format_create(null_mut(), null_mut(), (FORMAT_WINDOW | (*w).id) as i32, format_flags::empty());
+            let ft = format_create(
+                null_mut(),
+                null_mut(),
+                (FORMAT_WINDOW | (*w).id) as i32,
+                format_flags::empty(),
+            );
             format_defaults(ft, null_mut(), NonNull::new(s), NonNull::new(wl), None);
 
             window_tree_border_cell(&raw mut gc, oo, ft);
@@ -659,7 +664,16 @@ unsafe fn window_tree_draw_session(
             if *format != b'\0' {
                 let label = format_expand(ft, format);
                 if *label != b'\0' {
-                    window_tree_draw_label(ctx, cx + offset, cy, width, sy, &raw const gc, &raw const label_gc, label);
+                    window_tree_draw_label(
+                        ctx,
+                        cx + offset,
+                        cy,
+                        width,
+                        sy,
+                        &raw const gc,
+                        &raw const label_gc,
+                        label,
+                    );
                 }
                 free_(label);
             }
@@ -797,8 +811,19 @@ unsafe fn window_tree_draw_window(
 
             let oo = (*wp).options;
 
-            let ft = format_create(null_mut(), null_mut(), (FORMAT_PANE | (*wp).id) as i32, format_flags::empty());
-            format_defaults(ft, null_mut(), NonNull::new(s), NonNull::new(wl), NonNull::new(wp));
+            let ft = format_create(
+                null_mut(),
+                null_mut(),
+                (FORMAT_PANE | (*wp).id) as i32,
+                format_flags::empty(),
+            );
+            format_defaults(
+                ft,
+                null_mut(),
+                NonNull::new(s),
+                NonNull::new(wl),
+                NonNull::new(wp),
+            );
 
             window_tree_border_cell(&raw mut gc, oo, ft);
             memcpy__(&raw mut label_gc, &raw const GRID_DEFAULT_CELL);
@@ -819,7 +844,16 @@ unsafe fn window_tree_draw_window(
             if *format != b'\0' {
                 let label = format_expand(ft, format);
                 if *label != b'\0' {
-                    window_tree_draw_label(ctx, cx + offset, cy, width, sy, &raw const gc, &raw const label_gc, label);
+                    window_tree_draw_label(
+                        ctx,
+                        cx + offset,
+                        cy,
+                        width,
+                        sy,
+                        &raw const gc,
+                        &raw const label_gc,
+                        label,
+                    );
                 }
                 free_(label);
             }
@@ -839,7 +873,13 @@ unsafe fn window_tree_draw_window(
 /// One flag in the info view: green if the condition is true, grey if not.
 macro_rules! window_tree_flag {
     ($label:literal, $cond:literal) => {
-        concat!("#{?", $cond, ",#[fg=themegreen],#[fg=themelightgrey]}", $label, "#[default]")
+        concat!(
+            "#{?",
+            $cond,
+            ",#[fg=themegreen],#[fg=themelightgrey]}",
+            $label,
+            "#[default]"
+        )
     };
 }
 
@@ -851,12 +891,21 @@ macro_rules! window_tree_info_row {
 }
 
 static WINDOW_TREE_PANE_INFO_LINES: &[&str] = &[
-    window_tree_info_row!("Pane         ", "#{pane_index} #[fg=themelightgrey](#{pane_id})#[default]"),
+    window_tree_info_row!(
+        "Pane         ",
+        "#{pane_index} #[fg=themelightgrey](#{pane_id})#[default]"
+    ),
     window_tree_info_row!("Title        ", "#{pane_title}"),
-    window_tree_info_row!("Command      ", "#{pane_current_command} #[fg=themelightgrey](PID #{pane_pid})#[default]"),
+    window_tree_info_row!(
+        "Command      ",
+        "#{pane_current_command} #[fg=themelightgrey](PID #{pane_pid})#[default]"
+    ),
     window_tree_info_row!("Path         ", "#{pane_current_path}"),
     window_tree_info_row!("TTY          ", "#{pane_tty}"),
-    window_tree_info_row!("Position     ", "#{pane_x},#{pane_y} #{pane_width}x#{pane_height}"),
+    window_tree_info_row!(
+        "Position     ",
+        "#{pane_x},#{pane_y} #{pane_width}x#{pane_height}"
+    ),
     window_tree_info_row!("Mode         ", "#{?pane_in_mode,#{pane_mode},none}"),
     window_tree_info_row!(
         "Flags        ",
@@ -875,7 +924,10 @@ static WINDOW_TREE_PANE_INFO_LINES: &[&str] = &[
 ];
 
 static WINDOW_TREE_WINDOW_INFO_LINES: &[&str] = &[
-    window_tree_info_row!("Window       ", "#{window_index}: #{window_name} #[fg=themelightgrey](#{window_id})#[default]"),
+    window_tree_info_row!(
+        "Window       ",
+        "#{window_index}: #{window_name} #[fg=themelightgrey](#{window_id})#[default]"
+    ),
     window_tree_info_row!("Size         ", "#{window_width}x#{window_height}"),
     window_tree_info_row!("Panes        ", "#{window_panes}"),
     window_tree_info_row!(
@@ -902,7 +954,10 @@ static WINDOW_TREE_WINDOW_INFO_LINES: &[&str] = &[
 ];
 
 static WINDOW_TREE_SESSION_INFO_LINES: &[&str] = &[
-    window_tree_info_row!("Session      ", "#{session_name} #[fg=themelightgrey](#{session_id})#[default]"),
+    window_tree_info_row!(
+        "Session      ",
+        "#{session_name} #[fg=themelightgrey](#{session_id})#[default]"
+    ),
     window_tree_info_row!(
         "Created Time ",
         "#{t:session_created} #[fg=themelightgrey](#{t/r:session_created})#[default]"
@@ -919,7 +974,10 @@ static WINDOW_TREE_SESSION_INFO_LINES: &[&str] = &[
     window_tree_info_row!("Clients      ", "#{s/,/ /:session_attached_list}"),
     window_tree_info_row!("Windows      ", "#{session_windows}"),
     window_tree_info_row!("Path         ", "#{session_path}"),
-    window_tree_info_row!("Group        ", "#{?session_grouped,#{session_group} (#{session_group_size}),none}"),
+    window_tree_info_row!(
+        "Group        ",
+        "#{?session_grouped,#{session_group} (#{session_group_size}),none}"
+    ),
     window_tree_info_row!(
         "Flags        ",
         window_tree_flag!("attached", "session_attached"),
@@ -995,7 +1053,14 @@ unsafe fn window_tree_draw_info(
                 let template = CString::new(*line).unwrap();
                 let expanded = format_expand(ft, template.as_ptr().cast());
                 screen_write_cursormove(ctx, cx as i32, (cy + i) as i32, 0);
-                format_draw(ctx, &GRID_DEFAULT_CELL, sx, &cstr_to_str(expanded), null_mut(), 0);
+                format_draw(
+                    ctx,
+                    &GRID_DEFAULT_CELL,
+                    sx,
+                    &cstr_to_str(expanded),
+                    null_mut(),
+                    0,
+                );
                 free_(expanded);
                 i += 1;
             }
@@ -1097,7 +1162,8 @@ unsafe fn window_tree_search(
                         free_(cmd);
                         return false;
                     } else {
-                        let retval = mode_tree_find(CStr::from_ptr(cmd.cast()).to_bytes(), ss, icase);
+                        let retval =
+                            mode_tree_find(CStr::from_ptr(cmd.cast()).to_bytes(), ss, icase);
                         free_(cmd);
                         return retval;
                     }
@@ -1177,7 +1243,12 @@ unsafe fn window_tree_swap(
             return false;
         }
 
-        window_tree_pull_item(cur, &raw mut cur_session, &raw mut cur_winlink, &raw mut cur_pane);
+        window_tree_pull_item(
+            cur,
+            &raw mut cur_session,
+            &raw mut cur_winlink,
+            &raw mut cur_pane,
+        );
         window_tree_pull_item(
             other,
             &raw mut other_session,
@@ -1744,7 +1815,14 @@ unsafe fn window_tree_key(
                 }
                 Some(b'i') => {
                     (*data).preview_is_info = !(*data).preview_is_info;
-                    mode_tree_view_name((*data).data, if (*data).preview_is_info { "info" } else { "preview" });
+                    mode_tree_view_name(
+                        (*data).data,
+                        if (*data).preview_is_info {
+                            "info"
+                        } else {
+                            "preview"
+                        },
+                    );
                 }
                 Some(b'x') => {
                     window_tree_pull_item(item, &raw mut ns, &raw mut nwl, &raw mut nwp);

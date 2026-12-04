@@ -20,8 +20,8 @@ use crate::libc::{
     WSTOPSIG, close, dup2, execl, execvp, fork, ioctl, kill, killpg, memset, open, shutdown,
     sigfillset, sigprocmask, sigset_t, socketpair, winsize,
 };
-use crate::*;
 use crate::options_::{options, options_get_string_};
+use crate::*;
 
 pub type job_update_cb = Option<unsafe fn(*mut job)>;
 pub type job_complete_cb = Option<unsafe fn(*mut job)>;

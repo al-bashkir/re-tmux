@@ -13,8 +13,8 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use crate::libc::{snprintf, strchr, strcspn, strncasecmp, strspn};
-use crate::*;
 use crate::options_::*;
+use crate::*;
 
 // #define STYLE_ATTR_MASK (~0)
 
@@ -600,14 +600,28 @@ pub unsafe fn style_set_scrollbar_style_from_option(sb_style: *mut style, oo: *m
             fatalx("missing pane-scrollbars-style");
         }
         let oe = options_table_entry(o);
-        let style = format_single(null_mut(), (*oe).default_str.unwrap_or_default(), null_mut(), null_mut(), null_mut(), null_mut());
+        let style = format_single(
+            null_mut(),
+            (*oe).default_str.unwrap_or_default(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+        );
         if style_parse(sb_style, &raw const GRID_DEFAULT_CELL, style) != 0 {
             fatalx("bad pane-scrollbars-style default");
         }
 
         let s = options_get_string(oo, "pane-scrollbars-style");
         if !s.is_null() {
-            let expanded = format_single(null_mut(), &cstr_to_str(s), null_mut(), null_mut(), null_mut(), null_mut());
+            let expanded = format_single(
+                null_mut(),
+                &cstr_to_str(s),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            );
             if style_parse(sb_style, &raw const GRID_DEFAULT_CELL, expanded) != 0 {
                 style_parse(sb_style, &raw const GRID_DEFAULT_CELL, style);
             }

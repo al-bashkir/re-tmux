@@ -12,8 +12,8 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use crate::compat::queue::tailq_foreach;
-use crate::*;
 use crate::options_::*;
+use crate::*;
 
 pub static CMD_SET_OPTION_ENTRY: cmd_entry = cmd_entry {
     name: "set-option",
@@ -149,7 +149,12 @@ unsafe fn cmd_set_hook_monitor_exec(item: *mut cmdq_item, args: *mut args) -> cm
         let (name, type_, id, format) = match monitor_parse(&value) {
             Some((name, type_, id, format)) if !args_has(args, 'u') => (name, type_, id, format),
             Some((name, type_, id, _)) => (name, type_, id, String::new()),
-            None if args_has(args, 'u') => (value.clone(), monitor_type::MONITOR_SESSION, -1, String::new()),
+            None if args_has(args, 'u') => (
+                value.clone(),
+                monitor_type::MONITOR_SESSION,
+                -1,
+                String::new(),
+            ),
             None => {
                 cmdq_error!(item, "invalid subscription: {}", value);
                 return cmd_retval::CMD_RETURN_ERROR;
@@ -189,7 +194,11 @@ unsafe fn cmd_set_hook_monitor_exec(item: *mut cmdq_item, args: *mut args) -> cm
         } else {
             null_mut()
         };
-        let flags = if args_has(args, 'T') { MONITOR_NOTIFY_TRUE } else { 0 };
+        let flags = if args_has(args, 'T') {
+            MONITOR_NOTIFY_TRUE
+        } else {
+            0
+        };
         hooks_monitor_add(oo, &name, type_, id, &format, flags, &raw mut fs, s);
         cmd_retval::CMD_RETURN_NORMAL
     }
@@ -237,7 +246,9 @@ pub unsafe fn cmd_set_option_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
                 }
 
                 // Parse option name and array key.
-                let Some(name) = options_match(&cstr_to_str(argument), &mut array_key, &raw mut ambiguous) else {
+                let Some(name) =
+                    options_match(&cstr_to_str(argument), &mut array_key, &raw mut ambiguous)
+                else {
                     if args_has(args, 'q') {
                         break 'out;
                     }

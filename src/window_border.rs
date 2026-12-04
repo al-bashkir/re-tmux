@@ -11,8 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::*;
 use crate::options_::options_get_string_;
+use crate::*;
 
 /// Set a window fill cell: expand the fill-character format for an inside or an outside cell and
 /// take the first cell of the result, if it is one cell wide.
@@ -42,7 +42,14 @@ unsafe fn window_set_fill_cell(w: *mut window, inside: bool, gc: *mut grid_cell)
 
         screen_init(s.as_mut_ptr(), 1, 1, 0);
         screen_write_start(ctx.as_mut_ptr(), s.as_mut_ptr());
-        format_draw(ctx.as_mut_ptr(), &raw const GRID_DEFAULT_CELL, 1, &cstr_to_str(expanded), null_mut(), 0);
+        format_draw(
+            ctx.as_mut_ptr(),
+            &raw const GRID_DEFAULT_CELL,
+            1,
+            &cstr_to_str(expanded),
+            null_mut(),
+            0,
+        );
         screen_write_stop(ctx.as_mut_ptr());
         free_(expanded);
 
@@ -105,10 +112,7 @@ pub unsafe fn window_get_border_cell(
             pane_lines::PANE_LINES_NUMBER => {
                 if cell_type == cell_type::CELL_NONE {
                     (*gc).attr |= grid_attr::GRID_ATTR_CHARSET;
-                    utf8_set(
-                        &mut (*gc).data,
-                        CELL_BORDERS[cell_type::CELL_NONE as usize],
-                    );
+                    utf8_set(&mut (*gc).data, CELL_BORDERS[cell_type::CELL_NONE as usize]);
                     return;
                 }
                 (*gc).attr &= !grid_attr::GRID_ATTR_CHARSET;

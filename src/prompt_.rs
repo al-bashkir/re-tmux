@@ -174,7 +174,12 @@ impl prompt_create_data {
         unsafe {
             self.inputcb = Some(std::mem::transmute::<
                 unsafe fn(*mut client, NonNull<T>, *const u8, prompt_key_result) -> prompt_result,
-                unsafe fn(*mut client, NonNull<c_void>, *const u8, prompt_key_result) -> prompt_result,
+                unsafe fn(
+                    *mut client,
+                    NonNull<c_void>,
+                    *const u8,
+                    prompt_key_result,
+                ) -> prompt_result,
             >(inputcb));
             self.freecb = Some(std::mem::transmute::<
                 unsafe fn(NonNull<T>),
@@ -831,7 +836,11 @@ impl prompt {
             }
             *new_key = key;
             // The keys of emacs work as they are; any other key is text.
-            return if INSERT_MODE_KEYS.contains(&key) { 1 } else { 2 };
+            return if INSERT_MODE_KEYS.contains(&key) {
+                1
+            } else {
+                2
+            };
         }
 
         match key {
@@ -981,7 +990,9 @@ impl prompt {
     fn history_key(&mut self, key: key_code) -> Option<Flow> {
         let hist = match key {
             code::KEYC_UP | code::P_CTRL => prompt_up_history(&mut self.hindex, self.type_),
-            code::KEYC_DOWN | code::N_CTRL => Some(prompt_down_history(&mut self.hindex, self.type_)),
+            code::KEYC_DOWN | code::N_CTRL => {
+                Some(prompt_down_history(&mut self.hindex, self.type_))
+            }
             _ => return None,
         };
         Some(match hist {
@@ -1207,17 +1218,31 @@ pub unsafe fn prompt_set_options(pd: &mut prompt_create_data, s: *mut session) {
         };
 
         style_apply(&raw mut pd.style, oo, c!("message-style"), null_mut());
-        style_apply(&raw mut pd.command_style, oo, c!("message-command-style"), null_mut());
+        style_apply(
+            &raw mut pd.command_style,
+            oo,
+            c!("message-command-style"),
+            null_mut(),
+        );
         pd.style_str = options_get_string_(oo, "message-style");
         pd.command_style_str = options_get_string_(oo, "message-command-style");
         let n = options_get_number_(oo, "prompt-cursor-style");
         screen_set_cursor_style(n as u32, &raw mut pd.cstyle, &raw mut pd.cmode);
         let n = options_get_number_(oo, "prompt-command-cursor-style");
-        screen_set_cursor_style(n as u32, &raw mut pd.command_cstyle, &raw mut pd.command_cmode);
+        screen_set_cursor_style(
+            n as u32,
+            &raw mut pd.command_cstyle,
+            &raw mut pd.command_cmode,
+        );
         let mut gc: grid_cell = zeroed();
         style_apply(&raw mut gc, oo, c!("prompt-cursor-colour"), null_mut());
         pd.ccolour = gc.fg;
-        style_apply(&raw mut gc, oo, c!("prompt-command-cursor-colour"), null_mut());
+        style_apply(
+            &raw mut gc,
+            oo,
+            c!("prompt-command-cursor-colour"),
+            null_mut(),
+        );
         pd.command_ccolour = gc.fg;
         pd.message_format = options_get_string_(oo, "message-format");
         pd.keys = modekey::try_from(options_get_number_(oo, "status-keys") as i32)
@@ -1357,7 +1382,13 @@ pub unsafe fn prompt_incremental_start(pr: *mut prompt, c: *mut client) {
     unsafe {
         if (*pr).flags.intersects(prompt_flags::PROMPT_INCREMENTAL) {
             let cp = (*pr).incremental_text(b'=');
-            prompt_fire_callback(pr, c, Some(&cp), prompt_key_result::PROMPT_KEY_HANDLED, None);
+            prompt_fire_callback(
+                pr,
+                c,
+                Some(&cp),
+                prompt_key_result::PROMPT_KEY_HANDLED,
+                None,
+            );
         }
     }
 }
@@ -1512,7 +1543,12 @@ unsafe fn prompt_format_tree(pr: *mut prompt) -> *mut format_tree {
         let tmp = buffer_bytes(&(*pr).buffer);
         format_add!(ft, "prompt_input", "{}", String::from_utf8_lossy(&tmp));
 
-        format_add!(ft, "prompt_flags", "{}", prompt_flags_to_string((*pr).flags));
+        format_add!(
+            ft,
+            "prompt_flags",
+            "{}",
+            prompt_flags_to_string((*pr).flags)
+        );
         format_add!(ft, "prompt_type", "{}", prompt_type_string((*pr).type_));
         format_add!(
             ft,
@@ -1571,11 +1607,7 @@ struct prompt_layout {
 
 /// Work out where the editable prompt content appears: the layout, the expanded label and the
 /// effective style.
-unsafe fn prompt_layout(
-    pr: *mut prompt,
-    ax: u32,
-    aw: u32,
-) -> (prompt_layout, String, style) {
+unsafe fn prompt_layout(pr: *mut prompt, ax: u32, aw: u32) -> (prompt_layout, String, style) {
     unsafe {
         let mut pl = prompt_layout::default();
         let mut sy: style = zeroed();
@@ -2026,8 +2058,14 @@ mod tests {
         for s in ["target", "window-target", "", "Command", "invalid"] {
             assert_eq!(prompt_type(s), prompt_type::PROMPT_TYPE_INVALID, "{s}");
         }
-        assert_eq!(prompt_type_string(prompt_type::PROMPT_TYPE_SEARCH), "search");
-        assert_eq!(prompt_type_string(prompt_type::PROMPT_TYPE_INVALID), "invalid");
+        assert_eq!(
+            prompt_type_string(prompt_type::PROMPT_TYPE_SEARCH),
+            "search"
+        );
+        assert_eq!(
+            prompt_type_string(prompt_type::PROMPT_TYPE_INVALID),
+            "invalid"
+        );
     }
 
     #[test]
@@ -2112,8 +2150,15 @@ mod tests {
     fn backspace_on_an_empty_prompt_leaves_it_with_the_flag() {
         let mut p = make("", prompt_flags::PROMPT_BSPACE_EXIT, modekey::MODEKEY_EMACS);
         assert!(matches!(press(&mut p, code::KEYC_BSPACE), Step::Done(None)));
-        let mut p = make("a", prompt_flags::PROMPT_BSPACE_EXIT, modekey::MODEKEY_EMACS);
-        assert!(!matches!(press(&mut p, code::KEYC_BSPACE), Step::Done(None)));
+        let mut p = make(
+            "a",
+            prompt_flags::PROMPT_BSPACE_EXIT,
+            modekey::MODEKEY_EMACS,
+        );
+        assert!(!matches!(
+            press(&mut p, code::KEYC_BSPACE),
+            Step::Done(None)
+        ));
     }
 
     #[test]
@@ -2309,7 +2354,14 @@ mod tests {
 
     #[test]
     fn there_is_nothing_to_complete_in_an_empty_or_blank_prompt() {
-        for (text, index) in [("", 0), ("  ", 0), ("  ", 1), ("  ", 2), (" a", 0), ("a ", 2)] {
+        for (text, index) in [
+            ("", 0),
+            ("  ", 0),
+            ("  ", 1),
+            ("  ", 2),
+            (" a", 0),
+            ("a ", 2),
+        ] {
             let mut p = emacs(text);
             p.index = index;
             assert!(!p.replace_complete(None, &[]), "'{text}' {index}");
@@ -2390,7 +2442,10 @@ mod tests {
         assert_eq!(buffer_bytes(&items), b"a");
         assert_eq!(buffer_bytes(&[]), b"");
         assert_eq!(buffer_from(b"a\0b").len(), 1);
-        assert_eq!(buffer_bytes(&buffer_from("aé世b".as_bytes())), "aé世b".as_bytes());
+        assert_eq!(
+            buffer_bytes(&buffer_from("aé世b".as_bytes())),
+            "aé世b".as_bytes()
+        );
         assert_eq!(buffer_width(&buffer_from("aé世".as_bytes()), 3), 4);
         assert_eq!(buffer_width(&buffer_from("aé世".as_bytes()), 2), 2);
         assert_eq!(buffer_width(&[], 5), 0);
@@ -2400,7 +2455,12 @@ mod tests {
     fn a_key_with_no_character_adds_nothing() {
         let mut p = emacs("ab");
         // A byte of 0x80 or more that starts no character, the keys of a mouse, a function key.
-        for key in [0x80, 0xff, keyc::KEYC_F1 as key_code, keyc::KEYC_MOUSE as key_code] {
+        for key in [
+            0x80,
+            0xff,
+            keyc::KEYC_F1 as key_code,
+            keyc::KEYC_MOUSE as key_code,
+        ] {
             assert!(matches!(
                 press(&mut p, key),
                 Step::Return(prompt_key_result::PROMPT_KEY_HANDLED)
@@ -2511,7 +2571,12 @@ mod tests {
         let flags = prompt_flags::PROMPT_INCREMENTAL | prompt_flags::PROMPT_EDITARROWS;
         let mut p = make("ab", flags, modekey::MODEKEY_EMACS);
         // The keys for a line or a page are still for the owner.
-        for key in [code::KEYC_UP, code::KEYC_DOWN, code::KEYC_PPAGE, code::KEYC_NPAGE] {
+        for key in [
+            code::KEYC_UP,
+            code::KEYC_DOWN,
+            code::KEYC_PPAGE,
+            code::KEYC_NPAGE,
+        ] {
             assert!(matches!(press(&mut p, key), Step::Move(_)));
         }
         // Left and Right move the cursor in the text, which the owner sees as a change only when
@@ -2521,7 +2586,10 @@ mod tests {
             Step::Return(prompt_key_result::PROMPT_KEY_HANDLED)
         ));
         assert_eq!(p.index, 1);
-        assert!(matches!(press(&mut p, 'X' as key_code), Step::Changed { .. }));
+        assert!(matches!(
+            press(&mut p, 'X' as key_code),
+            Step::Changed { .. }
+        ));
         assert_eq!(text(&p), "aXb");
         assert!(matches!(
             press(&mut p, code::KEYC_RIGHT),
@@ -2529,7 +2597,11 @@ mod tests {
         ));
         assert_eq!(p.index, 3);
         // Without the flag they are for the owner.
-        let mut p = make("ab", prompt_flags::PROMPT_INCREMENTAL, modekey::MODEKEY_EMACS);
+        let mut p = make(
+            "ab",
+            prompt_flags::PROMPT_INCREMENTAL,
+            modekey::MODEKEY_EMACS,
+        );
         assert!(matches!(press(&mut p, code::KEYC_LEFT), Step::Move(_)));
         assert_eq!(p.index, 2);
     }
@@ -2579,10 +2651,22 @@ mod tests {
         type_text(&mut p, "abc");
         press(&mut p, code::ESC);
         press(&mut p, code::I_UPPER);
-        assert_eq!((p.index, p.flags.intersects(prompt_flags::PROMPT_COMMANDMODE)), (0, false));
+        assert_eq!(
+            (
+                p.index,
+                p.flags.intersects(prompt_flags::PROMPT_COMMANDMODE)
+            ),
+            (0, false)
+        );
         press(&mut p, code::ESC);
         press(&mut p, code::A_UPPER);
-        assert_eq!((p.index, p.flags.intersects(prompt_flags::PROMPT_COMMANDMODE)), (3, false));
+        assert_eq!(
+            (
+                p.index,
+                p.flags.intersects(prompt_flags::PROMPT_COMMANDMODE)
+            ),
+            (3, false)
+        );
         press(&mut p, code::ESC);
         press(&mut p, code::A);
         assert_eq!(text(&p), "abc");
@@ -2628,7 +2712,10 @@ mod tests {
         utf8_locale();
         let items = parse_paste("ab\tcd".as_bytes());
         assert_eq!(buffer_bytes(&items), b"ab");
-        assert_eq!(buffer_bytes(&parse_paste("aé世b".as_bytes())), "aé世b".as_bytes());
+        assert_eq!(
+            buffer_bytes(&parse_paste("aé世b".as_bytes())),
+            "aé世b".as_bytes()
+        );
         // A byte that starts no character ends the text; so does an incomplete character.
         assert_eq!(buffer_bytes(&parse_paste(b"ab\xffcd")), b"ab");
         assert_eq!(buffer_bytes(&parse_paste(b"ab\xc3")), b"ab");
@@ -2662,7 +2749,10 @@ mod tests {
         // a, e acute and b are one cell wide, the CJK character is two.
         let items = buffer_from("a\u{e9}\u{4e16}b".as_bytes());
         let at = |target| click_index(&items, target);
-        assert_eq!([at(0), at(1), at(2), at(3), at(4), at(5), at(50)], [0, 1, 2, 3, 3, 4, 4]);
+        assert_eq!(
+            [at(0), at(1), at(2), at(3), at(4), at(5), at(50)],
+            [0, 1, 2, 3, 3, 4, 4]
+        );
         assert_eq!(click_index(&[], 7), 0);
     }
 
@@ -2758,7 +2848,10 @@ mod tests {
                 (prompt_flags::PROMPT_NUMERIC, 'x' as key_code),
                 (prompt_flags::PROMPT_INCREMENTAL, 'x' as key_code),
                 (prompt_flags::PROMPT_INCREMENTAL, code::KEYC_UP),
-                (prompt_flags::PROMPT_SINGLE | prompt_flags::PROMPT_INCREMENTAL, 'y' as key_code),
+                (
+                    prompt_flags::PROMPT_SINGLE | prompt_flags::PROMPT_INCREMENTAL,
+                    'y' as key_code,
+                ),
             ] {
                 // The history is global to the thread: no line is added for an empty text.
                 let pr = Box::into_raw(Box::new(make("", flags, modekey::MODEKEY_EMACS)));
@@ -2799,12 +2892,18 @@ mod tests {
             pr.data = std::ptr::dangling_mut::<c_void>();
             let pr = Box::into_raw(Box::new(pr));
             let mut redraw = false;
-            assert!(prompt_key(pr, null_mut(), 'a' as key_code, &mut redraw) == prompt_key_result::PROMPT_KEY_HANDLED);
+            assert!(
+                prompt_key(pr, null_mut(), 'a' as key_code, &mut redraw)
+                    == prompt_key_result::PROMPT_KEY_HANDLED
+            );
             assert!(redraw && !prompt_closed(pr));
             // Enter calls the callback; it keeps the prompt open. (The text is empty: a line for
             // the history needs the options.)
             prompt_key(pr, null_mut(), code::U_CTRL, &mut redraw);
-            assert!(prompt_key(pr, null_mut(), code::CR, &mut redraw) == prompt_key_result::PROMPT_KEY_HANDLED);
+            assert!(
+                prompt_key(pr, null_mut(), code::CR, &mut redraw)
+                    == prompt_key_result::PROMPT_KEY_HANDLED
+            );
             assert!(!prompt_closed(pr));
             (*pr).freecb = None;
             prompt_free(pr);

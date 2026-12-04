@@ -85,8 +85,13 @@ unsafe fn cmd_capture_pane_cell(s: *mut screen, xx: u32, yy: u32) -> Vec<u8> {
         let mut iid: *const u8 = null();
         let (link, linkid) = if gc.link != 0
             && !(*s).hyperlinks.is_null()
-            && hyperlinks_get((*s).hyperlinks, gc.link, &raw mut uri, &raw mut iid, null_mut())
-        {
+            && hyperlinks_get(
+                (*s).hyperlinks,
+                gc.link,
+                &raw mut uri,
+                &raw mut iid,
+                null_mut(),
+            ) {
             let linkid = if !iid.is_null() && *iid != b'\0' {
                 cstr_to_os(iid).as_bytes().to_vec()
             } else {
@@ -105,11 +110,8 @@ unsafe fn cmd_capture_pane_cell(s: *mut screen, xx: u32, yy: u32) -> Vec<u8> {
             flags |= grid_flag::BG256;
         }
 
-        let mut line = format!(
-            "\t\tC {yy},{xx} data=({},{},",
-            gc.data.width, gc.data.size
-        )
-        .into_bytes();
+        let mut line =
+            format!("\t\tC {yy},{xx} data=({},{},", gc.data.width, gc.data.size).into_bytes();
         line.extend_from_slice(&vis);
         line.extend_from_slice(
             format!(
@@ -142,12 +144,22 @@ unsafe fn cmd_capture_pane_grid(wp: *mut window_pane, len: *mut usize) -> *mut u
         let gd = (*s).grid;
         let mut buf = xstrdup(c!("")).as_ptr();
 
-        let line = format!("G {}x{} ({}/{})\n", (*gd).sx, (*gd).sy, (*gd).hsize, (*gd).hlimit);
+        let line = format!(
+            "G {}x{} ({}/{})\n",
+            (*gd).sx,
+            (*gd).sy,
+            (*gd).hsize,
+            (*gd).hlimit
+        );
         buf = cmd_capture_pane_append(buf, len, line.as_bytes().as_ptr(), line.len());
 
         for yy in 0..(*gd).hsize + (*gd).sy {
             let gl = grid_get_line(gd, yy);
-            let p = if yy < (*gd).hsize { "-".to_string() } else { (yy - (*gd).hsize).to_string() };
+            let p = if yy < (*gd).hsize {
+                "-".to_string()
+            } else {
+                (yy - (*gd).hsize).to_string()
+            };
             let od = (*gl).osc133_data;
             let mut line = format!(
                 "\tL {yy} ({p}) flags={}[{:x}] {}/{}",
@@ -235,7 +247,13 @@ unsafe fn cmd_capture_pane_hyperlinks(
             if gc.link == 0 || links.contains(&gc.link) {
                 continue;
             }
-            if !hyperlinks_get((*s).hyperlinks, gc.link, &raw mut uri, null_mut(), null_mut()) {
+            if !hyperlinks_get(
+                (*s).hyperlinks,
+                gc.link,
+                &raw mut uri,
+                null_mut(),
+                null_mut(),
+            ) {
                 continue;
             }
 

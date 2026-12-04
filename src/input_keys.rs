@@ -11,8 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::*;
 use crate::options_::options_get_number_;
+use crate::*;
 
 // Entry in the key tree.
 pub struct input_key_entry {
@@ -52,9 +52,15 @@ const INPUT_KEY_DEFAULTS_LEN: usize = 85;
 static mut INPUT_KEY_DEFAULTS: [input_key_entry; 85] = [
     // Paste keys.
     input_key_entry::new(keyc::KEYC_PASTE_START as u64, c"\x1b[200~"),
-    input_key_entry::new(keyc::KEYC_PASTE_START as u64 | KEYC_IMPLIED_META, c"\x1b[200~"),
+    input_key_entry::new(
+        keyc::KEYC_PASTE_START as u64 | KEYC_IMPLIED_META,
+        c"\x1b[200~",
+    ),
     input_key_entry::new(keyc::KEYC_PASTE_END as u64, c"\x1b[201~"),
-    input_key_entry::new(keyc::KEYC_PASTE_END as u64 | KEYC_IMPLIED_META, c"\x1b[201~"),
+    input_key_entry::new(
+        keyc::KEYC_PASTE_END as u64 | KEYC_IMPLIED_META,
+        c"\x1b[201~",
+    ),
     // Function keys.
     input_key_entry::new(keyc::KEYC_F1 as u64, c"\x1bOP"),
     input_key_entry::new(keyc::KEYC_F2 as u64, c"\x1bOQ"),
@@ -726,7 +732,10 @@ mod tests {
         };
         for ike in defaults {
             let key = ike.key;
-            assert_eq!(key & !(KEYC_MASK_KEY | KEYC_MASK_MODIFIERS | KEYC_MASK_FLAGS), 0);
+            assert_eq!(
+                key & !(KEYC_MASK_KEY | KEYC_MASK_MODIFIERS | KEYC_MASK_FLAGS),
+                0
+            );
             let base = key & KEYC_MASK_KEY;
             assert!(base < 0x80 || KEYC_IS_SPECIAL(base), "key {key:#x}");
             // SAFETY: the result is a NUL terminated string in a static buffer, copied under the lock.

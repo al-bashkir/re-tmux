@@ -84,7 +84,12 @@ pub fn layout_json_leaves(cell: &LayoutJsonCell) -> Vec<LayoutJsonLeaf> {
 }
 
 /// Read a number field that must be in a range.
-fn find_in_range(node: &JsonNode, key: &str, range: std::ops::RangeInclusive<i64>, what: &str) -> Result<i64, String> {
+fn find_in_range(
+    node: &JsonNode,
+    key: &str,
+    range: std::ops::RangeInclusive<i64>,
+    what: &str,
+) -> Result<i64, String> {
     let num = json_find_number(node, key)?;
     if !range.contains(&num) {
         return Err(format!("invalid {what} {num}"));
@@ -98,7 +103,10 @@ fn parse_type(node: &JsonNode) -> Result<layout_type, String> {
         b"p" => Ok(layout_type::LAYOUT_WINDOWPANE),
         b"v" => Ok(layout_type::LAYOUT_TOPBOTTOM),
         b"h" => Ok(layout_type::LAYOUT_LEFTRIGHT),
-        other => Err(format!("unknown cell type \"{}\"", String::from_utf8_lossy(other))),
+        other => Err(format!(
+            "unknown cell type \"{}\"",
+            String::from_utf8_lossy(other)
+        )),
     }
 }
 
@@ -278,7 +286,8 @@ pub fn layout_json_dump(root: &LayoutJsonCell) -> Option<String> {
 mod tests {
     use super::*;
 
-    const SINGLE: &str = r#"{"V":2,"L":{"t":"p","w":80,"h":24,"x":0,"y":0,"a":true,"i":0,"I":"%0"}}"#;
+    const SINGLE: &str =
+        r#"{"V":2,"L":{"t":"p","w":80,"h":24,"x":0,"y":0,"a":true,"i":0,"I":"%0"}}"#;
 
     fn leaf(index: u32) -> LayoutJsonLeaf {
         LayoutJsonLeaf {
@@ -361,10 +370,31 @@ mod tests {
         assert_eq!(root.children.len(), 3);
         let row = &root.children[0];
         assert_eq!(row.type_, layout_type::LAYOUT_LEFTRIGHT);
-        assert_eq!(row.children[0], pane(40, 11, 0, 0, LayoutJsonLeaf { last: Some(1), ..leaf(2) }));
+        assert_eq!(
+            row.children[0],
+            pane(
+                40,
+                11,
+                0,
+                0,
+                LayoutJsonLeaf {
+                    last: Some(1),
+                    ..leaf(2)
+                }
+            )
+        );
         assert_eq!(
             row.children[1],
-            pane(39, 11, 41, 0, LayoutJsonLeaf { active: true, ..leaf(0) })
+            pane(
+                39,
+                11,
+                41,
+                0,
+                LayoutJsonLeaf {
+                    active: true,
+                    ..leaf(0)
+                }
+            )
         );
         assert_eq!(root.children[1], pane(80, 12, 0, 12, leaf(1)));
         // A floating pane, and an "l" next to a "z" is read.
@@ -383,15 +413,25 @@ mod tests {
             )
         );
         let leaves = layout_json_leaves(&root);
-        assert_eq!(leaves.iter().map(|l| l.index).collect::<Vec<_>>(), [2, 0, 1, 3]);
+        assert_eq!(
+            leaves.iter().map(|l| l.index).collect::<Vec<_>>(),
+            [2, 0, 1, 3]
+        );
     }
 
     #[test]
     fn active_wins_over_last_and_the_pane_id_is_ignored() {
-        let root = layout_json_parse(one_pane(r#","i":0,"a":false,"l":3,"I":5"#).as_bytes()).unwrap();
+        let root =
+            layout_json_parse(one_pane(r#","i":0,"a":false,"l":3,"I":5"#).as_bytes()).unwrap();
         assert_eq!(root.leaf, Some(leaf(0)));
         let root = layout_json_parse(one_pane(r#","i":0,"a":true,"l":"x""#).as_bytes()).unwrap();
-        assert_eq!(root.leaf, Some(LayoutJsonLeaf { active: true, ..leaf(0) }));
+        assert_eq!(
+            root.leaf,
+            Some(LayoutJsonLeaf {
+                active: true,
+                ..leaf(0)
+            })
+        );
     }
 
     #[test]
@@ -409,8 +449,14 @@ mod tests {
         assert_eq!(err(r#"{"V":2,"L":[]}"#), "key \"L\" expected an object");
         // The cells are read before the version is looked at.
         assert_eq!(err(r#"{"V":3,"L":{}}"#), "key \"t\" not found");
-        assert_eq!(err(&SINGLE.replace("\"V\":2", "\"V\":1")), "version mismatch");
-        assert_eq!(err(&SINGLE.replace("\"V\":2", "\"V\":-2")), "version mismatch");
+        assert_eq!(
+            err(&SINGLE.replace("\"V\":2", "\"V\":1")),
+            "version mismatch"
+        );
+        assert_eq!(
+            err(&SINGLE.replace("\"V\":2", "\"V\":-2")),
+            "version mismatch"
+        );
     }
 
     #[test]
@@ -425,12 +471,30 @@ mod tests {
         assert_eq!(err(&cell(r#""t":"p","w":10001"#)), "invalid width 10001");
         assert_eq!(err(&cell(r#""t":"p","w":1"#)), "key \"h\" not found");
         assert_eq!(err(&cell(r#""t":"p","w":1,"h":-5"#)), "invalid height -5");
-        assert_eq!(err(&cell(r#""t":"p","w":1,"h":10000"#)), "key \"x\" not found");
-        assert_eq!(err(&cell(r#""t":"p","w":1,"h":1,"x":10001"#)), "invalid x-offset 10001");
-        assert_eq!(err(&cell(r#""t":"p","w":1,"h":1,"x":-10001"#)), "invalid x-offset -10001");
-        assert_eq!(err(&cell(r#""t":"p","w":1,"h":1,"x":-10000"#)), "key \"y\" not found");
-        assert_eq!(err(&cell(r#""t":"p","w":1,"h":1,"x":0,"y":-10001"#)), "invalid y-offset -10001");
-        assert_eq!(err(&cell(r#""t":"p","w":1,"h":1,"x":0,"y":10000"#)), "key \"i\" not found");
+        assert_eq!(
+            err(&cell(r#""t":"p","w":1,"h":10000"#)),
+            "key \"x\" not found"
+        );
+        assert_eq!(
+            err(&cell(r#""t":"p","w":1,"h":1,"x":10001"#)),
+            "invalid x-offset 10001"
+        );
+        assert_eq!(
+            err(&cell(r#""t":"p","w":1,"h":1,"x":-10001"#)),
+            "invalid x-offset -10001"
+        );
+        assert_eq!(
+            err(&cell(r#""t":"p","w":1,"h":1,"x":-10000"#)),
+            "key \"y\" not found"
+        );
+        assert_eq!(
+            err(&cell(r#""t":"p","w":1,"h":1,"x":0,"y":-10001"#)),
+            "invalid y-offset -10001"
+        );
+        assert_eq!(
+            err(&cell(r#""t":"p","w":1,"h":1,"x":0,"y":10000"#)),
+            "key \"i\" not found"
+        );
         let number = "9223372036854775807";
         assert_eq!(
             err(&cell(&format!(r#""t":"p","w":{number},"h":1,"x":0,"y":0"#))),
@@ -441,53 +505,111 @@ mod tests {
     #[test]
     fn pane_field_errors() {
         assert_eq!(err(&one_pane(r#","c":[]"#)), "panes cannot have children");
-        assert_eq!(err(&one_pane(r#","c":1,"i":0"#)), "panes cannot have children");
+        assert_eq!(
+            err(&one_pane(r#","c":1,"i":0"#)),
+            "panes cannot have children"
+        );
         assert_eq!(err(&one_pane(r#","i":-1"#)), "invalid index -1");
-        assert_eq!(err(&one_pane(r#","i":2147483648"#)), "invalid index 2147483648");
+        assert_eq!(
+            err(&one_pane(r#","i":2147483648"#)),
+            "invalid index 2147483648"
+        );
         assert_eq!(err(&one_pane(r#","i":"0""#)), "key \"i\" expected a number");
-        assert_eq!(err(&one_pane(r#","i":0,"a":1"#)), "key \"a\" expected a boolean");
+        assert_eq!(
+            err(&one_pane(r#","i":0,"a":1"#)),
+            "key \"a\" expected a boolean"
+        );
         assert_eq!(err(&one_pane(r#","i":0,"l":-1"#)), "invalid last -1");
-        assert_eq!(err(&one_pane(r#","i":0,"l":2147483648"#)), "invalid last 2147483648");
-        assert_eq!(err(&one_pane(r#","i":0,"z":-1"#)), "invalid floating zindex -1");
-        assert_eq!(err(&one_pane(r#","i":0,"z":2147483647"#)), "invalid floating zindex 2147483647");
-        assert_eq!(err(&one_pane(r#","i":0,"z":true"#)), "key \"z\" expected a number");
+        assert_eq!(
+            err(&one_pane(r#","i":0,"l":2147483648"#)),
+            "invalid last 2147483648"
+        );
+        assert_eq!(
+            err(&one_pane(r#","i":0,"z":-1"#)),
+            "invalid floating zindex -1"
+        );
+        assert_eq!(
+            err(&one_pane(r#","i":0,"z":2147483647"#)),
+            "invalid floating zindex 2147483647"
+        );
+        assert_eq!(
+            err(&one_pane(r#","i":0,"z":true"#)),
+            "key \"z\" expected a number"
+        );
         // The largest values are fine.
-        let root = layout_json_parse(one_pane(r#","i":2147483647,"l":2147483647,"z":2147483646"#).as_bytes());
+        let root = layout_json_parse(
+            one_pane(r#","i":2147483647,"l":2147483647,"z":2147483646"#).as_bytes(),
+        );
         let leaf = root.unwrap().leaf.unwrap();
-        assert_eq!((leaf.index, leaf.last, leaf.zindex), (2147483647, Some(2147483647), Some(2147483646)));
+        assert_eq!(
+            (leaf.index, leaf.last, leaf.zindex),
+            (2147483647, Some(2147483647), Some(2147483646))
+        );
     }
 
     #[test]
     fn node_errors() {
-        let node = |fields: &str| format!(r#"{{"V":2,"L":{{"t":"h","w":80,"h":24,"x":0,"y":0{fields}}}}}"#);
+        let node = |fields: &str| {
+            format!(r#"{{"V":2,"L":{{"t":"h","w":80,"h":24,"x":0,"y":0{fields}}}}}"#)
+        };
         assert_eq!(err(&node("")), "key \"c\" not found");
         assert_eq!(err(&node(r#","c":{}"#)), "key \"c\" expected an array");
-        assert_eq!(err(&node(r#","c":[]"#)), "nodes must have more than one child");
+        assert_eq!(
+            err(&node(r#","c":[]"#)),
+            "nodes must have more than one child"
+        );
         let one = r#"{"t":"p","w":1,"h":1,"x":0,"y":0,"i":0}"#;
-        assert_eq!(err(&node(&format!(r#","c":[{one}]"#))), "nodes must have more than one child");
+        assert_eq!(
+            err(&node(&format!(r#","c":[{one}]"#))),
+            "nodes must have more than one child"
+        );
         // An error in a child cell, also in the second one.
-        assert_eq!(err(&node(&format!(r#","c":[{one},{{}}]"#))), "key \"t\" not found");
-        assert_eq!(err(&node(&format!(r#","c":[{{}},{one}]"#))), "key \"t\" not found");
+        assert_eq!(
+            err(&node(&format!(r#","c":[{one},{{}}]"#))),
+            "key \"t\" not found"
+        );
+        assert_eq!(
+            err(&node(&format!(r#","c":[{{}},{one}]"#))),
+            "key \"t\" not found"
+        );
     }
 
     #[test]
     fn indexes_must_differ() {
         assert!(layout_json_parse(two(r#""i":0"#, r#""i":1"#).as_bytes()).is_ok());
         assert_eq!(err(&two(r#""i":1"#, r#""i":1"#)), "duplicate pane index");
-        assert_eq!(err(&two(r#""i":0,"z":4"#, r#""i":1,"z":4"#)), "duplicate pane z-index");
-        assert_eq!(err(&two(r#""i":0,"l":2"#, r#""i":1,"l":2"#)), "duplicate last pane index");
-        assert_eq!(err(&two(r#""i":0,"l":2,"z":1"#, r#""i":0,"l":2,"z":1"#)), "duplicate pane index");
-        assert_eq!(err(&two(r#""i":0,"l":2,"z":1"#, r#""i":1,"l":2,"z":1"#)), "duplicate pane z-index");
+        assert_eq!(
+            err(&two(r#""i":0,"z":4"#, r#""i":1,"z":4"#)),
+            "duplicate pane z-index"
+        );
+        assert_eq!(
+            err(&two(r#""i":0,"l":2"#, r#""i":1,"l":2"#)),
+            "duplicate last pane index"
+        );
+        assert_eq!(
+            err(&two(r#""i":0,"l":2,"z":1"#, r#""i":0,"l":2,"z":1"#)),
+            "duplicate pane index"
+        );
+        assert_eq!(
+            err(&two(r#""i":0,"l":2,"z":1"#, r#""i":1,"l":2,"z":1"#)),
+            "duplicate pane z-index"
+        );
         // Panes that are not floating, or have no last index, do not clash.
-        assert!(layout_json_parse(two(r#""i":0,"l":3,"z":1"#, r#""i":1,"z":0"#).as_bytes()).is_ok());
+        assert!(
+            layout_json_parse(two(r#""i":0,"l":3,"z":1"#, r#""i":1,"z":0"#).as_bytes()).is_ok()
+        );
         assert!(layout_json_parse(two(r#""i":0,"a":true"#, r#""i":1,"l":0"#).as_bytes()).is_ok());
         // An "l" that is not read for an active pane does not clash.
-        assert!(layout_json_parse(two(r#""i":0,"a":true,"l":1"#, r#""i":1,"l":1"#).as_bytes()).is_ok());
+        assert!(
+            layout_json_parse(two(r#""i":0,"a":true,"l":1"#, r#""i":1,"l":1"#).as_bytes()).is_ok()
+        );
     }
 
     #[test]
     fn one_active_pane_at_most() {
-        assert!(layout_json_parse(two(r#""i":0,"a":true"#, r#""i":1,"a":false"#).as_bytes()).is_ok());
+        assert!(
+            layout_json_parse(two(r#""i":0,"a":true"#, r#""i":1,"a":false"#).as_bytes()).is_ok()
+        );
         assert!(layout_json_parse(two(r#""i":0"#, r#""i":1"#).as_bytes()).is_ok());
         assert_eq!(
             err(&two(r#""i":0,"a":true"#, r#""i":1,"a":true"#)),
@@ -498,22 +620,46 @@ mod tests {
     #[test]
     fn zindex_key_puts_tiled_panes_first() {
         let mut leaves = [
-            LayoutJsonLeaf { zindex: Some(1), ..leaf(0) },
+            LayoutJsonLeaf {
+                zindex: Some(1),
+                ..leaf(0)
+            },
             leaf(1),
-            LayoutJsonLeaf { zindex: Some(3), ..leaf(2) },
-            LayoutJsonLeaf { zindex: Some(0), ..leaf(3) },
+            LayoutJsonLeaf {
+                zindex: Some(3),
+                ..leaf(2)
+            },
+            LayoutJsonLeaf {
+                zindex: Some(0),
+                ..leaf(3)
+            },
         ];
         leaves.sort_by_key(LayoutJsonLeaf::zindex_key);
         assert_eq!(leaves.map(|l| l.index), [1, 2, 0, 3]);
     }
 
     fn id(n: u32, leaf: LayoutJsonLeaf) -> LayoutJsonLeaf {
-        LayoutJsonLeaf { id: Some(n), ..leaf }
+        LayoutJsonLeaf {
+            id: Some(n),
+            ..leaf
+        }
     }
 
     #[test]
     fn writes_a_single_pane() {
-        let root = pane(80, 24, 0, 0, id(0, LayoutJsonLeaf { active: true, ..leaf(0) }));
+        let root = pane(
+            80,
+            24,
+            0,
+            0,
+            id(
+                0,
+                LayoutJsonLeaf {
+                    active: true,
+                    ..leaf(0)
+                },
+            ),
+        );
         assert_eq!(layout_json_dump(&root).as_deref(), Some(SINGLE));
     }
 
@@ -529,8 +675,32 @@ mod tests {
                     80,
                     11,
                     vec![
-                        pane(40, 11, 0, 0, id(7, LayoutJsonLeaf { last: Some(1), ..leaf(2) })),
-                        pane(39, 11, 41, 0, id(3, LayoutJsonLeaf { active: true, ..leaf(0) })),
+                        pane(
+                            40,
+                            11,
+                            0,
+                            0,
+                            id(
+                                7,
+                                LayoutJsonLeaf {
+                                    last: Some(1),
+                                    ..leaf(2)
+                                },
+                            ),
+                        ),
+                        pane(
+                            39,
+                            11,
+                            41,
+                            0,
+                            id(
+                                3,
+                                LayoutJsonLeaf {
+                                    active: true,
+                                    ..leaf(0)
+                                },
+                            ),
+                        ),
                     ],
                 ),
                 // Both "a" and "l" given: only "a" is written.
@@ -580,11 +750,22 @@ mod tests {
         let mut no_leaf = pane(80, 24, 0, 0, leaf(0));
         no_leaf.leaf = None;
         assert_eq!(layout_json_dump(&no_leaf), None);
-        assert_eq!(layout_json_dump(&node(layout_type::LAYOUT_LEFTRIGHT, 80, 24, Vec::new())), None);
+        assert_eq!(
+            layout_json_dump(&node(layout_type::LAYOUT_LEFTRIGHT, 80, 24, Vec::new())),
+            None
+        );
         // A cell that cannot be written spoils the layout, wherever it is.
         let good = pane(40, 24, 0, 0, id(0, leaf(0)));
         let bad = pane(39, 24, 41, 0, leaf(1));
-        assert_eq!(layout_json_dump(&node(layout_type::LAYOUT_LEFTRIGHT, 80, 24, vec![good, bad])), None);
+        assert_eq!(
+            layout_json_dump(&node(
+                layout_type::LAYOUT_LEFTRIGHT,
+                80,
+                24,
+                vec![good, bad]
+            )),
+            None
+        );
     }
 
     #[test]
@@ -594,13 +775,37 @@ mod tests {
             81,
             24,
             vec![
-                pane(40, 24, 0, 0, id(0, LayoutJsonLeaf { last: Some(0), ..leaf(1) })),
+                pane(
+                    40,
+                    24,
+                    0,
+                    0,
+                    id(
+                        0,
+                        LayoutJsonLeaf {
+                            last: Some(0),
+                            ..leaf(1)
+                        },
+                    ),
+                ),
                 node(
                     layout_type::LAYOUT_TOPBOTTOM,
                     40,
                     24,
                     vec![
-                        pane(40, 11, 41, 0, id(2, LayoutJsonLeaf { active: true, ..leaf(0) })),
+                        pane(
+                            40,
+                            11,
+                            41,
+                            0,
+                            id(
+                                2,
+                                LayoutJsonLeaf {
+                                    active: true,
+                                    ..leaf(0)
+                                },
+                            ),
+                        ),
                         pane(
                             40,
                             12,
@@ -622,7 +827,10 @@ mod tests {
         let back = layout_json_parse(text.as_bytes()).unwrap();
         // The pane IDs are not read back.
         assert_eq!(layout_json_dump(&back), None);
-        let ids: Vec<_> = layout_json_leaves(&root).into_iter().map(|l| LayoutJsonLeaf { id: None, ..l }).collect();
+        let ids: Vec<_> = layout_json_leaves(&root)
+            .into_iter()
+            .map(|l| LayoutJsonLeaf { id: None, ..l })
+            .collect();
         assert_eq!(layout_json_leaves(&back), ids);
         assert_eq!(back.children.len(), 2);
         assert_eq!(back.children[1].children[1].leaf.unwrap().zindex, Some(2));

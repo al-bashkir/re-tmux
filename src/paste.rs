@@ -11,8 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::*;
 use crate::options_::*;
+use crate::*;
 
 #[repr(C)]
 pub struct paste_buffer {
@@ -144,7 +144,10 @@ pub unsafe fn paste_get_name(name: Option<&str>) -> *mut paste_buffer {
             return null_mut();
         }
 
-        std::ptr::write(&raw mut (*pbfind.as_mut_ptr()).name, Cow::Borrowed(std::mem::transmute::<&str, &'static str>(name)));
+        std::ptr::write(
+            &raw mut (*pbfind.as_mut_ptr()).name,
+            Cow::Borrowed(std::mem::transmute::<&str, &'static str>(name)),
+        );
         rb_find::<_, discr_name_entry>(&raw mut PASTE_BY_NAME, pbfind.as_ptr())
     }
 }

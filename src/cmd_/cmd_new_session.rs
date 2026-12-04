@@ -13,8 +13,8 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use crate::compat::tree::rb_min;
 use crate::libc::{sscanf, tcgetattr};
-use crate::*;
 use crate::options_::*;
+use crate::*;
 
 const NEW_SESSION_TEMPLATE: *const u8 = c!("#{session_name}:");
 

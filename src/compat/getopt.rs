@@ -106,7 +106,10 @@ pub unsafe fn getopt(nargc: i32, nargv: *const *mut u8, ostr: *const u8) -> Opti
                     }
                     if OPTERR != 0 {
                         let tmp = OPTOPT;
-                        crate::c_eprintln!("retmux: option requires an argument -- {}", tmp as char);
+                        crate::c_eprintln!(
+                            "retmux: option requires an argument -- {}",
+                            tmp as char
+                        );
                     }
                     return Some(b'?');
                 } else {

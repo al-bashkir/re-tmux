@@ -11,8 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::*;
 use crate::options_::*;
+use crate::*;
 
 bitflags::bitflags! {
     #[repr(transparent)]
@@ -181,7 +181,13 @@ unsafe fn popup_reapply_styles(pd: *mut popup_data) {
         let o = (*(*(*s).curw).window).options;
 
         let ft = format_create_defaults(null_mut(), c, s, (*s).curw, null_mut());
-        menu_set_style(o, ft, &raw mut (*pd).defaults, (*pd).style, c!("popup-style"));
+        menu_set_style(
+            o,
+            ft,
+            &raw mut (*pd).defaults,
+            (*pd).style,
+            c!("popup-style"),
+        );
         (*pd).defaults.attr = grid_attr::empty();
         menu_set_style(
             o,
@@ -515,14 +521,8 @@ pub unsafe fn popup_key_cb(c: *mut client, data: *mut c_void, event: *mut key_ev
                             (*m).y.wrapping_sub((*pd).py).wrapping_sub(1),
                         )
                     };
-                    if input_key_get_mouse(
-                        &raw mut (*pd).s,
-                        m,
-                        px,
-                        py,
-                        &raw mut buf,
-                        &raw mut len,
-                    ) == 0
+                    if input_key_get_mouse(&raw mut (*pd).s, m, px, py, &raw mut buf, &raw mut len)
+                        == 0
                     {
                         return 0;
                     }
@@ -620,7 +620,12 @@ pub unsafe fn popup_modify(
             free_((*pd).border_style);
             (*pd).border_style = xstrdup(border_style).as_ptr();
             style_set(sytmp.as_mut_ptr(), &raw const (*pd).border_cell);
-            if style_parse(sytmp.as_mut_ptr(), &raw const (*pd).border_cell, border_style) == 0 {
+            if style_parse(
+                sytmp.as_mut_ptr(),
+                &raw const (*pd).border_cell,
+                border_style,
+            ) == 0
+            {
                 (*pd).border_cell.fg = (*sytmp.as_ptr()).gc.fg;
                 (*pd).border_cell.bg = (*sytmp.as_ptr()).gc.bg;
             }
@@ -807,7 +812,12 @@ pub unsafe fn popup_display(
             popup_free(pd);
             return -1;
         }
-        (*pd).ictx = input_init(null_mut(), job_get_event((*pd).job), &raw mut (*pd).palette, c);
+        (*pd).ictx = input_init(
+            null_mut(),
+            job_get_event((*pd).job),
+            &raw mut (*pd).palette,
+            c,
+        );
 
         server_client_set_overlay(
             c,
@@ -823,4 +833,3 @@ pub unsafe fn popup_display(
         0
     }
 }
-

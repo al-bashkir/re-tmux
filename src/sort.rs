@@ -228,9 +228,7 @@ fn sort_key_binding_cmp(
 ) -> Ordering {
     match order {
         SORT_INDEX => a.key.cmp(&b.key),
-        SORT_MODIFIER => {
-            (a.key & KEYC_MASK_MODIFIERS).cmp(&(b.key & KEYC_MASK_MODIFIERS))
-        }
+        SORT_MODIFIER => (a.key & KEYC_MASK_MODIFIERS).cmp(&(b.key & KEYC_MASK_MODIFIERS)),
         SORT_NAME => cmp_ignore_case(a.table, b.table),
         SORT_ACTIVITY | SORT_CREATION | SORT_ORDER | SORT_SIZE | SORT_Z | SORT_END => {
             Ordering::Equal
@@ -496,7 +494,10 @@ pub unsafe fn sort_get_key_bindings(sort_crit: &sort_criteria) -> Vec<*mut key_b
     unsafe {
         let mut table = key_bindings_first_table();
         while !table.is_null() {
-            l.extend(rb_foreach(&raw mut (*table).key_bindings).map(|bd| key_binding_key_of(bd.as_ptr())));
+            l.extend(
+                rb_foreach(&raw mut (*table).key_bindings)
+                    .map(|bd| key_binding_key_of(bd.as_ptr())),
+            );
             table = key_bindings_next_table(table);
         }
     }
@@ -576,10 +577,30 @@ mod tests {
     #[test]
     fn sort_order_only_reverses() {
         let keys = || vec![buffer("b", 0, 0), buffer("a", 1, 0), buffer("c", 2, 0)];
-        assert_eq!(sorted(keys(), &crit(SORT_ORDER, false), sort_buffer_cmp), [1, 2, 3]);
-        assert_eq!(sorted(keys(), &crit(SORT_ORDER, true), sort_buffer_cmp), [3, 2, 1]);
-        assert_eq!(sorted(vec![buffer("a", 0, 0)], &crit(SORT_ORDER, true), sort_buffer_cmp), [1]);
-        assert!(sorted(Vec::<buffer_key<'_>>::new(), &crit(SORT_NAME, true), sort_buffer_cmp).is_empty());
+        assert_eq!(
+            sorted(keys(), &crit(SORT_ORDER, false), sort_buffer_cmp),
+            [1, 2, 3]
+        );
+        assert_eq!(
+            sorted(keys(), &crit(SORT_ORDER, true), sort_buffer_cmp),
+            [3, 2, 1]
+        );
+        assert_eq!(
+            sorted(
+                vec![buffer("a", 0, 0)],
+                &crit(SORT_ORDER, true),
+                sort_buffer_cmp
+            ),
+            [1]
+        );
+        assert!(
+            sorted(
+                Vec::<buffer_key<'_>>::new(),
+                &crit(SORT_NAME, true),
+                sort_buffer_cmp
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -592,20 +613,49 @@ mod tests {
                 buffer("d", 4, 10),
             ]
         };
-        assert_eq!(sorted(keys(), &crit(SORT_NAME, false), sort_buffer_cmp), [2, 1, 3, 4]);
-        assert_eq!(sorted(keys(), &crit(SORT_NAME, true), sort_buffer_cmp), [4, 3, 1, 2]);
+        assert_eq!(
+            sorted(keys(), &crit(SORT_NAME, false), sort_buffer_cmp),
+            [2, 1, 3, 4]
+        );
+        assert_eq!(
+            sorted(keys(), &crit(SORT_NAME, true), sort_buffer_cmp),
+            [4, 3, 1, 2]
+        );
         // The newest first.
-        assert_eq!(sorted(keys(), &crit(SORT_CREATION, false), sort_buffer_cmp), [4, 3, 2, 1]);
-        assert_eq!(sorted(keys(), &crit(SORT_CREATION, true), sort_buffer_cmp), [1, 2, 3, 4]);
+        assert_eq!(
+            sorted(keys(), &crit(SORT_CREATION, false), sort_buffer_cmp),
+            [4, 3, 2, 1]
+        );
+        assert_eq!(
+            sorted(keys(), &crit(SORT_CREATION, true), sort_buffer_cmp),
+            [1, 2, 3, 4]
+        );
         // The smallest first; the same size by name.
-        assert_eq!(sorted(keys(), &crit(SORT_SIZE, false), sort_buffer_cmp), [1, 4, 3, 2]);
-        assert_eq!(sorted(keys(), &crit(SORT_SIZE, true), sort_buffer_cmp), [2, 3, 4, 1]);
+        assert_eq!(
+            sorted(keys(), &crit(SORT_SIZE, false), sort_buffer_cmp),
+            [1, 4, 3, 2]
+        );
+        assert_eq!(
+            sorted(keys(), &crit(SORT_SIZE, true), sort_buffer_cmp),
+            [2, 3, 4, 1]
+        );
         // An order which buffers do not have is by name.
-        assert_eq!(sorted(keys(), &crit(SORT_ACTIVITY, false), sort_buffer_cmp), [2, 1, 3, 4]);
-        assert_eq!(sorted(keys(), &crit(SORT_INDEX, false), sort_buffer_cmp), [2, 1, 3, 4]);
+        assert_eq!(
+            sorted(keys(), &crit(SORT_ACTIVITY, false), sort_buffer_cmp),
+            [2, 1, 3, 4]
+        );
+        assert_eq!(
+            sorted(keys(), &crit(SORT_INDEX, false), sort_buffer_cmp),
+            [2, 1, 3, 4]
+        );
     }
 
-    fn client<'a>(name: Option<&'a str>, size: (u32, u32), creation: i64, activity: i64) -> client_key<'a> {
+    fn client<'a>(
+        name: Option<&'a str>,
+        size: (u32, u32),
+        creation: i64,
+        activity: i64,
+    ) -> client_key<'a> {
         client_key {
             name: name.map(str::as_bytes),
             sx: size.0,
@@ -627,19 +677,45 @@ mod tests {
             ]
         };
         // No name sorts first.
-        assert_eq!(sorted(keys(), &crit(SORT_NAME, false), sort_client_cmp), [5, 2, 1, 3, 4]);
-        assert_eq!(sorted(keys(), &crit(SORT_NAME, true), sort_client_cmp), [4, 3, 1, 2, 5]);
+        assert_eq!(
+            sorted(keys(), &crit(SORT_NAME, false), sort_client_cmp),
+            [5, 2, 1, 3, 4]
+        );
+        assert_eq!(
+            sorted(keys(), &crit(SORT_NAME, true), sort_client_cmp),
+            [4, 3, 1, 2, 5]
+        );
         // Width, then height, then name.
-        assert_eq!(sorted(keys(), &crit(SORT_SIZE, false), sort_client_cmp), [5, 3, 1, 4, 2]);
+        assert_eq!(
+            sorted(keys(), &crit(SORT_SIZE, false), sort_client_cmp),
+            [5, 3, 1, 4, 2]
+        );
         // The oldest first, then by name.
-        assert_eq!(sorted(keys(), &crit(SORT_CREATION, false), sort_client_cmp), [2, 3, 4, 1, 5]);
-        assert_eq!(sorted(keys(), &crit(SORT_CREATION, true), sort_client_cmp), [5, 1, 4, 3, 2]);
+        assert_eq!(
+            sorted(keys(), &crit(SORT_CREATION, false), sort_client_cmp),
+            [2, 3, 4, 1, 5]
+        );
+        assert_eq!(
+            sorted(keys(), &crit(SORT_CREATION, true), sort_client_cmp),
+            [5, 1, 4, 3, 2]
+        );
         // The most recent first, then by name.
-        assert_eq!(sorted(keys(), &crit(SORT_ACTIVITY, false), sort_client_cmp), [2, 3, 4, 1, 5]);
-        assert_eq!(sorted(keys(), &crit(SORT_INDEX, false), sort_client_cmp), [5, 2, 1, 3, 4]);
+        assert_eq!(
+            sorted(keys(), &crit(SORT_ACTIVITY, false), sort_client_cmp),
+            [2, 3, 4, 1, 5]
+        );
+        assert_eq!(
+            sorted(keys(), &crit(SORT_INDEX, false), sort_client_cmp),
+            [5, 2, 1, 3, 4]
+        );
     }
 
-    fn session<'a>(id: u32, name: &'a str, creation: (i64, i64), activity: (i64, i64)) -> session_key<'a> {
+    fn session<'a>(
+        id: u32,
+        name: &'a str,
+        creation: (i64, i64),
+        activity: (i64, i64),
+    ) -> session_key<'a> {
         session_key {
             id,
             name: name.as_bytes(),
@@ -657,19 +733,49 @@ mod tests {
                 session(2, "a", (4, 9), (9, 5)),
             ]
         };
-        assert_eq!(sorted(keys(), &crit(SORT_INDEX, false), sort_session_cmp), [2, 3, 1]);
-        assert_eq!(sorted(keys(), &crit(SORT_INDEX, true), sort_session_cmp), [1, 3, 2]);
-        assert_eq!(sorted(keys(), &crit(SORT_NAME, false), sort_session_cmp), [3, 1, 2]);
+        assert_eq!(
+            sorted(keys(), &crit(SORT_INDEX, false), sort_session_cmp),
+            [2, 3, 1]
+        );
+        assert_eq!(
+            sorted(keys(), &crit(SORT_INDEX, true), sort_session_cmp),
+            [1, 3, 2]
+        );
+        assert_eq!(
+            sorted(keys(), &crit(SORT_NAME, false), sort_session_cmp),
+            [3, 1, 2]
+        );
         // The microseconds count; the same time is by name.
-        assert_eq!(sorted(keys(), &crit(SORT_CREATION, false), sort_session_cmp), [3, 1, 2]);
-        assert_eq!(sorted(keys(), &crit(SORT_CREATION, true), sort_session_cmp), [2, 1, 3]);
-        assert_eq!(sorted(keys(), &crit(SORT_ACTIVITY, false), sort_session_cmp), [3, 2, 1]);
-        assert_eq!(sorted(keys(), &crit(SORT_ACTIVITY, true), sort_session_cmp), [1, 2, 3]);
+        assert_eq!(
+            sorted(keys(), &crit(SORT_CREATION, false), sort_session_cmp),
+            [3, 1, 2]
+        );
+        assert_eq!(
+            sorted(keys(), &crit(SORT_CREATION, true), sort_session_cmp),
+            [2, 1, 3]
+        );
+        assert_eq!(
+            sorted(keys(), &crit(SORT_ACTIVITY, false), sort_session_cmp),
+            [3, 2, 1]
+        );
+        assert_eq!(
+            sorted(keys(), &crit(SORT_ACTIVITY, true), sort_session_cmp),
+            [1, 2, 3]
+        );
         // Sessions have no size: it is by name.
-        assert_eq!(sorted(keys(), &crit(SORT_SIZE, false), sort_session_cmp), [3, 1, 2]);
+        assert_eq!(
+            sorted(keys(), &crit(SORT_SIZE, false), sort_session_cmp),
+            [3, 1, 2]
+        );
     }
 
-    fn pane<'a>(id: u32, active_point: u32, index: u32, size: (u32, u32), title: &'a str) -> pane_key<'a> {
+    fn pane<'a>(
+        id: u32,
+        active_point: u32,
+        index: u32,
+        size: (u32, u32),
+        title: &'a str,
+    ) -> pane_key<'a> {
         pane_key {
             id,
             active_point,
@@ -691,22 +797,58 @@ mod tests {
                 pane(6, 1, 2, (40, 20), "apple"),
             ]
         };
-        assert_eq!(sorted(keys(), &crit(SORT_CREATION, false), sort_pane_cmp), [2, 3, 1]);
-        assert_eq!(sorted(keys(), &crit(SORT_CREATION, true), sort_pane_cmp), [1, 3, 2]);
+        assert_eq!(
+            sorted(keys(), &crit(SORT_CREATION, false), sort_pane_cmp),
+            [2, 3, 1]
+        );
+        assert_eq!(
+            sorted(keys(), &crit(SORT_CREATION, true), sort_pane_cmp),
+            [1, 3, 2]
+        );
         // The same active point is by title.
-        assert_eq!(sorted(keys(), &crit(SORT_ACTIVITY, false), sort_pane_cmp), [3, 2, 1]);
-        assert_eq!(sorted(keys(), &crit(SORT_ACTIVITY, true), sort_pane_cmp), [1, 2, 3]);
-        assert_eq!(sorted(keys(), &crit(SORT_INDEX, false), sort_pane_cmp), [1, 2, 3]);
-        assert_eq!(sorted(keys(), &crit(SORT_INDEX, true), sort_pane_cmp), [3, 2, 1]);
+        assert_eq!(
+            sorted(keys(), &crit(SORT_ACTIVITY, false), sort_pane_cmp),
+            [3, 2, 1]
+        );
+        assert_eq!(
+            sorted(keys(), &crit(SORT_ACTIVITY, true), sort_pane_cmp),
+            [1, 2, 3]
+        );
+        assert_eq!(
+            sorted(keys(), &crit(SORT_INDEX, false), sort_pane_cmp),
+            [1, 2, 3]
+        );
+        assert_eq!(
+            sorted(keys(), &crit(SORT_INDEX, true), sort_pane_cmp),
+            [3, 2, 1]
+        );
         // The same title stays in the order of the window, also if reversed.
-        assert_eq!(sorted(keys(), &crit(SORT_NAME, false), sort_pane_cmp), [2, 3, 1]);
-        assert_eq!(sorted(keys(), &crit(SORT_NAME, true), sort_pane_cmp), [1, 2, 3]);
+        assert_eq!(
+            sorted(keys(), &crit(SORT_NAME, false), sort_pane_cmp),
+            [2, 3, 1]
+        );
+        assert_eq!(
+            sorted(keys(), &crit(SORT_NAME, true), sort_pane_cmp),
+            [1, 2, 3]
+        );
         // The number of cells: 720, 640, 800.
-        assert_eq!(sorted(keys(), &crit(SORT_SIZE, false), sort_pane_cmp), [2, 1, 3]);
-        assert_eq!(sorted(keys(), &crit(SORT_SIZE, true), sort_pane_cmp), [3, 1, 2]);
+        assert_eq!(
+            sorted(keys(), &crit(SORT_SIZE, false), sort_pane_cmp),
+            [2, 1, 3]
+        );
+        assert_eq!(
+            sorted(keys(), &crit(SORT_SIZE, true), sort_pane_cmp),
+            [3, 1, 2]
+        );
         // The front pane (the smallest place) first.
-        assert_eq!(sorted(keys(), &crit(SORT_Z, false), sort_pane_cmp), [3, 2, 1]);
-        assert_eq!(sorted(keys(), &crit(SORT_Z, true), sort_pane_cmp), [1, 2, 3]);
+        assert_eq!(
+            sorted(keys(), &crit(SORT_Z, false), sort_pane_cmp),
+            [3, 2, 1]
+        );
+        assert_eq!(
+            sorted(keys(), &crit(SORT_Z, true), sort_pane_cmp),
+            [1, 2, 3]
+        );
     }
 
     #[test]
@@ -744,26 +886,62 @@ mod tests {
             ]
         };
         // The oldest first (the microseconds count), the same time by name.
-        assert_eq!(sorted(keys(), &crit(SORT_CREATION, false), sort_winlink_cmp), [2, 4, 1, 3]);
-        assert_eq!(sorted(keys(), &crit(SORT_CREATION, true), sort_winlink_cmp), [3, 1, 4, 2]);
+        assert_eq!(
+            sorted(keys(), &crit(SORT_CREATION, false), sort_winlink_cmp),
+            [2, 4, 1, 3]
+        );
+        assert_eq!(
+            sorted(keys(), &crit(SORT_CREATION, true), sort_winlink_cmp),
+            [3, 1, 4, 2]
+        );
         // The smallest first, the same size by name.
-        assert_eq!(sorted(keys(), &crit(SORT_SIZE, false), sort_winlink_cmp), [2, 3, 1, 4]);
-        assert_eq!(sorted(keys(), &crit(SORT_SIZE, true), sort_winlink_cmp), [4, 1, 3, 2]);
+        assert_eq!(
+            sorted(keys(), &crit(SORT_SIZE, false), sort_winlink_cmp),
+            [2, 3, 1, 4]
+        );
+        assert_eq!(
+            sorted(keys(), &crit(SORT_SIZE, true), sort_winlink_cmp),
+            [4, 1, 3, 2]
+        );
     }
 
     #[test]
     fn winlinks_by_index_name_and_activity() {
         let keys = || vec![winlink(2, "b", 1), winlink(0, "c", 3), winlink(1, "a", 1)];
-        assert_eq!(sorted(keys(), &crit(SORT_INDEX, false), sort_winlink_cmp), [2, 3, 1]);
-        assert_eq!(sorted(keys(), &crit(SORT_INDEX, true), sort_winlink_cmp), [1, 3, 2]);
-        assert_eq!(sorted(keys(), &crit(SORT_NAME, false), sort_winlink_cmp), [3, 1, 2]);
-        assert_eq!(sorted(keys(), &crit(SORT_NAME, true), sort_winlink_cmp), [2, 1, 3]);
+        assert_eq!(
+            sorted(keys(), &crit(SORT_INDEX, false), sort_winlink_cmp),
+            [2, 3, 1]
+        );
+        assert_eq!(
+            sorted(keys(), &crit(SORT_INDEX, true), sort_winlink_cmp),
+            [1, 3, 2]
+        );
+        assert_eq!(
+            sorted(keys(), &crit(SORT_NAME, false), sort_winlink_cmp),
+            [3, 1, 2]
+        );
+        assert_eq!(
+            sorted(keys(), &crit(SORT_NAME, true), sort_winlink_cmp),
+            [2, 1, 3]
+        );
         // The most recent first, the same time by name.
-        assert_eq!(sorted(keys(), &crit(SORT_ACTIVITY, false), sort_winlink_cmp), [2, 3, 1]);
-        assert_eq!(sorted(keys(), &crit(SORT_ACTIVITY, true), sort_winlink_cmp), [1, 3, 2]);
+        assert_eq!(
+            sorted(keys(), &crit(SORT_ACTIVITY, false), sort_winlink_cmp),
+            [2, 3, 1]
+        );
+        assert_eq!(
+            sorted(keys(), &crit(SORT_ACTIVITY, true), sort_winlink_cmp),
+            [1, 3, 2]
+        );
         // The same creation time and size: by name.
-        assert_eq!(sorted(keys(), &crit(SORT_CREATION, false), sort_winlink_cmp), [3, 1, 2]);
-        assert_eq!(sorted(keys(), &crit(SORT_SIZE, false), sort_winlink_cmp), [3, 1, 2]);
+        assert_eq!(
+            sorted(keys(), &crit(SORT_CREATION, false), sort_winlink_cmp),
+            [3, 1, 2]
+        );
+        assert_eq!(
+            sorted(keys(), &crit(SORT_SIZE, false), sort_winlink_cmp),
+            [3, 1, 2]
+        );
     }
 
     fn binding<'a>(key: key_code, table: &'a str) -> key_binding_key<'a> {
@@ -787,17 +965,41 @@ mod tests {
             ]
         };
         // By the key code, the same key by the table name without case.
-        assert_eq!(sorted(keys(), &crit(SORT_INDEX, false), sort_key_binding_cmp), [5, 3, 1, 2, 4]);
-        assert_eq!(sorted(keys(), &crit(SORT_INDEX, true), sort_key_binding_cmp), [4, 2, 1, 3, 5]);
+        assert_eq!(
+            sorted(keys(), &crit(SORT_INDEX, false), sort_key_binding_cmp),
+            [5, 3, 1, 2, 4]
+        );
+        assert_eq!(
+            sorted(keys(), &crit(SORT_INDEX, true), sort_key_binding_cmp),
+            [4, 2, 1, 3, 5]
+        );
         // By the modifiers, then the table, then the key.
-        assert_eq!(sorted(keys(), &crit(SORT_MODIFIER, false), sort_key_binding_cmp), [5, 1, 3, 2, 4]);
-        assert_eq!(sorted(keys(), &crit(SORT_MODIFIER, true), sort_key_binding_cmp), [4, 2, 3, 1, 5]);
+        assert_eq!(
+            sorted(keys(), &crit(SORT_MODIFIER, false), sort_key_binding_cmp),
+            [5, 1, 3, 2, 4]
+        );
+        assert_eq!(
+            sorted(keys(), &crit(SORT_MODIFIER, true), sort_key_binding_cmp),
+            [4, 2, 3, 1, 5]
+        );
         // By the table (tt before Tu), then the key.
-        assert_eq!(sorted(keys(), &crit(SORT_NAME, false), sort_key_binding_cmp), [5, 1, 4, 3, 2]);
-        assert_eq!(sorted(keys(), &crit(SORT_NAME, true), sort_key_binding_cmp), [2, 3, 4, 1, 5]);
+        assert_eq!(
+            sorted(keys(), &crit(SORT_NAME, false), sort_key_binding_cmp),
+            [5, 1, 4, 3, 2]
+        );
+        assert_eq!(
+            sorted(keys(), &crit(SORT_NAME, true), sort_key_binding_cmp),
+            [2, 3, 4, 1, 5]
+        );
         // An order which a key binding does not have is by table, then key.
-        assert_eq!(sorted(keys(), &crit(SORT_SIZE, false), sort_key_binding_cmp), [5, 1, 4, 3, 2]);
-        assert_eq!(sorted(keys(), &crit(SORT_ACTIVITY, false), sort_key_binding_cmp), [5, 1, 4, 3, 2]);
+        assert_eq!(
+            sorted(keys(), &crit(SORT_SIZE, false), sort_key_binding_cmp),
+            [5, 1, 4, 3, 2]
+        );
+        assert_eq!(
+            sorted(keys(), &crit(SORT_ACTIVITY, false), sort_key_binding_cmp),
+            [5, 1, 4, 3, 2]
+        );
     }
 
     #[test]

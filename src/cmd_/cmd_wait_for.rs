@@ -316,7 +316,11 @@ unsafe fn cmd_wait_for_event_wake(item: *mut cmdq_item, name: &str, args: *mut a
             return cmd_retval::CMD_RETURN_NORMAL;
         }
 
-        cmdq_error!(item, "waiter {} not found", String::from_utf8_lossy(client_name));
+        cmdq_error!(
+            item,
+            "waiter {} not found",
+            String::from_utf8_lossy(client_name)
+        );
     }
     cmd_retval::CMD_RETURN_ERROR
 }

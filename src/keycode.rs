@@ -138,11 +138,7 @@ pub const fn KEYC_SHIFT_TYPE(t: key_code_type) -> key_code {
 /// Build a mouse key from the type, the button and the location.
 #[expect(non_snake_case)]
 #[inline]
-pub const fn KEYC_MAKE_MOUSE_KEY(
-    t: key_code_type,
-    b: u32,
-    l: key_code_mouse_location,
-) -> key_code {
+pub const fn KEYC_MAKE_MOUSE_KEY(t: key_code_type, b: u32, l: key_code_mouse_location) -> key_code {
     KEYC_SHIFT_TYPE(t)
         | ((b as key_code) << KEYC_MOUSE_BUTTON_SHIFT)
         | ((l as key_code) << KEYC_MOUSE_LOCATION_SHIFT)
@@ -353,17 +349,16 @@ mod tests {
 
     #[test]
     fn masks_do_not_overlap_and_cover_the_key() {
-        let masks = [
-            KEYC_MASK_KEY,
-            KEYC_MASK_MODIFIERS,
-            KEYC_MASK_FLAGS,
-        ];
+        let masks = [KEYC_MASK_KEY, KEYC_MASK_MODIFIERS, KEYC_MASK_FLAGS];
         for (i, a) in masks.iter().enumerate() {
             for b in &masks[i + 1..] {
                 assert_eq!(a & b, 0);
             }
         }
-        assert_eq!(KEYC_MASK_KEY | KEYC_MASK_MODIFIERS | KEYC_MASK_FLAGS, 0x00ff_ffff_ffff_ffff);
+        assert_eq!(
+            KEYC_MASK_KEY | KEYC_MASK_MODIFIERS | KEYC_MASK_FLAGS,
+            0x00ff_ffff_ffff_ffff
+        );
         assert_eq!(KEYC_MASK_TYPE & KEYC_MASK_MODIFIERS, 0);
         assert_eq!(KEYC_MASK_TYPE & KEYC_MASK_KEY, KEYC_MASK_TYPE);
         for m in [KEYC_META, KEYC_CTRL, KEYC_SHIFT] {
@@ -427,8 +422,14 @@ mod tests {
         for (key, l) in [
             (KEYC_MOUSEMOVE_PANE, loc::KEYC_MOUSE_LOCATION_PANE),
             (KEYC_MOUSEMOVE_STATUS, loc::KEYC_MOUSE_LOCATION_STATUS),
-            (KEYC_MOUSEMOVE_STATUS_LEFT, loc::KEYC_MOUSE_LOCATION_STATUS_LEFT),
-            (KEYC_MOUSEMOVE_STATUS_RIGHT, loc::KEYC_MOUSE_LOCATION_STATUS_RIGHT),
+            (
+                KEYC_MOUSEMOVE_STATUS_LEFT,
+                loc::KEYC_MOUSE_LOCATION_STATUS_LEFT,
+            ),
+            (
+                KEYC_MOUSEMOVE_STATUS_RIGHT,
+                loc::KEYC_MOUSE_LOCATION_STATUS_RIGHT,
+            ),
             (KEYC_MOUSEMOVE_BORDER, loc::KEYC_MOUSE_LOCATION_BORDER),
         ] {
             assert_eq!(key, (3u64 << 32) | l as u64);

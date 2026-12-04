@@ -60,13 +60,7 @@ unsafe fn cmd_load_buffer_done(
             let copy = xmalloc(bsize).as_ptr();
             memcpy_(copy, bdata as _, bsize);
             let mut cause = null_mut();
-            if paste_set(
-                copy as _,
-                bsize,
-                cstr_bytes((*cdata).name),
-                &raw mut cause,
-            ) != 0
-            {
+            if paste_set(copy as _, bsize, cstr_bytes((*cdata).name), &raw mut cause) != 0 {
                 cmdq_error_bytes(item, cstr_bytes(cause).unwrap_or_default());
                 free_(cause);
                 free_(copy);

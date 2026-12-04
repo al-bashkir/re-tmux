@@ -37,7 +37,13 @@ pub unsafe fn cmd_refresh_client_update_subscription(tc: *mut client, value: *co
         let (Ok(name), Ok(format)) = (CString::new(name), CString::new(format)) else {
             return;
         };
-        control_add_sub(tc, name.as_ptr().cast_mut().cast(), type_, id, format.as_ptr().cast());
+        control_add_sub(
+            tc,
+            name.as_ptr().cast_mut().cast(),
+            type_,
+            id,
+            format.as_ptr().cast(),
+        );
     }
 }
 
@@ -179,8 +185,14 @@ pub unsafe fn cmd_refresh_report(tty: *mut tty, value: *const u8) {
 
             let mut fg = (*wp).control_fg;
             let mut bg = (*wp).control_bg;
-            if tty_keys_colours(tty, split, strlen(split), &raw mut size, &raw mut fg, &raw mut bg)
-                == 0
+            if tty_keys_colours(
+                tty,
+                split,
+                strlen(split),
+                &raw mut size,
+                &raw mut fg,
+                &raw mut bg,
+            ) == 0
             {
                 if bg != (*wp).control_bg {
                     (*wp).flags |= window_pane_flags::PANE_THEMECHANGED;
@@ -264,7 +276,7 @@ pub unsafe fn cmd_refresh_client_exec(self_: *mut cmd, item: *mut cmdq_item) -> 
 
             if args_has(args, 'F') {
                 server_client_set_flags(tc, args_get(args, b'F'));
-            } /* -F is an alias for -f */
+            } // -F is an alias for -f
             if args_has(args, 'f') {
                 server_client_set_flags(tc, args_get(args, b'f'));
             }
