@@ -3,7 +3,6 @@
 //! A table holds raw pointers: the allocation and the free of the objects stay with the code that
 //! owns them. `insert` runs where the object is linked, `close` where it is unlinked and `remove`
 //! right before the free.
-#[cfg(debug_assertions)]
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -33,22 +32,24 @@ pub enum Life {
 }
 
 /// Objects by ID, in ID order. No method calls other code while the `RefCell` is borrowed.
+///
+/// Every build counts the active `with` and `with_mut` scopes of a table and panics on a nested
+/// call that would give two references to one object, and on `close` or `remove` inside a scope.
+/// `find`, `get` and the cursors are not checked. Code inside `f` that reaches the object through
+/// a raw pointer is not seen either: that is the duty of the caller (see `with` and `with_mut`).
 pub struct Table<K, T> {
     map: RefCell<BTreeMap<K, (NonNull<T>, Life)>>,
-    /// Debug builds only: -1 while a `with_mut` is active, else the number of active `with`.
-    #[cfg(debug_assertions)]
+    /// -1 while a `with_mut` is active, else the number of active `with`.
     borrows: Cell<isize>,
 }
 
-/// Debug builds only: undoes the change of `Table::borrows` on drop, also when `f` panics.
-#[cfg(debug_assertions)]
+/// Undoes the change of `Table::borrows` on drop, also when `f` panics.
 struct BorrowGuard<'a> {
     borrows: &'a Cell<isize>,
     /// What `borrow_guard` added to the counter: 1 for `with`, -1 for `with_mut`.
     delta: isize,
 }
 
-#[cfg(debug_assertions)]
 impl Drop for BorrowGuard<'_> {
     fn drop(&mut self) {
         self.borrows.set(self.borrows.get() - self.delta);
@@ -59,13 +60,11 @@ impl<K: Ord + Copy, T> Table<K, T> {
     pub const fn new() -> Self {
         Self {
             map: RefCell::new(BTreeMap::new()),
-            #[cfg(debug_assertions)]
             borrows: Cell::new(0),
         }
     }
 
-    /// Debug builds only: panic if a `with_mut` is active (`with`) or any scope is (`with_mut`).
-    #[cfg(debug_assertions)]
+    /// Panic if a `with_mut` is active (`with`) or any scope is (`with_mut`).
     fn borrow_guard(&self, mutable: bool) -> BorrowGuard<'_> {
         let n = self.borrows.get();
         if mutable {
@@ -84,26 +83,24 @@ impl<K: Ord + Copy, T> Table<K, T> {
     /// Add a live entry.
     ///
     /// # Safety
-    /// `ptr` points to an initialized `T` and stays valid until `remove(id)` returns. The owner of
-    /// the object keeps to the scope rule of `with` and `with_mut`.
+    /// `ptr` points to a `T` that is initialized before any `with` or `with_mut` on this ID, and
+    /// stays valid until `remove(id)` returns.
     pub unsafe fn insert(&self, id: K, ptr: NonNull<T>) {
         let old = self.map.borrow_mut().insert(id, (ptr, Life::Live));
         debug_assert!(old.is_none(), "ID inserted twice");
     }
 
-    /// Mark the entry closed: `find` and the iteration skip it, `get` still sees it. Debug builds
-    /// panic while any `with` or `with_mut` of this table runs.
+    /// Mark the entry closed: `find` and the iteration skip it, `get` still sees it. Every build
+    /// panics while any `with` or `with_mut` of this table runs.
     pub fn close(&self, id: K) {
-        #[cfg(debug_assertions)]
         assert_eq!(self.borrows.get(), 0, "close: a with or with_mut is active");
         if let Some(e) = self.map.borrow_mut().get_mut(&id) {
             e.1 = Life::Closed;
         }
     }
 
-    /// Debug builds panic while any `with` or `with_mut` of this table runs.
+    /// Every build panics while any `with` or `with_mut` of this table runs.
     pub fn remove(&self, id: K) -> Option<NonNull<T>> {
-        #[cfg(debug_assertions)]
         assert_eq!(
             self.borrows.get(),
             0,
@@ -112,42 +109,42 @@ impl<K: Ord + Copy, T> Table<K, T> {
         self.map.borrow_mut().remove(&id).map(|e| e.0)
     }
 
-    /// Run `f` on the live object with this ID. The map is not borrowed while `f` runs. While `f`
-    /// runs, no code may write this object through a raw pointer or another reference, and no
-    /// `with_mut` on it may run. Debug builds panic on a `with_mut` of this table (any ID).
+    /// Run `f` on the live object with this ID. The map is not borrowed while `f` runs. Every
+    /// build panics on a `with_mut`, and on a `close` or `remove`, of this table (any ID) while
+    /// `f` runs. While `f` runs, no code may write this object through a raw pointer: that is
+    /// the duty of the caller, no check sees it.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "used when rewritten code reads an object by ID")
     )]
     pub fn with<R>(&self, id: K, f: impl FnOnce(&T) -> R) -> Option<R> {
         // The guard comes first: a nested call panics whatever the data is.
-        #[cfg(debug_assertions)]
         let _guard = self.borrow_guard(false);
         let p = self.find(id)?;
         // SAFETY: the entry is live, so `insert` promised a valid `T` until `remove`, and the old
-        // code owns the allocation. The debug guard rejects a `with_mut` of this table while this
-        // shared borrow lives. In release builds this rests on the caller duty alone: no write
-        // through a raw pointer or another reference while `f` runs.
+        // code owns the allocation. The guard rejects a `with_mut` of this table while this
+        // shared borrow lives, so safe code cannot make a mutable reference to it. A write
+        // through a raw pointer while `f` runs is the caller duty.
         Some(f(unsafe { p.as_ref() }))
     }
 
     /// Run `f` on the live object with this ID, with a mutable reference. The map is not borrowed
-    /// while `f` runs. While `f` runs, no code may read or write this object through a raw pointer
-    /// or a reference made before the call. Debug builds panic only on a `with` or `with_mut` of
-    /// this table (any ID); `find`, `get` and the cursors are not checked.
+    /// while `f` runs. Every build panics on a `with` or `with_mut` of this table (any ID) while
+    /// `f` runs, and on a `close` or `remove` of it. While `f` runs, no code may read or write
+    /// this object through a raw pointer: that is the duty of the caller, no check sees it.
+    /// `find`, `get` and the cursors are not checked.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "used when rewritten code changes an object by ID")
     )]
     pub fn with_mut<R>(&self, id: K, f: impl FnOnce(&mut T) -> R) -> Option<R> {
         // The guard comes first: a nested call panics whatever the data is.
-        #[cfg(debug_assertions)]
         let _guard = self.borrow_guard(true);
         let mut p = self.find(id)?;
         // SAFETY: the entry is live, so `insert` promised a valid `T` until `remove`, and the old
-        // code owns the allocation. The debug guard rejects any `with` or `with_mut` of this table
-        // while this borrow lives. In release builds this rests on the caller duty alone: no read
-        // or write through a raw pointer or an older reference while `f` runs.
+        // code owns the allocation. The guard rejects any `with` or `with_mut` of this table while
+        // this borrow lives, so safe code cannot make a second reference to it. A read or write
+        // through a raw pointer while `f` runs is the caller duty.
         Some(f(unsafe { p.as_mut() }))
     }
 
@@ -290,8 +287,8 @@ pub fn all_clients() -> impl Iterator<Item = NonNull<client>> {
 /// Add a session to the table and to the name index.
 ///
 /// # Safety
-/// `s` points to an initialized `session` and stays valid until `remove_session(id)` returns. The
-/// owner of the session keeps to the scope rule of `Table::with` and `Table::with_mut`.
+/// `s` points to a `session` that is initialized before any `with` or `with_mut` on this ID, and
+/// stays valid until `remove_session(id)` returns.
 pub unsafe fn insert_session(id: SessionId, name: &str, s: NonNull<session>) {
     with_state(|st| {
         // SAFETY: the caller keeps the promise of this function.
@@ -315,7 +312,8 @@ pub fn remove_session(id: SessionId) -> Option<NonNull<session>> {
     with_state(|st| st.sessions.remove(id))
 }
 
-/// Change the name of a live session in the name index.
+/// Change the name of a live session in the name index. Change the name of a session only through
+/// this function, or the name index goes stale.
 pub fn rename_session(id: SessionId, old: &str, new: &str) {
     with_state(|st| {
         let mut names = st.session_names.borrow_mut();
@@ -336,7 +334,8 @@ pub fn find_session_by_name(name: &str) -> Option<NonNull<session>> {
 
 /// All live sessions in name order. A cursor like `all_windows`: it keeps the name of the last
 /// session and asks for the first live name after it, so a loop body can close or remove the
-/// current session or the next one.
+/// current session or the next one. A loop body that renames a session may skip or repeat
+/// sessions, because the cursor keeps the last name.
 pub fn all_sessions() -> impl Iterator<Item = NonNull<session>> {
     let mut cur: Option<Rc<str>> = None;
     std::iter::from_fn(move || {
@@ -465,6 +464,7 @@ mod tests {
         assert_eq!(out, [1, 2, 4, 5]);
     }
 
+    // `insert` checks this with `debug_assert!`.
     #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "ID inserted twice")]
@@ -504,37 +504,33 @@ mod tests {
         assert_eq!(t.with_mut(WindowId(1), |x| *x), Some(7));
     }
 
-    #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "with_mut: table already borrowed")]
-    fn nested_with_mut_panics_in_debug() {
+    fn nested_with_mut_panics() {
         let mut v = 7u32;
         let t = Table::<WindowId, u32>::new();
         insert_ref(&t, WindowId(1), &mut v);
         t.with_mut(WindowId(1), |_| t.with_mut(WindowId(1), |_| ()));
     }
 
-    #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "with: table borrowed by with_mut")]
-    fn with_inside_with_mut_panics_in_debug() {
+    fn with_inside_with_mut_panics() {
         let mut v = 7u32;
         let t = Table::<WindowId, u32>::new();
         insert_ref(&t, WindowId(1), &mut v);
         t.with_mut(WindowId(1), |_| t.with(WindowId(1), |_| ()));
     }
 
-    #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "close: a with or with_mut is active")]
-    fn close_inside_with_mut_panics_in_debug() {
+    fn close_inside_with_mut_panics() {
         let mut v = 7u32;
         let t = Table::<WindowId, u32>::new();
         insert_ref(&t, WindowId(1), &mut v);
         t.with_mut(WindowId(1), |_| t.close(WindowId(1)));
     }
 
-    #[cfg(debug_assertions)]
     #[test]
     fn guard_restores_counter_after_panic() {
         let mut v = 7u32;
@@ -547,20 +543,18 @@ mod tests {
         assert_eq!(t.with_mut(WindowId(1), |x| *x), Some(7));
     }
 
-    #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "with_mut: table already borrowed")]
-    fn with_mut_inside_with_panics_in_debug() {
+    fn with_mut_inside_with_panics() {
         let mut v = 7u32;
         let t = Table::<WindowId, u32>::new();
         insert_ref(&t, WindowId(1), &mut v);
         t.with(WindowId(1), |_| t.with_mut(WindowId(1), |_| ()));
     }
 
-    #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "with: table borrowed by with_mut")]
-    fn with_on_other_id_inside_with_mut_panics_in_debug() {
+    fn with_on_other_id_inside_with_mut_panics() {
         let (mut a, mut b) = (1u32, 2u32);
         let t = Table::<WindowId, u32>::new();
         insert_ref(&t, WindowId(1), &mut a);
@@ -568,10 +562,9 @@ mod tests {
         t.with_mut(WindowId(1), |_| t.with(WindowId(2), |_| ()));
     }
 
-    #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "close: a with or with_mut is active")]
-    fn close_other_id_inside_with_mut_panics_in_debug() {
+    fn close_other_id_inside_with_mut_panics() {
         let (mut a, mut b) = (1u32, 2u32);
         let t = Table::<WindowId, u32>::new();
         insert_ref(&t, WindowId(1), &mut a);
@@ -579,20 +572,18 @@ mod tests {
         t.with_mut(WindowId(1), |_| t.close(WindowId(2)));
     }
 
-    #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "remove: a with or with_mut is active")]
-    fn remove_inside_with_panics_in_debug() {
+    fn remove_inside_with_panics() {
         let mut v = 7u32;
         let t = Table::<WindowId, u32>::new();
         insert_ref(&t, WindowId(1), &mut v);
         t.with(WindowId(1), |_| t.remove(WindowId(1)));
     }
 
-    #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "with_mut: table already borrowed")]
-    fn nested_call_on_missing_id_panics_in_debug() {
+    fn nested_call_on_missing_id_panics() {
         let mut v = 7u32;
         let t = Table::<WindowId, u32>::new();
         insert_ref(&t, WindowId(1), &mut v);
