@@ -11,6 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![forbid(unsafe_code)]
+
 use crate::*;
 
 // This file has a tables with all the server, session and window
@@ -90,9 +92,8 @@ pub static OPTIONS_OTHER_NAMES_STR: [options_name_map_str; 7] = [
     options_name_map_str::new("pane-colors", "pane-colours"),
 ];
 
-#[expect(clippy::disallowed_methods)]
 /// Status line format.
-pub const OPTIONS_TABLE_STATUS_FORMAT1: *const u8 = concat!(
+pub const OPTIONS_TABLE_STATUS_FORMAT1: &str = concat!(
     "#[align=left range=left #{E:status-left-style}]",
     "#[push-default]",
     "#{T;=/#{status-left-length}:status-left}",
@@ -156,13 +157,10 @@ pub const OPTIONS_TABLE_STATUS_FORMAT1: *const u8 = concat!(
     "#[push-default]",
     "#{T;=/#{status-right-length}:status-right}",
     "#[pop-default]",
-    "#[norange default]\0"
-)
-.as_ptr()
-.cast();
+    "#[norange default]"
+);
 
-#[expect(clippy::disallowed_methods)]
-pub const OPTIONS_TABLE_STATUS_FORMAT2: *const u8 = concat!(
+pub const OPTIONS_TABLE_STATUS_FORMAT2: &str = concat!(
     "#[align=left]",
     "#{R: ,#{e|-:#{w;T;=/#{status-left-length}:status-left},3}}P: ",
     "#[norange default]",
@@ -189,13 +187,10 @@ pub const OPTIONS_TABLE_STATUS_FORMAT2: *const u8 = concat!(
     "#[pop-default]",
     "#[norange list=on default]",
     "#{?loop_last_flag,,#{E:window-status-separator}}",
-    "}\0"
-)
-.as_ptr()
-.cast();
+    "}"
+);
 
-#[expect(clippy::disallowed_methods)]
-pub const OPTIONS_TABLE_STATUS_FORMAT3: *const u8 = concat!(
+pub const OPTIONS_TABLE_STATUS_FORMAT3: &str = concat!(
     "#[align=left]",
     "#{R: ,#{e|-:#{w;T;=/#{status-left-length}:status-left},3}}S: ",
     "#[norange default]",
@@ -220,17 +215,8 @@ pub const OPTIONS_TABLE_STATUS_FORMAT3: *const u8 = concat!(
     "#S*#{q/h:session_alert}",
     "#[pop-default]",
     "#[norange list=on default] ",
-    "}\0"
-)
-.as_ptr()
-.cast();
-
-pub static mut OPTIONS_TABLE_STATUS_FORMAT_DEFAULT: [*const u8; 4] = [
-    OPTIONS_TABLE_STATUS_FORMAT1,
-    OPTIONS_TABLE_STATUS_FORMAT2,
-    OPTIONS_TABLE_STATUS_FORMAT3,
-    null(),
-];
+    "}"
+);
 
 // The text of a hook as a C string. Unlike c!, it takes concat! as well.
 macro_rules! options_table_hook_text {
@@ -1100,7 +1086,11 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_SESSION,
         flags: OPTIONS_TABLE_IS_ARRAY,
-        default_arr: &raw const OPTIONS_TABLE_STATUS_FORMAT_DEFAULT as *const *const u8,
+        default_arr: &[
+            OPTIONS_TABLE_STATUS_FORMAT1,
+            OPTIONS_TABLE_STATUS_FORMAT2,
+            OPTIONS_TABLE_STATUS_FORMAT3,
+        ],
         text: c!(
             "Formats for the status lines. Each array member is the format for one status line. The default status line is made up of several components which may be configured individually with other options such as 'status-left'."
         ),
