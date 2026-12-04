@@ -11,6 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+use std::ops::ControlFlow;
+
 use crate::*;
 use crate::{colour::colour_split_rgb, compat::b64::b64_ntop};
 use crate::options_::*;
@@ -1965,18 +1967,21 @@ pub unsafe fn tty_write(cmdfn: unsafe fn(*mut tty, *const tty_ctx), ctx: *mut tt
             return;
         };
 
-        for c in all_clients().map(NonNull::as_ptr) {
+        // One borrow for the whole walk, not one per step: this runs for each drawn cell. Drawing
+        // adds, closes and removes no client, as the plain TAILQ_FOREACH of C assumes.
+        for_each_client(|c| {
+            let c = c.as_ptr();
             if tty_client_ready(ctx, c) {
                 let state = set_client_cb(ctx, c);
                 if state == -1 {
-                    break;
+                    return ControlFlow::Break(());
                 }
-                if state == 0 {
-                    continue;
+                if state != 0 {
+                    cmdfn(&raw mut (*c).tty, ctx);
                 }
-                cmdfn(&raw mut (*c).tty, ctx);
             }
-        }
+            ControlFlow::Continue(())
+        });
     }
 }
 

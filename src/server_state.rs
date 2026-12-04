@@ -6,6 +6,7 @@
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::ops::ControlFlow;
 use std::ptr::NonNull;
 use std::rc::Rc;
 
@@ -194,6 +195,18 @@ impl<K: Ord + Copy, T> Table<K, T> {
             .map(|e| (e.0, e.1))
     }
 
+    /// Run `f` on each live entry in key order, under one shared borrow of the table, until `f`
+    /// breaks. For a hot loop whose body adds, closes and removes nothing in this table, as C's
+    /// plain `TAILQ_FOREACH` loops: if the body does, the `RefCell` panics. Other loops use a
+    /// cursor (`all_clients` and the like).
+    pub fn for_each_live(&self, mut f: impl FnMut(NonNull<T>) -> ControlFlow<()>) {
+        for e in self.entries.borrow().iter() {
+            if e.2 == Life::Live && f(e.1).is_break() {
+                break;
+            }
+        }
+    }
+
     /// The first live entry in key order. For clients the key order is arrival order. Sessions
     /// use name order through their own index: they must not use this.
     pub fn first_live(&self) -> Option<NonNull<T>> {
@@ -306,6 +319,13 @@ pub fn all_panes() -> impl Iterator<Item = NonNull<window_pane>> {
 pub fn all_clients() -> impl Iterator<Item = NonNull<client>> {
     live_cursor(|s| &s.clients)
 }
+
+/// Run `f` on each live client in arrival order until it breaks, under one borrow of the table
+/// (see `Table::for_each_live`): only for a body that adds, closes and removes no client.
+pub fn for_each_client(f: impl FnMut(NonNull<client>) -> ControlFlow<()>) {
+    with_state(|s| s.clients.for_each_live(f));
+}
+
 /// Add a session to the table and to the name index.
 ///
 /// # Safety
@@ -441,6 +461,40 @@ mod tests {
             cur = Some(k);
         }
         out
+    }
+
+    #[test]
+    fn for_each_live_skips_closed_and_stops_on_break() {
+        let t = Table::<WindowId, u32>::new();
+        // Distinct fake addresses, never dereferenced, as `session_at` does.
+        let ps = [1, 2, 3].map(|k| NonNull::new((k * 0x100) as *mut u32).unwrap());
+        for (k, p) in [1, 2, 3].into_iter().zip(ps) {
+            insert_fake(&t, WindowId(k), p);
+        }
+        t.close(WindowId(2));
+        let mut seen = Vec::new();
+        t.for_each_live(|p| {
+            seen.push(p);
+            ControlFlow::Continue(())
+        });
+        assert_eq!(seen, [ps[0], ps[2]]);
+        seen.clear();
+        t.for_each_live(|p| {
+            seen.push(p);
+            ControlFlow::Break(())
+        });
+        assert_eq!(seen, [ps[0]]);
+    }
+
+    #[test]
+    #[should_panic(expected = "already borrowed")]
+    fn for_each_live_panics_on_remove_in_body() {
+        let t = Table::<WindowId, u32>::new();
+        insert_fake(&t, WindowId(1), ptr());
+        t.for_each_live(|_| {
+            t.remove(WindowId(1));
+            ControlFlow::Continue(())
+        });
     }
 
     #[test]
