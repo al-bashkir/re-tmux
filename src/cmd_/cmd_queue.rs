@@ -914,13 +914,17 @@ pub unsafe fn cmdq_error_bytes(item: *mut cmdq_item, text: &[u8]) {
                 } else {
                     cfg_add_cause!("{}", _s(msg));
                 }
-            } else if !file.is_null() {
-                server_add_message!("message: {}:{}: {}", _s(file), line.into_inner(), _s(msg));
+            } else if let Some(file) = cstr_bytes(file) {
+                let line = line.into_inner().to_string();
+                server_add_message_bytes(
+                    &[b"message: ", file, b":", line.as_bytes(), b": ", text].concat(),
+                );
             } else {
-                server_add_message!("message: {}", _s(msg));
+                server_add_message_bytes(&[b"message: ", text].concat());
             }
         } else if (*c).session.is_null() || (*c).flags.intersects(client_flag::CONTROL) {
-            server_add_message!("{} message: {}", _s((*c).name), _s(msg));
+            let name = cstr_bytes((*c).name).unwrap_or(b"(null)");
+            server_add_message_bytes(&[name, b" message: ", text].concat());
             if !(*c).flags.intersects(client_flag::UTF8) {
                 let tmp = msg;
                 msg = utf8_sanitize(tmp);
@@ -936,8 +940,11 @@ pub unsafe fn cmdq_error_bytes(item: *mut cmdq_item, text: &[u8]) {
             }
             (*c).retval = 1;
         } else {
-            *msg = (*msg).to_ascii_uppercase();
-            status_message_set!(c, -1, 1, false, false, "{}", _s(msg));
+            let mut upper = text.to_vec();
+            if let Some(first) = upper.first_mut() {
+                first.make_ascii_uppercase();
+            }
+            status_message_set_bytes(c, -1, 1, false, false, &upper);
         }
 
         free_(msg);
