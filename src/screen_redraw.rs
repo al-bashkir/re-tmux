@@ -77,6 +77,7 @@ const REDRAW_PANE_SCROLLBAR: i32 = 0x20;
 const REDRAW_STATUS: i32 = 0x40;
 const REDRAW_MENU: i32 = 0x80;
 const REDRAW_OVERLAY: i32 = 0x100;
+const REDRAW_SIDEBAR: i32 = 0x200;
 
 // Draw everything.
 const REDRAW_ALL: i32 = 0x7fffffff;
@@ -276,6 +277,8 @@ struct redraw_draw_ctx<'a> {
     marked: *mut window_pane,
 
     status_lines: u32,
+    /// The columns of the agents sidebar: the window area starts at this column of the tty.
+    sidebar: u32,
     pane_lines: pane_lines,
     default_gc: grid_cell,
 
@@ -296,6 +299,7 @@ fn redraw_flags_to_string(flags: i32) -> String {
         (REDRAW_PANE_SCROLLBAR, "scrollbar"),
         (REDRAW_MENU, "menu"),
         (REDRAW_OVERLAY, "overlay"),
+        (REDRAW_SIDEBAR, "sidebar"),
     ] {
         if flags & flag != 0 {
             s.push_str(name);
@@ -318,8 +322,9 @@ unsafe fn redraw_get_window_offset(c: &client) -> (u32, u32, u32, u32) {
 
         // SAFETY: status_line_size only reads the client.
         let lines = status_line_size(std::ptr::from_ref(c).cast_mut());
+        let tty_sx = tty.sx - sidebar_width(c);
         let tty_sy = tty.sy.saturating_sub(lines);
-        (ox, oy, max(sx, tty.sx), max(sy, tty_sy))
+        (ox, oy, max(sx, tty_sx), max(sy, tty_sy))
     }
 }
 
@@ -1470,6 +1475,14 @@ unsafe fn redraw_draw_span(dctx: &mut redraw_draw_ctx, span: &redraw_span, y: u3
             return;
         }
 
+        // The scene is in columns of the window area; on the tty they start after the sidebar.
+        let shifted = redraw_span {
+            x: span.x + dctx.sidebar,
+            width: span.width,
+            data: span.data,
+        };
+        let span = &shifted;
+
         // The ranges are kept by the overlay and change when it is asked again.
         let ranges = (*tty_check_overlay_range(tty, span.x, y, span.width))
             .ranges
@@ -1637,6 +1650,7 @@ unsafe fn redraw_set_draw_context<'a>(
             active: (*(*(*s).curw).window).active,
             marked,
             status_lines: status_line_size(c),
+            sidebar: sidebar_width(&*c),
             pane_lines: pane_lines::PANE_LINES_SINGLE,
             default_gc: zeroed(),
             default_set: false,
@@ -1755,7 +1769,7 @@ unsafe fn redraw_draw_pane_prompt(dctx: &redraw_draw_ctx, wp: *mut window_pane) 
             offset as u32,
             0,
             width as u32,
-            px as u32,
+            px as u32 + dctx.sidebar,
             cy as u32,
             null(),
         );
@@ -1853,6 +1867,11 @@ unsafe fn redraw_draw_scene(
         }
         if !menu.is_null() && flags & REDRAW_MENU != 0 {
             redraw_draw_lines(&mut dctx, REDRAW_MENU);
+        }
+
+        if flags & REDRAW_SIDEBAR != 0 {
+            let rows = (*tty).sy.saturating_sub(dctx.status_lines);
+            agent_sidebar_draw(c, redraw_client_line(&dctx, 0), rows);
         }
 
         if flags & REDRAW_STATUS != 0 {
@@ -1957,6 +1976,10 @@ pub unsafe fn redraw_screen(c: *mut client) {
             }
             if (*c).flags.intersects(client_flag::REDRAWSTATUS) {
                 flags |= REDRAW_STATUS | REDRAW_PANE_STATUS;
+                // Only with a sidebar: else nothing is drawn when the status line is the same.
+                if sidebar_width(&*c) != 0 {
+                    flags |= REDRAW_SIDEBAR;
+                }
             }
             if (*c).flags.intersects(client_flag::REDRAWOVERLAY) {
                 flags |= REDRAW_OVERLAY;

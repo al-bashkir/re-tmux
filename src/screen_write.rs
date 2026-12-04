@@ -174,8 +174,10 @@ unsafe fn screen_write_set_client_cb(ttyctx: *mut tty_ctx, c: *mut client) -> i3
             (*ttyctx).flags &= !tty_ctx_flags::TTY_CTX_WINDOW_BIGGER;
         }
 
+        // The sidebar takes columns of the terminal as the status lines take rows. The offset is
+        // signed (a floating pane can be partly outside the window): the sum wraps.
         (*ttyctx).rxoff = (*wp).xoff as u32;
-        (*ttyctx).xoff = (*wp).xoff as u32;
+        (*ttyctx).xoff = ((*wp).xoff as u32).wrapping_add(sidebar_width(&*c));
 
         (*ttyctx).ryoff = (*wp).yoff as u32;
         (*ttyctx).yoff = (*wp).yoff as u32;

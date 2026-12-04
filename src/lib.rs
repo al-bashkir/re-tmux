@@ -50,6 +50,7 @@ macro_rules! cfg_pub_mods {
 }
 
 cfg_pub_mods! {
+    mod agent_sidebar;
     mod agents;
     mod alerts;
     mod arguments;
@@ -159,6 +160,7 @@ use std::{
 use crate::log::*;
 pub use crate::tmux::tmux_main;
 use crate::{
+    agent_sidebar::*,
     agents::*,
     alerts::*,
     arguments::*,
@@ -2711,6 +2713,9 @@ struct client {
 
     /// Internal ID: the key in the client table, in arrival order.
     id: u64,
+
+    /// The agents sidebar (`src/agent_sidebar.rs`). All zero means hidden.
+    agent_sidebar: AgentSidebar,
 }
 
 /// Monitor.

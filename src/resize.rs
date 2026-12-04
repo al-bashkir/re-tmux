@@ -210,7 +210,7 @@ pub unsafe fn clients_calculate_size(
                     || cx == 0
                     || cy == 0
                 {
-                    cx = (*loop_).tty.sx;
+                    cx = (*loop_).tty.sx - sidebar_width(&*loop_);
                     cy = (*loop_).tty.sy - status_line_size(loop_);
                 }
 
@@ -360,7 +360,7 @@ pub unsafe fn default_window_size(
                 && !c.is_null()
                 && ignore_client_size(c) == 0
             {
-                *sx = (*c).tty.sx;
+                *sx = (*c).tty.sx - sidebar_width(&*c);
                 *sy = (*c).tty.sy - status_line_size(c);
                 *xpixel = (*c).tty.xpixel;
                 *ypixel = (*c).tty.ypixel;
