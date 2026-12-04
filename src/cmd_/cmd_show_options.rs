@@ -11,8 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::*;
 use crate::options_::*;
+use crate::*;
 
 pub static CMD_SHOW_OPTIONS_ENTRY: cmd_entry = cmd_entry {
     name: "show-options",
@@ -70,16 +70,15 @@ pub static CMD_SHOW_HOOKS_ENTRY: cmd_entry = cmd_entry {
     source: cmd_entry_flag::zeroed(),
 };
 
-const SHOW_OPTIONS_TEMPLATE: *const u8 = c!(
-    "#{?option_value_only,\
+const SHOW_OPTIONS_TEMPLATE: *const u8 = c!("#{?option_value_only,\
      #{option_value},\
      #{option_name}#{?option_has_array_key,\
      [#{option_array_key}],}\
      #{?option_is_parent,*,}\
      #{?option_has_value, \
-     #{?option_is_string,#{q/a:option_value},#{option_value}},}}"
-);
-const SHOW_HOOKS_MONITOR_TEMPLATE: *const u8 = c!("#{option_name}:#{hook_monitor_target}:#{hook_monitor_format}");
+     #{?option_is_string,#{q/a:option_value},#{option_value}},}}");
+const SHOW_HOOKS_MONITOR_TEMPLATE: *const u8 =
+    c!("#{option_name}:#{hook_monitor_target}:#{hook_monitor_format}");
 
 unsafe fn cmd_show_options_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
     unsafe {
@@ -109,7 +108,9 @@ unsafe fn cmd_show_options_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
                         free_(cause);
                         return cmd_retval::CMD_RETURN_ERROR;
                     }
-                    if std::ptr::eq(cmd_get_entry(self_), &CMD_SHOW_HOOKS_ENTRY) && args_has(args, 'B') {
+                    if std::ptr::eq(cmd_get_entry(self_), &CMD_SHOW_HOOKS_ENTRY)
+                        && args_has(args, 'B')
+                    {
                         o = options_first(oo);
                         while !o.is_null() {
                             cmd_show_hooks_print_monitor(self_, item, o);
@@ -121,7 +122,9 @@ unsafe fn cmd_show_options_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
                 }
                 argument = format_single_from_target(item, args_string(args, 0));
 
-                let Some(name) = options_match(&cstr_to_str(argument), &mut array_key, &raw mut ambiguous) else {
+                let Some(name) =
+                    options_match(&cstr_to_str(argument), &mut array_key, &raw mut ambiguous)
+                else {
                     if args_has(args, 'q') {
                         break 'out;
                     }
@@ -156,11 +159,16 @@ unsafe fn cmd_show_options_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
                     parent = 0;
                 }
                 if !o.is_null() {
-                    if std::ptr::eq(cmd_get_entry(self_), &CMD_SHOW_HOOKS_ENTRY) && args_has(args, 'B') {
+                    if std::ptr::eq(cmd_get_entry(self_), &CMD_SHOW_HOOKS_ENTRY)
+                        && args_has(args, 'B')
+                    {
                         cmd_show_hooks_print_monitor(self_, item, o);
                     } else {
                         let mut print_parent = parent;
-                        if array_key.is_none() && options_is_array(o) && options_array_first(o).is_null() {
+                        if array_key.is_none()
+                            && options_is_array(o)
+                            && options_array_first(o).is_null()
+                        {
                             print_parent = 0;
                         }
                         cmd_show_options_print(self_, item, o, array_key.as_deref(), print_parent);
@@ -184,7 +192,11 @@ unsafe fn cmd_show_options_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
 }
 
 /// Print the subscription of a hook, if it has one.
-unsafe fn cmd_show_hooks_print_monitor(self_: *mut cmd, item: *mut cmdq_item, o: *mut options_entry) {
+unsafe fn cmd_show_hooks_print_monitor(
+    self_: *mut cmd,
+    item: *mut cmdq_item,
+    o: *mut options_entry,
+) {
     unsafe {
         let args = cmd_get_args(self_);
         let mut template = args_get(args, b'F');

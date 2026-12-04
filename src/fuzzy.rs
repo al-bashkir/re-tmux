@@ -163,7 +163,6 @@ impl fuzzy_text {
         });
         *slot = slot.saturating_add(width);
     }
-
 }
 
 /// The scan of a text into visible characters.
@@ -246,7 +245,10 @@ impl<'a> fuzzy_scan<'a> {
 
     /// Handle a run of #s, which may introduce a style. False if the scan ends.
     fn hashes(&mut self) -> bool {
-        let n = self.text[self.cp..].iter().take_while(|&&b| b == b'#').count();
+        let n = self.text[self.cp..]
+            .iter()
+            .take_while(|&&b| b == b'#')
+            .count();
         if self.text.get(self.cp + n) != Some(&b'[') {
             // Escaped #s: ##->#, so half (rounded up).
             self.add_n(n.div_ceil(2), b'#');
@@ -290,7 +292,11 @@ impl<'a> fuzzy_scan<'a> {
         {
             // SAFETY: sy is valid and tmp is a C string.
             let parsed = unsafe {
-                style_parse(&raw mut self.sy, &raw const GRID_DEFAULT_CELL, tmp.as_ptr().cast())
+                style_parse(
+                    &raw mut self.sy,
+                    &raw const GRID_DEFAULT_CELL,
+                    tmp.as_ptr().cast(),
+                )
             };
             if parsed == 0 {
                 self.current = fuzzy_align(self.sy.align);
@@ -362,7 +368,10 @@ fn fuzzy_subsequence(tok: &[utf8_data], cs: &[fuzzy_char], fold: bool) -> Option
     let mut pos = Vec::with_capacity(tok.len());
     let mut ci = 0;
     for t in tok {
-        while cs.get(ci).is_some_and(|fc| !fuzzy_char_equal(t, &fc.ud, fold)) {
+        while cs
+            .get(ci)
+            .is_some_and(|fc| !fuzzy_char_equal(t, &fc.ud, fold))
+        {
             ci += 1;
         }
         cs.get(ci)?;
@@ -373,7 +382,12 @@ fn fuzzy_subsequence(tok: &[utf8_data], cs: &[fuzzy_char], fold: bool) -> Option
 }
 
 /// Compact the positions of a subsequence backwards to prefer a shorter span.
-fn fuzzy_compact(pos: &mut [usize], tok: &[utf8_data], cs: &[fuzzy_char], fold: bool) -> Option<()> {
+fn fuzzy_compact(
+    pos: &mut [usize],
+    tok: &[utf8_data],
+    cs: &[fuzzy_char],
+    fold: bool,
+) -> Option<()> {
     let mut ci = *pos.last()?;
     for pi in (0..tok.len()).rev() {
         while !fuzzy_char_equal(&tok[pi], &cs.get(ci)?.ud, fold) {
@@ -399,7 +413,13 @@ fn fuzzy_match_fuzzy(tok: &[utf8_data], cs: &[fuzzy_char], fold: bool) -> Option
 }
 
 /// Score an exact, prefix or suffix match.
-fn fuzzy_score_exact(start: usize, tok: usize, cs: &[fuzzy_char], prefix: bool, suffix: bool) -> i64 {
+fn fuzzy_score_exact(
+    start: usize,
+    tok: usize,
+    cs: &[fuzzy_char],
+    prefix: bool,
+    suffix: bool,
+) -> i64 {
     let len = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
     let mut score = FUZZY_BONUS_EXACT + len(tok) * FUZZY_BONUS_CONSECUTIVE;
 
@@ -423,7 +443,12 @@ fn fuzzy_score_exact(start: usize, tok: usize, cs: &[fuzzy_char], prefix: bool, 
 
 /// The first and the end of the places where a term of the length can start, if it can be in a text
 /// of the length.
-fn fuzzy_exact_range(ncs: usize, toklen: usize, prefix: bool, suffix: bool) -> Option<(usize, usize)> {
+fn fuzzy_exact_range(
+    ncs: usize,
+    toklen: usize,
+    prefix: bool,
+    suffix: bool,
+) -> Option<(usize, usize)> {
     if toklen == 0 || toklen > ncs || (prefix && suffix && toklen != ncs) {
         return None;
     }
@@ -526,9 +551,8 @@ fn fuzzy_match_term(
     };
 
     let found = if term.exact {
-        fuzzy_match_exact(&tok, cs, fold, term.prefix, term.suffix).map(|(value, start)| {
-            (value, (start..start + tok.len()).collect::<Vec<_>>())
-        })
+        fuzzy_match_exact(&tok, cs, fold, term.prefix, term.suffix)
+            .map(|(value, start)| (value, (start..start + tok.len()).collect::<Vec<_>>()))
     } else {
         fuzzy_match_fuzzy(&tok, cs, fold).map(|pos| (fuzzy_score_positions(&pos, cs), pos))
     };
@@ -573,7 +597,10 @@ fn fuzzy_match_group(
 
 /// The start columns, the first visible character and the number of visible characters of each
 /// alignment, mirroring `format_draw_none`.
-fn fuzzy_layout(widths: &[u32; ALIGNS], width: u32) -> ([u32; ALIGNS], [u32; ALIGNS], [u32; ALIGNS]) {
+fn fuzzy_layout(
+    widths: &[u32; ALIGNS],
+    width: u32,
+) -> ([u32; ALIGNS], [u32; ALIGNS], [u32; ALIGNS]) {
     let (mut wl, mut wc, mut wr) = (widths[LEFT], widths[CENTRE], widths[RIGHT]);
     let mut wa = widths[ABSOLUTE_CENTRE];
     let (mut start, mut src, mut vis) = ([0; ALIGNS], [0; ALIGNS], [0; ALIGNS]);
@@ -649,7 +676,9 @@ fn fuzzy_best_group(pattern: &[u8], cs: &[fuzzy_char], fold: bool) -> Option<(i6
         matched.fill(false);
         let mut groupscore = 0;
         if fuzzy_match_group(group, cs, fold, &mut groupscore, &mut matched)
-            && best.as_ref().is_none_or(|(bestscore, _)| groupscore > *bestscore)
+            && best
+                .as_ref()
+                .is_none_or(|(bestscore, _)| groupscore > *bestscore)
         {
             best = Some((groupscore, matched.clone()));
         }
@@ -662,7 +691,13 @@ fn fuzzy_best_group(pattern: &[u8], cs: &[fuzzy_char], fold: bool) -> Option<(i6
 fn fuzzy_columns(text: &fuzzy_text, matched: &[bool], width: u32) -> Vec<u32> {
     let (start, src, vis) = fuzzy_layout(&text.widths, width);
     let mut columns = Vec::new();
-    for fc in text.chars.iter().zip(matched).filter(|(_, m)| **m).map(|(fc, _)| fc) {
+    for fc in text
+        .chars
+        .iter()
+        .zip(matched)
+        .filter(|(_, m)| **m)
+        .map(|(fc, _)| fc)
+    {
         let a = fc.align;
         if fc.offset < src[a] || u64::from(fc.offset) >= u64::from(src[a]) + u64::from(vis[a]) {
             continue;
@@ -729,7 +764,10 @@ mod tests {
         assert_eq!(columns("ab", "aab"), Some(vec![1, 2]));
         assert_eq!(columns("abc", "ab abc"), Some(vec![3, 4, 5]));
         // Several terms are all needed.
-        assert_eq!(columns("dev bash", "dev:1 bash"), Some(vec![0, 1, 2, 6, 7, 8, 9]));
+        assert_eq!(
+            columns("dev bash", "dev:1 bash"),
+            Some(vec![0, 1, 2, 6, 7, 8, 9])
+        );
         assert_eq!(columns("dev bash", "dev:1 sh"), None);
     }
 
@@ -783,9 +821,18 @@ mod tests {
     #[test]
     fn styles_take_no_columns() {
         assert_eq!(columns("dev", "#[bold]dev#[default]"), Some(vec![0, 1, 2]));
-        assert_eq!(columns("dev", "#[fg=red,bg=blue]dev#[default]"), Some(vec![0, 1, 2]));
-        assert_eq!(columns("dev", "#[bold]d#[default]e#[underscore]v#[default]"), Some(vec![0, 1, 2]));
-        assert_eq!(columns("bash", "#[bold]dev#[default] bash"), Some(vec![4, 5, 6, 7]));
+        assert_eq!(
+            columns("dev", "#[fg=red,bg=blue]dev#[default]"),
+            Some(vec![0, 1, 2])
+        );
+        assert_eq!(
+            columns("dev", "#[bold]d#[default]e#[underscore]v#[default]"),
+            Some(vec![0, 1, 2])
+        );
+        assert_eq!(
+            columns("bash", "#[bold]dev#[default] bash"),
+            Some(vec![4, 5, 6, 7])
+        );
         // The text of a style is not text, and one that does not end stops the scan.
         assert_eq!(columns("bold", "#[bold]dev"), None);
         assert_eq!(columns("b", "a#[bold"), None);
@@ -832,7 +879,10 @@ mod tests {
 
     #[test]
     fn a_nul_ends_the_text_and_the_pattern() {
-        assert_eq!(fuzzy_match(b"a\0b", b"ab", 5).map(|r| r.columns), Some(vec![0]));
+        assert_eq!(
+            fuzzy_match(b"a\0b", b"ab", 5).map(|r| r.columns),
+            Some(vec![0])
+        );
         assert_eq!(fuzzy_match(b"b", b"a\0b", 5), None);
     }
 
@@ -870,13 +920,24 @@ mod tests {
         assert_eq!(at("b", "#[align=centre]b"), Some(vec![5]));
         assert_eq!(at("b", "#[align=absolute-centre]b"), Some(vec![4]));
         // The text is cut if it is too wide: the centre goes first, then the right.
-        assert_eq!(result("b", "ab#[align=right]cde#[align=centre]fgh", 5).unwrap().columns, vec![1]);
+        assert_eq!(
+            result("b", "ab#[align=right]cde#[align=centre]fgh", 5)
+                .unwrap()
+                .columns,
+            vec![1]
+        );
         assert_eq!(at("e", "abcdefghijkl"), Some(vec![4]));
         assert_eq!(at("j", "abcdefghijkl"), Some(vec![9]));
         // A match that is cut off is still a match, with nothing to mark.
         assert_eq!(at("k", "abcdefghijkl"), Some(vec![]));
-        assert_eq!(result("e", "abcde#[align=right]fgh", 5).unwrap().columns, vec![4]);
-        assert_eq!(result("g", "abcde#[align=right]fgh", 5).unwrap().columns, vec![]);
+        assert_eq!(
+            result("e", "abcde#[align=right]fgh", 5).unwrap().columns,
+            vec![4]
+        );
+        assert_eq!(
+            result("g", "abcde#[align=right]fgh", 5).unwrap().columns,
+            vec![]
+        );
     }
 
     #[test]

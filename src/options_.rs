@@ -11,7 +11,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::libc::{fnmatch};
+use crate::libc::fnmatch;
 use crate::options_table::OPTIONS_OTHER_NAMES_STR;
 use crate::*;
 
@@ -72,7 +72,10 @@ fn options_array_cmp(a1: &options_array_item, a2: &options_array_item) -> cmp::O
 
     // SAFETY: the keys are C strings made from a &str.
     let (k1, k2) = unsafe { (a1.key(), a2.key()) };
-    match (options_array_key_to_number(k1), options_array_key_to_number(k2)) {
+    match (
+        options_array_key_to_number(k1),
+        options_array_key_to_number(k2),
+    ) {
         (Number(i1), Number(i2)) => i1.cmp(&i2),
         (Number(_), _) => cmp::Ordering::Less,
         (_, Number(_)) => cmp::Ordering::Greater,
@@ -153,7 +156,7 @@ fn options_cmp(lhs: &options_entry, rhs: &options_entry) -> cmp::Ordering {
 }
 
 fn options_map_name(name: &str) -> Option<&'static str> {
-    for &options_name_map { from, to} in &OPTIONS_OTHER_NAMES {
+    for &options_name_map { from, to } in &OPTIONS_OTHER_NAMES {
         if from == name {
             return Some(to);
         }
@@ -170,10 +173,7 @@ fn options_map_name_str(name: &str) -> &str {
     name
 }
 
-unsafe fn options_parent_table_entry(
-    oo: *mut options,
-    s: &str,
-) -> *const options_table_entry {
+unsafe fn options_parent_table_entry(oo: *mut options, s: &str) -> *const options_table_entry {
     unsafe {
         if (*oo).parent.is_null() {
             fatalx_!("no parent options for {s}");
@@ -308,14 +308,10 @@ pub unsafe fn options_get_only(oo: *mut options, name: &str) -> *mut options_ent
 #[expect(dead_code)]
 unsafe fn options_get_only_(oo: *mut options, name: &str) -> *mut options_entry {
     unsafe {
-        let found = rb_find_by(&raw mut (*oo).tree, |oe| {
-            (*oe.name).cmp(name).reverse()
-        });
+        let found = rb_find_by(&raw mut (*oo).tree, |oe| (*oe.name).cmp(name).reverse());
         if found.is_null() {
             let name = options_map_name_str(name);
-            rb_find_by(&raw mut (*oo).tree, |oe| {
-                (*oe.name).cmp(name).reverse()
-            })
+            rb_find_by(&raw mut (*oo).tree, |oe| (*oe.name).cmp(name).reverse())
         } else {
             found
         }
@@ -465,20 +461,18 @@ unsafe fn options_add(oo: *mut options, name: &str) -> *mut options_entry {
             options_remove(o);
         }
 
-        o = Box::into_raw(Box::new(
-            options_entry {
-                owner: oo,
-                name: Cow::Owned(name.to_string()),
-                tableentry: null(),
-                value: options_value {number: 0},
-                cached: 0,
-                style: zeroed(),
-                monitor_data: null_mut(),
-                fire_count: 0,
-                fire_time: 0,
-                entry: rb_entry::default(),
-            }
-        ));
+        o = Box::into_raw(Box::new(options_entry {
+            owner: oo,
+            name: Cow::Owned(name.to_string()),
+            tableentry: null(),
+            value: options_value { number: 0 },
+            cached: 0,
+            style: zeroed(),
+            monitor_data: null_mut(),
+            fire_count: 0,
+            fire_time: 0,
+            entry: rb_entry::default(),
+        }));
 
         rb_insert(&raw mut (*oo).tree, o);
         o
@@ -1091,11 +1085,7 @@ pub unsafe fn options_set_string_cstr(
     }
 }
 
-pub unsafe fn options_set_number(
-    oo: *mut options,
-    name: &str,
-    value: i64,
-) -> *mut options_entry {
+pub unsafe fn options_set_number(oo: *mut options, name: &str, value: i64) -> *mut options_entry {
     unsafe {
         if name.starts_with('@') {
             panic!("user option {name} must be a string");
@@ -1479,14 +1469,12 @@ pub unsafe fn options_from_string(
                         options_set_number(oo, name, number);
                         Ok(())
                     }
-                    Err(errstr) => {
-                        Err(CString::new(format!(
-                            "value is {}: {}",
-                            _s(errstr.as_ptr()),
-                            _s(value)
-                        ))
-                        .unwrap())
-                    }
+                    Err(errstr) => Err(CString::new(format!(
+                        "value is {}: {}",
+                        _s(errstr.as_ptr()),
+                        _s(value)
+                    ))
+                    .unwrap()),
                 }
             }
 
@@ -1508,9 +1496,7 @@ pub unsafe fn options_from_string(
                 Ok(())
             }
 
-            options_table_type::OPTIONS_TABLE_FLAG => {
-                options_from_string_flag(oo, name, value)
-            }
+            options_table_type::OPTIONS_TABLE_FLAG => options_from_string_flag(oo, name, value),
 
             options_table_type::OPTIONS_TABLE_CHOICE => {
                 options_from_string_choice(oe, oo, name, value)
@@ -1642,8 +1628,10 @@ pub unsafe fn options_push_changes(name: &str) {
             || name == "pane-scrollbars-position"
         {
             for w in all_windows() {
-                (*w.as_ptr()).sb = options_get_number_((*w.as_ptr()).options, "pane-scrollbars") as i32;
-                (*w.as_ptr()).sb_pos = options_get_number_((*w.as_ptr()).options, "pane-scrollbars-position") as i32;
+                (*w.as_ptr()).sb =
+                    options_get_number_((*w.as_ptr()).options, "pane-scrollbars") as i32;
+                (*w.as_ptr()).sb_pos =
+                    options_get_number_((*w.as_ptr()).options, "pane-scrollbars-position") as i32;
                 layout_fix_panes(w.as_ptr(), null_mut());
             }
         }
@@ -1656,7 +1644,10 @@ pub unsafe fn options_push_changes(name: &str) {
 
         if name == "pane-scrollbars-style" {
             for wp in all_panes().map(NonNull::as_ptr) {
-                style_set_scrollbar_style_from_option(&raw mut (*wp).scrollbar_style, (*wp).options);
+                style_set_scrollbar_style_from_option(
+                    &raw mut (*wp).scrollbar_style,
+                    (*wp).options,
+                );
             }
             for w in all_windows() {
                 layout_fix_panes(w.as_ptr(), null_mut());

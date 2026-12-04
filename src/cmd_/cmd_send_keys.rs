@@ -13,8 +13,8 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use crate::compat::queue::tailq_first;
 use crate::libc::strtol;
-use crate::*;
 use crate::options_::*;
+use crate::*;
 
 pub static CMD_SEND_KEYS_ENTRY: cmd_entry = cmd_entry {
     name: "send-keys",
@@ -179,7 +179,8 @@ pub unsafe fn cmd_send_keys_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
         // A read-only client must not send keys: check the client that runs the command as well
         // as the target client (with -c or the best client they are not the same).
         let issuer = cmdq_get_client(item);
-        let issuer_readonly = !issuer.is_null() && (*issuer).flags.intersects(client_flag::READONLY);
+        let issuer_readonly =
+            !issuer.is_null() && (*issuer).flags.intersects(client_flag::READONLY);
         if (issuer_readonly || (!tc.is_null() && (*tc).flags.intersects(client_flag::READONLY)))
             && !args_has(args, 'X')
         {
@@ -250,7 +251,11 @@ pub unsafe fn cmd_send_keys_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
             if args_has(args, 'N') || args_has(args, 'R') {
                 return cmd_retval::CMD_RETURN_NORMAL;
             }
-            after = if args_has(args, 'K') { item } else { null_mut() };
+            after = if args_has(args, 'K') {
+                item
+            } else {
+                null_mut()
+            };
             while np != 0 {
                 after = cmd_send_keys_inject_key(item, after, args, (*event).key);
                 np -= 1;

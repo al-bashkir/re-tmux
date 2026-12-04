@@ -19,7 +19,10 @@ use crate::*;
 
 /// The type of a C `char`: the checksum adds a byte as one, and a byte above 127 is negative where
 /// `char` is signed.
-#[expect(clippy::disallowed_types, reason = "the checksum is made with the char of the platform")]
+#[expect(
+    clippy::disallowed_types,
+    reason = "the checksum is made with the char of the platform"
+)]
 type CChar = std::ffi::c_char;
 
 // Layouts can be represented as strings in a JSON format (version 2, see layout_json.rs). The
@@ -117,7 +120,8 @@ pub unsafe fn layout_dump(_w: *mut window, lcroot: *mut layout_cell, flags: i32)
         let dumped = if lcroot.is_null() {
             None
         } else if old_format {
-            layout_append_v1_root(lcroot).map(|layout| format!("{:04x},{layout}", layout_checksum(layout.as_bytes())))
+            layout_append_v1_root(lcroot)
+                .map(|layout| format!("{:04x},{layout}", layout_checksum(layout.as_bytes())))
         } else {
             layout_json_cell(lcroot).and_then(|cell| layout_json_dump(&cell))
         };
@@ -139,7 +143,9 @@ unsafe fn layout_cell_zindex(lc: *mut layout_cell) -> u32 {
 
         if saved
             && !(*w).active.is_null()
-            && (*(*w).active).flags.intersects(window_pane_flags::PANE_ZOOMED)
+            && (*(*w).active)
+                .flags
+                .intersects(window_pane_flags::PANE_ZOOMED)
             && !(*(*w).active).saved_layout_cell.is_null()
             && (*(*(*w).active).saved_layout_cell).flags & LAYOUT_CELL_FLOATING != 0
         {
@@ -152,7 +158,11 @@ unsafe fn layout_cell_zindex(lc: *mut layout_cell) -> u32 {
             if wq == wp {
                 break;
             }
-            let other = if saved { (*wq).saved_layout_cell } else { (*wq).layout_cell };
+            let other = if saved {
+                (*wq).saved_layout_cell
+            } else {
+                (*wq).layout_cell
+            };
             if !other.is_null() && (*other).flags & LAYOUT_CELL_FLOATING != 0 {
                 i += 1;
             }
@@ -224,7 +234,13 @@ unsafe fn layout_append_v1(lc: *mut layout_cell, out: &mut String) -> bool {
                 (*(*lc).wp).id
             ));
         } else {
-            out.push_str(&format!("{}x{},{},{}", (*lc).g.sx, (*lc).g.sy, (*lc).g.xoff, (*lc).g.yoff));
+            out.push_str(&format!(
+                "{}x{},{},{}",
+                (*lc).g.sx,
+                (*lc).g.sy,
+                (*lc).g.xoff,
+                (*lc).g.yoff
+            ));
         }
 
         let brackets = match (*lc).type_ {
@@ -249,7 +265,8 @@ unsafe fn layout_append_v1(lc: *mut layout_cell, out: &mut String) -> bool {
 /// filled in.
 unsafe fn layout_custom_copy_layout(lc: *mut layout_cell) -> *mut layout_cell {
     unsafe {
-        if (*lc).type_ == layout_type::LAYOUT_WINDOWPANE && (*lc).flags & LAYOUT_CELL_FLOATING != 0 {
+        if (*lc).type_ == layout_type::LAYOUT_WINDOWPANE && (*lc).flags & LAYOUT_CELL_FLOATING != 0
+        {
             return null_mut();
         }
 
@@ -612,7 +629,10 @@ unsafe fn layout_assign(w: *mut window, pctx: &mut LayoutParseCtx) {
 
 /// Construct one cell from the start of a layout string in the version 1 format, or return
 /// null if there is none.
-unsafe fn layout_construct_cell(lcparent: *mut layout_cell, layout: *mut *const u8) -> *mut layout_cell {
+unsafe fn layout_construct_cell(
+    lcparent: *mut layout_cell,
+    layout: *mut *const u8,
+) -> *mut layout_cell {
     unsafe {
         let lc;
         let mut sx = 0u32;
@@ -768,7 +788,10 @@ unsafe fn layout_construct_json(
             cctxs.push(LayoutCctx { lc, leaf });
         }
         for child in &cell.children {
-            tailq_insert_tail(&raw mut (*lc).cells, layout_construct_json(child, lc, cctxs));
+            tailq_insert_tail(
+                &raw mut (*lc).cells,
+                layout_construct_json(child, lc, cctxs),
+            );
         }
         lc
     }

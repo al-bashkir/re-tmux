@@ -32,12 +32,14 @@
 //!
 //! - Special handling for ESC inside a DCS to allow arbitrary byte sequences to
 //!   be passed to the underlying terminals.
-use crate::compat::b64::{b64_ntop, b64_pton};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::compat::b64::{b64_ntop, b64_pton};
 use crate::libc::{strchr, strpbrk, strtol};
+use crate::options_::{
+    options_get_number_, options_get_only, options_remove_or_default, options_set_number,
+};
 use crate::*;
-use crate::options_::{options_get_number_, options_get_only, options_remove_or_default, options_set_number};
 
 /// Type of request to client.
 #[repr(i32)]
@@ -1421,7 +1423,7 @@ unsafe fn input_print(ictx: *mut input_ctx) -> i32 {
     unsafe {
         let sctx = &raw mut (*ictx).ctx;
 
-        input_stop_utf8(ictx); /* can't be valid UTF-8 */
+        input_stop_utf8(ictx); // can't be valid UTF-8
 
         let set = if (*ictx).cell.set == 0 {
             (*ictx).cell.g0set
@@ -1506,7 +1508,7 @@ unsafe fn input_c0_dispatch(ictx: *mut input_ctx) -> i32 {
         let wp = (*ictx).wp;
         let s = (*sctx).s;
 
-        input_stop_utf8(ictx); /* can't be valid UTF-8 */
+        input_stop_utf8(ictx); // can't be valid UTF-8
 
         log_debug!("{}: '{}'", "input_c0_dispatch", (*ictx).ch as u8 as char);
 
@@ -2008,7 +2010,12 @@ unsafe fn input_csi_dispatch(ictx: *mut input_ctx) -> i32 {
                         (*s).tabs.as_ref().unwrap().borrow_mut().bit_clear((*s).cx);
                     }
                 }
-                3 => (*s).tabs.as_ref().unwrap().borrow_mut().bit_nclear(0, screen_size_x(s) - 1),
+                3 => (*s)
+                    .tabs
+                    .as_ref()
+                    .unwrap()
+                    .borrow_mut()
+                    .bit_nclear(0, screen_size_x(s) - 1),
                 _ => log_debug!("{}: unknown '{}'", __func__, (*ictx).ch as u8 as char),
             },
             Ok(input_csi_type::INPUT_CSI_VPA) => {
@@ -2702,8 +2709,7 @@ unsafe fn input_dcs_dispatch(ictx: *mut input_ctx) -> i32 {
                     return 0;
                 }
                 let p2 = input_get(ictx, 1, 0, 0).max(0) as u32;
-                if let Some(si) =
-                    NonNull::new(sixel_parse(buf, len, p2, (*w).xpixel, (*w).ypixel))
+                if let Some(si) = NonNull::new(sixel_parse(buf, len, p2, (*w).xpixel, (*w).ypixel))
                 {
                     screen_write_sixelimage(sctx, si.as_ptr(), (*ictx).cell.cell.bg as _);
                 }
@@ -2752,7 +2758,11 @@ pub(crate) unsafe fn input_fire_pane_title_changed(wp: *mut window_pane, title: 
         event_payload_set_target(&mut ep, &raw const fs);
         event_payload_set_pane(&mut ep, "pane", wp);
         event_payload_set_window(&mut ep, "window", (*wp).window);
-        event_payload_set_string(&mut ep, "new_title", CStr::from_ptr(title.cast()).to_bytes());
+        event_payload_set_string(
+            &mut ep,
+            "new_title",
+            CStr::from_ptr(title.cast()).to_bytes(),
+        );
         events_fire("pane-title-changed", ep);
     }
 }
@@ -3245,14 +3255,7 @@ unsafe fn input_osc_11(ictx: *mut input_ctx, p: *const u8) {
             if wp.is_null() {
                 return;
             }
-            input_osc_colour_reply(
-                ictx,
-                true,
-                11,
-                0,
-                window_pane_get_bg(wp),
-                (*ictx).input_end,
-            );
+            input_osc_colour_reply(ictx, true, 11, 0, window_pane_get_bg(wp), (*ictx).input_end);
             return;
         }
 
@@ -3573,7 +3576,12 @@ unsafe fn input_osc_52(ictx: *mut input_ctx, p: *const u8) {
                 free_(out);
                 return;
             }
-            tty_set_selection(&raw mut (*(*ictx).c).tty, clip.as_ptr(), out, outlen as usize);
+            tty_set_selection(
+                &raw mut (*(*ictx).c).tty,
+                clip.as_ptr(),
+                out,
+                outlen as usize,
+            );
             paste_add(null(), out, outlen as usize);
         } else {
             // Normal window.
@@ -3717,7 +3725,10 @@ unsafe fn input_start_request_timer(ictx: *mut input_ctx) {
 }
 
 /// Create a request.
-unsafe fn input_make_request(ictx: *mut input_ctx, type_: input_request_type) -> *mut input_request {
+unsafe fn input_make_request(
+    ictx: *mut input_ctx,
+    type_: input_request_type,
+) -> *mut input_request {
     unsafe {
         let ir: *mut input_request = xcalloc_::<input_request>(1).as_ptr();
         (*ir).type_ = type_;
@@ -3833,7 +3844,13 @@ unsafe fn input_request_clipboard_reply(ir: *mut input_request, data: *mut c_voi
         if (*ir).idx == input_end_type::INPUT_END_BEL as i32 {
             input_reply_clipboard((*ictx).event, (*cd).buf, (*cd).len, c!("\x07"), (*cd).clip);
         } else {
-            input_reply_clipboard((*ictx).event, (*cd).buf, (*cd).len, c!("\x1b\\"), (*cd).clip);
+            input_reply_clipboard(
+                (*ictx).event,
+                (*cd).buf,
+                (*cd).len,
+                c!("\x1b\\"),
+                (*cd).clip,
+            );
         }
     }
 }
@@ -3936,8 +3953,9 @@ unsafe fn input_report_current_theme(ictx: *mut input_ctx) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use progress_bar_state::*;
+
+    use super::*;
 
     #[test]
     fn osc_133_exit_status() {
@@ -3961,17 +3979,33 @@ mod tests {
             let mut z = seq.to_vec();
             z.push(0);
             // SAFETY: z is NUL terminated.
-            assert_eq!(unsafe { input_osc_133_exit_status(z.as_ptr()) }, want, "{seq:?}");
+            assert_eq!(
+                unsafe { input_osc_133_exit_status(z.as_ptr()) },
+                want,
+                "{seq:?}"
+            );
         }
     }
 
     #[test]
     fn osc_9_4_good() {
-        assert_eq!(input_osc_9_parse(b"4;1;50"), Some((PROGRESS_BAR_NORMAL, 50)));
+        assert_eq!(
+            input_osc_9_parse(b"4;1;50"),
+            Some((PROGRESS_BAR_NORMAL, 50))
+        );
         assert_eq!(input_osc_9_parse(b"4;0;0"), Some((PROGRESS_BAR_HIDDEN, 0)));
-        assert_eq!(input_osc_9_parse(b"4;2;100"), Some((PROGRESS_BAR_ERROR, 100)));
-        assert_eq!(input_osc_9_parse(b"4;3;007"), Some((PROGRESS_BAR_INDETERMINATE, 7)));
-        assert_eq!(input_osc_9_parse(b"4;4;75"), Some((PROGRESS_BAR_PAUSED, 75)));
+        assert_eq!(
+            input_osc_9_parse(b"4;2;100"),
+            Some((PROGRESS_BAR_ERROR, 100))
+        );
+        assert_eq!(
+            input_osc_9_parse(b"4;3;007"),
+            Some((PROGRESS_BAR_INDETERMINATE, 7))
+        );
+        assert_eq!(
+            input_osc_9_parse(b"4;4;75"),
+            Some((PROGRESS_BAR_PAUSED, 75))
+        );
         // No progress: the old one is kept.
         assert_eq!(input_osc_9_parse(b"4;2"), Some((PROGRESS_BAR_ERROR, -1)));
         assert_eq!(input_osc_9_parse(b"4;2;"), Some((PROGRESS_BAR_ERROR, -1)));
@@ -3998,7 +4032,12 @@ mod tests {
             b"4;1;-1",
             b"4;1;1;",
         ] {
-            assert_eq!(input_osc_9_parse(bad), None, "{}", String::from_utf8_lossy(bad));
+            assert_eq!(
+                input_osc_9_parse(bad),
+                None,
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
         }
     }
 }

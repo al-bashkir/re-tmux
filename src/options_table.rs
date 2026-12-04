@@ -46,8 +46,9 @@ static OPTIONS_TABLE_PANE_SCROLLBARS_POSITION_LIST: [&str; 2] = ["right", "left"
 static OPTIONS_TABLE_PANE_STATUS_LIST: [&str; 5] =
     ["off", "top", "bottom", "top-floating", "bottom-floating"];
 static OPTIONS_TABLE_PANE_BORDER_INDICATORS_LIST: [&str; 4] = ["off", "colour", "arrows", "both"];
-static OPTIONS_TABLE_PANE_BORDER_LINES_LIST: [&str; 7] =
-    ["single", "double", "heavy", "simple", "number", "spaces", "none"];
+static OPTIONS_TABLE_PANE_BORDER_LINES_LIST: [&str; 7] = [
+    "single", "double", "heavy", "simple", "number", "spaces", "none",
+];
 static OPTIONS_TABLE_POPUP_BORDER_LINES_LIST: [&str; 7] = [
     "single", "double", "heavy", "simple", "rounded", "padded", "none",
 ];
@@ -951,7 +952,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_SESSION,
         default_str: Some(
-            "bg=themeblack,fg=themeyellow,#{?#{m/r:(^|#,)IS(PANE|MODE)($|#,),#{prompt_flags}},,fill=themeblack}"
+            "bg=themeblack,fg=themeyellow,#{?#{m/r:(^|#,)IS(PANE|MODE)($|#,),#{prompt_flags}},,fill=themeblack}",
         ),
         flags: OPTIONS_TABLE_IS_STYLE,
         separator: c!(","),
@@ -989,7 +990,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_SESSION,
         default_str: Some(
-            "bg=themeyellow,fg=themeblack,#{?#{m/r:(^|#,)IS(PANE|MODE)($|#,),#{prompt_flags}},,fill=themeyellow}"
+            "bg=themeyellow,fg=themeblack,#{?#{m/r:(^|#,)IS(PANE|MODE)($|#,),#{prompt_flags}},,fill=themeyellow}",
         ),
         flags: OPTIONS_TABLE_IS_STYLE,
         separator: c!(","),
@@ -1229,7 +1230,9 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SESSION,
         flags: OPTIONS_TABLE_IS_COLOUR,
         default_str: Some(""),
-        text: c!("Colour of the cursor in the command prompt when in command mode, if 'status-keys' is set to 'vi'."),
+        text: c!(
+            "Colour of the cursor in the command prompt when in command mode, if 'status-keys' is set to 'vi'."
+        ),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1247,7 +1250,9 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         scope: OPTIONS_TABLE_SESSION,
         choices: &OPTIONS_TABLE_CURSOR_STYLE_LIST,
         default_num: 0,
-        text: c!("Style of the cursor in the command prompt when in command mode, if 'status-keys' is set to 'vi'."),
+        text: c!(
+            "Style of the cursor in the command prompt when in command mode, if 'status-keys' is set to 'vi'."
+        ),
         ..options_table_entry::const_default()
     },
     options_table_entry {
@@ -1341,7 +1346,9 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_SESSION,
         default_str: Some("!\"#$%&'()*+,-./:;<=>?@[\\]^`{|}~"),
-        text: c!("Characters considered to separate words; a space matches any character with the Unicode White_Space property."),
+        text: c!(
+            "Characters considered to separate words; a space matches any character with the Unicode White_Space property."
+        ),
         ..options_table_entry::const_default()
     },
     // Window options
@@ -1892,7 +1899,9 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         name: "tree-mode-preview-format",
         type_: options_table_type::OPTIONS_TABLE_STRING,
         scope: OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE,
-        default_str: Some("#{?pane_format,#{pane_index}:#{pane_title},#{window_index}:#{window_name}}"),
+        default_str: Some(
+            "#{?pane_format,#{pane_index}:#{pane_title},#{window_index}:#{window_name}}",
+        ),
         text: c!("Format of the preview indicator in tree mode."),
         ..options_table_entry::const_default()
     },
@@ -2097,11 +2106,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
     options_table_after_hook!("swap-window"),
     options_table_after_hook!("unbind-key"),
     options_table_hook!("alert-activity", "", "Run when a window has activity."),
-    options_table_hook!(
-        "alert-bell",
-        "",
-        "Run when a window has received a bell."
-    ),
+    options_table_hook!("alert-bell", "", "Run when a window has received a bell."),
     options_table_hook!("alert-silence", "", "Run when a window has been silent."),
     options_table_hook!(
         "client-active",
@@ -2177,21 +2182,9 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         "",
         "Run when the focus exits a pane, if the focus-events option is on."
     ),
-    options_table_pane_hook!(
-        "pane-mode-changed",
-        "",
-        "Run when a pane changes mode."
-    ),
-    options_table_pane_hook!(
-        "pane-mode-entered",
-        "",
-        "Run when a pane enters a mode."
-    ),
-    options_table_pane_hook!(
-        "pane-mode-exited",
-        "",
-        "Run when a pane exits a mode."
-    ),
+    options_table_pane_hook!("pane-mode-changed", "", "Run when a pane changes mode."),
+    options_table_pane_hook!("pane-mode-entered", "", "Run when a pane enters a mode."),
+    options_table_pane_hook!("pane-mode-exited", "", "Run when a pane exits a mode."),
     options_table_pane_hook!(
         "pane-moved",
         "",
@@ -2224,11 +2217,7 @@ pub static OPTIONS_TABLE: [options_table_entry; 272] = [
         "Run when a pane title is changed."
     ),
     options_table_hook!("session-closed", "", "Run when a session is closed."),
-    options_table_hook!(
-        "session-created",
-        "",
-        "Run when a new session is created."
-    ),
+    options_table_hook!("session-created", "", "Run when a new session is created."),
     options_table_hook!(
         "session-added-to-group",
         "",

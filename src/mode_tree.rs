@@ -898,7 +898,12 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
             memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
             style_apply(&raw mut gc, oo, c!("tree-mode-selection-style"), null_mut());
             memcpy__(&raw mut box_gc, &raw const GRID_DEFAULT_CELL);
-            style_apply(&raw mut box_gc, oo, c!("tree-mode-border-style"), null_mut());
+            style_apply(
+                &raw mut box_gc,
+                oo,
+                c!("tree-mode-border-style"),
+                null_mut(),
+            );
 
             let dfg = gc.fg;
             let dfg0 = gc0.fg;
@@ -950,7 +955,12 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
                     format_add!(ft, "mode_tree_key", "");
                 }
                 format_add!(ft, "mode_tree_key_width", "{}", keylen);
-                format_add!(ft, "mode_tree_selected", "{}", (i as u32 == mtd.current) as i32);
+                format_add!(
+                    ft,
+                    "mode_tree_selected",
+                    "{}",
+                    (i as u32 == mtd.current) as i32
+                );
                 let depth = mtd.line_list[i].depth;
                 if depth == 0 {
                     format_add!(ft, "mode_tree_repeat", "{}", 0);
@@ -1022,15 +1032,36 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
                     (&raw mut gc, &raw const gc, gc.bg as u32, 1)
                 };
                 screen_write_clearendofline(&raw mut ctx, bg);
-                format_draw(&raw mut ctx, prefix_gc, prefix_width, &prefix, null_mut(), default_colours);
+                format_draw(
+                    &raw mut ctx,
+                    prefix_gc,
+                    prefix_width,
+                    &prefix,
+                    null_mut(),
+                    default_colours,
+                );
                 if left != 0 {
                     screen_write_cursormove(&raw mut ctx, prefix_width as i32, row, 0);
-                    format_draw(&raw mut ctx, line_gc, left, &text, null_mut(), default_colours);
+                    format_draw(
+                        &raw mut ctx,
+                        line_gc,
+                        left,
+                        &text,
+                        null_mut(),
+                        default_colours,
+                    );
                     if let Some(item_text) = cstr_to_str_((*mti).text)
                         && width < w
                     {
                         screen_write_cursormove(&raw mut ctx, width as i32, row, 0);
-                        format_draw(&raw mut ctx, line_gc, w - width, &item_text, null_mut(), default_colours);
+                        format_draw(
+                            &raw mut ctx,
+                            line_gc,
+                            w - width,
+                            &item_text,
+                            null_mut(),
+                            default_colours,
+                        );
                     }
                 }
 
@@ -1271,7 +1302,10 @@ pub unsafe fn mode_tree_set_prompt<T>(
             && !c.is_null()
         {
             (*mtd).references += 1;
-            cmdq_append(c, cmdq_get_callback!(mode_tree_prompt_accept, mtd.cast()).as_ptr());
+            cmdq_append(
+                c,
+                cmdq_get_callback!(mode_tree_prompt_accept, mtd.cast()).as_ptr(),
+            );
         }
     }
 }
@@ -1284,7 +1318,10 @@ fn mode_tree_is_lowercase(s: &[u8]) -> bool {
 /// Whether `needle` is in `haystack`, ignoring the case of ASCII letters if `icase`.
 pub fn mode_tree_find(haystack: &[u8], needle: &[u8], icase: bool) -> bool {
     if icase {
-        needle.is_empty() || haystack.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+        needle.is_empty()
+            || haystack
+                .windows(needle.len())
+                .any(|w| w.eq_ignore_ascii_case(needle))
     } else {
         memchr::memmem::find(haystack, needle).is_some()
     }
@@ -1513,7 +1550,10 @@ pub unsafe fn mode_tree_menu_callback(
         let mtd: *mut mode_tree_data = (*mtm).data.cast();
 
         'out: {
-            if (*mtd).dead != 0 || (*(*mtm).c).flags.intersects(client_flag::DEAD) || key == KEYC_NONE {
+            if (*mtd).dead != 0
+                || (*(*mtm).c).flags.intersects(client_flag::DEAD)
+                || key == KEYC_NONE
+            {
                 break 'out;
             }
 
@@ -1603,16 +1643,32 @@ unsafe fn mode_tree_draw_help(mtd: &mut mode_tree_data, ctx: *mut screen_write_c
 
         let mut box_gc: grid_cell = zeroed();
         memcpy__(&raw mut box_gc, &raw const GRID_DEFAULT_CELL);
-        style_apply(&raw mut box_gc, (*(*mtd.wp).window).options, c!("tree-mode-border-style"), null_mut());
+        style_apply(
+            &raw mut box_gc,
+            (*(*mtd.wp).window).options,
+            c!("tree-mode-border-style"),
+            null_mut(),
+        );
         let mut gc: grid_cell = zeroed();
         memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
         let ft = format_create_defaults(null_mut(), null_mut(), null_mut(), null_mut(), mtd.wp);
         screen_write_cursormove(ctx, x as i32, y as i32, 0);
-        screen_write_box(ctx, box_w, box_h, box_lines::BOX_LINES_DEFAULT, &box_gc, None);
+        screen_write_box(
+            ctx,
+            box_w,
+            box_h,
+            box_lines::BOX_LINES_DEFAULT,
+            &box_gc,
+            None,
+        );
 
         y += 1;
         x += 1;
-        for line in MODE_TREE_HELP_START.iter().chain(lines).chain(&MODE_TREE_HELP_END) {
+        for line in MODE_TREE_HELP_START
+            .iter()
+            .chain(lines)
+            .chain(&MODE_TREE_HELP_END)
+        {
             mode_tree_draw_help_line(ctx, &gc, ft, line, item, x, y, w);
             y += 1;
         }
@@ -1644,25 +1700,21 @@ pub unsafe fn mode_tree_display_menu(
         let mti = (&(*mtd).line_list)[line as usize].item;
 
         let (items, title) = if outside == 0 {
-            (
-                (*mtd).menu,
-                format!("#[align=centre]{}", _s((*mti).name)),
-            )
+            ((*mtd).menu, format!("#[align=centre]{}", _s((*mti).name)))
         } else {
             (MODE_TREE_MENU_ITEMS.as_slice(), String::new())
         };
         let menu = Box::leak(menu_create(&title));
         menu_add_items(menu, items, null_mut(), c, null_mut());
 
-        let mtm = Box::leak(Box::new(mode_tree_menu {
-            data: mtd,
-            c,
-            line,
-        })) as *mut mode_tree_menu;
+        let mtm = Box::leak(Box::new(mode_tree_menu { data: mtd, c, line })) as *mut mode_tree_menu;
         (*c).references += 1;
         (*mtd).references += 1;
 
-        #[expect(clippy::manual_midpoint, reason = "not really being used as midpoint calculation")]
+        #[expect(
+            clippy::manual_midpoint,
+            reason = "not really being used as midpoint calculation"
+        )]
         if x >= (menu.width + 4) / 2 {
             x -= (menu.width + 4) / 2;
         } else {
@@ -2086,7 +2138,8 @@ pub unsafe fn mode_tree_run_command(
         let command = cmd_template_replace(template, name, 1);
         if !command.is_null() && *command != b'\0' {
             let state = cmdq_new_state(fs, null_mut(), cmdq_state_flags::empty());
-            let status = cmd_parse_and_append(&cstr_to_str(command), None, c, state, &raw mut error);
+            let status =
+                cmd_parse_and_append(&cstr_to_str(command), None, c, state, &raw mut error);
             if status == cmd_parse_status::CMD_PARSE_ERROR {
                 if !c.is_null() {
                     *error = (*error).to_ascii_uppercase();

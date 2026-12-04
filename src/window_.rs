@@ -16,10 +16,10 @@ use crate::libc::{
     FIONREAD, FNM_CASEFOLD, TIOCSWINSZ, close, fnmatch, free, gethostname, gettimeofday, ioctl,
     isspace, memset, regcomp, regex_t, regexec, regfree, strlen, winsize,
 };
+use crate::options_::{options_create, options_free, options_get_number___};
 #[cfg(feature = "utempter")]
 use crate::utempter::utempter_remove_record;
 use crate::*;
-use crate::options_::{options_create, options_free, options_get_number___};
 
 /// Default pixel cell sizes.
 pub const DEFAULT_XPIXEL: u32 = 16;
@@ -369,8 +369,7 @@ pub unsafe fn window_pane_destroy_ready(wp: *mut window_pane) -> bool {
             return false;
         }
         // The same for an editor, which needs the status to know if it has finished.
-        if !(*wp).editor.is_null() && !(*wp).flags.intersects(window_pane_flags::PANE_STATUSREADY)
-        {
+        if !(*wp).editor.is_null() && !(*wp).flags.intersects(window_pane_flags::PANE_STATUSREADY) {
             return false;
         }
     }
@@ -454,7 +453,11 @@ unsafe fn window_fire_renamed(w: *mut window, old_name: &[u8]) {
         event_payload_set_target(&mut ep, &raw const fs);
         event_payload_set_window(&mut ep, "window", w);
         event_payload_set_string(&mut ep, "old_name", old_name);
-        event_payload_set_string(&mut ep, "new_name", CStr::from_ptr((*w).name.cast()).to_bytes());
+        event_payload_set_string(
+            &mut ep,
+            "new_name",
+            CStr::from_ptr((*w).name.cast()).to_bytes(),
+        );
         events_fire("window-renamed", ep);
     }
 }
@@ -886,9 +889,7 @@ pub unsafe fn window_get_active_at(w: *mut window, x: u32, y: u32) -> *mut windo
         // lower pane stop working.
         if pane_status == pane_status::PANE_STATUS_TOP as i32 {
             for wp in tailq_foreach::<_, discr_zentry>(&raw mut (*w).z_index).map(NonNull::as_ptr) {
-                if !window_pane_is_visible(wp)
-                    || window_pane_is_floating(wp)
-                {
+                if !window_pane_is_visible(wp) || window_pane_is_floating(wp) {
                     continue;
                 }
                 let (xoff, yoff, sx, _) = window_pane_full_size_offset(wp);
@@ -1527,7 +1528,10 @@ pub unsafe fn window_pane_printable_flags(wp: *mut window_pane) -> String {
         if window_pane_is_floating(wp) {
             flags.push('F');
         }
-        if (*wp).flags.intersects(window_pane_flags::PANE_FLOATOVERZOOM) {
+        if (*wp)
+            .flags
+            .intersects(window_pane_flags::PANE_FLOATOVERZOOM)
+        {
             flags.push('A');
         }
         if wp == (*w).modal {
@@ -1833,7 +1837,12 @@ pub unsafe fn window_pane_resize(wp: *mut window_pane, sx: u32, sy: u32) {
             sx,
             sy,
         );
-        screen_resize(&raw mut (*wp).base, sx, sy, (*wp).base.saved_grid.is_null() as i32);
+        screen_resize(
+            &raw mut (*wp).base,
+            sx,
+            sy,
+            (*wp).base.saved_grid.is_null() as i32,
+        );
 
         if let Some(wme) = NonNull::new(tailq_first(&raw mut (*wp).modes)) {
             ((*(*wme.as_ptr()).mode).resize)(wme, sx, sy);
@@ -1988,7 +1997,11 @@ pub unsafe fn window_pane_set_prompt<T>(
     prompt_type: prompt_type,
 ) {
     unsafe {
-        let s = if c.is_null() { null_mut() } else { (*c).session };
+        let s = if c.is_null() {
+            null_mut()
+        } else {
+            (*c).session
+        };
 
         window_pane_clear_prompt(wp);
 
@@ -2169,7 +2182,11 @@ pub unsafe fn window_pane_paste(wp: *mut window_pane, key: key_code, buf: *mut u
             return;
         }
 
-        if KEYC_IS_PASTE(key) && !(*(*wp).screen).mode.intersects(mode_flag::MODE_BRACKETPASTE) {
+        if KEYC_IS_PASTE(key)
+            && !(*(*wp).screen)
+                .mode
+                .intersects(mode_flag::MODE_BRACKETPASTE)
+        {
             return;
         }
 
@@ -2823,7 +2840,11 @@ pub unsafe fn window_pane_scrollbar_overlay_visible(wp: *mut window_pane) -> boo
 }
 
 /// The timer of an auto-hide scrollbar ended: hide it.
-unsafe extern "C-unwind" fn window_pane_scrollbar_timer(_fd: i32, _events: i16, wp: NonNull<window_pane>) {
+unsafe extern "C-unwind" fn window_pane_scrollbar_timer(
+    _fd: i32,
+    _events: i16,
+    wp: NonNull<window_pane>,
+) {
     unsafe {
         window_pane_scrollbar_hide(wp.as_ptr());
     }
@@ -2845,7 +2866,8 @@ pub unsafe fn window_pane_scrollbar_start_timer(wp: *mut window_pane) {
             return;
         }
 
-        let delay: u32 = options_get_number___(&*(*(*wp).window).options, "pane-scrollbars-timeout");
+        let delay: u32 =
+            options_get_number___(&*(*(*wp).window).options, "pane-scrollbars-timeout");
         let delay = u64::from(delay);
         let tv = timeval {
             tv_sec: (delay / 1000) as _,
@@ -3058,7 +3080,10 @@ pub unsafe fn window_pane_send_theme_update(wp: *mut window_pane) {
         if !(*wp).flags.intersects(window_pane_flags::PANE_THEMECHANGED) {
             return;
         }
-        if !(*(*wp).screen).mode.intersects(mode_flag::MODE_THEME_UPDATES) {
+        if !(*(*wp).screen)
+            .mode
+            .intersects(mode_flag::MODE_THEME_UPDATES)
+        {
             return;
         }
 
@@ -3086,7 +3111,11 @@ pub unsafe fn window_pane_send_theme_update(wp: *mut window_pane) {
 }
 
 /// Get the range at a position of the pane border status line, if there is one there.
-pub unsafe fn window_pane_status_get_range(wp: *mut window_pane, x: u32, y: u32) -> *mut style_range {
+pub unsafe fn window_pane_status_get_range(
+    wp: *mut window_pane,
+    x: u32,
+    y: u32,
+) -> *mut style_range {
     unsafe {
         if wp.is_null() {
             return null_mut();
@@ -3115,8 +3144,11 @@ pub unsafe fn window_pane_status_get_range(wp: *mut window_pane, x: u32, y: u32)
 pub unsafe fn window_get_pane_lines(w: *mut window) -> pane_lines {
     unsafe {
         // The option is a choice, so the value is in range.
-        pane_lines::try_from(options_get_number___::<i32>(&*(*w).options, "pane-border-lines"))
-            .unwrap_or_default()
+        pane_lines::try_from(options_get_number___::<i32>(
+            &*(*w).options,
+            "pane-border-lines",
+        ))
+        .unwrap_or_default()
     }
 }
 
@@ -3175,4 +3207,3 @@ pub unsafe fn window_pane_get_pane_status(wp: *mut window_pane) -> i32 {
         status
     }
 }
-

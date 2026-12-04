@@ -12,7 +12,9 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use crate::cmd_resize_pane::cmd_resize_pane_mouse_position;
-use crate::options_::{options_find_choice, options_search, options_set_number, options_set_string};
+use crate::options_::{
+    options_find_choice, options_search, options_set_number, options_set_string,
+};
 use crate::*;
 
 const SPLIT_WINDOW_TEMPLATE: *const u8 = c!("#{session_name}:#{window_index}.#{pane_index}");
@@ -21,7 +23,12 @@ pub static CMD_NEW_PANE_ENTRY: cmd_entry = cmd_entry {
     name: "new-pane",
     alias: Some("newp"),
 
-    args: args_parse::new("AbB:Cc:Dde:EfF:hIkl:KLMm:Op:PR:s:S:t:T:vWx:X:y:Y:Z", 0, -1, None),
+    args: args_parse::new(
+        "AbB:Cc:Dde:EfF:hIkl:KLMm:Op:PR:s:S:t:T:vWx:X:y:Y:Z",
+        0,
+        -1,
+        None,
+    ),
     usage: "[-AbCDefhIkKLMOPvWZ] [-B border-lines] [-c start-directory] [-e environment] [-F format] [-l size] [-m message] [-p percentage] [-s style] [-S active-border-style] [-R inactive-border-style] [-T title] [-x width] [-y height] [-X x-position] [-Y y-position] [-t target-pane] [shell-command [argument ...]]",
 
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
@@ -90,8 +97,14 @@ unsafe fn cmd_split_window_set_options(
         }
         let style = args_get_(args, 'R');
         if !style.is_null()
-            && options_set_string!((*new_wp).options, "pane-border-style", false, "{}", _s(style))
-                .is_null()
+            && options_set_string!(
+                (*new_wp).options,
+                "pane-border-style",
+                false,
+                "{}",
+                _s(style)
+            )
+            .is_null()
         {
             cmdq_error!(item, "bad inactive border style: {}", _s(style));
             return false;
@@ -324,8 +337,7 @@ unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
             cmd_find_from_winlink_pane(current, wl, new_wp, cmd_find_flags::empty());
         }
 
-        if restore_zoom
-            || (!flags.intersects(spawn_flags::SPAWN_FLOATING) && !args_has(args, 'O'))
+        if restore_zoom || (!flags.intersects(spawn_flags::SPAWN_FLOATING) && !args_has(args, 'O'))
         {
             window_pop_zoom((*wp).window);
             server_redraw_window((*wp).window);

@@ -89,7 +89,11 @@ fn json_error(reason: &str, input: &[u8], loc: usize) -> String {
     if rest.is_empty() {
         return reason.to_string();
     }
-    let ellipsis = if rest.len() > ERROR_CTX_LEN { "..." } else { "" };
+    let ellipsis = if rest.len() > ERROR_CTX_LEN {
+        "..."
+    } else {
+        ""
+    };
     let ctx = &rest[..rest.len().min(ERROR_CTX_LEN)];
     format!("{reason}: {}{ellipsis}", String::from_utf8_lossy(ctx))
 }
@@ -233,7 +237,9 @@ impl Parser<'_> {
     }
 
     fn text(&self, tok: Token) -> &[u8] {
-        self.input.get(tok.offset..tok.offset + tok.len).unwrap_or_default()
+        self.input
+            .get(tok.offset..tok.offset + tok.len)
+            .unwrap_or_default()
     }
 
     /// Parse a quoted string and return the text between the quotes.
@@ -531,10 +537,7 @@ mod tests {
             ok(r#" { "z":true, "a":-9223372036854775808, "m":[{}, {"x":false}] } "#),
             r#"{"a":-9223372036854775808,"m":[{},{"x":false}],"z":true}"#
         );
-        assert_eq!(
-            ok("\t{\n\"a\" :\r1 ,\"b\":[ ] }\n"),
-            r#"{"a":1,"b":[]}"#
-        );
+        assert_eq!(ok("\t{\n\"a\" :\r1 ,\"b\":[ ] }\n"), r#"{"a":1,"b":[]}"#);
         // Keys sort as bytes, like strcmp.
         assert_eq!(
             ok(r#"{"b":1,"a":2,"B":3,"_":5,"0":6,"a1":7}"#),
@@ -552,7 +555,10 @@ mod tests {
             ok(r#"{"max":9223372036854775807,"min":-9223372036854775808}"#),
             r#"{"max":9223372036854775807,"min":-9223372036854775808}"#
         );
-        assert_eq!(ok(r#"{"a":0,"b":-0,"c":10,"d":-10}"#), r#"{"a":0,"b":0,"c":10,"d":-10}"#);
+        assert_eq!(
+            ok(r#"{"a":0,"b":-0,"c":10,"d":-10}"#),
+            r#"{"a":0,"b":0,"c":10,"d":-10}"#
+        );
         for bad in [
             "00", "01", "-00", "-01", "1.0", "1.", "1e2", "1E2", "0x10", "1_0", "1a", "-1-", "1\"",
             "1:2", "1{", "1[",
@@ -561,9 +567,18 @@ mod tests {
             assert_eq!(err(&format!("{{\"x\":{bad}}}")), want);
         }
         // Too big for 64 bits.
-        assert_eq!(err(r#"{"x":9223372036854775808}"#), "invalid number: 92233720...");
-        assert_eq!(err(r#"{"x":-9223372036854775809}"#), "invalid number: -9223372...");
-        assert_eq!(err(r#"{"x":99999999999999999999}"#), "invalid number: 99999999...");
+        assert_eq!(
+            err(r#"{"x":9223372036854775808}"#),
+            "invalid number: 92233720..."
+        );
+        assert_eq!(
+            err(r#"{"x":-9223372036854775809}"#),
+            "invalid number: -9223372..."
+        );
+        assert_eq!(
+            err(r#"{"x":99999999999999999999}"#),
+            "invalid number: 99999999..."
+        );
         // Not a number at all: it has to be a boolean.
         for bad in ["-", "-a", ".5", "+1", "--1"] {
             let want = format!("invalid boolean: {bad}}}");
@@ -574,7 +589,10 @@ mod tests {
     #[test]
     fn booleans() {
         assert_eq!(ok(r#"{"a":true,"b":false}"#), r#"{"a":true,"b":false}"#);
-        assert_eq!(ok("{\"a\":true\n,\"b\":false\t}"), r#"{"a":true,"b":false}"#);
+        assert_eq!(
+            ok("{\"a\":true\n,\"b\":false\t}"),
+            r#"{"a":true,"b":false}"#
+        );
         for bad in ["tru", "True", "falsee", "null", "x", "\u{e9}"] {
             let input = format!("{{\"x\":{bad}}}");
             assert_eq!(err(&input), format!("invalid boolean: {bad}}}"));
@@ -605,7 +623,9 @@ mod tests {
         assert_eq!(err(r#"{"x":""}"#), r#"invalid string: ""}"#);
         assert_eq!(err(r#"{"":1}"#), r#"invalid key: "":1}"#);
         // The error is at the start of the string body.
-        for bad in ["~q", "~x20", "~a", "~u123", "~u12", "~u1", "~u", "~u12x4", "~uGGGG"] {
+        for bad in [
+            "~q", "~x20", "~a", "~u123", "~u12", "~u1", "~u", "~u12x4", "~uGGGG",
+        ] {
             let input = format!("{{\"x\":\"{bad}\"}}");
             let want = format!("tokenization error: {bad}\"}}");
             assert_eq!(err(&input), want);
@@ -613,8 +633,14 @@ mod tests {
         assert_eq!(err(r#"{"x":"~"}"#), r#"tokenization error: ~"}"#);
         assert_eq!(err(r#"{"x":"~~~"}"#), r#"tokenization error: ~~~"}"#);
         assert_eq!(err(r#"{"x":"~"#), "tokenization error: ~");
-        assert_eq!(err(r#"{"x":"unterminated}"#), "tokenization error: untermin...");
-        assert_eq!(err(r#"{"x":"unterminated"#), "tokenization error: untermin...");
+        assert_eq!(
+            err(r#"{"x":"unterminated}"#),
+            "tokenization error: untermin..."
+        );
+        assert_eq!(
+            err(r#"{"x":"unterminated"#),
+            "tokenization error: untermin..."
+        );
         assert_eq!(err(r#"{"x":""#), r#"invalid string: ""#);
         // A control character is not allowed in a string, but DEL is.
         assert_eq!(err("{\"x\":\"a\nb\"}"), "tokenization error: a\nb\"}");
@@ -629,7 +655,10 @@ mod tests {
         assert_eq!(err(r#"{"x":"a""b"}"#), r#"invalid object: "b"}"#);
         assert_eq!(err(r#"{"x":"a" "b"}"#), r#"invalid object: "b"}"#);
         // Format characters are not special.
-        assert_eq!(ok(r##"{"x":"#{session_name}%H"}"##), r##"{"x":"#{session_name}%H"}"##);
+        assert_eq!(
+            ok(r##"{"x":"#{session_name}%H"}"##),
+            r##"{"x":"#{session_name}%H"}"##
+        );
     }
 
     #[test]
@@ -650,7 +679,10 @@ mod tests {
         assert_eq!(err(r#"{"x""#), "missing colon: \"");
         assert_eq!(err(r#"{"x":"#), "unexpected value when parsing object: :");
         assert_eq!(err(r#"{"x":}"#), "unexpected value when parsing object: }");
-        assert_eq!(err(r#"{"x":,}"#), "unexpected value when parsing object: ,}");
+        assert_eq!(
+            err(r#"{"x":,}"#),
+            "unexpected value when parsing object: ,}"
+        );
         assert_eq!(err(r#"{"x":1"#), "tokenization error: 1");
         assert_eq!(err(r#"{"x":1 "y":2}"#), "invalid object: \"y\":2}");
         assert_eq!(err(r#"{"x":1,,"y":2}"#), "invalid key: ,\"y\":2}");
@@ -660,7 +692,10 @@ mod tests {
         assert_eq!(err(r#"{"x":1, "#), "invalid key:  ");
         assert_eq!(err(r#"{"x":1,"x":2}"#), "duplicate key: :2}");
         assert_eq!(err(r#"{"a":1,"a"}"#), "duplicate key: }");
-        assert_eq!(err(r#"{"a":1,"a":2,"b":3}"#), "duplicate key: :2,\"b\":3...");
+        assert_eq!(
+            err(r#"{"a":1,"a":2,"b":3}"#),
+            "duplicate key: :2,\"b\":3..."
+        );
         assert_eq!(err(r#"{"x":{"#), "invalid key: {");
         assert_eq!(err(r#"{"x":{}"#), "invalid object: }");
         assert_eq!(err(r#"{"x":{"y":1,}}"#), "invalid object: ,}}");
@@ -669,7 +704,10 @@ mod tests {
 
     #[test]
     fn arrays() {
-        assert_eq!(ok(r#"{"x":[{},{"y":1},{"z":[{}]}]}"#), r#"{"x":[{},{"y":1},{"z":[{}]}]}"#);
+        assert_eq!(
+            ok(r#"{"x":[{},{"y":1},{"z":[{}]}]}"#),
+            r#"{"x":[{},{"y":1},{"z":[{}]}]}"#
+        );
         assert_eq!(err(r#"{"x":["#), "invalid array member: [");
         assert_eq!(err(r#"{"x":[}"#), "invalid array member: }");
         assert_eq!(err(r#"{"x":[{}"#), "invalid array: }");
@@ -678,7 +716,10 @@ mod tests {
         assert_eq!(err(r#"{"x":[{}{}]}"#), "invalid array: {}]}");
         assert_eq!(err(r#"{"x":[{},,{}]}"#), "invalid array member: ,{}]}");
         assert_eq!(err(r#"{"x":[,]}"#), "invalid array member: ,]}");
-        assert_eq!(err(r#"{"x":[{"y":}]}"#), "unexpected value when parsing object: }]}");
+        assert_eq!(
+            err(r#"{"x":[{"y":}]}"#),
+            "unexpected value when parsing object: }]}"
+        );
         assert_eq!(err(r#"{"x":[{}]"#), "invalid object: ]");
         assert_eq!(err(r#"{"x":[{}],}"#), "invalid object: ,}");
         assert_eq!(err(r#"{"x":[{"y":1,}]}"#), "invalid object: ,}]}");
@@ -700,7 +741,10 @@ mod tests {
         assert_eq!(err(r#"{"x":abcdefg}"#), "invalid boolean: abcdefg}");
         assert_eq!(err(r#"{"x":abcdefgh}"#), "invalid boolean: abcdefgh...");
         // The context is cut in bytes: a multibyte character may be cut in two.
-        assert_eq!(err("{\"x\":\u{65e5}\u{672c}\u{8a9e}}"), "invalid boolean: \u{65e5}\u{672c}\u{fffd}...");
+        assert_eq!(
+            err("{\"x\":\u{65e5}\u{672c}\u{8a9e}}"),
+            "invalid boolean: \u{65e5}\u{672c}\u{fffd}..."
+        );
     }
 
     #[test]
@@ -715,19 +759,31 @@ mod tests {
         assert_eq!(err(&deep(1000)), "parse depth exceeded: {\"x\":{\"x...");
         assert_eq!(err(&deep_array(201)), "parse depth exceeded: {}]}]}]}...");
         assert_eq!(err(&deep_array(202)), "parse depth exceeded: {\"x\":[{}...");
-        assert_eq!(err(&deep_array(1000)), "parse depth exceeded: {\"x\":[{\"...");
+        assert_eq!(
+            err(&deep_array(1000)),
+            "parse depth exceeded: {\"x\":[{\"..."
+        );
         // Siblings do not add up.
         let wide = format!("{{\"a\":{},\"b\":{}}}", deep(199), deep(199));
         assert_eq!(ok(&wide), wide);
         // Open objects with no close stop at the limit, not at a stack overflow.
-        assert_eq!(err(&"{\"x\":".repeat(5000)), "parse depth exceeded: {\"x\":{\"x...");
+        assert_eq!(
+            err(&"{\"x\":".repeat(5000)),
+            "parse depth exceeded: {\"x\":{\"x..."
+        );
         assert_eq!(err(&"[".repeat(5000)), "expected object: [[[[[[[[...");
-        assert_eq!(err(&"{\"x\":[".repeat(5000)), "parse depth exceeded: {\"x\":[{\"...");
+        assert_eq!(
+            err(&"{\"x\":[".repeat(5000)),
+            "parse depth exceeded: {\"x\":[{\"..."
+        );
     }
 
     #[test]
     fn input_ends_at_a_nul() {
-        assert_eq!(json_parse(b"{}\0junk"), Ok(JsonNode::Object(BTreeMap::new())));
+        assert_eq!(
+            json_parse(b"{}\0junk"),
+            Ok(JsonNode::Object(BTreeMap::new()))
+        );
         assert_eq!(json_parse(b"\0{}"), Err("empty input".to_string()));
     }
 
@@ -764,23 +820,56 @@ mod tests {
         assert_eq!(json_find_string(&jn, "s"), Ok(&b"a~n"[..]));
         assert_eq!(json_find_number(&jn, "n"), Ok(-7));
         assert_eq!(json_find_boolean(&jn, "b"), Ok(false));
-        assert_eq!(json_find_boolean(json_find_object(&jn, "o").unwrap(), "k"), Ok(true));
+        assert_eq!(
+            json_find_boolean(json_find_object(&jn, "o").unwrap(), "k"),
+            Ok(true)
+        );
         assert_eq!(json_find_array(&jn, "a").map(<[JsonNode]>::len), Ok(2));
     }
 
     #[test]
     fn find_typed_errors_name_the_key_and_the_type() {
         let jn = json_parse(br#"{"s":"a","n":1,"b":true,"o":{},"a":[]}"#).unwrap();
-        assert_eq!(json_find_string(&jn, "x"), Err("key \"x\" not found".to_string()));
-        assert_eq!(json_find_number(&jn, "x"), Err("key \"x\" not found".to_string()));
-        assert_eq!(json_find_boolean(&jn, "x"), Err("key \"x\" not found".to_string()));
-        assert_eq!(json_find_object(&jn, "x").map(drop), Err("key \"x\" not found".to_string()));
-        assert_eq!(json_find_array(&jn, "x"), Err("key \"x\" not found".to_string()));
-        assert_eq!(json_find_string(&jn, "n"), Err("key \"n\" expected a string".to_string()));
-        assert_eq!(json_find_number(&jn, "s"), Err("key \"s\" expected a number".to_string()));
-        assert_eq!(json_find_boolean(&jn, "n"), Err("key \"n\" expected a boolean".to_string()));
-        assert_eq!(json_find_object(&jn, "a").map(drop), Err("key \"a\" expected an object".to_string()));
-        assert_eq!(json_find_array(&jn, "o"), Err("key \"o\" expected an array".to_string()));
+        assert_eq!(
+            json_find_string(&jn, "x"),
+            Err("key \"x\" not found".to_string())
+        );
+        assert_eq!(
+            json_find_number(&jn, "x"),
+            Err("key \"x\" not found".to_string())
+        );
+        assert_eq!(
+            json_find_boolean(&jn, "x"),
+            Err("key \"x\" not found".to_string())
+        );
+        assert_eq!(
+            json_find_object(&jn, "x").map(drop),
+            Err("key \"x\" not found".to_string())
+        );
+        assert_eq!(
+            json_find_array(&jn, "x"),
+            Err("key \"x\" not found".to_string())
+        );
+        assert_eq!(
+            json_find_string(&jn, "n"),
+            Err("key \"n\" expected a string".to_string())
+        );
+        assert_eq!(
+            json_find_number(&jn, "s"),
+            Err("key \"s\" expected a number".to_string())
+        );
+        assert_eq!(
+            json_find_boolean(&jn, "n"),
+            Err("key \"n\" expected a boolean".to_string())
+        );
+        assert_eq!(
+            json_find_object(&jn, "a").map(drop),
+            Err("key \"a\" expected an object".to_string())
+        );
+        assert_eq!(
+            json_find_array(&jn, "o"),
+            Err("key \"o\" expected an array".to_string())
+        );
         // A node that is not an object has no fields.
         assert_eq!(
             json_find_number(json_find(&jn, "s").unwrap(), "n"),

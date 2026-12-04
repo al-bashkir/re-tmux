@@ -160,7 +160,11 @@ unsafe fn cmd_resize_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
 
             let mut argval = args_get(args, flag);
             if argval.is_null() {
-                argval = if args_count(args) == 0 { c!("1") } else { args_string(args, 0) };
+                argval = if args_count(args) == 0 {
+                    c!("1")
+                } else {
+                    args_string(args, 0)
+                };
             }
 
             let mut adjust = match strtonum(argval, i32::MIN, i32::MAX) {

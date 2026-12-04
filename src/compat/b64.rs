@@ -47,7 +47,13 @@ fn pton<'out>(src: &'_ [u8], dst: &'out mut [MaybeUninit<u8>]) -> Result<&'out m
     let mut it = src.iter().copied().filter(|b| !b.is_ascii_whitespace());
 
     // The value of a character of the alphabet.
-    let val = |ch: u8| REVERSE.get(ch as usize).copied().filter(|&v| v < 64).ok_or(());
+    let val = |ch: u8| {
+        REVERSE
+            .get(ch as usize)
+            .copied()
+            .filter(|&v| v < 64)
+            .ok_or(())
+    };
 
     while let Some(ch) = it.next() {
         // Every group has four characters (the last one is padded with =).
@@ -220,8 +226,17 @@ mod tests {
 
         unsafe {
             // Missing padding, data after the padding, a target that is too small.
-            for input in [crate::c!("TWE"), crate::c!("TQ==TQ=="), crate::c!("TQ=A"), crate::c!("TWFuTWFu")] {
-                let size = if input == crate::c!("TWFuTWFu") { 5 } else { output.len() };
+            for input in [
+                crate::c!("TWE"),
+                crate::c!("TQ==TQ=="),
+                crate::c!("TQ=A"),
+                crate::c!("TWFuTWFu"),
+            ] {
+                let size = if input == crate::c!("TWFuTWFu") {
+                    5
+                } else {
+                    output.len()
+                };
                 assert_eq!(b64_pton(input, output.as_mut_ptr(), size), -1);
             }
         }

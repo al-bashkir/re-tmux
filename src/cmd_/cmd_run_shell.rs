@@ -232,7 +232,15 @@ pub unsafe extern "C-unwind" fn cmd_run_shell_timer(
             .is_null()
             {
                 if (*cdata).item.is_null() {
-                    status_message_set!(c, -1, 1, false, false, "failed to run command: {}", _s(cmd));
+                    status_message_set!(
+                        c,
+                        -1,
+                        1,
+                        false,
+                        false,
+                        "failed to run command: {}",
+                        _s(cmd)
+                    );
                 } else {
                     cmdq_error!((*cdata).item, "failed to run command: {}", _s(cmd));
                     cmdq_continue((*cdata).item);

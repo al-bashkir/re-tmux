@@ -804,7 +804,12 @@ mod tests {
             if n.is_null() {
                 return 1;
             }
-            assert_eq!(rb_parent::<node, ()>(n), parent, "parent link of {}", (*n).key);
+            assert_eq!(
+                rb_parent::<node, ()>(n),
+                parent,
+                "parent link of {}",
+                (*n).key
+            );
             assert!((*n).key >= lo && (*n).key <= hi, "order at {}", (*n).key);
             let (l, r) = (rb_left::<node, ()>(n), rb_right::<node, ()>(n));
             if rb_color::<node, ()>(n) == rb_color::RB_RED {
@@ -826,9 +831,14 @@ mod tests {
     unsafe fn check_tree(head: *mut rb_head<node>, want: &[u32]) {
         unsafe {
             let root = rb_root(head);
-            assert!(root.is_null() || rb_color::<node, ()>(root) == rb_color::RB_BLACK, "red root");
+            assert!(
+                root.is_null() || rb_color::<node, ()>(root) == rb_color::RB_BLACK,
+                "red root"
+            );
             check(root, null_mut(), 0, u32::MAX);
-            let got: Vec<u32> = rb_foreach::<node, ()>(head).map(|n| (*n.as_ptr()).key).collect();
+            let got: Vec<u32> = rb_foreach::<node, ()>(head)
+                .map(|n| (*n.as_ptr()).key)
+                .collect();
             assert_eq!(got, want);
         }
     }
@@ -849,7 +859,12 @@ mod tests {
         unsafe {
             let mut head = rb_head::<node>::rb_init();
             let nodes: Vec<*mut node> = (0..N)
-                .map(|key| Box::into_raw(Box::new(node { key, entry: rb_entry::default() })))
+                .map(|key| {
+                    Box::into_raw(Box::new(node {
+                        key,
+                        entry: rb_entry::default(),
+                    }))
+                })
                 .collect();
             let mut live: Vec<u32> = Vec::new();
             for k in order(1) {

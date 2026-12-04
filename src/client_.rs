@@ -26,8 +26,8 @@ use crate::libc::{
     memset, open, sigaction, sigemptyset, sockaddr, sockaddr_un, socket, strerror, strlen,
     strsignal, system, tcgetattr, tcsetattr, unlink, waitpid,
 };
-use crate::*;
 use crate::options_::options_free;
+use crate::*;
 
 pub static mut CLIENT_PROC: *mut tmuxproc = null_mut();
 pub static mut CLIENT_PEER: *mut tmuxpeer = null_mut();
@@ -297,8 +297,12 @@ pub unsafe extern "C-unwind" fn client_main(
         }
         CLIENT_PEER = proc_add_peer(CLIENT_PROC, fd, Some(client_dispatch), null_mut());
 
-        let cwd =
-            find_cwd().map(|e| CString::new(std::os::unix::ffi::OsStringExt::into_vec(e.into_os_string())).unwrap());
+        let cwd = find_cwd().map(|e| {
+            CString::new(std::os::unix::ffi::OsStringExt::into_vec(
+                e.into_os_string(),
+            ))
+            .unwrap()
+        });
         let cwd = cwd.as_deref().or_else(|| find_home()).unwrap_or(c"/");
 
         ttynam = ttyname(STDIN_FILENO);
@@ -306,8 +310,7 @@ pub unsafe extern "C-unwind" fn client_main(
             ttynam = c!("");
         }
 
-        let termname = std::env::var("TERM")
-            .map_or_default(|s| CString::new(s).unwrap());
+        let termname = std::env::var("TERM").map_or_default(|s| CString::new(s).unwrap());
 
         /*
             // TODO no pledge

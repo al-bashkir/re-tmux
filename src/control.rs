@@ -633,7 +633,10 @@ pub unsafe fn control_write_output(c: *mut client, wp: *mut window_pane) {
                 return;
             }
 
-            if (*c).flags.intersects(CONTROL_IGNORE_FLAGS | client_flag::EXIT) {
+            if (*c)
+                .flags
+                .intersects(CONTROL_IGNORE_FLAGS | client_flag::EXIT)
+            {
                 cp = control_get_pane(c, wp);
                 if !cp.is_null() {
                     break 'ignore;
@@ -892,7 +895,8 @@ pub unsafe fn control_append_data(
             } else {
                 // Add a run of printable bytes in one call.
                 let start = i;
-                while i + 1 < size && *new_data.add(i + 1) >= b' ' && *new_data.add(i + 1) != b'\\' {
+                while i + 1 < size && *new_data.add(i + 1) >= b' ' && *new_data.add(i + 1) != b'\\'
+                {
                     i += 1;
                 }
                 evbuffer_add(message, new_data.add(start).cast(), i - start + 1);

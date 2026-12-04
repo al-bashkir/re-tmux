@@ -11,8 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::*;
 use crate::options_::*;
+use crate::*;
 
 static WINDOW_CUSTOMIZE_DEFAULT_FORMAT: &str = concat!(
     "#{?is_option,",
@@ -310,7 +310,16 @@ unsafe fn window_customize_write_value(
         if sy == 0 {
             return false;
         }
-        if !screen_write_text!(ctx, cx, sx, sy, 1, &raw const GRID_DEFAULT_CELL, "{}", label) {
+        if !screen_write_text!(
+            ctx,
+            cx,
+            sx,
+            sy,
+            1,
+            &raw const GRID_DEFAULT_CELL,
+            "{}",
+            label
+        ) {
             return false;
         }
         if (*s).cy - cy >= sy {
@@ -336,7 +345,10 @@ unsafe fn window_customize_write_hook_fire(
 ) -> bool {
     unsafe {
         let (fire_count, fire_time) = if !options_get_monitor_data(o).is_null() {
-            (hooks_monitor_get_fire_count(o), hooks_monitor_get_fire_time(o))
+            (
+                hooks_monitor_get_fire_count(o),
+                hooks_monitor_get_fire_time(o),
+            )
         } else {
             (options_get_fire_count(o), options_get_fire_time(o))
         };
@@ -379,7 +391,10 @@ unsafe fn window_customize_free_item(item: *mut window_customize_itemdata) {
 }
 
 /// Return if an option (or an item of an array option) differs from its default.
-unsafe fn window_customize_option_is_changed(o: *mut options_entry, array_key: Option<&str>) -> bool {
+unsafe fn window_customize_option_is_changed(
+    o: *mut options_entry,
+    array_key: Option<&str>,
+) -> bool {
     unsafe {
         let oe = options_table_entry(o);
 
@@ -485,15 +500,7 @@ unsafe fn window_customize_build_array(
 
             let text: *mut u8 = format_expand(ft, (*data).format);
             let tag = window_customize_get_tag(o, ai, oe);
-            mode_tree_add(
-                (*data).data,
-                top,
-                item.cast(),
-                tag,
-                &name,
-                text,
-                None,
-            );
+            mode_tree_add((*data).data, top, item.cast(), tag, &name, text, None);
             free_(text);
 
             free_(value);
@@ -605,15 +612,7 @@ unsafe fn window_customize_build_option(
             text = format_expand(ft, (*data).format);
         }
         let tag = window_customize_get_tag(o, null_mut(), oe);
-        let top = mode_tree_add(
-            (*data).data,
-            top,
-            item.cast(),
-            tag,
-            name,
-            text,
-            Some(false),
-        );
+        let top = mode_tree_add((*data).data, top, item.cast(), tag, name, text, Some(false));
         free_(text);
 
         if array == 0 {
@@ -623,10 +622,7 @@ unsafe fn window_customize_build_option(
     }
 }
 
-unsafe fn window_customize_find_user_options(
-    oo: *mut options,
-    list: &mut Vec<&str>
-) {
+unsafe fn window_customize_find_user_options(oo: *mut options, list: &mut Vec<&str>) {
     unsafe {
         let mut o = options_first(oo);
         while !o.is_null() {
@@ -890,7 +886,15 @@ unsafe fn window_customize_build_environment(
             return;
         }
 
-        let top = mode_tree_add((*data).data, null_mut(), null_mut(), tag, title, null_mut(), Some(false));
+        let top = mode_tree_add(
+            (*data).data,
+            null_mut(),
+            null_mut(),
+            tag,
+            title,
+            null_mut(),
+            Some(false),
+        );
         mode_tree_no_tag(top);
 
         let global = scope == window_customize_scope::WINDOW_CUSTOMIZE_GLOBAL_ENVIRONMENT;
@@ -941,7 +945,15 @@ unsafe fn window_customize_build_environment(
                 (_s(envname).to_string(), format_expand(ft, (*data).format))
             };
             let item_tag = (2u64 << 62) | (envent.addr() as u64);
-            mode_tree_add((*data).data, top, item.cast(), item_tag, &name, text, Some(false));
+            mode_tree_add(
+                (*data).data,
+                top,
+                item.cast(),
+                item_tag,
+                &name,
+                text,
+                Some(false),
+            );
             free_(text);
 
             envent = environ_next(envent);
@@ -1130,7 +1142,7 @@ unsafe fn window_customize_draw_key(
         ) {
             return;
         }
-        screen_write_cursormove(ctx, cx as i32, (*s).cy as i32 + 1, 0); /* skip line */
+        screen_write_cursormove(ctx, cx as i32, (*s).cy as i32 + 1, 0); // skip line
         if (*s).cy >= cy + sy - 1 {
             return;
         }
@@ -1162,21 +1174,14 @@ unsafe fn window_customize_draw_key(
         ) {
             return;
         }
-        screen_write_cursormove(ctx, cx as i32, (*s).cy as i32 + 1, 0); /* skip line */
+        screen_write_cursormove(ctx, cx as i32, (*s).cy as i32 + 1, 0); // skip line
         if (*s).cy >= cy + sy - 1 {
             return;
         }
 
         let cmd = cmd_list_print(&*(*bd).cmdlist, 0);
-        if !window_customize_write_value(
-            ctx,
-            cx,
-            sx,
-            sy - ((*s).cy - cy),
-            0,
-            "Command: ",
-            _s(cmd),
-        ) {
+        if !window_customize_write_value(ctx, cx, sx, sy - ((*s).cy - cy), 0, "Command: ", _s(cmd))
+        {
             free_(cmd);
             return;
         }
@@ -1274,7 +1279,7 @@ unsafe fn window_customize_draw_option(
             ) {
                 break 'out;
             }
-            screen_write_cursormove(ctx, cx as i32, (*s).cy as i32 + 1, 0); /* skip line */
+            screen_write_cursormove(ctx, cx as i32, (*s).cy as i32 + 1, 0); // skip line
             if (*s).cy >= cy + sy - 1 {
                 break 'out;
             }
@@ -1359,13 +1364,7 @@ unsafe fn window_customize_draw_option(
                         ) {
                             break 'out;
                         }
-                        window_customize_write_hook_fire(
-                            ctx,
-                            cx,
-                            sx,
-                            sy - ((*s).cy - cy),
-                            o,
-                        );
+                        window_customize_write_hook_fire(ctx, cx, sx, sy - ((*s).cy - cy), o);
                         break 'out;
                     }
                 } else if let Some(array_key) = &array_key {
@@ -1395,7 +1394,7 @@ unsafe fn window_customize_draw_option(
                     break 'out;
                 }
             }
-            screen_write_cursormove(ctx, cx as i32, (*s).cy as i32 + 1, 0); /* skip line */
+            screen_write_cursormove(ctx, cx as i32, (*s).cy as i32 + 1, 0); // skip line
             if (*s).cy >= cy + sy - 1 {
                 break 'out;
             }
@@ -1542,7 +1541,7 @@ unsafe fn window_customize_draw_option(
                 break 'out;
             }
 
-            screen_write_cursormove(ctx, cx as i32, (*s).cy as i32 + 1, 0); /* skip line */
+            screen_write_cursormove(ctx, cx as i32, (*s).cy as i32 + 1, 0); // skip line
             if (*s).cy > cy + sy - 1 {
                 break 'out;
             }
@@ -1624,8 +1623,7 @@ unsafe fn window_customize_draw_environment(
         }
         let envvalue: *const u8 = transmute_ptr((*envent).value);
 
-        let text = if (*item).scope == window_customize_scope::WINDOW_CUSTOMIZE_GLOBAL_ENVIRONMENT
-        {
+        let text = if (*item).scope == window_customize_scope::WINDOW_CUSTOMIZE_GLOBAL_ENVIRONMENT {
             "global"
         } else {
             "session"
@@ -1656,7 +1654,7 @@ unsafe fn window_customize_draw_environment(
             return;
         }
 
-        screen_write_cursormove(ctx, cx as i32, (*s).cy as i32 + 1, 0); /* skip line */
+        screen_write_cursormove(ctx, cx as i32, (*s).cy as i32 + 1, 0); // skip line
         if (*s).cy >= cy + sy - 1 {
             return;
         }
@@ -2119,7 +2117,10 @@ unsafe fn window_customize_set_note_value(
 }
 
 /// Set an environment variable to a value from the editor.
-unsafe fn window_customize_set_environment_value(item: *mut window_customize_itemdata, s: *const u8) {
+unsafe fn window_customize_set_environment_value(
+    item: *mut window_customize_itemdata,
+    s: *const u8,
+) {
     unsafe {
         let mut flags = (*item).environ_flags;
         let envent = environ_find((*item).environ, (*item).name);
@@ -2321,18 +2322,37 @@ unsafe fn window_customize_add_option_callback(
 
         let mut array_key = None;
         let mut ambiguous = 0;
-        let name = options_match(&String::from_utf8_lossy(word), &mut array_key, &mut ambiguous);
+        let name = options_match(
+            &String::from_utf8_lossy(word),
+            &mut array_key,
+            &mut ambiguous,
+        );
         let Some(name) = name.filter(|name| name.starts_with('@') && array_key.is_none()) else {
-            let what = if (*item).option_type == window_customize_option_type::WINDOW_CUSTOMIZE_HOOKS {
-                "hook"
-            } else {
-                "option"
-            };
-            status_message_set!(c, -1, 1, false, false, "User {} name must start with @", what);
+            let what =
+                if (*item).option_type == window_customize_option_type::WINDOW_CUSTOMIZE_HOOKS {
+                    "hook"
+                } else {
+                    "option"
+                };
+            status_message_set!(
+                c,
+                -1,
+                1,
+                false,
+                false,
+                "User {} name must start with @",
+                what
+            );
             return prompt_result::PROMPT_CLOSE;
         };
 
-        options_set_string!((*item).oo, &name, false, "{}", String::from_utf8_lossy(value));
+        options_set_string!(
+            (*item).oo,
+            &name,
+            false,
+            "{}",
+            String::from_utf8_lossy(value)
+        );
         if (*item).option_type == window_customize_option_type::WINDOW_CUSTOMIZE_HOOKS {
             hooks_add_event(&name);
         }
@@ -2414,13 +2434,28 @@ unsafe fn window_customize_add_environment_callback(
         let bytes = CStr::from_ptr(s.cast()).to_bytes();
         if bytes[0] == b'-' {
             if bytes.len() == 1 || bytes[1..].contains(&b'=') {
-                status_message_set!(c, -1, 1, false, false, "Bad environment variable: {}", cstr_to_str(s));
+                status_message_set!(
+                    c,
+                    -1,
+                    1,
+                    false,
+                    false,
+                    "Bad environment variable: {}",
+                    cstr_to_str(s)
+                );
                 return prompt_result::PROMPT_CLOSE;
             }
             environ_clear((*item).environ, s.add(1));
         } else {
             let Some(eq) = bytes.iter().position(|&b| b == b'=').filter(|&eq| eq != 0) else {
-                status_message_set!(c, -1, 1, false, false, "Environment variable must be NAME=value");
+                status_message_set!(
+                    c,
+                    -1,
+                    1,
+                    false,
+                    false,
+                    "Environment variable must be NAME=value"
+                );
                 return prompt_result::PROMPT_CLOSE;
             };
 
@@ -2614,7 +2649,11 @@ pub unsafe fn window_customize_set_option(
                 environ: null_mut(),
                 environ_flags: environ_flags::empty(),
                 name: xstrdup(name_ptr).as_ptr(),
-                array_key: if array_key.is_some() { xstrdup((*item).array_key).as_ptr() } else { null_mut() },
+                array_key: if array_key.is_some() {
+                    xstrdup((*item).array_key).as_ptr()
+                } else {
+                    null_mut()
+                },
                 table: null_mut(),
                 key: 0,
             });
@@ -3077,7 +3116,8 @@ unsafe fn window_customize_add_key_callback(
             return prompt_result::PROMPT_CLOSE;
         }
 
-        let Some((word, command)) = window_customize_split_word(CStr::from_ptr(s.cast()).to_bytes())
+        let Some((word, command)) =
+            window_customize_split_word(CStr::from_ptr(s.cast()).to_bytes())
         else {
             status_message_set!(c, -1, 1, false, false, "Key binding must be key command");
             return prompt_result::PROMPT_CLOSE;
@@ -3254,8 +3294,7 @@ pub unsafe fn window_customize_change_current_callback(
             return prompt_result::PROMPT_CLOSE;
         }
 
-        let item: *mut window_customize_itemdata =
-            mode_tree_get_current_ptr((*data).data).cast();
+        let item: *mut window_customize_itemdata = mode_tree_get_current_ptr((*data).data).cast();
         if item.is_null() {
             return prompt_result::PROMPT_CLOSE;
         }
@@ -3327,7 +3366,10 @@ pub unsafe fn window_customize_change_tagged_callback(
 }
 
 /// Ask for a new item in the tree that is the current line, if it is a title. Return if it is.
-unsafe fn window_customize_add_current(c: *mut client, data: *mut window_customize_modedata) -> bool {
+unsafe fn window_customize_add_current(
+    c: *mut client,
+    data: *mut window_customize_modedata,
+) -> bool {
     unsafe {
         let mut fs: cmd_find_state = zeroed();
 
@@ -3423,7 +3465,8 @@ pub unsafe fn window_customize_key(
         'out: {
             // While an editor is open, only the keys that end the mode are used.
             if !(*data).editor.is_null() {
-                finished = (key == b'q' as u64 || key == b'\x1b' as u64 || key == b'\x03' as u64) as i32;
+                finished =
+                    (key == b'q' as u64 || key == b'\x1b' as u64 || key == b'\x03' as u64) as i32;
                 break 'out;
             }
 
@@ -3436,161 +3479,166 @@ pub unsafe fn window_customize_key(
             }
 
             match u8::try_from(key).ok() {
-            Some(b'e') => window_customize_start_edit(data, item, c),
-            Some(b'a') => {
-                if !(item.is_null()
-                    || (*item).type_ != window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION)
-                {
-                    window_customize_set_array_key(c, data, item);
+                Some(b'e') => window_customize_start_edit(data, item, c),
+                Some(b'a') => {
+                    if !(item.is_null()
+                        || (*item).type_
+                            != window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION)
+                    {
+                        window_customize_set_array_key(c, data, item);
+                    }
                 }
-            }
-            Some(b'\r' | b's') => {
-                if item.is_null() {
-                    if window_customize_add_current(c, data) {
+                Some(b'\r' | b's') => {
+                    if item.is_null() {
+                        if window_customize_add_current(c, data) {
+                            mode_tree_build((*data).data);
+                        }
+                    } else {
+                        match (*item).type_ {
+                            window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_KEY => {
+                                window_customize_set_key(c, data, item);
+                            }
+                            window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_ENVIRONMENT => {
+                                window_customize_set_environment(c, data, item, 0);
+                            }
+                            window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION => {
+                                window_customize_set_option(c, data, item, 0, 1);
+                                options_push_changes(&cstr_to_str((*item).name));
+                            }
+                        }
                         mode_tree_build((*data).data);
                     }
-                } else {
-                    match (*item).type_ {
-                        window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_KEY => {
-                            window_customize_set_key(c, data, item);
-                        }
-                        window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_ENVIRONMENT => {
-                            window_customize_set_environment(c, data, item, 0);
-                        }
-                        window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION => {
-                            window_customize_set_option(c, data, item, 0, 1);
+                }
+                Some(b'w') => {
+                    if !(item.is_null()
+                        || (*item).type_
+                            != window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION)
+                    {
+                        window_customize_set_option(c, data, item, 0, 0);
+                        options_push_changes(&cstr_to_str((*item).name));
+                        mode_tree_build((*data).data);
+                    }
+                }
+                Some(b'S' | b'W') => {
+                    if !(item.is_null()
+                        || (*item).type_ == window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_KEY)
+                    {
+                        if (*item).type_
+                            == window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_ENVIRONMENT
+                        {
+                            window_customize_set_environment(c, data, item, 1);
+                        } else {
+                            window_customize_set_option(c, data, item, 1, 0);
                             options_push_changes(&cstr_to_str((*item).name));
                         }
+                        mode_tree_build((*data).data);
                     }
-                    mode_tree_build((*data).data);
                 }
-            }
-            Some(b'w') => {
-                if !(item.is_null()
-                    || (*item).type_ != window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION)
-                {
-                    window_customize_set_option(c, data, item, 0, 0);
-                    options_push_changes(&cstr_to_str((*item).name));
-                    mode_tree_build((*data).data);
-                }
-            }
-            Some(b'S' | b'W') => {
-                if !(item.is_null()
-                    || (*item).type_ == window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_KEY)
-                {
-                    if (*item).type_ == window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_ENVIRONMENT
+                Some(b'd') => {
+                    if !(item.is_null()
+                        || ((*item).type_
+                            == window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION
+                            && !(*item).array_key.is_null())
+                        || (*item).type_
+                            == window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_ENVIRONMENT)
                     {
-                        window_customize_set_environment(c, data, item, 1);
-                    } else {
-                        window_customize_set_option(c, data, item, 1, 0);
-                        options_push_changes(&cstr_to_str((*item).name));
+                        prompt = format_nul!("Reset {} to default? ", _s((*item).name));
+                        (*data).references += 1;
+                        (*data).change = window_customize_change::WINDOW_CUSTOMIZE_RESET;
+                        mode_tree_set_prompt(
+                            (*data).data,
+                            c,
+                            prompt,
+                            c!(""),
+                            prompt_type::PROMPT_TYPE_COMMAND,
+                            prompt_flags::PROMPT_SINGLE
+                                | prompt_flags::PROMPT_NOFORMAT
+                                | (*data).prompt_flags,
+                            window_customize_change_current_callback,
+                            Some(window_customize_free_callback),
+                            data,
+                        );
+                        free_(prompt);
                     }
+                }
+                Some(b'D') => {
+                    let tagged = mode_tree_count_tagged((*data).data);
+                    if tagged != 0 {
+                        prompt = format_nul!("Reset {} tagged to default? ", tagged);
+                        (*data).references += 1;
+                        (*data).change = window_customize_change::WINDOW_CUSTOMIZE_RESET;
+                        mode_tree_set_prompt(
+                            (*data).data,
+                            c,
+                            prompt,
+                            c!(""),
+                            prompt_type::PROMPT_TYPE_COMMAND,
+                            prompt_flags::PROMPT_SINGLE
+                                | prompt_flags::PROMPT_NOFORMAT
+                                | (*data).prompt_flags,
+                            window_customize_change_tagged_callback,
+                            Some(window_customize_free_callback),
+                            data,
+                        );
+                        free_(prompt);
+                    }
+                }
+                Some(b'u') => {
+                    if !item.is_null() {
+                        prompt = if !(*item).array_key.is_null() {
+                            format_nul!("Unset {}[{}]? ", _s((*item).name), _s((*item).array_key))
+                        } else {
+                            format_nul!("Unset {}? ", _s((*item).name))
+                        };
+                        (*data).references += 1;
+                        (*data).change = window_customize_change::WINDOW_CUSTOMIZE_UNSET;
+                        mode_tree_set_prompt(
+                            (*data).data,
+                            c,
+                            prompt,
+                            c!(""),
+                            prompt_type::PROMPT_TYPE_COMMAND,
+                            prompt_flags::PROMPT_SINGLE
+                                | prompt_flags::PROMPT_NOFORMAT
+                                | (*data).prompt_flags,
+                            window_customize_change_current_callback,
+                            Some(window_customize_free_callback),
+                            data,
+                        );
+                        free_(prompt);
+                    }
+                }
+                Some(b'U') => {
+                    let tagged = mode_tree_count_tagged((*data).data);
+                    if tagged != 0 {
+                        prompt = format_nul!("Unset {} tagged? ", tagged);
+                        (*data).references += 1;
+                        (*data).change = window_customize_change::WINDOW_CUSTOMIZE_UNSET;
+                        mode_tree_set_prompt(
+                            (*data).data,
+                            c,
+                            prompt,
+                            c!(""),
+                            prompt_type::PROMPT_TYPE_COMMAND,
+                            prompt_flags::PROMPT_SINGLE
+                                | prompt_flags::PROMPT_NOFORMAT
+                                | (*data).prompt_flags,
+                            window_customize_change_tagged_callback,
+                            Some(window_customize_free_callback),
+                            data,
+                        );
+                        free_(prompt);
+                    }
+                }
+                Some(b'H') => {
+                    (*data).hide_global = !(*data).hide_global;
                     mode_tree_build((*data).data);
                 }
-            }
-            Some(b'd') => {
-                if !(item.is_null()
-                    || ((*item).type_ == window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION
-                        && !(*item).array_key.is_null())
-                    || (*item).type_ == window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_ENVIRONMENT)
-                {
-                    prompt = format_nul!("Reset {} to default? ", _s((*item).name));
-                    (*data).references += 1;
-                    (*data).change = window_customize_change::WINDOW_CUSTOMIZE_RESET;
-                    mode_tree_set_prompt(
-                        (*data).data,
-                        c,
-                        prompt,
-                        c!(""),
-                        prompt_type::PROMPT_TYPE_COMMAND,
-                        prompt_flags::PROMPT_SINGLE
-                            | prompt_flags::PROMPT_NOFORMAT
-                            | (*data).prompt_flags,
-                        window_customize_change_current_callback,
-                        Some(window_customize_free_callback),
-                        data,
-                    );
-                    free_(prompt);
+                Some(b'C') => {
+                    (*data).hide_default = !(*data).hide_default;
+                    mode_tree_build((*data).data);
                 }
-            }
-            Some(b'D') => {
-                let tagged = mode_tree_count_tagged((*data).data);
-                if tagged != 0 {
-                    prompt = format_nul!("Reset {} tagged to default? ", tagged);
-                    (*data).references += 1;
-                    (*data).change = window_customize_change::WINDOW_CUSTOMIZE_RESET;
-                    mode_tree_set_prompt(
-                        (*data).data,
-                        c,
-                        prompt,
-                        c!(""),
-                        prompt_type::PROMPT_TYPE_COMMAND,
-                        prompt_flags::PROMPT_SINGLE
-                            | prompt_flags::PROMPT_NOFORMAT
-                            | (*data).prompt_flags,
-                        window_customize_change_tagged_callback,
-                        Some(window_customize_free_callback),
-                        data,
-                    );
-                    free_(prompt);
-                }
-            }
-            Some(b'u') => {
-                if !item.is_null() {
-                    prompt = if !(*item).array_key.is_null() {
-                        format_nul!("Unset {}[{}]? ", _s((*item).name), _s((*item).array_key))
-                    } else {
-                        format_nul!("Unset {}? ", _s((*item).name))
-                    };
-                    (*data).references += 1;
-                    (*data).change = window_customize_change::WINDOW_CUSTOMIZE_UNSET;
-                    mode_tree_set_prompt(
-                        (*data).data,
-                        c,
-                        prompt,
-                        c!(""),
-                        prompt_type::PROMPT_TYPE_COMMAND,
-                        prompt_flags::PROMPT_SINGLE
-                            | prompt_flags::PROMPT_NOFORMAT
-                            | (*data).prompt_flags,
-                        window_customize_change_current_callback,
-                        Some(window_customize_free_callback),
-                        data,
-                    );
-                    free_(prompt);
-                }
-            }
-            Some(b'U') => {
-                let tagged = mode_tree_count_tagged((*data).data);
-                if tagged != 0 {
-                    prompt = format_nul!("Unset {} tagged? ", tagged);
-                    (*data).references += 1;
-                    (*data).change = window_customize_change::WINDOW_CUSTOMIZE_UNSET;
-                    mode_tree_set_prompt(
-                        (*data).data,
-                        c,
-                        prompt,
-                        c!(""),
-                        prompt_type::PROMPT_TYPE_COMMAND,
-                        prompt_flags::PROMPT_SINGLE
-                            | prompt_flags::PROMPT_NOFORMAT
-                            | (*data).prompt_flags,
-                        window_customize_change_tagged_callback,
-                        Some(window_customize_free_callback),
-                        data,
-                    );
-                    free_(prompt);
-                }
-            }
-            Some(b'H') => {
-                (*data).hide_global = !(*data).hide_global;
-                mode_tree_build((*data).data);
-            }
-            Some(b'C') => {
-                (*data).hide_default = !(*data).hide_default;
-                mode_tree_build((*data).data);
-            }
-            _ => (),
+                _ => (),
             }
         }
         // out:

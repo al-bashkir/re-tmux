@@ -14,7 +14,8 @@
 use crate::*;
 
 static WINDOW_CLIENT_DEFAULT_COMMAND: &str = "detach-client -t '%%'";
-static WINDOW_CLIENT_DEFAULT_FORMAT: &str = "#[fg=themelightgrey]#{t/p:client_activity}: session #[default]#{session_name}";
+static WINDOW_CLIENT_DEFAULT_FORMAT: &str =
+    "#[fg=themelightgrey]#{t/p:client_activity}: session #[default]#{session_name}";
 static WINDOW_CLIENT_DEFAULT_KEY_FORMAT: &str =
     "#{?#{e|<:#{line},10},#{line},#{e|<:#{line},36},M-#{a:#{e|+:97,#{e|-:#{line},10}}}}";
 
@@ -215,7 +216,14 @@ pub unsafe fn window_client_build(
             let c = (*item).c;
 
             if !filter.is_null() {
-                let cp = format_single(null_mut(), &cstr_to_str(filter), c, null_mut(), null_mut(), null_mut());
+                let cp = format_single(
+                    null_mut(),
+                    &cstr_to_str(filter),
+                    c,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                );
                 if !format_true(cp) {
                     free_(cp);
                     continue;
@@ -258,7 +266,10 @@ unsafe fn window_client_draw_info(
         let (cx, cy) = ((*s).cx, (*s).cy);
 
         let ft = format_create_defaults(null_mut(), c, null_mut(), null_mut(), null_mut());
-        if (*(*c).tty.term).flags.intersects(term_flags::TERM_INVALIDMS) {
+        if (*(*c).tty.term)
+            .flags
+            .intersects(term_flags::TERM_INVALIDMS)
+        {
             format_add!(ft, "clipboard_invalid", "1");
         } else {
             format_add!(ft, "clipboard_invalid", "0");
@@ -272,7 +283,14 @@ unsafe fn window_client_draw_info(
             let template = CString::new(*line).unwrap();
             let expanded = format_expand(ft, template.as_ptr().cast());
             screen_write_cursormove(ctx, cx as i32, (cy + i as u32) as i32, 0);
-            format_draw(ctx, &GRID_DEFAULT_CELL, sx, &cstr_to_str(expanded), null_mut(), 0);
+            format_draw(
+                ctx,
+                &GRID_DEFAULT_CELL,
+                sx,
+                &cstr_to_str(expanded),
+                null_mut(),
+                0,
+            );
             free_(expanded);
         }
 
@@ -282,7 +300,12 @@ unsafe fn window_client_draw_info(
             let w = (*(*(*c).session).curw).window;
             let mut gc: grid_cell = zeroed();
             memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
-            style_apply(&raw mut gc, (*w).options, c!("tree-mode-border-style"), null_mut());
+            style_apply(
+                &raw mut gc,
+                (*w).options,
+                c!("tree-mode-border-style"),
+                null_mut(),
+            );
             screen_write_cursormove(ctx, (cx + 14) as i32, (cy + drawn) as i32, 0);
             screen_write_vline(ctx, sy - drawn, 0, 0, &raw const gc);
         }
@@ -338,7 +361,12 @@ pub unsafe fn window_client_draw(
         }
         let mut gc: grid_cell = zeroed();
         memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
-        style_apply(&raw mut gc, (*w).options, c!("tree-mode-border-style"), null_mut());
+        style_apply(
+            &raw mut gc,
+            (*w).options,
+            c!("tree-mode-border-style"),
+            null_mut(),
+        );
         screen_write_hline(ctx, sx, 0, 0, box_lines::BOX_LINES_DEFAULT, &raw const gc);
 
         if at != 0 {
@@ -456,7 +484,14 @@ pub unsafe fn window_client_init(
         );
         mode_tree_zoom((*data).data, args);
 
-        mode_tree_view_name((*data).data, if (*data).preview_is_info { "info" } else { "preview" });
+        mode_tree_view_name(
+            (*data).data,
+            if (*data).preview_is_info {
+                "info"
+            } else {
+                "preview"
+            },
+        );
 
         mode_tree_build((*data).data);
         mode_tree_draw(&mut *(*data).data);
@@ -557,7 +592,14 @@ pub unsafe fn window_client_key(
             }
             Some(b'i') => {
                 (*data).preview_is_info = !(*data).preview_is_info;
-                mode_tree_view_name(mtd, if (*data).preview_is_info { "info" } else { "preview" });
+                mode_tree_view_name(
+                    mtd,
+                    if (*data).preview_is_info {
+                        "info"
+                    } else {
+                        "preview"
+                    },
+                );
                 mode_tree_build(mtd);
             }
             Some(b'\r') => {

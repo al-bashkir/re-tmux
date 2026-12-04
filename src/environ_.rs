@@ -11,8 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::*;
 use crate::options_::*;
+use crate::*;
 
 pub type environ = rb_head<environ_entry>;
 RB_GENERATE!(environ, environ_entry, entry, discr_entry, environ_cmp);
@@ -119,7 +119,7 @@ pub unsafe fn environ_set_cstr(
             (*envent).value = s;
         } else {
             envent = Box::leak(Box::new(environ_entry {
-                name : Some(xstrdup(name).cast()),
+                name: Some(xstrdup(name).cast()),
                 value: s,
                 flags,
                 entry: rb_entry::default(),
@@ -137,7 +137,7 @@ pub unsafe fn environ_clear(env: *mut environ, name: *const u8) {
             (*envent).value = None;
         } else {
             envent = Box::leak(Box::new(environ_entry {
-                name : Some(xstrdup(name).cast()),
+                name: Some(xstrdup(name).cast()),
                 value: None,
                 flags: environ_flags::empty(),
                 entry: rb_entry::default(),

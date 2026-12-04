@@ -13,7 +13,10 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use crate::compat::queue::tailq_foreach;
 use crate::libc::strtol;
-use crate::options_::{options_find_choice, options_get, options_get_number___, options_get_string_, options_table_entry};
+use crate::options_::{
+    options_find_choice, options_get, options_get_number___, options_get_string_,
+    options_table_entry,
+};
 use crate::*;
 
 pub static CMD_DISPLAY_MENU_ENTRY: cmd_entry = cmd_entry {
@@ -124,7 +127,12 @@ unsafe fn cmd_display_menu_get_popup_pos(
 
         // Position of the previous menu, for -x/-y L.
         format_add!(ft, "popup_last_x", "{}", (*(*target).w).menu_last_px);
-        format_add!(ft, "popup_last_y", "{}", (*(*target).w).menu_last_py.wrapping_add(h));
+        format_add!(
+            ft,
+            "popup_last_y",
+            "{}",
+            (*(*target).w).menu_last_py.wrapping_add(h)
+        );
 
         // If there are any status lines, add this window position and the
         // status line position.
@@ -243,7 +251,12 @@ unsafe fn cmd_display_menu_get_popup_pos(
             "{}",
             top + (*wp).yoff + (*wp).sy as i32 - oy as i32,
         );
-        format_add!(ft, "popup_pane_left", "{}", ((*wp).xoff as u32).wrapping_sub(ox),);
+        format_add!(
+            ft,
+            "popup_pane_left",
+            "{}",
+            ((*wp).xoff as u32).wrapping_sub(ox),
+        );
         n = (*wp).xoff as c_long + (*wp).sx as i64 - ox as i64 - w as i64;
         if n < 0 {
             format_add!(ft, "popup_pane_right", "0");
@@ -353,8 +366,16 @@ unsafe fn cmd_display_menu_get_menu_pos(
         let mut mouse_x: i64 = 0;
         let mut mouse_y: i64 = 0;
 
-        let max_x = if (*window).sx > w { ((*window).sx - w) as i64 } else { 0 };
-        let max_y = if (*window).sy > h { ((*window).sy - h) as i64 } else { 0 };
+        let max_x = if (*window).sx > w {
+            ((*window).sx - w) as i64
+        } else {
+            0
+        };
+        let max_y = if (*window).sy > h {
+            ((*window).sy - h) as i64
+        } else {
+            0
+        };
 
         tty_window_offset(
             &raw mut (*tc).tty,
@@ -385,7 +406,12 @@ unsafe fn cmd_display_menu_get_menu_pos(
 
         // Position of the previous menu, for -x/-y L.
         format_add!(ft, "popup_last_x", "{}", (*window).menu_last_px);
-        format_add!(ft, "popup_last_y", "{}", (*window).menu_last_py.wrapping_add(h));
+        format_add!(
+            ft,
+            "popup_last_y",
+            "{}",
+            (*window).menu_last_py.wrapping_add(h)
+        );
 
         // If there are any status lines, add this window position and the status line position.
         let lines = status_line_size(tc);
@@ -405,7 +431,12 @@ unsafe fn cmd_display_menu_get_menu_pos(
                 }
             }
             if !sr.is_null() {
-                format_add!(ft, "popup_window_status_line_x", "{}", (*sr).start.wrapping_add(ox));
+                format_add!(
+                    ft,
+                    "popup_window_status_line_x",
+                    "{}",
+                    (*sr).start.wrapping_add(ox)
+                );
                 if position == 0 {
                     format_add!(ft, "popup_window_status_line_y", "{h}");
                 } else {
@@ -468,7 +499,12 @@ unsafe fn cmd_display_menu_get_menu_pos(
         } else {
             format_add!(ft, "popup_pane_top", "{n}");
         }
-        format_add!(ft, "popup_pane_bottom", "{}", ((*wp).yoff as u32).wrapping_add((*wp).sy));
+        format_add!(
+            ft,
+            "popup_pane_bottom",
+            "{}",
+            ((*wp).yoff as u32).wrapping_add((*wp).sy)
+        );
         format_add!(ft, "popup_pane_left", "{}", (*wp).xoff as u32);
         n = (*wp).xoff as i64 + (*wp).sx as i64 - w as i64;
         if n < 0 {

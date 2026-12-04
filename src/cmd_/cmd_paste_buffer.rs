@@ -32,7 +32,12 @@ pub static CMD_PASTE_BUFFER_ENTRY: cmd_entry = cmd_entry {
 unsafe fn cmd_paste_buffer_paste(wp: *mut window_pane, buf: *const u8, len: usize) {
     unsafe {
         let mut cp: *mut u8 = null_mut();
-        let n = utf8_stravisx(&raw mut cp, buf, len, vis_flags::VIS_SAFE | vis_flags::VIS_NOSLASH);
+        let n = utf8_stravisx(
+            &raw mut cp,
+            buf,
+            len,
+            vis_flags::VIS_SAFE | vis_flags::VIS_NOSLASH,
+        );
         bufferevent_write((*wp).event, cp.cast(), n);
         free_(cp);
     }

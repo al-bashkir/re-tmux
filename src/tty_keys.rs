@@ -12,8 +12,8 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use crate::compat::b64::b64_pton;
-use crate::*;
 use crate::options_::*;
+use crate::*;
 
 // Handle keys input from the outside terminal. tty_default_*_keys[] are a base
 // table of supported keys which are looked up in terminfo(5) and translated
@@ -193,8 +193,14 @@ static TTY_DEFAULT_RAW_KEYS: [tty_default_key_raw; 102] = [
     tty_default_key_raw::new(c"\x1b[I", keyc::KEYC_FOCUS_IN as u64),
     tty_default_key_raw::new(c"\x1b[O", keyc::KEYC_FOCUS_OUT as u64),
     // Paste keys.
-    tty_default_key_raw::new(c"\x1b[200~", keyc::KEYC_PASTE_START as u64 | KEYC_IMPLIED_META),
-    tty_default_key_raw::new(c"\x1b[201~", keyc::KEYC_PASTE_END as u64 | KEYC_IMPLIED_META),
+    tty_default_key_raw::new(
+        c"\x1b[200~",
+        keyc::KEYC_PASTE_START as u64 | KEYC_IMPLIED_META,
+    ),
+    tty_default_key_raw::new(
+        c"\x1b[201~",
+        keyc::KEYC_PASTE_END as u64 | KEYC_IMPLIED_META,
+    ),
     // Extended keys.
     tty_default_key_raw::new(c"\x1b[1;5Z", '\x09' as u64 | KEYC_CTRL | KEYC_SHIFT),
     // Theme reporting.
@@ -1099,7 +1105,13 @@ unsafe fn tty_keys_winsz(tty: *mut tty, buf: *const u8, len: usize, size: *mut u
         tmp[end - 2] = b'\0';
 
         // Try to parse the window size sequence.
-        if libc::sscanf(tmp.as_ptr().cast(), c"8;%u;%u".as_ptr(), &raw mut sy, &raw mut sx) == 2 {
+        if libc::sscanf(
+            tmp.as_ptr().cast(),
+            c"8;%u;%u".as_ptr(),
+            &raw mut sy,
+            &raw mut sx,
+        ) == 2
+        {
             // Window size in characters.
             tty_set_size(tty, sx, sy, (*tty).xpixel, (*tty).ypixel);
 
@@ -1113,8 +1125,16 @@ unsafe fn tty_keys_winsz(tty: *mut tty, buf: *const u8, len: usize, size: *mut u
         ) == 2
         {
             // Window size in pixels.
-            let char_x = if xpixel != 0 && (*tty).sx != 0 { xpixel / (*tty).sx } else { 0 };
-            let char_y = if ypixel != 0 && (*tty).sy != 0 { ypixel / (*tty).sy } else { 0 };
+            let char_x = if xpixel != 0 && (*tty).sx != 0 {
+                xpixel / (*tty).sx
+            } else {
+                0
+            };
+            let char_y = if ypixel != 0 && (*tty).sy != 0 {
+                ypixel / (*tty).sy
+            } else {
+                0
+            };
             tty_set_size(tty, (*tty).sx, (*tty).sy, char_x, char_y);
             tty_invalidate(tty);
 
@@ -1996,7 +2016,11 @@ unsafe fn tty_keys_clipboard(
             len: outlen as usize,
             clip,
         };
-        input_request_reply(c, input_request_type::INPUT_REQUEST_CLIPBOARD, (&raw mut cd).cast());
+        input_request_reply(
+            c,
+            input_request_type::INPUT_REQUEST_CLIPBOARD,
+            (&raw mut cd).cast(),
+        );
 
         // Create a buffer if requested.
         if (*tty).flags.intersects(tty_flags::TTY_OSC52QUERY) {
@@ -2096,16 +2120,16 @@ unsafe fn tty_keys_device_attributes(
             for i in 1..n {
                 // log_debug( c!("%s: DA feature: %d\0"), (*c).name, p[i as usize]);
                 if p[i as usize] == 4 {
-                    tty_parse_client_features(c,"sixel", c!(","));
+                    tty_parse_client_features(c, "sixel", c!(","));
                 }
                 if p[i as usize] == 21 {
-                    tty_parse_client_features(c,"margins", c!(","));
+                    tty_parse_client_features(c, "margins", c!(","));
                 }
                 if p[i as usize] == 28 {
-                    tty_parse_client_features(c,"rectfill", c!(","));
+                    tty_parse_client_features(c, "rectfill", c!(","));
                 }
                 if p[i as usize] == 52 {
-                    tty_parse_client_features(c,"clipboard", c!(","));
+                    tty_parse_client_features(c, "clipboard", c!(","));
                 }
             }
         }
@@ -2264,15 +2288,15 @@ unsafe fn tty_keys_device_attributes2(
         match p[0] as u8 {
             b'M' => {
                 // mintty
-                tty_default_features(c,c!("mintty"), 0);
+                tty_default_features(c, c!("mintty"), 0);
             }
             b'T' => {
                 // tmux
-                tty_default_features(c,c!("tmux"), 0);
+                tty_default_features(c, c!("tmux"), 0);
             }
             b'U' => {
                 // rxvt-unicode
-                tty_default_features(c,c!("rxvt-unicode"), 0);
+                tty_default_features(c, c!("rxvt-unicode"), 0);
             }
             _ => {}
         }
@@ -2351,21 +2375,21 @@ unsafe fn tty_keys_extended_device_attributes(
 
         // Add terminal features.
         if libc::strncmp(tmp.as_ptr(), c!("iTerm2 "), 7) == 0 {
-            tty_default_features(c,c!("iTerm2"), 0);
+            tty_default_features(c, c!("iTerm2"), 0);
         } else if libc::strncmp(tmp.as_ptr(), c!("tmux "), 5) == 0 {
-            tty_default_features(c,c!("tmux"), 0);
+            tty_default_features(c, c!("tmux"), 0);
         } else if libc::strncmp(tmp.as_ptr(), c!("XTerm("), 6) == 0 {
-            tty_default_features(c,c!("XTerm"), 0);
+            tty_default_features(c, c!("XTerm"), 0);
         } else if libc::strncmp(tmp.as_ptr(), c!("mintty "), 7) == 0 {
-            tty_default_features(c,c!("mintty"), 0);
+            tty_default_features(c, c!("mintty"), 0);
         } else if libc::strncmp(tmp.as_ptr(), c!("foot("), 5) == 0 {
-            tty_default_features(c,c!("foot"), 0);
+            tty_default_features(c, c!("foot"), 0);
         } else if libc::strncmp(tmp.as_ptr(), c!("WezTerm "), 7) == 0 {
-            tty_default_features(c,c!("WezTerm"), 0);
+            tty_default_features(c, c!("WezTerm"), 0);
         } else if libc::strncmp(tmp.as_ptr(), c!("ghostty "), 8) == 0 {
-            tty_default_features(c,c!("ghostty"), 0);
+            tty_default_features(c, c!("ghostty"), 0);
         } else if libc::strncmp(tmp.as_ptr(), c!("Rio "), 4) == 0 {
-            tty_default_features(c,c!("Rio"), 0);
+            tty_default_features(c, c!("Rio"), 0);
         }
         // log_debug( c!("%s: received extended DA %.*s\0"), (*c).name, *size as i32, buf);
 
@@ -2637,7 +2661,11 @@ mod tests {
             b"\x1b]4;12;rgb:ff",
             b"\x1b]4;12;rgb:ff\x1b",
         ] {
-            assert_eq!(tty_keys_palette_parse(buf), palette_parse::Partial, "{buf:?}");
+            assert_eq!(
+                tty_keys_palette_parse(buf),
+                palette_parse::Partial,
+                "{buf:?}"
+            );
         }
     }
 
@@ -2779,7 +2807,10 @@ mod tests {
 
     // Every key in the default tables is a key of the new layout with a name.
     fn check_named(key: key_code) {
-        assert_eq!(key & !(KEYC_MASK_KEY | KEYC_MASK_MODIFIERS | KEYC_MASK_FLAGS), 0);
+        assert_eq!(
+            key & !(KEYC_MASK_KEY | KEYC_MASK_MODIFIERS | KEYC_MASK_FLAGS),
+            0
+        );
         let base = key & KEYC_MASK_KEY;
         assert!(base < 0x80 || KEYC_IS_SPECIAL(base), "key {key:#x}");
         // SAFETY: the result is a NUL terminated string in a static buffer, copied under the lock.

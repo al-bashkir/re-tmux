@@ -6,7 +6,7 @@ pub struct BitStr {
 impl BitStr {
     pub fn new(nbits: u32) -> Self {
         Self {
-            bits: vec![0; nbits.div_ceil(8) as usize].into_boxed_slice()
+            bits: vec![0; nbits.div_ceil(8) as usize].into_boxed_slice(),
         }
     }
 
@@ -20,7 +20,7 @@ impl BitStr {
     pub fn bit_clear(&mut self, i: u32) {
         let byte_index = i / 8;
         let bit_index = i % 8;
-        self.bits[byte_index as usize] &= !(1 << bit_index); 
+        self.bits[byte_index as usize] &= !(1 << bit_index);
     }
 
     pub fn bit_nclear(&mut self, start: u32, stop: u32) {

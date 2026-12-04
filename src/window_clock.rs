@@ -11,8 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::*;
 use crate::options_::*;
+use crate::*;
 
 pub static WINDOW_CLOCK_MODE: window_mode = window_mode {
     name: "clock-mode",
@@ -207,7 +207,7 @@ pub unsafe fn window_clock_init(
         evtimer_set(&raw mut (*data).timer, window_clock_timer_callback, wme);
         window_clock_start_timer(wme);
 
-        let s =&raw mut (*data).screen;
+        let s = &raw mut (*data).screen;
         screen_init(
             s,
             screen_size_x(&raw mut (*wp).base),

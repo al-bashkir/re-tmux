@@ -180,7 +180,8 @@ unsafe fn hooks_insert_event(
     expand: bool,
 ) {
     unsafe {
-        if !item.is_null() && cmdq_get_flags(item).intersects(cmdq_state_flags::CMDQ_STATE_NOHOOKS) {
+        if !item.is_null() && cmdq_get_flags(item).intersects(cmdq_state_flags::CMDQ_STATE_NOHOOKS)
+        {
             return;
         }
 
@@ -220,7 +221,8 @@ unsafe fn hooks_event_cb(name: &str, ep: &event_payload, _sink_data: *mut c_void
         }
 
         let item = cmdq_running(null_mut());
-        if item.is_null() || !cmdq_get_flags(item).intersects(cmdq_state_flags::CMDQ_STATE_NOHOOKS) {
+        if item.is_null() || !cmdq_get_flags(item).intersects(cmdq_state_flags::CMDQ_STATE_NOHOOKS)
+        {
             hooks_insert_event(null_mut(), name, ep, null_mut(), false);
         }
     }
@@ -243,7 +245,8 @@ pub fn hooks_is_event(name: &str) -> bool {
 
 /// Return if an event name can be fired through the hooks path.
 pub fn hooks_valid_event_name(name: &str) -> bool {
-    name.starts_with('@') || options_search(name).is_some_and(|oe| oe.flags & OPTIONS_TABLE_IS_HOOK != 0)
+    name.starts_with('@')
+        || options_search(name).is_some_and(|oe| oe.flags & OPTIONS_TABLE_IS_HOOK != 0)
 }
 
 /// Add hook event sinks for all built-in hooks.
@@ -413,7 +416,14 @@ pub unsafe fn hooks_monitor_add(
         (*hm).set = monitor_create_session(s, hooks_monitor_cb, hm.cast());
         (*hm).sink = events_add_sink(name, hooks_monitor_hook_cb, hm.cast());
         options_set_monitor_data(o, hm);
-        monitor_add((*hm).set, cname.as_ptr().cast(), type_, id, (*hm).format.as_ptr().cast(), flags);
+        monitor_add(
+            (*hm).set,
+            cname.as_ptr().cast(),
+            type_,
+            id,
+            (*hm).format.as_ptr().cast(),
+            flags,
+        );
     }
 }
 

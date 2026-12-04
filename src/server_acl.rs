@@ -261,8 +261,7 @@ mod tests {
             rb_init(&raw mut SERVER_ACL_ENTRIES);
             let user_of = |uid, gid| server_acl_check_ids(uid, gid);
             let readonly = |p: *mut server_acl_entry| {
-                (*p).flags
-                    .contains(server_acl_flags::SERVER_ACL_READONLY)
+                (*p).flags.contains(server_acl_flags::SERVER_ACL_READONLY)
             };
 
             // Nothing is allowed in an empty list.
@@ -287,18 +286,33 @@ mod tests {
             server_acl_allow(2100, USER);
             server_acl_deny_write(2100, USER);
             let entry = user_of(2100, 2000);
-            assert!(!entry.is_null() && readonly(entry), "the user entry wins (read-only)");
+            assert!(
+                !entry.is_null() && readonly(entry),
+                "the user entry wins (read-only)"
+            );
             let entry = user_of(2101, 2000);
-            assert!(!entry.is_null() && !readonly(entry), "the group is used without a user entry");
+            assert!(
+                !entry.is_null() && !readonly(entry),
+                "the group is used without a user entry"
+            );
             server_acl_deny_write(2000, GROUP);
             server_acl_allow_write(2100, USER);
             let entry = user_of(2100, 2000);
-            assert!(!entry.is_null() && !readonly(entry), "the user entry wins (writable)");
+            assert!(
+                !entry.is_null() && !readonly(entry),
+                "the user entry wins (writable)"
+            );
             let entry = user_of(2101, 2000);
-            assert!(!entry.is_null() && readonly(entry), "the group entry is read-only");
+            assert!(
+                !entry.is_null() && readonly(entry),
+                "the group entry is read-only"
+            );
             server_acl_deny(2100, USER);
             let entry = user_of(2100, 2000);
-            assert!(!entry.is_null() && readonly(entry), "back to the group after the user is gone");
+            assert!(
+                !entry.is_null() && readonly(entry),
+                "back to the group after the user is gone"
+            );
 
             // An unknown user or group id gets no access, even when an entry has that number.
             server_acl_allow(UNKNOWN, USER);

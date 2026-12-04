@@ -853,8 +853,8 @@ pub unsafe fn format_draw(
 ) {
     let size = expanded.len() as u32;
     let expanded = CString::new(expanded).unwrap(); // TODO FIXME extra allocation to
-                                                             // avoid rewritting rest of
-                                                             // function now
+    // avoid rewritting rest of
+    // function now
     let func = "format_draw";
     let mut __func__ = c!("format_draw");
     unsafe {
@@ -1090,7 +1090,7 @@ pub unsafe fn format_draw(
                         // Entering the focus.
                         if list_state != 0 {
                             break;
-                        } /* not inside the list */
+                        } // not inside the list
                         if focus_start == -1 {
                             focus_start = s[Current::List as usize].cx as i32;
                         } /* focus already started */
@@ -1119,10 +1119,10 @@ pub unsafe fn format_draw(
                         // Entering left marker.
                         if list_state != 0 {
                             break;
-                        } /* not inside the list */
+                        } // not inside the list
                         if s[Current::ListLeft as usize].cx != 0 {
                             break;
-                        } /* already have marker */
+                        } // already have marker
                         if !fr.is_null() {
                             // abort any region
                             free_(fr);
@@ -1397,8 +1397,8 @@ pub unsafe fn format_draw(
 pub unsafe fn format_width(expanded: &str) -> u32 {
     unsafe {
         let expanded = CString::new(expanded).unwrap(); // TODO FIXME extra allocation to
-                                                                 // avoid rewritting rest of
-                                                                 // function now
+        // avoid rewritting rest of
+        // function now
         let mut cp: *const u8 = expanded.as_ptr().cast();
 
         let mut n: u32 = 0;

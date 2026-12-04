@@ -42,8 +42,8 @@
 use std::cmp::{max, min};
 use std::ops::RangeInclusive;
 
-use crate::*;
 use crate::options_::*;
+use crate::*;
 
 // Type of span in the scene, the index in redraw_line.spans. The spans are drawn in this order.
 const REDRAW_SPAN_PANE: usize = 0; // inside a pane
@@ -150,7 +150,11 @@ impl redraw_border {
 #[derive(Clone, Copy)]
 enum redraw_span_data {
     /// Inside a pane, at the position px,py of the pane.
-    Pane { wp: *mut window_pane, px: u32, py: u32 },
+    Pane {
+        wp: *mut window_pane,
+        px: u32,
+        py: u32,
+    },
     /// Outside the window.
     Outside,
     /// Inside the window but nothing visible.
@@ -172,7 +176,11 @@ enum redraw_span_data {
         flags: i32,
     },
     /// The menu of the window, at the position px,py of the menu.
-    Menu { md: *mut menu_data, px: u32, py: u32 },
+    Menu {
+        md: *mut menu_data,
+        px: u32,
+        py: u32,
+    },
 }
 
 impl redraw_span_data {
@@ -402,12 +410,7 @@ impl redraw_build_ctx {
 
     /// Convert pane position to scene position. Return None if outside the scene. A floating pane
     /// is clipped to the window edge.
-    unsafe fn pane_to_scene(
-        &self,
-        wp: *mut window_pane,
-        px: i64,
-        py: i64,
-    ) -> Option<(u32, u32)> {
+    unsafe fn pane_to_scene(&self, wp: *mut window_pane, px: i64, py: i64) -> Option<(u32, u32)> {
         unsafe {
             let (xoff, yoff) = (i64::from((*wp).xoff), i64::from((*wp).yoff));
             let (wx, wy) = (xoff + px, yoff + py);
@@ -589,7 +592,9 @@ unsafe fn redraw_mark_border_cell(
         // Floating panes may mark any existing cell type. All cells are reset except borders that
         // already belong to this pane, they need to be merged.
         let mut b = match *bc {
-            redraw_span_data::Empty | redraw_span_data::Outside if !floating => redraw_border::EMPTY,
+            redraw_span_data::Empty | redraw_span_data::Outside if !floating => {
+                redraw_border::EMPTY
+            }
             redraw_span_data::Border(b) if !floating => b,
             _ if !floating => return,
             redraw_span_data::Border(b) if b.has_pane(wp) => b,
@@ -801,7 +806,9 @@ unsafe fn redraw_mark_pane_borders(
         if mark_left {
             for wy in lines.clone() {
                 let mask = column_mask(wy);
-                redraw_mark_border_cell(bctx, left, wy, wp, false, false, mask, pane_lines, floating);
+                redraw_mark_border_cell(
+                    bctx, left, wy, wp, false, false, mask, pane_lines, floating,
+                );
             }
         }
         if mark_right {
@@ -876,12 +883,20 @@ unsafe fn redraw_mark_two_pane_colours(bctx: &mut redraw_build_ctx) {
                 && !b.left_wp.is_null()
                 && !b.right_wp.is_null()
             {
-                b.style_wp = if wy <= w_sy / 2 { b.left_wp } else { b.right_wp };
+                b.style_wp = if wy <= w_sy / 2 {
+                    b.left_wp
+                } else {
+                    b.right_wp
+                };
             } else if type_ == layout_type::LAYOUT_TOPBOTTOM
                 && !b.top_wp.is_null()
                 && !b.bottom_wp.is_null()
             {
-                b.style_wp = if wx <= w_sx / 2 { b.top_wp } else { b.bottom_wp };
+                b.style_wp = if wx <= w_sx / 2 {
+                    b.top_wp
+                } else {
+                    b.bottom_wp
+                };
             }
         }
     }
@@ -915,9 +930,18 @@ fn redraw_compare_data(a: &redraw_span_data, b: &redraw_span_data) -> bool {
     use redraw_span_data::*;
 
     match (a, b) {
-        (Pane { wp: awp, px: apx, py: apy }, Pane { wp: bwp, px: bpx, py: bpy }) => {
-            awp == bwp && apy == bpy && apx.checked_add(1) == Some(*bpx)
-        }
+        (
+            Pane {
+                wp: awp,
+                px: apx,
+                py: apy,
+            },
+            Pane {
+                wp: bwp,
+                px: bpx,
+                py: bpy,
+            },
+        ) => awp == bwp && apy == bpy && apx.checked_add(1) == Some(*bpx),
         (Border(a), Border(b)) => {
             // An arrow is drawn alone.
             a.flags & REDRAW_BORDER_IS_ARROW == 0
@@ -935,16 +959,43 @@ fn redraw_compare_data(a: &redraw_span_data, b: &redraw_span_data) -> bool {
                 && a.flags == b.flags
         }
         (
-            Status { wp: awp, offset: aoff, cell_type: act },
-            Status { wp: bwp, offset: boff, cell_type: bct },
+            Status {
+                wp: awp,
+                offset: aoff,
+                cell_type: act,
+            },
+            Status {
+                wp: bwp,
+                offset: boff,
+                cell_type: bct,
+            },
         ) => awp == bwp && aoff.checked_add(1) == Some(*boff) && act == bct,
         (
-            Scrollbar { wp: awp, y: ay, height: ah, flags: af },
-            Scrollbar { wp: bwp, y: by, height: bh, flags: bf },
+            Scrollbar {
+                wp: awp,
+                y: ay,
+                height: ah,
+                flags: af,
+            },
+            Scrollbar {
+                wp: bwp,
+                y: by,
+                height: bh,
+                flags: bf,
+            },
         ) => awp == bwp && ay == by && ah == bh && af == bf,
-        (Menu { md: amd, px: apx, py: apy }, Menu { md: bmd, px: bpx, py: bpy }) => {
-            amd == bmd && apy == bpy && apx.checked_add(1) == Some(*bpx)
-        }
+        (
+            Menu {
+                md: amd,
+                px: apx,
+                py: apy,
+            },
+            Menu {
+                md: bmd,
+                px: bpx,
+                py: bpy,
+            },
+        ) => amd == bmd && apy == bpy && apx.checked_add(1) == Some(*bpx),
         (Outside, Outside) | (Empty, Empty) => true,
         _ => false,
     }
@@ -975,7 +1026,8 @@ unsafe fn redraw_build_cells(bctx: &mut redraw_build_ctx) -> bool {
             }
         }
 
-        for wp in tailq_foreach_reverse::<_, discr_zentry>(&raw mut (*w).z_index).map(NonNull::as_ptr)
+        for wp in
+            tailq_foreach_reverse::<_, discr_zentry>(&raw mut (*w).z_index).map(NonNull::as_ptr)
         {
             redraw_mark_pane(bctx, wp);
         }
@@ -1083,22 +1135,14 @@ unsafe fn redraw_get_scene(c: *mut client) -> Option<Box<redraw_scene>> {
 
         let reason = match &scene {
             None => Some("missing"),
-            Some(scene) => scene.invalid_reason(
-                w,
-                (*w).id,
-                (*w).redraw_scene_generation,
-                (ox, oy, sx, sy),
-            ),
+            Some(scene) => {
+                scene.invalid_reason(w, (*w).id, (*w).redraw_scene_generation, (ox, oy, sx, sy))
+            }
         };
         let Some(reason) = reason else {
             return scene;
         };
-        log_debug!(
-            "{}: @{} scene invalid: {}",
-            _s((*c).name),
-            (*w).id,
-            reason
-        );
+        log_debug!("{}: @{} scene invalid: {}", _s((*c).name), (*w).id, reason);
         drop(scene);
         redraw_make_scene(c)
     }
@@ -1153,8 +1197,9 @@ unsafe fn redraw_get_default_border_style(
             memcpy__(&raw mut dctx.default_gc, &raw const GRID_DEFAULT_CELL);
             style_add(&raw mut dctx.default_gc, oo, c!("pane-border-style"), ft);
             format_free(ft);
-            dctx.pane_lines = pane_lines::try_from(options_get_number_(oo, "pane-border-lines") as i32)
-                .unwrap_or_default();
+            dctx.pane_lines =
+                pane_lines::try_from(options_get_number_(oo, "pane-border-lines") as i32)
+                    .unwrap_or_default();
             dctx.default_set = true;
         }
         memcpy__(gc, &raw const dctx.default_gc);
@@ -1368,7 +1413,8 @@ unsafe fn redraw_draw_scrollbar_span(
         let sb_w = u64::try_from((*sb_style).width).unwrap_or(0);
         let sb_pad = u64::try_from((*sb_style).pad).unwrap_or(0);
         let off = u64::from(x.saturating_sub(span.x));
-        let on_slider = sb_y >= slider_y && u64::from(sb_y) < u64::from(slider_y) + u64::from(slider_h);
+        let on_slider =
+            sb_y >= slider_y && u64::from(sb_y) < u64::from(slider_y) + u64::from(slider_h);
 
         tty_cursor(tty, x, y);
         for i in 0..u64::from(n) {
@@ -1382,14 +1428,24 @@ unsafe fn redraw_draw_scrollbar_span(
                 continue;
             }
 
-            let gcp = if on_slider { &raw const slgc } else { &raw const gc };
+            let gcp = if on_slider {
+                &raw const slgc
+            } else {
+                &raw const gc
+            };
             tty_cell(tty, gcp, null());
         }
     }
 }
 
 /// Draw a menu span.
-unsafe fn redraw_draw_menu_span(dctx: &redraw_draw_ctx, span: &redraw_span, x: u32, y: u32, n: u32) {
+unsafe fn redraw_draw_menu_span(
+    dctx: &redraw_draw_ctx,
+    span: &redraw_span,
+    x: u32,
+    y: u32,
+    n: u32,
+) {
     unsafe {
         let redraw_span_data::Menu { md, px, py } = span.data else {
             return;
@@ -1542,7 +1598,9 @@ unsafe fn redraw_pane_status_width(
         let mut width = 0;
         let mut first = None;
         for (i, span) in spans.iter().enumerate() {
-            if let redraw_span_data::Status { wp: swp, offset, .. } = span.data
+            if let redraw_span_data::Status {
+                wp: swp, offset, ..
+            } = span.data
                 && swp == wp
             {
                 first.get_or_insert(i);
@@ -2119,22 +2177,46 @@ mod tests {
         ];
         let mut idx = 0;
 
-        assert_eq!(redraw_get_status_border_cell_type(&spans, &mut idx, 0), CELL_RD);
+        assert_eq!(
+            redraw_get_status_border_cell_type(&spans, &mut idx, 0),
+            CELL_RD
+        );
         assert_eq!(idx, 0);
-        assert_eq!(redraw_get_status_border_cell_type(&spans, &mut idx, 2), CELL_RD);
+        assert_eq!(
+            redraw_get_status_border_cell_type(&spans, &mut idx, 2),
+            CELL_RD
+        );
         assert_eq!(idx, 0);
         // A gap: a horizontal line, the cursor is at the next span of the pane.
-        assert_eq!(redraw_get_status_border_cell_type(&spans, &mut idx, 3), CELL_LR);
+        assert_eq!(
+            redraw_get_status_border_cell_type(&spans, &mut idx, 3),
+            CELL_LR
+        );
         assert_eq!(idx, 2);
-        assert_eq!(redraw_get_status_border_cell_type(&spans, &mut idx, 4), CELL_LR);
+        assert_eq!(
+            redraw_get_status_border_cell_type(&spans, &mut idx, 4),
+            CELL_LR
+        );
         assert_eq!(idx, 2);
-        assert_eq!(redraw_get_status_border_cell_type(&spans, &mut idx, 5), CELL_LRU);
-        assert_eq!(redraw_get_status_border_cell_type(&spans, &mut idx, 6), CELL_LRU);
+        assert_eq!(
+            redraw_get_status_border_cell_type(&spans, &mut idx, 5),
+            CELL_LRU
+        );
+        assert_eq!(
+            redraw_get_status_border_cell_type(&spans, &mut idx, 6),
+            CELL_LRU
+        );
         assert_eq!(idx, 2);
         // Past the last span: horizontal lines, and the cursor stays at the end.
-        assert_eq!(redraw_get_status_border_cell_type(&spans, &mut idx, 7), CELL_LR);
+        assert_eq!(
+            redraw_get_status_border_cell_type(&spans, &mut idx, 7),
+            CELL_LR
+        );
         assert_eq!(idx, 3);
-        assert_eq!(redraw_get_status_border_cell_type(&spans, &mut idx, 8), CELL_LR);
+        assert_eq!(
+            redraw_get_status_border_cell_type(&spans, &mut idx, 8),
+            CELL_LR
+        );
         assert_eq!(idx, 3);
     }
 
@@ -2146,9 +2228,15 @@ mod tests {
         let mut idx = 1;
 
         // The cursor is at the second span, so the first one is not seen again.
-        assert_eq!(redraw_get_status_border_cell_type(&spans, &mut idx, 0), CELL_LR);
+        assert_eq!(
+            redraw_get_status_border_cell_type(&spans, &mut idx, 0),
+            CELL_LR
+        );
         assert_eq!(idx, 1);
-        assert_eq!(redraw_get_status_border_cell_type(&spans, &mut idx, 3), CELL_LRD);
+        assert_eq!(
+            redraw_get_status_border_cell_type(&spans, &mut idx, 3),
+            CELL_LRD
+        );
     }
 
     #[test]
@@ -2157,16 +2245,25 @@ mod tests {
         let a = pane(1);
         let mut idx = 0;
 
-        assert_eq!(redraw_get_status_border_cell_type(&[], &mut idx, 0), CELL_LR);
+        assert_eq!(
+            redraw_get_status_border_cell_type(&[], &mut idx, 0),
+            CELL_LR
+        );
         let spans = [redraw_span {
             x: 0,
             width: 4,
             data: redraw_span_data::Empty,
         }];
-        assert_eq!(redraw_get_status_border_cell_type(&spans, &mut idx, 0), CELL_LR);
+        assert_eq!(
+            redraw_get_status_border_cell_type(&spans, &mut idx, 0),
+            CELL_LR
+        );
         let spans = [status(a, 0, 2, CELL_RD)];
         idx = 5;
-        assert_eq!(redraw_get_status_border_cell_type(&spans, &mut idx, 0), CELL_LR);
+        assert_eq!(
+            redraw_get_status_border_cell_type(&spans, &mut idx, 0),
+            CELL_LR
+        );
     }
 
     fn scene() -> redraw_scene {
@@ -2194,12 +2291,30 @@ mod tests {
         let scene = scene();
         let other = NonNull::<window>::dangling().as_ptr().wrapping_add(1);
 
-        assert_eq!(scene.invalid_reason(other, 7, 3, (5, 6, 80, 23)), Some("window changed"));
-        assert_eq!(scene.invalid_reason(scene.w, 7, 4, (5, 6, 80, 23)), Some("generation changed"));
-        assert_eq!(scene.invalid_reason(scene.w, 7, 3, (4, 6, 80, 23)), Some("offset changed"));
-        assert_eq!(scene.invalid_reason(scene.w, 7, 3, (5, 7, 80, 23)), Some("offset changed"));
-        assert_eq!(scene.invalid_reason(scene.w, 7, 3, (5, 6, 81, 23)), Some("size changed"));
-        assert_eq!(scene.invalid_reason(scene.w, 7, 3, (5, 6, 80, 24)), Some("size changed"));
+        assert_eq!(
+            scene.invalid_reason(other, 7, 3, (5, 6, 80, 23)),
+            Some("window changed")
+        );
+        assert_eq!(
+            scene.invalid_reason(scene.w, 7, 4, (5, 6, 80, 23)),
+            Some("generation changed")
+        );
+        assert_eq!(
+            scene.invalid_reason(scene.w, 7, 3, (4, 6, 80, 23)),
+            Some("offset changed")
+        );
+        assert_eq!(
+            scene.invalid_reason(scene.w, 7, 3, (5, 7, 80, 23)),
+            Some("offset changed")
+        );
+        assert_eq!(
+            scene.invalid_reason(scene.w, 7, 3, (5, 6, 81, 23)),
+            Some("size changed")
+        );
+        assert_eq!(
+            scene.invalid_reason(scene.w, 7, 3, (5, 6, 80, 24)),
+            Some("size changed")
+        );
     }
 
     #[test]
@@ -2220,7 +2335,10 @@ mod tests {
             redraw_flags_to_string(REDRAW_STATUS | REDRAW_PANE_BORDER | REDRAW_PANE_STATUS),
             "status border pane-status"
         );
-        assert_eq!(redraw_flags_to_string(REDRAW_MENU | REDRAW_OVERLAY), "menu overlay");
+        assert_eq!(
+            redraw_flags_to_string(REDRAW_MENU | REDRAW_OVERLAY),
+            "menu overlay"
+        );
         assert!(redraw_flags_to_string(REDRAW_ALL).ends_with("all"));
     }
 }

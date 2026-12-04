@@ -11,8 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::*;
 use crate::options_::*;
+use crate::*;
 
 pub static CMD_BREAK_PANE_ENTRY: cmd_entry = cmd_entry {
     name: "break-pane",
@@ -169,8 +169,7 @@ pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
         window_add_ref(w, c!("cmd_break_pane_exec"));
 
         options_set_parent(&mut *(*wp).options, (*w).options);
-        (*wp).flags |=
-            window_pane_flags::PANE_STYLECHANGED | window_pane_flags::PANE_THEMECHANGED;
+        (*wp).flags |= window_pane_flags::PANE_STYLECHANGED | window_pane_flags::PANE_THEMECHANGED;
         tailq_insert_head::<_, discr_entry>(&raw mut (*w).panes, wp);
         tailq_insert_head::<_, discr_zentry>(&raw mut (*w).z_index, wp);
         (*w).active = wp;

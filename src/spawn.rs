@@ -16,10 +16,10 @@ use crate::libc::{
     _exit, SIG_BLOCK, SIG_SETMASK, STDERR_FILENO, STDIN_FILENO, TCSANOW, VERASE, close, execl,
     execvp, sigfillset, sigprocmask, strrchr, tcgetattr, tcsetattr,
 };
+use crate::options_::*;
 #[cfg(feature = "utempter")]
 use crate::utempter::utempter_add_record;
 use crate::*;
-use crate::options_::*;
 
 pub unsafe fn spawn_log(from: &str, sc: *mut spawn_context) {
     unsafe {
@@ -96,16 +96,32 @@ unsafe fn spawn_fire_pane_created(sc: *mut spawn_context, wp: *mut window_pane) 
         if !cmd.is_empty() {
             event_payload_set_string(&mut ep, "pane_command", cmd.as_bytes());
         } else if !(*wp).shell.is_null() {
-            event_payload_set_string(&mut ep, "pane_command", CStr::from_ptr((*wp).shell.cast()).to_bytes());
+            event_payload_set_string(
+                &mut ep,
+                "pane_command",
+                CStr::from_ptr((*wp).shell.cast()).to_bytes(),
+            );
         }
 
         if !(*wp).cwd.is_null() {
-            event_payload_set_string(&mut ep, "pane_current_path", CStr::from_ptr((*wp).cwd.cast()).to_bytes());
+            event_payload_set_string(
+                &mut ep,
+                "pane_current_path",
+                CStr::from_ptr((*wp).cwd.cast()).to_bytes(),
+            );
         }
 
         let flags = (*sc).flags;
-        event_payload_set_int(&mut ep, "created_empty", flags.intersects(SPAWN_EMPTY) as i32);
-        event_payload_set_int(&mut ep, "created_respawn", flags.intersects(SPAWN_RESPAWN) as i32);
+        event_payload_set_int(
+            &mut ep,
+            "created_empty",
+            flags.intersects(SPAWN_EMPTY) as i32,
+        );
+        event_payload_set_int(
+            &mut ep,
+            "created_respawn",
+            flags.intersects(SPAWN_RESPAWN) as i32,
+        );
 
         events_fire("pane-created", ep);
     }
@@ -301,7 +317,9 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
                     format_single_cstr(item, (*sc).cwd, c, ts, null_mut(), null_mut())
                 };
                 if *cwd != b'/' {
-                    let mut joined = CStr::from_ptr(server_client_get_cwd(c, ts).cast()).to_bytes().to_vec();
+                    let mut joined = CStr::from_ptr(server_client_get_cwd(c, ts).cast())
+                        .to_bytes()
+                        .to_vec();
                     if *cwd != b'\0' {
                         joined.push(b'/');
                     }
@@ -375,7 +393,8 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
                     }
                 }
 
-                if (*sc).flags.intersects(spawn_flags::SPAWN_FLOATING) && !(*new_wp).layout_cell.is_null()
+                if (*sc).flags.intersects(spawn_flags::SPAWN_FLOATING)
+                    && !(*new_wp).layout_cell.is_null()
                 {
                     (*(*new_wp).layout_cell).flags |= LAYOUT_CELL_FLOATING;
                 }

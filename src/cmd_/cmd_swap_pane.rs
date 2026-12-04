@@ -15,8 +15,8 @@ use crate::compat::queue::{
     tailq_first, tailq_insert_after, tailq_insert_head, tailq_last, tailq_next, tailq_prev,
     tailq_remove, tailq_replace,
 };
-use crate::*;
 use crate::options_::*;
+use crate::*;
 
 pub static CMD_SWAP_PANE_ENTRY: cmd_entry = cmd_entry {
     name: "swap-pane",

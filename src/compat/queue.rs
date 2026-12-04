@@ -25,14 +25,16 @@ pub struct list_entry<T> {
 
 impl<T> Default for list_entry<T> {
     fn default() -> Self {
-        Self { le_next: Default::default(), le_prev: Default::default() }
+        Self {
+            le_next: Default::default(),
+            le_prev: Default::default(),
+        }
     }
 }
 
 pub unsafe fn list_first<T>(head: *mut list_head<T>) -> *mut T {
     unsafe { (*head).lh_first }
 }
-
 
 pub unsafe fn list_next<T, Discriminant>(elm: *mut T) -> *mut T
 where

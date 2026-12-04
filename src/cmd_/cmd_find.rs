@@ -136,7 +136,10 @@ pub unsafe fn cmd_find_session_better(
 /// Can this session be usefully targeted?
 unsafe fn cmd_find_session_valid(s: *mut session) -> bool {
     unsafe {
-        session_alive(s) && !(*s).curw.is_null() && !(*(*s).curw).window.is_null() && !(*(*(*s).curw).window).active.is_null()
+        session_alive(s)
+            && !(*s).curw.is_null()
+            && !(*(*s).curw).window.is_null()
+            && !(*(*(*s).curw).window).active.is_null()
     }
 }
 

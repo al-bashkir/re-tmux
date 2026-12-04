@@ -19,8 +19,8 @@ use crate::libc::{
     gettimeofday, kill, killpg, listen, sigfillset, sigprocmask, sigset_t, sockaddr_storage,
     sockaddr_un, socket, socklen_t, stat, strerror, strsignal, umask, unlink, waitpid,
 };
-use crate::*;
 use crate::options_::*;
+use crate::*;
 
 pub static mut SERVER_PROC: *mut tmuxproc = null_mut();
 pub static mut SERVER_FD: c_int = -1;
@@ -195,15 +195,13 @@ pub unsafe fn server_start(
                 _ = write!(&mut err_str, "panic! {s:?}\n{backtrace:#?}");
                 log_debug!(
                     "panic{}: {s}",
-                    location
-                        .map_or_default(|loc| format!(" at {}:{}", loc.file(), loc.line()))
+                    location.map_or_default(|loc| format!(" at {}:{}", loc.file(), loc.line()))
                 );
             } else if let Some(s) = panic_info.payload().downcast_ref::<String>() {
                 _ = write!(&mut err_str, "panic! {s:?}\n{backtrace:#?}");
                 log_debug!(
                     "panic{}: {s}",
-                    location
-                        .map_or_default(|loc| format!(" at {}:{}", loc.file(), loc.line()))
+                    location.map_or_default(|loc| format!(" at {}:{}", loc.file(), loc.line()))
                 );
             }
 

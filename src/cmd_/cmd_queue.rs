@@ -394,7 +394,11 @@ pub unsafe fn cmdq_insert_hook_(
         event_payload_set_pointer(&mut ep, "_cmdq_item", item.cast());
 
         let arguments = args_print(args);
-        event_payload_set_string(&mut ep, "arguments", CStr::from_ptr(arguments.cast()).to_bytes());
+        event_payload_set_string(
+            &mut ep,
+            "arguments",
+            CStr::from_ptr(arguments.cast()).to_bytes(),
+        );
         free_(arguments);
 
         for i in 0..args_count(args) {
@@ -415,7 +419,11 @@ pub unsafe fn cmdq_insert_hook_(
             let mut av = args_first_value(args, flag);
             while !av.is_null() {
                 let key = format!("flag_{}_{}", flag as char, i);
-                event_payload_set_string(&mut ep, &key, CStr::from_ptr((*av).union_.string.cast()).to_bytes());
+                event_payload_set_string(
+                    &mut ep,
+                    &key,
+                    CStr::from_ptr((*av).union_.string.cast()).to_bytes(),
+                );
                 i += 1;
                 av = args_next_value(av);
             }
@@ -535,7 +543,14 @@ pub unsafe fn cmdq_find_flag(
         }
 
         let value = args_get(cmd_get_args((*item).cmd), (*flag).flag);
-        if cmd_find_target(fs, item, cstr_to_str_(value).as_deref(), (*flag).type_, (*flag).flags) != 0 {
+        if cmd_find_target(
+            fs,
+            item,
+            cstr_to_str_(value).as_deref(),
+            (*flag).type_,
+            (*flag).flags,
+        ) != 0
+        {
             cmd_find_clear_state(fs, cmd_find_flags::empty());
             return cmd_retval::CMD_RETURN_ERROR;
         }

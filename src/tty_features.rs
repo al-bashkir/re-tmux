@@ -274,12 +274,7 @@ pub unsafe fn tty_parse_client_features(c: *mut client, s: &str, sep: *const u8)
 
 /// Parse a features list: a name ending in `@` is removed from `enabled` and added to
 /// `disabled` (when there is one); a feature in `disabled` is not added.
-pub unsafe fn tty_parse_features(
-    s: &str,
-    sep: *const u8,
-    enabled: *mut i32,
-    disabled: *mut i32,
-) {
+pub unsafe fn tty_parse_features(s: &str, sep: *const u8, enabled: *mut i32, disabled: *mut i32) {
     unsafe {
         log_debug!("adding terminal features {}", s);
 
@@ -353,9 +348,7 @@ pub unsafe fn tty_get_features(feat: i32) -> *const u8 {
 pub unsafe fn tty_feature_present(term: *mut tty_term, name: &str) -> bool {
     unsafe {
         if name == "utf8" {
-            return (*(*(*term).tty).client)
-                .flags
-                .intersects(client_flag::UTF8);
+            return (*(*(*term).tty).client).flags.intersects(client_flag::UTF8);
         }
 
         let Some((i, tf)) = TTY_FEATURES
@@ -469,7 +462,9 @@ mod tests {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn default_features(name: &str) -> String {
-        let _lock = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _lock = LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let name = std::ffi::CString::new(name).unwrap();
         // SAFETY: a zeroed client has no features; name is a NUL-terminated string.
         unsafe {
@@ -480,7 +475,9 @@ mod tests {
     }
 
     fn parse(sep: &CStr, lists: &[&str]) -> (String, String) {
-        let _lock = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _lock = LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // SAFETY: a zeroed client has no features; sep is a NUL-terminated string.
         unsafe {
             let mut c: client = zeroed();
@@ -515,7 +512,9 @@ mod tests {
 
     #[test]
     fn at_without_disabled_list_only_removes() {
-        let _lock = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _lock = LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut feat = 0;
         // SAFETY: feat is a valid int and the strings are NUL-terminated.
         unsafe {
@@ -530,7 +529,17 @@ mod tests {
     #[test]
     fn foot_has_extended_keys() {
         let features = default_features("foot");
-        for f in ["256", "RGB", "ccolour", "cstyle", "extkeys", "usstyle", "sync", "osc7", "hyperlinks"] {
+        for f in [
+            "256",
+            "RGB",
+            "ccolour",
+            "cstyle",
+            "extkeys",
+            "usstyle",
+            "sync",
+            "osc7",
+            "hyperlinks",
+        ] {
             assert!(features.split(',').any(|x| x == f), "{f} not in {features}");
         }
     }
@@ -539,21 +548,48 @@ mod tests {
     fn wezterm_features() {
         let features = default_features("WezTerm");
         for f in [
-            "256", "RGB", "clipboard", "mouse", "title", "ccolour", "cstyle", "extkeys", "focus", "hyperlinks", "margins",
+            "256",
+            "RGB",
+            "clipboard",
+            "mouse",
+            "title",
+            "ccolour",
+            "cstyle",
+            "extkeys",
+            "focus",
+            "hyperlinks",
+            "margins",
             "usstyle",
         ] {
             assert!(features.split(',').any(|x| x == f), "{f} not in {features}");
         }
         // No overline in the list of WezTerm.
-        assert!(!features.split(',').any(|x| x == "overline"), "overline in {features}");
+        assert!(
+            !features.split(',').any(|x| x == "overline"),
+            "overline in {features}"
+        );
     }
 
     #[test]
     fn ghostty_features() {
         let features = default_features("ghostty");
         for f in [
-            "256", "RGB", "clipboard", "mouse", "title", "ccolour", "cstyle", "extkeys", "focus", "margins", "overline",
-            "hyperlinks", "osc7", "sync", "usstyle", "progressbar",
+            "256",
+            "RGB",
+            "clipboard",
+            "mouse",
+            "title",
+            "ccolour",
+            "cstyle",
+            "extkeys",
+            "focus",
+            "margins",
+            "overline",
+            "hyperlinks",
+            "osc7",
+            "sync",
+            "usstyle",
+            "progressbar",
         ] {
             assert!(features.split(',').any(|x| x == f), "{f} not in {features}");
         }
@@ -563,12 +599,27 @@ mod tests {
     fn rio_features() {
         let features = default_features("Rio");
         for f in [
-            "256", "RGB", "clipboard", "mouse", "title", "ccolour", "cstyle", "focus", "overline",
-            "hyperlinks", "osc7", "sync", "usstyle", "progressbar",
+            "256",
+            "RGB",
+            "clipboard",
+            "mouse",
+            "title",
+            "ccolour",
+            "cstyle",
+            "focus",
+            "overline",
+            "hyperlinks",
+            "osc7",
+            "sync",
+            "usstyle",
+            "progressbar",
         ] {
             assert!(features.split(',').any(|x| x == f), "{f} not in {features}");
         }
-        assert!(!features.split(',').any(|x| x == "extkeys"), "extkeys in {features}");
+        assert!(
+            !features.split(',').any(|x| x == "extkeys"),
+            "extkeys in {features}"
+        );
     }
 
     // A nested tmux asks the outer one for extended keys.

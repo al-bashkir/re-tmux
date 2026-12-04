@@ -29,9 +29,10 @@ pub unsafe fn getpeereid(s: i32, uid: *mut libc::uid_t, gid: *mut libc::gid_t) -
 
 #[cfg(test)]
 mod tests {
-    use super::getpeereid;
     use std::os::unix::io::AsRawFd;
     use std::os::unix::net::UnixStream;
+
+    use super::getpeereid;
 
     #[test]
     fn reads_the_peer_of_a_socket() {

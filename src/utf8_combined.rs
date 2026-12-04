@@ -118,7 +118,12 @@ pub unsafe fn utf8_should_combine(with: *const utf8_data, add: *const utf8_data)
         if utf8_towc(add, &raw mut a) != utf8_state::UTF8_DONE {
             return false;
         }
-        should_combine_data(w, a, (*with).initialized_slice(), (*add).initialized_slice())
+        should_combine_data(
+            w,
+            a,
+            (*with).initialized_slice(),
+            (*add).initialized_slice(),
+        )
     }
 }
 
@@ -250,7 +255,12 @@ mod tests {
         assert!(!should_combine_data(0x1F1E6, 0x1F1E7, pair, one));
         assert!(!should_combine_data(0x1F1E6, 0x1F1E7, one, pair));
         // Not indicators: the counts do not matter.
-        assert!(should_combine_data(0x1F3FB, 0x1F44D, "x".as_bytes(), "y".as_bytes()));
+        assert!(should_combine_data(
+            0x1F3FB,
+            0x1F44D,
+            "x".as_bytes(),
+            "y".as_bytes()
+        ));
     }
 
     #[test]
@@ -289,26 +299,48 @@ mod tests {
         for ch in ['\u{115F}', '\u{1100}', '\u{A960}', '\u{A97C}', '\u{1113}'] {
             let mut b = [0; 4];
             let ud = ch.encode_utf8(&mut b).as_bytes();
-            assert_eq!(hanguljamo_check_bytes(b"", ud), HANGULJAMO_STATE_CHOSEONG, "{ch}");
+            assert_eq!(
+                hanguljamo_check_bytes(b"", ud),
+                HANGULJAMO_STATE_CHOSEONG,
+                "{ch}"
+            );
         }
     }
 
     #[test]
     fn vowel_follows_a_choseong() {
-        assert_eq!(hanguljamo_check_bytes(CHO, JUNG), HANGULJAMO_STATE_COMPOSABLE);
+        assert_eq!(
+            hanguljamo_check_bytes(CHO, JUNG),
+            HANGULJAMO_STATE_COMPOSABLE
+        );
         // Only the last character counts: here after a "ha" (U+1112 U+1161).
-        assert_eq!(hanguljamo_check_bytes("\u{1112}\u{1161}".as_bytes(), JUNG), HANGULJAMO_STATE_NOT_COMPOSABLE);
+        assert_eq!(
+            hanguljamo_check_bytes("\u{1112}\u{1161}".as_bytes(), JUNG),
+            HANGULJAMO_STATE_NOT_COMPOSABLE
+        );
         for p in [&b""[..], b"a", b"ab", b"abc", JONG, "\u{1112}x".as_bytes()] {
-            assert_eq!(hanguljamo_check_bytes(p, JUNG), HANGULJAMO_STATE_NOT_COMPOSABLE);
+            assert_eq!(
+                hanguljamo_check_bytes(p, JUNG),
+                HANGULJAMO_STATE_NOT_COMPOSABLE
+            );
         }
     }
 
     #[test]
     fn final_consonant_follows_a_vowel() {
-        assert_eq!(hanguljamo_check_bytes(JUNG, JONG), HANGULJAMO_STATE_COMPOSABLE);
-        assert_eq!(hanguljamo_check_bytes("\u{1112}\u{1161}".as_bytes(), JONG), HANGULJAMO_STATE_COMPOSABLE);
+        assert_eq!(
+            hanguljamo_check_bytes(JUNG, JONG),
+            HANGULJAMO_STATE_COMPOSABLE
+        );
+        assert_eq!(
+            hanguljamo_check_bytes("\u{1112}\u{1161}".as_bytes(), JONG),
+            HANGULJAMO_STATE_COMPOSABLE
+        );
         for p in [&b""[..], b"a", CHO, JONG] {
-            assert_eq!(hanguljamo_check_bytes(p, JONG), HANGULJAMO_STATE_NOT_COMPOSABLE);
+            assert_eq!(
+                hanguljamo_check_bytes(p, JONG),
+                HANGULJAMO_STATE_NOT_COMPOSABLE
+            );
         }
     }
 
@@ -344,9 +376,18 @@ mod tests {
         // SAFETY: all point to valid utf8_data.
         unsafe {
             assert_eq!(hanguljamo_check_state(&a, &cho), HANGULJAMO_STATE_CHOSEONG);
-            assert_eq!(hanguljamo_check_state(&cho, &jung), HANGULJAMO_STATE_COMPOSABLE);
-            assert_eq!(hanguljamo_check_state(&a, &jung), HANGULJAMO_STATE_NOT_COMPOSABLE);
-            assert_eq!(hanguljamo_check_state(&cho, &a), HANGULJAMO_STATE_NOT_HANGULJAMO);
+            assert_eq!(
+                hanguljamo_check_state(&cho, &jung),
+                HANGULJAMO_STATE_COMPOSABLE
+            );
+            assert_eq!(
+                hanguljamo_check_state(&a, &jung),
+                HANGULJAMO_STATE_NOT_COMPOSABLE
+            );
+            assert_eq!(
+                hanguljamo_check_state(&cho, &a),
+                HANGULJAMO_STATE_NOT_HANGULJAMO
+            );
         }
     }
 }

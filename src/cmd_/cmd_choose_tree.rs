@@ -18,7 +18,12 @@ pub static CMD_CHOOSE_TREE_ENTRY: cmd_entry = cmd_entry {
     name: "choose-tree",
     alias: None,
 
-    args: args_parse::new("F:f:GhK:kNO:rst:wyZ", 0, 1, Some(cmd_choose_tree_args_parse)),
+    args: args_parse::new(
+        "F:f:GhK:kNO:rst:wyZ",
+        0,
+        1,
+        Some(cmd_choose_tree_args_parse),
+    ),
     usage: "[-GhkNrswZ] [-F format] [-f filter] [-K key-format] [-O sort-order] [-t target-pane] [template]",
 
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
@@ -91,7 +96,11 @@ pub static CMD_DISPLAY_PANES_ENTRY: cmd_entry = cmd_entry {
     args: args_parse::new("d:kNs:t:Z", 0, 1, Some(cmd_choose_tree_args_parse)),
     usage: "[-kNZ] [-d duration] [-s source-window] [-t target-pane] [template]",
 
-    source: cmd_entry_flag::new(b's', cmd_find_type::CMD_FIND_WINDOW, cmd_find_flags::empty()),
+    source: cmd_entry_flag::new(
+        b's',
+        cmd_find_type::CMD_FIND_WINDOW,
+        cmd_find_flags::empty(),
+    ),
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
 
     flags: cmd_flag::CMD_AFTERHOOK,

@@ -99,7 +99,12 @@ impl window_switch_list {
             }
             matches.push(idx);
         }
-        matches.sort_by_key(|&idx| (std::cmp::Reverse(self.item_list[idx].score), self.item_list[idx].order));
+        matches.sort_by_key(|&idx| {
+            (
+                std::cmp::Reverse(self.item_list[idx].score),
+                self.item_list[idx].order,
+            )
+        });
         self.matches = matches;
     }
 
@@ -132,7 +137,9 @@ impl window_switch_list {
         self.current = current.min(size - 1);
         if self.current < self.offset {
             self.offset = self.current;
-        } else if visible != 0 && u64::from(self.current) >= u64::from(self.offset) + u64::from(visible) {
+        } else if visible != 0
+            && u64::from(self.current) >= u64::from(self.offset) + u64::from(visible)
+        {
             self.offset = self.current - visible + 1;
         }
     }
@@ -315,7 +322,14 @@ unsafe fn window_switch_draw_row(
 
         screen_write_cursormove(ctx, 0, i as i32, 0);
         match selection {
-            None => format_draw(ctx, &raw const GRID_DEFAULT_CELL, sx, &item.text, null_mut(), 0),
+            None => format_draw(
+                ctx,
+                &raw const GRID_DEFAULT_CELL,
+                sx,
+                &item.text,
+                null_mut(),
+                0,
+            ),
             Some(sgc) => {
                 screen_write_clearendofline(ctx, sgc.bg as u32);
                 format_draw(ctx, sgc, sx, &item.text, null_mut(), 0);
@@ -450,13 +464,22 @@ unsafe fn window_switch_init(
             | prompt_flags::PROMPT_NOFORMAT
             | prompt_flags::PROMPT_ISMODE
             | prompt_flags::PROMPT_EDITARROWS;
-        pd.set_callbacks(window_switch_prompt_callback, window_switch_prompt_free, data);
+        pd.set_callbacks(
+            window_switch_prompt_callback,
+            window_switch_prompt_free,
+            data,
+        );
         (*data).prompt = prompt_create(&pd);
         prompt_update((*data).prompt, c!("(search) "), c!(""));
 
         // The screen is needed before the zoom, which resizes the pane and so the mode.
         let s = &raw mut (*data).screen;
-        screen_init(s, screen_size_x(&raw const (*wp).base), screen_size_y(&raw const (*wp).base), 0);
+        screen_init(
+            s,
+            screen_size_x(&raw const (*wp).base),
+            screen_size_y(&raw const (*wp).base),
+            0,
+        );
 
         if !args.is_null() && args_has(args, 'Z') {
             (*data).zoomed = Some(window_switch_zoom(wp));
@@ -530,7 +553,12 @@ unsafe fn window_switch_run_command(data: *mut window_switch_modedata, c: *mut c
             }
         };
 
-        mode_tree_run_command(c, &raw mut fs, (*data).command.as_ptr().cast(), Some(&target));
+        mode_tree_run_command(
+            c,
+            &raw mut fs,
+            (*data).command.as_ptr().cast(),
+            Some(&target),
+        );
         true
     }
 }
@@ -553,7 +581,10 @@ unsafe fn window_switch_prompt_callback(
         let filter = if s.is_null() {
             &[][..]
         } else {
-            CStr::from_ptr(s.cast()).to_bytes().get(1..).unwrap_or_default()
+            CStr::from_ptr(s.cast())
+                .to_bytes()
+                .get(1..)
+                .unwrap_or_default()
         };
         (*data).filter = filter.to_vec();
         window_switch_build(data);
@@ -656,8 +687,12 @@ fn window_switch_alias(key: key_code) -> key_code {
     const CTRL: key_code = KEYC_CTRL;
 
     match key {
-        k if k == 'p' as key_code | CTRL || k == 'k' as key_code | CTRL => keyc::KEYC_UP as key_code,
-        k if k == 'n' as key_code | CTRL || k == 'j' as key_code | CTRL => keyc::KEYC_DOWN as key_code,
+        k if k == 'p' as key_code | CTRL || k == 'k' as key_code | CTRL => {
+            keyc::KEYC_UP as key_code
+        }
+        k if k == 'n' as key_code | CTRL || k == 'j' as key_code | CTRL => {
+            keyc::KEYC_DOWN as key_code
+        }
         k => k,
     }
 }
@@ -742,7 +777,10 @@ mod tests {
     }
 
     fn shown(l: &window_switch_list) -> Vec<&str> {
-        (0..l.size()).filter_map(|i| l.get(i)).map(|item| item.text.as_str()).collect()
+        (0..l.size())
+            .filter_map(|i| l.get(i))
+            .map(|item| item.text.as_str())
+            .collect()
     }
 
     #[test]
@@ -888,15 +926,27 @@ mod tests {
         let ctrl = |c: char| c as key_code | KEYC_CTRL;
         let up = keyc::KEYC_UP as key_code;
         let down = keyc::KEYC_DOWN as key_code;
-        assert_eq!([ctrl('p'), ctrl('k'), up].map(window_switch_alias), [up, up, up]);
-        assert_eq!([ctrl('n'), ctrl('j'), down].map(window_switch_alias), [down, down, down]);
+        assert_eq!(
+            [ctrl('p'), ctrl('k'), up].map(window_switch_alias),
+            [up, up, up]
+        );
+        assert_eq!(
+            [ctrl('n'), ctrl('j'), down].map(window_switch_alias),
+            [down, down, down]
+        );
         assert_eq!(window_switch_alias('a' as key_code), 'a' as key_code);
         assert_eq!(window_switch_alias(ctrl('a')), ctrl('a'));
 
-        assert!([0x1b, ctrl('['), ctrl('c'), ctrl('g')].into_iter().all(window_switch_closes));
-        assert!(![up, '\r' as key_code, 'q' as key_code, ctrl('q')]
-            .into_iter()
-            .any(window_switch_closes));
+        assert!(
+            [0x1b, ctrl('['), ctrl('c'), ctrl('g')]
+                .into_iter()
+                .all(window_switch_closes)
+        );
+        assert!(
+            ![up, '\r' as key_code, 'q' as key_code, ctrl('q')]
+                .into_iter()
+                .any(window_switch_closes)
+        );
     }
 
     #[test]
@@ -906,7 +956,11 @@ mod tests {
         assert!(!window_switch_is_prompt_click(5, 5, MOUSE_BUTTON_1));
         assert!(!window_switch_is_prompt_click(0, 0, MOUSE_BUTTON_1));
         assert!(!window_switch_is_prompt_click(4, 5, MOUSE_BUTTON_2));
-        assert!(!window_switch_is_prompt_click(4, 5, MOUSE_BUTTON_1 | MOUSE_MASK_DRAG));
+        assert!(!window_switch_is_prompt_click(
+            4,
+            5,
+            MOUSE_BUTTON_1 | MOUSE_MASK_DRAG
+        ));
         // A release is the button 3.
         assert!(!window_switch_is_prompt_click(4, 5, 3));
     }

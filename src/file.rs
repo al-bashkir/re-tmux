@@ -269,7 +269,6 @@ unsafe fn file_write_stream_buffer(
     }
 }
 
-
 pub unsafe fn file_write(
     c: *mut client,
     path: *const u8,
@@ -500,7 +499,9 @@ pub unsafe fn file_push(cf: *mut client_file) {
             msglen = size_of::<msg_write_data>() + sent;
             msg.clear();
             msg.reserve(msglen);
-            let msg_header = msg_write_data { stream: (*cf).stream };
+            let msg_header = msg_write_data {
+                stream: (*cf).stream,
+            };
             msg.extend_from_slice(std::slice::from_raw_parts(
                 &raw const msg_header as *const u8,
                 size_of::<msg_write_data>(),
@@ -829,18 +830,11 @@ pub unsafe extern "C-unwind" fn file_read_callback(_bev: *mut bufferevent, arg: 
             let msglen = size_of::<msg_read_data>() + bsize;
             msg.clear();
             msg.reserve(msglen);
-            msg.extend_from_slice(
-                std::slice::from_raw_parts(
+            msg.extend_from_slice(std::slice::from_raw_parts(
                 &raw const (*cf).stream as *const u8,
-                size_of::<msg_read_data>()
-                )
-            );
-            msg.extend_from_slice(
-                std::slice::from_raw_parts(
-                    bdata,
-                    bsize
-                )
-            );
+                size_of::<msg_read_data>(),
+            ));
+            msg.extend_from_slice(std::slice::from_raw_parts(bdata, bsize));
             proc_send(
                 (*cf).peer,
                 msgtype::MSG_READ,
