@@ -1553,7 +1553,7 @@ pub unsafe fn options_push_changes(name: &str) {
         }
 
         if name == "automatic-rename" {
-            for w in rb_foreach(&raw mut WINDOWS).map(NonNull::as_ptr) {
+            for w in all_windows().map(NonNull::as_ptr) {
                 if (*w).active.is_null() {
                     continue;
                 }
@@ -1576,7 +1576,7 @@ pub unsafe fn options_push_changes(name: &str) {
         }
 
         if name == "fill-character" {
-            for w in rb_foreach(&raw mut WINDOWS) {
+            for w in all_windows() {
                 window_set_fill_cells(w.as_ptr());
             }
         }
@@ -1641,7 +1641,7 @@ pub unsafe fn options_push_changes(name: &str) {
             || name == "pane-scrollbars"
             || name == "pane-scrollbars-position"
         {
-            for w in rb_foreach(&raw mut WINDOWS) {
+            for w in all_windows() {
                 (*w.as_ptr()).sb = options_get_number_((*w.as_ptr()).options, "pane-scrollbars") as i32;
                 (*w.as_ptr()).sb_pos = options_get_number_((*w.as_ptr()).options, "pane-scrollbars-position") as i32;
                 layout_fix_panes(w.as_ptr(), null_mut());
@@ -1658,7 +1658,7 @@ pub unsafe fn options_push_changes(name: &str) {
             for wp in rb_foreach(&raw mut ALL_WINDOW_PANES).map(NonNull::as_ptr) {
                 style_set_scrollbar_style_from_option(&raw mut (*wp).scrollbar_style, (*wp).options);
             }
-            for w in rb_foreach(&raw mut WINDOWS) {
+            for w in all_windows() {
                 layout_fix_panes(w.as_ptr(), null_mut());
             }
         }

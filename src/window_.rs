@@ -25,8 +25,6 @@ use crate::options_::{options_create, options_free, options_get_number___};
 pub const DEFAULT_XPIXEL: u32 = 16;
 pub const DEFAULT_YPIXEL: u32 = 32;
 
-pub static mut WINDOWS: windows = unsafe { std::mem::zeroed() };
-
 pub static mut ALL_WINDOW_PANES: window_pane_tree = unsafe { std::mem::zeroed() };
 
 #[repr(C)]
@@ -37,7 +35,6 @@ pub struct window_pane_input_data {
     file: *mut client_file,
 }
 
-RB_GENERATE!(windows, window, entry, discr_entry, window_cmp);
 RB_GENERATE!(winlinks, winlink, entry, discr_entry, winlink_cmp);
 RB_GENERATE!(
     window_pane_tree,
@@ -46,10 +43,6 @@ RB_GENERATE!(
     discr_tree_entry,
     window_pane_cmp
 );
-
-pub fn window_cmp(w1: &window, w2: &window) -> cmp::Ordering {
-    w1.id.cmp(&w2.id)
-}
 
 pub fn winlink_cmp(wl1: &winlink, wl2: &winlink) -> cmp::Ordering {
     wl1.idx.cmp(&wl2.idx)
@@ -247,12 +240,7 @@ pub unsafe fn window_find_by_id_str(s: &str) -> *mut window {
 }
 
 pub unsafe fn window_find_by_id(id: u32) -> *mut window {
-    unsafe {
-        let mut w: window = std::mem::zeroed();
-
-        w.id = id;
-        rb_find(&raw mut WINDOWS, &raw mut w)
-    }
+    with_state(|s| s.windows.find(WindowId(id))).map_or(null_mut(), NonNull::as_ptr)
 }
 
 pub unsafe fn window_update_activity(w: NonNull<window>) {
@@ -272,7 +260,8 @@ pub unsafe fn window_create(sx: u32, sy: u32, mut xpixel: u32, mut ypixel: u32) 
         ypixel = DEFAULT_YPIXEL;
     }
     unsafe {
-        let w: *mut window = xcalloc_::<window>(1).as_ptr();
+        let wn = xcalloc_::<window>(1);
+        let w: *mut window = wn.as_ptr();
         (*w).name = xstrdup(c!("")).as_ptr();
         (*w).flags = window_flag::empty();
 
@@ -299,7 +288,7 @@ pub unsafe fn window_create(sx: u32, sy: u32, mut xpixel: u32, mut ypixel: u32) 
         tailq_init(&raw mut (*w).winlinks);
 
         (*w).id = NEXT_WINDOW_ID.fetch_add(1, atomic::Ordering::Relaxed);
-        rb_insert(&raw mut WINDOWS, w);
+        with_state(|s| s.windows.insert(WindowId((*w).id), wn));
 
         if gettimeofday(&raw mut (*w).creation_time, null_mut()) != 0 {
             fatal("gettimeofday failed");
@@ -336,7 +325,7 @@ unsafe fn window_destroy(w: *mut window) {
                 (*wp).saved_layout_cell = null_mut();
             }
         }
-        rb_remove(&raw mut WINDOWS, w);
+        with_state(|s| s.windows.close(WindowId((*w).id)));
 
         if !(*w).layout_root.is_null() {
             layout_free_cell((*w).layout_root, false);
@@ -363,6 +352,8 @@ unsafe fn window_destroy(w: *mut window) {
         options_free((*w).options);
 
         free((*w).name as _);
+        let removed = with_state(|s| s.windows.remove(WindowId((*w).id)));
+        debug_assert_eq!(removed, NonNull::new(w));
         free(w as _);
     }
 }

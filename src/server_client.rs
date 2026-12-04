@@ -354,7 +354,7 @@ pub unsafe fn server_client_attached_lost(c: *mut client) {
 
         // By this point the session in the client has been cleared so walk all
         // windows to find any with this client as the latest.
-        for w in rb_foreach(&raw mut WINDOWS).map(NonNull::as_ptr) {
+        for w in all_windows().map(NonNull::as_ptr) {
             if (*w).latest.cast() != c {
                 continue;
             }
@@ -2032,12 +2032,12 @@ pub unsafe fn server_client_handle_key_after(
 pub unsafe fn server_client_loop() {
     unsafe {
         // Check for window resize. This is done before redrawing.
-        for w in rb_foreach(&raw mut WINDOWS).map(NonNull::as_ptr) {
+        for w in all_windows().map(NonNull::as_ptr) {
             server_client_check_window_resize(w);
         }
 
         // Notify modes that pane styles may have changed.
-        for w in rb_foreach(&raw mut WINDOWS).map(NonNull::as_ptr) {
+        for w in all_windows().map(NonNull::as_ptr) {
             for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
                 if (*wp).flags.intersects(window_pane_flags::PANE_STYLECHANGED)
                     && let Some(wme) = NonNull::new(tailq_first(&raw mut (*wp).modes))
@@ -2059,7 +2059,7 @@ pub unsafe fn server_client_loop() {
         }
 
         // Any windows will have been redrawn as part of clients, so clear their flags now.
-        for w in rb_foreach(&raw mut WINDOWS).map(NonNull::as_ptr) {
+        for w in all_windows().map(NonNull::as_ptr) {
             for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
                 if (*wp).fd != -1 {
                     server_client_check_pane_resize(wp);
@@ -2073,7 +2073,7 @@ pub unsafe fn server_client_loop() {
         }
 
         // Send theme updates.
-        for w in rb_foreach(&raw mut WINDOWS).map(NonNull::as_ptr) {
+        for w in all_windows().map(NonNull::as_ptr) {
             for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
                 window_pane_send_theme_update(wp);
             }

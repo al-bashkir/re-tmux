@@ -106,6 +106,7 @@ cfg_pub_mods! {
     mod server_acl;
     mod server_client;
     mod server_fn;
+    mod server_state;
     mod session_;
     mod sort;
     mod spawn;
@@ -220,6 +221,7 @@ use crate::{
     server_acl::*,
     server_client::*,
     server_fn::*,
+    server_state::*,
     session_::*,
     sort::*,
     spawn::*,
@@ -1609,9 +1611,7 @@ struct window {
 
     references: u32,
     winlinks: tailq_head<winlink>,
-    entry: rb_entry<window>,
 }
-type windows = rb_head<window>;
 
 bitflags::bitflags! {
     #[repr(transparent)]

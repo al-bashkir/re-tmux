@@ -1066,7 +1066,7 @@ pub unsafe fn redraw_invalidate_scene(w: *mut window) {
 /// Mark all cached redraw scenes as out of date.
 pub unsafe fn redraw_invalidate_all_scenes() {
     unsafe {
-        for w in rb_foreach(&raw mut WINDOWS).map(NonNull::as_ptr) {
+        for w in all_windows().map(NonNull::as_ptr) {
             redraw_invalidate_scene(w);
         }
     }

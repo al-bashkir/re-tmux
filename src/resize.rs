@@ -539,7 +539,7 @@ pub unsafe fn recalculate_sizes_now(now: i32) {
         }
 
         // Walk each window and adjust the size.
-        for w in rb_foreach(&raw mut WINDOWS) {
+        for w in all_windows() {
             recalculate_size(w.as_ptr(), now);
         }
     }
