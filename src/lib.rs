@@ -1765,10 +1765,7 @@ struct environ_entry {
 struct session_group {
     name: Cow<'static, str>,
     sessions: tailq_head<session>,
-
-    entry: rb_entry<session_group>,
 }
-type session_groups = rb_head<session_group>;
 
 const SESSION_ALERTED: i32 = 0x1;
 

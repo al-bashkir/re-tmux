@@ -14,21 +14,7 @@
 use crate::*;
 use crate::options_::*;
 
-RB_GENERATE!(
-    session_groups,
-    session_group,
-    entry,
-    discr_entry,
-    session_group_cmp
-);
-
 pub static NEXT_SESSION_ID: AtomicU32 = AtomicU32::new(0);
-
-pub static mut SESSION_GROUPS: session_groups = rb_initializer();
-
-pub fn session_group_cmp(s1: &session_group, s2: &session_group) -> cmp::Ordering {
-    s1.name.cmp(&s2.name)
-}
 
 /// True if `s` is a live session. It compares pointers and never reads `*s`: the memory can be
 /// freed already.
@@ -536,7 +522,7 @@ unsafe fn session_fire_window_changed(s: *mut session, wl: *mut winlink, old: *m
 /// Find the session group containing a session.
 pub unsafe fn session_group_contains(target: *mut session) -> *mut session_group {
     unsafe {
-        for sg in rb_foreach(&raw mut SESSION_GROUPS) {
+        for sg in all_session_groups() {
             for s in tailq_foreach(&raw mut (*sg.as_ptr()).sessions) {
                 if s.as_ptr() == target {
                     return sg.as_ptr();
@@ -550,13 +536,7 @@ pub unsafe fn session_group_contains(target: *mut session) -> *mut session_group
 
 /// Find session group by name.
 pub unsafe fn session_group_find(name: &str) -> *mut session_group {
-    unsafe {
-        let mut sg = MaybeUninit::<session_group>::uninit();
-        let sg = sg.as_mut_ptr();
-
-        std::ptr::write(&raw mut (*sg).name, Cow::Borrowed(std::mem::transmute::<&str, &'static str>(name)));
-        rb_find(&raw mut SESSION_GROUPS, sg)
-    }
+    find_session_group(name).map_or(null_mut(), NonNull::as_ptr)
 }
 
 /// Create a new session group.
@@ -567,11 +547,12 @@ pub unsafe fn session_group_new(name: &str) -> *mut session_group {
             return sg;
         }
 
-        sg = xcalloc1::<session_group>();
+        let sgn = xcalloc_::<session_group>(1);
+        sg = sgn.as_ptr();
         std::ptr::write(&raw mut (*sg).name, name.to_string().into());
         tailq_init(&raw mut (*sg).sessions);
 
-        rb_insert(&raw mut SESSION_GROUPS, sg);
+        insert_session_group(name, sgn);
         sg
     }
 }
@@ -615,7 +596,8 @@ pub unsafe fn session_group_remove(s: *mut session) {
         session_group_fire("session-removed-from-group", sg, s);
         tailq_remove(&raw mut (*sg).sessions, s);
         if tailq_empty(&raw mut (*sg).sessions) {
-            rb_remove(&raw mut SESSION_GROUPS, sg);
+            let removed = remove_session_group(&(*sg).name);
+            debug_assert_eq!(removed, NonNull::new(sg));
             (*sg).name = Cow::Borrowed("");
             free_(sg);
         }
