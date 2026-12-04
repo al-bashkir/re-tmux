@@ -61,9 +61,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt
-      # should format cleanly on nightly and stable
-      - run: cargo +stable fmt --check # this will warn about unstable features, but that's fine
-      - run: cargo +nightly fmt --check
+      # should format cleanly on nightly and stable (stable warns about the unstable options)
+      # cargo fmt does not see the modules declared inside the cfg_pub_mods! macro: check every file
+      - run: git ls-files '*.rs' | xargs rustfmt +stable --check --edition 2024
+      - run: git ls-files '*.rs' | xargs rustfmt +nightly --check --edition 2024
 
   build:
     runs-on: ${{ matrix.os }}
