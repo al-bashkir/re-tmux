@@ -1119,12 +1119,13 @@ pub unsafe fn tty_repeat_space(tty: *mut tty, mut n: u32) {
 }
 
 /// Is this window bigger than the terminal?
-pub unsafe fn tty_window_bigger(tty: *mut tty) -> bool {
+pub unsafe fn tty_window_bigger(c: &client) -> bool {
     unsafe {
-        let c = (*tty).client;
-        let w = (*(*(*c).session).curw).window;
+        let w = (*(*c.session).curw).window;
+        // SAFETY: status_line_size only reads the client.
+        let lines = status_line_size(std::ptr::from_ref(c).cast_mut());
 
-        (*tty).sx < (*w).sx || (*tty).sy - status_line_size(c) < (*w).sy
+        c.tty.sx < (*w).sx || c.tty.sy - lines < (*w).sy
     }
 }
 
@@ -2197,7 +2198,7 @@ pub unsafe fn tty_cmd_reverseindex(tty: *mut tty, ctx: *const tty_ctx) {
         tty_default_attributes(tty, (*ctx).bg, &raw const (*ctx).style_ctx);
 
         tty_region_pane(tty, ctx, (*ctx).orupper, (*ctx).orlower);
-        tty_margin_pane(tty, ctx);
+        tty_margin_pane(tty, &*ctx);
         tty_cursor_pane(tty, ctx, (*ctx).ocx, (*ctx).orupper);
 
         if tty_term_has((*tty).term, tty_code_code::TTYC_RI) {
@@ -2234,7 +2235,7 @@ unsafe fn tty_cmd_linefeed(tty: *mut tty, ctx: *const tty_ctx) {
         tty_default_attributes(tty, (*ctx).bg, &raw const (*ctx).style_ctx);
 
         tty_region_pane(tty, ctx, (*ctx).orupper, (*ctx).orlower);
-        tty_margin_pane(tty, ctx);
+        tty_margin_pane(tty, &*ctx);
 
         // If we want to wrap a pane while using margins, the cursor needs to
         // be exactly on the right of the region. If the cursor is entirely off
@@ -2276,7 +2277,7 @@ pub unsafe fn tty_cmd_scrollup(tty: *mut tty, ctx: *const tty_ctx) {
         tty_default_attributes(tty, (*ctx).bg, &raw const (*ctx).style_ctx);
 
         tty_region_pane(tty, ctx, (*ctx).orupper, (*ctx).orlower);
-        tty_margin_pane(tty, ctx);
+        tty_margin_pane(tty, &*ctx);
 
         if (*ctx).data.n() == 1 || !tty_term_has((*tty).term, tty_code_code::TTYC_INDN) {
             if !tty_use_margin(tty) {
@@ -2321,7 +2322,7 @@ pub unsafe fn tty_cmd_scrolldown(tty: *mut tty, ctx: *const tty_ctx) {
         tty_default_attributes(tty, (*ctx).bg, &raw const (*ctx).style_ctx);
 
         tty_region_pane(tty, ctx, (*ctx).orupper, (*ctx).orlower);
-        tty_margin_pane(tty, ctx);
+        tty_margin_pane(tty, &*ctx);
         tty_cursor_pane(tty, ctx, (*ctx).ocx, (*ctx).orupper);
 
         if tty_term_has((*tty).term, tty_code_code::TTYC_RIN) {
@@ -2875,21 +2876,21 @@ pub unsafe fn tty_margin_off(tty: *mut tty) {
 }
 
 /// Set margin inside pane.
-pub unsafe fn tty_margin_pane(tty: *mut tty, ctx: *const tty_ctx) {
+pub unsafe fn tty_margin_pane(tty: *mut tty, ctx: &tty_ctx) {
     unsafe {
-        // The offsets are signed (a floating pane can be partly outside the window) and the
-        // margins stay inside the window.
-        let wsx = (*ctx).wsx as i32;
-        let l = ((*ctx).xoff.wrapping_sub((*ctx).wox) as i32).clamp(0, wsx);
-        let r = ((*ctx)
-            .xoff
-            .wrapping_add((*ctx).sx)
-            .wrapping_sub(1)
-            .wrapping_sub((*ctx).wox) as i32)
-            .clamp(0, wsx);
-
-        tty_margin(tty, l as u32, r as u32);
+        let (l, r) = pane_margin(ctx.xoff, ctx.sx, ctx.wox, ctx.wsx);
+        tty_margin(tty, l, r);
     }
+}
+
+/// The left and right margin of a pane that is `sx` wide at column `xoff` of a window that is
+/// `wsx` wide and drawn from column `wox`. The offsets are signed (a floating pane can be
+/// partly outside the window) and the margins stay inside the window.
+fn pane_margin(xoff: u32, sx: u32, wox: u32, wsx: u32) -> (u32, u32) {
+    let wsx = wsx as i32;
+    let l = (xoff.wrapping_sub(wox) as i32).clamp(0, wsx);
+    let r = (xoff.wrapping_add(sx).wrapping_sub(1).wrapping_sub(wox) as i32).clamp(0, wsx);
+    (l as u32, r as u32)
 }
 
 // Set margin at absolute position.
@@ -3904,5 +3905,15 @@ mod tests {
     #[test]
     fn a_bright_aixterm_colour_is_kept_for_another_bright_aixterm_colour() {
         assert!(bright_kept_by_fg_change(91, 92));
+    }
+
+    #[test]
+    fn the_pane_margin_stays_inside_the_window() {
+        assert_eq!(pane_margin(0, 10, 0, 80), (0, 9));
+        assert_eq!(pane_margin(11, 10, 5, 80), (6, 15));
+        // A floating pane partly left of the window and one partly right of it.
+        assert_eq!(pane_margin(0u32.wrapping_sub(3), 10, 0, 80), (0, 6));
+        assert_eq!(pane_margin(75, 20, 0, 80), (75, 80));
+        assert_eq!(pane_margin(0u32.wrapping_sub(30), 10, 0, 80), (0, 0));
     }
 }
