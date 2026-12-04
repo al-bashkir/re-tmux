@@ -53,6 +53,16 @@ check new-session $TMUX new-session -d -s s2 -P -F '#{@o}' 'sleep 100'
 check break-pane $TMUX break-pane -d -P -F '#{@o}'
 check run-shell $TMUX run-shell "printf 'a\\377b'"
 
+# A bad byte in the -F template itself stays too.
+want=$(printf 'x\377y\n' | od -An -c)
+xbad=$(printf 'x\377y')
+check new-window-template $TMUX new-window -d -P -F "$xbad" 'sleep 100'
+check split-window-template $TMUX split-window -d -P -F "$xbad" 'sleep 100'
+check new-session-template $TMUX new-session -d -s s3 -P -F "$xbad" 'sleep 100'
+$TMUX split-window -d 'sleep 100' || fail "split-window"
+check break-pane-template $TMUX break-pane -d -P -F "$xbad"
+want=$(printf 'a\377b\n' | od -An -c)
+
 # list-clients needs a client: a control client that reads a FIFO.
 dir=$(mktemp -d) || exit 1
 mkfifo "$dir/fifo" || exit 1
