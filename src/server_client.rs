@@ -21,7 +21,7 @@ use crate::options_::*;
 /// Number of attached clients.
 pub unsafe fn server_client_how_many() -> u32 {
     unsafe {
-        tailq_foreach(&raw mut CLIENTS)
+        all_clients()
             .filter(|c| {
                 !(*c.as_ptr()).session.is_null()
                     && !(*c.as_ptr()).flags.intersects(CLIENT_UNATTACHEDFLAGS)
@@ -243,10 +243,13 @@ pub unsafe fn server_client_is_default_key_table(c: *mut client, table: *mut key
 
 /// Create a new client.
 pub unsafe fn server_client_create(fd: i32) -> *mut client {
+    static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(0);
+
     unsafe {
         setblocking(fd, 0);
 
-        let c: *mut client = xcalloc1();
+        let cn = xcalloc_::<client>(1);
+        let c: *mut client = cn.as_ptr();
         (*c).references = 1;
         (*c).peer = proc_add_peer(SERVER_PROC, fd, Some(server_client_dispatch), c.cast());
 
@@ -294,7 +297,8 @@ pub unsafe fn server_client_create(fd: i32) -> *mut client {
 
         tailq_init(&raw mut (*c).input_requests);
 
-        tailq_insert_tail(&raw mut CLIENTS, c);
+        (*c).id = NEXT_CLIENT_ID.fetch_add(1, atomic::Ordering::Relaxed);
+        with_state(|s| s.clients.insert(ClientId((*c).id), cn));
         log_debug!("new client {:p}", c);
         c
     }
@@ -360,7 +364,7 @@ pub unsafe fn server_client_attached_lost(c: *mut client) {
             }
 
             let mut found: *mut client = null_mut();
-            for loop_ in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+            for loop_ in all_clients().map(NonNull::as_ptr) {
                 let s = (*loop_).session;
                 if loop_ == c || s.is_null() || (*(*s).curw).window != w {
                     continue;
@@ -491,7 +495,7 @@ pub unsafe fn server_client_lost(c: *mut client) {
             file_fire_done(cf);
         }
 
-        tailq_remove(&raw mut CLIENTS, c);
+        with_state(|s| s.clients.close(ClientId((*c).id)));
         log_debug!("lost client {:p}", c);
 
         cmd_wait_for_client_lost(c);
@@ -595,6 +599,8 @@ pub unsafe extern "C-unwind" fn server_client_free(_fd: i32, _events: i16, arg: 
         if (*c).references == 0 {
             free_((*c).name.cast_mut());
             free_((*c).user.cast_mut());
+            let removed = with_state(|s| s.clients.remove(ClientId((*c).id)));
+            debug_assert_eq!(removed, NonNull::new(c));
             free_(c);
         }
     }
@@ -2049,7 +2055,7 @@ pub unsafe fn server_client_loop() {
         }
 
         // Check clients.
-        for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+        for c in all_clients().map(NonNull::as_ptr) {
             server_client_check_exit(c, 0);
             if !(*c).session.is_null() && !(*(*c).session).curw.is_null() {
                 server_client_check_modes(c);
@@ -2219,7 +2225,7 @@ pub unsafe fn server_client_check_pane_buffer(wp: *mut window_pane) {
             if (*wp).pipe_fd != -1 && (*wp).pipe_offset.used < minimum {
                 minimum = (*wp).pipe_offset.used;
             }
-            for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+            for c in all_clients().map(NonNull::as_ptr) {
                 if (*c).session.is_null() {
                     continue;
                 }
@@ -2272,7 +2278,7 @@ pub unsafe fn server_client_check_pane_buffer(wp: *mut window_pane) {
                 if (*wp).pipe_fd != -1 {
                     (*wp).pipe_offset.used -= (*wp).base_offset;
                 }
-                for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+                for c in all_clients().map(NonNull::as_ptr) {
                     if (*c).session.is_null() || !(*c).flags.intersects(client_flag::CONTROL) {
                         continue;
                     }
@@ -3396,7 +3402,7 @@ pub unsafe fn server_client_dispatch_identify(c: *mut client, imsg: *mut imsg) -
         // config has not been loaded - they might have been run from inside it
         if !(*c).flags.intersects(client_flag::EXIT)
             && !CFG_FINISHED.load(atomic::Ordering::Acquire)
-            && c == tailq_first(&raw mut CLIENTS)
+            && NonNull::new(c) == with_state(|s| s.clients.first_live())
         {
             start_cfg();
         }
@@ -3593,7 +3599,7 @@ pub unsafe fn server_client_get_flags(c: *mut client) -> *const u8 {
 /// Remove pane from client state.
 pub unsafe fn server_client_remove_pane(wp: *mut window_pane) {
     unsafe {
-        for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+        for c in all_clients().map(NonNull::as_ptr) {
             if (*c).tty.mouse_last_pane == (*wp).id as i32 {
                 (*c).tty.mouse_last_pane = -1;
                 (*c).tty.mouse_drag_update = None;

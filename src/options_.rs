@@ -1543,7 +1543,7 @@ pub unsafe fn options_push_changes(name: &str) {
         log_debug!("{}: {}", _s(__func__), name);
 
         if name == "theme" || name.starts_with("dark-theme-") || name.starts_with("light-theme-") {
-            for loop_ in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+            for loop_ in all_clients().map(NonNull::as_ptr) {
                 server_client_update_theme_colours(loop_);
                 if (*loop_).tty.flags.intersects(tty_flags::TTY_OPENED) {
                     tty_invalidate(&raw mut (*loop_).tty);
@@ -1582,13 +1582,13 @@ pub unsafe fn options_push_changes(name: &str) {
         }
 
         if name == "key-table" {
-            for loop_ in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+            for loop_ in all_clients().map(NonNull::as_ptr) {
                 server_client_set_key_table(loop_, null_mut());
             }
         }
 
         if name == "user-keys" {
-            for loop_ in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+            for loop_ in all_clients().map(NonNull::as_ptr) {
                 if (*loop_).tty.flags.intersects(tty_flags::TTY_OPENED) {
                     tty_keys_build(&mut (*loop_).tty);
                 }
@@ -1680,7 +1680,7 @@ pub unsafe fn options_push_changes(name: &str) {
 
         recalculate_sizes();
 
-        for loop_ in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+        for loop_ in all_clients().map(NonNull::as_ptr) {
             if !(*loop_).session.is_null() {
                 server_redraw_client(loop_);
             }

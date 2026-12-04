@@ -8,10 +8,15 @@ use std::collections::BTreeMap;
 use std::ptr::NonNull;
 use std::rc::Rc;
 
-use crate::{session, session_group, window, window_pane};
+use crate::{client, session, session_group, window, window_pane};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WindowId(pub u32);
+
+/// Internal ID of a client, from a counter: the order of the IDs is the order the clients arrived.
+/// It is 64-bit: it does not wrap in practice, so the order holds for the life of the server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ClientId(pub u64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SessionId(pub u32);
@@ -80,23 +85,12 @@ impl<K: Ord + Copy, T> Table<K, T> {
             .map(|(k, e)| (*k, e.0))
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used when a table needs the first live entry")
-    )]
     /// The first live entry in key order. For clients the key order is arrival order. Sessions
     /// use name order through their own index: they must not use this.
     pub fn first_live(&self) -> Option<NonNull<T>> {
         self.next_live(None).map(|(_, p)| p)
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "used when a table needs to know if it has a live entry"
-        )
-    )]
     /// True if no live entry exists. Follows key order like `first_live` (not for sessions).
     pub fn is_empty_live(&self) -> bool {
         self.first_live().is_none()
@@ -115,6 +109,8 @@ pub struct ServerState {
     pub windows: Table<WindowId, window>,
     pub panes: Table<PaneId, window_pane>,
     pub sessions: Table<SessionId, session>,
+    /// Clients in arrival order.
+    pub clients: Table<ClientId, client>,
     /// Live sessions by name. `str` order is byte order, the order of C `strcmp`.
     session_names: RefCell<BTreeMap<Rc<str>, SessionId>>,
     /// Session groups by name, in `strcmp` order. A group is freed as soon as it is removed, and
@@ -128,6 +124,7 @@ impl ServerState {
             windows: Table::new(),
             panes: Table::new(),
             sessions: Table::new(),
+            clients: Table::new(),
             session_names: RefCell::new(BTreeMap::new()),
             session_groups: RefCell::new(BTreeMap::new()),
         }
@@ -181,6 +178,17 @@ pub fn all_panes() -> impl Iterator<Item = NonNull<window_pane>> {
     let mut cur: Option<PaneId> = None;
     std::iter::from_fn(move || {
         let (id, p) = with_state(|s| s.panes.next_live(cur))?;
+        cur = Some(id);
+        Some(p)
+    })
+}
+
+/// All live clients in arrival order. A cursor like `all_windows`: the body of a loop can close or
+/// remove the current client or the next one.
+pub fn all_clients() -> impl Iterator<Item = NonNull<client>> {
+    let mut cur: Option<ClientId> = None;
+    std::iter::from_fn(move || {
+        let (id, p) = with_state(|s| s.clients.next_live(cur))?;
         cur = Some(id);
         Some(p)
     })
@@ -515,5 +523,76 @@ mod tests {
             remove_session(SessionId(id));
         }
         assert_eq!(session_ids(), Vec::<u32>::new());
+    }
+
+    // Never dereferenced: the address says which client the cursor gave.
+    fn client_at(k: u64) -> NonNull<client> {
+        NonNull::new((k as usize * 0x100) as *mut client).unwrap()
+    }
+
+    fn client_ids() -> Vec<u64> {
+        all_clients()
+            .map(|p| (p.as_ptr() as usize / 0x100) as u64)
+            .collect()
+    }
+
+    #[test]
+    fn clients_in_arrival_order() {
+        with_state(|s| {
+            for id in [5, 6, 7] {
+                s.clients.insert(ClientId(id), client_at(id));
+            }
+        });
+        assert_eq!(client_ids(), [5, 6, 7]);
+        with_state(|s| s.clients.close(ClientId(6)));
+        assert_eq!(client_ids(), [5, 7]);
+        assert_eq!(
+            with_state(|s| s.clients.get(ClientId(6))),
+            Some(client_at(6))
+        );
+        assert_eq!(with_state(|s| s.clients.first_live()), Some(client_at(5)));
+        // A lost client that is not freed yet: the first and the empty checks skip it.
+        with_state(|s| s.clients.close(ClientId(5)));
+        assert_eq!(with_state(|s| s.clients.first_live()), Some(client_at(7)));
+        with_state(|s| s.clients.close(ClientId(7)));
+        assert_eq!(with_state(|s| s.clients.first_live()), None);
+        assert!(with_state(|s| s.clients.is_empty_live()));
+        assert_eq!(
+            with_state(|s| s.clients.get(ClientId(7))),
+            Some(client_at(7))
+        );
+        for id in 5..=7 {
+            with_state(|s| s.clients.remove(ClientId(id)));
+        }
+        assert!(with_state(|s| s.clients.is_empty_live()));
+    }
+
+    #[test]
+    fn all_clients_cursor_survives_removal() {
+        with_state(|s| {
+            for id in [1, 2, 3] {
+                s.clients.insert(ClientId(id), client_at(id));
+            }
+        });
+        let mut visited = Vec::new();
+        // take(): a broken cursor fails the test instead of looping for ever.
+        for p in all_clients().take(5) {
+            visited.push((p.as_ptr() as usize / 0x100) as u64);
+            if visited.len() == 1 {
+                // Remove the current client and the next one in the loop body.
+                with_state(|s| {
+                    for id in [1, 2] {
+                        s.clients.close(ClientId(id));
+                        s.clients.remove(ClientId(id));
+                    }
+                });
+            }
+        }
+        assert_eq!(visited, [1, 3]);
+        with_state(|s| {
+            s.clients.close(ClientId(3));
+            s.clients.remove(ClientId(3));
+        });
+        assert_eq!(client_ids(), Vec::<u64>::new());
     }
 }

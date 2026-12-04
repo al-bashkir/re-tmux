@@ -64,7 +64,7 @@ pub fn start_cfg() {
     // front - we need to get in before MSG_COMMAND.
 
     unsafe {
-        let c = tailq_first(&raw mut CLIENTS);
+        let c = with_state(|s| s.clients.first_live()).map_or(null_mut(), NonNull::as_ptr);
         CFG_CLIENT = c;
         if !c.is_null() {
             CFG_ITEM = cmdq_get_callback!(cfg_client_done, null_mut()).as_ptr();
@@ -258,7 +258,7 @@ pub unsafe fn cfg_print_causes(item: *mut cmdq_item) {
 
 pub unsafe fn cfg_show_causes(mut s: *mut session) {
     unsafe {
-        let c = tailq_first(&raw mut CLIENTS);
+        let c = with_state(|st| st.clients.first_live()).map_or(null_mut(), NonNull::as_ptr);
 
         if CFG_CAUSES.lock().unwrap().is_empty() {
             return;

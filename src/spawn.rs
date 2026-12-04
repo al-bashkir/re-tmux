@@ -353,7 +353,7 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
                 (*(*sc).wp0).offset.used = 0;
                 (*(*sc).wp0).base_offset = 0;
                 (*(*sc).wp0).pipe_offset.used = 0;
-                for loop_ in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+                for loop_ in all_clients().map(NonNull::as_ptr) {
                     if (*loop_).flags.intersects(client_flag::CONTROL) {
                         control_reset_pane(loop_, (*sc).wp0);
                     }

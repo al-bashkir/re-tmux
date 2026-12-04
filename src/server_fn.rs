@@ -52,7 +52,7 @@ pub unsafe fn server_status_client(c: *mut client) {
 
 pub unsafe fn server_redraw_session(s: *mut session) {
     unsafe {
-        for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+        for c in all_clients().map(NonNull::as_ptr) {
             if (*c).session == s {
                 server_redraw_client(c);
             }
@@ -75,7 +75,7 @@ pub unsafe fn server_redraw_session_group(s: *mut session) {
 
 pub unsafe fn server_status_session(s: *mut session) {
     unsafe {
-        for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+        for c in all_clients().map(NonNull::as_ptr) {
             if (*c).session == s {
                 server_status_client(c);
             }
@@ -98,7 +98,7 @@ pub unsafe fn server_status_session_group(s: *mut session) {
 
 pub unsafe fn server_redraw_window(w: *mut window) {
     unsafe {
-        for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+        for c in all_clients().map(NonNull::as_ptr) {
             if !(*c).session.is_null()
                 && !(*(*c).session).curw.is_null()
                 && (*(*(*c).session).curw).window == w
@@ -111,7 +111,7 @@ pub unsafe fn server_redraw_window(w: *mut window) {
 
 pub unsafe fn server_redraw_window_menu(w: *mut window) {
     unsafe {
-        for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+        for c in all_clients().map(NonNull::as_ptr) {
             if !(*c).session.is_null()
                 && !(*(*c).session).curw.is_null()
                 && (*(*(*c).session).curw).window == w
@@ -124,7 +124,7 @@ pub unsafe fn server_redraw_window_menu(w: *mut window) {
 
 pub unsafe fn server_redraw_window_borders(w: *mut window) {
     unsafe {
-        for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+        for c in all_clients().map(NonNull::as_ptr) {
             if !(*c).session.is_null()
                 && !(*(*c).session).curw.is_null()
                 && (*(*(*c).session).curw).window == w
@@ -151,7 +151,7 @@ pub unsafe fn server_status_window(w: *mut window) {
 
 pub unsafe fn server_lock() {
     unsafe {
-        for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+        for c in all_clients().map(NonNull::as_ptr) {
             if !(*c).session.is_null() {
                 server_lock_client(c);
             }
@@ -161,7 +161,7 @@ pub unsafe fn server_lock() {
 
 pub unsafe fn server_lock_session(s: *mut session) {
     unsafe {
-        for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+        for c in all_clients().map(NonNull::as_ptr) {
             if (*c).session == s {
                 server_lock_client(c);
             }
@@ -539,7 +539,7 @@ pub unsafe fn server_destroy_session(s: *mut session) {
             cs_new = server_find_session(s, server_newer_session);
         }
 
-        for c in tailq_foreach(&raw mut CLIENTS).map(NonNull::as_ptr) {
+        for c in all_clients().map(NonNull::as_ptr) {
             if (*c).session != s {
                 continue;
             }
