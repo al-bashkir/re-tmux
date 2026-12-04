@@ -151,7 +151,7 @@ unsafe fn window_clock_start_timer(wme: NonNull<window_mode_entry>) {
 
         let mut tv = timeval {
             tv_sec: delay / 1_000_000,
-            tv_usec: delay % 1_000_000,
+            tv_usec: (delay % 1_000_000) as libc::suseconds_t,
         };
         if tv.tv_sec < 0 || (tv.tv_sec == 0 && tv.tv_usec <= 0) {
             tv.tv_sec = 1;

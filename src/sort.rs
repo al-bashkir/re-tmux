@@ -533,7 +533,7 @@ mod tests {
     fn tv(sec: i64, usec: i64) -> timeval {
         timeval {
             tv_sec: sec,
-            tv_usec: usec,
+            tv_usec: usec as libc::suseconds_t,
         }
     }
 

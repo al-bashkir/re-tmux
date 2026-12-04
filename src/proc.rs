@@ -446,7 +446,6 @@ pub unsafe fn proc_toggle_log(tp: *mut tmuxproc) {
     }
 }
 
-#[cfg_attr(target_os = "macos", expect(deprecated))]
 /// On success, the PID of the child process is returned in the parent, and 0 is returned in the child.
 pub unsafe fn proc_fork_and_daemon(fd: *mut i32) -> pid_t {
     unsafe {
@@ -467,7 +466,7 @@ pub unsafe fn proc_fork_and_daemon(fd: *mut i32) -> pid_t {
             0 => {
                 close(pair[0]);
                 *fd = pair[1];
-                if libc::daemon(1, 0) != 0 {
+                if crate::compat::daemon(1, 0) != 0 {
                     fatal("daemon failed");
                 }
                 0

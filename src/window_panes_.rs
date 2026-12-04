@@ -1133,7 +1133,7 @@ unsafe fn window_panes_init(
         if (*data).delay != 0 {
             let tv = timeval {
                 tv_sec: i64::from((*data).delay / 1000),
-                tv_usec: i64::from((*data).delay % 1000 * 1000),
+                tv_usec: ((*data).delay % 1000 * 1000) as libc::suseconds_t,
             };
             evtimer_add(&raw mut (*data).timer, &raw const tv);
         }

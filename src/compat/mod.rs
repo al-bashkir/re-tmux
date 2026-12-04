@@ -12,6 +12,7 @@ pub mod systemd;
 pub mod tree;
 
 mod closefrom;
+mod daemon;
 mod freezero;
 mod getpeereid;
 mod setproctitle;
@@ -22,6 +23,7 @@ mod unvis;
 mod vis;
 
 pub use closefrom::closefrom;
+pub use daemon::daemon;
 pub use freezero::freezero;
 pub use getpeereid::getpeereid;
 pub use setproctitle::setproctitle_;
