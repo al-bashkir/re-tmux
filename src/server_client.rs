@@ -1058,6 +1058,7 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
         // Is this on the status line?
         (*m).statusat = status_at_line(c);
         (*m).statuslines = status_line_size(c);
+        (*m).sidebar = sidebar_width(&*c);
         if (*m).statusat != -1
             && y >= (*m).statusat as u32
             && y < (*m).statusat as u32 + (*m).statuslines
@@ -1132,7 +1133,6 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                     (*m).w = (*(*lwp).window).id as i32;
                 }
             } else {
-                px = x;
                 if (*m).statusat == 0 && y >= (*m).statuslines {
                     py = y - (*m).statuslines;
                 } else if (*m).statusat > 0 && y >= (*m).statusat as u32 {
@@ -1140,6 +1140,21 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                 } else {
                     py = y;
                 }
+
+                // The window area starts after the sidebar. An event in the sidebar columns
+                // belongs to the sidebar and is not a key: it can click an entry or scroll.
+                // (A drag that is going on goes on in the window, at its left edge.)
+                if x < (*m).sidebar
+                    && (*c).tty.mouse_drag_flag == 0
+                    && !((*m).statusat > 0 && y >= (*m).statusat as u32)
+                {
+                    // No click sequence starts in the sidebar.
+                    (*c).flags &= !(client_flag::DOUBLECLICK | client_flag::TRIPLECLICK);
+                    server_client_update_scrollbar_hover(c, type_, -1, -1);
+                    agent_sidebar_mouse(c, type_, b, py);
+                    return KEYC_UNKNOWN;
+                }
+                px = x.saturating_sub((*m).sidebar);
 
                 tty_window_offset(
                     &raw mut (*c).tty,
@@ -1851,11 +1866,15 @@ pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void
 }
 
 /// Move a mouse event of the terminal to the window: the cells of the window area, scrolled by
-/// (`ox`, `oy`). A position on a status line goes to (`u32::MAX`, `u32::MAX`). `m.statusat` and
-/// `m.statuslines` tell where the status lines are.
+/// (`ox`, `oy`). A position on a status line or in the sidebar goes to (`u32::MAX`, `u32::MAX`).
+/// `m.statusat`, `m.statuslines` and `m.sidebar` tell where they are.
 fn mouse_to_window(m: &mut mouse_event, ox: u32, oy: u32) {
-    m.x = m.x.wrapping_add(ox);
-    if m.statusat == 0 {
+    let in_sidebar = m.x < m.sidebar;
+    m.x = m.x.wrapping_sub(m.sidebar).wrapping_add(ox);
+    if in_sidebar {
+        m.x = u32::MAX;
+        m.y = u32::MAX;
+    } else if m.statusat == 0 {
         if m.y < m.statuslines {
             m.x = u32::MAX;
             m.y = u32::MAX;
@@ -1887,6 +1906,7 @@ unsafe fn server_client_handle_menu_key(c: &mut client, event: &key_event) -> bo
             let m = &mut new_event.m;
             m.statusat = status_at_line(c_ptr);
             m.statuslines = status_line_size(c_ptr);
+            m.sidebar = sidebar_width(c);
             mouse_to_window(m, c.tty.oox, c.tty.ooy);
         }
 
@@ -3823,6 +3843,19 @@ mod tests {
         // The status line at the bottom: a click on it is outside, the rows above are the window.
         assert_eq!(to_window(4, 23, 23, 1, 2, 3), GONE);
         assert_eq!(to_window(4, 22, 23, 1, 2, 3), (6, 25));
+    }
+
+    #[test]
+    fn a_menu_mouse_position_is_after_the_sidebar() {
+        // SAFETY: an all-zero mouse event is valid.
+        let mut m: mouse_event = unsafe { zeroed() };
+        (m.x, m.y, m.statusat, m.statuslines, m.sidebar) = (30, 6, 0, 1, 26);
+        mouse_to_window(&mut m, 2, 3);
+        assert_eq!((m.x, m.y), (6, 8));
+        // A position in the sidebar is outside the window, as a status line is.
+        (m.x, m.y, m.sidebar) = (25, 6, 26);
+        mouse_to_window(&mut m, 2, 3);
+        assert_eq!((m.x, m.y), (u32::MAX, u32::MAX));
     }
 
     #[test]
