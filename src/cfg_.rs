@@ -133,7 +133,7 @@ pub unsafe fn load_cfg(
         drop(f);
         let cmdlist = match pr {
             Err(error) => {
-                cfg_add_cause!("{}", _s(error));
+                cfg_add_cause_bytes(cstr_bytes(error).unwrap_or_default());
                 free_(error);
                 return -1;
             }
@@ -193,7 +193,7 @@ pub unsafe fn load_cfg_from_buffer(
 
         let cmdlist = match cmd_parse_from_buffer(buf, Some(&pi)) {
             Err(error) => {
-                cfg_add_cause!("{}", _s(error));
+                cfg_add_cause_bytes(cstr_bytes(error).unwrap_or_default());
                 free_(error);
                 return -1;
             }
@@ -254,9 +254,9 @@ pub unsafe fn cfg_print_causes(item: *mut cmdq_item) {
 
         for cause in CFG_CAUSES.lock().unwrap().drain(..) {
             if !c.is_null() && (*c).flags.intersects(client_flag::CONTROL) {
-                control_notify_write!(c, "%config-error {}", cause.to_string_lossy());
+                control_notify_write_bytes(c, &[b"%config-error ", cause.to_bytes()].concat());
             } else {
-                cmdq_print!(item, "{}", cause.to_string_lossy());
+                cmdq_print_bytes(item, cause.to_bytes());
             }
         }
     }
@@ -272,7 +272,7 @@ pub unsafe fn cfg_show_causes(mut s: *mut session) {
 
         if !c.is_null() && (*c).flags.intersects(client_flag::CONTROL) {
             for cause in CFG_CAUSES.lock().unwrap().drain(..) {
-                control_notify_write!(c, "%config-error {}", cause.to_string_lossy());
+                control_notify_write_bytes(c, &[b"%config-error ", cause.to_bytes()].concat());
             }
             return;
         }

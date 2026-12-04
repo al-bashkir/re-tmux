@@ -11,7 +11,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::cfg_::cfg_add_cause;
+use crate::cfg_::cfg_add_cause_bytes;
 use crate::compat::queue::{
     tailq_empty, tailq_first, tailq_insert_after, tailq_insert_tail, tailq_last, tailq_next,
     tailq_remove,
@@ -909,10 +909,11 @@ pub unsafe fn cmdq_error_bytes(item: *mut cmdq_item, text: &[u8]) {
         if c.is_null() {
             cmd_get_source(cmd, &raw mut file, &line);
             if !CFG_FINISHED.load(atomic::Ordering::Acquire) {
-                if !file.is_null() {
-                    cfg_add_cause!("{}:{}: {}", _s(file), line.into_inner(), _s(msg));
+                if let Some(file) = cstr_bytes(file) {
+                    let line = line.into_inner().to_string();
+                    cfg_add_cause_bytes(&[file, b":", line.as_bytes(), b": ", text].concat());
                 } else {
-                    cfg_add_cause!("{}", _s(msg));
+                    cfg_add_cause_bytes(text);
                 }
             } else if let Some(file) = cstr_bytes(file) {
                 let line = line.into_inner().to_string();
