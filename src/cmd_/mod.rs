@@ -782,6 +782,48 @@ pub unsafe fn cmd_list_any_have(cmdlist: *mut cmd_list, flag: cmd_flag) -> bool 
     }
 }
 
+/// The cell of the pane that the mouse event points at (x, y), or None when the pointer is outside
+/// the pane. With `last` the previous position of the pointer counts.
+pub fn mouse_at(wp: &window_pane, m: &mouse_event, last: bool) -> Option<(u32, u32)> {
+    let x: u32;
+    let mut y: u32;
+
+    if last {
+        x = m.lx + m.ox;
+        y = m.ly + m.oy;
+    } else {
+        x = m.x + m.ox;
+        y = m.y + m.oy;
+    }
+    log_debug!(
+        "{}: x={}, y={}{}",
+        "mouse_at",
+        x,
+        y,
+        if last { " (last)" } else { "" }
+    );
+
+    if m.statusat == 0 && y >= m.statuslines {
+        y -= m.statuslines;
+    }
+
+    // The offsets are signed and may be negative; the positions are not.
+    if (x as i32) < wp.xoff || (x as i32) >= wp.xoff.wrapping_add(wp.sx as i32) {
+        return None;
+    }
+
+    if (y as i32) < wp.yoff || (y as i32) >= wp.yoff.wrapping_add(wp.sy as i32) {
+        return None;
+    }
+
+    Some((
+        x.wrapping_sub(wp.xoff as u32),
+        y.wrapping_sub(wp.yoff as u32),
+    ))
+}
+
+/// Adapter of `mouse_at` for the callers that keep the C shape: 0 and the position in `xp` and
+/// `yp` (each may be null), or -1.
 pub unsafe fn cmd_mouse_at(
     wp: *mut window_pane,
     m: *mut mouse_event,
@@ -789,43 +831,16 @@ pub unsafe fn cmd_mouse_at(
     yp: *mut c_uint,
     last: c_int,
 ) -> c_int {
+    // SAFETY: the caller gives a valid pane and mouse event, and xp and yp are null or valid.
     unsafe {
-        let x: u32;
-        let mut y: u32;
-
-        if last != 0 {
-            x = (*m).lx + (*m).ox;
-            y = (*m).ly + (*m).oy;
-        } else {
-            x = (*m).x + (*m).ox;
-            y = (*m).y + (*m).oy;
-        }
-        log_debug!(
-            "{}: x={}, y={}{}",
-            "cmd_mouse_at",
-            x,
-            y,
-            if last != 0 { " (last)" } else { "" }
-        );
-
-        if (*m).statusat == 0 && y >= (*m).statuslines {
-            y -= (*m).statuslines;
-        }
-
-        // The offsets are signed and may be negative; the positions are not.
-        if (x as i32) < (*wp).xoff || (x as i32) >= (*wp).xoff.wrapping_add((*wp).sx as i32) {
+        let Some((x, y)) = mouse_at(&*wp, &*m, last != 0) else {
             return -1;
-        }
-
-        if (y as i32) < (*wp).yoff || (y as i32) >= (*wp).yoff.wrapping_add((*wp).sy as i32) {
-            return -1;
-        }
-
+        };
         if !xp.is_null() {
-            *xp = x.wrapping_sub((*wp).xoff as u32);
+            *xp = x;
         }
         if !yp.is_null() {
-            *yp = y.wrapping_sub((*wp).yoff as u32);
+            *yp = y;
         }
         0
     }
@@ -1020,6 +1035,66 @@ mod test {
         assert_eq!(unpack(b"a\0", -1).0, -1);
         assert_eq!(unpack(&b"a\0".repeat(1001), 1001).0, -1);
         assert_eq!(unpack(&b"a\0".repeat(1000), 1000).0, 0);
+    }
+
+    /// A pane at (xoff, yoff) of sx by sy cells, and a mouse event at (x, y) with the window
+    /// scrolled by (ox, oy) and `statuslines` status lines at the top (statusat 0).
+    fn mouse_in_pane(
+        pane: (i32, i32, u32, u32),
+        mouse: (u32, u32),
+        scroll: (u32, u32),
+        statuslines: u32,
+    ) -> Option<(u32, u32)> {
+        // SAFETY: an all-zero pane and mouse event are valid; only the fields set here are read.
+        let (mut wp, mut m): (window_pane, mouse_event) = unsafe { (zeroed(), zeroed()) };
+        (wp.xoff, wp.yoff, wp.sx, wp.sy) = pane;
+        (m.x, m.y, m.ox, m.oy) = (mouse.0, mouse.1, scroll.0, scroll.1);
+        (m.lx, m.ly) = (mouse.0 + 1, mouse.1 + 1);
+        m.statuslines = statuslines;
+        mouse_at(&wp, &m, false)
+    }
+
+    #[test]
+    fn the_mouse_is_in_a_pane_or_outside_it() {
+        // The cell is counted from the corner of the pane.
+        assert_eq!(
+            mouse_in_pane((10, 5, 20, 8), (12, 7), (0, 0), 0),
+            Some((2, 2))
+        );
+        // The window scrolled: the offset is added.
+        assert_eq!(
+            mouse_in_pane((10, 5, 20, 8), (7, 2), (5, 5), 0),
+            Some((2, 2))
+        );
+        // A status line at the top takes rows.
+        assert_eq!(
+            mouse_in_pane((10, 5, 20, 8), (12, 8), (0, 0), 1),
+            Some((2, 2))
+        );
+        // The last cell is in; the next one is out.
+        assert_eq!(
+            mouse_in_pane((10, 5, 20, 8), (29, 12), (0, 0), 0),
+            Some((19, 7))
+        );
+        assert_eq!(mouse_in_pane((10, 5, 20, 8), (30, 12), (0, 0), 0), None);
+        assert_eq!(mouse_in_pane((10, 5, 20, 8), (29, 13), (0, 0), 0), None);
+        assert_eq!(mouse_in_pane((10, 5, 20, 8), (9, 5), (0, 0), 0), None);
+        assert_eq!(mouse_in_pane((10, 5, 20, 8), (10, 4), (0, 0), 0), None);
+        // A floating pane can start before the window.
+        assert_eq!(
+            mouse_in_pane((-3, 0, 10, 4), (0, 0), (0, 0), 0),
+            Some((3, 0))
+        );
+    }
+
+    #[test]
+    fn the_last_position_of_the_mouse_can_be_used() {
+        // SAFETY: as in mouse_in_pane.
+        let (mut wp, mut m): (window_pane, mouse_event) = unsafe { (zeroed(), zeroed()) };
+        (wp.sx, wp.sy) = (5, 5);
+        (m.x, m.y, m.lx, m.ly) = (1, 1, 3, 4);
+        assert_eq!(mouse_at(&wp, &m, true), Some((3, 4)));
+        assert_eq!(mouse_at(&wp, &m, false), Some((1, 1)));
     }
 
     // <https://github.com/richardscollin/tmux-rs/issues/50>
