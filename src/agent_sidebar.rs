@@ -446,12 +446,20 @@ unsafe fn unfocus(c: *mut client) {
     }
 }
 
-/// Unfocus the sidebar and switch the client to the entry. The pane, the window and the session
-/// are by ID: the command finds them when it runs, and fails with a message if they are gone.
+/// Unfocus the sidebar and switch the client to the entry.
 unsafe fn switch_to(c: *mut client, entry: &Entry) {
-    // SAFETY: the caller gives a valid client; the state and the error are freed here.
+    // SAFETY: the caller gives a valid client.
     unsafe {
         unfocus(c);
+        switch_client_to(c, entry);
+    }
+}
+
+/// Switch the client to the entry. The pane, the window and the session are by ID: the command
+/// finds them when it runs, and fails with a message if they are gone.
+unsafe fn switch_client_to(c: *mut client, entry: &Entry) {
+    // SAFETY: the caller gives a valid client; the state and the error are freed here.
+    unsafe {
         let command = format!(
             "switch-client -Zt '${}:@{}.%{}'",
             entry.session.0, entry.window.0, entry.pane.0
@@ -465,6 +473,90 @@ unsafe fn switch_to(c: *mut client, entry: &Entry) {
             free_(error);
         }
         cmdq_free_state(state);
+    }
+}
+
+/// The place in a list of `len` agents after a move from the agent at `current`: the next goes
+/// around the end, the previous around the start. A pane that is not in the list (`None`) goes to
+/// the first (next) or the last (previous). None for an empty list.
+fn cycle(len: usize, current: Option<usize>, forward: bool) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    Some(match (current, forward) {
+        (Some(i), true) => (i + 1) % len,
+        (Some(i), false) => (i + len - 1) % len,
+        (None, true) => 0,
+        (None, false) => len - 1,
+    })
+}
+
+#[cfg(test)]
+mod cycle_tests {
+    use super::cycle;
+
+    #[test]
+    fn the_next_agent_wraps_at_the_end_and_the_previous_at_the_start() {
+        assert_eq!(cycle(3, Some(0), true), Some(1));
+        assert_eq!(cycle(3, Some(2), true), Some(0));
+        assert_eq!(cycle(3, Some(2), false), Some(1));
+        assert_eq!(cycle(3, Some(0), false), Some(2));
+    }
+
+    #[test]
+    fn a_pane_that_is_not_in_the_list_starts_at_the_first_or_the_last() {
+        assert_eq!(cycle(3, None, true), Some(0));
+        assert_eq!(cycle(3, None, false), Some(2));
+    }
+
+    #[test]
+    fn an_empty_list_has_no_place_and_one_agent_is_its_own_neighbour() {
+        for current in [None, Some(0)] {
+            assert_eq!(cycle(0, current, true), None);
+            assert_eq!(cycle(0, current, false), None);
+            assert_eq!(cycle(1, current, true), Some(0));
+            assert_eq!(cycle(1, current, false), Some(0));
+        }
+    }
+}
+
+/// Switch the client to the next or previous agent in the order of the sidebar, from the active
+/// pane of its current window. With `only_waiting` only the blocked and done agents count. The
+/// sidebar keeps its focus: its selection moves to the agent. The error is the text for the user.
+pub unsafe fn agent_sidebar_cycle(
+    c: *mut client,
+    only_waiting: bool,
+    forward: bool,
+) -> Result<(), &'static str> {
+    // SAFETY: the caller gives a valid client with a session, which has a current window.
+    unsafe {
+        let wp = (*(*(*(*c).session).curw).window).active;
+        let current = (!wp.is_null()).then(|| PaneId((*wp).id));
+
+        // The indexes in the whole list of the agents that count.
+        let entries = agent_entries();
+        let counted: Vec<usize> = (0..entries.len())
+            .filter(|&i| {
+                !only_waiting || matches!(entries[i].state, AgentState::Blocked | AgentState::Done)
+            })
+            .collect();
+        let at = counted
+            .iter()
+            .position(|&i| Some(entries[i].pane) == current);
+        let Some(index) = cycle(counted.len(), at, forward).map(|k| counted[k]) else {
+            return Err(if only_waiting {
+                "no agents are blocked or done"
+            } else {
+                "no agents"
+            });
+        };
+
+        (*c).agent_sidebar.selected = index as u32;
+        switch_client_to(c, &entries[index]);
+        if (*c).agent_sidebar.shown {
+            server_status_client(c);
+        }
+        Ok(())
     }
 }
 
