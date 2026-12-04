@@ -14,9 +14,9 @@
 
 </section>
 
-# retmux
+# Rust Enchanted Tmux
 
-A rust port of [tmux](https://github.com/tmux/tmux).
+retmux (Rust Enchanted Tmux) is a Rust port of [tmux](https://github.com/tmux/tmux).
 
 retmux is a hard fork of
 [richardscollin/tmux-rs](https://github.com/richardscollin/tmux-rs). It is
@@ -24,12 +24,11 @@ an independent project: it has its own name, binary (`retmux`), socket
 directory and version format. The original code and its history stay, under
 the ISC licence (see `COPYING`), with thanks to Collin Richards.
 
-## Why?
+## Why this project exists
 
-Why not? This a fun hobby project for me. It's been my gardening for the past year.
-
-Why not just use [zellij](https://zellij.dev/)? I like tmux. I want tmux,
-not something else.
+retmux exists because its author wanted the features of tmux 3.8 in the Rust
+port, and the upstream project stops at tmux 3.5a. It was written mainly for
+personal use. The code is public in case it is useful to someone else too.
 
 ## Status
 
