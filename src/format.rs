@@ -2275,6 +2275,19 @@ pub unsafe fn format_cb_pane_agent_state(ft: *mut format_tree) -> format_table_t
     }
 }
 
+/// Callback for `window_agent_state` (retmux only): the most urgent state of the agents of the
+/// window, empty when it has no agent.
+pub unsafe fn format_cb_window_agent_state(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        if !(*ft).w.is_null() {
+            return window_agent_state((*ft).w)
+                .map_or("", AgentState::as_str)
+                .into();
+        }
+        format_table_type::None
+    }
+}
+
 /// Callback for `pane_at_left`.
 pub unsafe fn format_cb_pane_at_left(ft: *mut format_tree) -> format_table_type {
     unsafe {
@@ -3933,6 +3946,7 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     ),
     format_table_entry::new("window_activity", format_cb_window_activity),
     format_table_entry::new("window_activity_flag", format_cb_window_activity_flag),
+    format_table_entry::new("window_agent_state", format_cb_window_agent_state),
     format_table_entry::new("window_bell_flag", format_cb_window_bell_flag),
     format_table_entry::new("window_bigger", format_cb_window_bigger),
     format_table_entry::new("window_cell_height", format_cb_window_cell_height),

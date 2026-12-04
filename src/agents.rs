@@ -268,6 +268,34 @@ pub fn agent_get(id: PaneId) -> Option<(Vec<u8>, AgentState)> {
     AGENTS.with_borrow(|map| map.get(&id).map(|a| (a.name.clone(), a.state)))
 }
 
+impl AgentState {
+    /// How much the state needs the user: blocked, done, working, idle.
+    fn urgency(self) -> u8 {
+        match self {
+            AgentState::Blocked => 3,
+            AgentState::Done => 2,
+            AgentState::Working => 1,
+            AgentState::Idle => 0,
+        }
+    }
+}
+
+/// The state that needs the user most, `None` for no state.
+fn most_urgent(states: impl IntoIterator<Item = AgentState>) -> Option<AgentState> {
+    states.into_iter().max_by_key(|state| state.urgency())
+}
+
+/// The most urgent state of the agents in the panes of window `w`, `None` if it has no agent.
+pub unsafe fn window_agent_state(w: *mut window) -> Option<AgentState> {
+    // SAFETY: the caller gives a valid window; its panes are valid while it is.
+    unsafe {
+        most_urgent(
+            tailq_foreach::<_, discr_entry>(&raw mut (*w).panes)
+                .filter_map(|wp| agent_state(PaneId((*wp.as_ptr()).id))),
+        )
+    }
+}
+
 /// True if the pane with this ID is seen. A pane that is gone counts as seen: nobody needs a
 /// message about it.
 fn pane_id_seen(id: PaneId) -> bool {
@@ -958,6 +986,15 @@ mod tests {
             notice_text(b"c\xffx", "a b", 12, 3, Blocked),
             b"agent c\xffx in a b:12.3 needs input"
         );
+    }
+
+    #[test]
+    fn most_urgent_state() {
+        assert_eq!(most_urgent([]), None);
+        assert_eq!(most_urgent([Idle, Working]), Some(Working));
+        assert_eq!(most_urgent([Done, Working]), Some(Done));
+        assert_eq!(most_urgent([Working, Blocked, Done]), Some(Blocked));
+        assert_eq!(most_urgent([Idle]), Some(Idle));
     }
 
     #[test]

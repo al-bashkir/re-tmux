@@ -661,12 +661,14 @@ pub unsafe fn agent_sidebar_mouse(c: *mut client, type_: key_code_type, b: u32, 
     }
 }
 
-/// Called when an agent changed: redraw the sidebar of each client that shows it.
+/// Called when an agent changed: redraw the status line of each client that has a session (and
+/// with it the sidebar), so the sidebar, `#{pane_agent_state}` and `#{window_agent_state}` in a
+/// status line follow at once.
 pub fn agent_sidebar_changed() {
     // SAFETY: the clients are valid while they are found in the table.
     unsafe {
         for c in all_clients().map(NonNull::as_ptr) {
-            if (*c).agent_sidebar.shown {
+            if !(*c).session.is_null() {
                 server_status_client(c);
             }
         }
