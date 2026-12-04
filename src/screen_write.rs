@@ -3128,16 +3128,16 @@ pub unsafe fn screen_write_combine(ctx: *mut screen_write_ctx, gc: *const grid_c
         let mut zero_width = 0;
 
         // Ignore U+3164 HANGUL_FILLER entirely.
-        if utf8_is_hangul_filler(ud) {
+        if utf8_is_hangul_filler(&*ud) {
             return 1;
         }
 
         // Is this character which makes no sense without being combined? If
         // this is true then flag it here and discard the character (return 1)
         // if we cannot combine it.
-        if utf8_is_zwj(ud) {
+        if utf8_is_zwj(&*ud) {
             zero_width = 1;
-        } else if utf8_is_vs(ud) {
+        } else if utf8_is_vs(&*ud) {
             zero_width = 1;
             if options_get_number_(GLOBAL_OPTIONS, "variation-selector-always-wide") != 0 {
                 force_wide = 1;
@@ -3167,16 +3167,16 @@ pub unsafe fn screen_write_combine(ctx: *mut screen_write_ctx, gc: *const grid_c
         // Hangul Jamo character, zero width (set above), a modifier character
         // (with an existing Unicode character) or a previous ZWJ.
         if zero_width == 0 {
-            match hanguljamo_check_state(&raw const last.data, ud) {
+            match hanguljamo_check_state(&last.data, &*ud) {
                 hanguljamo_state::HANGULJAMO_STATE_NOT_COMPOSABLE => return 1,
                 hanguljamo_state::HANGULJAMO_STATE_CHOSEONG => return 0,
                 hanguljamo_state::HANGULJAMO_STATE_COMPOSABLE => (),
                 hanguljamo_state::HANGULJAMO_STATE_NOT_HANGULJAMO => {
-                    if utf8_should_combine(&raw const last.data, ud)
-                        || utf8_should_combine(ud, &raw const last.data)
+                    if utf8_should_combine(&last.data, &*ud)
+                        || utf8_should_combine(&*ud, &last.data)
                     {
                         force_wide = 1;
-                    } else if !utf8_has_zwj(&raw mut last.data) {
+                    } else if !utf8_has_zwj(&last.data) {
                         return 0;
                     }
                 }

@@ -11,56 +11,26 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use core::ffi::c_void;
-
-use libc::memcmp;
-
 use crate::{utf8_data, utf8_state, utf8_towc, wchar_t};
 
-pub unsafe fn utf8_has_zwj(ud: *const utf8_data) -> bool {
-    unsafe {
-        if (*ud).size < 3 {
-            return false;
-        }
-
-        memcmp(
-            &raw const (*ud).data[((*ud).size - 3) as usize] as *const c_void,
-            b"\xe2\x80\x8d\x00" as *const u8 as *const c_void,
-            3,
-        ) == 0
-    }
+/// Does the character end with a zero width joiner (U+200D)?
+pub fn utf8_has_zwj(ud: &utf8_data) -> bool {
+    ud.initialized_slice().ends_with("\u{200d}".as_bytes())
 }
 
-pub unsafe fn utf8_is_zwj(ud: *const utf8_data) -> bool {
-    unsafe {
-        if (*ud).size != 3 {
-            return false;
-        }
-        memcmp(
-            &raw const (*ud).data as *const u8 as *const c_void,
-            b"\xe2\x80\x8d\x00" as *const u8 as *const c_void,
-            3,
-        ) == 0
-    }
+/// Is the character a zero width joiner (U+200D)?
+pub fn utf8_is_zwj(ud: &utf8_data) -> bool {
+    ud.initialized_slice() == "\u{200d}".as_bytes()
 }
 
-pub unsafe fn utf8_is_vs(ud: *const utf8_data) -> bool {
-    unsafe {
-        if (*ud).size != 3 {
-            return false;
-        }
-        memcmp(
-            &raw const (*ud).data as *const u8 as *const c_void,
-            b"\xef\xb8\x8f\x00" as *const u8 as *const c_void,
-            3,
-        ) == 0
-    }
+/// Is the character a variation selector 16 (U+FE0F)?
+pub fn utf8_is_vs(ud: &utf8_data) -> bool {
+    ud.initialized_slice() == "\u{fe0f}".as_bytes()
 }
 
 /// Is this Hangul filler U+3164?
-pub unsafe fn utf8_is_hangul_filler(ud: *const utf8_data) -> bool {
-    // SAFETY: the caller passes a valid utf8_data.
-    unsafe { (*ud).initialized_slice() == "\u{3164}".as_bytes() }
+pub fn utf8_is_hangul_filler(ud: &utf8_data) -> bool {
+    ud.initialized_slice() == "\u{3164}".as_bytes()
 }
 
 /// Should the character `add` combine with the character `with`?
@@ -108,9 +78,9 @@ fn utf8_regional_count(data: &[u8]) -> usize {
 }
 
 /// Should these two characters combine?
-pub unsafe fn utf8_should_combine(with: *const utf8_data, add: *const utf8_data) -> bool {
+pub fn utf8_should_combine(with: &utf8_data, add: &utf8_data) -> bool {
     let (mut w, mut a): (wchar_t, wchar_t) = (0, 0);
-    // SAFETY: the caller passes valid utf8_data; w and a are valid for writes.
+    // SAFETY: with and add are valid references; w and a are valid for writes.
     unsafe {
         if utf8_towc(with, &raw mut w) != utf8_state::UTF8_DONE {
             return false;
@@ -118,13 +88,8 @@ pub unsafe fn utf8_should_combine(with: *const utf8_data, add: *const utf8_data)
         if utf8_towc(add, &raw mut a) != utf8_state::UTF8_DONE {
             return false;
         }
-        should_combine_data(
-            w,
-            a,
-            (*with).initialized_slice(),
-            (*add).initialized_slice(),
-        )
     }
+    should_combine_data(w, a, with.initialized_slice(), add.initialized_slice())
 }
 
 /// Should the character `add` (of the bytes `add_data`) combine with `with` (of the bytes
@@ -210,12 +175,8 @@ fn hanguljamo_check_bytes(p_ud: &[u8], ud: &[u8]) -> hanguljamo_state {
 }
 
 /// Check if `ud` is a Hangul Jamo character and can combine with the last character of `p_ud`.
-pub unsafe fn hanguljamo_check_state(
-    p_ud: *const utf8_data,
-    ud: *const utf8_data,
-) -> hanguljamo_state {
-    // SAFETY: both point to valid utf8_data (callers pass a grid cell's data and a character).
-    unsafe { hanguljamo_check_bytes((*p_ud).initialized_slice(), (*ud).initialized_slice()) }
+pub fn hanguljamo_check_state(p_ud: &utf8_data, ud: &utf8_data) -> hanguljamo_state {
+    hanguljamo_check_bytes(p_ud.initialized_slice(), ud.initialized_slice())
 }
 
 #[cfg(test)]
@@ -282,12 +243,9 @@ mod tests {
         let filler = utf8_data::new(*b"\xe3\x85\xa4", 3, 3, 2);
         let jamo = utf8_data::new(*b"\xe3\x85\xa5", 3, 3, 2);
         let a = utf8_data::new(*b"a", 1, 1, 1);
-        // SAFETY: all point to valid utf8_data.
-        unsafe {
-            assert!(utf8_is_hangul_filler(&filler));
-            assert!(!utf8_is_hangul_filler(&jamo));
-            assert!(!utf8_is_hangul_filler(&a));
-        }
+        assert!(utf8_is_hangul_filler(&filler));
+        assert!(!utf8_is_hangul_filler(&jamo));
+        assert!(!utf8_is_hangul_filler(&a));
     }
 
     #[test]
@@ -373,21 +331,31 @@ mod tests {
         let cho = utf8_data::new(*b"\xe1\x84\x92", 3, 3, 2);
         let jung = utf8_data::new(*b"\xe1\x85\xa1", 3, 3, 0);
         let a = utf8_data::new(*b"a", 1, 1, 1);
-        // SAFETY: all point to valid utf8_data.
-        unsafe {
-            assert_eq!(hanguljamo_check_state(&a, &cho), HANGULJAMO_STATE_CHOSEONG);
-            assert_eq!(
-                hanguljamo_check_state(&cho, &jung),
-                HANGULJAMO_STATE_COMPOSABLE
-            );
-            assert_eq!(
-                hanguljamo_check_state(&a, &jung),
-                HANGULJAMO_STATE_NOT_COMPOSABLE
-            );
-            assert_eq!(
-                hanguljamo_check_state(&cho, &a),
-                HANGULJAMO_STATE_NOT_HANGULJAMO
-            );
-        }
+        assert_eq!(hanguljamo_check_state(&a, &cho), HANGULJAMO_STATE_CHOSEONG);
+        assert_eq!(
+            hanguljamo_check_state(&cho, &jung),
+            HANGULJAMO_STATE_COMPOSABLE
+        );
+        assert_eq!(
+            hanguljamo_check_state(&a, &jung),
+            HANGULJAMO_STATE_NOT_COMPOSABLE
+        );
+        assert_eq!(
+            hanguljamo_check_state(&cho, &a),
+            HANGULJAMO_STATE_NOT_HANGULJAMO
+        );
+    }
+
+    #[test]
+    fn zwj_and_variation_selector() {
+        let zwj = utf8_data::new(*b"\xe2\x80\x8d", 3, 3, 0);
+        let vs = utf8_data::new(*b"\xef\xb8\x8f", 3, 3, 0);
+        let a = utf8_data::new(*b"a", 1, 1, 1);
+        let a_zwj = utf8_data::new(*b"a\xe2\x80\x8d", 4, 4, 1);
+        let empty = utf8_data::new(*b"", 0, 0, 0);
+        assert!(utf8_is_zwj(&zwj) && !utf8_is_zwj(&vs) && !utf8_is_zwj(&a_zwj));
+        assert!(utf8_is_vs(&vs) && !utf8_is_vs(&zwj) && !utf8_is_vs(&a));
+        assert!(utf8_has_zwj(&zwj) && utf8_has_zwj(&a_zwj));
+        assert!(!utf8_has_zwj(&a) && !utf8_has_zwj(&vs) && !utf8_has_zwj(&empty));
     }
 }
