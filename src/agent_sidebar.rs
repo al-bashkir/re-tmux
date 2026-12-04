@@ -5,11 +5,11 @@
 // the status line takes rows: the window area starts after them.
 use std::{cmp::min, collections::BTreeSet};
 
-use crate::options_::options_get_number_;
+use crate::options_::{options_get_number_, options_get_user};
 use crate::*;
 
-/// The most columns of the sidebar, the border included.
-const MAX_WIDTH: u32 = 30;
+/// The columns of the sidebar, the border included, when `@agents-width` is not a number above 0.
+const DEFAULT_WIDTH: u32 = 30;
 
 /// The agents sidebar of a client. All zero (xcalloc) means hidden.
 #[derive(Clone, Copy, Default)]
@@ -21,24 +21,43 @@ pub struct AgentSidebar {
     pub selected: u32,
 }
 
-/// The columns of a sidebar that is `shown`, on a terminal that is `sx` wide: at most a third of
-/// the terminal, so the window area is never empty.
-fn width(shown: bool, control: bool, sx: u32) -> u32 {
-    if shown && !control {
-        min(MAX_WIDTH, sx / 3)
-    } else {
-        0
+/// The options of the session of a client, or the global session options if it has no session.
+pub unsafe fn client_options<'a>(c: &client) -> &'a options {
+    // SAFETY: the session of a client and the global options are valid while the client is.
+    unsafe {
+        if c.session.is_null() {
+            let global = GLOBAL_S_OPTIONS;
+            &*global
+        } else {
+            &*(*c.session).options
+        }
     }
+}
+
+/// The most columns of the sidebar from the value of `@agents-width`: a number above 0, else the
+/// default.
+fn max_width(option: Option<&[u8]>) -> u32 {
+    option
+        .and_then(|value| std::str::from_utf8(value).ok()?.parse::<u32>().ok())
+        .filter(|&columns| columns != 0)
+        .unwrap_or(DEFAULT_WIDTH)
+}
+
+/// The columns of a sidebar on a terminal that is `sx` wide, with at most `max` columns: at most
+/// a third of the terminal, so the window area is never empty.
+fn width(sx: u32, max: u32) -> u32 {
+    min(max, sx / 3)
 }
 
 /// The columns of the sidebar of a client: the column where the window area starts. 0 when the
 /// sidebar is hidden, and for a control client.
 pub fn sidebar_width(c: &client) -> u32 {
-    width(
-        c.agent_sidebar.shown,
-        c.flags.intersects(client_flag::CONTROL),
-        c.tty.sx,
-    )
+    if !c.agent_sidebar.shown || c.flags.intersects(client_flag::CONTROL) {
+        return 0;
+    }
+    // SAFETY: the options are those of the session of the client.
+    let option = options_get_user(unsafe { client_options(c) }, "@agents-width");
+    width(c.tty.sx, max_width(option))
 }
 
 /// One agent in the list.
@@ -193,15 +212,19 @@ impl RowBuilder {
     }
 }
 
-/// The colour of the dot of a state.
-fn state_colour(state: AgentState) -> i32 {
-    match state {
+/// The colour of the dot of a state: the value of its option if that is a colour, else the default.
+fn state_colour(state: AgentState, option: Option<&[u8]>) -> i32 {
+    let set = option
+        .and_then(|value| std::str::from_utf8(value).ok())
+        .map(colour_fromstring)
+        .filter(|&colour| colour != -1);
+    set.unwrap_or(match state {
         AgentState::Working => 3,
         AgentState::Blocked => 1,
         AgentState::Done => 2,
         // Bright black.
         AgentState::Idle => 90,
-    }
+    })
 }
 
 /// The first row: the title.
@@ -213,12 +236,12 @@ fn title_row(cells: usize) -> Row {
 
 /// The two rows of an entry in `cells` cells: the dot, the name and the state at the right, then
 /// the label. A name that does not fit with the state is cut; when even a short name does not
-/// fit with the state, the state is left out.
-fn entry_rows(entry: &Entry, cells: usize, selected: bool) -> [Row; 2] {
+/// fit with the state, the state is left out. The dot has the colour `dot`.
+fn entry_rows(entry: &Entry, cells: usize, selected: bool, dot: i32) -> [Row; 2] {
     let state = entry.state.as_str();
 
     let mut top = RowBuilder::new(cells, selected);
-    top.push("●".as_bytes(), state_colour(entry.state));
+    top.push("●".as_bytes(), dot);
     top.push(b" ", 8);
     // The dot and a space before the name, and a space between the name and the state.
     let name_cells = cells.saturating_sub(2 + 1 + state.len());
@@ -298,9 +321,16 @@ pub unsafe fn agent_sidebar_draw(c: *mut client, top: u32, rows: u32) {
         let page = per_page(rows);
         let first = first_visible(selected, page);
 
+        let oo = client_options(&*c);
         let mut lines = vec![title_row(cells)];
         for (i, entry) in entries.iter().enumerate().skip(first).take(page) {
-            lines.extend(entry_rows(entry, cells, sidebar.focused && i == selected));
+            let option = options_get_user(oo, &format!("@agents-colour-{}", entry.state.as_str()));
+            lines.extend(entry_rows(
+                entry,
+                cells,
+                sidebar.focused && i == selected,
+                state_colour(entry.state, option),
+            ));
         }
 
         let mut screen: screen = zeroed();
@@ -566,23 +596,54 @@ mod tests {
         }
     }
 
+    /// The rows of an entry with the colour of its state by default.
+    fn rows(entry: &Entry, cells: usize, selected: bool) -> [Row; 2] {
+        entry_rows(entry, cells, selected, state_colour(entry.state, None))
+    }
+
     fn text(row: &Row) -> String {
         row.iter().map(|run| run.text.as_str()).collect()
     }
 
     #[test]
-    fn the_sidebar_is_a_third_of_the_terminal_and_at_most_30_columns() {
-        assert_eq!(width(true, false, 80), 26);
-        assert_eq!(width(true, false, 120), 30);
-        assert_eq!(width(true, false, 300), 30);
-        assert_eq!(width(true, false, 2), 0);
+    fn the_sidebar_is_a_third_of_the_terminal_and_at_most_the_maximum() {
+        assert_eq!(width(80, 30), 26);
+        assert_eq!(width(120, 30), 30);
+        assert_eq!(width(300, 30), 30);
+        assert_eq!(width(2, 30), 0);
+        assert_eq!(width(120, 20), 20);
+        assert_eq!(width(120, 50), 40);
     }
 
     #[test]
-    fn a_hidden_sidebar_and_a_control_client_have_no_columns() {
-        assert_eq!(width(false, false, 80), 0);
-        assert_eq!(width(true, true, 80), 0);
+    fn the_maximum_is_a_number_above_0_or_the_default() {
+        assert_eq!(max_width(None), 30);
+        assert_eq!(max_width(Some(b"20")), 20);
+        assert_eq!(max_width(Some(b"0")), 30);
+        assert_eq!(max_width(Some(b"")), 30);
+        assert_eq!(max_width(Some(b"x")), 30);
+        assert_eq!(max_width(Some(b"-5")), 30);
+        assert_eq!(max_width(Some(b"\xff")), 30);
+    }
+
+    #[test]
+    fn a_hidden_sidebar_has_no_columns() {
         assert!(!AgentSidebar::default().shown);
+    }
+
+    #[test]
+    fn the_colour_of_a_state_is_the_option_or_the_default() {
+        use AgentState::*;
+        let defaults = [Working, Blocked, Done, Idle].map(|state| state_colour(state, None));
+        assert_eq!(defaults, [3, 1, 2, 90]);
+        assert_eq!(state_colour(Working, Some(b"red")), 1);
+        assert_eq!(
+            state_colour(Idle, Some(b"colour208")),
+            colour_fromstring("colour208")
+        );
+        assert_eq!(state_colour(Done, Some(b"nonsense")), 2);
+        assert_eq!(state_colour(Done, Some(b"\xff")), 2);
+        assert_eq!(state_colour(Done, Some(b"")), 2);
     }
 
     #[test]
@@ -593,7 +654,7 @@ mod tests {
 
     #[test]
     fn the_state_is_at_the_right_edge() {
-        let [top, bottom] = entry_rows(&entry("claude", AgentState::Done), 25, false);
+        let [top, bottom] = rows(&entry("claude", AgentState::Done), 25, false);
         assert_eq!(text(&top), "● claude             done");
         assert_eq!(text(&bottom), format!("  main:1.0{}", " ".repeat(15)));
         assert_eq!(top[0].fg, 2);
@@ -602,7 +663,7 @@ mod tests {
 
     #[test]
     fn a_long_name_is_cut_to_leave_a_space_before_the_state() {
-        let [top, _] = entry_rows(
+        let [top, _] = rows(
             &entry("a-very-long-agent-name", AgentState::Working),
             25,
             false,
@@ -613,22 +674,28 @@ mod tests {
 
     #[test]
     fn the_state_is_left_out_when_no_name_fits_with_it() {
-        let [top, _] = entry_rows(&entry("claude", AgentState::Working), 8, false);
+        let [top, _] = rows(&entry("claude", AgentState::Working), 8, false);
         assert_eq!(text(&top), "● claude");
-        let [top, _] = entry_rows(&entry("claude", AgentState::Working), 5, false);
+        let [top, _] = rows(&entry("claude", AgentState::Working), 5, false);
         assert_eq!(text(&top), "● cla");
-        let [top, bottom] = entry_rows(&entry("claude", AgentState::Working), 0, false);
+        let [top, bottom] = rows(&entry("claude", AgentState::Working), 0, false);
         assert!(top.is_empty() && bottom.is_empty());
     }
 
     #[test]
     fn the_selected_entry_is_reversed_on_both_rows() {
-        let rows = entry_rows(&entry("claude", AgentState::Idle), 25, true);
-        for row in &rows {
+        let both = rows(&entry("claude", AgentState::Idle), 25, true);
+        for row in &both {
             assert!(row.iter().all(|run| run.reverse));
             assert_eq!(text(row).chars().count(), 25);
         }
-        assert_eq!(rows[0][0].fg, 90);
+        assert_eq!(both[0][0].fg, 90);
+    }
+
+    #[test]
+    fn the_dot_has_the_colour_it_is_given() {
+        let e = entry("claude", AgentState::Done);
+        assert_eq!(entry_rows(&e, 25, false, 208)[0][0].fg, 208);
     }
 
     #[test]
