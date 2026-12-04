@@ -4,20 +4,30 @@ Rules for people and coding agents who change retmux.
 
 ## What this project is
 
-retmux is a Rust port of C tmux. The reference is C tmux 3.8: the source at
-tag `3.8` of https://github.com/tmux/tmux and the `tmux` 3.8 binary. When
-retmux and tmux 3.8 do different things, retmux is wrong, unless the
-difference is on purpose and is in the "Differences kept for now" list of
+retmux is a Rust implementation of tmux that started as a port of C tmux 3.8.
+The reference for what retmux does is tmux 3.8: the source at tag `3.8` of
+https://github.com/tmux/tmux and the `tmux` 3.8 binary. When retmux and tmux
+3.8 do different things, retmux is wrong, unless the difference is on purpose
+and is in the "Differences kept for now" list of
 `docs/retmux-vs-tmux-report.html`.
+
+tmux 3.8 is the reference for behaviour, not for the shape of the code. New
+code is written the Rust way. Old code is rewritten the Rust way when a change
+touches it (see "How to change code").
 
 ## Code layout
 
-- `src/` mirrors the C files: `window.c` is `src/window_.rs`, `cmd-new-window.c`
-  is `src/cmd_/cmd_new_window.rs`, `compat/imsg.c` is `src/compat/imsg.rs`.
-  Function and field names stay the same as in C, so a C commit can be
-  ported line by line.
+- `src/` follows the C files: `window.c` is `src/window_.rs`,
+  `cmd-new-window.c` is `src/cmd_/cmd_new_window.rs`, `compat/imsg.c` is
+  `src/compat/imsg.rs`. Code that has no C file gets its own file, for example
+  `src/server_state.rs` (the object tables).
+- Code that is not rewritten yet keeps the C names and shapes. Rewritten code
+  uses Rust names (`Session`, `WindowPane`, `SessionId`). Names change when
+  their code is rewritten, never in a rename sweep.
 - `src/cmd_parse.lalrpop` is the command parser (C: `cmd-parse.y`).
 - `regress/` has the shell test scripts (as in tmux, plus many new ones).
+- `tools/` has the gate tools: `regress-suite.sh` (the whole regress suite in
+  a clean environment) and `bench-output.sh` (server CPU time for output).
 - `docs/retmux-vs-tmux-report.html` compares retmux with tmux 3.8.
 
 ## Build
@@ -48,27 +58,68 @@ difference is on purpose and is in the "Differences kept for now" list of
   own `TMUX_TMPDIR`. Never use the default socket, and never stop processes
   by name (`pkill`, `killall`): a tmux server of the user can run on the
   same machine.
+- `sh tools/regress-suite.sh BIN` runs the whole regress suite against the
+  binary `BIN`.
 
 ## How to change code
 
-1. Behaviour of C tmux 3.8 first. Port what C does, also when it looks odd.
-   Make an improvement (hardening, a C bug that retmux does not copy) a
-   separate change, and add it to the list of differences in the report.
+1. Keep what tmux 3.8 does. A change that loses a tmux function, or changes
+   output (also whitespace, the order of list output, error text), is wrong.
+   An improvement over tmux 3.8 (hardening, a C bug that retmux does not copy)
+   is a separate commit, and it goes in the list of differences in the report.
 2. Undefined behaviour of C is not copied: a C read out of bounds, a use after
    free or an overflow becomes a safe check with the same visible result. C
    `u_int` arithmetic that wraps on purpose uses `wrapping_*` in Rust.
 3. Write the failing test first (a regress script or a unit test), see it fail
    for the expected reason, then make the smallest fix.
-4. New code is safe Rust where it can be. Each `unsafe` block that is not a
-   plain port of C gets a `// SAFETY:` comment.
-5. Bytes that are not valid UTF-8 are data: keep them (`&[u8]`, `CStr`), do not
+4. Rewrite what you touch. A function is touched when the change edits what it
+   does. Rewrite it the Rust way together with its signature, in a `refactor`
+   commit before the fix:
+   - references or typed IDs (`SessionId`, `WindowId`, `PaneId`, `ClientId`)
+     in place of raw pointers, `Option` in place of null;
+   - `&[u8]` or `Vec<u8>` for tmux strings, owned types in place of
+     `xstrdup` and `free`;
+   - `Result<T, E>` in place of `-1` plus a `cause` out-parameter;
+   - `enum` for states, iterators in place of `tailq` and `rb` loops.
+
+   Callers that the change does not touch keep their code and call the new
+   signature through a small adapter. A mechanical edit at a call site, made
+   only to fit a rewritten API, is not a touch. A `refactor` commit changes no
+   behaviour: `tools/regress-suite.sh` passes before and after it.
+5. Sessions, windows, panes and clients are in the tables of `ServerState`
+   (`src/server_state.rs`). Rewritten code refers to them by ID, gets an
+   object for a short scope (`with`, `with_mut`) and does not call code that
+   looks up objects inside that scope (debug builds panic on a second mutable
+   borrow). `find` gives only live objects; a closed object (destroyed, but
+   references remain) is for code that holds a reference.
+6. New code is safe Rust. New `unsafe` is only for FFI (libc, libevent,
+   terminfo) and for adapters between old and rewritten code. Each `unsafe`
+   block gets a `// SAFETY:` comment.
+7. Bytes that are not valid UTF-8 are data: keep them (`&[u8]`, `CStr`), do not
    convert a C string to `String` on the way to storage or output.
+8. A change in `grid_.rs`, `grid_view.rs`, `input.rs`, `screen_write.rs`,
+   `tty_.rs`, `tty_draw.rs`, `format.rs`, `format_draw_.rs` or `utf8.rs` runs
+   `tools/bench-output.sh` on the release build before and after. A slowdown
+   of more than 5% stops the commit until the maintainer accepts it; the
+   commit body gives the numbers.
+
+## Later tmux versions
+
+Port a later tmux commit by its behaviour into the current Rust code. Its test
+must pass on a tmux build that has the commit. Until retmux has ported all of
+the next tmux release, the test's first comment says `Fails on tmux 3.8 on
+purpose:` and the report lists the difference. When the whole release is
+ported, it becomes the reference.
 
 ## Commits
 
 - One fix or one ported C commit per commit.
-- Subject: `type(scope): what changed` (`port`, `fix`, `feat`, `test`, `style`,
-  `docs`, `build`). For a port, name the tmux commit in the body.
+- Subject: `type(scope): what changed` (`port`, `fix`, `feat`, `refactor`,
+  `test`, `style`, `docs`, `build`). For a port, name the tmux commit in the
+  body.
 - Body: `Why:` (the problem, with the C behaviour), `What:` (the change),
   `Proof:` (the test, its result on tmux 3.8, on the previous build and now).
+- For a `refactor` commit, `Proof:` gives the result of
+  `tools/regress-suite.sh` before and after (and the speed numbers when rule 8
+  applies).
 - Do not commit plans, notes or logs (`tmux-*.log` is ignored).
