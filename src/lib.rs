@@ -50,6 +50,7 @@ macro_rules! cfg_pub_mods {
 }
 
 cfg_pub_mods! {
+    mod agents;
     mod alerts;
     mod arguments;
     mod attributes;
@@ -158,6 +159,7 @@ use std::{
 use crate::log::*;
 pub use crate::tmux::tmux_main;
 use crate::{
+    agents::*,
     alerts::*,
     arguments::*,
     attributes::*,
@@ -1441,6 +1443,8 @@ struct window_pane {
     editor: *mut spawn_editor_state,
 
     output_generation: u64,
+    /// Time in ms of the last agent name check of the pane (src/agents.rs), 0 for never.
+    agent_checked: u64,
     last_output_time: time_t,
     last_prompt_time: time_t,
     cmd_start_time: time_t,
