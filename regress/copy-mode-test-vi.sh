@@ -1,12 +1,10 @@
 #!/bin/sh
 
-. ./regress-common.inc
-
 PATH=/bin:/usr/bin
 TERM=screen
 
 [ -z "$TEST_TMUX" ] && TEST_TMUX=$(readlink -f ../tmux)
-TMUX="$TEST_TMUX -f/dev/null -Ltest"
+TMUX="$TEST_TMUX -f/dev/null -LtestA$$"
 $TMUX kill-server 2>/dev/null
 
 $TMUX new -d -x40 -y10 \
@@ -118,7 +116,7 @@ $TMUX send-keys -X copy-selection
 
 # Test that vi cursor movement does not stop on the padding cell of a wide
 # character at the end of a line.
-stop_server $TMUX
+$TMUX kill-server 2>/dev/null
 sleep 1
 $TMUX new -d -x20 -y5 \
       "printf 'abc中\nxyz\n'; exec cat" || exit 1

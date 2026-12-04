@@ -1,7 +1,5 @@
 #!/bin/sh
 
-. ./regress-common.inc
-
 # Tests of format modifiers as described in tmux(1) FORMATS.
 #
 # This complements format-strings.sh (which covers escapes, conditionals,
@@ -546,7 +544,7 @@ assert_alive "verbose expansion"
 # These need a fully controlled server so the set of sessions, windows and
 # panes (and their order) is known, so start from a clean server.  This must be
 # the last section as it discards the setup above.
-stop_server $TMUX
+$TMUX kill-server 2>/dev/null
 sleep 0.1
 
 # Sessions, created in this order, so session ids (and hence creation order)

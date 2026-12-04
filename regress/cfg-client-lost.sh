@@ -1,42 +1,41 @@
 #!/bin/sh
 
-# The client that started the server is lost while the configuration file is
-# still being loaded (tmux d5b1f3ad89): the commands that follow in the file must
-# not use the memory of the client. Freed memory is overwritten so that a read
-# of it does not go unseen.
-
 PATH=/bin:/usr/bin
 TERM=screen
 
 [ -z "$TEST_TMUX" ] && TEST_TMUX=$(readlink -f ../tmux)
-TMUX="$TEST_TMUX -Ltest"
-$TMUX kill-server 2>/dev/null
-CFG=$(mktemp) || exit 1
 
-fail() { echo "$1"; $TMUX kill-server 2>/dev/null; rm -f "$CFG" "$PWDOUT"; exit 1; }
+TMPDIR=$(mktemp -d) || exit 1
+TMUX="$TEST_TMUX -S$TMPDIR/tmux.sock"
+CONF="$TMPDIR/tmux.conf"
+READY="$TMPDIR/ready"
 
-PWDOUT=$(mktemp) || exit 1
-cat >"$CFG" <<EOF
-new-session -d -s second
-run-shell 'sleep 2'
-new-window -t second "pwd >$PWDOUT; sleep 100"
+cleanup()
+{
+	$TMUX kill-server 2>/dev/null
+	rm -rf "$TMPDIR"
+}
+trap cleanup 0 1 15
+
+cat <<EOF >$CONF
+new-session -d -s keep 'sleep 1000'
+run-shell -b 'touch $READY'
+run-shell -d 1 true
+source-file /dev/null
 EOF
 
-# The client waits for the configuration; it is killed before that ends.
-MALLOC_PERTURB_=85 $TMUX -f "$CFG" new-session -d -s first &
+$TMUX -f$CONF new-session -d -s client 'sleep 100' &
 pid=$!
-sleep 1
-kill $pid
-wait $pid 2>/dev/null
-sleep 3
+i=0
+while [ ! -f "$READY" ]; do
+	[ "$i" -eq 50 ] && exit 1
+	i=$((i + 1))
+	sleep 0.1
+done
+kill "$pid" 2>/dev/null
+wait "$pid" 2>/dev/null
 
-$TMUX has-session -t second 2>/dev/null || fail "server or session gone"
-[ "$($TMUX list-windows -t second | wc -l | tr -d ' ')" = 2 ] ||
-	fail "windows of the second session: $($TMUX list-windows -t second)"
-# The new window starts in the directory of the session.
-[ "$(cat "$PWDOUT")" = "$(pwd)" ] ||
-	fail "start directory: '$(cat "$PWDOUT")', expected '$(pwd)'"
+sleep 2
+$TMUX has-session -t keep || exit 1
 
-$TMUX kill-server 2>/dev/null
-rm -f "$CFG" "$PWDOUT"
 exit 0

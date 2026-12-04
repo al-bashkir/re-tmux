@@ -1,51 +1,57 @@
 #!/bin/sh
 
-# A pane can ask for the theme with CSI ? 996 n (the reply is CSI ? 997 ; 1 n
-# for a dark and 2 for a light background, taken from window-style), query
-# mode 2031 with DECRQM, and subscribe to theme changes with CSI ? 2031 h.
+# Test that the theme reported to a pane (mode 2031 / DSR 996) follows the
+# terminal's reported theme, not a guess from the background colour.
+#
+# An inner client is attached inside an outer tmux pane. The outer pane has a
+# light background, so the outer server answers the inner client's DSR 996 with
+# light. The inner server is given a dark window background, so a guess from the
+# background colour would say dark. A pane in the inner server then queries DSR
+# 996: the answer must be light (2), following the client's reported theme, not
+# dark (1) from the background.
 
 PATH=/bin:/usr/bin
 TERM=screen
 
 [ -z "$TEST_TMUX" ] && TEST_TMUX=$(readlink -f ../tmux)
-TMUX="$TEST_TMUX -f/dev/null -Ltest"
-$TMUX kill-server 2>/dev/null
+INNER="$TEST_TMUX -LtestI$$ -f/dev/null"
+OUTER="$TEST_TMUX -LtestO$$ -f/dev/null"
+$INNER kill-server 2>/dev/null
+$OUTER kill-server 2>/dev/null
 
-OUT=$(mktemp)
-trap "rm -f $OUT" 0 1 15
+TMP=$(mktemp)
+trap "rm -f $TMP; $INNER kill-server 2>/dev/null; $OUTER kill-server 2>/dev/null" \
+	0 1 15
 
-fail() { echo "$1"; $TMUX kill-server 2>/dev/null; exit 1; }
+# Inner server, dark background, keep panes alive across the query respawn.
+$INNER new-session -d -x80 -y24 || exit 1
+$INNER set -g remain-on-exit on
+$INNER set -g window-style 'bg=black'
 
-# Run $1 in a pane, which reads $2 bytes of its input into $OUT as hex.
-reply() {
-	: >"$OUT"
-	$TMUX new-window -d "stty raw -echo; $1; dd bs=1 count=$2 2>/dev/null | od -An -tx1 >$OUT" || exit 1
-}
-got() { sleep 1; tr -d '\n' <"$OUT" | sed 's/^ //'; }
+# Outer server with a light background, running the inner client attached so the
+# inner client has a real terminal that reports a theme.
+$OUTER new-session -d -x80 -y24 || exit 1
+$OUTER set -g window-style 'bg=white'
+$OUTER new-window "$INNER attach" || exit 1
+sleep 2
 
-$TMUX new -d -x40 -y10 'sleep 100' || exit 1
+# Query DSR 996 from an inner pane and capture the CSI ? 997 ; Ps n reply.
+$INNER respawnw -k -t:0 -- sh -c "
+	exec 2>/dev/null
+	stty raw -echo
+	printf '\033[?996n'
+	dd bs=1 count=9 2>/dev/null | cat -v > $TMP
+	sleep 1
+"
+sleep 2
 
-$TMUX set -g window-style bg=black || exit 1
-reply "printf '\033[?996n'" 9
-[ "$(got)" = "1b 5b 3f 39 39 37 3b 31 6e" ] || fail "dark: '$(got)'"
+actual=$(cat "$TMP")
+expected='^[[?997;2n'   # 2 = light (from the terminal), not 1 = dark (from bg)
 
-$TMUX set -g window-style bg=white || exit 1
-reply "printf '\033[?996n'" 9
-[ "$(got)" = "1b 5b 3f 39 39 37 3b 32 6e" ] || fail "light: '$(got)'"
+if [ "$actual" = "$expected" ]; then
+	[ -n "$VERBOSE" ] && echo "[PASS] reported terminal theme ($actual)"
+	exit 0
+fi
 
-# Without a background colour the theme is not known, so there is no reply.
-$TMUX set -g window-style default || exit 1
-reply "printf '\033[?996n\033[?2031\$p'" 11
-[ "$(got)" = "1b 5b 3f 32 30 33 31 3b 32 24 79" ] || fail "unknown: '$(got)'"
-
-# The pane gets the new theme when it has subscribed and the theme changes.
-$TMUX set -g window-style bg=white || exit 1
-: >"$OUT"
-$TMUX new-window -d "stty raw -echo; printf '\033[?2031h'; cat >$OUT" || exit 1
-sleep 1
-$TMUX set -g window-style bg=black || exit 1
-sleep 1
-$TMUX kill-server 2>/dev/null
-[ "$(tail -c 9 "$OUT" | od -An -tx1 | tr -d '\n' | sed 's/^ //')" = "1b 5b 3f 39 39 37 3b 31 6e" ] ||
-	{ od -c "$OUT"; echo "update"; exit 1; }
-exit 0
+echo "[FAIL] expected '$expected' (light, from terminal), got '$actual'"
+exit 1

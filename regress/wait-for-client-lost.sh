@@ -46,11 +46,6 @@ wait_free()
 	i=0
 	while [ $i -lt 100 ]; do
 		awk -v pid="$client_pid" '
-		    $2 ~ /^[^ ]*\.rs:[0-9]+$/ {
-			for (n = 2; n < NF; n++)
-				$n = $(n + 1)
-			NF--
-		    }
 		    $4 == "IDENTIFY_CLIENTPID" && $5 == pid { address = $3 }
 		    address != "" && $2 == "free" && $3 == "client" &&
 		    $4 == address && $5 == "(0" { freed = 1 }

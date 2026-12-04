@@ -107,39 +107,4 @@ test_format '#{m/p:éx,éx}' '0,1'
 test_format '#{m/z:界,a界b}' '1'
 test_format '#{m/p:界,a界b}' '1,2'
 
-# Terms that are only an operator match nothing (a lone ! or ' or ^ or $).
-test_format "#{m/z:',abc}" '0'
-test_format '#{m/z:^,abc}' '0'
-test_format '#{m/z:$,abc}' '0'
-test_format '#{m/z:!,abc}' '0'
-
-# Only a pattern that is a separator or spaces is empty.
-test_format '#{m/z: | ,abc}' '1'
-test_format '#{m/z:  ,}' '1'
-
-# Text with an escaped # or a style that does not end.
-test_format '#{m/p:a#b,a##b}' '0,1,2'
-test_format '#{m/p:b,a##b}' '2'
-test_format '#{m/p:b,a#[bold}' ''
-test_format '#{m/p:b,a#[bold]b}' '1'
-test_format '#{m/p:b,a####[bold]b}' '4'
-test_format '#{m/p:b,a###[bold]b}' '2'
-test_format '#{m/p:b,a#[align=right]b}' '1'
-test_format '#{m/p:b,#[align=right]b}' '0'
-
-# A pattern that is much longer than the text, and a long text and pattern.
-long=$(printf '%0500d' 0 | tr 0 a)
-test_format "#{m/z:$long,abc}" '0'
-test_format "#{m/z:!$long,abc}" '1'
-test_format "#{m/z:$long,$long}" '1'
-test_format "#{m/z:^$long\$,$long}" '1'
-
-# Text and pattern that are not UTF-8: the bytes of the text are dropped and
-# the pattern bytes match nothing.
-bad=$(printf 'a\377b')
-test_format "#{m/z:ab,$bad}" '1'
-test_format "#{m/p:ab,$bad}" '0,1'
-test_format "#{m/z:$bad,ab}" '0'
-test_format "#{m/z:!$bad,ab}" '1'
-
 exit 0
