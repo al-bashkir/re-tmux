@@ -29,6 +29,19 @@ impl AgentState {
             AgentState::Idle => "idle",
         }
     }
+
+    /// The state that a program reports with a word: `Ok(None)` for "none", which takes the
+    /// state away.
+    pub fn parse_report(word: &[u8]) -> Result<Option<AgentState>, ()> {
+        match word {
+            b"working" => Ok(Some(AgentState::Working)),
+            b"blocked" => Ok(Some(AgentState::Blocked)),
+            b"done" => Ok(Some(AgentState::Done)),
+            b"idle" => Ok(Some(AgentState::Idle)),
+            b"none" => Ok(None),
+            _ => Err(()),
+        }
+    }
 }
 
 /// A thing that can change the state of an agent.
@@ -43,10 +56,6 @@ pub enum AgentEvent {
     /// A client shows the pane.
     Seen,
     /// A program says what the state is.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "made when a program reports the state")
-    )]
     Report(AgentState),
 }
 
@@ -108,9 +117,9 @@ fn agent_name(cmdline: &[u8]) -> Option<&'static [u8]> {
     })
 }
 
-/// The agent name of the foreground process of the terminal `fd`. Linux only: other systems
-/// have no guessed agents.
-fn foreground_agent_name(fd: i32) -> Option<Vec<u8>> {
+/// The command line of the foreground process of the terminal `fd`: the words are separated by
+/// NUL. Linux only: other systems have no guessed agents.
+fn foreground_cmdline(fd: i32) -> Option<Vec<u8>> {
     #[cfg(target_os = "linux")]
     {
         if fd == -1 {
@@ -122,14 +131,25 @@ fn foreground_agent_name(fd: i32) -> Option<Vec<u8>> {
         if pgrp <= 0 {
             return None;
         }
-        let cmdline = std::fs::read(format!("/proc/{pgrp}/cmdline")).ok()?;
-        agent_name(&cmdline).map(<[u8]>::to_vec)
+        std::fs::read(format!("/proc/{pgrp}/cmdline")).ok()
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = fd;
         None
     }
+}
+
+/// The agent name of the foreground process of the terminal `fd`.
+fn foreground_agent_name(fd: i32) -> Option<Vec<u8>> {
+    agent_name(&foreground_cmdline(fd)?).map(<[u8]>::to_vec)
+}
+
+/// The name of the program of a command line, for an agent that has no known name: the base name
+/// of its first word.
+fn command_name(cmdline: &[u8]) -> &[u8] {
+    let word = cmdline.split(|&b| b == 0).next().unwrap_or_default();
+    word.rsplit(|&b| b == b'/').next().unwrap_or_default()
 }
 
 /// One agent pane.
@@ -213,6 +233,46 @@ fn apply_bell(map: &mut AgentMap, id: PaneId, seen: bool) -> bool {
         .is_some_and(|a| a.apply(AgentEvent::Bell, seen))
 }
 
+/// The name of an agent that a program reported, from the command line of the foreground process
+/// of its pane: a known agent name, else the name of the program.
+fn report_name(cmdline: &[u8]) -> Vec<u8> {
+    let name = agent_name(cmdline).unwrap_or_else(|| command_name(cmdline));
+    if name.is_empty() {
+        b"agent".to_vec()
+    } else {
+        name.to_vec()
+    }
+}
+
+/// Apply a report for pane `id`: `None` takes the pane out of the map (guessing starts again at
+/// its next output). A pane that is not an agent becomes one with `name`. True if something
+/// visible changed.
+fn apply_report(
+    map: &mut AgentMap,
+    id: PaneId,
+    state: Option<AgentState>,
+    name: &[u8],
+    now: u64,
+    seen: bool,
+) -> bool {
+    let Some(state) = state else {
+        return map.remove(&id).is_some();
+    };
+    let mut changed = false;
+    let agent = map.entry(id).or_insert_with(|| {
+        changed = true;
+        Agent {
+            name: name.to_vec(),
+            state,
+            reported: true,
+            last_output: now,
+        }
+    });
+    agent.reported = true;
+    changed |= agent.apply(AgentEvent::Report(state), seen);
+    changed
+}
+
 /// The work of one tick. `infos` has the live panes: an agent whose pane is not in it is gone.
 /// True if something visible changed.
 fn apply_tick(map: &mut AgentMap, now: u64, infos: &BTreeMap<PaneId, PaneInfo>) -> bool {
@@ -269,6 +329,24 @@ pub fn agent_state(id: PaneId) -> Option<AgentState> {
 /// Called when the state of any agent changed (also when an agent appeared or went away).
 fn agents_changed() {
     log_debug!("agents changed");
+}
+
+/// A program reports the state of pane `wp`: `None` takes the state away.
+pub unsafe fn agents_report(wp: *mut window_pane, state: Option<AgentState>) {
+    // SAFETY: the caller gives a valid pane. get_timer has no requirements.
+    let (id, fd, now) = unsafe { (PaneId((*wp).id), (*wp).fd, get_timer()) };
+    let known = AGENTS.with_borrow(|map| map.contains_key(&id));
+    let name = if known || state.is_none() {
+        Vec::new()
+    } else {
+        report_name(&foreground_cmdline(fd).unwrap_or_default())
+    };
+    // SAFETY: the caller gives a valid pane.
+    let seen = state.is_some() && unsafe { pane_seen(wp) };
+    if AGENTS.with_borrow_mut(|map| apply_report(map, id, state, &name, now, seen)) {
+        agents_changed();
+    }
+    agents_timer_update();
 }
 
 /// Handle a pane event with the pane of its payload.
@@ -607,5 +685,104 @@ mod tests {
         infos.insert(PaneId(1), info(None, true));
         assert!(!apply_tick(&mut map, 100_000, &infos));
         assert_eq!(map[&PaneId(1)].state, Working);
+    }
+
+    #[test]
+    fn report_words() {
+        assert_eq!(AgentState::parse_report(b"working"), Ok(Some(Working)));
+        assert_eq!(AgentState::parse_report(b"blocked"), Ok(Some(Blocked)));
+        assert_eq!(AgentState::parse_report(b"done"), Ok(Some(Done)));
+        assert_eq!(AgentState::parse_report(b"idle"), Ok(Some(Idle)));
+        assert_eq!(AgentState::parse_report(b"none"), Ok(None));
+        assert_eq!(AgentState::parse_report(b"Working"), Err(()));
+        assert_eq!(AgentState::parse_report(b""), Err(()));
+        assert_eq!(AgentState::parse_report(b"\xff"), Err(()));
+    }
+
+    #[test]
+    fn report_names() {
+        assert_eq!(report_name(b"node\0/usr/lib/x/codex.js\0"), b"codex");
+        assert_eq!(report_name(b"/usr/bin/vim\0file\0"), b"vim");
+        assert_eq!(report_name(b""), b"agent");
+        assert_eq!(report_name(b"/\0"), b"agent");
+    }
+
+    #[test]
+    fn report_makes_an_agent_of_any_pane() {
+        let mut map = AgentMap::new();
+        assert!(apply_report(
+            &mut map,
+            PaneId(1),
+            Some(Blocked),
+            b"vim",
+            10,
+            false
+        ));
+        assert_eq!(map[&PaneId(1)].state, Blocked);
+        assert_eq!(map[&PaneId(1)].name, b"vim");
+        assert!(map[&PaneId(1)].reported);
+        // The same report again changes nothing.
+        assert!(!apply_report(
+            &mut map,
+            PaneId(1),
+            Some(Blocked),
+            b"x",
+            20,
+            false
+        ));
+        assert_eq!(map[&PaneId(1)].name, b"vim");
+    }
+
+    #[test]
+    fn report_done_for_a_seen_pane_is_idle() {
+        let mut map = AgentMap::new();
+        assert!(apply_report(
+            &mut map,
+            PaneId(1),
+            Some(Done),
+            b"x",
+            10,
+            true
+        ));
+        assert_eq!(map[&PaneId(1)].state, Idle);
+    }
+
+    #[test]
+    fn report_takes_over_a_guessed_agent() {
+        let mut map = AgentMap::new();
+        map.insert(PaneId(1), agent(Working, false, 0));
+        assert!(apply_report(
+            &mut map,
+            PaneId(1),
+            Some(Idle),
+            b"x",
+            10,
+            false
+        ));
+        assert_eq!(map[&PaneId(1)].state, Idle);
+        assert!(map[&PaneId(1)].reported);
+        assert_eq!(map[&PaneId(1)].name, b"claude");
+        // Output does not change it now.
+        assert!(!apply_output(&mut map, PaneId(1), None, 20, false));
+        assert_eq!(map[&PaneId(1)].state, Idle);
+    }
+
+    #[test]
+    fn report_none_takes_the_pane_out() {
+        let mut map = AgentMap::new();
+        map.insert(PaneId(1), agent(Idle, true, 0));
+        assert!(apply_report(&mut map, PaneId(1), None, b"", 10, false));
+        assert!(map.is_empty());
+        assert!(!apply_report(&mut map, PaneId(1), None, b"", 10, false));
+        // Guessing starts again with the next output.
+        assert!(apply_output(
+            &mut map,
+            PaneId(1),
+            Some(Some(b"claude".to_vec())),
+            20,
+            false
+        ));
+        assert_eq!(map[&PaneId(1)].state, Working);
+        assert!(!map[&PaneId(1)].reported);
     }
 }
