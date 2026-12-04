@@ -1642,6 +1642,12 @@ pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void
                         break 'forward_key;
                     }
 
+                    // A sidebar with the focus takes its keys (not in server_client_handle_key0:
+                    // that runs when the key is read, before the prefix changes the key table).
+                    if agent_sidebar_key(c, key) {
+                        break 'out;
+                    }
+
                     // Work out the current key table. If the pane is in a mode, use
                     // the mode table instead of the default key table.
                     table = if server_client_is_default_key_table(c, (*c).keytable)

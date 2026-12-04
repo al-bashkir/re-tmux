@@ -5,6 +5,7 @@
 // the status line takes rows: the window area starts after them.
 use std::{cmp::min, collections::BTreeSet};
 
+use crate::options_::options_get_number_;
 use crate::*;
 
 /// The most columns of the sidebar, the border included.
@@ -42,6 +43,9 @@ pub fn sidebar_width(c: &client) -> u32 {
 
 /// One agent in the list.
 struct Entry {
+    session: SessionId,
+    window: WindowId,
+    pane: PaneId,
     name: Vec<u8>,
     state: AgentState,
     /// `session:window.pane`.
@@ -72,7 +76,14 @@ fn agent_entries() -> Vec<Entry> {
                         format!(":{}.{}", (*wl).idx, index).as_bytes(),
                     ]
                     .concat();
-                    entries.push(Entry { name, state, label });
+                    entries.push(Entry {
+                        session: SessionId((*s).id),
+                        window: WindowId((*w).id),
+                        pane: PaneId((*wp).id),
+                        name,
+                        state,
+                        label,
+                    });
                 }
             }
         }
@@ -352,6 +363,134 @@ pub unsafe fn agent_sidebar_toggle(c: *mut client) {
     }
 }
 
+/// What a key does while the sidebar has the focus.
+#[derive(Debug, PartialEq, Eq)]
+enum KeyAction {
+    Up,
+    Down,
+    /// Give the focus back to the pane.
+    Unfocus,
+    Hide,
+    /// Switch to the selected entry.
+    Select,
+    /// Not a key of the sidebar: it ends the focus and the key is handled as usual.
+    Other,
+}
+
+/// The action of a key, without flags: its code and modifiers only.
+fn key_action(key: key_code) -> KeyAction {
+    const UP: key_code = keyc::KEYC_UP as key_code;
+    const DOWN: key_code = keyc::KEYC_DOWN as key_code;
+    const ENTER: key_code = c0::C0_CR as key_code;
+    const ESCAPE: key_code = c0::C0_ESC as key_code;
+    match key {
+        UP => KeyAction::Up,
+        DOWN => KeyAction::Down,
+        ENTER => KeyAction::Select,
+        ESCAPE => KeyAction::Unfocus,
+        k if k == b'k' as key_code => KeyAction::Up,
+        k if k == b'j' as key_code => KeyAction::Down,
+        k if k == b'q' as key_code => KeyAction::Hide,
+        _ => KeyAction::Other,
+    }
+}
+
+/// The selection after a move of one entry, in a list of `len` entries. `selected` can be past the
+/// end of a list that got shorter: it counts as the last entry.
+fn move_selection(selected: u32, len: usize, down: bool) -> u32 {
+    let last = len.saturating_sub(1) as u32;
+    let selected = min(selected, last);
+    if down {
+        min(selected + 1, last)
+    } else {
+        selected.saturating_sub(1)
+    }
+}
+
+/// Give the focus back to the pane and redraw the sidebar.
+unsafe fn unfocus(c: *mut client) {
+    // SAFETY: the caller gives a valid client.
+    unsafe {
+        (*c).agent_sidebar.focused = false;
+        server_status_client(c);
+    }
+}
+
+/// Unfocus the sidebar and switch the client to the entry. The pane, the window and the session
+/// are by ID: the command finds them when it runs, and fails with a message if they are gone.
+unsafe fn switch_to(c: *mut client, entry: &Entry) {
+    // SAFETY: the caller gives a valid client; the state and the error are freed here.
+    unsafe {
+        unfocus(c);
+        let command = format!(
+            "switch-client -Zt '${}:@{}.%{}'",
+            entry.session.0, entry.window.0, entry.pane.0
+        );
+        // Not mode_tree_run_command: it replaces %1 in the command, and the target has a pane ID.
+        let state = cmdq_new_state(null(), null(), cmdq_state_flags::empty());
+        let mut error = null_mut();
+        if cmd_parse_and_append(&command, None, c, state, &mut error)
+            == cmd_parse_status::CMD_PARSE_ERROR
+        {
+            free_(error);
+        }
+        cmdq_free_state(state);
+    }
+}
+
+/// Handle a key of a client whose sidebar has the focus. Returns true if the sidebar took the key.
+/// Only a key of the root table counts, so the prefix and the keys after it work as usual, and
+/// the prefix itself is never taken.
+pub unsafe fn agent_sidebar_key(c: *mut client, key: key_code) -> bool {
+    // SAFETY: the caller gives a valid client with a session.
+    unsafe {
+        if !(*c).agent_sidebar.focused
+            || sidebar_width(&*c) == 0
+            || KEYC_IS_MOUSE(key)
+            || !server_client_is_default_key_table(c, (*c).keytable)
+        {
+            return false;
+        }
+        let mask = KEYC_MASK_KEY | KEYC_MASK_MODIFIERS;
+        let key = key & mask;
+        let options = (*(*c).session).options;
+        if key == options_get_number_(options, "prefix") as key_code & mask
+            || key == options_get_number_(options, "prefix2") as key_code & mask
+        {
+            return false;
+        }
+
+        let action = key_action(key);
+        match action {
+            KeyAction::Up | KeyAction::Down => {
+                let len = agent_entries().len();
+                let sidebar = &mut (*c).agent_sidebar;
+                sidebar.selected = move_selection(sidebar.selected, len, action == KeyAction::Down);
+                server_status_client(c);
+            }
+            KeyAction::Unfocus => unfocus(c),
+            // The sidebar has the focus, so a toggle hides it.
+            KeyAction::Hide => agent_sidebar_toggle(c),
+            KeyAction::Select => {
+                let entries = agent_entries();
+                let selected = min(
+                    (*c).agent_sidebar.selected as usize,
+                    entries.len().saturating_sub(1),
+                );
+                match entries.get(selected) {
+                    Some(entry) => switch_to(c, entry),
+                    None => unfocus(c),
+                }
+            }
+            KeyAction::Other => {
+                unfocus(c);
+                return false;
+            }
+        }
+        true
+    }
+}
+
 /// Called when an agent changed: redraw the sidebar of each client that shows it.
 pub fn agent_sidebar_changed() {
     // SAFETY: the clients are valid while they are found in the table.
@@ -370,6 +509,9 @@ mod tests {
 
     fn entry(name: &str, state: AgentState) -> Entry {
         Entry {
+            session: SessionId(1),
+            window: WindowId(2),
+            pane: PaneId(3),
             name: name.as_bytes().to_vec(),
             state,
             label: b"main:1.0".to_vec(),
@@ -459,6 +601,39 @@ mod tests {
         assert_eq!(first_visible(3, 3), 1);
         assert_eq!(first_visible(10, 3), 8);
         assert_eq!(first_visible(5, 0), 5);
+    }
+
+    #[test]
+    fn the_keys_of_the_sidebar() {
+        let action = |key: u8| key_action(key as key_code);
+        assert_eq!(key_action(keyc::KEYC_UP as key_code), KeyAction::Up);
+        assert_eq!(action(b'k'), KeyAction::Up);
+        assert_eq!(key_action(keyc::KEYC_DOWN as key_code), KeyAction::Down);
+        assert_eq!(action(b'j'), KeyAction::Down);
+        assert_eq!(action(b'\r'), KeyAction::Select);
+        assert_eq!(action(0x1b), KeyAction::Unfocus);
+        assert_eq!(action(b'q'), KeyAction::Hide);
+        assert_eq!(action(b'x'), KeyAction::Other);
+        assert_eq!(action(b'K'), KeyAction::Other);
+        // With a modifier it is another key.
+        assert_eq!(key_action(b'q' as key_code | KEYC_CTRL), KeyAction::Other);
+        assert_eq!(
+            key_action(keyc::KEYC_UP as key_code | KEYC_SHIFT),
+            KeyAction::Other
+        );
+    }
+
+    #[test]
+    fn the_selection_moves_one_entry_and_stays_in_the_list() {
+        assert_eq!(move_selection(0, 3, true), 1);
+        assert_eq!(move_selection(2, 3, true), 2);
+        assert_eq!(move_selection(1, 3, false), 0);
+        assert_eq!(move_selection(0, 3, false), 0);
+        // The list got shorter: the selection counts as the last entry.
+        assert_eq!(move_selection(9, 3, true), 2);
+        assert_eq!(move_selection(9, 3, false), 1);
+        assert_eq!(move_selection(5, 0, true), 0);
+        assert_eq!(move_selection(5, 0, false), 0);
     }
 
     #[test]
