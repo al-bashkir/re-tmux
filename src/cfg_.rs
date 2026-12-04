@@ -235,11 +235,17 @@ macro_rules! cfg_add_cause {
 }
 pub(crate) use cfg_add_cause;
 
+/// Add the cause of a config error (adapter for the callers that have text).
 pub fn cfg_add_cause_(args: std::fmt::Arguments) {
+    cfg_add_cause_bytes(args.to_string().as_bytes());
+}
+
+/// Add the cause of a config error. The bytes that are not valid UTF-8 stay as they are.
+pub fn cfg_add_cause_bytes(cause: &[u8]) {
     CFG_CAUSES
         .lock()
         .unwrap()
-        .push(CString::new(args.to_string()).unwrap());
+        .push(CString::new(cause).unwrap());
 }
 
 pub unsafe fn cfg_print_causes(item: *mut cmdq_item) {
