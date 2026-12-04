@@ -349,32 +349,54 @@ macro_rules! status_message_set {
 }
 pub(crate) use status_message_set;
 
-/// Set a status line message.
+/// Set a status line message (adapter for the callers that have text).
 pub unsafe fn status_message_set_(
     c: *mut client,
-    mut delay: i32,
+    delay: i32,
     ignore_styles: i32,
     ignore_keys: bool,
     no_freeze: bool,
     args: std::fmt::Arguments,
 ) {
     unsafe {
+        status_message_set_bytes(
+            c,
+            delay,
+            ignore_styles,
+            ignore_keys,
+            no_freeze,
+            args.to_string().as_bytes(),
+        );
+    }
+}
+
+/// Set a status line message. The bytes that are not valid UTF-8 stay as they are.
+pub unsafe fn status_message_set_bytes(
+    c: *mut client,
+    mut delay: i32,
+    ignore_styles: i32,
+    ignore_keys: bool,
+    no_freeze: bool,
+    text: &[u8],
+) {
+    unsafe {
         let mut tv: timeval = zeroed();
-        let mut s = args.to_string();
 
         // log_debug("%s: %s", __func__, s);
 
         if c.is_null() {
-            server_add_message!("message: {}", s);
+            server_add_message_bytes(&[b"message: ", text].concat());
             return;
         }
 
         status_message_clear(NonNull::new_unchecked(c));
         status_push_screen(c);
-        s.push('\0');
-        let s = s.leak().as_mut_ptr().cast();
-        (*c).message_string = s;
-        server_add_message!("{} message: {}", _s((*c).name), _s(s));
+        let mut s = Vec::with_capacity(text.len() + 1);
+        s.extend_from_slice(text);
+        s.push(b'\0');
+        (*c).message_string = s.leak().as_mut_ptr();
+        let name = cstr_bytes((*c).name).unwrap_or(b"(null)");
+        server_add_message_bytes(&[name, b" message: ", text].concat());
 
         // With delay -1, the display-time option is used; zero means wait for
         // key press; more than zero is the actual delay time in milliseconds.

@@ -576,11 +576,18 @@ macro_rules! server_add_message {
     };
 }
 pub(crate) use server_add_message;
+/// Add a message to the log (adapter for the callers that have text).
 pub unsafe fn server_add_message_(args: std::fmt::Arguments) {
+    unsafe { server_add_message_bytes(args.to_string().as_bytes()) }
+}
+
+/// Add a message to the log. The bytes that are not valid UTF-8 stay as they are.
+pub unsafe fn server_add_message_bytes(text: &[u8]) {
     unsafe {
-        let mut s = args.to_string();
-        s.push('\0');
-        let s = s.leak().as_mut_ptr().cast();
+        let mut s = Vec::with_capacity(text.len() + 1);
+        s.extend_from_slice(text);
+        s.push(b'\0');
+        let s = s.leak().as_mut_ptr();
 
         log_debug!("message: {}", _s(s));
 
