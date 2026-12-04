@@ -378,14 +378,14 @@ fn parse_paste(data: &[u8]) -> Vec<utf8_data> {
         // SAFETY: utf8_open and utf8_append only write to the item.
         unsafe {
             let mut ud: utf8_data = zeroed();
-            let mut more = utf8_open(&raw mut ud, data[i]);
+            let mut more = utf8_open(&mut ud, data[i]);
             if more == utf8_state::UTF8_MORE {
                 loop {
                     i += 1;
                     if i == data.len() || more != utf8_state::UTF8_MORE {
                         break;
                     }
-                    more = utf8_append(&raw mut ud, data[i]);
+                    more = utf8_append(&mut ud, data[i]);
                 }
                 if more == utf8_state::UTF8_DONE {
                     out.push(ud);

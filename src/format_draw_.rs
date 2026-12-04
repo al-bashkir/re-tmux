@@ -973,14 +973,14 @@ pub unsafe fn format_draw(
                 // Is this not a style?
                 if *cp != b'#' || *cp.add(1) != b'[' || sy.ignore != 0 {
                     // See if this is a UTF-8 character.
-                    let mut more = utf8_open(ud, *cp);
+                    let mut more = utf8_open(&mut *ud, *cp);
                     if more == utf8_state::UTF8_MORE {
                         while ({
                             cp = cp.add(1);
                             *cp != b'\0'
                         }) && more == utf8_state::UTF8_MORE
                         {
-                            more = utf8_append(ud, *cp);
+                            more = utf8_append(&mut *ud, *cp);
                         }
                         if more != utf8_state::UTF8_DONE {
                             cp = cp.wrapping_sub((*ud).have as usize);
@@ -1419,7 +1419,7 @@ pub unsafe fn format_width(expanded: &str) -> u32 {
                     }
                     cp = end.add(1);
                 }
-            } else if let mut more = utf8_open(&raw mut ud, *cp)
+            } else if let mut more = utf8_open(&mut ud, *cp)
                 && more == utf8_state::UTF8_MORE
             {
                 while ({
@@ -1427,7 +1427,7 @@ pub unsafe fn format_width(expanded: &str) -> u32 {
                     *cp != b'\0'
                 } && more == utf8_state::UTF8_MORE)
                 {
-                    more = utf8_append(&raw mut ud, *cp);
+                    more = utf8_append(&mut ud, *cp);
                 }
                 if more == utf8_state::UTF8_DONE {
                     width += ud.width as u32;
@@ -1489,7 +1489,7 @@ pub unsafe fn format_trim_left(expanded: *const u8, limit: u32) -> *mut u8 {
                     out = out.offset(end.add(1).offset_from(cp));
                     cp = end.add(1);
                 }
-            } else if let mut more = utf8_open(&raw mut ud, *cp)
+            } else if let mut more = utf8_open(&mut ud, *cp)
                 && more == utf8_state::UTF8_MORE
             {
                 while ({
@@ -1497,7 +1497,7 @@ pub unsafe fn format_trim_left(expanded: *const u8, limit: u32) -> *mut u8 {
                     *cp != b'\0'
                 }) && more == utf8_state::UTF8_MORE
                 {
-                    more = utf8_append(&raw mut ud, *cp);
+                    more = utf8_append(&mut ud, *cp);
                 }
                 if more == utf8_state::UTF8_DONE {
                     if width + ud.width as u32 <= limit {
@@ -1577,7 +1577,7 @@ pub unsafe fn format_trim_right(expanded: *const u8, limit: u32) -> *mut u8 {
                     out = out.offset(end.add(1).offset_from(cp));
                     cp = end.add(1);
                 }
-            } else if let mut more = utf8_open(&raw mut ud, *cp)
+            } else if let mut more = utf8_open(&mut ud, *cp)
                 && more == utf8_state::UTF8_MORE
             {
                 while ({
@@ -1585,7 +1585,7 @@ pub unsafe fn format_trim_right(expanded: *const u8, limit: u32) -> *mut u8 {
                     *(cp) != b'\0'
                 }) && more == utf8_state::UTF8_MORE
                 {
-                    more = utf8_append(&raw mut ud, *cp);
+                    more = utf8_append(&mut ud, *cp);
                 }
                 if more == utf8_state::UTF8_DONE {
                     if width >= skip {

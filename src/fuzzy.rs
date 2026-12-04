@@ -114,30 +114,26 @@ fn fuzzy_align(align: style_align) -> usize {
 /// Bytes that do not make a character are a character of their own. Returns the character and the
 /// bytes that it took.
 fn fuzzy_decode_one(bytes: &[u8]) -> (utf8_data, usize) {
-    // SAFETY: utf8_data is plain data.
-    let mut ud: utf8_data = unsafe { zeroed() };
+    let mut ud = utf8_data::default();
     let first = bytes.first().copied().unwrap_or_default();
 
-    // SAFETY: ud is a valid character and is not given more bytes than the open has asked for.
-    unsafe {
-        if utf8_open(&raw mut ud, first) == utf8_state::UTF8_MORE {
-            let mut more = utf8_state::UTF8_MORE;
-            let mut used = 0;
-            loop {
-                used += 1;
-                match bytes.get(used) {
-                    Some(&byte) if more == utf8_state::UTF8_MORE => {
-                        more = utf8_append(&raw mut ud, byte);
-                    }
-                    _ => break,
+    if utf8_open(&mut ud, first) == utf8_state::UTF8_MORE {
+        let mut more = utf8_state::UTF8_MORE;
+        let mut used = 0;
+        loop {
+            used += 1;
+            match bytes.get(used) {
+                Some(&byte) if more == utf8_state::UTF8_MORE => {
+                    more = utf8_append(&mut ud, byte);
                 }
-            }
-            if more == utf8_state::UTF8_DONE {
-                return (ud, used);
+                _ => break,
             }
         }
-        utf8_set(&mut ud, first);
+        if more == utf8_state::UTF8_DONE {
+            return (ud, used);
+        }
     }
+    utf8_set(&mut ud, first);
     (ud, 1)
 }
 
@@ -180,12 +176,9 @@ struct fuzzy_scan<'a> {
 
 /// An ASCII character.
 fn fuzzy_ascii(ch: u8) -> utf8_data {
-    // SAFETY: utf8_data is plain data and utf8_set fills it.
-    unsafe {
-        let mut ud: utf8_data = zeroed();
-        utf8_set(&mut ud, ch);
-        ud
-    }
+    let mut ud = utf8_data::default();
+    utf8_set(&mut ud, ch);
+    ud
 }
 
 impl<'a> fuzzy_scan<'a> {

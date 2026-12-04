@@ -654,7 +654,7 @@ pub unsafe fn screen_write_strlen_(args: std::fmt::Arguments) -> usize {
         let mut ptr: *mut u8 = msg.as_mut_ptr();
 
         while *ptr != b'\0' {
-            if *ptr > 0x7f && utf8_open(&raw mut ud, *ptr) == utf8_state::UTF8_MORE {
+            if *ptr > 0x7f && utf8_open(&mut ud, *ptr) == utf8_state::UTF8_MORE {
                 ptr = ptr.add(1);
 
                 let left = strlen(ptr.cast());
@@ -663,7 +663,7 @@ pub unsafe fn screen_write_strlen_(args: std::fmt::Arguments) -> usize {
                 }
                 let mut more: utf8_state;
                 while {
-                    more = utf8_append(&raw mut ud, *ptr);
+                    more = utf8_append(&mut ud, *ptr);
                     more == utf8_state::UTF8_MORE
                 } {
                     ptr = ptr.add(1);
@@ -831,7 +831,7 @@ pub(crate) unsafe fn screen_write_vnputs_(
 
         let mut ptr: *mut u8 = msg.as_mut_ptr();
         while *ptr != b'\0' {
-            if *ptr > 0x7f && utf8_open(ud, *ptr) == utf8_state::UTF8_MORE {
+            if *ptr > 0x7f && utf8_open(&mut *ud, *ptr) == utf8_state::UTF8_MORE {
                 ptr = ptr.add(1);
 
                 let left = strlen(ptr.cast());
@@ -840,7 +840,7 @@ pub(crate) unsafe fn screen_write_vnputs_(
                 }
                 let mut more: utf8_state;
                 while {
-                    more = utf8_append(ud, *ptr);
+                    more = utf8_append(&mut *ud, *ptr);
                     more == utf8_state::UTF8_MORE
                 } {
                     ptr = ptr.add(1);

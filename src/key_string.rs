@@ -483,13 +483,13 @@ pub unsafe fn key_string_lookup_string(mut string: *const u8) -> key_code {
             }
         } else {
             // Try as a UTF-8 key.
-            let mut more: utf8_state = utf8_open(&raw mut ud, *string);
+            let mut more: utf8_state = utf8_open(&mut ud, *string);
             if more == utf8_state::UTF8_MORE {
                 if strlen(string) != ud.size as usize {
                     return KEYC_UNKNOWN;
                 }
                 for i in 1..ud.size {
-                    more = utf8_append(&raw mut ud, *string.add(i as usize));
+                    more = utf8_append(&mut ud, *string.add(i as usize));
                 }
                 if more != utf8_state::UTF8_DONE {
                     return KEYC_UNKNOWN;

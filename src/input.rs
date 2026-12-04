@@ -2933,13 +2933,13 @@ unsafe fn input_top_bit_set(ictx: *mut input_ctx) -> i32 {
 
         if (*ictx).utf8started == 0 {
             (*ictx).utf8started = 1;
-            if utf8_open(ud, (*ictx).ch as u8) != utf8_state::UTF8_MORE {
+            if utf8_open(&mut *ud, (*ictx).ch as u8) != utf8_state::UTF8_MORE {
                 input_stop_utf8(ictx);
             }
             return 0;
         }
 
-        match utf8_append(ud, (*ictx).ch as u8) {
+        match utf8_append(&mut *ud, (*ictx).ch as u8) {
             utf8_state::UTF8_MORE => return 0,
             utf8_state::UTF8_ERROR => {
                 input_stop_utf8(ictx);

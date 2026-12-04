@@ -20,7 +20,7 @@ use std::{
 };
 
 use crate::compat::vis;
-use crate::libc::{memcpy, memset};
+use crate::libc::memcpy;
 use crate::options_::{
     options_array_first, options_array_item_value, options_array_next, options_get,
 };
@@ -559,50 +559,50 @@ pub fn utf8_fromwc(wc: wchar_t, ud: &mut utf8_data) -> utf8_state {
     }
 }
 
-pub unsafe fn utf8_open(ud: *mut utf8_data, ch: c_uchar) -> utf8_state {
-    unsafe {
-        memset(ud.cast(), 0, size_of::<utf8_data>());
+/// Start a character with its first byte. `UTF8_ERROR` if the byte cannot start one: then `ud`
+/// is cleared and has no size.
+pub fn utf8_open(ud: &mut utf8_data, ch: c_uchar) -> utf8_state {
+    *ud = utf8_data::default();
 
-        (*ud).size = match ch {
-            0xc2..=0xdf => 2,
-            0xe0..=0xef => 3,
-            0xf0..=0xf4 => 4,
-            _ => return utf8_state::UTF8_ERROR,
-        };
+    ud.size = match ch {
+        0xc2..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf4 => 4,
+        _ => return utf8_state::UTF8_ERROR,
+    };
 
-        utf8_append(ud, ch);
-    }
+    utf8_append(&mut *ud, ch);
 
     utf8_state::UTF8_MORE
 }
 
-pub unsafe fn utf8_append(ud: *mut utf8_data, ch: c_uchar) -> utf8_state {
-    unsafe {
-        if (*ud).have >= (*ud).size {
-            fatalx("UTF-8 character overflow");
-        }
-        if (*ud).size > UTF8_SIZE as u8 {
-            fatalx("UTF-8 character size too large");
-        }
-
-        if (*ud).have != 0 && (ch & 0xc0) != 0x80 {
-            (*ud).width = 0xff;
-        }
-
-        (*ud).data[(*ud).have as usize] = ch;
-        (*ud).have += 1;
-        if (*ud).have != (*ud).size {
-            return utf8_state::UTF8_MORE;
-        }
-
-        if (*ud).width == 0xff {
-            return utf8_state::UTF8_ERROR;
-        }
-        let Some(width) = utf8_width(&*ud) else {
-            return utf8_state::UTF8_ERROR;
-        };
-        (*ud).width = width as u8;
+/// Add the next byte of a character that `utf8_open` started.
+pub fn utf8_append(ud: &mut utf8_data, ch: c_uchar) -> utf8_state {
+    if ud.have >= ud.size {
+        fatalx("UTF-8 character overflow");
     }
+    if ud.size > UTF8_SIZE as u8 {
+        fatalx("UTF-8 character size too large");
+    }
+
+    if ud.have != 0 && (ch & 0xc0) != 0x80 {
+        ud.width = 0xff;
+    }
+
+    // have is below size, and size is at most UTF8_SIZE: the checks above stop the process.
+    ud.data[ud.have as usize] = ch;
+    ud.have += 1;
+    if ud.have != ud.size {
+        return utf8_state::UTF8_MORE;
+    }
+
+    if ud.width == 0xff {
+        return utf8_state::UTF8_ERROR;
+    }
+    let Some(width) = utf8_width(ud) else {
+        return utf8_state::UTF8_ERROR;
+    };
+    ud.width = width as u8;
     utf8_state::UTF8_DONE
 }
 
@@ -619,14 +619,14 @@ pub unsafe fn utf8_strvis(
         let mut more: utf8_state;
 
         while src < end {
-            more = utf8_open(&raw mut ud, *src);
+            more = utf8_open(&mut ud, *src);
             if more == utf8_state::UTF8_MORE {
                 loop {
                     src = src.add(1);
                     if src >= end || more != utf8_state::UTF8_MORE {
                         break;
                     }
-                    more = utf8_append(&raw mut ud, *src);
+                    more = utf8_append(&mut ud, *src);
                 }
                 if more == utf8_state::UTF8_DONE {
                     // UTF-8 character finished.
@@ -666,14 +666,14 @@ pub unsafe fn utf8_strvis_(dst: &mut Vec<u8>, mut src: *const u8, len: usize, fl
         let mut more: utf8_state;
 
         while src < end {
-            more = utf8_open(&raw mut ud, *src);
+            more = utf8_open(&mut ud, *src);
             if more == utf8_state::UTF8_MORE {
                 loop {
                     src = src.add(1);
                     if src >= end || more != utf8_state::UTF8_MORE {
                         break;
                     }
-                    more = utf8_append(&raw mut ud, *src);
+                    more = utf8_append(&mut ud, *src);
                 }
                 if more == utf8_state::UTF8_DONE {
                     // UTF-8 character finished.
@@ -739,13 +739,13 @@ pub unsafe fn utf8_isvalid(mut s: *const u8) -> bool {
 
         let end = s.add(strlen(s));
         while s < end {
-            let mut more = utf8_open(&raw mut ud, *s);
+            let mut more = utf8_open(&mut ud, *s);
             if more == utf8_state::UTF8_MORE {
                 while {
                     s = s.add(1);
                     s < end && more == utf8_state::UTF8_MORE
                 } {
-                    more = utf8_append(&raw mut ud, *s);
+                    more = utf8_append(&mut ud, *s);
                 }
                 if more == utf8_state::UTF8_DONE {
                     continue;
@@ -770,13 +770,13 @@ pub unsafe fn utf8_sanitize(mut src: *const u8) -> *mut u8 {
 
         while *src != b'\0' {
             dst = xreallocarray_(dst, n + 1).as_ptr();
-            let mut more = utf8_open(&raw mut ud, *src);
+            let mut more = utf8_open(&mut ud, *src);
             if more == utf8_state::UTF8_MORE {
                 while {
                     src = src.add(1);
                     *src != b'\0' && more == utf8_state::UTF8_MORE
                 } {
-                    more = utf8_append(&raw mut ud, *src);
+                    more = utf8_append(&mut ud, *src);
                 }
                 if more == utf8_state::UTF8_DONE {
                     dst = xreallocarray_(dst, n + ud.width as usize).as_ptr();
@@ -810,13 +810,13 @@ pub unsafe fn utf8_fromcstr(mut src: *const u8) -> *mut utf8_data {
 
         while *src != b'\0' {
             dst = xreallocarray_(dst, n + 1).as_ptr();
-            let mut more = utf8_open(dst.add(n), *src);
+            let mut more = utf8_open(&mut *dst.add(n), *src);
             if more == utf8_state::UTF8_MORE {
                 while {
                     src = src.add(1);
                     *src != b'\0' && more == utf8_state::UTF8_MORE
                 } {
-                    more = utf8_append(dst.add(n), *src);
+                    more = utf8_append(&mut *dst.add(n), *src);
                 }
                 if more == utf8_state::UTF8_DONE {
                     n += 1;
@@ -861,13 +861,13 @@ pub unsafe fn utf8_cstrwidth(mut s: *const u8) -> u32 {
 
         let mut width: u32 = 0;
         while *s != b'\0' {
-            let mut more = utf8_open(&raw mut tmp, *s);
+            let mut more = utf8_open(&mut tmp, *s);
             if more == utf8_state::UTF8_MORE {
                 while {
                     s = s.add(1);
                     *s != b'\0' && more == utf8_state::UTF8_MORE
                 } {
-                    more = utf8_append(&raw mut tmp, *s);
+                    more = utf8_append(&mut tmp, *s);
                 }
                 if more == utf8_state::UTF8_DONE {
                     width += tmp.width as u32;
@@ -1148,5 +1148,54 @@ mod tests {
         let ud = utf8_data::default();
         assert_eq!((ud.have, ud.size, ud.width), (0, 0, 0));
         assert_eq!(ud.data, [0; UTF8_SIZE]);
+    }
+
+    fn utf8_locale() {
+        // SAFETY: both locale names are NUL-terminated.
+        unsafe {
+            if crate::libc::setlocale(crate::libc::LC_CTYPE, c!("C.UTF-8")).is_null() {
+                crate::libc::setlocale(crate::libc::LC_CTYPE, c!("en_US.UTF-8"));
+            }
+        }
+    }
+
+    #[test]
+    fn open_and_append_build_a_character() {
+        utf8_locale();
+        let mut ud = utf8_data::default();
+        // Two bytes: more, then done with the width of the character.
+        assert!(utf8_open(&mut ud, 0xc3) == utf8_state::UTF8_MORE);
+        assert!(utf8_append(&mut ud, 0xa9) == utf8_state::UTF8_DONE);
+        assert_eq!(
+            (ud.initialized_slice(), ud.have, ud.width),
+            (&b"\xc3\xa9"[..], 2, 1)
+        );
+        // Four bytes of a wide character.
+        assert!(utf8_open(&mut ud, 0xf0) == utf8_state::UTF8_MORE);
+        assert!(utf8_append(&mut ud, 0x9f) == utf8_state::UTF8_MORE);
+        assert!(utf8_append(&mut ud, 0x98) == utf8_state::UTF8_MORE);
+        assert!(utf8_append(&mut ud, 0x80) == utf8_state::UTF8_DONE);
+        assert_eq!((ud.size, ud.width), (4, 2));
+    }
+
+    #[test]
+    fn open_refuses_a_byte_that_starts_no_character() {
+        for ch in [b'a', 0x80, 0xc0, 0xc1, 0xf5, 0xff] {
+            let mut ud = utf8_data::new(*b"xyz", 3, 3, 1);
+            assert!(utf8_open(&mut ud, ch) == utf8_state::UTF8_ERROR);
+            assert_eq!((ud.have, ud.size, ud.width), (0, 0, 0));
+            assert_eq!(ud.data, [0; UTF8_SIZE]);
+        }
+    }
+
+    #[test]
+    fn append_of_a_bad_continuation_byte_is_an_error() {
+        utf8_locale();
+        let mut ud = utf8_data::default();
+        assert!(utf8_open(&mut ud, 0xe4) == utf8_state::UTF8_MORE);
+        assert!(utf8_append(&mut ud, b'a') == utf8_state::UTF8_MORE);
+        assert!(utf8_append(&mut ud, 0xad) == utf8_state::UTF8_ERROR);
+        assert_eq!(ud.have, 3);
+        assert_eq!(ud.width, 0xff);
     }
 }
