@@ -3172,3 +3172,112 @@ impl Reverseable for cmp::Ordering {
         if reversed { self.reverse() } else { self }
     }
 }
+
+#[cfg(test)]
+mod display_string_tests {
+    use super::*;
+
+    /// How a test formats the string.
+    #[derive(Clone, Copy)]
+    enum Spec {
+        Plain,
+        /// `{:.N}`
+        Precision(usize),
+        /// `{:N}`
+        Width(usize),
+        /// `{:W.P}`
+        WidthPrecision(usize, usize),
+    }
+
+    /// Format `bytes` (they have no NUL terminator) with one of the Display
+    /// wrappers of a C string.
+    type Render = fn(&[u8], Spec) -> String;
+
+    fn render_s(bytes: &[u8], spec: Spec) -> String {
+        let mut c_string = bytes.to_vec();
+        c_string.push(0);
+        let ptr = c_string.as_ptr();
+        // SAFETY: `c_string` ends with a NUL and lives for the whole call.
+        match spec {
+            Spec::Plain => format!("{}", unsafe { _s(ptr) }),
+            Spec::Precision(p) => format!("{:.*}", p, unsafe { _s(ptr) }),
+            Spec::Width(w) => format!("{:w$}", unsafe { _s(ptr) }),
+            Spec::WidthPrecision(w, p) => format!("{:w$.p$}", unsafe { _s(ptr) }),
+        }
+    }
+
+    const RENDERERS: &[(&str, Render)] = &[("_s", render_s)];
+
+    /// The result of `_s` today, also where it looks wrong: a width cuts the
+    /// string like a precision does and never pads, and bytes that are not
+    /// valid UTF-8 (after the cut) give a fixed text.
+    #[test]
+    fn display_rules() {
+        use Spec::*;
+        const BAD: &str = "%s-invalid-utf8";
+        let cases: &[(&str, &[u8], Spec, &str)] = &[
+            ("empty", b"", Plain, ""),
+            ("plain", b"hello", Plain, "hello"),
+            ("stop at NUL", b"ab\0cd", Plain, "ab"),
+            ("NUL first", b"\0abc", Plain, ""),
+            ("precision cuts", b"hello", Precision(3), "hel"),
+            ("precision 0", b"hello", Precision(0), ""),
+            ("precision no pad", b"hello", Precision(10), "hello"),
+            ("precision after NUL", b"ab\0cd", Precision(4), "ab"),
+            ("width cuts", b"hello", Width(3), "hel"),
+            ("width 0", b"hello", Width(0), ""),
+            ("width no pad", b"hello", Width(10), "hello"),
+            ("width after NUL", b"ab\0cd", Width(4), "ab"),
+            (
+                "precision wins over width",
+                b"hello",
+                WidthPrecision(4, 2),
+                "he",
+            ),
+            (
+                "precision 0 wins over width",
+                b"hello",
+                WidthPrecision(4, 0),
+                "",
+            ),
+            ("utf-8", "h\u{e9}llo".as_bytes(), Plain, "h\u{e9}llo"),
+            (
+                "cut inside a character",
+                "\u{e9}".as_bytes(),
+                Precision(1),
+                BAD,
+            ),
+            (
+                "cut after a character",
+                "\u{e9}x".as_bytes(),
+                Precision(2),
+                "\u{e9}",
+            ),
+            ("invalid byte", b"f\xffo", Plain, BAD),
+            ("invalid byte cut before", b"f\xffo", Precision(1), "f"),
+            ("invalid byte cut after", b"f\xffo", Precision(2), BAD),
+            ("invalid byte after NUL", b"ab\0\xff", Plain, "ab"),
+            ("invalid byte, width", b"f\xffo", Width(3), BAD),
+            ("lone lead byte", b"\xc3", Plain, BAD),
+            ("overlong", b"\xc0\x80", Plain, BAD),
+            ("surrogate", b"\xed\xa0\x80", Plain, BAD),
+        ];
+        for (name, render) in RENDERERS {
+            for (case, bytes, spec, want) in cases {
+                assert_eq!(render(bytes, *spec), *want, "{name}: {case}");
+            }
+        }
+    }
+
+    #[test]
+    fn null_pointer() {
+        let null: *const u8 = std::ptr::null();
+        // SAFETY: a null pointer is allowed.
+        unsafe {
+            assert_eq!(format!("{}", _s(null)), "(null)");
+            assert_eq!(format!("{:.2}", _s(null)), "(null)");
+            assert_eq!(format!("{:8}", _s(null)), "(null)");
+            assert_eq!(format!("{}", _s(null.cast_mut())), "(null)");
+        }
+    }
+}
