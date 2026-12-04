@@ -150,16 +150,24 @@ pub unsafe fn session_remove_ref(s: *mut session, from: *const u8) {
         );
 
         if (*s).references == 0 {
-            event_once(-1, EV_TIMEOUT, Some(session_free), s.cast(), null_mut());
+            let arg = id_arg(SessionId((*s).id));
+            event_once(-1, EV_TIMEOUT, Some(session_free), arg, null_mut());
         }
     }
 }
 
-/// Free session.
+/// Free a session that has no references (`arg` is an [`id_arg`] of its ID). A session with a
+/// reference again is freed when that reference goes. When the references go 0, 1, 0, the free is
+/// scheduled twice: the second call finds no session and does nothing (C reads freed memory).
 pub unsafe extern "C-unwind" fn session_free(_fd: i32, _events: i16, arg: *mut c_void) {
+    // SAFETY: `arg` comes from id_arg in session_remove_ref, and libevent calls this once for it.
+    let id: SessionId = unsafe { take_id_arg(arg) };
+    let Some(s) = with_state(|st| st.sessions.get(id)) else {
+        return;
+    };
+    let s = s.as_ptr();
+    // SAFETY: the table holds `s` until the remove below, so it is valid here.
     unsafe {
-        let s = arg as *mut session;
-
         log_debug!(
             "session {} freed ({} references)",
             (*s).name,
@@ -170,7 +178,7 @@ pub unsafe extern "C-unwind" fn session_free(_fd: i32, _events: i16, arg: *mut c
             environ_free((*s).environ);
             options_free((*s).options);
             (*s).name = Cow::Borrowed("");
-            let removed = remove_session(SessionId((*s).id));
+            let removed = remove_session(id);
             debug_assert_eq!(removed, NonNull::new(s));
             free_(s);
         }
