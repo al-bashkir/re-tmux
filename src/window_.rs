@@ -275,6 +275,7 @@ pub unsafe fn window_create(sx: u32, sy: u32, mut xpixel: u32, mut ypixel: u32) 
         tailq_init(&raw mut (*w).winlinks);
 
         (*w).id = NEXT_WINDOW_ID.fetch_add(1, atomic::Ordering::Relaxed);
+        // SAFETY: `wn` is the window just allocated, valid until window_destroy calls remove.
         with_state(|s| s.windows.insert(WindowId((*w).id), wn));
 
         if gettimeofday(&raw mut (*w).creation_time, null_mut()) != 0 {
@@ -1573,6 +1574,7 @@ pub unsafe fn window_pane_create(
 
         (*wp).id = NEXT_WINDOW_PANE_ID.fetch_add(1, atomic::Ordering::Relaxed);
 
+        // SAFETY: `wpn` is the pane just allocated, valid until window_pane_free calls remove.
         with_state(|s| s.panes.insert(PaneId((*wp).id), wpn));
 
         (*wp).fd = -1;

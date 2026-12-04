@@ -115,6 +115,7 @@ pub unsafe fn session_create(
 ) -> *mut session {
     unsafe {
         let sn = NonNull::from(Box::leak(session::create(prefix, name, cwd, env, oo, tio)));
+        // SAFETY: `sn` is a leaked Box, valid until session_free calls remove_session.
         insert_session(SessionId((*sn.as_ptr()).id), &(*sn.as_ptr()).name, sn);
         sn.as_ptr()
     }
