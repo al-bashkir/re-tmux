@@ -169,7 +169,14 @@ unsafe fn cmd_display_message_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd
             server_client_print(tc, 0, evb);
             evbuffer_free(evb);
         } else if !tc.is_null() {
-            status_message_set!(tc, delay as i32, 0, nflag, cflag, "{}", _s(msg));
+            status_message_set_bytes(
+                tc,
+                delay as i32,
+                0,
+                nflag,
+                cflag,
+                CStr::from_ptr(msg.cast()).to_bytes(),
+            );
         }
         free_(msg);
 
