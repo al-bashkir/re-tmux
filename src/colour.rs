@@ -1528,4 +1528,112 @@ mod tests {
         assert!(colour_totheme(231 | COLOUR_FLAG_256) == client_theme::THEME_LIGHT);
         assert!(colour_totheme(255 | COLOUR_FLAG_256) == client_theme::THEME_LIGHT);
     }
+
+    fn x11(s: &[u8]) -> i32 {
+        let s = std::ffi::CString::new(s).unwrap();
+        // SAFETY: s is a NUL terminated string.
+        unsafe { colour_parse_x11(s.as_ptr().cast()) }
+    }
+
+    // The formats are chosen by the length of the text, and sscanf (glibc) reads each number.
+    #[test]
+    fn x11_hex_forms_depend_on_the_length() {
+        let orange = colour_join_rgb(255, 128, 0);
+        assert_eq!(x11(b"rgb:ff/80/00"), orange);
+        assert_eq!(x11(b"rgb:FF/80/00"), orange);
+        assert_eq!(x11(b"#ff8000"), orange);
+        assert_eq!(x11(b"rgb:ffff/8000/0000"), orange);
+        assert_eq!(x11(b"#ffff80000000"), orange);
+        // The four digit forms keep the high byte of each number.
+        assert_eq!(
+            x11(b"rgb:12ab/34cd/56ef"),
+            colour_join_rgb(0x12, 0x34, 0x56)
+        );
+        // A text of another length is not a hex colour: it is a name, and there is none.
+        assert_eq!(x11(b"rgb:ff/80/000"), -1);
+        assert_eq!(x11(b"#ff80000"), -1);
+        assert_eq!(x11(b"rgb:ffff/8000/00000"), -1);
+        assert_eq!(x11(b"#ffff8000000"), -1);
+        // A number reads two digits at most and the rest of the text is not read.
+        assert_eq!(x11(b"rgb:f/8/0000"), colour_join_rgb(15, 8, 0));
+    }
+
+    #[test]
+    fn x11_numbers_take_spaces_signs_and_prefixes() {
+        // %x skips white space and takes a sign.
+        assert_eq!(x11(b"rgb: f/ 8/ 0"), colour_join_rgb(15, 8, 0));
+        assert_eq!(x11(b"rgb:+f/+8/+0"), colour_join_rgb(15, 8, 0));
+        assert_eq!(x11(b"rgb:-1/-1/-1"), colour_join_rgb(255, 255, 255));
+        assert_eq!(x11(b"#-1-1-1"), colour_join_rgb(255, 255, 255));
+        assert_eq!(x11(b"#-1-1-1-"), -1);
+        assert_eq!(x11(b"#+f+f+f"), colour_join_rgb(15, 15, 15));
+        assert_eq!(x11(b"#f f f "), colour_join_rgb(15, 15, 15));
+        // A 0x prefix is not a number of two digits.
+        assert_eq!(x11(b"rgb:0x/0x/0x"), -1);
+        assert_eq!(x11(b"#0x1f20"), -1);
+        // A letter that is not a digit stops the match.
+        assert_eq!(x11(b"rgb:zz/80/00"), -1);
+        assert_eq!(x11(b"#ff80zz"), -1);
+    }
+
+    #[test]
+    fn x11_decimal_form() {
+        assert_eq!(x11(b"1,2,3"), colour_join_rgb(1, 2, 3));
+        assert_eq!(x11(b" 1, 2, 3"), colour_join_rgb(1, 2, 3));
+        assert_eq!(x11(b"+1,+2,+3"), colour_join_rgb(1, 2, 3));
+        // The text after the third number is not read.
+        assert_eq!(x11(b"1,2,3junk"), colour_join_rgb(1, 2, 3));
+        // The numbers keep the low byte, as the C cast does.
+        assert_eq!(x11(b"256,257,-1"), colour_join_rgb(0, 1, 255));
+        assert_eq!(x11(b"-1,-1,-1"), colour_join_rgb(255, 255, 255));
+        assert_eq!(x11(b"4294967297,0,0"), colour_join_rgb(1, 0, 0));
+        assert_eq!(x11(b"1,2"), -1);
+        assert_eq!(x11(b"1 2 3"), -1);
+        assert_eq!(x11(b"0x10,010,1"), -1);
+    }
+
+    #[test]
+    fn x11_cmyk_and_cmy() {
+        assert_eq!(x11(b"cmyk:0/0/0/0"), colour_join_rgb(255, 255, 255));
+        assert_eq!(x11(b"cmyk:1/0/0/0"), colour_join_rgb(0, 255, 255));
+        assert_eq!(x11(b"cmyk:0/0/0/1"), colour_join_rgb(0, 0, 0));
+        assert_eq!(x11(b"cmyk:.5/.5/.5/0"), colour_join_rgb(127, 127, 127));
+        assert_eq!(x11(b"cmy:0.5/0/0"), colour_join_rgb(127, 255, 255));
+        // A hex float is a number for %lf.
+        assert_eq!(x11(b"cmy:0x1/0/0"), colour_join_rgb(0, 255, 255));
+        // Four numbers for cmy: the fourth is not read, and k stays 0.
+        assert_eq!(x11(b"cmy:0/0/0/9"), colour_join_rgb(255, 255, 255));
+        // Out of range, not a number, infinite: not a colour.
+        assert_eq!(x11(b"cmyk:1.5/0/0/0"), -1);
+        assert_eq!(x11(b"cmyk:-0.5/0/0/0"), -1);
+        assert_eq!(x11(b"cmyk:inf/0/0/0"), -1);
+        assert_eq!(x11(b"cmyk:nan/0/0/0"), -1);
+        assert_eq!(x11(b"cmy:0/0/inf"), -1);
+        assert_eq!(x11(b"cmyk:0/0/0"), -1);
+        assert_eq!(x11(b"cmy:0/0"), -1);
+        // %lf skips white space before a number, and -0 is in range.
+        assert_eq!(x11(b"cmyk: 0/0/0/0"), colour_join_rgb(255, 255, 255));
+        assert_eq!(x11(b"cmyk:0/ 0/0/0"), colour_join_rgb(255, 255, 255));
+        assert_eq!(x11(b"cmyk:-0/0/0/0"), colour_join_rgb(255, 255, 255));
+    }
+
+    #[test]
+    fn x11_names_ignore_spaces_at_the_ends() {
+        let red = colour_byname("red");
+        assert_ne!(red, -1);
+        assert_eq!(x11(b"red"), red);
+        assert_eq!(x11(b"  red  "), red);
+        assert_eq!(x11(b" ReD"), red);
+        assert_eq!(x11(b" grey50 "), colour_join_rgb(127, 127, 127));
+        assert_eq!(x11(b"gray"), colour_join_rgb(0xbe, 0xbe, 0xbe));
+        assert_eq!(x11(b""), -1);
+        assert_eq!(x11(b"    "), -1);
+        assert_eq!(x11(b"no such colour"), -1);
+        // A name has no tab and no inner space trimmed.
+        assert_eq!(x11(b"\tred"), -1);
+        assert_eq!(x11(b"re d"), -1);
+        // Bytes that are not UTF-8 are not a name.
+        assert_eq!(x11(b"\xff"), -1);
+        assert_eq!(x11(b" \xffed "), -1);
+    }
 }
