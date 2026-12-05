@@ -60,6 +60,7 @@ cfg_pub_mods! {
     mod bar;
     mod bar_data;
     mod bar_plugin;
+    mod bar_tools;
     mod bitstr;
     mod cfg_;
     mod client_;
@@ -175,6 +176,7 @@ use crate::{
     bar::*,
     bar_data::*,
     bar_plugin::*,
+    bar_tools::*,
     bitstr::*,
     cfg_::*,
     client_::*,

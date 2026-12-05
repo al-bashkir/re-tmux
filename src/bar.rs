@@ -67,6 +67,8 @@ pub enum BarWord {
     SynchronizePanes,
     SshSession,
     Continuum,
+    /// The tool segments: see `bar_tools.rs`.
+    Git,
     /// A command segment of the user (`@bar-plugin-<name>-command`): see `bar_plugin.rs`. The name
     /// is next to the word in the list of `bar_words_named`.
     Plugin,
@@ -94,7 +96,13 @@ impl BarWord {
                 | BarWord::SshSession
                 | BarWord::Continuum
                 | BarWord::Plugin
-        )
+        ) || self.is_tool()
+    }
+
+    /// Is it a tool segment: its text comes from a tool that runs in the background, in the
+    /// directory of the active pane (see `bar_tools.rs`)?
+    pub fn is_tool(self) -> bool {
+        matches!(self, BarWord::Git)
     }
 }
 
@@ -136,6 +144,7 @@ pub fn bar_words_named(text: &[u8], is_command: impl Fn(&[u8]) -> bool) -> Vec<(
             b"synchronize-panes" => BarWord::SynchronizePanes,
             b"ssh-session" => BarWord::SshSession,
             b"continuum" => BarWord::Continuum,
+            b"git" => BarWord::Git,
             b"fill" if fills < 2 => {
                 fills += 1;
                 BarWord::Fill
@@ -697,8 +706,11 @@ pub unsafe fn bar_input(c: *mut client) -> Option<BarInput> {
             |name| has_command(oo, name),
         );
         // The commands are expanded with a tree of the client that runs no jobs: made only when
-        // there is a command word.
-        let tree = if named.iter().any(|&(word, _)| word == BarWord::Plugin) {
+        // there is a command word, or a tool word (it asks for the directory of the pane).
+        let tree = if named
+            .iter()
+            .any(|&(word, _)| word == BarWord::Plugin || word.is_tool())
+        {
             let ft = format_create(
                 c,
                 null_mut(),
@@ -723,7 +735,12 @@ pub unsafe fn bar_input(c: *mut client) -> Option<BarInput> {
                     )
                 } else {
                     let style_name = format!("@bar-{}-style", data_name(word));
-                    (style_name, default_style(word), data_markup(word, c))
+                    let markup = if word.is_tool() {
+                        tool_markup(word, c, tree)
+                    } else {
+                        data_markup(word, c)
+                    };
+                    (style_name, default_style(word), markup)
                 };
                 let style_name = CString::new(style_name).unwrap();
                 Block {
@@ -1325,6 +1342,15 @@ mod tests {
         assert_eq!(back, sy);
         assert_ne!(sy.attr, 0);
         assert!(segment_style(&parse_style("default")).text.is_empty());
+    }
+
+    #[test]
+    fn git_is_a_tool_word_and_a_command_still_wins() {
+        assert_eq!(bar_words(b"git"), [BarWord::Git]);
+        assert!(BarWord::Git.is_tool() && BarWord::Git.is_data());
+        assert!(!BarWord::Battery.is_tool() && !BarWord::Plugin.is_tool());
+        let named = bar_words_named(b"git", |_| true);
+        assert_eq!(named, [(BarWord::Plugin, &b"git"[..])]);
     }
 
     #[test]

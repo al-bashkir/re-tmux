@@ -53,6 +53,7 @@ pub fn data_name(word: BarWord) -> &'static str {
         BarWord::SynchronizePanes => "synchronize-panes",
         BarWord::SshSession => "ssh-session",
         BarWord::Continuum => "continuum",
+        BarWord::Git => "git",
         _ => "",
     }
 }
@@ -71,7 +72,7 @@ pub fn default_style(word: BarWord) -> &'static str {
         | BarWord::SynchronizePanes
         | BarWord::Continuum => "bg=#8be9fd,fg=#282a36",
         BarWord::Time => "bg=#6272a4,fg=#f8f8f2",
-        BarWord::SysTemp | BarWord::SshSession => "bg=#50fa7b,fg=#282a36",
+        BarWord::SysTemp | BarWord::SshSession | BarWord::Git => "bg=#50fa7b,fg=#282a36",
         BarWord::Cwd => "bg=#282a36,fg=#f8f8f2",
         BarWord::Uptime | BarWord::CpuArch => "default",
         _ => "",
@@ -1373,11 +1374,11 @@ fn is_true(value: &[u8]) -> bool {
     matches!(value, b"true" | b"on" | b"yes" | b"1")
 }
 
-fn text_option(oo: &options, name: &str, default: &str) -> Vec<u8> {
+pub(crate) fn text_option(oo: &options, name: &str, default: &str) -> Vec<u8> {
     options_get_user(oo, name).map_or_else(|| default.as_bytes().to_vec(), <[u8]>::to_vec)
 }
 
-fn flag_option(oo: &options, name: &str, default: bool) -> bool {
+pub(crate) fn flag_option(oo: &options, name: &str, default: bool) -> bool {
     options_get_user(oo, name).map_or(default, is_true)
 }
 

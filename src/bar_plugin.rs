@@ -10,11 +10,15 @@
 //! the first NUL and to 1024 bytes, and the input buffer of the job is drained at each read, so
 //! a command with no end of line and no end cannot fill the memory.
 //!
+//! The tool words (`bar_tools.rs`) use the same runner in the tool mode: an entry keeps the whole
+//! output of a run (up to 64 KiB) and its exit code as a `ToolResult`, not a line of text.
+//!
 //! An entry that no bar showed for 60 seconds is removed and its process is stopped
 //! (`RETMUX_TEST_BAR_TIDY` is that age in seconds, for a regress script). The tidy runs when a bar
 //! is built and from the hourly tidy of the server.
 use crate::agent_sidebar::client_options;
 use crate::bar_data::{number_option, padded};
+use crate::libc::{WEXITSTATUS, WIFEXITED};
 use crate::options_::options_get_user;
 use crate::*;
 use std::cell::RefCell;
@@ -35,8 +39,50 @@ const START_ALLOWANCE: Duration = Duration::from_millis(100);
 const TIDY_AGE: Duration = Duration::from_secs(60);
 /// The time between two redraws that one entry asks for while its command prints.
 const REDRAW_GAP: Duration = Duration::from_secs(1);
+/// How long a run of a tool word can go on before the word shows it as failed. The run is not
+/// stopped (see `tool_result`).
+pub const TOOL_TIMEOUT: Duration = Duration::from_secs(30);
+/// The most bytes of the output of one run of a tool word; more is dropped.
+pub const TOOL_OUTPUT_MAX: usize = 65536;
 
 // ---- Pure parts ----
+
+/// What a run of a tool word gave: the exit code of the shell, and all that it printed (stdout and
+/// stderr, cut at `TOOL_OUTPUT_MAX` bytes).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolResult {
+    /// The exit code when the shell exited; None for a signal, a run that is overdue or one that
+    /// did not start.
+    pub exit: Option<i32>,
+    pub output: Vec<u8>,
+}
+
+/// `value` as one word for `/bin/sh`: in single quotes, a quote in it as `'\''`.
+pub fn sh_quote(value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(value.len() + 2);
+    out.push(b'\'');
+    for &b in value {
+        if b == b'\'' {
+            out.extend_from_slice(b"'\\''");
+        } else {
+            out.push(b);
+        }
+    }
+    out.push(b'\'');
+    out
+}
+
+/// Has the run that started at `started` gone on for `limit` or more at `now`?
+pub fn is_overdue(started: Option<Instant>, running: bool, now: Instant, limit: Duration) -> bool {
+    running && started.is_some_and(|at| now.saturating_duration_since(at) >= limit)
+}
+
+/// Add `data` to `buf` up to `max` bytes in all. True when some of `data` was dropped.
+pub fn append_capped(buf: &mut Vec<u8>, data: &[u8], max: usize) -> bool {
+    let room = max.saturating_sub(buf.len());
+    buf.extend_from_slice(&data[..data.len().min(room)]);
+    data.len() > room
+}
 
 /// A line ends at a CR or a LF, and the whole run of CR and LF after it belongs to the end (as
 /// `evbuffer_readline` does, which `#()` uses). The line and the bytes it took, or None when the
@@ -188,12 +234,26 @@ pub fn format_markup(expanded: &[u8]) -> Vec<u8> {
 
 // ---- The table ----
 
+/// What an entry keeps of its runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    /// A command segment: the text is a line, as `#()` shows it.
+    Lines,
+    /// A tool word: the whole output and the exit code of a run.
+    Tool,
+}
+
 /// One command with its expanded text: the run, and what it printed.
 struct Entry {
     /// Never reused; a job gets it as its data.
     id: u64,
     name: Vec<u8>,
     command: Vec<u8>,
+    mode: Mode,
+    /// Tool mode: the output of the current run so far (cut at `TOOL_OUTPUT_MAX`).
+    buf: Vec<u8>,
+    /// Tool mode: the result of the last run that ended.
+    result: Option<ToolResult>,
     /// The running job, or null.
     job: *mut job,
     last_start: Option<Instant>,
@@ -208,11 +268,14 @@ struct Entry {
 }
 
 impl Entry {
-    fn new(id: u64, name: Vec<u8>, command: Vec<u8>, now: Instant) -> Self {
+    fn new(id: u64, name: Vec<u8>, command: Vec<u8>, mode: Mode, now: Instant) -> Self {
         Entry {
             id,
             name,
             command,
+            mode,
+            buf: Vec::new(),
+            result: None,
             job: null_mut(),
             last_start: None,
             last_use: now,
@@ -238,6 +301,8 @@ struct Table {
     /// The last text that a bar showed for a name: shown again while a new entry of the name
     /// (another command, another directory) has no output yet.
     last: HashMap<Vec<u8>, Vec<u8>>,
+    /// The same for the tool words: the last result that a bar showed for a word.
+    last_result: HashMap<Vec<u8>, ToolResult>,
 }
 
 impl Table {
@@ -250,18 +315,18 @@ impl Table {
         self.entries.iter_mut().find(|e| e.id == id)
     }
 
-    /// The entry of the name and the expanded command (made if there is none), marked as used.
-    fn use_entry(&mut self, name: &[u8], command: &[u8], now: Instant) -> &mut Entry {
+    /// The entry of the name, the command and the mode (made if there is none), marked as used.
+    fn use_entry(&mut self, name: &[u8], command: &[u8], mode: Mode, now: Instant) -> &mut Entry {
         let at = match self
             .entries
             .iter()
-            .position(|e| e.name == name && e.command == command)
+            .position(|e| e.name == name && e.command == command && e.mode == mode)
         {
             Some(at) => at,
             None => {
                 let id = self.next_id();
                 self.entries
-                    .push(Entry::new(id, name.to_vec(), command.to_vec(), now));
+                    .push(Entry::new(id, name.to_vec(), command.to_vec(), mode, now));
                 self.entries.len() - 1
             }
         };
@@ -283,6 +348,26 @@ impl Table {
         }
     }
 
+    /// The result to show for the tool entry at `now`: a failed one when its run is overdue, else
+    /// its own, else the last one of its word.
+    fn tool_shown(&mut self, id: u64, now: Instant) -> Option<ToolResult> {
+        let entry = self.entries.iter().find(|e| e.id == id)?;
+        if is_overdue(entry.last_start, !entry.job.is_null(), now, TOOL_TIMEOUT) {
+            return Some(ToolResult {
+                exit: None,
+                output: Vec::new(),
+            });
+        }
+        match &entry.result {
+            Some(result) => {
+                let (name, result) = (entry.name.clone(), result.clone());
+                self.last_result.insert(name, result.clone());
+                Some(result)
+            }
+            None => self.last_result.get(&entry.name).cloned(),
+        }
+    }
+
     /// Remove the entries that are stale at `now`; give their running jobs, to be freed.
     fn take_stale(&mut self, now: Instant, age: Duration) -> Vec<*mut job> {
         let mut jobs = Vec::new();
@@ -295,6 +380,8 @@ impl Table {
         });
         let entries = &self.entries;
         self.last
+            .retain(|name, _| entries.iter().any(|e| &e.name == name));
+        self.last_result
             .retain(|name, _| entries.iter().any(|e| &e.name == name));
         jobs
     }
@@ -335,7 +422,7 @@ pub fn has_command(oo: &options, name: &[u8]) -> bool {
 ///
 /// # Safety
 /// `ft` is a valid format tree.
-unsafe fn expand_bytes(ft: *mut format_tree, text: &[u8]) -> Vec<u8> {
+pub(crate) unsafe fn expand_bytes(ft: *mut format_tree, text: &[u8]) -> Vec<u8> {
     let Ok(text) = CString::new(text) else {
         return Vec::new();
     };
@@ -440,11 +527,60 @@ unsafe fn plugin_complete(job: *mut job) {
     }
 }
 
+/// A tool job read some output: keep it (up to the cap) and drain the buffer of the job.
+unsafe fn tool_update(job: *mut job) {
+    // SAFETY: libevent gives a valid job; the callbacks of a job run on the one thread of the server.
+    unsafe {
+        let id = data_to_id(job_get_data(job));
+        let (evb, data) = job_input(job);
+        TABLE.with_borrow_mut(|table| {
+            if let Some(entry) = table.get_mut(id) {
+                append_capped(&mut entry.buf, &data, TOOL_OUTPUT_MAX);
+            }
+        });
+        if !data.is_empty() {
+            evbuffer_drain(evb, data.len());
+        }
+    }
+}
+
+/// A tool job has ended: its output and its exit code are the result of the entry.
+unsafe fn tool_complete(job: *mut job) {
+    // SAFETY: libevent gives a valid job; the job is freed after this call, so the entry forgets it.
+    unsafe {
+        let id = data_to_id(job_get_data(job));
+        let (_, data) = job_input(job);
+        let status = job_get_status(job);
+        let exit = WIFEXITED(status).then(|| WEXITSTATUS(status));
+        let changed = TABLE.with_borrow_mut(|table| {
+            let Some(entry) = table.get_mut(id) else {
+                return false;
+            };
+            entry.job = null_mut();
+            append_capped(&mut entry.buf, &data, TOOL_OUTPUT_MAX);
+            let result = ToolResult {
+                exit,
+                output: std::mem::take(&mut entry.buf),
+            };
+            let changed = entry.result.as_ref() != Some(&result);
+            entry.result = Some(result);
+            changed
+        });
+        if changed {
+            bar_redraw_clients();
+        }
+    }
+}
+
 /// Start a run of the entry.
 ///
 /// # Safety
 /// `c` is a valid client.
-unsafe fn start_run(id: u64, command: &[u8], c: *mut client, now: Instant) {
+unsafe fn start_run(id: u64, command: &[u8], mode: Mode, c: *mut client, now: Instant) {
+    let (update, complete): (job_update_cb, job_complete_cb) = match mode {
+        Mode::Lines => (Some(plugin_update), Some(plugin_complete)),
+        Mode::Tool => (Some(tool_update), Some(tool_complete)),
+    };
     let job = match CString::new(command) {
         // SAFETY: the command is a C string; the directory is that of `#()`; the data is an ID,
         // not a pointer. The callbacks of the job look the entry up.
@@ -456,8 +592,8 @@ unsafe fn start_run(id: u64, command: &[u8], c: *mut client, now: Instant) {
                 null_mut(),
                 null_mut(),
                 server_client_get_cwd(c, null()),
-                Some(plugin_update),
-                Some(plugin_complete),
+                update,
+                complete,
                 None,
                 id_to_data(id),
                 job_flag::JOB_NOWAIT,
@@ -476,8 +612,50 @@ unsafe fn start_run(id: u64, command: &[u8], c: *mut client, now: Instant) {
             entry.last_start = Some(now);
             entry.updated = false;
             entry.skipping = false;
+            entry.buf.clear();
+            if job.is_null() && mode == Mode::Tool {
+                // A tool that did not start is a failed run.
+                entry.result = Some(ToolResult {
+                    exit: None,
+                    output: Vec::new(),
+                });
+            }
         }
     });
+}
+
+/// The result of a tool word for the client, to show now. The entry is that of the word and the
+/// command (the command holds the quoted values, so each directory has its own); it is made if
+/// there is none, and marked as used. A run starts when one is due, in the directory of the
+/// session of the client, and the job never blocks the server. The result is that of the last run
+/// that ended; before the first one, the last result of the same word; None if there is none.
+///
+/// A run that goes on for `TOOL_TIMEOUT` shows as a failed one (`exit` None, no output). It is
+/// not stopped, and no new run starts while it goes on, so one tool at most runs for an entry:
+/// `job_free` signals only the shell, so a stop and a new run would leave a tool at each timeout.
+///
+/// # Safety
+/// `c` is a valid client.
+pub unsafe fn tool_result(
+    word: &[u8],
+    command: &[u8],
+    interval: u64,
+    c: *mut client,
+) -> Option<ToolResult> {
+    let now = Instant::now();
+    let (id, due) = TABLE.with_borrow_mut(|table| {
+        let entry = table.use_entry(word, command, Mode::Tool, now);
+        let running = !entry.job.is_null();
+        (
+            entry.id,
+            should_start(entry.last_start, running, interval, now),
+        )
+    });
+    if due {
+        // SAFETY: the caller gives a valid client.
+        unsafe { start_run(id, command, Mode::Tool, c, now) };
+    }
+    TABLE.with_borrow_mut(|table| table.tool_shown(id, now))
 }
 
 /// The text of the block of a command word for the client: padded and escaped, or empty when the
@@ -500,7 +678,7 @@ pub unsafe fn plugin_markup(name: &[u8], c: *mut client, ft: *mut format_tree) -
         let format_on = options_get_user(oo, &opt("format")) == Some(b"on");
         let now = Instant::now();
         let (id, due) = TABLE.with_borrow_mut(|table| {
-            let entry = table.use_entry(name, &command, now);
+            let entry = table.use_entry(name, &command, Mode::Lines, now);
             let running = !entry.job.is_null();
             (
                 entry.id,
@@ -508,7 +686,7 @@ pub unsafe fn plugin_markup(name: &[u8], c: *mut client, ft: *mut format_tree) -
             )
         });
         if due {
-            start_run(id, &command, c, now);
+            start_run(id, &command, Mode::Lines, c, now);
         }
         let Some(text) = TABLE.with_borrow_mut(|table| table.shown(id)) else {
             return Vec::new();
@@ -639,7 +817,13 @@ mod tests {
     }
 
     fn entry(id: u64, name: &str, use_at: Instant) -> Entry {
-        Entry::new(id, name.as_bytes().to_vec(), b"cmd".to_vec(), use_at)
+        Entry::new(
+            id,
+            name.as_bytes().to_vec(),
+            b"cmd".to_vec(),
+            Mode::Lines,
+            use_at,
+        )
     }
 
     #[test]
@@ -664,5 +848,75 @@ mod tests {
         // Ids are not reused.
         assert_eq!(table.next_id(), 1);
         assert_eq!(table.next_id(), 2);
+    }
+
+    #[test]
+    fn sh_quote_keeps_one_literal_word() {
+        assert_eq!(sh_quote(b"a b"), b"'a b'");
+        assert_eq!(sh_quote(b"x'; touch y"), b"'x'\\''; touch y'");
+        assert_eq!(sh_quote(b""), b"''");
+    }
+
+    #[test]
+    fn is_overdue_after_the_limit_only_while_running() {
+        let t = Instant::now();
+        let l = Duration::from_secs(30);
+        assert!(!is_overdue(Some(t), true, t + Duration::from_secs(29), l));
+        assert!(is_overdue(Some(t), true, t + Duration::from_secs(30), l));
+        assert!(!is_overdue(Some(t), false, t + Duration::from_secs(99), l));
+        assert!(!is_overdue(None, false, t, l));
+    }
+
+    #[test]
+    fn tool_output_keeps_the_first_bytes_up_to_the_cap() {
+        let mut buf = Vec::new();
+        assert!(append_capped(&mut buf, &vec![b'x'; 70000], TOOL_OUTPUT_MAX));
+        assert_eq!(buf.len(), TOOL_OUTPUT_MAX);
+        // Nothing more is kept, and nothing is cut when there is nothing to add.
+        assert!(append_capped(&mut buf, b"y", TOOL_OUTPUT_MAX));
+        assert_eq!(buf.len(), TOOL_OUTPUT_MAX);
+        let mut small = b"ab".to_vec();
+        assert!(!append_capped(&mut small, b"cd", 4));
+        assert_eq!(small, b"abcd");
+    }
+
+    #[test]
+    fn a_tool_entry_is_not_a_lines_entry_of_the_same_command() {
+        let t = Instant::now();
+        let mut table = Table::default();
+        table.use_entry(b"git", b"cmd", Mode::Lines, t);
+        table.use_entry(b"git", b"cmd", Mode::Tool, t);
+        table.use_entry(b"git", b"cmd", Mode::Tool, t);
+        assert_eq!(table.entries.len(), 2);
+    }
+
+    #[test]
+    fn a_tool_result_is_its_own_then_the_last_of_the_word() {
+        let t = Instant::now();
+        let r = |n: i32| ToolResult {
+            exit: Some(n),
+            output: Vec::new(),
+        };
+        let mut table = Table::default();
+        let a = table.use_entry(b"git", b"a", Mode::Tool, t).id;
+        let b = table.use_entry(b"git", b"b", Mode::Tool, t).id;
+        assert_eq!(table.tool_shown(a, t), None);
+        table.get_mut(a).unwrap().result = Some(r(0));
+        assert_eq!(table.tool_shown(a, t), Some(r(0)));
+        // The entry b has no result yet: it shows the last one of the word.
+        assert_eq!(table.tool_shown(b, t), Some(r(0)));
+        // A run that is overdue is a failed run, and that is not remembered.
+        let e = table.get_mut(b).unwrap();
+        e.job = std::ptr::dangling_mut();
+        e.last_start = Some(t);
+        let late = t + TOOL_TIMEOUT;
+        assert_eq!(
+            table.tool_shown(b, late),
+            Some(ToolResult {
+                exit: None,
+                output: Vec::new()
+            })
+        );
+        assert_eq!(table.last_result.get(&b"git"[..]), Some(&r(0)));
     }
 }
