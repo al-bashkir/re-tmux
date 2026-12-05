@@ -11,6 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+use std::cell::Cell;
+
 use crate::compat::ACCESSPERMS;
 use crate::libc::{
     AF_UNIX, ECHILD, ENAMETOOLONG, S_IRGRP, S_IROTH, S_IRUSR, S_IRWXG, S_IRWXO, S_IXGRP, S_IXOTH,
@@ -31,7 +33,21 @@ pub static mut SERVER_EV_TIDY: event = unsafe { zeroed() };
 pub static mut MARKED_PANE: cmd_find_state = unsafe { zeroed() };
 pub static mut MESSAGE_NEXT: c_uint = 0;
 pub static mut MESSAGE_LOG: message_list = unsafe { zeroed() };
-pub static mut CURRENT_TIME: time_t = unsafe { zeroed() };
+thread_local! {
+    /// The time of the start of the last pass of the server loop, in seconds (0 before the
+    /// first pass).
+    static CURRENT_TIME: Cell<time_t> = const { Cell::new(0) };
+}
+
+/// The time of the start of the last pass of the server loop, in seconds (0 before the first
+/// pass).
+pub fn current_time() -> time_t {
+    CURRENT_TIME.get()
+}
+
+pub fn set_current_time(t: time_t) {
+    CURRENT_TIME.set(t);
+}
 
 pub unsafe fn server_set_marked(s: *mut session, wl: *mut winlink, wp: *mut window_pane) {
     unsafe {
@@ -238,7 +254,9 @@ pub unsafe fn server_start(
         control_build_events();
         hooks_build_events();
         tailq_init(&raw mut MESSAGE_LOG);
-        gettimeofday(&raw mut START_TIME, null_mut());
+        let mut started: timeval = zeroed();
+        gettimeofday(&raw mut started, null_mut());
+        set_start_time(started);
 
         if cfg!(feature = "systemd") {
             // TODO we could be truncating important bits
@@ -290,7 +308,7 @@ pub unsafe fn server_start(
 
 pub unsafe fn server_loop() -> i32 {
     unsafe {
-        CURRENT_TIME = libc::time(null_mut());
+        set_current_time(libc::time(null_mut()));
 
         loop {
             let mut items = cmdq_next(null_mut());

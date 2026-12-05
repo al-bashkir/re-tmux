@@ -220,7 +220,7 @@ pub unsafe fn grid_line_time(gl: *const grid_line) -> time_t {
         if (*gl).time == 0 {
             return 0;
         }
-        START_TIME.tv_sec + (*gl).time as time_t - 1
+        start_time().tv_sec + (*gl).time as time_t - 1
     }
 }
 
@@ -228,10 +228,11 @@ pub unsafe fn grid_line_time(gl: *const grid_line) -> time_t {
 unsafe fn grid_line_set_time(gl: *mut grid_line) {
     unsafe {
         // C stores the difference in a u_int, so it is cut to 32 bits.
-        (*gl).time = if CURRENT_TIME == 0 {
+        let now = current_time();
+        (*gl).time = if now == 0 {
             0
         } else {
-            (CURRENT_TIME - START_TIME.tv_sec + 1) as u32
+            (now - start_time().tv_sec + 1) as u32
         };
     }
 }
@@ -2062,23 +2063,29 @@ mod tests {
     #[test]
     fn line_size_and_time() {
         assert_eq!(std::mem::size_of::<grid_line>(), 40);
-        // SAFETY: the line is a plain value without pointers that are read; the globals are
-        // only used by this test.
+        // SAFETY: the line is a plain value without pointers that are read; the times are
+        // only used by this test (they are per thread).
         unsafe {
             let mut gl: grid_line = zeroed();
             assert_eq!(grid_line_time(&gl), 0);
-            START_TIME.tv_sec = 1000;
-            CURRENT_TIME = 0;
+            set_start_time(timeval {
+                tv_sec: 1000,
+                tv_usec: 0,
+            });
+            set_current_time(0);
             grid_line_set_time(&mut gl);
             assert_eq!(gl.time, 0);
-            CURRENT_TIME = 1000;
+            set_current_time(1000);
             grid_line_set_time(&mut gl);
             assert_eq!((gl.time, grid_line_time(&gl)), (1, 1000));
-            CURRENT_TIME = 1000 + (1 << 32);
+            set_current_time(1000 + (1 << 32));
             grid_line_set_time(&mut gl);
             assert_eq!(gl.time, 1);
-            START_TIME.tv_sec = 0;
-            CURRENT_TIME = 0;
+            set_start_time(timeval {
+                tv_sec: 0,
+                tv_usec: 0,
+            });
+            set_current_time(0);
         }
     }
 

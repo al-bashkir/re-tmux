@@ -12,6 +12,7 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -32,10 +33,19 @@ pub static mut GLOBAL_S_OPTIONS: *mut options = null_mut();
 pub static mut GLOBAL_W_OPTIONS: *mut options = null_mut();
 pub static mut GLOBAL_ENVIRON: *mut Environ = null_mut();
 
-pub static mut START_TIME: timeval = timeval {
-    tv_sec: 0,
-    tv_usec: 0,
-};
+thread_local! {
+    /// When the server started (zero in a client).
+    static START_TIME: Cell<timeval> = const { Cell::new(timeval { tv_sec: 0, tv_usec: 0 }) };
+}
+
+/// When the server started (zero in a client).
+pub fn start_time() -> timeval {
+    START_TIME.get()
+}
+
+pub fn set_start_time(tv: timeval) {
+    START_TIME.set(tv);
+}
 
 pub static mut SOCKET_PATH: *const u8 = null_mut();
 

@@ -656,7 +656,7 @@ pub unsafe fn options_set_monitor_data(o: *mut options_entry, data: *mut hooks_m
 pub unsafe fn options_hook_fired(o: *mut options_entry) {
     unsafe {
         (*o).fire_count = (*o).fire_count.wrapping_add(1);
-        (*o).fire_time = CURRENT_TIME;
+        (*o).fire_time = current_time();
     }
 }
 

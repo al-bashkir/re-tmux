@@ -3607,7 +3607,7 @@ pub unsafe fn format_cb_session_last_attached(ft: *mut format_tree) -> format_ta
 
 /// Callback for `start_time`.
 pub unsafe fn format_cb_start_time(_ft: *mut format_tree) -> format_table_type {
-    format_table_type::Time(unsafe { START_TIME })
+    format_table_type::Time(start_time())
 }
 
 /// Callback for `window_activity`.

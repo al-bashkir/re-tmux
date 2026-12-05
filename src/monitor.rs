@@ -192,7 +192,7 @@ unsafe fn monitor_report(
         );
 
         (*me).fire_count = (*me).fire_count.wrapping_add(1);
-        (*me).fire_time = CURRENT_TIME;
+        (*me).fire_time = current_time();
 
         ((*ms).cb)(&raw mut change, (*ms).data);
     }

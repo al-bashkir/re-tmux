@@ -1407,7 +1407,7 @@ pub unsafe fn server_client_is_bracket_paste(c: *mut client, key: key_code) -> b
     unsafe {
         if (key & KEYC_MASK_KEY) == keyc::KEYC_PASTE_START as u64 {
             (*c).flags |= client_flag::BRACKETPASTING;
-            (*c).paste_time = CURRENT_TIME;
+            (*c).paste_time = current_time();
             log_debug!("{}: bracket paste on", _s((*c).name));
             return false;
         }
@@ -1449,7 +1449,7 @@ pub unsafe fn server_client_is_assume_paste(c: *mut client) -> bool {
                 return true;
             }
             (*c).flags |= client_flag::ASSUMEPASTING;
-            (*c).paste_time = CURRENT_TIME;
+            (*c).paste_time = current_time();
             log_debug!("{}: assume paste on", _s((*c).name));
             return false;
         }
@@ -3395,7 +3395,7 @@ pub unsafe fn server_client_dispatch_identify(c: *mut client, imsg: *mut imsg) -
         if (*c)
             .flags
             .intersects(client_flag::BRACKETPASTING | client_flag::ASSUMEPASTING)
-            && CURRENT_TIME - (*c).paste_time > CLIENT_PASTE_TIME_LIMIT
+            && current_time() - (*c).paste_time > CLIENT_PASTE_TIME_LIMIT
         {
             log_debug!("{}: paste time limit exceeded", _s((*c).name));
             (*c).flags &= !(client_flag::BRACKETPASTING | client_flag::ASSUMEPASTING);
