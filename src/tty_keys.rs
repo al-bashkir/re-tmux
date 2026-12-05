@@ -1999,14 +1999,13 @@ unsafe fn tty_keys_clipboard(
             free_(copy);
             return 0;
         }
-        let out: *mut u8 = xmalloc(needed).as_ptr().cast();
-        let outlen: i32 = b64_pton(copy, out.cast(), needed);
-        if outlen == -1 {
-            free_(out);
+        let Some(decoded) = b64_pton(cstr_bytes(copy).unwrap_or_default()) else {
             free_(copy);
             return 0;
-        }
+        };
         free_(copy);
+        let outlen = decoded.len() as i32;
+        let out = xstrdup_bytes(&decoded).as_ptr();
 
         // log_debug( c!("%s: %.*s\0"), __func__, outlen, out);
 

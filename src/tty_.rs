@@ -2598,10 +2598,14 @@ pub unsafe fn tty_set_selection(tty: *mut tty, flags: *const u8, buf: *const u8,
             return;
         }
 
-        let size = 4 * len.div_ceil(3) + 1; // storage for base64
-        let encoded: *mut u8 = xmalloc(size).as_ptr().cast();
+        let data: &[u8] = if buf.is_null() {
+            &[]
+        } else {
+            // SAFETY: the caller gives len bytes at buf.
+            std::slice::from_raw_parts(buf, len)
+        };
+        let encoded = xstrdup_bytes(&b64_ntop(data)).as_ptr();
 
-        b64_ntop(buf.cast(), len, encoded, size);
         (*tty).flags |= tty_flags::TTY_NOBLOCK;
         tty_putcode_ss(tty, tty_code_code::TTYC_MS, flags, encoded);
 

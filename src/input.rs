@@ -3543,19 +3543,13 @@ unsafe fn input_osc_52_parse(
             return None;
         }
 
-        let len: usize = strlen(end).div_ceil(4) * 3;
-        if len == 0 {
+        if strlen(end) == 0 {
             return None;
         }
 
-        let out: *mut u8 = xmalloc(len).as_ptr().cast();
-        let outlen = b64_pton(end, out, len);
-        if outlen == -1 {
-            free_(out);
-            return None;
-        }
-
-        Some((out, outlen))
+        let decoded = b64_pton(cstr_bytes(end).unwrap_or_default())?;
+        let outlen = decoded.len() as i32;
+        Some((xstrdup_bytes(&decoded).as_ptr(), outlen))
     }
 }
 
@@ -3643,21 +3637,14 @@ pub unsafe fn input_reply_clipboard(
     clip: u8,
 ) {
     unsafe {
-        let mut out: *mut u8 = null_mut();
-        let mut outlen: i32 = 0;
+        let mut encoded = Vec::new();
 
         if !buf.is_null() && len != 0 {
             if len >= (i32::MAX as usize * 3 / 4) - 1 {
                 return;
             }
-            outlen = 4 * ((len as i32 + 2) / 3) + 1;
-            out = xmalloc(outlen as usize).as_ptr().cast();
-
-            outlen = b64_ntop(buf.cast(), len, out, outlen as usize);
-            if outlen == -1 {
-                free_(out);
-                return;
-            }
+            // SAFETY: the caller gives len bytes at buf.
+            encoded = b64_ntop(std::slice::from_raw_parts(buf, len));
         }
 
         bufferevent_write(bev, c!("\x1b]52;").cast(), 5);
@@ -3665,11 +3652,10 @@ pub unsafe fn input_reply_clipboard(
             bufferevent_write(bev, (&raw const clip).cast(), 1);
         }
         bufferevent_write(bev, c!(";").cast(), 1);
-        if outlen != 0 {
-            bufferevent_write(bev, out.cast(), outlen as usize);
+        if !encoded.is_empty() {
+            bufferevent_write(bev, encoded.as_ptr().cast(), encoded.len());
         }
         bufferevent_write(bev, end.cast(), strlen(end));
-        free_(out);
     }
 }
 
