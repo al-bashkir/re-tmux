@@ -81,6 +81,11 @@ pub enum BarWord {
     GpuUsage,
     GpuRamUsage,
     GpuPowerDraw,
+    Mpc,
+    Playerctl,
+    SpotifyTui,
+    Spr,
+    MacPlayer,
     /// A command segment of the user (`@bar-plugin-<name>-command`): see `bar_plugin.rs`. The name
     /// is next to the word in the list of `bar_words_named`.
     Plugin,
@@ -129,6 +134,11 @@ impl BarWord {
                 | BarWord::GpuUsage
                 | BarWord::GpuRamUsage
                 | BarWord::GpuPowerDraw
+                | BarWord::Mpc
+                | BarWord::Playerctl
+                | BarWord::SpotifyTui
+                | BarWord::Spr
+                | BarWord::MacPlayer
         )
     }
 }
@@ -184,6 +194,11 @@ pub fn bar_words_named(text: &[u8], is_command: impl Fn(&[u8]) -> bool) -> Vec<(
             b"gpu-usage" => BarWord::GpuUsage,
             b"gpu-ram-usage" => BarWord::GpuRamUsage,
             b"gpu-power-draw" => BarWord::GpuPowerDraw,
+            b"mpc" => BarWord::Mpc,
+            b"playerctl" => BarWord::Playerctl,
+            b"spotify-tui" => BarWord::SpotifyTui,
+            b"spr" => BarWord::Spr,
+            b"mac-player" => BarWord::MacPlayer,
             b"fill" if fills < 2 => {
                 fills += 1;
                 BarWord::Fill
@@ -1407,6 +1422,11 @@ mod tests {
             (b"gpu-usage", BarWord::GpuUsage),
             (b"gpu-ram-usage", BarWord::GpuRamUsage),
             (b"gpu-power-draw", BarWord::GpuPowerDraw),
+            (b"mpc", BarWord::Mpc),
+            (b"playerctl", BarWord::Playerctl),
+            (b"spotify-tui", BarWord::SpotifyTui),
+            (b"spr", BarWord::Spr),
+            (b"mac-player", BarWord::MacPlayer),
         ] {
             assert_eq!(bar_words(name), [word]);
             assert!(word.is_tool() && word.is_data());
