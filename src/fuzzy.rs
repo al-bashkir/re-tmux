@@ -35,6 +35,8 @@
 // fzf-style score (matches at the start, after word boundaries and in
 // contiguous runs score higher) is also produced so callers can rank
 // best-match-first.
+#![forbid(unsafe_code)]
+
 use crate::*;
 
 const FUZZY_BONUS_EXACT: i64 = 1000;
@@ -164,8 +166,6 @@ impl fuzzy_text {
 /// The scan of a text into visible characters.
 struct fuzzy_scan<'a> {
     text: &'a [u8],
-    /// The same text, for the functions that read C strings.
-    c_text: CString,
     /// Where the scan is.
     cp: usize,
     /// The alignment now.
@@ -189,7 +189,6 @@ impl<'a> fuzzy_scan<'a> {
         style_set(&mut sy, &GRID_DEFAULT_CELL);
         let mut scan = Self {
             text,
-            c_text: CString::new(text).unwrap_or_default(),
             cp: 0,
             current: LEFT,
             sy,
@@ -262,25 +261,16 @@ impl<'a> fuzzy_scan<'a> {
     /// The style that starts at the position: parse it and go on after it. False if it does not
     /// end.
     fn style(&mut self, start: usize) -> bool {
-        // SAFETY: start is at most the NUL that ends the C string, and the result is NULL or a
-        // position in the string.
-        let end = unsafe {
-            let base = self.c_text.as_ptr().cast::<u8>();
-            let end = format_skip(base.add(start), c!("]"));
-            if end.is_null() {
-                return false;
-            }
-            end.offset_from(base)
-        };
-        let Ok(end) = usize::try_from(end) else {
+        let Some(rest) = self.text.get(start..) else {
             return false;
         };
+        let Some(length) = format_skip_bytes(rest, b"]") else {
+            return false;
+        };
+        let end = start + length;
 
-        if let Some(tmp) = self
-            .text
-            .get(start..end)
-            .and_then(|style| CString::new(style).ok())
-            && style_parse(&mut self.sy, &GRID_DEFAULT_CELL, tmp.to_bytes()).is_ok()
+        if let Some(style) = self.text.get(start..end)
+            && style_parse(&mut self.sy, &GRID_DEFAULT_CELL, style).is_ok()
         {
             self.current = fuzzy_align(self.sy.align);
         }
@@ -702,12 +692,7 @@ mod tests {
 
     /// Characters of more than one byte need a UTF-8 locale for their width.
     fn utf8_locale() {
-        // SAFETY: both locale names are NUL-terminated.
-        unsafe {
-            if crate::libc::setlocale(crate::libc::LC_CTYPE, c!("C.UTF-8")).is_null() {
-                crate::libc::setlocale(crate::libc::LC_CTYPE, c!("en_US.UTF-8"));
-            }
-        }
+        crate::libc::set_utf8_locale();
     }
 
     fn result(pattern: &str, text: &str, width: u32) -> Option<fuzzy_result> {
