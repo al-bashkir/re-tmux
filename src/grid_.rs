@@ -302,8 +302,7 @@ impl grid_line {
             gc.link = gee.link;
 
             if gc.flags.intersects(grid_flag::TAB) {
-                // SAFETY: gc is a local value.
-                unsafe { grid_set_tab(&mut gc, gee.data) };
+                grid_set_tab(&mut gc, gee.data);
             } else {
                 gc.data = utf8_to_data(gee.data);
             }
@@ -327,10 +326,10 @@ impl grid_line {
     }
 }
 
-/// Get line data. The pointer is valid until a call adds, removes or moves lines (as the pointer
-/// of C is until its array is reallocated).
-pub unsafe fn grid_get_line(gd: *mut grid, line: c_uint) -> *mut grid_line {
-    unsafe { grid_line_ptr(gd, line) }
+/// Get line data. This panics if there is no such line. The caller must use the line at once: a
+/// call that adds, removes or moves lines moves the lines.
+pub fn grid_get_line(gd: &mut grid, line: c_uint) -> &mut grid_line {
+    &mut gd.linedata[line as usize]
 }
 
 /// A pointer to the line at `py`. This panics if there is no such line.
@@ -369,10 +368,8 @@ pub unsafe fn grid_adjust_lines(gd: *mut grid, lines: c_uint) {
 }
 
 /// Copy default into a cell.
-unsafe fn grid_clear_cell(gd: *mut grid, px: c_uint, py: c_uint, bg: c_uint, moved: bool) {
-    unsafe {
-        (*grid_line_ptr(gd, py)).clear_cell(px as usize, bg, moved);
-    }
+fn grid_clear_cell(gd: &mut grid, px: c_uint, py: c_uint, bg: c_uint, moved: bool) {
+    gd.linedata[py as usize].clear_cell(px as usize, bg, moved);
 }
 
 /// Check grid y position: true if there is no line at `py`.
@@ -417,18 +414,16 @@ pub fn grid_cells_equal(gc1: &grid_cell, gc2: &grid_cell) -> bool {
 }
 
 /// Set grid cell to a tab.
-pub unsafe fn grid_set_tab(gc: *mut grid_cell, width: u32) {
-    unsafe {
-        (*gc).data = zeroed();
-        (*gc).flags |= grid_flag::TAB;
-        (*gc).flags &= !grid_flag::PADDING;
-        // A tab is never wider than the data buffer, clamp so a bad width cannot overrun it.
-        let width = (width as usize).min((*gc).data.data.len());
-        (*gc).data.width = width as u8;
-        (*gc).data.size = width as u8;
-        (*gc).data.have = width as u8;
-        (&mut (*gc).data.data)[..width].fill(b' ');
-    }
+pub fn grid_set_tab(gc: &mut grid_cell, width: u32) {
+    gc.data = utf8_data::default();
+    gc.flags |= grid_flag::TAB;
+    gc.flags &= !grid_flag::PADDING;
+    // A tab is never wider than the data buffer, clamp so a bad width cannot overrun it.
+    let width = (width as usize).min(gc.data.data.len());
+    gc.data.width = width as u8;
+    gc.data.size = width as u8;
+    gc.data.have = width as u8;
+    gc.data.data[..width].fill(b' ');
 }
 
 /// Free one line: the line is empty after it.
@@ -612,30 +607,29 @@ pub unsafe fn grid_scroll_history_region(gd: *mut grid, upper: c_uint, lower: c_
 }
 
 /// Expand line to fit to cell.
-unsafe fn grid_expand_line(gd: *mut grid, py: c_uint, mut sx: c_uint, bg: c_uint) {
-    unsafe {
-        let gl = grid_line_ptr(gd, py);
-        if sx <= (*gl).cellsize as u32 {
-            return;
-        }
-
-        if sx < (*gd).sx / 4 {
-            sx = (*gd).sx / 4;
-        } else if sx < (*gd).sx / 2 {
-            sx = (*gd).sx / 2;
-        } else if (*gd).sx > sx {
-            sx = (*gd).sx;
-        }
-
-        // The new entries must be zero: clear_cell looks at the old entry. The stored size may
-        // have changed during reflow, so the old array may be longer than `cellsize`.
-        (*gl).grow_cells(sx as usize);
-
-        for xx in (*gl).cellsize as u32..sx {
-            (*gl).clear_cell(xx as usize, bg, false);
-        }
-        (*gl).cellsize = sx as u16;
+fn grid_expand_line(gd: &mut grid, py: c_uint, mut sx: c_uint, bg: c_uint) {
+    let gd_sx = gd.sx;
+    let gl = &mut gd.linedata[py as usize];
+    if sx <= gl.cellsize as u32 {
+        return;
     }
+
+    if sx < gd_sx / 4 {
+        sx = gd_sx / 4;
+    } else if sx < gd_sx / 2 {
+        sx = gd_sx / 2;
+    } else if gd_sx > sx {
+        sx = gd_sx;
+    }
+
+    // The new entries must be zero: clear_cell looks at the old entry. The stored size may
+    // have changed during reflow, so the old array may be longer than `cellsize`.
+    gl.grow_cells(sx as usize);
+
+    for xx in gl.cellsize as u32..sx {
+        gl.clear_cell(xx as usize, bg, false);
+    }
+    gl.cellsize = sx as u16;
 }
 
 /// Empty a line and set background colour if needed.
@@ -643,7 +637,8 @@ pub unsafe fn grid_empty_line(gd: *mut grid, py: c_uint, bg: c_uint) {
     unsafe {
         *grid_line_ptr(gd, py) = grid_line::default();
         if !COLOUR_DEFAULT(bg as i32) {
-            grid_expand_line(gd, py, (*gd).sx, bg);
+            let sx = (*gd).sx;
+            grid_expand_line(&mut *gd, py, sx, bg);
         }
     }
 }
@@ -668,118 +663,96 @@ pub fn grid_get_cell(gd: &grid, px: c_uint, py: c_uint) -> grid_cell {
 }
 
 /// Set cell at position.
-pub unsafe fn grid_set_cell(gd: *mut grid, px: c_uint, py: c_uint, gc: *const grid_cell) {
-    unsafe {
-        if grid_check_y(&*gd, "grid_set_cell", py) {
-            return;
-        }
+pub fn grid_set_cell(gd: &mut grid, px: c_uint, py: c_uint, gc: &grid_cell) {
+    if grid_check_y(gd, "grid_set_cell", py) {
+        return;
+    }
 
-        grid_expand_line(gd, py, px + 1, 8);
+    grid_expand_line(gd, py, px + 1, 8);
 
-        let gl = &mut (*grid_line_ptr(gd, py));
-        if px + 1 > gl.cellused as u32 {
-            gl.cellused = (px + 1) as u16;
-        }
+    let gl = &mut gd.linedata[py as usize];
+    if px + 1 > gl.cellused as u32 {
+        gl.cellused = (px + 1) as u16;
+    }
 
-        let cell = &*gc;
-        if gl.need_extended_cell(px as usize, cell) {
-            gl.extended_cell(px as usize, cell);
-        } else {
-            gl.store_cell(px as usize, cell, cell.data.data[0]);
-        }
+    if gl.need_extended_cell(px as usize, gc) {
+        gl.extended_cell(px as usize, gc);
+    } else {
+        gl.store_cell(px as usize, gc, gc.data.data[0]);
     }
 }
 
 /// Set padding at position.
-pub unsafe fn grid_set_padding(gd: *mut grid, px: c_uint, py: c_uint, bg: i32) {
-    unsafe {
-        let mut gc = GRID_PADDING_CELL;
-        gc.bg = bg;
-        grid_set_cell(gd, px, py, &gc);
-    }
+pub fn grid_set_padding(gd: &mut grid, px: c_uint, py: c_uint, bg: i32) {
+    let mut gc = GRID_PADDING_CELL;
+    gc.bg = bg;
+    grid_set_cell(&mut *gd, px, py, &gc);
 }
 
 /// Set cells at position.
-pub unsafe fn grid_set_cells(
-    gd: *mut grid,
-    px: u32,
-    py: u32,
-    gc: *const grid_cell,
-    s: *const u8,
-    slen: usize,
-) {
-    unsafe {
-        if grid_check_y(&*gd, "grid_set_cells", py) {
-            return;
-        }
+pub fn grid_set_cells(gd: &mut grid, px: u32, py: u32, gc: &grid_cell, s: &[u8]) {
+    if grid_check_y(gd, "grid_set_cells", py) {
+        return;
+    }
 
-        grid_expand_line(gd, py, px + slen as c_uint, 8);
+    let slen = s.len() as c_uint;
+    grid_expand_line(gd, py, px + slen, 8);
 
-        let gl = &mut *grid_line_ptr(gd, py);
-        if px + slen as c_uint > gl.cellused as u32 {
-            gl.cellused = (px + slen as c_uint) as u16;
-        }
+    let gl = &mut gd.linedata[py as usize];
+    if px + slen > gl.cellused as u32 {
+        gl.cellused = (px + slen) as u16;
+    }
 
-        let cell = &*gc;
-        for i in 0..slen {
-            let cx = (px + i as c_uint) as usize;
-            if gl.need_extended_cell(cx, cell) {
-                let gee = gl.extended_cell(cx, cell);
-                gee.data = utf8_build_one(*s.add(i));
-            } else {
-                gl.store_cell(cx, cell, *s.add(i));
-            }
+    for (i, &byte) in s.iter().enumerate() {
+        let cx = (px + i as c_uint) as usize;
+        if gl.need_extended_cell(cx, gc) {
+            let gee = gl.extended_cell(cx, gc);
+            gee.data = utf8_build_one(byte);
+        } else {
+            gl.store_cell(cx, gc, byte);
         }
     }
 }
 
 /// Clear area.
-pub unsafe fn grid_clear(
-    gd: *mut grid,
-    px: c_uint,
-    py: c_uint,
-    nx: c_uint,
-    ny: c_uint,
-    bg: c_uint,
-) {
-    unsafe {
-        if nx == 0 || ny == 0 {
-            return;
-        }
+pub fn grid_clear(gd: &mut grid, px: c_uint, py: c_uint, nx: c_uint, ny: c_uint, bg: c_uint) {
+    if nx == 0 || ny == 0 {
+        return;
+    }
 
-        if px == 0 && nx == (*gd).sx {
-            grid_clear_lines(gd, py, ny, bg);
-            return;
-        }
+    if px == 0 && nx == gd.sx {
+        // SAFETY: gd is a valid grid, as it is a reference.
+        unsafe { grid_clear_lines(gd, py, ny, bg) };
+        return;
+    }
 
-        if grid_check_y(&*gd, "grid_clear", py) {
-            return;
-        }
-        if grid_check_y(&*gd, "grid_clear", py + ny - 1) {
-            return;
-        }
+    if grid_check_y(gd, "grid_clear", py) {
+        return;
+    }
+    if grid_check_y(gd, "grid_clear", py + ny - 1) {
+        return;
+    }
 
-        for yy in py..py + ny {
-            let gl = grid_line_ptr(gd, yy);
+    for yy in py..py + ny {
+        let gl = &gd.linedata[yy as usize];
 
-            let mut sx = (*gd).sx;
-            if sx > (*gl).cellsize as u32 {
-                sx = (*gl).cellsize as u32;
+        let mut sx = gd.sx;
+        if sx > gl.cellsize as u32 {
+            sx = gl.cellsize as u32;
+        }
+        let mut ox = nx;
+        if COLOUR_DEFAULT(bg as i32) {
+            if px > sx {
+                continue;
             }
-            let mut ox = nx;
-            if COLOUR_DEFAULT(bg as i32) {
-                if px > sx {
-                    continue;
-                }
-                if px + nx > sx {
-                    ox = sx - px;
-                }
+            if px + nx > sx {
+                ox = sx - px;
             }
+        }
 
-            grid_expand_line(gd, yy, px + ox, 8); // default bg first
-            for xx in px..px + ox {
-                grid_clear_cell(gd, xx, yy, bg, false);
-            }
+        grid_expand_line(gd, yy, px + ox, 8); // default bg first
+        for xx in px..px + ox {
+            grid_clear_cell(gd, xx, yy, bg, false);
         }
     }
 }
@@ -908,42 +881,32 @@ fn grid_shift_lines(lines: &mut VecDeque<grid_line>, dy: usize, py: usize, ny: u
 }
 
 /// Move a group of cells.
-pub unsafe fn grid_move_cells(
-    gd: *mut grid,
-    dx: c_uint,
-    px: c_uint,
-    py: c_uint,
-    nx: c_uint,
-    bg: c_uint,
-) {
-    unsafe {
-        if nx == 0 || px == dx {
-            return;
+pub fn grid_move_cells(gd: &mut grid, dx: c_uint, px: c_uint, py: c_uint, nx: c_uint, bg: c_uint) {
+    if nx == 0 || px == dx {
+        return;
+    }
+
+    if grid_check_y(gd, "grid_move_cells", py) {
+        return;
+    }
+
+    grid_expand_line(gd, py, px + nx, 8);
+    grid_expand_line(gd, py, dx + nx, 8);
+
+    let gl = &mut gd.linedata[py as usize];
+    gl.cells
+        .copy_within(px as usize..(px + nx) as usize, dx as usize);
+
+    if dx + nx > gl.cellused as u32 {
+        gl.cellused = (dx + nx) as u16;
+    }
+
+    // Wipe any cells that have been moved
+    for xx in px..px + nx {
+        if xx >= dx && xx < dx + nx {
+            continue;
         }
-
-        if grid_check_y(&*gd, "grid_move_cells", py) {
-            return;
-        }
-        let gl = grid_line_ptr(gd, py);
-
-        grid_expand_line(gd, py, px + nx, 8);
-        grid_expand_line(gd, py, dx + nx, 8);
-
-        (*gl)
-            .cells
-            .copy_within(px as usize..(px + nx) as usize, dx as usize);
-
-        if dx + nx > (*gl).cellused as u32 {
-            (*gl).cellused = (dx + nx) as u16;
-        }
-
-        // Wipe any cells that have been moved
-        for xx in px..px + nx {
-            if xx >= dx && xx < dx + nx {
-                continue;
-            }
-            grid_clear_cell(gd, xx, py, bg, true);
-        }
+        gl.clear_cell(xx as usize, bg, true);
     }
 }
 
@@ -1576,7 +1539,7 @@ unsafe fn grid_reflow_join(
                 break;
             }
             width += gc.data.width as u32;
-            grid_set_cell(target, at, to, &gc);
+            grid_set_cell(&mut *target, at, to, &gc);
             at += 1;
 
             // Join as much more as possible onto current line
@@ -1589,7 +1552,7 @@ unsafe fn grid_reflow_join(
                 }
                 width += gc.data.width as u32;
 
-                grid_set_cell(target, at, to, &gc);
+                grid_set_cell(&mut *target, at, to, &gc);
                 at += 1;
                 want += 1;
             }
@@ -1609,7 +1572,7 @@ unsafe fn grid_reflow_join(
         // If we consumed entire line and it wasn't wrapped, remove wrap flag.
         let left = (*from).cellused as u32 - want;
         if left != 0 {
-            grid_move_cells(gd, 0, want, yy + lines, left, 8);
+            grid_move_cells(&mut *gd, 0, want, yy + lines, left, 8);
             (*from).cellsize = left as u16;
             (*from).cellused = left as u16;
             lines -= 1;
@@ -1673,7 +1636,7 @@ unsafe fn grid_reflow_split(target: *mut grid, gd: *mut grid, sx: u32, yy: u32, 
                 xx = 0;
             }
             width += gc.data.width as u32;
-            grid_set_cell(target, xx, line, &gc);
+            grid_set_cell(&mut *target, xx, line, &gc);
             xx += 1;
         }
         if flags.intersects(grid_line_flag::WRAPPED) {
@@ -2092,9 +2055,9 @@ mod tests {
             let mut gc: grid_cell = zeroed();
             memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
             utf8_set(&mut gc.data, b'a');
-            grid_set_cell(gd, 0, 0, &gc);
-            (*grid_get_line(gd, 0)).flags |= grid_line_flag::WRAPPED;
-            (*grid_get_line(gd, 1)).flags |= grid_line_flag::WRAPPED;
+            grid_set_cell(&mut *gd, 0, 0, &gc);
+            grid_get_line(&mut *gd, 0).flags |= grid_line_flag::WRAPPED;
+            grid_get_line(&mut *gd, 1).flags |= grid_line_flag::WRAPPED;
 
             grid_reflow(gd, 20);
 
@@ -2116,7 +2079,7 @@ mod tests {
                 grid_scroll_history(gd, 8);
             }
             for y in 0..(*gd).hsize + (*gd).sy {
-                grid_set_cell(gd, 0, y, &gc);
+                grid_set_cell(&mut *gd, 0, y, &gc);
             }
 
             let total = (*gd).hsize + (*gd).sy;
@@ -2125,8 +2088,8 @@ mod tests {
 
             assert_eq!((*gd).linedata.len(), (total - 3) as usize);
             for y in 0..total - 3 {
-                let line = grid_get_line(gd, y);
-                assert_ne!((*line).cellsize, 0, "line {y} lost its cells");
+                let line = grid_get_line(&mut *gd, y);
+                assert_ne!(line.cellsize, 0, "line {y} lost its cells");
             }
             grid_destroy(gd);
         }
@@ -2156,10 +2119,10 @@ mod tests {
             memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
             for y in 0..(*gd).hsize + (*gd).sy {
                 utf8_set(&mut gc.data, b'a' + y as u8);
-                grid_set_cell(gd, 0, y, &gc);
+                grid_set_cell(&mut *gd, 0, y, &gc);
             }
             for &y in wrapped {
-                (*grid_get_line(gd, y)).flags |= grid_line_flag::WRAPPED;
+                grid_get_line(&mut *gd, y).flags |= grid_line_flag::WRAPPED;
             }
             gd
         }
@@ -2177,7 +2140,7 @@ mod tests {
                     b' ' => "_".to_string(),
                     c => (c as char).to_string(),
                 };
-                if (*grid_get_line(gd, y))
+                if grid_get_line(&mut *gd, y)
                     .flags
                     .intersects(grid_line_flag::WRAPPED)
                 {
@@ -2298,28 +2261,28 @@ mod tests {
         // SAFETY: the grid is created and destroyed here; the cells used are inside its line.
         unsafe {
             let gd = grid_create(10, 2, 0);
-            let gl = grid_get_line(gd, 0);
+            let gl: *mut grid_line = grid_get_line(&mut *gd, 0);
             let rgb = COLOUR_FLAG_RGB as u32 | 0x102030;
             let mut gc: grid_cell;
 
             for _ in 0..50 {
-                grid_clear(gd, 2, 0, 3, 1, rgb);
+                grid_clear(&mut *gd, 2, 0, 3, 1, rgb);
             }
             assert_eq!((*gl).extdsize(), 3);
             gc = grid_get_cell(&*gd, 3, 0);
             assert_eq!(gc.bg, rgb as i32);
 
-            grid_clear(gd, 2, 0, 3, 1, 4);
+            grid_clear(&mut *gd, 2, 0, 3, 1, 4);
             assert_eq!((*gl).extdsize(), 3);
             gc = grid_get_cell(&*gd, 3, 0);
             assert_eq!(gc.bg, 4);
 
-            grid_clear(gd, 2, 0, 3, 1, 8);
+            grid_clear(&mut *gd, 2, 0, 3, 1, 8);
             assert_eq!((*gl).extdsize(), 3);
             gc = grid_get_cell(&*gd, 3, 0);
             assert_eq!(gc.bg, 8);
 
-            grid_clear(gd, 2, 0, 3, 1, rgb);
+            grid_clear(&mut *gd, 2, 0, 3, 1, rgb);
             assert_eq!((*gl).extdsize(), 3);
             grid_destroy(gd);
         }
@@ -2336,13 +2299,13 @@ mod tests {
             let mut gc: grid_cell;
 
             // Cells 2 to 4 are extended. A plain cell moved over cell 2 leaves its entry unused.
-            grid_clear(gd, 2, 0, 3, 1, rgb);
-            grid_move_cells(gd, 2, 6, 0, 1, 8);
-            assert_eq!((*grid_get_line(gd, 0)).extdsize(), 3);
+            grid_clear(&mut *gd, 2, 0, 3, 1, rgb);
+            grid_move_cells(&mut *gd, 2, 6, 0, 1, 8);
+            assert_eq!((*grid_get_line(&mut *gd, 0)).extdsize(), 3);
 
             grid_scroll_history(gd, 8);
             assert_eq!((*gd).hsize, 1);
-            assert_eq!((*grid_get_line(gd, 0)).extdsize(), 2);
+            assert_eq!((*grid_get_line(&mut *gd, 0)).extdsize(), 2);
             for (px, bg) in [(2, 8), (3, rgb as i32), (4, rgb as i32), (5, 8)] {
                 gc = grid_get_cell(&*gd, px, 0);
                 assert_eq!(gc.bg, bg, "cell {px}");
@@ -2350,7 +2313,8 @@ mod tests {
 
             let copy = grid_create(10, 2, 100);
             grid_duplicate_lines(copy, 0, gd, 0, 1);
-            let (original, copied) = (grid_get_line(gd, 0), grid_get_line(copy, 0));
+            let (original, copied): (*mut grid_line, *mut grid_line) =
+                (grid_get_line(&mut *gd, 0), grid_get_line(&mut *copy, 0));
             assert_eq!((*copied).extdsize(), 2);
             assert_eq!(
                 ((*copied).cellsize, (*copied).cellused),
@@ -2374,7 +2338,7 @@ mod tests {
             let mut gc = GRID_DEFAULT_CELL;
             for (px, ch) in [(0, b'a'), (1, b'b'), (2, b' '), (3, b' ')] {
                 utf8_set(&mut gc.data, ch);
-                grid_set_cell(gd, px, 0, &gc);
+                grid_set_cell(&mut *gd, px, 0, &gc);
             }
 
             assert!(grid_peek_line(&*gd, 0).is_some());
@@ -2404,6 +2368,41 @@ mod tests {
         }
     }
 
+    /// The write calls on a reference: a run of bytes, a padding cell and a tab are set, and a
+    /// write outside the grid does nothing.
+    #[test]
+    fn writes_set_cells_padding_and_tabs() {
+        // SAFETY: the grid is created and destroyed here; the cells used are inside its line.
+        unsafe {
+            let gd = &mut *grid_create(8, 1, 0);
+            let gc = GRID_DEFAULT_CELL;
+
+            grid_set_cells(gd, 1, 0, &gc, b"abc");
+            assert_eq!(grid_get_line(gd, 0).cellused, 4);
+            assert_eq!(grid_get_cell(gd, 1, 0).data.data[0], b'a');
+            assert_eq!(grid_get_cell(gd, 3, 0).data.data[0], b'c');
+
+            grid_set_padding(gd, 5, 0, 4);
+            let pad = grid_get_cell(gd, 5, 0);
+            assert!(pad.flags.intersects(grid_flag::PADDING));
+            assert_eq!(pad.bg, 4);
+
+            let mut tab = GRID_DEFAULT_CELL;
+            grid_set_tab(&mut tab, 4);
+            assert!(tab.flags.intersects(grid_flag::TAB));
+            assert_eq!((tab.data.width, tab.data.size), (4, 4));
+            assert_eq!(&tab.data.data[..4], b"    ");
+
+            let before = grid_get_line(gd, 0).cellsize;
+            grid_set_cell(gd, 0, 3, &gc);
+            grid_set_cells(gd, 0, 3, &gc, b"x");
+            grid_clear(gd, 1, 3, 2, 1, 8);
+            grid_move_cells(gd, 0, 1, 3, 2, 8);
+            assert_eq!(grid_get_line(gd, 0).cellsize, before);
+            grid_destroy(gd);
+        }
+    }
+
     /// A theme colour does not fit a compact cell: the cell keeps it in an extended entry, in the
     /// foreground, background, underscore and cleared background, and prints as the colour that the
     /// theme has on a terminal with no theme.
@@ -2419,13 +2418,13 @@ mod tests {
             gc.fg = 6 | COLOUR_FLAG_THEME;
             gc.bg = 4 | COLOUR_FLAG_THEME;
             gc.us = 5 | COLOUR_FLAG_THEME;
-            grid_set_cell(gd, 0, 0, &gc);
+            grid_set_cell(&mut *gd, 0, 0, &gc);
 
             let mut out = grid_get_cell(&*gd, 0, 0);
             assert_eq!((out.fg, out.bg, out.us), (gc.fg, gc.bg, gc.us));
 
             let theme_bg = (3 | COLOUR_FLAG_THEME) as u32;
-            grid_clear(gd, 2, 0, 3, 1, theme_bg);
+            grid_clear(&mut *gd, 2, 0, 3, 1, theme_bg);
             out = grid_get_cell(&*gd, 3, 0);
             assert_eq!(out.bg, theme_bg as i32);
 

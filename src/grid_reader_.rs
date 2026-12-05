@@ -13,6 +13,15 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use crate::*;
 
+/// Does the line at `py` of the grid wrap onto the next line?
+unsafe fn grid_reader_line_wrapped(gr: *mut grid_reader, py: u32) -> bool {
+    unsafe {
+        grid_get_line(&mut *(*gr).gd, py)
+            .flags
+            .intersects(grid_line_flag::WRAPPED)
+    }
+}
+
 pub unsafe fn grid_reader_start(gr: *mut grid_reader, gd: *mut grid, cx: u32, cy: u32) {
     unsafe {
         (*gr).gd = gd;
@@ -73,10 +82,7 @@ pub unsafe fn grid_reader_cursor_left(gr: *mut grid_reader, wrap: i32) {
         }
         if (*gr).cx == 0
             && (*gr).cy > 0
-            && (wrap != 0
-                || (*grid_get_line((*gr).gd, (*gr).cy - 1))
-                    .flags
-                    .intersects(grid_line_flag::WRAPPED))
+            && (wrap != 0 || grid_reader_line_wrapped(gr, (*gr).cy - 1))
         {
             grid_reader_cursor_up(gr);
             grid_reader_cursor_end_of_line(gr, 0, 0);
@@ -125,11 +131,7 @@ pub unsafe fn grid_reader_cursor_up(gr: *mut grid_reader) {
 pub unsafe fn grid_reader_cursor_start_of_line(gr: *mut grid_reader, wrap: i32) {
     unsafe {
         if wrap != 0 {
-            while (*gr).cy > 0
-                && (*grid_get_line((*gr).gd, (*gr).cy - 1))
-                    .flags
-                    .intersects(grid_line_flag::WRAPPED)
-            {
+            while (*gr).cy > 0 && grid_reader_line_wrapped(gr, (*gr).cy - 1) {
                 (*gr).cy -= 1;
             }
         }
@@ -141,11 +143,7 @@ pub unsafe fn grid_reader_cursor_end_of_line(gr: *mut grid_reader, wrap: i32, al
     unsafe {
         if wrap != 0 {
             let yy = (*(*gr).gd).hsize + (*(*gr).gd).sy - 1;
-            while (*gr).cy < yy
-                && (*grid_get_line((*gr).gd, (*gr).cy))
-                    .flags
-                    .intersects(grid_line_flag::WRAPPED)
-            {
+            while (*gr).cy < yy && grid_reader_line_wrapped(gr, (*gr).cy) {
                 (*gr).cy += 1;
             }
         }
@@ -166,10 +164,7 @@ pub unsafe fn grid_reader_handle_wrap(gr: *mut grid_reader, xx: *mut u32, yy: *m
             grid_reader_cursor_start_of_line(gr, 0);
             grid_reader_cursor_down(gr);
 
-            if (*grid_get_line((*gr).gd, (*gr).cy))
-                .flags
-                .intersects(grid_line_flag::WRAPPED)
-            {
+            if grid_reader_line_wrapped(gr, (*gr).cy) {
                 *xx = (*(*gr).gd).sx - 1;
             } else {
                 *xx = grid_reader_line_length(gr);
@@ -187,10 +182,7 @@ pub unsafe fn grid_reader_cursor_next_word(gr: *mut grid_reader, separators_ptr:
     unsafe {
         let separators = CStr::from_ptr(separators_ptr.cast()).to_bytes();
         // Do not break up wrapped words.
-        let mut xx = if (*grid_get_line((*gr).gd, (*gr).cy))
-            .flags
-            .intersects(grid_line_flag::WRAPPED)
-        {
+        let mut xx = if grid_reader_line_wrapped(gr, (*gr).cy) {
             (*(*gr).gd).sx - 1
         } else {
             grid_reader_line_length(gr)
@@ -239,10 +231,7 @@ pub unsafe fn grid_reader_cursor_next_word_end(gr: *mut grid_reader, separators_
     unsafe {
         let separators = CStr::from_ptr(separators_ptr.cast()).to_bytes();
         // Do not break up wrapped words.
-        let mut xx = if (*grid_get_line((*gr).gd, (*gr).cy))
-            .flags
-            .intersects(grid_line_flag::WRAPPED)
-        {
+        let mut xx = if grid_reader_line_wrapped(gr, (*gr).cy) {
             (*(*gr).gd).sx - 1
         } else {
             grid_reader_line_length(gr)
@@ -329,11 +318,7 @@ pub unsafe fn grid_reader_cursor_previous_word(
             oldx = (*gr).cx;
             oldy = (*gr).cy;
             if (*gr).cx == 0 {
-                if (*gr).cy == 0
-                    || (!(*grid_get_line((*gr).gd, (*gr).cy - 1))
-                        .flags
-                        .intersects(grid_line_flag::WRAPPED))
-                {
+                if (*gr).cy == 0 || !grid_reader_line_wrapped(gr, (*gr).cy - 1) {
                     break;
                 }
                 grid_reader_cursor_up(gr);
@@ -396,11 +381,7 @@ pub unsafe fn grid_reader_cursor_jump(gr: *mut grid_reader, jc: *const utf8_data
                 px += 1;
             }
 
-            if py == yy
-                || !(*grid_get_line((*gr).gd, py))
-                    .flags
-                    .intersects(grid_line_flag::WRAPPED)
-            {
+            if py == yy || !grid_reader_line_wrapped(gr, py) {
                 return 0;
             }
             px = 0;
@@ -431,11 +412,7 @@ pub unsafe fn grid_reader_cursor_jump_back(gr: *mut grid_reader, jc: *mut utf8_d
                 px -= 1;
             }
 
-            if py == 1
-                || !(*grid_get_line((*gr).gd, py - 2))
-                    .flags
-                    .intersects(grid_line_flag::WRAPPED)
-            {
+            if py == 1 || !grid_reader_line_wrapped(gr, py - 2) {
                 return 0;
             }
             xx = grid_line_length(&*(*gr).gd, py - 2);
@@ -469,10 +446,7 @@ pub unsafe fn grid_reader_cursor_back_to_indentation(gr: *mut grid_reader) {
                     return;
                 }
             }
-            if !(*grid_get_line((*gr).gd, py))
-                .flags
-                .intersects(grid_line_flag::WRAPPED)
-            {
+            if !grid_reader_line_wrapped(gr, py) {
                 break;
             }
         }

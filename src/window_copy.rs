@@ -1075,8 +1075,10 @@ pub unsafe fn window_copy_formats(wme: *mut window_mode_entry, ft: *mut format_t
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let hsize = screen_hsize((*data).backing);
 
-        let gl = grid_get_line(screen_grid((*data).backing), hsize - (*data).oy);
-        let t = grid_line_time(&*gl);
+        let t = grid_line_time(grid_get_line(
+            &mut *screen_grid((*data).backing),
+            hsize - (*data).oy,
+        ));
         format_add!(ft, "top_line_time", "{}", t as u64);
 
         format_add!(ft, "scroll_position", "{}", (*data).oy);
@@ -2197,7 +2199,7 @@ pub unsafe fn window_copy_cmd_next_matching_bracket(
                             np -= 1;
                             continue 'outer;
                         }
-                        let gl = grid_get_line(screen_grid(s), py);
+                        let gl: *mut grid_line = grid_get_line(&mut *screen_grid(s), py);
                         if !(*gl).flags.intersects(grid_line_flag::WRAPPED) {
                             np -= 1;
                             continue 'outer;
@@ -2802,7 +2804,7 @@ pub unsafe fn window_copy_cmd_select_word(
         // Handle single character words.
         let mut nextx = px + 1;
         let mut nexty = py;
-        if (*grid_get_line(screen_grid((*data).backing), nexty))
+        if grid_get_line(&mut *screen_grid((*data).backing), nexty)
             .flags
             .intersects(grid_line_flag::WRAPPED)
             && nextx > screen_size_x((*data).backing) - 1
@@ -4421,7 +4423,7 @@ pub unsafe fn window_copy_search_lr(
                 let mut pywrap = py;
                 // Wrap line.
                 while px >= (*gd).sx && pywrap < endline {
-                    gl = grid_get_line(gd, pywrap);
+                    gl = grid_get_line(&mut *gd, pywrap);
                     if !(*gl).flags.intersects(grid_line_flag::WRAPPED) {
                         break;
                     }
@@ -4475,7 +4477,7 @@ pub unsafe fn window_copy_search_rl(
                 let mut pywrap = py;
                 // Wrap line.
                 while px >= (*gd).sx && pywrap < endline {
-                    gl = grid_get_line(gd, pywrap);
+                    gl = grid_get_line(&mut *gd, pywrap);
                     if !(*gl).flags.intersects(grid_line_flag::WRAPPED) {
                         break;
                     }
@@ -4545,8 +4547,8 @@ pub unsafe fn window_copy_search_lr_regex(
         let endline = (*gd).hsize + (*gd).sy - 1;
         let mut pywrap = py;
         while !buf.is_null() && pywrap < endline && len < WINDOW_COPY_SEARCH_MAX_LINE {
-            let gl = grid_get_line(gd, pywrap);
-            if !(*gl).flags.intersects(grid_line_flag::WRAPPED) {
+            let gl = grid_get_line(&mut *gd, pywrap);
+            if !gl.flags.intersects(grid_line_flag::WRAPPED) {
                 break;
             }
             pywrap += 1;
@@ -4620,8 +4622,8 @@ pub unsafe fn window_copy_search_rl_regex(
         let endline = (*gd).hsize + (*gd).sy - 1;
         let mut pywrap = py;
         while !buf.is_null() && pywrap < endline && len < WINDOW_COPY_SEARCH_MAX_LINE {
-            let gl = grid_get_line(gd, pywrap);
-            if !(*gl).flags.intersects(grid_line_flag::WRAPPED) {
+            let gl = grid_get_line(&mut *gd, pywrap);
+            if !gl.flags.intersects(grid_line_flag::WRAPPED) {
                 break;
             }
             pywrap += 1;
@@ -4996,7 +4998,7 @@ pub unsafe fn window_copy_search_back_overlap(
         while found
             && px == 0
             && py - 1 > endline
-            && (*grid_get_line(gd, py - 2))
+            && grid_get_line(&mut *gd, py - 2)
                 .flags
                 .intersects(grid_line_flag::WRAPPED)
             && endx == oldendx
@@ -6797,7 +6799,7 @@ pub unsafe fn window_copy_get_selection(wme: *mut window_mode_entry, len: *mut u
         }
         // Remove final \n (unless at end in vi mode).
         if (keys == Ok(modekey::MODEKEY_EMACS) || lastex <= ey_last)
-            && (!(*grid_get_line(screen_grid((*data).backing), ey))
+            && (!grid_get_line(&mut *screen_grid((*data).backing), ey)
                 .flags
                 .intersects(grid_line_flag::WRAPPED)
                 || lastex != ey_last)
@@ -6975,7 +6977,7 @@ pub unsafe fn window_copy_copy_line(
         }
 
         // Work out if the line was wrapped at the screen edge and all of it is on screen.
-        let gl = grid_get_line(gd, sy);
+        let gl: *mut grid_line = grid_get_line(&mut *gd, sy);
         if (*gl).flags.intersects(grid_line_flag::WRAPPED) && (*gl).cellsize as u32 <= (*gd).sx {
             wrapped = true;
         }
@@ -7743,7 +7745,7 @@ pub unsafe fn window_copy_cursor_prompt(
             }
             line = line.wrapping_add_signed(add);
 
-            if (*grid_get_line(gd, line)).flags.intersects(line_flag) {
+            if grid_get_line(&mut *gd, line).flags.intersects(line_flag) {
                 break;
             }
         }

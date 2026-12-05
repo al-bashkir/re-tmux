@@ -906,8 +906,8 @@ pub unsafe fn screen_write_fast_copy(
             // is not visible, which leaves the rest of the line out of the screen.
             let visible = screen_write_visible_ranges(ctx, cx, (*s).cy, nx);
             for xx in px..(px + nx) {
-                if xx >= (*grid_get_line(gd, yy)).cellsize as u32
-                    && (*s).cx >= (*grid_get_line(screen_grid(s), (*s).cy)).cellsize as u32
+                if xx >= grid_get_line(&mut *gd, yy).cellsize as u32
+                    && (*s).cx >= grid_get_line(&mut *screen_grid(s), (*s).cy).cellsize as u32
                 {
                     break;
                 }
@@ -1477,8 +1477,9 @@ pub unsafe fn screen_write_backspace(ctx: *mut screen_write_ctx) {
             if cy == 0 {
                 return;
             }
-            let gl = grid_get_line(screen_grid(s), (*screen_grid(s)).hsize + cy - 1);
-            if (*gl).flags.intersects(grid_line_flag::WRAPPED) {
+            let y = (*screen_grid(s)).hsize + cy - 1;
+            let gl = grid_get_line(&mut *screen_grid(s), y);
+            if gl.flags.intersects(grid_line_flag::WRAPPED) {
                 cy -= 1;
                 cx = screen_size_x(s) - 1;
             }
@@ -1867,7 +1868,8 @@ pub unsafe fn screen_write_clearline(ctx: *mut screen_write_ctx, bg: u32) {
         let sx = screen_size_x(s);
         let ci = (*ctx).item;
 
-        let gl = grid_get_line(screen_grid(s), (*screen_grid(s)).hsize + (*s).cy);
+        let y = (*screen_grid(s)).hsize + (*s).cy;
+        let gl: *mut grid_line = grid_get_line(&mut *screen_grid(s), y);
         if (*gl).cellsize == 0 && COLOUR_DEFAULT(bg as i32) {
             return;
         }
@@ -1882,9 +1884,10 @@ pub unsafe fn screen_write_clearline(ctx: *mut screen_write_ctx, bg: u32) {
         let flags = (*gl).flags & grid_line_flag::OSC133_FLAGS;
         let od = (*gl).osc133_data;
         grid_view_clear(screen_grid(s), 0, (*s).cy, sx, 1, bg);
-        let gl = grid_get_line(screen_grid(s), (*screen_grid(s)).hsize + (*s).cy);
-        (*gl).flags |= flags;
-        (*gl).osc133_data = od;
+        let y = (*screen_grid(s)).hsize + (*s).cy;
+        let gl = grid_get_line(&mut *screen_grid(s), y);
+        gl.flags |= flags;
+        gl.osc133_data = od;
 
         screen_write_collect_clear(ctx, (*s).cy, 1);
         (*ci).x = 0;
@@ -1911,8 +1914,9 @@ pub unsafe fn screen_write_clearendofline(ctx: *mut screen_write_ctx, bg: u32) {
             return;
         }
 
-        let gl = grid_get_line(screen_grid(s), (*screen_grid(s)).hsize + (*s).cy);
-        if (*s).cx > sx - 1 || ((*s).cx >= (*gl).cellsize as u32 && COLOUR_DEFAULT(bg as i32)) {
+        let y = (*screen_grid(s)).hsize + (*s).cy;
+        let cellsize = grid_get_line(&mut *screen_grid(s), y).cellsize as u32;
+        if (*s).cx > sx - 1 || ((*s).cx >= cellsize && COLOUR_DEFAULT(bg as i32)) {
             return;
         }
 
@@ -2072,9 +2076,10 @@ pub unsafe fn screen_write_linefeed(ctx: *mut screen_write_ctx, wrapped: bool, b
         let rupper = (*s).rupper;
         let rlower = (*s).rlower;
 
-        let gl = grid_get_line(gd, (*gd).hsize + (*s).cy);
+        let y = (*gd).hsize + (*s).cy;
+        let gl = grid_get_line(&mut *gd, y);
         if wrapped {
-            (*gl).flags |= grid_line_flag::WRAPPED;
+            gl.flags |= grid_line_flag::WRAPPED;
         }
 
         log_debug!(
@@ -2993,7 +2998,8 @@ pub unsafe fn screen_write_cell(ctx: *mut screen_write_ctx, gc: *const grid_cell
         screen_write_initctx(ctx, &raw mut ttyctx, 0, 0);
 
         // Handle overwriting of UTF-8 characters.
-        let gl: *mut grid_line = grid_get_line(screen_grid(s), (*screen_grid(s)).hsize + (*s).cy);
+        let y = (*screen_grid(s)).hsize + (*s).cy;
+        let gl: *mut grid_line = grid_get_line(&mut *screen_grid(s), y);
         if (*gl).flags.intersects(grid_line_flag::EXTENDED) {
             grid_view_get_cell(gd, (*s).cx, (*s).cy, &raw mut now_gc);
             if screen_write_overwrite(ctx, &raw mut now_gc, width) != 0 {
@@ -3523,7 +3529,7 @@ mod tests {
             for (x, ch) in text.iter().enumerate() {
                 let mut gc: grid_cell = GRID_DEFAULT_CELL;
                 utf8_set(&mut gc.data, *ch);
-                grid_set_cell(s.grid, x as u32, 0, &gc);
+                grid_set_cell(&mut *s.grid, x as u32, 0, &gc);
             }
             s
         }

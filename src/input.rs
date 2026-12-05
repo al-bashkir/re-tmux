@@ -1568,7 +1568,7 @@ unsafe fn input_c0_dispatch(ictx: *mut input_ctx) -> i32 {
                         (*s).cx = cx;
                     } else {
                         gc = grid_get_cell(&*screen_grid(s), (*s).cx, line);
-                        grid_set_tab(&raw mut gc, width);
+                        grid_set_tab(&mut gc, width);
                         screen_write_collect_add(sctx, &raw const gc);
                     }
                 }
@@ -3405,7 +3405,7 @@ unsafe fn input_osc_133(ictx: *mut input_ctx, p: *const u8) {
         let mut gl = null_mut();
 
         if line < (*gd).hsize + (*gd).sy {
-            gl = grid_get_line(gd, line);
+            gl = grid_get_line(&mut *gd, line);
         }
 
         match *p {

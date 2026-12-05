@@ -28,13 +28,15 @@ pub unsafe fn grid_view_get_cell(gd: *mut grid, px: u32, py: u32, gc: *mut grid_
 
 pub unsafe fn grid_view_set_cell(gd: *mut grid, px: u32, py: u32, gc: *const grid_cell) {
     unsafe {
-        grid_set_cell(gd, grid_view_x(gd, px), grid_view_y(gd, py), gc);
+        let (px, py) = (grid_view_x(gd, px), grid_view_y(gd, py));
+        grid_set_cell(&mut *gd, px, py, &*gc);
     }
 }
 
 pub unsafe fn grid_view_set_padding(gd: *mut grid, px: u32, py: u32, bg: i32) {
     unsafe {
-        grid_set_padding(gd, grid_view_x(gd, px), grid_view_y(gd, py), bg);
+        let (px, py) = (grid_view_x(gd, px), grid_view_y(gd, py));
+        grid_set_padding(&mut *gd, px, py, bg);
     }
 }
 
@@ -47,7 +49,8 @@ pub unsafe fn grid_view_set_cells(
     slen: usize,
 ) {
     unsafe {
-        grid_set_cells(gd, grid_view_x(gd, px), grid_view_y(gd, py), gc, s, slen);
+        let (px, py) = (grid_view_x(gd, px), grid_view_y(gd, py));
+        grid_set_cells(&mut *gd, px, py, &*gc, std::slice::from_raw_parts(s, slen));
     }
 }
 
@@ -56,8 +59,8 @@ pub unsafe fn grid_view_clear_history(gd: *mut grid, bg: u32) {
         let mut last = 0u32;
 
         for yy in 0..(*gd).sy {
-            let gl = grid_get_line(gd, grid_view_y(gd, yy));
-            if (*gl).cellused != 0 {
+            let y = grid_view_y(gd, yy);
+            if grid_get_line(&mut *gd, y).cellused != 0 {
                 last = yy + 1;
             }
         }
@@ -82,7 +85,7 @@ pub unsafe fn grid_view_clear(gd: *mut grid, mut px: u32, mut py: u32, nx: u32, 
         px = grid_view_x(gd, px);
         py = grid_view_y(gd, py);
 
-        grid_clear(gd, px, py, nx, ny, bg);
+        grid_clear(&mut *gd, px, py, nx, ny, bg);
     }
 }
 
@@ -145,7 +148,8 @@ pub unsafe fn grid_view_insert_lines_region(
         let ny2 = rlower + 1 - py - ny;
         grid_move_lines(gd, rlower + 1 - ny2, py, ny2, bg);
         // TODO does this bug exist upstream?
-        grid_clear(gd, 0, py + ny2, (*gd).sx, ny.saturating_sub(ny2), bg);
+        let sx = (*gd).sx;
+        grid_clear(&mut *gd, 0, py + ny2, sx, ny.saturating_sub(ny2), bg);
     }
 }
 
@@ -157,7 +161,8 @@ pub unsafe fn grid_view_delete_lines(gd: *mut grid, mut py: u32, ny: u32, bg: u3
         let sy = grid_view_y(gd, (*gd).sy);
 
         grid_move_lines(gd, py, py + ny, sy - py - ny, bg);
-        grid_clear(gd, 0, sy.saturating_sub(ny), (*gd).sx, ny, bg);
+        let sx = (*gd).sx;
+        grid_clear(&mut *gd, 0, sy.saturating_sub(ny), sx, ny, bg);
     }
 }
 
@@ -177,7 +182,8 @@ pub unsafe fn grid_view_delete_lines_region(
         let ny2 = rlower + 1 - py - ny;
         grid_move_lines(gd, py, py + ny, ny2, bg);
         // TODO does this bug exist in the tmux source code too
-        grid_clear(gd, 0, py + ny2, (*gd).sx, ny.saturating_sub(ny2), bg);
+        let sx = (*gd).sx;
+        grid_clear(&mut *gd, 0, py + ny2, sx, ny.saturating_sub(ny2), bg);
     }
 }
 
@@ -190,9 +196,9 @@ pub unsafe fn grid_view_insert_cells(gd: *mut grid, mut px: u32, mut py: u32, nx
         let sx = grid_view_x(gd, (*gd).sx);
 
         if px >= sx - 1 {
-            grid_clear(gd, px, py, 1, 1, bg);
+            grid_clear(&mut *gd, px, py, 1, 1, bg);
         } else {
-            grid_move_cells(gd, px + nx, px, py, sx - px - nx, bg);
+            grid_move_cells(&mut *gd, px + nx, px, py, sx - px - nx, bg);
         }
     }
 }
@@ -205,8 +211,8 @@ pub unsafe fn grid_view_delete_cells(gd: *mut grid, mut px: u32, mut py: u32, nx
 
         let sx = grid_view_x(gd, (*gd).sx);
 
-        grid_move_cells(gd, px, px + nx, py, sx - px - nx, bg);
-        grid_clear(gd, sx - nx, py, nx, 1, bg);
+        grid_move_cells(&mut *gd, px, px + nx, py, sx - px - nx, bg);
+        grid_clear(&mut *gd, sx - nx, py, nx, 1, bg);
     }
 }
 
