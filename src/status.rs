@@ -352,6 +352,26 @@ pub unsafe fn status_redraw(c: *mut client) -> i32 {
             for i in 0..lines {
                 screen_write_cursormove(&raw mut ctx, 0, i as i32, 0);
 
+                // Line 0 is the own bar of retmux when @bar is set.
+                if i == 0
+                    && let Some(input) = bar_input(c)
+                {
+                    let template = CString::new(bar_line(&input)).unwrap_or_default();
+                    if status_draw_line(
+                        &mut ctx,
+                        &bar_base_cell(c),
+                        width,
+                        i,
+                        &template,
+                        &mut (*sl).entries[i as usize],
+                        ft,
+                        force,
+                    ) {
+                        changed = true;
+                    }
+                    continue;
+                }
+
                 let ov = options_array_get_index(o, i);
                 if ov.is_null() {
                     for _ in 0..width {

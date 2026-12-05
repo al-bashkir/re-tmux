@@ -238,6 +238,7 @@ pub unsafe fn server_start(
         control_build_events();
         hooks_build_events();
         agents_init();
+        bar_init();
         tailq_init(&raw mut MESSAGE_LOG);
         gettimeofday(&raw mut START_TIME, null_mut());
 
