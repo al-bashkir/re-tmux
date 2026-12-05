@@ -352,7 +352,7 @@ pub unsafe fn cmd_set_option_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
                         value,
                         args_has(args, 'a'),
                     ) {
-                        cmdq_error!(item, "{}", cause.to_str().unwrap());
+                        cmdq_error_bytes(item, cause.to_bytes());
                         break 'fail;
                     }
                 } else {

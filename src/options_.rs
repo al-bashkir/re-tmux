@@ -1533,6 +1533,12 @@ fn options_error(text: String) -> CString {
     CString::new(text).unwrap_or_default()
 }
 
+/// An error text of `prefix` and `value`, with the bytes of the value as they are (`value` has
+/// no NUL).
+fn options_value_error(prefix: &str, value: &[u8]) -> CString {
+    CString::new([prefix.as_bytes(), value].concat()).unwrap_or_default()
+}
+
 /// Check the new value of an option with the checks of its table entry (None for a user option).
 fn options_from_string_check(
     oe: Option<&options_table_entry>,
@@ -1563,13 +1569,13 @@ fn options_from_string_check(
         && !has_format
         && style_parse(&mut sy, &GRID_DEFAULT_CELL, value).is_err()
     {
-        return Err(options_error(format!("invalid style: {}", _b(value))));
+        return Err(options_value_error("invalid style: ", value));
     }
     if (oe.flags & OPTIONS_TABLE_IS_COLOUR) != 0
         && !has_format
         && style_parse_colour(&mut sy, &GRID_DEFAULT_CELL, value).is_err()
     {
-        return Err(options_error(format!("invalid colour: {}", _b(value))));
+        return Err(options_value_error("invalid colour: ", value));
     }
     Ok(())
 }
@@ -2155,6 +2161,26 @@ mod tests {
             Err(b"not a suitable shell: ".to_vec())
         );
         assert_eq!(check("default-shell", b"/bin/sh"), Ok(()));
+    }
+
+    #[test]
+    fn the_error_for_a_style_or_a_colour_keeps_the_bytes_of_the_value() {
+        let check = |name: &str, value: &[u8]| {
+            options_from_string_check(options_search(name), value).map_err(CString::into_bytes)
+        };
+        assert_eq!(
+            check("status-style", b"fg=a\xff\x80"),
+            Err(b"invalid style: fg=a\xff\x80".to_vec())
+        );
+        assert_eq!(
+            check("dark-theme-black", b"\x80\xff"),
+            Err(b"invalid colour: \x80\xff".to_vec())
+        );
+        // The value ends at its first NUL.
+        assert_eq!(
+            check("dark-theme-black", b"\x80\0x"),
+            Err(b"invalid colour: \x80".to_vec())
+        );
     }
 
     #[test]
