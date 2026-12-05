@@ -2498,4 +2498,135 @@ mod tests {
             grid_destroy(gd);
         }
     }
+
+    /// A grid with one line for each entry of `lines` (the history first, then `sy` lines of the
+    /// screen). A line has one cell for each byte of its text, and the flag WRAPPED if its entry
+    /// is true.
+    unsafe fn text_grid(sx: u32, sy: u32, lines: &[(&str, bool)]) -> *mut grid {
+        // SAFETY: the grid is made here; every index used is inside its hsize + sy lines.
+        unsafe {
+            let gd = grid_create(sx, sy, 100);
+            for _ in sy..lines.len() as u32 {
+                grid_scroll_history(&mut *gd, 8);
+            }
+            let mut gc = GRID_DEFAULT_CELL;
+            for (y, &(text, wrapped)) in (0..).zip(lines) {
+                for (x, ch) in (0..).zip(text.bytes()) {
+                    utf8_set(&mut gc.data, ch);
+                    grid_set_cell(&mut *gd, x, y, &gc);
+                }
+                if wrapped {
+                    grid_get_line(&mut *gd, y).flags |= grid_line_flag::WRAPPED;
+                }
+            }
+            gd
+        }
+    }
+
+    /// The lines of the grid in order: the first byte of each cell in use (`_` for a line with no
+    /// cell in use), and `w` if the line is WRAPPED.
+    unsafe fn line_texts(gd: *mut grid) -> String {
+        // SAFETY: the caller gives a valid grid; every index used is inside its hsize + sy lines.
+        unsafe {
+            let mut out = Vec::new();
+            for y in 0..(*gd).hsize + (*gd).sy {
+                let used = grid_get_line(&mut *gd, y).cellused as u32;
+                let mut text: String = (0..used)
+                    .map(|x| grid_get_cell(&*gd, x, y).data.data[0] as char)
+                    .collect();
+                if text.is_empty() {
+                    text.push('_');
+                }
+                if grid_get_line(&mut *gd, y)
+                    .flags
+                    .intersects(grid_line_flag::WRAPPED)
+                {
+                    text.push('w');
+                }
+                out.push(text);
+            }
+            out.join(" ")
+        }
+    }
+
+    /// A reflow joins the wrapped lines that fit, splits the lines that are too long, and moves the
+    /// scroll position of the history with the lines.
+    #[test]
+    fn reflow_moves_the_scroll_position_with_the_lines() {
+        // SAFETY: the grids are made and destroyed here; the indexes are inside the grid.
+        unsafe {
+            let join: [(&str, bool); 8] = [
+                ("a", true),
+                ("b", true),
+                ("c", false),
+                ("d", false),
+                ("e", false),
+                ("f", false),
+                ("g", false),
+                ("h", false),
+            ];
+            // Two lines are joined into the first line, which is above the scroll position.
+            let gd = text_grid(5, 4, &join);
+            (*gd).hscrolled = 4;
+            grid_reflow(gd, 5);
+            assert_eq!(line_texts(gd), "abc d e f g h");
+            assert_eq!(((*gd).hsize, (*gd).hscrolled), (2, 2));
+            grid_destroy(gd);
+
+            // The scroll position is inside the lines that are joined.
+            let gd = text_grid(5, 4, &join);
+            (*gd).hscrolled = 1;
+            grid_reflow(gd, 5);
+            assert_eq!(((*gd).hsize, (*gd).hscrolled), (2, 0));
+            grid_destroy(gd);
+
+            // A long line is split above the scroll position, and the rest joins the next line.
+            let gd = text_grid(
+                8,
+                3,
+                &[("xy", false), ("abcdefg", true), ("h", false), ("i", false)],
+            );
+            (*gd).hscrolled = 1;
+            grid_reflow(gd, 3);
+            assert_eq!(line_texts(gd), "xy abcw defw gh i");
+            assert_eq!(((*gd).hsize, (*gd).hscrolled), (2, 2));
+            grid_destroy(gd);
+
+            // The same below the scroll position.
+            let gd = text_grid(
+                8,
+                3,
+                &[("xy", false), ("abcdefg", true), ("h", false), ("i", false)],
+            );
+            (*gd).hscrolled = 0;
+            grid_reflow(gd, 3);
+            assert_eq!(((*gd).hsize, (*gd).hscrolled), (2, 0));
+            grid_destroy(gd);
+        }
+    }
+
+    /// Duplicating lines stops at the end of the destination or of the source, and the copy has
+    /// the cells of the line.
+    #[test]
+    fn duplicate_lines_stops_at_the_end_of_either_grid() {
+        // SAFETY: the grids are made and destroyed here; the indexes are inside the grids.
+        unsafe {
+            let src = text_grid(
+                5,
+                4,
+                &[("a", false), ("bb", true), ("ccc", false), ("d", false)],
+            );
+            let dst = text_grid(5, 2, &[("x", false), ("y", false)]);
+
+            grid_duplicate_lines(dst, 0, src, 1, 4);
+            assert_eq!(line_texts(dst), "bbw ccc");
+            grid_duplicate_lines(dst, 1, src, 3, 5);
+            assert_eq!(line_texts(dst), "bbw d");
+            grid_duplicate_lines(dst, 0, src, 3, 2);
+            assert_eq!(line_texts(dst), "d d");
+            assert_eq!(line_texts(src), "a bbw ccc d");
+            grid_destroy(dst);
+            grid_destroy(src);
+        }
+    }
 }
