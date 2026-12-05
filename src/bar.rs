@@ -15,6 +15,24 @@ const DEFAULT_SESSIONS_STYLE: &str = "bg=#50fa7b,fg=#282a36";
 const DEFAULT_SESSIONS_PREFIX_STYLE: &str = "bg=#f1fa8c";
 /// The style of the attached session when `@bar-sessions-active-style` is not set.
 const DEFAULT_SESSIONS_ACTIVE_STYLE: &str = "bold";
+/// The style of a tab (a window or a pane) and of the current one, when their options are not set.
+const DEFAULT_TAB_STYLE: &str = "bg=#44475a,fg=#f8f8f2";
+const DEFAULT_CURRENT_TAB_STYLE: &str = "bg=#6272a4,fg=#f8f8f2";
+/// The text of a window tab and of a pane tab when their formats are not set. They have no `,`
+/// that is not inside a `#{...}`, so they can be in a loop as they are.
+const DEFAULT_WINDOWS_FORMAT: &str = " #I #W#{?window_flags,#{window_flags},} ";
+const DEFAULT_PANES_FORMAT: &str = " #P:[#T]#{?pane_flags,#{pane_flags}, } ";
+/// The styles that tmux puts on a window tab for an event (the last window, a bell, an activity),
+/// as the status line of tmux does (`OPTIONS_TABLE_STATUS_FORMAT1`). Each starts with a space.
+const WINDOW_EVENT_STYLES: &str = concat!(
+    "#{?#{&&:#{window_last_flag},#{!=:#{E:window-status-last-style},default}}, ",
+    "#{E:window-status-last-style},}",
+    "#{?#{&&:#{window_bell_flag},#{!=:#{E:window-status-bell-style},default}}, ",
+    "#{E:window-status-bell-style},",
+    "#{?#{&&:#{||:#{window_activity_flag},#{window_silence_flag}},",
+    "#{!=:#{E:window-status-activity-style},default}}, ",
+    "#{E:window-status-activity-style},}}"
+);
 
 /// A segment of the bar, or the free space.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,12 +93,28 @@ pub struct SessionsOptions {
     pub separator: Vec<u8>,
 }
 
+/// The options of the segments `windows` and `panes`: a list of tabs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabsOptions {
+    /// The style of a tab.
+    pub style: SegmentStyle,
+    /// The style of the current tab.
+    pub current_style: SegmentStyle,
+    /// The markup of the text of a tab. It is the default text, or `#{T:@bar-windows-format}` when
+    /// the option is set: tmux reads the option itself, so a `,` in it does not split the loop.
+    pub format: Vec<u8>,
+    /// The same for the current tab.
+    pub current_format: Vec<u8>,
+}
+
 /// All that `bar_line` needs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BarInput {
     pub words: Vec<BarWord>,
     pub style: SegmentStyle,
     pub sessions: SessionsOptions,
+    pub windows: TabsOptions,
+    pub panes: TabsOptions,
 }
 
 /// The text of a style option: the colours that are not the default, then the attributes.
@@ -190,6 +224,52 @@ fn push_sessions(out: &mut Vec<u8>, o: &SessionsOptions) {
     out.extend_from_slice(b"}} #[pop-default]#[default]");
 }
 
+/// The segment `windows` or `panes`: a loop over the tabs, as the status lines of tmux have it
+/// (`range=` makes a tab a click range). The tab that is the list has the markers for a list that
+/// is too wide and a focus on the current tab.
+fn push_tabs(out: &mut Vec<u8>, o: &TabsOptions, windows: bool, list: bool) {
+    let (open, range, events): (&[u8], &[u8], &str) = if windows {
+        (
+            b"#{W:",
+            b"range=window|#{window_index}",
+            WINDOW_EVENT_STYLES,
+        )
+    } else {
+        (b"#{P:", b"range=pane|#{pane_id}", "")
+    };
+    if list {
+        out.extend_from_slice(b"#[list=on]#[list=left-marker]<#[list=right-marker]>#[list=on]");
+    }
+    out.extend_from_slice(open);
+    for (current, style, format) in [
+        (false, &o.style, &o.format),
+        (true, &o.current_style, &o.current_format),
+    ] {
+        if current {
+            out.push(b',');
+        }
+        out.extend_from_slice(b"#[");
+        out.extend_from_slice(range);
+        if current && list {
+            out.extend_from_slice(b" list=focus");
+        }
+        out.push(b' ');
+        out.extend_from_slice(&in_loop(escape_style(&style.text)));
+        out.extend_from_slice(events.as_bytes());
+        out.extend_from_slice(b"]#[push-default]");
+        out.extend_from_slice(format);
+        out.extend_from_slice(if list {
+            b"#[pop-default]#[norange list=on default]"
+        } else {
+            b"#[pop-default]#[norange default]"
+        });
+    }
+    out.push(b'}');
+    if list {
+        out.extend_from_slice(b"#[nolist]");
+    }
+}
+
 /// The format line of the bar (the template for `status_draw_line`).
 pub fn bar_line(input: &BarInput) -> Vec<u8> {
     let mut out = Vec::new();
@@ -197,6 +277,7 @@ pub fn bar_line(input: &BarInput) -> Vec<u8> {
     push_style(&mut out, &input.style.text);
     let aligns: &[&[u8]] = &[b"left", b"centre", b"right"];
     let groups: Vec<&[BarWord]> = input.words.split(|&w| w == BarWord::Fill).take(3).collect();
+    let mut has_list = false;
     for (i, group) in groups.iter().enumerate() {
         // One group is on the left, two are left and right, three are left, centre and right.
         let align = match (groups.len(), i) {
@@ -207,9 +288,25 @@ pub fn bar_line(input: &BarInput) -> Vec<u8> {
         out.extend_from_slice(align);
         out.push(b']');
         for word in *group {
-            // The other segments are not drawn yet.
-            if *word == BarWord::Sessions {
-                push_sessions(&mut out, &input.sessions);
+            match word {
+                BarWord::Sessions => push_sessions(&mut out, &input.sessions),
+                // A bar has one list: the first of the two segments (format_draw has one list).
+                BarWord::Windows | BarWord::Panes => {
+                    let windows = *word == BarWord::Windows;
+                    let tabs = if windows {
+                        &input.windows
+                    } else {
+                        &input.panes
+                    };
+                    push_tabs(
+                        &mut out,
+                        tabs,
+                        windows,
+                        !std::mem::replace(&mut has_list, true),
+                    );
+                }
+                // The other segments are not drawn yet.
+                _ => {}
             }
         }
     }
@@ -245,6 +342,35 @@ unsafe fn prefix_held(c: *mut client) -> bool {
     unsafe {
         let name = server_client_get_key_table(c);
         libc::strcmp((*(*c).keytable).name, name) != 0
+    }
+}
+
+/// The options of `@bar-<kind>-*` (`kind` is `windows` or `panes`).
+unsafe fn tabs_options(
+    c: *mut client,
+    oo: &options,
+    kind: &str,
+    default_format: &str,
+) -> TabsOptions {
+    // The format is a reference when the option is set: tmux expands it itself.
+    let format = |name: &str| {
+        if options_get_user(oo, &format!("@bar-{kind}-{name}")).is_some() {
+            format!("#{{T:@bar-{kind}-{name}}}")
+        } else {
+            default_format.to_string()
+        }
+        .into_bytes()
+    };
+    let style = |name: &str, default: &str| {
+        let option = CString::new(format!("@bar-{kind}-{name}")).unwrap();
+        // SAFETY: the caller gives a valid client.
+        segment_style(&unsafe { option_style(c, oo, &option, default) })
+    };
+    TabsOptions {
+        style: style("style", DEFAULT_TAB_STYLE),
+        current_style: style("current-style", DEFAULT_CURRENT_TAB_STYLE),
+        format: format("format"),
+        current_format: format("current-format"),
     }
 }
 
@@ -290,6 +416,8 @@ pub unsafe fn bar_input(c: *mut client) -> Option<BarInput> {
                 separator: options_get_user(oo, "@bar-sessions-separator")
                     .map_or_else(|| b" ".to_vec(), <[u8]>::to_vec),
             },
+            windows: tabs_options(c, oo, "windows", DEFAULT_WINDOWS_FORMAT),
+            panes: tabs_options(c, oo, "panes", DEFAULT_PANES_FORMAT),
         })
     }
 }
@@ -353,6 +481,18 @@ mod tests {
                 bracket: false,
                 full_inactive: false,
                 separator: b" ".to_vec(),
+            },
+            windows: TabsOptions {
+                style: style("bg=#44475a,fg=#f8f8f2"),
+                current_style: style("bg=#6272a4,fg=#f8f8f2"),
+                format: DEFAULT_WINDOWS_FORMAT.as_bytes().to_vec(),
+                current_format: DEFAULT_WINDOWS_FORMAT.as_bytes().to_vec(),
+            },
+            panes: TabsOptions {
+                style: style("bg=#44475a,fg=#f8f8f2"),
+                current_style: style("bg=#6272a4,fg=#f8f8f2"),
+                format: DEFAULT_PANES_FORMAT.as_bytes().to_vec(),
+                current_format: DEFAULT_PANES_FORMAT.as_bytes().to_vec(),
             },
         }
     }
@@ -455,6 +595,67 @@ mod tests {
         sep.sessions.separator = b"#[x]%,}".to_vec();
         let line = bar_line(&sep);
         assert!(has(&line, b"##[x]%%%%%%%%#,#}"));
+    }
+
+    #[test]
+    fn windows_markup() {
+        let line = bar_line(&input(b"windows"));
+        assert!(has(&line, b"#{W:"));
+        assert!(has(&line, b"range=window|#{window_index}"));
+        // The styles are in the tabs, with the `#` and the `,` escaped for the loop.
+        assert!(has(
+            &line,
+            b"range=window|#{window_index} fg=##f8f8f2#,bg=##44475a"
+        ));
+        assert!(has(&line, b"list=focus fg=##f8f8f2#,bg=##6272a4"));
+        assert!(has(&line, b" #I #W#{?window_flags,#{window_flags},} "));
+        assert!(has(&line, b"window-status-bell-style"));
+        assert!(has(&line, b"#[list=left-marker]<#[list=right-marker]>"));
+        assert!(!has(&line, b"window-status-format"));
+        assert!(!has(&line, b"window-status-separator"));
+    }
+
+    #[test]
+    fn set_format_is_a_reference() {
+        let mut tabs = input(b"windows panes");
+        tabs.windows.format = b"#{T:@bar-windows-format}".to_vec();
+        tabs.panes.current_format = b"#{T:@bar-panes-current-format}".to_vec();
+        let line = bar_line(&tabs);
+        assert!(has(
+            &line,
+            b"#[push-default]#{T:@bar-windows-format}#[pop-default]"
+        ));
+        assert!(has(
+            &line,
+            b"#[push-default]#{T:@bar-panes-current-format}#[pop-default]"
+        ));
+    }
+
+    #[test]
+    fn panes_markup() {
+        let line = bar_line(&input(b"panes"));
+        assert!(has(&line, b"#{P:"));
+        assert!(has(&line, b"range=pane|#{pane_id}"));
+        assert!(has(&line, b" #P:[#T]#{?pane_flags,#{pane_flags}, } "));
+        assert!(has(&line, b"list=focus"));
+        assert!(!has(&line, b"#{W:"));
+        assert!(!has(&line, b"window-status-bell-style"));
+    }
+
+    #[test]
+    fn only_first_tab_segment_is_the_list() {
+        let count = |line: &[u8], needle: &[u8]| {
+            line.windows(needle.len()).filter(|w| *w == needle).count()
+        };
+        let line = bar_line(&input(b"windows panes"));
+        assert_eq!(count(&line, b"list=focus"), 1);
+        assert_eq!(count(&line, b"list=left-marker"), 1);
+        assert!(find(&line, b"list=focus") < find(&line, b"#{P:"));
+        let line = bar_line(&input(b"panes windows"));
+        assert!(find(&line, b"list=focus") < find(&line, b"#{W:"));
+        // Two segments of the same kind: only the first is the list.
+        let line = bar_line(&input(b"windows windows"));
+        assert_eq!(count(&line, b"list=focus"), 1);
     }
 
     #[test]
