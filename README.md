@@ -55,9 +55,23 @@ what tmux 3.8 does. Only `display-message -a` lists two more formats.
 
 - **The sidebar.** `prefix a` (the command `toggle-agents`) shows a column on
   the left. It lists the agents of all sessions, windows and panes of the
-  server. Each agent has a coloured dot, its name, its state, and its place
-  (`session:window.pane`). The windows are narrower while the sidebar shows.
-  The status line keeps the full width.
+  server. Each agent has two rows. The first has a coloured icon, the name of
+  the session in bold, the name of the agent dimmed, and its state at the
+  right. The second has the name of the window, and where the agent works:
+  the git branch of its working directory if that is in a git work tree, else
+  the directory in a short form. In the short form `~` is the home directory
+  and each directory but the last is its first letter, for example
+  `~/P/W/j/workDir`. retmux reads the branch from `.git/HEAD` once a second,
+  with no git program. A text that does not fit gets an ellipsis (`…`): the
+  end of a name or a branch, the start of a path. The windows are narrower
+  while the sidebar shows. The status line keeps the full width.
+- **Icons.** The icon is a dot (`●`) for each state, and its colour tells the
+  state. `set -g @agents-icons nerd` gives each state its own icon from a
+  [Nerd Font](https://www.nerdfonts.com/): a spinner (working), an
+  exclamation mark in a circle (blocked), a check mark in a circle (done) and
+  an empty circle (idle). The terminal must use a Nerd Font. Any other value
+  of `@agents-icons` is `dot`. `@agents-icon-working`, `-blocked`, `-done`
+  and `-idle` replace the icon of one state with a text of at most two cells.
 - **Keys.** When the sidebar opens, it has the focus. `Up`/`k` and `Down`/`j`
   move the selection. `Enter` goes to the selected agent (`switch-client`),
   `Escape` gives the focus back to the pane, and `q` closes the sidebar.
@@ -71,7 +85,7 @@ what tmux 3.8 does. Only `display-message -a` lists two more formats.
   in herdr: its rows have the colours of `message-style` (the colours that
   your theme gives to messages), or of `@agents-current-style` if you set it
   (a style, for example `bg=#6272a4`). The sidebar does not need the focus
-  for this. A pane that runs no agent marks no row. The dots have the tmux
+  for this. A pane that runs no agent marks no row. The icons have the tmux
   theme colours `themeyellow` (working), `themered` (blocked), `themegreen`
   (done) and `themelightgrey` (idle); `@agents-colour-working`, `-blocked`,
   `-done` and `-idle` change them. The border of the sidebar has the colours
@@ -157,6 +171,7 @@ An example `~/.config/retmux/retmux.conf`:
 
 ```text
 set -g @agents-width 36                 # the most columns of the sidebar
+set -g @agents-icons nerd                # Nerd Font icons, or @agents-icon-STATE text
 set -g @agents-names 'my-agent'         # more program names of agents
 set -g @agents-notify system            # notify-send from the server
 set -g @agents-current-style 'bg=#6272a4,fg=#f8f8f2'  # the mark of the current agent
