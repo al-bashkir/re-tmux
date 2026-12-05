@@ -5,9 +5,9 @@
 // only shows the stored value.
 use std::{
     ffi::OsStr,
-    fs::{self, File},
+    fs::{self, OpenOptions},
     io::Read,
-    os::unix::ffi::OsStrExt,
+    os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
     path::Path,
 };
 
@@ -81,14 +81,19 @@ pub fn branch_of_head(head: &[u8]) -> Option<Vec<u8>> {
     (head.len() >= 7 && head.iter().all(u8::is_ascii_hexdigit)).then(|| head[..7].to_vec())
 }
 
-/// At most `READ_MAX` bytes of a file, None if it cannot be read.
+/// At most `READ_MAX` bytes of a regular file, None if it cannot be read. The open does not wait
+/// (a FIFO would block the server), and only a regular file is read.
 fn read_start(path: &Path) -> Option<Vec<u8>> {
-    let mut bytes = Vec::new();
-    File::open(path)
-        .ok()?
-        .take(READ_MAX)
-        .read_to_end(&mut bytes)
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
         .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(READ_MAX).read_to_end(&mut bytes).ok()?;
     Some(bytes)
 }
 
@@ -238,6 +243,21 @@ mod tests {
 
     fn branch_in(dir: &Path) -> Option<String> {
         git_branch(dir).map(|b| String::from_utf8(b).unwrap())
+    }
+
+    #[test]
+    fn a_head_that_is_not_a_regular_file_is_not_read() {
+        // A FIFO would block an open for reading, and the server with it.
+        let t = Temp::new("fifo");
+        fs::create_dir_all(t.0.join(".git")).unwrap();
+        let fifo = std::ffi::CString::new(t.0.join(".git/HEAD").as_os_str().as_bytes());
+        // SAFETY: the path is a valid C string.
+        assert_eq!(unsafe { libc::mkfifo(fifo.unwrap().as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dir = t.0.clone();
+        std::thread::spawn(move || tx.send(git_branch(&dir)));
+        let got = rx.recv_timeout(std::time::Duration::from_secs(2));
+        assert_eq!(got, Ok(None), "git_branch waited on the FIFO");
     }
 
     #[test]
