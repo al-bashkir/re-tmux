@@ -72,6 +72,8 @@ pub enum BarWord {
     Hg,
     Fossil,
     Terraform,
+    KubernetesContext,
+    Krbtgt,
     /// A command segment of the user (`@bar-plugin-<name>-command`): see `bar_plugin.rs`. The name
     /// is next to the word in the list of `bar_words_named`.
     Plugin,
@@ -107,7 +109,12 @@ impl BarWord {
     pub fn is_tool(self) -> bool {
         matches!(
             self,
-            BarWord::Git | BarWord::Hg | BarWord::Fossil | BarWord::Terraform
+            BarWord::Git
+                | BarWord::Hg
+                | BarWord::Fossil
+                | BarWord::Terraform
+                | BarWord::KubernetesContext
+                | BarWord::Krbtgt
         )
     }
 }
@@ -154,6 +161,8 @@ pub fn bar_words_named(text: &[u8], is_command: impl Fn(&[u8]) -> bool) -> Vec<(
             b"hg" => BarWord::Hg,
             b"fossil" => BarWord::Fossil,
             b"terraform" => BarWord::Terraform,
+            b"kubernetes-context" => BarWord::KubernetesContext,
+            b"krbtgt" => BarWord::Krbtgt,
             b"fill" if fills < 2 => {
                 fills += 1;
                 BarWord::Fill
@@ -1368,6 +1377,8 @@ mod tests {
             (&b"hg"[..], BarWord::Hg),
             (b"fossil", BarWord::Fossil),
             (b"terraform", BarWord::Terraform),
+            (b"kubernetes-context", BarWord::KubernetesContext),
+            (b"krbtgt", BarWord::Krbtgt),
         ] {
             assert_eq!(bar_words(name), [word]);
             assert!(word.is_tool() && word.is_data());
