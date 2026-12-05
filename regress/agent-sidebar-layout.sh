@@ -6,7 +6,10 @@
 # (the icon row); with 2, or when it is unset, two rows (the icon row, then the window and the
 # place); with 3 the first row is the same, the second has the window name and the third the git
 # branch or the short path. A click on any row of an entry goes to that agent, whatever the number
-# of rows.
+# of rows. When not all agents fit, the border column below the title is a scroll bar: an up arrow
+# when agents are above the page, a down arrow when agents are below it, and a thumb between them
+# that moves down with the page (at the top on the first page, at the bottom on the last one). The
+# border is plain when all agents fit.
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -145,6 +148,53 @@ for v in 2 4 x; do
 		'is_row 3 "^  github · feat/new-conf  *│" && is_row 5 "^  work · ~/P/W/j/workDir  *│"'
 done
 $TMUX set -gu @agents-rows || fail "set failed"
+
+# The scroll bar: it shows in the border column below the title when not all agents fit. Four more
+# agents (six in all) and a client of 10 rows (a title and 8 rows of entries, the status line):
+# 4 entries fit with two rows each, 8 with one row, 2 with three rows.
+for i in 2 3 4 5; do
+	$TMUX neww -d -t Personal -n w$i "$D/claude" || fail "neww failed"
+	$TMUX send-keys -t%$i hello Enter
+	wait_until "the pane %$i did not become an agent" '[ -n "$(state %'$i')" ]'
+done
+$TMUX2 resize-window -t0 -y 10 || fail "resize-window failed"
+# bar: the border column of the 8 rows below the title, as one string.
+bar() { screen | sed -n 2,9p | LC_ALL=C.UTF-8 sed 's/^.\{29\}\(.\).*/\1/' | tr -d '\n'; }
+wait_bar() {
+	want=$1
+	wait_until "the scroll bar is '$(bar)', not '$want'" '[ "$(bar)" = "$want" ]'
+}
+key() { $TMUX2 send-keys "$@"; }
+# Focus the sidebar (a prefix a): the selection (the cursor is in reverse video) is the first agent.
+key C-b a
+wait_until "the sidebar has no focus" '$TMUX2 capture-pane -ep -t0 | grep -q "$(printf "\033\[7m")"'
+# The title row keeps the plain border.
+is_row 1 "^ Agents  *│" || fail "the title row has no plain border"
+# First page: no up arrow, the thumb at the top, a down arrow.
+wait_bar "│┃┃┃┃││▼"
+# The selection moves down: the page scrolls when the selection is past it.
+key j j j
+wait_bar "│┃┃┃┃││▼"
+key j
+wait_bar "▲│┃┃┃┃│▼"
+# Last page: an up arrow, the thumb at the bottom, no down arrow.
+key j
+wait_bar "▲││┃┃┃┃│"
+key k
+wait_bar "▲│┃┃┃┃│▼"
+# One row for each agent: all six fit, the border is plain.
+$TMUX set -g @agents-rows 1 || fail "set failed"
+wait_bar "││││││││"
+has_row "[▲▼┃]" && fail "a scroll bar sign shows when all agents fit"
+# Three rows: two agents fit, the selection is the fifth.
+$TMUX set -g @agents-rows 3 || fail "set failed"
+wait_bar "▲│││┃┃│▼"
+key j
+wait_bar "▲││││┃┃│"
+$TMUX set -gu @agents-rows || fail "set failed"
+# A bigger client: all fit again.
+$TMUX2 resize-window -t0 -y 24 || fail "resize-window failed"
+wait_until "the scroll bar stays" '! has_row "[▲▼┃]"'
 
 cleanup
 exit 0

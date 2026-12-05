@@ -631,6 +631,40 @@ unsafe fn border_cell(c: *mut client) -> grid_cell {
     }
 }
 
+/// The characters of the scroll bar in the `track` cells of the border column below the title,
+/// for a list of `len` entries of which `page` show from the entry `first`. The bar only shows
+/// when not all entries fit; else it is the plain border. The first cell has an up arrow when
+/// entries are above, the last one a down arrow when entries are below, the cells between them
+/// a thumb as long as the page is of the list. The thumb of the first page is at the top and the
+/// one of the last page at the bottom. A track of less than 3 cells has the arrows only (the down
+/// arrow wins in a track of one cell).
+fn scrollbar(len: usize, first: usize, page: usize, track: usize) -> Vec<char> {
+    let mut bar = vec!['│'; track];
+    if len <= page || track == 0 {
+        return bar;
+    }
+    let above = first > 0;
+    let below = first + page < len;
+    if above {
+        bar[0] = '▲';
+    }
+    if below {
+        bar[track - 1] = '▼';
+    }
+    if track >= 3 {
+        let inner = track - 2;
+        let round = |n: usize| (n * inner + len / 2) / len;
+        let size = round(page).clamp(1, inner);
+        let start = if below {
+            round(first).min(inner - size)
+        } else {
+            inner - size
+        };
+        bar[1 + start..1 + start + size].fill('┃');
+    }
+    bar
+}
+
 /// Draw the sidebar of the client in `rows` rows of the tty from row `top`. The rows are the
 /// window area, so a popup over the sidebar stays on top.
 pub unsafe fn agent_sidebar_draw(c: *mut client, top: u32, rows: u32) {
@@ -684,6 +718,17 @@ pub unsafe fn agent_sidebar_draw(c: *mut client, top: u32, rows: u32) {
         screen_write_cursormove(&raw mut ctx, w as i32 - 1, 0, 0);
         let border = border_cell(c);
         screen_write_vline(&raw mut ctx, rows, 0, 0, &raw const border);
+        // The scroll bar replaces the border below the title when not all agents fit.
+        if entries.len() > page {
+            let mut gc = border;
+            for (y, ch) in scrollbar(entries.len(), first, page, rows as usize - 1)
+                .into_iter()
+                .enumerate()
+            {
+                screen_write_cursormove(&raw mut ctx, w as i32 - 1, y as i32 + 1, 0);
+                put_char(&raw mut ctx, &mut gc, ch);
+            }
+        }
         screen_write_stop(&raw mut ctx);
 
         for y in 0..rows {
@@ -1781,5 +1826,105 @@ mod tests {
         // With one row an entry that was on the second row of the page is on the first one now.
         assert_eq!(entry_at_row(1, 7, 1, 9, 10), Some(4));
         assert_eq!(entry_at_row(6, 7, 1, 9, 10), Some(9));
+    }
+
+    #[test]
+    fn the_characters_of_the_scroll_bar_are_one_cell_wide() {
+        for ch in ['▲', '▼', '┃', '│'] {
+            assert_eq!(char_width(ch), 1, "{ch}");
+        }
+    }
+
+    /// The scroll bar as a string.
+    fn bar(len: usize, first: usize, page: usize, track: usize) -> String {
+        scrollbar(len, first, page, track).into_iter().collect()
+    }
+
+    #[test]
+    fn the_scroll_bar_is_plain_when_all_agents_fit() {
+        assert_eq!(bar(5, 0, 5, 6), "││││││");
+        assert_eq!(bar(3, 0, 5, 4), "││││");
+        assert_eq!(bar(0, 0, 5, 3), "│││");
+    }
+
+    #[test]
+    fn the_first_page_has_no_up_arrow_and_the_thumb_at_the_top() {
+        assert_eq!(bar(10, 0, 5, 7), "│┃┃┃││▼");
+        assert_eq!(bar(100, 0, 10, 12), "│┃│││││││││▼");
+    }
+
+    #[test]
+    fn the_last_page_has_no_down_arrow_and_the_thumb_at_the_bottom() {
+        assert_eq!(bar(10, 5, 5, 7), "▲││┃┃┃│");
+        assert_eq!(bar(100, 90, 10, 12), "▲│││││││││┃│");
+        // The thumb of the last page touches the bottom for each size of the list.
+        for len in 4..60 {
+            for page in 1..len {
+                for track in 3..30 {
+                    let b = scrollbar(len, len - page, page, track);
+                    assert_eq!(b[track - 1], '│');
+                    assert_eq!(b[track - 2], '┃', "{len} {page} {track}: {b:?}");
+                    assert_eq!(
+                        scrollbar(len, 0, page, track)[1],
+                        '┃',
+                        "{len} {page} {track}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_middle_page_has_both_arrows() {
+        assert_eq!(bar(10, 3, 5, 7), "▲││┃┃┃▼");
+        assert_eq!(bar(10, 1, 5, 7), "▲│┃┃┃│▼");
+    }
+
+    #[test]
+    fn the_thumb_has_one_cell_in_a_list_that_is_much_longer_than_the_track() {
+        assert_eq!(bar(1000, 500, 5, 8), "▲│││┃││▼");
+        for first in 0..=995 {
+            let thumb = scrollbar(1000, first, 5, 8)
+                .iter()
+                .filter(|&&c| c == '┃')
+                .count();
+            assert_eq!(thumb, 1, "{first}");
+        }
+    }
+
+    #[test]
+    fn a_track_of_one_or_two_cells_has_only_the_arrows() {
+        assert_eq!(bar(10, 0, 5, 1), "▼");
+        assert_eq!(bar(10, 3, 5, 1), "▼");
+        assert_eq!(bar(10, 5, 5, 1), "▲");
+        assert_eq!(bar(10, 0, 5, 2), "│▼");
+        assert_eq!(bar(10, 3, 5, 2), "▲▼");
+        assert_eq!(bar(10, 5, 5, 2), "▲│");
+        assert_eq!(bar(10, 0, 5, 0), "");
+        // The smallest track with a thumb.
+        assert_eq!(bar(10, 3, 5, 3), "▲┃▼");
+    }
+
+    #[test]
+    fn the_thumb_stays_in_the_inner_track_and_moves_down_with_the_page() {
+        for len in 2..40 {
+            for page in 0..len {
+                for track in 0..20 {
+                    let mut last_start = 0;
+                    for first in 0..=len - page {
+                        let b = scrollbar(len, first, page, track);
+                        assert_eq!(b.len(), track);
+                        if track >= 3 {
+                            let thumb: Vec<usize> = (0..track).filter(|&i| b[i] == '┃').collect();
+                            assert!(!thumb.is_empty(), "{len} {page} {track} {first}");
+                            assert!(thumb[0] >= 1 && thumb[thumb.len() - 1] <= track - 2);
+                            assert!(thumb.windows(2).all(|w| w[1] == w[0] + 1));
+                            assert!(thumb[0] >= last_start);
+                            last_start = thumb[0];
+                        }
+                    }
+                }
+            }
+        }
     }
 }
