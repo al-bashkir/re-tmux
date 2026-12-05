@@ -297,7 +297,7 @@ pub unsafe fn key_bindings_add(
             "{}: {:#x} {} = {}",
             "key_bindings_add",
             (*bd).key,
-            _s(key_string_lookup_key((*bd).key, 1)),
+            _b(&key_string_lookup_key((*bd).key, 1)),
             _s(s),
         );
         free_(s);
@@ -319,7 +319,7 @@ pub unsafe fn key_bindings_remove(name: *const u8, key: key_code) {
             "{}: {:#x} {}",
             "key_bindings_remove",
             (*bd).key,
-            _s(key_string_lookup_key((*bd).key, 1)),
+            _b(&key_string_lookup_key((*bd).key, 1)),
         );
 
         rb_remove(&raw mut (*table.as_ptr()).key_bindings, bd);

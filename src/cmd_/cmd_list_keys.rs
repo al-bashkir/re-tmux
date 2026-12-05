@@ -51,7 +51,7 @@ unsafe fn cmd_list_keys_get_prefix(args: *mut args) -> String {
         if prefix == KEYC_NONE {
             return String::new();
         }
-        cstr_to_str(key_string_lookup_key(prefix, 0)).into_owned()
+        String::from_utf8_lossy(&key_string_lookup_key(prefix, 0)).into_owned()
     }
 }
 
@@ -60,11 +60,7 @@ unsafe fn cmd_list_keys_get_width(l: &[*mut key_binding]) -> u32 {
     // SAFETY: the bindings in the list are valid.
     unsafe {
         l.iter()
-            .map(|&bd| {
-                utf8_cstrwidth(
-                    CStr::from_ptr(key_string_lookup_key((*bd).key, 0).cast()).to_bytes(),
-                )
-            })
+            .map(|&bd| utf8_cstrwidth(&key_string_lookup_key((*bd).key, 0)))
             .max()
             .unwrap_or(0)
     }
@@ -137,7 +133,7 @@ unsafe fn cmd_list_keys_format_add_key_binding(
             ft,
             "key_string",
             "{}",
-            _s(key_string_lookup_key((*bd).key, 0))
+            _b(&key_string_lookup_key((*bd).key, 0))
         );
 
         let s = cmd_list_print(

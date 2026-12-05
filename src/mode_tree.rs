@@ -315,7 +315,7 @@ unsafe fn mode_tree_build_lines(mtd: *mut mode_tree_data, mtl: *mut mode_tree_li
                 (*mti).key = KEYC_NONE;
             }
             if (*mti).key != KEYC_NONE {
-                (*mti).keystr = xstrdup(key_string_lookup_key((*mti).key, 0)).as_ptr();
+                (*mti).keystr = xstrdup_bytes(&key_string_lookup_key((*mti).key, 0)).as_ptr();
                 (*mti).keylen = strlen((*mti).keystr);
             } else {
                 (*mti).keystr = null_mut();

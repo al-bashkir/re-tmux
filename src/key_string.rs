@@ -11,10 +11,11 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::libc::{memcpy, snprintf, sscanf_hex, sscanf_user, wcrtomb};
+#![forbid(unsafe_code)]
+
+use crate::libc::{sscanf_hex, sscanf_user, wcrtomb};
 use crate::*;
 
-unsafe impl Sync for key_string_table_entry {}
 #[repr(C)]
 #[derive(Copy, Clone)]
 struct key_string_table_entry {
@@ -511,217 +512,118 @@ pub fn key_string_lookup_string(string: &[u8]) -> key_code {
     key | modifiers
 }
 
-/// Convert a key code into string format, with prefix if necessary.
-pub unsafe fn key_string_lookup_key(mut key: key_code, with_flags: i32) -> *const u8 {
-    let sizeof_out: usize = 64;
-    static mut OUT: [u8; 64] = [0; 64];
-    unsafe {
-        let saved = key;
-        // "User1000" and the NUL need 9 bytes (C has 8 and cuts User1000).
-        let sizeof_tmp: usize = 16;
-        let mut tmp: [u8; 16] = [0; 16];
-        let s: *const u8;
-
-        OUT[0] = b'\0';
-
-        'out: {
-            'append: {
-                // Literal keys are themselves.
-                if key & KEYC_LITERAL != 0 {
-                    snprintf(
-                        (&raw mut OUT).cast(),
-                        sizeof_out,
-                        c"%c".as_ptr(),
-                        (key & 0xff) as i32,
-                    );
-                    break 'out;
-                }
-
-                // Fill in the modifiers.
-                if key & KEYC_CTRL != 0 {
-                    strlcat(&raw mut OUT as *mut u8, c!("C-"), sizeof_out);
-                }
-                if key & KEYC_META != 0 {
-                    strlcat(&raw mut OUT as *mut u8, c!("M-"), sizeof_out);
-                }
-                if key & KEYC_SHIFT != 0 {
-                    strlcat(&raw mut OUT as *mut u8, c!("S-"), sizeof_out);
-                }
-                key &= KEYC_MASK_KEY;
-
-                // Handle no key.
-                if key == KEYC_NONE {
-                    s = c!("None");
-                    break 'append;
-                }
-
-                // Handle special keys.
-                if key == KEYC_UNKNOWN {
-                    s = c!("Unknown");
-                    break 'append;
-                }
-                if key == keyc::KEYC_ANY as u64 {
-                    s = c!("Any");
-                    break 'append;
-                }
-                if key == keyc::KEYC_FOCUS_IN as u64 {
-                    s = c!("FocusIn");
-                    break 'append;
-                }
-                if key == keyc::KEYC_FOCUS_OUT as u64 {
-                    s = c!("FocusOut");
-                    break 'append;
-                }
-                if key == keyc::KEYC_PASTE_START as u64 {
-                    s = c!("PasteStart");
-                    break 'append;
-                }
-                if key == keyc::KEYC_PASTE_END as u64 {
-                    s = c!("PasteEnd");
-                    break 'append;
-                }
-                if key == keyc::KEYC_REPORT_DARK_THEME as u64 {
-                    s = c!("ReportDarkTheme");
-                    break 'append;
-                }
-                if key == keyc::KEYC_REPORT_LIGHT_THEME as u64 {
-                    s = c!("ReportLightTheme");
-                    break 'append;
-                }
-                if key == keyc::KEYC_MOUSE as u64 {
-                    s = c!("Mouse");
-                    break 'append;
-                }
-                if key == keyc::KEYC_DRAGGING as u64 {
-                    s = c!("Dragging");
-                    break 'append;
-                }
-                if key == KEYC_MOUSEMOVE_PANE {
-                    s = c!("MouseMovePane");
-                    break 'append;
-                }
-                if key == KEYC_MOUSEMOVE_STATUS {
-                    s = c!("MouseMoveStatus");
-                    break 'append;
-                }
-                if key == KEYC_MOUSEMOVE_STATUS_LEFT {
-                    s = c!("MouseMoveStatusLeft");
-                    break 'append;
-                }
-                if key == KEYC_MOUSEMOVE_STATUS_RIGHT {
-                    s = c!("MouseMoveStatusRight");
-                    break 'append;
-                }
-                if key == KEYC_MOUSEMOVE_BORDER {
-                    s = c!("MouseMoveBorder");
-                    break 'append;
-                }
-                if KEYC_IS_USER(key) {
-                    snprintf(
-                        (&raw mut tmp).cast(),
-                        sizeof_tmp,
-                        c"User%u".as_ptr(),
-                        (key - KEYC_USER) as u32,
-                    );
-                    strlcat(
-                        &raw mut OUT as *mut u8,
-                        &raw const tmp as *const u8,
-                        sizeof_out,
-                    );
-                    break 'out;
-                }
-
-                // Try the key against the string table.
-                if let Some(i) = KEY_STRING_TABLE
-                    .iter()
-                    .position(|e| key == e.key & KEYC_MASK_KEY)
-                {
-                    strlcat_(
-                        &raw mut OUT as *mut u8,
-                        KEY_STRING_TABLE[i].string,
-                        sizeof_out,
-                    );
-                    break 'out;
-                }
-
-                // Is this a Unicode key?
-                if KEYC_IS_UNICODE(key) {
-                    let ud = utf8_to_data(key as u32);
-                    let off = strlen(&raw const OUT as *const u8);
-                    memcpy(
-                        &raw mut OUT[off] as *mut c_void,
-                        &raw const ud.data as *const c_void,
-                        ud.size as usize,
-                    );
-                    OUT[off + ud.size as usize] = b'\0';
-                    break 'out;
-                }
-
-                // Invalid keys are errors.
-                if key > 255 {
-                    snprintf(
-                        (&raw mut OUT).cast(),
-                        sizeof_out,
-                        c"Invalid#%llx".as_ptr(),
-                        saved,
-                    );
-                    break 'out;
-                }
-
-                // Printable ASCII keys.
-                if key > 32 && key <= 126 {
-                    tmp[0] = key as u8;
-                    tmp[1] = b'\0';
-                } else if key == 127 {
-                    _ = xsnprintf_!(&raw mut tmp as _, sizeof_tmp, "C-?");
-                } else if key >= 128 {
-                    _ = xsnprintf_!(&raw mut tmp as _, sizeof_tmp, "\\{:o}", key,);
-                }
-
-                strlcat(
-                    &raw mut OUT as *mut u8,
-                    &raw const tmp as *const u8,
-                    sizeof_out,
-                );
-                break 'out;
-            }
-            // append:
-            strlcat(&raw mut OUT as *mut u8, s, sizeof_out);
-        }
-        // out:
-        if with_flags != 0 && (saved & KEYC_MASK_FLAGS) != 0 {
-            strlcat(&raw mut OUT as *mut u8, c!("["), sizeof_out);
-            if saved & KEYC_LITERAL != 0 {
-                strlcat(&raw mut OUT as *mut u8, c!("L"), sizeof_out);
-            }
-            if saved & KEYC_KEYPAD != 0 {
-                strlcat(&raw mut OUT as *mut u8, c!("K"), sizeof_out);
-            }
-            if saved & KEYC_CURSOR != 0 {
-                strlcat(&raw mut OUT as *mut u8, c!("C"), sizeof_out);
-            }
-            if saved & KEYC_IMPLIED_META != 0 {
-                strlcat(&raw mut OUT as *mut u8, c!("I"), sizeof_out);
-            }
-            if saved & KEYC_BUILD_MODIFIERS != 0 {
-                strlcat(&raw mut OUT as *mut u8, c!("B"), sizeof_out);
-            }
-            if saved & KEYC_SENT != 0 {
-                strlcat(&raw mut OUT as *mut u8, c!("S"), sizeof_out);
-            }
-            strlcat(&raw mut OUT as *mut u8, c!("]"), sizeof_out);
-        }
-        &raw const OUT as *const u8
-    }
+/// The name of a special key (not a character, not in the table), if it is one.
+fn key_string_special_name(key: key_code) -> Option<&'static str> {
+    let names = [
+        (KEYC_NONE, "None"),
+        (KEYC_UNKNOWN, "Unknown"),
+        (keyc::KEYC_ANY as u64, "Any"),
+        (keyc::KEYC_FOCUS_IN as u64, "FocusIn"),
+        (keyc::KEYC_FOCUS_OUT as u64, "FocusOut"),
+        (keyc::KEYC_PASTE_START as u64, "PasteStart"),
+        (keyc::KEYC_PASTE_END as u64, "PasteEnd"),
+        (keyc::KEYC_REPORT_DARK_THEME as u64, "ReportDarkTheme"),
+        (keyc::KEYC_REPORT_LIGHT_THEME as u64, "ReportLightTheme"),
+        (keyc::KEYC_MOUSE as u64, "Mouse"),
+        (keyc::KEYC_DRAGGING as u64, "Dragging"),
+        (KEYC_MOUSEMOVE_PANE, "MouseMovePane"),
+        (KEYC_MOUSEMOVE_STATUS, "MouseMoveStatus"),
+        (KEYC_MOUSEMOVE_STATUS_LEFT, "MouseMoveStatusLeft"),
+        (KEYC_MOUSEMOVE_STATUS_RIGHT, "MouseMoveStatusRight"),
+        (KEYC_MOUSEMOVE_BORDER, "MouseMoveBorder"),
+    ];
+    names.iter().find(|(k, _)| *k == key).map(|(_, name)| *name)
 }
 
-/// The tests that call `key_string_lookup_key` share its static buffer: hold
-/// this lock while a test runs.
-#[cfg(test)]
-pub(crate) fn lookup_key_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+/// Convert a key code into string format, with prefix if necessary. With `with_flags`, the flags
+/// of the key follow the name in brackets.
+pub fn key_string_lookup_key(mut key: key_code, with_flags: i32) -> Vec<u8> {
+    let saved = key;
+    let mut out: Vec<u8> = Vec::new();
+
+    'out: {
+        // Literal keys are themselves. A NUL byte is an empty name: C wrote it into a buffer
+        // that it read as a string.
+        if key & KEYC_LITERAL != 0 {
+            if key & 0xff != 0 {
+                out.push((key & 0xff) as u8);
+            }
+            break 'out;
+        }
+
+        // Fill in the modifiers.
+        if key & KEYC_CTRL != 0 {
+            out.extend_from_slice(b"C-");
+        }
+        if key & KEYC_META != 0 {
+            out.extend_from_slice(b"M-");
+        }
+        if key & KEYC_SHIFT != 0 {
+            out.extend_from_slice(b"S-");
+        }
+        key &= KEYC_MASK_KEY;
+
+        // Handle special keys.
+        if let Some(name) = key_string_special_name(key) {
+            out.extend_from_slice(name.as_bytes());
+            break 'out;
+        }
+        if KEYC_IS_USER(key) {
+            out.extend_from_slice(format!("User{}", (key - KEYC_USER) as u32).as_bytes());
+            break 'out;
+        }
+
+        // Try the key against the string table.
+        if let Some(entry) = KEY_STRING_TABLE
+            .iter()
+            .find(|e| key == e.key & KEYC_MASK_KEY)
+        {
+            out.extend_from_slice(entry.string.as_bytes());
+            break 'out;
+        }
+
+        // Is this a Unicode key?
+        if KEYC_IS_UNICODE(key) {
+            let ud = utf8_to_data(key as u32);
+            out.extend_from_slice(until_nul(ud.initialized_slice()));
+            break 'out;
+        }
+
+        // Invalid keys are errors. The text starts at the start of the buffer: the modifiers
+        // above are lost.
+        if key > 255 {
+            out.clear();
+            out.extend_from_slice(format!("Invalid#{saved:x}").as_bytes());
+            break 'out;
+        }
+
+        // Printable ASCII keys.
+        if key > 32 && key <= 126 {
+            out.push(key as u8);
+        } else if key == 127 {
+            out.extend_from_slice(b"C-?");
+        } else if key >= 128 {
+            out.extend_from_slice(format!("\\{key:o}").as_bytes());
+        }
+    }
+
+    if with_flags != 0 && (saved & KEYC_MASK_FLAGS) != 0 {
+        out.push(b'[');
+        for (flag, letter) in [
+            (KEYC_LITERAL, b'L'),
+            (KEYC_KEYPAD, b'K'),
+            (KEYC_CURSOR, b'C'),
+            (KEYC_IMPLIED_META, b'I'),
+            (KEYC_BUILD_MODIFIERS, b'B'),
+            (KEYC_SENT, b'S'),
+        ] {
+            if saved & flag != 0 {
+                out.push(letter);
+            }
+        }
+        out.push(b']');
+    }
+    out
 }
 
 #[cfg(test)]
@@ -769,14 +671,11 @@ mod tests {
     }
 
     fn name(key: key_code, with_flags: i32) -> String {
-        // SAFETY: the result is a NUL terminated string in a static buffer, which the
-        // lock protects and which is copied before the lock is dropped.
-        unsafe { cstr_to_str(key_string_lookup_key(key, with_flags)).into_owned() }
+        String::from_utf8_lossy(&key_string_lookup_key(key, with_flags)).into_owned()
     }
 
     #[test]
     fn every_table_entry_round_trips() {
-        let _lock = lookup_key_lock();
         for e in &KEY_STRING_TABLE {
             let key = parse(e.string);
             assert_eq!(key, e.key & !KEYC_IMPLIED_META, "parse {}", e.string);
@@ -792,7 +691,6 @@ mod tests {
 
     #[test]
     fn mouse_keys_built_by_bitshift() {
-        let _lock = lookup_key_lock();
         let mut n = 0;
         for (loc_name, loc) in LOCATIONS {
             for (type_name, t) in MOUSE_TYPES {
@@ -837,7 +735,6 @@ mod tests {
 
     #[test]
     fn mouse_move_and_state_keys_have_names() {
-        let _lock = lookup_key_lock();
         for (s, loc) in [
             ("MouseMovePane", 0u64),
             ("MouseMoveStatus", 1),
@@ -871,7 +768,6 @@ mod tests {
 
     #[test]
     fn user_keys() {
-        let _lock = lookup_key_lock();
         for n in 0..=1000u64 {
             let s = format!("User{n}");
             assert_eq!(parse(&s), (1u64 << 32) + n, "parse {s}");
@@ -883,13 +779,7 @@ mod tests {
 
     #[test]
     fn unicode_and_ascii_keys() {
-        let _lock = lookup_key_lock();
-        // SAFETY: both locale names are NUL-terminated.
-        unsafe {
-            if crate::libc::setlocale(crate::libc::LC_CTYPE, c!("C.UTF-8")).is_null() {
-                crate::libc::setlocale(crate::libc::LC_CTYPE, c!("en_US.UTF-8"));
-            }
-        }
+        crate::libc::set_utf8_locale();
         for (s, key) in [("a", 0x61u64), ("~", 0x7e)] {
             assert_eq!(parse(s), key, "parse {s}");
             assert_eq!(name(key, 0), s);
@@ -1092,16 +982,7 @@ mod tests {
     }
 
     // The bytes of the name: a literal key can be a byte that is not UTF-8.
-    fn name_bytes(key: key_code, with_flags: i32) -> Vec<u8> {
-        let _lock = lookup_key_lock();
-        // SAFETY: the result is a NUL terminated string in a static buffer, which the lock
-        // protects and which is copied before the lock is dropped.
-        unsafe {
-            CStr::from_ptr(key_string_lookup_key(key, with_flags).cast())
-                .to_bytes()
-                .to_vec()
-        }
-    }
+    use key_string_lookup_key as name_bytes;
 
     // A literal key is its low byte, with no modifier. A NUL byte gives an empty name (C wrote
     // the byte with %c and read the buffer as a string), and the flags go after it.
@@ -1194,5 +1075,22 @@ mod tests {
         let key = utf8_from_data(&chars[0]).1 as u64;
         assert_eq!(name_bytes(key, 1), "\u{1f600}".as_bytes());
         assert_eq!(name_bytes(key | KEYC_CTRL, 0), "C-\u{1f600}".as_bytes());
+    }
+
+    // C wrote the name into a buffer of 64 bytes and cut a longer one. No key has a name that
+    // long, so the name here is never cut.
+    #[test]
+    fn the_longest_names_fit_in_the_c_buffer() {
+        let mods = KEYC_CTRL | KEYC_META | KEYC_SHIFT;
+        let flags =
+            KEYC_KEYPAD | KEYC_CURSOR | KEYC_IMPLIED_META | KEYC_BUILD_MODIFIERS | KEYC_SENT;
+        for e in &KEY_STRING_TABLE {
+            let name = key_string_lookup_key(e.key | mods | flags, 1);
+            assert!(name.len() < 64, "{}", String::from_utf8_lossy(&name));
+        }
+        // The longest Invalid# name, a Unicode key of the longest size, and a user key.
+        assert!(key_string_lookup_key(u64::MAX, 1).len() < 64);
+        assert!(key_string_lookup_key(KEYC_USER + u32::MAX as u64, 1).len() < 64);
+        assert!(key_string_lookup_key(mods | flags | 0x1500_0000, 1).len() < 64);
     }
 }

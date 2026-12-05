@@ -116,19 +116,20 @@ pub unsafe fn menu_add_item(
         }
         let mut max_width = (*c).tty.sx.wrapping_sub(4);
 
-        let mut key = null();
+        let mut key: Option<Vec<u8>> = None;
         let slen: usize = strlen(s0);
         if *s0 != b'-'
             && item.as_ref().unwrap().key != KEYC_UNKNOWN
             && item.as_ref().unwrap().key != KEYC_NONE
         {
-            key = key_string_lookup_key(item.as_ref().unwrap().key, 0);
-            let keylen: usize = strlen(key) + 3;
+            let name = key_string_lookup_key(item.as_ref().unwrap().key, 0);
+            let keylen: usize = name.len() + 3;
+            key = Some(name);
 
             if keylen <= max_width as usize / 4 {
                 max_width -= keylen as u32;
             } else if keylen >= max_width as usize || slen >= max_width as usize - keylen {
-                key = null_mut();
+                key = None;
             }
         }
 
@@ -139,12 +140,12 @@ pub unsafe fn menu_add_item(
             c!("")
         };
         let trimmed = format_trim_right(s0, max_width);
-        let name: String = if !key.is_null() {
+        let name: String = if let Some(key) = &key {
             format!(
                 "{}{}#[default] #[align=right]({})",
                 _s(trimmed),
                 _s(suffix),
-                _s(key),
+                _b(key),
             )
         } else {
             format!("{}{}", _s(trimmed), _s(suffix))

@@ -1395,7 +1395,7 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
         }
 
         if log_get_level() != 0 {
-            log_debug!("mouse key is {}", _s(key_string_lookup_key(key, 1)));
+            log_debug!("mouse key is {}", _b(&key_string_lookup_key(key, 1)));
         }
 
         key

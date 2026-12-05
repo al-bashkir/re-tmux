@@ -770,7 +770,7 @@ unsafe fn window_customize_build_keys(
                 continue;
             }
 
-            format_add!(ft, "key", "{}", _s(key_string_lookup_key((*bd).key, 0)),);
+            format_add!(ft, "key", "{}", _b(&key_string_lookup_key((*bd).key, 0)),);
             if !(*bd).note.is_null() {
                 format_add!(ft, "key_note", "{}", _s((*bd).note));
             }
@@ -790,7 +790,7 @@ unsafe fn window_customize_build_keys(
             (*item).scope = window_customize_scope::WINDOW_CUSTOMIZE_KEY;
             (*item).table = xstrdup((*kt).name).as_ptr();
             (*item).key = (*bd).key;
-            (*item).name = xstrdup(key_string_lookup_key((*item).key, 0)).as_ptr();
+            (*item).name = xstrdup_bytes(&key_string_lookup_key((*item).key, 0)).as_ptr();
 
             let expanded = format_expand(ft, (*data).format);
             let child = mode_tree_add(
@@ -3018,7 +3018,7 @@ pub unsafe fn window_customize_set_key(
         if streq_(s, "Repeat") {
             (*bd).flags ^= KEY_BINDING_REPEAT;
         } else if streq_(s, "Command") {
-            prompt = format_nul!("({}) ", _s(key_string_lookup_key(key, 0)));
+            prompt = format_nul!("({}) ", _b(&key_string_lookup_key(key, 0)));
             value = cmd_list_print(&*(*bd).cmdlist, 0);
 
             let new_item = Box::new(window_customize_itemdata {
@@ -3050,7 +3050,7 @@ pub unsafe fn window_customize_set_key(
             free_(prompt);
             free_(value);
         } else if streq_(s, "Note") {
-            prompt = format_nul!("({}) ", _s(key_string_lookup_key(key, 0)));
+            prompt = format_nul!("({}) ", _b(&key_string_lookup_key(key, 0)));
 
             let new_item = Box::new(window_customize_itemdata {
                 data,

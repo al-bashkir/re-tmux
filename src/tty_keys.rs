@@ -788,7 +788,7 @@ unsafe fn tty_keys_add(tty: *mut tty, s: &[u8], key: key_code) {
                 "new key {}: 0x{:x} ({})",
                 String::from_utf8_lossy(s),
                 key,
-                _s(keystr)
+                _b(&keystr)
             );
             tty_keys_add1(&raw mut (*tty).key_tree, s, key);
         } else {
@@ -796,7 +796,7 @@ unsafe fn tty_keys_add(tty: *mut tty, s: &[u8], key: key_code) {
                 "replacing key {}: 0x{:x} ({})",
                 String::from_utf8_lossy(s),
                 key,
-                _s(keystr)
+                _b(&keystr)
             );
             (*tk).key = key;
         }
@@ -1717,7 +1717,7 @@ unsafe fn tty_keys_extended_key(
                 *size,
                 _s(buf),
                 nkey,
-                _s(key_string_lookup_key(nkey, 1))
+                _b(&key_string_lookup_key(nkey, 1))
             );
         }
 
@@ -2813,14 +2813,12 @@ mod tests {
         );
         let base = key & KEYC_MASK_KEY;
         assert!(base < 0x80 || KEYC_IS_SPECIAL(base), "key {key:#x}");
-        // SAFETY: the result is a NUL terminated string in a static buffer, copied under the lock.
-        let s = unsafe { cstr_to_str(key_string_lookup_key(base, 0)).into_owned() };
+        let s = String::from_utf8_lossy(&key_string_lookup_key(base, 0)).into_owned();
         assert!(!s.starts_with("Invalid#"), "key {key:#x} is {s}");
     }
 
     #[test]
     fn default_keys_have_names() {
-        let _lock = lookup_key_lock();
         for e in &TTY_DEFAULT_RAW_KEYS {
             check_named(e.key);
         }

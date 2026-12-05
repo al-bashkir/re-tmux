@@ -1094,9 +1094,7 @@ impl prompt {
         self.clear_complete();
 
         if self.flags.intersects(prompt_flags::PROMPT_KEY) {
-            // SAFETY: the name of a key is a C string.
-            let ks = unsafe { CStr::from_ptr(key_string_lookup_key(key, 0).cast()) };
-            return Step::KeyClose(ks.to_bytes().to_vec());
+            return Step::KeyClose(key_string_lookup_key(key, 0));
         }
 
         let mut key = key & !KEYC_MASK_FLAGS;

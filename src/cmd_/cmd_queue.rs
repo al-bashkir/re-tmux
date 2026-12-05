@@ -580,7 +580,13 @@ pub unsafe fn cmdq_add_message(item: *mut cmdq_item) {
             }
             if !(*c).session.is_null() && (*state).event.key != KEYC_NONE {
                 let key = key_string_lookup_key((*state).event.key, 0);
-                server_add_message!("{}{} key {}: {}", _s((*c).name), _s(user), _s(key), _s(tmp));
+                server_add_message!(
+                    "{}{} key {}: {}",
+                    _s((*c).name),
+                    _s(user),
+                    _b(&key),
+                    _s(tmp)
+                );
             } else {
                 server_add_message!("{}{} command: {}", _s((*c).name), _s(user), _s(tmp));
             }

@@ -215,7 +215,7 @@ pub unsafe extern "C-unwind" fn input_key_build() {
                 file!(),
                 line!(),
                 (*ike).key,
-                _s(key_string_lookup_key((*ike).key, 1)),
+                _b(&key_string_lookup_key((*ike).key, 1)),
                 _s((*ike).data)
             );
         }
@@ -229,7 +229,7 @@ pub unsafe fn input_key_pane(wp: *mut window_pane, key: key_code, m: *mut mouse_
             log_debug!(
                 "writing key 0x{:x} ({}) to %{}",
                 key,
-                _s(key_string_lookup_key(key, 1)),
+                _b(&key_string_lookup_key(key, 1)),
                 (*wp).id
             );
         }
@@ -721,7 +721,6 @@ mod tests {
 
     #[test]
     fn default_keys_have_names() {
-        let _lock = lookup_key_lock();
         // SAFETY: the table has INPUT_KEY_DEFAULTS_LEN entries and nothing writes it while the tests run.
         let defaults = unsafe {
             std::slice::from_raw_parts(
@@ -737,8 +736,7 @@ mod tests {
             );
             let base = key & KEYC_MASK_KEY;
             assert!(base < 0x80 || KEYC_IS_SPECIAL(base), "key {key:#x}");
-            // SAFETY: the result is a NUL terminated string in a static buffer, copied under the lock.
-            let s = unsafe { cstr_to_str(key_string_lookup_key(base, 0)).into_owned() };
+            let s = String::from_utf8_lossy(&key_string_lookup_key(base, 0)).into_owned();
             assert!(!s.starts_with("Invalid#"), "key {key:#x} is {s}");
         }
     }
