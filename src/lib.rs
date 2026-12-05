@@ -2753,7 +2753,6 @@ struct key_table {
 type key_tables = rb_head<key_table>;
 
 // Option data.
-type options_array = rb_head<options_array_item>;
 
 // Option table entries.
 #[repr(i32)]

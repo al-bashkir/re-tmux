@@ -11,6 +11,9 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+use std::collections::BTreeMap;
+use std::ops::Bound;
+
 use crate::libc::fnmatch;
 use crate::options_table::OPTIONS_OTHER_NAMES_STR;
 use crate::*;
@@ -19,18 +22,13 @@ use crate::*;
 
 /// An item of an array option. The key is a string; a key that is a number is kept in its
 /// plain form ("007" is "7"), sorts before the other keys and by its value.
-#[repr(C)]
 pub struct options_array_item {
-    /// A C string made from a `&str`, so it is valid UTF-8.
-    pub key: *mut u8,
-    pub value: OptionsValue,
-    pub entry: rb_entry<options_array_item>,
-}
-
-impl options_array_item {
-    unsafe fn key(&self) -> &str {
-        unsafe { std::str::from_utf8_unchecked(CStr::from_ptr(self.key.cast()).to_bytes()) }
-    }
+    /// The key as it is stored: a number without leading zeros, or text. It is the key of the
+    /// item in the map of its option.
+    key: String,
+    value: OptionsValue,
+    /// The option that has this item (for `options_array_next`).
+    owner: *mut options_entry,
 }
 
 /// What an array key is.
@@ -66,35 +64,36 @@ fn options_array_correct_key(key: &str) -> Option<String> {
     }
 }
 
-fn options_array_cmp(a1: &options_array_item, a2: &options_array_item) -> cmp::Ordering {
-    use options_array_key_kind::Number;
+/// The key of an item of an array option, in the order of the items: the numbers first and by
+/// value, then the other keys by their bytes. The order of the variants gives the order of the
+/// numbers before the text.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+enum ArrayKey {
+    Number(u32),
+    Text(String),
+}
 
-    // SAFETY: the keys are C strings made from a &str.
-    let (k1, k2) = unsafe { (a1.key(), a2.key()) };
-    match (
-        options_array_key_to_number(k1),
-        options_array_key_to_number(k2),
-    ) {
-        (Number(i1), Number(i2)) => i1.cmp(&i2),
-        (Number(_), _) => cmp::Ordering::Less,
-        (_, Number(_)) => cmp::Ordering::Greater,
-        _ => k1.cmp(k2),
+impl ArrayKey {
+    /// The key of a text, or None if the text is not a key (see `options_array_correct_key`).
+    fn parse(key: &str) -> Option<Self> {
+        match options_array_key_to_number(key) {
+            options_array_key_kind::Number(n) => Some(Self::Number(n)),
+            options_array_key_kind::Text => Some(Self::Text(key.to_string())),
+            options_array_key_kind::Invalid => None,
+        }
     }
 }
-RB_GENERATE!(
-    options_array,
-    options_array_item,
-    entry,
-    discr_entry,
-    options_array_cmp
-);
 
-#[repr(C)]
+/// The items of an array option, in the order of their keys.
+type options_array = BTreeMap<ArrayKey, Box<options_array_item>>;
+
 pub struct options_entry {
     owner: *mut options,
     name: Cow<'static, str>,
     tableentry: *const options_table_entry,
     value: OptionsValue,
+    /// The items of an array option, which has no other value.
+    array: options_array,
     cached: i32,
     style: style,
     monitor_data: *mut hooks_monitor,
@@ -110,8 +109,8 @@ pub struct options {
 }
 
 /// The value of an option, or of an item of an array option. It has the member that the type of
-/// the option needs: a string, a number or a command list; the value of an array option is its
-/// tree of items.
+/// the option needs: a string, a number or a command list. An array option has no value of its
+/// own: its items are in `options_entry::array`.
 #[derive(Default)]
 pub(crate) enum OptionsValue {
     /// No value: a string or a command list that is null, or the number 0.
@@ -123,8 +122,6 @@ pub(crate) enum OptionsValue {
     Number(i64),
     /// A command option.
     Command(OwnedCmdList),
-    /// An array option.
-    Array(options_array),
 }
 
 /// A command list that an option owns. The list is freed when the owner goes (adapter for
@@ -409,10 +406,6 @@ pub unsafe fn options_empty(
     unsafe {
         let o = options_add(oo, (*oe).name);
         (*o).tableentry = oe;
-
-        if (*oe).flags & OPTIONS_TABLE_IS_ARRAY != 0 {
-            (*o).value = OptionsValue::Array(options_array::default());
-        }
         o
     }
 }
@@ -500,6 +493,7 @@ unsafe fn options_add(oo: *mut options, name: &str) -> *mut options_entry {
             name: Cow::Owned(name.to_string()),
             tableentry: null(),
             value: OptionsValue::Unset,
+            array: BTreeMap::new(),
             cached: 0,
             style: zeroed(),
             monitor_data: null_mut(),
@@ -570,17 +564,12 @@ pub unsafe fn options_table_entry(o: *mut options_entry) -> *const options_table
     unsafe { (*o).tableentry }
 }
 
-/// The tree of the items of an array option. An option that is an array always has this value;
-/// if it has not, it gets an empty tree.
-unsafe fn options_array_head(o: *mut options_entry) -> *mut options_array {
+/// Find an item by its key.
+unsafe fn options_array_find(o: *mut options_entry, key: &ArrayKey) -> *mut options_array_item {
     unsafe {
-        let value = &mut (*o).value;
-        if !matches!(value, OptionsValue::Array(_)) {
-            *value = OptionsValue::Array(options_array::default());
-        }
-        match value {
-            OptionsValue::Array(head) => head,
-            _ => null_mut(),
+        match (*o).array.get_mut(key) {
+            Some(item) => &raw mut **item,
+            None => null_mut(),
         }
     }
 }
@@ -589,39 +578,37 @@ unsafe fn options_array_head(o: *mut options_entry) -> *mut options_array {
 /// `options_array_correct_key`).
 unsafe fn options_array_item(o: *mut options_entry, key: &str) -> *mut options_array_item {
     unsafe {
-        let key = xstrdup__(key);
-        let mut a = options_array_item {
-            key,
-            value: OptionsValue::Unset,
-            entry: rb_entry::default(),
-        };
-        let found = rb_find(options_array_head(o), &raw mut a);
-        free_(key);
-        found
+        match ArrayKey::parse(key) {
+            Some(key) => options_array_find(o, &key),
+            None => null_mut(),
+        }
     }
 }
 
+/// Make an item with this key, which has to be a key as it is stored and has to be free.
 unsafe fn options_array_new(o: *mut options_entry, key: &str) -> *mut options_array_item {
     unsafe {
-        let a = Box::into_raw(Box::new(options_array_item {
-            key: xstrdup__(key),
+        // A key that is not a key is not stored by any caller; the text key is a safe answer.
+        let map_key = ArrayKey::parse(key).unwrap_or_else(|| ArrayKey::Text(key.to_string()));
+        let mut item = Box::new(options_array_item {
+            key: key.to_string(),
             value: OptionsValue::Unset,
-            entry: rb_entry::default(),
-        }));
-        rb_insert(options_array_head(o), a);
+            owner: o,
+        });
+        let a = &raw mut *item;
+        (*o).array.insert(map_key, item);
         a
     }
 }
 
 unsafe fn options_array_free(o: *mut options_entry, a: *mut options_array_item) {
     unsafe {
-        // The value goes first, as C frees it first.
-        drop(std::mem::take(&mut (*a).value));
-        rb_remove(options_array_head(o), a);
-        free_((*a).key);
-        // SAFETY: the item was made by `options_array_new` with `Box::new` and is not in the tree
-        // now.
-        drop(Box::from_raw(a));
+        let key = (*a).key.clone();
+        if let Some(key) = ArrayKey::parse(&key) {
+            // The value goes first, as C frees it first; the item goes with the box.
+            drop(std::mem::take(&mut (*a).value));
+            drop((*o).array.remove(&key));
+        }
     }
 }
 
@@ -631,12 +618,8 @@ pub unsafe fn options_array_clear(o: *mut options_entry) {
             return;
         }
 
-        let mut a = rb_min(options_array_head(o));
-        while !a.is_null() {
-            let next: *mut options_array_item = rb_next(a);
-            options_array_free(o, a);
-            a = next;
-        }
+        // The items go in the order of their keys, as one by one.
+        drop(std::mem::take(&mut (*o).array));
     }
 }
 
@@ -659,7 +642,16 @@ pub unsafe fn options_array_get(o: *mut options_entry, key: &str) -> *mut Option
 
 /// The value of the item with a numeric key, or null.
 pub unsafe fn options_array_get_index(o: *mut options_entry, idx: u32) -> *mut OptionsValue {
-    unsafe { options_array_get(o, &idx.to_string()) }
+    unsafe {
+        if !options_is_array(o) {
+            return null_mut();
+        }
+        let a = options_array_find(o, &ArrayKey::Number(idx));
+        if a.is_null() {
+            return null_mut();
+        }
+        &raw mut (*a).value
+    }
 }
 
 pub unsafe fn options_array_set(
@@ -741,7 +733,7 @@ unsafe fn options_array_free_index(o: *mut options_entry) -> u32 {
     unsafe {
         let mut i = 0;
         while i < u32::MAX {
-            if options_array_item(o, &i.to_string()).is_null() {
+            if !(*o).array.contains_key(&ArrayKey::Number(i)) {
                 break;
             }
             i += 1;
@@ -795,16 +787,29 @@ pub unsafe fn options_array_first(o: *mut options_entry) -> *mut options_array_i
         if !OPTIONS_IS_ARRAY(o) {
             return null_mut();
         }
-        rb_min(options_array_head(o))
+        match (*o).array.values_mut().next() {
+            Some(item) => &raw mut **item,
+            None => null_mut(),
+        }
     }
 }
 
+/// The item after this one, in the order of the keys, or null. The item has to be in its option.
 pub unsafe fn options_array_next(a: *mut options_array_item) -> *mut options_array_item {
-    unsafe { rb_next(a) }
+    unsafe {
+        let Some(key) = ArrayKey::parse(&(*a).key) else {
+            return null_mut();
+        };
+        let range = (Bound::Excluded(key), Bound::Unbounded);
+        match (*(*a).owner).array.range_mut(range).next() {
+            Some((_, item)) => &raw mut **item,
+            None => null_mut(),
+        }
+    }
 }
 
 pub unsafe fn options_array_item_key<'a>(a: *mut options_array_item) -> &'a str {
-    unsafe { (*a).key() }
+    unsafe { &(*a).key }
 }
 
 pub unsafe fn options_array_item_value(a: *mut options_array_item) -> *mut OptionsValue {
@@ -826,13 +831,8 @@ pub unsafe fn options_to_string(o: *mut options_entry, key: Option<&str>, numeri
                 let mut result = null_mut();
                 let mut last: *mut u8 = null_mut();
 
-                let mut a = rb_min(options_array_head(o));
-                while !a.is_null() {
-                    let next = options_value_to_string(
-                        o,
-                        &raw mut (*a.cast::<options_array_item>()).value,
-                        numeric,
-                    );
+                for a in (*o).array.values() {
+                    let next = options_value_to_string(o, &a.value, numeric);
 
                     if last.is_null() {
                         result = next;
@@ -843,8 +843,6 @@ pub unsafe fn options_to_string(o: *mut options_entry, key: Option<&str>, numeri
                         result = new_result;
                     }
                     last = result;
-
-                    a = rb_next(a);
                 }
 
                 if result.is_null() {
@@ -1813,23 +1811,9 @@ pub unsafe fn options_remove_or_default(
 mod tests {
     use super::*;
 
-    fn item(key: &str) -> options_array_item {
-        options_array_item {
-            key: xstrdup__(key),
-            value: OptionsValue::Unset,
-            entry: rb_entry::default(),
-        }
-    }
-
     fn order(k1: &str, k2: &str) -> cmp::Ordering {
-        let (a, b) = (item(k1), item(k2));
-        let ordering = options_array_cmp(&a, &b);
-        // SAFETY: item allocated both keys with xstrdup__.
-        unsafe {
-            free_(a.key);
-            free_(b.key);
-        }
-        ordering
+        let key = |text| ArrayKey::parse(text).unwrap();
+        key(k1).cmp(&key(k2))
     }
 
     #[test]
@@ -1861,6 +1845,26 @@ mod tests {
         assert_eq!(order("a", "10"), cmp::Ordering::Greater);
         assert_eq!(order("a", "b"), cmp::Ordering::Less);
         assert_eq!(order("b", "b"), cmp::Ordering::Equal);
+    }
+
+    #[test]
+    fn a_map_of_keys_lists_numbers_first_and_then_text() {
+        let mut map = BTreeMap::new();
+        for key in ["zoom", "100", "apple", "10", "2", "Zoom", "0", "1", "007"] {
+            let key = options_array_correct_key(key).unwrap();
+            map.insert(ArrayKey::parse(&key).unwrap(), key);
+        }
+        let keys: Vec<&str> = map.values().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            ["0", "1", "2", "7", "10", "100", "Zoom", "apple", "zoom"]
+        );
+        assert_eq!(ArrayKey::parse(""), None);
+        assert_eq!(ArrayKey::parse("4294967296"), None);
+        assert_eq!(
+            ArrayKey::parse("4294967295"),
+            Some(ArrayKey::Number(u32::MAX))
+        );
     }
 
     #[test]
