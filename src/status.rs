@@ -302,7 +302,7 @@ pub unsafe fn status_redraw(c: *mut client) -> i32 {
                 }
                 let sle = &raw mut (*sl).entries[i as usize];
 
-                let expanded = format_expand_time(ft, (*ov).string);
+                let expanded = format_expand_time(ft, (*ov).string_ptr());
                 if !force
                     && !(*sle).expanded.is_null()
                     && libc::strcmp(expanded, (*sle).expanded) == 0

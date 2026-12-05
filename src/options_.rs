@@ -110,6 +110,38 @@ pub struct options {
     parent: *mut options,
 }
 
+/// The readers of an option value. A value has no tag: the option says which member is set
+/// (a string, a number or a command list), and each reader reads the member that C reads for that
+/// kind of option.
+impl options_value {
+    /// The C string of a string option or of an item of a string array.
+    ///
+    /// # Safety
+    /// The value must be the value of a string option.
+    pub(crate) unsafe fn string_ptr(&self) -> *mut u8 {
+        // SAFETY: as the caller says.
+        unsafe { self.string }
+    }
+
+    /// The number of a number, key, colour, flag or choice option, or of an item of a colour array.
+    ///
+    /// # Safety
+    /// The value must be the value of a number option.
+    pub(crate) unsafe fn number(&self) -> i64 {
+        // SAFETY: as the caller says.
+        unsafe { self.number }
+    }
+
+    /// The command list of a command option or of an item of a command array.
+    ///
+    /// # Safety
+    /// The value must be the value of a command option.
+    pub(crate) unsafe fn cmdlist(&self) -> *mut cmd_list {
+        // SAFETY: as the caller says.
+        unsafe { self.cmdlist }
+    }
+}
+
 #[expect(non_snake_case)]
 #[inline]
 unsafe fn OPTIONS_IS_STRING(o: *const options_entry) -> bool {
@@ -191,10 +223,10 @@ unsafe fn options_parent_table_entry(oo: *mut options, s: &str) -> *const option
 unsafe fn options_value_free(o: *const options_entry, ov: *mut options_value) {
     unsafe {
         if OPTIONS_IS_STRING(o) {
-            free_((*ov).string);
+            free_((*ov).string_ptr());
         }
-        if OPTIONS_IS_COMMAND(o) && !(*ov).cmdlist.is_null() {
-            cmd_list_free((*ov).cmdlist);
+        if OPTIONS_IS_COMMAND(o) && !(*ov).cmdlist().is_null() {
+            cmd_list_free((*ov).cmdlist());
         }
     }
 }
@@ -206,28 +238,28 @@ unsafe fn options_value_to_string(
 ) -> *mut u8 {
     unsafe {
         if OPTIONS_IS_COMMAND(o) {
-            return cmd_list_print(&*(*ov).cmdlist, 0);
+            return cmd_list_print(&*(*ov).cmdlist(), 0);
         }
 
         if OPTIONS_IS_NUMBER(o) {
             let s = match (*(*o).tableentry).type_ {
                 options_table_type::OPTIONS_TABLE_NUMBER => {
-                    format_nul!("{}", (*ov).number)
+                    format_nul!("{}", (*ov).number())
                 }
                 options_table_type::OPTIONS_TABLE_KEY => {
-                    xstrdup_bytes(&key_string_lookup_key((*ov).number as u64, 0)).as_ptr()
+                    xstrdup_bytes(&key_string_lookup_key((*ov).number() as u64, 0)).as_ptr()
                 }
                 options_table_type::OPTIONS_TABLE_COLOUR => {
-                    CString::new(colour_tostring((*ov).number as i32).into_owned())
+                    CString::new(colour_tostring((*ov).number() as i32).into_owned())
                         .unwrap()
                         .into_raw()
                         .cast()
                 }
                 options_table_type::OPTIONS_TABLE_FLAG => {
                     if numeric != 0 {
-                        format_nul!("{}", (*ov).number)
+                        format_nul!("{}", (*ov).number())
                     } else {
-                        xstrdup(if (*ov).number != 0 {
+                        xstrdup(if (*ov).number() != 0 {
                             c!("on")
                         } else {
                             c!("off")
@@ -236,7 +268,7 @@ unsafe fn options_value_to_string(
                     }
                 }
                 options_table_type::OPTIONS_TABLE_CHOICE => {
-                    xstrdup__((*(*o).tableentry).choices[(*ov).number as usize])
+                    xstrdup__((*(*o).tableentry).choices[(*ov).number() as usize])
                 }
                 _ => {
                     fatalx("not a number option type");
@@ -246,7 +278,7 @@ unsafe fn options_value_to_string(
         }
 
         if OPTIONS_IS_STRING(o) {
-            return xstrdup((*ov).string).as_ptr();
+            return xstrdup((*ov).string_ptr()).as_ptr();
         }
 
         xstrdup(c!("")).as_ptr()
@@ -645,7 +677,7 @@ pub unsafe fn options_array_set(
         if OPTIONS_IS_STRING(o) {
             let mut a = options_array_item(o, key);
             let new = if !a.is_null() && append {
-                format_nul!("{}{}", _s((*a).value.string), value)
+                format_nul!("{}{}", _s((*a).value.string_ptr()), value)
             } else {
                 xstrdup__(value)
             };
@@ -937,7 +969,7 @@ pub unsafe fn options_get_string(oo: *mut options, name: &str) -> *const u8 {
         if !OPTIONS_IS_STRING(o) {
             fatalx_!("option {name} is not a string");
         }
-        (*o).value.string
+        (*o).value.string_ptr()
     }
 }
 
@@ -950,7 +982,7 @@ pub unsafe fn options_get_string_(oo: *const options, name: &str) -> *const u8 {
         if !OPTIONS_IS_STRING(o) {
             fatalx_!("option {name} is not a string");
         }
-        (*o).value.string
+        (*o).value.string_ptr()
     }
 }
 
@@ -963,7 +995,7 @@ pub unsafe fn options_get_command(oo: *mut options, name: &str) -> *const cmd_li
         if !OPTIONS_IS_COMMAND(o) {
             fatalx_!("option {name} is not a command");
         }
-        (*o).value.cmdlist
+        (*o).value.cmdlist()
     }
 }
 
@@ -976,7 +1008,7 @@ unsafe fn options_get_number(oo: *mut options, name: &str) -> i64 {
         if !OPTIONS_IS_NUMBER(o) {
             fatalx_!("option {name} is not a number");
         }
-        (*o).value.number
+        (*o).value.number()
     }
 }
 
@@ -989,7 +1021,7 @@ pub unsafe fn options_get_number_(oo: *const options, name: &str) -> i64 {
         if !OPTIONS_IS_NUMBER(o) {
             fatalx_!("option {name} is not a number");
         }
-        (*o).value.number
+        (*o).value.number()
     }
 }
 
@@ -1036,7 +1068,7 @@ pub fn options_global_array(name: &str) -> Vec<Vec<u8>> {
         let mut values = Vec::new();
         let mut a = options_array_first(o);
         while !a.is_null() {
-            let s = (*options_array_item_value(a)).string;
+            let s = (*options_array_item_value(a)).string_ptr();
             values.push(CStr::from_ptr(s.cast()).to_bytes().to_vec());
             a = options_array_next(a);
         }
@@ -1056,7 +1088,7 @@ pub fn options_get_number___<T: TryFrom<i64>>(oo: &options, name: &str) -> T {
             panic!("option {name} is not a number");
         }
 
-        match T::try_from((*o).value.number) {
+        match T::try_from((*o).value.number()) {
             Ok(value) => value,
             Err(_) => panic!("options_get_number out of range"),
         }
@@ -1098,7 +1130,9 @@ pub unsafe fn options_set_string_cstr(
             if !name.starts_with('@') {
                 separator = (*(*o).tableentry).separator.unwrap_or("");
             }
-            let mut joined = CStr::from_ptr((*o).value.string.cast()).to_bytes().to_vec();
+            let mut joined = CStr::from_ptr((*o).value.string_ptr().cast())
+                .to_bytes()
+                .to_vec();
             joined.extend_from_slice(separator.as_bytes());
             joined.extend_from_slice(CStr::from_ptr(new.cast()).to_bytes());
             joined.push(b'\0');
@@ -1119,7 +1153,7 @@ pub unsafe fn options_set_string_cstr(
         if !OPTIONS_IS_STRING(o) {
             panic!("option {name} is not a string");
         }
-        free_((*o).value.string);
+        free_((*o).value.string_ptr());
         (*o).value.string = value;
         (*o).cached = 0;
         o
@@ -1169,8 +1203,8 @@ pub unsafe fn options_set_command(
         if !OPTIONS_IS_COMMAND(o) {
             panic!("option {name} is not a command");
         }
-        if !(*o).value.cmdlist.is_null() {
-            cmd_list_free((*o).value.cmdlist);
+        if !(*o).value.cmdlist().is_null() {
+            cmd_list_free((*o).value.cmdlist());
         }
         (*o).value.cmdlist = value;
         o
@@ -1342,7 +1376,7 @@ pub unsafe fn options_string_to_style(
         if (*o).cached != 0 {
             return &mut (*o).style;
         }
-        let s = (*o).value.string;
+        let s = (*o).value.string_ptr();
         let oe = (*o).tableentry;
         let is_colour = !oe.is_null() && (*oe).flags & OPTIONS_TABLE_IS_COLOUR != 0;
         log_debug!("{}: {} is '{}'", _s(__func__), name, _s(s));

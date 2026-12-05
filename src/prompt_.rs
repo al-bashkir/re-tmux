@@ -1185,7 +1185,7 @@ fn command_aliases() -> Vec<Vec<u8>> {
         }
         let mut a = options_array_first(o);
         while !a.is_null() {
-            let value = (*options_array_item_value(a)).string;
+            let value = (*options_array_item_value(a)).string_ptr();
             aliases.push(CStr::from_ptr(value.cast()).to_bytes().to_vec());
             a = options_array_next(a);
         }

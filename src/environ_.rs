@@ -352,7 +352,7 @@ pub unsafe fn environ_update(oo: *mut options, src: *mut Environ, dst: *mut Envi
         let mut a = options_array_first(o);
         while !a.is_null() {
             let ov = options_array_item_value(a);
-            patterns.push(cstr_bytes((*ov).string).unwrap_or_default().to_vec());
+            patterns.push(cstr_bytes((*ov).string_ptr()).unwrap_or_default().to_vec());
             a = options_array_next(a);
         }
         (*dst).update(&patterns, &*src);

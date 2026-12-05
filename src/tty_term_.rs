@@ -495,7 +495,7 @@ pub unsafe fn tty_term_apply_overrides(term: *mut tty_term) {
         let mut a = options_array_first(o);
         while !a.is_null() {
             ov = options_array_item_value(a);
-            s = (*ov).string;
+            s = (*ov).string_ptr();
 
             offset = 0;
             first = tty_term_override_next(&cstr_to_str(s), &raw mut offset);
@@ -692,7 +692,7 @@ pub unsafe fn tty_term_create(
             let mut a = options_array_first(o);
             while !a.is_null() {
                 let ov = options_array_item_value(a);
-                let s = (*ov).string;
+                let s = (*ov).string_ptr();
 
                 let mut offset = 0;
                 let first = tty_term_override_next(&cstr_to_str(s), &raw mut offset);

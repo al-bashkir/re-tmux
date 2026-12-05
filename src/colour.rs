@@ -1224,7 +1224,7 @@ pub unsafe fn colour_palette_from_option(p: Option<&mut colour_palette>, oo: *mu
         for (n, colour) in palette.iter_mut().enumerate() {
             let ov = options_array_get_index(o, n as u32);
             if !ov.is_null() {
-                *colour = (*ov).number as i32;
+                *colour = (*ov).number() as i32;
             }
         }
     }

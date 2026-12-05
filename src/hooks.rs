@@ -161,7 +161,7 @@ unsafe fn hooks_insert(mut item: *mut cmdq_item, hd: &hooks_data) {
         } else {
             let mut a = options_array_first(o);
             while !a.is_null() {
-                let cmdlist = (*options_array_item_value(a)).cmdlist;
+                let cmdlist = (*options_array_item_value(a)).cmdlist();
                 item = hooks_insert_one(item, hd, cmdlist, state);
                 a = options_array_next(a);
             }

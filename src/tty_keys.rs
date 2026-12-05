@@ -893,7 +893,7 @@ pub unsafe fn tty_keys_build(tty: *mut tty) {
             for i in 0..=KEYC_NUSER as u32 {
                 let ov = options_array_get_index(o, i);
                 if !ov.is_null() {
-                    tty_keys_add_(tty, (*ov).string, KEYC_USER + i as u64);
+                    tty_keys_add_(tty, (*ov).string_ptr(), KEYC_USER + i as u64);
                 }
             }
         }

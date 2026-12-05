@@ -474,10 +474,10 @@ pub unsafe fn cmd_get_alias(name: *const u8) -> *mut u8 {
         while !a.is_null() {
             let ov = options_array_item_value(a);
 
-            let equals = strchr((*ov).string, b'=' as i32);
+            let equals = strchr((*ov).string_ptr(), b'=' as i32);
             if !equals.is_null() {
-                let n = equals.addr() - (*ov).string.addr();
-                if n == wanted && strncmp(name, (*ov).string, n) == 0 {
+                let n = equals.addr() - (*ov).string_ptr().addr();
+                if n == wanted && strncmp(name, (*ov).string_ptr(), n) == 0 {
                     return xstrdup(equals.add(1)).as_ptr();
                 }
             }
