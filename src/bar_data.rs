@@ -66,6 +66,11 @@ pub fn data_name(word: BarWord) -> &'static str {
         BarWord::GpuUsage => "gpu-usage",
         BarWord::GpuRamUsage => "gpu-ram-usage",
         BarWord::GpuPowerDraw => "gpu-power-draw",
+        BarWord::Mpc => "mpc",
+        BarWord::Playerctl => "playerctl",
+        BarWord::SpotifyTui => "spotify-tui",
+        BarWord::Spr => "spr",
+        BarWord::MacPlayer => "mac-player",
         _ => "",
     }
 }
@@ -91,7 +96,12 @@ pub fn default_style(word: BarWord) -> &'static str {
         BarWord::Weather => "bg=#ffb86c,fg=#282a36",
         BarWord::GpuUsage => "bg=#ff79c6,fg=#282a36",
         BarWord::GpuRamUsage => "bg=#8be9fd,fg=#282a36",
-        BarWord::GpuPowerDraw => "bg=#50fa7b,fg=#282a36",
+        BarWord::GpuPowerDraw
+        | BarWord::Mpc
+        | BarWord::Playerctl
+        | BarWord::SpotifyTui
+        | BarWord::Spr => "bg=#50fa7b,fg=#282a36",
+        BarWord::MacPlayer => "bg=#b166cc,fg=#282a36",
         BarWord::Time => "bg=#6272a4,fg=#f8f8f2",
         BarWord::SysTemp | BarWord::SshSession | BarWord::Git | BarWord::Hg | BarWord::Fossil => {
             "bg=#50fa7b,fg=#282a36"

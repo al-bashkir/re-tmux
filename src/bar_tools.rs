@@ -1045,6 +1045,141 @@ pub fn gpu_body(
     })
 }
 
+// ---- Players: mpc, playerctl, spotify-tui, spr, mac-player ----
+
+/// The first `n` characters of `text`, and `...` after them when the text was longer and
+/// `ellipsis` is set. The cut is at a character boundary. `n` 0 is no limit (a length option that
+/// is 0 or not a number shows the whole text).
+pub fn cut_chars(text: &[u8], n: usize, ellipsis: bool) -> Vec<u8> {
+    if n == 0 {
+        return text.to_vec();
+    }
+    let head = first_chars(text, n);
+    if ellipsis && head.len() < text.len() {
+        [head, b"..."].concat()
+    } else {
+        head.to_vec()
+    }
+}
+
+/// The first line of the output of a run that ended well, trimmed; empty for a run that failed (a
+/// tool that is not installed is 127): a player word shows nothing, never an error text.
+fn player_line(r: &ToolResult) -> &[u8] {
+    if r.exit != Some(0) {
+        return b"";
+    }
+    r.output
+        .split(|&b| b == b'\n')
+        .next()
+        .unwrap_or_default()
+        .trim_ascii()
+}
+
+pub fn mpc_command(format: &[u8]) -> Vec<u8> {
+    [&b"mpc current -f "[..], &sh_quote(format)].concat()
+}
+
+/// The text of the mpc word: the output with each run of white space made one space.
+pub fn mpc_text(r: &ToolResult) -> Vec<u8> {
+    if r.exit != Some(0) {
+        return Vec::new();
+    }
+    r.output
+        .split(u8::is_ascii_whitespace)
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(&b' ')
+}
+
+pub fn playerctl_command(format: &[u8]) -> Vec<u8> {
+    [&b"playerctl metadata --format "[..], &sh_quote(format)].concat()
+}
+
+/// The text of the playerctl word: the first line, cut to `length` characters (no scroll).
+pub fn playerctl_text(r: &ToolResult, length: usize) -> Vec<u8> {
+    cut_chars(player_line(r), length, false)
+}
+
+/// The command of the spotify-tui word: the format is asked only when `spt` has a device.
+pub fn spotify_tui_command(format: &[u8]) -> Vec<u8> {
+    [
+        &b"d=$(spt list --devices) && [ \"$d\" != 'No devices available' ] && spt playback -f "[..],
+        &sh_quote(format),
+    ]
+    .concat()
+}
+
+/// The text of the spotify-tui word: the first line, cut to `max_len` characters (0: no limit).
+pub fn spotify_tui_text(r: &ToolResult, max_len: usize) -> Vec<u8> {
+    cut_chars(player_line(r), max_len, false)
+}
+
+/// The command of the spr word: `is_playing`, then `<artists> - <title>`, as two lines.
+pub const SPR_COMMAND: &[u8] = br#"spotify_player get key playback | jq -r '.is_playing, ((.item.artists // []) | map(.name) | join(", ")) + " - " + (.item.name // "")'"#;
+
+/// The text of the spr word: the icon of the state and `<artists> - <title>` cut to `length`
+/// characters (`...` when it was longer). Line 1 is `true`, `false` or `null` (not running); any
+/// other line 1 is an error text of `spotify_player` (it shares the output): nothing.
+pub fn spr_text(r: &ToolResult, length: usize, play: &[u8], pause: &[u8]) -> Vec<u8> {
+    if r.exit != Some(0) {
+        return Vec::new();
+    }
+    let mut lines = r.output.split(|&b| b == b'\n').map(<[u8]>::trim_ascii);
+    let icon = match lines.next() {
+        Some(b"true") => play,
+        Some(b"false") => pause,
+        Some(b"null") => return b"spotify not running".to_vec(),
+        _ => return Vec::new(),
+    };
+    let song = lines.next().unwrap_or_default();
+    // No space is added: the icon option has its own.
+    [icon, &cut_chars(song, length, true)].concat()
+}
+
+/// The command of the mac-player word (macOS only): the shell finds the first of Spotify and Music
+/// that runs, and only then our `AppleScript` asks that app for `<state> TAB <artist> TAB <title>`;
+/// none runs is `none`. A tell block with player terms (`player state`) compiles only where the app
+/// is installed, so each app has its own script, compiled only when the app runs. The scripts hold
+/// no single quote, as each is one single-quoted word of the shell.
+pub const MAC_PLAYER_COMMAND: &[u8] =
+    br#"if pgrep -x Spotify >/dev/null; then osascript -e 'tell application "Spotify"
+try
+return (player state as text) & tab & (artist of current track) & tab & (name of current track)
+on error
+return "stopped"
+end try
+end tell'; elif pgrep -x Music >/dev/null; then osascript -e 'tell application "Music"
+try
+return (player state as text) & tab & (artist of current track) & tab & (name of current track)
+on error
+return "stopped"
+end try
+end tell'; else echo none; fi"#;
+
+/// The text of the mac-player word, from the line of `MAC_PLAYER_COMMAND`: `<icon> <artist> - <title>`
+/// (the part after the icon cut as in `spr_text`) when playing or paused, `stopped`,
+/// `not running`. The icon is `play` or `pause` (a space follows it unless it is empty). Shown on
+/// macOS only; the parser is built on all systems, so it is tested everywhere.
+pub fn mac_player_text(r: &ToolResult, length: usize, play: &[u8], pause: &[u8]) -> Vec<u8> {
+    let line = player_line(r);
+    let mut fields = line.split(|&b| b == b'\t');
+    let icon = match fields.next() {
+        Some(b"playing") => play,
+        Some(b"paused") => pause,
+        Some(b"stopped") => return b"stopped".to_vec(),
+        Some(b"none") => return b"not running".to_vec(),
+        _ => return Vec::new(),
+    };
+    let artist = fields.next().unwrap_or_default();
+    let title = fields.next().unwrap_or_default();
+    let song = cut_chars(&[artist, b" - ", title].concat(), length, true);
+    if icon.is_empty() {
+        song
+    } else {
+        labelled(icon, &song)
+    }
+}
+
 // ---- The line builder ----
 
 /// The block text of a tool word for the client: padded and escaped, or empty when the word has
@@ -1076,6 +1211,11 @@ pub unsafe fn tool_markup(word: BarWord, c: *mut client, ft: *mut format_tree) -
             | BarWord::GpuUsage
             | BarWord::GpuRamUsage
             | BarWord::GpuPowerDraw
+            | BarWord::Mpc
+            | BarWord::Playerctl
+            | BarWord::SpotifyTui
+            | BarWord::Spr
+            | BarWord::MacPlayer
     );
     if needs_dir && dir.is_empty() {
         return Vec::new();
@@ -1171,6 +1311,39 @@ pub unsafe fn tool_markup(word: BarWord, c: *mut client, ft: *mut format_tree) -
             } else {
                 labelled(&label, &body)
             }
+        }
+        BarWord::Mpc => {
+            let format = text_option(oo, &opt("format"), "%title% - %artist%");
+            run(&mpc_command(&format)).map_or_else(Vec::new, |r| mpc_text(&r))
+        }
+        BarWord::Playerctl => {
+            let format = text_option(
+                oo,
+                &opt("format"),
+                "Now playing: {{ artist }} - {{ album }} - {{ title }}",
+            );
+            let length = number_option(oo, &opt("length"), 25);
+            run(&playerctl_command(&format)).map_or_else(Vec::new, |r| playerctl_text(&r, length))
+        }
+        BarWord::SpotifyTui => {
+            let format = text_option(oo, &opt("format"), "%f %s %t - %a");
+            let max_len = number_option(oo, &opt("max-len"), 0);
+            run(&spotify_tui_command(&format))
+                .map_or_else(Vec::new, |r| spotify_tui_text(&r, max_len))
+        }
+        BarWord::Spr => {
+            let length = number_option(oo, &opt("length"), 25);
+            let play = text_option(oo, &opt("play-icon"), "♪ ");
+            let pause = text_option(oo, &opt("pause-icon"), "❚❚ ");
+            run(SPR_COMMAND).map_or_else(Vec::new, |r| spr_text(&r, length, &play, &pause))
+        }
+        // Linux has no such player: no command and no text.
+        BarWord::MacPlayer if Os::current() == Os::MacOs => {
+            let length = number_option(oo, &opt("length"), 25);
+            let play = text_option(oo, &opt("play-icon"), "♪");
+            let pause = text_option(oo, &opt("pause-icon"), "❚❚ ");
+            run(MAC_PLAYER_COMMAND)
+                .map_or_else(Vec::new, |r| mac_player_text(&r, length, &play, &pause))
         }
         _ => return Vec::new(),
     };
@@ -1910,6 +2083,168 @@ mod tests {
                 &amd
             )),
             "unknown"
+        );
+    }
+
+    fn failed(exit: i32) -> ToolResult {
+        ToolResult {
+            exit: Some(exit),
+            output: b"sh: tool: not found\n".to_vec(),
+        }
+    }
+
+    #[test]
+    fn cut_chars_cuts_at_characters() {
+        assert_eq!(cut_chars("aé".as_bytes(), 1, true), b"a...");
+        assert_eq!(cut_chars("aé".as_bytes(), 1, false), b"a");
+        assert_eq!(cut_chars("aé".as_bytes(), 2, true), "aé".as_bytes());
+        assert_eq!(cut_chars(b"ab", 2, true), b"ab");
+        assert_eq!(cut_chars(b"ab", 0, true), b"ab");
+        assert_eq!(cut_chars(b"", 3, true), b"");
+    }
+
+    #[test]
+    fn mpc_command_and_text() {
+        assert_eq!(
+            mpc_command(b"%title% - %artist%"),
+            b"mpc current -f '%title% - %artist%'".to_vec()
+        );
+        // A quote in the format stays inside the word.
+        assert_eq!(
+            mpc_command(b"x'; touch y"),
+            b"mpc current -f 'x'\\''; touch y'".to_vec()
+        );
+        assert_eq!(text(mpc_text(&ok("Song  -   Artist\n"))), "Song - Artist");
+        assert_eq!(text(mpc_text(&ok("  A\t B  \n"))), "A B");
+        assert_eq!(text(mpc_text(&ok(""))), "");
+        assert_eq!(text(mpc_text(&failed(127))), "");
+        // A tool that fails shows nothing, never its text.
+        assert_eq!(text(mpc_text(&failed(1))), "");
+    }
+
+    #[test]
+    fn playerctl_command_and_text() {
+        assert_eq!(
+            playerctl_command(b"{{ title }}"),
+            b"playerctl metadata --format '{{ title }}'".to_vec()
+        );
+        assert_eq!(
+            text(playerctl_text(&ok("Now playing: A - B - C\n"), 25)),
+            "Now playing: A - B - C"
+        );
+        let long = format!("{}\n", "x".repeat(30));
+        assert_eq!(text(playerctl_text(&ok(&long), 25)), "x".repeat(25));
+        // Only the first line, trimmed.
+        assert_eq!(text(playerctl_text(&ok("  A \nB\n"), 25)), "A");
+        assert_eq!(text(playerctl_text(&ok(""), 25)), "");
+        assert_eq!(text(playerctl_text(&failed(127), 25)), "");
+        assert_eq!(text(playerctl_text(&failed(1), 25)), "");
+    }
+
+    #[test]
+    fn spotify_tui_command_and_text() {
+        assert_eq!(
+            spotify_tui_command(b"%t"),
+            b"d=$(spt list --devices) && [ \"$d\" != 'No devices available' ] && spt playback -f '%t'"
+                .to_vec()
+        );
+        assert_eq!(text(spotify_tui_text(&ok("Ünïcode title\n"), 3)), "Ünï");
+        // 0 is no limit.
+        assert_eq!(
+            text(spotify_tui_text(&ok("Ünïcode title\nsecond\n"), 0)),
+            "Ünïcode title"
+        );
+        assert_eq!(text(spotify_tui_text(&ok(""), 0)), "");
+        assert_eq!(text(spotify_tui_text(&failed(127), 0)), "");
+        assert_eq!(text(spotify_tui_text(&failed(1), 0)), "");
+    }
+
+    #[test]
+    fn spr_texts() {
+        assert_eq!(
+            SPR_COMMAND,
+            br#"spotify_player get key playback | jq -r '.is_playing, ((.item.artists // []) | map(.name) | join(", ")) + " - " + (.item.name // "")'"#
+        );
+        let spr = |out: &str, length| {
+            text(spr_text(
+                &ok(out),
+                length,
+                "♪ ".as_bytes(),
+                "❚❚ ".as_bytes(),
+            ))
+        };
+        assert_eq!(spr("true\nArtist - Song\n", 25), "♪ Artist - Song");
+        assert_eq!(spr("false\nArtist - Song\n", 25), "❚❚ Artist - Song");
+        assert_eq!(spr("null\n - \n", 25), "spotify not running");
+        // Longer than the length: cut, and `...`. The compare is of numbers (9 < 13).
+        assert_eq!(spr("true\nArtist - Song\n", 5), "♪ Artis...");
+        assert_eq!(spr("true\nArtist - Song\n", 9), "♪ Artist - ...");
+        assert_eq!(spr("true\nArtist - Song\n", 13), "♪ Artist - Song");
+        assert_eq!(spr("true\nÜrtïst - Sóng\n", 3), "♪ Ürt...");
+        // No output, a failed tool (jq missing is 127), or an error text of spotify_player (it is
+        // on the same output, before the line of jq): nothing.
+        assert_eq!(spr("", 25), "");
+        assert_eq!(text(spr_text(&failed(127), 25, b"> ", b"|| ")), "");
+        assert_eq!(spr("Error: no player\ntrue\nA - B\n", 25), "");
+        // Empty icons give the bare text.
+        assert_eq!(text(spr_text(&ok("true\nA - B\n"), 25, b"", b"")), "A - B");
+    }
+
+    #[test]
+    fn mac_player_texts() {
+        let mac = |out: &str, length| {
+            text(mac_player_text(
+                &ok(out),
+                length,
+                "♪".as_bytes(),
+                "❚❚ ".as_bytes(),
+            ))
+        };
+        assert_eq!(mac("playing\tArtist\tSong\n", 25), "♪ Artist - Song");
+        assert_eq!(mac("paused\tArtist\tSong\n", 25), "❚❚  Artist - Song");
+        assert_eq!(mac("playing\tArtist\tSong\n", 6), "♪ Artist...");
+        assert_eq!(mac("stopped\n", 25), "stopped");
+        assert_eq!(mac("none\n", 25), "not running");
+        // Another state, no output or a failed tool: nothing.
+        assert_eq!(mac("busy\tA\tB\n", 25), "");
+        assert_eq!(mac("", 25), "");
+        assert_eq!(text(mac_player_text(&failed(1), 25, b"> ", b"|| ")), "");
+        // Empty icons give the bare text.
+        assert_eq!(
+            text(mac_player_text(&ok("playing\tA\tB\n"), 25, b"", b"")),
+            "A - B"
+        );
+        // The shell checks which app runs, and only the script of that app is compiled: a tell
+        // block with player terms does not compile on a Mac that lacks the app.
+        let command = text(MAC_PLAYER_COMMAND.to_vec());
+        let spotify = command.find("pgrep -x Spotify").expect("a Spotify check");
+        let music = command.find("pgrep -x Music").expect("a Music check");
+        assert!(spotify < music);
+        assert!(command.ends_with("else echo none; fi"));
+        let scripts: Vec<&str> = command.split("osascript -e '").skip(1).collect();
+        assert_eq!(scripts.len(), 2);
+        for (script, app) in scripts.iter().zip(["Spotify", "Music"]) {
+            let script = &script[..script.find('\'').expect("a closing quote")];
+            assert!(script.starts_with(&format!("tell application \"{app}\"\n")));
+            assert!(!script.contains("Spotify") || app == "Spotify");
+            assert!(!script.contains("Music") || app == "Music");
+        }
+    }
+
+    #[test]
+    fn a_length_of_zero_is_no_limit() {
+        assert_eq!(cut_chars(b"abc", 0, true), b"abc");
+        assert_eq!(
+            text(playerctl_text(&ok("a long title\n"), 0)),
+            "a long title"
+        );
+        assert_eq!(
+            text(spr_text(&ok("true\nArtist - Song\n"), 0, b"> ", b"|| ")),
+            "> Artist - Song"
+        );
+        assert_eq!(
+            text(mac_player_text(&ok("playing\tA\tB\n"), 0, b">", b"||")),
+            "> A - B"
         );
     }
 }

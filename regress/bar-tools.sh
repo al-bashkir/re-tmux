@@ -2,15 +2,17 @@
 
 # Fails on tmux 3.8 on purpose: retmux feature, tmux 3.8 has no @bar status bar.
 #
-# The words kubernetes-context, krbtgt, network, network-ping, network-public-ip, weather and the
-# GPU words (gpu-usage, gpu-ram-usage, gpu-power-draw; those of AMD read a fixture of /sys) of
-# @bar run a tool in the background and show its result. The tools here are fakes: scripts in a
-# directory that is first in the PATH of the server (set-environment -g PATH, before @bar is set),
-# so a kubectl, klist, ping, iw or curl that is installed is never run and no network is used.
-# Checks: the text of each word and some options; a principal, a ping server and a weather location
-# that are hostile shell text are one literal word; a tool that never ends runs once only, however
-# often the bar is drawn; a tool that fails (exit 127, as a tool that is not installed) shows the
-# failed text of the word.
+# The words kubernetes-context, krbtgt, network, network-ping, network-public-ip, weather, the GPU
+# words (gpu-usage, gpu-ram-usage, gpu-power-draw; those of AMD read a fixture of /sys) and the
+# player words (mpc, playerctl, spotify-tui, spr, mac-player) of @bar run a tool in the background
+# and show its result. The tools here are fakes: scripts in a directory that is first in the PATH of
+# the server (set-environment -g PATH, before @bar is set), so a kubectl, klist, ping, iw, curl, mpc
+# or playerctl that is installed is never run and no network is used.
+# Checks: the text of each word and some options; a principal, a ping server, a weather location and
+# an mpc format that are hostile shell text are one literal word; a tool that never ends runs once
+# only, however often the bar is drawn; a tool that fails (exit 127, as a tool that is not
+# installed) shows the failed text of the word, or nothing (a missing mpc). The spr word needs the
+# real jq (skipped if there is none); mac-player shows nothing off macOS.
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -218,6 +220,55 @@ wait_row "the power percent is not shown" " GPU |38%|"
 logged "--query-gpu=power.draw,power.limit --format=csv,noheader,nounits" "$D/nvidia.log" ||
 	fail "nvidia-smi did not get the power query"
 
+# The player words with fake players. mpc says its song with extra spaces and logs its arguments;
+# playerctl says one title; spt has a device and a song; spotify_player says its state as JSON,
+# which the real jq turns into two lines ($D/paused makes it `false`).
+fake "$FAKE" mpc "printf '%s\n' \"\$*\" >>'$D/mpc.log'
+printf 'Song  -   Artist\n'"
+fake "$FAKE" playerctl "printf 'Now playing: A - B - C\n'"
+fake "$FAKE" spt 'case "$1" in
+list) printf "Device 1\n" ;;
+*) printf "A song\n" ;;
+esac'
+fake "$FAKE" spotify_player "if [ -e '$D/paused' ]; then play=false; else play=true; fi
+printf '{\"is_playing\":%s,\"item\":{\"name\":\"Song\",\"artists\":[{\"name\":\"Artist\"}]}}' \"\$play\""
+$TMUX set -g @bar-mpc-interval 1 || fail "set failed"
+$TMUX set -g @bar mpc || fail "set failed"
+wait_row "the mpc song is not shown" " Song - Artist"
+# A format that is shell text is one word: mpc gets it whole and nothing runs.
+$TMUX set -g @bar-mpc-format "x'; touch $D/pwned3" || fail "set failed"
+wait_until "mpc did not get the format whole" 'logged "current -f x'"'"'; touch $D/pwned3" "$D/mpc.log"'
+[ ! -e "$D/pwned3" ] || fail "a format ran as shell text"
+$TMUX set -g @bar-playerctl-interval 1 || fail "set failed"
+$TMUX set -g @bar playerctl || fail "set failed"
+wait_row "the playerctl title is not shown" " Now playing: A - B - C"
+$TMUX set -g @bar-playerctl-length 10 || fail "set failed"
+wait_row "the playerctl length is not used" " Now playin"
+$TMUX set -g @bar-spotify-tui-interval 1 || fail "set failed"
+$TMUX set -g @bar spotify-tui || fail "set failed"
+wait_row "the spotify-tui song is not shown" " A song"
+$TMUX set -g @bar-spotify-tui-max-len 3 || fail "set failed"
+wait_row "the spotify-tui max-len is not used" " A s"
+if command -v jq >/dev/null; then
+	$TMUX set -g @bar-spr-interval 1 || fail "set failed"
+	$TMUX set -g @bar spr || fail "set failed"
+	wait_row "the spr song is not shown" " $(printf '\342\231\252') Artist - Song"
+	touch "$D/paused"
+	wait_row "the spr pause icon is not shown" " $(printf '\342\235\232\342\235\232') Artist - Song"
+	$TMUX set -g @bar-spr-length 6 || fail "set failed"
+	wait_row "the spr length is not used" " $(printf '\342\235\232\342\235\232') Artist..."
+	$TMUX set -g @bar-spr-pause-icon "" || fail "set failed"
+	wait_row "the empty spr icon is not used" " Artist..."
+	rm "$D/paused"
+else
+	echo "bar-tools.sh: jq is not installed: the spr word is not checked"
+fi
+# mac-player is for macOS only: on other systems it shows nothing (and runs nothing).
+if [ "$(uname)" != Darwin ]; then
+	$TMUX set -g @bar "mac-player mpc" || fail "set failed"
+	wait_row "mac-player shows a block off macOS" " Song - Artist"
+fi
+
 # A tool that never ends: one process only, though the interval is 1 s and the bar is drawn
 # every second. It ends once (the marker file), so no tool is left when the script ends.
 fake "$HANG" kubectl "if [ -e '$HANG/seen' ]; then exit 1; fi
@@ -261,6 +312,14 @@ $TMUXF set -g @bar-gpu-force nvidia || fail "set failed"
 $TMUXF set -g @bar-gpu-usage-interval 1 || fail "set failed"
 $TMUXF set -g @bar gpu-usage || fail "set failed"
 wait_row "a missing nvidia-smi does not show unknown" " GPU unknown"
+# A missing mpc (exit 127, with an error text): no block, never the text. It has run twice (the
+# first result is stored when the second run starts), and the row is still the GPU word only.
+fake "$FAILD" mpc "printf '%s\n' run >>'$D/mpc127.log'
+echo 'mpc: not found'; exit 127"
+$TMUXF set -g @bar-mpc-interval 1 || fail "set failed"
+$TMUXF set -g @bar "mpc gpu-usage" || fail "set failed"
+wait_until "the missing mpc did not run twice" '[ "$(grep -c run "$D/mpc127.log" 2>/dev/null)" -ge 2 ]'
+wait_row "a missing mpc shows a block" " GPU unknown"
 
 # The cards of AMD are read from /sys by the server itself (no tool): a fixture tree under
 # RETMUX_TEST_SYSROOT, one card with the power files of its hwmon, and a connector entry that is no
