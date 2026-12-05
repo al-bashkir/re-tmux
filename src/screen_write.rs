@@ -716,11 +716,58 @@ pub unsafe fn screen_write_reset(ctx: *mut screen_write_ctx) {
 /// Write character.
 pub unsafe fn screen_write_putc(ctx: *mut screen_write_ctx, gcp: *const grid_cell, ch: u8) {
     unsafe {
-        let mut gc: grid_cell = zeroed();
-        memcpy__(&raw mut gc, gcp);
+        let mut gc = *gcp;
 
         utf8_set(&mut gc.data, ch);
-        screen_write_cell(ctx, &raw mut gc);
+        screen_write_cell(ctx, &gc);
+    }
+}
+
+/// The bytes of a C string: the text up to the first NUL.
+fn screen_write_c_str(text: &str) -> &[u8] {
+    text.as_bytes()
+        .split(|&b| b == 0)
+        .next()
+        .unwrap_or_default()
+}
+
+/// What `screen_write_read_utf8` found.
+enum screen_write_utf8 {
+    /// The byte does not begin a character: it is a plain byte.
+    Plain,
+    /// The string ends inside the character.
+    Cut,
+    /// The bytes are not a character.
+    Invalid,
+    Char(utf8_data),
+}
+
+/// Read the UTF-8 character that begins at `msg[at]`, a byte above 0x7f. Gives what was found and
+/// the position after the bytes that were read (`at` for a plain byte).
+fn screen_write_read_utf8(msg: &[u8], at: usize) -> (screen_write_utf8, usize) {
+    let mut ud = utf8_data::default();
+    let byte = |i: usize| msg.get(i).copied().unwrap_or(0);
+
+    if utf8_open(&mut ud, byte(at)) != utf8_state::UTF8_MORE {
+        return (screen_write_utf8::Plain, at);
+    }
+    let mut i = at + 1;
+    if msg.len().saturating_sub(i) < ud.size as usize - 1 {
+        return (screen_write_utf8::Cut, i);
+    }
+    let mut more;
+    while {
+        more = utf8_append(&mut ud, byte(i));
+        more == utf8_state::UTF8_MORE
+    } {
+        i += 1;
+    }
+    i += 1;
+
+    if more == utf8_state::UTF8_DONE {
+        (screen_write_utf8::Char(ud), i)
+    } else {
+        (screen_write_utf8::Invalid, i)
     }
 }
 
@@ -731,46 +778,40 @@ macro_rules! screen_write_strlen {
 }
 pub(crate) use screen_write_strlen;
 /// Calculate string length.
-pub unsafe fn screen_write_strlen_(args: std::fmt::Arguments) -> usize {
-    unsafe {
-        let mut ud: utf8_data = zeroed();
+pub fn screen_write_strlen_(args: std::fmt::Arguments) -> usize {
+    let text = args.to_string();
+    screen_write_text_width(screen_write_c_str(&text))
+}
 
-        let mut size: usize = 0;
+/// The number of cells that a string takes: a tab and a printable ASCII byte take one, a UTF-8
+/// character takes its width, other bytes take none. A cut character ends the string.
+fn screen_write_text_width(msg: &[u8]) -> usize {
+    let mut size: usize = 0;
+    let mut i = 0;
 
-        let mut msg = args.to_string();
-        msg.push('\0');
-        let mut ptr: *mut u8 = msg.as_mut_ptr();
-
-        while *ptr != b'\0' {
-            if *ptr > 0x7f && utf8_open(&mut ud, *ptr) == utf8_state::UTF8_MORE {
-                ptr = ptr.add(1);
-
-                let left = strlen(ptr.cast());
-                if left < ud.size as usize - 1 {
-                    break;
-                }
-                let mut more: utf8_state;
-                while {
-                    more = utf8_append(&mut ud, *ptr);
-                    more == utf8_state::UTF8_MORE
-                } {
-                    ptr = ptr.add(1);
-                }
-                ptr = ptr.add(1);
-
-                if more == utf8_state::UTF8_DONE {
+    while let Some(&ch) = msg.get(i) {
+        if ch > 0x7f {
+            match screen_write_read_utf8(msg, i) {
+                (screen_write_utf8::Cut, _) => break,
+                (screen_write_utf8::Char(ud), next) => {
                     size += ud.width as usize;
+                    i = next;
+                    continue;
                 }
-            } else {
-                if *ptr == b'\t' || (*ptr > 0x1f && *ptr < 0x7f) {
-                    size += 1;
+                (screen_write_utf8::Invalid, next) => {
+                    i = next;
+                    continue;
                 }
-                ptr = ptr.add(1);
+                (screen_write_utf8::Plain, _) => (),
             }
         }
-
-        size
+        if ch == b'\t' || (ch > 0x1f && ch < 0x7f) {
+            size += 1;
+        }
+        i += 1;
     }
+
+    size
 }
 
 macro_rules! screen_write_text {
@@ -796,12 +837,11 @@ pub unsafe fn screen_write_text_(
         let cy = (*s).cy;
         let mut idx = 0;
 
-        let mut gc: grid_cell = zeroed();
-        memcpy__(&raw mut gc, gcp);
+        let mut gc = *gcp;
 
         // The text ends at a NUL, as a C string does.
         let tmp = args.to_string();
-        let text = utf8_from_bytes(tmp.split('\0').next().unwrap_or_default().as_bytes());
+        let text = utf8_from_bytes(screen_write_c_str(&tmp));
         let is = |i: usize, ch: u8| text.get(i).is_some_and(|t| t.size == 1 && t.data[0] == ch);
 
         let mut left = (cx + width) - (*s).cx;
@@ -903,60 +943,53 @@ pub(crate) unsafe fn screen_write_vnputs_(
     args: std::fmt::Arguments,
 ) {
     unsafe {
-        let mut gc: grid_cell = zeroed();
-        let ud: *mut utf8_data = &raw mut gc.data;
+        let mut gc = *gcp;
         let mut size: usize = 0;
 
-        memcpy__(&raw mut gc, gcp);
-        let mut msg = args.to_string();
-        msg.push('\0');
+        let text = args.to_string();
+        let msg = screen_write_c_str(&text);
 
-        let mut ptr: *mut u8 = msg.as_mut_ptr();
-        while *ptr != b'\0' {
-            if *ptr > 0x7f && utf8_open(&mut *ud, *ptr) == utf8_state::UTF8_MORE {
-                ptr = ptr.add(1);
-
-                let left = strlen(ptr.cast());
-                if left < (*ud).size as usize - 1 {
-                    break;
-                }
-                let mut more: utf8_state;
-                while {
-                    more = utf8_append(&mut *ud, *ptr);
-                    more == utf8_state::UTF8_MORE
-                } {
-                    ptr = ptr.add(1);
-                }
-                ptr = ptr.add(1);
-
-                if more != utf8_state::UTF8_DONE {
-                    continue;
-                }
-                if maxlen > 0 && size + (*ud).width as usize > maxlen as usize {
-                    while size < maxlen as usize {
-                        screen_write_putc(ctx, &raw const gc, b' ');
-                        size += 1;
+        let mut i = 0;
+        while let Some(&ch) = msg.get(i) {
+            if ch > 0x7f {
+                match screen_write_read_utf8(msg, i) {
+                    (screen_write_utf8::Cut, _) => break,
+                    (screen_write_utf8::Invalid, next) => {
+                        i = next;
+                        continue;
                     }
-                    break;
+                    (screen_write_utf8::Char(ud), next) => {
+                        i = next;
+                        gc.data = ud;
+                        if maxlen > 0 && size + gc.data.width as usize > maxlen as usize {
+                            while size < maxlen as usize {
+                                screen_write_putc(ctx, &gc, b' ');
+                                size += 1;
+                            }
+                            break;
+                        }
+                        size += gc.data.width as usize;
+                        screen_write_cell(ctx, &gc);
+                        continue;
+                    }
+                    (screen_write_utf8::Plain, _) => (),
                 }
-                size += (*ud).width as usize;
-                screen_write_cell(ctx, &raw const gc);
-            } else {
-                if maxlen > 0 && size + 1 > maxlen as usize {
-                    break;
-                }
-
-                if *ptr == b'\x01' {
-                    gc.attr ^= grid_attr::GRID_ATTR_CHARSET;
-                } else if *ptr == b'\n' {
-                    screen_write_linefeed(ctx, false, 8);
-                    screen_write_carriagereturn(ctx);
-                } else if *ptr == b'\t' || (*ptr > 0x1f && *ptr < 0x7f) {
-                    size += 1;
-                    screen_write_putc(ctx, &gc, *ptr);
-                }
-                ptr = ptr.add(1);
             }
+
+            if maxlen > 0 && size + 1 > maxlen as usize {
+                break;
+            }
+
+            if ch == b'\x01' {
+                gc.attr ^= grid_attr::GRID_ATTR_CHARSET;
+            } else if ch == b'\n' {
+                screen_write_linefeed(ctx, false, 8);
+                screen_write_carriagereturn(ctx);
+            } else if ch == b'\t' || (ch > 0x1f && ch < 0x7f) {
+                size += 1;
+                screen_write_putc(ctx, &gc, ch);
+            }
+            i += 1;
         }
     }
 }
@@ -1025,34 +1058,32 @@ pub unsafe fn screen_write_fast_copy(
 }
 
 /// Select character set for drawing border lines.
-unsafe fn screen_write_box_border_set(lines: box_lines, cell_type: cell_type, gc: *mut grid_cell) {
-    unsafe {
-        match lines {
-            box_lines::BOX_LINES_NONE => (),
-            box_lines::BOX_LINES_DOUBLE => {
-                (*gc).attr &= !grid_attr::GRID_ATTR_CHARSET;
-                utf8_copy(&mut (*gc).data, tty_acs_double_borders(cell_type));
-            }
-            box_lines::BOX_LINES_HEAVY => {
-                (*gc).attr &= !grid_attr::GRID_ATTR_CHARSET;
-                utf8_copy(&mut (*gc).data, tty_acs_heavy_borders(cell_type));
-            }
-            box_lines::BOX_LINES_ROUNDED => {
-                (*gc).attr &= !grid_attr::GRID_ATTR_CHARSET;
-                utf8_copy(&mut (*gc).data, tty_acs_rounded_borders(cell_type));
-            }
-            box_lines::BOX_LINES_SIMPLE => {
-                (*gc).attr &= !grid_attr::GRID_ATTR_CHARSET;
-                utf8_set(&mut (*gc).data, SIMPLE_BORDERS[cell_type as usize]);
-            }
-            box_lines::BOX_LINES_PADDED => {
-                (*gc).attr &= !grid_attr::GRID_ATTR_CHARSET;
-                utf8_set(&mut (*gc).data, PADDED_BORDERS[cell_type as usize]);
-            }
-            box_lines::BOX_LINES_SINGLE | box_lines::BOX_LINES_DEFAULT => {
-                (*gc).attr |= grid_attr::GRID_ATTR_CHARSET;
-                utf8_set(&mut (*gc).data, CELL_BORDERS[cell_type as usize]);
-            }
+fn screen_write_box_border_set(lines: box_lines, cell_type: cell_type, gc: &mut grid_cell) {
+    match lines {
+        box_lines::BOX_LINES_NONE => (),
+        box_lines::BOX_LINES_DOUBLE => {
+            gc.attr &= !grid_attr::GRID_ATTR_CHARSET;
+            utf8_copy(&mut gc.data, tty_acs_double_borders(cell_type));
+        }
+        box_lines::BOX_LINES_HEAVY => {
+            gc.attr &= !grid_attr::GRID_ATTR_CHARSET;
+            utf8_copy(&mut gc.data, tty_acs_heavy_borders(cell_type));
+        }
+        box_lines::BOX_LINES_ROUNDED => {
+            gc.attr &= !grid_attr::GRID_ATTR_CHARSET;
+            utf8_copy(&mut gc.data, tty_acs_rounded_borders(cell_type));
+        }
+        box_lines::BOX_LINES_SIMPLE => {
+            gc.attr &= !grid_attr::GRID_ATTR_CHARSET;
+            utf8_set(&mut gc.data, SIMPLE_BORDERS[cell_type as usize]);
+        }
+        box_lines::BOX_LINES_PADDED => {
+            gc.attr &= !grid_attr::GRID_ATTR_CHARSET;
+            utf8_set(&mut gc.data, PADDED_BORDERS[cell_type as usize]);
+        }
+        box_lines::BOX_LINES_SINGLE | box_lines::BOX_LINES_DEFAULT => {
+            gc.attr |= grid_attr::GRID_ATTR_CHARSET;
+            utf8_set(&mut gc.data, CELL_BORDERS[cell_type as usize]);
         }
     }
 }
@@ -1082,21 +1113,21 @@ pub unsafe fn screen_write_hline(
         gc.attr |= grid_attr::GRID_ATTR_CHARSET;
 
         if left != 0 {
-            screen_write_box_border_set(lines, cell_type::CELL_URD, &raw mut gc);
+            screen_write_box_border_set(lines, cell_type::CELL_URD, &mut gc);
         } else {
-            screen_write_box_border_set(lines, cell_type::CELL_LR, &raw mut gc);
+            screen_write_box_border_set(lines, cell_type::CELL_LR, &mut gc);
         }
         screen_write_cell(ctx, &gc);
 
-        screen_write_box_border_set(lines, cell_type::CELL_LR, &raw mut gc);
+        screen_write_box_border_set(lines, cell_type::CELL_LR, &mut gc);
         for _ in 1..(nx - 1) {
             screen_write_cell(ctx, &raw mut gc);
         }
 
         if right != 0 {
-            screen_write_box_border_set(lines, cell_type::CELL_ULD, &raw mut gc);
+            screen_write_box_border_set(lines, cell_type::CELL_ULD, &mut gc);
         } else {
-            screen_write_box_border_set(lines, cell_type::CELL_LR, &raw mut gc);
+            screen_write_box_border_set(lines, cell_type::CELL_LR, &mut gc);
         }
         screen_write_cell(ctx, &raw const gc);
 
@@ -1231,28 +1262,28 @@ pub unsafe fn screen_write_box(
         gc.flags |= grid_flag::NOPALETTE;
 
         // Draw top border
-        screen_write_box_border_set(lines, cell_type::CELL_RD, &raw mut gc);
+        screen_write_box_border_set(lines, cell_type::CELL_RD, &mut gc);
         screen_write_cell(ctx, &raw const gc);
-        screen_write_box_border_set(lines, cell_type::CELL_LR, &raw mut gc);
+        screen_write_box_border_set(lines, cell_type::CELL_LR, &mut gc);
         for _ in 1..(nx - 1) {
             screen_write_cell(ctx, &raw const gc);
         }
-        screen_write_box_border_set(lines, cell_type::CELL_LD, &raw mut gc);
+        screen_write_box_border_set(lines, cell_type::CELL_LD, &mut gc);
         screen_write_cell(ctx, &raw const gc);
 
         // Draw bottom border
         screen_write_set_cursor(ctx, cx as i32, (cy + ny - 1) as i32);
-        screen_write_box_border_set(lines, cell_type::CELL_RU, &raw mut gc);
+        screen_write_box_border_set(lines, cell_type::CELL_RU, &mut gc);
         screen_write_cell(ctx, &gc);
-        screen_write_box_border_set(lines, cell_type::CELL_LR, &raw mut gc);
+        screen_write_box_border_set(lines, cell_type::CELL_LR, &mut gc);
         for _ in 1..(nx - 1) {
             screen_write_cell(ctx, &raw const gc);
         }
-        screen_write_box_border_set(lines, cell_type::CELL_LU, &raw mut gc);
+        screen_write_box_border_set(lines, cell_type::CELL_LU, &mut gc);
         screen_write_cell(ctx, &raw const gc);
 
         // Draw sides
-        screen_write_box_border_set(lines, cell_type::CELL_UD, &raw mut gc);
+        screen_write_box_border_set(lines, cell_type::CELL_UD, &mut gc);
         for i in 1..(ny - 1) {
             // left side
             screen_write_set_cursor(ctx, cx as i32, (cy + i) as i32);
@@ -1439,120 +1470,125 @@ pub unsafe fn screen_write_end_sync(ctx: *mut screen_write_ctx) {
     }
 }
 
+/// Where the cursor at (`cx`, `cy`) goes for cursor up by `ny` (0 is 1): not above the region
+/// that it is in (`rupper` is its first row) and, after the last column, back to it.
+fn screen_write_cursorup_to(cx: u32, cy: u32, ny: u32, rupper: u32, sx: u32) -> (u32, u32) {
+    let mut ny = ny.max(1);
+
+    if cy < rupper {
+        // Above region.
+        if ny > cy {
+            ny = cy;
+        }
+    } else {
+        // Below region.
+        if ny > cy - rupper {
+            ny = cy - rupper;
+        }
+    }
+    (if cx == sx { cx - 1 } else { cx }, cy - ny)
+}
+
 /// Cursor up by ny.
-pub unsafe fn screen_write_cursorup(ctx: *mut screen_write_ctx, mut ny: u32) {
+pub unsafe fn screen_write_cursorup(ctx: *mut screen_write_ctx, ny: u32) {
     unsafe {
         let s = (*ctx).s;
-        let mut cx: u32 = (*s).cx;
-        let mut cy: u32 = (*s).cy;
-
-        if ny == 0 {
-            ny = 1;
-        }
-
-        if cy < (*s).rupper {
-            // Above region.
-            if ny > cy {
-                ny = cy;
-            }
-        } else {
-            // Below region.
-            if ny > cy - (*s).rupper {
-                ny = cy - (*s).rupper;
-            }
-        }
-        if cx == screen_size_x(s) {
-            cx -= 1;
-        }
-
-        cy -= ny;
+        let (cx, cy) =
+            screen_write_cursorup_to((*s).cx, (*s).cy, ny, (*s).rupper, screen_size_x(s));
 
         screen_write_set_cursor(ctx, cx as i32, cy as i32);
+    }
+}
+
+/// Where the cursor at (`cx`, `cy`) goes for cursor down by `ny` (0 is 1): not below the region
+/// that it is in (`rlower` is its last row) and, after the last column, back to it. None: it does
+/// not move.
+fn screen_write_cursordown_to(
+    cx: u32,
+    cy: u32,
+    ny: u32,
+    rlower: u32,
+    sx: u32,
+    sy: u32,
+) -> Option<(u32, u32)> {
+    let mut ny = ny.max(1);
+
+    if cy > rlower {
+        // Below region.
+        if ny > sy - 1 - cy {
+            ny = sy - 1 - cy;
+        }
+    } else {
+        // Above region.
+        if ny > rlower - cy {
+            ny = rlower - cy;
+        }
+    }
+    if cx == sx {
+        Some((cx - 1, cy + ny))
+    } else if ny == 0 {
+        None
+    } else {
+        Some((cx, cy + ny))
     }
 }
 
 /// Cursor down by ny.
-pub unsafe fn screen_write_cursordown(ctx: *mut screen_write_ctx, mut ny: u32) {
+pub unsafe fn screen_write_cursordown(ctx: *mut screen_write_ctx, ny: u32) {
     unsafe {
         let s: *mut screen = (*ctx).s;
-        let mut cx: u32 = (*s).cx;
-        let mut cy: u32 = (*s).cy;
+        let to = screen_write_cursordown_to(
+            (*s).cx,
+            (*s).cy,
+            ny,
+            (*s).rlower,
+            screen_size_x(s),
+            screen_size_y(s),
+        );
 
-        if ny == 0 {
-            ny = 1;
+        if let Some((cx, cy)) = to {
+            screen_write_set_cursor(ctx, cx as i32, cy as i32);
         }
-
-        if cy > (*s).rlower {
-            // Below region.
-            if ny > screen_size_y(s) - 1 - cy {
-                ny = screen_size_y(s) - 1 - cy;
-            }
-        } else {
-            // Above region.
-            if ny > (*s).rlower - cy {
-                ny = (*s).rlower - cy;
-            }
-        }
-        if cx == screen_size_x(s) {
-            cx -= 1;
-        } else if ny == 0 {
-            return;
-        }
-
-        cy += ny;
-
-        screen_write_set_cursor(ctx, cx as i32, cy as i32);
     }
+}
+
+/// Where the cursor in column `cx` goes for cursor right by `nx` (0 is 1): not past the last
+/// column. None: it does not move. The cursor can be after the last column (`cx` is the width).
+/// The room wraps then, as the `u_int` of C does, so `nx` is not cut and the column that the
+/// cursor goes to is cut by `screen_write_set_cursor`.
+fn screen_write_cursorright_to(cx: u32, nx: u32, sx: u32) -> Option<u32> {
+    let nx = nx.max(1).min(sx.wrapping_sub(1).wrapping_sub(cx));
+
+    if nx == 0 { None } else { Some(cx + nx) }
 }
 
 /// Cursor right by nx.
-pub unsafe fn screen_write_cursorright(ctx: *mut screen_write_ctx, mut nx: u32) {
+pub unsafe fn screen_write_cursorright(ctx: *mut screen_write_ctx, nx: u32) {
     unsafe {
         let s = (*ctx).s;
-        let mut cx: u32 = (*s).cx;
-        let cy: u32 = (*s).cy;
 
-        if nx == 0 {
-            nx = 1;
+        if let Some(cx) = screen_write_cursorright_to((*s).cx, nx, screen_size_x(s)) {
+            screen_write_set_cursor(ctx, cx as i32, (*s).cy as i32);
         }
-
-        // The cursor can be after the last column (cx is the width). The room wraps then, as the
-        // u_int of C does, so nx is not cut and the cursor goes to the last column.
-        let room = screen_size_x(s).wrapping_sub(1).wrapping_sub(cx);
-        if nx > room {
-            nx = room;
-        }
-        if nx == 0 {
-            return;
-        }
-
-        cx += nx;
-
-        screen_write_set_cursor(ctx, cx as i32, cy as i32);
     }
 }
 
+/// Where the cursor in column `cx` goes for cursor left by `nx` (0 is 1): not before column 0.
+/// None: it does not move.
+fn screen_write_cursorleft_to(cx: u32, nx: u32) -> Option<u32> {
+    let nx = nx.max(1).min(cx);
+
+    if nx == 0 { None } else { Some(cx - nx) }
+}
+
 /// Cursor left by nx.
-pub unsafe fn screen_write_cursorleft(ctx: *mut screen_write_ctx, mut nx: u32) {
+pub unsafe fn screen_write_cursorleft(ctx: *mut screen_write_ctx, nx: u32) {
     unsafe {
         let s = (*ctx).s;
-        let mut cx: u32 = (*s).cx;
-        let cy: u32 = (*s).cy;
 
-        if nx == 0 {
-            nx = 1;
+        if let Some(cx) = screen_write_cursorleft_to((*s).cx, nx) {
+            screen_write_set_cursor(ctx, cx as i32, (*s).cy as i32);
         }
-
-        if nx > cx {
-            nx = cx;
-        }
-        if nx == 0 {
-            return;
-        }
-
-        cx -= nx;
-
-        screen_write_set_cursor(ctx, cx as i32, cy as i32);
     }
 }
 
@@ -2080,30 +2116,45 @@ pub unsafe fn screen_write_clearstartofline(ctx: *mut screen_write_ctx, bg: u32)
     }
 }
 
-/// Move cursor to px,py.
-pub unsafe fn screen_write_cursormove(
-    ctx: *mut screen_write_ctx,
+/// The column and row (-1 for no change) for a cursor move to `px`, `py` in a screen of `sx` by
+/// `sy`. With `origin` (origin mode on) the row is in the scroll region (`rupper` to `rlower`).
+/// Both are cut to the screen.
+fn screen_write_cursormove_to(
     mut px: i32,
     mut py: i32,
-    origin: i32,
-) {
+    origin: bool,
+    (rupper, rlower): (u32, u32),
+    (sx, sy): (u32, u32),
+) -> (i32, i32) {
+    if origin && py != -1 {
+        if py as u32 > rlower - rupper {
+            py = rlower as i32;
+        } else {
+            py += rupper as i32;
+        }
+    }
+
+    if px != -1 && px as u32 > sx - 1 {
+        px = sx as i32 - 1;
+    }
+    if py != -1 && py as u32 > sy - 1 {
+        py = sy as i32 - 1;
+    }
+    (px, py)
+}
+
+/// Move cursor to px,py.
+pub unsafe fn screen_write_cursormove(ctx: *mut screen_write_ctx, px: i32, py: i32, origin: i32) {
     unsafe {
         let s = (*ctx).s;
 
-        if origin != 0 && py != -1 && (*s).mode.intersects(mode_flag::MODE_ORIGIN) {
-            if py as u32 > (*s).rlower - (*s).rupper {
-                py = (*s).rlower as i32;
-            } else {
-                py += (*s).rupper as i32;
-            }
-        }
-
-        if px != -1 && px as u32 > screen_size_x(s) - 1 {
-            px = screen_size_x(s) as i32 - 1;
-        }
-        if py != -1 && py as u32 > screen_size_y(s) - 1 {
-            py = screen_size_y(s) as i32 - 1;
-        }
+        let (px, py) = screen_write_cursormove_to(
+            px,
+            py,
+            origin != 0 && (*s).mode.intersects(mode_flag::MODE_ORIGIN),
+            ((*s).rupper, (*s).rlower),
+            (screen_size_x(s), screen_size_y(s)),
+        );
 
         // log_debug("%s: from %u,%u to %u,%u", __func__, (*s).cx, (*s).cy, px, py);
         screen_write_set_cursor(ctx, px, py);
@@ -2148,24 +2199,26 @@ pub unsafe fn screen_write_reverseindex(ctx: *mut screen_write_ctx, bg: u32) {
     }
 }
 
+/// The scroll region (first and last row) for the rows `rupper` and `rlower` in a screen of `sy`
+/// rows: both are cut to the screen. None: the region would be one line (or less).
+fn screen_write_scrollregion_to(rupper: u32, rlower: u32, sy: u32) -> Option<(u32, u32)> {
+    let (rupper, rlower) = (rupper.min(sy - 1), rlower.min(sy - 1));
+
+    if rupper >= rlower {
+        return None;
+    }
+    Some((rupper, rlower))
+}
+
 /// Set scroll region.
-pub unsafe fn screen_write_scrollregion(
-    ctx: *mut screen_write_ctx,
-    mut rupper: u32,
-    mut rlower: u32,
-) {
+pub unsafe fn screen_write_scrollregion(ctx: *mut screen_write_ctx, rupper: u32, rlower: u32) {
     unsafe {
         let s = (*ctx).s;
 
-        if rupper > screen_size_y(s) - 1 {
-            rupper = screen_size_y(s) - 1;
-        }
-        if rlower > screen_size_y(s) - 1 {
-            rlower = screen_size_y(s) - 1;
-        }
-        if rupper >= rlower {
+        let Some((rupper, rlower)) = screen_write_scrollregion_to(rupper, rlower, screen_size_y(s))
+        else {
             return;
-        } // cannot be one line
+        }; // cannot be one line
 
         screen_write_collect_flush(ctx, 0, "screen_write_scrollregion");
 
@@ -2965,30 +3018,31 @@ pub unsafe fn screen_write_collect_add(ctx: *mut screen_write_ctx, gc: *const gr
 }
 
 /// Write cell data.
-pub unsafe fn screen_write_cell(ctx: *mut screen_write_ctx, gc: *const grid_cell) {
+pub unsafe fn screen_write_cell(ctx: *mut screen_write_ctx, gcp: *const grid_cell) {
     unsafe {
         let s = (*ctx).s;
         let gd = screen_grid(s);
-        let ud = &raw const (*gc).data;
+        // The cell belongs to the caller: nothing here writes to it, and it is not in the grid
+        // (a grid keeps entries, not cells).
+        let gc = &*gcp;
 
-        let mut tmp_gc: grid_cell = zeroed();
         let mut ttyctx: tty_ctx = zeroed();
 
         let sx = screen_size_x(s);
         let sy = screen_size_y(s);
 
-        let width = (*ud).width as u32;
+        let width = gc.data.width as u32;
         // xx, not_wrap;
         let mut skip = true;
         let mut redraw = false;
 
         // Ignore padding cells.
-        if (*gc).flags.intersects(grid_flag::PADDING) {
+        if gc.flags.intersects(grid_flag::PADDING) {
             return;
         }
 
         // Get the previous cell to check for combining.
-        if screen_write_combine(ctx, gc) != 0 {
+        if screen_write_combine(ctx, gc) {
             return;
         }
 
@@ -3024,12 +3078,20 @@ pub unsafe fn screen_write_cell(ctx: *mut screen_write_ctx, gc: *const grid_cell
         }
         screen_write_initctx(ctx, &raw mut ttyctx, 0, 0);
 
-        // Handle overwriting of UTF-8 characters.
-        let y = (*screen_grid(s)).hsize + (*s).cy;
-        let gl: *mut grid_line = grid_get_line(&mut *screen_grid(s), y);
-        if (*gl).flags.intersects(grid_line_flag::EXTENDED) {
-            let mut now_gc = grid_view_get_cell(&*gd, (*s).cx, (*s).cy);
-            if screen_write_overwrite(ctx, &raw mut now_gc, width) != 0 {
+        // Handle overwriting of UTF-8 characters. The line is read once: if nothing changes it
+        // below (skip stays true), these are still what the line holds at the cursor.
+        let y = (*gd).hsize + (*s).cy;
+        let (extended, cellsize, entry) = {
+            let gl = grid_get_line(&mut *gd, y);
+            (
+                gl.flags.intersects(grid_line_flag::EXTENDED),
+                gl.cellsize as u32,
+                gl.cell_entry((*s).cx).copied(),
+            )
+        };
+        if extended {
+            let now_gc = grid_view_get_cell(&*gd, (*s).cx, (*s).cy);
+            if screen_write_overwrite(ctx, &now_gc, width) {
                 redraw = true;
                 skip = false;
             }
@@ -3039,23 +3101,23 @@ pub unsafe fn screen_write_cell(ctx: *mut screen_write_ctx, gc: *const grid_cell
         // already ensured there is enough room.
         for xx in ((*s).cx + 1)..((*s).cx + width) {
             // log_debug("%s: new padding at %u,%u", __func__, xx, (*s).cy);
-            grid_view_set_padding(&mut *gd, xx, (*s).cy, (*gc).bg);
+            grid_view_set_padding(&mut *gd, xx, (*s).cy, gc.bg);
             skip = false;
         }
 
         // If no change, do not draw.
         if skip {
-            if (*s).cx >= (*gl).cellsize as u32 {
-                skip = grid_cells_equal(&*gc, &GRID_DEFAULT_CELL);
-            } else if let Some(gce) = (*gl).cell_entry((*s).cx)
+            if (*s).cx >= cellsize {
+                skip = grid_cells_equal(gc, &GRID_DEFAULT_CELL);
+            } else if let Some(gce) = entry
                 && (gce.flags.intersects(grid_flag::EXTENDED)
-                    || (*gc).flags != gce.flags
-                    || (*gc).attr.bits() != gce.attr() as u16
-                    || (*gc).fg != gce.fg() as i32
-                    || (*gc).bg != gce.bg() as i32
-                    || (*gc).data.width != 1
-                    || (*gc).data.size != 1
-                    || gce.data() != (*gc).data.data[0])
+                    || gc.flags != gce.flags
+                    || gc.attr.bits() != gce.attr() as u16
+                    || gc.fg != gce.fg() as i32
+                    || gc.bg != gce.bg() as i32
+                    || gc.data.width != 1
+                    || gc.data.size != 1
+                    || gce.data() != gc.data.data[0])
             {
                 skip = false;
             }
@@ -3063,16 +3125,20 @@ pub unsafe fn screen_write_cell(ctx: *mut screen_write_ctx, gc: *const grid_cell
 
         // Update the selected flag and set the cell.
         let selected = screen_check_selection(&*s, (*s).cx, (*s).cy);
-        if selected && !(*gc).flags.intersects(grid_flag::SELECTED) {
-            memcpy__(&raw mut tmp_gc, gc);
-            tmp_gc.flags |= grid_flag::SELECTED;
-            grid_view_set_cell(&mut *gd, (*s).cx, (*s).cy, &tmp_gc);
-        } else if !selected && ((*gc).flags.intersects(grid_flag::SELECTED)) {
-            memcpy__(&raw mut tmp_gc, gc);
-            tmp_gc.flags &= !grid_flag::SELECTED;
-            grid_view_set_cell(&mut *gd, (*s).cx, (*s).cy, &tmp_gc);
+        if selected && !gc.flags.intersects(grid_flag::SELECTED) {
+            let gc = grid_cell {
+                flags: gc.flags | grid_flag::SELECTED,
+                ..*gc
+            };
+            grid_view_set_cell(&mut *gd, (*s).cx, (*s).cy, &gc);
+        } else if !selected && gc.flags.intersects(grid_flag::SELECTED) {
+            let gc = grid_cell {
+                flags: gc.flags & !grid_flag::SELECTED,
+                ..*gc
+            };
+            grid_view_set_cell(&mut *gd, (*s).cx, (*s).cy, &gc);
         } else if !skip {
-            grid_view_set_cell(&mut *gd, (*s).cx, (*s).cy, &*gc);
+            grid_view_set_cell(&mut *gd, (*s).cx, (*s).cy, gc);
         }
         if selected {
             skip = false;
@@ -3110,15 +3176,17 @@ pub unsafe fn screen_write_cell(ctx: *mut screen_write_ctx, gc: *const grid_cell
             return;
         }
 
-        // Work out the cell attributes.
-        if !(selected && screen_select_cell(&*s, &mut tmp_gc, &*gc)) {
-            memcpy__(&raw mut tmp_gc, gc);
+        // Work out the cell attributes. (A selection that is hidden gives no cell and leaves the
+        // copy as it is.)
+        let mut tmp_gc = *gc;
+        if selected {
+            screen_select_cell(&*s, &mut tmp_gc, gc);
         }
-        ttyctx.cell = &tmp_gc;
 
         // If the cell is fully visible, it can be written entirely.
         let vis: u32 = ranges.iter().map(|&(_, n)| n).sum();
         if vis >= width {
+            ttyctx.cell = &raw const tmp_gc;
             tty_write(tty_cmd_cell, &raw mut ttyctx);
             return;
         }
@@ -3126,6 +3194,7 @@ pub unsafe fn screen_write_cell(ctx: *mut screen_write_ctx, gc: *const grid_cell
         // Otherwise this is a wide character or tab partly obscured. Write spaces in the visible
         // regions.
         utf8_set(&mut tmp_gc.data, b' ');
+        ttyctx.cell = &raw const tmp_gc;
         for (cx, nx) in ranges {
             for n in 0..nx {
                 ttyctx.ocx = cx + n;
@@ -3136,43 +3205,45 @@ pub unsafe fn screen_write_cell(ctx: *mut screen_write_ctx, gc: *const grid_cell
 }
 
 /// Combine a UTF-8 zero-width character onto the previous if necessary.
-pub unsafe fn screen_write_combine(ctx: *mut screen_write_ctx, gc: *const grid_cell) -> i32 {
+///
+/// Gives true if the character was used (or has to be ignored) and false if the caller writes it.
+pub unsafe fn screen_write_combine(ctx: *mut screen_write_ctx, gc: &grid_cell) -> bool {
     unsafe {
         let s = (*ctx).s;
         let gd = screen_grid(s);
-        let ud: *const utf8_data = &raw const (*gc).data;
+        let ud = &gc.data;
         let mut cx = (*s).cx;
         let cy = (*s).cy;
 
         let mut ttyctx: tty_ctx = zeroed();
 
-        let mut force_wide = 0;
-        let mut zero_width = 0;
+        let mut force_wide = false;
+        let mut zero_width = false;
 
         // Ignore U+3164 HANGUL_FILLER entirely.
-        if utf8_is_hangul_filler(&*ud) {
-            return 1;
+        if utf8_is_hangul_filler(ud) {
+            return true;
         }
 
         // Is this character which makes no sense without being combined? If
-        // this is true then flag it here and discard the character (return 1)
+        // this is true then flag it here and discard the character (return true)
         // if we cannot combine it.
-        if utf8_is_zwj(&*ud) {
-            zero_width = 1;
-        } else if utf8_is_vs(&*ud) {
-            zero_width = 1;
+        if utf8_is_zwj(ud) {
+            zero_width = true;
+        } else if utf8_is_vs(ud) {
+            zero_width = true;
             if options_get_number_(GLOBAL_OPTIONS, "variation-selector-always-wide") != 0 {
-                force_wide = 1;
+                force_wide = true;
             }
-        } else if (*ud).width == 0 {
-            zero_width = 1;
+        } else if ud.width == 0 {
+            zero_width = true;
         }
 
         // Cannot combine empty character or at left.
-        if (*ud).size < 2 || cx == 0 {
+        if ud.size < 2 || cx == 0 {
             return zero_width;
         }
-        // log_debug("%s: character %.*s at %u,%u (width %u)", __func__, (int)(*ud).size, (*ud).data, cx, cy, (*ud).width);
+        // log_debug("%s: character %.*s at %u,%u (width %u)", __func__, (int)ud.size, ud.data, cx, cy, ud.width);
 
         // Find the cell to combine with.
         let mut n = 1;
@@ -3188,53 +3259,50 @@ pub unsafe fn screen_write_combine(ctx: *mut screen_write_ctx, gc: *const grid_c
         // Check if we need to combine characters. This could be a Korean
         // Hangul Jamo character, zero width (set above), a modifier character
         // (with an existing Unicode character) or a previous ZWJ.
-        if zero_width == 0 {
-            match hanguljamo_check_state(&last.data, &*ud) {
-                hanguljamo_state::HANGULJAMO_STATE_NOT_COMPOSABLE => return 1,
-                hanguljamo_state::HANGULJAMO_STATE_CHOSEONG => return 0,
+        if !zero_width {
+            match hanguljamo_check_state(&last.data, ud) {
+                hanguljamo_state::HANGULJAMO_STATE_NOT_COMPOSABLE => return true,
+                hanguljamo_state::HANGULJAMO_STATE_CHOSEONG => return false,
                 hanguljamo_state::HANGULJAMO_STATE_COMPOSABLE => (),
                 hanguljamo_state::HANGULJAMO_STATE_NOT_HANGULJAMO => {
-                    if utf8_should_combine(&last.data, &*ud)
-                        || utf8_should_combine(&*ud, &last.data)
-                    {
-                        force_wide = 1;
+                    if utf8_should_combine(&last.data, ud) || utf8_should_combine(ud, &last.data) {
+                        force_wide = true;
                     } else if !utf8_has_zwj(&last.data) {
-                        return 0;
+                        return false;
                     }
                 }
             }
         }
 
         // Check if this combined character would be too long.
-        if last.data.size + (*ud).size > UTF8_SIZE as u8 {
+        if last.data.size + ud.size > UTF8_SIZE as u8 {
             return zero_width;
         }
 
         // Combining; flush any pending output.
         screen_write_collect_flush(ctx, 0, "screen_write_combine");
 
-        // log_debug("%s: %.*s -> %.*s at %u,%u (offset %u, width %u)", __func__, (int)(*ud).size, (*ud).data, (int)last.data.size, last.data.data, cx - n, cy, n, last.data.width);
+        // log_debug("%s: %.*s -> %.*s at %u,%u (offset %u, width %u)", __func__, (int)ud.size, ud.data, (int)last.data.size, last.data.data, cx - n, cy, n, last.data.width);
 
-        // Append the data.
-        libc::memcpy(
-            (&raw mut last.data.data[last.data.size as usize]).cast(),
-            (&raw const (*ud).data).cast(),
-            (*ud).size as usize,
-        );
-        last.data.size += (*ud).size;
+        // Append the data. (The sizes are checked above: they fit in the data.)
+        let (at, add) = (last.data.size as usize, ud.size as usize);
+        if let (Some(to), Some(from)) = (last.data.data.get_mut(at..at + add), ud.data.get(..add)) {
+            to.copy_from_slice(from);
+        }
+        last.data.size += ud.size;
 
         // Force the width to 2 for modifiers and variation selector.
-        if last.data.width == 1 && force_wide != 0 {
+        if last.data.width == 1 && force_wide {
             last.data.width = 2;
             n = 2;
             cx += 1;
         } else {
-            force_wide = 0;
+            force_wide = false;
         }
 
         // Set the new cell.
         grid_view_set_cell(&mut *gd, cx - n, cy, &last);
-        if force_wide != 0 {
+        if force_wide {
             grid_view_set_padding(&mut *gd, cx - 1, cy, last.bg);
         }
 
@@ -3246,7 +3314,7 @@ pub unsafe fn screen_write_combine(ctx: *mut screen_write_ctx, gc: *const grid_c
             .map(|&(_, width)| width)
             .sum();
         if vis < n {
-            return 1;
+            return true;
         }
 
         // Redraw the combined cell. If forcing the cell to width 2, reset the
@@ -3256,7 +3324,7 @@ pub unsafe fn screen_write_combine(ctx: *mut screen_write_ctx, gc: *const grid_c
         screen_write_set_cursor(ctx, cx as i32 - n as i32, cy as i32);
         screen_write_initctx(ctx, &raw mut ttyctx, 0, 0);
         ttyctx.cell = &raw const last;
-        if force_wide != 0 {
+        if force_wide {
             ttyctx.flags |= tty_ctx_flags::TTY_CTX_CELL_INVALIDATE;
         }
         if screen_write_should_draw_line(ctx, cy) {
@@ -3264,7 +3332,7 @@ pub unsafe fn screen_write_combine(ctx: *mut screen_write_ctx, gc: *const grid_c
         }
         screen_write_set_cursor(ctx, cx as i32, cy as i32);
 
-        1
+        true
     }
 }
 
@@ -3276,18 +3344,20 @@ pub unsafe fn screen_write_combine(ctx: *mut screen_write_ctx, gc: *const grid_c
 // character, it is necessary to also overwrite any other cells which covered
 // by the same character.
 
+/// Clear the padding cells around the cell `gc` at the cursor, which a cell of `width` cells is
+/// going to overwrite. Gives true if a cell was cleared.
 pub unsafe fn screen_write_overwrite(
     ctx: *mut screen_write_ctx,
-    gc: *mut grid_cell,
+    gc: &grid_cell,
     width: u32,
-) -> i32 {
+) -> bool {
     unsafe {
         let s = (*ctx).s;
         let gd = screen_grid(s);
 
-        let mut done = 0;
+        let mut done = false;
 
-        if (*gc).flags.intersects(grid_flag::PADDING) {
+        if gc.flags.intersects(grid_flag::PADDING) {
             // A padding cell, so clear any following and leading padding
             // cells back to the character. Don't overwrite the current
             // cell as that happens later anyway.
@@ -3307,12 +3377,12 @@ pub unsafe fn screen_write_overwrite(
             // Overwrite the character at the start of this padding.
             // log_debug("%s: character at %u,%u", __func__, xx, (*s).cy);
             screen_write_clear_cell(&mut *gd, xx, (*s).cy);
-            done = 1;
+            done = true;
         }
 
         // Overwrite any padding cells that belong to any UTF-8 characters
         // we'll be overwriting with the current character.
-        if width != 1 || (*gc).data.width != 1 || (*gc).flags.intersects(grid_flag::PADDING) {
+        if width != 1 || gc.data.width != 1 || gc.flags.intersects(grid_flag::PADDING) {
             let mut xx = (*s).cx + width - 1;
             while {
                 xx += 1;
@@ -3324,7 +3394,7 @@ pub unsafe fn screen_write_overwrite(
                 }
                 // log_debug("%s: overwrite at %u,%u", __func__, xx, (*s).cy);
                 screen_write_clear_cell(&mut *gd, xx, (*s).cy);
-                done = 1;
+                done = true;
             }
         }
 
@@ -3648,6 +3718,124 @@ mod tests {
             gc.flags = flag;
             assert!(screen_write_cell_is_single(&gc), "{:#x}", flag.bits());
         }
+    }
+
+    #[test]
+    fn the_cursor_up_stops_at_the_region_and_leaves_the_column_after_the_last() {
+        // (cx, cy, ny, rupper, sx)
+        assert_eq!(screen_write_cursorup_to(5, 10, 0, 3, 80), (5, 9));
+        assert_eq!(screen_write_cursorup_to(5, 10, 100, 3, 80), (5, 3));
+        // Above the region the cursor stops at the top of the screen.
+        assert_eq!(screen_write_cursorup_to(5, 2, 5, 4, 80), (5, 0));
+        assert_eq!(screen_write_cursorup_to(80, 5, 1, 0, 80), (79, 4));
+    }
+
+    #[test]
+    fn the_cursor_down_stops_at_the_region_and_at_the_screen() {
+        // (cx, cy, ny, rlower, sx, sy)
+        let down = screen_write_cursordown_to;
+        assert_eq!(down(5, 3, 0, 10, 80, 24), Some((5, 4)));
+        assert_eq!(down(5, 3, 100, 10, 80, 24), Some((5, 10)));
+        // Below the region the cursor stops at the bottom of the screen.
+        assert_eq!(down(5, 12, 100, 10, 80, 24), Some((5, 23)));
+        // At the end of the region it does not move, but after the last column it does.
+        assert_eq!(down(5, 10, 3, 10, 80, 24), None);
+        assert_eq!(down(80, 10, 3, 10, 80, 24), Some((79, 10)));
+    }
+
+    #[test]
+    fn the_cursor_right_and_left_stop_at_the_edges() {
+        assert_eq!(screen_write_cursorright_to(0, 0, 80), Some(1));
+        assert_eq!(screen_write_cursorright_to(78, 5, 80), Some(79));
+        assert_eq!(screen_write_cursorright_to(79, 1, 80), None);
+        // After the last column the room wraps as in C: nx is not cut (the caller cuts the
+        // column).
+        assert_eq!(screen_write_cursorright_to(80, 3, 80), Some(83));
+
+        assert_eq!(screen_write_cursorleft_to(5, 0), Some(4));
+        assert_eq!(screen_write_cursorleft_to(3, 10), Some(0));
+        assert_eq!(screen_write_cursorleft_to(0, 1), None);
+    }
+
+    #[test]
+    fn a_cursor_move_is_cut_to_the_screen_and_in_origin_mode_to_the_region() {
+        let to =
+            |px, py, origin, region| screen_write_cursormove_to(px, py, origin, region, (80, 24));
+        assert_eq!(to(3, 4, false, (0, 23)), (3, 4));
+        assert_eq!(to(100, 100, false, (0, 23)), (79, 23));
+        assert_eq!(to(-1, -1, false, (0, 23)), (-1, -1));
+        // The row is counted from the top of the region, and cut to its bottom.
+        assert_eq!(to(0, 2, true, (5, 10)), (0, 7));
+        assert_eq!(to(0, 9, true, (5, 10)), (0, 10));
+        assert_eq!(to(0, -1, true, (5, 10)), (0, -1));
+    }
+
+    #[test]
+    fn a_scroll_region_is_cut_to_the_screen_and_has_two_lines() {
+        assert_eq!(screen_write_scrollregion_to(0, 23, 24), Some((0, 23)));
+        assert_eq!(screen_write_scrollregion_to(5, 100, 24), Some((5, 23)));
+        assert_eq!(screen_write_scrollregion_to(5, 5, 24), None);
+        assert_eq!(screen_write_scrollregion_to(30, 40, 24), None);
+    }
+
+    #[test]
+    fn the_width_of_a_string_counts_its_cells() {
+        let width = |text: &[u8]| screen_write_text_width(text);
+        assert_eq!(width(b"abc"), 3);
+        // A tab takes one cell, other control bytes none.
+        assert_eq!(width(b"a\tb"), 3);
+        assert_eq!(width(b"a\x01\x1fb"), 2);
+        assert_eq!(width("é".as_bytes()), 1);
+        assert_eq!(width("漢字".as_bytes()), 4);
+        // A byte that begins no character, and a bad continuation, take none.
+        assert_eq!(width(b"a\xffb"), 2);
+        assert_eq!(width(b"a\xc3(b"), 2);
+        // A string that ends inside a character ends there.
+        assert_eq!(width(b"ab\xe6\xbc"), 2);
+        // A string ends at a NUL.
+        assert_eq!(width(screen_write_c_str("ab\0cd")), 2);
+        assert_eq!(screen_write_strlen_(format_args!("{}", "漢a")), 3);
+    }
+
+    #[test]
+    fn a_utf8_character_is_read_with_the_position_after_it() {
+        assert!(matches!(
+            screen_write_read_utf8("é!".as_bytes(), 0),
+            (screen_write_utf8::Char(ud), 2) if ud.size == 2 && ud.width == 1
+        ));
+        assert!(matches!(
+            screen_write_read_utf8(b"\x80", 0),
+            (screen_write_utf8::Plain, 0)
+        ));
+        assert!(matches!(
+            screen_write_read_utf8(b"\xc3(", 0),
+            (screen_write_utf8::Invalid, 2)
+        ));
+        assert!(matches!(
+            screen_write_read_utf8(b"a\xe6\xbc", 1),
+            (screen_write_utf8::Cut, 2)
+        ));
+    }
+
+    #[test]
+    fn a_border_set_picks_the_character_set_and_the_character() {
+        let mut gc = GRID_DEFAULT_CELL;
+        screen_write_box_border_set(box_lines::BOX_LINES_SINGLE, cell_type::CELL_LR, &mut gc);
+        assert!(gc.attr.intersects(grid_attr::GRID_ATTR_CHARSET));
+        assert_eq!(gc.data.data[0], CELL_BORDERS[cell_type::CELL_LR as usize]);
+
+        screen_write_box_border_set(box_lines::BOX_LINES_DOUBLE, cell_type::CELL_LR, &mut gc);
+        assert!(!gc.attr.intersects(grid_attr::GRID_ATTR_CHARSET));
+        assert_eq!(gc.data.data[..gc.data.size as usize], *"═".as_bytes());
+
+        screen_write_box_border_set(box_lines::BOX_LINES_SIMPLE, cell_type::CELL_UD, &mut gc);
+        assert_eq!(gc.data.data[0], SIMPLE_BORDERS[cell_type::CELL_UD as usize]);
+        assert_eq!(gc.data.size, 1);
+
+        // No border leaves the cell as it is.
+        let before = gc.data.data;
+        screen_write_box_border_set(box_lines::BOX_LINES_NONE, cell_type::CELL_LR, &mut gc);
+        assert_eq!(gc.data.data, before);
     }
 
     /// The runs of a line as (x, used, text or clear, wrapped).
