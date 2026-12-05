@@ -125,7 +125,7 @@ what tmux 3.8 does. Only `display-message -a` lists two more formats.
 
 An example `~/.config/retmux/retmux.conf`:
 
-```
+```text
 set -g @agents-width 36                 # the most columns of the sidebar
 set -g @agents-names 'my-agent'         # more program names of agents
 set -g @agents-notify 'terminal message'
