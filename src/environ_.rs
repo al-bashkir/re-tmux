@@ -196,11 +196,7 @@ impl Environ {
         }
 
         if !no_term {
-            env.set(
-                b"TERM",
-                none,
-                format!("{}", _b(default_terminal)).as_bytes(),
-            );
+            env.set(b"TERM", none, default_terminal);
             env.set(b"TERM_PROGRAM", none, b"tmux");
             env.set(b"TERM_PROGRAM_VERSION", none, getversion().as_bytes());
             env.set(b"COLORTERM", none, b"truecolor");
@@ -214,8 +210,9 @@ impl Environ {
         }
 
         let idx = session.map_or(-1, |(_, id)| id as i32);
-        let tmux = format!("{},{},{}", _b(socket_path), std::process::id(), idx);
-        env.set(b"TMUX", none, tmux.as_bytes());
+        let mut tmux = until_nul(socket_path).to_vec();
+        tmux.extend_from_slice(format!(",{},{}", std::process::id(), idx).as_bytes());
+        env.set(b"TMUX", none, &tmux);
 
         env
     }
@@ -640,15 +637,16 @@ mod tests {
         assert_eq!(value_of(&env, b"TMUX"), Some(want.into_bytes()));
     }
 
-    // As for update: the bytes that are not valid UTF-8 become `%s-invalid-utf8`. This pins what
-    // retmux prints now; C tmux copies the bytes.
+    // The bytes that are not valid UTF-8 in the terminal and in the socket path are copied, as C
+    // tmux does.
     #[test]
-    fn for_session_stores_a_text_for_a_terminal_or_path_that_is_not_utf8() {
+    fn for_session_copies_a_terminal_or_path_that_is_not_utf8() {
         let global = Environ::new();
         let env = Environ::for_session(&global, None, b"vt\xff", b"/tmp/\x80s", false);
-        assert_eq!(value_of(&env, b"TERM"), Some(b"%s-invalid-utf8".to_vec()));
-        let want = format!("%s-invalid-utf8,{},-1", std::process::id());
-        assert_eq!(value_of(&env, b"TMUX"), Some(want.into_bytes()));
+        assert_eq!(value_of(&env, b"TERM"), Some(b"vt\xff".to_vec()));
+        let mut want = b"/tmp/\x80s".to_vec();
+        want.extend_from_slice(format!(",{},-1", std::process::id()).as_bytes());
+        assert_eq!(value_of(&env, b"TMUX"), Some(want));
     }
 
     #[test]
