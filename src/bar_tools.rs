@@ -4,7 +4,9 @@
 //! result of the run (the exit code and the whole output) into the text of the block. The server
 //! never waits for a tool, and never reads a directory of a pane: the tool does, in a job.
 use crate::agent_sidebar::client_options;
-use crate::bar_data::{data_name, flag_option, number_option, padded, parse_number, text_option};
+use crate::bar_data::{
+    data_name, flag_option, labelled, number_option, padded, parse_number, text_option,
+};
 use crate::bar_plugin::{ToolResult, clean_text, expand_bytes, sh_quote, tool_result};
 use crate::options_::options_get_user;
 use crate::*;
@@ -403,6 +405,141 @@ pub fn terraform_text(r: &ToolResult, label: &[u8], hide: bool) -> Vec<u8> {
         .join(&b' ')
 }
 
+// ---- kubernetes-context ----
+
+/// The options of the kubernetes-context word.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KubeOptions {
+    /// Show an EKS cluster ARN as the name of the cluster.
+    pub hide_arn: bool,
+    /// Put the account of an EKS cluster ARN before the name.
+    pub extract_account: bool,
+    pub hide_user: bool,
+    /// Show the name of the context only.
+    pub only_context: bool,
+    /// Show nothing when there is no valid configuration.
+    pub hide_no_config: bool,
+    pub label: Vec<u8>,
+}
+
+/// The command of the kubernetes-context word: one `kubectl` that prints the context, the user,
+/// the cluster and the namespace, a line each. It has no value of the user, so nothing is quoted.
+pub const KUBE_COMMAND: &[u8] = br#"kubectl config view --minify -o 'jsonpath={.current-context}{"\n"}{.contexts[0].context.user}{"\n"}{.contexts[0].context.cluster}{"\n"}{.contexts[0].context.namespace}{"\n"}'"#;
+
+/// `(account, name)` of a cluster ARN: `^arn:(aws|aws-[a-z-]*-gov):eks:[a-z0-9-]*:[0-9]*:cluster/[a-z0-9-]*$`.
+fn eks_arn(cluster: &[u8]) -> Option<(&[u8], &[u8])> {
+    let all = |ok: fn(u8) -> bool, bytes: &[u8]| bytes.iter().copied().all(ok);
+    let name_byte: fn(u8) -> bool = |b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
+    let [b"arn", partition, b"eks", region, account, tail] =
+        cluster.split(|&b| b == b':').collect::<Vec<_>>()[..]
+    else {
+        return None;
+    };
+    let name = tail.strip_prefix(b"cluster/")?;
+    let partition_ok = partition == b"aws"
+        || partition
+            .strip_prefix(b"aws-")
+            .and_then(|p| p.strip_suffix(b"-gov"))
+            .is_some_and(|p| all(|b| b.is_ascii_lowercase() || b == b'-', p));
+    (partition_ok
+        && all(name_byte, region)
+        && all(|b| b.is_ascii_digit(), account)
+        && all(name_byte, name))
+    .then_some((account, name))
+}
+
+/// The text of the kubernetes-context word: `<user>@<cluster>:<namespace>`.
+pub fn kube_text(r: &ToolResult, o: &KubeOptions) -> Vec<u8> {
+    let mut lines = r.output.split(|&b| b == b'\n').map(<[u8]>::trim_ascii);
+    let mut next = || lines.next().unwrap_or_default();
+    let (context, user, cluster, namespace) = (next(), next(), next(), next());
+    let text = if r.exit != Some(0)
+        || [context, user, cluster, namespace]
+            .iter()
+            .all(|l| l.is_empty())
+    {
+        if o.hide_no_config {
+            return Vec::new();
+        }
+        b"kubeconfig not valid".to_vec()
+    } else if o.only_context {
+        context.to_vec()
+    } else {
+        let mut cluster = cluster.to_vec();
+        if (o.hide_arn || o.extract_account)
+            && let Some((account, name)) = eks_arn(&cluster)
+        {
+            cluster = if o.extract_account {
+                [account, b"/", name].concat()
+            } else {
+                name.to_vec()
+            };
+        }
+        let mut text = Vec::new();
+        if !o.hide_user && !user.is_empty() {
+            text.extend_from_slice(&[user, b"@"].concat());
+        }
+        text.extend_from_slice(&cluster);
+        if !namespace.is_empty() {
+            text.extend_from_slice(&[b":", namespace].concat());
+        }
+        text
+    };
+    if o.label.is_empty() || text.is_empty() {
+        text
+    } else {
+        labelled(&o.label, &text)
+    }
+}
+
+// ---- krbtgt ----
+
+/// The principal with the `@` that the cache list shows (`alice` is `alice@`; `alice@EX.COM` stays).
+fn with_at(principal: &[u8]) -> Vec<u8> {
+    if principal.contains(&b'@') {
+        principal.to_vec()
+    } else {
+        [principal, b"@"].concat()
+    }
+}
+
+/// The command of the krbtgt word: the cache of the principal (the first of `klist -l` whose name
+/// starts with it) and its list of tickets. None for no principal.
+pub fn krbtgt_command(principal: &[u8]) -> Option<Vec<u8>> {
+    (!principal.is_empty()).then(|| {
+        [
+            &b"cc=$(klist -l | awk -v p="[..],
+            &sh_quote(&with_at(principal)),
+            b" 'index($1, p) == 1 { print $2; exit }') && [ -n \"$cc\" ] && LC_ALL=C klist \"$cc\"",
+        ]
+        .concat()
+    })
+}
+
+/// The text of the krbtgt word: `<principal> <expiry time>` of the ticket-granting ticket, or
+/// `<principal> -` when there is none. `principal` has its `@` (see `with_at`).
+pub fn krbtgt_text(r: &ToolResult, principal: &[u8], label: &[u8]) -> Vec<u8> {
+    let expiry = (r.exit == Some(0))
+        .then(|| {
+            r.output
+                .split(|&b| b == b'\n')
+                .filter(|l| l.windows(7).any(|w| w == b"krbtgt/"))
+                .find_map(|l| {
+                    l.split(u8::is_ascii_whitespace)
+                        .filter(|f| !f.is_empty())
+                        .nth(3)
+                })
+        })
+        .flatten()
+        .unwrap_or(b"-");
+    let text = [principal, b" ", expiry].concat();
+    if label.is_empty() {
+        text
+    } else {
+        labelled(label, &text)
+    }
+}
+
 // ---- The line builder ----
 
 /// The block text of a tool word for the client: padded and escaped, or empty when the word has
@@ -418,7 +555,9 @@ pub unsafe fn tool_markup(word: BarWord, c: *mut client, ft: *mut format_tree) -
     let interval: u64 = number_option(oo, &opt("interval"), DEFAULT_INTERVAL);
     // SAFETY: the caller gives a valid tree.
     let dir = unsafe { expand_bytes(ft, b"#{pane_current_path}") };
-    if dir.is_empty() {
+    // These two run in the directory of the session (see `start_run`), not in that of the pane.
+    let needs_dir = !matches!(word, BarWord::KubernetesContext | BarWord::Krbtgt);
+    if needs_dir && dir.is_empty() {
         return Vec::new();
     }
     let run = |command: &[u8]| {
@@ -445,6 +584,27 @@ pub unsafe fn tool_markup(word: BarWord, c: *mut client, ft: *mut format_tree) -
             let hide = flag_option(oo, &opt("hide"), false);
             run(&terraform_command(&dir))
                 .map_or_else(Vec::new, |result| terraform_text(&result, &label, hide))
+        }
+        BarWord::KubernetesContext => {
+            let o = KubeOptions {
+                hide_arn: flag_option(oo, &opt("eks-hide-arn"), false),
+                extract_account: flag_option(oo, &opt("eks-extract-account"), false),
+                hide_user: flag_option(oo, &opt("hide-user"), false),
+                only_context: flag_option(oo, &opt("show-only-context"), false),
+                hide_no_config: flag_option(oo, &opt("hide-no-config"), false),
+                label: text_option(oo, &opt("label"), ""),
+            };
+            run(KUBE_COMMAND).map_or_else(Vec::new, |result| kube_text(&result, &o))
+        }
+        BarWord::Krbtgt => {
+            let principal = text_option(oo, &opt("principal"), "");
+            let label = text_option(oo, &opt("label"), "");
+            // No principal: no command, nothing to show.
+            krbtgt_command(&principal)
+                .and_then(|command| run(&command))
+                .map_or_else(Vec::new, |result| {
+                    krbtgt_text(&result, &with_at(&principal), &label)
+                })
         }
         _ => return Vec::new(),
     };
@@ -688,5 +848,148 @@ mod tests {
         };
         assert_eq!(text(terraform_text(&none, b"", false)), "⚙\u{fe0f} N/A");
         assert_eq!(terraform_text(&none, b"", true), b"");
+    }
+
+    #[test]
+    fn kube_command_is_one_process() {
+        assert_eq!(
+            KUBE_COMMAND,
+            br#"kubectl config view --minify -o 'jsonpath={.current-context}{"\n"}{.contexts[0].context.user}{"\n"}{.contexts[0].context.cluster}{"\n"}{.contexts[0].context.namespace}{"\n"}'"#
+        );
+    }
+
+    #[test]
+    fn kube_texts() {
+        let kube = |out: &str, o: &KubeOptions| text(kube_text(&ok(out), o));
+        let d = KubeOptions::default();
+        assert_eq!(
+            kube("ctx\nalice\nprod-cluster\ndefault\n", &d),
+            "alice@prod-cluster:default"
+        );
+        assert_eq!(
+            kube("ctx\nalice\nprod-cluster\n\n", &d),
+            "alice@prod-cluster"
+        );
+        let no_user = KubeOptions {
+            hide_user: true,
+            ..KubeOptions::default()
+        };
+        assert_eq!(
+            kube("ctx\nalice\nprod-cluster\ndefault\n", &no_user),
+            "prod-cluster:default"
+        );
+        assert_eq!(
+            kube("ctx\n\nprod-cluster\ndefault\n", &d),
+            "prod-cluster:default"
+        );
+        let arn = "ctx\nalice\narn:aws:eks:eu-west-1:123456789012:cluster/prod\ndefault\n";
+        let hide = KubeOptions {
+            hide_arn: true,
+            ..KubeOptions::default()
+        };
+        assert_eq!(kube(arn, &hide), "alice@prod:default");
+        let account = KubeOptions {
+            hide_arn: true,
+            extract_account: true,
+            ..KubeOptions::default()
+        };
+        assert_eq!(kube(arn, &account), "alice@123456789012/prod:default");
+        assert_eq!(
+            kube(
+                "ctx\nalice\narn:aws-us-gov:eks:us-gov-west-1:123456789012:cluster/g\n\n",
+                &hide
+            ),
+            "alice@g"
+        );
+        // Not a cluster ARN: left as it is.
+        assert_eq!(
+            kube("ctx\nalice\narn:aws:eks:x\n\n", &hide),
+            "alice@arn:aws:eks:x"
+        );
+        assert_eq!(
+            kube(arn, &d),
+            "alice@arn:aws:eks:eu-west-1:123456789012:cluster/prod:default"
+        );
+        let only = KubeOptions {
+            only_context: true,
+            ..KubeOptions::default()
+        };
+        assert_eq!(kube("ctx\nalice\nprod-cluster\ndefault\n", &only), "ctx");
+        let label = KubeOptions {
+            label: b"K8s".to_vec(),
+            ..KubeOptions::default()
+        };
+        assert_eq!(
+            kube("ctx\nalice\nprod-cluster\ndefault\n", &label),
+            "K8s alice@prod-cluster:default"
+        );
+        let both = KubeOptions {
+            label: b"K8s".to_vec(),
+            only_context: true,
+            ..KubeOptions::default()
+        };
+        assert_eq!(
+            kube("ctx\nalice\nprod-cluster\ndefault\n", &both),
+            "K8s ctx"
+        );
+        // A failed run, and four empty lines, are no configuration.
+        let failed = ToolResult {
+            exit: Some(1),
+            output: Vec::new(),
+        };
+        assert_eq!(text(kube_text(&failed, &d)), "kubeconfig not valid");
+        assert_eq!(kube("\n\n\n\n", &d), "kubeconfig not valid");
+        let hidden = KubeOptions {
+            hide_no_config: true,
+            ..KubeOptions::default()
+        };
+        assert_eq!(kube_text(&failed, &hidden), b"");
+        assert_eq!(kube_text(&ok("\n\n\n\n"), &hidden), b"");
+    }
+
+    #[test]
+    fn krbtgt_command_quotes_the_principal() {
+        assert_eq!(krbtgt_command(b""), None);
+        assert_eq!(
+            krbtgt_command(b"alice").unwrap(),
+            br#"cc=$(klist -l | awk -v p='alice@' 'index($1, p) == 1 { print $2; exit }') && [ -n "$cc" ] && LC_ALL=C klist "$cc""#.to_vec()
+        );
+        assert!(
+            krbtgt_command(b"alice@EX.COM")
+                .unwrap()
+                .starts_with(b"cc=$(klist -l | awk -v p='alice@EX.COM' ")
+        );
+        assert!(
+            krbtgt_command(b"x'; touch y")
+                .unwrap()
+                .starts_with(b"cc=$(klist -l | awk -v p='x'\\''; touch y@' ")
+        );
+    }
+
+    #[test]
+    fn krbtgt_texts() {
+        let klist = "Ticket cache: KCM:1000\nValid starting     Expires            Service principal\n12/05/26 09:00:00  12/05/26 19:00:00  krbtgt/EX.COM@EX.COM\n";
+        assert_eq!(
+            text(krbtgt_text(&ok(klist), b"alice@", b"")),
+            "alice@ 19:00:00"
+        );
+        assert_eq!(
+            text(krbtgt_text(&ok(klist), b"alice@", b"KRB")),
+            "KRB alice@ 19:00:00"
+        );
+        let failed = ToolResult {
+            exit: Some(1),
+            output: Vec::new(),
+        };
+        assert_eq!(text(krbtgt_text(&failed, b"alice@", b"")), "alice@ -");
+        assert_eq!(
+            text(krbtgt_text(&failed, b"alice@", b"KRB")),
+            "KRB alice@ -"
+        );
+        // A cache with no krbtgt line has no time.
+        assert_eq!(
+            text(krbtgt_text(&ok("Ticket cache: KCM:1000\n"), b"alice@", b"")),
+            "alice@ -"
+        );
     }
 }

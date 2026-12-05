@@ -57,6 +57,8 @@ pub fn data_name(word: BarWord) -> &'static str {
         BarWord::Hg => "hg",
         BarWord::Fossil => "fossil",
         BarWord::Terraform => "terraform",
+        BarWord::KubernetesContext => "kubernetes-context",
+        BarWord::Krbtgt => "krbtgt",
         _ => "",
     }
 }
@@ -73,7 +75,9 @@ pub fn default_style(word: BarWord) -> &'static str {
         | BarWord::NetworkVpn
         | BarWord::AttachedClients
         | BarWord::SynchronizePanes
-        | BarWord::Continuum => "bg=#8be9fd,fg=#282a36",
+        | BarWord::Continuum
+        | BarWord::KubernetesContext
+        | BarWord::Krbtgt => "bg=#8be9fd,fg=#282a36",
         BarWord::Time => "bg=#6272a4,fg=#f8f8f2",
         BarWord::SysTemp | BarWord::SshSession | BarWord::Git | BarWord::Hg | BarWord::Fossil => {
             "bg=#50fa7b,fg=#282a36"
