@@ -12,6 +12,7 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use crate::compat::HOST_NAME_MAX;
+use crate::json::is_c_space;
 use crate::libc::{
     FIONREAD, FNM_CASEFOLD, TIOCSWINSZ, close, fnmatch, free, gethostname, gettimeofday, ioctl,
     memset, regcomp, regex_t, regexec, regfree, winsize,
@@ -2295,10 +2296,14 @@ pub unsafe fn window_pane_search(
             i = j;
 
             let mut line = grid_view_string_cells(screen_grid(s), 0, i, screen_size_x(s));
-            // The line is a C string: it ends at its first NUL byte. C also cuts the white space at
-            // its end. The code here did not (it gave `isspace` the low byte of the address of the
-            // byte, not the byte), so the line is not cut, as before.
+            // The line is a C string: it ends at its first NUL byte. As C, the white space at its
+            // end is cut.
             line.truncate(line.iter().position(|&c| c == 0).unwrap_or(line.len()));
+            let len = line
+                .iter()
+                .rposition(|&c| !is_c_space(c))
+                .map_or(0, |n| n + 1);
+            line.truncate(len);
             line.push(b'\0');
             let line = line.as_ptr();
 

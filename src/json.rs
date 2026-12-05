@@ -80,7 +80,7 @@ fn byte_at(input: &[u8], i: usize) -> u8 {
 }
 
 /// Same set as C isspace.
-fn is_c_space(c: u8) -> bool {
+pub(crate) fn is_c_space(c: u8) -> bool {
     matches!(c, b' ' | 0x09..=0x0d)
 }
 
