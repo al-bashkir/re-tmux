@@ -255,6 +255,8 @@ mod image_;
 #[cfg(feature = "sixel")]
 mod image_sixel;
 #[cfg(feature = "sixel")]
+use image_::{ImageId, ImageList};
+#[cfg(feature = "sixel")]
 use image_sixel::sixel_image;
 
 #[cfg(feature = "utempter")]
@@ -1071,40 +1073,6 @@ struct style {
     link: u32,
 }
 
-#[cfg(feature = "sixel")]
-impl crate::compat::queue::Entry<image, discr_all_entry> for image {
-    unsafe fn entry(this: *mut Self) -> *mut tailq_entry<image> {
-        unsafe { &raw mut (*this).all_entry }
-    }
-}
-#[cfg(feature = "sixel")]
-impl crate::compat::queue::Entry<image, discr_entry> for image {
-    unsafe fn entry(this: *mut Self) -> *mut tailq_entry<image> {
-        unsafe { &raw mut (*this).entry }
-    }
-}
-#[cfg(feature = "sixel")]
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct image {
-    s: *mut screen,
-    data: *mut sixel_image,
-    fallback: *mut u8,
-    px: u32,
-    py: u32,
-    sx: u32,
-    sy: u32,
-
-    /// The list of the screen (`images` or `saved_images`) that holds the image.
-    list: *mut images,
-    entry: tailq_entry<image>,
-
-    all_entry: tailq_entry<image>,
-}
-
-#[cfg(feature = "sixel")]
-type images = tailq_head<image>;
-
 /// Cursor style.
 #[repr(i32)]
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -1177,10 +1145,13 @@ struct screen {
     tabs: Option<Rc<RefCell<BitStr>>>,
     sel: *mut screen_sel,
 
+    /// The images on the screen, the oldest first (none until there is one). The store has the
+    /// images; an ID that the store does not know any more is dropped when a list is walked.
     #[cfg(feature = "sixel")]
-    images: images,
+    images: ImageList,
+    /// The images saved by the alternate screen.
     #[cfg(feature = "sixel")]
-    saved_images: images,
+    saved_images: ImageList,
 
     write_list: *mut screen_write_cline,
 
@@ -2102,7 +2073,7 @@ enum tty_ctx_data {
         size: usize,
     },
     #[cfg(feature = "sixel")]
-    Image(*mut image),
+    Image(ImageId),
 }
 
 impl tty_ctx_data {

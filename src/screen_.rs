@@ -108,10 +108,11 @@ pub unsafe fn screen_init(s: *mut screen, sx: u32, sy: u32, hlimit: u32) {
         std::ptr::write(&raw mut (*s).tabs, None);
         (*s).sel = null_mut();
 
+        // s may be uninitialised: write, do not drop the old value.
         #[cfg(feature = "sixel")]
         {
-            tailq_init(&raw mut (*s).images);
-            tailq_init(&raw mut (*s).saved_images);
+            std::ptr::write(&raw mut (*s).images, None);
+            std::ptr::write(&raw mut (*s).saved_images, None);
         }
 
         (*s).write_list = null_mut();
@@ -171,7 +172,7 @@ pub unsafe fn screen_reinit(s: *mut screen) {
         screen_set_progress_bar(s, progress_bar_state::PROGRESS_BAR_HIDDEN, 0);
 
         #[cfg(feature = "sixel")]
-        crate::image_::image_free_all(s);
+        crate::image_::image_free_all(&mut (*s).images);
 
         screen_reset_hyperlinks(s);
     }
@@ -212,15 +213,12 @@ pub unsafe fn screen_free(s: *mut screen) {
         }
         screen_free_titles(s);
 
-        // Images saved when entering the alternate screen stay linked in the
-        // global list: move them back so they are freed and unlinked here.
+        // Images saved when entering the alternate screen stay in the store: move them back so
+        // they are freed here.
         #[cfg(feature = "sixel")]
         {
-            tailq_concat::<_, discr_entry>(&raw mut (*s).images, &raw mut (*s).saved_images);
-            for im in tailq_foreach::<_, discr_entry>(&raw mut (*s).images) {
-                (*im.as_ptr()).list = &raw mut (*s).images;
-            }
-            crate::image_::image_free_all(s);
+            crate::image_::image_concat(&mut (*s).images, &mut (*s).saved_images);
+            crate::image_::image_free_all(&mut (*s).images);
         }
     }
 }
@@ -432,7 +430,7 @@ pub unsafe fn screen_resize_cursor(
         }
 
         #[cfg(feature = "sixel")]
-        crate::image_::image_free_all(s);
+        crate::image_::image_free_all(&mut (*s).images);
 
         if reflow != 0 {
             screen_reflow(s, sx, &mut cx, &mut cy, cursor);
@@ -820,12 +818,7 @@ pub unsafe fn screen_alternate_on(s: *mut screen, gc: *mut grid_cell, cursor: i3
         memcpy__(&raw mut (*s).saved_cell, gc);
 
         #[cfg(feature = "sixel")]
-        {
-            tailq_concat::<_, discr_entry>(&raw mut (*s).saved_images, &raw mut (*s).images);
-            for im in tailq_foreach::<_, discr_entry>(&raw mut (*s).saved_images) {
-                (*im.as_ptr()).list = &raw mut (*s).saved_images;
-            }
-        }
+        crate::image_::image_concat(&mut (*s).saved_images, &mut (*s).images);
 
         grid_view_clear(&mut *screen_grid(s), 0, 0, sx, sy, 8);
 
@@ -891,11 +884,8 @@ pub unsafe fn screen_alternate_off(s: *mut screen, gc: *mut grid_cell, cursor: i
 
         #[cfg(feature = "sixel")]
         {
-            crate::image_::image_free_all(s);
-            tailq_concat::<_, discr_entry>(&raw mut (*s).images, &raw mut (*s).saved_images);
-            for im in tailq_foreach::<_, discr_entry>(&raw mut (*s).images) {
-                (*im.as_ptr()).list = &raw mut (*s).images;
-            }
+            crate::image_::image_free_all(&mut (*s).images);
+            crate::image_::image_concat(&mut (*s).images, &mut (*s).saved_images);
         }
 
         if (*s).cx > screen_size_x(s) - 1 {

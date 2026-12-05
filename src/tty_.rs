@@ -1869,14 +1869,22 @@ pub unsafe fn tty_set_client_cb(ttyctx: *mut tty_ctx, c: *mut client) -> i32 {
 #[cfg(feature = "sixel")]
 pub unsafe fn tty_draw_images(c: *mut client, wp: *mut window_pane) {
     unsafe {
+        use crate::server_state::with_images;
+
         let s = (*wp).screen;
-        for im in tailq_foreach::<image, discr_entry>(&raw mut (*s).images).map(NonNull::as_ptr) {
+        let mut n = 0;
+        // Drawing an image does not change the list; an ID that the store does not know is no image.
+        while let Some(&id) = (*s).images.as_deref().and_then(|list| list.get(n)) {
+            n += 1;
+            let Some((px, py)) = with_images(|st| st.get(id).map(|im| (im.px, im.py))) else {
+                continue;
+            };
             let mut ttyctx: tty_ctx = zeroed();
             memset0(&raw mut ttyctx);
 
             // Set the client independent properties.
-            ttyctx.ocx = (*im).px;
-            ttyctx.ocy = (*im).py;
+            ttyctx.ocx = px;
+            ttyctx.ocy = py;
 
             ttyctx.orlower = (*s).rlower;
             ttyctx.orupper = (*s).rupper;
@@ -1886,7 +1894,7 @@ pub unsafe fn tty_draw_images(c: *mut client, wp: *mut window_pane) {
             ttyctx.sx = (*wp).sx;
             ttyctx.sy = (*wp).sy;
 
-            ttyctx.data = tty_ctx_data::Image(im);
+            ttyctx.data = tty_ctx_data::Image(id);
             ttyctx.arg = wp.cast();
             ttyctx.set_client_cb = Some(tty_set_client_cb);
             ttyctx.flags |= tty_ctx_flags::TTY_CTX_INVISIBLE_PANES;
@@ -2627,12 +2635,12 @@ pub unsafe fn tty_cmd_rawstring(tty: *mut tty, ctx: *const tty_ctx) {
 #[cfg(feature = "sixel")]
 pub unsafe fn tty_cmd_sixelimage(tty: *mut tty, ctx: *const tty_ctx) {
     use crate::image_sixel::{sixel_print, sixel_scale, sixel_size_in_cells};
+    use crate::server_state::with_images;
 
     unsafe {
-        let tty_ctx_data::Image(im) = (*ctx).data else {
+        let tty_ctx_data::Image(id) = (*ctx).data else {
             return;
         };
-        let si: &sixel_image = &*(*im).data;
         let cx = (*ctx).ocx;
         let cy = (*ctx).ocy;
 
@@ -2653,7 +2661,11 @@ pub unsafe fn tty_cmd_sixelimage(tty: *mut tty, ctx: *const tty_ctx) {
             fallback = 1;
         }
 
-        let (sx, sy) = sixel_size_in_cells(si);
+        // The store has the image (it is not freed while the command runs).
+        let Some((sx, sy)) = with_images(|st| st.get(id).map(|im| sixel_size_in_cells(&im.data)))
+        else {
+            return;
+        };
         log_debug!("tty_cmd_sixelimage: image is {sx}x{sy}");
         if !tty_clamp_area(
             tty,
@@ -2673,15 +2685,18 @@ pub unsafe fn tty_cmd_sixelimage(tty: *mut tty, ctx: *const tty_ctx) {
         }
         log_debug!("tty_cmd_sixelimage: clamping to {i},{j}-{rx},{ry} fallback={fallback}");
 
-        let data = if fallback == 1 {
-            Some(CStr::from_ptr((*im).fallback.cast()).to_bytes().to_vec())
-        } else {
-            let Some(new) = sixel_scale(si, (*tty).xpixel, (*tty).ypixel, i, j, rx, ry, 0) else {
-                return;
-            };
-
-            sixel_print(&new, Some(si))
-        };
+        // Scale and print inside the store; the terminal gets the bytes outside it. No bytes (an
+        // image that cannot be scaled or that has no colour) means no write.
+        let (xpixel, ypixel) = ((*tty).xpixel, (*tty).ypixel);
+        let data = with_images(|st| {
+            let im = st.get(id)?;
+            if fallback == 1 {
+                Some(im.fallback.to_bytes().to_vec())
+            } else {
+                let new = sixel_scale(&im.data, xpixel, ypixel, i, j, rx, ry, 0)?;
+                sixel_print(&new, Some(&im.data))
+            }
+        });
         if let Some(data) = data {
             log_debug!(
                 "tty_cmd_sixelimage: {} bytes: {}",

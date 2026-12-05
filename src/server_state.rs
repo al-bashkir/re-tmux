@@ -11,6 +11,8 @@ use std::ptr::NonNull;
 use std::rc::Rc;
 
 use crate::hyperlinks_::HyperlinkStore;
+#[cfg(feature = "sixel")]
+use crate::image_::ImageStore;
 use crate::paste::PasteStore;
 use crate::{client, session, session_group, window, window_pane};
 
@@ -248,6 +250,9 @@ pub struct ServerState {
     paste: RefCell<PasteStore>,
     /// The hyperlinks of all screens. Use `with_hyperlinks` and `with_hyperlinks_mut`.
     hyperlinks: RefCell<HyperlinkStore>,
+    /// The sixel images of all screens. Use `with_images` and `with_images_mut`.
+    #[cfg(feature = "sixel")]
+    images: RefCell<ImageStore>,
 }
 
 impl ServerState {
@@ -261,6 +266,8 @@ impl ServerState {
             session_groups: RefCell::new(BTreeMap::new()),
             paste: RefCell::new(PasteStore::new()),
             hyperlinks: RefCell::new(HyperlinkStore::new()),
+            #[cfg(feature = "sixel")]
+            images: RefCell::new(ImageStore::new()),
         }
     }
 
@@ -319,6 +326,20 @@ pub fn with_hyperlinks<R>(f: impl FnOnce(&HyperlinkStore) -> R) -> R {
 /// Run `f` on the hyperlinks, with a mutable reference. The same rules as `with_hyperlinks`.
 pub fn with_hyperlinks_mut<R>(f: impl FnOnce(&mut HyperlinkStore) -> R) -> R {
     with_state(|st| f(&mut st.hyperlinks.borrow_mut()))
+}
+
+/// Run `f` on the sixel images. Inside `f`, call no other server code and no other `with_images`
+/// or `with_images_mut`: copy out what you need first. Every build panics on a `with_images_mut`
+/// inside any scope of the store and on a `with_images` inside a `with_images_mut`.
+#[cfg(feature = "sixel")]
+pub fn with_images<R>(f: impl FnOnce(&ImageStore) -> R) -> R {
+    with_state(|st| f(&st.images.borrow()))
+}
+
+/// Run `f` on the sixel images, with a mutable reference. The same rules as `with_images`.
+#[cfg(feature = "sixel")]
+pub fn with_images_mut<R>(f: impl FnOnce(&mut ImageStore) -> R) -> R {
+    with_state(|st| f(&mut st.images.borrow_mut()))
 }
 
 /// The argument of a libevent callback that gets an object ID, not an object pointer: the

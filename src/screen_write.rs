@@ -1501,7 +1501,7 @@ pub unsafe fn screen_write_alignmenttest(ctx: *mut screen_write_ctx) {
 
         #[cfg(feature = "sixel")]
         {
-            if crate::image_::image_free_all(s) && !(*ctx).wp.is_null() {
+            if crate::image_::image_free_all(&mut (*s).images) && !(*ctx).wp.is_null() {
                 (*(*ctx).wp).flags |= window_pane_flags::PANE_REDRAW;
             }
         }
@@ -1559,7 +1559,8 @@ pub unsafe fn screen_write_insertcharacter(ctx: *mut screen_write_ctx, mut nx: u
 
         #[cfg(feature = "sixel")]
         {
-            if crate::image_::image_check_line(s, (*s).cy, 1) && !(*ctx).wp.is_null() {
+            if crate::image_::image_check_line(&mut (*s).images, (*s).cy, 1) && !(*ctx).wp.is_null()
+            {
                 (*(*ctx).wp).flags |= window_pane_flags::PANE_REDRAW;
             }
         }
@@ -1610,7 +1611,8 @@ pub unsafe fn screen_write_deletecharacter(ctx: *mut screen_write_ctx, mut nx: u
 
         #[cfg(feature = "sixel")]
         {
-            if crate::image_::image_check_line(s, (*s).cy, 1) && !(*ctx).wp.is_null() {
+            if crate::image_::image_check_line(&mut (*s).images, (*s).cy, 1) && !(*ctx).wp.is_null()
+            {
                 (*(*ctx).wp).flags |= window_pane_flags::PANE_REDRAW;
             }
         }
@@ -1661,7 +1663,8 @@ pub unsafe fn screen_write_clearcharacter(ctx: *mut screen_write_ctx, mut nx: u3
 
         #[cfg(feature = "sixel")]
         {
-            if crate::image_::image_check_line(s, (*s).cy, 1) && !(*ctx).wp.is_null() {
+            if crate::image_::image_check_line(&mut (*s).images, (*s).cy, 1) && !(*ctx).wp.is_null()
+            {
                 (*(*ctx).wp).flags |= window_pane_flags::PANE_REDRAW;
             }
         }
@@ -1703,7 +1706,9 @@ pub unsafe fn screen_write_insertline(ctx: *mut screen_write_ctx, mut ny: u32, b
         #[cfg(feature = "sixel")]
         {
             let sy = screen_size_y(s);
-            if crate::image_::image_check_line(s, (*s).cy, sy - (*s).cy) && !(*ctx).wp.is_null() {
+            if crate::image_::image_check_line(&mut (*s).images, (*s).cy, sy - (*s).cy)
+                && !(*ctx).wp.is_null()
+            {
                 (*(*ctx).wp).flags |= window_pane_flags::PANE_REDRAW;
             }
         }
@@ -1788,7 +1793,9 @@ pub unsafe fn screen_write_deleteline(ctx: *mut screen_write_ctx, mut ny: u32, b
 
         #[cfg(feature = "sixel")]
         {
-            if crate::image_::image_check_line(s, (*s).cy, sy - (*s).cy) && !(*ctx).wp.is_null() {
+            if crate::image_::image_check_line(&mut (*s).images, (*s).cy, sy - (*s).cy)
+                && !(*ctx).wp.is_null()
+            {
                 (*(*ctx).wp).flags |= window_pane_flags::PANE_REDRAW;
             }
         }
@@ -1874,7 +1881,8 @@ pub unsafe fn screen_write_clearline(ctx: *mut screen_write_ctx, bg: u32) {
 
         #[cfg(feature = "sixel")]
         {
-            if crate::image_::image_check_line(s, (*s).cy, 1) && !(*ctx).wp.is_null() {
+            if crate::image_::image_check_line(&mut (*s).images, (*s).cy, 1) && !(*ctx).wp.is_null()
+            {
                 (*(*ctx).wp).flags |= window_pane_flags::PANE_REDRAW;
             }
         }
@@ -1920,7 +1928,8 @@ pub unsafe fn screen_write_clearendofline(ctx: *mut screen_write_ctx, bg: u32) {
 
         #[cfg(feature = "sixel")]
         {
-            if crate::image_::image_check_line(s, (*s).cy, 1) && !(*ctx).wp.is_null() {
+            if crate::image_::image_check_line(&mut (*s).images, (*s).cy, 1) && !(*ctx).wp.is_null()
+            {
                 (*(*ctx).wp).flags |= window_pane_flags::PANE_REDRAW;
             }
         }
@@ -1949,7 +1958,8 @@ pub unsafe fn screen_write_clearstartofline(ctx: *mut screen_write_ctx, bg: u32)
 
         #[cfg(feature = "sixel")]
         {
-            if crate::image_::image_check_line(s, (*s).cy, 1) && !(*ctx).wp.is_null() {
+            if crate::image_::image_check_line(&mut (*s).images, (*s).cy, 1) && !(*ctx).wp.is_null()
+            {
                 (*(*ctx).wp).flags |= window_pane_flags::PANE_REDRAW;
             }
         }
@@ -2007,7 +2017,7 @@ pub unsafe fn screen_write_reverseindex(ctx: *mut screen_write_ctx, bg: u32) {
         if (*s).cy == (*s).rupper {
             #[cfg(feature = "sixel")]
             {
-                if crate::image_::image_free_all(s) && !(*ctx).wp.is_null() {
+                if crate::image_::image_free_all(&mut (*s).images) && !(*ctx).wp.is_null() {
                     (*(*ctx).wp).flags |= window_pane_flags::PANE_REDRAW;
                 }
             }
@@ -2097,9 +2107,9 @@ pub unsafe fn screen_write_linefeed(ctx: *mut screen_write_ctx, wrapped: bool, b
             #[cfg(feature = "sixel")]
             {
                 let redraw = if rlower == screen_size_y(s) - 1 {
-                    crate::image_::image_scroll_up(s, 1)
+                    crate::image_::image_scroll_up(&mut (*s).images, 1)
                 } else {
-                    crate::image_::image_check_line(s, rupper, rlower - rupper)
+                    crate::image_::image_check_line(&mut (*s).images, rupper, rlower - rupper)
                 };
                 if redraw && !(*ctx).wp.is_null() {
                     (*(*ctx).wp).flags |= window_pane_flags::PANE_REDRAW;
@@ -2133,7 +2143,7 @@ pub unsafe fn screen_write_scrollup(ctx: *mut screen_write_ctx, mut lines: u32, 
 
         #[cfg(feature = "sixel")]
         {
-            if crate::image_::image_scroll_up(s, lines) && !(*ctx).wp.is_null() {
+            if crate::image_::image_scroll_up(&mut (*s).images, lines) && !(*ctx).wp.is_null() {
                 (*(*ctx).wp).flags |= window_pane_flags::PANE_REDRAW;
             }
         }
@@ -2164,7 +2174,7 @@ pub unsafe fn screen_write_scrolldown(ctx: *mut screen_write_ctx, mut lines: u32
 
         #[cfg(feature = "sixel")]
         {
-            if crate::image_::image_free_all(s) && !(*ctx).wp.is_null() {
+            if crate::image_::image_free_all(&mut (*s).images) && !(*ctx).wp.is_null() {
                 (*(*ctx).wp).flags |= window_pane_flags::PANE_REDRAW;
             }
         }
@@ -2209,7 +2219,9 @@ pub unsafe fn screen_write_clearendofscreen(ctx: *mut screen_write_ctx, bg: u32)
 
         #[cfg(feature = "sixel")]
         {
-            if crate::image_::image_check_line(s, (*s).cy, sy - (*s).cy) && !(*ctx).wp.is_null() {
+            if crate::image_::image_check_line(&mut (*s).images, (*s).cy, sy - (*s).cy)
+                && !(*ctx).wp.is_null()
+            {
                 (*(*ctx).wp).flags |= window_pane_flags::PANE_REDRAW;
             }
         }
@@ -2268,7 +2280,9 @@ pub unsafe fn screen_write_clearstartofscreen(ctx: *mut screen_write_ctx, bg: u3
 
         #[cfg(feature = "sixel")]
         {
-            if crate::image_::image_check_line(s, 0, (*s).cy + 1) && !(*ctx).wp.is_null() {
+            if crate::image_::image_check_line(&mut (*s).images, 0, (*s).cy + 1)
+                && !(*ctx).wp.is_null()
+            {
                 (*(*ctx).wp).flags |= window_pane_flags::PANE_REDRAW;
             }
         }
@@ -2321,7 +2335,7 @@ pub unsafe fn screen_write_clearscreen(ctx: *mut screen_write_ctx, bg: u32) {
 
         #[cfg(feature = "sixel")]
         {
-            if crate::image_::image_free_all(s) && !(*ctx).wp.is_null() {
+            if crate::image_::image_free_all(&mut (*s).images) && !(*ctx).wp.is_null() {
                 (*(*ctx).wp).flags |= window_pane_flags::PANE_REDRAW;
             }
         }
@@ -2840,7 +2854,7 @@ pub unsafe fn screen_write_collect_end(ctx: *mut screen_write_ctx) {
 
         #[cfg(feature = "sixel")]
         {
-            if crate::image_::image_check_area(s, (*s).cx, (*s).cy, (*ci).used, 1)
+            if crate::image_::image_check_area(&mut (*s).images, (*s).cx, (*s).cy, (*ci).used, 1)
                 && !(*ctx).wp.is_null()
             {
                 (*(*ctx).wp).flags |= window_pane_flags::PANE_REDRAW;
@@ -3394,7 +3408,7 @@ pub(crate) unsafe fn screen_write_sixelimage(
         sy = screen_size_y(s) - cy;
         if sy <= y {
             let lines = y - sy + 1;
-            if image_scroll_up(s, lines) && !(*ctx).wp.is_null() {
+            if image_scroll_up(&mut (*s).images, lines) && !(*ctx).wp.is_null() {
                 (*(*ctx).wp).flags |= window_pane_flags::PANE_REDRAW;
             }
             for _ in 0..lines {
@@ -3413,7 +3427,7 @@ pub(crate) unsafe fn screen_write_sixelimage(
         log_debug!("before screen_write_initctx");
         screen_write_initctx(ctx, &raw mut ttyctx, 0, 0);
         log_debug!("before image_store");
-        ttyctx.data = tty_ctx_data::Image(image_store(s, si));
+        ttyctx.data = tty_ctx_data::Image(image_store(&mut (*s).images, (*s).cx, (*s).cy, si));
 
         log_debug!("before tty_write");
         tty_write(crate::tty_::tty_cmd_sixelimage, &raw mut ttyctx);
