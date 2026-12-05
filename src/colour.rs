@@ -360,13 +360,11 @@ pub fn colour_totheme(c: i32) -> client_theme {
 
 /// Convert colour from string.
 pub fn colour_fromstring(s: &str) -> i32 {
-    if s.chars().next().is_some_and(|c| c == '#') && s.len() == 7 {
-        let cp = s.trim_start_matches(|c: char| c.is_ascii_hexdigit());
-        if cp.is_empty() {
-            return -1;
-        }
-
-        if s.len() < 7 {
+    let bytes = s.as_bytes();
+    if bytes.first() == Some(&b'#') && bytes.len() == 7 {
+        // As C: the six bytes after '#' are all hexadecimal digits (ASCII), so
+        // the slices below start and end on characters.
+        if !bytes[1..].iter().all(u8::is_ascii_hexdigit) {
             return -1;
         }
         if let (Ok(r), Ok(g), Ok(b)) = (
@@ -380,14 +378,16 @@ pub fn colour_fromstring(s: &str) -> i32 {
         }
     }
 
-    if s.len() > 6 && s[..6].eq_ignore_ascii_case("colour") {
+    // Compare bytes: the prefix is ASCII when it matches, so s[6..] and s[5..]
+    // start on a character.
+    if bytes.len() > 6 && bytes[..6].eq_ignore_ascii_case(b"colour") {
         let Ok(n) = strtonum_(&s[6..], 0i32, 255) else {
             return -1;
         };
         return n | COLOUR_FLAG_256;
     }
 
-    if s.len() > 5 && s[..5].eq_ignore_ascii_case("color") {
+    if bytes.len() > 5 && bytes[..5].eq_ignore_ascii_case(b"color") {
         let Ok(n) = strtonum_(&s[5..], 0i32, 255) else {
             return -1;
         };
@@ -1634,5 +1634,33 @@ mod tests {
         // Bytes that are not UTF-8 are not a name.
         assert_eq!(x11(b"\xff"), -1);
         assert_eq!(x11(b" \xffed "), -1);
+    }
+
+    #[test]
+    fn a_colour_with_a_byte_that_is_not_ascii_is_invalid() {
+        for s in [
+            "colouéx",
+            "coloé",
+            "colorée",
+            "colou\u{fffd}1",
+            "#aé123",
+            "#é1234",
+            "#12345é",
+        ] {
+            assert_eq!(colour_fromstring(s), -1, "{s}");
+        }
+    }
+
+    #[test]
+    fn a_colour_with_a_hash_has_six_hexadecimal_digits() {
+        assert_eq!(colour_fromstring("#+1+2+3"), -1);
+        assert_eq!(colour_fromstring("#12345g"), -1);
+        assert_eq!(colour_fromstring("#1234567"), -1);
+        assert_eq!(
+            colour_fromstring("#A0b1C2"),
+            colour_join_rgb(0xa0, 0xb1, 0xc2)
+        );
+        assert_eq!(colour_fromstring("COLOUR7"), 7 | COLOUR_FLAG_256);
+        assert_eq!(colour_fromstring("color200"), 200 | COLOUR_FLAG_256);
     }
 }
