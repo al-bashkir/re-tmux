@@ -484,7 +484,7 @@ pub unsafe fn tty_term_apply(
 }
 
 pub unsafe fn tty_term_apply_overrides(term: *mut tty_term) {
-    let mut ov: *mut options_value;
+    let mut ov: *mut OptionsValue;
     let mut s: *const u8;
     let mut offset: usize;
     let mut first: *mut u8;

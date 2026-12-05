@@ -2755,16 +2755,6 @@ type key_tables = rb_head<key_table>;
 // Option data.
 type options_array = rb_head<options_array_item>;
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-union options_value {
-    string: *mut u8,
-    number: c_longlong,
-    style: style,
-    array: options_array,
-    cmdlist: *mut cmd_list,
-}
-
 // Option table entries.
 #[repr(i32)]
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -20,11 +20,10 @@ use crate::*;
 /// An item of an array option. The key is a string; a key that is a number is kept in its
 /// plain form ("007" is "7"), sorts before the other keys and by its value.
 #[repr(C)]
-#[derive(Copy, Clone)]
 pub struct options_array_item {
     /// A C string made from a `&str`, so it is valid UTF-8.
     pub key: *mut u8,
-    pub value: options_value,
+    pub value: OptionsValue,
     pub entry: rb_entry<options_array_item>,
 }
 
@@ -95,7 +94,7 @@ pub struct options_entry {
     owner: *mut options,
     name: Cow<'static, str>,
     tableentry: *const options_table_entry,
-    value: options_value,
+    value: OptionsValue,
     cached: i32,
     style: style,
     monitor_data: *mut hooks_monitor,
@@ -110,35 +109,73 @@ pub struct options {
     parent: *mut options,
 }
 
-/// The readers of an option value. A value has no tag: the option says which member is set
-/// (a string, a number or a command list), and each reader reads the member that C reads for that
-/// kind of option.
-impl options_value {
-    /// The C string of a string option or of an item of a string array.
-    ///
-    /// # Safety
-    /// The value must be the value of a string option.
-    pub(crate) unsafe fn string_ptr(&self) -> *mut u8 {
-        // SAFETY: as the caller says.
-        unsafe { self.string }
+/// The value of an option, or of an item of an array option. It has the member that the type of
+/// the option needs: a string, a number or a command list; the value of an array option is its
+/// tree of items.
+#[derive(Default)]
+pub(crate) enum OptionsValue {
+    /// No value: a string or a command list that is null, or the number 0.
+    #[default]
+    Unset,
+    /// A string option. The C string ends at the first NUL of the text.
+    String(CString),
+    /// A number, key, colour, flag or choice option.
+    Number(i64),
+    /// A command option.
+    Command(OwnedCmdList),
+    /// An array option.
+    Array(options_array),
+}
+
+/// A command list that an option owns. The list is freed when the owner goes (adapter for
+/// `cmd_list_free`).
+pub(crate) struct OwnedCmdList(NonNull<cmd_list>);
+
+impl Drop for OwnedCmdList {
+    fn drop(&mut self) {
+        // SAFETY: the option owns one reference to the list and nothing reads it after this.
+        unsafe { cmd_list_free(self.0.as_ptr()) }
+    }
+}
+
+impl OptionsValue {
+    /// A string value: the text up to its first NUL, as `xstrdup` of a C string.
+    fn string(text: &[u8]) -> Self {
+        Self::String(CString::new(until_nul(text)).unwrap_or_default())
     }
 
-    /// The number of a number, key, colour, flag or choice option, or of an item of a colour array.
-    ///
-    /// # Safety
-    /// The value must be the value of a number option.
-    pub(crate) unsafe fn number(&self) -> i64 {
-        // SAFETY: as the caller says.
-        unsafe { self.number }
+    /// A command value. A null list is no value.
+    fn command(cmdlist: *mut cmd_list) -> Self {
+        match NonNull::new(cmdlist) {
+            Some(cmdlist) => Self::Command(OwnedCmdList(cmdlist)),
+            None => Self::Unset,
+        }
     }
 
-    /// The command list of a command option or of an item of a command array.
-    ///
-    /// # Safety
-    /// The value must be the value of a command option.
-    pub(crate) unsafe fn cmdlist(&self) -> *mut cmd_list {
-        // SAFETY: as the caller says.
-        unsafe { self.cmdlist }
+    /// The C string of a string option or of an item of a string array, or null.
+    pub(crate) fn string_ptr(&self) -> *const u8 {
+        match self {
+            Self::String(string) => string.as_ptr().cast(),
+            _ => null(),
+        }
+    }
+
+    /// The number of a number, key, colour, flag or choice option, or of an item of a colour
+    /// array. It is 0 for a value that is not a number.
+    pub(crate) fn number(&self) -> i64 {
+        match self {
+            Self::Number(number) => *number,
+            _ => 0,
+        }
+    }
+
+    /// The command list of a command option or of an item of a command array, or null. The option
+    /// keeps the list.
+    pub(crate) fn cmdlist(&self) -> *mut cmd_list {
+        match self {
+            Self::Command(cmdlist) => cmdlist.0.as_ptr(),
+            _ => null_mut(),
+        }
     }
 }
 
@@ -220,20 +257,9 @@ unsafe fn options_parent_table_entry(oo: *mut options, s: &str) -> *const option
     }
 }
 
-unsafe fn options_value_free(o: *const options_entry, ov: *mut options_value) {
-    unsafe {
-        if OPTIONS_IS_STRING(o) {
-            free_((*ov).string_ptr());
-        }
-        if OPTIONS_IS_COMMAND(o) && !(*ov).cmdlist().is_null() {
-            cmd_list_free((*ov).cmdlist());
-        }
-    }
-}
-
 unsafe fn options_value_to_string(
     o: *mut options_entry,
-    ov: *mut options_value,
+    ov: *const OptionsValue,
     numeric: i32,
 ) -> *mut u8 {
     unsafe {
@@ -321,28 +347,9 @@ pub unsafe fn options_next(o: *mut options_entry) -> *mut options_entry {
 
 pub unsafe fn options_get_only(oo: *mut options, name: &str) -> *mut options_entry {
     unsafe {
-        let name = std::mem::transmute::<&str, &'static str>(name);
-        let mut o = options_entry {
-            name: Cow::Borrowed(name),
-            ..zeroed() // TODO use uninit
-        };
-
-        let found = rb_find(&raw mut (*oo).tree, &raw const o);
-        if found.is_null() {
-            o.name = Cow::Borrowed(options_map_name(name).unwrap_or(name));
-            rb_find(&raw mut (*oo).tree, &o)
-        } else {
-            found
-        }
-    }
-}
-// consider to remove this one or the other
-#[expect(dead_code)]
-unsafe fn options_get_only_(oo: *mut options, name: &str) -> *mut options_entry {
-    unsafe {
         let found = rb_find_by(&raw mut (*oo).tree, |oe| (*oe.name).cmp(name).reverse());
         if found.is_null() {
-            let name = options_map_name_str(name);
+            let name = options_map_name(name).unwrap_or(name);
             rb_find_by(&raw mut (*oo).tree, |oe| (*oe.name).cmp(name).reverse())
         } else {
             found
@@ -404,7 +411,7 @@ pub unsafe fn options_empty(
         (*o).tableentry = oe;
 
         if (*oe).flags & OPTIONS_TABLE_IS_ARRAY != 0 {
-            rb_init(&raw mut (*o).value.array);
+            (*o).value = OptionsValue::Array(options_array::default());
         }
         o
     }
@@ -416,8 +423,6 @@ pub unsafe fn options_default(
 ) -> *mut options_entry {
     unsafe {
         let o = options_empty(oo, oe);
-        let ov = &raw mut (*o).value;
-
         if (*oe).flags & OPTIONS_TABLE_IS_ARRAY != 0 {
             let default_arr = (*oe).default_arr;
             if default_arr.is_empty() {
@@ -432,16 +437,19 @@ pub unsafe fn options_default(
 
         match (*oe).type_ {
             options_table_type::OPTIONS_TABLE_STRING => {
-                (*ov).string = xstrdup___((*oe).default_str);
+                (*o).value = match (*oe).default_str {
+                    Some(default) => OptionsValue::string(default.as_bytes()),
+                    None => OptionsValue::Unset,
+                };
             }
             options_table_type::OPTIONS_TABLE_COMMAND => {
                 match cmd_parse_from_string((*oe).default_str.unwrap_or_default(), None) {
                     Err(error) => free_(error),
-                    Ok(cmdlist) => (*ov).cmdlist = cmdlist,
+                    Ok(cmdlist) => (*o).value = OptionsValue::command(cmdlist),
                 }
             }
             _ => {
-                (*ov).number = (*oe).default_num;
+                (*o).value = OptionsValue::Number((*oe).default_num);
             }
         }
         o
@@ -491,7 +499,7 @@ unsafe fn options_add(oo: *mut options, name: &str) -> *mut options_entry {
             owner: oo,
             name: Cow::Owned(name.to_string()),
             tableentry: null(),
-            value: options_value { number: 0 },
+            value: OptionsValue::Unset,
             cached: 0,
             style: zeroed(),
             monitor_data: null_mut(),
@@ -512,14 +520,15 @@ unsafe fn options_remove(o: *mut options_entry) {
         if options_is_array(o) {
             options_array_clear(o);
         } else {
-            options_value_free(o, &mut (*o).value);
+            // The value goes here, as C frees it here.
+            drop(std::mem::take(&mut (*o).value));
         }
         if !(*o).monitor_data.is_null() {
             hooks_monitor_free((*o).monitor_data);
         }
         rb_remove(&mut (*oo).tree, o);
-        (*o).name = Cow::Borrowed("");
-        free_(o);
+        // SAFETY: the entry was made by `options_add` with `Box::new` and is not in the tree now.
+        drop(Box::from_raw(o));
     }
 }
 
@@ -561,6 +570,21 @@ pub unsafe fn options_table_entry(o: *mut options_entry) -> *const options_table
     unsafe { (*o).tableentry }
 }
 
+/// The tree of the items of an array option. An option that is an array always has this value;
+/// if it has not, it gets an empty tree.
+unsafe fn options_array_head(o: *mut options_entry) -> *mut options_array {
+    unsafe {
+        let value = &mut (*o).value;
+        if !matches!(value, OptionsValue::Array(_)) {
+            *value = OptionsValue::Array(options_array::default());
+        }
+        match value {
+            OptionsValue::Array(head) => head,
+            _ => null_mut(),
+        }
+    }
+}
+
 /// Find an item by its key, which has to be a key as it is stored (see
 /// `options_array_correct_key`).
 unsafe fn options_array_item(o: *mut options_entry, key: &str) -> *mut options_array_item {
@@ -568,10 +592,10 @@ unsafe fn options_array_item(o: *mut options_entry, key: &str) -> *mut options_a
         let key = xstrdup__(key);
         let mut a = options_array_item {
             key,
-            value: options_value { number: 0 },
+            value: OptionsValue::Unset,
             entry: rb_entry::default(),
         };
-        let found = rb_find(&raw mut (*o).value.array, &raw mut a);
+        let found = rb_find(options_array_head(o), &raw mut a);
         free_(key);
         found
     }
@@ -579,19 +603,25 @@ unsafe fn options_array_item(o: *mut options_entry, key: &str) -> *mut options_a
 
 unsafe fn options_array_new(o: *mut options_entry, key: &str) -> *mut options_array_item {
     unsafe {
-        let a = xcalloc1::<options_array_item>() as *mut options_array_item;
-        (*a).key = xstrdup__(key);
-        rb_insert(&mut (*o).value.array, a);
+        let a = Box::into_raw(Box::new(options_array_item {
+            key: xstrdup__(key),
+            value: OptionsValue::Unset,
+            entry: rb_entry::default(),
+        }));
+        rb_insert(options_array_head(o), a);
         a
     }
 }
 
 unsafe fn options_array_free(o: *mut options_entry, a: *mut options_array_item) {
     unsafe {
-        options_value_free(o, &mut (*a).value);
-        rb_remove(&mut (*o).value.array, a);
+        // The value goes first, as C frees it first.
+        drop(std::mem::take(&mut (*a).value));
+        rb_remove(options_array_head(o), a);
         free_((*a).key);
-        free_(a);
+        // SAFETY: the item was made by `options_array_new` with `Box::new` and is not in the tree
+        // now.
+        drop(Box::from_raw(a));
     }
 }
 
@@ -601,7 +631,7 @@ pub unsafe fn options_array_clear(o: *mut options_entry) {
             return;
         }
 
-        let mut a = rb_min(&raw mut (*o).value.array);
+        let mut a = rb_min(options_array_head(o));
         while !a.is_null() {
             let next: *mut options_array_item = rb_next(a);
             options_array_free(o, a);
@@ -611,7 +641,7 @@ pub unsafe fn options_array_clear(o: *mut options_entry) {
 }
 
 /// The value of the item with this key (a key may be a number with leading zeros), or null.
-pub unsafe fn options_array_get(o: *mut options_entry, key: &str) -> *mut options_value {
+pub unsafe fn options_array_get(o: *mut options_entry, key: &str) -> *mut OptionsValue {
     unsafe {
         if !options_is_array(o) {
             return null_mut();
@@ -628,7 +658,7 @@ pub unsafe fn options_array_get(o: *mut options_entry, key: &str) -> *mut option
 }
 
 /// The value of the item with a numeric key, or null.
-pub unsafe fn options_array_get_index(o: *mut options_entry, idx: u32) -> *mut options_value {
+pub unsafe fn options_array_get_index(o: *mut options_entry, idx: u32) -> *mut OptionsValue {
     unsafe { options_array_get(o, &idx.to_string()) }
 }
 
@@ -667,27 +697,23 @@ pub unsafe fn options_array_set(
             let mut a = options_array_item(o, key);
             if a.is_null() {
                 a = options_array_new(o, key);
-            } else {
-                options_value_free(o, &raw mut (*a).value);
             }
-            (*a).value.cmdlist = cmdlist;
+            (*a).value = OptionsValue::command(cmdlist);
             return Ok(());
         }
 
         if OPTIONS_IS_STRING(o) {
             let mut a = options_array_item(o, key);
             let new = if !a.is_null() && append {
-                format_nul!("{}{}", _s((*a).value.string_ptr()), value)
+                OptionsValue::string(format!("{}{}", _s((*a).value.string_ptr()), value).as_bytes())
             } else {
-                xstrdup__(value)
+                OptionsValue::string(value.as_bytes())
             };
 
             if a.is_null() {
                 a = options_array_new(o, key);
-            } else {
-                options_value_free(o, &mut (*a).value);
             }
-            (*a).value.string = new;
+            (*a).value = new;
             return Ok(());
         }
 
@@ -701,10 +727,8 @@ pub unsafe fn options_array_set(
             let mut a = options_array_item(o, key);
             if a.is_null() {
                 a = options_array_new(o, key);
-            } else {
-                options_value_free(o, &raw mut (*a).value);
             }
-            (*a).value.number = number as i64;
+            (*a).value = OptionsValue::Number(number as i64);
             return Ok(());
         }
 
@@ -771,7 +795,7 @@ pub unsafe fn options_array_first(o: *mut options_entry) -> *mut options_array_i
         if !OPTIONS_IS_ARRAY(o) {
             return null_mut();
         }
-        rb_min(&raw mut (*o).value.array)
+        rb_min(options_array_head(o))
     }
 }
 
@@ -783,7 +807,7 @@ pub unsafe fn options_array_item_key<'a>(a: *mut options_array_item) -> &'a str 
     unsafe { (*a).key() }
 }
 
-pub unsafe fn options_array_item_value(a: *mut options_array_item) -> *mut options_value {
+pub unsafe fn options_array_item_value(a: *mut options_array_item) -> *mut OptionsValue {
     unsafe { &raw mut (*a).value }
 }
 
@@ -802,7 +826,7 @@ pub unsafe fn options_to_string(o: *mut options_entry, key: Option<&str>, numeri
                 let mut result = null_mut();
                 let mut last: *mut u8 = null_mut();
 
-                let mut a = rb_min(&raw mut (*o).value.array);
+                let mut a = rb_min(options_array_head(o));
                 while !a.is_null() {
                     let next = options_value_to_string(
                         o,
@@ -1135,10 +1159,9 @@ pub unsafe fn options_set_string_cstr(
                 .to_vec();
             joined.extend_from_slice(separator.as_bytes());
             joined.extend_from_slice(CStr::from_ptr(new.cast()).to_bytes());
-            joined.push(b'\0');
-            xstrdup(joined.as_ptr()).as_ptr()
+            OptionsValue::string(&joined)
         } else {
-            xstrdup(new).as_ptr()
+            OptionsValue::string(CStr::from_ptr(new.cast()).to_bytes())
         };
 
         if o.is_null() && name.starts_with('@') {
@@ -1153,8 +1176,7 @@ pub unsafe fn options_set_string_cstr(
         if !OPTIONS_IS_STRING(o) {
             panic!("option {name} is not a string");
         }
-        free_((*o).value.string_ptr());
-        (*o).value.string = value;
+        (*o).value = value;
         (*o).cached = 0;
         o
     }
@@ -1177,7 +1199,7 @@ pub unsafe fn options_set_number(oo: *mut options, name: &str, value: i64) -> *m
         if !OPTIONS_IS_NUMBER(o) {
             panic!("option {name} is not a number");
         }
-        (*o).value.number = value;
+        (*o).value = OptionsValue::Number(value);
         o
     }
 }
@@ -1203,10 +1225,8 @@ pub unsafe fn options_set_command(
         if !OPTIONS_IS_COMMAND(o) {
             panic!("option {name} is not a command");
         }
-        if !(*o).value.cmdlist().is_null() {
-            cmd_list_free((*o).value.cmdlist());
-        }
-        (*o).value.cmdlist = value;
+        // The old list is freed here, before the new one is set, as C does.
+        (*o).value = OptionsValue::command(value);
         o
     }
 }
@@ -1796,7 +1816,7 @@ mod tests {
     fn item(key: &str) -> options_array_item {
         options_array_item {
             key: xstrdup__(key),
-            value: options_value { number: 0 },
+            value: OptionsValue::Unset,
             entry: rb_entry::default(),
         }
     }
@@ -1859,5 +1879,31 @@ mod tests {
         assert_eq!(options_parse("a[b]c"), None);
         assert_eq!(options_parse("a[99999999999]"), None);
         assert_eq!(options_parse(""), None);
+    }
+
+    #[test]
+    fn a_string_value_ends_at_the_first_nul() {
+        let value = OptionsValue::string(b"ab\0cd");
+        // SAFETY: a string value is a C string.
+        let text = unsafe { CStr::from_ptr(value.string_ptr().cast()) };
+        assert_eq!(text.to_bytes(), b"ab");
+        let value = OptionsValue::string(b"");
+        // SAFETY: as above.
+        assert_eq!(
+            unsafe { CStr::from_ptr(value.string_ptr().cast()) }.to_bytes(),
+            b""
+        );
+    }
+
+    #[test]
+    fn a_value_of_another_kind_reads_as_null_or_zero() {
+        assert!(OptionsValue::Unset.string_ptr().is_null());
+        assert_eq!(OptionsValue::Unset.number(), 0);
+        assert!(OptionsValue::Unset.cmdlist().is_null());
+        assert!(OptionsValue::Number(7).string_ptr().is_null());
+        assert!(OptionsValue::Number(7).cmdlist().is_null());
+        assert_eq!(OptionsValue::string(b"7").number(), 0);
+        assert_eq!(OptionsValue::Number(-7).number(), -7);
+        assert!(OptionsValue::command(null_mut()).cmdlist().is_null());
     }
 }
