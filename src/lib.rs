@@ -3127,6 +3127,12 @@ pub(crate) unsafe fn cstr_bytes<'a>(p: *const u8) -> Option<&'a [u8]> {
     (!p.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(p.cast()) }.to_bytes())
 }
 
+/// The bytes of `s` before its first NUL: the text a C function reads from it.
+pub(crate) fn until_nul(s: &[u8]) -> &[u8] {
+    s.split_at(s.iter().position(|&b| b == 0).unwrap_or(s.len()))
+        .0
+}
+
 /// The raw bytes as an `OsStr`, for paths and environment values, which must
 /// not change (`cstr_to_str` would replace bytes that are not UTF-8).
 pub(crate) unsafe fn cstr_to_os<'a>(ptr: *const u8) -> &'a std::ffi::OsStr {

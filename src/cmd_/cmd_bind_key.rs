@@ -38,7 +38,8 @@ unsafe fn cmd_bind_key_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval
 
         let count: u32 = args_count(args);
 
-        let key: key_code = key_string_lookup_string(args_string(args, 0));
+        let key: key_code =
+            key_string_lookup_string(cstr_bytes(args_string(args, 0)).unwrap_or_default());
         if key == KEYC_NONE || key == KEYC_UNKNOWN {
             cmdq_error!(item, "unknown key: {}", _s(args_string(args, 0)));
             return cmd_retval::CMD_RETURN_ERROR;

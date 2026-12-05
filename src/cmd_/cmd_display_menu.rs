@@ -652,7 +652,7 @@ unsafe fn cmd_display_menu_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
 
             let menu_item: menu_item = menu_item {
                 name: cstr_to_str::<'static>(name),
-                key: key_string_lookup_string(key),
+                key: key_string_lookup_string(cstr_bytes(key).unwrap_or_default()),
                 command: SyncCharPtr::from_ptr(args_string(args, i)),
             };
             i += 1;

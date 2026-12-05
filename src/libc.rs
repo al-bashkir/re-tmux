@@ -381,6 +381,26 @@ pub fn sscanf_cmy(s: &std::ffi::CStr) -> Option<[f64; 3]> {
     (n == 3).then_some(v)
 }
 
+/// Read `%x` from the start of `s` with `sscanf`: white space, a sign and a 0x prefix are
+/// allowed, and a number over 32 bits keeps its low 32 bits. None if there is no number.
+pub fn sscanf_hex(s: &std::ffi::CStr) -> Option<u32> {
+    let mut v = 0u32;
+    // SAFETY: s and the format are NUL-terminated. The format has one %x conversion and
+    // &mut v is valid for a write of an unsigned int.
+    let n = unsafe { ::libc::sscanf(s.as_ptr(), c"%x".as_ptr(), &raw mut v) };
+    (n == 1).then_some(v)
+}
+
+/// Read `User%u` from the start of `s` with `sscanf`: white space and a sign are allowed
+/// before the number. None if there is no number.
+pub fn sscanf_user(s: &std::ffi::CStr) -> Option<u32> {
+    let mut v = 0u32;
+    // SAFETY: s and the format are NUL-terminated. The format has one %u conversion and
+    // &mut v is valid for a write of an unsigned int.
+    let n = unsafe { ::libc::sscanf(s.as_ptr(), c"User%u".as_ptr(), &raw mut v) };
+    (n == 1).then_some(v)
+}
+
 #[inline]
 pub unsafe fn memset0<T>(dest: *mut T) -> *mut T {
     unsafe { libc::memset(dest.cast(), 0, size_of::<T>()).cast() }

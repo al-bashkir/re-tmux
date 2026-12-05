@@ -1234,7 +1234,7 @@ pub unsafe fn colour_palette_from_option(p: Option<&mut colour_palette>, oo: *mu
 /// `cmyk:` or `cmy:` with numbers from 0 to 1, or a colour name with spaces at its ends. -1 if
 /// it is none of these. As a C string, the text ends at the first NUL.
 pub fn colour_parse_x11(p: &[u8]) -> i32 {
-    let p = p.split(|&b| b == 0).next().unwrap_or_default();
+    let p = until_nul(p);
     let len = p.len();
     let Ok(text) = std::ffi::CString::new(p) else {
         // Not reached: p has no NUL.

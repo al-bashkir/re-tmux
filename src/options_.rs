@@ -1522,7 +1522,7 @@ pub unsafe fn options_from_string(
             }
 
             options_table_type::OPTIONS_TABLE_KEY => {
-                key = key_string_lookup_string(value);
+                key = key_string_lookup_string(cstr_bytes(value).unwrap_or_default());
                 if key == KEYC_UNKNOWN {
                     return Err(CString::new(format!("bad key: {}", _s(value))).unwrap());
                 }

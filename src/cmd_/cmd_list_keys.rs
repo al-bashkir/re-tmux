@@ -157,7 +157,7 @@ unsafe fn cmd_list_keys_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
 
         let keystr = args_string(args, 0);
         if !keystr.is_null() {
-            only = key_string_lookup_string(keystr);
+            only = key_string_lookup_string(cstr_bytes(keystr).unwrap_or_default());
             if only == KEYC_UNKNOWN {
                 cmdq_error!(item, "invalid key: {}", _s(keystr));
                 return cmd_retval::CMD_RETURN_ERROR;

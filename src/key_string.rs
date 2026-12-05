@@ -11,7 +11,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::libc::{memcpy, snprintf, sscanf};
+use crate::libc::{memcpy, snprintf, sscanf_hex, sscanf_user, wcrtomb};
 use crate::*;
 
 unsafe impl Sync for key_string_table_entry {}
@@ -363,153 +363,152 @@ static KEY_STRING_TABLE: [key_string_table_entry; 1379] = const {
     out
 };
 
-/// Find key string in table.
-pub unsafe fn key_string_search_table(string: *const u8) -> key_code {
-    unsafe {
-        for key_string in &KEY_STRING_TABLE {
-            if strcaseeq_(string, key_string.string) {
-                return key_string.key;
-            }
+/// Find key string in table. The string ends at the first NUL, as a C string.
+pub fn key_string_search_table(string: &[u8]) -> key_code {
+    let string = until_nul(string);
+    for key_string in &KEY_STRING_TABLE {
+        if string.eq_ignore_ascii_case(key_string.string.as_bytes()) {
+            return key_string.key;
         }
+    }
 
-        let mut user = 0u32;
-        if sscanf(string.cast(), c"User%u".as_ptr(), &raw mut user) == 1
-            && user <= KEYC_NUSER as u32
-        {
-            return KEYC_USER + user as u64;
-        }
+    // The string has no NUL, so CString::new does not fail.
+    if let Ok(text) = std::ffi::CString::new(string)
+        && let Some(user) = sscanf_user(&text)
+        && user <= KEYC_NUSER as u32
+    {
+        return KEYC_USER + user as u64;
     }
 
     KEYC_UNKNOWN
 }
 
-/// Find modifiers.
-pub unsafe fn key_string_get_modifiers(string: *mut *const u8) -> key_code {
-    unsafe {
-        let mut modifiers: key_code = 0;
+/// Find modifiers (`C-`, `M-` and `S-`, in any case) and cut them off the start of `string`.
+/// None if a letter before a `-` is not a modifier.
+pub fn key_string_get_modifiers(string: &mut &[u8]) -> Option<key_code> {
+    let mut modifiers: key_code = 0;
 
-        while **string != b'\0' && *(*string).add(1) == b'-' {
-            match **string {
-                b'C' | b'c' => {
-                    modifiers |= KEYC_CTRL;
-                }
-                b'M' | b'm' => {
-                    modifiers |= KEYC_META;
-                }
-                b'S' | b's' => {
-                    modifiers |= KEYC_SHIFT;
-                }
-                _ => {
-                    *string = null_mut();
-                    return 0;
-                }
-            }
-            (*string) = (*string).add(2);
+    while let [c, b'-', rest @ ..] = *string
+        && *c != b'\0'
+    {
+        match c {
+            b'C' | b'c' => modifiers |= KEYC_CTRL,
+            b'M' | b'm' => modifiers |= KEYC_META,
+            b'S' | b's' => modifiers |= KEYC_SHIFT,
+            _ => return None,
         }
-
-        modifiers
+        *string = rest;
     }
+
+    Some(modifiers)
 }
 
 // TODO
 const MB_LEN_MAX: usize = 16;
 
-/// Lookup a string and convert to a key value.
-pub unsafe fn key_string_lookup_string(mut string: *const u8) -> key_code {
-    unsafe {
-        let mut key: key_code;
-        let mut modifiers: key_code = 0;
-        let mut u: u32 = 0;
-        let mut ud: utf8_data = zeroed();
+/// Lookup a string and convert to a key value. The string ends at the first NUL, as a C string.
+pub fn key_string_lookup_string(string: &[u8]) -> key_code {
+    let mut string = until_nul(string);
+    let mut modifiers: key_code = 0;
 
-        let mut m = [MaybeUninit::<u8>::uninit(); MB_LEN_MAX + 1];
+    // Is this no key or any key?
+    if string.eq_ignore_ascii_case(b"None") {
+        return KEYC_NONE;
+    }
+    if string.eq_ignore_ascii_case(b"Any") {
+        return keyc::KEYC_ANY as key_code;
+    }
 
-        // Is this no key or any key?
-        if strcaseeq_(string, "None") {
-            return KEYC_NONE;
+    // Is this a hexadecimal value?
+    if let Some(digits) = string.strip_prefix(b"0x") {
+        // The digits have no NUL, so CString::new does not fail.
+        let Ok(digits) = std::ffi::CString::new(digits) else {
+            return KEYC_UNKNOWN;
+        };
+        let Some(u) = sscanf_hex(&digits) else {
+            return KEYC_UNKNOWN;
+        };
+        if u < 32 {
+            return u as u64;
         }
-        if strcaseeq_(string, "Any") {
-            return keyc::KEYC_ANY as key_code;
+        let mut m = [0u8; MB_LEN_MAX];
+        let Ok(mlen) = wcrtomb(u as i32, &mut m) else {
+            return KEYC_UNKNOWN;
+        };
+        let Some(bytes) = m.get(..mlen).filter(|b| !b.is_empty()) else {
+            return KEYC_UNKNOWN;
+        };
+
+        let chars = utf8_from_bytes(bytes);
+        let [ud] = chars.as_slice() else {
+            return KEYC_UNKNOWN;
+        };
+        let (state, uc) = utf8_from_data(ud);
+        if state != utf8_state::UTF8_DONE {
+            return KEYC_UNKNOWN;
         }
+        return uc as u64;
+    }
 
-        // Is this a hexadecimal value?
-        if *string == b'0' && *string.add(1) == b'x' {
-            if sscanf(string.add(2).cast(), c"%x".as_ptr(), &raw mut u) != 1 {
-                return KEYC_UNKNOWN;
-            }
-            if u < 32 {
-                return u as u64;
-            }
-            let mlen = wctomb(m.as_mut_slice().as_mut_ptr().cast(), u as i32);
-            if mlen <= 0 || mlen > MB_LEN_MAX as i32 {
-                return KEYC_UNKNOWN;
-            }
-            m[mlen as usize].write(b'\0');
+    // Check for short Ctrl key.
+    if let [b'^', rest @ ..] = string
+        && let [c, tail @ ..] = rest
+    {
+        if tail.is_empty() {
+            return c.to_ascii_lowercase() as u64 | KEYC_CTRL;
+        }
+        modifiers |= KEYC_CTRL;
+        string = rest;
+    }
 
-            let chars = utf8_from_bytes(CStr::from_ptr(m.as_ptr().cast()).to_bytes());
-            let [ud] = chars.as_slice() else {
+    // Check for modifiers.
+    let Some(found) = key_string_get_modifiers(&mut string) else {
+        return KEYC_UNKNOWN;
+    };
+    modifiers |= found;
+    let Some((&first, rest)) = string.split_first() else {
+        return KEYC_UNKNOWN;
+    };
+
+    // Is this a standard ASCII key?
+    let mut key: key_code;
+    if rest.is_empty() && first <= 127 {
+        key = first as u64;
+        if key < 32 {
+            return KEYC_UNKNOWN;
+        }
+    } else {
+        // Try as a UTF-8 key.
+        let mut ud = utf8_data::default();
+        let mut more: utf8_state = utf8_open(&mut ud, first);
+        if more == utf8_state::UTF8_MORE {
+            if string.len() != ud.size as usize {
                 return KEYC_UNKNOWN;
-            };
-            let (state, uc) = utf8_from_data(ud);
+            }
+            for &b in rest {
+                more = utf8_append(&mut ud, b);
+            }
+            if more != utf8_state::UTF8_DONE {
+                return KEYC_UNKNOWN;
+            }
+            let (state, uc) = utf8_from_data(&ud);
             if state != utf8_state::UTF8_DONE {
                 return KEYC_UNKNOWN;
             }
-            return uc as u64;
+            return uc as u64 | modifiers;
         }
 
-        // Check for short Ctrl key.
-        if *string == b'^' && *string.add(1) != b'\0' {
-            if *string.add(2) == b'\0' {
-                return (*string.add(1)).to_ascii_lowercase() as u64 | KEYC_CTRL;
-            }
-            modifiers |= KEYC_CTRL;
-            string = string.add(1);
-        }
-
-        // Check for modifiers.
-        modifiers |= key_string_get_modifiers(&raw mut string);
-        if string.is_null() || *string == b'\0' {
+        // Otherwise look the key up in the table.
+        key = key_string_search_table(string);
+        if key == KEYC_UNKNOWN {
             return KEYC_UNKNOWN;
         }
-
-        // Is this a standard ASCII key?
-        if *string.add(1) == b'\0' && *string <= 127 {
-            key = *string as u64;
-            if key < 32 {
-                return KEYC_UNKNOWN;
-            }
-        } else {
-            // Try as a UTF-8 key.
-            let mut more: utf8_state = utf8_open(&mut ud, *string);
-            if more == utf8_state::UTF8_MORE {
-                if strlen(string) != ud.size as usize {
-                    return KEYC_UNKNOWN;
-                }
-                for i in 1..ud.size {
-                    more = utf8_append(&mut ud, *string.add(i as usize));
-                }
-                if more != utf8_state::UTF8_DONE {
-                    return KEYC_UNKNOWN;
-                }
-                let (state, uc) = utf8_from_data(&ud);
-                if state != utf8_state::UTF8_DONE {
-                    return KEYC_UNKNOWN;
-                }
-                return uc as u64 | modifiers;
-            }
-
-            // Otherwise look the key up in the table.
-            key = key_string_search_table(string);
-            if key == KEYC_UNKNOWN {
-                return KEYC_UNKNOWN;
-            }
-            if !modifiers & KEYC_META != 0 {
-                key &= !KEYC_IMPLIED_META;
-            }
+        if !modifiers & KEYC_META != 0 {
+            key &= !KEYC_IMPLIED_META;
         }
-
-        key | modifiers
     }
+
+    key | modifiers
 }
 
 /// Convert a key code into string format, with prefix if necessary.
@@ -727,8 +726,6 @@ pub(crate) fn lookup_key_lock() -> std::sync::MutexGuard<'static, ()> {
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::CString;
-
     use super::*;
 
     // Names and numbers are written out here with plain numbers, not with
@@ -768,9 +765,7 @@ mod tests {
     ];
 
     fn parse(s: &str) -> key_code {
-        let s = CString::new(s).unwrap();
-        // SAFETY: s is a NUL terminated string.
-        unsafe { key_string_lookup_string(s.as_ptr().cast()) }
+        key_string_lookup_string(s.as_bytes())
     }
 
     fn name(key: key_code, with_flags: i32) -> String {
@@ -915,10 +910,63 @@ mod tests {
     }
 
     // The tests below pin the odd forms of the text that a user can type.
-    fn lookup(s: &[u8]) -> key_code {
-        let s = CString::new(s).unwrap();
-        // SAFETY: s is a NUL terminated string.
-        unsafe { key_string_lookup_string(s.as_ptr().cast()) }
+    use key_string_lookup_string as lookup;
+
+    // As a C string, the text ends at the first NUL.
+    #[test]
+    fn lookup_text_ends_at_a_nul() {
+        assert_eq!(lookup(b"a\0b"), 0x61);
+        assert_eq!(lookup(b"C-a\0"), 0x61 | KEYC_CTRL);
+        assert_eq!(lookup(b"0x41\0zz"), 0x4100_0041);
+        assert_eq!(lookup(b"User5\0x"), KEYC_USER + 5);
+        assert_eq!(lookup(b"none\0x"), KEYC_NONE);
+        assert_eq!(lookup(b"\0a"), KEYC_UNKNOWN);
+        assert_eq!(lookup(b"C-\0a"), KEYC_UNKNOWN);
+        assert_eq!(lookup(b"^a\0b"), 0x61 | KEYC_CTRL);
+    }
+
+    // The text comes from a config file or a command argument: no text makes it panic.
+    #[test]
+    fn lookup_random_text_does_not_panic() {
+        crate::libc::set_utf8_locale();
+        const PARTS: [&[u8]; 22] = [
+            b"C-",
+            b"M-",
+            b"S-",
+            b"^",
+            b"0x",
+            b"User",
+            b"None",
+            b"Any",
+            b"F1",
+            b"Up",
+            b"Mouse",
+            b"-",
+            b"1",
+            b"f",
+            b"+",
+            b" ",
+            b"a",
+            b"\0",
+            b"\xc3",
+            b"\xa9",
+            b"\xff",
+            b"\xf0\x9f\x98\x80",
+        ];
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..20000 {
+            let mut text = Vec::new();
+            for _ in 0..next() % 8 {
+                text.extend_from_slice(PARTS[(next() % PARTS.len() as u64) as usize]);
+            }
+            lookup(&text);
+        }
     }
 
     // sscanf reads the number after 0x: it skips white space, takes a sign, a second 0x and

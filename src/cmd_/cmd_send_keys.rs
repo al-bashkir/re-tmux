@@ -126,7 +126,7 @@ pub unsafe fn cmd_send_keys_inject_string(
 
         let mut literal = args_has(args, 'l');
         if !literal {
-            key = key_string_lookup_string(s);
+            key = key_string_lookup_string(cstr_bytes(s).unwrap_or_default());
             if key != KEYC_NONE && key != KEYC_UNKNOWN {
                 after = cmd_send_keys_inject_key(item, after, args, key);
                 if !after.is_null() {

@@ -68,7 +68,7 @@ unsafe fn cmd_unbind_key_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retv
             return cmd_retval::CMD_RETURN_ERROR;
         }
 
-        let key = key_string_lookup_string(keystr);
+        let key = key_string_lookup_string(cstr_bytes(keystr).unwrap_or_default());
         if key == KEYC_NONE || key == KEYC_UNKNOWN {
             if !quiet {
                 cmdq_error!(item, "unknown key: {}", _s(keystr));

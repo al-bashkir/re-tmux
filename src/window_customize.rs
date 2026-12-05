@@ -3109,7 +3109,7 @@ unsafe fn window_customize_add_key_callback(
         };
 
         let keystr = xstrndup(s, word.len()).as_ptr();
-        let key = key_string_lookup_string(keystr);
+        let key = key_string_lookup_string(cstr_bytes(keystr).unwrap_or_default());
         if key == KEYC_NONE || key == KEYC_UNKNOWN {
             status_message_set!(c, -1, 1, false, false, "Unknown key: {}", _s(keystr));
             free_(keystr);
