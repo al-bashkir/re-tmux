@@ -1758,7 +1758,7 @@ unsafe fn redraw_draw_pane_prompt(dctx: &redraw_draw_ctx, wp: *mut window_pane) 
             cy as u32,
             null(),
         );
-        screen_free(&raw mut screen);
+        screen_free(&mut screen);
     }
 }
 

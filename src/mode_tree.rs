@@ -765,7 +765,7 @@ pub unsafe fn mode_tree_free(mtd: *mut mode_tree_data) {
         mode_tree_clear_prompt(mtd);
         mode_tree_free_items(&raw mut (*mtd).children);
         mode_tree_clear_lines(mtd);
-        screen_free(&raw mut (*mtd).screen);
+        screen_free(&mut (*mtd).screen);
 
         free_((*mtd).search);
         free_((*mtd).filter);

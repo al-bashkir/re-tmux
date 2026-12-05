@@ -276,7 +276,7 @@ pub unsafe fn popup_draw_cb(c: *mut client, data: *mut c_void) {
             );
         }
 
-        screen_free(s.as_mut_ptr());
+        screen_free(&mut *s.as_mut_ptr());
         (*c).overlay_check = Some(popup_check_cb);
         (*c).overlay_data = pd.cast();
     }

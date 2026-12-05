@@ -171,7 +171,7 @@ unsafe fn status_pop_screen(c: *mut client) {
 
         (*sl).references -= 1;
         if (*sl).references == 0 {
-            screen_free((*sl).active);
+            screen_free(&mut *(*sl).active);
             free_((*sl).active);
             (*sl).active = &raw mut (*sl).screen;
         }
@@ -207,10 +207,10 @@ pub unsafe fn status_free(c: *mut client) {
         }
 
         if (*sl).active != &raw mut (*sl).screen {
-            screen_free((*sl).active);
+            screen_free(&mut *(*sl).active);
             free_((*sl).active);
         }
-        screen_free(&raw mut (*sl).screen);
+        screen_free(&mut (*sl).screen);
     }
 }
 
@@ -578,10 +578,10 @@ pub unsafe fn status_message_redraw(c: *mut client) -> i32 {
             &*screen_grid((*sl).active),
             &*screen_grid(&raw const old_screen),
         ) {
-            screen_free(&raw mut old_screen);
+            screen_free(&mut old_screen);
             return 0;
         }
-        screen_free(&raw mut old_screen);
+        screen_free(&mut old_screen);
         1
     }
 }
@@ -742,10 +742,10 @@ pub unsafe fn status_prompt_redraw(c: *mut client) -> i32 {
             &*screen_grid((*sl).active),
             &*screen_grid(&raw const old_screen),
         ) {
-            screen_free(&raw mut old_screen);
+            screen_free(&mut old_screen);
             return 0;
         }
-        screen_free(&raw mut old_screen);
+        screen_free(&mut old_screen);
         1
     }
 }

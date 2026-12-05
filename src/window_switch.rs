@@ -501,7 +501,7 @@ unsafe fn window_switch_free(wme: NonNull<window_mode_entry>) {
         }
 
         prompt_free((*data).prompt);
-        screen_free(&raw mut (*data).screen);
+        screen_free(&mut (*data).screen);
 
         // SAFETY: the data was made by Box::leak in window_switch_init and is freed once.
         drop(Box::from_raw(data));

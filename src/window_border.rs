@@ -56,7 +56,7 @@ unsafe fn window_set_fill_cell(w: *mut window, inside: bool, gc: *mut grid_cell)
         if new_gc.data.width == 1 {
             memcpy__(gc, &raw const new_gc);
         }
-        screen_free(s.as_mut_ptr());
+        screen_free(&mut *s.as_mut_ptr());
     }
 }
 
@@ -263,7 +263,7 @@ pub unsafe fn window_make_pane_status(
             &*screen_grid(&raw const (*wp).status_screen),
             &*screen_grid(&raw const old),
         );
-        screen_free(&raw mut old);
+        screen_free(&mut old);
         i32::from(changed)
     }
 }

@@ -85,38 +85,65 @@ impl screen {
 }
 
 /// Create a new screen.
-pub unsafe fn screen_init(s: *mut screen, sx: u32, sy: u32, hlimit: u32) {
-    unsafe {
-        // s may be uninitialised (popup_draw_cb): write, do not drop the old values.
-        std::ptr::write(&raw mut (*s).grid, Some(grid_create(sx, sy, hlimit)));
-        std::ptr::write(&raw mut (*s).saved_grid, None);
+pub fn screen_new(sx: u32, sy: u32, hlimit: u32) -> screen {
+    let mut s = screen {
+        title: Some(Box::default()),
+        path: None,
+        titles: None,
 
-        std::ptr::write(&raw mut (*s).title, Some(Box::default()));
-        std::ptr::write(&raw mut (*s).titles, None);
-        std::ptr::write(&raw mut (*s).path, None);
+        grid: Some(grid_create(sx, sy, hlimit)),
 
-        (*s).cstyle = screen_cursor_style::SCREEN_CURSOR_DEFAULT;
-        (*s).default_cstyle = screen_cursor_style::SCREEN_CURSOR_DEFAULT;
-        (*s).mode = mode_flag::MODE_CURSOR;
-        (*s).default_mode = mode_flag::empty();
-        (*s).ccolour = -1;
-        (*s).default_ccolour = -1;
-        // s may be uninitialised (popup_draw_cb): write, do not drop the old value.
-        std::ptr::write(&raw mut (*s).tabs, None);
-        (*s).sel = null_mut();
+        cx: 0,
+        cy: 0,
 
-        // s may be uninitialised: write, do not drop the old value.
+        cstyle: screen_cursor_style::SCREEN_CURSOR_DEFAULT,
+        default_cstyle: screen_cursor_style::SCREEN_CURSOR_DEFAULT,
+        ccolour: -1,
+        default_ccolour: -1,
+
+        rupper: 0,
+        rlower: 0,
+
+        mode: mode_flag::MODE_CURSOR,
+        default_mode: mode_flag::empty(),
+
+        saved_cx: 0,
+        saved_cy: 0,
+        saved_grid: None,
+        saved_cell: GRID_DEFAULT_CELL,
+        saved_flags: 0,
+
+        tabs: None,
+        sel: None,
+
         #[cfg(feature = "sixel")]
-        {
-            std::ptr::write(&raw mut (*s).images, None);
-            std::ptr::write(&raw mut (*s).saved_images, None);
-        }
+        images: None,
+        #[cfg(feature = "sixel")]
+        saved_images: None,
 
-        (*s).write_list = null_mut();
-        (*s).hyperlinks = None;
+        write_list: null_mut(),
 
-        screen_reinit(s);
-    }
+        hyperlinks: None,
+        progress_bar: progress_bar {
+            state: progress_bar_state::PROGRESS_BAR_HIDDEN,
+            progress: 0,
+        },
+    };
+
+    // SAFETY: `s` is a screen with a grid, and no other pointer reaches it.
+    unsafe { screen_reinit(&raw mut s) };
+    s
+}
+
+/// Create a new screen in `s` (adapter for code that holds a pointer to the place of the screen).
+/// The place may be uninitialised (`popup_draw_cb`) or hold a screen that was moved out: it is
+/// written, and its old value is not dropped.
+///
+/// # Safety
+/// `s` is valid for writes.
+pub unsafe fn screen_init(s: *mut screen, sx: u32, sy: u32, hlimit: u32) {
+    // SAFETY: as the caller says.
+    unsafe { std::ptr::write(s, screen_new(sx, sy, hlimit)) }
 }
 
 /// Move the value of a screen out, to compare it with the screen after `screen_init` (C: a
@@ -185,51 +212,54 @@ pub unsafe fn screen_reset_hyperlinks(s: *mut screen) {
     }
 }
 
-/// Destroy a screen.
-pub unsafe fn screen_free(s: *mut screen) {
-    unsafe {
-        free_((*s).sel);
-        (*s).tabs = None;
-        (*s).path = None;
-        (*s).title = None;
+/// Destroy a screen. Each owned part is taken, so a second free, or a drop after the free, has
+/// nothing to free.
+pub fn screen_free(s: &mut screen) {
+    s.sel = None;
+    s.tabs = None;
+    s.path = None;
+    s.title = None;
 
-        if !(*s).write_list.is_null() {
-            screen_write_free_list(s);
-        }
+    if !s.write_list.is_null() {
+        // SAFETY: `write_list` is null or the list that `screen_write_make_list` made for this
+        // screen (nothing else sets it). The list is freed once: the field is null after it.
+        unsafe { screen_write_free_list(s) };
+        s.write_list = null_mut();
+    }
 
-        // Take the grids, so that a second free has nothing to free.
-        if let Some(saved) = (*s).saved_grid.take() {
-            grid_destroy(saved);
-        }
-        if let Some(gd) = (*s).grid.take() {
-            grid_destroy(gd);
-        }
+    if let Some(saved) = s.saved_grid.take() {
+        grid_destroy(saved);
+    }
+    if let Some(gd) = s.grid.take() {
+        grid_destroy(gd);
+    }
 
-        if let Some(hl) = (*s).hyperlinks {
-            hyperlinks_free(hl);
-        }
-        (*s).titles = None;
+    if let Some(hl) = s.hyperlinks.take() {
+        hyperlinks_free(hl);
+    }
+    s.titles = None;
 
-        // Images saved when entering the alternate screen stay in the store: move them back so
-        // they are freed here.
-        #[cfg(feature = "sixel")]
-        {
-            crate::image_::image_concat(&mut (*s).images, &mut (*s).saved_images);
-            crate::image_::image_free_all(&mut (*s).images);
-        }
+    // Images saved when entering the alternate screen stay in the store: move them back so
+    // they are freed here.
+    #[cfg(feature = "sixel")]
+    {
+        crate::image_::image_concat(&mut s.images, &mut s.saved_images);
+        crate::image_::image_free_all(&mut s.images);
     }
 }
 
 /// Reset tabs to default, eight spaces apart.
 pub unsafe fn screen_reset_tabs(s: *mut screen) {
     unsafe {
-        (*s).tabs = Some(Rc::new(RefCell::new(BitStr::new(screen_size_x(s)))));
+        let sx = screen_size_x(s);
+        let mut tabs = Box::new(BitStr::new(sx));
 
         let mut i = 8;
-        while i < screen_size_x(s) {
-            (*s).tabs.as_ref().unwrap().borrow_mut().bit_set(i);
+        while i < sx {
+            tabs.bit_set(i);
             i += 8;
         }
+        (*s).tabs = Some(tabs);
     }
 }
 
@@ -541,36 +571,36 @@ pub unsafe fn screen_set_selection(
     gc: *mut grid_cell,
 ) {
     unsafe {
-        if (*s).sel.is_null() {
-            (*s).sel = xcalloc1::<screen_sel>() as *mut screen_sel;
+        let new = screen_sel {
+            hidden: 0,
+            rectangle: rectangle as i32,
+            modekeys,
+            sx,
+            sy,
+            ex,
+            ey,
+            clipx,
+            cell: *gc,
+        };
+        match (*s).sel.as_deref_mut() {
+            Some(sel) => *sel = new,
+            None => (*s).sel = Some(Box::new(new)),
         }
-
-        memcpy__(&raw mut (*(*s).sel).cell, gc);
-        (*(*s).sel).hidden = 0;
-        (*(*s).sel).rectangle = rectangle as i32;
-        (*(*s).sel).modekeys = modekeys;
-
-        (*(*s).sel).sx = sx;
-        (*(*s).sel).sy = sy;
-        (*(*s).sel).ex = ex;
-        (*(*s).sel).ey = ey;
-        (*(*s).sel).clipx = clipx;
     }
 }
 
 /// Clear selection.
 pub unsafe fn screen_clear_selection(s: *mut screen) {
     unsafe {
-        free_((*s).sel);
-        (*s).sel = null_mut();
+        (*s).sel = None;
     }
 }
 
 /// Hide selection.
 pub unsafe fn screen_hide_selection(s: *mut screen) {
     unsafe {
-        if !(*s).sel.is_null() {
-            (*(*s).sel).hidden = 1;
+        if let Some(sel) = (*s).sel.as_deref_mut() {
+            sel.hidden = 1;
         }
     }
 }
@@ -578,7 +608,7 @@ pub unsafe fn screen_hide_selection(s: *mut screen) {
 /// Check if cell in selection.
 pub unsafe fn screen_check_selection(s: *mut screen, px: u32, py: u32) -> c_int {
     unsafe {
-        let sel = (*s).sel;
+        let sel: *const screen_sel = (*s).sel.as_deref().map_or(null(), |sel| sel);
         let xx: u32;
 
         if sel.is_null() || (*sel).hidden != 0 {
@@ -717,11 +747,14 @@ pub unsafe fn screen_select_cell(
     src: *const grid_cell,
 ) -> bool {
     unsafe {
-        if (*s).sel.is_null() || (*(*s).sel).hidden != 0 {
+        let Some(sel) = (*s).sel.as_deref() else {
+            return false;
+        };
+        if sel.hidden != 0 {
             return false;
         }
 
-        memcpy__(dst, &raw const (*(*s).sel).cell);
+        memcpy__(dst, &raw const sel.cell);
         if COLOUR_DEFAULT((*dst).fg) {
             (*dst).fg = (*src).fg;
         }
@@ -989,23 +1022,83 @@ mod tests {
         assert!(std::ptr::eq(old.saved_grid.as_deref().unwrap(), saved));
     }
 
-    // After `screen_take` only the copy holds the tab stops. A clone that `screen_init` then
-    // overwrites leaves a reference that nothing releases: one set of tab stops leaks.
+    // After `screen_take` only the copy holds the tab stops and the selection.
     #[test]
     fn a_screen_taken_out_owns_the_tab_stops() {
-        let tabs = Rc::new(RefCell::new(BitStr::new(80)));
-        // SAFETY: all zero bytes are a screen (see below); the fields that matter are set here.
+        // SAFETY: all zero bytes are a screen (see `screen`); the fields that matter are set here.
         let mut s: screen = unsafe { std::mem::zeroed() };
-        s.tabs = Some(Rc::clone(&tabs));
-        assert_eq!(Rc::strong_count(&tabs), 2);
+        s.tabs = Some(Box::new(BitStr::new(80)));
+        let tabs: *const BitStr = s.tabs.as_deref().unwrap();
 
-        // SAFETY: `s` is a screen. The copy has pointers that are null, and it is not freed.
+        // SAFETY: `s` is a screen.
         let old = unsafe { screen_take(&raw mut s) };
         assert!(s.tabs.is_none());
-        assert!(Rc::ptr_eq(old.tabs.as_ref().unwrap(), &tabs));
-        assert_eq!(Rc::strong_count(&tabs), 2);
-        drop(old);
-        assert_eq!(Rc::strong_count(&tabs), 1);
+        assert!(std::ptr::eq(old.tabs.as_deref().unwrap(), tabs));
+    }
+
+    // A screen of zero bytes is a screen that has nothing to free. A free of a screen that has
+    // parts, a second free, and the drop after them each release a part once.
+    #[test]
+    fn a_screen_is_freed_once() {
+        // SAFETY: all zero bytes are a screen (see `screen`).
+        let mut zero: screen = unsafe { std::mem::zeroed() };
+        screen_free(&mut zero);
+        screen_free(&mut zero);
+
+        // (`screen_new` reads the global options, so a test cannot make a screen with it.)
+        let mut s = zero;
+        s.grid = Some(grid_create(10, 4, 0));
+        s.saved_grid = Some(grid_create(10, 4, 0));
+        s.tabs = Some(Box::new(BitStr::new(10)));
+        s.title = Some(Box::default());
+        assert!(screen_set_title(&mut s, b"t", false));
+        assert!(screen_set_path(&mut s, b"/p", false));
+        screen_push_title(&mut s);
+        let mut gc = GRID_DEFAULT_CELL;
+        // SAFETY: `s` is a screen, and `gc` is a grid cell.
+        unsafe {
+            screen_set_selection(
+                &raw mut s,
+                1,
+                2,
+                3,
+                4,
+                1,
+                0,
+                modekey::MODEKEY_VI,
+                &raw mut gc,
+            );
+        }
+        assert!(s.sel.is_some());
+        // SAFETY: `s` is a screen.
+        unsafe { screen_hide_selection(&raw mut s) };
+        assert_eq!(s.sel.as_ref().map(|sel| sel.hidden), Some(1));
+        // SAFETY: `s` is a screen. A new selection shows the selection again.
+        unsafe {
+            screen_set_selection(
+                &raw mut s,
+                5,
+                6,
+                7,
+                8,
+                0,
+                0,
+                modekey::MODEKEY_VI,
+                &raw mut gc,
+            );
+        }
+        let sel = s.sel.as_ref().unwrap();
+        assert_eq!(
+            (sel.hidden, sel.rectangle, sel.sx, sel.sy, sel.ex, sel.ey),
+            (0, 0, 5, 6, 7, 8)
+        );
+
+        screen_free(&mut s);
+        assert!(s.grid.is_none() && s.saved_grid.is_none() && s.tabs.is_none());
+        assert!(s.sel.is_none() && s.titles.is_none() && s.path().is_none());
+        assert_eq!(s.title(), b"");
+        screen_free(&mut s);
+        drop(s);
     }
 
     // Some code makes a `screen` from zeroed memory, so all zero bytes must be a screen with no

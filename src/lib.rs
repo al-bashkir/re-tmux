@@ -148,7 +148,6 @@ use std::{
     },
     mem::{MaybeUninit, size_of, zeroed},
     ptr::{NonNull, addr_of, addr_of_mut, null, null_mut},
-    rc::Rc,
     sync::{
         Mutex,
         atomic::{self, AtomicBool, AtomicU32, AtomicU64},
@@ -1148,8 +1147,10 @@ struct screen {
     saved_cell: grid_cell,
     saved_flags: i32,
 
-    tabs: Option<Rc<RefCell<BitStr>>>,
-    sel: *mut screen_sel,
+    /// the tab stops (none until `screen_reset_tabs`)
+    tabs: Option<Box<BitStr>>,
+    /// the selection (none for no selection)
+    sel: Option<Box<screen_sel>>,
 
     /// The images on the screen, the oldest first (none until there is one). The store has the
     /// images; an ID that the store does not know any more is dropped when a list is walked.

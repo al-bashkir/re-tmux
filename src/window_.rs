@@ -1722,9 +1722,9 @@ unsafe fn window_pane_free(wp: *mut window_pane) {
 
         free((*wp).searchstr as _);
 
-        screen_free(&raw mut (*wp).status_screen);
+        screen_free(&mut (*wp).status_screen);
 
-        screen_free(&raw mut (*wp).base);
+        screen_free(&mut (*wp).base);
 
         options_free((*wp).options);
         free((*wp).cwd as _);

@@ -227,7 +227,7 @@ pub unsafe fn window_clock_free(wme: NonNull<window_mode_entry>) {
         let data = (*wme.as_ptr()).data as *mut window_clock_mode_data;
 
         evtimer_del(&raw mut (*data).timer);
-        screen_free(&raw mut (*data).screen);
+        screen_free(&mut (*data).screen);
         free_(data);
     }
 }

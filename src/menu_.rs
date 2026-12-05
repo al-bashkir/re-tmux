@@ -287,7 +287,7 @@ unsafe fn menu_free_data(md: *mut menu_data) {
             cb((*md).menu, u32::MAX, KEYC_NONE, (*md).data);
         }
 
-        screen_free(&raw mut (*md).s);
+        screen_free(&mut (*md).s);
         menu_free((*md).menu);
         free_((*md).style);
         free_((*md).selected_style);

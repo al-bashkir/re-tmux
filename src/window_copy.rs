@@ -601,10 +601,10 @@ pub unsafe fn window_copy_free(wme: NonNull<window_mode_entry>) {
         if !(*data).ictx.is_null() {
             input_free((*data).ictx);
         }
-        screen_free((*data).backing);
+        screen_free(&mut *(*data).backing);
         free_((*data).backing);
 
-        screen_free(&raw mut (*data).screen);
+        screen_free(&mut (*data).screen);
         free_(data);
     }
 }
@@ -784,7 +784,7 @@ unsafe fn window_copy_scroll1(
         // Don't also drag tail when dragging a scrollbar, it looks weird.
         (*data).cursordrag = cursordrag::CURSORDRAG_NONE;
 
-        if (*data).screen.sel.is_null() || !(*data).rectflag {
+        if (*data).screen.sel.is_none() || !(*data).rectflag {
             let py = screen_hsize((*data).backing) + (*data).cy - (*data).oy;
             let px = window_copy_find_length(wme, py);
             if ((*data).cx >= (*data).lastsx && (*data).cx != px) || (*data).cx > px {
@@ -792,7 +792,7 @@ unsafe fn window_copy_scroll1(
             }
         }
 
-        if scroll_exit && (*data).oy == 0 && (*data).screen.sel.is_null() {
+        if scroll_exit && (*data).oy == 0 && (*data).screen.sel.is_none() {
             window_pane_reset_mode(wp);
             return;
         }
@@ -847,7 +847,7 @@ pub unsafe fn window_copy_pageup1(wme: *mut window_mode_entry, half_page: i32) {
             (*data).oy += n;
         }
 
-        if (*data).screen.sel.is_null() || !(*data).rectflag {
+        if (*data).screen.sel.is_none() || !(*data).rectflag {
             let py = screen_hsize((*data).backing) + (*data).cy - (*data).oy;
             let px = window_copy_find_length(wme, py);
             if ((*data).cx >= (*data).lastsx && (*data).cx != px) || (*data).cx > px {
@@ -910,7 +910,7 @@ pub unsafe fn window_copy_pagedown1(
             (*data).oy -= n;
         }
 
-        if (*data).screen.sel.is_null() || !(*data).rectflag {
+        if (*data).screen.sel.is_none() || !(*data).rectflag {
             let py = screen_hsize((*data).backing) + (*data).cy - (*data).oy;
             let px = window_copy_find_length(wme, py);
             if ((*data).cx >= (*data).lastsx && (*data).cx != px) || (*data).cx > px {
@@ -918,7 +918,7 @@ pub unsafe fn window_copy_pagedown1(
             }
         }
 
-        if scroll_exit && (*data).oy == 0 && (*data).screen.sel.is_null() {
+        if scroll_exit && (*data).oy == 0 && (*data).screen.sel.is_none() {
             return true;
         }
         if !(*data).searchmark.is_null() && (*data).timeout == 0 {
@@ -1105,7 +1105,7 @@ pub unsafe fn window_copy_formats(wme: *mut window_mode_entry, ft: *mut format_t
         format_add!(ft, "copy_cursor_x", "{}", (*data).cx);
         format_add!(ft, "copy_cursor_y", "{}", (*data).cy);
 
-        if !(*data).screen.sel.is_null() {
+        if (*data).screen.sel.is_some() {
             format_add!(ft, "selection_start_x", "{}", (*data).selx,);
             format_add!(ft, "selection_start_y", "{}", (*data).sely,);
             format_add!(ft, "selection_end_x", "{}", (*data).endselx,);
@@ -1666,7 +1666,7 @@ pub unsafe fn window_copy_cmd_cursor_right(
         while np != 0 {
             window_copy_cursor_right(
                 wme,
-                (!(*data).screen.sel.is_null() && (*data).rectflag) as i32,
+                ((*data).screen.sel.is_some() && (*data).rectflag) as i32,
             );
             np -= 1;
         }
@@ -2366,7 +2366,7 @@ pub unsafe fn window_copy_cmd_selection_mode(
             (*data).selflag = selflag::SEL_WORD;
         } else if strcaseeq_(s, "line") || strcaseeq_(s, "l") {
             (*data).selflag = selflag::SEL_LINE;
-            if (*data).screen.sel.is_null() {
+            if (*data).screen.sel.is_none() {
                 return window_copy_cmd_action::WINDOW_COPY_CMD_MOVE;
             }
 
@@ -2613,7 +2613,7 @@ pub unsafe fn window_copy_cmd_scroll_down(
         // If at the bottom and scroll_exit is active with no selection, cancel/exit copy-mode.
         // Otherwise nothing can change, so return WINDOW_COPY_CMD_NOTHING.
         if (*data).oy == 0 {
-            if (*data).scroll_exit && (*data).screen.sel.is_null() {
+            if (*data).scroll_exit && (*data).screen.sel.is_none() {
                 return window_copy_cmd_action::WINDOW_COPY_CMD_CANCEL;
             }
             return window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING;
@@ -2621,7 +2621,7 @@ pub unsafe fn window_copy_cmd_scroll_down(
 
         // With a selection but no active drag, only scroll the view.
         let dragging = !(*cs).c.is_null() && (*(*cs).c).tty.mouse_drag_flag != 0;
-        if !(*data).screen.sel.is_null() && !dragging {
+        if (*data).screen.sel.is_some() && !dragging {
             (*data).cursordrag = cursordrag::CURSORDRAG_NONE;
             (*data).lineflag = line_sel::LINE_SEL_NONE;
             // Move down in the history.
@@ -2633,7 +2633,7 @@ pub unsafe fn window_copy_cmd_scroll_down(
             window_copy_cursor_down(wme, 1);
             np -= 1;
         }
-        if (*data).scroll_exit && (*data).oy == 0 && (*data).screen.sel.is_null() {
+        if (*data).scroll_exit && (*data).oy == 0 && (*data).screen.sel.is_none() {
             window_copy_cmd_action::WINDOW_COPY_CMD_CANCEL
         } else {
             window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
@@ -2651,7 +2651,7 @@ pub unsafe fn window_copy_cmd_scroll_down_and_cancel(
 
         // With a selection but no active drag, only scroll the view.
         let dragging = !(*cs).c.is_null() && (*(*cs).c).tty.mouse_drag_flag != 0;
-        if !(*data).screen.sel.is_null() && !dragging {
+        if (*data).screen.sel.is_some() && !dragging {
             (*data).cursordrag = cursordrag::CURSORDRAG_NONE;
             (*data).lineflag = line_sel::LINE_SEL_NONE;
             // Move down in the history.
@@ -2685,7 +2685,7 @@ pub unsafe fn window_copy_cmd_scroll_up(cs: *mut window_copy_cmd_state) -> windo
 
         // With a selection but no active drag, only scroll the view.
         let dragging = !(*cs).c.is_null() && (*(*cs).c).tty.mouse_drag_flag != 0;
-        if !(*data).screen.sel.is_null() && !dragging {
+        if (*data).screen.sel.is_some() && !dragging {
             (*data).cursordrag = cursordrag::CURSORDRAG_NONE;
             (*data).lineflag = line_sel::LINE_SEL_NONE;
             // Move up in the history.
@@ -3345,7 +3345,7 @@ unsafe fn window_copy_do_refresh(wme: *mut window_mode_entry, follow: bool) {
         let oy_from_top = screen_hsize((*data).backing) - (*data).oy;
 
         if !window_copy_sync_backing(wme) {
-            screen_free((*data).backing);
+            screen_free(&mut *(*data).backing);
             free_((*data).backing);
             (*data).backing = window_copy_clone_screen(
                 &raw mut (*wp).base,
@@ -3406,7 +3406,7 @@ unsafe extern "C-unwind" fn window_copy_refresh_timer(
         if (*wp)
             .flags
             .intersects(window_pane_flags::PANE_UNSEENCHANGES)
-            && (*data).screen.sel.is_null()
+            && (*data).screen.sel.is_none()
             && (*data).cursordrag == cursordrag::CURSORDRAG_NONE
         {
             let follow =
@@ -5344,7 +5344,7 @@ pub unsafe fn window_copy_search(
         }
         window_copy_redraw_screen(wme);
 
-        screen_free(&raw mut ss);
+        screen_free(&mut ss);
         found
     }
 }
@@ -5608,7 +5608,7 @@ pub unsafe fn window_copy_search_marks(
             }
         } // out:
         if ssp == &raw mut ss {
-            screen_free(&raw mut ss);
+            screen_free(&mut ss);
         }
         if regex != 0 {
             libc::regfree(&raw mut reg);
@@ -6283,7 +6283,7 @@ unsafe fn window_copy_style_changed(wme: NonNull<window_mode_entry>) {
         let wme = wme.as_ptr();
         let data: *mut window_copy_mode_data = (*wme).data.cast();
 
-        if !(*data).screen.sel.is_null() {
+        if (*data).screen.sel.is_some() {
             window_copy_set_selection(wme, 0, 1);
         }
         window_copy_redraw_screen(wme);
@@ -6410,7 +6410,7 @@ pub unsafe fn window_copy_update_cursor(wme: *mut window_mode_entry, mut cx: u32
         if window_copy_line_numbers_active(wme) {
             let width = window_copy_line_number_width(wme);
 
-            if !(*s).sel.is_null() || (*data).lineflag != line_sel::LINE_SEL_NONE || old_cy != cy {
+            if (*s).sel.is_some() || (*data).lineflag != line_sel::LINE_SEL_NONE || old_cy != cy {
                 window_copy_redraw_screen(wme);
                 return;
             }
@@ -6518,7 +6518,7 @@ pub unsafe fn window_copy_update_selection(
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let s: *mut screen = &raw mut (*data).screen;
 
-        if (*s).sel.is_null() && (*data).lineflag == line_sel::LINE_SEL_NONE {
+        if (*s).sel.is_none() && (*data).lineflag == line_sel::LINE_SEL_NONE {
             return 0;
         }
         window_copy_set_selection(wme, may_redraw, no_reset)
@@ -6566,7 +6566,7 @@ unsafe fn window_copy_mouse_in_selection(
         let sx = screen_size_x(&raw mut (*data).screen);
         let sy = screen_size_y(&raw mut (*data).screen);
 
-        if (*data).screen.sel.is_null() {
+        if (*data).screen.sel.is_none() {
             return (false, false, false);
         }
 
@@ -6696,7 +6696,7 @@ pub unsafe fn window_copy_get_selection(wme: *mut window_mode_entry, len: *mut u
         let firstsx;
         let restsx;
 
-        if (*data).screen.sel.is_null() && (*data).lineflag == line_sel::LINE_SEL_NONE {
+        if (*data).screen.sel.is_none() && (*data).lineflag == line_sel::LINE_SEL_NONE {
             buf =
                 window_copy_match_at_cursor(data).map_or_default(|s| String::leak(s).as_mut_ptr());
             if !buf.is_null() {
@@ -7150,13 +7150,13 @@ pub unsafe fn window_copy_cursor_end_of_line(wme: *mut window_mode_entry) {
 
         // SAFETY: nothing changes the backing grid while the reader lives.
         let mut gr = grid_reader::new(&*screen_grid(back_s), px, py);
-        if !(*data).screen.sel.is_null() && (*data).rectflag {
+        if (*data).screen.sel.is_some() && (*data).rectflag {
             gr.cursor_end_of_line(1, 1);
         } else {
             gr.cursor_end_of_line(1, 0);
         }
         (px, py) = gr.get_cursor();
-        if (*data).screen.sel.is_null() || !(*data).rectflag {
+        if (*data).screen.sel.is_none() || !(*data).rectflag {
             px = window_copy_cursor_limit(wme, py, false);
         }
         window_copy_acquire_cursor_down(
@@ -7178,7 +7178,7 @@ pub unsafe fn window_copy_other_end(wme: *mut window_mode_entry) {
         let s: *mut screen = &raw mut (*data).screen;
         // u_int selx, sely, cy, yy, hsize;
 
-        if (*s).sel.is_null() && (*data).lineflag == line_sel::LINE_SEL_NONE {
+        if (*s).sel.is_none() && (*data).lineflag == line_sel::LINE_SEL_NONE {
             return;
         }
 
@@ -7283,7 +7283,7 @@ pub unsafe fn window_copy_cursor_up(wme: *mut window_mode_entry, scroll_only: i3
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let s: *mut screen = &raw mut (*data).screen;
 
-        let norectsel = (*data).screen.sel.is_null() || !(*data).rectflag;
+        let norectsel = (*data).screen.sel.is_none() || !(*data).rectflag;
         let oy = screen_hsize((*data).backing) + (*data).cy - (*data).oy;
         let ox = window_copy_find_length(wme, oy);
         if norectsel && (*data).cx != ox {
@@ -7369,7 +7369,7 @@ pub unsafe fn window_copy_cursor_down(wme: *mut window_mode_entry, scroll_only: 
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let s: *mut screen = &raw mut (*data).screen;
 
-        let norectsel = (*data).screen.sel.is_null() || !(*data).rectflag;
+        let norectsel = (*data).screen.sel.is_none() || !(*data).rectflag;
         let oy = screen_hsize((*data).backing) + (*data).cy - (*data).oy;
         let ox = window_copy_find_length(wme, oy);
         if norectsel && (*data).cx != ox {
@@ -7810,7 +7810,7 @@ pub unsafe fn window_copy_scroll_up(wme: *mut window_mode_entry, mut ny: u32) {
             if screen_size_y(s) > 3 {
                 window_copy_write_line(wme, &raw mut ctx, screen_size_y(s) - 2);
             }
-            if !(*s).sel.is_null() && screen_size_y(s) > ny {
+            if (*s).sel.is_some() && screen_size_y(s) > ny {
                 window_copy_write_line(wme, &raw mut ctx, screen_size_y(s) - ny - 1);
             }
             screen_write_cursormove(
@@ -7839,7 +7839,7 @@ pub unsafe fn window_copy_scroll_up(wme: *mut window_mode_entry, mut ny: u32) {
         if screen_size_y(s) > 3 {
             window_copy_write_line(wme, &raw mut ctx, screen_size_y(s) - 2);
         }
-        if !(*s).sel.is_null() && screen_size_y(s) > ny {
+        if (*s).sel.is_some() && screen_size_y(s) > ny {
             window_copy_write_line(wme, &raw mut ctx, screen_size_y(s) - ny - 1);
         }
         screen_write_cursormove(
@@ -7892,7 +7892,7 @@ pub unsafe fn window_copy_scroll_down(wme: *mut window_mode_entry, mut ny: u32) 
             screen_write_cursormove(&raw mut ctx, 0, 0, 0);
             screen_write_insertline(&raw mut ctx, ny, 8);
             window_copy_write_lines(wme, &raw mut ctx, 0, ny);
-            if !(*s).sel.is_null() && screen_size_y(s) > ny {
+            if (*s).sel.is_some() && screen_size_y(s) > ny {
                 window_copy_write_line(wme, &raw mut ctx, ny);
             } else if ny == 1 {
                 window_copy_write_line(wme, &raw mut ctx, 1);
@@ -7916,7 +7916,7 @@ pub unsafe fn window_copy_scroll_down(wme: *mut window_mode_entry, mut ny: u32) 
         screen_write_cursormove(&raw mut ctx, 0, 0, 0);
         screen_write_insertline(&raw mut ctx, ny, 8);
         window_copy_write_lines(wme, &raw mut ctx, 0, ny);
-        if !(*s).sel.is_null() && screen_size_y(s) > ny {
+        if (*s).sel.is_some() && screen_size_y(s) > ny {
             window_copy_write_line(wme, &raw mut ctx, ny);
         } else if ny == 1 {
             window_copy_write_line(wme, &raw mut ctx, 1);

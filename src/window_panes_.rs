@@ -1226,9 +1226,9 @@ unsafe fn window_panes_free(wme: NonNull<window_mode_entry>) {
             args_make_commands_free((*data).state);
         }
         if let Some(mut preview) = (*data).preview.take() {
-            screen_free(&raw mut *preview);
+            screen_free(&mut preview);
         }
-        screen_free(&raw mut (*data).screen);
+        screen_free(&mut (*data).screen);
         session_remove_ref((*data).session, c!("window_panes_free"));
 
         // SAFETY: the data was made by Box::leak in window_panes_init and is freed once.
