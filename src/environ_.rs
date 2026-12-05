@@ -148,9 +148,6 @@ impl Environ {
     /// pattern of the update-environment option, the variables of `src` whose names match are
     /// set, with no flags. If none matches, the variable that has the pattern as its name is
     /// marked as removed.
-    ///
-    /// A value that is not valid UTF-8 is stored as `%s-invalid-utf8` (`_b` prints it so), as
-    /// the code that this replaces did.
     pub fn update(&mut self, patterns: &[Vec<u8>], src: &Environ) {
         for pattern in patterns {
             let pattern = c_string(pattern);
@@ -158,8 +155,8 @@ impl Environ {
             for entry in src.iter() {
                 if crate::libc::fnmatch_c(&pattern, entry.name_c(), 0) {
                     // A removed variable prints as a null pointer does.
-                    let value = format!("{}", _b(entry.value().unwrap_or(b"(null)")));
-                    self.set(entry.name(), environ_flags::empty(), value.as_bytes());
+                    let value = entry.value().unwrap_or(b"(null)");
+                    self.set(entry.name(), environ_flags::empty(), value);
                     found = true;
                 }
             }
@@ -182,8 +179,7 @@ impl Environ {
 
     /// The environment of a child of a session: the global variables, then those of the
     /// session (with its ID), then the ones that tmux sets. `default_terminal` is the value of
-    /// the option of that name and is used when `no_term` is false. The same rule for bytes
-    /// that are not UTF-8 as in `update` holds for the terminal and the socket path.
+    /// the option of that name and is used when `no_term` is false.
     pub fn for_session(
         global: &Environ,
         session: Option<(&Environ, u32)>,
@@ -579,16 +575,15 @@ mod tests {
         );
     }
 
-    // The value of a variable that is not valid UTF-8 is not copied byte for byte: it becomes the
-    // text `%s-invalid-utf8`. This pins what retmux prints now; C tmux copies the bytes.
+    // The value of a variable that is not valid UTF-8 is copied byte for byte, as C tmux does.
     #[test]
-    fn update_stores_a_text_for_a_value_that_is_not_utf8() {
+    fn update_copies_a_value_that_is_not_utf8() {
         let mut src = Environ::new();
         src.set(b"BAD", environ_flags::empty(), b"a\xffb");
         src.set(b"GOOD", environ_flags::empty(), "\u{e9}t\u{e9}".as_bytes());
         let mut dst = Environ::new();
         dst.update(&patterns(&[b"*"]), &src);
-        assert_eq!(value_of(&dst, b"BAD"), Some(b"%s-invalid-utf8".to_vec()));
+        assert_eq!(value_of(&dst, b"BAD"), Some(b"a\xffb".to_vec()));
         assert_eq!(
             value_of(&dst, b"GOOD"),
             Some("\u{e9}t\u{e9}".as_bytes().to_vec())
