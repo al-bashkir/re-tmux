@@ -13,17 +13,33 @@ narrower while the sidebar shows, and the status line keeps the full width.
 `@agents-width` sets the most columns of the sidebar (default 30, at most a
 third of the terminal).
 
-Each agent has two rows. The first row has a coloured icon, the session name
-in bold, the agent name dimmed, and the state at the right. The second row has
-the window name and the place where the agent works: the git branch of its
-working directory if the directory is in a git work tree, else the directory
-in a short form. In the short form `~` is the home directory and each
-directory except the last is cut to its first letter, for example
+By default, each agent has two rows. The first row has a coloured icon, the
+session name in bold, the agent name dimmed, and the state at the right. The
+second row has the window name and the place where the agent works: the git
+branch of its working directory if the directory is in a git work tree, else
+the directory in a short form. In the short form `~` is the home directory and
+each directory except the last is cut to its first letter, for example
 `~/P/W/j/workDir`. retmux reads the branch from `.git/HEAD` once a second,
 without running git.
 
+`@agents-rows` sets how many rows an agent takes. With `1`, an agent has the
+first row only. With `2` (the default, also for any other value), it has the
+two rows above. With `3`, it has the first row, then a row with the window
+name, then a row with the place (the branch, or the short form of the
+directory). The third row is empty if the place is not known. A mark or a
+selection covers all rows of an agent, and a click on any of them goes to that
+agent.
+
 Text that does not fit gets an ellipsis (`…`). A name or a branch loses its
 end, and a path loses its start.
+
+If not all agents fit in the rows of the terminal, the sidebar shows a page
+of them, and the border column below the title becomes a scroll bar. `▲` at
+its top means that more agents are above the page, and `▼` at its bottom means
+that more agents are below it. Between them, `┃` is the thumb: its length is
+the part of the list that shows, and it moves down as the page moves. It is at
+the top on the first page and at the bottom on the last page. When all agents
+fit, the border is a plain line. The page follows the selection.
 
 ## Keys
 
@@ -193,6 +209,7 @@ An example `~/.config/retmux/retmux.conf`:
 
 ```text
 set -g @agents-width 36                 # the most columns of the sidebar
+set -g @agents-rows 3                   # rows of an agent: 1, 2 (default) or 3
 set -g @agents-sidebar agents           # open the sidebar while an agent runs
 set -g @agents-icons nerd                # Nerd Font icons, or @agents-icon-STATE text
 set -g @agents-names 'my-agent'         # more program names of agents
