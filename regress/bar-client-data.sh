@@ -7,7 +7,7 @@
 # attached-clients is the number of clients of the session, synchronize-panes is the label and
 # on or off for the window, ssh-session is user@host of the ssh command that the active pane runs
 # (the user of ~/.ssh/config when the command has none; the port with @bar-ssh-session-show-port),
-# or user@hostname of this machine, and continuum is the text of the Dracula segment from
+# or user@hostname of this machine, and continuum is the save state from
 # @continuum-save-interval and @continuum-save-last-timestamp (else the file `last` of
 # tmux-resurrect). A label is drawn as it is written. An empty text draws no block.
 

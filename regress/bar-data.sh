@@ -7,7 +7,7 @@
 # the label and the percent (`AC` with no battery, with the icon of the status on request, several
 # batteries need no check here), cpu-usage is the busy percent since the last read (or the three
 # load averages with @bar-cpu-usage-display-load), ram-usage is `RAM used/total`, time is a strftime
-# format (@bar-time-format or the one of Dracula), uptime is the first item of the uptime of procps,
+# format (@bar-time-format or the one built from the time options), uptime is the first item of the uptime of procps,
 # cpu-arch is uname, tmux-ram-usage is the memory of the server and its children, sys-temp is the
 # k10temp, coretemp or first thermal zone sensor, network-bandwidth is the speed of an interface
 # (the default route's, or the option's) and network-vpn is the label when an interface has an IPv4
@@ -98,7 +98,7 @@ wait_until "the client did not attach" '[ -n "$($TMUX list-clients 2>/dev/null)"
 $TMUX set -g @bar battery || fail "set failed"
 wait_row "the battery is not shown" " ♥87%"
 colours_are '87%' 1 16 205 || fail "the battery has not the colours (16 on 205): $(colour 38 '87%' 1) $(colour 48 '87%' 1)"
-# No battery: the label of Dracula (`AC`), also when the file of the capacity is not there.
+# No battery: the no-battery label (`AC`), also when the file of the capacity is not there.
 mv "$D/sys/class/power_supply/BAT0/capacity" "$D/sys/class/power_supply/BAT0/capacity.off" || fail "mv failed"
 wait_row "no AC without the battery" " AC"
 mv "$D/sys/class/power_supply/BAT0/capacity.off" "$D/sys/class/power_supply/BAT0/capacity" || fail "mv failed"
@@ -160,11 +160,11 @@ $TMUX set -g @bar-time-format '%Y' || fail "set failed"
 wait_row "the year is not shown" " $(date +%Y)"
 colours_are "$(date +%Y)" 1 231 60 || fail "the time has not the colours (231 on 60)"
 $TMUX set -gu @bar-time-format || fail "set failed"
-# The format of Dracula with the day before the month and the 24 hour clock, and no zone.
+# The format with the day before the month and the 24 hour clock, and no zone.
 $TMUX set -g @bar-time-military true || fail "set failed"
 $TMUX set -g @bar-time-day-month true || fail "set failed"
 $TMUX set -g @bar-time-show-timezone false || fail "set failed"
-wait_until "the time has not the form of Dracula" 'row 1 | grep -Eq "^ [A-Za-z]+ [0-9][0-9]/[0-9][0-9] [0-9][0-9]:[0-9][0-9]$"'
+wait_until "the time has not the day-month 24 hour form"'row 1 | grep -Eq "^ [A-Za-z]+ [0-9][0-9]/[0-9][0-9] [0-9][0-9]:[0-9][0-9]$"'
 $TMUX set -g @bar-time-set-timezone 'MSK' || fail "set failed"
 wait_until "the zone is not MSK" 'row 1 | grep -Eq "^ [A-Za-z]+ [0-9][0-9]/[0-9][0-9] [0-9][0-9]:[0-9][0-9] MSK$"'
 $TMUX set -gu @bar-time-set-timezone || fail "set failed"

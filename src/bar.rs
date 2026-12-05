@@ -22,13 +22,12 @@ const DEFAULT_CURRENT_TAB_STYLE: &str = "bg=#6272a4,fg=#f8f8f2";
 /// that is not inside a `#{...}`, so they can be in a loop as they are.
 const DEFAULT_WINDOWS_FORMAT: &str = " #I #W#{?window_flags,#{window_flags},} ";
 const DEFAULT_PANES_FORMAT: &str = " #P:[#T]#{?pane_flags,#{pane_flags}, } ";
-/// The style of a command segment when `@bar-plugin-<name>-style` is not set (Dracula's custom
-/// plugin colours: cyan on dark gray).
+/// The style of a command segment when `@bar-plugin-<name>-style` is not set: cyan on dark gray.
 const DEFAULT_PLUGIN_STYLE: &str = "bg=#8be9fd,fg=#282a36";
 /// The Powerline glyphs (U+E0B0 and U+E0B2) when `@bar-separator-left` and `-right` are not set.
 const DEFAULT_SEPARATOR_LEFT: &str = "\u{e0b0}";
 const DEFAULT_SEPARATOR_RIGHT: &str = "\u{e0b2}";
-/// A client narrower than this uses `@bar-narrow` (Dracula's narrow mode width).
+/// A client narrower than this uses `@bar-narrow`.
 const DEFAULT_NARROW_WIDTH: u32 = 140;
 /// The styles that tmux puts on a window tab for an event (the last window, a bell, an activity),
 /// as the status line of tmux does (`OPTIONS_TABLE_STATUS_FORMAT1`). Each starts with a space.
@@ -52,7 +51,7 @@ pub enum BarWord {
     StatusRight,
     /// The free space: it splits the words into the left, the centre and the right group.
     Fill,
-    /// The data segments (the names of the Dracula plugins): see `bar_data.rs`.
+    /// The data segments: see `bar_data.rs`.
     Battery,
     CpuUsage,
     RamUsage,
