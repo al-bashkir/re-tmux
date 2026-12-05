@@ -65,6 +65,100 @@ pub struct screen_write_cline {
     data: Vec<u8>,
 }
 
+impl screen_write_cline {
+    /// Store the byte of a cell for a `Text` item at `at`. The data of the line (`sx` bytes) is
+    /// made at the first use.
+    fn put(&mut self, sx: u32, at: usize, byte: u8) {
+        if self.data.is_empty() {
+            self.data = vec![0; sx as usize];
+        }
+        if let Some(slot) = self.data.get_mut(at) {
+            *slot = byte;
+        }
+    }
+
+    /// Trim the items for a new item at `x` with `used` cells: the items under the new item are
+    /// removed or cut. Returns the position of the item that the new item goes before (none: at
+    /// the end). `wrapped` is set if a removed item starts the line and wraps.
+    fn trim(&mut self, x: u32, used: u32, wrapped: &mut bool) -> Option<usize> {
+        let sx = x;
+        let ex = x + used - 1;
+
+        let mut i = 0;
+        while let Some(ci) = self.items.get_mut(i) {
+            let csx = ci.x;
+            let cex = ci.x + ci.used - 1;
+
+            // Item is entirely before.
+            if cex < sx {
+                i += 1;
+                continue;
+            }
+
+            // Item is entirely after.
+            if csx > ex {
+                return Some(i);
+            }
+
+            // Item is entirely inside.
+            if csx >= sx && cex <= ex {
+                if csx == 0 && ci.wrapped {
+                    *wrapped = true;
+                }
+                self.items.remove(i);
+                continue;
+            }
+
+            // Item under the start.
+            if csx < sx && cex >= sx && cex <= ex {
+                ci.used = sx - csx;
+                i += 1;
+                continue;
+            }
+
+            // Item covers the end.
+            if cex > ex && csx >= sx && csx <= ex {
+                ci.x = ex + 1;
+                ci.used = cex - ex;
+                return Some(i);
+            }
+
+            // Item must cover both sides. The part after is a new item (it does not wrap).
+            let after = screen_write_citem {
+                x: ex + 1,
+                wrapped: false,
+                used: cex - ex,
+                ..*ci
+            };
+            ci.used = sx - csx;
+            self.items.insert(i + 1, after);
+            return Some(i + 1);
+        }
+        None
+    }
+
+    /// Insert an item in the order of `x`, over the items that it covers.
+    fn insert(&mut self, mut ci: screen_write_citem) {
+        match self.trim(ci.x, ci.used, &mut ci.wrapped) {
+            Some(before) => self.items.insert(before, ci),
+            None => self.items.push(ci),
+        }
+    }
+
+    /// Insert a clear for `nx` cells from `px` (nothing for no cells).
+    fn insert_clear(&mut self, px: u32, nx: u32, bg: u32) {
+        if nx != 0 {
+            self.insert(screen_write_citem {
+                x: px,
+                used: nx,
+                type_: screen_write_citem_type::Clear,
+                bg,
+                ..screen_write_citem::default()
+            });
+        }
+    }
+}
+
 /// The collected lines of the screen of the context (empty when the screen has no list).
 ///
 /// # Safety
@@ -2403,72 +2497,6 @@ pub unsafe fn screen_write_fullredraw(ctx: *mut screen_write_ctx) {
     }
 }
 
-/// Trim collected items.
-/// Trim the items of a line for a new item at `x` with `used` cells: the items under the new item
-/// are removed or cut. Returns the position of the item that the new item goes before (none: at
-/// the end). `wrapped` is set if an item that starts the line and wraps is removed.
-fn screen_write_collect_trim(
-    cl: &mut screen_write_cline,
-    x: u32,
-    used: u32,
-    wrapped: &mut bool,
-) -> Option<usize> {
-    let sx = x;
-    let ex = x + used - 1;
-
-    let mut i = 0;
-    while let Some(ci) = cl.items.get_mut(i) {
-        let csx = ci.x;
-        let cex = ci.x + ci.used - 1;
-
-        // Item is entirely before.
-        if cex < sx {
-            i += 1;
-            continue;
-        }
-
-        // Item is entirely after.
-        if csx > ex {
-            return Some(i);
-        }
-
-        // Item is entirely inside.
-        if csx >= sx && cex <= ex {
-            if csx == 0 && ci.wrapped {
-                *wrapped = true;
-            }
-            cl.items.remove(i);
-            continue;
-        }
-
-        // Item under the start.
-        if csx < sx && cex >= sx && cex <= ex {
-            ci.used = sx - csx;
-            i += 1;
-            continue;
-        }
-
-        // Item covers the end.
-        if cex > ex && csx >= sx && csx <= ex {
-            ci.x = ex + 1;
-            ci.used = cex - ex;
-            return Some(i);
-        }
-
-        // Item must cover both sides. The part after is a new item (it does not wrap).
-        let after = screen_write_citem {
-            x: ex + 1,
-            wrapped: false,
-            used: cex - ex,
-            ..*ci
-        };
-        ci.used = sx - csx;
-        cl.items.insert(i + 1, after);
-        return Some(i + 1);
-    }
-    None
-}
-
 /// Clear collected lines.
 pub unsafe fn screen_write_collect_clear(ctx: *mut screen_write_ctx, y: u32, n: u32) {
     unsafe {
@@ -2707,16 +2735,13 @@ pub unsafe fn screen_write_collect_flush(ctx: *mut screen_write_ctx, scroll_only
 }
 
 /// Insert an item on current line.
-unsafe fn screen_write_collect_insert(ctx: *mut screen_write_ctx, mut ci: screen_write_citem) {
+unsafe fn screen_write_collect_insert(ctx: *mut screen_write_ctx, ci: screen_write_citem) {
     unsafe {
         let cy = (*(*ctx).s).cy;
 
         // SAFETY: nothing else uses the list until the end of the statement.
         if let Some(cl) = screen_write_lines(ctx).get_mut(cy as usize) {
-            match screen_write_collect_trim(cl, ci.x, ci.used, &mut ci.wrapped) {
-                Some(before) => cl.items.insert(before, ci),
-                None => cl.items.push(ci),
-            }
+            cl.insert(ci);
         }
         (*ctx).item = screen_write_citem::default();
     }
@@ -2759,46 +2784,40 @@ unsafe fn screen_write_clear_visible(
 
 /// Clear a cell that is being broken up by a write over part of it, keeping the background so the
 /// columns it covered do not lose their colour.
-unsafe fn screen_write_clear_cell(gd: *mut grid, px: u32, py: u32) {
-    unsafe {
-        let bg = grid_view_get_cell(&*gd, px, py).bg;
-
-        let mut gc: grid_cell = zeroed();
-        memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
-        gc.bg = bg;
-        grid_view_set_cell(&mut *gd, px, py, &gc);
-    }
+fn screen_write_clear_cell(gd: &mut grid, px: u32, py: u32) {
+    let gc = grid_cell {
+        bg: grid_view_get_cell(gd, px, py).bg,
+        ..GRID_DEFAULT_CELL
+    };
+    grid_view_set_cell(gd, px, py, &gc);
 }
 
-/// Insert clears for a range of cells already cleared in the grid. Adjacent cells may have come
-/// from different characters and so have different backgrounds, so this is done in runs of the
-/// same colour.
-unsafe fn screen_write_insert_clears(ctx: *mut screen_write_ctx, px: u32, nx: u32) {
-    unsafe {
-        let s = (*ctx).s;
-        let mut start = px;
-        let mut bg: i32 = 8;
+/// Insert clears in the line `cl` (the line `y` of the grid) for a range of cells already cleared
+/// in the grid. Adjacent cells may have come from different characters and so have different
+/// backgrounds, so this is done in runs of the same colour.
+fn screen_write_insert_clears(cl: &mut screen_write_cline, gd: &grid, y: u32, px: u32, nx: u32) {
+    let mut start = px;
+    let mut bg: i32 = 8;
 
-        let mut xx = px;
-        while xx < px.wrapping_add(nx) {
-            let gc = grid_view_get_cell(&*screen_grid(s), xx, (*s).cy);
-            if xx == start {
-                bg = gc.bg;
-            } else if gc.bg != bg {
-                let n = xx - start;
-                log_debug!("screen_write_insert_clears: from {start}, size {n}");
-                screen_write_collect_insert_clear(ctx, start, n, bg as u32);
-                start = xx;
-                bg = gc.bg;
-            }
-            xx += 1;
+    let mut xx = px;
+    while xx < px.wrapping_add(nx) {
+        let gc = grid_view_get_cell(gd, xx, y);
+        if xx == start {
+            bg = gc.bg;
+        } else if gc.bg != bg {
+            let n = xx - start;
+            log_debug!("screen_write_insert_clears: from {start}, size {n}");
+            cl.insert_clear(start, n, bg as u32);
+            start = xx;
+            bg = gc.bg;
         }
-        log_debug!(
-            "screen_write_insert_clears: from {start}, size {}",
-            xx - start
-        );
-        screen_write_collect_insert_clear(ctx, start, xx - start, bg as u32);
+        xx += 1;
     }
+    log_debug!(
+        "screen_write_insert_clears: from {start}, size {}",
+        xx - start
+    );
+    cl.insert_clear(start, xx - start, bg as u32);
 }
 
 /// Finish and store collected cells.
@@ -2806,7 +2825,6 @@ pub unsafe fn screen_write_collect_end(ctx: *mut screen_write_ctx) {
     unsafe {
         let s = (*ctx).s;
         let mut ci = (*ctx).item;
-        let mut gc: grid_cell = zeroed();
         let mut bx = 0;
         let mut bnx = 0;
 
@@ -2815,16 +2833,26 @@ pub unsafe fn screen_write_collect_end(ctx: *mut screen_write_ctx) {
         }
 
         ci.x = (*s).cx;
-        screen_write_collect_insert(ctx, ci);
+        let cy = (*s).cy;
+
+        // The line is looked up once, and the reference lives to the end of the function: no call
+        // in it uses the list (the writes are made at the flush, not here).
+        // SAFETY: no other reference to the list is live, and tty_write is not called.
+        let Some(cl) = screen_write_lines(ctx).get_mut(cy as usize) else {
+            (*ctx).item = screen_write_citem::default();
+            return;
+        };
+        cl.insert(ci);
+        (*ctx).item = screen_write_citem::default();
 
         if (*s).cx != 0 {
             let mut xx = (*s).cx;
             while xx > 0 {
-                gc = grid_view_get_cell(&*screen_grid(s), xx, (*s).cy);
+                let gc = grid_view_get_cell(&*screen_grid(s), xx, cy);
                 if !gc.flags.intersects(grid_flag::PADDING) {
                     break;
                 }
-                screen_write_clear_cell(screen_grid(s), xx, (*s).cy);
+                screen_write_clear_cell(&mut *screen_grid(s), xx, cy);
                 log_debug!(
                     "screen_write_collect_end: padding erased (before) at {xx} (cx {})",
                     (*s).cx
@@ -2832,12 +2860,11 @@ pub unsafe fn screen_write_collect_end(ctx: *mut screen_write_ctx) {
                 xx -= 1;
             }
             if xx != (*s).cx {
-                // The loop stops before it reads column 0.
-                if xx == 0 {
-                    gc = grid_view_get_cell(&*screen_grid(s), 0, (*s).cy);
-                }
+                // The loop stops before it reads column 0. At another column it stopped at a
+                // cell that is not padding, which the loop did not change.
+                let gc = grid_view_get_cell(&*screen_grid(s), xx, cy);
                 if gc.data.width > 1 || gc.flags.intersects(grid_flag::PADDING) {
-                    screen_write_clear_cell(screen_grid(s), xx, (*s).cy);
+                    screen_write_clear_cell(&mut *screen_grid(s), xx, cy);
                     log_debug!(
                         "screen_write_collect_end: padding erased (before) at {xx} (cx {})",
                         (*s).cx
@@ -2858,26 +2885,21 @@ pub unsafe fn screen_write_collect_end(ctx: *mut screen_write_ctx) {
         }
 
         // collect_add wrote `used` bytes at `x` in the data of the line (it has sx bytes).
-        // SAFETY: nothing else uses the list until the end of the statement, and the grid is not
-        // in the list.
-        if let Some(bytes) = screen_write_lines(ctx)
-            .get((*s).cy as usize)
-            .and_then(|cl| cl.data.get(ci.x as usize..(ci.x + ci.used) as usize))
-        {
-            grid_view_set_cells(&mut *screen_grid(s), (*s).cx, (*s).cy, &ci.gc, bytes);
+        if let Some(bytes) = cl.data.get(ci.x as usize..(ci.x + ci.used) as usize) {
+            grid_view_set_cells(&mut *screen_grid(s), (*s).cx, cy, &ci.gc, bytes);
         }
         if bnx != 0 {
-            screen_write_insert_clears(ctx, bx, bnx);
+            screen_write_insert_clears(cl, &*screen_grid(s), cy, bx, bnx);
         }
         screen_write_set_cursor(ctx, ((*s).cx + ci.used) as i32, -1);
 
         let mut xx = (*s).cx;
         while xx < screen_size_x(s) {
-            gc = grid_view_get_cell(&*screen_grid(s), xx, (*s).cy);
+            let gc = grid_view_get_cell(&*screen_grid(s), xx, cy);
             if !gc.flags.intersects(grid_flag::PADDING) {
                 break;
             }
-            screen_write_clear_cell(screen_grid(s), xx, (*s).cy);
+            screen_write_clear_cell(&mut *screen_grid(s), xx, cy);
             log_debug!(
                 "screen_write_collect_end: padding erased (after) at {xx} (cx {})",
                 (*s).cx
@@ -2885,7 +2907,7 @@ pub unsafe fn screen_write_collect_end(ctx: *mut screen_write_ctx) {
             xx += 1;
         }
         if xx != (*s).cx {
-            screen_write_insert_clears(ctx, (*s).cx, xx - (*s).cx);
+            screen_write_insert_clears(cl, &*screen_grid(s), cy, (*s).cx, xx - (*s).cx);
         }
     }
 }
@@ -2913,11 +2935,14 @@ pub unsafe fn screen_write_collect_add(ctx: *mut screen_write_ctx, gc: *const gr
             return;
         }
 
-        if (*s).cx > sx - 1 || (*ctx).item.used > sx - 1 - (*s).cx {
+        // A screen of no columns wraps `sx - 1`, as the u_int of C does (the byte is not stored
+        // then: the data of the line has no room for it).
+        let last = sx.wrapping_sub(1);
+        if (*s).cx > last || (*ctx).item.used > last.wrapping_sub((*s).cx) {
             screen_write_collect_end(ctx);
         }
 
-        if (*s).cx > sx - 1 {
+        if (*s).cx > last {
             // log_debug!("%s: wrapped at %u,%u", __func__, (*s).cx, (*s).cy);
             (*ctx).item.wrapped = true;
             screen_write_linefeed(ctx, true, 8);
@@ -2930,12 +2955,7 @@ pub unsafe fn screen_write_collect_add(ctx: *mut screen_write_ctx, gc: *const gr
         let at = ((*s).cx + (*ctx).item.used) as usize;
         // SAFETY: nothing else uses the list until the end of the statement.
         if let Some(cl) = screen_write_lines(ctx).get_mut((*s).cy as usize) {
-            if cl.data.is_empty() {
-                cl.data = vec![0; sx as usize];
-            }
-            if let Some(byte) = cl.data.get_mut(at) {
-                *byte = (*gc).data.data[0];
-            }
+            cl.put(sx, at, (*gc).data.data[0]);
         }
         (*ctx).item.used += 1;
     }
@@ -3278,12 +3298,12 @@ pub unsafe fn screen_write_overwrite(
                     break;
                 }
                 // log_debug("%s: padding at %u,%u", __func__, xx, (*s).cy);
-                screen_write_clear_cell(gd, xx, (*s).cy);
+                screen_write_clear_cell(&mut *gd, xx, (*s).cy);
             }
 
             // Overwrite the character at the start of this padding.
             // log_debug("%s: character at %u,%u", __func__, xx, (*s).cy);
-            screen_write_clear_cell(gd, xx, (*s).cy);
+            screen_write_clear_cell(&mut *gd, xx, (*s).cy);
             done = 1;
         }
 
@@ -3300,7 +3320,7 @@ pub unsafe fn screen_write_overwrite(
                     break;
                 }
                 // log_debug("%s: overwrite at %u,%u", __func__, xx, (*s).cy);
-                screen_write_clear_cell(gd, xx, (*s).cy);
+                screen_write_clear_cell(&mut *gd, xx, (*s).cy);
                 done = 1;
             }
         }
@@ -3625,5 +3645,106 @@ mod tests {
             gc.flags = flag;
             assert!(screen_write_cell_is_single(&gc), "{:#x}", flag.bits());
         }
+    }
+
+    /// The runs of a line as (x, used, text or clear, wrapped).
+    fn runs(cl: &screen_write_cline) -> Vec<(u32, u32, bool, bool)> {
+        let clear = screen_write_citem_type::Clear;
+        cl.items
+            .iter()
+            .map(|ci| (ci.x, ci.used, ci.type_ == clear, ci.wrapped))
+            .collect()
+    }
+
+    fn run(x: u32, used: u32, clear: bool, wrapped: bool) -> screen_write_citem {
+        screen_write_citem {
+            x,
+            used,
+            wrapped,
+            type_: if clear {
+                screen_write_citem_type::Clear
+            } else {
+                screen_write_citem_type::Text
+            },
+            ..screen_write_citem::default()
+        }
+    }
+
+    #[test]
+    fn an_item_inserted_in_a_line_cuts_or_removes_the_items_under_it() {
+        let mut cl = screen_write_cline::default();
+        cl.insert(run(0, 4, false, false));
+        cl.insert(run(10, 5, false, false));
+        // Before, after and in the middle of the others.
+        cl.insert(run(5, 2, true, false));
+        assert_eq!(
+            runs(&cl),
+            [
+                (0, 4, false, false),
+                (5, 2, true, false),
+                (10, 5, false, false)
+            ]
+        );
+        // Over the end of the first item and the start of the clear: the first is cut, the
+        // clear is cut at its start.
+        cl.insert(run(3, 3, true, false));
+        assert_eq!(
+            runs(&cl),
+            [
+                (0, 3, false, false),
+                (3, 3, true, false),
+                (6, 1, true, false),
+                (10, 5, false, false)
+            ]
+        );
+        // In the middle of an item: it is cut in two, and the part after does not wrap.
+        cl.insert(run(11, 2, true, false));
+        assert_eq!(
+            runs(&cl)[3..],
+            [
+                (10, 1, false, false),
+                (11, 2, true, false),
+                (13, 2, false, false)
+            ]
+        );
+        // Over all the items: they are removed.
+        cl.insert(run(0, 20, true, false));
+        assert_eq!(runs(&cl), [(0, 20, true, false)]);
+    }
+
+    #[test]
+    fn an_item_that_replaces_the_item_that_starts_the_line_keeps_its_wrap() {
+        let mut cl = screen_write_cline::default();
+        cl.insert(run(0, 5, false, true));
+        cl.insert(run(2, 2, false, false));
+        // The wrapped item is cut, not removed: the new item is not wrapped.
+        assert_eq!(
+            runs(&cl),
+            [
+                (0, 2, false, true),
+                (2, 2, false, false),
+                (4, 1, false, false)
+            ]
+        );
+        cl.insert(run(0, 5, false, false));
+        assert_eq!(runs(&cl), [(0, 5, false, true)]);
+        // A clear of no cells is not inserted.
+        cl.insert_clear(1, 0, 8);
+        assert_eq!(runs(&cl), [(0, 5, false, true)]);
+    }
+
+    #[test]
+    fn the_data_of_a_line_is_made_at_the_first_byte() {
+        let mut cl = screen_write_cline::default();
+        assert!(cl.data.is_empty());
+        cl.put(4, 2, b'x');
+        assert_eq!(cl.data, [0, 0, b'x', 0]);
+        // A byte past the end is not stored.
+        cl.put(4, 4, b'y');
+        assert_eq!(cl.data, [0, 0, b'x', 0]);
+        // A line of no columns has no data.
+        let mut cl = screen_write_cline::default();
+        cl.put(0, 0, b'x');
+        assert!(cl.data.is_empty());
     }
 }
