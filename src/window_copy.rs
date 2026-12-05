@@ -408,7 +408,7 @@ unsafe fn window_copy_sync_backing(wme: *mut window_mode_entry) -> bool {
             // Drop the oldest lines, and make room for the new history. The hsize is set before
             // copying so grid_duplicate_lines does not clamp the count to the old, smaller grid
             // size.
-            grid_sync_history(dg, collected, new_hsize);
+            grid_sync_history(&mut *dg, collected, new_hsize);
 
             // Copy the newly scrolled history, then refresh the viewport.
             if added > 0 {

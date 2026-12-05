@@ -70,8 +70,8 @@ pub unsafe fn grid_view_clear_history(gd: *mut grid, bg: u32) {
         }
 
         for _ in 0..(*gd).sy {
-            grid_collect_history(gd, false);
-            grid_scroll_history(gd, bg);
+            grid_collect_history(&mut *gd, false);
+            grid_scroll_history(&mut *gd, bg);
         }
         if last < (*gd).sy {
             grid_view_clear(gd, 0, 0, (*gd).sx, (*gd).sy - last, bg);
@@ -92,18 +92,18 @@ pub unsafe fn grid_view_clear(gd: *mut grid, mut px: u32, mut py: u32, nx: u32, 
 pub unsafe fn grid_view_scroll_region_up(gd: *mut grid, mut rupper: u32, mut rlower: u32, bg: u32) {
     unsafe {
         if (*gd).flags & GRID_HISTORY != 0 {
-            grid_collect_history(gd, false);
+            grid_collect_history(&mut *gd, false);
             if rupper == 0 && rlower == (*gd).sy - 1 {
-                grid_scroll_history(gd, bg);
+                grid_scroll_history(&mut *gd, bg);
             } else {
                 rupper = grid_view_y(gd, rupper);
                 rlower = grid_view_y(gd, rlower);
-                grid_scroll_history_region(gd, rupper, rlower, bg);
+                grid_scroll_history_region(&mut *gd, rupper, rlower, bg);
             }
         } else {
             rupper = grid_view_y(gd, rupper);
             rlower = grid_view_y(gd, rlower);
-            grid_move_lines(gd, rupper, rupper + 1, rlower - rupper, bg);
+            grid_move_lines(&mut *gd, rupper, rupper + 1, rlower - rupper, bg);
         }
     }
 }
@@ -118,7 +118,7 @@ pub unsafe fn grid_view_scroll_region_down(
         rupper = grid_view_y(gd, rupper);
         rlower = grid_view_y(gd, rlower);
 
-        grid_move_lines(gd, rupper + 1, rupper, rlower - rupper, bg);
+        grid_move_lines(&mut *gd, rupper + 1, rupper, rlower - rupper, bg);
     }
 }
 
@@ -128,7 +128,7 @@ pub unsafe fn grid_view_insert_lines(gd: *mut grid, mut py: u32, ny: u32, bg: u3
 
         let sy = grid_view_y(gd, (*gd).sy);
 
-        grid_move_lines(gd, py + ny, py, sy - py - ny, bg);
+        grid_move_lines(&mut *gd, py + ny, py, sy - py - ny, bg);
     }
 }
 
@@ -146,7 +146,7 @@ pub unsafe fn grid_view_insert_lines_region(
         py = grid_view_y(gd, py);
 
         let ny2 = rlower + 1 - py - ny;
-        grid_move_lines(gd, rlower + 1 - ny2, py, ny2, bg);
+        grid_move_lines(&mut *gd, rlower + 1 - ny2, py, ny2, bg);
         // TODO does this bug exist upstream?
         let sx = (*gd).sx;
         grid_clear(&mut *gd, 0, py + ny2, sx, ny.saturating_sub(ny2), bg);
@@ -160,7 +160,7 @@ pub unsafe fn grid_view_delete_lines(gd: *mut grid, mut py: u32, ny: u32, bg: u3
 
         let sy = grid_view_y(gd, (*gd).sy);
 
-        grid_move_lines(gd, py, py + ny, sy - py - ny, bg);
+        grid_move_lines(&mut *gd, py, py + ny, sy - py - ny, bg);
         let sx = (*gd).sx;
         grid_clear(&mut *gd, 0, sy.saturating_sub(ny), sx, ny, bg);
     }
@@ -180,7 +180,7 @@ pub unsafe fn grid_view_delete_lines_region(
         py = grid_view_y(gd, py);
 
         let ny2 = rlower + 1 - py - ny;
-        grid_move_lines(gd, py, py + ny, ny2, bg);
+        grid_move_lines(&mut *gd, py, py + ny, ny2, bg);
         // TODO does this bug exist in the tmux source code too
         let sx = (*gd).sx;
         grid_clear(&mut *gd, 0, py + ny2, sx, ny.saturating_sub(ny2), bg);

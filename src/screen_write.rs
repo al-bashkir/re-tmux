@@ -2368,7 +2368,7 @@ pub unsafe fn screen_write_clearscreen(ctx: *mut screen_write_ctx, bg: u32) {
 /// Clear entire history.
 pub unsafe fn screen_write_clearhistory(ctx: *mut screen_write_ctx) {
     unsafe {
-        grid_clear_history(screen_grid((*ctx).s));
+        grid_clear_history(&mut *screen_grid((*ctx).s));
     }
 }
 

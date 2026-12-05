@@ -815,7 +815,7 @@ pub unsafe fn session_update_history(s: *mut session) {
 
                 let osize = (*gd).hsize;
                 (*gd).hlimit = limit;
-                grid_collect_history(gd, true);
+                grid_collect_history(&mut *gd, true);
 
                 if (*gd).hsize != osize {
                     log_debug!(

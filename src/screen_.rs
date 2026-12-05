@@ -142,7 +142,8 @@ pub unsafe fn screen_reinit(s: *mut screen) {
 
         screen_reset_tabs(s);
 
-        grid_clear_lines((*s).grid, (*(*s).grid).hsize, (*(*s).grid).sy, 8);
+        let (hsize, sy) = ((*(*s).grid).hsize, (*(*s).grid).sy);
+        grid_clear_lines(&mut *(*s).grid, hsize, sy, 8);
 
         screen_clear_selection(s);
         screen_free_titles(s);
@@ -495,7 +496,8 @@ unsafe fn screen_resize_y(s: *mut screen, sy: u32, eat_empty: i32, cy: *mut u32)
         }
 
         // Resize line array
-        grid_adjust_lines(gd, (*gd).hsize + sy);
+        let hsize = (*gd).hsize;
+        grid_adjust_lines(&mut *gd, hsize + sy);
 
         // Size increasing
         if sy > oldy {
@@ -511,7 +513,8 @@ unsafe fn screen_resize_y(s: *mut screen, sy: u32, eat_empty: i32, cy: *mut u32)
                 (*gd).hscrolled -= available;
                 (*gd).hsize -= available;
                 // The lines of the history that the screen takes back are not new lines.
-                grid_adjust_lines(gd, (*gd).hsize + sy);
+                let hsize = (*gd).hsize;
+                grid_adjust_lines(&mut *gd, hsize + sy);
             } else {
                 available = 0;
             }
@@ -519,7 +522,7 @@ unsafe fn screen_resize_y(s: *mut screen, sy: u32, eat_empty: i32, cy: *mut u32)
 
             // Then fill the rest in with blanks
             for i in ((*gd).hsize + sy - needed)..((*gd).hsize + sy) {
-                grid_empty_line(gd, i, 8);
+                grid_empty_line(&mut *gd, i, 8);
             }
         }
 

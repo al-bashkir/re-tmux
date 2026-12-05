@@ -351,25 +351,19 @@ pub fn grid_line_time(gl: &grid_line) -> time_t {
 }
 
 /// Set line time.
-unsafe fn grid_line_set_time(gl: *mut grid_line) {
-    unsafe {
-        // C stores the difference in a u_int, so it is cut to 32 bits.
-        let now = current_time();
-        (*gl).time = if now == 0 {
-            0
-        } else {
-            (now - start_time().tv_sec + 1) as u32
-        };
-    }
+fn grid_line_set_time(gl: &mut grid_line) {
+    // C stores the difference in a u_int, so it is cut to 32 bits.
+    let now = current_time();
+    gl.time = if now == 0 {
+        0
+    } else {
+        (now - start_time().tv_sec + 1) as u32
+    };
 }
 
 /// Adjust number of lines. The lines that are cut off are dropped, and new lines are empty.
-pub unsafe fn grid_adjust_lines(gd: *mut grid, lines: c_uint) {
-    unsafe {
-        (*gd)
-            .linedata
-            .resize_with(lines as usize, grid_line::default);
-    }
+pub fn grid_adjust_lines(gd: &mut grid, lines: c_uint) {
+    gd.linedata.resize_with(lines as usize, grid_line::default);
 }
 
 /// Copy default into a cell.
@@ -432,10 +426,8 @@ pub fn grid_set_tab(gc: &mut grid_cell, width: u32) {
 }
 
 /// Free one line: the line is empty after it.
-unsafe fn grid_free_line(gd: *mut grid, py: c_uint) {
-    unsafe {
-        *grid_line_ptr(gd, py) = grid_line::default();
-    }
+fn grid_free_line(gd: &mut grid, py: c_uint) {
+    gd.linedata[py as usize] = grid_line::default();
 }
 
 /// Create a new grid.
@@ -493,40 +485,36 @@ pub unsafe fn grid_compare(ga: *mut grid, gb: *mut grid) -> c_int {
 }
 
 /// Trim lines from the history: the oldest `ny` lines are freed.
-unsafe fn grid_trim_history(gd: *mut grid, ny: c_uint) {
-    unsafe {
-        (*gd).linedata.drain(..ny as usize);
-    }
+fn grid_trim_history(gd: &mut grid, ny: c_uint) {
+    gd.linedata.drain(..ny as usize);
 }
 
 /// Collect lines from the history if at the limit. Free the top (oldest) 10% and shift up, or all
 /// the lines over the limit if `all`.
-pub unsafe fn grid_collect_history(gd: *mut grid, all: bool) {
-    unsafe {
-        if (*gd).hsize == 0 || (*gd).hsize < (*gd).hlimit {
-            return;
-        }
+pub fn grid_collect_history(gd: &mut grid, all: bool) {
+    if gd.hsize == 0 || gd.hsize < gd.hlimit {
+        return;
+    }
 
-        let mut ny = if all {
-            (*gd).hsize - (*gd).hlimit
-        } else {
-            (*gd).hlimit / 10
-        };
-        if ny < 1 {
-            ny = 1;
-        }
-        if ny > (*gd).hsize {
-            ny = (*gd).hsize;
-        }
+    let mut ny = if all {
+        gd.hsize - gd.hlimit
+    } else {
+        gd.hlimit / 10
+    };
+    if ny < 1 {
+        ny = 1;
+    }
+    if ny > gd.hsize {
+        ny = gd.hsize;
+    }
 
-        // Free the lines from 0 to ny then move the remaining lines over them.
-        grid_trim_history(gd, ny);
+    // Free the lines from 0 to ny then move the remaining lines over them.
+    grid_trim_history(gd, ny);
 
-        (*gd).hsize -= ny;
-        (*gd).scroll_collected = (*gd).scroll_collected.wrapping_add(ny);
-        if (*gd).hscrolled > (*gd).hsize {
-            (*gd).hscrolled = (*gd).hsize;
-        }
+    gd.hsize -= ny;
+    gd.scroll_collected = gd.scroll_collected.wrapping_add(ny);
+    if gd.hscrolled > gd.hsize {
+        gd.hscrolled = gd.hsize;
     }
 }
 
@@ -534,81 +522,70 @@ pub unsafe fn grid_collect_history(gd: *mut grid, all: bool) {
 /// of history: the new lines at the end are empty, and the caller fills them. The caller has
 /// checked that `collected` is at most the old history size (copy mode keeps a copy of the
 /// history of a pane and updates it with the counters of the pane).
-pub unsafe fn grid_sync_history(gd: *mut grid, collected: c_uint, new_hsize: c_uint) {
-    unsafe {
-        if collected > 0 {
-            grid_trim_history(gd, collected);
-        }
-        grid_adjust_lines(gd, new_hsize + (*gd).sy);
-        (*gd).hsize = new_hsize;
+pub fn grid_sync_history(gd: &mut grid, collected: c_uint, new_hsize: c_uint) {
+    if collected > 0 {
+        grid_trim_history(gd, collected);
     }
+    grid_adjust_lines(gd, new_hsize + gd.sy);
+    gd.hsize = new_hsize;
 }
 
 /// Remove lines from the bottom of the history.
-pub unsafe fn grid_remove_history(gd: *mut grid, ny: c_uint) {
-    unsafe {
-        if ny > (*gd).hsize {
-            return;
-        }
-        let start = (*gd).hsize + (*gd).sy - ny;
-        (*gd).linedata.truncate(start as usize);
-        (*gd).hsize -= ny;
+pub fn grid_remove_history(gd: &mut grid, ny: c_uint) {
+    if ny > gd.hsize {
+        return;
     }
+    let start = gd.hsize + gd.sy - ny;
+    gd.linedata.truncate(start as usize);
+    gd.hsize -= ny;
 }
 
 /// Scroll the entire visible screen, moving one line into the history. Just
 /// allocate a new line at the bottom and move the history size indicator.
-pub unsafe fn grid_scroll_history(gd: *mut grid, bg: c_uint) {
-    unsafe {
-        let yy = (*gd).hsize + (*gd).sy;
-        grid_adjust_lines(gd, yy + 1);
+pub fn grid_scroll_history(gd: &mut grid, bg: c_uint) {
+    let yy = gd.hsize + gd.sy;
+    grid_adjust_lines(gd, yy + 1);
 
-        grid_empty_line(gd, yy, bg);
+    grid_empty_line(gd, yy, bg);
 
-        (*gd).hscrolled += 1;
-        (*grid_line_ptr(gd, (*gd).hsize)).compact();
-        grid_line_set_time(grid_line_ptr(gd, (*gd).hsize));
-        (*gd).hsize += 1;
-        (*gd).scroll_added = (*gd).scroll_added.wrapping_add(1);
-    }
+    gd.hscrolled += 1;
+    let hsize = gd.hsize as usize;
+    gd.linedata[hsize].compact();
+    grid_line_set_time(&mut gd.linedata[hsize]);
+    gd.hsize += 1;
+    gd.scroll_added = gd.scroll_added.wrapping_add(1);
 }
 
 /// Clear the history.
-pub unsafe fn grid_clear_history(gd: *mut grid) {
-    unsafe {
-        grid_trim_history(gd, (*gd).hsize);
+pub fn grid_clear_history(gd: &mut grid) {
+    grid_trim_history(gd, gd.hsize);
 
-        (*gd).hscrolled = 0;
-        (*gd).hsize = 0;
-        (*gd).scroll_generation = (*gd).scroll_generation.wrapping_add(1);
+    gd.hscrolled = 0;
+    gd.hsize = 0;
+    gd.scroll_generation = gd.scroll_generation.wrapping_add(1);
 
-        grid_adjust_lines(gd, (*gd).sy);
-        (*gd).linedata.shrink_to_fit();
-    }
+    grid_adjust_lines(gd, gd.sy);
+    gd.linedata.shrink_to_fit();
 }
 
 /// Scroll a region up, moving the top line into the history.
-pub unsafe fn grid_scroll_history_region(gd: *mut grid, upper: c_uint, lower: c_uint, bg: c_uint) {
-    unsafe {
-        // The new empty line goes after the last line of the region, and the lines below it move
-        // down by one. The first line of the region goes to the end of the history: the lines from
-        // the history size to the line before it move down by one to make room, and the lines
-        // of the region after it stay where they are.
-        (*gd)
-            .linedata
-            .insert(lower as usize + 1, grid_line::default());
-        let hsize = (*gd).hsize as usize;
-        for yy in (hsize + 1..=upper as usize).rev() {
-            (*gd).linedata.swap(yy - 1, yy);
-        }
-        grid_line_set_time(grid_line_ptr(gd, (*gd).hsize));
-        grid_empty_line(gd, lower + 1, bg);
-
-        // Move history offset down
-        (*gd).hscrolled += 1;
-        (*gd).hsize += 1;
-        (*gd).scroll_added = (*gd).scroll_added.wrapping_add(1);
+pub fn grid_scroll_history_region(gd: &mut grid, upper: c_uint, lower: c_uint, bg: c_uint) {
+    // The new empty line goes after the last line of the region, and the lines below it move
+    // down by one. The first line of the region goes to the end of the history: the lines from
+    // the history size to the line before it move down by one to make room, and the lines
+    // of the region after it stay where they are.
+    gd.linedata.insert(lower as usize + 1, grid_line::default());
+    let hsize = gd.hsize as usize;
+    for yy in (hsize + 1..=upper as usize).rev() {
+        gd.linedata.swap(yy - 1, yy);
     }
+    grid_line_set_time(&mut gd.linedata[hsize]);
+    grid_empty_line(gd, lower + 1, bg);
+
+    // Move history offset down
+    gd.hscrolled += 1;
+    gd.hsize += 1;
+    gd.scroll_added = gd.scroll_added.wrapping_add(1);
 }
 
 /// Expand line to fit to cell.
@@ -638,13 +615,11 @@ fn grid_expand_line(gd: &mut grid, py: c_uint, mut sx: c_uint, bg: c_uint) {
 }
 
 /// Empty a line and set background colour if needed.
-pub unsafe fn grid_empty_line(gd: *mut grid, py: c_uint, bg: c_uint) {
-    unsafe {
-        *grid_line_ptr(gd, py) = grid_line::default();
-        if !COLOUR_DEFAULT(bg as i32) {
-            let sx = (*gd).sx;
-            grid_expand_line(&mut *gd, py, sx, bg);
-        }
+pub fn grid_empty_line(gd: &mut grid, py: c_uint, bg: c_uint) {
+    gd.linedata[py as usize] = grid_line::default();
+    if !COLOUR_DEFAULT(bg as i32) {
+        let sx = gd.sx;
+        grid_expand_line(gd, py, sx, bg);
     }
 }
 
@@ -726,8 +701,7 @@ pub fn grid_clear(gd: &mut grid, px: c_uint, py: c_uint, nx: c_uint, ny: c_uint,
     }
 
     if px == 0 && nx == gd.sx {
-        // SAFETY: gd is a valid grid, as it is a reference.
-        unsafe { grid_clear_lines(gd, py, ny, bg) };
+        grid_clear_lines(gd, py, ny, bg);
         return;
     }
 
@@ -763,72 +737,68 @@ pub fn grid_clear(gd: &mut grid, px: c_uint, py: c_uint, nx: c_uint, ny: c_uint,
 }
 
 /// Clear lines. This just frees and truncates the lines.
-pub unsafe fn grid_clear_lines(gd: *mut grid, py: c_uint, ny: c_uint, bg: c_uint) {
-    unsafe {
-        if ny == 0 {
-            return;
-        }
+pub fn grid_clear_lines(gd: &mut grid, py: c_uint, ny: c_uint, bg: c_uint) {
+    if ny == 0 {
+        return;
+    }
 
-        if grid_check_y(&*gd, "grid_clear_lines", py) {
-            return;
-        }
-        if grid_check_y(&*gd, "grid_clear_lines", py + ny - 1) {
-            return;
-        }
+    if grid_check_y(gd, "grid_clear_lines", py) {
+        return;
+    }
+    if grid_check_y(gd, "grid_clear_lines", py + ny - 1) {
+        return;
+    }
 
-        for yy in py..py + ny {
-            grid_free_line(gd, yy);
-            grid_empty_line(gd, yy, bg);
-        }
-        if py != 0 {
-            (*grid_line_ptr(gd, py - 1)).flags &= !grid_line_flag::WRAPPED;
-        }
+    for yy in py..py + ny {
+        grid_free_line(gd, yy);
+        grid_empty_line(gd, yy, bg);
+    }
+    if py != 0 {
+        gd.linedata[py as usize - 1].flags &= !grid_line_flag::WRAPPED;
     }
 }
 
 /// Move a group of lines.
-pub unsafe fn grid_move_lines(gd: *mut grid, dy: c_uint, py: c_uint, ny: c_uint, bg: c_uint) {
-    unsafe {
-        if ny == 0 || py == dy {
-            return;
-        }
+pub fn grid_move_lines(gd: &mut grid, dy: c_uint, py: c_uint, ny: c_uint, bg: c_uint) {
+    if ny == 0 || py == dy {
+        return;
+    }
 
-        if grid_check_y(&*gd, "grid_move_lines", py) {
-            return;
-        }
-        if grid_check_y(&*gd, "grid_move_lines", py + ny - 1) {
-            return;
-        }
-        if grid_check_y(&*gd, "grid_move_lines", dy) {
-            return;
-        }
-        if grid_check_y(&*gd, "grid_move_lines", dy + ny - 1) {
-            return;
-        }
+    if grid_check_y(gd, "grid_move_lines", py) {
+        return;
+    }
+    if grid_check_y(gd, "grid_move_lines", py + ny - 1) {
+        return;
+    }
+    if grid_check_y(gd, "grid_move_lines", dy) {
+        return;
+    }
+    if grid_check_y(gd, "grid_move_lines", dy + ny - 1) {
+        return;
+    }
 
-        // Free any lines which are being replaced
-        for yy in dy..dy + ny {
-            if yy >= py && yy < py + ny {
-                continue;
-            }
-            grid_free_line(gd, yy);
+    // Free any lines which are being replaced
+    for yy in dy..dy + ny {
+        if yy >= py && yy < py + ny {
+            continue;
         }
-        if dy != 0 {
-            (*grid_line_ptr(gd, dy - 1)).flags &= !grid_line_flag::WRAPPED;
-        }
+        grid_free_line(gd, yy);
+    }
+    if dy != 0 {
+        gd.linedata[dy as usize - 1].flags &= !grid_line_flag::WRAPPED;
+    }
 
-        // Move the lines
-        grid_shift_lines(&mut (*gd).linedata, dy as usize, py as usize, ny as usize);
+    // Move the lines
+    grid_shift_lines(&mut gd.linedata, dy as usize, py as usize, ny as usize);
 
-        // Wipe any lines that have been moved (without freeing them - they are still present)
-        for yy in py..py + ny {
-            if yy < dy || yy >= dy + ny {
-                grid_empty_line(gd, yy, bg);
-            }
+    // Wipe any lines that have been moved (without freeing them - they are still present)
+    for yy in py..py + ny {
+        if yy < dy || yy >= dy + ny {
+            grid_empty_line(gd, yy, bg);
         }
-        if py != 0 && (py < dy || py >= dy + ny) {
-            (*grid_line_ptr(gd, py - 1)).flags &= !grid_line_flag::WRAPPED;
-        }
+    }
+    if py != 0 && (py < dy || py >= dy + ny) {
+        gd.linedata[py as usize - 1].flags &= !grid_line_flag::WRAPPED;
     }
 }
 
@@ -1470,7 +1440,7 @@ unsafe fn grid_reflow_add(gd: *mut grid, n: c_uint) -> *mut grid_line {
         let sy = (*gd).sy + n;
 
         // The new lines are empty. This grid is only a container, so it has no history.
-        grid_adjust_lines(gd, sy);
+        grid_adjust_lines(&mut *gd, sy);
         let gl = grid_line_ptr(gd, (*gd).sy);
         (*gd).sy = sy;
         gl
@@ -2025,29 +1995,27 @@ mod tests {
     #[test]
     fn line_size_and_time() {
         assert_eq!(std::mem::size_of::<grid_line>(), 56);
-        // SAFETY: the times are only used by this test (they are per thread).
-        unsafe {
-            let mut gl = grid_line::default();
-            assert_eq!(grid_line_time(&gl), 0);
-            set_start_time(timeval {
-                tv_sec: 1000,
-                tv_usec: 0,
-            });
-            set_current_time(0);
-            grid_line_set_time(&mut gl);
-            assert_eq!(gl.time, 0);
-            set_current_time(1000);
-            grid_line_set_time(&mut gl);
-            assert_eq!((gl.time, grid_line_time(&gl)), (1, 1000));
-            set_current_time(1000 + (1 << 32));
-            grid_line_set_time(&mut gl);
-            assert_eq!(gl.time, 1);
-            set_start_time(timeval {
-                tv_sec: 0,
-                tv_usec: 0,
-            });
-            set_current_time(0);
-        }
+        // The times are only used by this test (they are per thread).
+        let mut gl = grid_line::default();
+        assert_eq!(grid_line_time(&gl), 0);
+        set_start_time(timeval {
+            tv_sec: 1000,
+            tv_usec: 0,
+        });
+        set_current_time(0);
+        grid_line_set_time(&mut gl);
+        assert_eq!(gl.time, 0);
+        set_current_time(1000);
+        grid_line_set_time(&mut gl);
+        assert_eq!((gl.time, grid_line_time(&gl)), (1, 1000));
+        set_current_time(1000 + (1 << 32));
+        grid_line_set_time(&mut gl);
+        assert_eq!(gl.time, 1);
+        set_start_time(timeval {
+            tv_sec: 0,
+            tv_usec: 0,
+        });
+        set_current_time(0);
     }
 
     /// A wrapped line followed only by empty wrapped lines has nothing to join.
@@ -2081,14 +2049,14 @@ mod tests {
             memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
             utf8_set(&mut gc.data, b'a');
             for _ in 0..4 {
-                grid_scroll_history(gd, 8);
+                grid_scroll_history(&mut *gd, 8);
             }
             for y in 0..(*gd).hsize + (*gd).sy {
                 grid_set_cell(&mut *gd, 0, y, &gc);
             }
 
             let total = (*gd).hsize + (*gd).sy;
-            grid_trim_history(gd, 3);
+            grid_trim_history(&mut *gd, 3);
             (*gd).hsize -= 3;
 
             assert_eq!((*gd).linedata.len(), (total - 3) as usize);
@@ -2114,7 +2082,7 @@ mod tests {
         unsafe {
             let gd = grid_create(5, sy, 100);
             for _ in 0..history {
-                grid_scroll_history(gd, 8);
+                grid_scroll_history(&mut *gd, 8);
             }
             for _ in 0..start {
                 let line = (*gd).linedata.pop_front().unwrap();
@@ -2167,7 +2135,7 @@ mod tests {
             // Lines a to h; a and b are history; the screen is c to h; the region is d to g.
             let gd = lettered_grid(6, 2, &[1, 3, 5]);
             assert_eq!(line_letters(gd), "a bw c dw e fw g h");
-            grid_scroll_history_region(gd, 3, 6, 8);
+            grid_scroll_history_region(&mut *gd, 3, 6, 8);
             assert_eq!((*gd).hsize, 3);
             assert_eq!(line_letters(gd), "a bw dw c e fw g _ h");
             assert_eq!((*gd).hscrolled, 3);
@@ -2175,15 +2143,15 @@ mod tests {
 
             // A region of one line at the top of the screen, and a region down to the last line.
             let gd = lettered_grid(4, 1, &[]);
-            grid_scroll_history_region(gd, 1, 1, 8);
+            grid_scroll_history_region(&mut *gd, 1, 1, 8);
             assert_eq!(line_letters(gd), "a b _ c d e");
-            grid_scroll_history_region(gd, 3, 5, 8);
+            grid_scroll_history_region(&mut *gd, 3, 5, 8);
             assert_eq!(line_letters(gd), "a b c _ d e _");
             grid_destroy(gd);
 
             // A region that starts lower on the screen.
             let gd = lettered_grid(6, 2, &[]);
-            grid_scroll_history_region(gd, 5, 6, 8);
+            grid_scroll_history_region(&mut *gd, 5, 6, 8);
             assert_eq!(line_letters(gd), "a b f c d e g _ h");
             grid_destroy(gd);
         }
@@ -2199,32 +2167,32 @@ mod tests {
 
             // Up, with the ranges overlapping.
             let gd = lettered_grid(8, 0, &all);
-            grid_move_lines(gd, 2, 3, 4, 8);
+            grid_move_lines(&mut *gd, 2, 3, 4, 8);
             assert_eq!(line_letters(gd), "aw b dw ew fw gw _ hw");
             grid_destroy(gd);
 
             // Down, with the ranges overlapping.
             let gd = lettered_grid(8, 0, &all);
-            grid_move_lines(gd, 3, 2, 4, 8);
+            grid_move_lines(&mut *gd, 3, 2, 4, 8);
             assert_eq!(line_letters(gd), "aw b _ c dw ew fw hw");
             grid_destroy(gd);
 
             // The ranges do not overlap.
             let gd = lettered_grid(8, 0, &all);
-            grid_move_lines(gd, 5, 1, 2, 8);
+            grid_move_lines(&mut *gd, 5, 1, 2, 8);
             assert_eq!(line_letters(gd), "a _ _ dw e bw cw hw");
             grid_destroy(gd);
 
             // The same, with a history above the screen.
             let gd = lettered_grid(6, 2, &all);
-            grid_move_lines(gd, 5, 3, 3, 8);
+            grid_move_lines(&mut *gd, 5, 3, 3, 8);
             assert_eq!(line_letters(gd), "aw bw c _ _ dw e fw");
             grid_destroy(gd);
 
             // Nothing to do.
             let gd = lettered_grid(4, 0, &[0, 1, 2, 3]);
-            grid_move_lines(gd, 1, 1, 2, 8);
-            grid_move_lines(gd, 1, 2, 0, 8);
+            grid_move_lines(&mut *gd, 1, 1, 2, 8);
+            grid_move_lines(&mut *gd, 1, 2, 0, 8);
             assert_eq!(line_letters(gd), "aw bw cw dw");
             grid_destroy(gd);
         }
@@ -2247,7 +2215,7 @@ mod tests {
             for start in 0..8 {
                 for (dy, py, ny, expected) in moves {
                     let gd = lettered_grid_at(8, 0, &all, start);
-                    grid_move_lines(gd, dy, py, ny, 8);
+                    grid_move_lines(&mut *gd, dy, py, ny, 8);
                     assert_eq!(
                         line_letters(gd),
                         expected,
@@ -2308,7 +2276,7 @@ mod tests {
             grid_move_cells(&mut *gd, 2, 6, 0, 1, 8);
             assert_eq!((*grid_get_line(&mut *gd, 0)).extdsize(), 3);
 
-            grid_scroll_history(gd, 8);
+            grid_scroll_history(&mut *gd, 8);
             assert_eq!((*gd).hsize, 1);
             assert_eq!((*grid_get_line(&mut *gd, 0)).extdsize(), 2);
             for (px, bg) in [(2, 8), (3, rgb as i32), (4, rgb as i32), (5, 8)] {
@@ -2369,6 +2337,44 @@ mod tests {
             assert!(grid_cells_equal(&a, &a));
             assert!(!grid_cells_equal(&a, &b));
             assert!(grid_cells_look_equal(&a, &b));
+            grid_destroy(gd);
+        }
+    }
+
+    /// The history calls on a reference keep the line array at hsize + sy lines and the counters of
+    /// the grid right, and clearing a line takes the wrapped flag from the line above.
+    #[test]
+    fn history_calls_keep_the_counters() {
+        // SAFETY: the grid is created and destroyed here.
+        unsafe {
+            let gd = &mut *grid_create(4, 2, 10);
+            for _ in 0..3 {
+                grid_scroll_history(gd, 8);
+            }
+            assert_eq!((gd.hsize, gd.linedata.len(), gd.scroll_added), (3, 5, 3));
+
+            grid_remove_history(gd, 9);
+            assert_eq!((gd.hsize, gd.linedata.len()), (3, 5));
+            grid_remove_history(gd, 1);
+            assert_eq!((gd.hsize, gd.linedata.len()), (2, 4));
+
+            gd.hlimit = 1;
+            grid_collect_history(gd, true);
+            assert_eq!((gd.hsize, gd.scroll_collected, gd.hscrolled), (1, 1, 1));
+            assert_eq!(gd.linedata.len(), 3);
+
+            grid_get_line(gd, 1).flags |= grid_line_flag::WRAPPED;
+            grid_clear_lines(gd, 2, 1, 8);
+            assert!(
+                !grid_get_line(gd, 1)
+                    .flags
+                    .intersects(grid_line_flag::WRAPPED)
+            );
+
+            let generation = gd.scroll_generation;
+            grid_clear_history(gd);
+            assert_eq!((gd.hsize, gd.hscrolled, gd.linedata.len()), (0, 0, 2));
+            assert_eq!(gd.scroll_generation, generation.wrapping_add(1));
             grid_destroy(gd);
         }
     }

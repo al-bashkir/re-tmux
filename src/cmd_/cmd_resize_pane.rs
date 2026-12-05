@@ -48,7 +48,7 @@ unsafe fn cmd_resize_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
             if lines > (*gd).hsize {
                 lines = (*gd).hsize;
             }
-            grid_remove_history(gd, lines);
+            grid_remove_history(&mut *gd, lines);
             (*wp).base.cy += lines;
             (*wp).flags |= window_pane_flags::PANE_REDRAW;
             return cmd_retval::CMD_RETURN_NORMAL;
