@@ -708,6 +708,9 @@ struct NotifyChannels {
     terminal: bool,
     /// A message in the status line.
     message: bool,
+    /// A desktop notification that the server shows (once for a notice, not for each client). Only
+    /// the global option can name it.
+    system: bool,
 }
 
 /// The channels that the value of `@agents-notify` names: words split at spaces, commas and tabs.
@@ -716,7 +719,7 @@ fn notify_channels(value: Option<&[u8]>) -> NotifyChannels {
     let Some(value) = value else {
         return NotifyChannels {
             terminal: true,
-            message: false,
+            ..NotifyChannels::default()
         };
     };
     let mut channels = NotifyChannels::default();
@@ -724,10 +727,72 @@ fn notify_channels(value: Option<&[u8]>) -> NotifyChannels {
         match word {
             b"terminal" => channels.terminal = true,
             b"message" => channels.message = true,
+            b"system" => channels.system = true,
             _ => (),
         }
     }
     channels
+}
+
+/// The command that shows `text` as a desktop notification: osascript on macOS, else
+/// notify-send. The text is cleaned (as for the terminal) and it is one argument: no shell.
+fn system_notify_argv(macos: bool, text: &[u8]) -> Vec<Vec<u8>> {
+    let head: &[&str] = if macos {
+        &[
+            "osascript",
+            "-e",
+            "on run argv",
+            "-e",
+            "display notification (item 2 of argv) with title (item 1 of argv)",
+            "-e",
+            "end run",
+            "retmux",
+        ]
+    } else {
+        &["notify-send", "--app-name=retmux", "retmux"]
+    };
+    head.iter()
+        .map(|w| w.as_bytes().to_vec())
+        .chain([osc_text(text)])
+        .collect()
+}
+
+/// Show `text` as a desktop notification with the notifier of the system. The job does not wait
+/// for the notifier and has no output; a notifier that is not there only gets a line in the log.
+fn notify_system(text: &[u8]) {
+    let argv = system_notify_argv(cfg!(target_os = "macos"), text);
+    // osc_text keeps no NUL byte, so this cannot fail.
+    let Ok(words) = argv
+        .into_iter()
+        .map(CString::new)
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        return;
+    };
+    let mut ptrs: Vec<*mut u8> = words.iter().map(|w| w.as_ptr().cast_mut().cast()).collect();
+    // SAFETY: job_run copies the arguments before it returns, and `words` outlives the call. No
+    // session, environment or callback is given: the job has the global environment, and the
+    // server frees it when the notifier has exited and closed its output.
+    let job = unsafe {
+        job_run(
+            null(),
+            ptrs.len() as c_int,
+            ptrs.as_mut_ptr(),
+            null_mut(),
+            null_mut(),
+            null(),
+            None,
+            None,
+            None,
+            null_mut(),
+            job_flag::JOB_NOWAIT,
+            -1,
+            -1,
+        )
+    };
+    if job.is_null() {
+        log_debug!("system notification: the notifier did not start");
+    }
 }
 
 /// The value of the variable `name` in the environment of a client, empty if it is not set.
@@ -793,6 +858,10 @@ unsafe fn agents_notify(id: PaneId, state: AgentState) {
 
         let text = notice_text(&name, &(*s).name, (*wl.as_ptr()).idx, pane, state);
         agents_fire_event(s, wl.as_ptr(), wp, &name, state);
+        // The system channel is the server's own: the global option, once, with or without clients.
+        if notify_channels(options_get_user(&*GLOBAL_S_OPTIONS, "@agents-notify")).system {
+            notify_system(&text);
+        }
         // No client shows the window of the pane: the pane is not seen, or no message is made.
         for c in all_clients().map(NonNull::as_ptr) {
             if (*c).session.is_null()
@@ -1646,14 +1715,17 @@ mod tests {
         let both = NotifyChannels {
             terminal: true,
             message: true,
+            system: false,
         };
         let terminal = NotifyChannels {
             terminal: true,
             message: false,
+            system: false,
         };
         let message = NotifyChannels {
             terminal: false,
             message: true,
+            system: false,
         };
         assert_eq!(notify_channels(None), terminal);
         assert_eq!(notify_channels(Some(b"message")), message);
@@ -2054,5 +2126,64 @@ mod tests {
         map.insert(PaneId(1), program_agent(Done, 5));
         assert!(!apply_tick(&mut map, 13_000, &group_info(5, true)));
         assert_eq!(map[&PaneId(1)].state, Done);
+    }
+
+    #[test]
+    fn channels_with_system() {
+        let system = NotifyChannels {
+            terminal: false,
+            message: false,
+            system: true,
+        };
+        assert_eq!(notify_channels(Some(b"system")), system);
+        assert_eq!(
+            notify_channels(Some(b"terminal, system,message")),
+            NotifyChannels {
+                terminal: true,
+                message: true,
+                system: true,
+            }
+        );
+        // The default has no system notification.
+        assert!(!notify_channels(None).system);
+        assert!(!notify_channels(Some(b"terminal,message")).system);
+        assert!(!notify_channels(Some(b"systems")).system);
+    }
+
+    fn args(words: &[&str]) -> Vec<Vec<u8>> {
+        words.iter().map(|w| w.as_bytes().to_vec()).collect()
+    }
+
+    #[test]
+    fn the_command_of_a_system_notification() {
+        let text = b"agent claude in main:1.0 is done";
+        assert_eq!(
+            system_notify_argv(false, text),
+            args(&[
+                "notify-send",
+                "--app-name=retmux",
+                "retmux",
+                "agent claude in main:1.0 is done"
+            ])
+        );
+        assert_eq!(
+            system_notify_argv(true, text),
+            args(&[
+                "osascript",
+                "-e",
+                "on run argv",
+                "-e",
+                "display notification (item 2 of argv) with title (item 1 of argv)",
+                "-e",
+                "end run",
+                "retmux",
+                "agent claude in main:1.0 is done"
+            ])
+        );
+        // Control characters go from the text, as for the terminal.
+        assert_eq!(
+            system_notify_argv(false, b"a\x1b]0;x\x07\nb")[3],
+            b"a]0;x b"
+        );
     }
 }
