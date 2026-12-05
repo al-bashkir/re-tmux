@@ -61,18 +61,17 @@ unsafe fn cmd_load_buffer_done(
                 &[strerror(error).to_string().as_bytes(), b": ", path].concat(),
             );
         } else if bsize != 0 {
-            let copy = xmalloc(bsize).as_ptr();
-            memcpy_(copy, bdata as _, bsize);
-            let mut cause = null_mut();
-            if paste_set(copy as _, bsize, cstr_bytes((*cdata).name), &raw mut cause) != 0 {
-                cmdq_error_bytes(item, cstr_bytes(cause).unwrap_or_default());
-                free_(cause);
-                free_(copy);
+            // The buffer keeps its own copy of the bytes.
+            if let Err(cause) = paste_set_bytes(
+                std::slice::from_raw_parts(bdata, bsize),
+                cstr_bytes((*cdata).name),
+            ) {
+                cmdq_error_bytes(item, &cause);
             } else if !tc.is_null()
                 && !(*tc).session.is_null()
                 && !(*tc).flags.intersects(client_flag::DEAD)
             {
-                tty_set_selection(&raw mut (*tc).tty, c!(""), copy as _, bsize);
+                tty_set_selection(&raw mut (*tc).tty, c!(""), bdata, bsize);
             }
             if !tc.is_null() {
                 server_client_unref(tc);

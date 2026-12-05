@@ -380,7 +380,7 @@ pub unsafe fn sort_get_buffers(sort_crit: &sort_criteria) -> Vec<*mut paste_buff
             let key = buffer_key {
                 name: (*pb).name.as_bytes(),
                 order: (*pb).order,
-                size: (*pb).size,
+                size: (*pb).data.len(),
             };
             l.push((key, pb));
         }

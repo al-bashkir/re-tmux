@@ -46,7 +46,6 @@ unsafe fn cmd_set_buffer_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retv
         let args = cmd_get_args(self_);
         let tc = cmdq_get_target_client(item);
         let mut pb;
-        let mut cause = null_mut();
         let olddata;
 
         let mut bufname = cstr_to_str_(args_get_(args, 'b'));
@@ -86,14 +85,10 @@ unsafe fn cmd_set_buffer_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retv
                 cmdq_error!(item, "no buffer");
                 return cmd_retval::CMD_RETURN_ERROR;
             }
-            if paste_rename(
-                bufname.as_deref(),
-                cstr_bytes(args_get_(args, 'n')),
-                &raw mut cause,
-            ) != 0
+            if let Err(cause) =
+                paste_rename_bytes(bufname.as_deref(), cstr_bytes(args_get_(args, 'n')))
             {
-                cmdq_error_bytes(item, cstr_bytes(cause).unwrap_or_default());
-                free_(cause);
+                cmdq_error_bytes(item, &cause);
                 return cmd_retval::CMD_RETURN_ERROR;
             }
             return cmd_retval::CMD_RETURN_NORMAL;
@@ -124,21 +119,19 @@ unsafe fn cmd_set_buffer_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retv
         bufsize += newsize;
 
         // The name of a new buffer is checked on its bytes as they are.
-        if paste_set(
-            bufdata,
-            bufsize,
+        // The buffer keeps its own copy of the bytes.
+        if let Err(cause) = paste_set_bytes(
+            std::slice::from_raw_parts(bufdata, bufsize),
             cstr_bytes(args_get_(args, 'b')),
-            &raw mut cause,
-        ) != 0
-        {
-            cmdq_error_bytes(item, cstr_bytes(cause).unwrap_or_default());
+        ) {
+            cmdq_error_bytes(item, &cause);
             free_(bufdata);
-            free_(cause);
             return cmd_retval::CMD_RETURN_ERROR;
         }
         if args_has(args, 'w') && !tc.is_null() {
             tty_set_selection(&raw mut (*tc).tty, c!(""), bufdata, bufsize);
         }
+        free_(bufdata);
 
         cmd_retval::CMD_RETURN_NORMAL
     }
