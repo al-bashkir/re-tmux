@@ -767,7 +767,7 @@ unsafe fn screen_reflow(s: *mut screen, new_x: u32, cx: *mut u32, cy: *mut u32, 
         let mut wy: u32 = 0;
 
         if cursor != 0 {
-            grid_wrap_position((*s).grid, *cx, *cy, &mut wx, &mut wy);
+            (wx, wy) = grid_wrap_position(&*(*s).grid, *cx, *cy);
             log_debug!(
                 "{}: cursor {},{} is {},{}",
                 "screen_reflow",
@@ -778,10 +778,10 @@ unsafe fn screen_reflow(s: *mut screen, new_x: u32, cx: *mut u32, cy: *mut u32, 
             );
         }
 
-        grid_reflow((*s).grid, new_x);
+        grid_reflow(&mut *(*s).grid, new_x);
 
         if cursor != 0 {
-            grid_unwrap_position((*s).grid, cx, cy, wx, wy);
+            (*cx, *cy) = grid_unwrap_position(&*(*s).grid, wx, wy);
             log_debug!("{}: new cursor is {},{}", "screen_reflow", *cx, *cy);
         } else {
             *cx = 0;
@@ -801,7 +801,8 @@ pub unsafe fn screen_alternate_on(s: *mut screen, gc: *mut grid_cell, cursor: i3
         let sy = screen_size_y(s);
 
         (*s).saved_grid = grid_create(sx, sy, 0);
-        grid_duplicate_lines((*s).saved_grid, 0, (*s).grid, screen_hsize(s), sy);
+        let hsize = screen_hsize(s);
+        grid_duplicate_lines(&mut *(*s).saved_grid, 0, &*(*s).grid, hsize, sy);
         if cursor != 0 {
             (*s).saved_cx = (*s).cx;
             (*s).saved_cy = (*s).cy;
@@ -859,13 +860,8 @@ pub unsafe fn screen_alternate_off(s: *mut screen, gc: *mut grid_cell, cursor: i
         }
 
         // Restore the saved grid.
-        grid_duplicate_lines(
-            (*s).grid,
-            screen_hsize(s),
-            (*s).saved_grid,
-            0,
-            (*(*s).saved_grid).sy,
-        );
+        let (hsize, saved_sy) = (screen_hsize(s), (*(*s).saved_grid).sy);
+        grid_duplicate_lines(&mut *(*s).grid, hsize, &*(*s).saved_grid, 0, saved_sy);
 
         // Turn history back on (so resize can use it) and then resize back to
         // the current size.

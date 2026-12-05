@@ -311,7 +311,7 @@ pub unsafe fn window_copy_clone_screen(
         // Ensure history is on for the backing grid so lines are not deleted
         // during resizing.
         (*screen_grid(dst)).flags |= GRID_HISTORY;
-        grid_duplicate_lines(screen_grid(dst), 0, screen_grid(src), 0, sy);
+        grid_duplicate_lines(&mut *screen_grid(dst), 0, &*screen_grid(src), 0, sy);
 
         (*screen_grid(dst)).sy = sy - screen_hsize(src);
         (*screen_grid(dst)).hsize = screen_hsize(src);
@@ -332,11 +332,11 @@ pub unsafe fn window_copy_clone_screen(
             false
         };
         if reflow {
-            grid_wrap_position(screen_grid(dst), *cx, *cy, &raw mut wx, &raw mut wy);
+            (wx, wy) = grid_wrap_position(&*screen_grid(dst), *cx, *cy);
         }
         screen_resize_cursor(dst, screen_size_x(hint), screen_size_y(hint), 1, 0, 0);
         if reflow {
-            grid_unwrap_position(screen_grid(dst), cx, cy, wx, wy);
+            (*cx, *cy) = grid_unwrap_position(&*screen_grid(dst), wx, wy);
         }
 
         dst
@@ -403,7 +403,8 @@ unsafe fn window_copy_sync_backing(wme: *mut window_mode_entry) -> bool {
 
         if added == 0 && collected == 0 {
             // History is unchanged; only the viewport can have mutated.
-            grid_duplicate_lines(dg, (*dg).hsize, sg, (*sg).hsize, sy);
+            let (dhsize, shsize) = ((*dg).hsize, (*sg).hsize);
+            grid_duplicate_lines(&mut *dg, dhsize, &*sg, shsize, sy);
         } else {
             // Drop the oldest lines, and make room for the new history. The hsize is set before
             // copying so grid_duplicate_lines does not clamp the count to the old, smaller grid
@@ -412,9 +413,9 @@ unsafe fn window_copy_sync_backing(wme: *mut window_mode_entry) -> bool {
 
             // Copy the newly scrolled history, then refresh the viewport.
             if added > 0 {
-                grid_duplicate_lines(dg, kept, sg, kept, added);
+                grid_duplicate_lines(&mut *dg, kept, &*sg, kept, added);
             }
-            grid_duplicate_lines(dg, new_hsize, sg, new_hsize, sy);
+            grid_duplicate_lines(&mut *dg, new_hsize, &*sg, new_hsize, sy);
         }
 
         (*dg).hscrolled = (*sg).hscrolled;
@@ -1195,11 +1196,11 @@ pub unsafe fn window_copy_resize(wme: NonNull<window_mode_entry>, sx: u32, sy: u
         let mut cy = (*gd).hsize + (*data).cy - (*data).oy;
         let reflow = (*gd).sx != sx;
         if reflow {
-            grid_wrap_position(gd, cx, cy, &raw mut wx, &raw mut wy);
+            (wx, wy) = grid_wrap_position(&*gd, cx, cy);
         }
         screen_resize_cursor((*data).backing, sx, sy, 1, 0, 0);
         if reflow {
-            grid_unwrap_position(gd, &raw mut cx, &raw mut cy, wx, wy);
+            (cx, cy) = grid_unwrap_position(&*gd, wx, wy);
         }
 
         (*data).cx = cx;

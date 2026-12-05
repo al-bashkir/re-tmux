@@ -87,6 +87,21 @@ impl Default for grid_line {
     }
 }
 
+impl Clone for grid_line {
+    /// Copy of the line for another grid: only the cells that are in use are copied.
+    fn clone(&self) -> grid_line {
+        grid_line {
+            cells: self.cells[..self.cellsize as usize].into(),
+            extd: self.extd.clone(),
+            cellused: self.cellused,
+            cellsize: self.cellsize,
+            time: self.time,
+            osc133_data: self.osc133_data,
+            flags: self.flags,
+        }
+    }
+}
+
 impl grid_line {
     /// The number of extended entries.
     pub(crate) fn extdsize(&self) -> u32 {
@@ -189,19 +204,6 @@ impl grid_line {
         cells.reserve_exact(sx.saturating_sub(cells.len()));
         cells.resize(sx, GRID_ZERO_ENTRY);
         self.cells = cells.into_boxed_slice();
-    }
-
-    /// Copy of the line for another grid: only the cells that are in use are copied.
-    fn duplicate(&self) -> grid_line {
-        grid_line {
-            cells: self.cells[..self.cellsize as usize].into(),
-            extd: self.extd.clone(),
-            cellused: self.cellused,
-            cellsize: self.cellsize,
-            time: self.time,
-            osc133_data: self.osc133_data,
-            flags: self.flags,
-        }
     }
 
     /// Store a cell with the data byte `c` in the entry at `px`.
@@ -337,11 +339,6 @@ pub fn grid_get_line(gd: &mut grid, line: c_uint) -> &mut grid_line {
     &mut gd.linedata[line as usize]
 }
 
-/// A pointer to the line at `py`. This panics if there is no such line.
-unsafe fn grid_line_ptr(gd: *mut grid, py: c_uint) -> *mut grid_line {
-    unsafe { &raw mut (&mut (*gd).linedata)[py as usize] }
-}
-
 /// Get line time.
 pub fn grid_line_time(gl: &grid_line) -> time_t {
     if gl.time == 0 {
@@ -430,11 +427,11 @@ fn grid_free_line(gd: &mut grid, py: c_uint) {
     gd.linedata[py as usize] = grid_line::default();
 }
 
-/// Create a new grid.
-pub fn grid_create(sx: u32, sy: u32, hlimit: u32) -> *mut grid {
+/// A new grid as a value (the container for the lines of a reflow).
+fn grid_new(sx: u32, sy: u32, hlimit: u32) -> grid {
     let mut linedata = VecDeque::new();
     linedata.resize_with(sy as usize, grid_line::default);
-    Box::leak(Box::new(grid {
+    grid {
         sx,
         sy,
         flags: if hlimit != 0 { GRID_HISTORY } else { 0 },
@@ -445,7 +442,12 @@ pub fn grid_create(sx: u32, sy: u32, hlimit: u32) -> *mut grid {
         scroll_collected: 0,
         scroll_generation: 0,
         linedata,
-    }))
+    }
+}
+
+/// Create a new grid.
+pub fn grid_create(sx: u32, sy: u32, hlimit: u32) -> *mut grid {
+    Box::leak(Box::new(grid_new(sx, sy, hlimit)))
 }
 
 /// Destroy grid.
@@ -455,33 +457,31 @@ pub unsafe fn grid_destroy(gd: *mut grid) {
     }
 }
 
-/// Compare grids.
-pub unsafe fn grid_compare(ga: *mut grid, gb: *mut grid) -> c_int {
-    unsafe {
-        if (*ga).sx != (*gb).sx || (*ga).sy != (*gb).sy {
-            return 1;
-        }
-
-        for yy in 0..(*ga).sy {
-            let gla = &mut (*grid_line_ptr(ga, yy));
-            let glb = &mut (*grid_line_ptr(gb, yy));
-
-            if gla.cellsize != glb.cellsize {
-                return 1;
-            }
-
-            for xx in 0..gla.cellsize as u32 {
-                let gca = grid_get_cell(&*ga, xx, yy);
-                let gcb = grid_get_cell(&*gb, xx, yy);
-
-                if !grid_cells_equal(&gca, &gcb) {
-                    return 1;
-                }
-            }
-        }
-
-        0
+/// Compare grids: true if they have the same size and the same cells in the first `sy` lines.
+pub fn grid_compare(ga: &grid, gb: &grid) -> bool {
+    if ga.sx != gb.sx || ga.sy != gb.sy {
+        return false;
     }
+
+    for yy in 0..ga.sy {
+        let gla = &ga.linedata[yy as usize];
+        let glb = &gb.linedata[yy as usize];
+
+        if gla.cellsize != glb.cellsize {
+            return false;
+        }
+
+        for xx in 0..gla.cellsize as u32 {
+            let gca = grid_get_cell(ga, xx, yy);
+            let gcb = grid_get_cell(gb, xx, yy);
+
+            if !grid_cells_equal(&gca, &gcb) {
+                return false;
+            }
+        }
+    }
+
+    true
 }
 
 /// Trim lines from the history: the oldest `ny` lines are freed.
@@ -1403,394 +1403,365 @@ pub unsafe fn grid_string_cells(
 }
 
 /// Duplicate a set of lines between two grids. Both source and destination should be big enough.
-pub unsafe fn grid_duplicate_lines(
-    dst: *mut grid,
+pub fn grid_duplicate_lines(
+    dst: &mut grid,
     mut dy: c_uint,
-    src: *mut grid,
+    src: &grid,
     mut sy: c_uint,
     mut ny: c_uint,
 ) {
-    unsafe {
-        if dy + ny > (*dst).hsize + (*dst).sy {
-            ny = (*dst).hsize + (*dst).sy - dy;
-        }
-        if sy + ny > (*src).hsize + (*src).sy {
-            ny = (*src).hsize + (*src).sy - sy;
-        }
-        for _ in 0..ny {
-            // The old line of the destination is freed by the assignment.
-            *grid_line_ptr(dst, dy) = (*grid_line_ptr(src, sy)).duplicate();
+    if dy + ny > dst.hsize + dst.sy {
+        ny = dst.hsize + dst.sy - dy;
+    }
+    if sy + ny > src.hsize + src.sy {
+        ny = src.hsize + src.sy - sy;
+    }
+    for _ in 0..ny {
+        // The old line of the destination is freed by the assignment.
+        dst.linedata[dy as usize] = src.linedata[sy as usize].clone();
 
-            sy += 1;
-            dy += 1;
-        }
+        sy += 1;
+        dy += 1;
     }
 }
 
 /// Mark line as dead. The old content of the line is freed.
-unsafe fn grid_reflow_dead(gl: *mut grid_line) {
-    unsafe {
-        *gl = grid_line {
-            flags: grid_line_flag::DEAD,
-            ..grid_line::default()
-        };
-    }
+fn grid_reflow_dead(gl: &mut grid_line) {
+    *gl = grid_line {
+        flags: grid_line_flag::DEAD,
+        ..grid_line::default()
+    };
 }
 
-/// Add lines, return the first new one.
-unsafe fn grid_reflow_add(gd: *mut grid, n: c_uint) -> *mut grid_line {
-    unsafe {
-        let sy = (*gd).sy + n;
+/// Add lines, return the index of the first new one.
+fn grid_reflow_add(gd: &mut grid, n: c_uint) -> c_uint {
+    let sy = gd.sy + n;
 
-        // The new lines are empty. This grid is only a container, so it has no history.
-        grid_adjust_lines(&mut *gd, sy);
-        let gl = grid_line_ptr(gd, (*gd).sy);
-        (*gd).sy = sy;
-        gl
-    }
+    // The new lines are empty. This grid is only a container, so it has no history.
+    grid_adjust_lines(gd, sy);
+    let first = gd.sy;
+    gd.sy = sy;
+    first
 }
 
-/// Move a line across.
-unsafe fn grid_reflow_move(gd: *mut grid, from: *mut grid_line) -> *mut grid_line {
-    unsafe {
-        let to = grid_reflow_add(gd, 1);
-        *to = std::mem::take(&mut *from);
-        grid_reflow_dead(from);
-        to
-    }
+/// Move a line across, return its index in the target.
+fn grid_reflow_move(target: &mut grid, from: &mut grid_line) -> c_uint {
+    let to = grid_reflow_add(target, 1);
+    target.linedata[to as usize] = std::mem::take(from);
+    grid_reflow_dead(from);
+    to
 }
 
 /// Join line below onto this one.
-unsafe fn grid_reflow_join(
-    target: *mut grid,
-    gd: *mut grid,
+fn grid_reflow_join(
+    target: &mut grid,
+    gd: &mut grid,
     sx: c_uint,
     yy: c_uint,
     mut width: c_uint,
-    already: c_int,
+    already: bool,
 ) {
-    unsafe {
-        let mut from: *mut grid_line = null_mut();
-        let mut gc;
-        let mut lines = 0;
-        let mut wrapped = true;
-        let mut want = 0;
+    // The index of the line of `gd` that the last cells came from.
+    let mut from = None;
+    let mut lines = 0;
+    let mut wrapped = true;
+    let mut want = 0;
 
-        // Add a new target line
-        let (to, gl) = if already == 0 {
-            let to = (*target).sy;
-            let gl = grid_reflow_move(target, grid_line_ptr(gd, yy));
-            (to, gl)
-        } else {
-            let to = (*target).sy - 1;
-            let gl = grid_line_ptr(target, to);
-            (to, gl)
-        };
-        let mut at = (*gl).cellused as u32;
+    // Add a new target line
+    let to = if already {
+        target.sy - 1
+    } else {
+        let to = target.sy;
+        grid_reflow_move(target, &mut gd.linedata[yy as usize]);
+        to
+    };
+    let mut at = target.linedata[to as usize].cellused as u32;
 
-        // Loop until no more to consume or target line is full
-        loop {
-            // If this is now the last line, nothing more to do
-            if yy + 1 + lines == (*gd).hsize + (*gd).sy {
+    // Loop until no more to consume or target line is full
+    loop {
+        // If this is now the last line, nothing more to do
+        if yy + 1 + lines == gd.hsize + gd.sy {
+            break;
+        }
+        let line = yy + 1 + lines;
+        let next = &gd.linedata[line as usize];
+
+        // If next line is empty, skip it
+        if !next.flags.intersects(grid_line_flag::WRAPPED) {
+            wrapped = false;
+        }
+        if next.cellused == 0 {
+            if !wrapped {
                 break;
             }
-            let line = yy + 1 + lines;
+            lines += 1;
+            continue;
+        }
 
-            // If next line is empty, skip it
-            if !(*grid_line_ptr(gd, line))
-                .flags
-                .intersects(grid_line_flag::WRAPPED)
-            {
-                wrapped = false;
-            }
-            if (*grid_line_ptr(gd, line)).cellused == 0 {
-                if !wrapped {
-                    break;
-                }
-                lines += 1;
-                continue;
-            }
+        // Is destination line now full? Copy first char separately
+        let mut gc = next.get_cell1(0);
+        if width + gc.data.width as u32 > sx {
+            break;
+        }
+        width += gc.data.width as u32;
+        grid_set_cell(target, at, to, &gc);
+        at += 1;
 
-            // Is destination line now full? Copy first char separately
-            gc = (*grid_line_ptr(gd, line)).get_cell1(0);
+        // Join as much more as possible onto current line
+        from = Some(line);
+        want = 1;
+        while want < next.cellused as u32 {
+            gc = next.get_cell1(want);
             if width + gc.data.width as u32 > sx {
                 break;
             }
             width += gc.data.width as u32;
-            grid_set_cell(&mut *target, at, to, &gc);
+
+            grid_set_cell(target, at, to, &gc);
             at += 1;
-
-            // Join as much more as possible onto current line
-            from = grid_line_ptr(gd, line);
-            want = 1;
-            while want < (*from).cellused as u32 {
-                gc = (*from).get_cell1(want);
-                if width + gc.data.width as u32 > sx {
-                    break;
-                }
-                width += gc.data.width as u32;
-
-                grid_set_cell(&mut *target, at, to, &gc);
-                at += 1;
-                want += 1;
-            }
-            lines += 1;
-
-            // If line wasn't wrapped or we didn't consume entire line,
-            // don't try to join further lines
-            if !wrapped || want != (*from).cellused as u32 || width == sx {
-                break;
-            }
+            want += 1;
         }
-        if lines == 0 || from.is_null() {
-            return;
-        }
+        lines += 1;
 
-        // If we didn't consume entire final line, remove what we did consume.
-        // If we consumed entire line and it wasn't wrapped, remove wrap flag.
-        let left = (*from).cellused as u32 - want;
-        if left != 0 {
-            grid_move_cells(&mut *gd, 0, want, yy + lines, left, 8);
-            (*from).cellsize = left as u16;
-            (*from).cellused = left as u16;
-            lines -= 1;
-        } else if !wrapped {
-            (*gl).flags &= !grid_line_flag::WRAPPED;
+        // If line wasn't wrapped or we didn't consume entire line,
+        // don't try to join further lines
+        if !wrapped || want != next.cellused as u32 || width == sx {
+            break;
         }
+    }
+    // Nothing was joined (a line is joined only when `from` is set, and then `lines` is not 0).
+    let Some(from) = from else {
+        return;
+    };
 
-        // Remove lines that were completely consumed
-        for i in (yy + 1)..(yy + 1 + lines) {
-            grid_reflow_dead(grid_line_ptr(gd, i));
-        }
+    // If we didn't consume entire final line, remove what we did consume.
+    // If we consumed entire line and it wasn't wrapped, remove wrap flag.
+    let left = gd.linedata[from as usize].cellused as u32 - want;
+    if left != 0 {
+        grid_move_cells(gd, 0, want, yy + lines, left, 8);
+        let from = &mut gd.linedata[from as usize];
+        from.cellsize = left as u16;
+        from.cellused = left as u16;
+        lines -= 1;
+    } else if !wrapped {
+        target.linedata[to as usize].flags &= !grid_line_flag::WRAPPED;
+    }
 
-        // Adjust scroll position
-        if (*gd).hscrolled > to + lines {
-            (*gd).hscrolled -= lines;
-        } else if (*gd).hscrolled > to {
-            (*gd).hscrolled = to;
-        }
+    // Remove lines that were completely consumed
+    for i in (yy + 1)..(yy + 1 + lines) {
+        grid_reflow_dead(&mut gd.linedata[i as usize]);
+    }
+
+    // Adjust scroll position
+    if gd.hscrolled > to + lines {
+        gd.hscrolled -= lines;
+    } else if gd.hscrolled > to {
+        gd.hscrolled = to;
     }
 }
 
 /// Split this line into several new ones
-unsafe fn grid_reflow_split(target: *mut grid, gd: *mut grid, sx: u32, yy: u32, at: u32) {
-    unsafe {
-        let gl = grid_line_ptr(gd, yy);
-        let mut gc;
-        let used = (*gl).cellused as u32;
-        let flags = (*gl).flags;
+fn grid_reflow_split(target: &mut grid, gd: &mut grid, sx: u32, yy: u32, at: u32) {
+    let gl = &gd.linedata[yy as usize];
+    let used = gl.cellused as u32;
+    let flags = gl.flags;
 
-        // How many lines do we need to insert? We know we need at least two.
-        let lines = if !(*gl).flags.intersects(grid_line_flag::EXTENDED) {
-            1 + ((*gl).cellused as u32 - 1) / sx
-        } else {
-            let mut lines = 2;
-            let mut width = 0;
-            for i in at..used {
-                gc = (*gl).get_cell1(i);
-                if width + gc.data.width as u32 > sx {
-                    lines += 1;
-                    width = 0;
-                }
-                width += gc.data.width as u32;
-            }
-            lines
-        };
-
-        // Insert new lines
-        let mut line = (*target).sy + 1;
-        let first = grid_reflow_add(target, lines);
-
-        // Copy sections from original line
+    // How many lines do we need to insert? We know we need at least two.
+    let lines = if !gl.flags.intersects(grid_line_flag::EXTENDED) {
+        1 + (gl.cellused as u32 - 1) / sx
+    } else {
+        let mut lines = 2;
         let mut width = 0;
-        let mut xx = 0;
         for i in at..used {
-            gc = (*gl).get_cell1(i);
+            let gc = gl.get_cell1(i);
             if width + gc.data.width as u32 > sx {
-                (*grid_line_ptr(target, line)).flags |= grid_line_flag::WRAPPED;
-
-                line += 1;
+                lines += 1;
                 width = 0;
-                xx = 0;
             }
             width += gc.data.width as u32;
-            grid_set_cell(&mut *target, xx, line, &gc);
-            xx += 1;
         }
-        if flags.intersects(grid_line_flag::WRAPPED) {
-            (*grid_line_ptr(target, line)).flags |= grid_line_flag::WRAPPED;
-        }
+        lines
+    };
 
-        // Move remainder of original line
-        (*gl).cellsize = at as u16;
-        (*gl).cellused = at as u16;
-        (*gl).flags |= grid_line_flag::WRAPPED;
-        *first = std::mem::take(&mut *gl);
-        grid_reflow_dead(gl);
+    // Insert new lines
+    let mut line = target.sy + 1;
+    let first = grid_reflow_add(target, lines);
 
-        // Adjust scroll position
-        if yy <= (*gd).hscrolled {
-            (*gd).hscrolled += lines - 1;
-        }
+    // Copy sections from original line
+    let mut width = 0;
+    let mut xx = 0;
+    for i in at..used {
+        let gc = gl.get_cell1(i);
+        if width + gc.data.width as u32 > sx {
+            target.linedata[line as usize].flags |= grid_line_flag::WRAPPED;
 
-        // If original line had wrapped flag and there is still space in last new line,
-        // try to join with next lines
-        if width < sx && flags.intersects(grid_line_flag::WRAPPED) {
-            grid_reflow_join(target, gd, sx, yy, width, 1);
+            line += 1;
+            width = 0;
+            xx = 0;
         }
+        width += gc.data.width as u32;
+        grid_set_cell(target, xx, line, &gc);
+        xx += 1;
+    }
+    if flags.intersects(grid_line_flag::WRAPPED) {
+        target.linedata[line as usize].flags |= grid_line_flag::WRAPPED;
+    }
+
+    // Move remainder of original line
+    let gl = &mut gd.linedata[yy as usize];
+    gl.cellsize = at as u16;
+    gl.cellused = at as u16;
+    gl.flags |= grid_line_flag::WRAPPED;
+    target.linedata[first as usize] = std::mem::take(gl);
+    grid_reflow_dead(gl);
+
+    // Adjust scroll position
+    if yy <= gd.hscrolled {
+        gd.hscrolled += lines - 1;
+    }
+
+    // If original line had wrapped flag and there is still space in last new line,
+    // try to join with next lines
+    if width < sx && flags.intersects(grid_line_flag::WRAPPED) {
+        grid_reflow_join(target, gd, sx, yy, width, true);
     }
 }
 
 /// Reflow lines on grid to new width
-pub unsafe fn grid_reflow(gd: *mut grid, sx: u32) {
-    unsafe {
-        // Create destination grid - just used as container for line data
-        let target = grid_create((*gd).sx, 0, 0);
+pub fn grid_reflow(gd: &mut grid, sx: u32) {
+    // Create destination grid - just used as container for line data
+    let mut target = grid_new(gd.sx, 0, 0);
 
-        // Loop over each source line
-        for yy in 0..((*gd).hsize + (*gd).sy) {
-            let gl = grid_line_ptr(gd, yy);
-            if (*gl).flags.intersects(grid_line_flag::DEAD) {
-                continue;
-            }
+    // Loop over each source line
+    for yy in 0..(gd.hsize + gd.sy) {
+        let gl = &mut gd.linedata[yy as usize];
+        if gl.flags.intersects(grid_line_flag::DEAD) {
+            continue;
+        }
 
-            // Work out width of this line. at is point where available width is hit,
-            // width is full line width
-            let mut at = 0;
-            let mut width = 0;
-            let mut gc;
+        // Work out width of this line. at is point where available width is hit,
+        // width is full line width
+        let mut at = 0;
+        let mut width = 0;
 
-            if !(*gl).flags.intersects(grid_line_flag::EXTENDED) {
-                width = (*gl).cellused as u32;
-                if width > sx {
-                    at = sx;
-                } else {
-                    at = width;
-                }
-            } else {
-                for i in 0..(*gl).cellused as u32 {
-                    gc = (*gl).get_cell1(i);
-                    if at == 0 && width + gc.data.width as u32 > sx {
-                        at = i;
-                    }
-                    width += gc.data.width as u32;
-                }
-            }
-
-            // If line exactly right, move across unchanged
-            if width == sx {
-                grid_reflow_move(target, gl);
-                continue;
-            }
-
-            // If line too big, needs to be split
+        if !gl.flags.intersects(grid_line_flag::EXTENDED) {
+            width = gl.cellused as u32;
             if width > sx {
-                grid_reflow_split(target, gd, sx, yy, at);
-                continue;
-            }
-
-            // If line was previously wrapped, join as much as possible of next line
-            if (*gl).flags.intersects(grid_line_flag::WRAPPED) {
-                grid_reflow_join(target, gd, sx, yy, width, 0);
+                at = sx;
             } else {
-                grid_reflow_move(target, gl);
+                at = width;
             }
-        }
-
-        // Replace old grid with new
-        if (*target).sy < (*gd).sy {
-            grid_reflow_add(target, (*gd).sy - (*target).sy);
-        }
-        (*gd).hsize = (*target).sy - (*gd).sy;
-        if (*gd).hscrolled > (*gd).hsize {
-            (*gd).hscrolled = (*gd).hsize;
-        }
-        (*gd).linedata = std::mem::take(&mut (*target).linedata);
-        drop(Box::from_raw(target));
-        (*gd).scroll_generation = (*gd).scroll_generation.wrapping_add(1);
-    }
-}
-
-/// Convert to position based on wrapped lines
-pub unsafe fn grid_wrap_position(gd: *mut grid, px: u32, py: u32, wx: *mut u32, wy: *mut u32) {
-    unsafe {
-        let mut ax = 0;
-        let mut ay = 0;
-
-        for yy in 0..py {
-            if (*grid_line_ptr(gd, yy))
-                .flags
-                .intersects(grid_line_flag::WRAPPED)
-            {
-                ax += (*grid_line_ptr(gd, yy)).cellused as u32;
-            } else {
-                ax = 0;
-                ay += 1;
-            }
-        }
-
-        if px >= (*grid_line_ptr(gd, py)).cellused as u32 {
-            ax = u32::MAX;
         } else {
-            ax += px;
+            for i in 0..gl.cellused as u32 {
+                let gc = gl.get_cell1(i);
+                if at == 0 && width + gc.data.width as u32 > sx {
+                    at = i;
+                }
+                width += gc.data.width as u32;
+            }
         }
-        *wx = ax;
-        *wy = ay;
+
+        // If line exactly right, move across unchanged
+        if width == sx {
+            grid_reflow_move(&mut target, gl);
+            continue;
+        }
+
+        // If line too big, needs to be split
+        if width > sx {
+            grid_reflow_split(&mut target, gd, sx, yy, at);
+            continue;
+        }
+
+        // If line was previously wrapped, join as much as possible of next line
+        if gl.flags.intersects(grid_line_flag::WRAPPED) {
+            grid_reflow_join(&mut target, gd, sx, yy, width, false);
+        } else {
+            grid_reflow_move(&mut target, gl);
+        }
     }
+
+    // Replace old grid with new
+    if target.sy < gd.sy {
+        let missing = gd.sy - target.sy;
+        grid_reflow_add(&mut target, missing);
+    }
+    gd.hsize = target.sy - gd.sy;
+    if gd.hscrolled > gd.hsize {
+        gd.hscrolled = gd.hsize;
+    }
+    gd.linedata = std::mem::take(&mut target.linedata);
+    gd.scroll_generation = gd.scroll_generation.wrapping_add(1);
 }
 
-/// Convert position based on wrapped lines back
-pub unsafe fn grid_unwrap_position(
-    gd: *mut grid,
-    px: *mut u32,
-    py: *mut u32,
-    mut wx: u32,
-    wy: u32,
-) {
-    unsafe {
-        let mut ay = 0;
-        let mut yy = 0;
-        let ey = (*gd).hsize + (*gd).sy - 1;
+/// Convert to position based on wrapped lines: the result is the position in the lines that are
+/// joined (`u32::MAX` for a position after the end of its line) and the number of the joined line.
+pub fn grid_wrap_position(gd: &grid, px: u32, py: u32) -> (u32, u32) {
+    let mut ax = 0;
+    let mut ay = 0;
 
-        while yy < (*gd).hsize + (*gd).sy - 1 {
-            if ay == wy {
-                break;
-            }
-            if !(*grid_line_ptr(gd, yy))
+    for yy in 0..py {
+        let gl = &gd.linedata[yy as usize];
+        if gl.flags.intersects(grid_line_flag::WRAPPED) {
+            ax += gl.cellused as u32;
+        } else {
+            ax = 0;
+            ay += 1;
+        }
+    }
+
+    if px >= gd.linedata[py as usize].cellused as u32 {
+        ax = u32::MAX;
+    } else {
+        ax += px;
+    }
+    (ax, ay)
+}
+
+/// Convert position based on wrapped lines back: the result is the x and y position.
+pub fn grid_unwrap_position(gd: &grid, mut wx: u32, wy: u32) -> (u32, u32) {
+    let mut ay = 0;
+    let mut yy = 0;
+    let ey = gd.hsize + gd.sy - 1;
+
+    while yy < gd.hsize + gd.sy - 1 {
+        if ay == wy {
+            break;
+        }
+        if !gd.linedata[yy as usize]
+            .flags
+            .intersects(grid_line_flag::WRAPPED)
+        {
+            ay += 1;
+        }
+        yy += 1;
+    }
+
+    // yy is now 0 on unwrapped line containing wx
+    // Walk forwards until we find end or line now containing wx
+    if wx == u32::MAX {
+        while yy < ey
+            && gd.linedata[yy as usize]
                 .flags
                 .intersects(grid_line_flag::WRAPPED)
-            {
-                ay += 1;
-            }
+        {
             yy += 1;
         }
-
-        // yy is now 0 on unwrapped line containing wx
-        // Walk forwards until we find end or line now containing wx
-        if wx == u32::MAX {
-            while yy < ey
-                && (*grid_line_ptr(gd, yy))
-                    .flags
-                    .intersects(grid_line_flag::WRAPPED)
-            {
-                yy += 1;
+        wx = gd.linedata[yy as usize].cellused as u32;
+    } else {
+        while gd.linedata[yy as usize]
+            .flags
+            .intersects(grid_line_flag::WRAPPED)
+        {
+            let used = gd.linedata[yy as usize].cellused as u32;
+            if wx < used {
+                break;
             }
-            wx = (*grid_line_ptr(gd, yy)).cellused as u32;
-        } else {
-            while (*grid_line_ptr(gd, yy))
-                .flags
-                .intersects(grid_line_flag::WRAPPED)
-            {
-                if wx < (*grid_line_ptr(gd, yy)).cellused as u32 {
-                    break;
-                }
-                wx -= (*grid_line_ptr(gd, yy)).cellused as u32;
-                yy += 1;
-            }
+            wx -= used;
+            yy += 1;
         }
-        *px = wx;
-        *py = yy;
     }
+    (wx, yy)
 }
 
 /// Check if character is in set. For a tab (when the set has a tab) this is the number of cells left in the tab.
@@ -2035,7 +2006,7 @@ mod tests {
             grid_get_line(&mut *gd, 0).flags |= grid_line_flag::WRAPPED;
             grid_get_line(&mut *gd, 1).flags |= grid_line_flag::WRAPPED;
 
-            grid_reflow(gd, 20);
+            grid_reflow(&mut *gd, 20);
 
             grid_destroy(gd);
         }
@@ -2288,7 +2259,7 @@ mod tests {
             }
 
             let copy = grid_create(10, 2, 100);
-            grid_duplicate_lines(copy, 0, gd, 0, 1);
+            grid_duplicate_lines(&mut *copy, 0, &*gd, 0, 1);
             let (original, copied): (*mut grid_line, *mut grid_line) =
                 (grid_get_line(&mut *gd, 0), grid_get_line(&mut *copy, 0));
             assert_eq!((*copied).extdsize(), 2);
@@ -2568,7 +2539,7 @@ mod tests {
             // Two lines are joined into the first line, which is above the scroll position.
             let gd = text_grid(5, 4, &join);
             (*gd).hscrolled = 4;
-            grid_reflow(gd, 5);
+            grid_reflow(&mut *gd, 5);
             assert_eq!(line_texts(gd), "abc d e f g h");
             assert_eq!(((*gd).hsize, (*gd).hscrolled), (2, 2));
             grid_destroy(gd);
@@ -2576,7 +2547,7 @@ mod tests {
             // The scroll position is inside the lines that are joined.
             let gd = text_grid(5, 4, &join);
             (*gd).hscrolled = 1;
-            grid_reflow(gd, 5);
+            grid_reflow(&mut *gd, 5);
             assert_eq!(((*gd).hsize, (*gd).hscrolled), (2, 0));
             grid_destroy(gd);
 
@@ -2587,7 +2558,7 @@ mod tests {
                 &[("xy", false), ("abcdefg", true), ("h", false), ("i", false)],
             );
             (*gd).hscrolled = 1;
-            grid_reflow(gd, 3);
+            grid_reflow(&mut *gd, 3);
             assert_eq!(line_texts(gd), "xy abcw defw gh i");
             assert_eq!(((*gd).hsize, (*gd).hscrolled), (2, 2));
             grid_destroy(gd);
@@ -2599,7 +2570,7 @@ mod tests {
                 &[("xy", false), ("abcdefg", true), ("h", false), ("i", false)],
             );
             (*gd).hscrolled = 0;
-            grid_reflow(gd, 3);
+            grid_reflow(&mut *gd, 3);
             assert_eq!(((*gd).hsize, (*gd).hscrolled), (2, 0));
             grid_destroy(gd);
         }
@@ -2618,11 +2589,11 @@ mod tests {
             );
             let dst = text_grid(5, 2, &[("x", false), ("y", false)]);
 
-            grid_duplicate_lines(dst, 0, src, 1, 4);
+            grid_duplicate_lines(&mut *dst, 0, &*src, 1, 4);
             assert_eq!(line_texts(dst), "bbw ccc");
-            grid_duplicate_lines(dst, 1, src, 3, 5);
+            grid_duplicate_lines(&mut *dst, 1, &*src, 3, 5);
             assert_eq!(line_texts(dst), "bbw d");
-            grid_duplicate_lines(dst, 0, src, 3, 2);
+            grid_duplicate_lines(&mut *dst, 0, &*src, 3, 2);
             assert_eq!(line_texts(dst), "d d");
             assert_eq!(line_texts(src), "a bbw ccc d");
             grid_destroy(dst);

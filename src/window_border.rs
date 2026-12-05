@@ -260,10 +260,10 @@ pub unsafe fn window_make_pane_status(
         free_((*sle).expanded);
         (*sle).expanded = expanded;
 
-        let changed = grid_compare(
-            screen_grid(&raw const (*wp).status_screen),
-            screen_grid(&raw const old),
-        ) != 0;
+        let changed = !grid_compare(
+            &*screen_grid(&raw const (*wp).status_screen),
+            &*screen_grid(&raw const old),
+        );
         screen_free(&raw mut old);
         i32::from(changed)
     }

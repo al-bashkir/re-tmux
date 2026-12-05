@@ -575,10 +575,9 @@ pub unsafe fn status_message_redraw(c: *mut client) -> i32 {
         free_(expanded);
 
         if grid_compare(
-            screen_grid((*sl).active),
-            screen_grid(&raw const old_screen),
-        ) == 0
-        {
+            &*screen_grid((*sl).active),
+            &*screen_grid(&raw const old_screen),
+        ) {
             screen_free(&raw mut old_screen);
             return 0;
         }
@@ -740,10 +739,9 @@ pub unsafe fn status_prompt_redraw(c: *mut client) -> i32 {
         screen_write_stop(&raw mut ctx);
 
         if grid_compare(
-            screen_grid((*sl).active),
-            screen_grid(&raw const old_screen),
-        ) == 0
-        {
+            &*screen_grid((*sl).active),
+            &*screen_grid(&raw const old_screen),
+        ) {
             screen_free(&raw mut old_screen);
             return 0;
         }
