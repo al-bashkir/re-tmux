@@ -214,6 +214,74 @@ pub unsafe fn status_free(c: *mut client) {
     }
 }
 
+/// The cell of `status-style`, then `status-fg` and `status-bg`.
+pub unsafe fn status_base_cell(oo: &options, ft: *mut format_tree) -> grid_cell {
+    // SAFETY: an all-zero grid_cell is valid (it is a plain C struct); style_apply sets it.
+    let mut gc: grid_cell = unsafe { zeroed() };
+
+    // SAFETY: `oo` is a live options tree; style_apply only reads it.
+    unsafe {
+        style_apply(
+            &raw mut gc,
+            std::ptr::from_ref(oo).cast_mut(),
+            c!("status-style"),
+            ft,
+        );
+    }
+    // SAFETY: `oo` is a live options tree.
+    let fg = unsafe { options_get_number_(oo, "status-fg") } as i32;
+    if !COLOUR_DEFAULT(fg) {
+        gc.fg = fg;
+    }
+    // SAFETY: as above.
+    let bg = unsafe { options_get_number_(oo, "status-bg") } as i32;
+    if !COLOUR_DEFAULT(bg) {
+        gc.bg = bg;
+    }
+    gc
+}
+
+/// Draw one status line from `template`; false when it is the same as the last one and not forced.
+pub unsafe fn status_draw_line(
+    ctx: &mut screen_write_ctx,
+    base: &grid_cell,
+    width: u32,
+    line: u32,
+    template: &CStr,
+    entry: &mut style_line_entry,
+    ft: *mut format_tree,
+    force: bool,
+) -> bool {
+    // SAFETY: `ft` is a live format tree; `expanded` is a fresh NUL-terminated string that is
+    // freed or stored in `entry` below; `entry.expanded` and `entry.ranges` are owned by `entry`.
+    unsafe {
+        let expanded = format_expand_time(ft, template.as_ptr().cast());
+        if !force && !entry.expanded.is_null() && libc::strcmp(expanded, entry.expanded) == 0 {
+            free_(expanded);
+            return false;
+        }
+
+        for _ in 0..width {
+            screen_write_putc(ctx, base, b' ');
+        }
+        screen_write_cursormove(ctx, 0, line as i32, 0);
+
+        style_ranges_free(&raw mut entry.ranges);
+        format_draw(
+            ctx,
+            base,
+            width,
+            &cstr_to_str(expanded),
+            &raw mut entry.ranges,
+            0,
+        );
+
+        free_(entry.expanded);
+        entry.expanded = expanded;
+        true
+    }
+}
+
 /// Draw status line for client.
 pub unsafe fn status_redraw(c: *mut client) -> i32 {
     unsafe {
@@ -221,7 +289,6 @@ pub unsafe fn status_redraw(c: *mut client) -> i32 {
         // style_line_entry *sle;
         let s = (*c).session;
         let mut ctx: screen_write_ctx = zeroed();
-        let mut gc: grid_cell = zeroed();
 
         // u_int lines, i, n;
 
@@ -259,18 +326,10 @@ pub unsafe fn status_redraw(c: *mut client) -> i32 {
         format_defaults(ft, c, None, None, None);
 
         // Set up default colour.
-        style_apply(&raw mut gc, (*s).options, c!("status-style"), ft);
-        let fg = options_get_number_((*s).options, "status-fg") as i32;
-        if !COLOUR_DEFAULT(fg) {
-            gc.fg = fg;
-        }
-        let bg = options_get_number_((*s).options, "status-bg") as i32;
-        if !COLOUR_DEFAULT(bg) {
-            gc.bg = bg;
-        }
+        let gc = status_base_cell(&*(*s).options, ft);
         if !grid_cells_equal(&raw const gc, &raw const (*sl).style) {
             force = true;
-            memcpy__(&raw mut (*sl).style, &raw mut gc);
+            memcpy__(&raw mut (*sl).style, &raw const gc);
         }
 
         // Resize the target screen.
@@ -287,7 +346,7 @@ pub unsafe fn status_redraw(c: *mut client) -> i32 {
         let o = options_get(&mut *(*s).options, "status-format");
         if o.is_null() {
             for _ in 0..(width * lines) {
-                screen_write_putc(&raw mut ctx, &raw mut gc, b' ');
+                screen_write_putc(&raw mut ctx, &raw const gc, b' ');
             }
         } else {
             for i in 0..lines {
@@ -296,39 +355,23 @@ pub unsafe fn status_redraw(c: *mut client) -> i32 {
                 let ov = options_array_get_index(o, i);
                 if ov.is_null() {
                     for _ in 0..width {
-                        screen_write_putc(&raw mut ctx, &raw mut gc, b' ');
+                        screen_write_putc(&raw mut ctx, &raw const gc, b' ');
                     }
                     continue;
                 }
-                let sle = &raw mut (*sl).entries[i as usize];
-
-                let expanded = format_expand_time(ft, (*ov).string);
-                if !force
-                    && !(*sle).expanded.is_null()
-                    && libc::strcmp(expanded, (*sle).expanded) == 0
-                {
-                    free_(expanded);
-                    continue;
-                }
-                changed = true;
-
-                for _ in 0..width {
-                    screen_write_putc(&raw mut ctx, &raw mut gc, b' ');
-                }
-                screen_write_cursormove(&raw mut ctx, 0, i as i32, 0);
-
-                style_ranges_free(&raw mut (*sle).ranges);
-                format_draw(
-                    &raw mut ctx,
-                    &raw mut gc,
+                let template = CStr::from_ptr((*ov).string.cast());
+                if status_draw_line(
+                    &mut ctx,
+                    &gc,
                     width,
-                    &cstr_to_str(expanded),
-                    &raw mut (*sle).ranges,
-                    0,
-                );
-
-                free_((*sle).expanded);
-                (*sle).expanded = expanded;
+                    i,
+                    template,
+                    &mut (*sl).entries[i as usize],
+                    ft,
+                    force,
+                ) {
+                    changed = true;
+                }
             }
         }
         screen_write_stop(&raw mut ctx);
