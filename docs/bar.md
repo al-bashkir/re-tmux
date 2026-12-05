@@ -5,11 +5,13 @@ order you want, and retmux draws them with colours and optional Powerline
 joins. tmux 3.8 does not have this feature. If `@bar` is not set, the status
 line is the one of tmux, byte for byte.
 
-This is the first part of the bar. It has five segments: the sessions, the
-windows, the panes, and the `status-left` and `status-right` of tmux. Native
-data segments (battery, CPU, RAM, the clock and the other Dracula segments),
-segments that run your own command, and smart window names come later. The
-bar draws without a process: it starts no command to refresh.
+The bar has five segments of the tmux state: the sessions, the windows, the
+panes, and the `status-left` and `status-right` of tmux. It also has 15 data
+segments with the texts and the colours of the Dracula theme: battery, CPU,
+RAM, the clock and others. retmux reads the data itself. Segments that need a
+tool or the network (git, weather and so on), segments that run your own
+command, and smart window names come later. The bar draws without a process:
+it starts no command to refresh.
 
 ## Turn it on
 
@@ -35,8 +37,11 @@ other lines of a `status 2` (or more) status line. `status-style` and
 ## The words and fill
 
 The words are `sessions`, `windows`, `panes`, `status-left`, `status-right`
-and `fill`. `fill` is the free space of the bar. It splits the words into
-groups:
+and `fill`, and the 15 data words: `battery`, `cpu-usage`, `ram-usage`, `time`,
+`uptime`, `cpu-arch`, `tmux-ram-usage`, `sys-temp`, `network-bandwidth`,
+`network-vpn`, `cwd`, `attached-clients`, `synchronize-panes`, `ssh-session`
+and `continuum` (see "Data segments"). `fill` is the free space of the bar. It
+splits the words into groups:
 
 - With no `fill`, all segments are at the left.
 - With one `fill`, the words before it are at the left and the words after it
@@ -128,6 +133,297 @@ the text works. The bar does not draw its own colours for them, and it puts no
 Powerline glyph on either side of them. Their text can draw its own joins, as
 the Dracula text does.
 
+## Data segments
+
+A data segment is a block: one space, a text, and one space, in the style of the
+segment. retmux reads the data from `/proc`, `/sys` and system calls. It starts
+no process.
+
+```text
+set -g @bar "sessions windows fill battery cpu-usage ram-usage time"
+```
+
+The rules for all data segments:
+
+- A segment that has no text draws nothing. It has no block and no join glyph.
+  This happens when a source is missing (for example a machine with no
+  temperature sensor) or when the text of the segment is empty by its options.
+  Dracula draws an empty block.
+- `@bar-<word>-style` is the style of the segment (for example
+  `@bar-battery-style`). It is a tmux style and it can have a format. The
+  defaults are the colours of Dracula and are in the table below.
+- The other options are named `@bar-<word>-<name>`. The labels and the other
+  texts are drawn as you write them: a `#`, a `%`, a `,` or a `}` in them shows
+  as that character. The one exception is `@bar-time-format`, which is a
+  format on purpose.
+- An option that is a switch is true for the values `true`, `on`, `yes` and `1`.
+  Any other value is false. An option that is a number is 0 when its value is
+  not a number.
+- All these options are session options, as the other `@bar-*` options are.
+- A segment that you list twice is drawn twice.
+
+| Word | Default style |
+| --- | --- |
+| `battery` | `bg=#ff79c6,fg=#282a36` |
+| `cpu-usage` | `bg=#ffb86c,fg=#282a36` |
+| `ram-usage`, `tmux-ram-usage`, `network-bandwidth`, `network-vpn`, `attached-clients`, `synchronize-panes`, `continuum` | `bg=#8be9fd,fg=#282a36` |
+| `time` | `bg=#6272a4,fg=#f8f8f2` |
+| `sys-temp`, `ssh-session` | `bg=#50fa7b,fg=#282a36` |
+| `cwd` | `bg=#282a36,fg=#f8f8f2` |
+| `uptime`, `cpu-arch` | `default` (the colours of the bar) |
+
+### battery
+
+The text is the label and the charge: `♥87%`. With more than one battery, the
+texts are joined by the separator: `♥87%; ♥40%`. With no battery, the text is
+`AC`.
+
+- `@bar-battery-label`: the text before each percent. The default is `♥`. The
+  value `false` gives no label.
+- `@bar-battery-no-battery-label`: the text when there is no battery. The
+  default is `AC`.
+- `@bar-battery-show-status`: a switch. When it is true, an icon of the status
+  (charging, discharging, full, not charging) and a space come between the
+  label and the percent. The icon is a Nerd Font symbol of the Dracula theme and
+  it follows the charge in steps of 10 percent.
+- `@bar-battery-separator`: the text between two batteries. The default is
+  `; `.
+
+The data comes from each directory of `/sys/class/power_supply` that has a
+file `capacity` (in the order of the names), and from its file `status`.
+
+### cpu-usage
+
+The text is the label and the use of the CPU: `CPU  25%`. The number is
+centred in 5 columns, as in Dracula. It has one decimal, and `.0` is dropped
+(`12.5%`, `12%`). A value under 0.005 is `0%`. With the load switch on, the text
+is the three load averages with two decimals: `CPU 0.52 0.58 0.59`.
+
+- `@bar-cpu-usage-label`: the label. The default is `CPU`.
+- `@bar-cpu-usage-display-load`: a switch. The default is false.
+
+The use is the share of the ticks that were not idle (the idle and the iowait
+ticks count as idle) between two reads of the first line of `/proc/stat`. The
+first value is the use since boot. A counter that goes back gives `0%`. The
+load comes from `/proc/loadavg`.
+
+### ram-usage
+
+The text is the label, the used memory and the total memory: `RAM 6.1GB/15GB`.
+The sizes have the form of `free -h` (procps) with the `i` turned to `B`: the
+units are `B`, `KB`, `MB`, `GB`, `TB` and `PB` in steps of 1024, and a value
+under 10 has one decimal. The used memory is `MemTotal` minus `MemAvailable` of
+`/proc/meminfo`.
+
+- `@bar-ram-usage-label`: the label. The default is `RAM`.
+
+### time
+
+The text is a `strftime` format. It is a format on purpose, as it is in
+Dracula, so `#{...}` and `%` sequences work in `@bar-time-format`. The format
+that the bar builds depends on two switches:
+
+| Day first | 24 hours | Format |
+| --- | --- | --- |
+| true | true | `%a %d/%m %R` |
+| false | true | `%R` |
+| true | false | `%a %d/%m %I:%M %p` |
+| false | false | `%a %m/%d %I:%M %p` |
+
+A space and the zone name follow the format, and a space ends it. The zone name
+is `@bar-time-set-timezone` if that is set. Otherwise it is `%Z` (the zone of
+the system) when the show-timezone switch is true, and nothing when it is false.
+
+- `@bar-time-format`: a format of your own. The bar uses it as it is, with no
+  zone name. The default is empty.
+- `@bar-time-military`: a switch for the 24 hour clock. The default is false.
+- `@bar-time-day-month`: a switch for the day before the month. The default is
+  false.
+- `@bar-time-show-timezone`: a switch. The default is true.
+- `@bar-time-set-timezone`: a text that replaces the zone name. It is only a
+  text. It does not change the time. The default is empty.
+
+The `time` segment does not change `clock-mode-style`.
+
+### uptime
+
+The text is the label and the first item of the uptime of procps: `UP 5 days`,
+`UP 1 day`, `UP 2:15` or `UP 45 min`.
+
+- `@bar-uptime-label`: the label. The default is `UP`.
+
+The data comes from `/proc/uptime`. On macOS it comes from `kern.boottime`.
+
+### cpu-arch
+
+The text is the label and the machine name of `uname`: `ARCH x86_64`.
+
+- `@bar-cpu-arch-label`: the label. The default is `ARCH`.
+
+### tmux-ram-usage
+
+The text is the label and the resident memory of the tmux server and of all
+the processes below it: `MEM 1GB`. The size is in whole GB if that is not 0
+after the rounding, else in whole MB if that is not 0, else in kB (`MEM 391MB`,
+`MEM 400kB`). The rounding is that of `printf "%.0f"`, so 600 MB is `1GB`.
+
+- `@bar-tmux-ram-usage-label`: the label. The default is `MEM`.
+
+The server finds its child processes through `/proc/<pid>/task/<tid>/children`,
+from its own process. It does not scan all of `/proc`, and it counts at most
+4096 processes. It reads the sample again only when the sample is older than
+5 seconds.
+
+### sys-temp
+
+The text is the temperature with one decimal and no label: `45.0°C`. On a
+Raspberry Pi the unit is `'C` (`52.0'C`).
+
+The data comes from the first of these sources that has a value:
+
+- On a Raspberry Pi (`/proc/device-tree/model` has `Raspberry`):
+  `/sys/class/thermal/thermal_zone0/temp`.
+- The `temp1_input` of the `hwmon` device `k10temp` (the AMD sensor that
+  Dracula reads).
+- The `temp1_input` of the `hwmon` device `coretemp` (Intel).
+- `/sys/class/thermal/thermal_zone0/temp`.
+
+With no source the segment draws nothing.
+
+### network-bandwidth
+
+The text is the speed of download and of upload: `↓   1.23 kB/s • ↑   0.00 B/s`.
+Each speed has two decimals and the largest unit of `B/s`, `kB/s`, `MB/s` and
+`GB/s` that is not above it. With the show-interface switch on, the text
+starts with the name of the interface in brackets: `[wlan0] ↓ ...`.
+
+- `@bar-network-bandwidth-interface`: the name of the interface. The default is
+  empty. Then the interface of the default route is used (the line of
+  `/proc/net/route` with the destination `00000000` and the lowest metric).
+- `@bar-network-bandwidth-show-interface`: a switch. The default is false.
+
+The speed is the change of `rx_bytes` and `tx_bytes` in
+`/sys/class/net/<interface>/statistics` divided by the real time between two
+reads. The first value is `0.00 B/s`. A counter that goes back (an interface
+that was reset) gives 0. An interface that does not exist, a name with a `/` in
+it, or a machine with no default route gives no text.
+
+### network-vpn
+
+The text is the label when the interface has an IPv4 address: `VPN-ON`. With the
+verbose switch on, the text is the label and the address: `󰌘 10.8.0.2`. When the
+interface does not exist or has no IPv4 address, the segment draws nothing.
+
+- `@bar-network-vpn-interface`: the interface. The default is `tun0`.
+- `@bar-network-vpn-verbose`: a switch. The default is false.
+- `@bar-network-vpn-label`: the label. The default is `VPN-ON`, and with the
+  verbose switch it is `󰌘 ` (a Nerd Font symbol and a space). The bar puts no
+  space between the label and the address.
+
+The addresses come from `getifaddrs`.
+
+### cwd
+
+The text is the current path of the active pane of the window of the client (the
+path that `#{pane_current_path}` gives). The home directory is `~`, a path below
+it starts with `~/`, and any other path is shown as it is: `/var/log`.
+
+- `@bar-cwd-max-dirs`: with a number N above 0, only the last N directories
+  show, after `…/`: `…/c/d`. The default is 0 (all).
+- `@bar-cwd-max-chars`: with a number N above 0, only the last N characters
+  show, after `…/…`: `…/…def`. It works after `max-dirs`. The default is 0
+  (all).
+
+### attached-clients
+
+The text is the number of clients that are attached to the session of the
+client, and the word: `1 client`, `2 clients`.
+
+- `@bar-attached-clients-minimum`: with fewer clients than this number, the
+  segment draws nothing. The default is 1.
+- `@bar-attached-clients-singular`: the word for one client. The default is
+  `client`.
+- `@bar-attached-clients-plural`: the word for more than one. The default is
+  `clients`.
+
+### synchronize-panes
+
+The text is the label and `on` or `off` for the window of the client:
+`Sync off`, `Sync on`.
+
+- `@bar-synchronize-panes-label`: the label. The default is `Sync`.
+- `@bar-synchronize-panes-auto-hide`: a switch. When it is true, the text is the
+  label alone while `synchronize-panes` is on, and nothing while it is off. The
+  default is false.
+
+### ssh-session
+
+When the program in the foreground of the active pane is `ssh` (or `sshpass`
+with an ssh command), the text is `user@host`: `me@box`. The host is the first
+argument that is not an option. The user is the first of these that exists: the
+`user@` of the host, the `-l` option, the `User` of the first `Host` block in
+`~/.ssh/config` or in `/etc/ssh/ssh_config` that names the host, and the user of
+the server. Otherwise the text is the `user@hostname` of this machine, with the
+hostname that `hostname` shows.
+
+- `@bar-ssh-session-show-port`: a switch. When it is true, the text of an ssh
+  session ends with `:` and the port (from `-p`, else 22). The default is false.
+- `@bar-ssh-session-only-when-connected`: a switch. When it is true, a pane that
+  runs no ssh gives no text. The default is false.
+
+retmux reads the two config files only while the pane runs ssh, and it reads
+only the first 4096 bytes of each file.
+
+### continuum
+
+The text is for the plugin tmux-continuum. It works from the options of that
+plugin: `@continuum-save-interval` (minutes, 15 by default, 0 is off) and
+`@continuum-save-last-timestamp` (the time of the last save, in seconds since
+1970). If the second option is not set, retmux uses the date of the file `last`
+in the directory of tmux-resurrect: `@resurrect-dir` (where `$HOME`, `$HOSTNAME`
+and `~` are replaced), else `~/.tmux/resurrect` if it exists, else
+`$XDG_DATA_HOME/tmux/resurrect` (`~/.local/share/tmux/resurrect` if the
+variable is not set).
+
+The text is the first of these that applies:
+
+- `off` if the interval is 0.
+- `no save` if there is no last save.
+- When the last save is more than the interval and 6 minutes old:
+  `last save: 2026-12-05 10:00:00` (local time), and in the countdown mode also
+  `; T+18min`.
+- `saved` if the last save is `@bar-continuum-time-threshold` seconds old or
+  less.
+- Otherwise the text depends on the mode.
+
+The options:
+
+- `@bar-continuum-mode`: `countdown` (the default) shows the minutes to the
+  next save, `T-13min`, and the sign is always there. `time` shows the minutes
+  since the last save, `2`. `interval` shows the interval in minutes, `15`. Any
+  other value (for example `alert`) shows no text, except the overdue text
+  above.
+- `@bar-continuum-time-threshold`: the number of seconds for `saved`. The
+  default is 15.
+
+retmux never writes an option. Dracula writes `@dracula-continuum-first-save`,
+and retmux does not.
+
+## Narrow mode
+
+```text
+set -g @bar "sessions windows fill battery cpu-usage ram-usage time"
+set -g @bar-narrow "sessions fill time"
+set -g @bar-narrow-width 100
+```
+
+When `@bar-narrow` is set and a client is narrower than `@bar-narrow-width`
+columns, the bar of that client uses the words of `@bar-narrow` in place of
+those of `@bar`. A wider client, or a client when `@bar-narrow` is unset or
+empty, uses `@bar`. The default width is 140. A width that is not a number is
+140. The change follows the size of the client at the next redraw. It does not
+reload anything and it does not write an option.
+
 ## Powerline joins
 
 ```text
@@ -148,9 +444,12 @@ The glyph is drawn as you write it, so you can use plain text such as `>`.
 
 The rules:
 
-- Only the segments `sessions`, `windows` and `panes` have a background. A
-  glyph joins the backgrounds of the two segments that it sits between (the
-  `bg=` of their styles).
+- Only the segments `sessions`, `windows`, `panes` and the data segments have
+  a background. A glyph joins the backgrounds of the two segments that it sits
+  between (the `bg=` of their styles). A data segment that draws nothing has no
+  glyph. A style with no `bg=` has the colour `default` as its background (the
+  default styles of `uptime` and `cpu-arch` are so), and the glyph uses that
+  name. To get joins in the colour of the bar, give these two a `bg=`.
 - In the left and the centre group, the glyph has the colour of the segment
   before it, on the background of the segment after it. In the right group, it
   has the colour of the segment after it, on the background of the segment
@@ -185,6 +484,142 @@ created, closed or renamed, when a client changes its session, and when a
 client attaches or detaches. So a new session shows without a key press, and
 the mark of an active session follows the clients.
 
+## When the data refreshes
+
+The data segments refresh when the bar redraws, that is at the
+`status-interval` of tmux and on the other redraws above. There is no timer of
+its own. For a refresh each second, set:
+
+```text
+set -g status-interval 1
+```
+
+retmux reads a source again only when its last sample is older than 0.9
+seconds (5 seconds for `tmux-ram-usage`). Two clients that draw in the same
+second share one read. The use of the CPU and the network speeds are worked
+out from the last two reads, so they need two redraws to show a real value:
+the first CPU value is the use since boot, and the first value of
+`network-bandwidth` is `0.00 B/s`. The values of one client (`cwd`,
+`attached-clients`, `synchronize-panes`, `ssh-session` and `continuum`) are
+worked out at each redraw and are not kept.
+
+If no `@bar` has a data word, retmux reads nothing for these segments. With
+`status off` the bar is not drawn and nothing is read.
+
+## Limits
+
+- Two sessions with different values of `@bar-network-bandwidth-interface`
+  reset each other: the speed shows `0.00 B/s` at each change.
+- The ssh config is read only as far as `Host` names without a pattern.
+  `Include` lines and `Host` lines with `*` or `?` are not followed.
+- On macOS, `battery` shows the no-battery label, and `sys-temp`,
+  `tmux-ram-usage` and `network-bandwidth` draw nothing yet. These work on
+  macOS: `cpu-usage`, load, `ram-usage`, `uptime`, `cpu-arch`, `time`,
+  `network-vpn`, and the words of one client (`cwd`, `attached-clients`,
+  `synchronize-panes`, `ssh-session` and `continuum`).
+- The `time` segment does not change `clock-mode-style`.
+
+## Differences from Dracula
+
+These are on purpose:
+
+- `cwd` shows a path outside `$HOME` as it is. Dracula puts `~` in front of it.
+- A counter that goes back gives 0. Dracula shows a negative speed.
+- `sys-temp` also reads `coretemp` and `thermal_zone0`. Dracula reads only the
+  AMD sensor and the Raspberry Pi.
+- The zone name of `time` comes from `%Z`, not from a `date` process.
+- A segment with no text draws no block. Dracula draws an empty block by
+  default.
+- `continuum` with no last save shows `no save`, with no countdown.
+- `network-vpn` has no Tailscale branch yet.
+
+## Migrate from Dracula
+
+Dracula is a tmux plugin: its scripts run every second and its options start
+with `@dracula-`. The data words of the bar are the Dracula plugin names, and
+the options are the Dracula options with `@bar-<word>-` in place of
+`@dracula-`.
+
+| Dracula | retmux |
+| --- | --- |
+| `@dracula-plugins "a b c"` | `@bar "sessions windows fill a b c"` (the words) |
+| `@dracula-<word>-colors "bg fg"` | `@bar-<word>-style bg=...,fg=...` (colours, not palette names) |
+| `@dracula-show-powerline true` | `@bar-powerline on` |
+| `@dracula-refresh-rate N` | `status-interval N` |
+| `@dracula-battery-label` | `@bar-battery-label` |
+| `@dracula-no-battery-label` | `@bar-battery-no-battery-label` |
+| `@dracula-show-battery-status` | `@bar-battery-show-status` |
+| `@dracula-battery-separator` | `@bar-battery-separator` |
+| `@dracula-cpu-usage-label` | `@bar-cpu-usage-label` |
+| `@dracula-cpu-display-load` | `@bar-cpu-usage-display-load` |
+| `@dracula-ram-usage-label` | `@bar-ram-usage-label` |
+| `@dracula-time-format` | `@bar-time-format` |
+| `@dracula-military-time` | `@bar-time-military` |
+| `@dracula-day-month` | `@bar-time-day-month` |
+| `@dracula-show-timezone` | `@bar-time-show-timezone` |
+| `@dracula-set-timezone` | `@bar-time-set-timezone` |
+| `@dracula-uptime-label` | `@bar-uptime-label` |
+| `@dracula-cpu-arch-label` | `@bar-cpu-arch-label` |
+| `@dracula-tmux-ram-usage-label` | `@bar-tmux-ram-usage-label` |
+| `@dracula-network-bandwidth` (the interface) | `@bar-network-bandwidth-interface` |
+| `@dracula-network-bandwidth-show-interface` | `@bar-network-bandwidth-show-interface` |
+| `@dracula-network-vpn-interface` | `@bar-network-vpn-interface` |
+| `@dracula-network-vpn-verbose` | `@bar-network-vpn-verbose` |
+| `@dracula-network-vpn-label` | `@bar-network-vpn-label` |
+| `@dracula-cwd-max-dirs` | `@bar-cwd-max-dirs` |
+| `@dracula-cwd-max-chars` | `@bar-cwd-max-chars` |
+| `@dracula-clients-minimum` | `@bar-attached-clients-minimum` |
+| `@dracula-clients-singular` | `@bar-attached-clients-singular` |
+| `@dracula-clients-plural` | `@bar-attached-clients-plural` |
+| `@dracula-synchronize-panes-label` | `@bar-synchronize-panes-label` |
+| `@dracula-synchronize-panes-auto-hide` | `@bar-synchronize-panes-auto-hide` |
+| `@dracula-show-ssh-session-port` | `@bar-ssh-session-show-port` |
+| `@dracula-show-ssh-only-when-connected` | `@bar-ssh-session-only-when-connected` |
+| `@dracula-continuum-mode` | `@bar-continuum-mode` |
+| `@dracula-continuum-time-threshold` | `@bar-continuum-time-threshold` |
+| `@dracula-narrow-mode` and `@dracula-narrow-plugins` | `@bar-narrow` (the words) |
+| `@dracula-compact-min-width` | `@bar-narrow-width` |
+
+`@continuum-save-interval` and `@continuum-save-last-timestamp` stay as they
+are: they are the options of tmux-continuum, and the `continuum` segment reads
+them. The words of Dracula that need a tool or the network (git, weather and so
+on) have no retmux word yet.
+
+An example. These lines are a Dracula setup:
+
+```text
+set -g @dracula-plugins "battery cpu-usage ram-usage"
+set -g @dracula-show-powerline true
+set -g @dracula-refresh-rate 1
+set -g @dracula-cpu-display-load true
+set -g @dracula-battery-label "󱊣"
+set -g @dracula-cpu-usage-label "󰧨"
+set -g @dracula-ram-usage-label "󰍛"
+set -g @dracula-show-timezone false
+set -g @dracula-day-month true
+set -g @dracula-military-time true
+```
+
+This is the same bar in retmux. The word `time` is added here to show the
+clock options:
+
+```text
+set -g @bar "sessions windows fill battery cpu-usage ram-usage time"
+set -g @bar-powerline on
+set -g @bar-cpu-usage-display-load true
+set -g @bar-battery-label "󱊣"
+set -g @bar-cpu-usage-label "󰧨"
+set -g @bar-ram-usage-label "󰍛"
+set -g @bar-time-show-timezone false
+set -g @bar-time-day-month true
+set -g @bar-time-military true
+set -g status-interval 1
+```
+
+The Nerd Font labels need a [Nerd Font](https://www.nerdfonts.com/) in the
+terminal. Remove the Dracula plugin from your tmux configuration when you use
+the bar, so its scripts do not run and `status-interval` is yours.
+
 ## Keep the right side of Dracula
 
 The bar does not use the left icon or the window formats of the Dracula theme.
@@ -198,6 +633,10 @@ The bar draws the `status-right` option, with the text and the colours that
 Dracula set. Do not list `status-left` if you do not want the icon of Dracula
 at the left. Set the look of the tabs with `@bar-windows-format`,
 `@bar-windows-style` and the other `@bar-windows-*` options.
+
+The data segments of Dracula (battery, CPU, RAM and the others) are words of the
+bar. With them you do not need the `status-right` of Dracula: see "Migrate from
+Dracula".
 
 ## Example
 
@@ -217,6 +656,6 @@ Nerd Font. For a bar without special glyphs, leave `@bar-powerline` unset.
 
 ## What comes later
 
-This is the first part of the bar. Native data segments (battery, CPU, RAM, the
-clock and the other Dracula segments), segments that run a user command, and
-smart window names are planned for later parts. They are not in retmux yet.
+Segments that need a tool or the network (git, weather, the kubernetes context
+and the other Dracula segments of that kind), segments that run a user command,
+and smart window names are planned for later parts. They are not in retmux yet.
