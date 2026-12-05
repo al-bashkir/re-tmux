@@ -510,6 +510,8 @@ unsafe fn screen_resize_y(s: *mut screen, sy: u32, eat_empty: i32, cy: *mut u32)
                 }
                 (*gd).hscrolled -= available;
                 (*gd).hsize -= available;
+                // The lines of the history that the screen takes back are not new lines.
+                grid_adjust_lines(gd, (*gd).hsize + sy);
             } else {
                 available = 0;
             }

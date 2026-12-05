@@ -406,32 +406,10 @@ unsafe fn window_copy_sync_backing(wme: *mut window_mode_entry) -> bool {
             // History is unchanged; only the viewport can have mutated.
             grid_duplicate_lines(dg, (*dg).hsize, sg, (*sg).hsize, sy);
         } else {
-            // Drop the oldest lines and shift the rest down.
-            if collected > 0 {
-                grid_free_lines(dg, 0, collected);
-                let remaining = (old_hsize + sy - collected) as usize;
-                std::ptr::copy(
-                    (*dg).linedata.add(collected as usize),
-                    (*dg).linedata,
-                    remaining,
-                );
-                std::ptr::write_bytes((*dg).linedata.add(remaining), 0, collected as usize);
-            }
-
-            // Resize linedata to the new history plus viewport.
-            if new_hsize + sy != old_hsize + sy - collected {
-                let remaining = (old_hsize + sy - collected) as usize;
-                (*dg).linedata = xreallocarray_((*dg).linedata, (new_hsize + sy) as usize).as_ptr();
-                std::ptr::write_bytes(
-                    (*dg).linedata.add(remaining),
-                    0,
-                    (new_hsize - kept) as usize,
-                );
-            }
-
-            // Set hsize before copying so grid_duplicate_lines does not clamp the count to the
-            // old, smaller grid size.
-            (*dg).hsize = new_hsize;
+            // Drop the oldest lines, and make room for the new history. The hsize is set before
+            // copying so grid_duplicate_lines does not clamp the count to the old, smaller grid
+            // size.
+            grid_sync_history(dg, collected, new_hsize);
 
             // Copy the newly scrolled history, then refresh the viewport.
             if added > 0 {

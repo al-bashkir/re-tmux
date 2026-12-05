@@ -200,9 +200,15 @@ unsafe fn grid_compact_line(gl: *mut grid_line) {
     }
 }
 
-/// Get line data.
+/// Get line data. The pointer is valid until a call adds, removes or moves lines (as the pointer
+/// of C is until its array is reallocated).
 pub unsafe fn grid_get_line(gd: *mut grid, line: c_uint) -> *mut grid_line {
-    unsafe { (*gd).linedata.add(line as usize) }
+    unsafe { grid_line_ptr(gd, line) }
+}
+
+/// A pointer to the line at `py`. This panics if there is no such line.
+unsafe fn grid_line_ptr(gd: *mut grid, py: c_uint) -> *mut grid_line {
+    unsafe { &raw mut (&mut (*gd).linedata)[py as usize] }
 }
 
 /// Get line time.
@@ -228,17 +234,19 @@ unsafe fn grid_line_set_time(gl: *mut grid_line) {
     }
 }
 
-/// Adjust number of lines.
+/// Adjust number of lines. The lines that are cut off are not freed, and new lines are empty.
 pub unsafe fn grid_adjust_lines(gd: *mut grid, lines: c_uint) {
     unsafe {
-        (*gd).linedata = xreallocarray_((*gd).linedata, lines as usize).as_ptr();
+        (*gd)
+            .linedata
+            .resize_with(lines as usize, grid_line::default);
     }
 }
 
 /// Copy default into a cell.
 unsafe fn grid_clear_cell(gd: *mut grid, px: c_uint, py: c_uint, bg: c_uint, moved: bool) {
     unsafe {
-        let gl = (*gd).linedata.add(py as usize);
+        let gl = grid_line_ptr(gd, py);
         let gce = (*gl).celldata.add(px as usize);
         let old_offset = (*gce).offset();
         let had_extd = (*gce).flags.intersects(grid_flag::EXTENDED);
@@ -337,7 +345,7 @@ pub unsafe fn grid_set_tab(gc: *mut grid_cell, width: u32) {
 /// Free one line.
 unsafe fn grid_free_line(gd: *mut grid, py: c_uint) {
     unsafe {
-        let gl = (*gd).linedata.add(py as usize);
+        let gl = grid_line_ptr(gd, py);
         free_((*gl).celldata);
         free_((*gl).extddata);
         // The whole line is cleared, not only the pointers: a stale cellsize would be read as cells.
@@ -356,6 +364,8 @@ pub unsafe fn grid_free_lines(gd: *mut grid, py: c_uint, ny: c_uint) {
 
 /// Create a new grid.
 pub fn grid_create(sx: u32, sy: u32, hlimit: u32) -> *mut grid {
+    let mut linedata = VecDeque::new();
+    linedata.resize_with(sy as usize, grid_line::default);
     Box::leak(Box::new(grid {
         sx,
         sy,
@@ -366,11 +376,7 @@ pub fn grid_create(sx: u32, sy: u32, hlimit: u32) -> *mut grid {
         scroll_added: 0,
         scroll_collected: 0,
         scroll_generation: 0,
-        linedata: if sy != 0 {
-            xcalloc_::<grid_line>(sy as usize).as_ptr()
-        } else {
-            null_mut()
-        },
+        linedata,
     }))
 }
 
@@ -378,8 +384,7 @@ pub fn grid_create(sx: u32, sy: u32, hlimit: u32) -> *mut grid {
 pub unsafe fn grid_destroy(gd: *mut grid) {
     unsafe {
         grid_free_lines(gd, 0, (*gd).hsize + (*gd).sy);
-        free_((*gd).linedata);
-        free_(gd);
+        drop(Box::from_raw(gd));
     }
 }
 
@@ -391,8 +396,8 @@ pub unsafe fn grid_compare(ga: *mut grid, gb: *mut grid) -> c_int {
         }
 
         for yy in 0..(*ga).sy {
-            let gla = &mut (*(*ga).linedata.add(yy as usize));
-            let glb = &mut (*(*gb).linedata.add(yy as usize));
+            let gla = &mut (*grid_line_ptr(ga, yy));
+            let glb = &mut (*grid_line_ptr(gb, yy));
 
             if gla.cellsize != glb.cellsize {
                 return 1;
@@ -435,17 +440,7 @@ pub unsafe fn grid_compare(ga: *mut grid, gb: *mut grid) -> c_int {
 unsafe fn grid_trim_history(gd: *mut grid, ny: c_uint) {
     unsafe {
         grid_free_lines(gd, 0, ny);
-        let remaining = (*gd).hsize + (*gd).sy - ny;
-        libc::memmove(
-            (*gd).linedata as *mut c_void,
-            (*gd).linedata.add(ny as usize) as *const c_void,
-            remaining as usize * size_of::<grid_line>(),
-        );
-        libc::memset(
-            (*gd).linedata.add(remaining as usize) as *mut c_void,
-            0,
-            ny as usize * size_of::<grid_line>(),
-        );
+        (*gd).linedata.drain(..ny as usize);
     }
 }
 
@@ -480,6 +475,20 @@ pub unsafe fn grid_collect_history(gd: *mut grid, all: bool) {
     }
 }
 
+/// Free the `collected` oldest lines of a copy of the history, and give the copy `new_hsize` lines
+/// of history: the new lines at the end are empty, and the caller fills them. The caller has
+/// checked that `collected` is at most the old history size (copy mode keeps a copy of the
+/// history of a pane and updates it with the counters of the pane).
+pub unsafe fn grid_sync_history(gd: *mut grid, collected: c_uint, new_hsize: c_uint) {
+    unsafe {
+        if collected > 0 {
+            grid_trim_history(gd, collected);
+        }
+        grid_adjust_lines(gd, new_hsize + (*gd).sy);
+        (*gd).hsize = new_hsize;
+    }
+}
+
 /// Remove lines from the bottom of the history.
 pub unsafe fn grid_remove_history(gd: *mut grid, ny: c_uint) {
     unsafe {
@@ -490,6 +499,7 @@ pub unsafe fn grid_remove_history(gd: *mut grid, ny: c_uint) {
         for yy in 0..ny {
             grid_free_line(gd, start + yy);
         }
+        (*gd).linedata.truncate(start as usize);
         (*gd).hsize -= ny;
     }
 }
@@ -499,13 +509,13 @@ pub unsafe fn grid_remove_history(gd: *mut grid, ny: c_uint) {
 pub unsafe fn grid_scroll_history(gd: *mut grid, bg: c_uint) {
     unsafe {
         let yy = (*gd).hsize + (*gd).sy;
-        (*gd).linedata = xreallocarray_((*gd).linedata, (yy + 1) as usize).as_ptr();
+        grid_adjust_lines(gd, yy + 1);
 
         grid_empty_line(gd, yy, bg);
 
         (*gd).hscrolled += 1;
-        grid_compact_line(&mut (*(*gd).linedata.add((*gd).hsize as usize)));
-        grid_line_set_time((*gd).linedata.add((*gd).hsize as usize));
+        grid_compact_line(grid_line_ptr(gd, (*gd).hsize));
+        grid_line_set_time(grid_line_ptr(gd, (*gd).hsize));
         (*gd).hsize += 1;
         (*gd).scroll_added = (*gd).scroll_added.wrapping_add(1);
     }
@@ -520,39 +530,27 @@ pub unsafe fn grid_clear_history(gd: *mut grid) {
         (*gd).hsize = 0;
         (*gd).scroll_generation = (*gd).scroll_generation.wrapping_add(1);
 
-        (*gd).linedata = xreallocarray_((*gd).linedata, (*gd).sy as usize).as_ptr();
+        grid_adjust_lines(gd, (*gd).sy);
+        (*gd).linedata.shrink_to_fit();
     }
 }
 
 /// Scroll a region up, moving the top line into the history.
-pub unsafe fn grid_scroll_history_region(
-    gd: *mut grid,
-    mut upper: c_uint,
-    mut lower: c_uint,
-    bg: c_uint,
-) {
+pub unsafe fn grid_scroll_history_region(gd: *mut grid, upper: c_uint, lower: c_uint, bg: c_uint) {
     unsafe {
-        let yy = (*gd).hsize + (*gd).sy;
-
-        // Create space for new line
-        (*gd).linedata = xreallocarray_((*gd).linedata, (yy + 1) as usize).as_ptr();
-
-        // Move screen down to free space
-        let gl_history = (*gd).linedata.add((*gd).hsize as usize);
-        std::ptr::copy(gl_history, gl_history.add(1), (*gd).sy as usize);
-
-        // Adjust region and find start/end
-        upper += 1;
-        let gl_upper = (*gd).linedata.add(upper as usize);
-        lower += 1;
-
-        // Move line into history
-        std::ptr::copy_nonoverlapping(gl_upper, gl_history, 1);
-        grid_line_set_time(gl_history);
-
-        // Move region up and clear bottom line
-        std::ptr::copy(gl_upper.add(1), gl_upper, (lower - upper) as usize);
-        grid_empty_line(gd, lower, bg);
+        // The new empty line goes after the last line of the region, and the lines below it move
+        // down by one. The first line of the region goes to the end of the history: the lines from
+        // the history size to the line before it move down by one to make room, and the lines
+        // of the region after it stay where they are.
+        (*gd)
+            .linedata
+            .insert(lower as usize + 1, grid_line::default());
+        let hsize = (*gd).hsize as usize;
+        for yy in (hsize + 1..=upper as usize).rev() {
+            (*gd).linedata.swap(yy - 1, yy);
+        }
+        grid_line_set_time(grid_line_ptr(gd, (*gd).hsize));
+        grid_empty_line(gd, lower + 1, bg);
 
         // Move history offset down
         (*gd).hscrolled += 1;
@@ -564,7 +562,7 @@ pub unsafe fn grid_scroll_history_region(
 /// Expand line to fit to cell.
 unsafe fn grid_expand_line(gd: *mut grid, py: c_uint, mut sx: c_uint, bg: c_uint) {
     unsafe {
-        let gl = (*gd).linedata.add(py as usize);
+        let gl = grid_line_ptr(gd, py);
         if sx <= (*gl).cellsize as u32 {
             return;
         }
@@ -598,7 +596,7 @@ unsafe fn grid_expand_line(gd: *mut grid, py: c_uint, mut sx: c_uint, bg: c_uint
 /// Empty a line and set background colour if needed.
 pub unsafe fn grid_empty_line(gd: *mut grid, py: c_uint, bg: c_uint) {
     unsafe {
-        (*gd).linedata.add(py as usize).write(zeroed());
+        grid_line_ptr(gd, py).write(grid_line::default());
         if !COLOUR_DEFAULT(bg as i32) {
             grid_expand_line(gd, py, (*gd).sx, bg);
         }
@@ -611,7 +609,7 @@ pub unsafe fn grid_peek_line(gd: *mut grid, py: c_uint) -> *mut grid_line {
         if grid_check_y(gd, c!("grid_peek_line"), py) != 0 {
             return null_mut();
         }
-        (*gd).linedata.add(py as usize)
+        grid_line_ptr(gd, py)
     }
 }
 
@@ -662,11 +660,11 @@ unsafe fn grid_get_cell1(gl: *mut grid_line, px: c_uint, gc: *mut grid_cell) {
 pub unsafe fn grid_get_cell(gd: *mut grid, px: c_uint, py: c_uint, gc: *mut grid_cell) {
     unsafe {
         if grid_check_y(gd, c!("grid_get_cell"), py) != 0
-            || px >= (*(*gd).linedata.add(py as usize)).cellsize as u32
+            || px >= (*grid_line_ptr(gd, py)).cellsize as u32
         {
             std::ptr::copy(&raw const GRID_DEFAULT_CELL, gc, 1);
         } else {
-            grid_get_cell1((*gd).linedata.add(py as usize), px, gc);
+            grid_get_cell1(grid_line_ptr(gd, py), px, gc);
         }
     }
 }
@@ -680,7 +678,7 @@ pub unsafe fn grid_set_cell(gd: *mut grid, px: c_uint, py: c_uint, gc: *const gr
 
         grid_expand_line(gd, py, px + 1, 8);
 
-        let gl = &mut (*(*gd).linedata.add(py as usize));
+        let gl = &mut (*grid_line_ptr(gd, py));
         if px + 1 > gl.cellused as u32 {
             gl.cellused = (px + 1) as u16;
         }
@@ -719,7 +717,7 @@ pub unsafe fn grid_set_cells(
 
         grid_expand_line(gd, py, px + slen as c_uint, 8);
 
-        let gl = (*gd).linedata.add(py as usize);
+        let gl = grid_line_ptr(gd, py);
         if px + slen as c_uint > (*gl).cellused as u32 {
             (*gl).cellused = (px + slen as c_uint) as u16;
         }
@@ -763,7 +761,7 @@ pub unsafe fn grid_clear(
         }
 
         for yy in py..py + ny {
-            let gl = (*gd).linedata.add(yy as usize);
+            let gl = grid_line_ptr(gd, yy);
 
             let mut sx = (*gd).sx;
             if sx > (*gl).cellsize as u32 {
@@ -806,7 +804,7 @@ pub unsafe fn grid_clear_lines(gd: *mut grid, py: c_uint, ny: c_uint, bg: c_uint
             grid_empty_line(gd, yy, bg);
         }
         if py != 0 {
-            (*(*gd).linedata.add(py as usize - 1)).flags &= !grid_line_flag::WRAPPED;
+            (*grid_line_ptr(gd, py - 1)).flags &= !grid_line_flag::WRAPPED;
         }
     }
 }
@@ -839,13 +837,11 @@ pub unsafe fn grid_move_lines(gd: *mut grid, dy: c_uint, py: c_uint, ny: c_uint,
             grid_free_line(gd, yy);
         }
         if dy != 0 {
-            (*(*gd).linedata.add(dy as usize - 1)).flags &= !grid_line_flag::WRAPPED;
+            (*grid_line_ptr(gd, dy - 1)).flags &= !grid_line_flag::WRAPPED;
         }
 
         // Move the lines
-        let src = (*gd).linedata.add(py as usize);
-        let dst = (*gd).linedata.add(dy as usize);
-        std::ptr::copy(src, dst, ny as usize);
+        grid_shift_lines(&mut (*gd).linedata, dy as usize, py as usize, ny as usize);
 
         // Wipe any lines that have been moved (without freeing them - they are still present)
         for yy in py..py + ny {
@@ -854,7 +850,60 @@ pub unsafe fn grid_move_lines(gd: *mut grid, dy: c_uint, py: c_uint, ny: c_uint,
             }
         }
         if py != 0 && (py < dy || py >= dy + ny) {
-            (*(*gd).linedata.add(py as usize - 1)).flags &= !grid_line_flag::WRAPPED;
+            (*grid_line_ptr(gd, py - 1)).flags &= !grid_line_flag::WRAPPED;
+        }
+    }
+}
+
+/// Put the `ny` lines from `py` at `dy`. Each slot of the new range gets the line that C copies
+/// into it. The slots that were only in the source range, and the lines that the move replaces,
+/// swap places: the caller clears them. The lines outside both ranges do not move.
+fn grid_shift_lines(lines: &mut VecDeque<grid_line>, dy: usize, py: usize, ny: usize) {
+    let (first, by) = if dy < py {
+        (dy, py - dy)
+    } else {
+        (py, dy - py)
+    };
+    if by < ny {
+        // The ranges overlap: this is a rotation of the lines from `first` to the end of both.
+        let end = first + ny + by;
+        if first == 0 && end == lines.len() {
+            // All the lines of the grid (a scroll of the whole alternate screen): the deque
+            // rotates without a copy of the lines.
+            if dy < py {
+                lines.rotate_left(by);
+            } else {
+                lines.rotate_right(by);
+            }
+            return;
+        }
+        let (head, tail) = lines.as_mut_slices();
+        let part = if end <= head.len() {
+            Some(&mut head[first..end])
+        } else if first >= head.len() {
+            Some(&mut tail[first - head.len()..end - head.len()])
+        } else {
+            None
+        };
+        if let Some(part) = part {
+            if dy < py {
+                part.rotate_left(by);
+            } else {
+                part.rotate_right(by);
+            }
+            return;
+        }
+    }
+    // The ranges do not overlap, or the lines are in both parts of the deque. Swap in the order in
+    // which no swap reads a line that an earlier swap changed: the first line first when the
+    // lines go up, and the last line first when they go down.
+    if dy < py {
+        for i in 0..ny {
+            lines.swap(dy + i, py + i);
+        }
+    } else {
+        for i in (0..ny).rev() {
+            lines.swap(dy + i, py + i);
         }
     }
 }
@@ -876,7 +925,7 @@ pub unsafe fn grid_move_cells(
         if grid_check_y(gd, c!("grid_move_cells"), py) != 0 {
             return;
         }
-        let gl = (*gd).linedata.add(py as usize);
+        let gl = grid_line_ptr(gd, py);
 
         grid_expand_line(gd, py, px + nx, 8);
         grid_expand_line(gd, py, dx + nx, 8);
@@ -1432,8 +1481,8 @@ pub unsafe fn grid_duplicate_lines(
         grid_free_lines(dst, dy, ny);
 
         for _ in 0..ny {
-            let srcl = (*src).linedata.add(sy as usize);
-            let dstl = (*dst).linedata.add(dy as usize);
+            let srcl = grid_line_ptr(src, sy);
+            let dstl = grid_line_ptr(dst, dy);
 
             std::ptr::copy_nonoverlapping(srcl, dstl, 1);
             if (*srcl).cellsize != 0 {
@@ -1471,8 +1520,10 @@ pub unsafe fn grid_duplicate_lines(
 /// Mark line as dead.
 unsafe fn grid_reflow_dead(gl: *mut grid_line) {
     unsafe {
-        std::ptr::write_bytes(gl as *mut u8, 0, std::mem::size_of::<grid_line>());
-        (*gl).flags = grid_line_flag::DEAD;
+        gl.write(grid_line {
+            flags: grid_line_flag::DEAD,
+            ..grid_line::default()
+        });
     }
 }
 
@@ -1481,13 +1532,9 @@ unsafe fn grid_reflow_add(gd: *mut grid, n: c_uint) -> *mut grid_line {
     unsafe {
         let sy = (*gd).sy + n;
 
-        (*gd).linedata = xreallocarray_((*gd).linedata, sy as usize).as_ptr();
-        let gl = (*gd).linedata.add((*gd).sy as usize);
-        std::ptr::write_bytes(
-            gl as *mut u8,
-            0,
-            (n as usize) * std::mem::size_of::<grid_line>(),
-        );
+        // The new lines are empty. This grid is only a container, so it has no history.
+        grid_adjust_lines(gd, sy);
+        let gl = grid_line_ptr(gd, (*gd).sy);
         (*gd).sy = sy;
         gl
     }
@@ -1522,11 +1569,11 @@ unsafe fn grid_reflow_join(
         // Add a new target line
         let (to, gl) = if already == 0 {
             let to = (*target).sy;
-            let gl = grid_reflow_move(target, (*gd).linedata.add(yy as usize));
+            let gl = grid_reflow_move(target, grid_line_ptr(gd, yy));
             (to, gl)
         } else {
             let to = (*target).sy - 1;
-            let gl = (*target).linedata.add(to as usize);
+            let gl = grid_line_ptr(target, to);
             (to, gl)
         };
         let mut at = (*gl).cellused as u32;
@@ -1540,13 +1587,13 @@ unsafe fn grid_reflow_join(
             let line = yy + 1 + lines;
 
             // If next line is empty, skip it
-            if !(*(*gd).linedata.add(line as usize))
+            if !(*grid_line_ptr(gd, line))
                 .flags
                 .intersects(grid_line_flag::WRAPPED)
             {
                 wrapped = false;
             }
-            if (*(*gd).linedata.add(line as usize)).cellused == 0 {
+            if (*grid_line_ptr(gd, line)).cellused == 0 {
                 if !wrapped {
                     break;
                 }
@@ -1555,7 +1602,7 @@ unsafe fn grid_reflow_join(
             }
 
             // Is destination line now full? Copy first char separately
-            grid_get_cell1((*gd).linedata.add(line as usize), 0, &mut gc);
+            grid_get_cell1(grid_line_ptr(gd, line), 0, &mut gc);
             if width + gc.data.width as u32 > sx {
                 break;
             }
@@ -1564,7 +1611,7 @@ unsafe fn grid_reflow_join(
             at += 1;
 
             // Join as much more as possible onto current line
-            from = (*gd).linedata.add(line as usize);
+            from = grid_line_ptr(gd, line);
             want = 1;
             while want < (*from).cellused as u32 {
                 grid_get_cell1(from, want, &mut gc);
@@ -1603,9 +1650,9 @@ unsafe fn grid_reflow_join(
 
         // Remove lines that were completely consumed
         for i in (yy + 1)..(yy + 1 + lines) {
-            free((*(*gd).linedata.add(i as usize)).celldata.cast());
-            free((*(*gd).linedata.add(i as usize)).extddata.cast());
-            grid_reflow_dead((*gd).linedata.add(i as usize));
+            free((*grid_line_ptr(gd, i)).celldata.cast());
+            free((*grid_line_ptr(gd, i)).extddata.cast());
+            grid_reflow_dead(grid_line_ptr(gd, i));
         }
 
         // Adjust scroll position
@@ -1620,7 +1667,7 @@ unsafe fn grid_reflow_join(
 /// Split this line into several new ones
 unsafe fn grid_reflow_split(target: *mut grid, gd: *mut grid, sx: u32, yy: u32, at: u32) {
     unsafe {
-        let gl = (*gd).linedata.add(yy as usize);
+        let gl = grid_line_ptr(gd, yy);
         let mut gc = zeroed();
         let used = (*gl).cellused as u32;
         let flags = (*gl).flags;
@@ -1652,7 +1699,7 @@ unsafe fn grid_reflow_split(target: *mut grid, gd: *mut grid, sx: u32, yy: u32, 
         for i in at..used {
             grid_get_cell1(gl, i, &raw mut gc);
             if width + gc.data.width as u32 > sx {
-                (*(*target).linedata.add(line as usize)).flags |= grid_line_flag::WRAPPED;
+                (*grid_line_ptr(target, line)).flags |= grid_line_flag::WRAPPED;
 
                 line += 1;
                 width = 0;
@@ -1663,7 +1710,7 @@ unsafe fn grid_reflow_split(target: *mut grid, gd: *mut grid, sx: u32, yy: u32, 
             xx += 1;
         }
         if flags.intersects(grid_line_flag::WRAPPED) {
-            (*(*target).linedata.add(line as usize)).flags |= grid_line_flag::WRAPPED;
+            (*grid_line_ptr(target, line)).flags |= grid_line_flag::WRAPPED;
         }
 
         // Move remainder of original line
@@ -1694,7 +1741,7 @@ pub unsafe fn grid_reflow(gd: *mut grid, sx: u32) {
 
         // Loop over each source line
         for yy in 0..((*gd).hsize + (*gd).sy) {
-            let gl = (*gd).linedata.add(yy as usize);
+            let gl = grid_line_ptr(gd, yy);
             if (*gl).flags.intersects(grid_line_flag::DEAD) {
                 continue;
             }
@@ -1750,9 +1797,8 @@ pub unsafe fn grid_reflow(gd: *mut grid, sx: u32) {
         if (*gd).hscrolled > (*gd).hsize {
             (*gd).hscrolled = (*gd).hsize;
         }
-        free((*gd).linedata.cast());
-        (*gd).linedata = (*target).linedata;
-        free(target.cast());
+        (*gd).linedata = std::mem::take(&mut (*target).linedata);
+        drop(Box::from_raw(target));
         (*gd).scroll_generation = (*gd).scroll_generation.wrapping_add(1);
     }
 }
@@ -1764,18 +1810,18 @@ pub unsafe fn grid_wrap_position(gd: *mut grid, px: u32, py: u32, wx: *mut u32, 
         let mut ay = 0;
 
         for yy in 0..py {
-            if (*(*gd).linedata.add(yy as usize))
+            if (*grid_line_ptr(gd, yy))
                 .flags
                 .intersects(grid_line_flag::WRAPPED)
             {
-                ax += (*(*gd).linedata.add(yy as usize)).cellused as u32;
+                ax += (*grid_line_ptr(gd, yy)).cellused as u32;
             } else {
                 ax = 0;
                 ay += 1;
             }
         }
 
-        if px >= (*(*gd).linedata.add(py as usize)).cellused as u32 {
+        if px >= (*grid_line_ptr(gd, py)).cellused as u32 {
             ax = u32::MAX;
         } else {
             ax += px;
@@ -1802,7 +1848,7 @@ pub unsafe fn grid_unwrap_position(
             if ay == wy {
                 break;
             }
-            if !(*(*gd).linedata.add(yy as usize))
+            if !(*grid_line_ptr(gd, yy))
                 .flags
                 .intersects(grid_line_flag::WRAPPED)
             {
@@ -1815,22 +1861,22 @@ pub unsafe fn grid_unwrap_position(
         // Walk forwards until we find end or line now containing wx
         if wx == u32::MAX {
             while yy < ey
-                && (*(*gd).linedata.add(yy as usize))
+                && (*grid_line_ptr(gd, yy))
                     .flags
                     .intersects(grid_line_flag::WRAPPED)
             {
                 yy += 1;
             }
-            wx = (*(*gd).linedata.add(yy as usize)).cellused as u32;
+            wx = (*grid_line_ptr(gd, yy)).cellused as u32;
         } else {
-            while (*(*gd).linedata.add(yy as usize))
+            while (*grid_line_ptr(gd, yy))
                 .flags
                 .intersects(grid_line_flag::WRAPPED)
             {
-                if wx < (*(*gd).linedata.add(yy as usize)).cellused as u32 {
+                if wx < (*grid_line_ptr(gd, yy)).cellused as u32 {
                     break;
                 }
-                wx -= (*(*gd).linedata.add(yy as usize)).cellused as u32;
+                wx -= (*grid_line_ptr(gd, yy)).cellused as u32;
                 yy += 1;
             }
         }
@@ -2092,8 +2138,8 @@ mod tests {
             memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
             utf8_set(&mut gc.data, b'a');
             grid_set_cell(gd, 0, 0, &gc);
-            (*(*gd).linedata.add(0)).flags |= grid_line_flag::WRAPPED;
-            (*(*gd).linedata.add(1)).flags |= grid_line_flag::WRAPPED;
+            (*grid_get_line(gd, 0)).flags |= grid_line_flag::WRAPPED;
+            (*grid_get_line(gd, 1)).flags |= grid_line_flag::WRAPPED;
 
             grid_reflow(gd, 20);
 
@@ -2101,7 +2147,7 @@ mod tests {
         }
     }
 
-    /// Trimming the history clears the entries that the moved lines leave behind.
+    /// Trimming the history leaves no entry behind: the line array has only the lines that stay.
     #[test]
     fn trim_history_clears_the_vacated_lines() {
         // SAFETY: the grid is created and destroyed here; every index used is
@@ -2122,11 +2168,172 @@ mod tests {
             grid_trim_history(gd, 3);
             (*gd).hsize -= 3;
 
-            for y in total - 3..total {
-                let line = (*gd).linedata.add(y as usize);
-                assert!((*line).celldata.is_null(), "line {y} keeps stale cells");
+            assert_eq!((*gd).linedata.len(), (total - 3) as usize);
+            for y in 0..total - 3 {
+                let line = grid_get_line(gd, y);
+                assert!(!(*line).celldata.is_null(), "line {y} lost its cells");
             }
             grid_destroy(gd);
+        }
+    }
+
+    /// A grid of `history` lines of history and `sy` lines on the screen. The first cell of line
+    /// `y` is the letter `a + y`, and the lines in `wrapped` have the flag WRAPPED.
+    unsafe fn lettered_grid(sy: u32, history: u32, wrapped: &[u32]) -> *mut grid {
+        // SAFETY: the grid is made here; every index used is inside its hsize + sy lines.
+        unsafe { lettered_grid_at(sy, history, wrapped, 0) }
+    }
+
+    /// The same as `lettered_grid`, with the lines of the deque moved `start` places round
+    /// before the letters are set, so that the lines are in two parts of the deque.
+    unsafe fn lettered_grid_at(sy: u32, history: u32, wrapped: &[u32], start: u32) -> *mut grid {
+        // SAFETY: the grid is made here; every index used is inside its hsize + sy lines.
+        unsafe {
+            let gd = grid_create(5, sy, 100);
+            for _ in 0..history {
+                grid_scroll_history(gd, 8);
+            }
+            for _ in 0..start {
+                let line = (*gd).linedata.pop_front().unwrap();
+                (*gd).linedata.push_back(line);
+            }
+            let mut gc: grid_cell = zeroed();
+            memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
+            for y in 0..(*gd).hsize + (*gd).sy {
+                utf8_set(&mut gc.data, b'a' + y as u8);
+                grid_set_cell(gd, 0, y, &gc);
+            }
+            for &y in wrapped {
+                (*grid_get_line(gd, y)).flags |= grid_line_flag::WRAPPED;
+            }
+            gd
+        }
+    }
+
+    /// The lines of the grid in order: the letter of the first cell (`_` for a line that is empty)
+    /// and `w` if the line is WRAPPED.
+    unsafe fn line_letters(gd: *mut grid) -> String {
+        // SAFETY: the caller gives a valid grid; every index used is inside its hsize + sy lines.
+        unsafe {
+            let mut out = Vec::new();
+            for y in 0..(*gd).hsize + (*gd).sy {
+                let mut gc: grid_cell = zeroed();
+                grid_get_cell(gd, 0, y, &raw mut gc);
+                let mut line = match gc.data.data[0] {
+                    b' ' => "_".to_string(),
+                    c => (c as char).to_string(),
+                };
+                if (*grid_get_line(gd, y))
+                    .flags
+                    .intersects(grid_line_flag::WRAPPED)
+                {
+                    line.push('w');
+                }
+                out.push(line);
+            }
+            out.join(" ")
+        }
+    }
+
+    /// A region that scrolls up in a grid with history moves its first line to the end of the
+    /// history, shifts the rest of the region up and clears the last line of the region. The lines
+    /// above and below the region and the history keep their order and flags.
+    #[test]
+    fn scroll_history_region_moves_the_first_line_into_history() {
+        // SAFETY: the grids are made and destroyed here; the indexes are inside the grid.
+        unsafe {
+            // Lines a to h; a and b are history; the screen is c to h; the region is d to g.
+            let gd = lettered_grid(6, 2, &[1, 3, 5]);
+            assert_eq!(line_letters(gd), "a bw c dw e fw g h");
+            grid_scroll_history_region(gd, 3, 6, 8);
+            assert_eq!((*gd).hsize, 3);
+            assert_eq!(line_letters(gd), "a bw dw c e fw g _ h");
+            assert_eq!((*gd).hscrolled, 3);
+            grid_destroy(gd);
+
+            // A region of one line at the top of the screen, and a region down to the last line.
+            let gd = lettered_grid(4, 1, &[]);
+            grid_scroll_history_region(gd, 1, 1, 8);
+            assert_eq!(line_letters(gd), "a b _ c d e");
+            grid_scroll_history_region(gd, 3, 5, 8);
+            assert_eq!(line_letters(gd), "a b c _ d e _");
+            grid_destroy(gd);
+
+            // A region that starts lower on the screen.
+            let gd = lettered_grid(6, 2, &[]);
+            grid_scroll_history_region(gd, 5, 6, 8);
+            assert_eq!(line_letters(gd), "a b f c d e g _ h");
+            grid_destroy(gd);
+        }
+    }
+
+    /// Moving lines frees the lines that the move replaces, moves the lines, empties the lines
+    /// that the move leaves, and clears the flag WRAPPED of the line above each end of the move.
+    #[test]
+    fn move_lines_gives_the_same_lines_for_every_overlap() {
+        // SAFETY: the grids are made and destroyed here; the indexes are inside the grid.
+        unsafe {
+            let all: Vec<u32> = (0..8).collect();
+
+            // Up, with the ranges overlapping.
+            let gd = lettered_grid(8, 0, &all);
+            grid_move_lines(gd, 2, 3, 4, 8);
+            assert_eq!(line_letters(gd), "aw b dw ew fw gw _ hw");
+            grid_destroy(gd);
+
+            // Down, with the ranges overlapping.
+            let gd = lettered_grid(8, 0, &all);
+            grid_move_lines(gd, 3, 2, 4, 8);
+            assert_eq!(line_letters(gd), "aw b _ c dw ew fw hw");
+            grid_destroy(gd);
+
+            // The ranges do not overlap.
+            let gd = lettered_grid(8, 0, &all);
+            grid_move_lines(gd, 5, 1, 2, 8);
+            assert_eq!(line_letters(gd), "a _ _ dw e bw cw hw");
+            grid_destroy(gd);
+
+            // The same, with a history above the screen.
+            let gd = lettered_grid(6, 2, &all);
+            grid_move_lines(gd, 5, 3, 3, 8);
+            assert_eq!(line_letters(gd), "aw bw c _ _ dw e fw");
+            grid_destroy(gd);
+
+            // Nothing to do.
+            let gd = lettered_grid(4, 0, &[0, 1, 2, 3]);
+            grid_move_lines(gd, 1, 1, 2, 8);
+            grid_move_lines(gd, 1, 2, 0, 8);
+            assert_eq!(line_letters(gd), "aw bw cw dw");
+            grid_destroy(gd);
+        }
+    }
+
+    /// The lines of a grid can be in two parts of the deque, and a move of all the lines can rotate
+    /// the deque: the result does not depend on where the deque starts.
+    #[test]
+    fn move_lines_does_not_depend_on_where_the_deque_starts() {
+        // SAFETY: the grids are made and destroyed here; the indexes are inside the grid.
+        unsafe {
+            let all: Vec<u32> = (0..8).collect();
+            let moves: [(u32, u32, u32, &str); 5] = [
+                (2, 3, 4, "aw b dw ew fw gw _ hw"),
+                (3, 2, 4, "aw b _ c dw ew fw hw"),
+                (5, 1, 2, "a _ _ dw e bw cw hw"),
+                (0, 1, 7, "bw cw dw ew fw gw hw _"),
+                (1, 0, 7, "_ a bw cw dw ew fw gw"),
+            ];
+            for start in 0..8 {
+                for (dy, py, ny, expected) in moves {
+                    let gd = lettered_grid_at(8, 0, &all, start);
+                    grid_move_lines(gd, dy, py, ny, 8);
+                    assert_eq!(
+                        line_letters(gd),
+                        expected,
+                        "start {start}, move {dy} {py} {ny}"
+                    );
+                    grid_destroy(gd);
+                }
+            }
         }
     }
 
@@ -2137,7 +2344,7 @@ mod tests {
         // SAFETY: the grid is created and destroyed here; the cells used are inside its line.
         unsafe {
             let gd = grid_create(10, 2, 0);
-            let gl = (*gd).linedata;
+            let gl = grid_get_line(gd, 0);
             let rgb = COLOUR_FLAG_RGB as u32 | 0x102030;
             let mut gc: grid_cell = zeroed();
 

@@ -142,7 +142,7 @@ use std::{
     borrow::Cow,
     cell::RefCell,
     cmp,
-    collections::LinkedList,
+    collections::{LinkedList, VecDeque},
     ffi::{
         CStr, CString, c_int, c_long, c_longlong, c_short, c_uchar, c_uint, c_ulonglong, c_void,
     },
@@ -956,6 +956,22 @@ struct grid_line {
     flags: grid_line_flag,
 }
 
+impl Default for grid_line {
+    /// An empty line: all bytes zero, as a line that was just cleared.
+    fn default() -> Self {
+        Self {
+            celldata: null_mut(),
+            extddata: null_mut(),
+            cellused: 0,
+            cellsize: 0,
+            extdsize: 0,
+            time: 0,
+            osc133_data: osc133_data::default(),
+            flags: grid_line_flag::empty(),
+        }
+    }
+}
+
 const GRID_HISTORY: i32 = 0x1; // scroll lines into history
 
 /// Entire grid of cells.
@@ -977,7 +993,8 @@ struct grid {
     scroll_collected: u32,
     scroll_generation: u32,
 
-    linedata: *mut grid_line,
+    /// The lines: the history, then the screen. The length is always `hsize + sy`.
+    linedata: VecDeque<grid_line>,
 }
 
 /// Virtual cursor in a grid.
