@@ -852,6 +852,7 @@ impl grid_cell {
 }
 
 /// Grid extended cell entry.
+#[derive(Copy, Clone, Default)]
 #[repr(C, packed)]
 struct grid_extd_entry {
     data: utf8_char,
@@ -938,38 +939,6 @@ struct osc133_data {
     out_start_col: u16,
     out_end_col: u16,
     exit_status: u8,
-}
-
-/// Grid line.
-#[repr(C)]
-struct grid_line {
-    celldata: *mut grid_cell_entry,
-    extddata: *mut grid_extd_entry,
-
-    cellused: u16,
-    cellsize: u16,
-    extdsize: u32,
-
-    /// Seconds since the server start plus one; 0 is no time (see `grid_line_time`).
-    time: u32,
-    osc133_data: osc133_data,
-    flags: grid_line_flag,
-}
-
-impl Default for grid_line {
-    /// An empty line: all bytes zero, as a line that was just cleared.
-    fn default() -> Self {
-        Self {
-            celldata: null_mut(),
-            extddata: null_mut(),
-            cellused: 0,
-            cellsize: 0,
-            extdsize: 0,
-            time: 0,
-            osc133_data: osc133_data::default(),
-            flags: grid_line_flag::empty(),
-        }
-    }
 }
 
 const GRID_HISTORY: i32 = 0x1; // scroll lines into history

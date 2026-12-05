@@ -4653,32 +4653,33 @@ pub unsafe fn window_copy_cellstring(
     allocated: *mut i32,
 ) -> *mut u8 {
     unsafe {
-        // struct grid_cell_entry *gce;
-
-        if px >= (*gl).cellsize as u32 {
+        let Some(gce) = (*gl).cell_entry(px) else {
             *size = 1;
             *allocated = 0;
             return c!(" ") as *mut u8; // TODO think of a better type-safe way to represent returning a MaybeAllocated type
-        }
-
-        let gce = (*gl).celldata.add(px as usize);
-        if (*gce).flags.intersects(grid_flag::PADDING) {
+        };
+        if gce.flags.intersects(grid_flag::PADDING) {
             *size = 0;
             *allocated = 0;
             return null_mut();
         }
-        if !(*gce).flags.intersects(grid_flag::EXTENDED) {
+        if !gce.flags.intersects(grid_flag::EXTENDED) {
             *size = 1;
             *allocated = 0;
-            return (*gce).data_ptr();
+            return gce.data_ptr();
         }
-        if (*gce).flags.intersects(grid_flag::TAB) {
+        if gce.flags.intersects(grid_flag::TAB) {
             *size = 1;
             *allocated = 0;
             return c!("\t") as *mut u8;
         }
 
-        let ud = utf8_to_data((*(*gl).extddata.add((*gce).offset() as usize)).data);
+        let offset = gce.offset();
+        let ud = match (*gl).extd_data(offset) {
+            Some(uc) => utf8_to_data(uc),
+            // C reads outside the extended data here.
+            None => utf8_data::default(),
+        };
         if ud.size == 0 {
             *size = 0;
             *allocated = 0;

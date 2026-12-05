@@ -2938,8 +2938,6 @@ pub unsafe fn screen_write_cell(ctx: *mut screen_write_ctx, gc: *const grid_cell
         let gd = screen_grid(s);
         let ud = &raw const (*gc).data;
 
-        let gce: *mut grid_cell_entry;
-
         let mut tmp_gc: grid_cell = zeroed();
         let mut now_gc: grid_cell = zeroed();
         let mut ttyctx: tty_ctx = zeroed();
@@ -3016,19 +3014,17 @@ pub unsafe fn screen_write_cell(ctx: *mut screen_write_ctx, gc: *const grid_cell
         if skip {
             if (*s).cx >= (*gl).cellsize as u32 {
                 skip = grid_cells_equal(gc, &GRID_DEFAULT_CELL);
-            } else {
-                gce = (*gl).celldata.add((*s).cx as usize);
-                if (*gce).flags.intersects(grid_flag::EXTENDED)
-                    || (*gc).flags != (*gce).flags
-                    || (*gc).attr.bits() != (*gce).attr() as u16
-                    || (*gc).fg != (*gce).fg() as i32
-                    || (*gc).bg != (*gce).bg() as i32
+            } else if let Some(gce) = (*gl).cell_entry((*s).cx)
+                && (gce.flags.intersects(grid_flag::EXTENDED)
+                    || (*gc).flags != gce.flags
+                    || (*gc).attr.bits() != gce.attr() as u16
+                    || (*gc).fg != gce.fg() as i32
+                    || (*gc).bg != gce.bg() as i32
                     || (*gc).data.width != 1
                     || (*gc).data.size != 1
-                    || (*gce).data() != (*gc).data.data[0]
-                {
-                    skip = false;
-                }
+                    || gce.data() != (*gc).data.data[0])
+            {
+                skip = false;
             }
         }
 

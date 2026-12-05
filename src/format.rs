@@ -988,6 +988,11 @@ pub unsafe fn format_cb_current_path(ft: *mut format_tree) -> format_table_type 
     }
 }
 
+/// The size of a grid line in tmux 3.8. A line of retmux has more bytes, but the formats
+/// `history_bytes` and `history_all_bytes` count the size of C, so that their numbers stay the
+/// same.
+const C_GRID_LINE_SIZE: usize = 40;
+
 /// Callback for `history_bytes`.
 pub unsafe fn format_cb_history_bytes(ft: *mut format_tree) -> format_table_type {
     unsafe {
@@ -1003,9 +1008,9 @@ pub unsafe fn format_cb_history_bytes(ft: *mut format_tree) -> format_table_type
         for i in 0..((*gd).hsize + (*gd).sy) {
             let gl = grid_get_line(gd, i);
             size += (*gl).cellsize as usize * std::mem::size_of::<grid_cell_entry>();
-            size += (*gl).extdsize as usize * std::mem::size_of::<grid_extd_entry>();
+            size += (*gl).extdsize() as usize * std::mem::size_of::<grid_extd_entry>();
         }
-        size += ((*gd).hsize + (*gd).sy) as usize * std::mem::size_of::<grid_line>();
+        size += ((*gd).hsize + (*gd).sy) as usize * C_GRID_LINE_SIZE;
 
         format!("{size}").into()
     }
@@ -1028,13 +1033,13 @@ pub unsafe fn format_cb_history_all_bytes(ft: *mut format_tree) -> format_table_
         for i in 0..lines {
             let gl = grid_get_line(gd, i);
             cells += (*gl).cellsize as u32;
-            extended_cells += (*gl).extdsize;
+            extended_cells += (*gl).extdsize();
         }
 
         format!(
             "{},{},{},{},{},{}",
             lines,
-            lines as usize * std::mem::size_of::<grid_line>(),
+            lines as usize * C_GRID_LINE_SIZE,
             cells,
             cells as usize * std::mem::size_of::<grid_cell_entry>(),
             extended_cells,

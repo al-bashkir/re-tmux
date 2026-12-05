@@ -50,153 +50,280 @@ pub static GRID_CLEARED_CELL: grid_cell = grid_cell::new(
 pub const GRID_CLEARED_ENTRY: grid_cell_entry =
     grid_cell_entry::new(0, 8, 8, b' ', grid_flag::CLEARED);
 
-/// Store cell in entry.
-unsafe fn grid_store_cell(gce: *mut grid_cell_entry, gc: *const grid_cell, c: u8) {
-    unsafe {
-        (*gce).flags = (*gc).flags & !grid_flag::CLEARED;
+/// The entry of a new cell: all bytes zero.
+const GRID_ZERO_ENTRY: grid_cell_entry = grid_cell_entry::new(0, 0, 0, 0, grid_flag::empty());
 
-        (*gce).set_fg(((*gc).fg & 0xff) as u8);
-        if (*gc).fg & COLOUR_FLAG_256 != 0 {
-            (*gce).flags |= grid_flag::FG256;
+/// Grid line. The cells and the extended entries are owned by the line. The line is a few bytes
+/// longer than the line of C (56 bytes, not 40); the format `history_bytes` counts the size of
+/// C.
+pub struct grid_line {
+    /// The cells of the line. There are at least `cellsize` of them; reflow lowers `cellsize`
+    /// and keeps the array, so the ones after it are not in use.
+    cells: Box<[grid_cell_entry]>,
+    /// The extended entries; a cell with the flag EXTENDED has the offset of its entry.
+    extd: Box<[grid_extd_entry]>,
+
+    pub(crate) cellused: u16,
+    pub(crate) cellsize: u16,
+
+    /// Seconds since the server start plus one; 0 is no time (see `grid_line_time`).
+    pub(crate) time: u32,
+    pub(crate) osc133_data: osc133_data,
+    pub(crate) flags: grid_line_flag,
+}
+
+impl Default for grid_line {
+    /// An empty line, as a line that was just cleared.
+    fn default() -> Self {
+        Self {
+            cells: Box::default(),
+            extd: Box::default(),
+            cellused: 0,
+            cellsize: 0,
+            time: 0,
+            osc133_data: osc133_data::default(),
+            flags: grid_line_flag::empty(),
         }
-
-        (*gce).set_bg(((*gc).bg & 0xff) as u8);
-        if (*gc).bg & COLOUR_FLAG_256 != 0 {
-            (*gce).flags |= grid_flag::BG256;
-        }
-
-        (*gce).set_attr((*gc).attr.bits() as u8);
-        (*gce).set_data(c);
     }
 }
 
-/// Check if a cell should be an extended cell.
-unsafe fn grid_need_extended_cell(gce: *const grid_cell_entry, gc: *const grid_cell) -> bool {
-    unsafe {
-        if (*gce).flags.contains(grid_flag::EXTENDED) {
-            return true;
-        }
-        if (*gc).attr.bits() > 0xff {
-            return true;
-        }
-        if (*gc).data.size > 1 || (*gc).data.width > 1 {
-            return true;
-        }
-        if ((*gc).fg & (COLOUR_FLAG_RGB | COLOUR_FLAG_THEME) != 0)
-            || ((*gc).bg & (COLOUR_FLAG_RGB | COLOUR_FLAG_THEME) != 0)
-        {
-            return true;
-        }
-        if (*gc).us != 8 {
-            // only supports 256 or RGB
-            return true;
-        }
-        if (*gc).link != 0 {
-            return true;
-        }
-        if (*gc).flags.intersects(grid_flag::TAB) {
-            return true;
-        }
-        false
+impl grid_line {
+    /// The number of extended entries.
+    pub(crate) fn extdsize(&self) -> u32 {
+        self.extd.len() as u32
     }
-}
 
-/// Get an extended cell.
-unsafe fn grid_get_extended_cell(gl: *mut grid_line, gce: *mut grid_cell_entry, flags: grid_flag) {
-    unsafe {
-        let at = (*gl).extdsize + 1;
-
-        (*gl).extddata = xreallocarray_((*gl).extddata, at as usize).as_ptr();
-        (*gl).extdsize = at;
-
-        (*gce).set_offset(at - 1);
-        (*gce).flags = flags | grid_flag::EXTENDED;
+    /// The entry of the cell at `px`, if the cell is in use.
+    pub(crate) fn cell_entry(&mut self, px: u32) -> Option<&mut grid_cell_entry> {
+        self.cells[..self.cellsize as usize].get_mut(px as usize)
     }
-}
 
-/// Set cell as extended.
-unsafe fn grid_extended_cell(
-    gl: *mut grid_line,
-    gce: *mut grid_cell_entry,
-    gc: *const grid_cell,
-) -> *mut grid_extd_entry {
-    unsafe {
-        let flags = (*gc).flags & !grid_flag::CLEARED;
+    /// The character of the extended entry with this offset.
+    pub(crate) fn extd_data(&self, offset: u32) -> Option<utf8_char> {
+        self.extd.get(offset as usize).map(|gee| gee.data)
+    }
 
-        if !(*gce).flags.contains(grid_flag::EXTENDED) {
-            grid_get_extended_cell(gl, gce, flags);
-        } else if (*gce).offset() >= (*gl).extdsize {
+    /// Add an extended entry for the cell at `px`.
+    fn get_extended_cell(&mut self, px: usize, flags: grid_flag) {
+        let at = self.extdsize() + 1;
+
+        // One allocation, as realloc of C: the new entry is set by the caller.
+        let mut extd = std::mem::take(&mut self.extd).into_vec();
+        extd.reserve_exact(1);
+        extd.push(grid_extd_entry::default());
+        self.extd = extd.into_boxed_slice();
+
+        let gce = &mut self.cells[px];
+        gce.set_offset(at - 1);
+        gce.flags = flags | grid_flag::EXTENDED;
+    }
+
+    /// Set the cell at `px` as extended.
+    fn extended_cell(&mut self, px: usize, gc: &grid_cell) -> &mut grid_extd_entry {
+        let flags = gc.flags & !grid_flag::CLEARED;
+
+        if !self.cells[px].flags.contains(grid_flag::EXTENDED) {
+            self.get_extended_cell(px, flags);
+        } else if self.cells[px].offset() >= self.extdsize() {
             fatalx("offset too big");
         }
-        (*gl).flags |= grid_line_flag::EXTENDED;
-        if (*gc).link != 0 {
-            (*gl).flags |= grid_line_flag::HYPERLINK;
+        self.flags |= grid_line_flag::EXTENDED;
+        if gc.link != 0 {
+            self.flags |= grid_line_flag::HYPERLINK;
         }
 
-        let uc = if (*gc).flags.intersects(grid_flag::TAB) {
-            (*gc).data.width as utf8_char
+        let uc = if gc.flags.intersects(grid_flag::TAB) {
+            gc.data.width as utf8_char
         } else {
-            utf8_from_data(&(*gc).data).1
+            utf8_from_data(&gc.data).1
         };
 
-        let gee = &mut *(*gl).extddata.offset((*gce).offset() as isize);
+        let offset = self.cells[px].offset() as usize;
+        let gee = &mut self.extd[offset];
         gee.data = uc;
-        gee.attr = (*gc).attr.bits();
+        gee.attr = gc.attr.bits();
         gee.flags = flags.bits();
-        gee.fg = (*gc).fg;
-        gee.bg = (*gc).bg;
-        gee.us = (*gc).us;
-        gee.link = (*gc).link;
+        gee.fg = gc.fg;
+        gee.bg = gc.bg;
+        gee.us = gc.us;
+        gee.link = gc.link;
         gee
     }
-}
 
-/// Free up unused extended cells.
-unsafe fn grid_compact_line(gl: *mut grid_line) {
-    unsafe {
-        let mut new_extdsize = 0u32;
-
-        if (*gl).extdsize == 0 {
+    /// Free up unused extended cells.
+    fn compact(&mut self) {
+        if self.extd.is_empty() {
             return;
         }
 
         // Count extended cells
-        for px in 0..(*gl).cellsize {
-            let gce = &raw mut *(*gl).celldata.add(px as usize);
-            if (*gce).flags.contains(grid_flag::EXTENDED) {
-                new_extdsize += 1;
-            }
-        }
+        let used = &mut self.cells[..self.cellsize as usize];
+        let new_extdsize = used
+            .iter()
+            .filter(|gce| gce.flags.contains(grid_flag::EXTENDED))
+            .count();
 
         if new_extdsize == 0 {
-            free_((*gl).extddata);
-            (*gl).extddata = null_mut();
-            (*gl).extdsize = 0;
+            self.extd = Box::default();
             return;
         }
 
         // Allocate new array
-        let new_extddata: *mut grid_extd_entry =
-            xreallocarray_(null_mut(), new_extdsize as usize).as_ptr();
-
-        let mut idx = 0;
-        for px in 0..(*gl).cellsize {
-            let gce = (*gl).celldata.add(px as usize);
-            if (*gce).flags.contains(grid_flag::EXTENDED) {
-                let gee = (*gl).extddata.add((*gce).offset() as usize);
-                std::ptr::copy_nonoverlapping(
-                    gee as *const grid_extd_entry,
-                    new_extddata.add(idx as usize),
-                    1,
-                );
-                (*gce).set_offset(idx);
-                idx += 1;
+        let mut new_extd = Vec::with_capacity(new_extdsize);
+        for gce in used {
+            if gce.flags.contains(grid_flag::EXTENDED) {
+                new_extd.push(self.extd[gce.offset() as usize]);
+                gce.set_offset(new_extd.len() as u32 - 1);
             }
         }
+        self.extd = new_extd.into_boxed_slice();
+    }
 
-        free_((*gl).extddata);
-        (*gl).extddata = new_extddata;
-        (*gl).extdsize = new_extdsize;
+    /// Make room for `sx` cells. The new entries are zero: `clear_cell` looks at the old entry.
+    /// The cells after `cellsize` are not in use and are zero too (reflow does not reallocate
+    /// when it lowers `cellsize`).
+    fn grow_cells(&mut self, sx: usize) {
+        // One allocation, as realloc of C.
+        let mut cells = std::mem::take(&mut self.cells).into_vec();
+        cells.truncate(self.cellsize as usize);
+        cells.reserve_exact(sx.saturating_sub(cells.len()));
+        cells.resize(sx, GRID_ZERO_ENTRY);
+        self.cells = cells.into_boxed_slice();
+    }
+
+    /// Copy of the line for another grid: only the cells that are in use are copied.
+    fn duplicate(&self) -> grid_line {
+        grid_line {
+            cells: self.cells[..self.cellsize as usize].into(),
+            extd: self.extd.clone(),
+            cellused: self.cellused,
+            cellsize: self.cellsize,
+            time: self.time,
+            osc133_data: self.osc133_data,
+            flags: self.flags,
+        }
+    }
+
+    /// Store a cell with the data byte `c` in the entry at `px`.
+    fn store_cell(&mut self, px: usize, gc: &grid_cell, c: u8) {
+        let gce = &mut self.cells[px];
+        gce.flags = gc.flags & !grid_flag::CLEARED;
+
+        gce.set_fg((gc.fg & 0xff) as u8);
+        if gc.fg & COLOUR_FLAG_256 != 0 {
+            gce.flags |= grid_flag::FG256;
+        }
+
+        gce.set_bg((gc.bg & 0xff) as u8);
+        if gc.bg & COLOUR_FLAG_256 != 0 {
+            gce.flags |= grid_flag::BG256;
+        }
+
+        gce.set_attr(gc.attr.bits() as u8);
+        gce.set_data(c);
+    }
+
+    /// Check if the cell at `px` should be an extended cell for this cell.
+    fn need_extended_cell(&self, px: usize, gc: &grid_cell) -> bool {
+        if self.cells[px].flags.contains(grid_flag::EXTENDED) {
+            return true;
+        }
+        if gc.attr.bits() > 0xff {
+            return true;
+        }
+        if gc.data.size > 1 || gc.data.width > 1 {
+            return true;
+        }
+        if (gc.fg & (COLOUR_FLAG_RGB | COLOUR_FLAG_THEME) != 0)
+            || (gc.bg & (COLOUR_FLAG_RGB | COLOUR_FLAG_THEME) != 0)
+        {
+            return true;
+        }
+        if gc.us != 8 {
+            // only supports 256 or RGB
+            return true;
+        }
+        if gc.link != 0 {
+            return true;
+        }
+        if gc.flags.intersects(grid_flag::TAB) {
+            return true;
+        }
+        false
+    }
+
+    /// Copy default into the cell at `px`.
+    fn clear_cell(&mut self, px: usize, bg: c_uint, moved: bool) {
+        let gce = &mut self.cells[px];
+        let old_offset = gce.offset();
+        let had_extd = gce.flags.intersects(grid_flag::EXTENDED);
+
+        *gce = GRID_CLEARED_ENTRY;
+        if !moved && had_extd && old_offset < self.extdsize() {
+            // Reuse the extended entry, so that cells which are cleared again and again do not
+            // use more and more of them (they are only compacted when scrolled off screen). Not
+            // for a cell that was moved: its extended entry is in use by the cell it moved to.
+            self.cells[px].flags |= grid_flag::EXTENDED;
+            self.cells[px].set_offset(old_offset);
+            let gee = self.extended_cell(px, &GRID_CLEARED_CELL);
+            if bg != 8 {
+                gee.bg = bg as i32;
+            }
+        } else if bg != 8 {
+            if (bg & (COLOUR_FLAG_RGB | COLOUR_FLAG_THEME) as u32) != 0 {
+                let flags = self.cells[px].flags;
+                self.get_extended_cell(px, flags);
+                let gee = self.extended_cell(px, &GRID_CLEARED_CELL);
+                gee.bg = bg as i32;
+            } else {
+                if (bg & COLOUR_FLAG_256 as u32) != 0 {
+                    self.cells[px].flags |= grid_flag::BG256;
+                }
+                self.cells[px].set_bg(bg as c_uchar);
+            }
+        }
+    }
+
+    /// Get the cell at `px` (the cell must be in the array).
+    fn get_cell1(&self, px: c_uint) -> grid_cell {
+        let gce = &self.cells[px as usize];
+        let mut gc = GRID_DEFAULT_CELL;
+
+        if gce.flags.contains(grid_flag::EXTENDED) {
+            let Some(gee) = self.extd.get(gce.offset() as usize) else {
+                return gc;
+            };
+            // The bits were stored from valid flags and attributes, so no bit is lost.
+            gc.flags = grid_flag::from_bits_retain(gee.flags);
+            gc.attr = grid_attr::from_bits_retain(gee.attr);
+            gc.fg = gee.fg;
+            gc.bg = gee.bg;
+            gc.us = gee.us;
+            gc.link = gee.link;
+
+            if gc.flags.intersects(grid_flag::TAB) {
+                // SAFETY: gc is a local value.
+                unsafe { grid_set_tab(&mut gc, gee.data) };
+            } else {
+                gc.data = utf8_to_data(gee.data);
+            }
+            return gc;
+        }
+
+        gc.flags = gce.flags & !(grid_flag::FG256 | grid_flag::BG256);
+        gc.attr = grid_attr::from_bits_retain(gce.attr() as u16);
+        gc.fg = gce.fg() as i32;
+        if gce.flags.contains(grid_flag::FG256) {
+            gc.fg |= COLOUR_FLAG_256;
+        }
+        gc.bg = gce.bg() as i32;
+        if gce.flags.contains(grid_flag::BG256) {
+            gc.bg |= COLOUR_FLAG_256;
+        }
+        gc.us = 8;
+        utf8_set(&mut gc.data, gce.data());
+        gc.link = 0;
+        gc
     }
 }
 
@@ -234,7 +361,7 @@ unsafe fn grid_line_set_time(gl: *mut grid_line) {
     }
 }
 
-/// Adjust number of lines. The lines that are cut off are not freed, and new lines are empty.
+/// Adjust number of lines. The lines that are cut off are dropped, and new lines are empty.
 pub unsafe fn grid_adjust_lines(gd: *mut grid, lines: c_uint) {
     unsafe {
         (*gd)
@@ -246,34 +373,7 @@ pub unsafe fn grid_adjust_lines(gd: *mut grid, lines: c_uint) {
 /// Copy default into a cell.
 unsafe fn grid_clear_cell(gd: *mut grid, px: c_uint, py: c_uint, bg: c_uint, moved: bool) {
     unsafe {
-        let gl = grid_line_ptr(gd, py);
-        let gce = (*gl).celldata.add(px as usize);
-        let old_offset = (*gce).offset();
-        let had_extd = (*gce).flags.intersects(grid_flag::EXTENDED);
-
-        *gce = GRID_CLEARED_ENTRY;
-        if !moved && had_extd && old_offset < (*gl).extdsize {
-            // Reuse the extended entry, so that cells which are cleared again and again do not
-            // use more and more of them (they are only compacted when scrolled off screen). Not
-            // for a cell that was moved: its extended entry is in use by the cell it moved to.
-            (*gce).flags |= grid_flag::EXTENDED;
-            (*gce).set_offset(old_offset);
-            let gee = grid_extended_cell(gl, gce, &raw const GRID_CLEARED_CELL);
-            if bg != 8 {
-                (*gee).bg = bg as i32;
-            }
-        } else if bg != 8 {
-            if (bg & (COLOUR_FLAG_RGB | COLOUR_FLAG_THEME) as u32) != 0 {
-                grid_get_extended_cell(gl, gce, (*gce).flags);
-                let gee = grid_extended_cell(gl, gce, &raw const GRID_CLEARED_CELL);
-                (*gee).bg = bg as i32;
-            } else {
-                if (bg & COLOUR_FLAG_256 as u32) != 0 {
-                    (*gce).flags |= grid_flag::BG256;
-                }
-                (*gce).set_bg(bg as c_uchar);
-            }
-        }
+        (*grid_line_ptr(gd, py)).clear_cell(px as usize, bg, moved);
     }
 }
 
@@ -342,23 +442,10 @@ pub unsafe fn grid_set_tab(gc: *mut grid_cell, width: u32) {
     }
 }
 
-/// Free one line.
+/// Free one line: the line is empty after it.
 unsafe fn grid_free_line(gd: *mut grid, py: c_uint) {
     unsafe {
-        let gl = grid_line_ptr(gd, py);
-        free_((*gl).celldata);
-        free_((*gl).extddata);
-        // The whole line is cleared, not only the pointers: a stale cellsize would be read as cells.
-        std::ptr::write_bytes(gl, 0, 1);
-    }
-}
-
-/// Free several lines.
-pub unsafe fn grid_free_lines(gd: *mut grid, py: c_uint, ny: c_uint) {
-    unsafe {
-        for yy in py..(py + ny) {
-            grid_free_line(gd, yy);
-        }
+        *grid_line_ptr(gd, py) = grid_line::default();
     }
 }
 
@@ -383,7 +470,6 @@ pub fn grid_create(sx: u32, sy: u32, hlimit: u32) -> *mut grid {
 /// Destroy grid.
 pub unsafe fn grid_destroy(gd: *mut grid) {
     unsafe {
-        grid_free_lines(gd, 0, (*gd).hsize + (*gd).sy);
         drop(Box::from_raw(gd));
     }
 }
@@ -436,10 +522,9 @@ pub unsafe fn grid_compare(ga: *mut grid, gb: *mut grid) -> c_int {
     }
 }
 
-/// Trim lines from the history.
+/// Trim lines from the history: the oldest `ny` lines are freed.
 unsafe fn grid_trim_history(gd: *mut grid, ny: c_uint) {
     unsafe {
-        grid_free_lines(gd, 0, ny);
         (*gd).linedata.drain(..ny as usize);
     }
 }
@@ -496,9 +581,6 @@ pub unsafe fn grid_remove_history(gd: *mut grid, ny: c_uint) {
             return;
         }
         let start = (*gd).hsize + (*gd).sy - ny;
-        for yy in 0..ny {
-            grid_free_line(gd, start + yy);
-        }
         (*gd).linedata.truncate(start as usize);
         (*gd).hsize -= ny;
     }
@@ -514,7 +596,7 @@ pub unsafe fn grid_scroll_history(gd: *mut grid, bg: c_uint) {
         grid_empty_line(gd, yy, bg);
 
         (*gd).hscrolled += 1;
-        grid_compact_line(grid_line_ptr(gd, (*gd).hsize));
+        (*grid_line_ptr(gd, (*gd).hsize)).compact();
         grid_line_set_time(grid_line_ptr(gd, (*gd).hsize));
         (*gd).hsize += 1;
         (*gd).scroll_added = (*gd).scroll_added.wrapping_add(1);
@@ -575,19 +657,12 @@ unsafe fn grid_expand_line(gd: *mut grid, py: c_uint, mut sx: c_uint, bg: c_uint
             sx = (*gd).sx;
         }
 
-        // The new entries must be zero: grid_clear_cell looks at the old entry. Not
-        // recallocarray: the stored size may have changed during reflow so may not match.
-        (*gl).celldata = xreallocarray_((*gl).celldata, sx as usize).as_ptr();
-        if ((*gl).cellsize as u32) < sx {
-            std::ptr::write_bytes(
-                (*gl).celldata.add((*gl).cellsize as usize),
-                0,
-                (sx - (*gl).cellsize as u32) as usize,
-            );
-        }
+        // The new entries must be zero: clear_cell looks at the old entry. The stored size may
+        // have changed during reflow, so the old array may be longer than `cellsize`.
+        (*gl).grow_cells(sx as usize);
 
         for xx in (*gl).cellsize as u32..sx {
-            grid_clear_cell(gd, xx, py, bg, false);
+            (*gl).clear_cell(xx as usize, bg, false);
         }
         (*gl).cellsize = sx as u16;
     }
@@ -596,7 +671,7 @@ unsafe fn grid_expand_line(gd: *mut grid, py: c_uint, mut sx: c_uint, bg: c_uint
 /// Empty a line and set background colour if needed.
 pub unsafe fn grid_empty_line(gd: *mut grid, py: c_uint, bg: c_uint) {
     unsafe {
-        grid_line_ptr(gd, py).write(grid_line::default());
+        *grid_line_ptr(gd, py) = grid_line::default();
         if !COLOUR_DEFAULT(bg as i32) {
             grid_expand_line(gd, py, (*gd).sx, bg);
         }
@@ -613,49 +688,6 @@ pub unsafe fn grid_peek_line(gd: *mut grid, py: c_uint) -> *mut grid_line {
     }
 }
 
-/// Get cell from line.
-unsafe fn grid_get_cell1(gl: *mut grid_line, px: c_uint, gc: *mut grid_cell) {
-    unsafe {
-        let gce = (*gl).celldata.add(px as usize);
-
-        if (*gce).flags.contains(grid_flag::EXTENDED) {
-            if (*gce).offset() >= (*gl).extdsize {
-                std::ptr::copy(&GRID_DEFAULT_CELL, gc, 1);
-            } else {
-                let gee = (*gl).extddata.add((*gce).offset() as usize);
-                // The bits were stored from valid flags and attributes, so no bit is lost.
-                (*gc).flags = grid_flag::from_bits_retain((*gee).flags);
-                (*gc).attr = grid_attr::from_bits_retain((*gee).attr);
-                (*gc).fg = (*gee).fg;
-                (*gc).bg = (*gee).bg;
-                (*gc).us = (*gee).us;
-                (*gc).link = (*gee).link;
-
-                if (*gc).flags.intersects(grid_flag::TAB) {
-                    grid_set_tab(gc, (*gee).data);
-                } else {
-                    (*gc).data = utf8_to_data((*gee).data);
-                }
-            }
-            return;
-        }
-
-        (*gc).flags = (*gce).flags & !(grid_flag::FG256 | grid_flag::BG256);
-        (*gc).attr = grid_attr::from_bits_retain((*gce).attr() as u16);
-        (*gc).fg = (*gce).fg() as i32;
-        if (*gce).flags.contains(grid_flag::FG256) {
-            (*gc).fg |= COLOUR_FLAG_256;
-        }
-        (*gc).bg = (*gce).bg() as i32;
-        if (*gce).flags.contains(grid_flag::BG256) {
-            (*gc).bg |= COLOUR_FLAG_256;
-        }
-        (*gc).us = 8;
-        utf8_set(&mut (*gc).data, (*gce).data());
-        (*gc).link = 0;
-    }
-}
-
 /// Get cell for reading.
 pub unsafe fn grid_get_cell(gd: *mut grid, px: c_uint, py: c_uint, gc: *mut grid_cell) {
     unsafe {
@@ -664,7 +696,7 @@ pub unsafe fn grid_get_cell(gd: *mut grid, px: c_uint, py: c_uint, gc: *mut grid
         {
             std::ptr::copy(&raw const GRID_DEFAULT_CELL, gc, 1);
         } else {
-            grid_get_cell1(grid_line_ptr(gd, py), px, gc);
+            *gc = (*grid_line_ptr(gd, py)).get_cell1(px);
         }
     }
 }
@@ -683,11 +715,11 @@ pub unsafe fn grid_set_cell(gd: *mut grid, px: c_uint, py: c_uint, gc: *const gr
             gl.cellused = (px + 1) as u16;
         }
 
-        let gce = gl.celldata.add(px as usize);
-        if grid_need_extended_cell(gce, gc) {
-            grid_extended_cell(gl, gce, gc);
+        let cell = &*gc;
+        if gl.need_extended_cell(px as usize, cell) {
+            gl.extended_cell(px as usize, cell);
         } else {
-            grid_store_cell(gce, gc, (*gc).data.data[0]);
+            gl.store_cell(px as usize, cell, cell.data.data[0]);
         }
     }
 }
@@ -717,18 +749,19 @@ pub unsafe fn grid_set_cells(
 
         grid_expand_line(gd, py, px + slen as c_uint, 8);
 
-        let gl = grid_line_ptr(gd, py);
-        if px + slen as c_uint > (*gl).cellused as u32 {
-            (*gl).cellused = (px + slen as c_uint) as u16;
+        let gl = &mut *grid_line_ptr(gd, py);
+        if px + slen as c_uint > gl.cellused as u32 {
+            gl.cellused = (px + slen as c_uint) as u16;
         }
 
+        let cell = &*gc;
         for i in 0..slen {
-            let gce = (*gl).celldata.add((px + i as c_uint) as usize);
-            if grid_need_extended_cell(gce, gc) {
-                let gee = grid_extended_cell(gl, gce, gc);
-                (*gee).data = utf8_build_one(*s.add(i));
+            let cx = (px + i as c_uint) as usize;
+            if gl.need_extended_cell(cx, cell) {
+                let gee = gl.extended_cell(cx, cell);
+                gee.data = utf8_build_one(*s.add(i));
             } else {
-                grid_store_cell(gce, gc, *s.add(i));
+                gl.store_cell(cx, cell, *s.add(i));
             }
         }
     }
@@ -930,9 +963,9 @@ pub unsafe fn grid_move_cells(
         grid_expand_line(gd, py, px + nx, 8);
         grid_expand_line(gd, py, dx + nx, 8);
 
-        let src = (*gl).celldata.add(px as usize);
-        let dst = (*gl).celldata.add(dx as usize);
-        std::ptr::copy(src, dst, nx as usize);
+        (*gl)
+            .cells
+            .copy_within(px as usize..(px + nx) as usize, dx as usize);
 
         if dx + nx > (*gl).cellused as u32 {
             (*gl).cellused = (dx + nx) as u16;
@@ -1478,38 +1511,9 @@ pub unsafe fn grid_duplicate_lines(
         if sy + ny > (*src).hsize + (*src).sy {
             ny = (*src).hsize + (*src).sy - sy;
         }
-        grid_free_lines(dst, dy, ny);
-
         for _ in 0..ny {
-            let srcl = grid_line_ptr(src, sy);
-            let dstl = grid_line_ptr(dst, dy);
-
-            std::ptr::copy_nonoverlapping(srcl, dstl, 1);
-            if (*srcl).cellsize != 0 {
-                (*dstl).celldata =
-                    xreallocarray_::<grid_cell_entry>(null_mut(), (*srcl).cellsize as usize)
-                        .as_ptr();
-                std::ptr::copy_nonoverlapping(
-                    (*srcl).celldata,
-                    (*dstl).celldata,
-                    (*srcl).cellsize as usize,
-                );
-            } else {
-                (*dstl).celldata = null_mut();
-            }
-            if (*srcl).extdsize != 0 {
-                (*dstl).extdsize = (*srcl).extdsize;
-                (*dstl).extddata =
-                    xreallocarray_::<grid_extd_entry>(null_mut(), (*dstl).extdsize as usize)
-                        .as_ptr();
-                std::ptr::copy_nonoverlapping(
-                    (*srcl).extddata,
-                    (*dstl).extddata,
-                    (*dstl).extdsize as usize,
-                );
-            } else {
-                (*dstl).extddata = null_mut();
-            }
+            // The old line of the destination is freed by the assignment.
+            *grid_line_ptr(dst, dy) = (*grid_line_ptr(src, sy)).duplicate();
 
             sy += 1;
             dy += 1;
@@ -1517,13 +1521,13 @@ pub unsafe fn grid_duplicate_lines(
     }
 }
 
-/// Mark line as dead.
+/// Mark line as dead. The old content of the line is freed.
 unsafe fn grid_reflow_dead(gl: *mut grid_line) {
     unsafe {
-        gl.write(grid_line {
+        *gl = grid_line {
             flags: grid_line_flag::DEAD,
             ..grid_line::default()
-        });
+        };
     }
 }
 
@@ -1544,7 +1548,7 @@ unsafe fn grid_reflow_add(gd: *mut grid, n: c_uint) -> *mut grid_line {
 unsafe fn grid_reflow_move(gd: *mut grid, from: *mut grid_line) -> *mut grid_line {
     unsafe {
         let to = grid_reflow_add(gd, 1);
-        std::ptr::copy_nonoverlapping(from, to, 1);
+        *to = std::mem::take(&mut *from);
         grid_reflow_dead(from);
         to
     }
@@ -1561,7 +1565,7 @@ unsafe fn grid_reflow_join(
 ) {
     unsafe {
         let mut from: *mut grid_line = null_mut();
-        let mut gc = zeroed();
+        let mut gc;
         let mut lines = 0;
         let mut wrapped = true;
         let mut want = 0;
@@ -1602,7 +1606,7 @@ unsafe fn grid_reflow_join(
             }
 
             // Is destination line now full? Copy first char separately
-            grid_get_cell1(grid_line_ptr(gd, line), 0, &mut gc);
+            gc = (*grid_line_ptr(gd, line)).get_cell1(0);
             if width + gc.data.width as u32 > sx {
                 break;
             }
@@ -1614,7 +1618,7 @@ unsafe fn grid_reflow_join(
             from = grid_line_ptr(gd, line);
             want = 1;
             while want < (*from).cellused as u32 {
-                grid_get_cell1(from, want, &mut gc);
+                gc = (*from).get_cell1(want);
                 if width + gc.data.width as u32 > sx {
                     break;
                 }
@@ -1650,8 +1654,6 @@ unsafe fn grid_reflow_join(
 
         // Remove lines that were completely consumed
         for i in (yy + 1)..(yy + 1 + lines) {
-            free((*grid_line_ptr(gd, i)).celldata.cast());
-            free((*grid_line_ptr(gd, i)).extddata.cast());
             grid_reflow_dead(grid_line_ptr(gd, i));
         }
 
@@ -1668,7 +1670,7 @@ unsafe fn grid_reflow_join(
 unsafe fn grid_reflow_split(target: *mut grid, gd: *mut grid, sx: u32, yy: u32, at: u32) {
     unsafe {
         let gl = grid_line_ptr(gd, yy);
-        let mut gc = zeroed();
+        let mut gc;
         let used = (*gl).cellused as u32;
         let flags = (*gl).flags;
 
@@ -1679,7 +1681,7 @@ unsafe fn grid_reflow_split(target: *mut grid, gd: *mut grid, sx: u32, yy: u32, 
             let mut lines = 2;
             let mut width = 0;
             for i in at..used {
-                grid_get_cell1(gl, i, &mut gc);
+                gc = (*gl).get_cell1(i);
                 if width + gc.data.width as u32 > sx {
                     lines += 1;
                     width = 0;
@@ -1697,7 +1699,7 @@ unsafe fn grid_reflow_split(target: *mut grid, gd: *mut grid, sx: u32, yy: u32, 
         let mut width = 0;
         let mut xx = 0;
         for i in at..used {
-            grid_get_cell1(gl, i, &raw mut gc);
+            gc = (*gl).get_cell1(i);
             if width + gc.data.width as u32 > sx {
                 (*grid_line_ptr(target, line)).flags |= grid_line_flag::WRAPPED;
 
@@ -1717,7 +1719,7 @@ unsafe fn grid_reflow_split(target: *mut grid, gd: *mut grid, sx: u32, yy: u32, 
         (*gl).cellsize = at as u16;
         (*gl).cellused = at as u16;
         (*gl).flags |= grid_line_flag::WRAPPED;
-        std::ptr::copy_nonoverlapping(gl as *const grid_line, first, 1);
+        *first = std::mem::take(&mut *gl);
         grid_reflow_dead(gl);
 
         // Adjust scroll position
@@ -1750,7 +1752,7 @@ pub unsafe fn grid_reflow(gd: *mut grid, sx: u32) {
             // width is full line width
             let mut at = 0;
             let mut width = 0;
-            let mut gc = zeroed();
+            let mut gc;
 
             if !(*gl).flags.intersects(grid_line_flag::EXTENDED) {
                 width = (*gl).cellused as u32;
@@ -1761,7 +1763,7 @@ pub unsafe fn grid_reflow(gd: *mut grid, sx: u32) {
                 }
             } else {
                 for i in 0..(*gl).cellused as u32 {
-                    grid_get_cell1(gl, i, &mut gc);
+                    gc = (*gl).get_cell1(i);
                     if at == 0 && width + gc.data.width as u32 > sx {
                         at = i;
                     }
@@ -2097,14 +2099,14 @@ mod tests {
         assert_eq!(std::mem::size_of::<grid_extd_entry>(), 23);
     }
 
-    /// The new field sizes keep the size of a line, and the time counts from the server start.
+    /// The line is 56 bytes (the formats count the 40 bytes of C), and the time counts from the
+    /// server start.
     #[test]
     fn line_size_and_time() {
-        assert_eq!(std::mem::size_of::<grid_line>(), 40);
-        // SAFETY: the line is a plain value without pointers that are read; the times are
-        // only used by this test (they are per thread).
+        assert_eq!(std::mem::size_of::<grid_line>(), 56);
+        // SAFETY: the times are only used by this test (they are per thread).
         unsafe {
-            let mut gl: grid_line = zeroed();
+            let mut gl = grid_line::default();
             assert_eq!(grid_line_time(&gl), 0);
             set_start_time(timeval {
                 tv_sec: 1000,
@@ -2171,7 +2173,7 @@ mod tests {
             assert_eq!((*gd).linedata.len(), (total - 3) as usize);
             for y in 0..total - 3 {
                 let line = grid_get_line(gd, y);
-                assert!(!(*line).celldata.is_null(), "line {y} lost its cells");
+                assert_ne!((*line).cellsize, 0, "line {y} lost its cells");
             }
             grid_destroy(gd);
         }
@@ -2351,22 +2353,60 @@ mod tests {
             for _ in 0..50 {
                 grid_clear(gd, 2, 0, 3, 1, rgb);
             }
-            assert_eq!((*gl).extdsize, 3);
+            assert_eq!((*gl).extdsize(), 3);
             grid_get_cell(gd, 3, 0, &raw mut gc);
             assert_eq!(gc.bg, rgb as i32);
 
             grid_clear(gd, 2, 0, 3, 1, 4);
-            assert_eq!((*gl).extdsize, 3);
+            assert_eq!((*gl).extdsize(), 3);
             grid_get_cell(gd, 3, 0, &raw mut gc);
             assert_eq!(gc.bg, 4);
 
             grid_clear(gd, 2, 0, 3, 1, 8);
-            assert_eq!((*gl).extdsize, 3);
+            assert_eq!((*gl).extdsize(), 3);
             grid_get_cell(gd, 3, 0, &raw mut gc);
             assert_eq!(gc.bg, 8);
 
             grid_clear(gd, 2, 0, 3, 1, rgb);
-            assert_eq!((*gl).extdsize, 3);
+            assert_eq!((*gl).extdsize(), 3);
+            grid_destroy(gd);
+        }
+    }
+
+    /// A line that scrolls into the history keeps only the extended entries that its cells use,
+    /// the cells read the same after it, and a copy of the line has the same cells and entries.
+    #[test]
+    fn compact_and_duplicate_keep_the_extended_cells() {
+        // SAFETY: the grids are created and destroyed here; the cells used are inside the lines.
+        unsafe {
+            let gd = grid_create(10, 2, 100);
+            let rgb = COLOUR_FLAG_RGB as u32 | 0x102030;
+            let mut gc: grid_cell = zeroed();
+
+            // Cells 2 to 4 are extended. A plain cell moved over cell 2 leaves its entry unused.
+            grid_clear(gd, 2, 0, 3, 1, rgb);
+            grid_move_cells(gd, 2, 6, 0, 1, 8);
+            assert_eq!((*grid_get_line(gd, 0)).extdsize(), 3);
+
+            grid_scroll_history(gd, 8);
+            assert_eq!((*gd).hsize, 1);
+            assert_eq!((*grid_get_line(gd, 0)).extdsize(), 2);
+            for (px, bg) in [(2, 8), (3, rgb as i32), (4, rgb as i32), (5, 8)] {
+                grid_get_cell(gd, px, 0, &raw mut gc);
+                assert_eq!(gc.bg, bg, "cell {px}");
+            }
+
+            let copy = grid_create(10, 2, 100);
+            grid_duplicate_lines(copy, 0, gd, 0, 1);
+            let (original, copied) = (grid_get_line(gd, 0), grid_get_line(copy, 0));
+            assert_eq!((*copied).extdsize(), 2);
+            assert_eq!(
+                ((*copied).cellsize, (*copied).cellused),
+                ((*original).cellsize, (*original).cellused)
+            );
+            grid_get_cell(copy, 3, 0, &raw mut gc);
+            assert_eq!(gc.bg, rgb as i32);
+            grid_destroy(copy);
             grid_destroy(gd);
         }
     }
