@@ -669,3 +669,344 @@ pub unsafe fn style_ranges_get_range(srs: *mut style_ranges, x: u32) -> *mut sty
         null_mut()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // style_tostring writes into a static buffer: one test at a time.
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// The default cell with the colours and the attribute of the tests.
+    fn base() -> grid_cell {
+        let mut base = GRID_DEFAULT_CELL;
+        base.fg = 3;
+        base.bg = 4;
+        base.us = 5;
+        base.attr = grid_attr::GRID_ATTR_BRIGHT;
+        base
+    }
+
+    fn default_style() -> style {
+        // SAFETY: nothing writes the default style while the tests run.
+        unsafe { STYLE_DEFAULT }
+    }
+
+    /// The text of the base style: attributes end with a comma, as C printed them.
+    const BASE: &str = "fg=yellow,bg=blue,us=magenta,bright,";
+
+    fn show(sy: &style) -> String {
+        let _lock = LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SAFETY: sy is valid and the result is a NUL terminated string in a static buffer, which
+        // the lock protects and which is copied before the lock is dropped.
+        unsafe {
+            String::from_utf8_lossy(CStr::from_ptr(style_tostring(sy).cast()).to_bytes())
+                .into_owned()
+        }
+    }
+
+    /// Parse the text into the style of the base cell. The result, and the style (which is the
+    /// one before the parse if the parse failed).
+    fn parse(text: &[u8]) -> (bool, style) {
+        let base = base();
+        let mut sy = default_style();
+        // SAFETY: sy and base are valid.
+        unsafe { style_set(&raw mut sy, &raw const base) };
+        let text = CString::new(text).unwrap();
+        // SAFETY: sy and base are valid and text is a C string.
+        let ok = unsafe { style_parse(&raw mut sy, &raw const base, text.as_ptr().cast()) } == 0;
+        (ok, sy)
+    }
+
+    fn parsed(text: &str) -> Option<String> {
+        let (ok, sy) = parse(text.as_bytes());
+        ok.then(|| show(&sy))
+    }
+
+    #[test]
+    fn parse_words_that_change_the_style() {
+        let with = |s: &str| format!("{s}{BASE}");
+        for (text, shown) in [
+            ("push-default", with("push-default,")),
+            ("pop-default", with("pop-default,")),
+            ("set-default", with("set-default,")),
+            ("list=on", with("list=on,")),
+            ("LIST=ON", with("list=on,")),
+            ("list=focus", with("list=focus,")),
+            ("list=left-marker", with("list=left-marker,")),
+            ("list=right-marker", with("list=right-marker,")),
+            ("range=left", with("range=left,")),
+            ("RANGE=LEFT", with("range=left,")),
+            ("range=right", with("range=right,")),
+            ("range=control|5", with("range=control|5,")),
+            ("range=control|9", with("range=control|9,")),
+            ("range=pane|%12", with("range=pane|%12,")),
+            ("range=pane|%4294967295", with("range=pane|%4294967295,")),
+            ("range=window|3", with("range=window|3,")),
+            ("range=session|$4", with("range=session|$4,")),
+            ("range=user|abc", with("range=user|abc,")),
+            // A user range keeps 15 bytes.
+            (
+                "range=user|aaaaaaaaaaaaaaaaaaaa",
+                with("range=user|aaaaaaaaaaaaaaa,"),
+            ),
+            ("align=left", with("align=left,")),
+            ("align=centre", with("align=centre,")),
+            ("align=right", with("align=right,")),
+            ("align=absolute-centre", with("align=absolute-centre,")),
+            ("fill=red", with("fill=red,")),
+            ("dim=50", with("dim=50%,")),
+            ("dim=50%", with("dim=50%,")),
+            ("fg=red", "fg=red,bg=blue,us=magenta,bright,".into()),
+            ("FG=colour5", "fg=colour5,bg=blue,us=magenta,bright,".into()),
+            ("us=green", "fg=yellow,bg=blue,us=green,bright,".into()),
+            (
+                "bright,underscore",
+                "fg=yellow,bg=blue,us=magenta,bright,underscore,".into(),
+            ),
+            (
+                "noattr",
+                "fg=yellow,bg=blue,us=magenta,bright,noattr,".into(),
+            ),
+            ("none", "fg=yellow,bg=blue,us=magenta".into()),
+            ("nobright", "fg=yellow,bg=blue,us=magenta".into()),
+            ("width=10", format!("{BASE},width=10")),
+            ("width=50%", format!("{BASE},width=50%")),
+            ("pad=3", format!("{BASE},pad=3")),
+            // Several words, with any run of spaces, commas and newlines between them.
+            (
+                "fg=red,bg=blue bright\nunderscore",
+                "fg=red,bg=blue,us=magenta,bright,underscore,".into(),
+            ),
+            (
+                "  fg=red ,, bg=blue  ",
+                "fg=red,bg=blue,us=magenta,bright,".into(),
+            ),
+        ] {
+            assert_eq!(parsed(text), Some(shown), "{text}");
+        }
+    }
+
+    // These change nothing that the string shows: the colours are the base ones, a number does
+    // not fit in the int (it is not shown), or the word does nothing.
+    #[test]
+    fn parse_words_that_leave_the_text_alone() {
+        for text in [
+            "",
+            " ",
+            " ,\n",
+            "default",
+            "ignore",
+            "noignore",
+            "nolist",
+            "norange",
+            "noalign",
+            "fill=default",
+            "fg=default",
+            "bg=default",
+            "us=default",
+            "noitalics",
+            "nolink",
+            "link=",
+            "width=4294967295",
+            "pad=4294967295",
+            "range=foo",
+            "range=foo|bar",
+            "fg=red,default",
+            "default,bright",
+        ] {
+            assert_eq!(parsed(text).as_deref(), Some(BASE), "{text}");
+        }
+        assert_eq!(
+            parsed("default,fg=red").as_deref(),
+            Some("fg=red,bg=blue,us=magenta,bright,")
+        );
+    }
+
+    #[test]
+    fn parse_ignore_and_the_reset_words() {
+        assert_eq!(parse(b"ignore").1.ignore, 1);
+        assert_eq!(parse(b"ignore,noignore").1.ignore, 0);
+        // The words that set a value back to its default.
+        let (_, sy) = parse(b"list=on,range=left,align=right,fill=red,dim=50,width=5,pad=2");
+        assert_eq!(sy.list as i32, style_list::STYLE_LIST_ON as i32);
+        let (_, sy) = parse(b"list=on,range=left,align=right,nolist,norange,noalign");
+        assert_eq!(show(&sy), BASE);
+    }
+
+    // A style that is not right leaves the style as it was, also if the words before it were.
+    #[test]
+    fn parse_failure_keeps_the_old_style() {
+        for text in [
+            "list=bad",
+            "list=",
+            "range=left|x",
+            "range=control|10",
+            "range=control",
+            "range=control|",
+            "range=pane|12",
+            "range=pane|%",
+            "range=pane|%4294967296",
+            "range=window|x",
+            "range=session|4",
+            "range=user",
+            "range=left|",
+            "range=",
+            "align=x",
+            "align=",
+            "fill=bad",
+            "fill=",
+            "dim=101",
+            "dim=%",
+            "dim=",
+            "dim=-1",
+            "xg=red",
+            "fg=bad",
+            "fg=",
+            "us=bad",
+            "NOLINK",
+            "width=101%",
+            "width=4294967296",
+            "width=%",
+            "width=",
+            "pad=4294967296",
+            "pad=",
+            "bad",
+            "fg=red,bad",
+            "fg=red\tbg=blue",
+            "fg=1;2",
+            "nolinkx",
+            "ignore,bad",
+        ] {
+            let (ok, sy) = parse(text.as_bytes());
+            assert!(!ok, "{text}");
+            assert_eq!(show(&sy), BASE, "{text}");
+            assert_eq!(sy.ignore, 0, "{text}");
+        }
+        // A word of 256 bytes does not fit in the buffer: it is an error. 255 bytes is a word,
+        // and this one is not an attribute.
+        for len in [255, 256] {
+            let (ok, sy) = parse("a".repeat(len).as_bytes());
+            assert!(!ok);
+            assert_eq!(show(&sy), BASE);
+        }
+    }
+
+    // fg= and bg= are found by the 2nd and 3rd byte (g=), so any first byte is accepted by the
+    // test, and the first byte must then be f or b.
+    #[test]
+    fn parse_colour_words_check_the_first_byte_after_the_match() {
+        assert_eq!(
+            parsed("bg=red").as_deref(),
+            Some("fg=yellow,bg=red,us=magenta,bright,")
+        );
+        assert_eq!(
+            parsed("BG=RED").as_deref(),
+            Some("fg=yellow,bg=red,us=magenta,bright,")
+        );
+        assert_eq!(parsed("xg=red"), None);
+        assert_eq!(parsed("ag=red"), None);
+    }
+
+    // Bytes that are not UTF-8 are not a colour, a name or a number. In a user range they are
+    // kept, and the string of the style then shows the range as C showed it.
+    #[test]
+    fn parse_bytes_that_are_not_utf8() {
+        assert!(!parse(b"fill=\xff").0);
+        assert!(!parse(b"\xff").0);
+        let (ok, sy) = parse(b"fg=red,range=user|\xff,bg=blue");
+        assert!(ok);
+        assert_eq!(
+            show(&sy),
+            "range=%s-invalid-utf8,fg=red,bg=blue,us=magenta,bright,"
+        );
+        assert_eq!(&sy.range_string[..2], b"\xff\0");
+        let (ok, sy) = parse("range=user|\u{e9}".as_bytes());
+        assert!(ok);
+        assert_eq!(show(&sy), format!("range=user|\u{e9},{BASE}"));
+    }
+
+    #[test]
+    fn parse_a_link() {
+        let (ok, sy) = parse(b"link=http://example.com/x");
+        assert!(ok);
+        assert_ne!(sy.link, 0);
+        assert_eq!(show(&sy), format!("{BASE},link=http://example.com/x"));
+        let (ok, sy) = parse(b"link=http://example.com/x,nolink");
+        assert!(ok);
+        assert_eq!(sy.link, 0);
+        assert_eq!(show(&sy), BASE);
+        let (ok, sy) = parse(b"link=http://example.com/x,default");
+        assert!(ok);
+        assert_eq!(sy.link, 0);
+        // The same URI is the same link.
+        let (_, one) = parse(b"link=http://example.com/y");
+        let (_, two) = parse(b"link=http://example.com/y");
+        assert_eq!(one.link, two.link);
+    }
+
+    // A style that is the default shows as "default". Every part shows in this order.
+    #[test]
+    fn show_the_whole_style() {
+        let mut sy = default_style();
+        // The default style has a black underline colour: only a style set with the default cell is
+        // "default".
+        assert_eq!(show(&sy), "us=black");
+        sy.gc = GRID_DEFAULT_CELL;
+        let (ok, all) = parse(
+            b"list=on,range=window|7,align=centre,push-default,fill=colour200,dim=30,fg=red,bg=#010203,us=colour9,underscore,width=12,pad=2",
+        );
+        assert!(ok);
+        assert_eq!(
+            show(&all),
+            "list=on,range=window|7,align=centre,push-default,fill=colour200,dim=30%,fg=red,bg=#010203,us=colour9,bright,underscore,,width=12,pad=2"
+        );
+        sy.width = 5;
+        sy.width_percentage = 1;
+        sy.pad = 0;
+        assert_eq!(show(&sy), "width=5%,pad=0");
+    }
+
+    #[test]
+    fn parse_colour_is_one_colour() {
+        let base = base();
+        for (text, fg) in [
+            ("", -1),
+            ("red", 1),
+            ("default", 3),
+            ("colour5", 5 | COLOUR_FLAG_256),
+            ("#ff0000", colour_join_rgb(255, 0, 0)),
+        ] {
+            let mut sy = default_style();
+            let text = CString::new(text).unwrap();
+            // SAFETY: sy and base are valid and text is a C string.
+            let result =
+                unsafe { style_parse_colour(&raw mut sy, &raw const base, text.as_ptr().cast()) };
+            assert_eq!(result, 0, "{text:?}");
+            assert_eq!(sy.gc.fg, fg, "{text:?}");
+            // The style is the base one with this foreground.
+            assert_eq!(sy.gc.bg, 4);
+        }
+        let mut sy = default_style();
+        // SAFETY: sy and base are valid and the text is a C string.
+        let result = unsafe { style_parse_colour(&raw mut sy, &raw const base, c!("nothing")) };
+        assert_eq!(result, -1);
+    }
+
+    #[test]
+    fn set_range_string_keeps_15_bytes() {
+        let mut sy = default_style();
+        // SAFETY: sy is valid and the strings are C strings.
+        unsafe {
+            style_set_range_string(&raw mut sy, c!("aaaaaaaaaaaaaaaaaaaa"));
+            assert_eq!(&sy.range_string, b"aaaaaaaaaaaaaaa\0");
+            style_set_range_string(&raw mut sy, c!("bb"));
+            // As strlcpy: the NUL ends the string and the bytes after it stay.
+            assert_eq!(&sy.range_string, b"bb\0aaaaaaaaaaaa\0");
+            style_set_range_string(&raw mut sy, c!(""));
+            assert_eq!(&sy.range_string, b"\0b\0aaaaaaaaaaaa\0");
+        }
+    }
+}
