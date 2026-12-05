@@ -526,6 +526,45 @@ mod tests {
         }
     }
 
+    /// The features that one list switches on, from nothing.
+    fn listed(sep: &CStr, list: &str) -> String {
+        parse(sep, &[list]).0
+    }
+
+    #[test]
+    fn every_separator_of_the_set_splits() {
+        assert_eq!(listed(c":,", "mouse:sync,title"), "mouse,sync,title");
+        // The other separators are not separators.
+        assert_eq!(listed(c":", "mouse,sync"), "");
+        assert_eq!(listed(c"", "mouse"), "mouse");
+    }
+
+    #[test]
+    fn an_empty_name_ends_the_list() {
+        assert_eq!(listed(c",", ",mouse"), "");
+        assert_eq!(listed(c",", "mouse,,sync"), "mouse");
+        assert_eq!(listed(c",", "mouse,"), "mouse");
+        assert_eq!(listed(c",", ""), "");
+        assert_eq!(listed(c",", "mouse@@"), "");
+    }
+
+    #[test]
+    fn names_ignore_case_and_the_list_is_in_table_order() {
+        assert_eq!(listed(c",", "SYNC,Mouse"), "mouse,sync");
+        assert_eq!(listed(c",", "title,sync,mouse"), "mouse,sync,title");
+    }
+
+    #[test]
+    fn the_list_of_a_zero_set_is_empty() {
+        let _lock = LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SAFETY: the result is a C string in a static buffer, copied under the lock.
+        unsafe {
+            assert_eq!(_s(tty_get_features(0)).to_string(), "");
+        }
+    }
+
     #[test]
     fn foot_has_extended_keys() {
         let features = default_features("foot");
