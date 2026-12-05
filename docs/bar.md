@@ -9,10 +9,12 @@ The bar has five segments of the tmux state: the sessions, the windows, the
 panes, and the `status-left` and `status-right` of tmux. It also has 15 data
 segments: battery, CPU, RAM, the clock and others. The look and the segments
 are inspired by the Dracula theme for tmux (https://draculatheme.com/tmux).
-retmux reads the data itself, and the data segments start no process. You can also add command segments: retmux runs your
-commands in the background and shows their output (see "Your own segments").
-Segments that need a tool or the network (git, weather and so on) as built-in
-words, and smart window names come later.
+retmux reads the data itself, and the data segments start no process (two
+cases are the exception, see "battery" and "network-vpn"). The bar also has 18
+tool segments: git, the weather, the track of a player and others. retmux runs
+a tool in the background and shows its result (see "Tool segments"). You can
+also add command segments: retmux runs your commands in the background and
+shows their output (see "Your own segments"). Smart window names come later.
 
 ## Turn it on
 
@@ -38,10 +40,14 @@ other lines of a `status 2` (or more) status line. `status-style` and
 ## The words and fill
 
 The words are `sessions`, `windows`, `panes`, `status-left`, `status-right`
-and `fill`, and the 15 data words: `battery`, `cpu-usage`, `ram-usage`, `time`,
+and `fill`, the 15 data words: `battery`, `cpu-usage`, `ram-usage`, `time`,
 `uptime`, `cpu-arch`, `tmux-ram-usage`, `sys-temp`, `network-bandwidth`,
 `network-vpn`, `cwd`, `attached-clients`, `synchronize-panes`, `ssh-session`
-and `continuum` (see "Data segments"). A word that has the option
+and `continuum` (see "Data segments"), and the 18 tool words: `git`, `hg`,
+`fossil`, `terraform`, `kubernetes-context`, `krbtgt`, `network`,
+`network-ping`, `network-public-ip`, `weather`, `gpu-usage`, `gpu-ram-usage`,
+`gpu-power-draw`, `mpc`, `playerctl`, `spotify-tui`, `spr` and `mac-player`
+(see "Tool segments"). A word that has the option
 `@bar-plugin-<word>-command` is a command segment, also when it has one of the
 names above, except `fill`, `sessions`, `windows`, `panes`, `status-left` and
 `status-right` (see "Your own segments"). `fill` is the free space of the bar.
@@ -139,7 +145,9 @@ Powerline glyph on either side of them. Their text can draw its own joins.
 
 A data segment is a block: one space, a text, and one space, in the style of the
 segment. retmux reads the data from `/proc`, `/sys` and system calls. It starts
-no process.
+no process. There are two exceptions. On macOS, `battery` runs `pmset`. And
+`network-vpn` runs `tailscale status` when the interface has no address. These
+two run the tool as a tool segment does (see "Tool segments").
 
 ```text
 set -g @bar "sessions windows fill battery cpu-usage ram-usage time"
@@ -152,7 +160,8 @@ The rules for all data segments:
   temperature sensor) or when the text of the segment is empty by its options.
 - `@bar-<word>-style` is the style of the segment (for example
   `@bar-battery-style`). It is a tmux style and it can have a format. The
-  defaults are in the table below.
+  defaults are in the table below. The table also has the tool words (see
+  "Tool segments").
 - The other options are named `@bar-<word>-<name>`. The labels and the other
   texts are drawn as you write them: a `#`, a `%`, a `,` or a `}` in them shows
   as that character. The one exception is `@bar-time-format`, which is a
@@ -165,11 +174,13 @@ The rules for all data segments:
 
 | Word | Default style |
 | --- | --- |
-| `battery` | `bg=#ff79c6,fg=#282a36` |
-| `cpu-usage` | `bg=#ffb86c,fg=#282a36` |
-| `ram-usage`, `tmux-ram-usage`, `network-bandwidth`, `network-vpn`, `attached-clients`, `synchronize-panes`, `continuum` | `bg=#8be9fd,fg=#282a36` |
+| `battery`, `gpu-usage` | `bg=#ff79c6,fg=#282a36` |
+| `cpu-usage`, `weather` | `bg=#ffb86c,fg=#282a36` |
+| `ram-usage`, `tmux-ram-usage`, `network-bandwidth`, `network-vpn`, `attached-clients`, `synchronize-panes`, `continuum`, `kubernetes-context`, `krbtgt`, `network`, `network-ping`, `network-public-ip`, `gpu-ram-usage` | `bg=#8be9fd,fg=#282a36` |
 | `time` | `bg=#6272a4,fg=#f8f8f2` |
-| `sys-temp`, `ssh-session` | `bg=#50fa7b,fg=#282a36` |
+| `sys-temp`, `ssh-session`, `git`, `hg`, `fossil`, `gpu-power-draw`, `mpc`, `playerctl`, `spotify-tui`, `spr` | `bg=#50fa7b,fg=#282a36` |
+| `terraform` | `bg=#bd93f9,fg=#282a36` |
+| `mac-player` | `bg=#b166cc,fg=#282a36` |
 | `cwd` | `bg=#282a36,fg=#f8f8f2` |
 | `uptime`, `cpu-arch` | `default` (the colours of the bar) |
 
@@ -192,6 +203,13 @@ texts are joined by the separator: `♥87%; ♥40%`. With no battery, the text i
 
 The data comes from each directory of `/sys/class/power_supply` that has a
 file `capacity` (in the order of the names), and from its file `status`.
+
+On macOS the data comes from `pmset -g batt`. It runs as a job in the
+background, as a tool segment does (see "Tool segments"), every 5 seconds (it
+has no interval option). Each line with
+`InternalBattery` gives a percent and a state (`charging`, `discharging`,
+`charged`, `finishing charge` or `AC attached`). Until the first result, and
+when `pmset` fails or shows no such line, the text is the no-battery label.
 
 ### cpu-usage
 
@@ -312,15 +330,28 @@ it, or a machine with no default route gives no text.
 
 The text is the label when the interface has an IPv4 address: `VPN-ON`. With the
 verbose switch on, the text is the label and the address: `󰌘 10.8.0.2`. When the
-interface does not exist or has no IPv4 address, the segment draws nothing.
+interface does not exist or has no IPv4 address, the segment looks at Tailscale
+(see below). If Tailscale shows no text either, the segment draws nothing.
 
 - `@bar-network-vpn-interface`: the interface. The default is `tun0`.
 - `@bar-network-vpn-verbose`: a switch. The default is false.
 - `@bar-network-vpn-label`: the label. The default is `VPN-ON`, and with the
   verbose switch it is `󰌘 ` (a Nerd Font symbol and a space). The bar puts no
   space between the label and the address.
+- `@bar-network-vpn-interval`: the seconds between two runs of Tailscale. The
+  default is 5.
 
 The addresses come from `getifaddrs`.
+
+Tailscale uses no interface that you can name, so when the interface above has
+no address, a job runs `tailscale status` (see "Tool segments"). The word
+shows text only when Tailscale uses an exit node: the line of `tailscale status`
+with `; exit node` in it (a node that only offers an exit node has no such
+text). The text is `Tailscale`, or `@bar-network-vpn-label` if you set it. With
+the verbose switch it is the label (`󰌘 ` if you set none) and the name of the
+exit node: `󰌘 exit-1`. When `tailscale` is not installed, or the run fails, or
+no exit node is in use, the segment draws nothing. This works on Linux and on
+macOS.
 
 ### cwd
 
@@ -408,11 +439,408 @@ The options:
 
 retmux never writes an option.
 
+## Tool segments
+
+A tool segment is a block, like a data segment: one space, a text, and one
+space, in the style of the segment. The text comes from a tool (git, kubectl,
+curl and others) that retmux runs in the background. You put the word in `@bar`
+and set no command:
+
+```text
+set -g @bar "sessions windows fill git kubernetes-context weather time"
+```
+
+The rules for all tool segments:
+
+- The rules of the data segments hold (see "Data segments"): a segment that has
+  no text draws nothing, `@bar-<word>-style` is the style (the defaults are in
+  the table of the data segments), the other options are named
+  `@bar-<word>-<name>`, a switch is true for `true`, `on`, `yes` and `1`, and a
+  number is 0 when its value is not a number. A command segment of the same
+  name wins over a tool word (see "Your own segments").
+- A tool runs as a job of the server with `/bin/sh`. It has no input and no
+  terminal. The environment is the global environment of the server, and the
+  directory is the directory of the session. The bar never waits for a tool.
+- retmux does not expand the command as a tmux format. Each value that goes into
+  a command (a directory, a host, a format) is quoted, so it is one word for the
+  shell and runs nothing, also when it has a quote, a space or a `#`.
+- `git`, `hg`, `fossil` and `terraform` look at the directory of the active pane
+  of the window of the client (the path that `#{pane_current_path}` gives). If
+  that is empty, the word shows nothing. The other words do not use it.
+- retmux keeps the exit code of the shell, and the output of the command (stdout
+  and stderr together), up to 64 KiB. It drops the rest. The text is made from
+  these as each word says. The text is only text: a `#`, a `%`, a `,` or a `}`
+  in it shows as that character, and a style or a command in it does not act.
+  It stops at the first NUL byte and it has at most 1024 bytes (see "The text").
+- A tool that is not installed (exit code 127) or that fails never shows its
+  own error text. The word shows what the table below says.
+- `@bar-<word>-interval` is the number of seconds between two runs. The default
+  is 5, and 1200 for `weather` and `network-public-ip`. The first run starts when
+  the bar first draws the word. With the interval 0, the tool runs once while its
+  entry lives.
+- There is no timer. A run starts only when the bar redraws (see "When the bar
+  redraws") and no run goes on. So a short interval needs a short
+  `status-interval`, and with `status-interval 0` the bar draws only on events,
+  and the words refresh only then. When a run ends with a new result, the bars of
+  the clients redraw at once.
+- A run that lasts 30 seconds shows as a failed run. It is not stopped, and no
+  new run starts while it goes on. So at most one process of a tool runs for an
+  entry. When the run ends, its result shows.
+- One entry is kept for each pair of a word and a command, for the whole server.
+  Clients that have the same command share one process, one interval and one
+  result. A word that puts the pane directory in its command has one entry for
+  each directory.
+- Before an entry has its first result (a new directory, or an option that
+  changes the command), the word shows the last result of the same word. If
+  there is none, it shows nothing.
+- An entry that no bar used for 60 seconds is removed, as for a command segment
+  (see "Clean up").
+
+What the words show when the tool is not installed or fails:
+
+| Word | Text |
+| --- | --- |
+| `git`, `hg`, `fossil` | `@bar-<word>-no-repo-message`: empty by default, so nothing |
+| `terraform` | `⚙️ N/A`, and nothing with `@bar-terraform-hide` |
+| `kubernetes-context` | `kubeconfig not valid`, and nothing with `@bar-kubernetes-context-hide-no-config` |
+| `krbtgt` | `<principal> -` |
+| `weather` | `Weather Unavailable`, and nothing with `@bar-weather-hide-errors` |
+| `gpu-usage`, `gpu-ram-usage`, `gpu-power-draw` | `unknown` |
+| all the other words | nothing |
+
+### git
+
+`git` shows the repository of the active pane: `✓ main` when it is clean,
+`! 1A 2M main` when it has changes. The text is the symbol, the counts of the
+changes, and the branch, in this order. A part that is empty is left out.
+
+The job runs `git -c core.fsmonitor=false -C <dir> rev-parse --show-toplevel`
+and then `git -c core.fsmonitor=false -C <dir> --no-optional-locks status
+--porcelain --branch`. The setting `core.fsmonitor=false` stops a repository
+from starting a file monitor, and `--no-optional-locks` stops git from writing
+to the repository.
+
+- The counts are in the order `A` (added), `M` (modified, renamed or copied),
+  `U` (unmerged) and `D` (deleted). A count shows only when it is above 0. The
+  two status letters of a file decide: `U` if one of them is `U` or the pair is
+  `AA` or `DD`; else `A` if the first is `A`; else `D` if one of them is `D`;
+  else `M` if one of them is `M`, `R` or `C`. A file counts once (`MM` is one
+  `M`). An untracked file (`??`) counts nothing, but it makes the repository
+  dirty: `! main`.
+- With a detached head the branch is `HEAD`. With no commit yet it is the name
+  of the new branch.
+- A directory that is not a repository shows `@bar-git-no-repo-message`.
+
+The options:
+
+- `@bar-git-disable-status`: a switch. When it is true, there are no counts. The
+  symbol still tells clean or dirty. The default is false.
+- `@bar-git-current-symbol`: the symbol of a clean repository. The default is
+  `✓`. Only the first word of the value counts. An empty value gives no symbol.
+- `@bar-git-diff-symbol`: the symbol of a repository with changes. The default is
+  `!`. The same rules hold.
+- `@bar-git-no-repo-message`: the text for a directory that is not a repository.
+  The default is empty (no block).
+- `@bar-git-no-untracked-files`: a switch. When it is true, git runs with `-uno`,
+  so untracked files do not count and do not make the repository dirty. The
+  default is false.
+- `@bar-git-show-remote-status`: a switch. When it is true, the text has the
+  upstream after the branch, and ` +N` when the branch is N commits ahead and
+  ` -M` when it is M behind: `✓ main...origin/main +2 -1`. With no upstream
+  there is nothing to add. The default is false.
+- `@bar-git-show-repo-name`: a switch. When it is true, the name of the
+  repository directory and ` | ` come first: `proj | ✓ main`. The default is
+  false.
+- `@bar-git-truncate-length`: the most characters of the branch name. The
+  default is empty (no cut). 0, and a value that is not a number, also mean no
+  cut.
+- `@bar-git-interval`: see the rules above. The default is 5.
+
+### hg
+
+`hg` shows a Mercurial repository like `git` does: `! 1A 1M default`. The job
+runs `hg --cwd <dir> branch` and `hg --cwd <dir> status -admru`. With `--cwd`
+the word also works in a subdirectory of the repository. The branch is the first
+line, and each other line is a change.
+
+- The counts are in the order `A` (added), `M` (modified), `D` (a file that is
+  missing, `!` in the output of hg), `R` (removed) and `?` (not tracked, shown as
+  `1?`). Each line is a change, so the repository is dirty.
+- `-u` is not in the command when `@bar-hg-no-untracked-files` is true.
+
+The options are those of `git` with the prefix `@bar-hg-`, except
+`show-remote-status` and `show-repo-name`, which `hg` does not have:
+`disable-status`, `current-symbol`, `diff-symbol`, `no-repo-message`,
+`no-untracked-files`, `truncate-length` and `interval`. The defaults are the
+same as for `git`.
+
+### fossil
+
+`fossil` shows a Fossil checkout like `git` does: `! 1A 1M 1U 1D trunk`. The job
+runs `cd <dir> && fossil branch current && fossil changes --differ`. Fossil
+finds the checkout in the directory or in a directory above it.
+
+- The counts are in the order `A` (`ADDED`), `M` (`EDITED` and `RENAMED`), `U`
+  (`CONFLICT`) and `D` (`DELETED` and `MISSING`).
+- A file that is not in the checkout (`EXTRA`) makes the repository dirty but
+  counts nothing. With `@bar-fossil-no-untracked-files` it is ignored.
+- There is no remote status.
+
+The options are those of `hg` with the prefix `@bar-fossil-`: `disable-status`,
+`current-symbol`, `diff-symbol`, `no-repo-message`, `no-untracked-files`,
+`truncate-length` and `interval`.
+
+### terraform
+
+The text is the Terraform workspace of the directory: `⚙️ prod`. The icon is
+U+2699 and U+FE0F. No `terraform` process runs. The job reads the workspace: the
+variable `TF_WORKSPACE` of the environment of the server, else the first line of
+`.terraform/environment`, else `default`. A directory with no `.terraform`
+directory has no workspace: the text is `⚙️ N/A`.
+
+- `@bar-terraform-label`: a text between the icon and the workspace:
+  `⚙️ TF prod`. The default is empty.
+- `@bar-terraform-hide`: a switch. When it is true, a directory with no
+  `.terraform` shows nothing, and not `N/A`. The default is false.
+- `@bar-terraform-interval`: the default is 5.
+
+### kubernetes-context
+
+The text is `user@cluster:namespace` of the current context of `kubectl`:
+`alice@prod-cluster:default`. One `kubectl config view --minify` gives the
+context, the user, the cluster and the namespace. The `user@` part is left out
+when the user is empty, and the `:namespace` part is left out when the namespace
+is empty. A failed run, or four empty values, gives `kubeconfig not valid`.
+
+`kubectl` runs with the global environment of the server, so a `KUBECONFIG` that
+you export in the shell of a pane is not seen (see "Limits").
+
+- `@bar-kubernetes-context-eks-hide-arn`: a switch. An EKS cluster name that is
+  an ARN (`arn:aws:eks:<region>:<account>:cluster/<name>`, also the partitions
+  `aws-...-gov`) shows as `<name>`. Any other cluster text stays as it is. The
+  default is false.
+- `@bar-kubernetes-context-eks-extract-account`: a switch. The same ARN shows as
+  `<account>/<name>`. The default is false.
+- `@bar-kubernetes-context-hide-user`: a switch. The `user@` part is left out.
+  The default is false.
+- `@bar-kubernetes-context-show-only-context`: a switch. The text is the name of
+  the context, and nothing else. The default is false.
+- `@bar-kubernetes-context-hide-no-config`: a switch. A failed run shows nothing,
+  and not `kubeconfig not valid`. The default is false.
+- `@bar-kubernetes-context-label`: a text before the other text, with a space
+  between: `K8s alice@prod-cluster:default`. It is also before
+  `kubeconfig not valid`. The default is empty.
+- `@bar-kubernetes-context-interval`: the default is 5.
+
+### krbtgt
+
+The text is a Kerberos principal and the time when its ticket-granting ticket
+ends: `alice@ 19:00:00`. The job runs `klist -l`, takes the first cache whose
+name starts with the principal, and runs `klist` for it. The time is the
+expiry time of the `krbtgt/` line. With no cache, no ticket or a failed
+`klist`, the text is `alice@ -`.
+
+- `@bar-krbtgt-principal`: the principal. The default is empty, and then the
+  word shows nothing. A principal with no `@` gets an `@` at the end (`alice`
+  gives `alice@`), and the text shows it so. A principal with an `@` is used as
+  it is (`alice@EX.COM`).
+- `@bar-krbtgt-label`: a text before the other text, with a space between:
+  `KRB alice@ 19:00:00`. The default is empty.
+- `@bar-krbtgt-interval`: the default is 5.
+
+### network
+
+The text is the name of the Wi-Fi network, or `Ethernet`, or `Offline`. The job
+sends one ping to each host in turn (at most 1 second each). The first host that
+answers means the machine is online. Then the job asks for the Wi-Fi name: `iw
+dev` on Linux, `netsh.exe wlan show interfaces` on WSL, and
+`ipconfig getsummary` of the Wi-Fi device on macOS. If no host answers, the text
+is the offline label. If there is no Wi-Fi name, the text is the ethernet label.
+
+- `@bar-network-hosts`: the hosts to ping, separated by white space. The default
+  is `google.com github.com example.com`.
+- `@bar-network-wifi-label`: a text before the Wi-Fi name. The bar adds no space.
+  The default is empty.
+- `@bar-network-ethernet-label`: the text for a machine that is online and has no
+  Wi-Fi name. The default is `Ethernet`.
+- `@bar-network-offline-label`: the text for a machine that is offline. The
+  default is `Offline`.
+- `@bar-network-interval`: the default is 5.
+
+### network-ping
+
+The text is the average round trip time of one ping, as `ping` prints it, and
+` ms`: `12.345 ms`. The job runs `ping -c 1 -w 2 <server>` (on macOS `-t 2`). A
+ping that fails shows nothing.
+
+- `@bar-network-ping-server`: the host. The default is `google.com`.
+- `@bar-network-ping-interval`: the default is 5.
+
+### network-public-ip
+
+The text is the label and the public address: `IP203.0.113.7`. There is no
+space between them. The job runs `curl -sS --max-time 10 https://ifconfig.me`.
+The word shows the answer only when it is one word of hex digits, `.` and `:`
+that has at most 45 bytes. Any other answer (a page of HTML, an error), and a
+failed run, show nothing.
+
+- `@bar-network-public-ip-label`: the label. The default is `IP`.
+- `@bar-network-public-ip-interval`: the default is 1200.
+
+### weather
+
+The text is an icon, the temperature and the place: `☁ 63°F Houston, Texas`. The
+job runs `curl -sSL --max-time 10 -w '\n%{http_code}' 'https://wttr.in/<location>?format=%C:%t:%l&u'`
+(`m` in place of `u` for degrees Celsius). The location is percent-encoded.
+
+- The icon follows the condition: `❄` if it has `snow`, `☂` if it has `rain` or
+  `shower`, `☁` if it has `overcast` or `cloud`, no icon if it is `na`, and `☀`
+  for any other. The `+` of the temperature is left out. A place of three parts
+  (`Houston, Texas, United States`) shows its first two.
+- The answer 404 gives `Unknown Location`. Any other failure gives
+  `Weather Unavailable`.
+
+The options:
+
+- `@bar-weather-fahrenheit`: a switch. When it is false, the temperature is in
+  Celsius. The default is true.
+- `@bar-weather-show-location`: a switch. When it is false, the text has no
+  place. The default is true.
+- `@bar-weather-location`: the place. The default is empty, and then wttr.in
+  picks a place.
+- `@bar-weather-hide-errors`: a switch. The two errors above show nothing. The
+  default is false.
+- `@bar-weather-interval`: the default is 1200.
+
+### gpu-usage, gpu-ram-usage and gpu-power-draw
+
+These three words show the load of the GPU, the memory of the GPU and its power.
+The text is a label and a body, with a space between them: `GPU |23%|`.
+
+The source on Linux is the first that works:
+
+- NVIDIA: a job runs `nvidia-smi --query-gpu=...`. The body has one part for each
+  card, and the parts are between `|` signs.
+- AMD: retmux reads `/sys/class/drm/card*/device` itself and starts no process.
+  It uses the cards that have `gpu_busy_percent`, in the order of their names.
+  The body has one part for each card, and a `|` is between two parts.
+
+The word asks `nvidia-smi` first. If `nvidia-smi` is not installed, the word uses
+the AMD cards. If it is installed and fails, or no source has a value, the body is
+`unknown`.
+
+- `@bar-gpu-force`: `nvidia` or `amd` (any case) picks the source. Forced
+  `nvidia` with no `nvidia-smi` gives `unknown`, with no AMD fallback. The
+  default is empty.
+
+`gpu-usage` (the label is `GPU`): the body of NVIDIA is `|23%|45%|`. The body of
+AMD is `42%|17%`. On macOS the body is the first `Device Utilization %` of
+`ioreg -r -d 1 -w 0 -c IOAccelerator`: `37%`. If `ioreg` has no such value, the
+body is `unknown`.
+
+- `@bar-gpu-usage-label`: the label. An empty value gives no label.
+- `@bar-gpu-usage-interval`: the default is 5.
+
+`gpu-ram-usage` (the label is `VRAM`): the body of NVIDIA is `|3GB/8GB|`. The
+body of AMD is `1.2GB/8.0GB`, with the sizes in the form of `numfmt --to=iec` and
+a `B` (below 10 one decimal, else a whole number, both rounded up). On macOS the
+body is `unknown`.
+
+- `@bar-gpu-ram-usage-label`: the label.
+- `@bar-gpu-ram-usage-percent`: a switch. For NVIDIA, the body is `|37%|` (the
+  used memory in percent of the total, with no decimals). The default is false.
+- `@bar-gpu-ram-usage-used-accuracy` and `@bar-gpu-ram-usage-total-accuracy`: for
+  NVIDIA, the form of the used memory and of the total in GB. `d` (the default)
+  is a whole number, with no rounding. `.0f`, `.1f`, `.2f` and `.3f` give that
+  number of decimals: `|3.0GB/8.0GB|` for `.1f`. Any other value is `d`.
+- `@bar-gpu-ram-usage-interval`: the default is 5.
+
+`gpu-power-draw` (the label is `GPU`): the body of NVIDIA is `|95W/250W|` (the
+power and the limit, with no decimals). The body of AMD is `45/250W` (the
+average power and its cap, from `power1_average` and `power1_cap_max` of the
+`hwmon` device). On macOS the body is `unknown`.
+
+- `@bar-gpu-power-draw-label`: the label.
+- `@bar-gpu-power-draw-percent`: a switch. For NVIDIA, the body is `|38%|` (the
+  power in percent of the limit). The default is false.
+- `@bar-gpu-power-draw-interval`: the default is 5.
+
+The percent and accuracy options do not change the text of AMD.
+
+### mpc
+
+The text is the song that `mpc` shows. The job runs `mpc current -f <format>`.
+The word shows the output with each run of white space made one space.
+
+- `@bar-mpc-format`: the format of `mpc`. The default is `%title% - %artist%`.
+- `@bar-mpc-interval`: the default is 5.
+
+### playerctl
+
+The text is the first line of `playerctl metadata --format <format>`, cut to a
+number of characters. The default text is
+`Now playing: Artist - Album - Title`. The title does not scroll.
+
+- `@bar-playerctl-format`: the format of `playerctl`. The default is
+  `Now playing: {{ artist }} - {{ album }} - {{ title }}`.
+- `@bar-playerctl-length`: the most characters of the text. The default is 25.
+  0, and a value that is not a number, mean no limit.
+- `@bar-playerctl-interval`: the default is 5.
+
+### spotify-tui
+
+The text is the first line of `spt playback -f <format>`. The job first runs
+`spt list --devices`, and it runs the second command only when there is a device
+(the answer is not `No devices available`).
+
+- `@bar-spotify-tui-format`: the format of `spt`. The default is
+  `%f %s %t - %a`.
+- `@bar-spotify-tui-max-len`: the most characters of the text. The default is 0,
+  that is no limit. A value that is not a number is also no limit.
+- `@bar-spotify-tui-interval`: the default is 5.
+
+### spr
+
+The text is the icon of the state and `<artists> - <title>` of the track:
+`♪ Artist - Song`. The job runs `spotify_player get key playback` and passes it
+to `jq`, so both tools must be installed. The icon is the play icon while the
+track plays and the pause icon when it does not. When the player does not run,
+the text is `spotify not running`. If the output has any other form (an error
+text of `spotify_player`), the word shows nothing.
+
+- `@bar-spr-length`: the most characters of `<artists> - <title>`. A longer text
+  is cut and `...` follows it. The default is 25. 0, and a value that is not a
+  number, mean no limit.
+- `@bar-spr-play-icon`: the default is `♪ ` (with a space).
+- `@bar-spr-pause-icon`: the default is `❚❚ ` (with a space). The bar adds no
+  space after an icon: put it in the value.
+- `@bar-spr-interval`: the default is 5.
+
+### mac-player
+
+This word works on macOS only. On other systems it has no command and no text.
+The job finds the first of the Spotify app and the Music app that runs
+(`pgrep -x Spotify`, else `pgrep -x Music`). Then a short AppleScript, one for
+each app, gives the state, the artist and the title of the track. The word does
+not read the tabs of a browser. The first time, macOS can ask you to allow the
+control of the app.
+
+The text is the icon, a space, and `<artist> - <title>` (cut as for `spr`):
+`♪ Artist - Song`. A paused player gives the pause icon, a player that is stopped
+gives `stopped`, and no player gives `not running`.
+
+- `@bar-mac-player-length`: the most characters of `<artist> - <title>`. The
+  default is 25. 0, and a value that is not a number, mean no limit.
+- `@bar-mac-player-play-icon`: the default is `♪`. The bar adds a space after
+  the icon. An empty icon gives the bare text.
+- `@bar-mac-player-pause-icon`: the default is `❚❚ `.
+- `@bar-mac-player-interval`: the default is 5.
+
 ## Your own segments
 
 A command segment runs a command of yours and shows what it prints. Use it
-for what the data segments do not give: a git branch, the weather, a count of
-mail. You write the command in an option, and you put the name in `@bar`:
+for what the data segments and the tool segments do not give: a count of mail,
+the state of a tool of your own. You write the command in an option, and you put the name in `@bar`:
 
 ```text
 set -g @bar "sessions windows fill weather time"
@@ -537,8 +965,11 @@ test of the clean up uses the variable `RETMUX_TEST_BAR_TIDY` (see
 
 ### Ready segments
 
-These lines show a git branch, the kubectl context and the weather. The git and
-kubectl commands show only the name, with no status marks:
+The words `git`, `kubernetes-context` and `weather` are built in (see "Tool
+segments"), so you need no command for them. A command segment of the same name
+wins over the built-in word. These lines show how, with the command form: a git
+branch, the kubectl context and the weather. The git and kubectl commands show
+only the name, with no status marks:
 
 ```text
 set -g @bar "sessions windows fill git kubernetes-context weather battery"
@@ -595,9 +1026,10 @@ The glyph is drawn as you write it, so you can use plain text such as `>`.
 
 The rules:
 
-- Only the segments `sessions`, `windows`, `panes` and the data segments have
-  a background. A glyph joins the backgrounds of the two segments that it sits
-  between (the `bg=` of their styles). A data segment that draws nothing has no
+- Only the segments `sessions`, `windows`, `panes`, the data segments, the tool
+  segments and the command segments have a background. A glyph joins the
+  backgrounds of the two segments that it sits
+  between (the `bg=` of their styles). A segment that draws nothing has no
   glyph. A segment whose style has no `bg=` is drawn on the bar, so its glyphs
   use the background of `@bar-style` (the default styles of `uptime` and
   `cpu-arch` are so).
@@ -657,19 +1089,50 @@ worked out at each redraw and are not kept.
 If no `@bar` has a data word, retmux reads nothing for these segments. With
 `status off` the bar is not drawn and nothing is read.
 
+The tool segments have their own interval for each word, and they also start a
+run only when the bar redraws (see "Tool segments").
+
 ## Limits
 
 - Two sessions with different values of `@bar-network-bandwidth-interface`
   reset each other: the speed shows `0.00 B/s` at each change.
 - The ssh config is read only as far as `Host` names without a pattern.
   `Include` lines and `Host` lines with `*` or `?` are not followed.
-- On macOS, `battery` shows the no-battery label, and `sys-temp`,
-  `tmux-ram-usage` and `network-bandwidth` draw nothing yet. These work on
-  macOS: `cpu-usage`, load, `ram-usage`, `uptime`, `cpu-arch`, `time`,
-  `network-vpn`, and the words of one client (`cwd`, `attached-clients`,
-  `synchronize-panes`, `ssh-session` and `continuum`).
+- On macOS, `sys-temp`, `tmux-ram-usage` and `network-bandwidth` draw nothing
+  yet. These work on macOS: `battery`, `cpu-usage`, load, `ram-usage`, `uptime`,
+  `cpu-arch`, `time`, `network-vpn`, and the words of one client (`cwd`,
+  `attached-clients`, `synchronize-panes`, `ssh-session` and `continuum`).
 - The `time` segment does not change `clock-mode-style`.
-- `network-vpn` has no Tailscale branch yet.
+- The macOS paths are not tested on a Mac. This is the `battery` word (`pmset`),
+  `gpu-usage` (`ioreg`), `mac-player`, and the Wi-Fi name and the ping of
+  `network` and `network-ping`. The parts that read their output are tested with
+  sample text on Linux, but the commands have never run on a Mac.
+- There is no `sudo` in any tool word. So on macOS `gpu-ram-usage` and
+  `gpu-power-draw` show `unknown`, because the macOS tool for these values
+  (`powermetrics`) needs `sudo`.
+- A tool segment makes no key binding. Bind the keys of a player yourself with
+  `bind-key` and `run-shell`, for example
+  `bind-key F9 run-shell 'playerctl play-pause'`.
+- A title of a player does not scroll: `playerctl`, `spotify-tui`, `spr` and
+  `mac-player` cut a long text.
+- A run of a tool that never ends is not stopped (see "Tool segments"). When its
+  entry is removed (see "Clean up"), retmux sends SIGTERM to the shell of the
+  job only. A tool that the shell started can stay in the system.
+- `git`, `hg`, `fossil` and `terraform` run their tool in each pane directory,
+  at each interval. The files of a repository (the config of git with its
+  filters, the extensions and hooks of hg) can run code there, as the prompts of
+  shells do that call these tools. `git` runs with `core.fsmonitor=false` and
+  `--no-optional-locks`, but a repository still has its own config.
+- The words `network`, `network-ping`, `network-public-ip` and `weather` use the
+  network, and only when they are in `@bar`. `network` and `network-ping` send a
+  ping to the hosts that you name. `network-public-ip` asks ifconfig.me, and
+  `weather` asks wttr.in, with the place that you set. These two services see
+  the address of the machine.
+- A tool segment runs its tool with the global environment of the server, as
+  `#()` does. A variable that you export in the shell of a pane (`KUBECONFIG`,
+  `KRB5CCNAME`, or the setting of a per-shell tool such as kubie or kubeswitch)
+  is not seen. `kubectl config use-context` is seen, because it changes the
+  file. `set-environment -g` is seen too.
 
 ## Keep a status-right of your own
 
@@ -706,16 +1169,4 @@ Nerd Font. For a bar without special glyphs, leave `@bar-powerline` unset.
 
 ## What comes later
 
-These built-in segments are planned for later parts. They need a tool or the
-network. They are not in retmux yet:
-
-- The branch and the status of a version control system (git, hg and fossil).
-- The kubernetes context and the terraform workspace.
-- The use of the GPU, its memory and its power.
-- The track of a media player.
-- The name of the network, the ping time and the public IP address.
-- The weather.
-- The Kerberos ticket.
-
-Smart window names are also planned. Until then, a command segment can show the
-same data.
+Smart window names are planned. They are not in retmux yet.

@@ -20,9 +20,12 @@ under `/proc` and `/sys` that the data segments of the status bar read
 (`/proc/stat`, `/proc/meminfo`, `/sys/class/power_supply` and so on). With it a
 regress script gives fixed battery, CPU, memory, uptime, temperature and network
 values. It does not apply to `tmux-ram-usage` (that segment always reads the
-real `/proc`), to `network-vpn` (it asks the system for the addresses), or to
-the words of one client (`cwd`, `attached-clients`, `synchronize-panes`,
-`ssh-session`, `continuum`). If it is not set, retmux uses the real paths. See `regress/bar-data.sh`.
+real `/proc`), to `network-vpn` (it asks the system for the addresses), to the
+words of one client (`cwd`, `attached-clients`, `synchronize-panes`,
+`ssh-session`, `continuum`), or to the tool words (they run tools; the one
+exception is the AMD part of `gpu-usage`, `gpu-ram-usage` and `gpu-power-draw`,
+which reads `/sys/class/drm` through it). If it is not set, retmux uses the real
+paths. See `regress/bar-data.sh` and `regress/bar-tools.sh`.
 
 ## RETMUX_TEST_BAR_TIDY
 
@@ -32,3 +35,52 @@ retmux removes a command segment of the status bar that no bar showed, and
 stops its process (see "Your own segments" in [bar.md](bar.md)). With it a
 regress script does not wait for a minute. A value that is not a number is
 ignored. If it is not set, retmux uses 60 seconds. See `regress/bar-plugin.sh`.
+
+## Tests of the tool words
+
+The tool words of the status bar (see "Tool segments" in [bar.md](bar.md)) run
+tools. A test must never run the real tool of the machine (a real `kubectl`, a
+real `curl`, the VPN of the machine) and must not use the network. The scripts
+use a fake tool:
+
+- The script makes a directory `$FAKE` and writes an executable `#!/bin/sh`
+  script for each tool in it, named as the tool (`kubectl`, `ping`, `curl`,
+  `tailscale` and so on). A fake can log its arguments to a file, so the test
+  can see what the word asked for.
+- The script puts that directory first in the PATH of the server, before it sets
+  `@bar`: `set-environment -g PATH "$FAKE:/usr/bin:/bin"`. The tool words run
+  their tools with the global environment of the server, so they find the fake
+  first. `regress/bar-data.sh` does the same with a fake `tailscale`, so the
+  real one never runs.
+- A hostile value (a ping server `x; touch FILE`) is set as an option, and the
+  test checks that the file does not exist and that the fake got one argument.
+- For a tool that never ends, the fake is a loop. The test counts its processes
+  with `ps` by the unique path of the fake script (never by the name of a
+  process) and ends the one process with `kill` and its PID.
+
+The scripts for the tool words. Each one fails on tmux 3.8 on purpose (tmux 3.8
+has no `@bar`):
+
+- `regress/bar-git.sh`: the `git` word with a real git in a temporary repository.
+  The name of the directory has a quote, spaces and a `#`. It checks a clean
+  repository, a changed one, a branch name with a `#`, a directory that is not a
+  repository, `@bar-git-no-repo-message`, and that a command segment of the same
+  name wins. The script is skipped when `git` is not installed.
+- `regress/bar-vcs.sh`: `hg`, `fossil` and `terraform`. The `hg` part uses a real
+  `hg` (it is skipped when `hg` is not installed), also from a subdirectory of
+  the repository. The `fossil` part uses a fake `fossil`. The `terraform` part
+  uses directories with and without `.terraform`.
+- `regress/bar-tools.sh`: `kubernetes-context`, `krbtgt`, `network`,
+  `network-ping`, `network-public-ip`, `weather`, the GPU words (NVIDIA with a
+  fake `nvidia-smi`, AMD with a fixture tree in `RETMUX_TEST_SYSROOT`), `mpc`,
+  `playerctl`, `spotify-tui`, `spr` (with the real `jq`, skipped when it is not
+  installed), `mac-player` (shows nothing off macOS) and the Tailscale branch of
+  `network-vpn`. It also checks hostile values, a tool that never ends (it runs
+  once only), and a tool that exits with 127.
+
+A pitfall of these tests: before an entry has its own first result, the word
+shows the last result of the same word. So a check that follows another check
+of the same word can pass on the old result. Order the checks so that stale data
+cannot pass: after a change of an option that changes the command, wait for a
+text that the check before did not show, and not for a text that can be the old
+one.
