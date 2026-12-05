@@ -95,11 +95,33 @@ what tmux 3.8 does. Only `display-message -a` lists two more formats.
     `foot.ini`.
   - `message`: a message in the status line, such as
     `agent claude in main:1.0 is done`.
+  - `system`: a desktop notification that the server shows by itself
+    (`notify-send` on Linux, `osascript` on macOS), once for each notice, not
+    once for each client. It also works when no client is attached and while
+    the terminal window has the focus. retmux reads `system` from the global
+    option only (`set -g @agents-notify ...`); `terminal` and `message` can
+    differ for each client. On a remote server, the notification shows on the
+    server. omp also runs `notify-send` by itself: turn this off in omp, or
+    start omp with `PI_NO_DESKTOP_NOTIFY=1`, to get only the retmux
+    notification.
   - The user hooks `@agent-done` and `@agent-blocked` run on each notice,
     whatever `@agents-notify` is. They run for the pane of the agent, with
     the formats `hook_agent_name`, `hook_agent_state`, `hook_pane`,
     `hook_window`, `hook_window_index`, `hook_session` and
     `hook_session_name`. `wait-for -E @agent-done` waits for the next one.
+- **Programs that report their state.** A program can say its own state with
+  the Program Status protocol (OSC 7501): `state=` with `working`, `blocked`,
+  `done`, `error`, `idle` or `clear`, and `app=NAME`. omp and Antigravity do
+  this. A pane that gets such a report is an agent pane with that state,
+  whatever the name of its program is. The signs on the screen and the bell
+  do not change a reported state. `state=clear` gives the pane back to the
+  guess. A program can ask `OSC 7501 ; ?`: retmux gives the same sequence
+  back, so the program knows that it must report (Antigravity asks at the
+  start, and reports only after the reply). The record of a program goes when
+  the program ends and the shell is in front of the terminal again. A `done`
+  state that you have not seen stays until you look at the pane. retmux
+  ignores a report with an `id` (a child record), and it ignores `kind`,
+  `progress`, `title` and `msg` for now.
 - **How retmux finds agents.** A pane is an agent pane if its foreground job
   runs a known agent: the agents that herdr knows (for example `claude`,
   `codex`, `gemini`, `opencode`, `agy` for Antigravity, `omp` for Oh My Pi,
