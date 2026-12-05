@@ -20,6 +20,7 @@ unsafe fn grid_view_y(gd: *mut grid, y: u32) -> u32 {
     unsafe { (*gd).hsize + (y) }
 }
 
+#[inline]
 pub unsafe fn grid_view_get_cell(gd: *mut grid, px: u32, py: u32, gc: *mut grid_cell) {
     unsafe {
         *gc = grid_get_cell(&*gd, grid_view_x(gd, px), grid_view_y(gd, py));
@@ -318,6 +319,28 @@ mod tests {
             let gd = grid_with_lines(&[2]);
             grid_view_delete_lines_region(gd, 4, 0, 1, 8);
             assert_eq!(lines_and_flags(gd), ("bcde.f".to_string(), vec![1]));
+            grid_destroy(gd);
+        }
+    }
+
+    /// A cell of the view is read from the line that is below the history, and a cell outside the
+    /// line is the default cell.
+    #[test]
+    fn view_cells_are_read_below_the_history() {
+        // SAFETY: the grid is created and destroyed here.
+        unsafe {
+            let gd = grid_with_lines(&[]);
+            grid_scroll_history(&mut *gd, 8);
+            grid_scroll_history(&mut *gd, 8);
+            let mut gc = GRID_DEFAULT_CELL;
+
+            for (py, ch) in [(0, b'c'), (3, b'f'), (4, b' ')] {
+                grid_view_get_cell(gd, 0, py, &mut gc);
+                assert_eq!(gc.data.data[0], ch, "line {py}");
+            }
+            utf8_set(&mut gc.data, b'z');
+            grid_view_get_cell(gd, 7, 0, &mut gc);
+            assert!(grid_cells_equal(&gc, &GRID_DEFAULT_CELL));
             grid_destroy(gd);
         }
     }
