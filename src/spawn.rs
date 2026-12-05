@@ -627,7 +627,7 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
             closefrom(STDERR_FILENO + 1);
             sigprocmask(SIG_SETMASK, &raw mut oldset, null_mut());
             log_close();
-            environ_push(child);
+            environ_push(&*child);
 
             // If given multiple arguments, use execvp(). Copy the arguments to
             // ensure they end in a NULL.

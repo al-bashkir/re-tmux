@@ -193,7 +193,7 @@ pub unsafe fn job_run(
                         }
                     }
 
-                    environ_push(env);
+                    environ_push(&*env);
                     environ_free(env);
 
                     if !flags.intersects(job_flag::JOB_PTY) {

@@ -31,6 +31,12 @@ pub unsafe fn fnmatch(pattern: *const u8, name: *const u8, flags: c_int) -> c_in
     unsafe { ::libc::fnmatch(pattern.cast(), name.cast(), flags) }
 }
 
+/// Does the shell pattern match the name (`fnmatch`)? An error of `fnmatch` is no match.
+pub fn fnmatch_c(pattern: &std::ffi::CStr, name: &std::ffi::CStr, flags: c_int) -> bool {
+    // SAFETY: both are NUL-terminated strings that live for the whole call.
+    unsafe { ::libc::fnmatch(pattern.as_ptr(), name.as_ptr(), flags) == 0 }
+}
+
 pub unsafe fn gethostname(name: *mut u8, len: size_t) -> c_int {
     unsafe { ::libc::gethostname(name.cast(), len) }
 }

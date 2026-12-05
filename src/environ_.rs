@@ -41,6 +41,10 @@ impl EnvironEntry {
         self.value.as_ref().map(|v| v.to_bytes())
     }
 
+    pub fn name_c(&self) -> &CStr {
+        &self.name
+    }
+
     /// The name as a C string (adapter for code that reads C strings).
     pub fn name_ptr(&self) -> *const u8 {
         self.name.as_ptr().cast()
@@ -138,6 +142,86 @@ impl Environ {
                 None => dst.clear(entry.name()),
             }
         }
+    }
+
+    /// Update the variables from those of `src` (the environment of a client). For each
+    /// pattern of the update-environment option, the variables of `src` whose names match are
+    /// set, with no flags. If none matches, the variable that has the pattern as its name is
+    /// marked as removed.
+    ///
+    /// A value that is not valid UTF-8 is stored as `%s-invalid-utf8` (`_b` prints it so), as
+    /// the code that this replaces did.
+    pub fn update(&mut self, patterns: &[Vec<u8>], src: &Environ) {
+        for pattern in patterns {
+            let pattern = c_string(pattern);
+            let mut found = false;
+            for entry in src.iter() {
+                if crate::libc::fnmatch_c(&pattern, entry.name_c(), 0) {
+                    // A removed variable prints as a null pointer does.
+                    let value = format!("{}", _b(entry.value().unwrap_or(b"(null)")));
+                    self.set(entry.name(), environ_flags::empty(), value.as_bytes());
+                    found = true;
+                }
+            }
+            if !found {
+                self.clear(pattern.to_bytes());
+            }
+        }
+    }
+
+    /// Log the variables that have a value and a name, each as `prefix` and `NAME=value`.
+    pub fn log(&self, prefix: &str) {
+        for entry in self.iter() {
+            if let Some(value) = entry.value()
+                && !entry.name().is_empty()
+            {
+                log_debug!("{}{}={}", prefix, _b(entry.name()), _b(value));
+            }
+        }
+    }
+
+    /// The environment of a child of a session: the global variables, then those of the
+    /// session (with its ID), then the ones that tmux sets. `default_terminal` is the value of
+    /// the option of that name and is used when `no_term` is false. The same rule for bytes
+    /// that are not UTF-8 as in `update` holds for the terminal and the socket path.
+    pub fn for_session(
+        global: &Environ,
+        session: Option<(&Environ, u32)>,
+        default_terminal: &[u8],
+        socket_path: &[u8],
+        no_term: bool,
+    ) -> Environ {
+        let mut env = Environ::new();
+        let none = environ_flags::empty();
+
+        global.copy_to(&mut env);
+        if let Some((session_env, _)) = session {
+            session_env.copy_to(&mut env);
+        }
+
+        if !no_term {
+            env.set(
+                b"TERM",
+                none,
+                format!("{}", _b(default_terminal)).as_bytes(),
+            );
+            env.set(b"TERM_PROGRAM", none, b"tmux");
+            env.set(b"TERM_PROGRAM_VERSION", none, getversion().as_bytes());
+            env.set(b"COLORTERM", none, b"truecolor");
+        }
+
+        #[cfg(feature = "systemd")]
+        {
+            env.clear(b"LISTEN_PID");
+            env.clear(b"LISTEN_FDS");
+            env.clear(b"LISTEN_FDNAMES");
+        }
+
+        let idx = session.map_or(-1, |(_, id)| id as i32);
+        let tmux = format!("{},{},{}", _b(socket_path), std::process::id(), idx);
+        env.set(b"TMUX", none, tmux.as_bytes());
+
+        env
     }
 }
 
@@ -250,38 +334,28 @@ pub unsafe fn environ_unset(env: *mut Environ, name: *const u8) {
     unsafe { (*env).unset(CStr::from_ptr(name.cast()).to_bytes()) };
 }
 
+/// Update the variables of a session from those of a client: for each pattern of the
+/// update-environment option, the variables of the client whose names match are copied and, if
+/// none matches, the variable of the name is marked as removed (adapter for old callers).
+///
 /// # Safety
-/// `oo`, `src` and `dst` are valid pointers; `src` and `dst` are not the same environment.
+/// `oo` is a valid pointer to options; `src` and `dst` are valid pointers to two different
+/// environments.
 pub unsafe fn environ_update(oo: *mut options, src: *mut Environ, dst: *mut Environ) {
-    // SAFETY: as the caller says.
+    // SAFETY: as the caller says; the patterns are copied out before `dst` changes.
     unsafe {
-        let mut found;
-
         let o = options_get(&mut *oo, "update-environment");
         if o.is_null() {
             return;
         }
+        let mut patterns = Vec::new();
         let mut a = options_array_first(o);
         while !a.is_null() {
             let ov = options_array_item_value(a);
-            found = false;
-            for envent in (*src).iter() {
-                if libc::fnmatch((*ov).string, envent.name_ptr(), 0) == 0 {
-                    environ_set!(
-                        dst,
-                        envent.name_ptr(),
-                        environ_flags::empty(),
-                        "{}",
-                        _s(envent.value_ptr()),
-                    );
-                    found = true;
-                }
-            }
-            if !found {
-                environ_clear(dst, (*ov).string);
-            }
+            patterns.push(cstr_bytes((*ov).string).unwrap_or_default().to_vec());
             a = options_array_next(a);
         }
+        (*dst).update(&patterns, &*src);
     }
 }
 
@@ -289,20 +363,22 @@ pub unsafe fn environ_update(oo: *mut options, src: *mut Environ, dst: *mut Envi
 ///
 /// # Safety
 /// Call it in a child after fork: it changes the environment of the process, which another
-/// thread must not read, and `env` is a valid pointer to an `Environ`.
-pub unsafe fn environ_push(env: *mut Environ) {
+/// thread must not read.
+pub unsafe fn environ_push(env: &Environ) {
+    use std::os::unix::ffi::OsStrExt as _;
+
     // SAFETY: as the caller says; `environ` is the C array of variables, and a new empty array
     // starts the environment of the child.
     unsafe {
         environ = xcalloc_::<*mut u8>(1).as_ptr();
-        for envent in (*env).iter() {
-            if envent.value().is_some()
+        for envent in env.iter() {
+            if let Some(value) = envent.value()
                 && !envent.name().is_empty()
                 && !envent.flags.intersects(ENVIRON_HIDDEN)
             {
                 std::env::set_var(
-                    cstr_to_os(envent.name_ptr()),
-                    cstr_to_os(envent.value_ptr()),
+                    std::ffi::OsStr::from_bytes(envent.name()),
+                    std::ffi::OsStr::from_bytes(value),
                 );
             }
         }
@@ -316,84 +392,36 @@ macro_rules! environ_log {
 }
 pub(crate) use environ_log;
 
+/// Log the variables (adapter for `environ_log!`).
+///
 /// # Safety
 /// `env` is a valid pointer to an `Environ`.
 pub unsafe fn environ_log_(env: *mut Environ, args: std::fmt::Arguments) {
-    let prefix = args.to_string();
-
     // SAFETY: as the caller says.
-    for envent in unsafe { (*env).iter() } {
-        if envent.value().is_some() && !envent.name().is_empty() {
-            log_debug!(
-                "{}{}={}",
-                prefix,
-                // SAFETY: the pointers are the C strings of the entry.
-                unsafe { _s(envent.name_ptr()) },
-                // SAFETY: as above.
-                unsafe { _s(envent.value_ptr()) }
-            );
-        }
-    }
+    unsafe { (*env).log(&args.to_string()) };
 }
 
+/// The environment of a child of a session (adapter for old callers).
+///
 /// # Safety
 /// `s` is null or a valid pointer to a session; `GLOBAL_ENVIRON` is set up.
 pub unsafe fn environ_for_session(s: *mut session, no_term: c_int) -> *mut Environ {
-    let env: *mut Environ = environ_create().as_ptr();
-
-    // SAFETY: as the caller says; `env` is new.
+    // SAFETY: as the caller says.
     unsafe {
-        environ_copy(GLOBAL_ENVIRON, env);
-        if !s.is_null() {
-            environ_copy((*s).environ, env);
-        }
-
-        if no_term == 0 {
-            let value = options_get_string_(GLOBAL_OPTIONS, "default-terminal");
-            environ_set!(env, c!("TERM"), environ_flags::empty(), "{}", _s(value));
-            environ_set!(
-                env,
-                c!("TERM_PROGRAM"),
-                environ_flags::empty(),
-                "{}",
-                "tmux"
-            );
-            environ_set!(
-                env,
-                c!("TERM_PROGRAM_VERSION"),
-                environ_flags::empty(),
-                "{}",
-                getversion()
-            );
-            environ_set!(
-                env,
-                c!("COLORTERM"),
-                environ_flags::empty(),
-                "{}",
-                "truecolor"
-            );
-        }
-
-        #[cfg(feature = "systemd")]
-        {
-            environ_clear(env, c!("LISTEN_PID"));
-            environ_clear(env, c!("LISTEN_FDS"));
-            environ_clear(env, c!("LISTEN_FDNAMES"));
-        }
-
-        let idx = if !s.is_null() { (*s).id as i32 } else { -1 };
-
-        environ_set!(
-            env,
-            c!("TMUX"),
-            environ_flags::empty(),
-            "{},{},{}",
-            _s(SOCKET_PATH),
-            std::process::id(),
-            idx,
-        );
-
-        env
+        let term = if no_term == 0 {
+            options_global_string("default-terminal")
+        } else {
+            Vec::new()
+        };
+        // A null path prints as C prints it, as the old code did through `_s`.
+        let socket_path = cstr_bytes(SOCKET_PATH).unwrap_or(b"(null)");
+        let session = if s.is_null() {
+            None
+        } else {
+            (*s).environ.as_ref().map(|env| (env, (*s).id))
+        };
+        let env = Environ::for_session(&*GLOBAL_ENVIRON, session, &term, socket_path, no_term != 0);
+        Box::into_raw(Box::new(env))
     }
 }
 
@@ -506,5 +534,133 @@ mod tests {
             env.set(format!("V{i}").as_bytes(), environ_flags::empty(), b"x");
         }
         assert_eq!(std::ptr::from_ref(env.find(b"M").unwrap()), before);
+    }
+
+    fn value_of(env: &Environ, name: &[u8]) -> Option<Vec<u8>> {
+        env.find(name).and_then(|e| e.value()).map(<[u8]>::to_vec)
+    }
+
+    fn patterns(list: &[&[u8]]) -> Vec<Vec<u8>> {
+        list.iter().map(|p| p.to_vec()).collect()
+    }
+
+    #[test]
+    fn update_copies_what_matches_and_clears_what_does_not() {
+        let mut src = Environ::new();
+        src.set(b"DISPLAY", ENVIRON_HIDDEN, b":0");
+        src.set(b"XDG_A", environ_flags::empty(), b"a");
+        src.set(b"XDG_B", environ_flags::empty(), b"b");
+        src.set(b"OTHER", environ_flags::empty(), b"o");
+        let mut dst = Environ::new();
+        dst.set(b"DISPLAY", ENVIRON_HIDDEN, b"old");
+        dst.set(b"KEEP", ENVIRON_HIDDEN, b"k");
+        dst.update(&patterns(&[b"DISPLAY", b"XDG_*", b"MISSING"]), &src);
+        assert_eq!(value_of(&dst, b"DISPLAY"), Some(b":0".to_vec()));
+        // The flags of a copied variable are reset.
+        assert_eq!(dst.find(b"DISPLAY").unwrap().flags.bits(), 0);
+        assert_eq!(value_of(&dst, b"XDG_A"), Some(b"a".to_vec()));
+        assert_eq!(value_of(&dst, b"XDG_B"), Some(b"b".to_vec()));
+        assert!(dst.find(b"OTHER").is_none());
+        let missing = dst.find(b"MISSING").unwrap();
+        assert_eq!((missing.value(), missing.flags.bits()), (None, 0));
+        assert_eq!(value_of(&dst, b"KEEP"), Some(b"k".to_vec()));
+    }
+
+    #[test]
+    fn update_clears_an_old_variable_but_keeps_its_flags() {
+        let src = Environ::new();
+        let mut dst = Environ::new();
+        dst.set(b"GONE", ENVIRON_HIDDEN, b"x");
+        dst.update(&patterns(&[b"GONE"]), &src);
+        let gone = dst.find(b"GONE").unwrap();
+        assert_eq!(
+            (gone.value(), gone.flags.bits()),
+            (None, ENVIRON_HIDDEN.bits())
+        );
+    }
+
+    // The value of a variable that is not valid UTF-8 is not copied byte for byte: it becomes the
+    // text `%s-invalid-utf8`. This pins what retmux prints now; C tmux copies the bytes.
+    #[test]
+    fn update_stores_a_text_for_a_value_that_is_not_utf8() {
+        let mut src = Environ::new();
+        src.set(b"BAD", environ_flags::empty(), b"a\xffb");
+        src.set(b"GOOD", environ_flags::empty(), "\u{e9}t\u{e9}".as_bytes());
+        let mut dst = Environ::new();
+        dst.update(&patterns(&[b"*"]), &src);
+        assert_eq!(value_of(&dst, b"BAD"), Some(b"%s-invalid-utf8".to_vec()));
+        assert_eq!(
+            value_of(&dst, b"GOOD"),
+            Some("\u{e9}t\u{e9}".as_bytes().to_vec())
+        );
+    }
+
+    #[test]
+    fn update_with_no_pattern_does_nothing() {
+        let mut src = Environ::new();
+        src.set(b"A", environ_flags::empty(), b"1");
+        let mut dst = Environ::new();
+        dst.update(&[], &src);
+        assert!(dst.iter().next().is_none());
+    }
+
+    fn session_env_for_tests() -> Environ {
+        let mut global = Environ::new();
+        global.set(b"G", environ_flags::empty(), b"global");
+        global.set(b"S", environ_flags::empty(), b"from global");
+        global.set(b"TERM", environ_flags::empty(), b"from global");
+        global
+    }
+
+    #[test]
+    fn for_session_sets_what_tmux_sets() {
+        let global = session_env_for_tests();
+        let mut session = Environ::new();
+        session.set(b"S", environ_flags::empty(), b"from session");
+        session.clear(b"G");
+        let env = Environ::for_session(&global, Some((&session, 7)), b"screen", b"/tmp/s", false);
+        assert_eq!(value_of(&env, b"S"), Some(b"from session".to_vec()));
+        // A variable removed in the session is removed in the copy.
+        assert_eq!(value_of(&env, b"G"), None);
+        assert!(env.find(b"G").is_some());
+        assert_eq!(value_of(&env, b"TERM"), Some(b"screen".to_vec()));
+        assert_eq!(value_of(&env, b"TERM_PROGRAM"), Some(b"tmux".to_vec()));
+        assert_eq!(
+            value_of(&env, b"TERM_PROGRAM_VERSION"),
+            Some(getversion().as_bytes().to_vec())
+        );
+        assert_eq!(value_of(&env, b"COLORTERM"), Some(b"truecolor".to_vec()));
+        let want = format!("/tmp/s,{},7", std::process::id());
+        assert_eq!(value_of(&env, b"TMUX"), Some(want.into_bytes()));
+    }
+
+    #[test]
+    fn for_session_without_a_session_or_a_terminal() {
+        let global = session_env_for_tests();
+        let env = Environ::for_session(&global, None, b"ignored", b"/tmp/s", true);
+        assert_eq!(value_of(&env, b"TERM"), Some(b"from global".to_vec()));
+        assert!(env.find(b"COLORTERM").is_none());
+        assert!(env.find(b"TERM_PROGRAM").is_none());
+        let want = format!("/tmp/s,{},-1", std::process::id());
+        assert_eq!(value_of(&env, b"TMUX"), Some(want.into_bytes()));
+    }
+
+    // As for update: the bytes that are not valid UTF-8 become `%s-invalid-utf8`. This pins what
+    // retmux prints now; C tmux copies the bytes.
+    #[test]
+    fn for_session_stores_a_text_for_a_terminal_or_path_that_is_not_utf8() {
+        let global = Environ::new();
+        let env = Environ::for_session(&global, None, b"vt\xff", b"/tmp/\x80s", false);
+        assert_eq!(value_of(&env, b"TERM"), Some(b"%s-invalid-utf8".to_vec()));
+        let want = format!("%s-invalid-utf8,{},-1", std::process::id());
+        assert_eq!(value_of(&env, b"TMUX"), Some(want.into_bytes()));
+    }
+
+    #[test]
+    fn for_session_shows_the_id_as_a_signed_number() {
+        let global = Environ::new();
+        let env = Environ::for_session(&global, Some((&global, u32::MAX)), b"t", b"p", true);
+        let want = format!("p,{},-1", std::process::id());
+        assert_eq!(value_of(&env, b"TMUX"), Some(want.into_bytes()));
     }
 }
