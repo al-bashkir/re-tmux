@@ -50,6 +50,17 @@ pub fn log_get_level() -> i32 {
     LOG_LEVEL.load(DEFAULT_ORDERING)
 }
 
+/// The name of the log file of a process: `tmux-NAME-PID.log`, with the bytes of the name as
+/// they are (a name that is not UTF-8 is a name).
+fn log_file_name(name: &CStr, pid: u32) -> std::ffi::OsString {
+    use std::os::unix::ffi::OsStringExt;
+
+    let mut path = b"tmux-".to_vec();
+    path.extend_from_slice(name.to_bytes());
+    path.extend_from_slice(format!("-{pid}.log").as_bytes());
+    std::ffi::OsString::from_vec(path)
+}
+
 pub fn log_open(name: &CStr) {
     if LOG_LEVEL.load(DEFAULT_ORDERING) == 0 {
         return;
@@ -61,7 +72,7 @@ pub fn log_open(name: &CStr) {
         .read(false)
         .append(true)
         .create(true)
-        .open(format!("tmux-{}-{}.log", name.to_str().unwrap(), pid))
+        .open(log_file_name(name, pid))
     else {
         return;
     };
@@ -214,6 +225,16 @@ mod tests {
 
     fn visible(msg: &[u8]) -> String {
         String::from_utf8(log_vis(msg)).unwrap()
+    }
+
+    #[test]
+    fn the_log_file_name_keeps_the_bytes_of_the_name() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let name = |name: &CStr| log_file_name(name, 4242).as_bytes().to_vec();
+        assert_eq!(name(c"server"), b"tmux-server-4242.log");
+        assert_eq!(name(c"client"), b"tmux-client-4242.log");
+        assert_eq!(name(c"a\xffb\x80"), b"tmux-a\xffb\x80-4242.log");
     }
 
     #[test]
