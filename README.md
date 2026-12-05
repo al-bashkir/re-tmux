@@ -73,7 +73,7 @@ what tmux 3.8 does. Only `display-message -a` lists two more formats.
   end. With `-a`, they go only to agents that are `blocked` or `done`. They
   have no default key: bind them in `retmux.conf`, for example
   `bind N next-agent` and `bind P previous-agent`.
-- **States.** `working`: the agent writes output now. `blocked`: it needs
+- **States.** `working`: the agent shows a sign of work. `blocked`: it needs
   input. `done`: it stopped while you did not look at it. `idle`: it stopped,
   and you saw it. `#{pane_agent_state}` gives the state of a pane (empty if
   the pane does not run an agent). `#{window_agent_state}` gives the most
@@ -107,10 +107,18 @@ what tmux 3.8 does. Only `display-message -a` lists two more formats.
   `crush`. `@agents-names` adds names. retmux also finds an agent that runs
   under `node`, `bun`, `python` or a shell, or that a launcher script starts.
   On Linux it reads `/proc` (at most 32 processes of the job); on macOS it
-  uses `libproc` and `sysctl`. The state comes from the pane output: output
-  makes it `working`, 3 seconds without output make it `done` or `idle`, and
-  a bell makes it `blocked`. This is a guess. An agent can report its true
-  state: `retmux set-agent-state -t "$TMUX_PANE" STATE`, with the state
+  uses `libproc` and `sysctl`. The state comes from signs that an agent shows
+  on the screen, not from the pane output: output alone does not change the
+  state, because clocks, countdowns and redraws write output while an agent
+  does nothing. retmux looks for the signs once a second. A spinner at the
+  start of the pane title, an OSC 9;4 progress bar, or text such as
+  `esc to interrupt` or `Working...` at the bottom of the screen make the
+  state `working`. A permission dialog at the bottom of the screen, or a bell,
+  make it `blocked`. When the signs of work have been gone for 3 seconds, the
+  state is `done`, or `idle` if a client shows the pane. An agent that shows
+  none of these signs stays `idle`. This is a guess. For exact states, an
+  agent can report its true state from its hooks:
+  `retmux set-agent-state -t "$TMUX_PANE" STATE`, with the state
   `working`, `blocked`, `done` or `idle`. `none` stops the reports, so retmux
   guesses again. Always give `-t "$TMUX_PANE"`. Without it, the command acts
   on the active pane of the current window, as tmux commands do.
