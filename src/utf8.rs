@@ -613,7 +613,9 @@ pub fn utf8_from_bytes(mut s: &[u8]) -> Vec<utf8_data> {
 }
 // this can handle the empty vec case
 // but perhaps an explicit check may speed up this common case
-pub fn utf8_to_string(src: &[utf8_data]) -> String {
+/// The bytes of the characters, as `utf8_tocstr` gives them. A character that a pane printed can
+/// be one that is not valid UTF-8 (U+110000), so the result is bytes, not a `String`.
+pub fn utf8_to_bytes(src: &[utf8_data]) -> Vec<u8> {
     let mut dst: Vec<u8> = Vec::new();
 
     for src in src {
@@ -628,7 +630,7 @@ pub fn utf8_to_string(src: &[utf8_data]) -> String {
         dst.extend(src.initialized_slice());
     }
 
-    String::from_utf8(dst).unwrap()
+    dst
 }
 
 /// What `utf8_decode` found at the start of some bytes.
@@ -759,6 +761,18 @@ pub fn utf8_cstrhas(mut s: &[u8], ud: &utf8_data) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pane can print U+110000 (f4 90 80 80): tmux keeps it, so the bytes of a line are not
+    /// always valid UTF-8. The array ends at the first character with size 0.
+    #[test]
+    fn to_bytes_keeps_a_character_that_is_not_valid_utf8() {
+        let a = utf8_data::new(*b"a", 1, 1, 1);
+        let big = utf8_data::new([0xf4, 0x90, 0x80, 0x80], 4, 4, 1);
+        assert!(std::str::from_utf8(&big.data[..4]).is_err());
+        assert_eq!(utf8_to_bytes(&[a, big, a]), b"a\xf4\x90\x80\x80a");
+        assert_eq!(utf8_to_bytes(&[a, utf8_data::default(), a]), b"a");
+        assert_eq!(utf8_to_bytes(&[]), b"");
+    }
 
     /// `utf8_strvis` keeps complete UTF-8 characters and encodes the rest.
     #[test]

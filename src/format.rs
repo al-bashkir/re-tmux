@@ -3711,6 +3711,12 @@ impl From<String> for format_table_type {
     }
 }
 
+impl From<Vec<u8>> for format_table_type {
+    fn from(value: Vec<u8>) -> Self {
+        format_table_type::Bytes(value)
+    }
+}
+
 impl From<&'static str> for format_table_type {
     fn from(value: &'static str) -> Self {
         format_table_type::String(Cow::Borrowed(value))
@@ -7256,7 +7262,7 @@ unsafe fn format_is_word_separator(ws: *const u8, gc: *const grid_cell) -> bool 
 }
 
 /// Return word at given coordinates. Caller frees.
-pub unsafe fn format_grid_word(gd: *mut grid, mut x: u32, mut y: u32) -> String {
+pub unsafe fn format_grid_word(gd: *mut grid, mut x: u32, mut y: u32) -> Vec<u8> {
     unsafe {
         let mut ud: Vec<utf8_data> = Vec::new();
         let mut gc = MaybeUninit::<grid_cell>::uninit();
@@ -7318,12 +7324,12 @@ pub unsafe fn format_grid_word(gd: *mut grid, mut x: u32, mut y: u32) -> String 
             ud.push((*gc).data);
         }
 
-        utf8_to_string(&ud)
+        utf8_to_bytes(&ud)
     }
 }
 
 /// Return line at given coordinates. Caller frees.
-pub unsafe fn format_grid_line(gd: *mut grid, y: u32) -> String {
+pub unsafe fn format_grid_line(gd: *mut grid, y: u32) -> Vec<u8> {
     unsafe {
         let mut ud: Vec<utf8_data> = Vec::new();
         let mut gc = MaybeUninit::<grid_cell>::uninit();
@@ -7342,7 +7348,7 @@ pub unsafe fn format_grid_line(gd: *mut grid, y: u32) -> String {
                 ud.push((*gc).data);
             }
         }
-        utf8_to_string(&ud)
+        utf8_to_bytes(&ud)
     }
 }
 
