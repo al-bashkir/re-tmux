@@ -2120,16 +2120,16 @@ unsafe fn tty_keys_device_attributes(
             for i in 1..n {
                 // log_debug( c!("%s: DA feature: %d\0"), (*c).name, p[i as usize]);
                 if p[i as usize] == 4 {
-                    tty_parse_client_features(c, "sixel", c!(","));
+                    tty_parse_client_features(c, b"sixel", b",");
                 }
                 if p[i as usize] == 21 {
-                    tty_parse_client_features(c, "margins", c!(","));
+                    tty_parse_client_features(c, b"margins", b",");
                 }
                 if p[i as usize] == 28 {
-                    tty_parse_client_features(c, "rectfill", c!(","));
+                    tty_parse_client_features(c, b"rectfill", b",");
                 }
                 if p[i as usize] == 52 {
-                    tty_parse_client_features(c, "clipboard", c!(","));
+                    tty_parse_client_features(c, b"clipboard", b",");
                 }
             }
         }
@@ -2191,7 +2191,7 @@ unsafe fn tty_keys_sync(tty: *mut tty, buf: *const u8, len: usize, size: *mut us
         *size = i;
 
         if matches!(status, 1..=3) {
-            tty_parse_client_features(c, "sync", c!(","));
+            tty_parse_client_features(c, b"sync", b",");
             tty_update_features(tty);
         }
         log_debug!(

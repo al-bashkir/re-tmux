@@ -1702,7 +1702,7 @@ pub unsafe fn format_cb_client_session(ft: *mut format_tree) -> format_table_typ
 pub unsafe fn format_cb_client_termfeatures(ft: *mut format_tree) -> format_table_type {
     unsafe {
         if !(*ft).c.is_null() {
-            return format!("{}", _s(tty_get_features((*(*ft).c).term_features))).into();
+            return tty_get_features((*(*ft).c).term_features).into();
         }
         format_table_type::None
     }

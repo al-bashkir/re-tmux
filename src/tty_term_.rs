@@ -697,7 +697,11 @@ pub unsafe fn tty_term_create(
                 let mut offset = 0;
                 let first = tty_term_override_next(&cstr_to_str(s), &raw mut offset);
                 if !first.is_null() && fnmatch(first, (*term).name, 0) == 0 {
-                    tty_parse_client_features(c, &cstr_to_str(s.add(offset)), c!(":"));
+                    tty_parse_client_features(
+                        c,
+                        cstr_bytes(s.add(offset)).unwrap_or_default(),
+                        b":",
+                    );
                 }
                 a = options_array_next(a);
             }
@@ -711,7 +715,7 @@ pub unsafe fn tty_term_create(
                 // SAFETY: environment values are NUL-terminated strings.
                 let value = CStr::from_ptr(value.as_ptr().cast()).to_bytes();
                 if let Some(feature) = tty_term_colorterm_feature(value) {
-                    tty_parse_client_features(c, feature, c!(","));
+                    tty_parse_client_features(c, feature.as_bytes(), b",");
                 }
             }
 
@@ -741,7 +745,7 @@ pub unsafe fn tty_term_create(
             let s = tty_term_string(term, tty_code_code::TTYC_CLEAR);
             if tty_term_flag(term, tty_code_code::TTYC_XT) != 0 || &s[0..2] == b"\x1b[" {
                 (*term).flags |= term_flags::TERM_VT100LIKE;
-                tty_parse_client_features(c, "bpaste,focus,title", c!(","));
+                tty_parse_client_features(c, b"bpaste,focus,title", b",");
             }
 
             // Add RGB feature if terminal has RGB colours.
@@ -750,7 +754,7 @@ pub unsafe fn tty_term_create(
                 && (!tty_term_has(term, tty_code_code::TTYC_SETRGBF)
                     || !tty_term_has(term, tty_code_code::TTYC_SETRGBB))
             {
-                tty_parse_client_features(c, "RGB", c!(","));
+                tty_parse_client_features(c, b"RGB", b",");
             }
 
             // Apply the features and overrides again.

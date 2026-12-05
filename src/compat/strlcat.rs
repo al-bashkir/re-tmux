@@ -8,11 +8,6 @@ pub unsafe fn strlcat(dst: *mut u8, src: *const u8, size: usize) -> usize {
     unsafe { strlcat_bytes(dst, src, libc::strlen(src), size) }
 }
 
-#[expect(clippy::disallowed_methods)]
-pub unsafe fn strlcat_(dst: *mut u8, src: &str, size: usize) -> usize {
-    unsafe { strlcat_bytes(dst, src.as_ptr(), src.len(), size) }
-}
-
 unsafe fn strlcat_bytes(dst: *mut u8, src: *const u8, src_strlen: usize, size: usize) -> usize {
     unsafe {
         let dst_strlen = libc::strnlen(dst, size);
@@ -29,7 +24,7 @@ unsafe fn strlcat_bytes(dst: *mut u8, src: *const u8, src_strlen: usize, size: u
 
 #[cfg(test)]
 mod tests {
-    use super::{strlcat, strlcat_};
+    use super::strlcat;
 
     /// Appending cuts the result to size - 1 bytes, writes nothing past size, and
     /// returns the length it tried to make (strlen(dst) + strlen(src)).
@@ -39,11 +34,6 @@ mod tests {
         let n = unsafe { strlcat(buf.as_mut_ptr(), c"cdefgh".as_ptr().cast(), 5) };
         assert_eq!(n, 8);
         assert_eq!(&buf, b"abcd\0xxx");
-
-        let mut buf = *b"ab\0xxxxx";
-        let n = unsafe { strlcat_(buf.as_mut_ptr(), "cdefgh", 5) };
-        assert_eq!(n, 8);
-        assert_eq!(&buf, b"abcd\0xxx");
     }
 
     /// A dst with no NUL inside size is left alone (nothing written at dst[size]).
@@ -51,10 +41,6 @@ mod tests {
     fn leaves_a_full_buffer_alone() {
         let mut buf = *b"abcdxxxx";
         let n = unsafe { strlcat(buf.as_mut_ptr(), c"ef".as_ptr().cast(), 4) };
-        assert_eq!(n, 6);
-        assert_eq!(&buf, b"abcdxxxx");
-
-        let n = unsafe { strlcat_(buf.as_mut_ptr(), "ef", 4) };
         assert_eq!(n, 6);
         assert_eq!(&buf, b"abcdxxxx");
     }
