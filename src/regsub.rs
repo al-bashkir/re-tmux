@@ -176,3 +176,94 @@ pub unsafe fn regsub(
         buf
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EXT: c_int = REG_EXTENDED;
+
+    fn sub(pattern: &str, with: &str, text: &str, flags: c_int) -> Option<String> {
+        let (pattern, with, text) = (
+            CString::new(pattern).unwrap(),
+            CString::new(with).unwrap(),
+            CString::new(text).unwrap(),
+        );
+        // SAFETY: the three are C strings.
+        let result = unsafe {
+            regsub(
+                pattern.as_ptr().cast(),
+                with.as_ptr().cast(),
+                text.as_ptr().cast(),
+                flags,
+            )
+        };
+        if result.is_null() {
+            return None;
+        }
+        // SAFETY: the result is a C string that the caller frees.
+        unsafe {
+            let s = CStr::from_ptr(result.cast()).to_string_lossy().into_owned();
+            free_(result);
+            Some(s)
+        }
+    }
+
+    #[test]
+    fn replace_every_match() {
+        assert_eq!(sub("b", "X", "abcb", EXT).as_deref(), Some("aXcX"));
+        assert_eq!(sub("a|c", "-", "abcabc", EXT).as_deref(), Some("-b--b-"));
+        assert_eq!(sub("b+", "[\\0]", "abbc", EXT).as_deref(), Some("a[bb]c"));
+        assert_eq!(sub("B", "X", "abc", EXT).as_deref(), Some("abc"));
+        assert_eq!(
+            sub("B", "X", "abc", EXT | REG_ICASE).as_deref(),
+            Some("aXc")
+        );
+    }
+
+    #[test]
+    fn groups_in_the_replacement() {
+        assert_eq!(
+            sub("(a)(b)", "\\2\\1", "xaby", EXT).as_deref(),
+            Some("xbay")
+        );
+        // A group that did not take part, and a group that does not exist, give nothing and the
+        // digit stays.
+        assert_eq!(
+            sub("(a)|(b)", "<\\1\\2>", "ab", EXT).as_deref(),
+            Some("<a2><1b>")
+        );
+        assert_eq!(sub("(a)", "\\5", "a", EXT).as_deref(), Some("5"));
+    }
+
+    #[test]
+    fn backslash_in_the_replacement() {
+        // A backslash and a character that is not a digit: the backslash goes.
+        assert_eq!(sub("b", "\\x", "abc", EXT).as_deref(), Some("axc"));
+        assert_eq!(sub("b", "\\\\", "abc", EXT).as_deref(), Some("a\\c"));
+        // A backslash at the end stays.
+        assert_eq!(sub("b", "\\", "abc", EXT).as_deref(), Some("a\\c"));
+    }
+
+    #[test]
+    fn anchored_pattern_replaces_the_first_match_only() {
+        assert_eq!(sub("^a", "X", "aaa", EXT).as_deref(), Some("Xaa"));
+        assert_eq!(sub("^", "> ", "abc", EXT).as_deref(), Some("> abc"));
+        assert_eq!(sub("^z", "X", "abc", EXT).as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn empty_matches_step_on_one_character() {
+        assert_eq!(sub("x*", "-", "abc", EXT).as_deref(), Some("a-b-c-"));
+        assert_eq!(sub("x*", "-", "axxb", EXT).as_deref(), Some("a-b-"));
+        assert_eq!(sub("$", "!", "abc", EXT).as_deref(), Some("abc!"));
+    }
+
+    #[test]
+    fn edge_inputs() {
+        assert_eq!(sub("a", "b", "", EXT).as_deref(), Some(""));
+        assert_eq!(sub("", "b", "abc", EXT).as_deref(), Some("abc"));
+        assert_eq!(sub("(", "b", "abc", EXT), None);
+        assert_eq!(sub("a", "b", "aaa", EXT).as_deref(), Some("bbb"));
+    }
+}
