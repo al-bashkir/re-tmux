@@ -11,12 +11,11 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![forbid(unsafe_code)]
+
 use std::{cell::RefCell, collections::BTreeMap, ops::RangeInclusive};
 
 use crate::compat::vis__;
-use crate::options_::{
-    options_array_first, options_array_item_value, options_array_next, options_get,
-};
 use crate::*;
 
 // A single UTF-8 character.
@@ -209,36 +208,28 @@ fn utf8_parse_width_entry(s: &[u8]) -> Option<(RangeInclusive<wchar_t>, u32)> {
     Some((range, width))
 }
 
-/// Rebuild the cache of widths from the default list and the codepoint-widths option.
-pub unsafe fn utf8_update_width_cache() {
-    unsafe {
-        let mut cache = BTreeMap::new();
-        for wc in UTF8_DEFAULT_WIDE {
-            cache.insert(wc, 2);
-        }
-        // A regional indicator is one cell wide; two of them combine into a wide flag.
-        for wc in 0x1F1E6..=0x1F1FF {
-            cache.insert(wc, 1);
-        }
-
-        let o = options_get(&mut *GLOBAL_OPTIONS, "codepoint-widths");
-        let mut a = options_array_first(o);
-        while !a.is_null() {
-            let s = (*options_array_item_value(a)).string;
-            // SAFETY: an array item of a string option holds a NUL-terminated string.
-            if let Some((range, width)) =
-                utf8_parse_width_entry(CStr::from_ptr(s.cast()).to_bytes())
-            {
-                for wc in range {
-                    log_debug!("Unicode width cache: {:08X}={}", wc, width);
-                    cache.insert(wc, width);
-                }
-            }
-            a = options_array_next(a);
-        }
-
-        UTF8_STORE.with(|store| store.borrow_mut().widths = cache);
+/// Rebuild the cache of widths from the default list and the entries of the codepoint-widths
+/// option.
+pub fn utf8_update_width_cache(entries: &[Vec<u8>]) {
+    let mut cache = BTreeMap::new();
+    for wc in UTF8_DEFAULT_WIDE {
+        cache.insert(wc, 2);
     }
+    // A regional indicator is one cell wide; two of them combine into a wide flag.
+    for wc in 0x1F1E6..=0x1F1FF {
+        cache.insert(wc, 1);
+    }
+
+    for entry in entries {
+        if let Some((range, width)) = utf8_parse_width_entry(entry) {
+            for wc in range {
+                log_debug!("Unicode width cache: {:08X}={}", wc, width);
+                cache.insert(wc, width);
+            }
+        }
+    }
+
+    UTF8_STORE.with(|store| store.borrow_mut().widths = cache);
 }
 
 fn utf8_get_size(uc: utf8_char) -> u8 {
@@ -773,12 +764,7 @@ mod tests {
     #[test]
     fn strvis_keeps_utf8_characters() {
         let flag = vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE;
-        // SAFETY: both locale names are NUL-terminated.
-        unsafe {
-            if crate::libc::setlocale(crate::libc::LC_CTYPE, c!("C.UTF-8")).is_null() {
-                crate::libc::setlocale(crate::libc::LC_CTYPE, c!("en_US.UTF-8"));
-            }
-        }
+        crate::libc::set_utf8_locale();
         for (src, want) in [
             ("a\u{e9}b", "a\u{e9}b"),
             ("x\u{4e2d}\u{6587}y", "x\u{4e2d}\u{6587}y"),
@@ -820,12 +806,7 @@ mod tests {
     /// `utf8_has_whitespace` finds the `White_Space` characters and nothing else.
     #[test]
     fn has_whitespace_finds_unicode_whitespace() {
-        // SAFETY: both locale names are NUL-terminated.
-        unsafe {
-            if crate::libc::setlocale(crate::libc::LC_CTYPE, c!("C.UTF-8")).is_null() {
-                crate::libc::setlocale(crate::libc::LC_CTYPE, c!("en_US.UTF-8"));
-            }
-        }
+        crate::libc::set_utf8_locale();
         let ud = |bytes: &[u8]| {
             let mut ud = utf8_data::default();
             ud.data[..bytes.len()].copy_from_slice(bytes);
@@ -972,13 +953,28 @@ mod tests {
         assert_eq!(ud.data, [0; UTF8_SIZE]);
     }
 
+    /// The cache takes the default wide list, then the entries of the option in order (the last
+    /// entry for a codepoint wins), and a new call replaces the whole cache.
+    #[test]
+    fn width_cache_follows_the_entries() {
+        let width = |wc: wchar_t| UTF8_STORE.with(|store| store.borrow().widths.get(&wc).copied());
+        utf8_update_width_cache(&[
+            b"U+3b1=2".to_vec(),
+            b"U+3b1-U+3b2=1".to_vec(),
+            b"bad".to_vec(),
+        ]);
+        assert_eq!(width(0x3b1), Some(1));
+        assert_eq!(width(0x3b2), Some(1));
+        assert_eq!(width(0x3b3), None);
+        assert_eq!(width(0x1F1E6), Some(1));
+        assert_eq!(width(0x1F385), Some(2));
+        utf8_update_width_cache(&[]);
+        assert_eq!(width(0x3b1), None);
+        assert_eq!(width(0x1F1FF), Some(1));
+    }
+
     fn utf8_locale() {
-        // SAFETY: both locale names are NUL-terminated.
-        unsafe {
-            if crate::libc::setlocale(crate::libc::LC_CTYPE, c!("C.UTF-8")).is_null() {
-                crate::libc::setlocale(crate::libc::LC_CTYPE, c!("en_US.UTF-8"));
-            }
-        }
+        crate::libc::set_utf8_locale();
     }
 
     #[test]

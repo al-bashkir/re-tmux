@@ -496,6 +496,17 @@ mod errno_tests {
     }
 }
 
+/// Set the locale of the tests to UTF-8, which the multibyte functions need.
+#[cfg(test)]
+pub fn set_utf8_locale() {
+    // SAFETY: both locale names are NUL-terminated.
+    unsafe {
+        if setlocale(LC_CTYPE, crate::c!("C.UTF-8")).is_null() {
+            setlocale(LC_CTYPE, crate::c!("en_US.UTF-8"));
+        }
+    }
+}
+
 #[cfg(test)]
 mod multibyte_tests {
     use super::*;

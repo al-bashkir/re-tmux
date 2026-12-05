@@ -1021,6 +1021,29 @@ pub fn options_global_string(name: &str) -> Vec<u8> {
         .to_vec()
 }
 
+/// The values of an array option of the global options, in order, each up to its first NUL. It
+/// stops the process, as `options_global_string`, for a name that is not an option.
+pub fn options_global_array(name: &str) -> Vec<Vec<u8>> {
+    // SAFETY: as above; an item of a string array option holds a valid C string, and it is copied
+    // before any other code can change the option.
+    unsafe {
+        // Stops the process when the global options are not set up.
+        options_global();
+        let o = options_get(&mut *GLOBAL_OPTIONS, name);
+        if o.is_null() {
+            fatalx_!("no option {name}");
+        }
+        let mut values = Vec::new();
+        let mut a = options_array_first(o);
+        while !a.is_null() {
+            let s = (*options_array_item_value(a)).string;
+            values.push(CStr::from_ptr(s.cast()).to_bytes().to_vec());
+            a = options_array_next(a);
+        }
+        values
+    }
+}
+
 /// panics if internally stored value is out of range of returned type
 #[track_caller]
 pub fn options_get_number___<T: TryFrom<i64>>(oo: &options, name: &str) -> T {
@@ -1675,7 +1698,7 @@ pub unsafe fn options_push_changes(name: &str) {
         }
 
         if name == "codepoint-widths" {
-            utf8_update_width_cache();
+            utf8_update_width_cache(&options_global_array("codepoint-widths"));
         }
         if name == "input-buffer-size" {
             input_set_buffer_size(options_get_number(GLOBAL_OPTIONS, name) as usize);

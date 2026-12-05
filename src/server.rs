@@ -233,7 +233,7 @@ pub unsafe fn server_start(
         // TODO pledge
 
         input_key_build();
-        utf8_update_width_cache();
+        utf8_update_width_cache(&options_global_array("codepoint-widths"));
         key_bindings_init();
         control_build_events();
         hooks_build_events();
