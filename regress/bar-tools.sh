@@ -7,7 +7,8 @@
 # player words (mpc, playerctl, spotify-tui, spr, mac-player) of @bar run a tool in the background
 # and show its result. The tools here are fakes: scripts in a directory that is first in the PATH of
 # the server (set-environment -g PATH, before @bar is set), so a kubectl, klist, ping, iw, curl, mpc
-# or playerctl that is installed is never run and no network is used.
+# or playerctl that is installed is never run and no network is used. network-vpn asks a fake
+# tailscale when no interface of its name exists.
 # Checks: the text of each word and some options; a principal, a ping server, a weather location and
 # an mpc format that are hostile shell text are one literal word; a tool that never ends runs once
 # only, however often the bar is drawn; a tool that fails (exit 127, as a tool that is not
@@ -268,6 +269,23 @@ if [ "$(uname)" != Darwin ]; then
 	$TMUX set -g @bar "mac-player mpc" || fail "set failed"
 	wait_row "mac-player shows a block off macOS" " Song - Artist"
 fi
+
+# network-vpn with Tailscale: no interface of that name, so the word asks `tailscale status` (a
+# fake: the real one is never run). The node with an exit node is named; the bare word is the
+# label. It shows nothing when no node is an exit node.
+fake "$FAKE" tailscale "printf '100.64.0.1  node-a  alice@  linux  -\n'
+[ -e '$D/noexit' ] || printf '100.64.0.2  exit-1  alice@  linux  active; exit node; direct\n'"
+$TMUX set -g @bar-network-vpn-interface no-such-iface0 || fail "set failed"
+$TMUX set -g @bar-network-vpn-interval 1 || fail "set failed"
+$TMUX set -g @bar network-vpn || fail "set failed"
+wait_row "the Tailscale exit node is not shown" " Tailscale"
+$TMUX set -g @bar-network-vpn-verbose true || fail "set failed"
+wait_row "the verbose Tailscale exit node is not shown" " $(printf '\363\260\214\230') exit-1"
+$TMUX set -g @bar-network-vpn-label "VPN " || fail "set failed"
+wait_row "the Tailscale label is not used" " VPN exit-1"
+touch "$D/noexit"
+wait_row "Tailscale with no exit node shows a block" ""
+rm "$D/noexit"
 
 # A tool that never ends: one process only, though the interval is 1 s and the bar is drawn
 # every second. It ends once (the marker file), so no tool is left when the script ends.

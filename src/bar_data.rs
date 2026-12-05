@@ -12,6 +12,10 @@
 //! `RETMUX_TEST_SYSROOT` is a prefix for the /proc and /sys paths, so a regress script can give
 //! fixed values. It is not for the values of one client, nor for the memory of tmux.
 use crate::agent_sidebar::client_options;
+use crate::bar_plugin::tool_result;
+#[cfg(target_os = "macos")]
+use crate::bar_tools::{PMSET_COMMAND, pmset_batteries};
+use crate::bar_tools::{TAILSCALE_COMMAND, tailscale_text};
 use crate::options_::{options_get_number___, options_get_user};
 use crate::*;
 use std::cell::RefCell;
@@ -159,6 +163,7 @@ struct BandwidthSample {
 
 #[derive(Default)]
 struct Caches {
+    #[cfg(not(target_os = "macos"))]
     batteries: Cached<Vec<Battery>>,
     cpu: Cached<Option<CpuSample>>,
     load: Cached<Option<[f64; 3]>>,
@@ -271,7 +276,6 @@ fn battery_icon(percent: u32, status: &[u8]) -> char {
 }
 
 /// A battery from the `capacity` and `status` files of sysfs; None if the capacity is not a number.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn parse_battery(capacity: &[u8], status: &[u8]) -> Option<Battery> {
     let percent: u32 = std::str::from_utf8(capacity.trim_ascii())
         .ok()?
@@ -941,10 +945,14 @@ fn read_batteries() -> Vec<Battery> {
         .collect()
 }
 
-/// The battery of a Mac comes later (it needs `pmset`).
+/// The batteries of a Mac: `pmset` runs as a job (see `bar_tools.rs`); no result yet is no battery.
 #[cfg(target_os = "macos")]
-fn read_batteries() -> Vec<Battery> {
-    Vec::new()
+unsafe fn read_batteries(c: *mut client) -> Vec<Battery> {
+    // SAFETY: the caller gives a valid client.
+    match unsafe { tool_result(b"battery", PMSET_COMMAND, 5, c) } {
+        Some(r) if r.exit == Some(0) => pmset_batteries(&r.output),
+        _ => Vec::new(),
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1448,8 +1456,12 @@ pub unsafe fn data_markup(word: BarWord, c: *mut client) -> Vec<u8> {
     let opt = |name: &str| format!("@bar-{}-{name}", data_name(word));
     let text = match word {
         BarWord::Battery => {
+            #[cfg(not(target_os = "macos"))]
             let list = CACHES
                 .with_borrow_mut(|c| c.batteries.get(now, FRESH, |_| read_batteries()).clone());
+            #[cfg(target_os = "macos")]
+            // SAFETY: the caller gives a valid client.
+            let list = unsafe { read_batteries(c) };
             battery_text(
                 &list,
                 &BatteryOptions {
@@ -1532,7 +1544,18 @@ pub unsafe fn data_markup(word: BarWord, c: *mut client) -> Vec<u8> {
                     .find(|(name, _)| *name == iface)
                     .map(|&(_, a)| a)
             });
-            vpn_text(address, &label, verbose)
+            let text = vpn_text(address, &label, verbose);
+            if text.is_empty() {
+                // No VPN interface: Tailscale with an exit node counts as a VPN.
+                let interval = number_option(oo, &opt("interval"), 5);
+                // SAFETY: the caller gives a valid client.
+                unsafe { tool_result(b"network-vpn", TAILSCALE_COMMAND, interval, c) }
+                    .map_or_else(Vec::new, |r| {
+                        tailscale_text(&r, options_get_user(oo, &opt("label")), verbose)
+                    })
+            } else {
+                text
+            }
         }
         BarWord::Cwd => {
             // SAFETY: the client is valid; so is the active pane of its window. The path is

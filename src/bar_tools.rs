@@ -5,7 +5,8 @@
 //! never waits for a tool, and never reads a directory of a pane: the tool does, in a job.
 use crate::agent_sidebar::client_options;
 use crate::bar_data::{
-    data_name, flag_option, labelled, number_option, padded, parse_number, sys_path, text_option,
+    Battery, data_name, flag_option, labelled, number_option, padded, parse_battery, parse_number,
+    sys_path, text_option,
 };
 use crate::bar_plugin::{ToolResult, clean_text, expand_bytes, sh_quote, tool_result};
 use crate::options_::options_get_user;
@@ -1180,6 +1181,65 @@ pub fn mac_player_text(r: &ToolResult, length: usize, play: &[u8], pause: &[u8])
     }
 }
 
+/// The command that gives the batteries of a Mac.
+#[cfg_attr(all(not(target_os = "macos"), not(test)), expect(dead_code))]
+pub const PMSET_COMMAND: &[u8] = b"pmset -g batt";
+
+/// The batteries in the output of `pmset -g batt`: a line with `InternalBattery` is
+/// `... <n>%; <state>; ...`. The state is made one of the words of sysfs, as the Linux
+/// battery text uses them. No such line: no battery.
+#[cfg_attr(all(not(target_os = "macos"), not(test)), expect(dead_code))]
+pub fn pmset_batteries(out: &[u8]) -> Vec<Battery> {
+    out.split(|&b| b == b'\n')
+        .filter(|line| line.windows(15).any(|w| w == b"InternalBattery"))
+        .filter_map(|line| {
+            let at = line.iter().position(|&b| b == b'%')?;
+            let digits = line[..at]
+                .iter()
+                .rev()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            let percent = &line[at - digits..at];
+            let state = line[at + 1..].split(|&b| b == b';').nth(1)?.trim_ascii();
+            let state: &[u8] = match state.to_ascii_lowercase().as_slice() {
+                b"discharging" => b"Discharging",
+                b"charging" | b"finishing charge" => b"Charging",
+                b"charged" => b"Full",
+                b"ac attached" => b"Not charging",
+                _ => b"",
+            };
+            parse_battery(percent, state)
+        })
+        .collect()
+}
+
+/// The command that finds out if Tailscale uses an exit node (127 when it is not installed).
+pub const TAILSCALE_COMMAND: &[u8] =
+    b"command -v tailscale >/dev/null || exit 127; tailscale status";
+
+/// The text of `network-vpn` from `tailscale status`: the line of the exit node (`; exit node`)
+/// gives its name (the 2nd field). Verbose: `<label><name>` (the label is `󰌘 ` when not set);
+/// else the label, or `Tailscale`. No exit node, or a failed run: nothing.
+pub fn tailscale_text(r: &ToolResult, label: Option<&[u8]>, verbose: bool) -> Vec<u8> {
+    if r.exit != Some(0) {
+        return Vec::new();
+    }
+    let node = r
+        .output
+        .split(|&b| b == b'\n')
+        .find(|line| line.windows(11).any(|w| w == b"; exit node"))
+        .and_then(|line| {
+            line.split(u8::is_ascii_whitespace)
+                .filter(|f| !f.is_empty())
+                .nth(1)
+        });
+    match (node, verbose) {
+        (None, _) => Vec::new(),
+        (Some(node), true) => [label.unwrap_or("\u{f0318} ".as_bytes()), node].concat(),
+        (Some(_), false) => label.unwrap_or(b"Tailscale").to_vec(),
+    }
+}
+
 // ---- The line builder ----
 
 /// The block text of a tool word for the client: padded and escaped, or empty when the word has
@@ -2245,6 +2305,71 @@ mod tests {
         assert_eq!(
             text(mac_player_text(&ok("playing\tA\tB\n"), 0, b">", b"||")),
             "> A - B"
+        );
+    }
+
+    #[test]
+    fn pmset_batteries_parse() {
+        let line = |state: &str| {
+            format!(
+                "Now drawing from 'Battery Power'\n -InternalBattery-0 (id=1)\t85%; {state}; 3:12 remaining present: true\n"
+            )
+        };
+        let one = |state: &[u8]| vec![parse_battery(b"85", state).unwrap()];
+        assert_eq!(
+            pmset_batteries(line("discharging").as_bytes()),
+            one(b"Discharging")
+        );
+        assert_eq!(
+            pmset_batteries(line("charging").as_bytes()),
+            one(b"Charging")
+        );
+        assert_eq!(pmset_batteries(line("charged").as_bytes()), one(b"Full"));
+        assert_eq!(
+            pmset_batteries(line("finishing charge").as_bytes()),
+            one(b"Charging")
+        );
+        assert_eq!(
+            pmset_batteries(line("AC attached").as_bytes()),
+            one(b"Not charging")
+        );
+        // No battery line (a desktop Mac), or a line without a percent: no battery.
+        assert_eq!(pmset_batteries(b"Now drawing from 'AC Power'\n"), vec![]);
+        assert_eq!(
+            pmset_batteries(b" -InternalBattery-0 (id=1)\tno data\n"),
+            vec![]
+        );
+        assert_eq!(pmset_batteries(b""), vec![]);
+        // Two batteries stay two.
+        let two = b" -InternalBattery-0 (id=1)\t10%; charging; 1:00 remaining\n -InternalBattery-1 (id=2)\t90%; charged; 0:00 remaining\n";
+        assert_eq!(
+            pmset_batteries(two),
+            vec![
+                parse_battery(b"10", b"Charging").unwrap(),
+                parse_battery(b"90", b"Full").unwrap()
+            ]
+        );
+        assert_eq!(PMSET_COMMAND, b"pmset -g batt");
+    }
+
+    #[test]
+    fn tailscale_texts() {
+        const STATUS: &str = "100.64.0.1  node-a  alice@  linux  -\n100.64.0.2  exit-1  alice@  linux  active; exit node; direct\n";
+        let t =
+            |r: &ToolResult, label: Option<&[u8]>, verbose| text(tailscale_text(r, label, verbose));
+        assert_eq!(t(&ok(STATUS), None, true), "\u{f0318} exit-1");
+        assert_eq!(t(&ok(STATUS), None, false), "Tailscale");
+        assert_eq!(t(&ok(STATUS), Some(b"VPN"), false), "VPN");
+        assert_eq!(t(&ok(STATUS), Some(b"V "), true), "V exit-1");
+        // No exit node (also "offers exit node"), a failed tool, or no output: nothing.
+        let none = "100.64.0.1  node-a  alice@  linux  -\n100.64.0.3  n  alice@  linux  idle; offers exit node\n";
+        assert_eq!(t(&ok(none), None, true), "");
+        assert_eq!(t(&failed(127), None, true), "");
+        assert_eq!(t(&failed(1), None, false), "");
+        assert_eq!(t(&ok(""), None, false), "");
+        assert_eq!(
+            TAILSCALE_COMMAND,
+            b"command -v tailscale >/dev/null || exit 127; tailscale status"
         );
     }
 }

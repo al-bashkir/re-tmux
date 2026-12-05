@@ -11,7 +11,7 @@
 # cpu-arch is uname, tmux-ram-usage is the memory of the server and its children, sys-temp is the
 # k10temp, coretemp or first thermal zone sensor, network-bandwidth is the speed of an interface
 # (the default route's, or the option's) and network-vpn is the label when an interface has an IPv4
-# address. A label is drawn as it is written. Each is a
+# address (else a fake tailscale that prints nothing is asked). A label is drawn as it is written. Each is a
 # block in its own colours; with @bar-powerline on there is a join glyph between two blocks (the
 # colour of the left one on the colour of the right one); a source that is missing gives no block
 # and no glyph. With status off nothing is read, and the data shows again after status on.
@@ -83,6 +83,12 @@ stop_server $TMUX
 
 env RETMUX_TEST_SYSROOT="$D" $TMUX new -d -x80 -y24 -s main cat || fail "new failed"
 $TMUX set -s escape-time 0 || fail "set failed"
+# network-vpn asks `tailscale status` when no interface has its name: a fake that prints nothing is
+# first in the PATH of the server, so the real tailscale (and the VPN of the machine) is never run.
+mkdir "$D/fakebin" || exit 1
+printf '#!/bin/sh\nexit 0\n' >"$D/fakebin/tailscale" || exit 1
+chmod +x "$D/fakebin/tailscale" || exit 1
+$TMUX set-environment -g PATH "$D/fakebin:/bin:/usr/bin" || fail "set-environment failed"
 $TMUX set -g status-interval 1 || fail "set failed"
 # The colours are numbers from the 256 colours, so a check reads them as they are.
 $TMUX set -g @bar-style bg=colour236,fg=colour253 || fail "set failed"
