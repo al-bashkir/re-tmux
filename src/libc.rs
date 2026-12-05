@@ -310,6 +310,77 @@ pub fn utf8proc_width(wc: wchar_t) -> i32 {
     unsafe { utf8proc_wcwidth(wc) }
 }
 
+/// The formats of [`sscanf_rgb`]: three numbers, as for `sscanf` of glibc. The text after the
+/// third number is not read.
+#[derive(Copy, Clone, Debug)]
+pub enum ScanRgb {
+    /// `rgb:%02x/%02x/%02x`
+    RgbHex2,
+    /// `#%02x%02x%02x`
+    HashHex2,
+    /// `rgb:%04x/%04x/%04x`
+    RgbHex4,
+    /// `#%04x%04x%04x`
+    HashHex4,
+    /// `%d,%d,%d`: a number that is too big for `int` keeps its low 32 bits, as in C.
+    Decimal,
+}
+
+/// Read three numbers from the start of `s` with `sscanf`. None unless all three match.
+pub fn sscanf_rgb(s: &std::ffi::CStr, format: ScanRgb) -> Option<[u32; 3]> {
+    let format: &std::ffi::CStr = match format {
+        ScanRgb::RgbHex2 => c"rgb:%02x/%02x/%02x",
+        ScanRgb::HashHex2 => c"#%02x%02x%02x",
+        ScanRgb::RgbHex4 => c"rgb:%04x/%04x/%04x",
+        ScanRgb::HashHex4 => c"#%04x%04x%04x",
+        ScanRgb::Decimal => c"%d,%d,%d",
+    };
+    let mut v = [0u32; 3];
+    let [a, b, c] = &mut v;
+    let (a, b, c) = (
+        std::ptr::from_mut(a),
+        std::ptr::from_mut(b),
+        std::ptr::from_mut(c),
+    );
+    // SAFETY: s and format are NUL-terminated. Each format has three conversions of one int
+    // or unsigned int, and a, b and c are valid for a write of 4 bytes.
+    let n = unsafe { ::libc::sscanf(s.as_ptr(), format.as_ptr(), a, b, c) };
+    (n == 3).then_some(v)
+}
+
+/// Read `cmyk:%lf/%lf/%lf/%lf` from the start of `s` with `sscanf`. None unless all four
+/// numbers match.
+pub fn sscanf_cmyk(s: &std::ffi::CStr) -> Option<[f64; 4]> {
+    let mut v = [0f64; 4];
+    let [a, b, c, d] = &mut v;
+    let (a, b, c, d) = (
+        std::ptr::from_mut(a),
+        std::ptr::from_mut(b),
+        std::ptr::from_mut(c),
+        std::ptr::from_mut(d),
+    );
+    // SAFETY: s and the format are NUL-terminated. The format has four %lf conversions and
+    // a, b, c and d are valid for a write of a double.
+    let n = unsafe { ::libc::sscanf(s.as_ptr(), c"cmyk:%lf/%lf/%lf/%lf".as_ptr(), a, b, c, d) };
+    (n == 4).then_some(v)
+}
+
+/// Read `cmy:%lf/%lf/%lf` from the start of `s` with `sscanf`. None unless all three numbers
+/// match.
+pub fn sscanf_cmy(s: &std::ffi::CStr) -> Option<[f64; 3]> {
+    let mut v = [0f64; 3];
+    let [a, b, c] = &mut v;
+    let (a, b, c) = (
+        std::ptr::from_mut(a),
+        std::ptr::from_mut(b),
+        std::ptr::from_mut(c),
+    );
+    // SAFETY: s and the format are NUL-terminated. The format has three %lf conversions and
+    // a, b and c are valid for a write of a double.
+    let n = unsafe { ::libc::sscanf(s.as_ptr(), c"cmy:%lf/%lf/%lf".as_ptr(), a, b, c) };
+    (n == 3).then_some(v)
+}
+
 #[inline]
 pub unsafe fn memset0<T>(dest: *mut T) -> *mut T {
     unsafe { libc::memset(dest.cast(), 0, size_of::<T>()).cast() }

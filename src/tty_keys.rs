@@ -2483,7 +2483,7 @@ pub unsafe fn tty_keys_colours(
             tmp[i] = b'\0';
         }
 
-        let n: i32 = colour_parse_x11(tmp.as_ptr());
+        let n: i32 = colour_parse_x11(&tmp);
         if n != -1 && *buf.add(3) == b'0' {
             if !c.is_null() {
                 // log_debug( c!("%s fg is %s\0"), (*c).name, colour_tostring(n));
@@ -2596,7 +2596,7 @@ unsafe fn tty_keys_palette(tty: *mut tty, buf: *const u8, len: usize, size: *mut
                 // Work out the colour.
                 text.truncate(text.iter().position(|&b| b == 0).unwrap_or(text.len()));
                 text.push(0);
-                let c = colour_parse_x11(text.as_ptr());
+                let c = colour_parse_x11(&text);
                 if c == -1 {
                     return 0;
                 }

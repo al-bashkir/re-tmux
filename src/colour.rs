@@ -1230,109 +1230,57 @@ pub unsafe fn colour_palette_from_option(p: Option<&mut colour_palette>, oo: *mu
     }
 }
 
-// below has the auto generated code I haven't bothered to translate yet
-pub unsafe fn colour_parse_x11(mut p: *const u8) -> i32 {
-    unsafe {
-        let mut c: f64 = 0.0;
-        let mut m: f64 = 0.0;
-        let mut y: f64 = 0.0;
-        let mut k: f64 = 0.0;
+/// The colour of an X11 colour text: `rgb:ff/ff/ff`, `#ffffff`, `r,g,b`, the 16 bit forms,
+/// `cmyk:` or `cmy:` with numbers from 0 to 1, or a colour name with spaces at its ends. -1 if
+/// it is none of these. As a C string, the text ends at the first NUL.
+pub fn colour_parse_x11(p: &[u8]) -> i32 {
+    let p = p.split(|&b| b == 0).next().unwrap_or_default();
+    let len = p.len();
+    let Ok(text) = std::ffi::CString::new(p) else {
+        // Not reached: p has no NUL.
+        return -1;
+    };
+    let mut shown = p;
+    // The scan of a format, when the length of the text is right for it.
+    let scan = |format, length_fits: bool| length_fits.then(|| sscanf_rgb(&text, format)).flatten();
 
-        let mut r: u32 = 0;
-        let mut g: u32 = 0;
-        let mut b: u32 = 0;
-
-        let mut len = strlen(p);
-        let colour: i32;
-        let copy: *mut u8;
-        if len == 12
-            && sscanf(
-                p.cast(),
-                c"rgb:%02x/%02x/%02x".as_ptr(),
-                &raw mut r,
-                &raw mut g,
-                &raw mut b,
-            ) == 3
-            || len == 7
-                && sscanf(
-                    p.cast(),
-                    c"#%02x%02x%02x".as_ptr(),
-                    &raw mut r,
-                    &raw mut g,
-                    &raw mut b,
-                ) == 3
-            || sscanf(
-                p.cast(),
-                c"%d,%d,%d".as_ptr(),
-                &raw mut r,
-                &raw mut g,
-                &raw mut b,
-            ) == 3
-        {
-            colour = colour_join_rgb(r as u8, g as u8, b as u8);
-        } else if len == 18
-            && sscanf(
-                p.cast(),
-                c"rgb:%04x/%04x/%04x".as_ptr(),
-                &raw mut r,
-                &raw mut g,
-                &raw mut b,
-            ) == 3
-            || len == 13
-                && sscanf(
-                    p.cast(),
-                    c"#%04x%04x%04x".as_ptr(),
-                    &raw mut r,
-                    &raw mut g,
-                    &raw mut b,
-                ) == 3
-        {
-            colour = colour_join_rgb((r >> 8) as u8, (g >> 8) as u8, (b >> 8) as u8);
-        } else if (sscanf(
-            p.cast(),
-            c"cmyk:%lf/%lf/%lf/%lf".as_ptr(),
-            &raw mut c,
-            &raw mut m,
-            &raw mut y,
-            &raw mut k,
-        ) == 4
-            || sscanf(
-                p.cast(),
-                c"cmy:%lf/%lf/%lf".as_ptr(),
-                &raw mut c,
-                &raw mut m,
-                &raw mut y,
-            ) == 3)
-            && (0.0..=1.0).contains(&c)
-            && (0.0..=1.0).contains(&m)
-            && (0.0..=1.0).contains(&y)
-            && (0.0..=1.0).contains(&k)
-        {
-            colour = colour_join_rgb(
-                ((1f64 - c) * (1f64 - k) * 255f64) as u8,
-                ((1f64 - m) * (1f64 - k) * 255f64) as u8,
-                ((1f64 - y) * (1f64 - k) * 255f64) as u8,
-            );
-        } else {
-            while len != 0 && *p == b' ' {
-                p = p.add(1);
-                len = len.wrapping_sub(1);
-            }
-            while len != 0 && *p.add(len - 1) == b' ' {
-                len = len.wrapping_sub(1);
-            }
-            copy = xstrndup(p, len).cast().as_ptr();
-            colour = colour_byname(&cstr_to_str(copy));
-            free(copy as _);
-        }
-        log_debug!(
-            "{}: {} = {}",
-            "colour_parseX11",
-            _s(p),
-            colour_tostring(colour)
+    let colour;
+    if let Some([r, g, b]) = scan(ScanRgb::RgbHex2, len == 12)
+        .or_else(|| scan(ScanRgb::HashHex2, len == 7))
+        .or_else(|| scan(ScanRgb::Decimal, true))
+    {
+        colour = colour_join_rgb(r as u8, g as u8, b as u8);
+    } else if let Some([r, g, b]) =
+        scan(ScanRgb::RgbHex4, len == 18).or_else(|| scan(ScanRgb::HashHex4, len == 13))
+    {
+        colour = colour_join_rgb((r >> 8) as u8, (g >> 8) as u8, (b >> 8) as u8);
+    } else if let Some([c, m, y, k]) = sscanf_cmyk(&text)
+        .or_else(|| sscanf_cmy(&text).map(|[c, m, y]| [c, m, y, 0.0]))
+        .filter(|v| v.iter().all(|x| (0.0..=1.0).contains(x)))
+    {
+        colour = colour_join_rgb(
+            ((1f64 - c) * (1f64 - k) * 255f64) as u8,
+            ((1f64 - m) * (1f64 - k) * 255f64) as u8,
+            ((1f64 - y) * (1f64 - k) * 255f64) as u8,
         );
-        colour
+    } else {
+        let mut name = p;
+        while let [b' ', rest @ ..] = name {
+            name = rest;
+        }
+        shown = name;
+        while let [rest @ .., b' '] = name {
+            name = rest;
+        }
+        colour = colour_byname(&String::from_utf8_lossy(name));
     }
+    log_debug!(
+        "{}: {} = {}",
+        "colour_parseX11",
+        _b(shown),
+        colour_tostring(colour)
+    );
+    colour
 }
 
 #[cfg(test)]
@@ -1529,10 +1477,61 @@ mod tests {
         assert!(colour_totheme(255 | COLOUR_FLAG_256) == client_theme::THEME_LIGHT);
     }
 
-    fn x11(s: &[u8]) -> i32 {
-        let s = std::ffi::CString::new(s).unwrap();
-        // SAFETY: s is a NUL terminated string.
-        unsafe { colour_parse_x11(s.as_ptr().cast()) }
+    use colour_parse_x11 as x11;
+
+    // As a C string, the text ends at the first NUL.
+    #[test]
+    fn x11_text_ends_at_a_nul() {
+        assert_eq!(x11(b"#ff8000\0junk"), colour_join_rgb(255, 128, 0));
+        assert_eq!(x11(b"red\0blue"), x11(b"red"));
+        assert_eq!(x11(b"#ff80\0"), -1);
+        assert_eq!(x11(b"\0#ff8000"), -1);
+    }
+
+    // The text comes from a terminal or a pane: no input makes it panic.
+    #[test]
+    fn x11_random_text_does_not_panic() {
+        const PARTS: [&[u8]; 24] = [
+            b"rgb:",
+            b"#",
+            b"cmyk:",
+            b"cmy:",
+            b"/",
+            b",",
+            b".",
+            b" ",
+            b"-",
+            b"+",
+            b"0x",
+            b"inf",
+            b"nan",
+            b"e",
+            b"f",
+            b"9",
+            b"0",
+            b"1",
+            b"red",
+            b"gray",
+            b"\0",
+            b"\xff",
+            b"\xe4\xb8",
+            b"99999999999",
+        ];
+        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..20000 {
+            let mut text = Vec::new();
+            for _ in 0..next() % 12 {
+                text.extend_from_slice(PARTS[(next() % PARTS.len() as u64) as usize]);
+            }
+            let c = x11(&text);
+            assert!(c == -1 || c & COLOUR_FLAG_RGB != 0);
+        }
     }
 
     // The formats are chosen by the length of the text, and sscanf (glibc) reads each number.
