@@ -22,6 +22,9 @@ const DEFAULT_CURRENT_TAB_STYLE: &str = "bg=#6272a4,fg=#f8f8f2";
 /// that is not inside a `#{...}`, so they can be in a loop as they are.
 const DEFAULT_WINDOWS_FORMAT: &str = " #I #W#{?window_flags,#{window_flags},} ";
 const DEFAULT_PANES_FORMAT: &str = " #P:[#T]#{?pane_flags,#{pane_flags}, } ";
+/// The style of a command segment when `@bar-plugin-<name>-style` is not set (Dracula's custom
+/// plugin colours: cyan on dark gray).
+const DEFAULT_PLUGIN_STYLE: &str = "bg=#8be9fd,fg=#282a36";
 /// The Powerline glyphs (U+E0B0 and U+E0B2) when `@bar-separator-left` and `-right` are not set.
 const DEFAULT_SEPARATOR_LEFT: &str = "\u{e0b0}";
 const DEFAULT_SEPARATOR_RIGHT: &str = "\u{e0b2}";
@@ -65,6 +68,9 @@ pub enum BarWord {
     SynchronizePanes,
     SshSession,
     Continuum,
+    /// A command segment of the user (`@bar-plugin-<name>-command`): see `bar_plugin.rs`. The name
+    /// is next to the word in the list of `bar_words_named`.
+    Plugin,
 }
 
 impl BarWord {
@@ -88,17 +94,29 @@ impl BarWord {
                 | BarWord::SynchronizePanes
                 | BarWord::SshSession
                 | BarWord::Continuum
+                | BarWord::Plugin
         )
     }
 }
 
-/// The words of `@bar`: separated by spaces, in order. An unknown word is skipped, and so is a
-/// third `fill`.
+/// The words of `@bar` as `bar_words_named` reads them, with no command segments (for the tests).
+#[cfg(test)]
 pub fn bar_words(text: &[u8]) -> Vec<BarWord> {
+    bar_words_named(text, |_| false)
+        .into_iter()
+        .map(|(word, _)| word)
+        .collect()
+}
+
+/// The words of `@bar`: separated by spaces, in order, each with its name. A word that
+/// `is_command` says has a command is a command segment (`BarWord::Plugin`), also when it is the
+/// name of a data segment; the structure words (`sessions`, `windows`, `panes`, `status-left`,
+/// `status-right`, `fill`) never are. An unknown word is skipped, and so is a third `fill`.
+pub fn bar_words_named(text: &[u8], is_command: impl Fn(&[u8]) -> bool) -> Vec<(BarWord, &[u8])> {
     let mut words = Vec::new();
     let mut fills = 0;
     for word in text.split(|&b| b == b' ').filter(|w| !w.is_empty()) {
-        words.push(match word {
+        let built_in = match word {
             b"sessions" => BarWord::Sessions,
             b"windows" => BarWord::Windows,
             b"panes" => BarWord::Panes,
@@ -123,8 +141,16 @@ pub fn bar_words(text: &[u8]) -> Vec<BarWord> {
                 fills += 1;
                 BarWord::Fill
             }
-            _ => continue,
-        });
+            b"fill" => continue,
+            _ => BarWord::Plugin,
+        };
+        // `Plugin` above stands for a word that is not built in: a command, or skipped.
+        match built_in {
+            structure if !structure.is_data() => words.push((structure, word)),
+            _ if is_command(word) => words.push((BarWord::Plugin, word)),
+            BarWord::Plugin => {}
+            data => words.push((data, word)),
+        }
     }
     words
 }
@@ -662,24 +688,58 @@ pub unsafe fn bar_input(c: *mut client) -> Option<BarInput> {
             )
             .filter(|text| !text.is_empty()),
         };
-        let words = bar_words(word_list(
-            words,
-            options_get_user(oo, "@bar-narrow"),
-            (*c).tty.sx,
-            options_get_user(oo, "@bar-narrow-width"),
-        ));
-        let blocks = words
+        let named = bar_words_named(
+            word_list(
+                words,
+                options_get_user(oo, "@bar-narrow"),
+                (*c).tty.sx,
+                options_get_user(oo, "@bar-narrow-width"),
+            ),
+            |name| has_command(oo, name),
+        );
+        // The commands are expanded with a tree of the client that runs no jobs: made only when
+        // there is a command word.
+        let tree = if named.iter().any(|&(word, _)| word == BarWord::Plugin) {
+            let ft = format_create(
+                c,
+                null_mut(),
+                FORMAT_NONE,
+                format_flags::FORMAT_STATUS | format_flags::FORMAT_NOJOBS,
+            );
+            format_defaults(ft, c, None, None, None);
+            ft
+        } else {
+            null_mut()
+        };
+        let blocks = named
             .iter()
-            .filter(|word| word.is_data())
-            .map(|&word| {
-                let name = CString::new(format!("@bar-{}-style", data_name(word))).unwrap();
+            .filter(|(word, _)| word.is_data())
+            .map(|&(word, name)| {
+                let (style_name, default, markup) = if word == BarWord::Plugin {
+                    let style_name = format!("@bar-plugin-{}-style", String::from_utf8_lossy(name));
+                    (
+                        style_name,
+                        DEFAULT_PLUGIN_STYLE,
+                        plugin_markup(name, c, tree),
+                    )
+                } else {
+                    let style_name = format!("@bar-{}-style", data_name(word));
+                    (style_name, default_style(word), data_markup(word, c))
+                };
+                let style_name = CString::new(style_name).unwrap();
                 Block {
                     word,
-                    markup: data_markup(word, c),
-                    style: segment_style(&option_style(c, oo, &name, default_style(word))),
+                    markup,
+                    style: segment_style(&option_style(c, oo, &style_name, default)),
                 }
             })
             .collect();
+        if !tree.is_null() {
+            format_free(tree);
+        }
+        // The commands that no bar shows any more go.
+        plugin_tidy(std::time::Instant::now());
+        let words = named.iter().map(|&(word, _)| word).collect();
         Some(BarInput {
             words,
             blocks,
@@ -723,6 +783,12 @@ pub unsafe fn bar_base_cell(c: *mut client) -> grid_cell {
 /// Redraw the status line of each client whose session has a bar: for the events that change
 /// what the bar shows.
 unsafe fn bar_event_cb(_name: &str, _ep: &event_payload, _sink_data: *mut c_void) {
+    // SAFETY: the clients are live.
+    unsafe { bar_redraw_clients() }
+}
+
+/// Redraw the status line of each client whose session has a bar.
+pub unsafe fn bar_redraw_clients() {
     for c in all_clients().map(NonNull::as_ptr) {
         // SAFETY: the client is live; the session of a client is valid while the client is.
         unsafe {
@@ -1260,6 +1326,64 @@ mod tests {
         assert_eq!(back, sy);
         assert_ne!(sy.attr, 0);
         assert!(segment_style(&parse_style("default")).text.is_empty());
+    }
+
+    #[test]
+    fn a_command_word_wins_over_a_built_in_word() {
+        let named = |text: &[u8], command: bool| {
+            bar_words_named(text, |_| command)
+                .into_iter()
+                .map(|(word, name)| (word, name.to_vec()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            named(b"battery x", true),
+            [
+                (BarWord::Plugin, b"battery".to_vec()),
+                (BarWord::Plugin, b"x".to_vec())
+            ]
+        );
+        // No command: the built-in word, and an unknown word is skipped.
+        assert_eq!(
+            named(b"battery x", false),
+            [(BarWord::Battery, b"battery".to_vec())]
+        );
+        // The structure words are never a command segment.
+        let words = named(
+            b"sessions windows panes status-left status-right fill",
+            true,
+        );
+        assert_eq!(
+            words.iter().map(|(word, _)| *word).collect::<Vec<_>>(),
+            [
+                BarWord::Sessions,
+                BarWord::Windows,
+                BarWord::Panes,
+                BarWord::StatusLeft,
+                BarWord::StatusRight,
+                BarWord::Fill
+            ]
+        );
+        // The list that has no names is the same as before.
+        assert_eq!(bar_words(b"battery x"), [BarWord::Battery]);
+        assert!(BarWord::Plugin.is_data());
+    }
+
+    #[test]
+    fn a_command_block_is_drawn_and_joined_as_a_data_block() {
+        let mut data = powerline(b"sessions battery");
+        data.words = bar_words_named(b"sessions battery", |_| true)
+            .into_iter()
+            .map(|(word, _)| word)
+            .collect();
+        data.blocks = vec![block(BarWord::Plugin, " mine ", PINK)];
+        let line = bar_line(&data);
+        assert!(has(&line, b"#[fg=##282a36#,bg=##ff79c6] mine #[default]"));
+        let join = format!("#[fg=##50fa7b#,bg=##ff79c6]{GL}");
+        assert_eq!(count(&line, &join), 1);
+        // Empty text: no block and no join.
+        data.blocks = vec![block(BarWord::Plugin, "", PINK)];
+        assert!(!has(&bar_line(&data), b"ff79c6"));
     }
 
     #[test]

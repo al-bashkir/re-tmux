@@ -141,6 +141,7 @@ unsafe extern "C-unwind" fn server_tidy_event(_fd: i32, _events: i16, _data: *mu
         let t = get_timer();
 
         format_tidy_jobs();
+        plugin_tidy(std::time::Instant::now());
 
         #[cfg(not(target_os = "macos"))]
         {
