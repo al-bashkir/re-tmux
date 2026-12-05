@@ -913,4 +913,133 @@ mod tests {
         assert_eq!(name(0x7f, 0), "C-?");
         assert_eq!(parse("^a"), 0x61 | KEYC_CTRL);
     }
+
+    // The tests below pin the odd forms of the text that a user can type.
+    fn lookup(s: &[u8]) -> key_code {
+        let s = CString::new(s).unwrap();
+        // SAFETY: s is a NUL terminated string.
+        unsafe { key_string_lookup_string(s.as_ptr().cast()) }
+    }
+
+    // sscanf reads the number after 0x: it skips white space, takes a sign, a second 0x and
+    // more than 32 bits (the low 32 bits stay), and it does not read the text after it.
+    #[test]
+    fn lookup_hex_forms() {
+        crate::libc::set_utf8_locale();
+        // A character of one byte is a utf8_char with its size and width in the top byte.
+        for s in [
+            &b"0x41"[..],
+            b"0x 41",
+            b"0x\t41",
+            b"0x+41",
+            b"0x41zz",
+            b"0x0x41",
+            b"0x100000041",
+        ] {
+            assert_eq!(lookup(s), 0x4100_0041, "{}", String::from_utf8_lossy(s));
+        }
+        // Less than 32 is the number itself.
+        assert_eq!(lookup(b"0x0"), 0);
+        assert_eq!(lookup(b"0x1f"), 0x1f);
+        assert_eq!(lookup(b"0x20"), 0x4100_0020);
+        assert_eq!(lookup(b"0x7f"), 0x4100_007f);
+        assert_eq!(lookup(b"0x80"), 0x2200_80c2);
+        assert_eq!(lookup(b"0xe9"), lookup("\u{e9}".as_bytes()));
+        assert_eq!(lookup(b"0x1f600"), lookup("\u{1f600}".as_bytes()));
+        assert!(KEYC_IS_UNICODE(lookup(b"0x1f600")));
+        assert!(KEYC_IS_UNICODE(lookup(b"0x110000")));
+        for s in [
+            &b"0x"[..],
+            b"0xzz",
+            b"0x-1",
+            b"0X41",
+            b"0x4294967295",
+            b"0xd800",
+        ] {
+            assert_eq!(lookup(s), KEYC_UNKNOWN, "{}", String::from_utf8_lossy(s));
+        }
+    }
+
+    #[test]
+    fn lookup_user_forms() {
+        // "User%u": sscanf skips white space, takes a sign and reads the digits only.
+        for (s, n) in [
+            (&b"User5"[..], 5),
+            (b"User 5", 5),
+            (b"User+5", 5),
+            (b"User 05", 5),
+            (b"User5x", 5),
+            (b"User0x5", 0),
+            (b"User1000", 1000),
+            (b"User4294967297", 1),
+        ] {
+            assert_eq!(lookup(s), KEYC_USER + n, "{}", String::from_utf8_lossy(s));
+        }
+        for s in [&b"User"[..], b"user5", b"User-1", b"User1001", b"User 1001"] {
+            assert_eq!(lookup(s), KEYC_UNKNOWN, "{}", String::from_utf8_lossy(s));
+        }
+    }
+
+    #[test]
+    fn lookup_short_control_form() {
+        crate::libc::set_utf8_locale();
+        assert_eq!(lookup(b"^a"), 0x61 | KEYC_CTRL);
+        assert_eq!(lookup(b"^A"), 0x61 | KEYC_CTRL);
+        assert_eq!(lookup(b"^^"), 0x5e | KEYC_CTRL);
+        assert_eq!(lookup(b"^\x01"), 1 | KEYC_CTRL);
+        assert_eq!(lookup(b"^\xc3"), 0xc3 | KEYC_CTRL);
+        // A lone ^ is the key ^. A longer text is a key with the Ctrl modifier added.
+        assert_eq!(lookup(b"^"), 0x5e);
+        assert_eq!(lookup(b"^C-a"), 0x61 | KEYC_CTRL);
+        assert_eq!(lookup(b"^F1"), lookup(b"C-F1"));
+        assert_eq!(lookup("^\u{e9}".as_bytes()), lookup("C-\u{e9}".as_bytes()));
+        assert_ne!(lookup(b"^F1"), KEYC_UNKNOWN);
+        for s in [&b"^ab"[..], b"^C-", b"^^^"] {
+            assert_eq!(lookup(s), KEYC_UNKNOWN, "{}", String::from_utf8_lossy(s));
+        }
+    }
+
+    #[test]
+    fn lookup_modifiers_and_single_keys() {
+        crate::libc::set_utf8_locale();
+        let all = KEYC_CTRL | KEYC_META | KEYC_SHIFT;
+        assert_eq!(lookup(b"c-m-s-a"), 0x61 | all);
+        assert_eq!(lookup(b"C-M-S-a"), 0x61 | all);
+        assert_eq!(lookup(b"C--"), 0x2d | KEYC_CTRL);
+        assert_eq!(lookup(b"-"), 0x2d);
+        assert_eq!(lookup(b" "), 0x20);
+        assert_eq!(lookup(b"C- "), 0x20 | KEYC_CTRL);
+        assert_eq!(lookup(b"\x7f"), 0x7f);
+        assert_eq!(lookup(b"none"), KEYC_NONE);
+        assert_eq!(lookup(b"ANY"), keyc::KEYC_ANY as u64);
+        assert_eq!(lookup(b"enter"), lookup(b"Enter"));
+        // The meta modifier keeps the implied meta flag of a table key, no modifier drops it.
+        let up = lookup(b"Up");
+        assert_eq!(lookup(b"M-Up"), up | KEYC_META | KEYC_IMPLIED_META);
+        assert_eq!(lookup(b"S-Up"), up | KEYC_SHIFT);
+        // A UTF-8 key must be one whole character.
+        assert_eq!(lookup(b"\xc3\xa9"), 0x4200_a9c3);
+        assert_eq!(lookup(b"\xc3\xa9"), lookup("\u{e9}".as_bytes()));
+        assert_eq!(lookup(b"C-\xc3\xa9"), lookup(b"\xc3\xa9") | KEYC_CTRL);
+        for s in [
+            &b""[..],
+            b"M-",
+            b"C-",
+            b"C-C-",
+            b"C-M-",
+            b"X-a",
+            b"a-",
+            b"-a",
+            b"\x01",
+            b"C-\x01",
+            b"\xff",
+            b"\xc3",
+            b"\xc3x",
+            b"\xc3\xa9x",
+            b"\xed\xa0\x80",
+            b"\xf8\x88\x80\x80\x80",
+        ] {
+            assert_eq!(lookup(s), KEYC_UNKNOWN, "{:?}", String::from_utf8_lossy(s));
+        }
+    }
 }
