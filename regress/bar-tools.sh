@@ -336,7 +336,7 @@ fake "$FAILD" mpc "printf '%s\n' run >>'$D/mpc127.log'
 echo 'mpc: not found'; exit 127"
 $TMUXF set -g @bar-mpc-interval 1 || fail "set failed"
 $TMUXF set -g @bar "mpc gpu-usage" || fail "set failed"
-wait_until "the missing mpc did not run twice" '[ "$(grep -c run "$D/mpc127.log" 2>/dev/null)" -ge 2 ]'
+wait_until "the missing mpc did not run twice" '[ "$(cat "$D/mpc127.log" 2>/dev/null | grep -c run)" -ge 2 ]'
 wait_row "a missing mpc shows a block" " GPU unknown"
 
 # The cards of AMD are read from /sys by the server itself (no tool): a fixture tree under
