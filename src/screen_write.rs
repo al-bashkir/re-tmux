@@ -3020,12 +3020,12 @@ pub unsafe fn screen_write_cell(ctx: *mut screen_write_ctx, gc: *const grid_cell
                 gce = (*gl).celldata.add((*s).cx as usize);
                 if (*gce).flags.intersects(grid_flag::EXTENDED)
                     || (*gc).flags != (*gce).flags
-                    || (*gc).attr.bits() != (*gce).union_.data.attr as u16
-                    || (*gc).fg != (*gce).union_.data.fg as i32
-                    || (*gc).bg != (*gce).union_.data.bg as i32
+                    || (*gc).attr.bits() != (*gce).attr() as u16
+                    || (*gc).fg != (*gce).fg() as i32
+                    || (*gc).bg != (*gce).bg() as i32
                     || (*gc).data.width != 1
                     || (*gc).data.size != 1
-                    || (*gce).union_.data.data != (*gc).data.data[0]
+                    || (*gce).data() != (*gc).data.data[0]
                 {
                     skip = false;
                 }

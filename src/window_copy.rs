@@ -4692,7 +4692,7 @@ pub unsafe fn window_copy_cellstring(
         if !(*gce).flags.intersects(grid_flag::EXTENDED) {
             *size = 1;
             *allocated = 0;
-            return (&raw mut (*gce).union_.data.data).cast();
+            return (*gce).data_ptr();
         }
         if (*gce).flags.intersects(grid_flag::TAB) {
             *size = 1;
@@ -4700,7 +4700,7 @@ pub unsafe fn window_copy_cellstring(
             return c!("\t") as *mut u8;
         }
 
-        let ud = utf8_to_data((*(*gl).extddata.add((*gce).union_.offset as usize)).data);
+        let ud = utf8_to_data((*(*gl).extddata.add((*gce).offset() as usize)).data);
         if ud.size == 0 {
             *size = 0;
             *allocated = 0;

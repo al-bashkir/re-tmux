@@ -863,25 +863,70 @@ struct grid_extd_entry {
     link: u32,
 }
 
+/// A cell in a line. The 4 bytes are the attribute, the foreground colour, the background colour
+/// and the byte of the character; for an extended cell they are the offset of its entry in the
+/// extended data of the line, as a `u32` in the byte order of the machine (as the union of C).
 #[derive(Copy, Clone)]
 #[repr(C)]
-struct grid_cell_entry_data {
-    attr: u8,
-    fg: u8,
-    bg: u8,
-    data: u8,
-}
-
-#[repr(C)]
-union grid_cell_entry_union {
-    offset: u32,
-    data: grid_cell_entry_data,
-}
-
-#[repr(C, packed)]
 struct grid_cell_entry {
-    union_: grid_cell_entry_union,
+    bytes: [u8; 4],
     flags: grid_flag,
+}
+
+impl grid_cell_entry {
+    const fn new(attr: u8, fg: u8, bg: u8, data: u8, flags: grid_flag) -> Self {
+        Self {
+            bytes: [attr, fg, bg, data],
+            flags,
+        }
+    }
+
+    /// The offset of the extended entry (for a cell with the flag `EXTENDED`).
+    fn offset(self) -> u32 {
+        u32::from_ne_bytes(self.bytes)
+    }
+
+    fn set_offset(&mut self, offset: u32) {
+        self.bytes = offset.to_ne_bytes();
+    }
+
+    fn attr(self) -> u8 {
+        self.bytes[0]
+    }
+
+    fn fg(self) -> u8 {
+        self.bytes[1]
+    }
+
+    fn bg(self) -> u8 {
+        self.bytes[2]
+    }
+
+    /// The byte of the character.
+    fn data(self) -> u8 {
+        self.bytes[3]
+    }
+
+    fn set_attr(&mut self, attr: u8) {
+        self.bytes[0] = attr;
+    }
+
+    fn set_fg(&mut self, fg: u8) {
+        self.bytes[1] = fg;
+    }
+
+    fn set_bg(&mut self, bg: u8) {
+        self.bytes[2] = bg;
+    }
+
+    fn set_data(&mut self, data: u8) {
+        self.bytes[3] = data;
+    }
+
+    /// A pointer to the byte of the character (it is valid as long as the entry is).
+    fn data_ptr(&mut self) -> *mut u8 {
+        &raw mut self.bytes[3]
+    }
 }
 
 /// OSC 133 data for a grid line.

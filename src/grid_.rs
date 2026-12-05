@@ -47,35 +47,26 @@ pub static GRID_CLEARED_CELL: grid_cell = grid_cell::new(
     0,
 );
 
-pub static GRID_CLEARED_ENTRY: grid_cell_entry = grid_cell_entry {
-    union_: grid_cell_entry_union {
-        data: grid_cell_entry_data {
-            attr: 0,
-            fg: 8,
-            bg: 8,
-            data: b' ',
-        },
-    },
-    flags: grid_flag::CLEARED,
-};
+pub const GRID_CLEARED_ENTRY: grid_cell_entry =
+    grid_cell_entry::new(0, 8, 8, b' ', grid_flag::CLEARED);
 
 /// Store cell in entry.
 unsafe fn grid_store_cell(gce: *mut grid_cell_entry, gc: *const grid_cell, c: u8) {
     unsafe {
         (*gce).flags = (*gc).flags & !grid_flag::CLEARED;
 
-        (*gce).union_.data.fg = ((*gc).fg & 0xff) as u8;
+        (*gce).set_fg(((*gc).fg & 0xff) as u8);
         if (*gc).fg & COLOUR_FLAG_256 != 0 {
             (*gce).flags |= grid_flag::FG256;
         }
 
-        (*gce).union_.data.bg = ((*gc).bg & 0xff) as u8;
+        (*gce).set_bg(((*gc).bg & 0xff) as u8);
         if (*gc).bg & COLOUR_FLAG_256 != 0 {
             (*gce).flags |= grid_flag::BG256;
         }
 
-        (*gce).union_.data.attr = (*gc).attr.bits() as u8;
-        (*gce).union_.data.data = c;
+        (*gce).set_attr((*gc).attr.bits() as u8);
+        (*gce).set_data(c);
     }
 }
 
@@ -118,7 +109,7 @@ unsafe fn grid_get_extended_cell(gl: *mut grid_line, gce: *mut grid_cell_entry, 
         (*gl).extddata = xreallocarray_((*gl).extddata, at as usize).as_ptr();
         (*gl).extdsize = at;
 
-        (*gce).union_.offset = at - 1;
+        (*gce).set_offset(at - 1);
         (*gce).flags = flags | grid_flag::EXTENDED;
     }
 }
@@ -134,7 +125,7 @@ unsafe fn grid_extended_cell(
 
         if !(*gce).flags.contains(grid_flag::EXTENDED) {
             grid_get_extended_cell(gl, gce, flags);
-        } else if (*gce).union_.offset >= (*gl).extdsize {
+        } else if (*gce).offset() >= (*gl).extdsize {
             fatalx("offset too big");
         }
         (*gl).flags |= grid_line_flag::EXTENDED;
@@ -148,7 +139,7 @@ unsafe fn grid_extended_cell(
             utf8_from_data(&(*gc).data).1
         };
 
-        let gee = &mut *(*gl).extddata.offset((*gce).union_.offset as isize);
+        let gee = &mut *(*gl).extddata.offset((*gce).offset() as isize);
         gee.data = uc;
         gee.attr = (*gc).attr.bits();
         gee.flags = flags.bits();
@@ -192,13 +183,13 @@ unsafe fn grid_compact_line(gl: *mut grid_line) {
         for px in 0..(*gl).cellsize {
             let gce = (*gl).celldata.add(px as usize);
             if (*gce).flags.contains(grid_flag::EXTENDED) {
-                let gee = (*gl).extddata.add((*gce).union_.offset as usize);
+                let gee = (*gl).extddata.add((*gce).offset() as usize);
                 std::ptr::copy_nonoverlapping(
                     gee as *const grid_extd_entry,
                     new_extddata.add(idx as usize),
                     1,
                 );
-                (*gce).union_.offset = idx;
+                (*gce).set_offset(idx);
                 idx += 1;
             }
         }
@@ -249,16 +240,16 @@ unsafe fn grid_clear_cell(gd: *mut grid, px: c_uint, py: c_uint, bg: c_uint, mov
     unsafe {
         let gl = (*gd).linedata.add(py as usize);
         let gce = (*gl).celldata.add(px as usize);
-        let old_offset = (*gce).union_.offset;
+        let old_offset = (*gce).offset();
         let had_extd = (*gce).flags.intersects(grid_flag::EXTENDED);
 
-        std::ptr::copy_nonoverlapping(&raw const GRID_CLEARED_ENTRY, gce, 1);
+        *gce = GRID_CLEARED_ENTRY;
         if !moved && had_extd && old_offset < (*gl).extdsize {
             // Reuse the extended entry, so that cells which are cleared again and again do not
             // use more and more of them (they are only compacted when scrolled off screen). Not
             // for a cell that was moved: its extended entry is in use by the cell it moved to.
             (*gce).flags |= grid_flag::EXTENDED;
-            (*gce).union_.offset = old_offset;
+            (*gce).set_offset(old_offset);
             let gee = grid_extended_cell(gl, gce, &raw const GRID_CLEARED_CELL);
             if bg != 8 {
                 (*gee).bg = bg as i32;
@@ -272,7 +263,7 @@ unsafe fn grid_clear_cell(gd: *mut grid, px: c_uint, py: c_uint, bg: c_uint, mov
                 if (bg & COLOUR_FLAG_256 as u32) != 0 {
                     (*gce).flags |= grid_flag::BG256;
                 }
-                (*gce).union_.data.bg = bg as c_uchar;
+                (*gce).set_bg(bg as c_uchar);
             }
         }
     }
@@ -630,12 +621,13 @@ unsafe fn grid_get_cell1(gl: *mut grid_line, px: c_uint, gc: *mut grid_cell) {
         let gce = (*gl).celldata.add(px as usize);
 
         if (*gce).flags.contains(grid_flag::EXTENDED) {
-            if (*gce).union_.offset >= (*gl).extdsize {
+            if (*gce).offset() >= (*gl).extdsize {
                 std::ptr::copy(&GRID_DEFAULT_CELL, gc, 1);
             } else {
-                let gee = (*gl).extddata.add((*gce).union_.offset as usize);
-                (*gc).flags = grid_flag::from_bits((*gee).flags).unwrap();
-                (*gc).attr = grid_attr::from_bits((*gee).attr).expect("invalid grid_attr");
+                let gee = (*gl).extddata.add((*gce).offset() as usize);
+                // The bits were stored from valid flags and attributes, so no bit is lost.
+                (*gc).flags = grid_flag::from_bits_retain((*gee).flags);
+                (*gc).attr = grid_attr::from_bits_retain((*gee).attr);
                 (*gc).fg = (*gee).fg;
                 (*gc).bg = (*gee).bg;
                 (*gc).us = (*gee).us;
@@ -651,17 +643,17 @@ unsafe fn grid_get_cell1(gl: *mut grid_line, px: c_uint, gc: *mut grid_cell) {
         }
 
         (*gc).flags = (*gce).flags & !(grid_flag::FG256 | grid_flag::BG256);
-        (*gc).attr = grid_attr::from_bits((*gce).union_.data.attr as u16).unwrap();
-        (*gc).fg = (*gce).union_.data.fg as i32;
+        (*gc).attr = grid_attr::from_bits_retain((*gce).attr() as u16);
+        (*gc).fg = (*gce).fg() as i32;
         if (*gce).flags.contains(grid_flag::FG256) {
             (*gc).fg |= COLOUR_FLAG_256;
         }
-        (*gc).bg = (*gce).union_.data.bg as i32;
+        (*gc).bg = (*gce).bg() as i32;
         if (*gce).flags.contains(grid_flag::BG256) {
             (*gc).bg |= COLOUR_FLAG_256;
         }
         (*gc).us = 8;
-        utf8_set(&mut (*gc).data, (*gce).union_.data.data);
+        utf8_set(&mut (*gc).data, (*gce).data());
         (*gc).link = 0;
     }
 }
