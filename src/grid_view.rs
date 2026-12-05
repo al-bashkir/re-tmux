@@ -22,7 +22,7 @@ unsafe fn grid_view_y(gd: *mut grid, y: u32) -> u32 {
 
 pub unsafe fn grid_view_get_cell(gd: *mut grid, px: u32, py: u32, gc: *mut grid_cell) {
     unsafe {
-        grid_get_cell(gd, grid_view_x(gd, px), grid_view_y(gd, py), gc);
+        *gc = grid_get_cell(&*gd, grid_view_x(gd, px), grid_view_y(gd, py));
     }
 }
 

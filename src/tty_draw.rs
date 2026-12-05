@@ -323,7 +323,7 @@ pub unsafe fn tty_draw_line(
                         tty_draw_line_state::Empty
                     } else if current_state == tty_draw_line_state::First {
                         tty_draw_line_state::Same
-                    } else if grid_cells_look_equal(gcp, &raw const last) != 0 {
+                    } else if grid_cells_look_equal(&*gcp, &last) {
                         if (*gcp).data.size as usize > buf.len() - len {
                             tty_draw_line_state::Flush
                         } else {

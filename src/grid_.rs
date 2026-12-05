@@ -94,8 +94,8 @@ impl grid_line {
     }
 
     /// The entry of the cell at `px`, if the cell is in use.
-    pub(crate) fn cell_entry(&mut self, px: u32) -> Option<&mut grid_cell_entry> {
-        self.cells[..self.cellsize as usize].get_mut(px as usize)
+    pub(crate) fn cell_entry(&self, px: u32) -> Option<&grid_cell_entry> {
+        self.cells[..self.cellsize as usize].get(px as usize)
     }
 
     /// The character of the extended entry with this offset.
@@ -339,13 +339,11 @@ unsafe fn grid_line_ptr(gd: *mut grid, py: c_uint) -> *mut grid_line {
 }
 
 /// Get line time.
-pub unsafe fn grid_line_time(gl: *const grid_line) -> time_t {
-    unsafe {
-        if (*gl).time == 0 {
-            return 0;
-        }
-        start_time().tv_sec + (*gl).time as time_t - 1
+pub fn grid_line_time(gl: &grid_line) -> time_t {
+    if gl.time == 0 {
+        return 0;
     }
+    start_time().tv_sec + gl.time as time_t - 1
 }
 
 /// Set line time.
@@ -377,54 +375,45 @@ unsafe fn grid_clear_cell(gd: *mut grid, px: c_uint, py: c_uint, bg: c_uint, mov
     }
 }
 
-/// Check grid y position.
-unsafe fn grid_check_y(gd: *mut grid, from: *const u8, py: c_uint) -> c_int {
-    unsafe {
-        if py >= (*gd).hsize as c_uint + (*gd).sy as c_uint {
-            log_debug!("{}: y out of range: {}", _s(from), py);
-            return -1;
-        }
+/// Check grid y position: true if there is no line at `py`.
+fn grid_check_y(gd: &grid, from: &str, py: c_uint) -> bool {
+    if py >= gd.hsize + gd.sy {
+        log_debug!("{}: y out of range: {}", from, py);
+        return true;
     }
-    0
+    false
 }
 
 /// Check if two styles are (visibly) the same.
-pub unsafe fn grid_cells_look_equal(gc1: *const grid_cell, gc2: *const grid_cell) -> c_int {
-    unsafe {
-        if (*gc1).fg != (*gc2).fg || (*gc1).bg != (*gc2).bg {
-            return 0;
-        }
-        if (*gc1).attr != (*gc2).attr {
-            return 0;
-        }
-        if ((*gc1).flags & !grid_flag::CLEARED) != ((*gc2).flags & !grid_flag::CLEARED) {
-            return 0;
-        }
-        if (*gc1).link != (*gc2).link {
-            return 0;
-        }
-        1
+pub fn grid_cells_look_equal(gc1: &grid_cell, gc2: &grid_cell) -> bool {
+    if gc1.fg != gc2.fg || gc1.bg != gc2.bg {
+        return false;
     }
+    if gc1.attr != gc2.attr {
+        return false;
+    }
+    if (gc1.flags & !grid_flag::CLEARED) != (gc2.flags & !grid_flag::CLEARED) {
+        return false;
+    }
+    if gc1.link != gc2.link {
+        return false;
+    }
+    true
 }
 
-/// Compare grid cells. Return 1 if equal, 0 if not.
-pub unsafe fn grid_cells_equal(gc1: *const grid_cell, gc2: *const grid_cell) -> bool {
-    unsafe {
-        if grid_cells_look_equal(gc1, gc2) == 0 {
-            return false;
-        }
-        if (*gc1).data.width != (*gc2).data.width {
-            return false;
-        }
-        if (*gc1).data.size != (*gc2).data.size {
-            return false;
-        }
-        libc::memcmp(
-            (*gc1).data.data.as_ptr().cast(),
-            (*gc2).data.data.as_ptr().cast(),
-            (*gc1).data.size as usize,
-        ) == 0
+/// Compare grid cells.
+pub fn grid_cells_equal(gc1: &grid_cell, gc2: &grid_cell) -> bool {
+    if !grid_cells_look_equal(gc1, gc2) {
+        return false;
     }
+    if gc1.data.width != gc2.data.width {
+        return false;
+    }
+    if gc1.data.size != gc2.data.size {
+        return false;
+    }
+    let size = gc1.data.size as usize;
+    gc1.data.data.get(..size) == gc2.data.data.get(..size)
 }
 
 /// Set grid cell to a tab.
@@ -490,27 +479,8 @@ pub unsafe fn grid_compare(ga: *mut grid, gb: *mut grid) -> c_int {
             }
 
             for xx in 0..gla.cellsize as u32 {
-                let mut gca = grid_cell::new(
-                    utf8_data::new([0; 4], 0, 0, 0),
-                    grid_attr::empty(),
-                    grid_flag::empty(),
-                    0,
-                    0,
-                    0,
-                    0,
-                );
-                let mut gcb = grid_cell::new(
-                    utf8_data::new([0; 4], 0, 0, 0),
-                    grid_attr::empty(),
-                    grid_flag::empty(),
-                    0,
-                    0,
-                    0,
-                    0,
-                );
-
-                grid_get_cell(ga, xx, yy, &mut gca);
-                grid_get_cell(gb, xx, yy, &mut gcb);
+                let gca = grid_get_cell(&*ga, xx, yy);
+                let gcb = grid_get_cell(&*gb, xx, yy);
 
                 if !grid_cells_equal(&gca, &gcb) {
                     return 1;
@@ -679,32 +649,28 @@ pub unsafe fn grid_empty_line(gd: *mut grid, py: c_uint, bg: c_uint) {
 }
 
 /// Peek at grid line.
-pub unsafe fn grid_peek_line(gd: *mut grid, py: c_uint) -> *mut grid_line {
-    unsafe {
-        if grid_check_y(gd, c!("grid_peek_line"), py) != 0 {
-            return null_mut();
-        }
-        grid_line_ptr(gd, py)
+pub fn grid_peek_line(gd: &grid, py: c_uint) -> Option<&grid_line> {
+    if grid_check_y(gd, "grid_peek_line", py) {
+        return None;
     }
+    gd.linedata.get(py as usize)
 }
 
-/// Get cell for reading.
-pub unsafe fn grid_get_cell(gd: *mut grid, px: c_uint, py: c_uint, gc: *mut grid_cell) {
-    unsafe {
-        if grid_check_y(gd, c!("grid_get_cell"), py) != 0
-            || px >= (*grid_line_ptr(gd, py)).cellsize as u32
-        {
-            std::ptr::copy(&raw const GRID_DEFAULT_CELL, gc, 1);
-        } else {
-            *gc = (*grid_line_ptr(gd, py)).get_cell1(px);
-        }
+/// Get cell for reading: the default cell if there is no cell there.
+pub fn grid_get_cell(gd: &grid, px: c_uint, py: c_uint) -> grid_cell {
+    if grid_check_y(gd, "grid_get_cell", py) {
+        return GRID_DEFAULT_CELL;
+    }
+    match gd.linedata.get(py as usize) {
+        Some(gl) if px < gl.cellsize as u32 => gl.get_cell1(px),
+        _ => GRID_DEFAULT_CELL,
     }
 }
 
 /// Set cell at position.
 pub unsafe fn grid_set_cell(gd: *mut grid, px: c_uint, py: c_uint, gc: *const grid_cell) {
     unsafe {
-        if grid_check_y(gd, c!("grid_set_cell"), py) != 0 {
+        if grid_check_y(&*gd, "grid_set_cell", py) {
             return;
         }
 
@@ -743,7 +709,7 @@ pub unsafe fn grid_set_cells(
     slen: usize,
 ) {
     unsafe {
-        if grid_check_y(gd, c!("grid_set_cells"), py) != 0 {
+        if grid_check_y(&*gd, "grid_set_cells", py) {
             return;
         }
 
@@ -786,10 +752,10 @@ pub unsafe fn grid_clear(
             return;
         }
 
-        if grid_check_y(gd, c!("grid_clear"), py) != 0 {
+        if grid_check_y(&*gd, "grid_clear", py) {
             return;
         }
-        if grid_check_y(gd, c!("grid_clear"), py + ny - 1) != 0 {
+        if grid_check_y(&*gd, "grid_clear", py + ny - 1) {
             return;
         }
 
@@ -825,10 +791,10 @@ pub unsafe fn grid_clear_lines(gd: *mut grid, py: c_uint, ny: c_uint, bg: c_uint
             return;
         }
 
-        if grid_check_y(gd, c!("grid_clear_lines"), py) != 0 {
+        if grid_check_y(&*gd, "grid_clear_lines", py) {
             return;
         }
-        if grid_check_y(gd, c!("grid_clear_lines"), py + ny - 1) != 0 {
+        if grid_check_y(&*gd, "grid_clear_lines", py + ny - 1) {
             return;
         }
 
@@ -849,16 +815,16 @@ pub unsafe fn grid_move_lines(gd: *mut grid, dy: c_uint, py: c_uint, ny: c_uint,
             return;
         }
 
-        if grid_check_y(gd, c!("grid_move_lines"), py) != 0 {
+        if grid_check_y(&*gd, "grid_move_lines", py) {
             return;
         }
-        if grid_check_y(gd, c!("grid_move_lines"), py + ny - 1) != 0 {
+        if grid_check_y(&*gd, "grid_move_lines", py + ny - 1) {
             return;
         }
-        if grid_check_y(gd, c!("grid_move_lines"), dy) != 0 {
+        if grid_check_y(&*gd, "grid_move_lines", dy) {
             return;
         }
-        if grid_check_y(gd, c!("grid_move_lines"), dy + ny - 1) != 0 {
+        if grid_check_y(&*gd, "grid_move_lines", dy + ny - 1) {
             return;
         }
 
@@ -955,7 +921,7 @@ pub unsafe fn grid_move_cells(
             return;
         }
 
-        if grid_check_y(gd, c!("grid_move_cells"), py) != 0 {
+        if grid_check_y(&*gd, "grid_move_cells", py) {
             return;
         }
         let gl = grid_line_ptr(gd, py);
@@ -1393,7 +1359,7 @@ pub unsafe fn grid_string_cells(
 ) -> *mut u8 {
     static mut LASTGC1: grid_cell = unsafe { zeroed() };
     unsafe {
-        let mut gc: grid_cell = zeroed();
+        let mut gc: grid_cell;
         let mut data: *const u8;
         let mut code: [u8; 8192] = [0; 8192];
         let mut len: usize = 128;
@@ -1409,22 +1375,21 @@ pub unsafe fn grid_string_cells(
 
         let mut buf: *mut u8 = xmalloc(len).as_ptr() as *mut u8;
 
-        let gl = grid_peek_line(gd, py);
-        if gl.is_null() {
+        let Some(gl) = grid_peek_line(&*gd, py) else {
             *buf = b'\0';
             return buf;
-        }
+        };
         let end = if flags.intersects(grid_string_flags::GRID_STRING_EMPTY_CELLS) {
-            (*gl).cellsize as u32
+            gl.cellsize as u32
         } else {
-            (*gl).cellused as u32
+            gl.cellused as u32
         };
 
         for xx in px..px + nx {
             if xx >= end {
                 break;
             }
-            grid_get_cell(gd, xx, py, &mut gc);
+            gc = grid_get_cell(&*gd, xx, py);
             if gc.flags.intersects(grid_flag::PADDING) {
                 continue;
             }
@@ -1888,88 +1853,76 @@ pub unsafe fn grid_unwrap_position(
 }
 
 /// Check if character is in set. For a tab (when the set has a tab) this is the number of cells left in the tab.
-pub unsafe fn grid_in_set(gd: *mut grid, px: u32, py: u32, set: *const u8) -> u32 {
-    unsafe {
-        let mut gc: grid_cell = zeroed();
-        let mut tmp_gc: grid_cell = zeroed();
+pub fn grid_in_set(gd: &grid, px: u32, py: u32, set: &[u8]) -> u32 {
+    let has_tab = set.contains(&b'\t');
+    let has_space = set.contains(&b' ');
 
-        let has_tab = !strchr(set, b'\t' as i32).is_null();
-        let has_space = !strchr(set, b' ' as i32).is_null();
-
-        grid_get_cell(gd, px, py, &raw mut gc);
-        if gc.flags.intersects(grid_flag::PADDING) {
-            if !has_tab && !has_space {
-                return 0;
-            }
-            let mut pxx = px;
-            loop {
-                pxx = pxx.saturating_sub(1);
-                grid_get_cell(gd, pxx, py, &raw mut tmp_gc);
-                if !(pxx > 0 && tmp_gc.flags.intersects(grid_flag::PADDING)) {
-                    break;
-                }
-            }
-            if ((has_tab || has_space) && tmp_gc.flags.intersects(grid_flag::TAB))
-                || (has_space && utf8_has_whitespace(&tmp_gc.data))
-            {
-                return (tmp_gc.data.width as u32).wrapping_sub(px - pxx);
-            }
+    let gc = grid_get_cell(gd, px, py);
+    if gc.flags.intersects(grid_flag::PADDING) {
+        if !has_tab && !has_space {
             return 0;
         }
-        if (has_tab || has_space) && gc.flags.intersects(grid_flag::TAB) {
-            return gc.data.width as u32;
-        }
-        if has_space && utf8_has_whitespace(&gc.data) {
-            return if gc.data.width == 0 {
-                1
-            } else {
-                gc.data.width as u32
-            };
-        }
-        utf8_cstrhas(CStr::from_ptr(set.cast()).to_bytes(), &gc.data) as u32
-    }
-}
-
-/// Get length of line
-pub unsafe fn grid_line_length(gd: *mut grid, py: u32) -> u32 {
-    unsafe {
-        let mut gc = zeroed();
-        let mut px = (*grid_get_line(gd, py)).cellsize as u32;
-        if px > (*gd).sx {
-            px = (*gd).sx;
-        }
-        while px > 0 {
-            grid_get_cell(gd, px - 1, py, &mut gc);
-            if (gc.flags.intersects(grid_flag::PADDING))
-                || gc.data.size != 1
-                || gc.data.data[0] != b' '
-            {
+        let mut pxx = px;
+        let mut tmp_gc;
+        loop {
+            pxx = pxx.saturating_sub(1);
+            tmp_gc = grid_get_cell(gd, pxx, py);
+            if !(pxx > 0 && tmp_gc.flags.intersects(grid_flag::PADDING)) {
                 break;
             }
-            px -= 1;
         }
-        px
+        if ((has_tab || has_space) && tmp_gc.flags.intersects(grid_flag::TAB))
+            || (has_space && utf8_has_whitespace(&tmp_gc.data))
+        {
+            return (tmp_gc.data.width as u32).wrapping_sub(px - pxx);
+        }
+        return 0;
     }
+    if (has_tab || has_space) && gc.flags.intersects(grid_flag::TAB) {
+        return gc.data.width as u32;
+    }
+    if has_space && utf8_has_whitespace(&gc.data) {
+        return if gc.data.width == 0 {
+            1
+        } else {
+            gc.data.width as u32
+        };
+    }
+    utf8_cstrhas(set, &gc.data) as u32
+}
+
+/// Get length of line. This panics if there is no such line.
+pub fn grid_line_length(gd: &grid, py: u32) -> u32 {
+    let mut px = gd.linedata[py as usize].cellsize as u32;
+    if px > gd.sx {
+        px = gd.sx;
+    }
+    while px > 0 {
+        let gc = grid_get_cell(gd, px - 1, py);
+        if (gc.flags.intersects(grid_flag::PADDING)) || gc.data.size != 1 || gc.data.data[0] != b' '
+        {
+            break;
+        }
+        px -= 1;
+    }
+    px
 }
 
 /// Get last position on line, not including padding.
-pub unsafe fn grid_line_limit(gd: *mut grid, py: u32) -> u32 {
-    unsafe {
-        let mut gc = zeroed();
-        let mut px = grid_line_length(gd, py);
-        if px == 0 {
-            return 0;
+pub fn grid_line_limit(gd: &grid, py: u32) -> u32 {
+    let mut px = grid_line_length(gd, py);
+    if px == 0 {
+        return 0;
+    }
+    px -= 1;
+    while px > 0 {
+        let gc = grid_get_cell(gd, px, py);
+        if !gc.flags.intersects(grid_flag::PADDING) {
+            break;
         }
         px -= 1;
-        while px > 0 {
-            grid_get_cell(gd, px, py, &mut gc);
-            if !gc.flags.intersects(grid_flag::PADDING) {
-                break;
-            }
-            px -= 1;
-        }
-        px
     }
+    px
 }
 
 /// Join the names of the flags that are set, or give NONE.
@@ -2219,8 +2172,7 @@ mod tests {
         unsafe {
             let mut out = Vec::new();
             for y in 0..(*gd).hsize + (*gd).sy {
-                let mut gc: grid_cell = zeroed();
-                grid_get_cell(gd, 0, y, &raw mut gc);
+                let gc = grid_get_cell(&*gd, 0, y);
                 let mut line = match gc.data.data[0] {
                     b' ' => "_".to_string(),
                     c => (c as char).to_string(),
@@ -2348,23 +2300,23 @@ mod tests {
             let gd = grid_create(10, 2, 0);
             let gl = grid_get_line(gd, 0);
             let rgb = COLOUR_FLAG_RGB as u32 | 0x102030;
-            let mut gc: grid_cell = zeroed();
+            let mut gc: grid_cell;
 
             for _ in 0..50 {
                 grid_clear(gd, 2, 0, 3, 1, rgb);
             }
             assert_eq!((*gl).extdsize(), 3);
-            grid_get_cell(gd, 3, 0, &raw mut gc);
+            gc = grid_get_cell(&*gd, 3, 0);
             assert_eq!(gc.bg, rgb as i32);
 
             grid_clear(gd, 2, 0, 3, 1, 4);
             assert_eq!((*gl).extdsize(), 3);
-            grid_get_cell(gd, 3, 0, &raw mut gc);
+            gc = grid_get_cell(&*gd, 3, 0);
             assert_eq!(gc.bg, 4);
 
             grid_clear(gd, 2, 0, 3, 1, 8);
             assert_eq!((*gl).extdsize(), 3);
-            grid_get_cell(gd, 3, 0, &raw mut gc);
+            gc = grid_get_cell(&*gd, 3, 0);
             assert_eq!(gc.bg, 8);
 
             grid_clear(gd, 2, 0, 3, 1, rgb);
@@ -2381,7 +2333,7 @@ mod tests {
         unsafe {
             let gd = grid_create(10, 2, 100);
             let rgb = COLOUR_FLAG_RGB as u32 | 0x102030;
-            let mut gc: grid_cell = zeroed();
+            let mut gc: grid_cell;
 
             // Cells 2 to 4 are extended. A plain cell moved over cell 2 leaves its entry unused.
             grid_clear(gd, 2, 0, 3, 1, rgb);
@@ -2392,7 +2344,7 @@ mod tests {
             assert_eq!((*gd).hsize, 1);
             assert_eq!((*grid_get_line(gd, 0)).extdsize(), 2);
             for (px, bg) in [(2, 8), (3, rgb as i32), (4, rgb as i32), (5, 8)] {
-                grid_get_cell(gd, px, 0, &raw mut gc);
+                gc = grid_get_cell(&*gd, px, 0);
                 assert_eq!(gc.bg, bg, "cell {px}");
             }
 
@@ -2404,9 +2356,50 @@ mod tests {
                 ((*copied).cellsize, (*copied).cellused),
                 ((*original).cellsize, (*original).cellused)
             );
-            grid_get_cell(copy, 3, 0, &raw mut gc);
+            gc = grid_get_cell(&*copy, 3, 0);
             assert_eq!(gc.bg, rgb as i32);
             grid_destroy(copy);
+            grid_destroy(gd);
+        }
+    }
+
+    /// The read calls give the default cell or no line for a place outside the grid, the length
+    /// of a line leaves out the spaces at its end, and the set call and the compare calls work on
+    /// the cell values.
+    #[test]
+    fn reads_give_defaults_outside_the_grid() {
+        // SAFETY: the grid is created and destroyed here; the cells used are inside its line.
+        unsafe {
+            let gd = grid_create(6, 1, 0);
+            let mut gc = GRID_DEFAULT_CELL;
+            for (px, ch) in [(0, b'a'), (1, b'b'), (2, b' '), (3, b' ')] {
+                utf8_set(&mut gc.data, ch);
+                grid_set_cell(gd, px, 0, &gc);
+            }
+
+            assert!(grid_peek_line(&*gd, 0).is_some());
+            assert!(grid_peek_line(&*gd, 1).is_none());
+            assert_eq!(
+                grid_get_cell(&*gd, 9, 0).data.size,
+                GRID_DEFAULT_CELL.data.size
+            );
+            assert!(grid_cells_equal(
+                &grid_get_cell(&*gd, 0, 5),
+                &GRID_DEFAULT_CELL
+            ));
+
+            assert_eq!(grid_line_length(&*gd, 0), 2);
+            assert_eq!(grid_line_limit(&*gd, 0), 1);
+            assert_eq!(grid_in_set(&*gd, 0, 0, b"a"), 1);
+            assert_eq!(grid_in_set(&*gd, 1, 0, b"a"), 0);
+            assert_eq!(grid_in_set(&*gd, 2, 0, WHITESPACE), 1);
+            assert_eq!(grid_in_set(&*gd, 0, 0, WHITESPACE), 0);
+
+            let a = grid_get_cell(&*gd, 0, 0);
+            let b = grid_get_cell(&*gd, 1, 0);
+            assert!(grid_cells_equal(&a, &a));
+            assert!(!grid_cells_equal(&a, &b));
+            assert!(grid_cells_look_equal(&a, &b));
             grid_destroy(gd);
         }
     }
@@ -2428,13 +2421,12 @@ mod tests {
             gc.us = 5 | COLOUR_FLAG_THEME;
             grid_set_cell(gd, 0, 0, &gc);
 
-            let mut out: grid_cell = zeroed();
-            grid_get_cell(gd, 0, 0, &raw mut out);
+            let mut out = grid_get_cell(&*gd, 0, 0);
             assert_eq!((out.fg, out.bg, out.us), (gc.fg, gc.bg, gc.us));
 
             let theme_bg = (3 | COLOUR_FLAG_THEME) as u32;
             grid_clear(gd, 2, 0, 3, 1, theme_bg);
-            grid_get_cell(gd, 3, 0, &raw mut out);
+            out = grid_get_cell(&*gd, 3, 0);
             assert_eq!(out.bg, theme_bg as i32);
 
             // The colours print as the colour that the theme has on a terminal with no theme:

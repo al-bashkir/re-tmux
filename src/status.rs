@@ -268,7 +268,7 @@ pub unsafe fn status_redraw(c: *mut client) -> i32 {
         if !COLOUR_DEFAULT(bg) {
             gc.bg = bg;
         }
-        if !grid_cells_equal(&raw const gc, &raw const (*sl).style) {
+        if !grid_cells_equal(&gc, &(*sl).style) {
             force = true;
             memcpy__(&raw mut (*sl).style, &raw mut gc);
         }

@@ -887,7 +887,7 @@ pub unsafe fn screen_write_fast_copy(
         let s = (*ctx).s;
         let mut ttyctx: tty_ctx = zeroed();
         let gd = screen_grid(src);
-        let mut gc: grid_cell = zeroed();
+        let mut gc: grid_cell;
         let cx = (*s).cx;
         let cy = (*s).cy;
 
@@ -911,7 +911,7 @@ pub unsafe fn screen_write_fast_copy(
                 {
                     break;
                 }
-                grid_get_cell(gd, xx, yy, &raw mut gc);
+                gc = grid_get_cell(&*gd, xx, yy);
                 if xx + gc.data.width as u32 > px + nx {
                     break;
                 }
@@ -3013,7 +3013,7 @@ pub unsafe fn screen_write_cell(ctx: *mut screen_write_ctx, gc: *const grid_cell
         // If no change, do not draw.
         if skip {
             if (*s).cx >= (*gl).cellsize as u32 {
-                skip = grid_cells_equal(gc, &GRID_DEFAULT_CELL);
+                skip = grid_cells_equal(&*gc, &GRID_DEFAULT_CELL);
             } else if let Some(gce) = (*gl).cell_entry((*s).cx)
                 && (gce.flags.intersects(grid_flag::EXTENDED)
                     || (*gc).flags != gce.flags
@@ -3533,11 +3533,7 @@ mod tests {
     unsafe fn line_text(s: &screen, n: u32) -> Vec<u8> {
         unsafe {
             (0..n)
-                .map(|x| {
-                    let mut gc: grid_cell = zeroed();
-                    grid_get_cell(s.grid, x, 0, &raw mut gc);
-                    gc.data.data[0]
-                })
+                .map(|x| grid_get_cell(&*s.grid, x, 0).data.data[0])
                 .collect()
         }
     }

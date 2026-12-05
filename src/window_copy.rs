@@ -289,7 +289,6 @@ pub unsafe fn window_copy_clone_screen(
     trim: i32,
 ) -> *mut screen {
     unsafe {
-        let mut gl: *const grid_line;
         let mut wx: u32 = 0;
         let mut wy: u32 = 0;
 
@@ -299,8 +298,8 @@ pub unsafe fn window_copy_clone_screen(
         if trim != 0 {
             // Keep at least one line, as upstream master does.
             while sy > screen_hsize(src) + 1 {
-                gl = grid_peek_line(screen_grid(src), sy - 1);
-                if gl.is_null() || (*gl).cellused != 0 {
+                let gl = grid_peek_line(&*screen_grid(src), sy - 1);
+                if gl.is_none_or(|gl| gl.cellused != 0) {
                     break;
                 }
                 sy -= 1;
@@ -1077,7 +1076,7 @@ pub unsafe fn window_copy_formats(wme: *mut window_mode_entry, ft: *mut format_t
         let hsize = screen_hsize((*data).backing);
 
         let gl = grid_get_line(screen_grid((*data).backing), hsize - (*data).oy);
-        let t = grid_line_time(gl);
+        let t = grid_line_time(&*gl);
         format_add!(ft, "top_line_time", "{}", t as u64);
 
         format_add!(ft, "scroll_position", "{}", (*data).oy);
@@ -2032,7 +2031,7 @@ pub unsafe fn window_copy_cmd_previous_matching_bracket(
 
         let mut found: u8 = b'\0';
         let mut cp: *mut u8;
-        let mut gc: grid_cell = zeroed();
+        let mut gc: grid_cell;
 
         'outer: while np != 0 {
             // Get cursor position and line length.
@@ -2047,7 +2046,7 @@ pub unsafe fn window_copy_cmd_previous_matching_bracket(
             // previous. If still not, then behave like previous-word.
             let mut tried = false;
             'retry: loop {
-                grid_get_cell(screen_grid(s), px, py, &raw mut gc);
+                gc = grid_get_cell(&*screen_grid(s), px, py);
                 if gc.data.size != 1 || gc.flags.intersects(grid_flag::PADDING) {
                     cp = null_mut();
                 } else {
@@ -2094,7 +2093,7 @@ pub unsafe fn window_copy_cmd_previous_matching_bracket(
                         px -= 1;
                     }
 
-                    grid_get_cell(screen_grid(s), px, py, &raw mut gc);
+                    gc = grid_get_cell(&*screen_grid(s), px, py);
                     if gc.data.size == 1 && !gc.flags.intersects(grid_flag::PADDING) {
                         if gc.data.data[0] == found {
                             n += 1;
@@ -2132,7 +2131,7 @@ pub unsafe fn window_copy_cmd_next_matching_bracket(
         let close: [u8; 4] = *b"}])\0";
 
         let mut found = b'\0';
-        let mut gc: grid_cell = zeroed();
+        let mut gc: grid_cell;
         let mut cp;
 
         'outer: while np != 0 {
@@ -2149,7 +2148,7 @@ pub unsafe fn window_copy_cmd_next_matching_bracket(
             // next. If still not, then behave like next-word.
             let mut tried = false;
             'retry: loop {
-                grid_get_cell(screen_grid(s), px, py, &raw mut gc);
+                gc = grid_get_cell(&*screen_grid(s), px, py);
                 if gc.data.size != 1 || gc.flags.intersects(grid_flag::PADDING) {
                     cp = null_mut();
                 } else {
@@ -2168,7 +2167,7 @@ pub unsafe fn window_copy_cmd_next_matching_bracket(
 
                         px = (*data).cx;
                         py = screen_hsize(s) + (*data).cy - (*data).oy;
-                        grid_get_cell(screen_grid(s), px, py, &raw mut gc);
+                        gc = grid_get_cell(&*screen_grid(s), px, py);
                         if gc.data.size == 1
                             && !gc.flags.intersects(grid_flag::PADDING)
                             && !libc::strchr((&raw const close).cast(), gc.data.data[0] as i32)
@@ -2233,7 +2232,7 @@ pub unsafe fn window_copy_cmd_next_matching_bracket(
                         px += 1;
                     }
 
-                    grid_get_cell(screen_grid(s), px, py, &raw mut gc);
+                    gc = grid_get_cell(&*screen_grid(s), px, py);
                     if gc.data.size == 1 && !gc.flags.intersects(grid_flag::PADDING) {
                         if gc.data.data[0] == found {
                             n += 1;
@@ -4376,11 +4375,9 @@ pub unsafe fn window_copy_search_compare(
     cis: i32,
 ) -> bool {
     unsafe {
-        let mut gc: grid_cell = zeroed();
-        let mut sgc: grid_cell = zeroed();
-        grid_get_cell(gd, px, py, &raw mut gc);
+        let gc = grid_get_cell(&*gd, px, py);
         let ud = &raw const gc.data;
-        grid_get_cell(sgd, spx, 0, &raw mut sgc);
+        let sgc = grid_get_cell(&*sgd, spx, 0);
         let sud = &raw const sgc.data;
 
         if (*sud).data[0] == b'\t' && (*sud).size == 1 && gc.flags.intersects(grid_flag::TAB) {
@@ -4436,8 +4433,7 @@ pub unsafe fn window_copy_search_lr(
                     break;
                 }
 
-                let mut gc: grid_cell = zeroed();
-                grid_get_cell(gd, px, pywrap, &raw mut gc);
+                let gc = grid_get_cell(&*gd, px, pywrap);
                 if gc.flags.intersects(grid_flag::TAB) {
                     padding += (gc.data.width as u32).saturating_sub(1);
                 }
@@ -4491,8 +4487,7 @@ pub unsafe fn window_copy_search_rl(
                     break;
                 }
 
-                let mut gc: grid_cell = zeroed();
-                grid_get_cell(gd, px, pywrap, &raw mut gc);
+                let gc = grid_get_cell(&*gd, px, pywrap);
                 if gc.flags.intersects(grid_flag::TAB) {
                     padding += (gc.data.width as u32).saturating_sub(1);
                 }
@@ -4647,13 +4642,13 @@ pub unsafe fn window_copy_search_rl_regex(
 }
 
 pub unsafe fn window_copy_cellstring(
-    gl: *mut grid_line,
+    gl: &grid_line,
     px: u32,
     size: *mut usize,
     allocated: *mut i32,
 ) -> *mut u8 {
     unsafe {
-        let Some(gce) = (*gl).cell_entry(px) else {
+        let Some(gce) = gl.cell_entry(px) else {
             *size = 1;
             *allocated = 0;
             return c!(" ") as *mut u8; // TODO think of a better type-safe way to represent returning a MaybeAllocated type
@@ -4666,7 +4661,7 @@ pub unsafe fn window_copy_cellstring(
         if !gce.flags.intersects(grid_flag::EXTENDED) {
             *size = 1;
             *allocated = 0;
-            return gce.data_ptr();
+            return gce.data_ptr() as *mut u8;
         }
         if gce.flags.intersects(grid_flag::TAB) {
             *size = 1;
@@ -4675,7 +4670,7 @@ pub unsafe fn window_copy_cellstring(
         }
 
         let offset = gce.offset();
-        let ud = match (*gl).extd_data(offset) {
+        let ud = match gl.extd_data(offset) {
             Some(uc) => utf8_to_data(uc),
             // C reads outside the extended data here.
             None => utf8_data::default(),
@@ -4789,11 +4784,10 @@ pub unsafe fn window_copy_stringify(
         }
         buf = xrealloc(buf.cast(), bufsize).as_ptr().cast();
 
-        let gl = grid_peek_line(gd, py);
-        if gl.is_null() {
+        let Some(gl) = grid_peek_line(&*gd, py) else {
             *buf.add(*size as usize - 1) = b'\0';
             return buf;
-        }
+        };
         let mut bx = *size - 1;
         for ax in first..last {
             let d = window_copy_cellstring(gl, ax, &raw mut dlen, &raw mut allocated);
@@ -4841,10 +4835,9 @@ pub unsafe fn window_copy_cstrtocellpos(
         let mut cells: Vec<Cell> = Vec::with_capacity(ncells as usize);
         let mut px = *ppx;
         let mut pywrap = *ppy;
-        let mut gl = grid_peek_line(gd, pywrap);
-        if gl.is_null() {
+        let Some(mut gl) = grid_peek_line(&*gd, pywrap) else {
             return;
-        }
+        };
         for _ in 0..ncells {
             let mut dlen: usize = 0;
             let mut allocated: i32 = 0;
@@ -4854,9 +4847,9 @@ pub unsafe fn window_copy_cstrtocellpos(
             if px == (*gd).sx {
                 px = 0;
                 pywrap += 1;
-                gl = grid_peek_line(gd, pywrap);
-                if gl.is_null() {
-                    break;
+                match grid_peek_line(&*gd, pywrap) {
+                    Some(next) => gl = next,
+                    None => break,
                 }
             }
         }
@@ -5364,8 +5357,8 @@ pub unsafe fn window_copy_visible_lines(
         *start = (*gd).hsize - (*data).oy;
 
         while *start > 0 {
-            let gl = grid_peek_line(gd, (*start) - 1);
-            if gl.is_null() || !(*gl).flags.intersects(grid_line_flag::WRAPPED) {
+            let gl = grid_peek_line(&*gd, (*start) - 1);
+            if gl.is_none_or(|gl| !gl.flags.intersects(grid_line_flag::WRAPPED)) {
                 break;
             }
             (*start) -= 1;
@@ -5420,8 +5413,7 @@ unsafe fn window_copy_search_mark_match(
             let mut i = b;
             while i < b + w {
                 if !regex {
-                    let mut gc: grid_cell = zeroed();
-                    grid_get_cell(gd, px + (i - b), py, &raw mut gc);
+                    let gc = grid_get_cell(&*gd, px + (i - b), py);
                     if gc.flags.intersects(grid_flag::TAB) {
                         w += (gc.data.width as u32).saturating_sub(1);
                     }
@@ -5542,13 +5534,8 @@ pub unsafe fn window_copy_search_marks(
                                 &raw mut reg,
                             );
                             // A tab at the end of the match is part of it.
-                            let mut gc: grid_cell = zeroed();
-                            grid_get_cell(
-                                gd,
-                                px.wrapping_add(width).wrapping_sub(1),
-                                py,
-                                &raw mut gc,
-                            );
+                            let gc =
+                                grid_get_cell(&*gd, px.wrapping_add(width).wrapping_sub(1), py);
                             if gc.data.width > 2 {
                                 width += gc.data.width as u32 - 1;
                             }
@@ -5708,7 +5695,7 @@ pub unsafe fn window_copy_match_start_end(
 pub unsafe fn window_copy_match_at_cursor(data: *mut window_copy_mode_data) -> Option<String> {
     unsafe {
         let gd: *mut grid = screen_grid((*data).backing);
-        let mut gc: grid_cell = zeroed();
+        let mut gc: grid_cell;
         let mut start: u32 = 0;
         let mut end: u32 = 0;
         let sx = screen_size_x((*data).backing);
@@ -5741,7 +5728,7 @@ pub unsafe fn window_copy_match_at_cursor(data: *mut window_copy_mode_data) -> O
             let py = at / sx;
             let px = at - (py * sx);
 
-            grid_get_cell(gd, px, (*gd).hsize + py - (*data).oy, &raw mut gc);
+            gc = grid_get_cell(&*gd, px, (*gd).hsize + py - (*data).oy);
             if gc.flags.intersects(grid_flag::TAB) {
                 buf.push(b'\t');
             } else if gc.flags.intersects(grid_flag::PADDING) {
@@ -5863,11 +5850,11 @@ pub unsafe fn window_copy_write_one(
     unsafe {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let gd: *mut grid = screen_grid((*data).backing);
-        let mut gc: grid_cell = zeroed();
+        let mut gc: grid_cell;
 
         screen_write_cursormove(ctx, px as i32, py as i32, 0);
         for fx in 0..nx {
-            grid_get_cell(gd, fx, fy, &raw mut gc);
+            gc = grid_get_cell(&*gd, fx, fy);
             if fx + gc.data.width as u32 <= nx {
                 window_copy_update_style(wme, fx, fy, &raw mut gc, mgc, cgc, mkgc, clgc);
                 if gc.flags.intersects(grid_flag::PADDING) {
@@ -6979,7 +6966,7 @@ pub unsafe fn window_copy_copy_line(
     unsafe {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let gd: *mut grid = screen_grid((*data).backing);
-        let mut gc: grid_cell = zeroed();
+        let mut gc: grid_cell;
         let mut ud: utf8_data = zeroed();
         let mut wrapped = false;
 
@@ -7009,7 +6996,7 @@ pub unsafe fn window_copy_copy_line(
 
         if sx < ex {
             for i in sx..ex {
-                grid_get_cell(gd, i, sy, &raw mut gc);
+                gc = grid_get_cell(&*gd, i, sy);
                 if gc.flags.intersects(grid_flag::PADDING) {
                     continue;
                 }
@@ -7069,12 +7056,12 @@ pub unsafe fn window_copy_in_set(
     wme: *mut window_mode_entry,
     px: u32,
     py: u32,
-    set: *const u8,
+    set: &[u8],
 ) -> bool {
     unsafe {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
 
-        grid_in_set(screen_grid((*data).backing), px, py, set) != 0
+        grid_in_set(&*screen_grid((*data).backing), px, py, set) != 0
     }
 }
 
@@ -7082,7 +7069,7 @@ pub unsafe fn window_copy_find_length(wme: *mut window_mode_entry, py: u32) -> u
     unsafe {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
 
-        grid_line_length(screen_grid((*data).backing), py)
+        grid_line_length(&*screen_grid((*data).backing), py)
     }
 }
 
@@ -7108,7 +7095,7 @@ pub unsafe fn window_copy_cursor_limit(
             return window_copy_find_length(wme, py);
         }
         let data: *mut window_copy_mode_data = (*wme).data.cast();
-        grid_line_limit(screen_grid((*data).backing), py)
+        grid_line_limit(&*screen_grid((*data).backing), py)
     }
 }
 

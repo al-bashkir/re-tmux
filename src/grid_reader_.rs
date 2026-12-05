@@ -29,7 +29,7 @@ pub unsafe fn grid_reader_get_cursor(gr: *mut grid_reader, cx: *mut u32, cy: *mu
 }
 
 pub unsafe fn grid_reader_line_length(gr: *mut grid_reader) -> u32 {
-    unsafe { grid_line_length((*gr).gd, (*gr).cy) }
+    unsafe { grid_line_length(&*(*gr).gd, (*gr).cy) }
 }
 
 pub unsafe fn grid_reader_cursor_right(gr: *mut grid_reader, wrap: u32, all: i32, onemore: i32) {
@@ -41,7 +41,7 @@ pub unsafe fn grid_reader_cursor_right(gr: *mut grid_reader, wrap: u32, all: i32
         } else if onemore != 0 {
             grid_reader_line_length(gr)
         } else {
-            grid_line_limit((*gr).gd, (*gr).cy)
+            grid_line_limit(&*(*gr).gd, (*gr).cy)
         };
 
         if wrap != 0 && (*gr).cx >= px && (*gr).cy < (*(*gr).gd).hsize + (*(*gr).gd).sy - 1 {
@@ -50,7 +50,7 @@ pub unsafe fn grid_reader_cursor_right(gr: *mut grid_reader, wrap: u32, all: i32
         } else if (*gr).cx < px {
             (*gr).cx += 1;
             while (*gr).cx < px {
-                grid_get_cell((*gr).gd, (*gr).cx, (*gr).cy, gc.as_mut_ptr());
+                gc.write(grid_get_cell(&*(*gr).gd, (*gr).cx, (*gr).cy));
                 if !(*gc.as_ptr()).flags.intersects(grid_flag::PADDING) {
                     break;
                 }
@@ -65,7 +65,7 @@ pub unsafe fn grid_reader_cursor_left(gr: *mut grid_reader, wrap: i32) {
         let mut gc = MaybeUninit::<grid_cell>::uninit();
 
         while (*gr).cx > 0 {
-            grid_get_cell((*gr).gd, (*gr).cx, (*gr).cy, gc.as_mut_ptr());
+            gc.write(grid_get_cell(&*(*gr).gd, (*gr).cx, (*gr).cy));
             if !(*gc.as_ptr()).flags.intersects(grid_flag::PADDING) {
                 break;
             }
@@ -95,7 +95,7 @@ pub unsafe fn grid_reader_cursor_down(gr: *mut grid_reader) {
             (*gr).cy += 1;
         }
         while (*gr).cx > 0 {
-            grid_get_cell((*gr).gd, (*gr).cx, (*gr).cy, gc);
+            *gc = grid_get_cell(&*(*gr).gd, (*gr).cx, (*gr).cy);
             if !(*gc).flags.intersects(grid_flag::PADDING) {
                 break;
             }
@@ -113,7 +113,7 @@ pub unsafe fn grid_reader_cursor_up(gr: *mut grid_reader) {
             (*gr).cy -= 1;
         }
         while (*gr).cx > 0 {
-            grid_get_cell((*gr).gd, (*gr).cx, (*gr).cy, gc);
+            *gc = grid_get_cell(&*(*gr).gd, (*gr).cx, (*gr).cy);
             if !(*gc).flags.intersects(grid_flag::PADDING) {
                 break;
             }
@@ -179,12 +179,13 @@ pub unsafe fn grid_reader_handle_wrap(gr: *mut grid_reader, xx: *mut u32, yy: *m
     1
 }
 
-pub unsafe fn grid_reader_in_set(gr: *mut grid_reader, set: *const u8) -> bool {
-    unsafe { grid_in_set((*gr).gd, (*gr).cx, (*gr).cy, set) != 0 }
+pub unsafe fn grid_reader_in_set(gr: *mut grid_reader, set: &[u8]) -> bool {
+    unsafe { grid_in_set(&*(*gr).gd, (*gr).cx, (*gr).cy, set) != 0 }
 }
 
-pub unsafe fn grid_reader_cursor_next_word(gr: *mut grid_reader, separators: *const u8) {
+pub unsafe fn grid_reader_cursor_next_word(gr: *mut grid_reader, separators_ptr: *const u8) {
     unsafe {
+        let separators = CStr::from_ptr(separators_ptr.cast()).to_bytes();
         // Do not break up wrapped words.
         let mut xx = if (*grid_get_line((*gr).gd, (*gr).cy))
             .flags
@@ -225,7 +226,7 @@ pub unsafe fn grid_reader_cursor_next_word(gr: *mut grid_reader, separators: *co
         }
         // Skip the whole of a tab, not just one cell.
         while grid_reader_handle_wrap(gr, &raw mut xx, &raw mut yy) != 0 {
-            let width = grid_in_set((*gr).gd, (*gr).cx, (*gr).cy, WHITESPACE);
+            let width = grid_in_set(&*(*gr).gd, (*gr).cx, (*gr).cy, WHITESPACE);
             if width == 0 {
                 break;
             }
@@ -234,8 +235,9 @@ pub unsafe fn grid_reader_cursor_next_word(gr: *mut grid_reader, separators: *co
     }
 }
 
-pub unsafe fn grid_reader_cursor_next_word_end(gr: *mut grid_reader, separators: *const u8) {
+pub unsafe fn grid_reader_cursor_next_word_end(gr: *mut grid_reader, separators_ptr: *const u8) {
     unsafe {
+        let separators = CStr::from_ptr(separators_ptr.cast()).to_bytes();
         // Do not break up wrapped words.
         let mut xx = if (*grid_get_line((*gr).gd, (*gr).cy))
             .flags
@@ -281,11 +283,12 @@ pub unsafe fn grid_reader_cursor_next_word_end(gr: *mut grid_reader, separators:
 
 pub unsafe fn grid_reader_cursor_previous_word(
     gr: *mut grid_reader,
-    separators: *const u8,
+    separators_ptr: *const u8,
     already: i32,
     stop_at_eol: bool,
 ) {
     unsafe {
+        let separators = CStr::from_ptr(separators_ptr.cast()).to_bytes();
         let mut oldx: i32;
         let word_is_letters;
 
@@ -382,9 +385,9 @@ pub unsafe fn grid_reader_cursor_jump(gr: *mut grid_reader, jc: *const utf8_data
 
         let mut py = (*gr).cy;
         while py <= yy {
-            let xx = grid_line_length((*gr).gd, py);
+            let xx = grid_line_length(&*(*gr).gd, py);
             while px < xx {
-                grid_get_cell((*gr).gd, px, py, gc);
+                *gc = grid_get_cell(&*(*gr).gd, px, py);
                 if grid_reader_cell_equals_data(gc, jc) {
                     (*gr).cx = px;
                     (*gr).cy = py;
@@ -419,7 +422,7 @@ pub unsafe fn grid_reader_cursor_jump_back(gr: *mut grid_reader, jc: *mut utf8_d
         while py > 0 {
             px = xx;
             while px > 0 {
-                grid_get_cell((*gr).gd, px - 1, py - 1, gc);
+                *gc = grid_get_cell(&*(*gr).gd, px - 1, py - 1);
                 if grid_reader_cell_equals_data(gc, jc) {
                     (*gr).cx = px - 1;
                     (*gr).cy = py - 1;
@@ -435,7 +438,7 @@ pub unsafe fn grid_reader_cursor_jump_back(gr: *mut grid_reader, jc: *mut utf8_d
             {
                 return 0;
             }
-            xx = grid_line_length((*gr).gd, py - 2);
+            xx = grid_line_length(&*(*gr).gd, py - 2);
             py -= 1;
         }
     }
@@ -454,9 +457,9 @@ pub unsafe fn grid_reader_cursor_back_to_indentation(gr: *mut grid_reader) {
         grid_reader_cursor_start_of_line(gr, 1);
 
         for py in (*gr).cy..=yy {
-            let xx = grid_line_length((*gr).gd, py);
+            let xx = grid_line_length(&*(*gr).gd, py);
             for px in 0..xx {
-                grid_get_cell((*gr).gd, px, py, gc);
+                *gc = grid_get_cell(&*(*gr).gd, px, py);
                 if ((*gc).data.size != 1 || (*gc).data.data[0] != b' ')
                     && !(*gc).flags.intersects(grid_flag::TAB)
                     && !(*gc).flags.intersects(grid_flag::PADDING)

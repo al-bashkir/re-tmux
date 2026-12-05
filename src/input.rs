@@ -1540,17 +1540,16 @@ unsafe fn input_c0_dispatch(ictx: *mut input_ctx) -> i32 {
                     let mut cx = (*s).cx;
                     let line = (*s).cy + (*screen_grid(s)).hsize;
                     let mut gc: grid_cell = zeroed();
-                    let mut first_gc: grid_cell = zeroed();
                     let mut has_content = false;
 
                     // Find the next tab point, or use the last column if none.
-                    grid_get_cell(screen_grid(s), (*s).cx, line, &raw mut first_gc);
+                    let first_gc = grid_get_cell(&*screen_grid(s), (*s).cx, line);
                     loop {
                         if !has_content {
-                            grid_get_cell(screen_grid(s), cx, line, &raw mut gc);
+                            gc = grid_get_cell(&*screen_grid(s), cx, line);
                             if gc.data.size != 1
                                 || gc.data.data[0] != b' '
-                                || grid_cells_look_equal(&raw const gc, &raw const first_gc) == 0
+                                || !grid_cells_look_equal(&gc, &first_gc)
                             {
                                 has_content = true;
                             }
@@ -1568,7 +1567,7 @@ unsafe fn input_c0_dispatch(ictx: *mut input_ctx) -> i32 {
                     if has_content || width as usize > gc.data.data.len() {
                         (*s).cx = cx;
                     } else {
-                        grid_get_cell(screen_grid(s), (*s).cx, line, &raw mut gc);
+                        gc = grid_get_cell(&*screen_grid(s), (*s).cx, line);
                         grid_set_tab(&raw mut gc, width);
                         screen_write_collect_add(sctx, &raw const gc);
                     }

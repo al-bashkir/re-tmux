@@ -338,8 +338,7 @@ unsafe fn window_switch_draw_row(
 
         // Mark the characters that the filter matched.
         for &j in item.columns.iter().flatten().filter(|&&j| j < sx) {
-            let mut gc: grid_cell = zeroed();
-            grid_get_cell(screen_grid(s), j, i, &raw mut gc);
+            let mut gc = grid_get_cell(&*screen_grid(s), j, i);
             gc.attr = mgc.attr;
             gc.fg = mgc.fg;
             gc.bg = mgc.bg;

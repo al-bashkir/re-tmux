@@ -629,7 +629,7 @@ enum tty_code_code {
     TTYC_XT,
 }
 
-const WHITESPACE: *const u8 = c!("\t ");
+const WHITESPACE: &[u8] = b"\t ";
 
 #[repr(i32)]
 #[derive(Copy, Clone, Eq, PartialEq, num_enum::TryFromPrimitive)]
@@ -925,8 +925,8 @@ impl grid_cell_entry {
     }
 
     /// A pointer to the byte of the character (it is valid as long as the entry is).
-    fn data_ptr(&mut self) -> *mut u8 {
-        &raw mut self.bytes[3]
+    fn data_ptr(&self) -> *const u8 {
+        &raw const self.bytes[3]
     }
 }
 

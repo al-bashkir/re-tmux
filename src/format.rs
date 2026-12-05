@@ -7266,7 +7266,7 @@ pub unsafe fn format_grid_word(gd: *mut grid, mut x: u32, mut y: u32) -> String 
         let ws: *const u8 = options_get_string_(GLOBAL_S_OPTIONS, "word-separators");
 
         loop {
-            grid_get_cell(gd, x, y, gc);
+            *gc = grid_get_cell(&*gd, x, y);
             if !(*gc).flags.intersects(grid_flag::PADDING) && format_is_word_separator(ws, gc) {
                 found = true;
                 break;
@@ -7276,12 +7276,12 @@ pub unsafe fn format_grid_word(gd: *mut grid, mut x: u32, mut y: u32) -> String 
                 if y == 0 {
                     break;
                 }
-                let gl = grid_peek_line(gd, y - 1);
-                if !(*gl).flags.intersects(grid_line_flag::WRAPPED) {
+                let gl = grid_peek_line(&*gd, y - 1);
+                if !gl.is_some_and(|gl| gl.flags.intersects(grid_line_flag::WRAPPED)) {
                     break;
                 }
                 y -= 1;
-                x = grid_line_length(gd, y);
+                x = grid_line_length(&*gd, y);
                 if x == 0 {
                     break;
                 }
@@ -7290,13 +7290,13 @@ pub unsafe fn format_grid_word(gd: *mut grid, mut x: u32, mut y: u32) -> String 
         }
         loop {
             if found {
-                let end = grid_line_length(gd, y);
+                let end = grid_line_length(&*gd, y);
                 if end == 0 || x == end - 1 {
                     if y == (*gd).hsize + (*gd).sy - 1 {
                         break;
                     }
-                    let gl = grid_peek_line(gd, y);
-                    if !(*gl).flags.intersects(grid_line_flag::WRAPPED) {
+                    let gl = grid_peek_line(&*gd, y);
+                    if !gl.is_some_and(|gl| gl.flags.intersects(grid_line_flag::WRAPPED)) {
                         break;
                     }
                     y += 1;
@@ -7307,7 +7307,7 @@ pub unsafe fn format_grid_word(gd: *mut grid, mut x: u32, mut y: u32) -> String 
             }
             found = true;
 
-            grid_get_cell(gd, x, y, gc);
+            *gc = grid_get_cell(&*gd, x, y);
             if (*gc).flags.intersects(grid_flag::PADDING) {
                 continue;
             }
@@ -7328,8 +7328,8 @@ pub unsafe fn format_grid_line(gd: *mut grid, y: u32) -> String {
         let mut ud: Vec<utf8_data> = Vec::new();
         let mut gc = MaybeUninit::<grid_cell>::uninit();
         let gc = gc.as_mut_ptr();
-        for x in 0..grid_line_length(gd, y) {
-            grid_get_cell(gd, x, y, gc);
+        for x in 0..grid_line_length(&*gd, y) {
+            *gc = grid_get_cell(&*gd, x, y);
             if (*gc).flags.intersects(grid_flag::PADDING) {
                 continue;
             }
@@ -7359,7 +7359,7 @@ pub unsafe fn format_grid_hyperlink(
 
         // Skip back over the padding cells of a wide character.
         loop {
-            grid_get_cell(gd, x, y, gc);
+            *gc = grid_get_cell(&*gd, x, y);
             if !(*gc).flags.intersects(grid_flag::PADDING) {
                 break;
             }
