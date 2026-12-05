@@ -77,7 +77,7 @@ for p in %1 %2 %3 %5; do
 	$TMUX send-keys -t$p hello Enter
 	wait_until "the pane $p did not become an agent" '[ -n "$(state '$p')" ]'
 done
-# Dracula-like values: message-style is the surface of the theme, pane-border-style its border.
+# Values of a dark theme: message-style is the surface of the theme, pane-border-style its border.
 $TMUX set -g message-style bg=colour60,fg=colour253 || fail "set failed"
 $TMUX set -g pane-border-style fg=colour61 || fail "set failed"
 $TMUX set -s escape-time 0 || fail "set failed"

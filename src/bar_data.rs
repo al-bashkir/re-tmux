@@ -1,6 +1,6 @@
 //! The data segments of the own status bar (no C file): `battery`, `cpu-usage`, `ram-usage`, `time`,
-//! `uptime`, `cpu-arch`, `tmux-ram-usage`, `sys-temp`, `network-bandwidth` and `network-vpn`, with
-//! the texts of the Dracula theme. The server reads /proc and /sys (or the system
+//! `uptime`, `cpu-arch`, `tmux-ram-usage`, `sys-temp`, `network-bandwidth`, `network-vpn` and the
+//! words of the client. The server reads /proc and /sys (or the system
 //! calls of macOS) itself and starts no process. The parsers and the formatters are pure (bytes in,
 //! values or text out). A source is read at most once in `FRESH`, whatever the number of clients, so
 //! the bar refreshes at `status-interval` (a second at best).
@@ -57,8 +57,8 @@ pub fn data_name(word: BarWord) -> &'static str {
     }
 }
 
-/// The style of a data word when `@bar-<name>-style` is not set: the colours of Dracula (`uptime`
-/// and `cpu-arch` have none: they keep the colours of the bar).
+/// The style of a data word when `@bar-<name>-style` is not set (`uptime` and `cpu-arch` have
+/// none: they keep the colours of the bar).
 pub fn default_style(word: BarWord) -> &'static str {
     match word {
         BarWord::Battery => "bg=#ff79c6,fg=#282a36",
@@ -189,7 +189,7 @@ pub struct TimeOptions {
     pub set_timezone: Vec<u8>,
 }
 
-/// The icons of Dracula, by tens of percent (0 to 100).
+/// The Nerd Font battery icons, by tens of percent (0 to 100).
 const ICONS_DISCHARGING: [char; 11] = [
     '\u{f008e}',
     '\u{f007a}',
@@ -324,7 +324,7 @@ pub fn percent_text(p: f64) -> Vec<u8> {
     format!("{}%", text.strip_suffix(".0").unwrap_or(&text)).into_bytes()
 }
 
-/// The text centred in 5 columns, as the script of Dracula does: the pad on the left is the
+/// The text centred in 5 columns: the pad on the left is the
 /// larger one. A longer text stays as it is.
 pub fn normalize_percent_len(t: &[u8]) -> Vec<u8> {
     let pad = 5usize.saturating_sub(t.len());
@@ -369,8 +369,8 @@ pub fn parse_meminfo(text: &[u8]) -> Option<(u64, u64)> {
     Some((field(b"MemTotal:")?, field(b"MemAvailable:")?))
 }
 
-/// A size in kB in the form of `free -h` (procps `scale_size`), with its `i` turned to `B` as
-/// Dracula does: the bytes if they fit in 4 characters; else, unit by unit (K, M, G, T, P of
+/// A size in kB in the form of `free -h` (procps `scale_size`), with its `i` turned to `B`: the
+/// bytes if they fit in 4 characters; else, unit by unit (K, M, G, T, P of
 /// 1024), the value with one decimal if it fits in 5 characters, else its whole part if that fits
 /// (`30GB`, `1.9GB`, `512MB`, `9GB` for 9.96 GiB).
 pub fn human_size(kb: u64) -> Vec<u8> {
@@ -405,7 +405,7 @@ pub fn ram_text(label: &[u8], memory: Option<(u64, u64)>) -> Vec<u8> {
     labelled(label, &sizes)
 }
 
-/// The strftime format of `time`, as Dracula builds it: its own format if set, else the format of
+/// The strftime format of `time`: its own format if set, else the format of
 /// the options, a space, the zone, a space. The zone is the text that is set, or `%Z` (the zone of
 /// the system, which the line gets from strftime), or nothing.
 pub fn time_format(o: &TimeOptions) -> Vec<u8> {
@@ -456,7 +456,7 @@ pub fn uptime_text(secs: u64) -> Vec<u8> {
     .into_bytes()
 }
 
-/// The memory of tmux in kB as Dracula shows it: the whole GB if they are not 0 once rounded, else
+/// The memory of tmux in kB: the whole GB if they are not 0 once rounded, else
 /// the whole MB if so, else the kB. The rounding is that of `printf "%.0f"`: half to even.
 pub fn ram_round_text(kb: u64) -> Vec<u8> {
     let gb = (kb as f64 / 1048576.0).round_ties_even() as u64;
@@ -483,7 +483,7 @@ pub fn parse_statm_rss_pages(text: &[u8]) -> Option<u64> {
     parse_number(text.split(u8::is_ascii_whitespace).nth(1)?)
 }
 
-/// A temperature as Dracula shows it: one decimal, `°C`, or `'C` on a Raspberry Pi.
+/// A temperature: one decimal, `°C`, or `'C` on a Raspberry Pi.
 pub fn temp_text(milli: i64, raspberry: bool) -> Vec<u8> {
     let unit = if raspberry { "'C" } else { "\u{b0}C" };
     format!("{:.1}{unit}", milli as f64 / 1000.0).into_bytes()
@@ -587,7 +587,7 @@ pub fn clients_text(n: usize, o: &ClientsOptions) -> Vec<u8> {
     labelled(n.to_string().as_bytes(), word)
 }
 
-/// The path of the pane as Dracula's `cwd` shows it: `~` for `home`, `~/...` under it, the plain
+/// The path of the pane as `cwd` shows it: `~` for `home`, `~/...` under it, the plain
 /// path elsewhere. `max_dirs` (not 0) keeps the last directories after `…/`, if some are left out;
 /// then `max_chars` (not 0) keeps the last characters after `…/…`, if the text is longer.
 pub fn cwd_text(path: &[u8], home: &[u8], max_dirs: usize, max_chars: usize) -> Vec<u8> {
@@ -778,8 +778,7 @@ pub enum ContinuumMode {
 }
 
 impl ContinuumMode {
-    /// The mode from the option; a name that is not one is as `alert`, which shows nothing, as the
-    /// script of Dracula does.
+    /// The mode from the option; a name that is not one is as `alert`, which shows nothing.
     pub fn parse(text: &[u8]) -> Self {
         match text {
             b"countdown" => Self::Countdown,
@@ -821,7 +820,7 @@ pub fn local_time_text(secs: i64) -> Vec<u8> {
     .into_bytes()
 }
 
-/// The text of `continuum`, as the script of Dracula makes it, at `now` (seconds) for a last save
+/// The text of `continuum` at `now` (seconds) for a last save
 /// at `last` (none: no save) and a save every `interval_min` minutes (0 or less: off). Overdue (more
 /// than the interval and 6 minutes): `last save: <date>`, and `; T<n>min` in the countdown mode. The
 /// countdown has no number without a last save.
@@ -859,7 +858,7 @@ pub fn continuum_text(
 }
 
 /// The directory of tmux-resurrect from `@resurrect-dir`: `$HOME`, `$HOSTNAME` and `~` are
-/// replaced, as tmux-resurrect and Dracula do.
+/// replaced, as tmux-resurrect does.
 pub fn expand_resurrect_dir(dir: &[u8], home: &[u8], hostname: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(dir.len());
     let mut rest = dir;
