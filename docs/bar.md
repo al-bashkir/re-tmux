@@ -7,11 +7,12 @@ line is the one of tmux, byte for byte.
 
 The bar has five segments of the tmux state: the sessions, the windows, the
 panes, and the `status-left` and `status-right` of tmux. It also has 15 data
-segments with the texts and the colours of the Dracula theme: battery, CPU,
-RAM, the clock and others. retmux reads the data itself. Segments that need a
-tool or the network (git, weather and so on), segments that run your own
-command, and smart window names come later. The bar draws without a process:
-it starts no command to refresh.
+segments: battery, CPU, RAM, the clock and others. The look and the segments
+are inspired by the Dracula theme for tmux (https://draculatheme.com/tmux).
+retmux reads the data itself, and the data segments start no process. You can also add command segments: retmux runs your
+commands in the background and shows their output (see "Your own segments").
+Segments that need a tool or the network (git, weather and so on) as built-in
+words, and smart window names come later.
 
 ## Turn it on
 
@@ -40,8 +41,11 @@ The words are `sessions`, `windows`, `panes`, `status-left`, `status-right`
 and `fill`, and the 15 data words: `battery`, `cpu-usage`, `ram-usage`, `time`,
 `uptime`, `cpu-arch`, `tmux-ram-usage`, `sys-temp`, `network-bandwidth`,
 `network-vpn`, `cwd`, `attached-clients`, `synchronize-panes`, `ssh-session`
-and `continuum` (see "Data segments"). `fill` is the free space of the bar. It
-splits the words into groups:
+and `continuum` (see "Data segments"). A word that has the option
+`@bar-plugin-<word>-command` is a command segment, also when it has one of the
+names above, except `fill`, `sessions`, `windows`, `panes`, `status-left` and
+`status-right` (see "Your own segments"). `fill` is the free space of the bar.
+It splits the words into groups:
 
 - With no `fill`, all segments are at the left.
 - With one `fill`, the words before it are at the left and the words after it
@@ -63,9 +67,8 @@ This puts the sessions at the left, the window list in the centre and the
 ## Colours
 
 Each style option is a tmux style, as `message-style` is, and it can have a
-format. When an option is unset, its default (below) applies. The defaults use
-the colours of the Dracula theme. Any `#rrggbb` colour, colour name, `colourN`
-or theme colour works.
+format. When an option is unset, its default (below) applies. Any `#rrggbb`
+colour, colour name, `colourN` or theme colour works.
 
 `@bar-style` is the style of the bar background. The default is
 `bg=#44475a,fg=#f8f8f2`. It is the base of line 0, in place of `status-style`.
@@ -130,8 +133,7 @@ status line of tmux draws them: the text is a format (it also has `strftime`
 sequences), it is cut to `status-left-length` or `status-right-length`, and it
 has the style `status-left-style` or `status-right-style`. A `#[fg=...]` in
 the text works. The bar does not draw its own colours for them, and it puts no
-Powerline glyph on either side of them. Their text can draw its own joins, as
-the Dracula text does.
+Powerline glyph on either side of them. Their text can draw its own joins.
 
 ## Data segments
 
@@ -148,10 +150,9 @@ The rules for all data segments:
 - A segment that has no text draws nothing. It has no block and no join glyph.
   This happens when a source is missing (for example a machine with no
   temperature sensor) or when the text of the segment is empty by its options.
-  Dracula draws an empty block.
 - `@bar-<word>-style` is the style of the segment (for example
   `@bar-battery-style`). It is a tmux style and it can have a format. The
-  defaults are the colours of Dracula and are in the table below.
+  defaults are in the table below.
 - The other options are named `@bar-<word>-<name>`. The labels and the other
   texts are drawn as you write them: a `#`, a `%`, a `,` or a `}` in them shows
   as that character. The one exception is `@bar-time-format`, which is a
@@ -184,8 +185,8 @@ texts are joined by the separator: `♥87%; ♥40%`. With no battery, the text i
   default is `AC`.
 - `@bar-battery-show-status`: a switch. When it is true, an icon of the status
   (charging, discharging, full, not charging) and a space come between the
-  label and the percent. The icon is a Nerd Font symbol of the Dracula theme and
-  it follows the charge in steps of 10 percent.
+  label and the percent. The icon is a Nerd Font symbol and it
+  follows the charge in steps of 10 percent.
 - `@bar-battery-separator`: the text between two batteries. The default is
   `; `.
 
@@ -195,7 +196,7 @@ file `capacity` (in the order of the names), and from its file `status`.
 ### cpu-usage
 
 The text is the label and the use of the CPU: `CPU  25%`. The number is
-centred in 5 columns, as in Dracula. It has one decimal, and `.0` is dropped
+centred in 5 columns. It has one decimal, and `.0` is dropped
 (`12.5%`, `12%`). A value under 0.005 is `0%`. With the load switch on, the text
 is the three load averages with two decimals: `CPU 0.52 0.58 0.59`.
 
@@ -219,8 +220,7 @@ under 10 has one decimal. The used memory is `MemTotal` minus `MemAvailable` of
 
 ### time
 
-The text is a `strftime` format. It is a format on purpose, as it is in
-Dracula, so `#{...}` and `%` sequences work in `@bar-time-format`. The format
+The text is a `strftime` format. It is a format on purpose, so `#{...}` and `%` sequences work in `@bar-time-format`. The format
 that the bar builds depends on two switches:
 
 | Day first | 24 hours | Format |
@@ -233,6 +233,7 @@ that the bar builds depends on two switches:
 A space and the zone name follow the format, and a space ends it. The zone name
 is `@bar-time-set-timezone` if that is set. Otherwise it is `%Z` (the zone of
 the system) when the show-timezone switch is true, and nothing when it is false.
+retmux starts no `date` process for it.
 
 - `@bar-time-format`: a format of your own. The bar uses it as it is, with no
   zone name. The default is empty.
@@ -283,8 +284,7 @@ The data comes from the first of these sources that has a value:
 
 - On a Raspberry Pi (`/proc/device-tree/model` has `Raspberry`):
   `/sys/class/thermal/thermal_zone0/temp`.
-- The `temp1_input` of the `hwmon` device `k10temp` (the AMD sensor that
-  Dracula reads).
+- The `temp1_input` of the `hwmon` device `k10temp` (the AMD sensor).
 - The `temp1_input` of the `hwmon` device `coretemp` (Intel).
 - `/sys/class/thermal/thermal_zone0/temp`.
 
@@ -406,8 +406,159 @@ The options:
 - `@bar-continuum-time-threshold`: the number of seconds for `saved`. The
   default is 15.
 
-retmux never writes an option. Dracula writes `@dracula-continuum-first-save`,
-and retmux does not.
+retmux never writes an option.
+
+## Your own segments
+
+A command segment runs a command of yours and shows what it prints. Use it
+for what the data segments do not give: a git branch, the weather, a count of
+mail. You write the command in an option, and you put the name in `@bar`:
+
+```text
+set -g @bar "sessions windows fill weather time"
+set -g @bar-plugin-weather-command 'curl -s "wttr.in/?format=%t"'
+set -g @bar-plugin-weather-interval 600
+```
+
+A word of `@bar` is a command segment when `@bar-plugin-<name>-command` is set
+to a text that is not empty. `<name>` is the word. The command segment is a
+block, like a data segment: one space, the text, and one space. It has the
+Powerline joins of the other blocks. A word that has no command and no
+built-in meaning is skipped, as before.
+
+A command word wins over a built-in word of the same name. With
+`@bar-plugin-battery-command` set, the word `battery` shows the output of your
+command and not the data of retmux. This also holds for the words that
+retmux adds later, so a setup that works today keeps working. The words
+`fill`, `sessions`, `windows`, `panes`, `status-left` and `status-right` are
+never command words.
+
+| Option | Meaning |
+| --- | --- |
+| `@bar-plugin-<name>-command` | The shell command. It is a tmux format (see "The command"). |
+| `@bar-plugin-<name>-interval` | The seconds between two starts of the command. The default is 5. A value that is not a number is 0: the command runs once while its entry lives (see "Clean up"). |
+| `@bar-plugin-<name>-style` | The style of the block. The default is `bg=#8be9fd,fg=#282a36`. |
+| `@bar-plugin-<name>-format` | `on` lets the styles `#[...]` in the output act (see "Styles in the output"). Any other value, and the default, is off. |
+
+All these options are session options, as the other `@bar-*` options are.
+
+### The command
+
+- retmux expands the command as a tmux format, so `#{session_name}` works. The
+  expansion starts no `#()` job and does not read `strftime` sequences, so a `%`
+  stays as you wrote it (see `%t` in the weather example).
+- The shell is `/bin/sh`. The directory is the directory of the session. The
+  environment is the global environment of the server. The command has no
+  input and no terminal.
+- retmux ignores the exit status and the stderr of the command. It does not
+  stop a command that runs too long: there is no time limit. A command that
+  does not start gives no text, and a line in the log of the server.
+- The bar never waits for the command. The other segments draw at once.
+- A run never starts while the last run of the same command still runs.
+
+The command does not run in the directory of the pane. If it must, write that
+in the command and quote the value with `#{q:...}`. Titles and paths come from
+the programs in the pane, so an unquoted value can run a command of those
+programs. The git command in "Ready segments" does this.
+
+Each client expands the command with its own values, so the expanded command
+can be different for each pane. The weather command has no value in it, so all
+clients and all panes share one run.
+
+### The text
+
+The text of the segment comes from the output of the command, with the rule of
+`#()`:
+
+- While the command runs, the text is the latest full line. A CR or a LF ends
+  a line. A command that prints a new line each second works: each line shows.
+- When the command ends, the text is its first line. If the output has no end
+  of line, the text is all of it. If the command prints lines and then ends
+  with no more output, the last line stays.
+- The text stops at the first NUL byte, and it has at most 1024 bytes (the cut
+  is at the border of a UTF-8 character).
+- A control byte is not drawn. An ESC does not start a colour: the rest of its
+  code shows as text.
+- While the command runs, a line that is longer than 4096 bytes is dropped.
+- A text that is empty draws no block and no join glyph.
+- By default the output is text. A `#`, a `%`, a `,` or a `}` in it shows as
+  that character, and nothing in it runs.
+
+Before the first output of a new command, the segment shows the last text that
+was shown for the same word. If there is none, it shows nothing. So the bar
+does not flicker when you switch to a pane in another directory, and the joins
+do not move. After a new run starts, the old text stays until the run prints.
+
+### Styles in the output
+
+With `@bar-plugin-<name>-format on`, retmux expands the output as a tmux
+format, and the styles `#[...]` in it act:
+
+```text
+set -g @bar-plugin-load-command 'echo "#[fg=red]$(cut -d" " -f1 /proc/loadavg)"'
+set -g @bar-plugin-load-format on
+```
+
+Only the styles `#[...]` act. A `#(` in the output never runs a command. The
+risk is the layout: a style such as `#[align=right]` or `#[list=on]` in the
+output can break the line of the bar. Use `on` only for a command that you
+trust, and not for text from the network.
+
+### The refresh
+
+- When the bar redraws (at the `status-interval`, see "When the bar redraws"),
+  retmux starts the command if the last start is `interval` seconds old or
+  older. With interval 0, retmux starts the command once and not again while
+  its entry lives. A run starts only when the bar redraws, and there is no timer
+  of its own, so a short interval needs a short `status-interval`.
+- When a run prints a new text, the bars of the clients redraw at once, and
+  not at the next `status-interval`. While a command is still running, this
+  happens at most once each second. When a command ends with a new text, the bars
+  redraw at once.
+
+### Sharing
+
+There is one entry for each pair of a word and an expanded command, for the
+whole server. All clients that expand to the same command share one process, one
+interval and one text. `#()` of tmux keeps one job for each client.
+
+### Clean up
+
+An entry that no bar used for 60 seconds is removed. If its command is still
+running, retmux sends SIGTERM to the shell of the command. So a changed
+command, a word that you take out of `@bar`, and a directory that you leave
+stop their commands within about a minute. A command that never ends stops
+in the same way.
+
+The hourly clean up of the server also does this. So the commands stop when
+`@bar` is unset, when `status` is off, or when no client is attached. The
+test of the clean up uses the variable `RETMUX_TEST_BAR_TIDY` (see
+[tests](tests.md)).
+
+### Ready segments
+
+These lines show a git branch, the kubectl context and the weather. The git and
+kubectl commands show only the name, with no status marks:
+
+```text
+set -g @bar "sessions windows fill git kubernetes-context weather battery"
+
+set -g @bar-plugin-git-command 'cd #{q:pane_current_path} && git branch --show-current'
+set -g @bar-plugin-git-style 'bg=#50fa7b,fg=#282a36'
+
+set -g @bar-plugin-kubernetes-context-command 'kubectl config current-context'
+set -g @bar-plugin-kubernetes-context-interval 10
+set -g @bar-plugin-kubernetes-context-style 'bg=#8be9fd,fg=#282a36'
+
+set -g @bar-plugin-weather-style 'bg=#ffb86c,fg=#282a36'
+```
+
+The weather command and its interval are in the first example of this section
+(`@bar-plugin-weather-command` and `@bar-plugin-weather-interval`).
+
+The git command runs in the directory of the active pane, so the branch follows
+the pane. Outside a git repository it prints nothing, and the bar shows no
+block.
 
 ## Narrow mode
 
@@ -518,125 +669,24 @@ If no `@bar` has a data word, retmux reads nothing for these segments. With
   `network-vpn`, and the words of one client (`cwd`, `attached-clients`,
   `synchronize-panes`, `ssh-session` and `continuum`).
 - The `time` segment does not change `clock-mode-style`.
-
-## Differences from Dracula
-
-These are on purpose:
-
-- `cwd` shows a path outside `$HOME` as it is. Dracula puts `~` in front of it.
-- A counter that goes back gives 0. Dracula shows a negative speed.
-- `sys-temp` also reads `coretemp` and `thermal_zone0`. Dracula reads only the
-  AMD sensor and the Raspberry Pi.
-- The zone name of `time` comes from `%Z`, not from a `date` process.
-- A segment with no text draws no block. Dracula draws an empty block by
-  default.
-- `continuum` with no last save shows `no save`, with no countdown.
 - `network-vpn` has no Tailscale branch yet.
 
-## Migrate from Dracula
+## Keep a status-right of your own
 
-Dracula is a tmux plugin: its scripts run every second and its options start
-with `@dracula-`. The data words of the bar are the Dracula plugin names, and
-the options are the Dracula options with `@bar-<word>-` in place of
-`@dracula-`.
-
-| Dracula | retmux |
-| --- | --- |
-| `@dracula-plugins "a b c"` | `@bar "sessions windows fill a b c"` (the words) |
-| `@dracula-<word>-colors "bg fg"` | `@bar-<word>-style bg=...,fg=...` (colours, not palette names) |
-| `@dracula-show-powerline true` | `@bar-powerline on` |
-| `@dracula-refresh-rate N` | `status-interval N` |
-| `@dracula-battery-label` | `@bar-battery-label` |
-| `@dracula-no-battery-label` | `@bar-battery-no-battery-label` |
-| `@dracula-show-battery-status` | `@bar-battery-show-status` |
-| `@dracula-battery-separator` | `@bar-battery-separator` |
-| `@dracula-cpu-usage-label` | `@bar-cpu-usage-label` |
-| `@dracula-cpu-display-load` | `@bar-cpu-usage-display-load` |
-| `@dracula-ram-usage-label` | `@bar-ram-usage-label` |
-| `@dracula-time-format` | `@bar-time-format` |
-| `@dracula-military-time` | `@bar-time-military` |
-| `@dracula-day-month` | `@bar-time-day-month` |
-| `@dracula-show-timezone` | `@bar-time-show-timezone` |
-| `@dracula-set-timezone` | `@bar-time-set-timezone` |
-| `@dracula-uptime-label` | `@bar-uptime-label` |
-| `@dracula-cpu-arch-label` | `@bar-cpu-arch-label` |
-| `@dracula-tmux-ram-usage-label` | `@bar-tmux-ram-usage-label` |
-| `@dracula-network-bandwidth` (the interface) | `@bar-network-bandwidth-interface` |
-| `@dracula-network-bandwidth-show-interface` | `@bar-network-bandwidth-show-interface` |
-| `@dracula-network-vpn-interface` | `@bar-network-vpn-interface` |
-| `@dracula-network-vpn-verbose` | `@bar-network-vpn-verbose` |
-| `@dracula-network-vpn-label` | `@bar-network-vpn-label` |
-| `@dracula-cwd-max-dirs` | `@bar-cwd-max-dirs` |
-| `@dracula-cwd-max-chars` | `@bar-cwd-max-chars` |
-| `@dracula-clients-minimum` | `@bar-attached-clients-minimum` |
-| `@dracula-clients-singular` | `@bar-attached-clients-singular` |
-| `@dracula-clients-plural` | `@bar-attached-clients-plural` |
-| `@dracula-synchronize-panes-label` | `@bar-synchronize-panes-label` |
-| `@dracula-synchronize-panes-auto-hide` | `@bar-synchronize-panes-auto-hide` |
-| `@dracula-show-ssh-session-port` | `@bar-ssh-session-show-port` |
-| `@dracula-show-ssh-only-when-connected` | `@bar-ssh-session-only-when-connected` |
-| `@dracula-continuum-mode` | `@bar-continuum-mode` |
-| `@dracula-continuum-time-threshold` | `@bar-continuum-time-threshold` |
-| `@dracula-narrow-mode` and `@dracula-narrow-plugins` | `@bar-narrow` (the words) |
-| `@dracula-compact-min-width` | `@bar-narrow-width` |
-
-`@continuum-save-interval` and `@continuum-save-last-timestamp` stay as they
-are: they are the options of tmux-continuum, and the `continuum` segment reads
-them. The words of Dracula that need a tool or the network (git, weather and so
-on) have no retmux word yet.
-
-An example. These lines are a Dracula setup:
-
-```text
-set -g @dracula-plugins "battery cpu-usage ram-usage"
-set -g @dracula-show-powerline true
-set -g @dracula-refresh-rate 1
-set -g @dracula-cpu-display-load true
-set -g @dracula-battery-label "󱊣"
-set -g @dracula-cpu-usage-label "󰧨"
-set -g @dracula-ram-usage-label "󰍛"
-set -g @dracula-show-timezone false
-set -g @dracula-day-month true
-set -g @dracula-military-time true
-```
-
-This is the same bar in retmux. The word `time` is added here to show the
-clock options:
-
-```text
-set -g @bar "sessions windows fill battery cpu-usage ram-usage time"
-set -g @bar-powerline on
-set -g @bar-cpu-usage-display-load true
-set -g @bar-battery-label "󱊣"
-set -g @bar-cpu-usage-label "󰧨"
-set -g @bar-ram-usage-label "󰍛"
-set -g @bar-time-show-timezone false
-set -g @bar-time-day-month true
-set -g @bar-time-military true
-set -g status-interval 1
-```
-
-The Nerd Font labels need a [Nerd Font](https://www.nerdfonts.com/) in the
-terminal. Remove the Dracula plugin from your tmux configuration when you use
-the bar, so its scripts do not run and `status-interval` is yours.
-
-## Keep the right side of Dracula
-
-The bar does not use the left icon or the window formats of the Dracula theme.
-To keep its right side, put `status-right` in the words:
+The bar does not use the window formats of tmux. To keep the `status-right` that
+you have, put `status-right` in the words:
 
 ```text
 set -g @bar "sessions windows fill status-right"
 ```
 
-The bar draws the `status-right` option, with the text and the colours that
-Dracula set. Do not list `status-left` if you do not want the icon of Dracula
-at the left. Set the look of the tabs with `@bar-windows-format`,
-`@bar-windows-style` and the other `@bar-windows-*` options.
+The bar draws the `status-right` option, with its text and its colours. Do not
+list `status-left` if you do not want its text at the left. Set the look of the
+tabs with `@bar-windows-format`, `@bar-windows-style` and the other
+`@bar-windows-*` options.
 
-The data segments of Dracula (battery, CPU, RAM and the others) are words of the
-bar. With them you do not need the `status-right` of Dracula: see "Migrate from
-Dracula".
+The data segments (battery, CPU, RAM and the others) are words of the bar. With
+them, `status-right` does not need to show that data (see "Data segments").
 
 ## Example
 
@@ -656,6 +706,16 @@ Nerd Font. For a bar without special glyphs, leave `@bar-powerline` unset.
 
 ## What comes later
 
-Segments that need a tool or the network (git, weather, the kubernetes context
-and the other Dracula segments of that kind), segments that run a user command,
-and smart window names are planned for later parts. They are not in retmux yet.
+These built-in segments are planned for later parts. They need a tool or the
+network. They are not in retmux yet:
+
+- The branch and the status of a version control system (git, hg and fossil).
+- The kubernetes context and the terraform workspace.
+- The use of the GPU, its memory and its power.
+- The track of a media player.
+- The name of the network, the ping time and the public IP address.
+- The weather.
+- The Kerberos ticket.
+
+Smart window names are also planned. Until then, a command segment can show the
+same data.
