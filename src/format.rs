@@ -7341,7 +7341,6 @@ pub unsafe fn format_grid_hyperlink(
     s: *mut screen,
 ) -> Option<String> {
     unsafe {
-        let mut uri: *const u8 = null();
         let mut gc = MaybeUninit::<grid_cell>::uninit();
         let gc = gc.as_mut_ptr();
 
@@ -7356,19 +7355,12 @@ pub unsafe fn format_grid_hyperlink(
             }
             x -= 1;
         }
-        if (*s).hyperlinks.is_null() || (*gc).link == 0 {
+        let hl = (*s).hyperlinks?;
+        if (*gc).link == 0 {
             return None;
         }
-        if !hyperlinks_get(
-            (*s).hyperlinks,
-            (*gc).link,
-            &mut uri,
-            null_mut(),
-            null_mut(),
-        ) {
-            return None;
-        }
-        Some(cstr_to_str(uri).to_string())
+        let link = hyperlinks_get(hl, (*gc).link)?;
+        Some(String::from_utf8_lossy(link.uri.to_bytes()).into_owned())
     }
 }
 

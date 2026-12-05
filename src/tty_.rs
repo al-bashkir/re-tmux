@@ -3108,24 +3108,30 @@ pub unsafe fn tty_cursor(tty: *mut tty, mut cx: u32, cy: u32) {
     }
 }
 
-pub unsafe fn tty_hyperlink(tty: *mut tty, gc: *const grid_cell, hl: *mut hyperlinks) {
+pub unsafe fn tty_hyperlink(tty: *mut tty, gc: *const grid_cell, hl: Option<HyperlinksId>) {
     unsafe {
         if (*gc).link == (*tty).cell.link {
             return;
         }
         (*tty).cell.link = (*gc).link;
 
-        if hl.is_null() {
+        let Some(hl) = hl else {
             return;
-        }
+        };
 
-        let mut id = null();
-        let mut uri = null();
-        if (*gc).link == 0 || !hyperlinks_get(hl, (*gc).link, &raw mut uri, null_mut(), &raw mut id)
-        {
-            tty_putcode_ss(tty, tty_code_code::TTYC_HLS, c!(""), c!(""));
+        let link = if (*gc).link == 0 {
+            None
         } else {
-            tty_putcode_ss(tty, tty_code_code::TTYC_HLS, id, uri);
+            hyperlinks_get(hl, (*gc).link)
+        };
+        match link {
+            None => tty_putcode_ss(tty, tty_code_code::TTYC_HLS, c!(""), c!("")),
+            Some(link) => tty_putcode_ss(
+                tty,
+                tty_code_code::TTYC_HLS,
+                link.external_id.as_ptr().cast(),
+                link.uri.as_ptr().cast(),
+            ),
         }
     }
 }
@@ -3176,7 +3182,7 @@ pub unsafe fn tty_attributes(tty: *mut tty, gc: *const grid_cell, style_ctx: *co
             defaults: &raw const GRID_DEFAULT_CELL,
             palette: null(),
             dim: 0,
-            hyperlinks: null_mut(),
+            hyperlinks: None,
         };
         let style_ctx = if style_ctx.is_null() {
             &raw const default_style_ctx

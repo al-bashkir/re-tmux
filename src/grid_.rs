@@ -1154,8 +1154,6 @@ unsafe fn grid_string_cells_code(
         let attr = (*gc).attr;
         let mut lastattr = (*lastgc).attr;
         let mut tmp: [u8; 64] = [0; 64];
-        let mut uri: *const u8 = null();
-        let mut id: *const u8 = null();
 
         static ATTRS: [(grid_attr, c_uint); 13] = [
             (grid_attr::GRID_ATTR_BRIGHT, 1),
@@ -1288,15 +1286,18 @@ unsafe fn grid_string_cells_code(
         }
 
         // Add hyperlink if changed
-        if !sc.is_null() && !(*sc).hyperlinks.is_null() && (*lastgc).link != (*gc).link {
-            if hyperlinks_get(
-                (*sc).hyperlinks,
-                (*gc).link,
-                &raw mut uri,
-                &raw mut id,
-                null_mut(),
-            ) {
-                *has_link = grid_string_cells_add_hyperlink(buf, len, id, uri, flags);
+        if !sc.is_null()
+            && let Some(hl) = (*sc).hyperlinks
+            && (*lastgc).link != (*gc).link
+        {
+            if let Some(link) = hyperlinks_get(hl, (*gc).link) {
+                *has_link = grid_string_cells_add_hyperlink(
+                    buf,
+                    len,
+                    link.internal_id.as_ptr().cast(),
+                    link.uri.as_ptr().cast(),
+                    flags,
+                );
             } else if *has_link {
                 grid_string_cells_add_hyperlink(buf, len, c!(""), c!(""), flags);
                 *has_link = false;

@@ -1048,11 +1048,12 @@ pub unsafe fn format_draw(
 
                 // Resolve any hyperlink and store it in the cell. The URI doubles as the internal
                 // ID so repeated links share one entry and the ID stays stable across redraws.
-                let link_uri = style_link(&raw const sy);
-                sy.gc.link = if !link_uri.is_null() && !(*os).hyperlinks.is_null() {
-                    hyperlinks_put((*os).hyperlinks, link_uri, link_uri)
-                } else {
-                    0
+                let link = style_link(&sy);
+                sy.gc.link = match (link, (*os).hyperlinks) {
+                    (Some(link), Some(hl)) => {
+                        hyperlinks_put(hl, link.uri.to_bytes(), Some(link.uri.to_bytes()))
+                    }
+                    _ => 0,
                 };
 
                 // If this style has a fill colour, store it for later.

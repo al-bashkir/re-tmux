@@ -12,6 +12,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+use std::rc::Rc;
+
 use crate::libc::starts_with_nocase;
 use crate::options_::*;
 use crate::*;
@@ -52,10 +54,6 @@ pub const STYLE_DEFAULT: style = style {
 /// style that cannot be found. The callers only read it.
 static STYLE_DEFAULT_ITEM: style = STYLE_DEFAULT;
 
-/// The set of hyperlinks that holds the URIs for `link=` in styles, so a style only needs to store
-/// a small number and not the URI.
-static STYLE_HYPERLINKS: atomic::AtomicPtr<hyperlinks> = atomic::AtomicPtr::new(null_mut());
-
 /// Set the string of a user range: the bytes of `s` up to its first NUL, but at most 15, and a
 /// NUL (as `strlcpy` into the 16 bytes of the style). The bytes after the NUL do not change.
 pub fn style_set_range_string(sy: &mut style, s: &[u8]) {
@@ -66,21 +64,6 @@ pub fn style_set_range_string(sy: &mut style, s: &[u8]) {
     }
     if let Some(end) = sy.range_string.get_mut(n) {
         *end = b'\0';
-    }
-}
-
-/// Add a URI to the set of the hyperlinks of the styles (the set is created at the first one)
-/// and give the number of the link. (adapter for hyperlinks_)
-fn style_hyperlink_put(uri: &CStr) -> u32 {
-    // SAFETY: the set is made here, lives until the end of the process and only code that runs
-    // in the one thread of the server uses it. uri is a C string, and so is its copy.
-    unsafe {
-        let mut hl = STYLE_HYPERLINKS.load(atomic::Ordering::Relaxed);
-        if hl.is_null() {
-            hl = hyperlinks_init();
-            STYLE_HYPERLINKS.store(hl, atomic::Ordering::Relaxed);
-        }
-        hyperlinks_put(hl, uri.as_ptr().cast(), uri.as_ptr().cast())
     }
 }
 
@@ -334,7 +317,7 @@ fn style_parse_words(sy: &mut style, base: &grid_cell, mut input: &[u8]) -> Resu
                 .get(5..)
                 .and_then(|uri| CStr::from_bytes_until_nul(uri).ok())
             {
-                Some(uri) if !uri.is_empty() => sy.link = style_hyperlink_put(uri),
+                Some(uri) if !uri.is_empty() => sy.link = style_hyperlink_put(uri.to_bytes()),
                 _ => sy.link = 0,
             }
         } else {
@@ -352,10 +335,7 @@ fn style_parse_words(sy: &mut style, base: &grid_cell, mut input: &[u8]) -> Resu
 
 /// The URI of the hyperlink of a style, none if it has no link.
 fn style_link_uri(sy: &style) -> Option<Vec<u8>> {
-    // SAFETY: a style holds the number of a link in the set of the styles, which only
-    // hyperlinks_get reads; it gives null or a string that lives until the set changes, which
-    // is after the copy.
-    unsafe { cstr_bytes(style_link(sy)).map(<[u8]>::to_vec) }
+    style_link(sy).map(|link| link.uri.to_bytes().to_vec())
 }
 
 /// The style as a string, in the form that `style_parse` reads. The string ends at 2047 bytes.
@@ -468,19 +448,13 @@ pub fn style_tostring(sy: &style) -> Vec<u8> {
     out
 }
 
-/// Get the hyperlink URI for a style, or null if it has none.
-pub unsafe fn style_link(sy: *const style) -> *const u8 {
-    unsafe {
-        let hl = STYLE_HYPERLINKS.load(atomic::Ordering::Relaxed);
-        if (*sy).link == 0 || hl.is_null() {
-            return null();
-        }
-        let mut uri: *const u8 = null();
-        if !hyperlinks_get(hl, (*sy).link, &raw mut uri, null_mut(), null_mut()) {
-            return null();
-        }
-        uri
+/// Get the hyperlink for a style, or none if it has none. A link is a number in the set of the
+/// hyperlinks of the styles.
+pub fn style_link(sy: &style) -> Option<Rc<Link>> {
+    if sy.link == 0 {
+        return None;
     }
+    style_hyperlink_get(sy.link)
 }
 
 pub unsafe fn style_add(

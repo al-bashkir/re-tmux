@@ -321,8 +321,6 @@ const unsafe fn ptr_to_mut_ref<'a, T>(value: *mut T) -> Option<&'a mut T> {
 // discriminant structs
 struct discr_all_entry;
 struct discr_centry;
-struct discr_by_uri_entry;
-struct discr_by_inner_entry;
 struct discr_entry;
 struct discr_pending_entry;
 struct discr_sentry;
@@ -1155,7 +1153,7 @@ struct screen {
 
     write_list: *mut screen_write_cline,
 
-    hyperlinks: *mut hyperlinks,
+    hyperlinks: Option<HyperlinksId>,
     progress_bar: progress_bar,
 }
 
@@ -1950,14 +1948,14 @@ const TTY_ALL_REQUEST_FLAGS: tty_flags = tty_flags::TTY_HAVEDA
     .union(tty_flags::TTY_HAVESYNC);
 
 /// Terminal style context: the default cell, the palette and the hyperlinks that apply to what is
-/// drawn. A null palette or hyperlinks means none.
+/// drawn. A null palette or no hyperlinks means none.
 #[derive(Copy, Clone)]
 #[repr(C)]
 struct tty_style_ctx {
     defaults: *const grid_cell,
     palette: *const colour_palette,
     dim: u32,
-    hyperlinks: *mut hyperlinks,
+    hyperlinks: Option<HyperlinksId>,
 }
 
 /// Client terminal.

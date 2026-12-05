@@ -547,9 +547,11 @@ pub unsafe fn window_copy_init(
         (*data).scroll_exit = args_has(args, 'e');
         (*data).hide_position = args_has(args, 'H');
 
-        if !(*base).hyperlinks.is_null() {
-            hyperlinks_free((*data).screen.hyperlinks);
-            (*data).screen.hyperlinks = hyperlinks_copy((*base).hyperlinks);
+        if let Some(base_hl) = (*base).hyperlinks {
+            if let Some(old) = (*data).screen.hyperlinks {
+                hyperlinks_free(old);
+            }
+            (*data).screen.hyperlinks = Some(hyperlinks_copy(base_hl));
         }
         (*data).screen.cx =
             window_copy_cursor_offset(wme, (*data).cx, screen_size_x(&raw mut (*data).screen));

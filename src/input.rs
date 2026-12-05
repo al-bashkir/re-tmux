@@ -3084,7 +3084,7 @@ unsafe fn input_osc_4(ictx: *mut input_ctx, p: *const u8) {
 /// Handle the OSC 8 sequence for embedding hyperlinks.
 unsafe fn input_osc_8(ictx: *mut input_ctx, p: *const u8) {
     unsafe {
-        let hl: *mut hyperlinks = (*(*ictx).ctx.s).hyperlinks;
+        let hl: Option<HyperlinksId> = (*(*ictx).ctx.s).hyperlinks;
         let gc = &raw mut (*ictx).cell.cell;
 
         let mut id: *mut u8 = null_mut();
@@ -3118,7 +3118,9 @@ unsafe fn input_osc_8(ictx: *mut input_ctx, p: *const u8) {
                 free_(id);
                 return;
             }
-            (*gc).link = hyperlinks_put(hl, uri, id);
+            (*gc).link = hl.map_or(0, |hl| {
+                hyperlinks_put(hl, CStr::from_ptr(uri.cast()).to_bytes(), cstr_bytes(id))
+            });
             if id.is_null() {
                 log_debug!("hyperlink (anonymous) {} = {}", _s(uri), (*gc).link);
             } else {

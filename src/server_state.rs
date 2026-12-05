@@ -10,6 +10,7 @@ use std::ops::ControlFlow;
 use std::ptr::NonNull;
 use std::rc::Rc;
 
+use crate::hyperlinks_::HyperlinkStore;
 use crate::paste::PasteStore;
 use crate::{client, session, session_group, window, window_pane};
 
@@ -245,6 +246,8 @@ pub struct ServerState {
     session_groups: RefCell<BTreeMap<Rc<str>, NonNull<session_group>>>,
     /// The paste buffers. Use `with_paste` and `with_paste_mut`.
     paste: RefCell<PasteStore>,
+    /// The hyperlinks of all screens. Use `with_hyperlinks` and `with_hyperlinks_mut`.
+    hyperlinks: RefCell<HyperlinkStore>,
 }
 
 impl ServerState {
@@ -257,6 +260,7 @@ impl ServerState {
             session_names: RefCell::new(BTreeMap::new()),
             session_groups: RefCell::new(BTreeMap::new()),
             paste: RefCell::new(PasteStore::new()),
+            hyperlinks: RefCell::new(HyperlinkStore::new()),
         }
     }
 
@@ -302,6 +306,19 @@ pub fn with_paste<R>(f: impl FnOnce(&PasteStore) -> R) -> R {
 /// Run `f` on the paste buffers, with a mutable reference. The same rules as `with_paste`.
 pub fn with_paste_mut<R>(f: impl FnOnce(&mut PasteStore) -> R) -> R {
     with_state(|st| f(&mut st.paste.borrow_mut()))
+}
+
+/// Run `f` on the hyperlinks. Inside `f`, call no other server code and no other
+/// `with_hyperlinks` or `with_hyperlinks_mut`: copy out what you need first. Every build panics
+/// on a `with_hyperlinks_mut` inside any scope of the store and on a `with_hyperlinks` inside a
+/// `with_hyperlinks_mut`.
+pub fn with_hyperlinks<R>(f: impl FnOnce(&HyperlinkStore) -> R) -> R {
+    with_state(|st| f(&st.hyperlinks.borrow()))
+}
+
+/// Run `f` on the hyperlinks, with a mutable reference. The same rules as `with_hyperlinks`.
+pub fn with_hyperlinks_mut<R>(f: impl FnOnce(&mut HyperlinkStore) -> R) -> R {
+    with_state(|st| f(&mut st.hyperlinks.borrow_mut()))
 }
 
 /// The argument of a libevent callback that gets an object ID, not an object pointer: the

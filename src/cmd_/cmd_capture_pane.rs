@@ -63,8 +63,6 @@ unsafe fn cmd_capture_pane_append(
 
 /// One cell of the raw grid output.
 unsafe fn cmd_capture_pane_cell(s: *mut screen, xx: u32, yy: u32) -> Vec<u8> {
-    use std::os::unix::ffi::OsStrExt;
-
     unsafe {
         let gd = (*s).grid;
         let mut gc: grid_cell = zeroed();
@@ -80,23 +78,17 @@ unsafe fn cmd_capture_pane_cell(s: *mut screen, xx: u32, yy: u32) -> Vec<u8> {
             vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE | vis_flags::VIS_TAB | vis_flags::VIS_NL,
         );
 
-        let mut uri: *const u8 = null();
-        let mut iid: *const u8 = null();
-        let (link, linkid) = if gc.link != 0
-            && !(*s).hyperlinks.is_null()
-            && hyperlinks_get(
-                (*s).hyperlinks,
-                gc.link,
-                &raw mut uri,
-                &raw mut iid,
-                null_mut(),
-            ) {
-            let linkid = if !iid.is_null() && *iid != b'\0' {
-                cstr_to_os(iid).as_bytes().to_vec()
+        let found = (*s)
+            .hyperlinks
+            .filter(|_| gc.link != 0)
+            .and_then(|hl| hyperlinks_get(hl, gc.link));
+        let (link, linkid) = if let Some(found) = found {
+            let linkid = if !found.internal_id.is_empty() {
+                found.internal_id.to_bytes().to_vec()
             } else {
                 b"NONE".to_vec()
             };
-            (cstr_to_os(uri).as_bytes().to_vec(), linkid)
+            (found.uri.to_bytes().to_vec(), linkid)
         } else {
             (b"NONE".to_vec(), b"NONE".to_vec())
         };
@@ -232,12 +224,14 @@ unsafe fn cmd_capture_pane_hyperlinks(
     unsafe {
         let gl = grid_peek_line(gd, py);
         let mut gc: grid_cell = zeroed();
-        let mut uri: *const u8 = null();
         let mut line = xstrdup(c!("")).as_ptr();
 
         *len = 0;
 
-        if (*s).hyperlinks.is_null() || !(*gl).flags.intersects(grid_line_flag::HYPERLINK) {
+        let Some(hl) = (*s).hyperlinks else {
+            return line;
+        };
+        if !(*gl).flags.intersects(grid_line_flag::HYPERLINK) {
             return line;
         }
 
@@ -246,15 +240,9 @@ unsafe fn cmd_capture_pane_hyperlinks(
             if gc.link == 0 || links.contains(&gc.link) {
                 continue;
             }
-            if !hyperlinks_get(
-                (*s).hyperlinks,
-                gc.link,
-                &raw mut uri,
-                null_mut(),
-                null_mut(),
-            ) {
+            let Some(link) = hyperlinks_get(hl, gc.link) else {
                 continue;
-            }
+            };
 
             if links.len() as u32 == (*gd).sx {
                 break;
@@ -264,7 +252,8 @@ unsafe fn cmd_capture_pane_hyperlinks(
             if *len != 0 {
                 line = cmd_capture_pane_append(line, len, c!(" "), 1);
             }
-            line = cmd_capture_pane_append(line, len, uri, strlen(uri));
+            let uri = link.uri.to_bytes();
+            line = cmd_capture_pane_append(line, len, link.uri.as_ptr().cast(), uri.len());
         }
         line
     }

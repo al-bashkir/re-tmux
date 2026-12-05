@@ -90,7 +90,7 @@ pub unsafe fn screen_init(s: *mut screen, sx: u32, sy: u32, hlimit: u32) {
         }
 
         (*s).write_list = null_mut();
-        (*s).hyperlinks = null_mut();
+        (*s).hyperlinks = None;
 
         screen_reinit(s);
     }
@@ -136,10 +136,9 @@ pub unsafe fn screen_reinit(s: *mut screen) {
 /// Reset hyperlinks of a screen.
 pub unsafe fn screen_reset_hyperlinks(s: *mut screen) {
     unsafe {
-        if (*s).hyperlinks.is_null() {
-            (*s).hyperlinks = hyperlinks_init();
-        } else {
-            hyperlinks_reset((*s).hyperlinks);
+        match (*s).hyperlinks {
+            None => (*s).hyperlinks = Some(hyperlinks_init()),
+            Some(hl) => hyperlinks_reset(hl),
         }
     }
 }
@@ -161,8 +160,8 @@ pub unsafe fn screen_free(s: *mut screen) {
         }
         grid_destroy((*s).grid);
 
-        if !(*s).hyperlinks.is_null() {
-            hyperlinks_free((*s).hyperlinks);
+        if let Some(hl) = (*s).hyperlinks {
+            hyperlinks_free(hl);
         }
         screen_free_titles(s);
 
@@ -948,5 +947,22 @@ pub unsafe fn screen_mode_to_string(mode: mode_flag) -> *const u8 {
             *TMP[len - 1].as_mut_ptr().cast() = 0i8;
         }
         &raw mut TMP as *mut u8
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Some code makes a `screen` from zeroed memory, so all zero bytes must be a screen with no
+    // hyperlinks.
+    #[test]
+    fn a_zeroed_screen_has_no_hyperlinks() {
+        assert_eq!(size_of::<Option<HyperlinksId>>(), size_of::<u64>());
+        // SAFETY: the only type in screen with a rule on its bytes is Option<HyperlinksId>,
+        // for which all zero bytes are None; the test reads that field only.
+        let s: screen = unsafe { std::mem::zeroed() };
+        assert!(s.hyperlinks.is_none());
+        std::mem::forget(s);
     }
 }
