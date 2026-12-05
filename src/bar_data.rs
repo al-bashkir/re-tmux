@@ -54,6 +54,9 @@ pub fn data_name(word: BarWord) -> &'static str {
         BarWord::SshSession => "ssh-session",
         BarWord::Continuum => "continuum",
         BarWord::Git => "git",
+        BarWord::Hg => "hg",
+        BarWord::Fossil => "fossil",
+        BarWord::Terraform => "terraform",
         _ => "",
     }
 }
@@ -72,7 +75,10 @@ pub fn default_style(word: BarWord) -> &'static str {
         | BarWord::SynchronizePanes
         | BarWord::Continuum => "bg=#8be9fd,fg=#282a36",
         BarWord::Time => "bg=#6272a4,fg=#f8f8f2",
-        BarWord::SysTemp | BarWord::SshSession | BarWord::Git => "bg=#50fa7b,fg=#282a36",
+        BarWord::SysTemp | BarWord::SshSession | BarWord::Git | BarWord::Hg | BarWord::Fossil => {
+            "bg=#50fa7b,fg=#282a36"
+        }
+        BarWord::Terraform => "bg=#bd93f9,fg=#282a36",
         BarWord::Cwd => "bg=#282a36,fg=#f8f8f2",
         BarWord::Uptime | BarWord::CpuArch => "default",
         _ => "",
