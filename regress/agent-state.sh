@@ -3,9 +3,11 @@
 # Fails on tmux 3.8 on purpose: retmux feature, tmux 3.8 has no pane_agent_state format.
 #
 # A pane whose foreground process has the name of an agent gets a state in
-# pane_agent_state: working while it writes, done when it is quiet and nobody
-# saw it, blocked after a bell, idle when it is quiet and seen. Other panes
-# keep an empty value.
+# pane_agent_state: working while it shows a sign of work (text such as "esc
+# to interrupt" at the bottom of the screen), done when the sign goes away and
+# nobody saw the pane, blocked after a bell, idle when it does nothing, or
+# when the sign goes away and the pane is seen. Output alone changes no state.
+# Other panes keep an empty value.
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -47,9 +49,15 @@ $TMUX set -g status off || fail "set failed"
 $TMUX neww -d cat || fail "neww failed"
 [ "$(state %0)" = "" ] || fail "an agent pane that wrote nothing has a state"
 
-# Output makes the agent work. Nobody sees the window, so it is done after.
+# Output alone does not change the state: the first output shows the agent, and it is idle.
 $TMUX send-keys -t%0 hello Enter
+wait_state %0 idle
+
+# A sign of work makes the agent work. Nobody sees the window, so it is done when the sign
+# goes away.
+$TMUX send-keys -t%0 'esc to interrupt' Enter
 wait_state %0 working
+$TMUX send-keys -R -t%0
 wait_state %0 done
 
 # A bell blocks it.
@@ -74,8 +82,11 @@ while [ -z "$($TMUX list-clients 2>/dev/null)" ]; do
 	[ $n -le 300 ] || fail "the client did not attach"
 	sleep 0.05
 done
-[ "$(state %0)" = "blocked" ] || fail "seeing a blocked agent changed it to '$(state %0)'"
-$TMUX send-keys -t%0 hello Enter
+# The bell is old and nobody needs to be told about it any more: the agent is idle.
+wait_state %0 idle
+$TMUX send-keys -t%0 'esc to interrupt' Enter
+wait_state %0 working
+$TMUX send-keys -R -t%0
 wait_state %0 idle
 
 cleanup

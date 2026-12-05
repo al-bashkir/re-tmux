@@ -45,7 +45,15 @@ $TMUX set-hook -g @agent-blocked 'set -gF @blocked "#{hook_agent_state} #{pane_i
 	fail "set-hook failed"
 $TMUX neww -d "$D/claude" || fail "neww failed"
 
-$TMUX send-keys -t%1 hello Enter
+# The agent shows a sign of work and then none: it is done.
+$TMUX send-keys -t%1 'esc to interrupt' Enter
+n=0
+while [ "$($TMUX display -p -t%1 '#{pane_agent_state}')" != working ]; do
+	n=$((n + 1))
+	[ $n -le 300 ] || fail "the agent does not work"
+	sleep 0.05
+done
+$TMUX send-keys -R -t%1
 wait_option @done 'claude done %1 main:1'
 
 $TMUX set-agent-state -t%1 blocked || fail "set-agent-state failed"

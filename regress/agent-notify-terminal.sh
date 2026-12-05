@@ -65,7 +65,15 @@ done
 $TMUX2 pipe-pane -t0 "cat >>'$D/out'" || fail "pipe-pane failed"
 
 E=$(printf '\033')
-$TMUX send-keys -t%1 hello Enter
+# The agent shows a sign of work, and then the sign goes away: it is done.
+$TMUX send-keys -t%1 'esc to interrupt' Enter
+n=0
+while [ "$($TMUX display -p -t%1 '#{pane_agent_state}')" != working ]; do
+	n=$((n + 1))
+	[ $n -le 300 ] || fail "the agent does not work"
+	sleep 0.05
+done
+$TMUX send-keys -R -t%1
 wait_out "${E}]9;agent claude in main:1.0 is done${E}" "the terminal got no OSC 9 for the done agent"
 
 # Weak check (it can only miss, not fail wrongly): the default has no message.

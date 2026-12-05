@@ -64,13 +64,16 @@ done
 # An agent in the window that the client shows is seen: it goes working and idle,
 # and no message is shown.
 $TMUX splitw -d -t:0 "$D/claude" || fail "splitw failed"
-$TMUX send-keys -t%2 hello Enter
+$TMUX send-keys -t%2 'esc to interrupt' Enter
 wait_state %2 working
+$TMUX send-keys -R -t%2
 wait_state %2 idle
 $TMUX2 capture-pane -p -t0 | grep -q "agent claude" && fail "a seen agent gave a message"
 
 # An agent in another window is done: the client gets a message.
-$TMUX send-keys -t%1 hello Enter
+$TMUX send-keys -t%1 'esc to interrupt' Enter
+wait_state %1 working
+$TMUX send-keys -R -t%1
 wait_screen "agent claude in main:1.0 is done"
 
 # A report of a blocked state gives a message too.

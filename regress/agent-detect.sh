@@ -56,9 +56,9 @@ for p in %1 %2 %3; do
 	$TMUX send-keys -t$p hello Enter
 done
 
-# A new name, and an agent that is the child of the leader of the job.
-wait_state %1 working
-wait_state %2 working
+# A new name, and an agent that is the child of the leader of the job. A new agent is idle.
+wait_state %1 idle
+wait_state %2 idle
 
 # A name that is not in the list gives no state, when its output was handled.
 wait_until "the output of %3 was not handled" '[ "$($TMUX capture-pane -p -t%3 | grep -c hello)" = 2 ]'
@@ -66,8 +66,8 @@ wait_until "the output of %3 was not handled" '[ "$($TMUX capture-pane -p -t%3 |
 
 # The option adds the name, and the next output makes the agent.
 $TMUX set -g @agents-names 'other mytool' || fail "set failed"
-wait_until "pane %3 has state '$(state %3)', not 'working'" \
-	'$TMUX send-keys -t%3 hello Enter; [ "$(state %3)" = working ]'
+wait_until "pane %3 has state '$(state %3)', not 'idle'" \
+	'$TMUX send-keys -t%3 hello Enter; [ "$(state %3)" = idle ]'
 
 cleanup
 exit 0
