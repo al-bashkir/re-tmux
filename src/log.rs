@@ -137,9 +137,7 @@ fn log_vwrite_rs(args: std::fmt::Arguments, prefix: &str) {
         return;
     }
 
-    // A message with a NUL is not a C string: it panics here, as it always did.
-    let msg = CString::new(format!("{args}")).unwrap();
-    let out = log_vis(msg.to_bytes());
+    let out = log_text(args);
     let duration = std::time::SystemTime::now()
         .duration_since(std::time::SystemTime::UNIX_EPOCH)
         .unwrap_or_default();
@@ -156,6 +154,13 @@ fn log_vwrite_rs(args: std::fmt::Arguments, prefix: &str) {
             "{secs}.{micros:06} {prefix}{str_out} [{file}:{line}]\n"
         ));
     }
+}
+
+/// The text of a message as it goes to the log. As in C the message is a C string: it ends at
+/// its first NUL.
+fn log_text(args: std::fmt::Arguments) -> Vec<u8> {
+    let msg = format!("{args}");
+    log_vis(until_nul(msg.as_bytes()))
 }
 
 /// The text of a message as it goes to the log: the bytes that are not printable are encoded
@@ -209,6 +214,15 @@ mod tests {
 
     fn visible(msg: &[u8]) -> String {
         String::from_utf8(log_vis(msg)).unwrap()
+    }
+
+    #[test]
+    fn a_message_ends_at_its_first_nul() {
+        let text = |args: std::fmt::Arguments| String::from_utf8(log_text(args)).unwrap();
+        assert_eq!(text(format_args!("a: '{}'", '\0')), "a: '");
+        assert_eq!(text(format_args!("{}{}", "ab\0cd", "ef")), "ab");
+        assert_eq!(text(format_args!("\0")), "");
+        assert_eq!(text(format_args!("x\ny")), "x\\ny");
     }
 
     #[test]
