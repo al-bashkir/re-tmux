@@ -1090,4 +1090,109 @@ mod tests {
             assert_eq!(lookup(s), KEYC_UNKNOWN, "{:?}", String::from_utf8_lossy(s));
         }
     }
+
+    // The bytes of the name: a literal key can be a byte that is not UTF-8.
+    fn name_bytes(key: key_code, with_flags: i32) -> Vec<u8> {
+        let _lock = lookup_key_lock();
+        // SAFETY: the result is a NUL terminated string in a static buffer, which the lock
+        // protects and which is copied before the lock is dropped.
+        unsafe {
+            CStr::from_ptr(key_string_lookup_key(key, with_flags).cast())
+                .to_bytes()
+                .to_vec()
+        }
+    }
+
+    // A literal key is its low byte, with no modifier. A NUL byte gives an empty name (C wrote
+    // the byte with %c and read the buffer as a string), and the flags go after it.
+    #[test]
+    fn name_of_literal_keys() {
+        assert_eq!(name_bytes(KEYC_LITERAL | 0x78, 0), b"x");
+        assert_eq!(name_bytes(KEYC_LITERAL | 0x78, 1), b"x[L]");
+        assert_eq!(name_bytes(KEYC_LITERAL | KEYC_CTRL | 0x78, 1), b"x[L]");
+        assert_eq!(name_bytes(KEYC_LITERAL, 0), b"");
+        assert_eq!(name_bytes(KEYC_LITERAL, 1), b"[L]");
+        assert_eq!(name_bytes(KEYC_LITERAL | 0xe9, 0), b"\xe9");
+        assert_eq!(name_bytes(KEYC_LITERAL | 0xe9, 1), b"\xe9[L]");
+        // Only the low byte counts.
+        assert_eq!(name_bytes(KEYC_LITERAL | 0x1ff61, 0), b"a");
+    }
+
+    // The flags go in brackets after the name, only if the caller asks for them, in this order.
+    #[test]
+    fn name_with_flags_and_modifiers() {
+        let all = KEYC_KEYPAD | KEYC_CURSOR | KEYC_IMPLIED_META | KEYC_BUILD_MODIFIERS | KEYC_SENT;
+        for (flag, name) in [
+            (KEYC_KEYPAD, &b"a[K]"[..]),
+            (KEYC_CURSOR, b"a[C]"),
+            (KEYC_IMPLIED_META, b"a[I]"),
+            (KEYC_BUILD_MODIFIERS, b"a[B]"),
+            (KEYC_SENT, b"a[S]"),
+            (all, b"a[KCIBS]"),
+        ] {
+            assert_eq!(name_bytes(0x61 | flag, 1), name);
+            assert_eq!(name_bytes(0x61 | flag, 0), b"a");
+        }
+        assert_eq!(name_bytes(KEYC_LITERAL | 0x61 | all, 1), b"a[LKCIBS]");
+        assert_eq!(name_bytes(KEYC_NONE | KEYC_KEYPAD, 1), b"None[K]");
+        assert_eq!(
+            name_bytes(keyc::KEYC_ANY as u64 | KEYC_KEYPAD, 1),
+            b"Any[K]"
+        );
+        assert_eq!(
+            name_bytes(KEYC_CTRL | KEYC_NONE | KEYC_SENT, 1),
+            b"C-None[S]"
+        );
+        let mods = KEYC_CTRL | KEYC_META | KEYC_SHIFT;
+        assert_eq!(name_bytes(mods | 0x61, 0), b"C-M-S-a");
+        assert_eq!(
+            name_bytes(KEYC_META | KEYC_IMPLIED_META | 0x61, 1),
+            b"M-a[I]"
+        );
+        assert_eq!(name_bytes(KEYC_SHIFT | KEYC_USER, 0), b"S-User0");
+        assert_eq!(
+            name_bytes(KEYC_CTRL | keyc::KEYC_DRAGGING as u64, 0),
+            b"C-Dragging"
+        );
+    }
+
+    // A key that has no name is "Invalid#" and its whole value in hex. The text starts at the
+    // start of the buffer: the modifiers that were added before are lost.
+    #[test]
+    fn name_of_keys_without_a_name() {
+        assert_eq!(name_bytes(13 << 32 | 5, 0), b"Invalid#d00000005");
+        assert_eq!(
+            name_bytes(KEYC_CTRL | 13 << 32 | 5, 0),
+            b"Invalid#200d00000005"
+        );
+        assert_eq!(
+            name_bytes(KEYC_SENT | 2 << 32 | 0xffff, 1),
+            b"Invalid#4000020000ffff[S]"
+        );
+        assert_eq!(name_bytes(0xff << 32, 0), b"Invalid#ff00000000");
+        // Key 127 is C-?, and a Ctrl modifier goes in front of it. Keys from 0 to 32 are in the table.
+        assert_eq!(name_bytes(0x7f, 0), b"C-?");
+        assert_eq!(name_bytes(KEYC_CTRL | KEYC_KEYPAD | 0x7f, 1), b"C-C-?[K]");
+        assert_eq!(name_bytes(0x7e, 0), b"~");
+        assert_eq!(name_bytes(0x21, 0), b"!");
+        assert_eq!(name_bytes(0, 0), b"[NUL]");
+        assert_eq!(name_bytes(1, 0), b"[SOH]");
+        assert_eq!(name_bytes(KEYC_CTRL | 1, 0), b"C-[SOH]");
+    }
+
+    // A Unicode key is the bytes of its character. A key above 0x7f with no character is empty,
+    // or spaces if the character is not in the table.
+    #[test]
+    fn name_of_unicode_keys() {
+        crate::libc::set_utf8_locale();
+        assert_eq!(name_bytes(0x80, 0), b"");
+        assert_eq!(name_bytes(0xff, 0), b"");
+        assert_eq!(name_bytes(0x1234, 0), b"");
+        assert_eq!(name_bytes(KEYC_CTRL | KEYC_META | 0x100, 1), b"C-M-");
+        assert_eq!(name_bytes(0xfffffff, 0), [b' '; 15]);
+        let chars = utf8_from_bytes("\u{1f600}".as_bytes());
+        let key = utf8_from_data(&chars[0]).1 as u64;
+        assert_eq!(name_bytes(key, 1), "\u{1f600}".as_bytes());
+        assert_eq!(name_bytes(key | KEYC_CTRL, 0), "C-\u{1f600}".as_bytes());
+    }
 }
