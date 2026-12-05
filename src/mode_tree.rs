@@ -779,7 +779,7 @@ pub unsafe fn mode_tree_resize(mtd: *mut mode_tree_data, sx: u32, sy: u32) {
     unsafe {
         let s: *mut screen = &raw mut (*mtd).screen;
 
-        screen_resize(s, sx, sy, 0);
+        screen_resize(&mut *s, sx, sy, false);
 
         mode_tree_build(mtd);
         mode_tree_draw(&mut *mtd);

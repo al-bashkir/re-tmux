@@ -237,7 +237,7 @@ pub unsafe fn window_clock_resize(wme: NonNull<window_mode_entry>, sx: u32, sy: 
         let data = (*wme.as_ptr()).data as *mut window_clock_mode_data;
         let s = &raw mut (*data).screen;
 
-        screen_resize(s, sx, sy, 0);
+        screen_resize(&mut *s, sx, sy, false);
         window_clock_draw_screen(wme);
     }
 }

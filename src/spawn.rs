@@ -359,7 +359,7 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
                     (*(*sc).wp0).fd = -1;
                 }
                 window_pane_reset_mode_all((*sc).wp0);
-                screen_reinit(&raw mut (*(*sc).wp0).base);
+                screen_reinit(&mut (*(*sc).wp0).base);
                 if !(*(*sc).wp0).ictx.is_null() {
                     input_free((*(*sc).wp0).ictx);
                     (*(*sc).wp0).ictx = null_mut();

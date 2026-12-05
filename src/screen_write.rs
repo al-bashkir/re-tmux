@@ -360,9 +360,7 @@ unsafe fn screen_write_redraw_line(ctx: *mut screen_write_ctx, ttyctx: *mut tty_
                 continue;
             }
             // C ignores that there may be no selection (ngc is not set then).
-            if gc.flags.intersects(grid_flag::SELECTED)
-                && screen_select_cell(s, &raw mut ngc, &raw const gc)
-            {
+            if gc.flags.intersects(grid_flag::SELECTED) && screen_select_cell(&*s, &mut ngc, &gc) {
                 (*ttyctx).cell = &raw const ngc;
             } else {
                 (*ttyctx).cell = &raw const gc;
@@ -610,7 +608,7 @@ pub unsafe fn screen_write_reset(ctx: *mut screen_write_ctx) {
     unsafe {
         let s = (*ctx).s;
 
-        screen_reset_tabs(s);
+        screen_reset_tabs(&mut *s);
         screen_write_scrollregion(ctx, 0, screen_size_y(s) - 1);
 
         (*s).mode = mode_flag::MODE_CURSOR | mode_flag::MODE_WRAP;
@@ -3044,7 +3042,7 @@ pub unsafe fn screen_write_cell(ctx: *mut screen_write_ctx, gc: *const grid_cell
         }
 
         // Update the selected flag and set the cell.
-        let selected = screen_check_selection(s, (*s).cx, (*s).cy) != 0;
+        let selected = screen_check_selection(&*s, (*s).cx, (*s).cy);
         if selected && !(*gc).flags.intersects(grid_flag::SELECTED) {
             memcpy__(&raw mut tmp_gc, gc);
             tmp_gc.flags |= grid_flag::SELECTED;
@@ -3093,7 +3091,7 @@ pub unsafe fn screen_write_cell(ctx: *mut screen_write_ctx, gc: *const grid_cell
         }
 
         // Work out the cell attributes.
-        if !(selected && screen_select_cell(s, &raw mut tmp_gc, gc)) {
+        if !(selected && screen_select_cell(&*s, &mut tmp_gc, &*gc)) {
             memcpy__(&raw mut tmp_gc, gc);
         }
         ttyctx.cell = &tmp_gc;
@@ -3452,7 +3450,7 @@ pub unsafe fn screen_write_alternateon(
         }
 
         screen_write_collect_flush(ctx, 0, "screen_write_alternateon");
-        if !screen_alternate_on((*ctx).s, gc, cursor) {
+        if !screen_alternate_on(&mut *(*ctx).s, &*gc, cursor != 0) {
             return;
         }
         if !wp.is_null() {
@@ -3490,7 +3488,7 @@ pub unsafe fn screen_write_alternateoff(
         }
 
         screen_write_collect_flush(ctx, 0, "screen_write_alternateoff");
-        if !screen_alternate_off((*ctx).s, gc, cursor) {
+        if !screen_alternate_off(&mut *(*ctx).s, gc.as_mut(), cursor != 0) {
             return;
         }
         if !wp.is_null() {

@@ -1240,7 +1240,7 @@ unsafe fn window_panes_resize(wme: NonNull<window_mode_entry>, sx: u32, sy: u32)
     unsafe {
         let data = (*wme.as_ptr()).data as *mut window_panes_modedata;
 
-        screen_resize(&raw mut (*data).screen, sx, sy, 0);
+        screen_resize(&mut (*data).screen, sx, sy, false);
         window_panes_draw_screen(wme);
     }
 }

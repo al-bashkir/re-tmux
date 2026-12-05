@@ -147,7 +147,7 @@ use std::{
         CStr, CString, c_int, c_long, c_longlong, c_short, c_uchar, c_uint, c_ulonglong, c_void,
     },
     mem::{MaybeUninit, size_of, zeroed},
-    ptr::{NonNull, addr_of, addr_of_mut, null, null_mut},
+    ptr::{NonNull, null, null_mut},
     sync::{
         Mutex,
         atomic::{self, AtomicBool, AtomicU32, AtomicU64},

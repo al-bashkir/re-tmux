@@ -277,7 +277,7 @@ pub unsafe fn status_redraw(c: *mut client) -> i32 {
         if screen_size_x(&raw mut (*sl).screen) != width
             || screen_size_y(&raw mut (*sl).screen) != lines
         {
-            screen_resize(&raw mut (*sl).screen, width, lines, 0);
+            screen_resize(&mut (*sl).screen, width, lines, false);
             changed = true;
             force = true;
         }

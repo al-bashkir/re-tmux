@@ -1842,12 +1842,7 @@ pub unsafe fn window_pane_resize(wp: *mut window_pane, sx: u32, sy: u32) {
             sx,
             sy,
         );
-        screen_resize(
-            &raw mut (*wp).base,
-            sx,
-            sy,
-            (*wp).base.saved_grid.is_none() as i32,
-        );
+        screen_resize(&mut (*wp).base, sx, sy, (*wp).base.saved_grid.is_none());
 
         if let Some(wme) = NonNull::new(tailq_first(&raw mut (*wp).modes)) {
             ((*(*wme.as_ptr()).mode).resize)(wme, sx, sy);
@@ -2786,7 +2781,7 @@ pub unsafe fn window_pane_update_used_data(
 
 pub unsafe fn window_pane_default_cursor(wp: *mut window_pane) {
     unsafe {
-        screen_set_default_cursor((*wp).screen, (*wp).options);
+        screen_set_default_cursor(&mut *(*wp).screen, (*wp).options);
     }
 }
 

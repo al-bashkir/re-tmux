@@ -512,7 +512,7 @@ unsafe fn window_switch_resize(wme: NonNull<window_mode_entry>, sx: u32, sy: u32
     unsafe {
         let data = (*wme.as_ptr()).data as *mut window_switch_modedata;
 
-        screen_resize(&raw mut (*data).screen, sx, sy, 0);
+        screen_resize(&mut (*data).screen, sx, sy, false);
         window_switch_build(data);
         let visible = window_switch_visible(data);
         let current = (*data).list.current;

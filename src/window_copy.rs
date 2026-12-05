@@ -334,7 +334,14 @@ pub unsafe fn window_copy_clone_screen(
         if reflow {
             (wx, wy) = grid_wrap_position(&*screen_grid(dst), *cx, *cy);
         }
-        screen_resize_cursor(dst, screen_size_x(hint), screen_size_y(hint), 1, 0, 0);
+        screen_resize_cursor(
+            &mut *dst,
+            screen_size_x(hint),
+            screen_size_y(hint),
+            true,
+            false,
+            false,
+        );
         if reflow {
             (*cx, *cy) = grid_unwrap_position(&*screen_grid(dst), wx, wy);
         }
@@ -469,7 +476,7 @@ pub unsafe fn window_copy_common_init(wme: *mut window_mode_entry) -> *mut windo
             screen_size_y(base),
             0,
         );
-        screen_set_default_cursor(&raw mut (*data).screen, GLOBAL_W_OPTIONS);
+        screen_set_default_cursor(&mut (*data).screen, GLOBAL_W_OPTIONS);
         (*data).modekeys =
             modekey::try_from(options_get_number_((*(*wp).window).options, "mode-keys") as i32)
                 .expect("invalid modekey");
@@ -1188,7 +1195,7 @@ pub unsafe fn window_copy_resize(wme: NonNull<window_mode_entry>, sx: u32, sy: u
         let mut wy = 0;
         // int reflow;
 
-        screen_resize(s, sx, sy, 0);
+        screen_resize(&mut *s, sx, sy, false);
         let mut cx = (*data).cx;
         if (*data).oy > (*gd).hsize + (*data).cy {
             (*data).oy = (*gd).hsize + (*data).cy;
@@ -1198,7 +1205,7 @@ pub unsafe fn window_copy_resize(wme: NonNull<window_mode_entry>, sx: u32, sy: u
         if reflow {
             (wx, wy) = grid_wrap_position(&*gd, cx, cy);
         }
-        screen_resize_cursor((*data).backing, sx, sy, 1, 0, 0);
+        screen_resize_cursor(&mut *(*data).backing, sx, sy, true, false, false);
         if reflow {
             (cx, cy) = grid_unwrap_position(&*gd, wx, wy);
         }
@@ -6587,9 +6594,7 @@ unsafe fn window_copy_mouse_in_selection(
 
         let cursorx = window_copy_cursor_offset(wme, (*data).cx, sx);
         let cursory = (*data).cy;
-        if (x != cursorx || y != cursory)
-            && screen_check_selection(&raw mut (*data).screen, x, y) == 0
-        {
+        if (x != cursorx || y != cursory) && !screen_check_selection(&(*data).screen, x, y) {
             return (false, false, false);
         }
 
@@ -6632,7 +6637,7 @@ pub unsafe fn window_copy_set_selection(
         if startrelpos == endrelpos
             && startrelpos != window_copy_rel_pos::WINDOW_COPY_REL_POS_ON_SCREEN
         {
-            screen_hide_selection(s);
+            screen_hide_selection(&mut *s);
             return 0;
         }
 
@@ -6650,7 +6655,7 @@ pub unsafe fn window_copy_set_selection(
             endsx = window_copy_cursor_offset(wme, endsx, screen_size_x(s));
         }
         screen_set_selection(
-            s,
+            &mut *s,
             sx,
             sy,
             endsx,
@@ -6658,7 +6663,7 @@ pub unsafe fn window_copy_set_selection(
             (*data).rectflag as u32,
             clipx,
             (*data).modekeys,
-            &raw mut gc,
+            &gc,
         );
 
         if (*data).rectflag && may_redraw != 0 {
@@ -7041,7 +7046,7 @@ pub unsafe fn window_copy_clear_selection(wme: *mut window_mode_entry) {
     unsafe {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
 
-        screen_clear_selection(&raw mut (*data).screen);
+        screen_clear_selection(&mut (*data).screen);
 
         (*data).cursordrag = cursordrag::CURSORDRAG_NONE;
         (*data).lineflag = line_sel::LINE_SEL_NONE;

@@ -11,6 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use crate::options_::*;
 use crate::*;
 
@@ -51,11 +53,13 @@ pub unsafe fn screen_grid(s: *const screen) -> *mut grid {
 
 impl screen {
     /// The grid of the screen. This panics if the screen has no grid (it is not initialised).
-    ///
-    /// # Safety
-    /// The screen is not freed, and no other pointer writes to the grid while the reference lives.
-    pub unsafe fn grid(&self) -> &grid {
+    pub fn grid(&self) -> &grid {
         self.grid.as_deref().expect("screen not initialised")
+    }
+
+    /// The grid of the screen, to change. This panics if the screen has no grid.
+    pub fn grid_mut(&mut self) -> &mut grid {
+        self.grid.as_deref_mut().expect("screen not initialised")
     }
 
     /// The title, without the NUL (empty for a screen that is not initialised).
@@ -130,8 +134,7 @@ pub fn screen_new(sx: u32, sy: u32, hlimit: u32) -> screen {
         },
     };
 
-    // SAFETY: `s` is a screen with a grid, and no other pointer reaches it.
-    unsafe { screen_reinit(&raw mut s) };
+    screen_reinit(&mut s);
     s
 }
 
@@ -165,50 +168,45 @@ pub unsafe fn screen_take(s: *mut screen) -> screen {
 }
 
 /// Reinitialise screen.
-pub unsafe fn screen_reinit(s: *mut screen) {
-    unsafe {
-        (*s).cx = 0;
-        (*s).cy = 0;
+pub fn screen_reinit(s: &mut screen) {
+    s.cx = 0;
+    s.cy = 0;
 
-        (*s).rupper = 0;
-        (*s).rlower = screen_size_y(s).wrapping_sub(1); // 0 rows for a control client prompt
+    s.rupper = 0;
+    s.rlower = s.grid().sy.wrapping_sub(1); // 0 rows for a control client prompt
 
-        (*s).mode =
-            mode_flag::MODE_CURSOR | mode_flag::MODE_WRAP | ((*s).mode & mode_flag::MODE_CRLF);
+    s.mode = mode_flag::MODE_CURSOR | mode_flag::MODE_WRAP | (s.mode & mode_flag::MODE_CRLF);
 
-        if options_get_number_(GLOBAL_OPTIONS, "extended-keys") == 2 {
-            (*s).mode = ((*s).mode & !EXTENDED_KEY_MODES) | mode_flag::MODE_KEYS_EXTENDED;
-        }
-
-        if SCREEN_IS_ALTERNATE(s) {
-            screen_alternate_off(s, null_mut(), 0);
-        }
-        (*s).saved_cx = u32::MAX;
-        (*s).saved_cy = u32::MAX;
-
-        screen_reset_tabs(s);
-
-        let (hsize, sy) = ((*screen_grid(s)).hsize, (*screen_grid(s)).sy);
-        grid_clear_lines(&mut *screen_grid(s), hsize, sy, 8);
-
-        screen_clear_selection(s);
-        (*s).titles = None;
-        screen_set_progress_bar(s, progress_bar_state::PROGRESS_BAR_HIDDEN, 0);
-
-        #[cfg(feature = "sixel")]
-        crate::image_::image_free_all(&mut (*s).images);
-
-        screen_reset_hyperlinks(s);
+    if options_global_number("extended-keys") == 2 {
+        s.mode = (s.mode & !EXTENDED_KEY_MODES) | mode_flag::MODE_KEYS_EXTENDED;
     }
+
+    if s.saved_grid.is_some() {
+        screen_alternate_off(s, None, false);
+    }
+    s.saved_cx = u32::MAX;
+    s.saved_cy = u32::MAX;
+
+    screen_reset_tabs(s);
+
+    let (hsize, sy) = (s.grid().hsize, s.grid().sy);
+    grid_clear_lines(s.grid_mut(), hsize, sy, 8);
+
+    screen_clear_selection(s);
+    s.titles = None;
+    screen_set_progress_bar(s, progress_bar_state::PROGRESS_BAR_HIDDEN, 0);
+
+    #[cfg(feature = "sixel")]
+    crate::image_::image_free_all(&mut s.images);
+
+    screen_reset_hyperlinks(s);
 }
 
 /// Reset hyperlinks of a screen.
-pub unsafe fn screen_reset_hyperlinks(s: *mut screen) {
-    unsafe {
-        match (*s).hyperlinks {
-            None => (*s).hyperlinks = Some(hyperlinks_init()),
-            Some(hl) => hyperlinks_reset(hl),
-        }
+pub fn screen_reset_hyperlinks(s: &mut screen) {
+    match s.hyperlinks {
+        None => s.hyperlinks = Some(hyperlinks_init()),
+        Some(hl) => hyperlinks_reset(hl),
     }
 }
 
@@ -249,80 +247,71 @@ pub fn screen_free(s: &mut screen) {
 }
 
 /// Reset tabs to default, eight spaces apart.
-pub unsafe fn screen_reset_tabs(s: *mut screen) {
-    unsafe {
-        let sx = screen_size_x(s);
-        let mut tabs = Box::new(BitStr::new(sx));
+pub fn screen_reset_tabs(s: &mut screen) {
+    let sx = s.grid().sx;
+    let mut tabs = Box::new(BitStr::new(sx));
 
-        let mut i = 8;
-        while i < sx {
-            tabs.bit_set(i);
-            i += 8;
-        }
-        (*s).tabs = Some(tabs);
+    let mut i = 8;
+    while i < sx {
+        tabs.bit_set(i);
+        i += 8;
     }
+    s.tabs = Some(tabs);
 }
 
-/// Set the default cursor colour and style of a screen from options.
-pub unsafe fn screen_set_default_cursor(s: *mut screen, oo: *mut options) {
-    unsafe {
-        let mut gc: grid_cell = zeroed();
+/// Set the default cursor colour and style of a screen from options (adapter for `style_apply`,
+/// which reads the options through a raw pointer).
+///
+/// # Safety
+/// `oo` points to a valid options tree.
+pub unsafe fn screen_set_default_cursor(s: &mut screen, oo: *mut options) {
+    let mut gc = GRID_DEFAULT_CELL;
+    // SAFETY: as the caller says; `gc` is a grid cell and there is no format tree.
+    let c: i32 = unsafe {
         style_apply(&raw mut gc, oo, c!("cursor-colour"), null_mut());
-        (*s).default_ccolour = gc.fg;
+        options_get_number___::<i32>(&*oo, "cursor-style")
+    };
+    s.default_ccolour = gc.fg;
 
-        let c: i32 = options_get_number___::<i32>(&*oo, "cursor-style");
-        (*s).default_mode = mode_flag::empty();
-        screen_set_cursor_style(
-            c as u32,
-            &raw mut (*s).default_cstyle,
-            &raw mut (*s).default_mode,
-        );
-    }
+    s.default_mode = mode_flag::empty();
+    screen_set_cursor_style(c as u32, &mut s.default_cstyle, &mut s.default_mode);
 }
 
 /// Set screen cursor style and mode.
-pub unsafe fn screen_set_cursor_style(
-    style: u32,
-    cstyle: *mut screen_cursor_style,
-    mode: *mut mode_flag,
-) {
-    unsafe {
-        match style {
-            0 => *cstyle = screen_cursor_style::SCREEN_CURSOR_DEFAULT,
-            1 => {
-                *cstyle = screen_cursor_style::SCREEN_CURSOR_BLOCK;
-                *mode |= mode_flag::MODE_CURSOR_BLINKING;
-            }
-            2 => {
-                *cstyle = screen_cursor_style::SCREEN_CURSOR_BLOCK;
-                *mode &= !mode_flag::MODE_CURSOR_BLINKING;
-            }
-            3 => {
-                *cstyle = screen_cursor_style::SCREEN_CURSOR_UNDERLINE;
-                *mode |= mode_flag::MODE_CURSOR_BLINKING;
-            }
-            4 => {
-                *cstyle = screen_cursor_style::SCREEN_CURSOR_UNDERLINE;
-                *mode &= !mode_flag::MODE_CURSOR_BLINKING;
-            }
-            5 => {
-                *cstyle = screen_cursor_style::SCREEN_CURSOR_BAR;
-                *mode |= mode_flag::MODE_CURSOR_BLINKING;
-            }
-            6 => {
-                *cstyle = screen_cursor_style::SCREEN_CURSOR_BAR;
-                *mode &= !mode_flag::MODE_CURSOR_BLINKING;
-            }
-            _ => (),
+pub fn screen_set_cursor_style(style: u32, cstyle: &mut screen_cursor_style, mode: &mut mode_flag) {
+    match style {
+        0 => *cstyle = screen_cursor_style::SCREEN_CURSOR_DEFAULT,
+        1 => {
+            *cstyle = screen_cursor_style::SCREEN_CURSOR_BLOCK;
+            *mode |= mode_flag::MODE_CURSOR_BLINKING;
         }
+        2 => {
+            *cstyle = screen_cursor_style::SCREEN_CURSOR_BLOCK;
+            *mode &= !mode_flag::MODE_CURSOR_BLINKING;
+        }
+        3 => {
+            *cstyle = screen_cursor_style::SCREEN_CURSOR_UNDERLINE;
+            *mode |= mode_flag::MODE_CURSOR_BLINKING;
+        }
+        4 => {
+            *cstyle = screen_cursor_style::SCREEN_CURSOR_UNDERLINE;
+            *mode &= !mode_flag::MODE_CURSOR_BLINKING;
+        }
+        5 => {
+            *cstyle = screen_cursor_style::SCREEN_CURSOR_BAR;
+            *mode |= mode_flag::MODE_CURSOR_BLINKING;
+        }
+        6 => {
+            *cstyle = screen_cursor_style::SCREEN_CURSOR_BAR;
+            *mode &= !mode_flag::MODE_CURSOR_BLINKING;
+        }
+        _ => (),
     }
 }
 
 /// Set screen cursor colour.
-pub unsafe fn screen_set_cursor_colour(s: *mut screen, colour: c_int) {
-    unsafe {
-        (*s).ccolour = colour;
-    }
+pub fn screen_set_cursor_colour(s: &mut screen, colour: c_int) {
+    s.ccolour = colour;
 }
 
 /// Set screen title. A title that comes from an escape sequence (`untrusted`) cannot have a # (it
@@ -378,189 +367,185 @@ pub fn screen_pop_title(s: &mut screen) {
 }
 
 /// Set the progress bar state and progress. The progress is not updated if p is negative.
-pub unsafe fn screen_set_progress_bar(s: *mut screen, pbs: progress_bar_state, p: i32) {
-    unsafe {
-        (*s).progress_bar.state = pbs;
-        if p >= 0 && pbs != progress_bar_state::PROGRESS_BAR_INDETERMINATE {
-            (*s).progress_bar.progress = p;
-        }
+pub fn screen_set_progress_bar(s: &mut screen, pbs: progress_bar_state, p: i32) {
+    s.progress_bar.state = pbs;
+    if p >= 0 && pbs != progress_bar_state::PROGRESS_BAR_INDETERMINATE {
+        s.progress_bar.progress = p;
     }
 }
 
 /// Resize screen with options.
-pub unsafe fn screen_resize_cursor(
-    s: *mut screen,
+pub fn screen_resize_cursor(
+    s: &mut screen,
     sx: u32,
     sy: u32,
-    mut reflow: i32,
-    eat_empty: i32,
-    cursor: i32,
+    mut reflow: bool,
+    eat_empty: bool,
+    cursor: bool,
 ) {
     let __func__ = "screen_resize_cursor";
-    unsafe {
-        let mut cx = (*s).cx;
-        let mut cy = (*screen_grid(s)).hsize + (*s).cy;
+    let mut cx = s.cx;
+    let mut cy = s.grid().hsize + s.cy;
 
-        if !(*s).write_list.is_null() {
-            screen_write_free_list(s);
-        }
+    if !s.write_list.is_null() {
+        // SAFETY: `write_list` is the list that `screen_write_make_list` made for this screen
+        // (nothing else sets it). It is freed here and made again below for the new size, and
+        // nothing reads it between the two.
+        unsafe { screen_write_free_list(s) };
+    }
 
-        log_debug!(
-            "{}: new size {}{}, now {}x{} (cursor {},{} = {},{})",
-            __func__,
-            sx,
-            sy,
-            screen_size_x(s),
-            screen_size_y(s),
-            (*s).cx,
-            (*s).cy,
-            cx,
-            cy,
-        );
+    log_debug!(
+        "{}: new size {}{}, now {}x{} (cursor {},{} = {},{})",
+        __func__,
+        sx,
+        sy,
+        s.grid().sx,
+        s.grid().sy,
+        s.cx,
+        s.cy,
+        cx,
+        cy,
+    );
 
-        let sx = if sx < 1 { 1 } else { sx };
-        let sy = if sy < 1 { 1 } else { sy };
+    let sx = if sx < 1 { 1 } else { sx };
+    let sy = if sy < 1 { 1 } else { sy };
 
-        if sx != screen_size_x(s) {
-            (*screen_grid(s)).sx = sx;
-            screen_reset_tabs(s);
-        } else {
-            reflow = 0;
-        }
+    if sx != s.grid().sx {
+        s.grid_mut().sx = sx;
+        screen_reset_tabs(s);
+    } else {
+        reflow = false;
+    }
 
-        if sy != screen_size_y(s) {
-            screen_resize_y(s, sy, eat_empty, &mut cy);
-        }
+    if sy != s.grid().sy {
+        screen_resize_y(s, sy, eat_empty, &mut cy);
+    }
 
-        #[cfg(feature = "sixel")]
-        crate::image_::image_free_all(&mut (*s).images);
+    #[cfg(feature = "sixel")]
+    crate::image_::image_free_all(&mut s.images);
 
-        if reflow != 0 {
-            screen_reflow(s, sx, &mut cx, &mut cy, cursor);
-        }
+    if reflow {
+        screen_reflow(s, sx, &mut cx, &mut cy, cursor);
+    }
 
-        if cy >= (*screen_grid(s)).hsize {
-            (*s).cx = cx;
-            (*s).cy = cy - (*screen_grid(s)).hsize;
-        } else {
-            (*s).cx = 0;
-            (*s).cy = 0;
-        }
+    if cy >= s.grid().hsize {
+        s.cx = cx;
+        s.cy = cy - s.grid().hsize;
+    } else {
+        s.cx = 0;
+        s.cy = 0;
+    }
 
-        log_debug!(
-            "{}: cursor finished at {},{} = {},{}",
-            __func__,
-            (*s).cx,
-            (*s).cy,
-            cx,
-            cy,
-        );
+    log_debug!(
+        "{}: cursor finished at {},{} = {},{}",
+        __func__,
+        s.cx,
+        s.cy,
+        cx,
+        cy,
+    );
 
-        if !(*s).write_list.is_null() {
-            screen_write_make_list(s);
-        }
+    if !s.write_list.is_null() {
+        // SAFETY: as above: the list is made for the new size of this screen.
+        unsafe { screen_write_make_list(s) };
     }
 }
 
 /// Resize screen.
-pub unsafe fn screen_resize(s: *mut screen, sx: u32, sy: u32, reflow: i32) {
-    unsafe {
-        screen_resize_cursor(s, sx, sy, reflow, 1, 1);
-    }
+pub fn screen_resize(s: &mut screen, sx: u32, sy: u32, reflow: bool) {
+    screen_resize_cursor(s, sx, sy, reflow, true, true);
 }
 
 /// Resize screen vertically.
-unsafe fn screen_resize_y(s: *mut screen, sy: u32, eat_empty: i32, cy: *mut u32) {
-    unsafe {
-        let gd = screen_grid(s);
+fn screen_resize_y(s: &mut screen, sy: u32, eat_empty: bool, cy: &mut u32) {
+    if sy == 0 {
+        fatalx("zero size");
+    }
+    let scy = s.cy;
+    let gd = s.grid_mut();
+    let oldy = gd.sy;
 
-        if sy == 0 {
-            fatalx("zero size");
-        }
-        let oldy = screen_size_y(s);
+    // When resizing:
+    //
+    // If the height is decreasing, delete lines from the bottom until
+    // hitting the cursor, then push lines from the top into the history.
+    //
+    // When increasing, pull as many lines as possible from scrolled
+    // history (not explicitly cleared from view) to the top, then fill the
+    // remaining with blanks at the bottom.
 
-        // When resizing:
-        //
-        // If the height is decreasing, delete lines from the bottom until
-        // hitting the cursor, then push lines from the top into the history.
-        //
-        // When increasing, pull as many lines as possible from scrolled
-        // history (not explicitly cleared from view) to the top, then fill the
-        // remaining with blanks at the bottom.
+    // Size decreasing
+    if sy < oldy {
+        let mut needed = oldy - sy;
 
-        // Size decreasing
-        if sy < oldy {
-            let mut needed = oldy - sy;
-
-            // Delete as many lines as possible from the bottom
-            if eat_empty != 0 {
-                let mut available = oldy - 1 - (*s).cy;
-                if available > 0 {
-                    if available > needed {
-                        available = needed;
-                    }
-                    grid_view_delete_lines(&mut *gd, oldy - available, available, 8);
-                }
-                needed -= available;
-            }
-
-            // Now just increase the history size, if possible, to take
-            // over the lines which are left. If history is off, delete
-            // lines from the top.
-            let mut available = (*s).cy;
-            if (*gd).flags & GRID_HISTORY != 0 {
-                (*gd).hscrolled += needed;
-                (*gd).hsize += needed;
-            } else if needed > 0 && available > 0 {
+        // Delete as many lines as possible from the bottom
+        if eat_empty {
+            let mut available = oldy - 1 - scy;
+            if available > 0 {
                 if available > needed {
                     available = needed;
                 }
-                grid_view_delete_lines(&mut *gd, 0, available, 8);
-                *cy -= available;
-            }
-        }
-
-        // Resize line array
-        let hsize = (*gd).hsize;
-        grid_adjust_lines(&mut *gd, hsize + sy);
-
-        // Size increasing
-        if sy > oldy {
-            let mut needed = sy - oldy;
-
-            // Try to pull as much as possible out of scrolled history, if
-            // it is enabled.
-            let mut available = (*gd).hscrolled;
-            if (*gd).flags & GRID_HISTORY != 0 && available > 0 {
-                if available > needed {
-                    available = needed;
-                }
-                (*gd).hscrolled -= available;
-                (*gd).hsize -= available;
-                // The lines of the history that the screen takes back are not new lines.
-                let hsize = (*gd).hsize;
-                grid_adjust_lines(&mut *gd, hsize + sy);
-            } else {
-                available = 0;
+                grid_view_delete_lines(gd, oldy - available, available, 8);
             }
             needed -= available;
-
-            // Then fill the rest in with blanks
-            for i in ((*gd).hsize + sy - needed)..((*gd).hsize + sy) {
-                grid_empty_line(&mut *gd, i, 8);
-            }
         }
 
-        // Set the new size, and reset the scroll region
-        (*gd).sy = sy;
-        (*s).rupper = 0;
-        (*s).rlower = screen_size_y(s) - 1;
+        // Now just increase the history size, if possible, to take
+        // over the lines which are left. If history is off, delete
+        // lines from the top.
+        let mut available = scy;
+        if gd.flags & GRID_HISTORY != 0 {
+            gd.hscrolled += needed;
+            gd.hsize += needed;
+        } else if needed > 0 && available > 0 {
+            if available > needed {
+                available = needed;
+            }
+            grid_view_delete_lines(gd, 0, available, 8);
+            *cy -= available;
+        }
     }
+
+    // Resize line array
+    let hsize = gd.hsize;
+    grid_adjust_lines(gd, hsize + sy);
+
+    // Size increasing
+    if sy > oldy {
+        let mut needed = sy - oldy;
+
+        // Try to pull as much as possible out of scrolled history, if
+        // it is enabled.
+        let mut available = gd.hscrolled;
+        if gd.flags & GRID_HISTORY != 0 && available > 0 {
+            if available > needed {
+                available = needed;
+            }
+            gd.hscrolled -= available;
+            gd.hsize -= available;
+            // The lines of the history that the screen takes back are not new lines.
+            let hsize = gd.hsize;
+            grid_adjust_lines(gd, hsize + sy);
+        } else {
+            available = 0;
+        }
+        needed -= available;
+
+        // Then fill the rest in with blanks
+        for i in (gd.hsize + sy - needed)..(gd.hsize + sy) {
+            grid_empty_line(gd, i, 8);
+        }
+    }
+
+    // Set the new size, and reset the scroll region
+    gd.sy = sy;
+    s.rupper = 0;
+    s.rlower = s.grid().sy - 1;
 }
 
 /// Set selection.
-pub unsafe fn screen_set_selection(
-    s: *mut screen,
+pub fn screen_set_selection(
+    s: &mut screen,
     sx: u32,
     sy: u32,
     ex: u32,
@@ -568,436 +553,367 @@ pub unsafe fn screen_set_selection(
     rectangle: u32,
     clipx: u32,
     modekeys: modekey,
-    gc: *mut grid_cell,
+    gc: &grid_cell,
 ) {
-    unsafe {
-        let new = screen_sel {
-            hidden: 0,
-            rectangle: rectangle as i32,
-            modekeys,
-            sx,
-            sy,
-            ex,
-            ey,
-            clipx,
-            cell: *gc,
-        };
-        match (*s).sel.as_deref_mut() {
-            Some(sel) => *sel = new,
-            None => (*s).sel = Some(Box::new(new)),
-        }
+    let new = screen_sel {
+        hidden: 0,
+        rectangle: rectangle as i32,
+        modekeys,
+        sx,
+        sy,
+        ex,
+        ey,
+        clipx,
+        cell: *gc,
+    };
+    match s.sel.as_deref_mut() {
+        Some(sel) => *sel = new,
+        None => s.sel = Some(Box::new(new)),
     }
 }
 
 /// Clear selection.
-pub unsafe fn screen_clear_selection(s: *mut screen) {
-    unsafe {
-        (*s).sel = None;
-    }
+pub fn screen_clear_selection(s: &mut screen) {
+    s.sel = None;
 }
 
 /// Hide selection.
-pub unsafe fn screen_hide_selection(s: *mut screen) {
-    unsafe {
-        if let Some(sel) = (*s).sel.as_deref_mut() {
-            sel.hidden = 1;
-        }
+pub fn screen_hide_selection(s: &mut screen) {
+    if let Some(sel) = s.sel.as_deref_mut() {
+        sel.hidden = 1;
     }
 }
 
 /// Check if cell in selection.
-pub unsafe fn screen_check_selection(s: *mut screen, px: u32, py: u32) -> c_int {
-    unsafe {
-        let sel: *const screen_sel = (*s).sel.as_deref().map_or(null(), |sel| sel);
-        let xx: u32;
+pub fn screen_check_selection(s: &screen, px: u32, py: u32) -> bool {
+    let xx: u32;
 
-        if sel.is_null() || (*sel).hidden != 0 {
-            return 0;
-        }
-        if px < (*sel).clipx {
-            return 0;
-        }
+    let Some(sel) = s.sel.as_deref() else {
+        return false;
+    };
+    if sel.hidden != 0 {
+        return false;
+    }
+    if px < sel.clipx {
+        return false;
+    }
 
-        if (*sel).rectangle != 0 {
-            match (*sel).sy.cmp(&(*sel).ey) {
-                cmp::Ordering::Less => {
-                    // start line < end line -- downward selection.
-                    if py < (*sel).sy || py > (*sel).ey {
-                        return 0;
-                    }
-                }
-                cmp::Ordering::Greater => {
-                    // start line > end line -- upward selection.
-                    if py > (*sel).sy || py < (*sel).ey {
-                        return 0;
-                    }
-                }
-                cmp::Ordering::Equal => {
-                    // starting line == ending line.
-                    if py != (*sel).sy {
-                        return 0;
-                    }
+    if sel.rectangle != 0 {
+        match sel.sy.cmp(&sel.ey) {
+            cmp::Ordering::Less => {
+                // start line < end line -- downward selection.
+                if py < sel.sy || py > sel.ey {
+                    return false;
                 }
             }
+            cmp::Ordering::Greater => {
+                // start line > end line -- upward selection.
+                if py > sel.sy || py < sel.ey {
+                    return false;
+                }
+            }
+            cmp::Ordering::Equal => {
+                // starting line == ending line.
+                if py != sel.sy {
+                    return false;
+                }
+            }
+        }
 
-            // Need to include the selection start row, but not the cursor
-            // row, which means the selection changes depending on which
-            // one is on the left.
-            if (*sel).ex < (*sel).sx {
-                // Cursor (ex) is on the left.
-                if px < (*sel).ex {
-                    return 0;
-                }
+        // Need to include the selection start row, but not the cursor
+        // row, which means the selection changes depending on which
+        // one is on the left.
+        if sel.ex < sel.sx {
+            // Cursor (ex) is on the left.
+            if px < sel.ex {
+                return false;
+            }
 
-                if px > (*sel).sx {
-                    return 0;
-                }
-            } else {
-                // Selection start (sx) is on the left.
-                if px < (*sel).sx {
-                    return 0;
-                }
-
-                if px > (*sel).ex {
-                    return 0;
-                }
+            if px > sel.sx {
+                return false;
             }
         } else {
-            // Like emacs, keep the top-left-most character, and drop the
-            // bottom-right-most, regardless of copy direction.
-            match (*sel).sy.cmp(&((*sel).ey)) {
-                cmp::Ordering::Less => {
-                    // starting line < ending line -- downward selection.
-                    if py < (*sel).sy || py > (*sel).ey {
-                        return 0;
-                    }
+            // Selection start (sx) is on the left.
+            if px < sel.sx {
+                return false;
+            }
 
-                    if py == (*sel).sy && px < (*sel).sx {
-                        return 0;
-                    }
-
-                    if (*sel).modekeys == modekey::MODEKEY_EMACS {
-                        xx = if (*sel).ex == 0 { 0 } else { (*sel).ex - 1 };
-                    } else {
-                        xx = (*sel).ex;
-                    }
-                    if py == (*sel).ey && px > xx {
-                        return 0;
-                    }
+            if px > sel.ex {
+                return false;
+            }
+        }
+    } else {
+        // Like emacs, keep the top-left-most character, and drop the
+        // bottom-right-most, regardless of copy direction.
+        match sel.sy.cmp(&(sel.ey)) {
+            cmp::Ordering::Less => {
+                // starting line < ending line -- downward selection.
+                if py < sel.sy || py > sel.ey {
+                    return false;
                 }
-                cmp::Ordering::Greater => {
-                    // starting line > ending line -- upward selection.
-                    if py > (*sel).sy || py < (*sel).ey {
-                        return 0;
-                    }
 
-                    if py == (*sel).ey && px < (*sel).ex {
-                        return 0;
-                    }
-
-                    if (*sel).modekeys == modekey::MODEKEY_EMACS {
-                        // C u_int: wraps when sx is 0 (the test below then returns).
-                        xx = (*sel).sx.wrapping_sub(1);
-                    } else {
-                        xx = (*sel).sx;
-                    }
-                    if py == (*sel).sy && ((*sel).sx == 0 || px > xx) {
-                        return 0;
-                    }
+                if py == sel.sy && px < sel.sx {
+                    return false;
                 }
-                cmp::Ordering::Equal => {
-                    // starting line == ending line.
-                    if py != (*sel).sy {
-                        return 0;
-                    }
 
-                    if (*sel).ex < (*sel).sx {
-                        // cursor (ex) is on the left
-                        if (*sel).modekeys == modekey::MODEKEY_EMACS {
-                            xx = (*sel).sx - 1;
-                        } else {
-                            xx = (*sel).sx;
-                        }
-                        if px > xx || px < (*sel).ex {
-                            return 0;
-                        }
+                if sel.modekeys == modekey::MODEKEY_EMACS {
+                    xx = if sel.ex == 0 { 0 } else { sel.ex - 1 };
+                } else {
+                    xx = sel.ex;
+                }
+                if py == sel.ey && px > xx {
+                    return false;
+                }
+            }
+            cmp::Ordering::Greater => {
+                // starting line > ending line -- upward selection.
+                if py > sel.sy || py < sel.ey {
+                    return false;
+                }
+
+                if py == sel.ey && px < sel.ex {
+                    return false;
+                }
+
+                if sel.modekeys == modekey::MODEKEY_EMACS {
+                    // C u_int: wraps when sx is 0 (the test below then returns).
+                    xx = sel.sx.wrapping_sub(1);
+                } else {
+                    xx = sel.sx;
+                }
+                if py == sel.sy && (sel.sx == 0 || px > xx) {
+                    return false;
+                }
+            }
+            cmp::Ordering::Equal => {
+                // starting line == ending line.
+                if py != sel.sy {
+                    return false;
+                }
+
+                if sel.ex < sel.sx {
+                    // cursor (ex) is on the left
+                    if sel.modekeys == modekey::MODEKEY_EMACS {
+                        xx = sel.sx - 1;
                     } else {
-                        // selection start (sx) is on the left
-                        if (*sel).modekeys == modekey::MODEKEY_EMACS {
-                            xx = if (*sel).ex == 0 { 0 } else { (*sel).ex - 1 };
-                        } else {
-                            xx = (*sel).ex;
-                        }
-                        if px < (*sel).sx || px > xx {
-                            return 0;
-                        }
+                        xx = sel.sx;
+                    }
+                    if px > xx || px < sel.ex {
+                        return false;
+                    }
+                } else {
+                    // selection start (sx) is on the left
+                    if sel.modekeys == modekey::MODEKEY_EMACS {
+                        xx = if sel.ex == 0 { 0 } else { sel.ex - 1 };
+                    } else {
+                        xx = sel.ex;
+                    }
+                    if px < sel.sx || px > xx {
+                        return false;
                     }
                 }
             }
         }
-
-        1
     }
+
+    true
 }
 
 /// Get selected grid cell.
-pub unsafe fn screen_select_cell(
-    s: *mut screen,
-    dst: *mut grid_cell,
-    src: *const grid_cell,
-) -> bool {
-    unsafe {
-        let Some(sel) = (*s).sel.as_deref() else {
-            return false;
-        };
-        if sel.hidden != 0 {
-            return false;
-        }
-
-        memcpy__(dst, &raw const sel.cell);
-        if COLOUR_DEFAULT((*dst).fg) {
-            (*dst).fg = (*src).fg;
-        }
-        if COLOUR_DEFAULT((*dst).bg) {
-            (*dst).bg = (*src).bg;
-        }
-        utf8_copy(&mut (*dst).data, &(*src).data);
-        (*dst).flags = (*src).flags;
-
-        if (*dst).attr.intersects(grid_attr::GRID_ATTR_NOATTR) {
-            (*dst).attr |= (*src).attr & grid_attr::GRID_ATTR_CHARSET;
-        } else {
-            (*dst).attr |= (*src).attr;
-        }
-        true
+pub fn screen_select_cell(s: &screen, dst: &mut grid_cell, src: &grid_cell) -> bool {
+    let Some(sel) = s.sel.as_deref() else {
+        return false;
+    };
+    if sel.hidden != 0 {
+        return false;
     }
+
+    *dst = sel.cell;
+    if COLOUR_DEFAULT(dst.fg) {
+        dst.fg = src.fg;
+    }
+    if COLOUR_DEFAULT(dst.bg) {
+        dst.bg = src.bg;
+    }
+    utf8_copy(&mut dst.data, &src.data);
+    dst.flags = src.flags;
+
+    if dst.attr.intersects(grid_attr::GRID_ATTR_NOATTR) {
+        dst.attr |= src.attr & grid_attr::GRID_ATTR_CHARSET;
+    } else {
+        dst.attr |= src.attr;
+    }
+    true
 }
 
 /// Reflow wrapped lines.
-unsafe fn screen_reflow(s: *mut screen, new_x: u32, cx: *mut u32, cy: *mut u32, cursor: i32) {
-    unsafe {
-        let mut wx: u32 = 0;
-        let mut wy: u32 = 0;
+fn screen_reflow(s: &mut screen, new_x: u32, cx: &mut u32, cy: &mut u32, cursor: bool) {
+    let mut wx: u32 = 0;
+    let mut wy: u32 = 0;
 
-        if cursor != 0 {
-            (wx, wy) = grid_wrap_position(&*screen_grid(s), *cx, *cy);
-            log_debug!(
-                "{}: cursor {},{} is {},{}",
-                "screen_reflow",
-                *cx,
-                *cy,
-                wx,
-                wy,
-            );
-        }
+    if cursor {
+        (wx, wy) = grid_wrap_position(s.grid(), *cx, *cy);
+        log_debug!(
+            "{}: cursor {},{} is {},{}",
+            "screen_reflow",
+            *cx,
+            *cy,
+            wx,
+            wy,
+        );
+    }
 
-        grid_reflow(&mut *screen_grid(s), new_x);
+    grid_reflow(s.grid_mut(), new_x);
 
-        if cursor != 0 {
-            (*cx, *cy) = grid_unwrap_position(&*screen_grid(s), wx, wy);
-            log_debug!("{}: new cursor is {},{}", "screen_reflow", *cx, *cy);
-        } else {
-            *cx = 0;
-            *cy = (*screen_grid(s)).hsize;
-        }
+    if cursor {
+        (*cx, *cy) = grid_unwrap_position(s.grid(), wx, wy);
+        log_debug!("{}: new cursor is {},{}", "screen_reflow", *cx, *cy);
+    } else {
+        *cx = 0;
+        *cy = s.grid().hsize;
     }
 }
 
 /// Enter alternative screen mode. A copy of the visible screen is saved and the
 /// history is not updated.
-pub unsafe fn screen_alternate_on(s: *mut screen, gc: *mut grid_cell, cursor: i32) -> bool {
-    unsafe {
-        if SCREEN_IS_ALTERNATE(s) {
-            return false;
-        }
-        let sx = screen_size_x(s);
-        let sy = screen_size_y(s);
-
-        let mut saved = grid_create(sx, sy, 0);
-        let hsize = screen_hsize(s);
-        grid_duplicate_lines(&mut saved, 0, &*screen_grid(s), hsize, sy);
-        (*s).saved_grid = Some(saved);
-        if cursor != 0 {
-            (*s).saved_cx = (*s).cx;
-            (*s).saved_cy = (*s).cy;
-        }
-        memcpy__(&raw mut (*s).saved_cell, gc);
-
-        #[cfg(feature = "sixel")]
-        crate::image_::image_concat(&mut (*s).saved_images, &mut (*s).images);
-
-        grid_view_clear(&mut *screen_grid(s), 0, 0, sx, sy, 8);
-
-        (*s).saved_flags = (*screen_grid(s)).flags;
-        (*screen_grid(s)).flags &= !GRID_HISTORY;
-
-        true
+pub fn screen_alternate_on(s: &mut screen, gc: &grid_cell, cursor: bool) -> bool {
+    if s.saved_grid.is_some() {
+        return false;
     }
+    let sx = s.grid().sx;
+    let sy = s.grid().sy;
+
+    let mut saved = grid_create(sx, sy, 0);
+    let hsize = s.grid().hsize;
+    grid_duplicate_lines(&mut saved, 0, s.grid(), hsize, sy);
+    s.saved_grid = Some(saved);
+    if cursor {
+        s.saved_cx = s.cx;
+        s.saved_cy = s.cy;
+    }
+    s.saved_cell = *gc;
+
+    #[cfg(feature = "sixel")]
+    crate::image_::image_concat(&mut s.saved_images, &mut s.images);
+
+    grid_view_clear(s.grid_mut(), 0, 0, sx, sy, 8);
+
+    s.saved_flags = s.grid().flags;
+    s.grid_mut().flags &= !GRID_HISTORY;
+
+    true
 }
 
-/// Exit alternate screen mode and restore the copied grid.
-pub unsafe fn screen_alternate_off(s: *mut screen, gc: *mut grid_cell, cursor: i32) -> bool {
-    unsafe {
-        let sx = screen_size_x(s);
-        let sy = screen_size_y(s);
+/// Exit alternate screen mode and restore the copied grid. The saved cell goes to `gc` if there
+/// is one.
+pub fn screen_alternate_off(s: &mut screen, gc: Option<&mut grid_cell>, cursor: bool) -> bool {
+    let sx = s.grid().sx;
+    let sy = s.grid().sy;
 
-        // If the current size is different, temporarily resize to the old size
-        // before copying back.
-        if let Some(saved) = (*s).saved_grid.as_deref() {
-            let (saved_sx, saved_sy) = (saved.sx, saved.sy);
-            screen_resize(s, saved_sx, saved_sy, 0);
-        }
-
-        // Restore the cursor position and cell. This happens even if not
-        // currently in the alternate screen.
-        if cursor != 0 && (*s).saved_cx != u32::MAX && (*s).saved_cy != u32::MAX {
-            (*s).cx = (*s).saved_cx;
-            (*s).cy = (*s).saved_cy;
-            if !gc.is_null() {
-                memcpy__(gc, &raw const (*s).saved_cell);
-            }
-        }
-
-        // If not in the alternate screen, do nothing more.
-        if !SCREEN_IS_ALTERNATE(s) {
-            if (*s).cx > screen_size_x(s) - 1 {
-                (*s).cx = screen_size_x(s) - 1;
-            }
-            if (*s).cy > screen_size_y(s) - 1 {
-                (*s).cy = screen_size_y(s) - 1;
-            }
-            return false;
-        }
-
-        // Restore the saved grid.
-        let hsize = screen_hsize(s);
-        // The screen is in the alternate screen here, so it has a saved grid.
-        let Some(saved) = (*s).saved_grid.as_deref() else {
-            return false;
-        };
-        grid_duplicate_lines(&mut *screen_grid(s), hsize, saved, 0, saved.sy);
-
-        // Turn history back on (so resize can use it) and then resize back to
-        // the current size.
-        if (*s).saved_flags & GRID_HISTORY != 0 {
-            (*screen_grid(s)).flags |= GRID_HISTORY;
-        }
-        screen_resize(s, sx, sy, 1);
-
-        if let Some(saved) = (*s).saved_grid.take() {
-            grid_destroy(saved);
-        }
-
-        #[cfg(feature = "sixel")]
-        {
-            crate::image_::image_free_all(&mut (*s).images);
-            crate::image_::image_concat(&mut (*s).images, &mut (*s).saved_images);
-        }
-
-        if (*s).cx > screen_size_x(s) - 1 {
-            (*s).cx = screen_size_x(s) - 1;
-        }
-        if (*s).cy > screen_size_y(s) - 1 {
-            (*s).cy = screen_size_y(s) - 1;
-        }
-
-        true
+    // If the current size is different, temporarily resize to the old size
+    // before copying back.
+    if let Some(saved) = s.saved_grid.as_deref() {
+        let (saved_sx, saved_sy) = (saved.sx, saved.sy);
+        screen_resize(s, saved_sx, saved_sy, false);
     }
+
+    // Restore the cursor position and cell. This happens even if not
+    // currently in the alternate screen.
+    if cursor && s.saved_cx != u32::MAX && s.saved_cy != u32::MAX {
+        s.cx = s.saved_cx;
+        s.cy = s.saved_cy;
+        if let Some(gc) = gc {
+            *gc = s.saved_cell;
+        }
+    }
+
+    // If not in the alternate screen, do nothing more.
+    if s.saved_grid.is_none() {
+        if s.cx > s.grid().sx - 1 {
+            s.cx = s.grid().sx - 1;
+        }
+        if s.cy > s.grid().sy - 1 {
+            s.cy = s.grid().sy - 1;
+        }
+        return false;
+    }
+
+    // Restore the saved grid.
+    let hsize = s.grid().hsize;
+    // The screen is in the alternate screen here, so it has a saved grid.
+    let (Some(gd), Some(saved)) = (s.grid.as_deref_mut(), s.saved_grid.as_deref()) else {
+        return false;
+    };
+    grid_duplicate_lines(gd, hsize, saved, 0, saved.sy);
+
+    // Turn history back on (so resize can use it) and then resize back to
+    // the current size.
+    if s.saved_flags & GRID_HISTORY != 0 {
+        gd.flags |= GRID_HISTORY;
+    }
+    screen_resize(s, sx, sy, true);
+
+    if let Some(saved) = s.saved_grid.take() {
+        grid_destroy(saved);
+    }
+
+    #[cfg(feature = "sixel")]
+    {
+        crate::image_::image_free_all(&mut s.images);
+        crate::image_::image_concat(&mut s.images, &mut s.saved_images);
+    }
+
+    if s.cx > s.grid().sx - 1 {
+        s.cx = s.grid().sx - 1;
+    }
+    if s.cy > s.grid().sy - 1 {
+        s.cy = s.grid().sy - 1;
+    }
+
+    true
 }
 
 /// Get mode as a string.
-pub unsafe fn screen_mode_to_string(mode: mode_flag) -> *const u8 {
-    const TMP_LEN: usize = 1024;
-    static mut TMP: [MaybeUninit<u8>; 1024] = [MaybeUninit::uninit(); 1024];
-
-    unsafe {
-        if mode == mode_flag::empty() {
-            return c!("NONE");
-        }
-        if mode.is_all() {
-            return c!("ALL");
-        }
-
-        *TMP[0].as_mut_ptr().cast() = 0i8;
-
-        if mode.intersects(mode_flag::MODE_CURSOR) {
-            strlcat(addr_of_mut!(TMP).cast(), c!("CURSOR,"), TMP_LEN);
-        }
-        if mode.intersects(mode_flag::MODE_INSERT) {
-            strlcat(addr_of_mut!(TMP).cast(), c!("INSERT,"), TMP_LEN);
-        }
-        if mode.intersects(mode_flag::MODE_KCURSOR) {
-            strlcat(addr_of_mut!(TMP).cast(), c!("KCURSOR,"), TMP_LEN);
-        }
-        if mode.intersects(mode_flag::MODE_KKEYPAD) {
-            strlcat(addr_of_mut!(TMP).cast(), c!("KKEYPAD,"), TMP_LEN);
-        }
-        if mode.intersects(mode_flag::MODE_WRAP) {
-            strlcat(addr_of_mut!(TMP).cast(), c!("WRAP,"), TMP_LEN);
-        }
-        if mode.intersects(mode_flag::MODE_MOUSE_STANDARD) {
-            strlcat(addr_of_mut!(TMP).cast(), c!("MOUSE_STANDARD,"), TMP_LEN);
-        }
-        if mode.intersects(mode_flag::MODE_MOUSE_BUTTON) {
-            strlcat(addr_of_mut!(TMP).cast(), c!("MOUSE_BUTTON,"), TMP_LEN);
-        }
-        if mode.intersects(mode_flag::MODE_CURSOR_BLINKING) {
-            strlcat(addr_of_mut!(TMP).cast(), c!("CURSOR_BLINKING,"), TMP_LEN);
-        }
-        if mode.intersects(mode_flag::MODE_CURSOR_VERY_VISIBLE) {
-            strlcat(
-                addr_of_mut!(TMP).cast(),
-                c!("CURSOR_VERY_VISIBLE,"),
-                TMP_LEN,
-            );
-        }
-        if mode.intersects(mode_flag::MODE_CURSOR_BLINKING_SET) {
-            strlcat(
-                addr_of_mut!(TMP).cast(),
-                c!("CURSOR_BLINKING_SET,"),
-                TMP_LEN,
-            );
-        }
-        if mode.intersects(mode_flag::MODE_MOUSE_UTF8) {
-            strlcat(addr_of_mut!(TMP).cast(), c!("MOUSE_UTF8,"), TMP_LEN);
-        }
-        if mode.intersects(mode_flag::MODE_MOUSE_SGR) {
-            strlcat(addr_of_mut!(TMP).cast(), c!("MOUSE_SGR,"), TMP_LEN);
-        }
-        if mode.intersects(mode_flag::MODE_BRACKETPASTE) {
-            strlcat(addr_of_mut!(TMP).cast(), c!("BRACKETPASTE,"), TMP_LEN);
-        }
-        if mode.intersects(mode_flag::MODE_FOCUSON) {
-            strlcat(addr_of_mut!(TMP).cast(), c!("FOCUSON,"), TMP_LEN);
-        }
-        if mode.intersects(mode_flag::MODE_MOUSE_ALL) {
-            strlcat(addr_of_mut!(TMP).cast(), c!("MOUSE_ALL,"), TMP_LEN);
-        }
-        if mode.intersects(mode_flag::MODE_ORIGIN) {
-            strlcat(addr_of_mut!(TMP).cast(), c!("ORIGIN,"), TMP_LEN);
-        }
-        if mode.intersects(mode_flag::MODE_CRLF) {
-            strlcat(addr_of_mut!(TMP).cast(), c!("CRLF,"), TMP_LEN);
-        }
-        if mode.intersects(mode_flag::MODE_KEYS_EXTENDED) {
-            strlcat(addr_of_mut!(TMP).cast(), c!("KEYS_EXTENDED,"), TMP_LEN);
-        }
-        if mode.intersects(mode_flag::MODE_KEYS_EXTENDED_2) {
-            strlcat(addr_of_mut!(TMP).cast(), c!("KEYS_EXTENDED_2,"), TMP_LEN);
-        }
-        if mode.intersects(mode_flag::MODE_THEME_UPDATES) {
-            strlcat(addr_of_mut!(TMP).cast(), c!("THEME_UPDATES,"), TMP_LEN);
-        }
-        if mode.intersects(mode_flag::MODE_SYNC) {
-            strlcat(addr_of_mut!(TMP).cast(), c!("SYNC,"), TMP_LEN);
-        }
-
-        let len = strlen(addr_of!(TMP).cast());
-        if len > 0 {
-            *TMP[len - 1].as_mut_ptr().cast() = 0i8;
-        }
-        &raw mut TMP as *mut u8
+pub fn screen_mode_to_string(mode: mode_flag) -> String {
+    if mode == mode_flag::empty() {
+        return "NONE".to_string();
     }
+    if mode.is_all() {
+        return "ALL".to_string();
+    }
+
+    // The names of the flags, in the order of the C table. (Each name has its comma in C, and the
+    // last comma goes: the names are joined. The names are far under the 1024 bytes of C.)
+    const NAMES: [(mode_flag, &str); 21] = [
+        (mode_flag::MODE_CURSOR, "CURSOR"),
+        (mode_flag::MODE_INSERT, "INSERT"),
+        (mode_flag::MODE_KCURSOR, "KCURSOR"),
+        (mode_flag::MODE_KKEYPAD, "KKEYPAD"),
+        (mode_flag::MODE_WRAP, "WRAP"),
+        (mode_flag::MODE_MOUSE_STANDARD, "MOUSE_STANDARD"),
+        (mode_flag::MODE_MOUSE_BUTTON, "MOUSE_BUTTON"),
+        (mode_flag::MODE_CURSOR_BLINKING, "CURSOR_BLINKING"),
+        (mode_flag::MODE_CURSOR_VERY_VISIBLE, "CURSOR_VERY_VISIBLE"),
+        (mode_flag::MODE_CURSOR_BLINKING_SET, "CURSOR_BLINKING_SET"),
+        (mode_flag::MODE_MOUSE_UTF8, "MOUSE_UTF8"),
+        (mode_flag::MODE_MOUSE_SGR, "MOUSE_SGR"),
+        (mode_flag::MODE_BRACKETPASTE, "BRACKETPASTE"),
+        (mode_flag::MODE_FOCUSON, "FOCUSON"),
+        (mode_flag::MODE_MOUSE_ALL, "MOUSE_ALL"),
+        (mode_flag::MODE_ORIGIN, "ORIGIN"),
+        (mode_flag::MODE_CRLF, "CRLF"),
+        (mode_flag::MODE_KEYS_EXTENDED, "KEYS_EXTENDED"),
+        (mode_flag::MODE_KEYS_EXTENDED_2, "KEYS_EXTENDED_2"),
+        (mode_flag::MODE_THEME_UPDATES, "THEME_UPDATES"),
+        (mode_flag::MODE_SYNC, "SYNC"),
+    ];
+
+    NAMES
+        .iter()
+        .filter(|(flag, _)| mode.intersects(*flag))
+        .map(|&(_, name)| name)
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 #[cfg(test)]
@@ -1054,39 +970,13 @@ mod tests {
         assert!(screen_set_title(&mut s, b"t", false));
         assert!(screen_set_path(&mut s, b"/p", false));
         screen_push_title(&mut s);
-        let mut gc = GRID_DEFAULT_CELL;
-        // SAFETY: `s` is a screen, and `gc` is a grid cell.
-        unsafe {
-            screen_set_selection(
-                &raw mut s,
-                1,
-                2,
-                3,
-                4,
-                1,
-                0,
-                modekey::MODEKEY_VI,
-                &raw mut gc,
-            );
-        }
+        let gc = GRID_DEFAULT_CELL;
+        screen_set_selection(&mut s, 1, 2, 3, 4, 1, 0, modekey::MODEKEY_VI, &gc);
         assert!(s.sel.is_some());
-        // SAFETY: `s` is a screen.
-        unsafe { screen_hide_selection(&raw mut s) };
+        screen_hide_selection(&mut s);
         assert_eq!(s.sel.as_ref().map(|sel| sel.hidden), Some(1));
-        // SAFETY: `s` is a screen. A new selection shows the selection again.
-        unsafe {
-            screen_set_selection(
-                &raw mut s,
-                5,
-                6,
-                7,
-                8,
-                0,
-                0,
-                modekey::MODEKEY_VI,
-                &raw mut gc,
-            );
-        }
+        // A new selection shows the selection again.
+        screen_set_selection(&mut s, 5, 6, 7, 8, 0, 0, modekey::MODEKEY_VI, &gc);
         let sel = s.sel.as_ref().unwrap();
         assert_eq!(
             (sel.hidden, sel.rectangle, sel.sx, sel.sy, sel.ex, sel.ey),
@@ -1099,6 +989,128 @@ mod tests {
         assert_eq!(s.title(), b"");
         screen_free(&mut s);
         drop(s);
+    }
+
+    /// The columns of row `py` (0 to 9) that are in the selection of `s`, as a string.
+    fn selected_columns(s: &screen, py: u32) -> String {
+        (0..10)
+            .map(|px| {
+                if screen_check_selection(s, px, py) {
+                    'x'
+                } else {
+                    '.'
+                }
+            })
+            .collect()
+    }
+
+    fn selection_screen(
+        sx: u32,
+        sy: u32,
+        ex: u32,
+        ey: u32,
+        rectangle: u32,
+        clipx: u32,
+        modekeys: modekey,
+    ) -> screen {
+        // SAFETY: all zero bytes are a screen (see `screen`).
+        let mut s: screen = unsafe { std::mem::zeroed() };
+        screen_set_selection(
+            &mut s,
+            sx,
+            sy,
+            ex,
+            ey,
+            rectangle,
+            clipx,
+            modekeys,
+            &GRID_DEFAULT_CELL,
+        );
+        s
+    }
+
+    // Which cells are in a selection: the top left cell is in and the bottom right is out for emacs
+    // (the end is the cursor), both are in for vi, a rectangle has both columns, a hidden selection
+    // and the cells before clipx are out.
+    #[test]
+    fn the_cells_of_a_selection() {
+        use modekey::{MODEKEY_EMACS as EMACS, MODEKEY_VI as VI};
+
+        // No selection.
+        // SAFETY: all zero bytes are a screen (see `screen`).
+        let none: screen = unsafe { std::mem::zeroed() };
+        assert_eq!(selected_columns(&none, 1), "..........");
+
+        // Downward, from (2,1) to (3,3).
+        let s = selection_screen(2, 1, 3, 3, 0, 0, VI);
+        assert_eq!(selected_columns(&s, 0), "..........");
+        assert_eq!(selected_columns(&s, 1), "..xxxxxxxx");
+        assert_eq!(selected_columns(&s, 2), "xxxxxxxxxx");
+        assert_eq!(selected_columns(&s, 3), "xxxx......");
+        assert_eq!(selected_columns(&s, 4), "..........");
+        let s = selection_screen(2, 1, 3, 3, 0, 0, EMACS);
+        assert_eq!(selected_columns(&s, 3), "xxx.......");
+        // The end at column 0 is a cell too.
+        let s = selection_screen(2, 1, 0, 3, 0, 0, EMACS);
+        assert_eq!(selected_columns(&s, 3), "x.........");
+
+        // Upward, from (2,3) to (4,1).
+        let s = selection_screen(2, 3, 4, 1, 0, 0, VI);
+        assert_eq!(selected_columns(&s, 1), "....xxxxxx");
+        assert_eq!(selected_columns(&s, 2), "xxxxxxxxxx");
+        assert_eq!(selected_columns(&s, 3), "xxx.......");
+        let s = selection_screen(2, 3, 4, 1, 0, 0, EMACS);
+        assert_eq!(selected_columns(&s, 3), "xx........");
+        // The start at column 0 is not a cell for emacs.
+        let s = selection_screen(0, 3, 4, 1, 0, 0, EMACS);
+        assert_eq!(selected_columns(&s, 3), "..........");
+
+        // One line, the end on the right or on the left.
+        for (sx, ex) in [(2, 5), (5, 2)] {
+            let s = selection_screen(sx, 1, ex, 1, 0, 0, VI);
+            assert_eq!(selected_columns(&s, 0), "..........");
+            assert_eq!(selected_columns(&s, 1), "..xxxx....");
+            let s = selection_screen(sx, 1, ex, 1, 0, 0, EMACS);
+            assert_eq!(selected_columns(&s, 1), "..xxx.....");
+        }
+
+        // A rectangle takes the same columns on each line, from either corner.
+        for (sx, ex) in [(2, 5), (5, 2)] {
+            for (sy, ey) in [(1, 3), (3, 1), (2, 2)] {
+                let s = selection_screen(sx, sy, ex, ey, 1, 0, EMACS);
+                assert_eq!(selected_columns(&s, 0), "..........");
+                assert_eq!(selected_columns(&s, 2), "..xxxx....");
+                assert_eq!(selected_columns(&s, 4), "..........");
+            }
+        }
+
+        // The cells before clipx are out, and a hidden selection has no cell.
+        let mut s = selection_screen(0, 1, 9, 1, 0, 4, VI);
+        assert_eq!(selected_columns(&s, 1), "....xxxxxx");
+        screen_hide_selection(&mut s);
+        assert_eq!(selected_columns(&s, 1), "..........");
+        screen_clear_selection(&mut s);
+        assert!(s.sel.is_none());
+    }
+
+    // The cell that a selection gives has the colours of the selection, but a default colour is
+    // the colour of the source cell. The text and the flags are the source's.
+    #[test]
+    fn the_cell_of_a_selection_takes_the_source_text() {
+        let mut s = selection_screen(0, 0, 1, 1, 0, 0, modekey::MODEKEY_VI);
+        let mut src = GRID_DEFAULT_CELL;
+        src.fg = 3;
+        src.bg = 4;
+        src.attr = grid_attr::GRID_ATTR_BRIGHT;
+        let mut dst = GRID_DEFAULT_CELL;
+
+        // The selection has the default colours (8): the source colours stay.
+        assert!(screen_select_cell(&s, &mut dst, &src));
+        assert_eq!((dst.fg, dst.bg), (3, 4));
+        assert!(dst.attr == grid_attr::GRID_ATTR_BRIGHT);
+
+        screen_hide_selection(&mut s);
+        assert!(!screen_select_cell(&s, &mut dst, &src));
     }
 
     // Some code makes a `screen` from zeroed memory, so all zero bytes must be a screen with no
@@ -1123,10 +1135,8 @@ mod tests {
         assert_eq!(s.path(), None);
         assert!(s.path_ptr().is_null());
         // SAFETY: the pointer is a C string that `title_ptr` gives.
-        assert_eq!(
-            unsafe { CStr::from_ptr(s.title_ptr().cast()) }.to_bytes(),
-            b""
-        );
+        let title = unsafe { CStr::from_ptr(s.title_ptr().cast()) }.to_bytes();
+        assert_eq!(title, b"");
 
         assert!(screen_set_title(&mut s, b"a#(b)\0c", true));
         assert_eq!(s.title(), b"a_(b)");
@@ -1140,10 +1150,8 @@ mod tests {
         assert!(!screen_set_path(&mut s, b"\xff", false));
         assert_eq!(s.path(), Some(&b"/tmp/a\\\\b"[..]));
         // SAFETY: the pointer is a C string that `path_ptr` gives.
-        assert_eq!(
-            unsafe { CStr::from_ptr(s.path_ptr().cast()) }.to_bytes(),
-            b"/tmp/a\\\\b"
-        );
+        let path = unsafe { CStr::from_ptr(s.path_ptr().cast()) }.to_bytes();
+        assert_eq!(path, b"/tmp/a\\\\b");
     }
 
     // The stack gives the titles back newest first, keeps ten, and a pop on an empty stack does
@@ -1169,13 +1177,8 @@ mod tests {
         assert_eq!(s.title(), b"t2");
     }
 
-    /// The text of `mode` (it is in a static buffer, so one test uses this function).
     fn mode_text(mode: mode_flag) -> String {
-        // SAFETY: the pointer is a C string in a static buffer, and it is copied at once.
-        unsafe { CStr::from_ptr(screen_mode_to_string(mode).cast()) }
-            .to_str()
-            .unwrap()
-            .to_owned()
+        screen_mode_to_string(mode)
     }
 
     #[test]

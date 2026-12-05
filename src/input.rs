@@ -2023,7 +2023,7 @@ unsafe fn input_csi_dispatch(ictx: *mut input_ctx) -> i32 {
             Ok(input_csi_type::INPUT_CSI_DECSCUSR) => {
                 let n = input_get(ictx, 0, 0, 0);
                 if n != -1 {
-                    screen_set_cursor_style(n as u32, &raw mut (*s).cstyle, &raw mut (*s).mode);
+                    screen_set_cursor_style(n as u32, &mut (*s).cstyle, &mut (*s).mode);
                     if n == 0 {
                         // Go back to default blinking state.
                         screen_write_mode_clear(sctx, mode_flag::MODE_CURSOR_BLINKING_SET);
@@ -3143,7 +3143,7 @@ unsafe fn input_osc_8(ictx: *mut input_ctx, p: *const u8) {
 /// Set the progress bar of the screen and redraw the borders and the status line.
 unsafe fn input_set_progress_bar(ictx: *mut input_ctx, state: progress_bar_state, p: i32) {
     unsafe {
-        screen_set_progress_bar((*ictx).ctx.s, state, p);
+        screen_set_progress_bar(&mut *(*ictx).ctx.s, state, p);
         if !(*ictx).wp.is_null() {
             server_redraw_window_borders((*(*ictx).wp).window);
             server_status_window((*(*ictx).wp).window);
@@ -3323,7 +3323,7 @@ unsafe fn input_osc_12(ictx: *mut input_ctx, p: *const u8) {
             log_debug!("bad OSC 12: {}", _s(p));
             return;
         }
-        screen_set_cursor_colour((*ictx).ctx.s, c);
+        screen_set_cursor_colour(&mut *(*ictx).ctx.s, c);
     }
 }
 
@@ -3332,7 +3332,7 @@ unsafe fn input_osc_112(ictx: *mut input_ctx, p: *const u8) {
     unsafe {
         if *p == b'\0' {
             // no arguments allowed
-            screen_set_cursor_colour((*ictx).ctx.s, -1);
+            screen_set_cursor_colour(&mut *(*ictx).ctx.s, -1);
         }
     }
 }

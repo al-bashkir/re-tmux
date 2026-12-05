@@ -1050,12 +1050,12 @@ pub unsafe fn tty_update_mode(tty: *mut tty, mut mode: mode_flag, s: *mut screen
             log_debug!(
                 "{}: current mode {}",
                 _s((*c).name),
-                _s(screen_mode_to_string((*tty).mode)),
+                screen_mode_to_string((*tty).mode),
             );
             log_debug!(
                 "{}: setting mode {}",
                 _s((*c).name),
-                _s(screen_mode_to_string(mode)),
+                screen_mode_to_string(mode),
             );
         }
 

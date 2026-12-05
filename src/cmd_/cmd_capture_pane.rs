@@ -466,7 +466,7 @@ unsafe fn cmd_capture_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
             window_pane_reset_mode_all(wp);
             grid_clear_history(&mut *screen_grid(&raw mut (*wp).base));
             if args_has(args, 'H') {
-                screen_reset_hyperlinks((*wp).screen);
+                screen_reset_hyperlinks(&mut *(*wp).screen);
             }
             server_redraw_window((*wp).window);
             return cmd_retval::CMD_RETURN_NORMAL;

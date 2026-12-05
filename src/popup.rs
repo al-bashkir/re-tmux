@@ -353,12 +353,12 @@ pub fn popup_resize_cb(_c: *mut client, data: *mut c_void) {
 
         // Avoid zero size screens
         if (*pd).border_lines == box_lines::BOX_LINES_NONE {
-            screen_resize(&mut (*pd).s, (*pd).sx, (*pd).sy, 0);
+            screen_resize(&mut (*pd).s, (*pd).sx, (*pd).sy, false);
             if !(*pd).job.is_null() {
                 job_resize((*pd).job, (*pd).sx, (*pd).sy);
             }
         } else if (*pd).sx > 2 && (*pd).sy > 2 {
-            screen_resize(&mut (*pd).s, (*pd).sx - 2, (*pd).sy - 2, 0);
+            screen_resize(&mut (*pd).s, (*pd).sx - 2, (*pd).sy - 2, false);
             if !(*pd).job.is_null() {
                 job_resize((*pd).job, (*pd).sx - 2, (*pd).sy - 2);
             }
@@ -417,12 +417,12 @@ pub unsafe fn popup_handle_drag(c: *mut client, pd: *mut popup_data, m: *mut mou
             (*pd).psy = (*pd).sy;
 
             if (*pd).border_lines == box_lines::BOX_LINES_NONE {
-                screen_resize(&raw mut (*pd).s, (*pd).sx, (*pd).sy, 0);
+                screen_resize(&mut (*pd).s, (*pd).sx, (*pd).sy, false);
                 if !(*pd).job.is_null() {
                     job_resize((*pd).job, (*pd).sx, (*pd).sy);
                 }
             } else {
-                screen_resize(&raw mut (*pd).s, (*pd).sx - 2, (*pd).sy - 2, 0);
+                screen_resize(&mut (*pd).s, (*pd).sx - 2, (*pd).sy - 2, false);
                 if !(*pd).job.is_null() {
                     job_resize((*pd).job, (*pd).sx - 2, (*pd).sy - 2);
                 }
@@ -650,7 +650,7 @@ pub unsafe fn popup_modify(
         }
         if lines != box_lines::BOX_LINES_DEFAULT {
             if lines == box_lines::BOX_LINES_NONE && (*pd).border_lines != lines {
-                screen_resize(&raw mut (*pd).s, (*pd).sx, (*pd).sy, 1);
+                screen_resize(&mut (*pd).s, (*pd).sx, (*pd).sy, true);
                 if !(*pd).job.is_null() {
                     job_resize((*pd).job, (*pd).sx, (*pd).sy);
                 }
@@ -659,7 +659,7 @@ pub unsafe fn popup_modify(
                 // A popup with no border can be 1 cell wide: keep the screen at 1 cell.
                 let sx = (*pd).sx.saturating_sub(2).max(1);
                 let sy = (*pd).sy.saturating_sub(2).max(1);
-                screen_resize(&raw mut (*pd).s, sx, sy, 1);
+                screen_resize(&mut (*pd).s, sx, sy, true);
                 if !(*pd).job.is_null() {
                     job_resize((*pd).job, sx, sy);
                 }
@@ -774,7 +774,7 @@ pub unsafe fn popup_display(
         (*pd).border_cell.attr = grid_attr::empty();
 
         screen_init(&raw mut (*pd).s, jx, jy, 0);
-        screen_set_default_cursor(&raw mut (*pd).s, GLOBAL_W_OPTIONS);
+        screen_set_default_cursor(&mut (*pd).s, GLOBAL_W_OPTIONS);
         (*pd).palette = colour_palette_init();
         colour_palette_from_option(Some(&mut (*pd).palette), GLOBAL_W_OPTIONS);
 

@@ -240,7 +240,7 @@ pub unsafe fn tty_draw_line(
                     let mut bg = gc.bg;
                     if gc.flags.intersects(grid_flag::SELECTED) {
                         memcpy__(&raw mut ngc, &raw const gc);
-                        if screen_select_cell(s, &raw mut ngc, &raw const gc) {
+                        if screen_select_cell(&*s, &mut ngc, &gc) {
                             bg = ngc.bg;
                         }
                     }
@@ -315,7 +315,7 @@ pub unsafe fn tty_draw_line(
                             // And for selection.
                             if (*gcp).flags.intersects(grid_flag::SELECTED) {
                                 memcpy__(&raw mut ngc, gcp);
-                                if screen_select_cell(s, &raw mut ngc, gcp) {
+                                if screen_select_cell(&*s, &mut ngc, &*gcp) {
                                     gcp = &raw const ngc;
                                 }
                             }

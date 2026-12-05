@@ -1212,13 +1212,9 @@ pub unsafe fn prompt_set_options(pd: &mut prompt_create_data, s: *mut session) {
         pd.style_str = options_get_string_(oo, "message-style");
         pd.command_style_str = options_get_string_(oo, "message-command-style");
         let n = options_get_number_(oo, "prompt-cursor-style");
-        screen_set_cursor_style(n as u32, &raw mut pd.cstyle, &raw mut pd.cmode);
+        screen_set_cursor_style(n as u32, &mut pd.cstyle, &mut pd.cmode);
         let n = options_get_number_(oo, "prompt-command-cursor-style");
-        screen_set_cursor_style(
-            n as u32,
-            &raw mut pd.command_cstyle,
-            &raw mut pd.command_cmode,
-        );
+        screen_set_cursor_style(n as u32, &mut pd.command_cstyle, &mut pd.command_cmode);
         let mut gc: grid_cell = zeroed();
         style_apply(&raw mut gc, oo, c!("prompt-cursor-colour"), null_mut());
         pd.ccolour = gc.fg;
