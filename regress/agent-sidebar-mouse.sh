@@ -29,12 +29,15 @@ cleanup() {
 where() { $TMUX display -p -c "$client" '#{session_name}:#{window_index}.#{pane_index}'; }
 width() { $TMUX display -p -c "$client" '#{window_width}'; }
 active() { $TMUX display -p -t main:0 '#{pane_index}'; }
-# selected: the label of the entry that shows in reverse video in the sidebar (empty when no
-# entry does): the second line of the entry has the label, and a reverse line is a sidebar line,
-# as the panes here print no reverse video.
+# selected: session:window of the entry that shows in reverse video in the sidebar (empty when no
+# entry does). The windows of the agents are named like their place (1.0 for the window 1, pane
+# 0): the first line of an entry has the session, the second one the window, and a reverse line
+# is a sidebar line, as the panes here print no reverse video.
 selected() {
-	$TMUX2 capture-pane -e -p -t0 | grep "$(printf '\033\[7m')" |
-		sed 's/\x1b\[[0-9;]*m//g' | sed -n 's/^ *\([a-z]*:[0-9]*\.[0-9]*\) *│.*$/\1/p'
+	rows=$($TMUX2 capture-pane -e -p -t0 | grep "$(printf '\033\[7m')" | sed 's/\x1b\[[0-9;]*m//g')
+	s=$(echo "$rows" | sed -n 's/^[^ ]* \([a-z]*\) · .*│.*$/\1/p')
+	w=$(echo "$rows" | sed -n 's/^  \([0-9]*\.[0-9]*\)\( · .*\)\{0,1\} *│.*$/\1/p')
+	[ -n "$s" ] && [ -n "$w" ] && echo "$s:$w"
 }
 fail() {
 	echo "$1: selected '$(selected)', at '$(where)', width '$(width)', active '$(active)'"
@@ -95,9 +98,9 @@ $TMUX new -d -x80 -y24 -s main cat || fail "new failed"
 $TMUX set -g mouse on || fail "set failed"
 $TMUX splitw -h -t main:0 cat || fail "splitw failed"
 $TMUX selectp -t main:0.0 || fail "selectp failed"
-$TMUX neww -d "$D/claude" || fail "neww failed"
-$TMUX neww -d "$D/claude" || fail "neww failed"
-$TMUX new -d -x80 -y24 -s other "$D/claude" || fail "new failed"
+$TMUX neww -d -n 1.0 "$D/claude" || fail "neww failed"
+$TMUX neww -d -n 2.0 "$D/claude" || fail "neww failed"
+$TMUX new -d -x80 -y24 -s other -n 0.0 "$D/claude" || fail "new failed"
 for p in %2 %3 %4; do
 	$TMUX send-keys -t$p hello Enter
 	wait_until "pane $p is not an agent" '[ -n "$($TMUX display -p -t$p "#{pane_agent_state}")" ]'

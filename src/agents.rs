@@ -301,6 +301,8 @@ struct Agent {
     source: Source,
     /// Time of the last tick or report that saw a sign of work, in ms of the monotonic clock.
     last_working: u64,
+    /// Where the agent works, as the last tick saw it.
+    place: Option<Place>,
 }
 
 impl Agent {
@@ -328,6 +330,8 @@ struct PaneInfo {
     signal: Signal,
     /// The foreground process group of the pane. Only an agent that a program reported needs it.
     group: Option<i32>,
+    /// Where the pane works now.
+    place: Option<Place>,
 }
 
 /// True if the program that reported in the foreground group `old` has ended: another group is in
@@ -363,6 +367,7 @@ fn apply_output(map: &mut AgentMap, id: PaneId, name: Option<Option<Vec<u8>>>, n
                     state: AgentState::Idle,
                     source: Source::Guessed,
                     last_working: now,
+                    place: None,
                 }
             });
             agent.name = name;
@@ -413,6 +418,7 @@ fn apply_report(
             state,
             source: report.source,
             last_working: now,
+            place: None,
         }
     });
     agent.source = report.source;
@@ -428,7 +434,8 @@ fn apply_report(
 }
 
 /// The work of one tick. `infos` has the live panes: an agent whose pane is not in it is gone.
-/// True if something visible changed.
+/// True if something visible changed. A new place is a change that shows, but it makes no notice:
+/// a notice follows from a state.
 fn apply_tick(map: &mut AgentMap, now: u64, infos: &BTreeMap<PaneId, PaneInfo>) -> bool {
     let mut changed = false;
     map.retain(|id, agent| {
@@ -466,6 +473,10 @@ fn apply_tick(map: &mut AgentMap, now: u64, infos: &BTreeMap<PaneId, PaneInfo>) 
         if info.seen {
             changed |= agent.apply(AgentEvent::Seen, info.seen);
         }
+        if agent.place != info.place {
+            agent.place.clone_from(&info.place);
+            changed = true;
+        }
         true
     });
     changed
@@ -496,9 +507,12 @@ pub fn agent_state(id: PaneId) -> Option<AgentState> {
     AGENTS.with_borrow(|map| map.get(&id).map(|a| a.state))
 }
 
-/// The name and the state of the agent in pane `id`, if the pane is an agent.
-pub fn agent_get(id: PaneId) -> Option<(Vec<u8>, AgentState)> {
-    AGENTS.with_borrow(|map| map.get(&id).map(|a| (a.name.clone(), a.state)))
+/// The name, the state and the place of the agent in pane `id`, if the pane is an agent.
+pub fn agent_get(id: PaneId) -> Option<(Vec<u8>, AgentState, Option<Place>)> {
+    AGENTS.with_borrow(|map| {
+        map.get(&id)
+            .map(|a| (a.name.clone(), a.state, a.place.clone()))
+    })
 }
 
 impl AgentState {
@@ -1064,6 +1078,15 @@ unsafe fn pane_view(wp: *mut window_pane) -> PaneView {
     }
 }
 
+/// Where pane `wp` works: its foreground process has the directory. None if the system does not
+/// say.
+unsafe fn pane_place(wp: *mut window_pane) -> Option<Place> {
+    // SAFETY: the caller gives a valid pane. osdep_get_cwd gives null or a C string in a static
+    // buffer: it is copied before the next call.
+    let dir = unsafe { cstr_bytes(osdep_get_cwd((*wp).fd)) }?;
+    (!dir.is_empty()).then(|| place_of(dir, find_home().map(CStr::to_bytes)))
+}
+
 unsafe extern "C-unwind" fn agents_timer_cb(_fd: i32, _events: i16, _arg: *mut c_void) {
     // The agents and their sources, copied: the lookups below call other code.
     let ids: Vec<(PaneId, Source)> =
@@ -1103,6 +1126,7 @@ unsafe extern "C-unwind" fn agents_timer_cb(_fd: i32, _events: i16, _arg: *mut c
                     seen: pane_seen(wp),
                     signal,
                     group,
+                    place: pane_place(wp),
                 },
             );
         }
@@ -1454,6 +1478,7 @@ mod tests {
             state,
             source,
             last_working,
+            place: None,
         }
     }
 
@@ -1469,6 +1494,7 @@ mod tests {
             seen,
             signal,
             group: None,
+            place: None,
         }
     }
 
@@ -2090,6 +2116,44 @@ mod tests {
             },
         );
         infos
+    }
+
+    /// The infos of a tick for pane 1 with the place `place`; the pane shows no sign.
+    fn place_info(place: Option<Place>) -> BTreeMap<PaneId, PaneInfo> {
+        let mut infos = BTreeMap::new();
+        infos.insert(
+            PaneId(1),
+            PaneInfo {
+                place,
+                ..info(Some(b"claude"), false, Signal::Nothing)
+            },
+        );
+        infos
+    }
+
+    #[test]
+    fn a_tick_stores_the_place_of_every_kind_of_agent_and_a_new_place_is_a_change() {
+        let dir = Place::Dir(b"~/P/x".to_vec());
+        let branch = Place::Branch(b"main".to_vec());
+        for source in [
+            Source::Guessed,
+            Source::Command,
+            Source::Program { group: None },
+        ] {
+            let mut map = AgentMap::new();
+            map.insert(PaneId(1), source_agent(Idle, source, 0));
+            let before = states(&map);
+            assert!(apply_tick(&mut map, 0, &place_info(Some(dir.clone()))));
+            assert_eq!(map[&PaneId(1)].place, Some(dir.clone()));
+            // The same place again: nothing changes.
+            assert!(!apply_tick(&mut map, 0, &place_info(Some(dir.clone()))));
+            assert!(apply_tick(&mut map, 0, &place_info(Some(branch.clone()))));
+            assert_eq!(map[&PaneId(1)].place, Some(branch.clone()));
+            assert!(apply_tick(&mut map, 0, &place_info(None)));
+            assert_eq!(map[&PaneId(1)].place, None);
+            // No state changed, so there is no notice.
+            assert!(notices(&before, &states(&map), |_| false).is_empty());
+        }
     }
 
     #[test]
