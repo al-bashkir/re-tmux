@@ -1383,7 +1383,7 @@ fn flag_option(oo: &options, name: &str, default: bool) -> bool {
 }
 
 /// A number option; a value that is not a number (or is below 0) is 0, and no value is `default`.
-fn number_option<T: FromStr + Default>(oo: &options, name: &str, default: T) -> T {
+pub(crate) fn number_option<T: FromStr + Default>(oo: &options, name: &str, default: T) -> T {
     options_get_user(oo, name).map_or(default, |value| parse_number(value).unwrap_or_default())
 }
 
@@ -1394,7 +1394,7 @@ fn label_option(oo: &options, name: &str, default: &str) -> Vec<u8> {
 }
 
 /// A block text: a space, the text and a space, or nothing for no text.
-fn padded(text: &[u8]) -> Vec<u8> {
+pub(crate) fn padded(text: &[u8]) -> Vec<u8> {
     if text.is_empty() {
         Vec::new()
     } else {
