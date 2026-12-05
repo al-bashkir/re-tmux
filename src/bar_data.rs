@@ -36,7 +36,7 @@ const FRESH: Duration = Duration::from_millis(900);
 /// The memory of tmux is read from many files, so its sample is kept longer.
 const TMUX_RAM_FRESH: Duration = Duration::from_secs(5);
 /// The most processes that the memory of tmux counts (a fork bomb must not stall the server).
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(target_os = "macos", expect(dead_code))]
 const MAX_PROCESSES: usize = 4096;
 
 /// The name of a data word in the options (`@bar-<name>-style`).
@@ -150,7 +150,7 @@ struct CpuSample {
 
 /// The byte counters of an interface at the last read, and the speed since the read before.
 #[derive(Clone)]
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(target_os = "macos", expect(dead_code))]
 struct BandwidthSample {
     iface: Vec<u8>,
     rx: u64,
@@ -312,7 +312,7 @@ pub fn battery_text(list: &[Battery], o: &BatteryOptions) -> Vec<u8> {
 /// The counters of the line `cpu` (the first of /proc/stat): user, nice, system, idle, iowait, irq,
 /// softirq and steal make the total (the guest ticks are in the user ticks already). None if the
 /// line is not there or has less than 4 numbers.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(all(target_os = "macos", not(test)), expect(dead_code))]
 pub fn parse_cpu_times(stat: &[u8]) -> Option<CpuTimes> {
     let line = stat.split(|&b| b == b'\n').next()?;
     let rest = line.strip_prefix(b"cpu")?;
@@ -374,7 +374,7 @@ pub fn normalize_percent_len(t: &[u8]) -> Vec<u8> {
 }
 
 /// The three load averages from the text of /proc/loadavg.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(all(target_os = "macos", not(test)), expect(dead_code))]
 pub fn parse_loadavg(text: &[u8]) -> Option<[f64; 3]> {
     let mut fields = text
         .split(u8::is_ascii_whitespace)
@@ -397,7 +397,7 @@ pub fn labelled(label: &[u8], text: &[u8]) -> Vec<u8> {
 }
 
 /// `MemTotal` and `MemAvailable` (in kB) from the text of /proc/meminfo.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(all(target_os = "macos", not(test)), expect(dead_code))]
 pub fn parse_meminfo(text: &[u8]) -> Option<(u64, u64)> {
     let field = |name: &[u8]| -> Option<u64> {
         let line = text.split(|&b| b == b'\n').find(|l| l.starts_with(name))?;
@@ -469,13 +469,12 @@ pub fn time_format(o: &TimeOptions) -> Vec<u8> {
 }
 
 /// A number from the text of a file of /proc or /sys (spaces and the line end around it are fine).
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn parse_number<T: FromStr>(text: &[u8]) -> Option<T> {
     std::str::from_utf8(text.trim_ascii()).ok()?.parse().ok()
 }
 
 /// The whole seconds of the first number of /proc/uptime.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(all(target_os = "macos", not(test)), expect(dead_code))]
 pub fn parse_uptime(text: &[u8]) -> Option<u64> {
     let field = text
         .split(u8::is_ascii_whitespace)
@@ -509,7 +508,7 @@ pub fn ram_round_text(kb: u64) -> Vec<u8> {
 }
 
 /// The numbers of a list of process ids (the file `children` of a task); other words are skipped.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(all(target_os = "macos", not(test)), expect(dead_code))]
 pub fn parse_pids(text: &[u8]) -> Vec<u32> {
     text.split(u8::is_ascii_whitespace)
         .filter_map(parse_number)
@@ -517,7 +516,7 @@ pub fn parse_pids(text: &[u8]) -> Vec<u32> {
 }
 
 /// The resident pages (the second number) of /proc/<pid>/statm.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(all(target_os = "macos", not(test)), expect(dead_code))]
 pub fn parse_statm_rss_pages(text: &[u8]) -> Option<u64> {
     parse_number(text.split(u8::is_ascii_whitespace).nth(1)?)
 }
@@ -529,7 +528,7 @@ pub fn temp_text(milli: i64, raspberry: bool) -> Vec<u8> {
 }
 
 /// Bytes per second since the last read; a counter that went back, or no time, is 0.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(all(target_os = "macos", not(test)), expect(dead_code))]
 pub fn byte_rate(prev: u64, now: u64, secs: f64) -> f64 {
     if secs > 0.0 {
         now.saturating_sub(prev) as f64 / secs
@@ -570,7 +569,7 @@ pub fn bandwidth_text(down: f64, up: f64, iface: Option<&[u8]>) -> Vec<u8> {
 }
 
 /// The interface of the default route (the lowest metric) from the text of /proc/net/route.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(all(target_os = "macos", not(test)), expect(dead_code))]
 pub fn default_route_iface(route: &[u8]) -> Option<Vec<u8>> {
     route
         .split(|&b| b == b'\n')
@@ -917,7 +916,6 @@ pub fn expand_resurrect_dir(dir: &[u8], home: &[u8], hostname: &[u8]) -> Vec<u8>
 // ---- The readers ----
 
 /// The prefix of the /proc and /sys paths: `RETMUX_TEST_SYSROOT`, or none.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) fn sys_path(path: &str) -> PathBuf {
     static ROOT: OnceLock<std::ffi::OsString> = OnceLock::new();
     let mut full = ROOT
@@ -968,7 +966,7 @@ fn read_cpu_times() -> Option<CpuTimes> {
     let mut count = libc::HOST_CPU_LOAD_INFO_COUNT;
     // SAFETY: `info` is a host_cpu_load_info and `count` is its size in integers, as the call needs;
     // the call writes at most `count` integers into it.
-    #[allow(deprecated)]
+    #[expect(deprecated)]
     let rc = unsafe {
         libc::host_statistics(
             libc::mach_host_self(),
@@ -1036,7 +1034,7 @@ fn read_memory() -> Option<(u64, u64)> {
     let mut count = libc::HOST_VM_INFO64_COUNT;
     // SAFETY: `info` is a vm_statistics64 and `count` is its size in integers, as the call needs;
     // the call writes at most `count` integers into it.
-    #[allow(deprecated)]
+    #[expect(deprecated)]
     let rc = unsafe {
         libc::host_statistics64(
             libc::mach_host_self(),
