@@ -10,6 +10,7 @@ use std::ops::ControlFlow;
 use std::ptr::NonNull;
 use std::rc::Rc;
 
+use crate::paste::PasteStore;
 use crate::{client, session, session_group, window, window_pane};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -242,6 +243,8 @@ pub struct ServerState {
     /// Session groups by name, in `strcmp` order. A group is freed as soon as it is removed, and
     /// its name never changes.
     session_groups: RefCell<BTreeMap<Rc<str>, NonNull<session_group>>>,
+    /// The paste buffers. Use `with_paste` and `with_paste_mut`.
+    paste: RefCell<PasteStore>,
 }
 
 impl ServerState {
@@ -253,6 +256,7 @@ impl ServerState {
             clients: Table::new(),
             session_names: RefCell::new(BTreeMap::new()),
             session_groups: RefCell::new(BTreeMap::new()),
+            paste: RefCell::new(PasteStore::new()),
         }
     }
 
@@ -286,6 +290,18 @@ thread_local! {
 
 pub fn with_state<R>(f: impl FnOnce(&ServerState) -> R) -> R {
     STATE.with(f)
+}
+
+/// Run `f` on the paste buffers. Inside `f`, call no other server code and no other `with_paste`
+/// or `with_paste_mut`: copy out what you need first. Every build panics on a `with_paste_mut`
+/// inside any scope of the store and on a `with_paste` inside a `with_paste_mut`.
+pub fn with_paste<R>(f: impl FnOnce(&PasteStore) -> R) -> R {
+    with_state(|st| f(&st.paste.borrow()))
+}
+
+/// Run `f` on the paste buffers, with a mutable reference. The same rules as `with_paste`.
+pub fn with_paste_mut<R>(f: impl FnOnce(&mut PasteStore) -> R) -> R {
+    with_state(|st| f(&mut st.paste.borrow_mut()))
 }
 
 /// The argument of a libevent callback that gets an object ID, not an object pointer: the

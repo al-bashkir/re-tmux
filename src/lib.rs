@@ -324,10 +324,8 @@ struct discr_centry;
 struct discr_by_uri_entry;
 struct discr_by_inner_entry;
 struct discr_entry;
-struct discr_name_entry;
 struct discr_pending_entry;
 struct discr_sentry;
-struct discr_time_entry;
 struct discr_wentry;
 struct discr_zentry;
 

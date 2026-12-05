@@ -712,33 +712,6 @@ where
     }
 }
 
-pub unsafe fn rb_foreach_reverse<T, D>(head: *mut rb_head<T>) -> RbReverseIterator<T, D>
-where
-    T: GetEntry<T, D>,
-{
-    RbReverseIterator {
-        curr: NonNull::new(unsafe { rb_max(head) }),
-        _phantom: std::marker::PhantomData,
-    }
-}
-
-pub struct RbReverseIterator<T, D> {
-    curr: Option<NonNull<T>>,
-    _phantom: std::marker::PhantomData<D>,
-}
-
-impl<T, D> Iterator for RbReverseIterator<T, D>
-where
-    T: GetEntry<T, D>,
-{
-    type Item = NonNull<T>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let curr = self.curr?.as_ptr();
-        std::mem::replace(&mut self.curr, NonNull::new(unsafe { rb_prev(curr) }))
-    }
-}
-
 pub unsafe fn rb_next<T, D>(mut elm: *mut T) -> *mut T
 where
     T: GetEntry<T, D>,
