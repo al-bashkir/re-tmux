@@ -11,6 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::io::BufWriter;
 use std::{
     fs::File,
@@ -18,7 +20,7 @@ use std::{
     sync::atomic::{AtomicBool, AtomicI32, Ordering},
 };
 
-use crate::compat::{stravis, vis_flags};
+use crate::compat::{vis__, vis_flags};
 use crate::event_::event_set_log_callback;
 use crate::*;
 
@@ -36,6 +38,7 @@ static LOG_OPEN: AtomicBool = AtomicBool::new(false);
 const DEFAULT_ORDERING: Ordering = Ordering::SeqCst;
 
 unsafe extern "C-unwind" fn log_event_cb(_severity: c_int, msg: *const u8) {
+    // SAFETY: libevent gives a C string.
     unsafe { log_debug!("{}", _s(msg)) }
 }
 
@@ -65,6 +68,7 @@ pub fn log_open(name: &CStr) {
 
     *LOG_FILE.lock().unwrap() = Some(LineWriter::new(file));
     LOG_OPEN.store(true, DEFAULT_ORDERING);
+    // SAFETY: log_event_cb has the signature that libevent wants for a log callback.
     unsafe { event_set_log_callback(Some(log_event_cb)) };
 }
 
@@ -87,14 +91,20 @@ pub fn log_close() {
     if let Some(mut old_handle) = LOG_FILE.lock().unwrap().take() {
         let _flush_err = old_handle.flush(); // TODO
         match old_handle.into_inner() {
-            Ok(file) => unsafe {
-                libc::close(file.as_raw_fd());
-                std::mem::forget(file);
-            },
+            Ok(file) => {
+                // SAFETY: the file is open and its owner is not dropped, so nothing closes the
+                // descriptor twice.
+                unsafe {
+                    libc::close(file.as_raw_fd());
+                    std::mem::forget(file);
+                }
+            }
             Err(err) => {
                 let lw = err.into_inner();
                 // TODO this is invalid, and compiler version dependent, but prevents a memory leak
                 // need a way to properly get out the file and drop the buffer
+                // SAFETY: not sound (see the TODO above): it relies on the layout of the two
+                // writers, and it only forgets the file, so the descriptor is not closed twice.
                 unsafe {
                     let bw = std::mem::transmute::<
                         std::io::LineWriter<std::fs::File>,
@@ -106,6 +116,7 @@ pub fn log_close() {
             }
         }
 
+        // SAFETY: None removes the callback.
         unsafe {
             event_set_log_callback(None);
         }
@@ -122,40 +133,42 @@ pub fn log_debug_rs(args: std::fmt::Arguments) {
 
 #[track_caller]
 fn log_vwrite_rs(args: std::fmt::Arguments, prefix: &str) {
-    unsafe {
-        if LOG_FILE.lock().unwrap().is_none() {
-            return;
-        }
-
-        let msg = CString::new(format!("{args}")).unwrap();
-        let mut out = null_mut();
-        if stravis(
-            &mut out,
-            msg.as_ptr().cast(),
-            vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE | vis_flags::VIS_TAB | vis_flags::VIS_NL,
-        ) == -1
-        {
-            return;
-        }
-        let duration = std::time::SystemTime::now()
-            .duration_since(std::time::SystemTime::UNIX_EPOCH)
-            .unwrap_or_default();
-        let secs = duration.as_secs();
-        let micros = duration.subsec_micros();
-
-        let str_out = CStr::from_ptr(out.cast()).to_string_lossy();
-        if let Some(f) = LOG_FILE.lock().unwrap().as_mut() {
-            let location = std::panic::Location::caller();
-            let file = location.file();
-            let line = location.line();
-            // The location goes last, so the fields before it are the same as in tmux.
-            let _ = f.write_fmt(format_args!(
-                "{secs}.{micros:06} {prefix}{str_out} [{file}:{line}]\n"
-            ));
-        }
-
-        crate::free_(out);
+    if LOG_FILE.lock().unwrap().is_none() {
+        return;
     }
+
+    // A message with a NUL is not a C string: it panics here, as it always did.
+    let msg = CString::new(format!("{args}")).unwrap();
+    let out = log_vis(msg.to_bytes());
+    let duration = std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = duration.as_secs();
+    let micros = duration.subsec_micros();
+
+    let str_out = String::from_utf8_lossy(&out);
+    if let Some(f) = LOG_FILE.lock().unwrap().as_mut() {
+        let location = std::panic::Location::caller();
+        let file = location.file();
+        let line = location.line();
+        // The location goes last, so the fields before it are the same as in tmux.
+        let _ = f.write_fmt(format_args!(
+            "{secs}.{micros:06} {prefix}{str_out} [{file}:{line}]\n"
+        ));
+    }
+}
+
+/// The text of a message as it goes to the log: the bytes that are not printable are encoded
+/// (see `vis`).
+fn log_vis(msg: &[u8]) -> Vec<u8> {
+    let flags =
+        vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE | vis_flags::VIS_TAB | vis_flags::VIS_NL;
+    let mut out = Vec::with_capacity(msg.len());
+    for (i, &c) in msg.iter().enumerate() {
+        let next = msg.get(i + 1).copied().unwrap_or(b'\0');
+        vis__(&mut out, i32::from(c), flags, i32::from(next));
+    }
+    out
 }
 
 pub fn fatal(msg: &str) -> ! {
@@ -194,21 +207,8 @@ pub fn fatalx(msg: &str) -> ! {
 mod tests {
     use super::*;
 
-    /// The text of a message as it goes to the log: the bytes that are not printable are encoded.
     fn visible(msg: &[u8]) -> String {
-        let msg = CString::new(msg).unwrap();
-        let mut out = null_mut();
-        // SAFETY: msg is a C string; out is set to a new C string that is freed below.
-        unsafe {
-            let flags = vis_flags::VIS_OCTAL
-                | vis_flags::VIS_CSTYLE
-                | vis_flags::VIS_TAB
-                | vis_flags::VIS_NL;
-            assert_ne!(stravis(&mut out, msg.as_ptr().cast(), flags), -1);
-            let text = CStr::from_ptr(out.cast()).to_string_lossy().into_owned();
-            crate::free_(out);
-            text
-        }
+        String::from_utf8(log_vis(msg)).unwrap()
     }
 
     #[test]

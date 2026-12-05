@@ -147,20 +147,6 @@ fn encode(c: u8, flag: vis_flags, nextc: u8) -> ([u8; 4], usize) {
     (out, n)
 }
 
-pub unsafe fn strvis(mut dst: *mut u8, mut src: *const u8, flag: vis_flags) -> i32 {
-    unsafe {
-        let start = dst;
-
-        while *src != 0 {
-            dst = vis_(dst, *src as i32, flag, *src.add(1) as i32);
-            src = src.add(1);
-        }
-        *dst = 0;
-
-        dst.offset_from(start) as i32
-    }
-}
-
 pub unsafe fn strnvis(mut dst: *mut u8, mut src: *const u8, dlen: usize, flag: vis_flags) -> i32 {
     unsafe {
         let mut i = 0;
@@ -174,24 +160,6 @@ pub unsafe fn strnvis(mut dst: *mut u8, mut src: *const u8, dlen: usize, flag: v
         *dst = 0;
 
         i as i32
-    }
-}
-
-pub unsafe fn stravis(outp: *mut *mut u8, src: *const u8, flag: vis_flags) -> i32 {
-    unsafe {
-        let buf: *mut u8 = libc::calloc(4, crate::libc::strlen(src) + 1).cast();
-        if buf.is_null() {
-            return -1;
-        }
-        let len = strvis(buf, src, flag);
-        let serrno = crate::errno!();
-        *outp = libc::realloc(buf.cast(), len as usize + 1).cast();
-        if (*outp).is_null() {
-            *outp = buf;
-            crate::errno!() = serrno;
-        }
-
-        len
     }
 }
 
