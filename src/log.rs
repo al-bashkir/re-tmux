@@ -189,3 +189,50 @@ pub fn fatalx(msg: &str) -> ! {
     log_vwrite_rs(format_args!("{file}:{line} {msg}"), "fatal: ");
     std::process::exit(1)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The text of a message as it goes to the log: the bytes that are not printable are encoded.
+    fn visible(msg: &[u8]) -> String {
+        let msg = CString::new(msg).unwrap();
+        let mut out = null_mut();
+        // SAFETY: msg is a C string; out is set to a new C string that is freed below.
+        unsafe {
+            let flags = vis_flags::VIS_OCTAL
+                | vis_flags::VIS_CSTYLE
+                | vis_flags::VIS_TAB
+                | vis_flags::VIS_NL;
+            assert_ne!(stravis(&mut out, msg.as_ptr().cast(), flags), -1);
+            let text = CStr::from_ptr(out.cast()).to_string_lossy().into_owned();
+            crate::free_(out);
+            text
+        }
+    }
+
+    #[test]
+    fn printable_bytes_stay() {
+        assert_eq!(
+            visible(b"plain text, 123 {}[]\"'"),
+            "plain text, 123 {}[]\"'"
+        );
+        assert_eq!(visible(b""), "");
+    }
+
+    #[test]
+    fn control_bytes_use_the_c_style_names() {
+        assert_eq!(visible(b"a\nb\tc\rd"), "a\\nb\\tc\\rd");
+        assert_eq!(visible(b"\x07\x08\x0b\x0c"), "\\a\\b\\v\\f");
+    }
+
+    #[test]
+    fn other_bytes_are_octal_and_a_backslash_is_doubled() {
+        assert_eq!(visible(b"\x1b[0m"), "\\033[0m");
+        assert_eq!(visible(b"\x7f\x01"), "\\177\\001");
+        assert_eq!(visible(b"a\\b"), "a\\\\b");
+        // Each byte of a UTF-8 character is encoded.
+        assert_eq!(visible("é".as_bytes()), "\\303\\251");
+        assert_eq!(visible(b"\xff"), "\\377");
+    }
+}
