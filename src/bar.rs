@@ -25,6 +25,8 @@ const DEFAULT_PANES_FORMAT: &str = " #P:[#T]#{?pane_flags,#{pane_flags}, } ";
 /// The Powerline glyphs (U+E0B0 and U+E0B2) when `@bar-separator-left` and `-right` are not set.
 const DEFAULT_SEPARATOR_LEFT: &str = "\u{e0b0}";
 const DEFAULT_SEPARATOR_RIGHT: &str = "\u{e0b2}";
+/// A client narrower than this uses `@bar-narrow` (Dracula's narrow mode width).
+const DEFAULT_NARROW_WIDTH: u32 = 140;
 /// The styles that tmux puts on a window tab for an event (the last window, a bell, an activity),
 /// as the status line of tmux does (`OPTIONS_TABLE_STATUS_FORMAT1`). Each starts with a space.
 const WINDOW_EVENT_STYLES: &str = concat!(
@@ -607,6 +609,23 @@ unsafe fn tabs_options(
     }
 }
 
+/// The words of a client `width` columns wide: those of `@bar-narrow` when they are set and the
+/// client is narrower than `@bar-narrow-width`, else those of `@bar`.
+fn word_list<'a>(
+    bar: &'a [u8],
+    narrow: Option<&'a [u8]>,
+    width: u32,
+    narrow_width: Option<&[u8]>,
+) -> &'a [u8] {
+    let limit = narrow_width
+        .and_then(|text| std::str::from_utf8(text).ok()?.parse().ok())
+        .unwrap_or(DEFAULT_NARROW_WIDTH);
+    match narrow {
+        Some(words) if !words.is_empty() && width < limit => words,
+        _ => bar,
+    }
+}
+
 /// The options of the bar of the client, or None when `@bar` of its session is not set or empty.
 pub unsafe fn bar_input(c: *mut client) -> Option<BarInput> {
     // SAFETY: the caller gives a valid client.
@@ -637,7 +656,12 @@ pub unsafe fn bar_input(c: *mut client) -> Option<BarInput> {
             )
             .filter(|text| !text.is_empty()),
         };
-        let words = bar_words(words);
+        let words = bar_words(word_list(
+            words,
+            options_get_user(oo, "@bar-narrow"),
+            (*c).tty.sx,
+            options_get_user(oo, "@bar-narrow-width"),
+        ));
         let blocks = words
             .iter()
             .filter(|word| word.is_data())
@@ -1211,5 +1235,19 @@ mod tests {
         assert_eq!(back, sy);
         assert_ne!(sy.attr, 0);
         assert!(segment_style(&parse_style("default")).text.is_empty());
+    }
+
+    #[test]
+    fn a_narrow_client_uses_the_narrow_words() {
+        let (bar, narrow) = (&b"sessions windows"[..], Some(&b"sessions"[..]));
+        assert_eq!(word_list(bar, narrow, 100, None), b"sessions");
+        assert_eq!(word_list(bar, narrow, 150, None), bar);
+        assert_eq!(word_list(bar, narrow, 140, None), bar);
+        assert_eq!(word_list(bar, None, 100, None), bar);
+        assert_eq!(word_list(bar, Some(b""), 100, None), bar);
+        assert_eq!(word_list(bar, narrow, 100, Some(b"80")), bar);
+        assert_eq!(word_list(bar, narrow, 79, Some(b"80")), b"sessions");
+        // A width that is not a number is the default.
+        assert_eq!(word_list(bar, narrow, 100, Some(b"wide")), b"sessions");
     }
 }
