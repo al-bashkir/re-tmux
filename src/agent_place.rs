@@ -83,7 +83,7 @@ pub fn branch_of_head(head: &[u8]) -> Option<Vec<u8>> {
 
 /// At most `READ_MAX` bytes of a regular file, None if it cannot be read. The open does not wait
 /// (a FIFO would block the server), and only a regular file is read.
-fn read_start(path: &Path) -> Option<Vec<u8>> {
+pub(crate) fn read_start(path: &Path) -> Option<Vec<u8>> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)

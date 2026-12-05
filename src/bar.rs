@@ -47,6 +47,21 @@ pub enum BarWord {
     StatusRight,
     /// The free space: it splits the words into the left, the centre and the right group.
     Fill,
+    /// The data segments (the names of the Dracula plugins): see `bar_data.rs`.
+    Battery,
+    CpuUsage,
+    RamUsage,
+    Time,
+}
+
+impl BarWord {
+    /// Is it a data segment: a styled block that has a `Block` in the input?
+    pub fn is_data(self) -> bool {
+        matches!(
+            self,
+            BarWord::Battery | BarWord::CpuUsage | BarWord::RamUsage | BarWord::Time
+        )
+    }
 }
 
 /// The words of `@bar`: separated by spaces, in order. An unknown word is skipped, and so is a
@@ -61,6 +76,10 @@ pub fn bar_words(text: &[u8]) -> Vec<BarWord> {
             b"panes" => BarWord::Panes,
             b"status-left" => BarWord::StatusLeft,
             b"status-right" => BarWord::StatusRight,
+            b"battery" => BarWord::Battery,
+            b"cpu-usage" => BarWord::CpuUsage,
+            b"ram-usage" => BarWord::RamUsage,
+            b"time" => BarWord::Time,
             b"fill" if fills < 2 => {
                 fills += 1;
                 BarWord::Fill
@@ -119,10 +138,22 @@ pub struct Separators {
     pub right: Vec<u8>,
 }
 
+/// A data segment, ready to draw.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Block {
+    pub word: BarWord,
+    /// The text of the block with its padding spaces, escaped as a text of the line (or the time
+    /// format, which is a format on purpose). Empty: the word draws nothing and takes no join.
+    pub markup: Vec<u8>,
+    pub style: SegmentStyle,
+}
+
 /// All that `bar_line` needs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BarInput {
     pub words: Vec<BarWord>,
+    /// One block for each data word of `words`, in the same order.
+    pub blocks: Vec<Block>,
     pub style: SegmentStyle,
     pub sessions: SessionsOptions,
     pub windows: TabsOptions,
@@ -365,7 +396,26 @@ pub fn bar_line(input: &BarInput) -> Vec<u8> {
     // The line starts with the style of the bar, so a change of it changes the line.
     push_style(&mut out, &input.style.text);
     let aligns: &[&[u8]] = &[b"left", b"centre", b"right"];
-    let groups: Vec<&[BarWord]> = input.words.split(|&w| w == BarWord::Fill).take(3).collect();
+    // Each word with its block (a data word with no block, or an empty one, draws nothing).
+    let mut blocks = input.blocks.iter();
+    let words: Vec<(BarWord, Option<&Block>)> = input
+        .words
+        .iter()
+        .map(|&word| (word, word.is_data().then(|| blocks.next()).flatten()))
+        .collect();
+    let groups: Vec<Vec<(BarWord, Option<&Block>)>> = words
+        .split(|&(w, _)| w == BarWord::Fill)
+        .take(3)
+        .map(|group| {
+            group
+                .iter()
+                .filter(|(word, block)| {
+                    !word.is_data() || block.is_some_and(|b| !b.markup.is_empty())
+                })
+                .copied()
+                .collect()
+        })
+        .collect();
     let mut has_list = false;
     for (i, group) in groups.iter().enumerate() {
         // One group is on the left, two are left and right, three are left, centre and right.
@@ -380,13 +430,16 @@ pub fn bar_line(input: &BarInput) -> Vec<u8> {
         let right = place == 2;
         let seps = input.powerline.as_ref().map(|seps| (seps, right));
         // The background of each word (the sides have none: they draw their own joins).
-        let bgs: Vec<Option<&[u8]>> = group.iter().map(|&word| word_bg(input, word)).collect();
+        let bgs: Vec<Option<&[u8]>> = group
+            .iter()
+            .map(|&(word, block)| word_bg(input, word, block))
+            .collect();
         let join = |out: &mut Vec<u8>, from: Option<&[u8]>, to: Option<&[u8]>| {
             if let (Some(seps), Some(from), Some(to)) = (seps, from, to) {
                 push_join(out, seps, from, to, false);
             }
         };
-        for (k, word) in group.iter().enumerate() {
+        for (k, &(word, block)) in group.iter().enumerate() {
             // The start of the left group is the edge of the screen: no join. Where the group
             // starts after the free space, the bar background is the neighbour.
             let before = match k {
@@ -398,7 +451,7 @@ pub fn bar_line(input: &BarInput) -> Vec<u8> {
                 BarWord::Sessions => push_sessions(&mut out, &input.sessions),
                 // A bar has one list: the first of the two segments (format_draw has one list).
                 BarWord::Windows | BarWord::Panes => {
-                    let windows = *word == BarWord::Windows;
+                    let windows = word == BarWord::Windows;
                     let tabs = if windows {
                         &input.windows
                     } else {
@@ -415,6 +468,11 @@ pub fn bar_line(input: &BarInput) -> Vec<u8> {
                 BarWord::StatusLeft => push_side(&mut out, &input.style.text, "left"),
                 BarWord::StatusRight => push_side(&mut out, &input.style.text, "right"),
                 BarWord::Fill => {}
+                BarWord::Battery | BarWord::CpuUsage | BarWord::RamUsage | BarWord::Time => {
+                    if let Some(block) = block {
+                        push_block(&mut out, block);
+                    }
+                }
             }
         }
         // The end of the right group is the edge of the screen; the others meet the free space.
@@ -429,13 +487,25 @@ pub fn bar_line(input: &BarInput) -> Vec<u8> {
     out
 }
 
+/// A data segment: its style, its text (it has its padding), then the colours of the bar again.
+fn push_block(out: &mut Vec<u8>, block: &Block) {
+    if !block.style.text.is_empty() {
+        push_style(out, &block.style.text);
+    }
+    out.extend_from_slice(&block.markup);
+    out.extend_from_slice(b"#[default]");
+}
+
 /// The background of a segment as text, or None for a word without one (the sides, `fill`).
-fn word_bg(input: &BarInput, word: BarWord) -> Option<&[u8]> {
+fn word_bg<'a>(input: &'a BarInput, word: BarWord, block: Option<&'a Block>) -> Option<&'a [u8]> {
     match word {
         BarWord::Sessions => Some(&input.sessions.style.bg),
         BarWord::Windows => Some(&input.windows.style.bg),
         BarWord::Panes => Some(&input.panes.style.bg),
         BarWord::StatusLeft | BarWord::StatusRight | BarWord::Fill => None,
+        BarWord::Battery | BarWord::CpuUsage | BarWord::RamUsage | BarWord::Time => {
+            block.map(|b| b.style.bg.as_slice())
+        }
     }
 }
 
@@ -530,8 +600,22 @@ pub unsafe fn bar_input(c: *mut client) -> Option<BarInput> {
             )
             .filter(|text| !text.is_empty()),
         };
+        let words = bar_words(words);
+        let blocks = words
+            .iter()
+            .filter(|word| word.is_data())
+            .map(|&word| {
+                let name = CString::new(format!("@bar-{}-style", data_name(word))).unwrap();
+                Block {
+                    word,
+                    markup: data_markup(word, c),
+                    style: segment_style(&option_style(c, oo, &name, default_style(word))),
+                }
+            })
+            .collect();
         Some(BarInput {
-            words: bar_words(words),
+            words,
+            blocks,
             style: segment_style(&option_style(c, oo, c"@bar-style", DEFAULT_BAR_STYLE)),
             sessions: SessionsOptions {
                 style: segment_style(&sessions_style),
@@ -631,6 +715,7 @@ mod tests {
                 current_format: DEFAULT_PANES_FORMAT.as_bytes().to_vec(),
             },
             powerline: None,
+            blocks: Vec::new(),
         }
     }
 
@@ -950,6 +1035,113 @@ mod tests {
         assert!(has(&line, b"##%%%%#,#}#[default]"));
     }
 
+    fn block(word: BarWord, markup: &str, style_text: &str) -> Block {
+        Block {
+            word,
+            markup: markup.as_bytes().to_vec(),
+            style: style(style_text),
+        }
+    }
+
+    const PINK: &str = "bg=#ff79c6,fg=#282a36";
+    const ORANGE: &str = "bg=#ffb86c,fg=#282a36";
+
+    #[test]
+    fn data_words_are_known() {
+        assert_eq!(
+            bar_words(b"battery cpu-usage ram-usage time sessions"),
+            [
+                BarWord::Battery,
+                BarWord::CpuUsage,
+                BarWord::RamUsage,
+                BarWord::Time,
+                BarWord::Sessions
+            ]
+        );
+        assert!(BarWord::Battery.is_data() && BarWord::Time.is_data());
+        assert!(!BarWord::Sessions.is_data() && !BarWord::Fill.is_data());
+    }
+
+    #[test]
+    fn data_block_is_a_styled_text() {
+        let mut data = input(b"battery");
+        data.blocks = vec![block(BarWord::Battery, " 87% ", PINK)];
+        let line = bar_line(&data);
+        assert!(has(&line, b"#[fg=##282a36#,bg=##ff79c6] 87% #[default]"));
+        // The block is in the group, after the alignment.
+        assert!(find(&line, b"#[align=left]") < find(&line, b" 87% "));
+        // The blocks go to their words in order, also across the free space.
+        let mut data = input(b"battery fill time");
+        data.blocks = vec![
+            block(BarWord::Battery, " A ", PINK),
+            block(BarWord::Time, " B ", ORANGE),
+        ];
+        let line = bar_line(&data);
+        assert!(find(&line, b" A ") < find(&line, b"#[align=right]"));
+        assert!(find(&line, b"#[align=right]") < find(&line, b" B "));
+    }
+
+    #[test]
+    fn data_block_without_text_draws_nothing() {
+        // An empty markup and a word with no block (a missing source): no style, no join.
+        let mut data = powerline(b"sessions battery cpu-usage");
+        data.blocks = vec![block(BarWord::Battery, "", PINK)];
+        let line = bar_line(&data);
+        assert!(!has(&line, b"ff79c6"));
+        assert_eq!(count(&line, GL), 1);
+        // The one join is the end of the group, after the sessions: green on the bar.
+        let join = format!("#[fg=##50fa7b#,bg=##44475a]{GL}");
+        assert_eq!(count(&line, &join), 1);
+        // The same without blocks at all.
+        let line = bar_line(&powerline(b"sessions battery"));
+        assert_eq!(line, bar_line(&powerline(b"sessions")));
+    }
+
+    #[test]
+    fn data_blocks_have_joins() {
+        let mut data = powerline(b"sessions battery cpu-usage");
+        data.blocks = vec![
+            block(BarWord::Battery, " B ", PINK),
+            block(BarWord::CpuUsage, " C ", ORANGE),
+        ];
+        let line = bar_line(&data);
+        // Green to pink, pink to orange, orange to the bar (the left glyph, the colour of the
+        // segment before on the background of the next).
+        for join in [
+            format!("#[fg=##50fa7b#,bg=##ff79c6]{GL}"),
+            format!("#[fg=##ff79c6#,bg=##ffb86c]{GL}"),
+            format!("#[fg=##ffb86c#,bg=##44475a]{GL}"),
+        ] {
+            assert_eq!(count(&line, &join), 1, "{join}");
+        }
+        assert!(find(&line, b" B ") < find(&line, b" C "));
+        // Two blocks with the same background touch without a glyph.
+        let mut same = powerline(b"battery battery");
+        same.blocks = vec![
+            block(BarWord::Battery, " B ", PINK),
+            block(BarWord::Battery, " B ", PINK),
+        ];
+        assert_eq!(count(&bar_line(&same), GL), 1);
+        // In the right group the glyph points left: the colour of the next block on the one before.
+        let mut right = powerline(b"fill battery cpu-usage");
+        right.blocks = data.blocks.clone();
+        let line = bar_line(&right);
+        for join in [
+            format!("#[fg=##ff79c6#,bg=##44475a]{GR}"),
+            format!("#[fg=##ffb86c#,bg=##ff79c6]{GR}"),
+        ] {
+            assert_eq!(count(&line, &join), 1, "{join}");
+        }
+        assert_eq!(count(&line, GL), 0);
+    }
+
+    #[test]
+    fn data_block_with_the_bar_style_keeps_no_style_text() {
+        // A style that is all defaults has no `#[]` in the line.
+        let mut data = input(b"battery");
+        data.blocks = vec![block(BarWord::Battery, " x ", "default")];
+        assert!(!has(&bar_line(&data), b"#[]"));
+    }
     #[test]
     fn style_round_trip() {
         let sy = parse_style("bg=#50fa7b,fg=#282a36,bold");
