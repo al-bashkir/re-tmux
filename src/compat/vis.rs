@@ -69,6 +69,8 @@ bitflags::bitflags! {
 
 /// copies into dst a string which represents the character c. If c needs no encoding, it is copied in unaltered.
 /// The string is null terminated, and a pointer to the end of the string is returned.
+/// Only the test `test_vis` calls it now.
+#[cfg(test)]
 pub unsafe fn vis_(dst: *mut u8, c: c_int, flag: vis_flags, nextc: c_int) -> *mut u8 {
     let (buf, len) = encode(c as u8, flag, nextc as u8);
     // SAFETY: the caller gives room for the longest encoding (4 bytes) and the NUL.
@@ -147,20 +149,24 @@ fn encode(c: u8, flag: vis_flags, nextc: u8) -> ([u8; 4], usize) {
     (out, n)
 }
 
-pub unsafe fn strnvis(mut dst: *mut u8, mut src: *const u8, dlen: usize, flag: vis_flags) -> i32 {
-    unsafe {
-        let mut i = 0;
-
-        while *src != 0 && i < dlen {
-            let tmp = vis_(dst, *src as i32, flag, *src.add(1) as i32);
-            i += dst.offset_from_unsigned(dst);
-            dst = tmp;
-            src = src.add(1);
+/// Encode `src` (up to its first NUL) into `dst` as `vis` does, and end it with a NUL.
+/// As OpenBSD `strnvis`: it writes at most `dst.len() - 1` bytes, and it does not write a part
+/// of an encoded character. Returns the number of bytes written, without the NUL.
+pub fn strnvis(dst: &mut [u8], src: &[u8], flag: vis_flags) -> usize {
+    let Some(end) = dst.len().checked_sub(1) else {
+        return 0;
+    };
+    let mut n = 0;
+    for (i, &c) in src.iter().enumerate().take_while(|&(_, &c)| c != 0) {
+        let (buf, len) = encode(c, flag, src.get(i + 1).copied().unwrap_or(0));
+        if n + len > end {
+            break;
         }
-        *dst = 0;
-
-        i as i32
+        dst[n..n + len].copy_from_slice(&buf[..len]);
+        n += len;
     }
+    dst[n] = 0;
+    n
 }
 
 #[cfg(test)]
@@ -191,6 +197,37 @@ mod test {
         assert_eq!(enc(0x1b, vis_flags::VIS_SAFE), "\\^[");
         assert_eq!(enc(b'\\', vis_flags::VIS_SAFE), "\\\\");
         assert_eq!(enc(0x07, vis_flags::empty()), "\\^G");
+    }
+
+    #[test]
+    fn strnvis_limit() {
+        let f =
+            vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE | vis_flags::VIS_TAB | vis_flags::VIS_NL;
+        let run = |dlen: usize, src: &[u8]| {
+            let mut dst = vec![0xaa; dlen + 1];
+            let n = strnvis(&mut dst[..dlen], src, f);
+            // The byte after the buffer is not written.
+            assert_eq!(dst[dlen], 0xaa);
+            let end = dst.iter().position(|&b| b == 0).unwrap();
+            assert_eq!(n, end);
+            dst.truncate(end);
+            dst
+        };
+        // It writes at most dlen - 1 bytes and a NUL.
+        assert_eq!(run(128, &[b'a'; 200]), vec![b'a'; 127]);
+        assert_eq!(run(4, b"abcdef"), b"abc");
+        assert_eq!(run(6, b"ab"), b"ab");
+        // It stops at the first NUL of the input.
+        assert_eq!(run(8, b"ab\0cd"), b"ab");
+        // It does not write a part of an encoded character: "\033" has 4 bytes.
+        assert_eq!(run(5, b"a\x1bb"), b"a");
+        assert_eq!(run(6, b"a\x1bb"), b"a\\033");
+        assert_eq!(run(7, b"a\x1bb"), b"a\\033b");
+        let long = [0x1b; 60];
+        assert_eq!(run(128, &long), b"\\033".repeat(31));
+        // No room: nothing written.
+        assert_eq!(strnvis(&mut [], b"abc", f), 0);
+        assert_eq!(run(1, b"abc"), b"");
     }
 
     #[test]

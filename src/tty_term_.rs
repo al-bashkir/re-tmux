@@ -1073,7 +1073,6 @@ pub unsafe fn tty_term_describe(term: *mut tty_term, code: tty_code_code) -> *co
     static mut S: [u8; 256] = [0; 256];
 
     unsafe {
-        let sizeof_out = 128;
         let mut out: [u8; 128] = [0; 128];
 
         match (*(*term).codes.add(code as usize)).type_ {
@@ -1087,10 +1086,13 @@ pub unsafe fn tty_term_describe(term: *mut tty_term, code: tty_code_code) -> *co
                 );
             }
             tty_code_type::String => {
+                // SAFETY: a string capability is a NUL terminated string.
+                let value = core::ffi::CStr::from_ptr(
+                    (*(*term).codes.add(code as usize)).value.string.cast(),
+                );
                 strnvis(
-                    &raw mut out as *mut u8,
-                    (*(*term).codes.add(code as usize)).value.string,
-                    sizeof_out,
+                    &mut out,
+                    value.to_bytes(),
                     vis_flags::VIS_OCTAL
                         | vis_flags::VIS_CSTYLE
                         | vis_flags::VIS_TAB
