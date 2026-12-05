@@ -7,18 +7,20 @@
 # "state=done:app=NAME" and so on, "state=clear" takes the state away. The state is reported, so
 # output and bells do not change it. The query "OSC 7501 ; ?" gets the same reply, with the
 # terminator of the query. The record of a program goes when the program ends and the shell is in
-# front again.
+# front again. A done state becomes idle when a client shows the pane.
 
 PATH=/bin:/usr/bin
 TERM=screen
 
 [ -z "$TEST_TMUX" ] && TEST_TMUX=$(readlink -f ../tmux)
 TMUX="$TEST_TMUX -f/dev/null -Ltest"
+TMUX2="$TEST_TMUX -f/dev/null -Ltest2"
 . ./regress-common.inc
 
 D=$(mktemp -d) || exit 1
 
 cleanup() {
+	stop_server $TMUX2
 	stop_server $TMUX
 	rm -f "$D/prog.sh" "$D/ask.sh" "$D/done" "$D/reply.bel" "$D/reply.st" "$D/stop"
 	rmdir "$D"
@@ -119,6 +121,11 @@ done
 osc "state=error"
 sleep 1
 [ "$(cat "$D/done")" = "myapp done" ] || fail "the event got '$(cat "$D/done")'"
+
+# A client shows the pane: the done program is idle now, as a guessed agent would be.
+$TMUX2 new -d -x80 -y24 "$TMUX attach -t$P" || fail "the outer client did not start"
+wait_state $P idle
+stop_server $TMUX2
 
 # Clear takes the state away.
 osc "state=clear"

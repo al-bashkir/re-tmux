@@ -135,6 +135,8 @@ pub fn next_state(state: AgentState, reported: bool, event: AgentEvent, seen: bo
     match event {
         AgentEvent::Report(AgentState::Done) if seen => AgentState::Idle,
         AgentEvent::Report(reported_state) => reported_state,
+        // Seeing a done agent is not a guess: it is idle for a reported agent too.
+        AgentEvent::Seen if state == AgentState::Done => AgentState::Idle,
         _ if reported => state,
         AgentEvent::Bell => AgentState::Blocked,
         AgentEvent::Tick {
@@ -158,7 +160,6 @@ pub fn next_state(state: AgentState, reported: bool, event: AgentEvent, seen: bo
             AgentState::Working => AgentState::Done,
             AgentState::Blocked | AgentState::Done | AgentState::Idle => state,
         },
-        AgentEvent::Seen if state == AgentState::Done => AgentState::Idle,
         AgentEvent::Seen => state,
     }
 }
@@ -1203,11 +1204,19 @@ mod tests {
         let signals = [Signal::Nothing, Signal::Working, Signal::Blocked];
         for state in STATES {
             let ticks = signals.into_iter().flat_map(ticks);
-            for event in ticks.chain([Bell, Seen]) {
+            for event in ticks.chain([Bell]) {
                 for seen in [false, true] {
                     assert_eq!(next_state(state, true, event, seen), state);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn seen_turns_a_reported_done_to_idle_only() {
+        for state in STATES {
+            let want = if state == Done { Idle } else { state };
+            assert_eq!(next_state(state, true, Seen, true), want);
         }
     }
 
@@ -2122,10 +2131,12 @@ mod tests {
         // Seen: it goes.
         assert!(apply_tick(&mut map, 12_000, &group_info(6, true)));
         assert!(map.is_empty());
-        // The program still runs: a done state stays, seen or not.
+        // The program still runs: the record stays, and a seen done becomes idle.
         map.insert(PaneId(1), program_agent(Done, 5));
-        assert!(!apply_tick(&mut map, 13_000, &group_info(5, true)));
+        assert!(!apply_tick(&mut map, 13_000, &group_info(5, false)));
         assert_eq!(map[&PaneId(1)].state, Done);
+        assert!(apply_tick(&mut map, 14_000, &group_info(5, true)));
+        assert_eq!(map[&PaneId(1)].state, Idle);
     }
 
     #[test]
