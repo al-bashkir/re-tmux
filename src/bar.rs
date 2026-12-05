@@ -52,14 +52,30 @@ pub enum BarWord {
     CpuUsage,
     RamUsage,
     Time,
+    Uptime,
+    CpuArch,
+    TmuxRamUsage,
+    SysTemp,
+    NetworkBandwidth,
+    NetworkVpn,
 }
 
 impl BarWord {
-    /// Is it a data segment: a styled block that has a `Block` in the input?
+    /// Is it a data segment: a styled block that has a `Block` in the input? This is the one list
+    /// that the line builder uses (with `data_name`, `default_style` and `data_markup`).
     pub fn is_data(self) -> bool {
         matches!(
             self,
-            BarWord::Battery | BarWord::CpuUsage | BarWord::RamUsage | BarWord::Time
+            BarWord::Battery
+                | BarWord::CpuUsage
+                | BarWord::RamUsage
+                | BarWord::Time
+                | BarWord::Uptime
+                | BarWord::CpuArch
+                | BarWord::TmuxRamUsage
+                | BarWord::SysTemp
+                | BarWord::NetworkBandwidth
+                | BarWord::NetworkVpn
         )
     }
 }
@@ -80,6 +96,12 @@ pub fn bar_words(text: &[u8]) -> Vec<BarWord> {
             b"cpu-usage" => BarWord::CpuUsage,
             b"ram-usage" => BarWord::RamUsage,
             b"time" => BarWord::Time,
+            b"uptime" => BarWord::Uptime,
+            b"cpu-arch" => BarWord::CpuArch,
+            b"tmux-ram-usage" => BarWord::TmuxRamUsage,
+            b"sys-temp" => BarWord::SysTemp,
+            b"network-bandwidth" => BarWord::NetworkBandwidth,
+            b"network-vpn" => BarWord::NetworkVpn,
             b"fill" if fills < 2 => {
                 fills += 1;
                 BarWord::Fill
@@ -467,8 +489,9 @@ pub fn bar_line(input: &BarInput) -> Vec<u8> {
                 }
                 BarWord::StatusLeft => push_side(&mut out, &input.style.text, "left"),
                 BarWord::StatusRight => push_side(&mut out, &input.style.text, "right"),
+                // A data word has a block; the free space has none and draws nothing.
                 BarWord::Fill => {}
-                BarWord::Battery | BarWord::CpuUsage | BarWord::RamUsage | BarWord::Time => {
+                _ => {
                     if let Some(block) = block {
                         push_block(&mut out, block);
                     }
@@ -503,9 +526,8 @@ fn word_bg<'a>(input: &'a BarInput, word: BarWord, block: Option<&'a Block>) -> 
         BarWord::Windows => Some(&input.windows.style.bg),
         BarWord::Panes => Some(&input.panes.style.bg),
         BarWord::StatusLeft | BarWord::StatusRight | BarWord::Fill => None,
-        BarWord::Battery | BarWord::CpuUsage | BarWord::RamUsage | BarWord::Time => {
-            block.map(|b| b.style.bg.as_slice())
-        }
+        // A data word: the background of its block.
+        _ => block.map(|b| b.style.bg.as_slice()),
     }
 }
 
@@ -1058,6 +1080,18 @@ mod tests {
                 BarWord::Sessions
             ]
         );
+        assert_eq!(
+            bar_words(b"uptime cpu-arch tmux-ram-usage sys-temp network-bandwidth network-vpn"),
+            [
+                BarWord::Uptime,
+                BarWord::CpuArch,
+                BarWord::TmuxRamUsage,
+                BarWord::SysTemp,
+                BarWord::NetworkBandwidth,
+                BarWord::NetworkVpn
+            ]
+        );
+        assert!(BarWord::NetworkVpn.is_data() && BarWord::Uptime.is_data());
         assert!(BarWord::Battery.is_data() && BarWord::Time.is_data());
         assert!(!BarWord::Sessions.is_data() && !BarWord::Fill.is_data());
     }

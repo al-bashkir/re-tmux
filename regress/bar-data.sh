@@ -7,7 +7,11 @@
 # the label and the percent (`AC` with no battery, with the icon of the status on request, several
 # batteries need no check here), cpu-usage is the busy percent since the last read (or the three
 # load averages with @bar-cpu-usage-display-load), ram-usage is `RAM used/total`, time is a strftime
-# format (@bar-time-format or the one of Dracula). A label is drawn as it is written. Each is a
+# format (@bar-time-format or the one of Dracula), uptime is the first item of the uptime of procps,
+# cpu-arch is uname, tmux-ram-usage is the memory of the server and its children, sys-temp is the
+# k10temp, coretemp or first thermal zone sensor, network-bandwidth is the speed of an interface
+# (the default route's, or the option's) and network-vpn is the label when an interface has an IPv4
+# address. A label is drawn as it is written. Each is a
 # block in its own colours; with @bar-powerline on there is a join glyph between two blocks (the
 # colour of the left one on the colour of the right one); a source that is missing gives no block
 # and no glyph. With status off nothing is read, and the data shows again after status on.
@@ -167,6 +171,111 @@ $TMUX set -gu @bar-time-set-timezone || fail "set failed"
 $TMUX set -g @bar-time-show-timezone true || fail "set failed"
 wait_until "the zone of the system is not shown" 'row 1 | grep -Eq "^ [A-Za-z]+ [0-9][0-9]/[0-9][0-9] [0-9][0-9]:[0-9][0-9] [A-Za-z0-9+-]+$"'
 $TMUX set -g @bar-time-format '%Y' || fail "set failed"
+
+# uptime: the first item of the uptime of procps, after the label (5 days and 20 hours here).
+echo '504000.50 100000.00' >"$D/proc/uptime"
+$TMUX set -g @bar uptime || fail "set failed"
+wait_row "the uptime is not shown" " UP 5 days"
+echo '7200.25 100.00' >"$D/proc/uptime"
+wait_row "the uptime is not 2:00" " UP 2:00"
+rm "$D/proc/uptime" || fail "rm failed"
+wait_row "the uptime is not gone" ""
+$TMUX set -g @bar-uptime-label UPTIME || fail "set failed"
+echo '90.00 100.00' >"$D/proc/uptime"
+wait_row "the uptime label is not changed" " UPTIME 1 min"
+$TMUX set -gu @bar-uptime-label || fail "set failed"
+
+# cpu-arch: the machine of uname.
+$TMUX set -g @bar cpu-arch || fail "set failed"
+wait_row "the architecture is not shown" " ARCH $(uname -m)"
+
+# tmux-ram-usage: the memory of the server and its children, rounded to GB, MB or kB.
+$TMUX set -g @bar tmux-ram-usage || fail "set failed"
+wait_until "the memory of tmux is not shown" 'row 1 | grep -Eq "^ MEM [0-9]+(GB|MB|kB)$"'
+$TMUX set -g @bar-tmux-ram-usage-label 'M#,' || fail "set failed"
+wait_until "the label of the memory of tmux is not literal" 'row 1 | grep -Eq "^ M#, [0-9]+(GB|MB|kB)$"'
+$TMUX set -gu @bar-tmux-ram-usage-label || fail "set failed"
+
+# sys-temp: the k10temp sensor, else coretemp, else the first thermal zone; a Raspberry Pi shows
+# the zone with 'C. Nothing found: no block.
+$TMUX set -g @bar sys-temp || fail "set failed"
+$TMUX set -g @bar-sys-temp-style bg=colour120,fg=colour22 || fail "set failed"
+wait_row "a missing sensor is not nothing" ""
+mkdir -p "$D/sys/class/hwmon/hwmon0" "$D/sys/class/hwmon/hwmon1" "$D/sys/class/thermal/thermal_zone0" "$D/proc/device-tree" || exit 1
+echo coretemp >"$D/sys/class/hwmon/hwmon0/name"
+echo 45000 >"$D/sys/class/hwmon/hwmon0/temp1_input"
+echo 52000 >"$D/sys/class/thermal/thermal_zone0/temp"
+wait_row "coretemp is not shown" " 45.0°C"
+colours_are '45.0' 1 22 120 || fail "the temperature has not the colours (22 on 120)"
+echo k10temp >"$D/sys/class/hwmon/hwmon1/name"
+echo 61300 >"$D/sys/class/hwmon/hwmon1/temp1_input"
+wait_row "k10temp is not preferred" " 61.3°C"
+rm "$D/sys/class/hwmon/hwmon1/name" "$D/sys/class/hwmon/hwmon1/temp1_input" || fail "rm failed"
+echo 'Raspberry Pi 4 Model B' >"$D/proc/device-tree/model"
+wait_row "the Raspberry Pi is not shown" " 52.0'C"
+rm "$D/proc/device-tree/model" "$D/sys/class/hwmon/hwmon0/name" "$D/sys/class/hwmon/hwmon0/temp1_input" || fail "rm failed"
+wait_row "the thermal zone is not shown" " 52.0°C"
+rm "$D/sys/class/thermal/thermal_zone0/temp" || fail "rm failed"
+wait_row "the missing zone is not nothing" ""
+
+# network-bandwidth: the bytes of the interface of the default route over the real time between
+# two reads. The first read has no earlier one: nothing moved.
+mkdir -p "$D/proc/net" "$D/sys/class/net/eth9/statistics" || exit 1
+printf 'Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\neth9\t00000000\t0100A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n' >"$D/proc/net/route"
+echo 0 >"$D/sys/class/net/eth9/statistics/rx_bytes"
+echo 0 >"$D/sys/class/net/eth9/statistics/tx_bytes"
+$TMUX set -g @bar network-bandwidth || fail "set failed"
+wait_row "the first read is not 0.00 B/s" " ↓   0.00 B/s  • ↑   0.00 B/s"
+$TMUX set -g @bar-network-bandwidth-show-interface on || fail "set failed"
+wait_row "the interface is not shown" " [eth9] ↓   0.00 B/s  • ↑   0.00 B/s"
+$TMUX set -gu @bar-network-bandwidth-show-interface || fail "set failed"
+(
+	i=0
+	while :; do
+		i=$((i + 1))
+		echo $((i * 10240)) >"$D/sys/class/net/eth9/statistics/rx.new" &&
+			mv "$D/sys/class/net/eth9/statistics/rx.new" "$D/sys/class/net/eth9/statistics/rx_bytes"
+		sleep 0.2
+	done
+) &
+writer=$!
+wait_until "the download is not in kB/s" 'row 1 | grep -Eq "^ ↓ +[0-9.]+ kB/s • ↑ +0.00 B/s$"'
+kill "$writer"
+wait "$writer" 2>/dev/null
+writer=
+# A counter that goes back (an interface that was reset) is 0, not a huge number.
+echo 3000000000 >"$D/sys/class/net/eth9/statistics/rx_bytes"
+wait_until "the big step is not shown" 'row 1 | grep -Eq "^ ↓ +[0-9.]+ [MG]B/s "'
+echo 5 >"$D/sys/class/net/eth9/statistics/rx_bytes"
+wait_row "a smaller counter is not 0.00 B/s" " ↓   0.00 B/s  • ↑   0.00 B/s"
+# A new interface starts again, and one that is gone draws nothing.
+mkdir -p "$D/sys/class/net/eth8/statistics" || exit 1
+echo 100 >"$D/sys/class/net/eth8/statistics/rx_bytes"
+echo 100 >"$D/sys/class/net/eth8/statistics/tx_bytes"
+$TMUX set -g @bar-network-bandwidth-interface eth8 || fail "set failed"
+wait_row "the new interface is not 0.00 B/s" " ↓   0.00 B/s  • ↑   0.00 B/s"
+$TMUX set -g @bar-network-bandwidth-interface nonexist9 || fail "set failed"
+wait_row "a missing interface is not nothing" ""
+$TMUX set -g @bar-network-bandwidth-interface ../eth9 || fail "set failed"
+wait_row "a path as the interface is not nothing" ""
+$TMUX set -gu @bar-network-bandwidth-interface || fail "set failed"
+rm "$D/proc/net/route" || fail "rm failed"
+wait_row "no default route is not nothing" ""
+
+# network-vpn: the label when the interface has an IPv4 address (the loopback has one); with
+# verbose the label (a Nerd Font icon) and the address. An interface that is not there: no block.
+$TMUX set -g @bar network-vpn || fail "set failed"
+wait_row "a missing interface is not nothing" ""
+$TMUX set -g @bar-network-vpn-interface lo || fail "set failed"
+wait_row "the VPN is not shown" " VPN-ON"
+$TMUX set -g @bar-network-vpn-verbose true || fail "set failed"
+icon=$(printf '\363\260\214\230')
+wait_row "the address of the VPN is not shown" " $icon 127.0.0.1"
+$TMUX set -g @bar-network-vpn-label 'V#,' || fail "set failed"
+wait_row "the label of the VPN is not literal" " V#,127.0.0.1"
+$TMUX set -gu @bar-network-vpn-label || fail "set failed"
+$TMUX set -g @bar-network-vpn-interface nonexist9 || fail "set failed"
+wait_row "a missing VPN interface is not nothing" ""
 
 # Powerline joins between the blocks: the colour of the left one on the colour of the right one,
 # and the colour of the last one on the bar. The bar has the colour 236.

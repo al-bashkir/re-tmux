@@ -1,5 +1,6 @@
-//! The data segments of the own status bar (no C file): `battery`, `cpu-usage`, `ram-usage` and
-//! `time`, with the texts of the Dracula theme. The server reads /proc and /sys (or the system
+//! The data segments of the own status bar (no C file): `battery`, `cpu-usage`, `ram-usage`, `time`,
+//! `uptime`, `cpu-arch`, `tmux-ram-usage`, `sys-temp`, `network-bandwidth` and `network-vpn`, with
+//! the texts of the Dracula theme. The server reads /proc and /sys (or the system
 //! calls of macOS) itself and starts no process. The parsers and the formatters are pure (bytes in,
 //! values or text out). A source is read at most once in `FRESH`, whatever the number of clients, so
 //! the bar refreshes at `status-interval` (a second at best).
@@ -10,13 +11,28 @@ use crate::agent_sidebar::client_options;
 use crate::options_::options_get_user;
 use crate::*;
 use std::cell::RefCell;
+#[cfg(not(target_os = "macos"))]
+use std::collections::HashSet;
+#[cfg(not(target_os = "macos"))]
+use std::ffi::OsStr;
+use std::net::Ipv4Addr;
+#[cfg(not(target_os = "macos"))]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(not(target_os = "macos"))]
+use std::path::Path;
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 /// How old a sample can be before it is read again. It is a little less than the second of
 /// `status-interval 1`, so a timer that fires a little early still gets a new sample.
 const FRESH: Duration = Duration::from_millis(900);
+/// The memory of tmux is read from many files, so its sample is kept longer.
+const TMUX_RAM_FRESH: Duration = Duration::from_secs(5);
+/// The most processes that the memory of tmux counts (a fork bomb must not stall the server).
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+const MAX_PROCESSES: usize = 4096;
 
 /// The name of a data word in the options (`@bar-<name>-style`).
 pub fn data_name(word: BarWord) -> &'static str {
@@ -25,17 +41,29 @@ pub fn data_name(word: BarWord) -> &'static str {
         BarWord::CpuUsage => "cpu-usage",
         BarWord::RamUsage => "ram-usage",
         BarWord::Time => "time",
+        BarWord::Uptime => "uptime",
+        BarWord::CpuArch => "cpu-arch",
+        BarWord::TmuxRamUsage => "tmux-ram-usage",
+        BarWord::SysTemp => "sys-temp",
+        BarWord::NetworkBandwidth => "network-bandwidth",
+        BarWord::NetworkVpn => "network-vpn",
         _ => "",
     }
 }
 
-/// The style of a data word when `@bar-<name>-style` is not set: the colours of Dracula.
+/// The style of a data word when `@bar-<name>-style` is not set: the colours of Dracula (`uptime`
+/// and `cpu-arch` have none: they keep the colours of the bar).
 pub fn default_style(word: BarWord) -> &'static str {
     match word {
         BarWord::Battery => "bg=#ff79c6,fg=#282a36",
         BarWord::CpuUsage => "bg=#ffb86c,fg=#282a36",
-        BarWord::RamUsage => "bg=#8be9fd,fg=#282a36",
+        BarWord::RamUsage
+        | BarWord::TmuxRamUsage
+        | BarWord::NetworkBandwidth
+        | BarWord::NetworkVpn => "bg=#8be9fd,fg=#282a36",
         BarWord::Time => "bg=#6272a4,fg=#f8f8f2",
+        BarWord::SysTemp => "bg=#50fa7b,fg=#282a36",
+        BarWord::Uptime | BarWord::CpuArch => "default",
         _ => "",
     }
 }
@@ -71,6 +99,19 @@ struct CpuSample {
     percent: f64,
 }
 
+/// The byte counters of an interface at the last read, and the speed since the read before.
+#[derive(Clone)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+struct BandwidthSample {
+    iface: Vec<u8>,
+    rx: u64,
+    tx: u64,
+    at: Instant,
+    /// Bytes per second.
+    down: f64,
+    up: f64,
+}
+
 #[derive(Default)]
 struct Caches {
     batteries: Cached<Vec<Battery>>,
@@ -78,6 +119,19 @@ struct Caches {
     load: Cached<Option<[f64; 3]>>,
     /// `MemTotal` and `MemAvailable`, in kB.
     memory: Cached<Option<(u64, u64)>>,
+    /// Seconds since boot.
+    uptime: Cached<Option<u64>>,
+    /// The temperature in thousandths of a degree, and whether it is a Raspberry Pi.
+    temp: Cached<Option<(i64, bool)>>,
+    /// The memory of the server and its children, in kB.
+    tmux_ram: Cached<Option<u64>>,
+    /// The interface of the default route.
+    route: Cached<Option<Vec<u8>>>,
+    /// One interface at a time: another interface starts again.
+    // shortcut: sessions that set different interfaces reset each other to 0.00; key the samples
+    // by interface if someone needs that.
+    bandwidth: Cached<Option<BandwidthSample>>,
+    addresses: Cached<Vec<(Vec<u8>, Ipv4Addr)>>,
 }
 
 thread_local! {
@@ -365,9 +419,147 @@ pub fn time_format(o: &TimeOptions) -> Vec<u8> {
     out
 }
 
+/// A number from the text of a file of /proc or /sys (spaces and the line end around it are fine).
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub fn parse_number<T: FromStr>(text: &[u8]) -> Option<T> {
+    std::str::from_utf8(text.trim_ascii()).ok()?.parse().ok()
+}
+
+/// The whole seconds of the first number of /proc/uptime.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub fn parse_uptime(text: &[u8]) -> Option<u64> {
+    let field = text
+        .split(u8::is_ascii_whitespace)
+        .find(|f| !f.is_empty())?;
+    parse_number(field.split(|&b| b == b'.').next()?)
+}
+
+/// The first item of the uptime of procps: `N days`, `1 day`, `H:MM` or `M min`.
+pub fn uptime_text(secs: u64) -> Vec<u8> {
+    let (days, hours, minutes) = (secs / 86400, secs / 3600 % 24, secs / 60 % 60);
+    match (days, hours) {
+        (0, 0) => format!("{minutes} min"),
+        (0, _) => format!("{hours}:{minutes:02}"),
+        (1, _) => "1 day".to_string(),
+        _ => format!("{days} days"),
+    }
+    .into_bytes()
+}
+
+/// The memory of tmux in kB as Dracula shows it: the whole GB if they are not 0 once rounded, else
+/// the whole MB if so, else the kB. The rounding is that of `printf "%.0f"`: half to even.
+pub fn ram_round_text(kb: u64) -> Vec<u8> {
+    let gb = (kb as f64 / 1048576.0).round_ties_even() as u64;
+    let mb = (kb as f64 / 1024.0).round_ties_even() as u64;
+    match (gb, mb) {
+        (0, 0) => format!("{kb}kB"),
+        (0, _) => format!("{mb}MB"),
+        _ => format!("{gb}GB"),
+    }
+    .into_bytes()
+}
+
+/// The numbers of a list of process ids (the file `children` of a task); other words are skipped.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub fn parse_pids(text: &[u8]) -> Vec<u32> {
+    text.split(u8::is_ascii_whitespace)
+        .filter_map(parse_number)
+        .collect()
+}
+
+/// The resident pages (the second number) of /proc/<pid>/statm.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub fn parse_statm_rss_pages(text: &[u8]) -> Option<u64> {
+    parse_number(text.split(u8::is_ascii_whitespace).nth(1)?)
+}
+
+/// A temperature as Dracula shows it: one decimal, `°C`, or `'C` on a Raspberry Pi.
+pub fn temp_text(milli: i64, raspberry: bool) -> Vec<u8> {
+    let unit = if raspberry { "'C" } else { "\u{b0}C" };
+    format!("{:.1}{unit}", milli as f64 / 1000.0).into_bytes()
+}
+
+/// Bytes per second since the last read; a counter that went back, or no time, is 0.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub fn byte_rate(prev: u64, now: u64, secs: f64) -> f64 {
+    if secs > 0.0 {
+        now.saturating_sub(prev) as f64 / secs
+    } else {
+        0.0
+    }
+}
+
+/// A speed as `%6s %-4s` of `%.2f` and the largest unit that is not above it.
+pub fn rate_text(bytes_per_s: f64) -> Vec<u8> {
+    let rate = if bytes_per_s.is_finite() && bytes_per_s > 0.0 {
+        bytes_per_s
+    } else {
+        0.0
+    };
+    let (divisor, unit) = [
+        (1073741824.0, "GB/s"),
+        (1048576.0, "MB/s"),
+        (1024.0, "kB/s"),
+    ]
+    .into_iter()
+    .find(|&(divisor, _)| rate >= divisor)
+    .unwrap_or((1.0, "B/s"));
+    format!("{:>6.2} {unit:<4}", rate / divisor).into_bytes()
+}
+
+/// `[<interface>] ` if given, then the speed of the download and of the upload.
+pub fn bandwidth_text(down: f64, up: f64, iface: Option<&[u8]>) -> Vec<u8> {
+    let mut out = Vec::new();
+    if let Some(iface) = iface {
+        out.extend_from_slice(&[b"[", iface, b"] "].concat());
+    }
+    out.extend_from_slice("\u{2193} ".as_bytes());
+    out.extend_from_slice(&rate_text(down));
+    out.extend_from_slice(" \u{2022} \u{2191} ".as_bytes());
+    out.extend_from_slice(&rate_text(up));
+    out
+}
+
+/// The interface of the default route (the lowest metric) from the text of /proc/net/route.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub fn default_route_iface(route: &[u8]) -> Option<Vec<u8>> {
+    route
+        .split(|&b| b == b'\n')
+        .skip(1)
+        .filter_map(|line| {
+            let mut fields = line
+                .split(u8::is_ascii_whitespace)
+                .filter(|f| !f.is_empty());
+            let (iface, destination) = (fields.next()?, fields.next()?);
+            let metric = parse_number::<u64>(fields.nth(4)?)?;
+            (destination == b"00000000").then_some((metric, iface))
+        })
+        .min_by_key(|&(metric, _)| metric)
+        .map(|(_, iface)| iface.to_vec())
+}
+
+/// Can the name be a directory in /sys/class/net? (It is a name, not a path.)
+pub fn valid_iface(name: &[u8]) -> bool {
+    !matches!(name, b"" | b"." | b"..") && !name.iter().any(|&b| b == b'/' || b == 0)
+}
+
+/// The text of `network-vpn`: the label, with the address after it when verbose; nothing when the
+/// interface has no address.
+pub fn vpn_text(address: Option<Ipv4Addr>, label: &[u8], verbose: bool) -> Vec<u8> {
+    let Some(address) = address else {
+        return Vec::new();
+    };
+    if verbose {
+        [label, address.to_string().as_bytes()].concat()
+    } else {
+        label.to_vec()
+    }
+}
+
 // ---- The readers ----
 
 /// The prefix of the /proc and /sys paths: `RETMUX_TEST_SYSROOT`, or none.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn sys_path(path: &str) -> PathBuf {
     static ROOT: OnceLock<std::ffi::OsString> = OnceLock::new();
     let mut full = ROOT
@@ -504,6 +696,222 @@ fn read_memory() -> Option<(u64, u64)> {
     Some((total / 1024, total.saturating_sub(used) / 1024))
 }
 
+#[cfg(not(target_os = "macos"))]
+fn read_uptime() -> Option<u64> {
+    parse_uptime(&read_start(&sys_path("/proc/uptime"))?)
+}
+
+/// The seconds since the boot time of the system.
+#[cfg(target_os = "macos")]
+fn read_uptime() -> Option<u64> {
+    let mut boot = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 0,
+    };
+    let mut len = size_of::<libc::timeval>();
+    // SAFETY: `boot` has the `len` bytes that the call may write; the name is a C string.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"kern.boottime".as_ptr(),
+            (&raw mut boot).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    now.checked_sub(u64::try_from(boot.tv_sec).ok()?)
+}
+
+/// The machine of `uname` (it does not change while the server runs).
+fn machine() -> &'static [u8] {
+    static MACHINE: OnceLock<Vec<u8>> = OnceLock::new();
+    MACHINE.get_or_init(|| {
+        // SAFETY: utsname holds arrays of characters only, so all zero bytes are a valid value.
+        let mut name: libc::utsname = unsafe { std::mem::zeroed() };
+        // SAFETY: `name` is a utsname, which the call fills.
+        if unsafe { libc::uname(&mut name) } != 0 {
+            return Vec::new();
+        }
+        // SAFETY: after a good call `machine` is a C string inside the array.
+        unsafe { CStr::from_ptr(name.machine.as_ptr()) }
+            .to_bytes()
+            .to_vec()
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn read_temp() -> Option<(i64, bool)> {
+    let read = |path: &Path| parse_number::<i64>(&read_start(path)?);
+    let zone = sys_path("/sys/class/thermal/thermal_zone0/temp");
+    let model = read_start(&sys_path("/proc/device-tree/model")).unwrap_or_default();
+    if model.windows(9).any(|w| w == b"Raspberry") {
+        return Some((read(&zone)?, true));
+    }
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(sys_path("/sys/class/hwmon"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    dirs.sort();
+    let (mut k10temp, mut coretemp) = (None, None);
+    for dir in dirs {
+        let name = read_start(&dir.join("name")).unwrap_or_default();
+        match name.trim_ascii() {
+            b"k10temp" => k10temp.get_or_insert(dir),
+            b"coretemp" => coretemp.get_or_insert(dir),
+            _ => continue,
+        };
+    }
+    [k10temp, coretemp]
+        .into_iter()
+        .flatten()
+        .map(|dir| dir.join("temp1_input"))
+        .chain([zone])
+        .find_map(|path| read(&path))
+        .map(|milli| (milli, false))
+}
+
+/// The temperature comes later on a Mac.
+#[cfg(target_os = "macos")]
+fn read_temp() -> Option<(i64, bool)> {
+    None
+}
+
+/// The resident memory in kB of the server and of all its descendants. They are found through
+/// `/proc/<pid>/task/<tid>/children`, not by a scan of /proc, and /proc is the real one.
+#[cfg(not(target_os = "macos"))]
+fn read_tmux_ram() -> Option<u64> {
+    // SAFETY: sysconf has no pointer argument.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let page_kb = u64::try_from(page).ok()? / 1024;
+    let mut seen = HashSet::new();
+    let mut todo = vec![std::process::id()];
+    let mut total = 0u64;
+    while let Some(pid) = todo.pop() {
+        if seen.len() >= MAX_PROCESSES || !seen.insert(pid) {
+            continue;
+        }
+        let statm = read_start(Path::new(&format!("/proc/{pid}/statm")));
+        if let Some(pages) = statm.and_then(|text| parse_statm_rss_pages(&text)) {
+            total = total.saturating_add(pages.saturating_mul(page_kb));
+        }
+        let tasks = std::fs::read_dir(format!("/proc/{pid}/task"));
+        for task in tasks.into_iter().flatten().flatten() {
+            let Some(text) = read_start(&task.path().join("children")) else {
+                continue;
+            };
+            // A text that fills the read cap can end inside a number: keep whole numbers only.
+            let whole = if text.len() >= 4096 {
+                &text[..text.iter().rposition(u8::is_ascii_whitespace).unwrap_or(0)]
+            } else {
+                &text[..]
+            };
+            todo.extend(parse_pids(whole));
+        }
+    }
+    (total > 0).then_some(total)
+}
+
+/// The memory of tmux comes later on a Mac.
+#[cfg(target_os = "macos")]
+fn read_tmux_ram() -> Option<u64> {
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn read_route() -> Option<Vec<u8>> {
+    default_route_iface(&read_start(&sys_path("/proc/net/route"))?)
+}
+
+/// The route comes later on a Mac.
+#[cfg(target_os = "macos")]
+fn read_route() -> Option<Vec<u8>> {
+    None
+}
+
+/// The counters of `iface` now, and the speed since `prev` if that was the same interface.
+#[cfg(not(target_os = "macos"))]
+fn read_bandwidth(
+    prev: &Option<BandwidthSample>,
+    iface: &[u8],
+    now: Instant,
+) -> Option<BandwidthSample> {
+    let dir = sys_path("/sys/class/net")
+        .join(OsStr::from_bytes(iface))
+        .join("statistics");
+    let counter = |name: &str| parse_number::<u64>(&read_start(&dir.join(name))?);
+    let (rx, tx) = (counter("rx_bytes")?, counter("tx_bytes")?);
+    let (down, up) = match prev.as_ref().filter(|p| p.iface == iface) {
+        Some(p) => {
+            let secs = now.saturating_duration_since(p.at).as_secs_f64();
+            (byte_rate(p.rx, rx, secs), byte_rate(p.tx, tx, secs))
+        }
+        // The first read has no earlier counters.
+        None => (0.0, 0.0),
+    };
+    Some(BandwidthSample {
+        iface: iface.to_vec(),
+        rx,
+        tx,
+        at: now,
+        down,
+        up,
+    })
+}
+
+/// The speed comes later on a Mac.
+#[cfg(target_os = "macos")]
+fn read_bandwidth(
+    _prev: &Option<BandwidthSample>,
+    _iface: &[u8],
+    _now: Instant,
+) -> Option<BandwidthSample> {
+    None
+}
+
+/// The IPv4 address of each interface that has one.
+fn read_addresses() -> Vec<(Vec<u8>, Ipv4Addr)> {
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: `list` is the place where the call puts the head of its list; it is freed below.
+    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut node = list;
+    while !node.is_null() {
+        // SAFETY: `node` is an entry of the list of getifaddrs, which lives until freeifaddrs.
+        let entry = unsafe { &*node };
+        node = entry.ifa_next;
+        if entry.ifa_addr.is_null() || entry.ifa_name.is_null() {
+            continue;
+        }
+        // SAFETY: `ifa_addr` is not null, so it points to a sockaddr.
+        if i32::from(unsafe { (*entry.ifa_addr).sa_family }) != libc::AF_INET {
+            continue;
+        }
+        // SAFETY: the family is AF_INET, so the address is a sockaddr_in; the name is a C string.
+        let (sin, name) = unsafe {
+            (
+                &*entry.ifa_addr.cast::<libc::sockaddr_in>(),
+                CStr::from_ptr(entry.ifa_name),
+            )
+        };
+        let address = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+        out.push((name.to_bytes().to_vec(), address));
+    }
+    // SAFETY: `list` came from a good getifaddrs and nothing points into it any more.
+    unsafe { libc::freeifaddrs(list) };
+    out
+}
+
 // ---- The words ----
 
 /// `true` and its friends. An option that is not one of them is false.
@@ -572,6 +980,65 @@ pub unsafe fn data_markup(word: BarWord, c: *mut client) -> Vec<u8> {
         BarWord::RamUsage => {
             let memory = CACHES.with_borrow_mut(|c| *c.memory.get(now, FRESH, |_| read_memory()));
             ram_text(&text_option(oo, &opt("label"), "RAM"), memory)
+        }
+        BarWord::Uptime => {
+            let up = CACHES.with_borrow_mut(|c| *c.uptime.get(now, FRESH, |_| read_uptime()));
+            up.map_or_default(|secs| {
+                labelled(&text_option(oo, &opt("label"), "UP"), &uptime_text(secs))
+            })
+        }
+        BarWord::CpuArch => match machine() {
+            [] => Vec::new(),
+            machine => labelled(&text_option(oo, &opt("label"), "ARCH"), machine),
+        },
+        BarWord::TmuxRamUsage => {
+            let kb = CACHES
+                .with_borrow_mut(|c| *c.tmux_ram.get(now, TMUX_RAM_FRESH, |_| read_tmux_ram()));
+            kb.map_or_default(|kb| {
+                labelled(&text_option(oo, &opt("label"), "MEM"), &ram_round_text(kb))
+            })
+        }
+        BarWord::SysTemp => {
+            let temp = CACHES.with_borrow_mut(|c| *c.temp.get(now, FRESH, |_| read_temp()));
+            temp.map_or_default(|(milli, raspberry)| temp_text(milli, raspberry))
+        }
+        BarWord::NetworkBandwidth => {
+            let named = text_option(oo, &opt("interface"), "");
+            let iface = if named.is_empty() {
+                CACHES.with_borrow_mut(|c| c.route.get(now, FRESH, |_| read_route()).clone())
+            } else {
+                Some(named)
+            };
+            let sample = iface.filter(|i| valid_iface(i)).and_then(|iface| {
+                CACHES.with_borrow_mut(|c| {
+                    // Another interface than the one of the sample starts again at once.
+                    let same = c.bandwidth.value.as_ref().is_some_and(|s| s.iface == iface);
+                    let age = if same { FRESH } else { Duration::ZERO };
+                    c.bandwidth
+                        .get(now, age, |prev| read_bandwidth(prev, &iface, now))
+                        .clone()
+                })
+            });
+            let show = flag_option(oo, &opt("show-interface"), false);
+            sample.map_or_default(|s| {
+                bandwidth_text(s.down, s.up, show.then_some(s.iface.as_slice()))
+            })
+        }
+        BarWord::NetworkVpn => {
+            let iface = text_option(oo, &opt("interface"), "tun0");
+            let verbose = flag_option(oo, &opt("verbose"), false);
+            let label = text_option(
+                oo,
+                &opt("label"),
+                if verbose { "\u{f0318} " } else { "VPN-ON" },
+            );
+            let address = CACHES.with_borrow_mut(|c| {
+                let list = c.addresses.get(now, FRESH, |_| read_addresses());
+                list.iter()
+                    .find(|(name, _)| *name == iface)
+                    .map(|&(_, a)| a)
+            });
+            vpn_text(address, &label, verbose)
         }
         BarWord::Time => {
             return padded(&time_format(&TimeOptions {
@@ -767,6 +1234,129 @@ mod tests {
         assert_eq!(time_format(&o), b"%R a%%#####, ");
         o.format = b"%H".to_vec();
         assert_eq!(time_format(&o), b"%H");
+    }
+
+    #[test]
+    fn uptime_texts() {
+        assert_eq!(parse_uptime(b"12345.67 54321.00\n"), Some(12345));
+        assert_eq!(parse_uptime(b"0.00 0.00\n"), Some(0));
+        assert_eq!(parse_uptime(b""), None);
+        assert_eq!(parse_uptime(b"x 1\n"), None);
+        assert_eq!(parse_uptime(b"-5.0 1\n"), None);
+        assert_eq!(uptime_text(5 * 86400 + 20 * 3600), b"5 days");
+        assert_eq!(uptime_text(86400), b"1 day");
+        assert_eq!(uptime_text(2 * 3600 + 15 * 60), b"2:15");
+        assert_eq!(uptime_text(3600 + 5 * 60), b"1:05");
+        assert_eq!(uptime_text(45 * 60), b"45 min");
+        assert_eq!(uptime_text(59), b"0 min");
+        assert_eq!(uptime_text(30), b"0 min");
+        assert_eq!(uptime_text(u64::MAX), b"213503982334601 days");
+    }
+
+    #[test]
+    fn tmux_memory_rounds_gb_first() {
+        assert_eq!(ram_round_text(1_200_000), b"1GB");
+        // 0.57 GB is 1 GB: the GB are rounded first.
+        assert_eq!(ram_round_text(600_000), b"1GB");
+        assert_eq!(ram_round_text(400_000), b"391MB");
+        assert_eq!(ram_round_text(400), b"400kB");
+        // printf "%.0f" rounds half to even: 0.5 GB is 0, 1.5 GB is 2, 2.5 GB is 2.
+        assert_eq!(ram_round_text(524_288), b"512MB");
+        assert_eq!(ram_round_text(3 * 524_288), b"2GB");
+        assert_eq!(ram_round_text(5 * 524_288), b"2GB");
+        // The same for the MB: 0.5 MB is 0, so the kB are shown.
+        assert_eq!(ram_round_text(512), b"512kB");
+        assert_eq!(ram_round_text(1536), b"2MB");
+        assert_eq!(ram_round_text(0), b"0kB");
+    }
+
+    #[test]
+    fn pids_and_pages() {
+        assert_eq!(parse_pids(b"12 345  6\n"), [12, 345, 6]);
+        assert_eq!(parse_pids(b"\n"), Vec::<u32>::new());
+        assert_eq!(parse_pids(b"1 x 3"), [1, 3]);
+        assert_eq!(parse_statm_rss_pages(b"100 25 10 1 0 5 0\n"), Some(25));
+        assert_eq!(parse_statm_rss_pages(b"100\n"), None);
+        assert_eq!(parse_statm_rss_pages(b"100 x\n"), None);
+    }
+
+    #[test]
+    fn temperatures() {
+        assert_eq!(temp_text(45000, false), "45.0\u{b0}C".as_bytes());
+        assert_eq!(temp_text(45000, true), b"45.0'C");
+        assert_eq!(temp_text(61300, false), "61.3\u{b0}C".as_bytes());
+        assert_eq!(temp_text(-5000, false), "-5.0\u{b0}C".as_bytes());
+        assert_eq!(parse_number::<i64>(b"45000\n"), Some(45000));
+        assert_eq!(parse_number::<i64>(b"x"), None);
+        assert_eq!(parse_number::<u64>(b""), None);
+        assert_eq!(parse_number::<u64>(b"-1"), None);
+    }
+
+    #[test]
+    fn rates() {
+        assert_eq!(rate_text(0.0), b"  0.00 B/s ");
+        assert_eq!(rate_text(1263.0), b"  1.23 kB/s");
+        assert_eq!(rate_text(1023.0), b"1023.00 B/s ");
+        assert_eq!(rate_text(1024.0), b"  1.00 kB/s");
+        assert_eq!(rate_text(5.0 * 1048576.0), b"  5.00 MB/s");
+        assert_eq!(rate_text(3.0 * 1073741824.0), b"  3.00 GB/s");
+        assert_eq!(rate_text(f64::NAN), b"  0.00 B/s ");
+        assert_eq!(rate_text(-4.0), b"  0.00 B/s ");
+        assert_eq!(
+            bandwidth_text(1263.0, 0.0, None),
+            "\u{2193}   1.23 kB/s \u{2022} \u{2191}   0.00 B/s ".as_bytes()
+        );
+        assert_eq!(
+            bandwidth_text(0.0, 0.0, Some(b"wlan0")),
+            "[wlan0] \u{2193}   0.00 B/s  \u{2022} \u{2191}   0.00 B/s ".as_bytes()
+        );
+        // The counters: bytes since the last read over the real seconds; a counter that went
+        // back, or no time between the reads, is 0.
+        assert_eq!(byte_rate(1000, 3000, 2.0), 1000.0);
+        assert_eq!(byte_rate(3000, 1000, 2.0), 0.0);
+        assert_eq!(byte_rate(1000, 3000, 0.0), 0.0);
+        assert_eq!(byte_rate(0, u64::MAX, 1.0), u64::MAX as f64);
+    }
+
+    #[test]
+    fn default_route() {
+        let route = b"Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
+            wlp0s20f3\t00000000\t0100A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n\
+            wlp0s20f3\t0000A8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0\n";
+        assert_eq!(default_route_iface(route), Some(b"wlp0s20f3".to_vec()));
+        // The lowest metric wins.
+        let two = [
+            &route[..],
+            b"tun0\t00000000\t0100A8C0\t0003\t0\t0\t50\t00000000\t0\t0\t0\n",
+        ]
+        .concat();
+        assert_eq!(default_route_iface(&two), Some(b"tun0".to_vec()));
+        assert_eq!(default_route_iface(&route[..route.len() / 3]), None);
+        assert_eq!(default_route_iface(b""), None);
+        assert_eq!(default_route_iface(b"Iface\tDestination\n"), None);
+    }
+
+    #[test]
+    fn interface_names() {
+        assert!(valid_iface(b"wlp0s20f3"));
+        assert!(valid_iface(b"eth0.100"));
+        assert!(!valid_iface(b""));
+        assert!(!valid_iface(b"."));
+        assert!(!valid_iface(b".."));
+        assert!(!valid_iface(b"../../etc"));
+        assert!(!valid_iface(b"a/b"));
+    }
+
+    #[test]
+    fn vpn_texts() {
+        let ip = Some(Ipv4Addr::new(127, 0, 0, 1));
+        assert_eq!(vpn_text(ip, b"VPN-ON", false), b"VPN-ON");
+        assert_eq!(
+            vpn_text(ip, "\u{f0318} ".as_bytes(), true),
+            "\u{f0318} 127.0.0.1".as_bytes()
+        );
+        assert_eq!(vpn_text(None, b"VPN-ON", false), b"");
+        assert_eq!(vpn_text(None, b"VPN-ON", true), b"");
     }
 
     #[test]
