@@ -185,7 +185,6 @@ use crate::{
     format_draw_::*,
     fuzzy::*,
     grid_::*,
-    grid_reader_::*,
     grid_view::*,
     hooks::*,
     hyperlinks_::*,
@@ -967,9 +966,8 @@ struct grid {
 }
 
 /// Virtual cursor in a grid.
-#[repr(C)]
-struct grid_reader {
-    gd: *mut grid,
+struct grid_reader<'a> {
+    gd: &'a grid,
     cx: u32,
     cy: u32,
 }

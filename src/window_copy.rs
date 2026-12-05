@@ -2387,13 +2387,13 @@ pub unsafe fn window_copy_cmd_selection_mode(
                 std::mem::swap(&mut sx, &mut ex);
                 std::mem::swap(&mut sy, &mut ey);
             }
-            let mut gr: grid_reader = zeroed();
-            grid_reader_start(&raw mut gr, screen_grid((*data).backing), sx, sy);
-            grid_reader_cursor_start_of_line(&raw mut gr, 1);
-            grid_reader_get_cursor(&raw mut gr, &raw mut sx, &raw mut sy);
-            grid_reader_start(&raw mut gr, screen_grid((*data).backing), ex, ey);
-            grid_reader_cursor_end_of_line(&raw mut gr, 1, 0);
-            grid_reader_get_cursor(&raw mut gr, &raw mut ex, &raw mut ey);
+            // SAFETY: nothing changes the backing grid while the readers live.
+            let mut gr = grid_reader::new(&*screen_grid((*data).backing), sx, sy);
+            gr.cursor_start_of_line(1);
+            (sx, sy) = gr.get_cursor();
+            let mut gr = grid_reader::new(&*screen_grid((*data).backing), ex, ey);
+            gr.cursor_end_of_line(1, 0);
+            (ex, ey) = gr.get_cursor();
 
             (*data).rectflag = false;
             (*data).selx = sx;
@@ -7106,16 +7106,16 @@ pub unsafe fn window_copy_cursor_start_of_line(wme: *mut window_mode_entry) {
     unsafe {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let back_s: *mut screen = (*data).backing;
-        let mut gr: grid_reader = zeroed();
 
         let mut px = (*data).cx;
         let hsize = screen_hsize(back_s);
         let mut py = hsize + (*data).cy - (*data).oy;
         let oldy = (*data).cy;
 
-        grid_reader_start(&raw mut gr, screen_grid(back_s), px, py);
-        grid_reader_cursor_start_of_line(&raw mut gr, 1);
-        grid_reader_get_cursor(&raw mut gr, &raw mut px, &raw mut py);
+        // SAFETY: nothing changes the backing grid while the reader lives.
+        let mut gr = grid_reader::new(&*screen_grid(back_s), px, py);
+        gr.cursor_start_of_line(1);
+        (px, py) = gr.get_cursor();
         window_copy_acquire_cursor_up(wme, hsize, (*data).oy, oldy, px, py);
     }
 }
@@ -7124,16 +7124,16 @@ pub unsafe fn window_copy_cursor_back_to_indentation(wme: *mut window_mode_entry
     unsafe {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let back_s: *mut screen = (*data).backing;
-        let mut gr: grid_reader = zeroed();
 
         let mut px = (*data).cx;
         let hsize = screen_hsize(back_s);
         let mut py = hsize + (*data).cy - (*data).oy;
         let oldy = (*data).cy;
 
-        grid_reader_start(&raw mut gr, screen_grid(back_s), px, py);
-        grid_reader_cursor_back_to_indentation(&raw mut gr);
-        grid_reader_get_cursor(&raw mut gr, &raw mut px, &raw mut py);
+        // SAFETY: nothing changes the backing grid while the reader lives.
+        let mut gr = grid_reader::new(&*screen_grid(back_s), px, py);
+        gr.cursor_back_to_indentation();
+        (px, py) = gr.get_cursor();
         window_copy_acquire_cursor_up(wme, hsize, (*data).oy, oldy, px, py);
     }
 }
@@ -7142,20 +7142,20 @@ pub unsafe fn window_copy_cursor_end_of_line(wme: *mut window_mode_entry) {
     unsafe {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let back_s: *mut screen = (*data).backing;
-        let mut gr: grid_reader = zeroed();
 
         let mut px = (*data).cx;
         let hsize = screen_hsize(back_s);
         let mut py = hsize + (*data).cy - (*data).oy;
         let oldy = (*data).cy;
 
-        grid_reader_start(&raw mut gr, screen_grid(back_s), px, py);
+        // SAFETY: nothing changes the backing grid while the reader lives.
+        let mut gr = grid_reader::new(&*screen_grid(back_s), px, py);
         if !(*data).screen.sel.is_null() && (*data).rectflag {
-            grid_reader_cursor_end_of_line(&raw mut gr, 1, 1);
+            gr.cursor_end_of_line(1, 1);
         } else {
-            grid_reader_cursor_end_of_line(&raw mut gr, 1, 0);
+            gr.cursor_end_of_line(1, 0);
         }
-        grid_reader_get_cursor(&raw mut gr, &raw mut px, &raw mut py);
+        (px, py) = gr.get_cursor();
         if (*data).screen.sel.is_null() || !(*data).rectflag {
             px = window_copy_cursor_limit(wme, py, false);
         }
@@ -7234,16 +7234,16 @@ pub unsafe fn window_copy_cursor_left(wme: *mut window_mode_entry) {
     unsafe {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let back_s: *mut screen = (*data).backing;
-        let mut gr: grid_reader = zeroed();
 
         let mut px = (*data).cx;
         let hsize = screen_hsize(back_s);
         let mut py = hsize + (*data).cy - (*data).oy;
         let oldy = (*data).cy;
 
-        grid_reader_start(&raw mut gr, screen_grid(back_s), px, py);
-        grid_reader_cursor_left(&raw mut gr, 1);
-        grid_reader_get_cursor(&raw mut gr, &raw mut px, &raw mut py);
+        // SAFETY: nothing changes the backing grid while the reader lives.
+        let mut gr = grid_reader::new(&*screen_grid(back_s), px, py);
+        gr.cursor_left(1);
+        (px, py) = gr.get_cursor();
         window_copy_acquire_cursor_up(wme, hsize, (*data).oy, oldy, px, py);
     }
 }
@@ -7254,7 +7254,6 @@ pub unsafe fn window_copy_cursor_right(wme: *mut window_mode_entry, all: i32) {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let oo: *mut options = (*(*wp).window).options;
         let back_s: *mut screen = (*data).backing;
-        let mut gr: grid_reader = zeroed();
 
         let mut px = (*data).cx;
         let hsize = screen_hsize(back_s);
@@ -7262,9 +7261,10 @@ pub unsafe fn window_copy_cursor_right(wme: *mut window_mode_entry, all: i32) {
         let oldy = (*data).cy;
         let onemore = window_copy_onemore(oo);
 
-        grid_reader_start(&raw mut gr, screen_grid(back_s), px, py);
-        grid_reader_cursor_right(&raw mut gr, 1, all, onemore);
-        grid_reader_get_cursor(&raw mut gr, &raw mut px, &raw mut py);
+        // SAFETY: nothing changes the backing grid while the reader lives.
+        let mut gr = grid_reader::new(&*screen_grid(back_s), px, py);
+        gr.cursor_right(1, all, onemore);
+        (px, py) = gr.get_cursor();
         window_copy_acquire_cursor_down(
             wme,
             hsize,
@@ -7446,16 +7446,16 @@ pub unsafe fn window_copy_cursor_jump(wme: *mut window_mode_entry) {
     unsafe {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let back_s: *mut screen = (*data).backing;
-        let mut gr: grid_reader = zeroed();
 
         let mut px = (*data).cx + 1;
         let hsize = screen_hsize(back_s);
         let mut py = hsize + (*data).cy - (*data).oy;
         let oldy = (*data).cy;
 
-        grid_reader_start(&raw mut gr, screen_grid(back_s), px, py);
-        if grid_reader_cursor_jump(&raw mut gr, (*data).jumpchar) != 0 {
-            grid_reader_get_cursor(&raw mut gr, &raw mut px, &raw mut py);
+        // SAFETY: nothing changes the backing grid while the reader lives.
+        let mut gr = grid_reader::new(&*screen_grid(back_s), px, py);
+        if gr.cursor_jump(&*(*data).jumpchar) {
+            (px, py) = gr.get_cursor();
             window_copy_acquire_cursor_down(
                 wme,
                 hsize,
@@ -7474,17 +7474,17 @@ pub unsafe fn window_copy_cursor_jump_back(wme: *mut window_mode_entry) {
     unsafe {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let back_s: *mut screen = (*data).backing;
-        let mut gr: grid_reader = zeroed();
 
         let mut px = (*data).cx;
         let hsize = screen_hsize(back_s);
         let mut py = hsize + (*data).cy - (*data).oy;
         let oldy = (*data).cy;
 
-        grid_reader_start(&raw mut gr, screen_grid(back_s), px, py);
-        grid_reader_cursor_left(&raw mut gr, 0);
-        if grid_reader_cursor_jump_back(&raw mut gr, (*data).jumpchar) != 0 {
-            grid_reader_get_cursor(&raw mut gr, &raw mut px, &raw mut py);
+        // SAFETY: nothing changes the backing grid while the reader lives.
+        let mut gr = grid_reader::new(&*screen_grid(back_s), px, py);
+        gr.cursor_left(0);
+        if gr.cursor_jump_back(&*(*data).jumpchar) {
+            (px, py) = gr.get_cursor();
             window_copy_acquire_cursor_up(wme, hsize, (*data).oy, oldy, px, py);
         }
     }
@@ -7494,17 +7494,17 @@ pub unsafe fn window_copy_cursor_jump_to(wme: *mut window_mode_entry) {
     unsafe {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let back_s: *mut screen = (*data).backing;
-        let mut gr: grid_reader = zeroed();
 
         let mut px = (*data).cx + 2;
         let hsize = screen_hsize(back_s);
         let mut py = hsize + (*data).cy - (*data).oy;
         let oldy = (*data).cy;
 
-        grid_reader_start(&raw mut gr, screen_grid(back_s), px, py);
-        if grid_reader_cursor_jump(&raw mut gr, (*data).jumpchar) != 0 {
-            grid_reader_cursor_left(&raw mut gr, 1);
-            grid_reader_get_cursor(&raw mut gr, &raw mut px, &raw mut py);
+        // SAFETY: nothing changes the backing grid while the reader lives.
+        let mut gr = grid_reader::new(&*screen_grid(back_s), px, py);
+        if gr.cursor_jump(&*(*data).jumpchar) {
+            gr.cursor_left(1);
+            (px, py) = gr.get_cursor();
             window_copy_acquire_cursor_down(
                 wme,
                 hsize,
@@ -7524,7 +7524,6 @@ pub unsafe fn window_copy_cursor_jump_to_back(wme: *mut window_mode_entry) {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let oo: *mut options = (*(*(*wme).wp).window).options;
         let back_s: *mut screen = (*data).backing;
-        let mut gr: grid_reader = zeroed();
 
         let mut px = (*data).cx;
         let hsize = screen_hsize(back_s);
@@ -7532,12 +7531,13 @@ pub unsafe fn window_copy_cursor_jump_to_back(wme: *mut window_mode_entry) {
         let oldy = (*data).cy;
         let onemore = window_copy_onemore(oo);
 
-        grid_reader_start(&raw mut gr, screen_grid(back_s), px, py);
-        grid_reader_cursor_left(&raw mut gr, 0);
-        grid_reader_cursor_left(&raw mut gr, 0);
-        if grid_reader_cursor_jump_back(&raw mut gr, (*data).jumpchar) != 0 {
-            grid_reader_cursor_right(&raw mut gr, 1, 0, onemore);
-            grid_reader_get_cursor(&raw mut gr, &raw mut px, &raw mut py);
+        // SAFETY: nothing changes the backing grid while the reader lives.
+        let mut gr = grid_reader::new(&*screen_grid(back_s), px, py);
+        gr.cursor_left(0);
+        gr.cursor_left(0);
+        if gr.cursor_jump_back(&*(*data).jumpchar) {
+            gr.cursor_right(1, 0, onemore);
+            (px, py) = gr.get_cursor();
             window_copy_acquire_cursor_up(wme, hsize, (*data).oy, oldy, px, py);
         }
     }
@@ -7547,16 +7547,16 @@ pub unsafe fn window_copy_cursor_next_word(wme: *mut window_mode_entry, separato
     unsafe {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let back_s: *mut screen = (*data).backing;
-        let mut gr: grid_reader = zeroed();
 
         let mut px = (*data).cx;
         let hsize = screen_hsize(back_s);
         let mut py = hsize + (*data).cy - (*data).oy;
         let oldy = (*data).cy;
 
-        grid_reader_start(&raw mut gr, screen_grid(back_s), px, py);
-        grid_reader_cursor_next_word(&raw mut gr, separators);
-        grid_reader_get_cursor(&raw mut gr, &raw mut px, &raw mut py);
+        // SAFETY: nothing changes the backing grid while the reader lives.
+        let mut gr = grid_reader::new(&*screen_grid(back_s), px, py);
+        gr.cursor_next_word(CStr::from_ptr(separators.cast()).to_bytes());
+        (px, py) = gr.get_cursor();
         window_copy_acquire_cursor_down(
             wme,
             hsize,
@@ -7582,24 +7582,24 @@ pub unsafe fn window_copy_cursor_next_word_end_pos(
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let oo: *mut options = (*(*wp).window).options;
         let back_s: *mut screen = (*data).backing;
-        let mut gr: grid_reader = zeroed();
 
         let mut px = (*data).cx;
         let hsize = screen_hsize(back_s);
         let mut py = hsize + (*data).cy - (*data).oy;
 
-        grid_reader_start(&raw mut gr, screen_grid(back_s), px, py);
+        // SAFETY: nothing changes the backing grid while the reader lives.
+        let mut gr = grid_reader::new(&*screen_grid(back_s), px, py);
         if modekey::try_from(options_get_number_(oo, "mode-keys") as i32) == Ok(modekey::MODEKEY_VI)
         {
-            if !grid_reader_in_set(&raw mut gr, WHITESPACE) {
-                grid_reader_cursor_right(&raw mut gr, 0, 0, 0);
+            if !gr.in_set(WHITESPACE) {
+                gr.cursor_right(0, 0, 0);
             }
-            grid_reader_cursor_next_word_end(&raw mut gr, separators);
-            grid_reader_cursor_left(&raw mut gr, 1);
+            gr.cursor_next_word_end(CStr::from_ptr(separators.cast()).to_bytes());
+            gr.cursor_left(1);
         } else {
-            grid_reader_cursor_next_word_end(&raw mut gr, separators);
+            gr.cursor_next_word_end(CStr::from_ptr(separators.cast()).to_bytes());
         }
-        grid_reader_get_cursor(&raw mut gr, &raw mut px, &raw mut py);
+        (px, py) = gr.get_cursor();
         *ppx = px;
         *ppy = py;
     }
@@ -7616,25 +7616,25 @@ pub unsafe fn window_copy_cursor_next_word_end(
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let oo: *mut options = (*(*wp).window).options;
         let back_s: *mut screen = (*data).backing;
-        let mut gr: grid_reader = zeroed();
 
         let mut px = (*data).cx;
         let hsize = screen_hsize(back_s);
         let mut py = hsize + (*data).cy - (*data).oy;
         let oldy = (*data).cy;
 
-        grid_reader_start(&raw mut gr, screen_grid(back_s), px, py);
+        // SAFETY: nothing changes the backing grid while the reader lives.
+        let mut gr = grid_reader::new(&*screen_grid(back_s), px, py);
         if modekey::try_from(options_get_number_(oo, "mode-keys") as i32) == Ok(modekey::MODEKEY_VI)
         {
-            if !grid_reader_in_set(&raw mut gr, WHITESPACE) {
-                grid_reader_cursor_right(&raw mut gr, 0, 0, 0);
+            if !gr.in_set(WHITESPACE) {
+                gr.cursor_right(0, 0, 0);
             }
-            grid_reader_cursor_next_word_end(&raw mut gr, separators);
-            grid_reader_cursor_left(&raw mut gr, 1);
+            gr.cursor_next_word_end(CStr::from_ptr(separators.cast()).to_bytes());
+            gr.cursor_left(1);
         } else {
-            grid_reader_cursor_next_word_end(&raw mut gr, separators);
+            gr.cursor_next_word_end(CStr::from_ptr(separators.cast()).to_bytes());
         }
-        grid_reader_get_cursor(&raw mut gr, &raw mut px, &raw mut py);
+        (px, py) = gr.get_cursor();
         window_copy_acquire_cursor_down(
             wme,
             hsize,
@@ -7658,22 +7658,21 @@ pub unsafe fn window_copy_cursor_previous_word_pos(
     unsafe {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let back_s: *mut screen = (*data).backing;
-        let mut gr: grid_reader = zeroed();
 
         let mut px = (*data).cx;
         let hsize = screen_hsize(back_s);
         let mut py = hsize + (*data).cy - (*data).oy;
 
-        grid_reader_start(&raw mut gr, screen_grid(back_s), px, py);
-        grid_reader_cursor_previous_word(
-            &raw mut gr,
-            separators,
+        // SAFETY: nothing changes the backing grid while the reader lives.
+        let mut gr = grid_reader::new(&*screen_grid(back_s), px, py);
+        gr.cursor_previous_word(
+            CStr::from_ptr(separators.cast()).to_bytes(),
             // already=
             0,
             // stop_at_eol=
             true,
         );
-        grid_reader_get_cursor(&raw mut gr, &raw mut px, &raw mut py);
+        (px, py) = gr.get_cursor();
         *ppx = px;
         *ppy = py;
     }
@@ -7689,7 +7688,6 @@ pub unsafe fn window_copy_cursor_previous_word(
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let w: *mut window = (*(*wme).wp).window;
         let back_s: *mut screen = (*data).backing;
-        let mut gr: grid_reader = zeroed();
 
         let stop_at_eol = matches!(
             modekey::try_from(options_get_number_((*w).options, "mode-keys") as i32),
@@ -7701,9 +7699,14 @@ pub unsafe fn window_copy_cursor_previous_word(
         let mut py = hsize + (*data).cy - (*data).oy;
         let oldy = (*data).cy;
 
-        grid_reader_start(&raw mut gr, screen_grid(back_s), px, py);
-        grid_reader_cursor_previous_word(&raw mut gr, separators, already, stop_at_eol);
-        grid_reader_get_cursor(&raw mut gr, &raw mut px, &raw mut py);
+        // SAFETY: nothing changes the backing grid while the reader lives.
+        let mut gr = grid_reader::new(&*screen_grid(back_s), px, py);
+        gr.cursor_previous_word(
+            CStr::from_ptr(separators.cast()).to_bytes(),
+            already,
+            stop_at_eol,
+        );
+        (px, py) = gr.get_cursor();
         window_copy_acquire_cursor_up(wme, hsize, (*data).oy, oldy, px, py);
     }
 }
