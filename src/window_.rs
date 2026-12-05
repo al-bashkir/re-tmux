@@ -14,7 +14,7 @@
 use crate::compat::HOST_NAME_MAX;
 use crate::libc::{
     FIONREAD, FNM_CASEFOLD, TIOCSWINSZ, close, fnmatch, free, gethostname, gettimeofday, ioctl,
-    isspace, memset, regcomp, regex_t, regexec, regfree, strlen, winsize,
+    memset, regcomp, regex_t, regexec, regfree, winsize,
 };
 use crate::options_::{options_create, options_free, options_get_number___};
 #[cfg(feature = "utempter")]
@@ -2294,13 +2294,13 @@ pub unsafe fn window_pane_search(
         for j in 0..screen_size_y(s) {
             i = j;
 
-            let line = grid_view_string_cells(screen_grid(s), 0, i, screen_size_x(s));
-            for n in (1..=strlen(line)).rev() {
-                if isspace(line.add(n - 1) as c_uchar as c_int) == 0 {
-                    break;
-                }
-                *line.add(n - 1) = b'\0' as _;
-            }
+            let mut line = grid_view_string_cells(screen_grid(s), 0, i, screen_size_x(s));
+            // The line is a C string: it ends at its first NUL byte. C also cuts the white space at
+            // its end. The code here did not (it gave `isspace` the low byte of the address of the
+            // byte, not the byte), so the line is not cut, as before.
+            line.truncate(line.iter().position(|&c| c == 0).unwrap_or(line.len()));
+            line.push(b'\0');
+            let line = line.as_ptr();
 
             log_debug!("{}: {}", "window_pane_search", _s(line));
             found = if regex == 0 {
@@ -2308,7 +2308,6 @@ pub unsafe fn window_pane_search(
             } else {
                 regexec(&r, line, 0, null_mut(), 0) == 0
             };
-            free(line as _);
 
             if found {
                 break;

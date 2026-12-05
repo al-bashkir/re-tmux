@@ -218,20 +218,20 @@ pub unsafe fn grid_view_delete_cells(gd: *mut grid, mut px: u32, mut py: u32, nx
     }
 }
 
-/// Convert cells into a string.
-pub unsafe fn grid_view_string_cells(gd: *mut grid, mut px: u32, mut py: u32, nx: u32) -> *mut u8 {
+/// Convert cells into a string (bytes, with no codes).
+pub unsafe fn grid_view_string_cells(gd: *mut grid, mut px: u32, mut py: u32, nx: u32) -> Vec<u8> {
     unsafe {
         px = grid_view_x(gd, px);
         py = grid_view_y(gd, py);
 
         grid_string_cells(
-            gd,
+            &*gd,
             px,
             py,
             nx,
-            null_mut(),
+            &mut None,
             grid_string_flags::empty(),
-            null_mut(),
+            None,
         )
     }
 }

@@ -889,517 +889,422 @@ pub fn grid_move_cells(gd: &mut grid, dx: c_uint, px: c_uint, py: c_uint, nx: c_
 }
 
 /// Get ANSI foreground sequence.
-unsafe fn grid_string_cells_fg(gc: *const grid_cell, values: *mut c_int) -> usize {
-    unsafe {
-        let mut n: usize = 0;
+fn grid_string_cells_fg(gc: &grid_cell, values: &mut [c_int]) -> usize {
+    let mut n: usize = 0;
 
-        if (*gc).fg & COLOUR_FLAG_THEME != 0 {
-            let c = colour_theme_terminal_colour(((*gc).fg & 0xff) as u32);
-            *values.add(n) = if c == 8 { 39 } else { c + 30 };
-            n += 1;
-        } else if (*gc).fg & COLOUR_FLAG_256 != 0 {
-            *values.add(n) = 38;
-            n += 1;
-            *values.add(n) = 5;
-            n += 1;
-            *values.add(n) = ((*gc).fg & 0xff) as c_int;
-            n += 1;
-        } else if (*gc).fg & COLOUR_FLAG_RGB != 0 {
-            *values.add(n) = 38;
-            n += 1;
-            *values.add(n) = 2;
-            n += 1;
-            let (r, g, b) = colour_split_rgb((*gc).fg);
-            *values.add(n) = r as c_int;
-            n += 1;
-            *values.add(n) = g as c_int;
-            n += 1;
-            *values.add(n) = b as c_int;
-            n += 1;
-        } else {
-            match (*gc).fg {
-                0..=7 => {
-                    *values.add(n) = (*gc).fg + 30;
-                    n += 1;
-                }
-                8 => {
-                    *values.add(n) = 39;
-                    n += 1;
-                }
-                90..=97 => {
-                    *values.add(n) = (*gc).fg;
-                    n += 1;
-                }
-                _ => {}
+    if gc.fg & COLOUR_FLAG_THEME != 0 {
+        let c = colour_theme_terminal_colour((gc.fg & 0xff) as u32);
+        values[n] = if c == 8 { 39 } else { c + 30 };
+        n += 1;
+    } else if gc.fg & COLOUR_FLAG_256 != 0 {
+        values[n] = 38;
+        n += 1;
+        values[n] = 5;
+        n += 1;
+        values[n] = (gc.fg & 0xff) as c_int;
+        n += 1;
+    } else if gc.fg & COLOUR_FLAG_RGB != 0 {
+        values[n] = 38;
+        n += 1;
+        values[n] = 2;
+        n += 1;
+        let (r, g, b) = colour_split_rgb(gc.fg);
+        values[n] = r as c_int;
+        n += 1;
+        values[n] = g as c_int;
+        n += 1;
+        values[n] = b as c_int;
+        n += 1;
+    } else {
+        match gc.fg {
+            0..=7 => {
+                values[n] = gc.fg + 30;
+                n += 1;
             }
+            8 => {
+                values[n] = 39;
+                n += 1;
+            }
+            90..=97 => {
+                values[n] = gc.fg;
+                n += 1;
+            }
+            _ => {}
         }
-        n
     }
+    n
 }
 
 /// Get ANSI background sequence.
-unsafe fn grid_string_cells_bg(gc: *const grid_cell, values: *mut c_int) -> usize {
-    unsafe {
-        let mut n: usize = 0;
+fn grid_string_cells_bg(gc: &grid_cell, values: &mut [c_int]) -> usize {
+    let mut n: usize = 0;
 
-        if (*gc).bg & COLOUR_FLAG_THEME != 0 {
-            let c = colour_theme_terminal_colour(((*gc).bg & 0xff) as u32);
-            *values.add(n) = if c == 8 { 49 } else { c + 40 };
-            n += 1;
-        } else if (*gc).bg & COLOUR_FLAG_256 != 0 {
-            *values.add(n) = 48;
-            n += 1;
-            *values.add(n) = 5;
-            n += 1;
-            *values.add(n) = ((*gc).bg & 0xff) as c_int;
-            n += 1;
-        } else if (*gc).bg & COLOUR_FLAG_RGB != 0 {
-            *values.add(n) = 48;
-            n += 1;
-            *values.add(n) = 2;
-            n += 1;
-            let (r, g, b) = colour_split_rgb((*gc).bg);
-            *values.add(n) = r as c_int;
-            n += 1;
-            *values.add(n) = g as c_int;
-            n += 1;
-            *values.add(n) = b as c_int;
-            n += 1;
-        } else {
-            match (*gc).bg {
-                0..=7 => {
-                    *values.add(n) = (*gc).bg + 40;
-                    n += 1;
-                }
-                8 => {
-                    *values.add(n) = 49;
-                    n += 1;
-                }
-                90..=97 => {
-                    *values.add(n) = (*gc).bg + 10;
-                    n += 1;
-                }
-                _ => {}
+    if gc.bg & COLOUR_FLAG_THEME != 0 {
+        let c = colour_theme_terminal_colour((gc.bg & 0xff) as u32);
+        values[n] = if c == 8 { 49 } else { c + 40 };
+        n += 1;
+    } else if gc.bg & COLOUR_FLAG_256 != 0 {
+        values[n] = 48;
+        n += 1;
+        values[n] = 5;
+        n += 1;
+        values[n] = (gc.bg & 0xff) as c_int;
+        n += 1;
+    } else if gc.bg & COLOUR_FLAG_RGB != 0 {
+        values[n] = 48;
+        n += 1;
+        values[n] = 2;
+        n += 1;
+        let (r, g, b) = colour_split_rgb(gc.bg);
+        values[n] = r as c_int;
+        n += 1;
+        values[n] = g as c_int;
+        n += 1;
+        values[n] = b as c_int;
+        n += 1;
+    } else {
+        match gc.bg {
+            0..=7 => {
+                values[n] = gc.bg + 40;
+                n += 1;
             }
+            8 => {
+                values[n] = 49;
+                n += 1;
+            }
+            90..=97 => {
+                values[n] = gc.bg + 10;
+                n += 1;
+            }
+            _ => {}
         }
-        n
     }
+    n
 }
 
 /// Get underscore colour sequence.
-unsafe fn grid_string_cells_us(gc: *const grid_cell, values: *mut c_int) -> usize {
-    unsafe {
-        let mut n: usize = 0;
-        if (*gc).us & COLOUR_FLAG_THEME != 0 {
-            let c = colour_theme_terminal_colour(((*gc).us & 0xff) as u32);
-            if c == 8 {
-                *values.add(n) = 59;
-                n += 1;
-            } else {
-                *values.add(n) = 58;
-                n += 1;
-                *values.add(n) = 5;
-                n += 1;
-                *values.add(n) = c;
-                n += 1;
-            }
-        } else if (*gc).us & COLOUR_FLAG_256 != 0 {
-            *values.add(n) = 58;
+fn grid_string_cells_us(gc: &grid_cell, values: &mut [c_int]) -> usize {
+    let mut n: usize = 0;
+    if gc.us & COLOUR_FLAG_THEME != 0 {
+        let c = colour_theme_terminal_colour((gc.us & 0xff) as u32);
+        if c == 8 {
+            values[n] = 59;
             n += 1;
-            *values.add(n) = 5;
+        } else {
+            values[n] = 58;
             n += 1;
-            *values.add(n) = ((*gc).us & 0xff) as c_int;
+            values[n] = 5;
             n += 1;
-        } else if (*gc).us & COLOUR_FLAG_RGB != 0 {
-            *values.add(n) = 58;
-            n += 1;
-            *values.add(n) = 2;
-            n += 1;
-            let (r, g, b) = colour_split_rgb((*gc).us);
-            *values.add(n) = r as c_int;
-            n += 1;
-            *values.add(n) = g as c_int;
-            n += 1;
-            *values.add(n) = b as c_int;
+            values[n] = c;
             n += 1;
         }
-        n
+    } else if gc.us & COLOUR_FLAG_256 != 0 {
+        values[n] = 58;
+        n += 1;
+        values[n] = 5;
+        n += 1;
+        values[n] = (gc.us & 0xff) as c_int;
+        n += 1;
+    } else if gc.us & COLOUR_FLAG_RGB != 0 {
+        values[n] = 58;
+        n += 1;
+        values[n] = 2;
+        n += 1;
+        let (r, g, b) = colour_split_rgb(gc.us);
+        values[n] = r as c_int;
+        n += 1;
+        values[n] = g as c_int;
+        n += 1;
+        values[n] = b as c_int;
+        n += 1;
+    }
+    n
+}
+
+/// The size of the buffer for the codes of one cell, as in C: the codes are cut at one byte less.
+const GRID_CODE_SIZE: usize = 8192;
+
+/// Add bytes to the codes of a cell, cut at the size of the buffer as C `strlcat` does.
+fn grid_string_cells_push(code: &mut Vec<u8>, bytes: &[u8]) {
+    let room = (GRID_CODE_SIZE - 1).saturating_sub(code.len());
+    code.extend_from_slice(&bytes[..bytes.len().min(room)]);
+}
+
+/// Add formatted text to the codes of a cell, cut as `grid_string_cells_push` does.
+fn grid_string_cells_push_fmt(code: &mut Vec<u8>, args: std::fmt::Arguments) {
+    struct Code<'a>(&'a mut Vec<u8>);
+    impl std::fmt::Write for Code<'_> {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            grid_string_cells_push(self.0, s.as_bytes());
+            Ok(())
+        }
+    }
+    _ = std::fmt::Write::write_fmt(&mut Code(code), args);
+}
+
+/// The start of a code: `ESC [` or its text.
+fn grid_string_cells_csi(code: &mut Vec<u8>, flags: grid_string_flags) {
+    if flags.intersects(grid_string_flags::GRID_STRING_ESCAPE_SEQUENCES) {
+        grid_string_cells_push(code, b"\\033[");
+    } else {
+        grid_string_cells_push(code, b"\x1b[");
     }
 }
 
-/// Add on SGR code.
-unsafe fn grid_string_cells_add_code(
-    buf: *mut u8,
-    len: usize,
-    n: c_uint,
-    s: *mut c_int,
-    newc: *mut c_int,
-    oldc: *mut c_int,
-    nnewc: usize,
-    noldc: usize,
+/// Add on SGR code. `s` is the attribute codes of the cell, `newc` and `oldc` the values of the
+/// colour of the cell and of the last cell.
+fn grid_string_cells_add_code(
+    code: &mut Vec<u8>,
+    s: &[c_int],
+    newc: &[c_int],
+    oldc: &[c_int],
     flags: grid_string_flags,
 ) {
-    unsafe {
-        let mut tmp: [u8; 64] = [0; 64];
-        let reset = n != 0 && *s == 0;
+    let reset = s.first() == Some(&0);
 
-        if nnewc == 0 {
-            return; // no code to add
-        }
-        if !reset
-            && nnewc == noldc
-            && libc::memcmp(
-                newc as *const c_void,
-                oldc as *const c_void,
-                nnewc * std::mem::size_of::<c_int>(),
-            ) == 0
-        {
-            return; // no reset and colour unchanged
-        }
-        if reset && (*newc == 49 || *newc == 39) {
-            return; // reset and colour default
-        }
-
-        if flags.intersects(grid_string_flags::GRID_STRING_ESCAPE_SEQUENCES) {
-            strlcat(buf, c!("\\033["), len);
-        } else {
-            strlcat(buf, c!("\x1b["), len);
-        }
-
-        for i in 0..nnewc {
-            if i + 1 < nnewc {
-                _ = xsnprintf_!(tmp.as_mut_ptr(), tmp.len(), "{};", *newc.add(i));
-            } else {
-                _ = xsnprintf_!(tmp.as_mut_ptr(), tmp.len(), "{}", *newc.add(i));
-            }
-            strlcat(buf, tmp.as_ptr(), len);
-        }
-        strlcat(buf, c!("m"), len);
+    if newc.is_empty() {
+        return; // no code to add
     }
+    if !reset && newc == oldc {
+        return; // no reset and colour unchanged
+    }
+    if reset && matches!(newc.first(), Some(49 | 39)) {
+        return; // reset and colour default
+    }
+
+    grid_string_cells_csi(code, flags);
+
+    for (i, value) in newc.iter().enumerate() {
+        if i + 1 < newc.len() {
+            grid_string_cells_push_fmt(code, format_args!("{value};"));
+        } else {
+            grid_string_cells_push_fmt(code, format_args!("{value}"));
+        }
+    }
+    grid_string_cells_push(code, b"m");
 }
 
-unsafe fn grid_string_cells_add_hyperlink(
-    buf: *mut u8,
-    len: usize,
-    id: *const u8,
-    uri: *const u8,
+fn grid_string_cells_add_hyperlink(
+    code: &mut Vec<u8>,
+    id: &[u8],
+    uri: &[u8],
     flags: grid_string_flags,
 ) -> bool {
-    unsafe {
-        if strlen(uri) + strlen(id) + 17 >= len {
-            return false;
-        }
-
-        if flags.intersects(grid_string_flags::GRID_STRING_ESCAPE_SEQUENCES) {
-            strlcat(buf, c!("\\033]8;"), len);
-        } else {
-            strlcat(buf, c!("\x1b]8;"), len);
-        }
-
-        if *id != 0 {
-            let tmp = format_nul!("id={};", _s(id));
-            strlcat(buf, tmp, len);
-            free_(tmp);
-        } else {
-            strlcat(buf, c!(";"), len);
-        }
-
-        strlcat(buf, uri, len);
-
-        if flags.intersects(grid_string_flags::GRID_STRING_ESCAPE_SEQUENCES) {
-            strlcat(buf, c!("\\033\\\\"), len);
-        } else {
-            strlcat(buf, c!("\x1b\\"), len);
-        }
-
-        true
+    if uri.len() + id.len() + 17 >= GRID_CODE_SIZE {
+        return false;
     }
+
+    let (start, end): (&[u8], &[u8]) =
+        if flags.intersects(grid_string_flags::GRID_STRING_ESCAPE_SEQUENCES) {
+            (b"\\033]8;", b"\\033\\\\")
+        } else {
+            (b"\x1b]8;", b"\x1b\\")
+        };
+    grid_string_cells_push(code, start);
+
+    if !id.is_empty() {
+        grid_string_cells_push_fmt(code, format_args!("id={};", _b(id)));
+    } else {
+        grid_string_cells_push(code, b";");
+    }
+
+    grid_string_cells_push(code, uri);
+
+    grid_string_cells_push(code, end);
+
+    true
 }
 
 /// Returns ANSI code to set particular attributes (colour, bold and so on) given a current state.
-unsafe fn grid_string_cells_code(
-    lastgc: *const grid_cell,
-    gc: *const grid_cell,
-    buf: *mut u8,
-    len: usize,
+///
+/// The text goes in `code`, which is cleared first. `links` is the set of hyperlinks of the screen.
+fn grid_string_cells_code(
+    lastgc: &grid_cell,
+    gc: &grid_cell,
+    code: &mut Vec<u8>,
     flags: grid_string_flags,
-    sc: *mut screen,
+    links: Option<HyperlinksId>,
     has_link: &mut bool,
 ) {
-    unsafe {
-        let mut oldc: [c_int; 64] = [0; 64];
-        let mut newc: [c_int; 64] = [0; 64];
-        let mut s: [c_int; 128] = [0; 128];
-        let mut noldc: usize;
-        let mut nnewc: usize;
-        let mut n: u32 = 0;
-        let attr = (*gc).attr;
-        let mut lastattr = (*lastgc).attr;
-        let mut tmp: [u8; 64] = [0; 64];
+    let mut oldc: [c_int; 64] = [0; 64];
+    let mut newc: [c_int; 64] = [0; 64];
+    let mut s: [c_int; 128] = [0; 128];
+    let mut n: usize = 0;
+    let attr = gc.attr;
+    let mut lastattr = lastgc.attr;
 
-        static ATTRS: [(grid_attr, c_uint); 13] = [
-            (grid_attr::GRID_ATTR_BRIGHT, 1),
-            (grid_attr::GRID_ATTR_DIM, 2),
-            (grid_attr::GRID_ATTR_ITALICS, 3),
-            (grid_attr::GRID_ATTR_UNDERSCORE, 4),
-            (grid_attr::GRID_ATTR_BLINK, 5),
-            (grid_attr::GRID_ATTR_REVERSE, 7),
-            (grid_attr::GRID_ATTR_HIDDEN, 8),
-            (grid_attr::GRID_ATTR_STRIKETHROUGH, 9),
-            (grid_attr::GRID_ATTR_UNDERSCORE_2, 42),
-            (grid_attr::GRID_ATTR_UNDERSCORE_3, 43),
-            (grid_attr::GRID_ATTR_UNDERSCORE_4, 44),
-            (grid_attr::GRID_ATTR_UNDERSCORE_5, 45),
-            (grid_attr::GRID_ATTR_OVERLINE, 53),
-        ];
+    static ATTRS: [(grid_attr, c_uint); 13] = [
+        (grid_attr::GRID_ATTR_BRIGHT, 1),
+        (grid_attr::GRID_ATTR_DIM, 2),
+        (grid_attr::GRID_ATTR_ITALICS, 3),
+        (grid_attr::GRID_ATTR_UNDERSCORE, 4),
+        (grid_attr::GRID_ATTR_BLINK, 5),
+        (grid_attr::GRID_ATTR_REVERSE, 7),
+        (grid_attr::GRID_ATTR_HIDDEN, 8),
+        (grid_attr::GRID_ATTR_STRIKETHROUGH, 9),
+        (grid_attr::GRID_ATTR_UNDERSCORE_2, 42),
+        (grid_attr::GRID_ATTR_UNDERSCORE_3, 43),
+        (grid_attr::GRID_ATTR_UNDERSCORE_4, 44),
+        (grid_attr::GRID_ATTR_UNDERSCORE_5, 45),
+        (grid_attr::GRID_ATTR_OVERLINE, 53),
+    ];
 
-        // If any attribute is removed, begin with 0
-        for &(mask, _) in &ATTRS {
-            if !attr.intersects(mask) && lastattr.intersects(mask)
-                || ((*lastgc).us != 8 && (*gc).us == 8)
-            {
-                s[n as usize] = 0;
-                n += 1;
-                lastattr &= grid_attr::GRID_ATTR_CHARSET;
-                break;
-            }
+    // If any attribute is removed, begin with 0
+    for &(mask, _) in &ATTRS {
+        if !attr.intersects(mask) && lastattr.intersects(mask) || (lastgc.us != 8 && gc.us == 8) {
+            s[n] = 0;
+            n += 1;
+            lastattr &= grid_attr::GRID_ATTR_CHARSET;
+            break;
         }
+    }
 
-        // For each attribute that is newly set, add its code
-        for &(mask, code) in &ATTRS {
-            if attr.intersects(mask) && !lastattr.intersects(mask) {
-                s[n as usize] = code as c_int;
-                n += 1;
-            }
+    // For each attribute that is newly set, add its code
+    for &(mask, value) in &ATTRS {
+        if attr.intersects(mask) && !lastattr.intersects(mask) {
+            s[n] = value as c_int;
+            n += 1;
         }
+    }
 
-        // Write the attributes
-        *buf = 0;
-        if n > 0 {
-            if flags.intersects(grid_string_flags::GRID_STRING_ESCAPE_SEQUENCES) {
-                strlcat(buf, c!("\\033["), len);
+    // Write the attributes
+    code.clear();
+    if n > 0 {
+        grid_string_cells_csi(code, flags);
+
+        for (i, &value) in s[..n].iter().enumerate() {
+            if value < 10 {
+                grid_string_cells_push_fmt(code, format_args!("{value}"));
             } else {
-                strlcat(buf, c!("\x1b["), len);
+                grid_string_cells_push_fmt(code, format_args!("{}:{}", value / 10, value % 10));
             }
-
-            for i in 0..n {
-                if s[i as usize] < 10 {
-                    _ = xsnprintf_!(tmp.as_mut_ptr(), tmp.len(), "{}", s[i as usize],);
-                } else {
-                    _ = xsnprintf_!(
-                        tmp.as_mut_ptr(),
-                        tmp.len(),
-                        "{}:{}",
-                        s[i as usize] / 10,
-                        s[i as usize] % 10,
-                    );
-                }
-                strlcat(buf, tmp.as_ptr(), len);
-                if i + 1 < n {
-                    strlcat(buf, c!(";"), len);
-                }
-            }
-            strlcat(buf, c!("m"), len);
-        }
-
-        // If the foreground colour changed, write its parameters
-        nnewc = grid_string_cells_fg(gc, newc.as_mut_ptr());
-        noldc = grid_string_cells_fg(lastgc, oldc.as_mut_ptr());
-        grid_string_cells_add_code(
-            buf,
-            len,
-            n,
-            s.as_mut_ptr(),
-            newc.as_mut_ptr(),
-            oldc.as_mut_ptr(),
-            nnewc,
-            noldc,
-            flags,
-        );
-
-        // If the background colour changed, append its parameters
-        nnewc = grid_string_cells_bg(gc, newc.as_mut_ptr());
-        noldc = grid_string_cells_bg(lastgc, oldc.as_mut_ptr());
-        grid_string_cells_add_code(
-            buf,
-            len,
-            n,
-            s.as_mut_ptr(),
-            newc.as_mut_ptr(),
-            oldc.as_mut_ptr(),
-            nnewc,
-            noldc,
-            flags,
-        );
-
-        // If the underscore colour changed, append its parameters
-        nnewc = grid_string_cells_us(gc, newc.as_mut_ptr());
-        noldc = grid_string_cells_us(lastgc, oldc.as_mut_ptr());
-        grid_string_cells_add_code(
-            buf,
-            len,
-            n,
-            s.as_mut_ptr(),
-            newc.as_mut_ptr(),
-            oldc.as_mut_ptr(),
-            nnewc,
-            noldc,
-            flags,
-        );
-
-        // Append shift in/shift out if needed
-        if attr.intersects(grid_attr::GRID_ATTR_CHARSET)
-            && !lastattr.intersects(grid_attr::GRID_ATTR_CHARSET)
-        {
-            if flags.intersects(grid_string_flags::GRID_STRING_ESCAPE_SEQUENCES) {
-                strlcat(buf, c!("\\016"), len); // SO
-            } else {
-                strlcat(buf, c!("\x0e"), len); // SO
+            if i + 1 < n {
+                grid_string_cells_push(code, b";");
             }
         }
-        if !attr.intersects(grid_attr::GRID_ATTR_CHARSET)
-            && lastattr.intersects(grid_attr::GRID_ATTR_CHARSET)
-        {
-            if flags.intersects(grid_string_flags::GRID_STRING_ESCAPE_SEQUENCES) {
-                strlcat(buf, c!("\\017"), len); // SI
-            } else {
-                strlcat(buf, c!("\x0f"), len); // SI
-            }
-        }
+        grid_string_cells_push(code, b"m");
+    }
 
-        // Add hyperlink if changed
-        if !sc.is_null()
-            && let Some(hl) = (*sc).hyperlinks
-            && (*lastgc).link != (*gc).link
-        {
-            if let Some(link) = hyperlinks_get(hl, (*gc).link) {
-                *has_link = grid_string_cells_add_hyperlink(
-                    buf,
-                    len,
-                    link.internal_id.as_ptr().cast(),
-                    link.uri.as_ptr().cast(),
-                    flags,
-                );
-            } else if *has_link {
-                grid_string_cells_add_hyperlink(buf, len, c!(""), c!(""), flags);
-                *has_link = false;
-            }
+    // If the foreground colour changed, write its parameters
+    let nnewc = grid_string_cells_fg(gc, &mut newc);
+    let noldc = grid_string_cells_fg(lastgc, &mut oldc);
+    grid_string_cells_add_code(code, &s[..n], &newc[..nnewc], &oldc[..noldc], flags);
+
+    // If the background colour changed, append its parameters
+    let nnewc = grid_string_cells_bg(gc, &mut newc);
+    let noldc = grid_string_cells_bg(lastgc, &mut oldc);
+    grid_string_cells_add_code(code, &s[..n], &newc[..nnewc], &oldc[..noldc], flags);
+
+    // If the underscore colour changed, append its parameters
+    let nnewc = grid_string_cells_us(gc, &mut newc);
+    let noldc = grid_string_cells_us(lastgc, &mut oldc);
+    grid_string_cells_add_code(code, &s[..n], &newc[..nnewc], &oldc[..noldc], flags);
+
+    // Append shift in/shift out if needed
+    let (so, si): (&[u8], &[u8]) =
+        if flags.intersects(grid_string_flags::GRID_STRING_ESCAPE_SEQUENCES) {
+            (b"\\016", b"\\017")
+        } else {
+            (b"\x0e", b"\x0f")
+        };
+    if attr.intersects(grid_attr::GRID_ATTR_CHARSET)
+        && !lastattr.intersects(grid_attr::GRID_ATTR_CHARSET)
+    {
+        grid_string_cells_push(code, so);
+    }
+    if !attr.intersects(grid_attr::GRID_ATTR_CHARSET)
+        && lastattr.intersects(grid_attr::GRID_ATTR_CHARSET)
+    {
+        grid_string_cells_push(code, si);
+    }
+
+    // Add hyperlink if changed
+    if let Some(hl) = links
+        && lastgc.link != gc.link
+    {
+        if let Some(link) = hyperlinks_get(hl, gc.link) {
+            *has_link = grid_string_cells_add_hyperlink(
+                code,
+                link.internal_id.to_bytes(),
+                link.uri.to_bytes(),
+                flags,
+            );
+        } else if *has_link {
+            grid_string_cells_add_hyperlink(code, b"", b"", flags);
+            *has_link = false;
         }
     }
 }
 
-/// Convert cells into a string.
-pub unsafe fn grid_string_cells(
-    gd: *mut grid,
+/// Convert cells into a string. `lastgc` is the last cell that was written with its codes (the
+/// codes are the change from it); it is set to the default cell when it is `None`, and the caller
+/// keeps it from line to line. `links` is the set of hyperlinks of the screen. The text is bytes:
+/// it keeps a NUL byte of a cell, and the caller that wants a C string cuts it there.
+pub fn grid_string_cells(
+    gd: &grid,
     px: c_uint,
     py: c_uint,
     nx: c_uint,
-    lastgc: *mut *mut grid_cell,
+    lastgc: &mut Option<grid_cell>,
     flags: grid_string_flags,
-    s: *mut screen,
-) -> *mut u8 {
-    static mut LASTGC1: grid_cell = unsafe { zeroed() };
-    unsafe {
-        let mut gc: grid_cell;
-        let mut data: *const u8;
-        let mut code: [u8; 8192] = [0; 8192];
-        let mut len: usize = 128;
-        let mut off: usize = 0;
-        let mut size: usize = 0;
-        let mut codelen: usize;
-        let mut has_link: bool = false;
+    links: Option<HyperlinksId>,
+) -> Vec<u8> {
+    let mut buf: Vec<u8> = Vec::new();
+    // The codes of the last cell: the next cell clears them, the end of the line adds to them.
+    let mut code: Vec<u8> = Vec::new();
+    let mut has_link: bool = false;
 
-        if !lastgc.is_null() && (*lastgc).is_null() {
-            std::ptr::copy(&GRID_DEFAULT_CELL, &raw mut LASTGC1, 1);
-            *lastgc = &raw mut LASTGC1;
+    let last = lastgc.get_or_insert(GRID_DEFAULT_CELL);
+
+    let Some(gl) = grid_peek_line(gd, py) else {
+        return buf;
+    };
+    let end = if flags.intersects(grid_string_flags::GRID_STRING_EMPTY_CELLS) {
+        gl.cellsize as u32
+    } else {
+        gl.cellused as u32
+    };
+
+    for xx in px..px + nx {
+        if xx >= end {
+            break;
+        }
+        let gc = grid_get_cell(gd, xx, py);
+        if gc.flags.intersects(grid_flag::PADDING) {
+            continue;
         }
 
-        let mut buf: *mut u8 = xmalloc(len).as_ptr() as *mut u8;
+        if flags.intersects(grid_string_flags::GRID_STRING_WITH_SEQUENCES) {
+            grid_string_cells_code(last, &gc, &mut code, flags, links, &mut has_link);
+            buf.extend_from_slice(&code);
+            *last = gc;
+        }
 
-        let Some(gl) = grid_peek_line(&*gd, py) else {
-            *buf = b'\0';
-            return buf;
-        };
-        let end = if flags.intersects(grid_string_flags::GRID_STRING_EMPTY_CELLS) {
-            gl.cellsize as u32
+        if gc.flags.intersects(grid_flag::TAB) {
+            buf.push(b'\t');
         } else {
-            gl.cellused as u32
-        };
-
-        for xx in px..px + nx {
-            if xx >= end {
-                break;
-            }
-            gc = grid_get_cell(&*gd, xx, py);
-            if gc.flags.intersects(grid_flag::PADDING) {
-                continue;
-            }
-
-            if !lastgc.is_null() && flags.intersects(grid_string_flags::GRID_STRING_WITH_SEQUENCES)
-            {
-                grid_string_cells_code(
-                    *lastgc,
-                    &gc,
-                    code.as_mut_ptr(),
-                    code.len(),
-                    flags,
-                    s,
-                    &mut has_link,
-                );
-                codelen = strlen(code.as_ptr());
-                std::ptr::copy(&gc, *lastgc, 1);
+            let size = (gc.data.size as usize).min(gc.data.data.len());
+            let data = &gc.data.data[..size];
+            if flags.intersects(grid_string_flags::GRID_STRING_ESCAPE_SEQUENCES) && data == b"\\" {
+                buf.extend_from_slice(b"\\\\");
             } else {
-                codelen = 0;
-            }
-
-            if gc.flags.intersects(grid_flag::TAB) {
-                data = c!("\t");
-                size = 1;
-            } else {
-                data = &raw const gc.data.data as *const u8;
-                size = gc.data.size as usize;
-                if flags.intersects(grid_string_flags::GRID_STRING_ESCAPE_SEQUENCES)
-                    && size == 1
-                    && *data == b'\\'
-                {
-                    data = c!("\\\\");
-                    size = 2;
-                }
-            }
-
-            while len < off + size + codelen + 1 {
-                buf = xreallocarray(buf.cast(), 2, len).as_ptr() as *mut u8;
-                len *= 2;
-            }
-
-            if codelen != 0 {
-                std::ptr::copy(code.as_ptr(), buf.add(off), codelen);
-                off += codelen;
-            }
-            std::ptr::copy(data, buf.add(off), size);
-            off += size;
-        }
-
-        if has_link {
-            grid_string_cells_add_hyperlink(code.as_mut_ptr(), code.len(), c!(""), c!(""), flags);
-            codelen = strlen(code.as_ptr());
-            while len < off + size + codelen + 1 {
-                buf = xreallocarray(buf.cast(), 2, len).as_ptr() as *mut u8;
-                len *= 2;
-            }
-            std::ptr::copy(code.as_ptr(), buf.add(off), codelen);
-            off += codelen;
-        }
-
-        if flags.intersects(grid_string_flags::GRID_STRING_TRIM_SPACES) {
-            while off > 0 && *buf.add(off - 1) == b' ' {
-                off -= 1;
+                buf.extend_from_slice(data);
             }
         }
-        *buf.add(off) = 0;
-
-        buf
     }
+
+    if has_link {
+        grid_string_cells_add_hyperlink(&mut code, b"", b"", flags);
+        buf.extend_from_slice(&code);
+    }
+
+    if flags.intersects(grid_string_flags::GRID_STRING_TRIM_SPACES) {
+        while buf.last() == Some(&b' ') {
+            buf.pop();
+        }
+    }
+
+    buf
 }
 
 /// Duplicate a set of lines between two grids. Both source and destination should be big enough.
@@ -2445,26 +2350,26 @@ mod tests {
             // The colours print as the colour that the theme has on a terminal with no theme:
             // red (6), green (4) and yellow (5).
             let mut values = [0; 8];
-            assert_eq!(grid_string_cells_fg(&raw const gc, values.as_mut_ptr()), 1);
+            assert_eq!(grid_string_cells_fg(&gc, &mut values), 1);
             assert_eq!(values[0], 31);
-            assert_eq!(grid_string_cells_bg(&raw const gc, values.as_mut_ptr()), 1);
+            assert_eq!(grid_string_cells_bg(&gc, &mut values), 1);
             assert_eq!(values[0], 42);
-            assert_eq!(grid_string_cells_us(&raw const gc, values.as_mut_ptr()), 3);
+            assert_eq!(grid_string_cells_us(&gc, &mut values), 3);
             assert_eq!(values[..3], [58, 5, 3]);
 
             // Light grey is the same as white; a theme colour with no terminal colour is the
             // default colour.
             gc.fg = 2 | COLOUR_FLAG_THEME;
-            assert_eq!(grid_string_cells_fg(&raw const gc, values.as_mut_ptr()), 1);
+            assert_eq!(grid_string_cells_fg(&gc, &mut values), 1);
             assert_eq!(values[0], 37);
             gc.fg = 200 | COLOUR_FLAG_THEME;
             gc.bg = 200 | COLOUR_FLAG_THEME;
             gc.us = 200 | COLOUR_FLAG_THEME;
-            assert_eq!(grid_string_cells_fg(&raw const gc, values.as_mut_ptr()), 1);
+            assert_eq!(grid_string_cells_fg(&gc, &mut values), 1);
             assert_eq!(values[0], 39);
-            assert_eq!(grid_string_cells_bg(&raw const gc, values.as_mut_ptr()), 1);
+            assert_eq!(grid_string_cells_bg(&gc, &mut values), 1);
             assert_eq!(values[0], 49);
-            assert_eq!(grid_string_cells_us(&raw const gc, values.as_mut_ptr()), 1);
+            assert_eq!(grid_string_cells_us(&gc, &mut values), 1);
             assert_eq!(values[0], 59);
             grid_destroy(gd);
         }
@@ -2607,16 +2512,11 @@ mod tests {
         gd: *mut grid,
         py: u32,
         flags: grid_string_flags,
-        last: &mut *mut grid_cell,
-        s: *mut screen,
+        last: &mut Option<grid_cell>,
+        links: Option<HyperlinksId>,
     ) -> Vec<u8> {
-        // SAFETY: the caller gives a valid grid, and a valid screen or null.
-        unsafe {
-            let line = grid_string_cells(gd, 0, py, (*gd).sx, last, flags, s);
-            let out = CStr::from_ptr(line.cast()).to_bytes().to_vec();
-            free_(line);
-            out
-        }
+        // SAFETY: the caller gives a valid grid.
+        unsafe { grid_string_cells(&*gd, 0, py, (*gd).sx, last, flags, links) }
     }
 
     /// Set the cell at `px` to the default cell with the character `ch`, changed by `edit`.
@@ -2665,8 +2565,8 @@ mod tests {
             put(gd, 6, 0, b'g', |_| {});
             put(gd, 7, 0, b'h', |gc| gc.attr = grid_attr::GRID_ATTR_CHARSET);
             put(gd, 8, 0, b'i', |_| {});
-            let mut last = null_mut();
-            let got = string_cells(gd, 0, seq, &mut last, null_mut());
+            let mut last = None;
+            let got = string_cells(gd, 0, seq, &mut last, None);
             assert_eq!(
                 got,
                 b"a\x1b[1;3m\x1b[31mb\x1b[0m\x1b[91m\x1b[102mc\
@@ -2676,22 +2576,22 @@ mod tests {
             );
 
             // Without the flag there are no codes.
-            let got = string_cells(gd, 0, grid_string_flags::empty(), &mut last, null_mut());
+            let got = string_cells(gd, 0, grid_string_flags::empty(), &mut last, None);
             assert_eq!(got, b"abcdefghi");
 
             // The codes as text, and a backslash that is doubled.
             put(gd, 0, 1, b'x', |gc| gc.attr = grid_attr::GRID_ATTR_BRIGHT);
             put(gd, 1, 1, b'\\', |gc| gc.attr = grid_attr::GRID_ATTR_BRIGHT);
             put(gd, 2, 1, b'y', |_| {});
-            let got = string_cells(gd, 1, esc, &mut null_mut(), null_mut());
+            let got = string_cells(gd, 1, esc, &mut None, None);
             assert_eq!(got, b"\\033[1mx\\\\\\033[0my");
 
             // The state of the last cell goes on to the next call: a cell with the same
             // attributes as the last one has no code.
             put(gd, 0, 2, b'p', |gc| gc.attr = grid_attr::GRID_ATTR_BRIGHT);
-            let mut last = null_mut();
-            assert_eq!(string_cells(gd, 2, seq, &mut last, null_mut()), b"\x1b[1mp");
-            assert_eq!(string_cells(gd, 2, seq, &mut last, null_mut()), b"p");
+            let mut last = None;
+            assert_eq!(string_cells(gd, 2, seq, &mut last, None), b"\x1b[1mp");
+            assert_eq!(string_cells(gd, 2, seq, &mut last, None), b"p");
             grid_destroy(gd);
         }
     }
@@ -2705,7 +2605,7 @@ mod tests {
         unsafe {
             let gd = grid_create(12, 2, 0);
             let none = grid_string_flags::empty();
-            let mut last = null_mut();
+            let mut last = None;
 
             let mut tab = GRID_DEFAULT_CELL;
             grid_set_tab(&mut tab, 4);
@@ -2714,7 +2614,7 @@ mod tests {
                 grid_set_padding(&mut *gd, px, 0, 8);
             }
             put(gd, 4, 0, b'q', |_| {});
-            assert_eq!(string_cells(gd, 0, none, &mut last, null_mut()), b"\tq");
+            assert_eq!(string_cells(gd, 0, none, &mut last, None), b"\tq");
 
             put(gd, 0, 1, b'a', |_| {});
             put(gd, 1, 1, b'b', |_| {});
@@ -2724,18 +2624,12 @@ mod tests {
             assert_eq!(grid_get_line(&mut *gd, 1).cellsize, 6);
             let (used, empty) = (none, grid_string_flags::GRID_STRING_EMPTY_CELLS);
             let trim = grid_string_flags::GRID_STRING_TRIM_SPACES;
-            assert_eq!(string_cells(gd, 1, used, &mut last, null_mut()), b"ab  ");
-            assert_eq!(string_cells(gd, 1, empty, &mut last, null_mut()), b"ab    ");
-            assert_eq!(
-                string_cells(gd, 1, empty | trim, &mut last, null_mut()),
-                b"ab"
-            );
-            assert_eq!(
-                string_cells(gd, 1, used | trim, &mut last, null_mut()),
-                b"ab"
-            );
+            assert_eq!(string_cells(gd, 1, used, &mut last, None), b"ab  ");
+            assert_eq!(string_cells(gd, 1, empty, &mut last, None), b"ab    ");
+            assert_eq!(string_cells(gd, 1, empty | trim, &mut last, None), b"ab");
+            assert_eq!(string_cells(gd, 1, used | trim, &mut last, None), b"ab");
             // A line that is not in the grid has no text.
-            assert_eq!(string_cells(gd, 2, used, &mut last, null_mut()), b"");
+            assert_eq!(string_cells(gd, 2, used, &mut last, None), b"");
             grid_destroy(gd);
         }
     }
@@ -2759,7 +2653,7 @@ mod tests {
             // The last cell starts the link: the line ends with its code and the closing code.
             put(gd, 0, 0, b'x', |_| {});
             put(gd, 1, 0, b'y', |gc| gc.link = a);
-            let got = string_cells(gd, 0, seq, &mut null_mut(), &raw mut s);
+            let got = string_cells(gd, 0, seq, &mut None, s.hyperlinks);
             assert_eq!(
                 got,
                 b"x\x1b]8;id=idA;http://a\x1b\\y\x1b]8;id=idA;http://a\x1b\\\x1b]8;;\x1b\\"
@@ -2770,7 +2664,7 @@ mod tests {
             put(gd, 0, 1, b'p', |gc| gc.link = a);
             put(gd, 1, 1, b'q', |gc| gc.link = b);
             put(gd, 2, 1, b'r', |_| {});
-            let got = string_cells(gd, 1, seq, &mut null_mut(), &raw mut s);
+            let got = string_cells(gd, 1, seq, &mut None, s.hyperlinks);
             assert_eq!(
                 got,
                 b"\x1b]8;id=idA;http://a\x1b\\p\x1b]8;;http://b\x1b\\q\x1b]8;;\x1b\\r"
@@ -2778,7 +2672,7 @@ mod tests {
 
             // The codes as text.
             let esc = seq | grid_string_flags::GRID_STRING_ESCAPE_SEQUENCES;
-            let got = string_cells(gd, 1, esc, &mut null_mut(), &raw mut s);
+            let got = string_cells(gd, 1, esc, &mut None, s.hyperlinks);
             assert_eq!(
                 got,
                 b"\\033]8;id=idA;http://a\\033\\\\p\\033]8;;http://b\\033\\\\q\
@@ -2786,7 +2680,7 @@ mod tests {
             );
 
             // The links are not looked for in a screen that is not given.
-            let got = string_cells(gd, 1, seq, &mut null_mut(), null_mut());
+            let got = string_cells(gd, 1, seq, &mut None, None);
             assert_eq!(got, b"pqr");
 
             // An ID of 8170 bytes: the code of the cell with its attribute and colour is cut at
@@ -2798,7 +2692,7 @@ mod tests {
                 gc.fg = COLOUR_FLAG_RGB | 0x010203;
                 gc.link = long;
             });
-            let got = string_cells(gd, 2, seq, &mut null_mut(), &raw mut s);
+            let got = string_cells(gd, 2, seq, &mut None, s.hyperlinks);
             assert_eq!(got.len(), 1 + 8191 + 1 + 8191);
             assert_eq!(&got[1..4], b"\x1b[1");
             assert_eq!(got[1 + 8191], b'b');

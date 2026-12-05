@@ -269,7 +269,7 @@ unsafe fn cmd_capture_pane_history(
     unsafe {
         let gd: *mut grid;
         let s: *mut screen;
-        let mut gc: *mut grid_cell = null_mut();
+        let mut gc: Option<grid_cell> = None;
         let mut n;
         let mut flags = grid_string_flags::empty();
 
@@ -390,8 +390,10 @@ unsafe fn cmd_capture_pane_history(
             if hyperlinks {
                 line = cmd_capture_pane_hyperlinks(gd, s, i, &mut links, &raw mut linelen);
             } else {
-                line = grid_string_cells(gd, 0, i, sx, &raw mut gc, flags, s);
-                linelen = strlen(line);
+                let cells = grid_string_cells(&*gd, 0, i, sx, &mut gc, flags, (*s).hyperlinks);
+                // The line is a C string: it ends at its first NUL byte.
+                linelen = cells.iter().position(|&c| c == 0).unwrap_or(cells.len());
+                line = xstrdup_bytes(&cells[..linelen]).as_ptr();
             }
             if hyperlinks && linelen == 0 {
                 free_(line);
