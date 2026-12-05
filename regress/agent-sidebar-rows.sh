@@ -89,11 +89,12 @@ wait_until "no short path" 'has_row "^  work · ~/P/W/j/workDir  *│"'
 wait_until "no first row for Personal" 'has_row "^● Personal · claude  *idle│"'
 wait_until "no branch" 'has_row "^  github · feat/new-conf  *│"'
 
-# The session is bold, the agent is dim, the delimiter and the state have neither.
-styled | grep -q "[;[]1[;m]Work Project" || fail "the session is not bold"
+# The session is bold (and has a colour, so other sequences can come between), the agent is dim, the
+# delimiter and the state have neither.
+styled | grep -q "[;[]1[;m]\(${E}\[[0-9;]*m\)*Work Project" || fail "the session is not bold"
 styled | grep -q "[;[]2[;m]claude" || fail "the agent is not dim"
 styled | grep "Work Project" | grep -q "[;[]1[;m]claude" && fail "the agent is bold"
-styled | grep "Work Project" | grep -q "[;[]2[;m]Work Project" && fail "the session is dim"
+styled | grep "Work Project" | grep -q "[;[]2[;m]\(${E}\[[0-9;]*m\)*Work Project" && fail "the session is dim"
 
 # A branch that changes shows at the next tick; a directory that is not in a work tree shows its
 # path when the work tree has gone.

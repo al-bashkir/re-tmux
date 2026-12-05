@@ -177,13 +177,70 @@ fn agent_entries() -> Vec<Entry> {
     entries
 }
 
-/// The colours and attributes of the mark on the entry of the current pane.
+/// The colours and attributes of a text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Mark {
+struct Style {
+    /// Foreground colour, 8 is the default one.
     fg: i32,
+    /// Background colour, 8 is the default one.
     bg: i32,
     /// The bits of a `grid_attr`.
     attr: u16,
+}
+
+/// The default colours and no attribute.
+const PLAIN: Style = Style {
+    fg: 8,
+    bg: 8,
+    attr: 0,
+};
+
+/// The colours and attributes of the mark on the entry of the current pane.
+type Mark = Style;
+
+/// The styles of the texts of an entry that the user sets.
+struct EntryStyles {
+    /// `@agents-session-style`: the session.
+    session: Style,
+    /// `@agents-window-style`: the window.
+    window: Style,
+    /// `@agents-branch-style`: the place, the branch or the short path.
+    branch: Style,
+}
+
+/// The style of the session when `@agents-session-style` is not set.
+const DEFAULT_SESSION_STYLE: &str = "bold,fg=themeblue";
+/// The style of the window when `@agents-window-style` is not set.
+const DEFAULT_WINDOW_STYLE: &str = "fg=themecyan";
+/// The style of the place when `@agents-branch-style` is not set.
+const DEFAULT_BRANCH_STYLE: &str = "fg=thememagenta";
+
+/// The colours and attributes of the style `text`: plain text when it does not parse (as an option
+/// that is a style).
+fn parse_style(text: &str) -> Style {
+    let Ok(text) = CString::new(text) else {
+        return PLAIN;
+    };
+    // SAFETY: the style is made here, and the parse only reads the text, which ends with a NUL.
+    unsafe {
+        let mut sy: style = zeroed();
+        style_set(&raw mut sy, &raw const GRID_DEFAULT_CELL);
+        style_parse(
+            &raw mut sy,
+            &raw const GRID_DEFAULT_CELL,
+            text.as_ptr().cast(),
+        );
+        cell_style(&sy.gc)
+    }
+}
+
+/// The colours and attributes of a cell.
+fn cell_style(gc: &grid_cell) -> Style {
+    Style {
+        fg: gc.fg,
+        bg: gc.bg,
+        attr: gc.attr.bits(),
+    }
 }
 
 /// A run of cells with one style.
@@ -348,22 +405,23 @@ impl RowBuilder {
         }
     }
 
-    /// Add as much of `text` as fits in the row. On a marked row the text of the default colour
-    /// has the foreground of the mark, and so has a colour that is the background of the mark
-    /// (else a dot would not show).
+    /// Add as much of `text` as fits in the row, with the foreground `fg`.
     fn push(&mut self, text: &[u8], fg: i32) {
-        self.push_attr(text, fg, 0);
+        self.push_style(text, Style { fg, ..PLAIN });
     }
 
-    /// Like `push`, with the attribute bits `attr`; a mark adds its own.
-    fn push_attr(&mut self, text: &[u8], fg: i32, attr: u16) {
+    /// Like `push`, with a style. On a marked row the background is the one of the mark (the
+    /// background of the style does not show), the attributes are those of the style and the mark,
+    /// and the text of the default colour has the foreground of the mark, and so has a colour that
+    /// is the background of the mark (else a dot would not show).
+    fn push_style(&mut self, text: &[u8], style: Style) {
         let (text, width) = fit(text, self.cells - self.width);
         if width != 0 {
             self.width += width;
             let (fg, bg, attr) = match self.mark {
-                Some(m) if fg == 8 || fg == m.bg => (m.fg, m.bg, m.attr | attr),
-                Some(m) => (fg, m.bg, m.attr | attr),
-                None => (fg, 8, attr),
+                Some(m) if style.fg == 8 || style.fg == m.bg => (m.fg, m.bg, m.attr | style.attr),
+                Some(m) => (style.fg, m.bg, m.attr | style.attr),
+                None => (style.fg, style.bg, style.attr),
             };
             self.runs.push(Run {
                 text,
@@ -437,8 +495,6 @@ fn title_row(cells: usize) -> Row {
     row.finish()
 }
 
-/// The attribute bits of the session name: bold.
-const BOLD: u16 = grid_attr::GRID_ATTR_BRIGHT.bits();
 /// The attribute bits of the agent name: dim.
 const DIM: u16 = grid_attr::GRID_ATTR_DIM.bits();
 /// The state goes on the first row only if the names have at least this many cells with it.
@@ -455,12 +511,12 @@ fn rows_per_entry(option: Option<&[u8]>) -> usize {
 }
 
 /// The rows of an entry in `cells` cells: `per_entry` of them (1, 2 or 3). The first one has the
-/// icon, the session in bold, the agent dimmed and the state at the right. With 2 rows the second
-/// one has the window and the place (the branch, or the short path); with 3 rows the second one
-/// has the window and the third one the place. A text that does not fit is cut with an ellipsis.
-/// When the names would have fewer than `MIN_NAME_CELLS` cells with the state, the state is left
-/// out. The icon has the colour `dot`. Each row has the `mark` when the entry is the one of the
-/// current pane.
+/// icon, the session, the agent dimmed and the state at the right. With 2 rows the second one has
+/// the window and the place (the branch, or the short path); with 3 rows the second one has the
+/// window and the third one the place. The session, the window and the place have their style in
+/// `styles`. A text that does not fit is cut with an ellipsis. When the names would have fewer
+/// than `MIN_NAME_CELLS` cells with the state, the state is left out. The icon has the colour
+/// `dot`. Each row has the `mark` when the entry is the one of the current pane.
 fn entry_rows(
     entry: &Entry,
     per_entry: usize,
@@ -469,6 +525,7 @@ fn entry_rows(
     icon: &str,
     dot: i32,
     mark: Option<Mark>,
+    styles: &EntryStyles,
 ) -> Vec<Row> {
     let state = entry.state.as_str();
     let (icon, icon_width) = fit(icon.as_bytes(), usize::MAX);
@@ -484,10 +541,10 @@ fn entry_rows(
         (cells.saturating_sub(icon_width + 1), false)
     };
     let (session, agent) = pair(&entry.session_name, &entry.name, names_cells, Cut::End);
-    top.push_attr(session.as_bytes(), 8, BOLD);
+    top.push_style(session.as_bytes(), styles.session);
     if let Some(agent) = agent {
         top.push(DELIMITER.as_bytes(), 8);
-        top.push_attr(agent.as_bytes(), 8, DIM);
+        top.push_style(agent.as_bytes(), Style { attr: DIM, ..PLAIN });
     }
     if with_state {
         top.pad_to(cells - state.len());
@@ -507,17 +564,18 @@ fn entry_rows(
     bottom.push(b"  ", 8);
     if per_entry == 2 {
         let (window, place) = pair(&entry.window_name, place, cells.saturating_sub(2), cut);
-        bottom.push(window.as_bytes(), 8);
+        bottom.push_style(window.as_bytes(), styles.window);
         if let Some(place) = place {
             bottom.push(DELIMITER.as_bytes(), 8);
-            bottom.push(place.as_bytes(), 8);
+            bottom.push_style(place.as_bytes(), styles.branch);
         }
         rows.push(bottom.finish());
         return rows;
     }
     // Three rows: the window and the place each have a row of their own.
     let room = cells.saturating_sub(2);
-    bottom.push(ellipsize_end(&entry.window_name, room).0.as_bytes(), 8);
+    let window = ellipsize_end(&entry.window_name, room);
+    bottom.push_style(window.0.as_bytes(), styles.window);
     rows.push(bottom.finish());
     let mut last = RowBuilder::new(cells, selected, mark);
     last.push(b"  ", 8);
@@ -525,7 +583,7 @@ fn entry_rows(
         Cut::End => ellipsize_end(place, room),
         Cut::Start => ellipsize_start(place, room),
     };
-    last.push(place.0.as_bytes(), 8);
+    last.push_style(place.0.as_bytes(), styles.branch);
     rows.push(last.finish());
     rows
 }
@@ -613,11 +671,30 @@ unsafe fn current_mark(c: *mut client) -> Mark {
         } else {
             c"message-style"
         };
-        let gc = style_cell(c, oo, name);
-        Mark {
-            fg: gc.fg,
-            bg: gc.bg,
-            attr: gc.attr.bits(),
+        cell_style(&style_cell(c, oo, name))
+    }
+}
+
+/// The styles of the session, the window and the place: each one is the value of its option
+/// (expanded for the client) when that is set, else the style by default.
+unsafe fn entry_styles(c: *mut client) -> EntryStyles {
+    // SAFETY: the caller gives a valid client.
+    unsafe {
+        let oo = client_options(&*c);
+        let get = |name: &CStr, default| {
+            let set = name
+                .to_str()
+                .is_ok_and(|name| options_get_user(oo, name).is_some());
+            if set {
+                cell_style(&style_cell(c, oo, name))
+            } else {
+                parse_style(default)
+            }
+        };
+        EntryStyles {
+            session: get(c"@agents-session-style", DEFAULT_SESSION_STYLE),
+            window: get(c"@agents-window-style", DEFAULT_WINDOW_STYLE),
+            branch: get(c"@agents-branch-style", DEFAULT_BRANCH_STYLE),
         }
     }
 }
@@ -691,6 +768,7 @@ pub unsafe fn agent_sidebar_draw(c: *mut client, top: u32, rows: u32) {
         let mark = current
             .filter(|pane| entries.iter().any(|entry| entry.pane == *pane))
             .map(|_| current_mark(c));
+        let styles = entry_styles(c);
         let mut lines = vec![title_row(cells)];
         for (i, entry) in entries.iter().enumerate().skip(first).take(page) {
             let name = entry.state.as_str();
@@ -704,6 +782,7 @@ pub unsafe fn agent_sidebar_draw(c: *mut client, top: u32, rows: u32) {
                 &state_icon(entry.state, preset, own),
                 state_colour(entry.state, colour),
                 mark.filter(|_| Some(entry.pane) == current),
+                &styles,
             ));
         }
 
@@ -1177,6 +1256,32 @@ mod tests {
         attr: grid_attr::GRID_ATTR_BRIGHT.bits(),
     };
 
+    const BOLD: u16 = grid_attr::GRID_ATTR_BRIGHT.bits();
+    const ITALICS: u16 = grid_attr::GRID_ATTR_ITALICS.bits();
+    /// The styles of the first version of the sidebar: only the session is bold.
+    const OLD: EntryStyles = EntryStyles {
+        session: Style {
+            attr: BOLD,
+            ..PLAIN
+        },
+        window: PLAIN,
+        branch: PLAIN,
+    };
+    /// Another colour, and an attribute for the session and for the place.
+    const STYLES: EntryStyles = EntryStyles {
+        session: Style {
+            fg: 1,
+            attr: BOLD,
+            ..PLAIN
+        },
+        window: Style { fg: 2, ..PLAIN },
+        branch: Style {
+            fg: 3,
+            attr: ITALICS,
+            ..PLAIN
+        },
+    };
+
     /// An entry of the session "main", the window "work", in no place.
     fn entry(name: &str, state: AgentState) -> Entry {
         Entry {
@@ -1210,6 +1315,7 @@ mod tests {
             DOT,
             state_colour(entry.state, None),
             None,
+            &OLD,
         )
     }
 
@@ -1227,7 +1333,7 @@ mod tests {
         dot: i32,
         mark: Option<Mark>,
     ) -> [Row; 2] {
-        entry_rows(entry, 2, cells, selected, icon, dot, mark)
+        entry_rows(entry, 2, cells, selected, icon, dot, mark, &OLD)
             .try_into()
             .unwrap()
     }
@@ -1783,7 +1889,8 @@ mod tests {
         for per_entry in 1..=3 {
             for cells in 0..=40 {
                 for selected in [false, true] {
-                    let marked = entry_rows(&e, per_entry, cells, selected, DOT, GREY, Some(MARK));
+                    let marked =
+                        entry_rows(&e, per_entry, cells, selected, DOT, GREY, Some(MARK), &OLD);
                     assert_eq!(marked.len(), per_entry);
                     for row in &marked {
                         assert_eq!(text(row).chars().count(), cells, "{cells}: {row:?}");
@@ -1793,6 +1900,143 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The rows of `e` in `per_entry` rows with `STYLES`, and the mark `mark`.
+    fn styled(e: &Entry, per_entry: usize, mark: Option<Mark>) -> Vec<Row> {
+        entry_rows(e, per_entry, 29, false, DOT, GREY, mark, &STYLES)
+    }
+
+    #[test]
+    fn the_default_styles_are_theme_colours_and_a_bold_session() {
+        let theme = |name: &str| colour_fromstring(name);
+        let session = parse_style(DEFAULT_SESSION_STYLE);
+        assert_eq!(
+            (session.fg, session.bg, session.attr),
+            (theme("themeblue"), 8, BOLD)
+        );
+        let window = parse_style(DEFAULT_WINDOW_STYLE);
+        assert_eq!(
+            (window.fg, window.bg, window.attr),
+            (theme("themecyan"), 8, 0)
+        );
+        let branch = parse_style(DEFAULT_BRANCH_STYLE);
+        assert_eq!(
+            (branch.fg, branch.bg, branch.attr),
+            (theme("thememagenta"), 8, 0)
+        );
+        for style in [session, window, branch] {
+            assert_ne!(style.fg & COLOUR_FLAG_THEME, 0);
+        }
+    }
+
+    #[test]
+    fn a_style_text_that_is_default_or_does_not_parse_gives_plain_text() {
+        assert_eq!(parse_style("default"), PLAIN);
+        assert_eq!(parse_style(""), PLAIN);
+        assert_eq!(parse_style("fg=nonsense"), PLAIN);
+        assert_eq!(parse_style("fg=red,nonsense"), PLAIN);
+        let style = parse_style("fg=red,bg=blue,italics");
+        assert_eq!((style.fg, style.bg, style.attr), (1, 4, ITALICS));
+    }
+
+    #[test]
+    fn the_session_the_window_and_the_place_have_the_colours_of_their_styles() {
+        let branch = Some(Place::Branch(b"feat/new-conf".to_vec()));
+        let e = entry_in("main", "claude", "github", branch);
+        let look = |run: &Run| (run.fg, run.attr);
+        let one = styled(&e, 1, None);
+        assert_eq!(look(run(&one[0], "main")), (1, BOLD));
+        // The agent stays dim, the delimiter and the state stay plain, the dot keeps its colour.
+        assert_eq!(look(run(&one[0], "claude")), (8, DIM));
+        assert_eq!(look(run(&one[0], " · ")), (8, 0));
+        assert_eq!(look(run(&one[0], "idle")), (8, 0));
+        assert_eq!(one[0][0].fg, GREY);
+        // Two rows: the window and the place are on the second one.
+        let two = styled(&e, 2, None);
+        assert_eq!(two[0], one[0]);
+        assert_eq!(look(run(&two[1], "github")), (2, 0));
+        assert_eq!(look(run(&two[1], " · ")), (8, 0));
+        assert_eq!(look(run(&two[1], "feat/new-conf")), (3, ITALICS));
+        // Three rows: each has its own row.
+        let three = styled(&e, 3, None);
+        assert_eq!(three[0], two[0]);
+        assert_eq!(look(run(&three[1], "github")), (2, 0));
+        assert_eq!(look(run(&three[2], "feat/new-conf")), (3, ITALICS));
+        // The short path has the style of the branch.
+        let dir = Some(Place::Dir(b"~/P/W/j/workDir".to_vec()));
+        let e = entry_in("main", "claude", "work", dir);
+        assert_eq!(
+            look(run(&styled(&e, 2, None)[1], "~/P/W/j/workDir")),
+            (3, ITALICS)
+        );
+        assert_eq!(
+            look(run(&styled(&e, 3, None)[2], "~/P/W/j/workDir")),
+            (3, ITALICS)
+        );
+    }
+
+    #[test]
+    fn a_style_background_shows_on_an_unmarked_row_only() {
+        let styles = EntryStyles {
+            session: Style {
+                bg: 4,
+                ..STYLES.session
+            },
+            window: Style {
+                bg: 5,
+                ..STYLES.window
+            },
+            branch: Style {
+                bg: 6,
+                ..STYLES.branch
+            },
+        };
+        let branch = Some(Place::Branch(b"feat/new-conf".to_vec()));
+        let e = entry_in("main", "claude", "github", branch);
+        let rows = |mark| entry_rows(&e, 2, 29, false, DOT, GREY, mark, &styles);
+        let plain = rows(None);
+        assert_eq!(run(&plain[0], "main").bg, 4);
+        assert_eq!(run(&plain[1], "github").bg, 5);
+        assert_eq!(run(&plain[1], "feat/new-conf").bg, 6);
+        assert_eq!(run(&plain[0], "claude").bg, 8);
+        for row in rows(Some(MARK)) {
+            assert!(row.iter().all(|run| run.bg == MARK.bg), "{row:?}");
+        }
+    }
+
+    #[test]
+    fn a_marked_row_keeps_the_foreground_of_a_style_and_adds_the_mark() {
+        let branch = Some(Place::Branch(b"feat/new-conf".to_vec()));
+        let e = entry_in("main", "claude", "github", branch);
+        let mark = MARK_UNDERSCORE.attr;
+        for per_entry in [2, 3] {
+            let rows = styled(&e, per_entry, Some(MARK_UNDERSCORE));
+            let (window, branch) = if per_entry == 2 { (1, 1) } else { (1, 2) };
+            let a = run(&rows[0], "main");
+            assert_eq!((a.fg, a.bg, a.attr), (1, MARK.bg, BOLD | mark));
+            let a = run(&rows[window], "github");
+            assert_eq!((a.fg, a.bg, a.attr), (2, MARK.bg, mark));
+            let a = run(&rows[branch], "feat/new-conf");
+            assert_eq!((a.fg, a.bg, a.attr), (3, MARK.bg, ITALICS | mark));
+            // The text without a colour has the foreground of the mark.
+            let a = run(&rows[0], "claude");
+            assert_eq!((a.fg, a.bg, a.attr), (MARK.fg, MARK.bg, DIM | mark));
+        }
+        // A style whose foreground is the background of the mark, or the default, takes the
+        // foreground of the mark.
+        let styles = EntryStyles {
+            session: Style {
+                fg: MARK.bg,
+                ..STYLES.session
+            },
+            window: PLAIN,
+            branch: STYLES.branch,
+        };
+        let rows = entry_rows(&e, 2, 29, false, DOT, GREY, Some(MARK), &styles);
+        assert_eq!(run(&rows[0], "main").fg, MARK.fg);
+        assert_eq!(run(&rows[1], "github").fg, MARK.fg);
+        assert_eq!(run(&rows[1], "feat/new-conf").fg, 3);
     }
 
     #[test]
