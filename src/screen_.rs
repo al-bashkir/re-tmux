@@ -118,6 +118,21 @@ pub unsafe fn screen_init(s: *mut screen, sx: u32, sy: u32, hlimit: u32) {
     }
 }
 
+/// Move the value of a screen out, to compare it with the screen after `screen_init` (C: a
+/// struct copy). The copy owns the tab stops and `s` has none: `screen_init` writes `s` with no
+/// drop, so a reference that `s` kept would never be released. Free the copy with `screen_free`.
+///
+/// # Safety
+/// `s` is a valid pointer to an initialised screen.
+pub unsafe fn screen_take(s: *mut screen) -> screen {
+    // SAFETY: as the caller says.
+    unsafe {
+        let old = (*s).clone();
+        (*s).tabs = None;
+        old
+    }
+}
+
 /// Reinitialise screen.
 pub unsafe fn screen_reinit(s: *mut screen) {
     unsafe {
@@ -980,6 +995,25 @@ pub unsafe fn screen_mode_to_string(mode: mode_flag) -> *const u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // After `screen_take` only the copy holds the tab stops. A clone that `screen_init` then
+    // overwrites leaves a reference that nothing releases: one set of tab stops leaks.
+    #[test]
+    fn a_screen_taken_out_owns_the_tab_stops() {
+        let tabs = Rc::new(RefCell::new(BitStr::new(80)));
+        // SAFETY: all zero bytes are a screen (see below); the fields that matter are set here.
+        let mut s: screen = unsafe { std::mem::zeroed() };
+        s.tabs = Some(Rc::clone(&tabs));
+        assert_eq!(Rc::strong_count(&tabs), 2);
+
+        // SAFETY: `s` is a screen. The copy has pointers that are null, and it is not freed.
+        let old = unsafe { screen_take(&raw mut s) };
+        assert!(s.tabs.is_none());
+        assert!(Rc::ptr_eq(old.tabs.as_ref().unwrap(), &tabs));
+        assert_eq!(Rc::strong_count(&tabs), 2);
+        drop(old);
+        assert_eq!(Rc::strong_count(&tabs), 1);
+    }
 
     // Some code makes a `screen` from zeroed memory, so all zero bytes must be a screen with no
     // hyperlinks.

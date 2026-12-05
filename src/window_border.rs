@@ -228,7 +228,7 @@ pub unsafe fn window_make_pane_status(
         let fmt = options_get_string_((*wp).options, "pane-border-format");
         let expanded = format_expand_time(ft, fmt);
 
-        let mut old = (*wp).status_screen.clone();
+        let mut old = screen_take(&raw mut (*wp).status_screen);
         screen_init(&raw mut (*wp).status_screen, width, 1, 0);
         (*wp).status_screen.mode = mode_flag::empty();
         screen_write_start(ctx.as_mut_ptr(), &raw mut (*wp).status_screen);

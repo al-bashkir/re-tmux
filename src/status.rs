@@ -516,7 +516,7 @@ pub unsafe fn status_message_redraw(c: *mut client) -> i32 {
         if (*c).tty.sx == 0 || (*c).tty.sy == 0 {
             return 0;
         }
-        let mut old_screen = (*(*sl).active).clone();
+        let mut old_screen = screen_take((*sl).active);
 
         let mut lines = status_line_size(c);
         if lines <= 1 {
@@ -703,7 +703,7 @@ pub unsafe fn status_prompt_redraw(c: *mut client) -> i32 {
         if (*c).tty.sx == 0 || (*c).tty.sy == 0 {
             return 0;
         }
-        let mut old_screen = (*(*sl).active).clone();
+        let mut old_screen = screen_take((*sl).active);
 
         let mut lines = status_line_size(c);
         if lines <= 1 {
