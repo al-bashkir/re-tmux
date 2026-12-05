@@ -745,11 +745,14 @@ pub fn grid_clear_lines(gd: &mut grid, py: c_uint, ny: c_uint, bg: c_uint) {
     if grid_check_y(gd, "grid_clear_lines", py) {
         return;
     }
-    if grid_check_y(gd, "grid_clear_lines", py + ny - 1) {
+    // As C: py + ny wraps in u_int for the count that grid_view_insert_lines_region and
+    // grid_view_delete_lines_region pass when ny < ny2. The check is then for a line in the
+    // grid and the loop runs for no line, but the flag of the line before is cleared.
+    if grid_check_y(gd, "grid_clear_lines", py.wrapping_add(ny).wrapping_sub(1)) {
         return;
     }
 
-    for yy in py..py + ny {
+    for yy in py..py.wrapping_add(ny) {
         grid_free_line(gd, yy);
         grid_empty_line(gd, yy, bg);
     }
