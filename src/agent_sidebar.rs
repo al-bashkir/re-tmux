@@ -444,19 +444,32 @@ const DIM: u16 = grid_attr::GRID_ATTR_DIM.bits();
 /// The state goes on the first row only if the names have at least this many cells with it.
 const MIN_NAME_CELLS: usize = 6;
 
-/// The two rows of an entry in `cells` cells. The first one has the icon, the session in bold, the
-/// agent dimmed and the state at the right; the second one has the window and the place (the
-/// branch, or the short path). A text that does not fit is cut with an ellipsis. When the names
-/// would have fewer than `MIN_NAME_CELLS` cells with the state, the state is left out. The icon
-/// has the colour `dot`. Both rows have the `mark` when the entry is the one of the current pane.
+/// The rows of an entry from the value of `@agents-rows`: 1, 2 or 3; 2 (the default) for any other
+/// value.
+fn rows_per_entry(option: Option<&[u8]>) -> usize {
+    match option {
+        Some(b"1") => 1,
+        Some(b"3") => 3,
+        _ => 2,
+    }
+}
+
+/// The rows of an entry in `cells` cells: `per_entry` of them (1, 2 or 3). The first one has the
+/// icon, the session in bold, the agent dimmed and the state at the right. With 2 rows the second
+/// one has the window and the place (the branch, or the short path); with 3 rows the second one
+/// has the window and the third one the place. A text that does not fit is cut with an ellipsis.
+/// When the names would have fewer than `MIN_NAME_CELLS` cells with the state, the state is left
+/// out. The icon has the colour `dot`. Each row has the `mark` when the entry is the one of the
+/// current pane.
 fn entry_rows(
     entry: &Entry,
+    per_entry: usize,
     cells: usize,
     selected: bool,
     icon: &str,
     dot: i32,
     mark: Option<Mark>,
-) -> [Row; 2] {
+) -> Vec<Row> {
     let state = entry.state.as_str();
     let (icon, icon_width) = fit(icon.as_bytes(), usize::MAX);
 
@@ -481,26 +494,45 @@ fn entry_rows(
         top.push(state.as_bytes(), 8);
     }
 
-    let mut bottom = RowBuilder::new(cells, selected, mark);
-    bottom.push(b"  ", 8);
+    let mut rows = vec![top.finish()];
+    if per_entry < 2 {
+        return rows;
+    }
     let (place, cut) = match &entry.place {
         Some(Place::Branch(branch)) => (branch.as_slice(), Cut::End),
         Some(Place::Dir(dir)) => (dir.as_slice(), Cut::Start),
         None => (&[][..], Cut::End),
     };
-    let (window, place) = pair(&entry.window_name, place, cells.saturating_sub(2), cut);
-    bottom.push(window.as_bytes(), 8);
-    if let Some(place) = place {
-        bottom.push(DELIMITER.as_bytes(), 8);
-        bottom.push(place.as_bytes(), 8);
+    let mut bottom = RowBuilder::new(cells, selected, mark);
+    bottom.push(b"  ", 8);
+    if per_entry == 2 {
+        let (window, place) = pair(&entry.window_name, place, cells.saturating_sub(2), cut);
+        bottom.push(window.as_bytes(), 8);
+        if let Some(place) = place {
+            bottom.push(DELIMITER.as_bytes(), 8);
+            bottom.push(place.as_bytes(), 8);
+        }
+        rows.push(bottom.finish());
+        return rows;
     }
-
-    [top.finish(), bottom.finish()]
+    // Three rows: the window and the place each have a row of their own.
+    let room = cells.saturating_sub(2);
+    bottom.push(ellipsize_end(&entry.window_name, room).0.as_bytes(), 8);
+    rows.push(bottom.finish());
+    let mut last = RowBuilder::new(cells, selected, mark);
+    last.push(b"  ", 8);
+    let place = match cut {
+        Cut::End => ellipsize_end(place, room),
+        Cut::Start => ellipsize_start(place, room),
+    };
+    last.push(place.0.as_bytes(), 8);
+    rows.push(last.finish());
+    rows
 }
 
-/// The number of entries that fit in `rows` rows: the title takes one, an entry two.
-fn per_page(rows: u32) -> usize {
-    (rows.saturating_sub(1) / 2) as usize
+/// The number of entries that fit in `rows` rows: the title takes one, an entry `per_entry`.
+fn per_page(rows: u32, per_entry: usize) -> usize {
+    rows.saturating_sub(1) as usize / per_entry
 }
 
 /// The index of the first entry that shows, so the selected one is the last one of the page when
@@ -615,10 +647,11 @@ pub unsafe fn agent_sidebar_draw(c: *mut client, top: u32, rows: u32) {
         let entries = agent_entries();
         let sidebar = (*c).agent_sidebar;
         let selected = min(sidebar.selected as usize, entries.len().saturating_sub(1));
-        let page = per_page(rows);
+        let oo = client_options(&*c);
+        let per_entry = rows_per_entry(options_get_user(oo, "@agents-rows"));
+        let page = per_page(rows, per_entry);
         let first = first_visible(selected, page);
 
-        let oo = client_options(&*c);
         let preset = options_get_user(oo, "@agents-icons");
         let current = current_pane(c);
         let mark = current
@@ -631,6 +664,7 @@ pub unsafe fn agent_sidebar_draw(c: *mut client, top: u32, rows: u32) {
             let own = options_get_user(oo, &format!("@agents-icon-{name}"));
             lines.extend(entry_rows(
                 entry,
+                per_entry,
                 cells,
                 sidebar.focused && i == selected,
                 &state_icon(entry.state, preset, own),
@@ -927,11 +961,17 @@ pub unsafe fn agent_sidebar_key(c: *mut client, key: key_code) -> bool {
 }
 
 /// The index of the entry on `row` of the sidebar, in a list of `len` entries with the entry
-/// `selected` and `rows` rows. The title is row 0; an entry takes two rows. None for the title,
-/// the rows after the last entry and the rows that are too few for an entry.
-fn entry_at_row(row: u32, rows: u32, selected: usize, len: usize) -> Option<usize> {
-    let page = per_page(rows);
-    let line = (row.checked_sub(1)? / 2) as usize;
+/// `selected` and `rows` rows. The title is row 0; an entry takes `per_entry` rows. None for the
+/// title, the rows after the last entry and the rows that are too few for an entry.
+fn entry_at_row(
+    row: u32,
+    rows: u32,
+    per_entry: usize,
+    selected: usize,
+    len: usize,
+) -> Option<usize> {
+    let page = per_page(rows, per_entry);
+    let line = row.checked_sub(1)? as usize / per_entry;
     if line >= page {
         return None;
     }
@@ -954,7 +994,9 @@ pub unsafe fn agent_sidebar_mouse(c: *mut client, type_: key_code_type, b: u32, 
                 let entries = agent_entries();
                 let rows = (*c).tty.sy.saturating_sub(status_line_size(c));
                 let selected = (*c).agent_sidebar.selected as usize;
-                if let Some(index) = entry_at_row(row, rows, selected, entries.len()) {
+                let per_entry =
+                    rows_per_entry(options_get_user(client_options(&*c), "@agents-rows"));
+                if let Some(index) = entry_at_row(row, rows, per_entry, selected, entries.len()) {
                     (*c).agent_sidebar.selected = index as u32;
                     switch_to(c, &entries[index]);
                 }
@@ -1113,16 +1155,36 @@ mod tests {
         }
     }
 
-    /// The rows of an entry with the colour of its state by default.
-    fn rows(entry: &Entry, cells: usize, selected: bool) -> [Row; 2] {
+    /// The rows of an entry in `per_entry` rows, with the colour of its state by default.
+    fn rows_n(entry: &Entry, per_entry: usize, cells: usize, selected: bool) -> Vec<Row> {
         entry_rows(
             entry,
+            per_entry,
             cells,
             selected,
             DOT,
             state_colour(entry.state, None),
             None,
         )
+    }
+
+    /// The rows of an entry with the colour of its state by default.
+    fn rows(entry: &Entry, cells: usize, selected: bool) -> [Row; 2] {
+        rows_n(entry, 2, cells, selected).try_into().unwrap()
+    }
+
+    /// The two rows of an entry.
+    fn two(
+        entry: &Entry,
+        cells: usize,
+        selected: bool,
+        icon: &str,
+        dot: i32,
+        mark: Option<Mark>,
+    ) -> [Row; 2] {
+        entry_rows(entry, 2, cells, selected, icon, dot, mark)
+            .try_into()
+            .unwrap()
     }
 
     fn text(row: &Row) -> String {
@@ -1186,7 +1248,7 @@ mod tests {
     #[test]
     fn the_mark_is_on_both_rows_of_the_current_entry_only() {
         let e = entry("claude", AgentState::Idle);
-        let [top, bottom] = entry_rows(&e, 25, false, DOT, GREY, Some(MARK));
+        let [top, bottom] = two(&e, 25, false, DOT, GREY, Some(MARK));
         for row in [&top, &bottom] {
             assert_eq!(text(row).chars().count(), 25);
             assert!(
@@ -1208,7 +1270,7 @@ mod tests {
     #[test]
     fn a_marked_row_keeps_the_bold_session_and_the_dim_agent_and_adds_the_mark() {
         let e = entry("claude", AgentState::Idle);
-        let [top, bottom] = entry_rows(&e, 25, false, DOT, GREY, Some(MARK_UNDERSCORE));
+        let [top, bottom] = two(&e, 25, false, DOT, GREY, Some(MARK_UNDERSCORE));
         let mark = MARK_UNDERSCORE.attr;
         assert_eq!(run(&top, "main").attr, BOLD | mark);
         assert_eq!(run(&top, " · ").attr, mark);
@@ -1219,14 +1281,14 @@ mod tests {
     #[test]
     fn a_dot_of_the_colour_of_the_mark_background_takes_the_foreground_of_the_mark() {
         let e = entry("claude", AgentState::Working);
-        let [top, _] = entry_rows(&e, 25, false, DOT, MARK.bg, Some(MARK));
+        let [top, _] = two(&e, 25, false, DOT, MARK.bg, Some(MARK));
         assert_eq!(top[0].fg, MARK.fg);
     }
 
     #[test]
     fn the_cursor_stays_reverse_on_the_marked_entry() {
         let e = entry("claude", AgentState::Idle);
-        for row in entry_rows(&e, 25, true, DOT, GREY, Some(MARK)) {
+        for row in two(&e, 25, true, DOT, GREY, Some(MARK)) {
             assert!(row.iter().all(|run| run.reverse && run.bg == MARK.bg));
         }
     }
@@ -1341,7 +1403,7 @@ mod tests {
     #[test]
     fn the_dot_has_the_colour_it_is_given() {
         let e = entry("claude", AgentState::Done);
-        assert_eq!(entry_rows(&e, 25, false, DOT, 208, None)[0][0].fg, 208);
+        assert_eq!(two(&e, 25, false, DOT, 208, None)[0][0].fg, 208);
     }
 
     #[test]
@@ -1376,12 +1438,12 @@ mod tests {
     #[test]
     fn an_icon_of_two_cells_moves_the_text_and_no_row_is_wider_than_the_cells() {
         let e = entry("claude", AgentState::Done);
-        let [top, _] = entry_rows(&e, 25, false, "ab", GREEN, None);
+        let [top, _] = two(&e, 25, false, "ab", GREEN, None);
         assert_eq!(text(&top), "ab main · claude     done");
         assert_eq!(top[0].text, "ab");
         let e = entry_in("Work Project", "opencode", "work", None);
         for cells in 0..=40 {
-            for row in entry_rows(&e, cells, false, "ab", GREEN, None) {
+            for row in two(&e, cells, false, "ab", GREEN, None) {
                 assert_eq!(text(&row).chars().count(), cells, "{cells}: {row:?}");
             }
         }
@@ -1460,9 +1522,9 @@ mod tests {
     #[test]
     fn the_page_scrolls_when_the_selection_is_past_it() {
         // 24 rows: a title and 11 entries.
-        assert_eq!(per_page(23), 11);
-        assert_eq!(per_page(1), 0);
-        assert_eq!(per_page(0), 0);
+        assert_eq!(per_page(23, 2), 11);
+        assert_eq!(per_page(1, 2), 0);
+        assert_eq!(per_page(0, 2), 0);
         assert_eq!(first_visible(0, 3), 0);
         assert_eq!(first_visible(2, 3), 0);
         assert_eq!(first_visible(3, 3), 1);
@@ -1506,7 +1568,7 @@ mod tests {
     #[test]
     fn a_row_of_the_sidebar_is_an_entry_or_nothing() {
         // 24 rows with the status line: 23 rows, a title and 11 entries.
-        let at = |row| entry_at_row(row, 23, 0, 5);
+        let at = |row| entry_at_row(row, 23, 2, 0, 5);
         assert_eq!(at(0), None);
         assert_eq!((at(1), at(2)), (Some(0), Some(0)));
         assert_eq!((at(3), at(4)), (Some(1), Some(1)));
@@ -1514,15 +1576,15 @@ mod tests {
         // Past the last of 5 entries.
         assert_eq!((at(11), at(22)), (None, None));
         // The page scrolled: the selected entry is the last one that shows.
-        assert_eq!(entry_at_row(1, 7, 4, 5), Some(2));
-        assert_eq!(entry_at_row(5, 7, 4, 5), Some(4));
-        assert_eq!(entry_at_row(6, 7, 4, 5), Some(4));
-        assert_eq!(entry_at_row(7, 7, 4, 5), None);
+        assert_eq!(entry_at_row(1, 7, 2, 4, 5), Some(2));
+        assert_eq!(entry_at_row(5, 7, 2, 4, 5), Some(4));
+        assert_eq!(entry_at_row(6, 7, 2, 4, 5), Some(4));
+        assert_eq!(entry_at_row(7, 7, 2, 4, 5), None);
         // A selection past the end of a list that got shorter counts as the last entry.
-        assert_eq!(entry_at_row(5, 7, 40, 5), Some(4));
+        assert_eq!(entry_at_row(5, 7, 2, 40, 5), Some(4));
         // No room for an entry, and no entries.
-        assert_eq!(entry_at_row(1, 2, 0, 5), None);
-        assert_eq!(entry_at_row(1, 23, 0, 0), None);
+        assert_eq!(entry_at_row(1, 2, 2, 0, 5), None);
+        assert_eq!(entry_at_row(1, 23, 2, 0, 0), None);
     }
 
     #[test]
@@ -1610,5 +1672,114 @@ mod tests {
         assert!(!sidebar.shown);
         assert!(apply(&mut sidebar, SidebarMode::Always, false));
         assert!(sidebar.shown && !sidebar.focused);
+    }
+
+    #[test]
+    fn the_rows_per_entry_are_1_2_or_3_and_2_for_the_rest() {
+        let parse = |s: &[u8]| rows_per_entry(Some(s));
+        assert_eq!(rows_per_entry(None), 2);
+        assert_eq!((parse(b"1"), parse(b"2"), parse(b"3")), (1, 2, 3));
+        for other in [&b""[..], b"0", b"4", b"01", b"3 ", b"-1", b"one", b"\xff"] {
+            assert_eq!(parse(other), 2);
+        }
+    }
+
+    #[test]
+    fn one_row_is_the_first_row_of_two() {
+        let e = entry_in("Work Project", "opencode", "work", None);
+        for cells in 0..=40 {
+            let [top, _] = rows(&e, cells, false);
+            assert_eq!(rows_n(&e, 1, cells, false), [top]);
+        }
+        assert_eq!(
+            text(&rows_n(&e, 1, 29, false)[0]),
+            "● Work Proje… · opencode idle"
+        );
+    }
+
+    #[test]
+    fn three_rows_are_the_first_row_the_window_and_the_place() {
+        let branch = Some(Place::Branch(b"feat/new-conf".to_vec()));
+        let e = entry_in("main", "claude", "github", branch);
+        let [top, _] = rows(&e, 29, false);
+        let three = rows_n(&e, 3, 29, false);
+        assert_eq!(three.len(), 3);
+        assert_eq!(three[0], top);
+        assert_eq!(text(&three[1]), format!("  github{}", " ".repeat(21)));
+        assert_eq!(
+            text(&three[2]),
+            format!("  feat/new-conf{}", " ".repeat(14))
+        );
+        assert!(
+            three[1..]
+                .iter()
+                .flatten()
+                .all(|run| run.attr == 0 && run.fg == 8)
+        );
+        // A window is cut at its end, a branch at its end, a path at its start.
+        let branch = Some(Place::Branch(b"feat/new-conf-very-long".to_vec()));
+        let e = entry_in("main", "claude", "a-very-long-window-name", branch);
+        let three = rows_n(&e, 3, 14, false);
+        assert_eq!(text(&three[1]), "  a-very-long…");
+        assert_eq!(text(&three[2]), "  feat/new-co…");
+        let dir = Some(Place::Dir(b"~/P/W/j/workDir".to_vec()));
+        let e = entry_in("main", "claude", "work", dir);
+        assert_eq!(text(&rows_n(&e, 3, 14, false)[2]), "  …W/j/workDir");
+        // No place: the third row is only padding.
+        let three = rows_n(&entry("claude", AgentState::Idle), 3, 12, false);
+        assert_eq!(text(&three[1]), "  work      ");
+        assert_eq!(text(&three[2]), " ".repeat(12));
+    }
+
+    #[test]
+    fn every_row_of_an_entry_has_the_mark_and_the_cursor_and_fits_its_cells() {
+        let place = Some(Place::Dir(b"~/Projects/Work/jobs/workDir".to_vec()));
+        let e = entry_in("Work Project", "opencode", "a-long-window-name", place);
+        for per_entry in 1..=3 {
+            for cells in 0..=40 {
+                for selected in [false, true] {
+                    let marked = entry_rows(&e, per_entry, cells, selected, DOT, GREY, Some(MARK));
+                    assert_eq!(marked.len(), per_entry);
+                    for row in &marked {
+                        assert_eq!(text(row).chars().count(), cells, "{cells}: {row:?}");
+                        assert!(row.iter().all(|run| run.bg == MARK.bg));
+                        assert!(row.iter().all(|run| run.reverse == selected));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_page_holds_the_rows_after_the_title_divided_by_the_rows_of_an_entry() {
+        assert_eq!(
+            (per_page(23, 1), per_page(23, 2), per_page(23, 3)),
+            (22, 11, 7)
+        );
+        for per_entry in 1..=3 {
+            assert_eq!((per_page(1, per_entry), per_page(0, per_entry)), (0, 0));
+        }
+        assert_eq!((per_page(3, 3), per_page(4, 3)), (0, 1));
+    }
+
+    #[test]
+    fn a_row_is_an_entry_with_one_two_or_three_rows_for_each() {
+        let at = |row, per_entry| entry_at_row(row, 23, per_entry, 0, 5);
+        assert_eq!(
+            (at(0, 1), at(1, 1), at(2, 1), at(5, 1)),
+            (None, Some(0), Some(1), Some(4))
+        );
+        assert_eq!((at(6, 1), at(22, 1)), (None, None));
+        assert_eq!(
+            (at(0, 3), at(1, 3), at(3, 3), at(4, 3)),
+            (None, Some(0), Some(0), Some(1))
+        );
+        assert_eq!((at(15, 3), at(16, 3), at(21, 3)), (Some(4), None, None));
+        // 3 rows: 7 entries fit in 22 rows, so the selected entry 9 of 10 is the last of the page.
+        assert_eq!(entry_at_row(1, 23, 3, 9, 10), Some(3));
+        assert_eq!(entry_at_row(21, 23, 3, 9, 10), Some(9));
+        // With one row an entry that was on the second row of the page is on the first one now.
+        assert_eq!(entry_at_row(1, 7, 1, 9, 10), Some(4));
+        assert_eq!(entry_at_row(6, 7, 1, 9, 10), Some(9));
     }
 }
