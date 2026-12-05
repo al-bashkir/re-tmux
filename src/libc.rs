@@ -77,10 +77,6 @@ pub unsafe fn strnlen(cs: *const u8, maxlen: usize) -> usize {
     unsafe { ::libc::strnlen(cs.cast(), maxlen) }
 }
 
-pub unsafe fn strspn(cs: *const u8, ct: *const u8) -> usize {
-    unsafe { ::libc::strspn(cs.cast(), ct.cast()) }
-}
-
 pub unsafe fn strpbrk(cs: *const u8, ct: *const u8) -> *mut u8 {
     unsafe { ::libc::strpbrk(cs.cast(), ct.cast()).cast() }
 }
@@ -401,6 +397,14 @@ pub fn sscanf_user(s: &std::ffi::CStr) -> Option<u32> {
     (n == 1).then_some(v)
 }
 
+/// Does `s` start with `prefix`, with the case of the letters ignored by the rules of the
+/// locale (`strncasecmp`)?
+pub fn starts_with_nocase(s: &std::ffi::CStr, prefix: &std::ffi::CStr) -> bool {
+    // SAFETY: both are NUL-terminated, and strncasecmp reads at most the length of the prefix,
+    // and stops at a NUL.
+    unsafe { ::libc::strncasecmp(s.as_ptr(), prefix.as_ptr(), prefix.to_bytes().len()) == 0 }
+}
+
 #[inline]
 pub unsafe fn memset0<T>(dest: *mut T) -> *mut T {
     unsafe { libc::memset(dest.cast(), 0, size_of::<T>()).cast() }
@@ -514,10 +518,6 @@ pub unsafe fn strcmp_(left: *const u8, right: &str) -> std::cmp::Ordering {
 
 pub unsafe fn streq_(left: *const u8, right: &str) -> bool {
     unsafe { matches!(strcmp_(left, right), std::cmp::Ordering::Equal) }
-}
-
-pub unsafe fn strncasecmp(s1: *const u8, s2: *const u8, n: usize) -> i32 {
-    unsafe { ::libc::strncasecmp(s1.cast(), s2.cast(), n) }
 }
 
 pub unsafe fn strcasecmp_(left: *const u8, right: &'static str) -> std::cmp::Ordering {

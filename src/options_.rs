@@ -1351,6 +1351,7 @@ pub unsafe fn options_string_to_style(
         (*o).cached = !cstr_to_str(s).contains("#{") as i32;
 
         let parse = |text: *const u8| {
+            let text = cstr_bytes(text).unwrap_or_default();
             if is_colour {
                 style_parse_colour(&mut (*o).style, &GRID_DEFAULT_CELL, text)
             } else {
@@ -1359,12 +1360,12 @@ pub unsafe fn options_string_to_style(
         };
         if !ft.is_null() && (*o).cached == 0 {
             let expanded = format_expand(ft, s);
-            let failed = parse(expanded);
+            let failed = parse(expanded).is_err();
             free_(expanded);
-            if failed != 0 {
+            if failed {
                 return null_mut();
             }
-        } else if parse(s) != 0 {
+        } else if parse(s).is_err() {
             return null_mut();
         }
         &mut (*o).style
@@ -1376,7 +1377,7 @@ unsafe fn options_from_string_check(
     value: *const u8,
 ) -> Result<(), CString> {
     unsafe {
-        let mut sy: style = std::mem::zeroed();
+        let mut sy = STYLE_DEFAULT;
 
         if oe.is_null() {
             return Ok(());
@@ -1391,13 +1392,23 @@ unsafe fn options_from_string_check(
         }
         if ((*oe).flags & OPTIONS_TABLE_IS_STYLE) != 0
             && !cstr_to_str(value).contains("#{")
-            && style_parse(&mut sy, &GRID_DEFAULT_CELL, value) != 0
+            && style_parse(
+                &mut sy,
+                &GRID_DEFAULT_CELL,
+                cstr_bytes(value).unwrap_or_default(),
+            )
+            .is_err()
         {
             return Err(CString::new(format!("invalid style: {}", _s(value))).unwrap());
         }
         if ((*oe).flags & OPTIONS_TABLE_IS_COLOUR) != 0
             && !cstr_to_str(value).contains("#{")
-            && style_parse_colour(&mut sy, &GRID_DEFAULT_CELL, value) != 0
+            && style_parse_colour(
+                &mut sy,
+                &GRID_DEFAULT_CELL,
+                cstr_bytes(value).unwrap_or_default(),
+            )
+            .is_err()
         {
             return Err(CString::new(format!("invalid colour: {}", _s(value))).unwrap());
         }

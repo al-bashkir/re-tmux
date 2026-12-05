@@ -923,7 +923,7 @@ pub unsafe fn format_draw(
         memcpy__(&raw mut current_default, base);
         // From here the default is the copy, which set-default can change.
         let base: *const grid_cell = &raw const base_default;
-        style_set(&raw mut sy, &raw mut current_default);
+        style_set(&mut sy, &current_default);
         tailq_init(&raw mut frs);
         // log_debug("%s: %s", __func__, expanded);
 
@@ -1018,19 +1018,28 @@ pub unsafe fn format_draw(
                 let tmp: *mut u8 = xstrndup(cp.add(2), end.offset_from(cp.add(2)) as usize)
                     .as_ptr()
                     .cast();
-                style_copy(&raw mut saved_sy, &raw const sy);
-                if style_parse(&raw mut sy, &raw mut current_default, tmp) != 0 {
+                style_copy(&mut saved_sy, &sy);
+                if style_parse(
+                    &mut sy,
+                    &current_default,
+                    cstr_bytes(tmp).unwrap_or_default(),
+                )
+                .is_err()
+                {
                     log_debug!("{}: invalid style '{}'", func, _s(tmp));
                     free_(tmp);
                     cp = end.add(1);
                     continue;
                 }
-                log_debug!(
-                    "{}: style '{}' -> '{}'",
-                    func,
-                    _s(tmp),
-                    _s(style_tostring(&raw const sy))
-                );
+                // The string of the style is made only for the log.
+                if log_get_level() != 0 {
+                    log_debug!(
+                        "{}: style '{}' -> '{}'",
+                        func,
+                        _s(tmp),
+                        _b(&style_tostring(&sy))
+                    );
+                }
                 free_(tmp);
                 if default_colours != 0 {
                     sy.gc.bg = (*base).bg;

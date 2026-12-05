@@ -1567,9 +1567,11 @@ unsafe fn prompt_effective_style(pr: *mut prompt, sy: *mut style, ft: *mut forma
             (&(*pr).style_str, &raw const (*pr).style)
         };
 
+        // SAFETY: the caller gives a valid style and the cell is valid; neither is the other.
+        let (sy, gc) = (&mut *sy, &*gc);
         style_set(sy, gc);
         let expanded = format_expand_time(ft, s.as_ptr().cast());
-        if style_parse(sy, &raw const GRID_DEFAULT_CELL, expanded) != 0 {
+        if style_parse(sy, &GRID_DEFAULT_CELL, cstr_bytes(expanded)).is_err() {
             style_set(sy, gc);
         }
         free_(expanded);

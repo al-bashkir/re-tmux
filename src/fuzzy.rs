@@ -185,10 +185,8 @@ impl<'a> fuzzy_scan<'a> {
     /// Scan the text into an array of visible characters, skipping styles and recording the
     /// alignment and intra-alignment offset of each. The text has no NUL.
     fn run(text: &'a [u8]) -> fuzzy_text {
-        // SAFETY: a style is plain data, and style_set gives it the default value.
-        let mut sy: style = unsafe { zeroed() };
-        // SAFETY: sy is valid and the default cell is a valid cell.
-        unsafe { style_set(&raw mut sy, &raw const GRID_DEFAULT_CELL) };
+        let mut sy = STYLE_DEFAULT;
+        style_set(&mut sy, &GRID_DEFAULT_CELL);
         let mut scan = Self {
             text,
             c_text: CString::new(text).unwrap_or_default(),
@@ -282,18 +280,9 @@ impl<'a> fuzzy_scan<'a> {
             .text
             .get(start..end)
             .and_then(|style| CString::new(style).ok())
+            && style_parse(&mut self.sy, &GRID_DEFAULT_CELL, tmp.to_bytes()).is_ok()
         {
-            // SAFETY: sy is valid and tmp is a C string.
-            let parsed = unsafe {
-                style_parse(
-                    &raw mut self.sy,
-                    &raw const GRID_DEFAULT_CELL,
-                    tmp.as_ptr().cast(),
-                )
-            };
-            if parsed == 0 {
-                self.current = fuzzy_align(self.sy.align);
-            }
+            self.current = fuzzy_align(self.sy.align);
         }
         self.cp = end + 1;
         true

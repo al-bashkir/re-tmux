@@ -605,13 +605,12 @@ pub unsafe fn menu_set_style(
         memcpy__(gc, &raw const GRID_DEFAULT_CELL);
         style_apply(gc, o, option, ft);
         if !style.is_null() {
-            let mut sytmp = MaybeUninit::<style>::uninit();
-            let sytmp = sytmp.as_mut_ptr();
+            let mut sytmp = STYLE_DEFAULT;
 
-            style_set(sytmp, &raw const GRID_DEFAULT_CELL);
-            if style_parse(sytmp, gc, style) == 0 {
-                (*gc).fg = (*sytmp).gc.fg;
-                (*gc).bg = (*sytmp).gc.bg;
+            style_set(&mut sytmp, &GRID_DEFAULT_CELL);
+            if style_parse(&mut sytmp, &*gc, cstr_bytes(style).unwrap_or_default()).is_ok() {
+                (*gc).fg = sytmp.gc.fg;
+                (*gc).bg = sytmp.gc.bg;
             }
         }
     }

@@ -610,7 +610,7 @@ pub unsafe fn popup_modify(
 ) {
     unsafe {
         let pd: *mut popup_data = (*c).overlay_data.cast();
-        let mut sytmp = MaybeUninit::<style>::uninit();
+        let mut sytmp = STYLE_DEFAULT;
 
         if !title.is_null() {
             free_((*pd).title);
@@ -619,24 +619,31 @@ pub unsafe fn popup_modify(
         if !border_style.is_null() {
             free_((*pd).border_style);
             (*pd).border_style = xstrdup(border_style).as_ptr();
-            style_set(sytmp.as_mut_ptr(), &raw const (*pd).border_cell);
+            style_set(&mut sytmp, &(*pd).border_cell);
             if style_parse(
-                sytmp.as_mut_ptr(),
-                &raw const (*pd).border_cell,
-                border_style,
-            ) == 0
+                &mut sytmp,
+                &(*pd).border_cell,
+                cstr_bytes(border_style).unwrap_or_default(),
+            )
+            .is_ok()
             {
-                (*pd).border_cell.fg = (*sytmp.as_ptr()).gc.fg;
-                (*pd).border_cell.bg = (*sytmp.as_ptr()).gc.bg;
+                (*pd).border_cell.fg = sytmp.gc.fg;
+                (*pd).border_cell.bg = sytmp.gc.bg;
             }
         }
         if !style.is_null() {
             free_((*pd).style);
             (*pd).style = xstrdup(style).as_ptr();
-            style_set(sytmp.as_mut_ptr(), &raw const (*pd).defaults);
-            if style_parse(sytmp.as_mut_ptr(), &raw const (*pd).defaults, style) == 0 {
-                (*pd).defaults.fg = (*sytmp.as_ptr()).gc.fg;
-                (*pd).defaults.bg = (*sytmp.as_ptr()).gc.bg;
+            style_set(&mut sytmp, &(*pd).defaults);
+            if style_parse(
+                &mut sytmp,
+                &(*pd).defaults,
+                cstr_bytes(style).unwrap_or_default(),
+            )
+            .is_ok()
+            {
+                (*pd).defaults.fg = sytmp.gc.fg;
+                (*pd).defaults.bg = sytmp.gc.bg;
             }
         }
         if lines != box_lines::BOX_LINES_DEFAULT {
@@ -749,11 +756,17 @@ pub unsafe fn popup_display(
         );
 
         if !border_style.is_null() {
-            let mut sytmp = MaybeUninit::<style>::uninit();
-            style_set(sytmp.as_mut_ptr(), &raw const GRID_DEFAULT_CELL);
-            if style_parse(sytmp.as_mut_ptr(), &raw mut (*pd).border_cell, border_style) == 0 {
-                (*pd).border_cell.fg = (*sytmp.as_ptr()).gc.fg;
-                (*pd).border_cell.bg = (*sytmp.as_ptr()).gc.bg;
+            let mut sytmp = STYLE_DEFAULT;
+            style_set(&mut sytmp, &GRID_DEFAULT_CELL);
+            if style_parse(
+                &mut sytmp,
+                &(*pd).border_cell,
+                cstr_bytes(border_style).unwrap_or_default(),
+            )
+            .is_ok()
+            {
+                (*pd).border_cell.fg = sytmp.gc.fg;
+                (*pd).border_cell.bg = sytmp.gc.bg;
             }
         }
         (*pd).border_cell.attr = grid_attr::empty();
@@ -771,11 +784,17 @@ pub unsafe fn popup_display(
             null_mut(),
         );
         if !style.is_null() {
-            let mut sytmp = MaybeUninit::<style>::uninit();
-            style_set(sytmp.as_mut_ptr(), &raw const GRID_DEFAULT_CELL);
-            if style_parse(sytmp.as_mut_ptr(), &raw mut (*pd).defaults, style) == 0 {
-                (*pd).defaults.fg = (*sytmp.as_ptr()).gc.fg;
-                (*pd).defaults.bg = (*sytmp.as_ptr()).gc.bg;
+            let mut sytmp = STYLE_DEFAULT;
+            style_set(&mut sytmp, &GRID_DEFAULT_CELL);
+            if style_parse(
+                &mut sytmp,
+                &(*pd).defaults,
+                cstr_bytes(style).unwrap_or_default(),
+            )
+            .is_ok()
+            {
+                (*pd).defaults.fg = sytmp.gc.fg;
+                (*pd).defaults.bg = sytmp.gc.bg;
             }
         }
         (*pd).defaults.attr = grid_attr::empty();
