@@ -265,7 +265,9 @@ unsafe fn sixel_parse_repeat(si: *mut sixel_image, cp: *const u8, end: *const u8
             return null_mut();
         };
 
-        let ch = (*last) - 0x3f;
+        // As C: `u_char` arithmetic wraps for a byte below '?', and sixel_parse_write reads only
+        // the six low bits.
+        let ch = (*last).wrapping_sub(0x3f);
         last = last.add(1);
         for _ in 0..n {
             if sixel_parse_write(si, ch as u32) {
@@ -1084,6 +1086,39 @@ mod tests {
             free_(buf);
             sixel_free(si);
         }
+    }
+
+    /// The byte after a repeat count is not checked: as C does it with `u_char` arithmetic, a byte
+    /// below '?' (0x3f) wraps, and the six low bits of the result are the pixels.
+    #[test]
+    fn repeat_takes_a_byte_below_the_data_range_with_its_low_bits() {
+        let print = |src: &[u8]| {
+            // SAFETY: src is valid for its length and the image and buffer are freed once.
+            unsafe {
+                let si = sixel_parse(src.as_ptr(), src.len(), 0, 1, 1);
+                assert!(!si.is_null());
+                let mut size = 0;
+                let buf = sixel_print(si, null_mut(), &raw mut size);
+                assert!(!buf.is_null());
+                let printed = std::slice::from_raw_parts(buf, size).to_vec();
+                free_(buf);
+                sixel_free(si);
+                printed
+            }
+        };
+        for byte in [b'-', b'#', b'$', b';', b' ', 0u8] {
+            // The data byte with the same six low bits.
+            let same = (byte.wrapping_sub(0x3f) & 0x3f) + 0x3f;
+            let mut low = b"q#0;2;100;0;0!5".to_vec();
+            low.push(byte);
+            let mut data = b"q#0;2;100;0;0!5".to_vec();
+            data.push(same);
+            let printed = print(&low);
+            assert_eq!(printed, print(&data), "byte {byte:#x}");
+            assert!(printed.ends_with(b"\x1b\\"));
+        }
+        // '-' is 0x2d: 0x2d - 0x3f wraps to 0xee, and the low bits 0x2e are the data byte 'm'.
+        assert!(print(b"q#0;2;100;0;0!5-").ends_with(b"#0!5m\x1b\\"));
     }
 
     #[test]
