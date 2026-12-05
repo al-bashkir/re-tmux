@@ -177,35 +177,56 @@ impl OptionsValue {
     }
 }
 
-#[expect(non_snake_case)]
-#[inline]
-unsafe fn OPTIONS_IS_STRING(o: *const options_entry) -> bool {
-    unsafe {
-        (*o).tableentry.is_null()
-            || (*(*o).tableentry).type_ == options_table_type::OPTIONS_TABLE_STRING
+impl options_entry {
+    /// The entry of the options table that this option has, None for a user option.
+    fn table(&self) -> Option<&options_table_entry> {
+        // SAFETY: `tableentry` is null or points to an entry of the options table, which lives
+        // as long as the process (see `options_empty`).
+        unsafe { self.tableentry.as_ref() }
+    }
+
+    /// A string option; a user option is a string option.
+    fn is_string(&self) -> bool {
+        self.table()
+            .is_none_or(|oe| oe.type_ == options_table_type::OPTIONS_TABLE_STRING)
+    }
+
+    /// A number, key, colour, flag or choice option.
+    fn is_number(&self) -> bool {
+        self.table().is_some_and(|oe| {
+            matches!(
+                oe.type_,
+                options_table_type::OPTIONS_TABLE_NUMBER
+                    | options_table_type::OPTIONS_TABLE_KEY
+                    | options_table_type::OPTIONS_TABLE_COLOUR
+                    | options_table_type::OPTIONS_TABLE_FLAG
+                    | options_table_type::OPTIONS_TABLE_CHOICE
+            )
+        })
+    }
+
+    fn is_command(&self) -> bool {
+        self.table()
+            .is_some_and(|oe| oe.type_ == options_table_type::OPTIONS_TABLE_COMMAND)
     }
 }
 
 #[expect(non_snake_case)]
 #[inline]
-fn OPTIONS_IS_NUMBER(o: *const options_entry) -> bool {
-    unsafe {
-        !(*o).tableentry.is_null()
-            && ((*(*o).tableentry).type_ == options_table_type::OPTIONS_TABLE_NUMBER
-                || (*(*o).tableentry).type_ == options_table_type::OPTIONS_TABLE_KEY
-                || (*(*o).tableentry).type_ == options_table_type::OPTIONS_TABLE_COLOUR
-                || (*(*o).tableentry).type_ == options_table_type::OPTIONS_TABLE_FLAG
-                || (*(*o).tableentry).type_ == options_table_type::OPTIONS_TABLE_CHOICE)
-    }
+unsafe fn OPTIONS_IS_STRING(o: *const options_entry) -> bool {
+    unsafe { (*o).is_string() }
+}
+
+#[expect(non_snake_case)]
+#[inline]
+unsafe fn OPTIONS_IS_NUMBER(o: *const options_entry) -> bool {
+    unsafe { (*o).is_number() }
 }
 
 #[expect(non_snake_case)]
 #[inline]
 unsafe fn OPTIONS_IS_COMMAND(o: *const options_entry) -> bool {
-    unsafe {
-        !(*o).tableentry.is_null()
-            && (*(*o).tableentry).type_ == options_table_type::OPTIONS_TABLE_COMMAND
-    }
+    unsafe { (*o).is_command() }
 }
 
 #[expect(non_snake_case)]
@@ -324,7 +345,11 @@ pub unsafe fn options_get_parent(oo: *mut options) -> *mut options {
     unsafe { (*oo).parent }
 }
 
-pub fn options_set_parent(oo: &mut options, parent: *mut options) {
+/// Set the parent of a set of options.
+///
+/// # Safety
+/// `parent` is null or points to options that stay valid as long as `oo`.
+pub unsafe fn options_set_parent(oo: &mut options, parent: *mut options) {
     oo.parent = parent;
 }
 
@@ -364,16 +389,73 @@ pub unsafe fn options_get_only(oo: *mut options, name: &str) -> *mut options_ent
     }
 }
 
-pub unsafe fn options_get_only_const(oo: *const options, name: &str) -> *const options_entry {
-    unsafe {
-        let tree = &(*oo).tree;
-        if let Some(o) = tree.get(name) {
-            return &raw const **o;
+impl options {
+    /// The entry of this name in these options only, or of the name that the table of other names
+    /// has for it.
+    fn find_only(&self, name: &str) -> Option<&options_entry> {
+        let found = self
+            .tree
+            .get(name)
+            .or_else(|| options_map_name(name).and_then(|name| self.tree.get(name)));
+        found.map(|o| &**o)
+    }
+
+    /// The entry of this name in these options or in the options of their parents.
+    fn find(&self, name: &str) -> Option<&options_entry> {
+        let mut oo = self;
+        loop {
+            if let Some(o) = oo.find_only(name) {
+                return Some(o);
+            }
+            // SAFETY: a parent is null or valid as long as its children (see `options_create` and
+            // `options_set_parent`).
+            oo = unsafe { oo.parent.as_ref() }?;
         }
-        match options_map_name(name).and_then(|name| tree.get(name)) {
-            Some(o) => &raw const **o,
-            None => null(),
+    }
+
+    /// The entry of this name, which has to be there and to be of the kind that `is` tests. It
+    /// stops the process if it is not, as C does.
+    fn expect(&self, name: &str, is: fn(&options_entry) -> bool, kind: &str) -> &options_entry {
+        let Some(o) = self.find(name) else {
+            fatalx_!("missing option {name}");
+        };
+        if !is(o) {
+            fatalx_!("option {name} is not a {kind}");
         }
+        o
+    }
+
+    /// The value of a number option here or in a parent. It stops the process for a name that is
+    /// not an option or not a number.
+    pub fn number(&self, name: &str) -> i64 {
+        self.expect(name, options_entry::is_number, "number")
+            .value
+            .number()
+    }
+
+    /// The bytes of a string option here or in a parent, up to the first NUL. It stops the
+    /// process for a name that is not an option or not a string.
+    pub fn string(&self, name: &str) -> &[u8] {
+        match &self.expect(name, options_entry::is_string, "string").value {
+            OptionsValue::String(string) => string.to_bytes(),
+            _ => b"",
+        }
+    }
+
+    /// The C string of a string option, or null (adapter for readers that use the pointer). It
+    /// stays valid until the option is set. It stops the process, as `string`.
+    fn string_ptr(&self, name: &str) -> *const u8 {
+        self.expect(name, options_entry::is_string, "string")
+            .value
+            .string_ptr()
+    }
+
+    /// The command list of a command option here or in a parent, or null. The option keeps the
+    /// list. It stops the process for a name that is not an option or not a command.
+    pub fn command(&self, name: &str) -> *mut cmd_list {
+        self.expect(name, options_entry::is_command, "command")
+            .value
+            .cmdlist()
     }
 }
 
@@ -393,23 +475,6 @@ pub fn options_get(oo: &mut options, name: &str) -> *mut options_entry {
         o
     }
 }
-
-unsafe fn options_get_const(mut oo: *const options, name: &str) -> *const options_entry {
-    unsafe {
-        let mut o;
-        while {
-            o = options_get_only_const(oo, name);
-            o.is_null()
-        } {
-            oo = (*oo).parent;
-            if oo.is_null() {
-                break;
-            }
-        }
-        o
-    }
-}
-
 pub unsafe fn options_empty(
     oo: *mut options,
     oe: *const options_table_entry,
@@ -967,69 +1032,49 @@ pub unsafe fn options_match(
     }
 }
 
+/// The string option `name` (adapter for old callers; see `options::string`).
+///
+/// # Safety
+/// `oo` points to valid options.
 pub unsafe fn options_get_string(oo: *mut options, name: &str) -> *const u8 {
-    unsafe {
-        let o = options_get(&mut *oo, name);
-        if o.is_null() {
-            fatalx_!("missing option {name}");
-        }
-        if !OPTIONS_IS_STRING(o) {
-            fatalx_!("option {name} is not a string");
-        }
-        (*o).value.string_ptr()
-    }
+    // SAFETY: as the caller says.
+    unsafe { (*oo).string_ptr(name) }
 }
 
+/// The string option `name` (adapter for old callers; see `options::string`).
+///
+/// # Safety
+/// `oo` points to valid options.
 pub unsafe fn options_get_string_(oo: *const options, name: &str) -> *const u8 {
-    unsafe {
-        let o = options_get_const(oo, name);
-        if o.is_null() {
-            fatalx_!("missing option {name}");
-        }
-        if !OPTIONS_IS_STRING(o) {
-            fatalx_!("option {name} is not a string");
-        }
-        (*o).value.string_ptr()
-    }
+    // SAFETY: as the caller says.
+    unsafe { (*oo).string_ptr(name) }
 }
 
+/// The command option `name` (adapter for old callers; see `options::command`).
+///
+/// # Safety
+/// `oo` points to valid options.
 pub unsafe fn options_get_command(oo: *mut options, name: &str) -> *const cmd_list {
-    unsafe {
-        let o = options_get(&mut *oo, name);
-        if o.is_null() {
-            fatalx_!("missing option {name}");
-        }
-        if !OPTIONS_IS_COMMAND(o) {
-            fatalx_!("option {name} is not a command");
-        }
-        (*o).value.cmdlist()
-    }
+    // SAFETY: as the caller says.
+    unsafe { (*oo).command(name) }
 }
 
+/// The number option `name` (adapter for old callers; see `options::number`).
+///
+/// # Safety
+/// `oo` points to valid options.
 unsafe fn options_get_number(oo: *mut options, name: &str) -> i64 {
-    unsafe {
-        let o = options_get(&mut *oo, name);
-        if o.is_null() {
-            fatalx_!("missing option {name}");
-        }
-        if !OPTIONS_IS_NUMBER(o) {
-            fatalx_!("option {name} is not a number");
-        }
-        (*o).value.number()
-    }
+    // SAFETY: as the caller says.
+    unsafe { (*oo).number(name) }
 }
 
+/// The number option `name` (adapter for old callers; see `options::number`).
+///
+/// # Safety
+/// `oo` points to valid options.
 pub unsafe fn options_get_number_(oo: *const options, name: &str) -> i64 {
-    unsafe {
-        let o = options_get_const(oo, name);
-        if o.is_null() {
-            fatalx_!("missing option {name}");
-        }
-        if !OPTIONS_IS_NUMBER(o) {
-            fatalx_!("option {name} is not a number");
-        }
-        (*o).value.number()
-    }
+    // SAFETY: as the caller says.
+    unsafe { (*oo).number(name) }
 }
 
 /// The global options, for the readers below.
@@ -1047,17 +1092,14 @@ fn options_global() -> *const options {
 /// `options_get_number_`, for a name that is not an option or not a number.
 pub fn options_global_number(name: &str) -> i64 {
     // SAFETY: `options_global` gives a valid options tree, which lives as long as the process.
-    unsafe { options_get_number_(options_global(), name) }
+    unsafe { (*options_global()).number(name) }
 }
 
 /// The bytes of a string option of the global options (up to the first NUL). It stops the process,
 /// as `options_get_string_`, for a name that is not an option or not a string.
 pub fn options_global_string(name: &str) -> Vec<u8> {
-    // SAFETY: as above; the value of a string option is a valid C string, and it is copied before
-    // any other code can change the option.
-    unsafe { CStr::from_ptr(options_get_string_(options_global(), name).cast()) }
-        .to_bytes()
-        .to_vec()
+    // SAFETY: as above; the bytes are copied before any other code can change the option.
+    unsafe { (*options_global()).string(name).to_vec() }
 }
 
 /// The values of an array option of the global options, in order, each up to its first NUL. It
@@ -1086,18 +1128,136 @@ pub fn options_global_array(name: &str) -> Vec<Vec<u8>> {
 /// panics if internally stored value is out of range of returned type
 #[track_caller]
 pub fn options_get_number___<T: TryFrom<i64>>(oo: &options, name: &str) -> T {
-    unsafe {
-        let o = options_get_const(oo, name);
-        if o.is_null() {
-            panic!("missing option {name}");
-        }
-        if !OPTIONS_IS_NUMBER(o) {
-            panic!("option {name} is not a number");
-        }
+    let Some(o) = oo.find(name) else {
+        panic!("missing option {name}");
+    };
+    if !o.is_number() {
+        panic!("option {name} is not a number");
+    }
 
-        match T::try_from((*o).value.number()) {
-            Ok(value) => value,
-            Err(_) => panic!("options_get_number out of range"),
+    match T::try_from(o.value.number()) {
+        Ok(value) => value,
+        Err(_) => panic!("options_get_number out of range"),
+    }
+}
+
+/// The entry of this name in these options only. If there is none, make it with the default of the
+/// entry of the parent (it stops the process if the parent has none). Null if it cannot be made.
+unsafe fn options_entry_to_set(oo: *mut options, name: &str) -> *mut options_entry {
+    unsafe {
+        let mut o = options_get_only(oo, name);
+        if o.is_null() {
+            o = options_default(oo, options_parent_table_entry(oo, name));
+        }
+        o
+    }
+}
+
+impl options {
+    /// Set a string option from bytes, which end at their first NUL. A name that starts with `@`
+    /// is a user option, which is made if it is not here. With `append`, the new text goes after the
+    /// old text and the separator of the option. Give the entry, or None if it cannot be made.
+    /// It stops the process or panics, as C does, for a name that is not a string option.
+    pub fn set_string(
+        &mut self,
+        name: &str,
+        append: bool,
+        new: &[u8],
+    ) -> Option<NonNull<options_entry>> {
+        let oo: *mut options = self;
+        // SAFETY: `oo` is valid as it comes from a reference, the entries are boxes in its map, and
+        // its parent is valid (see `options_create`).
+        unsafe {
+            let new = until_nul(new);
+            let mut o = options_get_only(oo, name);
+            let value = if !o.is_null() && append && (*o).is_string() {
+                let separator = if name.starts_with('@') {
+                    ""
+                } else {
+                    (*o).table().and_then(|oe| oe.separator).unwrap_or("")
+                };
+                let mut joined = match &(*o).value {
+                    OptionsValue::String(old) => old.to_bytes().to_vec(),
+                    _ => Vec::new(),
+                };
+                joined.extend_from_slice(separator.as_bytes());
+                joined.extend_from_slice(new);
+                OptionsValue::string(&joined)
+            } else {
+                OptionsValue::string(new)
+            };
+
+            if o.is_null() && name.starts_with('@') {
+                o = options_add(oo, name);
+            } else if o.is_null() {
+                o = options_entry_to_set(oo, name);
+                if o.is_null() {
+                    return None;
+                }
+            }
+
+            if !(*o).is_string() {
+                panic!("option {name} is not a string");
+            }
+            (*o).value = value;
+            (*o).cached = 0;
+            NonNull::new(o)
+        }
+    }
+
+    /// Set a number option. Give the entry, or None if it cannot be made. It panics, as C stops,
+    /// for a user option and for a name that is not a number option.
+    pub fn set_number(&mut self, name: &str, value: i64) -> Option<NonNull<options_entry>> {
+        let oo: *mut options = self;
+        // SAFETY: as for `set_string`.
+        unsafe {
+            if name.starts_with('@') {
+                panic!("user option {name} must be a string");
+            }
+
+            let o = options_entry_to_set(oo, name);
+            if o.is_null() {
+                return None;
+            }
+
+            if !(*o).is_number() {
+                panic!("option {name} is not a number");
+            }
+            (*o).value = OptionsValue::Number(value);
+            NonNull::new(o)
+        }
+    }
+
+    /// Set a command option. The old command list is freed first. Give the entry, or None if it
+    /// cannot be made. It panics, as C stops, for a user option and for a name that is not a
+    /// command option.
+    ///
+    /// # Safety
+    /// `value` is null or a command list. The option takes one reference to it, and frees it when
+    /// the value changes.
+    pub unsafe fn set_command(
+        &mut self,
+        name: &str,
+        value: *mut cmd_list,
+    ) -> Option<NonNull<options_entry>> {
+        let oo: *mut options = self;
+        // SAFETY: as for `set_string`, and `value` as the caller says.
+        unsafe {
+            if name.starts_with('@') {
+                panic!("user option {name} must be a string");
+            }
+
+            let o = options_entry_to_set(oo, name);
+            if o.is_null() {
+                return None;
+            }
+
+            if !(*o).is_command() {
+                panic!("option {name} is not a command");
+            }
+            // The old list is freed here, before the new one is set, as C does.
+            (*o).value = OptionsValue::command(value);
+            NonNull::new(o)
         }
     }
 }
@@ -1109,108 +1269,66 @@ macro_rules! options_set_string {
 }
 pub(crate) use options_set_string;
 
+/// Set a string option from formatted text (adapter for old callers; see `options::set_string`).
+///
+/// # Safety
+/// `oo` points to valid options.
 pub unsafe fn options_set_string_(
     oo: *mut options,
     name: &str,
     append: bool,
     args: std::fmt::Arguments,
 ) -> *mut options_entry {
+    // SAFETY: as the caller says.
     unsafe {
-        let mut s = args.to_string().into_bytes();
-        s.push(b'\0');
-        options_set_string_cstr(oo, name, append, s.as_ptr())
+        let o = (*oo).set_string(name, append, args.to_string().as_bytes());
+        o.map_or(null_mut(), NonNull::as_ptr)
     }
 }
 
-/// Set a string option from a C string, keeping its bytes as they are.
+/// Set a string option from a C string, keeping its bytes as they are (adapter for old callers;
+/// see `options::set_string`).
+///
+/// # Safety
+/// `oo` points to valid options, and `new` to a C string.
 pub unsafe fn options_set_string_cstr(
     oo: *mut options,
     name: &str,
     append: bool,
     new: *const u8,
 ) -> *mut options_entry {
+    // SAFETY: as the caller says.
     unsafe {
-        let mut separator = "";
-
-        let mut o = options_get_only(oo, name);
-        let value = if !o.is_null() && append && OPTIONS_IS_STRING(o) {
-            if !name.starts_with('@') {
-                separator = (*(*o).tableentry).separator.unwrap_or("");
-            }
-            let mut joined = CStr::from_ptr((*o).value.string_ptr().cast())
-                .to_bytes()
-                .to_vec();
-            joined.extend_from_slice(separator.as_bytes());
-            joined.extend_from_slice(CStr::from_ptr(new.cast()).to_bytes());
-            OptionsValue::string(&joined)
-        } else {
-            OptionsValue::string(CStr::from_ptr(new.cast()).to_bytes())
-        };
-
-        if o.is_null() && name.starts_with('@') {
-            o = options_add(oo, name);
-        } else if o.is_null() {
-            o = options_default(oo, options_parent_table_entry(oo, name));
-            if o.is_null() {
-                return null_mut();
-            }
-        }
-
-        if !OPTIONS_IS_STRING(o) {
-            panic!("option {name} is not a string");
-        }
-        (*o).value = value;
-        (*o).cached = 0;
-        o
+        let o = (*oo).set_string(name, append, CStr::from_ptr(new.cast()).to_bytes());
+        o.map_or(null_mut(), NonNull::as_ptr)
     }
 }
 
+/// Set a number option (adapter for old callers; see `options::set_number`).
+///
+/// # Safety
+/// `oo` points to valid options.
 pub unsafe fn options_set_number(oo: *mut options, name: &str, value: i64) -> *mut options_entry {
+    // SAFETY: as the caller says.
     unsafe {
-        if name.starts_with('@') {
-            panic!("user option {name} must be a string");
-        }
-
-        let mut o = options_get_only(oo, name);
-        if o.is_null() {
-            o = options_default(oo, options_parent_table_entry(oo, name));
-            if o.is_null() {
-                return null_mut();
-            }
-        }
-
-        if !OPTIONS_IS_NUMBER(o) {
-            panic!("option {name} is not a number");
-        }
-        (*o).value = OptionsValue::Number(value);
-        o
+        let o = (*oo).set_number(name, value);
+        o.map_or(null_mut(), NonNull::as_ptr)
     }
 }
 
+/// Set a command option (adapter for old callers; see `options::set_command`).
+///
+/// # Safety
+/// `oo` points to valid options, and `value` is as for `options::set_command`.
 pub unsafe fn options_set_command(
     oo: *mut options,
     name: &str,
     value: *mut cmd_list,
 ) -> *mut options_entry {
+    // SAFETY: as the caller says.
     unsafe {
-        if name.starts_with('@') {
-            panic!("user option {name} must be a string");
-        }
-
-        let mut o = options_get_only(oo, name);
-        if o.is_null() {
-            o = options_default(oo, options_parent_table_entry(oo, name));
-            if o.is_null() {
-                return null_mut();
-            }
-        }
-
-        if !OPTIONS_IS_COMMAND(o) {
-            panic!("option {name} is not a command");
-        }
-        // The old list is freed here, before the new one is set, as C does.
-        (*o).value = OptionsValue::command(value);
-        o
+        let o = (*oo).set_command(name, value);
+        o.map_or(null_mut(), NonNull::as_ptr)
     }
 }
 
@@ -1883,7 +2001,10 @@ mod tests {
             let o = options_get_only(oo, "cursor-colour");
             assert!(!o.is_null());
             assert_eq!(options_get_only(oo, "cursor-color"), o);
-            assert_eq!(options_get_only_const(oo, "cursor-color"), o.cast_const());
+            assert_eq!(
+                (*oo).find_only("cursor-color").map(std::ptr::from_ref),
+                Some(o.cast_const())
+            );
             assert!(options_get_only(oo, "cursor-colors").is_null());
 
             // The entry of a parent is found with `options_get` and not with `options_get_only`.
@@ -1901,6 +2022,47 @@ mod tests {
                 names(oo),
                 ["@a", "@b", "Zed", "cursor-colour", "exit-empty"]
             );
+
+            options_free(oo);
+            options_free(parent);
+        }
+    }
+
+    #[test]
+    fn the_getters_and_setters_work_on_references_and_parents() {
+        // SAFETY: the sets are made here, nothing else uses them, and they are freed at the end.
+        unsafe {
+            let parent = options_create(null_mut());
+            let oo = options_create(parent);
+            options_default(parent, options_search("status-interval").unwrap());
+            options_default(parent, options_search("status-left").unwrap());
+            let (parent_ref, child) = (&mut *parent, &mut *oo);
+
+            // A child reads the options of its parent.
+            assert_eq!(child.number("status-interval"), 15);
+            assert_eq!(child.string("status-left"), b"[#{session_name}] ");
+            assert_eq!(options_get_number_(oo, "status-interval"), 15);
+            assert_eq!(options_get_number___::<u32>(child, "status-interval"), 15);
+
+            // A set makes the entry in the child from the entry of the parent, and not in the
+            // parent.
+            assert!(child.set_number("status-interval", 3).is_some());
+            assert_eq!(child.number("status-interval"), 3);
+            assert_eq!(parent_ref.number("status-interval"), 15);
+            assert!(!options_get_only(oo, "status-interval").is_null());
+
+            // A string is added to only when this set has the option; the text ends at its first NUL.
+            assert!(child.set_string("status-left", true, b"<>\0no").is_some());
+            assert_eq!(child.string("status-left"), b"<>");
+            assert!(child.set_string("status-left", true, b"!").is_some());
+            assert_eq!(child.string("status-left"), b"<>!");
+            assert_eq!(parent_ref.string("status-left"), b"[#{session_name}] ");
+            assert!(child.set_string("@user", false, b"ab\0cd").is_some());
+            assert!(child.set_string("@user", true, b"ef").is_some());
+            assert_eq!(child.string("@user"), b"abef");
+            let o = options_set_string!(oo, "@user", false, "{}", "new");
+            assert!(!o.is_null());
+            assert_eq!(child.string("@user"), b"new");
 
             options_free(oo);
             options_free(parent);
