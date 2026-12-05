@@ -1538,16 +1538,16 @@ unsafe fn input_c0_dispatch(ictx: *mut input_ctx) -> i32 {
                 // Don't tab beyond the end of the line.
                 if (*s).cx < screen_size_x(s) - 1 {
                     let mut cx = (*s).cx;
-                    let line = (*s).cy + (*(*s).grid).hsize;
+                    let line = (*s).cy + (*screen_grid(s)).hsize;
                     let mut gc: grid_cell = zeroed();
                     let mut first_gc: grid_cell = zeroed();
                     let mut has_content = false;
 
                     // Find the next tab point, or use the last column if none.
-                    grid_get_cell((*s).grid, (*s).cx, line, &raw mut first_gc);
+                    grid_get_cell(screen_grid(s), (*s).cx, line, &raw mut first_gc);
                     loop {
                         if !has_content {
-                            grid_get_cell((*s).grid, cx, line, &raw mut gc);
+                            grid_get_cell(screen_grid(s), cx, line, &raw mut gc);
                             if gc.data.size != 1
                                 || gc.data.data[0] != b' '
                                 || grid_cells_look_equal(&raw const gc, &raw const first_gc) == 0
@@ -1568,7 +1568,7 @@ unsafe fn input_c0_dispatch(ictx: *mut input_ctx) -> i32 {
                     if has_content || width as usize > gc.data.data.len() {
                         (*s).cx = cx;
                     } else {
-                        grid_get_cell((*s).grid, (*s).cx, line, &raw mut gc);
+                        grid_get_cell(screen_grid(s), (*s).cx, line, &raw mut gc);
                         grid_set_tab(&raw mut gc, width);
                         screen_write_collect_add(sctx, &raw const gc);
                     }
@@ -3401,7 +3401,7 @@ unsafe fn input_osc_133(ictx: *mut input_ctx, p: *const u8) {
     unsafe {
         let wp = (*ictx).wp;
         let s = (*ictx).ctx.s;
-        let gd = (*s).grid;
+        let gd = screen_grid(s);
         let line = (*s).cy + (*gd).hsize;
         let mut gl = null_mut();
 

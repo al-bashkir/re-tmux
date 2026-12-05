@@ -62,6 +62,28 @@ pub unsafe fn screen_free_titles(s: *mut screen) {
     }
 }
 
+/// The grid of a screen (adapter for code that holds a raw pointer to a screen: the grid is
+/// reached through this function, so that the way the screen holds it can change in one place).
+///
+/// # Safety
+/// `s` points to a screen that is initialised and not freed.
+pub unsafe fn screen_grid(s: *const screen) -> *mut grid {
+    // SAFETY: the caller keeps `s` valid, as the contract says.
+    unsafe { (*s).grid }
+}
+
+impl screen {
+    /// The grid of the screen.
+    ///
+    /// # Safety
+    /// The screen is initialised and not freed, and no other pointer writes to the grid while the
+    /// reference lives.
+    pub unsafe fn grid(&self) -> &grid {
+        // SAFETY: the caller keeps the grid valid and not written, as the contract says.
+        unsafe { &*self.grid }
+    }
+}
+
 /// Create a new screen.
 pub unsafe fn screen_init(s: *mut screen, sx: u32, sy: u32, hlimit: u32) {
     unsafe {

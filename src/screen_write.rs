@@ -355,7 +355,7 @@ unsafe fn screen_write_redraw_line(ctx: *mut screen_write_ctx, ttyctx: *mut tty_
                 continue;
             }
 
-            grid_view_get_cell((*s).grid, cx, yy, &raw mut gc);
+            grid_view_get_cell(screen_grid(s), cx, yy, &raw mut gc);
             if !screen_write_cell_is_single(&gc) {
                 tty_write(tty_cmd_redrawline, ttyctx);
                 continue;
@@ -886,7 +886,7 @@ pub unsafe fn screen_write_fast_copy(
     unsafe {
         let s = (*ctx).s;
         let mut ttyctx: tty_ctx = zeroed();
-        let gd = (*src).grid;
+        let gd = screen_grid(src);
         let mut gc: grid_cell = zeroed();
         let cx = (*s).cx;
         let cy = (*s).cy;
@@ -907,7 +907,7 @@ pub unsafe fn screen_write_fast_copy(
             let visible = screen_write_visible_ranges(ctx, cx, (*s).cy, nx);
             for xx in px..(px + nx) {
                 if xx >= (*grid_get_line(gd, yy)).cellsize as u32
-                    && (*s).cx >= (*grid_get_line((*s).grid, (*s).cy)).cellsize as u32
+                    && (*s).cx >= (*grid_get_line(screen_grid(s), (*s).cy)).cellsize as u32
                 {
                     break;
                 }
@@ -915,7 +915,7 @@ pub unsafe fn screen_write_fast_copy(
                 if xx + gc.data.width as u32 > px + nx {
                     break;
                 }
-                grid_view_set_cell((*s).grid, (*s).cx, (*s).cy, &gc);
+                grid_view_set_cell(screen_grid(s), (*s).cx, (*s).cy, &gc);
                 if visible
                     .iter()
                     .any(|&(c, n)| (*s).cx >= c && (*s).cx - c < n)
@@ -1229,10 +1229,10 @@ pub unsafe fn screen_write_preview(ctx: *mut screen_write_ctx, src: *mut screen,
             py = 0;
         }
 
-        screen_write_fast_copy(ctx, src, px, (*(*src).grid).hsize + py, nx, ny);
+        screen_write_fast_copy(ctx, src, px, (*screen_grid(src)).hsize + py, nx, ny);
 
         if (*src).mode.intersects(mode_flag::MODE_CURSOR) {
-            grid_view_get_cell((*src).grid, (*src).cx, (*src).cy, &raw mut gc);
+            grid_view_get_cell(screen_grid(src), (*src).cx, (*src).cy, &raw mut gc);
             gc.attr |= grid_attr::GRID_ATTR_REVERSE;
             screen_write_set_cursor(
                 ctx,
@@ -1477,7 +1477,7 @@ pub unsafe fn screen_write_backspace(ctx: *mut screen_write_ctx) {
             if cy == 0 {
                 return;
             }
-            let gl = grid_get_line((*s).grid, (*(*s).grid).hsize + cy - 1);
+            let gl = grid_get_line(screen_grid(s), (*screen_grid(s)).hsize + cy - 1);
             if (*gl).flags.intersects(grid_line_flag::WRAPPED) {
                 cy -= 1;
                 cx = screen_size_x(s) - 1;
@@ -1509,7 +1509,7 @@ pub unsafe fn screen_write_alignmenttest(ctx: *mut screen_write_ctx) {
 
         for yy in 0..screen_size_y(s) {
             for xx in 0..screen_size_x(s) {
-                grid_view_set_cell((*s).grid, xx, yy, &raw const gc);
+                grid_view_set_cell(screen_grid(s), xx, yy, &raw const gc);
             }
         }
 
@@ -1568,7 +1568,7 @@ pub unsafe fn screen_write_insertcharacter(ctx: *mut screen_write_ctx, mut nx: u
         screen_write_initctx(ctx, &raw mut ttyctx, 0, 1);
         ttyctx.bg = bg;
 
-        grid_view_insert_cells((*s).grid, (*s).cx, (*s).cy, nx, bg);
+        grid_view_insert_cells(screen_grid(s), (*s).cx, (*s).cy, nx, bg);
 
         screen_write_collect_flush(ctx, 0, "screen_write_insertcharacter");
         ttyctx.data = tty_ctx_data::N(nx);
@@ -1619,7 +1619,7 @@ pub unsafe fn screen_write_deletecharacter(ctx: *mut screen_write_ctx, mut nx: u
         screen_write_initctx(ctx, &raw mut ttyctx, 0, 1);
         ttyctx.bg = bg;
 
-        grid_view_delete_cells((*s).grid, (*s).cx, (*s).cy, nx, bg);
+        grid_view_delete_cells(screen_grid(s), (*s).cx, (*s).cy, nx, bg);
 
         screen_write_collect_flush(ctx, 0, "screen_write_deletecharacter");
         ttyctx.data = tty_ctx_data::N(nx);
@@ -1670,7 +1670,7 @@ pub unsafe fn screen_write_clearcharacter(ctx: *mut screen_write_ctx, mut nx: u3
         screen_write_initctx(ctx, &raw mut ttyctx, 0, 1);
         ttyctx.bg = bg;
 
-        grid_view_clear((*s).grid, (*s).cx, (*s).cy, nx, 1, bg);
+        grid_view_clear(screen_grid(s), (*s).cx, (*s).cy, nx, 1, bg);
 
         screen_write_collect_flush(ctx, 0, "screen_write_clearcharacter");
         ttyctx.data = tty_ctx_data::N(nx);
@@ -1694,7 +1694,7 @@ pub unsafe fn screen_write_clearcharacter(ctx: *mut screen_write_ctx, mut nx: u3
 pub unsafe fn screen_write_insertline(ctx: *mut screen_write_ctx, mut ny: u32, bg: u32) {
     unsafe {
         let s = (*ctx).s;
-        let gd = (*s).grid;
+        let gd = screen_grid(s);
         let mut ttyctx: tty_ctx = zeroed();
 
         if ny == 0 {
@@ -1779,7 +1779,7 @@ pub unsafe fn screen_write_insertline(ctx: *mut screen_write_ctx, mut ny: u32, b
 pub unsafe fn screen_write_deleteline(ctx: *mut screen_write_ctx, mut ny: u32, bg: u32) {
     unsafe {
         let s = (*ctx).s;
-        let gd = (*s).grid;
+        let gd = screen_grid(s);
         let mut ttyctx: tty_ctx = zeroed();
         let sy = screen_size_y(s);
 
@@ -1867,7 +1867,7 @@ pub unsafe fn screen_write_clearline(ctx: *mut screen_write_ctx, bg: u32) {
         let sx = screen_size_x(s);
         let ci = (*ctx).item;
 
-        let gl = grid_get_line((*s).grid, (*(*s).grid).hsize + (*s).cy);
+        let gl = grid_get_line(screen_grid(s), (*screen_grid(s)).hsize + (*s).cy);
         if (*gl).cellsize == 0 && COLOUR_DEFAULT(bg as i32) {
             return;
         }
@@ -1881,8 +1881,8 @@ pub unsafe fn screen_write_clearline(ctx: *mut screen_write_ctx, bg: u32) {
 
         let flags = (*gl).flags & grid_line_flag::OSC133_FLAGS;
         let od = (*gl).osc133_data;
-        grid_view_clear((*s).grid, 0, (*s).cy, sx, 1, bg);
-        let gl = grid_get_line((*s).grid, (*(*s).grid).hsize + (*s).cy);
+        grid_view_clear(screen_grid(s), 0, (*s).cy, sx, 1, bg);
+        let gl = grid_get_line(screen_grid(s), (*screen_grid(s)).hsize + (*s).cy);
         (*gl).flags |= flags;
         (*gl).osc133_data = od;
 
@@ -1911,7 +1911,7 @@ pub unsafe fn screen_write_clearendofline(ctx: *mut screen_write_ctx, bg: u32) {
             return;
         }
 
-        let gl = grid_get_line((*s).grid, (*(*s).grid).hsize + (*s).cy);
+        let gl = grid_get_line(screen_grid(s), (*screen_grid(s)).hsize + (*s).cy);
         if (*s).cx > sx - 1 || ((*s).cx >= (*gl).cellsize as u32 && COLOUR_DEFAULT(bg as i32)) {
             return;
         }
@@ -1923,7 +1923,7 @@ pub unsafe fn screen_write_clearendofline(ctx: *mut screen_write_ctx, bg: u32) {
             }
         }
 
-        grid_view_clear((*s).grid, (*s).cx, (*s).cy, sx - (*s).cx, 1, bg);
+        grid_view_clear(screen_grid(s), (*s).cx, (*s).cy, sx - (*s).cx, 1, bg);
 
         (*ci).x = (*s).cx;
         (*ci).used = sx - (*s).cx;
@@ -1953,9 +1953,9 @@ pub unsafe fn screen_write_clearstartofline(ctx: *mut screen_write_ctx, bg: u32)
         }
 
         if (*s).cx > sx - 1 {
-            grid_view_clear((*s).grid, 0, (*s).cy, sx, 1, bg);
+            grid_view_clear(screen_grid(s), 0, (*s).cy, sx, 1, bg);
         } else {
-            grid_view_clear((*s).grid, 0, (*s).cy, (*s).cx + 1, 1, bg);
+            grid_view_clear(screen_grid(s), 0, (*s).cy, (*s).cx + 1, 1, bg);
         }
 
         (*ci).x = 0;
@@ -2010,7 +2010,7 @@ pub unsafe fn screen_write_reverseindex(ctx: *mut screen_write_ctx, bg: u32) {
                 }
             }
 
-            grid_view_scroll_region_down((*s).grid, (*s).rupper, (*s).rlower, bg);
+            grid_view_scroll_region_down(screen_grid(s), (*s).rupper, (*s).rlower, bg);
             screen_write_collect_flush(ctx, 0, "screen_write_reverseindex");
 
             screen_write_initctx(ctx, &raw mut ttyctx, 1, 1);
@@ -2067,7 +2067,7 @@ pub unsafe fn screen_write_scrollregion(
 pub unsafe fn screen_write_linefeed(ctx: *mut screen_write_ctx, wrapped: bool, bg: u32) {
     unsafe {
         let s = (*ctx).s;
-        let gd = (*s).grid;
+        let gd = screen_grid(s);
 
         let rupper = (*s).rupper;
         let rlower = (*s).rlower;
@@ -2115,7 +2115,7 @@ pub unsafe fn screen_write_linefeed(ctx: *mut screen_write_ctx, wrapped: bool, b
 pub unsafe fn screen_write_scrollup(ctx: *mut screen_write_ctx, mut lines: u32, bg: u32) {
     unsafe {
         let s = (*ctx).s;
-        let gd = (*s).grid;
+        let gd = screen_grid(s);
 
         if lines == 0 {
             lines = 1;
@@ -2147,7 +2147,7 @@ pub unsafe fn screen_write_scrollup(ctx: *mut screen_write_ctx, mut lines: u32, 
 pub unsafe fn screen_write_scrolldown(ctx: *mut screen_write_ctx, mut lines: u32, bg: u32) {
     unsafe {
         let s = (*ctx).s;
-        let gd = (*s).grid;
+        let gd = screen_grid(s);
         let mut ttyctx: tty_ctx = zeroed();
 
         screen_write_initctx(ctx, &raw mut ttyctx, 1, 1);
@@ -2199,7 +2199,7 @@ pub unsafe fn screen_write_carriagereturn(ctx: *mut screen_write_ctx) {
 pub unsafe fn screen_write_clearendofscreen(ctx: *mut screen_write_ctx, bg: u32) {
     unsafe {
         let s = (*ctx).s;
-        let gd = (*s).grid;
+        let gd = screen_grid(s);
         let mut ttyctx: tty_ctx = zeroed();
         let sx = screen_size_x(s);
         let sy = screen_size_y(s);
@@ -2274,12 +2274,12 @@ pub unsafe fn screen_write_clearstartofscreen(ctx: *mut screen_write_ctx, bg: u3
         ttyctx.bg = bg;
 
         if (*s).cy > 0 {
-            grid_view_clear((*s).grid, 0, 0, sx, (*s).cy, bg);
+            grid_view_clear(screen_grid(s), 0, 0, sx, (*s).cy, bg);
         }
         if (*s).cx > sx - 1 {
-            grid_view_clear((*s).grid, 0, (*s).cy, sx, 1, bg);
+            grid_view_clear(screen_grid(s), 0, (*s).cy, sx, 1, bg);
         } else {
-            grid_view_clear((*s).grid, 0, (*s).cy, (*s).cx + 1, 1, bg);
+            grid_view_clear(screen_grid(s), 0, (*s).cy, (*s).cx + 1, 1, bg);
         }
 
         screen_write_collect_clear(ctx, 0, (*s).cy);
@@ -2327,13 +2327,13 @@ pub unsafe fn screen_write_clearscreen(ctx: *mut screen_write_ctx, bg: u32) {
         ttyctx.bg = bg;
 
         // Scroll into history if it is enabled.
-        if ((*(*s).grid).flags & GRID_HISTORY != 0)
+        if ((*screen_grid(s)).flags & GRID_HISTORY != 0)
             && !(*ctx).wp.is_null()
             && options_get_number_((*(*ctx).wp).options, "scroll-on-clear") != 0
         {
-            grid_view_clear_history((*s).grid, bg);
+            grid_view_clear_history(screen_grid(s), bg);
         } else {
-            grid_view_clear((*s).grid, 0, 0, sx, sy, bg);
+            grid_view_clear(screen_grid(s), 0, 0, sx, sy, bg);
         }
 
         screen_write_collect_clear(ctx, 0, sy);
@@ -2363,7 +2363,7 @@ pub unsafe fn screen_write_clearscreen(ctx: *mut screen_write_ctx, bg: u32) {
 /// Clear entire history.
 pub unsafe fn screen_write_clearhistory(ctx: *mut screen_write_ctx) {
     unsafe {
-        grid_clear_history((*(*ctx).s).grid);
+        grid_clear_history(screen_grid((*ctx).s));
     }
 }
 
@@ -2768,7 +2768,7 @@ unsafe fn screen_write_insert_clears(ctx: *mut screen_write_ctx, px: u32, nx: u3
 
         let mut xx = px;
         while xx < px.wrapping_add(nx) {
-            grid_view_get_cell((*s).grid, xx, (*s).cy, &raw mut gc);
+            grid_view_get_cell(screen_grid(s), xx, (*s).cy, &raw mut gc);
             if xx == start {
                 bg = gc.bg;
             } else if gc.bg != bg {
@@ -2810,11 +2810,11 @@ pub unsafe fn screen_write_collect_end(ctx: *mut screen_write_ctx) {
         if (*s).cx != 0 {
             let mut xx = (*s).cx;
             while xx > 0 {
-                grid_view_get_cell((*s).grid, xx, (*s).cy, &raw mut gc);
+                grid_view_get_cell(screen_grid(s), xx, (*s).cy, &raw mut gc);
                 if !gc.flags.intersects(grid_flag::PADDING) {
                     break;
                 }
-                screen_write_clear_cell((*s).grid, xx, (*s).cy);
+                screen_write_clear_cell(screen_grid(s), xx, (*s).cy);
                 log_debug!(
                     "screen_write_collect_end: padding erased (before) at {xx} (cx {})",
                     (*s).cx
@@ -2824,10 +2824,10 @@ pub unsafe fn screen_write_collect_end(ctx: *mut screen_write_ctx) {
             if xx != (*s).cx {
                 // The loop stops before it reads column 0.
                 if xx == 0 {
-                    grid_view_get_cell((*s).grid, 0, (*s).cy, &raw mut gc);
+                    grid_view_get_cell(screen_grid(s), 0, (*s).cy, &raw mut gc);
                 }
                 if gc.data.width > 1 || gc.flags.intersects(grid_flag::PADDING) {
-                    screen_write_clear_cell((*s).grid, xx, (*s).cy);
+                    screen_write_clear_cell(screen_grid(s), xx, (*s).cy);
                     log_debug!(
                         "screen_write_collect_end: padding erased (before) at {xx} (cx {})",
                         (*s).cx
@@ -2848,7 +2848,7 @@ pub unsafe fn screen_write_collect_end(ctx: *mut screen_write_ctx) {
         }
 
         grid_view_set_cells(
-            (*s).grid,
+            screen_grid(s),
             (*s).cx,
             (*s).cy,
             &(*ci).gc,
@@ -2862,11 +2862,11 @@ pub unsafe fn screen_write_collect_end(ctx: *mut screen_write_ctx) {
 
         let mut xx = (*s).cx;
         while xx < screen_size_x(s) {
-            grid_view_get_cell((*s).grid, xx, (*s).cy, &raw mut gc);
+            grid_view_get_cell(screen_grid(s), xx, (*s).cy, &raw mut gc);
             if !gc.flags.intersects(grid_flag::PADDING) {
                 break;
             }
-            screen_write_clear_cell((*s).grid, xx, (*s).cy);
+            screen_write_clear_cell(screen_grid(s), xx, (*s).cy);
             log_debug!(
                 "screen_write_collect_end: padding erased (after) at {xx} (cx {})",
                 (*s).cx
@@ -2935,7 +2935,7 @@ pub unsafe fn screen_write_collect_add(ctx: *mut screen_write_ctx, gc: *const gr
 pub unsafe fn screen_write_cell(ctx: *mut screen_write_ctx, gc: *const grid_cell) {
     unsafe {
         let s = (*ctx).s;
-        let gd = (*s).grid;
+        let gd = screen_grid(s);
         let ud = &raw const (*gc).data;
 
         let gce: *mut grid_cell_entry;
@@ -2975,7 +2975,7 @@ pub unsafe fn screen_write_cell(ctx: *mut screen_write_ctx, gc: *const grid_cell
 
         // If in insert mode, make space for the cells.
         if (*s).mode.intersects(mode_flag::MODE_INSERT) {
-            grid_view_insert_cells((*s).grid, (*s).cx, (*s).cy, width, 8);
+            grid_view_insert_cells(screen_grid(s), (*s).cx, (*s).cy, width, 8);
             skip = false;
         }
 
@@ -2995,7 +2995,7 @@ pub unsafe fn screen_write_cell(ctx: *mut screen_write_ctx, gc: *const grid_cell
         screen_write_initctx(ctx, &raw mut ttyctx, 0, 0);
 
         // Handle overwriting of UTF-8 characters.
-        let gl: *mut grid_line = grid_get_line((*s).grid, (*(*s).grid).hsize + (*s).cy);
+        let gl: *mut grid_line = grid_get_line(screen_grid(s), (*screen_grid(s)).hsize + (*s).cy);
         if (*gl).flags.intersects(grid_line_flag::EXTENDED) {
             grid_view_get_cell(gd, (*s).cx, (*s).cy, &raw mut now_gc);
             if screen_write_overwrite(ctx, &raw mut now_gc, width) != 0 {
@@ -3110,7 +3110,7 @@ pub unsafe fn screen_write_cell(ctx: *mut screen_write_ctx, gc: *const grid_cell
 pub unsafe fn screen_write_combine(ctx: *mut screen_write_ctx, gc: *const grid_cell) -> i32 {
     unsafe {
         let s = (*ctx).s;
-        let gd = (*s).grid;
+        let gd = screen_grid(s);
         let ud: *const utf8_data = &raw const (*gc).data;
         let mut cx = (*s).cx;
         let cy = (*s).cy;
@@ -3255,7 +3255,7 @@ pub unsafe fn screen_write_overwrite(
 ) -> i32 {
     unsafe {
         let s = (*ctx).s;
-        let gd = (*s).grid;
+        let gd = screen_grid(s);
 
         let mut tmp_gc: grid_cell = zeroed();
         let mut done = 0;
@@ -3361,7 +3361,7 @@ pub(crate) unsafe fn screen_write_sixelimage(
 
     unsafe {
         let s = (*ctx).s;
-        let gd = (*s).grid;
+        let gd = screen_grid(s);
         let mut ttyctx: tty_ctx = zeroed();
 
         let sx: u32;

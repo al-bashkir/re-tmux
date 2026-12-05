@@ -53,7 +53,7 @@ unsafe fn window_set_fill_cell(w: *mut window, inside: bool, gc: *mut grid_cell)
         screen_write_stop(ctx.as_mut_ptr());
         free_(expanded);
 
-        grid_view_get_cell((*s.as_ptr()).grid, 0, 0, new_gc.as_mut_ptr());
+        grid_view_get_cell(screen_grid(s.as_ptr()), 0, 0, new_gc.as_mut_ptr());
         if (*new_gc.as_ptr()).data.width == 1 {
             memcpy__(gc, new_gc.as_ptr());
         }
@@ -260,7 +260,10 @@ pub unsafe fn window_make_pane_status(
         free_((*sle).expanded);
         (*sle).expanded = expanded;
 
-        let changed = grid_compare((*wp).status_screen.grid, old.grid) != 0;
+        let changed = grid_compare(
+            screen_grid(&raw const (*wp).status_screen),
+            screen_grid(&raw const old),
+        ) != 0;
         screen_free(&raw mut old);
         i32::from(changed)
     }

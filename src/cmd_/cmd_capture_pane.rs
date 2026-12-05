@@ -64,7 +64,7 @@ unsafe fn cmd_capture_pane_append(
 /// One cell of the raw grid output.
 unsafe fn cmd_capture_pane_cell(s: *mut screen, xx: u32, yy: u32) -> Vec<u8> {
     unsafe {
-        let gd = (*s).grid;
+        let gd = screen_grid(s);
         let mut gc: grid_cell = zeroed();
         grid_get_cell(gd, xx, yy, &raw mut gc);
 
@@ -132,7 +132,7 @@ unsafe fn cmd_capture_pane_cell(s: *mut screen, xx: u32, yy: u32) -> Vec<u8> {
 unsafe fn cmd_capture_pane_grid(wp: *mut window_pane, len: *mut usize) -> *mut u8 {
     unsafe {
         let s = &raw mut (*wp).base;
-        let gd = (*s).grid;
+        let gd = screen_grid(s);
         let mut buf = xstrdup(c!("")).as_ptr();
 
         let line = format!(
@@ -297,14 +297,14 @@ unsafe fn cmd_capture_pane_history(
                 && let Some(get_screen) = (*(*wme).mode).get_screen
             {
                 s = get_screen(wme);
-                gd = (*s).grid;
+                gd = screen_grid(s);
             } else {
                 s = &raw mut (*wp).base;
-                gd = (*wp).base.grid;
+                gd = screen_grid(&raw mut (*wp).base);
             }
         } else {
             s = &raw mut (*wp).base;
-            gd = (*wp).base.grid;
+            gd = screen_grid(&raw mut (*wp).base);
         }
 
         let sflag: *const u8 = args_get(args, b'S');
@@ -454,7 +454,7 @@ unsafe fn cmd_capture_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
 
         if std::ptr::eq(cmd_get_entry(self_), &CMD_CLEAR_HISTORY_ENTRY) {
             window_pane_reset_mode_all(wp);
-            grid_clear_history((*wp).base.grid);
+            grid_clear_history(screen_grid(&raw mut (*wp).base));
             if args_has(args, 'H') {
                 screen_reset_hyperlinks((*wp).screen);
             }

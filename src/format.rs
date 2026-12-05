@@ -997,7 +997,7 @@ pub unsafe fn format_cb_history_bytes(ft: *mut format_tree) -> format_table_type
             return format_table_type::None;
         }
 
-        let gd = (*wp).base.grid;
+        let gd = screen_grid(&raw mut (*wp).base);
         let mut size: usize = 0;
 
         for i in 0..((*gd).hsize + (*gd).sy) {
@@ -1020,7 +1020,7 @@ pub unsafe fn format_cb_history_all_bytes(ft: *mut format_tree) -> format_table_
             return format_table_type::None;
         }
 
-        let gd = (*wp).base.grid;
+        let gd = screen_grid(&raw mut (*wp).base);
         let lines = (*gd).hsize + (*gd).sy;
         let mut cells = 0u32;
         let mut extended_cells = 0;
@@ -1059,7 +1059,7 @@ pub unsafe fn format_cb_pane_tabs(ft: *mut format_tree) -> format_table_type {
         }
 
         let mut first = true;
-        for i in 0..(*(*wp).base.grid).sx {
+        for i in 0..(*screen_grid(&raw mut (*wp).base)).sx {
             if !(*wp).base.tabs.as_ref().unwrap().borrow().bit_test(i) {
                 continue;
             }
@@ -1298,7 +1298,7 @@ pub unsafe fn format_cb_cursor_character(ft: *mut format_tree) -> format_table_t
         }
         let mut gc = MaybeUninit::<grid_cell>::uninit();
         grid_view_get_cell(
-            (*wp).base.grid,
+            screen_grid(&raw mut (*wp).base),
             (*wp).base.cx,
             (*wp).base.cy,
             gc.as_mut_ptr(),
@@ -1337,7 +1337,7 @@ pub unsafe fn format_cb_mouse_word(ft: *mut format_tree) -> format_table_type {
             }
             return format_table_type::None;
         }
-        let gd = (*wp.as_ptr()).base.grid;
+        let gd = screen_grid(&raw mut (*wp.as_ptr()).base);
         format_grid_word(gd, x, (*gd).hsize + y).into()
     }
 }
@@ -1363,7 +1363,7 @@ pub unsafe fn format_cb_mouse_hyperlink(ft: *mut format_tree) -> format_table_ty
             }
             return format_table_type::None;
         }
-        let gd = (*wp.as_ptr()).base.grid;
+        let gd = screen_grid(&raw mut (*wp.as_ptr()).base);
         format_grid_hyperlink(gd, x, (*gd).hsize + y, (*wp.as_ptr()).screen)
             .map_or_default(Into::into)
     }
@@ -1390,7 +1390,7 @@ pub unsafe fn format_cb_mouse_line(ft: *mut format_tree) -> format_table_type {
             }
             return format_table_type::None;
         }
-        let gd = (*wp.as_ptr()).base.grid;
+        let gd = screen_grid(&raw mut (*wp.as_ptr()).base);
         format_grid_line(gd, (*gd).hsize + y).into()
     }
 }
@@ -1936,7 +1936,7 @@ pub unsafe fn format_cb_cursor_y(ft: *mut format_tree) -> format_table_type {
 pub unsafe fn format_cb_history_added(ft: *mut format_tree) -> format_table_type {
     unsafe {
         if !(*ft).wp.is_null() {
-            return format!("{}", (*(*(*ft).wp).base.grid).scroll_added).into();
+            return format!("{}", (*screen_grid(&raw mut (*(*ft).wp).base)).scroll_added).into();
         }
         format_table_type::None
     }
@@ -1946,7 +1946,11 @@ pub unsafe fn format_cb_history_added(ft: *mut format_tree) -> format_table_type
 pub unsafe fn format_cb_history_collected(ft: *mut format_tree) -> format_table_type {
     unsafe {
         if !(*ft).wp.is_null() {
-            return format!("{}", (*(*(*ft).wp).base.grid).scroll_collected).into();
+            return format!(
+                "{}",
+                (*screen_grid(&raw mut (*(*ft).wp).base)).scroll_collected
+            )
+            .into();
         }
         format_table_type::None
     }
@@ -1956,7 +1960,11 @@ pub unsafe fn format_cb_history_collected(ft: *mut format_tree) -> format_table_
 pub unsafe fn format_cb_history_generation(ft: *mut format_tree) -> format_table_type {
     unsafe {
         if !(*ft).wp.is_null() {
-            return format!("{}", (*(*(*ft).wp).base.grid).scroll_generation).into();
+            return format!(
+                "{}",
+                (*screen_grid(&raw mut (*(*ft).wp).base)).scroll_generation
+            )
+            .into();
         }
         format_table_type::None
     }
@@ -1966,7 +1974,7 @@ pub unsafe fn format_cb_history_generation(ft: *mut format_tree) -> format_table
 pub unsafe fn format_cb_history_limit(ft: *mut format_tree) -> format_table_type {
     unsafe {
         if !(*ft).wp.is_null() {
-            return format!("{}", (*(*(*ft).wp).base.grid).hlimit).into();
+            return format!("{}", (*screen_grid(&raw mut (*(*ft).wp).base)).hlimit).into();
         }
         format_table_type::None
     }
@@ -1976,7 +1984,7 @@ pub unsafe fn format_cb_history_limit(ft: *mut format_tree) -> format_table_type
 pub unsafe fn format_cb_history_size(ft: *mut format_tree) -> format_table_type {
     unsafe {
         if !(*ft).wp.is_null() {
-            return format!("{}", (*(*(*ft).wp).base.grid).hsize).into();
+            return format!("{}", (*screen_grid(&raw mut (*(*ft).wp).base)).hsize).into();
         }
         format_table_type::None
     }

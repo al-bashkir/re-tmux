@@ -811,7 +811,7 @@ pub unsafe fn session_update_history(s: *mut session) {
             for wp in tailq_foreach::<_, discr_entry>(&raw mut (*(*wl).window).panes)
                 .map(std::ptr::NonNull::as_ptr)
             {
-                let gd = (*wp).base.grid;
+                let gd = screen_grid(&raw mut (*wp).base);
 
                 let osize = (*gd).hsize;
                 (*gd).hlimit = limit;

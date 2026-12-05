@@ -162,7 +162,7 @@ pub unsafe fn tty_draw_line(
         };
         let defaults = (*style_ctx).defaults;
 
-        let gd = (*s).grid;
+        let gd = screen_grid(s);
         let mut gc: grid_cell = zeroed();
         let mut ngc: grid_cell = zeroed();
         let mut last: grid_cell = zeroed();

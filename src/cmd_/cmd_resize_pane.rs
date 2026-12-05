@@ -38,7 +38,7 @@ unsafe fn cmd_resize_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
         let mut cause: *mut u8 = null_mut();
         let x: i32;
         let mut y: i32;
-        let gd = (*wp).base.grid;
+        let gd = screen_grid(&raw mut (*wp).base);
 
         if args_has(args, 'T') {
             if !tailq_empty(&raw mut (*wp).modes) {

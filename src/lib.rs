@@ -1224,10 +1224,10 @@ const WINDOW_PANE_COPY_MODE: i32 = 1;
 const WINDOW_PANE_VIEW_MODE: i32 = 2;
 
 unsafe fn screen_size_x(s: *const screen) -> u32 {
-    unsafe { (*(*s).grid).sx }
+    unsafe { (*s).grid().sx }
 }
 unsafe fn screen_size_y(s: *const screen) -> u32 {
-    unsafe { (*(*s).grid).sy }
+    unsafe { (*s).grid().sy }
 }
 
 /// True if screen in alternate screen.
@@ -1236,10 +1236,10 @@ unsafe fn SCREEN_IS_ALTERNATE(s: *const screen) -> bool {
     unsafe { !(*s).saved_grid.is_null() }
 }
 unsafe fn screen_hsize(s: *const screen) -> u32 {
-    unsafe { (*(*s).grid).hsize }
+    unsafe { (*s).grid().hsize }
 }
 unsafe fn screen_hlimit(s: *const screen) -> u32 {
-    unsafe { (*(*s).grid).hlimit }
+    unsafe { (*s).grid().hlimit }
 }
 
 /// Menu.

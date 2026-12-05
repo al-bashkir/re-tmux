@@ -999,7 +999,7 @@ unsafe fn window_panes_set_preview(data: *mut window_panes_modedata) {
         screen_init(&raw mut *dst, sx, sy, 0);
         let mut ctx: screen_write_ctx = zeroed();
         screen_write_start(&raw mut ctx, &raw mut *dst);
-        screen_write_fast_copy(&raw mut ctx, src, 0, (*(*src).grid).hsize, sx, sy);
+        screen_write_fast_copy(&raw mut ctx, src, 0, (*screen_grid(src)).hsize, sx, sy);
         screen_write_stop(&raw mut ctx);
         dst.mode = (*src).mode;
         dst.cx = (*src).cx;
@@ -1051,7 +1051,7 @@ unsafe fn window_panes_draw_pane(
             s = preview;
         }
         if osx <= dsx && osy <= dsy {
-            screen_write_fast_copy(ctx, s, 0, (*(*s).grid).hsize, sx, sy);
+            screen_write_fast_copy(ctx, s, 0, (*screen_grid(s)).hsize, sx, sy);
         } else {
             screen_write_preview(ctx, s, sx, sy);
         }
