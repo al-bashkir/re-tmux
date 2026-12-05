@@ -16,6 +16,8 @@ The documentation is in [docs](docs/):
   reads.
 - [Agents](docs/agents.md): the sidebar of AI coding agents, their states and
   notifications.
+- [Status bar](docs/bar.md): the own status bar, with segments in the order
+  you choose and optional Powerline joins.
 - [Tests](docs/tests.md): the unit tests and the regress scripts.
 - [Comparison report](docs/retmux-vs-tmux-report.html): retmux and tmux 3.8
   side by side, with the results of the test suites.
