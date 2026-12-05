@@ -72,15 +72,26 @@ what tmux 3.8 does. Only `display-message -a` lists two more formats.
   an empty circle (idle). The terminal must use a Nerd Font. Any other value
   of `@agents-icons` is `dot`. `@agents-icon-working`, `-blocked`, `-done`
   and `-idle` replace the icon of one state with a text of at most two cells.
-- **Keys.** When the sidebar opens, it has the focus. `Up`/`k` and `Down`/`j`
-  move the selection. `Enter` goes to the selected agent (`switch-client`),
-  `Escape` gives the focus back to the pane, and `q` closes the sidebar.
-  Another key ends the focus and goes to the pane. The prefix and the key
-  bindings work as usual. `prefix a` closes a focused sidebar, and it gives
-  the focus to a sidebar that does not have it. If `mouse` is on, a click on
-  an agent goes to it, and the wheel moves the selection. `@agents-width`
-  sets the most columns of the sidebar (default 30, at most a third of the
-  terminal).
+- **Open by itself.** `set -g @agents-sidebar MODE` (a session or a global
+  option) lets the sidebar open without a key. `manual` is the default, and
+  the value for any other word: only you open and close it. `start` opens it
+  when a client starts (it gets its first session); you can close it.
+  `always` keeps it open, and `agents` keeps it open while at least one agent
+  exists on the server, and closes it when the last one goes (unless you
+  opened it by hand). While it is kept open, `prefix a` and `q` only move the
+  focus: they never close it. A sidebar that opens by itself does not get the
+  focus: the keys stay with the pane, and `prefix a` gives it the focus. A
+  change of the option takes effect within a second while an agent runs, and
+  else at the next attach, session change, `prefix a` or agent.
+- **Keys.** When you open the sidebar with `prefix a`, it has the focus.
+  `Up`/`k` and `Down`/`j` move the selection. `Enter` goes to the selected
+  agent (`switch-client`), `Escape` gives the focus back to the pane, and `q`
+  closes the sidebar (unless it is kept open). Another key ends the focus and
+  goes to the pane. The prefix and the key bindings work as usual. `prefix a`
+  closes a focused sidebar (unless it is kept open), and it gives the focus to
+  a sidebar that does not have it. If `mouse` is on, a click on an agent goes
+  to it, and the wheel moves the selection. `@agents-width` sets the most
+  columns of the sidebar (default 30, at most a third of the terminal).
 - **Mark and colours.** The agent of the pane that you are in has a mark, as
   in herdr: its rows have the colours of `message-style` (the colours that
   your theme gives to messages), or of `@agents-current-style` if you set it
@@ -171,6 +182,7 @@ An example `~/.config/retmux/retmux.conf`:
 
 ```text
 set -g @agents-width 36                 # the most columns of the sidebar
+set -g @agents-sidebar agents           # open the sidebar while an agent runs
 set -g @agents-icons nerd                # Nerd Font icons, or @agents-icon-STATE text
 set -g @agents-names 'my-agent'         # more program names of agents
 set -g @agents-notify system            # notify-send from the server
