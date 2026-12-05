@@ -965,4 +965,69 @@ mod tests {
         assert!(s.hyperlinks.is_none());
         std::mem::forget(s);
     }
+
+    /// The text of `mode` (it is in a static buffer, so one test uses this function).
+    fn mode_text(mode: mode_flag) -> String {
+        // SAFETY: the pointer is a C string in a static buffer, and it is copied at once.
+        unsafe { CStr::from_ptr(screen_mode_to_string(mode).cast()) }
+            .to_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    #[test]
+    fn mode_text_names_the_flags_in_a_fixed_order() {
+        assert_eq!(mode_text(mode_flag::empty()), "NONE");
+        assert_eq!(mode_text(mode_flag::all()), "ALL");
+
+        // Each flag alone gives its name; the names are in the order of the table,
+        // not of the bit values.
+        let names = [
+            (mode_flag::MODE_CURSOR, "CURSOR"),
+            (mode_flag::MODE_INSERT, "INSERT"),
+            (mode_flag::MODE_KCURSOR, "KCURSOR"),
+            (mode_flag::MODE_KKEYPAD, "KKEYPAD"),
+            (mode_flag::MODE_WRAP, "WRAP"),
+            (mode_flag::MODE_MOUSE_STANDARD, "MOUSE_STANDARD"),
+            (mode_flag::MODE_MOUSE_BUTTON, "MOUSE_BUTTON"),
+            (mode_flag::MODE_CURSOR_BLINKING, "CURSOR_BLINKING"),
+            (mode_flag::MODE_CURSOR_VERY_VISIBLE, "CURSOR_VERY_VISIBLE"),
+            (mode_flag::MODE_CURSOR_BLINKING_SET, "CURSOR_BLINKING_SET"),
+            (mode_flag::MODE_MOUSE_UTF8, "MOUSE_UTF8"),
+            (mode_flag::MODE_MOUSE_SGR, "MOUSE_SGR"),
+            (mode_flag::MODE_BRACKETPASTE, "BRACKETPASTE"),
+            (mode_flag::MODE_FOCUSON, "FOCUSON"),
+            (mode_flag::MODE_MOUSE_ALL, "MOUSE_ALL"),
+            (mode_flag::MODE_ORIGIN, "ORIGIN"),
+            (mode_flag::MODE_CRLF, "CRLF"),
+            (mode_flag::MODE_KEYS_EXTENDED, "KEYS_EXTENDED"),
+            (mode_flag::MODE_KEYS_EXTENDED_2, "KEYS_EXTENDED_2"),
+            (mode_flag::MODE_THEME_UPDATES, "THEME_UPDATES"),
+            (mode_flag::MODE_SYNC, "SYNC"),
+        ];
+        for (flag, name) in names {
+            assert_eq!(mode_text(flag), name);
+        }
+
+        // All flags but one give the other names, in the same order.
+        let all: Vec<&str> = names.iter().map(|&(_, name)| name).collect();
+        assert_eq!(
+            mode_text(mode_flag::all() - mode_flag::MODE_CURSOR),
+            all[1..].join(",")
+        );
+        assert_eq!(
+            mode_text(mode_flag::all() - mode_flag::MODE_SYNC),
+            all[..all.len() - 1].join(",")
+        );
+
+        assert_eq!(
+            mode_text(
+                mode_flag::MODE_SYNC
+                    | mode_flag::MODE_MOUSE_ALL
+                    | mode_flag::MODE_CURSOR_VERY_VISIBLE
+                    | mode_flag::MODE_CURSOR
+            ),
+            "CURSOR,CURSOR_VERY_VISIBLE,MOUSE_ALL,SYNC"
+        );
+    }
 }

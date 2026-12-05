@@ -3575,4 +3575,60 @@ mod tests {
         assert_eq!(fast_copy(b"abc", b"XXXXXX", 4), b"abc XX  ");
         assert_eq!(fast_copy(b"abc", b"XY", 6), b"abc     ");
     }
+
+    /// A cell with the byte `ch` as its text.
+    fn byte_cell(ch: u8) -> grid_cell {
+        let mut gc = GRID_DEFAULT_CELL;
+        utf8_set(&mut gc.data, ch);
+        gc
+    }
+
+    #[test]
+    fn a_cell_is_single_for_one_printable_ascii_byte() {
+        assert!(screen_write_cell_is_single(&GRID_DEFAULT_CELL));
+        for ch in *b" a~" {
+            assert!(screen_write_cell_is_single(&byte_cell(ch)), "{ch:#x}");
+        }
+        for ch in [0, b'\t', 0x1f, 0x7f] {
+            assert!(!screen_write_cell_is_single(&byte_cell(ch)), "{ch:#x}");
+        }
+        // A byte above 0x7f is not a character of one byte of ASCII, but the test does
+        // not look at it: only the size and the width are one.
+        assert!(screen_write_cell_is_single(&byte_cell(0xc3)));
+    }
+
+    #[test]
+    fn a_cell_is_not_single_with_another_size_or_width() {
+        let mut gc = byte_cell(b'a');
+        gc.data.width = 2;
+        assert!(!screen_write_cell_is_single(&gc));
+        gc.data.width = 0;
+        assert!(!screen_write_cell_is_single(&gc));
+        gc.data.width = 1;
+        gc.data.size = 2;
+        assert!(!screen_write_cell_is_single(&gc));
+        gc.data.size = 0;
+        assert!(!screen_write_cell_is_single(&gc));
+    }
+
+    #[test]
+    fn a_cell_is_not_single_when_cleared_padding_or_a_tab() {
+        for flag in [grid_flag::CLEARED, grid_flag::PADDING, grid_flag::TAB] {
+            let mut gc = byte_cell(b'a');
+            gc.flags = flag;
+            assert!(!screen_write_cell_is_single(&gc), "{:#x}", flag.bits());
+        }
+        // The other flags do not matter.
+        for flag in [
+            grid_flag::FG256,
+            grid_flag::BG256,
+            grid_flag::EXTENDED,
+            grid_flag::SELECTED,
+            grid_flag::NOPALETTE,
+        ] {
+            let mut gc = byte_cell(b'a');
+            gc.flags = flag;
+            assert!(screen_write_cell_is_single(&gc), "{:#x}", flag.bits());
+        }
+    }
 }

@@ -731,6 +731,246 @@ mod tests {
         out
     }
 
+    /// What the parser made of an image.
+    #[derive(Debug, PartialEq)]
+    struct Parsed {
+        size: (u32, u32),
+        used_colours: u32,
+        colours: Vec<u32>,
+        raster: Option<(u32, u32)>,
+    }
+
+    /// Parse `src` (the data after the DCS parameters, from the q) and free the image.
+    fn parsed(src: &[u8]) -> Option<Parsed> {
+        // SAFETY: src is valid for its length, and the image is freed once.
+        unsafe {
+            let si = sixel_parse(src.as_ptr(), src.len(), 0, 1, 1);
+            if si.is_null() {
+                return None;
+            }
+            let out = Parsed {
+                size: ((*si).x, (*si).y),
+                used_colours: (*si).used_colours,
+                colours: (*si).colours.to_vec(),
+                raster: (*si).set_ra.then_some(((*si).ra_x, (*si).ra_y)),
+            };
+            sixel_free(si);
+            Some(out)
+        }
+    }
+
+    /// The result of an image of one column that has one pixel row of 6, with the colour
+    /// registers `used` and the definitions `colours`.
+    fn one_column(used: u32, colours: &[u32], raster: Option<(u32, u32)>) -> Option<Parsed> {
+        Some(Parsed {
+            size: (1, 6),
+            used_colours: used,
+            colours: colours.to_vec(),
+            raster,
+        })
+    }
+
+    /// A colour as the parser stores it: the type (1 HLS, 2 RGB) and three values.
+    fn colour(kind: u32, c1: u32, c2: u32, c3: u32) -> u32 {
+        (kind << 25) | (c1 << 16) | (c2 << 8) | c3
+    }
+
+    #[test]
+    fn colour_definitions_are_stored_by_register() {
+        assert_eq!(
+            parsed(b"q#0;2;100;0;0~"),
+            one_column(1, &[colour(2, 100, 0, 0)], None)
+        );
+        // A register that is used and not defined makes no entry; the entries before
+        // a defined register are 0.
+        assert_eq!(parsed(b"q#~"), one_column(1, &[], None));
+        assert_eq!(
+            parsed(b"q#1;2;1;2;3#1~"),
+            one_column(2, &[0, colour(2, 1, 2, 3)], None)
+        );
+        // Two pixels with registers 0 and 5: the image is 2 columns wide, 6 registers are in use.
+        assert_eq!(
+            parsed(b"q#0~#5~"),
+            Some(Parsed {
+                size: (2, 6),
+                used_colours: 6,
+                colours: vec![],
+                raster: None
+            })
+        );
+    }
+
+    #[test]
+    fn colour_registers_are_limited_to_1024() {
+        let ok = parsed(b"q#1024;2;1;2;3~").unwrap();
+        assert_eq!(ok.used_colours, 1025);
+        assert_eq!(ok.colours.len(), 1025);
+        assert_eq!(ok.colours[1024], colour(2, 1, 2, 3));
+        assert!(ok.colours[..1024].iter().all(|&c| c == 0));
+        // Without a definition the register is only counted.
+        assert_eq!(parsed(b"q#1024~"), one_column(1025, &[], None));
+        assert_eq!(parsed(b"q#1025;2;1;2;3~"), None);
+        assert_eq!(parsed(b"q#1025~"), None);
+    }
+
+    #[test]
+    fn colour_values_are_limited_by_their_type() {
+        // HLS (1): the hue is up to 360, the other two values up to 100.
+        assert_eq!(
+            parsed(b"q#0;1;360;100;100~"),
+            one_column(1, &[colour(1, 360, 100, 100)], None)
+        );
+        for src in [
+            &b"q#0;1;361;100;100~"[..],
+            b"q#0;1;360;101;100~",
+            b"q#0;1;360;100;101~",
+        ] {
+            assert_eq!(parsed(src), None, "{:?}", String::from_utf8_lossy(src));
+        }
+        // RGB (2): all three are up to 100.
+        assert_eq!(
+            parsed(b"q#0;2;100;100;100~"),
+            one_column(1, &[colour(2, 100, 100, 100)], None)
+        );
+        for src in [
+            &b"q#0;2;101;100;100~"[..],
+            b"q#0;2;100;101;100~",
+            b"q#0;2;100;100;101~",
+            // No other type.
+            b"q#0;3;1;1;1~",
+            b"q#0;0;1;1;1~",
+        ] {
+            assert_eq!(parsed(src), None, "{:?}", String::from_utf8_lossy(src));
+        }
+    }
+
+    #[test]
+    fn colour_with_a_wrong_form_is_refused() {
+        for src in [
+            // A part is missing or there is one too many.
+            &b"q#0;2;1;2~"[..],
+            b"q#0;2;1~",
+            b"q#0;2~",
+            b"q#0;~",
+            b"q#;~",
+            b"q#0;2;1;2;3;4~",
+            b"q#0;2;100;0;0;~",
+            // A space or a sign is not a digit: the number would stop at the end of
+            // the digits that the parser has found.
+            b"q#0 ;2;100;0;0~",
+            b"q# 0;2;100;0;0~",
+            b"q#0;2; 100;0;0~",
+            b"q#0;+2;100;0;0~",
+            b"q#0;2;+100;0;0~",
+            b"q#+0;2;100;0;0~",
+            b"q#0;2;100;0;0 ~",
+        ] {
+            assert_eq!(parsed(src), None, "{:?}", String::from_utf8_lossy(src));
+        }
+    }
+
+    #[test]
+    fn raster_attributes_set_the_size_and_the_limits() {
+        let raster = |size: (u32, u32), ra: Option<(u32, u32)>| {
+            Some(Parsed {
+                size,
+                used_colours: 0,
+                colours: vec![],
+                raster: ra,
+            })
+        };
+        assert_eq!(parsed(b"q\"1;1;4;3~~~~"), raster((4, 6), Some((4, 3))));
+        // The two numbers of the aspect alone, or one, make no raster size.
+        assert_eq!(parsed(b"q\"1;1~~~~"), raster((4, 6), None));
+        assert_eq!(parsed(b"q\"1~~~~"), raster((4, 6), None));
+        assert_eq!(parsed(b"q\"~~~~"), raster((4, 6), None));
+        // A height of 0 is kept as the raster height.
+        assert_eq!(parsed(b"q\"1;1;4;0~~~~"), raster((4, 6), Some((4, 0))));
+        // A line break after the attributes is a line break.
+        assert_eq!(parsed(b"q\"1;1;4;3-~~~~"), raster((4, 12), Some((4, 3))));
+        // The limit is 10000 for the width and for the height.
+        assert_eq!(
+            parsed(b"q\"1;1;10000;6~"),
+            raster((10000, 6), Some((10000, 6)))
+        );
+        assert_eq!(
+            parsed(b"q\"1;1;4;10000~"),
+            raster((4, 10000), Some((4, 10000)))
+        );
+        assert_eq!(parsed(b"q\"1;1;10001;6~"), None);
+        assert_eq!(parsed(b"q\"1;1;4;10001~"), None);
+        // The attributes and a colour in one image.
+        assert_eq!(
+            parsed(b"q\"1;1;4;3#0;2;1;2;3~"),
+            Some(Parsed {
+                size: (4, 6),
+                used_colours: 1,
+                colours: vec![colour(2, 1, 2, 3)],
+                raster: Some((4, 3)),
+            })
+        );
+    }
+
+    #[test]
+    fn raster_attributes_with_a_wrong_form_are_refused() {
+        for src in [
+            // Three numbers: the width is not closed by a ";".
+            &b"q\"1;1;4~~~~"[..],
+            // Five numbers.
+            b"q\"1;1;4;3;5~~~~",
+            // A space or a sign is not a digit.
+            b"q\" 1;1;4;3~~~~",
+            b"q\"1;1; 4;3~~~~",
+            b"q\"+1;1;4;3~~~~",
+            b"q\"1;1;4;3 ~~~~",
+        ] {
+            assert_eq!(parsed(src), None, "{:?}", String::from_utf8_lossy(src));
+        }
+    }
+
+    #[test]
+    fn repeat_makes_the_width() {
+        let wide = |x: u32| {
+            Some(Parsed {
+                size: (x, 6),
+                used_colours: 0,
+                colours: vec![],
+                raster: None,
+            })
+        };
+        assert_eq!(parsed(b"q!3~"), wide(3));
+        assert_eq!(parsed(b"q!1~"), wide(1));
+        assert_eq!(parsed(b"q!003~"), wide(3));
+        assert_eq!(parsed(b"q!3~!2@"), wide(5));
+        // The data of the pixels is any byte of the sixel range.
+        assert_eq!(parsed(b"q!3x"), wide(3));
+        // The limit is a width of 10000.
+        assert_eq!(parsed(b"q!10000~"), wide(10000));
+        assert_eq!(parsed(b"q!10001~"), None);
+        // The digits are 30 at most, with the leading zeros: 31 is "not terminated".
+        assert_eq!(parsed(b"q!000000000000000000000000000003~"), wide(3));
+        assert_eq!(parsed(b"q!0000000000000000000000000000003~"), None);
+        assert_eq!(parsed(b"q!00000000000000000000000000000003~"), None);
+    }
+
+    #[test]
+    fn repeat_with_a_wrong_form_is_refused() {
+        for src in [
+            // A count of 0, no count, a sign or a space in place of the count.
+            &b"q!0~"[..],
+            b"q!~",
+            b"q!+3~",
+            b"q! 3~",
+            // The repeat is the last byte, or has no data byte.
+            b"q!3",
+            b"q!",
+        ] {
+            assert_eq!(parsed(src), None, "{:?}", String::from_utf8_lossy(src));
+        }
+        // A data byte that sets no pixel gives an image of 0 rows.
+        assert_eq!(parsed(b"q!3\x7f"), None);
+    }
+
     #[test]
     fn repeat_uses_introducer_above_three() {
         assert_eq!(repeat(0, b'~'), b"");
