@@ -4618,9 +4618,50 @@ unsafe fn format_skip1(
     }
 }
 
-/// Skip until end.
+/// The position of the first byte of `end` in `s` that is not inside `#{...}` and not escaped
+/// with `#` (before one of `,#{}:`). None if there is none before the end of `s`, or its first NUL.
+pub fn format_skip_bytes(s: &[u8], end: &[u8]) -> Option<usize> {
+    let s = until_nul(s);
+    let end = until_nul(end);
+    let mut brackets = 0;
+    let mut i = 0;
+    while let Some(&c) = s.get(i) {
+        let next = s.get(i + 1).copied();
+        if c == b'#' && next == Some(b'{') {
+            brackets += 1;
+        }
+        if c == b'#' && next.is_some_and(|n| b",#{}:".contains(&n)) {
+            i += 2;
+            continue;
+        }
+        if c == b'}' {
+            brackets -= 1;
+        }
+        if brackets == 0 && end.contains(&c) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Skip until end. (adapter for the callers that hold a C string; see `format_skip_bytes`)
+///
+/// # Safety
+/// `s` and `end` are NUL-terminated strings.
 pub unsafe fn format_skip(s: *const u8, end: *const u8) -> *const u8 {
-    unsafe { format_skip1(null_mut(), s, end) }
+    // SAFETY: as the caller says.
+    let (text, end) = unsafe {
+        (
+            CStr::from_ptr(s.cast()).to_bytes(),
+            CStr::from_ptr(end.cast()).to_bytes(),
+        )
+    };
+    match format_skip_bytes(text, end) {
+        // SAFETY: i is a position in the string that s points to.
+        Some(i) => unsafe { s.add(i) },
+        None => null(),
+    }
 }
 
 /// Return left and right alternatives separated by commas.
@@ -7453,5 +7494,53 @@ mod client_not_identified_tests {
             free_(c.ttyname);
             format_free(ft);
         }
+    }
+}
+
+#[cfg(test)]
+mod skip_tests {
+    use super::*;
+
+    fn skip(s: &[u8], end: &[u8]) -> Option<usize> {
+        // The C string adapter gives the same position.
+        let (cs, cend) = (
+            std::ffi::CString::new(s).unwrap(),
+            std::ffi::CString::new(end).unwrap(),
+        );
+        // SAFETY: both are NUL terminated strings.
+        let found = unsafe { format_skip(cs.as_ptr().cast(), cend.as_ptr().cast()) };
+        let found = (!found.is_null()).then(|| found as usize - cs.as_ptr() as usize);
+        assert_eq!(found, format_skip_bytes(s, end));
+        format_skip_bytes(s, end)
+    }
+
+    // The end is the first byte of the set that is not inside #{...} and not escaped with #.
+    #[test]
+    fn skip_to_the_end_byte() {
+        assert_eq!(skip(b"abc]def", b"]"), Some(3));
+        assert_eq!(skip(b"abc", b"]"), None);
+        assert_eq!(skip(b"", b"]"), None);
+        assert_eq!(skip(b"a]b", b""), None);
+        assert_eq!(skip(b"a:b;c", b":;"), Some(1));
+        assert_eq!(skip(b"a;b", b":;"), Some(1));
+        // A # before a byte that is not one of ,#{}: does not escape it.
+        assert_eq!(skip(b"a#]b]", b"]"), Some(2));
+        assert_eq!(skip(b"a#", b"]"), None);
+        // A # before one of ,#{}: escapes it (also a } that no #{ opened).
+        assert_eq!(skip(b"a#,b,", b","), Some(4));
+        assert_eq!(skip(b"a##,", b","), Some(3));
+        assert_eq!(skip(b"#}]", b"]"), Some(2));
+    }
+
+    #[test]
+    fn skip_does_not_stop_inside_brackets() {
+        // The text ends at the first NUL.
+        assert_eq!(format_skip_bytes(b"a\0]", b"]"), None);
+        assert_eq!(format_skip_bytes(b"a]\0", b"]\0,"), Some(1));
+        assert_eq!(skip(b"#{a,b},c", b","), Some(6));
+        assert_eq!(skip(b"x#{y]z}]", b"]"), Some(7));
+        assert_eq!(skip(b"#{a,b", b","), None);
+        // A } with no #{ before it keeps the count below zero: the end is not found.
+        assert_eq!(skip(b"}x,", b","), None);
     }
 }
