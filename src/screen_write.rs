@@ -1516,8 +1516,11 @@ pub unsafe fn screen_write_cursorright(ctx: *mut screen_write_ctx, mut nx: u32) 
             nx = 1;
         }
 
-        if nx > screen_size_x(s) - 1 - cx {
-            nx = screen_size_x(s) - 1 - cx;
+        // The cursor can be after the last column (cx is the width). The room wraps then, as the
+        // u_int of C does, so nx is not cut and the cursor goes to the last column.
+        let room = screen_size_x(s).wrapping_sub(1).wrapping_sub(cx);
+        if nx > room {
+            nx = room;
         }
         if nx == 0 {
             return;
