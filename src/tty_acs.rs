@@ -184,13 +184,6 @@ pub fn tty_acs_cmp(test: u8, entry: &tty_acs_entry) -> std::cmp::Ordering {
     test.cmp(&entry.key)
 }
 
-pub unsafe fn tty_acs_reverse_cmp(
-    key: *const u8,
-    entry: *const tty_acs_reverse_entry,
-) -> std::cmp::Ordering {
-    unsafe { i32_to_ordering(libc::strcmp(key, (*entry).string.as_ptr().cast())) }
-}
-
 /// Should this terminal use ACS instead of UTF-8 line drawing?
 pub unsafe fn tty_acs_needed(tty: *const tty) -> bool {
     unsafe {
@@ -230,21 +223,19 @@ pub unsafe fn tty_acs_get(tty: *mut tty, ch: u8) -> *const u8 {
     }
 }
 
-/// Reverse UTF-8 into ACS.
-pub unsafe fn tty_acs_reverse_get(_tty: *const tty, s: *const u8, slen: usize) -> i32 {
-    unsafe {
-        let table = if slen == 2 {
-            TTY_ACS_REVERSE2.as_slice()
-        } else if slen == 3 {
-            TTY_ACS_REVERSE3.as_slice()
-        } else {
-            return -1;
-        };
-        let Ok(entry) = table.binary_search_by(|e| tty_acs_reverse_cmp(s, e).reverse()) else {
-            return -1;
-        };
-        table[entry].key as _
-    }
+/// Reverse UTF-8 into ACS: the key of the character, or -1. `s` is the bytes of the cell, which
+/// end at the first NUL, and `slen` is the size of the character, which picks the table.
+pub fn tty_acs_reverse_get(s: &[u8], slen: usize) -> i32 {
+    let table = match slen {
+        2 => TTY_ACS_REVERSE2.as_slice(),
+        3 => TTY_ACS_REVERSE3.as_slice(),
+        _ => return -1,
+    };
+    let key = until_nul(s);
+    let Ok(entry) = table.binary_search_by(|e| until_nul(e.string).cmp(key)) else {
+        return -1;
+    };
+    i32::from(table[entry].key)
 }
 
 #[cfg(test)]
@@ -256,8 +247,7 @@ mod tests {
     fn reverse(bytes: &[u8], slen: usize) -> i32 {
         let mut data = [0u8; UTF8_SIZE];
         data[..bytes.len()].copy_from_slice(bytes);
-        // SAFETY: data is a C string and the tty is not used.
-        unsafe { tty_acs_reverse_get(std::ptr::null(), data.as_ptr(), slen) }
+        tty_acs_reverse_get(&data, slen)
     }
 
     #[test]

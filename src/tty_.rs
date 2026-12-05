@@ -1777,11 +1777,7 @@ pub unsafe fn tty_check_codeset(tty: *mut tty, gc: *const grid_cell) -> *const g
         memcpy__(&raw mut NEW, gc);
 
         // See if this can be mapped to an ACS character.
-        let c = tty_acs_reverse_get(
-            tty,
-            (&raw const (*gc).data.data).cast(),
-            (*gc).data.size as usize,
-        );
+        let c = tty_acs_reverse_get(&(*gc).data.data, (*gc).data.size as usize);
         if c != -1 {
             let new_data = &raw mut NEW.data;
             utf8_set(&mut *new_data, c as u8);
