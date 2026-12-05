@@ -362,8 +362,7 @@ fn procargs(pid: libc::pid_t) -> Option<Vec<u8>> {
 }
 
 /// The process group of the foreground job of the terminal `fd`.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn foreground_pgrp(fd: i32) -> Option<i32> {
+pub fn foreground_pgrp(fd: i32) -> Option<i32> {
     if fd == -1 {
         return None;
     }

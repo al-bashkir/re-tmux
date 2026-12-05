@@ -47,6 +47,63 @@ impl AgentState {
     }
 }
 
+/// What a program says about itself with a Program Status report (OSC 7501).
+#[derive(Debug, PartialEq, Eq)]
+pub struct ProgramStatus {
+    /// The state; `None` is "clear": the program takes its state away.
+    pub state: Option<AgentState>,
+    /// The name of the program, if it gave a good one.
+    pub app: Option<Vec<u8>>,
+}
+
+/// The most bytes of a report.
+const PROGRAM_STATUS_MAX: usize = 4096;
+/// The most bytes of an app name.
+const APP_MAX: usize = 32;
+
+/// The report in the payload of an OSC 7501 (after "7501;"): pairs `key=value` split by ":". A
+/// report that has no state, an unknown state, an id (a child record: retmux keeps one record for a
+/// pane), a pair that is not `key=value` with a key of lower case letters, or more than
+/// `PROGRAM_STATUS_MAX` bytes is ignored (`None`). A bad app name only drops the app. Other keys
+/// are ignored; of a repeated key the last wins; space around keys and values goes.
+pub fn parse_program_status(payload: &[u8]) -> Option<ProgramStatus> {
+    if payload.len() > PROGRAM_STATUS_MAX {
+        return None;
+    }
+    let mut state = None;
+    let mut app = None;
+    for pair in payload.split(|&b| b == b':') {
+        let eq = pair.iter().position(|&b| b == b'=')?;
+        let key = pair[..eq].trim_ascii();
+        let value = pair[eq + 1..].trim_ascii();
+        if key.is_empty() || !key.iter().all(u8::is_ascii_lowercase) {
+            return None;
+        }
+        match key {
+            b"id" => return None,
+            b"state" => state = Some(value),
+            b"app" => app = Some(value),
+            _ => (),
+        }
+    }
+    let state = match state? {
+        b"idle" => Some(AgentState::Idle),
+        b"working" => Some(AgentState::Working),
+        b"blocked" => Some(AgentState::Blocked),
+        b"done" | b"error" => Some(AgentState::Done),
+        b"clear" => None,
+        _ => return None,
+    };
+    let app = app
+        .filter(|a| {
+            (1..=APP_MAX).contains(&a.len())
+                && a.iter()
+                    .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'+' | b'-'))
+        })
+        .map(<[u8]>::to_vec);
+    Some(ProgramStatus { state, app })
+}
+
 /// What the signs on the screen of a pane say about its agent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Signal {
@@ -217,12 +274,30 @@ fn agents_names() -> Vec<u8> {
         .to_vec()
 }
 
+/// Where the state of an agent comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    /// The signs on the screen and the bell.
+    Guessed,
+    /// The command set-agent-state.
+    Command,
+    /// A program report (OSC 7501). `group` is the foreground process group of the pane at the
+    /// last report: the record ends when another group is in front.
+    Program { group: Option<i32> },
+}
+
+impl Source {
+    /// A reported state: signs and bells do not change it.
+    fn reported(self) -> bool {
+        self != Source::Guessed
+    }
+}
+
 /// One agent pane.
 struct Agent {
     name: Vec<u8>,
     state: AgentState,
-    /// The state comes from a report: signs and bells do not change it.
-    reported: bool,
+    source: Source,
     /// Time of the last tick or report that saw a sign of work, in ms of the monotonic clock.
     last_working: u64,
 }
@@ -230,7 +305,7 @@ struct Agent {
 impl Agent {
     /// Apply an event. True if the state changed.
     fn apply(&mut self, event: AgentEvent, seen: bool) -> bool {
-        let state = next_state(self.state, self.reported, event, seen);
+        let state = next_state(self.state, self.source.reported(), event, seen);
         let changed = state != self.state;
         self.state = state;
         changed
@@ -250,6 +325,21 @@ struct PaneInfo {
     seen: bool,
     /// The signs on the screen. Only a guessed agent needs them.
     signal: Signal,
+    /// The foreground process group of the pane. Only an agent that a program reported needs it.
+    group: Option<i32>,
+}
+
+/// True if the program that reported in the foreground group `old` has ended: another group is in
+/// front now. With no group known at one of the two times nothing says so.
+fn group_changed(old: Option<i32>, now: Option<i32>) -> bool {
+    matches!((old, now), (Some(old), Some(now)) if old != now)
+}
+
+/// True if the record of a program that reported stays after a tick. It stays while the program
+/// runs. When the program has ended, only a done state that nobody has seen stays, until a client
+/// shows the pane; working, blocked, idle and seen done go.
+fn program_stays(state: AgentState, group_changed: bool, seen: bool) -> bool {
+    !group_changed || (state == AgentState::Done && !seen)
 }
 
 /// True if the name of a pane last checked at `checked` must be read again for an output. Panes
@@ -270,13 +360,13 @@ fn apply_output(map: &mut AgentMap, id: PaneId, name: Option<Option<Vec<u8>>>, n
                 Agent {
                     name: Vec::new(),
                     state: AgentState::Idle,
-                    reported: false,
+                    source: Source::Guessed,
                     last_working: now,
                 }
             });
             agent.name = name;
         }
-        Some(None) if map.get(&id).is_some_and(|a| !a.reported) => {
+        Some(None) if map.get(&id).is_some_and(|a| !a.source.reported()) => {
             map.remove(&id);
             return true;
         }
@@ -291,31 +381,44 @@ fn apply_bell(map: &mut AgentMap, id: PaneId, seen: bool) -> bool {
         .is_some_and(|a| a.apply(AgentEvent::Bell, seen))
 }
 
-/// Apply a report for pane `id`: `None` takes the pane out of the map (guessing starts again at
-/// its next output). A pane that is not an agent becomes one with `name`. True if something
+/// A report of a state for a pane.
+struct StateReport<'a> {
+    /// `None` takes the pane out of the map (guessing starts again at its next output).
+    state: Option<AgentState>,
+    source: Source,
+    /// The name of the agent if the pane is not an agent yet.
+    name: &'a [u8],
+    /// `name` is also the new name of an agent that is known (a program that names itself).
+    rename: bool,
+}
+
+/// Apply a report for pane `id`. A pane that is not an agent becomes one. True if something
 /// visible changed.
 fn apply_report(
     map: &mut AgentMap,
     id: PaneId,
-    state: Option<AgentState>,
-    name: &[u8],
+    report: &StateReport,
     now: u64,
     seen: bool,
 ) -> bool {
-    let Some(state) = state else {
+    let Some(state) = report.state else {
         return map.remove(&id).is_some();
     };
     let mut changed = false;
     let agent = map.entry(id).or_insert_with(|| {
         changed = true;
         Agent {
-            name: name.to_vec(),
+            name: report.name.to_vec(),
             state,
-            reported: true,
+            source: report.source,
             last_working: now,
         }
     });
-    agent.reported = true;
+    agent.source = report.source;
+    if report.rename && agent.name != report.name {
+        agent.name = report.name.to_vec();
+        changed = true;
+    }
     if state == AgentState::Working {
         agent.last_working = now;
     }
@@ -332,22 +435,32 @@ fn apply_tick(map: &mut AgentMap, now: u64, infos: &BTreeMap<PaneId, PaneInfo>) 
             changed = true;
             return false;
         };
-        if !agent.reported {
-            // A program that exits can leave the agent quiet: look at the name again.
-            let Some(name) = &info.name else {
-                changed = true;
-                return false;
-            };
-            agent.name.clone_from(name);
-            if info.signal == Signal::Working {
-                agent.last_working = now;
+        match agent.source {
+            Source::Guessed => {
+                // A program that exits can leave the agent quiet: look at the name again.
+                let Some(name) = &info.name else {
+                    changed = true;
+                    return false;
+                };
+                agent.name.clone_from(name);
+                if info.signal == Signal::Working {
+                    agent.last_working = now;
+                }
+                let quiet = now.saturating_sub(agent.last_working) >= QUIET_MS;
+                let event = AgentEvent::Tick {
+                    signal: info.signal,
+                    quiet,
+                };
+                changed |= agent.apply(event, info.seen);
             }
-            let quiet = now.saturating_sub(agent.last_working) >= QUIET_MS;
-            let event = AgentEvent::Tick {
-                signal: info.signal,
-                quiet,
-            };
-            changed |= agent.apply(event, info.seen);
+            Source::Command => (),
+            Source::Program { group } => {
+                let ended = group_changed(group, info.group);
+                if !program_stays(agent.state, ended, info.seen) {
+                    changed = true;
+                    return false;
+                }
+            }
         }
         if info.seen {
             changed |= agent.apply(AgentEvent::Seen, info.seen);
@@ -722,20 +835,57 @@ fn agents_update(change: impl FnOnce(&mut AgentMap) -> bool) {
     agents_timer_update();
 }
 
-/// A program reports the state of pane `wp`: `None` takes the state away.
+/// A command reports the state of pane `wp`: `None` takes the state away.
 pub unsafe fn agents_report(wp: *mut window_pane, state: Option<AgentState>) {
+    // SAFETY: the caller gives a valid pane.
+    unsafe { agents_apply_report(wp, state, Source::Command, None) };
+}
+
+/// A program in pane `wp` sent a report (OSC 7501): `payload` is what follows "7501;". A report
+/// that is not valid is ignored.
+pub unsafe fn agents_program_status(wp: *mut window_pane, payload: &[u8]) {
+    let Some(status) = parse_program_status(payload) else {
+        return;
+    };
+    // SAFETY: the caller gives a valid pane.
+    let group = foreground_pgrp(unsafe { (*wp).fd });
+    // SAFETY: the caller gives a valid pane.
+    unsafe {
+        agents_apply_report(
+            wp,
+            status.state,
+            Source::Program { group },
+            status.app.as_deref(),
+        );
+    }
+}
+
+/// Report the state of pane `wp` from `source`. `app` is the name that the program gave itself. A
+/// pane that is not an agent yet gets `app`, or else the name of its foreground program.
+unsafe fn agents_apply_report(
+    wp: *mut window_pane,
+    state: Option<AgentState>,
+    source: Source,
+    app: Option<&[u8]>,
+) {
     // SAFETY: the caller gives a valid pane. get_timer has no requirements.
     let (id, fd, pid, now) = unsafe { (PaneId((*wp).id), (*wp).fd, (*wp).pid, get_timer()) };
     let known = AGENTS.with_borrow(|map| map.contains_key(&id));
-    let name = if known || state.is_none() {
-        Vec::new()
-    } else {
-        foreground_agent_name(fd, pid, &agents_names())
-            .unwrap_or_else(|| command_name(&foreground_cmdline(fd).unwrap_or_default()))
+    let name = match app {
+        Some(app) => app.to_vec(),
+        None if known || state.is_none() => Vec::new(),
+        None => foreground_agent_name(fd, pid, &agents_names())
+            .unwrap_or_else(|| command_name(&foreground_cmdline(fd).unwrap_or_default())),
     };
     // SAFETY: the caller gives a valid pane.
     let seen = state.is_some() && unsafe { pane_seen(wp) };
-    agents_update(|map| apply_report(map, id, state, &name, now, seen));
+    let report = StateReport {
+        state,
+        source,
+        name: &name,
+        rename: app.is_some(),
+    };
+    agents_update(|map| apply_report(map, id, &report, now, seen));
 }
 
 /// A pane event that agents care about.
@@ -845,13 +995,13 @@ unsafe fn pane_view(wp: *mut window_pane) -> PaneView {
 }
 
 unsafe extern "C-unwind" fn agents_timer_cb(_fd: i32, _events: i16, _arg: *mut c_void) {
-    // The agents and their guessed flags, copied: the lookups below call other code.
-    let ids: Vec<(PaneId, bool)> =
-        AGENTS.with_borrow(|map| map.iter().map(|(id, a)| (*id, a.reported)).collect());
+    // The agents and their sources, copied: the lookups below call other code.
+    let ids: Vec<(PaneId, Source)> =
+        AGENTS.with_borrow(|map| map.iter().map(|(id, a)| (*id, a.source)).collect());
 
     let names = agents_names();
     let mut infos = BTreeMap::new();
-    for (id, reported) in ids {
+    for (id, source) in ids {
         // SAFETY: find gives a live pane, and the pane stays valid in this callback.
         unsafe {
             let Some(wp) = with_state(|s| s.panes.find(id)).map(NonNull::as_ptr) else {
@@ -860,15 +1010,21 @@ unsafe extern "C-unwind" fn agents_timer_cb(_fd: i32, _events: i16, _arg: *mut c
             if window_pane_exited(wp) {
                 continue;
             }
-            let name = if reported {
-                None
-            } else {
+            let guessed = source == Source::Guessed;
+            let name = if guessed {
                 foreground_agent_name((*wp).fd, (*wp).pid, &names)
-            };
-            let signal = if reported {
-                Signal::Nothing
             } else {
+                None
+            };
+            let signal = if guessed {
                 signal_of(&pane_view(wp))
+            } else {
+                Signal::Nothing
+            };
+            let group = if matches!(source, Source::Program { .. }) {
+                foreground_pgrp((*wp).fd)
+            } else {
+                None
             };
             infos.insert(
                 id,
@@ -876,6 +1032,7 @@ unsafe extern "C-unwind" fn agents_timer_cb(_fd: i32, _events: i16, _arg: *mut c
                     name,
                     seen: pane_seen(wp),
                     signal,
+                    group,
                 },
             );
         }
@@ -1203,13 +1360,29 @@ mod tests {
         assert_eq!(signal_of(&v), Signal::Working);
     }
 
+    /// An agent: `reported` makes the source a command.
     fn agent(state: AgentState, reported: bool, last_working: u64) -> Agent {
+        let source = if reported {
+            Source::Command
+        } else {
+            Source::Guessed
+        };
+        source_agent(state, source, last_working)
+    }
+
+    fn source_agent(state: AgentState, source: Source, last_working: u64) -> Agent {
         Agent {
             name: b"claude".to_vec(),
             state,
-            reported,
+            source,
             last_working,
         }
+    }
+
+    /// An agent that a program reported, in the foreground group `group`.
+    fn program_agent(state: AgentState, group: i32) -> Agent {
+        let source = Source::Program { group: Some(group) };
+        source_agent(state, source, 0)
     }
 
     fn info(name: Option<&[u8]>, seen: bool, signal: Signal) -> PaneInfo {
@@ -1217,6 +1390,17 @@ mod tests {
             name: name.map(<[u8]>::to_vec),
             seen,
             signal,
+            group: None,
+        }
+    }
+
+    /// The report of a command (set-agent-state) that names the agent `name` if it is new.
+    fn command_report(state: Option<AgentState>, name: &[u8]) -> StateReport<'_> {
+        StateReport {
+            state,
+            source: Source::Command,
+            name,
+            rename: false,
         }
     }
 
@@ -1231,7 +1415,7 @@ mod tests {
         ));
         assert_eq!(map[&PaneId(1)].state, Idle);
         assert_eq!(map[&PaneId(1)].name, b"codex");
-        assert!(!map[&PaneId(1)].reported);
+        assert_eq!(map[&PaneId(1)].source, Source::Guessed);
         // The same output again changes nothing.
         assert!(!apply_output(&mut map, PaneId(1), None, 20));
         assert!(!apply_output(
@@ -1564,40 +1748,22 @@ mod tests {
     #[test]
     fn report_makes_an_agent_of_any_pane() {
         let mut map = AgentMap::new();
-        assert!(apply_report(
-            &mut map,
-            PaneId(1),
-            Some(Blocked),
-            b"vim",
-            10,
-            false
-        ));
+        let report = command_report(Some(Blocked), b"vim");
+        assert!(apply_report(&mut map, PaneId(1), &report, 10, false));
         assert_eq!(map[&PaneId(1)].state, Blocked);
         assert_eq!(map[&PaneId(1)].name, b"vim");
-        assert!(map[&PaneId(1)].reported);
+        assert_eq!(map[&PaneId(1)].source, Source::Command);
         // The same report again changes nothing.
-        assert!(!apply_report(
-            &mut map,
-            PaneId(1),
-            Some(Blocked),
-            b"x",
-            20,
-            false
-        ));
+        let report = command_report(Some(Blocked), b"x");
+        assert!(!apply_report(&mut map, PaneId(1), &report, 20, false));
         assert_eq!(map[&PaneId(1)].name, b"vim");
     }
 
     #[test]
     fn report_done_for_a_seen_pane_is_idle() {
         let mut map = AgentMap::new();
-        assert!(apply_report(
-            &mut map,
-            PaneId(1),
-            Some(Done),
-            b"x",
-            10,
-            true
-        ));
+        let report = command_report(Some(Done), b"x");
+        assert!(apply_report(&mut map, PaneId(1), &report, 10, true));
         assert_eq!(map[&PaneId(1)].state, Idle);
     }
 
@@ -1605,16 +1771,10 @@ mod tests {
     fn report_takes_over_a_guessed_agent() {
         let mut map = AgentMap::new();
         map.insert(PaneId(1), agent(Working, false, 0));
-        assert!(apply_report(
-            &mut map,
-            PaneId(1),
-            Some(Idle),
-            b"x",
-            10,
-            false
-        ));
+        let report = command_report(Some(Idle), b"x");
+        assert!(apply_report(&mut map, PaneId(1), &report, 10, false));
         assert_eq!(map[&PaneId(1)].state, Idle);
-        assert!(map[&PaneId(1)].reported);
+        assert_eq!(map[&PaneId(1)].source, Source::Command);
         assert_eq!(map[&PaneId(1)].name, b"claude");
         // Output does not change it now.
         assert!(!apply_output(&mut map, PaneId(1), None, 20));
@@ -1625,9 +1785,10 @@ mod tests {
     fn report_none_takes_the_pane_out() {
         let mut map = AgentMap::new();
         map.insert(PaneId(1), agent(Idle, true, 0));
-        assert!(apply_report(&mut map, PaneId(1), None, b"", 10, false));
+        let report = command_report(None, b"");
+        assert!(apply_report(&mut map, PaneId(1), &report, 10, false));
         assert!(map.is_empty());
-        assert!(!apply_report(&mut map, PaneId(1), None, b"", 10, false));
+        assert!(!apply_report(&mut map, PaneId(1), &report, 10, false));
         // Guessing starts again with the next output.
         assert!(apply_output(
             &mut map,
@@ -1636,6 +1797,262 @@ mod tests {
             20,
         ));
         assert_eq!(map[&PaneId(1)].state, Idle);
-        assert!(!map[&PaneId(1)].reported);
+        assert_eq!(map[&PaneId(1)].source, Source::Guessed);
+    }
+
+    /// The report of a program in the foreground group `group`.
+    fn program_report<'a>(
+        state: Option<AgentState>,
+        app: Option<&'a [u8]>,
+        name: &'a [u8],
+    ) -> StateReport<'a> {
+        StateReport {
+            state,
+            source: Source::Program { group: Some(5) },
+            name: app.unwrap_or(name),
+            rename: app.is_some(),
+        }
+    }
+
+    #[test]
+    fn program_report_makes_an_agent_with_the_app_as_name() {
+        let mut map = AgentMap::new();
+        let report = program_report(Some(Working), Some(b"omp"), b"zsh");
+        assert!(apply_report(&mut map, PaneId(1), &report, 10, false));
+        assert_eq!(map[&PaneId(1)].state, Working);
+        assert_eq!(map[&PaneId(1)].name, b"omp");
+        assert_eq!(map[&PaneId(1)].source, Source::Program { group: Some(5) });
+        // No app: a new agent has the name of the process, a known one keeps its name.
+        let report = program_report(Some(Idle), None, b"zsh");
+        assert!(apply_report(&mut map, PaneId(1), &report, 20, false));
+        assert_eq!(map[&PaneId(1)].name, b"omp");
+        let report = program_report(Some(Idle), None, b"zsh");
+        assert!(apply_report(&mut map, PaneId(2), &report, 20, false));
+        assert_eq!(map[&PaneId(2)].name, b"zsh");
+        // An app names a known agent again.
+        let report = program_report(Some(Idle), Some(b"agy"), b"zsh");
+        assert!(apply_report(&mut map, PaneId(1), &report, 30, false));
+        assert_eq!(map[&PaneId(1)].name, b"agy");
+        assert!(!apply_report(&mut map, PaneId(1), &report, 40, false));
+    }
+
+    #[test]
+    fn program_report_done_for_a_seen_pane_is_idle() {
+        let mut map = AgentMap::new();
+        let report = program_report(Some(Done), Some(b"omp"), b"");
+        assert!(apply_report(&mut map, PaneId(1), &report, 10, true));
+        assert_eq!(map[&PaneId(1)].state, Idle);
+    }
+
+    #[test]
+    fn program_report_takes_over_and_clear_gives_back() {
+        let mut map = AgentMap::new();
+        map.insert(PaneId(1), agent(Working, false, 0));
+        let report = program_report(Some(Idle), None, b"x");
+        assert!(apply_report(&mut map, PaneId(1), &report, 10, false));
+        assert_eq!(map[&PaneId(1)].source, Source::Program { group: Some(5) });
+        // Signs and bells do not change it, and output does not take it out.
+        assert!(!apply_bell(&mut map, PaneId(1), false));
+        assert!(!apply_output(&mut map, PaneId(1), Some(None), 20));
+        assert_eq!(map[&PaneId(1)].state, Idle);
+        let report = program_report(None, None, b"");
+        assert!(apply_report(&mut map, PaneId(1), &report, 30, false));
+        assert!(map.is_empty());
+    }
+
+    fn status(payload: &str) -> Option<ProgramStatus> {
+        parse_program_status(payload.as_bytes())
+    }
+
+    /// The report with this state and app.
+    fn expect(state: Option<AgentState>, app: Option<&str>) -> Option<ProgramStatus> {
+        Some(ProgramStatus {
+            state,
+            app: app.map(|a| a.as_bytes().to_vec()),
+        })
+    }
+
+    #[test]
+    fn program_status_of_the_spec_examples() {
+        assert_eq!(
+            status(
+                "state=blocked:kind=permission:app=terraform:\
+                 msg=QXBwbHkgMyB0byBhZGQsIDEgdG8gY2hhbmdlLCAwIHRvIGRlc3Ryb3k/"
+            ),
+            expect(Some(Blocked), Some("terraform"))
+        );
+        assert_eq!(
+            status("state=idle:app=omp"),
+            expect(Some(Idle), Some("omp"))
+        );
+        assert_eq!(status("state=working"), expect(Some(Working), None));
+        assert_eq!(status("state=done"), expect(Some(Done), None));
+        // An error is a done state.
+        assert_eq!(status("state=error:app=x"), expect(Some(Done), Some("x")));
+    }
+
+    #[test]
+    fn program_status_clear_is_no_state() {
+        assert_eq!(status("state=clear"), expect(None, None));
+        assert_eq!(status("state=clear:app=omp"), expect(None, Some("omp")));
+    }
+
+    #[test]
+    fn program_status_ignores_space_and_unknown_keys() {
+        assert_eq!(
+            status(" state = working : app = omp "),
+            expect(Some(Working), Some("omp"))
+        );
+        assert_eq!(
+            status("title=hello:state=idle:progress=50"),
+            expect(Some(Idle), None)
+        );
+        // The last of a repeated key wins.
+        assert_eq!(
+            status("state=idle:state=working:app=a:app=b"),
+            expect(Some(Working), Some("b"))
+        );
+    }
+
+    #[test]
+    fn program_status_that_is_ignored() {
+        for payload in [
+            "",
+            "app=omp",
+            "state=sleeping",
+            "state=Idle",
+            "state=",
+            // A child record: retmux keeps the root only.
+            "state=idle:id=1",
+            "id=1:state=idle",
+            // A key that is not lower case letters, a pair with no key or no "=".
+            "State=idle",
+            "st1=x:state=idle",
+            "=x:state=idle",
+            "state",
+            "state=idle:",
+            "state=idle::app=a",
+        ] {
+            assert_eq!(status(payload), None, "{payload:?}");
+        }
+        assert_eq!(parse_program_status(b"state=\xff"), None);
+    }
+
+    #[test]
+    fn program_status_with_a_bad_app_has_no_app() {
+        for app in ["", "a b", "a/b", "a\u{e9}", &"x".repeat(33)] {
+            let got = status(&format!("state=idle:app={app}"));
+            assert_eq!(got, expect(Some(Idle), None), "{app:?}");
+        }
+        assert_eq!(
+            parse_program_status(b"state=idle:app=a\xffb"),
+            expect(Some(Idle), None)
+        );
+        let long = "x".repeat(32);
+        assert_eq!(
+            status(&format!("state=idle:app={long}")),
+            expect(Some(Idle), Some(&long))
+        );
+        assert_eq!(
+            status("state=idle:app=A_b.c+d-e"),
+            expect(Some(Idle), Some("A_b.c+d-e"))
+        );
+        // A bad app that is followed by a good one: the last wins.
+        assert_eq!(
+            status("state=idle:app=a b:app=ok"),
+            expect(Some(Idle), Some("ok"))
+        );
+    }
+
+    #[test]
+    fn program_status_that_is_too_long() {
+        let rest = "state=idle:title=";
+        let fill = |len: usize| format!("{rest}{}", "a".repeat(len - rest.len()));
+        assert_eq!(status(&fill(4096)), expect(Some(Idle), None));
+        assert_eq!(status(&fill(4097)), None);
+    }
+
+    #[test]
+    fn group_changes() {
+        assert!(!group_changed(Some(5), Some(5)));
+        assert!(group_changed(Some(5), Some(6)));
+        // No group is known at one of the two times: nothing says that the program ended.
+        assert!(!group_changed(None, Some(6)));
+        assert!(!group_changed(Some(5), None));
+        assert!(!group_changed(None, None));
+    }
+
+    #[test]
+    fn a_program_record_stays_until_its_group_goes() {
+        for state in STATES {
+            for seen in [false, true] {
+                assert!(program_stays(state, false, seen));
+            }
+        }
+        // The program ended: only a done state that nobody saw stays.
+        for seen in [false, true] {
+            assert!(!program_stays(Working, true, seen));
+            assert!(!program_stays(Blocked, true, seen));
+            assert!(!program_stays(Idle, true, seen));
+        }
+        assert!(program_stays(Done, true, false));
+        assert!(!program_stays(Done, true, true));
+    }
+
+    fn group_info(group: i32, seen: bool) -> BTreeMap<PaneId, PaneInfo> {
+        let mut infos = BTreeMap::new();
+        infos.insert(
+            PaneId(1),
+            PaneInfo {
+                group: Some(group),
+                ..info(None, seen, Signal::Working)
+            },
+        );
+        infos
+    }
+
+    #[test]
+    fn tick_keeps_a_program_record_while_its_group_is_in_front() {
+        let mut map = AgentMap::new();
+        map.insert(PaneId(1), program_agent(Working, 5));
+        // Signs, a long quiet time and the same group: nothing changes.
+        assert!(!apply_tick(&mut map, 100_000, &group_info(5, true)));
+        assert_eq!(map[&PaneId(1)].state, Working);
+        let mut infos = group_info(5, false);
+        infos.get_mut(&PaneId(1)).unwrap().signal = Signal::Nothing;
+        assert!(!apply_tick(&mut map, 200_000, &infos));
+        assert_eq!(map[&PaneId(1)].state, Working);
+    }
+
+    #[test]
+    fn tick_drops_a_program_record_when_its_group_goes() {
+        for state in [Working, Blocked, Idle] {
+            let mut map = AgentMap::new();
+            map.insert(PaneId(1), program_agent(state, 5));
+            assert!(apply_tick(&mut map, 10_000, &group_info(6, false)));
+            assert!(map.is_empty(), "{state:?}");
+        }
+        // A record of a command does not look at the group.
+        let mut map = AgentMap::new();
+        map.insert(PaneId(1), agent(Idle, true, 0));
+        assert!(!apply_tick(&mut map, 10_000, &group_info(6, false)));
+        assert_eq!(map.len(), 1);
+    }
+
+    #[test]
+    fn tick_keeps_a_done_program_record_until_seen() {
+        let mut map = AgentMap::new();
+        map.insert(PaneId(1), program_agent(Done, 5));
+        // Not seen: it stays done, tick after tick.
+        assert!(!apply_tick(&mut map, 10_000, &group_info(6, false)));
+        assert!(!apply_tick(&mut map, 11_000, &group_info(6, false)));
+        assert_eq!(map[&PaneId(1)].state, Done);
+        // Seen: it goes.
+        assert!(apply_tick(&mut map, 12_000, &group_info(6, true)));
+        assert!(map.is_empty());
+        // The program still runs: a done state stays, seen or not.
+        map.insert(PaneId(1), program_agent(Done, 5));
+        assert!(!apply_tick(&mut map, 13_000, &group_info(5, true)));
+        assert_eq!(map[&PaneId(1)].state, Done);
     }
 }

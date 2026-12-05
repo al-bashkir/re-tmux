@@ -2833,6 +2833,7 @@ unsafe fn input_exit_osc(ictx: *mut input_ctx) {
             111 => input_osc_111(ictx, p.cast()),
             112 => input_osc_112(ictx, p.cast()),
             133 => input_osc_133(ictx, p.cast()),
+            7501 => input_osc_7501(ictx, p.cast()),
             _ => log_debug!("{}: unknown '{}'", "input_exit_osc", option),
         }
     }
@@ -3465,6 +3466,26 @@ unsafe fn input_osc_133(ictx: *mut input_ctx, p: *const u8) {
                 }
             }
             _ => (),
+        }
+    }
+}
+
+/// Handle the OSC 7501 sequence (Program Status, retmux only): "?" asks if the terminal knows the
+/// protocol, and the reply is the same query with the terminator of the query (all five states
+/// and all three kinds). Else the program reports its state to the agents of the pane.
+unsafe fn input_osc_7501(ictx: *mut input_ctx, p: *const u8) {
+    // SAFETY: p is the NUL terminated string of the sequence. The pane is null or valid.
+    unsafe {
+        let payload = std::slice::from_raw_parts(p, strlen(p));
+        if payload == b"?" {
+            let end = if (*ictx).input_end == input_end_type::INPUT_END_BEL {
+                c!("\x07")
+            } else {
+                c!("\x1b\\")
+            };
+            input_reply_(ictx, true, format_args!("\x1b]7501;?{}", _s(end)));
+        } else if !(*ictx).wp.is_null() {
+            agents_program_status((*ictx).wp, payload);
         }
     }
 }
