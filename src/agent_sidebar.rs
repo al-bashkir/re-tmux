@@ -110,12 +110,25 @@ fn agent_entries() -> Vec<Entry> {
     entries
 }
 
+/// The colours and attributes of the mark on the entry of the current pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Mark {
+    fg: i32,
+    bg: i32,
+    /// The bits of a `grid_attr`.
+    attr: u16,
+}
+
 /// A run of cells with one style.
 #[derive(Debug, PartialEq, Eq)]
 struct Run {
     text: String,
     /// Foreground colour, 8 is the default one.
     fg: i32,
+    /// Background colour, 8 is the default one.
+    bg: i32,
+    /// The bits of a `grid_attr`, the reverse video of the cursor not included.
+    attr: u16,
     reverse: bool,
 }
 
@@ -173,26 +186,37 @@ struct RowBuilder {
     width: usize,
     cells: usize,
     reverse: bool,
+    mark: Option<Mark>,
 }
 
 impl RowBuilder {
-    fn new(cells: usize, reverse: bool) -> Self {
+    fn new(cells: usize, reverse: bool, mark: Option<Mark>) -> Self {
         Self {
             runs: Vec::new(),
             width: 0,
             cells,
             reverse,
+            mark,
         }
     }
 
-    /// Add as much of `text` as fits in the row.
+    /// Add as much of `text` as fits in the row. On a marked row the text of the default colour
+    /// has the foreground of the mark, and so has a colour that is the background of the mark
+    /// (else a dot would not show).
     fn push(&mut self, text: &[u8], fg: i32) {
         let (text, width) = fit(text, self.cells - self.width);
         if width != 0 {
             self.width += width;
+            let (fg, bg, attr) = match self.mark {
+                Some(m) if fg == 8 || fg == m.bg => (m.fg, m.bg, m.attr),
+                Some(m) => (fg, m.bg, m.attr),
+                None => (fg, 8, 0),
+            };
             self.runs.push(Run {
                 text,
                 fg,
+                bg,
+                attr,
                 reverse: self.reverse,
             });
         }
@@ -218,29 +242,36 @@ fn state_colour(state: AgentState, option: Option<&[u8]>) -> i32 {
         .and_then(|value| std::str::from_utf8(value).ok())
         .map(colour_fromstring)
         .filter(|&colour| colour != -1);
+    // Theme colours: the tty gives them the colours of the terminal theme of the client.
     set.unwrap_or(match state {
-        AgentState::Working => 3,
-        AgentState::Blocked => 1,
-        AgentState::Done => 2,
-        // Bright black.
-        AgentState::Idle => 90,
+        AgentState::Working => COLOUR_THEME_YELLOW | COLOUR_FLAG_THEME,
+        AgentState::Blocked => COLOUR_THEME_RED | COLOUR_FLAG_THEME,
+        AgentState::Done => COLOUR_THEME_GREEN | COLOUR_FLAG_THEME,
+        AgentState::Idle => COLOUR_THEME_LIGHT_GREY | COLOUR_FLAG_THEME,
     })
 }
 
 /// The first row: the title.
 fn title_row(cells: usize) -> Row {
-    let mut row = RowBuilder::new(cells, false);
+    let mut row = RowBuilder::new(cells, false, None);
     row.push(b" Agents", 8);
     row.finish()
 }
 
 /// The two rows of an entry in `cells` cells: the dot, the name and the state at the right, then
 /// the label. A name that does not fit with the state is cut; when even a short name does not
-/// fit with the state, the state is left out. The dot has the colour `dot`.
-fn entry_rows(entry: &Entry, cells: usize, selected: bool, dot: i32) -> [Row; 2] {
+/// fit with the state, the state is left out. The dot has the colour `dot`. Both rows have the
+/// `mark` when the entry is the one of the current pane.
+fn entry_rows(
+    entry: &Entry,
+    cells: usize,
+    selected: bool,
+    dot: i32,
+    mark: Option<Mark>,
+) -> [Row; 2] {
     let state = entry.state.as_str();
 
-    let mut top = RowBuilder::new(cells, selected);
+    let mut top = RowBuilder::new(cells, selected, mark);
     top.push("●".as_bytes(), dot);
     top.push(b" ", 8);
     // The dot and a space before the name, and a space between the name and the state.
@@ -253,7 +284,7 @@ fn entry_rows(entry: &Entry, cells: usize, selected: bool, dot: i32) -> [Row; 2]
         top.push(state.as_bytes(), 8);
     }
 
-    let mut bottom = RowBuilder::new(cells, selected);
+    let mut bottom = RowBuilder::new(cells, selected, mark);
     bottom.push(b"  ", 8);
     bottom.push(&entry.label, 8);
 
@@ -292,6 +323,8 @@ unsafe fn write_row(ctx: *mut screen_write_ctx, y: u32, row: &Row) {
         for run in row {
             let mut gc = GRID_DEFAULT_CELL;
             gc.fg = run.fg;
+            gc.bg = run.bg;
+            gc.attr |= grid_attr::from_bits_truncate(run.attr);
             if run.reverse {
                 gc.attr |= grid_attr::GRID_ATTR_REVERSE;
             }
@@ -299,6 +332,63 @@ unsafe fn write_row(ctx: *mut screen_write_ctx, y: u32, row: &Row) {
                 put_char(ctx, &mut gc, ch);
             }
         }
+    }
+}
+
+/// The active pane of the current window of the client.
+unsafe fn current_pane(c: *mut client) -> Option<PaneId> {
+    // SAFETY: the caller gives a valid client with a session, which has a current window.
+    unsafe {
+        let wp = (*(*(*(*c).session).curw).window).active;
+        (!wp.is_null()).then(|| PaneId((*wp).id))
+    }
+}
+
+/// The cell that has the colours of the style option `name` of `oo`; the style is expanded for
+/// the client.
+unsafe fn style_cell(c: *mut client, oo: &options, name: &CStr) -> grid_cell {
+    // SAFETY: the caller gives a valid client; the format tree is made and freed here, and the
+    // style options only read the options.
+    unsafe {
+        let ft = format_create_defaults(null_mut(), c, null_mut(), null_mut(), null_mut());
+        let mut gc: grid_cell = zeroed();
+        style_apply(
+            &raw mut gc,
+            std::ptr::from_ref(oo).cast_mut(),
+            name.as_ptr().cast(),
+            ft,
+        );
+        format_free(ft);
+        gc
+    }
+}
+
+/// The mark of the current agent: the style `@agents-current-style` if it is set, else
+/// `message-style`, which is the surface colour of a theme.
+unsafe fn current_mark(c: *mut client) -> Mark {
+    // SAFETY: the caller gives a valid client.
+    unsafe {
+        let oo = client_options(&*c);
+        let name = if options_get_user(oo, "@agents-current-style").is_some() {
+            c"@agents-current-style"
+        } else {
+            c"message-style"
+        };
+        let gc = style_cell(c, oo, name);
+        Mark {
+            fg: gc.fg,
+            bg: gc.bg,
+            attr: gc.attr.bits(),
+        }
+    }
+}
+
+/// The cell of the border column: `pane-border-style` of the current window.
+unsafe fn border_cell(c: *mut client) -> grid_cell {
+    // SAFETY: the caller gives a valid client with a session, which has a current window.
+    unsafe {
+        let w = (*(*(*c).session).curw).window;
+        style_cell(c, &*(*w).options, c"pane-border-style")
     }
 }
 
@@ -322,6 +412,10 @@ pub unsafe fn agent_sidebar_draw(c: *mut client, top: u32, rows: u32) {
         let first = first_visible(selected, page);
 
         let oo = client_options(&*c);
+        let current = current_pane(c);
+        let mark = current
+            .filter(|pane| entries.iter().any(|entry| entry.pane == *pane))
+            .map(|_| current_mark(c));
         let mut lines = vec![title_row(cells)];
         for (i, entry) in entries.iter().enumerate().skip(first).take(page) {
             let option = options_get_user(oo, &format!("@agents-colour-{}", entry.state.as_str()));
@@ -330,6 +424,7 @@ pub unsafe fn agent_sidebar_draw(c: *mut client, top: u32, rows: u32) {
                 cells,
                 sidebar.focused && i == selected,
                 state_colour(entry.state, option),
+                mark.filter(|_| Some(entry.pane) == current),
             ));
         }
 
@@ -342,7 +437,8 @@ pub unsafe fn agent_sidebar_draw(c: *mut client, top: u32, rows: u32) {
         }
         // The border is the last column.
         screen_write_cursormove(&raw mut ctx, w as i32 - 1, 0, 0);
-        screen_write_vline(&raw mut ctx, rows, 0, 0, null());
+        let border = border_cell(c);
+        screen_write_vline(&raw mut ctx, rows, 0, 0, &raw const border);
         screen_write_stop(&raw mut ctx);
 
         for y in 0..rows {
@@ -530,8 +626,7 @@ pub unsafe fn agent_sidebar_cycle(
 ) -> Result<(), &'static str> {
     // SAFETY: the caller gives a valid client with a session, which has a current window.
     unsafe {
-        let wp = (*(*(*(*c).session).curw).window).active;
-        let current = (!wp.is_null()).then(|| PaneId((*wp).id));
+        let current = current_pane(c);
 
         // The indexes in the whole list of the agents that count.
         let entries = agent_entries();
@@ -679,6 +774,17 @@ pub fn agent_sidebar_changed() {
 mod tests {
     use super::*;
 
+    const YELLOW: i32 = COLOUR_THEME_YELLOW | COLOUR_FLAG_THEME;
+    const RED: i32 = COLOUR_THEME_RED | COLOUR_FLAG_THEME;
+    const GREEN: i32 = COLOUR_THEME_GREEN | COLOUR_FLAG_THEME;
+    const GREY: i32 = COLOUR_THEME_LIGHT_GREY | COLOUR_FLAG_THEME;
+    /// A mark with a 256 colour background and foreground, and an attribute.
+    const MARK: Mark = Mark {
+        fg: 253 | COLOUR_FLAG_256,
+        bg: 60 | COLOUR_FLAG_256,
+        attr: grid_attr::GRID_ATTR_BRIGHT.bits(),
+    };
+
     fn entry(name: &str, state: AgentState) -> Entry {
         Entry {
             session: SessionId(1),
@@ -692,7 +798,13 @@ mod tests {
 
     /// The rows of an entry with the colour of its state by default.
     fn rows(entry: &Entry, cells: usize, selected: bool) -> [Row; 2] {
-        entry_rows(entry, cells, selected, state_colour(entry.state, None))
+        entry_rows(
+            entry,
+            cells,
+            selected,
+            state_colour(entry.state, None),
+            None,
+        )
     }
 
     fn text(row: &Row) -> String {
@@ -729,15 +841,51 @@ mod tests {
     fn the_colour_of_a_state_is_the_option_or_the_default() {
         use AgentState::*;
         let defaults = [Working, Blocked, Done, Idle].map(|state| state_colour(state, None));
-        assert_eq!(defaults, [3, 1, 2, 90]);
+        assert_eq!(defaults, [YELLOW, RED, GREEN, GREY]);
         assert_eq!(state_colour(Working, Some(b"red")), 1);
         assert_eq!(
             state_colour(Idle, Some(b"colour208")),
             colour_fromstring("colour208")
         );
-        assert_eq!(state_colour(Done, Some(b"nonsense")), 2);
-        assert_eq!(state_colour(Done, Some(b"\xff")), 2);
-        assert_eq!(state_colour(Done, Some(b"")), 2);
+        assert_eq!(state_colour(Done, Some(b"nonsense")), GREEN);
+        assert_eq!(state_colour(Done, Some(b"\xff")), GREEN);
+        assert_eq!(state_colour(Done, Some(b"")), GREEN);
+    }
+
+    #[test]
+    fn the_mark_is_on_both_rows_of_the_current_entry_only() {
+        let e = entry("claude", AgentState::Idle);
+        let [top, bottom] = entry_rows(&e, 25, false, GREY, Some(MARK));
+        for row in [&top, &bottom] {
+            assert_eq!(text(row).chars().count(), 25);
+            assert!(
+                row.iter()
+                    .all(|run| run.bg == MARK.bg && run.attr == MARK.attr)
+            );
+            assert!(row.iter().all(|run| !run.reverse));
+        }
+        // The text of the default colour has the foreground of the mark, the dot keeps its own.
+        assert_eq!((top[0].fg, top[1].fg), (GREY, MARK.fg));
+        assert_eq!(bottom[0].fg, MARK.fg);
+        let [top, bottom] = rows(&e, 25, false);
+        for run in top.iter().chain(&bottom) {
+            assert_eq!((run.bg, run.attr), (8, 0));
+        }
+    }
+
+    #[test]
+    fn a_dot_of_the_colour_of_the_mark_background_takes_the_foreground_of_the_mark() {
+        let e = entry("claude", AgentState::Working);
+        let [top, _] = entry_rows(&e, 25, false, MARK.bg, Some(MARK));
+        assert_eq!(top[0].fg, MARK.fg);
+    }
+
+    #[test]
+    fn the_cursor_stays_reverse_on_the_marked_entry() {
+        let e = entry("claude", AgentState::Idle);
+        for row in entry_rows(&e, 25, true, GREY, Some(MARK)) {
+            assert!(row.iter().all(|run| run.reverse && run.bg == MARK.bg));
+        }
     }
 
     #[test]
@@ -751,7 +899,7 @@ mod tests {
         let [top, bottom] = rows(&entry("claude", AgentState::Done), 25, false);
         assert_eq!(text(&top), "● claude             done");
         assert_eq!(text(&bottom), format!("  main:1.0{}", " ".repeat(15)));
-        assert_eq!(top[0].fg, 2);
+        assert_eq!(top[0].fg, GREEN);
         assert!(top.iter().all(|run| !run.reverse));
     }
 
@@ -783,13 +931,13 @@ mod tests {
             assert!(row.iter().all(|run| run.reverse));
             assert_eq!(text(row).chars().count(), 25);
         }
-        assert_eq!(both[0][0].fg, 90);
+        assert_eq!(both[0][0].fg, GREY);
     }
 
     #[test]
     fn the_dot_has_the_colour_it_is_given() {
         let e = entry("claude", AgentState::Done);
-        assert_eq!(entry_rows(&e, 25, false, 208)[0][0].fg, 208);
+        assert_eq!(entry_rows(&e, 25, false, 208, None)[0][0].fg, 208);
     }
 
     #[test]
