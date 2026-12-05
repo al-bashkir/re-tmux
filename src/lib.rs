@@ -1135,17 +1135,18 @@ struct progress_bar {
     progress: i32,
 }
 
-/// Virtual screen.
+/// Virtual screen. Some code makes a screen from zero bytes, so all zero bytes must be a valid
+/// screen (the owned fields are `Option<Box<..>>`). A screen is not `Clone`: a copy would copy the
+/// grids (`screen_take` moves a screen out).
 #[repr(C)]
-#[derive(Clone)]
 struct screen {
     title: *mut u8,
     path: *mut u8,
     titles: *mut screen_titles,
     ntitles: u32,
 
-    /// grid data
-    grid: *mut grid,
+    /// grid data (none until `screen_init`)
+    grid: Option<Box<grid>>,
 
     /// cursor x
     cx: u32,
@@ -1170,7 +1171,8 @@ struct screen {
 
     saved_cx: u32,
     saved_cy: u32,
-    saved_grid: *mut grid,
+    /// the grid saved by the alternate screen (none when the screen is not in it)
+    saved_grid: Option<Box<grid>>,
     saved_cell: grid_cell,
     saved_flags: i32,
 
@@ -1264,7 +1266,7 @@ unsafe fn screen_size_y(s: *const screen) -> u32 {
 /// True if screen in alternate screen.
 #[expect(non_snake_case)]
 unsafe fn SCREEN_IS_ALTERNATE(s: *const screen) -> bool {
-    unsafe { !(*s).saved_grid.is_null() }
+    unsafe { (*s).saved_grid.is_some() }
 }
 unsafe fn screen_hsize(s: *const screen) -> u32 {
     unsafe { (*s).grid().hsize }

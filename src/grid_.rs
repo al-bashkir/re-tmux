@@ -11,6 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![forbid(unsafe_code)]
+
 use crate::*;
 
 /// Default grid cell data.
@@ -446,15 +448,13 @@ fn grid_new(sx: u32, sy: u32, hlimit: u32) -> grid {
 }
 
 /// Create a new grid.
-pub fn grid_create(sx: u32, sy: u32, hlimit: u32) -> *mut grid {
-    Box::leak(Box::new(grid_new(sx, sy, hlimit)))
+pub fn grid_create(sx: u32, sy: u32, hlimit: u32) -> Box<grid> {
+    Box::new(grid_new(sx, sy, hlimit))
 }
 
 /// Destroy grid.
-pub unsafe fn grid_destroy(gd: *mut grid) {
-    unsafe {
-        drop(Box::from_raw(gd));
-    }
+pub fn grid_destroy(gd: Box<grid>) {
+    drop(gd);
 }
 
 /// Compare grids: true if they have the same size and the same cells in the first `sy` lines.
@@ -1900,108 +1900,90 @@ mod tests {
     /// A wrapped line followed only by empty wrapped lines has nothing to join.
     #[test]
     fn reflow_join_with_only_empty_wrapped_lines() {
-        // SAFETY: the grid is created and destroyed here, and the line data is
-        // inside the 3 lines of the grid.
-        unsafe {
-            let gd = grid_create(10, 3, 0);
-            let mut gc: grid_cell = zeroed();
-            memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
-            utf8_set(&mut gc.data, b'a');
-            grid_set_cell(&mut *gd, 0, 0, &gc);
-            grid_get_line(&mut *gd, 0).flags |= grid_line_flag::WRAPPED;
-            grid_get_line(&mut *gd, 1).flags |= grid_line_flag::WRAPPED;
+        let mut gd = grid_create(10, 3, 0);
+        let mut gc = GRID_DEFAULT_CELL;
+        utf8_set(&mut gc.data, b'a');
+        grid_set_cell(&mut gd, 0, 0, &gc);
+        grid_get_line(&mut gd, 0).flags |= grid_line_flag::WRAPPED;
+        grid_get_line(&mut gd, 1).flags |= grid_line_flag::WRAPPED;
 
-            grid_reflow(&mut *gd, 20);
+        grid_reflow(&mut gd, 20);
 
-            grid_destroy(gd);
-        }
+        grid_destroy(gd);
     }
 
     /// Trimming the history leaves no entry behind: the line array has only the lines that stay.
     #[test]
     fn trim_history_clears_the_vacated_lines() {
-        // SAFETY: the grid is created and destroyed here; every index used is
-        // inside the hsize + sy lines of the grid.
-        unsafe {
-            let gd = grid_create(10, 2, 100);
-            let mut gc: grid_cell = zeroed();
-            memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
-            utf8_set(&mut gc.data, b'a');
-            for _ in 0..4 {
-                grid_scroll_history(&mut *gd, 8);
-            }
-            for y in 0..(*gd).hsize + (*gd).sy {
-                grid_set_cell(&mut *gd, 0, y, &gc);
-            }
-
-            let total = (*gd).hsize + (*gd).sy;
-            grid_trim_history(&mut *gd, 3);
-            (*gd).hsize -= 3;
-
-            assert_eq!((*gd).linedata.len(), (total - 3) as usize);
-            for y in 0..total - 3 {
-                let line = grid_get_line(&mut *gd, y);
-                assert_ne!(line.cellsize, 0, "line {y} lost its cells");
-            }
-            grid_destroy(gd);
+        let mut gd = grid_create(10, 2, 100);
+        let mut gc = GRID_DEFAULT_CELL;
+        utf8_set(&mut gc.data, b'a');
+        for _ in 0..4 {
+            grid_scroll_history(&mut gd, 8);
         }
+        for y in 0..gd.hsize + gd.sy {
+            grid_set_cell(&mut gd, 0, y, &gc);
+        }
+
+        let total = gd.hsize + gd.sy;
+        grid_trim_history(&mut gd, 3);
+        gd.hsize -= 3;
+
+        assert_eq!(gd.linedata.len(), (total - 3) as usize);
+        for y in 0..total - 3 {
+            let line = grid_get_line(&mut gd, y);
+            assert_ne!(line.cellsize, 0, "line {y} lost its cells");
+        }
+        grid_destroy(gd);
     }
 
     /// A grid of `history` lines of history and `sy` lines on the screen. The first cell of line
     /// `y` is the letter `a + y`, and the lines in `wrapped` have the flag WRAPPED.
-    unsafe fn lettered_grid(sy: u32, history: u32, wrapped: &[u32]) -> *mut grid {
-        // SAFETY: the grid is made here; every index used is inside its hsize + sy lines.
-        unsafe { lettered_grid_at(sy, history, wrapped, 0) }
+    fn lettered_grid(sy: u32, history: u32, wrapped: &[u32]) -> Box<grid> {
+        lettered_grid_at(sy, history, wrapped, 0)
     }
 
     /// The same as `lettered_grid`, with the lines of the deque moved `start` places round
     /// before the letters are set, so that the lines are in two parts of the deque.
-    unsafe fn lettered_grid_at(sy: u32, history: u32, wrapped: &[u32], start: u32) -> *mut grid {
-        // SAFETY: the grid is made here; every index used is inside its hsize + sy lines.
-        unsafe {
-            let gd = grid_create(5, sy, 100);
-            for _ in 0..history {
-                grid_scroll_history(&mut *gd, 8);
-            }
-            for _ in 0..start {
-                let line = (*gd).linedata.pop_front().unwrap();
-                (*gd).linedata.push_back(line);
-            }
-            let mut gc: grid_cell = zeroed();
-            memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
-            for y in 0..(*gd).hsize + (*gd).sy {
-                utf8_set(&mut gc.data, b'a' + y as u8);
-                grid_set_cell(&mut *gd, 0, y, &gc);
-            }
-            for &y in wrapped {
-                grid_get_line(&mut *gd, y).flags |= grid_line_flag::WRAPPED;
-            }
-            gd
+    fn lettered_grid_at(sy: u32, history: u32, wrapped: &[u32], start: u32) -> Box<grid> {
+        let mut gd = grid_create(5, sy, 100);
+        for _ in 0..history {
+            grid_scroll_history(&mut gd, 8);
         }
+        for _ in 0..start {
+            let line = gd.linedata.pop_front().unwrap();
+            gd.linedata.push_back(line);
+        }
+        let mut gc = GRID_DEFAULT_CELL;
+        for y in 0..gd.hsize + gd.sy {
+            utf8_set(&mut gc.data, b'a' + y as u8);
+            grid_set_cell(&mut gd, 0, y, &gc);
+        }
+        for &y in wrapped {
+            grid_get_line(&mut gd, y).flags |= grid_line_flag::WRAPPED;
+        }
+        gd
     }
 
     /// The lines of the grid in order: the letter of the first cell (`_` for a line that is empty)
     /// and `w` if the line is WRAPPED.
-    unsafe fn line_letters(gd: *mut grid) -> String {
-        // SAFETY: the caller gives a valid grid; every index used is inside its hsize + sy lines.
-        unsafe {
-            let mut out = Vec::new();
-            for y in 0..(*gd).hsize + (*gd).sy {
-                let gc = grid_get_cell(&*gd, 0, y);
-                let mut line = match gc.data.data[0] {
-                    b' ' => "_".to_string(),
-                    c => (c as char).to_string(),
-                };
-                if grid_get_line(&mut *gd, y)
-                    .flags
-                    .intersects(grid_line_flag::WRAPPED)
-                {
-                    line.push('w');
-                }
-                out.push(line);
+    fn line_letters(gd: &mut grid) -> String {
+        let mut out = Vec::new();
+        for y in 0..gd.hsize + gd.sy {
+            let gc = grid_get_cell(gd, 0, y);
+            let mut line = match gc.data.data[0] {
+                b' ' => "_".to_string(),
+                c => (c as char).to_string(),
+            };
+            if grid_get_line(gd, y)
+                .flags
+                .intersects(grid_line_flag::WRAPPED)
+            {
+                line.push('w');
             }
-            out.join(" ")
+            out.push(line);
         }
+        out.join(" ")
     }
 
     /// A region that scrolls up in a grid with history moves its first line to the end of the
@@ -2009,99 +1991,90 @@ mod tests {
     /// above and below the region and the history keep their order and flags.
     #[test]
     fn scroll_history_region_moves_the_first_line_into_history() {
-        // SAFETY: the grids are made and destroyed here; the indexes are inside the grid.
-        unsafe {
-            // Lines a to h; a and b are history; the screen is c to h; the region is d to g.
-            let gd = lettered_grid(6, 2, &[1, 3, 5]);
-            assert_eq!(line_letters(gd), "a bw c dw e fw g h");
-            grid_scroll_history_region(&mut *gd, 3, 6, 8);
-            assert_eq!((*gd).hsize, 3);
-            assert_eq!(line_letters(gd), "a bw dw c e fw g _ h");
-            assert_eq!((*gd).hscrolled, 3);
-            grid_destroy(gd);
+        // Lines a to h; a and b are history; the screen is c to h; the region is d to g.
+        let mut gd = lettered_grid(6, 2, &[1, 3, 5]);
+        assert_eq!(line_letters(&mut gd), "a bw c dw e fw g h");
+        grid_scroll_history_region(&mut gd, 3, 6, 8);
+        assert_eq!(gd.hsize, 3);
+        assert_eq!(line_letters(&mut gd), "a bw dw c e fw g _ h");
+        assert_eq!(gd.hscrolled, 3);
+        grid_destroy(gd);
 
-            // A region of one line at the top of the screen, and a region down to the last line.
-            let gd = lettered_grid(4, 1, &[]);
-            grid_scroll_history_region(&mut *gd, 1, 1, 8);
-            assert_eq!(line_letters(gd), "a b _ c d e");
-            grid_scroll_history_region(&mut *gd, 3, 5, 8);
-            assert_eq!(line_letters(gd), "a b c _ d e _");
-            grid_destroy(gd);
+        // A region of one line at the top of the screen, and a region down to the last line.
+        let mut gd = lettered_grid(4, 1, &[]);
+        grid_scroll_history_region(&mut gd, 1, 1, 8);
+        assert_eq!(line_letters(&mut gd), "a b _ c d e");
+        grid_scroll_history_region(&mut gd, 3, 5, 8);
+        assert_eq!(line_letters(&mut gd), "a b c _ d e _");
+        grid_destroy(gd);
 
-            // A region that starts lower on the screen.
-            let gd = lettered_grid(6, 2, &[]);
-            grid_scroll_history_region(&mut *gd, 5, 6, 8);
-            assert_eq!(line_letters(gd), "a b f c d e g _ h");
-            grid_destroy(gd);
-        }
+        // A region that starts lower on the screen.
+        let mut gd = lettered_grid(6, 2, &[]);
+        grid_scroll_history_region(&mut gd, 5, 6, 8);
+        assert_eq!(line_letters(&mut gd), "a b f c d e g _ h");
+        grid_destroy(gd);
     }
 
     /// Moving lines frees the lines that the move replaces, moves the lines, empties the lines
     /// that the move leaves, and clears the flag WRAPPED of the line above each end of the move.
     #[test]
     fn move_lines_gives_the_same_lines_for_every_overlap() {
-        // SAFETY: the grids are made and destroyed here; the indexes are inside the grid.
-        unsafe {
-            let all: Vec<u32> = (0..8).collect();
+        let all: Vec<u32> = (0..8).collect();
 
-            // Up, with the ranges overlapping.
-            let gd = lettered_grid(8, 0, &all);
-            grid_move_lines(&mut *gd, 2, 3, 4, 8);
-            assert_eq!(line_letters(gd), "aw b dw ew fw gw _ hw");
-            grid_destroy(gd);
+        // Up, with the ranges overlapping.
+        let mut gd = lettered_grid(8, 0, &all);
+        grid_move_lines(&mut gd, 2, 3, 4, 8);
+        assert_eq!(line_letters(&mut gd), "aw b dw ew fw gw _ hw");
+        grid_destroy(gd);
 
-            // Down, with the ranges overlapping.
-            let gd = lettered_grid(8, 0, &all);
-            grid_move_lines(&mut *gd, 3, 2, 4, 8);
-            assert_eq!(line_letters(gd), "aw b _ c dw ew fw hw");
-            grid_destroy(gd);
+        // Down, with the ranges overlapping.
+        let mut gd = lettered_grid(8, 0, &all);
+        grid_move_lines(&mut gd, 3, 2, 4, 8);
+        assert_eq!(line_letters(&mut gd), "aw b _ c dw ew fw hw");
+        grid_destroy(gd);
 
-            // The ranges do not overlap.
-            let gd = lettered_grid(8, 0, &all);
-            grid_move_lines(&mut *gd, 5, 1, 2, 8);
-            assert_eq!(line_letters(gd), "a _ _ dw e bw cw hw");
-            grid_destroy(gd);
+        // The ranges do not overlap.
+        let mut gd = lettered_grid(8, 0, &all);
+        grid_move_lines(&mut gd, 5, 1, 2, 8);
+        assert_eq!(line_letters(&mut gd), "a _ _ dw e bw cw hw");
+        grid_destroy(gd);
 
-            // The same, with a history above the screen.
-            let gd = lettered_grid(6, 2, &all);
-            grid_move_lines(&mut *gd, 5, 3, 3, 8);
-            assert_eq!(line_letters(gd), "aw bw c _ _ dw e fw");
-            grid_destroy(gd);
+        // The same, with a history above the screen.
+        let mut gd = lettered_grid(6, 2, &all);
+        grid_move_lines(&mut gd, 5, 3, 3, 8);
+        assert_eq!(line_letters(&mut gd), "aw bw c _ _ dw e fw");
+        grid_destroy(gd);
 
-            // Nothing to do.
-            let gd = lettered_grid(4, 0, &[0, 1, 2, 3]);
-            grid_move_lines(&mut *gd, 1, 1, 2, 8);
-            grid_move_lines(&mut *gd, 1, 2, 0, 8);
-            assert_eq!(line_letters(gd), "aw bw cw dw");
-            grid_destroy(gd);
-        }
+        // Nothing to do.
+        let mut gd = lettered_grid(4, 0, &[0, 1, 2, 3]);
+        grid_move_lines(&mut gd, 1, 1, 2, 8);
+        grid_move_lines(&mut gd, 1, 2, 0, 8);
+        assert_eq!(line_letters(&mut gd), "aw bw cw dw");
+        grid_destroy(gd);
     }
 
     /// The lines of a grid can be in two parts of the deque, and a move of all the lines can rotate
     /// the deque: the result does not depend on where the deque starts.
     #[test]
     fn move_lines_does_not_depend_on_where_the_deque_starts() {
-        // SAFETY: the grids are made and destroyed here; the indexes are inside the grid.
-        unsafe {
-            let all: Vec<u32> = (0..8).collect();
-            let moves: [(u32, u32, u32, &str); 5] = [
-                (2, 3, 4, "aw b dw ew fw gw _ hw"),
-                (3, 2, 4, "aw b _ c dw ew fw hw"),
-                (5, 1, 2, "a _ _ dw e bw cw hw"),
-                (0, 1, 7, "bw cw dw ew fw gw hw _"),
-                (1, 0, 7, "_ a bw cw dw ew fw gw"),
-            ];
-            for start in 0..8 {
-                for (dy, py, ny, expected) in moves {
-                    let gd = lettered_grid_at(8, 0, &all, start);
-                    grid_move_lines(&mut *gd, dy, py, ny, 8);
-                    assert_eq!(
-                        line_letters(gd),
-                        expected,
-                        "start {start}, move {dy} {py} {ny}"
-                    );
-                    grid_destroy(gd);
-                }
+        let all: Vec<u32> = (0..8).collect();
+        let moves: [(u32, u32, u32, &str); 5] = [
+            (2, 3, 4, "aw b dw ew fw gw _ hw"),
+            (3, 2, 4, "aw b _ c dw ew fw hw"),
+            (5, 1, 2, "a _ _ dw e bw cw hw"),
+            (0, 1, 7, "bw cw dw ew fw gw hw _"),
+            (1, 0, 7, "_ a bw cw dw ew fw gw"),
+        ];
+        for start in 0..8 {
+            for (dy, py, ny, expected) in moves {
+                let mut gd = lettered_grid_at(8, 0, &all, start);
+                grid_move_lines(&mut gd, dy, py, ny, 8);
+                assert_eq!(
+                    line_letters(&mut gd),
+                    expected,
+                    "start {start}, move {dy} {py} {ny}"
+                );
+                grid_destroy(gd);
             }
         }
     }
@@ -2110,73 +2083,64 @@ mod tests {
     /// compacted when a line scrolls off), with every kind of background.
     #[test]
     fn clearing_cells_reuses_the_extended_entries() {
-        // SAFETY: the grid is created and destroyed here; the cells used are inside its line.
-        unsafe {
-            let gd = grid_create(10, 2, 0);
-            let gl: *mut grid_line = grid_get_line(&mut *gd, 0);
-            let rgb = COLOUR_FLAG_RGB as u32 | 0x102030;
-            let mut gc: grid_cell;
+        let mut gd = grid_create(10, 2, 0);
+        let rgb = COLOUR_FLAG_RGB as u32 | 0x102030;
+        let mut gc: grid_cell;
 
-            for _ in 0..50 {
-                grid_clear(&mut *gd, 2, 0, 3, 1, rgb);
-            }
-            assert_eq!((*gl).extdsize(), 3);
-            gc = grid_get_cell(&*gd, 3, 0);
-            assert_eq!(gc.bg, rgb as i32);
-
-            grid_clear(&mut *gd, 2, 0, 3, 1, 4);
-            assert_eq!((*gl).extdsize(), 3);
-            gc = grid_get_cell(&*gd, 3, 0);
-            assert_eq!(gc.bg, 4);
-
-            grid_clear(&mut *gd, 2, 0, 3, 1, 8);
-            assert_eq!((*gl).extdsize(), 3);
-            gc = grid_get_cell(&*gd, 3, 0);
-            assert_eq!(gc.bg, 8);
-
-            grid_clear(&mut *gd, 2, 0, 3, 1, rgb);
-            assert_eq!((*gl).extdsize(), 3);
-            grid_destroy(gd);
+        for _ in 0..50 {
+            grid_clear(&mut gd, 2, 0, 3, 1, rgb);
         }
+        assert_eq!(grid_get_line(&mut gd, 0).extdsize(), 3);
+        gc = grid_get_cell(&gd, 3, 0);
+        assert_eq!(gc.bg, rgb as i32);
+
+        grid_clear(&mut gd, 2, 0, 3, 1, 4);
+        assert_eq!(grid_get_line(&mut gd, 0).extdsize(), 3);
+        gc = grid_get_cell(&gd, 3, 0);
+        assert_eq!(gc.bg, 4);
+
+        grid_clear(&mut gd, 2, 0, 3, 1, 8);
+        assert_eq!(grid_get_line(&mut gd, 0).extdsize(), 3);
+        gc = grid_get_cell(&gd, 3, 0);
+        assert_eq!(gc.bg, 8);
+
+        grid_clear(&mut gd, 2, 0, 3, 1, rgb);
+        assert_eq!(grid_get_line(&mut gd, 0).extdsize(), 3);
+        grid_destroy(gd);
     }
 
     /// A line that scrolls into the history keeps only the extended entries that its cells use,
     /// the cells read the same after it, and a copy of the line has the same cells and entries.
     #[test]
     fn compact_and_duplicate_keep_the_extended_cells() {
-        // SAFETY: the grids are created and destroyed here; the cells used are inside the lines.
-        unsafe {
-            let gd = grid_create(10, 2, 100);
-            let rgb = COLOUR_FLAG_RGB as u32 | 0x102030;
-            let mut gc: grid_cell;
+        let mut gd = grid_create(10, 2, 100);
+        let rgb = COLOUR_FLAG_RGB as u32 | 0x102030;
+        let mut gc: grid_cell;
 
-            // Cells 2 to 4 are extended. A plain cell moved over cell 2 leaves its entry unused.
-            grid_clear(&mut *gd, 2, 0, 3, 1, rgb);
-            grid_move_cells(&mut *gd, 2, 6, 0, 1, 8);
-            assert_eq!((*grid_get_line(&mut *gd, 0)).extdsize(), 3);
+        // Cells 2 to 4 are extended. A plain cell moved over cell 2 leaves its entry unused.
+        grid_clear(&mut gd, 2, 0, 3, 1, rgb);
+        grid_move_cells(&mut gd, 2, 6, 0, 1, 8);
+        assert_eq!(grid_get_line(&mut gd, 0).extdsize(), 3);
 
-            grid_scroll_history(&mut *gd, 8);
-            assert_eq!((*gd).hsize, 1);
-            assert_eq!((*grid_get_line(&mut *gd, 0)).extdsize(), 2);
-            for (px, bg) in [(2, 8), (3, rgb as i32), (4, rgb as i32), (5, 8)] {
-                gc = grid_get_cell(&*gd, px, 0);
-                assert_eq!(gc.bg, bg, "cell {px}");
-            }
-
-            let copy = grid_create(10, 2, 100);
-            grid_duplicate_lines(&mut *copy, 0, &*gd, 0, 1);
-            let (original, copied): (*mut grid_line, *mut grid_line) =
-                (grid_get_line(&mut *gd, 0), grid_get_line(&mut *copy, 0));
-            assert_eq!((*copied).extdsize(), 2);
-            assert_eq!(
-                ((*copied).cellsize, (*copied).cellused),
-                ((*original).cellsize, (*original).cellused)
-            );
-            gc = grid_get_cell(&*copy, 3, 0);
-            assert_eq!(gc.bg, rgb as i32);
-            grid_destroy(copy);
-            grid_destroy(gd);
+        grid_scroll_history(&mut gd, 8);
+        assert_eq!(gd.hsize, 1);
+        assert_eq!(grid_get_line(&mut gd, 0).extdsize(), 2);
+        for (px, bg) in [(2, 8), (3, rgb as i32), (4, rgb as i32), (5, 8)] {
+            gc = grid_get_cell(&gd, px, 0);
+            assert_eq!(gc.bg, bg, "cell {px}");
         }
+
+        let mut copy = grid_create(10, 2, 100);
+        grid_duplicate_lines(&mut copy, 0, &gd, 0, 1);
+        let original = grid_get_line(&mut gd, 0);
+        let original = (original.cellsize, original.cellused);
+        let copied = grid_get_line(&mut copy, 0);
+        assert_eq!(copied.extdsize(), 2);
+        assert_eq!((copied.cellsize, copied.cellused), original);
+        gc = grid_get_cell(&copy, 3, 0);
+        assert_eq!(gc.bg, rgb as i32);
+        grid_destroy(copy);
+        grid_destroy(gd);
     }
 
     /// The read calls give the default cell or no line for a place outside the grid, the length
@@ -2184,142 +2148,133 @@ mod tests {
     /// the cell values.
     #[test]
     fn reads_give_defaults_outside_the_grid() {
-        // SAFETY: the grid is created and destroyed here; the cells used are inside its line.
-        unsafe {
-            let gd = grid_create(6, 1, 0);
-            let mut gc = GRID_DEFAULT_CELL;
-            for (px, ch) in [(0, b'a'), (1, b'b'), (2, b' '), (3, b' ')] {
-                utf8_set(&mut gc.data, ch);
-                grid_set_cell(&mut *gd, px, 0, &gc);
-            }
-
-            assert!(grid_peek_line(&*gd, 0).is_some());
-            assert!(grid_peek_line(&*gd, 1).is_none());
-            assert_eq!(
-                grid_get_cell(&*gd, 9, 0).data.size,
-                GRID_DEFAULT_CELL.data.size
-            );
-            assert!(grid_cells_equal(
-                &grid_get_cell(&*gd, 0, 5),
-                &GRID_DEFAULT_CELL
-            ));
-
-            assert_eq!(grid_line_length(&*gd, 0), 2);
-            assert_eq!(grid_line_limit(&*gd, 0), 1);
-            assert_eq!(grid_in_set(&*gd, 0, 0, b"a"), 1);
-            assert_eq!(grid_in_set(&*gd, 1, 0, b"a"), 0);
-            assert_eq!(grid_in_set(&*gd, 2, 0, WHITESPACE), 1);
-            assert_eq!(grid_in_set(&*gd, 0, 0, WHITESPACE), 0);
-
-            let a = grid_get_cell(&*gd, 0, 0);
-            let b = grid_get_cell(&*gd, 1, 0);
-            assert!(grid_cells_equal(&a, &a));
-            assert!(!grid_cells_equal(&a, &b));
-            assert!(grid_cells_look_equal(&a, &b));
-            grid_destroy(gd);
+        let mut gd = grid_create(6, 1, 0);
+        let mut gc = GRID_DEFAULT_CELL;
+        for (px, ch) in [(0, b'a'), (1, b'b'), (2, b' '), (3, b' ')] {
+            utf8_set(&mut gc.data, ch);
+            grid_set_cell(&mut gd, px, 0, &gc);
         }
+
+        assert!(grid_peek_line(&gd, 0).is_some());
+        assert!(grid_peek_line(&gd, 1).is_none());
+        assert_eq!(
+            grid_get_cell(&gd, 9, 0).data.size,
+            GRID_DEFAULT_CELL.data.size
+        );
+        assert!(grid_cells_equal(
+            &grid_get_cell(&gd, 0, 5),
+            &GRID_DEFAULT_CELL
+        ));
+
+        assert_eq!(grid_line_length(&gd, 0), 2);
+        assert_eq!(grid_line_limit(&gd, 0), 1);
+        assert_eq!(grid_in_set(&gd, 0, 0, b"a"), 1);
+        assert_eq!(grid_in_set(&gd, 1, 0, b"a"), 0);
+        assert_eq!(grid_in_set(&gd, 2, 0, WHITESPACE), 1);
+        assert_eq!(grid_in_set(&gd, 0, 0, WHITESPACE), 0);
+
+        let a = grid_get_cell(&gd, 0, 0);
+        let b = grid_get_cell(&gd, 1, 0);
+        assert!(grid_cells_equal(&a, &a));
+        assert!(!grid_cells_equal(&a, &b));
+        assert!(grid_cells_look_equal(&a, &b));
+        grid_destroy(gd);
     }
 
     /// The history calls on a reference keep the line array at hsize + sy lines and the counters of
     /// the grid right, and clearing a line takes the wrapped flag from the line above.
     #[test]
     fn history_calls_keep_the_counters() {
-        // SAFETY: the grid is created and destroyed here.
-        unsafe {
-            let gd = &mut *grid_create(4, 2, 10);
-            for _ in 0..3 {
-                grid_scroll_history(gd, 8);
-            }
-            assert_eq!((gd.hsize, gd.linedata.len(), gd.scroll_added), (3, 5, 3));
-
-            grid_remove_history(gd, 9);
-            assert_eq!((gd.hsize, gd.linedata.len()), (3, 5));
-            grid_remove_history(gd, 1);
-            assert_eq!((gd.hsize, gd.linedata.len()), (2, 4));
-
-            gd.hlimit = 1;
-            grid_collect_history(gd, true);
-            assert_eq!((gd.hsize, gd.scroll_collected, gd.hscrolled), (1, 1, 1));
-            assert_eq!(gd.linedata.len(), 3);
-
-            grid_get_line(gd, 1).flags |= grid_line_flag::WRAPPED;
-            grid_clear_lines(gd, 2, 1, 8);
-            assert!(
-                !grid_get_line(gd, 1)
-                    .flags
-                    .intersects(grid_line_flag::WRAPPED)
-            );
-
-            let generation = gd.scroll_generation;
-            grid_clear_history(gd);
-            assert_eq!((gd.hsize, gd.hscrolled, gd.linedata.len()), (0, 0, 2));
-            assert_eq!(gd.scroll_generation, generation.wrapping_add(1));
-            grid_destroy(gd);
+        let mut owned = grid_create(4, 2, 10);
+        let gd = &mut *owned;
+        for _ in 0..3 {
+            grid_scroll_history(gd, 8);
         }
+        assert_eq!((gd.hsize, gd.linedata.len(), gd.scroll_added), (3, 5, 3));
+
+        grid_remove_history(gd, 9);
+        assert_eq!((gd.hsize, gd.linedata.len()), (3, 5));
+        grid_remove_history(gd, 1);
+        assert_eq!((gd.hsize, gd.linedata.len()), (2, 4));
+
+        gd.hlimit = 1;
+        grid_collect_history(gd, true);
+        assert_eq!((gd.hsize, gd.scroll_collected, gd.hscrolled), (1, 1, 1));
+        assert_eq!(gd.linedata.len(), 3);
+
+        grid_get_line(gd, 1).flags |= grid_line_flag::WRAPPED;
+        grid_clear_lines(gd, 2, 1, 8);
+        assert!(
+            !grid_get_line(gd, 1)
+                .flags
+                .intersects(grid_line_flag::WRAPPED)
+        );
+
+        let generation = gd.scroll_generation;
+        grid_clear_history(gd);
+        assert_eq!((gd.hsize, gd.hscrolled, gd.linedata.len()), (0, 0, 2));
+        assert_eq!(gd.scroll_generation, generation.wrapping_add(1));
+        grid_destroy(owned);
     }
 
     /// The write calls on a reference: a run of bytes, a padding cell and a tab are set, and a
     /// write outside the grid does nothing.
     #[test]
     fn writes_set_cells_padding_and_tabs() {
-        // SAFETY: the grid is created and destroyed here; the cells used are inside its line.
-        unsafe {
-            let gd = &mut *grid_create(8, 1, 0);
-            let gc = GRID_DEFAULT_CELL;
+        let mut owned = grid_create(8, 1, 0);
+        let gd = &mut *owned;
+        let gc = GRID_DEFAULT_CELL;
 
-            grid_set_cells(gd, 1, 0, &gc, b"abc");
-            assert_eq!(grid_get_line(gd, 0).cellused, 4);
-            assert_eq!(grid_get_cell(gd, 1, 0).data.data[0], b'a');
-            assert_eq!(grid_get_cell(gd, 3, 0).data.data[0], b'c');
+        grid_set_cells(gd, 1, 0, &gc, b"abc");
+        assert_eq!(grid_get_line(gd, 0).cellused, 4);
+        assert_eq!(grid_get_cell(gd, 1, 0).data.data[0], b'a');
+        assert_eq!(grid_get_cell(gd, 3, 0).data.data[0], b'c');
 
-            grid_set_padding(gd, 5, 0, 4);
-            let pad = grid_get_cell(gd, 5, 0);
-            assert!(pad.flags.intersects(grid_flag::PADDING));
-            assert_eq!(pad.bg, 4);
+        grid_set_padding(gd, 5, 0, 4);
+        let pad = grid_get_cell(gd, 5, 0);
+        assert!(pad.flags.intersects(grid_flag::PADDING));
+        assert_eq!(pad.bg, 4);
 
-            let mut tab = GRID_DEFAULT_CELL;
-            grid_set_tab(&mut tab, 4);
-            assert!(tab.flags.intersects(grid_flag::TAB));
-            assert_eq!((tab.data.width, tab.data.size), (4, 4));
-            assert_eq!(&tab.data.data[..4], b"    ");
+        let mut tab = GRID_DEFAULT_CELL;
+        grid_set_tab(&mut tab, 4);
+        assert!(tab.flags.intersects(grid_flag::TAB));
+        assert_eq!((tab.data.width, tab.data.size), (4, 4));
+        assert_eq!(&tab.data.data[..4], b"    ");
 
-            let before = grid_get_line(gd, 0).cellsize;
-            grid_set_cell(gd, 0, 3, &gc);
-            grid_set_cells(gd, 0, 3, &gc, b"x");
-            grid_clear(gd, 1, 3, 2, 1, 8);
-            grid_move_cells(gd, 0, 1, 3, 2, 8);
-            assert_eq!(grid_get_line(gd, 0).cellsize, before);
-            grid_destroy(gd);
-        }
+        let before = grid_get_line(gd, 0).cellsize;
+        grid_set_cell(gd, 0, 3, &gc);
+        grid_set_cells(gd, 0, 3, &gc, b"x");
+        grid_clear(gd, 1, 3, 2, 1, 8);
+        grid_move_cells(gd, 0, 1, 3, 2, 8);
+        assert_eq!(grid_get_line(gd, 0).cellsize, before);
+        grid_destroy(owned);
     }
 
     /// A cell that fits a compact entry reads back as it was written: the character, the
     /// attributes, and a 256 colour or a plain colour in the foreground and background.
     #[test]
     fn a_compact_cell_reads_back_as_written() {
-        // SAFETY: the grid is created and destroyed here; the cells used are inside its line.
-        unsafe {
-            let gd = &mut *grid_create(4, 1, 0);
-            let mut gc = GRID_DEFAULT_CELL;
-            utf8_set(&mut gc.data, b'x');
-            gc.attr = grid_attr::GRID_ATTR_BRIGHT | grid_attr::GRID_ATTR_UNDERSCORE;
-            let colours = [
-                (200 | COLOUR_FLAG_256, 3),
-                (2, 17 | COLOUR_FLAG_256),
-                (8, 8),
-            ];
-            for (px, (fg, bg)) in (0..).zip(colours) {
-                gc.fg = fg;
-                gc.bg = bg;
-                grid_set_cell(gd, px, 0, &gc);
-                let out = grid_get_cell(gd, px, 0);
-                assert!(grid_cells_equal(&out, &gc), "cell {px}");
-                assert_eq!((out.fg, out.bg, out.us, out.link), (fg, bg, 8, 0));
-                assert!(out.flags.is_empty(), "cell {px}");
-            }
-            assert_eq!(grid_get_line(gd, 0).extdsize(), 0);
-            grid_destroy(gd);
+        let mut owned = grid_create(4, 1, 0);
+        let gd = &mut *owned;
+        let mut gc = GRID_DEFAULT_CELL;
+        utf8_set(&mut gc.data, b'x');
+        gc.attr = grid_attr::GRID_ATTR_BRIGHT | grid_attr::GRID_ATTR_UNDERSCORE;
+        let colours = [
+            (200 | COLOUR_FLAG_256, 3),
+            (2, 17 | COLOUR_FLAG_256),
+            (8, 8),
+        ];
+        for (px, (fg, bg)) in (0..).zip(colours) {
+            gc.fg = fg;
+            gc.bg = bg;
+            grid_set_cell(gd, px, 0, &gc);
+            let out = grid_get_cell(gd, px, 0);
+            assert!(grid_cells_equal(&out, &gc), "cell {px}");
+            assert_eq!((out.fg, out.bg, out.us, out.link), (fg, bg, 8, 0));
+            assert!(out.flags.is_empty(), "cell {px}");
         }
+        assert_eq!(grid_get_line(gd, 0).extdsize(), 0);
+        grid_destroy(owned);
     }
 
     /// A theme colour does not fit a compact cell: the cell keeps it in an extended entry, in the
@@ -2327,207 +2282,186 @@ mod tests {
     /// theme has on a terminal with no theme.
     #[test]
     fn theme_colours_are_kept_and_print_as_default() {
-        // SAFETY: the grid is created and destroyed here; the cells used are inside its line, and
-        // the value arrays are large enough for the 5 values of one colour.
-        unsafe {
-            let gd = grid_create(10, 2, 0);
-            let mut gc: grid_cell = zeroed();
-            memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
-            utf8_set(&mut gc.data, b'a');
-            gc.fg = 6 | COLOUR_FLAG_THEME;
-            gc.bg = 4 | COLOUR_FLAG_THEME;
-            gc.us = 5 | COLOUR_FLAG_THEME;
-            grid_set_cell(&mut *gd, 0, 0, &gc);
+        let mut gd = grid_create(10, 2, 0);
+        let mut gc = GRID_DEFAULT_CELL;
+        utf8_set(&mut gc.data, b'a');
+        gc.fg = 6 | COLOUR_FLAG_THEME;
+        gc.bg = 4 | COLOUR_FLAG_THEME;
+        gc.us = 5 | COLOUR_FLAG_THEME;
+        grid_set_cell(&mut gd, 0, 0, &gc);
 
-            let mut out = grid_get_cell(&*gd, 0, 0);
-            assert_eq!((out.fg, out.bg, out.us), (gc.fg, gc.bg, gc.us));
+        let mut out = grid_get_cell(&gd, 0, 0);
+        assert_eq!((out.fg, out.bg, out.us), (gc.fg, gc.bg, gc.us));
 
-            let theme_bg = (3 | COLOUR_FLAG_THEME) as u32;
-            grid_clear(&mut *gd, 2, 0, 3, 1, theme_bg);
-            out = grid_get_cell(&*gd, 3, 0);
-            assert_eq!(out.bg, theme_bg as i32);
+        let theme_bg = (3 | COLOUR_FLAG_THEME) as u32;
+        grid_clear(&mut gd, 2, 0, 3, 1, theme_bg);
+        out = grid_get_cell(&gd, 3, 0);
+        assert_eq!(out.bg, theme_bg as i32);
 
-            // The colours print as the colour that the theme has on a terminal with no theme:
-            // red (6), green (4) and yellow (5).
-            let mut values = [0; 8];
-            assert_eq!(grid_string_cells_fg(&gc, &mut values), 1);
-            assert_eq!(values[0], 31);
-            assert_eq!(grid_string_cells_bg(&gc, &mut values), 1);
-            assert_eq!(values[0], 42);
-            assert_eq!(grid_string_cells_us(&gc, &mut values), 3);
-            assert_eq!(values[..3], [58, 5, 3]);
+        // The colours print as the colour that the theme has on a terminal with no theme:
+        // red (6), green (4) and yellow (5).
+        let mut values = [0; 8];
+        assert_eq!(grid_string_cells_fg(&gc, &mut values), 1);
+        assert_eq!(values[0], 31);
+        assert_eq!(grid_string_cells_bg(&gc, &mut values), 1);
+        assert_eq!(values[0], 42);
+        assert_eq!(grid_string_cells_us(&gc, &mut values), 3);
+        assert_eq!(values[..3], [58, 5, 3]);
 
-            // Light grey is the same as white; a theme colour with no terminal colour is the
-            // default colour.
-            gc.fg = 2 | COLOUR_FLAG_THEME;
-            assert_eq!(grid_string_cells_fg(&gc, &mut values), 1);
-            assert_eq!(values[0], 37);
-            gc.fg = 200 | COLOUR_FLAG_THEME;
-            gc.bg = 200 | COLOUR_FLAG_THEME;
-            gc.us = 200 | COLOUR_FLAG_THEME;
-            assert_eq!(grid_string_cells_fg(&gc, &mut values), 1);
-            assert_eq!(values[0], 39);
-            assert_eq!(grid_string_cells_bg(&gc, &mut values), 1);
-            assert_eq!(values[0], 49);
-            assert_eq!(grid_string_cells_us(&gc, &mut values), 1);
-            assert_eq!(values[0], 59);
-            grid_destroy(gd);
-        }
+        // Light grey is the same as white; a theme colour with no terminal colour is the
+        // default colour.
+        gc.fg = 2 | COLOUR_FLAG_THEME;
+        assert_eq!(grid_string_cells_fg(&gc, &mut values), 1);
+        assert_eq!(values[0], 37);
+        gc.fg = 200 | COLOUR_FLAG_THEME;
+        gc.bg = 200 | COLOUR_FLAG_THEME;
+        gc.us = 200 | COLOUR_FLAG_THEME;
+        assert_eq!(grid_string_cells_fg(&gc, &mut values), 1);
+        assert_eq!(values[0], 39);
+        assert_eq!(grid_string_cells_bg(&gc, &mut values), 1);
+        assert_eq!(values[0], 49);
+        assert_eq!(grid_string_cells_us(&gc, &mut values), 1);
+        assert_eq!(values[0], 59);
+        grid_destroy(gd);
     }
 
     /// A grid with one line for each entry of `lines` (the history first, then `sy` lines of the
     /// screen). A line has one cell for each byte of its text, and the flag WRAPPED if its entry
     /// is true.
-    unsafe fn text_grid(sx: u32, sy: u32, lines: &[(&str, bool)]) -> *mut grid {
-        // SAFETY: the grid is made here; every index used is inside its hsize + sy lines.
-        unsafe {
-            let gd = grid_create(sx, sy, 100);
-            for _ in sy..lines.len() as u32 {
-                grid_scroll_history(&mut *gd, 8);
-            }
-            let mut gc = GRID_DEFAULT_CELL;
-            for (y, &(text, wrapped)) in (0..).zip(lines) {
-                for (x, ch) in (0..).zip(text.bytes()) {
-                    utf8_set(&mut gc.data, ch);
-                    grid_set_cell(&mut *gd, x, y, &gc);
-                }
-                if wrapped {
-                    grid_get_line(&mut *gd, y).flags |= grid_line_flag::WRAPPED;
-                }
-            }
-            gd
+    fn text_grid(sx: u32, sy: u32, lines: &[(&str, bool)]) -> Box<grid> {
+        let mut gd = grid_create(sx, sy, 100);
+        for _ in sy..lines.len() as u32 {
+            grid_scroll_history(&mut gd, 8);
         }
+        let mut gc = GRID_DEFAULT_CELL;
+        for (y, &(text, wrapped)) in (0..).zip(lines) {
+            for (x, ch) in (0..).zip(text.bytes()) {
+                utf8_set(&mut gc.data, ch);
+                grid_set_cell(&mut gd, x, y, &gc);
+            }
+            if wrapped {
+                grid_get_line(&mut gd, y).flags |= grid_line_flag::WRAPPED;
+            }
+        }
+        gd
     }
 
     /// The lines of the grid in order: the first byte of each cell in use (`_` for a line with no
     /// cell in use), and `w` if the line is WRAPPED.
-    unsafe fn line_texts(gd: *mut grid) -> String {
-        // SAFETY: the caller gives a valid grid; every index used is inside its hsize + sy lines.
-        unsafe {
-            let mut out = Vec::new();
-            for y in 0..(*gd).hsize + (*gd).sy {
-                let used = grid_get_line(&mut *gd, y).cellused as u32;
-                let mut text: String = (0..used)
-                    .map(|x| grid_get_cell(&*gd, x, y).data.data[0] as char)
-                    .collect();
-                if text.is_empty() {
-                    text.push('_');
-                }
-                if grid_get_line(&mut *gd, y)
-                    .flags
-                    .intersects(grid_line_flag::WRAPPED)
-                {
-                    text.push('w');
-                }
-                out.push(text);
+    fn line_texts(gd: &mut grid) -> String {
+        let mut out = Vec::new();
+        for y in 0..gd.hsize + gd.sy {
+            let used = grid_get_line(gd, y).cellused as u32;
+            let mut text: String = (0..used)
+                .map(|x| grid_get_cell(gd, x, y).data.data[0] as char)
+                .collect();
+            if text.is_empty() {
+                text.push('_');
             }
-            out.join(" ")
+            if grid_get_line(gd, y)
+                .flags
+                .intersects(grid_line_flag::WRAPPED)
+            {
+                text.push('w');
+            }
+            out.push(text);
         }
+        out.join(" ")
     }
 
     /// A reflow joins the wrapped lines that fit, splits the lines that are too long, and moves the
     /// scroll position of the history with the lines.
     #[test]
     fn reflow_moves_the_scroll_position_with_the_lines() {
-        // SAFETY: the grids are made and destroyed here; the indexes are inside the grid.
-        unsafe {
-            let join: [(&str, bool); 8] = [
-                ("a", true),
-                ("b", true),
-                ("c", false),
-                ("d", false),
-                ("e", false),
-                ("f", false),
-                ("g", false),
-                ("h", false),
-            ];
-            // Two lines are joined into the first line, which is above the scroll position.
-            let gd = text_grid(5, 4, &join);
-            (*gd).hscrolled = 4;
-            grid_reflow(&mut *gd, 5);
-            assert_eq!(line_texts(gd), "abc d e f g h");
-            assert_eq!(((*gd).hsize, (*gd).hscrolled), (2, 2));
-            grid_destroy(gd);
+        let join: [(&str, bool); 8] = [
+            ("a", true),
+            ("b", true),
+            ("c", false),
+            ("d", false),
+            ("e", false),
+            ("f", false),
+            ("g", false),
+            ("h", false),
+        ];
+        // Two lines are joined into the first line, which is above the scroll position.
+        let mut gd = text_grid(5, 4, &join);
+        gd.hscrolled = 4;
+        grid_reflow(&mut gd, 5);
+        assert_eq!(line_texts(&mut gd), "abc d e f g h");
+        assert_eq!((gd.hsize, gd.hscrolled), (2, 2));
+        grid_destroy(gd);
 
-            // The scroll position is inside the lines that are joined.
-            let gd = text_grid(5, 4, &join);
-            (*gd).hscrolled = 1;
-            grid_reflow(&mut *gd, 5);
-            assert_eq!(((*gd).hsize, (*gd).hscrolled), (2, 0));
-            grid_destroy(gd);
+        // The scroll position is inside the lines that are joined.
+        let mut gd = text_grid(5, 4, &join);
+        gd.hscrolled = 1;
+        grid_reflow(&mut gd, 5);
+        assert_eq!((gd.hsize, gd.hscrolled), (2, 0));
+        grid_destroy(gd);
 
-            // A long line is split above the scroll position, and the rest joins the next line.
-            let gd = text_grid(
-                8,
-                3,
-                &[("xy", false), ("abcdefg", true), ("h", false), ("i", false)],
-            );
-            (*gd).hscrolled = 1;
-            grid_reflow(&mut *gd, 3);
-            assert_eq!(line_texts(gd), "xy abcw defw gh i");
-            assert_eq!(((*gd).hsize, (*gd).hscrolled), (2, 2));
-            grid_destroy(gd);
+        // A long line is split above the scroll position, and the rest joins the next line.
+        let mut gd = text_grid(
+            8,
+            3,
+            &[("xy", false), ("abcdefg", true), ("h", false), ("i", false)],
+        );
+        gd.hscrolled = 1;
+        grid_reflow(&mut gd, 3);
+        assert_eq!(line_texts(&mut gd), "xy abcw defw gh i");
+        assert_eq!((gd.hsize, gd.hscrolled), (2, 2));
+        grid_destroy(gd);
 
-            // The same below the scroll position.
-            let gd = text_grid(
-                8,
-                3,
-                &[("xy", false), ("abcdefg", true), ("h", false), ("i", false)],
-            );
-            (*gd).hscrolled = 0;
-            grid_reflow(&mut *gd, 3);
-            assert_eq!(((*gd).hsize, (*gd).hscrolled), (2, 0));
-            grid_destroy(gd);
-        }
+        // The same below the scroll position.
+        let mut gd = text_grid(
+            8,
+            3,
+            &[("xy", false), ("abcdefg", true), ("h", false), ("i", false)],
+        );
+        gd.hscrolled = 0;
+        grid_reflow(&mut gd, 3);
+        assert_eq!((gd.hsize, gd.hscrolled), (2, 0));
+        grid_destroy(gd);
     }
 
     /// Duplicating lines stops at the end of the destination or of the source, and the copy has
     /// the cells of the line.
     #[test]
     fn duplicate_lines_stops_at_the_end_of_either_grid() {
-        // SAFETY: the grids are made and destroyed here; the indexes are inside the grids.
-        unsafe {
-            let src = text_grid(
-                5,
-                4,
-                &[("a", false), ("bb", true), ("ccc", false), ("d", false)],
-            );
-            let dst = text_grid(5, 2, &[("x", false), ("y", false)]);
+        let mut src = text_grid(
+            5,
+            4,
+            &[("a", false), ("bb", true), ("ccc", false), ("d", false)],
+        );
+        let mut dst = text_grid(5, 2, &[("x", false), ("y", false)]);
 
-            grid_duplicate_lines(&mut *dst, 0, &*src, 1, 4);
-            assert_eq!(line_texts(dst), "bbw ccc");
-            grid_duplicate_lines(&mut *dst, 1, &*src, 3, 5);
-            assert_eq!(line_texts(dst), "bbw d");
-            grid_duplicate_lines(&mut *dst, 0, &*src, 3, 2);
-            assert_eq!(line_texts(dst), "d d");
-            assert_eq!(line_texts(src), "a bbw ccc d");
-            grid_destroy(dst);
-            grid_destroy(src);
-        }
+        grid_duplicate_lines(&mut dst, 0, &src, 1, 4);
+        assert_eq!(line_texts(&mut dst), "bbw ccc");
+        grid_duplicate_lines(&mut dst, 1, &src, 3, 5);
+        assert_eq!(line_texts(&mut dst), "bbw d");
+        grid_duplicate_lines(&mut dst, 0, &src, 3, 2);
+        assert_eq!(line_texts(&mut dst), "d d");
+        assert_eq!(line_texts(&mut src), "a bbw ccc d");
+        grid_destroy(dst);
+        grid_destroy(src);
     }
 
     /// The text of line `py` of the grid from `grid_string_cells`. `last` keeps the state of the
     /// last cell between lines, as capture-pane does.
-    unsafe fn string_cells(
-        gd: *mut grid,
+    fn string_cells(
+        gd: &grid,
         py: u32,
         flags: grid_string_flags,
         last: &mut Option<grid_cell>,
         links: Option<HyperlinksId>,
     ) -> Vec<u8> {
-        // SAFETY: the caller gives a valid grid.
-        unsafe { grid_string_cells(&*gd, 0, py, (*gd).sx, last, flags, links) }
+        grid_string_cells(gd, 0, py, gd.sx, last, flags, links)
     }
 
     /// Set the cell at `px` to the default cell with the character `ch`, changed by `edit`.
-    unsafe fn put(gd: *mut grid, px: u32, py: u32, ch: u8, edit: impl FnOnce(&mut grid_cell)) {
-        // SAFETY: the caller gives a valid grid and a cell inside it.
-        unsafe {
-            let mut gc = GRID_DEFAULT_CELL;
-            utf8_set(&mut gc.data, ch);
-            edit(&mut gc);
-            grid_set_cell(&mut *gd, px, py, &gc);
-        }
+    fn put(gd: &mut grid, px: u32, py: u32, ch: u8, edit: impl FnOnce(&mut grid_cell)) {
+        let mut gc = GRID_DEFAULT_CELL;
+        utf8_set(&mut gc.data, ch);
+        edit(&mut gc);
+        grid_set_cell(gd, px, py, &gc);
     }
 
     /// The text of a line has the codes for the changes between its cells: attributes, the
@@ -2536,64 +2470,69 @@ mod tests {
     /// line.
     #[test]
     fn string_cells_write_the_codes_between_cells() {
-        // SAFETY: the grid is made and destroyed here; the cells are inside its lines.
-        unsafe {
-            let gd = grid_create(12, 4, 0);
-            let seq = grid_string_flags::GRID_STRING_WITH_SEQUENCES;
-            let esc = seq | grid_string_flags::GRID_STRING_ESCAPE_SEQUENCES;
-            let rgb = COLOUR_FLAG_RGB | 0x102030;
+        let mut gd = grid_create(12, 4, 0);
+        let seq = grid_string_flags::GRID_STRING_WITH_SEQUENCES;
+        let esc = seq | grid_string_flags::GRID_STRING_ESCAPE_SEQUENCES;
+        let rgb = COLOUR_FLAG_RGB | 0x102030;
 
-            put(gd, 0, 0, b'a', |_| {});
-            put(gd, 1, 0, b'b', |gc| {
-                gc.attr = grid_attr::GRID_ATTR_BRIGHT | grid_attr::GRID_ATTR_ITALICS;
-                gc.fg = 1;
-            });
-            put(gd, 2, 0, b'c', |gc| {
-                gc.fg = 91;
-                gc.bg = 92;
-            });
-            put(gd, 3, 0, b'd', |gc| {
-                gc.fg = 200 | COLOUR_FLAG_256;
-                gc.bg = rgb;
-            });
-            put(gd, 4, 0, b'e', |gc| {
-                gc.fg = rgb;
-                gc.bg = 3 | COLOUR_FLAG_256;
-                gc.us = 33 | COLOUR_FLAG_256;
-            });
-            put(gd, 5, 0, b'f', |gc| gc.us = rgb);
-            put(gd, 6, 0, b'g', |_| {});
-            put(gd, 7, 0, b'h', |gc| gc.attr = grid_attr::GRID_ATTR_CHARSET);
-            put(gd, 8, 0, b'i', |_| {});
-            let mut last = None;
-            let got = string_cells(gd, 0, seq, &mut last, None);
-            assert_eq!(
-                got,
-                b"a\x1b[1;3m\x1b[31mb\x1b[0m\x1b[91m\x1b[102mc\
-                  \x1b[38;5;200m\x1b[48;2;16;32;48md\
-                  \x1b[38;2;16;32;48m\x1b[48;5;3m\x1b[58;5;33me\
-                  \x1b[39m\x1b[49m\x1b[58;2;16;32;48mf\x1b[0mg\x0eh\x0fi"
-            );
+        put(&mut gd, 0, 0, b'a', |_| {});
+        put(&mut gd, 1, 0, b'b', |gc| {
+            gc.attr = grid_attr::GRID_ATTR_BRIGHT | grid_attr::GRID_ATTR_ITALICS;
+            gc.fg = 1;
+        });
+        put(&mut gd, 2, 0, b'c', |gc| {
+            gc.fg = 91;
+            gc.bg = 92;
+        });
+        put(&mut gd, 3, 0, b'd', |gc| {
+            gc.fg = 200 | COLOUR_FLAG_256;
+            gc.bg = rgb;
+        });
+        put(&mut gd, 4, 0, b'e', |gc| {
+            gc.fg = rgb;
+            gc.bg = 3 | COLOUR_FLAG_256;
+            gc.us = 33 | COLOUR_FLAG_256;
+        });
+        put(&mut gd, 5, 0, b'f', |gc| gc.us = rgb);
+        put(&mut gd, 6, 0, b'g', |_| {});
+        put(&mut gd, 7, 0, b'h', |gc| {
+            gc.attr = grid_attr::GRID_ATTR_CHARSET;
+        });
+        put(&mut gd, 8, 0, b'i', |_| {});
+        let mut last = None;
+        let got = string_cells(&gd, 0, seq, &mut last, None);
+        assert_eq!(
+            got,
+            b"a\x1b[1;3m\x1b[31mb\x1b[0m\x1b[91m\x1b[102mc\
+              \x1b[38;5;200m\x1b[48;2;16;32;48md\
+              \x1b[38;2;16;32;48m\x1b[48;5;3m\x1b[58;5;33me\
+              \x1b[39m\x1b[49m\x1b[58;2;16;32;48mf\x1b[0mg\x0eh\x0fi"
+        );
 
-            // Without the flag there are no codes.
-            let got = string_cells(gd, 0, grid_string_flags::empty(), &mut last, None);
-            assert_eq!(got, b"abcdefghi");
+        // Without the flag there are no codes.
+        let got = string_cells(&gd, 0, grid_string_flags::empty(), &mut last, None);
+        assert_eq!(got, b"abcdefghi");
 
-            // The codes as text, and a backslash that is doubled.
-            put(gd, 0, 1, b'x', |gc| gc.attr = grid_attr::GRID_ATTR_BRIGHT);
-            put(gd, 1, 1, b'\\', |gc| gc.attr = grid_attr::GRID_ATTR_BRIGHT);
-            put(gd, 2, 1, b'y', |_| {});
-            let got = string_cells(gd, 1, esc, &mut None, None);
-            assert_eq!(got, b"\\033[1mx\\\\\\033[0my");
+        // The codes as text, and a backslash that is doubled.
+        put(&mut gd, 0, 1, b'x', |gc| {
+            gc.attr = grid_attr::GRID_ATTR_BRIGHT;
+        });
+        put(&mut gd, 1, 1, b'\\', |gc| {
+            gc.attr = grid_attr::GRID_ATTR_BRIGHT;
+        });
+        put(&mut gd, 2, 1, b'y', |_| {});
+        let got = string_cells(&gd, 1, esc, &mut None, None);
+        assert_eq!(got, b"\\033[1mx\\\\\\033[0my");
 
-            // The state of the last cell goes on to the next call: a cell with the same
-            // attributes as the last one has no code.
-            put(gd, 0, 2, b'p', |gc| gc.attr = grid_attr::GRID_ATTR_BRIGHT);
-            let mut last = None;
-            assert_eq!(string_cells(gd, 2, seq, &mut last, None), b"\x1b[1mp");
-            assert_eq!(string_cells(gd, 2, seq, &mut last, None), b"p");
-            grid_destroy(gd);
-        }
+        // The state of the last cell goes on to the next call: a cell with the same
+        // attributes as the last one has no code.
+        put(&mut gd, 0, 2, b'p', |gc| {
+            gc.attr = grid_attr::GRID_ATTR_BRIGHT;
+        });
+        let mut last = None;
+        assert_eq!(string_cells(&gd, 2, seq, &mut last, None), b"\x1b[1mp");
+        assert_eq!(string_cells(&gd, 2, seq, &mut last, None), b"p");
+        grid_destroy(gd);
     }
 
     /// A tab is a tab character, the padding cells after a wide character are not in the text, the
@@ -2601,37 +2540,34 @@ mod tests {
     /// for trim cuts the spaces at the end.
     #[test]
     fn string_cells_end_where_the_flags_say() {
-        // SAFETY: the grid is made and destroyed here; the cells are inside its lines.
-        unsafe {
-            let gd = grid_create(12, 2, 0);
-            let none = grid_string_flags::empty();
-            let mut last = None;
+        let mut gd = grid_create(12, 2, 0);
+        let none = grid_string_flags::empty();
+        let mut last = None;
 
-            let mut tab = GRID_DEFAULT_CELL;
-            grid_set_tab(&mut tab, 4);
-            grid_set_cell(&mut *gd, 0, 0, &tab);
-            for px in 1..4 {
-                grid_set_padding(&mut *gd, px, 0, 8);
-            }
-            put(gd, 4, 0, b'q', |_| {});
-            assert_eq!(string_cells(gd, 0, none, &mut last, None), b"\tq");
-
-            put(gd, 0, 1, b'a', |_| {});
-            put(gd, 1, 1, b'b', |_| {});
-            put(gd, 2, 1, b' ', |_| {});
-            put(gd, 3, 1, b' ', |_| {});
-            // The line grew to 6 cells when the cells were set: two are not in use.
-            assert_eq!(grid_get_line(&mut *gd, 1).cellsize, 6);
-            let (used, empty) = (none, grid_string_flags::GRID_STRING_EMPTY_CELLS);
-            let trim = grid_string_flags::GRID_STRING_TRIM_SPACES;
-            assert_eq!(string_cells(gd, 1, used, &mut last, None), b"ab  ");
-            assert_eq!(string_cells(gd, 1, empty, &mut last, None), b"ab    ");
-            assert_eq!(string_cells(gd, 1, empty | trim, &mut last, None), b"ab");
-            assert_eq!(string_cells(gd, 1, used | trim, &mut last, None), b"ab");
-            // A line that is not in the grid has no text.
-            assert_eq!(string_cells(gd, 2, used, &mut last, None), b"");
-            grid_destroy(gd);
+        let mut tab = GRID_DEFAULT_CELL;
+        grid_set_tab(&mut tab, 4);
+        grid_set_cell(&mut gd, 0, 0, &tab);
+        for px in 1..4 {
+            grid_set_padding(&mut gd, px, 0, 8);
         }
+        put(&mut gd, 4, 0, b'q', |_| {});
+        assert_eq!(string_cells(&gd, 0, none, &mut last, None), b"\tq");
+
+        put(&mut gd, 0, 1, b'a', |_| {});
+        put(&mut gd, 1, 1, b'b', |_| {});
+        put(&mut gd, 2, 1, b' ', |_| {});
+        put(&mut gd, 3, 1, b' ', |_| {});
+        // The line grew to 6 cells when the cells were set: two are not in use.
+        assert_eq!(grid_get_line(&mut gd, 1).cellsize, 6);
+        let (used, empty) = (none, grid_string_flags::GRID_STRING_EMPTY_CELLS);
+        let trim = grid_string_flags::GRID_STRING_TRIM_SPACES;
+        assert_eq!(string_cells(&gd, 1, used, &mut last, None), b"ab  ");
+        assert_eq!(string_cells(&gd, 1, empty, &mut last, None), b"ab    ");
+        assert_eq!(string_cells(&gd, 1, empty | trim, &mut last, None), b"ab");
+        assert_eq!(string_cells(&gd, 1, used | trim, &mut last, None), b"ab");
+        // A line that is not in the grid has no text.
+        assert_eq!(string_cells(&gd, 2, used, &mut last, None), b"");
+        grid_destroy(gd);
     }
 
     /// A hyperlink is opened with its ID and URI before the cell that starts it, and closed before
@@ -2639,68 +2575,63 @@ mod tests {
     /// last cell again (the code buffer is not cleared), and a code is cut at 8191 bytes.
     #[test]
     fn string_cells_open_and_close_hyperlinks() {
-        // SAFETY: the grid and the set of links are made and freed here; the cells are inside the
-        // lines of the grid. The screen is all zero bytes, which is a screen with no links.
-        unsafe {
-            let gd = grid_create(12, 6, 0);
-            let mut s: screen = zeroed();
-            let hl = hyperlinks_init();
-            s.hyperlinks = Some(hl);
-            let seq = grid_string_flags::GRID_STRING_WITH_SEQUENCES;
-            let a = hyperlinks_put(hl, b"http://a", Some(b"idA"));
-            let b = hyperlinks_put(hl, b"http://b", None);
+        let mut gd = grid_create(12, 6, 0);
+        let hl = hyperlinks_init();
+        let links = Some(hl);
+        let seq = grid_string_flags::GRID_STRING_WITH_SEQUENCES;
+        let a = hyperlinks_put(hl, b"http://a", Some(b"idA"));
+        let b = hyperlinks_put(hl, b"http://b", None);
 
-            // The last cell starts the link: the line ends with its code and the closing code.
-            put(gd, 0, 0, b'x', |_| {});
-            put(gd, 1, 0, b'y', |gc| gc.link = a);
-            let got = string_cells(gd, 0, seq, &mut None, s.hyperlinks);
-            assert_eq!(
-                got,
-                b"x\x1b]8;id=idA;http://a\x1b\\y\x1b]8;id=idA;http://a\x1b\\\x1b]8;;\x1b\\"
-            );
+        // The last cell starts the link: the line ends with its code and the closing code.
+        put(&mut gd, 0, 0, b'x', |_| {});
+        put(&mut gd, 1, 0, b'y', |gc| gc.link = a);
+        let got = string_cells(&gd, 0, seq, &mut None, links);
+        assert_eq!(
+            got,
+            b"x\x1b]8;id=idA;http://a\x1b\\y\x1b]8;id=idA;http://a\x1b\\\x1b]8;;\x1b\\"
+        );
 
-            // A link, another link with no ID, then a cell with no link: the link is closed
-            // before it, and there is no code after the last cell.
-            put(gd, 0, 1, b'p', |gc| gc.link = a);
-            put(gd, 1, 1, b'q', |gc| gc.link = b);
-            put(gd, 2, 1, b'r', |_| {});
-            let got = string_cells(gd, 1, seq, &mut None, s.hyperlinks);
-            assert_eq!(
-                got,
-                b"\x1b]8;id=idA;http://a\x1b\\p\x1b]8;;http://b\x1b\\q\x1b]8;;\x1b\\r"
-            );
+        // A link, another link with no ID, then a cell with no link: the link is closed
+        // before it, and there is no code after the last cell.
+        put(&mut gd, 0, 1, b'p', |gc| gc.link = a);
+        put(&mut gd, 1, 1, b'q', |gc| gc.link = b);
+        put(&mut gd, 2, 1, b'r', |_| {});
+        let got = string_cells(&gd, 1, seq, &mut None, links);
+        assert_eq!(
+            got,
+            b"\x1b]8;id=idA;http://a\x1b\\p\x1b]8;;http://b\x1b\\q\x1b]8;;\x1b\\r"
+        );
 
-            // The codes as text.
-            let esc = seq | grid_string_flags::GRID_STRING_ESCAPE_SEQUENCES;
-            let got = string_cells(gd, 1, esc, &mut None, s.hyperlinks);
-            assert_eq!(
-                got,
-                b"\\033]8;id=idA;http://a\\033\\\\p\\033]8;;http://b\\033\\\\q\
-                  \\033]8;;\\033\\\\r"
-            );
+        // The codes as text.
+        let esc = seq | grid_string_flags::GRID_STRING_ESCAPE_SEQUENCES;
+        let got = string_cells(&gd, 1, esc, &mut None, links);
+        assert_eq!(
+            got,
+            b"\\033]8;id=idA;http://a\\033\\\\p\\033]8;;http://b\\033\\\\q\
+              \\033]8;;\\033\\\\r"
+        );
 
-            // The links are not looked for in a screen that is not given.
-            let got = string_cells(gd, 1, seq, &mut None, None);
-            assert_eq!(got, b"pqr");
+        // The links are not looked for in a screen that has no set of links.
+        let got = string_cells(&gd, 1, seq, &mut None, None);
+        assert_eq!(got, b"pqr");
 
-            // An ID of 8170 bytes: the code of the cell with its attribute and colour is cut at
-            // 8191 bytes, and so is the closing code that is added to it after the last cell.
-            let long = hyperlinks_put(hl, b"u", Some(&[b'k'; 8170]));
-            put(gd, 0, 2, b'a', |_| {});
-            put(gd, 1, 2, b'b', |gc| {
-                gc.attr = grid_attr::GRID_ATTR_BRIGHT;
-                gc.fg = COLOUR_FLAG_RGB | 0x010203;
-                gc.link = long;
-            });
-            let got = string_cells(gd, 2, seq, &mut None, s.hyperlinks);
-            assert_eq!(got.len(), 1 + 8191 + 1 + 8191);
-            assert_eq!(&got[1..4], b"\x1b[1");
-            assert_eq!(got[1 + 8191], b'b');
-            assert_eq!(got[2 + 8191..], got[1..1 + 8191]);
-            assert_eq!(got[1 + 8191 - 3..1 + 8191], *b"kkk");
+        // An ID of 8170 bytes: the code of the cell with its attribute and colour is cut at
+        // 8191 bytes, and so is the closing code that is added to it after the last cell.
+        let long = hyperlinks_put(hl, b"u", Some(&[b'k'; 8170]));
+        put(&mut gd, 0, 2, b'a', |_| {});
+        put(&mut gd, 1, 2, b'b', |gc| {
+            gc.attr = grid_attr::GRID_ATTR_BRIGHT;
+            gc.fg = COLOUR_FLAG_RGB | 0x010203;
+            gc.link = long;
+        });
+        let got = string_cells(&gd, 2, seq, &mut None, links);
+        assert_eq!(got.len(), 1 + 8191 + 1 + 8191);
+        assert_eq!(&got[1..4], b"\x1b[1");
+        assert_eq!(got[1 + 8191], b'b');
+        assert_eq!(got[2 + 8191..], got[1..1 + 8191]);
+        assert_eq!(got[1 + 8191 - 3..1 + 8191], *b"kkk");
 
-            hyperlinks_free(hl);
-            grid_destroy(gd);
-        }
+        hyperlinks_free(hl);
+        grid_destroy(gd);
     }
 }

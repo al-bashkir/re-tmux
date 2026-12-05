@@ -242,45 +242,39 @@ mod tests {
 
     /// A grid of 6 lines. Line `y` has the character `b'a' + y`, and the lines in `wrapped` have
     /// the wrapped flag.
-    unsafe fn grid_with_lines(wrapped: &[u32]) -> *mut grid {
-        // SAFETY: the caller destroys the grid; every line used is inside the 6 lines.
-        unsafe {
-            let gd = grid_create(10, 6, 0);
-            let mut gc = GRID_DEFAULT_CELL;
-            for y in 0..6 {
-                utf8_set(&mut gc.data, b'a' + y as u8);
-                grid_set_cell(&mut *gd, 0, y, &gc);
-            }
-            for &y in wrapped {
-                grid_get_line(&mut *gd, y).flags |= grid_line_flag::WRAPPED;
-            }
-            gd
+    fn grid_with_lines(wrapped: &[u32]) -> Box<grid> {
+        let mut gd = grid_create(10, 6, 0);
+        let mut gc = GRID_DEFAULT_CELL;
+        for y in 0..6 {
+            utf8_set(&mut gc.data, b'a' + y as u8);
+            grid_set_cell(&mut gd, 0, y, &gc);
         }
+        for &y in wrapped {
+            grid_get_line(&mut gd, y).flags |= grid_line_flag::WRAPPED;
+        }
+        gd
     }
 
     /// The first character of each line ('.' for an empty line) and the lines that have the
     /// wrapped flag.
-    unsafe fn lines_and_flags(gd: *mut grid) -> (String, Vec<u32>) {
-        // SAFETY: as `grid_with_lines`.
-        unsafe {
-            let mut text = String::new();
-            let mut flags = Vec::new();
-            for y in 0..6 {
-                let gc = grid_get_cell(&*gd, 0, y);
-                text.push(if gc.data.size == 0 || gc.data.data[0] == b' ' {
-                    '.'
-                } else {
-                    gc.data.data[0] as char
-                });
-                if grid_get_line(&mut *gd, y)
-                    .flags
-                    .intersects(grid_line_flag::WRAPPED)
-                {
-                    flags.push(y);
-                }
+    fn lines_and_flags(gd: &mut grid) -> (String, Vec<u32>) {
+        let mut text = String::new();
+        let mut flags = Vec::new();
+        for y in 0..6 {
+            let gc = grid_get_cell(gd, 0, y);
+            text.push(if gc.data.size == 0 || gc.data.data[0] == b' ' {
+                '.'
+            } else {
+                gc.data.data[0] as char
+            });
+            if grid_get_line(gd, y)
+                .flags
+                .intersects(grid_line_flag::WRAPPED)
+            {
+                flags.push(y);
             }
-            (text, flags)
         }
+        (text, flags)
     }
 
     /// As C: the count of lines to clear, `ny - ny2`, wraps in `u_int` when ny < ny2. No line is
@@ -290,17 +284,17 @@ mod tests {
         // SAFETY: the grid is created and destroyed here.
         unsafe {
             // Lines 2 and 3 are one wrapped line. A region of lines 0-4 gets one line at 0.
-            let gd = grid_with_lines(&[2]);
-            grid_view_insert_lines_region(gd, 4, 0, 1, 8);
+            let mut gd = grid_with_lines(&[2]);
+            grid_view_insert_lines_region(&raw mut *gd, 4, 0, 1, 8);
             // The lines 0-3 moved to 1-4; the line 0 is empty. The flag moved with line 2 to
             // line 3, and it is cleared there.
-            assert_eq!(lines_and_flags(gd), (".abcdf".to_string(), vec![]));
+            assert_eq!(lines_and_flags(&mut gd), (".abcdf".to_string(), vec![]));
             grid_destroy(gd);
 
             // The flag of a line that is not next to the cleared range stays.
-            let gd = grid_with_lines(&[1]);
-            grid_view_insert_lines_region(gd, 4, 0, 1, 8);
-            assert_eq!(lines_and_flags(gd), (".abcdf".to_string(), vec![2]));
+            let mut gd = grid_with_lines(&[1]);
+            grid_view_insert_lines_region(&raw mut *gd, 4, 0, 1, 8);
+            assert_eq!(lines_and_flags(&mut gd), (".abcdf".to_string(), vec![2]));
             grid_destroy(gd);
         }
     }
@@ -311,14 +305,14 @@ mod tests {
         // SAFETY: the grid is created and destroyed here.
         unsafe {
             // Line 4 is wrapped. A region of lines 0-4 loses its line 0: line 4 moves to 3.
-            let gd = grid_with_lines(&[4]);
-            grid_view_delete_lines_region(gd, 4, 0, 1, 8);
-            assert_eq!(lines_and_flags(gd), ("bcde.f".to_string(), vec![]));
+            let mut gd = grid_with_lines(&[4]);
+            grid_view_delete_lines_region(&raw mut *gd, 4, 0, 1, 8);
+            assert_eq!(lines_and_flags(&mut gd), ("bcde.f".to_string(), vec![]));
             grid_destroy(gd);
 
-            let gd = grid_with_lines(&[2]);
-            grid_view_delete_lines_region(gd, 4, 0, 1, 8);
-            assert_eq!(lines_and_flags(gd), ("bcde.f".to_string(), vec![1]));
+            let mut gd = grid_with_lines(&[2]);
+            grid_view_delete_lines_region(&raw mut *gd, 4, 0, 1, 8);
+            assert_eq!(lines_and_flags(&mut gd), ("bcde.f".to_string(), vec![1]));
             grid_destroy(gd);
         }
     }
@@ -329,17 +323,17 @@ mod tests {
     fn view_cells_are_read_below_the_history() {
         // SAFETY: the grid is created and destroyed here.
         unsafe {
-            let gd = grid_with_lines(&[]);
-            grid_scroll_history(&mut *gd, 8);
-            grid_scroll_history(&mut *gd, 8);
+            let mut gd = grid_with_lines(&[]);
+            grid_scroll_history(&mut gd, 8);
+            grid_scroll_history(&mut gd, 8);
             let mut gc = GRID_DEFAULT_CELL;
 
             for (py, ch) in [(0, b'c'), (3, b'f'), (4, b' ')] {
-                grid_view_get_cell(gd, 0, py, &mut gc);
+                grid_view_get_cell(&raw mut *gd, 0, py, &mut gc);
                 assert_eq!(gc.data.data[0], ch, "line {py}");
             }
             utf8_set(&mut gc.data, b'z');
-            grid_view_get_cell(gd, 7, 0, &mut gc);
+            grid_view_get_cell(&raw mut *gd, 7, 0, &mut gc);
             assert!(grid_cells_equal(&gc, &GRID_DEFAULT_CELL));
             grid_destroy(gd);
         }
@@ -351,9 +345,9 @@ mod tests {
         // SAFETY: the grid is created and destroyed here.
         unsafe {
             // ny = 3, ny2 = 2: the lines 0 and 1 move to 3 and 4, and one line is cleared at 2.
-            let gd = grid_with_lines(&[]);
-            grid_view_insert_lines_region(gd, 4, 0, 3, 8);
-            assert_eq!(lines_and_flags(gd), ("...abf".to_string(), vec![]));
+            let mut gd = grid_with_lines(&[]);
+            grid_view_insert_lines_region(&raw mut *gd, 4, 0, 3, 8);
+            assert_eq!(lines_and_flags(&mut gd), ("...abf".to_string(), vec![]));
             grid_destroy(gd);
         }
     }

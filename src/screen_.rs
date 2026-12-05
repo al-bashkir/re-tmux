@@ -64,31 +64,34 @@ pub unsafe fn screen_free_titles(s: *mut screen) {
 
 /// The grid of a screen (adapter for code that holds a raw pointer to a screen: the grid is
 /// reached through this function, so that the way the screen holds it can change in one place).
+/// The pointer is null for a screen that has no grid. The grid is in a Box, so it does not move
+/// until the screen is freed or initialised again.
 ///
 /// # Safety
-/// `s` points to a screen that is initialised and not freed.
+/// `s` points to a screen that is valid.
 pub unsafe fn screen_grid(s: *const screen) -> *mut grid {
-    // SAFETY: the caller keeps `s` valid, as the contract says.
-    unsafe { (*s).grid }
+    // SAFETY: an `Option<Box<grid>>` is a pointer that is null for `None`. The value is read as a
+    // pointer, so no reference to the grid is made (a write through the result is not a write
+    // through a shared reference).
+    unsafe { (&raw const (*s).grid).cast::<*mut grid>().read() }
 }
 
 impl screen {
-    /// The grid of the screen.
+    /// The grid of the screen. This panics if the screen has no grid (it is not initialised).
     ///
     /// # Safety
-    /// The screen is initialised and not freed, and no other pointer writes to the grid while the
-    /// reference lives.
+    /// The screen is not freed, and no other pointer writes to the grid while the reference lives.
     pub unsafe fn grid(&self) -> &grid {
-        // SAFETY: the caller keeps the grid valid and not written, as the contract says.
-        unsafe { &*self.grid }
+        self.grid.as_deref().expect("screen not initialised")
     }
 }
 
 /// Create a new screen.
 pub unsafe fn screen_init(s: *mut screen, sx: u32, sy: u32, hlimit: u32) {
     unsafe {
-        (*s).grid = grid_create(sx, sy, hlimit);
-        (*s).saved_grid = null_mut();
+        // s may be uninitialised (popup_draw_cb): write, do not drop the old values.
+        std::ptr::write(&raw mut (*s).grid, Some(grid_create(sx, sy, hlimit)));
+        std::ptr::write(&raw mut (*s).saved_grid, None);
 
         (*s).title = xstrdup_(c"").as_ptr();
         (*s).titles = null_mut();
@@ -119,16 +122,19 @@ pub unsafe fn screen_init(s: *mut screen, sx: u32, sy: u32, hlimit: u32) {
 }
 
 /// Move the value of a screen out, to compare it with the screen after `screen_init` (C: a
-/// struct copy). The copy owns the tab stops and `s` has none: `screen_init` writes `s` with no
-/// drop, so a reference that `s` kept would never be released. Free the copy with `screen_free`.
+/// struct copy). The result owns the grids and the tab stops, and `s` is a screen of zero bytes
+/// (a screen with no grid): `screen_init` writes `s` with no drop, so an owner that `s` kept would
+/// never be released. Free the result with `screen_free`.
 ///
 /// # Safety
 /// `s` is a valid pointer to an initialised screen.
 pub unsafe fn screen_take(s: *mut screen) -> screen {
-    // SAFETY: as the caller says.
+    // SAFETY: as the caller says; all zero bytes are a valid screen (see `screen`). The read moves
+    // the owners out and the write puts a screen with none in their place, so nothing is owned
+    // twice. (`mem::replace` with a zero value is denied by clippy.)
     unsafe {
-        let old = (*s).clone();
-        (*s).tabs = None;
+        let old = std::ptr::read(s);
+        std::ptr::write(s, zeroed());
         old
     }
 }
@@ -157,8 +163,8 @@ pub unsafe fn screen_reinit(s: *mut screen) {
 
         screen_reset_tabs(s);
 
-        let (hsize, sy) = ((*(*s).grid).hsize, (*(*s).grid).sy);
-        grid_clear_lines(&mut *(*s).grid, hsize, sy, 8);
+        let (hsize, sy) = ((*screen_grid(s)).hsize, (*screen_grid(s)).sy);
+        grid_clear_lines(&mut *screen_grid(s), hsize, sy, 8);
 
         screen_clear_selection(s);
         screen_free_titles(s);
@@ -193,10 +199,13 @@ pub unsafe fn screen_free(s: *mut screen) {
             screen_write_free_list(s);
         }
 
-        if SCREEN_IS_ALTERNATE(s) {
-            grid_destroy((*s).saved_grid);
+        // Take the grids, so that a second free has nothing to free.
+        if let Some(saved) = (*s).saved_grid.take() {
+            grid_destroy(saved);
         }
-        grid_destroy((*s).grid);
+        if let Some(gd) = (*s).grid.take() {
+            grid_destroy(gd);
+        }
 
         if let Some(hl) = (*s).hyperlinks {
             hyperlinks_free(hl);
@@ -389,7 +398,7 @@ pub unsafe fn screen_resize_cursor(
     let __func__ = "screen_resize_cursor";
     unsafe {
         let mut cx = (*s).cx;
-        let mut cy = (*(*s).grid).hsize + (*s).cy;
+        let mut cy = (*screen_grid(s)).hsize + (*s).cy;
 
         if !(*s).write_list.is_null() {
             screen_write_free_list(s);
@@ -412,7 +421,7 @@ pub unsafe fn screen_resize_cursor(
         let sy = if sy < 1 { 1 } else { sy };
 
         if sx != screen_size_x(s) {
-            (*(*s).grid).sx = sx;
+            (*screen_grid(s)).sx = sx;
             screen_reset_tabs(s);
         } else {
             reflow = 0;
@@ -429,9 +438,9 @@ pub unsafe fn screen_resize_cursor(
             screen_reflow(s, sx, &mut cx, &mut cy, cursor);
         }
 
-        if cy >= (*(*s).grid).hsize {
+        if cy >= (*screen_grid(s)).hsize {
             (*s).cx = cx;
-            (*s).cy = cy - (*(*s).grid).hsize;
+            (*s).cy = cy - (*screen_grid(s)).hsize;
         } else {
             (*s).cx = 0;
             (*s).cy = 0;
@@ -462,7 +471,7 @@ pub unsafe fn screen_resize(s: *mut screen, sx: u32, sy: u32, reflow: i32) {
 /// Resize screen vertically.
 unsafe fn screen_resize_y(s: *mut screen, sy: u32, eat_empty: i32, cy: *mut u32) {
     unsafe {
-        let gd = (*s).grid;
+        let gd = screen_grid(s);
 
         if sy == 0 {
             fatalx("zero size");
@@ -767,7 +776,7 @@ unsafe fn screen_reflow(s: *mut screen, new_x: u32, cx: *mut u32, cy: *mut u32, 
         let mut wy: u32 = 0;
 
         if cursor != 0 {
-            (wx, wy) = grid_wrap_position(&*(*s).grid, *cx, *cy);
+            (wx, wy) = grid_wrap_position(&*screen_grid(s), *cx, *cy);
             log_debug!(
                 "{}: cursor {},{} is {},{}",
                 "screen_reflow",
@@ -778,14 +787,14 @@ unsafe fn screen_reflow(s: *mut screen, new_x: u32, cx: *mut u32, cy: *mut u32, 
             );
         }
 
-        grid_reflow(&mut *(*s).grid, new_x);
+        grid_reflow(&mut *screen_grid(s), new_x);
 
         if cursor != 0 {
-            (*cx, *cy) = grid_unwrap_position(&*(*s).grid, wx, wy);
+            (*cx, *cy) = grid_unwrap_position(&*screen_grid(s), wx, wy);
             log_debug!("{}: new cursor is {},{}", "screen_reflow", *cx, *cy);
         } else {
             *cx = 0;
-            *cy = (*(*s).grid).hsize;
+            *cy = (*screen_grid(s)).hsize;
         }
     }
 }
@@ -800,9 +809,10 @@ pub unsafe fn screen_alternate_on(s: *mut screen, gc: *mut grid_cell, cursor: i3
         let sx = screen_size_x(s);
         let sy = screen_size_y(s);
 
-        (*s).saved_grid = grid_create(sx, sy, 0);
+        let mut saved = grid_create(sx, sy, 0);
         let hsize = screen_hsize(s);
-        grid_duplicate_lines(&mut *(*s).saved_grid, 0, &*(*s).grid, hsize, sy);
+        grid_duplicate_lines(&mut saved, 0, &*screen_grid(s), hsize, sy);
+        (*s).saved_grid = Some(saved);
         if cursor != 0 {
             (*s).saved_cx = (*s).cx;
             (*s).saved_cy = (*s).cy;
@@ -817,10 +827,10 @@ pub unsafe fn screen_alternate_on(s: *mut screen, gc: *mut grid_cell, cursor: i3
             }
         }
 
-        grid_view_clear((*s).grid, 0, 0, sx, sy, 8);
+        grid_view_clear(screen_grid(s), 0, 0, sx, sy, 8);
 
-        (*s).saved_flags = (*(*s).grid).flags;
-        (*(*s).grid).flags &= !GRID_HISTORY;
+        (*s).saved_flags = (*screen_grid(s)).flags;
+        (*screen_grid(s)).flags &= !GRID_HISTORY;
 
         true
     }
@@ -834,8 +844,9 @@ pub unsafe fn screen_alternate_off(s: *mut screen, gc: *mut grid_cell, cursor: i
 
         // If the current size is different, temporarily resize to the old size
         // before copying back.
-        if SCREEN_IS_ALTERNATE(s) {
-            screen_resize(s, (*(*s).saved_grid).sx, (*(*s).saved_grid).sy, 0);
+        if let Some(saved) = (*s).saved_grid.as_deref() {
+            let (saved_sx, saved_sy) = (saved.sx, saved.sy);
+            screen_resize(s, saved_sx, saved_sy, 0);
         }
 
         // Restore the cursor position and cell. This happens even if not
@@ -860,18 +871,23 @@ pub unsafe fn screen_alternate_off(s: *mut screen, gc: *mut grid_cell, cursor: i
         }
 
         // Restore the saved grid.
-        let (hsize, saved_sy) = (screen_hsize(s), (*(*s).saved_grid).sy);
-        grid_duplicate_lines(&mut *(*s).grid, hsize, &*(*s).saved_grid, 0, saved_sy);
+        let hsize = screen_hsize(s);
+        // The screen is in the alternate screen here, so it has a saved grid.
+        let Some(saved) = (*s).saved_grid.as_deref() else {
+            return false;
+        };
+        grid_duplicate_lines(&mut *screen_grid(s), hsize, saved, 0, saved.sy);
 
         // Turn history back on (so resize can use it) and then resize back to
         // the current size.
         if (*s).saved_flags & GRID_HISTORY != 0 {
-            (*(*s).grid).flags |= GRID_HISTORY;
+            (*screen_grid(s)).flags |= GRID_HISTORY;
         }
         screen_resize(s, sx, sy, 1);
 
-        grid_destroy((*s).saved_grid);
-        (*s).saved_grid = null_mut();
+        if let Some(saved) = (*s).saved_grid.take() {
+            grid_destroy(saved);
+        }
 
         #[cfg(feature = "sixel")]
         {
@@ -991,6 +1007,24 @@ pub unsafe fn screen_mode_to_string(mode: mode_flag) -> *const u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // After `screen_take` only the result holds the grids. A copy of the grid would cost time and
+    // the grid that `screen_init` then overwrites would never be freed.
+    #[test]
+    fn a_screen_taken_out_owns_the_same_grid() {
+        // SAFETY: all zero bytes are a screen (see `screen`); the grid is set here.
+        let mut s: screen = unsafe { std::mem::zeroed() };
+        s.grid = Some(grid_create(5, 2, 0));
+        s.saved_grid = Some(grid_create(5, 2, 0));
+        let grid: *const grid = s.grid.as_deref().unwrap();
+        let saved: *const grid = s.saved_grid.as_deref().unwrap();
+
+        // SAFETY: `s` is a screen.
+        let old = unsafe { screen_take(&raw mut s) };
+        assert!(s.grid.is_none() && s.saved_grid.is_none());
+        assert!(std::ptr::eq(old.grid.as_deref().unwrap(), grid));
+        assert!(std::ptr::eq(old.saved_grid.as_deref().unwrap(), saved));
+    }
 
     // After `screen_take` only the copy holds the tab stops. A clone that `screen_init` then
     // overwrites leaves a reference that nothing releases: one set of tab stops leaks.

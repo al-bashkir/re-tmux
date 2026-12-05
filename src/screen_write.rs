@@ -3525,11 +3525,11 @@ mod tests {
     unsafe fn line_screen(sx: u32, text: &[u8]) -> screen {
         unsafe {
             let mut s: screen = zeroed();
-            s.grid = grid_create(sx, 1, 0);
+            s.grid = Some(grid_create(sx, 1, 0));
             for (x, ch) in text.iter().enumerate() {
                 let mut gc: grid_cell = GRID_DEFAULT_CELL;
                 utf8_set(&mut gc.data, *ch);
-                grid_set_cell(&mut *s.grid, x as u32, 0, &gc);
+                grid_set_cell(&mut *screen_grid(&raw const s), x as u32, 0, &gc);
             }
             s
         }
@@ -3539,7 +3539,7 @@ mod tests {
     unsafe fn line_text(s: &screen, n: u32) -> Vec<u8> {
         unsafe {
             (0..n)
-                .map(|x| grid_get_cell(&*s.grid, x, 0).data.data[0])
+                .map(|x| grid_get_cell(&*screen_grid(s), x, 0).data.data[0])
                 .collect()
         }
     }
@@ -3554,10 +3554,8 @@ mod tests {
             let mut ctx: screen_write_ctx = zeroed();
             ctx.s = &raw mut d;
             screen_write_fast_copy(&raw mut ctx, &raw mut s, 0, 0, nx, 1);
-            let out = line_text(&d, 8);
-            grid_destroy(s.grid);
-            grid_destroy(d.grid);
-            out
+            // The grids of `s` and `d` are dropped with them.
+            line_text(&d, 8)
         }
     }
 

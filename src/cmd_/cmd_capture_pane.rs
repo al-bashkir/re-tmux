@@ -282,7 +282,11 @@ unsafe fn cmd_capture_pane_history(
 
         let sx = screen_size_x(&raw mut (*wp).base);
         if args_has(args, 'a') {
-            gd = (*wp).base.saved_grid;
+            gd = (*wp)
+                .base
+                .saved_grid
+                .as_deref_mut()
+                .map_or(null_mut(), |saved| saved as *mut grid);
             if gd.is_null() {
                 if !args_has(args, 'q') {
                     cmdq_error!(item, "no alternate screen");

@@ -1461,7 +1461,7 @@ pub unsafe fn format_cb_mouse_status_range(ft: *mut format_tree) -> format_table
 pub unsafe fn format_cb_alternate_on(ft: *mut format_tree) -> format_table_type {
     unsafe {
         if !(*ft).wp.is_null() {
-            if !(*(*ft).wp).base.saved_grid.is_null() {
+            if (*(*ft).wp).base.saved_grid.is_some() {
                 return "1".into();
             }
             return "0".into();
