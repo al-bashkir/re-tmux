@@ -65,10 +65,13 @@ struct Entry {
     session: SessionId,
     window: WindowId,
     pane: PaneId,
+    /// The name of the agent.
     name: Vec<u8>,
     state: AgentState,
-    /// `session:window.pane`.
-    label: Vec<u8>,
+    session_name: Vec<u8>,
+    window_name: Vec<u8>,
+    /// Where the agent works, as the last tick saw it.
+    place: Option<Place>,
 }
 
 /// The agents of the server: each pane once, by session name, window index and pane order.
@@ -83,25 +86,21 @@ fn agent_entries() -> Vec<Entry> {
                 let w = (*wl).window;
                 for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr)
                 {
-                    let Some((name, state)) = agent_get(PaneId((*wp).id)) else {
+                    let Some((name, state, place)) = agent_get(PaneId((*wp).id)) else {
                         continue;
                     };
-                    let mut index = 0;
-                    if !seen.insert((*wp).id) || window_pane_index(wp, &mut index) != 0 {
+                    if !seen.insert((*wp).id) {
                         continue;
                     }
-                    let label = [
-                        (*s).name.as_bytes(),
-                        format!(":{}.{}", (*wl).idx, index).as_bytes(),
-                    ]
-                    .concat();
                     entries.push(Entry {
                         session: SessionId((*s).id),
                         window: WindowId((*w).id),
                         pane: PaneId((*wp).id),
                         name,
                         state,
-                        label,
+                        session_name: (*s).name.as_bytes().to_vec(),
+                        window_name: cstr_bytes((*w).name).unwrap_or_default().to_vec(),
+                        place,
                     });
                 }
             }
@@ -180,6 +179,87 @@ fn fit(text: &[u8], max: usize) -> (String, usize) {
     (out, width)
 }
 
+/// The cell that shows a cut text.
+const ELLIPSIS: char = '…';
+
+/// `text` in `max` cells, and its width: whole when it fits, else its first cells and an ellipsis.
+fn ellipsize_end(text: &[u8], max: usize) -> (String, usize) {
+    let (all, width) = fit(text, usize::MAX);
+    if width <= max {
+        return (all, width);
+    }
+    if max == 0 {
+        return (String::new(), 0);
+    }
+    let (mut cut, width) = fit(text, max - 1);
+    cut.push(ELLIPSIS);
+    (cut, width + 1)
+}
+
+/// `text` in `max` cells, and its width: whole when it fits, else an ellipsis and its last cells.
+fn ellipsize_start(text: &[u8], max: usize) -> (String, usize) {
+    let (all, width) = fit(text, usize::MAX);
+    if width <= max {
+        return (all, width);
+    }
+    if max == 0 {
+        return (String::new(), 0);
+    }
+    let mut tail = Vec::new();
+    let mut width = 1;
+    for ch in all.chars().rev() {
+        let w = char_width(ch);
+        if width + w > max {
+            break;
+        }
+        width += w;
+        tail.push(ch);
+    }
+    tail.push(ELLIPSIS);
+    (tail.into_iter().rev().collect(), width)
+}
+
+/// Where the second text of a pair is cut.
+#[derive(Clone, Copy)]
+enum Cut {
+    End,
+    Start,
+}
+
+/// The delimiter between the two texts of a row.
+const DELIMITER: &str = " · ";
+/// The cells of the delimiter.
+const DELIMITER_CELLS: usize = 3;
+
+/// The texts `a · b` in `max` cells. The room that is left after the delimiter goes whole to the
+/// text that needs less than half of it, else half to each. The first text is cut at its end, the
+/// second as `cut` says. With less than 4 cells for the two texts, or without a second text, only
+/// the first shows.
+fn pair(a: &[u8], b: &[u8], max: usize, cut: Cut) -> (String, Option<String>) {
+    let (a_whole, a_width) = fit(a, usize::MAX);
+    let (b_whole, b_width) = fit(b, usize::MAX);
+    let room = max.saturating_sub(DELIMITER_CELLS);
+    if b_width == 0 || room < 4 {
+        return (ellipsize_end(a, max).0, None);
+    }
+    if a_width + b_width <= room {
+        return (a_whole, Some(b_whole));
+    }
+    let half = room / 2;
+    let (a_room, b_room) = if a_width <= half {
+        (a_width, room - a_width)
+    } else if b_width <= room - half {
+        (room - b_width, b_width)
+    } else {
+        (room - half, half)
+    };
+    let b_text = match cut {
+        Cut::End => ellipsize_end(b, b_room).0,
+        Cut::Start => ellipsize_start(b, b_room).0,
+    };
+    (ellipsize_end(a, a_room).0, Some(b_text))
+}
+
 /// Builds a row that is `cells` cells wide.
 struct RowBuilder {
     runs: Row,
@@ -204,13 +284,18 @@ impl RowBuilder {
     /// has the foreground of the mark, and so has a colour that is the background of the mark
     /// (else a dot would not show).
     fn push(&mut self, text: &[u8], fg: i32) {
+        self.push_attr(text, fg, 0);
+    }
+
+    /// Like `push`, with the attribute bits `attr`; a mark adds its own.
+    fn push_attr(&mut self, text: &[u8], fg: i32, attr: u16) {
         let (text, width) = fit(text, self.cells - self.width);
         if width != 0 {
             self.width += width;
             let (fg, bg, attr) = match self.mark {
-                Some(m) if fg == 8 || fg == m.bg => (m.fg, m.bg, m.attr),
-                Some(m) => (fg, m.bg, m.attr),
-                None => (fg, 8, 0),
+                Some(m) if fg == 8 || fg == m.bg => (m.fg, m.bg, m.attr | attr),
+                Some(m) => (fg, m.bg, m.attr | attr),
+                None => (fg, 8, attr),
             };
             self.runs.push(Run {
                 text,
@@ -258,10 +343,18 @@ fn title_row(cells: usize) -> Row {
     row.finish()
 }
 
-/// The two rows of an entry in `cells` cells: the dot, the name and the state at the right, then
-/// the label. A name that does not fit with the state is cut; when even a short name does not
-/// fit with the state, the state is left out. The dot has the colour `dot`. Both rows have the
-/// `mark` when the entry is the one of the current pane.
+/// The attribute bits of the session name: bold.
+const BOLD: u16 = grid_attr::GRID_ATTR_BRIGHT.bits();
+/// The attribute bits of the agent name: dim.
+const DIM: u16 = grid_attr::GRID_ATTR_DIM.bits();
+/// The state goes on the first row only if the names have at least this many cells with it.
+const MIN_NAME_CELLS: usize = 6;
+
+/// The two rows of an entry in `cells` cells. The first one has the dot, the session in bold, the
+/// agent dimmed and the state at the right; the second one has the window and the place (the
+/// branch, or the short path). A text that does not fit is cut with an ellipsis. When the names
+/// would have fewer than `MIN_NAME_CELLS` cells with the state, the state is left out. The dot has
+/// the colour `dot`. Both rows have the `mark` when the entry is the one of the current pane.
 fn entry_rows(
     entry: &Entry,
     cells: usize,
@@ -270,23 +363,42 @@ fn entry_rows(
     mark: Option<Mark>,
 ) -> [Row; 2] {
     let state = entry.state.as_str();
+    let (icon, icon_width) = fit("●".as_bytes(), usize::MAX);
 
     let mut top = RowBuilder::new(cells, selected, mark);
-    top.push("●".as_bytes(), dot);
+    top.push(icon.as_bytes(), dot);
     top.push(b" ", 8);
-    // The dot and a space before the name, and a space between the name and the state.
-    let name_cells = cells.saturating_sub(2 + 1 + state.len());
-    if name_cells == 0 {
-        top.push(&entry.name, 8);
+    // The icon and a space before the names, and a space between the names and the state.
+    let room = cells.saturating_sub(icon_width + 1 + 1 + state.len());
+    let (names_cells, with_state) = if room >= MIN_NAME_CELLS {
+        (room, true)
     } else {
-        top.push(fit(&entry.name, name_cells).0.as_bytes(), 8);
+        (cells.saturating_sub(icon_width + 1), false)
+    };
+    let (session, agent) = pair(&entry.session_name, &entry.name, names_cells, Cut::End);
+    top.push_attr(session.as_bytes(), 8, BOLD);
+    if let Some(agent) = agent {
+        top.push(DELIMITER.as_bytes(), 8);
+        top.push_attr(agent.as_bytes(), 8, DIM);
+    }
+    if with_state {
         top.pad_to(cells - state.len());
         top.push(state.as_bytes(), 8);
     }
 
     let mut bottom = RowBuilder::new(cells, selected, mark);
     bottom.push(b"  ", 8);
-    bottom.push(&entry.label, 8);
+    let (place, cut) = match &entry.place {
+        Some(Place::Branch(branch)) => (branch.as_slice(), Cut::End),
+        Some(Place::Dir(dir)) => (dir.as_slice(), Cut::Start),
+        None => (&[][..], Cut::End),
+    };
+    let (window, place) = pair(&entry.window_name, place, cells.saturating_sub(2), cut);
+    bottom.push(window.as_bytes(), 8);
+    if let Some(place) = place {
+        bottom.push(DELIMITER.as_bytes(), 8);
+        bottom.push(place.as_bytes(), 8);
+    }
 
     [top.finish(), bottom.finish()]
 }
@@ -785,6 +897,7 @@ mod tests {
         attr: grid_attr::GRID_ATTR_BRIGHT.bits(),
     };
 
+    /// An entry of the session "main", the window "work", in no place.
     fn entry(name: &str, state: AgentState) -> Entry {
         Entry {
             session: SessionId(1),
@@ -792,7 +905,18 @@ mod tests {
             pane: PaneId(3),
             name: name.as_bytes().to_vec(),
             state,
-            label: b"main:1.0".to_vec(),
+            session_name: b"main".to_vec(),
+            window_name: b"work".to_vec(),
+            place: None,
+        }
+    }
+
+    fn entry_in(session: &str, agent: &str, window: &str, place: Option<Place>) -> Entry {
+        Entry {
+            session_name: session.as_bytes().to_vec(),
+            window_name: window.as_bytes().to_vec(),
+            place,
+            ..entry(agent, AgentState::Idle)
         }
     }
 
@@ -809,6 +933,13 @@ mod tests {
 
     fn text(row: &Row) -> String {
         row.iter().map(|run| run.text.as_str()).collect()
+    }
+
+    /// The text of the run that has `text` (the whole text of the run).
+    fn run<'a>(row: &'a Row, text: &str) -> &'a Run {
+        row.iter()
+            .find(|run| run.text == text)
+            .unwrap_or_else(|| panic!("no run {text:?} in {row:?}"))
     }
 
     #[test]
@@ -852,6 +983,12 @@ mod tests {
         assert_eq!(state_colour(Done, Some(b"")), GREEN);
     }
 
+    /// A mark with an attribute that is not bold or dim.
+    const MARK_UNDERSCORE: Mark = Mark {
+        attr: grid_attr::GRID_ATTR_UNDERSCORE.bits(),
+        ..MARK
+    };
+
     #[test]
     fn the_mark_is_on_both_rows_of_the_current_entry_only() {
         let e = entry("claude", AgentState::Idle);
@@ -860,7 +997,7 @@ mod tests {
             assert_eq!(text(row).chars().count(), 25);
             assert!(
                 row.iter()
-                    .all(|run| run.bg == MARK.bg && run.attr == MARK.attr)
+                    .all(|run| run.bg == MARK.bg && run.attr & MARK.attr == MARK.attr)
             );
             assert!(row.iter().all(|run| !run.reverse));
         }
@@ -869,8 +1006,20 @@ mod tests {
         assert_eq!(bottom[0].fg, MARK.fg);
         let [top, bottom] = rows(&e, 25, false);
         for run in top.iter().chain(&bottom) {
-            assert_eq!((run.bg, run.attr), (8, 0));
+            assert_eq!(run.bg, 8);
+            assert!([0, BOLD, DIM].contains(&run.attr));
         }
+    }
+
+    #[test]
+    fn a_marked_row_keeps_the_bold_session_and_the_dim_agent_and_adds_the_mark() {
+        let e = entry("claude", AgentState::Idle);
+        let [top, bottom] = entry_rows(&e, 25, false, GREY, Some(MARK_UNDERSCORE));
+        let mark = MARK_UNDERSCORE.attr;
+        assert_eq!(run(&top, "main").attr, BOLD | mark);
+        assert_eq!(run(&top, " · ").attr, mark);
+        assert_eq!(run(&top, "claude").attr, DIM | mark);
+        assert!(bottom.iter().all(|run| run.attr == mark));
     }
 
     #[test]
@@ -895,33 +1044,94 @@ mod tests {
     }
 
     #[test]
-    fn the_state_is_at_the_right_edge() {
-        let [top, bottom] = rows(&entry("claude", AgentState::Done), 25, false);
-        assert_eq!(text(&top), "● claude             done");
-        assert_eq!(text(&bottom), format!("  main:1.0{}", " ".repeat(15)));
+    fn the_first_row_has_the_bold_session_a_dot_and_the_dim_agent_and_the_state_at_the_right() {
+        let [top, _] = rows(&entry("claude", AgentState::Done), 25, false);
+        assert_eq!(text(&top), "● main · claude      done");
         assert_eq!(top[0].fg, GREEN);
+        assert_eq!((run(&top, "main").fg, run(&top, "main").attr), (8, BOLD));
+        assert_eq!((run(&top, " · ").fg, run(&top, " · ").attr), (8, 0));
+        assert_eq!((run(&top, "claude").fg, run(&top, "claude").attr), (8, DIM));
+        assert_eq!((run(&top, "done").fg, run(&top, "done").attr), (8, 0));
         assert!(top.iter().all(|run| !run.reverse));
+        let e = entry_in("Personal", "claude", "github", None);
+        let [top, _] = rows(&e, 29, false);
+        assert_eq!(text(&top), "● Personal · claude      idle");
+        assert_eq!(text(&top).chars().count(), 29);
     }
 
     #[test]
-    fn a_long_name_is_cut_to_leave_a_space_before_the_state() {
-        let [top, _] = rows(
-            &entry("a-very-long-agent-name", AgentState::Working),
-            25,
-            false,
-        );
-        assert_eq!(text(&top), "● a-very-long-age working");
-        assert_eq!(text(&top).chars().count(), 25);
+    fn the_second_row_has_the_window_and_the_branch_or_the_short_path() {
+        let place = |p: Place| Some(p);
+        let branch = place(Place::Branch(b"feat/new-conf".to_vec()));
+        let [_, bottom] = rows(&entry_in("main", "claude", "github", branch), 29, false);
+        assert_eq!(text(&bottom), "  github · feat/new-conf     ");
+        assert!(bottom.iter().all(|run| run.attr == 0 && run.fg == 8));
+        let dir = place(Place::Dir(b"~/P/W/j/workDir".to_vec()));
+        let [_, bottom] = rows(&entry_in("main", "claude", "work", dir), 29, false);
+        assert_eq!(text(&bottom), "  work · ~/P/W/j/workDir     ");
+        let [_, bottom] = rows(&entry("claude", AgentState::Idle), 29, false);
+        assert_eq!(text(&bottom), format!("  work{}", " ".repeat(23)));
     }
 
     #[test]
-    fn the_state_is_left_out_when_no_name_fits_with_it() {
-        let [top, _] = rows(&entry("claude", AgentState::Working), 8, false);
-        assert_eq!(text(&top), "● claude");
-        let [top, _] = rows(&entry("claude", AgentState::Working), 5, false);
-        assert_eq!(text(&top), "● cla");
-        let [top, bottom] = rows(&entry("claude", AgentState::Working), 0, false);
+    fn a_session_and_an_agent_that_do_not_fit_with_the_state_are_cut_with_an_ellipsis() {
+        let e = entry_in("Work Project", "opencode", "work", None);
+        let [top, _] = rows(&e, 29, false);
+        assert_eq!(text(&top), "● Work Proje… · opencode idle");
+        assert_eq!(run(&top, "Work Proje…").attr, BOLD);
+        assert_eq!(run(&top, "opencode").attr, DIM);
+        let e = entry("a-very-long-agent-name", AgentState::Working);
+        let [top, _] = rows(&e, 29, false);
+        assert_eq!(text(&top), "● main · a-very-long… working");
+    }
+
+    #[test]
+    fn a_window_and_a_place_that_do_not_fit_are_cut_with_an_ellipsis() {
+        let dir = Some(Place::Dir(b"~/P/W/j/workDir".to_vec()));
+        let [_, bottom] = rows(&entry_in("main", "claude", "work", dir), 20, false);
+        assert_eq!(text(&bottom), "  work · …/j/workDir");
+        let branch = Some(Place::Branch(b"feat/new-conf-very-long".to_vec()));
+        let [_, bottom] = rows(&entry_in("main", "claude", "github", branch), 20, false);
+        assert_eq!(text(&bottom), "  github · feat/new…");
+        let branch = Some(Place::Branch(b"main".to_vec()));
+        let e = entry_in("main", "claude", "a-very-long-window-name", branch);
+        assert_eq!(text(&rows(&e, 20, false)[1]), "  a-very-lon… · main");
+    }
+
+    #[test]
+    fn the_state_is_left_out_when_the_text_would_have_fewer_than_6_cells() {
+        let e = entry("claude", AgentState::Working);
+        // 18 cells: 18 - dot, space, space = 15, less the 7 of "working" = 8 cells.
+        assert_eq!(text(&rows(&e, 18, false)[0]), "● ma… · c… working");
+        // 12 cells: 2 cells for the text with the state, so the state goes and the text has 10.
+        assert_eq!(text(&rows(&e, 12, false)[0]), "● main · cl…");
+        assert_eq!(text(&rows(&e, 8, false)[0]), "● main  ");
+        assert_eq!(text(&rows(&e, 5, false)[0]), "● ma…");
+        let [top, bottom] = rows(&e, 0, false);
         assert!(top.is_empty() && bottom.is_empty());
+    }
+
+    #[test]
+    fn no_row_is_wider_than_the_cells_it_gets_and_every_row_fills_them() {
+        let place = Some(Place::Dir(b"~/Projects/Work/jobs/workDir".to_vec()));
+        for state in [AgentState::Working, AgentState::Idle] {
+            let e = Entry {
+                state,
+                ..entry_in(
+                    "Work Project",
+                    "opencode",
+                    "a-long-window-name",
+                    place.clone(),
+                )
+            };
+            for cells in 0..=40 {
+                for selected in [false, true] {
+                    for row in rows(&e, cells, selected) {
+                        assert_eq!(text(&row).chars().count(), cells, "{cells}: {row:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -938,6 +1148,69 @@ mod tests {
     fn the_dot_has_the_colour_it_is_given() {
         let e = entry("claude", AgentState::Done);
         assert_eq!(entry_rows(&e, 25, false, 208, None)[0][0].fg, 208);
+    }
+
+    #[test]
+    fn a_text_is_cut_at_the_end_or_at_the_start_with_an_ellipsis() {
+        let end = |text: &str, max| ellipsize_end(text.as_bytes(), max);
+        assert_eq!(end("abcdef", 6), ("abcdef".to_string(), 6));
+        assert_eq!(end("abcdef", 9), ("abcdef".to_string(), 6));
+        assert_eq!(end("abcdef", 5), ("abcd…".to_string(), 5));
+        assert_eq!(end("abcdef", 2), ("a…".to_string(), 2));
+        assert_eq!(end("abcdef", 1), ("…".to_string(), 1));
+        assert_eq!(end("abcdef", 0), (String::new(), 0));
+        assert_eq!(end("", 0), (String::new(), 0));
+        assert_eq!(ellipsize_end(b"ab\xffcd", 3), ("ab…".to_string(), 3));
+        let start = |text: &str, max| ellipsize_start(text.as_bytes(), max);
+        assert_eq!(start("abcdef", 6), ("abcdef".to_string(), 6));
+        assert_eq!(start("abcdef", 5), ("…cdef".to_string(), 5));
+        assert_eq!(start("abcdef", 1), ("…".to_string(), 1));
+        assert_eq!(start("abcdef", 0), (String::new(), 0));
+        assert_eq!(ellipsize_start(b"ab\xffcd", 3), ("…cd".to_string(), 3));
+    }
+
+    #[test]
+    fn a_pair_gives_the_room_to_the_one_that_needs_it() {
+        let pair = |a: &str, b: &str, max| {
+            let (a, b) = pair(a.as_bytes(), b.as_bytes(), max, Cut::End);
+            (a, b.unwrap_or_default())
+        };
+        let strings = |a: &str, b: &str| (a.to_string(), b.to_string());
+        // Both fit with the 3 cells of " · ".
+        assert_eq!(
+            pair("Work Project", "opencode", 23),
+            strings("Work Project", "opencode")
+        );
+        // 22 cells: the first is cut, the second is whole (it is smaller than the half).
+        assert_eq!(
+            pair("Work Project", "opencode", 22),
+            strings("Work Proje…", "opencode")
+        );
+        assert_eq!(
+            pair("Work Project", "opencode", 20),
+            strings("Work Pro…", "opencode")
+        );
+        // The first is the small one.
+        assert_eq!(pair("ab", "klmnopqrstuvwxyz", 12), strings("ab", "klmnop…"));
+        // Neither is small: half and half.
+        assert_eq!(
+            pair("abcdefghij", "klmnopqrst", 15),
+            strings("abcde…", "klmno…")
+        );
+        assert_eq!(pair("abcdefghij", "klmnopqrst", 7), strings("a…", "k…"));
+        // Less than 4 cells for the two: only the first.
+        assert_eq!(pair("abcdefghij", "klmnopqrst", 6), strings("abcde…", ""));
+        assert_eq!(pair("abcdefghij", "klmnopqrst", 0), strings("", ""));
+        // No second text: no delimiter.
+        assert_eq!(
+            super::pair(b"abc", b"", 10, Cut::End),
+            ("abc".to_string(), None)
+        );
+        // The second is cut at the start.
+        assert_eq!(
+            super::pair(b"work", b"~/P/W/j/workDir", 18, Cut::Start),
+            ("work".to_string(), Some("…/j/workDir".to_string()))
+        );
     }
 
     #[test]

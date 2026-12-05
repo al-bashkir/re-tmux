@@ -3,9 +3,9 @@
 # Fails on tmux 3.8 on purpose: retmux feature, tmux 3.8 has no toggle-agents command.
 #
 # toggle-agents (prefix a) shows a column on the left of the window area that lists the agents:
-# a title, then two lines for each agent (its name and state, then session:window.pane), and a
-# border on the right. The window gets the columns that are left (26 less than the terminal at
-# 80 columns), and its panes are drawn after the sidebar, also when they scroll. A second
+# a title, then two lines for each agent (its session, name and state, then its window and place),
+# and a border on the right. The window gets the columns that are left (26 less than the terminal
+# at 80 columns), and its panes are drawn after the sidebar, also when they scroll. A second
 # toggle-agents hides the sidebar and gives the window its width back. Run for the terminals
 # xterm-256color and screen.
 
@@ -79,8 +79,8 @@ check() {
 	wait_until "$1: no sidebar title" 'cap | head -n 1 | grep -q "^ Agents"'
 	wait_until "$1: the sidebar border is not in column 25" 'border 25'
 	rows=$(window_rows | upto_column 25)
-	echo "$rows" | LC_ALL=C.UTF-8 grep -q '^● claude  *done$' || fail "$1: no entry: $rows"
-	echo "$rows" | grep -q '^  main:1\.0 *$' || fail "$1: no label: $rows"
+	echo "$rows" | LC_ALL=C.UTF-8 grep -q '^● main · claude  *done$' || fail "$1: no entry: $rows"
+	echo "$rows" | grep -q '^  claude\( · .*\)\{0,1\} *$' || fail "$1: no window: $rows"
 
 	# Output of the panes does not touch the sidebar, and they draw after it.
 	$TMUX splitw -h -t:0 "$script" || fail "splitw failed"

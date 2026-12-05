@@ -22,11 +22,15 @@ cleanup() {
 # where: session:window.pane of the client.
 where() { $TMUX display -p -c "$client" '#{session_name}:#{window_index}.#{pane_index}'; }
 width() { $TMUX display -p -c "$client" '#{window_width}'; }
-# selected: the label of the entry that shows in reverse video in the sidebar (empty when no
-# entry does), as in agent-sidebar-keys.sh.
+# selected: session:window of the entry that shows in reverse video in the sidebar (empty when no
+# entry does). The windows of the agents are named like their place (1.0 for the window 1, pane
+# 0): the first line of an entry has the session, the second one the window, and a reverse line
+# is a sidebar line, as the panes here print no reverse video.
 selected() {
-	$TMUX2 capture-pane -e -p -t0 | grep "$(printf '\033\[7m')" |
-		sed 's/\x1b\[[0-9;]*m//g' | sed -n 's/^ *\([a-z]*:[0-9]*\.[0-9]*\) *│$/\1/p'
+	rows=$($TMUX2 capture-pane -e -p -t0 | grep "$(printf '\033\[7m')" | sed 's/\x1b\[[0-9;]*m//g')
+	s=$(echo "$rows" | sed -n 's/^[^ ]* \([a-z]*\) · .*│.*$/\1/p')
+	w=$(echo "$rows" | sed -n 's/^  \([0-9]*\.[0-9]*\)\( · .*\)\{0,1\} *│.*$/\1/p')
+	[ -n "$s" ] && [ -n "$w" ] && echo "$s:$w"
 }
 fail() {
 	echo "$1: at '$(where)', selected '$(selected)', width '$(width)'"
@@ -65,10 +69,10 @@ stop_server $TMUX
 # The agents, in the order of the sidebar: main:1.0 (%1, done), main:2.0 (%2, working), other:0.0
 # (%3, blocked) and other:1.0 (%4, idle). main:0.0 is not an agent.
 $TMUX new -d -x80 -y24 -s main cat || fail "new failed"
-$TMUX neww -d cat || fail "neww failed"
-$TMUX neww -d cat || fail "neww failed"
-$TMUX new -d -x80 -y24 -s other cat || fail "new failed"
-$TMUX neww -d cat || fail "neww failed"
+$TMUX neww -d -n 1.0 cat || fail "neww failed"
+$TMUX neww -d -n 2.0 cat || fail "neww failed"
+$TMUX new -d -x80 -y24 -s other -n 0.0 cat || fail "new failed"
+$TMUX neww -d -n 1.0 cat || fail "neww failed"
 $TMUX set-agent-state -t%1 done || fail "set-agent-state failed"
 $TMUX set-agent-state -t%2 working || fail "set-agent-state failed"
 $TMUX set-agent-state -t%3 blocked || fail "set-agent-state failed"
