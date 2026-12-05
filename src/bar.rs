@@ -22,6 +22,9 @@ const DEFAULT_CURRENT_TAB_STYLE: &str = "bg=#6272a4,fg=#f8f8f2";
 /// that is not inside a `#{...}`, so they can be in a loop as they are.
 const DEFAULT_WINDOWS_FORMAT: &str = " #I #W#{?window_flags,#{window_flags},} ";
 const DEFAULT_PANES_FORMAT: &str = " #P:[#T]#{?pane_flags,#{pane_flags}, } ";
+/// The Powerline glyphs (U+E0B0 and U+E0B2) when `@bar-separator-left` and `-right` are not set.
+const DEFAULT_SEPARATOR_LEFT: &str = "\u{e0b0}";
+const DEFAULT_SEPARATOR_RIGHT: &str = "\u{e0b2}";
 /// The styles that tmux puts on a window tab for an event (the last window, a bell, an activity),
 /// as the status line of tmux does (`OPTIONS_TABLE_STATUS_FORMAT1`). Each starts with a space.
 const WINDOW_EVENT_STYLES: &str = concat!(
@@ -107,6 +110,15 @@ pub struct TabsOptions {
     pub current_format: Vec<u8>,
 }
 
+/// The glyphs of the Powerline joins, as the user wrote them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Separators {
+    /// For the left and the centre group (it points right, U+E0B0 by default).
+    pub left: Vec<u8>,
+    /// For the right group (it points left, U+E0B2 by default).
+    pub right: Vec<u8>,
+}
+
 /// All that `bar_line` needs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BarInput {
@@ -115,6 +127,8 @@ pub struct BarInput {
     pub sessions: SessionsOptions,
     pub windows: TabsOptions,
     pub panes: TabsOptions,
+    /// The glyphs, or None when `@bar-powerline` is not `on`.
+    pub powerline: Option<Separators>,
 }
 
 /// The text of a style option: the colours that are not the default, then the attributes.
@@ -190,6 +204,20 @@ fn in_loop(escaped: Vec<u8>) -> Vec<u8> {
     out
 }
 
+/// Make an `escape_style` text safe for a branch of `#{W:...}` or `#{P:...}`: the branch passes
+/// strftime once more than the line, so each `%` is doubled again (a `#` stays as it is: measured
+/// with a regress script).
+fn to_tabs(escaped: Vec<u8>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(escaped.len());
+    for b in escaped {
+        out.push(b);
+        if b == b'%' {
+            out.push(b);
+        }
+    }
+    out
+}
+
 /// Add `#[style]` to `out`; `style` is the text of a style.
 fn push_style(out: &mut Vec<u8>, style: &[u8]) {
     out.extend_from_slice(b"#[");
@@ -224,10 +252,45 @@ fn push_sessions(out: &mut Vec<u8>, o: &SessionsOptions) {
     out.extend_from_slice(b"}} #[pop-default]#[default]");
 }
 
+/// The join of two neighbours with the backgrounds `from` and `to`: a glyph in the colour of one
+/// on the other, and nothing when the backgrounds are the same. `joins` is the glyphs and whether
+/// the group is the right one (its glyph points left and has the colours the other way round).
+/// `in_tabs` is for a branch of a tab loop (`to_tabs`); the text of the line has `escape_style`
+/// only. A glyph is drawn as it is, so it is not `escape_text`: the line keeps a `##` as it is,
+/// and `format_draw` shows one `#` for it (measured, with a regress script).
+fn push_join(out: &mut Vec<u8>, joins: (&Separators, bool), from: &[u8], to: &[u8], in_tabs: bool) {
+    let (seps, right) = joins;
+    if from == to {
+        return;
+    }
+    let (fg, bg) = if right { (to, from) } else { (from, to) };
+    let colours = [b"fg=", fg, b",bg=", bg].concat();
+    let glyph = if right { &seps.right } else { &seps.left };
+    let (colours, glyph) = (escape_style(&colours), escape_style(glyph));
+    let (colours, glyph) = if in_tabs {
+        (to_tabs(colours), to_tabs(glyph))
+    } else {
+        (colours, glyph)
+    };
+    out.extend_from_slice(b"#[");
+    out.extend_from_slice(&colours);
+    out.push(b']');
+    out.extend_from_slice(&glyph);
+    // The next text has the colours of the bar again.
+    out.extend_from_slice(b"#[default]");
+}
+
 /// The segment `windows` or `panes`: a loop over the tabs, as the status lines of tmux have it
 /// (`range=` makes a tab a click range). The tab that is the list has the markers for a list that
-/// is too wide and a focus on the current tab.
-fn push_tabs(out: &mut Vec<u8>, o: &TabsOptions, windows: bool, list: bool) {
+/// is too wide and a focus on the current tab. With `joins` the current tab has a join glyph on
+/// each side, against the colour of the other tabs.
+fn push_tabs(
+    out: &mut Vec<u8>,
+    o: &TabsOptions,
+    windows: bool,
+    list: bool,
+    joins: Option<(&Separators, bool)>,
+) {
     let (open, range, events): (&[u8], &[u8], &str) = if windows {
         (
             b"#{W:",
@@ -248,20 +311,31 @@ fn push_tabs(out: &mut Vec<u8>, o: &TabsOptions, windows: bool, list: bool) {
         if current {
             out.push(b',');
         }
+        let join = joins.filter(|_| current && o.style.bg != o.current_style.bg);
         out.extend_from_slice(b"#[");
         out.extend_from_slice(range);
         if current && list {
             out.extend_from_slice(b" list=focus");
+        }
+        if let Some(joins) = join {
+            // The glyph is in the range, before the style of the tab.
+            out.push(b']');
+            push_join(out, joins, &o.style.bg, &o.current_style.bg, true);
+            out.extend_from_slice(b"#[default");
         }
         out.push(b' ');
         out.extend_from_slice(&in_loop(escape_style(&style.text)));
         out.extend_from_slice(events.as_bytes());
         out.extend_from_slice(b"]#[push-default]");
         out.extend_from_slice(format);
+        out.extend_from_slice(b"#[pop-default]");
+        if let Some(joins) = join {
+            push_join(out, joins, &o.current_style.bg, &o.style.bg, true);
+        }
         out.extend_from_slice(if list {
-            b"#[pop-default]#[norange list=on default]"
+            b"#[norange list=on default]"
         } else {
-            b"#[pop-default]#[norange default]"
+            b"#[norange default]"
         });
     }
     out.push(b'}');
@@ -295,14 +369,31 @@ pub fn bar_line(input: &BarInput) -> Vec<u8> {
     let mut has_list = false;
     for (i, group) in groups.iter().enumerate() {
         // One group is on the left, two are left and right, three are left, centre and right.
-        let align = match (groups.len(), i) {
-            (2, 1) => aligns[2],
-            (_, i) => aligns[i],
+        let place = match (groups.len(), i) {
+            (2, 1) => 2,
+            (_, i) => i,
         };
         out.extend_from_slice(b"#[align=");
-        out.extend_from_slice(align);
+        out.extend_from_slice(aligns[place]);
         out.push(b']');
-        for word in *group {
+        // The joins of the group: the glyph of the group, and whether it is the right one.
+        let right = place == 2;
+        let seps = input.powerline.as_ref().map(|seps| (seps, right));
+        // The background of each word (the sides have none: they draw their own joins).
+        let bgs: Vec<Option<&[u8]>> = group.iter().map(|&word| word_bg(input, word)).collect();
+        let join = |out: &mut Vec<u8>, from: Option<&[u8]>, to: Option<&[u8]>| {
+            if let (Some(seps), Some(from), Some(to)) = (seps, from, to) {
+                push_join(out, seps, from, to, false);
+            }
+        };
+        for (k, word) in group.iter().enumerate() {
+            // The start of the left group is the edge of the screen: no join. Where the group
+            // starts after the free space, the bar background is the neighbour.
+            let before = match k {
+                0 => (place != 0).then_some(input.style.bg.as_slice()),
+                _ => bgs[k - 1],
+            };
+            join(&mut out, before, bgs[k]);
             match word {
                 BarWord::Sessions => push_sessions(&mut out, &input.sessions),
                 // A bar has one list: the first of the two segments (format_draw has one list).
@@ -318,6 +409,7 @@ pub fn bar_line(input: &BarInput) -> Vec<u8> {
                         tabs,
                         windows,
                         !std::mem::replace(&mut has_list, true),
+                        seps,
                     );
                 }
                 BarWord::StatusLeft => push_side(&mut out, &input.style.text, "left"),
@@ -325,8 +417,26 @@ pub fn bar_line(input: &BarInput) -> Vec<u8> {
                 BarWord::Fill => {}
             }
         }
+        // The end of the right group is the edge of the screen; the others meet the free space.
+        if place != 2 {
+            join(
+                &mut out,
+                bgs.last().copied().flatten(),
+                Some(&input.style.bg),
+            );
+        }
     }
     out
+}
+
+/// The background of a segment as text, or None for a word without one (the sides, `fill`).
+fn word_bg(input: &BarInput, word: BarWord) -> Option<&[u8]> {
+    match word {
+        BarWord::Sessions => Some(&input.sessions.style.bg),
+        BarWord::Windows => Some(&input.windows.style.bg),
+        BarWord::Panes => Some(&input.panes.style.bg),
+        BarWord::StatusLeft | BarWord::StatusRight | BarWord::Fill => None,
+    }
 }
 
 /// `over` on `base`: the colours of `over` that are not the default and the attributes of both.
@@ -434,6 +544,16 @@ pub unsafe fn bar_input(c: *mut client) -> Option<BarInput> {
             },
             windows: tabs_options(c, oo, "windows", DEFAULT_WINDOWS_FORMAT),
             panes: tabs_options(c, oo, "panes", DEFAULT_PANES_FORMAT),
+            powerline: (options_get_user(oo, "@bar-powerline") == Some(b"on")).then(|| {
+                let glyph = |name: &str, default: &str| {
+                    options_get_user(oo, name)
+                        .map_or_else(|| default.as_bytes().to_vec(), <[u8]>::to_vec)
+                };
+                Separators {
+                    left: glyph("@bar-separator-left", DEFAULT_SEPARATOR_LEFT),
+                    right: glyph("@bar-separator-right", DEFAULT_SEPARATOR_RIGHT),
+                }
+            }),
         })
     }
 }
@@ -510,6 +630,7 @@ mod tests {
                 format: DEFAULT_PANES_FORMAT.as_bytes().to_vec(),
                 current_format: DEFAULT_PANES_FORMAT.as_bytes().to_vec(),
             },
+            powerline: None,
         }
     }
 
@@ -688,6 +809,145 @@ mod tests {
         // The bar style comes back after the text of a side.
         let end = find(&line, b"#[pop-default]#[norange]") + 24;
         assert!(has(&line[end..], b"#[fg=##f8f8f2#,bg=##44475a]"));
+    }
+
+    const GL: &str = "\u{e0b0}";
+    const GR: &str = "\u{e0b2}";
+
+    fn powerline(words: &[u8]) -> BarInput {
+        let mut on = input(words);
+        on.powerline = Some(Separators {
+            left: GL.as_bytes().to_vec(),
+            right: GR.as_bytes().to_vec(),
+        });
+        on
+    }
+
+    fn count(line: &[u8], needle: &str) -> usize {
+        let needle = needle.as_bytes();
+        line.windows(needle.len()).filter(|w| *w == needle).count()
+    }
+
+    #[test]
+    fn no_joins_when_off() {
+        let line = bar_line(&input(b"sessions windows fill status-right fill sessions"));
+        assert_eq!(count(&line, GL) + count(&line, GR), 0);
+        // On is a different line.
+        let on = bar_line(&powerline(b"sessions windows"));
+        assert_ne!(on, bar_line(&input(b"sessions windows")));
+    }
+
+    #[test]
+    fn join_between_different_bgs() {
+        let line = bar_line(&powerline(b"sessions windows"));
+        let join = format!("#[fg=##50fa7b#,bg=##44475a]{GL}");
+        let at = find(&line, join.as_bytes());
+        // Between the end of the sessions and the start of the tabs.
+        assert!(find(&line, b"#{S:") < at && at < find(&line, b"#{W:"));
+        // The tabs have the bar background: no join at the end of the group.
+        assert!(!has(&line[find(&line, b"#[nolist]")..], GL.as_bytes()));
+    }
+
+    #[test]
+    fn no_join_for_equal_bgs() {
+        let line = bar_line(&powerline(b"windows panes"));
+        let between = &line[find(&line, b"#[nolist]")..find(&line, b"#{P:")];
+        assert_eq!(count(between, GL) + count(between, GR), 0);
+        // Nothing before the tabs and nothing after the panes either (the bar has their colour).
+        assert!(!has(&line[..find(&line, b"#{W:")], GL.as_bytes()));
+        assert!(line.ends_with(b"}"));
+    }
+
+    #[test]
+    fn no_join_next_to_status_right() {
+        let line = bar_line(&powerline(b"sessions status-right"));
+        assert_eq!(count(&line, GL) + count(&line, GR), 0);
+        let line = bar_line(&powerline(b"sessions windows fill status-right"));
+        let right = &line[find(&line, b"#[align=right]")..];
+        assert_eq!(count(right, GL) + count(right, GR), 0);
+        // Nor before status-left (the one glyph is the end of the group, after the sessions); and
+        // two segments with a side between them have no join to the side or to each other.
+        let line = bar_line(&powerline(b"status-left sessions"));
+        assert_eq!(count(&line, GL), 1);
+        let line = bar_line(&powerline(b"sessions status-left windows panes"));
+        let join = format!("#[fg=##50fa7b#,bg=##44475a]{GL}");
+        assert_eq!(count(&line, &join), 0);
+        let line = bar_line(&powerline(b"sessions status-left sessions"));
+        assert_eq!(count(&line, GL), 1);
+    }
+
+    #[test]
+    fn right_group_uses_right_glyph() {
+        // The start of the group joins the bar background: the colour of the segment is the glyph.
+        let line = bar_line(&powerline(b"windows fill sessions"));
+        let right = &line[find(&line, b"#[align=right]")..];
+        let join = format!("#[fg=##50fa7b#,bg=##44475a]{GR}");
+        assert!(find(right, join.as_bytes()) < find(right, b"#{S:"));
+        assert_eq!(count(right, GL), 0);
+        // Between two segments: the glyph has the colour of the next one.
+        let line = bar_line(&powerline(b"fill sessions windows"));
+        let join = format!("#[fg=##44475a#,bg=##50fa7b]{GR}");
+        assert!(find(&line, b"#{S:") < find(&line, join.as_bytes()));
+        assert!(find(&line, join.as_bytes()) < find(&line, b"#{W:"));
+    }
+
+    #[test]
+    fn group_end_joins_bar_bg() {
+        let line = bar_line(&powerline(b"sessions"));
+        let join = format!("#[fg=##50fa7b#,bg=##44475a]{GL}");
+        assert!(find(&line, b"#{S:") < find(&line, join.as_bytes()));
+        assert_eq!(count(&line, GL), 1);
+        // In the centre: a join at both ends, from the bar and to the bar.
+        let line = bar_line(&powerline(b"fill sessions fill"));
+        let start = format!("#[fg=##44475a#,bg=##50fa7b]{GL}");
+        let end = format!("#[fg=##50fa7b#,bg=##44475a]{GL}");
+        let centre = &line[find(&line, b"#[align=centre]")..];
+        assert!(find(centre, start.as_bytes()) < find(centre, b"#{S:"));
+        assert!(find(centre, b"#{S:") < find(centre, end.as_bytes()));
+        // At the screen edge there is no join: the start of the left group and the end of the
+        // right group.
+        let line = bar_line(&powerline(b"sessions fill sessions"));
+        let right_at = find(&line, b"#[align=right]");
+        assert!(!has(&line[..find(&line, b"#{S:")], GL.as_bytes()));
+        assert_eq!(count(&line[right_at..], GL), 0);
+        assert_eq!(count(&line[right_at..], GR), 1);
+    }
+
+    #[test]
+    fn current_tab_has_joins() {
+        let line = bar_line(&powerline(b"windows"));
+        // In the loop: the glyph before the current tab and the one after it, the tabs against
+        // the current tab (left glyph, as in the left group).
+        let before = format!("#[fg=##44475a#,bg=##6272a4]{GL}");
+        let after = format!("#[fg=##6272a4#,bg=##44475a]{GL}");
+        assert!(find(&line, b"list=focus") < find(&line, before.as_bytes()));
+        assert!(find(&line, before.as_bytes()) < find(&line, after.as_bytes()));
+        assert_eq!(count(&line, GL), 2);
+        // Panes too, and in the right group with the right glyph, mirrored.
+        let line = bar_line(&powerline(b"fill panes"));
+        let before = format!("#[fg=##6272a4#,bg=##44475a]{GR}");
+        let after = format!("#[fg=##44475a#,bg=##6272a4]{GR}");
+        assert!(find(&line, before.as_bytes()) < find(&line, after.as_bytes()));
+        assert_eq!(count(&line, GR), 2);
+        assert_eq!(count(&line, GL), 0);
+        // The same background for the tabs and the current tab: no join.
+        let mut same = powerline(b"windows");
+        same.windows.current_style = same.windows.style.clone();
+        assert_eq!(count(&bar_line(&same), GL), 0);
+    }
+
+    #[test]
+    fn glyph_text_is_escaped() {
+        let mut on = powerline(b"sessions windows");
+        on.powerline = Some(Separators {
+            left: b"#%,}".to_vec(),
+            right: Vec::new(),
+        });
+        let line = bar_line(&on);
+        // Outside a loop (between the segments): the text of escape_style.
+        assert!(has(&line, b"##%%#,#}#[default]"));
+        // In the tab loop (the current tab): the % of one more strftime pass.
+        assert!(has(&line, b"##%%%%#,#}#[default]"));
     }
 
     #[test]
