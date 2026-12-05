@@ -116,7 +116,7 @@ pub struct window_customize_itemdata {
     key: key_code,
 
     oo: *mut options,
-    environ: *mut environ,
+    environ: *mut Environ,
     environ_flags: environ_flags,
     name: *mut u8,
     /// The key of the array item, null for anything that is not an item of an array.
@@ -196,7 +196,7 @@ unsafe fn window_customize_get_tree(
 unsafe fn window_customize_get_environment(
     scope: window_customize_scope,
     fs: *mut cmd_find_state,
-) -> *mut environ {
+) -> *mut Environ {
     unsafe {
         match scope {
             window_customize_scope::WINDOW_CUSTOMIZE_GLOBAL_ENVIRONMENT => GLOBAL_ENVIRON,
@@ -873,7 +873,7 @@ unsafe fn window_customize_build_environment(
     title: &str,
     tag: u64,
     scope: window_customize_scope,
-    env: *mut environ,
+    env: *mut Environ,
     ft: *mut format_tree,
     filter: *const u8,
     fs: *mut cmd_find_state,
@@ -904,16 +904,17 @@ unsafe fn window_customize_build_environment(
         format_add!(ft, "environment_scope", "{}", _s(text));
         free_(text);
 
-        let mut envent = environ_first(env);
-        while !envent.is_null() {
-            let envname = transmute_ptr((*envent).name);
-            let envvalue: *const u8 = transmute_ptr((*envent).value);
+        // The filter and the mode tree do not change the environment, so the borrow can last the
+        // whole loop.
+        for envent in (*env).iter() {
+            let envname = envent.name_ptr();
+            let envvalue: *const u8 = envent.value_ptr();
             format_add!(ft, "environment_name", "{}", _s(envname));
             format_add!(
                 ft,
                 "environment_hidden",
                 "{}",
-                (*envent).flags.intersects(ENVIRON_HIDDEN) as i32
+                envent.flags.intersects(ENVIRON_HIDDEN) as i32
             );
             format_add!(ft, "environment_removed", "{}", envvalue.is_null() as i32);
             let value = if envvalue.is_null() { c!("") } else { envvalue };
@@ -923,7 +924,6 @@ unsafe fn window_customize_build_environment(
                 let expanded = format_expand(ft, filter);
                 if !format_true(expanded) {
                     free_(expanded);
-                    envent = environ_next(envent);
                     continue;
                 }
                 free_(expanded);
@@ -933,7 +933,7 @@ unsafe fn window_customize_build_environment(
             (*item).type_ = window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_ENVIRONMENT;
             (*item).scope = scope;
             (*item).environ = env;
-            (*item).environ_flags = (*envent).flags;
+            (*item).environ_flags = envent.flags;
             (*item).name = xstrdup(envname).as_ptr();
 
             let (name, text) = if envvalue.is_null() {
@@ -941,7 +941,7 @@ unsafe fn window_customize_build_environment(
             } else {
                 (_s(envname).to_string(), format_expand(ft, (*data).format))
             };
-            let item_tag = (2u64 << 62) | (envent.addr() as u64);
+            let item_tag = (2u64 << 62) | (std::ptr::from_ref(envent).addr() as u64);
             mode_tree_add(
                 (*data).data,
                 top,
@@ -952,8 +952,6 @@ unsafe fn window_customize_build_environment(
                 Some(false),
             );
             free_(text);
-
-            envent = environ_next(envent);
         }
     }
 }
@@ -1606,7 +1604,7 @@ unsafe fn window_customize_draw_environment(
         if envent.is_null() {
             return;
         }
-        let envvalue: *const u8 = transmute_ptr((*envent).value);
+        let envvalue: *const u8 = (*envent).value_ptr();
 
         let text = if (*item).scope == window_customize_scope::WINDOW_CUSTOMIZE_GLOBAL_ENVIRONMENT {
             "global"
@@ -1676,7 +1674,7 @@ unsafe fn window_customize_draw_environment(
         if parent.is_null() {
             return;
         }
-        let parent_value: *const u8 = transmute_ptr((*parent).value);
+        let parent_value: *const u8 = (*parent).value_ptr();
         if parent_value.is_null() {
             screen_write_text!(
                 ctx,
@@ -2237,10 +2235,10 @@ unsafe fn window_customize_start_edit(
                     return;
                 }
                 let envent = environ_find((*item).environ, (*item).name);
-                if envent.is_null() || (*envent).value.is_none() {
+                if envent.is_null() || (*envent).value().is_none() {
                     return;
                 }
-                value = xstrdup(transmute_ptr((*envent).value)).as_ptr();
+                value = xstrdup((*envent).value_ptr()).as_ptr();
                 edit_type = window_customize_edit_type::WINDOW_CUSTOMIZE_EDIT_ENVIRONMENT;
             }
         }
@@ -2468,7 +2466,7 @@ unsafe fn window_customize_add_environment(
     c: *mut client,
     data: *mut window_customize_modedata,
     scope: window_customize_scope,
-    env: *mut environ,
+    env: *mut Environ,
 ) {
     unsafe {
         // The prompt has its own item, which frees what it holds.
@@ -2849,10 +2847,10 @@ pub unsafe fn window_customize_set_environment(
             (*data).data,
             c,
             prompt,
-            if (*envent).value.is_none() {
+            if (*envent).value().is_none() {
                 c!("")
             } else {
-                transmute_ptr((*envent).value)
+                (*envent).value_ptr()
             },
             prompt_type::PROMPT_TYPE_COMMAND,
             prompt_flags::PROMPT_NOFORMAT,

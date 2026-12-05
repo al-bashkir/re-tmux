@@ -709,11 +709,9 @@ pub unsafe fn tty_term_create(
             // Check for COLORTERM.
             let envent = environ_find((*c).environ, c!("COLORTERM"));
             if !envent.is_null()
-                && let Some(value) = (*envent).value
+                && let Some(value) = (*envent).value()
             {
-                log_debug!("{} COLORTERM={}", _s((*c).name), _s(value.as_ptr()));
-                // SAFETY: environment values are NUL-terminated strings.
-                let value = CStr::from_ptr(value.as_ptr().cast()).to_bytes();
+                log_debug!("{} COLORTERM={}", _s((*c).name), _b(value));
                 if let Some(feature) = tty_term_colorterm_feature(value) {
                     tty_parse_client_features(c, feature.as_bytes(), b",");
                 }

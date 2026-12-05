@@ -1750,16 +1750,6 @@ bitflags::bitflags! {
 }
 const ENVIRON_HIDDEN: environ_flags = environ_flags::ENVIRON_HIDDEN;
 
-/// Environment variable.
-#[repr(C)]
-struct environ_entry {
-    name: Option<NonNull<u8>>,
-    value: Option<NonNull<u8>>,
-
-    flags: environ_flags,
-    entry: rb_entry<environ_entry>,
-}
-
 /// Client session.
 #[repr(C)]
 struct session_group {
@@ -1797,7 +1787,7 @@ struct session {
 
     tio: *mut termios,
 
-    environ: *mut environ,
+    environ: *mut Environ,
 
     references: i32,
 
@@ -2623,7 +2613,7 @@ struct client {
     activity_time: timeval,
     last_activity_time: timeval,
 
-    environ: *mut environ,
+    environ: *mut Environ,
     jobs: *mut format_job_tree,
 
     title: *mut u8,
@@ -2914,7 +2904,7 @@ struct spawn_context {
     name: *const u8,
     argv: *mut *mut u8,
     argc: i32,
-    environ: *mut environ,
+    environ: *mut Environ,
 
     idx: i32,
     cwd: *const u8,

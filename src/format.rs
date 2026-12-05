@@ -4411,15 +4411,17 @@ fn format_find(
             }
 
             if !modifiers.intersects(format_modifiers::FORMAT_TIMESTRING) {
-                let mut envent = null_mut();
+                let mut envent = null();
                 if !(*ft).s.is_null() {
                     envent = environ_find((*(*ft).s).environ, key);
                 }
                 if envent.is_null() {
                     envent = environ_find(GLOBAL_ENVIRON, key);
                 }
-                if !envent.is_null() && (*envent).value.is_some() {
-                    found = xstrdup((*envent).value.unwrap().as_ptr()).as_ptr();
+                if !envent.is_null()
+                    && let Some(value) = (*envent).value()
+                {
+                    found = xstrdup_bytes(value).as_ptr();
                     break 'found;
                 }
             }
@@ -5643,36 +5645,34 @@ unsafe fn format_loop_environ(
         }
 
         let mut i = 0;
-        let mut envent = environ_first(env);
-        while !envent.is_null() {
-            let (Some(name), value) = ((*envent).name, (*envent).value) else {
-                envent = environ_next(envent);
-                continue;
-            };
+        // The expansion does not change the environment, so the borrow can last the whole loop.
+        let mut entries = (*env).iter().peekable();
+        while let Some(envent) = entries.next() {
+            let name = envent.name_ptr();
+            let value = envent.value_ptr();
             format_log1!(
                 es,
                 c!("format_loop_environ"),
                 "environment loop: {}",
-                _s(name.as_ptr())
+                _s(name)
             );
-            let hidden = (*envent).flags.intersects(environ_flags::ENVIRON_HIDDEN);
-            let last = environ_next(envent).is_null();
+            let hidden = envent.flags.intersects(environ_flags::ENVIRON_HIDDEN);
+            let last = entries.peek().is_none();
             format_loop_expand(es, fmt, buffer, |nft| {
-                format_add_cstr(nft, "environ_name", name.as_ptr());
+                format_add_cstr(nft, "environ_name", name);
                 format_add_cstr(
                     nft,
                     "environ_value",
-                    value.map_or(c!(""), |v| v.as_ptr().cast_const()),
+                    if value.is_null() { c!("") } else { value },
                 );
                 format_add!(nft, "environ_hidden", "{}", hidden as i32);
-                format_add!(nft, "environ_removed", "{}", value.is_none() as i32);
+                format_add!(nft, "environ_removed", "{}", value.is_null() as i32);
 
                 format_add!(nft, "loop_last_flag", "{}", last as i32);
                 format_add!(nft, "loop_index", "{}", i);
             });
 
             i += 1;
-            envent = environ_next(envent);
         }
 
         format_loop_value(buffer)
@@ -6255,8 +6255,8 @@ pub unsafe fn format_replace(
                     if modifiers.intersects(format_modifiers::FORMAT_CLIENT_ENVIRON) {
                         free_(value);
                         let envent = environ_find((*c).environ, copy);
-                        value = match (!envent.is_null()).then(|| (*envent).value).flatten() {
-                            Some(v) => xstrdup(v.as_ptr()).as_ptr(),
+                        value = match (!envent.is_null()).then(|| (*envent).value()).flatten() {
+                            Some(v) => xstrdup_bytes(v).as_ptr(),
                             None => xstrdup(c!("")).as_ptr(),
                         };
                     }

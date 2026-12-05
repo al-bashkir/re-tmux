@@ -32,56 +32,39 @@ pub static CMD_SHOW_ENVIRONMENT_ENTRY: cmd_entry = cmd_entry {
     source: cmd_entry_flag::zeroed(),
 };
 
-unsafe fn cmd_show_environment_escape(envent: *const environ_entry) -> *mut u8 {
-    unsafe {
-        let mut value = transmute_ptr((*envent).value);
-        let ret: *mut u8 = xmalloc(strlen(value) * 2 + 1).as_ptr().cast(); // at most twice the size
-        let mut out = ret;
-
-        let mut c;
-        while {
-            c = *value;
-            value = value.add(1);
-            c != b'\0'
-        } {
-            // POSIX interprets $ ` " and \ in double quotes.
-            if c == b'$' || c == b'`' || c == b'"' || c == b'\\' {
-                *out = b'\\' as _;
-                out = out.add(1);
-            }
-            *out = c;
-            out = out.add(1);
+/// The value in double quotes for a POSIX shell: it puts a backslash before `$`, a backtick,
+/// `"` and `\`.
+fn cmd_show_environment_escape(value: &[u8]) -> Vec<u8> {
+    let mut ret = Vec::with_capacity(value.len() * 2);
+    for &c in value {
+        if matches!(c, b'$' | b'`' | b'"' | b'\\') {
+            ret.push(b'\\');
         }
-        *out = b'\0';
-
-        ret
+        ret.push(c);
     }
+    ret
 }
 
-unsafe fn cmd_show_environment_print(
-    self_: *mut cmd,
-    item: *mut cmdq_item,
-    envent: *mut environ_entry,
-) {
+unsafe fn cmd_show_environment_print(self_: *mut cmd, item: *mut cmdq_item, envent: &EnvironEntry) {
     unsafe {
         let args = cmd_get_args(self_);
 
-        if !args_has(args, 'h') && (*envent).flags.intersects(ENVIRON_HIDDEN) {
+        if !args_has(args, 'h') && envent.flags.intersects(ENVIRON_HIDDEN) {
             return;
         }
-        if args_has(args, 'h') && !(*envent).flags.intersects(ENVIRON_HIDDEN) {
+        if args_has(args, 'h') && !envent.flags.intersects(ENVIRON_HIDDEN) {
             return;
         }
 
         // The name and the value are printed with their bytes as they are.
-        let name = CStr::from_ptr((*envent).name.unwrap().as_ptr().cast()).to_bytes();
+        let name = envent.name();
 
         if !args_has(args, 's') {
             let mut line = Vec::new();
-            if let Some(value) = (*envent).value {
+            if let Some(value) = envent.value() {
                 line.extend_from_slice(name);
                 line.push(b'=');
-                line.extend_from_slice(CStr::from_ptr(value.as_ptr().cast()).to_bytes());
+                line.extend_from_slice(value);
             } else {
                 line.push(b'-');
                 line.extend_from_slice(name);
@@ -91,15 +74,13 @@ unsafe fn cmd_show_environment_print(
         }
 
         let mut line = Vec::new();
-        if (*envent).value.is_some() {
-            let escaped = cmd_show_environment_escape(envent);
+        if let Some(value) = envent.value() {
             line.extend_from_slice(name);
             line.extend_from_slice(b"=\"");
-            line.extend_from_slice(CStr::from_ptr(escaped.cast()).to_bytes());
+            line.extend_from_slice(&cmd_show_environment_escape(value));
             line.extend_from_slice(b"\"; export ");
             line.extend_from_slice(name);
             line.push(b';');
-            free_(escaped);
         } else {
             line.extend_from_slice(b"unset ");
             line.extend_from_slice(name);
@@ -121,7 +102,7 @@ unsafe fn cmd_show_environment_exec(self_: *mut cmd, item: *mut cmdq_item) -> cm
             return cmd_retval::CMD_RETURN_ERROR;
         }
 
-        let env: *mut environ = if args_has(args, 'g') {
+        let env: *mut Environ = if args_has(args, 'g') {
             GLOBAL_ENVIRON
         } else {
             if (*target).s.is_null() {
@@ -136,21 +117,19 @@ unsafe fn cmd_show_environment_exec(self_: *mut cmd, item: *mut cmdq_item) -> cm
             (*(*target).s).environ
         };
 
-        let mut envent;
         if !name.is_null() {
-            envent = environ_find(env, name);
+            let envent = environ_find(env, name);
             if envent.is_null() {
                 cmdq_error!(item, "unknown variable: {}", _s(name));
                 return cmd_retval::CMD_RETURN_ERROR;
             }
-            cmd_show_environment_print(self_, item, envent);
+            cmd_show_environment_print(self_, item, &*envent);
             return cmd_retval::CMD_RETURN_NORMAL;
         }
 
-        envent = environ_first(env);
-        while !envent.is_null() {
+        // Printing does not change the environment, so the borrow can last the whole loop.
+        for envent in (*env).iter() {
             cmd_show_environment_print(self_, item, envent);
-            envent = environ_next(envent);
         }
         cmd_retval::CMD_RETURN_NORMAL
     }

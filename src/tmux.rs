@@ -30,7 +30,7 @@ use crate::*;
 pub static mut GLOBAL_OPTIONS: *mut options = null_mut();
 pub static mut GLOBAL_S_OPTIONS: *mut options = null_mut();
 pub static mut GLOBAL_W_OPTIONS: *mut options = null_mut();
-pub static mut GLOBAL_ENVIRON: *mut environ = null_mut();
+pub static mut GLOBAL_ENVIRON: *mut Environ = null_mut();
 
 pub static mut START_TIME: timeval = timeval {
     tv_sec: 0,
@@ -157,9 +157,7 @@ unsafe fn expand_path(path: *const u8, home: Option<&CStr>) -> Option<CString> {
             if end.is_null() {
                 end = c!("");
             }
-            return Some(
-                CString::new(format!("{}{}", _s(transmute_ptr((*value).value)), _s(end))).unwrap(),
-            );
+            return Some(CString::new(format!("{}{}", _s((*value).value_ptr()), _s(end))).unwrap());
         }
 
         Some(CStr::from_ptr(path.cast()).to_owned())

@@ -1117,12 +1117,11 @@ unsafe fn yylex_token_variable(ps: &mut cmd_parse_state, buf: &mut Vec<u8>) -> b
         name[namelen] = b'\0';
 
         let envent = environ_find(GLOBAL_ENVIRON, (&raw const name).cast());
-        if !envent.is_null() && (*envent).value.is_some() {
-            let value = (*envent).value;
+        if !envent.is_null()
+            && let Some(value) = (*envent).value()
+        {
             // log_debug("%s: %s -> %s", __func__, name, value);
-            let value_ptr: *const u8 = transmute_ptr(value);
-            let value_len = libc::strlen(transmute_ptr(value));
-            yylex_append(buf, core::slice::from_raw_parts(value_ptr, value_len));
+            yylex_append(buf, value);
         }
         true
     }
@@ -1152,10 +1151,12 @@ unsafe fn yylex_token_tilde(ps: &mut cmd_parse_state, buf: &mut Vec<u8>) -> bool
 
         if name[0] == b'\0' {
             let envent = environ_find(GLOBAL_ENVIRON, c!("HOME"));
-            if let Some(value) = NonNull::new(envent).and_then(|e| (*e.as_ptr()).value)
-                && *value.as_ptr() != b'\0'
+            if let Some(value) = (!envent.is_null())
+                .then(|| (*envent).value_ptr())
+                .filter(|value| !value.is_null())
+                && *value != b'\0'
             {
-                home = value.as_ptr();
+                home = value;
             } else if let Some(pw) = NonNull::new(libc::getpwuid(libc::getuid())) {
                 home = (*pw.as_ptr()).pw_dir.cast();
             }
