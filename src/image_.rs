@@ -59,7 +59,7 @@ unsafe fn image_free(im: NonNull<image>) {
         ALL_IMAGES_COUNT -= 1;
 
         tailq_remove::<_, discr_entry>((*im).list, im);
-        crate::image_sixel::sixel_free((*im).data);
+        drop(Box::from_raw((*im).data));
         free_((*im).fallback);
         free_(im);
     }
@@ -115,11 +115,11 @@ pub fn image_fallback(sx: u32, sy: u32) -> CString {
     CString::new(buf).unwrap()
 }
 
-pub unsafe fn image_store(s: *mut screen, si: *mut sixel_image) -> *mut image {
+pub unsafe fn image_store(s: *mut screen, si: Box<sixel_image>) -> *mut image {
     unsafe {
         let mut im = Box::new(image {
             s,
-            data: si,
+            data: Box::into_raw(si),
             px: (*s).cx,
             py: (*s).cy,
             sx: 0,
@@ -130,7 +130,7 @@ pub unsafe fn image_store(s: *mut screen, si: *mut sixel_image) -> *mut image {
             all_entry: zeroed(),
         });
 
-        (im.sx, im.sy) = crate::image_sixel::sixel_size_in_cells(&*si);
+        (im.sx, im.sy) = crate::image_sixel::sixel_size_in_cells(&*im.data);
 
         im.fallback = image_fallback(im.sx, im.sy).into_raw().cast();
 
@@ -222,8 +222,9 @@ pub unsafe fn image_scroll_up(s: *mut screen, lines: u32) -> bool {
                 Some(format_args!("3, lines={lines}, sy={sy}")),
             );
 
+            // The part starts at the row lines - py, inside the image: scale gives an image.
             let new = crate::image_sixel::sixel_scale(
-                (*im.as_ptr()).data,
+                &*(*im.as_ptr()).data,
                 0,
                 0,
                 0,
@@ -232,8 +233,13 @@ pub unsafe fn image_scroll_up(s: *mut screen, lines: u32) -> bool {
                 sy,
                 1,
             );
-            crate::image_sixel::sixel_free((*im.as_ptr()).data);
-            (*im.as_ptr()).data = new;
+            let Some(new) = new else {
+                image_free(im);
+                redraw = true;
+                continue;
+            };
+            drop(Box::from_raw((*im.as_ptr()).data));
+            (*im.as_ptr()).data = Box::into_raw(new);
 
             (*im.as_ptr()).py = 0;
             ((*im.as_ptr()).sx, (*im.as_ptr()).sy) =

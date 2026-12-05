@@ -11,7 +11,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::*;
+#![forbid(unsafe_code)]
 
 pub const SIXEL_COLOUR_REGISTERS: u32 = 1024;
 const SIXEL_WIDTH_LIMIT: u32 = 10000;
@@ -367,27 +367,14 @@ pub fn sixel_parse(buf: &[u8], p2: u32, xpixel: u32, ypixel: u32) -> Option<Box<
     Some(si)
 }
 
-/// Free an image (adapter for the callers that hold a raw pointer).
-///
-/// # Safety
-/// `si` must come from `Box::into_raw` of the box of `sixel_parse`, or from `sixel_scale`.
-/// It must not be used after this call.
-pub unsafe fn sixel_free(si: *mut sixel_image) {
-    // SAFETY: the caller owns the image behind `si` (see above).
-    drop(unsafe { Box::from_raw(si) });
-}
-
 pub fn sixel_size_in_cells(si: &sixel_image) -> (u32, u32) {
     (si.x.div_ceil(si.xpixel), si.y().div_ceil(si.ypixel))
 }
 
-/// Scale a part of the image (adapter for callers that hold a raw pointer: `si` is
-/// borrowed, the result is owned by the caller, and `sixel_free` frees it).
-///
-/// # Safety
-/// `si_ptr` must point to a valid image.
-pub unsafe fn sixel_scale(
-    si_ptr: *mut sixel_image,
+/// Scale the part of the image at `ox`,`oy` (in cells) that is `sx` by `sy` cells. None if the
+/// part starts outside the image.
+pub fn sixel_scale(
+    si: &sixel_image,
     mut xpixel: u32,
     mut ypixel: u32,
     ox: u32,
@@ -395,20 +382,18 @@ pub unsafe fn sixel_scale(
     mut sx: u32,
     mut sy: u32,
     colours: i32,
-) -> *mut sixel_image {
+) -> Option<Box<sixel_image>> {
     log_debug!("sixel_scale");
-    // SAFETY: the caller gives a valid image (see above).
-    let si = unsafe { &*si_ptr };
 
     // We want to get the section of the image at ox,oy in image cells and
     // map it onto the same size in terminal cells.
 
     let (cx, cy) = sixel_size_in_cells(si);
     if ox >= cx {
-        return null_mut();
+        return None;
     }
     if oy >= cy {
-        return null_mut();
+        return None;
     }
     if ox + sx >= cx {
         sx = cx - ox;
@@ -458,7 +443,7 @@ pub unsafe fn sixel_scale(
     if colours != 0 {
         new.colours.clone_from(&si.colours);
     }
-    Box::into_raw(new)
+    Some(new)
 }
 
 /// Append `ch` repeated `count` times, using the `!` repeat introducer for more than three.
@@ -600,83 +585,26 @@ fn sixel_print_data(
     out
 }
 
-/// Print an image as a sixel string (adapter for callers that hold raw pointers; `map` may be
-/// null). The buffer is from `xmalloc` and has a NUL after the `size` bytes.
-///
-/// # Safety
-/// `si` must point to a valid image, `map` must be null or point to a valid image, and `size`
-/// must be null or valid for a write.
-pub(crate) unsafe fn sixel_print(
-    si: *mut sixel_image,
-    map: *mut sixel_image,
-    size: *mut usize,
-) -> *mut u8 {
-    // SAFETY: the caller gives valid images (see above).
-    let (si, map) = unsafe { (&*si, map.as_ref()) };
+/// Print an image as a sixel string, with the colour registers of `map` if there is one. None
+/// if the image uses no colour register.
+pub(crate) fn sixel_print(si: &sixel_image, map: Option<&sixel_image>) -> Option<Vec<u8>> {
     let colours = map.map_or(&si.colours, |map| &map.colours);
 
     let used_colours = si.used_colours;
     if used_colours == 0 {
-        return null_mut();
+        return None;
     }
 
     let ra = si.set_ra.then_some((si.ra_x, si.ra_y));
-    let out = sixel_print_data(si.x, si.y(), si.p2, ra, colours, used_colours, |x, y| {
-        sixel_get_pixel(si, x, y)
-    });
-
-    let buf: *mut u8 = xmalloc(out.len() + 1).as_ptr().cast();
-    // SAFETY: buf has out.len() + 1 bytes.
-    unsafe {
-        std::ptr::copy_nonoverlapping(out.as_ptr(), buf, out.len());
-        *buf.add(out.len()) = b'\0';
-        if !size.is_null() {
-            *size = out.len();
-        }
-    }
-    buf
-}
-
-#[expect(dead_code)]
-unsafe fn sixel_to_screen(si: *mut sixel_image) -> *mut screen {
-    unsafe {
-        let mut ctx: screen_write_ctx = zeroed();
-        let mut gc: grid_cell = zeroed();
-
-        let (sx, sy) = sixel_size_in_cells(&*si);
-
-        let s = Box::leak(Box::new(zeroed())) as *mut screen;
-        screen_init(s, sx, sy, 0);
-
-        memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
-        gc.attr |= grid_attr::GRID_ATTR_CHARSET | grid_attr::GRID_ATTR_DIM;
-        utf8_set(&mut gc.data, b'~');
-
-        screen_write_start(&raw mut ctx, s);
-        if sx == 1 || sy == 1 {
-            for y in 0..sy {
-                for x in 0..sx {
-                    grid_view_set_cell(&mut *screen_grid(s), x, y, &gc);
-                }
-            }
-        } else {
-            screen_write_box(
-                &raw mut ctx,
-                sx,
-                sy,
-                box_lines::BOX_LINES_DEFAULT,
-                null(),
-                None,
-            );
-            for y in 1..(sy - 1) {
-                for x in 1..(sx - 1) {
-                    grid_view_set_cell(&mut *screen_grid(s), x, y, &gc);
-                }
-            }
-        }
-        screen_write_stop(&raw mut ctx);
-        s
-    }
+    Some(sixel_print_data(
+        si.x,
+        si.y(),
+        si.p2,
+        ra,
+        colours,
+        used_colours,
+        |x, y| sixel_get_pixel(si, x, y),
+    ))
 }
 
 #[cfg(test)]
@@ -1046,19 +974,10 @@ mod tests {
     #[test]
     fn parsed_image_counts_used_registers() {
         let src = b"q#0;2;100;0;0#3~~~";
-        // SAFETY: src is valid for its length and the image and buffer are freed once.
-        unsafe {
-            let si = sixel_parse(src, 0, 1, 1).map_or(null_mut(), Box::into_raw);
-            assert!(!si.is_null());
-            assert_eq!(((*si).colours.len(), (*si).used_colours), (1, 4));
-            let mut size = 0;
-            let buf = sixel_print(si, null_mut(), &raw mut size);
-            assert!(!buf.is_null());
-            let printed = std::slice::from_raw_parts(buf, size);
-            assert!(printed.ends_with(b"#3~~~\x1b\\"));
-            free_(buf);
-            sixel_free(si);
-        }
+        let si = sixel_parse(src, 0, 1, 1).unwrap();
+        assert_eq!((si.colours.len(), si.used_colours), (1, 4));
+        let printed = sixel_print(&si, None).unwrap();
+        assert!(printed.ends_with(b"#3~~~\x1b\\"));
     }
 
     /// The byte after a repeat count is not checked: as C does it with `u_char` arithmetic, a byte
@@ -1066,18 +985,8 @@ mod tests {
     #[test]
     fn repeat_takes_a_byte_below_the_data_range_with_its_low_bits() {
         let print = |src: &[u8]| {
-            // SAFETY: src is valid for its length and the image and buffer are freed once.
-            unsafe {
-                let si = sixel_parse(src, 0, 1, 1).map_or(null_mut(), Box::into_raw);
-                assert!(!si.is_null());
-                let mut size = 0;
-                let buf = sixel_print(si, null_mut(), &raw mut size);
-                assert!(!buf.is_null());
-                let printed = std::slice::from_raw_parts(buf, size).to_vec();
-                free_(buf);
-                sixel_free(si);
-                printed
-            }
+            let si = sixel_parse(src, 0, 1, 1).unwrap();
+            sixel_print(&si, None).unwrap()
         };
         for byte in [b'-', b'#', b'$', b';', b' ', 0u8] {
             // The data byte with the same six low bits.
@@ -1098,75 +1007,42 @@ mod tests {
     fn scaled_height_is_not_a_multiple_of_six() {
         // 12 pixel rows of 4 pixel cells: one cell of 4 pixels, not (4 / 6) * 6 = 0.
         let src = b"q\"1;1;3;12#0;2;100;0;0~~~-~~~";
-        // SAFETY: src is valid for its length and both images are freed once.
-        unsafe {
-            let si = sixel_parse(src, 0, 1, 4).map_or(null_mut(), Box::into_raw);
-            assert!(!si.is_null());
-            let new = sixel_scale(si, 1, 4, 0, 0, 3, 1, 1);
-            assert!(!new.is_null());
-            assert_eq!(((*new).x, (*new).y()), (3, 4));
-            sixel_free(new);
-            sixel_free(si);
-        }
+        let si = sixel_parse(src, 0, 1, 4).unwrap();
+        let new = sixel_scale(&si, 1, 4, 0, 0, 3, 1, 1).unwrap();
+        assert_eq!((new.x, new.y()), (3, 4));
     }
 
     #[test]
     fn scaled_raster_size_is_offset_then_clamped() {
         // 10 pixels wide, with a raster size of 10x12; a slice 4 wide from x 3.
         let src = b"q\"1;1;10;12#0;2;100;0;0~~~~~~~~~~";
-        // SAFETY: src is valid for its length and both images are freed once.
-        unsafe {
-            let si = sixel_parse(src, 0, 1, 1).map_or(null_mut(), Box::into_raw);
-            assert!(!si.is_null());
-            let new = sixel_scale(si, 1, 1, 3, 0, 4, 1, 1);
-            assert!(!new.is_null());
-            // 10 - 3 = 7 left of the raster size, limited to the 4 of the slice.
-            assert_eq!(((*new).ra_x, (*new).ra_y), (4, 1));
-            sixel_free(new);
-            sixel_free(si);
-        }
+        let si = sixel_parse(src, 0, 1, 1).unwrap();
+        let new = sixel_scale(&si, 1, 1, 3, 0, 4, 1, 1).unwrap();
+        // 10 - 3 = 7 left of the raster size, limited to the 4 of the slice.
+        assert_eq!((new.ra_x, new.ra_y), (4, 1));
     }
 
     #[test]
     fn print_then_parse_round_trips() {
         let src = b"q\"1;1;5;12#0;2;100;0;0#1;2;0;100;0#0@??@@$#1?AA-#1~~~~~";
-        // SAFETY: src and the printed buffer are valid for the lengths passed, and
-        // each image and buffer is freed once.
-        unsafe {
-            let si = sixel_parse(src, 1, 1, 1).map_or(null_mut(), Box::into_raw);
-            assert!(!si.is_null());
-            let mut size = 0;
-            let buf = sixel_print(si, null_mut(), &raw mut size);
-            let printed = std::slice::from_raw_parts(buf, size);
-            assert!(printed.starts_with(b"\x1bP9;1q\"1;1;5;12") && printed.ends_with(b"\x1b\\"));
-            // The parser takes the data after the DCS parameters, from the q.
-            let body =
-                &printed[printed.iter().position(|&b| b == b'q').unwrap()..printed.len() - 2];
-            let si2 = sixel_parse(body, 1, 1, 1).map_or(null_mut(), Box::into_raw);
-            assert!(!si2.is_null());
-            assert_eq!(((*si).x, (*si).y()), ((*si2).x, (*si2).y()));
-            assert_eq!(((*si2).set_ra, (*si2).ra_x, (*si2).ra_y), (true, 5, 12));
-            for y in 0..(*si).y() {
-                for x in 0..(*si).x {
-                    assert_eq!(sixel_get_pixel(&*si, x, y), sixel_get_pixel(&*si2, x, y));
-                }
+        let si = sixel_parse(src, 1, 1, 1).unwrap();
+        let printed = sixel_print(&si, None).unwrap();
+        assert!(printed.starts_with(b"\x1bP9;1q\"1;1;5;12") && printed.ends_with(b"\x1b\\"));
+        // The parser takes the data after the DCS parameters, from the q.
+        let body = &printed[printed.iter().position(|&b| b == b'q').unwrap()..printed.len() - 2];
+        let si2 = sixel_parse(body, 1, 1, 1).unwrap();
+        assert_eq!((si.x, si.y()), (si2.x, si2.y()));
+        assert_eq!((si2.set_ra, si2.ra_x, si2.ra_y), (true, 5, 12));
+        for y in 0..si.y() {
+            for x in 0..si.x {
+                assert_eq!(sixel_get_pixel(&si, x, y), sixel_get_pixel(&si2, x, y));
             }
-            free_(buf);
-            sixel_free(si);
-            sixel_free(si2);
         }
     }
 
     /// The value and the end index that glibc gives for `src` followed by a NUL.
     fn libc_strtoul(src: &[u8]) -> (u64, usize) {
-        let mut c = src.to_vec();
-        c.push(0);
-        let mut end: *mut u8 = null_mut();
-        // SAFETY: c is a NUL-terminated buffer and end is valid for a write.
-        let value = unsafe { libc::strtoul(c.as_ptr(), &raw mut end, 10) };
-        // SAFETY: strtoul sets end inside c.
-        let end = unsafe { end.cast_const().offset_from(c.as_ptr()) };
-        (value as u64, end as usize)
+        crate::libc::strtoul_decimal(src)
     }
 
     /// Every string of `len` bytes from `alphabet`, as the same call of both functions.

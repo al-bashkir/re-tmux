@@ -3348,11 +3348,11 @@ pub unsafe fn screen_write_rawstring(
 #[cfg(feature = "sixel")]
 pub(crate) unsafe fn screen_write_sixelimage(
     ctx: *mut screen_write_ctx,
-    mut si: *mut sixel_image,
+    mut si: Box<sixel_image>,
     bg: u32,
 ) {
     use crate::image_::{image_scroll_up, image_store};
-    use crate::image_sixel::{sixel_free, sixel_scale, sixel_size_in_cells};
+    use crate::image_sixel::{sixel_scale, sixel_size_in_cells};
 
     unsafe {
         let s = (*ctx).s;
@@ -3363,13 +3363,12 @@ pub(crate) unsafe fn screen_write_sixelimage(
         let mut sy: u32;
         let cx: u32 = (*s).cx;
         let cy: u32 = (*s).cy;
-        let new: *mut sixel_image;
 
         if screen_size_y(s) == 1 {
             return;
         }
 
-        let (mut x, mut y) = sixel_size_in_cells(&*si);
+        let (mut x, mut y) = sixel_size_in_cells(&si);
         if x > screen_size_x(s) || y > screen_size_y(s) - 1 {
             if x > screen_size_x(s) - cx {
                 sx = screen_size_x(s) - cx;
@@ -3381,15 +3380,13 @@ pub(crate) unsafe fn screen_write_sixelimage(
             } else {
                 sy = y;
             }
-            new = sixel_scale(si, 0, 0, 0, y - sy, sx, sy, 1);
-            sixel_free(si);
             // Bail out if the image cannot be scaled.
-            if new.is_null() {
+            let Some(new) = sixel_scale(&si, 0, 0, 0, y - sy, sx, sy, 1) else {
                 return;
-            }
+            };
             #[expect(unused_assignments)]
             {
-                (x, y) = sixel_size_in_cells(&*new);
+                (x, y) = sixel_size_in_cells(&new);
             }
             si = new;
         }

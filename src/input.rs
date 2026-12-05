@@ -2713,7 +2713,7 @@ unsafe fn input_dcs_dispatch(ictx: *mut input_ctx) -> i32 {
                 // slice reads as the NUL that follows input_buf).
                 let data = std::slice::from_raw_parts(buf, len);
                 if let Some(si) = sixel_parse(data, p2, (*w).xpixel, (*w).ypixel) {
-                    screen_write_sixelimage(sctx, Box::into_raw(si), (*ictx).cell.cell.bg as _);
+                    screen_write_sixelimage(sctx, si, (*ictx).cell.cell.bg as _);
                 }
             }
         }

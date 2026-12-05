@@ -2626,16 +2626,13 @@ pub unsafe fn tty_cmd_rawstring(tty: *mut tty, ctx: *const tty_ctx) {
 
 #[cfg(feature = "sixel")]
 pub unsafe fn tty_cmd_sixelimage(tty: *mut tty, ctx: *const tty_ctx) {
-    use crate::image_sixel::{sixel_free, sixel_print, sixel_scale, sixel_size_in_cells};
+    use crate::image_sixel::{sixel_print, sixel_scale, sixel_size_in_cells};
 
     unsafe {
         let tty_ctx_data::Image(im) = (*ctx).data else {
             return;
         };
-        let si: *mut sixel_image = (*im).data;
-        let mut new: *mut sixel_image = null_mut();
-        let data: *mut u8;
-        let mut size = 0;
+        let si: &sixel_image = &*(*im).data;
         let cx = (*ctx).ocx;
         let cy = (*ctx).ocy;
 
@@ -2656,7 +2653,7 @@ pub unsafe fn tty_cmd_sixelimage(tty: *mut tty, ctx: *const tty_ctx) {
             fallback = 1;
         }
 
-        let (sx, sy) = sixel_size_in_cells(&*si);
+        let (sx, sy) = sixel_size_in_cells(si);
         log_debug!("tty_cmd_sixelimage: image is {sx}x{sy}");
         if !tty_clamp_area(
             tty,
@@ -2676,31 +2673,28 @@ pub unsafe fn tty_cmd_sixelimage(tty: *mut tty, ctx: *const tty_ctx) {
         }
         log_debug!("tty_cmd_sixelimage: clamping to {i},{j}-{rx},{ry} fallback={fallback}");
 
-        if fallback == 1 {
-            data = xstrdup((*im).fallback).as_ptr();
-            size = strlen(data);
+        let data = if fallback == 1 {
+            Some(CStr::from_ptr((*im).fallback.cast()).to_bytes().to_vec())
         } else {
-            new = sixel_scale(si, (*tty).xpixel, (*tty).ypixel, i, j, rx, ry, 0);
-            if new.is_null() {
+            let Some(new) = sixel_scale(si, (*tty).xpixel, (*tty).ypixel, i, j, rx, ry, 0) else {
                 return;
-            }
+            };
 
-            data = sixel_print(new, si, &raw mut size);
-        }
-        if !data.is_null() {
-            log_debug!("tty_cmd_sixelimage: {} bytes: {}", size, _s(data));
+            sixel_print(&new, Some(si))
+        };
+        if let Some(data) = data {
+            log_debug!(
+                "tty_cmd_sixelimage: {} bytes: {}",
+                data.len(),
+                String::from_utf8_lossy(&data)
+            );
             tty_region_off(tty);
             tty_margin_off(tty);
             tty_cursor(tty, x, y);
 
             (*tty).flags |= tty_flags::TTY_NOBLOCK;
-            tty_add(tty, data, size);
+            tty_add(tty, data.as_ptr(), data.len());
             tty_invalidate(tty);
-            free_(data);
-        }
-
-        if fallback == 0 {
-            sixel_free(new);
         }
     }
 }

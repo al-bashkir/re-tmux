@@ -115,6 +115,20 @@ pub unsafe fn strtoul(s: *const u8, endp: *mut *mut u8, base: i32) -> u64 {
     unsafe { ::libc::strtoul(s.cast(), endp.cast(), base) }
 }
 
+/// strtoul in base 10 of `src` followed by a NUL: the value and the index where the number
+/// ends. For tests that compare a parser with glibc.
+#[cfg(all(test, feature = "sixel"))]
+pub(crate) fn strtoul_decimal(src: &[u8]) -> (u64, usize) {
+    let mut c = src.to_vec();
+    c.push(0);
+    let mut end: *mut u8 = std::ptr::null_mut();
+    // SAFETY: c is a NUL-terminated buffer and end is valid for a write.
+    let value = unsafe { strtoul(c.as_ptr(), &raw mut end, 10) };
+    // SAFETY: strtoul sets end inside c.
+    let end = unsafe { end.cast_const().offset_from(c.as_ptr()) };
+    (value, end as usize)
+}
+
 pub unsafe fn strtod(s: *const u8, endp: *mut *mut u8) -> f64 {
     unsafe { ::libc::strtod(s.cast(), endp.cast()) }
 }
