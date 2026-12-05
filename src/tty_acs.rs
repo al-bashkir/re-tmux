@@ -246,3 +246,64 @@ pub unsafe fn tty_acs_reverse_get(_tty: *const tty, s: *const u8, slen: usize) -
         table[entry].key as _
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The key for the bytes of a character: the bytes sit in a cell buffer that is zero after
+    /// them, as in a grid cell, and `slen` is the size of the character.
+    fn reverse(bytes: &[u8], slen: usize) -> i32 {
+        let mut data = [0u8; UTF8_SIZE];
+        data[..bytes.len()].copy_from_slice(bytes);
+        // SAFETY: data is a C string and the tty is not used.
+        unsafe { tty_acs_reverse_get(std::ptr::null(), data.as_ptr(), slen) }
+    }
+
+    #[test]
+    fn the_two_byte_character_is_a_bullet() {
+        assert_eq!(reverse(&[0o302, 0o267], 2), i32::from(b'~'));
+        // Other two-byte characters have no key.
+        assert_eq!(reverse(&[0o302, 0o260], 2), -1);
+        assert_eq!(reverse(&[0o317, 0o200], 2), -1);
+    }
+
+    #[test]
+    fn every_three_byte_entry_has_its_key() {
+        for e in &TTY_ACS_REVERSE3 {
+            let bytes = &e.string[..3];
+            assert_eq!(reverse(bytes, 3), i32::from(e.key), "{bytes:?}");
+        }
+    }
+
+    #[test]
+    fn the_table_is_in_the_order_of_strcmp() {
+        for pair in TTY_ACS_REVERSE3.windows(2) {
+            assert!(pair[0].string < pair[1].string, "{:?}", pair[0].string);
+        }
+    }
+
+    #[test]
+    fn other_sizes_and_unknown_characters_have_no_key() {
+        // Box drawing characters that are not in the table.
+        assert_eq!(reverse(&[0o342, 0o224, 0o205], 3), -1);
+        assert_eq!(reverse(&[0o342, 0o226, 0o222], 3), -1);
+        assert_eq!(reverse(&[0o342, 0o224, 0o200], 0), -1);
+        assert_eq!(reverse(&[0o342, 0o224, 0o200], 1), -1);
+        assert_eq!(reverse(&[0o342, 0o224, 0o200], 4), -1);
+        assert_eq!(reverse(&[0o342, 0o224, 0o200, 0o200], 4), -1);
+        assert_eq!(reverse(b"", 3), -1);
+        assert_eq!(reverse(b"a", 2), -1);
+    }
+
+    #[test]
+    fn the_size_picks_the_table_and_the_string_ends_at_its_nul() {
+        // A three-byte character with the size 2 is looked up in the table of two bytes.
+        assert_eq!(reverse(&[0o342, 0o224, 0o200], 2), -1);
+        // A two-byte character with the size 3 is looked up in the table of three bytes.
+        assert_eq!(reverse(&[0o302, 0o267], 3), -1);
+        // A byte after the character that is not NUL changes the string.
+        assert_eq!(reverse(&[0o342, 0o224, 0o200, b'x'], 3), -1);
+        assert_eq!(reverse(&[0o302, 0o267, b'x'], 2), -1);
+    }
+}
