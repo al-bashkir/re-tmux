@@ -2282,7 +2282,7 @@ unsafe fn input_csi_dispatch_winops(ictx: *mut input_ctx) {
                     m += 1;
                     match input_get(ictx, m as u32, 0, -1) {
                         -1 => return,
-                        0 | 2 => screen_push_title(sctx.s),
+                        0 | 2 => screen_push_title(&mut *sctx.s),
                         _ => (),
                     }
                 }
@@ -2291,9 +2291,9 @@ unsafe fn input_csi_dispatch_winops(ictx: *mut input_ctx) {
                     match input_get(ictx, m as u32, 0, -1) {
                         -1 => return,
                         0 | 2 => {
-                            screen_pop_title(sctx.s);
+                            screen_pop_title(&mut *sctx.s);
                             if !wp.is_null() {
-                                input_fire_pane_title_changed(wp, (*sctx.s).title);
+                                input_fire_pane_title_changed(wp, (*sctx.s).title_ptr());
                                 server_redraw_window_borders(w);
                                 server_status_window(w);
                             }
@@ -2810,7 +2810,7 @@ unsafe fn input_exit_osc(ictx: *mut input_ctx) {
             0 | 2 => {
                 if !wp.is_null()
                     && options_get_number_((*wp).options, "allow-set-title") != 0
-                    && screen_set_title((*sctx).s, p.cast(), true) != 0
+                    && screen_set_title(&mut *(*sctx).s, CStr::from_ptr(p.cast()).to_bytes(), true)
                 {
                     input_fire_pane_title_changed(wp, p.cast());
                     server_redraw_window_borders((*wp).window);
@@ -2819,7 +2819,9 @@ unsafe fn input_exit_osc(ictx: *mut input_ctx) {
             }
             4 => input_osc_4(ictx, p.cast()),
             7 => {
-                if !wp.is_null() && screen_set_path((*sctx).s, p.cast(), true) != 0 {
+                if !wp.is_null()
+                    && screen_set_path(&mut *(*sctx).s, CStr::from_ptr(p.cast()).to_bytes(), true)
+                {
                     server_redraw_window_borders((*wp).window);
                     server_status_window((*wp).window);
                 }
@@ -2864,7 +2866,11 @@ unsafe fn input_exit_apc(ictx: *mut input_ctx) {
 
         if !wp.is_null()
             && options_get_number_((*wp).options, "allow-set-title") != 0
-            && screen_set_title((*sctx).s, (*ictx).input_buf.cast(), true) != 0
+            && screen_set_title(
+                &mut *(*sctx).s,
+                CStr::from_ptr((*ictx).input_buf.cast()).to_bytes(),
+                true,
+            )
         {
             input_fire_pane_title_changed(wp, (*ictx).input_buf.cast());
             server_redraw_window_borders((*wp).window);

@@ -272,7 +272,7 @@ unsafe fn pane_key_of<'a>(wp: *mut window_pane) -> (pane_key<'a>, *mut window_pa
             zindex,
             sx: (*wp).sx,
             sy: (*wp).sy,
-            title: cstr_bytes((*(*wp).screen).title).unwrap_or_default(),
+            title: (*(*wp).screen).title(),
         }
     };
     (key, wp)

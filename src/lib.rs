@@ -1108,10 +1108,14 @@ struct progress_bar {
 /// grids (`screen_take` moves a screen out).
 #[repr(C)]
 struct screen {
-    title: *mut u8,
-    path: *mut u8,
-    titles: *mut screen_titles,
-    ntitles: u32,
+    /// the title (none until `screen_init`; read it with `title`)
+    title: Option<Box<CString>>,
+    /// the path (none until a program sets it)
+    path: Option<Box<CString>>,
+    /// the pushed titles, the newest last (none until the first push). The Box makes the field
+    /// one pointer, null for none: Rust promises that all zero bytes are `None` only for that.
+    #[expect(clippy::box_collection)]
+    titles: Option<Box<Vec<CString>>>,
 
     /// grid data (none until `screen_init`)
     grid: Option<Box<grid>>,

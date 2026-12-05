@@ -316,7 +316,11 @@ unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         }
         if args_has(args, 'T') {
             let title = format_single_from_target(item, args_get_(args, 'T'));
-            screen_set_title(&raw mut (*new_wp).base, title, false);
+            screen_set_title(
+                &mut (*new_wp).base,
+                CStr::from_ptr(title.cast()).to_bytes(),
+                false,
+            );
             input_fire_pane_title_changed(new_wp, title);
             free_(title);
         }

@@ -335,24 +335,29 @@ pub unsafe fn get_timer() -> u64 {
 /// are escaped (so no C0 characters get through). A name from a program (`untrusted`) has every
 /// `#(` changed to `_(`: it runs a command; `#[` is a style and is useful. An empty name is a name.
 pub unsafe fn clean_name(name: *const u8, untrusted: bool) -> Option<String> {
-    unsafe {
-        if !utf8_isvalid(CStr::from_ptr(name.cast()).to_bytes()) {
-            return None;
-        }
-        let mut copy = std::slice::from_raw_parts(name, strlen(name)).to_vec();
-        if untrusted {
-            for i in 0..copy.len() {
-                if copy[i] == b'#' && copy.get(i + 1) == Some(&b'(') {
-                    copy[i] = b'_';
-                }
+    // SAFETY: as the caller says: `name` is a NUL terminated string.
+    clean_name_bytes(unsafe { CStr::from_ptr(name.cast()) }.to_bytes(), untrusted)
+}
+
+/// `clean_name` for the bytes of a name (the name ends at the first NUL).
+pub fn clean_name_bytes(name: &[u8], untrusted: bool) -> Option<String> {
+    let name = until_nul(name);
+    if !utf8_isvalid(name) {
+        return None;
+    }
+    let mut copy = name.to_vec();
+    if untrusted {
+        for i in 0..copy.len() {
+            if copy[i] == b'#' && copy.get(i + 1) == Some(&b'(') {
+                copy[i] = b'_';
             }
         }
-        let new_name = utf8_stravis(
-            &copy,
-            vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE | vis_flags::VIS_TAB | vis_flags::VIS_NL,
-        );
-        Some(String::from_utf8_lossy(&new_name).into_owned())
     }
+    let new_name = utf8_stravis(
+        &copy,
+        vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE | vis_flags::VIS_TAB | vis_flags::VIS_NL,
+    );
+    Some(String::from_utf8_lossy(&new_name).into_owned())
 }
 
 /// Check a name given by a command: reject it if it is not valid UTF-8 (an empty name is

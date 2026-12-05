@@ -32,35 +32,8 @@ pub struct screen_sel {
     pub cell: grid_cell,
 }
 
-impl_tailq_entry!(screen_title_entry, entry, tailq_entry<screen_title_entry>);
-/// Entry on title stack.
-#[repr(C)]
-pub struct screen_title_entry {
-    pub text: *mut u8,
-
-    pub entry: tailq_entry<screen_title_entry>,
-}
-pub type screen_titles = tailq_head<screen_title_entry>;
-
-/// Free titles stack.
-pub unsafe fn screen_free_titles(s: *mut screen) {
-    unsafe {
-        if (*s).titles.is_null() {
-            return;
-        }
-
-        while let Some(title_entry) = NonNull::new(tailq_first((*s).titles)) {
-            let title_entry = title_entry.as_ptr();
-            tailq_remove((*s).titles, title_entry);
-            free_((*title_entry).text);
-            free_(title_entry);
-        }
-
-        free_((*s).titles);
-        (*s).titles = null_mut();
-        (*s).ntitles = 0;
-    }
-}
+/// The most titles that the stack keeps.
+const TITLES_MAX: usize = 10;
 
 /// The grid of a screen (adapter for code that holds a raw pointer to a screen: the grid is
 /// reached through this function, so that the way the screen holds it can change in one place).
@@ -84,6 +57,31 @@ impl screen {
     pub unsafe fn grid(&self) -> &grid {
         self.grid.as_deref().expect("screen not initialised")
     }
+
+    /// The title, without the NUL (empty for a screen that is not initialised).
+    pub fn title(&self) -> &[u8] {
+        self.title.as_deref().map_or(&[], |t| t.to_bytes())
+    }
+
+    /// The path, without the NUL (none until a program sets it).
+    pub fn path(&self) -> Option<&[u8]> {
+        self.path.as_deref().map(|p| p.to_bytes())
+    }
+
+    /// The title as a C string (adapter for code that reads a C string). It is valid until the
+    /// title changes or the screen is freed; it is "" for a screen that is not initialised.
+    pub fn title_ptr(&self) -> *const u8 {
+        self.title
+            .as_deref()
+            .map_or(c"".as_ptr(), |t| t.as_ptr())
+            .cast()
+    }
+
+    /// The path as a C string, null if there is none (adapter for code that reads a C string). It
+    /// is valid until the path changes or the screen is freed.
+    pub fn path_ptr(&self) -> *const u8 {
+        self.path.as_deref().map_or(null(), |p| p.as_ptr().cast())
+    }
 }
 
 /// Create a new screen.
@@ -93,10 +91,9 @@ pub unsafe fn screen_init(s: *mut screen, sx: u32, sy: u32, hlimit: u32) {
         std::ptr::write(&raw mut (*s).grid, Some(grid_create(sx, sy, hlimit)));
         std::ptr::write(&raw mut (*s).saved_grid, None);
 
-        (*s).title = xstrdup_(c"").as_ptr();
-        (*s).titles = null_mut();
-        (*s).ntitles = 0;
-        (*s).path = null_mut();
+        std::ptr::write(&raw mut (*s).title, Some(Box::default()));
+        std::ptr::write(&raw mut (*s).titles, None);
+        std::ptr::write(&raw mut (*s).path, None);
 
         (*s).cstyle = screen_cursor_style::SCREEN_CURSOR_DEFAULT;
         (*s).default_cstyle = screen_cursor_style::SCREEN_CURSOR_DEFAULT;
@@ -168,7 +165,7 @@ pub unsafe fn screen_reinit(s: *mut screen) {
         grid_clear_lines(&mut *screen_grid(s), hsize, sy, 8);
 
         screen_clear_selection(s);
-        screen_free_titles(s);
+        (*s).titles = None;
         screen_set_progress_bar(s, progress_bar_state::PROGRESS_BAR_HIDDEN, 0);
 
         #[cfg(feature = "sixel")]
@@ -193,8 +190,8 @@ pub unsafe fn screen_free(s: *mut screen) {
     unsafe {
         free_((*s).sel);
         (*s).tabs = None;
-        free_((*s).path);
-        free_((*s).title);
+        (*s).path = None;
+        (*s).title = None;
 
         if !(*s).write_list.is_null() {
             screen_write_free_list(s);
@@ -211,7 +208,7 @@ pub unsafe fn screen_free(s: *mut screen) {
         if let Some(hl) = (*s).hyperlinks {
             hyperlinks_free(hl);
         }
-        screen_free_titles(s);
+        (*s).titles = None;
 
         // Images saved when entering the alternate screen stay in the store: move them back so
         // they are freed here.
@@ -300,77 +297,53 @@ pub unsafe fn screen_set_cursor_colour(s: *mut screen, colour: c_int) {
 
 /// Set screen title. A title that comes from an escape sequence (`untrusted`) cannot have a # (it
 /// could start a format); one set by a command can.
-pub unsafe fn screen_set_title(s: *mut screen, title: *const u8, untrusted: bool) -> c_int {
-    unsafe {
-        let Some(new_title) = clean_name(title, untrusted) else {
-            return 0;
-        };
-        free_((*s).title);
-        (*s).title = xstrdup__(&new_title);
-        1
-    }
+pub fn screen_set_title(s: &mut screen, title: &[u8], untrusted: bool) -> bool {
+    let Some(new_title) = clean_name_bytes(title, untrusted) else {
+        return false;
+    };
+    // The cleaned title has no NUL: the name ended at the first one.
+    s.title = Some(Box::new(CString::new(new_title).unwrap_or_default()));
+    true
 }
 
-/// Set screen path. Returns 0 if the path is not valid.
-pub unsafe fn screen_set_path(s: *mut screen, path: *const u8, untrusted: bool) -> c_int {
-    unsafe {
-        let Some(new_path) = clean_name(path, untrusted) else {
-            return 0;
-        };
-        free_((*s).path);
-        (*s).path = xstrdup__(&new_path);
-        1
-    }
+/// Set screen path. Returns false if the path is not valid.
+pub fn screen_set_path(s: &mut screen, path: &[u8], untrusted: bool) -> bool {
+    let Some(new_path) = clean_name_bytes(path, untrusted) else {
+        return false;
+    };
+    // The cleaned path has no NUL: the name ended at the first one.
+    s.path = Some(Box::new(CString::new(new_path).unwrap_or_default()));
+    true
 }
 
 /// Push the current title onto the stack.
-pub unsafe fn screen_push_title(s: *mut screen) {
-    unsafe {
-        log_debug!("screen_push_title: {}", (*s).ntitles);
+pub fn screen_push_title(s: &mut screen) {
+    log_debug!(
+        "screen_push_title: {}",
+        s.titles.as_ref().map_or(0, |t| t.len())
+    );
 
-        // Keep at most 10 titles: drop the oldest ones.
-        while (*s).ntitles >= 10 {
-            let title_entry = tailq_last((*s).titles);
-            tailq_remove((*s).titles, title_entry);
-            free_((*title_entry).text);
-            free_(title_entry);
-            (*s).ntitles -= 1;
-        }
+    let title = s.title.as_deref().cloned().unwrap_or_default();
+    let titles = s.titles.get_or_insert_with(Default::default);
 
-        if (*s).titles.is_null() {
-            (*s).titles = Box::leak(Box::new(screen_titles {
-                tqh_first: null_mut(),
-                tqh_last: null_mut(),
-            }));
-            tailq_init((*s).titles);
-        }
-
-        let title_entry = Box::leak(Box::new(screen_title_entry {
-            text: xstrdup((*s).title).as_ptr(),
-            entry: tailq_entry::default(),
-        }));
-        tailq_insert_head((*s).titles, title_entry);
-        (*s).ntitles += 1;
+    // Keep at most 10 titles: drop the oldest ones (the first).
+    while titles.len() >= TITLES_MAX {
+        titles.remove(0);
     }
+    titles.push(title);
 }
 
 /// Pop a title from the stack and set it as the screen title. If the stack is empty, do nothing.
-pub unsafe fn screen_pop_title(s: *mut screen) {
-    unsafe {
-        if (*s).titles.is_null() {
-            return;
-        }
+pub fn screen_pop_title(s: &mut screen) {
+    let Some(titles) = s.titles.as_mut() else {
+        return;
+    };
 
-        log_debug!("screen_pop_title: {}", (*s).ntitles);
+    log_debug!("screen_pop_title: {}", titles.len());
 
-        if let Some(title_entry) = NonNull::new(tailq_first((*s).titles)) {
-            // The title was cleaned when it was set: do not clean it again.
-            free_((*s).title);
-            (*s).title = (*title_entry.as_ptr()).text;
-            tailq_remove((*s).titles, title_entry.as_ptr());
-            free_(title_entry.as_ptr());
-            (*s).ntitles -= 1;
-        }
+    if let Some(title) = titles.pop() {
+        // The title was cleaned when it was set: do not clean it again.
+        s.title = Some(Box::new(title));
     }
 }
 
@@ -1045,6 +1018,62 @@ mod tests {
         let s: screen = unsafe { std::mem::zeroed() };
         assert!(s.hyperlinks.is_none());
         std::mem::forget(s);
+    }
+
+    // The title and the path stop at the first NUL, a name that is not valid UTF-8 is refused (the
+    // old one stays), and a program cannot start a command with #(.
+    #[test]
+    fn a_title_and_a_path_are_cleaned_when_they_are_set() {
+        // SAFETY: all zero bytes are a screen (see `screen`); a zeroed screen has no title or path.
+        let mut s: screen = unsafe { std::mem::zeroed() };
+        assert_eq!(s.title(), b"");
+        assert_eq!(s.path(), None);
+        assert!(s.path_ptr().is_null());
+        // SAFETY: the pointer is a C string that `title_ptr` gives.
+        assert_eq!(
+            unsafe { CStr::from_ptr(s.title_ptr().cast()) }.to_bytes(),
+            b""
+        );
+
+        assert!(screen_set_title(&mut s, b"a#(b)\0c", true));
+        assert_eq!(s.title(), b"a_(b)");
+        assert!(screen_set_title(&mut s, b"a#(b)", false));
+        assert_eq!(s.title(), b"a#(b)");
+        assert!(!screen_set_title(&mut s, b"a\xffb", false));
+        assert_eq!(s.title(), b"a#(b)");
+
+        assert!(screen_set_path(&mut s, b"/tmp/a\\b\0c", false));
+        assert_eq!(s.path(), Some(&b"/tmp/a\\\\b"[..]));
+        assert!(!screen_set_path(&mut s, b"\xff", false));
+        assert_eq!(s.path(), Some(&b"/tmp/a\\\\b"[..]));
+        // SAFETY: the pointer is a C string that `path_ptr` gives.
+        assert_eq!(
+            unsafe { CStr::from_ptr(s.path_ptr().cast()) }.to_bytes(),
+            b"/tmp/a\\\\b"
+        );
+    }
+
+    // The stack gives the titles back newest first, keeps ten, and a pop on an empty stack does
+    // nothing.
+    #[test]
+    fn the_title_stack_keeps_ten_and_pops_the_newest_first() {
+        // SAFETY: all zero bytes are a screen (see `screen`).
+        let mut s: screen = unsafe { std::mem::zeroed() };
+        screen_pop_title(&mut s);
+        assert_eq!(s.title(), b"");
+
+        for i in 0..12 {
+            assert!(screen_set_title(&mut s, format!("t{i}").as_bytes(), false));
+            screen_push_title(&mut s);
+        }
+        assert_eq!(s.titles.as_ref().map(|t| t.len()), Some(10));
+        assert!(screen_set_title(&mut s, b"now", false));
+        for i in (2..12).rev() {
+            screen_pop_title(&mut s);
+            assert_eq!(s.title(), format!("t{i}").as_bytes());
+        }
+        screen_pop_title(&mut s);
+        assert_eq!(s.title(), b"t2");
     }
 
     /// The text of `mode` (it is in a static buffer, so one test uses this function).

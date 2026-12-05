@@ -2936,11 +2936,8 @@ pub unsafe fn server_client_set_path(c: *mut client) {
         if (*s).curw.is_null() || (*(*(*s).curw).window).active.is_null() {
             return;
         }
-        let path = if (*(*(*(*s).curw).window).active).base.path.is_null() {
-            c!("")
-        } else {
-            (*(*(*(*s).curw).window).active).base.path
-        };
+        let path = (*(*(*(*s).curw).window).active).base.path_ptr();
+        let path = if path.is_null() { c!("") } else { path };
         if (*c).path.is_null() || libc::strcmp(path, (*c).path) != 0 {
             free_((*c).path);
             (*c).path = xstrdup(path).as_ptr();

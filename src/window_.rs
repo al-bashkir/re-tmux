@@ -1614,7 +1614,11 @@ pub unsafe fn window_pane_create(
         );
 
         if gethostname(host.as_mut_ptr(), size_of_val(&host)) == 0 {
-            screen_set_title(&raw mut (*wp).base, host.as_ptr(), false);
+            screen_set_title(
+                &mut (*wp).base,
+                CStr::from_ptr(host.as_ptr().cast()).to_bytes(),
+                false,
+            );
         }
 
         wp
