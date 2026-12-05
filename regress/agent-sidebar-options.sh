@@ -44,6 +44,8 @@ stop_server $TMUX2
 stop_server $TMUX
 
 $TMUX new -d -x120 -y24 -s main cat || { cleanup; exit 1; }
+$TMUX set -s dark-theme-yellow colour208 || fail "set failed"
+$TMUX set -s light-theme-yellow colour208 || fail "set failed"
 $TMUX neww -d "$D/claude" || fail "neww failed"
 $TMUX2 new -d -x120 -y24 "env TERM=xterm-256color LC_ALL=C.UTF-8 $TMUX -u attach" ||
 	fail "new failed"
@@ -66,10 +68,11 @@ wait_width 100
 $TMUX set -g @agents-width 0 || fail "set failed"
 wait_width 90
 
-# The dot of a working agent is yellow, and the option changes it.
+# The dot of a working agent has the theme colour yellow (here colour208 in both themes), and the
+# option changes it.
 E=$(printf '\033')
 $TMUX set-agent-state -t%1 working || fail "set-agent-state failed"
-wait_until "the dot is not yellow" '$TMUX2 capture-pane -ep -t0 | grep -q "${E}\[33m●"'
+wait_until "the dot is not the theme yellow" '$TMUX2 capture-pane -ep -t0 | grep -q "${E}\[38;5;208m●"'
 $TMUX set -g @agents-colour-working red || fail "set failed"
 wait_until "the dot is not red" '$TMUX2 capture-pane -ep -t0 | grep -q "${E}\[31m●"'
 

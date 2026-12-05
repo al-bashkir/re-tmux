@@ -712,6 +712,15 @@ const COLOUR_THEME_COUNT: usize = 10;
 /// The index of the theme colour light grey.
 const COLOUR_THEME_LIGHT_GREY: i32 = 2;
 
+/// The index of the theme colour green.
+const COLOUR_THEME_GREEN: i32 = 4;
+
+/// The index of the theme colour yellow.
+const COLOUR_THEME_YELLOW: i32 = 5;
+
+/// The index of the theme colour red.
+const COLOUR_THEME_RED: i32 = 6;
+
 /// The index of the theme colour cyan.
 const COLOUR_THEME_CYAN: i32 = 8;
 
