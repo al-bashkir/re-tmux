@@ -12,15 +12,13 @@ use crate::options_::options_get_user;
 use crate::*;
 
 /// The platform that a command is made for. The builders take it as an argument, so the commands
-/// of both are tested on one machine. No word of this commit needs it yet.
+/// of both are tested on one machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[expect(dead_code)]
 pub enum Os {
     Linux,
     MacOs,
 }
 
-#[expect(dead_code)]
 impl Os {
     pub fn current() -> Os {
         if cfg!(target_os = "macos") {
@@ -31,8 +29,10 @@ impl Os {
     }
 }
 
-/// The seconds between two runs when `@bar-<word>-interval` is not set.
+/// The seconds between two runs when `@bar-<word>-interval` is not set: 5, but 1200 for the words
+/// that call a service on the network (the public address, the weather).
 const DEFAULT_INTERVAL: u64 = 5;
+const SERVICE_INTERVAL: u64 = 1200;
 
 // ---- Version control: git ----
 
@@ -540,6 +540,215 @@ pub fn krbtgt_text(r: &ToolResult, principal: &[u8], label: &[u8]) -> Vec<u8> {
     }
 }
 
+// ---- network, network-ping, network-public-ip ----
+
+/// The command of the network word: the first host that answers a ping decides `online` (then the
+/// Wi-Fi tool prints its interfaces); none is `offline`. Each host is one quoted word.
+pub fn network_command(hosts: &[u8], os: Os) -> Vec<u8> {
+    let hosts = hosts
+        .split(u8::is_ascii_whitespace)
+        .filter(|h| !h.is_empty())
+        .map(sh_quote)
+        .collect::<Vec<_>>()
+        .join(&b' ');
+    let (ping_time, wifi): (&[u8], &[u8]) = match os {
+        // WSL has no `iw` that sees the Wi-Fi of Windows: `netsh.exe` does.
+        Os::Linux => (
+            b"-w 1",
+            b"if grep -qi microsoft /proc/version 2>/dev/null && command -v netsh.exe >/dev/null; then netsh.exe wlan show interfaces; else iw dev; fi",
+        ),
+        Os::MacOs => (
+            b"-t 1",
+            b"d=$(networksetup -listallhardwareports | awk '/Hardware Port: Wi-Fi/ { getline; print $2; exit }'); [ -n \"$d\" ] && ipconfig getsummary \"$d\"",
+        ),
+    };
+    [
+        &b"for h in "[..],
+        &hosts,
+        b"; do if ping -c 1 ",
+        ping_time,
+        b" \"$h\" >/dev/null 2>&1; then echo online; ",
+        wifi,
+        b"; exit 0; fi; done; echo offline",
+    ]
+    .concat()
+}
+
+/// The name of the Wi-Fi network in the output of `iw dev` (`ssid <name>`), of `netsh.exe wlan
+/// show interfaces` and of `ipconfig getsummary` (`SSID : <name>`; `BSSID` is not a match).
+fn ssid(output: &[u8]) -> Option<&[u8]> {
+    output.split(|&b| b == b'\n').find_map(|line| {
+        let line = line.trim_ascii();
+        let name = line
+            .strip_prefix(b"ssid ")
+            .or_else(|| {
+                line.strip_prefix(b"SSID")?
+                    .trim_ascii_start()
+                    .strip_prefix(b":")
+            })?
+            .trim_ascii();
+        (!name.is_empty()).then_some(name)
+    })
+}
+
+/// The text of the network word: the name of the Wi-Fi network (after `wifi_label`), or
+/// `ethernet_label` when online with no such name, or `offline_label`.
+pub fn network_text(
+    r: &ToolResult,
+    wifi_label: &[u8],
+    ethernet_label: &[u8],
+    offline_label: &[u8],
+) -> Vec<u8> {
+    let mut lines = r.output.splitn(2, |&b| b == b'\n');
+    let first = lines.next().unwrap_or_default().trim_ascii();
+    if r.exit != Some(0) {
+        Vec::new()
+    } else if first == b"offline" {
+        offline_label.to_vec()
+    } else if first != b"online" {
+        Vec::new()
+    } else if let Some(name) = ssid(lines.next().unwrap_or_default()) {
+        [wifi_label, name].concat()
+    } else {
+        ethernet_label.to_vec()
+    }
+}
+
+/// The command of the network-ping word: one ping, 2 seconds at most.
+pub fn ping_command(server: &[u8], os: Os) -> Vec<u8> {
+    let deadline: &[u8] = match os {
+        Os::Linux => b"-w 2",
+        Os::MacOs => b"-t 2",
+    };
+    [&b"ping -c 1 "[..], deadline, b" ", &sh_quote(server)].concat()
+}
+
+/// The text of the network-ping word: the average round trip time (`min/avg/max/...` of Linux
+/// and of macOS) as the ping prints it, and ` ms`. A failed ping shows nothing.
+pub fn ping_text(r: &ToolResult) -> Vec<u8> {
+    let avg = (r.exit == Some(0))
+        .then(|| {
+            r.output
+                .split(|&b| b == b'\n')
+                .find(|l| l.windows(12).any(|w| w == b"min/avg/max/"))
+                .and_then(|l| l.split(|&b| b == b'=').nth(1))
+                .and_then(|values| values.trim_ascii().split(|&b| b == b'/').nth(1))
+        })
+        .flatten()
+        .filter(|avg| !avg.is_empty());
+    avg.map_or_else(Vec::new, |avg| [avg, b" ms"].concat())
+}
+
+/// The command of the network-public-ip word.
+pub const PUBLIC_IP_COMMAND: &[u8] = b"curl -sS --max-time 10 https://ifconfig.me";
+
+/// The text of the network-public-ip word: `<label><address>` (no space). The answer of the
+/// service is untrusted: only one token of hex digits, `.` and `:` (45 bytes at most, the longest
+/// IPv6 text) is shown, so a page of HTML is not.
+pub fn public_ip_text(r: &ToolResult, label: &[u8]) -> Vec<u8> {
+    let ip = r.output.trim_ascii();
+    let valid = r.exit == Some(0)
+        && !ip.is_empty()
+        && ip.len() <= 45
+        && ip
+            .iter()
+            .all(|&b| b.is_ascii_hexdigit() || b == b'.' || b == b':');
+    if valid {
+        [label, ip].concat()
+    } else {
+        Vec::new()
+    }
+}
+
+// ---- weather ----
+
+/// `text` for a URL: every byte but `A-Za-z0-9-._~` as `%XX`.
+pub fn url_encode(text: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    for &b in text {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(b);
+        } else {
+            out.extend_from_slice(format!("%{b:02X}").as_bytes());
+        }
+    }
+    out
+}
+
+/// The command of the weather word: the body of the answer of wttr.in, a line break and the HTTP
+/// code. The encoded location has no byte that the quotes of the URL do not hold.
+pub fn weather_command(location: &[u8], fahrenheit: bool) -> Vec<u8> {
+    [
+        &br"curl -sSL --max-time 10 -w '\n%{http_code}' 'https://wttr.in/"[..],
+        &url_encode(location),
+        b"?format=%C:%t:%l&",
+        if fahrenheit { b"u" } else { b"m" },
+        b"'",
+    ]
+    .concat()
+}
+
+/// The text of the weather word: `<icon> <temperature> <location>` from `<condition>:<temperature>:
+/// <location>` (the body of the answer), `Unknown Location` for the HTTP code 404, else `Weather
+/// Unavailable`. With `hide_errors` the two errors show nothing.
+pub fn weather_text(r: &ToolResult, show_location: bool, hide_errors: bool) -> Vec<u8> {
+    let error = |text: &[u8]| {
+        if hide_errors {
+            Vec::new()
+        } else {
+            text.to_vec()
+        }
+    };
+    if r.exit != Some(0) {
+        return error(b"Weather Unavailable");
+    }
+    let Some(cut) = r.output.iter().rposition(|&b| b == b'\n') else {
+        return error(b"Weather Unavailable");
+    };
+    let (body, code) = (
+        r.output[..cut].trim_ascii(),
+        r.output[cut + 1..].trim_ascii(),
+    );
+    let fields = body.split(|&b| b == b':').collect::<Vec<_>>();
+    if code == b"404" {
+        return error(b"Unknown Location");
+    }
+    let [condition, temperature, .., location] = fields[..] else {
+        return error(b"Weather Unavailable");
+    };
+    if code != b"200" {
+        return error(b"Weather Unavailable");
+    }
+    let condition = condition.to_ascii_lowercase();
+    let has = |part: &[u8]| condition.windows(part.len()).any(|w| w == part);
+    let icon: &[u8] = if has(b"snow") {
+        "❄".as_bytes()
+    } else if has(b"rain") || has(b"shower") {
+        "☂".as_bytes()
+    } else if has(b"overcast") || has(b"cloud") {
+        "☁".as_bytes()
+    } else if condition == b"na" {
+        b""
+    } else {
+        "☀".as_bytes()
+    };
+    let temperature: Vec<u8> = temperature.iter().copied().filter(|&b| b != b'+').collect();
+    // `City, Region, Country` is shown as `City, Region`.
+    let location = location.trim_ascii();
+    let parts = location.split(|&b| b == b',').collect::<Vec<_>>();
+    let location = if parts.len() == 3 {
+        parts[..2].join(&b',')
+    } else {
+        location.to_vec()
+    };
+    let mut shown = vec![icon, temperature.as_slice()];
+    if show_location {
+        shown.push(location.as_slice());
+    }
+    shown.retain(|part| !part.is_empty());
+    shown.join(&b' ')
+}
+
 // ---- The line builder ----
 
 /// The block text of a tool word for the client: padded and escaped, or empty when the word has
@@ -552,11 +761,23 @@ pub unsafe fn tool_markup(word: BarWord, c: *mut client, ft: *mut format_tree) -
     let oo = unsafe { client_options(&*c) };
     let name = data_name(word);
     let opt = |suffix: &str| format!("@bar-{name}-{suffix}");
-    let interval: u64 = number_option(oo, &opt("interval"), DEFAULT_INTERVAL);
+    let default_interval = match word {
+        BarWord::NetworkPublicIp | BarWord::Weather => SERVICE_INTERVAL,
+        _ => DEFAULT_INTERVAL,
+    };
+    let interval: u64 = number_option(oo, &opt("interval"), default_interval);
     // SAFETY: the caller gives a valid tree.
     let dir = unsafe { expand_bytes(ft, b"#{pane_current_path}") };
-    // These two run in the directory of the session (see `start_run`), not in that of the pane.
-    let needs_dir = !matches!(word, BarWord::KubernetesContext | BarWord::Krbtgt);
+    // These words run in the directory of the session (see `start_run`), not in that of the pane.
+    let needs_dir = !matches!(
+        word,
+        BarWord::KubernetesContext
+            | BarWord::Krbtgt
+            | BarWord::Network
+            | BarWord::NetworkPing
+            | BarWord::NetworkPublicIp
+            | BarWord::Weather
+    );
     if needs_dir && dir.is_empty() {
         return Vec::new();
     }
@@ -605,6 +826,32 @@ pub unsafe fn tool_markup(word: BarWord, c: *mut client, ft: *mut format_tree) -
                 .map_or_else(Vec::new, |result| {
                     krbtgt_text(&result, &with_at(&principal), &label)
                 })
+        }
+        BarWord::Network => {
+            let hosts = text_option(oo, &opt("hosts"), "google.com github.com example.com");
+            let wifi = text_option(oo, &opt("wifi-label"), "");
+            let ethernet = text_option(oo, &opt("ethernet-label"), "Ethernet");
+            let offline = text_option(oo, &opt("offline-label"), "Offline");
+            run(&network_command(&hosts, Os::current())).map_or_else(Vec::new, |result| {
+                network_text(&result, &wifi, &ethernet, &offline)
+            })
+        }
+        BarWord::NetworkPing => {
+            let server = text_option(oo, &opt("server"), "google.com");
+            run(&ping_command(&server, Os::current())).map_or_else(Vec::new, |r| ping_text(&r))
+        }
+        BarWord::NetworkPublicIp => {
+            let label = text_option(oo, &opt("label"), "IP");
+            run(PUBLIC_IP_COMMAND).map_or_else(Vec::new, |r| public_ip_text(&r, &label))
+        }
+        BarWord::Weather => {
+            let fahrenheit = flag_option(oo, &opt("fahrenheit"), true);
+            let show_location = flag_option(oo, &opt("show-location"), true);
+            let location = text_option(oo, &opt("location"), "");
+            let hide_errors = flag_option(oo, &opt("hide-errors"), false);
+            run(&weather_command(&location, fahrenheit)).map_or_else(Vec::new, |result| {
+                weather_text(&result, show_location, hide_errors)
+            })
         }
         _ => return Vec::new(),
     };
@@ -991,5 +1238,178 @@ mod tests {
             text(krbtgt_text(&ok("Ticket cache: KCM:1000\n"), b"alice@", b"")),
             "alice@ -"
         );
+    }
+
+    #[test]
+    fn network_commands_quote_the_hosts() {
+        assert_eq!(
+            network_command(b"a.com  b.com", Os::Linux),
+            br#"for h in 'a.com' 'b.com'; do if ping -c 1 -w 1 "$h" >/dev/null 2>&1; then echo online; if grep -qi microsoft /proc/version 2>/dev/null && command -v netsh.exe >/dev/null; then netsh.exe wlan show interfaces; else iw dev; fi; exit 0; fi; done; echo offline"#
+        );
+        assert_eq!(
+            network_command(b"a.com", Os::MacOs),
+            br#"for h in 'a.com'; do if ping -c 1 -t 1 "$h" >/dev/null 2>&1; then echo online; d=$(networksetup -listallhardwareports | awk '/Hardware Port: Wi-Fi/ { getline; print $2; exit }'); [ -n "$d" ] && ipconfig getsummary "$d"; exit 0; fi; done; echo offline"#
+        );
+        // A host that is shell text is one word (white space splits the list of hosts).
+        assert!(
+            network_command(b"x';touch", Os::Linux).starts_with(b"for h in 'x'\\'';touch'; do ")
+        );
+        assert_eq!(
+            ping_command(b"x; touch F", Os::Linux),
+            b"ping -c 1 -w 2 'x; touch F'"
+        );
+        assert_eq!(
+            ping_command(b"x; touch F", Os::MacOs),
+            b"ping -c 1 -t 2 'x; touch F'"
+        );
+    }
+
+    #[test]
+    fn network_texts() {
+        let net =
+            |out: &str, wifi: &[u8]| text(network_text(&ok(out), wifi, b"Ethernet", b"Offline"));
+        let iw = "online\nphy#0\n\tInterface wlp0s20f3\n\t\tifindex 3\n\t\tssid HomeNet\n";
+        assert_eq!(net(iw, b""), "HomeNet");
+        assert_eq!(net(iw, b"W "), "W HomeNet");
+        assert_eq!(net("online\n", b""), "Ethernet");
+        assert_eq!(net("offline\n", b""), "Offline");
+        let netsh = "online\r\n    SSID                   : Office\r\n    BSSID                  : aa:bb\r\n";
+        assert_eq!(net(netsh, b""), "Office");
+        // The BSSID alone is not a name.
+        assert_eq!(
+            net("online\r\n    BSSID                  : aa:bb\r\n", b""),
+            "Ethernet"
+        );
+        assert_eq!(
+            net("online\n<dictionary> {\n  SSID : Cafe\n}\n", b""),
+            "Cafe"
+        );
+        let none = ToolResult {
+            exit: None,
+            output: Vec::new(),
+        };
+        assert_eq!(network_text(&none, b"", b"Ethernet", b"Offline"), b"");
+    }
+
+    #[test]
+    fn ping_texts() {
+        let ping = |out: &str| ping_text(&ok(out));
+        assert_eq!(
+            ping("...\nrtt min/avg/max/mdev = 11.123/12.345/13.000/0.500 ms\n"),
+            b"12.345 ms"
+        );
+        assert_eq!(
+            ping("round-trip min/avg/max/stddev = 1.1/2.2/3.3/0.1 ms\n"),
+            b"2.2 ms"
+        );
+        assert_eq!(ping("no answer\n"), b"");
+        let failed = ToolResult {
+            exit: Some(1),
+            output: b"rtt min/avg/max/mdev = 1/2/3/4 ms\n".to_vec(),
+        };
+        assert_eq!(ping_text(&failed), b"");
+    }
+
+    #[test]
+    fn public_ip_texts() {
+        assert_eq!(
+            PUBLIC_IP_COMMAND,
+            b"curl -sS --max-time 10 https://ifconfig.me"
+        );
+        let ip = |out: &str| public_ip_text(&ok(out), b"IP");
+        assert_eq!(ip("203.0.113.7"), b"IP203.0.113.7");
+        assert_eq!(ip("2001:db8::1\n"), b"IP2001:db8::1");
+        assert_eq!(ip("<html>"), b"");
+        assert_eq!(ip(&"1".repeat(46)), b"");
+        assert_eq!(
+            ip(&"1".repeat(45)),
+            format!("IP{}", "1".repeat(45)).as_bytes()
+        );
+        assert_eq!(ip("1.2.3.4 5.6.7.8"), b"");
+        assert_eq!(ip(""), b"");
+        let failed = ToolResult {
+            exit: Some(6),
+            output: b"203.0.113.7".to_vec(),
+        };
+        assert_eq!(public_ip_text(&failed, b"IP"), b"");
+    }
+
+    #[test]
+    fn url_encode_keeps_the_unreserved_bytes() {
+        assert_eq!(url_encode(b"New York"), b"New%20York");
+        assert_eq!(url_encode(b"a-b._~Z9"), b"a-b._~Z9");
+        assert_eq!(url_encode("Zürich".as_bytes()), b"Z%C3%BCrich");
+        assert_eq!(url_encode(b"a'b/c?"), b"a%27b%2Fc%3F");
+    }
+
+    #[test]
+    fn weather_command_encodes_the_location() {
+        assert_eq!(
+            weather_command(b"New York", true),
+            br"curl -sSL --max-time 10 -w '\n%{http_code}' 'https://wttr.in/New%20York?format=%C:%t:%l&u'"
+        );
+        assert_eq!(
+            weather_command(b"", false),
+            br"curl -sSL --max-time 10 -w '\n%{http_code}' 'https://wttr.in/?format=%C:%t:%l&m'"
+        );
+        // A quote in the location cannot leave the quotes of the URL.
+        let hostile = weather_command(b"x'; touch y", true);
+        assert!(hostile.windows(8).any(|w| w == b"x%27%3B%"));
+        assert_eq!(hostile.iter().filter(|&&b| b == b'\'').count(), 4);
+    }
+
+    #[test]
+    fn weather_texts() {
+        let w = |out: &str, show: bool, hide: bool| text(weather_text(&ok(out), show, hide));
+        assert_eq!(
+            w(
+                "Partly cloudy:+63°F:Houston, Texas, United States\n200",
+                true,
+                false
+            ),
+            "☁ 63°F Houston, Texas"
+        );
+        assert_eq!(
+            w(
+                "Partly cloudy:+63°F:Houston, Texas, United States\n200",
+                false,
+                false
+            ),
+            "☁ 63°F"
+        );
+        assert_eq!(
+            w("Light rain:+8°C:Berlin\n200", true, false),
+            "☂ 8°C Berlin"
+        );
+        assert_eq!(w("Heavy snow:-2°C:Oslo\n200", true, false), "❄ -2°C Oslo");
+        assert_eq!(w("Clear:+20°C:X\n200", true, false), "☀ 20°C X");
+        assert_eq!(w("na:+1°C:X\n200", true, false), "1°C X");
+        assert_eq!(w("\n404", true, false), "Unknown Location");
+        assert_eq!(w("x\n500", true, false), "Weather Unavailable");
+        assert_eq!(w("\n404", true, true), "");
+        assert_eq!(w("x\n500", true, true), "");
+        let failed = ToolResult {
+            exit: Some(6),
+            output: Vec::new(),
+        };
+        assert_eq!(
+            text(weather_text(&failed, true, false)),
+            "Weather Unavailable"
+        );
+        assert_eq!(weather_text(&failed, true, true), b"");
+        // A body that has no fields is not a weather.
+        assert_eq!(w("junk\n200", true, false), "Weather Unavailable");
+    }
+
+    #[test]
+    fn a_hostile_weather_body_is_text_not_a_command() {
+        // The condition does not match any icon: the sun, and the text of it is dropped.
+        assert_eq!(
+            text(weather_text(&ok("#(touch x):+1°C:X\n200"), true, false)),
+            "☀ 1°C X"
+        );
+        // A location with `#(` stays text: the block text is escaped as all tool text is.
+        let t = weather_text(&ok("Clear:+1°C:#(touch x)\n200"), true, false);
+        assert_eq!(text(escape_text(&t)), "☀ 1°C ####(touch x)");
     }
 }

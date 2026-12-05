@@ -74,6 +74,10 @@ pub enum BarWord {
     Terraform,
     KubernetesContext,
     Krbtgt,
+    Network,
+    NetworkPing,
+    NetworkPublicIp,
+    Weather,
     /// A command segment of the user (`@bar-plugin-<name>-command`): see `bar_plugin.rs`. The name
     /// is next to the word in the list of `bar_words_named`.
     Plugin,
@@ -115,6 +119,10 @@ impl BarWord {
                 | BarWord::Terraform
                 | BarWord::KubernetesContext
                 | BarWord::Krbtgt
+                | BarWord::Network
+                | BarWord::NetworkPing
+                | BarWord::NetworkPublicIp
+                | BarWord::Weather
         )
     }
 }
@@ -163,6 +171,10 @@ pub fn bar_words_named(text: &[u8], is_command: impl Fn(&[u8]) -> bool) -> Vec<(
             b"terraform" => BarWord::Terraform,
             b"kubernetes-context" => BarWord::KubernetesContext,
             b"krbtgt" => BarWord::Krbtgt,
+            b"network" => BarWord::Network,
+            b"network-ping" => BarWord::NetworkPing,
+            b"network-public-ip" => BarWord::NetworkPublicIp,
+            b"weather" => BarWord::Weather,
             b"fill" if fills < 2 => {
                 fills += 1;
                 BarWord::Fill
@@ -1379,6 +1391,10 @@ mod tests {
             (b"terraform", BarWord::Terraform),
             (b"kubernetes-context", BarWord::KubernetesContext),
             (b"krbtgt", BarWord::Krbtgt),
+            (b"network", BarWord::Network),
+            (b"network-ping", BarWord::NetworkPing),
+            (b"network-public-ip", BarWord::NetworkPublicIp),
+            (b"weather", BarWord::Weather),
         ] {
             assert_eq!(bar_words(name), [word]);
             assert!(word.is_tool() && word.is_data());
