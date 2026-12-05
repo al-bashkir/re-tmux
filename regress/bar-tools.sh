@@ -2,12 +2,14 @@
 
 # Fails on tmux 3.8 on purpose: retmux feature, tmux 3.8 has no @bar status bar.
 #
-# The words kubernetes-context and krbtgt of @bar run a tool in the background and show its
-# result. The tools here are fakes: scripts in a directory that is first in the PATH of the server
-# (set-environment -g PATH, before @bar is set), so a kubectl or klist that is installed is never
-# run. Checks: the text of both words and some options; a principal that is hostile shell text is
-# one literal word; a tool that never ends runs once only, however often the bar is drawn; a tool
-# that fails (exit 127, as a tool that is not installed) shows the failed text of the word.
+# The words kubernetes-context, krbtgt, network, network-ping, network-public-ip and weather of
+# @bar run a tool in the background and show its result. The tools here are fakes: scripts in a
+# directory that is first in the PATH of the server (set-environment -g PATH, before @bar is set),
+# so a kubectl, klist, ping, iw or curl that is installed is never run and no network is used.
+# Checks: the text of each word and some options; a principal, a ping server and a weather location
+# that are hostile shell text are one literal word; a tool that never ends runs once only, however
+# often the bar is drawn; a tool that fails (exit 127, as a tool that is not installed) shows the
+# failed text of the word.
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -127,6 +129,60 @@ wait_row "a principal with no cache is not shown with a dash" " bob@ -"
 $TMUX set -g @bar-krbtgt-principal "x; touch $D/pwn" || fail "set failed"
 wait_row "a hostile principal is not shown" " x; touch $D/pwn@ -"
 [ ! -e "$D/pwn" ] || fail "a principal ran as shell text"
+
+# The network words. Fakes only: no word may call the real ping, iw or curl. Each fake logs its
+# arguments, so a check can see what the word asked for. ping fails while $D/down exists; iw shows
+# no Wi-Fi network while $D/nowifi exists; curl answers the public address for its URL, else a
+# weather. (A word shows the last result of the same word until its own first result: each check
+# below waits for a text that the one before does not show.)
+fake "$FAKE" ping "printf '%s\n' \"\$*\" >>'$D/ping.log'
+[ -e '$D/down' ] && exit 1
+printf 'PING x\n--- statistics ---\nrtt min/avg/max/mdev = 11.123/12.345/13.000/0.500 ms\n'"
+fake "$FAKE" iw "[ -e '$D/nowifi' ] && exit 0
+printf 'phy#0\n\tInterface wlp0s20f3\n\t\tssid HomeNet\n'"
+fake "$FAKE" curl "printf '%s\n' \"\$*\" >>'$D/curl.log'
+for last; do :; done
+if [ \"\$last\" = https://ifconfig.me ]; then printf '203.0.113.7'; else printf 'Clear:+20\302\260C:Town\n200'; fi"
+# logged TEXT FILE: has the tool logged a line with TEXT?
+logged() { grep -qF -- "$1" "$2" 2>/dev/null; }
+
+$TMUX set -g @bar-network-interval 1 || fail "set failed"
+$TMUX set -g @bar network || fail "set failed"
+wait_row "the Wi-Fi name is not shown" " HomeNet"
+touch "$D/nowifi"
+wait_row "a network with no Wi-Fi is not shown as Ethernet" " Ethernet"
+touch "$D/down"
+wait_row "a network that is down is not shown as Offline" " Offline"
+$TMUX set -g @bar-network-offline-label Down || fail "set failed"
+wait_row "the offline label is not shown" " Down"
+rm "$D/down" "$D/nowifi"
+
+$TMUX set -g @bar-network-ping-interval 1 || fail "set failed"
+$TMUX set -g @bar network-ping || fail "set failed"
+wait_row "the ping time is not shown" " 12.345 ms"
+# A server that is shell text is one word of the ping: it runs nothing, and the ping gets it whole.
+$TMUX set -g @bar-network-ping-server "x; touch $D/pwned" || fail "set failed"
+# Two runs of it (the interval is 1 s) have the whole text as one argument.
+wait_until "the ping did not get the server twice" \
+	'[ "$(grep -cF -- "-w 2 x; touch $D/pwned" "$D/ping.log")" -ge 2 ]'
+[ ! -e "$D/pwned" ] || fail "a server ran as shell text"
+
+$TMUX set -g @bar-network-public-ip-interval 1 || fail "set failed"
+$TMUX set -g @bar network-public-ip || fail "set failed"
+wait_row "the public address is not shown" " IP203.0.113.7"
+$TMUX set -g @bar-network-public-ip-label "" || fail "set failed"
+wait_row "the empty label is not used" " 203.0.113.7"
+
+$TMUX set -g @bar-weather-interval 1 || fail "set failed"
+$TMUX set -g @bar weather || fail "set failed"
+wait_row "the weather is not shown" " $(printf '\342\230\200') 20$(printf '\302\260')C Town"
+$TMUX set -g @bar-weather-show-location off || fail "set failed"
+wait_row "show-location off does not hide the place" " $(printf '\342\230\200') 20$(printf '\302\260')C"
+# A location with a quote and a space is encoded into the URL; it is not shell text.
+$TMUX set -g @bar-weather-location "New York'; touch $D/pwned2" || fail "set failed"
+wait_until "weather did not ask for the location" \
+	'logged "wttr.in/New%20York%27%3B%20touch%20" "$D/curl.log"'
+[ ! -e "$D/pwned2" ] || fail "a location ran as shell text"
 
 # A tool that never ends: one process only, though the interval is 1 s and the bar is drawn
 # every second. It ends once (the marker file), so no tool is left when the script ends.

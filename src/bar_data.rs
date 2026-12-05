@@ -59,6 +59,10 @@ pub fn data_name(word: BarWord) -> &'static str {
         BarWord::Terraform => "terraform",
         BarWord::KubernetesContext => "kubernetes-context",
         BarWord::Krbtgt => "krbtgt",
+        BarWord::Network => "network",
+        BarWord::NetworkPing => "network-ping",
+        BarWord::NetworkPublicIp => "network-public-ip",
+        BarWord::Weather => "weather",
         _ => "",
     }
 }
@@ -77,7 +81,11 @@ pub fn default_style(word: BarWord) -> &'static str {
         | BarWord::SynchronizePanes
         | BarWord::Continuum
         | BarWord::KubernetesContext
-        | BarWord::Krbtgt => "bg=#8be9fd,fg=#282a36",
+        | BarWord::Krbtgt
+        | BarWord::Network
+        | BarWord::NetworkPing
+        | BarWord::NetworkPublicIp => "bg=#8be9fd,fg=#282a36",
+        BarWord::Weather => "bg=#ffb86c,fg=#282a36",
         BarWord::Time => "bg=#6272a4,fg=#f8f8f2",
         BarWord::SysTemp | BarWord::SshSession | BarWord::Git | BarWord::Hg | BarWord::Fossil => {
             "bg=#50fa7b,fg=#282a36"
