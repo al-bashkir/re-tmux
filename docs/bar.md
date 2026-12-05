@@ -447,9 +447,9 @@ The rules:
 - Only the segments `sessions`, `windows`, `panes` and the data segments have
   a background. A glyph joins the backgrounds of the two segments that it sits
   between (the `bg=` of their styles). A data segment that draws nothing has no
-  glyph. A style with no `bg=` has the colour `default` as its background (the
-  default styles of `uptime` and `cpu-arch` are so), and the glyph uses that
-  name. To get joins in the colour of the bar, give these two a `bg=`.
+  glyph. A segment whose style has no `bg=` is drawn on the bar, so its glyphs
+  use the background of `@bar-style` (the default styles of `uptime` and
+  `cpu-arch` are so).
 - In the left and the centre group, the glyph has the colour of the segment
   before it, on the background of the segment after it. In the right group, it
   has the colour of the segment after it, on the background of the segment
