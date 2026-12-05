@@ -66,8 +66,16 @@ what tmux 3.8 does. Only `display-message -a` lists two more formats.
   the focus to a sidebar that does not have it. If `mouse` is on, a click on
   an agent goes to it, and the wheel moves the selection. `@agents-width`
   sets the most columns of the sidebar (default 30, at most a third of the
-  terminal). `@agents-colour-working`, `-blocked`, `-done` and `-idle` set
-  the colours of the dots.
+  terminal).
+- **Mark and colours.** The agent of the pane that you are in has a mark, as
+  in herdr: its rows have the colours of `message-style` (the colours that
+  your theme gives to messages), or of `@agents-current-style` if you set it
+  (a style, for example `bg=#6272a4`). The sidebar does not need the focus
+  for this. A pane that runs no agent marks no row. The dots have the tmux
+  theme colours `themeyellow` (working), `themered` (blocked), `themegreen`
+  (done) and `themelightgrey` (idle); `@agents-colour-working`, `-blocked`,
+  `-done` and `-idle` change them. The border of the sidebar has the colours
+  of `pane-border-style`.
 - **Go to the next agent.** `next-agent` and `previous-agent` go to the next
   or the previous agent in the order of the sidebar, and wrap around at the
   end. With `-a`, they go only to agents that are `blocked` or `done`. They
@@ -150,12 +158,13 @@ An example `~/.config/retmux/retmux.conf`:
 ```text
 set -g @agents-width 36                 # the most columns of the sidebar
 set -g @agents-names 'my-agent'         # more program names of agents
-set -g @agents-notify 'terminal message'
+set -g @agents-notify system            # notify-send from the server
+set -g @agents-current-style 'bg=#6272a4,fg=#f8f8f2'  # the mark of the current agent
 set -g @agents-colour-done brightgreen  # also -working, -blocked, -idle
 set -g window-status-format '#I:#W#{?window_agent_state, [#{window_agent_state}],}'
 bind N next-agent
 bind P previous-agent
-set-hook -g @agent-done 'run-shell -b "notify-send retmux #{q:hook_agent_name}"'
+set-hook -g @agent-done 'run-shell -b "echo #{q:hook_agent_name} done >> ~/agents.log"'
 ```
 
 For Claude Code, add these hooks to `~/.claude/settings.json`:
