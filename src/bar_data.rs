@@ -5,22 +5,23 @@
 //! values or text out). A source is read at most once in `FRESH`, whatever the number of clients, so
 //! the bar refreshes at `status-interval` (a second at best).
 //!
+//! `cwd`, `attached-clients`, `synchronize-panes`, `ssh-session` and `continuum` belong to one
+//! client: they are worked out when its bar is built, from its session, its window and the active
+//! pane, and are not cached.
+//!
 //! `RETMUX_TEST_SYSROOT` is a prefix for the /proc and /sys paths, so a regress script can give
-//! fixed values. It is not for anything else.
+//! fixed values. It is not for the values of one client, nor for the memory of tmux.
 use crate::agent_sidebar::client_options;
-use crate::options_::options_get_user;
+use crate::options_::{options_get_number___, options_get_user};
 use crate::*;
 use std::cell::RefCell;
 #[cfg(not(target_os = "macos"))]
 use std::collections::HashSet;
-#[cfg(not(target_os = "macos"))]
 use std::ffi::OsStr;
 use std::net::Ipv4Addr;
-#[cfg(not(target_os = "macos"))]
 use std::os::unix::ffi::OsStrExt;
-#[cfg(not(target_os = "macos"))]
-use std::path::Path;
-use std::path::PathBuf;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -47,6 +48,11 @@ pub fn data_name(word: BarWord) -> &'static str {
         BarWord::SysTemp => "sys-temp",
         BarWord::NetworkBandwidth => "network-bandwidth",
         BarWord::NetworkVpn => "network-vpn",
+        BarWord::Cwd => "cwd",
+        BarWord::AttachedClients => "attached-clients",
+        BarWord::SynchronizePanes => "synchronize-panes",
+        BarWord::SshSession => "ssh-session",
+        BarWord::Continuum => "continuum",
         _ => "",
     }
 }
@@ -60,9 +66,13 @@ pub fn default_style(word: BarWord) -> &'static str {
         BarWord::RamUsage
         | BarWord::TmuxRamUsage
         | BarWord::NetworkBandwidth
-        | BarWord::NetworkVpn => "bg=#8be9fd,fg=#282a36",
+        | BarWord::NetworkVpn
+        | BarWord::AttachedClients
+        | BarWord::SynchronizePanes
+        | BarWord::Continuum => "bg=#8be9fd,fg=#282a36",
         BarWord::Time => "bg=#6272a4,fg=#f8f8f2",
-        BarWord::SysTemp => "bg=#50fa7b,fg=#282a36",
+        BarWord::SysTemp | BarWord::SshSession => "bg=#50fa7b,fg=#282a36",
+        BarWord::Cwd => "bg=#282a36,fg=#f8f8f2",
         BarWord::Uptime | BarWord::CpuArch => "default",
         _ => "",
     }
@@ -556,6 +566,316 @@ pub fn vpn_text(address: Option<Ipv4Addr>, label: &[u8], verbose: bool) -> Vec<u
     }
 }
 
+// ---- Pure parts of the words of one client ----
+
+/// The options of the text of `attached-clients`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientsOptions {
+    /// Fewer clients than this: no text.
+    pub minimum: usize,
+    pub singular: Vec<u8>,
+    pub plural: Vec<u8>,
+}
+
+/// The text of `attached-clients`: `<n> <singular>`, or `<n> <plural>` for more than one client;
+/// empty under the minimum.
+pub fn clients_text(n: usize, o: &ClientsOptions) -> Vec<u8> {
+    if n < o.minimum {
+        return Vec::new();
+    }
+    let word = if n > 1 { &o.plural } else { &o.singular };
+    labelled(n.to_string().as_bytes(), word)
+}
+
+/// The path of the pane as Dracula's `cwd` shows it: `~` for `home`, `~/...` under it, the plain
+/// path elsewhere. `max_dirs` (not 0) keeps the last directories after `…/`, if some are left out;
+/// then `max_chars` (not 0) keeps the last characters after `…/…`, if the text is longer.
+pub fn cwd_text(path: &[u8], home: &[u8], max_dirs: usize, max_chars: usize) -> Vec<u8> {
+    let end = home.iter().rposition(|&b| b != b'/').map_or(0, |i| i + 1);
+    let home = &home[..end];
+    let mut cwd = match path.strip_prefix(home) {
+        Some([]) if !home.is_empty() => return b"~".to_vec(),
+        Some(rest) if !home.is_empty() && rest.first() == Some(&b'/') => [b"~", rest].concat(),
+        _ => path.to_vec(),
+    };
+    if max_dirs > 0 {
+        // The text without its last directories, as `${cwd%/*}` does in the script.
+        let mut base = &cwd[..];
+        for _ in 0..max_dirs {
+            if let Some(i) = base.iter().rposition(|&b| b == b'/') {
+                base = &base[..i];
+            }
+        }
+        // Nothing left (or only `~` or `/`) is not cut: `…/` would show no more than the path.
+        if base.len() > 1 && base.len() < cwd.len() {
+            cwd = ["\u{2026}/".as_bytes(), &cwd[base.len() + 1..]].concat();
+        }
+    }
+    if max_chars > 0 {
+        // A character starts at each byte that is not a UTF-8 continuation byte.
+        let starts = |b: &u8| b & 0xC0 != 0x80;
+        if cwd.iter().filter(|b| starts(b)).count() > max_chars {
+            let start = cwd
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(|(_, b)| starts(b))
+                .nth(max_chars - 1)
+                .map_or(0, |(i, _)| i);
+            cwd = ["\u{2026}/\u{2026}".as_bytes(), &cwd[start..]].concat();
+        }
+    }
+    cwd
+}
+
+/// What `ssh_target` finds in an ssh command line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SshTarget {
+    /// From `user@host` or `-l`; none if the command line has no user.
+    pub user: Option<Vec<u8>>,
+    pub host: Vec<u8>,
+    /// From `-p`; 22 if there is none (or it is not a port).
+    pub port: u16,
+}
+
+/// The ssh options that take a value (in the same word or in the next one).
+const SSH_VALUE_OPTIONS: &[u8] = b"bcDEeFIiJLlmOopQRSWw";
+
+/// The part of a path after its last `/`.
+fn base_name(path: &[u8]) -> &[u8] {
+    path.rsplit(|&b| b == b'/').next().unwrap_or(path)
+}
+
+/// The words of the options and the destination of an ssh command line (without the program).
+// shortcut: the `ssh://user@host:port` form of the destination is not read, and a destination in
+// brackets (IPv6) is taken as it is; add them if someone needs them.
+fn ssh_arguments(args: &[&[u8]]) -> Option<SshTarget> {
+    let (mut user, mut port) = (None, 22);
+    let mut args = args.iter();
+    while let Some(&arg) = args.next() {
+        if arg.len() < 2 || arg[0] != b'-' {
+            // The first word that is not an option is the destination.
+            let (name, host) = match arg.iter().rposition(|&b| b == b'@') {
+                Some(at) => (Some(&arg[..at]), &arg[at + 1..]),
+                None => (None, arg),
+            };
+            return (!host.is_empty()).then(|| SshTarget {
+                user: name.filter(|n| !n.is_empty()).map(<[u8]>::to_vec).or(user),
+                host: host.to_vec(),
+                port,
+            });
+        }
+        // A cluster of flags (`-4vC`) up to one that takes a value.
+        let Some(at) = arg[1..].iter().position(|b| SSH_VALUE_OPTIONS.contains(b)) else {
+            continue;
+        };
+        let value = match &arg[at + 2..] {
+            [] => args.next().copied().unwrap_or_default(),
+            rest => rest,
+        };
+        match arg[at + 1] {
+            b'p' => port = parse_number(value).unwrap_or(port),
+            b'l' => user = Some(value.to_vec()).filter(|u| !u.is_empty()),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The target of a command line (NUL-separated words) that runs `ssh`, or `sshpass` with an ssh
+/// command: user, host and port. None for another program, or when there is no destination.
+pub fn ssh_target(cmdline: &[u8]) -> Option<SshTarget> {
+    let mut words: Vec<&[u8]> = cmdline.split(|&b| b == 0).collect();
+    // The text ends with a NUL, which leaves an empty word.
+    if words.last().is_some_and(|w| w.is_empty()) {
+        words.pop();
+    }
+    let (program, rest) = words.split_first()?;
+    match base_name(program) {
+        b"ssh" => ssh_arguments(rest),
+        b"sshpass" => {
+            // The options of sshpass (-p is its password, not a port), then the ssh command.
+            let mut rest = rest.iter();
+            let command = loop {
+                let &word = rest.next()?;
+                if word.len() < 2 || word[0] != b'-' {
+                    break word;
+                }
+                if matches!(word, b"-f" | b"-d" | b"-p" | b"-P") {
+                    rest.next();
+                }
+            };
+            if base_name(command) == b"ssh" {
+                ssh_arguments(rest.as_slice())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The `User` of the config of ssh for `host`: from the first block `Host` whose patterns have the
+/// name as it is (the patterns with `*` or `?` are skipped) that has one. A `Match` block, a
+/// `User` before the first `Host`, `Include` and the other keywords are not used.
+pub fn ssh_config_user(config: &[u8], host: &[u8]) -> Option<Vec<u8>> {
+    if host.is_empty() {
+        return None;
+    }
+    let mut in_block = false;
+    for line in config.split(|&b| b == b'\n') {
+        let line = line.trim_ascii();
+        if line.is_empty() || line[0] == b'#' {
+            continue;
+        }
+        // `Keyword value` or `Keyword=value`
+        let end = line
+            .iter()
+            .position(|&b| b.is_ascii_whitespace() || b == b'=')
+            .unwrap_or(line.len());
+        let (keyword, rest) = line.split_at(end);
+        let rest = rest.trim_ascii_start();
+        let rest = rest.strip_prefix(b"=").unwrap_or(rest).trim_ascii_start();
+        if keyword.eq_ignore_ascii_case(b"host") {
+            let (mut hit, mut denied) = (false, false);
+            for pattern in rest.split(u8::is_ascii_whitespace) {
+                if pattern.iter().any(|b| matches!(b, b'*' | b'?')) {
+                    continue;
+                }
+                match pattern.strip_prefix(b"!") {
+                    Some(name) => denied |= name == host,
+                    None => hit |= pattern == host,
+                }
+            }
+            in_block = hit && !denied;
+        } else if keyword.eq_ignore_ascii_case(b"match") {
+            in_block = false;
+        } else if in_block && keyword.eq_ignore_ascii_case(b"user") {
+            let user = rest.trim_ascii();
+            let user = user
+                .strip_prefix(b"\"")
+                .and_then(|u| u.strip_suffix(b"\""))
+                .unwrap_or(user);
+            if !user.is_empty() {
+                return Some(user.to_vec());
+            }
+        }
+    }
+    None
+}
+
+/// What `continuum` shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContinuumMode {
+    /// The minutes to the next save, `T-13min` (a sign always).
+    Countdown,
+    /// The minutes since the last save.
+    Time,
+    /// Nothing (a text only when a save is overdue).
+    Alert,
+    /// The interval of the saves in minutes.
+    Interval,
+}
+
+impl ContinuumMode {
+    /// The mode from the option; a name that is not one is as `alert`, which shows nothing, as the
+    /// script of Dracula does.
+    pub fn parse(text: &[u8]) -> Self {
+        match text {
+            b"countdown" => Self::Countdown,
+            b"time" => Self::Time,
+            b"interval" => Self::Interval,
+            _ => Self::Alert,
+        }
+    }
+}
+
+/// The options of the text of `continuum`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContinuumOptions {
+    pub mode: ContinuumMode,
+    /// A save this many seconds ago or less is `saved`.
+    pub threshold: i64,
+}
+
+/// A time as `%F %T` in the local time zone (the form of `date '+%F %T'`).
+pub fn local_time_text(secs: i64) -> Vec<u8> {
+    // shortcut: a 32-bit time_t wraps the dates after 2038; use a wider type if one is needed.
+    let secs = secs as libc::time_t;
+    // SAFETY: tm holds integers (and a pointer to a name that all zero bytes leave null), so all
+    // zero bytes are a valid value.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: both pointers are valid for the call, which writes only to `tm`.
+    if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
+        return Vec::new();
+    }
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        i64::from(tm.tm_year) + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec
+    )
+    .into_bytes()
+}
+
+/// The text of `continuum`, as the script of Dracula makes it, at `now` (seconds) for a last save
+/// at `last` (none: no save) and a save every `interval_min` minutes (0 or less: off). Overdue (more
+/// than the interval and 6 minutes): `last save: <date>`, and `; T<n>min` in the countdown mode. The
+/// countdown has no number without a last save.
+pub fn continuum_text(
+    now: i64,
+    last: Option<i64>,
+    interval_min: i64,
+    o: &ContinuumOptions,
+) -> Vec<u8> {
+    if interval_min <= 0 {
+        return b"off".to_vec();
+    }
+    let Some(last) = last else {
+        return b"no save".to_vec();
+    };
+    let delta = now.saturating_sub(last);
+    let minutes = delta / 60;
+    let countdown = format!("T{:+}min", minutes.saturating_sub(interval_min));
+    if delta > interval_min.saturating_mul(60).saturating_add(360) {
+        let mut out = [b"last save: ", local_time_text(last).as_slice()].concat();
+        if o.mode == ContinuumMode::Countdown {
+            out.extend_from_slice(format!("; {countdown}").as_bytes());
+        }
+        return out;
+    }
+    if delta <= o.threshold {
+        return b"saved".to_vec();
+    }
+    match o.mode {
+        ContinuumMode::Countdown => countdown.into_bytes(),
+        ContinuumMode::Time => minutes.to_string().into_bytes(),
+        ContinuumMode::Alert => Vec::new(),
+        ContinuumMode::Interval => interval_min.to_string().into_bytes(),
+    }
+}
+
+/// The directory of tmux-resurrect from `@resurrect-dir`: `$HOME`, `$HOSTNAME` and `~` are
+/// replaced, as tmux-resurrect and Dracula do.
+pub fn expand_resurrect_dir(dir: &[u8], home: &[u8], hostname: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(dir.len());
+    let mut rest = dir;
+    while let Some((&byte, tail)) = rest.split_first() {
+        let (text, tail) = match (byte, rest) {
+            (b'~', _) => (home, tail),
+            (_, r) if r.starts_with(b"$HOME") => (home, &r[5..]),
+            (_, r) if r.starts_with(b"$HOSTNAME") => (hostname, &r[9..]),
+            _ => (&rest[..1], tail),
+        };
+        out.extend_from_slice(text);
+        rest = tail;
+    }
+    out
+}
+
 // ---- The readers ----
 
 /// The prefix of the /proc and /sys paths: `RETMUX_TEST_SYSROOT`, or none.
@@ -912,6 +1232,141 @@ fn read_addresses() -> Vec<(Vec<u8>, Ipv4Addr)> {
     out
 }
 
+// ---- Values of one client ----
+
+/// The window that the client shows, or None for a client with no session.
+///
+/// # Safety
+/// `c` is a valid client.
+unsafe fn client_window(c: *mut client) -> Option<*mut window> {
+    // SAFETY: the caller gives a valid client; its session, the current link of that and the window
+    // of the link are valid when they are not null.
+    unsafe {
+        let s = (*c).session;
+        if s.is_null() {
+            return None;
+        }
+        let wl = (*s).curw;
+        if wl.is_null() {
+            return None;
+        }
+        Some((*wl).window).filter(|w| !w.is_null())
+    }
+}
+
+/// The terminal of the active pane of the window, or None if it has no pane.
+///
+/// # Safety
+/// `w` is a valid window.
+unsafe fn active_fd(w: *mut window) -> Option<i32> {
+    // SAFETY: the caller gives a valid window; its active pane is valid when it is not null.
+    unsafe {
+        Some((*w).active)
+            .filter(|wp| !wp.is_null())
+            .map(|wp| (*wp).fd)
+    }
+}
+
+/// The home of the server (the one that tmux uses for `~`), empty if it has none.
+fn home() -> &'static [u8] {
+    find_home().map_or(&[], CStr::to_bytes)
+}
+
+/// The seconds since 1970.
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// The name of the user of the server (it does not change while the server runs).
+fn local_user() -> &'static [u8] {
+    static USER: OnceLock<Vec<u8>> = OnceLock::new();
+    USER.get_or_init(|| {
+        // SAFETY: getuid has no arguments; getpwuid gives NULL or a valid entry.
+        let entry = unsafe { libc::getpwuid(libc::getuid()) };
+        if entry.is_null() {
+            return Vec::new();
+        }
+        // SAFETY: the entry is valid, so its name is a C string.
+        unsafe { CStr::from_ptr((*entry).pw_name) }
+            .to_bytes()
+            .to_vec()
+    })
+}
+
+/// The name of this machine, as the command `hostname` shows it.
+fn hostname() -> Vec<u8> {
+    let mut name = [0u8; 256];
+    // SAFETY: `name` has the number of bytes that is given; the call writes at most that many.
+    if unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len()) } != 0 {
+        return Vec::new();
+    }
+    // A name that was cut has no NUL at the end.
+    let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+    name[..end].to_vec()
+}
+
+/// The `User` for `host` in `~/.ssh/config`, else in `/etc/ssh/ssh_config`.
+fn ssh_user_from_config(host: &[u8]) -> Option<Vec<u8>> {
+    let user_config =
+        (!home().is_empty()).then(|| Path::new(OsStr::from_bytes(home())).join(".ssh/config"));
+    user_config
+        .into_iter()
+        .chain([PathBuf::from("/etc/ssh/ssh_config")])
+        .find_map(|path| {
+            let mut text = read_start(&path)?;
+            // A text that fills the read cap can end inside a line, and a cut `Host` line would
+            // name another host: keep whole lines only.
+            if text.len() >= 4096 {
+                text.truncate(text.iter().rposition(|&b| b == b'\n').unwrap_or(0));
+            }
+            ssh_config_user(&text, host)
+        })
+}
+
+/// The text of `ssh-session` for the pane on terminal `fd`: `user@host` (with `:port`) when its
+/// foreground program is ssh, else `user@hostname` of this machine (empty if `only_when_connected`).
+fn ssh_session_text(fd: i32, show_port: bool, only_when_connected: bool) -> Vec<u8> {
+    match foreground_cmdline(fd).and_then(|line| ssh_target(&line)) {
+        Some(target) => {
+            let user = target
+                .user
+                .or_else(|| ssh_user_from_config(&target.host))
+                .unwrap_or_else(|| local_user().to_vec());
+            let mut text = [user.as_slice(), b"@", &target.host].concat();
+            if show_port {
+                text.extend_from_slice(format!(":{}", target.port).as_bytes());
+            }
+            text
+        }
+        None if only_when_connected => Vec::new(),
+        None => [local_user(), b"@", &hostname()].concat(),
+    }
+}
+
+/// The time of the last save of tmux-resurrect: the date of its file `last`, in the directory
+/// `@resurrect-dir`, else `~/.tmux/resurrect` if that exists, else under `$XDG_DATA_HOME`.
+fn resurrect_last_save(oo: &options) -> Option<i64> {
+    if home().is_empty() {
+        return None;
+    }
+    let home_dir = Path::new(OsStr::from_bytes(home()));
+    let dir = match options_get_user(oo, "@resurrect-dir").filter(|dir| !dir.is_empty()) {
+        Some(dir) => {
+            let dir = expand_resurrect_dir(dir, home(), &hostname());
+            PathBuf::from(OsStr::from_bytes(&dir))
+        }
+        None if home_dir.join(".tmux/resurrect").is_dir() => home_dir.join(".tmux/resurrect"),
+        None => std::env::var_os("XDG_DATA_HOME")
+            .filter(|dir| !dir.is_empty())
+            .map_or_else(|| home_dir.join(".local/share"), PathBuf::from)
+            .join("tmux/resurrect"),
+    };
+    let meta = std::fs::metadata(dir.join("last")).ok()?;
+    meta.is_file().then(|| meta.mtime())
+}
+
 // ---- The words ----
 
 /// `true` and its friends. An option that is not one of them is false.
@@ -925,6 +1380,11 @@ fn text_option(oo: &options, name: &str, default: &str) -> Vec<u8> {
 
 fn flag_option(oo: &options, name: &str, default: bool) -> bool {
     options_get_user(oo, name).map_or(default, is_true)
+}
+
+/// A number option; a value that is not a number (or is below 0) is 0, and no value is `default`.
+fn number_option<T: FromStr + Default>(oo: &options, name: &str, default: T) -> T {
+    options_get_user(oo, name).map_or(default, |value| parse_number(value).unwrap_or_default())
 }
 
 /// A label that is the word `false` is no label.
@@ -1039,6 +1499,86 @@ pub unsafe fn data_markup(word: BarWord, c: *mut client) -> Vec<u8> {
                     .map(|&(_, a)| a)
             });
             vpn_text(address, &label, verbose)
+        }
+        BarWord::Cwd => {
+            // SAFETY: the client is valid; so is the active pane of its window. The path is
+            // that of `pane_current_path` and is copied at once (the call gives a buffer).
+            let path = unsafe {
+                client_window(c).and_then(|w| active_fd(w)).and_then(|fd| {
+                    let cwd = osdep_get_cwd(fd);
+                    (!cwd.is_null()).then(|| CStr::from_ptr(cwd.cast()).to_bytes().to_vec())
+                })
+            };
+            cwd_text(
+                &path.unwrap_or_default(),
+                home(),
+                number_option(oo, &opt("max-dirs"), 0),
+                number_option(oo, &opt("max-chars"), 0),
+            )
+        }
+        BarWord::AttachedClients => {
+            // SAFETY: the client is valid, and so is its session when it is not null.
+            let attached = unsafe {
+                let s = (*c).session;
+                (!s.is_null()).then(|| (*s).attached as usize)
+            };
+            attached.map_or_default(|n| {
+                clients_text(
+                    n,
+                    &ClientsOptions {
+                        minimum: number_option(oo, &opt("minimum"), 1),
+                        singular: text_option(oo, &opt("singular"), "client"),
+                        plural: text_option(oo, &opt("plural"), "clients"),
+                    },
+                )
+            })
+        }
+        BarWord::SynchronizePanes => {
+            // SAFETY: the client is valid; so is its window, with its options.
+            let on = unsafe {
+                client_window(c)
+                    .map(|w| options_get_number___::<i64>(&*(*w).options, "synchronize-panes") != 0)
+            };
+            let label = text_option(oo, &opt("label"), "Sync");
+            match on {
+                None => Vec::new(),
+                Some(on) if flag_option(oo, &opt("auto-hide"), false) => {
+                    if on {
+                        label
+                    } else {
+                        Vec::new()
+                    }
+                }
+                Some(on) => labelled(&label, if on { b"on" } else { b"off" }),
+            }
+        }
+        BarWord::SshSession => {
+            // SAFETY: the client is valid; so is its window.
+            let fd = unsafe { client_window(c).and_then(|w| active_fd(w)) };
+            fd.map_or_default(|fd| {
+                ssh_session_text(
+                    fd,
+                    flag_option(oo, &opt("show-port"), false),
+                    flag_option(oo, &opt("only-when-connected"), false),
+                )
+            })
+        }
+        BarWord::Continuum => {
+            // The numbers are those of tmux-continuum; a value that is not a number is 0 (off).
+            let interval: i64 = number_option(oo, "@continuum-save-interval", 15);
+            let last: Option<i64> = if interval > 0 {
+                options_get_user(oo, "@continuum-save-last-timestamp")
+                    .and_then(parse_number)
+                    .or_else(|| resurrect_last_save(oo))
+            } else {
+                None
+            };
+            let mode = text_option(oo, &opt("mode"), "countdown");
+            let options = ContinuumOptions {
+                mode: ContinuumMode::parse(&mode),
+                threshold: number_option(oo, &opt("time-threshold"), 15),
+            };
+            continuum_text(now_secs(), last, interval, &options)
         }
         BarWord::Time => {
             return padded(&time_format(&TimeOptions {
@@ -1357,6 +1897,254 @@ mod tests {
         );
         assert_eq!(vpn_text(None, b"VPN-ON", false), b"");
         assert_eq!(vpn_text(None, b"VPN-ON", true), b"");
+    }
+
+    #[test]
+    fn cwd_texts() {
+        let home = b"/home/u";
+        assert_eq!(cwd_text(b"/home/u", home, 0, 0), b"~");
+        assert_eq!(cwd_text(b"/home/u/a/b", home, 0, 0), b"~/a/b");
+        assert_eq!(cwd_text(b"/var/log", home, 0, 0), b"/var/log");
+        // The name of the home must end at a directory: /home/us is not under /home/u.
+        assert_eq!(cwd_text(b"/home/us/a", home, 0, 0), b"/home/us/a");
+        assert_eq!(cwd_text(b"/home/u/", home, 0, 0), b"~/");
+        // A home with a slash at the end, or no home at all.
+        assert_eq!(cwd_text(b"/home/u/a", b"/home/u/", 0, 0), b"~/a");
+        assert_eq!(cwd_text(b"/home/u/a", b"", 0, 0), b"/home/u/a");
+        assert_eq!(cwd_text(b"/a", b"/", 0, 0), b"/a");
+        // max-dirs: the last N directories after `\u{2026}/`, only when some are left out.
+        assert_eq!(
+            cwd_text(b"/home/u/a/b/c/d", home, 2, 0),
+            "\u{2026}/c/d".as_bytes()
+        );
+        assert_eq!(cwd_text(b"/home/u/a/b", home, 2, 0), b"~/a/b");
+        assert_eq!(cwd_text(b"/home/u/a", home, 2, 0), b"~/a");
+        assert_eq!(cwd_text(b"/a/b/c", home, 2, 0), "\u{2026}/b/c".as_bytes());
+        assert_eq!(cwd_text(b"/a/b", home, 2, 0), b"/a/b");
+        assert_eq!(cwd_text(b"/a/b", home, 5, 0), b"/a/b");
+        // max-chars: the last N characters (not bytes) after `\u{2026}/\u{2026}`, only when longer.
+        assert_eq!(
+            cwd_text(b"/home/u/abcdef", home, 0, 3),
+            "\u{2026}/\u{2026}def".as_bytes()
+        );
+        assert_eq!(cwd_text(b"/home/u/ab", home, 0, 4), b"~/ab");
+        assert_eq!(
+            cwd_text(b"/home/u/ab", home, 0, 3),
+            "\u{2026}/\u{2026}/ab".as_bytes()
+        );
+        assert_eq!(
+            cwd_text("/tmp/\u{e9}\u{e9}\u{e9}".as_bytes(), home, 0, 2),
+            "\u{2026}/\u{2026}\u{e9}\u{e9}".as_bytes()
+        );
+        // Bytes that are not UTF-8 stay as they are.
+        assert_eq!(cwd_text(b"/tmp/\xff\xfe", home, 0, 0), b"/tmp/\xff\xfe");
+        // Both limits: the directories first, then the characters.
+        assert_eq!(
+            cwd_text(b"/home/u/a/b/cdef", home, 2, 3),
+            "\u{2026}/\u{2026}def".as_bytes()
+        );
+        assert_eq!(cwd_text(b"", home, 2, 3), b"");
+    }
+
+    #[test]
+    fn clients_texts() {
+        let o = ClientsOptions {
+            minimum: 1,
+            singular: b"client".to_vec(),
+            plural: b"clients".to_vec(),
+        };
+        assert_eq!(clients_text(2, &o), b"2 clients");
+        assert_eq!(clients_text(1, &o), b"1 client");
+        assert_eq!(clients_text(0, &o), b"");
+        let none = ClientsOptions { minimum: 0, ..o };
+        assert_eq!(clients_text(0, &none), b"0 client");
+    }
+
+    fn target(user: Option<&str>, host: &str, port: u16) -> Option<SshTarget> {
+        Some(SshTarget {
+            user: user.map(|u| u.as_bytes().to_vec()),
+            host: host.as_bytes().to_vec(),
+            port,
+        })
+    }
+
+    #[test]
+    fn ssh_command_lines() {
+        assert_eq!(
+            ssh_target(b"ssh\0-p\x002222\0me@box\0"),
+            target(Some("me"), "box", 2222)
+        );
+        assert_eq!(ssh_target(b"ssh\0box\0"), target(None, "box", 22));
+        assert_eq!(
+            ssh_target(b"/usr/bin/ssh\0-p2200\0me@box\0"),
+            target(Some("me"), "box", 2200)
+        );
+        // The values of the options that take one are not the host.
+        assert_eq!(
+            ssh_target(b"ssh\0-i\0key\0-o\0A=b\0-L\08080:x:80\0-J\0jump\0box\0ls\0"),
+            target(None, "box", 22)
+        );
+        assert_eq!(
+            ssh_target(b"ssh\0-4vC\0-F\0cfg\0box\0"),
+            target(None, "box", 22)
+        );
+        // A value in the same word, and a flag that ends a cluster with a value.
+        assert_eq!(ssh_target(b"ssh\0-ikey\0box\0"), target(None, "box", 22));
+        assert_eq!(
+            ssh_target(b"ssh\0-vp\x00222\0box\0"),
+            target(None, "box", 222)
+        );
+        // -l gives the user; user@host wins.
+        assert_eq!(
+            ssh_target(b"ssh\0-l\0bob\0box\0"),
+            target(Some("bob"), "box", 22)
+        );
+        assert_eq!(
+            ssh_target(b"ssh\0-lbob\0me@box\0"),
+            target(Some("me"), "box", 22)
+        );
+        // The first word that is not an option is the host; what follows is the remote command.
+        assert_eq!(ssh_target(b"ssh\0box\0-p\x001\0"), target(None, "box", 22));
+        assert_eq!(ssh_target(b"ssh\0--\0box\0"), target(None, "box", 22));
+        // A port that is not a number is not used.
+        assert_eq!(ssh_target(b"ssh\0-p\0x\0box\0"), target(None, "box", 22));
+        assert_eq!(
+            ssh_target(b"ssh\0-p\099999\0box\0"),
+            target(None, "box", 22)
+        );
+        // sshpass has options of its own (-p is its password): the ssh command is after them.
+        assert_eq!(
+            ssh_target(b"sshpass\0-p\0secret\0ssh\0-p\x002222\0me@box\0"),
+            target(Some("me"), "box", 2222)
+        );
+        assert_eq!(
+            ssh_target(b"sshpass\0-e\0-ffile\0ssh\0box\0"),
+            target(None, "box", 22)
+        );
+        // Not ssh, no host, nothing.
+        assert_eq!(ssh_target(b"sshd\0box\0"), None);
+        assert_eq!(ssh_target(b"vim\0ssh\0"), None);
+        assert_eq!(ssh_target(b"ssh\0"), None);
+        assert_eq!(ssh_target(b"ssh\0-V\0"), None);
+        assert_eq!(ssh_target(b"ssh\0-p\0"), None);
+        assert_eq!(ssh_target(b"ssh\0@\0"), None);
+        assert_eq!(ssh_target(b"sshpass\0-p\0pw\0"), None);
+        assert_eq!(ssh_target(b"sshpass\0ssh\0"), None);
+        assert_eq!(ssh_target(b"sshpass\0sshpass\0ssh\0box\0"), None);
+        assert_eq!(ssh_target(b""), None);
+    }
+
+    #[test]
+    fn ssh_config_users() {
+        let config = b"# a comment\nHost other\n  User nobody\n\n\
+                       HOST box other2\n  user=bob\n  Port 22\n\
+                       Host *\n  User star\n\
+                       Host later\n  User late\n";
+        let user = |host: &[u8]| ssh_config_user(config, host);
+        assert_eq!(user(b"box"), Some(b"bob".to_vec()));
+        assert_eq!(user(b"other2"), Some(b"bob".to_vec()));
+        assert_eq!(user(b"other"), Some(b"nobody".to_vec()));
+        assert_eq!(user(b"later"), Some(b"late".to_vec()));
+        // A pattern with a wildcard is skipped, so `Host *` gives nothing.
+        assert_eq!(user(b"unknown"), None);
+        assert_eq!(user(b"*"), None);
+        // The first match with a User wins, as in ssh; a block without one is passed over.
+        let two = b"Host box\n  Port 1\nHost box\n  User second\nHost box\n  User third\n";
+        assert_eq!(ssh_config_user(two, b"box"), Some(b"second".to_vec()));
+        // A User before the first Host belongs to every host in ssh: not used here.
+        assert_eq!(ssh_config_user(b"User top\nHost a\n  User x\n", b"b"), None);
+        // A negated pattern of the host excludes the block; a Match block ends the Host block.
+        assert_eq!(ssh_config_user(b"Host box !box\n  User x\n", b"box"), None);
+        assert_eq!(
+            ssh_config_user(b"Host box\n  Match all\n  User x\n", b"box"),
+            None
+        );
+        // CRLF, tabs, a quoted value, no value.
+        assert_eq!(
+            ssh_config_user(b"Host\tbox\r\n\tUser\t\"bob\"\r\n", b"box"),
+            Some(b"bob".to_vec())
+        );
+        assert_eq!(ssh_config_user(b"Host box\n User\n", b"box"), None);
+        assert_eq!(ssh_config_user(b"", b"box"), None);
+        assert_eq!(ssh_config_user(b"Host box\nUser x\n", b""), None);
+    }
+
+    fn continuum(mode: ContinuumMode) -> ContinuumOptions {
+        ContinuumOptions {
+            mode,
+            threshold: 15,
+        }
+    }
+
+    #[test]
+    fn continuum_texts() {
+        let text =
+            |now, last, interval, mode| continuum_text(now, last, interval, &continuum(mode));
+        let count = ContinuumMode::Countdown;
+        assert_eq!(text(1000, Some(1000 - 120), 15, count), b"T-13min");
+        assert_eq!(text(1000, Some(1000 - 10), 15, count), b"saved");
+        assert_eq!(text(1000, Some(1000 - 15), 15, count), b"saved");
+        assert_eq!(text(1000, Some(1000 - 16), 15, count), b"T-15min");
+        assert_eq!(text(1000, Some(1000), 0, count), b"off");
+        assert_eq!(text(1000, Some(1000), -3, count), b"off");
+        assert_eq!(text(1000, None, 0, count), b"off");
+        // A sign always: T+0min at the interval.
+        assert_eq!(text(10_000, Some(10_000 - 900), 15, count), b"T+0min");
+        assert_eq!(text(10_000, Some(10_000 - 960), 15, count), b"T+1min");
+        // No last save: no countdown.
+        assert_eq!(text(1000, None, 15, count), b"no save");
+        assert_eq!(text(1000, None, 15, ContinuumMode::Time), b"no save");
+        // Overdue (more than the interval and 6 minutes): the date, and the countdown.
+        let date = String::from_utf8(local_time_text(1000 - 2000)).unwrap();
+        assert_eq!(date.len(), 19);
+        assert_eq!(
+            text(1000, Some(1000 - 2000), 15, count),
+            format!("last save: {date}; T+18min").into_bytes()
+        );
+        assert_eq!(
+            text(1000, Some(1000 - 2000), 15, ContinuumMode::Time),
+            format!("last save: {date}").into_bytes()
+        );
+        // The border: 15 minutes and 360 seconds is not overdue yet.
+        assert_eq!(text(10_000, Some(10_000 - 1260), 15, count), b"T+6min");
+        assert!(text(10_000, Some(10_000 - 1261), 15, count).starts_with(b"last save: "));
+        // The other modes.
+        assert_eq!(text(1000, Some(1000 - 120), 15, ContinuumMode::Time), b"2");
+        assert_eq!(
+            text(1000, Some(1000 - 120), 15, ContinuumMode::Interval),
+            b"15"
+        );
+        assert_eq!(text(1000, Some(1000 - 120), 15, ContinuumMode::Alert), b"");
+        // A last save in the future is a save that just happened. Huge numbers do not overflow.
+        assert_eq!(text(1000, Some(5000), 15, count), b"saved");
+        assert!(text(i64::MAX, Some(i64::MIN), i64::MAX, count).starts_with(b"T-"));
+        assert_eq!(text(i64::MIN, Some(i64::MAX), 15, count), b"saved");
+        assert_eq!(ContinuumMode::parse(b"countdown"), ContinuumMode::Countdown);
+        assert_eq!(ContinuumMode::parse(b"time"), ContinuumMode::Time);
+        assert_eq!(ContinuumMode::parse(b"interval"), ContinuumMode::Interval);
+        assert_eq!(ContinuumMode::parse(b"alert"), ContinuumMode::Alert);
+        assert_eq!(ContinuumMode::parse(b"x"), ContinuumMode::Alert);
+    }
+
+    #[test]
+    fn local_time_has_the_form_of_date() {
+        let text = local_time_text(86400 * 365);
+        let ok = text.iter().enumerate().all(|(i, &b)| match i {
+            4 | 7 => b == b'-',
+            10 => b == b' ',
+            13 | 16 => b == b':',
+            _ => b.is_ascii_digit(),
+        });
+        assert!(ok && text.len() == 19, "{}", String::from_utf8_lossy(&text));
+    }
+
+    #[test]
+    fn resurrect_dirs() {
+        let expand = |dir: &[u8]| expand_resurrect_dir(dir, b"/home/u", b"box");
+        assert_eq!(expand(b"~/.resurrect"), b"/home/u/.resurrect");
+        assert_eq!(expand(b"$HOME/r/$HOSTNAME"), b"/home/u/r/box");
+        assert_eq!(expand(b"/var/r"), b"/var/r");
+        assert_eq!(expand(b"$HOMEx"), b"/home/ux");
     }
 
     #[test]

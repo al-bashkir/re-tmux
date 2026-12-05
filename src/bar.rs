@@ -58,6 +58,11 @@ pub enum BarWord {
     SysTemp,
     NetworkBandwidth,
     NetworkVpn,
+    Cwd,
+    AttachedClients,
+    SynchronizePanes,
+    SshSession,
+    Continuum,
 }
 
 impl BarWord {
@@ -76,6 +81,11 @@ impl BarWord {
                 | BarWord::SysTemp
                 | BarWord::NetworkBandwidth
                 | BarWord::NetworkVpn
+                | BarWord::Cwd
+                | BarWord::AttachedClients
+                | BarWord::SynchronizePanes
+                | BarWord::SshSession
+                | BarWord::Continuum
         )
     }
 }
@@ -102,6 +112,11 @@ pub fn bar_words(text: &[u8]) -> Vec<BarWord> {
             b"sys-temp" => BarWord::SysTemp,
             b"network-bandwidth" => BarWord::NetworkBandwidth,
             b"network-vpn" => BarWord::NetworkVpn,
+            b"cwd" => BarWord::Cwd,
+            b"attached-clients" => BarWord::AttachedClients,
+            b"synchronize-panes" => BarWord::SynchronizePanes,
+            b"ssh-session" => BarWord::SshSession,
+            b"continuum" => BarWord::Continuum,
             b"fill" if fills < 2 => {
                 fills += 1;
                 BarWord::Fill
@@ -1091,6 +1106,17 @@ mod tests {
                 BarWord::NetworkVpn
             ]
         );
+        assert_eq!(
+            bar_words(b"cwd attached-clients synchronize-panes ssh-session continuum"),
+            [
+                BarWord::Cwd,
+                BarWord::AttachedClients,
+                BarWord::SynchronizePanes,
+                BarWord::SshSession,
+                BarWord::Continuum
+            ]
+        );
+        assert!(BarWord::Cwd.is_data() && BarWord::Continuum.is_data());
         assert!(BarWord::NetworkVpn.is_data() && BarWord::Uptime.is_data());
         assert!(BarWord::Battery.is_data() && BarWord::Time.is_data());
         assert!(!BarWord::Sessions.is_data() && !BarWord::Fill.is_data());
