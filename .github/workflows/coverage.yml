@@ -1,8 +1,17 @@
 ---
 name: Coverage
 
+# only on a merge to main, as in build.yml: Actions minutes are limited
 on:
-  push
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -13,7 +22,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: dtolnay/rust-toolchain@6a52aad76a94a5fbc50d567bb5be24419801c1fb # nightly
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: llvm-tools
 
@@ -30,14 +39,15 @@ jobs:
 
       - name: Coverage
         run: |
-          cargo +nightly llvm-cov --no-report nextest --profile ci
+          cargo llvm-cov --no-report nextest --profile ci
           mv ./target/nextest/ci/junit.xml junit.xml
 
-          source <(cargo llvm-cov show-env --export-prefix --branch)
+          # no --branch: branch coverage needs nightly Rust
+          source <(cargo llvm-cov show-env --export-prefix)
           # %p gives each process its own .profraw file, and the regress scripts start
           # thousands of processes: that filled the disk. Without %p, all merge into 8 files.
           export LLVM_PROFILE_FILE="${LLVM_PROFILE_FILE/-%p-/-}"
-          cargo +nightly build
+          cargo build
           make -C regress
 
           cargo llvm-cov report --lcov --output-path lcov.info
