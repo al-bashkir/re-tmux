@@ -14,11 +14,79 @@ const DEFAULT_WIDTH: u32 = 30;
 /// The agents sidebar of a client. All zero (xcalloc) means hidden.
 #[derive(Clone, Copy, Default)]
 pub struct AgentSidebar {
+    /// The sidebar is open now: the value that the layout reads. `agent_sidebar_apply_all` sets it
+    /// from the wish of the user and the mode.
     pub shown: bool,
     /// The selected entry shows. Only a focused sidebar shows a selection.
     pub focused: bool,
     /// The index of the selected entry.
     pub selected: u32,
+    /// The user wants the sidebar open: a toggle opened it (or the mode `start` did when the
+    /// client started), and no toggle or `q` closed it since.
+    pub opened: bool,
+}
+
+/// The values of the user option `@agents-sidebar`: when the sidebar opens by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SidebarMode {
+    /// Only the user opens and closes it. Also the mode for a value that is not one of the others.
+    Manual,
+    /// It opens when a client starts. The user can close it.
+    Start,
+    /// It is always open: toggle-agents and `q` only move the focus.
+    Always,
+    /// It is open while an agent exists, or when the user opened it.
+    Agents,
+}
+
+impl SidebarMode {
+    fn parse(option: Option<&[u8]>) -> Self {
+        match option {
+            Some(b"start") => Self::Start,
+            Some(b"always") => Self::Always,
+            Some(b"agents") => Self::Agents,
+            _ => Self::Manual,
+        }
+    }
+
+    /// The mode of a client: the option of its session, else the global one.
+    fn of(c: &client) -> Self {
+        // SAFETY: the options are those of the session of the client.
+        let option = options_get_user(unsafe { client_options(c) }, "@agents-sidebar");
+        Self::parse(option)
+    }
+
+    /// True if the sidebar must be open, when the user wants it open (`opened`) or not, and when an
+    /// agent exists or not.
+    fn wanted(self, opened: bool, any_agent: bool) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Agents => any_agent || opened,
+            Self::Manual | Self::Start => opened,
+        }
+    }
+
+    /// True if the user cannot close the sidebar: a toggle and `q` only move the focus.
+    fn locked(self, any_agent: bool) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Agents => any_agent,
+            Self::Manual | Self::Start => false,
+        }
+    }
+}
+
+/// Open or close the sidebar as the mode says. True if it changed: the window area changes size.
+fn apply(sidebar: &mut AgentSidebar, mode: SidebarMode, any_agent: bool) -> bool {
+    let want = mode.wanted(sidebar.opened, any_agent);
+    if want == sidebar.shown {
+        return false;
+    }
+    sidebar.shown = want;
+    if !want {
+        sidebar.focused = false;
+    }
+    true
 }
 
 /// The options of the session of a client, or the global session options if it has no session.
@@ -601,15 +669,20 @@ enum Toggle {
 }
 
 /// Toggle: hidden becomes shown and focused, shown and focused becomes hidden, shown and not
-/// focused becomes focused.
-fn toggle(sidebar: &mut AgentSidebar) -> Toggle {
+/// focused becomes focused. A `locked` sidebar is never hidden: the toggle only moves the focus.
+fn toggle(sidebar: &mut AgentSidebar, locked: bool) -> Toggle {
     if !sidebar.shown {
         sidebar.shown = true;
         sidebar.focused = true;
+        sidebar.opened = true;
         Toggle::Resize
+    } else if sidebar.focused && locked {
+        sidebar.focused = false;
+        Toggle::Redraw
     } else if sidebar.focused {
         sidebar.shown = false;
         sidebar.focused = false;
+        sidebar.opened = false;
         Toggle::Resize
     } else {
         sidebar.focused = true;
@@ -621,7 +694,8 @@ fn toggle(sidebar: &mut AgentSidebar) -> Toggle {
 pub unsafe fn agent_sidebar_toggle(c: *mut client) {
     // SAFETY: the caller gives a valid client with a session.
     unsafe {
-        match toggle(&mut (*c).agent_sidebar) {
+        let locked = SidebarMode::of(&*c).locked(agents_any());
+        match toggle(&mut (*c).agent_sidebar, locked) {
             Toggle::Resize => {
                 recalculate_sizes();
                 tty_update_client_offset(c);
@@ -829,7 +903,8 @@ pub unsafe fn agent_sidebar_key(c: *mut client, key: key_code) -> bool {
                 server_status_client(c);
             }
             KeyAction::Unfocus => unfocus(c),
-            // The sidebar has the focus, so a toggle hides it.
+            // The sidebar has the focus, so a toggle hides it, or only gives the focus back if it is
+            // locked.
             KeyAction::Hide => agent_sidebar_toggle(c),
             KeyAction::Select => {
                 let entries = agent_entries();
@@ -911,6 +986,93 @@ pub fn agent_sidebar_changed() {
             }
         }
     }
+    // An agent that appears or goes can open or close a sidebar.
+    agent_sidebar_schedule();
+}
+
+/// Open or close the sidebar of each client as its mode says. A sidebar that opens here does not
+/// get the focus.
+fn agent_sidebar_apply_all() {
+    let any_agent = agents_any();
+    // SAFETY: the clients are valid while they are found in the table. recalculate_sizes does not
+    // free a client.
+    unsafe {
+        let mut changed = Vec::new();
+        for c in all_clients().map(NonNull::as_ptr) {
+            if (*c).session.is_null() || (*c).flags.intersects(client_flag::CONTROL) {
+                continue;
+            }
+            if apply(&mut (*c).agent_sidebar, SidebarMode::of(&*c), any_agent) {
+                changed.push(c);
+            }
+        }
+        if changed.is_empty() {
+            return;
+        }
+        recalculate_sizes();
+        for c in changed {
+            tty_update_client_offset(c);
+            server_redraw_client(c);
+        }
+    }
+}
+
+// libevent needs the event at a fixed address. The timer is global: it needs no object.
+static mut APPLY_TIMER: event = unsafe { zeroed() };
+
+unsafe extern "C-unwind" fn agent_sidebar_apply_cb(_fd: i32, _events: i16, _arg: *mut c_void) {
+    agent_sidebar_apply_all();
+}
+
+/// Apply the modes of the sidebars from the event loop, at once but not here: the caller can be
+/// the input parser, the destroy of a pane or `server_client_set_session`, and a resize of the
+/// windows is not safe there.
+pub fn agent_sidebar_schedule() {
+    let tv = timeval {
+        tv_sec: 0,
+        tv_usec: 0,
+    };
+    // SAFETY: the server is one thread; the timer is set before its first use.
+    unsafe {
+        if !evtimer_initialized(&raw mut APPLY_TIMER) {
+            evtimer_set_no_args(&raw mut APPLY_TIMER, agent_sidebar_apply_cb);
+        }
+        if evtimer_pending(&raw const APPLY_TIMER, null_mut()) == 0 {
+            evtimer_add(&raw mut APPLY_TIMER, &raw const tv);
+        }
+    }
+}
+
+/// A client that starts (it has a session now, and had none) in the mode `start` wants the
+/// sidebar open. The options are per session: a new session can change the mode of a client, so
+/// the modes are applied in each case.
+unsafe fn agent_sidebar_session_changed_cb(
+    _name: &str,
+    ep: &event_payload,
+    _sink_data: *mut c_void,
+) {
+    if let Some(c) = event_payload_get_client(ep, "client") {
+        let c = c.as_ptr();
+        // SAFETY: the payload keeps a reference to the client.
+        unsafe {
+            if event_payload_get_session(ep, "old_session").is_none()
+                && !(*c).session.is_null()
+                && SidebarMode::of(&*c) == SidebarMode::Start
+            {
+                (*c).agent_sidebar.opened = true;
+            }
+        }
+    }
+    agent_sidebar_schedule();
+}
+
+/// Add the event sink: once, when the server starts.
+pub fn agent_sidebar_init() {
+    events_add_sink(
+        "client-session-changed",
+        agent_sidebar_session_changed_cb,
+        null_mut(),
+    );
 }
 
 #[cfg(test)]
@@ -1366,12 +1528,87 @@ mod tests {
     #[test]
     fn a_toggle_goes_hidden_shown_hidden_and_a_blurred_sidebar_gets_the_focus() {
         let mut sidebar = AgentSidebar::default();
-        assert_eq!(toggle(&mut sidebar), Toggle::Resize);
-        assert!(sidebar.shown && sidebar.focused);
+        assert_eq!(toggle(&mut sidebar, false), Toggle::Resize);
+        assert!(sidebar.shown && sidebar.focused && sidebar.opened);
         sidebar.focused = false;
-        assert_eq!(toggle(&mut sidebar), Toggle::Redraw);
-        assert!(sidebar.shown && sidebar.focused);
-        assert_eq!(toggle(&mut sidebar), Toggle::Resize);
+        assert_eq!(toggle(&mut sidebar, false), Toggle::Redraw);
+        assert!(sidebar.shown && sidebar.focused && sidebar.opened);
+        assert_eq!(toggle(&mut sidebar, false), Toggle::Resize);
+        assert!(!sidebar.shown && !sidebar.focused && !sidebar.opened);
+    }
+
+    #[test]
+    fn a_locked_toggle_only_moves_the_focus_and_never_hides() {
+        // This is also what `q` does: it is a toggle of a sidebar that has the focus.
+        let mut sidebar = AgentSidebar {
+            shown: true,
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            assert_eq!(toggle(&mut sidebar, true), Toggle::Redraw);
+            assert!(sidebar.shown && sidebar.focused);
+            assert_eq!(toggle(&mut sidebar, true), Toggle::Redraw);
+            assert!(sidebar.shown && !sidebar.focused);
+        }
+        // A hidden sidebar still opens (the mode did not apply yet), with the focus.
+        let mut sidebar = AgentSidebar::default();
+        assert_eq!(toggle(&mut sidebar, true), Toggle::Resize);
+        assert!(sidebar.shown && sidebar.focused && sidebar.opened);
+    }
+
+    #[test]
+    fn the_mode_is_a_known_value_and_manual_for_the_rest() {
+        let parse = |s: &[u8]| SidebarMode::parse(Some(s));
+        assert_eq!(SidebarMode::parse(None), SidebarMode::Manual);
+        assert_eq!(parse(b"manual"), SidebarMode::Manual);
+        assert_eq!(parse(b"start"), SidebarMode::Start);
+        assert_eq!(parse(b"always"), SidebarMode::Always);
+        assert_eq!(parse(b"agents"), SidebarMode::Agents);
+        for other in [&b""[..], b"Always", b"always ", b"on", b"1", b"\xff"] {
+            assert_eq!(parse(other), SidebarMode::Manual);
+        }
+    }
+
+    #[test]
+    fn the_mode_says_when_the_sidebar_is_wanted_and_when_it_is_locked() {
+        use SidebarMode::*;
+        for opened in [false, true] {
+            for any in [false, true] {
+                assert_eq!(Manual.wanted(opened, any), opened);
+                assert_eq!(Start.wanted(opened, any), opened);
+                assert!(Always.wanted(opened, any));
+                assert_eq!(Agents.wanted(opened, any), any || opened);
+            }
+        }
+        for any in [false, true] {
+            assert!(!Manual.locked(any));
+            assert!(!Start.locked(any));
+            assert!(Always.locked(any));
+            assert_eq!(Agents.locked(any), any);
+        }
+    }
+
+    #[test]
+    fn apply_opens_and_closes_without_the_focus_and_says_if_it_changed() {
+        let mut sidebar = AgentSidebar::default();
+        // Opens by itself: no focus, and not a wish of the user.
+        assert!(apply(&mut sidebar, SidebarMode::Agents, true));
+        assert!(sidebar.shown && !sidebar.focused && !sidebar.opened);
+        assert!(!apply(&mut sidebar, SidebarMode::Agents, true));
+        // It closes when the last agent goes, and the focus goes with it.
+        sidebar.focused = true;
+        assert!(apply(&mut sidebar, SidebarMode::Agents, false));
         assert!(!sidebar.shown && !sidebar.focused);
+        // A sidebar that the user opened stays.
+        sidebar.opened = true;
+        assert!(apply(&mut sidebar, SidebarMode::Agents, false));
+        assert!(!apply(&mut sidebar, SidebarMode::Agents, true));
+        assert!(!apply(&mut sidebar, SidebarMode::Agents, false));
+        // A sidebar the user closed is closed in the modes of the user, and not in always.
+        sidebar.opened = false;
+        assert!(apply(&mut sidebar, SidebarMode::Manual, false));
+        assert!(!sidebar.shown);
+        assert!(apply(&mut sidebar, SidebarMode::Always, false));
+        assert!(sidebar.shown && !sidebar.focused);
     }
 }

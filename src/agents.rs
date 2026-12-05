@@ -507,6 +507,11 @@ pub fn agent_state(id: PaneId) -> Option<AgentState> {
     AGENTS.with_borrow(|map| map.get(&id).map(|a| a.state))
 }
 
+/// True if at least one agent exists on the server.
+pub fn agents_any() -> bool {
+    AGENTS.with_borrow(|map| !map.is_empty())
+}
+
 /// The name, the state and the place of the agent in pane `id`, if the pane is an agent.
 pub fn agent_get(id: PaneId) -> Option<(Vec<u8>, AgentState, Option<Place>)> {
     AGENTS.with_borrow(|map| {
@@ -1135,6 +1140,10 @@ unsafe extern "C-unwind" fn agents_timer_cb(_fd: i32, _events: i16, _arg: *mut c
     // SAFETY: get_timer has no requirements.
     let now = unsafe { get_timer() };
     agents_update(|map| apply_tick(map, now, &infos));
+    // shortcut: a change of @agents-sidebar while no agent exists applies at the next client start,
+    // session change, toggle or agent. options_push_changes would apply it at once, but it is
+    // C-shaped code and AGENTS.md rule 4 asks for its rewrite first.
+    agent_sidebar_schedule();
 }
 
 /// Set the timer and the event sinks: once, when the server starts.
@@ -1143,6 +1152,7 @@ pub fn agents_init() {
     unsafe { evtimer_set_no_args(&raw mut AGENTS_TIMER, agents_timer_cb) };
     events_add_sink("pane-activity", agents_activity_cb, null_mut());
     events_add_sink("pane-bell", agents_bell_cb, null_mut());
+    agent_sidebar_init();
 }
 
 #[cfg(test)]
