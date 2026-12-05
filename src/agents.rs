@@ -1,8 +1,10 @@
 // retmux only, tmux 3.8 has nothing like it.
 //
 // Agent panes: a pane whose foreground process has the name of a known agent (Claude Code,
-// Codex and so on) gets a state: working, blocked, done or idle. The state comes from the output
-// of the pane, its silence and its bells.
+// Codex and so on) gets a state: working, blocked, done or idle. The state does not come from the
+// output of the pane: clocks, countdowns and redraws after a change of focus write output while
+// the agent does nothing. It comes from signs that an agent shows on purpose (the title, the
+// progress bar and the text at the bottom of the screen), read once a second, and from the bell.
 use std::{cell::RefCell, collections::BTreeMap};
 
 use crate::options_::options_get_user;
@@ -11,13 +13,13 @@ use crate::*;
 /// What an agent does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AgentState {
-    /// It writes output now.
+    /// It shows a sign of work.
     Working,
-    /// It needs input: it rang the bell.
+    /// It needs input: it rang the bell, or it shows a dialog.
     Blocked,
-    /// It stopped writing and nobody saw the pane.
+    /// It stopped working and nobody saw the pane.
     Done,
-    /// It stopped writing and somebody saw the pane.
+    /// It does nothing, or it stopped working and somebody saw the pane.
     Idle,
 }
 
@@ -45,15 +47,25 @@ impl AgentState {
     }
 }
 
+/// What the signs on the screen of a pane say about its agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Signal {
+    /// No sign.
+    Nothing,
+    /// A sign of work.
+    Working,
+    /// A dialog that waits for the user.
+    Blocked,
+}
+
 /// A thing that can change the state of an agent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AgentEvent {
-    /// The pane wrote output.
-    Output,
     /// The pane rang the bell.
     Bell,
-    /// The pane wrote no output for a while.
-    Quiet,
+    /// The tick looked at the signs of the pane. `quiet` is true when the agent showed no sign of
+    /// work for a while.
+    Tick { signal: Signal, quiet: bool },
     /// A client shows the pane.
     Seen,
     /// A program says what the state is.
@@ -67,21 +79,126 @@ pub fn next_state(state: AgentState, reported: bool, event: AgentEvent, seen: bo
         AgentEvent::Report(AgentState::Done) if seen => AgentState::Idle,
         AgentEvent::Report(reported_state) => reported_state,
         _ if reported => state,
-        AgentEvent::Output => AgentState::Working,
         AgentEvent::Bell => AgentState::Blocked,
-        AgentEvent::Quiet if state == AgentState::Working => {
-            if seen {
+        AgentEvent::Tick {
+            signal: Signal::Blocked,
+            ..
+        } => AgentState::Blocked,
+        AgentEvent::Tick {
+            signal: Signal::Working,
+            ..
+        } => AgentState::Working,
+        AgentEvent::Tick {
+            signal: Signal::Nothing,
+            quiet,
+        } => match state {
+            AgentState::Working if !quiet => AgentState::Working,
+            // Work that stopped, a dialog that went away and a done agent: nobody needs to be told
+            // about a pane that somebody sees.
+            AgentState::Working | AgentState::Blocked | AgentState::Done if seen => {
                 AgentState::Idle
-            } else {
-                AgentState::Done
             }
-        }
+            AgentState::Working => AgentState::Done,
+            AgentState::Blocked | AgentState::Done | AgentState::Idle => state,
+        },
         AgentEvent::Seen if state == AgentState::Done => AgentState::Idle,
-        AgentEvent::Quiet | AgentEvent::Seen => state,
+        AgentEvent::Seen => state,
     }
 }
 
-/// How long a pane must write nothing before a working agent is quiet.
+/// What the signs of a pane are read from.
+#[derive(Debug, Default)]
+pub struct PaneView {
+    /// The title of the pane.
+    pub title: Vec<u8>,
+    /// The progress bar (OSC 9;4) is shown, in the state normal or indeterminate.
+    pub progress: bool,
+    /// The lines at the bottom of the screen that are not empty, the last line last, as text with
+    /// no escape sequences and no trailing spaces.
+    pub lines: Vec<Vec<u8>>,
+}
+
+/// How many of the bottom lines can show a dialog or a bar.
+const DIALOG_LINES: usize = 12;
+/// How many of the bottom lines can show text of work.
+const WORK_LINES: usize = 8;
+/// The first and the last char of the spinners in a title: braille (pi, omp and others) and half
+/// circles (Claude Code 2.1.228 and later).
+const SPINNERS: [(char, char); 2] = [('\u{2800}', '\u{28ff}'), ('\u{25d0}', '\u{25d3}')];
+/// Text of work, compared in lower case: Claude Code ("esc to interrupt", "ctrl+c to interrupt",
+/// "esc again to interrupt") and opencode ("esc interrupt").
+const WORK_TEXT_CI: [&str; 2] = ["to interrupt", "esc interrupt"];
+/// The loader of pi and omp, case as it is.
+const LOADER: &str = "Working...";
+/// The loader of pi and omp in a border: a braille spinner, then this.
+const LOADER_AFTER_SPINNER: &str = " Working";
+/// The progress bar of opencode: this many of these chars in a row (its logo uses neither).
+const BAR_CHARS: [char; 2] = ['■', '⬝'];
+const BAR_LEN: usize = 4;
+/// Dialogs, compared in lower case: Claude Code asks "Do you want to ..." and shows "Esc to
+/// cancel", and some agents say "Waiting for permission" (the first two need both).
+const DIALOG_ASK_CI: &str = "do you want to";
+const DIALOG_CANCEL_CI: &str = "esc to cancel";
+const DIALOG_WAIT_CI: [&str; 2] = ["waiting for permission", "permission required"];
+
+fn is_spinner(c: char) -> bool {
+    SPINNERS
+        .iter()
+        .any(|&(first, last)| (first..=last).contains(&c))
+}
+
+fn is_braille(c: char) -> bool {
+    ('\u{2800}'..='\u{28ff}').contains(&c)
+}
+
+/// True if `line` has `BAR_LEN` of one bar char in a row.
+fn has_bar(line: &str) -> bool {
+    BAR_CHARS
+        .iter()
+        .any(|&bar| line.contains(&bar.to_string().repeat(BAR_LEN)))
+}
+
+/// True if `line` has a braille char followed by `LOADER_AFTER_SPINNER`.
+fn has_spinner_loader(line: &str) -> bool {
+    line.match_indices(LOADER_AFTER_SPINNER)
+        .any(|(i, _)| line[..i].chars().next_back().is_some_and(is_braille))
+}
+
+/// What the signs of a pane say. The text is only compared here: bytes that are not UTF-8 never
+/// match, and nothing is stored.
+pub fn signal_of(view: &PaneView) -> Signal {
+    let all: Vec<String> = view
+        .lines
+        .iter()
+        .map(|l| String::from_utf8_lossy(l).into_owned())
+        .collect();
+    let bottom = &all[all.len().saturating_sub(DIALOG_LINES)..];
+    let lower: Vec<String> = bottom.iter().map(|l| l.to_ascii_lowercase()).collect();
+    let has = |needle: &str| lower.iter().any(|l| l.contains(needle));
+    if (has(DIALOG_ASK_CI) && has(DIALOG_CANCEL_CI)) || DIALOG_WAIT_CI.iter().any(|n| has(n)) {
+        return Signal::Blocked;
+    }
+
+    let title = String::from_utf8_lossy(&view.title);
+    let mut title_chars = title.chars();
+    let spinner = title_chars.next().is_some_and(is_spinner) && title_chars.next() == Some(' ');
+    let work_from = bottom.len().saturating_sub(WORK_LINES);
+    let text = bottom[work_from..]
+        .iter()
+        .zip(&lower[work_from..])
+        .any(|(l, ci)| {
+            WORK_TEXT_CI.iter().any(|n| ci.contains(n))
+                || l.contains(LOADER)
+                || has_spinner_loader(l)
+        });
+    if spinner || view.progress || text || bottom.iter().any(|l| has_bar(l)) {
+        Signal::Working
+    } else {
+        Signal::Nothing
+    }
+}
+
+/// How long an agent must show no sign of work before it is quiet.
 const QUIET_MS: u64 = 3000;
 /// How long a name check is good for.
 const CHECK_MS: u64 = 1000;
@@ -104,10 +221,10 @@ fn agents_names() -> Vec<u8> {
 struct Agent {
     name: Vec<u8>,
     state: AgentState,
-    /// The state comes from a report: output, silence and bells do not change it.
+    /// The state comes from a report: signs and bells do not change it.
     reported: bool,
-    /// Time of the last output, in ms of the monotonic clock.
-    last_output: u64,
+    /// Time of the last tick or report that saw a sign of work, in ms of the monotonic clock.
+    last_working: u64,
 }
 
 impl Agent {
@@ -131,6 +248,8 @@ struct PaneInfo {
     /// The agent name now. Only a guessed agent needs it.
     name: Option<Vec<u8>>,
     seen: bool,
+    /// The signs on the screen. Only a guessed agent needs them.
+    signal: Signal,
 }
 
 /// True if the name of a pane last checked at `checked` must be read again for an output. Panes
@@ -139,15 +258,10 @@ fn name_check_due(checked: u64, now: u64) -> bool {
     checked == 0 || now.saturating_sub(checked) >= CHECK_MS
 }
 
-/// Apply an output of pane `id`. `name` is `Some` when the name was read: then `Some(Some(name))`
-/// is an agent name and `Some(None)` is no agent name. True if something visible changed.
-fn apply_output(
-    map: &mut AgentMap,
-    id: PaneId,
-    name: Option<Option<Vec<u8>>>,
-    now: u64,
-    seen: bool,
-) -> bool {
+/// Apply an output of pane `id`: it finds a new agent and loses one whose name is gone, and it
+/// changes no state. `name` is `Some` when the name was read: then `Some(Some(name))` is an agent
+/// name and `Some(None)` is no agent name. True if something visible changed.
+fn apply_output(map: &mut AgentMap, id: PaneId, name: Option<Option<Vec<u8>>>, now: u64) -> bool {
     let mut changed = false;
     match name {
         Some(Some(name)) => {
@@ -157,7 +271,7 @@ fn apply_output(
                     name: Vec::new(),
                     state: AgentState::Idle,
                     reported: false,
-                    last_output: now,
+                    last_working: now,
                 }
             });
             agent.name = name;
@@ -167,10 +281,6 @@ fn apply_output(
             return true;
         }
         Some(None) | None => (),
-    }
-    if let Some(agent) = map.get_mut(&id) {
-        agent.last_output = now;
-        changed |= agent.apply(AgentEvent::Output, seen);
     }
     changed
 }
@@ -202,10 +312,13 @@ fn apply_report(
             name: name.to_vec(),
             state,
             reported: true,
-            last_output: now,
+            last_working: now,
         }
     });
     agent.reported = true;
+    if state == AgentState::Working {
+        agent.last_working = now;
+    }
     changed |= agent.apply(AgentEvent::Report(state), seen);
     changed
 }
@@ -226,9 +339,15 @@ fn apply_tick(map: &mut AgentMap, now: u64, infos: &BTreeMap<PaneId, PaneInfo>) 
                 return false;
             };
             agent.name.clone_from(name);
-            if now.saturating_sub(agent.last_output) >= QUIET_MS {
-                changed |= agent.apply(AgentEvent::Quiet, info.seen);
+            if info.signal == Signal::Working {
+                agent.last_working = now;
             }
+            let quiet = now.saturating_sub(agent.last_working) >= QUIET_MS;
+            let event = AgentEvent::Tick {
+                signal: info.signal,
+                quiet,
+            };
+            changed |= agent.apply(event, info.seen);
         }
         if info.seen {
             changed |= agent.apply(AgentEvent::Seen, info.seen);
@@ -619,8 +738,17 @@ pub unsafe fn agents_report(wp: *mut window_pane, state: Option<AgentState>) {
     agents_update(|map| apply_report(map, id, state, &name, now, seen));
 }
 
+/// A pane event that agents care about.
+#[derive(Clone, Copy)]
+enum PaneEvent {
+    /// The pane wrote output.
+    Output,
+    /// The pane rang the bell.
+    Bell,
+}
+
 /// Handle a pane event with the pane of its payload.
-unsafe fn agents_pane_event(ep: &event_payload, event: AgentEvent) {
+unsafe fn agents_pane_event(ep: &event_payload, event: PaneEvent) {
     let Some(wp) = event_payload_get_pane(ep, "pane") else {
         return;
     };
@@ -631,7 +759,7 @@ unsafe fn agents_pane_event(ep: &event_payload, event: AgentEvent) {
     let now = unsafe { get_timer() };
 
     match event {
-        AgentEvent::Output => {
+        PaneEvent::Output => {
             // SAFETY: the payload keeps a reference to the pane.
             let due = unsafe { name_check_due((*wp).agent_checked, now) };
             if due {
@@ -639,31 +767,25 @@ unsafe fn agents_pane_event(ep: &event_payload, event: AgentEvent) {
                 unsafe { (*wp).agent_checked = now };
             }
             let name = due.then(|| foreground_agent_name(fd, pid, &agents_names()));
-            // Most panes are not agents: look for the clients only for an agent.
-            let agent = matches!(name, Some(Some(_)))
-                || (name.is_none() && AGENTS.with_borrow(|map| map.contains_key(&id)));
-            // SAFETY: the payload keeps a reference to the pane.
-            let seen = agent && unsafe { pane_seen(wp) };
-            agents_update(|map| apply_output(map, id, name, now, seen));
+            agents_update(|map| apply_output(map, id, name, now));
         }
-        AgentEvent::Bell => {
+        PaneEvent::Bell => {
             let agent = AGENTS.with_borrow(|map| map.contains_key(&id));
             // SAFETY: the payload keeps a reference to the pane.
             let seen = agent && unsafe { pane_seen(wp) };
             agents_update(|map| apply_bell(map, id, seen));
         }
-        _ => (),
     }
 }
 
 unsafe fn agents_activity_cb(_name: &str, ep: &event_payload, _sink_data: *mut c_void) {
     // SAFETY: the callback gets a valid payload.
-    unsafe { agents_pane_event(ep, AgentEvent::Output) };
+    unsafe { agents_pane_event(ep, PaneEvent::Output) };
 }
 
 unsafe fn agents_bell_cb(_name: &str, ep: &event_payload, _sink_data: *mut c_void) {
     // SAFETY: the callback gets a valid payload.
-    unsafe { agents_pane_event(ep, AgentEvent::Bell) };
+    unsafe { agents_pane_event(ep, PaneEvent::Bell) };
 }
 
 // libevent needs the event at a fixed address. The timer is global: it needs no object.
@@ -683,6 +805,41 @@ fn agents_timer_update() {
             event_del(&raw mut AGENTS_TIMER);
         } else if !empty && !pending {
             evtimer_add(&raw mut AGENTS_TIMER, &raw const tv);
+        }
+    }
+}
+
+/// What the signs of pane `wp` are read from: the title, the progress bar and the bottom lines of
+/// the screen that the pane writes to (`base`, not the screen of a mode).
+unsafe fn pane_view(wp: *mut window_pane) -> PaneView {
+    // SAFETY: the caller gives a valid pane; its base screen and the grid of it are valid. The
+    // title is a C string or null. grid_view_string_cells gives a new string that is freed here.
+    unsafe {
+        let s = &raw mut (*wp).base;
+        let progress = matches!(
+            (*s).progress_bar.state,
+            progress_bar_state::PROGRESS_BAR_NORMAL
+                | progress_bar_state::PROGRESS_BAR_INDETERMINATE
+        );
+        let title = cstr_bytes((*s).title).unwrap_or_default().to_vec();
+        let gd = (*s).grid;
+        let mut lines = Vec::new();
+        for y in (0..(*gd).sy).rev() {
+            let line = grid_view_string_cells(gd, 0, y, (*gd).sx);
+            let text = cstr_bytes(line).unwrap_or_default().trim_ascii_end();
+            if !text.is_empty() {
+                lines.push(text.to_vec());
+            }
+            free_(line);
+            if lines.len() == DIALOG_LINES {
+                break;
+            }
+        }
+        lines.reverse();
+        PaneView {
+            title,
+            progress,
+            lines,
         }
     }
 }
@@ -708,11 +865,17 @@ unsafe extern "C-unwind" fn agents_timer_cb(_fd: i32, _events: i16, _arg: *mut c
             } else {
                 foreground_agent_name((*wp).fd, (*wp).pid, &names)
             };
+            let signal = if reported {
+                Signal::Nothing
+            } else {
+                signal_of(&pane_view(wp))
+            };
             infos.insert(
                 id,
                 PaneInfo {
                     name,
                     seen: pane_seen(wp),
+                    signal,
                 },
             );
         }
@@ -739,24 +902,65 @@ mod tests {
 
     const STATES: [AgentState; 4] = [Working, Blocked, Done, Idle];
 
+    /// The events of a tick for each signal, quiet or not.
+    fn ticks(signal: Signal) -> [AgentEvent; 2] {
+        [true, false].map(|quiet| Tick { signal, quiet })
+    }
+
     #[test]
-    fn guessed_output_and_bell() {
+    fn guessed_bell() {
         for state in STATES {
             for seen in [false, true] {
-                assert_eq!(next_state(state, false, Output, seen), Working);
                 assert_eq!(next_state(state, false, Bell, seen), Blocked);
             }
         }
     }
 
     #[test]
-    fn guessed_quiet() {
-        assert_eq!(next_state(Working, false, Quiet, false), Done);
-        assert_eq!(next_state(Working, false, Quiet, true), Idle);
-        for state in [Blocked, Done, Idle] {
-            for seen in [false, true] {
-                assert_eq!(next_state(state, false, Quiet, seen), state);
+    fn guessed_tick_with_a_dialog_blocks() {
+        for state in STATES {
+            for event in ticks(Signal::Blocked) {
+                for seen in [false, true] {
+                    assert_eq!(next_state(state, false, event, seen), Blocked);
+                }
             }
+        }
+    }
+
+    #[test]
+    fn guessed_tick_with_a_sign_of_work_works() {
+        for state in STATES {
+            for event in ticks(Signal::Working) {
+                for seen in [false, true] {
+                    assert_eq!(next_state(state, false, event, seen), Working);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn guessed_tick_with_no_sign() {
+        let tick = |state, quiet, seen| {
+            let event = Tick {
+                signal: Signal::Nothing,
+                quiet,
+            };
+            next_state(state, false, event, seen)
+        };
+        // Working: it stays working until it is quiet, then done (idle when seen).
+        assert_eq!(tick(Working, false, false), Working);
+        assert_eq!(tick(Working, false, true), Working);
+        assert_eq!(tick(Working, true, false), Done);
+        assert_eq!(tick(Working, true, true), Idle);
+        // Blocked and done: they stay until somebody sees the pane.
+        for quiet in [false, true] {
+            assert_eq!(tick(Blocked, quiet, false), Blocked);
+            assert_eq!(tick(Blocked, quiet, true), Idle);
+            assert_eq!(tick(Done, quiet, false), Done);
+            assert_eq!(tick(Done, quiet, true), Idle);
+            // Idle stays idle.
+            assert_eq!(tick(Idle, quiet, false), Idle);
+            assert_eq!(tick(Idle, quiet, true), Idle);
         }
     }
 
@@ -770,8 +974,10 @@ mod tests {
 
     #[test]
     fn reported_ignores_what_it_guesses_from() {
+        let signals = [Signal::Nothing, Signal::Working, Signal::Blocked];
         for state in STATES {
-            for event in [Output, Bell, Quiet, Seen] {
+            let ticks = signals.into_iter().flat_map(ticks);
+            for event in ticks.chain([Bell, Seen]) {
                 for seen in [false, true] {
                     assert_eq!(next_state(state, true, event, seen), state);
                 }
@@ -798,42 +1004,265 @@ mod tests {
         assert_eq!(names, ["working", "blocked", "done", "idle"]);
     }
 
-    fn agent(state: AgentState, reported: bool, last_output: u64) -> Agent {
-        Agent {
-            name: b"claude".to_vec(),
-            state,
-            reported,
-            last_output,
+    /// What a pane shows: the title, no progress bar, and the lines of `text`.
+    fn view(title: &str, text: &str) -> PaneView {
+        PaneView {
+            title: title.as_bytes().to_vec(),
+            progress: false,
+            lines: text
+                .lines()
+                .map(|l| l.trim_end().as_bytes().to_vec())
+                .filter(|l| !l.is_empty())
+                .collect(),
         }
     }
 
-    fn info(name: Option<&[u8]>, seen: bool) -> PaneInfo {
-        PaneInfo {
-            name: name.map(<[u8]>::to_vec),
-            seen,
+    // Captures of agents that do nothing, 160 columns wide (the lines are the bottom of the screen).
+    const CLAUDE_IDLE: &str = "
+ ▐▛███▛█   Claude Code v2.1.337
+▝▜██████▀  Opus 5.5 with xhigh effort · Claude Max
+ ▝▝   ▝▝   ~/Projects/GITHUB/al-bashkir/tmux-rs
+──────────────────────────────────────────────
+  Try the new fullscreen renderer?
+  · Flicker-free output: no more flashing during long responses
+  · Mouse support: click to move your cursor or expand results
+  · Selected text auto-copies to your clipboard
+  ❯ 1. Yes, try it
+    2. Not now
+  Enter to confirm · n to cancel
+";
+    const OMP_IDLE: &str = "
+                                            Tip: Lint/type errors piling up? `omp cleanse` (or /cleanse right here)
+                                              hunts project diagnostics and fixes them with parallel subagents — 󱊷
+                                                                            cancels
+──────────────────────────────────────────────
+ Update Available
+ New version 19.4.4 is available. Run: omp update
+──────────────────────────────────────────────
+──────────  OpenCode Go · 5h 0% (4h 55m) · 7d 8% (1d 20h) · mo 15% (22d 11h) ·  1.4%/1M 󰁨 ·  1M ·
+❯
+──────────────────────────────────────────────
+ 󰵗 ·  kzn ·  DeepSeek V4.1 Flash 1017 ·  GITHUB/al-bashkir/tmux-rs ·  feat/agents-sidebar ?1 · 󰁑 01a2446f-149d
+";
+    const OPENCODE_IDLE: &str = "
+                                                             █▀▀█ █▀▀█ █▀▀█ █▀▀▄ █▀▀▀ █▀▀█ █▀▀█ █▀▀█
+                                                             ▀▀▀▀ █▀▀▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀
+                                           ┃  Ask anything… \"Fix broken tests\"
+                                           ┃  Build · DeepSeek V4.1 Flash 1017 OpenCode Go · max
+                                           ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                                           …/al-bashkir/tmux-rs:feat/agents-sidebar  shift+tab agents  ctrl+p commands
+  ⊙ 0 MCP /mcps
+";
+
+    #[test]
+    fn captures_of_idle_agents_show_nothing() {
+        for (title, text) in [
+            ("✳ Claude Code", CLAUDE_IDLE),
+            ("π > tmux-rs", OMP_IDLE),
+            ("OpenCode", OPENCODE_IDLE),
+            ("", ""),
+        ] {
+            assert_eq!(signal_of(&view(title, text)), Signal::Nothing, "{title}");
         }
     }
 
     #[test]
-    fn output_of_a_new_agent() {
+    fn the_title_shows_work_with_a_spinner() {
+        for title in [
+            "⠂ Fix the build",
+            "⠿ x",
+            "\u{2800} x",
+            "◐ Fix the build",
+            "◓ x",
+        ] {
+            assert_eq!(signal_of(&view(title, "")), Signal::Working, "{title}");
+        }
+        // Not a spinner: another char, no space after it, or no title.
+        for title in [
+            "✳ Claude Code",
+            "⠂Fix",
+            "◔ x",
+            "◒",
+            "x ⠂ y",
+            " ⠂ x",
+            "Fix ◐",
+            "",
+        ] {
+            assert_eq!(signal_of(&view(title, "")), Signal::Nothing, "{title}");
+        }
+    }
+
+    #[test]
+    fn the_progress_bar_shows_work() {
+        let mut v = view("x", CLAUDE_IDLE);
+        v.progress = true;
+        assert_eq!(signal_of(&v), Signal::Working);
+    }
+
+    #[test]
+    fn text_at_the_bottom_shows_work() {
+        for text in [
+            "✻ Thinking… (5s · ↑ 1.2k tokens · esc to interrupt)",
+            "⏵⏵ auto mode on · esc to interrupt",
+            "  Ctrl+C to interrupt",
+            "esc again to INTERRUPT",
+            "■■■■⬝⬝⬝⬝  esc interrupt",
+            "⠋ Working...",
+            "   ⠋ Working...",
+            "text Working... more",
+            "── ⠙ Working ──────",
+            "⠙ Working",
+            "■■■■",
+            "x ■■■■■■ y",
+            "⬝⬝⬝⬝⬝⬝⬝⬝",
+            "■■■⬝⬝⬝⬝",
+        ] {
+            let screen = format!("{CLAUDE_IDLE}{text}\n   \n");
+            assert_eq!(signal_of(&view("", &screen)), Signal::Working, "{text}");
+        }
+        // Not signs: "Working" in prose, other case of "Working...", a short bar, a spinner
+        // that is not braille, "interrupt" with no "to".
+        for text in [
+            "Working on it",
+            "working...",
+            "WORKING...",
+            "Working ⠙",
+            "◐ Working",
+            "⠙Working",
+            "■■■ ⬝⬝⬝ ■■■",
+            "interrupt",
+            "esc to cancel",
+        ] {
+            let screen = format!("{CLAUDE_IDLE}{text}\n");
+            assert_eq!(signal_of(&view("", &screen)), Signal::Nothing, "{text}");
+        }
+    }
+
+    #[test]
+    fn only_the_bottom_lines_count() {
+        let blank = "\n".repeat(30);
+        let filler = |n: usize| "idle line\n".repeat(n);
+        // A sign that is covered by 8 lines or more of text does not count, a blank line does not
+        // count as a line.
+        let screen = |sign: &str, below: usize| format!("{sign}\n{blank}{}{blank}", filler(below));
+        assert_eq!(
+            signal_of(&view("", &screen("esc to interrupt", 7))),
+            Signal::Working
+        );
+        assert_eq!(
+            signal_of(&view("", &screen("esc to interrupt", 8))),
+            Signal::Nothing
+        );
+        assert_eq!(
+            signal_of(&view("", &screen("⠋ Working...", 7))),
+            Signal::Working
+        );
+        assert_eq!(
+            signal_of(&view("", &screen("⠋ Working...", 8))),
+            Signal::Nothing
+        );
+        // A bar of 12 lines is seen and one of 13 is not.
+        assert_eq!(signal_of(&view("", &screen("■■■■", 11))), Signal::Working);
+        assert_eq!(signal_of(&view("", &screen("■■■■", 12))), Signal::Nothing);
+    }
+
+    #[test]
+    fn a_dialog_blocks() {
+        let claude = "Do you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel · Tab to amend\n";
+        assert_eq!(signal_of(&view("", claude)), Signal::Blocked);
+        for text in [
+            "△ Permission required",
+            "permission required",
+            "Waiting for permission",
+            "WAITING FOR PERMISSION...",
+        ] {
+            assert_eq!(signal_of(&view("", text)), Signal::Blocked, "{text}");
+        }
+        // A dialog wins over a sign of work, in the title, the bar and the text.
+        let mut v = view("⠂ Fix", &format!("esc to interrupt\n{claude}"));
+        v.progress = true;
+        assert_eq!(signal_of(&v), Signal::Blocked);
+        // A dialog needs both of its lines.
+        assert_eq!(
+            signal_of(&view("", "Do you want to proceed?\n")),
+            Signal::Nothing
+        );
+        assert_eq!(signal_of(&view("", "Esc to cancel\n")), Signal::Nothing);
+        // Only the bottom 12 lines count: 13 lines below hide the dialog.
+        let screen = format!("{claude}{}", "idle line\n".repeat(12));
+        assert_eq!(signal_of(&view("", &screen)), Signal::Nothing);
+    }
+
+    #[test]
+    fn text_that_is_not_utf8_is_data() {
+        let v = PaneView {
+            title: b"\xff\xfe".to_vec(),
+            progress: false,
+            lines: vec![b"\xff esc to interrupt \xc3".to_vec()],
+        };
+        assert_eq!(signal_of(&v), Signal::Working);
+    }
+
+    fn agent(state: AgentState, reported: bool, last_working: u64) -> Agent {
+        Agent {
+            name: b"claude".to_vec(),
+            state,
+            reported,
+            last_working,
+        }
+    }
+
+    fn info(name: Option<&[u8]>, seen: bool, signal: Signal) -> PaneInfo {
+        PaneInfo {
+            name: name.map(<[u8]>::to_vec),
+            seen,
+            signal,
+        }
+    }
+
+    #[test]
+    fn output_of_a_new_agent_starts_idle() {
         let mut map = AgentMap::new();
         assert!(apply_output(
             &mut map,
             PaneId(1),
             Some(Some(b"codex".to_vec())),
             10,
-            false
         ));
-        assert_eq!(map[&PaneId(1)].state, Working);
+        assert_eq!(map[&PaneId(1)].state, Idle);
         assert_eq!(map[&PaneId(1)].name, b"codex");
+        assert!(!map[&PaneId(1)].reported);
         // The same output again changes nothing.
-        assert!(!apply_output(&mut map, PaneId(1), None, 20, false));
+        assert!(!apply_output(&mut map, PaneId(1), None, 20));
+        assert!(!apply_output(
+            &mut map,
+            PaneId(1),
+            Some(Some(b"codex".to_vec())),
+            30,
+        ));
+    }
+
+    #[test]
+    fn output_does_not_change_a_state() {
+        let mut map = AgentMap::new();
+        for (id, state) in [(1, Working), (2, Blocked), (3, Done), (4, Idle)] {
+            map.insert(PaneId(id), agent(state, false, 7));
+            assert!(!apply_output(&mut map, PaneId(id), None, 5000));
+            assert!(!apply_output(
+                &mut map,
+                PaneId(id),
+                Some(Some(b"claude".to_vec())),
+                5000,
+            ));
+            assert_eq!(map[&PaneId(id)].state, state);
+            assert_eq!(map[&PaneId(id)].last_working, 7);
+        }
     }
 
     #[test]
     fn output_of_a_pane_that_is_not_an_agent() {
         let mut map = AgentMap::new();
-        assert!(!apply_output(&mut map, PaneId(1), Some(None), 10, false));
+        assert!(!apply_output(&mut map, PaneId(1), Some(None), 10));
         assert!(map.is_empty());
     }
 
@@ -842,12 +1271,11 @@ mod tests {
         let mut map = AgentMap::new();
         map.insert(PaneId(1), agent(Working, false, 0));
         map.insert(PaneId(2), agent(Idle, true, 0));
-        assert!(apply_output(&mut map, PaneId(1), Some(None), 5000, false));
+        assert!(apply_output(&mut map, PaneId(1), Some(None), 5000));
         assert!(!map.contains_key(&PaneId(1)));
         // A reported agent stays, and its state stays.
-        assert!(!apply_output(&mut map, PaneId(2), Some(None), 5000, false));
+        assert!(!apply_output(&mut map, PaneId(2), Some(None), 5000));
         assert_eq!(map[&PaneId(2)].state, Idle);
-        assert_eq!(map[&PaneId(2)].last_output, 5000);
     }
 
     #[test]
@@ -870,37 +1298,65 @@ mod tests {
     }
 
     #[test]
-    fn tick_quiet_working_agent() {
+    fn tick_with_a_sign_of_work_then_none() {
         let mut map = AgentMap::new();
-        map.insert(PaneId(1), agent(Working, false, 1000));
-        map.insert(PaneId(2), agent(Working, false, 1000));
+        map.insert(PaneId(1), agent(Idle, false, 0));
+        map.insert(PaneId(2), agent(Idle, false, 0));
         let mut infos = BTreeMap::new();
-        infos.insert(PaneId(1), info(Some(b"claude"), false));
-        infos.insert(PaneId(2), info(Some(b"claude"), true));
+        infos.insert(PaneId(1), info(Some(b"claude"), false, Signal::Working));
+        infos.insert(PaneId(2), info(Some(b"claude"), true, Signal::Working));
+        assert!(apply_tick(&mut map, 1000, &infos));
+        assert_eq!(map[&PaneId(1)].state, Working);
+        assert_eq!(map[&PaneId(2)].state, Working);
+        assert_eq!(map[&PaneId(1)].last_working, 1000);
+        // The sign is still there: nothing changes.
+        assert!(!apply_tick(&mut map, 2000, &infos));
+        assert_eq!(map[&PaneId(1)].last_working, 2000);
 
-        // 2999 ms of silence: still working.
-        assert!(!apply_tick(&mut map, 3999, &infos));
+        // The sign is gone. 2999 ms later it is still working.
+        infos.insert(PaneId(1), info(Some(b"claude"), false, Signal::Nothing));
+        infos.insert(PaneId(2), info(Some(b"claude"), true, Signal::Nothing));
+        assert!(!apply_tick(&mut map, 4999, &infos));
         assert_eq!(map[&PaneId(1)].state, Working);
         // 3000 ms: done when not seen, idle when seen.
-        assert!(apply_tick(&mut map, 4000, &infos));
+        assert!(apply_tick(&mut map, 5000, &infos));
         assert_eq!(map[&PaneId(1)].state, Done);
         assert_eq!(map[&PaneId(2)].state, Idle);
         // Nothing more to do.
-        assert!(!apply_tick(&mut map, 5000, &infos));
+        assert!(!apply_tick(&mut map, 6000, &infos));
     }
 
     #[test]
-    fn tick_seen_turns_done_to_idle_and_keeps_blocked() {
+    fn tick_with_a_dialog_then_none() {
+        let mut map = AgentMap::new();
+        map.insert(PaneId(1), agent(Working, false, 0));
+        let mut infos = BTreeMap::new();
+        infos.insert(PaneId(1), info(Some(b"claude"), false, Signal::Blocked));
+        assert!(apply_tick(&mut map, 1000, &infos));
+        assert_eq!(map[&PaneId(1)].state, Blocked);
+        // A dialog is not work: it does not move the time of the last work.
+        assert_eq!(map[&PaneId(1)].last_working, 0);
+        // The dialog goes away while nobody looks: it stays blocked. Somebody looks: idle.
+        infos.insert(PaneId(1), info(Some(b"claude"), false, Signal::Nothing));
+        assert!(!apply_tick(&mut map, 9000, &infos));
+        assert_eq!(map[&PaneId(1)].state, Blocked);
+        infos.insert(PaneId(1), info(Some(b"claude"), true, Signal::Nothing));
+        assert!(apply_tick(&mut map, 10_000, &infos));
+        assert_eq!(map[&PaneId(1)].state, Idle);
+    }
+
+    #[test]
+    fn tick_seen_turns_done_to_idle_and_keeps_a_dialog() {
         let mut map = AgentMap::new();
         map.insert(PaneId(1), agent(Done, false, 0));
         map.insert(PaneId(2), agent(Blocked, false, 0));
         let mut infos = BTreeMap::new();
-        infos.insert(PaneId(1), info(Some(b"claude"), false));
-        infos.insert(PaneId(2), info(Some(b"claude"), false));
+        infos.insert(PaneId(1), info(Some(b"claude"), false, Signal::Nothing));
+        infos.insert(PaneId(2), info(Some(b"claude"), false, Signal::Blocked));
         assert!(!apply_tick(&mut map, 10_000, &infos));
 
-        infos.insert(PaneId(1), info(Some(b"claude"), true));
-        infos.insert(PaneId(2), info(Some(b"claude"), true));
+        infos.insert(PaneId(1), info(Some(b"claude"), true, Signal::Nothing));
+        infos.insert(PaneId(2), info(Some(b"claude"), true, Signal::Blocked));
         assert!(apply_tick(&mut map, 11_000, &infos));
         assert_eq!(map[&PaneId(1)].state, Idle);
         assert_eq!(map[&PaneId(2)].state, Blocked);
@@ -915,8 +1371,8 @@ mod tests {
         let mut infos = BTreeMap::new();
         // Pane 1 is gone. Pane 2 runs a shell now. Pane 3 has a reported state: its name is
         // not read.
-        infos.insert(PaneId(2), info(None, false));
-        infos.insert(PaneId(3), info(None, false));
+        infos.insert(PaneId(2), info(None, false, Signal::Nothing));
+        infos.insert(PaneId(3), info(None, false, Signal::Nothing));
         assert!(apply_tick(&mut map, 10_000, &infos));
         assert_eq!(map.keys().copied().collect::<Vec<_>>(), [PaneId(3)]);
     }
@@ -926,8 +1382,12 @@ mod tests {
         let mut map = AgentMap::new();
         map.insert(PaneId(1), agent(Working, true, 0));
         let mut infos = BTreeMap::new();
-        infos.insert(PaneId(1), info(None, true));
+        infos.insert(PaneId(1), info(None, true, Signal::Nothing));
         assert!(!apply_tick(&mut map, 100_000, &infos));
+        assert_eq!(map[&PaneId(1)].state, Working);
+        // Not even a dialog changes it.
+        infos.insert(PaneId(1), info(None, true, Signal::Blocked));
+        assert!(!apply_tick(&mut map, 101_000, &infos));
         assert_eq!(map[&PaneId(1)].state, Working);
     }
 
@@ -1157,7 +1617,7 @@ mod tests {
         assert!(map[&PaneId(1)].reported);
         assert_eq!(map[&PaneId(1)].name, b"claude");
         // Output does not change it now.
-        assert!(!apply_output(&mut map, PaneId(1), None, 20, false));
+        assert!(!apply_output(&mut map, PaneId(1), None, 20));
         assert_eq!(map[&PaneId(1)].state, Idle);
     }
 
@@ -1174,9 +1634,8 @@ mod tests {
             PaneId(1),
             Some(Some(b"claude".to_vec())),
             20,
-            false
         ));
-        assert_eq!(map[&PaneId(1)].state, Working);
+        assert_eq!(map[&PaneId(1)].state, Idle);
         assert!(!map[&PaneId(1)].reported);
     }
 }

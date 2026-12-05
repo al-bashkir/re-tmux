@@ -67,8 +67,10 @@ check() {
 	[ "$(width)" = 80 ] || fail "$1: the window is not 80 wide: $(width)"
 	cap | head -n 1 | grep -q '^ Agents' && fail "$1: the sidebar is shown at the start"
 
-	# The agent writes, and nobody sees window 1: it is done.
-	$TMUX send-keys -t%1 hello Enter
+	# The agent shows a sign of work and then none, and nobody sees window 1: it is done.
+	$TMUX send-keys -t%1 'esc to interrupt' Enter
+	wait_until "$1: the agent does not work" '[ "$($TMUX display -p -t%1 "#{pane_agent_state}")" = working ]'
+	$TMUX send-keys -R -t%1
 	wait_until "$1: the agent is not done" '[ "$($TMUX display -p -t%1 "#{pane_agent_state}")" = done ]'
 
 	# The key shows the sidebar, 26 columns of the 80.
