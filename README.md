@@ -89,7 +89,10 @@ what tmux 3.8 does. Only `display-message -a` lists two more formats.
     `KITTY_WINDOW_ID` of the client, then from the version reply of the
     terminal (this also works over ssh), then from `TERM`. Other terminals,
     and a client inside another tmux, get no notification: use `message` or
-    a hook there.
+    a hook there. foot shows no notification while its window has the
+    focus. To see notices while you work in foot, set
+    `inhibit-when-focused=no` in the `[desktop-notifications]` section of
+    `foot.ini`.
   - `message`: a message in the status line, such as
     `agent claude in main:1.0 is done`.
   - The user hooks `@agent-done` and `@agent-blocked` run on each notice,
