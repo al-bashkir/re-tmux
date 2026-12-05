@@ -287,12 +287,12 @@ impl grid_line {
     /// Get the cell at `px` (the cell must be in the array).
     fn get_cell1(&self, px: c_uint) -> grid_cell {
         let gce = &self.cells[px as usize];
-        let mut gc = GRID_DEFAULT_CELL;
 
         if gce.flags.contains(grid_flag::EXTENDED) {
             let Some(gee) = self.extd.get(gce.offset() as usize) else {
-                return gc;
+                return GRID_DEFAULT_CELL;
             };
+            let mut gc = GRID_DEFAULT_CELL;
             // The bits were stored from valid flags and attributes, so no bit is lost.
             gc.flags = grid_flag::from_bits_retain(gee.flags);
             gc.attr = grid_attr::from_bits_retain(gee.attr);
@@ -309,20 +309,25 @@ impl grid_line {
             return gc;
         }
 
-        gc.flags = gce.flags & !(grid_flag::FG256 | grid_flag::BG256);
-        gc.attr = grid_attr::from_bits_retain(gce.attr() as u16);
-        gc.fg = gce.fg() as i32;
+        let mut fg = gce.fg() as i32;
         if gce.flags.contains(grid_flag::FG256) {
-            gc.fg |= COLOUR_FLAG_256;
+            fg |= COLOUR_FLAG_256;
         }
-        gc.bg = gce.bg() as i32;
+        let mut bg = gce.bg() as i32;
         if gce.flags.contains(grid_flag::BG256) {
-            gc.bg |= COLOUR_FLAG_256;
+            bg |= COLOUR_FLAG_256;
         }
-        gc.us = 8;
-        utf8_set(&mut gc.data, gce.data());
-        gc.link = 0;
-        gc
+        // One expression, so the cell is built in the caller's place: a copy of a cell built with
+        // narrow stores waits for the stores (this is a hot path for pane output).
+        grid_cell::new(
+            utf8_data::new([gce.data()], 1, 1, 1),
+            grid_attr::from_bits_retain(gce.attr() as u16),
+            gce.flags & !(grid_flag::FG256 | grid_flag::BG256),
+            fg,
+            bg,
+            8,
+            0,
+        )
     }
 }
 
@@ -2399,6 +2404,35 @@ mod tests {
             grid_clear(gd, 1, 3, 2, 1, 8);
             grid_move_cells(gd, 0, 1, 3, 2, 8);
             assert_eq!(grid_get_line(gd, 0).cellsize, before);
+            grid_destroy(gd);
+        }
+    }
+
+    /// A cell that fits a compact entry reads back as it was written: the character, the
+    /// attributes, and a 256 colour or a plain colour in the foreground and background.
+    #[test]
+    fn a_compact_cell_reads_back_as_written() {
+        // SAFETY: the grid is created and destroyed here; the cells used are inside its line.
+        unsafe {
+            let gd = &mut *grid_create(4, 1, 0);
+            let mut gc = GRID_DEFAULT_CELL;
+            utf8_set(&mut gc.data, b'x');
+            gc.attr = grid_attr::GRID_ATTR_BRIGHT | grid_attr::GRID_ATTR_UNDERSCORE;
+            let colours = [
+                (200 | COLOUR_FLAG_256, 3),
+                (2, 17 | COLOUR_FLAG_256),
+                (8, 8),
+            ];
+            for (px, (fg, bg)) in (0..).zip(colours) {
+                gc.fg = fg;
+                gc.bg = bg;
+                grid_set_cell(gd, px, 0, &gc);
+                let out = grid_get_cell(gd, px, 0);
+                assert!(grid_cells_equal(&out, &gc), "cell {px}");
+                assert_eq!((out.fg, out.bg, out.us, out.link), (fg, bg, 8, 0));
+                assert!(out.flags.is_empty(), "cell {px}");
+            }
+            assert_eq!(grid_get_line(gd, 0).extdsize(), 0);
             grid_destroy(gd);
         }
     }
