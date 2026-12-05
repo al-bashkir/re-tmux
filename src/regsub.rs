@@ -10,171 +10,100 @@
 // ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
-// OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![forbid(unsafe_code)]
+
 use core::ffi::c_int;
 
-use xmalloc::xrealloc_;
-
-use crate::libc::{memcpy, regcomp, regex_t, regexec, regfree, regmatch_t, strlen};
+use crate::libc::Regex;
 use crate::*;
 
-unsafe fn regsub_copy(
-    buf: *mut *mut u8,
-    len: *mut isize,
-    text: *const u8,
-    start: usize,
-    end: usize,
-) {
-    let add: usize = end - start;
-    unsafe {
-        *buf = xrealloc_(*buf, (*len) as usize + add + 1).as_ptr();
-        memcpy((*buf).add(*len as usize) as _, text.add(start) as _, add);
-        (*len) += add as isize;
-    }
+/// The text of a match that is not empty, or nothing.
+fn regsub_group(text: &[u8], m: regmatch_t) -> &[u8] {
+    let (Ok(start), Ok(end)) = (usize::try_from(m.rm_so), usize::try_from(m.rm_eo)) else {
+        return &[];
+    };
+    text.get(start..end).unwrap_or_default()
 }
 
-pub unsafe fn regsub_expand(
-    buf: *mut *mut u8,
-    len: *mut isize,
-    with: *const u8,
-    text: *const u8,
-    m: *mut regmatch_t,
-    n: c_uint,
-) {
-    unsafe {
-        let mut cp = with;
-        while *cp != b'\0' {
-            if *cp == b'\\' && *cp.add(1) != b'\0' {
-                cp = cp.add(1);
-                if *cp >= b'0' as _ && *cp <= b'9' as _ {
-                    let i = (*cp - b'0') as u32;
-                    if i < n && (*m.add(i as _)).rm_so != (*m.add(i as _)).rm_eo {
-                        regsub_copy(
-                            buf,
-                            len,
-                            text,
-                            (*m.add(i as _)).rm_so as usize,
-                            (*m.add(i as _)).rm_eo as usize,
-                        );
-                        // Skip the digit as well (the for loop of C does it).
-                        cp = cp.add(1);
-                        continue;
-                    }
-                }
-            }
-            *buf = xrealloc_(*buf, (*len) as usize + 2).as_ptr();
-            *(*buf).add((*len) as usize) = *cp;
-            (*len) += 1;
-
-            cp = cp.add(1);
-        }
-    }
-}
-
-pub unsafe fn regsub(
-    pattern: *const u8,
-    with: *const u8,
-    text: *const u8,
-    flags: c_int,
-) -> *mut u8 {
-    unsafe {
-        let mut r: regex_t = zeroed();
-        let mut m: [regmatch_t; 10] = zeroed(); // TODO can use uninit
-        let mut len: isize = 0;
-        let mut empty = 0;
-        let mut buf = null_mut();
-
-        if *text == b'\0' {
-            return xstrdup(c!("")).cast().as_ptr();
-        }
-        if *pattern == b'\0' {
-            return xstrdup(text).as_ptr();
-        }
-        if regcomp(&raw mut r, pattern, flags) != 0 {
-            return null_mut();
-        }
-
-        let mut start: isize = 0;
-        let mut last: isize = 0;
-        let end: isize = strlen(text) as _;
-
-        while start <= end {
-            if regexec(
-                &raw mut r,
-                text.add(start as _) as _,
-                m.len(),
-                m.as_mut_ptr(),
-                0,
-            ) != 0
+/// Add the replacement to `buf`: `\0` to `\9` are the match and its groups, `text` is the text
+/// that the positions in `m` are for. A backslash before another byte is dropped. A digit of a
+/// group that is empty or is not there stays.
+fn regsub_expand(buf: &mut Vec<u8>, with: &[u8], text: &[u8], m: &[regmatch_t]) {
+    let mut i = 0;
+    while let Some(&c) = with.get(i) {
+        if c == b'\\'
+            && let Some(&d) = with.get(i + 1)
+        {
+            i += 1;
+            if d.is_ascii_digit()
+                && let Some(group) = m.get(usize::from(d - b'0'))
+                && group.rm_so != group.rm_eo
             {
-                regsub_copy(
-                    &raw mut buf,
-                    &raw mut len,
-                    text,
-                    start as usize,
-                    end as usize,
-                );
-                break;
-            }
-
-            // Append any text not part of this match (from the end of the
-            // last match).
-            regsub_copy(
-                &raw mut buf,
-                &raw mut len,
-                text,
-                last as usize,
-                (m[0].rm_so as isize + start) as usize,
-            );
-
-            // For anchored patterns, replace the first match only.
-            if *pattern == b'^' {
-                regsub_expand(
-                    &raw mut buf,
-                    &raw mut len,
-                    with,
-                    text.offset(start),
-                    m.as_mut_ptr(),
-                    m.len() as u32,
-                );
-                last = start + m[0].rm_eo as isize;
-                regsub_copy(
-                    &raw mut buf,
-                    &raw mut len,
-                    text,
-                    last as usize,
-                    end as usize,
-                );
-                break;
-            }
-
-            // If the last match was empty and this one isn't (it is either
-            // later or has matched text), expand this match. If it is
-            // empty, move on one character and try again from there.
-            if empty != 0 || start + m[0].rm_so as isize != last || m[0].rm_so != m[0].rm_eo {
-                regsub_expand(
-                    &raw mut buf,
-                    &raw mut len,
-                    with,
-                    text.offset(start),
-                    m.as_mut_ptr(),
-                    m.len() as u32,
-                );
-
-                last = start + m[0].rm_eo as isize;
-                start += m[0].rm_eo as isize;
-                empty = 0;
-            } else {
-                last = start + m[0].rm_eo as isize;
-                start += (m[0].rm_eo + 1) as isize;
-                empty = 1;
+                buf.extend_from_slice(regsub_group(text, *group));
+                i += 1;
+                continue;
             }
         }
-        *buf.offset(len) = b'\0' as _;
-
-        regfree(&raw mut r);
-        buf
+        buf.push(with[i]);
+        i += 1;
     }
+}
+
+/// Replace the matches of the expression in the text. The three end at their first NUL. The result
+/// is None if the expression does not compile.
+pub fn regsub(pattern: &[u8], with: &[u8], text: &[u8], flags: c_int) -> Option<Vec<u8>> {
+    let (pattern, with, text) = (until_nul(pattern), until_nul(with), until_nul(text));
+
+    if text.is_empty() {
+        return Some(Vec::new());
+    }
+    if pattern.is_empty() {
+        return Some(text.to_vec());
+    }
+    let re = Regex::new(&CString::new(pattern).ok()?, flags)?;
+
+    // The text as a C string, because the search goes on from the middle of it.
+    let mut c_text = text.to_vec();
+    c_text.push(b'\0');
+
+    let mut buf = Vec::new();
+    let mut empty = false;
+    let (mut start, mut last, end) = (0, 0, text.len());
+
+    while start <= end {
+        let Some(m) = re.exec(&c_text[start..]) else {
+            buf.extend_from_slice(&text[start..end]);
+            break;
+        };
+        // The positions are in the text from `start` on, and they are not negative for the match.
+        let so = usize::try_from(m[0].rm_so).unwrap_or_default();
+        let eo = usize::try_from(m[0].rm_eo).unwrap_or_default();
+
+        // Append any text not part of this match (from the end of the last match).
+        buf.extend_from_slice(text.get(last..start + so).unwrap_or_default());
+
+        // For anchored patterns, replace the first match only.
+        if pattern.first() == Some(&b'^') {
+            regsub_expand(&mut buf, with, &text[start..], &m);
+            last = start + eo;
+            buf.extend_from_slice(&text[last..end]);
+            break;
+        }
+
+        // If the last match was empty and this one isn't (it is either later or has matched
+        // text), expand this match. If it is empty, move on one character and try again from there.
+        if empty || start + so != last || so != eo {
+            regsub_expand(&mut buf, with, &text[start..], &m);
+            last = start + eo;
+            start += eo;
+            empty = false;
+        } else {
+            last = start + eo;
+            start += eo + 1;
+            empty = true;
+        }
+    }
+    Some(buf)
 }
 
 #[cfg(test)]
@@ -184,29 +113,8 @@ mod tests {
     const EXT: c_int = REG_EXTENDED;
 
     fn sub(pattern: &str, with: &str, text: &str, flags: c_int) -> Option<String> {
-        let (pattern, with, text) = (
-            CString::new(pattern).unwrap(),
-            CString::new(with).unwrap(),
-            CString::new(text).unwrap(),
-        );
-        // SAFETY: the three are C strings.
-        let result = unsafe {
-            regsub(
-                pattern.as_ptr().cast(),
-                with.as_ptr().cast(),
-                text.as_ptr().cast(),
-                flags,
-            )
-        };
-        if result.is_null() {
-            return None;
-        }
-        // SAFETY: the result is a C string that the caller frees.
-        unsafe {
-            let s = CStr::from_ptr(result.cast()).to_string_lossy().into_owned();
-            free_(result);
-            Some(s)
-        }
+        regsub(pattern.as_bytes(), with.as_bytes(), text.as_bytes(), flags)
+            .map(|result| String::from_utf8_lossy(&result).into_owned())
     }
 
     #[test]
@@ -265,5 +173,42 @@ mod tests {
         assert_eq!(sub("", "b", "abc", EXT).as_deref(), Some("abc"));
         assert_eq!(sub("(", "b", "abc", EXT), None);
         assert_eq!(sub("a", "b", "aaa", EXT).as_deref(), Some("bbb"));
+    }
+
+    #[test]
+    fn the_three_strings_end_at_their_first_nul() {
+        assert_eq!(
+            regsub(b"b\0c", b"X\0Y", b"abc\0b", EXT),
+            Some(b"aXc".to_vec())
+        );
+    }
+
+    // The pattern, the replacement and the text come from the user: no input makes regsub panic.
+    #[test]
+    fn random_input_does_not_panic() {
+        const PIECES: [&str; 22] = [
+            "a", "b", "x", "*", "+", "?", "|", "(", ")", "[", "]", "^", "$", ".", "\\", "{", "1",
+            ",", "\\1", "\\0", "\\9", " ",
+        ];
+        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut make = |most: u64| {
+            let mut s = String::new();
+            for _ in 0..next() % most {
+                s.push_str(PIECES[(next() % PIECES.len() as u64) as usize]);
+            }
+            s
+        };
+        for _ in 0..20000 {
+            let (pattern, with, text) = (make(8), make(6), make(10));
+            for flags in [EXT, EXT | REG_ICASE] {
+                _ = sub(&pattern, &with, &text, flags);
+            }
+        }
     }
 }

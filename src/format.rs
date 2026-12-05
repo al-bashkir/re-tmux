@@ -4973,11 +4973,15 @@ pub unsafe fn format_sub(
         if (*fm).argc >= 3 && !strchr(*(*fm).argv.add(2), b'i' as i32).is_null() {
             flags |= REG_ICASE;
         }
-        let value = regsub(pattern, with, text, flags);
-        if value.is_null() {
-            xstrdup(text).as_ptr()
-        } else {
-            value
+        let value = regsub(
+            cstr_bytes(pattern).unwrap_or_default(),
+            cstr_bytes(with).unwrap_or_default(),
+            cstr_bytes(text).unwrap_or_default(),
+            flags,
+        );
+        match value {
+            Some(value) => xstrdup_bytes(&value).as_ptr(),
+            None => xstrdup(text).as_ptr(),
         }
     }
 }

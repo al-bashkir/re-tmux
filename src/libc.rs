@@ -433,6 +433,58 @@ pub unsafe fn regexec(
     unsafe { ::libc::regexec(preg, input.cast(), nmatch, pmatch, eflags) }
 }
 
+/// A compiled POSIX regular expression, freed when it is dropped.
+pub struct Regex {
+    re: regex_t,
+}
+
+/// The number of match positions that `Regex::exec` gives: the whole match and nine groups.
+pub const REGEX_MATCHES: usize = 10;
+
+impl Regex {
+    /// Compile the pattern. None if it is not a valid expression.
+    pub fn new(pattern: &std::ffi::CStr, flags: i32) -> Option<Self> {
+        // SAFETY: regex_t is plain data, and regcomp fills it.
+        let mut re: regex_t = unsafe { std::mem::zeroed() };
+        // SAFETY: re is valid and the pattern is a C string.
+        if unsafe { ::libc::regcomp(&mut re, pattern.as_ptr(), flags) } != 0 {
+            return None;
+        }
+        Some(Self { re })
+    }
+
+    /// Search the text, which must end with a NUL (the search stops at the first NUL). The
+    /// positions of the match and of its groups, or None if there is no match or no NUL. A group
+    /// that took no part in the match has the position -1.
+    pub fn exec(&self, text: &[u8]) -> Option<[regmatch_t; REGEX_MATCHES]> {
+        if text.last() != Some(&0) {
+            return None;
+        }
+        let mut m = [regmatch_t {
+            rm_so: -1,
+            rm_eo: -1,
+        }; REGEX_MATCHES];
+        // SAFETY: self.re was compiled, the text ends with a NUL, and m has room for the matches.
+        let result = unsafe {
+            ::libc::regexec(
+                &self.re,
+                text.as_ptr().cast(),
+                REGEX_MATCHES,
+                m.as_mut_ptr(),
+                0,
+            )
+        };
+        (result == 0).then_some(m)
+    }
+}
+
+impl Drop for Regex {
+    fn drop(&mut self) {
+        // SAFETY: self.re was compiled and nothing frees it again.
+        unsafe { ::libc::regfree(&mut self.re) }
+    }
+}
+
 #[inline]
 pub unsafe fn timerclear(tv: *mut timeval) {
     // implemented as a macro by most libc's
