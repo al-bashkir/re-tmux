@@ -1,7 +1,7 @@
 #!/bin/sh
 # usage: sh tools/bench-output.sh ROUNDS NAME=BIN...
 # Speed test for the output path: server CPU milliseconds (utime + stime) to
-# show an input in a pane. Four inputs are made in a temp dir. Each input runs
+# show an input in a pane. Six inputs are made in a temp dir. Each input runs
 # with no client attached (INPUT) and with one attached client (INPUT+client).
 # The client's terminal is a pane of the tmux binary BENCH_HOST (default: tmux
 # in PATH) on its own socket; its speed changes the result, so compare only
@@ -44,6 +44,8 @@ awk 'BEGIN { for (i = 0; i < 300000; i++)
 	printf "\033[3%dm%06d \033[1mbold\033[0m é ü 漢字 \033[48;5;%dmbg\033[0m some plain text here\n", i % 8, i, i % 256 }' > "$D/colour"
 awk 'BEGIN { for (i = 0; i < 300000; i++)
 	printf "\033[3%dm%06d \033[1mbold\033[0m e u xx \033[48;5;%dmbg\033[0m some plain text here\n", i % 8, i, i % 256 }' > "$D/sgr"
+{ printf '\033[?1049h'; seq 1 3000000; } > "$D/alt"
+{ printf '\033[1;20r'; seq 1 3000000; } > "$D/region"
 
 ticks() { sed 's/.*) //' /proc/$1/stat | awk '{print $12 + $13}'; }
 
@@ -66,7 +68,7 @@ bench_one() {
 			sleep 0.05
 		done
 	fi
-	for f in plain utf8 colour sgr; do
+	for f in plain utf8 colour sgr alt region; do
 		t0=$(ticks $P)
 		$T new-window "cat $D/$f; $T wait-for -S w; sleep 1000"
 		$T wait-for w || exit 1
@@ -97,7 +99,7 @@ while [ $i -lt $N ]; do
 	i=$((i + 1))
 done
 nm=$(echo $MODES | wc -w)
-[ "$(wc -l < "$D/results")" -eq $((N * $# * 4 * nm)) ] || { echo "bench-output: missing results" >&2; exit 1; }
+[ "$(wc -l < "$D/results")" -eq $((N * $# * 6 * nm)) ] || { echo "bench-output: missing results" >&2; exit 1; }
 
 # Median per NAME and INPUT (mean of the two middle values for an even count).
 sort -k1,1 -k2,2 -k3,3n "$D/results" | awk '
