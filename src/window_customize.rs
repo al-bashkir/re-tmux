@@ -428,7 +428,7 @@ unsafe fn window_customize_option_is_changed(
         }
 
         let value = options_to_string(o, None, 0);
-        let default_value = options_default_to_string(oe).as_ptr();
+        let default_value = xstrdup_bytes(&options_default_to_string(&*oe)).as_ptr();
         let changed = libc::strcmp(value, default_value) != 0;
         free_(value);
         free_(default_value);
@@ -1384,7 +1384,7 @@ unsafe fn window_customize_draw_option(
 
             value = options_to_string(o, array_key.as_deref(), 0);
             if !oe.is_null() && array_key.is_none() {
-                default_value = options_default_to_string(oe).as_ptr();
+                default_value = xstrdup_bytes(&options_default_to_string(&*oe)).as_ptr();
                 if libc::strcmp(default_value, value) == 0 {
                     free_(default_value);
                     default_value = null_mut();

@@ -250,7 +250,7 @@ unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         } else {
             // pane-border-lines is in the table, and the value is a choice of it.
             let oe = options_search("pane-border-lines").unwrap();
-            match options_find_choice(oe, value) {
+            match options_find_choice(oe, cstr_bytes(value).unwrap_or_default()) {
                 Ok(choice) => pane_lines::try_from(choice).unwrap_or_default(),
                 Err(cause) => {
                     cmdq_error!(item, "pane-border-lines {}", cause.to_str().unwrap());

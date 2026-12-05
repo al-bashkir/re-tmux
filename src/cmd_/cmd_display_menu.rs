@@ -684,7 +684,10 @@ unsafe fn cmd_display_menu_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         let value = args_get_(args, 'b');
         if !value.is_null() {
             let oe = options_get(&mut *o, "menu-border-lines");
-            match options_find_choice(options_table_entry(oe), value) {
+            match options_find_choice(
+                &*options_table_entry(oe),
+                cstr_bytes(value).unwrap_or_default(),
+            ) {
                 Ok(ok) => lines = box_lines::try_from(ok).unwrap(),
                 Err(cause) => {
                     cmdq_error!(item, "menu-border-lines {}", cause.to_str().unwrap());
@@ -842,7 +845,10 @@ unsafe fn cmd_display_popup_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
             lines = box_lines::BOX_LINES_NONE as i32;
         } else if !value.is_null() {
             let oe = options_get(&mut *o, "popup-border-lines");
-            lines = match options_find_choice(options_table_entry(oe), value) {
+            lines = match options_find_choice(
+                &*options_table_entry(oe),
+                cstr_bytes(value).unwrap_or_default(),
+            ) {
                 Ok(ok) => ok,
                 Err(cause) => {
                     cmdq_error!(item, "popup-border-lines {}", cause.to_str().unwrap());

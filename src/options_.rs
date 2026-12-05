@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
-use crate::libc::fnmatch;
+use crate::libc::fnmatch_c;
 use crate::*;
 
 // Option handling; each option has a name, type and value and is stored in a red-black tree.
@@ -136,6 +136,21 @@ impl Drop for OwnedCmdList {
     }
 }
 
+impl OwnedCmdList {
+    /// The text of the commands, as `cmd_list_print` gives it.
+    fn print(&self) -> Vec<u8> {
+        // SAFETY: the owner holds one reference to the list, so it is valid, and the print reads
+        // it only.
+        let text = cmd_list_print(unsafe { self.0.as_ref() }, 0);
+        // SAFETY: `cmd_list_print` gives a new C string, which is freed here after the copy.
+        unsafe {
+            let bytes = CStr::from_ptr(text.cast()).to_bytes().to_vec();
+            free_(text);
+            bytes
+        }
+    }
+}
+
 impl OptionsValue {
     /// A string value: the text up to its first NUL, as `xstrdup` of a C string.
     fn string(text: &[u8]) -> Self {
@@ -209,18 +224,97 @@ impl options_entry {
         self.table()
             .is_some_and(|oe| oe.type_ == options_table_type::OPTIONS_TABLE_COMMAND)
     }
+
+    /// An array option.
+    fn is_array(&self) -> bool {
+        self.table()
+            .is_some_and(|oe| oe.flags & OPTIONS_TABLE_IS_ARRAY != 0)
+    }
+}
+
+impl options_entry {
+    /// The text of a value of this option: the value of the option, or the value of an item of an
+    /// array option. `numeric` gives a flag as a number.
+    fn value_to_bytes(&self, ov: &OptionsValue, numeric: i32) -> Vec<u8> {
+        if self.is_command() {
+            return match ov {
+                OptionsValue::Command(cmdlist) => cmdlist.print(),
+                _ => Vec::new(),
+            };
+        }
+
+        if let Some(oe) = self.table().filter(|_| self.is_number()) {
+            let number = ov.number();
+            return match oe.type_ {
+                options_table_type::OPTIONS_TABLE_NUMBER => number.to_string().into_bytes(),
+                options_table_type::OPTIONS_TABLE_KEY => {
+                    until_nul(&key_string_lookup_key(number as u64, 0)).to_vec()
+                }
+                options_table_type::OPTIONS_TABLE_COLOUR => {
+                    colour_tostring(number as i32).into_owned().into_bytes()
+                }
+                options_table_type::OPTIONS_TABLE_FLAG => {
+                    if numeric != 0 {
+                        number.to_string().into_bytes()
+                    } else if number != 0 {
+                        b"on".to_vec()
+                    } else {
+                        b"off".to_vec()
+                    }
+                }
+                options_table_type::OPTIONS_TABLE_CHOICE => {
+                    oe.choices[number as usize].as_bytes().to_vec()
+                }
+                _ => {
+                    fatalx("not a number option type");
+                }
+            };
+        }
+
+        if self.is_string() {
+            return match ov {
+                OptionsValue::String(string) => string.to_bytes().to_vec(),
+                _ => Vec::new(),
+            };
+        }
+
+        Vec::new()
+    }
+
+    /// The text of the option. For an array option with no key it is the values of the items in
+    /// the order of the keys, with a space between them; with a key it is the value of that item,
+    /// or nothing if there is none. `numeric` gives a flag as a number.
+    pub fn to_bytes(&self, key: Option<&str>, numeric: i32) -> Vec<u8> {
+        if self.is_array() {
+            let Some(key) = key else {
+                let mut result: Option<Vec<u8>> = None;
+                for a in self.array.values() {
+                    let next = self.value_to_bytes(&a.value, numeric);
+                    result = Some(match result {
+                        None => next,
+                        Some(last) => format!("{} {}", _b(&last), _b(&next)).into_bytes(),
+                    });
+                }
+                return result.unwrap_or_default();
+            };
+
+            let Some(key) = ArrayKey::parse(key) else {
+                return Vec::new();
+            };
+            return match self.array.get(&key) {
+                Some(a) => self.value_to_bytes(&a.value, numeric),
+                None => Vec::new(),
+            };
+        }
+
+        self.value_to_bytes(&self.value, numeric)
+    }
 }
 
 #[expect(non_snake_case)]
 #[inline]
 unsafe fn OPTIONS_IS_STRING(o: *const options_entry) -> bool {
     unsafe { (*o).is_string() }
-}
-
-#[expect(non_snake_case)]
-#[inline]
-unsafe fn OPTIONS_IS_NUMBER(o: *const options_entry) -> bool {
-    unsafe { (*o).is_number() }
 }
 
 #[expect(non_snake_case)]
@@ -232,9 +326,7 @@ unsafe fn OPTIONS_IS_COMMAND(o: *const options_entry) -> bool {
 #[expect(non_snake_case)]
 #[inline]
 unsafe fn OPTIONS_IS_ARRAY(o: *const options_entry) -> bool {
-    unsafe {
-        !(*o).tableentry.is_null() && ((*(*o).tableentry).flags & OPTIONS_TABLE_IS_ARRAY) != 0
-    }
+    unsafe { (*o).is_array() }
 }
 
 fn options_map_name(name: &str) -> Option<&'static str> {
@@ -258,60 +350,6 @@ unsafe fn options_parent_table_entry(oo: *mut options, s: &str) -> *const option
         }
 
         (*o).tableentry
-    }
-}
-
-unsafe fn options_value_to_string(
-    o: *mut options_entry,
-    ov: *const OptionsValue,
-    numeric: i32,
-) -> *mut u8 {
-    unsafe {
-        if OPTIONS_IS_COMMAND(o) {
-            return cmd_list_print(&*(*ov).cmdlist(), 0);
-        }
-
-        if OPTIONS_IS_NUMBER(o) {
-            let s = match (*(*o).tableentry).type_ {
-                options_table_type::OPTIONS_TABLE_NUMBER => {
-                    format_nul!("{}", (*ov).number())
-                }
-                options_table_type::OPTIONS_TABLE_KEY => {
-                    xstrdup_bytes(&key_string_lookup_key((*ov).number() as u64, 0)).as_ptr()
-                }
-                options_table_type::OPTIONS_TABLE_COLOUR => {
-                    CString::new(colour_tostring((*ov).number() as i32).into_owned())
-                        .unwrap()
-                        .into_raw()
-                        .cast()
-                }
-                options_table_type::OPTIONS_TABLE_FLAG => {
-                    if numeric != 0 {
-                        format_nul!("{}", (*ov).number())
-                    } else {
-                        xstrdup(if (*ov).number() != 0 {
-                            c!("on")
-                        } else {
-                            c!("off")
-                        })
-                        .as_ptr()
-                    }
-                }
-                options_table_type::OPTIONS_TABLE_CHOICE => {
-                    xstrdup__((*(*o).tableentry).choices[(*ov).number() as usize])
-                }
-                _ => {
-                    fatalx("not a number option type");
-                }
-            };
-            return s;
-        }
-
-        if OPTIONS_IS_STRING(o) {
-            return xstrdup((*ov).string_ptr()).as_ptr();
-        }
-
-        xstrdup(c!("")).as_ptr()
     }
 }
 
@@ -525,34 +563,28 @@ pub unsafe fn options_default(
     }
 }
 
-pub unsafe fn options_default_to_string(oe: *const options_table_entry) -> NonNull<u8> {
-    unsafe {
-        match (*oe).type_ {
-            options_table_type::OPTIONS_TABLE_STRING
-            | options_table_type::OPTIONS_TABLE_COMMAND => {
-                NonNull::new_unchecked(xstrdup___((*oe).default_str))
-            }
-            options_table_type::OPTIONS_TABLE_NUMBER => {
-                NonNull::new(format_nul!("{}", (*oe).default_num)).unwrap()
-            }
-            options_table_type::OPTIONS_TABLE_KEY => {
-                xstrdup_bytes(&key_string_lookup_key((*oe).default_num as u64, 0))
-            }
-            options_table_type::OPTIONS_TABLE_COLOUR => NonNull::new(
-                CString::new(colour_tostring((*oe).default_num as i32).into_owned())
-                    .unwrap()
-                    .into_raw()
-                    .cast(),
-            )
-            .unwrap(),
-            options_table_type::OPTIONS_TABLE_FLAG => xstrdup_(if (*oe).default_num != 0 {
-                c"on"
+/// The text of the default value of an option (for an array option, the text of the default string).
+pub fn options_default_to_string(oe: &options_table_entry) -> Vec<u8> {
+    match oe.type_ {
+        options_table_type::OPTIONS_TABLE_STRING | options_table_type::OPTIONS_TABLE_COMMAND => {
+            oe.default_str.unwrap_or_default().as_bytes().to_vec()
+        }
+        options_table_type::OPTIONS_TABLE_NUMBER => oe.default_num.to_string().into_bytes(),
+        options_table_type::OPTIONS_TABLE_KEY => {
+            until_nul(&key_string_lookup_key(oe.default_num as u64, 0)).to_vec()
+        }
+        options_table_type::OPTIONS_TABLE_COLOUR => colour_tostring(oe.default_num as i32)
+            .into_owned()
+            .into_bytes(),
+        options_table_type::OPTIONS_TABLE_FLAG => {
+            if oe.default_num != 0 {
+                b"on".to_vec()
             } else {
-                c"off"
-            }),
-            options_table_type::OPTIONS_TABLE_CHOICE => {
-                NonNull::new(xstrdup__((*oe).choices[(*oe).default_num as usize])).unwrap()
+                b"off".to_vec()
             }
+        }
+        options_table_type::OPTIONS_TABLE_CHOICE => {
+            oe.choices[oe.default_num as usize].as_bytes().to_vec()
         }
     }
 }
@@ -900,45 +932,14 @@ pub unsafe fn options_is_string(o: *mut options_entry) -> bool {
     unsafe { OPTIONS_IS_STRING(o) }
 }
 
+/// The text of an option as a new C string (adapter for old callers; see
+/// `options_entry::to_bytes`).
+///
+/// # Safety
+/// `o` points to a valid entry.
 pub unsafe fn options_to_string(o: *mut options_entry, key: Option<&str>, numeric: i32) -> *mut u8 {
-    unsafe {
-        if OPTIONS_IS_ARRAY(o) {
-            let Some(key) = key else {
-                let mut result = null_mut();
-                let mut last: *mut u8 = null_mut();
-
-                for a in (*o).array.values() {
-                    let next = options_value_to_string(o, &a.value, numeric);
-
-                    if last.is_null() {
-                        result = next;
-                    } else {
-                        let new_result = format_nul!("{} {}", _s(last), _s(next));
-                        free_(last);
-                        free_(next);
-                        result = new_result;
-                    }
-                    last = result;
-                }
-
-                if result.is_null() {
-                    return xstrdup(c!("")).as_ptr();
-                }
-                return result;
-            };
-
-            let Some(key) = options_array_correct_key(key) else {
-                return xstrdup(c!("")).as_ptr();
-            };
-            let a = options_array_item(o, &key);
-            if a.is_null() {
-                return xstrdup(c!("")).as_ptr();
-            }
-            return options_value_to_string(o, &raw mut (*a).value, numeric);
-        }
-
-        options_value_to_string(o, &raw mut (*o).value, numeric)
-    }
+    // SAFETY: as the caller says.
+    unsafe { xstrdup_bytes(&(*o).to_bytes(key, numeric)).as_ptr() }
 }
 
 /// Split an option name into the name and the key of an array item: `name[key]`. The key is in
@@ -1527,64 +1528,82 @@ pub unsafe fn options_string_to_style(
     }
 }
 
-unsafe fn options_from_string_check(
-    oe: *const options_table_entry,
-    value: *const u8,
-) -> Result<(), CString> {
-    unsafe {
-        let mut sy = STYLE_DEFAULT;
+/// An error text as a C string.
+fn options_error(text: String) -> CString {
+    CString::new(text).unwrap_or_default()
+}
 
-        if oe.is_null() {
-            return Ok(());
-        }
-        if (*oe).name == "default-shell" && !checkshell_(value) {
-            return Err(CString::new(format!("not a suitable shell: {}", _s(value))).unwrap());
-        }
-        if let Some(pattern) = (*oe).pattern
-            && fnmatch(pattern.as_ptr().cast(), value, 0) != 0
-        {
-            return Err(CString::new(format!("value is invalid: {}", _s(value))).unwrap());
-        }
-        if ((*oe).flags & OPTIONS_TABLE_IS_STYLE) != 0
-            && !cstr_to_str(value).contains("#{")
-            && style_parse(
-                &mut sy,
-                &GRID_DEFAULT_CELL,
-                cstr_bytes(value).unwrap_or_default(),
-            )
-            .is_err()
-        {
-            return Err(CString::new(format!("invalid style: {}", _s(value))).unwrap());
-        }
-        if ((*oe).flags & OPTIONS_TABLE_IS_COLOUR) != 0
-            && !cstr_to_str(value).contains("#{")
-            && style_parse_colour(
-                &mut sy,
-                &GRID_DEFAULT_CELL,
-                cstr_bytes(value).unwrap_or_default(),
-            )
-            .is_err()
-        {
-            return Err(CString::new(format!("invalid colour: {}", _s(value))).unwrap());
-        }
-        Ok(())
+/// Check the new value of an option with the checks of its table entry (None for a user option).
+fn options_from_string_check(
+    oe: Option<&options_table_entry>,
+    value: &[u8],
+) -> Result<(), CString> {
+    let mut sy = STYLE_DEFAULT;
+
+    let Some(oe) = oe else {
+        return Ok(());
+    };
+    let value = until_nul(value);
+    let has_format = value.windows(2).any(|pair| pair == b"#{");
+    // The bytes up to the first NUL cannot make a C string with a NUL in it.
+    let text = CString::new(value).unwrap_or_default();
+    // SAFETY: `text` is a C string.
+    if oe.name == "default-shell" && !unsafe { checkshell_(text.as_ptr().cast()) } {
+        return Err(options_error(format!(
+            "not a suitable shell: {}",
+            _b(value)
+        )));
+    }
+    if let Some(pattern) = oe.pattern
+        && !fnmatch_c(pattern, &text, 0)
+    {
+        return Err(options_error(format!("value is invalid: {}", _b(value))));
+    }
+    if (oe.flags & OPTIONS_TABLE_IS_STYLE) != 0
+        && !has_format
+        && style_parse(&mut sy, &GRID_DEFAULT_CELL, value).is_err()
+    {
+        return Err(options_error(format!("invalid style: {}", _b(value))));
+    }
+    if (oe.flags & OPTIONS_TABLE_IS_COLOUR) != 0
+        && !has_format
+        && style_parse_colour(&mut sy, &GRID_DEFAULT_CELL, value).is_err()
+    {
+        return Err(options_error(format!("invalid colour: {}", _b(value))));
+    }
+    Ok(())
+}
+
+/// The flag that the value of a flag option says: on, yes and 1 are true, and off, no and 0 are
+/// false, with any case of the letters. None for no value or an empty one: the flag is toggled.
+fn options_parse_flag(value: Option<&[u8]>) -> Result<Option<bool>, CString> {
+    let value = until_nul(value.unwrap_or_default());
+    if value.is_empty() {
+        Ok(None)
+    } else if value == b"1"
+        || value.eq_ignore_ascii_case(b"on")
+        || value.eq_ignore_ascii_case(b"yes")
+    {
+        Ok(Some(true))
+    } else if value == b"0"
+        || value.eq_ignore_ascii_case(b"off")
+        || value.eq_ignore_ascii_case(b"no")
+    {
+        Ok(Some(false))
+    } else {
+        Err(options_error(format!("bad value: {}", _b(value))))
     }
 }
 
 unsafe fn options_from_string_flag(
     oo: *mut options,
     name: &str,
-    value: *const u8,
+    value: Option<&[u8]>,
 ) -> Result<(), CString> {
     unsafe {
-        let flag = if value.is_null() || *value == 0 {
-            options_get_number(oo, name) == 0
-        } else if streq_(value, "1") || strcaseeq_(value, "on") || strcaseeq_(value, "yes") {
-            true
-        } else if streq_(value, "0") || strcaseeq_(value, "off") || strcaseeq_(value, "no") {
-            false
-        } else {
-            return Err(CString::new(format!("bad value: {}", _s(value))).unwrap());
+        let flag = match options_parse_flag(value)? {
+            Some(flag) => flag,
+            None => options_get_number(oo, name) == 0,
         };
         options_set_number(oo, name, flag as i64);
         Ok(())
@@ -1596,34 +1615,32 @@ pub fn options_search(name: &str) -> Option<&'static options_table_entry> {
     OPTIONS_TABLE.iter().find(|oe| oe.name == name)
 }
 
-pub unsafe fn options_find_choice(
-    oe: *const options_table_entry,
-    value: *const u8,
-) -> Result<i32, CString> {
-    unsafe {
-        let Some(choice) = (*oe).choices.iter().position(|&cp| streq_(value, cp)) else {
-            return Err(CString::new(format!("unknown value: {}", _s(value))).unwrap());
-        };
-        Ok(choice as i32)
+/// The number of the choice of a choice option that has this text.
+pub fn options_find_choice(oe: &options_table_entry, value: &[u8]) -> Result<i32, CString> {
+    let value = until_nul(value);
+    match oe.choices.iter().position(|cp| cp.as_bytes() == value) {
+        Some(choice) => Ok(choice as i32),
+        None => Err(options_error(format!("unknown value: {}", _b(value)))),
     }
 }
 
 unsafe fn options_from_string_choice(
-    oe: *const options_table_entry,
+    oe: &options_table_entry,
     oo: *mut options,
     name: &str,
-    value: *const u8,
+    value: Option<&[u8]>,
 ) -> Result<(), CString> {
     unsafe {
-        let choice = if value.is_null() {
-            let mut choice = options_get_number(oo, name);
-            #[expect(clippy::bool_to_int_with_if, reason = "more readable this way")]
-            if choice < 2 {
-                choice = if choice == 0 { 1 } else { 0 };
+        let choice = match value {
+            None => {
+                let mut choice = options_get_number(oo, name);
+                #[expect(clippy::bool_to_int_with_if, reason = "more readable this way")]
+                if choice < 2 {
+                    choice = if choice == 0 { 1 } else { 0 };
+                }
+                choice
             }
-            choice
-        } else {
-            options_find_choice(oe, value)? as i64
+            Some(value) => options_find_choice(oe, value)? as i64,
         };
         options_set_number(oo, name, choice);
         Ok(())
@@ -1663,7 +1680,9 @@ pub unsafe fn options_from_string(
                 options_set_string_cstr(oo, name, append, value);
 
                 new = options_get_string(oo, name);
-                if let Err(err) = options_from_string_check(oe, new) {
+                if let Err(err) =
+                    options_from_string_check(oe.as_ref(), cstr_bytes(new).unwrap_or_default())
+                {
                     options_set_string_cstr(oo, name, false, old);
                     free_(old);
                     return Err(err);
@@ -1705,10 +1724,12 @@ pub unsafe fn options_from_string(
                 Ok(())
             }
 
-            options_table_type::OPTIONS_TABLE_FLAG => options_from_string_flag(oo, name, value),
+            options_table_type::OPTIONS_TABLE_FLAG => {
+                options_from_string_flag(oo, name, cstr_bytes(value))
+            }
 
             options_table_type::OPTIONS_TABLE_CHOICE => {
-                options_from_string_choice(oe, oo, name, value)
+                options_from_string_choice(&*oe, oo, name, cstr_bytes(value))
             }
 
             options_table_type::OPTIONS_TABLE_COMMAND => {
@@ -2066,6 +2087,124 @@ mod tests {
 
             options_free(oo);
             options_free(parent);
+        }
+    }
+
+    #[test]
+    fn a_flag_and_a_choice_are_read_from_bytes() {
+        let flag = |value: &[u8]| options_parse_flag(Some(value)).map_err(CString::into_bytes);
+        assert_eq!(options_parse_flag(None), Ok(None));
+        assert_eq!(flag(b""), Ok(None));
+        for yes in [&b"1"[..], b"on", b"On", b"YES", b"yes"] {
+            assert_eq!(flag(yes), Ok(Some(true)));
+        }
+        for no in [&b"0"[..], b"off", b"OFF", b"No", b"no"] {
+            assert_eq!(flag(no), Ok(Some(false)));
+        }
+        assert_eq!(flag(b"maybe"), Err(b"bad value: maybe".to_vec()));
+        assert_eq!(flag(b"yess"), Err(b"bad value: yess".to_vec()));
+        assert_eq!(flag(b"\xff"), Err(b"bad value: %s-invalid-utf8".to_vec()));
+        // The value ends at its first NUL, as a C string does.
+        assert_eq!(flag(b"on\0x"), Ok(Some(true)));
+        assert_eq!(flag(b"\0x"), Ok(None));
+
+        let status = options_search("status").unwrap();
+        assert_eq!(options_find_choice(status, b"off"), Ok(0));
+        assert_eq!(options_find_choice(status, b"5"), Ok(5));
+        assert_eq!(options_find_choice(status, b"2\0x"), Ok(2));
+        let unknown = options_find_choice(status, b"nonsense").unwrap_err();
+        assert_eq!(unknown.to_bytes(), b"unknown value: nonsense");
+        let empty = options_find_choice(status, b"").unwrap_err();
+        assert_eq!(empty.to_bytes(), b"unknown value: ");
+    }
+
+    #[test]
+    fn the_checks_of_a_value_use_its_table_entry() {
+        let check = |name: &str, value: &[u8]| {
+            options_from_string_check(options_search(name), value).map_err(CString::into_bytes)
+        };
+        // A user option and an option with no check take any value.
+        assert_eq!(options_from_string_check(None, b"anything"), Ok(()));
+        assert_eq!(check("status-left", b"fg=nonsense"), Ok(()));
+        // A pattern.
+        assert_eq!(check("default-size", b"80x24"), Ok(()));
+        assert_eq!(
+            check("default-size", b"5"),
+            Err(b"value is invalid: 5".to_vec())
+        );
+        // A style: a format is not checked.
+        assert_eq!(check("status-style", b"fg=red,bg=blue"), Ok(()));
+        assert_eq!(check("status-style", b"#{?x,fg=nonsense,}"), Ok(()));
+        assert_eq!(
+            check("status-style", b"fg=nonsense"),
+            Err(b"invalid style: fg=nonsense".to_vec())
+        );
+        // A colour that is kept as a string.
+        assert_eq!(check("dark-theme-black", b"red"), Ok(()));
+        assert_eq!(
+            check("dark-theme-black", b"nonsense"),
+            Err(b"invalid colour: nonsense".to_vec())
+        );
+        // A shell: the name has to be the path of a program.
+        assert_eq!(
+            check("default-shell", b"sh"),
+            Err(b"not a suitable shell: sh".to_vec())
+        );
+        assert_eq!(
+            check("default-shell", b""),
+            Err(b"not a suitable shell: ".to_vec())
+        );
+        assert_eq!(check("default-shell", b"/bin/sh"), Ok(()));
+    }
+
+    #[test]
+    fn the_text_of_a_value_depends_on_the_type_of_the_option() {
+        let default = |name: &str| options_default_to_string(options_search(name).unwrap());
+        assert_eq!(default("status-interval"), b"15");
+        assert_eq!(default("status-left"), b"[#{session_name}] ");
+        assert_eq!(default("status"), b"on");
+        assert_eq!(default("exit-empty"), b"on");
+        assert_eq!(default("prefix"), b"C-b");
+        assert_eq!(default("status-fg"), b"default");
+        assert_eq!(default("default-client-command"), b"new-session");
+
+        // SAFETY: the sets are made here, nothing else uses them, and they are freed at the end.
+        unsafe {
+            let oo = options_create(null_mut());
+            let to_bytes = |name: &str, key: Option<&str>, numeric: i32| {
+                let o = options_get_only(oo, name);
+                assert!(!o.is_null());
+                (*o).to_bytes(key, numeric)
+            };
+            for name in [
+                "status-interval",
+                "exit-empty",
+                "prefix",
+                "status-fg",
+                "status",
+            ] {
+                options_default(oo, options_search(name).unwrap());
+            }
+            assert_eq!(to_bytes("status-interval", None, 0), b"15");
+            assert_eq!(to_bytes("exit-empty", None, 0), b"on");
+            assert_eq!(to_bytes("exit-empty", None, 1), b"1");
+            assert_eq!(to_bytes("prefix", None, 0), b"C-b");
+            assert_eq!(to_bytes("status-fg", None, 0), b"default");
+            assert_eq!(to_bytes("status", None, 0), b"on");
+
+            // An array option: the items in the order of the keys, with a space between.
+            let o = options_empty(oo, options_search("user-keys").unwrap());
+            assert_eq!(to_bytes("user-keys", None, 0), b"");
+            for (key, value) in [("b", "text"), ("10", "ten"), ("2", "two")] {
+                options_array_set(o, key, Some(value), false).unwrap();
+            }
+            assert_eq!(to_bytes("user-keys", None, 0), b"two ten text");
+            assert_eq!(to_bytes("user-keys", Some("10"), 0), b"ten");
+            assert_eq!(to_bytes("user-keys", Some("002"), 0), b"two");
+            assert_eq!(to_bytes("user-keys", Some("3"), 0), b"");
+            assert_eq!(to_bytes("user-keys", Some("99999999999"), 0), b"");
+
+            options_free(oo);
         }
     }
 
