@@ -270,6 +270,21 @@ fn push_tabs(out: &mut Vec<u8>, o: &TabsOptions, windows: bool, list: bool) {
     }
 }
 
+/// The segment `status-left` or `status-right` (`side` is `left` or `right`): the option of tmux,
+/// as the status line of tmux draws it (`OPTIONS_TABLE_STATUS_FORMAT1`): the style of the side,
+/// the text cut to its length, a click range. Then the colours of the bar again. The text is a
+/// format that tmux expands (also with strftime), so the strings of a theme work as they are.
+fn push_side(out: &mut Vec<u8>, bar_style: &[u8], side: &str) {
+    out.extend_from_slice(
+        format!(
+            "#[range={side} #{{E:status-{side}-style}}]#[push-default]\
+             #{{T;=/#{{status-{side}-length}}:status-{side}}}#[pop-default]#[norange]#[default]"
+        )
+        .as_bytes(),
+    );
+    push_style(out, bar_style);
+}
+
 /// The format line of the bar (the template for `status_draw_line`).
 pub fn bar_line(input: &BarInput) -> Vec<u8> {
     let mut out = Vec::new();
@@ -305,8 +320,9 @@ pub fn bar_line(input: &BarInput) -> Vec<u8> {
                         !std::mem::replace(&mut has_list, true),
                     );
                 }
-                // The other segments are not drawn yet.
-                _ => {}
+                BarWord::StatusLeft => push_side(&mut out, &input.style.text, "left"),
+                BarWord::StatusRight => push_side(&mut out, &input.style.text, "right"),
+                BarWord::Fill => {}
             }
         }
     }
@@ -656,6 +672,22 @@ mod tests {
         // Two segments of the same kind: only the first is the list.
         let line = bar_line(&input(b"windows windows"));
         assert_eq!(count(&line, b"list=focus"), 1);
+    }
+
+    #[test]
+    fn status_sides_markup() {
+        let line = bar_line(&input(b"status-left status-right"));
+        for side in ["left", "right"] {
+            let text = format!(
+                "#[range={side} #{{E:status-{side}-style}}]#[push-default]\
+                 #{{T;=/#{{status-{side}-length}}:status-{side}}}#[pop-default]#[norange]"
+            );
+            assert!(has(&line, text.as_bytes()), "{side}");
+        }
+        assert!(find(&line, b"range=left") < find(&line, b"range=right"));
+        // The bar style comes back after the text of a side.
+        let end = find(&line, b"#[pop-default]#[norange]") + 24;
+        assert!(has(&line[end..], b"#[fg=##f8f8f2#,bg=##44475a]"));
     }
 
     #[test]
