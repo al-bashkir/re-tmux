@@ -2823,17 +2823,6 @@ impl options_table_entry {
 }
 
 #[repr(C)]
-struct options_name_map_str {
-    from: &'static str,
-    to: &'static str,
-}
-impl options_name_map_str {
-    const fn new(from: &'static str, to: &'static str) -> Self {
-        Self { from, to }
-    }
-}
-
-#[repr(C)]
 struct options_name_map {
     from: &'static str,
     to: &'static str,

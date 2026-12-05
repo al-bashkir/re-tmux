@@ -15,7 +15,6 @@ use std::collections::BTreeMap;
 use std::ops::Bound;
 
 use crate::libc::fnmatch;
-use crate::options_table::OPTIONS_OTHER_NAMES_STR;
 use crate::*;
 
 // Option handling; each option has a name, type and value and is stored in a red-black tree.
@@ -89,7 +88,7 @@ type options_array = BTreeMap<ArrayKey, Box<options_array_item>>;
 
 pub struct options_entry {
     owner: *mut options,
-    name: Cow<'static, str>,
+    name: String,
     tableentry: *const options_table_entry,
     value: OptionsValue,
     /// The items of an array option, which has no other value.
@@ -99,12 +98,14 @@ pub struct options_entry {
     monitor_data: *mut hooks_monitor,
     fire_count: u32,
     fire_time: time_t,
-    entry: rb_entry<options_entry>,
 }
 
-#[repr(C)]
+/// A set of options. Its entries are in a map by name; the names sort by their bytes, as
+/// `strcmp` does.
 pub struct options {
-    tree: rb_head<options_entry>,
+    tree: BTreeMap<String, Box<options_entry>>,
+    /// The options that have the entries that this set has not. They have to stay valid as long
+    /// as this set (see `options_create`).
     parent: *mut options,
 }
 
@@ -215,12 +216,6 @@ unsafe fn OPTIONS_IS_ARRAY(o: *const options_entry) -> bool {
     }
 }
 
-RB_GENERATE!(options_tree, options_entry, entry, discr_entry, options_cmp);
-
-fn options_cmp(lhs: &options_entry, rhs: &options_entry) -> cmp::Ordering {
-    lhs.name.cmp(&rhs.name)
-}
-
 fn options_map_name(name: &str) -> Option<&'static str> {
     for &options_name_map { from, to } in &OPTIONS_OTHER_NAMES {
         if from == name {
@@ -228,15 +223,6 @@ fn options_map_name(name: &str) -> Option<&'static str> {
         }
     }
     None
-}
-
-fn options_map_name_str(name: &str) -> &str {
-    for map in &OPTIONS_OTHER_NAMES_STR {
-        if map.from == name {
-            return map.to;
-        }
-    }
-    name
 }
 
 unsafe fn options_parent_table_entry(oo: *mut options, s: &str) -> *const options_table_entry {
@@ -308,21 +294,29 @@ unsafe fn options_value_to_string(
     }
 }
 
+/// Make a set of options.
+///
+/// # Safety
+/// `parent` is null or points to options that stay valid as long as the new set.
 pub unsafe fn options_create(parent: *mut options) -> *mut options {
-    unsafe {
-        let oo = xcalloc1::<options>() as *mut options;
-        rb_init(&raw mut (*oo).tree);
-        (*oo).parent = parent;
-        oo
-    }
+    Box::into_raw(Box::new(options {
+        tree: BTreeMap::new(),
+        parent,
+    }))
 }
 
 pub unsafe fn options_free(oo: *mut options) {
     unsafe {
-        for o in rb_foreach(&raw mut (*oo).tree) {
-            options_remove(o.as_ptr());
+        // The entries go in the order of their names.
+        loop {
+            let o = options_first(oo);
+            if o.is_null() {
+                break;
+            }
+            options_remove(o);
         }
-        free_(oo);
+        // SAFETY: the set was made by `options_create` with `Box::new`.
+        drop(Box::from_raw(oo));
     }
 }
 
@@ -334,34 +328,51 @@ pub fn options_set_parent(oo: &mut options, parent: *mut options) {
     oo.parent = parent;
 }
 
+/// The first entry, in the order of the names, or null.
 pub unsafe fn options_first(oo: *mut options) -> *mut options_entry {
-    unsafe { rb_min(&raw mut (*oo).tree) }
+    unsafe {
+        match (*oo).tree.values_mut().next() {
+            Some(o) => &raw mut **o,
+            None => null_mut(),
+        }
+    }
 }
 
+/// The entry after this one, in the order of the names, or null. The entry has to be in its
+/// options.
 pub unsafe fn options_next(o: *mut options_entry) -> *mut options_entry {
-    unsafe { rb_next(o) }
+    unsafe {
+        let name: &str = &(*o).name;
+        let range = (Bound::Excluded(name), Bound::Unbounded);
+        match (*(*o).owner).tree.range_mut::<str, _>(range).next() {
+            Some((_, o)) => &raw mut **o,
+            None => null_mut(),
+        }
+    }
 }
 
 pub unsafe fn options_get_only(oo: *mut options, name: &str) -> *mut options_entry {
     unsafe {
-        let found = rb_find_by(&raw mut (*oo).tree, |oe| (*oe.name).cmp(name).reverse());
-        if found.is_null() {
-            let name = options_map_name(name).unwrap_or(name);
-            rb_find_by(&raw mut (*oo).tree, |oe| (*oe.name).cmp(name).reverse())
-        } else {
-            found
+        let tree = &mut (*oo).tree;
+        if let Some(o) = tree.get_mut(name) {
+            return &raw mut **o;
+        }
+        match options_map_name(name).and_then(|name| tree.get_mut(name)) {
+            Some(o) => &raw mut **o,
+            None => null_mut(),
         }
     }
 }
 
 pub unsafe fn options_get_only_const(oo: *const options, name: &str) -> *const options_entry {
     unsafe {
-        let found = rb_find_by_const(&(*oo).tree, |oe| (*oe.name).cmp(name).reverse());
-        if found.is_null() {
-            let name = options_map_name_str(name);
-            rb_find_by_const(&(*oo).tree, |oe| (*oe.name).cmp(name).reverse())
-        } else {
-            found
+        let tree = &(*oo).tree;
+        if let Some(o) = tree.get(name) {
+            return &raw const **o;
+        }
+        match options_map_name(name).and_then(|name| tree.get(name)) {
+            Some(o) => &raw const **o,
+            None => null(),
         }
     }
 }
@@ -488,9 +499,9 @@ unsafe fn options_add(oo: *mut options, name: &str) -> *mut options_entry {
             options_remove(o);
         }
 
-        o = Box::into_raw(Box::new(options_entry {
+        let mut entry = Box::new(options_entry {
             owner: oo,
-            name: Cow::Owned(name.to_string()),
+            name: name.to_string(),
             tableentry: null(),
             value: OptionsValue::Unset,
             array: BTreeMap::new(),
@@ -499,10 +510,10 @@ unsafe fn options_add(oo: *mut options, name: &str) -> *mut options_entry {
             monitor_data: null_mut(),
             fire_count: 0,
             fire_time: 0,
-            entry: rb_entry::default(),
-        }));
+        });
+        o = &raw mut *entry;
 
-        rb_insert(&raw mut (*oo).tree, o);
+        (*oo).tree.insert(name.to_string(), entry);
         o
     }
 }
@@ -520,9 +531,9 @@ unsafe fn options_remove(o: *mut options_entry) {
         if !(*o).monitor_data.is_null() {
             hooks_monitor_free((*o).monitor_data);
         }
-        rb_remove(&mut (*oo).tree, o);
-        // SAFETY: the entry was made by `options_add` with `Box::new` and is not in the tree now.
-        drop(Box::from_raw(o));
+        // The entry goes with its box, which is its only owner.
+        let name = (*o).name.clone();
+        drop((*oo).tree.remove(&name));
     }
 }
 
@@ -953,32 +964,6 @@ pub unsafe fn options_match(
 
         *array_key = key;
         Some((*found).name.to_string())
-    }
-}
-
-#[expect(dead_code)]
-unsafe fn options_match_get(
-    oo: *mut options,
-    s: &str,
-    array_key: &mut Option<String>,
-    only: i32,
-    ambiguous: *mut i32,
-) -> *mut options_entry {
-    unsafe {
-        let Some(name) = options_match(s, array_key, ambiguous) else {
-            return null_mut();
-        };
-
-        *ambiguous = 0;
-        let o = if only != 0 {
-            options_get_only(oo, &name)
-        } else {
-            options_get(&mut *oo, &name)
-        };
-        if o.is_null() {
-            *array_key = None;
-        }
-        o
     }
 }
 
@@ -1865,6 +1850,61 @@ mod tests {
             ArrayKey::parse("4294967295"),
             Some(ArrayKey::Number(u32::MAX))
         );
+    }
+
+    /// The names of the entries in a walk of `options_first` and `options_next`.
+    fn names(oo: *mut options) -> Vec<String> {
+        let mut names = Vec::new();
+        // SAFETY: oo is a set made by the test, and the walk changes nothing.
+        unsafe {
+            let mut o = options_first(oo);
+            while !o.is_null() {
+                names.push(options_name(o).to_string());
+                o = options_next(o);
+            }
+        }
+        names
+    }
+
+    #[test]
+    fn entries_are_walked_by_name_and_found_by_the_other_name() {
+        // SAFETY: the sets are made here, nothing else uses them, and they are freed at the end.
+        unsafe {
+            let parent = options_create(null_mut());
+            let oo = options_create(parent);
+            for name in ["status", "@b", "Zed", "exit-empty", "@a"] {
+                options_add(oo, name);
+            }
+            assert_eq!(names(oo), ["@a", "@b", "Zed", "exit-empty", "status"]);
+            assert!(names(parent).is_empty());
+
+            // A name that is in the table of other names finds the entry of the table name.
+            options_default(oo, options_search("cursor-colour").unwrap());
+            let o = options_get_only(oo, "cursor-colour");
+            assert!(!o.is_null());
+            assert_eq!(options_get_only(oo, "cursor-color"), o);
+            assert_eq!(options_get_only_const(oo, "cursor-color"), o.cast_const());
+            assert!(options_get_only(oo, "cursor-colors").is_null());
+
+            // The entry of a parent is found with `options_get` and not with `options_get_only`.
+            options_default(parent, options_search("status").unwrap());
+            options_remove(options_get_only(oo, "status"));
+            assert!(options_get_only(oo, "status").is_null());
+            assert!(!options_get(&mut *oo, "status").is_null());
+
+            // A new entry of a name takes the place of the old one.
+            options_add(oo, "@a");
+            let o = options_add(oo, "@a");
+            assert_eq!(options_get_only(oo, "@a"), o);
+            assert_eq!(options_owner(o), oo);
+            assert_eq!(
+                names(oo),
+                ["@a", "@b", "Zed", "cursor-colour", "exit-empty"]
+            );
+
+            options_free(oo);
+            options_free(parent);
+        }
     }
 
     #[test]

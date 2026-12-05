@@ -80,18 +80,6 @@ pub static OPTIONS_OTHER_NAMES: [options_name_map; 7] = [
     options_name_map::new("pane-colors", "pane-colours"),
 ];
 
-#[rustfmt::skip]
-/// Map of name conversions.
-pub static OPTIONS_OTHER_NAMES_STR: [options_name_map_str; 7] = [
-    options_name_map_str::new("display-panes-color", "display-panes-colour"),
-    options_name_map_str::new("display-panes-active-color", "display-panes-active-colour"),
-    options_name_map_str::new("clock-mode-color", "clock-mode-colour"),
-    options_name_map_str::new("cursor-color", "cursor-colour"),
-    options_name_map_str::new("prompt-cursor-color", "prompt-cursor-colour"),
-    options_name_map_str::new("prompt-command-cursor-color", "prompt-command-cursor-colour"),
-    options_name_map_str::new("pane-colors", "pane-colours"),
-];
-
 /// Status line format.
 pub const OPTIONS_TABLE_STATUS_FORMAT1: &str = concat!(
     "#[align=left range=left #{E:status-left-style}]",
