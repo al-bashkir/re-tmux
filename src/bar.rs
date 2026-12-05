@@ -1,0 +1,470 @@
+//! The own status bar of retmux (no C file). The user lists segments in `@bar`; `bar_line` makes
+//! one tmux format line from them, and `status_redraw` draws it as line 0 with `format_draw`.
+//!
+//! The line goes through `format_expand_time` (strftime first) and then `format_draw`. A text of
+//! the user in the line is escaped for both: see `escape_style` and `escape_text`.
+use crate::agent_sidebar::{Style, cell_style, parse_style, style_cell};
+use crate::options_::options_get_user;
+use crate::*;
+
+/// The style of the bar when `@bar-style` is not set.
+const DEFAULT_BAR_STYLE: &str = "bg=#44475a,fg=#f8f8f2";
+/// The style of the sessions when `@bar-sessions-style` is not set.
+const DEFAULT_SESSIONS_STYLE: &str = "bg=#50fa7b,fg=#282a36";
+/// The style added to the sessions while the prefix key is held.
+const DEFAULT_SESSIONS_PREFIX_STYLE: &str = "bg=#f1fa8c";
+/// The style of the attached session when `@bar-sessions-active-style` is not set.
+const DEFAULT_SESSIONS_ACTIVE_STYLE: &str = "bold";
+
+/// A segment of the bar, or the free space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarWord {
+    Sessions,
+    Windows,
+    Panes,
+    StatusLeft,
+    StatusRight,
+    /// The free space: it splits the words into the left, the centre and the right group.
+    Fill,
+}
+
+/// The words of `@bar`: separated by spaces, in order. An unknown word is skipped, and so is a
+/// third `fill`.
+pub fn bar_words(text: &[u8]) -> Vec<BarWord> {
+    let mut words = Vec::new();
+    let mut fills = 0;
+    for word in text.split(|&b| b == b' ').filter(|w| !w.is_empty()) {
+        words.push(match word {
+            b"sessions" => BarWord::Sessions,
+            b"windows" => BarWord::Windows,
+            b"panes" => BarWord::Panes,
+            b"status-left" => BarWord::StatusLeft,
+            b"status-right" => BarWord::StatusRight,
+            b"fill" if fills < 2 => {
+                fills += 1;
+                BarWord::Fill
+            }
+            _ => continue,
+        });
+    }
+    words
+}
+
+/// A style as text, for `#[...]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SegmentStyle {
+    /// A style that parses back to the same colours and attributes (the default colours are left
+    /// out, so they stay the ones of the text before).
+    pub text: Vec<u8>,
+    /// The background colour as text: `#44475a`, `colour33`, `default`.
+    pub bg: Vec<u8>,
+}
+
+/// The options of the segment `sessions`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionsOptions {
+    /// The style of the segment (with the prefix style on top while the prefix is held).
+    pub style: SegmentStyle,
+    /// The style of the sessions that have a client, as text; none for plain text.
+    pub active_style: Option<Vec<u8>>,
+    /// The name of a session that has a client is in `[` `]`.
+    pub bracket: bool,
+    /// A session without a client shows its whole name, not the first character.
+    pub full_inactive: bool,
+    /// The text between two names, as the user wrote it.
+    pub separator: Vec<u8>,
+}
+
+/// All that `bar_line` needs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BarInput {
+    pub words: Vec<BarWord>,
+    pub style: SegmentStyle,
+    pub sessions: SessionsOptions,
+}
+
+/// The text of a style option: the colours that are not the default, then the attributes.
+pub fn segment_style(style: &Style) -> SegmentStyle {
+    let mut parts = Vec::new();
+    if style.fg != 8 {
+        parts.push(format!("fg={}", colour_tostring(style.fg)));
+    }
+    if style.bg != 8 {
+        parts.push(format!("bg={}", colour_tostring(style.bg)));
+    }
+    let attr = attributes_tostring(grid_attr::from_bits_truncate(style.attr));
+    if attr != "none" {
+        parts.push(attr.trim_end_matches(',').to_string());
+    }
+    SegmentStyle {
+        text: parts.join(",").into_bytes(),
+        bg: colour_tostring(style.bg).as_bytes().to_vec(),
+    }
+}
+
+/// Escape `text` for the inside of `#[...]` (a style): `#` and `%` are doubled, `,` and `}` have a
+/// `#` in front of them, so they do not end a branch of `#{?...}` or a loop.
+pub fn escape_style(text: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    for &b in text {
+        match b {
+            b'#' => out.extend_from_slice(b"##"),
+            b'%' => out.extend_from_slice(b"%%"),
+            b',' | b'}' => out.extend_from_slice(&[b'#', b]),
+            _ => out.push(b),
+        }
+    }
+    out
+}
+
+/// Escape `text` for a text that is drawn as it is. Like `escape_style`, and a `#` is also
+/// doubled for `format_draw`, which draws one `#` for two. The format keeps a run of `#` before a
+/// `[` as it is (a style start for `format_draw`), so only that run is not doubled again.
+pub fn escape_text(text: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        if text[i] == b'#' {
+            let run = text[i..].iter().take_while(|&&b| b == b'#').count();
+            let factor = if text.get(i + run) == Some(&b'[') {
+                2
+            } else {
+                4
+            };
+            out.resize(out.len() + run * factor, b'#');
+            i += run;
+        } else {
+            out.extend_from_slice(&escape_style(&text[i..=i]));
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Make an escaped text safe for the branch of a condition in a loop: `format_expand_time` runs
+/// strftime on the line, on the template of the loop and on the branch, so each `%` that
+/// `escape_style` doubled once needs two more doublings (8 in all). The `#` and `,` are read once.
+fn in_loop(escaped: Vec<u8>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(escaped.len());
+    for b in escaped {
+        if b == b'%' {
+            out.extend_from_slice(b"%%%%");
+        } else {
+            out.push(b);
+        }
+    }
+    out
+}
+
+/// Add `#[style]` to `out`; `style` is the text of a style.
+fn push_style(out: &mut Vec<u8>, style: &[u8]) {
+    out.extend_from_slice(b"#[");
+    out.extend_from_slice(&escape_style(style));
+    out.push(b']');
+}
+
+/// The segment `sessions`: a space, the sessions in the style of the segment, a space. Then the
+/// colours of the bar again.
+fn push_sessions(out: &mut Vec<u8>, o: &SessionsOptions) {
+    push_style(out, &o.style.text);
+    // The pushed default makes a `#[default]` in the loop come back to the style of the segment.
+    out.extend_from_slice(b"#[push-default] #{S:#[range=session|#{session_id}]");
+    out.extend_from_slice(b"#{?session_attached,");
+    if let Some(active) = &o.active_style {
+        out.extend_from_slice(b"#[");
+        out.extend_from_slice(&in_loop(escape_style(active)));
+        out.push(b']');
+    }
+    out.extend_from_slice(if o.bracket { b"[#S]" } else { b"#S" });
+    if o.active_style.is_some() {
+        out.extend_from_slice(b"#[default]");
+    }
+    out.push(b',');
+    out.extend_from_slice(if o.full_inactive {
+        b"#S".as_slice()
+    } else {
+        b"#{=1:session_name}"
+    });
+    out.extend_from_slice(b"}#[norange]#{?loop_last_flag,,");
+    out.extend_from_slice(&in_loop(escape_text(&o.separator)));
+    out.extend_from_slice(b"}} #[pop-default]#[default]");
+}
+
+/// The format line of the bar (the template for `status_draw_line`).
+pub fn bar_line(input: &BarInput) -> Vec<u8> {
+    let mut out = Vec::new();
+    // The line starts with the style of the bar, so a change of it changes the line.
+    push_style(&mut out, &input.style.text);
+    let aligns: &[&[u8]] = &[b"left", b"centre", b"right"];
+    let groups: Vec<&[BarWord]> = input.words.split(|&w| w == BarWord::Fill).take(3).collect();
+    for (i, group) in groups.iter().enumerate() {
+        // One group is on the left, two are left and right, three are left, centre and right.
+        let align = match (groups.len(), i) {
+            (2, 1) => aligns[2],
+            (_, i) => aligns[i],
+        };
+        out.extend_from_slice(b"#[align=");
+        out.extend_from_slice(align);
+        out.push(b']');
+        for word in *group {
+            // The other segments are not drawn yet.
+            if *word == BarWord::Sessions {
+                push_sessions(&mut out, &input.sessions);
+            }
+        }
+    }
+    out
+}
+
+/// `over` on `base`: the colours of `over` that are not the default and the attributes of both.
+fn style_over(base: Style, over: Style) -> Style {
+    Style {
+        fg: if over.fg != 8 { over.fg } else { base.fg },
+        bg: if over.bg != 8 { over.bg } else { base.bg },
+        attr: base.attr | over.attr,
+    }
+}
+
+/// The style of the option `name` (its value is expanded for the client), or `default` when the
+/// option is not set.
+unsafe fn option_style(c: *mut client, oo: &options, name: &CStr, default: &str) -> Style {
+    let set = name
+        .to_str()
+        .is_ok_and(|name| options_get_user(oo, name).is_some());
+    if set {
+        // SAFETY: the caller gives a valid client.
+        cell_style(&unsafe { style_cell(c, oo, name) })
+    } else {
+        parse_style(default)
+    }
+}
+
+/// Is the prefix of the client held? (As `format_cb_client_prefix`.)
+unsafe fn prefix_held(c: *mut client) -> bool {
+    // SAFETY: the caller gives a valid client, which has a key table.
+    unsafe {
+        let name = server_client_get_key_table(c);
+        libc::strcmp((*(*c).keytable).name, name) != 0
+    }
+}
+
+/// The options of the bar of the client, or None when `@bar` of its session is not set or empty.
+pub unsafe fn bar_input(c: *mut client) -> Option<BarInput> {
+    // SAFETY: the caller gives a valid client.
+    unsafe {
+        let oo = client_options(&*c);
+        let words = options_get_user(oo, "@bar").filter(|text| !text.is_empty())?;
+        let mut sessions_style =
+            option_style(c, oo, c"@bar-sessions-style", DEFAULT_SESSIONS_STYLE);
+        if prefix_held(c) {
+            let prefix = option_style(
+                c,
+                oo,
+                c"@bar-sessions-prefix-style",
+                DEFAULT_SESSIONS_PREFIX_STYLE,
+            );
+            sessions_style = style_over(sessions_style, prefix);
+        }
+        let active_style = match options_get_user(oo, "@bar-sessions-active-style") {
+            Some(text) if text.eq_ignore_ascii_case(b"none") => None,
+            _ => Some(
+                segment_style(&option_style(
+                    c,
+                    oo,
+                    c"@bar-sessions-active-style",
+                    DEFAULT_SESSIONS_ACTIVE_STYLE,
+                ))
+                .text,
+            )
+            .filter(|text| !text.is_empty()),
+        };
+        Some(BarInput {
+            words: bar_words(words),
+            style: segment_style(&option_style(c, oo, c"@bar-style", DEFAULT_BAR_STYLE)),
+            sessions: SessionsOptions {
+                style: segment_style(&sessions_style),
+                active_style,
+                bracket: options_get_user(oo, "@bar-sessions-active-format") == Some(b"bracket"),
+                full_inactive: options_get_user(oo, "@bar-sessions-inactive-format")
+                    == Some(b"full"),
+                separator: options_get_user(oo, "@bar-sessions-separator")
+                    .map_or_else(|| b" ".to_vec(), <[u8]>::to_vec),
+            },
+        })
+    }
+}
+
+/// The cell of `@bar-style`: the base of line 0 when the bar is on.
+pub unsafe fn bar_base_cell(c: *mut client) -> grid_cell {
+    // SAFETY: the caller gives a valid client.
+    let style = unsafe { option_style(c, client_options(&*c), c"@bar-style", DEFAULT_BAR_STYLE) };
+    let mut gc = GRID_DEFAULT_CELL;
+    gc.fg = style.fg;
+    gc.bg = style.bg;
+    gc.attr |= grid_attr::from_bits_truncate(style.attr);
+    gc
+}
+
+/// Redraw the status line of each client whose session has a bar: for the events that change
+/// what the bar shows.
+unsafe fn bar_event_cb(_name: &str, _ep: &event_payload, _sink_data: *mut c_void) {
+    for c in all_clients().map(NonNull::as_ptr) {
+        // SAFETY: the client is live; the session of a client is valid while the client is.
+        unsafe {
+            if !(*c).session.is_null()
+                && options_get_user(client_options(&*c), "@bar")
+                    .is_some_and(|text| !text.is_empty())
+            {
+                server_status_client(c);
+            }
+        }
+    }
+}
+
+/// Add the event sinks: once, when the server starts.
+pub fn bar_init() {
+    for name in [
+        "session-created",
+        "session-closed",
+        "session-renamed",
+        "client-session-changed",
+        "client-attached",
+        "client-detached",
+    ] {
+        events_add_sink(name, bar_event_cb, null_mut());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn style(text: &str) -> SegmentStyle {
+        segment_style(&parse_style(text))
+    }
+
+    fn input(words: &[u8]) -> BarInput {
+        BarInput {
+            words: bar_words(words),
+            style: style("bg=#44475a,fg=#f8f8f2"),
+            sessions: SessionsOptions {
+                style: style("bg=#50fa7b,fg=#282a36"),
+                active_style: Some(b"bold".to_vec()),
+                bracket: false,
+                full_inactive: false,
+                separator: b" ".to_vec(),
+            },
+        }
+    }
+
+    fn has(line: &[u8], needle: &[u8]) -> bool {
+        line.windows(needle.len()).any(|w| w == needle)
+    }
+
+    fn find(line: &[u8], needle: &[u8]) -> usize {
+        line.windows(needle.len())
+            .position(|w| w == needle)
+            .unwrap_or_else(|| panic!("{needle:?} not in {}", String::from_utf8_lossy(line)))
+    }
+
+    #[test]
+    fn words_keep_order_and_skip_unknown() {
+        assert_eq!(
+            bar_words(b"status-right sessions foo windows"),
+            [BarWord::StatusRight, BarWord::Sessions, BarWord::Windows]
+        );
+    }
+
+    #[test]
+    fn third_fill_is_dropped() {
+        assert_eq!(
+            bar_words(b"sessions fill fill windows fill panes"),
+            [
+                BarWord::Sessions,
+                BarWord::Fill,
+                BarWord::Fill,
+                BarWord::Windows,
+                BarWord::Panes
+            ]
+        );
+    }
+
+    #[test]
+    fn escape_style_escapes_specials() {
+        assert_eq!(
+            escape_style(b"bg=#50fa7b,fg=red%}"),
+            b"bg=##50fa7b#,fg=red%%#}"
+        );
+    }
+
+    #[test]
+    fn escape_text_escapes_hash_for_draw() {
+        // A `#` before `[` stays as one `##` (the format keeps it for the draw, which shows one
+        // `#` and a literal `[`); any other `#` is doubled twice (the format halves it once, the
+        // draw halves it again).
+        assert_eq!(escape_text(b"#[x],"), b"##[x]#,");
+        assert_eq!(escape_text(b"a#b"), b"a####b");
+        assert_eq!(escape_text(b"##[x"), b"####[x");
+        assert_eq!(escape_text(b"#,"), b"#####,");
+        assert_eq!(escape_text(b"%"), b"%%");
+    }
+
+    #[test]
+    fn groups_are_aligned() {
+        let line = bar_line(&input(b"sessions fill sessions"));
+        let left = find(&line, b"#[align=left]");
+        let right = find(&line, b"#[align=right]");
+        let first = find(&line, b"#{S:");
+        assert!(left < first && first < right);
+        assert!(find(&line[right..], b"#{S:") > 0);
+        assert!(!has(&line, b"#[align=centre]"));
+
+        let line = bar_line(&input(b"sessions fill sessions fill sessions"));
+        assert!(has(&line, b"#[align=centre]"));
+    }
+
+    #[test]
+    fn sessions_markup() {
+        let line = bar_line(&input(b"sessions"));
+        assert!(has(&line, b"#[range=session|#{session_id}]"));
+        assert!(has(&line, b"#{?session_attached,"));
+        assert!(has(&line, b"#{=1:session_name}"));
+        assert!(has(&line, b"loop_last_flag"));
+        assert!(has(&line, b"#[bold]#S#[default]"));
+        assert!(!has(&line, b"[#S]"));
+
+        let mut bracket = input(b"sessions");
+        bracket.sessions.bracket = true;
+        assert!(has(&bar_line(&bracket), b"[#S]"));
+
+        let mut full = input(b"sessions");
+        full.sessions.full_inactive = true;
+        assert!(!has(&bar_line(&full), b"#{=1:"));
+
+        let mut plain = input(b"sessions");
+        plain.sessions.active_style = None;
+        let line = bar_line(&plain);
+        let start = find(&line, b"#{?session_attached,") + 20;
+        let end = find(&line[start..], b",#{=1:session_name}");
+        assert!(!has(&line[start..start + end], b"#["));
+    }
+
+    #[test]
+    fn separator_is_escaped_for_the_loop() {
+        let mut sep = input(b"sessions");
+        sep.sessions.separator = b"#[x]%,}".to_vec();
+        let line = bar_line(&sep);
+        assert!(has(&line, b"##[x]%%%%%%%%#,#}"));
+    }
+
+    #[test]
+    fn style_round_trip() {
+        let sy = parse_style("bg=#50fa7b,fg=#282a36,bold");
+        let text = segment_style(&sy);
+        assert_eq!(text.bg, b"#50fa7b");
+        let back = parse_style(std::str::from_utf8(&text.text).unwrap());
+        assert_eq!(back, sy);
+        assert_ne!(sy.attr, 0);
+        assert!(segment_style(&parse_style("default")).text.is_empty());
+    }
+}

@@ -179,13 +179,13 @@ fn agent_entries() -> Vec<Entry> {
 
 /// The colours and attributes of a text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Style {
+pub(crate) struct Style {
     /// Foreground colour, 8 is the default one.
-    fg: i32,
+    pub(crate) fg: i32,
     /// Background colour, 8 is the default one.
-    bg: i32,
+    pub(crate) bg: i32,
     /// The bits of a `grid_attr`.
-    attr: u16,
+    pub(crate) attr: u16,
 }
 
 /// The default colours and no attribute.
@@ -217,7 +217,7 @@ const DEFAULT_BRANCH_STYLE: &str = "fg=thememagenta";
 
 /// The colours and attributes of the style `text`: plain text when it does not parse (as an option
 /// that is a style).
-fn parse_style(text: &str) -> Style {
+pub(crate) fn parse_style(text: &str) -> Style {
     let Ok(text) = CString::new(text) else {
         return PLAIN;
     };
@@ -235,7 +235,7 @@ fn parse_style(text: &str) -> Style {
 }
 
 /// The colours and attributes of a cell.
-fn cell_style(gc: &grid_cell) -> Style {
+pub(crate) fn cell_style(gc: &grid_cell) -> Style {
     Style {
         fg: gc.fg,
         bg: gc.bg,
@@ -643,7 +643,7 @@ unsafe fn current_pane(c: *mut client) -> Option<PaneId> {
 
 /// The cell that has the colours of the style option `name` of `oo`; the style is expanded for
 /// the client.
-unsafe fn style_cell(c: *mut client, oo: &options, name: &CStr) -> grid_cell {
+pub(crate) unsafe fn style_cell(c: *mut client, oo: &options, name: &CStr) -> grid_cell {
     // SAFETY: the caller gives a valid client; the format tree is made and freed here, and the
     // style options only read the options.
     unsafe {

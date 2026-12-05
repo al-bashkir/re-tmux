@@ -57,6 +57,7 @@ cfg_pub_mods! {
     mod alerts;
     mod arguments;
     mod attributes;
+    mod bar;
     mod bitstr;
     mod cfg_;
     mod client_;
@@ -169,6 +170,7 @@ use crate::{
     alerts::*,
     arguments::*,
     attributes::*,
+    bar::*,
     bitstr::*,
     cfg_::*,
     client_::*,
