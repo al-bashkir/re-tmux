@@ -10,8 +10,8 @@ the ISC licence (see `COPYING`), with thanks to Collin Richards.
 
 The documentation is in [docs](docs/):
 
-- [Status](docs/status.md): retmux has the features of tmux 3.8; the
-  differences on purpose.
+- [Status](docs/status.md): what retmux shares with tmux 3.8, and where it
+  differs on purpose.
 - [retmux.conf](docs/retmux-conf.md): the configuration file that only retmux
   reads.
 - [Agents](docs/agents.md): the sidebar of AI coding agents, their states and
@@ -30,7 +30,8 @@ personal use. The code is public in case it is useful to someone else too.
 
 ### Linux
 
-Like `tmux`, it requires `libevent2` and terminfo database (usually packaged with ncurses).
+Like `tmux`, it needs `libevent2` and a terminfo database (usually packaged
+with ncurses).
 
 ```sh
 sudo apt-get install libncurses libevent-dev
