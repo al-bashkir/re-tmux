@@ -279,7 +279,9 @@ const TMUX_CONF: &str = env_or!(
 const TMUX_SOCK: &str = env_or!("TMUX_SOCK", "$TMUX_TMPDIR:/tmp/");
 /// Mode bits that must not be set on the socket directory (default o+rwx).
 const TMUX_SOCK_PERM: ::libc::mode_t = 7;
-const TMUX_TERM: &str = env_or!("TMUX_TERM", "screen");
+/// The default of `default-terminal`: `tmux-256color`, as tmux 3.8 picks on a host with that
+/// terminfo entry. A build for a host without it sets `TMUX_TERM` (C: `configure --with-TERM`).
+const TMUX_TERM: &str = env_or!("TMUX_TERM", "tmux-256color");
 /// Whether the mouse option is on by default (tmux builds with `TMUX_MOUSE=1`).
 const TMUX_MOUSE: i64 = 1;
 const TMUX_LOCK_CMD: &str = env_or!("TMUX_LOCK_CMD", "lock -np");
