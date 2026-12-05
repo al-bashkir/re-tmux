@@ -2,7 +2,8 @@
 
 # Fails on tmux 3.8 on purpose: retmux feature, tmux 3.8 has no @bar status bar.
 #
-# The words kubernetes-context, krbtgt, network, network-ping, network-public-ip and weather of
+# The words kubernetes-context, krbtgt, network, network-ping, network-public-ip, weather and the
+# GPU words (gpu-usage, gpu-ram-usage, gpu-power-draw; those of AMD read a fixture of /sys) of
 # @bar run a tool in the background and show its result. The tools here are fakes: scripts in a
 # directory that is first in the PATH of the server (set-environment -g PATH, before @bar is set),
 # so a kubectl, klist, ping, iw or curl that is installed is never run and no network is used.
@@ -21,9 +22,11 @@ OUTER="${OUTER_TMUX:-$TEST_TMUX} -f/dev/null"
 TMUX="$TEST_TMUX -f/dev/null -Ltest"
 TMUXH="$TEST_TMUX -f/dev/null -Ltest2"
 TMUXF="$TEST_TMUX -f/dev/null -Ltest3"
+TMUXA="$TEST_TMUX -f/dev/null -Ltest4"
 OUT="$OUTER -Ltest-o1"
 OUTH="$OUTER -Ltest-o2"
 OUTF="$OUTER -Ltest-o3"
+OUTA="$OUTER -Ltest-o4"
 . ./regress-common.inc
 
 D=$(mktemp -d) || exit 1
@@ -39,9 +42,11 @@ cleanup() {
 	stop_server $OUT
 	stop_server $OUTH
 	stop_server $OUTF
+	stop_server $OUTA
 	stop_server $TMUX
 	stop_server $TMUXH
 	stop_server $TMUXF
+	stop_server $TMUXA
 	rm -rf "$D"
 }
 fail() { echo "$1"; echo "$($O capture-pane -ep -t0 2>&1 | tr '\033' E)"; cleanup; exit 1; }
@@ -72,10 +77,11 @@ fake() {
 }
 
 # start INNER OUTER FAKEDIR: a server under test with the fake tools first in its PATH, one
-# session, and an outer server with a client of it.
+# session, and an outer server with a client of it. START_ENV (NAME=VALUE words) is the
+# extra environment of the server under test: it reads RETMUX_TEST_SYSROOT once, at its start.
 start() {
 	INNER=$1
-	$1 new -d -x120 -y24 -s main cat || fail "new failed"
+	env $START_ENV $1 new -d -x120 -y24 -s main cat || fail "new failed"
 	$1 set -s escape-time 0 || fail "set failed"
 	$1 set -g status-interval 1 || fail "set failed"
 	$1 set -g @bar-style bg=colour236,fg=colour253 || fail "set failed"
@@ -184,6 +190,34 @@ wait_until "weather did not ask for the location" \
 	'logged "wttr.in/New%20York%27%3B%20touch%20" "$D/curl.log"'
 [ ! -e "$D/pwned2" ] || fail "a location ran as shell text"
 
+# The GPU words with a fake nvidia-smi: it answers by the query in its arguments, and logs them.
+fake "$FAKE" nvidia-smi "printf '%s\n' \"\$*\" >>'$D/nvidia.log'
+case \"\$*\" in
+*utilization.gpu*) printf '23\n' ;;
+*memory.used*) printf '3072, 8192\n' ;;
+*power.draw*) printf '95.37, 250.00\n' ;;
+esac"
+$TMUX set -g @bar-gpu-usage-interval 1 || fail "set failed"
+$TMUX set -g @bar-gpu-ram-usage-interval 1 || fail "set failed"
+$TMUX set -g @bar-gpu-power-draw-interval 1 || fail "set failed"
+$TMUX set -g @bar gpu-usage || fail "set failed"
+wait_row "the GPU use is not shown" " GPU |23%|"
+$TMUX set -g @bar-gpu-usage-label "" || fail "set failed"
+wait_row "the empty GPU label is not used" " |23%|"
+$TMUX set -g @bar gpu-ram-usage || fail "set failed"
+wait_row "the VRAM use is not shown" " VRAM |3GB/8GB|"
+$TMUX set -g @bar-gpu-ram-usage-used-accuracy .1f || fail "set failed"
+$TMUX set -g @bar-gpu-ram-usage-total-accuracy .1f || fail "set failed"
+wait_row "the accuracy is not used" " VRAM |3.0GB/8.0GB|"
+$TMUX set -g @bar-gpu-ram-usage-percent on || fail "set failed"
+wait_row "the VRAM percent is not shown" " VRAM |37%|"
+$TMUX set -g @bar gpu-power-draw || fail "set failed"
+wait_row "the power draw is not shown" " GPU |95W/250W|"
+$TMUX set -g @bar-gpu-power-draw-percent on || fail "set failed"
+wait_row "the power percent is not shown" " GPU |38%|"
+logged "--query-gpu=power.draw,power.limit --format=csv,noheader,nounits" "$D/nvidia.log" ||
+	fail "nvidia-smi did not get the power query"
+
 # A tool that never ends: one process only, though the interval is 1 s and the bar is drawn
 # every second. It ends once (the marker file), so no tool is left when the script ends.
 fake "$HANG" kubectl "if [ -e '$HANG/seen' ]; then exit 1; fi
@@ -221,6 +255,39 @@ $TMUXF set -g @bar kubernetes-context || fail "set failed"
 wait_row "a failed tool does not show kubeconfig not valid" " kubeconfig not valid"
 $TMUXF set -g @bar-kubernetes-context-hide-no-config on || fail "set failed"
 wait_row "hide-no-config does not hide the failed text" ""
+# No nvidia-smi (exit 127) and NVIDIA forced: `unknown`, never the error text of the tool.
+fake "$FAILD" nvidia-smi "echo 'nvidia-smi: not found'; exit 127"
+$TMUXF set -g @bar-gpu-force nvidia || fail "set failed"
+$TMUXF set -g @bar-gpu-usage-interval 1 || fail "set failed"
+$TMUXF set -g @bar gpu-usage || fail "set failed"
+wait_row "a missing nvidia-smi does not show unknown" " GPU unknown"
+
+# The cards of AMD are read from /sys by the server itself (no tool): a fixture tree under
+# RETMUX_TEST_SYSROOT, one card with the power files of its hwmon, and a connector entry that is no
+# card. The server reads the variable once, at its start. No nvidia-smi runs with force amd.
+SYS="$D/sys-root"
+CARD="$SYS/sys/class/drm/card0/device"
+mkdir -p "$CARD/hwmon/hwmon0" "$SYS/sys/class/drm/card0-DP-1" || fail "mkdir failed"
+printf '42\n' >"$CARD/gpu_busy_percent"
+printf '1288490188\n' >"$CARD/mem_info_vram_used"
+printf '8589934592\n' >"$CARD/mem_info_vram_total"
+printf '45000000\n' >"$CARD/hwmon/hwmon0/power1_average"
+printf '250000000\n' >"$CARD/hwmon/hwmon0/power1_cap_max"
+rm -f "$D/nvidia.log"
+START_ENV="RETMUX_TEST_SYSROOT=$SYS" start "$TMUXA" "$OUTA" "$FAKE"
+O=$OUTA
+$TMUXA set -g @bar-gpu-force amd || fail "set failed"
+$TMUXA set -g @bar gpu-usage || fail "set failed"
+wait_row "the AMD use is not shown" " GPU 42%"
+$TMUXA set -g @bar gpu-ram-usage || fail "set failed"
+wait_row "the AMD VRAM is not shown" " VRAM 1.2GB/8.0GB"
+$TMUXA set -g @bar gpu-power-draw || fail "set failed"
+wait_row "the AMD power is not shown" " GPU 45/250W"
+# The use changes in the file: the next draw shows it (no tool, no interval).
+printf '17\n' >"$CARD/gpu_busy_percent"
+$TMUXA set -g @bar gpu-usage || fail "set failed"
+wait_row "the AMD use is not read again" " GPU 17%"
+[ ! -e "$D/nvidia.log" ] || fail "nvidia-smi ran with force amd"
 
 cleanup
 exit 0

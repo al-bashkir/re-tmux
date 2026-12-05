@@ -5,7 +5,7 @@
 //! never waits for a tool, and never reads a directory of a pane: the tool does, in a job.
 use crate::agent_sidebar::client_options;
 use crate::bar_data::{
-    data_name, flag_option, labelled, number_option, padded, parse_number, text_option,
+    data_name, flag_option, labelled, number_option, padded, parse_number, sys_path, text_option,
 };
 use crate::bar_plugin::{ToolResult, clean_text, expand_bytes, sh_quote, tool_result};
 use crate::options_::options_get_user;
@@ -749,6 +749,302 @@ pub fn weather_text(r: &ToolResult, show_location: bool, hide_errors: bool) -> V
     shown.join(&b' ')
 }
 
+// ---- gpu-usage, gpu-ram-usage, gpu-power-draw ----
+
+/// Which source the GPU words use: `@bar-gpu-force` is `nvidia` or `amd` (any case), else the
+/// words look for `nvidia-smi` first and for the cards of AMD next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuForce {
+    Auto,
+    Nvidia,
+    Amd,
+}
+
+pub fn gpu_force(value: &[u8]) -> GpuForce {
+    if value.eq_ignore_ascii_case(b"nvidia") {
+        GpuForce::Nvidia
+    } else if value.eq_ignore_ascii_case(b"amd") {
+        GpuForce::Amd
+    } else {
+        GpuForce::Auto
+    }
+}
+
+// No `nvidia-smi` is exit 127: the server has no PATH search, so the job looks for the tool.
+pub const NVIDIA_USAGE: &[u8] = b"command -v nvidia-smi >/dev/null || exit 127; nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits";
+pub const NVIDIA_RAM: &[u8] = b"command -v nvidia-smi >/dev/null || exit 127; nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader,nounits";
+pub const NVIDIA_POWER: &[u8] = b"command -v nvidia-smi >/dev/null || exit 127; nvidia-smi --query-gpu=power.draw,power.limit --format=csv,noheader,nounits";
+/// The Mac has no `nvidia-smi`: `ioreg` tells the use of the GPU with no `sudo`.
+pub const IOREG_COMMAND: &[u8] = b"ioreg -r -d 1 -w 0 -c IOAccelerator";
+
+/// `|a|b|` for the texts of the cards of NVIDIA; nothing for no card.
+fn card_list(items: &[Vec<u8>]) -> Vec<u8> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let mut text = vec![b'|'];
+    for item in items {
+        text.extend_from_slice(item);
+        text.push(b'|');
+    }
+    text
+}
+
+/// The lines of the output of `nvidia-smi` as the list of their comma separated fields.
+fn csv_lines(out: &[u8]) -> impl Iterator<Item = Vec<&[u8]>> {
+    out.split(|&b| b == b'\n')
+        .map(|line| line.split(|&b| b == b',').map(<[u8]>::trim_ascii).collect())
+        .filter(|fields: &Vec<&[u8]>| fields.iter().any(|f| !f.is_empty()))
+}
+
+/// `|23%|45%|`: the busy percent of each card (a line that is no number, as `[N/A]`, is left out).
+pub fn nvidia_usage_text(out: &[u8]) -> Vec<u8> {
+    let items: Vec<Vec<u8>> = csv_lines(out)
+        .filter_map(|f| parse_number::<u64>(f[0]))
+        .map(|n| format!("{n}%").into_bytes())
+        .collect();
+    card_list(&items)
+}
+
+/// The digits after the point that an accuracy asks for: `.0f` to `.3f`; `d` and all else are none.
+fn accuracy(value: &[u8]) -> Option<usize> {
+    match value {
+        [b'.', n @ b'0'..=b'3', b'f'] => Some(usize::from(n - b'0')),
+        _ => None,
+    }
+}
+
+/// `3.5` GiB as text with the accuracy: `d` (truncated integer) or `.Nf`.
+fn gib_text(mib: u64, acc: &[u8]) -> String {
+    match accuracy(acc) {
+        Some(digits) => format!("{:.digits$}", mib as f64 / 1024.0),
+        None => (mib / 1024).to_string(),
+    }
+}
+
+/// `|3GB/8GB|` (memory in MiB), or `|37%|` with `percent`.
+pub fn nvidia_ram_text(out: &[u8], percent: bool, used_acc: &[u8], total_acc: &[u8]) -> Vec<u8> {
+    let items: Vec<Vec<u8>> = csv_lines(out)
+        .filter_map(|f| {
+            let used = parse_number::<u64>(f.first()?)?;
+            let total = parse_number::<u64>(f.get(1)?)?;
+            if percent {
+                (total > 0).then(|| format!("{}%", u128::from(used) * 100 / u128::from(total)))
+            } else {
+                Some(format!(
+                    "{}GB/{}GB",
+                    gib_text(used, used_acc),
+                    gib_text(total, total_acc)
+                ))
+            }
+        })
+        .map(String::into_bytes)
+        .collect();
+    card_list(&items)
+}
+
+/// `|95W/250W|` (watts, floats cut to integers), or `|38%|` with `percent`.
+pub fn nvidia_power_text(out: &[u8], percent: bool) -> Vec<u8> {
+    let watts = |f: &[u8]| parse_number::<f64>(f).filter(|w| w.is_finite() && *w >= 0.0);
+    let items: Vec<Vec<u8>> = csv_lines(out)
+        .filter_map(|f| {
+            let (draw, limit) = (watts(f.first()?)?, watts(f.get(1)?)?);
+            if percent {
+                (limit > 0.0).then(|| format!("{}%", (draw / limit * 100.0) as u64))
+            } else {
+                Some(format!("{}W/{}W", draw as u64, limit as u64))
+            }
+        })
+        .map(String::into_bytes)
+        .collect();
+    card_list(&items)
+}
+
+/// `37%` from the first `"Device Utilization %"=37` of `ioreg -r -d 1 -w 0 -c IOAccelerator`.
+pub fn ioreg_usage_text(out: &[u8]) -> Option<Vec<u8>> {
+    const KEY: &[u8] = b"\"Device Utilization %\"";
+    let at = out.windows(KEY.len()).position(|w| w == KEY)?;
+    let rest = out[at + KEY.len()..]
+        .trim_ascii_start()
+        .strip_prefix(b"=")?;
+    let rest = rest.trim_ascii_start();
+    let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    (digits > 0).then(|| [&rest[..digits], b"%"].concat())
+}
+
+/// A size as `numfmt --to=iec` prints it, with a `B` after the unit: divide by 1024 while there
+/// are 1024 or more; below 10 one decimal, else an integer, both rounded up (`1.2GB`, `10GB`).
+pub fn numfmt_iec(bytes: u64) -> Vec<u8> {
+    let mut unit = 0;
+    let mut divisor: u128 = 1;
+    // The rounded-up value picks the unit: 1023.5 KiB is printed as 1.0MB, as numfmt does.
+    while unit < 6 && u128::from(bytes).div_ceil(divisor) >= 1024 {
+        divisor *= 1024;
+        unit += 1;
+    }
+    let letter = ["", "K", "M", "G", "T", "P", "E"][unit];
+    let bytes = u128::from(bytes);
+    let tenths = (bytes * 10).div_ceil(divisor);
+    let number = if unit == 0 {
+        bytes.to_string()
+    } else if tenths < 100 {
+        format!("{}.{}", tenths / 10, tenths % 10)
+    } else {
+        bytes.div_ceil(divisor).to_string()
+    };
+    format!("{number}{letter}B").into_bytes()
+}
+
+/// What `/sys/class/drm/card*/device` tells about a card of AMD (a value that is missing is None).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AmdCard {
+    pub busy: Option<u64>,
+    pub vram_used: Option<u64>,
+    pub vram_total: Option<u64>,
+    /// The average power and its cap, in microwatts.
+    pub power_avg: Option<u64>,
+    pub power_cap: Option<u64>,
+}
+
+/// The cards that have `device/gpu_busy_percent`, sorted by name (`RETMUX_TEST_SYSROOT` applies).
+fn read_amd_cards() -> Vec<AmdCard> {
+    let Ok(entries) = std::fs::read_dir(sys_path("/sys/class/drm")) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<std::path::PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    dirs.sort();
+    let number =
+        |path: std::path::PathBuf| -> Option<u64> { parse_number(&std::fs::read(path).ok()?) };
+    dirs.iter()
+        .filter_map(|card| {
+            let device = card.join("device");
+            let busy = number(device.join("gpu_busy_percent"))?;
+            // The first hwmon that has the power files.
+            let mut hwmons: Vec<_> = std::fs::read_dir(device.join("hwmon"))
+                .map_or_default(|d| d.flatten().map(|e| e.path()).collect());
+            hwmons.sort();
+            let hwmon = hwmons
+                .into_iter()
+                .find(|h| h.join("power1_average").exists());
+            Some(AmdCard {
+                busy: Some(busy),
+                vram_used: number(device.join("mem_info_vram_used")),
+                vram_total: number(device.join("mem_info_vram_total")),
+                power_avg: hwmon
+                    .as_ref()
+                    .and_then(|h| number(h.join("power1_average"))),
+                power_cap: hwmon
+                    .as_ref()
+                    .and_then(|h| number(h.join("power1_cap_max"))),
+            })
+        })
+        .collect()
+}
+
+/// The texts of the cards of AMD for one word, joined by `|`; a card that lacks a value is left out.
+fn amd_list(cards: &[AmdCard], text: impl Fn(&AmdCard) -> Option<Vec<u8>>) -> Vec<u8> {
+    cards
+        .iter()
+        .filter_map(text)
+        .collect::<Vec<_>>()
+        .join(&b'|')
+}
+
+/// `42%|17%`
+pub fn amd_usage_text(cards: &[AmdCard]) -> Vec<u8> {
+    amd_list(cards, |c| c.busy.map(|n| format!("{n}%").into_bytes()))
+}
+
+/// `1.2GB/8.0GB`
+pub fn amd_ram_text(cards: &[AmdCard]) -> Vec<u8> {
+    amd_list(cards, |c| {
+        Some(
+            [
+                &numfmt_iec(c.vram_used?)[..],
+                b"/",
+                &numfmt_iec(c.vram_total?),
+            ]
+            .concat(),
+        )
+    })
+}
+
+/// `45/250W` (microwatts cut to watts)
+pub fn amd_power_text(cards: &[AmdCard]) -> Vec<u8> {
+    amd_list(cards, |c| {
+        Some(format!("{}/{}W", c.power_avg? / 1_000_000, c.power_cap? / 1_000_000).into_bytes())
+    })
+}
+
+/// The options of the GPU words that change the text.
+pub struct GpuOptions {
+    pub force: GpuForce,
+    pub percent: bool,
+    pub used_accuracy: Vec<u8>,
+    pub total_accuracy: Vec<u8>,
+}
+
+/// The text of a GPU word before its label: the source is NVIDIA (a job), else the cards of AMD
+/// (files), else `unknown`; a Mac asks `ioreg` for the use only. `run` gives the result of a
+/// command (None before the first); nothing is shown until it has a result.
+pub fn gpu_body(
+    word: BarWord,
+    o: &GpuOptions,
+    os: Os,
+    run: &dyn Fn(&[u8]) -> Option<ToolResult>,
+    cards: &dyn Fn() -> Vec<AmdCard>,
+) -> Vec<u8> {
+    const UNKNOWN: &[u8] = b"unknown";
+    let known = |text: Vec<u8>| {
+        if text.is_empty() {
+            UNKNOWN.to_vec()
+        } else {
+            text
+        }
+    };
+    if os == Os::MacOs {
+        if word != BarWord::GpuUsage {
+            return UNKNOWN.to_vec();
+        }
+        return run(IOREG_COMMAND).map_or_else(Vec::new, |r| {
+            (r.exit == Some(0))
+                .then(|| ioreg_usage_text(&r.output))
+                .flatten()
+                .unwrap_or_else(|| UNKNOWN.to_vec())
+        });
+    }
+    if o.force != GpuForce::Amd {
+        let command = match word {
+            BarWord::GpuUsage => NVIDIA_USAGE,
+            BarWord::GpuRamUsage => NVIDIA_RAM,
+            _ => NVIDIA_POWER,
+        };
+        let Some(r) = run(command) else {
+            return Vec::new();
+        };
+        match r.exit {
+            Some(0) => {
+                return known(match word {
+                    BarWord::GpuUsage => nvidia_usage_text(&r.output),
+                    BarWord::GpuRamUsage => {
+                        nvidia_ram_text(&r.output, o.percent, &o.used_accuracy, &o.total_accuracy)
+                    }
+                    _ => nvidia_power_text(&r.output, o.percent),
+                });
+            }
+            // No `nvidia-smi`: the cards of AMD, unless the user forced NVIDIA.
+            Some(127) if o.force == GpuForce::Auto => {}
+            _ => return UNKNOWN.to_vec(),
+        }
+    }
+    let cards = cards();
+    known(match word {
+        BarWord::GpuUsage => amd_usage_text(&cards),
+        BarWord::GpuRamUsage => amd_ram_text(&cards),
+        _ => amd_power_text(&cards),
+    })
+}
+
 // ---- The line builder ----
 
 /// The block text of a tool word for the client: padded and escaped, or empty when the word has
@@ -777,6 +1073,9 @@ pub unsafe fn tool_markup(word: BarWord, c: *mut client, ft: *mut format_tree) -
             | BarWord::NetworkPing
             | BarWord::NetworkPublicIp
             | BarWord::Weather
+            | BarWord::GpuUsage
+            | BarWord::GpuRamUsage
+            | BarWord::GpuPowerDraw
     );
     if needs_dir && dir.is_empty() {
         return Vec::new();
@@ -852,6 +1151,26 @@ pub unsafe fn tool_markup(word: BarWord, c: *mut client, ft: *mut format_tree) -
             run(&weather_command(&location, fahrenheit)).map_or_else(Vec::new, |result| {
                 weather_text(&result, show_location, hide_errors)
             })
+        }
+        BarWord::GpuUsage | BarWord::GpuRamUsage | BarWord::GpuPowerDraw => {
+            let o = GpuOptions {
+                force: gpu_force(&text_option(oo, "@bar-gpu-force", "")),
+                percent: flag_option(oo, &opt("percent"), false),
+                used_accuracy: text_option(oo, &opt("used-accuracy"), "d"),
+                total_accuracy: text_option(oo, &opt("total-accuracy"), "d"),
+            };
+            let default_label = if word == BarWord::GpuRamUsage {
+                "VRAM"
+            } else {
+                "GPU"
+            };
+            let label = text_option(oo, &opt("label"), default_label);
+            let body = gpu_body(word, &o, Os::current(), &run, &read_amd_cards);
+            if label.is_empty() || body.is_empty() {
+                body
+            } else {
+                labelled(&label, &body)
+            }
         }
         _ => return Vec::new(),
     };
@@ -1411,5 +1730,186 @@ mod tests {
         // A location with `#(` stays text: the block text is escaped as all tool text is.
         let t = weather_text(&ok("Clear:+1°C:#(touch x)\n200"), true, false);
         assert_eq!(text(escape_text(&t)), "☀ 1°C ####(touch x)");
+    }
+
+    #[test]
+    fn gpu_commands_and_force() {
+        assert_eq!(
+            NVIDIA_USAGE,
+            b"command -v nvidia-smi >/dev/null || exit 127; nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits"
+        );
+        assert!(
+            NVIDIA_RAM
+                .ends_with(b"--query-gpu=memory.used,memory.total --format=csv,noheader,nounits")
+        );
+        assert!(
+            NVIDIA_POWER
+                .ends_with(b"--query-gpu=power.draw,power.limit --format=csv,noheader,nounits")
+        );
+        assert!(NVIDIA_RAM.starts_with(b"command -v nvidia-smi >/dev/null || exit 127; "));
+        assert!(NVIDIA_POWER.starts_with(b"command -v nvidia-smi >/dev/null || exit 127; "));
+        assert_eq!(gpu_force(b"NVIDIA"), GpuForce::Nvidia);
+        assert_eq!(gpu_force(b"amd"), GpuForce::Amd);
+        assert_eq!(gpu_force(b""), GpuForce::Auto);
+        assert_eq!(gpu_force(b"intel"), GpuForce::Auto);
+    }
+
+    #[test]
+    fn nvidia_texts() {
+        assert_eq!(nvidia_usage_text(b"23\n45\n"), b"|23%|45%|");
+        assert_eq!(nvidia_usage_text(b"[N/A]\n"), b"");
+        assert_eq!(
+            nvidia_ram_text(b"3072, 8192\n", false, b"d", b"d"),
+            b"|3GB/8GB|"
+        );
+        assert_eq!(nvidia_ram_text(b"3072, 8192\n", true, b"d", b"d"), b"|37%|");
+        assert_eq!(
+            nvidia_ram_text(b"3072, 8192\n", false, b".1f", b".1f"),
+            b"|3.0GB/8.0GB|"
+        );
+        // An accuracy that is not `d` or `.0f` to `.3f` is `d`.
+        assert_eq!(
+            nvidia_ram_text(b"3072, 8192\n", false, b".9f", b"x"),
+            b"|3GB/8GB|"
+        );
+        assert_eq!(
+            nvidia_ram_text(b"1536, 8192\n", false, b".0f", b".2f"),
+            b"|2GB/8.00GB|"
+        );
+        // Two cards; a total of 0 has no percent.
+        assert_eq!(
+            nvidia_ram_text(b"4096, 8192\n3072, 0\n", true, b"d", b"d"),
+            b"|50%|"
+        );
+        assert_eq!(nvidia_ram_text(b"x, y\n", false, b"d", b"d"), b"");
+        assert_eq!(nvidia_power_text(b"95.37, 250.00\n", false), b"|95W/250W|");
+        assert_eq!(nvidia_power_text(b"95.37, 250.00\n", true), b"|38%|");
+        assert_eq!(nvidia_power_text(b"[N/A], 250.00\n", false), b"");
+    }
+
+    #[test]
+    fn ioreg_texts() {
+        assert_eq!(
+            ioreg_usage_text(b"\"PerformanceStatistics\" = {\"Device Utilization %\"=37,\"X\"=1}"),
+            Some(b"37%".to_vec())
+        );
+        assert_eq!(
+            ioreg_usage_text(b"\"Device Utilization %\" = 5\n\"Device Utilization %\"=9"),
+            Some(b"5%".to_vec())
+        );
+        assert_eq!(ioreg_usage_text(b"nothing"), None);
+        assert_eq!(ioreg_usage_text(b"\"Device Utilization %\"=x"), None);
+    }
+
+    #[test]
+    fn numfmt_iec_rules() {
+        assert_eq!(numfmt_iec(1288490188), b"1.2GB");
+        assert_eq!(numfmt_iec(8589934592), b"8.0GB");
+        assert_eq!(numfmt_iec(10694468239), b"10GB");
+        assert_eq!(numfmt_iec(1023), b"1023B");
+        assert_eq!(numfmt_iec(1024), b"1.0KB");
+        assert_eq!(numfmt_iec(0), b"0B");
+        assert_eq!(numfmt_iec(u64::MAX), b"16EB");
+        // A value that rounds up to 1024 of a unit is 1.0 of the next one, as numfmt prints it.
+        assert_eq!(numfmt_iec(1048064), b"1.0MB");
+        assert_eq!(numfmt_iec(1048535), b"1.0MB");
+        assert_eq!(numfmt_iec(1073741823), b"1.0GB");
+        assert_eq!(numfmt_iec(1022976), b"999KB");
+    }
+
+    #[test]
+    fn amd_texts() {
+        let card = |busy, used, total, avg, cap| AmdCard {
+            busy,
+            vram_used: used,
+            vram_total: total,
+            power_avg: avg,
+            power_cap: cap,
+        };
+        let busy = [
+            card(Some(42), None, None, None, None),
+            card(Some(17), None, None, None, None),
+        ];
+        assert_eq!(amd_usage_text(&busy), b"42%|17%");
+        let ram = [card(
+            Some(1),
+            Some(1288490188),
+            Some(8589934592),
+            None,
+            None,
+        )];
+        assert_eq!(amd_ram_text(&ram), b"1.2GB/8.0GB");
+        let power = [card(Some(1), None, None, Some(45000000), Some(250000000))];
+        assert_eq!(amd_power_text(&power), b"45/250W");
+        // A card that lacks a file is left out.
+        assert_eq!(amd_ram_text(&busy), b"");
+        assert_eq!(amd_power_text(&busy), b"");
+    }
+
+    #[test]
+    fn the_gpu_flow_picks_the_source() {
+        let o = |force| GpuOptions {
+            force,
+            percent: false,
+            used_accuracy: b"d".to_vec(),
+            total_accuracy: b"d".to_vec(),
+        };
+        let amd = || {
+            vec![AmdCard {
+                busy: Some(42),
+                vram_used: None,
+                vram_total: None,
+                power_avg: None,
+                power_cap: None,
+            }]
+        };
+        let none = Vec::new;
+        let run = |exit: Option<i32>, out: &'static str| {
+            move |_: &[u8]| {
+                Some(ToolResult {
+                    exit,
+                    output: out.as_bytes().to_vec(),
+                })
+            }
+        };
+        let flow = |force,
+                    os,
+                    r: &dyn Fn(&[u8]) -> Option<ToolResult>,
+                    cards: &dyn Fn() -> Vec<AmdCard>| {
+            text(gpu_body(BarWord::GpuUsage, &o(force), os, r, cards))
+        };
+        let (linux, mac) = (Os::Linux, Os::MacOs);
+        let nvidia = run(Some(0), "23\n");
+        assert_eq!(flow(GpuForce::Auto, linux, &nvidia, &amd), "|23%|");
+        // No tool (127): the cards of AMD, else `unknown`.
+        let missing = run(Some(127), "sh: nvidia-smi: not found\n");
+        assert_eq!(flow(GpuForce::Auto, linux, &missing, &amd), "42%");
+        assert_eq!(flow(GpuForce::Auto, linux, &missing, &none), "unknown");
+        // A tool that fails, or ends by a signal, is `unknown`, never its error text.
+        let failed = run(Some(9), "boom\n");
+        assert_eq!(flow(GpuForce::Auto, linux, &failed, &amd), "unknown");
+        let overdue = run(None, "");
+        assert_eq!(flow(GpuForce::Auto, linux, &overdue, &amd), "unknown");
+        // amd runs no tool; nvidia has no fallback.
+        let never = |_: &[u8]| -> Option<ToolResult> { panic!("a tool ran") };
+        assert_eq!(flow(GpuForce::Amd, linux, &never, &amd), "42%");
+        assert_eq!(flow(GpuForce::Nvidia, linux, &missing, &amd), "unknown");
+        // No result yet: nothing.
+        let pending = |_: &[u8]| None;
+        assert_eq!(flow(GpuForce::Auto, linux, &pending, &amd), "");
+        // A Mac: ioreg for the usage; the other words are unknown.
+        let ioreg = run(Some(0), "\"Device Utilization %\"=37");
+        assert_eq!(flow(GpuForce::Auto, mac, &ioreg, &amd), "37%");
+        assert_eq!(flow(GpuForce::Auto, mac, &failed, &amd), "unknown");
+        assert_eq!(
+            text(gpu_body(
+                BarWord::GpuPowerDraw,
+                &o(GpuForce::Auto),
+                mac,
+                &never,
+                &amd
+            )),
+            "unknown"
+        );
     }
 }

@@ -63,6 +63,9 @@ pub fn data_name(word: BarWord) -> &'static str {
         BarWord::NetworkPing => "network-ping",
         BarWord::NetworkPublicIp => "network-public-ip",
         BarWord::Weather => "weather",
+        BarWord::GpuUsage => "gpu-usage",
+        BarWord::GpuRamUsage => "gpu-ram-usage",
+        BarWord::GpuPowerDraw => "gpu-power-draw",
         _ => "",
     }
 }
@@ -86,6 +89,9 @@ pub fn default_style(word: BarWord) -> &'static str {
         | BarWord::NetworkPing
         | BarWord::NetworkPublicIp => "bg=#8be9fd,fg=#282a36",
         BarWord::Weather => "bg=#ffb86c,fg=#282a36",
+        BarWord::GpuUsage => "bg=#ff79c6,fg=#282a36",
+        BarWord::GpuRamUsage => "bg=#8be9fd,fg=#282a36",
+        BarWord::GpuPowerDraw => "bg=#50fa7b,fg=#282a36",
         BarWord::Time => "bg=#6272a4,fg=#f8f8f2",
         BarWord::SysTemp | BarWord::SshSession | BarWord::Git | BarWord::Hg | BarWord::Fossil => {
             "bg=#50fa7b,fg=#282a36"
@@ -898,7 +904,7 @@ pub fn expand_resurrect_dir(dir: &[u8], home: &[u8], hostname: &[u8]) -> Vec<u8>
 
 /// The prefix of the /proc and /sys paths: `RETMUX_TEST_SYSROOT`, or none.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
-fn sys_path(path: &str) -> PathBuf {
+pub(crate) fn sys_path(path: &str) -> PathBuf {
     static ROOT: OnceLock<std::ffi::OsString> = OnceLock::new();
     let mut full = ROOT
         .get_or_init(|| std::env::var_os("RETMUX_TEST_SYSROOT").unwrap_or_default())
