@@ -262,6 +262,147 @@ pub fn git_text(result: &ToolResult, o: &VcsOptions) -> Vec<u8> {
     text
 }
 
+// ---- Version control: hg and fossil ----
+
+/// The branch (the first line) and the lines of changes of a result of hg or fossil; None when the
+/// run did not end well or told no branch (the directory is not a repository).
+fn branch_and_lines(result: &ToolResult) -> Option<(&[u8], impl Iterator<Item = &[u8]>)> {
+    if result.exit != Some(0) {
+        return None;
+    }
+    let mut lines = result.output.split(|&b| b == b'\n');
+    let branch = lines.next().map(<[u8]>::trim_ascii)?;
+    (!branch.is_empty()).then_some((branch, lines.filter(|l| !l.is_empty())))
+}
+
+/// The state of a repository from its branch and the counts of changes (in the order of `letters`).
+fn counted_state(branch: &[u8], dirty: bool, counts: &[u32], letters: &[char]) -> VcsState {
+    VcsState {
+        branch: branch.to_vec(),
+        dirty,
+        counts: counts
+            .iter()
+            .copied()
+            .zip(letters.iter().copied())
+            .collect(),
+    }
+}
+
+/// The command of the hg word for the directory (`--cwd`, not `-R`: hg finds the root from a
+/// subdirectory). `status` shows added, deleted, modified and removed files, and unknown ones
+/// unless `no_untracked`.
+pub fn hg_command(dir: &[u8], no_untracked: bool) -> Vec<u8> {
+    let hg = [&b"hg --cwd "[..], &sh_quote(dir)].concat();
+    let mut command = [&hg[..], b" branch && ", &hg[..], b" status -admr"].concat();
+    if !no_untracked {
+        command.push(b'u');
+    }
+    command
+}
+
+/// The text of the hg word: the counts in the order A M D R ? (`!` is a file that is missing).
+pub fn hg_text(r: &ToolResult, o: &VcsOptions) -> Vec<u8> {
+    let Some((branch, lines)) = branch_and_lines(r) else {
+        return vcs_text(None, o);
+    };
+    let (mut dirty, mut counts) = (false, [0u32; 5]);
+    for line in lines.filter(|l| l.len() >= 2 && l[1] == b' ') {
+        dirty = true;
+        let slot = match line[0] {
+            b'A' => 0,
+            b'M' => 1,
+            b'!' => 2,
+            b'R' => 3,
+            b'?' => 4,
+            _ => continue,
+        };
+        counts[slot] += 1;
+    }
+    let state = counted_state(branch, dirty, &counts, &['A', 'M', 'D', 'R', '?']);
+    vcs_text(Some(&state), o)
+}
+
+/// The command of the fossil word: `fossil` finds the checkout in the directory or above it.
+pub fn fossil_command(dir: &[u8]) -> Vec<u8> {
+    [
+        &b"cd "[..],
+        &sh_quote(dir),
+        b" && fossil branch current && fossil changes --differ",
+    ]
+    .concat()
+}
+
+/// The text of the fossil word: the counts in the order A M U D. A file that is not in the
+/// checkout (`EXTRA`) is a change, unless `no_untracked`, and counts nothing.
+pub fn fossil_text(r: &ToolResult, o: &VcsOptions) -> Vec<u8> {
+    let Some((branch, lines)) = branch_and_lines(r) else {
+        return vcs_text(None, o);
+    };
+    let (mut dirty, mut counts) = (false, [0u32; 4]);
+    for line in lines {
+        let label = line.split(|&b| b == b' ').next().unwrap_or_default();
+        match label {
+            b"ADDED" => counts[0] += 1,
+            b"EDITED" | b"RENAMED" => counts[1] += 1,
+            b"CONFLICT" => counts[2] += 1,
+            b"DELETED" | b"MISSING" => counts[3] += 1,
+            b"EXTRA" if o.no_untracked => continue,
+            _ => {}
+        }
+        dirty = true;
+    }
+    let state = counted_state(branch, dirty, &counts, &['A', 'M', 'U', 'D']);
+    vcs_text(Some(&state), o)
+}
+
+// ---- terraform ----
+
+/// The command of the terraform word: in a directory with `.terraform`, the workspace (the
+/// variable of the environment, else the file that terraform writes, else `default`). No
+/// terraform process runs.
+pub fn terraform_command(dir: &[u8]) -> Vec<u8> {
+    [
+        &b"cd "[..],
+        &sh_quote(dir),
+        b" && test -d .terraform && { [ -n \"$TF_WORKSPACE\" ] && printf '%s\\n' \"$TF_WORKSPACE\" || head -n 1 .terraform/environment 2>/dev/null || echo default; }",
+    ]
+    .concat()
+}
+
+/// The text of the terraform word: `⚙️ <label> <workspace>`; `⚙️ N/A` where there is no
+/// `.terraform` (nothing when `hide`).
+pub fn terraform_text(r: &ToolResult, label: &[u8], hide: bool) -> Vec<u8> {
+    let icon = "⚙\u{fe0f}".as_bytes();
+    let parts: [&[u8]; 3] = if r.exit != Some(0) {
+        if hide {
+            return Vec::new();
+        }
+        [icon, b"", b"N/A"]
+    } else {
+        let workspace = r
+            .output
+            .split(|&b| b == b'\n')
+            .next()
+            .unwrap_or_default()
+            .trim_ascii();
+        [
+            icon,
+            label,
+            if workspace.is_empty() {
+                b"default"
+            } else {
+                workspace
+            },
+        ]
+    };
+    parts
+        .iter()
+        .filter(|part| !part.is_empty())
+        .copied()
+        .collect::<Vec<_>>()
+        .join(&b' ')
+}
+
 // ---- The line builder ----
 
 /// The block text of a tool word for the client: padded and escaped, or empty when the word has
@@ -275,18 +416,35 @@ pub unsafe fn tool_markup(word: BarWord, c: *mut client, ft: *mut format_tree) -
     let name = data_name(word);
     let opt = |suffix: &str| format!("@bar-{name}-{suffix}");
     let interval: u64 = number_option(oo, &opt("interval"), DEFAULT_INTERVAL);
+    // SAFETY: the caller gives a valid tree.
+    let dir = unsafe { expand_bytes(ft, b"#{pane_current_path}") };
+    if dir.is_empty() {
+        return Vec::new();
+    }
+    let run = |command: &[u8]| {
+        // SAFETY: the caller gives a valid client.
+        unsafe { tool_result(name.as_bytes(), command, interval, c) }
+    };
     let text = match word {
         BarWord::Git => {
-            // SAFETY: the caller gives a valid tree.
-            let dir = unsafe { expand_bytes(ft, b"#{pane_current_path}") };
-            if dir.is_empty() {
-                return Vec::new();
-            }
             let o = vcs_options(oo, name);
-            let command = git_command(&dir, o.no_untracked);
-            // SAFETY: the caller gives a valid client.
-            unsafe { tool_result(name.as_bytes(), &command, interval, c) }
+            run(&git_command(&dir, o.no_untracked))
                 .map_or_else(Vec::new, |result| git_text(&result, &o))
+        }
+        BarWord::Hg => {
+            let o = vcs_options(oo, name);
+            run(&hg_command(&dir, o.no_untracked))
+                .map_or_else(Vec::new, |result| hg_text(&result, &o))
+        }
+        BarWord::Fossil => {
+            let o = vcs_options(oo, name);
+            run(&fossil_command(&dir)).map_or_else(Vec::new, |result| fossil_text(&result, &o))
+        }
+        BarWord::Terraform => {
+            let label = text_option(oo, &opt("label"), "");
+            let hide = flag_option(oo, &opt("hide"), false);
+            run(&terraform_command(&dir))
+                .map_or_else(Vec::new, |result| terraform_text(&result, &label, hide))
         }
         _ => return Vec::new(),
     };
@@ -414,5 +572,121 @@ mod tests {
         assert_eq!(git("/r\n## fix#1\n", &d), "✓ fix#1");
         let text = git_text(&ok("/r\n## x#[bold]\n"), &d);
         assert_eq!(text, "✓ x#[bold]".as_bytes());
+    }
+
+    fn text(bytes: Vec<u8>) -> String {
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn hg_command_quotes_the_dir() {
+        assert_eq!(
+            hg_command(b"/r", false),
+            b"hg --cwd '/r' branch && hg --cwd '/r' status -admru".to_vec()
+        );
+        assert_eq!(
+            hg_command(b"/r", true),
+            b"hg --cwd '/r' branch && hg --cwd '/r' status -admr".to_vec()
+        );
+        assert!(hg_command(b"/it's", false).starts_with(b"hg --cwd '/it'\\''s' branch"));
+    }
+
+    #[test]
+    fn hg_texts() {
+        let d = VcsOptions::default();
+        assert_eq!(
+            text(hg_text(&ok("default\nA a\nM b\n! c\nR d\n? e\n"), &d)),
+            "! 1A 1M 1D 1R 1? default"
+        );
+        assert_eq!(text(hg_text(&ok("default\n"), &d)), "✓ default");
+        let failed = ToolResult {
+            exit: Some(255),
+            output: Vec::new(),
+        };
+        assert_eq!(hg_text(&failed, &d), b"");
+        let message = VcsOptions {
+            no_repo_message: b"no repo".to_vec(),
+            ..VcsOptions::default()
+        };
+        assert_eq!(hg_text(&failed, &message), b"no repo");
+        // A branch name with a # is text; the output of a run with no branch is no repository.
+        assert_eq!(text(hg_text(&ok("fix#1\n"), &d)), "✓ fix#1");
+        assert_eq!(hg_text(&ok(""), &message), b"no repo");
+    }
+
+    #[test]
+    fn fossil_command_quotes_the_dir() {
+        assert_eq!(
+            fossil_command(b"/r"),
+            b"cd '/r' && fossil branch current && fossil changes --differ".to_vec()
+        );
+        assert!(fossil_command(b"/it's").starts_with(b"cd '/it'\\''s' && "));
+    }
+
+    #[test]
+    fn fossil_texts() {
+        let d = VcsOptions::default();
+        let all = "trunk\nEDITED     a.c\nADDED      b.c\nMISSING    c.c\nCONFLICT   d.c\nEXTRA      junk\n";
+        assert_eq!(text(fossil_text(&ok(all), &d)), "! 1A 1M 1U 1D trunk");
+        assert_eq!(
+            text(fossil_text(
+                &ok("trunk\nRENAMED    a.c\nDELETED    b.c\n"),
+                &d
+            )),
+            "! 1M 1D trunk"
+        );
+        assert_eq!(
+            text(fossil_text(&ok("trunk\nEXTRA      junk\n"), &d)),
+            "! trunk"
+        );
+        let no_untracked = VcsOptions {
+            no_untracked: true,
+            ..VcsOptions::default()
+        };
+        assert_eq!(
+            text(fossil_text(&ok("trunk\nEXTRA      junk\n"), &no_untracked)),
+            "✓ trunk"
+        );
+        assert_eq!(text(fossil_text(&ok("trunk\n"), &d)), "✓ trunk");
+        let failed = ToolResult {
+            exit: Some(1),
+            output: Vec::new(),
+        };
+        assert_eq!(fossil_text(&failed, &d), b"");
+    }
+
+    #[test]
+    fn terraform_command_quotes_the_dir() {
+        assert_eq!(
+            terraform_command(b"/r"),
+            b"cd '/r' && test -d .terraform && { [ -n \"$TF_WORKSPACE\" ] && printf '%s\\n' \"$TF_WORKSPACE\" || head -n 1 .terraform/environment 2>/dev/null || echo default; }".to_vec()
+        );
+        assert!(terraform_command(b"/it's").starts_with(b"cd '/it'\\''s' && test -d"));
+    }
+
+    #[test]
+    fn terraform_texts() {
+        assert_eq!(
+            text(terraform_text(&ok("prod\n"), b"", false)),
+            "⚙\u{fe0f} prod"
+        );
+        assert_eq!(
+            text(terraform_text(&ok("prod\n"), b"TF", false)),
+            "⚙\u{fe0f} TF prod"
+        );
+        assert_eq!(
+            text(terraform_text(&ok(""), b"", false)),
+            "⚙\u{fe0f} default"
+        );
+        assert_eq!(
+            text(terraform_text(&ok("  stage \n"), b"", false)),
+            "⚙\u{fe0f} stage"
+        );
+        let none = ToolResult {
+            exit: Some(1),
+            output: Vec::new(),
+        };
+        assert_eq!(text(terraform_text(&none, b"", false)), "⚙\u{fe0f} N/A");
+        assert_eq!(terraform_text(&none, b"", true), b"");
     }
 }

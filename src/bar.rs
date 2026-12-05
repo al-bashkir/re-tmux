@@ -69,6 +69,9 @@ pub enum BarWord {
     Continuum,
     /// The tool segments: see `bar_tools.rs`.
     Git,
+    Hg,
+    Fossil,
+    Terraform,
     /// A command segment of the user (`@bar-plugin-<name>-command`): see `bar_plugin.rs`. The name
     /// is next to the word in the list of `bar_words_named`.
     Plugin,
@@ -102,7 +105,10 @@ impl BarWord {
     /// Is it a tool segment: its text comes from a tool that runs in the background, in the
     /// directory of the active pane (see `bar_tools.rs`)?
     pub fn is_tool(self) -> bool {
-        matches!(self, BarWord::Git)
+        matches!(
+            self,
+            BarWord::Git | BarWord::Hg | BarWord::Fossil | BarWord::Terraform
+        )
     }
 }
 
@@ -145,6 +151,9 @@ pub fn bar_words_named(text: &[u8], is_command: impl Fn(&[u8]) -> bool) -> Vec<(
             b"ssh-session" => BarWord::SshSession,
             b"continuum" => BarWord::Continuum,
             b"git" => BarWord::Git,
+            b"hg" => BarWord::Hg,
+            b"fossil" => BarWord::Fossil,
+            b"terraform" => BarWord::Terraform,
             b"fill" if fills < 2 => {
                 fills += 1;
                 BarWord::Fill
@@ -1351,6 +1360,19 @@ mod tests {
         assert!(!BarWord::Battery.is_tool() && !BarWord::Plugin.is_tool());
         let named = bar_words_named(b"git", |_| true);
         assert_eq!(named, [(BarWord::Plugin, &b"git"[..])]);
+    }
+
+    #[test]
+    fn hg_fossil_and_terraform_are_tool_words() {
+        for (name, word) in [
+            (&b"hg"[..], BarWord::Hg),
+            (b"fossil", BarWord::Fossil),
+            (b"terraform", BarWord::Terraform),
+        ] {
+            assert_eq!(bar_words(name), [word]);
+            assert!(word.is_tool() && word.is_data());
+            assert_eq!(bar_words_named(name, |_| true), [(BarWord::Plugin, name)]);
+        }
     }
 
     #[test]
