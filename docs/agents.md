@@ -86,6 +86,14 @@ agents that are `blocked` or `done`. They have no default key. Bind them in
 [`retmux.conf`](retmux-conf.md), for example `bind N next-agent` and
 `bind P previous-agent`.
 
+For a key without the prefix (`bind -n`), do not use `M-[`, `M-]`, `M-O`,
+`M-P` or `M-_`. These keys are the bytes `ESC [`, `ESC ]`, `ESC O`, `ESC P`
+and `ESC _`, and terminal replies start with them. When a reply arrives in two
+parts (more likely with a small `escape-time`), the binding runs and takes the
+start of the reply, and the program in the pane gets the rest as typed keys.
+tmux 3.8 does the same. `M-{` and `M-}` are safe, for example
+`bind -n M-\} next-agent` and `bind -n M-\{ previous-agent`.
+
 ## States
 
 - `working`: the agent shows a sign of work.
