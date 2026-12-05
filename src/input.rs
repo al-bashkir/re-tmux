@@ -2201,6 +2201,7 @@ unsafe fn input_csi_dispatch_sm_private(ictx: *mut input_ctx) {
 }
 
 /// Handle CSI graphics SM.
+#[cfg_attr(not(feature = "sixel"), expect(unused_variables))]
 unsafe fn input_csi_dispatch_sm_graphics(ictx: *mut input_ctx) {
     #[cfg(feature = "sixel")]
     unsafe {
