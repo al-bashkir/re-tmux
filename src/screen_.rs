@@ -125,7 +125,7 @@ pub fn screen_new(sx: u32, sy: u32, hlimit: u32) -> screen {
         #[cfg(feature = "sixel")]
         saved_images: None,
 
-        write_list: null_mut(),
+        write_list: None,
 
         hyperlinks: None,
         progress_bar: progress_bar {
@@ -218,12 +218,7 @@ pub fn screen_free(s: &mut screen) {
     s.path = None;
     s.title = None;
 
-    if !s.write_list.is_null() {
-        // SAFETY: `write_list` is null or the list that `screen_write_make_list` made for this
-        // screen (nothing else sets it). The list is freed once: the field is null after it.
-        unsafe { screen_write_free_list(s) };
-        s.write_list = null_mut();
-    }
+    s.write_list = None;
 
     if let Some(saved) = s.saved_grid.take() {
         grid_destroy(saved);
@@ -387,12 +382,8 @@ pub fn screen_resize_cursor(
     let mut cx = s.cx;
     let mut cy = s.grid().hsize + s.cy;
 
-    if !s.write_list.is_null() {
-        // SAFETY: `write_list` is the list that `screen_write_make_list` made for this screen
-        // (nothing else sets it). It is freed here and made again below for the new size, and
-        // nothing reads it between the two.
-        unsafe { screen_write_free_list(s) };
-    }
+    // The list is made again below for the new size.
+    let had_write_list = s.write_list.take().is_some();
 
     log_debug!(
         "{}: new size {}{}, now {}x{} (cursor {},{} = {},{})",
@@ -445,9 +436,8 @@ pub fn screen_resize_cursor(
         cy,
     );
 
-    if !s.write_list.is_null() {
-        // SAFETY: as above: the list is made for the new size of this screen.
-        unsafe { screen_write_make_list(s) };
+    if had_write_list {
+        screen_write_make_list(s);
     }
 }
 

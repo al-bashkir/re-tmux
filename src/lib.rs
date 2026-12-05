@@ -1160,7 +1160,10 @@ struct screen {
     #[cfg(feature = "sixel")]
     saved_images: ImageList,
 
-    write_list: *mut screen_write_cline,
+    /// The lines that a screen write context collects (none until the first context; one line
+    /// for each row). The Box makes the field one pointer, null for none (see `titles`).
+    #[expect(clippy::box_collection)]
+    write_list: Option<Box<Vec<screen_write_cline>>>,
 
     hyperlinks: Option<HyperlinksId>,
     progress_bar: progress_bar,
@@ -1184,7 +1187,8 @@ struct screen_write_ctx {
 
     arg: *mut c_void,
 
-    item: *mut screen_write_citem,
+    /// The item that the cells written next are collected in (all zero when it is empty).
+    item: screen_write_citem,
     scrolled: u32,
     bg: u32,
 }

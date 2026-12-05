@@ -22,8 +22,9 @@ pub enum screen_write_citem_type {
     Clear,
 }
 
-impl_tailq_entry!(screen_write_citem, entry, tailq_entry<screen_write_citem>);
-#[repr(C)]
+/// A run of collected cells (`Text`: `used` bytes at `x` in the data of the line, all with the
+/// cell `gc`) or a run of cleared cells (`Clear`). An empty item is all zero.
+#[derive(Copy, Clone)]
 pub struct screen_write_citem {
     x: u32,
     wrapped: bool,
@@ -33,33 +34,49 @@ pub struct screen_write_citem {
     bg: u32,
 
     gc: grid_cell,
-
-    entry: tailq_entry<screen_write_citem>,
 }
 
-#[repr(C)]
-pub struct screen_write_cline {
-    data: *mut u8,
-    items: tailq_head<screen_write_citem>,
-}
-
-pub static mut SCREEN_WRITE_CITEM_FREELIST: tailq_head<screen_write_citem> =
-    TAILQ_HEAD_INITIALIZER!(SCREEN_WRITE_CITEM_FREELIST);
-
-unsafe fn screen_write_get_citem() -> NonNull<screen_write_citem> {
-    unsafe {
-        if let Some(ci) = NonNull::new(tailq_first(&raw mut SCREEN_WRITE_CITEM_FREELIST)) {
-            tailq_remove(&raw mut SCREEN_WRITE_CITEM_FREELIST, ci.as_ptr());
-            memset0(ci.as_ptr());
-            return ci;
+impl Default for screen_write_citem {
+    fn default() -> Self {
+        Self {
+            x: 0,
+            wrapped: false,
+            type_: screen_write_citem_type::Text,
+            used: 0,
+            bg: 0,
+            gc: grid_cell::new(
+                utf8_data::default(),
+                grid_attr::empty(),
+                grid_flag::empty(),
+                0,
+                0,
+                0,
+                0,
+            ),
         }
-        NonNull::new(xcalloc1::<screen_write_citem>()).unwrap()
     }
 }
 
-unsafe fn screen_write_free_citem(ci: *mut screen_write_citem) {
-    unsafe {
-        tailq_insert_tail(&raw mut SCREEN_WRITE_CITEM_FREELIST, ci);
+/// A collected line: the items by ascending `x`, and the bytes of the `Text` items (made at the
+/// first use of the line with the width of the screen, so empty before).
+#[derive(Default)]
+pub struct screen_write_cline {
+    items: Vec<screen_write_citem>,
+    data: Vec<u8>,
+}
+
+/// The collected lines of the screen of the context (empty when the screen has no list).
+///
+/// # Safety
+/// `ctx` and its screen are valid. The caller does not use the result across a call that can
+/// reach the list of the screen (a write to the tty, a callback, a function of this file that
+/// uses the list), and no other reference to the list is live.
+unsafe fn screen_write_lines<'a>(ctx: *const screen_write_ctx) -> &'a mut [screen_write_cline] {
+    // SAFETY: as the caller says. The lines are in the heap, so they stay where they are while
+    // the screen keeps the list.
+    match unsafe { (*(*ctx).s).write_list.as_deref_mut() } {
+        Some(lines) => lines.as_mut_slice(),
+        None => &mut [],
     }
 }
 
@@ -503,28 +520,11 @@ unsafe fn screen_write_initctx(
 }
 
 /// Make write list.
-pub unsafe fn screen_write_make_list(s: *mut screen) {
-    unsafe {
-        (*s).write_list = xcalloc_(screen_size_y(s) as usize).as_ptr();
-        for y in 0..screen_size_y(s) {
-            tailq_init(&raw mut (*(*s).write_list.add(y as usize)).items);
-        }
-    }
-}
-
-/// Free write list.
-pub unsafe fn screen_write_free_list(s: *mut screen) {
-    unsafe {
-        for y in 0..screen_size_y(s) {
-            let cl = (*s).write_list.add(y as usize);
-            for ci in tailq_foreach(&raw mut (*cl).items).map(NonNull::as_ptr) {
-                tailq_remove(&raw mut (*cl).items, ci);
-                screen_write_free_citem(ci);
-            }
-            free_((*cl).data);
-        }
-        free_((*s).write_list);
-    }
+pub fn screen_write_make_list(s: &mut screen) {
+    let lines = (0..s.grid().sy)
+        .map(|_| screen_write_cline::default())
+        .collect();
+    s.write_list = Some(Box::new(lines));
 }
 
 /// Set up for writing.
@@ -534,10 +534,9 @@ unsafe fn screen_write_init(ctx: *mut screen_write_ctx, s: *mut screen) {
 
         (*ctx).s = s;
 
-        if (*(*ctx).s).write_list.is_null() {
-            screen_write_make_list((*ctx).s);
+        if (*s).write_list.is_none() {
+            screen_write_make_list(&mut *s);
         }
-        (*ctx).item = screen_write_get_citem().as_ptr();
 
         (*ctx).scrolled = 0;
         (*ctx).bg = 8;
@@ -598,8 +597,6 @@ pub unsafe fn screen_write_stop(ctx: *mut screen_write_ctx) {
     unsafe {
         screen_write_collect_end(ctx);
         screen_write_collect_flush(ctx, 0, "screen_write_stop");
-
-        screen_write_free_citem((*ctx).item);
     }
 }
 
@@ -1869,7 +1866,6 @@ pub unsafe fn screen_write_clearline(ctx: *mut screen_write_ctx, bg: u32) {
     unsafe {
         let s = (*ctx).s;
         let sx = screen_size_x(s);
-        let ci = (*ctx).item;
 
         let y = (*screen_grid(s)).hsize + (*s).cy;
         let gl: *mut grid_line = grid_get_line(&mut *screen_grid(s), y);
@@ -1894,15 +1890,18 @@ pub unsafe fn screen_write_clearline(ctx: *mut screen_write_ctx, bg: u32) {
         gl.osc133_data = od;
 
         screen_write_collect_clear(ctx, (*s).cy, 1);
-        (*ci).x = 0;
-        (*ci).used = sx;
-        (*ci).type_ = screen_write_citem_type::Clear;
-        (*ci).bg = bg;
-        tailq_insert_tail(
-            &raw mut (*(*(*ctx).s).write_list.add((*s).cy as usize)).items,
-            ci,
-        );
-        (*ctx).item = screen_write_get_citem().as_ptr();
+        let ci = screen_write_citem {
+            x: 0,
+            used: sx,
+            type_: screen_write_citem_type::Clear,
+            bg,
+            ..(*ctx).item
+        };
+        // SAFETY: nothing else uses the list until the end of the statement.
+        if let Some(cl) = screen_write_lines(ctx).get_mut((*s).cy as usize) {
+            cl.items.push(ci);
+        }
+        (*ctx).item = screen_write_citem::default();
     }
 }
 
@@ -1911,7 +1910,6 @@ pub unsafe fn screen_write_clearendofline(ctx: *mut screen_write_ctx, bg: u32) {
     unsafe {
         let s = (*ctx).s;
         let sx = screen_size_x(s);
-        let ci = (*ctx).item;
 
         if (*s).cx == 0 {
             screen_write_clearline(ctx, bg);
@@ -1934,11 +1932,16 @@ pub unsafe fn screen_write_clearendofline(ctx: *mut screen_write_ctx, bg: u32) {
 
         grid_view_clear(&mut *screen_grid(s), (*s).cx, (*s).cy, sx - (*s).cx, 1, bg);
 
-        (*ci).x = (*s).cx;
-        (*ci).used = sx - (*s).cx;
-        (*ci).type_ = screen_write_citem_type::Clear;
-        (*ci).bg = bg;
-        screen_write_collect_insert(ctx, ci);
+        screen_write_collect_insert(
+            ctx,
+            screen_write_citem {
+                x: (*s).cx,
+                used: sx - (*s).cx,
+                type_: screen_write_citem_type::Clear,
+                bg,
+                ..(*ctx).item
+            },
+        );
     }
 }
 
@@ -1947,7 +1950,6 @@ pub unsafe fn screen_write_clearstartofline(ctx: *mut screen_write_ctx, bg: u32)
     unsafe {
         let s = (*ctx).s;
         let sx = screen_size_x(s);
-        let ci = (*ctx).item;
 
         if (*s).cx >= sx - 1 {
             screen_write_clearline(ctx, bg);
@@ -1968,11 +1970,16 @@ pub unsafe fn screen_write_clearstartofline(ctx: *mut screen_write_ctx, bg: u32)
             grid_view_clear(&mut *screen_grid(s), 0, (*s).cy, (*s).cx + 1, 1, bg);
         }
 
-        (*ci).x = 0;
-        (*ci).used = (*s).cx + 1;
-        (*ci).type_ = screen_write_citem_type::Clear;
-        (*ci).bg = bg;
-        screen_write_collect_insert(ctx, ci);
+        screen_write_collect_insert(
+            ctx,
+            screen_write_citem {
+                x: 0,
+                used: (*s).cx + 1,
+                type_: screen_write_citem_type::Clear,
+                bg,
+                ..(*ctx).item
+            },
+        );
     }
 }
 
@@ -2397,93 +2404,81 @@ pub unsafe fn screen_write_fullredraw(ctx: *mut screen_write_ctx) {
 }
 
 /// Trim collected items.
-pub unsafe fn screen_write_collect_trim(
-    ctx: *mut screen_write_ctx,
-    y: u32,
+/// Trim the items of a line for a new item at `x` with `used` cells: the items under the new item
+/// are removed or cut. Returns the position of the item that the new item goes before (none: at
+/// the end). `wrapped` is set if an item that starts the line and wraps is removed.
+fn screen_write_collect_trim(
+    cl: &mut screen_write_cline,
     x: u32,
     used: u32,
-    wrapped: *mut bool,
-) -> *mut screen_write_citem {
-    unsafe {
-        let cl = (*(*ctx).s).write_list.add(y as usize);
-        let mut before = null_mut();
-        let sx = x;
-        let ex = x + used - 1;
+    wrapped: &mut bool,
+) -> Option<usize> {
+    let sx = x;
+    let ex = x + used - 1;
 
-        if tailq_empty(&raw const (*cl).items) {
-            return null_mut();
+    let mut i = 0;
+    while let Some(ci) = cl.items.get_mut(i) {
+        let csx = ci.x;
+        let cex = ci.x + ci.used - 1;
+
+        // Item is entirely before.
+        if cex < sx {
+            i += 1;
+            continue;
         }
-        for ci in tailq_foreach(&raw mut (*cl).items).map(NonNull::as_ptr) {
-            let csx = (*ci).x;
-            let cex = (*ci).x + (*ci).used - 1;
 
-            // Item is entirely before.
-            if cex < sx {
-                continue;
-            } // log_debug("%s: %p %u-%u before %u-%u", __func__, ci, csx, cex, sx, ex);
-
-            // Item is entirely after.
-            if csx > ex {
-                // log_debug("%s: %p %u-%u after %u-%u", __func__, ci, csx, cex, sx, ex);
-                before = ci;
-                break;
-            }
-
-            // Item is entirely inside.
-            if csx >= sx && cex <= ex {
-                // log_debug("%s: %p %u-%u inside %u-%u", __func__, ci, csx, cex, sx, ex);
-                tailq_remove(&raw mut (*cl).items, ci);
-                screen_write_free_citem(ci);
-                if csx == 0 && (*ci).wrapped && !wrapped.is_null() {
-                    *wrapped = true;
-                }
-                continue;
-            }
-
-            // Item under the start.
-            if csx < sx && cex >= sx && cex <= ex {
-                // log_debug("%s: %p %u-%u start %u-%u", __func__, ci, csx, cex, sx, ex);
-                (*ci).used = sx - csx;
-                // log_debug("%s: %p now %u-%u", __func__, ci, (*ci).x, (*ci).x + (*ci).used + 1);
-                continue;
-            }
-
-            // Item covers the end.
-            if cex > ex && csx >= sx && csx <= ex {
-                // log_debug("%s: %p %u-%u end %u-%u", __func__, ci, csx, cex, sx, ex);
-                (*ci).x = ex + 1;
-                (*ci).used = cex - ex;
-                // log_debug("%s: %p now %u-%u", __func__, ci, (*ci).x, (*ci).x + (*ci).used + 1);
-                before = ci;
-                break;
-            }
-
-            // Item must cover both sides.
-            // log_debug("%s: %p %u-%u under %u-%u", __func__, ci, csx, cex, sx, ex);
-            let ci2 = screen_write_get_citem().as_ptr();
-            (*ci2).type_ = (*ci).type_;
-            (*ci2).bg = (*ci).bg;
-            memcpy__(&raw mut (*ci2).gc, &raw mut (*ci).gc);
-            tailq_insert_after(&raw mut (*cl).items, ci, ci2);
-
-            (*ci).used = sx - csx;
-            (*ci2).x = ex + 1;
-            (*ci2).used = cex - ex;
-
-            // log_debug("%s: %p now %u-%u (%p) and %u-%u (%p)", __func__, ci, (*ci).x, (*ci).x + (*ci).used - 1, ci, (*ci2).x, (*ci2).x + (*ci2).used - 1, ci2);
-            before = ci2;
-            break;
+        // Item is entirely after.
+        if csx > ex {
+            return Some(i);
         }
-        before
+
+        // Item is entirely inside.
+        if csx >= sx && cex <= ex {
+            if csx == 0 && ci.wrapped {
+                *wrapped = true;
+            }
+            cl.items.remove(i);
+            continue;
+        }
+
+        // Item under the start.
+        if csx < sx && cex >= sx && cex <= ex {
+            ci.used = sx - csx;
+            i += 1;
+            continue;
+        }
+
+        // Item covers the end.
+        if cex > ex && csx >= sx && csx <= ex {
+            ci.x = ex + 1;
+            ci.used = cex - ex;
+            return Some(i);
+        }
+
+        // Item must cover both sides. The part after is a new item (it does not wrap).
+        let after = screen_write_citem {
+            x: ex + 1,
+            wrapped: false,
+            used: cex - ex,
+            ..*ci
+        };
+        ci.used = sx - csx;
+        cl.items.insert(i + 1, after);
+        return Some(i + 1);
     }
+    None
 }
 
 /// Clear collected lines.
 pub unsafe fn screen_write_collect_clear(ctx: *mut screen_write_ctx, y: u32, n: u32) {
     unsafe {
-        for i in y..(y + n) {
-            let cl = (*(*ctx).s).write_list.add(i as usize);
-            tailq_concat(&raw mut SCREEN_WRITE_CITEM_FREELIST, &raw mut (*cl).items);
+        // SAFETY: nothing else uses the list in this function.
+        for cl in screen_write_lines(ctx)
+            .iter_mut()
+            .skip(y as usize)
+            .take(n as usize)
+        {
+            cl.items.clear();
         }
     }
 }
@@ -2492,29 +2487,26 @@ pub unsafe fn screen_write_collect_clear(ctx: *mut screen_write_ctx, y: u32, n: 
 pub unsafe fn screen_write_collect_scroll(ctx: *mut screen_write_ctx, bg: u32) {
     unsafe {
         let s = (*ctx).s;
-        // log_debug("%s: at %u,%u (region %u-%u)", __func__, (*s).cx, (*s).cy, (*s).rupper, (*s).rlower);
+        let region = (*s).rupper as usize..=(*s).rlower as usize;
+        let item = screen_write_citem {
+            used: screen_size_x(s),
+            type_: screen_write_citem_type::Clear,
+            bg,
+            ..screen_write_citem::default()
+        };
 
-        screen_write_collect_clear(ctx, (*s).rupper, 1);
-        let saved = (*(*(*ctx).s).write_list.add((*s).rupper as usize)).data;
-        for y in (*s).rupper..(*s).rlower {
-            let cl = (*(*ctx).s).write_list.add(y as usize + 1);
-            tailq_concat(
-                &raw mut (*(*(*ctx).s).write_list.add(y as usize)).items,
-                &raw mut (*cl).items,
-            );
-            (*(*(*ctx).s).write_list.add(y as usize)).data = (*cl).data;
+        // The first line of the region goes to the end of it with its data, as the rest go up. A
+        // line that is not in the list is not scrolled.
+        // SAFETY: nothing else uses the list in this function.
+        if let Some(lines) = screen_write_lines(ctx).get_mut(region)
+            && let Some(first) = lines.first_mut()
+        {
+            first.items.clear();
+            lines.rotate_left(1);
+            if let Some(last) = lines.last_mut() {
+                last.items.push(item);
+            }
         }
-        (*(*(*ctx).s).write_list.add((*s).rlower as usize)).data = saved;
-
-        let ci = screen_write_get_citem().as_ptr();
-        (*ci).x = 0;
-        (*ci).used = screen_size_x(s);
-        (*ci).type_ = screen_write_citem_type::Clear;
-        (*ci).bg = bg;
-        tailq_insert_tail(
-            &raw mut (*(*(*ctx).s).write_list.add((*s).rlower as usize)).items,
-            ci,
-        );
     }
 }
 
@@ -2522,14 +2514,9 @@ pub unsafe fn screen_write_collect_scroll(ctx: *mut screen_write_ctx, bg: u32) {
 /// was redrawn instead.
 unsafe fn screen_write_collect_discard(ctx: *mut screen_write_ctx) {
     unsafe {
-        let s = (*ctx).s;
-
-        for y in 0..screen_size_y(s) {
-            let cl = (*s).write_list.add(y as usize);
-            for ci in tailq_foreach(&raw mut (*cl).items).map(NonNull::as_ptr) {
-                tailq_remove(&raw mut (*cl).items, ci);
-                screen_write_free_citem(ci);
-            }
+        // SAFETY: nothing else uses the list in this function.
+        for cl in screen_write_lines(ctx) {
+            cl.items.clear();
         }
         (*ctx).scrolled = 0;
         (*ctx).bg = 8;
@@ -2590,29 +2577,33 @@ unsafe fn screen_write_collect_flush_scrolled(ctx: *mut screen_write_ctx) -> boo
 unsafe fn screen_write_collect_flush_line(ctx: *mut screen_write_ctx, y: u32) -> u32 {
     unsafe {
         let s = (*ctx).s;
-        let cl = (*s).write_list.add(y as usize);
         let mut last = u32::MAX;
         let mut items = 0;
         let mut ttyctx: tty_ctx = zeroed();
 
+        // The items are taken out of the line while they are written, so no reference to the
+        // list is live across tty_write. The data of the line stays where it is (the Vec is not
+        // changed), so the pointer into it stays valid.
         // C finds the ranges also for a line with nothing to write, but without an allocation.
-        if tailq_empty(&raw mut (*cl).items) {
-            return 0;
-        }
+        // SAFETY: the reference does not live past the statement.
+        let (mut collected, data) = match screen_write_lines(ctx).get_mut(y as usize) {
+            Some(cl) if !cl.items.is_empty() => (std::mem::take(&mut cl.items), cl.data.as_ptr()),
+            _ => return 0,
+        };
         let ranges = screen_write_visible_ranges(ctx, 0, y, screen_size_x(s));
-        for ci in tailq_foreach(&raw mut (*cl).items).map(NonNull::as_ptr) {
+        for ci in &collected {
             log_debug!(
                 "collect list: x={} (last {}), y={}, used={}",
-                (*ci).x,
+                ci.x,
                 last,
                 y,
-                (*ci).used
+                ci.used
             );
-            if last != u32::MAX && (*ci).x <= last {
-                panic!("collect list not in order: {} <= {}", (*ci).x, last);
-            } // fatalx("collect list not in order: %u <= %u", (*ci).x, last);
+            if last != u32::MAX && ci.x <= last {
+                panic!("collect list not in order: {} <= {}", ci.x, last);
+            } // fatalx("collect list not in order: %u <= %u", ci.x, last);
 
-            let (c_start, c_end) = ((*ci).x, (*ci).x + (*ci).used);
+            let (c_start, c_end) = (ci.x, ci.x + ci.used);
             for &(rx, rn) in &ranges {
                 let (w_start, w_end) = (c_start.max(rx), c_end.min(rx + rn));
                 if w_end <= w_start {
@@ -2621,19 +2612,19 @@ unsafe fn screen_write_collect_flush_line(ctx: *mut screen_write_ctx, y: u32) ->
                 let w_length = w_end - w_start;
 
                 screen_write_set_cursor(ctx, w_start as i32, y as i32);
-                if (*ci).type_ == screen_write_citem_type::Clear {
+                if ci.type_ == screen_write_citem_type::Clear {
                     screen_write_initctx(ctx, &raw mut ttyctx, 1, 0);
-                    ttyctx.bg = (*ci).bg;
+                    ttyctx.bg = ci.bg;
                     ttyctx.data = tty_ctx_data::N(w_length);
                     tty_write(tty_cmd_clearcharacter, &raw mut ttyctx);
                 } else {
                     screen_write_initctx(ctx, &raw mut ttyctx, 0, 0);
-                    ttyctx.cell = &(*ci).gc;
-                    if (*ci).wrapped && w_start == c_start {
+                    ttyctx.cell = &ci.gc;
+                    if ci.wrapped && w_start == c_start {
                         ttyctx.flags |= tty_ctx_flags::TTY_CTX_WRAPPED;
                     }
                     ttyctx.data = tty_ctx_data::Data {
-                        data: (*cl).data.add(w_start as usize),
+                        data: data.wrapping_add(w_start as usize),
                         size: w_length as usize,
                     };
                     tty_write(tty_cmd_cells, &raw mut ttyctx);
@@ -2643,9 +2634,14 @@ unsafe fn screen_write_collect_flush_line(ctx: *mut screen_write_ctx, y: u32) ->
 
             // An item that is not visible is not kept (C keeps it in the list): the pane is
             // redrawn when a floating pane moves.
-            last = (*ci).x;
-            tailq_remove(&raw mut (*cl).items, ci);
-            screen_write_free_citem(ci);
+            last = ci.x;
+        }
+
+        // The line has no items now. The Vec is put back with its room for the next write.
+        collected.clear();
+        // SAFETY: the reference does not live past the statement.
+        if let Some(cl) = screen_write_lines(ctx).get_mut(y as usize) {
+            cl.items = collected;
         }
         items
     }
@@ -2673,8 +2669,11 @@ pub unsafe fn screen_write_collect_flush(ctx: *mut screen_write_ctx, scroll_only
                 screen_write_should_draw_lines(ctx, (*s).rupper, (*s).rlower + 1 - (*s).rupper);
             }
             for y in 0..screen_size_y(s) {
-                let cl = (*s).write_list.add(y as usize);
-                if !tailq_empty(&raw mut (*cl).items) {
+                // SAFETY: the reference does not live past the statement.
+                let has_items = screen_write_lines(ctx)
+                    .get(y as usize)
+                    .is_some_and(|cl| !cl.items.is_empty());
+                if has_items {
                     screen_write_should_draw_line(ctx, y);
                 }
             }
@@ -2708,33 +2707,35 @@ pub unsafe fn screen_write_collect_flush(ctx: *mut screen_write_ctx, scroll_only
 }
 
 /// Insert an item on current line.
-unsafe fn screen_write_collect_insert(ctx: *mut screen_write_ctx, ci: *mut screen_write_citem) {
+unsafe fn screen_write_collect_insert(ctx: *mut screen_write_ctx, mut ci: screen_write_citem) {
     unsafe {
-        let s = (*ctx).s;
-        let cl = (*s).write_list.add((*s).cy as usize);
+        let cy = (*(*ctx).s).cy;
 
-        let before =
-            screen_write_collect_trim(ctx, (*s).cy, (*ci).x, (*ci).used, &raw mut (*ci).wrapped);
-        if before.is_null() {
-            tailq_insert_tail(&raw mut (*cl).items, ci);
-        } else {
-            tailq_insert_before(before, ci);
+        // SAFETY: nothing else uses the list until the end of the statement.
+        if let Some(cl) = screen_write_lines(ctx).get_mut(cy as usize) {
+            match screen_write_collect_trim(cl, ci.x, ci.used, &mut ci.wrapped) {
+                Some(before) => cl.items.insert(before, ci),
+                None => cl.items.push(ci),
+            }
         }
-        (*ctx).item = screen_write_get_citem().as_ptr();
+        (*ctx).item = screen_write_citem::default();
     }
 }
 
 /// Insert a clear for part of a line.
 unsafe fn screen_write_collect_insert_clear(ctx: *mut screen_write_ctx, px: u32, nx: u32, bg: u32) {
     unsafe {
-        let ci = (*ctx).item;
-
         if nx != 0 {
-            (*ci).x = px;
-            (*ci).used = nx;
-            (*ci).type_ = screen_write_citem_type::Clear;
-            (*ci).bg = bg;
-            screen_write_collect_insert(ctx, ci);
+            screen_write_collect_insert(
+                ctx,
+                screen_write_citem {
+                    x: px,
+                    used: nx,
+                    type_: screen_write_citem_type::Clear,
+                    bg,
+                    ..(*ctx).item
+                },
+            );
         }
     }
 }
@@ -2804,20 +2805,17 @@ unsafe fn screen_write_insert_clears(ctx: *mut screen_write_ctx, px: u32, nx: u3
 pub unsafe fn screen_write_collect_end(ctx: *mut screen_write_ctx) {
     unsafe {
         let s = (*ctx).s;
-        let ci = (*ctx).item;
-        let cl = (*s).write_list.add((*s).cy as usize);
+        let mut ci = (*ctx).item;
         let mut gc: grid_cell = zeroed();
         let mut bx = 0;
         let mut bnx = 0;
 
-        if (*ci).used == 0 {
+        if ci.used == 0 {
             return;
         }
 
-        (*ci).x = (*s).cx;
+        ci.x = (*s).cx;
         screen_write_collect_insert(ctx, ci);
-
-        // log_debug("%s: %u %.*s (at %u,%u)", __func__, (*ci).used, (int)(*ci).used, (*cl).data + (*ci).x, (*s).cx, (*s).cy);
 
         if (*s).cx != 0 {
             let mut xx = (*s).cx;
@@ -2852,26 +2850,26 @@ pub unsafe fn screen_write_collect_end(ctx: *mut screen_write_ctx) {
 
         #[cfg(feature = "sixel")]
         {
-            if crate::image_::image_check_area(&mut (*s).images, (*s).cx, (*s).cy, (*ci).used, 1)
+            if crate::image_::image_check_area(&mut (*s).images, (*s).cx, (*s).cy, ci.used, 1)
                 && !(*ctx).wp.is_null()
             {
                 (*(*ctx).wp).flags |= window_pane_flags::PANE_REDRAW;
             }
         }
 
-        // SAFETY: collect_add wrote `used` bytes at `x` in the data of the line (it has sx bytes),
-        // and nothing changes them while the cells are set.
-        grid_view_set_cells(
-            &mut *screen_grid(s),
-            (*s).cx,
-            (*s).cy,
-            &(*ci).gc,
-            std::slice::from_raw_parts((*cl).data.add((*ci).x as usize), (*ci).used as usize),
-        );
+        // collect_add wrote `used` bytes at `x` in the data of the line (it has sx bytes).
+        // SAFETY: nothing else uses the list until the end of the statement, and the grid is not
+        // in the list.
+        if let Some(bytes) = screen_write_lines(ctx)
+            .get((*s).cy as usize)
+            .and_then(|cl| cl.data.get(ci.x as usize..(ci.x + ci.used) as usize))
+        {
+            grid_view_set_cells(&mut *screen_grid(s), (*s).cx, (*s).cy, &ci.gc, bytes);
+        }
         if bnx != 0 {
             screen_write_insert_clears(ctx, bx, bnx);
         }
-        screen_write_set_cursor(ctx, ((*s).cx + (*ci).used) as i32, -1);
+        screen_write_set_cursor(ctx, ((*s).cx + ci.used) as i32, -1);
 
         let mut xx = (*s).cx;
         while xx < screen_size_x(s) {
@@ -2915,32 +2913,31 @@ pub unsafe fn screen_write_collect_add(ctx: *mut screen_write_ctx, gc: *const gr
             return;
         }
 
-        if (*s).cx > sx - 1 || (*(*ctx).item).used > sx - 1 - (*s).cx {
+        if (*s).cx > sx - 1 || (*ctx).item.used > sx - 1 - (*s).cx {
             screen_write_collect_end(ctx);
         }
-        let ci = (*ctx).item; // may have changed
 
         if (*s).cx > sx - 1 {
             // log_debug!("%s: wrapped at %u,%u", __func__, (*s).cx, (*s).cy);
-            (*ci).wrapped = true;
+            (*ctx).item.wrapped = true;
             screen_write_linefeed(ctx, true, 8);
             screen_write_set_cursor(ctx, 0, -1);
         }
 
-        if (*ci).used == 0 {
-            memcpy__(&raw mut (*ci).gc, gc);
+        if (*ctx).item.used == 0 {
+            (*ctx).item.gc = *gc;
         }
-        if (*(*(*ctx).s).write_list.add((*s).cy as usize))
-            .data
-            .is_null()
-        {
-            (*(*(*ctx).s).write_list.add((*s).cy as usize)).data =
-                xmalloc(screen_size_x((*ctx).s) as usize).as_ptr().cast();
+        let at = ((*s).cx + (*ctx).item.used) as usize;
+        // SAFETY: nothing else uses the list until the end of the statement.
+        if let Some(cl) = screen_write_lines(ctx).get_mut((*s).cy as usize) {
+            if cl.data.is_empty() {
+                cl.data = vec![0; sx as usize];
+            }
+            if let Some(byte) = cl.data.get_mut(at) {
+                *byte = (*gc).data.data[0];
+            }
         }
-        *(*(*(*ctx).s).write_list.add((*s).cy as usize))
-            .data
-            .add(((*s).cx + (*ci).used) as usize) = (*gc).data.data[0];
-        (*ci).used += 1;
+        (*ctx).item.used += 1;
     }
 }
 
