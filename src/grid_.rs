@@ -2600,4 +2600,213 @@ mod tests {
             grid_destroy(src);
         }
     }
+
+    /// The text of line `py` of the grid from `grid_string_cells`. `last` keeps the state of the
+    /// last cell between lines, as capture-pane does.
+    unsafe fn string_cells(
+        gd: *mut grid,
+        py: u32,
+        flags: grid_string_flags,
+        last: &mut *mut grid_cell,
+        s: *mut screen,
+    ) -> Vec<u8> {
+        // SAFETY: the caller gives a valid grid, and a valid screen or null.
+        unsafe {
+            let line = grid_string_cells(gd, 0, py, (*gd).sx, last, flags, s);
+            let out = CStr::from_ptr(line.cast()).to_bytes().to_vec();
+            free_(line);
+            out
+        }
+    }
+
+    /// Set the cell at `px` to the default cell with the character `ch`, changed by `edit`.
+    unsafe fn put(gd: *mut grid, px: u32, py: u32, ch: u8, edit: impl FnOnce(&mut grid_cell)) {
+        // SAFETY: the caller gives a valid grid and a cell inside it.
+        unsafe {
+            let mut gc = GRID_DEFAULT_CELL;
+            utf8_set(&mut gc.data, ch);
+            edit(&mut gc);
+            grid_set_cell(&mut *gd, px, py, &gc);
+        }
+    }
+
+    /// The text of a line has the codes for the changes between its cells: attributes, the
+    /// colours of the foreground, the background and the underline, the reset, and shift out and
+    /// in. The codes can be written as text, and the state of the last cell goes on to the next
+    /// line.
+    #[test]
+    fn string_cells_write_the_codes_between_cells() {
+        // SAFETY: the grid is made and destroyed here; the cells are inside its lines.
+        unsafe {
+            let gd = grid_create(12, 4, 0);
+            let seq = grid_string_flags::GRID_STRING_WITH_SEQUENCES;
+            let esc = seq | grid_string_flags::GRID_STRING_ESCAPE_SEQUENCES;
+            let rgb = COLOUR_FLAG_RGB | 0x102030;
+
+            put(gd, 0, 0, b'a', |_| {});
+            put(gd, 1, 0, b'b', |gc| {
+                gc.attr = grid_attr::GRID_ATTR_BRIGHT | grid_attr::GRID_ATTR_ITALICS;
+                gc.fg = 1;
+            });
+            put(gd, 2, 0, b'c', |gc| {
+                gc.fg = 91;
+                gc.bg = 92;
+            });
+            put(gd, 3, 0, b'd', |gc| {
+                gc.fg = 200 | COLOUR_FLAG_256;
+                gc.bg = rgb;
+            });
+            put(gd, 4, 0, b'e', |gc| {
+                gc.fg = rgb;
+                gc.bg = 3 | COLOUR_FLAG_256;
+                gc.us = 33 | COLOUR_FLAG_256;
+            });
+            put(gd, 5, 0, b'f', |gc| gc.us = rgb);
+            put(gd, 6, 0, b'g', |_| {});
+            put(gd, 7, 0, b'h', |gc| gc.attr = grid_attr::GRID_ATTR_CHARSET);
+            put(gd, 8, 0, b'i', |_| {});
+            let mut last = null_mut();
+            let got = string_cells(gd, 0, seq, &mut last, null_mut());
+            assert_eq!(
+                got,
+                b"a\x1b[1;3m\x1b[31mb\x1b[0m\x1b[91m\x1b[102mc\
+                  \x1b[38;5;200m\x1b[48;2;16;32;48md\
+                  \x1b[38;2;16;32;48m\x1b[48;5;3m\x1b[58;5;33me\
+                  \x1b[39m\x1b[49m\x1b[58;2;16;32;48mf\x1b[0mg\x0eh\x0fi"
+            );
+
+            // Without the flag there are no codes.
+            let got = string_cells(gd, 0, grid_string_flags::empty(), &mut last, null_mut());
+            assert_eq!(got, b"abcdefghi");
+
+            // The codes as text, and a backslash that is doubled.
+            put(gd, 0, 1, b'x', |gc| gc.attr = grid_attr::GRID_ATTR_BRIGHT);
+            put(gd, 1, 1, b'\\', |gc| gc.attr = grid_attr::GRID_ATTR_BRIGHT);
+            put(gd, 2, 1, b'y', |_| {});
+            let got = string_cells(gd, 1, esc, &mut null_mut(), null_mut());
+            assert_eq!(got, b"\\033[1mx\\\\\\033[0my");
+
+            // The state of the last cell goes on to the next call: a cell with the same
+            // attributes as the last one has no code.
+            put(gd, 0, 2, b'p', |gc| gc.attr = grid_attr::GRID_ATTR_BRIGHT);
+            let mut last = null_mut();
+            assert_eq!(string_cells(gd, 2, seq, &mut last, null_mut()), b"\x1b[1mp");
+            assert_eq!(string_cells(gd, 2, seq, &mut last, null_mut()), b"p");
+            grid_destroy(gd);
+        }
+    }
+
+    /// A tab is a tab character, the padding cells after a wide character are not in the text, the
+    /// cells that are not in use are in the text only with the flag for empty cells, and the flag
+    /// for trim cuts the spaces at the end.
+    #[test]
+    fn string_cells_end_where_the_flags_say() {
+        // SAFETY: the grid is made and destroyed here; the cells are inside its lines.
+        unsafe {
+            let gd = grid_create(12, 2, 0);
+            let none = grid_string_flags::empty();
+            let mut last = null_mut();
+
+            let mut tab = GRID_DEFAULT_CELL;
+            grid_set_tab(&mut tab, 4);
+            grid_set_cell(&mut *gd, 0, 0, &tab);
+            for px in 1..4 {
+                grid_set_padding(&mut *gd, px, 0, 8);
+            }
+            put(gd, 4, 0, b'q', |_| {});
+            assert_eq!(string_cells(gd, 0, none, &mut last, null_mut()), b"\tq");
+
+            put(gd, 0, 1, b'a', |_| {});
+            put(gd, 1, 1, b'b', |_| {});
+            put(gd, 2, 1, b' ', |_| {});
+            put(gd, 3, 1, b' ', |_| {});
+            // The line grew to 6 cells when the cells were set: two are not in use.
+            assert_eq!(grid_get_line(&mut *gd, 1).cellsize, 6);
+            let (used, empty) = (none, grid_string_flags::GRID_STRING_EMPTY_CELLS);
+            let trim = grid_string_flags::GRID_STRING_TRIM_SPACES;
+            assert_eq!(string_cells(gd, 1, used, &mut last, null_mut()), b"ab  ");
+            assert_eq!(string_cells(gd, 1, empty, &mut last, null_mut()), b"ab    ");
+            assert_eq!(
+                string_cells(gd, 1, empty | trim, &mut last, null_mut()),
+                b"ab"
+            );
+            assert_eq!(
+                string_cells(gd, 1, used | trim, &mut last, null_mut()),
+                b"ab"
+            );
+            // A line that is not in the grid has no text.
+            assert_eq!(string_cells(gd, 2, used, &mut last, null_mut()), b"");
+            grid_destroy(gd);
+        }
+    }
+
+    /// A hyperlink is opened with its ID and URI before the cell that starts it, and closed before
+    /// the cell with no link, or after the last cell. The text of a line ends with the code of its
+    /// last cell again (the code buffer is not cleared), and a code is cut at 8191 bytes.
+    #[test]
+    fn string_cells_open_and_close_hyperlinks() {
+        // SAFETY: the grid and the set of links are made and freed here; the cells are inside the
+        // lines of the grid. The screen is all zero bytes, which is a screen with no links.
+        unsafe {
+            let gd = grid_create(12, 6, 0);
+            let mut s: screen = zeroed();
+            let hl = hyperlinks_init();
+            s.hyperlinks = Some(hl);
+            let seq = grid_string_flags::GRID_STRING_WITH_SEQUENCES;
+            let a = hyperlinks_put(hl, b"http://a", Some(b"idA"));
+            let b = hyperlinks_put(hl, b"http://b", None);
+
+            // The last cell starts the link: the line ends with its code and the closing code.
+            put(gd, 0, 0, b'x', |_| {});
+            put(gd, 1, 0, b'y', |gc| gc.link = a);
+            let got = string_cells(gd, 0, seq, &mut null_mut(), &raw mut s);
+            assert_eq!(
+                got,
+                b"x\x1b]8;id=idA;http://a\x1b\\y\x1b]8;id=idA;http://a\x1b\\\x1b]8;;\x1b\\"
+            );
+
+            // A link, another link with no ID, then a cell with no link: the link is closed
+            // before it, and there is no code after the last cell.
+            put(gd, 0, 1, b'p', |gc| gc.link = a);
+            put(gd, 1, 1, b'q', |gc| gc.link = b);
+            put(gd, 2, 1, b'r', |_| {});
+            let got = string_cells(gd, 1, seq, &mut null_mut(), &raw mut s);
+            assert_eq!(
+                got,
+                b"\x1b]8;id=idA;http://a\x1b\\p\x1b]8;;http://b\x1b\\q\x1b]8;;\x1b\\r"
+            );
+
+            // The codes as text.
+            let esc = seq | grid_string_flags::GRID_STRING_ESCAPE_SEQUENCES;
+            let got = string_cells(gd, 1, esc, &mut null_mut(), &raw mut s);
+            assert_eq!(
+                got,
+                b"\\033]8;id=idA;http://a\\033\\\\p\\033]8;;http://b\\033\\\\q\
+                  \\033]8;;\\033\\\\r"
+            );
+
+            // The links are not looked for in a screen that is not given.
+            let got = string_cells(gd, 1, seq, &mut null_mut(), null_mut());
+            assert_eq!(got, b"pqr");
+
+            // An ID of 8170 bytes: the code of the cell with its attribute and colour is cut at
+            // 8191 bytes, and so is the closing code that is added to it after the last cell.
+            let long = hyperlinks_put(hl, b"u", Some(&[b'k'; 8170]));
+            put(gd, 0, 2, b'a', |_| {});
+            put(gd, 1, 2, b'b', |gc| {
+                gc.attr = grid_attr::GRID_ATTR_BRIGHT;
+                gc.fg = COLOUR_FLAG_RGB | 0x010203;
+                gc.link = long;
+            });
+            let got = string_cells(gd, 2, seq, &mut null_mut(), &raw mut s);
+            assert_eq!(got.len(), 1 + 8191 + 1 + 8191);
+            assert_eq!(&got[1..4], b"\x1b[1");
+            assert_eq!(got[1 + 8191], b'b');
+            assert_eq!(got[2 + 8191..], got[1..1 + 8191]);
+            assert_eq!(got[1 + 8191 - 3..1 + 8191], *b"kkk");
+
+            hyperlinks_free(hl);
+            grid_destroy(gd);
+        }
+    }
 }
