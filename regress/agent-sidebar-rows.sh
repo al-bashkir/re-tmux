@@ -102,6 +102,33 @@ wait_until "the branch did not change" 'has_row "^  github · other  *│"'
 rm -rf "$H/repo/.git"
 wait_until "no path in place of the branch" 'has_row "^  github · ~/r/s/deep  *│"'
 
+# The icon is a dot by default. With @agents-icons nerd it is a Nerd Font icon of the state: a
+# spinner (working), an exclamation mark in a circle (blocked), a check mark in a circle (done)
+# and an empty circle (idle). The colour of the state stays.
+$TMUX set -g @agents-icons nerd || fail "set failed"
+for pair in working:'\357\204\220' blocked:'\357\201\252' done:'\357\201\230' idle:'\357\204\214'; do
+	icon=$(printf "${pair#*:}")
+	$TMUX set-agent-state -t%0 "${pair%%:*}" || fail "set-agent-state failed"
+	wait_until "no nerd icon for ${pair%%:*}" 'has_row "^$icon Work .* ${pair%%:*}│"'
+done
+has_row "^$icon Personal · claude  *idle│" || fail "no nerd icon for the other agent"
+$TMUX set -g @agents-icons dot || fail "set failed"
+wait_until "the dot is not back" 'has_row "^● Work Project · claude  *idle│"'
+
+# @agents-icon-<state> is a text of at most two cells that replaces the icon of that state. It
+# wins over the preset, and the cells that it takes move the other texts.
+$TMUX set -g @agents-icon-idle x || fail "set failed"
+wait_until "no x for the idle agents" \
+	'has_row "^x Work Project · claude  *idle│" && has_row "^x Personal · claude  *idle│"'
+$TMUX set -g @agents-icons nerd || fail "set failed"
+$TMUX set -g @agents-icon-idle abc || fail "set failed"
+wait_until "no ab for the idle agents" 'has_row "^ab Work Project · claude  *idle│"'
+$TMUX set -g @agents-icon-idle "" || fail "set failed"
+wait_until "the icon of the preset is not back" 'has_row "^$icon Work Project · claude  *idle│"'
+$TMUX set -gu @agents-icon-idle || fail "set failed"
+$TMUX set -gu @agents-icons || fail "set failed"
+wait_until "the dot is not back" 'has_row "^● Work Project · claude  *idle│"'
+
 # A narrow sidebar: 12 columns, 11 cells before the border. The texts are cut with an ellipsis,
 # and no row is wider than the sidebar. The title, two entries of two rows: 5 rows.
 $TMUX set -g @agents-width 12 || fail "set failed"

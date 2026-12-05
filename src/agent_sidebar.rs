@@ -336,6 +336,32 @@ fn state_colour(state: AgentState, option: Option<&[u8]>) -> i32 {
     })
 }
 
+/// The icon of the preset `dot`: it is the same for each state, the colour tells them apart.
+const DOT: &str = "●";
+
+/// The most cells of the icon that a user sets.
+const ICON_CELLS: usize = 2;
+
+/// The icon of a state: the text `own` of the user (the value of `@agents-icon-<state>`) in at
+/// most `ICON_CELLS` cells, else the icon of the preset (the value of `@agents-icons`): `nerd` has
+/// one Nerd Font icon for each state (Font Awesome code points, in Nerd Fonts 2 and 3), any other
+/// value is `dot`.
+fn state_icon(state: AgentState, preset: Option<&[u8]>, own: Option<&[u8]>) -> String {
+    let own = own
+        .map(|text| fit(text, ICON_CELLS).0)
+        .filter(|text| !text.is_empty());
+    own.unwrap_or_else(|| {
+        match (preset, state) {
+            (Some(b"nerd"), AgentState::Working) => "\u{f110}", // nf-fa-spinner
+            (Some(b"nerd"), AgentState::Blocked) => "\u{f06a}", // nf-fa-exclamation_circle
+            (Some(b"nerd"), AgentState::Done) => "\u{f058}",    // nf-fa-check_circle
+            (Some(b"nerd"), AgentState::Idle) => "\u{f10c}",    // nf-fa-circle_o
+            _ => DOT,
+        }
+        .to_string()
+    })
+}
+
 /// The first row: the title.
 fn title_row(cells: usize) -> Row {
     let mut row = RowBuilder::new(cells, false, None);
@@ -350,20 +376,21 @@ const DIM: u16 = grid_attr::GRID_ATTR_DIM.bits();
 /// The state goes on the first row only if the names have at least this many cells with it.
 const MIN_NAME_CELLS: usize = 6;
 
-/// The two rows of an entry in `cells` cells. The first one has the dot, the session in bold, the
+/// The two rows of an entry in `cells` cells. The first one has the icon, the session in bold, the
 /// agent dimmed and the state at the right; the second one has the window and the place (the
 /// branch, or the short path). A text that does not fit is cut with an ellipsis. When the names
-/// would have fewer than `MIN_NAME_CELLS` cells with the state, the state is left out. The dot has
-/// the colour `dot`. Both rows have the `mark` when the entry is the one of the current pane.
+/// would have fewer than `MIN_NAME_CELLS` cells with the state, the state is left out. The icon
+/// has the colour `dot`. Both rows have the `mark` when the entry is the one of the current pane.
 fn entry_rows(
     entry: &Entry,
     cells: usize,
     selected: bool,
+    icon: &str,
     dot: i32,
     mark: Option<Mark>,
 ) -> [Row; 2] {
     let state = entry.state.as_str();
-    let (icon, icon_width) = fit("●".as_bytes(), usize::MAX);
+    let (icon, icon_width) = fit(icon.as_bytes(), usize::MAX);
 
     let mut top = RowBuilder::new(cells, selected, mark);
     top.push(icon.as_bytes(), dot);
@@ -524,18 +551,22 @@ pub unsafe fn agent_sidebar_draw(c: *mut client, top: u32, rows: u32) {
         let first = first_visible(selected, page);
 
         let oo = client_options(&*c);
+        let preset = options_get_user(oo, "@agents-icons");
         let current = current_pane(c);
         let mark = current
             .filter(|pane| entries.iter().any(|entry| entry.pane == *pane))
             .map(|_| current_mark(c));
         let mut lines = vec![title_row(cells)];
         for (i, entry) in entries.iter().enumerate().skip(first).take(page) {
-            let option = options_get_user(oo, &format!("@agents-colour-{}", entry.state.as_str()));
+            let name = entry.state.as_str();
+            let colour = options_get_user(oo, &format!("@agents-colour-{name}"));
+            let own = options_get_user(oo, &format!("@agents-icon-{name}"));
             lines.extend(entry_rows(
                 entry,
                 cells,
                 sidebar.focused && i == selected,
-                state_colour(entry.state, option),
+                &state_icon(entry.state, preset, own),
+                state_colour(entry.state, colour),
                 mark.filter(|_| Some(entry.pane) == current),
             ));
         }
@@ -926,6 +957,7 @@ mod tests {
             entry,
             cells,
             selected,
+            DOT,
             state_colour(entry.state, None),
             None,
         )
@@ -992,7 +1024,7 @@ mod tests {
     #[test]
     fn the_mark_is_on_both_rows_of_the_current_entry_only() {
         let e = entry("claude", AgentState::Idle);
-        let [top, bottom] = entry_rows(&e, 25, false, GREY, Some(MARK));
+        let [top, bottom] = entry_rows(&e, 25, false, DOT, GREY, Some(MARK));
         for row in [&top, &bottom] {
             assert_eq!(text(row).chars().count(), 25);
             assert!(
@@ -1014,7 +1046,7 @@ mod tests {
     #[test]
     fn a_marked_row_keeps_the_bold_session_and_the_dim_agent_and_adds_the_mark() {
         let e = entry("claude", AgentState::Idle);
-        let [top, bottom] = entry_rows(&e, 25, false, GREY, Some(MARK_UNDERSCORE));
+        let [top, bottom] = entry_rows(&e, 25, false, DOT, GREY, Some(MARK_UNDERSCORE));
         let mark = MARK_UNDERSCORE.attr;
         assert_eq!(run(&top, "main").attr, BOLD | mark);
         assert_eq!(run(&top, " · ").attr, mark);
@@ -1025,14 +1057,14 @@ mod tests {
     #[test]
     fn a_dot_of_the_colour_of_the_mark_background_takes_the_foreground_of_the_mark() {
         let e = entry("claude", AgentState::Working);
-        let [top, _] = entry_rows(&e, 25, false, MARK.bg, Some(MARK));
+        let [top, _] = entry_rows(&e, 25, false, DOT, MARK.bg, Some(MARK));
         assert_eq!(top[0].fg, MARK.fg);
     }
 
     #[test]
     fn the_cursor_stays_reverse_on_the_marked_entry() {
         let e = entry("claude", AgentState::Idle);
-        for row in entry_rows(&e, 25, true, GREY, Some(MARK)) {
+        for row in entry_rows(&e, 25, true, DOT, GREY, Some(MARK)) {
             assert!(row.iter().all(|run| run.reverse && run.bg == MARK.bg));
         }
     }
@@ -1147,7 +1179,50 @@ mod tests {
     #[test]
     fn the_dot_has_the_colour_it_is_given() {
         let e = entry("claude", AgentState::Done);
-        assert_eq!(entry_rows(&e, 25, false, 208, None)[0][0].fg, 208);
+        assert_eq!(entry_rows(&e, 25, false, DOT, 208, None)[0][0].fg, 208);
+    }
+
+    #[test]
+    fn the_icon_of_a_state_is_a_dot_or_a_nerd_font_icon_or_the_text_of_the_user() {
+        use AgentState::*;
+        let icons = |preset: Option<&[u8]>| {
+            [Working, Blocked, Done, Idle].map(|state| state_icon(state, preset, None))
+        };
+        assert_eq!(icons(None), [DOT; 4]);
+        assert_eq!(icons(Some(b"dot")), [DOT; 4]);
+        assert_eq!(icons(Some(b"other")), [DOT; 4]);
+        assert_eq!(icons(Some(b"")), [DOT; 4]);
+        assert_eq!(icons(Some(b"Nerd")), [DOT; 4]);
+        assert_eq!(
+            icons(Some(b"nerd")),
+            ["\u{f110}", "\u{f06a}", "\u{f058}", "\u{f10c}"]
+        );
+        // The text of the user replaces the icon of its state, in the cells of two at most.
+        assert_eq!(state_icon(Idle, None, Some(b"x")), "x");
+        assert_eq!(state_icon(Idle, Some(b"nerd"), Some(b"ab")), "ab");
+        assert_eq!(state_icon(Idle, None, Some(b"abc")), "ab");
+        assert_eq!(state_icon(Idle, None, Some(b"a\xffb")), "ab");
+        assert_eq!(state_icon(Done, Some(b"nerd"), Some(b"x")), "x");
+        // Nothing to show: the icon of the preset.
+        assert_eq!(state_icon(Idle, None, Some(b"")), DOT);
+        assert_eq!(
+            state_icon(Idle, Some(b"nerd"), Some(b"\xff\x1b")),
+            "\u{f10c}"
+        );
+    }
+
+    #[test]
+    fn an_icon_of_two_cells_moves_the_text_and_no_row_is_wider_than_the_cells() {
+        let e = entry("claude", AgentState::Done);
+        let [top, _] = entry_rows(&e, 25, false, "ab", GREEN, None);
+        assert_eq!(text(&top), "ab main · claude     done");
+        assert_eq!(top[0].text, "ab");
+        let e = entry_in("Work Project", "opencode", "work", None);
+        for cells in 0..=40 {
+            for row in entry_rows(&e, cells, false, "ab", GREEN, None) {
+                assert_eq!(text(&row).chars().count(), cells, "{cells}: {row:?}");
+            }
+        }
     }
 
     #[test]
