@@ -2295,7 +2295,7 @@ pub unsafe fn window_pane_search(
         for j in 0..screen_size_y(s) {
             i = j;
 
-            let mut line = grid_view_string_cells(screen_grid(s), 0, i, screen_size_x(s));
+            let mut line = grid_view_string_cells(&*screen_grid(s), 0, i, screen_size_x(s));
             // The line is a C string: it ends at its first NUL byte. As C, the white space at its
             // end is cut.
             line.truncate(line.iter().position(|&c| c == 0).unwrap_or(line.len()));

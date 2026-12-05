@@ -20,7 +20,6 @@ unsafe fn window_set_fill_cell(w: *mut window, inside: bool, gc: *mut grid_cell)
     unsafe {
         let mut s = MaybeUninit::<screen>::uninit();
         let mut ctx = MaybeUninit::<screen_write_ctx>::uninit();
-        let mut new_gc = MaybeUninit::<grid_cell>::uninit();
 
         memcpy__(gc, &raw const GRID_DEFAULT_CELL);
         (*gc).attr |= grid_attr::GRID_ATTR_CHARSET;
@@ -53,9 +52,9 @@ unsafe fn window_set_fill_cell(w: *mut window, inside: bool, gc: *mut grid_cell)
         screen_write_stop(ctx.as_mut_ptr());
         free_(expanded);
 
-        grid_view_get_cell(screen_grid(s.as_ptr()), 0, 0, new_gc.as_mut_ptr());
-        if (*new_gc.as_ptr()).data.width == 1 {
-            memcpy__(gc, new_gc.as_ptr());
+        let new_gc = grid_view_get_cell(&*screen_grid(s.as_ptr()), 0, 0);
+        if new_gc.data.width == 1 {
+            memcpy__(gc, &raw const new_gc);
         }
         screen_free(s.as_mut_ptr());
     }

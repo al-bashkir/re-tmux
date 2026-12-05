@@ -218,7 +218,7 @@ pub unsafe fn tty_draw_line(
             // it.
             let mut cx = 0;
             for i in px..px + nx {
-                grid_view_get_cell(gd, i, py, &raw mut gc);
+                gc = grid_view_get_cell(&*gd, i, py);
                 if !gc.flags.intersects(grid_flag::PADDING) {
                     break;
                 }
@@ -228,7 +228,7 @@ pub unsafe fn tty_draw_line(
                 // Find the previous cell for the background colour.
                 let mut i = px + 1;
                 while i > 0 {
-                    grid_view_get_cell(gd, i - 1, py, &raw mut gc);
+                    gc = grid_view_get_cell(&*gd, i - 1, py);
                     if !gc.flags.intersects(grid_flag::PADDING) {
                         break;
                     }
@@ -302,7 +302,7 @@ pub unsafe fn tty_draw_line(
                         gcp = &raw const GRID_DEFAULT_CELL;
                     } else {
                         // Get the current cell.
-                        grid_view_get_cell(gd, px + i, py, &raw mut gc);
+                        gc = grid_view_get_cell(&*gd, px + i, py);
 
                         // Work out empty cells.
                         empty = tty_draw_line_get_empty(&raw const gc, last.bg, nx - i);

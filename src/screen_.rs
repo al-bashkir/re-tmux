@@ -498,7 +498,7 @@ unsafe fn screen_resize_y(s: *mut screen, sy: u32, eat_empty: i32, cy: *mut u32)
                     if available > needed {
                         available = needed;
                     }
-                    grid_view_delete_lines(gd, oldy - available, available, 8);
+                    grid_view_delete_lines(&mut *gd, oldy - available, available, 8);
                 }
                 needed -= available;
             }
@@ -514,7 +514,7 @@ unsafe fn screen_resize_y(s: *mut screen, sy: u32, eat_empty: i32, cy: *mut u32)
                 if available > needed {
                     available = needed;
                 }
-                grid_view_delete_lines(gd, 0, available, 8);
+                grid_view_delete_lines(&mut *gd, 0, available, 8);
                 *cy -= available;
             }
         }
@@ -827,7 +827,7 @@ pub unsafe fn screen_alternate_on(s: *mut screen, gc: *mut grid_cell, cursor: i3
             }
         }
 
-        grid_view_clear(screen_grid(s), 0, 0, sx, sy, 8);
+        grid_view_clear(&mut *screen_grid(s), 0, 0, sx, sy, 8);
 
         (*s).saved_flags = (*screen_grid(s)).flags;
         (*screen_grid(s)).flags &= !GRID_HISTORY;

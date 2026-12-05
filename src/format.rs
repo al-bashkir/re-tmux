@@ -1301,18 +1301,16 @@ pub unsafe fn format_cb_cursor_character(ft: *mut format_tree) -> format_table_t
         if wp.is_null() {
             return format_table_type::None;
         }
-        let mut gc = MaybeUninit::<grid_cell>::uninit();
-        grid_view_get_cell(
-            screen_grid(&raw mut (*wp).base),
+        let gc = grid_view_get_cell(
+            &*screen_grid(&raw mut (*wp).base),
             (*wp).base.cx,
             (*wp).base.cy,
-            gc.as_mut_ptr(),
         );
-        if !(*gc.as_ptr()).flags.intersects(grid_flag::PADDING) {
+        if !gc.flags.intersects(grid_flag::PADDING) {
             format!(
                 "{1:0$}",
-                (*gc.as_ptr()).data.size as usize,
-                _s((&raw const (*gc.as_ptr()).data.data).cast::<u8>())
+                gc.data.size as usize,
+                _s((&raw const gc.data.data).cast::<u8>())
             )
             .into()
         } else {
