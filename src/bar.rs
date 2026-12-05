@@ -538,14 +538,20 @@ fn push_block(out: &mut Vec<u8>, block: &Block) {
 
 /// The background of a segment as text, or None for a word without one (the sides, `fill`).
 fn word_bg<'a>(input: &'a BarInput, word: BarWord, block: Option<&'a Block>) -> Option<&'a [u8]> {
-    match word {
-        BarWord::Sessions => Some(&input.sessions.style.bg),
-        BarWord::Windows => Some(&input.windows.style.bg),
-        BarWord::Panes => Some(&input.panes.style.bg),
-        BarWord::StatusLeft | BarWord::StatusRight | BarWord::Fill => None,
+    let bg: &[u8] = match word {
+        BarWord::Sessions => &input.sessions.style.bg,
+        BarWord::Windows => &input.windows.style.bg,
+        BarWord::Panes => &input.panes.style.bg,
+        BarWord::StatusLeft | BarWord::StatusRight | BarWord::Fill => return None,
         // A data word: the background of its block.
-        _ => block.map(|b| b.style.bg.as_slice()),
-    }
+        _ => &block?.style.bg,
+    };
+    // A style with no background is drawn on the bar, so it joins with the bar's background.
+    Some(if bg == b"default" {
+        &input.style.bg
+    } else {
+        bg
+    })
 }
 
 /// `over` on `base`: the colours of `over` that are not the default and the attributes of both.
@@ -1179,6 +1185,25 @@ mod tests {
         // The same without blocks at all.
         let line = bar_line(&powerline(b"sessions battery"));
         assert_eq!(line, bar_line(&powerline(b"sessions")));
+    }
+
+    #[test]
+    fn a_block_with_no_bg_joins_with_the_bar_bg() {
+        // uptime has the style `default`: it is drawn on the bar, so its joins use the bar bg.
+        let mut data = powerline(b"battery uptime cpu-usage");
+        data.blocks = vec![
+            block(BarWord::Battery, " B ", PINK),
+            block(BarWord::Uptime, " U ", "default"),
+            block(BarWord::CpuUsage, " C ", ORANGE),
+        ];
+        let line = bar_line(&data);
+        for join in [
+            format!("#[fg=##ff79c6#,bg=##44475a]{GL}"),
+            format!("#[fg=##44475a#,bg=##ffb86c]{GL}"),
+        ] {
+            assert_eq!(count(&line, &join), 1, "{join}");
+        }
+        assert_eq!(count(&line, "default#,") + count(&line, "=default]"), 0);
     }
 
     #[test]
