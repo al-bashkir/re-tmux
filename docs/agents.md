@@ -88,6 +88,27 @@ The icons have the tmux theme colours `themeyellow` (working), `themered`
 `@agents-colour-working`, `-blocked`, `-done` and `-idle` change them. The
 border of the sidebar has the colours of `pane-border-style`.
 
+The session, the window and the branch have colours too. Each one has an
+option, and its value is a style, as for `message-style`:
+
+- `@agents-session-style` is the style of the session name. The default is
+  `bold,fg=themeblue`.
+- `@agents-window-style` is the style of the window name. The default is
+  `fg=themecyan`.
+- `@agents-branch-style` is the style of the git branch. It is also the style
+  of the short path that shows when the directory has no branch. The default is
+  `fg=thememagenta`.
+
+A style can have colours and attributes, for example `fg=#bd93f9,italics`. The
+value `default` gives plain text. A value that is not a style also gives plain
+text. When you unset the option (`set -gu`), the default is back. The agent
+name stays dim, and the state word and the icon keep their colours.
+
+On the row of the current agent (see below), the mark has the background. A
+text keeps its own foreground, unless that is the default one or the same as
+the mark background: then it takes the foreground of the mark. The attributes
+of the style and of the mark are both used.
+
 The agent of the pane that you are in has a mark, as in herdr: its rows take
 the colours of `message-style` (the colours that your theme gives to
 messages), or of `@agents-current-style` if you set it (a style, for example
@@ -216,6 +237,7 @@ set -g @agents-names 'my-agent'         # more program names of agents
 set -g @agents-notify system            # notify-send from the server
 set -g @agents-current-style 'bg=#6272a4,fg=#f8f8f2'  # the mark of the current agent
 set -g @agents-colour-done brightgreen  # also -working, -blocked, -idle
+set -g @agents-branch-style 'fg=#bd93f9'  # also @agents-session-style, @agents-window-style
 set -g window-status-format '#I:#W#{?window_agent_state, [#{window_agent_state}],}'
 bind N next-agent
 bind P previous-agent
