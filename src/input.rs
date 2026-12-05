@@ -2709,9 +2709,11 @@ unsafe fn input_dcs_dispatch(ictx: *mut input_ctx) -> i32 {
                     return 0;
                 }
                 let p2 = input_get(ictx, 1, 0, 0).max(0) as u32;
-                if let Some(si) = NonNull::new(sixel_parse(buf, len, p2, (*w).xpixel, (*w).ypixel))
-                {
-                    screen_write_sixelimage(sctx, si.as_ptr(), (*ictx).cell.cell.bg as _);
+                // SAFETY: input_buf holds len bytes (adapter for sixel_parse: the end of the
+                // slice reads as the NUL that follows input_buf).
+                let data = std::slice::from_raw_parts(buf, len);
+                if let Some(si) = sixel_parse(data, p2, (*w).xpixel, (*w).ypixel) {
+                    screen_write_sixelimage(sctx, Box::into_raw(si), (*ictx).cell.cell.bg as _);
                 }
             }
         }
