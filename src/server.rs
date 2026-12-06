@@ -338,6 +338,9 @@ pub unsafe fn server_loop() -> i32 {
             return 0;
         }
 
+        // The last session is closed (no signal): the saved state must not bring it back.
+        persist_exit_empty();
+
         1
     }
 }
@@ -479,6 +482,8 @@ unsafe fn server_signal(sig: i32) {
         log_debug!("{}: {}", "server_signal", _s(strsignal(sig).cast::<u8>()));
         match sig {
             libc::SIGINT | libc::SIGTERM => {
+                // First: the sessions that server_send_exit closes must not be saved as closed.
+                persist_stop();
                 SERVER_EXIT = 1;
                 server_send_exit();
             }
