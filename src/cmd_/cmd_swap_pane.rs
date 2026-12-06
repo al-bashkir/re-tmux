@@ -193,11 +193,11 @@ unsafe fn cmd_swap_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
                 window_pane_stack_remove(dst_w, dst_wp);
                 colour_palette_from_option(Some(&mut (*src_wp).palette), (*src_wp).options_ptr());
                 colour_palette_from_option(Some(&mut (*dst_wp).palette), (*dst_wp).options_ptr());
-                layout_fix_panes(src_w, null_mut());
+                layout_fix_panes(window_id_of(src_w), None);
                 redraw_invalidate_scene(src_w);
                 server_redraw_window(src_w);
             }
-            layout_fix_panes(dst_w, null_mut());
+            layout_fix_panes(window_id_of(dst_w), None);
             redraw_invalidate_scene(dst_w);
             server_redraw_window(dst_w);
             if src_w != dst_w {

@@ -87,20 +87,20 @@ unsafe fn cmd_select_layout_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
                 }
 
                 oldlayout = (*w).old_layout;
-                (*w).old_layout = layout_dump(w, (*w).layout_root, layout_client_flags(c))
+                (*w).old_layout = layout_dump(window_id_of(w), true, layout_client_flags(c))
                     .map_or_default(|s| CString::new(s).unwrap().into_raw().cast());
 
                 if next || previous {
                     if next {
-                        layout_set_next(w);
+                        layout_set_next(window_id_of(w));
                     } else {
-                        layout_set_previous(w);
+                        layout_set_previous(window_id_of(w));
                     }
                     break 'changed;
                 }
 
                 if args_has(args, 'E') {
-                    layout_spread_out(wp);
+                    layout_spread_out(pane_id_of(wp));
                     break 'changed;
                 }
 
@@ -119,14 +119,14 @@ unsafe fn cmd_select_layout_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
                         layout_set_lookup(layoutname)
                     };
                     if layout != -1 {
-                        layout_set_select(w, layout as u32);
+                        layout_set_select(window_id_of(w), layout as u32);
                         break 'changed;
                     }
                 }
 
                 if !layoutname.is_null() {
                     let mut cause = null_mut();
-                    if layout_parse(w, layoutname, &raw mut cause) == -1 {
+                    if layout_parse(window_id_of(w), layoutname, &raw mut cause) == -1 {
                         cmdq_error!(item, "{}: {}", _s(cause), _s(layoutname));
                         free_(cause);
                         break 'error;

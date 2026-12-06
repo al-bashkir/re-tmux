@@ -47,7 +47,7 @@ pub unsafe fn resize_window(w: *mut window, mut sx: u32, mut sy: u32, xpixel: i3
         }
 
         // Resize the layout first.
-        layout_resize(w, sx, sy);
+        layout_resize(window_id_of(w), sx, sy);
 
         // Resize the window, it can be no smaller than the layout.
         if sx < (*(*w).layout_root).g.sx {

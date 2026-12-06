@@ -113,7 +113,28 @@ pub unsafe fn layout_client_flags(c: *mut client) -> i32 {
 /// Dump layout as a string. None if there is nothing to dump or the layout cannot be written in
 /// the JSON format; the version 1 format gives "0000," then (an empty string makes old iTerm2
 /// versions crash).
-pub unsafe fn layout_dump(_w: *mut window, lcroot: *mut layout_cell, flags: i32) -> Option<String> {
+///
+/// The layout is the whole layout of the window, with the cells that a zoom saved (`visible`
+/// false), or the layout that is drawn now (`visible` true).
+pub fn layout_dump(w: WindowId, visible: bool, flags: i32) -> Option<String> {
+    assert_no_scope("layout_dump");
+    let w = window_ptr_any(w);
+    if w.is_null() {
+        return None;
+    }
+    // SAFETY: the table gives the pointer of a window, and the cells of its layout are valid.
+    unsafe {
+        let lcroot = if visible || (*w).saved_layout_root.is_null() {
+            (*w).layout_root
+        } else {
+            (*w).saved_layout_root
+        };
+        layout_dump_cell(lcroot, flags)
+    }
+}
+
+/// Dump the layout that starts at a cell.
+unsafe fn layout_dump_cell(lcroot: *mut layout_cell, flags: i32) -> Option<String> {
     unsafe {
         let old_format = flags & LAYOUT_CUSTOM_OLD_FORMAT != 0;
 
@@ -409,7 +430,17 @@ pub unsafe fn layout_check(lc: *mut layout_cell) -> bool {
 }
 
 /// Parse a layout string and arrange window as layout.
-pub unsafe fn layout_parse(w: *mut window, input: *const u8, cause: *mut *mut u8) -> i32 {
+///
+/// # Safety
+/// `input` is a valid C string and `cause` is valid for a write.
+pub unsafe fn layout_parse(w: WindowId, input: *const u8, cause: *mut *mut u8) -> i32 {
+    assert_no_scope("layout_parse");
+    let w = window_ptr_any(w);
+    if w.is_null() {
+        // SAFETY: the caller gives a valid `cause`.
+        unsafe { *cause = xstrdup_(c"no such window").as_ptr() };
+        return -1;
+    }
     unsafe {
         let mut pctx = LayoutParseCtx::new();
         // The root once it is taken from the parse context; it is freed here if the layout is refused.
@@ -534,8 +565,8 @@ unsafe fn layout_parse_apply(
         layout_assign(w, pctx);
 
         // Update pane attributes.
-        layout_fix_offsets(w);
-        layout_fix_panes(w, null_mut());
+        layout_fix_offsets(window_id_of(w));
+        layout_fix_panes(window_id_of(w), None);
         if pctx.version > 1 {
             layout_parse_apply_ctx(w, pctx);
         }

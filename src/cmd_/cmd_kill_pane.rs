@@ -70,7 +70,7 @@ unsafe fn cmd_kill_pane_all(item: *mut cmdq_item, filter: *const u8) -> cmd_retv
                 continue;
             }
             server_client_remove_pane(loopwp);
-            layout_close_pane(loopwp);
+            layout_close_pane(pane_id_of(loopwp));
             window_remove_pane((*wl).window, loopwp);
         }
         server_redraw_window((*wl).window);

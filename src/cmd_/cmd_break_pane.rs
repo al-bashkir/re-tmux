@@ -56,12 +56,12 @@ unsafe fn cmd_break_pane_float(
             return cmd_retval::CMD_RETURN_ERROR;
         }
 
-        if layout_floating_args_parse(item, args, lines, w, fg, &raw mut cause) != 0 {
+        if layout_floating_args_parse(item, args, lines, window_id_of(w), fg, &raw mut cause) != 0 {
             cmdq_error!(item, "failed to float pane: {}", _s(cause));
             free_(cause);
             return cmd_retval::CMD_RETURN_ERROR;
         }
-        layout_remove_tile(w, lc);
+        layout_remove_tile(window_id_of(w), lc);
         layout_set_size(lc, (*fg).sx, (*fg).sy, (*fg).xoff, (*fg).yoff);
 
         (*lc).flags |= LAYOUT_CELL_FLOATING;
@@ -70,8 +70,8 @@ unsafe fn cmd_break_pane_float(
         if !args_has(args, 'd') {
             window_set_active_pane(w, wp, 1);
         }
-        layout_fix_offsets(w);
-        layout_fix_panes(w, null_mut());
+        layout_fix_offsets(window_id_of(w));
+        layout_fix_panes(window_id_of(w), None);
         events_fire_window("window-layout-changed", window_id_of(w));
         server_redraw_window(w);
 
@@ -164,7 +164,7 @@ pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
         window_pane_list_remove(w, PaneList::ZIndex, wp);
         server_client_remove_pane(wp);
         window_lost_pane_after_remove(w, wp, Some(stale));
-        layout_close_pane(wp);
+        layout_close_pane(pane_id_of(wp));
 
         w = window_create((*w).sx, (*w).sy, (*w).xpixel, (*w).ypixel);
         window_pane_link_window(wp, w);
@@ -197,7 +197,7 @@ pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
 
         // After session_attach: layout_init resizes the pane and its mode (customize-mode) needs
         // the window in a session to rebuild.
-        layout_init(w, wp);
+        layout_init(window_id_of(w), pane_id_of(wp));
         (*wp).flags |= window_pane_flags::PANE_CHANGED;
         colour_palette_from_option(Some(&mut (*wp).palette), (*wp).options_ptr());
 

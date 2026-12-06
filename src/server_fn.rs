@@ -223,7 +223,7 @@ pub unsafe fn server_kill_pane(wp: *mut window_pane) {
                     .intersects(window_pane_flags::PANE_FLOATOVERZOOM),
             );
             server_client_remove_pane(wp);
-            layout_close_pane(wp);
+            layout_close_pane(pane_id_of(wp));
             window_remove_pane(w, wp);
             window_pop_zoom(w);
             server_redraw_window(w);
@@ -453,7 +453,7 @@ pub unsafe fn server_destroy_pane(wp: *mut window_pane, notify: i32) {
                 .intersects(window_pane_flags::PANE_FLOATOVERZOOM),
         );
         server_client_remove_pane(wp);
-        layout_close_pane(wp);
+        layout_close_pane(pane_id_of(wp));
         window_remove_pane(w, wp);
 
         if window_panes_empty(w) {

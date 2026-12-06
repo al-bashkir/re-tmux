@@ -1929,7 +1929,7 @@ pub unsafe fn options_push_changes(name: &str) {
                 (*w.as_ptr()).sb_pos =
                     options_get_number_((*w.as_ptr()).options_ptr(), "pane-scrollbars-position")
                         as i32;
-                layout_fix_panes(w.as_ptr(), null_mut());
+                layout_fix_panes(window_id_of(w.as_ptr()), None);
             }
         }
 
@@ -1947,7 +1947,7 @@ pub unsafe fn options_push_changes(name: &str) {
                 );
             }
             for w in all_windows() {
-                layout_fix_panes(w.as_ptr(), null_mut());
+                layout_fix_panes(window_id_of(w.as_ptr()), None);
             }
         }
 

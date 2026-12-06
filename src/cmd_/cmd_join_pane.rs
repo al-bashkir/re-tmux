@@ -187,7 +187,7 @@ unsafe fn cmd_join_pane_place(
         if xoff != (*lc).g.xoff || yoff != (*lc).g.yoff {
             (*lc).g.xoff = xoff;
             (*lc).g.yoff = yoff;
-            layout_fix_panes(w, null_mut());
+            layout_fix_panes(window_id_of(w), None);
         }
         redraw_invalidate_scene(w);
         events_fire_window("window-layout-changed", window_id_of(w));
@@ -281,7 +281,7 @@ unsafe fn cmd_join_pane_move(
         if xoff != (*lc).g.xoff || yoff != (*lc).g.yoff {
             (*lc).g.xoff = xoff;
             (*lc).g.yoff = yoff;
-            layout_fix_panes(w, null_mut());
+            layout_fix_panes(window_id_of(w), None);
             events_fire_window("window-layout-changed", window_id_of(w));
             server_redraw_window(w);
         }
@@ -344,7 +344,7 @@ unsafe fn cmd_join_pane_mouse_move(c: *mut client, m: *mut mouse_event) {
         if x != lx || y != ly {
             (*lc).g.xoff = (i64::from((*lc).g.xoff) + (x - lx)).clamp(0, i64::from((*w).sx)) as i32;
             (*lc).g.yoff = (i64::from((*lc).g.yoff) + (y - ly)).clamp(0, i64::from((*w).sy)) as i32;
-            layout_fix_panes(w, null_mut());
+            layout_fix_panes(window_id_of(w), None);
             server_redraw_window(w);
             server_redraw_window_borders(w);
         }
@@ -417,7 +417,7 @@ unsafe fn cmd_join_pane_tile(
 
         (*lc).fg = (*lc).g;
 
-        if layout_insert_tile(w, lc) != 0 {
+        if layout_insert_tile(window_id_of(w), lc) != 0 {
             cmdq_error!(item, "no space for a new pane");
             return cmd_retval::CMD_RETURN_ERROR;
         }
@@ -428,8 +428,8 @@ unsafe fn cmd_join_pane_tile(
         if !args_has(args, 'd') {
             window_set_active_pane(w, wp, 1);
         }
-        layout_fix_offsets(w);
-        layout_fix_panes(w, null_mut());
+        layout_fix_offsets(window_id_of(w));
+        layout_fix_panes(window_id_of(w), None);
         redraw_invalidate_scene(w);
         events_fire_window("window-layout-changed", window_id_of(w));
         server_redraw_window(w);
@@ -506,15 +506,21 @@ unsafe fn cmd_join_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
             flags |= SPAWN_FULLSIZE;
         }
 
-        let lc: *mut layout_cell =
-            layout_get_tiled_cell(item, args, dst_w, dst_wp, flags, &raw mut cause);
+        let lc: *mut layout_cell = layout_get_tiled_cell(
+            item,
+            args,
+            window_id_of(dst_w),
+            pane_id_of(dst_wp),
+            flags,
+            &raw mut cause,
+        );
         if lc.is_null() {
             cmdq_error!(item, "size or position {}", _s(cause));
             free_(cause);
             return cmd_retval::CMD_RETURN_ERROR;
         }
 
-        layout_close_pane(src_wp);
+        layout_close_pane(pane_id_of(src_wp));
 
         server_client_remove_pane(src_wp);
         if src_w != dst_w {
@@ -536,7 +542,7 @@ unsafe fn cmd_join_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
             window_pane_list_insert(dst_w, PaneList::Panes, src_wp, pos);
             window_pane_list_insert(dst_w, PaneList::ZIndex, src_wp, pos);
         }
-        layout_assign_pane(lc, src_wp, 0);
+        layout_assign_pane(lc, pane_id_of(src_wp), 0);
         redraw_invalidate_scene(dst_w);
         colour_palette_from_option(Some(&mut (*src_wp).palette), (*src_wp).options_ptr());
 

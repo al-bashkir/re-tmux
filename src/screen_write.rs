@@ -3686,7 +3686,7 @@ pub unsafe fn screen_write_alternateon(
             if event_initialized(&raw mut (*wp).resize_timer) != 0 {
                 evtimer_del(&raw mut (*wp).resize_timer);
             }
-            layout_fix_panes((*wp).window, null_mut());
+            layout_fix_panes(window_id_of((*wp).window), None);
             if pending || !tailq_empty(&raw mut (*wp).resize_queue) {
                 window_pane_send_resize(wp, (*wp).sx, (*wp).sy);
                 window_pane_clear_resizes(wp, null_mut());
@@ -3721,7 +3721,7 @@ pub unsafe fn screen_write_alternateoff(
             return;
         }
         if !wp.is_null() {
-            layout_fix_panes((*wp).window, null_mut());
+            layout_fix_panes(window_id_of((*wp).window), None);
             server_redraw_window_borders((*wp).window);
         }
 

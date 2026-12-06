@@ -148,7 +148,7 @@ unsafe fn cmd_split_window_fail(
         if !new_wp.is_null() {
             server_client_remove_pane(new_wp);
             // A floating cell is in the root layout too.
-            layout_close_pane(new_wp);
+            layout_close_pane(pane_id_of(new_wp));
             window_remove_pane((*wp).window, new_wp);
         }
         if restore_zoom || !flags.intersects(spawn_flags::SPAWN_FLOATING) {
@@ -266,9 +266,24 @@ unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         };
 
         let lc = if flags.intersects(spawn_flags::SPAWN_FLOATING) {
-            layout_get_floating_cell(item, args, lines, w, wp, flags, &raw mut cause)
+            layout_get_floating_cell(
+                item,
+                args,
+                lines,
+                window_id_of(w),
+                pane_id_of(wp),
+                flags,
+                &raw mut cause,
+            )
         } else {
-            layout_get_tiled_cell(item, args, w, wp, flags, &raw mut cause)
+            layout_get_tiled_cell(
+                item,
+                args,
+                window_id_of(w),
+                pane_id_of(wp),
+                flags,
+                &raw mut cause,
+            )
         };
         if lc.is_null() {
             cmdq_error!(item, "{}", _s(cause));
@@ -439,7 +454,7 @@ unsafe fn cmd_split_window_mouse_resize(c: *mut client, m: *mut mouse_event) {
         let yoff = yoff.clamp(0, i64::from((*w).sy)) as i32;
 
         layout_set_size(lc, sx, sy, xoff, yoff);
-        layout_fix_panes(w, null_mut());
+        layout_fix_panes(window_id_of(w), None);
         server_redraw_window(w);
         server_redraw_window_borders(w);
     }

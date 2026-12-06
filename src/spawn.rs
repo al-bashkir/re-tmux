@@ -150,7 +150,7 @@ pub unsafe fn spawn_window(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut 
             (*sc).wp0 = window_respawn_first_pane(w);
             window_pane_resize((*sc).wp0, (*w).sx, (*w).sy);
 
-            layout_init(w, (*sc).wp0);
+            layout_init(window_id_of(w), pane_id_of((*sc).wp0));
             window_link_active(w, null_mut());
             window_set_active_pane(w, (*sc).wp0, 0);
         }
@@ -376,13 +376,13 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
             } else {
                 if (*sc).lc.is_null() {
                     new_wp = window_add_pane(w, null_mut(), hlimit, (*sc).flags);
-                    layout_init(w, new_wp);
+                    layout_init(window_id_of(w), pane_id_of(new_wp));
                 } else {
                     new_wp = window_add_pane(w, (*sc).wp0, hlimit, (*sc).flags);
                     if (*sc).flags.intersects(SPAWN_ZOOM) {
-                        layout_assign_pane((*sc).lc, new_wp, 1);
+                        layout_assign_pane((*sc).lc, pane_id_of(new_wp), 1);
                     } else {
-                        layout_assign_pane((*sc).lc, new_wp, 0);
+                        layout_assign_pane((*sc).lc, pane_id_of(new_wp), 0);
                     }
                 }
 
@@ -562,7 +562,7 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
                 (*new_wp).fd = -1;
                 if !(*sc).flags.intersects(SPAWN_RESPAWN) {
                     server_client_remove_pane(new_wp);
-                    layout_close_pane(new_wp);
+                    layout_close_pane(pane_id_of(new_wp));
                     window_remove_pane(w, new_wp);
                 }
                 sigprocmask(SIG_SETMASK, &raw mut oldset, null_mut());
@@ -903,7 +903,7 @@ pub unsafe fn spawn_editor(
             xoff: px as i32,
             yoff: py as i32,
         };
-        let lc = layout_floating_pane(w, null_mut(), &raw mut lg);
+        let lc = layout_floating_pane(window_id_of(w), None, &raw mut lg);
         if lc.is_null() {
             window_pop_zoom(w);
             spawn_editor_free(es);

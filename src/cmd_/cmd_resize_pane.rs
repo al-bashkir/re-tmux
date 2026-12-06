@@ -88,7 +88,7 @@ unsafe fn cmd_resize_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
             }
             if window_pane_is_floating(wp) {
                 if layout_resize_floating_pane_to(
-                    wp,
+                    pane_id_of(wp),
                     layout_type::LAYOUT_LEFTRIGHT,
                     x as u32,
                     &raw mut cause,
@@ -99,7 +99,7 @@ unsafe fn cmd_resize_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
                     return cmd_retval::CMD_RETURN_ERROR;
                 }
             } else {
-                layout_resize_pane_to(wp, layout_type::LAYOUT_LEFTRIGHT, x as u32);
+                layout_resize_pane_to(pane_id_of(wp), layout_type::LAYOUT_LEFTRIGHT, x as u32);
             }
         }
         if args_has(args, 'y') {
@@ -138,7 +138,7 @@ unsafe fn cmd_resize_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
             }
             if window_pane_is_floating(wp) {
                 if layout_resize_floating_pane_to(
-                    wp,
+                    pane_id_of(wp),
                     layout_type::LAYOUT_TOPBOTTOM,
                     y as u32,
                     &raw mut cause,
@@ -149,7 +149,7 @@ unsafe fn cmd_resize_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
                     return cmd_retval::CMD_RETURN_ERROR;
                 }
             } else {
-                layout_resize_pane_to(wp, layout_type::LAYOUT_TOPBOTTOM, y as u32);
+                layout_resize_pane_to(pane_id_of(wp), layout_type::LAYOUT_TOPBOTTOM, y as u32);
             }
         }
 
@@ -184,7 +184,14 @@ unsafe fn cmd_resize_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
             if window_pane_is_floating(wp) {
                 let opposite = flag == b'L' || flag == b'U';
 
-                if layout_resize_floating_pane(wp, type_, adjust, opposite, &raw mut cause) != 0 {
+                if layout_resize_floating_pane(
+                    pane_id_of(wp),
+                    type_,
+                    adjust,
+                    opposite,
+                    &raw mut cause,
+                ) != 0
+                {
                     cmdq_error!(item, "adjustment {}", _s(cause));
                     free_(cause);
                     return cmd_retval::CMD_RETURN_ERROR;
@@ -194,14 +201,14 @@ unsafe fn cmd_resize_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
                     // C negates an int that can be INT_MIN.
                     adjust = adjust.wrapping_neg();
                 }
-                layout_resize_pane(wp, type_, adjust, 1);
+                layout_resize_pane(pane_id_of(wp), type_, adjust, 1);
             }
         }
 
         if !(*lc).parent.is_null() {
-            layout_fix_offsets(w);
+            layout_fix_offsets(window_id_of(w));
         }
-        layout_fix_panes(w, null_mut());
+        layout_fix_panes(window_id_of(w), None);
         events_fire_window("window-layout-changed", window_id_of(w));
         server_redraw_window(w);
     }
@@ -372,7 +379,7 @@ unsafe fn cmd_resize_pane_mouse_resize_move_floating(c: *mut client, m: *mut mou
         }
 
         layout_set_size(lc, new_sx, new_sy, new_xoff, new_yoff);
-        layout_fix_panes(w, null_mut());
+        layout_fix_panes(window_id_of(w), None);
         server_redraw_window(w);
         server_redraw_window_borders(w);
     }
@@ -412,7 +419,7 @@ unsafe fn cmd_resize_pane_mouse_resize_tiled(c: *mut client, m: *mut mouse_event
 
         for offset in OFFSETS {
             let mut lc = layout_search_by_border(
-                (*w).layout_root,
+                window_id_of(w),
                 (lx as i32 + offset[0]).max(0) as u32,
                 (ly as i32 + offset[1]).max(0) as u32,
             );
@@ -440,10 +447,22 @@ unsafe fn cmd_resize_pane_mouse_resize_tiled(c: *mut client, m: *mut mouse_event
         for i in 0..ncells {
             let type_ = (*(*cells[i as usize]).parent).type_;
             if y != ly && type_ == layout_type::LAYOUT_TOPBOTTOM {
-                layout_resize_layout(w, cells[i as usize], type_, y as i32 - ly as i32, 0);
+                layout_resize_layout(
+                    window_id_of(w),
+                    cells[i as usize],
+                    type_,
+                    y as i32 - ly as i32,
+                    0,
+                );
                 resizes += 1;
             } else if x != lx && type_ == layout_type::LAYOUT_LEFTRIGHT {
-                layout_resize_layout(w, cells[i as usize], type_, x as i32 - lx as i32, 0);
+                layout_resize_layout(
+                    window_id_of(w),
+                    cells[i as usize],
+                    type_,
+                    x as i32 - lx as i32,
+                    0,
+                );
                 resizes += 1;
             }
         }

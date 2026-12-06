@@ -62,63 +62,71 @@ pub unsafe fn layout_set_lookup(name: *const u8) -> i32 {
     }
 }
 
-pub unsafe fn layout_set_select(w: *mut window, mut layout: u32) -> u32 {
+/// Arrange the panes of a window in a layout set, and keep the number of the set. A window that is
+/// gone gives the number only.
+pub fn layout_set_select(w: WindowId, mut layout: u32) -> u32 {
+    assert_no_scope("layout_set_select");
+    if layout > LAYOUT_SETS_LEN as u32 - 1 {
+        layout = LAYOUT_SETS_LEN as u32 - 1;
+    }
+    layout_set_arrange(w, layout);
+    layout
+}
+
+/// Arrange the panes of a window in the layout set with the number `layout` (it is less than
+/// `LAYOUT_SETS_LEN`), and keep the number in the window.
+fn layout_set_arrange(w: WindowId, layout: u32) {
+    let w = window_ptr_any(w);
+    if w.is_null() {
+        return;
+    }
+    // SAFETY: the table gives the pointer of a window.
     unsafe {
+        if let Some(arrange) = LAYOUT_SETS[layout as usize].arrange {
+            arrange(w);
+        }
+        (*w).lastlayout = layout as i32;
+    }
+}
+
+pub fn layout_set_next(w: WindowId) -> u32 {
+    assert_no_scope("layout_set_next");
+    let wptr = window_ptr_any(w);
+    if wptr.is_null() {
+        return 0;
+    }
+    // SAFETY: the table gives the pointer of a window.
+    let lastlayout = unsafe { (*wptr).lastlayout };
+    let layout = if lastlayout == -1 {
+        0
+    } else {
+        let layout = (lastlayout + 1) as u32;
         if layout > LAYOUT_SETS_LEN as u32 - 1 {
-            layout = LAYOUT_SETS_LEN as u32 - 1;
+            0
+        } else {
+            layout
         }
-
-        if let Some(arrange) = LAYOUT_SETS[layout as usize].arrange {
-            arrange(w);
-        }
-
-        (*w).lastlayout = layout as i32;
-        layout
-    }
+    };
+    layout_set_arrange(w, layout);
+    layout
 }
 
-pub unsafe fn layout_set_next(w: *mut window) -> u32 {
-    unsafe {
-        let mut layout: u32;
-
-        if (*w).lastlayout == -1 {
-            layout = 0;
-        } else {
-            layout = ((*w).lastlayout + 1) as u32;
-            if layout > LAYOUT_SETS_LEN as u32 - 1 {
-                layout = 0;
-            }
-        }
-
-        if let Some(arrange) = LAYOUT_SETS[layout as usize].arrange {
-            arrange(w);
-        }
-        (*w).lastlayout = layout as i32;
-        layout
+pub fn layout_set_previous(w: WindowId) -> u32 {
+    assert_no_scope("layout_set_previous");
+    let wptr = window_ptr_any(w);
+    if wptr.is_null() {
+        return 0;
     }
-}
-
-pub unsafe fn layout_set_previous(w: *mut window) -> u32 {
-    unsafe {
-        let mut layout: u32;
-
-        if (*w).lastlayout == -1 {
-            layout = (LAYOUT_SETS_LEN - 1) as u32;
-        } else {
-            layout = (*w).lastlayout as u32;
-            if layout == 0 {
-                layout = (LAYOUT_SETS_LEN - 1) as u32;
-            } else {
-                layout -= 1;
-            }
-        }
-
-        if let Some(arrange) = LAYOUT_SETS[layout as usize].arrange {
-            arrange(w);
-        }
-        (*w).lastlayout = layout as i32;
-        layout
-    }
+    // SAFETY: the table gives the pointer of a window.
+    let lastlayout = unsafe { (*wptr).lastlayout };
+    // -1 is "no layout set yet"; both it and the first set go to the last set.
+    let layout = if matches!(lastlayout, -1 | 0) {
+        (LAYOUT_SETS_LEN - 1) as u32
+    } else {
+        lastlayout as u32 - 1
+    };
+    layout_set_arrange(w, layout);
+    layout
 }
 
 /// Does the pane have a cell that is part of the tiled layout?
@@ -173,8 +181,8 @@ unsafe fn layout_set_link_floating(w: *mut window, lcroot: *mut layout_cell) {
 /// Finish a layout set: fix the offsets and the panes, and tell the window.
 unsafe fn layout_set_finish(w: *mut window, func: *const u8) {
     unsafe {
-        layout_fix_offsets(w);
-        layout_fix_panes(w, null_mut());
+        layout_fix_offsets(window_id_of(w));
+        layout_fix_panes(window_id_of(w), None);
 
         layout_print_cell((*w).layout_root, func, 1);
 
@@ -218,7 +226,7 @@ pub unsafe fn layout_set_even(w: *mut window, type_: layout_type) {
         }
 
         // The cells of the panes are kept: they are put in the new root.
-        layout_free(w, true);
+        layout_free(window_id_of(w), true);
         let lcroot = layout_create_cell(null_mut());
         (*w).layout_root = lcroot;
         layout_set_size(lcroot, sx, sy, 0, 0);
@@ -414,7 +422,7 @@ unsafe fn layout_set_main_h1(w: *mut window, mirrored: bool, func: *const u8) {
             sx = (*w).sx;
         }
 
-        layout_free(w, true);
+        layout_free(window_id_of(w), true);
         let lcroot = layout_create_cell(null_mut());
         (*w).layout_root = lcroot;
         layout_set_size(lcroot, sx, mainh + otherh + 1, 0, 0);
@@ -469,7 +477,7 @@ unsafe fn layout_set_main_v1(w: *mut window, mirrored: bool, func: *const u8) {
             sy = (*w).sy;
         }
 
-        layout_free(w, true);
+        layout_free(window_id_of(w), true);
         let lcroot = layout_create_cell(null_mut());
         (*w).layout_root = lcroot;
         layout_set_size(lcroot, mainw + otherw + 1, sy, 0, 0);
@@ -547,7 +555,7 @@ pub unsafe fn layout_set_tiled(w: *mut window) {
             sy = (*w).sy;
         }
 
-        layout_free(w, true);
+        layout_free(window_id_of(w), true);
         let lcroot = layout_create_cell(null_mut());
         (*w).layout_root = lcroot;
         layout_set_size(lcroot, sx, sy, 0, 0);

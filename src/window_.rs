@@ -1649,7 +1649,7 @@ pub unsafe fn window_zoom(wp: *mut window_pane) -> i32 {
         }
 
         (*w).saved_layout_root = (*w).layout_root;
-        layout_init(w, wp);
+        layout_init(window_id_of(w), pane_id_of(wp));
         for wp1 in window_panes(w).map(NonNull::as_ptr) {
             let lc = (*wp1).saved_layout_cell;
             if wp1 == wp
@@ -1662,8 +1662,8 @@ pub unsafe fn window_zoom(wp: *mut window_pane) -> i32 {
                 continue;
             }
             let mut lg = (*lc).g;
-            let lc = layout_floating_pane(w, wp, &raw mut lg);
-            layout_assign_pane(lc, wp1, 0);
+            let lc = layout_floating_pane(window_id_of(w), Some(pane_id_of(wp)), &raw mut lg);
+            layout_assign_pane(lc, pane_id_of(wp1), 0);
         }
         // A floating zoom target is now tiled, so put it behind the floats.
         let slc = (*wp).saved_layout_cell;
@@ -1709,7 +1709,7 @@ pub unsafe fn window_unzoom(w: *mut window, notify: i32) -> i32 {
         }
 
         (*w).flags &= !window_flag::ZOOMED;
-        layout_free(w, false);
+        layout_free(window_id_of(w), false);
         (*w).layout_root = (*w).saved_layout_root;
         (*w).saved_layout_root = null_mut();
 
@@ -1736,7 +1736,7 @@ pub unsafe fn window_unzoom(w: *mut window, notify: i32) -> i32 {
                 }
             }
         }
-        layout_fix_panes(w, null_mut());
+        layout_fix_panes(window_id_of(w), None);
 
         if notify != 0 {
             events_fire_window("window-unzoomed", window_id_of(w));
@@ -2780,7 +2780,7 @@ pub unsafe fn window_pane_set_mode(
         (*wp).flags |= window_pane_flags::PANE_REDRAW
             | window_pane_flags::PANE_REDRAWSCROLLBAR
             | window_pane_flags::PANE_CHANGED;
-        layout_fix_panes((*wp).window, null_mut());
+        layout_fix_panes(window_id_of((*wp).window), None);
 
         server_redraw_window_borders((*wp).window);
         server_status_window((*wp).window);
@@ -2820,7 +2820,7 @@ pub unsafe fn window_pane_reset_mode(wp: *mut window_pane) {
         (*wp).flags |= window_pane_flags::PANE_REDRAW
             | window_pane_flags::PANE_REDRAWSCROLLBAR
             | window_pane_flags::PANE_CHANGED;
-        layout_fix_panes((*wp).window, null_mut());
+        layout_fix_panes(window_id_of((*wp).window), None);
 
         server_redraw_window_borders((*wp).window);
         server_status_window((*wp).window);
@@ -4116,7 +4116,7 @@ pub unsafe fn window_respawn_first_pane(w: *mut window) -> *mut window_pane {
         }
         window_pane_list_remove(w, PaneList::Panes, wp0);
 
-        layout_free(w, false);
+        layout_free(window_id_of(w), false);
         window_destroy_panes(w);
 
         window_pane_list_insert(w, PaneList::Panes, wp0, PaneListPos::Head);

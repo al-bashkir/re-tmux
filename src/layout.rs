@@ -132,7 +132,24 @@ pub unsafe fn layout_print_cell(lc: *mut layout_cell, hdr: *const u8, n: u32) {
     }
 }
 
-pub unsafe fn layout_search_by_border(lc: *mut layout_cell, x: u32, y: u32) -> *mut layout_cell {
+/// The cell of the layout of a window that has the border at a position (null if there is none).
+pub fn layout_search_by_border(w: WindowId, x: u32, y: u32) -> *mut layout_cell {
+    assert_no_scope("layout_search_by_border");
+    let w = window_ptr(w);
+    if w.is_null() {
+        return null_mut();
+    }
+    // SAFETY: the table gives the pointer of a live window, and the cells of its layout are valid.
+    unsafe {
+        let root = (*w).layout_root;
+        if root.is_null() {
+            return null_mut();
+        }
+        layout_search_cell_by_border(root, x, y)
+    }
+}
+
+unsafe fn layout_search_cell_by_border(lc: *mut layout_cell, x: u32, y: u32) -> *mut layout_cell {
     unsafe {
         let mut last: *mut layout_cell = null_mut();
 
@@ -145,7 +162,7 @@ pub unsafe fn layout_search_by_border(lc: *mut layout_cell, x: u32, y: u32) -> *
                 && (y as i32) < (*lcchild).g.yoff + (*lcchild).g.sy as i32
             {
                 // Inside the cell - recurse
-                return layout_search_by_border(lcchild, x, y);
+                return layout_search_cell_by_border(lcchild, x, y);
             }
 
             if last.is_null() {
@@ -327,9 +344,18 @@ unsafe fn layout_fix_offsets1(lc: *mut layout_cell) {
 }
 
 /// Update cell offsets based on their sizes.
-pub unsafe fn layout_fix_offsets(w: *mut window) {
+pub fn layout_fix_offsets(w: WindowId) {
+    assert_no_scope("layout_fix_offsets");
+    let w = window_ptr_any(w);
+    if w.is_null() {
+        return;
+    }
+    // SAFETY: the table gives the pointer of a window, and the cells of its layout are valid.
     unsafe {
         let lc = (*w).layout_root;
+        if lc.is_null() {
+            return;
+        }
 
         // Root consists of a single floating cell.
         if (*lc).flags & LAYOUT_CELL_FLOATING != 0 {
@@ -395,7 +421,15 @@ pub unsafe fn layout_add_horizontal_border(
 }
 
 /// Update pane offsets and sizes based on their cells.
-pub unsafe fn layout_fix_panes(w: *mut window, skip: *mut window_pane) {
+pub fn layout_fix_panes(w: WindowId, skip: Option<PaneId>) {
+    assert_no_scope("layout_fix_panes");
+    let w = window_ptr_any(w);
+    if w.is_null() {
+        return;
+    }
+    let skip = skip.map_or(null_mut(), pane_ptr_any);
+    // SAFETY: the table gives the pointer of a window and of the pane, and the cells of the
+    // layout are valid.
     unsafe {
         let root = (*w).layout_root;
         let mut changed = false;
@@ -702,7 +736,7 @@ pub unsafe fn layout_destroy_cell(
                 };
                 layout_resize_adjust(w, lcother, (*lcparent).type_, change);
             } else {
-                layout_remove_tile(w, lcparent);
+                layout_remove_cell_tile(w, lcparent);
             }
 
             // Remove this from the parent's list
@@ -732,17 +766,29 @@ pub unsafe fn layout_destroy_cell(
     }
 }
 
-pub unsafe fn layout_init(w: *mut window, wp: *mut window_pane) {
+pub fn layout_init(w: WindowId, wp: PaneId) {
+    assert_no_scope("layout_init");
+    let (wptr, wpptr) = (window_ptr_any(w), pane_ptr_any(wp));
+    if wptr.is_null() || wpptr.is_null() {
+        return;
+    }
+    // SAFETY: the table gives the pointers of a window and of a pane.
     unsafe {
         let lc = layout_create_cell(std::ptr::null_mut());
-        (*w).layout_root = lc;
-        layout_set_size(lc, (*w).sx, (*w).sy, 0, 0);
-        layout_make_leaf(lc, wp);
-        layout_fix_panes(w, std::ptr::null_mut());
+        (*wptr).layout_root = lc;
+        layout_set_size(lc, (*wptr).sx, (*wptr).sy, 0, 0);
+        layout_make_leaf(lc, wpptr);
     }
+    layout_fix_panes(w, None);
 }
 
-pub unsafe fn layout_free(w: *mut window, only_nodes: bool) {
+pub fn layout_free(w: WindowId, only_nodes: bool) {
+    assert_no_scope("layout_free");
+    let w = window_ptr_any(w);
+    if w.is_null() {
+        return;
+    }
+    // SAFETY: the table gives the pointer of a window, and the cells of its layout are valid.
     unsafe {
         layout_free_cell((*w).layout_root, only_nodes);
     }
@@ -800,9 +846,18 @@ unsafe fn layout_clamp_floating_panes(w: *mut window, sx: u32, sy: u32) {
 }
 
 /// Resize the entire layout after window resize.
-pub unsafe fn layout_resize(w: *mut window, sx: c_uint, sy: c_uint) {
+pub fn layout_resize(wid: WindowId, sx: c_uint, sy: c_uint) {
+    assert_no_scope("layout_resize");
+    let w = window_ptr_any(wid);
+    if w.is_null() {
+        return;
+    }
+    // SAFETY: the table gives the pointer of a window, and the cells of its layout are valid.
     unsafe {
         let lc = (*w).layout_root;
+        if lc.is_null() {
+            return;
+        }
 
         // Adjust horizontally. Do not attempt to reduce the layout lower than
         // the minimum (more than the amount returned by layout_resize_check).
@@ -818,7 +873,7 @@ pub unsafe fn layout_resize(w: *mut window, sx: c_uint, sy: c_uint) {
         if (*lc).type_ == layout_type::LAYOUT_WINDOWPANE && (*lc).flags & LAYOUT_CELL_FLOATING != 0
         {
             layout_clamp_floating_panes(w, sx, sy);
-            layout_fix_panes(w, std::ptr::null_mut());
+            layout_fix_panes(wid, None);
             return;
         }
         let mut xchange = sx as c_int - (*lc).g.sx as c_int;
@@ -857,16 +912,25 @@ pub unsafe fn layout_resize(w: *mut window, sx: c_uint, sy: c_uint) {
         }
 
         // Fix cell offsets.
-        layout_fix_offsets(w);
+        layout_fix_offsets(wid);
         layout_clamp_floating_panes(w, sx, sy);
-        layout_fix_panes(w, std::ptr::null_mut());
+        layout_fix_panes(wid, None);
     }
 }
 
 /// Resize a pane to an absolute size.
-pub unsafe fn layout_resize_pane_to(wp: *mut window_pane, type_: layout_type, new_size: u32) {
+pub fn layout_resize_pane_to(wp: PaneId, type_: layout_type, new_size: u32) {
+    assert_no_scope("layout_resize_pane_to");
+    let wp = pane_ptr_any(wp);
+    if wp.is_null() {
+        return;
+    }
+    // SAFETY: the table gives the pointer of a pane, and the cells of its layout are valid.
     unsafe {
         let mut lc = (*wp).layout_cell;
+        if lc.is_null() {
+            return;
+        }
         let mut lcparent;
 
         // Find next parent of the same type
@@ -893,22 +957,32 @@ pub unsafe fn layout_resize_pane_to(wp: *mut window_pane, type_: layout_type, ne
         };
 
         // Resize the pane
-        layout_resize_pane(wp, type_, change, 1);
+        layout_resize_pane(pane_id_of(wp), type_, change, 1);
     }
 }
 
 /// Resize a floating pane to an absolute size. Return -1 with `cause` set (the caller frees it)
 /// if the pane cannot be resized.
+///
+/// # Safety
+/// `cause` is valid for a write.
 pub unsafe fn layout_resize_floating_pane_to(
-    wp: *mut window_pane,
+    wp: PaneId,
     type_: layout_type,
     size: u32,
     cause: *mut *mut u8,
 ) -> i32 {
+    assert_no_scope("layout_resize_floating_pane_to");
+    let wp = pane_ptr_any(wp);
+    // SAFETY: the table gives the pointer of a pane, and the caller gives a valid `cause`.
     unsafe {
-        let lc = (*wp).layout_cell;
+        let lc = if wp.is_null() {
+            null_mut()
+        } else {
+            (*wp).layout_cell
+        };
 
-        if (*lc).flags & LAYOUT_CELL_FLOATING == 0 {
+        if lc.is_null() || (*lc).flags & LAYOUT_CELL_FLOATING == 0 {
             *cause = xstrdup_(c"pane is not floating").as_ptr();
             return -1;
         }
@@ -945,17 +1019,27 @@ pub unsafe fn layout_resize_floating_pane_to(
 /// Resize a floating pane relative to its current size. With `opposite` the top left corner moves
 /// by the change too (the size grows to the left or the top). Return -1 with `cause` set (the
 /// caller frees it) if the pane cannot be resized.
+///
+/// # Safety
+/// `cause` is valid for a write.
 pub unsafe fn layout_resize_floating_pane(
-    wp: *mut window_pane,
+    wp: PaneId,
     type_: layout_type,
     change: i32,
     opposite: bool,
     cause: *mut *mut u8,
 ) -> i32 {
+    assert_no_scope("layout_resize_floating_pane");
+    let wp = pane_ptr_any(wp);
+    // SAFETY: the table gives the pointer of a pane, and the caller gives a valid `cause`.
     unsafe {
-        let lc = (*wp).layout_cell;
+        let lc = if wp.is_null() {
+            null_mut()
+        } else {
+            (*wp).layout_cell
+        };
 
-        if (*lc).flags & LAYOUT_CELL_FLOATING == 0 {
+        if lc.is_null() || (*lc).flags & LAYOUT_CELL_FLOATING == 0 {
             *cause = xstrdup_(c"pane is not floating").as_ptr();
             return -1;
         }
@@ -998,13 +1082,21 @@ pub unsafe fn layout_resize_floating_pane(
     }
 }
 
+/// # Safety
+/// `lc` points to a cell of the layout of the window.
 pub unsafe fn layout_resize_layout(
-    w: *mut window,
+    wid: WindowId,
     lc: *mut layout_cell,
     type_: layout_type,
     change: c_int,
     opposite: c_int,
 ) {
+    assert_no_scope("layout_resize_layout");
+    let w = window_ptr_any(wid);
+    if w.is_null() {
+        return;
+    }
+    // SAFETY: the table gives the pointer of a window, and the caller gives a valid cell.
     unsafe {
         let mut needed = change;
         let mut size;
@@ -1024,22 +1116,26 @@ pub unsafe fn layout_resize_layout(
                 break;
             }
         }
-
-        // Fix cell offsets
-        layout_fix_offsets(w);
-        layout_fix_panes(w, null_mut());
-        events_fire_window("window-layout-changed", window_id_of(w));
     }
+
+    // Fix cell offsets
+    layout_fix_offsets(wid);
+    layout_fix_panes(wid, None);
+    events_fire_window("window-layout-changed", wid);
 }
 
-pub unsafe fn layout_resize_pane(
-    wp: *mut window_pane,
-    type_: layout_type,
-    change: c_int,
-    opposite: c_int,
-) {
+pub fn layout_resize_pane(wp: PaneId, type_: layout_type, change: c_int, opposite: c_int) {
+    assert_no_scope("layout_resize_pane");
+    let wp = pane_ptr_any(wp);
+    if wp.is_null() {
+        return;
+    }
+    // SAFETY: the table gives the pointer of a pane, and the cells of its layout are valid.
     unsafe {
         let mut lc = (*wp).layout_cell;
+        if lc.is_null() {
+            return;
+        }
         let mut lcparent;
 
         // Find next parent of the same type
@@ -1060,7 +1156,7 @@ pub unsafe fn layout_resize_pane(
             }
         }
 
-        layout_resize_layout((*wp).window, lc, type_, change, opposite);
+        layout_resize_layout(window_id_of((*wp).window), lc, type_, change, opposite);
     }
 }
 
@@ -1156,15 +1252,21 @@ pub unsafe fn layout_resize_pane_shrink(
 }
 
 /// Assign window pane to new cell.
-pub unsafe fn layout_assign_pane(lc: *mut layout_cell, wp: *mut window_pane, do_not_resize: c_int) {
-    unsafe {
-        layout_make_leaf(lc, wp);
-        if do_not_resize != 0 {
-            layout_fix_panes((*wp).window, wp);
-        } else {
-            layout_fix_panes((*wp).window, null_mut());
-        }
+///
+/// # Safety
+/// `lc` points to a cell of the layout of the window of the pane.
+pub unsafe fn layout_assign_pane(lc: *mut layout_cell, wp: PaneId, do_not_resize: c_int) {
+    assert_no_scope("layout_assign_pane");
+    let wpptr = pane_ptr_any(wp);
+    if wpptr.is_null() {
+        return;
     }
+    // SAFETY: the table gives the pointer of a pane, and the caller gives a valid cell.
+    let w = unsafe {
+        layout_make_leaf(lc, wpptr);
+        window_id_of((*wpptr).window)
+    };
+    layout_fix_panes(w, (do_not_resize != 0).then_some(wp));
 }
 
 /// Calculate the new pane size for resized parent.
@@ -1587,7 +1689,7 @@ pub unsafe fn layout_split_pane(
             if resize_first == 0 {
                 layout_resize_child_cells((*wp).window, lc);
             }
-            layout_fix_offsets((*wp).window);
+            layout_fix_offsets(window_id_of((*wp).window));
         } else {
             layout_make_leaf(lc, wp);
         }
@@ -1597,8 +1699,15 @@ pub unsafe fn layout_split_pane(
 }
 
 /// Destroy the cell associated with a pane.
-pub unsafe fn layout_close_pane(wp: *mut window_pane) {
-    unsafe {
+pub fn layout_close_pane(wp: PaneId) {
+    assert_no_scope("layout_close_pane");
+    let wp = pane_ptr_any(wp);
+    if wp.is_null() {
+        return;
+    }
+    // SAFETY: the table gives the pointer of a pane, and the pointers of its window and of its
+    // layout are valid.
+    let (wid, has_root) = unsafe {
         let w = (*wp).window;
 
         if (*wp).layout_cell.is_null() {
@@ -1609,13 +1718,15 @@ pub unsafe fn layout_close_pane(wp: *mut window_pane) {
         layout_destroy_cell(w, (*wp).layout_cell, &raw mut (*w).layout_root);
         (*wp).layout_cell = null_mut();
 
-        // Fix pane offsets and sizes
-        if !(*w).layout_root.is_null() {
-            layout_fix_offsets(w);
-            layout_fix_panes(w, null_mut());
-        }
-        events_fire_window("window-layout-changed", window_id_of(w));
+        (window_id_of(w), !(*w).layout_root.is_null())
+    };
+
+    // Fix pane offsets and sizes
+    if has_root {
+        layout_fix_offsets(wid);
+        layout_fix_panes(wid, None);
     }
+    events_fire_window("window-layout-changed", wid);
 }
 
 /// Spread cells evenly within a parent cell
@@ -1699,14 +1810,22 @@ pub unsafe fn layout_spread_cell(w: *mut window, parent: *mut layout_cell) -> c_
 
 /// Get a new tiled cell by splitting the pane `wp` as the arguments of new-pane and split-window
 /// say. Return null with `cause` set (the caller frees it) if there is none.
+///
+/// # Safety
+/// `item`, `args` and `cause` are valid.
 pub unsafe fn layout_get_tiled_cell(
     item: *mut cmdq_item,
     args: *mut args,
-    w: *mut window,
-    wp: *mut window_pane,
+    w: WindowId,
+    wp: PaneId,
     flags: spawn_flags,
     cause: *mut *mut u8,
 ) -> *mut layout_cell {
+    assert_no_scope("layout_get_tiled_cell");
+    let (w, wp) = (window_ptr_any(w), pane_ptr_any(wp));
+    if w.is_null() || wp.is_null() {
+        return null_mut();
+    }
     unsafe {
         let mut error: *mut u8 = null_mut();
         let mut size: i32 = -1;
@@ -1770,11 +1889,19 @@ pub unsafe fn layout_get_tiled_cell(
 /// Create a cell for a new floating pane, the next sibling of the cell of `wp` (of the root cell if
 /// `wp` is null). A new root is made if that cell has no parent. This must be followed by
 /// `layout_assign_pane` before much else happens!
+///
+/// # Safety
+/// `lg` is valid.
 pub unsafe fn layout_floating_pane(
-    w: *mut window,
-    wp: *mut window_pane,
+    w: WindowId,
+    wp: Option<PaneId>,
     lg: *mut layout_geometry,
 ) -> *mut layout_cell {
+    assert_no_scope("layout_floating_pane");
+    let (w, wp) = (window_ptr_any(w), wp.map_or(null_mut(), pane_ptr_any));
+    if w.is_null() {
+        return null_mut();
+    }
     unsafe {
         let mut lc = if wp.is_null() {
             null_mut()
@@ -1803,15 +1930,23 @@ pub unsafe fn layout_floating_pane(
 /// Get a new floating cell, with the size and the position from the arguments of new-pane. Return
 /// null with `cause` set (the caller frees it) if an argument is not valid. The cell is next to
 /// the cell of `wp` in the layout.
+///
+/// # Safety
+/// `item`, `args` and `cause` are valid.
 pub unsafe fn layout_get_floating_cell(
     item: *mut cmdq_item,
     args: *mut args,
     lines: pane_lines,
-    w: *mut window,
-    wp: *mut window_pane,
+    wid: WindowId,
+    wpid: PaneId,
     flags: spawn_flags,
     cause: *mut *mut u8,
 ) -> *mut layout_cell {
+    assert_no_scope("layout_get_floating_cell");
+    let (w, wp) = (window_ptr_any(wid), pane_ptr_any(wpid));
+    if w.is_null() || wp.is_null() {
+        return null_mut();
+    }
     unsafe {
         let mut fg = layout_geometry_init();
 
@@ -1821,7 +1956,7 @@ pub unsafe fn layout_get_floating_cell(
             {
                 return null_mut();
             }
-        } else if layout_floating_args_parse(item, args, lines, w, &raw mut fg, cause) != 0 {
+        } else if layout_floating_args_parse(item, args, lines, wid, &raw mut fg, cause) != 0 {
             return null_mut();
         }
 
@@ -1831,7 +1966,7 @@ pub unsafe fn layout_get_floating_cell(
         } else {
             window_push_zoom((*wp).window, true, flags.intersects(SPAWN_ZOOM));
         }
-        layout_floating_pane(w, wp, &raw mut fg)
+        layout_floating_pane(wid, Some(wpid), &raw mut fg)
     }
 }
 
@@ -1975,14 +2110,22 @@ pub unsafe fn layout_split_floating_cell(
 /// width and a quarter of the height, the position steps right and down from the last new
 /// pane); a value that is set is the default for an argument that is not given. Return -1 with
 /// `cause` set (the caller frees it) if an argument is not valid.
+///
+/// # Safety
+/// `item`, `args`, `lg` and `cause` are valid.
 pub unsafe fn layout_floating_args_parse(
     item: *mut cmdq_item,
     args: *mut args,
     lines: pane_lines,
-    w: *mut window,
+    w: WindowId,
     lg: *mut layout_geometry,
     cause: *mut *mut u8,
 ) -> i32 {
+    assert_no_scope("layout_floating_args_parse");
+    let w = window_ptr_any(w);
+    if w.is_null() {
+        return -1;
+    }
     unsafe {
         // A pane of no cells would stop the server when it gets output (C allows 0 here), so the
         // size is at least PANE_MINIMUM, as for a tiled pane or a mouse resize.
@@ -2128,7 +2271,20 @@ pub unsafe fn layout_floating_args_parse(
 }
 
 /// Removes a cell from the tiled layout by giving the cell's space to the nearest neighbour.
-pub unsafe fn layout_remove_tile(w: *mut window, lc: *mut layout_cell) -> i32 {
+///
+/// # Safety
+/// `lc` points to a cell of the layout of the window.
+pub unsafe fn layout_remove_tile(w: WindowId, lc: *mut layout_cell) -> i32 {
+    assert_no_scope("layout_remove_tile");
+    let w = window_ptr_any(w);
+    if w.is_null() {
+        return -1;
+    }
+    // SAFETY: the table gives the pointer of a window, and the caller gives a valid cell.
+    unsafe { layout_remove_cell_tile(w, lc) }
+}
+
+unsafe fn layout_remove_cell_tile(w: *mut window, lc: *mut layout_cell) -> i32 {
     unsafe {
         if (*lc).flags & LAYOUT_CELL_FLOATING != 0 {
             return -1;
@@ -2137,7 +2293,7 @@ pub unsafe fn layout_remove_tile(w: *mut window, lc: *mut layout_cell) -> i32 {
         let lcneighbour = layout_cell_get_neighbour(lc);
         if lcneighbour.is_null() {
             if !(*lc).parent.is_null() {
-                layout_remove_tile(w, (*lc).parent);
+                layout_remove_cell_tile(w, (*lc).parent);
             }
         } else if let Some(lcparent) = NonNull::new((*lcneighbour).parent) {
             let type_ = (*lcparent.as_ptr()).type_;
@@ -2161,7 +2317,20 @@ pub unsafe fn layout_remove_tile(w: *mut window, lc: *mut layout_cell) -> i32 {
 
 /// Inserts a cell back into the tiled layout by taking half the space from its nearest neighbour.
 /// Return 0, or -1 if the cell is tiled already or there is no space.
-pub unsafe fn layout_insert_tile(w: *mut window, lc: *mut layout_cell) -> i32 {
+///
+/// # Safety
+/// `lc` is null or points to a cell of the layout of the window.
+pub unsafe fn layout_insert_tile(w: WindowId, lc: *mut layout_cell) -> i32 {
+    assert_no_scope("layout_insert_tile");
+    let w = window_ptr_any(w);
+    if w.is_null() {
+        return -1;
+    }
+    // SAFETY: the table gives the pointer of a window, and the caller gives a valid cell.
+    unsafe { layout_insert_cell_tile(w, lc) }
+}
+
+unsafe fn layout_insert_cell_tile(w: *mut window, lc: *mut layout_cell) -> i32 {
     unsafe {
         if lc.is_null() {
             fatalx("layout cell cannot be null when tiling");
@@ -2183,7 +2352,7 @@ pub unsafe fn layout_insert_tile(w: *mut window, lc: *mut layout_cell) -> i32 {
         if lcneighbour.is_null() {
             // This will become the only visible cell in the parent. Tile the parent, then set the
             // child's 'split' size.
-            layout_insert_tile(w, lcparent);
+            layout_insert_cell_tile(w, lcparent);
             let size1 = if type_ == layout_type::LAYOUT_LEFTRIGHT {
                 (*lcparent).g.sx
             } else {
@@ -2217,8 +2386,15 @@ pub unsafe fn layout_insert_tile(w: *mut window, lc: *mut layout_cell) -> i32 {
 }
 
 /// Spread out a pane and its parent cells
-pub unsafe fn layout_spread_out(wp: *mut window_pane) {
-    unsafe {
+pub fn layout_spread_out(wp: PaneId) {
+    assert_no_scope("layout_spread_out");
+    let wp = pane_ptr_any(wp);
+    if wp.is_null() {
+        return;
+    }
+    // SAFETY: the table gives the pointer of a pane, and the pointers of its window and of its
+    // layout are valid.
+    let wid = unsafe {
         let mut parent = (*wp).layout_cell;
         if parent.is_null() {
             return;
@@ -2229,14 +2405,19 @@ pub unsafe fn layout_spread_out(wp: *mut window_pane) {
         }
 
         let w = (*wp).window;
+        let mut spread = None;
         while !parent.is_null() {
             if layout_spread_cell(w, parent) != 0 {
-                layout_fix_offsets(w);
-                layout_fix_panes(w, null_mut());
+                spread = Some(window_id_of(w));
                 break;
             }
             parent = (*parent).parent;
         }
+        spread
+    };
+    if let Some(wid) = wid {
+        layout_fix_offsets(wid);
+        layout_fix_panes(wid, None);
     }
 }
 
