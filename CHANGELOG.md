@@ -3,9 +3,18 @@
 ## main
 
 - Hard fork of tmux-rs: the project, crate, library and binary are now `retmux`
+- Port tmux 3.8: its commands, options, formats and key bindings (tmux-rs stops at 3.5a)
+- Add read-only checks that tmux 3.8 does not have (copy mode, menus, prompts, send-keys, control clients)
+- Add `retmux.conf`, read after the tmux configuration files
+- Add a sidebar of AI coding agents, with their states and notifications
+- Add an own status bar: segments in the order you choose, optional Powerline joins
+- Add automatic save and restore of sessions, programs and agents (`set -g @persist on`)
 - Change the socket path to /tmp/retmux-UID/
 - Rename the format `#{tmux_rs_version}` to `#{retmux_version}`
 - Rename the build variable `TMUX_RS_DISABLE_HOMEBREW_LIBS` to `RETMUX_DISABLE_HOMEBREW_LIBS`
+- Read terminfo with the terminfo-lean crate: ncurses is no longer linked
+- Fix many crashes and overflow panics
+- Use less unsafe code
 
 ## 0.0.3
 
