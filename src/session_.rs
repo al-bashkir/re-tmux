@@ -113,12 +113,8 @@ pub unsafe fn session_create(
     oo: *mut options,
     tio: *mut termios,
 ) -> *mut session {
-    unsafe {
-        let sn = NonNull::from(Box::leak(session::create(prefix, name, cwd, env, oo, tio)));
-        // SAFETY: `sn` is a leaked Box, valid until session_free calls remove_session.
-        insert_session(SessionId((*sn.as_ptr()).id), &(*sn.as_ptr()).name, sn);
-        sn.as_ptr()
-    }
+    // The table owns the session until session_free takes it back.
+    unsafe { insert_session(session::create(prefix, name, cwd, env, oo, tio)).as_ptr() }
 }
 
 /// Add a reference to a session.
@@ -177,10 +173,10 @@ pub unsafe extern "C-unwind" fn session_free(_fd: i32, _events: i16, arg: *mut c
         if (*s).references == 0 {
             environ_free((*s).environ);
             options_free((*s).options);
-            (*s).name = Cow::Borrowed("");
             let removed = remove_session(id);
-            debug_assert_eq!(removed, NonNull::new(s));
-            free_(s);
+            debug_assert!(removed.as_deref().is_some_and(|b| std::ptr::eq(b, s)));
+            // The drop frees the name and the session.
+            drop(removed);
         }
     }
 }
@@ -556,12 +552,16 @@ pub unsafe fn session_group_new(name: &str) -> *mut session_group {
             return sg;
         }
 
-        let sgn = xcalloc_::<session_group>(1);
-        sg = sgn.as_ptr();
-        std::ptr::write(&raw mut (*sg).name, name.to_string().into());
+        // The list head points to itself, so it is set after the group has its place.
+        sg = insert_session_group(Box::new(session_group {
+            name: name.to_string().into(),
+            sessions: tailq_head {
+                tqh_first: null_mut(),
+                tqh_last: null_mut(),
+            },
+        }))
+        .as_ptr();
         tailq_init(&raw mut (*sg).sessions);
-
-        insert_session_group(name, sgn);
         sg
     }
 }
@@ -606,9 +606,9 @@ pub unsafe fn session_group_remove(s: *mut session) {
         tailq_remove(&raw mut (*sg).sessions, s);
         if tailq_empty(&raw mut (*sg).sessions) {
             let removed = remove_session_group(&(*sg).name);
-            debug_assert_eq!(removed, NonNull::new(sg));
-            (*sg).name = Cow::Borrowed("");
-            free_(sg);
+            debug_assert!(removed.as_deref().is_some_and(|b| std::ptr::eq(b, sg)));
+            // The drop frees the name and the group.
+            drop(removed);
         }
     }
 }

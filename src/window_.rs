@@ -248,8 +248,12 @@ pub unsafe fn window_create(sx: u32, sy: u32, mut xpixel: u32, mut ypixel: u32) 
         ypixel = DEFAULT_YPIXEL;
     }
     unsafe {
-        let wn = xcalloc_::<window>(1);
-        let w: *mut window = wn.as_ptr();
+        // SAFETY: all zero bytes are a valid window (numbers, pointers, C structs, flags).
+        let mut wn = xcalloc_box::<window>();
+        let id = NEXT_WINDOW_ID.fetch_add(1, atomic::Ordering::Relaxed);
+        wn.id = id;
+        // The table owns the window until window_destroy takes it back.
+        let w: *mut window = with_state(|s| s.windows.insert(WindowId(id), wn)).as_ptr();
         (*w).name = xstrdup(c!("")).as_ptr();
         (*w).flags = window_flag::empty();
 
@@ -274,10 +278,6 @@ pub unsafe fn window_create(sx: u32, sy: u32, mut xpixel: u32, mut ypixel: u32) 
 
         (*w).references = 0;
         tailq_init(&raw mut (*w).winlinks);
-
-        (*w).id = NEXT_WINDOW_ID.fetch_add(1, atomic::Ordering::Relaxed);
-        // SAFETY: `wn` is the window just allocated, valid until window_destroy calls remove.
-        with_state(|s| s.windows.insert(WindowId((*w).id), wn));
 
         if gettimeofday(&raw mut (*w).creation_time, null_mut()) != 0 {
             fatal("gettimeofday failed");
@@ -342,8 +342,9 @@ unsafe fn window_destroy(w: *mut window) {
 
         free((*w).name as _);
         let removed = with_state(|s| s.windows.remove(WindowId((*w).id)));
-        debug_assert_eq!(removed, NonNull::new(w));
-        free(w as _);
+        debug_assert!(removed.as_deref().is_some_and(|b| std::ptr::eq(b, w)));
+        // The drop frees the window (it has no field that needs a drop).
+        drop(removed);
     }
 }
 
@@ -1569,18 +1570,20 @@ pub unsafe fn window_pane_create(
 
     unsafe {
         let mut host: [u8; HOST_NAME_MAX + 1] = zeroed();
-        let wpn = xcalloc_::<window_pane>(1);
-        let wp: *mut window_pane = wpn.as_ptr();
-        (*wp).references = 1;
-        (*wp).window = w;
-        (*wp).options = options_create((*w).options);
-        (*wp).flags = window_pane_flags::PANE_STYLECHANGED;
-        (*wp).cmd_status = -1;
+        // SAFETY: all zero bytes are a valid pane (numbers, pointers, C structs, flags, and
+        // screens and a palette that hold only `Option<Box>` fields).
+        let mut wpn = xcalloc_box::<window_pane>();
+        wpn.references = 1;
+        wpn.window = w;
+        wpn.options = options_create((*w).options);
+        wpn.flags = window_pane_flags::PANE_STYLECHANGED;
+        wpn.cmd_status = -1;
 
-        (*wp).id = NEXT_WINDOW_PANE_ID.fetch_add(1, atomic::Ordering::Relaxed);
+        let id = NEXT_WINDOW_PANE_ID.fetch_add(1, atomic::Ordering::Relaxed);
+        wpn.id = id;
 
-        // SAFETY: `wpn` is the pane just allocated, valid until window_pane_free calls remove.
-        with_state(|s| s.panes.insert(PaneId((*wp).id), wpn));
+        // The table owns the pane until window_pane_free takes it back.
+        let wp: *mut window_pane = with_state(|s| s.panes.insert(PaneId(id), wpn)).as_ptr();
 
         (*wp).fd = -1;
 
@@ -1734,8 +1737,10 @@ unsafe fn window_pane_free(wp: *mut window_pane) {
         style_ranges_free(&raw mut (*wp).border_status_line.ranges);
         free_((*wp).border_status_line.expanded);
         let removed = with_state(|s| s.panes.remove(PaneId((*wp).id)));
-        debug_assert_eq!(removed, NonNull::new(wp));
-        free(wp as _);
+        debug_assert!(removed.as_deref().is_some_and(|b| std::ptr::eq(b, wp)));
+        // The drop frees the pane. The two screens and the palette are empty after the frees
+        // above, so their fields drop nothing more.
+        drop(removed);
     }
 }
 

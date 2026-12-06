@@ -47,6 +47,15 @@ pub fn xcalloc_<T>(nmemb: usize) -> NonNull<T> {
     xcalloc(nmemb, size_of::<T>()).cast()
 }
 
+/// A `Box` of `T` made from zero bytes, as `xcalloc_` makes it (for a struct that a table owns).
+///
+/// # Safety
+/// All zero bytes are a valid `T`.
+pub unsafe fn xcalloc_box<T>() -> Box<T> {
+    // SAFETY: the caller promises that zero bytes are a valid `T`.
+    unsafe { Box::<T>::new_zeroed().assume_init() }
+}
+
 pub unsafe fn xcalloc1<'a, T>() -> &'a mut T {
     let mut ptr: NonNull<T> = xcalloc(1, size_of::<T>()).cast();
     unsafe { ptr.as_mut() }

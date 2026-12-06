@@ -1,8 +1,10 @@
 //! Tables of server objects, keyed by typed IDs.
 //!
-//! A table holds raw pointers: the allocation and the free of the objects stay with the code that
-//! owns them. `insert` runs where the object is linked, `close` where it is unlinked and `remove`
-//! right before the free.
+//! A table owns its objects: `insert` takes a `Box` and `remove` gives it back, so the caller
+//! drops it at the point where C frees the object. The table keeps a raw pointer from
+//! `Box::into_raw`, so the raw pointers of old code stay valid. `insert` runs where the object is
+//! linked, `close` where it is unlinked and `remove` right before the free. The client table
+//! keeps raw pointers (`insert_raw`, `remove_raw`): its structs are made from zero bytes.
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -46,14 +48,23 @@ pub struct Table<K, T> {
     /// Entries sorted by key. IDs come from counters that only go up, so `insert` adds at the
     /// end. For the tens of objects of a server a sorted `Vec` is faster than a tree, also for
     /// the cursor step that `tty_write` does for each drawn cell.
-    entries: RefCell<Vec<(K, NonNull<T>, Life)>>,
+    entries: RefCell<Vec<Entry<K, T>>>,
     /// -1 while a `with_mut` is active, else the number of active `with`.
     borrows: Cell<isize>,
 }
 
+struct Entry<K, T> {
+    id: K,
+    ptr: NonNull<T>,
+    life: Life,
+    /// True if `ptr` comes from `Box::into_raw` in `insert`: only then `remove` may rebuild the
+    /// `Box`.
+    owned: bool,
+}
+
 /// The index of `id` in the sorted entries, or the index where it goes.
-fn position<K: Ord, T>(entries: &[(K, NonNull<T>, Life)], id: &K) -> Result<usize, usize> {
-    entries.binary_search_by(|e| e.0.cmp(id))
+fn position<K: Ord, T>(entries: &[Entry<K, T>], id: &K) -> Result<usize, usize> {
+    entries.binary_search_by(|e| e.id.cmp(id))
 }
 
 /// Undoes the change of `Table::borrows` on drop, also when `f` panics.
@@ -93,17 +104,37 @@ impl<K: Ord + Copy, T> Table<K, T> {
         }
     }
 
-    /// Add a live entry.
+    /// Add a live entry that owns the object. The pointer that old code uses is the one given
+    /// back: it stays valid until `remove(id)` returns the `Box`.
+    pub fn insert(&self, id: K, object: Box<T>) -> NonNull<T> {
+        let ptr = NonNull::from(Box::leak(object));
+        self.add_entry(id, ptr, true);
+        ptr
+    }
+
+    /// Add a live entry for an object that the table does not own: the caller allocates and frees
+    /// it (adapter for the client table, whose structs are made from zero bytes). `remove` panics
+    /// on such an entry, `remove_raw` gives the pointer back.
     ///
     /// # Safety
     /// `ptr` points to a `T` that is initialized before any `with` or `with_mut` on this ID, and
-    /// stays valid until `remove(id)` returns.
-    pub unsafe fn insert(&self, id: K, ptr: NonNull<T>) {
+    /// stays valid until `remove_raw(id)` returns.
+    pub unsafe fn insert_raw(&self, id: K, ptr: NonNull<T>) {
+        self.add_entry(id, ptr, false);
+    }
+
+    fn add_entry(&self, id: K, ptr: NonNull<T>, owned: bool) {
         let mut v = self.entries.borrow_mut();
+        let entry = Entry {
+            id,
+            ptr,
+            life: Life::Live,
+            owned,
+        };
         let old = match position(&v, &id) {
-            Ok(i) => Some(std::mem::replace(&mut v[i], (id, ptr, Life::Live))),
+            Ok(i) => Some(std::mem::replace(&mut v[i], entry)),
             Err(i) => {
-                v.insert(i, (id, ptr, Life::Live));
+                v.insert(i, entry);
                 None
             }
         };
@@ -116,19 +147,39 @@ impl<K: Ord + Copy, T> Table<K, T> {
         assert_eq!(self.borrows.get(), 0, "close: a with or with_mut is active");
         let mut v = self.entries.borrow_mut();
         if let Ok(i) = position(&v, &id) {
-            v[i].2 = Life::Closed;
+            v[i].life = Life::Closed;
         }
     }
 
-    /// Every build panics while any `with` or `with_mut` of this table runs.
-    pub fn remove(&self, id: K) -> Option<NonNull<T>> {
+    /// End the entry and give the object back: the caller drops it where C frees it. The table
+    /// never drops an object itself. Every build panics while any `with` or `with_mut` of this
+    /// table runs, and when the entry was made by `insert_raw`.
+    pub fn remove(&self, id: K) -> Option<Box<T>> {
+        let (ptr, owned) = self.take_entry(id)?;
+        assert!(owned, "remove: the entry was made by insert_raw");
+        // SAFETY: an owned entry holds the pointer of `Box::into_raw` (see `insert`). The entry
+        // is gone, so no other `Box` is made from it, and the caller gets the only owner. Old raw
+        // pointers to the object dangle after the caller drops it, as after a C free.
+        Some(unsafe { Box::from_raw(ptr.as_ptr()) })
+    }
+
+    /// End the entry of an object that `insert_raw` added, and give its pointer back. Every build
+    /// panics while any `with` or `with_mut` of this table runs.
+    pub fn remove_raw(&self, id: K) -> Option<NonNull<T>> {
+        self.take_entry(id).map(|(ptr, _)| ptr)
+    }
+
+    fn take_entry(&self, id: K) -> Option<(NonNull<T>, bool)> {
         assert_eq!(
             self.borrows.get(),
             0,
             "remove: a with or with_mut is active"
         );
         let mut v = self.entries.borrow_mut();
-        position(&v, &id).ok().map(|i| v.remove(i).1)
+        position(&v, &id).ok().map(|i| {
+            let e = v.remove(i);
+            (e.ptr, e.owned)
+        })
     }
 
     /// Run `f` on the live object with this ID. The map is not borrowed while `f` runs. Every
@@ -143,8 +194,8 @@ impl<K: Ord + Copy, T> Table<K, T> {
         // The guard comes first: a nested call panics whatever the data is.
         let _guard = self.borrow_guard(false);
         let p = self.find(id)?;
-        // SAFETY: the entry is live, so `insert` promised a valid `T` until `remove`, and the old
-        // code owns the allocation. The guard rejects a `with_mut` of this table while this
+        // SAFETY: the entry is live, so the object is valid until `remove` (the table owns it, or
+        // `insert_raw` promised it). The guard rejects a `with_mut` of this table while this
         // shared borrow lives, so safe code cannot make a mutable reference to it. A write
         // through a raw pointer while `f` runs is the caller duty.
         Some(f(unsafe { p.as_ref() }))
@@ -163,8 +214,8 @@ impl<K: Ord + Copy, T> Table<K, T> {
         // The guard comes first: a nested call panics whatever the data is.
         let _guard = self.borrow_guard(true);
         let mut p = self.find(id)?;
-        // SAFETY: the entry is live, so `insert` promised a valid `T` until `remove`, and the old
-        // code owns the allocation. The guard rejects any `with` or `with_mut` of this table while
+        // SAFETY: the entry is live, so the object is valid until `remove` (the table owns it, or
+        // `insert_raw` promised it). The guard rejects any `with` or `with_mut` of this table while
         // this borrow lives, so safe code cannot make a second reference to it. A read or write
         // through a raw pointer while `f` runs is the caller duty.
         Some(f(unsafe { p.as_mut() }))
@@ -174,7 +225,7 @@ impl<K: Ord + Copy, T> Table<K, T> {
     pub fn find(&self, id: K) -> Option<NonNull<T>> {
         let v = self.entries.borrow();
         match position(&v, &id) {
-            Ok(i) if v[i].2 == Life::Live => Some(v[i].1),
+            Ok(i) if v[i].life == Life::Live => Some(v[i].ptr),
             _ => None,
         }
     }
@@ -182,17 +233,17 @@ impl<K: Ord + Copy, T> Table<K, T> {
     /// The entry with this ID, live or closed.
     pub fn get(&self, id: K) -> Option<NonNull<T>> {
         let v = self.entries.borrow();
-        position(&v, &id).ok().map(|i| v[i].1)
+        position(&v, &id).ok().map(|i| v[i].ptr)
     }
 
     /// The first live entry with a key greater than `after` (the first live entry for `None`).
     pub fn next_live(&self, after: Option<K>) -> Option<(K, NonNull<T>)> {
         let v = self.entries.borrow();
-        let start = after.map_or(0, |k| v.partition_point(|e| e.0 <= k));
+        let start = after.map_or(0, |k| v.partition_point(|e| e.id <= k));
         v[start..]
             .iter()
-            .find(|e| e.2 == Life::Live)
-            .map(|e| (e.0, e.1))
+            .find(|e| e.life == Life::Live)
+            .map(|e| (e.id, e.ptr))
     }
 
     /// Run `f` on each live entry in key order, under one shared borrow of the table, until `f`
@@ -201,7 +252,7 @@ impl<K: Ord + Copy, T> Table<K, T> {
     /// cursor (`all_clients` and the like).
     pub fn for_each_live(&self, mut f: impl FnMut(NonNull<T>) -> ControlFlow<()>) {
         for e in self.entries.borrow().iter() {
-            if e.2 == Life::Live && f(e.1).is_break() {
+            if e.life == Life::Live && f(e.ptr).is_break() {
                 break;
             }
         }
@@ -222,7 +273,7 @@ impl<K: Ord + Copy, T> Table<K, T> {
         self.entries
             .borrow()
             .iter()
-            .filter(|e| e.2 == Life::Live)
+            .filter(|e| e.life == Life::Live)
             .count()
     }
 
@@ -231,7 +282,7 @@ impl<K: Ord + Copy, T> Table<K, T> {
         self.entries
             .borrow()
             .iter()
-            .any(|e| e.2 == Life::Live && std::ptr::eq(e.1.as_ptr(), p))
+            .any(|e| e.life == Life::Live && std::ptr::eq(e.ptr.as_ptr(), p))
     }
 }
 
@@ -392,18 +443,17 @@ pub fn for_each_client(f: impl FnMut(NonNull<client>) -> ControlFlow<()>) {
     with_state(|s| s.clients.for_each_live(f));
 }
 
-/// Add a session to the table and to the name index.
-///
-/// # Safety
-/// `s` points to a `session` that is initialized before any `with` or `with_mut` on this ID, and
-/// stays valid until `remove_session(id)` returns.
-pub unsafe fn insert_session(id: SessionId, name: &str, s: NonNull<session>) {
+/// Add a session to the table and to the name index (under its own ID and name). The pointer that
+/// old code uses is the one given back: it stays valid until `remove_session` returns the `Box`.
+pub fn insert_session(s: Box<session>) -> NonNull<session> {
+    let id = SessionId(s.id);
+    let name: Rc<str> = (&*s.name).into();
     with_state(|st| {
-        // SAFETY: the caller keeps the promise of this function.
-        unsafe { st.sessions.insert(id, s) };
-        let old = st.session_names.borrow_mut().insert(name.into(), id);
+        let p = st.sessions.insert(id, s);
+        let old = st.session_names.borrow_mut().insert(name, id);
         debug_assert!(old.is_none(), "session name inserted twice");
-    });
+        p
+    })
 }
 
 /// Take a session out of the name index and mark its entry closed. `name` is its current name.
@@ -415,8 +465,8 @@ pub fn close_session(id: SessionId, name: &str) {
     });
 }
 
-/// End the entry of a session: call it right before the free.
-pub fn remove_session(id: SessionId) -> Option<NonNull<session>> {
+/// End the entry of a session and give the session back: the caller drops it where C frees it.
+pub fn remove_session(id: SessionId) -> Option<Box<session>> {
     with_state(|st| st.sessions.remove(id))
 }
 
@@ -459,18 +509,29 @@ pub fn session_is_live(s: *const session) -> bool {
     with_state(|st| st.sessions.contains_live(s))
 }
 
-/// Add a session group under its name.
-pub fn insert_session_group(name: &str, g: NonNull<session_group>) {
+/// Add a session group under its name (the name in the group). The pointer that old code uses is
+/// the one given back: it stays valid until `remove_session_group` returns the `Box`.
+pub fn insert_session_group(g: Box<session_group>) -> NonNull<session_group> {
+    let name: Rc<str> = (&*g.name).into();
+    let p = NonNull::from(Box::leak(g));
+    add_session_group(name, p);
+    p
+}
+
+fn add_session_group(name: Rc<str>, p: NonNull<session_group>) {
     with_state(|st| {
-        let old = st.session_groups.borrow_mut().insert(name.into(), g);
+        let old = st.session_groups.borrow_mut().insert(name, p);
         debug_assert!(old.is_none(), "session group name inserted twice");
     });
 }
 
-/// Take a session group out of the map: call it right before the free, with the name the group
-/// was inserted under.
-pub fn remove_session_group(name: &str) -> Option<NonNull<session_group>> {
-    with_state(|st| st.session_groups.borrow_mut().remove(name))
+/// Take a session group out of the map and give it back: the caller drops it where C frees it,
+/// with the name the group was inserted under.
+pub fn remove_session_group(name: &str) -> Option<Box<session_group>> {
+    let p = with_state(|st| st.session_groups.borrow_mut().remove(name))?;
+    // SAFETY: the map holds only pointers of `Box::into_raw` from `insert_session_group`, and
+    // the entry is gone, so the caller gets the only owner.
+    Some(unsafe { Box::from_raw(p.as_ptr()) })
 }
 
 /// The session group with this name.
@@ -499,18 +560,34 @@ mod tests {
     fn insert_fake<K: Ord + Copy, T>(t: &Table<K, T>, id: K, p: NonNull<T>) {
         // SAFETY: a test that uses this never dereferences the pointer: it calls no `with` or
         // `with_mut` on the table.
-        unsafe { t.insert(id, p) };
+        unsafe { t.insert_raw(id, p) };
     }
 
     fn insert_fake_session(id: SessionId, name: &str, p: NonNull<session>) {
-        // SAFETY: a test that uses this never dereferences the pointer.
-        unsafe { insert_session(id, name, p) };
+        with_state(|st| {
+            // SAFETY: a test that uses this never dereferences the pointer.
+            unsafe { st.sessions.insert_raw(id, p) };
+            st.session_names.borrow_mut().insert(name.into(), id);
+        });
+    }
+
+    fn remove_fake_session(id: SessionId) -> Option<NonNull<session>> {
+        with_state(|st| st.sessions.remove_raw(id))
+    }
+
+    fn insert_fake_group(name: &str, g: NonNull<session_group>) {
+        add_session_group(name.into(), g);
+    }
+
+    /// Take a group out of the map without making a `Box` of the fake pointer.
+    fn remove_fake_group(name: &str) -> Option<NonNull<session_group>> {
+        with_state(|st| st.session_groups.borrow_mut().remove(name))
     }
 
     fn insert_ref(t: &Table<WindowId, u32>, id: WindowId, v: &mut u32) {
         // SAFETY: the test declares `v` before `t` and does not touch `v` while `t` is used, so
         // the pointer stays valid and no other reference to `v` exists.
-        unsafe { t.insert(id, NonNull::from(v)) };
+        unsafe { t.insert_raw(id, NonNull::from(v)) };
     }
 
     fn live_keys(t: &Table<WindowId, u32>) -> Vec<u32> {
@@ -558,7 +635,7 @@ mod tests {
         let t = Table::<WindowId, u32>::new();
         insert_fake(&t, WindowId(1), ptr());
         t.for_each_live(|_| {
-            t.remove(WindowId(1));
+            t.remove_raw(WindowId(1));
             ControlFlow::Continue(())
         });
     }
@@ -589,7 +666,7 @@ mod tests {
         let out = walk(&t, |k| {
             if k == 3 {
                 t.close(WindowId(1));
-                t.remove(WindowId(1));
+                t.remove_raw(WindowId(1));
             }
         });
         assert_eq!(out, [1, 2, 3, 4]);
@@ -612,7 +689,7 @@ mod tests {
         let p = ptr();
         insert_fake(&t, WindowId(1), p);
         t.close(WindowId(1));
-        assert_eq!(t.remove(WindowId(1)), Some(p));
+        assert_eq!(t.remove_raw(WindowId(1)), Some(p));
         assert_eq!(t.get(WindowId(1)), None);
     }
 
@@ -639,7 +716,7 @@ mod tests {
             if k == 2 {
                 for g in [2, 3] {
                     t.close(WindowId(g));
-                    t.remove(WindowId(g));
+                    t.remove_raw(WindowId(g));
                 }
             }
         });
@@ -760,7 +837,7 @@ mod tests {
         let mut v = 7u32;
         let t = Table::<WindowId, u32>::new();
         insert_ref(&t, WindowId(1), &mut v);
-        t.with(WindowId(1), |_| t.remove(WindowId(1)));
+        t.with(WindowId(1), |_| t.remove_raw(WindowId(1)));
     }
 
     #[test]
@@ -801,14 +878,14 @@ mod tests {
                 // Remove the next window in the loop body.
                 with_state(|s| {
                     s.windows.close(WindowId(2));
-                    s.windows.remove(WindowId(2));
+                    s.windows.remove_raw(WindowId(2));
                 });
             }
         }
         assert_eq!(visited, [at(1), at(3)]);
         with_state(|s| {
-            s.windows.remove(WindowId(1));
-            s.windows.remove(WindowId(3));
+            s.windows.remove_raw(WindowId(1));
+            s.windows.remove_raw(WindowId(3));
         });
         assert!(with_state(|s| s.windows.is_empty_live()));
     }
@@ -855,7 +932,7 @@ mod tests {
             if id != 1 {
                 close_session(SessionId(id), name);
             }
-            assert_eq!(remove_session(SessionId(id)), Some(session_at(id)));
+            assert_eq!(remove_fake_session(SessionId(id)), Some(session_at(id)));
         }
         assert_eq!(session_ids(), Vec::<u32>::new());
     }
@@ -869,12 +946,12 @@ mod tests {
         close_session(SessionId(1), "a");
         assert!(!session_is_live(session_at(1).as_ptr()));
         assert!(session_is_live(session_at(2).as_ptr()));
-        remove_session(SessionId(1));
+        remove_fake_session(SessionId(1));
         assert!(!session_is_live(session_at(1).as_ptr()));
         // A pointer that was never inserted.
         assert!(!session_is_live(session_at(9).as_ptr()));
         close_session(SessionId(2), "b");
-        remove_session(SessionId(2));
+        remove_fake_session(SessionId(2));
         assert!(!session_is_live(session_at(2).as_ptr()));
     }
 
@@ -893,22 +970,22 @@ mod tests {
     fn session_groups_by_name() {
         // Byte order: "B" < "a" < "b".
         for (k, name) in [(1, "b"), (2, "a"), (3, "B")] {
-            insert_session_group(name, group_at(k));
+            insert_fake_group(name, group_at(k));
         }
         assert_eq!(group_ids(), [3, 2, 1]);
         assert_eq!(find_session_group("a"), Some(group_at(2)));
 
-        assert_eq!(remove_session_group("a"), Some(group_at(2)));
+        assert_eq!(remove_fake_group("a"), Some(group_at(2)));
         assert_eq!(find_session_group("a"), None);
         assert_eq!(group_ids(), [3, 1]);
-        assert_eq!(remove_session_group("a"), None);
+        assert_eq!(remove_fake_group("a"), None);
 
         // The name of a removed group is free again.
-        insert_session_group("a", group_at(4));
+        insert_fake_group("a", group_at(4));
         assert_eq!(group_ids(), [3, 4, 1]);
 
         for name in ["a", "b", "B"] {
-            assert!(remove_session_group(name).is_some());
+            assert!(remove_fake_group(name).is_some());
         }
         assert_eq!(group_ids(), Vec::<usize>::new());
     }
@@ -916,7 +993,7 @@ mod tests {
     #[test]
     fn all_session_groups_survives_remove_in_body() {
         for (k, name) in [(1, "a"), (2, "b"), (3, "c")] {
-            insert_session_group(name, group_at(k));
+            insert_fake_group(name, group_at(k));
         }
         let mut visited = Vec::new();
         // take(): a broken cursor fails the test instead of looping for ever.
@@ -924,12 +1001,12 @@ mod tests {
             visited.push(p.as_ptr() as usize / 0x100);
             if visited.len() == 1 {
                 // Remove the current group and the next one in the loop body.
-                remove_session_group("a");
-                remove_session_group("b");
+                remove_fake_group("a");
+                remove_fake_group("b");
             }
         }
         assert_eq!(visited, [1, 3]);
-        remove_session_group("c");
+        remove_fake_group("c");
         assert_eq!(group_ids(), Vec::<usize>::new());
     }
 
@@ -951,7 +1028,7 @@ mod tests {
         assert_eq!(visited, [1, 3]);
         close_session(SessionId(3), "c");
         for id in 1..=3 {
-            remove_session(SessionId(id));
+            remove_fake_session(SessionId(id));
         }
         assert_eq!(session_ids(), Vec::<u32>::new());
     }
@@ -993,7 +1070,7 @@ mod tests {
             Some(client_at(7))
         );
         for id in 5..=7 {
-            with_state(|s| s.clients.remove(ClientId(id)));
+            with_state(|s| s.clients.remove_raw(ClientId(id)));
         }
         assert!(with_state(|s| s.clients.is_empty_live()));
     }
@@ -1014,7 +1091,7 @@ mod tests {
                 with_state(|s| {
                     for id in [1, 2] {
                         s.clients.close(ClientId(id));
-                        s.clients.remove(ClientId(id));
+                        s.clients.remove_raw(ClientId(id));
                     }
                 });
             }
@@ -1022,8 +1099,67 @@ mod tests {
         assert_eq!(visited, [1, 3]);
         with_state(|s| {
             s.clients.close(ClientId(3));
-            s.clients.remove(ClientId(3));
+            s.clients.remove_raw(ClientId(3));
         });
         assert_eq!(client_ids(), Vec::<u64>::new());
+    }
+
+    /// Counts its drops.
+    struct DropCount(Rc<Cell<u32>>);
+
+    impl Drop for DropCount {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    #[test]
+    fn remove_gives_the_box_back_and_a_drop_runs_once() {
+        let drops = Rc::new(Cell::new(0));
+        let t = Table::<WindowId, DropCount>::new();
+        let p = t.insert(WindowId(1), Box::new(DropCount(Rc::clone(&drops))));
+        assert_eq!(t.find(WindowId(1)), Some(p));
+        t.close(WindowId(1));
+        let b = t.remove(WindowId(1)).unwrap();
+        assert!(std::ptr::eq(&*b, p.as_ptr()));
+        assert_eq!(t.get(WindowId(1)), None);
+        // The table never drops an object: the caller does.
+        assert_eq!(drops.get(), 0);
+        drop(b);
+        assert_eq!(drops.get(), 1);
+        assert!(t.remove(WindowId(1)).is_none());
+    }
+
+    #[test]
+    fn with_mut_changes_the_owned_object() {
+        let t = Table::<WindowId, u32>::new();
+        let p = t.insert(WindowId(1), Box::new(7));
+        assert_eq!(
+            t.with_mut(WindowId(1), |x| std::mem::replace(x, 9)),
+            Some(7)
+        );
+        // SAFETY: the object is live and no scope is active.
+        assert_eq!(unsafe { *p.as_ptr() }, 9);
+        assert_eq!(t.remove(WindowId(1)).as_deref(), Some(&9));
+    }
+
+    #[test]
+    #[should_panic(expected = "remove: the entry was made by insert_raw")]
+    fn remove_of_a_raw_entry_panics() {
+        let t = Table::<WindowId, u32>::new();
+        insert_fake(&t, WindowId(1), ptr());
+        t.remove(WindowId(1));
+    }
+
+    /// A kind that gets no drop glue gets none by mistake: a new field with an owner (Vec, Box,
+    /// Option<Box>, String) in a kind makes the drop of its Box free that field, so the code
+    /// that frees the kind has to be checked first.
+    #[test]
+    fn drop_glue_of_the_owned_kinds() {
+        assert!(!std::mem::needs_drop::<window>());
+        // The screens, the palette and the name: freed by their Drop, after the explicit frees.
+        assert!(std::mem::needs_drop::<window_pane>());
+        assert!(std::mem::needs_drop::<session>());
+        assert!(std::mem::needs_drop::<session_group>());
     }
 }

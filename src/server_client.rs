@@ -299,7 +299,7 @@ pub unsafe fn server_client_create(fd: i32) -> *mut client {
 
         (*c).id = NEXT_CLIENT_ID.fetch_add(1, atomic::Ordering::Relaxed);
         // SAFETY: `cn` is the client just allocated, valid until server_client_free calls remove.
-        with_state(|s| s.clients.insert(ClientId((*c).id), cn));
+        with_state(|s| s.clients.insert_raw(ClientId((*c).id), cn));
         log_debug!("new client {:p}", c);
         c
     }
@@ -605,7 +605,7 @@ pub unsafe extern "C-unwind" fn server_client_free(_fd: i32, _events: i16, arg: 
             cmdq_free((*c).queue);
             free_((*c).name.cast_mut());
             free_((*c).user.cast_mut());
-            let removed = with_state(|s| s.clients.remove(id));
+            let removed = with_state(|s| s.clients.remove_raw(id));
             debug_assert_eq!(removed, NonNull::new(c));
             free_(c);
         }
