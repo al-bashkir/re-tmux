@@ -118,16 +118,32 @@ pub unsafe fn session_winlinks_empty(s: *const session) -> bool {
     unsafe { (*s).windows.is_empty() }
 }
 
+/// The current winlink of a session.
+pub fn session_curw(s: SessionId) -> Option<WinlinkId> {
+    with_state(|st| st.sessions.with_any(s, |s| s.curw_id)).flatten()
+}
+
 /// Set the current winlink of a session and the mirror pointer of it (the only writer of both).
+pub fn session_set_curw_id(s: SessionId, wl: Option<WinlinkId>) {
+    let curw = wl.map_or(null_mut(), winlink_ptr);
+    with_state(|st| {
+        st.sessions.with_mut_any(s, |s| {
+            s.curw_id = wl;
+            s.curw = curw;
+        })
+    });
+}
+
+/// Set the current winlink of a session and the mirror pointer of it (adapter for the old callers
+/// that have pointers).
 ///
 /// # Safety
 /// `s` points to a live or closed session, and `wl` is null or points to a live winlink.
 pub unsafe fn session_set_curw(s: *mut session, wl: *mut winlink) {
     // SAFETY: the caller gives a valid session, and a valid winlink if `wl` is not null.
-    unsafe {
-        (*s).curw_id = if wl.is_null() { None } else { Some((*wl).id) };
-        (*s).curw = wl;
-    }
+    session_set_curw_id(SessionId(unsafe { (*s).id }), unsafe {
+        (!wl.is_null()).then(|| (*wl).id)
+    });
 }
 
 impl session {
@@ -430,214 +446,316 @@ pub unsafe fn session_previous_session(s: *mut session, sort_crit: &sort_criteri
     }
 }
 
-/// Attach a window to a session.
-pub unsafe fn session_attach(
-    s: *mut session,
-    w: *mut window,
-    idx: i32,
-    cause: *mut *mut u8,
-) -> *mut winlink {
-    unsafe {
-        let wl = winlink_add(&raw mut (*s).windows, idx);
-
-        if wl.is_null() {
-            *cause = format_nul!("index in use: {}", idx);
-            return null_mut();
-        }
-        winlink_set_session(wl, s);
-        winlink_set_window(wl, w);
-        events_fire_winlink("window-linked", wl);
-
-        session_group_synchronize_from(s);
-        wl
+/// Synchronize the session group of a session to it (adapter for the group functions, which have
+/// pointers).
+fn group_synchronize_from(s: SessionId) {
+    let s = session_ptr_any(s);
+    if !s.is_null() {
+        // SAFETY: `s` is the pointer of a session in its table.
+        unsafe { session_group_synchronize_from(s) };
     }
 }
 
-/// Detach a window from a session. Returns 1 if the window has not been detached - the caller
-/// must destroy the session.
-pub unsafe fn session_detach(s: *mut session, wl: *mut winlink) -> i32 {
-    unsafe {
-        if session_winlink_first(s) == wl && session_winlink_last(s) == wl {
-            return 1;
-        }
+/// Attach a window to a session at a window index (a negative index asks for the first free index
+/// from `!idx` on). The error is the text for the user.
+pub fn session_attach(s: SessionId, w: WindowId, idx: i32) -> Result<WinlinkId, Vec<u8>> {
+    let Some(wl) = session_winlink_add(s, idx) else {
+        return Err(format!("index in use: {idx}").into_bytes());
+    };
+    winlink_set_window_id(wl, w);
+    events_fire_winlink_id("window-linked", wl);
 
-        if (*s).curw == wl && session_last(s) != 0 && session_previous(s, false) != 0 {
-            session_next(s, false);
-        }
-
-        (*wl).flags &= !WINLINK_ALERTFLAGS;
-        events_fire_winlink("window-unlinked", wl);
-        winlink_stack_remove(s, wl);
-        winlink_remove(&raw mut (*s).windows, wl);
-
-        session_group_synchronize_from(s);
-
-        0
-    }
+    group_synchronize_from(s);
+    Ok(wl)
 }
 
-/// Return if session has window.
+/// Detach a window from a session. False if the window has not been detached (it is the only
+/// window): the caller must destroy the session.
+pub fn session_detach(s: SessionId, wl: WinlinkId) -> bool {
+    if session_first_winlink(s) == Some(wl) && session_last_winlink(s) == Some(wl) {
+        return false;
+    }
+
+    if session_curw(s) == Some(wl)
+        && session_last_id(s) != WindowMove::Moved
+        && session_previous_id(s, false) != WindowMove::Moved
+    {
+        session_next_id(s, false);
+    }
+
+    with_state(|st| st.winlinks.with_mut(wl, |x| x.flags &= !WINLINK_ALERTFLAGS));
+    events_fire_winlink_id("window-unlinked", wl);
+    winlink_stack_remove_id(s, wl);
+    session_winlink_remove(s, wl);
+
+    group_synchronize_from(s);
+
+    true
+}
+
+/// True if a window is shown in a winlink of a session.
+pub fn session_has_window(s: SessionId, w: WindowId) -> bool {
+    with_state(|st| {
+        st.windows.with_any(w, |w| {
+            w.winlinks
+                .iter()
+                .any(|&wl| st.winlinks.with(wl, |x| x.session_id == Some(s)) == Some(true))
+        })
+    }) == Some(true)
+}
+
+/// Return if session has window (adapter for the old callers that have pointers). A null session
+/// has no window.
+///
+/// # Safety
+/// `s` is null or points to a live or closed session, and `w` to a live or closed window.
 pub unsafe fn session_has(s: *mut session, w: *mut window) -> bool {
-    unsafe { window_winlinks(w).any(|wl| (*wl.as_ptr()).session == s) }
-}
-
-/// Return 1 if a window is linked outside this session (not including session groups). The window must be in this session!
-pub unsafe fn session_is_linked(s: *mut session, w: *mut window) -> bool {
-    unsafe {
-        let sg = session_group_contains(s);
-        if !sg.is_null() {
-            return window_references(WindowId((*w).id)) != session_group_count(sg);
-        }
-        window_references(WindowId((*w).id)) != 1
+    if s.is_null() {
+        return false;
     }
+
+    // SAFETY: the caller gives a valid session and window.
+    session_has_window(SessionId(unsafe { (*s).id }), WindowId(unsafe { (*w).id }))
 }
 
-pub unsafe fn session_next_alert(mut wl: *mut winlink) -> *mut winlink {
-    unsafe {
-        while !wl.is_null() {
-            if (*wl).flags.intersects(WINLINK_ALERTFLAGS) {
-                break;
-            }
-            wl = winlink_next(wl);
+/// Return 1 if a window is linked outside this session (not including session groups). The window
+/// must be in this session!
+pub fn session_is_linked(s: SessionId, w: WindowId) -> bool {
+    // A session is not in a group, or in a group of this size.
+    let group_size = {
+        let s = session_ptr_any(s);
+        // SAFETY: `s` is null or the pointer of a session in its table, and the group that the
+        // function gives is in its table.
+        unsafe {
+            let sg = session_group_contains(s);
+            (!sg.is_null()).then(|| session_group_count(sg))
         }
+    };
+    // The C quirk stays: the references to the window are compared with the group size, and the
+    // count has the references of the payloads and of a queued alert, too.
+    window_references(w) != group_size.unwrap_or(1)
+}
+
+/// The first winlink from `wl` on, in index order, that has an alert.
+pub fn session_next_alert(mut wl: Option<WinlinkId>) -> Option<WinlinkId> {
+    while let Some(id) = wl {
+        if winlink_has_alert(id) {
+            break;
+        }
+        wl = winlink_next_id(id);
     }
     wl
 }
 
-/// Move session to next window.
-pub unsafe fn session_next(s: *mut session, alert: bool) -> i32 {
-    unsafe {
-        if (*s).curw.is_null() {
-            return -1;
+/// The first winlink from `wl` back, in index order, that has an alert.
+pub fn session_previous_alert(mut wl: Option<WinlinkId>) -> Option<WinlinkId> {
+    while let Some(id) = wl {
+        if winlink_has_alert(id) {
+            break;
         }
+        wl = winlink_previous_id(id);
+    }
+    wl
+}
 
-        let mut wl = winlink_next((*s).curw);
-        if alert {
-            wl = session_next_alert(wl);
+/// The result of a move to another window of a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowMove {
+    /// There is no such window, or no current window.
+    Failed,
+    /// The window is the current window now.
+    Moved,
+    /// The window was the current window already.
+    Unchanged,
+}
+
+impl WindowMove {
+    /// The result as the old callers have it: -1, 0 or 1.
+    pub fn code(self) -> i32 {
+        match self {
+            Self::Failed => -1,
+            Self::Moved => 0,
+            Self::Unchanged => 1,
         }
-        if wl.is_null() {
-            wl = session_winlink_first(s);
-            if alert
-                && ({
-                    (wl = session_next_alert(wl));
-                    wl.is_null()
-                })
-            {
-                return -1;
-            }
-        }
-        session_set_current(s, wl)
     }
 }
 
-pub unsafe fn session_previous_alert(mut wl: *mut winlink) -> *mut winlink {
-    unsafe {
-        while !wl.is_null() {
-            if (*wl).flags.intersects(WINLINK_ALERTFLAGS) {
-                break;
-            }
-            wl = winlink_previous(wl);
-        }
-        wl
+/// Move session to next window.
+pub fn session_next_id(s: SessionId, alert: bool) -> WindowMove {
+    let Some(curw) = session_curw(s) else {
+        return WindowMove::Failed;
+    };
+
+    let mut wl = winlink_next_id(curw);
+    if alert {
+        wl = session_next_alert(wl);
     }
+    if wl.is_none() {
+        wl = session_first_winlink(s);
+        if alert {
+            wl = session_next_alert(wl);
+            if wl.is_none() {
+                return WindowMove::Failed;
+            }
+        }
+    }
+    session_set_current_id(s, wl)
 }
 
 /// Move session to previous window.
-pub unsafe fn session_previous(s: *mut session, alert: bool) -> i32 {
-    unsafe {
-        if (*s).curw.is_null() {
-            return -1;
-        }
+pub fn session_previous_id(s: SessionId, alert: bool) -> WindowMove {
+    let Some(curw) = session_curw(s) else {
+        return WindowMove::Failed;
+    };
 
-        let mut wl = winlink_previous((*s).curw);
+    let mut wl = winlink_previous_id(curw);
+    if alert {
+        wl = session_previous_alert(wl);
+    }
+    if wl.is_none() {
+        wl = session_last_winlink(s);
         if alert {
             wl = session_previous_alert(wl);
-        }
-        if wl.is_null() {
-            wl = session_winlink_last(s);
-            if alert
-                && ({
-                    (wl = session_previous_alert(wl));
-                    wl.is_null()
-                })
-            {
-                return -1;
+            if wl.is_none() {
+                return WindowMove::Failed;
             }
         }
-        session_set_current(s, wl)
     }
+    session_set_current_id(s, wl)
 }
 
 /// Move session to specific window.
-pub unsafe fn session_select(s: *mut session, idx: i32) -> i32 {
-    unsafe {
-        let wl = winlink_find_by_index(&raw mut (*s).windows, idx);
-        session_set_current(s, wl)
-    }
+pub fn session_select_id(s: SessionId, idx: i32) -> WindowMove {
+    session_set_current_id(s, session_winlink_at(s, idx))
 }
 
 /// Move session to last used window.
-pub unsafe fn session_last(s: *mut session) -> i32 {
-    unsafe {
-        let wl = session_lastw_first(s);
-        if wl.is_null() {
-            return -1;
-        }
-        if wl == (*s).curw {
-            return 1;
-        }
-
-        session_set_current(s, wl)
+pub fn session_last_id(s: SessionId) -> WindowMove {
+    let Some(wl) = session_lastw_ids(s).next() else {
+        return WindowMove::Failed;
+    };
+    if Some(wl) == session_curw(s) {
+        return WindowMove::Unchanged;
     }
+
+    session_set_current_id(s, Some(wl))
+}
+
+/// Update the focus of the panes of a window (adapter for the pane code, which has pointers).
+fn window_update_focus_id(w: WindowId) {
+    let w = window_ptr_any(w);
+    // SAFETY: `w` is null (the function does nothing) or the pointer of a window in its table.
+    unsafe { window_update_focus(w) };
 }
 
 /// Set current winlink to wl.
-pub unsafe fn session_set_current(s: *mut session, wl: *mut winlink) -> i32 {
-    unsafe {
-        let old: *mut winlink = (*s).curw;
+pub fn session_set_current_id(s: SessionId, wl: Option<WinlinkId>) -> WindowMove {
+    let old = session_curw(s);
 
-        if wl.is_null() {
-            return -1;
-        }
-        if wl == (*s).curw {
-            return 1;
-        }
-
-        winlink_stack_remove(s, wl);
-        winlink_stack_push(s, (*s).curw);
-        session_set_curw(s, wl);
-        if options_get_number_(GLOBAL_OPTIONS, "focus-events") != 0 {
-            if !old.is_null() {
-                window_update_focus((*old).window);
-            }
-            window_update_focus((*wl).window);
-        }
-        winlink_clear_flags(wl);
-        window_update_activity(NonNull::new_unchecked((*wl).window));
-        tty_update_window_offset((*wl).window);
-        session_fire_window_changed(s, wl, old);
-        0
+    let Some(wl) = wl else {
+        return WindowMove::Failed;
+    };
+    if Some(wl) == old {
+        return WindowMove::Unchanged;
     }
+
+    winlink_stack_remove_id(s, wl);
+    if let Some(old) = old {
+        winlink_stack_push_id(s, old);
+    }
+    session_set_curw_id(s, Some(wl));
+    let window = winlink_window(wl);
+    if options_global_number("focus-events") != 0 {
+        if let Some(old_window) = old.and_then(winlink_window) {
+            window_update_focus_id(old_window);
+        }
+        if let Some(window) = window {
+            window_update_focus_id(window);
+        }
+    }
+    winlink_clear_flags_id(wl);
+    if let Some(w) = window.and_then(|w| NonNull::new(window_ptr_any(w))) {
+        // SAFETY: `w` is the pointer of a window in its table.
+        unsafe { window_update_activity(w) };
+        // SAFETY: as above; the function only compares the pointer with the windows of the
+        // clients.
+        unsafe { tty_update_window_offset(w.as_ptr()) };
+    }
+    session_fire_window_changed(s, wl, old);
+    WindowMove::Moved
 }
 
 /// Fire the event for a new current window of a session, with the window that was current before.
-unsafe fn session_fire_window_changed(s: *mut session, wl: *mut winlink, old: *mut winlink) {
-    unsafe {
-        let mut ep = event_payload_create();
-        let window = window_id_of((*wl).window);
+fn session_fire_window_changed(s: SessionId, wl: WinlinkId, old: Option<WinlinkId>) {
+    let mut ep = event_payload_create();
+    let window = winlink_window(wl);
+    let idx = winlink_idx(wl);
 
-        events_set_target_winlink(&mut ep, wl);
-        event_payload_set_session_id(&mut ep, "session", session_id_of(s));
+    events_set_target_winlink_id(&mut ep, wl);
+    event_payload_set_session_id(&mut ep, "session", s);
+    if let Some(window) = window {
         event_payload_set_window_id(&mut ep, "window", window);
         event_payload_set_window_id(&mut ep, "new_window", window);
-        event_payload_set_int(&mut ep, "window_index", (*wl).idx);
-        event_payload_set_int(&mut ep, "new_window_index", (*wl).idx);
-        if !old.is_null() {
-            event_payload_set_window_id(&mut ep, "old_window", window_id_of((*old).window));
-            event_payload_set_int(&mut ep, "old_window_index", (*old).idx);
-        }
-        events_fire("session-window-changed", ep);
     }
+    if let Some(idx) = idx {
+        event_payload_set_int(&mut ep, "window_index", idx);
+        event_payload_set_int(&mut ep, "new_window_index", idx);
+    }
+    if let Some(old) = old {
+        if let Some(window) = winlink_window(old) {
+            event_payload_set_window_id(&mut ep, "old_window", window);
+        }
+        if let Some(idx) = winlink_idx(old) {
+            event_payload_set_int(&mut ep, "old_window_index", idx);
+        }
+    }
+    events_fire("session-window-changed", ep);
+}
+
+/// Move session to next window (adapter for the old callers that have a pointer).
+///
+/// # Safety
+/// `s` points to a live or closed session.
+pub unsafe fn session_next(s: *mut session, alert: bool) -> i32 {
+    // SAFETY: the caller gives a valid session.
+    session_next_id(SessionId(unsafe { (*s).id }), alert).code()
+}
+
+/// Move session to previous window (adapter for the old callers that have a pointer).
+///
+/// # Safety
+/// `s` points to a live or closed session.
+pub unsafe fn session_previous(s: *mut session, alert: bool) -> i32 {
+    // SAFETY: the caller gives a valid session.
+    session_previous_id(SessionId(unsafe { (*s).id }), alert).code()
+}
+
+/// Move session to specific window (adapter for the old callers that have a pointer).
+///
+/// # Safety
+/// `s` points to a live or closed session.
+pub unsafe fn session_select(s: *mut session, idx: i32) -> i32 {
+    // SAFETY: the caller gives a valid session.
+    session_select_id(SessionId(unsafe { (*s).id }), idx).code()
+}
+
+/// Move session to last used window (adapter for the old callers that have a pointer).
+///
+/// # Safety
+/// `s` points to a live or closed session.
+pub unsafe fn session_last(s: *mut session) -> i32 {
+    // SAFETY: the caller gives a valid session.
+    session_last_id(SessionId(unsafe { (*s).id })).code()
+}
+
+/// Set current winlink to wl (adapter for the old callers that have pointers).
+///
+/// # Safety
+/// `s` points to a live or closed session, and `wl` is null or points to a live winlink.
+pub unsafe fn session_set_current(s: *mut session, wl: *mut winlink) -> i32 {
+    // SAFETY: the caller gives a valid session, and a valid winlink if `wl` is not null.
+    let (s, wl) = unsafe { (SessionId((*s).id), (!wl.is_null()).then(|| (*wl).id)) };
+    session_set_current_id(s, wl).code()
 }
 
 /// Find the session group containing a session.

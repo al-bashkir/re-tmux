@@ -212,7 +212,8 @@ pub fn events_set_target_pane(ep: &mut event_payload, wp: PaneId) {
     events_set_target_state(ep, &fs);
 }
 
-/// Set the target of a payload to a winlink (adapter for `cmd_find`: a winlink has no ID yet).
+/// Set the target of a payload to a winlink (adapter for `cmd_find`, for the callers that have a
+/// winlink pointer).
 ///
 /// # Safety
 /// `wl` points to a valid winlink in a session.
@@ -316,18 +317,47 @@ pub fn events_fire_pane(name: &str, wp: PaneId) {
     events_fire(name, events_pane_payload(wp));
 }
 
-/// Fire a winlink event (adapter for the callers that have a winlink: it has no ID yet).
-pub unsafe fn events_fire_winlink(name: &str, wl: *mut winlink) {
+/// Set the target of a payload to a winlink (adapter for `cmd_find`). A winlink that is gone has
+/// no target.
+pub fn events_set_target_winlink_id(ep: &mut event_payload, wl: WinlinkId) {
+    let wl = winlink_ptr(wl);
+    if wl.is_null() {
+        return;
+    }
+    // SAFETY: `wl` is in the table of winlinks, so it is valid.
+    unsafe { events_set_target_winlink(ep, wl) };
+}
+
+/// Fire a winlink event. The payload has the session, the window and the window index of the
+/// winlink, if it has them.
+pub fn events_fire_winlink_id(name: &str, wl: WinlinkId) {
     let mut ep = event_payload_create();
 
-    // SAFETY: the caller gives a valid winlink.
-    unsafe {
-        events_set_target_winlink(&mut ep, wl);
-        event_payload_set_session_id(&mut ep, "session", session_id_of((*wl).session));
-        event_payload_set_window_id(&mut ep, "window", window_id_of((*wl).window));
-        event_payload_set_int(&mut ep, "window_index", (*wl).idx);
+    events_set_target_winlink_id(&mut ep, wl);
+    let items = with_state(|st| {
+        st.winlinks.with(wl, |x| {
+            (x.session_id, x.window_ref.as_ref().map(Held::id), x.idx)
+        })
+    });
+    if let Some((session, window, idx)) = items {
+        if let Some(session) = session {
+            event_payload_set_session_id(&mut ep, "session", session);
+        }
+        if let Some(window) = window {
+            event_payload_set_window_id(&mut ep, "window", window);
+        }
+        event_payload_set_int(&mut ep, "window_index", idx);
     }
     events_fire(name, ep);
+}
+
+/// Fire a winlink event (adapter for the callers that have a winlink pointer).
+///
+/// # Safety
+/// `wl` points to a valid winlink.
+pub unsafe fn events_fire_winlink(name: &str, wl: *mut winlink) {
+    // SAFETY: the caller gives a valid winlink.
+    events_fire_winlink_id(name, unsafe { (*wl).id });
 }
 
 #[cfg(test)]

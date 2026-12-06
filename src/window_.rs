@@ -183,16 +183,14 @@ fn window_unlink_winlink(w: WindowId, wl: WinlinkId) {
     });
 }
 
-/// Set the session of a winlink and the mirror pointer of it (the only writer of both).
+/// Set the session of a winlink and the mirror pointer of it (adapter for the old callers that
+/// have pointers).
 ///
 /// # Safety
 /// `wl` points to a live winlink and `s` to a live or closed session.
 pub unsafe fn winlink_set_session(wl: *mut winlink, s: *mut session) {
     // SAFETY: the caller gives a valid winlink and session.
-    unsafe {
-        (*wl).session_id = Some(SessionId((*s).id));
-        (*wl).session = s;
-    }
+    winlink_set_session_id(unsafe { (*wl).id }, SessionId(unsafe { (*s).id }));
 }
 
 /// Show a window in a winlink. The reference to the old window goes first, and then the winlink
@@ -261,6 +259,75 @@ pub unsafe fn winlink_remove(wwl: *mut winlinks, wl: *mut winlink) {
         index.remove(&idx);
     }
     winlink_free(id);
+}
+
+/// The ID of the window that a winlink shows (the window that its reference holds).
+pub fn winlink_window(wl: WinlinkId) -> Option<WindowId> {
+    with_state(|st| {
+        st.winlinks
+            .with(wl, |x| x.window_ref.as_ref().map(Held::id))
+    })
+    .flatten()
+}
+
+/// The window index of a winlink.
+pub fn winlink_idx(wl: WinlinkId) -> Option<i32> {
+    with_state(|st| st.winlinks.with(wl, |x| x.idx))
+}
+
+/// True if a winlink has a bell, an activity or a silence alert.
+pub fn winlink_has_alert(wl: WinlinkId) -> bool {
+    with_state(|st| {
+        st.winlinks
+            .with(wl, |x| x.flags.intersects(WINLINK_ALERTFLAGS))
+    }) == Some(true)
+}
+
+/// Remove a winlink from the index of a session and free it (the steps of `winlink_remove`).
+pub fn session_winlink_remove(s: SessionId, wl: WinlinkId) {
+    let Some(idx) = with_state(|st| st.winlinks.with(wl, |x| x.idx)) else {
+        return;
+    };
+
+    // The reference goes before the winlink leaves the index, as in C.
+    winlink_drop_window(wl);
+    with_state(|st| {
+        st.sessions.with_mut_any(s, |s| {
+            if s.windows.get(&idx) == Some(wl) {
+                s.windows.remove(&idx);
+            }
+        })
+    });
+    winlink_free(wl);
+}
+
+/// The winlink of a session at a window index. A negative index is a bug of the caller: the
+/// server stops, as in C.
+pub fn session_winlink_at(s: SessionId, idx: i32) -> Option<WinlinkId> {
+    with_state(|st| st.sessions.with_any(s, |s| index_at(&s.windows, idx))).flatten()
+}
+
+/// Add a winlink to a session at `idx` (a negative `idx` asks for the first free index from `!idx`
+/// on). None if the index is in use. The winlink has the session, and no window yet.
+pub fn session_winlink_add(s: SessionId, idx: i32) -> Option<WinlinkId> {
+    let wl = with_state(|st| {
+        st.sessions
+            .with_mut_any(s, |s| index_add(&mut s.windows, idx))
+    })
+    .flatten()?;
+    winlink_set_session_id(wl, s);
+    Some(wl)
+}
+
+/// Set the session of a winlink and the mirror pointer of it (the only writer of both).
+pub fn winlink_set_session_id(wl: WinlinkId, s: SessionId) {
+    let session = session_ptr_any(s);
+    with_state(|st| {
+        st.winlinks.with_mut(wl, |x| {
+            x.session_id = Some(s);
+            x.session = session;
+        })
+    });
 }
 
 /// The first winlink of a session in index order.
@@ -415,20 +482,6 @@ pub fn winlink_stack_remove_id(s: SessionId, wl: WinlinkId) {
         st.winlinks
             .with_mut(wl, |x| x.flags &= !winlink_flags::WINLINK_VISITED)
     });
-}
-
-/// Put a winlink on the top of the stack of the last windows of a session (adapter for the old
-/// callers that have pointers). A null winlink is not put.
-///
-/// # Safety
-/// `s` points to a live or closed session, and `wl` is null or points to a live winlink.
-pub unsafe fn winlink_stack_push(s: *mut session, wl: *mut winlink) {
-    if wl.is_null() {
-        return;
-    }
-
-    // SAFETY: the caller gives a valid session and winlink.
-    winlink_stack_push_id(SessionId(unsafe { (*s).id }), unsafe { (*wl).id });
 }
 
 /// Take a winlink out of the stack of the last windows of a session (adapter for the old callers
@@ -3146,15 +3199,6 @@ pub fn winlink_clear_flags_id(wl: WinlinkId) {
     }
 }
 
-/// Clear alert flags for a winlink (adapter for the old callers that have a pointer).
-///
-/// # Safety
-/// `wl` points to a live winlink.
-pub unsafe fn winlink_clear_flags(wl: *mut winlink) {
-    // SAFETY: the caller gives a valid winlink.
-    winlink_clear_flags_id(unsafe { (*wl).id });
-}
-
 /// Shuffle window indexes up: make room at the index of a winlink (`before`), or after it, by
 /// moving the winlinks from there up by one to the first free index. It gives the index that is
 /// free now, or -1 if there is no winlink, or no free index.
@@ -4205,6 +4249,68 @@ mod tests {
         }
     }
 
+    /// The window functions of a session that do not move the current window.
+    #[test]
+    fn the_window_functions_of_a_session_work_on_ids() {
+        new_window(942, 1);
+        new_window(943, 1);
+        let s = new_session();
+        // SAFETY: `s` is a session from `new_session`, and the winlinks are made here.
+        unsafe {
+            let sid = SessionId((*s).id);
+            let ids: Vec<WinlinkId> = [0, 1, 2, 3]
+                .iter()
+                .map(|&i| (*link(s, i, 942)).id)
+                .collect();
+            // A window that is in the session, and one that is not.
+            assert!(session_has_window(sid, WindowId(942)));
+            assert!(!session_has_window(sid, WindowId(943)));
+            assert!(!session_has_window(SessionId(7), WindowId(942)));
+            assert!(session_has(s, window_find_by_id(942)));
+            assert!(!session_has(null_mut(), window_find_by_id(942)));
+            // A window with one reference is not linked outside the session (the C quirk: the
+            // count of the references decides). The other has 5.
+            assert!(session_is_linked(sid, WindowId(942)));
+            assert!(!session_is_linked(sid, WindowId(943)));
+
+            // The alert functions skip the winlinks that have no alert.
+            assert_eq!(session_next_alert(Some(ids[0])), None);
+            assert_eq!(session_previous_alert(Some(ids[3])), None);
+            let flag = |id: WinlinkId| {
+                with_state(|st| {
+                    st.winlinks
+                        .with_mut(id, |x| x.flags |= winlink_flags::WINLINK_BELL)
+                });
+            };
+            flag(ids[1]);
+            flag(ids[3]);
+            assert_eq!(session_next_alert(Some(ids[0])), Some(ids[1]));
+            assert_eq!(session_next_alert(Some(ids[2])), Some(ids[3]));
+            assert_eq!(session_previous_alert(Some(ids[2])), Some(ids[1]));
+            assert_eq!(session_next_alert(None), None);
+
+            // An index in use is refused with the text that the user sees.
+            assert_eq!(
+                session_attach(sid, WindowId(943), 2),
+                Err(b"index in use: 2".to_vec())
+            );
+        }
+    }
+
+    /// The only window of a session is not detached: the caller destroys the session.
+    #[test]
+    fn the_only_window_of_a_session_is_not_detached() {
+        new_window(944, 0);
+        let s = new_session();
+        // SAFETY: `s` is a session from `new_session`, and the winlink is made here.
+        unsafe {
+            let wl = link(s, 5, 944);
+            assert!(!session_detach(SessionId((*s).id), (*wl).id));
+            assert_eq!(indexes(s), [5]);
+            assert_eq!(window_references(WindowId(944)), 1);
+        }
+    }
+
     /// The flags of a window and of all its winlinks go together.
     #[test]
     fn clearing_the_flags_of_a_winlink_clears_the_window_and_all_its_winlinks() {
@@ -4217,7 +4323,7 @@ mod tests {
             (*w).flags |= WINDOW_ALERTFLAGS;
             (*a).flags |= WINLINK_ALERTFLAGS | winlink_flags::WINLINK_VISITED;
             (*b).flags |= winlink_flags::WINLINK_BELL;
-            winlink_clear_flags(a);
+            winlink_clear_flags_id((*a).id);
             assert!(!(*w).flags.intersects(WINDOW_ALERTFLAGS));
             assert!(!(*a).flags.intersects(WINLINK_ALERTFLAGS));
             assert!((*a).flags.intersects(winlink_flags::WINLINK_VISITED));
@@ -4255,10 +4361,11 @@ mod tests {
         // SAFETY: `s` is a session from `new_session`, and the winlinks are made here.
         unsafe {
             let (a, b) = (link(s, 0, 932), link(s, 1, 932));
-            winlink_stack_push(s, a);
-            winlink_stack_push(s, b);
+            let sid = SessionId((*s).id);
+            winlink_stack_push_id(sid, (*a).id);
+            winlink_stack_push_id(sid, (*b).id);
             assert_eq!(session_lastw_first(s), b);
-            winlink_stack_push(s, a);
+            winlink_stack_push_id(sid, (*a).id);
             assert_eq!((*s).lastw, [(*a).id, (*b).id]);
             assert_eq!(session_lastw(s).count(), 2);
             winlink_stack_remove(s, a);

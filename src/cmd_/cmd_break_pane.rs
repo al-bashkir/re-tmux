@@ -189,7 +189,9 @@ pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
         if idx == -1 {
             idx = -1 - options_get_number___::<i32>(&*(*dst_s).options_ptr(), "base-index");
         }
-        wl = session_attach(dst_s, w, idx, &raw mut cause);
+        // The index is free here, so the attach does not fail.
+        wl = session_attach(session_id_of(dst_s), window_id_of(w), idx)
+            .map_or(null_mut(), winlink_ptr);
 
         // After session_attach: layout_init resizes the pane and its mode (customize-mode) needs
         // the window in a session to rebuild.

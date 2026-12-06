@@ -241,7 +241,7 @@ pub unsafe fn server_kill_window(w: *mut window, renumber: i32) {
 
             server_unzoom_window(w);
             while let Some(wl) = winlink_find_by_window(&raw mut (*s).windows, w) {
-                if session_detach(s, wl.as_ptr()) != 0 {
+                if !session_detach(session_id_of(s), (*wl.as_ptr()).id) {
                     server_destroy_session_group(s);
                     break;
                 }
@@ -326,9 +326,12 @@ pub unsafe fn server_link_window(
         if dstidx == -1 {
             dstidx = -1 - options_get_number_((*dst).options_ptr(), "base-index") as i32;
         }
-        dstwl = session_attach(dst, (*srcwl).window, dstidx, cause);
-        if dstwl.is_null() {
-            return -1;
+        match session_attach(session_id_of(dst), window_id_of((*srcwl).window), dstidx) {
+            Ok(wl) => dstwl = winlink_ptr(wl),
+            Err(text) => {
+                *cause = xstrdup_bytes(&text).as_ptr();
+                return -1;
+            }
         }
 
         if MARKED_PANE.wl == srcwl {
@@ -345,7 +348,7 @@ pub unsafe fn server_link_window(
 
 pub unsafe fn server_unlink_window(s: *mut session, wl: *mut winlink) {
     unsafe {
-        if session_detach(s, wl) != 0 {
+        if !session_detach(session_id_of(s), (*wl).id) {
             server_destroy_session_group(s);
         } else {
             server_redraw_session_group(s);
