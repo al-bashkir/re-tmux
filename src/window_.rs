@@ -253,7 +253,7 @@ pub unsafe fn window_create(sx: u32, sy: u32, mut xpixel: u32, mut ypixel: u32) 
         let id = NEXT_WINDOW_ID.fetch_add(1, atomic::Ordering::Relaxed);
         wn.id = id;
         // The table owns the window until window_destroy takes it back.
-        let w: *mut window = with_state(|s| s.windows.insert(WindowId(id), wn)).as_ptr();
+        let w: *mut window = with_state(|s| s.windows.insert(WindowId(id), wn, 0)).as_ptr();
         (*w).name = xstrdup(c!("")).as_ptr();
         (*w).flags = window_flag::empty();
 
@@ -276,7 +276,6 @@ pub unsafe fn window_create(sx: u32, sy: u32, mut xpixel: u32, mut ypixel: u32) 
         (*w).sb = options_get_number___(&*(*w).options, "pane-scrollbars");
         (*w).sb_pos = options_get_number___(&*(*w).options, "pane-scrollbars-position");
 
-        (*w).references = 0;
         tailq_init(&raw mut (*w).winlinks);
 
         if gettimeofday(&raw mut (*w).creation_time, null_mut()) != 0 {
@@ -302,7 +301,7 @@ unsafe fn window_destroy(w: *mut window) {
         log_debug!(
             "window @{} destroyed ({} references)",
             (*w).id,
-            (*w).references
+            window_references(WindowId((*w).id))
         );
 
         // Reset the zoom by hand: window_unzoom can fire events, which can release the last
@@ -379,70 +378,125 @@ pub unsafe fn window_pane_destroy_ready(wp: *mut window_pane) -> bool {
     true
 }
 
+/// The references to a window, live or closed (0 if the window is gone).
+pub fn window_references(id: WindowId) -> u32 {
+    with_state(|s| s.windows.references(id)).unwrap_or(0)
+}
+
+/// Add a reference to a window by ID. `from` is the name of the caller for the log.
+pub fn window_add_ref_id(id: WindowId, from: impl std::fmt::Display) {
+    let Some(refs) = with_state(|s| s.windows.add_ref(id)) else {
+        return;
+    };
+    log_debug!("{}: @{} {}, now {}", "window_add_ref", id.0, from, refs);
+}
+
+/// Remove a reference from a window by ID. At the last reference the window-closed event fires
+/// before the count goes down, and at 0 the window is destroyed now.
+pub fn window_remove_ref_id(id: WindowId, from: impl std::fmt::Display) {
+    if window_references(id) == 1
+        && let Some(w) = with_state(|s| s.windows.get(id))
+    {
+        // SAFETY: the entry exists, so the window is valid.
+        unsafe { events_fire_window("window-closed", w.as_ptr()) };
+    }
+
+    let Some(refs) = with_state(|s| s.windows.remove_ref(id)) else {
+        return;
+    };
+    log_debug!("{}: @{} {}, now {}", "window_remove_ref", id.0, from, refs);
+
+    if refs == 0
+        && let Some(w) = with_state(|s| s.windows.get(id))
+    {
+        // SAFETY: the entry exists, so the window is valid. window_destroy takes it out.
+        unsafe { window_destroy(w.as_ptr()) };
+    }
+}
+
+impl Counted for WindowId {
+    fn add_ref(self, from: &'static str) {
+        window_add_ref_id(self, from);
+    }
+
+    fn remove_ref(self, from: &'static str) {
+        window_remove_ref_id(self, from);
+    }
+}
+
+/// Add a reference to a window (adapter for the callers that have a window pointer).
 pub unsafe fn window_add_ref(w: *mut window, from: *const u8) {
-    unsafe {
-        (*w).references += 1;
-        log_debug!(
-            "{}: @{} {}, now {}",
-            "window_add_ref",
-            (*w).id,
-            _s(from),
-            (*w).references,
-        );
-    }
+    // SAFETY: the caller gives a live or closed window and a C string.
+    unsafe { window_add_ref_id(WindowId((*w).id), _s(from)) };
 }
 
+/// Remove a reference from a window (adapter for the callers that have a window pointer).
 pub unsafe fn window_remove_ref(w: *mut window, from: *const u8) {
-    unsafe {
-        if (*w).references == 1 {
-            events_fire_window("window-closed", w);
-        }
+    // SAFETY: the caller gives a live or closed window and a C string.
+    unsafe { window_remove_ref_id(WindowId((*w).id), _s(from)) };
+}
 
-        (*w).references -= 1;
-        log_debug!(
-            "{}: @{} {}, now {}",
-            "window_remove_ref",
-            (*w).id,
-            _s(from),
-            (*w).references,
-        );
+/// The references to a pane, live or closed (0 if the pane is gone).
+pub fn window_pane_references(id: PaneId) -> u32 {
+    with_state(|s| s.panes.references(id)).unwrap_or(0)
+}
 
-        if (*w).references == 0 {
-            window_destroy(w);
-        }
+/// Add a reference to a pane by ID: it is freed when the last reference is removed, not when it
+/// is destroyed.
+pub fn window_pane_add_ref_id(id: PaneId, from: impl std::fmt::Display) {
+    let Some(refs) = with_state(|s| s.panes.add_ref(id)) else {
+        return;
+    };
+    log_debug!(
+        "{}: %{} {}, now {}",
+        "window_pane_add_ref",
+        id.0,
+        from,
+        refs
+    );
+}
+
+/// Remove a reference from a pane by ID. At 0 the pane is freed now.
+pub fn window_pane_remove_ref_id(id: PaneId, from: impl std::fmt::Display) {
+    let Some(refs) = with_state(|s| s.panes.remove_ref(id)) else {
+        return;
+    };
+    log_debug!(
+        "{}: %{} {}, now {}",
+        "window_pane_remove_ref",
+        id.0,
+        from,
+        refs
+    );
+
+    if refs == 0
+        && let Some(wp) = with_state(|s| s.panes.get(id))
+    {
+        // SAFETY: the entry exists, so the pane is valid. window_pane_free takes it out.
+        unsafe { window_pane_free(wp.as_ptr()) };
     }
 }
 
-/// Take a reference to a pane: it is freed when the last reference is removed, not when it is
-/// destroyed.
+impl Counted for PaneId {
+    fn add_ref(self, from: &'static str) {
+        window_pane_add_ref_id(self, from);
+    }
+
+    fn remove_ref(self, from: &'static str) {
+        window_pane_remove_ref_id(self, from);
+    }
+}
+
+/// Take a reference to a pane (adapter for the callers that have a pane pointer).
 pub unsafe fn window_pane_add_ref(wp: *mut window_pane, from: *const u8) {
-    unsafe {
-        (*wp).references += 1;
-        log_debug!(
-            "{}: %{} {}, now {}",
-            "window_pane_add_ref",
-            (*wp).id,
-            _s(from),
-            (*wp).references,
-        );
-    }
+    // SAFETY: the caller gives a live or closed pane and a C string.
+    unsafe { window_pane_add_ref_id(PaneId((*wp).id), _s(from)) };
 }
 
+/// Remove a reference from a pane (adapter for the callers that have a pane pointer).
 pub unsafe fn window_pane_remove_ref(wp: *mut window_pane, from: *const u8) {
-    unsafe {
-        (*wp).references -= 1;
-        log_debug!(
-            "{}: %{} {}, now {}",
-            "window_pane_remove_ref",
-            (*wp).id,
-            _s(from),
-            (*wp).references,
-        );
-
-        if (*wp).references == 0 {
-            window_pane_free(wp);
-        }
-    }
+    // SAFETY: the caller gives a live or closed pane and a C string.
+    unsafe { window_pane_remove_ref_id(PaneId((*wp).id), _s(from)) };
 }
 
 /// Fire the event for a renamed window with the old and the new name.
@@ -1573,7 +1627,6 @@ pub unsafe fn window_pane_create(
         // SAFETY: all zero bytes are a valid pane (numbers, pointers, C structs, flags, and
         // screens and a palette that hold only `Option<Box>` fields).
         let mut wpn = xcalloc_box::<window_pane>();
-        wpn.references = 1;
         wpn.window = w;
         wpn.options = options_create((*w).options);
         wpn.flags = window_pane_flags::PANE_STYLECHANGED;
@@ -1582,8 +1635,9 @@ pub unsafe fn window_pane_create(
         let id = NEXT_WINDOW_PANE_ID.fetch_add(1, atomic::Ordering::Relaxed);
         wpn.id = id;
 
-        // The table owns the pane until window_pane_free takes it back.
-        let wp: *mut window_pane = with_state(|s| s.panes.insert(PaneId(id), wpn)).as_ptr();
+        // The table owns the pane until window_pane_free takes it back. A new pane has one
+        // reference, that window_pane_destroy removes.
+        let wp: *mut window_pane = with_state(|s| s.panes.insert(PaneId(id), wpn, 1)).as_ptr();
 
         (*wp).fd = -1;
 
@@ -1721,7 +1775,11 @@ unsafe fn window_pane_destroy(wp: *mut window_pane) {
 /// Free a pane when the last reference is gone.
 unsafe fn window_pane_free(wp: *mut window_pane) {
     unsafe {
-        log_debug!("pane %{} freed ({} references)", (*wp).id, (*wp).references);
+        log_debug!(
+            "pane %{} freed ({} references)",
+            (*wp).id,
+            window_pane_references(PaneId((*wp).id))
+        );
 
         free((*wp).searchstr as _);
 
@@ -3213,5 +3271,116 @@ pub unsafe fn window_pane_get_pane_status(wp: *mut window_pane) -> i32 {
             return pane_status::PANE_STATUS_BOTTOM as i32;
         }
         status
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::cell::RefCell;
+
+    thread_local! {
+        static SEEN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Says the name of the event and the references to the window of the ID in `data`.
+    unsafe fn cb_seen(name: &str, _ep: &event_payload, data: *mut c_void) {
+        let refs = window_references(WindowId(id_from_data(data)));
+        SEEN.with_borrow_mut(|seen| seen.push(format!("{name} refs={refs}")));
+    }
+
+    fn id_from_data(data: *mut c_void) -> u32 {
+        data as usize as u32
+    }
+
+    /// A window with no panes and no session, in the table with `refs` references.
+    fn new_window(id: u32, refs: u32) {
+        // SAFETY: all zero bytes are a valid window.
+        let mut b = unsafe { xcalloc_box::<window>() };
+        b.id = id;
+        // SAFETY: a set of options with no parent.
+        b.options = unsafe { options_create(null_mut()) };
+        let w = with_state(|s| s.windows.insert(WindowId(id), b, refs)).as_ptr();
+        // SAFETY: `w` is the window just made.
+        unsafe {
+            tailq_init(&raw mut (*w).panes);
+            tailq_init(&raw mut (*w).z_index);
+            tailq_init(&raw mut (*w).last_panes);
+            tailq_init(&raw mut (*w).winlinks);
+        }
+    }
+
+    #[test]
+    fn window_closed_fires_at_the_last_reference_before_the_count_goes_down() {
+        new_window(900, 1);
+        let sink = events_add_sink("window-closed", cb_seen, 900 as *mut c_void);
+        window_remove_ref_id(WindowId(900), "test");
+        // SAFETY: the sink is valid and no event is dispatched.
+        unsafe { events_remove_sink(sink) };
+        // The payload of the event holds a second reference: the count is 2 while the sink runs,
+        // so the last reference of the caller is not removed yet.
+        assert_eq!(
+            SEEN.with_borrow_mut(std::mem::take),
+            ["window-closed refs=2"]
+        );
+        // The count went to 0 and the window is destroyed now.
+        assert_eq!(window_references(WindowId(900)), 0);
+        assert!(with_state(|s| s.windows.get(WindowId(900))).is_none());
+    }
+
+    #[test]
+    fn window_with_more_references_is_not_closed_or_destroyed() {
+        new_window(901, 2);
+        let sink = events_add_sink("window-closed", cb_seen, 901 as *mut c_void);
+        window_remove_ref_id(WindowId(901), "test");
+        assert!(SEEN.with_borrow(std::vec::Vec::is_empty));
+        assert_eq!(window_references(WindowId(901)), 1);
+        assert!(with_state(|s| s.windows.find(WindowId(901))).is_some());
+        // The last one fires the event and destroys the window.
+        window_remove_ref_id(WindowId(901), "test");
+        // SAFETY: the sink is valid and no event is dispatched.
+        unsafe { events_remove_sink(sink) };
+        assert_eq!(
+            SEEN.with_borrow_mut(std::mem::take),
+            ["window-closed refs=2"]
+        );
+        assert!(with_state(|s| s.windows.get(WindowId(901))).is_none());
+    }
+
+    #[test]
+    fn closed_window_keeps_its_references() {
+        new_window(902, 0);
+        with_state(|s| s.windows.close(WindowId(902)));
+        window_add_ref_id(WindowId(902), "test");
+        assert_eq!(window_references(WindowId(902)), 1);
+        // The last reference of a closed window destroys it, as window_destroy does when it
+        // takes the entry out.
+        window_remove_ref_id(WindowId(902), "test");
+        assert_eq!(window_references(WindowId(902)), 0);
+        assert!(with_state(|s| s.windows.get(WindowId(902))).is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "events_fire: a with or with_mut is active")]
+    fn events_fire_inside_a_scope_panics() {
+        new_window(903, 1);
+        with_state(|s| {
+            s.windows.with(WindowId(903), |_| {
+                // SAFETY: the payload has no references.
+                unsafe { events_fire("x", event_payload_create()) };
+            })
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "remove_ref: a with or with_mut is active")]
+    fn window_remove_ref_inside_a_scope_panics() {
+        new_window(904, 2);
+        with_state(|s| {
+            s.windows.with(WindowId(904), |_| {
+                window_remove_ref_id(WindowId(904), "test");
+            })
+        });
     }
 }

@@ -93,6 +93,8 @@ pub unsafe fn events_remove_sink(es: *mut events_sink) {
 /// Fire an event. The sinks that were added before the event started and are not removed see it
 /// in the order they were added. The payload is freed at the end.
 pub unsafe fn events_fire(name: &str, mut ep: event_payload) {
+    // A sink can run a hook or take any object: not inside a with or with_mut scope.
+    assert_no_scope("events_fire");
     let generation = EVENTS_GENERATION.get();
 
     event_payload_set_string(&mut ep, "event", name.as_bytes());

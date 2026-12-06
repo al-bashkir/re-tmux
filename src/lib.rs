@@ -1411,7 +1411,6 @@ bitflags::bitflags! {
 #[repr(C)]
 struct window_pane {
     id: u32,
-    references: i32,
     active_point: u32,
 
     window: *mut window,
@@ -1615,7 +1614,6 @@ struct window {
 
     options: *mut options,
 
-    references: u32,
     winlinks: tailq_head<winlink>,
 }
 
@@ -1797,8 +1795,6 @@ struct session {
     tio: *mut termios,
 
     environ: *mut Environ,
-
-    references: i32,
 
     gentry: tailq_entry<session>,
 }

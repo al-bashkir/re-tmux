@@ -41,9 +41,13 @@ pub enum Life {
 /// Objects by ID, in ID order. No method calls other code while the `RefCell` is borrowed.
 ///
 /// Every build counts the active `with` and `with_mut` scopes of a table and panics on a nested
-/// call that would give two references to one object, and on `close` or `remove` inside a scope.
-/// `find`, `get` and the cursors are not checked. Code inside `f` that reaches the object through
-/// a raw pointer is not seen either: that is the duty of the caller (see `with` and `with_mut`).
+/// call that would give two references to one object, and on `close`, `remove`, `add_ref` and
+/// `remove_ref` inside a scope of any table (see `assert_no_scope`). `find`, `get` and the cursors
+/// are not checked. Code inside `f` that reaches the object through a raw pointer is not seen
+/// either: that is the duty of the caller (see `with` and `with_mut`).
+///
+/// The entry of an object has its reference count. The count and the action at the last reference
+/// are for the kinds that need them (sessions, windows and panes): the table only counts.
 pub struct Table<K, T> {
     /// Entries sorted by key. IDs come from counters that only go up, so `insert` adds at the
     /// end. For the tens of objects of a server a sorted `Vec` is faster than a tree, also for
@@ -60,6 +64,21 @@ struct Entry<K, T> {
     /// True if `ptr` comes from `Box::into_raw` in `insert`: only then `remove` may rebuild the
     /// `Box`.
     owned: bool,
+    /// The references to the object, for a live and for a closed entry.
+    refs: u32,
+}
+
+thread_local! {
+    /// The number of active `with` and `with_mut` scopes of all tables.
+    static SCOPES: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Panic if a `with` or `with_mut` scope of any table is active. `what` names the caller. Code
+/// that can fire an event, drop a `Held` or end an entry calls it first: inside a scope that code
+/// would reach an object that the scope borrows, or run a hook that does. The panic comes at the
+/// entry of that code, not deep inside it.
+pub fn assert_no_scope(what: &str) {
+    assert!(SCOPES.get() == 0, "{what}: a with or with_mut is active");
 }
 
 /// The index of `id` in the sorted entries, or the index where it goes.
@@ -77,6 +96,7 @@ struct BorrowGuard<'a> {
 impl Drop for BorrowGuard<'_> {
     fn drop(&mut self) {
         self.borrows.set(self.borrows.get() - self.delta);
+        SCOPES.set(SCOPES.get() - 1);
     }
 }
 
@@ -98,17 +118,18 @@ impl<K: Ord + Copy, T> Table<K, T> {
         }
         let delta = if mutable { -1 } else { 1 };
         self.borrows.set(n + delta);
+        SCOPES.set(SCOPES.get() + 1);
         BorrowGuard {
             borrows: &self.borrows,
             delta,
         }
     }
 
-    /// Add a live entry that owns the object. The pointer that old code uses is the one given
-    /// back: it stays valid until `remove(id)` returns the `Box`.
-    pub fn insert(&self, id: K, object: Box<T>) -> NonNull<T> {
+    /// Add a live entry that owns the object, with `refs` references. The pointer that old code
+    /// uses is the one given back: it stays valid until `remove(id)` returns the `Box`.
+    pub fn insert(&self, id: K, object: Box<T>, refs: u32) -> NonNull<T> {
         let ptr = NonNull::from(Box::leak(object));
-        self.add_entry(id, ptr, true);
+        self.add_entry(id, ptr, true, refs);
         ptr
     }
 
@@ -120,16 +141,17 @@ impl<K: Ord + Copy, T> Table<K, T> {
     /// `ptr` points to a `T` that is initialized before any `with` or `with_mut` on this ID, and
     /// stays valid until `remove_raw(id)` returns.
     pub unsafe fn insert_raw(&self, id: K, ptr: NonNull<T>) {
-        self.add_entry(id, ptr, false);
+        self.add_entry(id, ptr, false, 0);
     }
 
-    fn add_entry(&self, id: K, ptr: NonNull<T>, owned: bool) {
+    fn add_entry(&self, id: K, ptr: NonNull<T>, owned: bool, refs: u32) {
         let mut v = self.entries.borrow_mut();
         let entry = Entry {
             id,
             ptr,
             life: Life::Live,
             owned,
+            refs,
         };
         let old = match position(&v, &id) {
             Ok(i) => Some(std::mem::replace(&mut v[i], entry)),
@@ -142,9 +164,9 @@ impl<K: Ord + Copy, T> Table<K, T> {
     }
 
     /// Mark the entry closed: `find` and the iteration skip it, `get` still sees it. Every build
-    /// panics while any `with` or `with_mut` of this table runs.
+    /// panics while any `with` or `with_mut` of any table runs.
     pub fn close(&self, id: K) {
-        assert_eq!(self.borrows.get(), 0, "close: a with or with_mut is active");
+        assert_no_scope("close");
         let mut v = self.entries.borrow_mut();
         if let Ok(i) = position(&v, &id) {
             v[i].life = Life::Closed;
@@ -152,7 +174,7 @@ impl<K: Ord + Copy, T> Table<K, T> {
     }
 
     /// End the entry and give the object back: the caller drops it where C frees it. The table
-    /// never drops an object itself. Every build panics while any `with` or `with_mut` of this
+    /// never drops an object itself. Every build panics while any `with` or `with_mut` of any
     /// table runs, and when the entry was made by `insert_raw`.
     pub fn remove(&self, id: K) -> Option<Box<T>> {
         let (ptr, owned) = self.take_entry(id)?;
@@ -164,22 +186,48 @@ impl<K: Ord + Copy, T> Table<K, T> {
     }
 
     /// End the entry of an object that `insert_raw` added, and give its pointer back. Every build
-    /// panics while any `with` or `with_mut` of this table runs.
+    /// panics while any `with` or `with_mut` of any table runs.
     pub fn remove_raw(&self, id: K) -> Option<NonNull<T>> {
         self.take_entry(id).map(|(ptr, _)| ptr)
     }
 
     fn take_entry(&self, id: K) -> Option<(NonNull<T>, bool)> {
-        assert_eq!(
-            self.borrows.get(),
-            0,
-            "remove: a with or with_mut is active"
-        );
+        assert_no_scope("remove");
         let mut v = self.entries.borrow_mut();
         position(&v, &id).ok().map(|i| {
             let e = v.remove(i);
             (e.ptr, e.owned)
         })
+    }
+
+    /// The references to the object, live or closed (`None` if the entry is gone).
+    pub fn references(&self, id: K) -> Option<u32> {
+        let v = self.entries.borrow();
+        position(&v, &id).ok().map(|i| v[i].refs)
+    }
+
+    /// Add one reference to the entry, live or closed, and give the new count (`None` if the
+    /// entry is gone). Every build panics while any `with` or `with_mut` of any table runs.
+    pub fn add_ref(&self, id: K) -> Option<u32> {
+        assert_no_scope("add_ref");
+        let mut v = self.entries.borrow_mut();
+        let i = position(&v, &id).ok()?;
+        v[i].refs += 1;
+        Some(v[i].refs)
+    }
+
+    /// Remove one reference from the entry, live or closed, and give the new count (`None` if
+    /// the entry is gone, or has no reference: a debug build stops on that). The caller does the
+    /// action of its kind when the count is 0. Every build panics while any `with` or `with_mut`
+    /// of any table runs.
+    pub fn remove_ref(&self, id: K) -> Option<u32> {
+        assert_no_scope("remove_ref");
+        let mut v = self.entries.borrow_mut();
+        let i = position(&v, &id).ok()?;
+        debug_assert!(v[i].refs > 0, "remove_ref: no reference to remove");
+        let refs = v[i].refs.checked_sub(1)?;
+        v[i].refs = refs;
+        Some(refs)
     }
 
     /// Run `f` on the live object with this ID. The map is not borrowed while `f` runs. Every
@@ -283,6 +331,62 @@ impl<K: Ord + Copy, T> Table<K, T> {
             .borrow()
             .iter()
             .any(|e| e.life == Life::Live && std::ptr::eq(e.ptr.as_ptr(), p))
+    }
+}
+
+/// An ID of a kind that has a reference count in its table entry. The functions of a kind do the
+/// action at the last reference (a session is freed later, a window is destroyed now, a pane is
+/// freed now) and write the log line of the kind.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used when rewritten code holds objects by ID")
+)]
+pub trait Counted: Copy {
+    /// Add one reference. `from` is the name of the caller for the log.
+    fn add_ref(self, from: &'static str);
+    /// Remove one reference and do the action of the kind at the last one.
+    fn remove_ref(self, from: &'static str);
+}
+
+/// One reference to an object, held by its ID. `new` adds the reference and the drop removes
+/// it, so the reference goes when the owner goes. The drop can destroy a window and fire its
+/// event, so it must not run inside a `with` or `with_mut` scope: every build panics there.
+/// Fields of a struct drop in the order they are declared, and the drop order is behaviour.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used when rewritten code holds objects by ID")
+)]
+pub struct Held<K: Counted> {
+    id: K,
+    from: &'static str,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used when rewritten code holds objects by ID")
+)]
+impl<K: Counted> Held<K> {
+    /// Add a reference to the object (live or closed). `from` is the name of the caller for the
+    /// log, for the add and for the remove.
+    pub fn new(id: K, from: &'static str) -> Self {
+        assert_no_scope("Held::new");
+        id.add_ref(from);
+        Self { id, from }
+    }
+
+    pub fn id(&self) -> K {
+        self.id
+    }
+}
+
+impl<K: Counted> Drop for Held<K> {
+    fn drop(&mut self) {
+        // A scope that panicked is being unwound: the panic is the failure, not this drop.
+        if std::thread::panicking() {
+            return;
+        }
+        assert_no_scope("Held::drop");
+        self.id.remove_ref(self.from);
     }
 }
 
@@ -449,7 +553,8 @@ pub fn insert_session(s: Box<session>) -> NonNull<session> {
     let id = SessionId(s.id);
     let name: Rc<str> = (&*s.name).into();
     with_state(|st| {
-        let p = st.sessions.insert(id, s);
+        // A new session has one reference, that session_destroy removes.
+        let p = st.sessions.insert(id, s, 1);
         let old = st.session_names.borrow_mut().insert(name, id);
         debug_assert!(old.is_none(), "session name inserted twice");
         p
@@ -1117,7 +1222,7 @@ mod tests {
     fn remove_gives_the_box_back_and_a_drop_runs_once() {
         let drops = Rc::new(Cell::new(0));
         let t = Table::<WindowId, DropCount>::new();
-        let p = t.insert(WindowId(1), Box::new(DropCount(Rc::clone(&drops))));
+        let p = t.insert(WindowId(1), Box::new(DropCount(Rc::clone(&drops))), 0);
         assert_eq!(t.find(WindowId(1)), Some(p));
         t.close(WindowId(1));
         let b = t.remove(WindowId(1)).unwrap();
@@ -1133,7 +1238,7 @@ mod tests {
     #[test]
     fn with_mut_changes_the_owned_object() {
         let t = Table::<WindowId, u32>::new();
-        let p = t.insert(WindowId(1), Box::new(7));
+        let p = t.insert(WindowId(1), Box::new(7), 0);
         assert_eq!(
             t.with_mut(WindowId(1), |x| std::mem::replace(x, 9)),
             Some(7)
@@ -1161,5 +1266,195 @@ mod tests {
         assert!(std::mem::needs_drop::<window_pane>());
         assert!(std::mem::needs_drop::<session>());
         assert!(std::mem::needs_drop::<session_group>());
+    }
+
+    /// An ID of a test table with a count. The action at the last reference is in the log, as
+    /// the window kind does it: a "last" line at count 1 before the decrement, a "zero" line at 0.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct Kind(u32);
+
+    thread_local! {
+        static KIND: Table<Kind, u32> = const { Table::new() };
+        static KIND_LOG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn kind_log() -> Vec<String> {
+        KIND_LOG.with_borrow_mut(std::mem::take)
+    }
+
+    fn say(text: String) {
+        KIND_LOG.with_borrow_mut(|log| log.push(text));
+    }
+
+    fn kind_insert(id: u32, refs: u32) {
+        KIND.with(|t| t.insert(Kind(id), Box::new(0), refs));
+    }
+
+    impl Counted for Kind {
+        fn add_ref(self, from: &'static str) {
+            let refs = KIND.with(|t| t.add_ref(self));
+            say(format!("add {from} {}: {refs:?}", self.0));
+        }
+
+        fn remove_ref(self, from: &'static str) {
+            if KIND.with(|t| t.references(self)) == Some(1) {
+                say(format!("last {}", self.0));
+            }
+            let refs = KIND.with(|t| t.remove_ref(self));
+            say(format!("remove {from} {}: {refs:?}", self.0));
+            if refs == Some(0) {
+                say(format!("zero {}", self.0));
+            }
+        }
+    }
+
+    #[test]
+    fn held_adds_a_reference_and_the_drop_removes_it() {
+        kind_insert(1, 1);
+        let h = Held::new(Kind(1), "test");
+        assert_eq!(h.id(), Kind(1));
+        assert_eq!(KIND.with(|t| t.references(Kind(1))), Some(2));
+        drop(h);
+        assert_eq!(KIND.with(|t| t.references(Kind(1))), Some(1));
+        assert_eq!(
+            kind_log(),
+            ["add test 1: Some(2)", "remove test 1: Some(1)"]
+        );
+    }
+
+    #[test]
+    fn held_keeps_a_closed_entry_until_the_last_reference() {
+        kind_insert(1, 0);
+        KIND.with(|t| t.close(Kind(1)));
+        let h = Held::new(Kind(1), "test");
+        // The entry is closed: find does not see it, get and the count do.
+        assert_eq!(KIND.with(|t| t.find(Kind(1))), None);
+        assert!(KIND.with(|t| t.get(Kind(1))).is_some());
+        assert_eq!(KIND.with(|t| t.references(Kind(1))), Some(1));
+        drop(h);
+        // The action at the last reference runs: the count is "last" at 1 and "zero" after.
+        assert_eq!(
+            kind_log(),
+            [
+                "add test 1: Some(1)",
+                "last 1",
+                "remove test 1: Some(0)",
+                "zero 1"
+            ]
+        );
+        // The caller of the action takes the entry out.
+        assert!(KIND.with(|t| t.remove(Kind(1))).is_some());
+        assert_eq!(KIND.with(|t| t.references(Kind(1))), None);
+    }
+
+    #[test]
+    fn counts_of_a_missing_entry_are_none() {
+        let t = Table::<Kind, u32>::new();
+        assert_eq!(t.references(Kind(9)), None);
+        assert_eq!(t.add_ref(Kind(9)), None);
+        assert_eq!(t.remove_ref(Kind(9)), None);
+    }
+
+    #[test]
+    fn counts_go_up_and_down_for_live_and_closed_entries() {
+        let t = Table::<Kind, u32>::new();
+        t.insert(Kind(1), Box::new(0), 1);
+        assert_eq!(t.add_ref(Kind(1)), Some(2));
+        t.close(Kind(1));
+        assert_eq!(t.add_ref(Kind(1)), Some(3));
+        assert_eq!(t.remove_ref(Kind(1)), Some(2));
+        assert_eq!(t.remove_ref(Kind(1)), Some(1));
+        assert_eq!(t.remove_ref(Kind(1)), Some(0));
+        assert_eq!(t.references(Kind(1)), Some(0));
+    }
+
+    /// A debug build stops on a remove below zero (a bug of the caller); a release build gives
+    /// `None` and leaves the count.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "remove_ref: no reference to remove")]
+    fn remove_ref_below_zero_stops_a_debug_build() {
+        let t = Table::<Kind, u32>::new();
+        t.insert(Kind(1), Box::new(0), 0);
+        t.remove_ref(Kind(1));
+    }
+
+    #[test]
+    #[should_panic(expected = "remove_ref: a with or with_mut is active")]
+    fn remove_ref_inside_a_scope_panics() {
+        let t = Table::<Kind, u32>::new();
+        t.insert(Kind(1), Box::new(0), 2);
+        t.with(Kind(1), |_| t.remove_ref(Kind(1)));
+    }
+
+    #[test]
+    #[should_panic(expected = "add_ref: a with or with_mut is active")]
+    fn add_ref_inside_a_scope_of_another_table_panics() {
+        let a = Table::<Kind, u32>::new();
+        let b = Table::<Kind, u32>::new();
+        a.insert(Kind(1), Box::new(0), 1);
+        b.insert(Kind(1), Box::new(0), 1);
+        a.with_mut(Kind(1), |_| b.add_ref(Kind(1)));
+    }
+
+    #[test]
+    #[should_panic(expected = "remove: a with or with_mut is active")]
+    fn remove_inside_a_scope_of_another_table_panics() {
+        let a = Table::<Kind, u32>::new();
+        let b = Table::<Kind, u32>::new();
+        a.insert(Kind(1), Box::new(0), 1);
+        b.insert(Kind(1), Box::new(0), 1);
+        a.with(Kind(1), |_| b.remove(Kind(1)));
+    }
+
+    #[test]
+    #[should_panic(expected = "Held::drop: a with or with_mut is active")]
+    fn held_drop_inside_a_scope_panics() {
+        kind_insert(1, 1);
+        let h = Held::new(Kind(1), "test");
+        KIND.with(|t| t.with(Kind(1), |_| drop(h)));
+    }
+
+    #[test]
+    fn scope_counter_is_back_at_zero_after_a_scope_and_a_panic() {
+        let t = Table::<Kind, u32>::new();
+        t.insert(Kind(1), Box::new(0), 1);
+        t.with(Kind(1), |_| t.with(Kind(1), |_| ()));
+        assert_no_scope("test");
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            t.with_mut(Kind(1), |_| panic!("in f"))
+        }));
+        assert!(r.is_err());
+        assert_no_scope("test");
+    }
+
+    /// Three held IDs in one struct: the fields drop in the order they are declared. The
+    /// payload of an event relies on it (the target drops its session, window and pane in that
+    /// order).
+    #[test]
+    fn held_fields_drop_in_declaration_order() {
+        struct Target {
+            _s: Held<Kind>,
+            _w: Held<Kind>,
+            _wp: Held<Kind>,
+        }
+        for id in [1, 2, 3] {
+            kind_insert(id, 1);
+        }
+        let target = Target {
+            _s: Held::new(Kind(1), "t"),
+            _w: Held::new(Kind(2), "t"),
+            _wp: Held::new(Kind(3), "t"),
+        };
+        kind_log();
+        drop(target);
+        assert_eq!(
+            kind_log(),
+            [
+                "remove t 1: Some(1)",
+                "remove t 2: Some(1)",
+                "remove t 3: Some(1)"
+            ]
+        );
     }
 }

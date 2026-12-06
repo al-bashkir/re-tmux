@@ -57,7 +57,6 @@ impl session {
     ) -> Box<Self> {
         unsafe {
             let mut s: Box<session> = Box::new(zeroed());
-            s.references = 1;
             s.flags = 0;
 
             s.cwd = xstrdup(cwd).as_ptr();
@@ -117,39 +116,60 @@ pub unsafe fn session_create(
     unsafe { insert_session(session::create(prefix, name, cwd, env, oo, tio)).as_ptr() }
 }
 
-/// Add a reference to a session.
-pub unsafe fn session_add_ref(s: *mut session, from: *const u8) {
-    let __func__ = "session_add_ref";
-    unsafe {
-        (*s).references += 1;
-        log_debug!(
-            "{}: {} {}, now {}",
-            __func__,
-            (*s).name,
-            _s(from),
-            (*s).references
-        );
+/// The references to a session, live or closed (0 if the session is gone).
+pub fn session_references(id: SessionId) -> u32 {
+    with_state(|st| st.sessions.references(id)).unwrap_or(0)
+}
+
+/// Add a reference to a session by ID. `from` is the name of the caller for the log.
+pub fn session_add_ref_id(id: SessionId, from: impl std::fmt::Display) {
+    let Some((refs, s)) = with_state(|st| Some((st.sessions.add_ref(id)?, st.sessions.get(id)?)))
+    else {
+        return;
+    };
+    // SAFETY: the entry exists, so the session is valid (live or closed).
+    let name = unsafe { &(*s.as_ptr()).name };
+    log_debug!("{}: {} {}, now {}", "session_add_ref", name, from, refs);
+}
+
+/// Remove a reference from a session by ID. At 0 the free is scheduled for the next loop pass.
+pub fn session_remove_ref_id(id: SessionId, from: impl std::fmt::Display) {
+    let Some((refs, s)) =
+        with_state(|st| Some((st.sessions.remove_ref(id)?, st.sessions.get(id)?)))
+    else {
+        return;
+    };
+    // SAFETY: the entry exists, so the session is valid (live or closed).
+    let name = unsafe { &(*s.as_ptr()).name };
+    log_debug!("{}: {} {}, now {}", "session_remove_ref", name, from, refs);
+
+    if refs == 0 {
+        let arg = id_arg(id);
+        // SAFETY: session_free takes the ID from `arg` and does nothing if the session is gone.
+        unsafe { event_once(-1, EV_TIMEOUT, Some(session_free), arg, null_mut()) };
     }
 }
 
-/// Remove a reference from a session.
-pub unsafe fn session_remove_ref(s: *mut session, from: *const u8) {
-    let __func__ = "session_remove_ref";
-    unsafe {
-        (*s).references -= 1;
-        log_debug!(
-            "{}: {} {}, now {}",
-            __func__,
-            (*s).name,
-            _s(from),
-            (*s).references
-        );
-
-        if (*s).references == 0 {
-            let arg = id_arg(SessionId((*s).id));
-            event_once(-1, EV_TIMEOUT, Some(session_free), arg, null_mut());
-        }
+impl Counted for SessionId {
+    fn add_ref(self, from: &'static str) {
+        session_add_ref_id(self, from);
     }
+
+    fn remove_ref(self, from: &'static str) {
+        session_remove_ref_id(self, from);
+    }
+}
+
+/// Add a reference to a session (adapter for the callers that have a session pointer).
+pub unsafe fn session_add_ref(s: *mut session, from: *const u8) {
+    // SAFETY: the caller gives a live or closed session and a C string.
+    unsafe { session_add_ref_id(SessionId((*s).id), _s(from)) };
+}
+
+/// Remove a reference from a session (adapter for the callers that have a session pointer).
+pub unsafe fn session_remove_ref(s: *mut session, from: *const u8) {
+    // SAFETY: the caller gives a live or closed session and a C string.
+    unsafe { session_remove_ref_id(SessionId((*s).id), _s(from)) };
 }
 
 /// Free a session that has no references (`arg` is an [`id_arg`] of its ID). A session with a
@@ -164,13 +184,10 @@ pub unsafe extern "C-unwind" fn session_free(_fd: i32, _events: i16, arg: *mut c
     let s = s.as_ptr();
     // SAFETY: the table holds `s` until the remove below, so it is valid here.
     unsafe {
-        log_debug!(
-            "session {} freed ({} references)",
-            (*s).name,
-            (*s).references
-        );
+        let references = session_references(id);
+        log_debug!("session {} freed ({} references)", (*s).name, references);
 
-        if (*s).references == 0 {
+        if references == 0 {
             environ_free((*s).environ);
             options_free((*s).options);
             let removed = remove_session(id);
@@ -369,9 +386,9 @@ pub unsafe fn session_is_linked(s: *mut session, w: *mut window) -> bool {
     unsafe {
         let sg = session_group_contains(s);
         if !sg.is_null() {
-            return (*w).references != session_group_count(sg);
+            return window_references(WindowId((*w).id)) != session_group_count(sg);
         }
-        (*w).references != 1
+        window_references(WindowId((*w).id)) != 1
     }
 }
 
