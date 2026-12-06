@@ -17,6 +17,7 @@ use crate::hyperlinks_::HyperlinkStore;
 #[cfg(feature = "sixel")]
 use crate::image_::ImageStore;
 use crate::paste::PasteStore;
+use crate::server_acl::{server_acl_flags, server_acl_key};
 use crate::{client, session, session_group, window, window_pane};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -585,6 +586,10 @@ pub struct ServerState {
     /// The names of the events that have a hook sink, in the order the sinks were added. The
     /// sink of a name is added once.
     pub hook_events: RefCell<Vec<String>>,
+    /// The access list of the server (see `server_acl.rs`): the key is `(is_group, id)`, so the
+    /// order is users first, then groups, each by id. A borrow lasts for one step: no code that
+    /// runs while it lasts calls other server code.
+    pub acl: RefCell<BTreeMap<server_acl_key, server_acl_flags>>,
     /// The paste buffers. Use `with_paste` and `with_paste_mut`.
     paste: RefCell<PasteStore>,
     /// The hyperlinks of all screens. Use `with_hyperlinks` and `with_hyperlinks_mut`.
@@ -605,6 +610,7 @@ impl ServerState {
             session_groups: RefCell::new(BTreeMap::new()),
             events: EventSinks::new(),
             hook_events: RefCell::new(Vec::new()),
+            acl: RefCell::new(BTreeMap::new()),
             paste: RefCell::new(PasteStore::new()),
             hyperlinks: RefCell::new(HyperlinkStore::new()),
             #[cfg(feature = "sixel")]
