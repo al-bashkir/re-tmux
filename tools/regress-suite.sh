@@ -21,6 +21,8 @@ TAG=suite.$$.$(date +%s)
 mkdir "$W/bin" "$W/logs" "$W/regress" "$W/home" || exit 2
 cp "$BIN" "$W/bin/retmux" || exit 2
 cp -r "$SRC"/. "$W/regress"/ || exit 2
+# Scripts read files of the repo as ../contrib (the agent hooks), as in the repo.
+cp -r "$(dirname "$0")/../contrib" "$W/contrib" || exit 2
 # Panic files left in the source dir by earlier runs are not results of this run.
 find "$W/regress" -name '*panic*.txt' -delete
 # Scripts that clear the environment must keep the private socket dir.
