@@ -14,7 +14,7 @@
 //! server never waits for the disk.
 
 use std::{
-    cell::RefCell,
+    cell::{OnceCell, RefCell},
     collections::BTreeMap,
     ffi::OsStr,
     io::Write,
@@ -23,11 +23,7 @@ use std::{
         fs::{DirBuilderExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
-    sync::{
-        OnceLock,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
+    sync::{OnceLock, mpsc},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -128,9 +124,6 @@ struct Saver {
 thread_local! {
     static SAVER: RefCell<Saver> = RefCell::new(Saver::default());
 }
-
-/// Set by the thread that writes when a write fails.
-static FAILED: AtomicBool = AtomicBool::new(false);
 
 fn now_ms() -> u64 {
     // SAFETY: get_timer has no requirements.
@@ -422,39 +415,107 @@ struct Job {
     collected: u128,
 }
 
-fn run_job(job: &Job) {
-    let start = Instant::now();
-    match write_state(&job.dir, &job.state, &job.texts) {
-        Ok(()) => log_debug!(
-            "persist: saved {} sessions, {} text files: collected in {} us, written in {} us",
-            job.state.sessions.len(),
-            job.texts.len(),
-            job.collected,
-            start.elapsed().as_micros()
+/// What the thread that writes tells the server thread about a job.
+enum Done {
+    Saved {
+        sessions: usize,
+        texts: usize,
+        collected: u128,
+        written: u128,
+    },
+    Failed {
+        dir: PathBuf,
+        error: String,
+    },
+}
+
+/// The log line for the result of a job.
+fn done_line(done: &Done) -> String {
+    match done {
+        Done::Saved {
+            sessions,
+            texts,
+            collected,
+            written,
+        } => format!(
+            "persist: saved {sessions} sessions, {texts} text files: collected in {collected} us, written in {written} us"
         ),
-        Err(e) => {
-            FAILED.store(true, Ordering::Relaxed);
-            log_debug!("persist: save failed in {}: {e}", job.dir.display());
+        Done::Failed { dir, error } => {
+            format!("persist: save failed in {}: {error}", dir.display())
         }
     }
 }
 
-/// Give a job to the thread that writes (started at the first job: a thread does not survive the
-/// fork of the server).
-fn submit(job: Job) {
-    static JOBS: OnceLock<Option<mpsc::Sender<Job>>> = OnceLock::new();
-    let sender = JOBS.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<Job>();
-        std::thread::Builder::new()
-            .name("persist".to_string())
-            .spawn(move || rx.iter().for_each(|job| run_job(&job)))
-            .map_err(|e| log_debug!("persist: no thread: {e}"))
-            .ok()
-            .map(|_| tx)
-    });
-    if sender.as_ref().is_none_or(|tx| tx.send(job).is_err()) {
-        FAILED.store(true, Ordering::Relaxed);
+fn run_job(job: &Job) -> Done {
+    let start = Instant::now();
+    match write_state(&job.dir, &job.state, &job.texts) {
+        Ok(()) => Done::Saved {
+            sessions: job.state.sessions.len(),
+            texts: job.texts.len(),
+            collected: job.collected,
+            written: start.elapsed().as_micros(),
+        },
+        Err(e) => Done::Failed {
+            dir: job.dir.clone(),
+            error: e.to_string(),
+        },
     }
+}
+
+/// The thread that writes, as the server thread sees it.
+struct Worker {
+    jobs: mpsc::Sender<Job>,
+    done: mpsc::Receiver<Done>,
+}
+
+thread_local! {
+    /// None when the thread could not be started.
+    static WORKER: OnceCell<Option<Worker>> = const { OnceCell::new() };
+}
+
+/// Start the thread that writes: at the first job, because a thread does not survive the fork of
+/// the server.
+fn start_worker() -> Option<Worker> {
+    let (jobs, rx) = mpsc::channel::<Job>();
+    let (tx, done) = mpsc::channel::<Done>();
+    // This thread never logs and takes no lock that a forked child can take. log_debug locks
+    // LOG_FILE; if the server forks a pane while this thread holds it, the child runs log_close,
+    // takes the same lock, and no thread of the child can unlock it: the pane never starts. The
+    // result goes to the server thread instead (drain_done), which logs it.
+    std::thread::Builder::new()
+        .name("persist".to_string())
+        .spawn(move || {
+            for job in rx {
+                if tx.send(run_job(&job)).is_err() {
+                    break;
+                }
+            }
+        })
+        .map_err(|e| log_debug!("persist: no thread: {e}"))
+        .ok()?;
+    Some(Worker { jobs, done })
+}
+
+/// Give a job to the thread that writes. False if it cannot take it.
+fn submit(job: Job) -> bool {
+    WORKER.with(|w| {
+        w.get_or_init(start_worker)
+            .as_ref()
+            .is_some_and(|worker| worker.jobs.send(job).is_ok())
+    })
+}
+
+/// Log the results that the thread that writes has sent. True if one of them is a failure.
+fn drain_done() -> bool {
+    let mut failed = false;
+    WORKER.with(|w| {
+        let Some(Some(worker)) = w.get() else { return };
+        while let Ok(done) = worker.done.try_recv() {
+            failed |= matches!(done, Done::Failed { .. });
+            log_debug!("{}", done_line(&done));
+        }
+    });
+    failed
 }
 
 /// Collect the state and the screen text that is due, and give them to the thread that writes.
@@ -513,18 +574,22 @@ fn save(now: u64, text_on: bool) {
     state.saved = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
-    submit(Job {
+    let sent = submit(Job {
         dir,
         state,
         texts,
         collected: start.elapsed().as_micros(),
     });
+    if !sent {
+        log_debug!("persist: no thread to write the state");
+    }
     SAVER.with_borrow_mut(|saver| {
-        saver.saved = Some(snapshot);
+        // A job that was not taken is a save that failed: the next check writes all of it.
+        saver.saved = sent.then_some(snapshot);
         saver.saved_text = text_on;
         saver.last_change = None;
         saver.last_save = now;
-        saver.texts = tracks;
+        saver.texts = if sent { tracks } else { BTreeMap::new() };
     });
 }
 
@@ -566,6 +631,8 @@ fn text_changed() -> bool {
 }
 
 fn persist_tick() {
+    // A failed write is found here, whether @persist is on or not.
+    let failed = drain_done();
     let now = now_ms();
     let t = times();
     // SAFETY: the global session options live for the whole run.
@@ -579,7 +646,6 @@ fn persist_tick() {
     }
     let text_on = flag_option(oo, "@persist-text", true);
     let generation = agents_session_generation();
-    let failed = FAILED.swap(false, Ordering::Relaxed);
     let check = SAVER.with_borrow_mut(|saver| {
         if !saver.on || failed {
             // Turned on, or the last save failed: write all of it.
@@ -689,6 +755,39 @@ mod tests {
         assert_eq!(trim_text(b"\n\n".to_vec()), b"");
         assert_eq!(trim_text(b"a\n\nb".to_vec()), b"a\n\nb\n");
         assert_eq!(trim_text(Vec::new()), b"");
+    }
+
+    #[test]
+    fn log_lines_of_results() {
+        let saved = Done::Saved {
+            sessions: 3,
+            texts: 8,
+            collected: 61,
+            written: 304,
+        };
+        assert_eq!(
+            done_line(&saved),
+            "persist: saved 3 sessions, 8 text files: collected in 61 us, written in 304 us"
+        );
+        let failed = Done::Failed {
+            dir: PathBuf::from("/x/key"),
+            error: "Permission denied (os error 13)".to_string(),
+        };
+        assert_eq!(
+            done_line(&failed),
+            "persist: save failed in /x/key: Permission denied (os error 13)"
+        );
+    }
+
+    #[test]
+    fn a_job_that_fails_gives_the_error_to_the_caller() {
+        let job = Job {
+            dir: PathBuf::from("/proc/retmux-no-such-dir/key"),
+            state: PersistState::default(),
+            texts: Vec::new(),
+            collected: 0,
+        };
+        assert!(matches!(run_job(&job), Done::Failed { .. }));
     }
 
     #[test]
