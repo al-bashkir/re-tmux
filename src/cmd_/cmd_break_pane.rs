@@ -166,15 +166,15 @@ pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
         window_lost_pane_after_remove(w, wp, Some(stale));
         layout_close_pane(wp);
 
-        (*wp).window = window_create((*w).sx, (*w).sy, (*w).xpixel, (*w).ypixel);
-        w = (*wp).window;
+        w = window_create((*w).sx, (*w).sy, (*w).xpixel, (*w).ypixel);
+        window_pane_link_window(wp, w);
         window_add_ref(w, c!("cmd_break_pane_exec"));
 
         options_set_parent(&mut *(*wp).options_ptr(), (*w).options_ptr());
         (*wp).flags |= window_pane_flags::PANE_STYLECHANGED | window_pane_flags::PANE_THEMECHANGED;
         window_pane_list_insert(w, PaneList::Panes, wp, PaneListPos::Head);
         window_pane_list_insert(w, PaneList::ZIndex, wp, PaneListPos::Head);
-        (*w).active = wp;
+        window_link_active(w, wp);
         (*w).latest = tc as *mut c_void;
 
         // (C 3.7 64e83caf04 has the test the wrong way round here, with a NULL forbid.)

@@ -1443,6 +1443,9 @@ struct window_pane {
     id: u32,
     active_point: u32,
 
+    /// The window of the pane (the ID is the truth) and a mirror pointer of it. Write both with
+    /// `window_pane_link_window_id` or `window_pane_link_window`.
+    window_id: Option<WindowId>,
     window: *mut window,
     /// Taken at the free of the pane (`window_pane_free`), so the order of the free stays as it
     /// is. The parent of the set is the options of the window.
@@ -1580,13 +1583,18 @@ struct window {
     activity_time: timeval,
     creation_time: timeval,
 
+    /// The active pane (ID, the truth), and a mirror pointer of it. Write both with
+    /// `window_link_active_id` or `window_link_active`.
+    active_id: Option<PaneId>,
     active: *mut window_pane,
-    /// The modal pane (a floating pane that takes the keys and the mouse), or null.
+    /// The modal pane (a floating pane that takes the keys and the mouse), or none: the ID and a
+    /// mirror pointer. Write both with `window_link_modal_id` or `window_link_modal`.
+    modal_id: Option<PaneId>,
     modal: *mut window_pane,
     /// The pane that was active when the modal pane was made.
-    modal_last: *mut window_pane,
-    /// The pane that was zoomed before `window_push_zoom`, or null.
-    was_zoomed: *mut window_pane,
+    modal_last: Option<PaneId>,
+    /// The pane that was zoomed before `window_push_zoom`, if any.
+    was_zoomed: Option<PaneId>,
     /// The stack of the last used panes, the last used pane first. A pane in it has
     /// `PANE_VISITED`. Change it with `pane_list_insert` and the other `pane_list_*` functions.
     last_panes: Vec<PaneItem>,

@@ -705,10 +705,12 @@ pub unsafe fn window_create(sx: u32, sy: u32, mut xpixel: u32, mut ypixel: u32) 
             offset_timer: event::zero(),
             activity_time: zero_time,
             creation_time: zero_time,
+            active_id: None,
             active: null_mut(),
+            modal_id: None,
             modal: null_mut(),
-            modal_last: null_mut(),
-            was_zoomed: null_mut(),
+            modal_last: None,
+            was_zoomed: None,
             last_panes: Vec::new(),
             z_index: Vec::new(),
             panes: Vec::new(),
@@ -1155,6 +1157,77 @@ pub unsafe fn window_has_pane(w: *mut window, wp: *mut window_pane) -> bool {
     }) == Some(true)
 }
 
+/// The ID of a pane, or none for null.
+///
+/// # Safety
+/// `wp` is null or points to a live or closed pane.
+unsafe fn pane_id_opt(wp: *mut window_pane) -> Option<PaneId> {
+    // SAFETY: the caller gives a valid pane if it is not null.
+    (!wp.is_null()).then(|| unsafe { pane_id_of(wp) })
+}
+
+/// Set the window of a pane, as an ID and a mirror pointer (the only writer of both).
+pub fn window_pane_link_window_id(wp: PaneId, w: Option<WindowId>) {
+    let ptr = w.map_or(null_mut(), window_ptr_any);
+    with_state(|st| {
+        st.panes.with_mut_any(wp, |p| {
+            p.window_id = w;
+            p.window = ptr;
+        })
+    });
+}
+
+/// Set the window of a pane (adapter for the old code that has pointers).
+///
+/// # Safety
+/// `wp` points to a live or closed pane, and `w` is null or points to a live or closed window.
+pub unsafe fn window_pane_link_window(wp: *mut window_pane, w: *mut window) {
+    // SAFETY: the caller gives a valid pane, and a valid window if it is not null.
+    unsafe {
+        window_pane_link_window_id(pane_id_of(wp), (!w.is_null()).then(|| window_id_of(w)));
+    }
+}
+
+/// Set the active pane of a window, as an ID and a mirror pointer (the only writer of both).
+pub fn window_link_active_id(w: WindowId, wp: Option<PaneId>) {
+    let ptr = wp.map_or(null_mut(), pane_ptr_any);
+    with_state(|st| {
+        st.windows.with_mut_any(w, |w| {
+            w.active_id = wp;
+            w.active = ptr;
+        })
+    });
+}
+
+/// Set the active pane of a window (adapter for the old code that has pointers).
+///
+/// # Safety
+/// `w` points to a live or closed window, and `wp` is null or points to a live or closed pane.
+pub unsafe fn window_link_active(w: *mut window, wp: *mut window_pane) {
+    // SAFETY: the caller gives a valid window, and a valid pane if it is not null.
+    unsafe { window_link_active_id(window_id_of(w), pane_id_opt(wp)) }
+}
+
+/// Set the modal pane of a window, as an ID and a mirror pointer (the only writer of both).
+pub fn window_link_modal_id(w: WindowId, wp: Option<PaneId>) {
+    let ptr = wp.map_or(null_mut(), pane_ptr_any);
+    with_state(|st| {
+        st.windows.with_mut_any(w, |w| {
+            w.modal_id = wp;
+            w.modal = ptr;
+        })
+    });
+}
+
+/// Set the modal pane of a window (adapter for the old code that has pointers).
+///
+/// # Safety
+/// `w` points to a live or closed window, and `wp` is null or points to a live or closed pane.
+pub unsafe fn window_link_modal(w: *mut window, wp: *mut window_pane) {
+    // SAFETY: the caller gives a valid window, and a valid pane if it is not null.
+    unsafe { window_link_modal_id(window_id_of(w), pane_id_opt(wp)) }
+}
+
 /// Is the cell at x,y inside the pane, borders of a floating pane included?
 pub unsafe fn window_pane_contains(wp: *mut window_pane, x: u32, y: u32) -> bool {
     unsafe {
@@ -1267,7 +1340,7 @@ pub unsafe fn window_set_active_pane(w: *mut window, wp: *mut window_pane, notif
         window_pane_stack_remove(w, wp);
         window_pane_stack_push(w, lastwp);
 
-        (*w).active = wp;
+        window_link_active(w, wp);
         (*(*w).active).active_point = NEXT_ACTIVE_POINT.fetch_add(1, atomic::Ordering::Relaxed);
         (*(*w).active).flags |= window_pane_flags::PANE_CHANGED;
 
@@ -1667,18 +1740,18 @@ pub unsafe fn window_push_zoom(w: *mut window, always: bool, flag: bool) -> bool
         } else {
             (*w).flags &= !window_flag::WASZOOMED;
         }
-        if (*w).flags.intersects(window_flag::WASZOOMED) {
-            (*w).was_zoomed = wp;
+        (*w).was_zoomed = if (*w).flags.intersects(window_flag::WASZOOMED) {
+            pane_id_opt(wp)
         } else {
-            (*w).was_zoomed = null_mut();
-        }
+            None
+        };
         window_unzoom(w, 1) == 0
     }
 }
 
 pub unsafe fn window_pop_zoom(w: *mut window) -> bool {
     unsafe {
-        let mut wp = (*w).was_zoomed;
+        let mut wp = (*w).was_zoomed.map_or(null_mut(), pane_ptr_any);
 
         log_debug!(
             "{}: @{} {}",
@@ -1688,7 +1761,7 @@ pub unsafe fn window_pop_zoom(w: *mut window) -> bool {
         );
         if (*w).flags.intersects(window_flag::WASZOOMED) {
             (*w).flags &= !window_flag::WASZOOMED;
-            (*w).was_zoomed = null_mut();
+            (*w).was_zoomed = None;
             if !(*w).active.is_null()
                 && (!(*(*w).active)
                     .flags
@@ -1780,25 +1853,25 @@ pub unsafe fn window_lost_pane_after_remove(
         if wp == marked_wp() {
             server_clear_marked();
         }
-        if wp == (*w).modal_last {
-            (*w).modal_last = null_mut();
+        if (*w).modal_last == pane_id_opt(wp) {
+            (*w).modal_last = None;
         }
-        if wp == (*w).was_zoomed {
-            (*w).was_zoomed = null_mut();
+        if (*w).was_zoomed == pane_id_opt(wp) {
+            (*w).was_zoomed = None;
         }
 
         window_pane_stack_remove(w, wp);
         if wp == (*w).active {
             let mut lastwp = null_mut();
             if wp == (*w).modal {
-                lastwp = (*w).modal_last;
-                (*w).modal = null_mut();
-                (*w).modal_last = null_mut();
+                lastwp = (*w).modal_last.map_or(null_mut(), pane_ptr_any);
+                window_link_modal(w, null_mut());
+                (*w).modal_last = None;
             }
             if !lastwp.is_null() && window_has_pane(w, lastwp) {
-                (*w).active = lastwp;
+                window_link_active(w, lastwp);
             } else {
-                (*w).active = window_last_pane_first(w);
+                window_link_active(w, window_last_pane_first(w));
             }
             if (*w).active.is_null() {
                 let (prev, next) = match stale {
@@ -1811,9 +1884,9 @@ pub unsafe fn window_lost_pane_after_remove(
                         )
                     }
                 };
-                (*w).active = prev.map_or(null_mut(), pane_ptr_any);
+                window_link_active_id(window_id_of(w), prev);
                 if (*w).active.is_null() {
-                    (*w).active = next.map_or(null_mut(), pane_ptr_any);
+                    window_link_active_id(window_id_of(w), next);
                 }
             }
             if !(*w).active.is_null() {
@@ -1823,8 +1896,8 @@ pub unsafe fn window_lost_pane_after_remove(
                 window_update_focus(w);
             }
         } else if wp == (*w).modal {
-            (*w).modal = null_mut();
-            (*w).modal_last = null_mut();
+            window_link_modal(w, null_mut());
+            (*w).modal_last = None;
         }
         redraw_invalidate_scene(w);
     }
@@ -2107,6 +2180,7 @@ pub unsafe fn window_pane_create(
         let wpn = Box::new(window_pane {
             id,
             active_point: 0,
+            window_id: Some(window_id_of(w)),
             window: w,
             options: OwnedOptions::from_raw(options_create((*w).options_ptr())),
             layout_cell: null_mut(),
@@ -5282,6 +5356,44 @@ mod tests {
                         w.panes[0].ptr = NonNull::dangling();
                     })
                 });
+                assert!(std::panic::catch_unwind(graph_check).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn the_setters_of_the_pane_links_write_the_id_and_the_mirror() {
+        let (w, p) = window_with_panes(916, 2);
+        let (wid, pid) = (WindowId(916), PaneId(1));
+        // SAFETY: the window and the panes are in the tables.
+        unsafe {
+            window_pane_link_window(p[0], w);
+            window_link_active(w, p[0]);
+            window_link_modal_id(wid, Some(pid));
+            assert_eq!((*p[0]).window_id, Some(wid));
+            assert_eq!((*p[0]).window, w);
+            assert_eq!(((*w).active_id, (*w).active), (Some(PaneId(0)), p[0]));
+            assert_eq!(((*w).modal_id, (*w).modal), (Some(pid), p[1]));
+            #[cfg(debug_assertions)]
+            graph_check();
+
+            window_link_active(w, null_mut());
+            window_link_modal(w, null_mut());
+            window_pane_link_window_id(PaneId(0), None);
+            assert_eq!(((*w).active_id, (*w).active), (None, null_mut()));
+            assert_eq!(((*w).modal_id, (*w).modal), (None, null_mut()));
+            assert_eq!(((*p[0]).window_id, (*p[0]).window), (None, null_mut()));
+            #[cfg(debug_assertions)]
+            graph_check();
+
+            // A mirror that is not the pointer of its ID is found.
+            #[cfg(debug_assertions)]
+            {
+                (*w).active = p[1];
+                assert!(std::panic::catch_unwind(graph_check).is_err());
+                (*w).active = null_mut();
+                let p1 = p[1];
+                (*p1).window = w;
                 assert!(std::panic::catch_unwind(graph_check).is_err());
             }
         }

@@ -151,7 +151,7 @@ pub unsafe fn spawn_window(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut 
             window_pane_resize((*sc).wp0, (*w).sx, (*w).sy);
 
             layout_init(w, (*sc).wp0);
-            (*w).active = null_mut();
+            window_link_active(w, null_mut());
             window_set_active_pane(w, (*sc).wp0, 0);
         }
 
@@ -681,8 +681,8 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
             return new_wp;
         }
         if (*sc).flags.intersects(spawn_flags::SPAWN_MODAL) {
-            (*w).modal_last = (*w).active;
-            (*w).modal = new_wp;
+            (*w).modal_last = (*w).active_id;
+            window_link_modal(w, new_wp);
             window_redraw_active_switch(w, new_wp);
             if (*sc).flags.intersects(SPAWN_NONOTIFY) {
                 window_set_active_pane(w, new_wp, 0);

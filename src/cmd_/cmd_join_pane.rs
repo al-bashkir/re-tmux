@@ -523,7 +523,7 @@ unsafe fn cmd_join_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
         window_pane_list_remove(src_w, PaneList::Panes, src_wp);
         window_pane_list_remove(src_w, PaneList::ZIndex, src_wp);
 
-        (*src_wp).window = dst_w;
+        window_pane_link_window(src_wp, dst_w);
         options_set_parent(&mut *(*src_wp).options_ptr(), (*dst_w).options_ptr());
         (*src_wp).flags |=
             window_pane_flags::PANE_STYLECHANGED | window_pane_flags::PANE_THEMECHANGED;

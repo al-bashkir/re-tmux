@@ -1072,12 +1072,45 @@ pub fn graph_check() {
     for w in all_windows().map(NonNull::as_ptr) {
         // SAFETY: `all_windows` gives live windows only. The lists are only read.
         let (id, lists) = unsafe { ((*w).id, [&(*w).panes, &(*w).z_index, &(*w).last_panes]) };
+        // SAFETY: as above.
+        let links = unsafe {
+            [
+                ("active", (*w).active_id, (*w).active),
+                ("modal", (*w).modal_id, (*w).modal),
+            ]
+        };
+        for (name, pane_id, ptr) in links {
+            match pane_id {
+                None => assert!(ptr.is_null(), "window @{id}: {name} pane has no ID"),
+                Some(pid) => assert!(
+                    std::ptr::eq(pane_ptr_any(pid), ptr),
+                    "window @{id}: {name} pane is not pane %{}",
+                    pid.0
+                ),
+            }
+        }
         for item in lists.into_iter().flatten() {
             assert!(
                 std::ptr::eq(pane_ptr_any(item.id), item.ptr.as_ptr()),
                 "window @{id}: pane list item %{} is not the table pointer of its ID",
                 item.id.0
             );
+        }
+    }
+    for wp in all_panes().map(NonNull::as_ptr) {
+        // SAFETY: `all_panes` gives live panes only.
+        let (id, window, window_id) = unsafe { ((*wp).id, (*wp).window, (*wp).window_id) };
+        match window_id {
+            None => assert!(window.is_null(), "pane %{id}: window has no ID"),
+            Some(wid) => {
+                // The window can be freed already, while the pane lives on.
+                let found = window_ptr_any(wid);
+                assert!(
+                    found.is_null() || std::ptr::eq(found, window),
+                    "pane %{id}: window is not window @{}",
+                    wid.0
+                );
+            }
         }
     }
     for s in all_sessions().map(NonNull::as_ptr) {
