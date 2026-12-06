@@ -312,7 +312,7 @@ pub unsafe fn server_link_window(
                 // Can't use session_detach as it won't detach the only window.
                 events_fire_winlink("window-unlinked", dstwl);
                 (*dstwl).flags &= !WINLINK_ALERTFLAGS;
-                winlink_stack_remove(&raw mut (*dst).lastw, dstwl);
+                winlink_stack_remove(dst, dstwl);
                 winlink_remove(&raw mut (*dst).windows, dstwl);
 
                 // Force select/redraw if current.

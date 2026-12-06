@@ -173,7 +173,7 @@ pub unsafe fn spawn_window(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut 
                 // Can't use session_detach as it won't detach the only window.
                 (*wl).flags &= !WINLINK_ALERTFLAGS;
                 events_fire_winlink("window-unlinked", wl);
-                winlink_stack_remove(&raw mut (*s).lastw, wl);
+                winlink_stack_remove(s, wl);
                 winlink_remove(&raw mut (*s).windows, wl);
 
                 if (*s).curw == wl {

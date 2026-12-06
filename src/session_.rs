@@ -319,7 +319,7 @@ pub unsafe fn session_destroy(s: *mut session, notify: i32, from: *const u8) {
         session_group_remove(s);
 
         while !(*s).lastw.is_empty() {
-            winlink_stack_remove(&raw mut (*s).lastw, session_lastw_first(s));
+            winlink_stack_remove(s, session_lastw_first(s));
         }
         // The root of the index each time, not the first index: the order of the hooks.
         while let Some((_, id)) = (*s).windows.root() {
@@ -467,7 +467,7 @@ pub unsafe fn session_detach(s: *mut session, wl: *mut winlink) -> i32 {
 
         (*wl).flags &= !WINLINK_ALERTFLAGS;
         events_fire_winlink("window-unlinked", wl);
-        winlink_stack_remove(&raw mut (*s).lastw, wl);
+        winlink_stack_remove(s, wl);
         winlink_remove(&raw mut (*s).windows, wl);
 
         session_group_synchronize_from(s);
@@ -603,8 +603,8 @@ pub unsafe fn session_set_current(s: *mut session, wl: *mut winlink) -> i32 {
             return 1;
         }
 
-        winlink_stack_remove(&raw mut (*s).lastw, wl);
-        winlink_stack_push(&raw mut (*s).lastw, (*s).curw);
+        winlink_stack_remove(s, wl);
+        winlink_stack_push(s, (*s).curw);
         session_set_curw(s, wl);
         if options_get_number_(GLOBAL_OPTIONS, "focus-events") != 0 {
             if !old.is_null() {

@@ -335,6 +335,31 @@ impl<K: Ord + Copy, T> Table<K, T> {
         Some(f(unsafe { p.as_mut() }))
     }
 
+    /// Like `with`, but also for a closed entry (code that holds a reference to a destroyed
+    /// object, or that works on one while it is destroyed).
+    pub fn with_any<R>(&self, id: K, f: impl FnOnce(&T) -> R) -> Option<R> {
+        // The guard comes first: a nested call panics whatever the data is.
+        let _guard = self.borrow_guard(false);
+        let p = self.get(id)?;
+        // SAFETY: the entry exists, so the object is valid until `remove` (the table owns it, or
+        // `insert_raw` promised it). The guard rejects a `with_mut` of this table while this
+        // shared borrow lives, so safe code cannot make a mutable reference to it. A write
+        // through a raw pointer while `f` runs is the caller duty.
+        Some(f(unsafe { p.as_ref() }))
+    }
+
+    /// Like `with_mut`, but also for a closed entry (see `with_any`).
+    pub fn with_mut_any<R>(&self, id: K, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+        // The guard comes first: a nested call panics whatever the data is.
+        let _guard = self.borrow_guard(true);
+        let mut p = self.get(id)?;
+        // SAFETY: the entry exists, so the object is valid until `remove` (the table owns it, or
+        // `insert_raw` promised it). The guard rejects any `with` or `with_mut` of this table while
+        // this borrow lives, so safe code cannot make a second reference to it. A read or write
+        // through a raw pointer while `f` runs is the caller duty.
+        Some(f(unsafe { p.as_mut() }))
+    }
+
     /// The live entry with this ID.
     pub fn find(&self, id: K) -> Option<NonNull<T>> {
         let v = self.entries.borrow();
