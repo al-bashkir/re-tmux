@@ -5,7 +5,10 @@
 // output of the pane: clocks, countdowns and redraws after a change of focus write output while
 // the agent does nothing. It comes from signs that an agent shows on purpose (the title, the
 // progress bar and the text at the bottom of the screen), read once a second, and from the bell.
-use std::{cell::RefCell, collections::BTreeMap};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+};
 
 use crate::options_::options_get_user;
 use crate::*;
@@ -303,6 +306,17 @@ struct Agent {
     last_working: u64,
     /// Where the agent works, as the last tick saw it.
     place: Option<Place>,
+    /// The session ID that the agent reported, if any.
+    session: Option<AgentSession>,
+}
+
+/// A session ID that an agent reported with `set-agent-state -i`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AgentSession {
+    id: Vec<u8>,
+    /// The foreground process group of the pane when the ID came: the ID goes when another group
+    /// is in front. `None` when the system did not say; then the ID stays.
+    group: Option<i32>,
 }
 
 impl Agent {
@@ -319,6 +333,8 @@ type AgentMap = BTreeMap<PaneId, Agent>;
 
 thread_local! {
     static AGENTS: RefCell<AgentMap> = const { RefCell::new(BTreeMap::new()) };
+    /// Counts the changes of the session IDs of the agents.
+    static SESSION_GENERATION: Cell<u64> = const { Cell::new(0) };
 }
 
 /// What the tick needs to know about a live pane.
@@ -368,6 +384,7 @@ fn apply_output(map: &mut AgentMap, id: PaneId, name: Option<Option<Vec<u8>>>, n
                     source: Source::Guessed,
                     last_working: now,
                     place: None,
+                    session: None,
                 }
             });
             agent.name = name;
@@ -419,6 +436,7 @@ fn apply_report(
             source: report.source,
             last_working: now,
             place: None,
+            session: None,
         }
     });
     agent.source = report.source;
@@ -433,6 +451,48 @@ fn apply_report(
     changed
 }
 
+/// Store the session ID `id` for pane `pane`, from a pane whose foreground group is `group`. The
+/// source of a known agent does not change. A pane that is not an agent becomes one, as a detected
+/// program does (`name` is its name). True if something visible changed.
+fn apply_session(
+    map: &mut AgentMap,
+    pane: PaneId,
+    name: &[u8],
+    id: &[u8],
+    group: Option<i32>,
+) -> bool {
+    let mut changed = false;
+    let agent = map.entry(pane).or_insert_with(|| {
+        changed = true;
+        Agent {
+            name: name.to_vec(),
+            state: AgentState::Idle,
+            source: Source::Guessed,
+            last_working: 0,
+            place: None,
+            session: None,
+        }
+    });
+    agent.session = Some(AgentSession {
+        id: id.to_vec(),
+        group,
+    });
+    changed
+}
+
+/// The agent name and the session ID of pane `pane`, if it has both.
+fn session_of(map: &AgentMap, pane: PaneId) -> Option<(Vec<u8>, Vec<u8>)> {
+    let agent = map.get(&pane)?;
+    Some((agent.name.clone(), agent.session.as_ref()?.id.clone()))
+}
+
+/// The agent names and session IDs of all panes: two lists are equal if no ID changed.
+fn session_ids(map: &AgentMap) -> Vec<(PaneId, Vec<u8>, Vec<u8>)> {
+    map.iter()
+        .filter_map(|(&pane, a)| Some((pane, a.name.clone(), a.session.as_ref()?.id.clone())))
+        .collect()
+}
+
 /// The work of one tick. `infos` has the live panes: an agent whose pane is not in it is gone.
 /// True if something visible changed. A new place is a change that shows, but it makes no notice:
 /// a notice follows from a state.
@@ -443,6 +503,15 @@ fn apply_tick(map: &mut AgentMap, now: u64, infos: &BTreeMap<PaneId, PaneInfo>) 
             changed = true;
             return false;
         };
+        // The program that gave the session ID has ended: the ID is old. This shows nowhere, so
+        // it is no change here (agents_update sees it in the list of the IDs).
+        if agent
+            .session
+            .as_ref()
+            .is_some_and(|s| group_changed(s.group, info.group))
+        {
+            agent.session = None;
+        }
         match agent.source {
             Source::Guessed => {
                 // A program that exits can leave the agent quiet: look at the name again.
@@ -505,6 +574,17 @@ unsafe fn pane_seen(wp: *mut window_pane) -> bool {
 /// The state of the agent in pane `id`, if the pane is an agent.
 pub fn agent_state(id: PaneId) -> Option<AgentState> {
     AGENTS.with_borrow(|map| map.get(&id).map(|a| a.state))
+}
+
+/// The agent name and the session ID of the agent in pane `id`, if it reported an ID.
+pub fn agent_session(id: PaneId) -> Option<(Vec<u8>, Vec<u8>)> {
+    AGENTS.with_borrow(|map| session_of(map, id))
+}
+
+/// A number that grows each time a session ID, or the name of an agent that has one, changes.
+#[expect(dead_code, reason = "the code that saves the state comes later")]
+pub fn agents_session_generation() -> u64 {
+    SESSION_GENERATION.get()
 }
 
 /// True if at least one agent exists on the server.
@@ -917,7 +997,12 @@ fn agents_changed(notices: &[(PaneId, AgentState)]) {
 /// run the timer if there are agents.
 fn agents_update(change: impl FnOnce(&mut AgentMap) -> bool) {
     let before = AGENTS.with_borrow(states);
-    if AGENTS.with_borrow_mut(change) {
+    let ids = AGENTS.with_borrow(session_ids);
+    let changed = AGENTS.with_borrow_mut(change);
+    if AGENTS.with_borrow(session_ids) != ids {
+        SESSION_GENERATION.set(SESSION_GENERATION.get() + 1);
+    }
+    if changed {
         let after = AGENTS.with_borrow(states);
         agents_changed(&notices(&before, &after, pane_id_seen));
     }
@@ -928,6 +1013,25 @@ fn agents_update(change: impl FnOnce(&mut AgentMap) -> bool) {
 pub unsafe fn agents_report(wp: *mut window_pane, state: Option<AgentState>) {
     // SAFETY: the caller gives a valid pane.
     unsafe { agents_apply_report(wp, state, Source::Command, None) };
+}
+
+/// A command reports the session ID `id` (valid) of the agent in pane `wp`. The state and the source
+/// of the agent do not change. A pane that is not an agent becomes one, if the foreground program
+/// of the pane is a known agent. False if it is not: nothing changed.
+pub unsafe fn agents_report_session(wp: *mut window_pane, id: &[u8]) -> bool {
+    // SAFETY: the caller gives a valid pane.
+    let (pane, fd, pid) = unsafe { (PaneId((*wp).id), (*wp).fd, (*wp).pid) };
+    let known = AGENTS.with_borrow(|map| map.contains_key(&pane));
+    let name = if known {
+        Vec::new()
+    } else if let Some(name) = foreground_agent_name(fd, pid, &agents_names()) {
+        name
+    } else {
+        return false;
+    };
+    let group = foreground_pgrp(fd);
+    agents_update(|map| apply_session(map, pane, &name, id, group));
+    true
 }
 
 /// A program in pane `wp` sent a report (OSC 7501): `payload` is what follows "7501;". A report
@@ -1094,12 +1198,15 @@ unsafe fn pane_place(wp: *mut window_pane) -> Option<Place> {
 
 unsafe extern "C-unwind" fn agents_timer_cb(_fd: i32, _events: i16, _arg: *mut c_void) {
     // The agents and their sources, copied: the lookups below call other code.
-    let ids: Vec<(PaneId, Source)> =
-        AGENTS.with_borrow(|map| map.iter().map(|(id, a)| (*id, a.source)).collect());
+    let ids: Vec<(PaneId, Source, bool)> = AGENTS.with_borrow(|map| {
+        map.iter()
+            .map(|(id, a)| (*id, a.source, a.session.is_some()))
+            .collect()
+    });
 
     let names = agents_names();
     let mut infos = BTreeMap::new();
-    for (id, source) in ids {
+    for (id, source, has_session) in ids {
         // SAFETY: find gives a live pane, and the pane stays valid in this callback.
         unsafe {
             let Some(wp) = with_state(|s| s.panes.find(id)).map(NonNull::as_ptr) else {
@@ -1119,7 +1226,7 @@ unsafe extern "C-unwind" fn agents_timer_cb(_fd: i32, _events: i16, _arg: *mut c
             } else {
                 Signal::Nothing
             };
-            let group = if matches!(source, Source::Program { .. }) {
+            let group = if has_session || matches!(source, Source::Program { .. }) {
                 foreground_pgrp((*wp).fd)
             } else {
                 None
@@ -1489,6 +1596,7 @@ mod tests {
             source,
             last_working,
             place: None,
+            session: None,
         }
     }
 
@@ -2211,6 +2319,119 @@ mod tests {
         assert_eq!(map[&PaneId(1)].state, Done);
         assert!(apply_tick(&mut map, 14_000, &group_info(5, true)));
         assert_eq!(map[&PaneId(1)].state, Idle);
+    }
+
+    /// The map of pane 1 with an agent of `source`.
+    fn map_with(source: Source) -> AgentMap {
+        let mut map = AgentMap::new();
+        map.insert(PaneId(1), source_agent(Idle, source, 0));
+        map
+    }
+
+    #[test]
+    fn a_session_id_keeps_the_source_of_the_agent() {
+        for source in [
+            Source::Guessed,
+            Source::Command,
+            Source::Program { group: Some(9) },
+        ] {
+            let mut map = map_with(source);
+            // The agent is known: nothing shows, the name stays.
+            assert!(!apply_session(
+                &mut map,
+                PaneId(1),
+                b"other",
+                b"abc",
+                Some(5)
+            ));
+            assert_eq!(map[&PaneId(1)].source, source);
+            assert_eq!(map[&PaneId(1)].name, b"claude");
+            assert_eq!(
+                session_of(&map, PaneId(1)),
+                Some((b"claude".to_vec(), b"abc".to_vec()))
+            );
+        }
+    }
+
+    #[test]
+    fn a_session_id_makes_an_agent_as_a_detected_program_is() {
+        let mut map = AgentMap::new();
+        assert!(apply_session(
+            &mut map,
+            PaneId(1),
+            b"codex",
+            b"abc",
+            Some(5)
+        ));
+        let agent = &map[&PaneId(1)];
+        assert_eq!((agent.name.as_slice(), agent.state), (&b"codex"[..], Idle));
+        assert_eq!(agent.source, Source::Guessed);
+        assert_eq!(
+            session_of(&map, PaneId(1)),
+            Some((b"codex".to_vec(), b"abc".to_vec()))
+        );
+        assert_eq!(session_of(&map, PaneId(2)), None);
+    }
+
+    #[test]
+    fn a_new_session_id_replaces_the_old_one() {
+        let mut map = map_with(Source::Command);
+        apply_session(&mut map, PaneId(1), b"", b"abc", Some(5));
+        apply_session(&mut map, PaneId(1), b"", b"def", Some(7));
+        assert_eq!(
+            session_of(&map, PaneId(1)),
+            Some((b"claude".to_vec(), b"def".to_vec()))
+        );
+        // The group is the one of the last call: group 7 is in front, so the ID stays.
+        apply_tick(&mut map, 0, &group_info(7, false));
+        assert_eq!(
+            session_of(&map, PaneId(1)),
+            Some((b"claude".to_vec(), b"def".to_vec()))
+        );
+    }
+
+    #[test]
+    fn a_tick_drops_the_session_id_when_another_group_is_in_front() {
+        for source in [Source::Command, Source::Program { group: None }] {
+            let mut map = map_with(source);
+            apply_session(&mut map, PaneId(1), b"", b"abc", Some(5));
+            // The same group: it stays.
+            apply_tick(&mut map, 0, &group_info(5, false));
+            assert!(session_of(&map, PaneId(1)).is_some());
+            // No group known now: nothing says that the program ended.
+            apply_tick(&mut map, 0, &place_info(None));
+            assert!(session_of(&map, PaneId(1)).is_some());
+            // Another group: the ID goes, the agent stays.
+            apply_tick(&mut map, 0, &group_info(6, false));
+            assert_eq!(session_of(&map, PaneId(1)), None);
+            assert!(map.contains_key(&PaneId(1)));
+        }
+    }
+
+    #[test]
+    fn a_session_id_of_no_known_group_stays() {
+        let mut map = map_with(Source::Command);
+        apply_session(&mut map, PaneId(1), b"", b"abc", None);
+        apply_tick(&mut map, 0, &group_info(6, false));
+        assert!(session_of(&map, PaneId(1)).is_some());
+    }
+
+    #[test]
+    fn the_session_ids_list_shows_every_change() {
+        let mut map = map_with(Source::Command);
+        let none = session_ids(&map);
+        assert!(none.is_empty());
+        apply_session(&mut map, PaneId(1), b"", b"abc", Some(5));
+        let one = session_ids(&map);
+        assert_ne!(one, none);
+        // The same ID again is no change.
+        apply_session(&mut map, PaneId(1), b"", b"abc", Some(5));
+        assert_eq!(session_ids(&map), one);
+        apply_session(&mut map, PaneId(1), b"", b"def", Some(5));
+        assert_ne!(session_ids(&map), one);
+        // An agent that goes takes its ID with it.
+        apply_tick(&mut map, 0, &BTreeMap::new());
+        assert_eq!(session_ids(&map), none);
     }
 
     #[test]
