@@ -241,7 +241,8 @@ unsafe fn window_customize_get_key(
             return 0;
         };
 
-        let Some(bd) = NonNull::new(key_bindings_get(kt, (*item).key)) else {
+        let Some(bd) = NonNull::new(key_bindings_get(key_table_id_of(kt.as_ptr()), (*item).key))
+        else {
             return 0;
         };
 
@@ -439,7 +440,7 @@ unsafe fn window_customize_option_is_changed(
 /// Return if a key binding differs from its default.
 unsafe fn window_customize_key_is_changed(kt: *mut key_table, bd: *mut key_binding) -> bool {
     unsafe {
-        let default_bd = key_bindings_get_default(kt, (*bd).key);
+        let default_bd = key_bindings_get_default(key_table_id_of(kt), (*bd).key);
         if default_bd.is_null() {
             return true;
         }
@@ -763,10 +764,11 @@ unsafe fn window_customize_build_keys(
         format_add!(ft, "is_key", "1");
         format_add!(ft, "is_environment", "0");
 
-        let mut bd = key_bindings_first(kt);
+        let kt_id = key_table_id_of(kt);
+        let mut bd = key_bindings_first(kt_id);
         while !bd.is_null() {
             if (*data).hide_default && !window_customize_key_is_changed(kt, bd) {
-                bd = key_bindings_next(kt, bd);
+                bd = key_bindings_next(kt_id, (*bd).key);
                 continue;
             }
 
@@ -779,7 +781,7 @@ unsafe fn window_customize_build_keys(
                 if !format_true(expanded) {
                     free_(expanded);
                     // The loop must go on to the next binding (it did not, and never ended).
-                    bd = key_bindings_next(kt, bd);
+                    bd = key_bindings_next(kt_id, (*bd).key);
                     continue;
                 }
                 free_(expanded);
@@ -858,7 +860,7 @@ unsafe fn window_customize_build_keys(
             free_(text);
 
             count += 1;
-            bd = key_bindings_next(kt, bd);
+            bd = key_bindings_next(kt_id, (*bd).key);
         }
 
         format_free(ft);
@@ -1087,7 +1089,7 @@ unsafe fn window_customize_build(
 
         let mut kt = key_bindings_first_table();
         while !kt.is_null() {
-            if !rb_empty(&raw mut (*kt).key_bindings) {
+            if !(*kt).key_bindings.is_empty() {
                 window_customize_build_keys(data, kt, ft, filter, &raw mut fs);
             }
             kt = key_bindings_next_table(kt);
@@ -1180,7 +1182,7 @@ unsafe fn window_customize_draw_key(
             free_(cmd);
             return;
         }
-        let default_bd = key_bindings_get_default(kt, (*bd).key);
+        let default_bd = key_bindings_get_default(key_table_id_of(kt), (*bd).key);
         if !default_bd.is_null() {
             let default_cmd = cmd_list_print(&*(*default_bd).cmdlist, 0);
             if libc::strcmp(cmd, default_cmd) != 0
@@ -3206,7 +3208,7 @@ pub unsafe fn window_customize_reset_key(
             return;
         }
 
-        let dd: *mut key_binding = key_bindings_get_default(kt, (*bd).key);
+        let dd: *mut key_binding = key_bindings_get_default(key_table_id_of(kt), (*bd).key);
         if !dd.is_null() && (*bd).cmdlist == (*dd).cmdlist {
             return;
         }

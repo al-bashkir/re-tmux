@@ -488,18 +488,18 @@ unsafe fn key_binding_key_of<'a>(bd: *mut key_binding) -> (key_binding_key<'a>, 
 }
 
 /// The key bindings of all the tables, sorted.
-pub unsafe fn sort_get_key_bindings(sort_crit: &sort_criteria) -> Vec<*mut key_binding> {
+pub fn sort_get_key_bindings(sort_crit: &sort_criteria) -> Vec<*mut key_binding> {
     let mut l = Vec::new();
-    // SAFETY: the tables in the tree and their bindings are valid.
-    unsafe {
-        let mut table = key_bindings_first_table();
-        while !table.is_null() {
-            l.extend(
-                rb_foreach(&raw mut (*table).key_bindings)
-                    .map(|bd| key_binding_key_of(bd.as_ptr())),
-            );
-            table = key_bindings_next_table(table);
-        }
+    let mut id = key_tables_first();
+    while let Some(table) = id {
+        l.extend(
+            key_bindings_list(table)
+                .into_iter()
+                // SAFETY: the bindings of a table in the index are valid, and so is the name of
+                // the table that they point to.
+                .map(|bd| unsafe { key_binding_key_of(bd) }),
+        );
+        id = key_tables_next(table);
     }
     sort_qsort(l, sort_crit, sort_key_binding_cmp)
 }
@@ -514,8 +514,9 @@ pub unsafe fn sort_get_key_bindings_table(
     }
     // SAFETY: table and its bindings are valid.
     let l = unsafe {
-        rb_foreach(&raw mut (*table).key_bindings)
-            .map(|bd| key_binding_key_of(bd.as_ptr()))
+        key_bindings_list(key_table_id_of(table))
+            .into_iter()
+            .map(|bd| key_binding_key_of(bd))
             .collect()
     };
     sort_qsort(l, sort_crit, sort_key_binding_cmp)

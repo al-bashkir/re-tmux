@@ -328,10 +328,6 @@ impl<K: Ord + Copy, T> Table<K, T> {
     /// `f` runs, and on a `close` or `remove` of it. While `f` runs, no code may read or write
     /// this object through a raw pointer: that is the duty of the caller, no check sees it.
     /// `find`, `get` and the cursors are not checked.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used when rewritten code changes an object by ID")
-    )]
     pub fn with_mut<R>(&self, id: K, f: impl FnOnce(&mut T) -> R) -> Option<R> {
         // The guard comes first: a nested call panics whatever the data is.
         let _guard = self.borrow_guard(true);

@@ -1711,10 +1711,7 @@ pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void
                                 log_debug!("currently repeating");
                             }
 
-                            bd = key_bindings_get(
-                                NonNull::new(table).expect("just dereferenced"),
-                                key0,
-                            );
+                            bd = key_bindings_get(key_table_id_of(table), key0);
 
                             // If prefix-timeout is enabled and we're in the prefix table, see if
                             // the timeout has been exceeded. Revert to the root table if so.

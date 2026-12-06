@@ -11,6 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use crate::*;
 
 macro_rules! DEFAULT_SESSION_MENU {
@@ -133,23 +135,27 @@ macro_rules! DEFAULT_PANE_MENU {
     };
 }
 
-RB_GENERATE!(
-    key_bindings,
-    key_binding,
-    entry,
-    discr_entry,
-    key_bindings_cmp
-);
-
-pub fn key_bindings_cmp(bd1: &key_binding, bd2: &key_binding) -> cmp::Ordering {
-    bd1.key.cmp(&bd2.key)
+/// Free a binding that is out of its table: the reference of its command list and its note.
+///
+/// # Safety
+/// The command list of `bd` is a valid command list and `bd` owns one reference of it, and the note
+/// of `bd` is null or a string from `xstrdup`. No pointer to `bd` is used again.
+unsafe fn key_bindings_free(bd: key_binding) {
+    // SAFETY: the caller gives a binding that owns its command list and its note.
+    unsafe {
+        cmd_list_free(bd.cmdlist);
+        free_(bd.note);
+    }
 }
 
-pub unsafe fn key_bindings_free(bd: *mut key_binding) {
-    unsafe {
-        cmd_list_free((*bd).cmdlist);
-        free_((*bd).note);
-        free_(bd);
+/// Free the bindings of a table, in key order.
+///
+/// # Safety
+/// Every binding in `bindings` meets the rules of `key_bindings_free`.
+unsafe fn key_bindings_free_all(bindings: key_bindings) {
+    for (_, bd) in bindings {
+        // SAFETY: the caller gives bindings that own their command lists and notes.
+        unsafe { key_bindings_free(*bd) };
     }
 }
 
@@ -186,8 +192,8 @@ pub fn key_tables_get(name: &[u8], create: bool) -> Option<KeyTableId> {
                 tv_sec: 0,
                 tv_usec: 0,
             },
-            key_bindings: rb_initializer(),
-            default_key_bindings: rb_initializer(),
+            key_bindings: key_bindings::new(),
+            default_key_bindings: key_bindings::new(),
         });
         st.key_tables.insert(id, table, 1);
         st.key_table_names.borrow_mut().insert(name.to_vec(), id);
@@ -289,24 +295,21 @@ fn key_tables_unindex(id: KeyTableId) {
 }
 
 /// Remove one reference of a table. The last one frees the table and its bindings.
-fn key_tables_unref(id: KeyTableId) {
+///
+/// # Safety
+/// The bindings of the table meet the rules of `key_bindings_free`, and if this is the last
+/// reference, no pointer to the table or to its bindings is used again.
+unsafe fn key_tables_unref(id: KeyTableId) {
     if with_state(|st| st.key_tables.remove_ref(id)) != Some(0) {
         return;
     }
     let Some(mut table) = with_state(|st| st.key_tables.remove(id)) else {
         return;
     };
-    // SAFETY: the table is out of every list and no client has it, so no pointer to it or to its
-    // bindings is used again.
+    // SAFETY: the caller gives bindings that own their command lists and notes.
     unsafe {
-        for bd in rb_foreach(&raw mut table.key_bindings).map(NonNull::as_ptr) {
-            rb_remove(&raw mut table.key_bindings, bd);
-            key_bindings_free(bd);
-        }
-        for bd in rb_foreach(&raw mut table.default_key_bindings).map(NonNull::as_ptr) {
-            rb_remove(&raw mut table.default_key_bindings, bd);
-            key_bindings_free(bd);
-        }
+        key_bindings_free_all(std::mem::take(&mut table.key_bindings));
+        key_bindings_free_all(std::mem::take(&mut table.default_key_bindings));
     }
 }
 
@@ -316,45 +319,140 @@ fn key_tables_unref(id: KeyTableId) {
 /// # Safety
 /// `table` points to a live or closed table, and the caller holds a reference to it.
 pub unsafe fn key_bindings_unref_table(table: *mut key_table) {
-    // SAFETY: the caller gives a valid table.
-    key_tables_unref(unsafe { key_table_id_of(table) });
+    // SAFETY: the caller gives a valid table with a reference of its own. The bindings of a table
+    // are made by `key_bindings_add` and `key_bindings_init_done`, which meet the rules of
+    // `key_bindings_free`.
+    unsafe { key_tables_unref(key_table_id_of(table)) };
 }
 
-pub unsafe fn key_bindings_get(table: NonNull<key_table>, key: key_code) -> *mut key_binding {
-    unsafe {
-        let mut bd = MaybeUninit::<key_binding>::uninit();
-        let bd = bd.as_mut_ptr();
-
-        (*bd).key = key;
-        rb_find(&raw mut (*table.as_ptr()).key_bindings, bd)
-    }
+/// Run `f` on the bindings of a table (the default ones if `default`) and give the pointer of the
+/// binding that it finds, or null. A pointer is to the heap memory of the `Box` of the binding, so
+/// it stays valid until the binding is removed from the table. A table that is out of the index
+/// (closed) finds nothing: `key_bindings_remove` takes out only an empty table, and
+/// `key_bindings_remove_table` gives up the last reference of what it takes out, with no lookup
+/// between the two.
+fn key_bindings_with(
+    table: KeyTableId,
+    default: bool,
+    f: impl FnOnce(&mut key_bindings) -> Option<*mut key_binding>,
+) -> *mut key_binding {
+    with_state(|st| {
+        st.key_tables.with_mut(table, |t| {
+            f(if default {
+                &mut t.default_key_bindings
+            } else {
+                &mut t.key_bindings
+            })
+        })
+    })
+    .flatten()
+    .unwrap_or(null_mut())
 }
 
-pub unsafe fn key_bindings_get_default(table: *mut key_table, key: key_code) -> *mut key_binding {
-    unsafe {
-        let mut bd = MaybeUninit::<key_binding>::uninit();
-        let bd = bd.as_mut_ptr();
-
-        (*bd).key = key;
-        rb_find(&raw mut (*table).default_key_bindings, bd)
-    }
+/// The binding of a key in a table, or null. The pointer stays valid until the binding is
+/// removed from the table (adapter for old code that keeps the pointer of a binding).
+pub fn key_bindings_get(table: KeyTableId, key: key_code) -> *mut key_binding {
+    key_bindings_with(table, false, |b| b.get_mut(&key).map(|bd| &raw mut **bd))
 }
 
-pub unsafe fn key_bindings_first(table: *mut key_table) -> *mut key_binding {
-    unsafe { rb_min(&raw mut (*table).key_bindings) }
+/// The default binding of a key in a table, or null (see `key_bindings_get`).
+pub fn key_bindings_get_default(table: KeyTableId, key: key_code) -> *mut key_binding {
+    key_bindings_with(table, true, |b| b.get_mut(&key).map(|bd| &raw mut **bd))
 }
 
-pub unsafe fn key_bindings_next(_table: *mut key_table, bd: *mut key_binding) -> *mut key_binding {
-    unsafe { rb_next(bd) }
+/// The first binding of a table in key order, or null (see `key_bindings_get`).
+pub fn key_bindings_first(table: KeyTableId) -> *mut key_binding {
+    key_bindings_with(table, false, |b| {
+        b.values_mut().next().map(|bd| &raw mut **bd)
+    })
+}
+
+/// The binding after `key` in key order, or null (see `key_bindings_get`). `key` need not be
+/// bound.
+pub fn key_bindings_next(table: KeyTableId, key: key_code) -> *mut key_binding {
+    use std::ops::Bound::{Excluded, Unbounded};
+
+    key_bindings_with(table, false, |b| {
+        b.range_mut((Excluded(key), Unbounded))
+            .next()
+            .map(|(_, bd)| &raw mut **bd)
+    })
+}
+
+/// The bindings of a table in key order (see `key_bindings_get`).
+pub fn key_bindings_list(table: KeyTableId) -> Vec<*mut key_binding> {
+    with_state(|st| {
+        st.key_tables.with_mut(table, |t| {
+            t.key_bindings
+                .values_mut()
+                .map(|bd| &raw mut **bd)
+                .collect()
+        })
+    })
+    .unwrap_or_default()
 }
 
 /// Does any of the bindings repeat?
+///
+/// # Safety
+/// Every pointer in `l` points to a binding that is in a table.
 pub unsafe fn key_bindings_has_repeat(l: &[*mut key_binding]) -> bool {
     // SAFETY: the bindings in the list are valid.
     l.iter()
         .any(|&bd| unsafe { (*bd).flags } & KEY_BINDING_REPEAT != 0)
 }
 
+/// Take the binding of a key out of a table (not freed), or none.
+fn key_bindings_take(table: KeyTableId, key: key_code) -> Option<Box<key_binding>> {
+    with_state(|st| {
+        st.key_tables
+            .with_mut(table, |t| t.key_bindings.remove(&key))
+    })
+    .flatten()
+}
+
+/// Put a binding in a table (the default ones if `default`). A binding of the same key that was
+/// there is given back, not freed.
+fn key_bindings_put(
+    table: KeyTableId,
+    default: bool,
+    bd: Box<key_binding>,
+) -> Option<Box<key_binding>> {
+    with_state(|st| {
+        st.key_tables.with_mut(table, |t| {
+            let bindings = if default {
+                &mut t.default_key_bindings
+            } else {
+                &mut t.key_bindings
+            };
+            bindings.insert(bd.key, bd)
+        })
+    })
+    .flatten()
+}
+
+/// True if the table has no binding and no default binding.
+fn key_table_is_empty(table: KeyTableId) -> bool {
+    with_state(|st| {
+        st.key_tables
+            .with(table, |t| {
+                t.key_bindings.is_empty() && t.default_key_bindings.is_empty()
+            })
+            .unwrap_or(true)
+    })
+}
+
+/// The name of a table as a C string, or null if the table is gone.
+fn key_table_name_ptr(table: KeyTableId) -> *const u8 {
+    with_state(|st| st.key_tables.with(table, key_table::name_ptr)).unwrap_or(std::ptr::null())
+}
+
+/// Bind a key in a table. The table is made if it does not exist. With no command list, the
+/// binding of the key (if there is one) only gets the note and the repeat flag.
+///
+/// # Safety
+/// `name` points to a NUL-terminated string. `note` is null or a NUL-terminated string. `cmdlist`
+/// is null or a valid command list, and the binding takes one reference of it.
 pub unsafe fn key_bindings_add(
     name: *const u8,
     key: key_code,
@@ -362,12 +460,20 @@ pub unsafe fn key_bindings_add(
     repeat: bool,
     cmdlist: *mut cmd_list,
 ) {
-    unsafe {
-        let table = key_bindings_get_table(name, true);
+    // SAFETY: the caller gives a C string.
+    let name = unsafe { CStr::from_ptr(name.cast()) }.to_bytes();
+    // A table that is not there is made, so there is a table.
+    let Some(table) = key_tables_get(name, true) else {
+        return;
+    };
+    let key = key & !KEYC_MASK_FLAGS;
 
-        let mut bd = key_bindings_get(NonNull::new(table).unwrap(), key & !KEYC_MASK_FLAGS);
-        if cmdlist.is_null() {
-            if !bd.is_null() {
+    let bd = key_bindings_get(table, key);
+    if cmdlist.is_null() {
+        if !bd.is_null() {
+            // SAFETY: `bd` is in the table, so it is valid until it is removed, and nothing here
+            // removes it. Its note is null or from `xstrdup`. The caller gives a valid note.
+            unsafe {
                 if !note.is_null() {
                     free_((*bd).note);
                     (*bd).note = xstrdup(note).as_ptr();
@@ -376,80 +482,96 @@ pub unsafe fn key_bindings_add(
                     (*bd).flags |= KEY_BINDING_REPEAT;
                 }
             }
-            return;
         }
-        if !bd.is_null() {
-            rb_remove(&raw mut (*table).key_bindings, bd);
-            key_bindings_free(bd);
-        }
-
-        bd = xcalloc1::<key_binding>();
-        (*bd).key = key & !KEYC_MASK_FLAGS;
-        (*bd).tablename = (*table).name_ptr();
-        if !note.is_null() {
-            (*bd).note = xstrdup(note).as_ptr();
-        }
-        rb_insert(&raw mut (*table).key_bindings, bd);
-
-        if repeat {
-            (*bd).flags |= KEY_BINDING_REPEAT;
-        }
-        (*bd).cmdlist = cmdlist;
-
-        let s = cmd_list_print(&*(*bd).cmdlist, 0);
-        log_debug!(
-            "{}: {:#x} {} = {}",
-            "key_bindings_add",
-            (*bd).key,
-            _b(&key_string_lookup_key((*bd).key, 1)),
-            _s(s),
-        );
-        free_(s);
+        return;
     }
+    if let Some(old) = key_bindings_take(table, key) {
+        // SAFETY: a binding in a table owns its command list and its note.
+        unsafe { key_bindings_free(*old) };
+    }
+
+    let bd = Box::new(key_binding {
+        key,
+        cmdlist,
+        note: if note.is_null() {
+            null_mut()
+        } else {
+            // SAFETY: the caller gives a valid note.
+            unsafe { xstrdup(note).as_ptr() }
+        },
+        tablename: key_table_name_ptr(table),
+        flags: if repeat { KEY_BINDING_REPEAT } else { 0 },
+    });
+    key_bindings_put(table, false, bd);
+
+    // SAFETY: the caller gives a valid command list.
+    let s = unsafe { cmd_list_print(&*cmdlist, 0) };
+    log_debug!(
+        "{}: {:#x} {} = {}",
+        "key_bindings_add",
+        key,
+        _b(&key_string_lookup_key(key, 1)),
+        // SAFETY: `s` is a NUL-terminated string from `cmd_list_print`.
+        unsafe { _s(s) },
+    );
+    // SAFETY: `s` is from `cmd_list_print` and is not used again.
+    unsafe { free_(s) };
 }
 
+/// Remove a binding. A table with no binding and no default binding is taken out of the index
+/// and its reference is given up (a client that uses it keeps it).
+///
+/// # Safety
+/// `name` points to a NUL-terminated string.
 pub unsafe fn key_bindings_remove(name: *const u8, key: key_code) {
-    unsafe {
-        let Some(table) = NonNull::new(key_bindings_get_table(name, false)) else {
-            return;
-        };
+    // SAFETY: the caller gives a C string.
+    let name = unsafe { CStr::from_ptr(name.cast()) }.to_bytes();
+    let Some(table) = key_tables_get(name, false) else {
+        return;
+    };
 
-        let bd = key_bindings_get(table, key & !KEYC_MASK_FLAGS);
-        if bd.is_null() {
-            return;
-        }
+    let Some(bd) = key_bindings_take(table, key & !KEYC_MASK_FLAGS) else {
+        return;
+    };
 
-        log_debug!(
-            "{}: {:#x} {}",
-            "key_bindings_remove",
-            (*bd).key,
-            _b(&key_string_lookup_key((*bd).key, 1)),
-        );
+    log_debug!(
+        "{}: {:#x} {}",
+        "key_bindings_remove",
+        bd.key,
+        _b(&key_string_lookup_key(bd.key, 1)),
+    );
 
-        rb_remove(&raw mut (*table.as_ptr()).key_bindings, bd);
-        key_bindings_free(bd);
+    // SAFETY: a binding in a table owns its command list and its note.
+    unsafe { key_bindings_free(*bd) };
 
-        if rb_empty(&raw mut (*table.as_ptr()).key_bindings)
-            && rb_empty(&raw mut (*table.as_ptr()).default_key_bindings)
-        {
-            key_tables_unindex(key_table_id_of(table.as_ptr()));
-            key_bindings_unref_table(table.as_ptr());
-        }
+    if key_table_is_empty(table) {
+        key_tables_unindex(table);
+        // SAFETY: the reference is the one of the index, and the bindings of a table own their
+        // command lists and notes.
+        unsafe { key_tables_unref(table) };
     }
 }
 
+/// Set a binding back to its default, or remove it if it has none.
+///
+/// # Safety
+/// `name` points to a NUL-terminated string.
 pub unsafe fn key_bindings_reset(name: *const u8, key: key_code) {
+    // SAFETY: the caller gives a C string.
+    let cname = unsafe { CStr::from_ptr(name.cast()) }.to_bytes();
+    let Some(table) = key_tables_get(cname, false) else {
+        return;
+    };
+
+    let bd = key_bindings_get(table, key & !KEYC_MASK_FLAGS);
+    if bd.is_null() {
+        return;
+    }
+
+    // SAFETY: `bd` and `dd` are in the table, so they are valid until they are removed, and nothing
+    // here removes them (a remove is the last step). A binding owns its command list and its note.
     unsafe {
-        let Some(table) = NonNull::new(key_bindings_get_table(name, false)) else {
-            return;
-        };
-
-        let bd = key_bindings_get(table, key & !KEYC_MASK_FLAGS);
-        if bd.is_null() {
-            return;
-        }
-
-        let dd = key_bindings_get_default(table.as_ptr(), (*bd).key);
+        let dd = key_bindings_get_default(table, (*bd).key);
         if dd.is_null() {
             key_bindings_remove(name, (*bd).key);
             return;
@@ -469,39 +591,64 @@ pub unsafe fn key_bindings_reset(name: *const u8, key: key_code) {
     }
 }
 
+/// Remove a table and all its bindings: it leaves the index, the clients that use it go to the
+/// default table, and the reference of the index is given up.
+///
+/// # Safety
+/// `name` points to a NUL-terminated string.
 pub unsafe fn key_bindings_remove_table(name: *const u8) {
-    unsafe {
-        let table = key_bindings_get_table(name, false);
-        if !table.is_null() {
-            key_tables_unindex(key_table_id_of(table));
-            for c in all_clients().map(NonNull::as_ptr) {
-                if (*c).keytable == table {
-                    server_client_set_key_table(c, null_mut());
-                }
+    // SAFETY: the caller gives a C string.
+    let name = unsafe { CStr::from_ptr(name.cast()) }.to_bytes();
+    let Some(table) = key_tables_get(name, false) else {
+        return;
+    };
+    key_tables_unindex(table);
+    let ptr = key_table_ptr(table);
+    for c in all_clients().map(NonNull::as_ptr) {
+        // SAFETY: `all_clients` gives live clients, and the body adds and removes no client.
+        unsafe {
+            if (*c).keytable == ptr {
+                server_client_set_key_table(c, null_mut());
             }
-            key_bindings_unref_table(table);
         }
     }
+    // SAFETY: the reference is the one of the index, and the bindings of a table own their command
+    // lists and notes.
+    unsafe { key_tables_unref(table) };
 }
 
+/// The command callback that makes the default bindings from the bindings of the start.
+///
+/// # Safety
+/// The bindings of the tables own their command lists and notes.
 unsafe fn key_bindings_init_done(_item: *mut cmdq_item, _data: *mut c_void) -> cmd_retval {
-    unsafe {
-        let mut id = key_tables_first();
-        while let Some(table_id) = id {
-            let table = key_table_ptr(table_id);
-            for bd in rb_foreach(&raw mut (*table).key_bindings).map(NonNull::as_ptr) {
-                let new_bd = xcalloc1::<key_binding>();
-                new_bd.key = (*bd).key;
-                if !(*bd).note.is_null() {
-                    new_bd.note = xstrdup((*bd).note).as_ptr();
-                }
-                new_bd.flags = (*bd).flags;
-                new_bd.cmdlist = (*bd).cmdlist;
-                (*new_bd.cmdlist).references += 1;
-                rb_insert(&raw mut (*table).default_key_bindings, new_bd);
+    let mut id = key_tables_first();
+    while let Some(table) = id {
+        for bd in key_bindings_list(table) {
+            // SAFETY: `bd` is in the table, so it is valid until it is removed, and nothing here
+            // removes it (the defaults are another map). It owns its note and a reference of its
+            // command list; the default binding takes its own.
+            let new_bd = unsafe {
+                let note = if (*bd).note.is_null() {
+                    null_mut()
+                } else {
+                    xstrdup((*bd).note).as_ptr()
+                };
+                (*(*bd).cmdlist).references += 1;
+                Box::new(key_binding {
+                    key: (*bd).key,
+                    cmdlist: (*bd).cmdlist,
+                    note,
+                    tablename: std::ptr::null(),
+                    flags: (*bd).flags,
+                })
+            };
+            if let Some(old) = key_bindings_put(table, true, new_bd) {
+                // SAFETY: a binding in a table owns its command list and its note.
+                unsafe { key_bindings_free(*old) };
             }
-            id = key_tables_next(table_id);
         }
+        id = key_tables_next(table);
     }
 
     cmd_retval::CMD_RETURN_NORMAL
@@ -842,6 +989,8 @@ pub unsafe fn key_bindings_init() {
         "bind -Tcopy-mode-vi C-Down { send -X scroll-down }",
     ];
 
+    // SAFETY: the parser and the command queue (adapters for the command code) take the commands
+    // and the null client and item of the start of the server.
     unsafe {
         for default in DEFAULTS {
             match cmd_parse_from_string(default, None) {
@@ -862,13 +1011,24 @@ pub unsafe fn key_bindings_init() {
     }
 }
 
+/// The command callback of a binding that a read-only client cannot run.
+///
+/// # Safety
+/// `item` points to a live command queue item.
 pub unsafe fn key_bindings_read_only(item: *mut cmdq_item, _data: *mut c_void) -> cmd_retval {
+    // SAFETY: the caller gives a live item.
     unsafe {
         cmdq_error!(item, "client is read-only");
     }
     cmd_retval::CMD_RETURN_ERROR
 }
 
+/// Queue the commands of a binding after `item` (or at the end of the queue of `c` if there is no
+/// item).
+///
+/// # Safety
+/// `bd` points to a binding of a table. `item`, `c`, `event` and `fs` are null or valid, as the
+/// queue functions need them.
 pub unsafe fn key_bindings_dispatch(
     bd: *mut key_binding,
     item: *mut cmdq_item,
@@ -876,6 +1036,8 @@ pub unsafe fn key_bindings_dispatch(
     event: *mut key_event,
     fs: *mut cmd_find_state,
 ) -> *mut cmdq_item {
+    // SAFETY: the caller gives a valid binding and valid or null queue objects (adapter for the
+    // command queue).
     unsafe {
         let mut flags = cmdq_state_flags::empty();
 
@@ -926,11 +1088,27 @@ mod tests {
         with_state(|st| st.key_tables.references(id))
     }
 
-    /// A binding with an empty command list, in the table `name`.
-    fn bind(name: &CStr, key: key_code) {
+    /// A binding with an empty command list, in the table `name`. The list is given back.
+    fn bind(name: &CStr, key: key_code) -> *mut cmd_list {
+        bind_with(name, key, null(), false)
+    }
+
+    fn bind_with(name: &CStr, key: key_code, note: *const u8, repeat: bool) -> *mut cmd_list {
         let cmdlist: *mut cmd_list = cmd_list_new();
         // SAFETY: the name is a C string, and the list is a new one that the binding owns.
-        unsafe { key_bindings_add(name.as_ptr().cast(), key, null(), false, cmdlist) };
+        unsafe { key_bindings_add(name.as_ptr().cast(), key, note, repeat, cmdlist) };
+        cmdlist
+    }
+
+    fn keys(table: KeyTableId) -> Vec<key_code> {
+        let list = key_bindings_list(table);
+        // SAFETY: the bindings are in the table.
+        list.into_iter().map(|bd| unsafe { (*bd).key }).collect()
+    }
+
+    fn references_of(cmdlist: *mut cmd_list) -> i32 {
+        // SAFETY: the command lists of the tests are live.
+        unsafe { (*cmdlist).references }
     }
 
     #[test]
@@ -975,10 +1153,8 @@ mod tests {
         // SAFETY: the table is live.
         assert_eq!(unsafe { key_table_id_of(ptr) }, id);
         // SAFETY: the table is live, and its name is a C string.
-        assert_eq!(
-            unsafe { CStr::from_ptr((*ptr).name_ptr().cast()) }.to_bytes(),
-            b"x"
-        );
+        let name = unsafe { CStr::from_ptr((*ptr).name_ptr().cast()) };
+        assert_eq!(name.to_bytes(), b"x");
     }
 
     #[test]
@@ -1036,5 +1212,179 @@ mod tests {
         // SAFETY: the reference of the client.
         unsafe { key_bindings_unref_table(ptr) };
         assert_eq!(refs(id), None);
+    }
+
+    #[test]
+    fn bindings_are_in_key_order_and_their_pointers_stay() {
+        bind(c"x", 99);
+        bind(c"x", 97);
+        bind(c"x", 98);
+        let table = key_tables_find(b"x").unwrap();
+        assert_eq!(keys(table), [97, 98, 99]);
+        let first = key_bindings_first(table);
+        // SAFETY: the binding is in the table.
+        assert_eq!(unsafe { (*first).key }, 97);
+        assert_eq!(first, key_bindings_get(table, 97));
+        let second = key_bindings_next(table, 97);
+        // SAFETY: the binding is in the table.
+        assert_eq!(unsafe { (*second).key }, 98);
+        assert!(key_bindings_next(table, 99).is_null());
+        // The key need not be bound.
+        assert_eq!(key_bindings_next(table, 0), first);
+        assert!(key_bindings_get(table, 100).is_null());
+        assert!(key_bindings_get_default(table, 97).is_null());
+
+        // Other bindings come and go, and the pointers of the ones that stay do not change.
+        for key in 100..160 {
+            bind(c"x", key);
+        }
+        for key in 100..160 {
+            // SAFETY: a NUL-terminated string.
+            unsafe { key_bindings_remove(c"x".as_ptr().cast(), key) };
+        }
+        assert_eq!(key_bindings_get(table, 97), first);
+        assert_eq!(key_bindings_get(table, 98), second);
+        assert_eq!(keys(table), [97, 98, 99]);
+        // The flags of a key are not a part of it.
+        // SAFETY: a NUL-terminated string.
+        unsafe { key_bindings_remove(c"x".as_ptr().cast(), 98 | KEYC_MASK_FLAGS) };
+        assert_eq!(keys(table), [97, 99]);
+    }
+
+    #[test]
+    fn a_binding_points_at_the_name_of_its_table_and_a_second_bind_replaces_it() {
+        let first = bind(c"x", 97);
+        let table = key_tables_find(b"x").unwrap();
+        let bd = key_bindings_get(table, 97);
+        let name = key_table_ptr(table);
+        // SAFETY: the table and the binding are live.
+        unsafe {
+            assert_eq!((*bd).tablename, (*name).name_ptr());
+            assert_eq!((*bd).cmdlist, first);
+            assert_eq!((*bd).flags, 0);
+            assert!((*bd).note.is_null());
+        }
+        assert_eq!(references_of(first), 1);
+
+        // A new bind of the key replaces the binding, with the repeat flag and the note, and the
+        // old command list is freed.
+        let second = bind_with(c"x", 97, c"a note".as_ptr().cast(), true);
+        assert_eq!(keys(table), [97]);
+        let bd = key_bindings_get(table, 97);
+        // SAFETY: the binding is live.
+        unsafe {
+            assert_eq!((*bd).cmdlist, second);
+            assert_eq!((*bd).flags, KEY_BINDING_REPEAT);
+            assert_eq!(CStr::from_ptr((*bd).note.cast()), c"a note");
+        }
+    }
+
+    #[test]
+    fn a_bind_with_no_command_list_changes_only_the_note_and_the_repeat_flag() {
+        // A key that is not bound, and a table that is not there: the table is made, and has no
+        // binding.
+        // SAFETY: a NUL-terminated string, a note, and no command list.
+        unsafe {
+            key_bindings_add(
+                c"y".as_ptr().cast(),
+                97,
+                c"n".as_ptr().cast(),
+                true,
+                null_mut(),
+            );
+        }
+        let y = key_tables_find(b"y").expect("the table is made");
+        assert!(keys(y).is_empty());
+        assert_eq!(refs(y), Some(1));
+
+        let cmdlist = bind(c"x", 97);
+        let table = key_tables_find(b"x").unwrap();
+        let bd = key_bindings_get(table, 97);
+        // SAFETY: a NUL-terminated string, a note, and no command list.
+        unsafe {
+            key_bindings_add(
+                c"x".as_ptr().cast(),
+                97,
+                c"n".as_ptr().cast(),
+                true,
+                null_mut(),
+            );
+            key_bindings_add(c"x".as_ptr().cast(), 97, null(), false, null_mut());
+        }
+        assert_eq!(key_bindings_get(table, 97), bd, "the binding stays");
+        // SAFETY: the binding is live.
+        unsafe {
+            assert_eq!((*bd).cmdlist, cmdlist);
+            assert_eq!((*bd).flags, KEY_BINDING_REPEAT, "the flag is not cleared");
+            assert_eq!(CStr::from_ptr((*bd).note.cast()), c"n");
+        }
+    }
+
+    #[test]
+    fn reset_gives_back_the_default_or_removes_the_binding() {
+        let default_cmdlist = bind_with(c"x", 97, c"default".as_ptr().cast(), true);
+        bind(c"x", 98);
+        let table = key_tables_find(b"x").unwrap();
+        // SAFETY: the callback does not use its arguments.
+        unsafe { key_bindings_init_done(null_mut(), null_mut()) };
+        assert_eq!(
+            references_of(default_cmdlist),
+            2,
+            "the default has a reference"
+        );
+        let default = key_bindings_get_default(table, 97);
+        assert!(!default.is_null());
+        // SAFETY: the default binding is live.
+        assert!(unsafe { (*default).tablename.is_null() });
+
+        // Change both (the list of the old binding is freed), then reset.
+        bind_with(c"x", 97, null(), false);
+        bind_with(c"x", 98, null(), false);
+        assert_eq!(
+            references_of(default_cmdlist),
+            1,
+            "only the default is left"
+        );
+        // SAFETY: a NUL-terminated string.
+        unsafe { key_bindings_reset(c"x".as_ptr().cast(), 97) };
+        let bd = key_bindings_get(table, 97);
+        // SAFETY: the binding is live.
+        unsafe {
+            assert_eq!((*bd).cmdlist, default_cmdlist);
+            assert_eq!((*bd).flags, KEY_BINDING_REPEAT);
+            assert_eq!(CStr::from_ptr((*bd).note.cast()), c"default");
+        }
+        assert_eq!(
+            references_of(default_cmdlist),
+            2,
+            "the binding has a reference again"
+        );
+        // A binding with a default stays in the table after a reset, and so does the default.
+        assert_eq!(keys(table), [97, 98]);
+        assert!(!key_bindings_get_default(table, 98).is_null());
+    }
+
+    #[test]
+    fn reset_of_a_key_that_has_no_default_removes_it_and_an_empty_table_goes() {
+        bind(c"z", 97);
+        let table = key_tables_find(b"z").unwrap();
+        // SAFETY: a NUL-terminated string.
+        unsafe { key_bindings_reset(c"z".as_ptr().cast(), 97) };
+        assert_eq!(key_tables_find(b"z"), None);
+        assert_eq!(refs(table), None, "no client held it");
+    }
+
+    #[test]
+    fn a_table_that_is_removed_gives_up_the_command_lists_of_its_bindings() {
+        let a = bind(c"x", 97);
+        bind(c"x", 98);
+        // The list has another reference, so it is not freed with the binding.
+        // SAFETY: the list is live.
+        unsafe { (*a).references += 1 };
+        assert_eq!(references_of(a), 2);
+        // SAFETY: a NUL-terminated string.
+        unsafe { key_bindings_remove_table(c"x".as_ptr().cast()) };
+        assert_eq!(key_tables_find(b"x"), None);
+        assert_eq!(references_of(a), 1, "the binding gave up its reference");
     }
 }

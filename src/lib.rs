@@ -2808,20 +2808,22 @@ type monitor_cb = unsafe fn(*mut monitor_change, *mut c_void);
 
 const KEY_BINDING_REPEAT: i32 = 0x1;
 
-/// Key binding and key table.
-#[repr(C)]
+/// A key binding. It is in a table of bindings as a `Box`, so the pointer that old code keeps
+/// stays valid until the binding is removed from the table (see `key_bindings_.rs`). A binding
+/// owns one reference of its command list and its note (a string from `xstrdup`, or null).
 struct key_binding {
     key: key_code,
     cmdlist: *mut cmd_list,
     note: *mut u8,
-    /// The name of the table which has the binding (the table owns it).
+    /// The name of the table which has the binding: it points into the name of the table (the
+    /// table owns it, and a binding does not live longer than its table).
     tablename: *const u8,
 
     flags: i32,
-
-    entry: rb_entry<key_binding>,
 }
-type key_bindings = rb_head<key_binding>;
+
+/// The bindings of a key table by key, in key order.
+type key_bindings = std::collections::BTreeMap<key_code, Box<key_binding>>;
 
 /// A key table. It is in `ServerState::key_tables` (the box keeps its address while old code uses
 /// a pointer), and its name is in the index of the names. The references to it are in its entry.

@@ -95,7 +95,7 @@ pub unsafe fn cmd_send_keys_inject_key(
 
         let table = key_bindings_get_table((*(*wme).mode).key_table.unwrap()(wme), true);
 
-        let bd = key_bindings_get(NonNull::new(table).unwrap(), key & !KEYC_MASK_FLAGS);
+        let bd = key_bindings_get(key_table_id_of(table), key & !KEYC_MASK_FLAGS);
         if !bd.is_null() {
             key_bindings_ref_table(table);
             after = key_bindings_dispatch(bd, after, tc, null_mut(), target);
