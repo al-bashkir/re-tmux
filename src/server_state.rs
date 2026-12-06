@@ -18,7 +18,7 @@ use crate::hyperlinks_::HyperlinkStore;
 use crate::image_::ImageStore;
 use crate::paste::PasteStore;
 use crate::server_acl::{server_acl_flags, server_acl_key};
-use crate::{client, session, session_group, window, window_pane};
+use crate::{client, key_table, session, session_group, window, window_pane};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WindowId(pub u32);
@@ -52,10 +52,6 @@ pub struct WinlinkId(pub u64);
 pub struct LayoutCellId(pub u64);
 
 /// Internal ID of a key table, from a counter that never repeats.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used when the key tables are in a table")
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct KeyTableId(pub u32);
 
@@ -316,10 +312,6 @@ impl<K: Ord + Copy, T> Table<K, T> {
     /// build panics on a `with_mut`, and on a `close` or `remove`, of this table (any ID) while
     /// `f` runs. While `f` runs, no code may write this object through a raw pointer: that is
     /// the duty of the caller, no check sees it.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used when rewritten code reads an object by ID")
-    )]
     pub fn with<R>(&self, id: K, f: impl FnOnce(&T) -> R) -> Option<R> {
         // The guard comes first: a nested call panics whatever the data is.
         let _guard = self.borrow_guard(false);
@@ -576,6 +568,14 @@ pub struct ServerState {
     pub sessions: Table<SessionId, session>,
     /// Clients in arrival order.
     pub clients: Table<ClientId, client>,
+    /// The key tables. The entry holds the references: one for the name index while the table is
+    /// in it, and one for each client or command that uses it.
+    pub key_tables: Table<KeyTableId, key_table>,
+    /// The key tables that are not removed, by name. A `Vec<u8>` is in byte order, the order of C
+    /// `strcmp`.
+    pub key_table_names: RefCell<BTreeMap<Vec<u8>, KeyTableId>>,
+    /// The ID of the next key table. It wraps like the other 32-bit IDs.
+    pub next_key_table: Cell<u32>,
     /// Live sessions by name. `str` order is byte order, the order of C `strcmp`.
     session_names: RefCell<BTreeMap<Rc<str>, SessionId>>,
     /// Session groups by name, in `strcmp` order. A group is freed as soon as it is removed, and
@@ -606,6 +606,9 @@ impl ServerState {
             panes: Table::new(),
             sessions: Table::new(),
             clients: Table::new(),
+            key_tables: Table::new(),
+            key_table_names: RefCell::new(BTreeMap::new()),
+            next_key_table: Cell::new(0),
             session_names: RefCell::new(BTreeMap::new()),
             session_groups: RefCell::new(BTreeMap::new()),
             events: EventSinks::new(),

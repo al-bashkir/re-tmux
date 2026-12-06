@@ -2823,18 +2823,23 @@ struct key_binding {
 }
 type key_bindings = rb_head<key_binding>;
 
-#[repr(C)]
+/// A key table. It is in `ServerState::key_tables` (the box keeps its address while old code uses
+/// a pointer), and its name is in the index of the names. The references to it are in its entry.
 struct key_table {
-    name: *mut u8,
+    /// The name, which the bindings of the table point to (`key_binding::tablename`).
+    name: CString,
+    id: KeyTableId,
     activity_time: timeval,
     key_bindings: key_bindings,
     default_key_bindings: key_bindings,
-
-    references: u32,
-
-    entry: rb_entry<key_table>,
 }
-type key_tables = rb_head<key_table>;
+
+impl key_table {
+    /// The name as a C string (adapter for old code), valid as long as the table.
+    fn name_ptr(&self) -> *const u8 {
+        self.name.as_ptr().cast()
+    }
+}
 
 // Option data.
 

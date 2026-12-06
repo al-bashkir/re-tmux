@@ -140,12 +140,6 @@ RB_GENERATE!(
     discr_entry,
     key_bindings_cmp
 );
-RB_GENERATE!(key_tables, key_table, entry, discr_entry, key_table_cmp);
-static mut KEY_TABLES: key_tables = rb_initializer();
-
-pub fn key_table_cmp(table1: &key_table, table2: &key_table) -> cmp::Ordering {
-    unsafe { i32_to_ordering(strcmp(table1.name, table2.name)) }
-}
 
 pub fn key_bindings_cmp(bd1: &key_binding, bd2: &key_binding) -> cmp::Ordering {
     bd1.key.cmp(&bd2.key)
@@ -159,61 +153,171 @@ pub unsafe fn key_bindings_free(bd: *mut key_binding) {
     }
 }
 
-pub unsafe fn key_bindings_get_table(name: *const u8, create: bool) -> *mut key_table {
-    unsafe {
-        let mut table_find = MaybeUninit::<key_table>::uninit();
-        let table_find = table_find.as_mut_ptr();
+/// The name up to the first NUL, as a C string has it.
+fn key_table_name(name: &[u8]) -> &[u8] {
+    &name[..name.iter().position(|&b| b == 0).unwrap_or(name.len())]
+}
 
-        (*table_find).name = name.cast_mut();
-        let table = rb_find(&raw mut KEY_TABLES, table_find);
-        if !table.is_null() || !create {
-            return table;
-        }
+/// The ID of the table with this name (in the name index, so a removed table is not found), or
+/// none.
+pub fn key_tables_find(name: &[u8]) -> Option<KeyTableId> {
+    let name = key_table_name(name);
+    with_state(|st| st.key_table_names.borrow().get(name).copied())
+}
 
-        let table = Box::leak(Box::new(key_table {
-            name: xstrdup(name).as_ptr(),
+/// The table with this name, or a new one if `create`. A new table has one reference, which the
+/// name index holds.
+pub fn key_tables_get(name: &[u8], create: bool) -> Option<KeyTableId> {
+    if let Some(id) = key_tables_find(name) {
+        return Some(id);
+    }
+    if !create {
+        return None;
+    }
+    let name = key_table_name(name);
+    Some(with_state(|st| {
+        let id = KeyTableId(st.next_key_table.get());
+        st.next_key_table.set(id.0.wrapping_add(1));
+        let table = Box::new(key_table {
+            // The name has no NUL (see key_table_name), so the CString is made.
+            name: CString::new(name).unwrap_or_default(),
+            id,
             activity_time: timeval {
                 tv_sec: 0,
                 tv_usec: 0,
             },
             key_bindings: rb_initializer(),
             default_key_bindings: rb_initializer(),
-            references: 1, // one reference in key_tables
-            entry: rb_entry::default(),
-        }));
-        rb_insert(&raw mut KEY_TABLES, table);
-
-        table
-    }
+        });
+        st.key_tables.insert(id, table, 1);
+        st.key_table_names.borrow_mut().insert(name.to_vec(), id);
+        id
+    }))
 }
 
-pub unsafe fn key_bindings_first_table() -> *mut key_table {
-    unsafe { rb_min(&raw mut KEY_TABLES) }
+/// The ID of a table (adapter for old code that has a table pointer).
+///
+/// # Safety
+/// `table` points to a live or closed table.
+pub unsafe fn key_table_id_of(table: *const key_table) -> KeyTableId {
+    // SAFETY: the caller gives a valid table.
+    unsafe { (*table).id }
 }
 
+/// The pointer of a live or closed table, or null (adapter for old code that needs a pointer).
+/// It dereferences nothing. The box keeps the address until the table is freed.
+pub fn key_table_ptr(id: KeyTableId) -> *mut key_table {
+    with_state(|st| st.key_tables.get(id)).map_or(null_mut(), NonNull::as_ptr)
+}
+
+/// The table with this name (adapter for old code with a C string), or null. A new table has one
+/// reference, which the name index holds.
+///
+/// # Safety
+/// `name` points to a NUL-terminated string.
+pub unsafe fn key_bindings_get_table(name: *const u8, create: bool) -> *mut key_table {
+    // SAFETY: the caller gives a NUL-terminated string.
+    let name = unsafe { CStr::from_ptr(name.cast()) }.to_bytes();
+    key_tables_get(name, create).map_or(null_mut(), key_table_ptr)
+}
+
+/// The first table in the order of the names. The order is the byte order of the names, as
+/// `strcmp`.
+pub fn key_tables_first() -> Option<KeyTableId> {
+    with_state(|st| st.key_table_names.borrow().values().next().copied())
+}
+
+/// The table after the table with this name in the order of the names (`name` need not be in the
+/// index).
+fn key_tables_after(name: &[u8]) -> Option<KeyTableId> {
+    use std::ops::Bound::{Excluded, Unbounded};
+
+    with_state(|st| {
+        st.key_table_names
+            .borrow()
+            .range::<[u8], _>((Excluded(name), Unbounded))
+            .next()
+            .map(|(_, &id)| id)
+    })
+}
+
+/// The table after this one in the order of the names, or none. A table that is not in the index
+/// has no next table here (the table of the old code, `key_bindings_next_table`, has one).
+pub fn key_tables_next(id: KeyTableId) -> Option<KeyTableId> {
+    let name = with_state(|st| st.key_tables.with(id, |t| t.name.as_bytes().to_vec()))?;
+    key_tables_after(&name)
+}
+
+/// The first table in the order of the names (adapter for old code), or null.
+pub fn key_bindings_first_table() -> *mut key_table {
+    key_tables_first().map_or(null_mut(), key_table_ptr)
+}
+
+/// The table after this one in the order of the names (adapter for old code), or null.
+///
+/// # Safety
+/// `table` points to a live or closed table.
 pub unsafe fn key_bindings_next_table(table: *mut key_table) -> *mut key_table {
-    unsafe { rb_next(table) }
+    // SAFETY: the caller gives a valid table, and its name stays valid until the table is freed.
+    let name = unsafe { (*table).name.as_bytes() };
+    key_tables_after(name).map_or(null_mut(), key_table_ptr)
 }
 
-pub unsafe fn key_bindings_unref_table(table: *mut key_table) {
-    unsafe {
-        (*table).references -= 1;
-        if (*table).references != 0 {
-            return;
-        }
+/// Take a reference to a table (adapter for the client and the commands that keep a table).
+///
+/// # Safety
+/// `table` points to a live or closed table.
+pub unsafe fn key_bindings_ref_table(table: *mut key_table) {
+    // SAFETY: the caller gives a valid table.
+    let id = unsafe { key_table_id_of(table) };
+    with_state(|st| st.key_tables.add_ref(id));
+}
 
-        for bd in rb_foreach(&raw mut (*table).key_bindings).map(NonNull::as_ptr) {
-            rb_remove(&raw mut (*table).key_bindings, bd);
-            key_bindings_free(bd);
+/// Take the table out of the name index: no search finds it, and a table with the same name can be
+/// made. The table stays while a reference to it is held. The caller gives up the reference of the
+/// index with `key_tables_unref`.
+fn key_tables_unindex(id: KeyTableId) {
+    with_state(|st| {
+        if let Some(name) = st.key_tables.with(id, |t| t.name.as_bytes().to_vec()) {
+            let mut names = st.key_table_names.borrow_mut();
+            if names.get(&name) == Some(&id) {
+                names.remove(&name);
+            }
         }
-        for bd in rb_foreach(&raw mut (*table).default_key_bindings).map(NonNull::as_ptr) {
-            rb_remove(&raw mut (*table).default_key_bindings, bd);
-            key_bindings_free(bd);
-        }
+        st.key_tables.close(id);
+    });
+}
 
-        free_((*table).name);
-        free_(table);
+/// Remove one reference of a table. The last one frees the table and its bindings.
+fn key_tables_unref(id: KeyTableId) {
+    if with_state(|st| st.key_tables.remove_ref(id)) != Some(0) {
+        return;
     }
+    let Some(mut table) = with_state(|st| st.key_tables.remove(id)) else {
+        return;
+    };
+    // SAFETY: the table is out of every list and no client has it, so no pointer to it or to its
+    // bindings is used again.
+    unsafe {
+        for bd in rb_foreach(&raw mut table.key_bindings).map(NonNull::as_ptr) {
+            rb_remove(&raw mut table.key_bindings, bd);
+            key_bindings_free(bd);
+        }
+        for bd in rb_foreach(&raw mut table.default_key_bindings).map(NonNull::as_ptr) {
+            rb_remove(&raw mut table.default_key_bindings, bd);
+            key_bindings_free(bd);
+        }
+    }
+}
+
+/// Remove one reference of a table (adapter for old code that has a table pointer). The last one
+/// frees the table, so the pointer is not used again.
+///
+/// # Safety
+/// `table` points to a live or closed table, and the caller holds a reference to it.
+pub unsafe fn key_bindings_unref_table(table: *mut key_table) {
+    // SAFETY: the caller gives a valid table.
+    key_tables_unref(unsafe { key_table_id_of(table) });
 }
 
 pub unsafe fn key_bindings_get(table: NonNull<key_table>, key: key_code) -> *mut key_binding {
@@ -281,7 +385,7 @@ pub unsafe fn key_bindings_add(
 
         bd = xcalloc1::<key_binding>();
         (*bd).key = key & !KEYC_MASK_FLAGS;
-        (*bd).tablename = (*table).name;
+        (*bd).tablename = (*table).name_ptr();
         if !note.is_null() {
             (*bd).note = xstrdup(note).as_ptr();
         }
@@ -328,7 +432,7 @@ pub unsafe fn key_bindings_remove(name: *const u8, key: key_code) {
         if rb_empty(&raw mut (*table.as_ptr()).key_bindings)
             && rb_empty(&raw mut (*table.as_ptr()).default_key_bindings)
         {
-            rb_remove(&raw mut KEY_TABLES, table.as_ptr());
+            key_tables_unindex(key_table_id_of(table.as_ptr()));
             key_bindings_unref_table(table.as_ptr());
         }
     }
@@ -369,7 +473,7 @@ pub unsafe fn key_bindings_remove_table(name: *const u8) {
     unsafe {
         let table = key_bindings_get_table(name, false);
         if !table.is_null() {
-            rb_remove(&raw mut KEY_TABLES, table);
+            key_tables_unindex(key_table_id_of(table));
             for c in all_clients().map(NonNull::as_ptr) {
                 if (*c).keytable == table {
                     server_client_set_key_table(c, null_mut());
@@ -380,26 +484,11 @@ pub unsafe fn key_bindings_remove_table(name: *const u8) {
     }
 }
 
-#[expect(dead_code)]
-unsafe fn key_bindings_reset_table(name: *const u8) {
-    unsafe {
-        let table = key_bindings_get_table(name, false);
-        if table.is_null() {
-            return;
-        }
-        if rb_empty(&raw mut (*table).default_key_bindings) {
-            key_bindings_remove_table(name);
-            return;
-        }
-        for bd in rb_foreach(&raw mut (*table).key_bindings).map(NonNull::as_ptr) {
-            key_bindings_reset(name, (*bd).key);
-        }
-    }
-}
-
 unsafe fn key_bindings_init_done(_item: *mut cmdq_item, _data: *mut c_void) -> cmd_retval {
     unsafe {
-        for table in rb_foreach(&raw mut KEY_TABLES).map(NonNull::as_ptr) {
+        let mut id = key_tables_first();
+        while let Some(table_id) = id {
+            let table = key_table_ptr(table_id);
             for bd in rb_foreach(&raw mut (*table).key_bindings).map(NonNull::as_ptr) {
                 let new_bd = xcalloc1::<key_binding>();
                 new_bd.key = (*bd).key;
@@ -411,6 +500,7 @@ unsafe fn key_bindings_init_done(_item: *mut cmdq_item, _data: *mut c_void) -> c
                 (*new_bd.cmdlist).references += 1;
                 rb_insert(&raw mut (*table).default_key_bindings, new_bd);
             }
+            id = key_tables_next(table_id);
         }
     }
 
@@ -812,5 +902,139 @@ pub unsafe fn key_bindings_dispatch(
             new_item = cmdq_append(c, new_item);
         }
         new_item
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names() -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        // SAFETY: the tables in the index are live.
+        unsafe {
+            let mut table = key_bindings_first_table();
+            while !table.is_null() {
+                out.push((*table).name.as_bytes().to_vec());
+                table = key_bindings_next_table(table);
+            }
+        }
+        out
+    }
+
+    fn refs(id: KeyTableId) -> Option<u32> {
+        with_state(|st| st.key_tables.references(id))
+    }
+
+    /// A binding with an empty command list, in the table `name`.
+    fn bind(name: &CStr, key: key_code) {
+        let cmdlist: *mut cmd_list = cmd_list_new();
+        // SAFETY: the name is a C string, and the list is a new one that the binding owns.
+        unsafe { key_bindings_add(name.as_ptr().cast(), key, null(), false, cmdlist) };
+    }
+
+    #[test]
+    fn tables_come_in_the_byte_order_of_their_names() {
+        for name in [&b"b"[..], b"a", b"ab", b"B", b"copy-mode", b"", b"root"] {
+            key_tables_get(name, true);
+        }
+        assert_eq!(
+            names(),
+            [&b""[..], b"B", b"a", b"ab", b"b", b"copy-mode", b"root"]
+        );
+        // A name that is found is the same table, and a name stops at its first NUL.
+        let a = key_tables_find(b"a");
+        assert!(a.is_some());
+        assert_eq!(key_tables_get(b"a\0b", true), a);
+        assert_eq!(key_tables_find(b"nope"), None);
+        assert_eq!(key_tables_get(b"nope", false), None);
+        assert_eq!(names().len(), 7);
+        // The walk by ID has the same order.
+        let mut ids = Vec::new();
+        let mut id = key_tables_first();
+        while let Some(i) = id {
+            ids.push(key_table_ptr(i));
+            id = key_tables_next(i);
+        }
+        let mut ptrs = Vec::new();
+        let mut table = key_bindings_first_table();
+        while !table.is_null() {
+            ptrs.push(table);
+            // SAFETY: the table is live.
+            table = unsafe { key_bindings_next_table(table) };
+        }
+        assert_eq!(ids, ptrs);
+        assert_eq!(ids.len(), 7);
+    }
+
+    #[test]
+    fn a_new_table_has_the_reference_of_the_index() {
+        let id = key_tables_get(b"x", true).unwrap();
+        assert_eq!(refs(id), Some(1));
+        let ptr = key_table_ptr(id);
+        // SAFETY: the table is live.
+        assert_eq!(unsafe { key_table_id_of(ptr) }, id);
+        // SAFETY: the table is live, and its name is a C string.
+        assert_eq!(
+            unsafe { CStr::from_ptr((*ptr).name_ptr().cast()) }.to_bytes(),
+            b"x"
+        );
+    }
+
+    #[test]
+    fn the_last_reference_frees_the_table() {
+        let id = key_tables_get(b"x", true).unwrap();
+        let ptr = key_table_ptr(id);
+        // SAFETY: the table is live and the reference is the one of the caller.
+        unsafe {
+            key_bindings_ref_table(ptr);
+            assert_eq!(refs(id), Some(2));
+            key_bindings_unref_table(ptr);
+            assert_eq!(refs(id), Some(1));
+            key_bindings_unref_table(ptr);
+        }
+        assert_eq!(refs(id), None);
+        assert!(key_table_ptr(id).is_null());
+    }
+
+    #[test]
+    fn a_table_that_is_removed_stays_while_a_reference_is_held() {
+        let id = key_tables_get(b"x", true).unwrap();
+        let ptr = key_table_ptr(id);
+        // SAFETY: the table is live; the extra reference is the one of a client.
+        unsafe { key_bindings_ref_table(ptr) };
+        // SAFETY: a NUL-terminated string.
+        unsafe { key_bindings_remove_table(c"x".as_ptr().cast()) };
+        assert_eq!(key_tables_find(b"x"), None, "out of the index");
+        assert_eq!(refs(id), Some(1), "the index gave up its reference");
+        assert_eq!(key_table_ptr(id), ptr, "the table is still there");
+        // A table with the same name is a new table.
+        let new = key_tables_get(b"x", true).unwrap();
+        assert_ne!(new, id);
+        assert_ne!(key_table_ptr(new), ptr);
+        // SAFETY: the reference of the client.
+        unsafe { key_bindings_unref_table(ptr) };
+        assert_eq!(refs(id), None);
+        assert_eq!(key_tables_find(b"x"), Some(new));
+    }
+
+    #[test]
+    fn the_last_binding_takes_the_table_out_of_the_index_and_the_holder_keeps_it() {
+        bind(c"x", 97);
+        bind(c"x", 98);
+        let id = key_tables_find(b"x").unwrap();
+        let ptr = key_table_ptr(id);
+        // SAFETY: the table is live; the extra reference is the one of a client.
+        unsafe { key_bindings_ref_table(ptr) };
+        // SAFETY: a NUL-terminated string.
+        unsafe { key_bindings_remove(c"x".as_ptr().cast(), 97) };
+        assert_eq!(key_tables_find(b"x"), Some(id), "a binding is left");
+        // SAFETY: a NUL-terminated string.
+        unsafe { key_bindings_remove(c"x".as_ptr().cast(), 98) };
+        assert_eq!(key_tables_find(b"x"), None, "no binding is left");
+        assert_eq!(refs(id), Some(1), "the client holds the removed table");
+        // SAFETY: the reference of the client.
+        unsafe { key_bindings_unref_table(ptr) };
+        assert_eq!(refs(id), None);
     }
 }

@@ -201,7 +201,7 @@ pub unsafe fn server_client_set_key_table(c: *mut client, mut name: *const u8) {
 
         key_bindings_unref_table((*c).keytable);
         (*c).keytable = key_bindings_get_table(name, true);
-        (*(*c).keytable).references += 1;
+        key_bindings_ref_table((*c).keytable);
         if libc::gettimeofday(&raw mut (*(*c).keytable).activity_time, null_mut()) != 0 {
             fatal("gettimeofday failed");
         }
@@ -238,7 +238,7 @@ pub unsafe fn server_client_get_key_table(c: *mut client) -> *const u8 {
 
 /// Is this table the default key table?
 pub unsafe fn server_client_is_default_key_table(c: *mut client, table: *mut key_table) -> bool {
-    unsafe { libc::strcmp((*table).name, server_client_get_key_table(c)) == 0 }
+    unsafe { libc::strcmp((*table).name_ptr(), server_client_get_key_table(c)) == 0 }
 }
 
 /// Create a new client.
@@ -275,7 +275,7 @@ pub unsafe fn server_client_create(fd: i32) -> *mut client {
         (*c).flags |= client_flag::FOCUSED;
 
         (*c).keytable = key_bindings_get_table(c!("root"), true);
-        (*(*c).keytable).references += 1;
+        key_bindings_ref_table((*c).keytable);
 
         evtimer_set(
             &raw mut (*c).repeat_timer,
@@ -1688,7 +1688,7 @@ pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void
                         key0 = key & (KEYC_MASK_KEY | KEYC_MASK_MODIFIERS);
                         if (key0 == (prefix & (KEYC_MASK_KEY | KEYC_MASK_MODIFIERS))
                             || key0 == (prefix2 & (KEYC_MASK_KEY | KEYC_MASK_MODIFIERS)))
-                            && !streq_((*table).name, "prefix")
+                            && !streq_((*table).name_ptr(), "prefix")
                         {
                             server_client_set_key_table(c, c!("prefix"));
                             server_status_client(c);
@@ -1699,9 +1699,13 @@ pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void
                         'try_again: loop {
                             // Log key table.
                             if wp.is_null() {
-                                log_debug!("key table {} (no pane)", _s((*table).name));
+                                log_debug!("key table {} (no pane)", _s((*table).name_ptr()));
                             } else {
-                                log_debug!("key table {} (pane %%{})", _s((*table).name), (*wp).id);
+                                log_debug!(
+                                    "key table {} (pane %%{})",
+                                    _s((*table).name_ptr()),
+                                    (*wp).id
+                                );
                             }
                             if (*c).flags.intersects(client_flag::REPEAT) {
                                 log_debug!("currently repeating");
@@ -1717,7 +1721,7 @@ pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void
                             prefix_delay =
                                 options_get_number_(GLOBAL_OPTIONS, "prefix-timeout") as u64;
                             if prefix_delay > 0
-                                && streq_((*table).name, "prefix")
+                                && streq_((*table).name_ptr(), "prefix")
                                 && server_client_key_table_activity_diff(c) > prefix_delay
                             {
                                 if !bd.is_null()
@@ -1746,7 +1750,7 @@ pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void
                                 {
                                     log_debug!(
                                         "found in key table {} (not repeating)",
-                                        _s((*table).name)
+                                        _s((*table).name_ptr())
                                     );
                                     server_client_set_key_table(c, null_mut());
                                     table = (*c).keytable;
@@ -1755,11 +1759,11 @@ pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void
                                     server_status_client(c);
                                     continue 'table_changed;
                                 }
-                                log_debug!("found in key table {}", _s((*table).name));
+                                log_debug!("found in key table {}", _s((*table).name_ptr()));
 
                                 // Take a reference to this table to make sure the key binding
                                 // doesn't disappear.
-                                (*table).references += 1;
+                                key_bindings_ref_table(table);
 
                                 // If this is a repeating key, start the timer. Otherwise reset
                                 // the client back to the root table.
@@ -1804,7 +1808,7 @@ pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void
 
                             // No match in this table. If not in the root table or if repeating
                             // switch the client back to the root table and try again.
-                            log_debug!("not found in key table {}", _s((*table).name));
+                            log_debug!("not found in key table {}", _s((*table).name_ptr()));
                             if !server_client_is_default_key_table(c, table)
                                 || (*c).flags.intersects(client_flag::REPEAT)
                             {

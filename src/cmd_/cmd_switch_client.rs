@@ -85,7 +85,7 @@ unsafe fn cmd_switch_client_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
                 cmdq_error!(item, "table {} doesn't exist", _s(tablename));
                 return cmd_retval::CMD_RETURN_ERROR;
             }
-            (*table).references += 1;
+            key_bindings_ref_table(table);
             key_bindings_unref_table((*tc).keytable);
             (*tc).keytable = table;
             return cmd_retval::CMD_RETURN_NORMAL;

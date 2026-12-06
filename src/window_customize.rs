@@ -745,7 +745,7 @@ unsafe fn window_customize_build_keys(
     unsafe {
         let mut count = 0;
 
-        let title: *mut u8 = format_nul!("Key Table - {}", _s((*kt).name));
+        let title: *mut u8 = format_nul!("Key Table - {}", _s((*kt).name_ptr()));
         let top = mode_tree_add(
             (*data).data,
             null_mut(),
@@ -788,7 +788,7 @@ unsafe fn window_customize_build_keys(
             let item = window_customize_add_item(data);
             (*item).type_ = window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_KEY;
             (*item).scope = window_customize_scope::WINDOW_CUSTOMIZE_KEY;
-            (*item).table = xstrdup((*kt).name).as_ptr();
+            (*item).table = xstrdup((*kt).name_ptr()).as_ptr();
             (*item).key = (*bd).key;
             (*item).name = xstrdup_bytes(&key_string_lookup_key((*item).key, 0)).as_ptr();
 
@@ -1150,7 +1150,7 @@ unsafe fn window_customize_draw_key(
             0,
             &raw const GRID_DEFAULT_CELL,
             "This key is in the {} table.",
-            _s((*kt).name),
+            _s((*kt).name_ptr()),
         ) {
             return;
         }
@@ -3190,7 +3190,7 @@ pub unsafe fn window_customize_unset_key(
         if item == mode_tree_get_current_ptr((*data).data).cast() {
             mode_tree_up((*data).data, 0);
         }
-        key_bindings_remove((*kt).name, (*bd).key);
+        key_bindings_remove((*kt).name_ptr(), (*bd).key);
     }
 }
 
@@ -3213,7 +3213,7 @@ pub unsafe fn window_customize_reset_key(
         if dd.is_null() && item == mode_tree_get_current_ptr((*data).data).cast() {
             mode_tree_up((*data).data, 0);
         }
-        key_bindings_reset((*kt).name, (*bd).key);
+        key_bindings_reset((*kt).name_ptr(), (*bd).key);
     }
 }
 
