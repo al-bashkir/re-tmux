@@ -103,8 +103,10 @@ impl Timer {
     }
 
     /// Set the callback and its argument, as `evtimer_set` does. The first call makes the event.
-    /// `arg` is opaque to libevent: the callback gets it back as it is.
+    /// `arg` is opaque to libevent: the callback gets it back as it is. An added timer is deleted
+    /// first: libevent must not set an added event (its timer heap would keep the old entry).
     pub fn set(&mut self, cb: IdCallback, arg: *mut c_void) {
+        self.del();
         let ev = *self.ev.get_or_insert_with(|| {
             // SAFETY: all zero bytes are a valid event: `event_set` sets it up.
             NonNull::from(Box::leak(unsafe { crate::xmalloc::xcalloc_box::<event>() }))
@@ -553,6 +555,21 @@ mod tests {
         // SAFETY: as above.
         unsafe { event_loop(EVLOOP_NONBLOCK) };
         assert_eq!(FIRED.get(), 12);
+
+        // A set of a timer that is added deletes it first (libevent must not set an added
+        // event): it does not fire, and an add after the set works.
+        let mut u = Timer::new();
+        u.set(cb_add, std::ptr::without_provenance_mut(1));
+        assert_eq!(u.add(Some(&now)), 0);
+        u.set(cb_add, std::ptr::without_provenance_mut(2));
+        assert!(!u.pending());
+        // SAFETY: as above.
+        unsafe { event_loop(EVLOOP_NONBLOCK) };
+        assert_eq!(FIRED.get(), 12);
+        assert_eq!(u.add(Some(&now)), 0);
+        // SAFETY: as above.
+        unsafe { event_loop(EVLOOP_ONCE) };
+        assert_eq!(FIRED.get(), 14);
     }
 
     #[test]
