@@ -1777,7 +1777,7 @@ struct session {
     activity_time: timeval,
     last_activity_time: timeval,
 
-    lock_timer: event,
+    lock_timer: Timer,
 
     curw: *mut winlink,
     lastw: winlink_stack,

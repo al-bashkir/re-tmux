@@ -91,9 +91,10 @@ impl session {
             }
             log_debug!("new session {} ${}", s.name, s.id);
 
-            if libc::gettimeofday(&raw mut s.creation_time, null_mut()) != 0 {
+            let Some(creation_time) = now() else {
                 fatal("gettimeofday failed");
-            }
+            };
+            s.creation_time = creation_time;
             session_update_activity(s.as_mut(), &raw mut s.creation_time);
 
             s
@@ -142,9 +143,8 @@ pub fn session_remove_ref_id(id: SessionId, from: impl std::fmt::Display) {
     log_debug!("{}: {} {}, now {}", "session_remove_ref", name, from, refs);
 
     if refs == 0 {
-        let arg = id_arg(id);
-        // SAFETY: session_free takes the ID from `arg` and does nothing if the session is gone.
-        unsafe { event_once(-1, EV_TIMEOUT, Some(session_free), arg, null_mut()) };
+        // session_free looks the session up and does nothing if it is gone.
+        event_once_id(session_free, id);
     }
 }
 
@@ -170,12 +170,12 @@ pub unsafe fn session_remove_ref(s: *mut session, from: *const u8) {
     unsafe { session_remove_ref_id(SessionId((*s).id), _s(from)) };
 }
 
-/// Free a session that has no references (`arg` is an [`id_arg`] of its ID). A session with a
-/// reference again is freed when that reference goes. When the references go 0, 1, 0, the free is
-/// scheduled twice: the second call finds no session and does nothing (C reads freed memory).
-pub unsafe extern "C-unwind" fn session_free(_fd: i32, _events: i16, arg: *mut c_void) {
-    // SAFETY: `arg` comes from id_arg in session_remove_ref, and libevent calls this once for it.
-    let id: SessionId = unsafe { take_id_arg(arg) };
+/// Free a session that has no references (`arg` has its ID in the bits, see `id_bits`). A session
+/// with a reference again is freed when that reference goes. When the references go 0, 1, 0, the
+/// free is scheduled twice: the second call finds no session and does nothing (C reads freed
+/// memory).
+pub extern "C-unwind" fn session_free(_fd: i32, _events: i16, arg: *mut c_void) {
+    let id: SessionId = id_from_bits(arg);
     let Some(s) = with_state(|st| st.sessions.get(id)) else {
         return;
     };
@@ -214,9 +214,7 @@ pub unsafe fn session_destroy(s: *mut session, notify: i32, from: *const u8) {
 
         free_((*s).tio);
 
-        if event_initialized(&raw mut (*s).lock_timer) != 0 {
-            event_del(&raw mut (*s).lock_timer);
-        }
+        (*s).lock_timer.del();
 
         session_group_remove(s);
 
@@ -235,20 +233,27 @@ pub unsafe fn session_destroy(s: *mut session, notify: i32, from: *const u8) {
     }
 }
 
-/// Lock session if it has timed out.
-pub unsafe extern "C-unwind" fn session_lock_timer(_fd: i32, _events: i16, s: NonNull<session>) {
+/// Lock session if it has timed out (`arg` has the ID of the session in the bits, see `id_bits`).
+/// A session that is gone is not locked.
+extern "C-unwind" fn session_lock_timer(_fd: i32, _events: i16, arg: *mut c_void) {
+    let id: SessionId = id_from_bits(arg);
+    let Some(s) = with_state(|st| st.sessions.find(id)) else {
+        return;
+    };
+    let s = s.as_ptr();
+    // SAFETY: the entry is live, so the session is valid.
     unsafe {
-        if (*s.as_ptr()).attached == 0 {
+        if (*s).attached == 0 {
             return;
         }
 
         log_debug!(
             "session {} locked, activity time {}",
-            (*s.as_ptr()).name,
-            (*s.as_ptr()).activity_time.tv_sec,
+            (*s).name,
+            (*s).activity_time.tv_sec,
         );
 
-        server_lock_session(s.as_ptr());
+        server_lock_session(s);
         recalculate_sizes();
     }
 }
@@ -257,7 +262,9 @@ pub unsafe extern "C-unwind" fn session_lock_timer(_fd: i32, _events: i16, s: No
 pub unsafe fn session_update_activity(s: *mut session, from: *mut timeval) {
     unsafe {
         if from.is_null() {
-            libc::gettimeofday(&raw mut (*s).activity_time, null_mut());
+            if let Some(tv) = now() {
+                (*s).activity_time = tv;
+            }
         } else {
             memcpy__(&raw mut (*s).activity_time, from);
         }
@@ -270,14 +277,11 @@ pub unsafe fn session_update_activity(s: *mut session, from: *mut timeval) {
             (*s).activity_time.tv_usec,
         );
 
-        if evtimer_initialized(&raw mut (*s).lock_timer) {
-            evtimer_del(&raw mut (*s).lock_timer);
+        if (*s).lock_timer.initialized() {
+            (*s).lock_timer.del();
         } else {
-            evtimer_set(
-                &raw mut (*s).lock_timer,
-                session_lock_timer,
-                NonNull::new(s).unwrap(),
-            );
+            (*s).lock_timer
+                .set(session_lock_timer, id_bits(SessionId((*s).id)));
         }
 
         if (*s).attached != 0 {
@@ -287,7 +291,7 @@ pub unsafe fn session_update_activity(s: *mut session, from: *mut timeval) {
             };
 
             if tv.tv_sec != 0 {
-                evtimer_add(&raw mut (*s).lock_timer, &tv);
+                (*s).lock_timer.add(Some(&tv));
             }
         }
     }

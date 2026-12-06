@@ -107,25 +107,11 @@ const _: () = assert!(
 /// the bits of the pointer. Nothing is allocated, so nothing is freed if the callback never runs.
 /// The callback looks the object up when it runs (`id_from_bits`), so it does not touch an object
 /// freed before.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used when a libevent callback gets an ID in its bits"
-    )
-)]
 pub fn id_bits<K: IdBits>(id: K) -> *mut std::ffi::c_void {
     std::ptr::without_provenance_mut(id.to_bits() as usize)
 }
 
 /// The ID in an argument made by [`id_bits`].
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used when a libevent callback gets an ID in its bits"
-    )
-)]
 pub fn id_from_bits<K: IdBits>(arg: *mut std::ffi::c_void) -> K {
     K::from_bits(arg.addr() as u64)
 }

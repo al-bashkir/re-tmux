@@ -85,6 +85,114 @@ pub unsafe fn evtimer_pending(ev: *const event, tv: *mut libc::timeval) -> c_int
     unsafe { event_pending(ev, EV_TIMEOUT, tv) }
 }
 
+/// The callback of a libevent timer or one-shot event of an object. It gets an ID in the bits of
+/// `arg` (see `id_bits`), looks the object up and does nothing if it is gone.
+pub type IdCallback = extern "C-unwind" fn(c_int, c_short, *mut c_void);
+
+/// A libevent timer that owns its event on the heap, so that libevent writes never alias a Rust
+/// reference to the object that holds the timer. All zero bytes are a valid empty timer, so a
+/// struct made from zero bytes can hold one. The drop deletes the event and frees it. `add` and
+/// `del` take `&self`: libevent changes the event on the heap, not the value of the timer.
+pub struct Timer {
+    ev: Option<NonNull<event>>,
+}
+
+impl Timer {
+    pub const fn new() -> Self {
+        Self { ev: None }
+    }
+
+    /// Set the callback and its argument, as `evtimer_set` does. The first call makes the event.
+    /// `arg` is opaque to libevent: the callback gets it back as it is.
+    pub fn set(&mut self, cb: IdCallback, arg: *mut c_void) {
+        let ev = *self.ev.get_or_insert_with(|| {
+            // SAFETY: all zero bytes are a valid event: `event_set` sets it up.
+            NonNull::from(Box::leak(unsafe { crate::xmalloc::xcalloc_box::<event>() }))
+        });
+        // SAFETY: `ev` is the event of this timer, valid until the drop. libevent calls `cb` with
+        // the signature it has and does not read `arg`.
+        unsafe { event_set(ev.as_ptr(), -1, 0, Some(cb), arg) };
+    }
+
+    /// True if `set` was called.
+    pub fn initialized(&self) -> bool {
+        // SAFETY: `ev` is the event of this timer, valid until the drop.
+        self.ev
+            .is_some_and(|ev| unsafe { event_initialized(ev.as_ptr()) } != 0)
+    }
+
+    /// Add the timer, with a timeout (`evtimer_add`). Gives -1 if `set` was not called.
+    pub fn add(&self, tv: Option<&timeval>) -> c_int {
+        let Some(ev) = self.ev else {
+            return -1;
+        };
+        // SAFETY: `ev` is the event of this timer, valid until the drop. libevent copies the
+        // timeout.
+        unsafe { event_add(ev.as_ptr(), tv.map_or(std::ptr::null(), std::ptr::from_ref)) }
+    }
+
+    /// Delete the timer if it was set (`evtimer_del`).
+    pub fn del(&self) {
+        if self.initialized()
+            && let Some(ev) = self.ev
+        {
+            // SAFETY: `ev` is the event of this timer, valid until the drop.
+            unsafe { event_del(ev.as_ptr()) };
+        }
+    }
+
+    /// True if the timer is added and has not fired.
+    pub fn pending(&self) -> bool {
+        // SAFETY: `ev` is the event of this timer, valid until the drop.
+        self.ev.is_some_and(|ev| unsafe {
+            event_pending(ev.as_ptr(), EV_TIMEOUT, std::ptr::null_mut()) != 0
+        })
+    }
+}
+
+impl Default for Timer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for Timer {
+    fn drop(&mut self) {
+        self.del();
+        if let Some(ev) = self.ev.take() {
+            // SAFETY: the event came from `Box::leak` in `set`, and it is deleted: libevent holds
+            // no pointer to it any more.
+            drop(unsafe { Box::from_raw(ev.as_ptr()) });
+        }
+    }
+}
+
+/// Run `cb` once, at the next loop pass, with an ID in the bits of the argument (`event_once` with
+/// no timeout). Nothing is allocated for the argument, so nothing leaks if the callback never
+/// runs. The callback looks the object up and does nothing if it is gone.
+pub fn event_once_id<K: crate::server_state::IdBits>(cb: IdCallback, id: K) -> c_int {
+    // SAFETY: libevent calls `cb` with the signature it has and does not read the argument.
+    unsafe {
+        event_once(
+            -1,
+            EV_TIMEOUT,
+            Some(cb),
+            crate::server_state::id_bits(id),
+            std::ptr::null(),
+        )
+    }
+}
+
+/// The time of day (`gettimeofday`), or `None` if the system call fails.
+pub fn now() -> Option<timeval> {
+    let mut tv = timeval {
+        tv_sec: 0,
+        tv_usec: 0,
+    };
+    // SAFETY: `tv` is valid for a write, and the time zone argument may be null.
+    (unsafe { ::libc::gettimeofday(&raw mut tv, std::ptr::null_mut()) } == 0).then_some(tv)
+}
+
 // #define signal_add(ev, tv)		event_add((ev), (tv))
 #[inline]
 pub unsafe fn signal_add(ev: *mut event, tv: *const timeval) -> i32 {
@@ -375,4 +483,85 @@ unsafe extern "C" {
         arg4: Option<unsafe extern "C-unwind" fn(arg1: c_int, arg2: c_short, arg3: *mut c_void)>,
         arg5: *mut c_void,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server_state::SessionId;
+    use std::cell::Cell;
+
+    thread_local! {
+        static FIRED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Adds the argument to the sum.
+    extern "C-unwind" fn cb_add(_fd: c_int, _events: c_short, arg: *mut c_void) {
+        FIRED.set(FIRED.get() + arg.addr());
+    }
+
+    /// Only this test uses the global base of libevent and the loop.
+    #[test]
+    fn timer_sets_adds_fires_and_deletes() {
+        // SAFETY: nothing else in the test binary uses libevent.
+        unsafe { event_init() };
+        let mut t = Timer::new();
+        assert!(!t.initialized());
+        assert!(!t.pending());
+        t.del();
+        assert_eq!(t.add(None), -1);
+
+        t.set(cb_add, std::ptr::without_provenance_mut(5));
+        assert!(t.initialized());
+        assert!(!t.pending());
+        // A second set uses the same event.
+        let event = t.ev;
+        t.set(cb_add, std::ptr::without_provenance_mut(5));
+        assert_eq!(t.ev, event);
+        let later = timeval {
+            tv_sec: 100,
+            tv_usec: 0,
+        };
+        assert_eq!(t.add(Some(&later)), 0);
+        assert!(t.pending());
+        t.del();
+        assert!(!t.pending());
+        // A deleted timer does not fire.
+        // SAFETY: the loop runs the events of this thread only.
+        unsafe { event_loop(EVLOOP_NONBLOCK) };
+        assert_eq!(FIRED.get(), 0);
+
+        let now = timeval {
+            tv_sec: 0,
+            tv_usec: 0,
+        };
+        assert_eq!(t.add(Some(&now)), 0);
+        // SAFETY: as above.
+        unsafe { event_loop(EVLOOP_ONCE) };
+        assert_eq!(FIRED.get(), 5);
+        assert!(!t.pending());
+
+        // event_once_id gives the callback the ID in the bits of the argument.
+        assert_eq!(event_once_id(cb_add, SessionId(7)), 0);
+        // SAFETY: as above.
+        unsafe { event_loop(EVLOOP_ONCE) };
+        assert_eq!(FIRED.get(), 12);
+
+        // The drop of a timer that is added deletes it: it does not fire later.
+        assert_eq!(t.add(Some(&now)), 0);
+        drop(t);
+        // SAFETY: as above.
+        unsafe { event_loop(EVLOOP_NONBLOCK) };
+        assert_eq!(FIRED.get(), 12);
+    }
+
+    #[test]
+    fn now_is_the_time_of_day() {
+        let tv = now().unwrap();
+        // After 2020 and a valid number of microseconds.
+        assert!(tv.tv_sec > 1_577_836_800);
+        assert!((0..1_000_000).contains(&tv.tv_usec));
+        let later = now().unwrap();
+        assert!((later.tv_sec, later.tv_usec) >= (tv.tv_sec, tv.tv_usec));
+    }
 }
