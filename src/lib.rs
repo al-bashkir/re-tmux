@@ -1695,6 +1695,9 @@ struct winlink {
     /// The ID in the table of winlinks (never repeats). The index of the session has it.
     id: WinlinkId,
     idx: i32,
+    /// The session of the winlink, or none until `winlink_set_session` runs (the truth, and
+    /// `session` is its mirror for the old readers: only `winlink_set_session` writes them).
+    session_id: Option<SessionId>,
     session: *mut session,
     /// The pointer of the window that `window_ref` holds, or null while there is none (a mirror
     /// for the old readers: only `winlink_set_window` and `winlink_swap_windows` write it).
@@ -1829,6 +1832,9 @@ struct session {
 
     lock_timer: Timer,
 
+    /// The current winlink (the truth, and `curw` is its mirror for the old readers: only
+    /// `session_set_curw` writes them).
+    curw_id: Option<WinlinkId>,
     curw: *mut winlink,
     lastw: winlink_stack,
     windows: winlinks,

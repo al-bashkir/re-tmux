@@ -978,6 +978,52 @@ pub fn graph_check() {
             }
         }
     }
+    for wl in live_cursor(|s| &s.winlinks).map(NonNull::as_ptr) {
+        // SAFETY: `live_cursor` gives winlinks that are in the table.
+        let (id, session, session_id, window, window_ref) = unsafe {
+            (
+                (*wl).id,
+                (*wl).session,
+                (*wl).session_id,
+                (*wl).window,
+                (*wl).window_ref.as_ref().map(Held::id),
+            )
+        };
+        match session_id {
+            None => assert!(session.is_null(), "winlink {}: session has no ID", id.0),
+            Some(sid) => assert!(
+                std::ptr::eq(session_ptr_any(sid), session),
+                "winlink {}: session is not session ${}",
+                id.0,
+                sid.0
+            ),
+        }
+        match window_ref {
+            None => assert!(
+                window.is_null(),
+                "winlink {}: window has no reference",
+                id.0
+            ),
+            Some(wid) => assert!(
+                std::ptr::eq(window_ptr_any(wid), window),
+                "winlink {}: window is not window @{}",
+                id.0,
+                wid.0
+            ),
+        }
+    }
+    for s in all_sessions().map(NonNull::as_ptr) {
+        // SAFETY: `all_sessions` gives live sessions only.
+        let (id, curw, curw_id) = unsafe { ((*s).id, (*s).curw, (*s).curw_id) };
+        match curw_id {
+            None => assert!(curw.is_null(), "session ${id}: curw has no ID"),
+            Some(wid) => assert!(
+                std::ptr::eq(winlink_ptr(wid), curw),
+                "session ${id}: curw is not winlink {}",
+                wid.0
+            ),
+        }
+    }
 }
 
 /// The pointer of a live window, or null (adapter for old code that needs a pointer).

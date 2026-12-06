@@ -318,7 +318,7 @@ pub unsafe fn server_link_window(
                 // Force select/redraw if current.
                 if dstwl == (*dst).curw {
                     selectflag = true;
-                    (*dst).curw = null_mut();
+                    session_set_curw(dst, null_mut());
                 }
             }
         }

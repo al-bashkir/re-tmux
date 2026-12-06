@@ -118,6 +118,18 @@ pub unsafe fn session_winlinks_empty(s: *const session) -> bool {
     unsafe { (*s).windows.is_empty() }
 }
 
+/// Set the current winlink of a session and the mirror pointer of it (the only writer of both).
+///
+/// # Safety
+/// `s` points to a live or closed session, and `wl` is null or points to a live winlink.
+pub unsafe fn session_set_curw(s: *mut session, wl: *mut winlink) {
+    // SAFETY: the caller gives a valid session, and a valid winlink if `wl` is not null.
+    unsafe {
+        (*s).curw_id = if wl.is_null() { None } else { Some((*wl).id) };
+        (*s).curw = wl;
+    }
+}
+
 impl session {
     unsafe fn create(
         prefix: *const u8,
@@ -161,6 +173,7 @@ impl session {
                 activity_time: zero_time,
                 last_activity_time: zero_time,
                 lock_timer: Timer::new(),
+                curw_id: None,
                 curw: null_mut(),
                 lastw: Vec::new(),
                 windows: RbIndex::new(),
@@ -292,7 +305,7 @@ pub unsafe fn session_destroy(s: *mut session, notify: i32, from: *const u8) {
         if (*s).curw.is_null() {
             return;
         }
-        (*s).curw = null_mut();
+        session_set_curw(s, null_mut());
 
         close_session(SessionId((*s).id), &(*s).name);
         if notify != 0 {
@@ -431,7 +444,7 @@ pub unsafe fn session_attach(
             *cause = format_nul!("index in use: {}", idx);
             return null_mut();
         }
-        (*wl).session = s;
+        winlink_set_session(wl, s);
         winlink_set_window(wl, w);
         events_fire_winlink("window-linked", wl);
 
@@ -592,7 +605,7 @@ pub unsafe fn session_set_current(s: *mut session, wl: *mut winlink) -> i32 {
 
         winlink_stack_remove(&raw mut (*s).lastw, wl);
         winlink_stack_push(&raw mut (*s).lastw, (*s).curw);
-        (*s).curw = wl;
+        session_set_curw(s, wl);
         if options_get_number_(GLOBAL_OPTIONS, "focus-events") != 0 {
             if !old.is_null() {
                 window_update_focus((*old).window);
@@ -786,7 +799,7 @@ pub unsafe fn session_group_synchronize1(target: *mut session, s: *mut session) 
         // Link all the windows from the target.
         for wl in session_winlinks(target).map(NonNull::as_ptr) {
             let wl2 = winlink_add(&raw mut (*s).windows, (*wl).idx);
-            (*wl2).session = s;
+            winlink_set_session(wl2, s);
             winlink_set_window(wl2, (*wl).window);
             events_fire_winlink("window-linked", wl2);
             (*wl2).flags |= (*wl).flags & WINLINK_ALERTFLAGS;
@@ -794,12 +807,14 @@ pub unsafe fn session_group_synchronize1(target: *mut session, s: *mut session) 
 
         // Fix up the current window.
         if !(*s).curw.is_null() {
-            (*s).curw = winlink_find_by_index(&raw mut (*s).windows, (*(*s).curw).idx);
+            let wl = winlink_find_by_index(&raw mut (*s).windows, (*(*s).curw).idx);
+            session_set_curw(s, wl);
         } else if !(*target).curw.is_null() {
-            (*s).curw = winlink_find_by_index(&raw mut (*s).windows, (*(*target).curw).idx);
+            let wl = winlink_find_by_index(&raw mut (*s).windows, (*(*target).curw).idx);
+            session_set_curw(s, wl);
         }
         if (*s).curw.is_null() {
-            (*s).curw = session_winlink_first(s);
+            session_set_curw(s, session_winlink_first(s));
         }
 
         // Fix up the last window stack.
@@ -848,7 +863,7 @@ pub unsafe fn session_renumber_windows(s: *mut session) {
         // index.
         for wl in old_wins.iter().map(|(_, id)| winlink_ptr(id)) {
             let wl_new = winlink_add(&raw mut (*s).windows, new_idx);
-            (*wl_new).session = s;
+            winlink_set_session(wl_new, s);
             winlink_set_window(wl_new, (*wl).window);
             (*wl_new).flags |= (*wl).flags & WINLINK_ALERTFLAGS;
 
@@ -884,7 +899,8 @@ pub unsafe fn session_renumber_windows(s: *mut session) {
                 server_clear_marked();
             }
         }
-        (*s).curw = winlink_find_by_index(&raw mut (*s).windows, new_curw_idx);
+        let curw = winlink_find_by_index(&raw mut (*s).windows, new_curw_idx);
+        session_set_curw(s, curw);
 
         // Free the old winlinks (reducing window references too).
         while let Some((_, id)) = old_wins.first() {

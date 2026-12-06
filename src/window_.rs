@@ -40,6 +40,7 @@ impl winlink {
         Self {
             id,
             idx,
+            session_id: None,
             session: null_mut(),
             window: null_mut(),
             window_ref: None,
@@ -150,6 +151,18 @@ unsafe fn window_unlink_winlink(w: *mut window, wl: *mut winlink) {
         if let Some(pos) = list.iter().position(|&i| i == id) {
             list.remove(pos);
         }
+    }
+}
+
+/// Set the session of a winlink and the mirror pointer of it (the only writer of both).
+///
+/// # Safety
+/// `wl` points to a live winlink and `s` to a live or closed session.
+pub unsafe fn winlink_set_session(wl: *mut winlink, s: *mut session) {
+    // SAFETY: the caller gives a valid winlink and session.
+    unsafe {
+        (*wl).session_id = Some(SessionId((*s).id));
+        (*wl).session = s;
     }
 }
 
@@ -3660,6 +3673,7 @@ mod tests {
             activity_time: zero,
             last_activity_time: zero,
             lock_timer: Timer::new(),
+            curw_id: None,
             curw: null_mut(),
             lastw: Vec::new(),
             windows: RbIndex::new(),
@@ -3680,7 +3694,7 @@ mod tests {
         unsafe {
             let wl = winlink_add(&raw mut (*s).windows, idx);
             assert!(!wl.is_null(), "index {idx} is in use");
-            (*wl).session = s;
+            winlink_set_session(wl, s);
             winlink_set_window(wl, window_find_by_id(id));
             wl
         }
@@ -3924,6 +3938,25 @@ mod tests {
             winlink_remove(&raw mut (*s).windows, a1);
             assert_eq!(window_references(WindowId(931)), 0);
             assert_eq!(window_references(WindowId(930)), 2);
+        }
+    }
+
+    /// The setters write the ID and the mirror pointer together.
+    #[test]
+    fn the_setters_of_the_links_write_the_id_and_the_mirror() {
+        new_window(933, 0);
+        let s = new_session();
+        // SAFETY: `s` is a session from `new_session`, and the winlinks are made here.
+        unsafe {
+            let wl = winlink_add(&raw mut (*s).windows, 0);
+            assert!((*wl).session.is_null() && (*wl).session_id.is_none());
+            winlink_set_session(wl, s);
+            assert_eq!(((*wl).session, (*wl).session_id), (s, Some(SessionId(0))));
+            assert!((*s).curw.is_null() && (*s).curw_id.is_none());
+            session_set_curw(s, wl);
+            assert_eq!(((*s).curw, (*s).curw_id), (wl, Some((*wl).id)));
+            session_set_curw(s, null_mut());
+            assert!((*s).curw.is_null() && (*s).curw_id.is_none());
         }
     }
 

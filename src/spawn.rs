@@ -177,7 +177,7 @@ pub unsafe fn spawn_window(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut 
                 winlink_remove(&raw mut (*s).windows, wl);
 
                 if (*s).curw == wl {
-                    (*s).curw = null_mut();
+                    session_set_curw(s, null_mut());
                     (*sc).flags &= !SPAWN_DETACHED;
                 }
             }
@@ -214,9 +214,9 @@ pub unsafe fn spawn_window(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut 
                 return null_mut();
             }
             if (*s).curw.is_null() {
-                (*s).curw = (*sc).wl;
+                session_set_curw(s, (*sc).wl);
             }
-            (*(*sc).wl).session = s;
+            winlink_set_session((*sc).wl, s);
             (*w).latest = (*sc).tc.cast();
             winlink_set_window((*sc).wl, w);
         } else {
