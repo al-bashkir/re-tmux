@@ -213,21 +213,19 @@ pub unsafe fn winlink_stack_remove(stack: *mut winlink_stack, wl: *mut winlink) 
     }
 }
 
-pub unsafe fn window_find_by_id_str(s: &str) -> *mut window {
-    unsafe {
-        if !s.starts_with('@') {
-            return null_mut();
-        }
-
-        let Ok(id) = strtonum_(&s[1..], 0, u32::MAX) else {
-            return null_mut();
-        };
-
-        window_find_by_id(id)
+pub fn window_find_by_id_str(s: &str) -> *mut window {
+    if !s.starts_with('@') {
+        return null_mut();
     }
+
+    let Ok(id) = strtonum_(&s[1..], 0, u32::MAX) else {
+        return null_mut();
+    };
+
+    window_find_by_id(id)
 }
 
-pub unsafe fn window_find_by_id(id: u32) -> *mut window {
+pub fn window_find_by_id(id: u32) -> *mut window {
     with_state(|s| s.windows.find(WindowId(id))).map_or(null_mut(), NonNull::as_ptr)
 }
 
@@ -1597,20 +1595,18 @@ pub unsafe fn window_pane_printable_flags(wp: *mut window_pane) -> String {
     }
 }
 
-pub unsafe fn window_pane_find_by_id_str(s: &str) -> *mut window_pane {
-    unsafe {
-        if !s.starts_with('%') {
-            return null_mut();
-        }
+pub fn window_pane_find_by_id_str(s: &str) -> *mut window_pane {
+    if !s.starts_with('%') {
+        return null_mut();
+    }
 
-        match strtonum_(&s[1..], 0, u32::MAX) {
-            Ok(id) => window_pane_find_by_id(id),
-            Err(_errstr) => null_mut(),
-        }
+    match strtonum_(&s[1..], 0, u32::MAX) {
+        Ok(id) => window_pane_find_by_id(id),
+        Err(_errstr) => null_mut(),
     }
 }
 
-pub unsafe fn window_pane_find_by_id(id: u32) -> *mut window_pane {
+pub fn window_pane_find_by_id(id: u32) -> *mut window_pane {
     with_state(|s| s.panes.find(PaneId(id))).map_or(null_mut(), NonNull::as_ptr)
 }
 

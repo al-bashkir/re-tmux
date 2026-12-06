@@ -32,6 +32,104 @@ pub struct SessionId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PaneId(pub u32);
 
+/// Internal ID of a winlink, from a counter that never repeats (never shown to a user). It is
+/// 64-bit: a session group makes new winlinks on every change, so 32 bits could wrap.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used when the winlinks are in a table")
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WinlinkId(pub u64);
+
+/// Internal ID of a layout cell, from a counter that never repeats.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used when the layout cells are in a tree")
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LayoutCellId(pub u64);
+
+/// Internal ID of a key table, from a counter that never repeats.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used when the key tables are in a table")
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct KeyTableId(pub u32);
+
+/// Internal ID of an event sink, from a counter that never repeats.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used when the event sinks have IDs")
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EventsSinkId(pub u64);
+
+/// An ID that fits in the bits of a pointer, for the argument of a libevent callback (see
+/// `id_bits`).
+pub trait IdBits: Copy {
+    fn to_bits(self) -> u64;
+    fn from_bits(bits: u64) -> Self;
+}
+
+macro_rules! impl_id_bits {
+    ($($id:ident($int:ty)),*) => {$(
+        impl IdBits for $id {
+            fn to_bits(self) -> u64 {
+                u64::from(self.0)
+            }
+
+            fn from_bits(bits: u64) -> Self {
+                // The bits come from `to_bits`, so they fit.
+                Self(bits as $int)
+            }
+        }
+    )*};
+}
+impl_id_bits!(
+    WindowId(u32),
+    ClientId(u64),
+    SessionId(u32),
+    PaneId(u32),
+    WinlinkId(u64),
+    LayoutCellId(u64),
+    KeyTableId(u32),
+    EventsSinkId(u64)
+);
+
+// An ID of 64 bits has to fit in a pointer.
+const _: () = assert!(
+    usize::BITS >= 64,
+    "an ID of 64 bits does not fit in a pointer"
+);
+
+/// The argument of a libevent callback that gets an object ID, not an object pointer: the ID in
+/// the bits of the pointer. Nothing is allocated, so nothing is freed if the callback never runs.
+/// The callback looks the object up when it runs (`id_from_bits`), so it does not touch an object
+/// freed before.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "used when a libevent callback gets an ID in its bits"
+    )
+)]
+pub fn id_bits<K: IdBits>(id: K) -> *mut std::ffi::c_void {
+    std::ptr::without_provenance_mut(id.to_bits() as usize)
+}
+
+/// The ID in an argument made by [`id_bits`].
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "used when a libevent callback gets an ID in its bits"
+    )
+)]
+pub fn id_from_bits<K: IdBits>(arg: *mut std::ffi::c_void) -> K {
+    K::from_bits(arg.addr() as u64)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Life {
     Live,
@@ -390,6 +488,105 @@ impl<K: Counted> Drop for Held<K> {
     }
 }
 
+/// An ordered list of IDs that a walk reads again at each step: the owner of the list says what
+/// is in it now.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "used when the lists of the objects are lists of IDs"
+    )
+)]
+pub trait IdList {
+    type Id: Copy + PartialEq;
+
+    /// The first entry.
+    fn first(&self) -> Option<Self::Id>;
+    /// The entry after `id` (`None` if `id` is the last entry or is not in the list).
+    fn after(&self, id: Self::Id) -> Option<Self::Id>;
+    fn contains(&self, id: Self::Id) -> bool;
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "used when the lists of the objects are lists of IDs"
+    )
+)]
+enum WalkState<I> {
+    Start,
+    /// `next` is the entry that followed `cur` before the body of the loop ran.
+    At {
+        cur: I,
+        next: Option<I>,
+    },
+    Done,
+}
+
+/// A walk over an `IdList` that keeps the rules of the C loops over a list or a tree
+/// (`TAILQ_FOREACH`, `RB_FOREACH`): the entry after the current one is read before the body of
+/// the loop runs, so the body can remove the current entry. A body that adds an entry after the
+/// current one does not see it in this walk. If the body removed the entry that was read as the
+/// next one (C reads freed memory there), the walk goes on after the current entry if that is
+/// still in the list, else it ends. A walk allocates nothing.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "used when the lists of the objects are lists of IDs"
+    )
+)]
+pub struct IdWalk<L: IdList> {
+    list: L,
+    state: WalkState<L::Id>,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "used when the lists of the objects are lists of IDs"
+    )
+)]
+impl<L: IdList> IdWalk<L> {
+    pub fn new(list: L) -> Self {
+        Self {
+            list,
+            state: WalkState::Start,
+        }
+    }
+}
+
+impl<L: IdList> Iterator for IdWalk<L> {
+    type Item = L::Id;
+
+    fn next(&mut self) -> Option<L::Id> {
+        let cur = match self.state {
+            WalkState::Start => self.list.first(),
+            WalkState::At { cur, next } => next.and_then(|next| {
+                if self.list.contains(next) {
+                    Some(next)
+                } else if self.list.contains(cur) {
+                    self.list.after(cur)
+                } else {
+                    None
+                }
+            }),
+            WalkState::Done => None,
+        };
+        let Some(cur) = cur else {
+            self.state = WalkState::Done;
+            return None;
+        };
+        self.state = WalkState::At {
+            cur,
+            next: self.list.after(cur),
+        };
+        Some(cur)
+    }
+}
+
 pub struct ServerState {
     pub windows: Table<WindowId, window>,
     pub panes: Table<PaneId, window_pane>,
@@ -427,14 +624,14 @@ impl ServerState {
     }
 
     /// The first live session with a name greater than `after` (the first one for `None`), with
-    /// its name.
-    fn next_session(&self, after: Option<&str>) -> Option<(Rc<str>, NonNull<session>)> {
+    /// its name and ID.
+    fn next_session(&self, after: Option<&str>) -> Option<(Rc<str>, SessionId, NonNull<session>)> {
         use std::ops::Bound::{Excluded, Unbounded};
         let names = self.session_names.borrow();
         let lower = after.map_or(Unbounded, Excluded);
         names
             .range::<str, _>((lower, Unbounded))
-            .find_map(|(name, &id)| self.sessions.find(id).map(|p| (Rc::clone(name), p)))
+            .find_map(|(name, &id)| self.sessions.find(id).map(|p| (Rc::clone(name), id, p)))
     }
 
     /// The first session group with a name greater than `after` (the first one for `None`), with
@@ -526,9 +723,48 @@ fn live_cursor<K: Ord + Copy, T>(
     })
 }
 
+/// The IDs of the live entries of one table in key order: a cursor like `live_cursor`.
+fn live_id_cursor<K: Ord + Copy, T>(
+    table: impl Fn(&ServerState) -> &Table<K, T>,
+) -> impl Iterator<Item = K> {
+    let mut cur = None;
+    std::iter::from_fn(move || {
+        let (id, _) = with_state(|s| table(s).next_live(cur))?;
+        cur = Some(id);
+        Some(id)
+    })
+}
+
 /// All live windows in window ID order (a cursor).
 pub fn all_windows() -> impl Iterator<Item = NonNull<window>> {
     live_cursor(|s| &s.windows)
+}
+
+/// All live windows in window ID order, as IDs (a cursor).
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used when rewritten code walks windows by ID")
+)]
+pub fn all_window_ids() -> impl Iterator<Item = WindowId> {
+    live_id_cursor(|s| &s.windows)
+}
+
+/// All live panes in pane ID order, as IDs (a cursor).
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used when rewritten code walks panes by ID")
+)]
+pub fn all_pane_ids() -> impl Iterator<Item = PaneId> {
+    live_id_cursor(|s| &s.panes)
+}
+
+/// All live clients in arrival order, as IDs (a cursor).
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used when rewritten code walks clients by ID")
+)]
+pub fn all_client_ids() -> impl Iterator<Item = ClientId> {
+    live_id_cursor(|s| &s.clients)
 }
 
 /// All live panes in pane ID order (a cursor).
@@ -602,10 +838,149 @@ pub fn find_session_by_name(name: &str) -> Option<NonNull<session>> {
 pub fn all_sessions() -> impl Iterator<Item = NonNull<session>> {
     let mut cur: Option<Rc<str>> = None;
     std::iter::from_fn(move || {
-        let (name, p) = with_state(|s| s.next_session(cur.as_deref()))?;
+        let (name, _, p) = with_state(|s| s.next_session(cur.as_deref()))?;
         cur = Some(name);
         Some(p)
     })
+}
+
+/// All live sessions in name order, as IDs: the same cursor as `all_sessions`.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used when rewritten code walks sessions by ID")
+)]
+pub fn all_session_ids() -> impl Iterator<Item = SessionId> {
+    let mut cur: Option<Rc<str>> = None;
+    std::iter::from_fn(move || {
+        let (name, id, _) = with_state(|s| s.next_session(cur.as_deref()))?;
+        cur = Some(name);
+        Some(id)
+    })
+}
+
+/// The ID of a session (adapter for old code that has a session pointer).
+///
+/// # Safety
+/// `s` points to a live or closed session.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used when old code calls rewritten code by ID")
+)]
+pub unsafe fn session_id_of(s: *const session) -> SessionId {
+    // SAFETY: the caller gives a valid session.
+    SessionId(unsafe { (*s).id })
+}
+
+/// The ID of a window (adapter for old code that has a window pointer).
+///
+/// # Safety
+/// `w` points to a live or closed window.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used when old code calls rewritten code by ID")
+)]
+pub unsafe fn window_id_of(w: *const window) -> WindowId {
+    // SAFETY: the caller gives a valid window.
+    WindowId(unsafe { (*w).id })
+}
+
+/// The ID of a pane (adapter for old code that has a pane pointer).
+///
+/// # Safety
+/// `wp` points to a live or closed pane.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used when old code calls rewritten code by ID")
+)]
+pub unsafe fn pane_id_of(wp: *const window_pane) -> PaneId {
+    // SAFETY: the caller gives a valid pane.
+    PaneId(unsafe { (*wp).id })
+}
+
+/// The ID of a client (adapter for old code that has a client pointer).
+///
+/// # Safety
+/// `c` points to a live or closed client.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used when old code calls rewritten code by ID")
+)]
+pub unsafe fn client_id_of(c: *const client) -> ClientId {
+    // SAFETY: the caller gives a valid client.
+    ClientId(unsafe { (*c).id })
+}
+
+/// The pointer of a live session, or null (adapter for old code that needs a pointer). It
+/// dereferences nothing.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "used when rewritten code calls old code with a pointer"
+    )
+)]
+pub fn session_ptr(id: SessionId) -> *mut session {
+    with_state(|st| st.sessions.find(id)).map_or(std::ptr::null_mut(), NonNull::as_ptr)
+}
+
+/// The pointer of a live or closed session, or null (adapter for old code that needs a pointer).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "used when rewritten code calls old code with a pointer"
+    )
+)]
+pub fn session_ptr_any(id: SessionId) -> *mut session {
+    with_state(|st| st.sessions.get(id)).map_or(std::ptr::null_mut(), NonNull::as_ptr)
+}
+
+/// The pointer of a live window, or null (adapter for old code that needs a pointer).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "used when rewritten code calls old code with a pointer"
+    )
+)]
+pub fn window_ptr(id: WindowId) -> *mut window {
+    with_state(|st| st.windows.find(id)).map_or(std::ptr::null_mut(), NonNull::as_ptr)
+}
+
+/// The pointer of a live or closed window, or null (adapter for old code that needs a pointer).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "used when rewritten code calls old code with a pointer"
+    )
+)]
+pub fn window_ptr_any(id: WindowId) -> *mut window {
+    with_state(|st| st.windows.get(id)).map_or(std::ptr::null_mut(), NonNull::as_ptr)
+}
+
+/// The pointer of a live pane, or null (adapter for old code that needs a pointer).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "used when rewritten code calls old code with a pointer"
+    )
+)]
+pub fn pane_ptr(id: PaneId) -> *mut window_pane {
+    with_state(|st| st.panes.find(id)).map_or(std::ptr::null_mut(), NonNull::as_ptr)
+}
+
+/// The pointer of a live or closed pane, or null (adapter for old code that needs a pointer).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "used when rewritten code calls old code with a pointer"
+    )
+)]
+pub fn pane_ptr_any(id: PaneId) -> *mut window_pane {
+    with_state(|st| st.panes.get(id)).map_or(std::ptr::null_mut(), NonNull::as_ptr)
 }
 
 /// True if `s` is a live session. One pass over the table in one borrow, in ID order. It compares
@@ -1456,5 +1831,275 @@ mod tests {
                 "remove t 3: Some(1)"
             ]
         );
+    }
+
+    #[test]
+    fn ids_round_trip_through_the_bits_of_a_pointer() {
+        assert_eq!(
+            id_from_bits::<SessionId>(id_bits(SessionId(0))),
+            SessionId(0)
+        );
+        assert!(id_bits(SessionId(0)).is_null());
+        assert_eq!(id_bits(PaneId(7)).addr(), 7);
+        assert_eq!(
+            id_from_bits::<WindowId>(id_bits(WindowId(u32::MAX))),
+            WindowId(u32::MAX)
+        );
+        assert_eq!(
+            id_from_bits::<ClientId>(id_bits(ClientId(u64::MAX))),
+            ClientId(u64::MAX)
+        );
+        assert_eq!(
+            id_from_bits::<WinlinkId>(id_bits(WinlinkId(1 << 40))),
+            WinlinkId(1 << 40)
+        );
+        assert_eq!(
+            id_from_bits::<LayoutCellId>(id_bits(LayoutCellId(9))),
+            LayoutCellId(9)
+        );
+        assert_eq!(
+            id_from_bits::<KeyTableId>(id_bits(KeyTableId(3))),
+            KeyTableId(3)
+        );
+        assert_eq!(
+            id_from_bits::<EventsSinkId>(id_bits(EventsSinkId(u64::MAX - 1))),
+            EventsSinkId(u64::MAX - 1)
+        );
+    }
+
+    /// A list that the test changes between two steps of the walk.
+    struct VecList<'a>(&'a RefCell<Vec<u32>>);
+
+    impl IdList for VecList<'_> {
+        type Id = u32;
+
+        fn first(&self) -> Option<u32> {
+            self.0.borrow().first().copied()
+        }
+
+        fn after(&self, id: u32) -> Option<u32> {
+            let v = self.0.borrow();
+            let i = v.iter().position(|&e| e == id)?;
+            v.get(i + 1).copied()
+        }
+
+        fn contains(&self, id: u32) -> bool {
+            self.0.borrow().contains(&id)
+        }
+    }
+
+    /// Walk the list and run `body` on each ID before the next step. `take(10)`: a broken walk
+    /// fails the test instead of looping for ever.
+    fn id_walk(list: &RefCell<Vec<u32>>, mut body: impl FnMut(u32)) -> Vec<u32> {
+        let mut out = Vec::new();
+        for id in IdWalk::new(VecList(list)).take(10) {
+            out.push(id);
+            body(id);
+        }
+        out
+    }
+
+    fn list_of(ids: &[u32]) -> RefCell<Vec<u32>> {
+        RefCell::new(ids.to_vec())
+    }
+
+    #[test]
+    fn id_walk_of_an_empty_list_gives_nothing() {
+        let list = list_of(&[]);
+        assert_eq!(id_walk(&list, |_| ()), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn id_walk_visits_all_entries_in_order() {
+        let list = list_of(&[3, 1, 2]);
+        assert_eq!(id_walk(&list, |_| ()), [3, 1, 2]);
+    }
+
+    #[test]
+    fn id_walk_survives_removal_of_the_current_entry() {
+        let list = list_of(&[1, 2, 3]);
+        let out = id_walk(&list, |id| list.borrow_mut().retain(|&e| e != id));
+        assert_eq!(out, [1, 2, 3]);
+        assert!(list.borrow().is_empty());
+    }
+
+    #[test]
+    fn id_walk_goes_on_after_the_current_entry_if_the_next_was_removed() {
+        let list = list_of(&[1, 2, 3, 4]);
+        let out = id_walk(&list, |id| {
+            if id == 1 {
+                list.borrow_mut().retain(|&e| e != 2);
+            }
+        });
+        assert_eq!(out, [1, 3, 4]);
+    }
+
+    #[test]
+    fn id_walk_ends_if_the_current_and_the_next_entry_were_removed() {
+        let list = list_of(&[1, 2, 3]);
+        let out = id_walk(&list, |id| {
+            if id == 1 {
+                list.borrow_mut().retain(|&e| e > 2);
+            }
+        });
+        assert_eq!(out, [1]);
+    }
+
+    #[test]
+    fn id_walk_does_not_visit_an_entry_added_after_the_current_one() {
+        let list = list_of(&[1, 2]);
+        let out = id_walk(&list, |id| {
+            if id == 1 {
+                list.borrow_mut().insert(1, 9);
+            }
+        });
+        // The next entry was read before the body ran: 2. The new entry 9 is skipped.
+        assert_eq!(out, [1, 2]);
+        assert_eq!(*list.borrow(), [1, 9, 2]);
+    }
+
+    #[test]
+    fn id_walk_does_not_visit_an_entry_added_after_the_last_one() {
+        let list = list_of(&[1, 2]);
+        let out = id_walk(&list, |id| {
+            if id == 2 {
+                list.borrow_mut().push(9);
+            }
+        });
+        assert_eq!(out, [1, 2]);
+    }
+
+    #[test]
+    fn id_walk_stays_ended() {
+        let list = list_of(&[1]);
+        let mut walk = IdWalk::new(VecList(&list));
+        assert_eq!(walk.next(), Some(1));
+        assert_eq!(walk.next(), None);
+        list.borrow_mut().push(2);
+        assert_eq!(walk.next(), None);
+    }
+
+    #[test]
+    fn all_id_cursors_give_the_ids_of_the_all_cursors() {
+        // Never dereferenced: the address is only a place holder.
+        let at = |k: u32| (k as usize * 0x100) as *mut u8;
+        with_state(|s| {
+            for k in [1, 2, 3] {
+                insert_fake(&s.windows, WindowId(k), NonNull::new(at(k).cast()).unwrap());
+                insert_fake(&s.panes, PaneId(k), NonNull::new(at(k).cast()).unwrap());
+                insert_fake(&s.clients, ClientId(u64::from(k)), client_at(u64::from(k)));
+            }
+            s.windows.close(WindowId(2));
+            s.panes.close(PaneId(1));
+            s.clients.close(ClientId(3));
+        });
+        assert_eq!(
+            all_window_ids().collect::<Vec<_>>(),
+            [WindowId(1), WindowId(3)]
+        );
+        assert_eq!(all_pane_ids().collect::<Vec<_>>(), [PaneId(2), PaneId(3)]);
+        assert_eq!(
+            all_client_ids().collect::<Vec<_>>(),
+            [ClientId(1), ClientId(2)]
+        );
+        // A step reads the table again: the body can close the next entry.
+        let mut seen = Vec::new();
+        for id in all_window_ids().take(5) {
+            seen.push(id);
+            with_state(|s| {
+                s.windows.close(WindowId(3));
+            });
+        }
+        assert_eq!(seen, [WindowId(1)]);
+        with_state(|s| {
+            for k in 1..=3 {
+                s.windows.remove_raw(WindowId(k));
+                s.panes.remove_raw(PaneId(k));
+                s.clients.remove_raw(ClientId(u64::from(k)));
+            }
+        });
+    }
+
+    #[test]
+    fn all_session_ids_gives_name_order() {
+        for (id, name) in [(1, "b"), (2, "a"), (3, "c")] {
+            insert_fake_session(SessionId(id), name, session_at(id));
+        }
+        close_session(SessionId(3), "c");
+        assert_eq!(
+            all_session_ids().collect::<Vec<_>>(),
+            [SessionId(2), SessionId(1)]
+        );
+        for (id, name) in [(1, "b"), (2, "a")] {
+            close_session(SessionId(id), name);
+        }
+        for id in 1..=3 {
+            remove_fake_session(SessionId(id));
+        }
+    }
+
+    #[test]
+    fn pointer_adapters_find_live_and_closed_objects() {
+        with_state(|s| {
+            insert_fake(
+                &s.windows,
+                WindowId(5),
+                NonNull::new(0x500 as *mut window).unwrap(),
+            );
+            insert_fake(
+                &s.panes,
+                PaneId(5),
+                NonNull::new(0x500 as *mut window_pane).unwrap(),
+            );
+        });
+        insert_fake_session(SessionId(5), "five", session_at(5));
+        assert_eq!(window_ptr(WindowId(5)) as usize, 0x500);
+        assert_eq!(pane_ptr(PaneId(5)) as usize, 0x500);
+        assert_eq!(session_ptr(SessionId(5)), session_at(5).as_ptr());
+        assert!(window_ptr(WindowId(6)).is_null());
+        with_state(|s| {
+            s.windows.close(WindowId(5));
+            s.panes.close(PaneId(5));
+        });
+        close_session(SessionId(5), "five");
+        assert!(window_ptr(WindowId(5)).is_null());
+        assert!(pane_ptr(PaneId(5)).is_null());
+        assert!(session_ptr(SessionId(5)).is_null());
+        assert_eq!(window_ptr_any(WindowId(5)) as usize, 0x500);
+        assert_eq!(pane_ptr_any(PaneId(5)) as usize, 0x500);
+        assert_eq!(session_ptr_any(SessionId(5)), session_at(5).as_ptr());
+        assert!(window_ptr_any(WindowId(6)).is_null());
+        with_state(|s| {
+            s.windows.remove_raw(WindowId(5));
+            s.panes.remove_raw(PaneId(5));
+        });
+        remove_fake_session(SessionId(5));
+        assert!(session_ptr_any(SessionId(5)).is_null());
+    }
+
+    #[test]
+    fn id_of_adapters_read_the_id_of_the_object() {
+        // SAFETY: all zero bytes are a valid window and pane.
+        let (mut w, mut wp) = unsafe {
+            (
+                crate::xcalloc_box::<window>(),
+                crate::xcalloc_box::<window_pane>(),
+            )
+        };
+        w.id = 11;
+        wp.id = 12;
+        // A session and a client have fields that are not valid as zero bytes (a name, a
+        // Box), so the test writes only the ID, through the pointer.
+        let mut s = Box::<session>::new_zeroed();
+        let mut c = Box::<client>::new_zeroed();
+        // SAFETY: the pointers are valid for a write of the ID and nothing reads the rest.
+        unsafe {
+            (&raw mut (*s.as_mut_ptr()).id).write(13);
+            (&raw mut (*c.as_mut_ptr()).id).write(14);
+            assert_eq!(window_id_of(&*w), WindowId(11));
+            assert_eq!(pane_id_of(&*wp), PaneId(12));
+            assert_eq!(session_id_of(s.as_ptr()), SessionId(13));
+            assert_eq!(client_id_of(c.as_ptr()), ClientId(14));
+        }
     }
 }

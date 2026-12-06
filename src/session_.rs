@@ -18,31 +18,29 @@ pub static NEXT_SESSION_ID: AtomicU32 = AtomicU32::new(0);
 
 /// True if `s` is a live session. It compares pointers and never reads `*s`: the memory can be
 /// freed already.
-pub unsafe fn session_alive(s: *mut session) -> bool {
+pub fn session_alive(s: *mut session) -> bool {
     session_is_live(s)
 }
 
 /// Find session by name.
-pub unsafe fn session_find(name: &str) -> *mut session {
+pub fn session_find(name: &str) -> *mut session {
     find_session_by_name(name).map_or(null_mut(), NonNull::as_ptr)
 }
 
 /// Find session by id parsed from a string.
-pub unsafe fn session_find_by_id_str(s: &str) -> *mut session {
-    unsafe {
-        if !s.starts_with('$') {
-            return null_mut();
-        }
-
-        let Ok(id) = strtonum_(&s[1..], 0, u32::MAX) else {
-            return null_mut();
-        };
-        transmute_ptr(session_find_by_id(id))
+pub fn session_find_by_id_str(s: &str) -> *mut session {
+    if !s.starts_with('$') {
+        return null_mut();
     }
+
+    let Ok(id) = strtonum_(&s[1..], 0, u32::MAX) else {
+        return null_mut();
+    };
+    session_find_by_id(id).map_or(null_mut(), NonNull::as_ptr)
 }
 
 /// Find session by id.
-pub unsafe fn session_find_by_id(id: u32) -> Option<NonNull<session>> {
+pub fn session_find_by_id(id: u32) -> Option<NonNull<session>> {
     with_state(|st| st.sessions.find(SessionId(id)))
 }
 
@@ -557,7 +555,7 @@ pub unsafe fn session_group_contains(target: *mut session) -> *mut session_group
 }
 
 /// Find session group by name.
-pub unsafe fn session_group_find(name: &str) -> *mut session_group {
+pub fn session_group_find(name: &str) -> *mut session_group {
     find_session_group(name).map_or(null_mut(), NonNull::as_ptr)
 }
 
