@@ -97,6 +97,7 @@ cfg_pub_mods! {
     mod proc;
     mod prompt_;
     mod prompt_history;
+    mod rb_index;
     mod regsub;
     mod resize;
     mod screen_;

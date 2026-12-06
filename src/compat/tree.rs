@@ -775,6 +775,124 @@ mod tests {
         }
     }
 
+    /// The tree below `n` in pre-order, as (key, is red).
+    unsafe fn shape(n: *mut node, out: &mut Vec<(u32, bool)>) {
+        unsafe {
+            if n.is_null() {
+                return;
+            }
+            out.push(((*n).key, rb_color::<node, ()>(n) == rb_color::RB_RED));
+            shape(rb_left::<node, ()>(n), out);
+            shape(rb_right::<node, ()>(n), out);
+        }
+    }
+
+    /// `RbIndex` has the tree of this file after the same inserts and removes: the same root, the
+    /// same order and the same colours at each node, after each step. The order of the windows
+    /// that tmux removes one by one from the root of a tree follows the shape of the tree.
+    #[test]
+    fn rb_index_has_the_shape_of_the_c_tree_after_each_step() {
+        use crate::rb_index::RbIndex;
+
+        // Few keys, so that a key is often in the tree and nodes with two children are removed.
+        const KEYS: u32 = 40;
+        for seed in 1..=24u32 {
+            let mut x = seed;
+            let mut next = move || {
+                x = x.wrapping_mul(1103515245).wrapping_add(12345);
+                x >> 8
+            };
+            let nodes: Vec<*mut node> = (0..KEYS)
+                .map(|key| {
+                    Box::into_raw(Box::new(node {
+                        key,
+                        entry: rb_entry::default(),
+                    }))
+                })
+                .collect();
+            unsafe {
+                let mut head = rb_head::<node>::rb_init();
+                let mut idx = RbIndex::<u32, u32>::new();
+                let mut live: Vec<u32> = Vec::new();
+                for step in 0..1500 {
+                    let key = next() % KEYS;
+                    // The tree grows for 100 steps, then shrinks for 100 steps.
+                    let insert = if (step / 100) % 2 == 0 {
+                        next() % 4 != 0
+                    } else {
+                        next() % 4 == 0
+                    };
+                    let present = live.binary_search(&key).is_ok();
+                    if insert {
+                        let c = rb_insert::<node, ()>(&raw mut head, nodes[key as usize]);
+                        let r = idx.insert(key, key * 2);
+                        assert_eq!(c.is_null(), r.is_none(), "insert {key}, step {step}");
+                        if !present {
+                            live.insert(live.binary_search(&key).unwrap_err(), key);
+                        }
+                    } else if present {
+                        rb_remove::<node, ()>(&raw mut head, nodes[key as usize]);
+                        assert_eq!(idx.remove(&key), Some(key * 2), "remove {key}");
+                        live.remove(live.binary_search(&key).unwrap());
+                    } else {
+                        assert_eq!(idx.remove(&key), None, "remove {key}, not there");
+                    }
+
+                    let what = format!("seed {seed}, step {step}, key {key}");
+                    let want: Vec<(u32, u32)> = rb_foreach::<node, ()>(&raw mut head)
+                        .map(|n| ((*n.as_ptr()).key, (*n.as_ptr()).key * 2))
+                        .collect();
+                    assert_eq!(idx.iter().collect::<Vec<_>>(), want, "order, {what}");
+                    assert_eq!(idx.len(), live.len(), "len, {what}");
+                    let root = rb_root(&raw mut head);
+                    assert_eq!(
+                        idx.root().map(|e| e.0),
+                        (!root.is_null()).then(|| (*root).key),
+                        "root, {what}"
+                    );
+                    let mut want_shape = Vec::new();
+                    shape(root, &mut want_shape);
+                    assert_eq!(idx.shape(), want_shape, "shape, {what}");
+                    idx.check();
+
+                    // The lookups agree with the sorted keys.
+                    let after = live.partition_point(|&k| k <= key);
+                    assert_eq!(
+                        idx.next(&key).map(|e| e.0),
+                        live.get(after).copied(),
+                        "next, {what}"
+                    );
+                    let before = live.partition_point(|&k| k < key);
+                    assert_eq!(
+                        idx.prev(&key).map(|e| e.0),
+                        before.checked_sub(1).map(|i| live[i]),
+                        "prev, {what}"
+                    );
+                    assert_eq!(
+                        idx.get(&key),
+                        live.binary_search(&key).is_ok().then_some(key * 2),
+                        "get, {what}"
+                    );
+                    assert_eq!(idx.first().map(|e| e.0), live.first().copied());
+                    assert_eq!(idx.last().map(|e| e.0), live.last().copied());
+                }
+                // Remove the rest from the root, as `session_destroy` does.
+                while !rb_root(&raw mut head).is_null() {
+                    let root = rb_root(&raw mut head);
+                    let key = (*root).key;
+                    assert_eq!(idx.root().map(|e| e.0), Some(key));
+                    rb_remove::<node, ()>(&raw mut head, root);
+                    assert_eq!(idx.remove(&key), Some(key * 2));
+                    idx.check();
+                }
+                assert!(idx.is_empty());
+                for n in nodes {
+                    drop(Box::from_raw(n));
+                }
+            }
+        }
+    }
+
     #[test]
     fn insert_remove_keeps_red_black_rules() {
         const N: u32 = 300;
