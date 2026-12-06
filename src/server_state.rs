@@ -1138,8 +1138,10 @@ fn add_session_group(name: Rc<str>, p: NonNull<session_group>) {
 }
 
 /// Take a session group out of the map and give it back: the caller drops it where C frees it,
-/// with the name the group was inserted under.
+/// with the name the group was inserted under. Every build panics while any `with` or `with_mut`
+/// scope runs, as a scope can hold a reference to the group.
 pub fn remove_session_group(name: &str) -> Option<Box<session_group>> {
+    assert_no_scope("remove_session_group");
     let p = with_state(|st| st.session_groups.borrow_mut().remove(name))?;
     // SAFETY: the map holds only pointers of `Box::into_raw` from `insert_session_group`, and
     // the entry is gone, so the caller gets the only owner.
@@ -1181,14 +1183,17 @@ pub fn with_session_group_mut<R>(name: &str, f: impl FnOnce(&mut session_group) 
     })
 }
 
-/// The name of the session group that has this session, if any.
+/// The name of the session group that has this session, if any. It reads the groups as
+/// `with_session_group` does: every build panics while a `with_session_group_mut` runs.
 pub fn session_group_name_of(s: SessionId) -> Option<Rc<str>> {
     with_state(|st| {
+        let _guard = scope_guard(&st.session_groups_borrows, false);
         st.session_groups
             .borrow()
             .iter()
             // SAFETY: the map holds only valid groups (see `with_session_group`), and nothing
-            // changes the map while this walk runs.
+            // changes the map while this walk runs. The guard rejects a
+            // `with_session_group_mut` while these shared references live.
             .find(|(_, p)| unsafe { p.as_ref() }.sessions.contains(&s))
             .map(|(name, _)| Rc::clone(name))
     })
@@ -1643,6 +1648,28 @@ mod tests {
             assert!(remove_fake_group(name).is_some());
         }
         assert_eq!(group_ids(), Vec::<usize>::new());
+    }
+
+    #[test]
+    #[should_panic(expected = "with: table borrowed by with_mut")]
+    fn group_of_a_session_inside_with_session_group_mut_panics() {
+        insert_session_group(Box::new(session_group {
+            name: "g".into(),
+            sessions: vec![SessionId(1)],
+        }));
+        // A shared reference to the group while a mutable one lives would be two references.
+        with_session_group_mut("g", |_| session_group_name_of(SessionId(1)));
+    }
+
+    #[test]
+    #[should_panic(expected = "remove_session_group: a with or with_mut is active")]
+    fn remove_session_group_inside_with_session_group_panics() {
+        insert_session_group(Box::new(session_group {
+            name: "g".into(),
+            sessions: Vec::new(),
+        }));
+        // The drop would free the group while the scope holds a reference to it.
+        with_session_group("g", |_| drop(remove_session_group("g")));
     }
 
     #[test]
