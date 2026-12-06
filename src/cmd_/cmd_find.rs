@@ -11,11 +11,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::compat::{
-    queue::tailq_first,
-    strlcat,
-    tree::{rb_foreach, rb_foreach_const, rb_max, rb_min},
-};
+use crate::compat::{queue::tailq_first, strlcat};
 use crate::libc::strcmp;
 use crate::*;
 
@@ -218,7 +214,7 @@ pub unsafe fn cmd_find_best_winlink_with_window(fs: *mut cmd_find_state) -> i32 
         if !(*(*fs).s).curw.is_null() && (*(*(*fs).s).curw).window == (*fs).w {
             wl = (*(*fs).s).curw;
         } else {
-            for wl_loop in rb_foreach(&raw mut (*(*fs).s).windows).map(NonNull::as_ptr) {
+            for wl_loop in session_winlinks((*fs).s).map(NonNull::as_ptr) {
                 if (*wl_loop).window == (*fs).w {
                     wl = wl_loop;
                     break;
@@ -428,7 +424,7 @@ pub unsafe fn cmd_find_get_window_with_session(fs: *mut cmd_find_state, window: 
                     return 0;
                 }
                 "^" => {
-                    (*fs).wl = rb_min(&raw mut (*(*fs).s).windows);
+                    (*fs).wl = session_winlink_first((*fs).s);
                     if (*fs).wl.is_null() {
                         return -1;
                     }
@@ -437,7 +433,7 @@ pub unsafe fn cmd_find_get_window_with_session(fs: *mut cmd_find_state, window: 
                     return 0;
                 }
                 "$" => {
-                    (*fs).wl = rb_max(&raw mut (*(*fs).s).windows);
+                    (*fs).wl = session_winlink_last((*fs).s);
                     if (*fs).wl.is_null() {
                         return -1;
                     }
@@ -473,7 +469,7 @@ pub unsafe fn cmd_find_get_window_with_session(fs: *mut cmd_find_state, window: 
         }
 
         (*fs).wl = null_mut();
-        for wl in rb_foreach(&raw mut (*(*fs).s).windows).map(NonNull::as_ptr) {
+        for wl in session_winlinks((*fs).s).map(NonNull::as_ptr) {
             if streq_((*(*wl).window).name, window) {
                 if !(*fs).wl.is_null() {
                     return -1;
@@ -494,7 +490,7 @@ pub unsafe fn cmd_find_get_window_with_session(fs: *mut cmd_find_state, window: 
         let window_c = CString::new(window).unwrap();
 
         (*fs).wl = null_mut();
-        for wl in rb_foreach(&raw mut (*(*fs).s).windows).map(NonNull::as_ptr) {
+        for wl in session_winlinks((*fs).s).map(NonNull::as_ptr) {
             #[expect(clippy::disallowed_methods)]
             if libc::strncmp(window.as_ptr().cast(), (*(*wl).window).name, window.len()) == 0 {
                 if !(*fs).wl.is_null() {
@@ -511,7 +507,7 @@ pub unsafe fn cmd_find_get_window_with_session(fs: *mut cmd_find_state, window: 
         }
 
         (*fs).wl = null_mut();
-        for wl in rb_foreach(&raw mut (*(*fs).s).windows).map(NonNull::as_ptr) {
+        for wl in session_winlinks((*fs).s).map(NonNull::as_ptr) {
             if libc::fnmatch(window_c.as_ptr().cast(), (*(*wl).window).name, 0) == 0 {
                 if !(*fs).wl.is_null() {
                     return -1;
@@ -698,7 +694,7 @@ pub unsafe fn cmd_find_valid_state(fs: *const cmd_find_state) -> bool {
             return false;
         }
 
-        if !rb_foreach_const(&raw const (*(*fs).s).windows)
+        if !session_winlinks((*fs).s)
             .any(|wl| (*wl.as_ptr()).window == (*fs).w && wl.as_ptr() == (*fs).wl)
         {
             return false;

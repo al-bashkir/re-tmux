@@ -44,6 +44,48 @@ pub fn session_find_by_id(id: u32) -> Option<NonNull<session>> {
     with_state(|st| st.sessions.find(SessionId(id)))
 }
 
+/// The winlinks of a session in index order (adapter for the old loops over `s.windows`). The
+/// walk has the next winlink before the body of a loop runs, so the body can remove the current
+/// winlink.
+///
+/// # Safety
+/// `s` points to a live or closed session, and it stays valid while the walk runs.
+pub unsafe fn session_winlinks(s: *const session) -> impl Iterator<Item = NonNull<winlink>> {
+    // SAFETY: the caller gives a valid session.
+    unsafe { rb_foreach_const(&raw const (*s).windows) }
+}
+
+/// The first winlink of a session in index order, or null if it has none (adapter for the old
+/// code that reads `s.windows`).
+///
+/// # Safety
+/// `s` points to a live or closed session.
+pub unsafe fn session_winlink_first(s: *const session) -> *mut winlink {
+    // SAFETY: the caller gives a valid session.
+    // The walk only reads the tree.
+    unsafe { rb_min(&raw mut (*s.cast_mut()).windows) }
+}
+
+/// The last winlink of a session in index order, or null if it has none (adapter for the old
+/// code that reads `s.windows`).
+///
+/// # Safety
+/// `s` points to a live or closed session.
+pub unsafe fn session_winlink_last(s: *const session) -> *mut winlink {
+    // SAFETY: the caller gives a valid session.
+    // The walk only reads the tree.
+    unsafe { rb_max(&raw mut (*s.cast_mut()).windows) }
+}
+
+/// True if a session has no winlink (adapter for the old code that reads `s.windows`).
+///
+/// # Safety
+/// `s` points to a live or closed session.
+pub unsafe fn session_winlinks_empty(s: *const session) -> bool {
+    // SAFETY: the caller gives a valid session.
+    unsafe { rb_empty(&raw const (*s).windows) }
+}
+
 impl session {
     unsafe fn create(
         prefix: *const u8,
@@ -241,7 +283,7 @@ pub unsafe fn session_destroy(s: *mut session, notify: i32, from: *const u8) {
         while !tailq_empty(&raw mut (*s).lastw) {
             winlink_stack_remove(&raw mut (*s).lastw, tailq_first(&raw mut (*s).lastw));
         }
-        while !rb_empty(&raw mut (*s).windows) {
+        while !session_winlinks_empty(s) {
             let wl = rb_root(&raw mut (*s).windows);
             events_fire_winlink("window-unlinked", wl);
             winlink_remove(&raw mut (*s).windows, wl);
@@ -376,7 +418,7 @@ pub unsafe fn session_attach(
 /// must destroy the session.
 pub unsafe fn session_detach(s: *mut session, wl: *mut winlink) -> i32 {
     unsafe {
-        if rb_min(&raw mut (*s).windows) == wl && rb_max(&raw mut (*s).windows) == wl {
+        if session_winlink_first(s) == wl && session_winlink_last(s) == wl {
             return 1;
         }
 
@@ -438,7 +480,7 @@ pub unsafe fn session_next(s: *mut session, alert: bool) -> i32 {
             wl = session_next_alert(wl);
         }
         if wl.is_null() {
-            wl = rb_min(&raw mut (*s).windows);
+            wl = session_winlink_first(s);
             if alert
                 && ({
                     (wl = session_next_alert(wl));
@@ -476,7 +518,7 @@ pub unsafe fn session_previous(s: *mut session, alert: bool) -> i32 {
             wl = session_previous_alert(wl);
         }
         if wl.is_null() {
-            wl = rb_max(&raw mut (*s).windows);
+            wl = session_winlink_last(s);
             if alert
                 && ({
                     (wl = session_previous_alert(wl));
@@ -705,7 +747,7 @@ pub unsafe fn session_group_synchronize1(target: *mut session, s: *mut session) 
     unsafe {
         // Don't do anything if the session is empty (it'll be destroyed).
         let ww: *mut winlinks = &raw mut (*target).windows;
-        if rb_empty(ww) {
+        if session_winlinks_empty(target) {
             return;
         }
 
@@ -723,7 +765,7 @@ pub unsafe fn session_group_synchronize1(target: *mut session, s: *mut session) 
         rb_init(&raw mut (*s).windows);
 
         // Link all the windows from the target.
-        for wl in rb_foreach(ww).map(std::ptr::NonNull::as_ptr) {
+        for wl in session_winlinks(target).map(NonNull::as_ptr) {
             let wl2 = winlink_add(&raw mut (*s).windows, (*wl).idx);
             (*wl2).session = s;
             winlink_set_window(wl2, (*wl).window);
@@ -738,7 +780,7 @@ pub unsafe fn session_group_synchronize1(target: *mut session, s: *mut session) 
             (*s).curw = winlink_find_by_index(&raw mut (*s).windows, (*(*target).curw).idx);
         }
         if (*s).curw.is_null() {
-            (*s).curw = rb_min(&raw mut (*s).windows);
+            (*s).curw = session_winlink_first(s);
         }
 
         // Fix up the last window stack.
@@ -842,7 +884,7 @@ pub unsafe fn session_update_history(s: *mut session) {
     unsafe {
         let limit = options_get_number_((*s).options_ptr(), "history-limit") as u32;
 
-        for wl in rb_foreach(&raw mut (*s).windows).map(std::ptr::NonNull::as_ptr) {
+        for wl in session_winlinks(s).map(std::ptr::NonNull::as_ptr) {
             for wp in tailq_foreach::<_, discr_entry>(&raw mut (*(*wl).window).panes)
                 .map(std::ptr::NonNull::as_ptr)
             {
@@ -873,7 +915,7 @@ pub unsafe fn session_theme_changed(s: *mut session) {
             return;
         }
 
-        for wl in rb_foreach(&raw mut (*s).windows).map(std::ptr::NonNull::as_ptr) {
+        for wl in session_winlinks(s).map(std::ptr::NonNull::as_ptr) {
             for wp in tailq_foreach::<_, discr_entry>(&raw mut (*(*wl).window).panes)
                 .map(std::ptr::NonNull::as_ptr)
             {

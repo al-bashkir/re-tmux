@@ -12,7 +12,6 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use super::cmd_kill_pane::cmd_kill_filter;
-use crate::compat::tree::rb_foreach;
 use crate::*;
 
 pub static CMD_KILL_SESSION_ENTRY: cmd_entry = cmd_entry {
@@ -46,7 +45,7 @@ unsafe fn cmd_kill_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         }
 
         if args_has(args, 'C') {
-            for wl in rb_foreach(&raw mut (*s).windows).map(NonNull::as_ptr) {
+            for wl in session_winlinks(s).map(NonNull::as_ptr) {
                 (*(*wl).window).flags &= !WINDOW_ALERTFLAGS;
                 (*wl).flags &= !WINLINK_ALERTFLAGS;
             }

@@ -456,7 +456,7 @@ unsafe fn monitor_check_all_panes(ms: *mut monitor_set) {
         if (*ms).generation == 0 {
             (*ms).generation = 1;
         }
-        for wl in rb_foreach(&raw mut (*s).windows).map(NonNull::as_ptr) {
+        for wl in session_winlinks(s).map(NonNull::as_ptr) {
             for wp in
                 tailq_foreach::<_, discr_entry>(&raw mut (*(*wl).window).panes).map(NonNull::as_ptr)
             {
@@ -491,7 +491,7 @@ unsafe fn monitor_check_all_windows(ms: *mut monitor_set) {
         if (*ms).generation == 0 {
             (*ms).generation = 1;
         }
-        for wl in rb_foreach(&raw mut (*s).windows).map(NonNull::as_ptr) {
+        for wl in session_winlinks(s).map(NonNull::as_ptr) {
             let ft = monitor_create_formats(c, s, wl, null_mut());
             for me in rb_foreach(&raw mut (*ms).items).map(NonNull::as_ptr) {
                 if (*me).type_ != monitor_type::MONITOR_ALL_WINDOWS {

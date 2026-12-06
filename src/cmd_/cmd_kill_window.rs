@@ -13,7 +13,6 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 use super::cmd_kill_pane::cmd_kill_filter;
-use crate::compat::tree::{rb_foreach, rb_next, rb_prev};
 use crate::*;
 
 pub static CMD_KILL_WINDOW_ENTRY: cmd_entry = cmd_entry {
@@ -94,14 +93,14 @@ unsafe fn cmd_kill_window_all(item: *mut cmdq_item, filter: *const u8) -> cmd_re
         let mut found;
         let mut kill_current = false;
 
-        if rb_prev(wl).is_null() && rb_next(wl).is_null() {
+        if winlink_previous(wl).is_null() && winlink_next(wl).is_null() {
             return cmd_retval::CMD_RETURN_NORMAL;
         }
 
         // Kill all windows except the current one.
         loop {
             found = 0;
-            for loop_ in rb_foreach(&raw mut (*s).windows).map(NonNull::as_ptr) {
+            for loop_ in session_winlinks(s).map(NonNull::as_ptr) {
                 if (*loop_).window != (*wl).window
                     && cmd_kill_filter(item, s, loop_, null_mut(), filter)
                 {
@@ -119,7 +118,7 @@ unsafe fn cmd_kill_window_all(item: *mut cmdq_item, filter: *const u8) -> cmd_re
         // If the current window appears in the session more than once, kill it as well if it
         // matches the filter.
         found = 0;
-        for loop_ in rb_foreach(&raw mut (*s).windows).map(NonNull::as_ptr) {
+        for loop_ in session_winlinks(s).map(NonNull::as_ptr) {
             if (*loop_).window == (*wl).window {
                 found += 1;
                 if cmd_kill_filter(item, s, loop_, null_mut(), filter) {

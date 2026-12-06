@@ -608,7 +608,7 @@ pub unsafe fn format_cb_session_alert(ft: *mut format_tree) -> format_table_type
         // One character for each kind of alert, once.
         let mut alerted = winlink_flags::empty();
         let mut alerts = String::new();
-        for wl in rb_foreach(&raw mut (*s).windows).map(NonNull::as_ptr) {
+        for wl in session_winlinks(s).map(NonNull::as_ptr) {
             for (flag, ch) in [
                 (winlink_flags::WINLINK_ACTIVITY, '#'),
                 (winlink_flags::WINLINK_BELL, '!'),
@@ -640,7 +640,7 @@ pub unsafe fn format_cb_session_alerts(ft: *mut format_tree) -> format_table_typ
         }
 
         *alerts = b'\0';
-        for wl in rb_foreach(&raw mut (*s).windows).map(NonNull::as_ptr) {
+        for wl in session_winlinks(s).map(NonNull::as_ptr) {
             if !(*wl).flags.intersects(WINLINK_ALERTFLAGS) {
                 continue;
             }
@@ -2950,7 +2950,7 @@ unsafe fn format_session_alert_flag(
         if (*ft).s.is_null() {
             return format_table_type::None;
         }
-        if rb_foreach(&raw mut (*(*ft).s).windows).any(|wl| (*wl.as_ptr()).flags.intersects(flag)) {
+        if session_winlinks((*ft).s).any(|wl| (*wl.as_ptr()).flags.intersects(flag)) {
             return "1".into();
         }
         "0".into()
@@ -3163,7 +3163,7 @@ pub unsafe fn format_cb_active_window_index(ft: *mut format_tree) -> format_tabl
 pub unsafe fn format_cb_last_window_index(ft: *mut format_tree) -> format_table_type {
     unsafe {
         if !(*ft).s.is_null() {
-            let wl = rb_max(&raw mut (*(*ft).s).windows);
+            let wl = session_winlink_last((*ft).s);
             return format!("{}", (*wl).idx).into();
         }
         format_table_type::None
@@ -3253,7 +3253,7 @@ pub unsafe fn format_cb_window_cell_width(ft: *mut format_tree) -> format_table_
 pub unsafe fn format_cb_window_end_flag(ft: *mut format_tree) -> format_table_type {
     unsafe {
         if !(*ft).wl.is_null() {
-            if (*ft).wl == rb_max(&raw mut (*(*(*ft).wl).session).windows) {
+            if (*ft).wl == session_winlink_last((*(*ft).wl).session) {
                 return "1".into();
             }
             return "0".into();
@@ -3332,7 +3332,7 @@ pub unsafe fn format_cb_window_linked(ft: *mut format_tree) -> format_table_type
             // Do not use the window reference count: it is also held by notifications.
             let mut found = false;
             for s in all_sessions().map(NonNull::as_ptr) {
-                for wl in rb_foreach(&raw mut (*s).windows).map(NonNull::as_ptr) {
+                for wl in session_winlinks(s).map(NonNull::as_ptr) {
                     if (*wl).window == (*(*ft).wl).window {
                         if found {
                             return "1".into();
@@ -3476,7 +3476,7 @@ pub unsafe fn format_cb_window_silence_flag(ft: *mut format_tree) -> format_tabl
 pub unsafe fn format_cb_window_start_flag(ft: *mut format_tree) -> format_table_type {
     unsafe {
         if !(*ft).wl.is_null() {
-            if (*ft).wl == rb_min(&raw mut (*(*(*ft).wl).session).windows) {
+            if (*ft).wl == session_winlink_first((*(*ft).wl).session) {
                 return "1".into();
             }
             return "0".into();
@@ -5231,7 +5231,7 @@ pub unsafe fn format_window_name(es: *mut format_expand_state, fmt: *const u8) -
         }
 
         let name = format_expand1(es, fmt);
-        for wl in rb_foreach(&raw mut (*(*ft).s).windows).map(NonNull::as_ptr) {
+        for wl in session_winlinks((*ft).s).map(NonNull::as_ptr) {
             if strcmp((*(*wl).window).name, name) == 0 {
                 free_(name);
                 return xstrdup(c!("1")).as_ptr();

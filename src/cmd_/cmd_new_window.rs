@@ -11,7 +11,6 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::compat::tree::rb_foreach;
 use crate::*;
 
 const NEW_WINDOW_TEMPLATE: *const u8 = c!("#{session_name}:#{window_index}.#{pane_index}");
@@ -76,7 +75,7 @@ unsafe fn cmd_new_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retv
                 new_wl = winlink_find_by_index(&raw mut (*s).windows, idx);
             } else if !wname.is_null() {
                 // The name is expanded already (C expands it a second time here).
-                for wl in rb_foreach(&raw mut (*s).windows).map(NonNull::as_ptr) {
+                for wl in session_winlinks(s).map(NonNull::as_ptr) {
                     if libc::strcmp((*(*wl).window).name, wname) != 0 {
                         continue;
                     }

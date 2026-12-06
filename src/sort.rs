@@ -454,7 +454,7 @@ pub unsafe fn sort_get_winlinks(sort_crit: &sort_criteria) -> Vec<*mut winlink> 
     // SAFETY: the live sessions, their winlinks and windows are valid.
     let l = unsafe {
         all_sessions()
-            .flat_map(|s| rb_foreach(&raw mut (*s.as_ptr()).windows))
+            .flat_map(|s| session_winlinks(s.as_ptr()))
             .map(|wl| winlink_key_of(wl.as_ptr()))
             .collect()
     };
@@ -468,7 +468,7 @@ pub unsafe fn sort_get_winlinks_session(
 ) -> Vec<*mut winlink> {
     // SAFETY: s, its winlinks and their windows are valid.
     let l = unsafe {
-        rb_foreach(&raw mut (*s).windows)
+        session_winlinks(s)
             .map(|wl| winlink_key_of(wl.as_ptr()))
             .collect()
     };
