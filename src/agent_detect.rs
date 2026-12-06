@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::{fs::File, io::Read};
 
 /// The program names of the known agents (herdr's list, and aider, goose, crush).
-const KNOWN_NAMES: &[&[u8]] = &[
+pub(crate) const KNOWN_NAMES: &[&[u8]] = &[
     b"pi",
     b"claude",
     b"claude-code",

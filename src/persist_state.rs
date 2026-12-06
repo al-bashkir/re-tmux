@@ -6,6 +6,8 @@
     expect(dead_code, reason = "the server code that uses this comes later")
 )]
 
+use crate::bar_plugin::sh_quote;
+
 /// The version of the file format that `encode` writes and `decode` reads.
 pub const STATE_VERSION: i64 = 1;
 
@@ -494,6 +496,217 @@ pub fn state_key(socket_path: &[u8]) -> Vec<u8> {
         .collect()
 }
 
+/// Is the program `name` in `list` (the words of `@persist-programs`, white space between)?
+pub fn program_listed(list: &[u8], name: &[u8]) -> bool {
+    !name.is_empty() && list.split(u8::is_ascii_whitespace).any(|word| word == name)
+}
+
+/// The line typed into the shell to start a program again: the saved `argv`, every word quoted.
+/// vi, vim and nvim take `-S Session.vim` when the pane's directory has that file
+/// (`has_session_vim`), and then no other word of the saved argv.
+pub fn program_command(argv: &[Vec<u8>], has_session_vim: bool) -> Vec<u8> {
+    let Some(first) = argv.first() else {
+        return Vec::new();
+    };
+    let base = first.rsplit(|&b| b == b'/').next().unwrap_or_default();
+    if has_session_vim && matches!(base, b"vi" | b"vim" | b"nvim") {
+        let mut line = sh_quote(first);
+        line.extend_from_slice(b" -S Session.vim");
+        return line;
+    }
+    let mut line = Vec::new();
+    for word in argv {
+        if !line.is_empty() {
+            line.push(b' ');
+        }
+        line.extend_from_slice(&sh_quote(word));
+    }
+    line
+}
+
+/// The agents that can be resumed: the names of one agent (the first is its main name, the
+/// others are aliases in `KNOWN_NAMES`), and the command, `{id}` for the session ID.
+pub(crate) const AGENT_COMMANDS: &[(&[&[u8]], &[u8])] = &[
+    (&[b"claude", b"claude-code"], b"claude --resume {id}"),
+    (&[b"codex"], b"codex resume {id}"),
+    (&[b"pi"], b"pi --session {id}"),
+    (
+        &[b"agy", b"antigravity", b"antigravity-cli"],
+        b"agy --conversation {id}",
+    ),
+    (&[b"omp"], b"omp --resume={id}"),
+    (&[b"cursor-agent", b"cursor"], b"cursor-agent --resume {id}"),
+    (&[b"grok", b"grok-build"], b"grok --resume {id}"),
+    (
+        &[b"copilot", b"github-copilot", b"ghcs"],
+        b"copilot --resume={id}",
+    ),
+    (&[b"devin", b"devin-cli"], b"devin --resume {id}"),
+    (&[b"droid"], b"droid --resume {id}"),
+    (&[b"kimi", b"kimi-code"], b"kimi --session {id}"),
+    (
+        &[b"qodercli", b"qoderclicn", b"qoder", b"qodercn"],
+        b"qodercli --resume {id}",
+    ),
+    (&[b"qwen", b"qwen-code"], b"qwen --resume {id}"),
+    (&[b"letta", b"letta-code"], b"letta --conversation {id}"),
+    (
+        &[b"opencode", b"opencode2", b"open-code"],
+        b"opencode --session {id}",
+    ),
+    (&[b"kilo", b"kilo-code"], b"kilo --session {id}"),
+    (&[b"hermes", b"hermes-agent"], b"hermes --resume {id}"),
+    (
+        &[b"mastracode", b"mastra-code"],
+        b"mastracode --thread {id}",
+    ),
+];
+
+/// The line that resumes agent `name` in its session `id`; None for an agent that is not in the
+/// table, and for an `id` that `valid_agent_id` refuses (the file can be edited by hand).
+pub fn agent_command(name: &[u8], id: &[u8]) -> Option<Vec<u8>> {
+    if !valid_agent_id(id) {
+        return None;
+    }
+    let (_, template) = AGENT_COMMANDS
+        .iter()
+        .find(|(names, _)| names.contains(&name))?;
+    Some(template_command(template, Some(id)))
+}
+
+/// An agent session ID, or a session file path: 1 to 256 bytes of `[A-Za-z0-9._:/=-]`.
+pub fn valid_agent_id(id: &[u8]) -> bool {
+    (1..=256).contains(&id.len())
+        && id
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b"._:/=-".contains(&b))
+}
+
+/// The command of `@persist-<name>-command`: each `{id}` in it becomes the quoted `id`. With
+/// no `id`, the template is returned as it is.
+pub fn template_command(template: &[u8], id: Option<&[u8]>) -> Vec<u8> {
+    let Some(id) = id else {
+        return template.to_vec();
+    };
+    let mut line = Vec::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(at) = rest.windows(4).position(|w| w == b"{id}") {
+        line.extend_from_slice(&rest[..at]);
+        line.extend_from_slice(&sh_quote(id));
+        rest = &rest[at + 4..];
+    }
+    line.extend_from_slice(rest);
+    line
+}
+
+/// The end of the escape sequence that starts at `text[0]` (an ESC), and whether it is a
+/// colour (SGR) sequence to keep.
+fn escape_len(text: &[u8]) -> (usize, bool) {
+    match text.get(1) {
+        None => (1, false),
+        Some(b'[') => {
+            let params = text[2..]
+                .iter()
+                .take_while(|b| (0x20..=0x3f).contains(*b))
+                .count();
+            let end = 2 + params;
+            match text.get(end) {
+                Some(b'm') => (
+                    end + 1,
+                    text[2..end]
+                        .iter()
+                        .all(|b| b.is_ascii_digit() || *b == b';' || *b == b':'),
+                ),
+                Some(b'@'..=b'~') => (end + 1, false),
+                // Not closed, or broken by a control: what was read is dropped.
+                _ => (end, false),
+            }
+        }
+        // A string up to BEL or ST. An ESC that is not ST starts a new sequence.
+        Some(b']' | b'P' | b'X' | b'^' | b'_') => {
+            let mut at = 2;
+            while let Some(&b) = text.get(at) {
+                match b {
+                    0x07 => return (at + 1, false),
+                    0x1b if text.get(at + 1) == Some(&b'\\') => return (at + 2, false),
+                    0x1b => return (at, false),
+                    _ => at += 1,
+                }
+            }
+            (at, false)
+        }
+        // ESC, intermediates, a final byte.
+        Some(_) => {
+            let mut at = 1;
+            while text.get(at).is_some_and(|b| (0x20..=0x2f).contains(b)) {
+                at += 1;
+            }
+            (text.len().min(at + 1), false)
+        }
+    }
+}
+
+/// The text of a saved screen as it may be replayed into a pane: text and SGR colours stay, every
+/// other escape sequence goes, and so does every control byte but `\n`, `\r` and `\t`. Bytes
+/// that are not UTF-8 and C1 characters go too. The file can be edited by hand, and a replay must
+/// not move the cursor, set a title or reach the clipboard.
+pub fn replay_filter(text: &[u8]) -> Vec<u8> {
+    let mut kept = Vec::with_capacity(text.len());
+    let mut at = 0;
+    while at < text.len() {
+        match text[at] {
+            0x1b => {
+                let (len, sgr) = escape_len(&text[at..]);
+                if sgr {
+                    kept.extend_from_slice(&text[at..at + len]);
+                }
+                at += len;
+            }
+            b @ (b'\n' | b'\r' | b'\t') => {
+                kept.push(b);
+                at += 1;
+            }
+            0..=0x1f | 0x7f => at += 1,
+            b => {
+                kept.push(b);
+                at += 1;
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(kept.len());
+    for chunk in kept.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            if !('\u{80}'..='\u{9f}').contains(&c) {
+                out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+            }
+        }
+    }
+    out
+}
+
+/// Milliseconds that a structural change must be old before it is written.
+pub const SETTLE_MS: u64 = 5000;
+/// Milliseconds between two saves that are only for changed screen text.
+pub const TEXT_MS: u64 = 60000;
+
+/// Is a save due at `now` (milliseconds)? `last_change` is the time of the newest change that
+/// the file does not have yet: it is written when it is `settle` old and no newer change came.
+/// With no such change, changed text (`text_dirty`) is written when `text_every` has passed since
+/// the last save.
+pub fn save_due(
+    now: u64,
+    last_change: Option<u64>,
+    last_save: u64,
+    text_dirty: bool,
+    settle: u64,
+    text_every: u64,
+) -> bool {
+    match last_change {
+        Some(at) => now.saturating_sub(at) >= settle,
+        None => text_dirty && now.saturating_sub(last_save) >= text_every,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -623,5 +836,175 @@ mod tests {
         );
         assert_eq!(state_key(b"/a/b c/test"), b"a_b_c_test");
         assert_ne!(state_key(b"/tmp/x/test"), state_key(b"/tmp/y/test"));
+    }
+
+    fn argv(words: &[&[u8]]) -> Vec<Vec<u8>> {
+        words.iter().map(|w| w.to_vec()).collect()
+    }
+
+    #[test]
+    fn programs_list() {
+        assert!(program_listed(b"vi vim nvim", b"nvim"));
+        assert!(program_listed(b"vi\tvim\n nvim ", b"vim"));
+        assert!(!program_listed(b"vi vim nvim", b"nvi"));
+        assert!(!program_listed(b"", b"nvim"));
+        assert!(!program_listed(b"vi", b""));
+    }
+
+    #[test]
+    fn vim_rules() {
+        assert_eq!(
+            program_command(&argv(&[b"nvim"]), true),
+            b"'nvim' -S Session.vim"
+        );
+        assert_eq!(
+            program_command(&argv(&[b"/usr/bin/vim", b"a.txt"]), true),
+            b"'/usr/bin/vim' -S Session.vim"
+        );
+        assert_eq!(
+            program_command(&argv(&[b"vi"]), true),
+            b"'vi' -S Session.vim"
+        );
+        assert_eq!(
+            program_command(&argv(&[b"nvim", b"a b.txt"]), false),
+            b"'nvim' 'a b.txt'"
+        );
+        assert_eq!(
+            program_command(&argv(&[b"less", b"it's"]), true),
+            b"'less' 'it'\\''s'"
+        );
+        assert_eq!(program_command(&[], true), b"");
+    }
+
+    #[test]
+    fn agent_table() {
+        assert_eq!(
+            agent_command(b"claude", b"abc"),
+            Some(b"claude --resume 'abc'".to_vec())
+        );
+        assert_eq!(
+            agent_command(b"claude-code", b"abc"),
+            agent_command(b"claude", b"abc")
+        );
+        assert_eq!(
+            agent_command(b"codex", b"abc"),
+            Some(b"codex resume 'abc'".to_vec())
+        );
+        assert_eq!(
+            agent_command(b"pi", b"/h/x.jsonl"),
+            Some(b"pi --session '/h/x.jsonl'".to_vec())
+        );
+        assert_eq!(
+            agent_command(b"omp", b"abc"),
+            Some(b"omp --resume='abc'".to_vec())
+        );
+        assert_eq!(
+            agent_command(b"opencode", b"abc"),
+            Some(b"opencode --session 'abc'".to_vec())
+        );
+        assert_eq!(
+            agent_command(b"ghcs", b"abc"),
+            Some(b"copilot --resume='abc'".to_vec())
+        );
+        assert_eq!(agent_command(b"aider", b"x"), None);
+        assert_eq!(agent_command(b"claude", b"a b"), None);
+    }
+
+    #[test]
+    fn agent_names_are_known() {
+        for (names, _) in AGENT_COMMANDS {
+            for name in *names {
+                assert!(
+                    crate::agent_detect::KNOWN_NAMES.contains(name),
+                    "{}",
+                    String::from_utf8_lossy(name)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn agent_ids() {
+        for ok in [
+            &b"0b1c-2d"[..],
+            b"/home/u/.pi/agent/sessions/x.jsonl",
+            b"a:b=c.d_e",
+        ] {
+            assert!(valid_agent_id(ok), "{ok:?}");
+        }
+        let long = vec![b'a'; 257];
+        for bad in [
+            &b""[..],
+            &long,
+            b"a b",
+            b"a;b",
+            b"$(x)",
+            b"`x`",
+            b"a'b",
+            b"a\nb",
+        ] {
+            assert!(!valid_agent_id(bad), "{bad:?}");
+        }
+        assert!(valid_agent_id(&long[..256]));
+    }
+
+    #[test]
+    fn templates() {
+        assert_eq!(
+            template_command(b"claude -r {id}", Some(b"x y")),
+            b"claude -r 'x y'"
+        );
+        assert_eq!(
+            template_command(b"a {id} b {id}", Some(b"it's")),
+            b"a 'it'\\''s' b 'it'\\''s'"
+        );
+        assert_eq!(template_command(b"nvim -S", None), b"nvim -S");
+        assert_eq!(template_command(b"nvim -S", Some(b"x")), b"nvim -S");
+        assert_eq!(template_command(b"run {id}", None), b"run {id}");
+    }
+
+    #[test]
+    fn replay() {
+        assert_eq!(
+            replay_filter(b"\x1b[1;31mred\x1b[0m\n"),
+            b"\x1b[1;31mred\x1b[0m\n"
+        );
+        assert_eq!(replay_filter(b"a\tb\r\nc"), b"a\tb\r\nc");
+        assert_eq!(replay_filter(b"a\x1b]52;c;ZXZpbA==\x07b"), b"ab");
+        assert_eq!(replay_filter(b"a\x1b]0;title\x1b\\b"), b"ab");
+        assert_eq!(replay_filter(b"a\x1b[2Jb\x1b[3;4Hc\x1b[?1049hd"), b"abcd");
+        assert_eq!(replay_filter(b"a\x1bPq#0;2;0;0;0\x1b\\b"), b"ab");
+        assert_eq!(replay_filter(b"a\x1b_x\x07b\x1b^y\x1b\\c"), b"abc");
+        assert_eq!(replay_filter(b"a\x1b7b\x1b(0c\x1bcd"), b"abcd");
+        assert_eq!(replay_filter(b"a\x07\x08\x00\x0b\x7fb"), b"ab");
+        // An escape that ends the text, and one that is not closed, leave nothing behind.
+        assert_eq!(replay_filter(b"a\x1b"), b"a");
+        assert_eq!(replay_filter(b"a\x1b]0;never ends"), b"a");
+        assert_eq!(replay_filter(b"a\x1b[1;3"), b"a");
+        // An SGR with a bad parameter byte, an escape inside an escape.
+        assert_eq!(replay_filter(b"a\x1b[1?mb"), b"ab");
+        assert_eq!(replay_filter(b"a\x1b[1\x1b[0mb"), b"a\x1b[0mb");
+        // UTF-8 stays; bytes that are not UTF-8 and C1 characters go.
+        assert_eq!(
+            replay_filter("a\u{e9}\u{4e2d}b".as_bytes()),
+            "a\u{e9}\u{4e2d}b".as_bytes()
+        );
+        assert_eq!(replay_filter(b"a\xffb\xc2\x9bc"), b"abc");
+    }
+
+    #[test]
+    fn save_rule() {
+        let (s, t) = (SETTLE_MS, TEXT_MS);
+        assert!(!save_due(4999, Some(0), 0, false, s, t));
+        assert!(save_due(5000, Some(0), 0, false, s, t));
+        // A newer change moves the time.
+        assert!(!save_due(5000, Some(1), 0, false, s, t));
+        // A pending change waits for its settle time, also when text is due.
+        assert!(!save_due(70_000, Some(69_999), 0, true, s, t));
+        assert!(!save_due(59_999, None, 0, true, s, t));
+        assert!(save_due(60_000, None, 0, true, s, t));
+        assert!(!save_due(999_999, None, 0, false, s, t));
+        // A clock that went back does not save.
+        assert!(!save_due(10, Some(20), 0, false, s, t));
     }
 }
