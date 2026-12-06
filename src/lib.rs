@@ -327,8 +327,6 @@ struct discr_all_entry;
 struct discr_centry;
 struct discr_entry;
 struct discr_pending_entry;
-struct discr_sentry;
-struct discr_zentry;
 
 /// Minimum and maximum layout cell size, NOT including border lines.
 const PANE_MINIMUM: u32 = 1;
@@ -1537,15 +1535,7 @@ struct window_pane {
 
     control_bg: i32,
     control_fg: i32,
-
-    /// link in list of all panes
-    entry: tailq_entry<window_pane>,
-    /// link in list of last visited
-    sentry: tailq_entry<window_pane>,
-    /// z-index link in list of all panes
-    zentry: tailq_entry<window_pane>,
 }
-type window_panes = tailq_head<window_pane>;
 
 impl window_pane {
     /// The options of the pane, or null after `window_pane_free` took them (adapter for the old
@@ -1555,22 +1545,6 @@ impl window_pane {
         self.options
             .as_ref()
             .map_or(null_mut(), OwnedOptions::as_ptr)
-    }
-}
-
-impl Entry<window_pane, discr_entry> for window_pane {
-    unsafe fn entry(this: *mut Self) -> *mut tailq_entry<window_pane> {
-        unsafe { &raw mut (*this).entry }
-    }
-}
-impl Entry<window_pane, discr_sentry> for window_pane {
-    unsafe fn entry(this: *mut Self) -> *mut tailq_entry<window_pane> {
-        unsafe { &raw mut (*this).sentry }
-    }
-}
-impl Entry<window_pane, discr_zentry> for window_pane {
-    unsafe fn entry(this: *mut Self) -> *mut tailq_entry<window_pane> {
-        unsafe { &raw mut (*this).zentry }
     }
 }
 
@@ -1613,10 +1587,13 @@ struct window {
     modal_last: *mut window_pane,
     /// The pane that was zoomed before `window_push_zoom`, or null.
     was_zoomed: *mut window_pane,
-    last_panes: window_panes,
+    /// The stack of the last used panes, the last used pane first. A pane in it has
+    /// `PANE_VISITED`. Change it with `pane_list_insert` and the other `pane_list_*` functions.
+    last_panes: Vec<PaneItem>,
     /// the panes in z-index order, floating panes first
-    z_index: window_panes,
-    panes: window_panes,
+    z_index: Vec<PaneItem>,
+    /// The panes in list order.
+    panes: Vec<PaneItem>,
 
     lastlayout: i32,
     layout_root: *mut layout_cell,

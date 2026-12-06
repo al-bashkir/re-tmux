@@ -146,11 +146,11 @@ unsafe fn layout_set_first_tiled(w: *mut window) -> *mut window_pane {
 }
 
 /// The next pane after `wp` that is tiled (null if there is none).
-unsafe fn layout_set_next_tiled(mut wp: *mut window_pane) -> *mut window_pane {
+unsafe fn layout_set_next_tiled(w: *mut window, mut wp: *mut window_pane) -> *mut window_pane {
     unsafe {
-        wp = window_pane_next(wp);
+        wp = window_pane_next(w, wp);
         while !wp.is_null() && !layout_set_pane_is_tiled(wp) {
-            wp = window_pane_next(wp);
+            wp = window_pane_next(w, wp);
         }
         wp
     }
@@ -277,7 +277,7 @@ unsafe fn layout_set_main_cells(
         tailq_insert_tail(&raw mut (*lcroot).cells, lcmain);
 
         if n == 1 {
-            let lcother = (*layout_set_next_tiled(wpmain)).layout_cell;
+            let lcother = (*layout_set_next_tiled(w, wpmain)).layout_cell;
             if mirrored {
                 tailq_insert_head(&raw mut (*lcroot).cells, lcother);
             } else {
@@ -556,7 +556,7 @@ pub unsafe fn layout_set_tiled(w: *mut window) {
         // Create a grid of the tiled cells.
         let mut wp = window_pane_first(w);
         if !wp.is_null() && !layout_set_pane_is_tiled(wp) {
-            wp = layout_set_next_tiled(wp);
+            wp = layout_set_next_tiled(w, wp);
         }
         for j in 0..rows {
             // If this is the last cell, all done.
@@ -571,7 +571,7 @@ pub unsafe fn layout_set_tiled(w: *mut window) {
                 (*lcchild).parent = lcroot;
                 tailq_insert_tail(&raw mut (*lcroot).cells, lcchild);
                 layout_set_size(lcchild, (*w).sx, height, 0, 0);
-                wp = layout_set_next_tiled(wp);
+                wp = layout_set_next_tiled(w, wp);
                 continue;
             }
 
@@ -591,7 +591,7 @@ pub unsafe fn layout_set_tiled(w: *mut window) {
                 layout_set_size(lcchild, width, height, 0, 0);
 
                 // Move to the next tiled cell.
-                wp = layout_set_next_tiled(wp);
+                wp = layout_set_next_tiled(w, wp);
                 if wp.is_null() {
                     break;
                 }

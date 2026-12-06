@@ -65,8 +65,7 @@ unsafe fn cmd_break_pane_float(
         layout_set_size(lc, (*fg).sx, (*fg).sy, (*fg).xoff, (*fg).yoff);
 
         (*lc).flags |= LAYOUT_CELL_FLOATING;
-        tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
-        tailq_insert_head::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+        window_pane_list_insert(w, PaneList::ZIndex, wp, PaneListPos::Head);
 
         if !args_has(args, 'd') {
             window_set_active_pane(w, wp, 1);
@@ -158,10 +157,13 @@ pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
             return cmd_retval::CMD_RETURN_ERROR;
         }
 
-        tailq_remove::<_, discr_entry>(&raw mut (*w).panes, wp);
-        tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+        // C chooses the new active pane of the old window from the links that the removed pane
+        // keeps, so read them before the pane leaves the list.
+        let stale = pane_neighbours(window_id_of(w), pane_id_of(wp));
+        window_pane_list_remove(w, PaneList::Panes, wp);
+        window_pane_list_remove(w, PaneList::ZIndex, wp);
         server_client_remove_pane(wp);
-        window_lost_pane(w, wp);
+        window_lost_pane_after_remove(w, wp, Some(stale));
         layout_close_pane(wp);
 
         (*wp).window = window_create((*w).sx, (*w).sy, (*w).xpixel, (*w).ypixel);
@@ -170,8 +172,8 @@ pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
 
         options_set_parent(&mut *(*wp).options_ptr(), (*w).options_ptr());
         (*wp).flags |= window_pane_flags::PANE_STYLECHANGED | window_pane_flags::PANE_THEMECHANGED;
-        tailq_insert_head::<_, discr_entry>(&raw mut (*w).panes, wp);
-        tailq_insert_head::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+        window_pane_list_insert(w, PaneList::Panes, wp, PaneListPos::Head);
+        window_pane_list_insert(w, PaneList::ZIndex, wp, PaneListPos::Head);
         (*w).active = wp;
         (*w).latest = tc as *mut c_void;
 

@@ -695,11 +695,6 @@ pub unsafe fn window_create(sx: u32, sy: u32, mut xpixel: u32, mut ypixel: u32) 
             tv_sec: 0,
             tv_usec: 0,
         };
-        // The list heads point to themselves, so they are set after the window has its place.
-        let empty_panes = || tailq_head {
-            tqh_first: null_mut(),
-            tqh_last: null_mut(),
-        };
         let wn = Box::new(window {
             id,
             latest: null_mut(),
@@ -714,9 +709,9 @@ pub unsafe fn window_create(sx: u32, sy: u32, mut xpixel: u32, mut ypixel: u32) 
             modal: null_mut(),
             modal_last: null_mut(),
             was_zoomed: null_mut(),
-            last_panes: empty_panes(),
-            z_index: empty_panes(),
-            panes: empty_panes(),
+            last_panes: Vec::new(),
+            z_index: Vec::new(),
+            panes: Vec::new(),
             lastlayout: -1,
             layout_root: null_mut(),
             saved_layout_root: null_mut(),
@@ -749,10 +744,6 @@ pub unsafe fn window_create(sx: u32, sy: u32, mut xpixel: u32, mut ypixel: u32) 
         // The table owns the window until window_destroy takes it back.
         let w: *mut window = with_state(|s| s.windows.insert(WindowId(id), wn, 0)).as_ptr();
 
-        tailq_init(&raw mut (*w).panes);
-        tailq_init(&raw mut (*w).z_index);
-        tailq_init(&raw mut (*w).last_panes);
-
         if gettimeofday(&raw mut (*w).creation_time, null_mut()) != 0 {
             fatal("gettimeofday failed");
         }
@@ -783,7 +774,7 @@ unsafe fn window_destroy(w: *mut window) {
         // reference to the window and destroy it again.
         if (*w).flags.intersects(window_flag::ZOOMED) {
             (*w).flags &= !window_flag::ZOOMED;
-            for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+            for wp in window_panes(w).map(NonNull::as_ptr) {
                 (*wp).flags &= !window_pane_flags::PANE_ZOOMED;
                 (*wp).saved_layout_cell = null_mut();
             }
@@ -1152,14 +1143,16 @@ pub unsafe fn window_pane_send_resize(wp: *mut window_pane, sx: u32, sy: u32) {
 }
 
 pub unsafe fn window_has_floating_panes(w: *mut window) -> bool {
-    unsafe {
-        tailq_foreach::<_, discr_entry>(&raw mut (*w).panes)
-            .any(|wp| window_pane_is_floating(wp.as_ptr()))
-    }
+    unsafe { window_panes(w).any(|wp| window_pane_is_floating(wp.as_ptr())) }
 }
 
 pub unsafe fn window_has_pane(w: *mut window, wp: *mut window_pane) -> bool {
-    unsafe { tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).any(|wp1| wp1.as_ptr() == wp) }
+    // SAFETY: the caller gives a valid window.
+    let id = unsafe { window_id_of(w) };
+    // `wp` can be a pointer to a freed pane (`cmd_find_valid_state`): only compare it, like C.
+    with_pane_list(id, PaneList::Panes, |v| {
+        v.iter().any(|i| i.ptr.as_ptr() == wp)
+    }) == Some(true)
 }
 
 /// Is the cell at x,y inside the pane, borders of a floating pane included?
@@ -1271,8 +1264,8 @@ pub unsafe fn window_set_active_pane(w: *mut window, wp: *mut window_pane, notif
         }
         lastwp = (*w).active;
 
-        window_pane_stack_remove(&raw mut (*w).last_panes, wp);
-        window_pane_stack_push(&raw mut (*w).last_panes, lastwp);
+        window_pane_stack_remove(w, wp);
+        window_pane_stack_push(w, lastwp);
 
         (*w).active = wp;
         (*(*w).active).active_point = NEXT_ACTIVE_POINT.fetch_add(1, atomic::Ordering::Relaxed);
@@ -1336,8 +1329,7 @@ pub unsafe fn window_redraw_active_switch(w: *mut window, mut wp: *mut window_pa
 
             // If the pane is floating, move to the front.
             if window_pane_is_floating(wp) {
-                tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
-                tailq_insert_head::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+                window_pane_list_insert(w, PaneList::ZIndex, wp, PaneListPos::Head);
                 (*wp).flags |= window_pane_flags::PANE_REDRAW;
                 redraw_invalidate_scene(w);
             }
@@ -1388,7 +1380,7 @@ pub unsafe fn window_get_active_at(w: *mut window, x: u32, y: u32) -> *mut windo
 
         // A floating pane is above every tiled pane, including their status lines, so check those
         // first.
-        for wp in tailq_foreach::<_, discr_zentry>(&raw mut (*w).z_index).map(NonNull::as_ptr) {
+        for wp in window_z_panes(w).map(NonNull::as_ptr) {
             if window_pane_is_floating(wp) && window_pane_contains(wp, x, y) {
                 return wp;
             }
@@ -1398,7 +1390,7 @@ pub unsafe fn window_get_active_at(w: *mut window, x: u32, y: u32) -> *mut windo
         // Without it the pane above gets the click and the mouse controls on the status line of the
         // lower pane stop working.
         if pane_status == pane_status::PANE_STATUS_TOP as i32 {
-            for wp in tailq_foreach::<_, discr_zentry>(&raw mut (*w).z_index).map(NonNull::as_ptr) {
+            for wp in window_z_panes(w).map(NonNull::as_ptr) {
                 if !window_pane_is_visible(wp) || window_pane_is_floating(wp) {
                     continue;
                 }
@@ -1412,7 +1404,7 @@ pub unsafe fn window_get_active_at(w: *mut window, x: u32, y: u32) -> *mut windo
             }
         }
 
-        for wp in tailq_foreach::<_, discr_zentry>(&raw mut (*w).z_index).map(NonNull::as_ptr) {
+        for wp in window_z_panes(w).map(NonNull::as_ptr) {
             if !window_pane_is_visible(wp) {
                 continue;
             }
@@ -1521,14 +1513,14 @@ pub unsafe fn window_zoom(wp: *mut window_pane) -> i32 {
         }
         (*wp).flags |= window_pane_flags::PANE_ZOOMED;
 
-        for wp1 in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+        for wp1 in window_panes(w).map(NonNull::as_ptr) {
             (*wp1).saved_layout_cell = (*wp1).layout_cell;
             (*wp1).layout_cell = null_mut();
         }
 
         (*w).saved_layout_root = (*w).layout_root;
         layout_init(w, wp);
-        for wp1 in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+        for wp1 in window_panes(w).map(NonNull::as_ptr) {
             let lc = (*wp1).saved_layout_cell;
             if wp1 == wp
                 || !(*wp1)
@@ -1546,8 +1538,7 @@ pub unsafe fn window_zoom(wp: *mut window_pane) -> i32 {
         // A floating zoom target is now tiled, so put it behind the floats.
         let slc = (*wp).saved_layout_cell;
         if !slc.is_null() && (*slc).flags & LAYOUT_CELL_FLOATING != 0 {
-            tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
-            tailq_insert_tail::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+            window_pane_list_insert(w, PaneList::ZIndex, wp, PaneListPos::Tail);
         }
         (*w).flags |= window_flag::ZOOMED;
         events_fire_window("window-zoomed", window_id_of(w));
@@ -1566,7 +1557,7 @@ pub unsafe fn window_unzoom(w: *mut window, notify: i32) -> i32 {
             return -1;
         }
 
-        for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+        for wp in window_panes(w).map(NonNull::as_ptr) {
             if (*wp).flags.intersects(window_pane_flags::PANE_ZOOMED) {
                 zoomed = wp;
             }
@@ -1592,25 +1583,26 @@ pub unsafe fn window_unzoom(w: *mut window, notify: i32) -> i32 {
         (*w).layout_root = (*w).saved_layout_root;
         (*w).saved_layout_root = null_mut();
 
-        for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+        for wp in window_panes(w).map(NonNull::as_ptr) {
             (*wp).layout_cell = (*wp).saved_layout_cell;
             (*wp).saved_layout_cell = null_mut();
             (*wp).flags &= !window_pane_flags::PANE_ZOOMED;
         }
         // Put a floating zoom target back into the floating part of the list.
         if !zoomed.is_null() && window_pane_is_floating(zoomed) {
-            tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, zoomed);
+            window_pane_list_remove(w, PaneList::ZIndex, zoomed);
             if zoomed == (*w).active {
-                tailq_insert_head::<_, discr_zentry>(&raw mut (*w).z_index, zoomed);
+                window_pane_list_insert(w, PaneList::ZIndex, zoomed, PaneListPos::Head);
             } else {
-                let wp = tailq_foreach::<_, discr_zentry>(&raw mut (*w).z_index)
+                let wp = window_z_panes(w)
                     .map(NonNull::as_ptr)
                     .find(|&wp| !window_pane_is_floating(wp))
                     .unwrap_or(null_mut());
                 if wp.is_null() {
-                    tailq_insert_tail::<_, discr_zentry>(&raw mut (*w).z_index, zoomed);
+                    window_pane_list_insert(w, PaneList::ZIndex, zoomed, PaneListPos::Tail);
                 } else {
-                    tailq_insert_before::<_, discr_zentry>(wp, zoomed);
+                    let pos = window_pane_list_before(wp);
+                    window_pane_list_insert(w, PaneList::ZIndex, zoomed, pos);
                 }
             }
         }
@@ -1633,7 +1625,8 @@ pub unsafe fn window_zoomed_pane(w: *mut window) -> *mut window_pane {
         if !(*w).flags.intersects(window_flag::ZOOMED) {
             return null_mut();
         }
-        tailq_foreach_reverse::<_, discr_zentry>(&raw mut (*w).z_index)
+        window_z_panes(w)
+            .rev()
             .map(NonNull::as_ptr)
             .find(|&wp| !(*wp).layout_cell.is_null() && !window_pane_is_floating(wp))
             .unwrap_or(null_mut())
@@ -1729,30 +1722,39 @@ pub unsafe fn window_add_pane(
         }
 
         let wp = window_pane_create(w, (*w).sx, (*w).sy, hlimit);
-        if tailq_empty(&raw mut (*w).panes) {
+        if window_panes_empty(w) {
             log_debug!("{}: @{} at start", func, (*w).id);
-            tailq_insert_head::<_, discr_entry>(&raw mut (*w).panes, wp);
+            window_pane_list_insert(w, PaneList::Panes, wp, PaneListPos::Head);
         } else if flags.intersects(SPAWN_BEFORE) {
             log_debug!("{}: @{} before %%{}", func, (*w).id, (*wp).id);
             if flags.intersects(SPAWN_FULLSIZE) {
-                tailq_insert_head::<_, discr_entry>(&raw mut (*w).panes, wp);
+                window_pane_list_insert(w, PaneList::Panes, wp, PaneListPos::Head);
+            } else if other.is_null() {
+                // C reads a null pane here and crashes: the pane goes to the end.
+                window_pane_list_insert(w, PaneList::Panes, wp, PaneListPos::Tail);
             } else {
-                tailq_insert_before::<_, discr_entry>(other, wp);
+                let pos = window_pane_list_before(other);
+                window_pane_list_insert(w, PaneList::Panes, wp, pos);
             }
         } else {
             log_debug!("{}: @{} after %%{}", func, (*w).id, (*wp).id);
             if flags.intersects(SPAWN_FULLSIZE | spawn_flags::SPAWN_FLOATING) {
-                tailq_insert_tail::<_, discr_entry>(&raw mut (*w).panes, wp);
+                window_pane_list_insert(w, PaneList::Panes, wp, PaneListPos::Tail);
+            } else if other.is_null() {
+                // C reads a null pane here and crashes: the pane goes to the end.
+                window_pane_list_insert(w, PaneList::Panes, wp, PaneListPos::Tail);
             } else {
-                tailq_insert_after::<_, discr_entry>(&raw mut (*w).panes, other, wp);
+                let pos = window_pane_list_after(other);
+                window_pane_list_insert(w, PaneList::Panes, wp, pos);
             }
         }
         if !flags.intersects(spawn_flags::SPAWN_FLOATING) {
-            tailq_insert_tail::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+            window_pane_list_insert(w, PaneList::ZIndex, wp, PaneListPos::Tail);
         } else if !(*w).modal.is_null() {
-            tailq_insert_after::<_, discr_zentry>(&raw mut (*w).z_index, (*w).modal, wp);
+            let pos = window_pane_list_after((*w).modal);
+            window_pane_list_insert(w, PaneList::ZIndex, wp, pos);
         } else {
-            tailq_insert_head::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+            window_pane_list_insert(w, PaneList::ZIndex, wp, PaneListPos::Head);
         }
 
         redraw_invalidate_scene(w);
@@ -1761,6 +1763,17 @@ pub unsafe fn window_add_pane(
 }
 
 pub unsafe fn window_lost_pane(w: *mut window, wp: *mut window_pane) {
+    unsafe { window_lost_pane_after_remove(w, wp, None) }
+}
+
+/// `window_lost_pane` for a pane that already left the list of panes of its window. `stale` is
+/// what `pane_neighbours` read before the pane left: C reads the links of the removed list entry
+/// to choose the new active pane. None if the pane is still in the list.
+pub unsafe fn window_lost_pane_after_remove(
+    w: *mut window,
+    wp: *mut window_pane,
+    stale: Option<PaneNeighbours>,
+) {
     unsafe {
         log_debug!("{}: @{} pane %%{}", "window_lost_pane", (*w).id, (*wp).id);
 
@@ -1774,7 +1787,7 @@ pub unsafe fn window_lost_pane(w: *mut window, wp: *mut window_pane) {
             (*w).was_zoomed = null_mut();
         }
 
-        window_pane_stack_remove(&raw mut (*w).last_panes, wp);
+        window_pane_stack_remove(w, wp);
         if wp == (*w).active {
             let mut lastwp = null_mut();
             if wp == (*w).modal {
@@ -1785,16 +1798,26 @@ pub unsafe fn window_lost_pane(w: *mut window, wp: *mut window_pane) {
             if !lastwp.is_null() && window_has_pane(w, lastwp) {
                 (*w).active = lastwp;
             } else {
-                (*w).active = tailq_first(&raw mut (*w).last_panes);
+                (*w).active = window_last_pane_first(w);
             }
             if (*w).active.is_null() {
-                (*w).active = tailq_prev::<_, _, discr_entry>(wp);
+                let (prev, next) = match stale {
+                    Some(n) => (n.prev, n.next),
+                    None => {
+                        let (w, wp) = (window_id_of(w), pane_id_of(wp));
+                        (
+                            pane_list_neighbour(w, PaneList::Panes, wp, false).map(|i| i.id),
+                            pane_list_neighbour(w, PaneList::Panes, wp, true).map(|i| i.id),
+                        )
+                    }
+                };
+                (*w).active = prev.map_or(null_mut(), pane_ptr_any);
                 if (*w).active.is_null() {
-                    (*w).active = tailq_next::<_, _, discr_entry>(wp);
+                    (*w).active = next.map_or(null_mut(), pane_ptr_any);
                 }
             }
             if !(*w).active.is_null() {
-                window_pane_stack_remove(&raw mut (*w).last_panes, (*w).active);
+                window_pane_stack_remove(w, (*w).active);
                 (*(*w).active).flags |= window_pane_flags::PANE_CHANGED;
                 window_fire_pane_changed(w, (*w).active, wp);
                 window_update_focus(w);
@@ -1811,8 +1834,8 @@ pub unsafe fn window_remove_pane(w: *mut window, wp: *mut window_pane) {
     unsafe {
         window_lost_pane(w, wp);
 
-        tailq_remove::<_, discr_entry>(&raw mut (*w).panes, wp);
-        tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+        window_pane_list_remove(w, PaneList::Panes, wp);
+        window_pane_list_remove(w, PaneList::ZIndex, wp);
         redraw_invalidate_scene(w);
         window_pane_destroy(wp);
     }
@@ -1822,10 +1845,7 @@ pub unsafe fn window_pane_at_index(w: *mut window, idx: u32) -> *mut window_pane
     unsafe {
         let n: u32 = options_get_number___::<u32>(&*(*w).options_ptr(), "pane-base-index");
 
-        for (wp, n) in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes)
-            .map(NonNull::as_ptr)
-            .zip(n..)
-        {
+        for (wp, n) in window_panes(w).map(NonNull::as_ptr).zip(n..) {
             if n == idx {
                 return wp;
             }
@@ -1842,9 +1862,9 @@ pub unsafe fn window_pane_next_by_number(
 ) -> *mut window_pane {
     unsafe {
         for _ in 0..n {
-            wp = tailq_next::<_, _, discr_entry>(wp);
+            wp = window_pane_next(w, wp);
             if wp.is_null() {
-                wp = tailq_first(&raw mut (*w).panes);
+                wp = window_pane_first(w);
             }
         }
     }
@@ -1859,9 +1879,9 @@ pub unsafe fn window_pane_previous_by_number(
 ) -> *mut window_pane {
     unsafe {
         for _ in 0..n {
-            wp = tailq_prev::<_, _, discr_entry>(wp);
+            wp = window_pane_prev(w, wp);
             if wp.is_null() {
-                wp = tailq_last(&raw mut (*w).panes);
+                wp = window_pane_last(w);
             }
         }
     }
@@ -1874,14 +1894,20 @@ pub unsafe fn window_pane_index(wp: *mut window_pane, i: *mut u32) -> i32 {
         let w = (*wp).window;
 
         *i = options_get_number___::<u32>(&*(*w).options_ptr(), "pane-base-index") as _;
-        for wq in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
-            if wp == wq {
-                return 0;
-            }
-            (*i) += 1;
-        }
-        -1
+        let (at, found) = pane_list_index(window_id_of(w), PaneList::Panes, pane_id_of(wp));
+        *i += at;
+        if found { 0 } else { -1 }
     }
+}
+
+/// The place of a pane in a list of a window, and whether it is in the list. If it is not, the
+/// place is the length of the list (what a count over the whole list gives).
+fn pane_list_index(w: WindowId, list: PaneList, wp: PaneId) -> (u32, bool) {
+    with_pane_list(w, list, |v| match v.iter().position(|i| i.id == wp) {
+        Some(p) => (p as u32, true),
+        None => (v.len() as u32, false),
+    })
+    .unwrap_or((0, false))
 }
 
 /// Whether a pane is floating: the flag is in its layout cell.
@@ -1912,7 +1938,7 @@ pub unsafe fn window_pane_zindex(wp: *mut window_pane, i: *mut u32) -> i32 {
         let w = (*wp).window;
 
         *i = 0;
-        for wq in tailq_foreach::<_, discr_zentry>(&raw mut (*w).z_index).map(NonNull::as_ptr) {
+        for wq in window_z_panes(w).map(NonNull::as_ptr) {
             if wq == wp {
                 if !window_pane_is_floating(wp) {
                     *i += 1;
@@ -1933,21 +1959,16 @@ pub unsafe fn window_pane_last_index(wp: *mut window_pane, i: *mut u32) -> i32 {
     unsafe {
         let w = (*wp).window;
 
-        *i = 0;
-        for wq in window_last_panes(w).map(NonNull::as_ptr) {
-            if wq == wp {
-                return 0;
-            }
-            *i += 1;
-        }
-        -1
+        let (at, found) = pane_list_index(window_id_of(w), PaneList::LastPanes, pane_id_of(wp));
+        *i = at;
+        if found { 0 } else { -1 }
     }
 }
 
 /// Count the panes of a window, with the floating panes if `with_floating` is set.
 pub unsafe fn window_count_panes(w: *mut window, with_floating: bool) -> u32 {
     unsafe {
-        tailq_foreach::<_, discr_entry>(&raw mut (*w).panes)
+        window_panes(w)
             .filter(|wp| with_floating || !window_pane_is_floating(wp.as_ptr()))
             .count() as u32
     }
@@ -1956,15 +1977,15 @@ pub unsafe fn window_count_panes(w: *mut window, with_floating: bool) -> u32 {
 pub unsafe fn window_destroy_panes(w: *mut window) {
     let mut wp: *mut window_pane;
     unsafe {
-        while !tailq_empty(&raw mut (*w).last_panes) {
-            wp = tailq_first(&raw mut (*w).last_panes);
-            window_pane_stack_remove(&raw mut (*w).last_panes, wp);
+        while !window_last_pane_first(w).is_null() {
+            wp = window_last_pane_first(w);
+            window_pane_stack_remove(w, wp);
         }
 
-        while !tailq_empty(&raw mut (*w).panes) {
-            wp = tailq_first(&raw mut (*w).panes);
-            tailq_remove::<_, discr_entry>(&raw mut (*w).panes, wp);
-            tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+        while !window_panes_empty(w) {
+            wp = window_pane_first(w);
+            window_pane_list_remove(w, PaneList::Panes, wp);
+            window_pane_list_remove(w, PaneList::ZIndex, wp);
             window_pane_destroy(wp);
         }
         // The cached scenes point to the panes that are gone.
@@ -2029,7 +2050,7 @@ pub unsafe fn window_pane_printable_flags(wp: *mut window_pane) -> String {
         if wp == (*w).active {
             flags.push('*');
         }
-        if wp == tailq_first(&raw mut (*w).last_panes) {
+        if wp == window_last_pane_first(w) {
             flags.push('-');
         }
         if (*wp).flags.intersects(window_pane_flags::PANE_ZOOMED) {
@@ -2163,9 +2184,6 @@ pub unsafe fn window_pane_create(
             active_border_gc: grid_cell::ZERO,
             control_bg: -1,
             control_fg: -1,
-            entry: tailq_entry::default(),
-            sentry: tailq_entry::default(),
-            zentry: tailq_entry::default(),
         });
 
         // The table owns the pane until window_pane_free takes it back. A new pane has one
@@ -2712,9 +2730,7 @@ pub unsafe fn window_pane_prompt_key(
 
 unsafe fn window_pane_copy_paste(wp: *mut window_pane, buf: *mut u8, len: usize) {
     unsafe {
-        for loop_ in
-            tailq_foreach::<_, discr_entry>(&raw mut (*(*wp).window).panes).map(NonNull::as_ptr)
-        {
+        for loop_ in window_panes((*wp).window).map(NonNull::as_ptr) {
             if loop_ != wp
                 && tailq_empty(&raw mut (*loop_).modes)
                 && (*loop_).fd != -1
@@ -2734,9 +2750,7 @@ unsafe fn window_pane_copy_paste(wp: *mut window_pane, buf: *mut u8, len: usize)
 
 unsafe fn window_pane_copy_key(wp: *mut window_pane, key: key_code) {
     unsafe {
-        for loop_ in
-            tailq_foreach::<_, discr_entry>(&raw mut (*(*wp).window).panes).map(NonNull::as_ptr)
-        {
+        for loop_ in window_panes((*wp).window).map(NonNull::as_ptr) {
             if loop_ != wp
                 && tailq_empty(&raw mut (*loop_).modes)
                 && (*loop_).fd != -1
@@ -2986,7 +3000,7 @@ pub unsafe fn window_pane_find_up(wp: *mut window_pane) -> *mut window_pane {
         let left = xoff;
         let right = xoff.wrapping_add(sx as i32);
 
-        for next in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+        for next in window_panes(w).map(NonNull::as_ptr) {
             let (xoff, yoff, sx, sy) = window_pane_full_size_offset(next);
             if next == wp {
                 continue;
@@ -3055,7 +3069,7 @@ pub unsafe fn window_pane_find_down(wp: *mut window_pane) -> *mut window_pane {
         let left = (*wp).xoff;
         let right = left.wrapping_add((*wp).sx as i32);
 
-        for next in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+        for next in window_panes(w).map(NonNull::as_ptr) {
             let (xoff, yoff, sx, _sy) = window_pane_full_size_offset(next);
             if next == wp {
                 continue;
@@ -3109,7 +3123,7 @@ pub unsafe fn window_pane_find_left(wp: *mut window_pane) -> *mut window_pane {
         let top = yoff;
         let bottom = yoff.wrapping_add(sy as i32);
 
-        for next in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+        for next in window_panes(w).map(NonNull::as_ptr) {
             let (xoff, yoff, sx, sy) = window_pane_full_size_offset(next);
             if next == wp {
                 continue;
@@ -3163,7 +3177,7 @@ pub unsafe fn window_pane_find_right(wp: *mut window_pane) -> *mut window_pane {
         let top = (*wp).yoff;
         let bottom = top.wrapping_add((*wp).sy as i32);
 
-        for next in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+        for next in window_panes(w).map(NonNull::as_ptr) {
             let (xoff, yoff, _sx, sy) = window_pane_full_size_offset(next);
             if next == wp {
                 continue;
@@ -3196,78 +3210,388 @@ pub unsafe fn window_pane_find_right(wp: *mut window_pane) -> *mut window_pane {
     }
 }
 
-/// A walk over one of the pane lists of a window. The walk has the next pane before the body of a
-/// loop runs, so the body can remove the current pane. `rev` walks the same list from its end.
-pub(crate) struct PaneWalk<D> {
-    head: *mut window_panes,
-    forward: TailqForwardIterator<window_pane, D>,
+/// One of the three lists of panes of a window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaneList {
+    /// The panes in list order (the order of the pane indexes).
+    Panes,
+    /// The panes in z order, the top pane first.
+    ZIndex,
+    /// The stack of the last used panes, the last used pane first.
+    LastPanes,
 }
 
-impl<D> PaneWalk<D>
-where
-    window_pane: Entry<window_pane, D>,
-{
-    /// The same panes from the end of the list.
-    pub fn rev(self) -> impl Iterator<Item = NonNull<window_pane>> {
-        // SAFETY: the function that made the walk has the head of a window that stays valid for
-        // the walk.
-        unsafe { tailq_foreach_reverse::<_, D>(self.head) }
+/// Where `pane_list_insert` puts a pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaneListPos {
+    Head,
+    Tail,
+    /// Before this pane (at the tail if it is not in the list).
+    Before(PaneId),
+    /// After this pane (at the tail if it is not in the list).
+    After(PaneId),
+}
+
+/// A pane in a list of panes of a window. The ID is the truth. `ptr` is a mirror of the table
+/// pointer of the ID: only the `pane_list_*` functions write it, `graph_check` checks it, and
+/// the walks and `window_has_pane` read it, so they need no table lookup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PaneItem {
+    pub id: PaneId,
+    pub ptr: NonNull<window_pane>,
+}
+
+impl window {
+    fn pane_list(&self, list: PaneList) -> &Vec<PaneItem> {
+        match list {
+            PaneList::Panes => &self.panes,
+            PaneList::ZIndex => &self.z_index,
+            PaneList::LastPanes => &self.last_panes,
+        }
+    }
+
+    fn pane_list_mut(&mut self, list: PaneList) -> &mut Vec<PaneItem> {
+        match list {
+            PaneList::Panes => &mut self.panes,
+            PaneList::ZIndex => &mut self.z_index,
+            PaneList::LastPanes => &mut self.last_panes,
+        }
     }
 }
 
-impl<D> Iterator for PaneWalk<D>
-where
-    window_pane: Entry<window_pane, D>,
-{
+/// Run `f` on a list of panes of a live or closed window. None if the window is gone.
+fn with_pane_list<R>(w: WindowId, list: PaneList, f: impl FnOnce(&[PaneItem]) -> R) -> Option<R> {
+    with_state(|st| st.windows.with_any(w, |w| f(w.pane_list(list))))
+}
+
+/// Insert a pane in a list of a window. A pane is in a list once: an old place of it goes first.
+/// A `Before` or `After` pane that is not in the list gives the tail. Nothing happens if the
+/// window is gone.
+pub fn pane_list_insert(w: WindowId, list: PaneList, pos: PaneListPos, wp: PaneId) {
+    pane_lists_changed();
+    with_state(|st| {
+        // A pane that is not in the table cannot be in a list.
+        let Some(ptr) = st.panes.get(wp) else {
+            return;
+        };
+        st.windows.with_mut_any(w, |w| {
+            let v = w.pane_list_mut(list);
+            v.retain(|i| i.id != wp);
+            let at = match pos {
+                PaneListPos::Head => 0,
+                PaneListPos::Tail => v.len(),
+                PaneListPos::Before(other) => {
+                    v.iter().position(|i| i.id == other).unwrap_or(v.len())
+                }
+                PaneListPos::After(other) => v
+                    .iter()
+                    .position(|i| i.id == other)
+                    .map_or(v.len(), |p| p + 1),
+            };
+            v.insert(at, PaneItem { id: wp, ptr });
+        });
+    });
+}
+
+/// Take a pane out of a list of a window (nothing happens if it is not in the list). True if it
+/// was in the list.
+pub fn pane_list_remove(w: WindowId, list: PaneList, wp: PaneId) -> bool {
+    pane_lists_changed();
+    with_state(|st| {
+        st.windows.with_mut_any(w, |w| {
+            let v = w.pane_list_mut(list);
+            let n = v.len();
+            v.retain(|i| i.id != wp);
+            v.len() != n
+        })
+    })
+    .unwrap_or(false)
+}
+
+/// Put `new` in the place of `old` in a list of a window, and take `old` out. Nothing happens if
+/// `old` is not in the list.
+pub fn pane_list_replace(w: WindowId, list: PaneList, old: PaneId, new: PaneId) {
+    pane_lists_changed();
+    with_state(|st| {
+        let Some(ptr) = st.panes.get(new) else {
+            return;
+        };
+        st.windows.with_mut_any(w, |w| {
+            let v = w.pane_list_mut(list);
+            if let Some(pos) = v.iter().position(|i| i.id == old) {
+                v[pos] = PaneItem { id: new, ptr };
+                // `new` is in the list once.
+                let mut seen = false;
+                v.retain(|i| i.id != new || !std::mem::replace(&mut seen, true));
+            }
+        });
+    });
+}
+
+/// The first pane of a list of a window.
+pub fn pane_list_first(w: WindowId, list: PaneList) -> Option<PaneItem> {
+    with_pane_list(w, list, |v| v.first().copied()).flatten()
+}
+
+/// The last pane of a list of a window.
+pub fn pane_list_last(w: WindowId, list: PaneList) -> Option<PaneItem> {
+    with_pane_list(w, list, |v| v.last().copied()).flatten()
+}
+
+/// The pane after (`forward`) or before a pane in a list of a window.
+pub fn pane_list_neighbour(
+    w: WindowId,
+    list: PaneList,
+    wp: PaneId,
+    forward: bool,
+) -> Option<PaneItem> {
+    with_pane_list(w, list, |v| {
+        let pos = v.iter().position(|i| i.id == wp)?;
+        if forward {
+            v.get(pos + 1).copied()
+        } else {
+            pos.checked_sub(1).and_then(|p| v.get(p)).copied()
+        }
+    })
+    .flatten()
+}
+
+/// True if a list of a window has no panes (or the window is gone).
+pub fn pane_list_is_empty(w: WindowId, list: PaneList) -> bool {
+    with_pane_list(w, list, <[PaneItem]>::is_empty).unwrap_or(true)
+}
+
+/// The panes before and after a pane in the list of panes of a window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PaneNeighbours {
+    prev: Option<PaneId>,
+    next: Option<PaneId>,
+}
+
+/// The neighbours of a pane in the list of panes of a window, to read after the pane left the list
+/// (C reads the links of a removed list entry).
+pub fn pane_neighbours(w: WindowId, wp: PaneId) -> PaneNeighbours {
+    PaneNeighbours {
+        prev: pane_list_neighbour(w, PaneList::Panes, wp, false).map(|i| i.id),
+        next: pane_list_neighbour(w, PaneList::Panes, wp, true).map(|i| i.id),
+    }
+}
+
+/// A list of pane IDs (of a live or closed window) for `IdWalk`. Each step asks the window again,
+/// so the body of a loop can change the list.
+#[derive(Clone, Copy)]
+struct PaneIds {
+    w: WindowId,
+    list: PaneList,
+    /// Walk from the end.
+    rev: bool,
+}
+
+impl IdList for PaneIds {
+    type Id = PaneItem;
+
+    fn first(&self) -> Option<PaneItem> {
+        if self.rev {
+            pane_list_last(self.w, self.list)
+        } else {
+            pane_list_first(self.w, self.list)
+        }
+    }
+
+    fn after(&self, item: PaneItem) -> Option<PaneItem> {
+        pane_list_neighbour(self.w, self.list, item.id, !self.rev)
+    }
+
+    fn contains(&self, item: PaneItem) -> bool {
+        with_pane_list(self.w, self.list, |v| v.iter().any(|i| i.id == item.id)) == Some(true)
+    }
+
+    /// The same step as the default, with one read of the list.
+    fn advance(&self, cur: PaneItem, next: PaneItem) -> Option<(PaneItem, Option<PaneItem>)> {
+        with_pane_list(self.w, self.list, |v| {
+            let at = |item: PaneItem| v.iter().position(|i| i.id == item.id);
+            let after = |p: usize| {
+                if self.rev {
+                    p.checked_sub(1)
+                } else {
+                    Some(p + 1).filter(|&q| q < v.len())
+                }
+            };
+            let p = at(next).or_else(|| at(cur).and_then(after))?;
+            Some((v[p], after(p).map(|q| v[q])))
+        })
+        .flatten()
+    }
+}
+
+/// A walk over one of the pane lists of a window. The walk has the next pane before the body of a
+/// loop runs, so the body can remove the current pane (see `IdWalk`). `rev` walks the same list
+/// from its other end.
+pub(crate) struct PaneWalk {
+    ids: PaneIds,
+    mode: WalkMode,
+    copy: WalkCopy,
+    /// The walk that asks, in the mode `Ask`.
+    ask: Option<IdWalk<PaneIds>>,
+}
+
+/// The most panes that a walk copies at its first step.
+const WALK_COPY: usize = 12;
+
+thread_local! {
+    /// Counts the changes of the lists of panes (every `pane_list_*` call that writes). A walk
+    /// that copied a list knows from it that the copy is still the list.
+    static PANE_LIST_CHANGES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn pane_lists_changed() {
+    PANE_LIST_CHANGES.set(PANE_LIST_CHANGES.get().wrapping_add(1));
+}
+
+/// A copy of a list of panes (with their pointers) that a walk made at its first step.
+struct WalkCopy {
+    changes: u64,
+    len: usize,
+    /// The number of panes given so far.
+    at: usize,
+    /// The walk gave its last pane (it never starts again).
+    done: bool,
+    items: [PaneItem; WALK_COPY],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WalkMode {
+    /// No step yet.
+    Fresh,
+    /// The list was short: the steps read the copy while no list changed.
+    Copy,
+    /// A list changed (or is long): each step asks the window again (see `IdWalk`).
+    Ask,
+}
+
+impl PaneWalk {
+    fn new(ids: PaneIds) -> Self {
+        Self {
+            ids,
+            mode: WalkMode::Fresh,
+            copy: WalkCopy {
+                changes: 0,
+                len: 0,
+                at: 0,
+                done: false,
+                items: [PaneItem {
+                    id: PaneId(0),
+                    ptr: NonNull::dangling(),
+                }; WALK_COPY],
+            },
+            ask: None,
+        }
+    }
+
+    /// The same panes from the other end of the list.
+    pub fn rev(self) -> impl Iterator<Item = NonNull<window_pane>> {
+        Self::new(PaneIds {
+            rev: !self.ids.rev,
+            ..self.ids
+        })
+    }
+
+    /// Read the list for the first step: copy it if it is short, else ask at each step.
+    fn first_step(&mut self) {
+        let ids = self.ids;
+        let c = &mut self.copy;
+        let copied = with_pane_list(ids.w, ids.list, |v| {
+            if v.len() > WALK_COPY {
+                return false;
+            }
+            c.changes = PANE_LIST_CHANGES.get();
+            c.len = v.len();
+            c.items[..v.len()].copy_from_slice(v);
+            if ids.rev {
+                c.items[..v.len()].reverse();
+            }
+            true
+        });
+        // A window that is gone has no pane: the walk that asks finds none.
+        if copied == Some(true) {
+            self.mode = WalkMode::Copy;
+        } else {
+            self.mode = WalkMode::Ask;
+            self.ask = Some(IdWalk::new(ids));
+        }
+    }
+}
+
+impl Iterator for PaneWalk {
     type Item = NonNull<window_pane>;
 
     fn next(&mut self) -> Option<NonNull<window_pane>> {
-        self.forward.next()
+        if self.mode == WalkMode::Fresh {
+            self.first_step();
+        }
+        if self.mode == WalkMode::Copy {
+            let c = &mut self.copy;
+            if c.done {
+                return None;
+            }
+            if c.changes == PANE_LIST_CHANGES.get() {
+                let item = c.items[..c.len].get(c.at).map(|i| i.ptr);
+                c.at += usize::from(item.is_some());
+                c.done = item.is_none();
+                return item;
+            }
+            // A list changed: go on from the pane given last, with the pane after it as the next.
+            let next = c.items[..c.len].get(c.at).copied();
+            self.ask = Some(match c.at.checked_sub(1) {
+                Some(last) => IdWalk::resume(self.ids, c.items[last], next),
+                None => IdWalk::new(self.ids),
+            });
+            self.mode = WalkMode::Ask;
+        }
+        self.ask.as_mut()?.next().map(|i| i.ptr)
     }
 }
 
 /// The panes of a window in list order (adapter for the old loops over `w.panes`).
 ///
 /// # Safety
-/// `w` points to a live or closed window that stays valid for the walk.
-pub unsafe fn window_panes(w: *mut window) -> PaneWalk<discr_entry> {
-    // SAFETY: the caller gives a valid window.
-    let head = unsafe { &raw mut (*w).panes };
-    PaneWalk {
-        head,
-        // SAFETY: the same window.
-        forward: unsafe { tailq_foreach::<_, discr_entry>(head) },
-    }
+/// `w` points to a live or closed window.
+pub unsafe fn window_panes(w: *mut window) -> PaneWalk {
+    PaneWalk::new(PaneIds {
+        // SAFETY: the caller gives a valid window.
+        w: unsafe { window_id_of(w) },
+        list: PaneList::Panes,
+        rev: false,
+    })
 }
 
 /// The panes of a window in z order, the top pane first (adapter for the old loops over
 /// `w.z_index`).
 ///
 /// # Safety
-/// `w` points to a live or closed window that stays valid for the walk.
-pub unsafe fn window_z_panes(w: *mut window) -> PaneWalk<discr_zentry> {
-    // SAFETY: the caller gives a valid window.
-    let head = unsafe { &raw mut (*w).z_index };
-    PaneWalk {
-        head,
-        // SAFETY: the same window.
-        forward: unsafe { tailq_foreach::<_, discr_zentry>(head) },
-    }
+/// `w` points to a live or closed window.
+pub unsafe fn window_z_panes(w: *mut window) -> PaneWalk {
+    PaneWalk::new(PaneIds {
+        // SAFETY: the caller gives a valid window.
+        w: unsafe { window_id_of(w) },
+        list: PaneList::ZIndex,
+        rev: false,
+    })
 }
 
 /// The panes of a window in the stack of the last panes, the last used pane first (adapter for the
 /// old loops over `w.last_panes`).
 ///
 /// # Safety
-/// `w` points to a live or closed window that stays valid for the walk.
-pub unsafe fn window_last_panes(w: *mut window) -> PaneWalk<discr_sentry> {
-    // SAFETY: the caller gives a valid window.
-    let head = unsafe { &raw mut (*w).last_panes };
-    PaneWalk {
-        head,
-        // SAFETY: the same window.
-        forward: unsafe { tailq_foreach::<_, discr_sentry>(head) },
-    }
+/// `w` points to a live or closed window.
+#[cfg(test)]
+pub unsafe fn window_last_panes(w: *mut window) -> PaneWalk {
+    PaneWalk::new(PaneIds {
+        // SAFETY: the caller gives a valid window.
+        w: unsafe { window_id_of(w) },
+        list: PaneList::LastPanes,
+        rev: false,
+    })
 }
 
 /// The first pane of a window in list order, or null (adapter for the old code that reads
@@ -3277,7 +3601,7 @@ pub unsafe fn window_last_panes(w: *mut window) -> PaneWalk<discr_sentry> {
 /// `w` points to a live or closed window.
 pub unsafe fn window_pane_first(w: *mut window) -> *mut window_pane {
     // SAFETY: the caller gives a valid window.
-    unsafe { tailq_first(&raw mut (*w).panes) }
+    pane_list_first(unsafe { window_id_of(w) }, PaneList::Panes).map_or(null_mut(), item_ptr)
 }
 
 /// The last pane of a window in list order, or null (adapter for the old code that reads
@@ -3287,47 +3611,63 @@ pub unsafe fn window_pane_first(w: *mut window) -> *mut window_pane {
 /// `w` points to a live or closed window.
 pub unsafe fn window_pane_last(w: *mut window) -> *mut window_pane {
     // SAFETY: the caller gives a valid window.
-    unsafe { tailq_last(&raw mut (*w).panes) }
+    pane_list_last(unsafe { window_id_of(w) }, PaneList::Panes).map_or(null_mut(), item_ptr)
 }
 
-/// The pane after a pane in the list of its window, or null (adapter for the old code that reads
-/// the list entry).
+/// The pane after a pane in the list of panes of its window `w`, or null (adapter for the old code
+/// that reads the list entry).
 ///
 /// # Safety
-/// `wp` points to a live or closed pane that is in the list of a window.
-pub unsafe fn window_pane_next(wp: *mut window_pane) -> *mut window_pane {
-    // SAFETY: the caller gives a valid pane.
-    unsafe { tailq_next::<_, _, discr_entry>(wp) }
+/// `w` points to a live or closed window and `wp` to a live or closed pane.
+pub unsafe fn window_pane_next(w: *mut window, wp: *mut window_pane) -> *mut window_pane {
+    if wp.is_null() {
+        return null_mut();
+    }
+    // SAFETY: the caller gives a valid window and pane.
+    let (w, wp) = unsafe { (window_id_of(w), pane_id_of(wp)) };
+    pane_list_neighbour(w, PaneList::Panes, wp, true).map_or(null_mut(), item_ptr)
 }
 
-/// The pane before a pane in the list of its window, or null (adapter for the old code that reads
-/// the list entry).
+/// The pane before a pane in the list of panes of its window `w`, or null (adapter for the old code
+/// that reads the list entry).
 ///
 /// # Safety
-/// `wp` points to a live or closed pane that is in the list of a window.
-pub unsafe fn window_pane_prev(wp: *mut window_pane) -> *mut window_pane {
-    // SAFETY: the caller gives a valid pane.
-    unsafe { tailq_prev::<_, _, discr_entry>(wp) }
+/// `w` points to a live or closed window and `wp` to a live or closed pane.
+pub unsafe fn window_pane_prev(w: *mut window, wp: *mut window_pane) -> *mut window_pane {
+    if wp.is_null() {
+        return null_mut();
+    }
+    // SAFETY: the caller gives a valid window and pane.
+    let (w, wp) = unsafe { (window_id_of(w), pane_id_of(wp)) };
+    pane_list_neighbour(w, PaneList::Panes, wp, false).map_or(null_mut(), item_ptr)
 }
 
-/// The pane under a pane in the z order, or null (adapter for the old code that reads the z
-/// entry).
+/// The pane under a pane in the z order of its window `w`, or null (adapter for the old code that
+/// reads the z entry).
 ///
 /// # Safety
-/// `wp` points to a live or closed pane that is in the z order of a window.
-pub unsafe fn window_pane_z_next(wp: *mut window_pane) -> *mut window_pane {
-    // SAFETY: the caller gives a valid pane.
-    unsafe { tailq_next::<_, _, discr_zentry>(wp) }
+/// `w` points to a live or closed window and `wp` to a live or closed pane.
+pub unsafe fn window_pane_z_next(w: *mut window, wp: *mut window_pane) -> *mut window_pane {
+    if wp.is_null() {
+        return null_mut();
+    }
+    // SAFETY: the caller gives a valid window and pane.
+    let (w, wp) = unsafe { (window_id_of(w), pane_id_of(wp)) };
+    pane_list_neighbour(w, PaneList::ZIndex, wp, true).map_or(null_mut(), item_ptr)
 }
 
-/// The pane over a pane in the z order, or null (adapter for the old code that reads the z
-/// entry).
+/// The pane over a pane in the z order of its window `w`, or null (adapter for the old code that
+/// reads the z entry).
 ///
 /// # Safety
-/// `wp` points to a live or closed pane that is in the z order of a window.
-pub unsafe fn window_pane_z_prev(wp: *mut window_pane) -> *mut window_pane {
-    // SAFETY: the caller gives a valid pane.
-    unsafe { tailq_prev::<_, _, discr_zentry>(wp) }
+/// `w` points to a live or closed window and `wp` to a live or closed pane.
+pub unsafe fn window_pane_z_prev(w: *mut window, wp: *mut window_pane) -> *mut window_pane {
+    if wp.is_null() {
+        return null_mut();
+    }
+    // SAFETY: the caller gives a valid window and pane.
+    let (w, wp) = unsafe { (window_id_of(w), pane_id_of(wp)) };
+    pane_list_neighbour(w, PaneList::ZIndex, wp, false).map_or(null_mut(), item_ptr)
 }
 
 /// The last used pane of a window (the top of the stack of the last panes), or null (adapter for
@@ -3337,7 +3677,11 @@ pub unsafe fn window_pane_z_prev(wp: *mut window_pane) -> *mut window_pane {
 /// `w` points to a live or closed window.
 pub unsafe fn window_last_pane_first(w: *mut window) -> *mut window_pane {
     // SAFETY: the caller gives a valid window.
-    unsafe { tailq_first(&raw mut (*w).last_panes) }
+    pane_list_first(unsafe { window_id_of(w) }, PaneList::LastPanes).map_or(null_mut(), item_ptr)
+}
+
+fn item_ptr(item: PaneItem) -> *mut window_pane {
+    item.ptr.as_ptr()
 }
 
 /// True if a window has no panes (adapter for the old code that reads `w.panes`).
@@ -3346,25 +3690,120 @@ pub unsafe fn window_last_pane_first(w: *mut window) -> *mut window_pane {
 /// `w` points to a live or closed window.
 pub unsafe fn window_panes_empty(w: *mut window) -> bool {
     // SAFETY: the caller gives a valid window.
-    unsafe { tailq_empty(&raw mut (*w).panes) }
+    pane_list_is_empty(unsafe { window_id_of(w) }, PaneList::Panes)
 }
 
-pub unsafe fn window_pane_stack_push(stack: *mut window_panes, wp: *mut window_pane) {
+/// Insert a pane in a list of a window (adapter for the old code that has pointers). Use
+/// `window_pane_list_before` and `window_pane_list_after` to make a position from a pane pointer.
+///
+/// # Safety
+/// `w` points to a live or closed window and `wp` to a live or closed pane.
+pub unsafe fn window_pane_list_insert(
+    w: *mut window,
+    list: PaneList,
+    wp: *mut window_pane,
+    pos: PaneListPos,
+) {
+    // SAFETY: the caller gives a valid window and pane.
+    let (w, wp) = unsafe { (window_id_of(w), pane_id_of(wp)) };
+    pane_list_insert(w, list, pos, wp);
+}
+
+/// Take a pane out of a list of a window (adapter for the old code that has pointers).
+///
+/// # Safety
+/// `w` points to a live or closed window and `wp` to a live or closed pane.
+pub unsafe fn window_pane_list_remove(w: *mut window, list: PaneList, wp: *mut window_pane) {
+    // SAFETY: the caller gives a valid window and pane.
+    let (w, wp) = unsafe { (window_id_of(w), pane_id_of(wp)) };
+    pane_list_remove(w, list, wp);
+}
+
+/// Put `new` in the place of `old` in a list of a window (adapter for the old code that has
+/// pointers).
+///
+/// # Safety
+/// `w` points to a live or closed window, `old` and `new` to live or closed panes.
+pub unsafe fn window_pane_list_replace(
+    w: *mut window,
+    list: PaneList,
+    old: *mut window_pane,
+    new: *mut window_pane,
+) {
+    // SAFETY: the caller gives a valid window and panes.
+    let (w, old, new) = unsafe { (window_id_of(w), pane_id_of(old), pane_id_of(new)) };
+    pane_list_replace(w, list, old, new);
+}
+
+/// The position before a pane, for `window_pane_list_insert` (adapter for the old code that has
+/// pointers).
+///
+/// # Safety
+/// `wp` points to a live or closed pane.
+pub unsafe fn window_pane_list_before(wp: *mut window_pane) -> PaneListPos {
+    // SAFETY: the caller gives a valid pane.
+    PaneListPos::Before(unsafe { pane_id_of(wp) })
+}
+
+/// The position after a pane, for `window_pane_list_insert`.
+///
+/// # Safety
+/// `wp` points to a live or closed pane.
+pub unsafe fn window_pane_list_after(wp: *mut window_pane) -> PaneListPos {
+    // SAFETY: the caller gives a valid pane.
+    PaneListPos::After(unsafe { pane_id_of(wp) })
+}
+
+/// Put a pane on the top of the stack of the last panes of a window, and mark it as visited.
+pub unsafe fn window_pane_stack_push(w: *mut window, wp: *mut window_pane) {
     unsafe {
         if !wp.is_null() {
-            window_pane_stack_remove(stack, wp);
-            tailq_insert_head::<_, discr_sentry>(stack, wp);
+            window_pane_stack_remove(w, wp);
+            window_pane_list_insert(w, PaneList::LastPanes, wp, PaneListPos::Head);
             (*wp).flags |= window_pane_flags::PANE_VISITED;
         }
     }
 }
 
-pub unsafe fn window_pane_stack_remove(stack: *mut window_panes, wp: *mut window_pane) {
+/// Take a pane out of the stack of the last panes of a window if it is marked as visited. The
+/// mark is the pane's own: C takes the entry out of the list that holds it, whichever head is
+/// given (swap-pane between windows leaves a pane in the stack of its old window). So if the
+/// pane is not in the stack of `w`, it leaves the stack of the window that holds it.
+pub unsafe fn window_pane_stack_remove(w: *mut window, wp: *mut window_pane) {
     unsafe {
         if !wp.is_null() && (*wp).flags.intersects(window_pane_flags::PANE_VISITED) {
-            tailq_remove::<_, crate::discr_sentry>(stack, wp);
+            let (w, id) = (window_id_of(w), pane_id_of(wp));
+            if !pane_list_remove(w, PaneList::LastPanes, id) {
+                for o in all_window_ids().collect::<Vec<_>>() {
+                    if pane_list_remove(o, PaneList::LastPanes, id) {
+                        break;
+                    }
+                }
+            }
             (*wp).flags &= !window_pane_flags::PANE_VISITED;
         }
+    }
+}
+
+/// Respawn: take the first pane out of the list of panes, free the layout, destroy all the other
+/// panes, and put the first pane at the head again. Gives the first pane, or null if the window
+/// has none (then nothing else happens).
+///
+/// # Safety
+/// `w` points to a live window.
+pub unsafe fn window_respawn_first_pane(w: *mut window) -> *mut window_pane {
+    unsafe {
+        let wp0 = window_pane_first(w);
+        if wp0.is_null() {
+            return null_mut();
+        }
+        window_pane_list_remove(w, PaneList::Panes, wp0);
+
+        layout_free(w, false);
+        window_destroy_panes(w);
+
+        window_pane_list_insert(w, PaneList::Panes, wp0, PaneListPos::Head);
+        wp0
     }
 }
 
@@ -4012,21 +4451,20 @@ mod tests {
 
     /// A window with no panes and no session, in the table with `refs` references.
     fn new_window(id: u32, refs: u32) {
-        // SAFETY: all zero bytes are a valid window, except for the list of winlinks (a Vec),
-        // which is written before anything reads it.
+        // SAFETY: all zero bytes are a valid window, except for the lists (Vecs), which are
+        // written before anything reads them.
         let mut b = unsafe { xcalloc_box::<window>() };
-        // SAFETY: the field is valid for writes, and the zero bytes are not dropped.
-        unsafe { std::ptr::write(&raw mut b.winlinks, Vec::new()) };
+        // SAFETY: the fields are valid for writes, and the zero bytes are not dropped.
+        unsafe {
+            std::ptr::write(&raw mut b.winlinks, Vec::new());
+            std::ptr::write(&raw mut b.panes, Vec::new());
+            std::ptr::write(&raw mut b.z_index, Vec::new());
+            std::ptr::write(&raw mut b.last_panes, Vec::new());
+        }
         b.id = id;
         // SAFETY: a set of options with no parent.
         b.options = unsafe { OwnedOptions::from_raw(options_create(null_mut())) };
-        let w = with_state(|s| s.windows.insert(WindowId(id), b, refs)).as_ptr();
-        // SAFETY: `w` is the window just made.
-        unsafe {
-            tailq_init(&raw mut (*w).panes);
-            tailq_init(&raw mut (*w).z_index);
-            tailq_init(&raw mut (*w).last_panes);
-        }
+        with_state(|s| s.windows.insert(WindowId(id), b, refs));
     }
 
     #[test]
@@ -4634,67 +5072,238 @@ mod tests {
         assert_eq!(session_group_of(ids[0]), None);
     }
 
-    /// Zeroed memory for a `T` that is never read as a whole and never freed: the pane walks read
-    /// the list heads and the list entries only.
-    fn leak_zeroed<T>() -> *mut T {
-        Box::into_raw(Box::<std::mem::MaybeUninit<T>>::new_zeroed()).cast()
+    /// A window with no panes in the table, and `n` panes (IDs 0 to n-1) in the pane table that
+    /// are in no list. Gives the window and the panes.
+    fn window_with_panes(id: u32, n: u32) -> (*mut window, Vec<*mut window_pane>) {
+        new_window(id, 1);
+        let panes = (0..n)
+            .map(|i| {
+                // SAFETY: all zero bytes are a valid pane.
+                let mut b = unsafe { xcalloc_box::<window_pane>() };
+                b.id = i;
+                with_state(|s| s.panes.insert(PaneId(i), b, 1)).as_ptr()
+            })
+            .collect();
+        (window_ptr(WindowId(id)), panes)
+    }
+
+    fn ptrs(it: impl Iterator<Item = NonNull<window_pane>>) -> Vec<*mut window_pane> {
+        it.map(NonNull::as_ptr).collect()
     }
 
     #[test]
     fn the_pane_walks_keep_the_list_order_and_read_the_next_pane_first() {
-        let w = leak_zeroed::<window>();
-        let p: Vec<*mut window_pane> = (0..3).map(|_| leak_zeroed()).collect();
-        let ptrs = |it: &mut dyn Iterator<Item = NonNull<window_pane>>| {
-            it.map(NonNull::as_ptr).collect::<Vec<_>>()
-        };
-        // SAFETY: the window and the panes are valid memory that these lists use only.
+        let (w, p) = window_with_panes(910, 3);
+        let wid = WindowId(910);
+        // SAFETY: the window and the panes are in the tables.
         unsafe {
-            tailq_init(&raw mut (*w).panes);
-            tailq_init(&raw mut (*w).z_index);
-            tailq_init(&raw mut (*w).last_panes);
             assert!(window_panes_empty(w));
             assert!(window_pane_first(w).is_null());
             assert!(window_pane_last(w).is_null());
             assert!(window_last_pane_first(w).is_null());
-            assert!(ptrs(&mut window_panes(w)).is_empty());
+            assert!(ptrs(window_panes(w)).is_empty());
 
             // List order p0 p1 p2, z order p2 p0 p1, stack of last panes p1 p0.
             for &wp in &p {
-                tailq_insert_tail::<_, discr_entry>(&raw mut (*w).panes, wp);
+                window_pane_list_insert(w, PaneList::Panes, wp, PaneListPos::Tail);
             }
             for wp in [p[2], p[0], p[1]] {
-                tailq_insert_tail::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+                window_pane_list_insert(w, PaneList::ZIndex, wp, PaneListPos::Tail);
             }
-            for wp in [p[1], p[0]] {
-                tailq_insert_tail::<_, discr_sentry>(&raw mut (*w).last_panes, wp);
-            }
+            window_pane_stack_push(w, p[0]);
+            window_pane_stack_push(w, p[1]);
 
             assert!(!window_panes_empty(w));
-            assert_eq!(ptrs(&mut window_panes(w)), [p[0], p[1], p[2]]);
-            assert_eq!(ptrs(&mut window_panes(w).rev()), [p[2], p[1], p[0]]);
-            assert_eq!(ptrs(&mut window_z_panes(w)), [p[2], p[0], p[1]]);
-            assert_eq!(ptrs(&mut window_z_panes(w).rev()), [p[1], p[0], p[2]]);
-            assert_eq!(ptrs(&mut window_last_panes(w)), [p[1], p[0]]);
+            assert_eq!(ptrs(window_panes(w)), [p[0], p[1], p[2]]);
+            assert_eq!(ptrs(window_panes(w).rev()), [p[2], p[1], p[0]]);
+            assert_eq!(ptrs(window_z_panes(w)), [p[2], p[0], p[1]]);
+            assert_eq!(ptrs(window_z_panes(w).rev()), [p[1], p[0], p[2]]);
+            assert_eq!(ptrs(window_last_panes(w)), [p[1], p[0]]);
             assert_eq!(window_pane_first(w), p[0]);
             assert_eq!(window_pane_last(w), p[2]);
             assert_eq!(window_last_pane_first(w), p[1]);
-            assert_eq!(window_pane_next(p[0]), p[1]);
-            assert!(window_pane_next(p[2]).is_null());
-            assert_eq!(window_pane_prev(p[2]), p[1]);
-            assert!(window_pane_prev(p[0]).is_null());
-            assert_eq!(window_pane_z_next(p[2]), p[0]);
-            assert!(window_pane_z_next(p[1]).is_null());
-            assert_eq!(window_pane_z_prev(p[1]), p[0]);
-            assert!(window_pane_z_prev(p[2]).is_null());
+            assert_eq!(window_pane_next(w, p[0]), p[1]);
+            assert!(window_pane_next(w, p[2]).is_null());
+            assert_eq!(window_pane_prev(w, p[2]), p[1]);
+            assert!(window_pane_prev(w, p[0]).is_null());
+            assert_eq!(window_pane_z_next(w, p[2]), p[0]);
+            assert!(window_pane_z_next(w, p[1]).is_null());
+            assert_eq!(window_pane_z_prev(w, p[1]), p[0]);
+            assert!(window_pane_z_prev(w, p[2]).is_null());
+            assert!(window_pane_next(w, null_mut()).is_null());
+            assert!((*p[0]).flags.intersects(window_pane_flags::PANE_VISITED));
 
             // A body that removes the current pane still reaches the others.
             let mut seen = Vec::new();
             for wp in window_panes(w).map(NonNull::as_ptr) {
                 seen.push(wp);
-                tailq_remove::<_, discr_entry>(&raw mut (*w).panes, wp);
+                window_pane_list_remove(w, PaneList::Panes, wp);
             }
             assert_eq!(seen, [p[0], p[1], p[2]]);
             assert!(window_panes_empty(w));
+
+            // A body that removes the next pane: the walk goes on after the current pane.
+            for &wp in &p {
+                window_pane_list_insert(w, PaneList::Panes, wp, PaneListPos::Tail);
+            }
+            let mut seen = Vec::new();
+            for wp in window_panes(w).map(NonNull::as_ptr) {
+                seen.push(wp);
+                window_pane_list_remove(w, PaneList::Panes, p[1]);
+            }
+            assert_eq!(seen, [p[0], p[2]]);
+
+            // Take the stack apart as `window_destroy_panes` does.
+            while !window_last_pane_first(w).is_null() {
+                window_pane_stack_remove(w, window_last_pane_first(w));
+            }
+            assert!(ptrs(window_last_panes(w)).is_empty());
+            assert!(!(*p[0]).flags.intersects(window_pane_flags::PANE_VISITED));
+        }
+        assert_eq!(
+            pane_list_first(wid, PaneList::Panes).map(|i| i.id),
+            Some(PaneId(0))
+        );
+    }
+
+    #[test]
+    fn the_insert_positions_and_the_replace_keep_the_tailq_results() {
+        let (w, _) = window_with_panes(911, 10);
+        let wid = WindowId(911);
+        let list = || {
+            with_pane_list(wid, PaneList::Panes, |v| {
+                v.iter().map(|p| p.id.0).collect::<Vec<_>>()
+            })
+            .unwrap()
+        };
+        let ins = |pos, p| pane_list_insert(wid, PaneList::Panes, pos, PaneId(p));
+        // An empty list takes the head, the tail, and a missing neighbour.
+        ins(PaneListPos::Head, 0);
+        assert_eq!(list(), [0]);
+        ins(PaneListPos::Tail, 1);
+        ins(PaneListPos::Head, 2);
+        assert_eq!(list(), [2, 0, 1]);
+        ins(PaneListPos::Before(PaneId(0)), 3);
+        assert_eq!(list(), [2, 3, 0, 1]);
+        ins(PaneListPos::After(PaneId(1)), 4);
+        assert_eq!(list(), [2, 3, 0, 1, 4]);
+        // A pane is in a list once: a new place takes the old one.
+        ins(PaneListPos::After(PaneId(2)), 4);
+        assert_eq!(list(), [2, 4, 3, 0, 1]);
+        // A neighbour that is not in the list gives the tail.
+        ins(PaneListPos::Before(PaneId(9)), 2);
+        assert_eq!(list(), [4, 3, 0, 1, 2]);
+        // Replace puts the new pane in the place of the old one.
+        pane_list_replace(wid, PaneList::Panes, PaneId(0), PaneId(9));
+        assert_eq!(list(), [4, 3, 9, 1, 2]);
+        pane_list_replace(wid, PaneList::Panes, PaneId(7), PaneId(8));
+        assert_eq!(list(), [4, 3, 9, 1, 2]);
+        // The neighbours are read as the old links of a removed pane are.
+        let n = pane_neighbours(wid, PaneId(9));
+        pane_list_remove(wid, PaneList::Panes, PaneId(9));
+        assert_eq!(n.prev, Some(PaneId(3)));
+        assert_eq!(n.next, Some(PaneId(1)));
+        assert_eq!(
+            pane_neighbours(wid, PaneId(4)),
+            PaneNeighbours {
+                prev: None,
+                next: Some(PaneId(3))
+            }
+        );
+        assert!(!w.is_null());
+    }
+
+    #[test]
+    fn a_long_list_is_walked_in_order_and_a_change_in_the_body_is_seen() {
+        let n = WALK_COPY as u32 + 3;
+        let (w, p) = window_with_panes(914, n);
+        // SAFETY: the window and the panes are in the tables.
+        unsafe {
+            for &wp in &p {
+                window_pane_list_insert(w, PaneList::Panes, wp, PaneListPos::Tail);
+            }
+            assert_eq!(ptrs(window_panes(w)), p);
+            let back: Vec<_> = p.iter().rev().copied().collect();
+            assert_eq!(ptrs(window_panes(w).rev()), back);
+            // The body takes out the next pane: the walk skips it (a long list asks at each step).
+            let mut seen = Vec::new();
+            for wp in window_panes(w).map(NonNull::as_ptr) {
+                seen.push(wp);
+                if wp == p[0] {
+                    window_pane_list_remove(w, PaneList::Panes, p[1]);
+                }
+            }
+            assert_eq!(seen.len(), p.len() - 1);
+            assert!(!seen.contains(&p[1]));
+            // A short list does the same after a change: take out the pane after the next one.
+            window_pane_list_insert(
+                w,
+                PaneList::Panes,
+                p[1],
+                PaneListPos::After(pane_id_of(p[0])),
+            );
+            for &wp in &p[5..] {
+                window_pane_list_remove(w, PaneList::Panes, wp);
+            }
+            let mut seen = Vec::new();
+            for wp in window_panes(w).map(NonNull::as_ptr) {
+                seen.push(wp);
+                if wp == p[0] {
+                    window_pane_list_remove(w, PaneList::Panes, p[2]);
+                }
+            }
+            assert_eq!(seen, [p[0], p[1], p[3], p[4]]);
+            // A pane added in the body is not in the walk, and a walk that is over stays over.
+            let mut walk = window_panes(w);
+            while walk.next().is_some() {}
+            window_pane_list_insert(w, PaneList::Panes, p[9], PaneListPos::Tail);
+            assert!(walk.next().is_none());
+        }
+    }
+
+    #[test]
+    fn the_pointer_of_a_list_item_is_the_table_pointer_of_its_id() {
+        let (w, p) = window_with_panes(915, 2);
+        // SAFETY: the window and the panes are in the tables.
+        unsafe {
+            window_pane_list_insert(w, PaneList::Panes, p[0], PaneListPos::Tail);
+            window_pane_list_insert(w, PaneList::ZIndex, p[0], PaneListPos::Tail);
+            window_pane_stack_push(w, p[1]);
+            assert_eq!(
+                with_pane_list(WindowId(915), PaneList::Panes, |v| v[0].ptr.as_ptr()),
+                Some(p[0])
+            );
+            #[cfg(debug_assertions)]
+            {
+                graph_check();
+                // The mirror of an item that is not the table pointer.
+                with_state(|st| {
+                    st.windows.with_mut_any(WindowId(915), |w| {
+                        w.panes[0].ptr = NonNull::dangling();
+                    })
+                });
+                assert!(std::panic::catch_unwind(graph_check).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn the_stack_remove_takes_a_visited_pane_out_of_the_stack_that_holds_it() {
+        let (a, p) = window_with_panes(912, 1);
+        new_window(913, 1);
+        let b = window_ptr(WindowId(913));
+        // SAFETY: the windows and the pane are in the tables.
+        unsafe {
+            // swap-pane between windows leaves a pane in the stack of its old window, and asks
+            // for the remove with the other window.
+            window_pane_stack_push(a, p[0]);
+            window_pane_stack_remove(b, p[0]);
+            assert!(window_last_pane_first(a).is_null());
+            assert!(!(*p[0]).flags.intersects(window_pane_flags::PANE_VISITED));
+            // A pane that is not marked is left as it is.
+            window_pane_list_insert(a, PaneList::LastPanes, p[0], PaneListPos::Head);
+            window_pane_stack_remove(a, p[0]);
+            assert_eq!(window_last_pane_first(a), p[0]);
         }
     }
 }

@@ -163,9 +163,9 @@ pub unsafe fn cmd_select_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd
             // spawned without being visited (for example split-window -d).
             lastwp = window_last_pane_first(w);
             if lastwp.is_null() && window_count_panes(w, true) == 2 {
-                lastwp = window_pane_prev((*w).active);
+                lastwp = window_pane_prev(w, (*w).active);
                 if lastwp.is_null() {
-                    lastwp = window_pane_next((*w).active);
+                    lastwp = window_pane_next(w, (*w).active);
                 }
             }
             if lastwp.is_null() {

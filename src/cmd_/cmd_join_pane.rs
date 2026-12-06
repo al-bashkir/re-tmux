@@ -13,7 +13,6 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use crate::cmd_resize_pane::cmd_resize_pane_mouse_position;
-use crate::compat::queue::{tailq_insert_after, tailq_insert_before, tailq_remove};
 use crate::options_::options_set_parent;
 use crate::*;
 
@@ -64,22 +63,22 @@ unsafe fn cmd_join_pane_first_tiled(w: *mut window) -> *mut window_pane {
 }
 
 /// The pane before `wp` in the Z order that is not hidden (it has a cell), or null.
-unsafe fn cmd_join_pane_prev_visible(wp: *mut window_pane) -> *mut window_pane {
+unsafe fn cmd_join_pane_prev_visible(w: *mut window, wp: *mut window_pane) -> *mut window_pane {
     unsafe {
-        let mut owp = window_pane_z_prev(wp);
+        let mut owp = window_pane_z_prev(w, wp);
         while !owp.is_null() && (*owp).layout_cell.is_null() {
-            owp = window_pane_z_prev(owp);
+            owp = window_pane_z_prev(w, owp);
         }
         owp
     }
 }
 
 /// The pane after `wp` in the Z order that is not hidden (it has a cell), or null.
-unsafe fn cmd_join_pane_next_visible(wp: *mut window_pane) -> *mut window_pane {
+unsafe fn cmd_join_pane_next_visible(w: *mut window, wp: *mut window_pane) -> *mut window_pane {
     unsafe {
-        let mut owp = window_pane_z_next(wp);
+        let mut owp = window_pane_z_next(w, wp);
         while !owp.is_null() && (*owp).layout_cell.is_null() {
-            owp = window_pane_z_next(owp);
+            owp = window_pane_z_next(w, owp);
         }
         owp
     }
@@ -89,9 +88,10 @@ unsafe fn cmd_join_pane_next_visible(wp: *mut window_pane) -> *mut window_pane {
 unsafe fn cmd_join_pane_z_before(w: *mut window, wp: *mut window_pane, owp: *mut window_pane) {
     unsafe {
         if owp.is_null() {
-            tailq_insert_tail::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+            window_pane_list_insert(w, PaneList::ZIndex, wp, PaneListPos::Tail);
         } else {
-            tailq_insert_before::<_, discr_zentry>(owp, wp);
+            let pos = window_pane_list_before(owp);
+            window_pane_list_insert(w, PaneList::ZIndex, wp, pos);
         }
     }
 }
@@ -136,43 +136,46 @@ unsafe fn cmd_join_pane_place(
                 (xoff, yoff) = ((3 * wx) / 4 - px / 2, (3 * wy) / 4 - py / 2);
             }
             "front" => {
-                tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
-                tailq_insert_head::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+                window_pane_list_insert(w, PaneList::ZIndex, wp, PaneListPos::Head);
             }
             "back" => {
-                tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+                window_pane_list_remove(w, PaneList::ZIndex, wp);
                 cmd_join_pane_z_before(w, wp, cmd_join_pane_first_tiled(w));
             }
             "forward" => {
-                let owp = cmd_join_pane_prev_visible(wp);
+                let owp = cmd_join_pane_prev_visible(w, wp);
                 if !owp.is_null() {
-                    tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
-                    tailq_insert_before::<_, discr_zentry>(owp, wp);
+                    window_pane_list_remove(w, PaneList::ZIndex, wp);
+                    let pos = window_pane_list_before(owp);
+                    window_pane_list_insert(w, PaneList::ZIndex, wp, pos);
                 }
             }
             "backward" => {
-                let owp = cmd_join_pane_next_visible(wp);
+                let owp = cmd_join_pane_next_visible(w, wp);
                 if !owp.is_null() && window_pane_is_floating(owp) {
-                    tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
-                    tailq_insert_after::<_, discr_zentry>(&raw mut (*w).z_index, owp, wp);
+                    window_pane_list_remove(w, PaneList::ZIndex, wp);
+                    let pos = window_pane_list_after(owp);
+                    window_pane_list_insert(w, PaneList::ZIndex, wp, pos);
                 }
             }
             "forward-loop" => {
-                let owp = cmd_join_pane_prev_visible(wp);
-                tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+                let owp = cmd_join_pane_prev_visible(w, wp);
+                window_pane_list_remove(w, PaneList::ZIndex, wp);
                 if owp.is_null() {
                     cmd_join_pane_z_before(w, wp, cmd_join_pane_first_tiled(w));
                 } else {
-                    tailq_insert_before::<_, discr_zentry>(owp, wp);
+                    let pos = window_pane_list_before(owp);
+                    window_pane_list_insert(w, PaneList::ZIndex, wp, pos);
                 }
             }
             "backward-loop" => {
-                let owp = cmd_join_pane_next_visible(wp);
-                tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+                let owp = cmd_join_pane_next_visible(w, wp);
+                window_pane_list_remove(w, PaneList::ZIndex, wp);
                 if !owp.is_null() && window_pane_is_floating(owp) {
-                    tailq_insert_after::<_, discr_zentry>(&raw mut (*w).z_index, owp, wp);
+                    let pos = window_pane_list_after(owp);
+                    window_pane_list_insert(w, PaneList::ZIndex, wp, pos);
                 } else {
-                    tailq_insert_head::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+                    window_pane_list_insert(w, PaneList::ZIndex, wp, PaneListPos::Head);
                 }
             }
             _ => {
@@ -365,7 +368,7 @@ unsafe fn cmd_join_pane_zindex(
                 return cmd_retval::CMD_RETURN_ERROR;
             }
         };
-        tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+        window_pane_list_remove(w, PaneList::ZIndex, wp);
 
         // The first pane that is tiled, or the one at the index (the hidden panes are not
         // counted): the pane goes before it.
@@ -381,7 +384,7 @@ unsafe fn cmd_join_pane_zindex(
                 }
                 n += 1;
             }
-            owp = window_pane_z_next(owp);
+            owp = window_pane_z_next(w, owp);
         }
         cmd_join_pane_z_before(w, wp, owp);
 
@@ -420,8 +423,7 @@ unsafe fn cmd_join_pane_tile(
         }
         (*lc).flags &= !LAYOUT_CELL_FLOATING;
 
-        tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
-        tailq_insert_tail::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+        window_pane_list_insert(w, PaneList::ZIndex, wp, PaneListPos::Tail);
 
         if !args_has(args, 'd') {
             window_set_active_pane(w, wp, 1);
@@ -518,19 +520,21 @@ unsafe fn cmd_join_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
         if src_w != dst_w {
             window_lost_pane(src_w, src_wp);
         }
-        tailq_remove::<_, discr_entry>(&raw mut (*src_w).panes, src_wp);
-        tailq_remove::<_, discr_zentry>(&raw mut (*src_w).z_index, src_wp);
+        window_pane_list_remove(src_w, PaneList::Panes, src_wp);
+        window_pane_list_remove(src_w, PaneList::ZIndex, src_wp);
 
         (*src_wp).window = dst_w;
         options_set_parent(&mut *(*src_wp).options_ptr(), (*dst_w).options_ptr());
         (*src_wp).flags |=
             window_pane_flags::PANE_STYLECHANGED | window_pane_flags::PANE_THEMECHANGED;
         if flags.intersects(SPAWN_BEFORE) {
-            tailq_insert_before::<_, discr_entry>(dst_wp, src_wp);
-            tailq_insert_before::<_, discr_zentry>(dst_wp, src_wp);
+            let pos = window_pane_list_before(dst_wp);
+            window_pane_list_insert(dst_w, PaneList::Panes, src_wp, pos);
+            window_pane_list_insert(dst_w, PaneList::ZIndex, src_wp, pos);
         } else {
-            tailq_insert_after::<_, discr_entry>(&raw mut (*dst_w).panes, dst_wp, src_wp);
-            tailq_insert_after::<_, discr_zentry>(&raw mut (*dst_w).z_index, dst_wp, src_wp);
+            let pos = window_pane_list_after(dst_wp);
+            window_pane_list_insert(dst_w, PaneList::Panes, src_wp, pos);
+            window_pane_list_insert(dst_w, PaneList::ZIndex, src_wp, pos);
         }
         layout_assign_pane(lc, src_wp, 0);
         redraw_invalidate_scene(dst_w);

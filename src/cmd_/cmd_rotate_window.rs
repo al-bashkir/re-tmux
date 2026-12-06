@@ -11,7 +11,6 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::compat::queue::{tailq_insert_head, tailq_insert_tail, tailq_remove};
 use crate::*;
 
 pub static CMD_ROTATE_WINDOW_ENTRY: cmd_entry = cmd_entry {
@@ -50,8 +49,7 @@ unsafe fn cmd_rotate_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
 
         if args_has(args, 'D') {
             wp = window_pane_last(w);
-            tailq_remove::<_, discr_entry>(&raw mut (*w).panes, wp);
-            tailq_insert_head::<_, discr_entry>(&raw mut (*w).panes, wp);
+            window_pane_list_insert(w, PaneList::Panes, wp, PaneListPos::Head);
 
             lc = (*wp).layout_cell;
             xoff = (*wp).xoff;
@@ -62,7 +60,7 @@ unsafe fn cmd_rotate_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
 
             for wp_ in window_panes(w).map(NonNull::as_ptr) {
                 wp = wp_;
-                let wp2 = window_pane_next(wp);
+                let wp2 = window_pane_next(w, wp);
                 if wp2.is_null() {
                     break;
                 }
@@ -82,14 +80,13 @@ unsafe fn cmd_rotate_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
             (*wp).yoff = yoff;
             window_pane_resize(wp, sx, sy);
 
-            wp = window_pane_prev((*w).active);
+            wp = window_pane_prev(w, (*w).active);
             if wp.is_null() {
                 wp = window_pane_last(w);
             }
         } else {
             wp = window_pane_first(w);
-            tailq_remove::<_, discr_entry>(&raw mut (*w).panes, wp);
-            tailq_insert_tail::<_, discr_entry>(&raw mut (*w).panes, wp);
+            window_pane_list_insert(w, PaneList::Panes, wp, PaneListPos::Tail);
 
             lc = (*wp).layout_cell;
             xoff = (*wp).xoff;
@@ -98,7 +95,7 @@ unsafe fn cmd_rotate_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
             sy = (*wp).sy;
             for wp_ in window_panes(w).rev().map(NonNull::as_ptr) {
                 wp = wp_;
-                let wp2 = window_pane_prev(wp);
+                let wp2 = window_pane_prev(w, wp);
                 if wp2.is_null() {
                     break;
                 }
@@ -118,7 +115,7 @@ unsafe fn cmd_rotate_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
             (*wp).yoff = yoff;
             window_pane_resize(wp, sx, sy);
 
-            wp = window_pane_next((*w).active);
+            wp = window_pane_next(w, (*w).active);
             if wp.is_null() {
                 wp = window_pane_first(w);
             }

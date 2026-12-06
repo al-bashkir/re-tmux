@@ -501,6 +501,20 @@ pub trait IdList {
     /// The entry after `id` (`None` if `id` is the last entry or is not in the list).
     fn after(&self, id: Self::Id) -> Option<Self::Id>;
     fn contains(&self, id: Self::Id) -> bool;
+
+    /// The next step of a walk that is at `cur`, with `next` read before the body ran: the entry
+    /// to give now and the entry after it. `next` if it is still in the list, else the entry after
+    /// `cur` if `cur` is still in the list, else `None`. A list can answer in one read.
+    fn advance(&self, cur: Self::Id, next: Self::Id) -> Option<(Self::Id, Option<Self::Id>)> {
+        let n = if self.contains(next) {
+            next
+        } else if self.contains(cur) {
+            self.after(cur)?
+        } else {
+            return None;
+        };
+        Some((n, self.after(n)))
+    }
 }
 
 enum WalkState<I> {
@@ -531,33 +545,31 @@ impl<L: IdList> IdWalk<L> {
             state: WalkState::Start,
         }
     }
+
+    /// A walk that has given `cur` and has `next` as the entry after it (as `IdWalk` has them
+    /// before the body of a loop runs).
+    pub fn resume(list: L, cur: L::Id, next: Option<L::Id>) -> Self {
+        Self {
+            list,
+            state: WalkState::At { cur, next },
+        }
+    }
 }
 
 impl<L: IdList> Iterator for IdWalk<L> {
     type Item = L::Id;
 
     fn next(&mut self) -> Option<L::Id> {
-        let cur = match self.state {
-            WalkState::Start => self.list.first(),
-            WalkState::At { cur, next } => next.and_then(|next| {
-                if self.list.contains(next) {
-                    Some(next)
-                } else if self.list.contains(cur) {
-                    self.list.after(cur)
-                } else {
-                    None
-                }
-            }),
+        let step = match self.state {
+            WalkState::Start => self.list.first().map(|cur| (cur, self.list.after(cur))),
+            WalkState::At { cur, next } => next.and_then(|next| self.list.advance(cur, next)),
             WalkState::Done => None,
         };
-        let Some(cur) = cur else {
+        let Some((cur, next)) = step else {
             self.state = WalkState::Done;
             return None;
         };
-        self.state = WalkState::At {
-            cur,
-            next: self.list.after(cur),
-        };
+        self.state = WalkState::At { cur, next };
         Some(cur)
     }
 }
@@ -753,10 +765,6 @@ pub fn all_windows() -> impl Iterator<Item = NonNull<window>> {
 }
 
 /// All live windows in window ID order, as IDs (a cursor).
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used when rewritten code walks windows by ID")
-)]
 pub fn all_window_ids() -> impl Iterator<Item = WindowId> {
     live_id_cursor(|s| &s.windows)
 }
@@ -1059,6 +1067,17 @@ pub fn graph_check() {
                 id.0,
                 wid.0
             ),
+        }
+    }
+    for w in all_windows().map(NonNull::as_ptr) {
+        // SAFETY: `all_windows` gives live windows only. The lists are only read.
+        let (id, lists) = unsafe { ((*w).id, [&(*w).panes, &(*w).z_index, &(*w).last_panes]) };
+        for item in lists.into_iter().flatten() {
+            assert!(
+                std::ptr::eq(pane_ptr_any(item.id), item.ptr.as_ptr()),
+                "window @{id}: pane list item %{} is not the table pointer of its ID",
+                item.id.0
+            );
         }
     }
     for s in all_sessions().map(NonNull::as_ptr) {

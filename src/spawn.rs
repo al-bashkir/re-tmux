@@ -147,13 +147,7 @@ pub unsafe fn spawn_window(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut 
                 return null_mut();
             }
 
-            (*sc).wp0 = window_pane_first(w);
-            tailq_remove::<_, discr_entry>(&raw mut (*w).panes, (*sc).wp0);
-
-            layout_free(w, false);
-            window_destroy_panes(w);
-
-            tailq_insert_head::<_, discr_entry>(&raw mut (*w).panes, (*sc).wp0);
+            (*sc).wp0 = window_respawn_first_pane(w);
             window_pane_resize((*sc).wp0, (*w).sx, (*w).sy);
 
             layout_init(w, (*sc).wp0);

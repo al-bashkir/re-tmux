@@ -372,7 +372,7 @@ unsafe fn screen_write_pane_is_obscured(ctx: *mut screen_write_ctx) -> bool {
 
         let mut wp = base;
         loop {
-            wp = window_pane_z_prev(wp);
+            wp = window_pane_z_prev(w, wp);
             if wp.is_null() {
                 return false;
             }

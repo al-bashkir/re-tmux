@@ -11,7 +11,6 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::compat::queue::{tailq_insert_after, tailq_insert_head, tailq_remove, tailq_replace};
 use crate::options_::*;
 use crate::*;
 
@@ -34,20 +33,26 @@ pub static CMD_SWAP_PANE_ENTRY: cmd_entry = cmd_entry {
 };
 
 /// The first pane from `wp` on, in the list order, with a tiled cell, or null.
-unsafe fn cmd_swap_pane_next_tiled_pane(mut wp: *mut window_pane) -> *mut window_pane {
+unsafe fn cmd_swap_pane_next_tiled_pane(
+    w: *mut window,
+    mut wp: *mut window_pane,
+) -> *mut window_pane {
     unsafe {
         while !wp.is_null() && !layout_cell_is_tiled((*wp).layout_cell) {
-            wp = window_pane_next(wp);
+            wp = window_pane_next(w, wp);
         }
         wp
     }
 }
 
 /// The first pane from `wp` back, in the list order, with a tiled cell, or null.
-unsafe fn cmd_swap_pane_prev_tiled_pane(mut wp: *mut window_pane) -> *mut window_pane {
+unsafe fn cmd_swap_pane_prev_tiled_pane(
+    w: *mut window,
+    mut wp: *mut window_pane,
+) -> *mut window_pane {
     unsafe {
         while !wp.is_null() && !layout_cell_is_tiled((*wp).layout_cell) {
-            wp = window_pane_prev(wp);
+            wp = window_pane_prev(w, wp);
         }
         wp
     }
@@ -84,9 +89,9 @@ unsafe fn cmd_swap_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
                     break 'out;
                 }
                 src_w = dst_w;
-                src_wp = cmd_swap_pane_next_tiled_pane(window_pane_next(dst_wp));
+                src_wp = cmd_swap_pane_next_tiled_pane(dst_w, window_pane_next(dst_w, dst_wp));
                 if src_wp.is_null() {
-                    src_wp = cmd_swap_pane_next_tiled_pane(window_pane_first(dst_w));
+                    src_wp = cmd_swap_pane_next_tiled_pane(dst_w, window_pane_first(dst_w));
                 }
             } else if args_has(args, 'U') {
                 if window_pane_is_floating(dst_wp) {
@@ -95,9 +100,9 @@ unsafe fn cmd_swap_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
                     break 'out;
                 }
                 src_w = dst_w;
-                src_wp = cmd_swap_pane_prev_tiled_pane(window_pane_prev(dst_wp));
+                src_wp = cmd_swap_pane_prev_tiled_pane(dst_w, window_pane_prev(dst_w, dst_wp));
                 if src_wp.is_null() {
-                    src_wp = cmd_swap_pane_prev_tiled_pane(window_pane_last(dst_w));
+                    src_wp = cmd_swap_pane_prev_tiled_pane(dst_w, window_pane_last(dst_w));
                 }
             }
 
@@ -112,30 +117,32 @@ unsafe fn cmd_swap_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
             server_client_remove_pane(src_wp);
             server_client_remove_pane(dst_wp);
 
-            let mut tmp_wp = window_pane_prev(dst_wp);
-            tailq_remove::<_, discr_entry>(&raw mut (*dst_w).panes, dst_wp);
-            tailq_replace::<_, discr_entry>(&raw mut (*src_w).panes, src_wp, dst_wp);
+            let mut tmp_wp = window_pane_prev(dst_w, dst_wp);
+            window_pane_list_remove(dst_w, PaneList::Panes, dst_wp);
+            window_pane_list_replace(src_w, PaneList::Panes, src_wp, dst_wp);
             if tmp_wp == src_wp {
                 tmp_wp = dst_wp;
             }
             if tmp_wp.is_null() {
-                tailq_insert_head::<_, discr_entry>(&raw mut (*dst_w).panes, src_wp);
+                window_pane_list_insert(dst_w, PaneList::Panes, src_wp, PaneListPos::Head);
             } else {
-                tailq_insert_after::<_, discr_entry>(&raw mut (*dst_w).panes, tmp_wp, src_wp);
+                let pos = window_pane_list_after(tmp_wp);
+                window_pane_list_insert(dst_w, PaneList::Panes, src_wp, pos);
             }
 
             // From 3b19536df9 (a later commit): swap the panes on the Z index list as well. The
             // redraw code walks that list and stops only at the pane it started from.
-            tmp_wp = window_pane_z_prev(dst_wp);
-            tailq_remove::<_, discr_zentry>(&raw mut (*dst_w).z_index, dst_wp);
-            tailq_replace::<_, discr_zentry>(&raw mut (*src_w).z_index, src_wp, dst_wp);
+            tmp_wp = window_pane_z_prev(dst_w, dst_wp);
+            window_pane_list_remove(dst_w, PaneList::ZIndex, dst_wp);
+            window_pane_list_replace(src_w, PaneList::ZIndex, src_wp, dst_wp);
             if tmp_wp == src_wp {
                 tmp_wp = dst_wp;
             }
             if tmp_wp.is_null() {
-                tailq_insert_head::<_, discr_zentry>(&raw mut (*dst_w).z_index, src_wp);
+                window_pane_list_insert(dst_w, PaneList::ZIndex, src_wp, PaneListPos::Head);
             } else {
-                tailq_insert_after::<_, discr_zentry>(&raw mut (*dst_w).z_index, tmp_wp, src_wp);
+                let pos = window_pane_list_after(tmp_wp);
+                window_pane_list_insert(dst_w, PaneList::ZIndex, src_wp, pos);
             }
 
             let src_lc = (*src_wp).layout_cell;
@@ -182,8 +189,8 @@ unsafe fn cmd_swap_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
                 }
             }
             if src_w != dst_w {
-                window_pane_stack_remove(&raw mut (*src_w).last_panes, src_wp);
-                window_pane_stack_remove(&raw mut (*dst_w).last_panes, dst_wp);
+                window_pane_stack_remove(src_w, src_wp);
+                window_pane_stack_remove(dst_w, dst_wp);
                 colour_palette_from_option(Some(&mut (*src_wp).palette), (*src_wp).options_ptr());
                 colour_palette_from_option(Some(&mut (*dst_wp).palette), (*dst_wp).options_ptr());
                 layout_fix_panes(src_w, null_mut());

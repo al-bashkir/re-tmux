@@ -559,14 +559,18 @@ unsafe fn layout_assign_from_ctx(w: *mut window, pctx: &mut LayoutParseCtx) {
         let mut wp = window_pane_first(w);
         for cctx in &pctx.cctxs {
             layout_make_leaf(cctx.lc, wp);
-            wp = window_pane_next(wp);
+            wp = window_pane_next(w, wp);
         }
     }
 }
 
 /// Assign tiled cells to available panes. Panes that already have a cell are floating and are
 /// skipped over.
-unsafe fn layout_assign_fallback_tiled(wp: &mut *mut window_pane, lc: *mut layout_cell) {
+unsafe fn layout_assign_fallback_tiled(
+    w: *mut window,
+    wp: &mut *mut window_pane,
+    lc: *mut layout_cell,
+) {
     unsafe {
         if lc.is_null() {
             return;
@@ -575,17 +579,17 @@ unsafe fn layout_assign_fallback_tiled(wp: &mut *mut window_pane, lc: *mut layou
         match (*lc).type_ {
             layout_type::LAYOUT_WINDOWPANE => {
                 while !wp.is_null() && !(**wp).layout_cell.is_null() {
-                    *wp = window_pane_next(*wp);
+                    *wp = window_pane_next(w, *wp);
                 }
                 if wp.is_null() {
                     return;
                 }
                 layout_make_leaf(lc, *wp);
-                *wp = window_pane_next(*wp);
+                *wp = window_pane_next(w, *wp);
             }
             layout_type::LAYOUT_LEFTRIGHT | layout_type::LAYOUT_TOPBOTTOM => {
                 for lcchild in tailq_foreach(&raw mut (*lc).cells).map(NonNull::as_ptr) {
-                    layout_assign_fallback_tiled(wp, lcchild);
+                    layout_assign_fallback_tiled(w, wp, lcchild);
                 }
             }
         }
@@ -598,7 +602,7 @@ unsafe fn layout_assign_fallback(w: *mut window, mut lcroot: *mut layout_cell) {
     unsafe {
         let mut wp = window_pane_first(w);
 
-        layout_assign_fallback_tiled(&mut wp, lcroot);
+        layout_assign_fallback_tiled(w, &mut wp, lcroot);
 
         if window_count_panes(w, true) > 1 && (*lcroot).type_ == layout_type::LAYOUT_WINDOWPANE {
             lcroot = layout_replace_with_node(w, lcroot, layout_type::LAYOUT_TOPBOTTOM);
@@ -611,7 +615,7 @@ unsafe fn layout_assign_fallback(w: *mut window, mut lcroot: *mut layout_cell) {
                 (*lc).parent = lcroot;
                 tailq_insert_tail(&raw mut (*lcroot).cells, lc);
             }
-            wp = window_pane_next(wp);
+            wp = window_pane_next(w, wp);
         }
     }
 }
@@ -839,9 +843,9 @@ unsafe fn layout_parse_apply_ctx(w: *mut window, pctx: &mut LayoutParseCtx) {
         // Apply z-indexes.
         let mut wp = window_z_panes(w).next().map_or(null_mut(), NonNull::as_ptr);
         while !wp.is_null() {
-            let wpnext = window_pane_z_next(wp);
+            let wpnext = window_pane_z_next(w, wp);
             if window_pane_is_floating(wp) {
-                tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+                window_pane_list_remove(w, PaneList::ZIndex, wp);
             }
             wp = wpnext;
         }
@@ -851,7 +855,7 @@ unsafe fn layout_parse_apply_ctx(w: *mut window, pctx: &mut LayoutParseCtx) {
         for cctx in &pctx.cctxs {
             let wp = (*cctx.lc).wp;
             if window_pane_is_floating(wp) {
-                tailq_insert_head::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+                window_pane_list_insert(w, PaneList::ZIndex, wp, PaneListPos::Head);
             }
         }
 
@@ -863,14 +867,14 @@ unsafe fn layout_parse_apply_ctx(w: *mut window, pctx: &mut LayoutParseCtx) {
         // Apply last panes.
         while !window_last_pane_first(w).is_null() {
             wp = window_last_pane_first(w);
-            window_pane_stack_remove(&raw mut (*w).last_panes, wp);
+            window_pane_stack_remove(w, wp);
         }
 
         pctx.cctxs.sort_by_key(|cctx| Reverse(cctx.leaf.last));
 
         // The active pane has no last index.
         for cctx in pctx.cctxs.iter().filter(|cctx| cctx.leaf.last.is_some()) {
-            window_pane_stack_push(&raw mut (*w).last_panes, (*cctx.lc).wp);
+            window_pane_stack_push(w, (*cctx.lc).wp);
         }
     }
 }
