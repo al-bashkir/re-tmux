@@ -149,11 +149,11 @@ unsafe fn cmd_swap_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
             (*src_wp).layout_cell = dst_lc;
 
             (*src_wp).window = dst_w;
-            options_set_parent(&mut *(*src_wp).options, (*dst_w).options_ptr());
+            options_set_parent(&mut *(*src_wp).options_ptr(), (*dst_w).options_ptr());
             (*src_wp).flags |=
                 window_pane_flags::PANE_STYLECHANGED | window_pane_flags::PANE_THEMECHANGED;
             (*dst_wp).window = src_w;
-            options_set_parent(&mut *(*dst_wp).options, (*src_w).options_ptr());
+            options_set_parent(&mut *(*dst_wp).options_ptr(), (*src_w).options_ptr());
             (*dst_wp).flags |=
                 window_pane_flags::PANE_STYLECHANGED | window_pane_flags::PANE_THEMECHANGED;
 
@@ -187,8 +187,8 @@ unsafe fn cmd_swap_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
             if src_w != dst_w {
                 window_pane_stack_remove(&raw mut (*src_w).last_panes, src_wp);
                 window_pane_stack_remove(&raw mut (*dst_w).last_panes, dst_wp);
-                colour_palette_from_option(Some(&mut (*src_wp).palette), (*src_wp).options);
-                colour_palette_from_option(Some(&mut (*dst_wp).palette), (*dst_wp).options);
+                colour_palette_from_option(Some(&mut (*src_wp).palette), (*src_wp).options_ptr());
+                colour_palette_from_option(Some(&mut (*dst_wp).palette), (*dst_wp).options_ptr());
                 layout_fix_panes(src_w, null_mut());
                 redraw_invalidate_scene(src_w);
                 server_redraw_window(src_w);

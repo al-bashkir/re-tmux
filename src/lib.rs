@@ -1445,7 +1445,9 @@ struct window_pane {
     active_point: u32,
 
     window: *mut window,
-    options: *mut options,
+    /// Taken at the free of the pane (`window_pane_free`), so the order of the free stays as it
+    /// is. The parent of the set is the options of the window.
+    options: Option<OwnedOptions>,
 
     layout_cell: *mut layout_cell,
     saved_layout_cell: *mut layout_cell,
@@ -1543,6 +1545,17 @@ struct window_pane {
     zentry: tailq_entry<window_pane>,
 }
 type window_panes = tailq_head<window_pane>;
+
+impl window_pane {
+    /// The options of the pane, or null after `window_pane_free` took them (adapter for the old
+    /// code that reads options through a raw pointer). The pointer is valid as long as the
+    /// options are in the field.
+    fn options_ptr(&self) -> *mut options {
+        self.options
+            .as_ref()
+            .map_or(null_mut(), OwnedOptions::as_ptr)
+    }
+}
 
 impl Entry<window_pane, discr_entry> for window_pane {
     unsafe fn entry(this: *mut Self) -> *mut tailq_entry<window_pane> {

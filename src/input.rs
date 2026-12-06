@@ -1873,7 +1873,7 @@ unsafe fn input_csi_dispatch(ictx: *mut input_ctx) -> i32 {
                             set(mode_flag::MODE_CURSOR_BLINKING)
                         } else {
                             let oo = if !(*ictx).wp.is_null() {
-                                (*(*ictx).wp).options
+                                (*(*ictx).wp).options_ptr()
                             } else {
                                 GLOBAL_W_OPTIONS
                             };
@@ -2639,7 +2639,7 @@ unsafe fn input_handle_decrqss(ictx: *mut input_ctx) -> i32 {
             // No explicit runtime style: fall back to the configured cursor-style option (integer
             // Ps 0..6). Pane options inherit.
             let oo = if !wp.is_null() {
-                (*wp).options
+                (*wp).options_ptr()
             } else {
                 GLOBAL_W_OPTIONS
             };
@@ -2681,7 +2681,7 @@ unsafe fn input_dcs_dispatch(ictx: *mut input_ctx) -> i32 {
         let oo = if wp.is_null() {
             GLOBAL_W_OPTIONS
         } else {
-            (*wp).options
+            (*wp).options_ptr()
         };
 
         if (*ictx).flags.intersects(input_flags::INPUT_DISCARD) {
@@ -2806,7 +2806,7 @@ unsafe fn input_exit_osc(ictx: *mut input_ctx) {
         match option {
             0 | 2 => {
                 if !wp.is_null()
-                    && options_get_number_((*wp).options, "allow-set-title") != 0
+                    && options_get_number_((*wp).options_ptr(), "allow-set-title") != 0
                     && screen_set_title(&mut *(*sctx).s, CStr::from_ptr(p.cast()).to_bytes(), true)
                 {
                     input_fire_pane_title_changed(wp, p.cast());
@@ -2862,7 +2862,7 @@ unsafe fn input_exit_apc(ictx: *mut input_ctx) {
         log_debug!("input_exit_apc: \"{}\"", _s((*ictx).input_buf.cast::<u8>()));
 
         if !wp.is_null()
-            && options_get_number_((*wp).options, "allow-set-title") != 0
+            && options_get_number_((*wp).options_ptr(), "allow-set-title") != 0
             && screen_set_title(
                 &mut *(*sctx).s,
                 CStr::from_ptr((*ictx).input_buf.cast()).to_bytes(),
@@ -2898,7 +2898,7 @@ unsafe fn input_exit_rename(ictx: *mut input_ctx) {
         if (*ictx).flags.intersects(input_flags::INPUT_DISCARD) {
             return;
         }
-        if options_get_number_((*(*ictx).wp).options, "allow-rename") == 0 {
+        if options_get_number_((*(*ictx).wp).options_ptr(), "allow-rename") == 0 {
             return;
         }
         log_debug!(

@@ -122,7 +122,7 @@ unsafe fn hooks_insert(mut item: *mut cmdq_item, hd: &hooks_data) {
             };
             o = options_get(&mut *oo, hd.name);
             if o.is_null() && !fs.wp.is_null() {
-                oo = (*fs.wp).options;
+                oo = (*fs.wp).options_ptr();
                 o = options_get(&mut *oo, hd.name);
             }
             if o.is_null() && !fs.wl.is_null() {

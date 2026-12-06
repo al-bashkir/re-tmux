@@ -64,14 +64,20 @@ unsafe fn cmd_split_window_set_options(
     unsafe {
         let style = args_get_(args, 's');
         if !style.is_null() {
-            if options_set_string!((*new_wp).options, "window-style", false, "{}", _s(style))
-                .is_null()
+            if options_set_string!(
+                (*new_wp).options_ptr(),
+                "window-style",
+                false,
+                "{}",
+                _s(style)
+            )
+            .is_null()
             {
                 cmdq_error!(item, "bad style: {}", _s(style));
                 return false;
             }
             options_set_string!(
-                (*new_wp).options,
+                (*new_wp).options_ptr(),
                 "window-active-style",
                 false,
                 "{}",
@@ -84,7 +90,7 @@ unsafe fn cmd_split_window_set_options(
         let style = args_get_(args, 'S');
         if !style.is_null()
             && options_set_string!(
-                (*new_wp).options,
+                (*new_wp).options_ptr(),
                 "pane-active-border-style",
                 false,
                 "{}",
@@ -98,7 +104,7 @@ unsafe fn cmd_split_window_set_options(
         let style = args_get_(args, 'R');
         if !style.is_null()
             && options_set_string!(
-                (*new_wp).options,
+                (*new_wp).options_ptr(),
                 "pane-border-style",
                 false,
                 "{}",
@@ -110,13 +116,13 @@ unsafe fn cmd_split_window_set_options(
             return false;
         }
         if args_has(args, 'B') {
-            options_set_number((*new_wp).options, "pane-border-lines", lines as i64);
+            options_set_number((*new_wp).options_ptr(), "pane-border-lines", lines as i64);
         }
         if args_has(args, 'k') || args_has(args, 'm') {
-            options_set_number((*new_wp).options, "remain-on-exit", 3);
+            options_set_number((*new_wp).options_ptr(), "remain-on-exit", 3);
             if args_has(args, 'm') {
                 options_set_string!(
-                    (*new_wp).options,
+                    (*new_wp).options_ptr(),
                     "remain-on-exit-format",
                     false,
                     "{}",

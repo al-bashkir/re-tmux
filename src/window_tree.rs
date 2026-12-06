@@ -817,7 +817,7 @@ unsafe fn window_tree_draw_window(
                 continue;
             }
 
-            let oo = (*wp).options;
+            let oo = (*wp).options_ptr();
 
             let ft = format_create(
                 null_mut(),

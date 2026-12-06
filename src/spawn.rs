@@ -947,7 +947,7 @@ pub unsafe fn spawn_editor(
             return null_mut();
         }
         window_pop_zoom(w);
-        options_set_number((*wp).options, "remain-on-exit", 0);
+        options_set_number((*wp).options_ptr(), "remain-on-exit", 0);
         (*es).pid = (*wp).pid;
         (*wp).editor = es;
         es

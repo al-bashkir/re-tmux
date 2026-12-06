@@ -317,7 +317,7 @@ pub unsafe fn cmd_set_option_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
                     for loop_ in tailq_foreach::<_, discr_entry>(&raw mut (*(*target).w).panes)
                         .map(NonNull::as_ptr)
                     {
-                        let po = options_get_only((*loop_).options, &name);
+                        let po = options_get_only((*loop_).options_ptr(), &name);
                         if po.is_null() {
                             continue;
                         }

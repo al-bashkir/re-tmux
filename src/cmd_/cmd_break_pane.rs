@@ -168,7 +168,7 @@ pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
         w = (*wp).window;
         window_add_ref(w, c!("cmd_break_pane_exec"));
 
-        options_set_parent(&mut *(*wp).options, (*w).options_ptr());
+        options_set_parent(&mut *(*wp).options_ptr(), (*w).options_ptr());
         (*wp).flags |= window_pane_flags::PANE_STYLECHANGED | window_pane_flags::PANE_THEMECHANGED;
         tailq_insert_head::<_, discr_entry>(&raw mut (*w).panes, wp);
         tailq_insert_head::<_, discr_zentry>(&raw mut (*w).z_index, wp);
@@ -195,7 +195,7 @@ pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
         // the window in a session to rebuild.
         layout_init(w, wp);
         (*wp).flags |= window_pane_flags::PANE_CHANGED;
-        colour_palette_from_option(Some(&mut (*wp).palette), (*wp).options);
+        colour_palette_from_option(Some(&mut (*wp).palette), (*wp).options_ptr());
 
         window_remove_ref(w, c!("cmd_break_pane_exec"));
         events_fire_window("window-created", w);

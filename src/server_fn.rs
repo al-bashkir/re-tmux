@@ -393,7 +393,7 @@ pub unsafe fn server_destroy_pane(wp: *mut window_pane, notify: i32) {
         if !(*wp).flags.intersects(window_pane_flags::PANE_STATUSREADY) {
             return;
         }
-        let remain_on_exit = options_get_number_((*wp).options, "remain-on-exit");
+        let remain_on_exit = options_get_number_((*wp).options_ptr(), "remain-on-exit");
         'out: {
             match remain_on_exit {
                 0 => (),
@@ -414,7 +414,7 @@ pub unsafe fn server_destroy_pane(wp: *mut window_pane, notify: i32) {
                         server_fire_pane_exit("pane-died", wp);
                     }
 
-                    let s = options_get_string_((*wp).options, "remain-on-exit-format");
+                    let s = options_get_string_((*wp).options_ptr(), "remain-on-exit-format");
                     if *s != b'\0' {
                         screen_write_start_pane(ctx, wp, &raw mut (*wp).base);
                         screen_write_scrollregion(ctx, 0, sy - 1);

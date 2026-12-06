@@ -1519,11 +1519,11 @@ unsafe fn server_client_handle_dead_key(wp: *mut window_pane, key: key_code) -> 
         {
             return false;
         }
-        let remain_on_exit = options_get_number_((*wp).options, "remain-on-exit");
+        let remain_on_exit = options_get_number_((*wp).options_ptr(), "remain-on-exit");
         if remain_on_exit != 3 && remain_on_exit != 4 {
             return false;
         }
-        options_set_number((*wp).options, "remain-on-exit", 0);
+        options_set_number((*wp).options_ptr(), "remain-on-exit", 0);
         server_destroy_pane(wp, 0);
         true
     }

@@ -188,7 +188,7 @@ unsafe fn window_customize_get_tree(
             window_customize_scope::WINDOW_CUSTOMIZE_SESSION => (*(*fs).s).options_ptr(),
             window_customize_scope::WINDOW_CUSTOMIZE_GLOBAL_WINDOW => GLOBAL_W_OPTIONS,
             window_customize_scope::WINDOW_CUSTOMIZE_WINDOW => (*(*fs).w).options_ptr(),
-            window_customize_scope::WINDOW_CUSTOMIZE_PANE => (*(*fs).wp).options,
+            window_customize_scope::WINDOW_CUSTOMIZE_PANE => (*(*fs).wp).options_ptr(),
         }
     }
 }
@@ -1024,7 +1024,7 @@ unsafe fn window_customize_build(
             window_customize_scope::WINDOW_CUSTOMIZE_WINDOW,
             (*fs.w).options_ptr(),
             window_customize_scope::WINDOW_CUSTOMIZE_PANE,
-            (*fs.wp).options,
+            (*fs.wp).options_ptr(),
             ft,
             filter,
             &raw mut fs,
@@ -1054,7 +1054,7 @@ unsafe fn window_customize_build(
             window_customize_scope::WINDOW_CUSTOMIZE_WINDOW,
             (*fs.w).options_ptr(),
             window_customize_scope::WINDOW_CUSTOMIZE_PANE,
-            (*fs.wp).options,
+            (*fs.wp).options_ptr(),
             ft,
             filter,
             &raw mut fs,
@@ -3387,7 +3387,7 @@ unsafe fn window_customize_add_current(
                 c,
                 data,
                 window_customize_scope::WINDOW_CUSTOMIZE_PANE,
-                (*fs.wp).options,
+                (*fs.wp).options_ptr(),
                 window_customize_option_type::WINDOW_CUSTOMIZE_OPTIONS,
             ),
             "Session Hooks" => window_customize_add_option(
@@ -3401,7 +3401,7 @@ unsafe fn window_customize_add_current(
                 c,
                 data,
                 window_customize_scope::WINDOW_CUSTOMIZE_PANE,
-                (*fs.wp).options,
+                (*fs.wp).options_ptr(),
                 window_customize_option_type::WINDOW_CUSTOMIZE_HOOKS,
             ),
             "Global Environment" => window_customize_add_environment(

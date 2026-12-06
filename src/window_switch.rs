@@ -352,7 +352,7 @@ unsafe fn window_switch_draw_screen(wme: NonNull<window_mode_entry>) {
     unsafe {
         let wp = (*wme.as_ptr()).wp;
         let data = (*wme.as_ptr()).data as *mut window_switch_modedata;
-        let oo = (*wp).options;
+        let oo = (*wp).options_ptr();
         let s = &raw mut (*data).screen;
         let (sx, sy) = (screen_size_x(s), screen_size_y(s));
         let mut ctx: screen_write_ctx = zeroed();

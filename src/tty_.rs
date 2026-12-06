@@ -3720,7 +3720,7 @@ pub unsafe fn tty_window_default_style(gc: *mut grid_cell, wp: *mut window_pane)
 
 unsafe fn tty_style_changed(wp: *mut window_pane) {
     unsafe {
-        let oo = (*wp).options;
+        let oo = (*wp).options_ptr();
 
         // log_debug("%%%u: style changed", (*wp).id);
         (*wp).flags &= !window_pane_flags::PANE_STYLECHANGED;

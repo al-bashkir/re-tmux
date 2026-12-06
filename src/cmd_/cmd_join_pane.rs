@@ -522,7 +522,7 @@ unsafe fn cmd_join_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
         tailq_remove::<_, discr_zentry>(&raw mut (*src_w).z_index, src_wp);
 
         (*src_wp).window = dst_w;
-        options_set_parent(&mut *(*src_wp).options, (*dst_w).options_ptr());
+        options_set_parent(&mut *(*src_wp).options_ptr(), (*dst_w).options_ptr());
         (*src_wp).flags |=
             window_pane_flags::PANE_STYLECHANGED | window_pane_flags::PANE_THEMECHANGED;
         if flags.intersects(SPAWN_BEFORE) {
@@ -534,7 +534,7 @@ unsafe fn cmd_join_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
         }
         layout_assign_pane(lc, src_wp, 0);
         redraw_invalidate_scene(dst_w);
-        colour_palette_from_option(Some(&mut (*src_wp).palette), (*src_wp).options);
+        colour_palette_from_option(Some(&mut (*src_wp).palette), (*src_wp).options_ptr());
 
         recalculate_sizes();
 

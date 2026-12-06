@@ -1450,7 +1450,7 @@ pub unsafe fn options_scope_from_name(
                     } else if wp.is_null() {
                         *cause = format_nul!("no current pane");
                     } else {
-                        *oo = (*wp).options;
+                        *oo = (*wp).options_ptr();
                         scope = OPTIONS_TABLE_PANE;
                     }
                 } else {
@@ -1514,7 +1514,7 @@ pub unsafe fn options_scope_from_flags(
                 }
                 return OPTIONS_TABLE_NONE;
             }
-            *oo = (*wp).options;
+            *oo = (*wp).options_ptr();
             OPTIONS_TABLE_PANE
         } else if window != 0 || args_has(args, 'w') {
             if args_has(args, 'g') {
@@ -1922,7 +1922,7 @@ pub unsafe fn options_push_changes(name: &str) {
 
         if name == "pane-colours" {
             for wp in all_panes().map(NonNull::as_ptr) {
-                colour_palette_from_option(Some(&mut (*wp).palette), (*wp).options);
+                colour_palette_from_option(Some(&mut (*wp).palette), (*wp).options_ptr());
             }
         }
 
@@ -1950,7 +1950,7 @@ pub unsafe fn options_push_changes(name: &str) {
             for wp in all_panes().map(NonNull::as_ptr) {
                 style_set_scrollbar_style_from_option(
                     &raw mut (*wp).scrollbar_style,
-                    (*wp).options,
+                    (*wp).options_ptr(),
                 );
             }
             for w in all_windows() {

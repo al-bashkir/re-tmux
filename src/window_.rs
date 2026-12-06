@@ -17,7 +17,7 @@ use crate::libc::{
     FIONREAD, FNM_CASEFOLD, TIOCSWINSZ, close, fnmatch, free, gethostname, gettimeofday, ioctl,
     memset, regcomp, regex_t, regexec, regfree, winsize,
 };
-use crate::options_::{options_create, options_free, options_get_number___};
+use crate::options_::{options_create, options_get_number___};
 #[cfg(feature = "utempter")]
 use crate::utempter::utempter_remove_record;
 use crate::*;
@@ -1685,7 +1685,7 @@ pub unsafe fn window_pane_create(
             id,
             active_point: 0,
             window: w,
-            options: options_create((*w).options_ptr()),
+            options: OwnedOptions::from_raw(options_create((*w).options_ptr())),
             layout_cell: null_mut(),
             saved_layout_cell: null_mut(),
             sx,
@@ -1774,9 +1774,9 @@ pub unsafe fn window_pane_create(
 
         tailq_init(&raw mut (*wp).resize_queue);
 
-        style_set_scrollbar_style_from_option(&raw mut (*wp).scrollbar_style, (*wp).options);
+        style_set_scrollbar_style_from_option(&raw mut (*wp).scrollbar_style, (*wp).options_ptr());
 
-        colour_palette_from_option(Some(&mut (*wp).palette), (*wp).options);
+        colour_palette_from_option(Some(&mut (*wp).palette), (*wp).options_ptr());
 
         (*wp).screen = &raw mut (*wp).base;
         window_pane_default_cursor(wp);
@@ -1905,7 +1905,8 @@ unsafe fn window_pane_free(wp: *mut window_pane) {
 
         screen_free(&mut (*wp).base);
 
-        options_free((*wp).options);
+        // The drop frees the options here, as `options_free` did.
+        drop((*wp).options.take());
         free((*wp).cwd as _);
         free((*wp).shell as _);
         cmd_free_argv((*wp).argc, (*wp).argv);
@@ -1914,8 +1915,8 @@ unsafe fn window_pane_free(wp: *mut window_pane) {
         free_((*wp).border_status_line.expanded);
         let removed = with_state(|s| s.panes.remove(PaneId((*wp).id)));
         debug_assert!(removed.as_deref().is_some_and(|b| std::ptr::eq(b, wp)));
-        // The drop frees the pane. The two screens and the palette are empty after the frees
-        // above, so their fields drop nothing more.
+        // The drop frees the pane. The two screens, the palette and the options are empty after
+        // the frees above, so their fields drop nothing more.
         drop(removed);
     }
 }
@@ -2322,7 +2323,7 @@ unsafe fn window_pane_copy_paste(wp: *mut window_pane, buf: *mut u8, len: usize)
                 && (*loop_).fd != -1
                 && !(*loop_).flags.intersects(window_pane_flags::PANE_INPUTOFF)
                 && window_pane_is_visible(loop_)
-                && options_get_number___::<i64>(&*(*loop_).options, "synchronize-panes") != 0
+                && options_get_number___::<i64>(&*(*loop_).options_ptr(), "synchronize-panes") != 0
             {
                 log_debug!(
                     "window_pane_copy_paste: {}",
@@ -2344,7 +2345,7 @@ unsafe fn window_pane_copy_key(wp: *mut window_pane, key: key_code) {
                 && (*loop_).fd != -1
                 && !(*loop_).flags.intersects(window_pane_flags::PANE_INPUTOFF)
                 && window_pane_is_visible(loop_)
-                && options_get_number___::<i64>(&*(*loop_).options, "synchronize-panes") != 0
+                && options_get_number___::<i64>(&*(*loop_).options_ptr(), "synchronize-panes") != 0
             {
                 input_key_pane(loop_, key, null_mut());
             }
@@ -2377,7 +2378,7 @@ pub unsafe fn window_pane_paste(wp: *mut window_pane, key: key_code, buf: *mut u
         );
         bufferevent_write((*wp).event, buf.cast(), len);
 
-        if options_get_number___::<i64>(&*(*wp).options, "synchronize-panes") != 0 {
+        if options_get_number___::<i64>(&*(*wp).options_ptr(), "synchronize-panes") != 0 {
             window_pane_copy_paste(wp, buf, len);
         }
     }
@@ -2423,7 +2424,7 @@ pub unsafe fn window_pane_key(
         if KEYC_IS_MOUSE(key) {
             return 0;
         }
-        if options_get_number___::<i64>(&*(*wp).options, "synchronize-panes") != 0 {
+        if options_get_number___::<i64>(&*(*wp).options_ptr(), "synchronize-panes") != 0 {
             window_pane_copy_key(wp, key);
         }
     }
@@ -2962,7 +2963,7 @@ pub unsafe fn window_pane_update_used_data(
 
 pub unsafe fn window_pane_default_cursor(wp: *mut window_pane) {
     unsafe {
-        screen_set_default_cursor(&mut *(*wp).screen, (*wp).options);
+        screen_set_default_cursor(&mut *(*wp).screen, (*wp).options_ptr());
     }
 }
 
@@ -3340,7 +3341,7 @@ pub unsafe fn window_get_pane_lines(w: *mut window) -> pane_lines {
 pub unsafe fn window_pane_get_pane_lines(wp: *mut window_pane) -> pane_lines {
     unsafe {
         let oo = if window_pane_is_floating(wp) {
-            (*wp).options
+            (*wp).options_ptr()
         } else {
             (*(*wp).window).options_ptr()
         };
@@ -3381,7 +3382,7 @@ pub unsafe fn window_pane_get_pane_status(wp: *mut window_pane) -> i32 {
             return pane_status::PANE_STATUS_OFF as i32;
         }
 
-        let status = options_get_number___(&*(*wp).options, "pane-border-status");
+        let status = options_get_number___(&*(*wp).options_ptr(), "pane-border-status");
         if status == pane_status::PANE_STATUS_TOP_FLOATING as i32 {
             return pane_status::PANE_STATUS_TOP as i32;
         }

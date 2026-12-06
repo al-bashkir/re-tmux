@@ -2495,7 +2495,7 @@ pub unsafe fn screen_write_clearendofscreen(ctx: *mut screen_write_ctx, bg: u32)
             && (*s).cy == 0
             && ((*gd).flags & GRID_HISTORY != 0)
             && !(*ctx).wp.is_null()
-            && options_get_number_((*(*ctx).wp).options, "scroll-on-clear") != 0
+            && options_get_number_((*(*ctx).wp).options_ptr(), "scroll-on-clear") != 0
         {
             grid_view_clear_history(&mut *gd, bg);
         } else {
@@ -2609,7 +2609,7 @@ pub unsafe fn screen_write_clearscreen(ctx: *mut screen_write_ctx, bg: u32) {
         // Scroll into history if it is enabled.
         if ((*screen_grid(s)).flags & GRID_HISTORY != 0)
             && !(*ctx).wp.is_null()
-            && options_get_number_((*(*ctx).wp).options, "scroll-on-clear") != 0
+            && options_get_number_((*(*ctx).wp).options_ptr(), "scroll-on-clear") != 0
         {
             grid_view_clear_history(&mut *screen_grid(s), bg);
         } else {
@@ -3672,7 +3672,7 @@ pub unsafe fn screen_write_alternateon(
         let mut ttyctx = screen_write_new_ttyctx();
         let wp = (*ctx).wp;
 
-        if !wp.is_null() && options_get_number_((*wp).options, "alternate-screen") == 0 {
+        if !wp.is_null() && options_get_number_((*wp).options_ptr(), "alternate-screen") == 0 {
             return;
         }
 
@@ -3712,7 +3712,7 @@ pub unsafe fn screen_write_alternateoff(
     unsafe {
         let mut ttyctx = screen_write_new_ttyctx();
         let wp = (*ctx).wp;
-        if !wp.is_null() && options_get_number_((*wp).options, "alternate-screen") == 0 {
+        if !wp.is_null() && options_get_number_((*wp).options_ptr(), "alternate-screen") == 0 {
             return;
         }
 

@@ -154,7 +154,7 @@ pub unsafe fn cmd_select_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd
         let w = (*wl).window;
         let s = (*target).s;
         let mut wp = (*target).wp;
-        let oo = (*wp).options;
+        let oo = (*wp).options_ptr();
         let zflag = args_has(args, 'Z');
 
         let mut lastwp: *mut window_pane;

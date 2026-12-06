@@ -2732,7 +2732,7 @@ pub unsafe fn format_cb_pane_search_string(ft: *mut format_tree) -> format_table
 pub unsafe fn format_cb_pane_synchronized(ft: *mut format_tree) -> format_table_type {
     unsafe {
         if !(*ft).wp.is_null() {
-            if options_get_number___::<i64>(&*(*(*ft).wp).options, "synchronize-panes") != 0 {
+            if options_get_number___::<i64>(&*(*(*ft).wp).options_ptr(), "synchronize-panes") != 0 {
                 return "1".into();
             }
             return "0".into();
@@ -4381,7 +4381,12 @@ fn format_find(
         'found: {
             let mut o = options_parse_get(GLOBAL_OPTIONS, &cstr_to_str(key), &mut array_key, 0);
             if o.is_null() && !(*ft).wp.is_null() {
-                o = options_parse_get((*(*ft).wp).options, &cstr_to_str(key), &mut array_key, 0);
+                o = options_parse_get(
+                    (*(*ft).wp).options_ptr(),
+                    &cstr_to_str(key),
+                    &mut array_key,
+                    0,
+                );
             }
             if o.is_null() && !(*ft).w.is_null() {
                 o = options_parse_get(
@@ -5590,7 +5595,7 @@ unsafe fn format_loop_options_tree(ft: *mut format_tree, flags: &[u8]) -> *mut o
         } else if has(b'p') {
             // There are no global pane options.
             if !global && !(*ft).wp.is_null() {
-                (*(*ft).wp).options
+                (*(*ft).wp).options_ptr()
             } else {
                 null_mut()
             }

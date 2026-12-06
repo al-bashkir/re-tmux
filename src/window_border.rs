@@ -184,7 +184,7 @@ pub unsafe fn window_pane_get_border_style(
         if *flag == 0 {
             let ft = format_create_defaults(null_mut(), c, s, (*s).curw, wp);
             // The pane options inherit the window value.
-            style_apply(saved, (*wp).options, option, ft);
+            style_apply(saved, (*wp).options_ptr(), option, ft);
             format_free(ft);
             *flag = 1;
         }
@@ -224,7 +224,7 @@ pub unsafe fn window_make_pane_status(
             NonNull::new(wp),
         );
 
-        let fmt = options_get_string_((*wp).options, "pane-border-format");
+        let fmt = options_get_string_((*wp).options_ptr(), "pane-border-format");
         let expanded = format_expand_time(ft, fmt);
 
         let mut old = screen_take(&raw mut (*wp).status_screen);
