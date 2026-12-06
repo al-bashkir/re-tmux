@@ -464,7 +464,7 @@ pub unsafe fn server_client_set_session(c: *mut client, s: *mut session) {
             recalculate_sizes();
             window_update_focus((*(*s).curw).window);
             session_update_activity(s, null_mut());
-            session_theme_changed(s);
+            session_theme_changed(session_id_of(s));
             libc::gettimeofday(&raw mut (*s).last_attached_time, null_mut());
             (*(*s).curw).flags &= !WINLINK_ALERTFLAGS;
             alerts_check_session(&*s);
@@ -3462,14 +3462,14 @@ pub unsafe fn server_client_get_cwd(c: *const client, s: *const session) -> *con
             (*CFG_CLIENT).cwd
         } else if !c.is_null() && (*c).session.is_null() && !(*c).cwd.is_null() {
             (*c).cwd
-        } else if !s.is_null() && !(*s).cwd.is_null() {
-            (*s).cwd
+        } else if !s.is_null() && !(*s).cwd_ptr().is_null() {
+            (*s).cwd_ptr()
         } else if !c.is_null()
             && let session = (*c).session
             && !session.is_null()
-            && !(*session).cwd.is_null()
+            && !(*session).cwd_ptr().is_null()
         {
-            (*session).cwd
+            (*session).cwd_ptr()
         } else if let Some(home) = find_home() {
             home.as_ptr().cast()
         } else {

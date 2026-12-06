@@ -3990,7 +3990,7 @@ mod tests {
         insert_session(Box::new(session {
             id: 0,
             name: "test".into(),
-            cwd: null_mut(),
+            cwd: None,
             creation_time: zero,
             last_attached_time: zero,
             activity_time: zero,
@@ -4420,6 +4420,27 @@ mod tests {
             assert_eq!((*s).lastw, [(*b).id]);
             assert!(!(*a).flags.intersects(winlink_flags::WINLINK_VISITED));
         }
+    }
+
+    /// Each new session gets the next ID, the format that shows the next one does not take it, and
+    /// the working directory of a session is owned bytes that a set replaces.
+    #[test]
+    fn the_next_session_id_counts_and_the_working_directory_is_owned() {
+        assert_eq!(peek_next_session_id(), 0);
+        assert_eq!(take_next_session_id(), 0);
+        assert_eq!(take_next_session_id(), 1);
+        assert_eq!(peek_next_session_id(), 2);
+
+        let s = new_session();
+        // SAFETY: `s` is a session from `new_session`.
+        let id = unsafe { SessionId((*s).id) };
+        // SAFETY: as above.
+        assert!(unsafe { (*s).cwd_ptr() }.is_null());
+        session_set_cwd(id, c"/tmp/one");
+        session_set_cwd(id, c"/tmp/two");
+        // SAFETY: as above, and the pointer is a C string that the session owns.
+        let cwd = unsafe { CStr::from_ptr((*s).cwd_ptr().cast()) };
+        assert_eq!(cwd.to_bytes(), b"/tmp/two");
     }
 
     /// A group lists its sessions in the order that they joined, a session is in one group, the

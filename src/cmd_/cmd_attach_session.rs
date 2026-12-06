@@ -94,8 +94,8 @@ pub unsafe fn cmd_attach_session(
 
         if !cflag.is_null() {
             cwd = format_single_cstr(item, cflag, c, s, wl, wp);
-            free_((*s).cwd);
-            (*s).cwd = cwd;
+            session_set_cwd(session_id_of(s), CStr::from_ptr(cwd.cast()));
+            free_(cwd);
         }
         if !fflag.is_null() {
             server_client_set_flags(c, fflag);

@@ -1273,7 +1273,7 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
                                     if (*tty).bg != bg {
                                         server_client_update_theme_colours(c);
                                     }
-                                    session_theme_changed((*(*tty).client).session);
+                                    session_theme_changed_ptr((*(*tty).client).session);
                                     break 'complete_key;
                                 }
                                 -1 => (), // no, or not valid
@@ -1281,7 +1281,7 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
                                     if (*tty).bg != bg {
                                         server_client_update_theme_colours(c);
                                     }
-                                    session_theme_changed((*(*tty).client).session);
+                                    session_theme_changed_ptr((*(*tty).client).session);
                                     break 'partial_key;
                                 }
                                 _ => (),

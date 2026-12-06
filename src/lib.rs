@@ -1838,7 +1838,8 @@ const SESSION_ALERTED: i32 = 0x1;
 struct session {
     id: u32,
     name: Cow<'static, str>,
-    cwd: *mut u8,
+    /// The working directory, owned. None after `session_destroy` (the C code freed it there).
+    cwd: Option<std::ffi::CString>,
 
     creation_time: timeval,
     last_attached_time: timeval,
@@ -1877,6 +1878,13 @@ impl session {
         self.options
             .as_ref()
             .map_or(null_mut(), OwnedOptions::as_ptr)
+    }
+
+    /// The working directory as a C string, or null after `session_destroy` (adapter for the old
+    /// code that reads it through a raw pointer). The pointer is valid until the next
+    /// `session_set_cwd` or `session_destroy` of this session.
+    fn cwd_ptr(&self) -> *const u8 {
+        self.cwd.as_ref().map_or(null(), |c| c.as_ptr().cast())
     }
 }
 

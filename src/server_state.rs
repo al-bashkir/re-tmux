@@ -580,6 +580,8 @@ pub struct ServerState {
     pub winlinks: Table<WinlinkId, winlink>,
     /// The ID of the next winlink. It is 64-bit, so it does not wrap in practice.
     pub next_winlink: Cell<u64>,
+    /// The ID of the next session. It wraps like the other 32-bit IDs.
+    pub next_session: Cell<u32>,
     /// The ID of the next key table. It wraps like the other 32-bit IDs.
     pub next_key_table: Cell<u32>,
     /// Live sessions by name. `str` order is byte order, the order of C `strcmp`.
@@ -619,6 +621,7 @@ impl ServerState {
             next_key_table: Cell::new(0),
             winlinks: Table::new(),
             next_winlink: Cell::new(0),
+            next_session: Cell::new(0),
             session_names: RefCell::new(BTreeMap::new()),
             session_groups: RefCell::new(BTreeMap::new()),
             session_groups_borrows: Cell::new(0),
@@ -803,6 +806,20 @@ pub fn insert_session(s: Box<session>) -> NonNull<session> {
         let old = st.session_names.borrow_mut().insert(name, id);
         debug_assert!(old.is_none(), "session name inserted twice");
         p
+    })
+}
+
+/// The ID that the next session gets (a read only look, for the format `next_session_id`).
+pub fn peek_next_session_id() -> u32 {
+    with_state(|st| st.next_session.get())
+}
+
+/// Take the ID of a new session. Each call gives the next ID.
+pub fn take_next_session_id() -> u32 {
+    with_state(|st| {
+        let id = st.next_session.get();
+        st.next_session.set(id.wrapping_add(1));
+        id
     })
 }
 

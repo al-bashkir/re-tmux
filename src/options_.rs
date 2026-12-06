@@ -1959,7 +1959,7 @@ pub unsafe fn options_push_changes(name: &str) {
         }
         if name == "history-limit" {
             for s in all_sessions() {
-                session_update_history(s.as_ptr());
+                session_update_history(session_id_of(s.as_ptr()));
             }
         }
         for s in all_sessions() {

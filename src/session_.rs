@@ -11,12 +11,12 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::rc::Rc;
 
 use crate::options_::*;
 use crate::*;
-
-pub static NEXT_SESSION_ID: AtomicU32 = AtomicU32::new(0);
 
 /// True if `s` is a live session. It compares pointers and never reads `*s`: the memory can be
 /// freed already.
@@ -147,77 +147,80 @@ pub unsafe fn session_set_curw(s: *mut session, wl: *mut winlink) {
     });
 }
 
-impl session {
-    unsafe fn create(
-        prefix: *const u8,
-        name: Option<&str>,
-        cwd: *const u8,
-        env: *mut Environ,
-        oo: *mut options,
-        tio: *mut termios,
-    ) -> Box<Self> {
-        unsafe {
-            let (id, name): (u32, Cow<'static, str>) = if let Some(name) = name {
-                (
-                    NEXT_SESSION_ID.fetch_add(1, atomic::Ordering::Relaxed),
-                    name.to_string().into(),
-                )
+/// Create a new session. The table owns it until `session_free` takes it back. `env` is the
+/// environment that the session owns from now on (`session_free` frees it).
+pub fn session_create_id(
+    prefix: Option<&str>,
+    name: Option<&str>,
+    cwd: &CStr,
+    env: *mut Environ,
+    options: Option<OwnedOptions>,
+    tio: Option<termios>,
+) -> SessionId {
+    let (id, name): (u32, Cow<'static, str>) = if let Some(name) = name {
+        (take_next_session_id(), name.to_string().into())
+    } else {
+        loop {
+            let id = take_next_session_id();
+            let name: Cow<'static, str> = if let Some(prefix) = prefix {
+                format!("{prefix}-{id}").into()
             } else {
-                loop {
-                    let id = NEXT_SESSION_ID.fetch_add(1, atomic::Ordering::Relaxed);
-                    let name: Cow<'static, str> = if !prefix.is_null() {
-                        format!("{}-{}", _s(prefix), id).into()
-                    } else {
-                        format!("{id}").into()
-                    };
-
-                    if find_session_by_name(&name).is_none() {
-                        break (id, name);
-                    }
-                }
+                format!("{id}").into()
             };
 
-            let zero_time = timeval {
-                tv_sec: 0,
-                tv_usec: 0,
-            };
-            let mut s = Box::new(session {
-                id,
-                name,
-                cwd: xstrdup(cwd).as_ptr(),
-                creation_time: zero_time,
-                last_attached_time: zero_time,
-                activity_time: zero_time,
-                last_activity_time: zero_time,
-                lock_timer: Timer::new(),
-                curw_id: None,
-                curw: null_mut(),
-                lastw: Vec::new(),
-                windows: RbIndex::new(),
-                statusat: 0,
-                statuslines: 0,
-                options: OwnedOptions::from_raw(oo),
-                flags: 0,
-                attached: 0,
-                tio: (!tio.is_null()).then(|| Box::new(*tio)),
-                environ: env,
-            });
-            status_update_cache(s.as_mut());
-
-            log_debug!("new session {} ${}", s.name, s.id);
-
-            let Some(creation_time) = now() else {
-                fatal("gettimeofday failed");
-            };
-            s.creation_time = creation_time;
-            session_update_activity(s.as_mut(), &raw mut s.creation_time);
-
-            s
+            if find_session_by_name(&name).is_none() {
+                break (id, name);
+            }
         }
-    }
+    };
+
+    let zero_time = timeval {
+        tv_sec: 0,
+        tv_usec: 0,
+    };
+    let mut s = Box::new(session {
+        id,
+        name,
+        cwd: Some(cwd.to_owned()),
+        creation_time: zero_time,
+        last_attached_time: zero_time,
+        activity_time: zero_time,
+        last_activity_time: zero_time,
+        lock_timer: Timer::new(),
+        curw_id: None,
+        curw: null_mut(),
+        lastw: Vec::new(),
+        windows: RbIndex::new(),
+        statusat: 0,
+        statuslines: 0,
+        options,
+        flags: 0,
+        attached: 0,
+        tio: tio.map(Box::new),
+        environ: env,
+    });
+    // SAFETY: `s` is a valid session that this function owns.
+    unsafe { status_update_cache(s.as_mut()) };
+
+    log_debug!("new session {} ${}", s.name, s.id);
+
+    let Some(creation_time) = now() else {
+        fatal("gettimeofday failed");
+    };
+    s.creation_time = creation_time;
+    insert_session(s);
+
+    let id = SessionId(id);
+    session_update_activity_id(id, Some(creation_time));
+    id
 }
 
-/// Create a new session.
+/// Create a new session (adapter for the old callers that have pointers).
+///
+/// # Safety
+/// `prefix` is null or a C string. `cwd` is a C string. `env` is the environment that the session
+/// owns from now on. `oo` is null or made by `options_create`, and the session owns it from now
+/// on. `tio` is null or points to a `termios`.
 pub unsafe fn session_create(
     prefix: *const u8,
     name: Option<&str>,
@@ -226,8 +229,24 @@ pub unsafe fn session_create(
     oo: *mut options,
     tio: *mut termios,
 ) -> *mut session {
-    // The table owns the session until session_free takes it back.
-    unsafe { insert_session(session::create(prefix, name, cwd, env, oo, tio)).as_ptr() }
+    // SAFETY: the caller gives the C strings, the options and the termios as described.
+    let (prefix, cwd, oo, tio) = unsafe {
+        (
+            (!prefix.is_null())
+                .then(|| String::from_utf8_lossy(CStr::from_ptr(prefix.cast()).to_bytes())),
+            CStr::from_ptr(cwd.cast()),
+            OwnedOptions::from_raw(oo),
+            (!tio.is_null()).then(|| *tio),
+        )
+    };
+    session_ptr(session_create_id(
+        prefix.as_deref(),
+        name,
+        cwd,
+        env,
+        oo,
+        tio,
+    ))
 }
 
 /// The references to a session, live or closed (0 if the session is gone).
@@ -291,63 +310,94 @@ pub unsafe fn session_remove_ref(s: *mut session, from: *const u8) {
 /// memory).
 pub extern "C-unwind" fn session_free(_fd: i32, _events: i16, arg: *mut c_void) {
     let id: SessionId = id_from_bits(arg);
-    let Some(s) = with_state(|st| st.sessions.get(id)) else {
+    let Some(name) = with_state(|st| st.sessions.with_any(id, |s| s.name.clone())) else {
         return;
     };
-    let s = s.as_ptr();
-    // SAFETY: the table holds `s` until the remove below, so it is valid here.
-    unsafe {
-        let references = session_references(id);
-        log_debug!("session {} freed ({} references)", (*s).name, references);
+    let references = session_references(id);
+    log_debug!("session {} freed ({} references)", name, references);
 
-        if references == 0 {
-            environ_free((*s).environ);
+    if references == 0 {
+        let taken = with_state(|st| {
+            st.sessions
+                .with_mut_any(id, |s| (s.environ, s.options.take()))
+        });
+        if let Some((env, options)) = taken {
+            // SAFETY: the session owned the environment, and nothing else has it now: the field
+            // keeps the pointer, but the session goes in the next step.
+            unsafe { environ_free(env) };
             // The drop frees the options here, as `options_free` did.
-            drop((*s).options.take());
-            let removed = remove_session(id);
-            debug_assert!(removed.as_deref().is_some_and(|b| std::ptr::eq(b, s)));
-            // The drop frees the name and the session.
-            drop(removed);
+            drop(options);
         }
+        // The drop frees the name and the session.
+        drop(remove_session(id));
     }
 }
 
-/// Destroy a session.
-pub unsafe fn session_destroy(s: *mut session, notify: i32, from: *const u8) {
-    let __func__ = c!("session_destroy");
-    unsafe {
-        log_debug!("session {} destroyed ({})", (*s).name, _s(from));
+/// Set the working directory of a session.
+pub fn session_set_cwd(s: SessionId, cwd: &CStr) {
+    // The old value drops outside the scope.
+    let old = with_state(|st| {
+        st.sessions
+            .with_mut_any(s, |s| s.cwd.replace(cwd.to_owned()))
+    });
+    drop(old);
+}
 
-        if (*s).curw.is_null() {
-            return;
-        }
-        session_set_curw(s, null_mut());
-
-        close_session(SessionId((*s).id), &(*s).name);
-        if notify != 0 {
-            events_fire_session("session-closed", session_id_of(s));
-        }
-
-        drop((*s).tio.take());
-
-        (*s).lock_timer.del();
-
-        session_group_remove(session_id_of(s));
-
-        while !(*s).lastw.is_empty() {
-            winlink_stack_remove(s, session_lastw_first(s));
-        }
-        // The root of the index each time, not the first index: the order of the hooks.
-        while let Some((_, id)) = (*s).windows.root() {
-            let wl = winlink_ptr(id);
-            events_fire_winlink("window-unlinked", wl);
-            winlink_remove(&raw mut (*s).windows, wl);
-        }
-
-        free_((*s).cwd);
-
-        session_remove_ref(s, __func__);
+/// Destroy a session. `from` is the name of the caller for the log.
+pub fn session_destroy_id(s: SessionId, notify: bool, from: impl std::fmt::Display) {
+    let Some(name) = with_state(|st| st.sessions.with_any(s, |s| s.name.clone())) else {
+        return;
+    };
+    log_debug!("session {} destroyed ({})", name, from);
+    if session_curw(s).is_none() {
+        return;
     }
+    session_set_curw_id(s, None);
+
+    close_session(s, &name);
+    if notify {
+        events_fire_session("session-closed", s);
+    }
+
+    // The drops are outside the scope of the table.
+    let tio = with_state(|st| {
+        st.sessions.with_mut_any(s, |s| {
+            s.lock_timer.del();
+            s.tio.take()
+        })
+    });
+    drop(tio);
+
+    session_group_remove(s);
+
+    while let Some(wl) =
+        with_state(|st| st.sessions.with_any(s, |s| s.lastw.first().copied())).flatten()
+    {
+        winlink_stack_remove_id(s, wl);
+    }
+    // The root of the index each time, not the first index: the order of the hooks.
+    while let Some((_, wl)) =
+        with_state(|st| st.sessions.with_any(s, |s| s.windows.root())).flatten()
+    {
+        events_fire_winlink_id("window-unlinked", wl);
+        session_winlink_remove(s, wl);
+    }
+
+    let cwd = with_state(|st| st.sessions.with_mut_any(s, |s| s.cwd.take()));
+    drop(cwd);
+
+    session_remove_ref_id(s, "session_destroy");
+}
+
+/// Destroy a session (adapter for the old callers that have pointers).
+///
+/// # Safety
+/// `s` points to a live or closed session, and `from` to a C string.
+pub unsafe fn session_destroy(s: *mut session, notify: i32, from: *const u8) {
+    // SAFETY: the caller gives a valid session and a C string.
+    session_destroy_id(SessionId(unsafe { (*s).id }), notify != 0, unsafe {
+        _s(from)
+    });
 }
 
 /// Lock session if it has timed out (`arg` has the ID of the session in the bits, see `id_bits`).
@@ -375,75 +425,113 @@ extern "C-unwind" fn session_lock_timer(_fd: i32, _events: i16, arg: *mut c_void
     }
 }
 
-/// Update activity time.
+/// Update activity time: to `from`, or to the time now.
+pub fn session_update_activity_id(s: SessionId, from: Option<timeval>) {
+    with_state(|st| {
+        st.sessions.with_mut_any(s, |s| {
+            if let Some(tv) = from.or_else(now) {
+                s.activity_time = tv;
+            }
+
+            log_debug!(
+                "session ${} {} activity {}.{:06}",
+                s.id,
+                s.name,
+                s.activity_time.tv_sec,
+                s.activity_time.tv_usec,
+            );
+
+            if s.lock_timer.initialized() {
+                s.lock_timer.del();
+            } else {
+                s.lock_timer
+                    .set(session_lock_timer, id_bits(SessionId(s.id)));
+            }
+
+            if s.attached != 0 {
+                let tv = timeval {
+                    tv_sec: s
+                        .options
+                        .as_ref()
+                        .map_or(0, |o| o.get().number("lock-after-time")),
+                    tv_usec: 0,
+                };
+
+                if tv.tv_sec != 0 {
+                    s.lock_timer.add(Some(&tv));
+                }
+            }
+        })
+    });
+}
+
+/// Update activity time (adapter for the old callers that have pointers).
+///
+/// # Safety
+/// `s` points to a live or closed session. `from` is null or points to a `timeval`.
 pub unsafe fn session_update_activity(s: *mut session, from: *mut timeval) {
-    unsafe {
-        if from.is_null() {
-            if let Some(tv) = now() {
-                (*s).activity_time = tv;
-            }
-        } else {
-            memcpy__(&raw mut (*s).activity_time, from);
-        }
+    // SAFETY: the caller gives a valid session, and a valid time if `from` is not null.
+    session_update_activity_id(
+        SessionId(unsafe { (*s).id }),
+        (!from.is_null()).then(|| unsafe { *from }),
+    );
+}
 
-        log_debug!(
-            "session ${} {} activity {}.{:06}",
-            (*s).id,
-            (*s).name,
-            (*s).activity_time.tv_sec,
-            (*s).activity_time.tv_usec,
-        );
-
-        if (*s).lock_timer.initialized() {
-            (*s).lock_timer.del();
-        } else {
-            (*s).lock_timer
-                .set(session_lock_timer, id_bits(SessionId((*s).id)));
-        }
-
-        if (*s).attached != 0 {
-            let tv = timeval {
-                tv_sec: options_get_number_((*s).options_ptr(), "lock-after-time"),
-                tv_usec: 0,
-            };
-
-            if tv.tv_sec != 0 {
-                (*s).lock_timer.add(Some(&tv));
-            }
-        }
+/// The session after `s` in the sort order (or before it, if `forward` is false), or none if the
+/// session is not live or no session is. The one after the last is the first, and the one before
+/// the first is the last.
+fn session_in_order(s: SessionId, sort_crit: &sort_criteria, forward: bool) -> Option<SessionId> {
+    if all_sessions().next().is_none() || session_ptr(s).is_null() {
+        return None;
     }
+
+    // SAFETY: the live sessions are valid, and the function only reads them.
+    let l = unsafe { sort_get_sessions(sort_crit) };
+    let ids: Vec<SessionId> = l
+        .iter()
+        // SAFETY: the sessions of the list are live.
+        .map(|&s| unsafe { session_id_of(s) })
+        .collect();
+    let Some(i) = ids.iter().position(|&s2| s2 == s) else {
+        let name = with_state(|st| st.sessions.with_any(s, |s| s.name.clone())).unwrap_or_default();
+        fatalx_!("session {} not found in sorted list", name);
+    };
+    let n = ids.len();
+    Some(
+        ids[if forward {
+            (i + 1) % n
+        } else {
+            (i + n - 1) % n
+        }],
+    )
 }
 
 /// Find the next usable session in the sort order.
-pub unsafe fn session_next_session(s: *mut session, sort_crit: &sort_criteria) -> *mut session {
-    unsafe {
-        if all_sessions().next().is_none() || !session_alive(s) {
-            return null_mut();
-        }
-
-        let l = sort_get_sessions(sort_crit);
-        let Some(i) = l.iter().position(|&s2| s2 == s) else {
-            fatalx_!("session {} not found in sorted list", (*s).name);
-        };
-        // The one after the last is the first.
-        l[(i + 1) % l.len()]
-    }
+pub fn session_next_session_id(s: SessionId, sort_crit: &sort_criteria) -> Option<SessionId> {
+    session_in_order(s, sort_crit, true)
 }
 
 /// Find the previous usable session in the sort order.
-pub unsafe fn session_previous_session(s: *mut session, sort_crit: &sort_criteria) -> *mut session {
-    unsafe {
-        if all_sessions().next().is_none() || !session_alive(s) {
-            return null_mut();
-        }
+pub fn session_previous_session_id(s: SessionId, sort_crit: &sort_criteria) -> Option<SessionId> {
+    session_in_order(s, sort_crit, false)
+}
 
-        let l = sort_get_sessions(sort_crit);
-        let Some(i) = l.iter().position(|&s2| s2 == s) else {
-            fatalx_!("session {} not found in sorted list", (*s).name);
-        };
-        // The one before the first is the last.
-        l[(i + l.len() - 1) % l.len()]
-    }
+/// Find the next usable session in the sort order (adapter for the old callers that have
+/// pointers). A null or stale pointer has no next session.
+pub fn session_next_session(s: *mut session, sort_crit: &sort_criteria) -> *mut session {
+    // SAFETY: the pointer is live (`session_alive` only compares it), so it is valid.
+    let id = session_alive(s).then(|| unsafe { session_id_of(s) });
+    id.and_then(|id| session_next_session_id(id, sort_crit))
+        .map_or(null_mut(), session_ptr)
+}
+
+/// Find the previous usable session in the sort order (adapter for the old callers that have
+/// pointers). A null or stale pointer has no previous session.
+pub fn session_previous_session(s: *mut session, sort_crit: &sort_criteria) -> *mut session {
+    // SAFETY: the pointer is live (`session_alive` only compares it), so it is valid.
+    let id = session_alive(s).then(|| unsafe { session_id_of(s) });
+    id.and_then(|id| session_previous_session_id(id, sort_crit))
+        .map_or(null_mut(), session_ptr)
 }
 
 /// Attach a window to a session at a window index (a negative index asks for the first free index
@@ -1100,48 +1188,70 @@ pub fn session_renumber_windows(s: SessionId) {
     }
 }
 
+/// The panes of the windows of a session, window by window in the order of the winlinks. The list
+/// is made at once: the callers change flags and history, and no list.
+fn session_panes(s: SessionId) -> Vec<NonNull<window_pane>> {
+    let mut panes = Vec::new();
+    for w in session_winlink_ids(s).filter_map(winlink_window) {
+        let w = window_ptr_any(w);
+        if w.is_null() {
+            continue;
+        }
+        // SAFETY: the winlink holds a reference to the window, so the window is in its table and
+        // valid. The walk only reads the list of its panes.
+        panes.extend(unsafe { tailq_foreach::<_, discr_entry>(&raw mut (*w).panes) });
+    }
+    panes
+}
+
 /// Update history for all panes.
-pub unsafe fn session_update_history(s: *mut session) {
-    unsafe {
-        let limit = options_get_number_((*s).options_ptr(), "history-limit") as u32;
+pub fn session_update_history(s: SessionId) {
+    let Some(limit) = with_state(|st| {
+        st.sessions.with_any(s, |s| {
+            s.options
+                .as_ref()
+                .map(|o| o.get().number("history-limit") as u32)
+        })
+    })
+    .flatten() else {
+        return;
+    };
 
-        for wl in session_winlinks(s).map(std::ptr::NonNull::as_ptr) {
-            for wp in tailq_foreach::<_, discr_entry>(&raw mut (*(*wl).window).panes)
-                .map(std::ptr::NonNull::as_ptr)
-            {
-                let gd = screen_grid(&raw mut (*wp).base);
+    for wp in session_panes(s).into_iter().map(NonNull::as_ptr) {
+        // SAFETY: the pane is in the list of a window of the session, so it is valid. Nothing
+        // here frees a pane or changes a list.
+        unsafe {
+            let gd = screen_grid(&raw mut (*wp).base);
 
-                let osize = (*gd).hsize;
-                (*gd).hlimit = limit;
-                grid_collect_history(&mut *gd, true);
+            let osize = (*gd).hsize;
+            (*gd).hlimit = limit;
+            grid_collect_history(&mut *gd, true);
 
-                if (*gd).hsize != osize {
-                    log_debug!(
-                        "session_update_history: %{} {} -> {}",
-                        (*wp).id,
-                        osize,
-                        (*gd).hsize
-                    );
-                }
+            if (*gd).hsize != osize {
+                log_debug!(
+                    "session_update_history: %{} {} -> {}",
+                    (*wp).id,
+                    osize,
+                    (*gd).hsize
+                );
             }
         }
     }
 }
 
 /// Set the `PANE_THEMECHANGED` flag for every pane in this session.
-pub unsafe fn session_theme_changed(s: *mut session) {
-    unsafe {
-        // A client that has not attached yet has no session.
-        if s.is_null() {
-            return;
-        }
+pub fn session_theme_changed(s: SessionId) {
+    for wp in session_panes(s).into_iter().map(NonNull::as_ptr) {
+        // SAFETY: the pane is in the list of a window of the session, so it is valid.
+        unsafe { (*wp).flags |= window_pane_flags::PANE_THEMECHANGED };
+    }
+}
 
-        for wl in session_winlinks(s).map(std::ptr::NonNull::as_ptr) {
-            for wp in tailq_foreach::<_, discr_entry>(&raw mut (*(*wl).window).panes)
-                .map(std::ptr::NonNull::as_ptr)
-            {
-                (*wp).flags |= window_pane_flags::PANE_THEMECHANGED;
-            }
-        }
+/// Set the `PANE_THEMECHANGED` flag for every pane in the session of a client (adapter for the old
+/// callers that have pointers). A client that has not attached yet has no session.
+pub fn session_theme_changed_ptr(s: *mut session) {
+    if !s.is_null() {
+        // SAFETY: a session pointer that a client has is live, so it is valid.
+        session_theme_changed(unsafe { session_id_of(s) });
     }
 }

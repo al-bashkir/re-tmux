@@ -2185,7 +2185,7 @@ pub unsafe fn format_cb_mouse_y(ft: *mut format_tree) -> format_table_type {
 
 /// Callback for `next_session_id`.
 pub unsafe fn format_cb_next_session_id(_ft: *mut format_tree) -> format_table_type {
-    let value = NEXT_SESSION_ID.load(atomic::Ordering::Relaxed);
+    let value = peek_next_session_id();
     format!("${value}").into()
 }
 
@@ -3111,7 +3111,10 @@ pub unsafe fn format_cb_session_path(ft: *mut format_tree) -> format_table_type 
     unsafe {
         if !(*ft).s.is_null() {
             return format_table_type::Bytes(
-                CStr::from_ptr((*(*ft).s).cwd.cast()).to_bytes().to_vec(),
+                (*(*ft).s)
+                    .cwd
+                    .as_ref()
+                    .map_or_else(Vec::new, |c| c.to_bytes().to_vec()),
             );
         }
         format_table_type::None
