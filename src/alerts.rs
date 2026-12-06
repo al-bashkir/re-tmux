@@ -177,13 +177,11 @@ fn alerts_check_bell(w: &window) -> window_flag {
             return window_flag::empty();
         }
 
-        for wl in tailq_foreach_const::<_, crate::discr_wentry>(&raw const w.winlinks) {
+        for wl in window_winlinks(w) {
             (*(*wl.as_ptr()).session).flags &= !SESSION_ALERTED;
         }
 
-        for wl in tailq_foreach_const::<_, crate::discr_wentry>(&raw const w.winlinks)
-            .map(NonNull::as_ptr)
-        {
+        for wl in window_winlinks(w).map(NonNull::as_ptr) {
             // Bells are allowed even if there is an existing bell (so do
             // not check WINLINK_BELL).
             let s = (*wl).session;
@@ -216,15 +214,11 @@ fn alerts_check_activity(w: &window) -> window_flag {
             return window_flag::empty();
         }
 
-        for wl in tailq_foreach_const::<_, crate::discr_wentry>(&raw const w.winlinks)
-            .map(NonNull::as_ptr)
-        {
+        for wl in window_winlinks(w).map(NonNull::as_ptr) {
             (*(*wl).session).flags &= !SESSION_ALERTED;
         }
 
-        for wl in tailq_foreach_const::<_, crate::discr_wentry>(&raw const w.winlinks)
-            .map(NonNull::as_ptr)
-        {
+        for wl in window_winlinks(w).map(NonNull::as_ptr) {
             if (*wl).flags.intersects(winlink_flags::WINLINK_ACTIVITY) {
                 continue;
             }
@@ -258,15 +252,11 @@ fn alerts_check_silence(w: &window) -> window_flag {
             return window_flag::empty();
         }
 
-        for wl in tailq_foreach_const::<_, crate::discr_wentry>(&raw const w.winlinks)
-            .map(NonNull::as_ptr)
-        {
+        for wl in window_winlinks(w).map(NonNull::as_ptr) {
             (*(*wl).session).flags &= !SESSION_ALERTED;
         }
 
-        for wl in tailq_foreach_const::<_, crate::discr_wentry>(&raw const w.winlinks)
-            .map(NonNull::as_ptr)
-        {
+        for wl in window_winlinks(w).map(NonNull::as_ptr) {
             if (*wl).flags.intersects(winlink_flags::WINLINK_SILENCE) {
                 continue;
             }

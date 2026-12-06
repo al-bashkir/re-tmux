@@ -44,8 +44,6 @@ impl winlink {
             window: null_mut(),
             window_ref: None,
             flags: winlink_flags::empty(),
-            wentry: tailq_entry::default(),
-            sentry: tailq_entry::default(),
         }
     }
 }
@@ -143,13 +141,25 @@ pub unsafe fn winlink_add(wwl: *mut winlinks, mut idx: i32) -> *mut winlink {
     }
 }
 
+/// Take a winlink out of the list of the winlinks of a window.
+unsafe fn window_unlink_winlink(w: *mut window, wl: *mut winlink) {
+    // SAFETY: the callers give a valid window and winlink.
+    unsafe {
+        let id = (*wl).id;
+        let list = &mut (*w).winlinks;
+        if let Some(pos) = list.iter().position(|&i| i == id) {
+            list.remove(pos);
+        }
+    }
+}
+
 pub unsafe fn winlink_set_window(wl: *mut winlink, w: *mut window) {
     unsafe {
         if let Some(old) = (*wl).window_ref.take() {
-            tailq_remove::<_, discr_wentry>(&raw mut (*(*wl).window).winlinks, wl);
+            window_unlink_winlink((*wl).window, wl);
             old.release("winlink_set_window");
         }
-        tailq_insert_tail::<_, discr_wentry>(&raw mut (*w).winlinks, wl);
+        (*w).winlinks.push((*wl).id);
         (*wl).window = w;
         (*wl).window_ref = Some(Held::with_drop_from(
             WindowId((*w).id),
@@ -166,7 +176,7 @@ pub unsafe fn winlink_remove(wwl: *mut winlinks, wl: *mut winlink) {
         // The reference goes before the winlink leaves the index, as in C: the last reference
         // destroys the window and fires "window-closed" while the winlink is still in the index.
         if let Some(window_ref) = (*wl).window_ref.take() {
-            tailq_remove::<_, discr_wentry>(&raw mut (*w).winlinks, wl);
+            window_unlink_winlink(w, wl);
             drop(window_ref);
         }
 
@@ -242,7 +252,7 @@ pub unsafe fn winlink_stack_push(stack: *mut winlink_stack, wl: *mut winlink) {
 
     unsafe {
         winlink_stack_remove(stack, wl);
-        tailq_insert_head::<_, discr_sentry>(stack, wl);
+        (*stack).insert(0, (*wl).id);
         (*wl).flags |= winlink_flags::WINLINK_VISITED;
     }
 }
@@ -250,10 +260,107 @@ pub unsafe fn winlink_stack_push(stack: *mut winlink_stack, wl: *mut winlink) {
 pub unsafe fn winlink_stack_remove(stack: *mut winlink_stack, wl: *mut winlink) {
     unsafe {
         if !wl.is_null() && (*wl).flags.intersects(winlink_flags::WINLINK_VISITED) {
-            tailq_remove::<_, discr_sentry>(stack, wl);
+            let id = (*wl).id;
+            if let Some(pos) = (*stack).iter().position(|&i| i == id) {
+                (*stack).remove(pos);
+            }
             (*wl).flags &= !winlink_flags::WINLINK_VISITED;
         }
     }
+}
+
+/// Swap the windows of two winlinks (swap-window and the swap of choose-tree). Each winlink gets
+/// the window of the other one, at the end of the list of the winlinks of that window, and takes
+/// the reference to it with it, so each window keeps its number of references.
+///
+/// # Safety
+/// `a` and `b` point to two different winlinks that have a window.
+pub unsafe fn winlink_swap_windows(a: *mut winlink, b: *mut winlink) {
+    // SAFETY: the caller gives valid winlinks that have windows.
+    unsafe {
+        let wa = (*a).window;
+        window_unlink_winlink(wa, a);
+        let wb = (*b).window;
+        window_unlink_winlink(wb, b);
+
+        (*a).window = wb;
+        (*wb).winlinks.push((*a).id);
+        (*b).window = wa;
+        (*wa).winlinks.push((*b).id);
+        std::ptr::swap(&raw mut (*a).window_ref, &raw mut (*b).window_ref);
+    }
+}
+
+/// The list of the winlink IDs in a field of an object (the winlinks of a window, or the stack of
+/// the last windows of a session), as a list for `IdWalk`. Only the functions that make one do,
+/// and their callers promise that the object is valid while the walk runs.
+struct WinlinkList<T> {
+    owner: *const T,
+    field: fn(&T) -> &[WinlinkId],
+}
+
+impl<T> WinlinkList<T> {
+    fn with_ids<R>(&self, f: impl FnOnce(&[WinlinkId]) -> R) -> R {
+        // SAFETY: the caller of the function that made this list promised that the owner is valid
+        // while the walk runs. The reference lives for this call only: the body of the loop runs
+        // between two calls, so it can change the list.
+        f((self.field)(unsafe { &*self.owner }))
+    }
+}
+
+impl<T> IdList for WinlinkList<T> {
+    type Id = WinlinkId;
+
+    fn first(&self) -> Option<WinlinkId> {
+        self.with_ids(|ids| ids.first().copied())
+    }
+
+    fn after(&self, id: WinlinkId) -> Option<WinlinkId> {
+        self.with_ids(|ids| {
+            let pos = ids.iter().position(|&i| i == id)?;
+            ids.get(pos + 1).copied()
+        })
+    }
+
+    fn contains(&self, id: WinlinkId) -> bool {
+        self.with_ids(|ids| ids.contains(&id))
+    }
+}
+
+/// The winlinks that show a window, in the order of the links (adapter for the old loops over
+/// `w.winlinks`). The walk has the next winlink before the body of a loop runs (see `IdWalk`).
+///
+/// # Safety
+/// `w` points to a live or closed window, and it stays valid while the walk runs.
+pub unsafe fn window_winlinks(w: *const window) -> impl Iterator<Item = NonNull<winlink>> {
+    IdWalk::new(WinlinkList {
+        owner: w,
+        field: |w: &window| w.winlinks.as_slice(),
+    })
+    .filter_map(|id| with_state(|st| st.winlinks.find(id)))
+}
+
+/// The winlinks in the stack of the last windows of a session, the top first (adapter for the old
+/// loops over `s.lastw`). The same walk as `window_winlinks`.
+///
+/// # Safety
+/// `s` points to a live or closed session, and it stays valid while the walk runs.
+pub unsafe fn session_lastw(s: *const session) -> impl Iterator<Item = NonNull<winlink>> {
+    IdWalk::new(WinlinkList {
+        owner: s,
+        field: |s: &session| s.lastw.as_slice(),
+    })
+    .filter_map(|id| with_state(|st| st.winlinks.find(id)))
+}
+
+/// The winlink on the top of the stack of the last windows of a session, or null if the stack is
+/// empty (adapter for the old code that reads `s.lastw`).
+///
+/// # Safety
+/// `s` points to a live or closed session.
+pub unsafe fn session_lastw_first(s: *const session) -> *mut winlink {
+    // SAFETY: the caller gives a valid session.
+    unsafe { (*s).lastw.first() }.map_or(null_mut(), |&id| winlink_ptr(id))
 }
 
 pub fn window_find_by_id_str(s: &str) -> *mut window {
@@ -344,10 +451,7 @@ pub unsafe fn window_create(sx: u32, sy: u32, mut xpixel: u32, mut ypixel: u32) 
             flags: window_flag::empty(),
             alerts_queued: 0,
             options: OwnedOptions::from_raw(options),
-            winlinks: tailq_head {
-                tqh_first: null_mut(),
-                tqh_last: null_mut(),
-            },
+            winlinks: Vec::new(),
         });
         // The table owns the window until window_destroy takes it back.
         let w: *mut window = with_state(|s| s.windows.insert(WindowId(id), wn, 0)).as_ptr();
@@ -355,7 +459,6 @@ pub unsafe fn window_create(sx: u32, sy: u32, mut xpixel: u32, mut ypixel: u32) 
         tailq_init(&raw mut (*w).panes);
         tailq_init(&raw mut (*w).z_index);
         tailq_init(&raw mut (*w).last_panes);
-        tailq_init(&raw mut (*w).winlinks);
 
         if gettimeofday(&raw mut (*w).creation_time, null_mut()) != 0 {
             fatal("gettimeofday failed");
@@ -1603,7 +1706,7 @@ pub unsafe fn window_printable_flags(wl: *mut winlink, escape: i32) -> *const u8
             FLAGS[pos] = b'*';
             pos += 1;
         }
-        if wl == tailq_first(&raw mut (*s).lastw) {
+        if wl == session_lastw_first(s) {
             FLAGS[pos] = b'-';
             pos += 1;
         }
@@ -2823,9 +2926,7 @@ pub unsafe fn window_pane_stack_remove(stack: *mut window_panes, wp: *mut window
 pub unsafe fn winlink_clear_flags(wl: *mut winlink) {
     unsafe {
         (*(*wl).window).flags &= !WINDOW_ALERTFLAGS;
-        for loop_ in tailq_foreach::<_, crate::discr_wentry>(&raw mut (*(*wl).window).winlinks)
-            .map(NonNull::as_ptr)
-        {
+        for loop_ in window_winlinks((*wl).window).map(NonNull::as_ptr) {
             if (*loop_).flags.intersects(WINLINK_ALERTFLAGS) {
                 (*loop_).flags &= !WINLINK_ALERTFLAGS;
                 server_status_session((*loop_).session);
@@ -3423,8 +3524,11 @@ mod tests {
 
     /// A window with no panes and no session, in the table with `refs` references.
     fn new_window(id: u32, refs: u32) {
-        // SAFETY: all zero bytes are a valid window.
+        // SAFETY: all zero bytes are a valid window, except for the list of winlinks (a Vec),
+        // which is written before anything reads it.
         let mut b = unsafe { xcalloc_box::<window>() };
+        // SAFETY: the field is valid for writes, and the zero bytes are not dropped.
+        unsafe { std::ptr::write(&raw mut b.winlinks, Vec::new()) };
         b.id = id;
         // SAFETY: a set of options with no parent.
         b.options = unsafe { OwnedOptions::from_raw(options_create(null_mut())) };
@@ -3434,7 +3538,6 @@ mod tests {
             tailq_init(&raw mut (*w).panes);
             tailq_init(&raw mut (*w).z_index);
             tailq_init(&raw mut (*w).last_panes);
-            tailq_init(&raw mut (*w).winlinks);
         }
     }
 
@@ -3548,7 +3651,7 @@ mod tests {
             tv_sec: 0,
             tv_usec: 0,
         };
-        let s = Box::into_raw(Box::new(session {
+        Box::into_raw(Box::new(session {
             id: 0,
             name: "test".into(),
             cwd: null_mut(),
@@ -3558,10 +3661,7 @@ mod tests {
             last_activity_time: zero,
             lock_timer: Timer::new(),
             curw: null_mut(),
-            lastw: tailq_head {
-                tqh_first: null_mut(),
-                tqh_last: null_mut(),
-            },
+            lastw: Vec::new(),
             windows: RbIndex::new(),
             statusat: 0,
             statuslines: 0,
@@ -3571,10 +3671,7 @@ mod tests {
             tio: None,
             environ: null_mut(),
             gentry: tailq_entry::default(),
-        }));
-        // SAFETY: `s` is the session just made, and it keeps its place.
-        unsafe { tailq_init(&raw mut (*s).lastw) };
-        s
+        }))
     }
 
     /// Link a new winlink with index `idx` in `s` to the window `id` (made with `new_window`).
@@ -3767,7 +3864,7 @@ mod tests {
             assert_eq!(window_references(WindowId(925)), 1);
             assert!(!(*wl).window.is_null());
             let w = window_find_by_id(925);
-            assert_eq!(tailq_first(&raw mut (*w).winlinks), wl);
+            assert_eq!((*w).winlinks, [id]);
 
             let sink = add_sink("window-closed", cb_at_close, s.cast());
             winlink_remove(&raw mut (*s).windows, wl);
@@ -3799,9 +3896,55 @@ mod tests {
             assert_eq!(window_references(WindowId(926)), 1);
             assert_eq!((*(*wl).window).id, 926);
             let w927 = window_find_by_id(927);
-            assert_eq!(tailq_first(&raw mut (*w927).winlinks), wl2);
+            assert_eq!((*w927).winlinks, [(*wl2).id]);
             winlink_remove(&raw mut (*s).windows, wl2);
             assert_eq!(window_references(WindowId(927)), 5);
+        }
+    }
+
+    /// A swap gives each winlink the window of the other one, at the end of the list of that
+    /// window, and the reference goes with the window.
+    #[test]
+    fn swapping_windows_moves_the_references_and_the_list_entries() {
+        new_window(930, 0);
+        new_window(931, 0);
+        let s = new_session();
+        // SAFETY: `s` is a session from `new_session`, and the winlinks are made here.
+        unsafe {
+            let (wa, wb) = (window_find_by_id(930), window_find_by_id(931));
+            let (a1, b1, a2) = (link(s, 0, 930), link(s, 1, 931), link(s, 2, 930));
+            assert_eq!((*wa).winlinks, [(*a1).id, (*a2).id]);
+            winlink_swap_windows(a1, b1);
+            assert_eq!(((*a1).window, (*b1).window), (wb, wa));
+            assert_eq!((*wa).winlinks, [(*a2).id, (*b1).id]);
+            assert_eq!((*wb).winlinks, [(*a1).id]);
+            assert_eq!(window_references(WindowId(930)), 2);
+            assert_eq!(window_references(WindowId(931)), 1);
+            // A winlink that goes away gives back the reference of the window that it shows.
+            winlink_remove(&raw mut (*s).windows, a1);
+            assert_eq!(window_references(WindowId(931)), 0);
+            assert_eq!(window_references(WindowId(930)), 2);
+        }
+    }
+
+    /// The stack of the last windows has the last pushed winlink first, and a winlink is in it
+    /// once.
+    #[test]
+    fn the_stack_of_last_windows_has_the_newest_first() {
+        new_window(932, 0);
+        let s = new_session();
+        // SAFETY: `s` is a session from `new_session`, and the winlinks are made here.
+        unsafe {
+            let (a, b) = (link(s, 0, 932), link(s, 1, 932));
+            winlink_stack_push(&raw mut (*s).lastw, a);
+            winlink_stack_push(&raw mut (*s).lastw, b);
+            assert_eq!(session_lastw_first(s), b);
+            winlink_stack_push(&raw mut (*s).lastw, a);
+            assert_eq!((*s).lastw, [(*a).id, (*b).id]);
+            assert_eq!(session_lastw(s).count(), 2);
+            winlink_stack_remove(&raw mut (*s).lastw, a);
+            assert_eq!((*s).lastw, [(*b).id]);
+            assert!(!(*a).flags.intersects(winlink_flags::WINLINK_VISITED));
         }
     }
 }

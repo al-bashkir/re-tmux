@@ -162,12 +162,7 @@ impl session {
                 last_activity_time: zero_time,
                 lock_timer: Timer::new(),
                 curw: null_mut(),
-                // The list heads point to themselves, so they are set after the session has its
-                // place.
-                lastw: tailq_head {
-                    tqh_first: null_mut(),
-                    tqh_last: null_mut(),
-                },
+                lastw: Vec::new(),
                 windows: RbIndex::new(),
                 statusat: 0,
                 statuslines: 0,
@@ -178,8 +173,6 @@ impl session {
                 environ: env,
                 gentry: tailq_entry::default(),
             });
-            tailq_init(&raw mut s.lastw);
-
             status_update_cache(s.as_mut());
 
             log_debug!("new session {} ${}", s.name, s.id);
@@ -312,8 +305,8 @@ pub unsafe fn session_destroy(s: *mut session, notify: i32, from: *const u8) {
 
         session_group_remove(s);
 
-        while !tailq_empty(&raw mut (*s).lastw) {
-            winlink_stack_remove(&raw mut (*s).lastw, tailq_first(&raw mut (*s).lastw));
+        while !(*s).lastw.is_empty() {
+            winlink_stack_remove(&raw mut (*s).lastw, session_lastw_first(s));
         }
         // The root of the index each time, not the first index: the order of the hooks.
         while let Some((_, id)) = (*s).windows.root() {
@@ -472,10 +465,7 @@ pub unsafe fn session_detach(s: *mut session, wl: *mut winlink) -> i32 {
 
 /// Return if session has window.
 pub unsafe fn session_has(s: *mut session, w: *mut window) -> bool {
-    unsafe {
-        tailq_foreach::<_, discr_wentry>(&raw mut (*w).winlinks)
-            .any(|wl| (*wl.as_ptr()).session == s)
-    }
+    unsafe { window_winlinks(w).any(|wl| (*wl.as_ptr()).session == s) }
 }
 
 /// Return 1 if a window is linked outside this session (not including session groups). The window must be in this session!
@@ -576,7 +566,7 @@ pub unsafe fn session_select(s: *mut session, idx: i32) -> i32 {
 /// Move session to last used window.
 pub unsafe fn session_last(s: *mut session) -> i32 {
     unsafe {
-        let wl = tailq_first(&raw mut (*s).lastw);
+        let wl = session_lastw_first(s);
         if wl.is_null() {
             return -1;
         }
@@ -774,8 +764,6 @@ pub unsafe fn session_group_synchronize_from(target: *mut session) {
 // winlinks then recreating them, then updating the current window, last window
 // stack and alerts.
 pub unsafe fn session_group_synchronize1(target: *mut session, s: *mut session) {
-    let mut old_lastw = MaybeUninit::<winlink_stack>::uninit();
-
     unsafe {
         // Don't do anything if the session is empty (it'll be destroyed).
         let ww: *mut winlinks = &raw mut (*target).windows;
@@ -815,15 +803,12 @@ pub unsafe fn session_group_synchronize1(target: *mut session, s: *mut session) 
         }
 
         // Fix up the last window stack.
-        memcpy__(old_lastw.as_mut_ptr(), &raw mut (*s).lastw);
-        tailq_init(&raw mut (*s).lastw);
-
-        for wl in
-            tailq_foreach::<_, discr_sentry>(old_lastw.as_mut_ptr()).map(std::ptr::NonNull::as_ptr)
-        {
+        // The old winlinks are in `old_windows` until the end, so their IDs are in the table.
+        let old_lastw = std::mem::take(&mut (*s).lastw);
+        for wl in old_lastw.iter().map(|&id| winlink_ptr(id)) {
             if let Some(wl2) = NonNull::new(winlink_find_by_index(&raw mut (*s).windows, (*wl).idx))
             {
-                tailq_insert_tail::<_, discr_sentry>(&raw mut (*s).lastw, wl2.as_ptr());
+                (*s).lastw.push((*wl2.as_ptr()).id);
                 (*wl2.as_ptr()).flags |= winlink_flags::WINLINK_VISITED;
             }
         }
@@ -844,7 +829,6 @@ pub unsafe fn session_group_synchronize1(target: *mut session, s: *mut session) 
 /// Renumber the windows across winlinks attached to a specific session.
 pub unsafe fn session_renumber_windows(s: *mut session) {
     unsafe {
-        let mut old_lastw = MaybeUninit::<winlink_stack>::uninit();
         let mut marked_idx = -1;
 
         // Start renumbering from the base-index if it's set.
@@ -882,15 +866,13 @@ pub unsafe fn session_renumber_windows(s: *mut session) {
         }
 
         // Fix the stack of last windows now.
-        memcpy__(old_lastw.as_mut_ptr(), &raw mut (*s).lastw);
-        tailq_init(&raw mut (*s).lastw);
-        for wl in
-            tailq_foreach::<_, discr_sentry>(old_lastw.as_mut_ptr()).map(std::ptr::NonNull::as_ptr)
-        {
+        // The old winlinks are in `old_wins` until the end, so their IDs are in the table.
+        let old_lastw = std::mem::take(&mut (*s).lastw);
+        for wl in old_lastw.iter().map(|&id| winlink_ptr(id)) {
             (*wl).flags &= !winlink_flags::WINLINK_VISITED;
 
             if let Some(wl_new) = winlink_find_by_window(&raw mut (*s).windows, (*wl).window) {
-                tailq_insert_tail::<_, discr_sentry>(&raw mut (*s).lastw, wl_new.as_ptr());
+                (*s).lastw.push((*wl_new.as_ptr()).id);
                 (*wl_new.as_ptr()).flags |= winlink_flags::WINLINK_VISITED;
             }
         }

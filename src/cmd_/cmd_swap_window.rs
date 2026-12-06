@@ -12,7 +12,6 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
-use crate::compat::queue::{tailq_insert_tail, tailq_remove};
 use crate::*;
 
 pub static CMD_SWAP_WINDOW_ENTRY: cmd_entry = cmd_entry {
@@ -59,17 +58,7 @@ unsafe fn cmd_swap_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
             return cmd_retval::CMD_RETURN_NORMAL;
         }
 
-        let w_dst = (*wl_dst).window;
-        tailq_remove::<_, discr_wentry>(&raw mut (*w_dst).winlinks, wl_dst);
-        let w_src = (*wl_src).window;
-        tailq_remove::<_, discr_wentry>(&raw mut (*w_src).winlinks, wl_src);
-
-        (*wl_dst).window = w_src;
-        tailq_insert_tail::<_, discr_wentry>(&raw mut (*w_src).winlinks, wl_dst);
-        (*wl_src).window = w_dst;
-        tailq_insert_tail::<_, discr_wentry>(&raw mut (*w_dst).winlinks, wl_src);
-        // The reference to a window goes with the window.
-        std::ptr::swap(&raw mut (*wl_dst).window_ref, &raw mut (*wl_src).window_ref);
+        winlink_swap_windows(wl_dst, wl_src);
 
         if MARKED_PANE.wl == wl_src {
             MARKED_PANE.wl = wl_dst;

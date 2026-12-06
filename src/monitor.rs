@@ -264,7 +264,7 @@ unsafe fn monitor_check_pane(ms: *mut monitor_set, me: *mut monitor_item) {
         }
         let w = (*wp).window;
 
-        for wl in tailq_foreach::<_, discr_wentry>(&raw mut (*w).winlinks).map(NonNull::as_ptr) {
+        for wl in window_winlinks(w).map(NonNull::as_ptr) {
             if (*wl).session != s {
                 continue;
             }
@@ -343,9 +343,7 @@ unsafe fn monitor_check_window(ms: *mut monitor_set, me: *mut monitor_item) {
             return;
         }
 
-        for wl in
-            tailq_foreach::<winlink, discr_wentry>(&raw mut (*w).winlinks).map(NonNull::as_ptr)
-        {
+        for wl in window_winlinks(w).map(NonNull::as_ptr) {
             if (*wl).session != s {
                 continue;
             }

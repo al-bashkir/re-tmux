@@ -328,7 +328,6 @@ struct discr_centry;
 struct discr_entry;
 struct discr_pending_entry;
 struct discr_sentry;
-struct discr_wentry;
 struct discr_zentry;
 
 /// Minimum and maximum layout cell size, NOT including border lines.
@@ -1661,7 +1660,8 @@ struct window {
     /// Taken at the free of the window (`window_destroy`), so the order of the free stays as it is.
     options: Option<OwnedOptions>,
 
-    winlinks: tailq_head<winlink>,
+    /// The winlinks that show the window, in the order of the links.
+    winlinks: Vec<WinlinkId>,
 }
 
 impl window {
@@ -1697,7 +1697,7 @@ struct winlink {
     idx: i32,
     session: *mut session,
     /// The pointer of the window that `window_ref` holds, or null while there is none (a mirror
-    /// for the old readers: only `winlink_set_window` and `winlink_remove` write it).
+    /// for the old readers: only `winlink_set_window` and `winlink_swap_windows` write it).
     window: *mut window,
     /// The reference to the window. `winlink_remove` takes it out before the winlink leaves the
     /// index of its session, as C removes the reference there: the last reference destroys the
@@ -1705,27 +1705,13 @@ struct winlink {
     window_ref: Option<Held<WindowId>>,
 
     flags: winlink_flags,
-
-    wentry: tailq_entry<winlink>,
-    sentry: tailq_entry<winlink>,
-}
-
-impl crate::compat::queue::Entry<winlink, discr_wentry> for winlink {
-    unsafe fn entry(this: *mut Self) -> *mut tailq_entry<winlink> {
-        unsafe { &raw mut (*this).wentry }
-    }
-}
-
-impl crate::compat::queue::Entry<winlink, discr_sentry> for winlink {
-    unsafe fn entry(this: *mut Self) -> *mut tailq_entry<winlink> {
-        unsafe { &raw mut (*this).sentry }
-    }
 }
 
 /// The winlinks of a session by window index (the IDs in the table of winlinks).
 type winlinks = RbIndex<i32, WinlinkId>;
-type winlink_stack = tailq_head<winlink>;
-// crate::compat::impl_rb_tree_protos!(winlink_stack, winlink);
+/// The stack of the last windows of a session: the first ID is the top. A winlink in it has the
+/// flag `WINLINK_VISITED`.
+type winlink_stack = Vec<WinlinkId>;
 
 /// Window size option.
 #[repr(i32)]

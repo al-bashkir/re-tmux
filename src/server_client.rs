@@ -2119,7 +2119,7 @@ pub unsafe fn server_client_check_window_resize(w: *mut window) {
             return;
         }
 
-        if !tailq_foreach::<_, discr_wentry>(&raw mut (*w).winlinks)
+        if !window_winlinks(w)
             .map(NonNull::as_ptr)
             .any(|wl| (*(*wl).session).attached != 0 && (*(*wl).session).curw == wl)
         {

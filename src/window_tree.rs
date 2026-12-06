@@ -1289,20 +1289,7 @@ unsafe fn window_tree_swap(
             return false;
         }
 
-        let other_window = (*other_winlink).window;
-        tailq_remove::<_, discr_wentry>(&raw mut (*other_window).winlinks, other_winlink);
-        let cur_window = (*cur_winlink).window;
-        tailq_remove::<_, discr_wentry>(&raw mut (*cur_window).winlinks, cur_winlink);
-
-        (*other_winlink).window = cur_window;
-        tailq_insert_tail::<_, discr_wentry>(&raw mut (*cur_window).winlinks, other_winlink);
-        (*cur_winlink).window = other_window;
-        tailq_insert_tail::<_, discr_wentry>(&raw mut (*other_window).winlinks, cur_winlink);
-        // The reference to a window goes with the window.
-        std::ptr::swap(
-            &raw mut (*cur_winlink).window_ref,
-            &raw mut (*other_winlink).window_ref,
-        );
+        winlink_swap_windows(other_winlink, cur_winlink);
 
         if (*cur_session).curw == cur_winlink {
             session_set_current(cur_session, other_winlink);

@@ -415,7 +415,7 @@ pub unsafe fn cmd_find_get_window_with_session(fs: *mut cmd_find_state, window: 
         if !exact {
             match window {
                 "!" => {
-                    (*fs).wl = tailq_first(&raw mut (*(*fs).s).lastw);
+                    (*fs).wl = session_lastw_first((*fs).s);
                     if (*fs).wl.is_null() {
                         return -1;
                     }
