@@ -11,6 +11,28 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+//! Write to a screen, and to the terminals that show it.
+//!
+//! # Safety
+//!
+//! One contract is for every `unsafe fn` here that takes a context `ctx` or a pane `wp`. The
+//! unsafe blocks of these functions say "the contract of the module" for it.
+//!
+//! - `ctx` points to a context that `screen_write_start*` set up. (A context of zero bytes with
+//!   `s` set is valid too: it has no pane and no write list, as the unit tests make it.)
+//! - `ctx.s` points to a screen with a grid, and `ctx.wp` is null or points to a pane. None of
+//!   them is freed during the call.
+//! - The caller holds no reference to the context, the screen, its grid or the pane across the
+//!   call: the call changes them, and `tty_write` and the callbacks reach the pane by a pointer.
+//! - The other pointer arguments (a cell, a screen to copy from, a menu, a string) are valid for
+//!   reads.
+//!
+//! Inside this file a reference to a screen, a grid or the write list lives for one statement or
+//! one call. None is live across `tty_write`, a callback, or a call that can reach `wp.base` by a
+//! pointer.
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use crate::options_::options_get_number_;
 use crate::*;
 
@@ -68,13 +90,21 @@ pub struct screen_write_cline {
 impl screen_write_cline {
     /// Store the byte of a cell for a `Text` item at `at`. The data of the line (`sx` bytes) is
     /// made at the first use.
+    #[inline]
     fn put(&mut self, sx: u32, at: usize, byte: u8) {
         if self.data.is_empty() {
-            self.data = vec![0; sx as usize];
+            self.make_data(sx);
         }
         if let Some(slot) = self.data.get_mut(at) {
             *slot = byte;
         }
+    }
+
+    /// Make the data of the line: `sx` bytes of zero (once per line, so it stays out of `put`).
+    #[cold]
+    #[inline(never)]
+    fn make_data(&mut self, sx: u32) {
+        self.data = vec![0; sx as usize];
     }
 
     /// Trim the items for a new item at `x` with `used` cells: the items under the new item are
@@ -159,6 +189,13 @@ impl screen_write_cline {
     }
 }
 
+/// A `tty_ctx` of zero bytes: no pointer, no callback, no flag and no data (a count of 0).
+fn screen_write_new_ttyctx() -> tty_ctx {
+    // SAFETY: all zero bytes are a valid tty_ctx: the pointers are null, the callbacks are None,
+    // the flags are empty, and the data is a count of 0 (a unit test pins it).
+    unsafe { zeroed() }
+}
+
 /// The collected lines of the screen of the context (empty when the screen has no list).
 ///
 /// # Safety
@@ -175,6 +212,8 @@ unsafe fn screen_write_lines<'a>(ctx: *const screen_write_ctx) -> &'a mut [scree
 }
 
 unsafe extern "C-unwind" fn screen_write_offset_timer(_fd: i32, _events: i16, w: NonNull<window>) {
+    // SAFETY: libevent calls this with the window that the timer was set for, and the window
+    // removes the timer before it is freed.
     unsafe {
         tty_update_window_offset(w.as_ptr());
     }
@@ -182,6 +221,7 @@ unsafe extern "C-unwind" fn screen_write_offset_timer(_fd: i32, _events: i16, w:
 
 /// Set cursor position.
 unsafe fn screen_write_set_cursor(ctx: *mut screen_write_ctx, mut cx: i32, mut cy: i32) {
+    // SAFETY: the contract of the module.
     unsafe {
         let wp = (*ctx).wp;
         let s = (*ctx).s;
@@ -227,6 +267,8 @@ unsafe fn screen_write_set_cursor(ctx: *mut screen_write_ctx, mut cx: i32, mut c
 
 /// Do a full redraw.
 unsafe fn screen_write_redraw_cb(ttyctx: *const tty_ctx) {
+    // SAFETY: tty_write calls this with the tty_ctx that screen_write_initctx set up: its `arg` is
+    // null or the pane of the context.
     unsafe {
         let wp: *mut window_pane = (*ttyctx).arg.cast();
 
@@ -238,6 +280,9 @@ unsafe fn screen_write_redraw_cb(ttyctx: *const tty_ctx) {
 
 /// Update context for client.
 unsafe fn screen_write_set_client_cb(ttyctx: *mut tty_ctx, c: *mut client) -> i32 {
+    // SAFETY: tty_write calls this with the tty_ctx that screen_write_initctx set up (it set `arg`
+    // to the pane of the context, which is not null when it set this callback) and with a client
+    // that has a session.
     unsafe {
         let wp: *mut window_pane = (*ttyctx).arg.cast();
 
@@ -302,6 +347,8 @@ unsafe fn screen_write_set_client_cb(ttyctx: *mut tty_ctx, c: *mut client) -> i3
 /// Is there a floating window pane in front of this pane that overlaps it? The answer is kept in
 /// the context: panes do not move while a context is in use.
 unsafe fn screen_write_pane_is_obscured(ctx: *mut screen_write_ctx) -> bool {
+    // SAFETY: the contract of the module. The pane has a window, and the panes of its window are
+    // in the list of the window.
     unsafe {
         let base = (*ctx).wp;
         if base.is_null() {
@@ -346,6 +393,8 @@ unsafe fn screen_write_should_draw_lines(
     mut y: u32,
     mut ny: u32,
 ) -> bool {
+    // SAFETY: the contract of the module. The dirty list of the pane has `sync_dirty_size` bytes
+    // and is made again here when its size is not the height of the screen.
     unsafe {
         let wp = (*ctx).wp;
         let s = (*ctx).s;
@@ -383,6 +432,7 @@ unsafe fn screen_write_should_draw_lines(
 
 /// Should we draw this line to the TTY?
 unsafe fn screen_write_should_draw_line(ctx: *mut screen_write_ctx, y: u32) -> bool {
+    // SAFETY: the contract of the module.
     unsafe { screen_write_should_draw_lines(ctx, y, 1) }
 }
 
@@ -396,6 +446,7 @@ unsafe fn screen_write_visible_ranges(
     yy: u32,
     nx: u32,
 ) -> Vec<(u32, u32)> {
+    // SAFETY: the contract of the module. A pane has a window.
     unsafe {
         let wp = (*ctx).wp;
         if wp.is_null() {
@@ -443,10 +494,14 @@ fn screen_write_cell_is_single(gc: &grid_cell) -> bool {
 /// Redraw all visible cells on a line. A range of more than one cell, or a cell that is not plain
 /// ASCII (a tab, a wide character), is drawn as a line.
 unsafe fn screen_write_redraw_line(ctx: *mut screen_write_ctx, ttyctx: *mut tty_ctx, yy: u32) {
+    // SAFETY: the contract of the module. `ttyctx` is a tty_ctx that `screen_write_initctx` set
+    // up for `ctx`. `ngc` and `gc` are locals: the pointers that are put in `ttyctx.cell` are used
+    // only by the tty_write that follows.
     unsafe {
         let s = (*ctx).s;
         let sx = screen_size_x(s);
-        let mut ngc: grid_cell = zeroed();
+        // The selected cell is written to it before it is read.
+        let mut ngc = GRID_DEFAULT_CELL;
 
         for (cx, nx) in screen_write_visible_ranges(ctx, 0, yy, sx) {
             if cx >= sx {
@@ -483,6 +538,9 @@ unsafe fn screen_write_redraw_line(ctx: *mut screen_write_ctx, ttyctx: *mut tty_
 
 /// Redraw the lines that changed while the pane was in sync mode.
 unsafe fn screen_write_flush_dirty(wp: *mut window_pane) {
+    // SAFETY: `wp` is a valid pane (the callers are the sync timer of the pane and its end of
+    // sync). The context is made here from zero bytes, as the module allows, and started with the
+    // base screen of the pane.
     unsafe {
         if (*wp).sync_dirty.is_null() {
             return;
@@ -490,7 +548,7 @@ unsafe fn screen_write_flush_dirty(wp: *mut window_pane) {
 
         let s = &raw mut (*wp).base;
         let mut ctx: screen_write_ctx = zeroed();
-        let mut ttyctx: tty_ctx = zeroed();
+        let mut ttyctx = screen_write_new_ttyctx();
         let mut lines = 0;
 
         screen_write_start_pane(&raw mut ctx, wp, s);
@@ -516,6 +574,8 @@ unsafe fn screen_write_flush_dirty(wp: *mut window_pane) {
 
 /// Clear any dirty lines.
 pub unsafe fn screen_write_clear_dirty(wp: *mut window_pane) {
+    // SAFETY: `wp` is null or a valid pane, and its dirty list is null or one that
+    // `screen_write_should_draw_lines` made with xcalloc.
     unsafe {
         if !wp.is_null() && !(*wp).sync_dirty.is_null() {
             free_((*wp).sync_dirty);
@@ -527,6 +587,7 @@ pub unsafe fn screen_write_clear_dirty(wp: *mut window_pane) {
 
 /// Redraw all visible cells in a pane.
 unsafe fn screen_write_redraw_pane(ctx: *mut screen_write_ctx, ttyctx: *mut tty_ctx) {
+    // SAFETY: the contract of the module, and `ttyctx` is set up for `ctx`.
     unsafe {
         for yy in 0..screen_size_y((*ctx).s) {
             screen_write_redraw_line(ctx, ttyctx, yy);
@@ -541,6 +602,8 @@ unsafe fn screen_write_initctx(
     is_sync: i32,
     check_obscured: i32,
 ) {
+    // SAFETY: the contract of the module. `ttyctx` is valid for writes (the callers pass a local).
+    // The callback of the context gets `ctx` and `ttyctx`, and no reference to either is live.
     unsafe {
         let s = (*ctx).s;
 
@@ -623,6 +686,8 @@ pub fn screen_write_make_list(s: &mut screen) {
 
 /// Set up for writing.
 unsafe fn screen_write_init(ctx: *mut screen_write_ctx, s: *mut screen) {
+    // SAFETY: `ctx` is valid for writes (it is set to zero bytes, a valid context) and `s` points
+    // to a screen with a grid (the callers' contract). No other reference to `s` is live.
     unsafe {
         memset0(ctx);
 
@@ -643,6 +708,8 @@ pub unsafe fn screen_write_start_pane(
     wp: *mut window_pane,
     mut s: *mut screen,
 ) {
+    // SAFETY: `ctx` is valid for writes, `wp` is a valid pane, and `s` is null (then the screen of
+    // the pane is used) or a screen with a grid.
     unsafe {
         if s.is_null() {
             s = (*wp).screen;
@@ -663,6 +730,8 @@ pub unsafe fn screen_write_start_callback(
     cb: screen_write_init_ctx_cb,
     arg: *mut c_void,
 ) {
+    // SAFETY: `ctx` is valid for writes and `s` is a screen with a grid. `arg` is only kept for
+    // the callback.
     unsafe {
         screen_write_init(ctx, s);
 
@@ -677,6 +746,7 @@ pub unsafe fn screen_write_start_callback(
 
 /// Initialize writing.
 pub unsafe fn screen_write_start(ctx: *mut screen_write_ctx, s: *mut screen) {
+    // SAFETY: `ctx` is valid for writes and `s` is a screen with a grid.
     unsafe {
         screen_write_init(ctx, s);
 
@@ -688,6 +758,7 @@ pub unsafe fn screen_write_start(ctx: *mut screen_write_ctx, s: *mut screen) {
 
 /// Finish writing.
 pub unsafe fn screen_write_stop(ctx: *mut screen_write_ctx) {
+    // SAFETY: the contract of the module.
     unsafe {
         screen_write_collect_end(ctx);
         screen_write_collect_flush(ctx, 0, "screen_write_stop");
@@ -696,6 +767,7 @@ pub unsafe fn screen_write_stop(ctx: *mut screen_write_ctx) {
 
 /// Reset screen state.
 pub unsafe fn screen_write_reset(ctx: *mut screen_write_ctx) {
+    // SAFETY: the contract of the module.
     unsafe {
         let s = (*ctx).s;
 
@@ -715,6 +787,7 @@ pub unsafe fn screen_write_reset(ctx: *mut screen_write_ctx) {
 
 /// Write character.
 pub unsafe fn screen_write_putc(ctx: *mut screen_write_ctx, gcp: *const grid_cell, ch: u8) {
+    // SAFETY: the contract of the module (`gcp` is valid for reads).
     unsafe {
         let mut gc = *gcp;
 
@@ -831,6 +904,7 @@ pub unsafe fn screen_write_text_(
     gcp: *const grid_cell,
     args: std::fmt::Arguments,
 ) -> bool {
+    // SAFETY: the contract of the module (`gcp` is valid for reads).
     unsafe {
         let more = more != 0;
         let s = (*ctx).s;
@@ -942,6 +1016,7 @@ pub(crate) unsafe fn screen_write_vnputs_(
     gcp: *const grid_cell,
     args: std::fmt::Arguments,
 ) {
+    // SAFETY: the contract of the module (`gcp` is valid for reads).
     unsafe {
         let mut gc = *gcp;
         let mut size: usize = 0;
@@ -1004,9 +1079,11 @@ pub unsafe fn screen_write_fast_copy(
     nx: u32,
     ny: u32,
 ) {
+    // SAFETY: the contract of the module. `src` is a screen with a grid. A reference to its grid
+    // lives for one expression, so it is no matter if `src` is the screen of the context.
     unsafe {
         let s = (*ctx).s;
-        let mut ttyctx: tty_ctx = zeroed();
+        let mut ttyctx = screen_write_new_ttyctx();
         let gd = screen_grid(src);
         let mut gc: grid_cell;
         let cx = (*s).cx;
@@ -1097,19 +1174,19 @@ pub unsafe fn screen_write_hline(
     lines: box_lines,
     border_gc: *const grid_cell,
 ) {
+    // SAFETY: the contract of the module (`border_gc` is null or valid for reads).
     unsafe {
         let s: *mut screen = (*ctx).s;
-        let mut gc: grid_cell = zeroed();
         // u_int cx, cy, i;
 
         let cx = (*s).cx;
         let cy = (*s).cy;
 
-        if !border_gc.is_null() {
-            memcpy__(&raw mut gc, border_gc);
+        let mut gc = if border_gc.is_null() {
+            GRID_DEFAULT_CELL
         } else {
-            memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
-        }
+            *border_gc
+        };
         gc.attr |= grid_attr::GRID_ATTR_CHARSET;
 
         if left != 0 {
@@ -1143,18 +1220,18 @@ pub unsafe fn screen_write_vline(
     bottom: i32,
     gcp: *const grid_cell,
 ) {
+    // SAFETY: the contract of the module (`gcp` is null or valid for reads).
     unsafe {
         let s = (*ctx).s;
-        let mut gc: grid_cell = zeroed();
 
         let cx = (*s).cx;
         let cy = (*s).cy;
 
-        if gcp.is_null() {
-            memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
+        let mut gc = if gcp.is_null() {
+            GRID_DEFAULT_CELL
         } else {
-            memcpy__(&raw mut gc, gcp);
-        }
+            *gcp
+        };
         gc.attr |= grid_attr::GRID_ATTR_CHARSET;
 
         screen_write_putc(ctx, &raw const gc, if top != 0 { b'w' } else { b'x' });
@@ -1180,18 +1257,18 @@ pub unsafe fn screen_write_menu(
     border_gc: *const grid_cell,
     choice_gc: *const grid_cell,
 ) {
+    // SAFETY: the contract of the module. `menu` is a valid menu that the drawing does not change,
+    // `menu_gc` is valid for reads, `border_gc` is null or valid for reads, and `choice_gc` is
+    // valid for reads when an item is chosen.
     unsafe {
         let s = (*ctx).s;
-        let mut default_gc: grid_cell = zeroed();
-        let mut gc = &raw const default_gc;
+        let mut default_gc = *menu_gc;
 
         // u_int cx, cy, i, j;
         let width = (*menu).width;
 
         let cx = (*s).cx;
         let cy = (*s).cy;
-
-        memcpy__(&raw mut default_gc, menu_gc);
 
         screen_write_box(
             ctx,
@@ -1202,7 +1279,7 @@ pub unsafe fn screen_write_menu(
             Some(&(*menu).title),
         );
 
-        for (i, item) in (*menu).items.iter_mut().enumerate() {
+        for (i, item) in (*menu).items.iter().enumerate() {
             let name: &str = &item.name;
             // TODO double check this name.is_empty() was previously name.is_null()
             if name.is_empty() {
@@ -1211,9 +1288,9 @@ pub unsafe fn screen_write_menu(
                 continue;
             }
 
-            if choice >= 0 && i as u32 == choice as u32 && !name.starts_with('-') {
-                gc = choice_gc;
-            }
+            // The chosen item has its own cell. A dim item is never chosen.
+            let chosen = choice >= 0 && i as u32 == choice as u32 && !name.starts_with('-');
+            let gc: *const grid_cell = if chosen { choice_gc } else { &default_gc };
 
             screen_write_cursormove(ctx, cx as i32 + 1, (cy + 1 + i as u32) as i32, 0);
             for _ in 0..(width + 2) {
@@ -1223,13 +1300,12 @@ pub unsafe fn screen_write_menu(
             screen_write_cursormove(ctx, cx as i32 + 2, (cy + 1 + i as u32) as i32, 0);
             if let Some(stripped) = name.strip_prefix('-') {
                 default_gc.attr |= grid_attr::GRID_ATTR_DIM;
-                format_draw(ctx, gc, width, stripped, null_mut(), 0);
+                format_draw(ctx, &default_gc, width, stripped, null_mut(), 0);
                 default_gc.attr &= !grid_attr::GRID_ATTR_DIM;
                 continue;
             }
 
             format_draw(ctx, gc, width, name, null_mut(), 0);
-            gc = &raw mut default_gc;
         }
 
         screen_write_set_cursor(ctx, cx as i32, cy as i32);
@@ -1245,18 +1321,18 @@ pub unsafe fn screen_write_box(
     gcp: *const grid_cell,
     title: Option<&str>,
 ) {
+    // SAFETY: the contract of the module (`gcp` is null or valid for reads).
     unsafe {
         let s = (*ctx).s;
-        let mut gc: grid_cell = zeroed();
 
         let cx = (*s).cx;
         let cy = (*s).cy;
 
-        if !gcp.is_null() {
-            memcpy__(&raw mut gc, gcp);
+        let mut gc = if gcp.is_null() {
+            GRID_DEFAULT_CELL
         } else {
-            memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
-        }
+            *gcp
+        };
 
         gc.attr |= grid_attr::GRID_ATTR_CHARSET;
         gc.flags |= grid_flag::NOPALETTE;
@@ -1305,6 +1381,8 @@ pub unsafe fn screen_write_box(
 
 /// Write a preview version of a window. Assumes target area is big enough and already cleared.
 pub unsafe fn screen_write_preview(ctx: *mut screen_write_ctx, src: *mut screen, nx: u32, ny: u32) {
+    // SAFETY: the contract of the module. `src` is a screen with a grid (a pane screen is read
+    // here, so only a pointer is kept: its grid is not borrowed across the copy).
     unsafe {
         let s = (*ctx).s;
 
@@ -1364,6 +1442,7 @@ pub unsafe fn screen_write_preview(ctx: *mut screen_write_ctx, src: *mut screen,
 
 /// Set a mode.
 pub unsafe fn screen_write_mode_set(ctx: *mut screen_write_ctx, mode: mode_flag) {
+    // SAFETY: the contract of the module.
     unsafe {
         let s = (*ctx).s;
 
@@ -1377,6 +1456,7 @@ pub unsafe fn screen_write_mode_set(ctx: *mut screen_write_ctx, mode: mode_flag)
 
 /// Clear a mode.
 pub unsafe fn screen_write_mode_clear(ctx: *mut screen_write_ctx, mode: mode_flag) {
+    // SAFETY: the contract of the module.
     unsafe {
         let s = (*ctx).s;
 
@@ -1394,6 +1474,8 @@ unsafe extern "C-unwind" fn screen_write_sync_callback(
     _events: i16,
     wp: NonNull<window_pane>,
 ) {
+    // SAFETY: libevent calls this with the pane that the timer was set for, and the pane removes
+    // the timer before it is freed.
     unsafe {
         let wp = wp.as_ptr();
 
@@ -1412,6 +1494,8 @@ unsafe extern "C-unwind" fn screen_write_sync_callback(
 
 /// Start sync mode.
 pub unsafe fn screen_write_start_sync(wp: *mut window_pane) {
+    // SAFETY: `wp` is null or a valid pane. The timer is the field of the pane, and it is removed
+    // when the pane is freed.
     unsafe {
         let tv = timeval {
             tv_sec: 1,
@@ -1438,6 +1522,7 @@ pub unsafe fn screen_write_start_sync(wp: *mut window_pane) {
 
 /// Stop sync mode.
 pub unsafe fn screen_write_stop_sync(wp: *mut window_pane) {
+    // SAFETY: `wp` is null or a valid pane.
     unsafe {
         if wp.is_null() || !(*wp).base.mode.intersects(mode_flag::MODE_SYNC) {
             return;
@@ -1457,6 +1542,7 @@ pub unsafe fn screen_write_stop_sync(wp: *mut window_pane) {
 /// Flush pending output before clearing sync mode (C b2de803871, taken early: without it the
 /// cells that arrive in the same read as the end of the update are drawn outside of it).
 pub unsafe fn screen_write_end_sync(ctx: *mut screen_write_ctx) {
+    // SAFETY: the contract of the module.
     unsafe {
         let wp = (*ctx).wp;
 
@@ -1491,6 +1577,7 @@ fn screen_write_cursorup_to(cx: u32, cy: u32, ny: u32, rupper: u32, sx: u32) -> 
 
 /// Cursor up by ny.
 pub unsafe fn screen_write_cursorup(ctx: *mut screen_write_ctx, ny: u32) {
+    // SAFETY: the contract of the module.
     unsafe {
         let s = (*ctx).s;
         let (cx, cy) =
@@ -1535,6 +1622,7 @@ fn screen_write_cursordown_to(
 
 /// Cursor down by ny.
 pub unsafe fn screen_write_cursordown(ctx: *mut screen_write_ctx, ny: u32) {
+    // SAFETY: the contract of the module.
     unsafe {
         let s: *mut screen = (*ctx).s;
         let to = screen_write_cursordown_to(
@@ -1564,6 +1652,7 @@ fn screen_write_cursorright_to(cx: u32, nx: u32, sx: u32) -> Option<u32> {
 
 /// Cursor right by nx.
 pub unsafe fn screen_write_cursorright(ctx: *mut screen_write_ctx, nx: u32) {
+    // SAFETY: the contract of the module.
     unsafe {
         let s = (*ctx).s;
 
@@ -1583,6 +1672,7 @@ fn screen_write_cursorleft_to(cx: u32, nx: u32) -> Option<u32> {
 
 /// Cursor left by nx.
 pub unsafe fn screen_write_cursorleft(ctx: *mut screen_write_ctx, nx: u32) {
+    // SAFETY: the contract of the module.
     unsafe {
         let s = (*ctx).s;
 
@@ -1594,6 +1684,7 @@ pub unsafe fn screen_write_cursorleft(ctx: *mut screen_write_ctx, nx: u32) {
 
 /// Backspace; cursor left unless at start of wrapped line when can move up.
 pub unsafe fn screen_write_backspace(ctx: *mut screen_write_ctx) {
+    // SAFETY: the contract of the module.
     unsafe {
         let s = (*ctx).s;
         let mut cx = (*s).cx;
@@ -1619,12 +1710,11 @@ pub unsafe fn screen_write_backspace(ctx: *mut screen_write_ctx) {
 
 /// VT100 alignment test.
 pub unsafe fn screen_write_alignmenttest(ctx: *mut screen_write_ctx) {
+    // SAFETY: the contract of the module.
     unsafe {
         let s = (*ctx).s;
-        let mut ttyctx: tty_ctx = zeroed();
-        let mut gc: grid_cell = zeroed();
-
-        memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
+        let mut ttyctx = screen_write_new_ttyctx();
+        let mut gc = GRID_DEFAULT_CELL;
         utf8_set(&mut gc.data, b'E');
 
         #[cfg(feature = "sixel")]
@@ -1666,9 +1756,10 @@ pub unsafe fn screen_write_alignmenttest(ctx: *mut screen_write_ctx) {
 
 /// Insert nx characters.
 pub unsafe fn screen_write_insertcharacter(ctx: *mut screen_write_ctx, mut nx: u32, bg: u32) {
+    // SAFETY: the contract of the module.
     unsafe {
         let s = (*ctx).s;
-        let mut ttyctx: tty_ctx = zeroed();
+        let mut ttyctx = screen_write_new_ttyctx();
 
         if nx == 0 {
             nx = 1;
@@ -1718,9 +1809,10 @@ pub unsafe fn screen_write_insertcharacter(ctx: *mut screen_write_ctx, mut nx: u
 
 /// Delete nx characters.
 pub unsafe fn screen_write_deletecharacter(ctx: *mut screen_write_ctx, mut nx: u32, bg: u32) {
+    // SAFETY: the contract of the module.
     unsafe {
         let s = (*ctx).s;
-        let mut ttyctx: tty_ctx = zeroed();
+        let mut ttyctx = screen_write_new_ttyctx();
 
         if nx == 0 {
             nx = 1;
@@ -1770,9 +1862,10 @@ pub unsafe fn screen_write_deletecharacter(ctx: *mut screen_write_ctx, mut nx: u
 
 /// Clear nx characters.
 pub unsafe fn screen_write_clearcharacter(ctx: *mut screen_write_ctx, mut nx: u32, bg: u32) {
+    // SAFETY: the contract of the module.
     unsafe {
         let s = (*ctx).s;
-        let mut ttyctx: tty_ctx = zeroed();
+        let mut ttyctx = screen_write_new_ttyctx();
 
         if nx == 0 {
             nx = 1;
@@ -1822,10 +1915,11 @@ pub unsafe fn screen_write_clearcharacter(ctx: *mut screen_write_ctx, mut nx: u3
 
 /// Insert ny lines.
 pub unsafe fn screen_write_insertline(ctx: *mut screen_write_ctx, mut ny: u32, bg: u32) {
+    // SAFETY: the contract of the module.
     unsafe {
         let s = (*ctx).s;
         let gd = screen_grid(s);
-        let mut ttyctx: tty_ctx = zeroed();
+        let mut ttyctx = screen_write_new_ttyctx();
 
         if ny == 0 {
             ny = 1;
@@ -1909,10 +2003,11 @@ pub unsafe fn screen_write_insertline(ctx: *mut screen_write_ctx, mut ny: u32, b
 
 /// Delete ny lines.
 pub unsafe fn screen_write_deleteline(ctx: *mut screen_write_ctx, mut ny: u32, bg: u32) {
+    // SAFETY: the contract of the module.
     unsafe {
         let s = (*ctx).s;
         let gd = screen_grid(s);
-        let mut ttyctx: tty_ctx = zeroed();
+        let mut ttyctx = screen_write_new_ttyctx();
         let sy = screen_size_y(s);
 
         if ny == 0 {
@@ -1996,6 +2091,7 @@ pub unsafe fn screen_write_deleteline(ctx: *mut screen_write_ctx, mut ny: u32, b
 
 /// Clear line at cursor.
 pub unsafe fn screen_write_clearline(ctx: *mut screen_write_ctx, bg: u32) {
+    // SAFETY: the contract of the module.
     unsafe {
         let s = (*ctx).s;
         let sx = screen_size_x(s);
@@ -2040,6 +2136,7 @@ pub unsafe fn screen_write_clearline(ctx: *mut screen_write_ctx, bg: u32) {
 
 /// Clear to end of line from cursor.
 pub unsafe fn screen_write_clearendofline(ctx: *mut screen_write_ctx, bg: u32) {
+    // SAFETY: the contract of the module.
     unsafe {
         let s = (*ctx).s;
         let sx = screen_size_x(s);
@@ -2080,6 +2177,7 @@ pub unsafe fn screen_write_clearendofline(ctx: *mut screen_write_ctx, bg: u32) {
 
 /// Clear to start of line from cursor.
 pub unsafe fn screen_write_clearstartofline(ctx: *mut screen_write_ctx, bg: u32) {
+    // SAFETY: the contract of the module.
     unsafe {
         let s = (*ctx).s;
         let sx = screen_size_x(s);
@@ -2145,6 +2243,7 @@ fn screen_write_cursormove_to(
 
 /// Move cursor to px,py.
 pub unsafe fn screen_write_cursormove(ctx: *mut screen_write_ctx, px: i32, py: i32, origin: i32) {
+    // SAFETY: the contract of the module.
     unsafe {
         let s = (*ctx).s;
 
@@ -2163,9 +2262,10 @@ pub unsafe fn screen_write_cursormove(ctx: *mut screen_write_ctx, px: i32, py: i
 
 /// Reverse index (up with scroll).
 pub unsafe fn screen_write_reverseindex(ctx: *mut screen_write_ctx, bg: u32) {
+    // SAFETY: the contract of the module.
     unsafe {
         let s = (*ctx).s;
-        let mut ttyctx: tty_ctx = zeroed();
+        let mut ttyctx = screen_write_new_ttyctx();
 
         if (*s).cy == (*s).rupper {
             #[cfg(feature = "sixel")]
@@ -2212,6 +2312,7 @@ fn screen_write_scrollregion_to(rupper: u32, rlower: u32, sy: u32) -> Option<(u3
 
 /// Set scroll region.
 pub unsafe fn screen_write_scrollregion(ctx: *mut screen_write_ctx, rupper: u32, rlower: u32) {
+    // SAFETY: the contract of the module.
     unsafe {
         let s = (*ctx).s;
 
@@ -2232,6 +2333,7 @@ pub unsafe fn screen_write_scrollregion(ctx: *mut screen_write_ctx, rupper: u32,
 
 /// Line feed.
 pub unsafe fn screen_write_linefeed(ctx: *mut screen_write_ctx, wrapped: bool, bg: u32) {
+    // SAFETY: the contract of the module.
     unsafe {
         let s = (*ctx).s;
         let gd = screen_grid(s);
@@ -2281,6 +2383,7 @@ pub unsafe fn screen_write_linefeed(ctx: *mut screen_write_ctx, wrapped: bool, b
 
 /// Scroll up.
 pub unsafe fn screen_write_scrollup(ctx: *mut screen_write_ctx, mut lines: u32, bg: u32) {
+    // SAFETY: the contract of the module.
     unsafe {
         let s = (*ctx).s;
         let gd = screen_grid(s);
@@ -2313,10 +2416,11 @@ pub unsafe fn screen_write_scrollup(ctx: *mut screen_write_ctx, mut lines: u32, 
 
 /// Scroll down.
 pub unsafe fn screen_write_scrolldown(ctx: *mut screen_write_ctx, mut lines: u32, bg: u32) {
+    // SAFETY: the contract of the module.
     unsafe {
         let s = (*ctx).s;
         let gd = screen_grid(s);
-        let mut ttyctx: tty_ctx = zeroed();
+        let mut ttyctx = screen_write_new_ttyctx();
 
         screen_write_initctx(ctx, &raw mut ttyctx, 1, 1);
         ttyctx.bg = bg;
@@ -2358,6 +2462,7 @@ pub unsafe fn screen_write_scrolldown(ctx: *mut screen_write_ctx, mut lines: u32
 
 /// Carriage return (cursor to start of line).
 pub unsafe fn screen_write_carriagereturn(ctx: *mut screen_write_ctx) {
+    // SAFETY: the contract of the module.
     unsafe {
         screen_write_set_cursor(ctx, 0, -1);
     }
@@ -2365,10 +2470,11 @@ pub unsafe fn screen_write_carriagereturn(ctx: *mut screen_write_ctx) {
 
 /// Clear to end of screen from cursor.
 pub unsafe fn screen_write_clearendofscreen(ctx: *mut screen_write_ctx, bg: u32) {
+    // SAFETY: the contract of the module.
     unsafe {
         let s = (*ctx).s;
         let gd = screen_grid(s);
-        let mut ttyctx: tty_ctx = zeroed();
+        let mut ttyctx = screen_write_new_ttyctx();
         let sx = screen_size_x(s);
         let sy = screen_size_y(s);
 
@@ -2428,9 +2534,10 @@ pub unsafe fn screen_write_clearendofscreen(ctx: *mut screen_write_ctx, bg: u32)
 
 /// Clear to start of screen.
 pub unsafe fn screen_write_clearstartofscreen(ctx: *mut screen_write_ctx, bg: u32) {
+    // SAFETY: the contract of the module.
     unsafe {
         let s = (*ctx).s;
-        let mut ttyctx: tty_ctx = zeroed();
+        let mut ttyctx = screen_write_new_ttyctx();
         let sx = screen_size_x(s);
 
         #[cfg(feature = "sixel")]
@@ -2482,9 +2589,10 @@ pub unsafe fn screen_write_clearstartofscreen(ctx: *mut screen_write_ctx, bg: u3
 
 /// Clear entire screen.
 pub unsafe fn screen_write_clearscreen(ctx: *mut screen_write_ctx, bg: u32) {
+    // SAFETY: the contract of the module.
     unsafe {
         let s = (*ctx).s;
-        let mut ttyctx: tty_ctx = zeroed();
+        let mut ttyctx = screen_write_new_ttyctx();
         let sx = screen_size_x(s);
         let sy = screen_size_y(s);
 
@@ -2534,6 +2642,7 @@ pub unsafe fn screen_write_clearscreen(ctx: *mut screen_write_ctx, bg: u32) {
 
 /// Clear entire history.
 pub unsafe fn screen_write_clearhistory(ctx: *mut screen_write_ctx) {
+    // SAFETY: the contract of the module.
     unsafe {
         grid_clear_history(&mut *screen_grid((*ctx).s));
     }
@@ -2541,8 +2650,9 @@ pub unsafe fn screen_write_clearhistory(ctx: *mut screen_write_ctx) {
 
 /// Force a full redraw.
 pub unsafe fn screen_write_fullredraw(ctx: *mut screen_write_ctx) {
+    // SAFETY: the contract of the module.
     unsafe {
-        let mut ttyctx: tty_ctx = zeroed();
+        let mut ttyctx = screen_write_new_ttyctx();
 
         screen_write_collect_flush(ctx, 0, "screen_write_fullredraw");
 
@@ -2569,6 +2679,8 @@ pub unsafe fn screen_write_collect_clear(ctx: *mut screen_write_ctx, y: u32, n: 
 
 /// Scroll collected lines up.
 pub unsafe fn screen_write_collect_scroll(ctx: *mut screen_write_ctx, bg: u32) {
+    // SAFETY: the contract of the module. The list of lines is a slice that lives for this call;
+    // nothing in it reaches the list again.
     unsafe {
         let s = (*ctx).s;
         let region = (*s).rupper as usize..=(*s).rlower as usize;
@@ -2609,10 +2721,11 @@ unsafe fn screen_write_collect_discard(ctx: *mut screen_write_ctx) {
 
 /// Flush collected scrolling. Returns false if the pane was redrawn instead (it is obscured).
 unsafe fn screen_write_collect_flush_scrolled(ctx: *mut screen_write_ctx) -> bool {
+    // SAFETY: the contract of the module.
     unsafe {
         let wp = (*ctx).wp;
         let s = (*ctx).s;
-        let mut ttyctx: tty_ctx = zeroed();
+        let mut ttyctx = screen_write_new_ttyctx();
 
         screen_write_initctx(ctx, &raw mut ttyctx, 1, 1);
         if ttyctx
@@ -2659,11 +2772,13 @@ unsafe fn screen_write_collect_flush_scrolled(ctx: *mut screen_write_ctx) -> boo
 /// covered by a floating pane. Returns the number of items written. The positions of C are mixed
 /// window and pane columns, the ranges here are pane columns (`screen_write_visible_ranges`).
 unsafe fn screen_write_collect_flush_line(ctx: *mut screen_write_ctx, y: u32) -> u32 {
+    // SAFETY: the contract of the module. The items of the line are taken out of the list before
+    // the writes, so no reference to the list is live across `tty_write`. The data pointer is into
+    // a buffer that the list keeps until the items are put back.
     unsafe {
         let s = (*ctx).s;
         let mut last = u32::MAX;
         let mut items = 0;
-        let mut ttyctx: tty_ctx = zeroed();
 
         // The items are taken out of the line while they are written, so no reference to the
         // list is live across tty_write. The data of the line stays where it is (the Vec is not
@@ -2674,6 +2789,7 @@ unsafe fn screen_write_collect_flush_line(ctx: *mut screen_write_ctx, y: u32) ->
             Some(cl) if !cl.items.is_empty() => (std::mem::take(&mut cl.items), cl.data.as_ptr()),
             _ => return 0,
         };
+        let mut ttyctx = screen_write_new_ttyctx();
         let ranges = screen_write_visible_ranges(ctx, 0, y, screen_size_x(s));
         for ci in &collected {
             log_debug!(
@@ -2733,6 +2849,7 @@ unsafe fn screen_write_collect_flush_line(ctx: *mut screen_write_ctx, y: u32) ->
 
 /// Flush collected lines.
 pub unsafe fn screen_write_collect_flush(ctx: *mut screen_write_ctx, scroll_only: u32, from: &str) {
+    // SAFETY: the contract of the module.
     unsafe {
         let s = (*ctx).s;
         let mut items = 0;
@@ -2792,6 +2909,8 @@ pub unsafe fn screen_write_collect_flush(ctx: *mut screen_write_ctx, scroll_only
 
 /// Insert an item on current line.
 unsafe fn screen_write_collect_insert(ctx: *mut screen_write_ctx, ci: screen_write_citem) {
+    // SAFETY: the contract of the module. The list is looked up once and its slice lives for this
+    // call.
     unsafe {
         let cy = (*(*ctx).s).cy;
 
@@ -2805,6 +2924,8 @@ unsafe fn screen_write_collect_insert(ctx: *mut screen_write_ctx, ci: screen_wri
 
 /// Insert a clear for part of a line.
 unsafe fn screen_write_collect_insert_clear(ctx: *mut screen_write_ctx, px: u32, nx: u32, bg: u32) {
+    // SAFETY: the contract of the module. The list is looked up once and its slice lives for this
+    // call.
     unsafe {
         if nx != 0 {
             screen_write_collect_insert(
@@ -2830,6 +2951,7 @@ unsafe fn screen_write_clear_visible(
     nx: u32,
     bg: u32,
 ) {
+    // SAFETY: the contract of the module.
     unsafe {
         screen_write_set_cursor(ctx, -1, y as i32);
         for (px, n) in screen_write_visible_ranges(ctx, cx, y, nx) {
@@ -2878,6 +3000,8 @@ fn screen_write_insert_clears(cl: &mut screen_write_cline, gd: &grid, y: u32, px
 
 /// Finish and store collected cells.
 pub unsafe fn screen_write_collect_end(ctx: *mut screen_write_ctx) {
+    // SAFETY: the contract of the module. The line of the list lives to the end of the function;
+    // nothing called in it reaches the list again.
     unsafe {
         let s = (*ctx).s;
         let mut ci = (*ctx).item;
@@ -2970,6 +3094,7 @@ pub unsafe fn screen_write_collect_end(ctx: *mut screen_write_ctx) {
 
 /// Write cell data, collecting if necessary.
 pub unsafe fn screen_write_collect_add(ctx: *mut screen_write_ctx, gc: *const grid_cell) {
+    // SAFETY: the contract of the module (`gc` is valid for reads).
     unsafe {
         let s = (*ctx).s;
         let sx = screen_size_x(s);
@@ -3019,6 +3144,7 @@ pub unsafe fn screen_write_collect_add(ctx: *mut screen_write_ctx, gc: *const gr
 
 /// Write cell data.
 pub unsafe fn screen_write_cell(ctx: *mut screen_write_ctx, gcp: *const grid_cell) {
+    // SAFETY: the contract of the module (`gcp` is valid for reads).
     unsafe {
         let s = (*ctx).s;
         let gd = screen_grid(s);
@@ -3026,7 +3152,7 @@ pub unsafe fn screen_write_cell(ctx: *mut screen_write_ctx, gcp: *const grid_cel
         // (a grid keeps entries, not cells).
         let gc = &*gcp;
 
-        let mut ttyctx: tty_ctx = zeroed();
+        let mut ttyctx = screen_write_new_ttyctx();
 
         let sx = screen_size_x(s);
         let sy = screen_size_y(s);
@@ -3208,6 +3334,7 @@ pub unsafe fn screen_write_cell(ctx: *mut screen_write_ctx, gcp: *const grid_cel
 ///
 /// Gives true if the character was used (or has to be ignored) and false if the caller writes it.
 pub unsafe fn screen_write_combine(ctx: *mut screen_write_ctx, gc: &grid_cell) -> bool {
+    // SAFETY: the contract of the module.
     unsafe {
         let s = (*ctx).s;
         let gd = screen_grid(s);
@@ -3215,7 +3342,7 @@ pub unsafe fn screen_write_combine(ctx: *mut screen_write_ctx, gc: &grid_cell) -
         let mut cx = (*s).cx;
         let cy = (*s).cy;
 
-        let mut ttyctx: tty_ctx = zeroed();
+        let mut ttyctx = screen_write_new_ttyctx();
 
         let mut force_wide = false;
         let mut zero_width = false;
@@ -3351,6 +3478,7 @@ pub unsafe fn screen_write_overwrite(
     gc: &grid_cell,
     width: u32,
 ) -> bool {
+    // SAFETY: the contract of the module.
     unsafe {
         let s = (*ctx).s;
         let gd = screen_grid(s);
@@ -3409,8 +3537,10 @@ pub unsafe fn screen_write_setselection(
     str: *mut u8,
     len: u32,
 ) {
+    // SAFETY: the contract of the module. `flags` and `str` (`len` bytes) stay valid for reads
+    // until the call ends: `ttyctx` only holds the pointers for the `tty_write` of this call.
     unsafe {
-        let mut ttyctx: tty_ctx = zeroed();
+        let mut ttyctx = screen_write_new_ttyctx();
 
         screen_write_initctx(ctx, &raw mut ttyctx, 0, 0);
         ttyctx.data = tty_ctx_data::Sel {
@@ -3430,8 +3560,10 @@ pub unsafe fn screen_write_rawstring(
     len: u32,
     allow_invisible_panes: i32,
 ) {
+    // SAFETY: the contract of the module. `str` (`len` bytes) stays valid for reads until the call
+    // ends: `ttyctx` only holds the pointer for the `tty_write` of this call.
     unsafe {
-        let mut ttyctx: tty_ctx = zeroed();
+        let mut ttyctx = screen_write_new_ttyctx();
 
         screen_write_initctx(ctx, &raw mut ttyctx, 0, 0);
         if allow_invisible_panes != 0 {
@@ -3456,10 +3588,13 @@ pub(crate) unsafe fn screen_write_sixelimage(
     use crate::image_::{image_scroll_up, image_store};
     use crate::image_sixel::{sixel_scale, sixel_size_in_cells};
 
+    // SAFETY: the contract of the module. The grid is used through `gd` for one call at a time, and
+    // no such reference is live across `screen_write_collect_scroll`, the cursor moves or
+    // `tty_write`.
     unsafe {
         let s = (*ctx).s;
         let gd = screen_grid(s);
-        let mut ttyctx: tty_ctx = zeroed();
+        let mut ttyctx = screen_write_new_ttyctx();
 
         let sx: u32;
         let mut sy: u32;
@@ -3531,8 +3666,10 @@ pub unsafe fn screen_write_alternateon(
     gc: *mut grid_cell,
     cursor: i32,
 ) {
+    // SAFETY: the contract of the module (`gc` is valid for reads). The reference to the screen
+    // lives for the call of `screen_alternate_on` only.
     unsafe {
-        let mut ttyctx: tty_ctx = zeroed();
+        let mut ttyctx = screen_write_new_ttyctx();
         let wp = (*ctx).wp;
 
         if !wp.is_null() && options_get_number_((*wp).options, "alternate-screen") == 0 {
@@ -3570,8 +3707,10 @@ pub unsafe fn screen_write_alternateoff(
     gc: *mut grid_cell,
     cursor: i32,
 ) {
+    // SAFETY: the contract of the module (`gc` is valid for reads). The reference to the screen
+    // lives for the call of `screen_alternate_off` only.
     unsafe {
-        let mut ttyctx: tty_ctx = zeroed();
+        let mut ttyctx = screen_write_new_ttyctx();
         let wp = (*ctx).wp;
         if !wp.is_null() && options_get_number_((*wp).options, "alternate-screen") == 0 {
             return;
@@ -3599,9 +3738,9 @@ mod tests {
 
     #[test]
     fn tty_ctx_data_zeroed_is_no_count() {
-        // SAFETY: a tty_ctx is made by zeroing, as screen_write_initctx does.
-        let ttyctx: tty_ctx = unsafe { zeroed() };
+        let ttyctx = screen_write_new_ttyctx();
         assert_eq!(ttyctx.data.n(), 0);
+        assert!(ttyctx.set_client_cb.is_none() && ttyctx.redraw_cb.is_none());
         assert_eq!(tty_ctx_data::N(7).n(), 7);
         assert_eq!(
             tty_ctx_data::Data {
@@ -3615,6 +3754,8 @@ mod tests {
 
     /// A one line screen (no options needed) with `text` in its cells.
     unsafe fn line_screen(sx: u32, text: &[u8]) -> screen {
+        // SAFETY: all zero bytes are a valid screen (the module relies on it), and the grid is set
+        // before it is read.
         unsafe {
             let mut s: screen = zeroed();
             s.grid = Some(grid_create(sx, 1, 0));
@@ -3629,6 +3770,7 @@ mod tests {
 
     /// The first byte of each of the `n` cells of the line of `s`.
     unsafe fn line_text(s: &screen, n: u32) -> Vec<u8> {
+        // SAFETY: `s` has a grid with a line of `n` cells (the caller's contract).
         unsafe {
             (0..n)
                 .map(|x| grid_get_cell(&*screen_grid(s), x, 0).data.data[0])
