@@ -20,6 +20,8 @@ jobs:
   coverage:
     name: Coverage
     runs-on: ubuntu-latest
+    # a normal run takes about an hour; without a limit a hang runs until the 6 h GitHub limit
+    timeout-minutes: 120
 
     steps:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
