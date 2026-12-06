@@ -582,7 +582,6 @@ pub fn agent_session(id: PaneId) -> Option<(Vec<u8>, Vec<u8>)> {
 }
 
 /// A number that grows each time a session ID, or the name of an agent that has one, changes.
-#[expect(dead_code, reason = "the code that saves the state comes later")]
 pub fn agents_session_generation() -> u64 {
     SESSION_GENERATION.get()
 }

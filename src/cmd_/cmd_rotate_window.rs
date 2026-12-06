@@ -134,6 +134,7 @@ unsafe fn cmd_rotate_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
         window_pop_zoom(w);
         redraw_invalidate_scene(w);
         server_redraw_window(w);
+        persist_dirty();
 
         cmd_retval::CMD_RETURN_NORMAL
     }

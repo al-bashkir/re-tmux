@@ -799,6 +799,7 @@ pub unsafe fn session_renumber_windows(s: *mut session) {
         for wl in rb_foreach(old_wins.as_mut_ptr()).map(std::ptr::NonNull::as_ptr) {
             winlink_remove(old_wins.as_mut_ptr(), wl);
         }
+        persist_dirty();
     }
 }
 

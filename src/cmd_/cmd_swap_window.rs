@@ -85,6 +85,7 @@ unsafe fn cmd_swap_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
             server_redraw_session_group(dst);
         }
         recalculate_sizes();
+        persist_dirty();
 
         cmd_retval::CMD_RETURN_NORMAL
     }

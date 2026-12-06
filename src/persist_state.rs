@@ -3,7 +3,10 @@
 //! text is bytes: nothing here turns them into `String`.
 #![cfg_attr(
     not(test),
-    expect(dead_code, reason = "the server code that uses this comes later")
+    expect(
+        dead_code,
+        reason = "the restore code (decode, the commands of programs and agents, the replay of text) comes later"
+    )
 )]
 
 use crate::bar_plugin::sh_quote;
