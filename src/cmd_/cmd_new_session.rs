@@ -99,6 +99,25 @@ unsafe fn cmd_new_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
                 return cmd_retval::CMD_RETURN_NORMAL;
             }
 
+            // A bare `retmux` (no flag, no argument), the first after a restore, attaches to the
+            // restored session as `-A -s NAME` does.
+            if !c.is_null()
+                && count == 0
+                && rb_min::<args_entry, _>(&raw mut (*args).tree).is_null()
+                && let Some(name) = persist_take_restored_last()
+            {
+                return cmd_attach_session(
+                    item,
+                    Some(&name),
+                    false,
+                    false,
+                    false,
+                    null(),
+                    false,
+                    null(),
+                );
+            }
+
             if args_has(args, 't') && (count != 0 || args_has(args, 'n')) {
                 cmdq_error!(item, "command or window name given with target");
                 return cmd_retval::CMD_RETURN_ERROR;

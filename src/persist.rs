@@ -1377,6 +1377,8 @@ unsafe fn restore_session(r: &Restore, ss: &SavedSession) -> Option<SessionId> {
 struct Restored {
     last_name: Vec<u8>,
     sessions: Vec<(Vec<u8>, SessionId)>,
+    /// A bare `new-session` has attached to the restored session (it does so once per server).
+    attached: bool,
 }
 
 thread_local! {
@@ -1463,11 +1465,7 @@ pub fn persist_restore() {
 /// The restored session that a bare `retmux` attaches to: the saved last session, else the one
 /// that was used most recently (the first of them when none was used). None if the restore made
 /// no session that still exists.
-#[expect(
-    dead_code,
-    reason = "a bare new-session that attaches to the restored session will call it"
-)]
-pub fn persist_restored_last() -> Option<SessionId> {
+fn persist_restored_last() -> Option<SessionId> {
     let alive = |id: &SessionId| with_state(|st| st.sessions.get(*id)).is_some();
     RESTORED.with_borrow(|restored| {
         let live: Vec<_> = restored
@@ -1492,6 +1490,19 @@ pub fn persist_restored_last() -> Option<SessionId> {
             })
             .map(|(_, id)| *id)
     })
+}
+
+/// The name of the session that a bare `retmux` attaches to, the first time it is asked after a
+/// restore: the restored last session, if it still exists. Later calls give None, so the next bare
+/// `new-session` makes a new session as tmux does.
+pub fn persist_take_restored_last() -> Option<String> {
+    if RESTORED.with_borrow(|restored| restored.attached) {
+        return None;
+    }
+    let id = persist_restored_last()?;
+    RESTORED.with_borrow_mut(|restored| restored.attached = true);
+    // SAFETY: the session is in the table (persist_restored_last found it alive).
+    with_state(|st| st.sessions.get(id)).map(|s| unsafe { (*s.as_ptr()).name.to_string() })
 }
 
 #[cfg(test)]
