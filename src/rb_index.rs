@@ -12,13 +12,6 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #![forbid(unsafe_code)]
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used when the winlinks of a session are in an index"
-    )
-)]
 //! An ordered map as a red-black tree in an arena.
 //!
 //! The tree has the shape that the tree of `compat/tree.rs` (C `tree.h`) has after the same

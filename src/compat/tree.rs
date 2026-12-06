@@ -291,27 +291,6 @@ macro_rules! RB_GENERATE {
 }
 pub(crate) use RB_GENERATE;
 
-unsafe fn rb_minmax_const<T, D>(head: *const rb_head<T>, val: i32) -> *const T
-where
-    T: GetEntry<T, D>,
-{
-    unsafe {
-        let mut tmp: *const T = (*head).rbh_root;
-        let mut parent: *const T = null_mut();
-
-        while !tmp.is_null() {
-            parent = tmp;
-            if val < 0 {
-                tmp = rb_left_const(tmp);
-            } else {
-                tmp = rb_right_const(tmp);
-            }
-        }
-
-        parent
-    }
-}
-
 unsafe fn rb_minmax<T, D>(head: *mut rb_head<T>, val: i32) -> *mut T
 where
     T: GetEntry<T, D>,
@@ -613,39 +592,6 @@ where
     unsafe { rb_minmax(head, -1) }
 }
 
-pub unsafe fn rb_max<T, D>(head: *mut rb_head<T>) -> *mut T
-where
-    T: GetEntry<T, D>,
-{
-    unsafe { rb_minmax(head, 1) }
-}
-
-pub unsafe fn rb_foreach_const<T, D>(head: *const rb_head<T>) -> ConstRbForwardIterator<T, D>
-where
-    T: GetEntry<T, D>,
-{
-    ConstRbForwardIterator {
-        // TODO being a bit lazy reusing NonNull
-        curr: NonNull::new(unsafe { rb_minmax_const(head, -1).cast_mut() }),
-        _phantom: std::marker::PhantomData,
-    }
-}
-pub struct ConstRbForwardIterator<T, D> {
-    curr: Option<NonNull<T>>,
-    _phantom: std::marker::PhantomData<D>,
-}
-
-impl<T, D> Iterator for ConstRbForwardIterator<T, D>
-where
-    T: GetEntry<T, D>,
-{
-    type Item = NonNull<T>;
-    fn next(&mut self) -> Option<Self::Item> {
-        let curr = self.curr?.as_ptr();
-        std::mem::replace(&mut self.curr, NonNull::new(unsafe { rb_next(curr) }))
-    }
-}
-
 pub unsafe fn rb_foreach<T, D>(head: *mut rb_head<T>) -> RbForwardIterator<T, D>
 where
     T: GetEntry<T, D>,
@@ -685,29 +631,6 @@ where
             elm = rb_parent(elm);
         } else {
             while !rb_parent(elm).is_null() && is_right_sibling(elm) {
-                elm = rb_parent(elm);
-            }
-            elm = rb_parent(elm);
-        }
-
-        elm
-    }
-}
-
-pub unsafe fn rb_prev<T, D>(mut elm: *mut T) -> *mut T
-where
-    T: GetEntry<T, D>,
-{
-    unsafe {
-        if !rb_left(elm).is_null() {
-            elm = rb_left(elm);
-            while !rb_right(elm).is_null() {
-                elm = rb_right(elm);
-            }
-        } else if !rb_parent(elm).is_null() && is_right_sibling(elm) {
-            elm = rb_parent(elm);
-        } else {
-            while !rb_parent(elm).is_null() && is_left_sibling(elm) {
                 elm = rb_parent(elm);
             }
             elm = rb_parent(elm);

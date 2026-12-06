@@ -18,7 +18,7 @@ use crate::hyperlinks_::HyperlinkStore;
 use crate::image_::ImageStore;
 use crate::paste::PasteStore;
 use crate::server_acl::{server_acl_flags, server_acl_key};
-use crate::{client, key_table, session, session_group, window, window_pane};
+use crate::{client, key_table, session, session_group, window, window_pane, winlink};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WindowId(pub u32);
@@ -36,10 +36,6 @@ pub struct PaneId(pub u32);
 
 /// Internal ID of a winlink, from a counter that never repeats (never shown to a user). It is
 /// 64-bit: a session group makes new winlinks on every change, so 32 bits could wrap.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used when the winlinks are in a table")
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WinlinkId(pub u64);
 
@@ -446,6 +442,13 @@ impl<K: Counted> Held<K> {
     pub fn id(&self) -> K {
         self.id
     }
+
+    /// Remove the reference now, with `from` as the name of the caller for the log line of the
+    /// remove (in place of the name that `with_drop_from` gave). It is the same as a drop, so it
+    /// can destroy a window and fire its event: not inside a `with` or `with_mut` scope.
+    pub fn release(mut self, from: &'static str) {
+        self.drop_from = from;
+    }
 }
 
 impl<K: Counted> Drop for Held<K> {
@@ -461,13 +464,6 @@ impl<K: Counted> Drop for Held<K> {
 
 /// An ordered list of IDs that a walk reads again at each step: the owner of the list says what
 /// is in it now.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used when the lists of the objects are lists of IDs"
-    )
-)]
 pub trait IdList {
     type Id: Copy + PartialEq;
 
@@ -478,13 +474,6 @@ pub trait IdList {
     fn contains(&self, id: Self::Id) -> bool;
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used when the lists of the objects are lists of IDs"
-    )
-)]
 enum WalkState<I> {
     Start,
     /// `next` is the entry that followed `cur` before the body of the loop ran.
@@ -501,25 +490,11 @@ enum WalkState<I> {
 /// current one does not see it in this walk. If the body removed the entry that was read as the
 /// next one (C reads freed memory there), the walk goes on after the current entry if that is
 /// still in the list, else it ends. A walk allocates nothing.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used when the lists of the objects are lists of IDs"
-    )
-)]
 pub struct IdWalk<L: IdList> {
     list: L,
     state: WalkState<L::Id>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used when the lists of the objects are lists of IDs"
-    )
-)]
 impl<L: IdList> IdWalk<L> {
     pub fn new(list: L) -> Self {
         Self {
@@ -570,6 +545,12 @@ pub struct ServerState {
     /// The key tables that are not removed, by name. A `Vec<u8>` is in byte order, the order of C
     /// `strcmp`.
     pub key_table_names: RefCell<BTreeMap<Vec<u8>, KeyTableId>>,
+    /// The winlinks of all the sessions. A session has its winlinks in an index of their window
+    /// index, and a window has its winlinks in a list. A winlink has no reference count: the
+    /// function that unlinks it frees it.
+    pub winlinks: Table<WinlinkId, winlink>,
+    /// The ID of the next winlink. It is 64-bit, so it does not wrap in practice.
+    pub next_winlink: Cell<u64>,
     /// The ID of the next key table. It wraps like the other 32-bit IDs.
     pub next_key_table: Cell<u32>,
     /// Live sessions by name. `str` order is byte order, the order of C `strcmp`.
@@ -605,6 +586,8 @@ impl ServerState {
             key_tables: Table::new(),
             key_table_names: RefCell::new(BTreeMap::new()),
             next_key_table: Cell::new(0),
+            winlinks: Table::new(),
+            next_winlink: Cell::new(0),
             session_names: RefCell::new(BTreeMap::new()),
             session_groups: RefCell::new(BTreeMap::new()),
             events: EventSinks::new(),
@@ -1012,6 +995,12 @@ pub fn window_ptr(id: WindowId) -> *mut window {
 /// The pointer of a live or closed window, or null (adapter for old code that needs a pointer).
 pub fn window_ptr_any(id: WindowId) -> *mut window {
     with_state(|st| st.windows.get(id)).map_or(std::ptr::null_mut(), NonNull::as_ptr)
+}
+
+/// The pointer of a winlink, or null if it is not in the table (adapter for old code that needs a
+/// pointer). It dereferences nothing.
+pub fn winlink_ptr(id: WinlinkId) -> *mut winlink {
+    with_state(|st| st.winlinks.find(id)).map_or(std::ptr::null_mut(), NonNull::as_ptr)
 }
 
 /// The pointer of a live pane, or null (adapter for old code that needs a pointer).
@@ -1752,6 +1741,17 @@ mod tests {
         kind_insert(1, 1);
         drop(Held::with_drop_from(Kind(1), "set", "free"));
         assert_eq!(kind_log(), ["add set 1: Some(2)", "remove free 1: Some(1)"]);
+    }
+
+    #[test]
+    fn held_release_gives_the_name_of_the_remove_for_the_log() {
+        kind_insert(1, 1);
+        Held::with_drop_from(Kind(1), "set", "free").release("replace");
+        assert_eq!(
+            kind_log(),
+            ["add set 1: Some(2)", "remove replace 1: Some(1)"]
+        );
+        assert_eq!(KIND.with(|t| t.references(Kind(1))), Some(1));
     }
 
     #[test]

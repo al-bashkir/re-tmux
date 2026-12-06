@@ -211,6 +211,7 @@ use crate::{
     proc::*,
     prompt_::*,
     prompt_history::*,
+    rb_index::RbIndex,
     regsub::regsub,
     resize::*,
     screen_::*,
@@ -1688,16 +1689,22 @@ const WINLINK_ALERTFLAGS: winlink_flags = winlink_flags::WINLINK_BELL
     .union(winlink_flags::WINLINK_ACTIVITY)
     .union(winlink_flags::WINLINK_SILENCE);
 
-#[repr(C)]
-#[derive(Copy, Clone)]
+/// A window in a session. The table of winlinks owns it as a `Box`, so a pointer to it stays valid
+/// until `winlink_remove`, as the pointer of a C winlink does until it is freed.
 struct winlink {
+    /// The ID in the table of winlinks (never repeats). The index of the session has it.
+    id: WinlinkId,
     idx: i32,
     session: *mut session,
+    /// The pointer of the window that `window_ref` holds, or null while there is none (a mirror
+    /// for the old readers: only `winlink_set_window` and `winlink_remove` write it).
     window: *mut window,
+    /// The reference to the window. `winlink_remove` takes it out before the winlink leaves the
+    /// index of its session, as C removes the reference there: the last reference destroys the
+    /// window.
+    window_ref: Option<Held<WindowId>>,
 
     flags: winlink_flags,
-
-    entry: rb_entry<winlink>,
 
     wentry: tailq_entry<winlink>,
     sentry: tailq_entry<winlink>,
@@ -1715,8 +1722,8 @@ impl crate::compat::queue::Entry<winlink, discr_sentry> for winlink {
     }
 }
 
-type winlinks = rb_head<winlink>;
-// crate::compat::impl_rb_tree_protos!(winlinks, winlink);
+/// The winlinks of a session by window index (the IDs in the table of winlinks).
+type winlinks = RbIndex<i32, WinlinkId>;
 type winlink_stack = tailq_head<winlink>;
 // crate::compat::impl_rb_tree_protos!(winlink_stack, winlink);
 

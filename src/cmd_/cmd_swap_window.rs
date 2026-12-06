@@ -68,6 +68,8 @@ unsafe fn cmd_swap_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
         tailq_insert_tail::<_, discr_wentry>(&raw mut (*w_src).winlinks, wl_dst);
         (*wl_src).window = w_dst;
         tailq_insert_tail::<_, discr_wentry>(&raw mut (*w_dst).winlinks, wl_src);
+        // The reference to a window goes with the window.
+        std::ptr::swap(&raw mut (*wl_dst).window_ref, &raw mut (*wl_src).window_ref);
 
         if MARKED_PANE.wl == wl_src {
             MARKED_PANE.wl = wl_dst;

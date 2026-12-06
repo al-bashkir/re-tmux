@@ -46,13 +46,47 @@ pub fn session_find_by_id(id: u32) -> Option<NonNull<session>> {
 
 /// The winlinks of a session in index order (adapter for the old loops over `s.windows`). The
 /// walk has the next winlink before the body of a loop runs, so the body can remove the current
-/// winlink.
+/// winlink (see `IdWalk`).
 ///
 /// # Safety
 /// `s` points to a live or closed session, and it stays valid while the walk runs.
 pub unsafe fn session_winlinks(s: *const session) -> impl Iterator<Item = NonNull<winlink>> {
-    // SAFETY: the caller gives a valid session.
-    unsafe { rb_foreach_const(&raw const (*s).windows) }
+    IdWalk::new(SessionWinlinks(s)).filter_map(|id| with_state(|st| st.winlinks.find(id)))
+}
+
+/// The index of the winlinks of a session as a list of IDs for `IdWalk`. Only `session_winlinks`
+/// makes one.
+struct SessionWinlinks(*const session);
+
+impl SessionWinlinks {
+    fn with_index<R>(&self, f: impl FnOnce(&winlinks) -> R) -> R {
+        // SAFETY: the caller of `session_winlinks` promised that the session is valid while the
+        // walk runs. The reference lives for this call only: the body of the loop runs between
+        // two calls, so it can change the index.
+        f(unsafe { &(*self.0).windows })
+    }
+
+    /// The window index of a winlink, or none if it is not in the table.
+    fn idx_of(id: WinlinkId) -> Option<i32> {
+        with_state(|st| st.winlinks.with(id, |wl| wl.idx))
+    }
+}
+
+impl IdList for SessionWinlinks {
+    type Id = WinlinkId;
+
+    fn first(&self) -> Option<WinlinkId> {
+        self.with_index(|index| index.first().map(|(_, id)| id))
+    }
+
+    fn after(&self, id: WinlinkId) -> Option<WinlinkId> {
+        let idx = Self::idx_of(id)?;
+        self.with_index(|index| index.next(&idx).map(|(_, id)| id))
+    }
+
+    fn contains(&self, id: WinlinkId) -> bool {
+        Self::idx_of(id).is_some_and(|idx| self.with_index(|index| index.get(&idx)) == Some(id))
+    }
 }
 
 /// The first winlink of a session in index order, or null if it has none (adapter for the old
@@ -62,8 +96,7 @@ pub unsafe fn session_winlinks(s: *const session) -> impl Iterator<Item = NonNul
 /// `s` points to a live or closed session.
 pub unsafe fn session_winlink_first(s: *const session) -> *mut winlink {
     // SAFETY: the caller gives a valid session.
-    // The walk only reads the tree.
-    unsafe { rb_min(&raw mut (*s.cast_mut()).windows) }
+    unsafe { (*s).windows.first() }.map_or(null_mut(), |(_, id)| winlink_ptr(id))
 }
 
 /// The last winlink of a session in index order, or null if it has none (adapter for the old
@@ -73,8 +106,7 @@ pub unsafe fn session_winlink_first(s: *const session) -> *mut winlink {
 /// `s` points to a live or closed session.
 pub unsafe fn session_winlink_last(s: *const session) -> *mut winlink {
     // SAFETY: the caller gives a valid session.
-    // The walk only reads the tree.
-    unsafe { rb_max(&raw mut (*s.cast_mut()).windows) }
+    unsafe { (*s).windows.last() }.map_or(null_mut(), |(_, id)| winlink_ptr(id))
 }
 
 /// True if a session has no winlink (adapter for the old code that reads `s.windows`).
@@ -83,7 +115,7 @@ pub unsafe fn session_winlink_last(s: *const session) -> *mut winlink {
 /// `s` points to a live or closed session.
 pub unsafe fn session_winlinks_empty(s: *const session) -> bool {
     // SAFETY: the caller gives a valid session.
-    unsafe { rb_empty(&raw const (*s).windows) }
+    unsafe { (*s).windows.is_empty() }
 }
 
 impl session {
@@ -136,7 +168,7 @@ impl session {
                     tqh_first: null_mut(),
                     tqh_last: null_mut(),
                 },
-                windows: rb_head::rb_init(),
+                windows: RbIndex::new(),
                 statusat: 0,
                 statuslines: 0,
                 options: OwnedOptions::from_raw(oo),
@@ -283,8 +315,9 @@ pub unsafe fn session_destroy(s: *mut session, notify: i32, from: *const u8) {
         while !tailq_empty(&raw mut (*s).lastw) {
             winlink_stack_remove(&raw mut (*s).lastw, tailq_first(&raw mut (*s).lastw));
         }
-        while !session_winlinks_empty(s) {
-            let wl = rb_root(&raw mut (*s).windows);
+        // The root of the index each time, not the first index: the order of the hooks.
+        while let Some((_, id)) = (*s).windows.root() {
+            let wl = winlink_ptr(id);
             events_fire_winlink("window-unlinked", wl);
             winlink_remove(&raw mut (*s).windows, wl);
         }
@@ -741,7 +774,6 @@ pub unsafe fn session_group_synchronize_from(target: *mut session) {
 // winlinks then recreating them, then updating the current window, last window
 // stack and alerts.
 pub unsafe fn session_group_synchronize1(target: *mut session, s: *mut session) {
-    let mut old_windows = MaybeUninit::<winlinks>::uninit();
     let mut old_lastw = MaybeUninit::<winlink_stack>::uninit();
 
     unsafe {
@@ -760,9 +792,8 @@ pub unsafe fn session_group_synchronize1(target: *mut session, s: *mut session) 
             session_next(s, false);
         }
 
-        // Save the old pointer and reset it.
-        memcpy__(old_windows.as_mut_ptr(), &raw mut (*s).windows);
-        rb_init(&raw mut (*s).windows);
+        // Save the old index and reset it.
+        let mut old_windows = (*s).windows.take();
 
         // Link all the windows from the target.
         for wl in session_winlinks(target).map(NonNull::as_ptr) {
@@ -798,13 +829,14 @@ pub unsafe fn session_group_synchronize1(target: *mut session, s: *mut session) 
         }
 
         // Then free the old winlinks list.
-        while !rb_empty(old_windows.as_mut_ptr()) {
-            let wl = rb_root(old_windows.as_mut_ptr());
+        // The root of the old index each time, not the first index: the order of the hooks.
+        while let Some((_, id)) = old_windows.root() {
+            let wl = winlink_ptr(id);
             let wl2 = winlink_find_by_window_id(&raw mut (*s).windows, (*(*wl).window).id);
             if wl2.is_null() {
                 events_fire_winlink("window-unlinked", wl);
             }
-            winlink_remove(old_windows.as_mut_ptr(), wl);
+            winlink_remove(&raw mut old_windows, wl);
         }
     }
 }
@@ -812,7 +844,6 @@ pub unsafe fn session_group_synchronize1(target: *mut session, s: *mut session) 
 /// Renumber the windows across winlinks attached to a specific session.
 pub unsafe fn session_renumber_windows(s: *mut session) {
     unsafe {
-        let mut old_wins = MaybeUninit::<winlinks>::uninit();
         let mut old_lastw = MaybeUninit::<winlink_stack>::uninit();
         let mut marked_idx = -1;
 
@@ -825,13 +856,13 @@ pub unsafe fn session_renumber_windows(s: *mut session) {
         }
 
         // Save and replace old window list.
-        memcpy__(old_wins.as_mut_ptr(), &raw mut (*s).windows);
-        rb_init(&raw mut (*s).windows);
+        let mut old_wins = (*s).windows.take();
 
         let mut new_curw_idx = 0;
 
-        // Go through the winlinks and assign new indexes.
-        for wl in rb_foreach(old_wins.as_mut_ptr()).map(std::ptr::NonNull::as_ptr) {
+        // Go through the winlinks and assign new indexes. Nothing in the body changes the old
+        // index.
+        for wl in old_wins.iter().map(|(_, id)| winlink_ptr(id)) {
             let wl_new = winlink_add(&raw mut (*s).windows, new_idx);
             (*wl_new).session = s;
             winlink_set_window(wl_new, (*wl).window);
@@ -844,7 +875,8 @@ pub unsafe fn session_renumber_windows(s: *mut session) {
                 new_curw_idx = (*wl_new).idx;
             }
 
-            if !winlink_next(wl).is_null() {
+            // The next winlink of the old index (`wl` is not in the index of the session now).
+            if old_wins.next(&(*wl).idx).is_some() {
                 new_idx += 1;
             }
         }
@@ -873,8 +905,8 @@ pub unsafe fn session_renumber_windows(s: *mut session) {
         (*s).curw = winlink_find_by_index(&raw mut (*s).windows, new_curw_idx);
 
         // Free the old winlinks (reducing window references too).
-        for wl in rb_foreach(old_wins.as_mut_ptr()).map(std::ptr::NonNull::as_ptr) {
-            winlink_remove(old_wins.as_mut_ptr(), wl);
+        while let Some((_, id)) = old_wins.first() {
+            winlink_remove(&raw mut old_wins, winlink_ptr(id));
         }
     }
 }
