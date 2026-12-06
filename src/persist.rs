@@ -12,9 +12,19 @@
 //!
 //! Only the collection of the state runs in the server thread. A thread writes the files, so the
 //! server never waits for the disk.
+//!
+//! Nothing is saved at a stop: `server_signal` calls `persist_stop` for SIGTERM and SIGINT, and
+//! no save is made after it (at a reboot the panes fall back to their shells, and that must not
+//! reach the file). The exception is the exit of the server because its last session was closed:
+//! then `persist_exit_empty` writes the empty state at once.
+//!
+//! A save also makes a backup (`snapshots/state-TIME.json`, TIME in milliseconds) when the newest
+//! one is old enough: the state without its screen text, because the text files belong to the
+//! panes of the state and a backup restored by hand would put the text into the wrong panes. The
+//! newest `BACKUPS_KEPT` stay.
 
 use std::{
-    cell::{OnceCell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::BTreeMap,
     ffi::OsStr,
     io::Write,
@@ -23,8 +33,12 @@ use std::{
         fs::{DirBuilderExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
-    sync::{OnceLock, mpsc},
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use crate::options_::options_get_number___;
@@ -39,35 +53,50 @@ const DEFAULT_PROGRAMS: &str = "vi vim view nvim emacs man less more tail top ht
 const CHECK_MS: u64 = 5000;
 /// Milliseconds between two ticks of the timer.
 const TICK_MS: u64 = 1000;
+/// Milliseconds between two backups.
+const BACKUP_MS: u64 = 3_600_000;
+/// The backups that stay.
+const BACKUPS_KEPT: usize = 24;
+/// Milliseconds that the exit of the server waits for the empty state to be written.
+const EXIT_WAIT_MS: u64 = 2000;
 
-/// The times in milliseconds: `RETMUX_TEST_PERSIST_MS` makes all of them that long (a regress
-/// script cannot wait for seconds). Read once.
+/// The times in milliseconds: `RETMUX_TEST_PERSIST_MS` makes the settle time, the text time, the
+/// check and the tick that long, and `RETMUX_TEST_PERSIST_BACKUP_MS` sets the time between two
+/// backups (a regress script cannot wait for seconds or hours). Read once.
 struct Times {
     settle: u64,
     text: u64,
     check: u64,
     tick: u64,
+    backup: u64,
+}
+
+/// A number of milliseconds (above 0) in the environment variable `name`.
+fn env_ms(name: &str) -> Option<u64> {
+    std::env::var(name)
+        .ok()
+        .and_then(|text| text.parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
 }
 
 fn times() -> &'static Times {
     static TIMES: OnceLock<Times> = OnceLock::new();
     TIMES.get_or_init(|| {
-        match std::env::var("RETMUX_TEST_PERSIST_MS")
-            .ok()
-            .and_then(|text| text.parse::<u64>().ok())
-            .filter(|&ms| ms > 0)
-        {
+        let backup = env_ms("RETMUX_TEST_PERSIST_BACKUP_MS").unwrap_or(BACKUP_MS);
+        match env_ms("RETMUX_TEST_PERSIST_MS") {
             Some(ms) => Times {
                 settle: ms,
                 text: ms,
                 check: ms,
                 tick: ms,
+                backup,
             },
             None => Times {
                 settle: SETTLE_MS,
                 text: TEXT_MS,
                 check: CHECK_MS,
                 tick: TICK_MS,
+                backup,
             },
         }
     })
@@ -136,8 +165,27 @@ pub fn persist_dirty() {
     SAVER.with_borrow_mut(|saver| saver.last_change = Some(now));
 }
 
+/// SIGTERM or SIGINT came: the server stops, and nothing is saved from now on.
+static STOPPING: AtomicBool = AtomicBool::new(false);
+/// The server has had a session. A server that exits with none, because its start failed, did not
+/// close the last session by hand, and must not empty the saved state.
+static HAD_SESSION: AtomicBool = AtomicBool::new(false);
+
+/// Record that the server stops by a signal. Called before the server closes its sessions.
+pub fn persist_stop() {
+    STOPPING.store(true, Ordering::Relaxed);
+}
+
+/// Did SIGTERM or SIGINT come?
+pub fn persist_stopping() -> bool {
+    STOPPING.load(Ordering::Relaxed)
+}
+
 /// Mark a change if the event is one that changes what is saved.
 pub fn persist_event(name: &str) {
+    if name == "session-created" {
+        HAD_SESSION.store(true, Ordering::Relaxed);
+    }
     if matches!(
         name,
         "session-created"
@@ -406,6 +454,102 @@ pub(crate) fn write_state(
     Ok(())
 }
 
+/// The name of the backup made at `ms` (milliseconds since the epoch).
+fn backup_name(ms: u64) -> Vec<u8> {
+    format!("state-{ms}.json").into_bytes()
+}
+
+/// The time in a name that `backup_name` makes; None for any other name.
+fn backup_time(name: &[u8]) -> Option<u64> {
+    let digits = name.strip_prefix(b"state-")?.strip_suffix(b".json")?;
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(digits).ok()?.parse().ok()
+}
+
+/// Is a backup due at `now`, when the newest one is from `newest`? (A clock that went back makes
+/// none due until it has passed `newest`.)
+fn backup_due(newest: Option<u64>, now: u64, interval: u64) -> bool {
+    newest.is_none_or(|n| now.checked_sub(n).is_some_and(|age| age >= interval))
+}
+
+/// The backups to remove so that the newest `keep` stay: by the number in the name, and only names
+/// that `backup_name` makes.
+fn backups_to_remove(names: &[Vec<u8>], keep: usize) -> Vec<Vec<u8>> {
+    let mut backups: Vec<(u64, &Vec<u8>)> = names
+        .iter()
+        .filter_map(|n| backup_time(n).map(|t| (t, n)))
+        .collect();
+    backups.sort();
+    let old = backups.len().saturating_sub(keep);
+    backups[..old].iter().map(|(_, n)| (*n).clone()).collect()
+}
+
+/// What `write_backup` did.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct BackupDone {
+    made: bool,
+    removed: usize,
+}
+
+/// Make a backup of `state` in `dir/snapshots` if none is due, remove the oldest ones, and tell
+/// what was done. A backup has no screen text: a text file belongs to the pane of the saved
+/// state, and a backup that is restored by hand would put the text into other panes. A state with
+/// no session is no backup (it would push a state with sessions out).
+fn write_backup(
+    dir: &Path,
+    state: &PersistState,
+    now: u64,
+    interval: u64,
+    keep: usize,
+) -> std::io::Result<BackupDone> {
+    if state.sessions.is_empty() {
+        return Ok(BackupDone::default());
+    }
+    let snapshots = dir.join("snapshots");
+    let mut names: Vec<Vec<u8>> = match std::fs::read_dir(&snapshots) {
+        Ok(entries) => entries
+            .flatten()
+            .map(|e| e.file_name().as_bytes().to_vec())
+            .collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    let newest = names.iter().filter_map(|n| backup_time(n)).max();
+    if !backup_due(newest, now, interval) {
+        return Ok(BackupDone::default());
+    }
+    let mut copy = state.clone();
+    for pane in copy
+        .sessions
+        .iter_mut()
+        .flat_map(|s| &mut s.windows)
+        .flat_map(|w| &mut w.panes)
+    {
+        pane.text = None;
+    }
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&snapshots)?;
+    // A name that is not used yet, whatever the clock says.
+    let name = backup_name(now.max(newest.map_or(0, |n| n + 1)));
+    write_atomic(&snapshots.join(OsStr::from_bytes(&name)), &encode(&copy))?;
+    names.push(name);
+    let mut removed = 0;
+    for name in backups_to_remove(&names, keep) {
+        // A file that stays is only a file that the next backup removes.
+        if std::fs::remove_file(snapshots.join(OsStr::from_bytes(&name))).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(BackupDone {
+        made: true,
+        removed,
+    })
+}
+
 /// What the thread that writes does.
 struct Job {
     dir: PathBuf,
@@ -413,6 +557,8 @@ struct Job {
     texts: Vec<(Vec<u8>, Vec<u8>)>,
     /// Microseconds that the server thread needed to collect the state.
     collected: u128,
+    /// Make a backup if the newest is this many milliseconds old (None: no backup).
+    backup: Option<u64>,
 }
 
 /// What the thread that writes tells the server thread about a job.
@@ -422,6 +568,8 @@ enum Done {
         texts: usize,
         collected: u128,
         written: u128,
+        /// None: no backup was tried. Err: the error text of a backup that failed.
+        backup: Option<Result<BackupDone, String>>,
     },
     Failed {
         dir: PathBuf,
@@ -437,9 +585,23 @@ fn done_line(done: &Done) -> String {
             texts,
             collected,
             written,
-        } => format!(
-            "persist: saved {sessions} sessions, {texts} text files: collected in {collected} us, written in {written} us"
-        ),
+            backup,
+        } => {
+            let mut line = format!(
+                "persist: saved {sessions} sessions, {texts} text files: collected in {collected} us, written in {written} us"
+            );
+            match backup {
+                Some(Ok(BackupDone {
+                    made: true,
+                    removed,
+                })) => {
+                    line.push_str(&format!("; backup made, {removed} old removed"));
+                }
+                Some(Err(error)) => line.push_str(&format!("; backup failed: {error}")),
+                _ => {}
+            }
+            line
+        }
         Done::Failed { dir, error } => {
             format!("persist: save failed in {}: {error}", dir.display())
         }
@@ -449,12 +611,23 @@ fn done_line(done: &Done) -> String {
 fn run_job(job: &Job) -> Done {
     let start = Instant::now();
     match write_state(&job.dir, &job.state, &job.texts) {
-        Ok(()) => Done::Saved {
-            sessions: job.state.sessions.len(),
-            texts: job.texts.len(),
-            collected: job.collected,
-            written: start.elapsed().as_micros(),
-        },
+        Ok(()) => {
+            let written = start.elapsed().as_micros();
+            let backup = job.backup.map(|interval| {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as u64);
+                write_backup(&job.dir, &job.state, now, interval, BACKUPS_KEPT)
+                    .map_err(|e| e.to_string())
+            });
+            Done::Saved {
+                sessions: job.state.sessions.len(),
+                texts: job.texts.len(),
+                collected: job.collected,
+                written,
+                backup,
+            }
+        }
         Err(e) => Done::Failed {
             dir: job.dir.clone(),
             error: e.to_string(),
@@ -466,6 +639,8 @@ fn run_job(job: &Job) -> Done {
 struct Worker {
     jobs: mpsc::Sender<Job>,
     done: mpsc::Receiver<Done>,
+    /// Jobs that the thread has taken and the server thread has not yet seen a result of.
+    pending: Cell<usize>,
 }
 
 thread_local! {
@@ -493,15 +668,23 @@ fn start_worker() -> Option<Worker> {
         })
         .map_err(|e| log_debug!("persist: no thread: {e}"))
         .ok()?;
-    Some(Worker { jobs, done })
+    Some(Worker {
+        jobs,
+        done,
+        pending: Cell::new(0),
+    })
 }
 
 /// Give a job to the thread that writes. False if it cannot take it.
 fn submit(job: Job) -> bool {
     WORKER.with(|w| {
-        w.get_or_init(start_worker)
-            .as_ref()
-            .is_some_and(|worker| worker.jobs.send(job).is_ok())
+        w.get_or_init(start_worker).as_ref().is_some_and(|worker| {
+            let sent = worker.jobs.send(job).is_ok();
+            if sent {
+                worker.pending.set(worker.pending.get() + 1);
+            }
+            sent
+        })
     })
 }
 
@@ -511,6 +694,7 @@ fn drain_done() -> bool {
     WORKER.with(|w| {
         let Some(Some(worker)) = w.get() else { return };
         while let Ok(done) = worker.done.try_recv() {
+            worker.pending.set(worker.pending.get().saturating_sub(1));
             failed |= matches!(done, Done::Failed { .. });
             log_debug!("{}", done_line(&done));
         }
@@ -518,8 +702,49 @@ fn drain_done() -> bool {
     failed
 }
 
+/// Write `job` after every job that the thread has taken, and wait for the result for at most
+/// `limit`: the thread keeps its jobs in order, so an older state cannot replace this one later.
+/// A thread that was never started is no thread with an older job: the job is written here. The
+/// results are logged here, in the server thread.
+fn write_last(job: Job, limit: Duration) {
+    let deadline = Instant::now() + limit;
+    let mut results = Vec::new();
+    let mut waiting = false;
+    let direct = WORKER.with(|w| {
+        let Some(Some(worker)) = w.get() else {
+            return Some(job);
+        };
+        if let Err(mpsc::SendError(job)) = worker.jobs.send(job) {
+            return Some(job);
+        }
+        worker.pending.set(worker.pending.get() + 1);
+        while worker.pending.get() > 0 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Ok(done) = worker.done.recv_timeout(left) else {
+                break;
+            };
+            worker.pending.set(worker.pending.get() - 1);
+            results.push(done);
+        }
+        waiting = worker.pending.get() > 0;
+        None
+    });
+    if let Some(job) = direct {
+        results.push(run_job(&job));
+    }
+    for done in &results {
+        log_debug!("{}", done_line(done));
+    }
+    if waiting {
+        log_debug!("persist: the empty state is not written after {limit:?}");
+    }
+}
+
 /// Collect the state and the screen text that is due, and give them to the thread that writes.
 fn save(now: u64, text_on: bool) {
+    if persist_stopping() {
+        return;
+    }
     let start = Instant::now();
     let Some(dir) = persist_dir() else {
         log_debug!("persist: no state directory (no HOME and no XDG_STATE_HOME)");
@@ -579,6 +804,7 @@ fn save(now: u64, text_on: bool) {
         state,
         texts,
         collected: start.elapsed().as_micros(),
+        backup: Some(times().backup),
     });
     if !sent {
         log_debug!("persist: no thread to write the state");
@@ -633,6 +859,13 @@ fn text_changed() -> bool {
 fn persist_tick() {
     // A failed write is found here, whether @persist is on or not.
     let failed = drain_done();
+    if all_sessions().next().is_some() {
+        HAD_SESSION.store(true, Ordering::Relaxed);
+    }
+    // After SIGTERM or SIGINT the panes fall back to their shells: that is not to be saved.
+    if persist_stopping() {
+        return;
+    }
     let now = now_ms();
     let t = times();
     // SAFETY: the global session options live for the whole run.
@@ -677,6 +910,43 @@ fn persist_tick() {
     if save_due(now, last_change, last_save, text_dirty, t.settle, t.text) {
         save(now, text_on);
     }
+}
+
+/// The server exits because no session is left. If the user closed the last session (no SIGTERM
+/// or SIGINT came), write the empty state now, so that the closed sessions do not come back: the
+/// normal save would wait for the settle time, and the server is gone by then.
+///
+/// The thread that writes may still hold an older state, and a late rename of it would undo the
+/// empty one. So the empty state goes through the same thread, after the older jobs, and this waits
+/// for it (for `EXIT_WAIT_MS` at most, so a disk that hangs cannot stop the exit for ever). The
+/// thread never logs: the result is logged here.
+pub fn persist_exit_empty() {
+    // SAFETY: the global session options live for the whole run.
+    let oo = unsafe { &*GLOBAL_S_OPTIONS };
+    if persist_stopping()
+        || !HAD_SESSION.load(Ordering::Relaxed)
+        || all_sessions().next().is_some()
+        || !flag_option(oo, "@persist", false)
+    {
+        return;
+    }
+    let Some(dir) = persist_dir() else { return };
+    let state = PersistState {
+        saved: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64),
+        ..PersistState::default()
+    };
+    write_last(
+        Job {
+            dir,
+            state,
+            texts: Vec::new(),
+            collected: 0,
+            backup: None,
+        },
+        Duration::from_millis(EXIT_WAIT_MS),
+    );
 }
 
 // libevent needs the event at a fixed address. The timer is global: it needs no object.
@@ -764,6 +1034,7 @@ mod tests {
             texts: 8,
             collected: 61,
             written: 304,
+            backup: None,
         };
         assert_eq!(
             done_line(&saved),
@@ -780,12 +1051,66 @@ mod tests {
     }
 
     #[test]
+    fn log_lines_of_backups() {
+        let line = |backup| {
+            done_line(&Done::Saved {
+                sessions: 1,
+                texts: 0,
+                collected: 1,
+                written: 2,
+                backup,
+            })
+        };
+        let base = "persist: saved 1 sessions, 0 text files: collected in 1 us, written in 2 us";
+        assert_eq!(line(Some(Ok(BackupDone::default()))), base);
+        assert_eq!(
+            line(Some(Ok(BackupDone {
+                made: true,
+                removed: 2
+            }))),
+            format!("{base}; backup made, 2 old removed")
+        );
+        assert_eq!(
+            line(Some(Err("Permission denied".to_string()))),
+            format!("{base}; backup failed: Permission denied")
+        );
+    }
+
+    #[test]
+    fn the_last_job_is_written_after_the_older_ones() {
+        let scratch = Scratch::new("last");
+        let dir = scratch.0.join("retmux/key");
+        let job = |state| Job {
+            dir: dir.clone(),
+            state,
+            texts: Vec::new(),
+            collected: 0,
+            backup: None,
+        };
+        let sessions = || (0..20).map(|_| state_with_text("1.txt"));
+        // Older states are in the thread when the empty one comes: it is the file at the end.
+        for state in sessions() {
+            assert!(submit(job(state)));
+        }
+        write_last(job(PersistState::default()), Duration::from_secs(10));
+        let saved = std::fs::read(dir.join("state.json")).unwrap();
+        assert_eq!(
+            crate::persist_state::decode(&saved),
+            Ok(PersistState::default())
+        );
+        // And the result of every job was seen: none is pending any more.
+        assert!(!drain_done());
+        WORKER.with(|w| assert_eq!(w.get().unwrap().as_ref().unwrap().pending.get(), 0));
+    }
+
+    #[test]
     fn a_job_that_fails_gives_the_error_to_the_caller() {
         let job = Job {
             dir: PathBuf::from("/proc/retmux-no-such-dir/key"),
             state: PersistState::default(),
             texts: Vec::new(),
             collected: 0,
+            backup: None,
         };
         assert!(matches!(run_job(&job), Done::Failed { .. }));
     }
@@ -903,5 +1228,114 @@ mod tests {
         std::fs::write(scratch.0.join("retmux"), b"").unwrap();
         let dir = scratch.0.join("retmux/key");
         assert!(write_state(&dir, &PersistState::default(), &[]).is_err());
+    }
+
+    fn names(list: &[&str]) -> Vec<Vec<u8>> {
+        list.iter().map(|n| n.as_bytes().to_vec()).collect()
+    }
+
+    #[test]
+    fn backup_names() {
+        assert_eq!(backup_name(1_700_000_000_123), b"state-1700000000123.json");
+        assert_eq!(
+            backup_time(b"state-1700000000123.json"),
+            Some(1_700_000_000_123)
+        );
+        assert_eq!(backup_time(b"state-0.json"), Some(0));
+        for bad in [
+            &b"state-.json"[..],
+            b"state-a.json",
+            b"state-12.json.tmp",
+            b"state-12.jsonx",
+            b"xstate-12.json",
+            b"state-1 2.json",
+            b"state--1.json",
+            b"state-99999999999999999999999.json",
+            b"state.json",
+            b"",
+        ] {
+            assert_eq!(backup_time(bad), None, "{}", String::from_utf8_lossy(bad));
+        }
+    }
+
+    #[test]
+    fn a_backup_is_due_after_the_interval() {
+        assert!(backup_due(None, 5, 3_600_000));
+        assert!(!backup_due(Some(1000), 1000 + 3_599_999, 3_600_000));
+        assert!(backup_due(Some(1000), 1000 + 3_600_000, 3_600_000));
+        // A clock that went back: the newest backup is in the future, so none is due.
+        assert!(!backup_due(Some(5000), 1000, 3_600_000));
+    }
+
+    #[test]
+    fn the_newest_backups_stay() {
+        // Sorted by the number, not by the text: 9 is older than 10.
+        let list = names(&[
+            "state-10.json",
+            "state-9.json",
+            "state-100.json",
+            "state-2.json",
+            "notes",
+            "state-x.json",
+            "state-7.json.tmp",
+            "state-3.json",
+        ]);
+        assert_eq!(
+            backups_to_remove(&list, 3),
+            names(&["state-2.json", "state-3.json"])
+        );
+        assert_eq!(backups_to_remove(&list, 4), names(&["state-2.json"]));
+        assert!(backups_to_remove(&list, 5).is_empty());
+        assert!(backups_to_remove(&list, 24).is_empty());
+        assert_eq!(backups_to_remove(&list, 0).len(), 5);
+        assert!(backups_to_remove(&[], 3).is_empty());
+    }
+
+    #[test]
+    fn a_backup_has_no_screen_text_and_the_old_ones_go() {
+        let scratch = Scratch::new("backup");
+        let dir = scratch.0.join("retmux/key");
+        let state = state_with_text("3.txt");
+        // Files that retmux did not make are in the directory before the first backup.
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir.join("snapshots"))
+            .unwrap();
+        std::fs::write(dir.join("snapshots/notes"), b"mine").unwrap();
+        std::fs::write(dir.join("snapshots/state-x.json"), b"mine").unwrap();
+        for i in 0..30u64 {
+            // The interval is 10: a call 5 after a backup makes nothing.
+            let now = 1000 + i * 10;
+            let done = write_backup(&dir, &state, now, 10, 24).unwrap();
+            assert_eq!(
+                (done.made, done.removed),
+                (true, usize::from(i >= 24)),
+                "call {i}"
+            );
+            let done = write_backup(&dir, &state, now + 5, 10, 24).unwrap();
+            assert_eq!((done.made, done.removed), (false, 0), "call {i}");
+        }
+        let mut found: Vec<_> = std::fs::read_dir(dir.join("snapshots"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        found.sort();
+        assert_eq!(found.len(), 24 + 2);
+        assert!(found.contains(&"notes".to_string()));
+        assert!(found.contains(&"state-x.json".to_string()));
+        assert!(found.contains(&"state-1290.json".to_string()));
+        assert!(!found.contains(&"state-1050.json".to_string()));
+        assert_eq!(mode(&dir.join("snapshots")), 0o700);
+        let file = dir.join("snapshots/state-1290.json");
+        assert_eq!(mode(&file), 0o600);
+        let saved = crate::persist_state::decode(&std::fs::read(&file).unwrap()).unwrap();
+        let mut expected = state_with_text("3.txt");
+        expected.sessions[0].windows[0].panes[0].text = None;
+        assert_eq!(saved, expected);
+        // No copy of the text file, and no backup of a state with no session.
+        assert!(!dir.join("snapshots/text").exists());
+        let done = write_backup(&dir, &PersistState::default(), 99_999, 10, 24).unwrap();
+        assert!(!done.made);
     }
 }

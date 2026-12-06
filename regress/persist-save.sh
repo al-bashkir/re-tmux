@@ -60,8 +60,8 @@ cleanup() {
 	stop_server $TMUX2
 	chmod 700 "$D/state/retmux/"* 2>/dev/null
 	for k in "$D"/state/retmux/*; do
-		rm -f "$k"/text/* "$k"/state.json "$k"/state.json.tmp "$k"/state.json.bad
-		rmdir "$k/text" "$k" 2>/dev/null
+		rm -f "$k"/text/* "$k"/snapshots/* "$k"/state.json "$k"/state.json.tmp "$k"/state.json.bad
+		rmdir "$k/text" "$k/snapshots" "$k" 2>/dev/null
 	done
 	rmdir "$D/state/retmux" "$D/state" 2>/dev/null
 	rm -f "$D/marker" "$D/idle" "$D/spam" "$D/vim" "$D"/tmux-*.log "$D/conf" "$D/conf2"
