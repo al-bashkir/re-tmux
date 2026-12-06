@@ -36,6 +36,26 @@ stops its process (see "Your own segments" in [bar.md](bar.md)). With it a
 regress script does not wait for a minute. A value that is not a number is
 ignored. If it is not set, retmux uses 60 seconds. See `regress/bar-plugin.sh`.
 
+## RETMUX_TEST_PERSIST_MS
+
+This environment variable is for tests only. The server reads it once, when it
+starts. Its value is a number of milliseconds. It replaces the times of the
+automatic save (see [persist.md](persist.md)): the 5 seconds that a change must
+be old, the 60 seconds between two saves of the screen text of a pane, the 5
+seconds between two checks for changes with no event, and the one second
+between two ticks of the timer. With it a regress script does not wait for
+seconds. A value that is not a number above 0 is ignored. If it is not set,
+retmux uses the times above. See `regress/persist-save.sh`.
+
+## RETMUX_TEST_PERSIST_BACKUP_MS
+
+This environment variable is for tests only. The server reads it once, when it
+starts. Its value is a number of milliseconds. It replaces the hour that must
+pass between two backups in `snapshots/` (see [persist.md](persist.md)). With
+it a regress script gets the 24 backups in a short time. A value that is not a
+number above 0 is ignored. If it is not set, retmux uses one hour. See
+`regress/persist-stop.sh`.
+
 ## Tests of the tool words
 
 The tool words of the status bar (see "Tool segments" in [bar.md](bar.md)) run
@@ -84,3 +104,43 @@ of the same word can pass on the old result. Order the checks so that stale data
 cannot pass: after a change of an option that changes the command, wait for a
 text that the check before did not show, and not for a text that can be the old
 one.
+
+## Tests of the automatic save and restore
+
+The scripts for [persist.md](persist.md). Each one fails on tmux 3.8 on purpose
+(tmux 3.8 has no `@persist`). Each script sets its own `XDG_STATE_HOME` in its
+temporary directory, so no script writes under the real `$HOME`, and it starts
+its servers with a configuration file that has `set -g @persist on`. The
+programs in the panes are scripts of the test, run by their absolute path, so a
+restore never types a bare program name. `RETMUX_TEST_PERSIST_MS` makes the
+times short.
+
+- `regress/persist-save.sh`: the save. The names of sessions (with a quote, a
+  `#` and a `$`), windows and directories, a program of the list, the screen
+  text, the modes of the files (0700 and 0600), a pane with endless output that
+  does not block a save, a directory that cannot be written (the server keeps
+  running and the next save works), `@persist-text off`, and `@persist off`.
+- `regress/persist-stop.sh`: what the state does at a stop. A SIGTERM
+  (`kill-server`) writes nothing. The last session closed by hand gives an
+  empty state before the server exits. Backups: the newest 24 stay, and a
+  backup has no screen text (it uses `RETMUX_TEST_PERSIST_BACKUP_MS`).
+- `regress/persist-restore.sh`: the restore after `kill-server`. Names,
+  indexes, layouts, zoom, active and last window, active pane, directories,
+  screen text with colours, a directory that is gone, a program typed again
+  (also `nvim -S Session.vim`), an agent in its conversation, a session whose
+  name exists already, a `state.json` that does not decode (moved to
+  `state.json.bad`), and a layout that does not fit its panes.
+- `regress/persist-attach.sh`: a bare `new-session` from a client that is not
+  attached yet attaches to the restored last session, once; flags do not use it
+  up; a client that is attached already makes a new session. The clients run in
+  panes of an outer server on `-Ltest2`.
+- `regress/persist-hooks.sh`: the files in `contrib/agents/`. The hook commands
+  are read from the JSON files with `jq` and run with `sh -c`, as the agents run
+  them (a Claude Code subagent and a Codex thread that is not the event's report
+  no ID). The extension for pi and omp runs under `node` with a fake pi and a
+  fake `retmux`. The script needs `jq`, `node` for the extension part, and
+  `/proc`.
+- `regress/agent-session-id.sh`: `set-agent-state -i` and `#{pane_agent_session}`:
+  an ID is recorded and replaced, an invalid ID is an error and changes nothing,
+  a pane with no agent gets none, and the ID goes when the agent ends. It fails
+  on tmux 3.8 because tmux 3.8 has no agents.

@@ -18,6 +18,8 @@ The documentation is in [docs](docs/):
   notifications.
 - [Status bar](docs/bar.md): the own status bar, with segments in the order
   you choose and optional Powerline joins.
+- [Save and restore](docs/persist.md): sessions, windows, panes, programs and
+  agents that come back when the server starts again.
 - [Tests](docs/tests.md): the unit tests and the regress scripts.
 - [Comparison report](docs/retmux-vs-tmux-report.html): retmux and tmux 3.8
   side by side, with the results of the test suites.

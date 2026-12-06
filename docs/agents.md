@@ -3,7 +3,7 @@
 retmux can show the AI coding agents that run in its panes, as
 [herdr](https://github.com/ogulcancelik/herdr) does. tmux 3.8 does not have
 this feature. If no pane runs an agent and the sidebar is hidden, retmux does
-what tmux 3.8 does. Only `display-message -a` lists two more formats.
+what tmux 3.8 does. Only `display-message -a` lists three more formats.
 
 ## The sidebar
 
@@ -144,6 +144,10 @@ agents of a window (`blocked`, then `done`, `working`, `idle`), for example
 for the window list. A status line that shows them changes at once when an
 agent changes.
 
+`#{pane_agent_session}` gives the session ID that the agent of the pane
+reported with `set-agent-state -i` (see "The session ID"). It is empty when the
+pane has no agent or the agent reported no ID.
+
 ## Notifications
 
 When an agent in a window that no client shows becomes `done` or `blocked`,
@@ -223,6 +227,29 @@ its hooks with `retmux set-agent-state -t "$TMUX_PANE" STATE`, where the state
 is `working`, `blocked`, `done` or `idle`. `none` stops the reports, so retmux
 guesses again. Always give `-t "$TMUX_PANE"`. Without it, the command acts on
 the active pane of the current window, as tmux commands do.
+
+## The session ID
+
+`retmux set-agent-state -t "$TMUX_PANE" -i ID [STATE]` records the session ID
+of the agent of a pane, the ID of its conversation. With
+[automatic save and restore](persist.md), retmux starts the agent again in the
+same conversation after a restart of the server.
+
+- `-i` can come without a state word. Then it does not change how retmux gets
+  the state: a reported state turns screen guessing off for good, and `-i`
+  alone must not do that.
+- A new `-i` replaces the old ID. A fork or a `/clear` gives a new ID.
+- The ID is tied to the foreground job of the pane at the time of the call.
+  When another job is in front, the ID goes.
+- An ID must be 1 to 256 bytes of letters, digits and `. _ : / = -`. Another ID
+  is the error `invalid session id: ID`, and nothing changes.
+- A pane with no agent: if the program in front is a known agent, the pane
+  becomes an agent pane. Else the command fails with `no agent in pane`.
+
+`#{pane_agent_session}` shows the ID. Claude Code, Codex, pi and omp can report
+it by themselves with the files in `contrib/agents/`. How to install them is in
+[the section "How an agent tells its ID"](persist.md#how-an-agent-tells-its-id)
+of the persist page.
 
 ## Example
 
