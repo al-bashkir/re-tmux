@@ -95,6 +95,7 @@ pub unsafe fn events_remove_sink(es: *mut events_sink) {
 pub unsafe fn events_fire(name: &str, mut ep: event_payload) {
     let generation = EVENTS_GENERATION.get();
 
+    persist_event(name);
     event_payload_set_string(&mut ep, "event", name.as_bytes());
 
     if log_get_level() != 0 {

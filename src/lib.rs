@@ -101,6 +101,7 @@ cfg_pub_mods! {
     mod options_table;
     mod osdep;
     mod paste;
+    mod persist;
     mod persist_state;
     mod popup;
     mod proc;
@@ -225,6 +226,7 @@ use crate::{
     options_table::*,
     osdep::*,
     paste::*,
+    persist::*,
     popup::*,
     proc::*,
     prompt_::*,
