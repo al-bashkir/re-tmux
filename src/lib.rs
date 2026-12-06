@@ -202,7 +202,7 @@ use crate::{
     mode_tree::*,
     monitor::*,
     names::*,
-    options_::{options, options_array_item},
+    options_::{OwnedOptions, options, options_array_item},
     options_table::*,
     osdep::*,
     paste::*,
@@ -1817,7 +1817,8 @@ struct session {
     statusat: i32,
     statuslines: u32,
 
-    options: *mut options,
+    /// Taken at the free of the session (`session_free`), so the order of the free stays as it is.
+    options: Option<OwnedOptions>,
 
     flags: i32,
 
@@ -1830,6 +1831,17 @@ struct session {
     gentry: tailq_entry<session>,
 }
 impl_tailq_entry!(session, gentry, tailq_entry<session>);
+
+impl session {
+    /// The options of the session, or null after `session_free` took them (adapter for the old
+    /// code that reads options through a raw pointer). The pointer is valid as long as the
+    /// options are in the field.
+    fn options_ptr(&self) -> *mut options {
+        self.options
+            .as_ref()
+            .map_or(null_mut(), OwnedOptions::as_ptr)
+    }
+}
 
 const MOUSE_MASK_BUTTONS: u32 = 195;
 const MOUSE_MASK_SHIFT: u32 = 4;

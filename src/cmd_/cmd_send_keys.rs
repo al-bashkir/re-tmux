@@ -224,9 +224,9 @@ pub unsafe fn cmd_send_keys_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
 
         if std::ptr::eq(cmd_get_entry(self_), &CMD_SEND_PREFIX_ENTRY) {
             let key = if args_has(args, '2') {
-                options_get_number___::<u64>(&*(*s).options, "prefix2")
+                options_get_number___::<u64>(&*(*s).options_ptr(), "prefix2")
             } else {
-                options_get_number___::<u64>(&*(*s).options, "prefix")
+                options_get_number___::<u64>(&*(*s).options_ptr(), "prefix")
             };
             cmd_send_keys_inject_key(item, item, args, key);
             return cmd_retval::CMD_RETURN_NORMAL;

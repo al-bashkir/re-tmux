@@ -4390,7 +4390,12 @@ fn format_find(
                 o = options_parse_get(GLOBAL_W_OPTIONS, &cstr_to_str(key), &mut array_key, 0);
             }
             if o.is_null() && !(*ft).s.is_null() {
-                o = options_parse_get((*(*ft).s).options, &cstr_to_str(key), &mut array_key, 0);
+                o = options_parse_get(
+                    (*(*ft).s).options_ptr(),
+                    &cstr_to_str(key),
+                    &mut array_key,
+                    0,
+                );
             }
             if o.is_null() {
                 o = options_parse_get(GLOBAL_S_OPTIONS, &cstr_to_str(key), &mut array_key, 0);
@@ -5573,7 +5578,7 @@ unsafe fn format_loop_options_tree(ft: *mut format_tree, flags: &[u8]) -> *mut o
             if global {
                 GLOBAL_S_OPTIONS
             } else if !(*ft).s.is_null() {
-                (*(*ft).s).options
+                (*(*ft).s).options_ptr()
             } else {
                 null_mut()
             }

@@ -1199,7 +1199,7 @@ pub unsafe fn prompt_set_options(pd: &mut prompt_create_data, s: *mut session) {
         let oo = if s.is_null() {
             GLOBAL_S_OPTIONS
         } else {
-            (*s).options
+            (*s).options_ptr()
         };
 
         style_apply(&raw mut pd.style, oo, c!("message-style"), null_mut());

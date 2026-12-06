@@ -187,7 +187,7 @@ pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
         window_set_fill_cells(w);
 
         if idx == -1 {
-            idx = -1 - options_get_number___::<i32>(&*(*dst_s).options, "base-index");
+            idx = -1 - options_get_number___::<i32>(&*(*dst_s).options_ptr(), "base-index");
         }
         wl = session_attach(dst_s, w, idx, &raw mut cause);
 

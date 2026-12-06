@@ -228,7 +228,7 @@ pub unsafe fn server_client_get_key_table(c: *mut client) -> *const u8 {
             return c!("root");
         }
 
-        let name = options_get_string_((*s).options, "key-table");
+        let name = options_get_string_((*s).options_ptr(), "key-table");
         if *name == b'\0' {
             return c!("root");
         }
@@ -654,7 +654,7 @@ pub unsafe fn server_client_exec(c: *mut client, cmd: *const u8) {
         let cmdsize = strlen(cmd) + 1;
 
         let mut shell = if !s.is_null() {
-            options_get_string_((*s).options, "default-shell")
+            options_get_string_((*s).options_ptr(), "default-shell")
         } else {
             options_get_string_(GLOBAL_S_OPTIONS, "default-shell")
         };
@@ -1312,7 +1312,7 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
             key = KEYC_MOUSEMOVE_PANE;
             if !wp.is_null()
                 && wp != (*w).active
-                && options_get_number_((*s).options, "focus-follows-mouse") != 0
+                && options_get_number_((*s).options_ptr(), "focus-follows-mouse") != 0
             {
                 window_redraw_active_switch(w, wp);
                 window_set_active_pane(w, wp, 1);
@@ -1431,7 +1431,7 @@ pub unsafe fn server_client_is_assume_paste(c: *mut client) -> bool {
         if (*c).flags.intersects(client_flag::BRACKETPASTING) {
             return false;
         }
-        let t: i32 = options_get_number_((*s).options, "assume-paste-time") as i32;
+        let t: i32 = options_get_number_((*s).options_ptr(), "assume-paste-time") as i32;
         if t == 0 {
             return false;
         }
@@ -1470,12 +1470,12 @@ unsafe fn server_client_repeat_time(c: *mut client, bd: *mut key_binding) -> u32
         if (*bd).flags & KEY_BINDING_REPEAT == 0 {
             return 0;
         }
-        let mut repeat = options_get_number_((*s).options, "repeat-time") as u32;
+        let mut repeat = options_get_number_((*s).options_ptr(), "repeat-time") as u32;
         if repeat == 0 {
             return 0;
         }
         if !(*c).flags.intersects(client_flag::REPEAT) || (*bd).key != (*c).last_key {
-            let initial = options_get_number_((*s).options, "initial-repeat-time") as u32;
+            let initial = options_get_number_((*s).options_ptr(), "initial-repeat-time") as u32;
             if initial != 0 {
                 repeat = initial;
             }
@@ -1606,7 +1606,7 @@ pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void
                     wp = fs.wp;
 
                     // Forward mouse keys if disabled.
-                    if KEYC_IS_MOUSE(key) && options_get_number_((*s).options, "mouse") == 0 {
+                    if KEYC_IS_MOUSE(key) && options_get_number_((*s).options_ptr(), "mouse") == 0 {
                         break 'forward_key;
                     }
 
@@ -1661,8 +1661,8 @@ pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void
                     'table_changed: loop {
                         // The prefix always takes precedence and forces a switch to the prefix
                         // table, unless we are already there.
-                        prefix = options_get_number_((*s).options, "prefix") as key_code;
-                        prefix2 = options_get_number_((*s).options, "prefix2") as key_code;
+                        prefix = options_get_number_((*s).options_ptr(), "prefix") as key_code;
+                        prefix2 = options_get_number_((*s).options_ptr(), "prefix2") as key_code;
                         key0 = key & (KEYC_MASK_KEY | KEYC_MASK_MODIFIERS);
                         if (key0 == (prefix & (KEYC_MASK_KEY | KEYC_MASK_MODIFIERS))
                             || key0 == (prefix2 & (KEYC_MASK_KEY | KEYC_MASK_MODIFIERS)))
@@ -2367,7 +2367,7 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
         let w = (*(*(*c).session).curw).window;
         let wp = (*w).active;
         let mut s = null_mut();
-        let oo = (*(*c).session).options;
+        let oo = (*(*c).session).options_ptr();
         let mut mode = mode_flag::empty();
         let mut pane_mode = mode_flag::empty();
         let mut cursor;
@@ -2881,7 +2881,7 @@ pub unsafe fn server_client_check_redraw(c: *mut client) {
         // Set titles etc and do the redraw if there are redraw flags (and we
         // aren't here just to redraw panes).
         if (*c).flags.intersects(CLIENT_ALLREDRAWFLAGS) {
-            if options_get_number_((*s).options, "set-titles") != 0 {
+            if options_get_number_((*s).options_ptr(), "set-titles") != 0 {
                 server_client_set_title(c);
                 server_client_set_path(c);
             }
@@ -2911,7 +2911,7 @@ pub unsafe fn server_client_set_title(c: *mut client) {
     unsafe {
         let s = (*c).session;
 
-        let template = options_get_string_((*s).options, "set-titles-string");
+        let template = options_get_string_((*s).options_ptr(), "set-titles-string");
 
         let ft = format_create(c, null_mut(), FORMAT_NONE, format_flags::empty());
         format_defaults(ft, c, None, None, None);

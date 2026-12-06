@@ -58,7 +58,10 @@ unsafe extern "C-unwind" fn alerts_callback(_fd: c_int, _events: c_short, _arg: 
 
 fn alerts_action_applies(wl: &winlink, name: &str) -> bool {
     unsafe {
-        match alert_option::try_from(options_get_number___::<i32>(&*(*wl.session).options, name)) {
+        match alert_option::try_from(options_get_number___::<i32>(
+            &*(*wl.session).options_ptr(),
+            name,
+        )) {
             Ok(alert_option::ALERT_ANY) => true,
             Ok(alert_option::ALERT_CURRENT) => std::ptr::eq(wl, (*wl.session).curw),
             Ok(alert_option::ALERT_OTHER) => !std::ptr::eq(wl, (*wl.session).curw),
@@ -292,7 +295,7 @@ fn alerts_check_silence(w: &window) -> window_flag {
 fn alerts_set_message(wl: &winlink, type_: &str, option: &str) {
     unsafe {
         let visual = visual_option::try_from(options_get_number___::<i32>(
-            &*(*wl.session).options,
+            &*(*wl.session).options_ptr(),
             option,
         ));
 

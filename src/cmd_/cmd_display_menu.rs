@@ -144,7 +144,7 @@ unsafe fn cmd_display_menu_get_popup_pos(
             } else {
                 top = 0;
             }
-            let position = options_get_number___::<i64>(&*(*s).options, "status-position");
+            let position = options_get_number___::<i64>(&*(*s).options_ptr(), "status-position");
 
             for line_ in 0..lines {
                 line = line_;
@@ -415,7 +415,7 @@ unsafe fn cmd_display_menu_get_menu_pos(
 
         // If there are any status lines, add this window position and the status line position.
         let lines = status_line_size(tc);
-        let position = options_get_number___::<i64>(&*(*s).options, "status-position");
+        let position = options_get_number___::<i64>(&*(*s).options_ptr(), "status-position");
         if status_at_line(tc) != -1 && lines != 0 {
             for line in 0..lines {
                 let ranges = &raw mut (*tc).status.entries[line as usize].ranges;
@@ -814,14 +814,14 @@ unsafe fn cmd_display_popup_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
                 xstrdup(server_client_get_cwd(tc, s)).as_ptr()
             };
             if count == 0 {
-                shellcmd = options_get_string_((*s).options, "default-command");
+                shellcmd = options_get_string_((*s).options_ptr(), "default-command");
             } else if count == 1 {
                 shellcmd = args_string(args, 0);
             }
 
             if count <= 1 && (shellcmd.is_null() || *shellcmd == b'\0') {
                 shellcmd = null_mut();
-                let mut shell = options_get_string_((*s).options, "default-shell");
+                let mut shell = options_get_string_((*s).options_ptr(), "default-shell");
                 if !checkshell_(shell) {
                     shell = _PATH_BSHELL;
                 }

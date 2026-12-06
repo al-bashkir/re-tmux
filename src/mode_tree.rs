@@ -1275,7 +1275,7 @@ pub unsafe fn mode_tree_set_prompt<T>(
 
     unsafe {
         let (s, oo) = if !c.is_null() && !(*c).session.is_null() {
-            ((*c).session, (*(*c).session).options)
+            ((*c).session, (*(*c).session).options_ptr())
         } else {
             (null_mut(), GLOBAL_S_OPTIONS)
         };

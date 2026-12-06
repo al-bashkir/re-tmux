@@ -118,7 +118,7 @@ unsafe fn hooks_insert(mut item: *mut cmdq_item, hd: &hooks_data) {
             oo = if fs.s.is_null() {
                 GLOBAL_S_OPTIONS
             } else {
-                (*fs.s).options
+                (*fs.s).options_ptr()
             };
             o = options_get(&mut *oo, hd.name);
             if o.is_null() && !fs.wp.is_null() {

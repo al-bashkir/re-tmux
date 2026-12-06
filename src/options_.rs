@@ -379,6 +379,73 @@ pub unsafe fn options_free(oo: *mut options) {
     }
 }
 
+/// The set of options that a session, a window or a pane owns. The drop frees the set with
+/// `options_free`; an owner that has to free it at a given place takes it out of its
+/// `Option<OwnedOptions>` there (the free of a set can remove hook monitors and drop references
+/// of a session, so the place is behaviour).
+///
+/// The pointer is private to this module, and the only way to make a value is `from_raw`. It is
+/// `unsafe` and says that the set is made by `options_create` and owned by nobody else. So the
+/// set is valid for the whole life of the value, and `get` and `get_mut` are sound without a
+/// check. Old code that keeps a `*mut options` from `as_ptr` follows the rules
+/// of its own `unsafe` code: it does not use that pointer while a reference from `get` or
+/// `get_mut` is alive. All zero bytes are `None` of this type (`repr(transparent)` over a
+/// `NonNull`).
+#[repr(transparent)]
+pub struct OwnedOptions {
+    ptr: NonNull<options>,
+}
+
+impl OwnedOptions {
+    /// Own a set of options that `options_create` made. Gives `None` for null.
+    ///
+    /// # Safety
+    /// `oo` is null or made by `options_create`, and nothing else frees it or owns it.
+    pub unsafe fn from_raw(oo: *mut options) -> Option<Self> {
+        NonNull::new(oo).map(|ptr| Self { ptr })
+    }
+
+    /// The set of options, for old code that reads it through a raw pointer. The pointer is valid
+    /// as long as this value (adapter for the callers that have no reference).
+    pub fn as_ptr(&self) -> *mut options {
+        self.ptr.as_ptr()
+    }
+
+    /// The set of options.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the rewritten code of the objects reads options with it"
+        )
+    )]
+    pub fn get(&self) -> &options {
+        // SAFETY: the set is valid and owned by this value (see the type).
+        unsafe { self.ptr.as_ref() }
+    }
+
+    /// The set of options, to change.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the rewritten code of the objects sets options with it"
+        )
+    )]
+    pub fn get_mut(&mut self) -> &mut options {
+        // SAFETY: the set is valid and owned by this value, and `&mut self` is the only way to a
+        // reference (see the type).
+        unsafe { self.ptr.as_mut() }
+    }
+}
+
+impl Drop for OwnedOptions {
+    fn drop(&mut self) {
+        // SAFETY: the set is valid and owned by this value, and nothing uses it after the drop.
+        unsafe { options_free(self.ptr.as_ptr()) };
+    }
+}
+
 pub unsafe fn options_get_parent(oo: *mut options) -> *mut options {
     unsafe { (*oo).parent }
 }
@@ -1372,7 +1439,7 @@ pub unsafe fn options_scope_from_name(
                 } else if s.is_null() {
                     *cause = format_nul!("no current session");
                 } else {
-                    *oo = (*s).options;
+                    *oo = (*s).options_ptr();
                     scope = OPTIONS_TABLE_SESSION;
                 }
             }
@@ -1477,7 +1544,7 @@ pub unsafe fn options_scope_from_flags(
                 }
                 return OPTIONS_TABLE_NONE;
             }
-            *oo = (*s).options;
+            *oo = (*s).options_ptr();
             OPTIONS_TABLE_SESSION
         }
     }
@@ -1957,6 +2024,24 @@ mod tests {
         assert_eq!(options_array_key_to_number("zoom"), Text);
         assert_eq!(options_array_key_to_number("1a"), Text);
         assert_eq!(options_array_key_to_number("-1"), Text);
+    }
+
+    #[test]
+    fn owned_options_give_the_set_and_none_is_null() {
+        assert_eq!(size_of::<Option<OwnedOptions>>(), size_of::<*mut options>());
+        // SAFETY: null is allowed.
+        assert!(unsafe { OwnedOptions::from_raw(null_mut()) }.is_none());
+        // SAFETY: the sets come from `options_create` and nothing else owns them. The parent
+        // lives longer than the child.
+        let (mut parent, child) = unsafe {
+            let parent = OwnedOptions::from_raw(options_create(null_mut())).unwrap();
+            let child = OwnedOptions::from_raw(options_create(parent.as_ptr())).unwrap();
+            (parent, child)
+        };
+        assert_eq!(child.get().parent, parent.as_ptr());
+        assert!(parent.get_mut().tree.is_empty());
+        drop(child);
+        drop(parent);
     }
 
     #[test]

@@ -33,7 +33,7 @@ unsafe extern "C-unwind" fn status_timer_callback(_fd: i32, _events: i16, c: Non
 
         let mut tv: timeval = zeroed();
         timerclear(&raw mut tv);
-        tv.tv_sec = options_get_number_((*s).options, "status-interval");
+        tv.tv_sec = options_get_number_((*s).options_ptr(), "status-interval");
 
         if tv.tv_sec != 0 {
             evtimer_add(&raw mut (*c).status.timer, &raw const tv);
@@ -57,7 +57,7 @@ pub unsafe fn status_timer_start(c: NonNull<client>) {
             );
         }
 
-        if !s.is_null() && options_get_number_((*s).options, "status") != 0 {
+        if !s.is_null() && options_get_number_((*s).options_ptr(), "status") != 0 {
             status_timer_callback(-1, 0, c);
         }
     }
@@ -75,10 +75,10 @@ pub unsafe fn status_timer_start_all() {
 /// Update status cache.
 pub unsafe fn status_update_cache(s: *mut session) {
     unsafe {
-        (*s).statuslines = options_get_number_((*s).options, "status") as u32;
+        (*s).statuslines = options_get_number_((*s).options_ptr(), "status") as u32;
         if (*s).statuslines == 0 {
             (*s).statusat = -1;
-        } else if options_get_number_((*s).options, "status-position") == 0 {
+        } else if options_get_number_((*s).options_ptr(), "status-position") == 0 {
             (*s).statusat = 0;
         } else {
             (*s).statusat = 1;
@@ -131,7 +131,7 @@ pub unsafe fn status_prompt_line_at(c: *mut client) -> u32 {
         if lines == 0 {
             return 0;
         }
-        let line = options_get_number_((*s).options, "message-line") as u32;
+        let line = options_get_number_((*s).options_ptr(), "message-line") as u32;
         if line >= lines {
             return lines - 1;
         }
@@ -259,12 +259,12 @@ pub unsafe fn status_redraw(c: *mut client) -> i32 {
         format_defaults(ft, c, None, None, None);
 
         // Set up default colour.
-        style_apply(&raw mut gc, (*s).options, c!("status-style"), ft);
-        let fg = options_get_number_((*s).options, "status-fg") as i32;
+        style_apply(&raw mut gc, (*s).options_ptr(), c!("status-style"), ft);
+        let fg = options_get_number_((*s).options_ptr(), "status-fg") as i32;
         if !COLOUR_DEFAULT(fg) {
             gc.fg = fg;
         }
-        let bg = options_get_number_((*s).options, "status-bg") as i32;
+        let bg = options_get_number_((*s).options_ptr(), "status-bg") as i32;
         if !COLOUR_DEFAULT(bg) {
             gc.bg = bg;
         }
@@ -284,7 +284,7 @@ pub unsafe fn status_redraw(c: *mut client) -> i32 {
         screen_write_start(&raw mut ctx, &raw mut (*sl).screen);
 
         // Write the status lines.
-        let o = options_get(&mut *(*s).options, "status-format");
+        let o = options_get(&mut *(*s).options_ptr(), "status-format");
         if o.is_null() {
             for _ in 0..(width * lines) {
                 screen_write_putc(&raw mut ctx, &raw mut gc, b' ');
@@ -401,7 +401,7 @@ pub unsafe fn status_message_set_bytes(
         // With delay -1, the display-time option is used; zero means wait for
         // key press; more than zero is the actual delay time in milliseconds.
         if delay == -1 {
-            delay = options_get_number_((*(*c).session).options, "display-time") as i32;
+            delay = options_get_number_((*(*c).session).options_ptr(), "display-time") as i32;
         }
         if delay > 0 {
             tv.tv_sec = (delay / 1000) as libc::time_t;
@@ -467,7 +467,7 @@ unsafe fn status_message_area(c: *mut client) -> (u32, u32) {
         let sx = (*c).tty.sx;
 
         // Get width from message-style's width directive.
-        let sy = options_string_to_style((*s).options, "message-style", null_mut());
+        let sy = options_string_to_style((*s).options_ptr(), "message-style", null_mut());
         let mut w = if !sy.is_null() && (*sy).width >= 0 {
             if (*sy).width_percentage != 0 {
                 ((sx as u64 * (*sy).width as u32 as u64) / 100) as u32
@@ -532,7 +532,7 @@ pub unsafe fn status_message_redraw(c: *mut client) -> i32 {
         let (ax, aw) = status_message_area(c);
 
         let ft = format_create_defaults(null_mut(), c, null_mut(), null_mut(), null_mut());
-        style_apply(&raw mut gc, (*s).options, c!("message-style"), ft);
+        style_apply(&raw mut gc, (*s).options_ptr(), c!("message-style"), ft);
 
         // Set #{message} in the format tree. If styles should be ignored in the message
         // content, escape # characters so format_draw treats them as literal text.
@@ -548,7 +548,7 @@ pub unsafe fn status_message_redraw(c: *mut client) -> i32 {
         }
         format_add!(ft, "command_prompt", "{}", 0);
 
-        let msgfmt = options_get_string((*s).options, "message-format");
+        let msgfmt = options_get_string((*s).options_ptr(), "message-format");
         let expanded = format_expand_time(ft, msgfmt);
         format_free(ft);
 
@@ -682,7 +682,7 @@ unsafe fn status_prompt_screen_line(c: *mut client) -> u32 {
     unsafe {
         let tty = &raw mut (*c).tty;
 
-        if options_get_number_((*(*c).session).options, "status-position") == 0 {
+        if options_get_number_((*(*c).session).options_ptr(), "status-position") == 0 {
             return status_prompt_line_at(c);
         }
         let n = status_line_size(c) - status_prompt_line_at(c);

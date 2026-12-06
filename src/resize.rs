@@ -388,7 +388,7 @@ pub unsafe fn default_window_size(
                 xpixel,
                 ypixel,
             ) {
-                let value = options_get_string_((*s).options, "default-size");
+                let value = options_get_string_((*s).options_ptr(), "default-size");
                 if sscanf(value.cast(), c"%ux%u".as_ptr(), sx, sy) != 2 {
                     *sx = 80;
                     *sy = 24;

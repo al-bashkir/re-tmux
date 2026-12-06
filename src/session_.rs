@@ -97,7 +97,7 @@ impl session {
                 windows: rb_head::rb_init(),
                 statusat: 0,
                 statuslines: 0,
-                options: oo,
+                options: OwnedOptions::from_raw(oo),
                 flags: 0,
                 attached: 0,
                 tio: (!tio.is_null()).then(|| Box::new(*tio)),
@@ -206,7 +206,8 @@ pub extern "C-unwind" fn session_free(_fd: i32, _events: i16, arg: *mut c_void) 
 
         if references == 0 {
             environ_free((*s).environ);
-            options_free((*s).options);
+            // The drop frees the options here, as `options_free` did.
+            drop((*s).options.take());
             let removed = remove_session(id);
             debug_assert!(removed.as_deref().is_some_and(|b| std::ptr::eq(b, s)));
             // The drop frees the name and the session.
@@ -305,7 +306,7 @@ pub unsafe fn session_update_activity(s: *mut session, from: *mut timeval) {
 
         if (*s).attached != 0 {
             let tv = timeval {
-                tv_sec: options_get_number_((*s).options, "lock-after-time"),
+                tv_sec: options_get_number_((*s).options_ptr(), "lock-after-time"),
                 tv_usec: 0,
             };
 
@@ -778,7 +779,7 @@ pub unsafe fn session_renumber_windows(s: *mut session) {
         let mut marked_idx = -1;
 
         // Start renumbering from the base-index if it's set.
-        let mut new_idx = options_get_number_((*s).options, "base-index") as i32;
+        let mut new_idx = options_get_number_((*s).options_ptr(), "base-index") as i32;
 
         // Leave the indexes alone if they do not all fit from there.
         if winlink_count(&raw mut (*s).windows) > i32::MAX as u32 - new_idx as u32 + 1 {
@@ -843,7 +844,7 @@ pub unsafe fn session_renumber_windows(s: *mut session) {
 /// Update history for all panes.
 pub unsafe fn session_update_history(s: *mut session) {
     unsafe {
-        let limit = options_get_number_((*s).options, "history-limit") as u32;
+        let limit = options_get_number_((*s).options_ptr(), "history-limit") as u32;
 
         for wl in rb_foreach(&raw mut (*s).windows).map(std::ptr::NonNull::as_ptr) {
             for wp in tailq_foreach::<_, discr_entry>(&raw mut (*(*wl).window).panes)

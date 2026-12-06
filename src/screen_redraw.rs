@@ -1621,7 +1621,7 @@ unsafe fn redraw_set_draw_context<'a>(
 ) -> redraw_draw_ctx<'a> {
     unsafe {
         let s = (*c).session;
-        let oo = (*s).options;
+        let oo = (*s).options_ptr();
         let tty = &raw mut (*c).tty;
 
         let marked = if server_is_marked(s, (*s).curw, MARKED_PANE.wp) {

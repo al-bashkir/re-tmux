@@ -111,7 +111,7 @@ pub unsafe fn job_run(
                 shell = _PATH_BSHELL;
             } else {
                 if !s.is_null() {
-                    oo = (*s).options;
+                    oo = (*s).options_ptr();
                 } else {
                     oo = GLOBAL_S_OPTIONS;
                 }

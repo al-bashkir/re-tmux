@@ -183,7 +183,7 @@ pub unsafe fn server_lock_client(c: *mut client) {
             return;
         }
 
-        let cmd = options_get_string_((*(*c).session).options, "lock-command");
+        let cmd = options_get_string_((*(*c).session).options_ptr(), "lock-command");
         if *cmd == b'\0' || strlen(cmd) + 1 > MAX_IMSGSIZE - IMSG_HEADER_SIZE {
             return;
         }
@@ -266,7 +266,7 @@ pub unsafe fn server_kill_window(w: *mut window, renumber: i32) {
 
 pub unsafe fn server_renumber_session(s: *mut session) {
     unsafe {
-        if options_get_number_((*s).options, "renumber-windows") != 0 {
+        if options_get_number_((*s).options_ptr(), "renumber-windows") != 0 {
             let sg = session_group_contains(s);
             if !sg.is_null() {
                 for s in tailq_foreach(&raw mut (*sg).sessions) {
@@ -330,7 +330,7 @@ pub unsafe fn server_link_window(
         }
 
         if dstidx == -1 {
-            dstidx = -1 - options_get_number_((*dst).options, "base-index") as i32;
+            dstidx = -1 - options_get_number_((*dst).options_ptr(), "base-index") as i32;
         }
         dstwl = session_attach(dst, (*srcwl).window, dstidx, cause);
         if dstwl.is_null() {
@@ -519,7 +519,7 @@ pub unsafe fn server_newer_detached_session(s_loop: *mut session, s_out: *mut se
 
 pub unsafe fn server_destroy_session(s: *mut session) {
     unsafe {
-        let detach_on_destroy = options_get_number_((*s).options, "detach-on-destroy");
+        let detach_on_destroy = options_get_number_((*s).options_ptr(), "detach-on-destroy");
         let sort_crit = sort_criteria {
             order: SORT_NAME,
             reversed: false,
@@ -575,7 +575,7 @@ pub unsafe fn server_check_unattached() {
             if (*s).attached != 0 {
                 continue;
             }
-            match options_get_number_((*s).options, "destroy-unattached") {
+            match options_get_number_((*s).options_ptr(), "destroy-unattached") {
                 0 => continue, // off
                 1 => (),       // on
                 2 => {

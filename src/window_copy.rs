@@ -2316,7 +2316,7 @@ pub unsafe fn window_copy_cmd_next_word(cs: *mut window_copy_cmd_state) -> windo
         let wme: *mut window_mode_entry = (*cs).wme;
         let mut np = (*wme).prefix;
 
-        let separators = options_get_string_((*(*cs).s).options, "word-separators");
+        let separators = options_get_string_((*(*cs).s).options_ptr(), "word-separators");
 
         while np != 0 {
             window_copy_cursor_next_word(wme, separators);
@@ -2333,7 +2333,7 @@ pub unsafe fn window_copy_cmd_next_word_end(
         let wme: *mut window_mode_entry = (*cs).wme;
         let mut np = (*wme).prefix;
 
-        let separators = options_get_string_((*(*cs).s).options, "word-separators");
+        let separators = options_get_string_((*(*cs).s).options_ptr(), "word-separators");
 
         while np != 0 {
             window_copy_cursor_next_word_end(wme, separators, 0);
@@ -2362,7 +2362,7 @@ pub unsafe fn window_copy_cmd_selection_mode(
 ) -> window_copy_cmd_action {
     unsafe {
         let wme: *mut window_mode_entry = (*cs).wme;
-        let so: *mut options = (*(*cs).s).options;
+        let so: *mut options = (*(*cs).s).options_ptr();
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let s = args_string((*cs).wargs, 0);
 
@@ -2521,7 +2521,7 @@ pub unsafe fn window_copy_cmd_previous_word(
         let wme: *mut window_mode_entry = (*cs).wme;
         let mut np = (*wme).prefix;
 
-        let separators = options_get_string_((*(*cs).s).options, "word-separators");
+        let separators = options_get_string_((*(*cs).s).options_ptr(), "word-separators");
 
         while np != 0 {
             window_copy_cursor_previous_word(wme, separators, 1);
@@ -2791,7 +2791,7 @@ pub unsafe fn window_copy_cmd_select_word(
 ) -> window_copy_cmd_action {
     unsafe {
         let wme: *mut window_mode_entry = (*cs).wme;
-        let session_options: *mut options = (*(*cs).s).options;
+        let session_options: *mut options = (*(*cs).s).options_ptr();
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         // u_int px, py, nextx, nexty;
 
