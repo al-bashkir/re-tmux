@@ -832,6 +832,17 @@ struct grid_cell {
 }
 
 impl grid_cell {
+    /// All zero: no character, no attributes, colour 0 (not the default colour, which is 8).
+    const ZERO: Self = Self::new(
+        utf8_data::new(*b"", 0, 0, 0),
+        grid_attr::empty(),
+        grid_flag::empty(),
+        0,
+        0,
+        0,
+        0,
+    );
+
     const fn new(
         data: utf8_data,
         attr: grid_attr,
@@ -1072,6 +1083,26 @@ struct style {
 
     /// The number of the hyperlink of the style in the set of the styles (0 for none).
     link: u32,
+}
+
+impl style {
+    /// All zero: the first value of each enum, no range and no size.
+    const ZERO: Self = Self {
+        gc: grid_cell::ZERO,
+        ignore: 0,
+        dim: 0,
+        fill: 0,
+        align: style_align::STYLE_ALIGN_DEFAULT,
+        list: style_list::STYLE_LIST_OFF,
+        range_type: style_range_type::STYLE_RANGE_NONE,
+        range_argument: 0,
+        range_string: [0; 16],
+        width: 0,
+        width_percentage: 0,
+        pad: 0,
+        default_type: style_default_type::STYLE_DEFAULT_BASE,
+        link: 0,
+    };
 }
 
 /// Cursor style.

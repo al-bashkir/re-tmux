@@ -261,34 +261,72 @@ pub unsafe fn window_create(sx: u32, sy: u32, mut xpixel: u32, mut ypixel: u32) 
         ypixel = DEFAULT_YPIXEL;
     }
     unsafe {
-        // SAFETY: all zero bytes are a valid window (numbers, pointers, C structs, flags).
-        let mut wn = xcalloc_box::<window>();
         let id = NEXT_WINDOW_ID.fetch_add(1, atomic::Ordering::Relaxed);
-        wn.id = id;
+        let options = options_create(GLOBAL_W_OPTIONS);
+        let zero_time = timeval {
+            tv_sec: 0,
+            tv_usec: 0,
+        };
+        // The list heads point to themselves, so they are set after the window has its place.
+        let empty_panes = || tailq_head {
+            tqh_first: null_mut(),
+            tqh_last: null_mut(),
+        };
+        let wn = Box::new(window {
+            id,
+            latest: null_mut(),
+            name: xstrdup(c!("")).as_ptr(),
+            name_event: event::zero(),
+            name_time: zero_time,
+            alerts_timer: event::zero(),
+            offset_timer: event::zero(),
+            activity_time: zero_time,
+            creation_time: zero_time,
+            active: null_mut(),
+            modal: null_mut(),
+            modal_last: null_mut(),
+            was_zoomed: null_mut(),
+            last_panes: empty_panes(),
+            z_index: empty_panes(),
+            panes: empty_panes(),
+            lastlayout: -1,
+            layout_root: null_mut(),
+            saved_layout_root: null_mut(),
+            old_layout: null_mut(),
+            sx,
+            sy,
+            manual_sx: sx,
+            manual_sy: sy,
+            xpixel,
+            ypixel,
+            new_sx: 0,
+            new_sy: 0,
+            new_xpixel: 0,
+            new_ypixel: 0,
+            redraw_scene_generation: 0,
+            menu: null_mut(),
+            menu_last_px: 0,
+            menu_last_py: 0,
+            last_new_pane_x: 0,
+            last_new_pane_y: 0,
+            sb: options_get_number___(&*options, "pane-scrollbars"),
+            sb_pos: options_get_number___(&*options, "pane-scrollbars-position"),
+            inside_cell: grid_cell::ZERO,
+            outside_cell: grid_cell::ZERO,
+            flags: window_flag::empty(),
+            alerts_queued: 0,
+            options,
+            winlinks: tailq_head {
+                tqh_first: null_mut(),
+                tqh_last: null_mut(),
+            },
+        });
         // The table owns the window until window_destroy takes it back.
         let w: *mut window = with_state(|s| s.windows.insert(WindowId(id), wn, 0)).as_ptr();
-        (*w).name = xstrdup(c!("")).as_ptr();
-        (*w).flags = window_flag::empty();
 
         tailq_init(&raw mut (*w).panes);
         tailq_init(&raw mut (*w).z_index);
         tailq_init(&raw mut (*w).last_panes);
-        (*w).active = null_mut();
-
-        (*w).lastlayout = -1;
-        (*w).layout_root = null_mut();
-
-        (*w).sx = sx;
-        (*w).sy = sy;
-        (*w).manual_sx = sx;
-        (*w).manual_sy = sy;
-        (*w).xpixel = xpixel;
-        (*w).ypixel = ypixel;
-
-        (*w).options = options_create(GLOBAL_W_OPTIONS);
-        (*w).sb = options_get_number___(&*(*w).options, "pane-scrollbars");
-        (*w).sb_pos = options_get_number___(&*(*w).options, "pane-scrollbars-position");
-
         tailq_init(&raw mut (*w).winlinks);
 
         if gettimeofday(&raw mut (*w).creation_time, null_mut()) != 0 {
@@ -1634,46 +1672,114 @@ pub unsafe fn window_pane_create(
     static NEXT_WINDOW_PANE_ID: AtomicU32 = AtomicU32::new(0);
 
     unsafe {
-        let mut host: [u8; HOST_NAME_MAX + 1] = zeroed();
-        // SAFETY: all zero bytes are a valid pane (numbers, pointers, C structs, flags, and
-        // screens and a palette that hold only `Option<Box>` fields).
-        let mut wpn = xcalloc_box::<window_pane>();
-        wpn.window = w;
-        wpn.options = options_create((*w).options);
-        wpn.flags = window_pane_flags::PANE_STYLECHANGED;
-        wpn.cmd_status = -1;
-
+        let mut host = [0u8; HOST_NAME_MAX + 1];
         let id = NEXT_WINDOW_PANE_ID.fetch_add(1, atomic::Ordering::Relaxed);
-        wpn.id = id;
+        let zero_time = timeval {
+            tv_sec: 0,
+            tv_usec: 0,
+        };
+        // The list heads and `screen` point into the pane itself, so they are set after the pane
+        // has its place.
+        let wpn = Box::new(window_pane {
+            id,
+            active_point: 0,
+            window: w,
+            options: options_create((*w).options),
+            layout_cell: null_mut(),
+            saved_layout_cell: null_mut(),
+            sx,
+            sy,
+            xoff: 0,
+            yoff: 0,
+            flags: window_pane_flags::PANE_STYLECHANGED,
+            sb_slider_y: 0,
+            sb_slider_h: 0,
+            sb_auto_visible: false,
+            sb_auto_timer: event::zero(),
+            scrollbar_style: style::ZERO,
+            argc: 0,
+            argv: null_mut(),
+            shell: null_mut(),
+            cwd: null_mut(),
+            pid: 0,
+            tty: [0; TTY_NAME_MAX],
+            status: 0,
+            dead_time: zero_time,
+            wait_item: null_mut(),
+            editor: null_mut(),
+            output_generation: 0,
+            last_output_time: 0,
+            last_prompt_time: 0,
+            cmd_start_time: 0,
+            cmd_end_time: 0,
+            cmd_status: -1,
+            fd: -1,
+            event: null_mut(),
+            offset: window_pane_offset { used: 0 },
+            base_offset: 0,
+            resize_queue: tailq_head {
+                tqh_first: null_mut(),
+                tqh_last: null_mut(),
+            },
+            resize_timer: event::zero(),
+            sync_timer: event::zero(),
+            sync_dirty: null_mut(),
+            sync_dirty_size: 0,
+            ictx: null_mut(),
+            cached_gc: grid_cell::ZERO,
+            cached_active_gc: grid_cell::ZERO,
+            cached_dim: 0,
+            cached_active_dim: 0,
+            palette: colour_palette_init(),
+            last_theme: client_theme::THEME_UNKNOWN,
+            border_status_line: style_line_entry {
+                expanded: null_mut(),
+                ranges: style_ranges {
+                    tqh_first: null_mut(),
+                    tqh_last: null_mut(),
+                },
+            },
+            pipe_fd: -1,
+            pipe_pid: 0,
+            pipe_event: null_mut(),
+            pipe_offset: window_pane_offset { used: 0 },
+            screen: null_mut(),
+            base: screen_new(sx, sy, hlimit),
+            status_screen: screen_new(1, 1, 0),
+            modes: tailq_head {
+                tqh_first: null_mut(),
+                tqh_last: null_mut(),
+            },
+            searchstr: null_mut(),
+            searchregex: 0,
+            prompt: null_mut(),
+            prompt_cx: 0,
+            border_gc_set: 0,
+            border_gc: grid_cell::ZERO,
+            active_border_gc_set: 0,
+            active_border_gc: grid_cell::ZERO,
+            control_bg: -1,
+            control_fg: -1,
+            entry: tailq_entry::default(),
+            sentry: tailq_entry::default(),
+            zentry: tailq_entry::default(),
+        });
 
         // The table owns the pane until window_pane_free takes it back. A new pane has one
         // reference, that window_pane_destroy removes.
         let wp: *mut window_pane = with_state(|s| s.panes.insert(PaneId(id), wpn, 1)).as_ptr();
 
-        (*wp).fd = -1;
-
         tailq_init(&raw mut (*wp).modes);
 
         tailq_init(&raw mut (*wp).resize_queue);
 
-        (*wp).sx = sx;
-        (*wp).sy = sy;
-
-        (*wp).pipe_fd = -1;
-
-        (*wp).control_bg = -1;
-        (*wp).control_fg = -1;
-
         style_set_scrollbar_style_from_option(&raw mut (*wp).scrollbar_style, (*wp).options);
 
-        (*wp).palette = colour_palette_init();
         colour_palette_from_option(Some(&mut (*wp).palette), (*wp).options);
 
-        screen_init(&raw mut (*wp).base, sx, sy, hlimit);
         (*wp).screen = &raw mut (*wp).base;
         window_pane_default_cursor(wp);
 
-        screen_init(&raw mut (*wp).status_screen, 1, 1, 0);
         style_ranges_init(&raw mut (*wp).border_status_line.ranges);
         evtimer_set(
             &raw mut (*wp).sb_auto_timer,

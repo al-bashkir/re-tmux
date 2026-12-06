@@ -351,6 +351,48 @@ pub struct event {
     pub ev_res: c_short,
     pub ev_timeout: timeval,
 }
+impl event {
+    /// An event with every field zero, as `calloc` gives it: it is not set (`event_initialized`
+    /// is false) and not added. `event_set` sets it up. Each union is written with its largest
+    /// field, so every field byte is zero (only the padding between fields is not set).
+    pub const fn zero() -> Self {
+        Self {
+            ev_evcallback: event_callback {
+                evcb_active_next: event_callback__bindgen_ty_1 {
+                    tqe_next: std::ptr::null_mut(),
+                    tqe_prev: std::ptr::null_mut(),
+                },
+                evcb_flags: 0,
+                evcb_pri: 0,
+                evcb_closure: 0,
+                evcb_cb_union: event_callback__bindgen_ty_2 {
+                    evcb_callback: None,
+                },
+                evcb_arg: std::ptr::null_mut(),
+            },
+            ev_timeout_pos: event__bindgen_ty_1 {
+                ev_next_with_common_timeout: event__bindgen_ty_1__bindgen_ty_1 {
+                    tqe_next: std::ptr::null_mut(),
+                    tqe_prev: std::ptr::null_mut(),
+                },
+            },
+            ev_fd: 0,
+            ev_base: std::ptr::null_mut(),
+            ev_: event__bindgen_ty_2 {
+                ev_io: __BindgenUnionField::new(),
+                ev_signal: __BindgenUnionField::new(),
+                bindgen_union_field: [0; 4],
+            },
+            ev_events: 0,
+            ev_res: 0,
+            ev_timeout: timeval {
+                tv_sec: 0,
+                tv_usec: 0,
+            },
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub union event__bindgen_ty_1 {
@@ -500,6 +542,16 @@ mod tests {
     /// Adds the argument to the sum.
     extern "C-unwind" fn cb_add(_fd: c_int, _events: c_short, arg: *mut c_void) {
         FIRED.set(FIRED.get() + arg.addr());
+    }
+
+    #[test]
+    fn zero_event_is_not_initialized() {
+        let mut ev = event::zero();
+        // SAFETY: `ev` is a valid event.
+        assert_eq!(unsafe { event_initialized(&raw mut ev) }, 0);
+        assert_eq!(ev.ev_evcallback.evcb_flags, 0);
+        assert_eq!(ev.ev_fd, 0);
+        assert!(ev.ev_base.is_null());
     }
 
     /// Only this test uses the global base of libevent and the loop.
