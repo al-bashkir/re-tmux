@@ -174,6 +174,22 @@ impl Drop for BorrowGuard<'_> {
     }
 }
 
+/// Start a `with` or `with_mut` scope on a borrow counter (-1 while a `with_mut` is active, else
+/// the number of active `with`). Panic on a nested call that would give two references to one
+/// object. The guard ends the scope on drop.
+fn scope_guard(borrows: &Cell<isize>, mutable: bool) -> BorrowGuard<'_> {
+    let n = borrows.get();
+    if mutable {
+        assert_eq!(n, 0, "with_mut: table already borrowed");
+    } else {
+        assert!(n >= 0, "with: table borrowed by with_mut");
+    }
+    let delta = if mutable { -1 } else { 1 };
+    borrows.set(n + delta);
+    SCOPES.set(SCOPES.get() + 1);
+    BorrowGuard { borrows, delta }
+}
+
 impl<K: Ord + Copy, T> Table<K, T> {
     pub const fn new() -> Self {
         Self {
@@ -184,19 +200,7 @@ impl<K: Ord + Copy, T> Table<K, T> {
 
     /// Panic if a `with_mut` is active (`with`) or any scope is (`with_mut`).
     fn borrow_guard(&self, mutable: bool) -> BorrowGuard<'_> {
-        let n = self.borrows.get();
-        if mutable {
-            assert_eq!(n, 0, "with_mut: table already borrowed");
-        } else {
-            assert!(n >= 0, "with: table borrowed by with_mut");
-        }
-        let delta = if mutable { -1 } else { 1 };
-        self.borrows.set(n + delta);
-        SCOPES.set(SCOPES.get() + 1);
-        BorrowGuard {
-            borrows: &self.borrows,
-            delta,
-        }
+        scope_guard(&self.borrows, mutable)
     }
 
     /// Add a live entry that owns the object, with `refs` references. The pointer that old code
@@ -583,6 +587,8 @@ pub struct ServerState {
     /// Session groups by name, in `strcmp` order. A group is freed as soon as it is removed, and
     /// its name never changes.
     session_groups: RefCell<BTreeMap<Rc<str>, NonNull<session_group>>>,
+    /// The scope counter of the session groups (see `with_session_group`).
+    session_groups_borrows: Cell<isize>,
     /// The event sinks. Use `events_add_sink`, `events_remove_sink` and `events_fire`.
     pub events: EventSinks,
     /// The names of the events that have a hook sink, in the order the sinks were added. The
@@ -615,6 +621,7 @@ impl ServerState {
             next_winlink: Cell::new(0),
             session_names: RefCell::new(BTreeMap::new()),
             session_groups: RefCell::new(BTreeMap::new()),
+            session_groups_borrows: Cell::new(0),
             events: EventSinks::new(),
             hook_events: RefCell::new(Vec::new()),
             acl: RefCell::new(BTreeMap::new()),
@@ -1125,6 +1132,49 @@ pub fn remove_session_group(name: &str) -> Option<Box<session_group>> {
 /// The session group with this name.
 pub fn find_session_group(name: &str) -> Option<NonNull<session_group>> {
     with_state(|st| st.session_groups.borrow().get(name).copied())
+}
+
+/// Run `f` on the session group with this name. Inside `f`, call no other server code: copy out
+/// what you need first. Every build panics on a `with_session_group_mut` while `f` runs, and the
+/// scope counts like the scope of a table (a fire or a `Held` drop inside it panics). While `f`
+/// runs, no code may write the group through a raw pointer: that is the duty of the caller, no
+/// check sees it.
+pub fn with_session_group<R>(name: &str, f: impl FnOnce(&session_group) -> R) -> Option<R> {
+    with_state(|st| {
+        let _guard = scope_guard(&st.session_groups_borrows, false);
+        let p = find_session_group(name)?;
+        // SAFETY: the map holds only pointers of `Box::into_raw` from `insert_session_group`
+        // and the entry is there, so the group is valid until `remove_session_group`. The guard
+        // rejects a `with_session_group_mut` while this shared borrow lives.
+        Some(f(unsafe { p.as_ref() }))
+    })
+}
+
+/// Run `f` on the session group with this name, with a mutable reference. The same rules as
+/// `with_session_group`; every build panics on a `with_session_group` or `with_session_group_mut`
+/// while `f` runs.
+pub fn with_session_group_mut<R>(name: &str, f: impl FnOnce(&mut session_group) -> R) -> Option<R> {
+    with_state(|st| {
+        let _guard = scope_guard(&st.session_groups_borrows, true);
+        let mut p = find_session_group(name)?;
+        // SAFETY: as in `with_session_group`. The guard rejects any other `with_session_group`
+        // or `with_session_group_mut` while this borrow lives, so safe code cannot make a second
+        // reference to the group.
+        Some(f(unsafe { p.as_mut() }))
+    })
+}
+
+/// The name of the session group that has this session, if any.
+pub fn session_group_name_of(s: SessionId) -> Option<Rc<str>> {
+    with_state(|st| {
+        st.session_groups
+            .borrow()
+            .iter()
+            // SAFETY: the map holds only valid groups (see `with_session_group`), and nothing
+            // changes the map while this walk runs.
+            .find(|(_, p)| unsafe { p.as_ref() }.sessions.contains(&s))
+            .map(|(name, _)| Rc::clone(name))
+    })
 }
 
 /// All session groups in name order. A cursor like `all_sessions`.

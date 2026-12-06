@@ -64,7 +64,7 @@ pub unsafe fn server_redraw_session_group(s: *mut session) {
         if sg.is_null() {
             server_redraw_session(s);
         } else {
-            for s in tailq_foreach(&raw mut (*sg).sessions) {
+            for s in session_group_sessions(sg) {
                 server_redraw_session(s.as_ptr());
             }
         }
@@ -87,7 +87,7 @@ pub unsafe fn server_status_session_group(s: *mut session) {
         if sg.is_null() {
             server_status_session(s);
         } else {
-            for s in tailq_foreach(&raw mut (*sg).sessions) {
+            for s in session_group_sessions(sg) {
                 server_status_session(s.as_ptr());
             }
         }
@@ -263,11 +263,11 @@ pub unsafe fn server_renumber_session(s: *mut session) {
         if options_get_number_((*s).options_ptr(), "renumber-windows") != 0 {
             let sg = session_group_contains(s);
             if !sg.is_null() {
-                for s in tailq_foreach(&raw mut (*sg).sessions) {
-                    session_renumber_windows(s.as_ptr());
+                for s in session_group_sessions(sg) {
+                    session_renumber_windows(session_id_of(s.as_ptr()));
                 }
             } else {
-                session_renumber_windows(s);
+                session_renumber_windows(session_id_of(s));
             }
         }
     }
@@ -334,8 +334,8 @@ pub unsafe fn server_link_window(
             }
         }
 
-        if MARKED_PANE.wl == srcwl {
-            MARKED_PANE.wl = dstwl;
+        if marked_wl() == srcwl {
+            set_marked_wl(dstwl);
         }
         if selectflag {
             session_select(dst, (*dstwl).idx);
@@ -472,7 +472,7 @@ pub unsafe fn server_destroy_session_group(sess: *mut session) {
             server_destroy_session(sess);
             session_destroy(sess, 1, c!("server_destroy_session_group"));
         } else {
-            for s in tailq_foreach(&raw mut (*sg).sessions).map(NonNull::as_ptr) {
+            for s in session_group_sessions(sg).map(NonNull::as_ptr) {
                 server_destroy_session(s);
                 session_destroy(s, 1, c!("server_destroy_session_group"));
             }

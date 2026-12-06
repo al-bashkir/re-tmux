@@ -49,6 +49,25 @@ pub fn set_current_time(t: time_t) {
     CURRENT_TIME.set(t);
 }
 
+/// The winlink of the marked pane, or null. The accessors copy a field by value: no reference to
+/// the static is ever made, as `cmd_find` keeps a raw pointer to it.
+pub fn marked_wl() -> *mut winlink {
+    // SAFETY: the server is single-threaded, and the read copies a pointer by value.
+    unsafe { MARKED_PANE.wl }
+}
+
+/// Set the winlink of the marked pane (see `marked_wl`).
+pub fn set_marked_wl(wl: *mut winlink) {
+    // SAFETY: the server is single-threaded, and the write stores a pointer by value.
+    unsafe { MARKED_PANE.wl = wl };
+}
+
+/// The marked pane, or null (see `marked_wl`).
+pub fn marked_wp() -> *mut window_pane {
+    // SAFETY: the server is single-threaded, and the read copies a pointer by value.
+    unsafe { MARKED_PANE.wp }
+}
+
 pub unsafe fn server_set_marked(s: *mut session, wl: *mut winlink, wp: *mut window_pane) {
     unsafe {
         cmd_find_clear_state(&raw mut MARKED_PANE, cmd_find_flags::empty());

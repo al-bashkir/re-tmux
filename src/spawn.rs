@@ -260,7 +260,7 @@ pub unsafe fn spawn_window(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut 
             events_fire_winlink("window-linked", (*sc).wl);
         }
 
-        session_group_synchronize_from(s);
+        session_group_synchronize_from(session_id_of(s));
         (*sc).wl
     }
 }

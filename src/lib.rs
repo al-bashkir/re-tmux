@@ -1810,11 +1810,26 @@ bitflags::bitflags! {
 }
 const ENVIRON_HIDDEN: environ_flags = environ_flags::ENVIRON_HIDDEN;
 
-/// Client session.
-#[repr(C)]
+/// A group of sessions that share their windows. The sessions are in the order that they joined
+/// (the order of every list and format of the group). The name never changes.
 struct session_group {
     name: Cow<'static, str>,
-    sessions: tailq_head<session>,
+    sessions: Vec<SessionId>,
+}
+
+impl session_group {
+    /// The number of sessions in the group.
+    fn count(&self) -> u32 {
+        self.sessions.len() as u32
+    }
+
+    /// The number of clients that are attached to the sessions of the group.
+    fn attached_count(&self) -> u32 {
+        self.sessions
+            .iter()
+            .map(|&s| with_state(|st| st.sessions.with_any(s, |s| s.attached)).unwrap_or(0))
+            .sum()
+    }
 }
 
 const SESSION_ALERTED: i32 = 0x1;
@@ -1852,10 +1867,7 @@ struct session {
     tio: Option<Box<termios>>,
 
     environ: *mut Environ,
-
-    gentry: tailq_entry<session>,
 }
-impl_tailq_entry!(session, gentry, tailq_entry<session>);
 
 impl session {
     /// The options of the session, or null after `session_free` took them (adapter for the old

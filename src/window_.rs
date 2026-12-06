@@ -283,6 +283,55 @@ pub fn winlink_has_alert(wl: WinlinkId) -> bool {
     }) == Some(true)
 }
 
+/// The flags of a winlink (none if it is gone).
+pub fn winlink_flags_of(wl: WinlinkId) -> winlink_flags {
+    with_state(|st| st.winlinks.with(wl, |x| x.flags)).unwrap_or(winlink_flags::empty())
+}
+
+/// Change the flags of a winlink with `f`.
+pub fn winlink_update_flags(wl: WinlinkId, f: impl FnOnce(&mut winlink_flags)) {
+    with_state(|st| st.winlinks.with_mut(wl, |x| f(&mut x.flags)));
+}
+
+/// Put a winlink at the bottom of the stack of the last windows of a session (the order that
+/// the old stack had when a session group makes a new one).
+pub fn winlink_stack_append_id(s: SessionId, wl: WinlinkId) {
+    with_state(|st| st.sessions.with_mut_any(s, |s| s.lastw.push(wl)));
+    winlink_update_flags(wl, |f| *f |= winlink_flags::WINLINK_VISITED);
+}
+
+/// The number of winlinks of a session.
+pub fn session_winlink_count(s: SessionId) -> u32 {
+    with_state(|st| st.sessions.with_any(s, |s| s.windows.len() as u32)).unwrap_or(0)
+}
+
+/// The first winlink of a session, in index order, that shows a window.
+pub fn session_winlink_for_window(s: SessionId, w: WindowId) -> Option<WinlinkId> {
+    with_state(|st| {
+        st.sessions.with_any(s, |s| {
+            index_find(&s.windows, |wl| {
+                wl.window_ref.as_ref().map(Held::id) == Some(w)
+            })
+        })
+    })
+    .flatten()
+}
+
+/// Remove a winlink from an index that the caller owns (a local one that `RbIndex::take` gave)
+/// and free it. The steps are the steps of `winlink_remove`: the window reference first, so the
+/// last reference fires "window-closed" while the winlink is in the index.
+pub fn winlink_remove_from(index: &mut winlinks, wl: WinlinkId) {
+    let Some(idx) = winlink_idx(wl) else {
+        return;
+    };
+
+    winlink_drop_window(wl);
+    if index.get(&idx) == Some(wl) {
+        index.remove(&idx);
+    }
+    winlink_free(wl);
+}
+
 /// Remove a winlink from the index of a session and free it (the steps of `winlink_remove`).
 pub fn session_winlink_remove(s: SessionId, wl: WinlinkId) {
     let Some(idx) = with_state(|st| st.winlinks.with(wl, |x| x.idx)) else {
@@ -1715,7 +1764,7 @@ pub unsafe fn window_lost_pane(w: *mut window, wp: *mut window_pane) {
     unsafe {
         log_debug!("{}: @{} pane %%{}", "window_lost_pane", (*w).id, (*wp).id);
 
-        if wp == MARKED_PANE.wp {
+        if wp == marked_wp() {
             server_clear_marked();
         }
         if wp == (*w).modal_last {
@@ -1954,7 +2003,7 @@ pub unsafe fn window_printable_flags(wl: *mut winlink, escape: i32) -> *const u8
             FLAGS[pos] = b'-';
             pos += 1;
         }
-        if server_check_marked() && wl == MARKED_PANE.wl {
+        if server_check_marked() && wl == marked_wl() {
             FLAGS[pos] = b'M';
             pos += 1;
         }
@@ -3958,7 +4007,6 @@ mod tests {
             attached: 0,
             tio: None,
             environ: null_mut(),
-            gentry: tailq_entry::default(),
         }))
         .as_ptr()
     }
@@ -4004,7 +4052,7 @@ mod tests {
             assert_eq!((*wl).idx, 2);
             assert_eq!((*session_winlink_first(s)).idx, 0);
             assert_eq!((*session_winlink_last(s)).idx, 4);
-            assert!(!session_winlinks_empty(s));
+            assert_eq!(session_winlink_count(SessionId((*s).id)), 5);
             // The two that winlink_add made last have no window yet.
             assert_eq!(
                 winlink_find_by_window(&raw mut (*s).windows, window_find_by_id(920))
@@ -4048,7 +4096,7 @@ mod tests {
                 winlink_remove(&raw mut (*s).windows, wl);
             }
             assert_eq!(seen, [0, 1, 2, 3]);
-            assert!(session_winlinks_empty(s));
+            assert_eq!(session_winlink_count(SessionId((*s).id)), 0);
             // The window has only the reference of the test: the winlinks gave theirs back.
             assert_eq!(window_references(WindowId(922)), 1);
         }
@@ -4161,7 +4209,7 @@ mod tests {
 
             // The event had the winlink in the index, and the payload held a second reference.
             assert_eq!(AT_CLOSE.with_borrow_mut(std::mem::take), [(1, 2)]);
-            assert!(session_winlinks_empty(s));
+            assert_eq!(session_winlink_count(SessionId((*s).id)), 0);
             assert!(with_state(|st| st.winlinks.get(id)).is_none());
             // The last reference destroyed the window.
             assert!(with_state(|st| st.windows.get(WindowId(925))).is_none());
@@ -4372,5 +4420,43 @@ mod tests {
             assert_eq!((*s).lastw, [(*b).id]);
             assert!(!(*a).flags.intersects(winlink_flags::WINLINK_VISITED));
         }
+    }
+
+    /// A group lists its sessions in the order that they joined, a session is in one group, the
+    /// walk survives the removal of the current session, and the last removal drops the group.
+    #[test]
+    fn a_session_group_keeps_the_order_of_joining_and_ends_with_its_last_session() {
+        // A group stores IDs only: the sessions need not be in the table.
+        let ids = [SessionId(30), SessionId(10), SessionId(20)];
+        let sg = session_group_new("test-group-order");
+        assert_eq!(session_group_new("test-group-order"), sg);
+        for &s in &ids {
+            session_group_add_id("test-group-order", s);
+        }
+        // A session in a group is not added to a second one.
+        session_group_new("test-group-other");
+        session_group_add_id("test-group-other", ids[0]);
+        assert_eq!(
+            session_group_session_ids("test-group-order").collect::<Vec<_>>(),
+            ids
+        );
+        assert!(find_session_group("test-group-other").is_some());
+        assert_eq!(
+            session_group_of(ids[1]).as_deref(),
+            Some("test-group-order")
+        );
+        // SAFETY: `sg` is the group that was made above.
+        assert_eq!(unsafe { session_group_count(sg) }, 3);
+
+        let mut seen = Vec::new();
+        for s in session_group_session_ids("test-group-order") {
+            seen.push(s);
+            session_group_remove(s);
+        }
+        assert_eq!(seen, ids);
+        assert!(find_session_group("test-group-order").is_none());
+        // The other group never had a session: it stays until someone removes it.
+        drop(remove_session_group("test-group-other"));
+        assert_eq!(session_group_of(ids[0]), None);
     }
 }

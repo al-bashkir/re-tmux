@@ -350,7 +350,7 @@ unsafe fn cmd_new_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
                     }
                 }
                 session_group_add(sg, s);
-                session_group_synchronize_to(s);
+                session_group_synchronize_to(session_id_of(s));
                 session_select(s, (*session_winlink_first(s)).idx);
             }
             events_fire_session("session-created", session_id_of(s));

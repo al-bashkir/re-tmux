@@ -439,7 +439,7 @@ unsafe fn window_tree_build(
                     !sg.is_null()
                 })
                 && ((sg == current && s != (*data).fs.s)
-                    || (sg != current && s != tailq_first(&raw mut (*sg).sessions)))
+                    || (sg != current && s != session_group_first(sg)))
             {
                 continue;
             }
@@ -1296,7 +1296,7 @@ unsafe fn window_tree_swap(
         } else if (*cur_session).curw == other_winlink {
             session_set_current(cur_session, cur_winlink);
         }
-        session_group_synchronize_from(cur_session);
+        session_group_synchronize_from(session_id_of(cur_session));
         server_redraw_session_group(cur_session);
         recalculate_sizes();
 

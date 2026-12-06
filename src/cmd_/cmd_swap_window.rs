@@ -60,8 +60,8 @@ unsafe fn cmd_swap_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
 
         winlink_swap_windows(wl_dst, wl_src);
 
-        if MARKED_PANE.wl == wl_src {
-            MARKED_PANE.wl = wl_dst;
+        if marked_wl() == wl_src {
+            set_marked_wl(wl_dst);
         }
         if args_has(args, 'd') {
             session_select(dst, (*wl_dst).idx);
@@ -69,10 +69,10 @@ unsafe fn cmd_swap_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
                 session_select(src, (*wl_src).idx);
             }
         }
-        session_group_synchronize_from(src);
+        session_group_synchronize_from(session_id_of(src));
         server_redraw_session_group(src);
         if src != dst {
-            session_group_synchronize_from(dst);
+            session_group_synchronize_from(session_id_of(dst));
             server_redraw_session_group(dst);
         }
         recalculate_sizes();

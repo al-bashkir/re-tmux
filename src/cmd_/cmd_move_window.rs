@@ -72,7 +72,7 @@ unsafe fn cmd_move_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
                 return cmd_retval::CMD_RETURN_ERROR;
             }
 
-            session_renumber_windows(target.s);
+            session_renumber_windows(session_id_of(target.s));
             recalculate_sizes();
             server_status_session(target.s);
 
@@ -120,7 +120,7 @@ unsafe fn cmd_move_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
         // session already has the correct winlink id to us, either
         // automatically or specified by -s.
         if !sflag && options_get_number___::<i64>(&*(*src).options_ptr(), "renumber-windows") != 0 {
-            session_renumber_windows(src);
+            session_renumber_windows(session_id_of(src));
         }
 
         recalculate_sizes();

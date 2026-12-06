@@ -1177,7 +1177,7 @@ pub unsafe fn format_cb_session_group_list(ft: *mut format_tree) -> format_table
             fatalx("out of memory");
         }
 
-        for loop_ in tailq_foreach(&raw mut (*sg).sessions).map(NonNull::as_ptr) {
+        for loop_ in session_group_sessions(sg).map(NonNull::as_ptr) {
             if EVBUFFER_LENGTH(buffer) > 0 {
                 evbuffer_add(buffer, c!(",").cast(), 1);
             }
@@ -1219,7 +1219,7 @@ pub unsafe fn format_cb_session_group_attached_list(ft: *mut format_tree) -> for
                 continue;
             }
 
-            for session_loop in tailq_foreach(&raw mut (*sg).sessions).map(NonNull::as_ptr) {
+            for session_loop in session_group_sessions(sg).map(NonNull::as_ptr) {
                 if session_loop == client_session {
                     if EVBUFFER_LENGTH(buffer) > 0 {
                         evbuffer_add(buffer, c!(",").cast(), 1);
@@ -2596,7 +2596,7 @@ pub unsafe fn format_cb_pane_left(ft: *mut format_tree) -> format_table_type {
 pub unsafe fn format_cb_pane_marked(ft: *mut format_tree) -> format_table_type {
     unsafe {
         if !(*ft).wp.is_null() {
-            if server_check_marked() && MARKED_PANE.wp == (*ft).wp {
+            if server_check_marked() && marked_wp() == (*ft).wp {
                 return "1".into();
             }
             return "0".into();
@@ -3357,7 +3357,7 @@ pub unsafe fn format_cb_window_linked_sessions(ft: *mut format_tree) -> format_t
         let mut n: u32 = 0;
 
         for sg in all_session_groups().map(NonNull::as_ptr) {
-            let s = tailq_first(&raw mut (*sg).sessions);
+            let s = session_group_first(sg);
             if winlink_find_by_window(&raw mut (*s).windows, w).is_some() {
                 n += 1;
             }
@@ -3378,7 +3378,7 @@ pub unsafe fn format_cb_window_linked_sessions(ft: *mut format_tree) -> format_t
 pub unsafe fn format_cb_window_marked_flag(ft: *mut format_tree) -> format_table_type {
     unsafe {
         if !(*ft).wl.is_null() {
-            if server_check_marked() && MARKED_PANE.wl == (*ft).wl {
+            if server_check_marked() && marked_wl() == (*ft).wl {
                 return "1".into();
             }
             return "0".into();

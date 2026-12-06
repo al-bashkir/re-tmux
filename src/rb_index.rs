@@ -74,6 +74,10 @@ impl<K, V> RbIndex<K, V> {
         self.len
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the callers read the size with the winlink count")
+    )]
     pub fn is_empty(&self) -> bool {
         self.root.is_none()
     }

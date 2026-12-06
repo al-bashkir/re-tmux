@@ -56,7 +56,7 @@ unsafe fn cmd_kill_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
             NonNull::new(session_group_contains(s)).filter(|_| args_has(args, 'g'))
         {
             // The iterator has the next session before the current one is destroyed.
-            for sloop in tailq_foreach(&raw mut (*sg.as_ptr()).sessions).map(NonNull::as_ptr) {
+            for sloop in session_group_sessions(sg.as_ptr()).map(NonNull::as_ptr) {
                 server_destroy_session(sloop);
                 session_destroy(sloop, 1, c!("cmd_kill_session_exec"));
             }

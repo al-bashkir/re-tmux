@@ -412,13 +412,6 @@ impl OwnedOptions {
     }
 
     /// The set of options.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the rewritten code of the objects reads options with it"
-        )
-    )]
     pub fn get(&self) -> &options {
         // SAFETY: the set is valid and owned by this value (see the type).
         unsafe { self.ptr.as_ref() }
