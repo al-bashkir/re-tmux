@@ -1015,6 +1015,12 @@ fn start_dir(
     if saved.is_empty() {
         return (home.to_vec(), None);
     }
+    // Linux gives "<dir> (deleted)" for a removed cwd (tmux 3.8 shows it too); the directory may
+    // have been made again since.
+    let saved = match saved.strip_suffix(b" (deleted)") {
+        Some(dir) if !is_dir(saved) => dir,
+        _ => saved,
+    };
     if saved.starts_with(b"/") && is_dir(saved) {
         return (saved.to_vec(), None);
     }
@@ -1869,6 +1875,27 @@ mod tests {
         // Bytes that are not UTF-8 are a name like another.
         let odd = |d: &[u8]| matches!(d, b"/" | b"/\xff");
         assert_eq!(nearest_dir(b"/\xff/\xfe", odd), Some(b"/\xff".to_vec()));
+    }
+
+    #[test]
+    fn a_directory_that_linux_marks_deleted() {
+        // Linux names the cwd of a shell whose directory was removed "<dir> (deleted)".
+        let is_dir = |d: &[u8]| matches!(d, b"/" | b"/a" | b"/a/build" | b"/a/x (deleted)");
+        // Removed and made again (rm -rf build; mkdir build): the new one, no note.
+        assert_eq!(
+            start_dir(b"/a/build (deleted)", b"/h", is_dir),
+            (b"/a/build".to_vec(), None)
+        );
+        // Removed for good: the parent, and the note names the directory without the mark.
+        assert_eq!(
+            start_dir(b"/a/gone (deleted)", b"/h", is_dir),
+            (b"/a".to_vec(), Some(gone_note(b"/a/gone", b"/a")))
+        );
+        // A directory whose real name ends so is kept.
+        assert_eq!(
+            start_dir(b"/a/x (deleted)", b"/h", is_dir),
+            (b"/a/x (deleted)".to_vec(), None)
+        );
     }
 
     #[test]
