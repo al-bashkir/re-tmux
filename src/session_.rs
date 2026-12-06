@@ -54,41 +54,60 @@ impl session {
         tio: *mut termios,
     ) -> Box<Self> {
         unsafe {
-            let mut s: Box<session> = Box::new(zeroed());
-            s.flags = 0;
+            let (id, name): (u32, Cow<'static, str>) = if let Some(name) = name {
+                (
+                    NEXT_SESSION_ID.fetch_add(1, atomic::Ordering::Relaxed),
+                    name.to_string().into(),
+                )
+            } else {
+                loop {
+                    let id = NEXT_SESSION_ID.fetch_add(1, atomic::Ordering::Relaxed);
+                    let name: Cow<'static, str> = if !prefix.is_null() {
+                        format!("{}-{}", _s(prefix), id).into()
+                    } else {
+                        format!("{id}").into()
+                    };
 
-            s.cwd = xstrdup(cwd).as_ptr();
+                    if find_session_by_name(&name).is_none() {
+                        break (id, name);
+                    }
+                }
+            };
 
+            let zero_time = timeval {
+                tv_sec: 0,
+                tv_usec: 0,
+            };
+            let mut s = Box::new(session {
+                id,
+                name,
+                cwd: xstrdup(cwd).as_ptr(),
+                creation_time: zero_time,
+                last_attached_time: zero_time,
+                activity_time: zero_time,
+                last_activity_time: zero_time,
+                lock_timer: Timer::new(),
+                curw: null_mut(),
+                // The list heads point to themselves, so they are set after the session has its
+                // place.
+                lastw: tailq_head {
+                    tqh_first: null_mut(),
+                    tqh_last: null_mut(),
+                },
+                windows: rb_head::rb_init(),
+                statusat: 0,
+                statuslines: 0,
+                options: oo,
+                flags: 0,
+                attached: 0,
+                tio: (!tio.is_null()).then(|| Box::new(*tio)),
+                environ: env,
+                gentry: tailq_entry::default(),
+            });
             tailq_init(&raw mut s.lastw);
-            rb_init(&raw mut s.windows);
-
-            s.environ = env;
-            s.options = oo;
 
             status_update_cache(s.as_mut());
 
-            s.tio = null_mut();
-            if !tio.is_null() {
-                s.tio = Box::leak(Box::new(*tio)) as *mut termios;
-            }
-
-            if let Some(name) = name {
-                s.name = name.to_string().into();
-                s.id = NEXT_SESSION_ID.fetch_add(1, atomic::Ordering::Relaxed);
-            } else {
-                loop {
-                    s.id = NEXT_SESSION_ID.fetch_add(1, atomic::Ordering::Relaxed);
-                    s.name = if !prefix.is_null() {
-                        format!("{}-{}", _s(prefix), s.id).into()
-                    } else {
-                        format!("{}", s.id).into()
-                    };
-
-                    if find_session_by_name(&s.name).is_none() {
-                        break;
-                    }
-                }
-            }
             log_debug!("new session {} ${}", s.name, s.id);
 
             let Some(creation_time) = now() else {
@@ -212,7 +231,7 @@ pub unsafe fn session_destroy(s: *mut session, notify: i32, from: *const u8) {
             events_fire_session("session-closed", s);
         }
 
-        free_((*s).tio);
+        drop((*s).tio.take());
 
         (*s).lock_timer.del();
 

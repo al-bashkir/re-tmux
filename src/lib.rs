@@ -1792,7 +1792,7 @@ struct session {
 
     attached: u32,
 
-    tio: *mut termios,
+    tio: Option<Box<termios>>,
 
     environ: *mut Environ,
 

@@ -40,6 +40,21 @@ pub fn winlink_cmp(wl1: &winlink, wl2: &winlink) -> cmp::Ordering {
     wl1.idx.cmp(&wl2.idx)
 }
 
+impl winlink {
+    /// A winlink with an index and no session or window, in no list and in no tree.
+    fn new(idx: i32) -> Self {
+        Self {
+            idx,
+            session: null_mut(),
+            window: null_mut(),
+            flags: winlink_flags::empty(),
+            entry: rb_entry::default(),
+            wentry: tailq_entry::default(),
+            sentry: tailq_entry::default(),
+        }
+    }
+}
+
 pub unsafe fn winlink_find_by_window(
     wwl: *mut winlinks,
     w: *mut window,
@@ -60,8 +75,7 @@ pub unsafe fn winlink_find_by_index(wwl: *mut winlinks, idx: i32) -> *mut winlin
             fatalx("bad index");
         }
 
-        let mut wl: winlink = std::mem::zeroed();
-        wl.idx = idx;
+        let mut wl = winlink::new(idx);
 
         rb_find(wwl, &raw mut wl)
     }
@@ -116,8 +130,8 @@ pub unsafe fn winlink_add(wwl: *mut winlinks, mut idx: i32) -> *mut winlink {
             return null_mut();
         }
 
-        let wl: *mut winlink = xcalloc_::<winlink>(1).as_ptr();
-        (*wl).idx = idx;
+        // winlink_remove frees it with `Box::from_raw`.
+        let wl: *mut winlink = Box::into_raw(Box::new(winlink::new(idx)));
         rb_insert(wwl, wl);
 
         wl
@@ -146,7 +160,8 @@ pub unsafe fn winlink_remove(wwl: *mut winlinks, wl: *mut winlink) {
         }
 
         rb_remove(wwl, wl);
-        free(wl as _);
+        // SAFETY: winlink_add made `wl` with `Box::into_raw` and nothing frees it but this.
+        drop(Box::from_raw(wl));
     }
 }
 
