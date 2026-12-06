@@ -182,8 +182,7 @@ fn buffer_ptr(pb: Option<&paste_buffer>) -> *mut paste_buffer {
 fn paste_fire_event(name: &str, pbname: &str) {
     let mut ep = event_payload_create();
     event_payload_set_string(&mut ep, "paste_buffer", pbname.as_bytes());
-    // SAFETY: the payload has no references.
-    unsafe { events_fire(name, ep) };
+    events_fire(name, ep);
 }
 
 // The functions that take a `*mut paste_buffer` or a `NonNull<paste_buffer>` are adapters for
@@ -686,7 +685,8 @@ mod tests {
 
     fn watch() {
         for name in ["paste-buffer-deleted", "paste-buffer-changed"] {
-            events_add_sink(name, cb_log, null_mut());
+            // SAFETY: the callback does not read its data, which is null.
+            unsafe { events_add_sink(name, cb_log, null_mut()) };
         }
     }
 

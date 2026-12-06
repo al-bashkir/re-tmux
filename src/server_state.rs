@@ -12,6 +12,7 @@ use std::ops::ControlFlow;
 use std::ptr::NonNull;
 use std::rc::Rc;
 
+use crate::events::EventSinks;
 use crate::hyperlinks_::HyperlinkStore;
 #[cfg(feature = "sixel")]
 use crate::image_::ImageStore;
@@ -58,10 +59,6 @@ pub struct LayoutCellId(pub u64);
 pub struct KeyTableId(pub u32);
 
 /// Internal ID of an event sink, from a counter that never repeats.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used when the event sinks have IDs")
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EventsSinkId(pub u64);
 
@@ -583,6 +580,11 @@ pub struct ServerState {
     /// Session groups by name, in `strcmp` order. A group is freed as soon as it is removed, and
     /// its name never changes.
     session_groups: RefCell<BTreeMap<Rc<str>, NonNull<session_group>>>,
+    /// The event sinks. Use `events_add_sink`, `events_remove_sink` and `events_fire`.
+    pub events: EventSinks,
+    /// The names of the events that have a hook sink, in the order the sinks were added. The
+    /// sink of a name is added once.
+    pub hook_events: RefCell<Vec<String>>,
     /// The paste buffers. Use `with_paste` and `with_paste_mut`.
     paste: RefCell<PasteStore>,
     /// The hyperlinks of all screens. Use `with_hyperlinks` and `with_hyperlinks_mut`.
@@ -601,6 +603,8 @@ impl ServerState {
             clients: Table::new(),
             session_names: RefCell::new(BTreeMap::new()),
             session_groups: RefCell::new(BTreeMap::new()),
+            events: EventSinks::new(),
+            hook_events: RefCell::new(Vec::new()),
             paste: RefCell::new(PasteStore::new()),
             hyperlinks: RefCell::new(HyperlinkStore::new()),
             #[cfg(feature = "sixel")]

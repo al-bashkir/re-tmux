@@ -12,8 +12,6 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use std::cell::RefCell;
-
 use crate::options_::*;
 use crate::*;
 
@@ -23,7 +21,7 @@ pub struct hooks_monitor {
     oo: *mut options,
 
     set: *mut monitor_set,
-    sink: *mut events_sink,
+    sink: Option<EventsSinkId>,
     fs: cmd_find_state,
 
     type_: monitor_type,
@@ -39,11 +37,6 @@ struct hooks_data<'a> {
     oo: *mut options,
     client: *mut client,
     expand: bool,
-}
-
-// The names of the events that have a hook sink: the sink of a name is added once.
-thread_local! {
-    static HOOKS_EVENTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Insert one hook command list.
@@ -234,13 +227,14 @@ pub fn hooks_add_event(name: &str) {
         return;
     }
 
-    events_add_sink(name, hooks_event_cb, null_mut());
-    HOOKS_EVENTS.with_borrow_mut(|names| names.push(name.to_string()));
+    // SAFETY: the callback does not read its data, which is null.
+    unsafe { events_add_sink(name, hooks_event_cb, null_mut()) };
+    with_state(|st| st.hook_events.borrow_mut().push(name.to_string()));
 }
 
 /// Return if a hook event sink exists.
 pub fn hooks_is_event(name: &str) -> bool {
-    HOOKS_EVENTS.with_borrow(|names| names.iter().any(|n| n == name))
+    with_state(|st| st.hook_events.borrow().iter().any(|n| n == name))
 }
 
 /// Return if an event name can be fired through the hooks path.
@@ -284,7 +278,9 @@ pub unsafe fn hooks_run(item: *mut cmdq_item, name: &str) {
 /// Free a hook monitor.
 pub unsafe fn hooks_monitor_free(hm: *mut hooks_monitor) {
     unsafe {
-        events_remove_sink((*hm).sink);
+        if let Some(sink) = (*hm).sink {
+            events_remove_sink(sink);
+        }
         monitor_destroy((*hm).set);
         drop(Box::from_raw(hm));
     }
@@ -406,7 +402,7 @@ pub unsafe fn hooks_monitor_add(
         let hm = Box::into_raw(Box::new(hooks_monitor {
             oo,
             set: null_mut(),
-            sink: null_mut(),
+            sink: None,
             fs: zeroed(),
             type_,
             id,
@@ -414,7 +410,8 @@ pub unsafe fn hooks_monitor_add(
         }));
         cmd_find_copy_state(&raw mut (*hm).fs, fs);
         (*hm).set = monitor_create_session(s, hooks_monitor_cb, hm.cast());
-        (*hm).sink = events_add_sink(name, hooks_monitor_hook_cb, hm.cast());
+        // SAFETY: the monitor lives until hooks_monitor_free removes the sink and then frees it.
+        (*hm).sink = Some(events_add_sink(name, hooks_monitor_hook_cb, hm.cast()));
         options_set_monitor_data(o, hm);
         monitor_add(
             (*hm).set,

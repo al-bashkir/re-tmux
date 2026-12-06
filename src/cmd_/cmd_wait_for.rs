@@ -46,7 +46,7 @@ pub struct wait_item {
 /// filter is true.
 struct wait_event_item {
     item: *mut cmdq_item,
-    sink: *mut events_sink,
+    sink: Option<EventsSinkId>,
     name: String,
     filter: Option<CString>,
     verbose: bool,
@@ -234,7 +234,9 @@ unsafe fn cmd_wait_for_event_cb(_name: &str, ep: &event_payload, item_data: *mut
 /// Free a waiter for an event: it is already out of the list.
 unsafe fn cmd_wait_for_event_free(wei: *mut wait_event_item) {
     unsafe {
-        events_remove_sink((*wei).sink);
+        if let Some(sink) = (*wei).sink {
+            events_remove_sink(sink);
+        }
         drop(Box::from_raw(wei));
     }
 }
@@ -268,7 +270,7 @@ unsafe fn cmd_wait_for_event(item: *mut cmdq_item, name: *const u8, args: *mut a
 
         let wei = Box::into_raw(Box::new(wait_event_item {
             item,
-            sink: null_mut(),
+            sink: None,
             name: name.to_string(),
             filter: if filter.is_null() {
                 None
@@ -277,7 +279,8 @@ unsafe fn cmd_wait_for_event(item: *mut cmdq_item, name: *const u8, args: *mut a
             },
             verbose: args_has(args, 'v'),
         }));
-        (*wei).sink = events_add_sink(&name, cmd_wait_for_event_cb, wei.cast());
+        // SAFETY: the waiter lives until cmd_wait_for_event_free removes the sink and then frees it.
+        (*wei).sink = Some(events_add_sink(&name, cmd_wait_for_event_cb, wei.cast()));
         WAIT_EVENT_ITEMS.with_borrow_mut(|items| items.push(NonNull::new_unchecked(wei)));
     }
     cmd_retval::CMD_RETURN_WAIT

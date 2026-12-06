@@ -448,8 +448,7 @@ pub fn window_add_ref_id(id: WindowId, from: impl std::fmt::Display) {
 pub fn window_remove_ref_id(id: WindowId, from: impl std::fmt::Display) {
     // One reference means that the entry exists.
     if window_references(id) == 1 {
-        // SAFETY: the sinks keep the contract of events_fire.
-        unsafe { events_fire_window("window-closed", id) };
+        events_fire_window("window-closed", id);
     }
 
     let Some(refs) = with_state(|s| s.windows.remove_ref(id)) else {
@@ -3387,6 +3386,13 @@ mod tests {
         data as usize as u32
     }
 
+    /// Add a sink whose data is a number: the callbacks of these tests do not read it as a
+    /// pointer.
+    fn add_sink(name: &str, cb: events_cb, data: *mut c_void) -> EventsSinkId {
+        // SAFETY: see above.
+        unsafe { events_add_sink(name, cb, data) }
+    }
+
     /// A window with no panes and no session, in the table with `refs` references.
     fn new_window(id: u32, refs: u32) {
         // SAFETY: all zero bytes are a valid window.
@@ -3407,10 +3413,9 @@ mod tests {
     #[test]
     fn window_closed_fires_at_the_last_reference_before_the_count_goes_down() {
         new_window(900, 1);
-        let sink = events_add_sink("window-closed", cb_seen, 900 as *mut c_void);
+        let sink = add_sink("window-closed", cb_seen, 900 as *mut c_void);
         window_remove_ref_id(WindowId(900), "test");
-        // SAFETY: the sink is valid and no event is dispatched.
-        unsafe { events_remove_sink(sink) };
+        events_remove_sink(sink);
         // The payload of the event holds a second reference: the count is 2 while the sink runs,
         // so the last reference of the caller is not removed yet.
         assert_eq!(
@@ -3425,15 +3430,14 @@ mod tests {
     #[test]
     fn window_with_more_references_is_not_closed_or_destroyed() {
         new_window(901, 2);
-        let sink = events_add_sink("window-closed", cb_seen, 901 as *mut c_void);
+        let sink = add_sink("window-closed", cb_seen, 901 as *mut c_void);
         window_remove_ref_id(WindowId(901), "test");
         assert!(SEEN.with_borrow(std::vec::Vec::is_empty));
         assert_eq!(window_references(WindowId(901)), 1);
         assert!(with_state(|s| s.windows.find(WindowId(901))).is_some());
         // The last one fires the event and destroys the window.
         window_remove_ref_id(WindowId(901), "test");
-        // SAFETY: the sink is valid and no event is dispatched.
-        unsafe { events_remove_sink(sink) };
+        events_remove_sink(sink);
         assert_eq!(
             SEEN.with_borrow_mut(std::mem::take),
             ["window-closed refs=2"]
@@ -3472,7 +3476,7 @@ mod tests {
         for id in [910, 911, 912] {
             new_window(id, 0);
         }
-        let sink = events_add_sink("window-closed", cb_closed, null_mut());
+        let sink = add_sink("window-closed", cb_closed, null_mut());
         let mut ep = event_payload_create();
         // The items are set in the wrong order on purpose, and the target first.
         event_payload_set_target_id(&mut ep, -1, None, Some(WindowId(912)), None);
@@ -3482,8 +3486,7 @@ mod tests {
             assert_eq!(window_references(WindowId(id)), 1);
         }
         drop(ep);
-        // SAFETY: the sink is valid and no event is dispatched.
-        unsafe { events_remove_sink(sink) };
+        events_remove_sink(sink);
         assert_eq!(CLOSED.with_borrow_mut(std::mem::take), [910, 911, 912]);
         for id in [910, 911, 912] {
             assert!(with_state(|s| s.windows.get(WindowId(id))).is_none());
@@ -3495,10 +3498,8 @@ mod tests {
     fn events_fire_inside_a_scope_panics() {
         new_window(903, 1);
         with_state(|s| {
-            s.windows.with(WindowId(903), |_| {
-                // SAFETY: the payload has no references.
-                unsafe { events_fire("x", event_payload_create()) };
-            })
+            s.windows
+                .with(WindowId(903), |_| events_fire("x", event_payload_create()))
         });
     }
 

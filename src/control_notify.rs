@@ -314,6 +314,7 @@ pub fn control_build_events() {
     ];
 
     for (name, cb) in EVENTS {
-        events_add_sink(name, cb, null_mut());
+        // SAFETY: the callbacks do not read their data, which is null.
+        unsafe { events_add_sink(name, cb, null_mut()) };
     }
 }
