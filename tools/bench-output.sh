@@ -1,8 +1,12 @@
 #!/bin/sh
 # usage: sh tools/bench-output.sh ROUNDS NAME=BIN...
 # Speed test for the output path: server CPU milliseconds (utime + stime) to
-# show an input in a pane. Six inputs are made in a temp dir. Each input runs
-# with no client attached (INPUT) and with one attached client (INPUT+client).
+# show an input in a pane. Seven inputs are made in a temp dir. Six are output
+# of a program in a pane (plain, utf8, colour, sgr, alt, region). The seventh,
+# layout, is a command file for source-file: a window with 8 panes, then 3000
+# cycles of 6 commands that change the layout, resize the window and zoom a
+# pane (about 0.5-1 s of server CPU). Each input runs with no client attached
+# (INPUT) and with one attached client (INPUT+client).
 # The client's terminal is a pane of the tmux binary BENCH_HOST (default: tmux
 # in PATH) on its own socket; its speed changes the result, so compare only
 # runs with the same host. BENCH_HOST= (empty) skips the client inputs.
@@ -46,6 +50,17 @@ awk 'BEGIN { for (i = 0; i < 300000; i++)
 	printf "\033[3%dm%06d \033[1mbold\033[0m e u xx \033[48;5;%dmbg\033[0m some plain text here\n", i % 8, i, i % 256 }' > "$D/sgr"
 { printf '\033[?1049h'; seq 1 3000000; } > "$D/alt"
 { printf '\033[1;20r'; seq 1 3000000; } > "$D/region"
+awk 'BEGIN {
+	for (i = 0; i < 7; i++) { print "split-window -d \"sleep 1000\""; print "select-layout tiled" }
+	for (i = 0; i < 3000; i++) {
+		print "select-layout tiled"
+		print "resize-window -x 100 -y 30"
+		print "select-layout main-vertical"
+		print "resize-window -x 160 -y 50"
+		print "resize-pane -Z"
+		print "resize-pane -Z"
+	}
+}' > "$D/layout"
 
 ticks() { sed 's/.*) //' /proc/$1/stat | awk '{print $12 + $13}'; }
 
@@ -68,10 +83,18 @@ bench_one() {
 			sleep 0.05
 		done
 	fi
-	for f in plain utf8 colour sgr alt region; do
+	for f in plain utf8 colour sgr alt region layout; do
 		t0=$(ticks $P)
-		$T new-window "cat $D/$f; $T wait-for -S w; sleep 1000"
-		$T wait-for w || exit 1
+		if [ $f = layout ]; then
+			# The commands act on the current window, the new one.
+			$T new-window "sleep 1000" || exit 1
+			err=$($T source-file "$D/layout" 2>&1)
+			[ -z "$err" ] || { echo "bench-output: layout of $1 failed: $err" >&2; exit 1; }
+			[ "$($T list-panes | wc -l)" -eq 8 ] || { echo "bench-output: layout of $1 has not 8 panes" >&2; exit 1; }
+		else
+			$T new-window "cat $D/$f; $T wait-for -S w; sleep 1000"
+			$T wait-for w || exit 1
+		fi
 		a=$(ticks $P); sleep 0.3; b=$(ticks $P)
 		while [ "$a" != "$b" ]; do a=$b; sleep 0.3; b=$(ticks $P); done
 		[ -n "$t0" ] && [ -n "$b" ] || { echo "bench-output: server of $1 is gone" >&2; exit 1; }
@@ -99,7 +122,7 @@ while [ $i -lt $N ]; do
 	i=$((i + 1))
 done
 nm=$(echo $MODES | wc -w)
-[ "$(wc -l < "$D/results")" -eq $((N * $# * 6 * nm)) ] || { echo "bench-output: missing results" >&2; exit 1; }
+[ "$(wc -l < "$D/results")" -eq $((N * $# * 7 * nm)) ] || { echo "bench-output: missing results" >&2; exit 1; }
 
 # Median per NAME and INPUT (mean of the two middle values for an even count).
 sort -k1,1 -k2,2 -k3,3n "$D/results" | awk '
