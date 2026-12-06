@@ -29,6 +29,9 @@ touches it (see "How to change code").
 - `tools/` has the gate tools: `regress-suite.sh` (the whole regress suite in
   a clean environment) and `bench-output.sh` (server CPU time for output).
   `release-notes.sh` prints the `CHANGELOG.md` section of a release tag.
+  `regress-limit.sh` runs one regress script with a time limit for
+  `regress/Makefile` (the Coverage job): a script that hangs gets a snapshot of
+  its processes in the log. `regress-limit-test.sh` checks it.
 - `docs/retmux-vs-tmux-report.html` compares retmux with tmux 3.8.
 - Releases: the release skill (`.claude/skills/release/SKILL.md`) tags `vX.Y.Z`
   on `main`, and `.github/workflows/release.yml` publishes the release.
