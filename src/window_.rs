@@ -3845,6 +3845,28 @@ pub unsafe fn window_z_panes(w: *mut window) -> PaneWalk {
     })
 }
 
+/// The panes of a window in z order, the bottom pane first, read from the list of the window with
+/// no table lookup (adapter for the loop of `window_visible_ranges`, which runs for each cell of
+/// output). The walk reads the list again at each step, by position.
+///
+/// # Safety
+/// `w` points to a live or closed window while the walk runs, and the body of the loop changes no
+/// list of panes of `w` (the walk does not have the next pane before the body runs, as
+/// `window_z_panes` does).
+pub unsafe fn window_z_panes_bottom_up(
+    w: *const window,
+) -> impl Iterator<Item = NonNull<window_pane>> {
+    // SAFETY: the caller gives a valid window.
+    let mut i = unsafe { (*w).z_index.len() };
+    std::iter::from_fn(move || {
+        i = i.checked_sub(1)?;
+        // SAFETY: the caller gives a valid window. The reference to the list lives for this read
+        // only, and `get` checks the position.
+        let list: &Vec<PaneItem> = unsafe { &(*w).z_index };
+        list.get(i).map(|item| item.ptr)
+    })
+}
+
 /// The panes of a window in the stack of the last panes, the last used pane first (adapter for the
 /// old loops over `w.last_panes`).
 ///
@@ -5413,6 +5435,7 @@ mod tests {
             assert_eq!(ptrs(window_panes(w).rev()), [p[2], p[1], p[0]]);
             assert_eq!(ptrs(window_z_panes(w)), [p[2], p[0], p[1]]);
             assert_eq!(ptrs(window_z_panes(w).rev()), [p[1], p[0], p[2]]);
+            assert_eq!(ptrs(window_z_panes_bottom_up(w)), [p[1], p[0], p[2]]);
             assert_eq!(ptrs(window_last_panes(w)), [p[1], p[0]]);
             assert_eq!(window_pane_first(w), p[0]);
             assert_eq!(window_pane_last(w), p[2]);
