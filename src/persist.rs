@@ -41,10 +41,14 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use crate::options_::options_get_number___;
+use crate::options_::{
+    options_create, options_get_number___, options_get_only, options_get_user,
+    options_remove_or_default,
+};
 use crate::persist_state::{
-    PersistState, SETTLE_MS, SavedAgent, SavedPane, SavedSession, SavedWindow, TEXT_MS, encode,
-    program_listed, save_due, state_key,
+    PersistState, SETTLE_MS, SavedAgent, SavedPane, SavedSession, SavedWindow, TEXT_MS,
+    agent_command, decode, encode, program_command, program_listed, replay_filter, save_due,
+    state_key, template_command, valid_agent_id,
 };
 use crate::*;
 
@@ -974,6 +978,516 @@ pub fn persist_init() {
     persist_arm();
 }
 
+// The restore at server start.
+
+/// The nearest directory that exists, from `dir` up to `/`. None for a path that is not absolute
+/// and when not even `/` is a directory.
+fn nearest_dir(dir: &[u8], is_dir: impl Fn(&[u8]) -> bool) -> Option<Vec<u8>> {
+    if !dir.starts_with(b"/") {
+        return None;
+    }
+    let mut path = dir;
+    loop {
+        let end = path.iter().rposition(|&b| b != b'/').map_or(0, |i| i + 1);
+        let trimmed = if end == 0 { b"/" } else { &path[..end] };
+        if is_dir(trimmed) {
+            return Some(trimmed.to_vec());
+        }
+        if trimmed == b"/" {
+            return None;
+        }
+        path = &trimmed[..trimmed.iter().rposition(|&b| b == b'/')?];
+    }
+}
+
+/// The line that tells why a pane did not start in its saved directory.
+fn gone_note(saved: &[u8], started: &[u8]) -> Vec<u8> {
+    [b"retmux: ", saved, b" is gone, started in ", started].concat()
+}
+
+/// Where a pane starts: its saved directory, or the nearest parent that exists (`home` if none),
+/// and then the line that says so. A pane with no saved directory starts in `home`.
+fn start_dir(
+    saved: &[u8],
+    home: &[u8],
+    is_dir: impl Fn(&[u8]) -> bool,
+) -> (Vec<u8>, Option<Vec<u8>>) {
+    if saved.is_empty() {
+        return (home.to_vec(), None);
+    }
+    if saved.starts_with(b"/") && is_dir(saved) {
+        return (saved.to_vec(), None);
+    }
+    let dir = nearest_dir(saved, is_dir).unwrap_or_else(|| home.to_vec());
+    let note = gone_note(saved, &dir);
+    (dir, Some(note))
+}
+
+/// The bytes that are fed into a new pane as its output: the line about a directory that is gone,
+/// then the saved screen text, each newline as a carriage return and a newline, then a reset of
+/// the colours and a new line, so that the prompt of the shell comes under the old text. Only text
+/// and colours pass (`replay_filter`). No line and no text give nothing.
+fn replay_text(note: Option<&[u8]>, text: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut put = |bytes: &[u8]| {
+        for &b in &replay_filter(bytes) {
+            if b == b'\n' {
+                out.push(b'\r');
+            }
+            out.push(b);
+        }
+    };
+    if let Some(note) = note {
+        put(note);
+        put(b"\n");
+    }
+    put(text);
+    if !out.is_empty() {
+        out.extend_from_slice(b"\x1b[0m\r\n");
+    }
+    out
+}
+
+/// The line that starts again what a pane ran, or None for a shell. An agent (with
+/// `@persist-agents` on) comes first: `@persist-NAME-command` with its `{id}`, else the command of
+/// the table. Then a program that `programs` lists: `@persist-NAME-command`, else its saved
+/// argv. `command_option` gives the value of `@persist-NAME-command`.
+fn restore_line(
+    pane: &SavedPane,
+    has_session_vim: bool,
+    programs: &[u8],
+    agents_on: bool,
+    command_option: impl Fn(&[u8]) -> Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    if let Some(agent) = pane.agent.as_ref().filter(|_| agents_on) {
+        return match command_option(&agent.name) {
+            Some(template) => {
+                valid_agent_id(&agent.id).then(|| template_command(&template, Some(&agent.id)))
+            }
+            None => agent_command(&agent.name, &agent.id),
+        };
+    }
+    let argv = pane.program.as_ref()?;
+    let name = argv.first()?.rsplit(|&b| b == b'/').next()?;
+    if !program_listed(programs, name) {
+        return None;
+    }
+    Some(match command_option(name) {
+        Some(template) => template_command(&template, None),
+        None => program_command(argv, has_session_vim),
+    })
+}
+
+/// What the restore reads once, before it makes a pane.
+struct Restore<'a> {
+    oo: &'a options,
+    programs: Vec<u8>,
+    agents_on: bool,
+    /// The text files that the state names (the new panes get the IDs that later saves write
+    /// `N.txt` for, so every file is read before the first pane is made). Empty with
+    /// `@persist-text` off.
+    texts: BTreeMap<Vec<u8>, Vec<u8>>,
+    home: Vec<u8>,
+}
+
+/// A pane that the restore made, and what goes into it.
+struct Made<'a> {
+    wp: *mut window_pane,
+    saved: &'a SavedPane,
+    cwd: Vec<u8>,
+    note: Option<Vec<u8>>,
+}
+
+impl Restore<'_> {
+    fn start_dir(&self, saved: &[u8]) -> (Vec<u8>, Option<Vec<u8>>) {
+        start_dir(saved, &self.home, |dir| {
+            Path::new(OsStr::from_bytes(dir)).is_dir()
+        })
+    }
+
+    /// The value of `@persist-NAME-command` (None if it is not set or empty).
+    fn command_option(&self, name: &[u8]) -> Option<Vec<u8>> {
+        let name = std::str::from_utf8(name).ok()?;
+        options_get_user(self.oo, &format!("@persist-{name}-command"))
+            .filter(|v| !v.is_empty())
+            .map(<[u8]>::to_vec)
+    }
+
+    /// The line that starts the program or the agent of a pane again.
+    fn line(&self, pane: &SavedPane, cwd: &[u8]) -> Option<Vec<u8>> {
+        let vim = Path::new(OsStr::from_bytes(cwd)).join("Session.vim");
+        restore_line(pane, vim.exists(), &self.programs, self.agents_on, |name| {
+            self.command_option(name)
+        })
+    }
+}
+
+/// The text file names that the state names.
+fn text_names(state: &PersistState) -> impl Iterator<Item = &Vec<u8>> {
+    state
+        .sessions
+        .iter()
+        .flat_map(|s| &s.windows)
+        .flat_map(|w| &w.panes)
+        .filter_map(|p| p.text.as_ref())
+}
+
+/// A C string from bytes; a name with a NUL byte (only a file that was edited by hand has one)
+/// is `fallback`.
+fn c_string(bytes: &[u8], fallback: &'static CStr) -> CString {
+    CString::new(bytes).unwrap_or_else(|_| fallback.to_owned())
+}
+
+/// Type `line` and Enter into a pane, as `send-keys -l` and `send-keys Enter` do.
+unsafe fn type_line(wp: *mut window_pane, line: &[u8]) {
+    // SAFETY: the caller gives a valid pane with its event.
+    unsafe {
+        if (*wp).fd == -1 || (*wp).flags.intersects(window_pane_flags::PANE_INPUTOFF) {
+            return;
+        }
+        let mut bytes = line.to_vec();
+        bytes.push(b'\r');
+        bufferevent_write((*wp).event, bytes.as_ptr().cast(), bytes.len());
+    }
+}
+
+/// Put the saved text into the new panes as their output, set the window as it was saved, and
+/// start the programs again.
+unsafe fn restore_panes(r: &Restore, w: *mut window, sw: &SavedWindow, made: &[Made]) {
+    // SAFETY: the window and its panes are valid, and the server runs this in one callback: no
+    // output of a pane is read before it returns.
+    unsafe {
+        let mut cause: *mut u8 = null_mut();
+        let layout = c_string(&sw.layout, c"");
+        let applied = made.len() == sw.panes.len()
+            && !sw.layout.is_empty()
+            && layout_parse(w, layout.as_ptr().cast(), &raw mut cause) == 0;
+        if !applied {
+            let why = if made.len() != sw.panes.len() {
+                "not every pane was made".to_string()
+            } else if cause.is_null() {
+                "no layout".to_string()
+            } else {
+                _s(cause).to_string()
+            };
+            log_debug!(
+                "persist: window {} layout not applied ({why}), tiled",
+                _s((*w).name)
+            );
+            let tiled = layout_set_lookup(c!("tiled"));
+            layout_set_select(w, tiled.max(0) as u32);
+        }
+        free_(cause);
+
+        if let Some(m) = made.get(sw.active_pane as usize) {
+            window_set_active_pane(w, m.wp, 0);
+        }
+        for m in made {
+            let text = m
+                .saved
+                .text
+                .as_ref()
+                .and_then(|name| r.texts.get(name))
+                .map_or(&[][..], Vec::as_slice);
+            let bytes = replay_text(m.note.as_deref(), text);
+            input_parse_buffer(m.wp, bytes.as_ptr(), bytes.len());
+            if let Some(line) = r.line(m.saved, &m.cwd) {
+                type_line(m.wp, &line);
+            }
+        }
+        if sw.zoomed && !(*w).active.is_null() {
+            window_zoom((*w).active);
+        }
+    }
+}
+
+/// Make the window and the panes of `sw` in session `s`. False if the window was not made.
+unsafe fn restore_window(r: &Restore, s: *mut session, sw: &SavedWindow) -> bool {
+    // SAFETY: `s` is a valid session. The contexts and the C strings that they point to live
+    // until the calls return, and the new window and panes are valid after them.
+    unsafe {
+        let Some(first) = sw.panes.first() else {
+            return false;
+        };
+        let Ok(idx) = i32::try_from(sw.index) else {
+            return false;
+        };
+        let (cwd, note) = r.start_dir(&first.cwd);
+        let cwd_c = c_string(&cwd, c"/");
+        let name = CString::new(sw.name.as_slice())
+            .ok()
+            .filter(|n| !n.is_empty());
+        let mut cause: *mut u8 = null_mut();
+
+        let mut sc: spawn_context = zeroed();
+        sc.s = s;
+        sc.idx = idx;
+        sc.cwd = cwd_c.as_ptr().cast();
+        sc.name = name.as_ref().map_or(null(), |n| n.as_ptr().cast());
+        sc.flags = spawn_flags::SPAWN_DETACHED;
+        let wl = spawn_window(&raw mut sc, &raw mut cause);
+        if wl.is_null() {
+            log_debug!(
+                "persist: window {} of {} not made: {}",
+                sw.index,
+                (*s).name,
+                _s(cause)
+            );
+            free_(cause);
+            return false;
+        }
+        let w = (*wl).window;
+        // A name given to the window turned automatic-rename off for it: only a window that the
+        // user named stays so.
+        if name.is_some() && sw.auto_rename {
+            let o = options_get_only((*w).options, "automatic-rename");
+            if !o.is_null() {
+                let _ = options_remove_or_default(o, None);
+            }
+        }
+        if let Ok(root) = layout_json_parse(&sw.layout) {
+            resize_window(w, root.sx, root.sy, -1, -1);
+        }
+
+        let mut made = vec![Made {
+            wp: tailq_first(&raw mut (*w).panes),
+            saved: first,
+            cwd,
+            note,
+        }];
+        for saved in &sw.panes[1..] {
+            // Split the last pane, the longer way: the saved layout is set on the panes later.
+            let last = tailq_last(&raw mut (*w).panes);
+            let flags = spawn_flags::SPAWN_DETACHED | spawn_flags::SPAWN_NONOTIFY;
+            let type_ = if (*last).sx > 2 * (*last).sy {
+                layout_type::LAYOUT_LEFTRIGHT
+            } else {
+                layout_type::LAYOUT_TOPBOTTOM
+            };
+            let lc = layout_split_pane(last, type_, -1, flags);
+            if lc.is_null() {
+                log_debug!(
+                    "persist: no space for pane {} of window {}",
+                    saved.index,
+                    sw.index
+                );
+                break;
+            }
+            let (cwd, note) = r.start_dir(&saved.cwd);
+            let cwd_c = c_string(&cwd, c"/");
+            let mut sc: spawn_context = zeroed();
+            sc.s = s;
+            sc.wl = wl;
+            sc.wp0 = last;
+            sc.lc = lc;
+            sc.idx = -1;
+            sc.cwd = cwd_c.as_ptr().cast();
+            sc.flags = flags;
+            let wp = spawn_pane(&raw mut sc, &raw mut cause);
+            if wp.is_null() {
+                // spawn_pane has torn the half-made pane down.
+                log_debug!(
+                    "persist: pane {} of window {} not made: {}",
+                    saved.index,
+                    sw.index,
+                    _s(cause)
+                );
+                free_(cause);
+                break;
+            }
+            made.push(Made {
+                wp,
+                saved,
+                cwd,
+                note,
+            });
+        }
+        restore_panes(r, w, sw, &made);
+        true
+    }
+}
+
+/// Make session `ss`. None if its name is not usable, it exists already or no window was made.
+unsafe fn restore_session(r: &Restore, ss: &SavedSession) -> Option<SessionId> {
+    // SAFETY: the session is made here and valid until session_destroy; the winlinks are found in
+    // its own tree.
+    unsafe {
+        let name = std::str::from_utf8(&ss.name).ok().filter(|n| !n.is_empty());
+        let Some(name) = name else {
+            log_debug!("persist: a session has no usable name, not restored");
+            return None;
+        };
+        if !session_find(name).is_null() {
+            log_debug!("persist: session {name} exists already, not restored");
+            return None;
+        }
+        let first_dir = ss
+            .windows
+            .first()
+            .and_then(|w| w.panes.first())
+            .map_or_else(|| r.home.clone(), |p| r.start_dir(&p.cwd).0);
+        let cwd = c_string(&first_dir, c"/");
+        let oo = options_create(GLOBAL_S_OPTIONS);
+        let env = environ_create().as_ptr();
+        let s = session_create(null(), Some(name), cwd.as_ptr().cast(), env, oo, null_mut());
+
+        let made = ss
+            .windows
+            .iter()
+            .filter(|sw| restore_window(r, s, sw))
+            .count();
+        if made == 0 {
+            log_debug!("persist: session {name} has no window that can be made, not restored");
+            // session_destroy does nothing for a session that has no current window, and the
+            // session would stay in the table: remove it here.
+            close_session(SessionId((*s).id), &(*s).name);
+            free_((*s).cwd);
+            session_remove_ref(s, c!("persist_restore"));
+            return None;
+        }
+
+        if let Ok(active) = i32::try_from(ss.active) {
+            session_select(s, active);
+        }
+        // The stack of last windows has the saved last window and nothing else (the selects
+        // above have put the windows that were current while the session was made on it).
+        while let Some(wl) = NonNull::new(tailq_first(&raw mut (*s).lastw)) {
+            winlink_stack_remove(&raw mut (*s).lastw, wl.as_ptr());
+        }
+        if let Some(last) = ss.last.and_then(|l| i32::try_from(l).ok()) {
+            let wl = winlink_find_by_index(&raw mut (*s).windows, last);
+            if wl != (*s).curw {
+                winlink_stack_push(&raw mut (*s).lastw, wl);
+            }
+        }
+        events_fire_session("session-created", s);
+        HAD_SESSION.store(true, Ordering::Relaxed);
+        Some(SessionId((*s).id))
+    }
+}
+
+/// The sessions that the restore made, in saved order, and the name of the saved last one.
+#[derive(Default)]
+struct Restored {
+    last_name: Vec<u8>,
+    sessions: Vec<(Vec<u8>, SessionId)>,
+}
+
+thread_local! {
+    static RESTORED: RefCell<Restored> = RefCell::new(Restored::default());
+}
+
+/// Build the saved sessions again. Called once, when the configuration is read and before the
+/// command of the first client runs. Only with `@persist` on and a `state.json` that decodes: a
+/// file that does not decode is moved to `state.json.bad` and nothing is restored.
+pub fn persist_restore() {
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if DONE.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: the global session options live for the whole run.
+    let oo = unsafe { &*GLOBAL_S_OPTIONS };
+    if !flag_option(oo, "@persist", false) {
+        return;
+    }
+    let Some(dir) = persist_dir() else { return };
+    let file = dir.join("state.json");
+    let bytes = match std::fs::read(&file) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            log_debug!("persist: cannot read {}: {e}", file.display());
+            return;
+        }
+    };
+    let state = match decode(&bytes) {
+        Ok(state) => state,
+        Err(e) => {
+            let bad = dir.join("state.json.bad");
+            match std::fs::rename(&file, &bad) {
+                Ok(()) => {
+                    log_debug!(
+                        "persist: state.json does not decode ({e}), moved to state.json.bad"
+                    );
+                }
+                Err(moved) => log_debug!(
+                    "persist: state.json does not decode ({e}), and not moved to state.json.bad: {moved}"
+                ),
+            }
+            return;
+        }
+    };
+
+    let text_dir = dir.join("text");
+    let texts = if flag_option(oo, "@persist-text", true) {
+        text_names(&state)
+            .filter(|name| text_file_name(name))
+            .filter_map(|name| {
+                let text = std::fs::read(text_dir.join(OsStr::from_bytes(name))).ok()?;
+                Some((name.clone(), text))
+            })
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
+    let r = Restore {
+        oo,
+        programs: text_option(oo, "@persist-programs", DEFAULT_PROGRAMS),
+        agents_on: flag_option(oo, "@persist-agents", true),
+        texts,
+        home: find_home().map_or_else(|| b"/".to_vec(), |h| h.to_bytes().to_vec()),
+    };
+    let sessions: Vec<_> = state
+        .sessions
+        .iter()
+        // SAFETY: the server runs one thread, and no session code runs while this does.
+        .filter_map(|ss| Some((ss.name.clone(), unsafe { restore_session(&r, ss) }?)))
+        .collect();
+    log_debug!(
+        "persist: restored {} of {} sessions",
+        sessions.len(),
+        state.sessions.len()
+    );
+    RESTORED.with_borrow_mut(|restored| {
+        restored.last_name = state.last_session;
+        restored.sessions = sessions;
+    });
+}
+
+/// The restored session that a bare `retmux` attaches to: the saved last session, else the one
+/// that was used most recently (the first of them when none was used). None if the restore made
+/// no session that still exists.
+#[expect(
+    dead_code,
+    reason = "a bare new-session that attaches to the restored session will call it"
+)]
+pub fn persist_restored_last() -> Option<SessionId> {
+    let alive = |id: &SessionId| with_state(|st| st.sessions.get(*id)).is_some();
+    RESTORED.with_borrow(|restored| {
+        let live: Vec<_> = restored
+            .sessions
+            .iter()
+            .filter(|(_, id)| alive(id))
+            .collect();
+        live.iter()
+            .find(|(name, _)| *name == restored.last_name)
+            .or_else(|| {
+                live.iter().min_by_key(|(_, id)| {
+                    // SAFETY: the session is in the table (it is alive).
+                    let s = with_state(|st| st.sessions.get(*id));
+                    let used = s.map_or((0, 0), |s| unsafe {
+                        (
+                            (*s.as_ptr()).last_attached_time.tv_sec,
+                            (*s.as_ptr()).last_attached_time.tv_usec,
+                        )
+                    });
+                    std::cmp::Reverse(used)
+                })
+            })
+            .map(|(_, id)| *id)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1337,5 +1851,156 @@ mod tests {
         assert!(!dir.join("snapshots/text").exists());
         let done = write_backup(&dir, &PersistState::default(), 99_999, 10, 24).unwrap();
         assert!(!done.made);
+    }
+
+    #[test]
+    fn the_nearest_directory_that_exists() {
+        let is_dir = |d: &[u8]| matches!(d, b"/" | b"/a" | b"/a/b");
+        assert_eq!(nearest_dir(b"/a/b", is_dir), Some(b"/a/b".to_vec()));
+        assert_eq!(nearest_dir(b"/a/b/c/d", is_dir), Some(b"/a/b".to_vec()));
+        assert_eq!(nearest_dir(b"/a/b/", is_dir), Some(b"/a/b".to_vec()));
+        assert_eq!(nearest_dir(b"/a//x", is_dir), Some(b"/a".to_vec()));
+        assert_eq!(nearest_dir(b"/x/y", is_dir), Some(b"/".to_vec()));
+        assert_eq!(nearest_dir(b"/", is_dir), Some(b"/".to_vec()));
+        // No directory (not even /), a relative path and no path: the caller takes HOME.
+        assert_eq!(nearest_dir(b"/a", |_| false), None);
+        assert_eq!(nearest_dir(b"a/b", is_dir), None);
+        assert_eq!(nearest_dir(b"", is_dir), None);
+        // Bytes that are not UTF-8 are a name like another.
+        let odd = |d: &[u8]| matches!(d, b"/" | b"/\xff");
+        assert_eq!(nearest_dir(b"/\xff/\xfe", odd), Some(b"/\xff".to_vec()));
+    }
+
+    #[test]
+    fn the_line_for_a_directory_that_is_gone() {
+        assert_eq!(
+            gone_note(b"/home/u/work", b"/home/u"),
+            b"retmux: /home/u/work is gone, started in /home/u".to_vec()
+        );
+    }
+
+    #[test]
+    fn the_text_that_is_replayed_into_a_pane() {
+        // Each newline is a carriage return and a newline, then colours are reset and a line is
+        // started.
+        assert_eq!(
+            replay_text(None, b"a\nb\n"),
+            b"a\r\nb\r\n\x1b[0m\r\n".to_vec()
+        );
+        // Colours stay, any other escape sequence goes.
+        assert_eq!(
+            replay_text(None, b"x\x1b[2Jy\x1b[31mred\x1b[0m\n\x1b]0;title\x07"),
+            b"xy\x1b[31mred\x1b[0m\r\n\x1b[0m\r\n".to_vec()
+        );
+        // The line about a directory comes first, and it is filtered too.
+        assert_eq!(
+            replay_text(Some(b"retmux: /a is gone, started in /"), b"t\n"),
+            b"retmux: /a is gone, started in /\r\nt\r\n\x1b[0m\r\n".to_vec()
+        );
+        assert_eq!(
+            replay_text(Some(b"retmux: /a\x1b[2J\x1b[H is gone"), b""),
+            b"retmux: /a is gone\r\n\x1b[0m\r\n".to_vec()
+        );
+        // No text and no line: nothing to replay.
+        assert_eq!(replay_text(None, b""), Vec::<u8>::new());
+        assert_eq!(replay_text(None, b"\x1b[2J"), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn where_a_pane_starts() {
+        let is_dir = |d: &[u8]| matches!(d, b"/" | b"/home/u" | b"/home/u/work");
+        let home = b"/home/u";
+        assert_eq!(
+            start_dir(b"/home/u/work", home, is_dir),
+            (b"/home/u/work".to_vec(), None)
+        );
+        assert_eq!(
+            start_dir(b"/home/u/work/x/y", home, is_dir),
+            (
+                b"/home/u/work".to_vec(),
+                Some(b"retmux: /home/u/work/x/y is gone, started in /home/u/work".to_vec())
+            )
+        );
+        // No saved directory: home, and nothing to tell. A relative path is gone: home.
+        assert_eq!(start_dir(b"", home, is_dir), (home.to_vec(), None));
+        assert_eq!(
+            start_dir(b"rel", home, is_dir),
+            (
+                home.to_vec(),
+                Some(b"retmux: rel is gone, started in /home/u".to_vec())
+            )
+        );
+        assert_eq!(
+            start_dir(b"/x", home, |_| false),
+            (
+                home.to_vec(),
+                Some(b"retmux: /x is gone, started in /home/u".to_vec())
+            )
+        );
+    }
+
+    fn pane(program: Option<&[&[u8]]>, agent: Option<(&[u8], &[u8])>) -> SavedPane {
+        SavedPane {
+            program: program.map(|argv| argv.iter().map(|w| w.to_vec()).collect()),
+            agent: agent.map(|(name, id)| SavedAgent {
+                name: name.to_vec(),
+                id: id.to_vec(),
+            }),
+            ..SavedPane::default()
+        }
+    }
+
+    #[test]
+    fn the_line_that_starts_a_pane_again() {
+        let list = b"vim nvim less";
+        let none = |_: &[u8]| None;
+        let set = |name: &[u8]| match name {
+            b"claude" => Some(b"/x/claude --resume {id}".to_vec()),
+            b"less" => Some(b"/x/less -R".to_vec()),
+            _ => None,
+        };
+        // A program of the list: its argv, quoted; nvim with Session.vim.
+        let vim = pane(Some(&[b"vim", b"a b"]), None);
+        assert_eq!(
+            restore_line(&vim, false, list, true, none),
+            Some(b"'vim' 'a b'".to_vec())
+        );
+        let nvim = pane(Some(&[b"/usr/bin/nvim", b"x"]), None);
+        assert_eq!(
+            restore_line(&nvim, true, list, true, none),
+            Some(b"'/usr/bin/nvim' -S Session.vim".to_vec())
+        );
+        // A program that is not listed, and a shell.
+        let top = pane(Some(&[b"top"]), None);
+        assert_eq!(restore_line(&top, false, list, true, none), None);
+        assert_eq!(
+            restore_line(&pane(None, None), false, list, true, none),
+            None
+        );
+        // @persist-NAME-command replaces the rule of a program, by the base name.
+        let less = pane(Some(&[b"/usr/bin/less", b"f"]), None);
+        assert_eq!(
+            restore_line(&less, false, list, true, set),
+            Some(b"/x/less -R".to_vec())
+        );
+        // An agent: the table, or @persist-NAME-command with the quoted ID.
+        let pi = pane(None, Some((b"pi", b"abc")));
+        assert_eq!(
+            restore_line(&pi, false, list, true, none),
+            Some(b"pi --session 'abc'".to_vec())
+        );
+        let claude = pane(None, Some((b"claude", b"a1-b")));
+        assert_eq!(
+            restore_line(&claude, false, list, true, set),
+            Some(b"/x/claude --resume 'a1-b'".to_vec())
+        );
+        // An ID that is not valid (the file was edited), an agent that is not in the table, and
+        // @persist-agents off: no agent line.
+        let bad = pane(None, Some((b"claude", b"a;b")));
+        assert_eq!(restore_line(&bad, false, list, true, set), None);
+        assert_eq!(restore_line(&bad, false, list, true, none), None);
+        let odd = pane(None, Some((b"nobody", b"abc")));
+        assert_eq!(restore_line(&odd, false, list, true, none), None);
+        assert_eq!(restore_line(&claude, false, list, false, set), None);
     }
 }
