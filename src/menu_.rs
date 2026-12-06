@@ -204,7 +204,7 @@ pub unsafe fn menu_free(menu: *mut menu) {
 /// Evaluate the styles of the menu again, so they follow the options.
 unsafe fn menu_reapply_styles(md: *mut menu_data) {
     unsafe {
-        let o = (*(*md).w).options;
+        let o = (*(*md).w).options_ptr();
         let mut s = null_mut();
         let mut wl = null_mut();
         let mut wp = null_mut();
@@ -676,7 +676,7 @@ pub unsafe fn menu_display(
         } else {
             (*fs).w
         };
-        let o = (*w).options;
+        let o = (*w).options_ptr();
 
         let sx = (*menu).width + 4;
         let sy = (*menu).items.len() as u32 + 2;

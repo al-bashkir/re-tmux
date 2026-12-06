@@ -35,7 +35,7 @@ unsafe fn window_set_fill_cell(w: *mut window, inside: bool, gc: *mut grid_cell)
         format_add!(ft, "is_inside", "{}", inside as i32);
         format_add!(ft, "is_outside", "{}", !inside as i32);
 
-        let value = options_get_string_((*w).options, "fill-character");
+        let value = options_get_string_((*w).options_ptr(), "fill-character");
         let expanded = format_expand(ft, value);
         format_free(ft);
 

@@ -85,17 +85,17 @@ pub(crate) fn alerts_check_session(s: &session) {
 fn alerts_enabled(w: &window, flags: window_flag) -> bool {
     unsafe {
         if flags.intersects(window_flag::BELL)
-            && options_get_number___::<i64>(&*w.options, "monitor-bell") != 0
+            && options_get_number___::<i64>(&*w.options_ptr(), "monitor-bell") != 0
         {
             return true;
         }
         if flags.intersects(window_flag::ACTIVITY)
-            && options_get_number___::<i64>(&*w.options, "monitor-activity") != 0
+            && options_get_number___::<i64>(&*w.options_ptr(), "monitor-activity") != 0
         {
             return true;
         }
         if flags.intersects(window_flag::SILENCE)
-            && options_get_number___::<i64>(&*w.options, "monitor-silence") != 0
+            && options_get_number___::<i64>(&*w.options_ptr(), "monitor-silence") != 0
         {
             return true;
         }
@@ -123,7 +123,7 @@ unsafe fn alerts_reset(w: NonNull<window>) {
         event_del(&raw mut (*w).alerts_timer);
 
         let mut tv = timeval {
-            tv_sec: options_get_number___(&*(*w).options, "monitor-silence"),
+            tv_sec: options_get_number___(&*(*w).options_ptr(), "monitor-silence"),
             tv_usec: 0,
         };
 
@@ -173,7 +173,7 @@ fn alerts_check_bell(w: &window) -> window_flag {
         if !w.flags.intersects(window_flag::BELL) {
             return window_flag::empty();
         }
-        if options_get_number___::<i64>(&*w.options, "monitor-bell") == 0 {
+        if options_get_number___::<i64>(&*w.options_ptr(), "monitor-bell") == 0 {
             return window_flag::empty();
         }
 
@@ -212,7 +212,7 @@ fn alerts_check_activity(w: &window) -> window_flag {
         if !w.flags.intersects(window_flag::ACTIVITY) {
             return window_flag::empty();
         }
-        if options_get_number___::<i64>(&*w.options, "monitor-activity") == 0 {
+        if options_get_number___::<i64>(&*w.options_ptr(), "monitor-activity") == 0 {
             return window_flag::empty();
         }
 
@@ -254,7 +254,7 @@ fn alerts_check_silence(w: &window) -> window_flag {
         if !w.flags.intersects(window_flag::SILENCE) {
             return window_flag::empty();
         }
-        if options_get_number___::<i64>(&*w.options, "monitor-silence") == 0 {
+        if options_get_number___::<i64>(&*w.options_ptr(), "monitor-silence") == 0 {
             return window_flag::empty();
         }
 

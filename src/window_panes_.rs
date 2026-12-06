@@ -495,7 +495,7 @@ unsafe fn window_panes_get_border_cell(data: *mut window_panes_modedata) -> grid
         let ft = format_create_defaults(null_mut(), null_mut(), s, (*s).curw, wp);
         style_apply(
             &raw mut gc,
-            (*(*wp).window).options,
+            (*(*wp).window).options_ptr(),
             c!("display-panes-border-style"),
             ft,
         );
@@ -784,7 +784,10 @@ unsafe fn window_panes_draw_format(
         if sx == 0 {
             return;
         }
-        let format = options_get_string_((*(*(*data).wp).window).options, "display-panes-format");
+        let format = options_get_string_(
+            (*(*(*data).wp).window).options_ptr(),
+            "display-panes-format",
+        );
         if *format == 0 {
             return;
         }
@@ -828,7 +831,7 @@ unsafe fn window_panes_draw_number(
     sy: u32,
 ) {
     unsafe {
-        let oo = (*(*(*data).wp).window).options;
+        let oo = (*(*(*data).wp).window).options_ptr();
 
         let buf = pane.to_string();
         let len = buf.len() as u32;
@@ -951,7 +954,12 @@ unsafe fn window_panes_get_number_colours(
         };
         let mut fgc = GRID_DEFAULT_CELL;
         let ft = format_create_defaults(null_mut(), null_mut(), s, wl, wp);
-        style_apply(&raw mut fgc, (*(*(*data).wp).window).options, name, ft);
+        style_apply(
+            &raw mut fgc,
+            (*(*(*data).wp).window).options_ptr(),
+            name,
+            ft,
+        );
         format_free(ft);
 
         let mut bgc = GRID_DEFAULT_CELL;
@@ -1143,7 +1151,7 @@ unsafe fn window_panes_init(
         let s = (*target).s;
 
         let delay = if !args_has(args, 'd') {
-            options_get_number___::<u32>(&*(*w).options, "display-panes-time")
+            options_get_number___::<u32>(&*(*w).options_ptr(), "display-panes-time")
         } else {
             let mut cause = null_mut();
             let delay = args_strtonum(args, b'd', 0, i64::from(u32::MAX), &raw mut cause) as u32;

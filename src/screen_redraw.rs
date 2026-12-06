@@ -327,7 +327,7 @@ unsafe fn redraw_set_context(c: *mut client) -> redraw_build_ctx {
     unsafe {
         let s = (*c).session;
         let w = (*(*s).curw).window;
-        let oo = (*w).options;
+        let oo = (*w).options_ptr();
         let (ox, oy, sx, sy) = redraw_get_window_offset(c);
 
         redraw_build_ctx {
@@ -1190,7 +1190,7 @@ unsafe fn redraw_get_default_border_style(
     unsafe {
         let c = dctx.c;
         let s = (*c).session;
-        let oo = (*dctx.scene.w).options;
+        let oo = (*dctx.scene.w).options_ptr();
 
         if !dctx.default_set {
             let ft = format_create_defaults(null_mut(), c, s, (*s).curw, null_mut());

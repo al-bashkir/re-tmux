@@ -596,7 +596,11 @@ unsafe fn window_tree_draw_session(
             return;
         }
 
-        window_tree_border_cell(&raw mut gc, (*(*(*data).wp).window).options, null_mut());
+        window_tree_border_cell(
+            &raw mut gc,
+            (*(*(*data).wp).window).options_ptr(),
+            null_mut(),
+        );
         if left {
             (*data).left = (cx + 2) as i32;
             screen_write_cursormove(ctx, (cx + 2) as i32, cy as i32, 0);
@@ -631,7 +635,7 @@ unsafe fn window_tree_draw_session(
                 continue;
             }
             let w = (*wl).window;
-            let oo = (*w).options;
+            let oo = (*w).options_ptr();
 
             let ft = format_create(
                 null_mut(),
@@ -771,7 +775,11 @@ unsafe fn window_tree_draw_window(
             return;
         }
 
-        window_tree_border_cell(&raw mut gc, (*(*(*data).wp).window).options, null_mut());
+        window_tree_border_cell(
+            &raw mut gc,
+            (*(*(*data).wp).window).options_ptr(),
+            null_mut(),
+        );
         if left {
             (*data).left = (cx + 2) as i32;
             screen_write_cursormove(ctx, (cx + 2) as i32, cy as i32, 0);
@@ -1036,7 +1044,11 @@ unsafe fn window_tree_draw_info(
                 if i == sy {
                     break;
                 }
-                window_tree_border_cell(&raw mut gc, (*(*(*data).wp).window).options, null_mut());
+                window_tree_border_cell(
+                    &raw mut gc,
+                    (*(*(*data).wp).window).options_ptr(),
+                    null_mut(),
+                );
                 screen_write_cursormove(ctx, cx as i32, (cy + i) as i32, 0);
                 screen_write_hline(ctx, sx, 0, 0, box_lines::BOX_LINES_DEFAULT, &raw const gc);
                 if sx > 14 {
@@ -1069,7 +1081,11 @@ unsafe fn window_tree_draw_info(
             }
         }
         if sx > 14 && i < sy {
-            window_tree_border_cell(&raw mut gc, (*(*(*data).wp).window).options, null_mut());
+            window_tree_border_cell(
+                &raw mut gc,
+                (*(*(*data).wp).window).options_ptr(),
+                null_mut(),
+            );
             screen_write_cursormove(ctx, (cx + 14) as i32, (cy + i) as i32, 0);
             screen_write_vline(ctx, sy - i, 0, 0, &raw const gc);
         }

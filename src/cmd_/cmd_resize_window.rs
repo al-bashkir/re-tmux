@@ -126,7 +126,7 @@ unsafe fn cmd_resize_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
         }
 
         options_set_number(
-            (*w).options,
+            (*w).options_ptr(),
             "window-size",
             window_size_option::WINDOW_SIZE_MANUAL as i64,
         );

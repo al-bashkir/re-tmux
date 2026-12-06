@@ -3505,7 +3505,7 @@ unsafe fn format_window_manual_size(
         if w.is_null() {
             return format_table_type::None;
         }
-        if options_get_number_((*w).options, "window-size")
+        if options_get_number_((*w).options_ptr(), "window-size")
             != window_size_option::WINDOW_SIZE_MANUAL as i64
         {
             return "".into();
@@ -4384,7 +4384,12 @@ fn format_find(
                 o = options_parse_get((*(*ft).wp).options, &cstr_to_str(key), &mut array_key, 0);
             }
             if o.is_null() && !(*ft).w.is_null() {
-                o = options_parse_get((*(*ft).w).options, &cstr_to_str(key), &mut array_key, 0);
+                o = options_parse_get(
+                    (*(*ft).w).options_ptr(),
+                    &cstr_to_str(key),
+                    &mut array_key,
+                    0,
+                );
             }
             if o.is_null() {
                 o = options_parse_get(GLOBAL_W_OPTIONS, &cstr_to_str(key), &mut array_key, 0);
@@ -5248,7 +5253,7 @@ unsafe fn format_add_window_neighbour(
             (wl == (*s).curw) as i32
         );
 
-        let mut o = options_first((*(*wl).window).options);
+        let mut o = options_first((*(*wl).window).options_ptr());
         while !o.is_null() {
             let oname = options_name(o);
             if oname.starts_with('@') {
@@ -5570,7 +5575,7 @@ unsafe fn format_loop_options_tree(ft: *mut format_tree, flags: &[u8]) -> *mut o
             if global {
                 GLOBAL_W_OPTIONS
             } else if !(*ft).w.is_null() {
-                (*(*ft).w).options
+                (*(*ft).w).options_ptr()
             } else {
                 null_mut()
             }

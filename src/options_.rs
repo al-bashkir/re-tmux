@@ -1463,7 +1463,7 @@ pub unsafe fn options_scope_from_name(
                     } else if wl.is_null() {
                         *cause = format_nul!("no current window");
                     } else {
-                        *oo = (*(*wl).window).options;
+                        *oo = (*(*wl).window).options_ptr();
                         scope = OPTIONS_TABLE_WINDOW;
                     }
                 }
@@ -1477,7 +1477,7 @@ pub unsafe fn options_scope_from_name(
                 } else if wl.is_null() {
                     *cause = format_nul!("no current window");
                 } else {
-                    *oo = (*(*wl).window).options;
+                    *oo = (*(*wl).window).options_ptr();
                     scope = OPTIONS_TABLE_WINDOW;
                 }
             }
@@ -1529,7 +1529,7 @@ pub unsafe fn options_scope_from_flags(
                 }
                 return OPTIONS_TABLE_NONE;
             }
-            *oo = (*(*wl).window).options;
+            *oo = (*(*wl).window).options_ptr();
             OPTIONS_TABLE_WINDOW
         } else {
             if args_has(args, 'g') {
@@ -1846,7 +1846,7 @@ pub unsafe fn options_push_changes(name: &str) {
                 if (*w).active.is_null() {
                     continue;
                 }
-                if options_get_number((*w).options, name) != 0 {
+                if options_get_number((*w).options_ptr(), name) != 0 {
                     (*(*w).active).flags |= window_pane_flags::PANE_CHANGED;
                 }
             }
@@ -1932,9 +1932,10 @@ pub unsafe fn options_push_changes(name: &str) {
         {
             for w in all_windows() {
                 (*w.as_ptr()).sb =
-                    options_get_number_((*w.as_ptr()).options, "pane-scrollbars") as i32;
+                    options_get_number_((*w.as_ptr()).options_ptr(), "pane-scrollbars") as i32;
                 (*w.as_ptr()).sb_pos =
-                    options_get_number_((*w.as_ptr()).options, "pane-scrollbars-position") as i32;
+                    options_get_number_((*w.as_ptr()).options_ptr(), "pane-scrollbars-position")
+                        as i32;
                 layout_fix_panes(w.as_ptr(), null_mut());
             }
         }

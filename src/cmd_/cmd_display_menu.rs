@@ -609,7 +609,7 @@ unsafe fn cmd_display_menu_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         let mut px: u32 = 0;
         let mut py: u32 = 0;
         let count = args_count(args);
-        let o = (*(*(*(*target).s).curw).window).options;
+        let o = (*(*(*(*target).s).curw).window).options_ptr();
 
         if args_has(args, 'C') {
             if streq_(args_get(args, b'C'), "-") {
@@ -743,7 +743,7 @@ unsafe fn cmd_display_popup_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
         let mut py = 0;
         let count = args_count(args);
         let mut env = null_mut();
-        let o = (*(*(*s).curw).window).options;
+        let o = (*(*(*s).curw).window).options_ptr();
         let modify = popup_present(tc);
         let mut cwd = null_mut();
         let mut argv = null_mut();

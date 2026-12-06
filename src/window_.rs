@@ -315,7 +315,7 @@ pub unsafe fn window_create(sx: u32, sy: u32, mut xpixel: u32, mut ypixel: u32) 
             outside_cell: grid_cell::ZERO,
             flags: window_flag::empty(),
             alerts_queued: 0,
-            options,
+            options: OwnedOptions::from_raw(options),
             winlinks: tailq_head {
                 tqh_first: null_mut(),
                 tqh_last: null_mut(),
@@ -388,12 +388,13 @@ unsafe fn window_destroy(w: *mut window) {
             event_del(&raw mut (*w).offset_timer);
         }
 
-        options_free((*w).options);
+        // The drop frees the options here, as `options_free` did.
+        drop((*w).options.take());
 
         free((*w).name as _);
         let removed = with_state(|s| s.windows.remove(WindowId((*w).id)));
         debug_assert!(removed.as_deref().is_some_and(|b| std::ptr::eq(b, w)));
-        // The drop frees the window (it has no field that needs a drop).
+        // The drop frees the window (its options are taken out above, so it frees nothing else).
         drop(removed);
     }
 }
@@ -1417,7 +1418,7 @@ pub unsafe fn window_remove_pane(w: *mut window, wp: *mut window_pane) {
 
 pub unsafe fn window_pane_at_index(w: *mut window, idx: u32) -> *mut window_pane {
     unsafe {
-        let n: u32 = options_get_number___::<u32>(&*(*w).options, "pane-base-index");
+        let n: u32 = options_get_number___::<u32>(&*(*w).options_ptr(), "pane-base-index");
 
         for (wp, n) in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes)
             .map(NonNull::as_ptr)
@@ -1470,7 +1471,7 @@ pub unsafe fn window_pane_index(wp: *mut window_pane, i: *mut u32) -> i32 {
     unsafe {
         let w = (*wp).window;
 
-        *i = options_get_number___::<u32>(&*(*w).options, "pane-base-index") as _;
+        *i = options_get_number___::<u32>(&*(*w).options_ptr(), "pane-base-index") as _;
         for wq in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
             if wp == wq {
                 return 0;
@@ -1684,7 +1685,7 @@ pub unsafe fn window_pane_create(
             id,
             active_point: 0,
             window: w,
-            options: options_create((*w).options),
+            options: options_create((*w).options_ptr()),
             layout_cell: null_mut(),
             saved_layout_cell: null_mut(),
             sx,
@@ -3050,7 +3051,7 @@ pub unsafe fn window_pane_scrollbar_start_timer(wp: *mut window_pane) {
         }
 
         let delay: u32 =
-            options_get_number___(&*(*(*wp).window).options, "pane-scrollbars-timeout");
+            options_get_number___(&*(*(*wp).window).options_ptr(), "pane-scrollbars-timeout");
         let delay = u64::from(delay);
         let tv = timeval {
             tv_sec: (delay / 1000) as _,
@@ -3328,7 +3329,7 @@ pub unsafe fn window_get_pane_lines(w: *mut window) -> pane_lines {
     unsafe {
         // The option is a choice, so the value is in range.
         pane_lines::try_from(options_get_number___::<i32>(
-            &*(*w).options,
+            &*(*w).options_ptr(),
             "pane-border-lines",
         ))
         .unwrap_or_default()
@@ -3341,7 +3342,7 @@ pub unsafe fn window_pane_get_pane_lines(wp: *mut window_pane) -> pane_lines {
         let oo = if window_pane_is_floating(wp) {
             (*wp).options
         } else {
-            (*(*wp).window).options
+            (*(*wp).window).options_ptr()
         };
         // The option is a choice, so the value is in range.
         pane_lines::try_from(options_get_number___::<i32>(&*oo, "pane-border-lines"))
@@ -3352,7 +3353,7 @@ pub unsafe fn window_pane_get_pane_lines(wp: *mut window_pane) -> pane_lines {
 /// Get the pane-border-status setting of a window, for its tiled panes.
 pub unsafe fn window_get_pane_status(w: *mut window) -> i32 {
     unsafe {
-        let status = options_get_number___(&*(*w).options, "pane-border-status");
+        let status = options_get_number___(&*(*w).options_ptr(), "pane-border-status");
         if status == pane_status::PANE_STATUS_TOP_FLOATING as i32
             || status == pane_status::PANE_STATUS_BOTTOM_FLOATING as i32
         {
@@ -3417,7 +3418,7 @@ mod tests {
         let mut b = unsafe { xcalloc_box::<window>() };
         b.id = id;
         // SAFETY: a set of options with no parent.
-        b.options = unsafe { options_create(null_mut()) };
+        b.options = unsafe { OwnedOptions::from_raw(options_create(null_mut())) };
         let w = with_state(|s| s.windows.insert(WindowId(id), b, refs)).as_ptr();
         // SAFETY: `w` is the window just made.
         unsafe {

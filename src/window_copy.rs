@@ -477,9 +477,11 @@ pub unsafe fn window_copy_common_init(wme: *mut window_mode_entry) -> *mut windo
             0,
         );
         screen_set_default_cursor(&mut (*data).screen, GLOBAL_W_OPTIONS);
-        (*data).modekeys =
-            modekey::try_from(options_get_number_((*(*wp).window).options, "mode-keys") as i32)
-                .expect("invalid modekey");
+        (*data).modekeys = modekey::try_from(options_get_number_(
+            (*(*wp).window).options_ptr(),
+            "mode-keys",
+        ) as i32)
+        .expect("invalid modekey");
 
         evtimer_set(
             &raw mut (*data).dragtimer,
@@ -1228,7 +1230,7 @@ pub unsafe fn window_copy_key_table(wme: *mut window_mode_entry) -> *const u8 {
     unsafe {
         if matches!(
             modekey::try_from(
-                options_get_number_((*(*(*wme).wp).window).options, "mode-keys") as i32
+                options_get_number_((*(*(*wme).wp).window).options_ptr(), "mode-keys") as i32
             ),
             Ok(modekey::MODEKEY_VI)
         ) {
@@ -4302,8 +4304,10 @@ pub unsafe fn window_copy_command(
         }
 
         if libc::strncmp(command, c!("search-"), 7) != 0 && !(*data).searchmark.is_null() {
-            let keys =
-                modekey::try_from(options_get_number_((*(*wp).window).options, "mode-keys") as i32);
+            let keys = modekey::try_from(options_get_number_(
+                (*(*wp).window).options_ptr(),
+                "mode-keys",
+            ) as i32);
             if clear == window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_EMACS_ONLY
                 && keys == Ok(modekey::MODEKEY_VI)
             {
@@ -5252,11 +5256,12 @@ pub unsafe fn window_copy_search(
         );
         screen_write_stop(&raw mut ctx);
 
-        let wrapflag = options_get_number_((*(*wp).window).options, "wrap-search") as i32;
+        let wrapflag = options_get_number_((*(*wp).window).options_ptr(), "wrap-search") as i32;
         let cis = window_copy_is_lowercase(str) as i32;
 
-        let keys =
-            modekey::try_from(options_get_number_((*(*wp).window).options, "mode-keys") as i32);
+        let keys = modekey::try_from(
+            options_get_number_((*(*wp).window).options_ptr(), "mode-keys") as i32,
+        );
 
         let endline = if direction != 0 {
             // Behave according to mode-keys. If it is emacs, search forward
@@ -5808,8 +5813,10 @@ pub unsafe fn window_copy_update_style(
         }
 
         if let Ok(mut cursor) = window_copy_search_mark_at(data, (*data).cx, cy) {
-            let keys =
-                modekey::try_from(options_get_number_((*(*wp).window).options, "mode-keys") as i32);
+            let keys = modekey::try_from(options_get_number_(
+                (*(*wp).window).options_ptr(),
+                "mode-keys",
+            ) as i32);
             if cursor != 0 && keys == Ok(modekey::MODEKEY_EMACS) && (*data).searchdirection != 0 {
                 if *(*data).searchmark.add(cursor as usize - 1) as u32 == mark {
                     cursor -= 1;
@@ -5899,7 +5906,7 @@ unsafe fn window_copy_line_number_mode(wme: *mut window_mode_entry) -> window_co
     unsafe {
         let wp: *mut window_pane = (*wme).wp;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let oo: *mut options = (*(*wp).window).options;
+        let oo: *mut options = (*(*wp).window).options_ptr();
 
         if (*data).line_numbers == 0 {
             return WINDOW_COPY_LINE_NUMBERS_OFF;
@@ -5941,7 +5948,7 @@ unsafe fn window_copy_line_numbers_active(wme: *mut window_mode_entry) -> bool {
 /// Does copy mode style the line with the cursor?
 unsafe fn window_copy_cursor_line_active(wme: *mut window_mode_entry) -> bool {
     unsafe {
-        let oo: *mut options = (*(*(*wme).wp).window).options;
+        let oo: *mut options = (*(*(*wme).wp).window).options_ptr();
 
         cstr_to_str(options_get_string_(oo, "copy-mode-current-line-style")) != "default"
     }
@@ -6021,7 +6028,7 @@ pub unsafe fn window_copy_set_line_numbers(wp: *mut window_pane, enabled: bool) 
 unsafe fn window_copy_set_line_numbers1(wme: *mut window_mode_entry, enabled: bool, force: bool) {
     unsafe {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let oo: *mut options = (*(*(*wme).wp).window).options;
+        let oo: *mut options = (*(*(*wme).wp).window).options_ptr();
 
         if data.is_null() {
             return;
@@ -6081,7 +6088,7 @@ pub unsafe fn window_copy_write_line(
         let wp: *mut window_pane = (*wme).wp;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let s: *mut screen = &raw mut (*data).screen;
-        let oo: *mut options = (*(*wp).window).options;
+        let oo: *mut options = (*(*wp).window).options_ptr();
         let mut gc: grid_cell = zeroed();
         let mut mgc: grid_cell = zeroed();
         let mut cgc: grid_cell = zeroed();
@@ -6618,7 +6625,7 @@ pub unsafe fn window_copy_set_selection(
         let wp: *mut window_pane = (*wme).wp;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let s: *mut screen = &raw mut (*data).screen;
-        let oo: *mut options = (*(*wp).window).options;
+        let oo: *mut options = (*(*wp).window).options_ptr();
         let mut gc: grid_cell = zeroed();
 
         window_copy_synchronize_cursor(wme, no_reset);
@@ -6745,8 +6752,9 @@ pub unsafe fn window_copy_get_selection(wme: *mut window_mode_entry, len: *mut u
         // keeping the top-left-most character, and dropping the
         // bottom-right-most, regardless of copy direction. If it is vi, also
         // keep bottom-right-most character.
-        let keys =
-            modekey::try_from(options_get_number_((*(*wp).window).options, "mode-keys") as i32);
+        let keys = modekey::try_from(
+            options_get_number_((*(*wp).window).options_ptr(), "mode-keys") as i32,
+        );
         if (*data).rectflag {
             // Need to ignore the column with the cursor in it, which for
             // rectangular copy means knowing which side the cursor is on.
@@ -7097,7 +7105,7 @@ pub unsafe fn window_copy_cursor_limit(
     allow_onemore: bool,
 ) -> u32 {
     unsafe {
-        let oo = (*(*(*wme).wp).window).options;
+        let oo = (*(*(*wme).wp).window).options_ptr();
 
         if allow_onemore || window_copy_onemore(oo) != 0 {
             return window_copy_find_length(wme, py);
@@ -7257,7 +7265,7 @@ pub unsafe fn window_copy_cursor_right(wme: *mut window_mode_entry, all: i32) {
     unsafe {
         let wp: *mut window_pane = (*wme).wp;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let oo: *mut options = (*(*wp).window).options;
+        let oo: *mut options = (*(*wp).window).options_ptr();
         let back_s: *mut screen = (*data).backing;
 
         let mut px = (*data).cx;
@@ -7302,7 +7310,7 @@ pub unsafe fn window_copy_cursor_up(wme: *mut window_mode_entry, scroll_only: i3
 
         // With vi keys the cursor stays on the same text when the view scrolls.
         if scroll_only != 0
-            && options_get_number_((*(*(*wme).wp).window).options, "mode-keys")
+            && options_get_number_((*(*(*wme).wp).window).options_ptr(), "mode-keys")
                 == modekey::MODEKEY_VI as i64
             && (*data).cy < screen_size_y(s) - 1
         {
@@ -7388,7 +7396,7 @@ pub unsafe fn window_copy_cursor_down(wme: *mut window_mode_entry, scroll_only: 
 
         // With vi keys the cursor stays on the same text when the view scrolls.
         if scroll_only != 0
-            && options_get_number_((*(*(*wme).wp).window).options, "mode-keys")
+            && options_get_number_((*(*(*wme).wp).window).options_ptr(), "mode-keys")
                 == modekey::MODEKEY_VI as i64
             && (*data).cy > 0
         {
@@ -7527,7 +7535,7 @@ pub unsafe fn window_copy_cursor_jump_to(wme: *mut window_mode_entry) {
 pub unsafe fn window_copy_cursor_jump_to_back(wme: *mut window_mode_entry) {
     unsafe {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let oo: *mut options = (*(*(*wme).wp).window).options;
+        let oo: *mut options = (*(*(*wme).wp).window).options_ptr();
         let back_s: *mut screen = (*data).backing;
 
         let mut px = (*data).cx;
@@ -7585,7 +7593,7 @@ pub unsafe fn window_copy_cursor_next_word_end_pos(
     unsafe {
         let wp: *mut window_pane = (*wme).wp;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let oo: *mut options = (*(*wp).window).options;
+        let oo: *mut options = (*(*wp).window).options_ptr();
         let back_s: *mut screen = (*data).backing;
 
         let mut px = (*data).cx;
@@ -7619,7 +7627,7 @@ pub unsafe fn window_copy_cursor_next_word_end(
     unsafe {
         let wp: *mut window_pane = (*wme).wp;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let oo: *mut options = (*(*wp).window).options;
+        let oo: *mut options = (*(*wp).window).options_ptr();
         let back_s: *mut screen = (*data).backing;
 
         let mut px = (*data).cx;
@@ -7695,7 +7703,7 @@ pub unsafe fn window_copy_cursor_previous_word(
         let back_s: *mut screen = (*data).backing;
 
         let stop_at_eol = matches!(
-            modekey::try_from(options_get_number_((*w).options, "mode-keys") as i32),
+            modekey::try_from(options_get_number_((*w).options_ptr(), "mode-keys") as i32),
             Ok(modekey::MODEKEY_EMACS)
         );
 

@@ -1643,9 +1643,21 @@ struct window {
 
     alerts_queued: i32,
 
-    options: *mut options,
+    /// Taken at the free of the window (`window_destroy`), so the order of the free stays as it is.
+    options: Option<OwnedOptions>,
 
     winlinks: tailq_head<winlink>,
+}
+
+impl window {
+    /// The options of the window, or null after `window_destroy` took them (adapter for the old
+    /// code that reads options through a raw pointer). The pointer is valid as long as the
+    /// options are in the field.
+    fn options_ptr(&self) -> *mut options {
+        self.options
+            .as_ref()
+            .map_or(null_mut(), OwnedOptions::as_ptr)
+    }
 }
 
 bitflags::bitflags! {

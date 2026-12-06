@@ -302,7 +302,7 @@ unsafe fn window_client_draw_info(
             memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
             style_apply(
                 &raw mut gc,
-                (*w).options,
+                (*w).options_ptr(),
                 c!("tree-mode-border-style"),
                 null_mut(),
             );
@@ -363,7 +363,7 @@ pub unsafe fn window_client_draw(
         memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
         style_apply(
             &raw mut gc,
-            (*w).options,
+            (*w).options_ptr(),
             c!("tree-mode-border-style"),
             null_mut(),
         );

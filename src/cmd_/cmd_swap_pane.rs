@@ -149,11 +149,11 @@ unsafe fn cmd_swap_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
             (*src_wp).layout_cell = dst_lc;
 
             (*src_wp).window = dst_w;
-            options_set_parent(&mut *(*src_wp).options, (*dst_w).options);
+            options_set_parent(&mut *(*src_wp).options, (*dst_w).options_ptr());
             (*src_wp).flags |=
                 window_pane_flags::PANE_STYLECHANGED | window_pane_flags::PANE_THEMECHANGED;
             (*dst_wp).window = src_w;
-            options_set_parent(&mut *(*dst_wp).options, (*src_w).options);
+            options_set_parent(&mut *(*dst_wp).options, (*src_w).options_ptr());
             (*dst_wp).flags |=
                 window_pane_flags::PANE_STYLECHANGED | window_pane_flags::PANE_THEMECHANGED;
 

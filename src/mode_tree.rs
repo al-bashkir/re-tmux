@@ -876,7 +876,7 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
     unsafe {
         let wp = mtd.wp;
         let s = &raw mut mtd.screen;
-        let oo = (*(*wp).window).options;
+        let oo = (*(*wp).window).options_ptr();
         let mut ctx: screen_write_ctx = zeroed();
 
         let mut gc0: grid_cell = zeroed();
@@ -1645,7 +1645,7 @@ unsafe fn mode_tree_draw_help(mtd: &mut mode_tree_data, ctx: *mut screen_write_c
         memcpy__(&raw mut box_gc, &raw const GRID_DEFAULT_CELL);
         style_apply(
             &raw mut box_gc,
-            (*(*mtd.wp).window).options,
+            (*(*mtd.wp).window).options_ptr(),
             c!("tree-mode-border-style"),
             null_mut(),
         );

@@ -240,7 +240,7 @@ pub unsafe fn spawn_window(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut 
             // The name was checked, expanded and cleaned by the command.
             if !(*sc).name.is_null() {
                 (*w).name = xstrdup((*sc).name).as_ptr();
-                options_set_number((*w).options, "automatic-rename", 0);
+                options_set_number((*w).options_ptr(), "automatic-rename", 0);
             } else {
                 (*w).name = CString::new(default_window_name(w))
                     .unwrap()

@@ -1497,8 +1497,9 @@ pub unsafe fn server_client_update_latest(c: *mut client) {
         }
         (*w).latest = c.cast();
 
-        if window_size_option::try_from(options_get_number_((*w).options, "window-size") as i32)
-            == Ok(window_size_option::WINDOW_SIZE_LATEST)
+        if window_size_option::try_from(
+            options_get_number_((*w).options_ptr(), "window-size") as i32
+        ) == Ok(window_size_option::WINDOW_SIZE_LATEST)
         {
             recalculate_size(w, 0);
         }

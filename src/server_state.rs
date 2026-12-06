@@ -1714,7 +1714,9 @@ mod tests {
     /// that frees the kind has to be checked first.
     #[test]
     fn drop_glue_of_the_owned_kinds() {
-        assert!(!std::mem::needs_drop::<window>());
+        // The options of the window: window_destroy takes them out of the field, so they are
+        // freed at the place where options_free was called.
+        assert!(std::mem::needs_drop::<window>());
         // The screens, the palette and the name: freed by their Drop, after the explicit frees.
         assert!(std::mem::needs_drop::<window_pane>());
         assert!(std::mem::needs_drop::<session>());

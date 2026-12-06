@@ -321,7 +321,7 @@ unsafe fn layout_set_main_heights(w: *mut window, sy: u32) -> (u32, u32) {
         let mut cause: *mut u8 = null_mut();
 
         // Get the main pane height.
-        let s = options_get_string_((*w).options, "main-pane-height");
+        let s = options_get_string_((*w).options_ptr(), "main-pane-height");
         let mut mainh = args_string_percentage(s, 0, sy as i64, sy as i64, &raw mut cause) as u32;
         if !cause.is_null() {
             mainh = 24;
@@ -338,7 +338,7 @@ unsafe fn layout_set_main_heights(w: *mut window, sy: u32) -> (u32, u32) {
             }
             otherh = PANE_MINIMUM;
         } else {
-            let s = options_get_string_((*w).options, "other-pane-height");
+            let s = options_get_string_((*w).options_ptr(), "other-pane-height");
             cause = null_mut();
             otherh = args_string_percentage(s, 0, sy as i64, sy as i64, &raw mut cause) as u32;
             if !cause.is_null() || otherh == 0 {
@@ -360,7 +360,7 @@ unsafe fn layout_set_main_widths(w: *mut window, sx: u32) -> (u32, u32) {
         let mut cause: *mut u8 = null_mut();
 
         // Get the main pane width.
-        let s = options_get_string_((*w).options, "main-pane-width");
+        let s = options_get_string_((*w).options_ptr(), "main-pane-width");
         let mut mainw = args_string_percentage(s, 0, sx as i64, sx as i64, &raw mut cause) as u32;
         if !cause.is_null() {
             mainw = 80;
@@ -377,7 +377,7 @@ unsafe fn layout_set_main_widths(w: *mut window, sx: u32) -> (u32, u32) {
             }
             otherw = PANE_MINIMUM;
         } else {
-            let s = options_get_string_((*w).options, "other-pane-width");
+            let s = options_get_string_((*w).options_ptr(), "other-pane-width");
             cause = null_mut();
             otherw = args_string_percentage(s, 0, sx as i64, sx as i64, &raw mut cause) as u32;
             if !cause.is_null() || otherw == 0 {
@@ -515,7 +515,8 @@ pub unsafe fn layout_set_tiled(w: *mut window) {
         }
 
         // Get maximum columns from window option.
-        let max_columns = options_get_number_((*w).options, "tiled-layout-max-columns") as u32;
+        let max_columns =
+            options_get_number_((*w).options_ptr(), "tiled-layout-max-columns") as u32;
 
         // How many rows and columns are wanted?
         let mut rows = 1;

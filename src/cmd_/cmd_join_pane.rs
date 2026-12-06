@@ -522,7 +522,7 @@ unsafe fn cmd_join_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
         tailq_remove::<_, discr_zentry>(&raw mut (*src_w).z_index, src_wp);
 
         (*src_wp).window = dst_w;
-        options_set_parent(&mut *(*src_wp).options, (*dst_w).options);
+        options_set_parent(&mut *(*src_wp).options, (*dst_w).options_ptr());
         (*src_wp).flags |=
             window_pane_flags::PANE_STYLECHANGED | window_pane_flags::PANE_THEMECHANGED;
         if flags.intersects(SPAWN_BEFORE) {

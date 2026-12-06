@@ -447,10 +447,12 @@ pub unsafe fn recalculate_size(w: *mut window, now: i32) {
         // type_ is manual, smallest, largest, latest. Current is the
         // aggressive-resize option (do not resize based on clients where the
         // window is not the current window).
-        let type_ =
-            window_size_option::try_from(options_get_number_((*w).options, "window-size") as i32)
-                .unwrap();
-        let current = options_get_number_((*w).options, "aggressive-resize") != 0;
+        let type_ = window_size_option::try_from(options_get_number_(
+            (*w).options_ptr(),
+            "window-size",
+        ) as i32)
+        .unwrap();
+        let current = options_get_number_((*w).options_ptr(), "aggressive-resize") != 0;
 
         // Look for a suitable client and get the new size.
         let mut changed = clients_calculate_size(

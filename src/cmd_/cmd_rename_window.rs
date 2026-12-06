@@ -46,7 +46,7 @@ unsafe fn cmd_rename_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
         }
 
         window_set_name((*wl).window, name, false);
-        options_set_number((*(*wl).window).options, "automatic-rename", 0);
+        options_set_number((*(*wl).window).options_ptr(), "automatic-rename", 0);
         free_(name);
 
         server_redraw_window_borders((*wl).window);

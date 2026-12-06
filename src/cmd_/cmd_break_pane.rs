@@ -143,7 +143,7 @@ pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
             }
             if !name.is_null() {
                 window_set_name(w, name, false);
-                options_set_number((*w).options, "automatic-rename", 0);
+                options_set_number((*w).options_ptr(), "automatic-rename", 0);
             }
             server_unlink_window(src_s, wl);
             // The window is now linked in the destination session.
@@ -168,7 +168,7 @@ pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
         w = (*wp).window;
         window_add_ref(w, c!("cmd_break_pane_exec"));
 
-        options_set_parent(&mut *(*wp).options, (*w).options);
+        options_set_parent(&mut *(*wp).options, (*w).options_ptr());
         (*wp).flags |= window_pane_flags::PANE_STYLECHANGED | window_pane_flags::PANE_THEMECHANGED;
         tailq_insert_head::<_, discr_entry>(&raw mut (*w).panes, wp);
         tailq_insert_head::<_, discr_zentry>(&raw mut (*w).z_index, wp);
@@ -182,7 +182,7 @@ pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
         } else {
             // check_name has accepted the name, so clean_name gives one.
             (*w).name = xstrdup__(&clean_name(name, false).unwrap_or_default());
-            options_set_number((*w).options, "automatic-rename", 0);
+            options_set_number((*w).options_ptr(), "automatic-rename", 0);
         }
         window_set_fill_cells(w);
 

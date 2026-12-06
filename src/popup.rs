@@ -178,7 +178,7 @@ unsafe fn popup_reapply_styles(pd: *mut popup_data) {
         if s.is_null() {
             return;
         }
-        let o = (*(*(*s).curw).window).options;
+        let o = (*(*(*s).curw).window).options_ptr();
 
         let ft = format_create_defaults(null_mut(), c, s, (*s).curw, null_mut());
         menu_set_style(
@@ -698,9 +698,9 @@ pub unsafe fn popup_display(
 ) -> c_int {
     unsafe {
         let o = if !s.is_null() {
-            (*(*(*s).curw).window).options
+            (*(*(*s).curw).window).options_ptr()
         } else {
-            (*(*(*(*c).session).curw).window).options
+            (*(*(*(*c).session).curw).window).options_ptr()
         };
 
         lines = if lines == box_lines::BOX_LINES_DEFAULT {
