@@ -2681,6 +2681,13 @@ struct client {
 
     session: *mut session,
     last_session: *mut session,
+    /// The ID of `session` plus 1, or none. Set only by `client_store_session`. All zero bytes
+    /// are none, as the client is made from zero bytes.
+    session_id: Option<std::num::NonZeroU64>,
+    /// The ID of `last_session` plus 1, or none. The session can be freed: C leaves the pointer
+    /// as it is, so this ID says which session it was. Set only by `client_save_last_session` and
+    /// `client_clear_last_session`.
+    last_session_id: Option<std::num::NonZeroU64>,
 
     references: c_int,
 

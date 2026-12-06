@@ -911,7 +911,7 @@ pub fn session_ptr(id: SessionId) -> *mut session {
 
 /// The pointer of a live or closed session, or null (adapter for old code that needs a pointer).
 #[cfg_attr(
-    not(test),
+    all(not(test), not(debug_assertions)),
     expect(
         dead_code,
         reason = "used when rewritten code calls old code with a pointer"
@@ -919,6 +919,98 @@ pub fn session_ptr(id: SessionId) -> *mut session {
 )]
 pub fn session_ptr_any(id: SessionId) -> *mut session {
     with_state(|st| st.sessions.get(id)).map_or(std::ptr::null_mut(), NonNull::as_ptr)
+}
+
+/// The mirror of a session pointer: its ID plus 1, or none for null.
+///
+/// # Safety
+/// `s` is null or points to a live or closed session.
+unsafe fn session_mirror(s: *const session) -> Option<std::num::NonZeroU64> {
+    if s.is_null() {
+        return None;
+    }
+    // SAFETY: the caller gives null or a valid session, and `s` is not null here.
+    std::num::NonZeroU64::new(u64::from(unsafe { (*s).id }) + 1)
+}
+
+/// Set the session of a client and the mirror of its ID (the only writer of `session`).
+///
+/// # Safety
+/// `c` points to a live client. `s` is null or points to a live session.
+pub unsafe fn client_store_session(c: *mut client, s: *mut session) {
+    // SAFETY: the caller gives a valid client and session.
+    unsafe {
+        (*c).session = s;
+        (*c).session_id = session_mirror(s);
+    }
+}
+
+/// Make the last session of a client its current session (the writer of `last_session`).
+///
+/// # Safety
+/// `c` points to a live client.
+pub unsafe fn client_save_last_session(c: *mut client) {
+    // SAFETY: the caller gives a valid client.
+    unsafe {
+        (*c).last_session = (*c).session;
+        (*c).last_session_id = (*c).session_id;
+    }
+}
+
+/// Clear the last session of a client (the writer of `last_session`).
+///
+/// # Safety
+/// `c` points to a live client.
+pub unsafe fn client_clear_last_session(c: *mut client) {
+    // SAFETY: the caller gives a valid client.
+    unsafe {
+        (*c).last_session = std::ptr::null_mut();
+        (*c).last_session_id = None;
+    }
+}
+
+/// Check that the pointers of the server graph agree with their IDs (debug builds only; the
+/// server loop calls this once for each pass). A client has the session pointer of its mirror ID,
+/// and a null pointer has no mirror ID. The last session can be freed: C leaves it as it is, so
+/// it is checked only if the session is still in a table, and it is never dereferenced.
+#[cfg(debug_assertions)]
+pub fn graph_check() {
+    for c in all_clients().map(NonNull::as_ptr) {
+        // SAFETY: `all_clients` gives live clients only.
+        let (id, session, last_id, last) = unsafe {
+            (
+                (*c).id,
+                (*c).session,
+                (*c).last_session_id,
+                (*c).last_session,
+            )
+        };
+        // SAFETY: as above.
+        let session_id = unsafe { (*c).session_id };
+        match session_id {
+            None => assert!(session.is_null(), "client {id}: session has no ID"),
+            Some(m) => {
+                let sid = SessionId((m.get() - 1) as u32);
+                assert!(
+                    std::ptr::eq(session_ptr_any(sid), session),
+                    "client {id}: session is not session ${}",
+                    sid.0
+                );
+            }
+        }
+        match last_id {
+            None => assert!(last.is_null(), "client {id}: last session has no ID"),
+            Some(m) => {
+                let sid = SessionId((m.get() - 1) as u32);
+                let found = session_ptr_any(sid);
+                assert!(
+                    found.is_null() || std::ptr::eq(found, last),
+                    "client {id}: last session is not session ${}",
+                    sid.0
+                );
+            }
+        }
+    }
 }
 
 /// The pointer of a live window, or null (adapter for old code that needs a pointer).
@@ -2087,5 +2179,135 @@ mod tests {
             assert_eq!(session_id_of(s.as_ptr()), SessionId(13));
             assert_eq!(client_id_of(c.as_ptr()), ClientId(14));
         }
+    }
+
+    #[cfg(debug_assertions)]
+    use std::num::NonZeroU64;
+
+    /// A client and two sessions made from zero bytes, with the IDs of the sessions written, and
+    /// the client and the sessions in the tables. The tests below never read the other fields.
+    #[cfg(debug_assertions)]
+    struct Graph {
+        c: *mut client,
+        s1: *mut session,
+        s2: *mut session,
+    }
+
+    #[cfg(debug_assertions)]
+    impl Graph {
+        fn new() -> Self {
+            fn zeroed<T>() -> *mut T {
+                Box::into_raw(Box::<T>::new_zeroed()).cast()
+            }
+            let g = Self {
+                c: zeroed(),
+                s1: zeroed(),
+                s2: zeroed(),
+            };
+            // SAFETY: the pointers are valid for a write of the ID, and they stay valid until
+            // `drop`.
+            unsafe {
+                (&raw mut (*g.c).id).write(40);
+                (&raw mut (*g.s1).id).write(21);
+                (&raw mut (*g.s2).id).write(22);
+                with_state(|st| {
+                    st.clients
+                        .insert_raw(ClientId(40), NonNull::new(g.c).unwrap());
+                });
+            }
+            insert_fake_session(SessionId(21), "one", NonNull::new(g.s1).unwrap());
+            insert_fake_session(SessionId(22), "two", NonNull::new(g.s2).unwrap());
+            g
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    impl Drop for Graph {
+        fn drop(&mut self) {
+            with_state(|st| st.clients.remove_raw(ClientId(40)));
+            remove_fake_session(SessionId(21));
+            remove_fake_session(SessionId(22));
+            // SAFETY: the boxes came from `Box::new_zeroed` in `new`; they have no drop glue.
+            unsafe {
+                drop(Box::from_raw(
+                    self.c.cast::<std::mem::MaybeUninit<client>>(),
+                ));
+                drop(Box::from_raw(
+                    self.s1.cast::<std::mem::MaybeUninit<session>>(),
+                ));
+                drop(Box::from_raw(
+                    self.s2.cast::<std::mem::MaybeUninit<session>>(),
+                ));
+            }
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn setters_keep_the_mirror_and_the_graph_check_passes() {
+        let g = Graph::new();
+        // SAFETY: the pointers are valid, see `Graph`.
+        unsafe {
+            // A client that is made from zero bytes has no session.
+            graph_check();
+            client_store_session(g.c, g.s1);
+            assert_eq!((*g.c).session_id.map(NonZeroU64::get), Some(22));
+            graph_check();
+            client_save_last_session(g.c);
+            client_store_session(g.c, g.s2);
+            assert_eq!((*g.c).session_id.map(NonZeroU64::get), Some(23));
+            assert_eq!((*g.c).last_session, g.s1);
+            assert_eq!((*g.c).last_session_id.map(NonZeroU64::get), Some(22));
+            graph_check();
+            // C leaves the last session as it is when that session is freed: the check does not
+            // read it.
+            remove_fake_session(SessionId(21));
+            graph_check();
+            insert_fake_session(SessionId(21), "one", NonNull::new(g.s1).unwrap());
+            client_clear_last_session(g.c);
+            assert!((*g.c).last_session.is_null());
+            assert_eq!((*g.c).last_session_id, None);
+            client_store_session(g.c, std::ptr::null_mut());
+            assert_eq!((*g.c).session_id, None);
+            graph_check();
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "session is not session $21")]
+    fn graph_check_stops_at_a_session_that_is_not_its_id() {
+        let g = Graph::new();
+        // SAFETY: the pointers are valid, see `Graph`.
+        unsafe {
+            client_store_session(g.c, g.s1);
+            // The pointer says session 22, the mirror says session 21.
+            (*g.c).session = g.s2;
+        }
+        graph_check();
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "session has no ID")]
+    fn graph_check_stops_at_a_session_with_no_mirror() {
+        let g = Graph::new();
+        // SAFETY: the pointers are valid, see `Graph`.
+        unsafe { (*g.c).session = g.s1 };
+        graph_check();
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "last session is not session $21")]
+    fn graph_check_stops_at_a_last_session_that_is_not_its_id() {
+        let g = Graph::new();
+        // SAFETY: the pointers are valid, see `Graph`.
+        unsafe {
+            client_store_session(g.c, g.s1);
+            client_save_last_session(g.c);
+            (*g.c).last_session = g.s2;
+        }
+        graph_check();
     }
 }

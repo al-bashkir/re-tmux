@@ -449,11 +449,11 @@ pub unsafe fn server_client_set_session(c: *mut client, s: *mut session) {
         let old = (*c).session;
 
         if !s.is_null() && !(*c).session.is_null() && (*c).session != s {
-            (*c).last_session = (*c).session;
+            client_save_last_session(c);
         } else if s.is_null() {
-            (*c).last_session = null_mut();
+            client_clear_last_session(c);
         }
-        (*c).session = s;
+        client_store_session(c, s);
         (*c).flags |= client_flag::FOCUSED;
 
         if !old.is_null() && !(*old).curw.is_null() {

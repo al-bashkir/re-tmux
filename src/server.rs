@@ -325,6 +325,9 @@ pub unsafe fn server_loop() -> i32 {
 
         server_client_loop();
 
+        #[cfg(debug_assertions)]
+        graph_check();
+
         if options_get_number_(GLOBAL_OPTIONS, "exit-empty") == 0 && SERVER_EXIT == 0 {
             return 0;
         }
@@ -367,7 +370,7 @@ unsafe fn server_send_exit() {
                 (*c).flags |= client_flag::EXIT;
                 (*c).exit_type = exit_type::CLIENT_EXIT_SHUTDOWN;
             }
-            (*c).session = null_mut();
+            client_store_session(c, null_mut());
         }
 
         for s in all_sessions().map(NonNull::as_ptr) {

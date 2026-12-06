@@ -367,7 +367,7 @@ unsafe fn cmd_new_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
                         proc_send((*c).peer, msgtype::MSG_READY, -1, null(), 0);
                     }
                 } else if !(*c).session.is_null() {
-                    (*c).last_session = (*c).session;
+                    client_save_last_session(c);
                 }
                 server_client_set_session(c, s);
                 if !cmdq_get_flags(item).intersects(cmdq_state_flags::CMDQ_STATE_REPEAT) {

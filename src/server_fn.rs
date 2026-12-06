@@ -558,8 +558,8 @@ pub unsafe fn server_destroy_session(s: *mut session) {
                 use_s = cs_new;
             }
 
-            (*c).session = null_mut();
-            (*c).last_session = null_mut();
+            client_store_session(c, null_mut());
+            client_clear_last_session(c);
             server_client_set_session(c, use_s);
             if use_s.is_null() {
                 (*c).flags |= client_flag::EXIT;

@@ -110,7 +110,7 @@ pub unsafe fn cmd_attach_session(
             (*c).flags |= client_flag::READONLY | client_flag::IGNORESIZE;
         }
 
-        (*c).last_session = (*c).session;
+        client_save_last_session(c);
         if !(*c).session.is_null() {
             if dflag || xflag {
                 if xflag {
