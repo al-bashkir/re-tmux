@@ -56,7 +56,7 @@ pub static CMD_MOVE_PANE_ENTRY: cmd_entry = cmd_entry {
 /// The first pane in the Z order that is not floating (a hidden floating pane is floating), or null.
 unsafe fn cmd_join_pane_first_tiled(w: *mut window) -> *mut window_pane {
     unsafe {
-        tailq_foreach::<_, discr_zentry>(&raw mut (*w).z_index)
+        window_z_panes(w)
             .map(NonNull::as_ptr)
             .find(|&owp| !window_pane_is_floating_with_hidden(owp))
             .unwrap_or(null_mut())
@@ -66,9 +66,9 @@ unsafe fn cmd_join_pane_first_tiled(w: *mut window) -> *mut window_pane {
 /// The pane before `wp` in the Z order that is not hidden (it has a cell), or null.
 unsafe fn cmd_join_pane_prev_visible(wp: *mut window_pane) -> *mut window_pane {
     unsafe {
-        let mut owp = tailq_prev::<_, _, discr_zentry>(wp);
+        let mut owp = window_pane_z_prev(wp);
         while !owp.is_null() && (*owp).layout_cell.is_null() {
-            owp = tailq_prev::<_, _, discr_zentry>(owp);
+            owp = window_pane_z_prev(owp);
         }
         owp
     }
@@ -77,9 +77,9 @@ unsafe fn cmd_join_pane_prev_visible(wp: *mut window_pane) -> *mut window_pane {
 /// The pane after `wp` in the Z order that is not hidden (it has a cell), or null.
 unsafe fn cmd_join_pane_next_visible(wp: *mut window_pane) -> *mut window_pane {
     unsafe {
-        let mut owp = tailq_next::<_, _, discr_zentry>(wp);
+        let mut owp = window_pane_z_next(wp);
         while !owp.is_null() && (*owp).layout_cell.is_null() {
-            owp = tailq_next::<_, _, discr_zentry>(owp);
+            owp = window_pane_z_next(owp);
         }
         owp
     }
@@ -370,7 +370,7 @@ unsafe fn cmd_join_pane_zindex(
         // The first pane that is tiled, or the one at the index (the hidden panes are not
         // counted): the pane goes before it.
         let mut n = 0u32;
-        let mut owp = tailq_first(&raw mut (*w).z_index);
+        let mut owp = window_z_panes(w).next().map_or(null_mut(), NonNull::as_ptr);
         while !owp.is_null() {
             if !window_pane_is_floating_with_hidden(owp) {
                 break;
@@ -381,7 +381,7 @@ unsafe fn cmd_join_pane_zindex(
                 }
                 n += 1;
             }
-            owp = tailq_next::<_, _, discr_zentry>(owp);
+            owp = window_pane_z_next(owp);
         }
         cmd_join_pane_z_before(w, wp, owp);
 

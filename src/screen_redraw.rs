@@ -469,7 +469,7 @@ unsafe fn redraw_check_two_pane_colours(w: *mut window) -> Option<layout_type> {
         let mut count = 0;
         let mut type_ = layout_type::LAYOUT_WINDOWPANE;
 
-        for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+        for wp in window_panes(w).map(NonNull::as_ptr) {
             if window_pane_is_floating(wp) || (*wp).layout_cell.is_null() {
                 continue;
             }
@@ -1026,9 +1026,7 @@ unsafe fn redraw_build_cells(bctx: &mut redraw_build_ctx) -> bool {
             }
         }
 
-        for wp in
-            tailq_foreach_reverse::<_, discr_zentry>(&raw mut (*w).z_index).map(NonNull::as_ptr)
-        {
+        for wp in window_z_panes(w).rev().map(NonNull::as_ptr) {
             redraw_mark_pane(bctx, wp);
         }
         redraw_mark_two_pane_colours(bctx);
@@ -1771,7 +1769,6 @@ unsafe fn redraw_draw_scene(
     unsafe {
         let tty = &raw mut (*c).tty;
         let mut dctx = redraw_set_draw_context(c, scene);
-        let panes = &raw mut (*scene.w).panes;
         let menu = (*scene.w).menu;
 
         if !menu.is_null() {
@@ -1779,7 +1776,7 @@ unsafe fn redraw_draw_scene(
         }
 
         if flags & (REDRAW_PANE_BORDER | REDRAW_PANE_STATUS) != 0 {
-            for pane in tailq_foreach::<_, discr_entry>(panes).map(NonNull::as_ptr) {
+            for pane in window_panes(scene.w).map(NonNull::as_ptr) {
                 (*pane).border_gc_set = 0;
                 (*pane).active_border_gc_set = 0;
             }
@@ -1787,7 +1784,7 @@ unsafe fn redraw_draw_scene(
 
         if flags & REDRAW_PANE_STATUS != 0 {
             let mut redraw = false;
-            for pane in tailq_foreach::<_, discr_entry>(panes).map(NonNull::as_ptr) {
+            for pane in window_panes(scene.w).map(NonNull::as_ptr) {
                 if flags == REDRAW_ALL {
                     (*pane).flags |= window_pane_flags::PANE_NEWSTATUS;
                 } else {
@@ -1819,7 +1816,7 @@ unsafe fn redraw_draw_scene(
                 }
                 screen_write_clear_dirty(wp);
             } else {
-                for pane in tailq_foreach::<_, discr_entry>(panes).map(NonNull::as_ptr) {
+                for pane in window_panes(scene.w).map(NonNull::as_ptr) {
                     if !window_pane_is_visible(pane) {
                         continue;
                     }
@@ -1843,7 +1840,7 @@ unsafe fn redraw_draw_scene(
             if !wp.is_null() {
                 redraw_draw_pane_prompt(&dctx, wp);
             } else {
-                for pane in tailq_foreach::<_, discr_entry>(panes).map(NonNull::as_ptr) {
+                for pane in window_panes(scene.w).map(NonNull::as_ptr) {
                     if window_pane_is_visible(pane) {
                         redraw_draw_pane_prompt(&dctx, pane);
                     }
@@ -1886,7 +1883,7 @@ unsafe fn redraw_draw_scene(
                         tty_draw_images(c, wp);
                     }
                 } else {
-                    for pane in tailq_foreach::<_, discr_entry>(panes).map(NonNull::as_ptr) {
+                    for pane in window_panes(scene.w).map(NonNull::as_ptr) {
                         if window_pane_is_visible(pane) {
                             tty_draw_images(c, pane);
                         }

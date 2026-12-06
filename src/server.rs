@@ -571,7 +571,7 @@ unsafe fn server_child_signal() {
 unsafe fn server_child_exited(pid: pid_t, status: i32) {
     unsafe {
         for w in all_windows().map(NonNull::as_ptr) {
-            for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+            for wp in window_panes(w).map(NonNull::as_ptr) {
                 if (*wp).pid == pid {
                     (*wp).status = status;
                     (*wp).flags |= window_pane_flags::PANE_STATUSREADY;
@@ -600,7 +600,7 @@ unsafe fn server_child_stopped(pid: pid_t, status: i32) {
         }
 
         for w in all_windows().map(NonNull::as_ptr) {
-            for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+            for wp in window_panes(w).map(NonNull::as_ptr) {
                 if (*wp).pid == pid && killpg(pid, SIGCONT) != 0 {
                     kill(pid, SIGCONT);
                 }

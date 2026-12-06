@@ -58,9 +58,7 @@ pub unsafe fn window_visible_ranges(
         let w = (*base_wp).window;
 
         let mut found_self = false;
-        for wp in
-            tailq_foreach_reverse::<_, discr_zentry>(&raw mut (*w).z_index).map(NonNull::as_ptr)
-        {
+        for wp in window_z_panes(w).rev().map(NonNull::as_ptr) {
             if wp == base_wp {
                 found_self = true;
                 continue;

@@ -340,7 +340,7 @@ pub unsafe fn window_client_draw(
         let w = (*(*(*c).session).curw).window;
         let mut wp = (*w).active;
         if (*data).hide_preview_this_pane && wp == (*data).wp {
-            wp = tailq_first(&raw mut (*w).last_panes);
+            wp = window_last_pane_first(w);
         }
 
         let mut lines = status_line_size(c);

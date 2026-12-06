@@ -441,11 +441,7 @@ pub unsafe fn sort_get_panes_window(
     sort_crit: &sort_criteria,
 ) -> Vec<*mut window_pane> {
     // SAFETY: w and its panes are valid.
-    let l = unsafe {
-        tailq_foreach::<_, discr_entry>(&raw mut (*w).panes)
-            .map(|wp| pane_key_of(wp.as_ptr()))
-            .collect()
-    };
+    let l = unsafe { window_panes(w).map(|wp| pane_key_of(wp.as_ptr())).collect() };
     sort_qsort(l, sort_crit, sort_pane_cmp)
 }
 

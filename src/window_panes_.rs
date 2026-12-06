@@ -596,7 +596,7 @@ unsafe fn window_panes_mark_pane_status_borders(
             return;
         }
 
-        for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+        for wp in window_panes(w).map(NonNull::as_ptr) {
             if !window_panes_pane_visible(wp) {
                 continue;
             }
@@ -1094,7 +1094,7 @@ unsafe fn window_panes_draw_screen(wme: NonNull<window_mode_entry>) {
         let mut ctx: screen_write_ctx = zeroed();
         screen_write_start(&raw mut ctx, &raw mut (*data).screen);
         screen_write_clearscreen(&raw mut ctx, 8);
-        for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+        for wp in window_panes(w).map(NonNull::as_ptr) {
             if window_panes_pane_floating(wp) {
                 continue;
             }
@@ -1102,9 +1102,7 @@ unsafe fn window_panes_draw_screen(wme: NonNull<window_mode_entry>) {
         }
         let border_gc = window_panes_get_border_cell(data);
         window_panes_draw_borders(&raw mut ctx, w, root, &border_gc, osx, osy, sx, sy);
-        for wp in
-            tailq_foreach_reverse::<_, discr_zentry>(&raw mut (*w).z_index).map(NonNull::as_ptr)
-        {
+        for wp in window_z_panes(w).rev().map(NonNull::as_ptr) {
             if !window_panes_pane_floating(wp) {
                 continue;
             }

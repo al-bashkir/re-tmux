@@ -456,7 +456,7 @@ pub unsafe fn server_destroy_pane(wp: *mut window_pane, notify: i32) {
         layout_close_pane(wp);
         window_remove_pane(w, wp);
 
-        if tailq_empty(&raw mut (*w).panes) {
+        if window_panes_empty(w) {
             server_kill_window(w, 1);
         } else {
             window_pop_zoom(w);

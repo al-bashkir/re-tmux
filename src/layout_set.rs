@@ -129,7 +129,7 @@ unsafe fn layout_set_pane_is_tiled(wp: *mut window_pane) -> bool {
 /// The number of tiled panes of the window.
 unsafe fn layout_set_count_tiled(w: *mut window) -> u32 {
     unsafe {
-        tailq_foreach::<_, discr_entry>(&raw mut (*w).panes)
+        window_panes(w)
             .filter(|wp| layout_set_pane_is_tiled(wp.as_ptr()))
             .count() as u32
     }
@@ -138,7 +138,7 @@ unsafe fn layout_set_count_tiled(w: *mut window) -> u32 {
 /// The first pane of the window that is tiled (null if there is none).
 unsafe fn layout_set_first_tiled(w: *mut window) -> *mut window_pane {
     unsafe {
-        tailq_foreach::<_, discr_entry>(&raw mut (*w).panes)
+        window_panes(w)
             .map(NonNull::as_ptr)
             .find(|wp| layout_set_pane_is_tiled(*wp))
             .unwrap_or(null_mut())
@@ -148,9 +148,9 @@ unsafe fn layout_set_first_tiled(w: *mut window) -> *mut window_pane {
 /// The next pane after `wp` that is tiled (null if there is none).
 unsafe fn layout_set_next_tiled(mut wp: *mut window_pane) -> *mut window_pane {
     unsafe {
-        wp = tailq_next::<_, _, discr_entry>(wp);
+        wp = window_pane_next(wp);
         while !wp.is_null() && !layout_set_pane_is_tiled(wp) {
-            wp = tailq_next::<_, _, discr_entry>(wp);
+            wp = window_pane_next(wp);
         }
         wp
     }
@@ -160,7 +160,7 @@ unsafe fn layout_set_next_tiled(mut wp: *mut window_pane) -> *mut window_pane {
 /// they stay in the layout.
 unsafe fn layout_set_link_floating(w: *mut window, lcroot: *mut layout_cell) {
     unsafe {
-        for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+        for wp in window_panes(w).map(NonNull::as_ptr) {
             let lc = (*wp).layout_cell;
             if !lc.is_null() && !layout_cell_is_tiled(lc) {
                 tailq_insert_tail(&raw mut (*lcroot).cells, lc);
@@ -224,7 +224,7 @@ pub unsafe fn layout_set_even(w: *mut window, type_: layout_type) {
         layout_set_size(lcroot, sx, sy, 0, 0);
         layout_make_node(lcroot, type_);
 
-        for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+        for wp in window_panes(w).map(NonNull::as_ptr) {
             let lcchild = (*wp).layout_cell;
             if lcchild.is_null() {
                 continue;
@@ -298,7 +298,7 @@ unsafe fn layout_set_main_cells(
             tailq_insert_tail(&raw mut (*lcroot).cells, lcother);
         }
 
-        for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+        for wp in window_panes(w).map(NonNull::as_ptr) {
             let lcchild = (*wp).layout_cell;
             if wp == wpmain || lcchild.is_null() {
                 continue;
@@ -554,7 +554,7 @@ pub unsafe fn layout_set_tiled(w: *mut window) {
         layout_make_node(lcroot, layout_type::LAYOUT_TOPBOTTOM);
 
         // Create a grid of the tiled cells.
-        let mut wp = tailq_first(&raw mut (*w).panes);
+        let mut wp = window_pane_first(w);
         if !wp.is_null() && !layout_set_pane_is_tiled(wp) {
             wp = layout_set_next_tiled(wp);
         }

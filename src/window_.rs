@@ -1934,7 +1934,7 @@ pub unsafe fn window_pane_last_index(wp: *mut window_pane, i: *mut u32) -> i32 {
         let w = (*wp).window;
 
         *i = 0;
-        for wq in tailq_foreach::<_, discr_sentry>(&raw mut (*w).last_panes).map(NonNull::as_ptr) {
+        for wq in window_last_panes(w).map(NonNull::as_ptr) {
             if wq == wp {
                 return 0;
             }
@@ -3194,6 +3194,159 @@ pub unsafe fn window_pane_find_right(wp: *mut window_pane) -> *mut window_pane {
         free(list as _);
         best
     }
+}
+
+/// A walk over one of the pane lists of a window. The walk has the next pane before the body of a
+/// loop runs, so the body can remove the current pane. `rev` walks the same list from its end.
+pub(crate) struct PaneWalk<D> {
+    head: *mut window_panes,
+    forward: TailqForwardIterator<window_pane, D>,
+}
+
+impl<D> PaneWalk<D>
+where
+    window_pane: Entry<window_pane, D>,
+{
+    /// The same panes from the end of the list.
+    pub fn rev(self) -> impl Iterator<Item = NonNull<window_pane>> {
+        // SAFETY: the function that made the walk has the head of a window that stays valid for
+        // the walk.
+        unsafe { tailq_foreach_reverse::<_, D>(self.head) }
+    }
+}
+
+impl<D> Iterator for PaneWalk<D>
+where
+    window_pane: Entry<window_pane, D>,
+{
+    type Item = NonNull<window_pane>;
+
+    fn next(&mut self) -> Option<NonNull<window_pane>> {
+        self.forward.next()
+    }
+}
+
+/// The panes of a window in list order (adapter for the old loops over `w.panes`).
+///
+/// # Safety
+/// `w` points to a live or closed window that stays valid for the walk.
+pub unsafe fn window_panes(w: *mut window) -> PaneWalk<discr_entry> {
+    // SAFETY: the caller gives a valid window.
+    let head = unsafe { &raw mut (*w).panes };
+    PaneWalk {
+        head,
+        // SAFETY: the same window.
+        forward: unsafe { tailq_foreach::<_, discr_entry>(head) },
+    }
+}
+
+/// The panes of a window in z order, the top pane first (adapter for the old loops over
+/// `w.z_index`).
+///
+/// # Safety
+/// `w` points to a live or closed window that stays valid for the walk.
+pub unsafe fn window_z_panes(w: *mut window) -> PaneWalk<discr_zentry> {
+    // SAFETY: the caller gives a valid window.
+    let head = unsafe { &raw mut (*w).z_index };
+    PaneWalk {
+        head,
+        // SAFETY: the same window.
+        forward: unsafe { tailq_foreach::<_, discr_zentry>(head) },
+    }
+}
+
+/// The panes of a window in the stack of the last panes, the last used pane first (adapter for the
+/// old loops over `w.last_panes`).
+///
+/// # Safety
+/// `w` points to a live or closed window that stays valid for the walk.
+pub unsafe fn window_last_panes(w: *mut window) -> PaneWalk<discr_sentry> {
+    // SAFETY: the caller gives a valid window.
+    let head = unsafe { &raw mut (*w).last_panes };
+    PaneWalk {
+        head,
+        // SAFETY: the same window.
+        forward: unsafe { tailq_foreach::<_, discr_sentry>(head) },
+    }
+}
+
+/// The first pane of a window in list order, or null (adapter for the old code that reads
+/// `w.panes`).
+///
+/// # Safety
+/// `w` points to a live or closed window.
+pub unsafe fn window_pane_first(w: *mut window) -> *mut window_pane {
+    // SAFETY: the caller gives a valid window.
+    unsafe { tailq_first(&raw mut (*w).panes) }
+}
+
+/// The last pane of a window in list order, or null (adapter for the old code that reads
+/// `w.panes`).
+///
+/// # Safety
+/// `w` points to a live or closed window.
+pub unsafe fn window_pane_last(w: *mut window) -> *mut window_pane {
+    // SAFETY: the caller gives a valid window.
+    unsafe { tailq_last(&raw mut (*w).panes) }
+}
+
+/// The pane after a pane in the list of its window, or null (adapter for the old code that reads
+/// the list entry).
+///
+/// # Safety
+/// `wp` points to a live or closed pane that is in the list of a window.
+pub unsafe fn window_pane_next(wp: *mut window_pane) -> *mut window_pane {
+    // SAFETY: the caller gives a valid pane.
+    unsafe { tailq_next::<_, _, discr_entry>(wp) }
+}
+
+/// The pane before a pane in the list of its window, or null (adapter for the old code that reads
+/// the list entry).
+///
+/// # Safety
+/// `wp` points to a live or closed pane that is in the list of a window.
+pub unsafe fn window_pane_prev(wp: *mut window_pane) -> *mut window_pane {
+    // SAFETY: the caller gives a valid pane.
+    unsafe { tailq_prev::<_, _, discr_entry>(wp) }
+}
+
+/// The pane under a pane in the z order, or null (adapter for the old code that reads the z
+/// entry).
+///
+/// # Safety
+/// `wp` points to a live or closed pane that is in the z order of a window.
+pub unsafe fn window_pane_z_next(wp: *mut window_pane) -> *mut window_pane {
+    // SAFETY: the caller gives a valid pane.
+    unsafe { tailq_next::<_, _, discr_zentry>(wp) }
+}
+
+/// The pane over a pane in the z order, or null (adapter for the old code that reads the z
+/// entry).
+///
+/// # Safety
+/// `wp` points to a live or closed pane that is in the z order of a window.
+pub unsafe fn window_pane_z_prev(wp: *mut window_pane) -> *mut window_pane {
+    // SAFETY: the caller gives a valid pane.
+    unsafe { tailq_prev::<_, _, discr_zentry>(wp) }
+}
+
+/// The last used pane of a window (the top of the stack of the last panes), or null (adapter for
+/// the old code that reads `w.last_panes`).
+///
+/// # Safety
+/// `w` points to a live or closed window.
+pub unsafe fn window_last_pane_first(w: *mut window) -> *mut window_pane {
+    // SAFETY: the caller gives a valid window.
+    unsafe { tailq_first(&raw mut (*w).last_panes) }
+}
+
+/// True if a window has no panes (adapter for the old code that reads `w.panes`).
+///
+/// # Safety
+/// `w` points to a live or closed window.
+pub unsafe fn window_panes_empty(w: *mut window) -> bool {
+    // SAFETY: the caller gives a valid window.
+    unsafe { tailq_empty(&raw mut (*w).panes) }
 }
 
 pub unsafe fn window_pane_stack_push(stack: *mut window_panes, wp: *mut window_pane) {
@@ -4479,5 +4632,69 @@ mod tests {
         // The other group never had a session: it stays until someone removes it.
         drop(remove_session_group("test-group-other"));
         assert_eq!(session_group_of(ids[0]), None);
+    }
+
+    /// Zeroed memory for a `T` that is never read as a whole and never freed: the pane walks read
+    /// the list heads and the list entries only.
+    fn leak_zeroed<T>() -> *mut T {
+        Box::into_raw(Box::<std::mem::MaybeUninit<T>>::new_zeroed()).cast()
+    }
+
+    #[test]
+    fn the_pane_walks_keep_the_list_order_and_read_the_next_pane_first() {
+        let w = leak_zeroed::<window>();
+        let p: Vec<*mut window_pane> = (0..3).map(|_| leak_zeroed()).collect();
+        let ptrs = |it: &mut dyn Iterator<Item = NonNull<window_pane>>| {
+            it.map(NonNull::as_ptr).collect::<Vec<_>>()
+        };
+        // SAFETY: the window and the panes are valid memory that these lists use only.
+        unsafe {
+            tailq_init(&raw mut (*w).panes);
+            tailq_init(&raw mut (*w).z_index);
+            tailq_init(&raw mut (*w).last_panes);
+            assert!(window_panes_empty(w));
+            assert!(window_pane_first(w).is_null());
+            assert!(window_pane_last(w).is_null());
+            assert!(window_last_pane_first(w).is_null());
+            assert!(ptrs(&mut window_panes(w)).is_empty());
+
+            // List order p0 p1 p2, z order p2 p0 p1, stack of last panes p1 p0.
+            for &wp in &p {
+                tailq_insert_tail::<_, discr_entry>(&raw mut (*w).panes, wp);
+            }
+            for wp in [p[2], p[0], p[1]] {
+                tailq_insert_tail::<_, discr_zentry>(&raw mut (*w).z_index, wp);
+            }
+            for wp in [p[1], p[0]] {
+                tailq_insert_tail::<_, discr_sentry>(&raw mut (*w).last_panes, wp);
+            }
+
+            assert!(!window_panes_empty(w));
+            assert_eq!(ptrs(&mut window_panes(w)), [p[0], p[1], p[2]]);
+            assert_eq!(ptrs(&mut window_panes(w).rev()), [p[2], p[1], p[0]]);
+            assert_eq!(ptrs(&mut window_z_panes(w)), [p[2], p[0], p[1]]);
+            assert_eq!(ptrs(&mut window_z_panes(w).rev()), [p[1], p[0], p[2]]);
+            assert_eq!(ptrs(&mut window_last_panes(w)), [p[1], p[0]]);
+            assert_eq!(window_pane_first(w), p[0]);
+            assert_eq!(window_pane_last(w), p[2]);
+            assert_eq!(window_last_pane_first(w), p[1]);
+            assert_eq!(window_pane_next(p[0]), p[1]);
+            assert!(window_pane_next(p[2]).is_null());
+            assert_eq!(window_pane_prev(p[2]), p[1]);
+            assert!(window_pane_prev(p[0]).is_null());
+            assert_eq!(window_pane_z_next(p[2]), p[0]);
+            assert!(window_pane_z_next(p[1]).is_null());
+            assert_eq!(window_pane_z_prev(p[1]), p[0]);
+            assert!(window_pane_z_prev(p[2]).is_null());
+
+            // A body that removes the current pane still reaches the others.
+            let mut seen = Vec::new();
+            for wp in window_panes(w).map(NonNull::as_ptr) {
+                seen.push(wp);
+                tailq_remove::<_, discr_entry>(&raw mut (*w).panes, wp);
+            }
+            assert_eq!(seen, [p[0], p[1], p[2]]);
+            assert!(window_panes_empty(w));
+        }
     }
 }

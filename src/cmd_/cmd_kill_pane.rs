@@ -62,9 +62,7 @@ unsafe fn cmd_kill_pane_all(item: *mut cmdq_item, filter: *const u8) -> cmd_retv
         let wp = (*target).wp;
 
         server_unzoom_window((*wl).window);
-        for loopwp in
-            tailq_foreach::<_, discr_entry>(&raw mut (*(*wl).window).panes).map(NonNull::as_ptr)
-        {
+        for loopwp in window_panes((*wl).window).map(NonNull::as_ptr) {
             if loopwp == wp {
                 continue;
             }

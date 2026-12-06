@@ -154,7 +154,7 @@ unsafe fn layout_cell_zindex(lc: *mut layout_cell) -> u32 {
             }
             i += 1;
         }
-        for wq in tailq_foreach::<_, discr_zentry>(&raw mut (*w).z_index).map(NonNull::as_ptr) {
+        for wq in window_z_panes(w).map(NonNull::as_ptr) {
             if wq == wp {
                 break;
             }
@@ -515,7 +515,7 @@ unsafe fn layout_parse_apply(
 
         // Preserve floating panes for version 1.
         if pctx.version == 1 {
-            for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+            for wp in window_panes(w).map(NonNull::as_ptr) {
                 if !window_pane_is_floating(wp) {
                     continue;
                 }
@@ -556,10 +556,10 @@ unsafe fn layout_assign_from_ctx(w: *mut window, pctx: &mut LayoutParseCtx) {
     unsafe {
         pctx.cctxs.sort_by_key(|cctx| cctx.leaf.index);
 
-        let mut wp = tailq_first(&raw mut (*w).panes);
+        let mut wp = window_pane_first(w);
         for cctx in &pctx.cctxs {
             layout_make_leaf(cctx.lc, wp);
-            wp = tailq_next::<_, _, discr_entry>(wp);
+            wp = window_pane_next(wp);
         }
     }
 }
@@ -575,13 +575,13 @@ unsafe fn layout_assign_fallback_tiled(wp: &mut *mut window_pane, lc: *mut layou
         match (*lc).type_ {
             layout_type::LAYOUT_WINDOWPANE => {
                 while !wp.is_null() && !(**wp).layout_cell.is_null() {
-                    *wp = tailq_next::<_, _, discr_entry>(*wp);
+                    *wp = window_pane_next(*wp);
                 }
                 if wp.is_null() {
                     return;
                 }
                 layout_make_leaf(lc, *wp);
-                *wp = tailq_next::<_, _, discr_entry>(*wp);
+                *wp = window_pane_next(*wp);
             }
             layout_type::LAYOUT_LEFTRIGHT | layout_type::LAYOUT_TOPBOTTOM => {
                 for lcchild in tailq_foreach(&raw mut (*lc).cells).map(NonNull::as_ptr) {
@@ -596,7 +596,7 @@ unsafe fn layout_assign_fallback_tiled(wp: &mut *mut window_pane, lc: *mut layou
 /// format is deprecated.
 unsafe fn layout_assign_fallback(w: *mut window, mut lcroot: *mut layout_cell) {
     unsafe {
-        let mut wp = tailq_first(&raw mut (*w).panes);
+        let mut wp = window_pane_first(w);
 
         layout_assign_fallback_tiled(&mut wp, lcroot);
 
@@ -604,14 +604,14 @@ unsafe fn layout_assign_fallback(w: *mut window, mut lcroot: *mut layout_cell) {
             lcroot = layout_replace_with_node(w, lcroot, layout_type::LAYOUT_TOPBOTTOM);
         }
 
-        wp = tailq_first(&raw mut (*w).panes);
+        wp = window_pane_first(w);
         while !wp.is_null() {
             if window_pane_is_floating(wp) {
                 let lc = (*wp).layout_cell;
                 (*lc).parent = lcroot;
                 tailq_insert_tail(&raw mut (*lcroot).cells, lc);
             }
-            wp = tailq_next::<_, _, discr_entry>(wp);
+            wp = window_pane_next(wp);
         }
     }
 }
@@ -837,9 +837,9 @@ unsafe fn layout_construct(mut input: *const u8, pctx: &mut LayoutParseCtx) -> R
 unsafe fn layout_parse_apply_ctx(w: *mut window, pctx: &mut LayoutParseCtx) {
     unsafe {
         // Apply z-indexes.
-        let mut wp = tailq_first(&raw mut (*w).z_index);
+        let mut wp = window_z_panes(w).next().map_or(null_mut(), NonNull::as_ptr);
         while !wp.is_null() {
-            let wpnext = tailq_next::<_, _, discr_zentry>(wp);
+            let wpnext = window_pane_z_next(wp);
             if window_pane_is_floating(wp) {
                 tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
             }
@@ -861,8 +861,8 @@ unsafe fn layout_parse_apply_ctx(w: *mut window, pctx: &mut LayoutParseCtx) {
         }
 
         // Apply last panes.
-        while !tailq_empty(&raw mut (*w).last_panes) {
-            wp = tailq_first(&raw mut (*w).last_panes);
+        while !window_last_pane_first(w).is_null() {
+            wp = window_last_pane_first(w);
             window_pane_stack_remove(&raw mut (*w).last_panes, wp);
         }
 

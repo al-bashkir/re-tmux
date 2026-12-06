@@ -724,7 +724,7 @@ unsafe fn window_tree_draw_window(
         };
 
         let mut current: u32 = 0;
-        for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+        for wp in window_panes(w).map(NonNull::as_ptr) {
             if (*data).hide_preview_this_pane && wp == (*data).wp {
                 continue;
             }
@@ -805,7 +805,7 @@ unsafe fn window_tree_draw_window(
 
         let mut i = 0;
         let mut loop_ = 0;
-        for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+        for wp in window_panes(w).map(NonNull::as_ptr) {
             if (*data).hide_preview_this_pane && wp == (*data).wp {
                 continue;
             }
@@ -1735,9 +1735,7 @@ unsafe fn window_tree_mouse(
                 return KEYC_NONE;
             };
             mode_tree_expand_current((*data).data);
-            for (loop_, wp_) in
-                tailq_foreach::<_, discr_entry>(&raw mut (*(*wl.as_ptr()).window).panes).enumerate()
-            {
+            for (loop_, wp_) in window_panes((*wl.as_ptr()).window).enumerate() {
                 wp = Some(wp_);
                 if loop_ as u32 == (*data).start + x {
                     break;

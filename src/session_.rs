@@ -1199,7 +1199,7 @@ fn session_panes(s: SessionId) -> Vec<NonNull<window_pane>> {
         }
         // SAFETY: the winlink holds a reference to the window, so the window is in its table and
         // valid. The walk only reads the list of its panes.
-        panes.extend(unsafe { tailq_foreach::<_, discr_entry>(&raw mut (*w).panes) });
+        panes.extend(unsafe { window_panes(w) });
     }
     panes
 }

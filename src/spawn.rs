@@ -139,7 +139,7 @@ pub unsafe fn spawn_window(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut 
         if (*sc).flags.intersects(spawn_flags::SPAWN_RESPAWN) {
             w = (*(*sc).wl).window;
             if !(*sc).flags.intersects(SPAWN_KILL)
-                && tailq_foreach::<_, discr_entry>(&raw mut (*w).panes)
+                && window_panes(w)
                     .map(NonNull::as_ptr)
                     .any(|wp| (*wp).fd != -1)
             {
@@ -147,7 +147,7 @@ pub unsafe fn spawn_window(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut 
                 return null_mut();
             }
 
-            (*sc).wp0 = tailq_first(&raw mut (*w).panes);
+            (*sc).wp0 = window_pane_first(w);
             tailq_remove::<_, discr_entry>(&raw mut (*w).panes, (*sc).wp0);
 
             layout_free(w, false);

@@ -400,7 +400,7 @@ pub unsafe fn layout_fix_panes(w: *mut window, skip: *mut window_pane) {
         let root = (*w).layout_root;
         let mut changed = false;
 
-        for wp in tailq_foreach::<window_pane, discr_entry>(&raw mut (*w).panes) {
+        for wp in window_panes(w) {
             let wp = wp.as_ptr();
             let lc = (*wp).layout_cell;
             if lc.is_null() || wp == skip {
@@ -751,7 +751,7 @@ pub unsafe fn layout_free(w: *mut window, only_nodes: bool) {
 /// Move and resize floating panes so they stay inside the window.
 unsafe fn layout_clamp_floating_panes(w: *mut window, sx: u32, sy: u32) {
     unsafe {
-        for wp in tailq_foreach::<_, discr_zentry>(&raw mut (*w).z_index).map(NonNull::as_ptr) {
+        for wp in window_z_panes(w).map(NonNull::as_ptr) {
             let lc = (*wp).layout_cell;
             if lc.is_null() || (*lc).flags & LAYOUT_CELL_FLOATING == 0 {
                 continue;

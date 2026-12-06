@@ -744,9 +744,7 @@ unsafe fn server_client_update_scrollbar_hover(
         }
 
         let w = (*(*(*c).session).curw).window;
-        for wp in
-            tailq_foreach::<window_pane, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr)
-        {
+        for wp in window_panes(w).map(NonNull::as_ptr) {
             if !window_pane_is_visible(wp) {
                 continue;
             }
@@ -868,7 +866,7 @@ unsafe fn server_client_check_mouse_in_pane(
             }
         } else {
             // Try the pane borders.
-            let border = tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).any(|fwp| {
+            let border = window_panes(w).any(|fwp| {
                 let fwp = fwp.as_ptr();
                 if !window_pane_is_visible(fwp) {
                     return false;
@@ -2009,7 +2007,7 @@ unsafe fn server_client_handle_key0(
             let w = (*(*s).curw).window;
             let mut wp = (*w).active;
             if wp.is_null() || !window_pane_has_prompt(wp) {
-                wp = tailq_foreach::<_, discr_entry>(&raw mut (*w).panes)
+                wp = window_panes(w)
                     .map(NonNull::as_ptr)
                     .find(|&loop_| window_pane_has_prompt(loop_) && window_pane_is_visible(loop_))
                     .unwrap_or(null_mut());
@@ -2069,7 +2067,7 @@ pub unsafe fn server_client_loop() {
 
         // Notify modes that pane styles may have changed.
         for w in all_windows().map(NonNull::as_ptr) {
-            for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+            for wp in window_panes(w).map(NonNull::as_ptr) {
                 if (*wp).flags.intersects(window_pane_flags::PANE_STYLECHANGED)
                     && let Some(wme) = NonNull::new(tailq_first(&raw mut (*wp).modes))
                     && let Some(style_changed) = (*(*wme.as_ptr()).mode).style_changed
@@ -2091,7 +2089,7 @@ pub unsafe fn server_client_loop() {
 
         // Any windows will have been redrawn as part of clients, so clear their flags now.
         for w in all_windows().map(NonNull::as_ptr) {
-            for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+            for wp in window_panes(w).map(NonNull::as_ptr) {
                 if (*wp).fd != -1 {
                     server_client_check_pane_resize(wp);
                     server_client_check_pane_buffer(wp);
@@ -2105,7 +2103,7 @@ pub unsafe fn server_client_loop() {
 
         // Send theme updates.
         for w in all_windows().map(NonNull::as_ptr) {
-            for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+            for wp in window_panes(w).map(NonNull::as_ptr) {
                 window_pane_send_theme_update(wp);
             }
         }
@@ -2522,9 +2520,7 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
         if options_get_number_(oo, "mouse") != 0 {
             if (*c).overlay_draw.is_none() && (*w).menu.is_null() {
                 mode &= !ALL_MOUSE_MODES;
-                for loop_ in
-                    tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr)
-                {
+                for loop_ in window_panes(w).map(NonNull::as_ptr) {
                     if (*(*loop_).screen)
                         .mode
                         .intersects(mode_flag::MODE_MOUSE_ALL)
@@ -2743,7 +2739,7 @@ pub unsafe fn server_client_check_modes(c: *mut client) {
         if !(*c).flags.intersects(client_flag::REDRAWSTATUS) {
             return;
         }
-        for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+        for wp in window_panes(w).map(NonNull::as_ptr) {
             if let Some(wme) = NonNull::new(tailq_first(&raw mut (*wp).modes))
                 && let Some(update) = (*(*wme.as_ptr()).mode).update
             {
@@ -2761,13 +2757,11 @@ unsafe fn server_client_any_pane_redraw(c: *mut client) -> bool {
         if (*c).flags.intersects(client_flag::REDRAWWINDOW) {
             return true;
         }
-        tailq_foreach::<_, discr_entry>(&raw mut (*w).panes)
-            .map(NonNull::as_ptr)
-            .any(|wp| {
-                (*wp).flags.intersects(
-                    window_pane_flags::PANE_REDRAW | window_pane_flags::PANE_REDRAWSCROLLBAR,
-                )
-            })
+        window_panes(w).map(NonNull::as_ptr).any(|wp| {
+            (*wp).flags.intersects(
+                window_pane_flags::PANE_REDRAW | window_pane_flags::PANE_REDRAWSCROLLBAR,
+            )
+        })
     }
 }
 
@@ -2853,7 +2847,7 @@ pub unsafe fn server_client_check_redraw(c: *mut client) {
             // Check the panes again, so the flag is set if a pane wants a redraw: the pane flags
             // are cleared at the end of the loop, the client flag stays. A pane that wants only
             // its scrollbar redrawn does not redraw the whole window.
-            for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+            for wp in window_panes(w).map(NonNull::as_ptr) {
                 if (*wp).flags.intersects(window_pane_flags::PANE_REDRAW) {
                     (*c).flags |= client_flag::REDRAWWINDOW;
                     break;
@@ -2878,7 +2872,7 @@ pub unsafe fn server_client_check_redraw(c: *mut client) {
         // If not redrawing the entire window, check whether each pane needs to
         // be redrawn.
         if !(*c).flags.intersects(client_flag::REDRAWWINDOW) {
-            for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
+            for wp in window_panes(w).map(NonNull::as_ptr) {
                 if (*wp).flags.intersects(window_pane_flags::PANE_REDRAW) {
                     log_debug!(
                         "{}: redraw pane %{}",

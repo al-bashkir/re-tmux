@@ -2573,7 +2573,7 @@ pub unsafe fn format_cb_pane_key_mode(ft: *mut format_tree) -> format_table_type
 pub unsafe fn format_cb_pane_last(ft: *mut format_tree) -> format_table_type {
     unsafe {
         if !(*ft).wp.is_null() {
-            if (*ft).wp == tailq_first(&raw mut (*(*(*ft).wp).window).last_panes) {
+            if (*ft).wp == window_last_pane_first((*(*ft).wp).window) {
                 return "1".into();
             }
             return "0".into();
