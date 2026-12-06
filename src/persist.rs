@@ -1492,17 +1492,17 @@ fn persist_restored_last() -> Option<SessionId> {
     })
 }
 
-/// The name of the session that a bare `retmux` attaches to, the first time it is asked after a
-/// restore: the restored last session, if it still exists. Later calls give None, so the next bare
-/// `new-session` makes a new session as tmux does.
-pub fn persist_take_restored_last() -> Option<String> {
+/// The target (`$<id>`: an ID, never read as a name or an index) of the session that a bare
+/// `retmux` attaches to, the first time it is asked after a restore: the restored last session, if
+/// it still exists. Later calls give None, so the next bare `new-session` makes a new session as
+/// tmux does.
+pub fn persist_take_restored_target() -> Option<String> {
     if RESTORED.with_borrow(|restored| restored.attached) {
         return None;
     }
     let id = persist_restored_last()?;
     RESTORED.with_borrow_mut(|restored| restored.attached = true);
-    // SAFETY: the session is in the table (persist_restored_last found it alive).
-    with_state(|st| st.sessions.get(id)).map(|s| unsafe { (*s.as_ptr()).name.to_string() })
+    Some(format!("${}", id.0))
 }
 
 #[cfg(test)]

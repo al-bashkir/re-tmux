@@ -5,7 +5,8 @@
 # After a restore, the first bare `new-session` (no flag, no argument: what a bare `retmux` sends)
 # attaches to the restored last session, as `new-session -A -s NAME` does, in place of a new
 # session. Only the first one: a second bare client makes a new session. A `new-session` with a
-# flag in between does not use the rule up.
+# flag in between does not use the rule up, and a bare new-session from a client that is attached
+# already makes a new session and does not use it up.
 # Safety: the clients run in panes of an outer server on -Ltest2, started by the absolute path of
 # the binary under test with TMUX unset. HOME and ZDOTDIR are in the temp directory, so no shell
 # reads the rc files of the user. The test never writes under the real $HOME.
@@ -31,11 +32,11 @@ ZDOTDIR="$D/home"
 export XDG_STATE_HOME RETMUX_TEST_PERSIST_MS HOME ZDOTDIR
 
 printf 'set -g @persist on\n' >"$D/conf"
-# Three sessions; the saved last one is beta.
+# Three sessions; the saved last one is named 1 (a name that a target could read as a window index).
 cat >"$D/hand.json" <<'EOF2'
-{"version":1,"saved":1,"last_session":"beta","sessions":[
+{"version":1,"saved":1,"last_session":"1","sessions":[
 {"name":"alpha","active":0,"windows":[{"index":0,"name":"w","auto_rename":false,"panes":[{"index":0,"cwd":"/"}]}]},
-{"name":"beta","active":0,"windows":[{"index":0,"name":"w","auto_rename":false,"panes":[{"index":0,"cwd":"/"}]}]},
+{"name":"1","active":0,"windows":[{"index":0,"name":"w","auto_rename":false,"panes":[{"index":0,"cwd":"/"}]}]},
 {"name":"gamma","active":0,"windows":[{"index":0,"name":"w","auto_rename":false,"panes":[{"index":0,"cwd":"/"}]}]}]}
 EOF2
 mkdir "$D/home" || exit 1
@@ -93,12 +94,12 @@ SOCK=$($TMUX display -p '#{socket_path}')
 S="$D/state/retmux/$(key "$SOCK")/state.json"
 wait_until "no state.json" '[ -f "$S" ]'
 
-# (a) The first bare client attaches to beta, a second one makes a new session.
+# (a) The first bare client attaches to 1, a second one makes a new session.
 restart
 client
 wait_until "no client after the first bare client" '[ "$(clients)" -eq 1 ]'
-[ "$($TMUX list-clients -F '#{session_name}')" = beta ] ||
-	fail "the first bare client is in '$($TMUX list-clients -F '#{session_name}')', not in beta"
+[ "$($TMUX list-clients -F '#{session_name}')" = 1 ] ||
+	fail "the first bare client is in '$($TMUX list-clients -F '#{session_name}')', not in 1"
 [ "$(count)" -eq 3 ] || fail "the first bare client made a session: $($TMUX list-sessions -F '#{session_name}')"
 client
 wait_until "the second bare client made no new session" '[ "$(count)" -eq 4 ]'
@@ -112,9 +113,28 @@ $TMUX new -d -x 90 || fail "new -d -x 90 failed"
 [ "$(count)" -eq 5 ] || fail "new -d -x 90 made no session"
 client
 wait_until "no client after new -d" '[ "$(clients)" -eq 1 ]'
-[ "$($TMUX list-clients -F '#{session_name}')" = beta ] ||
-	fail "the bare client after new -d is in '$($TMUX list-clients -F '#{session_name}')', not in beta"
+[ "$($TMUX list-clients -F '#{session_name}')" = 1 ] ||
+	fail "the bare client after new -d is in '$($TMUX list-clients -F '#{session_name}')', not in 1"
 [ "$(count)" -eq 5 ] || fail "the bare client after new -d made a session"
+
+# (c) A client that is attached already does not take the rule: a bare new-session from its command
+# prompt makes a new session, and the next bare client still attaches to the restored session.
+restart
+$TMUX2 neww -d -n att "env -u TMUX $ABS -Ltest -f $D/conf attach -t alpha" || fail "neww of the attached client failed"
+wait_until "no attached client" '[ "$(clients)" -eq 1 ]'
+[ "$($TMUX list-clients -F '#{session_name}')" = alpha ] || fail "the client is not in alpha"
+# The keys go to the pane of the outer server, so the inner client reads them: prefix and :, then
+# (when the prompt is open: keys that follow : at once would come before it) new and Enter.
+$TMUX2 send-keys -t outer:att C-b : || fail "send-keys failed"
+wait_until "the command prompt is not open" '$TMUX2 capturep -p -t outer:att | grep -qx ":"'
+$TMUX2 send-keys -t outer:att new Enter || fail "send-keys failed"
+wait_until "a bare new-session of an attached client made no session" '[ "$(count)" -eq 4 ]'
+wait_until "the attached client did not go to the new session" '[ "$($TMUX list-clients -F "#{session_name}")" != alpha ]'
+[ "$($TMUX list-clients -F '#{session_name}')" != 1 ] || fail "the attached client was switched to the restored session"
+client
+wait_until "no second client" '[ "$(clients)" -eq 2 ]'
+$TMUX list-clients -F '#{session_name}' | grep -qx 1 || fail "the bare client is not in 1: $($TMUX list-clients -F '#{session_name}')"
+[ "$(count)" -eq 4 ] || fail "the bare client made a session"
 
 cleanup
 after=$(ls -laR "$REAL" 2>&1)
