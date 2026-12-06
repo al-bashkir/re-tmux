@@ -596,6 +596,8 @@ pub struct ServerState {
     pub next_session: Cell<u32>,
     /// The ID of the next key table. It wraps like the other 32-bit IDs.
     pub next_key_table: Cell<u32>,
+    /// The `active_point` of the next pane that becomes active. It wraps like the C counter.
+    pub next_active_point: Cell<u32>,
     /// Live sessions by name. `str` order is byte order, the order of C `strcmp`.
     session_names: RefCell<BTreeMap<Rc<str>, SessionId>>,
     /// Session groups by name, in `strcmp` order. A group is freed as soon as it is removed, and
@@ -631,6 +633,7 @@ impl ServerState {
             key_tables: Table::new(),
             key_table_names: RefCell::new(BTreeMap::new()),
             next_key_table: Cell::new(0),
+            next_active_point: Cell::new(0),
             winlinks: Table::new(),
             next_winlink: Cell::new(0),
             next_session: Cell::new(0),

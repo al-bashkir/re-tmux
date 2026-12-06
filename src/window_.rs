@@ -1148,6 +1148,11 @@ pub unsafe fn window_has_floating_panes(w: *mut window) -> bool {
     unsafe { window_panes(w).any(|wp| window_pane_is_floating(wp.as_ptr())) }
 }
 
+/// Is the pane in the list of panes of the window?
+pub fn window_has_pane_id(w: WindowId, wp: PaneId) -> bool {
+    with_pane_list(w, PaneList::Panes, |v| v.iter().any(|i| i.id == wp)) == Some(true)
+}
+
 pub unsafe fn window_has_pane(w: *mut window, wp: *mut window_pane) -> bool {
     // SAFETY: the caller gives a valid window.
     let id = unsafe { window_id_of(w) };
@@ -1264,12 +1269,17 @@ pub unsafe fn window_pane_contains(wp: *mut window_pane, x: u32, y: u32) -> bool
     }
 }
 
+pub fn window_update_focus_id(w: WindowId) {
+    log_debug!("{}: @{}", "window_update_focus", w.0);
+    let active = window_links(w).and_then(|l| l.0);
+    // SAFETY: the table gives a pointer to a live pane, or null.
+    unsafe { window_pane_update_focus(active.map_or(null_mut(), pane_ptr_any)) };
+}
+
 pub unsafe fn window_update_focus(w: *mut window) {
-    unsafe {
-        if !w.is_null() {
-            log_debug!("{}: @{}", "window_update_focus", (*w).id);
-            window_pane_update_focus((*w).active);
-        }
+    if !w.is_null() {
+        // SAFETY: the caller gives a valid window.
+        window_update_focus_id(unsafe { window_id_of(w) });
     }
 }
 
@@ -1319,44 +1329,70 @@ pub unsafe fn window_pane_update_focus(wp: *mut window_pane) {
     }
 }
 
-pub unsafe fn window_set_active_pane(w: *mut window, wp: *mut window_pane, notify: i32) -> i32 {
-    static NEXT_ACTIVE_POINT: AtomicU32 = AtomicU32::new(0);
+/// Make a pane the active pane of its window. False if it is active already, or the window has
+/// another modal pane (nothing changes then).
+pub fn window_set_active_pane_id(w: WindowId, wp: PaneId, notify: bool) -> bool {
+    log_debug!("{}: pane %%{}", "window_set_active_pane", wp.0);
 
-    let lastwp: *mut window_pane;
+    let (wptr, wpptr) = (window_ptr_any(w), pane_ptr_any(wp));
+    let Some((active, modal)) = window_links(w) else {
+        return false;
+    };
+    if wptr.is_null() || wpptr.is_null() || active == Some(wp) {
+        return false;
+    }
+    if modal.is_some() && modal != Some(wp) {
+        return false;
+    }
+    // SAFETY: the table gives pointers to a live window and pane.
     unsafe {
-        log_debug!("{}: pane %%{}", "window_set_active_pane", (*wp).id);
-
-        if wp == (*w).active {
-            return 0;
-        }
-        if !(*w).modal.is_null() && wp != (*w).modal {
-            return 0;
-        }
-        if (*w).flags.intersects(window_flag::ZOOMED) && !window_pane_is_visible(wp) {
-            window_unzoom(w, 1);
-        }
-        lastwp = (*w).active;
-
-        window_pane_stack_remove(w, wp);
-        window_pane_stack_push(w, lastwp);
-
-        window_link_active(w, wp);
-        (*(*w).active).active_point = NEXT_ACTIVE_POINT.fetch_add(1, atomic::Ordering::Relaxed);
-        (*(*w).active).flags |= window_pane_flags::PANE_CHANGED;
-
-        if options_get_number___::<i64>(&*GLOBAL_OPTIONS, "focus-events") != 0 {
-            window_pane_update_focus(lastwp);
-            window_pane_update_focus((*w).active);
-        }
-
-        tty_update_window_offset(w);
-        server_redraw_window(w);
-
-        if notify != 0 {
-            window_fire_pane_changed(w, (*w).active, lastwp);
+        if (*wptr).flags.intersects(window_flag::ZOOMED) && !window_pane_is_visible(wpptr) {
+            window_unzoom(wptr, 1);
         }
     }
-    1
+    // The unzoom can change the active pane.
+    let lastwp = window_links(w).and_then(|l| l.0);
+
+    window_pane_stack_remove_id(w, wp);
+    if let Some(l) = lastwp {
+        window_pane_stack_push_id(w, l);
+    }
+
+    window_link_active_id(w, Some(wp));
+    let point = with_state(|st| {
+        let point = st.next_active_point.get();
+        st.next_active_point.set(point.wrapping_add(1));
+        point
+    });
+    with_state(|st| {
+        st.panes.with_mut_any(wp, |p| {
+            p.active_point = point;
+            p.flags |= window_pane_flags::PANE_CHANGED;
+        })
+    });
+
+    let lastptr = lastwp.map_or(null_mut(), pane_ptr_any);
+    // SAFETY: the table gives pointers to a live window and panes (`lastptr` can be null).
+    unsafe {
+        if options_get_number___::<i64>(&*GLOBAL_OPTIONS, "focus-events") != 0 {
+            window_pane_update_focus(lastptr);
+            window_pane_update_focus(wpptr);
+        }
+
+        tty_update_window_offset(wptr);
+        server_redraw_window(wptr);
+
+        if notify {
+            window_fire_pane_changed(wptr, wpptr, lastptr);
+        }
+    }
+    true
+}
+
+pub unsafe fn window_set_active_pane(w: *mut window, wp: *mut window_pane, notify: i32) -> i32 {
+    // SAFETY: the caller gives a valid window and pane.
+    let (w, wp) = unsafe { (window_id_of(w), pane_id_of(wp)) };
+    i32::from(window_set_active_pane_id(w, wp, notify != 0))
 }
 
 fn window_pane_get_palette(wp: Option<&window_pane>, c: i32) -> i32 {
@@ -1367,16 +1403,33 @@ fn window_pane_get_palette(wp: Option<&window_pane>, c: i32) -> i32 {
     }
 }
 
-pub unsafe fn window_redraw_active_switch(w: *mut window, mut wp: *mut window_pane) {
-    unsafe {
-        if !(*w).modal.is_null() && wp != (*w).modal {
-            return;
-        }
-        if wp == (*w).active {
-            return;
-        }
+pub unsafe fn window_redraw_active_switch(w: *mut window, wp: *mut window_pane) {
+    // SAFETY: the caller gives a valid window and pane.
+    let (w, wp) = unsafe { (window_id_of(w), pane_id_of(wp)) };
+    window_redraw_active_switch_id(w, wp);
+}
 
-        loop {
+/// Redraw the panes from `wp` to the active pane if their active and inactive styles differ, and
+/// bring a floating pane to the front.
+pub fn window_redraw_active_switch_id(w: WindowId, wp: PaneId) {
+    let Some((active, modal)) = window_links(w) else {
+        return;
+    };
+    if modal.is_some() && modal != Some(wp) {
+        return;
+    }
+    if active == Some(wp) {
+        return;
+    }
+    let wptr = window_ptr_any(w);
+    let mut cur = wp;
+    loop {
+        let wp = pane_ptr_any(cur);
+        if wp.is_null() {
+            return;
+        }
+        // SAFETY: the table gives a pointer to a live or closed pane.
+        unsafe {
             // If the active and inactive styles or palettes are different,
             // need to redraw the panes.
             let gc1 = &raw mut (*wp).cached_gc;
@@ -1396,21 +1449,25 @@ pub unsafe fn window_redraw_active_switch(w: *mut window, mut wp: *mut window_pa
                     }
                 }
             }
-            if wp == (*w).active {
-                break;
-            }
+        }
+        let active = window_links(w).and_then(|l| l.0);
+        if active == Some(cur) {
+            break;
+        }
 
-            // If the pane is floating, move to the front.
+        // If the pane is floating, move to the front.
+        // SAFETY: the table gives pointers to a live or closed pane and a live window.
+        unsafe {
             if window_pane_is_floating(wp) {
-                window_pane_list_insert(w, PaneList::ZIndex, wp, PaneListPos::Head);
+                pane_list_insert(w, PaneList::ZIndex, PaneListPos::Head, cur);
                 (*wp).flags |= window_pane_flags::PANE_REDRAW;
-                redraw_invalidate_scene(w);
+                redraw_invalidate_scene(wptr);
             }
+        }
 
-            wp = (*w).active;
-            if wp.is_null() {
-                break;
-            }
+        match active {
+            Some(a) => cur = a,
+            None => break,
         }
     }
 }
@@ -1782,193 +1839,283 @@ pub unsafe fn window_pop_zoom(w: *mut window) -> bool {
     false
 }
 
+/// Make a pane in a window and put it in the lists. `other` is the pane next to the new one (the
+/// active pane if none). Gives none if the window is gone.
+pub fn window_add_pane_id(
+    w: WindowId,
+    other: Option<PaneId>,
+    hlimit: u32,
+    flags: spawn_flags,
+) -> Option<PaneId> {
+    let func = "window_add_pane";
+    let wptr = window_ptr_any(w);
+    if wptr.is_null() {
+        return None;
+    }
+    // SAFETY: the table gives a pointer to a live or closed window.
+    let (sx, sy) = unsafe { ((*wptr).sx, (*wptr).sy) };
+    let (active, modal) = window_links(w)?;
+    let other = other.or(active);
+
+    // SAFETY: as above.
+    let wp = unsafe { pane_id_of(window_pane_create(wptr, sx, sy, hlimit)) };
+    let list = PaneList::Panes;
+    if pane_list_is_empty(w, list) {
+        log_debug!("{}: @{} at start", func, w.0);
+        pane_list_insert(w, list, PaneListPos::Head, wp);
+    } else if flags.intersects(SPAWN_BEFORE) {
+        log_debug!("{}: @{} before %%{}", func, w.0, wp.0);
+        let pos = match other {
+            _ if flags.intersects(SPAWN_FULLSIZE) => PaneListPos::Head,
+            // C reads a null pane here and crashes: the pane goes to the end.
+            None => PaneListPos::Tail,
+            Some(o) => PaneListPos::Before(o),
+        };
+        pane_list_insert(w, list, pos, wp);
+    } else {
+        log_debug!("{}: @{} after %%{}", func, w.0, wp.0);
+        let pos = match other {
+            _ if flags.intersects(SPAWN_FULLSIZE | spawn_flags::SPAWN_FLOATING) => {
+                PaneListPos::Tail
+            }
+            // C reads a null pane here and crashes: the pane goes to the end.
+            None => PaneListPos::Tail,
+            Some(o) => PaneListPos::After(o),
+        };
+        pane_list_insert(w, list, pos, wp);
+    }
+    let pos = match modal {
+        _ if !flags.intersects(spawn_flags::SPAWN_FLOATING) => PaneListPos::Tail,
+        Some(m) => PaneListPos::After(m),
+        None => PaneListPos::Head,
+    };
+    pane_list_insert(w, PaneList::ZIndex, pos, wp);
+
+    // SAFETY: as above.
+    unsafe { redraw_invalidate_scene(wptr) };
+    Some(wp)
+}
+
+/// `window_add_pane_id` for the old code that has pointers.
+///
+/// # Safety
+/// `w` points to a live window, and `other` is null or points to a live pane.
 pub unsafe fn window_add_pane(
     w: *mut window,
-    mut other: *mut window_pane,
+    other: *mut window_pane,
     hlimit: u32,
     flags: spawn_flags,
 ) -> *mut window_pane {
-    let func = "window_add_pane";
-    unsafe {
-        if other.is_null() {
-            other = (*w).active;
-        }
+    // SAFETY: the caller gives a valid window, and a valid pane if `other` is not null.
+    let (w, other) = unsafe { (window_id_of(w), pane_id_opt(other)) };
+    window_add_pane_id(w, other, hlimit, flags).map_or(null_mut(), pane_ptr_any)
+}
 
-        let wp = window_pane_create(w, (*w).sx, (*w).sy, hlimit);
-        if window_panes_empty(w) {
-            log_debug!("{}: @{} at start", func, (*w).id);
-            window_pane_list_insert(w, PaneList::Panes, wp, PaneListPos::Head);
-        } else if flags.intersects(SPAWN_BEFORE) {
-            log_debug!("{}: @{} before %%{}", func, (*w).id, (*wp).id);
-            if flags.intersects(SPAWN_FULLSIZE) {
-                window_pane_list_insert(w, PaneList::Panes, wp, PaneListPos::Head);
-            } else if other.is_null() {
-                // C reads a null pane here and crashes: the pane goes to the end.
-                window_pane_list_insert(w, PaneList::Panes, wp, PaneListPos::Tail);
-            } else {
-                let pos = window_pane_list_before(other);
-                window_pane_list_insert(w, PaneList::Panes, wp, pos);
-            }
-        } else {
-            log_debug!("{}: @{} after %%{}", func, (*w).id, (*wp).id);
-            if flags.intersects(SPAWN_FULLSIZE | spawn_flags::SPAWN_FLOATING) {
-                window_pane_list_insert(w, PaneList::Panes, wp, PaneListPos::Tail);
-            } else if other.is_null() {
-                // C reads a null pane here and crashes: the pane goes to the end.
-                window_pane_list_insert(w, PaneList::Panes, wp, PaneListPos::Tail);
-            } else {
-                let pos = window_pane_list_after(other);
-                window_pane_list_insert(w, PaneList::Panes, wp, pos);
-            }
-        }
-        if !flags.intersects(spawn_flags::SPAWN_FLOATING) {
-            window_pane_list_insert(w, PaneList::ZIndex, wp, PaneListPos::Tail);
-        } else if !(*w).modal.is_null() {
-            let pos = window_pane_list_after((*w).modal);
-            window_pane_list_insert(w, PaneList::ZIndex, wp, pos);
-        } else {
-            window_pane_list_insert(w, PaneList::ZIndex, wp, PaneListPos::Head);
-        }
-
-        redraw_invalidate_scene(w);
-        wp
-    }
+/// The active and the modal pane of a window, or none if the window is gone.
+fn window_links(w: WindowId) -> Option<(Option<PaneId>, Option<PaneId>)> {
+    with_state(|st| st.windows.with_any(w, |w| (w.active_id, w.modal_id)))
 }
 
 pub unsafe fn window_lost_pane(w: *mut window, wp: *mut window_pane) {
-    unsafe { window_lost_pane_after_remove(w, wp, None) }
+    // SAFETY: the caller gives a valid window and pane.
+    unsafe { window_lost_pane_id(window_id_of(w), pane_id_of(wp)) }
 }
 
-/// `window_lost_pane` for a pane that already left the list of panes of its window. `stale` is
-/// what `pane_neighbours` read before the pane left: C reads the links of the removed list entry
-/// to choose the new active pane. None if the pane is still in the list.
+/// A pane is gone from a window: forget it in the links, and choose a new active pane.
+pub fn window_lost_pane_id(w: WindowId, wp: PaneId) {
+    window_lost_pane_after_remove_id(w, wp, None);
+}
+
+/// `window_lost_pane_after_remove_id` for the old code that has pointers.
+///
+/// # Safety
+/// `w` points to a live window and `wp` to a live pane.
 pub unsafe fn window_lost_pane_after_remove(
     w: *mut window,
     wp: *mut window_pane,
     stale: Option<PaneNeighbours>,
 ) {
-    unsafe {
-        log_debug!("{}: @{} pane %%{}", "window_lost_pane", (*w).id, (*wp).id);
+    // SAFETY: the caller gives a valid window and pane.
+    unsafe { window_lost_pane_after_remove_id(window_id_of(w), pane_id_of(wp), stale) }
+}
 
-        if wp == marked_wp() {
-            server_clear_marked();
-        }
-        if (*w).modal_last == pane_id_opt(wp) {
-            (*w).modal_last = None;
-        }
-        if (*w).was_zoomed == pane_id_opt(wp) {
-            (*w).was_zoomed = None;
-        }
-
-        window_pane_stack_remove(w, wp);
-        if wp == (*w).active {
-            let mut lastwp = null_mut();
-            if wp == (*w).modal {
-                lastwp = (*w).modal_last.map_or(null_mut(), pane_ptr_any);
-                window_link_modal(w, null_mut());
-                (*w).modal_last = None;
-            }
-            if !lastwp.is_null() && window_has_pane(w, lastwp) {
-                window_link_active(w, lastwp);
-            } else {
-                window_link_active(w, window_last_pane_first(w));
-            }
-            if (*w).active.is_null() {
-                let (prev, next) = match stale {
-                    Some(n) => (n.prev, n.next),
-                    None => {
-                        let (w, wp) = (window_id_of(w), pane_id_of(wp));
-                        (
-                            pane_list_neighbour(w, PaneList::Panes, wp, false).map(|i| i.id),
-                            pane_list_neighbour(w, PaneList::Panes, wp, true).map(|i| i.id),
-                        )
-                    }
-                };
-                window_link_active_id(window_id_of(w), prev);
-                if (*w).active.is_null() {
-                    window_link_active_id(window_id_of(w), next);
-                }
-            }
-            if !(*w).active.is_null() {
-                window_pane_stack_remove(w, (*w).active);
-                (*(*w).active).flags |= window_pane_flags::PANE_CHANGED;
-                window_fire_pane_changed(w, (*w).active, wp);
-                window_update_focus(w);
-            }
-        } else if wp == (*w).modal {
-            window_link_modal(w, null_mut());
-            (*w).modal_last = None;
-        }
-        redraw_invalidate_scene(w);
+/// `window_lost_pane_id` for a pane that already left the list of panes of its window. `stale` is
+/// what `pane_neighbours` read before the pane left: C reads the links of the removed list entry
+/// to choose the new active pane. None if the pane is still in the list.
+pub fn window_lost_pane_after_remove_id(w: WindowId, wp: PaneId, stale: Option<PaneNeighbours>) {
+    log_debug!("{}: @{} pane %%{}", "window_lost_pane", w.0, wp.0);
+    let wptr = window_ptr_any(w);
+    if wptr.is_null() {
+        return;
     }
+    if pane_ptr_any(wp) == marked_wp() {
+        // SAFETY: nothing is borrowed here.
+        unsafe { server_clear_marked() };
+    }
+    with_state(|st| {
+        st.windows.with_mut_any(w, |w| {
+            if w.modal_last == Some(wp) {
+                w.modal_last = None;
+            }
+            if w.was_zoomed == Some(wp) {
+                w.was_zoomed = None;
+            }
+        })
+    });
+
+    window_pane_stack_remove_id(w, wp);
+    let Some((active, modal)) = window_links(w) else {
+        return;
+    };
+    if active == Some(wp) {
+        let mut last = None;
+        if modal == Some(wp) {
+            last = with_state(|st| st.windows.with_mut_any(w, |w| w.modal_last.take())).flatten();
+            window_link_modal_id(w, None);
+        }
+        match last.filter(|&l| window_has_pane_id(w, l)) {
+            Some(l) => window_link_active_id(w, Some(l)),
+            None => window_link_active_id(w, pane_list_first(w, PaneList::LastPanes).map(|i| i.id)),
+        }
+        if window_links(w).and_then(|l| l.0).is_none() {
+            let (prev, next) = match stale {
+                Some(n) => (n.prev, n.next),
+                None => (
+                    pane_list_neighbour(w, PaneList::Panes, wp, false).map(|i| i.id),
+                    pane_list_neighbour(w, PaneList::Panes, wp, true).map(|i| i.id),
+                ),
+            };
+            window_link_active_id(w, prev);
+            if window_links(w).and_then(|l| l.0).is_none() {
+                window_link_active_id(w, next);
+            }
+        }
+        if let Some(a) = window_links(w).and_then(|l| l.0) {
+            window_pane_stack_remove_id(w, a);
+            with_state(|st| {
+                st.panes
+                    .with_mut_any(a, |p| p.flags |= window_pane_flags::PANE_CHANGED)
+            });
+            // SAFETY: the table gives pointers to a live window and panes.
+            unsafe { window_fire_pane_changed(wptr, pane_ptr_any(a), pane_ptr_any(wp)) };
+            window_update_focus_id(w);
+        }
+    } else if modal == Some(wp) {
+        window_link_modal_id(w, None);
+        with_state(|st| st.windows.with_mut_any(w, |w| w.modal_last = None));
+    }
+    // SAFETY: the table gives a pointer to a live window.
+    unsafe { redraw_invalidate_scene(wptr) };
 }
 
 pub unsafe fn window_remove_pane(w: *mut window, wp: *mut window_pane) {
-    unsafe {
-        window_lost_pane(w, wp);
+    // SAFETY: the caller gives a valid window and pane.
+    unsafe { window_remove_pane_id(window_id_of(w), pane_id_of(wp)) }
+}
 
-        window_pane_list_remove(w, PaneList::Panes, wp);
-        window_pane_list_remove(w, PaneList::ZIndex, wp);
-        redraw_invalidate_scene(w);
-        window_pane_destroy(wp);
+/// Take a pane out of a window and destroy it.
+pub fn window_remove_pane_id(w: WindowId, wp: PaneId) {
+    window_lost_pane_id(w, wp);
+
+    pane_list_remove(w, PaneList::Panes, wp);
+    pane_list_remove(w, PaneList::ZIndex, wp);
+    // SAFETY: the table gives pointers to a live window and pane; `window_pane_destroy` is the
+    // last use of the pane.
+    unsafe {
+        redraw_invalidate_scene(window_ptr_any(w));
+        window_pane_destroy(pane_ptr_any(wp));
     }
 }
 
-pub unsafe fn window_pane_at_index(w: *mut window, idx: u32) -> *mut window_pane {
-    unsafe {
-        let n: u32 = options_get_number___::<u32>(&*(*w).options_ptr(), "pane-base-index");
-
-        for (wp, n) in window_panes(w).map(NonNull::as_ptr).zip(n..) {
-            if n == idx {
-                return wp;
-            }
-        }
-
-        null_mut()
+/// The `pane-base-index` of a window (0 if the window is gone).
+fn pane_base_index(w: WindowId) -> u32 {
+    let wptr = window_ptr_any(w);
+    if wptr.is_null() {
+        return 0;
     }
+    // SAFETY: the table gives a pointer to a live or closed window.
+    unsafe { options_get_number___::<u32>(&*(*wptr).options_ptr(), "pane-base-index") }
+}
+
+/// The ID of the window of a pane.
+fn pane_window_id(wp: PaneId) -> Option<WindowId> {
+    with_state(|st| st.panes.with_any(wp, |p| p.window_id)).flatten()
+}
+
+/// The pane with a number (the place in the list of panes plus `pane-base-index`).
+pub fn window_pane_at_index_id(w: WindowId, idx: u32) -> Option<PaneId> {
+    let at = idx.checked_sub(pane_base_index(w))?;
+    with_pane_list(w, PaneList::Panes, |v| v.get(at as usize).map(|i| i.id)).flatten()
+}
+
+pub unsafe fn window_pane_at_index(w: *mut window, idx: u32) -> *mut window_pane {
+    // SAFETY: the caller gives a valid window.
+    window_pane_at_index_id(unsafe { window_id_of(w) }, idx).map_or(null_mut(), pane_ptr_any)
+}
+
+/// The pane `n` places after a pane in the list of panes, and round to the first.
+pub fn window_pane_next_by_number_id(w: WindowId, wp: Option<PaneId>, n: u32) -> Option<PaneId> {
+    let mut cur = wp;
+    for _ in 0..n {
+        cur = cur
+            .and_then(|p| pane_list_neighbour(w, PaneList::Panes, p, true))
+            .or_else(|| pane_list_first(w, PaneList::Panes))
+            .map(|i| i.id);
+    }
+    cur
 }
 
 pub unsafe fn window_pane_next_by_number(
     w: *mut window,
-    mut wp: *mut window_pane,
+    wp: *mut window_pane,
     n: u32,
 ) -> *mut window_pane {
-    unsafe {
-        for _ in 0..n {
-            wp = window_pane_next(w, wp);
-            if wp.is_null() {
-                wp = window_pane_first(w);
-            }
-        }
-    }
+    // SAFETY: the caller gives a valid window, and a valid pane if `wp` is not null.
+    let (w, wp) = unsafe { (window_id_of(w), pane_id_opt(wp)) };
+    window_pane_next_by_number_id(w, wp, n).map_or(null_mut(), pane_ptr_any)
+}
 
-    wp
+/// The pane `n` places before a pane in the list of panes, and round to the last.
+pub fn window_pane_previous_by_number_id(
+    w: WindowId,
+    wp: Option<PaneId>,
+    n: u32,
+) -> Option<PaneId> {
+    let mut cur = wp;
+    for _ in 0..n {
+        cur = cur
+            .and_then(|p| pane_list_neighbour(w, PaneList::Panes, p, false))
+            .or_else(|| pane_list_last(w, PaneList::Panes))
+            .map(|i| i.id);
+    }
+    cur
 }
 
 pub unsafe fn window_pane_previous_by_number(
     w: *mut window,
-    mut wp: *mut window_pane,
+    wp: *mut window_pane,
     n: u32,
 ) -> *mut window_pane {
-    unsafe {
-        for _ in 0..n {
-            wp = window_pane_prev(w, wp);
-            if wp.is_null() {
-                wp = window_pane_last(w);
-            }
-        }
-    }
+    // SAFETY: the caller gives a valid window, and a valid pane if `wp` is not null.
+    let (w, wp) = unsafe { (window_id_of(w), pane_id_opt(wp)) };
+    window_pane_previous_by_number_id(w, wp, n).map_or(null_mut(), pane_ptr_any)
+}
 
-    wp
+/// The number of a pane (its place in the list of panes plus `pane-base-index`), and whether the
+/// pane is in the list. If it is not, the number is the one after the last pane.
+pub fn window_pane_index_id(wp: PaneId) -> (u32, bool) {
+    let Some(w) = pane_window_id(wp) else {
+        return (0, false);
+    };
+    let (at, found) = pane_list_index(w, PaneList::Panes, wp);
+    (pane_base_index(w) + at, found)
 }
 
 pub unsafe fn window_pane_index(wp: *mut window_pane, i: *mut u32) -> i32 {
+    // SAFETY: the caller gives a valid pane and a place for the number.
     unsafe {
-        let w = (*wp).window;
-
-        *i = options_get_number___::<u32>(&*(*w).options_ptr(), "pane-base-index") as _;
-        let (at, found) = pane_list_index(window_id_of(w), PaneList::Panes, pane_id_of(wp));
-        *i += at;
+        let (at, found) = window_pane_index_id(pane_id_of(wp));
+        *i = at;
         if found { 0 } else { -1 }
     }
 }
@@ -2006,64 +2153,91 @@ pub unsafe fn window_pane_is_floating_with_hidden(wp: *mut window_pane) -> bool 
 
 /// The place of a pane in the stacking order: the number of floating panes in front of it, and one
 /// more for a tiled pane (which is behind all of them). -1 if the pane is not in the window.
-pub unsafe fn window_pane_zindex(wp: *mut window_pane, i: *mut u32) -> i32 {
-    unsafe {
-        let w = (*wp).window;
-
-        *i = 0;
-        for wq in window_z_panes(w).map(NonNull::as_ptr) {
-            if wq == wp {
-                if !window_pane_is_floating(wp) {
-                    *i += 1;
-                }
-                return 0;
+pub fn window_pane_zindex_id(wp: PaneId) -> (u32, bool) {
+    let Some(w) = pane_window_id(wp) else {
+        return (0, false);
+    };
+    with_pane_list(w, PaneList::ZIndex, |v| {
+        let mut i = 0;
+        for item in v {
+            // SAFETY: the pointer of an item is the table pointer of a live pane.
+            let floating = unsafe { window_pane_is_floating(item.ptr.as_ptr()) };
+            if item.id == wp {
+                return (i + u32::from(!floating), true);
             }
-            if window_pane_is_floating(wq) {
-                *i += 1;
-            }
+            i += u32::from(floating);
         }
-        -1
+        (i, false)
+    })
+    .unwrap_or((0, false))
+}
+
+pub unsafe fn window_pane_zindex(wp: *mut window_pane, i: *mut u32) -> i32 {
+    // SAFETY: the caller gives a valid pane and a place for the number.
+    unsafe {
+        let (at, found) = window_pane_zindex_id(pane_id_of(wp));
+        *i = at;
+        if found { 0 } else { -1 }
+    }
+}
+
+/// The place of a pane in the list of the last panes of its window, the most recent first, and
+/// whether the pane is in the list.
+pub fn window_pane_last_index_id(wp: PaneId) -> (u32, bool) {
+    match pane_window_id(wp) {
+        Some(w) => pane_list_index(w, PaneList::LastPanes, wp),
+        None => (0, false),
     }
 }
 
 /// The place of a pane in the list of the last panes of its window, the most recent first. -1 if the
 /// pane is not in the list.
 pub unsafe fn window_pane_last_index(wp: *mut window_pane, i: *mut u32) -> i32 {
+    // SAFETY: the caller gives a valid pane and a place for the number.
     unsafe {
-        let w = (*wp).window;
-
-        let (at, found) = pane_list_index(window_id_of(w), PaneList::LastPanes, pane_id_of(wp));
+        let (at, found) = window_pane_last_index_id(pane_id_of(wp));
         *i = at;
         if found { 0 } else { -1 }
     }
 }
 
 /// Count the panes of a window, with the floating panes if `with_floating` is set.
-pub unsafe fn window_count_panes(w: *mut window, with_floating: bool) -> u32 {
-    unsafe {
-        window_panes(w)
-            .filter(|wp| with_floating || !window_pane_is_floating(wp.as_ptr()))
+pub fn window_count_panes_id(w: WindowId, with_floating: bool) -> u32 {
+    with_pane_list(w, PaneList::Panes, |v| {
+        v.iter()
+            // SAFETY: the pointer of an item is the table pointer of a live pane.
+            .filter(|i| with_floating || !unsafe { window_pane_is_floating(i.ptr.as_ptr()) })
             .count() as u32
+    })
+    .unwrap_or(0)
+}
+
+/// Count the panes of a window, with the floating panes if `with_floating` is set.
+pub unsafe fn window_count_panes(w: *mut window, with_floating: bool) -> u32 {
+    // SAFETY: the caller gives a valid window.
+    window_count_panes_id(unsafe { window_id_of(w) }, with_floating)
+}
+
+/// Destroy all the panes of a window.
+pub fn window_destroy_panes_id(w: WindowId) {
+    while let Some(i) = pane_list_first(w, PaneList::LastPanes) {
+        window_pane_stack_remove_id(w, i.id);
     }
+
+    while let Some(i) = pane_list_first(w, PaneList::Panes) {
+        pane_list_remove(w, PaneList::Panes, i.id);
+        pane_list_remove(w, PaneList::ZIndex, i.id);
+        // SAFETY: the pointer of an item is the table pointer of a live pane.
+        unsafe { window_pane_destroy(i.ptr.as_ptr()) };
+    }
+    // The cached scenes point to the panes that are gone.
+    // SAFETY: the table gives a pointer to a live window.
+    unsafe { redraw_invalidate_scene(window_ptr_any(w)) };
 }
 
 pub unsafe fn window_destroy_panes(w: *mut window) {
-    let mut wp: *mut window_pane;
-    unsafe {
-        while !window_last_pane_first(w).is_null() {
-            wp = window_last_pane_first(w);
-            window_pane_stack_remove(w, wp);
-        }
-
-        while !window_panes_empty(w) {
-            wp = window_pane_first(w);
-            window_pane_list_remove(w, PaneList::Panes, wp);
-            window_pane_list_remove(w, PaneList::ZIndex, wp);
-            window_pane_destroy(wp);
-        }
-        // The cached scenes point to the panes that are gone.
-        redraw_invalidate_scene(w);
-    }
+    // SAFETY: the caller gives a valid window.
+    window_destroy_panes_id(unsafe { window_id_of(w) });
 }
 
 pub unsafe fn window_printable_flags(wl: *mut winlink, escape: i32) -> *const u8 {
@@ -2115,34 +2289,52 @@ pub unsafe fn window_printable_flags(wl: *mut winlink, escape: i32) -> *const u8
 }
 
 /// The flags of a pane for the `pane_flags` format: * active, - last, Z zoomed, F floating, O modal.
-pub unsafe fn window_pane_printable_flags(wp: *mut window_pane) -> String {
-    unsafe {
-        let w = (*wp).window;
-        let mut flags = String::new();
+pub fn window_pane_printable_flags_id(wp: PaneId) -> String {
+    let mut flags = String::new();
+    let Some(w) = pane_window_id(wp) else {
+        return flags;
+    };
+    let Some((active, modal)) = window_links(w) else {
+        return flags;
+    };
+    let pane_flags =
+        with_state(|st| st.panes.with_any(wp, |p| p.flags)).unwrap_or(window_pane_flags::empty());
 
-        if wp == (*w).active {
-            flags.push('*');
-        }
-        if wp == window_last_pane_first(w) {
-            flags.push('-');
-        }
-        if (*wp).flags.intersects(window_pane_flags::PANE_ZOOMED) {
-            flags.push('Z');
-        }
-        if window_pane_is_floating(wp) {
-            flags.push('F');
-        }
-        if (*wp)
-            .flags
-            .intersects(window_pane_flags::PANE_FLOATOVERZOOM)
-        {
-            flags.push('A');
-        }
-        if wp == (*w).modal {
-            flags.push('O');
-        }
-        flags
+    if active == Some(wp) {
+        flags.push('*');
     }
+    if pane_list_first(w, PaneList::LastPanes).map(|i| i.id) == Some(wp) {
+        flags.push('-');
+    }
+    if pane_flags.intersects(window_pane_flags::PANE_ZOOMED) {
+        flags.push('Z');
+    }
+    if pane_is_floating_id(wp) {
+        flags.push('F');
+    }
+    if pane_flags.intersects(window_pane_flags::PANE_FLOATOVERZOOM) {
+        flags.push('A');
+    }
+    if modal == Some(wp) {
+        flags.push('O');
+    }
+    flags
+}
+
+/// Is a pane floating? False if the pane is gone.
+fn pane_is_floating_id(wp: PaneId) -> bool {
+    let p = pane_ptr_any(wp);
+    // SAFETY: the table gives a pointer to a live or closed pane, or null.
+    !p.is_null() && unsafe { window_pane_is_floating(p) }
+}
+
+/// The flags of a pane for the `pane_flags` format (adapter for the old code that has pointers).
+///
+/// # Safety
+/// `wp` points to a live or closed pane.
+pub unsafe fn window_pane_printable_flags(wp: *mut window_pane) -> String {
+    // SAFETY: the caller gives a valid pane.
+    window_pane_printable_flags_id(unsafe { pane_id_of(wp) })
 }
 
 pub fn window_pane_find_by_id_str(s: &str) -> *mut window_pane {
@@ -3829,12 +4021,24 @@ pub unsafe fn window_pane_list_after(wp: *mut window_pane) -> PaneListPos {
 }
 
 /// Put a pane on the top of the stack of the last panes of a window, and mark it as visited.
+pub fn window_pane_stack_push_id(w: WindowId, wp: PaneId) {
+    window_pane_stack_remove_id(w, wp);
+    pane_list_insert(w, PaneList::LastPanes, PaneListPos::Head, wp);
+    with_state(|st| {
+        st.panes
+            .with_mut_any(wp, |p| p.flags |= window_pane_flags::PANE_VISITED)
+    });
+}
+
+/// `window_pane_stack_push_id` for the old code that has pointers (`wp` can be null).
+///
+/// # Safety
+/// `w` points to a live window, and `wp` is null or points to a live pane.
 pub unsafe fn window_pane_stack_push(w: *mut window, wp: *mut window_pane) {
+    // SAFETY: the caller gives a valid window, and a valid pane if `wp` is not null.
     unsafe {
         if !wp.is_null() {
-            window_pane_stack_remove(w, wp);
-            window_pane_list_insert(w, PaneList::LastPanes, wp, PaneListPos::Head);
-            (*wp).flags |= window_pane_flags::PANE_VISITED;
+            window_pane_stack_push_id(window_id_of(w), pane_id_of(wp));
         }
     }
 }
@@ -3843,18 +4047,35 @@ pub unsafe fn window_pane_stack_push(w: *mut window, wp: *mut window_pane) {
 /// mark is the pane's own: C takes the entry out of the list that holds it, whichever head is
 /// given (swap-pane between windows leaves a pane in the stack of its old window). So if the
 /// pane is not in the stack of `w`, it leaves the stack of the window that holds it.
-pub unsafe fn window_pane_stack_remove(w: *mut window, wp: *mut window_pane) {
-    unsafe {
-        if !wp.is_null() && (*wp).flags.intersects(window_pane_flags::PANE_VISITED) {
-            let (w, id) = (window_id_of(w), pane_id_of(wp));
-            if !pane_list_remove(w, PaneList::LastPanes, id) {
-                for o in all_window_ids().collect::<Vec<_>>() {
-                    if pane_list_remove(o, PaneList::LastPanes, id) {
-                        break;
-                    }
+pub fn window_pane_stack_remove_id(w: WindowId, wp: PaneId) {
+    let visited = with_state(|st| {
+        st.panes
+            .with_any(wp, |p| p.flags.intersects(window_pane_flags::PANE_VISITED))
+    });
+    if visited == Some(true) {
+        if !pane_list_remove(w, PaneList::LastPanes, wp) {
+            for o in all_window_ids().collect::<Vec<_>>() {
+                if pane_list_remove(o, PaneList::LastPanes, wp) {
+                    break;
                 }
             }
-            (*wp).flags &= !window_pane_flags::PANE_VISITED;
+        }
+        with_state(|st| {
+            st.panes
+                .with_mut_any(wp, |p| p.flags &= !window_pane_flags::PANE_VISITED)
+        });
+    }
+}
+
+/// `window_pane_stack_remove_id` for the old code that has pointers (`wp` can be null).
+///
+/// # Safety
+/// `w` points to a live window, and `wp` is null or points to a live pane.
+pub unsafe fn window_pane_stack_remove(w: *mut window, wp: *mut window_pane) {
+    // SAFETY: the caller gives a valid window, and a valid pane if `wp` is not null.
+    unsafe {
+        if !wp.is_null() {
+            window_pane_stack_remove_id(window_id_of(w), pane_id_of(wp));
         }
     }
 }
@@ -5359,6 +5580,62 @@ mod tests {
                 assert!(std::panic::catch_unwind(graph_check).is_err());
             }
         }
+    }
+
+    #[test]
+    fn the_list_functions_on_ids_count_walk_round_and_find_places() {
+        window_with_panes(917, 3);
+        let (w, ids) = (WindowId(917), [PaneId(0), PaneId(1), PaneId(2)]);
+        for id in ids {
+            window_pane_link_window_id(id, Some(w));
+            pane_list_insert(w, PaneList::Panes, PaneListPos::Tail, id);
+        }
+        // Z order p2 p0 p1, stack of last panes p1 p0.
+        for id in [ids[2], ids[0], ids[1]] {
+            pane_list_insert(w, PaneList::ZIndex, PaneListPos::Tail, id);
+        }
+        window_pane_stack_push_id(w, ids[0]);
+        window_pane_stack_push_id(w, ids[1]);
+
+        assert_eq!(window_count_panes_id(w, true), 3);
+        assert_eq!(window_count_panes_id(w, false), 3);
+        assert!(window_has_pane_id(w, ids[1]));
+        assert!(!window_has_pane_id(w, PaneId(9)));
+        // The next pane wraps to the first, the previous to the last, and 0 stays.
+        let some = Some;
+        assert_eq!(
+            window_pane_next_by_number_id(w, some(ids[1]), 0),
+            some(ids[1])
+        );
+        assert_eq!(
+            window_pane_next_by_number_id(w, some(ids[1]), 2),
+            some(ids[0])
+        );
+        assert_eq!(window_pane_next_by_number_id(w, None, 1), some(ids[0]));
+        assert_eq!(
+            window_pane_previous_by_number_id(w, some(ids[0]), 1),
+            some(ids[2])
+        );
+        assert_eq!(window_pane_previous_by_number_id(w, None, 0), None);
+        // A pane that is not floating counts one after the floating panes in front of it.
+        assert_eq!(window_pane_zindex_id(ids[1]), (1, true));
+        assert_eq!(window_pane_zindex_id(PaneId(9)), (0, false));
+        assert_eq!(window_pane_last_index_id(ids[1]), (0, true));
+        assert_eq!(window_pane_last_index_id(ids[0]), (1, true));
+        assert_eq!(window_pane_last_index_id(ids[2]), (2, false));
+        // A pane that is not marked as visited stays in the stack.
+        with_state(|st| {
+            st.panes
+                .with_mut_any(ids[1], |p| p.flags &= !window_pane_flags::PANE_VISITED)
+        });
+        window_pane_stack_remove_id(w, ids[1]);
+        assert_eq!(window_last_pane_ids(w), [ids[1], ids[0]]);
+        window_pane_stack_remove_id(w, ids[0]);
+        assert_eq!(window_last_pane_ids(w), [ids[1]]);
+    }
+
+    fn window_last_pane_ids(w: WindowId) -> Vec<PaneId> {
+        with_pane_list(w, PaneList::LastPanes, |v| v.iter().map(|i| i.id).collect()).unwrap()
     }
 
     #[test]
