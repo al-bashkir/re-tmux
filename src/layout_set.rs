@@ -185,7 +185,7 @@ unsafe fn layout_set_finish(w: *mut window, func: *const u8) {
             -1,
             -1,
         );
-        events_fire_window("window-layout-changed", w);
+        events_fire_window("window-layout-changed", window_id_of(w));
         server_redraw_window(w);
     }
 }

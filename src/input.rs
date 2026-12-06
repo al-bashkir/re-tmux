@@ -1222,7 +1222,7 @@ pub unsafe fn input_parse_buffer(wp: *mut window_pane, buf: *const u8, len: usiz
         window_update_activity(NonNull::new((*wp).window).unwrap());
         if !(*wp).flags.intersects(window_pane_flags::PANE_ACTIVITY) {
             (*wp).flags |= window_pane_flags::PANE_ACTIVITY;
-            events_fire_pane("pane-activity", wp);
+            events_fire_pane("pane-activity", pane_id_of(wp));
         }
         (*wp).flags |= window_pane_flags::PANE_CHANGED;
 
@@ -1529,7 +1529,7 @@ unsafe fn input_c0_dispatch(ictx: *mut input_ctx) -> i32 {
             NUL => (),
             BEL => {
                 if !wp.is_null() {
-                    events_fire_pane("pane-bell", wp);
+                    events_fire_pane("pane-bell", pane_id_of(wp));
                     alerts_queue(NonNull::new((*wp).window).unwrap(), window_flag::BELL);
                 }
             }
@@ -2750,13 +2750,7 @@ unsafe fn input_enter_osc(ictx: *mut input_ctx) {
 /// Fire the event for a new title of a pane, with the title that was set.
 pub(crate) unsafe fn input_fire_pane_title_changed(wp: *mut window_pane, title: *const u8) {
     unsafe {
-        let mut ep = event_payload_create();
-        let mut fs: cmd_find_state = zeroed();
-
-        cmd_find_from_pane(&raw mut fs, wp, cmd_find_flags::empty());
-        event_payload_set_target(&mut ep, &raw const fs);
-        event_payload_set_pane(&mut ep, "pane", wp);
-        event_payload_set_window(&mut ep, "window", (*wp).window);
+        let mut ep = events_pane_payload(pane_id_of(wp));
         event_payload_set_string(
             &mut ep,
             "new_title",
@@ -3424,7 +3418,7 @@ unsafe fn input_osc_133(ictx: *mut input_ctx, p: *const u8) {
                 }
                 if !wp.is_null() {
                     (*wp).last_prompt_time = libc::time(null_mut());
-                    events_fire_pane("pane-shell-prompt", wp);
+                    events_fire_pane("pane-shell-prompt", pane_id_of(wp));
                 }
             }
             b'P' => {
@@ -3590,7 +3584,7 @@ unsafe fn input_osc_52(ictx: *mut input_ctx, p: *const u8) {
             screen_write_start_pane(&raw mut ctx, wp, null_mut());
             screen_write_setselection(&raw mut ctx, clip.as_ptr(), out, outlen as u32);
             screen_write_stop(&raw mut ctx);
-            events_fire_pane("pane-set-clipboard", wp);
+            events_fire_pane("pane-set-clipboard", pane_id_of(wp));
             paste_add(null(), out, outlen as usize);
         }
     }

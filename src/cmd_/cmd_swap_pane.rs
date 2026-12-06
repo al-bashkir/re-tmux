@@ -200,9 +200,9 @@ unsafe fn cmd_swap_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
                 window_fire_pane_moved(src_wp, src_w, src_idx, dst_w, dst_idx);
                 window_fire_pane_moved(dst_wp, dst_w, dst_idx, src_w, src_idx);
             }
-            events_fire_window("window-layout-changed", src_w);
+            events_fire_window("window-layout-changed", window_id_of(src_w));
             if src_w != dst_w {
-                events_fire_window("window-layout-changed", dst_w);
+                events_fire_window("window-layout-changed", window_id_of(dst_w));
             }
         }
 

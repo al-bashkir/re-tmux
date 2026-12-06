@@ -1516,10 +1516,10 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
                 if key == keyc::KEYC_FOCUS_OUT as u64 {
                     (*c).flags &= !client_flag::FOCUSED;
                     window_update_focus((*(*(*c).session).curw).window);
-                    events_fire_client("client-focus-out", c);
+                    events_fire_client("client-focus-out", client_id_of(c));
                 } else if key == keyc::KEYC_FOCUS_IN as u64 {
                     (*c).flags |= client_flag::FOCUSED;
-                    events_fire_client("client-focus-in", c);
+                    events_fire_client("client-focus-in", client_id_of(c));
                     window_update_focus((*(*(*c).session).curw).window);
                 }
 

@@ -73,7 +73,7 @@ unsafe fn cmd_break_pane_float(
         }
         layout_fix_offsets(w);
         layout_fix_panes(w, null_mut());
-        events_fire_window("window-layout-changed", w);
+        events_fire_window("window-layout-changed", window_id_of(w));
         server_redraw_window(w);
 
         cmd_retval::CMD_RETURN_NORMAL
@@ -198,7 +198,7 @@ pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
         colour_palette_from_option(Some(&mut (*wp).palette), (*wp).options_ptr());
 
         window_remove_ref(w, c!("cmd_break_pane_exec"));
-        events_fire_window("window-created", w);
+        events_fire_window("window-created", window_id_of(w));
         window_fire_pane_moved(wp, old_w, old_idx, w, (*wl).idx);
         if !args_has(args, 'd') {
             session_select(dst_s, (*wl).idx);

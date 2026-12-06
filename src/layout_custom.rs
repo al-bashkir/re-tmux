@@ -544,7 +544,7 @@ unsafe fn layout_parse_apply(
 
         // Backwards compatibility.
         if pctx.version == 1 {
-            events_fire_window("window-layout-changed", w);
+            events_fire_window("window-layout-changed", window_id_of(w));
         }
 
         Ok(())

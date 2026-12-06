@@ -126,21 +126,120 @@ pub unsafe fn events_fire(name: &str, mut ep: event_payload) {
     drop(ep);
 }
 
-/// Fire a client event.
-pub unsafe fn events_fire_client(name: &str, c: *mut client) {
-    // SAFETY: the caller gives a valid client.
-    unsafe {
-        let mut ep = event_payload_create();
-        let mut fs: cmd_find_state = zeroed();
+/// Set the target of a payload from the state that a `cmd_find_from_*` call made (adapter for
+/// the code that finds with a `cmd_find_state`: the state has raw pointers).
+fn events_set_target_state(ep: &mut event_payload, fs: &cmd_find_state) {
+    // SAFETY: a `cmd_find_from_*` call made the state, so its pointers are valid.
+    unsafe { event_payload_set_target(ep, fs) };
+}
 
-        cmd_find_from_client(&raw mut fs, c, cmd_find_flags::empty());
-        event_payload_set_target(&mut ep, &raw const fs);
-        event_payload_set_client(&mut ep, "client", c);
+/// Set the target of a payload to a session (adapter for `cmd_find`). A session that is not live
+/// has no target.
+pub fn events_set_target_session(ep: &mut event_payload, s: SessionId) {
+    let s = session_ptr(s);
+    if s.is_null() {
+        return;
+    }
+    let mut fs = cmd_find_state::default();
+    // SAFETY: `s` is a live session.
+    unsafe { cmd_find_from_session(&raw mut fs, s, cmd_find_flags::empty()) };
+    events_set_target_state(ep, &fs);
+}
+
+/// Set the target of a payload to a window (adapter for `cmd_find`). A window that is gone has
+/// no target.
+pub fn events_set_target_window(ep: &mut event_payload, w: WindowId) {
+    let w = window_ptr_any(w);
+    if w.is_null() {
+        return;
+    }
+    let mut fs = cmd_find_state::default();
+    // SAFETY: `w` is in its table, so it is valid.
+    unsafe { cmd_find_from_window(&raw mut fs, w, cmd_find_flags::empty()) };
+    events_set_target_state(ep, &fs);
+}
+
+/// Set the target of a payload to a pane (adapter for `cmd_find`). A pane that is gone has no
+/// target.
+pub fn events_set_target_pane(ep: &mut event_payload, wp: PaneId) {
+    let wp = pane_ptr_any(wp);
+    if wp.is_null() {
+        return;
+    }
+    let mut fs = cmd_find_state::default();
+    // SAFETY: `wp` is in its table, so it is valid.
+    unsafe { cmd_find_from_pane(&raw mut fs, wp, cmd_find_flags::empty()) };
+    events_set_target_state(ep, &fs);
+}
+
+/// Set the target of a payload to a winlink (adapter for `cmd_find`: a winlink has no ID yet).
+///
+/// # Safety
+/// `wl` points to a valid winlink in a session.
+pub unsafe fn events_set_target_winlink(ep: &mut event_payload, wl: *mut winlink) {
+    let mut fs = cmd_find_state::default();
+    // SAFETY: the caller gives a valid winlink.
+    unsafe { cmd_find_from_winlink(&raw mut fs, wl, cmd_find_flags::empty()) };
+    events_set_target_state(ep, &fs);
+}
+
+/// Set the target of a payload to a winlink and a pane in its window (adapter for `cmd_find`).
+///
+/// # Safety
+/// `wl` points to a valid winlink in a session.
+pub unsafe fn events_set_target_winlink_pane(ep: &mut event_payload, wl: *mut winlink, wp: PaneId) {
+    let wp = pane_ptr_any(wp);
+    let mut fs = cmd_find_state::default();
+    // SAFETY: the caller gives a valid winlink, and `wp` is null or in its table.
+    unsafe { cmd_find_from_winlink_pane(&raw mut fs, wl, wp, cmd_find_flags::empty()) };
+    events_set_target_state(ep, &fs);
+}
+
+/// Set an item to the window of a pane. A pane that is gone, or has no window, sets nothing.
+pub fn events_set_window_of_pane(ep: &mut event_payload, name: &str, wp: PaneId) {
+    let wp = pane_ptr_any(wp);
+    if wp.is_null() {
+        return;
+    }
+    // SAFETY: `wp` is in its table, so it is valid.
+    let w = unsafe { (*wp).window };
+    if !w.is_null() {
+        // SAFETY: the window of a pane is valid.
+        let w = unsafe { window_id_of(w) };
+        event_payload_set_window_id(ep, name, w);
+    }
+}
+
+/// A payload for an event of a pane: the pane is the target, and the items "pane" and "window"
+/// are the pane and its window.
+pub fn events_pane_payload(wp: PaneId) -> event_payload {
+    let mut ep = event_payload_create();
+    events_set_target_pane(&mut ep, wp);
+    event_payload_set_pane_id(&mut ep, "pane", wp);
+    events_set_window_of_pane(&mut ep, "window", wp);
+    ep
+}
+
+/// Fire a client event.
+pub unsafe fn events_fire_client(name: &str, c: ClientId) {
+    let cp = client_ptr_any(c);
+    if cp.is_null() {
+        return;
+    }
+    let mut ep = event_payload_create();
+    let mut fs = cmd_find_state::default();
+
+    // SAFETY: `cp` is in its table, so it is valid.
+    unsafe { cmd_find_from_client(&raw mut fs, cp, cmd_find_flags::empty()) };
+    events_set_target_state(&mut ep, &fs);
+    event_payload_set_client_id(&mut ep, "client", c);
+    // SAFETY: the pointers of the state come from cmd_find, so they are valid or null.
+    unsafe {
         if !fs.s.is_null() {
-            event_payload_set_session(&mut ep, "session", fs.s);
+            event_payload_set_session_id(&mut ep, "session", session_id_of(fs.s));
         }
         if !fs.w.is_null() {
-            event_payload_set_window(&mut ep, "window", fs.w);
+            event_payload_set_window_id(&mut ep, "window", window_id_of(fs.w));
         }
         if !fs.wl.is_null() {
             event_payload_set_int(&mut ep, "window_index", (*fs.wl).idx);
@@ -148,68 +247,47 @@ pub unsafe fn events_fire_client(name: &str, c: *mut client) {
             event_payload_set_int(&mut ep, "window_index", fs.idx);
         }
         if !fs.wp.is_null() {
-            event_payload_set_pane(&mut ep, "pane", fs.wp);
+            event_payload_set_pane_id(&mut ep, "pane", pane_id_of(fs.wp));
         }
         events_fire(name, ep);
     }
 }
 
 /// Fire a session event.
-pub unsafe fn events_fire_session(name: &str, s: *mut session) {
-    // SAFETY: the caller gives a valid session.
-    unsafe {
-        let mut ep = event_payload_create();
-        let mut fs: cmd_find_state = zeroed();
+pub unsafe fn events_fire_session(name: &str, s: SessionId) {
+    let mut ep = event_payload_create();
 
-        if session_alive(s) {
-            cmd_find_from_session(&raw mut fs, s, cmd_find_flags::empty());
-            event_payload_set_target(&mut ep, &raw const fs);
-        }
-        event_payload_set_session(&mut ep, "session", s);
-        events_fire(name, ep);
-    }
+    events_set_target_session(&mut ep, s);
+    event_payload_set_session_id(&mut ep, "session", s);
+    // SAFETY: the caller keeps the contract of events_fire.
+    unsafe { events_fire(name, ep) };
 }
 
 /// Fire a window event.
-pub unsafe fn events_fire_window(name: &str, w: *mut window) {
-    // SAFETY: the caller gives a valid window.
-    unsafe {
-        let mut ep = event_payload_create();
-        let mut fs: cmd_find_state = zeroed();
+pub unsafe fn events_fire_window(name: &str, w: WindowId) {
+    let mut ep = event_payload_create();
 
-        cmd_find_from_window(&raw mut fs, w, cmd_find_flags::empty());
-        event_payload_set_target(&mut ep, &raw const fs);
-        event_payload_set_window(&mut ep, "window", w);
-        events_fire(name, ep);
-    }
+    events_set_target_window(&mut ep, w);
+    event_payload_set_window_id(&mut ep, "window", w);
+    // SAFETY: the caller keeps the contract of events_fire.
+    unsafe { events_fire(name, ep) };
 }
 
 /// Fire a pane event.
-pub unsafe fn events_fire_pane(name: &str, wp: *mut window_pane) {
-    // SAFETY: the caller gives a valid pane.
-    unsafe {
-        let mut ep = event_payload_create();
-        let mut fs: cmd_find_state = zeroed();
-
-        cmd_find_from_pane(&raw mut fs, wp, cmd_find_flags::empty());
-        event_payload_set_target(&mut ep, &raw const fs);
-        event_payload_set_pane(&mut ep, "pane", wp);
-        event_payload_set_window(&mut ep, "window", (*wp).window);
-        events_fire(name, ep);
-    }
+pub unsafe fn events_fire_pane(name: &str, wp: PaneId) {
+    // SAFETY: the caller keeps the contract of events_fire.
+    unsafe { events_fire(name, events_pane_payload(wp)) };
 }
 
-/// Fire a winlink event.
+/// Fire a winlink event (adapter for the callers that have a winlink: it has no ID yet).
 pub unsafe fn events_fire_winlink(name: &str, wl: *mut winlink) {
+    let mut ep = event_payload_create();
+
     // SAFETY: the caller gives a valid winlink.
     unsafe {
-        let mut ep = event_payload_create();
-        let mut fs: cmd_find_state = zeroed();
-
-        cmd_find_from_winlink(&raw mut fs, wl, cmd_find_flags::empty());
-        event_payload_set_target(&mut ep, &raw const fs);
-        event_payload_set_session(&mut ep, "session", (*wl).session);
-        event_payload_set_window(&mut ep, "window", (*wl).window);
+        events_set_target_winlink(&mut ep, wl);
+        event_payload_set_session_id(&mut ep, "session", session_id_of((*wl).session));
+        event_payload_set_window_id(&mut ep, "window", window_id_of((*wl).window));
         event_payload_set_int(&mut ep, "window_index", (*wl).idx);
         events_fire(name, ep);
     }

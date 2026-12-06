@@ -19,11 +19,10 @@ use crate::*;
 unsafe fn resize_fire_window_resized(w: *mut window, old_sx: u32, old_sy: u32) {
     unsafe {
         let mut ep = event_payload_create();
-        let mut fs: cmd_find_state = zeroed();
+        let id = window_id_of(w);
 
-        cmd_find_from_window(&raw mut fs, w, cmd_find_flags::empty());
-        event_payload_set_target(&mut ep, &raw const fs);
-        event_payload_set_window(&mut ep, "window", w);
+        events_set_target_window(&mut ep, id);
+        event_payload_set_window_id(&mut ep, "window", id);
         event_payload_set_uint(&mut ep, "width", (*w).sx);
         event_payload_set_uint(&mut ep, "height", (*w).sy);
         event_payload_set_uint(&mut ep, "old_width", old_sx);
@@ -75,7 +74,7 @@ pub unsafe fn resize_window(w: *mut window, mut sx: u32, mut sy: u32, xpixel: i3
 
         tty_update_window_offset(w);
         server_redraw_window(w);
-        events_fire_window("window-layout-changed", w);
+        events_fire_window("window-layout-changed", window_id_of(w));
         resize_fire_window_resized(w, old_sx, old_sy);
         (*w).flags &= !window_flag::RESIZE;
     }

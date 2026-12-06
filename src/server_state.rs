@@ -881,13 +881,6 @@ pub unsafe fn client_id_of(c: *const client) -> ClientId {
 
 /// The pointer of a live session, or null (adapter for old code that needs a pointer). It
 /// dereferences nothing.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used when rewritten code calls old code with a pointer"
-    )
-)]
 pub fn session_ptr(id: SessionId) -> *mut session {
     with_state(|st| st.sessions.find(id)).map_or(std::ptr::null_mut(), NonNull::as_ptr)
 }

@@ -504,14 +504,14 @@ pub unsafe fn server_client_lost(c: *mut client) {
 
         if (*c).flags.intersects(client_flag::ATTACHED) {
             server_client_attached_lost(c);
-            events_fire_client("client-detached", c);
+            events_fire_client("client-detached", client_id_of(c));
         }
         if !(*c).name.is_null()
             && (*c)
                 .flags
                 .intersects(client_flag::CONTROL | client_flag::TERMINAL)
         {
-            events_fire_client("client-closed", c);
+            events_fire_client("client-closed", client_id_of(c));
         }
 
         if (*c).flags.intersects(client_flag::CONTROL) {
@@ -1525,7 +1525,7 @@ pub unsafe fn server_client_update_latest(c: *mut client) {
             recalculate_size(w, 0);
         }
 
-        events_fire_client("client-active", c);
+        events_fire_client("client-active", client_id_of(c));
     }
 }
 
@@ -3406,7 +3406,7 @@ pub unsafe fn server_client_dispatch_identify(c: *mut client, imsg: *mut imsg) -
             .flags
             .intersects(client_flag::CONTROL | client_flag::TERMINAL)
         {
-            events_fire_client("client-created", c);
+            events_fire_client("client-created", client_id_of(c));
         }
 
         // If pasting has taken too long, turn it off. (As in C 3.8 this runs only when the client
@@ -3782,10 +3782,10 @@ unsafe fn server_client_report_theme(c: *mut client, theme: client_theme) {
 
         if theme == client_theme::THEME_LIGHT {
             (*c).theme = client_theme::THEME_LIGHT;
-            events_fire_client("client-light-theme", c);
+            events_fire_client("client-light-theme", client_id_of(c));
         } else {
             (*c).theme = client_theme::THEME_DARK;
-            events_fire_client("client-dark-theme", c);
+            events_fire_client("client-dark-theme", client_id_of(c));
         }
 
         // If the theme has changed, update the theme colours and redraw the client.

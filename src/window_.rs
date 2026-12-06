@@ -446,11 +446,10 @@ pub fn window_add_ref_id(id: WindowId, from: impl std::fmt::Display) {
 /// Remove a reference from a window by ID. At the last reference the window-closed event fires
 /// before the count goes down, and at 0 the window is destroyed now.
 pub fn window_remove_ref_id(id: WindowId, from: impl std::fmt::Display) {
-    if window_references(id) == 1
-        && let Some(w) = with_state(|s| s.windows.get(id))
-    {
-        // SAFETY: the entry exists, so the window is valid.
-        unsafe { events_fire_window("window-closed", w.as_ptr()) };
+    // One reference means that the entry exists.
+    if window_references(id) == 1 {
+        // SAFETY: the sinks keep the contract of events_fire.
+        unsafe { events_fire_window("window-closed", id) };
     }
 
     let Some(refs) = with_state(|s| s.windows.remove_ref(id)) else {
@@ -549,11 +548,10 @@ pub unsafe fn window_pane_remove_ref(wp: *mut window_pane, from: *const u8) {
 unsafe fn window_fire_renamed(w: *mut window, old_name: &[u8]) {
     unsafe {
         let mut ep = event_payload_create();
-        let mut fs: cmd_find_state = zeroed();
+        let id = window_id_of(w);
 
-        cmd_find_from_window(&raw mut fs, w, cmd_find_flags::empty());
-        event_payload_set_target(&mut ep, &raw const fs);
-        event_payload_set_window(&mut ep, "window", w);
+        events_set_target_window(&mut ep, id);
+        event_payload_set_window_id(&mut ep, "window", id);
         event_payload_set_string(&mut ep, "old_name", old_name);
         event_payload_set_string(
             &mut ep,
@@ -568,15 +566,14 @@ unsafe fn window_fire_renamed(w: *mut window, old_name: &[u8]) {
 unsafe fn window_fire_pane_changed(w: *mut window, wp: *mut window_pane, lastwp: *mut window_pane) {
     unsafe {
         let mut ep = event_payload_create();
-        let mut fs: cmd_find_state = zeroed();
+        let pane = pane_id_of(wp);
 
-        cmd_find_from_pane(&raw mut fs, wp, cmd_find_flags::empty());
-        event_payload_set_target(&mut ep, &raw const fs);
-        event_payload_set_window(&mut ep, "window", w);
-        event_payload_set_pane(&mut ep, "pane", wp);
-        event_payload_set_pane(&mut ep, "new_pane", wp);
+        events_set_target_pane(&mut ep, pane);
+        event_payload_set_window_id(&mut ep, "window", window_id_of(w));
+        event_payload_set_pane_id(&mut ep, "pane", pane);
+        event_payload_set_pane_id(&mut ep, "new_pane", pane);
         if !lastwp.is_null() {
-            event_payload_set_pane(&mut ep, "old_pane", lastwp);
+            event_payload_set_pane_id(&mut ep, "old_pane", pane_id_of(lastwp));
         }
         events_fire("window-pane-changed", ep);
     }
@@ -592,14 +589,14 @@ pub(crate) unsafe fn window_fire_pane_moved(
 ) {
     unsafe {
         let mut ep = event_payload_create();
-        let mut fs: cmd_find_state = zeroed();
+        let pane = pane_id_of(wp);
+        let new_window = window_id_of(new_w);
 
-        cmd_find_from_pane(&raw mut fs, wp, cmd_find_flags::empty());
-        event_payload_set_target(&mut ep, &raw const fs);
-        event_payload_set_pane(&mut ep, "pane", wp);
-        event_payload_set_window(&mut ep, "window", new_w);
-        event_payload_set_window(&mut ep, "old_window", old_w);
-        event_payload_set_window(&mut ep, "new_window", new_w);
+        events_set_target_pane(&mut ep, pane);
+        event_payload_set_pane_id(&mut ep, "pane", pane);
+        event_payload_set_window_id(&mut ep, "window", new_window);
+        event_payload_set_window_id(&mut ep, "old_window", window_id_of(old_w));
+        event_payload_set_window_id(&mut ep, "new_window", new_window);
         if old_idx != -1 {
             event_payload_set_int(&mut ep, "old_window_index", old_idx);
         }
@@ -614,13 +611,7 @@ pub(crate) unsafe fn window_fire_pane_moved(
 /// Fire the event for a prompt that was opened or closed in a pane, with its type.
 unsafe fn window_fire_pane_prompt(name: &str, wp: *mut window_pane, type_: prompt_type) {
     unsafe {
-        let mut ep = event_payload_create();
-        let mut fs: cmd_find_state = zeroed();
-
-        cmd_find_from_pane(&raw mut fs, wp, cmd_find_flags::empty());
-        event_payload_set_target(&mut ep, &raw const fs);
-        event_payload_set_pane(&mut ep, "pane", wp);
-        event_payload_set_window(&mut ep, "window", (*wp).window);
+        let mut ep = events_pane_payload(pane_id_of(wp));
         event_payload_set_string(&mut ep, "prompt_type", prompt_type_string(type_).as_bytes());
         events_fire(name, ep);
     }
@@ -636,13 +627,7 @@ unsafe fn window_fire_pane_mode_changed(
     entered: bool,
 ) {
     unsafe {
-        let mut ep = event_payload_create();
-        let mut fs: cmd_find_state = zeroed();
-
-        cmd_find_from_pane(&raw mut fs, wp, cmd_find_flags::empty());
-        event_payload_set_target(&mut ep, &raw const fs);
-        event_payload_set_pane(&mut ep, "pane", wp);
-        event_payload_set_window(&mut ep, "window", (*wp).window);
+        let mut ep = events_pane_payload(pane_id_of(wp));
 
         if let Some(current) = current {
             event_payload_set_string(&mut ep, "current_mode", current.as_bytes());
@@ -825,14 +810,14 @@ pub unsafe fn window_pane_update_focus(wp: *mut window_pane) {
                 if (*wp).base.mode.intersects(mode_flag::MODE_FOCUSON) {
                     bufferevent_write((*wp).event, c!("\x1b[O") as _, 3);
                 }
-                events_fire_pane("pane-focus-out", wp);
+                events_fire_pane("pane-focus-out", pane_id_of(wp));
                 (*wp).flags &= !window_pane_flags::PANE_FOCUSED;
             } else if focused && !(*wp).flags.intersects(window_pane_flags::PANE_FOCUSED) {
                 log_debug!("{}: %%{} focus in", "window_pane_update_focus", (*wp).id);
                 if (*wp).base.mode.intersects(mode_flag::MODE_FOCUSON) {
                     bufferevent_write((*wp).event, c!("\x1b[I") as _, 3);
                 }
-                events_fire_pane("pane-focus-in", wp);
+                events_fire_pane("pane-focus-in", pane_id_of(wp));
                 (*wp).flags |= window_pane_flags::PANE_FOCUSED;
             } else {
                 log_debug!(
@@ -1142,8 +1127,8 @@ pub unsafe fn window_zoom(wp: *mut window_pane) -> i32 {
             tailq_insert_tail::<_, discr_zentry>(&raw mut (*w).z_index, wp);
         }
         (*w).flags |= window_flag::ZOOMED;
-        events_fire_window("window-zoomed", w);
-        events_fire_window("window-layout-changed", w);
+        events_fire_window("window-zoomed", window_id_of(w));
+        events_fire_window("window-layout-changed", window_id_of(w));
 
         redraw_invalidate_scene(w);
         0
@@ -1209,8 +1194,8 @@ pub unsafe fn window_unzoom(w: *mut window, notify: i32) -> i32 {
         layout_fix_panes(w, null_mut());
 
         if notify != 0 {
-            events_fire_window("window-unzoomed", w);
-            events_fire_window("window-layout-changed", w);
+            events_fire_window("window-unzoomed", window_id_of(w));
+            events_fire_window("window-layout-changed", window_id_of(w));
         }
 
         redraw_invalidate_scene(w);
@@ -2024,12 +2009,7 @@ pub unsafe fn window_pane_resize(wp: *mut window_pane, sx: u32, sy: u32) {
             ((*(*wme.as_ptr()).mode).resize)(wme, sx, sy);
         }
 
-        let mut ep = event_payload_create();
-        let mut fs: cmd_find_state = zeroed();
-        cmd_find_from_pane(&raw mut fs, wp, cmd_find_flags::empty());
-        event_payload_set_target(&mut ep, &raw const fs);
-        event_payload_set_pane(&mut ep, "pane", wp);
-        event_payload_set_window(&mut ep, "window", (*wp).window);
+        let mut ep = events_pane_payload(pane_id_of(wp));
         event_payload_set_uint(&mut ep, "width", sx);
         event_payload_set_uint(&mut ep, "height", sy);
         event_payload_set_uint(&mut ep, "old_width", r.osx);

@@ -1028,7 +1028,7 @@ pub unsafe fn layout_resize_layout(
         // Fix cell offsets
         layout_fix_offsets(w);
         layout_fix_panes(w, null_mut());
-        events_fire_window("window-layout-changed", w);
+        events_fire_window("window-layout-changed", window_id_of(w));
     }
 }
 
@@ -1614,7 +1614,7 @@ pub unsafe fn layout_close_pane(wp: *mut window_pane) {
             layout_fix_offsets(w);
             layout_fix_panes(w, null_mut());
         }
-        events_fire_window("window-layout-changed", w);
+        events_fire_window("window-layout-changed", window_id_of(w));
     }
 }
 

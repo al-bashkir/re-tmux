@@ -79,14 +79,13 @@ pub unsafe fn spawn_log(from: &str, sc: *mut spawn_context) {
 unsafe fn spawn_fire_pane_created(sc: *mut spawn_context, wp: *mut window_pane) {
     unsafe {
         let mut ep = event_payload_create();
-        let mut fs: cmd_find_state = zeroed();
+        let pane = pane_id_of(wp);
 
-        cmd_find_from_winlink_pane(&raw mut fs, (*sc).wl, wp, cmd_find_flags::empty());
-        event_payload_set_target(&mut ep, &raw const fs);
-        event_payload_set_session(&mut ep, "session", (*sc).s);
-        event_payload_set_window(&mut ep, "window", (*wp).window);
+        events_set_target_winlink_pane(&mut ep, (*sc).wl, pane);
+        event_payload_set_session_id(&mut ep, "session", session_id_of((*sc).s));
+        events_set_window_of_pane(&mut ep, "window", pane);
         event_payload_set_int(&mut ep, "window_index", (*(*sc).wl).idx);
-        event_payload_set_pane(&mut ep, "pane", wp);
+        event_payload_set_pane_id(&mut ep, "pane", pane);
 
         let cmd = if (*wp).argc != 0 {
             cmd_stringify_argv((*wp).argc, (*wp).argv)
@@ -257,7 +256,7 @@ pub unsafe fn spawn_window(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut 
 
         // Fire notification if new window.
         if !(*sc).flags.intersects(SPAWN_RESPAWN) {
-            events_fire_window("window-created", w);
+            events_fire_window("window-created", window_id_of(w));
             events_fire_winlink("window-linked", (*sc).wl);
         }
 
@@ -706,7 +705,7 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
             }
         }
         if !(*sc).flags.intersects(SPAWN_NONOTIFY) {
-            events_fire_window("window-layout-changed", w);
+            events_fire_window("window-layout-changed", window_id_of(w));
         }
 
         new_wp

@@ -21,13 +21,7 @@ use crate::*;
 unsafe fn server_fire_pane_exit(name: &str, wp: *mut window_pane) {
     unsafe {
         let status = (*wp).status;
-        let mut ep = event_payload_create();
-        let mut fs: cmd_find_state = zeroed();
-
-        cmd_find_from_pane(&raw mut fs, wp, cmd_find_flags::empty());
-        event_payload_set_target(&mut ep, &raw const fs);
-        event_payload_set_pane(&mut ep, "pane", wp);
-        event_payload_set_window(&mut ep, "window", (*wp).window);
+        let mut ep = events_pane_payload(pane_id_of(wp));
         if WIFEXITED(status) {
             event_payload_set_int(&mut ep, "exit_status", WEXITSTATUS(status));
         } else if WIFSIGNALED(status) {

@@ -229,7 +229,7 @@ pub unsafe fn session_destroy(s: *mut session, notify: i32, from: *const u8) {
 
         close_session(SessionId((*s).id), &(*s).name);
         if notify != 0 {
-            events_fire_session("session-closed", s);
+            events_fire_session("session-closed", session_id_of(s));
         }
 
         drop((*s).tio.take());
@@ -546,17 +546,16 @@ pub unsafe fn session_set_current(s: *mut session, wl: *mut winlink) -> i32 {
 unsafe fn session_fire_window_changed(s: *mut session, wl: *mut winlink, old: *mut winlink) {
     unsafe {
         let mut ep = event_payload_create();
-        let mut fs: cmd_find_state = zeroed();
+        let window = window_id_of((*wl).window);
 
-        cmd_find_from_winlink(&raw mut fs, wl, cmd_find_flags::empty());
-        event_payload_set_target(&mut ep, &raw const fs);
-        event_payload_set_session(&mut ep, "session", s);
-        event_payload_set_window(&mut ep, "window", (*wl).window);
-        event_payload_set_window(&mut ep, "new_window", (*wl).window);
+        events_set_target_winlink(&mut ep, wl);
+        event_payload_set_session_id(&mut ep, "session", session_id_of(s));
+        event_payload_set_window_id(&mut ep, "window", window);
+        event_payload_set_window_id(&mut ep, "new_window", window);
         event_payload_set_int(&mut ep, "window_index", (*wl).idx);
         event_payload_set_int(&mut ep, "new_window_index", (*wl).idx);
         if !old.is_null() {
-            event_payload_set_window(&mut ep, "old_window", (*old).window);
+            event_payload_set_window_id(&mut ep, "old_window", window_id_of((*old).window));
             event_payload_set_int(&mut ep, "old_window_index", (*old).idx);
         }
         events_fire("session-window-changed", ep);
@@ -620,13 +619,10 @@ pub unsafe fn session_group_add(sg: *mut session_group, s: *mut session) {
 unsafe fn session_group_fire(name: &str, sg: *mut session_group, s: *mut session) {
     unsafe {
         let mut ep = event_payload_create();
-        let mut fs: cmd_find_state = zeroed();
+        let id = session_id_of(s);
 
-        if session_alive(s) {
-            cmd_find_from_session(&raw mut fs, s, cmd_find_flags::empty());
-            event_payload_set_target(&mut ep, &raw const fs);
-        }
-        event_payload_set_session(&mut ep, "session", s);
+        events_set_target_session(&mut ep, id);
+        event_payload_set_session_id(&mut ep, "session", id);
         event_payload_set_string(&mut ep, "group", (*sg).name.as_bytes());
         event_payload_set_uint(&mut ep, "group_size", session_group_count(sg));
         events_fire(name, ep);
