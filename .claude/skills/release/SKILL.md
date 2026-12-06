@@ -40,12 +40,16 @@ A tag `vX.Y.Z` on `main` starts `.github/workflows/release.yml`. The workflow:
 6. **Checks.** `sh tools/release-notes.sh vX.Y.Z` prints the section. `cargo test`,
    `cargo clippy --all-targets -- -Dwarnings` and
    `git ls-files '*.rs' | xargs rustfmt --check --edition 2024` pass.
-7. **Commit and tag on main.** Stage `CHANGELOG.md Cargo.toml Cargo.lock` by name. The
+7. **Commit on main.** Stage `CHANGELOG.md Cargo.toml Cargo.lock` by name. The
    subject is `build(release): X.Y.Z`, the body is Why / What / Proof as `AGENTS.md`
-   says. Then make an annotated tag: `git tag -a vX.Y.Z -m "retmux X.Y.Z"`.
-8. **Push.** Ask the user first, in a paragraph of its own: "Push the release commit to
-   main and the tag vX.Y.Z to origin?". After a yes:
-   `git push --atomic origin main vX.Y.Z`.
+   says. Do not make the tag yet.
+8. **Tag and push.** Ask the user first, in a paragraph of its own: "Push the release
+   commit to main and the tag vX.Y.Z to origin?". After a yes, make the annotated tag
+   and push in one command:
+   `git tag -a vX.Y.Z -m "retmux X.Y.Z" && git push --atomic origin main vX.Y.Z`.
+   With `fetch.prunetags` (it can be set in `~/.gitconfig`), a fetch deletes a tag that
+   is only local, and an editor can start a fetch at any time: a tag made earlier can be
+   gone at the push.
 9. **Watch.** Find the run: `gh run list --workflow release.yml --limit 1`. Wait for it:
    `gh run watch <id> --exit-status`. Give the user the release URL:
    `gh release view vX.Y.Z --json url --jq .url`.
