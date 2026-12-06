@@ -2,6 +2,8 @@
 
 ## main
 
+## 0.1.0 - 2026-12-06
+
 - Hard fork of tmux-rs: the project, crate, library and binary are now `retmux`
 - Port tmux 3.8: its commands, options, formats and key bindings (tmux-rs stops at 3.5a)
 - Add read-only checks that tmux 3.8 does not have (copy mode, menus, prompts, send-keys, control clients)
@@ -15,6 +17,7 @@
 - Read terminfo with the terminfo-lean crate: ncurses is no longer linked
 - Fix many crashes and overflow panics
 - Use less unsafe code
+- Add release archives for x86_64 and aarch64 Linux and aarch64 macOS
 
 ## 0.0.3
 
