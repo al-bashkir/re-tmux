@@ -1,13 +1,6 @@
 //! The saved state of sessions (no C file): what the server keeps in `state.json` so that it can
 //! build the sessions, windows and panes again, and the pure rules around it. Every name, path and
 //! text is bytes: nothing here turns them into `String`.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the restore code (decode, the commands of programs and agents, the replay of text) comes later"
-    )
-)]
 
 use crate::bar_plugin::sh_quote;
 

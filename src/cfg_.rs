@@ -47,6 +47,9 @@ unsafe fn cfg_done(_item: *mut cmdq_item, _data: *mut c_void) -> cmd_retval {
 
         cfg_show_causes(null_mut());
 
+        // Before the command of the first client: it finds the restored sessions.
+        persist_restore();
+
         if !CFG_ITEM.is_null() {
             cmdq_continue(CFG_ITEM);
         }

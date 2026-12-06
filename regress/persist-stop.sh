@@ -118,7 +118,9 @@ grep -qF again "$S2" || fail "SIGTERM emptied state.json"
 stop_server $TMUX2
 
 # (b3) A server that never had a session and exits (start-server with exit-empty on) did not
-# close a last session: the saved state stays.
+# close a last session: the saved state stays. The saved session has no window, so the restore
+# makes no session (a session with windows would be restored, and the server would stay).
+printf '{"version":1,"sessions":[{"name":"again","windows":[]}]}' >"$S2" || fail "write failed"
 $TMUX2 start-server
 stop_server $TMUX2
 sleep 0.6
