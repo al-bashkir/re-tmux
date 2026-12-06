@@ -100,8 +100,7 @@ pub unsafe fn events_fire(name: &str, mut ep: event_payload) {
     event_payload_set_string(&mut ep, "event", name.as_bytes());
 
     if log_get_level() != 0 {
-        // SAFETY: the references of the payload keep its objects alive.
-        unsafe { event_payload_log(&ep, &format!("events_fire: {name}: ")) };
+        event_payload_log(&ep, &format!("events_fire: {name}: "));
     }
 
     EVENTS_DISPATCHING.set(EVENTS_DISPATCHING.get() + 1);

@@ -539,12 +539,6 @@ impl Counted for PaneId {
     }
 }
 
-/// Take a reference to a pane (adapter for the callers that have a pane pointer).
-pub unsafe fn window_pane_add_ref(wp: *mut window_pane, from: *const u8) {
-    // SAFETY: the caller gives a live or closed pane and a C string.
-    unsafe { window_pane_add_ref_id(PaneId((*wp).id), _s(from)) };
-}
-
 /// Remove a reference from a pane (adapter for the callers that have a pane pointer).
 pub unsafe fn window_pane_remove_ref(wp: *mut window_pane, from: *const u8) {
     // SAFETY: the caller gives a live or closed pane and a C string.
@@ -3478,6 +3472,42 @@ mod tests {
         window_remove_ref_id(WindowId(902), "test");
         assert_eq!(window_references(WindowId(902)), 0);
         assert!(with_state(|s| s.windows.get(WindowId(902))).is_none());
+    }
+
+    thread_local! {
+        static CLOSED: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Says the ID of the window of a "window-closed" event.
+    unsafe fn cb_closed(_name: &str, ep: &event_payload, _data: *mut c_void) {
+        let id = event_payload_get_window(ep, "window").map(|id| id.0);
+        CLOSED.with_borrow_mut(|closed| closed.extend(id));
+    }
+
+    /// The drop of the last reference of a window fires "window-closed", so the order in which a
+    /// payload drops its references is the order of the events: the items in key order, then the
+    /// target.
+    #[test]
+    fn payload_drops_its_items_in_key_order_and_then_its_target() {
+        for id in [910, 911, 912] {
+            new_window(id, 0);
+        }
+        let sink = events_add_sink("window-closed", cb_closed, null_mut());
+        let mut ep = event_payload_create();
+        // The items are set in the wrong order on purpose, and the target first.
+        event_payload_set_target_id(&mut ep, -1, None, Some(WindowId(912)), None);
+        event_payload_set_window_id(&mut ep, "b", WindowId(911));
+        event_payload_set_window_id(&mut ep, "a", WindowId(910));
+        for id in [910, 911, 912] {
+            assert_eq!(window_references(WindowId(id)), 1);
+        }
+        drop(ep);
+        // SAFETY: the sink is valid and no event is dispatched.
+        unsafe { events_remove_sink(sink) };
+        assert_eq!(CLOSED.with_borrow_mut(std::mem::take), [910, 911, 912]);
+        for id in [910, 911, 912] {
+            assert!(with_state(|s| s.windows.get(WindowId(id))).is_none());
+        }
     }
 
     #[test]

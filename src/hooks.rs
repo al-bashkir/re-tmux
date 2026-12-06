@@ -185,7 +185,7 @@ unsafe fn hooks_insert_event(
             return;
         }
 
-        let c = event_payload_get_client(ep, "client").map_or(null_mut(), NonNull::as_ptr);
+        let c = event_payload_get_client_ptr(ep, "client").map_or(null_mut(), NonNull::as_ptr);
         let ft = format_create(c, item, FORMAT_NONE, format_flags::FORMAT_NOJOBS);
         event_payload_add_formats(ep, ft, Some("hook_"));
         format_add!(ft, "hook", "{}", name);

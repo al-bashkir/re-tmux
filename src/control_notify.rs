@@ -28,7 +28,7 @@ macro_rules! CONTROL_SHOULD_NOTIFY_CLIENT {
 /// Notify control clients that pane mode changed.
 unsafe fn control_pane_mode_changed_cb(_name: &str, ep: &event_payload, _sink_data: *mut c_void) {
     unsafe {
-        let Some(wp) = event_payload_get_pane(ep, "pane") else {
+        let Some(wp) = event_payload_get_pane_ptr(ep, "pane") else {
             return;
         };
         for c in all_clients().map(NonNull::as_ptr) {
@@ -51,7 +51,7 @@ unsafe fn control_window_layout_changed_cb(
     );
 
     unsafe {
-        let Some(w) = event_payload_get_window(ep, "window") else {
+        let Some(w) = event_payload_get_window_ptr(ep, "window") else {
             return;
         };
         let w = w.as_ptr();
@@ -86,7 +86,7 @@ unsafe fn control_window_layout_changed_cb(
 /// Notify control clients that window pane changed.
 unsafe fn control_window_pane_changed_cb(_name: &str, ep: &event_payload, _sink_data: *mut c_void) {
     unsafe {
-        let Some(w) = event_payload_get_window(ep, "window") else {
+        let Some(w) = event_payload_get_window_ptr(ep, "window") else {
             return;
         };
         let w = w.as_ptr();
@@ -112,7 +112,7 @@ unsafe fn control_window_pane_changed_cb(_name: &str, ep: &event_payload, _sink_
 /// client and with the second if it is not.
 unsafe fn control_window_cb(ep: &event_payload, linked: &str, unlinked: &str) {
     unsafe {
-        let Some(w) = event_payload_get_window(ep, "window") else {
+        let Some(w) = event_payload_get_window_ptr(ep, "window") else {
             return;
         };
         let w = w.as_ptr();
@@ -144,7 +144,7 @@ unsafe fn control_window_linked_cb(_name: &str, ep: &event_payload, _sink_data: 
 /// Notify control clients that a window was renamed.
 unsafe fn control_window_renamed_cb(_name: &str, ep: &event_payload, _sink_data: *mut c_void) {
     unsafe {
-        let Some(w) = event_payload_get_window(ep, "window") else {
+        let Some(w) = event_payload_get_window_ptr(ep, "window") else {
             return;
         };
         let w = w.as_ptr();
@@ -170,7 +170,7 @@ unsafe fn control_client_session_changed_cb(
     _sink_data: *mut c_void,
 ) {
     unsafe {
-        let Some(cc) = event_payload_get_client(ep, "client") else {
+        let Some(cc) = event_payload_get_client_ptr(ep, "client") else {
             return;
         };
         let cc = cc.as_ptr();
@@ -202,7 +202,7 @@ unsafe fn control_client_session_changed_cb(
 /// Notify control clients that a client detached.
 unsafe fn control_client_detached_cb(_name: &str, ep: &event_payload, _sink_data: *mut c_void) {
     unsafe {
-        let Some(cc) = event_payload_get_client(ep, "client") else {
+        let Some(cc) = event_payload_get_client_ptr(ep, "client") else {
             return;
         };
         for c in all_clients().map(NonNull::as_ptr) {
@@ -216,7 +216,7 @@ unsafe fn control_client_detached_cb(_name: &str, ep: &event_payload, _sink_data
 /// Notify control clients that a session was renamed.
 unsafe fn control_session_renamed_cb(_name: &str, ep: &event_payload, _sink_data: *mut c_void) {
     unsafe {
-        let Some(s) = event_payload_get_session(ep, "session") else {
+        let Some(s) = event_payload_get_session_ptr(ep, "session") else {
             return;
         };
         let s = s.as_ptr();
@@ -253,7 +253,7 @@ unsafe fn control_session_window_changed_cb(
         // A deferred session-window-changed notification can fire after the session has been
         // destroyed (which sets curw to NULL) but is kept alive by the notification's reference.
         // Skip the notification.
-        let Some(s) = event_payload_get_session(ep, "session") else {
+        let Some(s) = event_payload_get_session_ptr(ep, "session") else {
             return;
         };
         let s = s.as_ptr();

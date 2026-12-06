@@ -585,6 +585,27 @@ pub unsafe fn server_client_unref(c: *mut client) {
     }
 }
 
+/// A held ID of a client counts in the `references` field of the client: the table entry has no
+/// count, and the free comes from `server_client_unref` at the last reference, as in C (adapter
+/// for the code that keeps the count in the client).
+impl Counted for ClientId {
+    fn add_ref(self, _from: &'static str) {
+        let c = client_ptr_any(self);
+        if !c.is_null() {
+            // SAFETY: the entry exists, so the client is valid until `server_client_free`.
+            unsafe { (*c).references += 1 };
+        }
+    }
+
+    fn remove_ref(self, _from: &'static str) {
+        let c = client_ptr_any(self);
+        if !c.is_null() {
+            // SAFETY: the entry exists, so the client is valid until `server_client_free`.
+            unsafe { server_client_unref(c) };
+        }
+    }
+}
+
 /// Free a dead client that has no references (`arg` is an [`id_arg`] of its ID). A client with a
 /// reference again is freed when that reference goes. When the references go 0, 1, 0, the free is
 /// scheduled twice: the second call finds no client and does nothing. C frees the queue on each

@@ -421,10 +421,6 @@ impl<K: Ord + Copy, T> Table<K, T> {
 /// An ID of a kind that has a reference count in its table entry. The functions of a kind do the
 /// action at the last reference (a session is freed later, a window is destroyed now, a pane is
 /// freed now) and write the log line of the kind.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used when rewritten code holds objects by ID")
-)]
 pub trait Counted: Copy {
     /// Add one reference. `from` is the name of the caller for the log.
     fn add_ref(self, from: &'static str);
@@ -436,26 +432,29 @@ pub trait Counted: Copy {
 /// it, so the reference goes when the owner goes. The drop can destroy a window and fire its
 /// event, so it must not run inside a `with` or `with_mut` scope: every build panics there.
 /// Fields of a struct drop in the order they are declared, and the drop order is behaviour.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used when rewritten code holds objects by ID")
-)]
 pub struct Held<K: Counted> {
     id: K,
-    from: &'static str,
+    /// The name of the caller for the log line of the remove.
+    drop_from: &'static str,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used when rewritten code holds objects by ID")
-)]
 impl<K: Counted> Held<K> {
     /// Add a reference to the object (live or closed). `from` is the name of the caller for the
     /// log, for the add and for the remove.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the callers of Held name the remove, too")
+    )]
     pub fn new(id: K, from: &'static str) -> Self {
+        Self::with_drop_from(id, from, from)
+    }
+
+    /// Like `new`, but the log line of the remove has the name `drop_from`: the code that adds
+    /// the reference and the code that drops it are two places.
+    pub fn with_drop_from(id: K, from: &'static str, drop_from: &'static str) -> Self {
         assert_no_scope("Held::new");
         id.add_ref(from);
-        Self { id, from }
+        Self { id, drop_from }
     }
 
     pub fn id(&self) -> K {
@@ -470,7 +469,7 @@ impl<K: Counted> Drop for Held<K> {
             return;
         }
         assert_no_scope("Held::drop");
-        self.id.remove_ref(self.from);
+        self.id.remove_ref(self.drop_from);
     }
 }
 
@@ -848,10 +847,6 @@ pub fn all_session_ids() -> impl Iterator<Item = SessionId> {
 ///
 /// # Safety
 /// `s` points to a live or closed session.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used when old code calls rewritten code by ID")
-)]
 pub unsafe fn session_id_of(s: *const session) -> SessionId {
     // SAFETY: the caller gives a valid session.
     SessionId(unsafe { (*s).id })
@@ -861,10 +856,6 @@ pub unsafe fn session_id_of(s: *const session) -> SessionId {
 ///
 /// # Safety
 /// `w` points to a live or closed window.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used when old code calls rewritten code by ID")
-)]
 pub unsafe fn window_id_of(w: *const window) -> WindowId {
     // SAFETY: the caller gives a valid window.
     WindowId(unsafe { (*w).id })
@@ -874,10 +865,6 @@ pub unsafe fn window_id_of(w: *const window) -> WindowId {
 ///
 /// # Safety
 /// `wp` points to a live or closed pane.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used when old code calls rewritten code by ID")
-)]
 pub unsafe fn pane_id_of(wp: *const window_pane) -> PaneId {
     // SAFETY: the caller gives a valid pane.
     PaneId(unsafe { (*wp).id })
@@ -887,10 +874,6 @@ pub unsafe fn pane_id_of(wp: *const window_pane) -> PaneId {
 ///
 /// # Safety
 /// `c` points to a live or closed client.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used when old code calls rewritten code by ID")
-)]
 pub unsafe fn client_id_of(c: *const client) -> ClientId {
     // SAFETY: the caller gives a valid client.
     ClientId(unsafe { (*c).id })
@@ -910,15 +893,14 @@ pub fn session_ptr(id: SessionId) -> *mut session {
 }
 
 /// The pointer of a live or closed session, or null (adapter for old code that needs a pointer).
-#[cfg_attr(
-    all(not(test), not(debug_assertions)),
-    expect(
-        dead_code,
-        reason = "used when rewritten code calls old code with a pointer"
-    )
-)]
 pub fn session_ptr_any(id: SessionId) -> *mut session {
     with_state(|st| st.sessions.get(id)).map_or(std::ptr::null_mut(), NonNull::as_ptr)
+}
+
+/// The pointer of a client, or null if its entry is gone (adapter for old code that needs a
+/// pointer). It dereferences nothing. A client entry lives until the client is freed.
+pub fn client_ptr_any(id: ClientId) -> *mut client {
+    with_state(|st| st.clients.get(id)).map_or(std::ptr::null_mut(), NonNull::as_ptr)
 }
 
 /// The mirror of a session pointer: its ID plus 1, or none for null.
@@ -1026,13 +1008,6 @@ pub fn window_ptr(id: WindowId) -> *mut window {
 }
 
 /// The pointer of a live or closed window, or null (adapter for old code that needs a pointer).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used when rewritten code calls old code with a pointer"
-    )
-)]
 pub fn window_ptr_any(id: WindowId) -> *mut window {
     with_state(|st| st.windows.get(id)).map_or(std::ptr::null_mut(), NonNull::as_ptr)
 }
@@ -1050,13 +1025,6 @@ pub fn pane_ptr(id: PaneId) -> *mut window_pane {
 }
 
 /// The pointer of a live or closed pane, or null (adapter for old code that needs a pointer).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used when rewritten code calls old code with a pointer"
-    )
-)]
 pub fn pane_ptr_any(id: PaneId) -> *mut window_pane {
     with_state(|st| st.panes.get(id)).map_or(std::ptr::null_mut(), NonNull::as_ptr)
 }
@@ -1775,6 +1743,13 @@ mod tests {
             kind_log(),
             ["add test 1: Some(2)", "remove test 1: Some(1)"]
         );
+    }
+
+    #[test]
+    fn held_names_the_add_and_the_remove_for_the_log() {
+        kind_insert(1, 1);
+        drop(Held::with_drop_from(Kind(1), "set", "free"));
+        assert_eq!(kind_log(), ["add set 1: Some(2)", "remove free 1: Some(1)"]);
     }
 
     #[test]
