@@ -2495,9 +2495,6 @@ bitflags::bitflags! {
     }
 }
 
-// Command queue callback.
-type cmdq_cb = Option<unsafe fn(*mut cmdq_item, *mut c_void) -> cmd_retval>;
-
 // Command definition flag.
 #[repr(C)]
 #[derive(Copy, Clone, Default)]

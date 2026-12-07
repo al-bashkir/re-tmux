@@ -12,7 +12,7 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use crate::*;
-use crate::{cmd_::cmd_queue::cmdq_get_callback1, options_::options_get_string_};
+use crate::{cmd_::cmd_queue::cmdq_get_callback_raw, options_::options_get_string_};
 
 const WINDOW_TREE_DEFAULT_COMMAND: &str = "switch-client -Zt '%%'";
 const WINDOW_TREE_DEFAULT_FORMAT: &str = concat!(
@@ -1660,9 +1660,9 @@ unsafe fn window_tree_kill_tagged_callback(
 
         cmdq_append(
             c,
-            cmdq_get_callback1(
+            cmdq_get_callback_raw(
                 "window_tree_command_done",
-                Some(window_tree_command_done),
+                window_tree_command_done,
                 data.cast().as_ptr(),
             )
             .as_ptr(),

@@ -20,9 +20,11 @@ use crate::cfg_::cfg_add_cause_bytes;
 use crate::*;
 
 // #define cmdq_get_callback(cb, data) cmdq_get_callback1(#cb, cb, data)
+// The macro is for the callers that have a C-style callback with a data pointer: see
+// `cmdq_get_callback_raw`. A new caller uses `cmdq_new_callback`.
 macro_rules! cmdq_get_callback {
     ($cb:ident, $data:expr) => {
-        $crate::cmd_::cmd_queue::cmdq_get_callback1(stringify!($cb), Some($cb), $data)
+        $crate::cmd_::cmd_queue::cmdq_get_callback_raw(stringify!($cb), $cb, $data)
     };
 }
 pub(crate) use cmdq_get_callback;
@@ -77,9 +79,14 @@ pub struct cmdq_item {
     cmdlist: *mut cmd_list,
     cmd: *mut cmd,
 
-    cb: cmdq_cb,
-    data: *mut c_void,
+    /// What a callback item runs. It runs once (the item is marked as fired), and the callback
+    /// owns its data: the data goes with the callback, after the call or if the item is removed
+    /// before it ran.
+    callback: Option<CmdqCallback>,
 }
+
+/// The callback of a queue item. It gets the ID of its item.
+type CmdqCallback = Box<dyn FnOnce(CmdqItemId) -> cmd_retval>;
 
 impl cmdq_item {
     /// The item before it is in a queue.
@@ -108,8 +115,7 @@ impl cmdq_item {
             target: cmd_find_state::EMPTY,
             cmdlist: null_mut(),
             cmd: null_mut(),
-            cb: None,
-            data: null_mut(),
+            callback: None,
         }
     }
 
@@ -694,17 +700,15 @@ pub fn cmdq_remove_group_id(id: CmdqItemId) {
     }
 }
 
-pub unsafe fn cmdq_empty_command(_item: *mut cmdq_item, _data: *mut c_void) -> cmd_retval {
-    cmd_retval::CMD_RETURN_NORMAL
-}
-
 pub unsafe fn cmdq_get_command(cmdlist: *mut cmd_list, state: *mut cmdq_state) -> *mut cmdq_item {
     unsafe {
         let mut first: *mut cmdq_item = null_mut();
         let mut last: *mut cmdq_item = null_mut();
 
         if (*cmdlist).cmds.is_empty() {
-            return cmdq_get_callback!(cmdq_empty_command, null_mut()).as_ptr();
+            // An empty list is an item that does nothing.
+            let empty = cmdq_new_callback("cmdq_empty_command", |_| cmd_retval::CMD_RETURN_NORMAL);
+            return cmdq_item_ptr(empty);
         }
 
         // The items share the state that the caller holds a reference of, or a new one.
@@ -944,41 +948,78 @@ fn cmdq_new_item(
     with_state(|st| st.cmdq_items.insert(id, item))
 }
 
-pub unsafe fn cmdq_get_callback1(
+/// Make a callback item with a state of its own, and give its ID and its pointer. The item is
+/// not in a queue yet.
+fn cmdq_make_callback(
     name: &'static str,
-    cb: cmdq_cb,
-    data: *mut u8,
-) -> NonNull<cmdq_item> {
+    callback: CmdqCallback,
+) -> (CmdqItemId, NonNull<cmdq_item>) {
     let state = Rc::new(cmdq_state::new(None, None, cmdq_state_flags::empty()));
     let item = cmdq_new_item(name, cmdq_type::CMDQ_CALLBACK, 0, state);
-
-    unsafe {
-        let item = item.as_ptr();
-
-        (*item).cb = cb;
-        (*item).data = data as _;
-
-        NonNull::new_unchecked(item)
-    }
+    // SAFETY: the item was just made, and it is in the table until it is removed.
+    let id = unsafe { item.as_ref().id };
+    with_state(|st| {
+        st.cmdq_items
+            .with_mut(id, |item| item.callback = Some(callback))
+    });
+    (id, item)
 }
 
-pub unsafe fn cmdq_error_callback(item: *mut cmdq_item, data: *mut c_void) -> cmd_retval {
-    let error = data as *mut u8;
-
-    unsafe {
-        cmdq_error!(item, "{}", _s(error));
-        free_(error);
-    }
-
-    cmd_retval::CMD_RETURN_NORMAL
+/// Make an item that runs a callback in the order of the commands. The callback runs once, and
+/// it owns what it uses: that goes with it after the call, or if the item is removed before.
+pub fn cmdq_new_callback(
+    name: &'static str,
+    callback: impl FnOnce(CmdqItemId) -> cmd_retval + 'static,
+) -> CmdqItemId {
+    cmdq_make_callback(name, Box::new(callback)).0
 }
 
+/// Make an item that runs a C-style callback with a data pointer (adapter for the callers that
+/// pass a data pointer that the callback frees). The item does not own the data.
+///
+/// # Safety
+/// `cb` can be called with the pointer of its item and with `data` when the item runs, and
+/// `data` stays valid until then (or the item is removed and `data` is not used).
+pub unsafe fn cmdq_get_callback_raw(
+    name: &'static str,
+    cb: unsafe fn(*mut cmdq_item, *mut c_void) -> cmd_retval,
+    data: *mut u8,
+) -> NonNull<cmdq_item> {
+    let data = data.cast::<c_void>();
+    let callback = move |id| {
+        // SAFETY: as the caller of `cmdq_get_callback_raw` says. The item is in the table while
+        // its callback runs.
+        unsafe { cb(cmdq_item_ptr(id), data) }
+    };
+    cmdq_make_callback(name, Box::new(callback)).1
+}
+
+/// The callback that shows an error (the bytes are shown as a lossy text, as C shows the string).
+fn cmdq_error_callback(error: Vec<u8>) -> CmdqCallback {
+    Box::new(move |id| {
+        // SAFETY: the item is in the table while its callback runs.
+        unsafe { cmdq_error!(cmdq_item_ptr(id), "{}", _b(&error)) };
+        cmd_retval::CMD_RETURN_NORMAL
+    })
+}
+
+/// An error item for a C string (adapter for the callers that hold a C string).
+///
+/// # Safety
+/// `error` is a C string.
 pub unsafe fn cmdq_get_error(error: *const u8) -> NonNull<cmdq_item> {
-    unsafe { cmdq_get_callback!(cmdq_error_callback, xstrdup(error).as_ptr()) }
+    // SAFETY: as the caller says.
+    let error = unsafe { CStr::from_ptr(error.cast()) }.to_bytes().to_vec();
+    cmdq_make_callback("cmdq_error_callback", cmdq_error_callback(error)).1
 }
 
-pub unsafe fn cmdq_fire_callback(item: *mut cmdq_item) -> cmd_retval {
-    unsafe { ((*item).cb.unwrap())(item, (*item).data) }
+/// Run the callback of an item. An item that has none (or is gone) does nothing.
+fn cmdq_fire_callback(id: CmdqItemId) -> cmd_retval {
+    let callback = with_state(|st| st.cmdq_items.with_mut(id, |item| item.callback.take()));
+    match callback.flatten() {
+        Some(callback) => callback(id),
+        None => cmd_retval::CMD_RETURN_NORMAL,
+    }
 }
 
 /// Run the items of the queue of a client (adapter for the callers that hold a client pointer).
@@ -1049,19 +1090,17 @@ pub fn cmdq_next_in(queue: Option<ClientId>) -> u32 {
                 })
             });
 
-            let ptr = cmdq_item_ptr(item);
             let retval = match type_ {
                 cmdq_type::CMDQ_COMMAND => {
                     // SAFETY: the item is in the slab, so its pointer is valid.
-                    let retval = unsafe { cmdq_fire_command(ptr) };
+                    let retval = unsafe { cmdq_fire_command(cmdq_item_ptr(item)) };
 
                     if retval == cmd_retval::CMD_RETURN_ERROR {
                         cmdq_remove_group_id(item);
                     }
                     retval
                 }
-                // SAFETY: the item is in the slab, so its pointer is valid.
-                cmdq_type::CMDQ_CALLBACK => unsafe { cmdq_fire_callback(ptr) },
+                cmdq_type::CMDQ_CALLBACK => cmdq_fire_callback(item),
             };
             let waits = retval == cmd_retval::CMD_RETURN_WAIT;
             with_state(|st| {
@@ -1239,9 +1278,8 @@ mod tests {
     /// An item that records `n` when it runs.
     fn callback(n: usize) -> CmdqItemId {
         // SAFETY: the callback reads `data` as a number only.
-        let item = unsafe {
-            cmdq_get_callback1("record", Some(record), std::ptr::without_provenance_mut(n))
-        };
+        let item =
+            unsafe { cmdq_get_callback_raw("record", record, std::ptr::without_provenance_mut(n)) };
         // SAFETY: the item is made and not removed.
         unsafe { cmdq_item_id_of(item.as_ptr()) }
     }
@@ -1298,6 +1336,35 @@ mod tests {
         cmdq_remove_id(b);
     }
 
+    /// A callback owns what it uses: it runs once and drops it after the call, and an item that
+    /// is removed before it ran drops it too.
+    #[test]
+    fn callback_owns_its_data() {
+        let count = Rc::new(std::cell::Cell::new(0));
+
+        let held = Rc::clone(&count);
+        let ran_item = cmdq_new_callback("owned", move |_| {
+            held.set(held.get() + 1);
+            cmd_retval::CMD_RETURN_NORMAL
+        });
+        assert_eq!(Rc::strong_count(&count), 2);
+        cmdq_append_id(None, ran_item);
+        assert_eq!(cmdq_next_in(None), 1);
+        assert_eq!(count.get(), 1);
+        assert_eq!(Rc::strong_count(&count), 1);
+
+        let held = Rc::clone(&count);
+        let removed = cmdq_new_callback("removed", move |_| {
+            held.set(held.get() + 1);
+            cmd_retval::CMD_RETURN_NORMAL
+        });
+        assert_eq!(Rc::strong_count(&count), 2);
+        cmdq_append_id(None, removed);
+        cmdq_remove_id(removed);
+        assert_eq!(Rc::strong_count(&count), 1);
+        assert_eq!(count.get(), 1);
+    }
+
     /// An item that waits stops the queue until it continues.
     #[test]
     fn waiting_item_stops_the_queue() {
@@ -1305,7 +1372,7 @@ mod tests {
             cmd_retval::CMD_RETURN_WAIT
         }
         // SAFETY: the callback uses no data.
-        let waiter = unsafe { cmdq_get_callback1("wait", Some(wait), null_mut()) };
+        let waiter = unsafe { cmdq_get_callback_raw("wait", wait, null_mut()) };
         // SAFETY: the item is made and not removed.
         let waiter = unsafe { cmdq_item_id_of(waiter.as_ptr()) };
         let after = callback(5);
@@ -1336,7 +1403,7 @@ mod tests {
         with_state(|st| st.cmdq_number.set(u32::MAX - 1));
         for _ in 0..4 {
             // SAFETY: the callback uses no data.
-            let item = unsafe { cmdq_get_callback1("number", Some(record_number), null_mut()) };
+            let item = unsafe { cmdq_get_callback_raw("number", record_number, null_mut()) };
             // SAFETY: the item is made and not removed.
             cmdq_append_id(None, unsafe { cmdq_item_id_of(item.as_ptr()) });
         }
@@ -1373,7 +1440,7 @@ mod tests {
         // SAFETY: the pointers come from the API and each reference is given back once.
         unsafe {
             let raw = cmdq_new_state(null(), null(), flags);
-            let item = cmdq_get_callback1("state", Some(record), null_mut());
+            let item = cmdq_get_callback_raw("state", record, null_mut());
             assert!(cmdq_get_flags(item.as_ptr()).is_empty());
             let second = cmdq_copy_state(raw, null_mut());
             assert!((*second).flags == flags);
