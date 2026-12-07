@@ -25,9 +25,10 @@ D=$(mktemp -d) || exit 1
 TMUX="$TEST_TMUX -f $D/conf -Ltest"
 . ./regress-common.inc
 
-# What is under the real state directory before the test (it must be the same after it).
+# What is in the real state directories of test sockets (keys that end in _test, _test2 and so
+# on) before the test: it must be the same after it. Other keys can belong to a live server.
 REAL="${HOME:-/nonexistent}/.local/state/retmux"
-before=$(ls -laR "$REAL" 2>&1)
+before=$(ls -laR "$REAL"/*_test* 2>&1)
 
 XDG_STATE_HOME="$D/state"
 RETMUX_TEST_PERSIST_MS=200
@@ -231,6 +232,6 @@ grep -q 'persist: .*tiled' "$D"/tmux-server-*.log || fail "no log line about the
 $TMUX ls >/dev/null || fail "the server does not answer"
 
 cleanup
-after=$(ls -laR "$REAL" 2>&1)
+after=$(ls -laR "$REAL"/*_test* 2>&1)
 [ "$before" = "$after" ] || { echo "the test changed $REAL"; exit 1; }
 exit 0

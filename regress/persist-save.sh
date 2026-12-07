@@ -25,9 +25,10 @@ XDG_STATE_HOME="$D/state"
 RETMUX_TEST_PERSIST_MS=200
 export XDG_STATE_HOME RETMUX_TEST_PERSIST_MS
 
-# What is under the real state directory before the test (it must be the same after it).
+# What is in the real state directories of test sockets (keys that end in _test, _test2 and so
+# on) before the test: it must be the same after it. Other keys can belong to a live server.
 REAL="${HOME:-/nonexistent}/.local/state/retmux"
-before=$(ls -laR "$REAL" 2>&1)
+before=$(ls -laR "$REAL"/*_test* 2>&1)
 
 printf 'set -g @persist on\n' >"$D/conf"
 : >"$D/conf2"
@@ -147,6 +148,6 @@ $TMUX2 set -g @persist on || fail "set @persist on failed"
 wait_until "turned on at run time, no state.json is written" 'grep -qF other "$SD2/state.json" 2>/dev/null'
 
 cleanup
-after=$(ls -laR "$REAL" 2>&1)
+after=$(ls -laR "$REAL"/*_test* 2>&1)
 [ "$before" = "$after" ] || { echo "the test changed $REAL"; exit 1; }
 exit 0

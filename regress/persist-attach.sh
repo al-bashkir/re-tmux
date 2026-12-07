@@ -21,9 +21,10 @@ TMUX="$TEST_TMUX -f $D/conf -Ltest"
 TMUX2="$TEST_TMUX -f /dev/null -Ltest2"
 . ./regress-common.inc
 
-# What is under the real state directory before the test (it must be the same after it).
+# What is in the real state directories of test sockets (keys that end in _test, _test2 and so
+# on) before the test: it must be the same after it. Other keys can belong to a live server.
 REAL="${HOME:-/nonexistent}/.local/state/retmux"
-before=$(ls -laR "$REAL" 2>&1)
+before=$(ls -laR "$REAL"/*_test* 2>&1)
 
 XDG_STATE_HOME="$D/state"
 RETMUX_TEST_PERSIST_MS=200
@@ -137,6 +138,6 @@ $TMUX list-clients -F '#{session_name}' | grep -qx 1 || fail "the bare client is
 [ "$(count)" -eq 4 ] || fail "the bare client made a session"
 
 cleanup
-after=$(ls -laR "$REAL" 2>&1)
+after=$(ls -laR "$REAL"/*_test* 2>&1)
 [ "$before" = "$after" ] || { echo "the test changed $REAL"; exit 1; }
 exit 0

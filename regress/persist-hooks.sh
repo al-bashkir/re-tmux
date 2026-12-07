@@ -26,7 +26,8 @@ command -v jq >/dev/null 2>&1 || { echo "persist-hooks: jq is not installed, ski
 NODE=$(command -v node 2>/dev/null)
 CONTRIB=$(readlink -f ../contrib/agents)
 REAL_STATE=$HOME/.local/state/retmux
-BEFORE=$(ls -lAR --time-style=full-iso "$REAL_STATE" 2>&1)
+# The real state of test sockets (keys that end in _test...): other keys can be a live server.
+BEFORE=$(ls -lAR --time-style=full-iso "$REAL_STATE"/*_test* 2>&1)
 
 D=$(mktemp -d) || exit 1
 mkdir "$D/bin" "$D/fakebin" || exit 1
@@ -183,7 +184,7 @@ EOF2
 	rm -f "$D/out"
 fi
 
-AFTER=$(ls -lAR --time-style=full-iso "$REAL_STATE" 2>&1)
+AFTER=$(ls -lAR --time-style=full-iso "$REAL_STATE"/*_test* 2>&1)
 [ "$BEFORE" = "$AFTER" ] || fail "the state directory of the user changed"
 
 cleanup
