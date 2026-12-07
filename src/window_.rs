@@ -1286,40 +1286,19 @@ pub unsafe fn window_link_modal(w: *mut window, wp: *mut window_pane) {
     unsafe { window_link_modal_id(window_id_of(w), pane_id_opt(wp)) }
 }
 
-/// Is the cell at x,y inside the pane, borders of a floating pane included?
-pub unsafe fn window_pane_contains(wp: *mut window_pane, x: u32, y: u32) -> bool {
-    unsafe {
-        if !window_pane_is_visible(wp) {
-            return false;
-        }
+/// Is the cell at x,y inside the pane, borders of a floating pane included? False if the pane is
+/// gone.
+pub fn window_pane_contains_id(wp: PaneId, x: u32, y: u32) -> bool {
+    pane_geometry(wp).is_some_and(|g| g.contains(x, y))
+}
 
-        let (xoff, yoff, sx, sy) = window_pane_full_size_offset(wp);
-        let (xoff, yoff, sx, sy) = (xoff as i64, yoff as i64, sx as i64, sy as i64);
-        let (x, y) = (x as i64, y as i64);
-        if !window_pane_is_floating(wp) {
-            if x < xoff || x > xoff + sx {
-                return false;
-            }
-            if y < yoff || y > yoff + sy {
-                return false;
-            }
-        } else if window_pane_get_pane_lines(wp) == pane_lines::PANE_LINES_NONE {
-            if x < xoff || x >= xoff + sx {
-                return false;
-            }
-            if y < yoff || y >= yoff + sy {
-                return false;
-            }
-        } else {
-            if x < xoff - 1 || x > xoff + sx {
-                return false;
-            }
-            if y < yoff - 1 || y > yoff + sy {
-                return false;
-            }
-        }
-        true
-    }
+/// Is the cell at x,y inside the pane (adapter for the old callers that have a pointer)?
+///
+/// # Safety
+/// `wp` is a live or closed pane.
+pub unsafe fn window_pane_contains(wp: *mut window_pane, x: u32, y: u32) -> bool {
+    // SAFETY: the caller gives a valid pane.
+    window_pane_contains_id(unsafe { pane_id_of(wp) }, x, y)
 }
 
 pub fn window_update_focus_id(w: WindowId) {
@@ -1527,150 +1506,104 @@ pub fn window_redraw_active_switch_id(w: WindowId, wp: PaneId) {
 
 /// Does a floating pane, including its borders and scrollbar, overlap any cell of another pane,
 /// including its scrollbar?
+pub fn window_pane_floating_overlaps_id(fwp: PaneId, wp: PaneId) -> bool {
+    let Some(f) = pane_geometry(fwp) else {
+        return false;
+    };
+    f.floating && pane_geometry(wp).is_some_and(|o| f.overlaps(&o))
+}
+
+/// Does a floating pane overlap another pane (adapter for the old callers that have pointers)?
+/// The first check needs no lookup: it is the common answer.
+///
+/// # Safety
+/// `fwp` and `wp` are live or closed panes.
 pub unsafe fn window_pane_floating_overlaps(fwp: *mut window_pane, wp: *mut window_pane) -> bool {
+    // SAFETY: the caller gives valid panes.
     unsafe {
-        if !window_pane_is_floating(fwp) {
-            return false;
-        }
-
-        let (fxoff, fyoff, fsx, fsy) = window_pane_full_size_offset(fwp);
-        let (xoff, yoff, sx, sy) = window_pane_full_size_offset(wp);
-        // The sums are in 64 bits: a pane may start outside the window.
-        let (fxoff, fyoff, fsx, fsy) = (fxoff as i64, fyoff as i64, fsx as i64, fsy as i64);
-        let (xoff, yoff, sx, sy) = (xoff as i64, yoff as i64, sx as i64, sy as i64);
-        let border = i64::from(window_pane_get_pane_lines(fwp) != pane_lines::PANE_LINES_NONE);
-
-        if fxoff - border >= xoff + sx || fxoff + fsx + border <= xoff {
-            return false;
-        }
-        if fyoff - border >= yoff + sy || fyoff + fsy + border <= yoff {
-            return false;
-        }
-        true
+        window_pane_is_floating(fwp)
+            && window_pane_floating_overlaps_id(pane_id_of(fwp), pane_id_of(wp))
     }
 }
 
+/// The pane at the cell x,y of a window: the modal pane if there is one, else the first pane in
+/// z order that contains the cell.
+pub fn window_get_active_at_id(w: WindowId, x: u32, y: u32) -> Option<PaneId> {
+    let win = window_facts(w)?;
+
+    if let Some(modal) = win.modal {
+        return pane_geometry_in(modal, &win)
+            .filter(|g| g.contains(x, y))
+            .map(|g| g.id);
+    }
+
+    let z: Vec<PaneGeometry> = window_pane_ids_of(w, PaneList::ZIndex)
+        .into_iter()
+        .filter_map(|id| pane_geometry_in(id, &win))
+        .collect();
+    active_at(win.status, &z, x, y)
+}
+
+/// The pane at the cell x,y of a window (adapter for the old callers that have pointers).
+///
+/// # Safety
+/// `w` is a live or closed window.
 pub unsafe fn window_get_active_at(w: *mut window, x: u32, y: u32) -> *mut window_pane {
-    unsafe {
-        let pane_status = window_get_pane_status(w);
-
-        if !(*w).modal.is_null() {
-            if window_pane_contains((*w).modal, x, y) {
-                return (*w).modal;
-            }
-            return null_mut();
-        }
-
-        // A floating pane is above every tiled pane, including their status lines, so check those
-        // first.
-        for wp in window_z_panes(w).map(NonNull::as_ptr) {
-            if window_pane_is_floating(wp) && window_pane_contains(wp, x, y) {
-                return wp;
-            }
-        }
-
-        // When panes share a border, prefer the pane for which the border is the status line.
-        // Without it the pane above gets the click and the mouse controls on the status line of the
-        // lower pane stop working.
-        if pane_status == pane_status::PANE_STATUS_TOP as i32 {
-            for wp in window_z_panes(w).map(NonNull::as_ptr) {
-                if !window_pane_is_visible(wp) || window_pane_is_floating(wp) {
-                    continue;
-                }
-                let (xoff, yoff, sx, _) = window_pane_full_size_offset(wp);
-                if (x as i64) < xoff as i64 || x as i64 > xoff as i64 + sx as i64 {
-                    continue;
-                }
-                if y as i64 == yoff as i64 - 1 {
-                    return wp;
-                }
-            }
-        }
-
-        for wp in window_z_panes(w).map(NonNull::as_ptr) {
-            if !window_pane_is_visible(wp) {
-                continue;
-            }
-            let (xoff, yoff, sx, sy) = window_pane_full_size_offset(wp);
-            // The offsets are signed: a pane with a scrollbar on the left may start before 0.
-            let (xoff, yoff) = (xoff as i64, yoff as i64);
-            let (x, y, sx, sy) = (x as i64, y as i64, sx as i64, sy as i64);
-            if !window_pane_is_floating(wp) {
-                // Tiled - to and including the right border, excluding the bottom border.
-                if x < xoff || x > xoff + sx {
-                    continue;
-                }
-                if pane_status == pane_status::PANE_STATUS_TOP as i32 {
-                    if y < yoff - 1 || y > yoff + sy {
-                        continue;
-                    }
-                } else if y < yoff || y > yoff + sy {
-                    continue;
-                }
-            } else if window_pane_get_pane_lines(wp) == pane_lines::PANE_LINES_NONE {
-                // Floating with no border.
-                if x < xoff || x >= xoff + sx {
-                    continue;
-                }
-                if y < yoff || y >= yoff + sy {
-                    continue;
-                }
-            } else {
-                // Floating - include all borders.
-                if x < xoff - 1 || x > xoff + sx {
-                    continue;
-                }
-                if y < yoff - 1 || y > yoff + sy {
-                    continue;
-                }
-            }
-            return wp;
-        }
-        null_mut()
-    }
+    // SAFETY: the caller gives a valid window.
+    window_get_active_at_id(unsafe { window_id_of(w) }, x, y).map_or(null_mut(), pane_ptr_any)
 }
 
-pub unsafe fn window_find_string(w: *mut window, s: &str) -> *mut window_pane {
-    unsafe {
-        let mut top: u32 = 0;
-        let mut bottom: u32 = (*w).sy - 1;
+/// The pane at a place of a window that a name gives: top, bottom, left, right, top-left,
+/// top-right, bottom-left or bottom-right (in any case).
+pub fn window_find_string_id(w: WindowId, s: &str) -> Option<PaneId> {
+    let win = window_facts(w)?;
+    let mut top: u32 = 0;
+    let mut bottom: u32 = win.sy.wrapping_sub(1);
+    let right_edge = win.sx.wrapping_sub(1);
 
-        let mut x = (*w).sx / 2;
-        let mut y = (*w).sy / 2;
+    let mut x = win.sx / 2;
+    let mut y = win.sy / 2;
 
-        let status: Result<pane_status, _> = window_get_pane_status(w).try_into();
-        match status {
-            Ok(pane_status::PANE_STATUS_TOP) => top += 1,
-            Ok(pane_status::PANE_STATUS_BOTTOM) => bottom -= 1,
-            _ => (),
-        }
-
-        if s.eq_ignore_ascii_case("top") {
-            y = top;
-        } else if s.eq_ignore_ascii_case("bottom") {
-            y = bottom;
-        } else if s.eq_ignore_ascii_case("left") {
-            x = 0;
-        } else if s.eq_ignore_ascii_case("right") {
-            x = (*w).sx - 1;
-        } else if s.eq_ignore_ascii_case("top-left") {
-            x = 0;
-            y = top;
-        } else if s.eq_ignore_ascii_case("top-right") {
-            x = (*w).sx - 1;
-            y = top;
-        } else if s.eq_ignore_ascii_case("bottom-left") {
-            x = 0;
-            y = bottom;
-        } else if s.eq_ignore_ascii_case("bottom-right") {
-            x = (*w).sx - 1;
-            y = bottom;
-        } else {
-            return null_mut();
-        }
-
-        window_get_active_at(w, x, y)
+    match win.status {
+        pane_status::PANE_STATUS_TOP => top += 1,
+        pane_status::PANE_STATUS_BOTTOM => bottom = bottom.wrapping_sub(1),
+        _ => (),
     }
+
+    if s.eq_ignore_ascii_case("top") {
+        y = top;
+    } else if s.eq_ignore_ascii_case("bottom") {
+        y = bottom;
+    } else if s.eq_ignore_ascii_case("left") {
+        x = 0;
+    } else if s.eq_ignore_ascii_case("right") {
+        x = right_edge;
+    } else if s.eq_ignore_ascii_case("top-left") {
+        x = 0;
+        y = top;
+    } else if s.eq_ignore_ascii_case("top-right") {
+        x = right_edge;
+        y = top;
+    } else if s.eq_ignore_ascii_case("bottom-left") {
+        x = 0;
+        y = bottom;
+    } else if s.eq_ignore_ascii_case("bottom-right") {
+        x = right_edge;
+        y = bottom;
+    } else {
+        return None;
+    }
+
+    window_get_active_at_id(w, x, y)
+}
+
+/// The pane at a named place of a window (adapter for the old callers that have pointers).
+///
+/// # Safety
+/// `w` is a live or closed window.
+pub unsafe fn window_find_string(w: *mut window, s: &str) -> *mut window_pane {
+    // SAFETY: the caller gives a valid window.
+    window_find_string_id(unsafe { window_id_of(w) }, s).map_or(null_mut(), pane_ptr_any)
 }
 
 pub unsafe fn window_zoom(wp: *mut window_pane) -> i32 {
@@ -3393,289 +3326,533 @@ pub unsafe fn window_pane_search(
     }
 }
 
-/// Get MRU pane from a list.
-unsafe fn window_pane_choose_best(list: *mut *mut window_pane, size: u32) -> *mut window_pane {
-    if size == 0 {
-        return null_mut();
-    }
+/// What the functions that find a pane by its place know of a window, read in one scope by
+/// `window_facts`.
+#[derive(Clone, Copy)]
+struct WindowFacts {
+    sx: u32,
+    sy: u32,
+    /// Is the window zoomed?
+    zoomed: bool,
+    /// The options `pane-scrollbars` and `pane-scrollbars-position` (see `window.sb`).
+    sb: i32,
+    sb_pos: i32,
+    active: Option<PaneId>,
+    modal: Option<PaneId>,
+    /// The `pane-border-status` of the window for its tiled panes (a status that is only for
+    /// floating panes counts as off).
+    status: pane_status,
+    /// The `pane-border-lines` of the window.
+    lines: pane_lines,
+}
 
-    unsafe {
-        let mut best = *list;
-        for i in 1..size {
-            let next = *list.add(i as usize);
-            if (*next).active_point > (*best).active_point {
-                best = next;
+/// Read what the navigation functions need of a window. None if the window is gone, or has no
+/// options (it is being destroyed).
+fn window_facts(w: WindowId) -> Option<WindowFacts> {
+    with_state(|st| {
+        st.windows.with_any(w, |win| {
+            let oo = win.options.as_ref()?.get();
+            let status = options_get_number___::<i32>(oo, "pane-border-status");
+            let status = if status == pane_status::PANE_STATUS_TOP_FLOATING as i32
+                || status == pane_status::PANE_STATUS_BOTTOM_FLOATING as i32
+            {
+                pane_status::PANE_STATUS_OFF
+            } else {
+                pane_status::try_from(status).unwrap_or(pane_status::PANE_STATUS_OFF)
+            };
+            Some(WindowFacts {
+                sx: win.sx,
+                sy: win.sy,
+                zoomed: win.flags.intersects(window_flag::ZOOMED),
+                sb: win.sb,
+                sb_pos: win.sb_pos,
+                active: win.active_id,
+                modal: win.modal_id,
+                status,
+                lines: pane_lines::try_from(options_get_number___::<i32>(oo, "pane-border-lines"))
+                    .unwrap_or_default(),
+            })
+        })
+    })
+    .flatten()
+}
+
+/// Does the mode that shows in a pane (the first of its modes) hide the scrollbars? (adapter for
+/// the mode code, which owns the list of modes.)
+fn pane_mode_hides_scrollbars(id: PaneId) -> bool {
+    let Some(wme) =
+        with_state(|st| st.panes.with_any(id, |p| NonNull::new(p.modes.tqh_first))).flatten()
+    else {
+        return false;
+    };
+    // SAFETY: the entry is the first of the modes of the pane, and its mode is valid as long as
+    // the entry is. Only the mode functions change the list, and none runs here.
+    unsafe { (*(*wme.as_ptr()).mode).flags & WINDOW_MODE_HIDE_SCROLLBARS != 0 }
+}
+
+/// What the functions that find a pane by its place know of a pane, read by `pane_geometry_in`.
+/// The functions on it are pure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PaneGeometry {
+    id: PaneId,
+    /// Can the pane be seen? Not while the window is zoomed, unless the pane has a cell.
+    visible: bool,
+    floating: bool,
+    /// The border lines of the pane (the pane lines of a floating pane, else of the window) are
+    /// off.
+    no_lines: bool,
+    /// The place and the size of the pane.
+    xoff: i32,
+    yoff: i32,
+    sx: u32,
+    sy: u32,
+    /// The place and the size with the area of the scrollbars if they were visible, without the
+    /// borders: (xoff, yoff, sx, sy).
+    full: (i32, i32, u32, u32),
+    /// The order of use of the pane: a higher value is a more recent use.
+    active_point: u32,
+}
+
+/// Read the geometry of a pane of a window whose facts are known. None if the pane is gone.
+fn pane_geometry_in(id: PaneId, win: &WindowFacts) -> Option<PaneGeometry> {
+    let (cell, xoff, yoff, sx, sy, sb_size, alternate, active_point, window) = with_state(|st| {
+        st.panes.with_any(id, |p| {
+            (
+                p.layout_cell,
+                p.xoff,
+                p.yoff,
+                p.sx,
+                p.sy,
+                p.scrollbar_style.width + p.scrollbar_style.pad,
+                p.base.saved_grid.is_some(),
+                p.active_point,
+                p.window_id,
+            )
+        })
+    })?;
+    let floating = match (cell, window) {
+        (Some(cell), Some(w)) => {
+            with_state(|st| {
+                st.windows.with_any(w, |win| {
+                    win.layout
+                        .get(cell)
+                        .is_some_and(|lc| lc.flags & LAYOUT_CELL_FLOATING != 0)
+                })
+            }) == Some(true)
+        }
+        _ => false,
+    };
+    let lines = if floating {
+        // The pane lines of a floating pane are its own option.
+        with_state(|st| {
+            st.panes.with_any(id, |p| {
+                pane_lines::try_from(options_get_number___::<i32>(
+                    p.options.as_ref()?.get(),
+                    "pane-border-lines",
+                ))
+                .ok()
+            })
+        })
+        .flatten()
+        .unwrap_or_default()
+    } else {
+        win.lines
+    };
+
+    // The scrollbar takes room from the pane only when it is on all the time and can be shown.
+    let reserve = !alternate
+        && win.sb == PANE_SCROLLBARS_ALWAYS
+        && !(win.zoomed && win.active.is_some_and(pane_mode_hides_scrollbars));
+    let sb_w = if reserve { sb_size as u32 } else { 0 };
+    let full_xoff = if win.sb_pos == PANE_SCROLLBARS_LEFT {
+        xoff.wrapping_sub(sb_w as i32)
+    } else {
+        // sb_pos == PANE_SCROLLBARS_RIGHT
+        xoff
+    };
+    Some(PaneGeometry {
+        id,
+        visible: !win.zoomed || cell.is_some(),
+        floating,
+        no_lines: lines == pane_lines::PANE_LINES_NONE,
+        xoff,
+        yoff,
+        sx,
+        sy,
+        full: (full_xoff, yoff, sx + sb_w, sy),
+        active_point,
+    })
+}
+
+/// Read the geometry of a pane. None if the pane or its window is gone.
+fn pane_geometry(id: PaneId) -> Option<PaneGeometry> {
+    let w = pane_window_id(id)?;
+    pane_geometry_in(id, &window_facts(w)?)
+}
+
+impl PaneGeometry {
+    /// Is the cell at x,y inside the pane, borders of a floating pane included?
+    fn contains(&self, x: u32, y: u32) -> bool {
+        if !self.visible {
+            return false;
+        }
+
+        let (xoff, yoff, sx, sy) = self.full;
+        let (xoff, yoff, sx, sy) = (xoff as i64, yoff as i64, sx as i64, sy as i64);
+        let (x, y) = (x as i64, y as i64);
+        if !self.floating {
+            if x < xoff || x > xoff + sx {
+                return false;
+            }
+            if y < yoff || y > yoff + sy {
+                return false;
+            }
+        } else if self.no_lines {
+            if x < xoff || x >= xoff + sx {
+                return false;
+            }
+            if y < yoff || y >= yoff + sy {
+                return false;
+            }
+        } else {
+            if x < xoff - 1 || x > xoff + sx {
+                return false;
+            }
+            if y < yoff - 1 || y > yoff + sy {
+                return false;
             }
         }
-        best
+        true
+    }
+
+    /// Does this pane, if it is floating, including its borders and scrollbar, overlap any cell
+    /// of another pane, including its scrollbar?
+    fn overlaps(&self, other: &PaneGeometry) -> bool {
+        if !self.floating {
+            return false;
+        }
+
+        let (fxoff, fyoff, fsx, fsy) = self.full;
+        let (xoff, yoff, sx, sy) = other.full;
+        // The sums are in 64 bits: a pane may start outside the window.
+        let (fxoff, fyoff, fsx, fsy) = (fxoff as i64, fyoff as i64, fsx as i64, fsy as i64);
+        let (xoff, yoff, sx, sy) = (xoff as i64, yoff as i64, sx as i64, sy as i64);
+        let border = i64::from(!self.no_lines);
+
+        if fxoff - border >= xoff + sx || fxoff + fsx + border <= xoff {
+            return false;
+        }
+        if fyoff - border >= yoff + sy || fyoff + fsy + border <= yoff {
+            return false;
+        }
+        true
     }
 }
 
-/// Get full size and offset of a window pane including the area of the scrollbars if they were
-/// visible but not including the border(s). Returns (xoff, yoff, sx, sy).
-unsafe fn window_pane_full_size_offset(wp: *mut window_pane) -> (i32, i32, u32, u32) {
-    unsafe {
-        let w = (*wp).window;
-
-        let sb_w = if window_pane_scrollbar_reserve(wp) {
-            ((*wp).scrollbar_style.width + (*wp).scrollbar_style.pad) as u32
-        } else {
-            0
-        };
-        let xoff = if (*w).sb_pos == PANE_SCROLLBARS_LEFT {
-            (*wp).xoff.wrapping_sub(sb_w as i32)
-        } else {
-            // sb_pos == PANE_SCROLLBARS_RIGHT
-            (*wp).xoff
-        };
-        (xoff, (*wp).yoff, (*wp).sx + sb_w, (*wp).sy)
+/// The pane at the cell x,y of a window that has no modal pane. `z` is the panes in z order.
+fn active_at(status: pane_status, z: &[PaneGeometry], x: u32, y: u32) -> Option<PaneId> {
+    // A floating pane is above every tiled pane, including their status lines, so check those
+    // first.
+    if let Some(g) = z.iter().find(|g| g.floating && g.contains(x, y)) {
+        return Some(g.id);
     }
+
+    // When panes share a border, prefer the pane for which the border is the status line.
+    // Without it the pane above gets the click and the mouse controls on the status line of the
+    // lower pane stop working.
+    if status == pane_status::PANE_STATUS_TOP {
+        for g in z {
+            if !g.visible || g.floating {
+                continue;
+            }
+            let (xoff, yoff, sx, _) = g.full;
+            if (x as i64) < xoff as i64 || x as i64 > xoff as i64 + sx as i64 {
+                continue;
+            }
+            if y as i64 == yoff as i64 - 1 {
+                return Some(g.id);
+            }
+        }
+    }
+
+    for g in z {
+        if !g.visible {
+            continue;
+        }
+        let (xoff, yoff, sx, sy) = g.full;
+        // The offsets are signed: a pane with a scrollbar on the left may start before 0.
+        let (xoff, yoff) = (xoff as i64, yoff as i64);
+        let (x, y, sx, sy) = (x as i64, y as i64, sx as i64, sy as i64);
+        if !g.floating {
+            // Tiled - to and including the right border, excluding the bottom border.
+            if x < xoff || x > xoff + sx {
+                continue;
+            }
+            if status == pane_status::PANE_STATUS_TOP {
+                if y < yoff - 1 || y > yoff + sy {
+                    continue;
+                }
+            } else if y < yoff || y > yoff + sy {
+                continue;
+            }
+        } else if g.no_lines {
+            // Floating with no border.
+            if x < xoff || x >= xoff + sx {
+                continue;
+            }
+            if y < yoff || y >= yoff + sy {
+                continue;
+            }
+        } else {
+            // Floating - include all borders.
+            if x < xoff - 1 || x > xoff + sx {
+                continue;
+            }
+            if y < yoff - 1 || y > yoff + sy {
+                continue;
+            }
+        }
+        return Some(g.id);
+    }
+    None
 }
 
-/// Find the pane directly above another. We build a list of those adjacent to top edge and then choose the best.
-pub unsafe fn window_pane_find_up(wp: *mut window_pane) -> *mut window_pane {
-    unsafe {
-        if wp.is_null() {
-            return null_mut();
+/// Get MRU pane from a list: the first one with the highest `active_point`.
+fn window_pane_choose_best<'a>(list: impl Iterator<Item = &'a PaneGeometry>) -> Option<PaneId> {
+    let mut best: Option<&PaneGeometry> = None;
+    for next in list {
+        if best.is_none_or(|b| next.active_point > b.active_point) {
+            best = Some(next);
         }
-        let w = (*wp).window;
-        let status: pane_status = window_get_pane_status(w).try_into().unwrap();
-
-        let mut list: *mut *mut window_pane = null_mut();
-        let mut size = 0;
-
-        let (xoff, yoff, sx, _sy) = window_pane_full_size_offset(wp);
-
-        let mut edge = yoff;
-        match status {
-            pane_status::PANE_STATUS_TOP => {
-                if edge == 1 {
-                    edge = (*w).sy as i32 + 1;
-                }
-            }
-            pane_status::PANE_STATUS_BOTTOM => {
-                if edge == 0 {
-                    edge = (*w).sy as i32;
-                }
-            }
-            _ => {
-                if edge == 0 {
-                    edge = (*w).sy as i32 + 1;
-                }
-            }
-        }
-
-        let left = xoff;
-        let right = xoff.wrapping_add(sx as i32);
-
-        for next in window_panes(w).map(NonNull::as_ptr) {
-            let (xoff, yoff, sx, sy) = window_pane_full_size_offset(next);
-            if next == wp {
-                continue;
-            }
-            if yoff.wrapping_add(sy as i32).wrapping_add(1) != edge {
-                continue;
-            }
-            let end = xoff.wrapping_add(sx as i32).wrapping_sub(1);
-
-            let mut found = 0;
-            #[expect(clippy::if_same_then_else)]
-            if xoff < left && end > right {
-                found = 1;
-            } else if xoff >= left && xoff <= right {
-                found = 1;
-            } else if end >= left && end <= right {
-                found = 1;
-            }
-            if found == 0 {
-                continue;
-            }
-            list = xreallocarray_::<*mut window_pane>(list, size + 1).as_ptr();
-            *list.add(size) = next;
-            size += 1;
-        }
-
-        let best = window_pane_choose_best(list, size as u32);
-        free(list as _);
-        best
     }
+    best.map(|b| b.id)
+}
+
+/// Does a pane that spans start..=end touch the span lo..=hi (it starts inside it, ends inside it,
+/// or goes over it on both sides)?
+fn spans_touch(start: i32, end: i32, lo: i32, hi: i32) -> bool {
+    (start < lo && end > hi) || (start >= lo && start <= hi) || (end >= lo && end <= hi)
+}
+
+/// Find the pane directly above another. We build a list of those adjacent to top edge and then
+/// choose the best.
+fn find_up(win: &WindowFacts, me: &PaneGeometry, panes: &[PaneGeometry]) -> Option<PaneId> {
+    let (xoff, yoff, sx, _sy) = me.full;
+
+    let mut edge = yoff;
+    match win.status {
+        pane_status::PANE_STATUS_TOP => {
+            if edge == 1 {
+                edge = win.sy as i32 + 1;
+            }
+        }
+        pane_status::PANE_STATUS_BOTTOM => {
+            if edge == 0 {
+                edge = win.sy as i32;
+            }
+        }
+        _ => {
+            if edge == 0 {
+                edge = win.sy as i32 + 1;
+            }
+        }
+    }
+
+    let left = xoff;
+    let right = xoff.wrapping_add(sx as i32);
+
+    window_pane_choose_best(panes.iter().filter(|next| {
+        let (xoff, yoff, sx, sy) = next.full;
+        if next.id == me.id {
+            return false;
+        }
+        if yoff.wrapping_add(sy as i32).wrapping_add(1) != edge {
+            return false;
+        }
+        let end = xoff.wrapping_add(sx as i32).wrapping_sub(1);
+        spans_touch(xoff, end, left, right)
+    }))
 }
 
 /// Find the pane directly below another.
-pub unsafe fn window_pane_find_down(wp: *mut window_pane) -> *mut window_pane {
-    unsafe {
-        if wp.is_null() {
-            return null_mut();
-        }
-        let w = (*wp).window;
-        let status: pane_status = window_get_pane_status(w).try_into().unwrap();
+fn find_down(win: &WindowFacts, me: &PaneGeometry, panes: &[PaneGeometry]) -> Option<PaneId> {
+    let (_, yoff, _, sy) = me.full;
 
-        let mut list: *mut *mut window_pane = null_mut();
-        let mut size = 0;
-
-        let (_, yoff, _, sy) = window_pane_full_size_offset(wp);
-
-        let mut edge = yoff.wrapping_add(sy as i32).wrapping_add(1);
-        match status {
-            pane_status::PANE_STATUS_TOP => {
-                if edge >= (*w).sy as i32 {
-                    edge = 1;
-                }
-            }
-            pane_status::PANE_STATUS_BOTTOM => {
-                if edge >= (*w).sy as i32 - 1 {
-                    edge = 0;
-                }
-            }
-            _ => {
-                if edge >= (*w).sy as i32 {
-                    edge = 0;
-                }
+    let mut edge = yoff.wrapping_add(sy as i32).wrapping_add(1);
+    match win.status {
+        pane_status::PANE_STATUS_TOP => {
+            if edge >= win.sy as i32 {
+                edge = 1;
             }
         }
-
-        let left = (*wp).xoff;
-        let right = left.wrapping_add((*wp).sx as i32);
-
-        for next in window_panes(w).map(NonNull::as_ptr) {
-            let (xoff, yoff, sx, _sy) = window_pane_full_size_offset(next);
-            if next == wp {
-                continue;
+        pane_status::PANE_STATUS_BOTTOM => {
+            if edge >= win.sy as i32 - 1 {
+                edge = 0;
             }
-            if yoff != edge {
-                continue;
-            }
-            let end = xoff.wrapping_add(sx as i32).wrapping_sub(1);
-
-            let mut found = 0;
-            #[expect(clippy::if_same_then_else)]
-            if xoff < left && end > right {
-                found = 1;
-            } else if xoff >= left && xoff <= right {
-                found = 1;
-            } else if end >= left && end <= right {
-                found = 1;
-            }
-            if found == 0 {
-                continue;
-            }
-            list = xreallocarray_::<*mut window_pane>(list, size + 1).as_ptr();
-            *list.add(size) = next;
-            size += 1;
         }
-
-        let best = window_pane_choose_best(list, size as u32);
-        free(list as _);
-        best
+        _ => {
+            if edge >= win.sy as i32 {
+                edge = 0;
+            }
+        }
     }
+
+    // The span of the pane itself, without its scrollbar (as C).
+    let left = me.xoff;
+    let right = left.wrapping_add(me.sx as i32);
+
+    window_pane_choose_best(panes.iter().filter(|next| {
+        let (xoff, yoff, sx, _sy) = next.full;
+        if next.id == me.id {
+            return false;
+        }
+        if yoff != edge {
+            return false;
+        }
+        let end = xoff.wrapping_add(sx as i32).wrapping_sub(1);
+        spans_touch(xoff, end, left, right)
+    }))
 }
 
 /// Find the pane directly to the left of another.
-pub unsafe fn window_pane_find_left(wp: *mut window_pane) -> *mut window_pane {
-    if wp.is_null() {
-        return null_mut();
+fn find_left(win: &WindowFacts, me: &PaneGeometry, panes: &[PaneGeometry]) -> Option<PaneId> {
+    let (xoff, yoff, _sx, sy) = me.full;
+
+    let mut edge = xoff;
+    if edge == 0 {
+        edge = win.sx as i32 + 1;
     }
-    unsafe {
-        let w = (*wp).window;
 
-        let mut list: *mut *mut window_pane = null_mut();
-        let mut size = 0;
+    let top = yoff;
+    let bottom = yoff.wrapping_add(sy as i32);
 
-        let (xoff, yoff, _sx, sy) = window_pane_full_size_offset(wp);
-
-        let mut edge = xoff;
-        if edge == 0 {
-            edge = (*w).sx as i32 + 1;
+    window_pane_choose_best(panes.iter().filter(|next| {
+        let (xoff, yoff, sx, sy) = next.full;
+        if next.id == me.id {
+            return false;
         }
-
-        let top = yoff;
-        let bottom = yoff.wrapping_add(sy as i32);
-
-        for next in window_panes(w).map(NonNull::as_ptr) {
-            let (xoff, yoff, sx, sy) = window_pane_full_size_offset(next);
-            if next == wp {
-                continue;
-            }
-            if xoff.wrapping_add(sx as i32).wrapping_add(1) != edge {
-                continue;
-            }
-            let end = yoff.wrapping_add(sy as i32).wrapping_sub(1);
-
-            let mut found = false;
-            #[expect(clippy::if_same_then_else)]
-            if yoff < top && end > bottom {
-                found = true;
-            } else if yoff >= top && yoff <= bottom {
-                found = true;
-            } else if end >= top && end <= bottom {
-                found = true;
-            }
-            if !found {
-                continue;
-            }
-            list = xreallocarray_::<*mut window_pane>(list, size + 1).as_ptr();
-            *list.add(size) = next;
-            size += 1;
+        if xoff.wrapping_add(sx as i32).wrapping_add(1) != edge {
+            return false;
         }
-
-        let best = window_pane_choose_best(list, size as u32);
-        free(list as _);
-        best
-    }
+        let end = yoff.wrapping_add(sy as i32).wrapping_sub(1);
+        spans_touch(yoff, end, top, bottom)
+    }))
 }
 
 /// Find the pane directly to the right of another.
-pub unsafe fn window_pane_find_right(wp: *mut window_pane) -> *mut window_pane {
+fn find_right(win: &WindowFacts, me: &PaneGeometry, panes: &[PaneGeometry]) -> Option<PaneId> {
+    let (xoff, _yoff, sx, _sy) = me.full;
+
+    let mut edge = xoff.wrapping_add(sx as i32).wrapping_add(1);
+    if edge >= win.sx as i32 {
+        edge = 0;
+    }
+
+    // The span of the pane itself, without its scrollbar (as C).
+    let top = me.yoff;
+    let bottom = top.wrapping_add(me.sy as i32);
+
+    window_pane_choose_best(panes.iter().filter(|next| {
+        let (xoff, yoff, _sx, sy) = next.full;
+        if next.id == me.id {
+            return false;
+        }
+        if xoff != edge {
+            return false;
+        }
+        let end = yoff.wrapping_add(sy as i32).wrapping_sub(1);
+        spans_touch(yoff, end, top, bottom)
+    }))
+}
+
+/// Find a pane next to another with `find`: the facts of the window, the geometry of the pane and
+/// the geometry of all the panes of its window, in list order. None if the pane is gone.
+fn window_pane_find_next_to(
+    wp: PaneId,
+    find: fn(&WindowFacts, &PaneGeometry, &[PaneGeometry]) -> Option<PaneId>,
+) -> Option<PaneId> {
+    let w = pane_window_id(wp)?;
+    let win = window_facts(w)?;
+    let me = pane_geometry_in(wp, &win)?;
+    let panes: Vec<PaneGeometry> = window_pane_ids_of(w, PaneList::Panes)
+        .into_iter()
+        .filter_map(|id| pane_geometry_in(id, &win))
+        .collect();
+    find(&win, &me, &panes)
+}
+
+/// Find the pane directly above another.
+pub fn window_pane_find_up_id(wp: PaneId) -> Option<PaneId> {
+    window_pane_find_next_to(wp, find_up)
+}
+
+/// Find the pane directly below another.
+pub fn window_pane_find_down_id(wp: PaneId) -> Option<PaneId> {
+    window_pane_find_next_to(wp, find_down)
+}
+
+/// Find the pane directly to the left of another.
+pub fn window_pane_find_left_id(wp: PaneId) -> Option<PaneId> {
+    window_pane_find_next_to(wp, find_left)
+}
+
+/// Find the pane directly to the right of another.
+pub fn window_pane_find_right_id(wp: PaneId) -> Option<PaneId> {
+    window_pane_find_next_to(wp, find_right)
+}
+
+/// Find a pane next to another (null if `wp` is null), with one of the ID functions above
+/// (adapter for the old callers that have pointers).
+///
+/// # Safety
+/// `wp` is null, or a live or closed pane.
+unsafe fn window_pane_find_ptr(
+    wp: *mut window_pane,
+    find: fn(PaneId) -> Option<PaneId>,
+) -> *mut window_pane {
     if wp.is_null() {
         return null_mut();
     }
-    unsafe {
-        let w = (*wp).window;
+    // SAFETY: the caller gives a valid pane.
+    find(unsafe { pane_id_of(wp) }).map_or(null_mut(), pane_ptr_any)
+}
 
-        let mut list: *mut *mut window_pane = null_mut();
-        let mut size = 0;
+/// Find the pane directly above another (adapter for the old callers that have pointers).
+///
+/// # Safety
+/// `wp` is null, or a live or closed pane.
+pub unsafe fn window_pane_find_up(wp: *mut window_pane) -> *mut window_pane {
+    // SAFETY: the caller gives a valid pane.
+    unsafe { window_pane_find_ptr(wp, window_pane_find_up_id) }
+}
 
-        let (xoff, _yoff, sx, _sy) = window_pane_full_size_offset(wp);
+/// Find the pane directly below another (adapter for the old callers that have pointers).
+///
+/// # Safety
+/// `wp` is null, or a live or closed pane.
+pub unsafe fn window_pane_find_down(wp: *mut window_pane) -> *mut window_pane {
+    // SAFETY: the caller gives a valid pane.
+    unsafe { window_pane_find_ptr(wp, window_pane_find_down_id) }
+}
 
-        let mut edge = xoff.wrapping_add(sx as i32).wrapping_add(1);
-        if edge >= (*w).sx as i32 {
-            edge = 0;
-        }
+/// Find the pane directly to the left of another (adapter for the old callers that have
+/// pointers).
+///
+/// # Safety
+/// `wp` is null, or a live or closed pane.
+pub unsafe fn window_pane_find_left(wp: *mut window_pane) -> *mut window_pane {
+    // SAFETY: the caller gives a valid pane.
+    unsafe { window_pane_find_ptr(wp, window_pane_find_left_id) }
+}
 
-        let top = (*wp).yoff;
-        let bottom = top.wrapping_add((*wp).sy as i32);
-
-        for next in window_panes(w).map(NonNull::as_ptr) {
-            let (xoff, yoff, _sx, sy) = window_pane_full_size_offset(next);
-            if next == wp {
-                continue;
-            }
-            if xoff != edge {
-                continue;
-            }
-            let end = yoff.wrapping_add(sy as i32).wrapping_sub(1);
-
-            let mut found = false;
-            #[expect(clippy::if_same_then_else)]
-            if yoff < top && end > bottom {
-                found = true;
-            } else if yoff >= top && yoff <= bottom {
-                found = true;
-            } else if end >= top && end <= bottom {
-                found = true;
-            }
-            if !found {
-                continue;
-            }
-            list = xreallocarray_::<*mut window_pane>(list, size + 1).as_ptr();
-            *list.add(size) = next;
-            size += 1;
-        }
-
-        let best = window_pane_choose_best(list, size as _);
-        free(list as _);
-        best
-    }
+/// Find the pane directly to the right of another (adapter for the old callers that have
+/// pointers).
+///
+/// # Safety
+/// `wp` is null, or a live or closed pane.
+pub unsafe fn window_pane_find_right(wp: *mut window_pane) -> *mut window_pane {
+    // SAFETY: the caller gives a valid pane.
+    unsafe { window_pane_find_ptr(wp, window_pane_find_right_id) }
 }
 
 /// One of the three lists of panes of a window.
@@ -5536,6 +5713,134 @@ mod tests {
         with_state(|st| st.next_pane.set(u32::MAX));
         assert_eq!(take_next_pane_id(), u32::MAX);
         assert_eq!(take_next_pane_id(), 0);
+    }
+
+    /// A visible tiled pane at x,y with a size, with no scrollbar.
+    fn tiled(id: u32, x: i32, y: i32, sx: u32, sy: u32, active_point: u32) -> PaneGeometry {
+        PaneGeometry {
+            id: PaneId(id),
+            visible: true,
+            floating: false,
+            no_lines: false,
+            xoff: x,
+            yoff: y,
+            sx,
+            sy,
+            full: (x, y, sx, sy),
+            active_point,
+        }
+    }
+
+    fn facts(status: pane_status) -> WindowFacts {
+        WindowFacts {
+            sx: 80,
+            sy: 24,
+            zoomed: false,
+            sb: PANE_SCROLLBARS_OFF,
+            sb_pos: PANE_SCROLLBARS_RIGHT,
+            active: None,
+            modal: None,
+            status,
+            lines: pane_lines::PANE_LINES_SINGLE,
+        }
+    }
+
+    /// The pane that is next to another in each direction is the one that touches its edge, the
+    /// most recently used one if there are several, and a direction wraps to the other side.
+    #[test]
+    fn the_pane_next_to_a_pane_touches_its_edge_and_directions_wrap() {
+        // A and B side by side over C (one cell of border between them).
+        let a = tiled(1, 0, 0, 40, 11, 1);
+        let b = tiled(2, 41, 0, 39, 11, 2);
+        let c = tiled(3, 0, 12, 80, 12, 0);
+        let all = [a, b, c];
+        let win = facts(pane_status::PANE_STATUS_OFF);
+
+        assert_eq!(find_right(&win, &a, &all), Some(PaneId(2)));
+        assert_eq!(find_left(&win, &b, &all), Some(PaneId(1)));
+        assert_eq!(find_down(&win, &a, &all), Some(PaneId(3)));
+        assert_eq!(find_down(&win, &b, &all), Some(PaneId(3)));
+        // C touches both A and B: the one used last is B.
+        assert_eq!(find_up(&win, &c, &all), Some(PaneId(2)));
+        // Wrap: right of B goes to the left edge, where A and C start, and only A is in line.
+        assert_eq!(find_right(&win, &b, &all), Some(PaneId(1)));
+        assert_eq!(find_left(&win, &a, &all), Some(PaneId(2)));
+        assert_eq!(find_up(&win, &a, &all), Some(PaneId(3)));
+        assert_eq!(find_down(&win, &c, &all), Some(PaneId(2)));
+        // A pane alone has nothing next to it.
+        assert_eq!(find_up(&win, &a, &[a]), None);
+    }
+
+    /// The most recently used pane is the first one of those with the highest use.
+    #[test]
+    fn the_best_pane_is_the_first_of_the_most_recently_used() {
+        let list = [
+            tiled(1, 0, 0, 1, 1, 5),
+            tiled(2, 0, 0, 1, 1, 7),
+            tiled(3, 0, 0, 1, 1, 7),
+        ];
+        assert_eq!(window_pane_choose_best(list.iter()), Some(PaneId(2)));
+        assert_eq!(window_pane_choose_best([].iter()), None);
+    }
+
+    /// A floating pane gets a cell before a tiled pane, and with borders it takes one more cell on
+    /// the top and the left; with no lines it takes only its own cells.
+    #[test]
+    fn the_cell_at_a_place_belongs_to_the_floating_pane_in_front() {
+        let tile = tiled(1, 0, 0, 80, 23, 0);
+        let mut float = tiled(2, 10, 5, 20, 5, 0);
+        float.floating = true;
+        let z = [float, tile];
+        let status = pane_status::PANE_STATUS_OFF;
+
+        assert_eq!(active_at(status, &z, 12, 6), Some(PaneId(2)));
+        // The top left border cell of the floating pane.
+        assert_eq!(active_at(status, &z, 9, 4), Some(PaneId(2)));
+        assert_eq!(active_at(status, &z, 8, 4), Some(PaneId(1)));
+        let mut bare = float;
+        bare.no_lines = true;
+        assert_eq!(active_at(status, &[bare, tile], 9, 4), Some(PaneId(1)));
+        assert_eq!(active_at(status, &[bare, tile], 10, 5), Some(PaneId(2)));
+        // Outside the window.
+        assert_eq!(active_at(status, &[tile], 200, 0), None);
+        // A pane that is not visible has no cell.
+        let mut hidden = tile;
+        hidden.visible = false;
+        assert!(!hidden.contains(1, 1));
+        assert_eq!(active_at(status, &[hidden], 1, 1), None);
+    }
+
+    /// The status line of a pane (the line over it) belongs to the pane when the status is on top.
+    #[test]
+    fn the_status_line_over_a_pane_belongs_to_the_pane() {
+        let a = tiled(1, 0, 1, 80, 10, 0);
+        let b = tiled(2, 0, 12, 80, 11, 0);
+        let z = [a, b];
+        // The border line between them is the status line of the lower pane.
+        assert_eq!(
+            active_at(pane_status::PANE_STATUS_TOP, &z, 5, 11),
+            Some(PaneId(2))
+        );
+        assert_eq!(
+            active_at(pane_status::PANE_STATUS_OFF, &z, 5, 11),
+            Some(PaneId(1))
+        );
+    }
+
+    /// A floating pane overlaps a pane that shares a cell with it, borders included; a tiled pane
+    /// never counts as the floating one.
+    #[test]
+    fn a_floating_pane_overlaps_the_panes_that_share_a_cell_with_it() {
+        let tile = tiled(1, 0, 0, 20, 10, 0);
+        let mut float = tiled(2, 20, 0, 10, 5, 0);
+        float.floating = true;
+        // The border of the floating pane is on the last column of the tiled pane.
+        assert!(float.overlaps(&tile));
+        float.no_lines = true;
+        assert!(!float.overlaps(&tile));
+        float.full.0 = 19;
+        assert!(float.overlaps(&tile));
+        assert!(!tile.overlaps(&float));
     }
 
     /// The queue of resizes of a pane clears whole, or keeps the last resize.
