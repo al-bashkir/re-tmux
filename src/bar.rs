@@ -388,7 +388,9 @@ fn push_style(out: &mut Vec<u8>, style: &[u8]) {
 fn push_sessions(out: &mut Vec<u8>, o: &SessionsOptions) {
     push_style(out, &o.style.text);
     // The pushed default makes a `#[default]` in the loop come back to the style of the segment.
-    out.extend_from_slice(b"#[push-default] #{S:#[range=session|#{session_id}]");
+    // The loop goes by name (/n), as list-sessions and switch-client -n and -p: `#{S:` alone goes
+    // in the order the sessions were made.
+    out.extend_from_slice(b"#[push-default] #{S/n:#[range=session|#{session_id}]");
     out.extend_from_slice(b"#{?session_attached,");
     if let Some(active) = &o.active_style {
         out.extend_from_slice(b"#[");
@@ -979,9 +981,9 @@ mod tests {
         let line = bar_line(&input(b"sessions fill sessions"));
         let left = find(&line, b"#[align=left]");
         let right = find(&line, b"#[align=right]");
-        let first = find(&line, b"#{S:");
+        let first = find(&line, b"#{S/n:");
         assert!(left < first && first < right);
-        assert!(find(&line[right..], b"#{S:") > 0);
+        assert!(find(&line[right..], b"#{S/n:") > 0);
         assert!(!has(&line, b"#[align=centre]"));
 
         let line = bar_line(&input(b"sessions fill sessions fill sessions"));
@@ -1131,7 +1133,7 @@ mod tests {
         let join = format!("#[fg=##50fa7b#,bg=##44475a]{GL}");
         let at = find(&line, join.as_bytes());
         // Between the end of the sessions and the start of the tabs.
-        assert!(find(&line, b"#{S:") < at && at < find(&line, b"#{W:"));
+        assert!(find(&line, b"#{S/n:") < at && at < find(&line, b"#{W:"));
         // The tabs have the bar background: no join at the end of the group.
         assert!(!has(&line[find(&line, b"#[nolist]")..], GL.as_bytes()));
     }
@@ -1170,12 +1172,12 @@ mod tests {
         let line = bar_line(&powerline(b"windows fill sessions"));
         let right = &line[find(&line, b"#[align=right]")..];
         let join = format!("#[fg=##50fa7b#,bg=##44475a]{GR}");
-        assert!(find(right, join.as_bytes()) < find(right, b"#{S:"));
+        assert!(find(right, join.as_bytes()) < find(right, b"#{S/n:"));
         assert_eq!(count(right, GL), 0);
         // Between two segments: the glyph has the colour of the next one.
         let line = bar_line(&powerline(b"fill sessions windows"));
         let join = format!("#[fg=##44475a#,bg=##50fa7b]{GR}");
-        assert!(find(&line, b"#{S:") < find(&line, join.as_bytes()));
+        assert!(find(&line, b"#{S/n:") < find(&line, join.as_bytes()));
         assert!(find(&line, join.as_bytes()) < find(&line, b"#{W:"));
     }
 
@@ -1183,20 +1185,20 @@ mod tests {
     fn group_end_joins_bar_bg() {
         let line = bar_line(&powerline(b"sessions"));
         let join = format!("#[fg=##50fa7b#,bg=##44475a]{GL}");
-        assert!(find(&line, b"#{S:") < find(&line, join.as_bytes()));
+        assert!(find(&line, b"#{S/n:") < find(&line, join.as_bytes()));
         assert_eq!(count(&line, GL), 1);
         // In the centre: a join at both ends, from the bar and to the bar.
         let line = bar_line(&powerline(b"fill sessions fill"));
         let start = format!("#[fg=##44475a#,bg=##50fa7b]{GL}");
         let end = format!("#[fg=##50fa7b#,bg=##44475a]{GL}");
         let centre = &line[find(&line, b"#[align=centre]")..];
-        assert!(find(centre, start.as_bytes()) < find(centre, b"#{S:"));
-        assert!(find(centre, b"#{S:") < find(centre, end.as_bytes()));
+        assert!(find(centre, start.as_bytes()) < find(centre, b"#{S/n:"));
+        assert!(find(centre, b"#{S/n:") < find(centre, end.as_bytes()));
         // At the screen edge there is no join: the start of the left group and the end of the
         // right group.
         let line = bar_line(&powerline(b"sessions fill sessions"));
         let right_at = find(&line, b"#[align=right]");
-        assert!(!has(&line[..find(&line, b"#{S:")], GL.as_bytes()));
+        assert!(!has(&line[..find(&line, b"#{S/n:")], GL.as_bytes()));
         assert_eq!(count(&line[right_at..], GL), 0);
         assert_eq!(count(&line[right_at..], GR), 1);
     }
