@@ -15,7 +15,6 @@ use std::io::Read as _;
 use std::ops::BitAndAssign as _;
 use std::ops::BitOrAssign as _;
 
-use crate::xmalloc::xrecallocarray__;
 use crate::*;
 
 #[expect(unused_imports)]
@@ -345,8 +344,7 @@ pub unsafe fn cmd_parse_build_command(
     pr: &mut cmd_parse_result,
 ) {
     unsafe {
-        let mut values: *mut args_value = null_mut();
-        let mut count: u32 = 0;
+        let mut values: Vec<args_value> = Vec::new();
         *pr = cmd_parse_result::Err(null_mut());
 
         if cmd_parse_expand_alias(cmd, pi, pr) {
@@ -355,35 +353,29 @@ pub unsafe fn cmd_parse_build_command(
 
         'out: {
             for arg in tailq_foreach(&raw mut (*cmd).arguments).map(NonNull::as_ptr) {
-                values = xrecallocarray__::<args_value>(values, count as usize, count as usize + 1)
-                    .as_ptr();
                 match &mut (*arg).type_ {
                     cmd_parse_argument_type::String(string) => {
-                        (*values.add(count as usize)).type_ = args_type::ARGS_STRING;
-                        (*values.add(count as usize)).union_.string = xstrdup(*string).as_ptr();
+                        values.push(args_value::string(
+                            CStr::from_ptr((*string).cast()).to_bytes(),
+                        ));
                     }
                     cmd_parse_argument_type::Commands(commands) => {
                         cmd_parse_build_commands(commands, pi, pr);
                         match *pr {
                             Err(_) => break 'out,
-                            Ok(cmdlist) => {
-                                (*values.add(count as _)).type_ = args_type::ARGS_COMMANDS;
-                                (*values.add(count as _)).union_.cmdlist = cmdlist;
-                            }
+                            Ok(cmdlist) => values.push(args_value::commands(cmdlist)),
                         }
                     }
                     cmd_parse_argument_type::ParsedCommands(cmdlist) => {
-                        (*values.add(count as _)).type_ = args_type::ARGS_COMMANDS;
-                        (*values.add(count as _)).union_.cmdlist = *cmdlist;
-                        (*(*values.add(count as _)).union_.cmdlist).references += 1;
+                        (**cmdlist).references += 1;
+                        values.push(args_value::commands(*cmdlist));
                     }
                 }
-                count += 1;
             }
 
             match cmd_parse(
-                values,
-                count,
+                values.as_mut_ptr(),
+                values.len() as u32,
                 pi.file,
                 pi.line.load(atomic::Ordering::SeqCst),
                 pi.flags.load(),
@@ -405,11 +397,6 @@ pub unsafe fn cmd_parse_build_command(
                 }
             }
         }
-        // out:
-        for idx in 0..count {
-            args_free_value(values.add(idx as usize));
-        }
-        free_(values);
     }
 }
 
@@ -593,8 +580,9 @@ pub unsafe fn cmd_parse_from_arguments(
 
         for i in 0..count {
             let mut end = 0;
-            if (*values.add(i as usize)).type_ == args_type::ARGS_STRING {
-                let copy = xstrdup((*values.add(i as usize)).union_.string).as_ptr();
+            let value = &*values.add(i as usize);
+            if let ArgsKind::String(string) = value.kind() {
+                let copy = xstrdup(string.as_ptr().cast()).as_ptr();
                 let mut size = strlen(copy);
                 if size != 0 && *copy.add(size - 1) == b';' {
                     size -= 1;
@@ -612,11 +600,10 @@ pub unsafe fn cmd_parse_from_arguments(
                 } else {
                     free_(copy);
                 }
-            } else if (*values.add(i as usize)).type_ == args_type::ARGS_COMMANDS {
+            } else if let ArgsKind::Commands(cmdlist) = value.kind() {
                 let arg = xcalloc1::<cmd_parse_argument>() as *mut cmd_parse_argument;
-                let cmdlist = (*values.add(i as usize)).union_.cmdlist;
-                (*cmdlist).references += 1;
-                (*arg).type_ = cmd_parse_argument_type::ParsedCommands(cmdlist);
+                (**cmdlist).references += 1;
+                (*arg).type_ = cmd_parse_argument_type::ParsedCommands(*cmdlist);
                 tailq_insert_tail(&raw mut (*cmd).arguments, arg);
             } else {
                 fatalx("unknown argument type");

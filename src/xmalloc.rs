@@ -9,17 +9,13 @@
 // software must be clearly marked as such, and if the derived work is
 // incompatible with the protocol description in the RFC file, it must be
 // called by a name other than "ssh" or "Secure Shell".
-#![expect(clippy::panic)]
 use std::{
     ffi::{CStr, c_void},
     mem::MaybeUninit,
     ptr::NonNull,
 };
 
-use crate::{
-    compat::{reallocarray::reallocarray, recallocarray::recallocarray},
-    fatal, fatalx,
-};
+use crate::{compat::reallocarray::reallocarray, fatal, fatalx};
 
 pub fn xmalloc(size: usize) -> NonNull<c_void> {
     debug_assert_ne!(size, 0, "xmalloc: zero size");
@@ -104,51 +100,6 @@ pub unsafe fn xreallocarray_<T>(ptr: *mut T, nmemb: usize) -> NonNull<T> {
             Some(new_ptr) => new_ptr.cast(),
         }
     }
-}
-
-pub unsafe fn xrecallocarray(
-    ptr: *mut c_void,
-    oldnmemb: usize,
-    nmemb: usize,
-    size: usize,
-) -> NonNull<c_void> {
-    unsafe { xrecallocarray_(ptr, oldnmemb, nmemb, size) }
-}
-
-pub unsafe fn xrecallocarray_<T>(
-    ptr: *mut T,
-    oldnmemb: usize,
-    nmemb: usize,
-    size: usize,
-) -> NonNull<T> {
-    if nmemb == 0 || size == 0 {
-        panic!("xrecallocarray: zero size");
-    }
-
-    NonNull::new(unsafe { recallocarray(ptr as *mut c_void, oldnmemb, nmemb, size) })
-        .unwrap_or_else(|| {
-            fatal(&format!(
-                "xrecallocarray: allocating {} bytes",
-                size.wrapping_mul(nmemb)
-            ))
-        })
-        .cast()
-}
-
-pub unsafe fn xrecallocarray__<T>(ptr: *mut T, oldnmemb: usize, nmemb: usize) -> NonNull<T> {
-    let size = size_of::<T>();
-    if nmemb == 0 || size == 0 {
-        panic!("xrecallocarray: zero size");
-    }
-
-    NonNull::new(unsafe { recallocarray(ptr as *mut c_void, oldnmemb, nmemb, size) })
-        .unwrap_or_else(|| {
-            fatal(&format!(
-                "xrecallocarray: allocating {} bytes",
-                size.wrapping_mul(nmemb)
-            ))
-        })
-        .cast()
 }
 
 pub unsafe fn xstrdup(str: *const u8) -> NonNull<u8> {

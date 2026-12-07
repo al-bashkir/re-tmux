@@ -288,10 +288,8 @@ pub unsafe fn cmd_refresh_client_exec(self_: *mut cmd, item: *mut cmdq_item) -> 
                 if !(*tc).flags.intersects(client_flag::CONTROL) {
                     break 'not_control_client;
                 }
-                let mut av = args_first_value(args, b'A');
-                while !av.is_null() {
-                    cmd_refresh_client_update_offset(tc, (*av).union_.string);
-                    av = args_next_value(av);
+                for av in (*args).flag_values(b'A') {
+                    cmd_refresh_client_update_offset(tc, av.string_ptr());
                 }
                 return cmd_retval::CMD_RETURN_NORMAL;
             }
@@ -299,10 +297,8 @@ pub unsafe fn cmd_refresh_client_exec(self_: *mut cmd, item: *mut cmdq_item) -> 
                 if !(*tc).flags.intersects(client_flag::CONTROL) {
                     break 'not_control_client;
                 }
-                let mut av = args_first_value(args, b'B');
-                while !av.is_null() {
-                    cmd_refresh_client_update_subscription(tc, (*av).union_.string);
-                    av = args_next_value(av);
+                for av in (*args).flag_values(b'B') {
+                    cmd_refresh_client_update_subscription(tc, av.string_ptr());
                 }
                 return cmd_retval::CMD_RETURN_NORMAL;
             }

@@ -122,10 +122,8 @@ unsafe fn cmd_new_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retv
         args_to_vector(args, &raw mut sc.argc, &raw mut sc.argv);
         sc.environ = environ_create().as_ptr();
 
-        let mut av = args_first_value(args, b'e');
-        while !av.is_null() {
-            environ_put(sc.environ, (*av).union_.string, environ_flags::empty());
-            av = args_next_value(av);
+        for av in (*args).flag_values(b'e') {
+            environ_put(sc.environ, av.string_ptr(), environ_flags::empty());
         }
 
         sc.idx = idx;

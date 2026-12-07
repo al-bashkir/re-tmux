@@ -19,6 +19,10 @@ impl<T> Default for rb_head<T> {
 }
 
 impl<T> rb_head<T> {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the tests of the tree set up heads with it")
+    )]
     pub(crate) const fn rb_init() -> Self {
         Self {
             rbh_root: null_mut(),

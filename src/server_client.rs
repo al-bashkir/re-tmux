@@ -3185,7 +3185,6 @@ pub unsafe fn server_client_dispatch_command(c: *mut client, imsg: *mut imsg) ->
         let mut argc = 0;
         let mut argv: *mut *mut u8 = null_mut();
         let cause: *mut u8;
-        let values;
         let new_item;
 
         'error: {
@@ -3213,16 +3212,16 @@ pub unsafe fn server_client_dispatch_command(c: *mut client, imsg: *mut imsg) ->
             if argc == 0 {
                 new_item = cmdq_get_callback!(server_client_default_command, null_mut()).as_ptr();
             } else {
-                values = args_from_vector(argc, argv);
-                let cmdlist = match cmd_parse_from_arguments(values, argc as u32, None) {
+                let mut values = args_from_vector(argc, argv);
+                let cmdlist = match cmd_parse_from_arguments(values.as_mut_ptr(), argc as u32, None)
+                {
                     Ok(cmdlist) => cmdlist,
                     Err(err) => {
                         cause = err;
                         break 'error;
                     }
                 };
-                args_free_values(values, argc as u32);
-                free_(values);
+                drop(values);
                 cmd_free_argv(argc, argv);
 
                 if (*c).flags.intersects(client_flag::READONLY)

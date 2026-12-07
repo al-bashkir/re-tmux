@@ -547,10 +547,15 @@ pub unsafe fn cmd_parse(
     unsafe {
         let mut error: *mut u8 = null_mut();
 
-        if count == 0 || (*values).type_ != args_type::ARGS_STRING {
+        let name = if count == 0 {
+            None
+        } else {
+            (*values).as_c_str()
+        };
+        let Some(name) = name else {
             return Err("no command".to_string());
-        }
-        let entry = cmd_find(&cstr_to_str((*values).union_.string))?;
+        };
+        let entry = cmd_find(&name.to_string_lossy())?;
 
         let args = args_parse(&entry.args, values, count, &raw mut error);
         if args.is_null() && error.is_null() {

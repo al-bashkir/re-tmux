@@ -375,8 +375,6 @@ pub unsafe fn cmdq_insert_hook_(
     unsafe {
         let cmd = (*item).cmd;
         let args = cmd_get_args(cmd);
-        let mut ae: *mut args_entry = null_mut();
-        let mut flag: u8;
 
         if (*(*item).state)
             .flags
@@ -405,30 +403,15 @@ pub unsafe fn cmdq_insert_hook_(
             let value = CStr::from_ptr(args_string(args, i).cast()).to_bytes();
             event_payload_set_string(&mut ep, &format!("argument_{i}"), value);
         }
-        flag = args_first(args, &raw mut ae);
-        while flag != 0 {
-            let value = args_get(args, flag);
+        for (flag, values) in (*args).flag_entries() {
             let key = format!("flag_{}", flag as char);
-            if value.is_null() {
-                event_payload_set_string(&mut ep, &key, b"1");
-            } else {
-                event_payload_set_string(&mut ep, &key, CStr::from_ptr(value.cast()).to_bytes());
-            }
+            let value = values.last().and_then(args_value::as_bytes);
+            event_payload_set_string(&mut ep, &key, value.unwrap_or(b"1"));
 
-            let mut i = 0;
-            let mut av = args_first_value(args, flag);
-            while !av.is_null() {
+            for (i, av) in values.iter().enumerate() {
                 let key = format!("flag_{}_{}", flag as char, i);
-                event_payload_set_string(
-                    &mut ep,
-                    &key,
-                    CStr::from_ptr((*av).union_.string.cast()).to_bytes(),
-                );
-                i += 1;
-                av = args_next_value(av);
+                event_payload_set_string(&mut ep, &key, av.as_bytes().unwrap_or_default());
             }
-
-            flag = args_next(&raw mut ae);
         }
 
         events_fire(&name, ep);

@@ -11,27 +11,203 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+use std::{cell::OnceCell, collections::BTreeMap};
+
 use crate::*;
 
-pub type args_values = tailq_head<args_value>;
-
 const ARGS_ENTRY_OPTIONAL_VALUE: c_int = 1;
-#[repr(C)]
-pub struct args_entry {
-    pub flag: c_uchar,
-    pub values: args_values,
-    pub count: c_uint,
 
-    pub flags: c_int,
-
-    pub entry: rb_entry<args_entry>,
+/// What an argument value holds.
+pub enum ArgsKind {
+    None,
+    String(CString),
+    /// One reference of the list (the list is a raw pointer until `cmd_list` is rewritten).
+    Commands(*mut cmd_list),
 }
 
-#[repr(C)]
+/// An argument value: a string or a list of commands.
+pub struct args_value {
+    kind: ArgsKind,
+    /// The text of a list of commands, made when it is first needed.
+    cached: OnceCell<CString>,
+}
+
+impl Default for args_value {
+    fn default() -> Self {
+        Self {
+            kind: ArgsKind::None,
+            cached: OnceCell::new(),
+        }
+    }
+}
+
+impl Drop for args_value {
+    fn drop(&mut self) {
+        if let ArgsKind::Commands(cmdlist) = self.kind {
+            // SAFETY: the value owns one reference of the list (see `commands`).
+            unsafe { cmd_list_free(cmdlist) };
+        }
+    }
+}
+
+impl args_value {
+    /// A string value. A C string ends at the first NUL, so does the value.
+    pub fn string(s: &[u8]) -> Self {
+        let end = s.iter().position(|&b| b == 0).unwrap_or(s.len());
+        Self {
+            kind: ArgsKind::String(CString::new(&s[..end]).unwrap_or_default()),
+            cached: OnceCell::new(),
+        }
+    }
+
+    /// A value of commands. The value takes over one reference of the list.
+    ///
+    /// # Safety
+    ///
+    /// `cmdlist` is a live list and the caller owns a reference of it.
+    pub unsafe fn commands(cmdlist: *mut cmd_list) -> Self {
+        Self {
+            kind: ArgsKind::Commands(cmdlist),
+            cached: OnceCell::new(),
+        }
+    }
+
+    pub fn kind(&self) -> &ArgsKind {
+        &self.kind
+    }
+
+    /// The text of a string value.
+    pub fn as_c_str(&self) -> Option<&CStr> {
+        match &self.kind {
+            ArgsKind::String(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        self.as_c_str().map(CStr::to_bytes)
+    }
+
+    /// The text of a string value as a C string (adapter for old callers), or null.
+    pub fn string_ptr(&self) -> *const u8 {
+        self.as_c_str().map_or(null(), |s| s.as_ptr().cast())
+    }
+
+    /// The value as a string: empty for none, the text of the commands for a list.
+    pub fn as_string(&self) -> &CStr {
+        match &self.kind {
+            ArgsKind::None => c"",
+            ArgsKind::String(s) => s,
+            ArgsKind::Commands(cmdlist) => self.cached.get_or_init(|| {
+                // SAFETY: the value owns a reference, so the list is live; the text is a C string
+                // from cmd_list_print that is freed after the copy.
+                unsafe {
+                    let s = cmd_list_print(&**cmdlist, 0);
+                    let out = CStr::from_ptr(s.cast()).to_owned();
+                    free_(s);
+                    out
+                }
+            }),
+        }
+    }
+
+    /// Copy the value: a list is shared (one more reference), a string is copied.
+    pub fn copy(&self) -> Self {
+        match &self.kind {
+            ArgsKind::None => Self::default(),
+            ArgsKind::String(s) => Self {
+                kind: ArgsKind::String(s.clone()),
+                cached: OnceCell::new(),
+            },
+            ArgsKind::Commands(cmdlist) => {
+                // SAFETY: the value owns a reference, so the list is live.
+                unsafe { (**cmdlist).references += 1 };
+                Self {
+                    kind: ArgsKind::Commands(*cmdlist),
+                    cached: OnceCell::new(),
+                }
+            }
+        }
+    }
+
+    fn type_name(&self) -> &'static str {
+        match self.kind {
+            ArgsKind::None => "NONE",
+            ArgsKind::String(_) => "STRING",
+            ArgsKind::Commands(_) => "COMMANDS",
+        }
+    }
+}
+
+/// The values of a flag.
+#[derive(Default)]
+struct args_entry {
+    values: Vec<args_value>,
+    count: u32,
+    flags: c_int,
+}
+
+/// The arguments of a command: the flags in the order of their characters, and the arguments.
+#[derive(Default)]
 pub struct args {
-    pub tree: args_tree,
-    pub count: u32,
-    pub values: *mut args_value,
+    values: Vec<args_value>,
+    entries: BTreeMap<u8, args_entry>,
+}
+
+impl args {
+    /// How many times the flag is given (zero if it is not).
+    pub fn has_count(&self, flag: u8) -> u32 {
+        self.entries.get(&flag).map_or(0, |entry| entry.count)
+    }
+
+    pub fn has(&self, flag: u8) -> bool {
+        self.has_count(flag) != 0
+    }
+
+    /// The values of the flag, in the order they were given.
+    pub fn flag_values(&self, flag: u8) -> &[args_value] {
+        self.entries
+            .get(&flag)
+            .map_or(&[][..], |entry| &entry.values)
+    }
+
+    /// The flags in the order of their characters, with their values.
+    pub fn flag_entries(&self) -> impl Iterator<Item = (u8, &[args_value])> {
+        self.entries
+            .iter()
+            .map(|(&flag, entry)| (flag, entry.values.as_slice()))
+    }
+
+    pub fn count(&self) -> u32 {
+        self.values.len() as u32
+    }
+
+    pub fn value(&self, idx: u32) -> Option<&args_value> {
+        self.values.get(idx as usize)
+    }
+
+    /// The argument as a string.
+    pub fn string(&self, idx: u32) -> Option<&CStr> {
+        self.value(idx).map(args_value::as_string)
+    }
+
+    /// Add one to the count of the flag, with a value if there is one.
+    pub fn set(&mut self, flag: u8, value: Option<args_value>, flags: c_int) {
+        let entry = self
+            .entries
+            .entry(flag)
+            .and_modify(|entry| entry.count += 1)
+            .or_insert_with(|| args_entry {
+                values: Vec::new(),
+                count: 1,
+                flags,
+            });
+        if let Some(value) = value
+            && !matches!(value.kind, ArgsKind::None)
+        {
+            entry.values.push(value);
+        }
+    }
 }
 
 #[repr(C)]
@@ -41,71 +217,38 @@ pub struct args_command_state<'a> {
     pub pi: cmd_parse_input<'a>,
 }
 
-RB_GENERATE!(args_tree, args_entry, entry, discr_entry, args_cmp);
-
-fn args_cmp(a1: &args_entry, a2: &args_entry) -> cmp::Ordering {
-    a1.flag.cmp(&a2.flag)
+/// The pointer forms of the readers (adapters for the callers that hold `*mut args`).
+pub unsafe fn args_count(args: *const args) -> u32 {
+    unsafe { (*args).count() }
 }
 
-pub unsafe fn args_find(args: *mut args, flag: c_uchar) -> *mut args_entry {
+pub unsafe fn args_values(args: *mut args) -> *mut args_value {
+    unsafe { (*args).values.as_mut_ptr() }
+}
+
+pub unsafe fn args_string(args: *mut args, idx: u32) -> *const u8 {
+    unsafe { (*args).string(idx).map_or(null(), |s| s.as_ptr().cast()) }
+}
+
+// a better name for this might be args_count, but that name already exists
+// so it would be confusing to use
+pub unsafe fn args_has_count(args: *mut args, flag: u8) -> i32 {
+    unsafe { (*args).has_count(flag) as i32 }
+}
+
+pub unsafe fn args_has(args: *mut args, flag: char) -> bool {
+    debug_assert!(flag.is_ascii());
+
+    unsafe { (*args).has(flag as u8) }
+}
+
+pub unsafe fn args_get(args: *mut args, flag: u8) -> *const u8 {
     unsafe {
-        let mut entry: args_entry = args_entry { flag, ..zeroed() };
-
-        rb_find(&raw mut (*args).tree, &raw mut entry)
+        (*args)
+            .flag_values(flag)
+            .last()
+            .map_or(null(), args_value::string_ptr)
     }
-}
-
-pub unsafe fn args_copy_value(to: *mut args_value, from: *const args_value) {
-    unsafe {
-        (*to).type_ = (*from).type_;
-        match (*from).type_ {
-            args_type::ARGS_NONE => (),
-            args_type::ARGS_COMMANDS => {
-                (*to).union_.cmdlist = (*from).union_.cmdlist;
-                (*(*to).union_.cmdlist).references += 1;
-            }
-            args_type::ARGS_STRING => {
-                (*to).union_.string = xstrdup((*from).union_.string).cast().as_ptr();
-            }
-        }
-    }
-}
-
-pub fn args_type_to_string(type_: args_type) -> &'static str {
-    match type_ {
-        args_type::ARGS_NONE => "NONE",
-        args_type::ARGS_STRING => "STRING",
-        args_type::ARGS_COMMANDS => "COMMANDS",
-    }
-}
-
-pub unsafe fn args_value_as_string(value: *mut args_value) -> *const u8 {
-    unsafe {
-        match (*value).type_ {
-            args_type::ARGS_NONE => c!(""),
-            args_type::ARGS_STRING => (*value).union_.string,
-            args_type::ARGS_COMMANDS => {
-                if (*value).cached.is_null() {
-                    (*value).cached = cmd_list_print(&*(*value).union_.cmdlist, 0);
-                }
-                (*value).cached
-            }
-        }
-    }
-}
-
-impl args {
-    fn create() -> Box<Self> {
-        Box::new(Self {
-            tree: rb_head::rb_init(),
-            count: 0,
-            values: null_mut(),
-        })
-    }
-}
-
-pub fn args_create<'a>() -> &'a mut args {
-    Box::leak(args::create())
 }
 
 pub unsafe fn args_parse_flag_argument(
@@ -118,62 +261,53 @@ pub unsafe fn args_parse_flag_argument(
     flag: i32,
     optional_argument: bool,
 ) -> i32 {
-    let argument: *const args_value;
-    let new: *mut args_value;
     unsafe {
-        'out: {
-            new = xcalloc(1, size_of::<args_value>()).cast().as_ptr();
-
+        let new = 'out: {
             if *string != b'\0' {
-                (*new).type_ = args_type::ARGS_STRING;
-                (*new).union_.string = xstrdup(string).cast().as_ptr();
-                break 'out;
+                break 'out args_value::string(CStr::from_ptr(string.cast()).to_bytes());
             }
 
-            if *i == count {
-                argument = null_mut();
+            let argument = if *i == count {
+                None
             } else {
-                argument = values.add(*i as usize);
-                if (*argument).type_ != args_type::ARGS_STRING {
+                let argument = &*values.add(*i as usize);
+                if !matches!(argument.kind(), ArgsKind::String(_)) {
                     *cause = format_nul!("-{} argument must be a string", flag as u8 as char);
-                    args_free_value(new);
-                    free(new as _);
                     return -1;
                 }
-            }
+                Some(argument)
+            };
 
-            if argument.is_null() {
-                args_free_value(new);
-                free(new as _);
+            let Some(argument) = argument else {
                 if optional_argument {
                     log_debug!("{}: -{} (optional)", "args_parse_flag_argument", flag);
-                    args_set(args, flag as c_uchar, null_mut(), ARGS_ENTRY_OPTIONAL_VALUE);
+                    (*args).set(flag as c_uchar, None, ARGS_ENTRY_OPTIONAL_VALUE);
                     return 0; /* either - or end */
                 }
                 *cause = format_nul!("-{} expects an argument", flag as u8 as char);
                 return -1;
-            }
+            };
 
             // A word that looks like another flag (- then - or a letter) is not the value.
-            if optional_argument && (*argument).type_ == args_type::ARGS_STRING {
-                let as_ = (*argument).union_.string;
-                if *as_ == b'-' && (*as_.add(1) == b'-' || (*as_.add(1)).is_ascii_alphabetic()) {
-                    args_free_value(new);
-                    free(new as _);
-                    log_debug!("{}: -{} (optional)", "args_parse_flag_argument", flag);
-                    args_set(args, flag as c_uchar, null_mut(), ARGS_ENTRY_OPTIONAL_VALUE);
-                    return 0;
-                }
+            if optional_argument
+                && let Some([b'-', next, ..]) = argument.as_bytes()
+                && (*next == b'-' || next.is_ascii_alphabetic())
+            {
+                log_debug!("{}: -{} (optional)", "args_parse_flag_argument", flag);
+                (*args).set(flag as c_uchar, None, ARGS_ENTRY_OPTIONAL_VALUE);
+                return 0;
             }
-            args_copy_value(new, argument);
             (*i) += 1;
-
-            break 'out;
-        }
-        // out:
-        let s = args_value_as_string(new);
-        log_debug!("{}: -{} = {}", "args_parse_flag_argument", flag, _s(s));
-        args_set(args, flag as c_uchar, new, 0);
+            argument.copy()
+        };
+        let s = new.as_string();
+        log_debug!(
+            "{}: -{} = {}",
+            "args_parse_flag_argument",
+            flag,
+            _s(s.as_ptr().cast::<u8>())
+        );
+        (*args).set(flag as c_uchar, Some(new), 0);
     }
 
     0
@@ -190,12 +324,12 @@ pub unsafe fn args_parse_flags(
 ) -> i32 {
     let __func__ = "args_parse_flags";
     unsafe {
-        let value = values.add(*i as usize);
-        if (*value).type_ != args_type::ARGS_STRING {
+        let value = &*values.add(*i as usize);
+        if !matches!(value.kind(), ArgsKind::String(_)) {
             return 1;
         }
 
-        let mut string = (*value).union_.string;
+        let mut string = value.string_ptr();
         log_debug!("{}: next {}", __func__, _s(string));
         if ({
             let tmp = *string != b'-';
@@ -232,7 +366,7 @@ pub unsafe fn args_parse_flags(
                 || (*parse).template.as_bytes()[found + 1] != b':'
             {
                 log_debug!("{}: -{}", __func__, flag as char);
-                args_set(args, flag, null_mut(), 0);
+                (*args).set(flag, None, 0);
                 continue;
             }
             let optional_argument = found + 2 < (&(*parse).template).len()
@@ -260,19 +394,15 @@ pub unsafe fn args_parse(
 ) -> *mut args {
     let __func__ = "args_parse";
     unsafe {
-        let mut type_: args_parse_type;
-
+        let mut args = Box::new(args::default());
         if count == 0 {
-            return args_create();
+            return Box::into_raw(args);
         }
-
-        let args = args_create();
 
         let mut i: u32 = 1;
         while i < count {
-            let stop = args_parse_flags(parse, values, count, cause, args, &raw mut i);
+            let stop = args_parse_flags(parse, values, count, cause, &raw mut *args, &raw mut i);
             if stop == -1 {
-                args_free(args);
                 return null_mut();
             }
             if stop == 1 {
@@ -280,90 +410,66 @@ pub unsafe fn args_parse(
             }
         }
         log_debug!("{}: flags end at {} of {}", __func__, i, count);
-        if i != count {
-            while i < count {
-                let value = values.add(i as usize);
+        while i < count {
+            let value = &*values.add(i as usize);
 
-                let s = args_value_as_string(value);
-                log_debug!(
-                    "{}: {} = {} (type {})",
-                    __func__,
-                    i,
-                    _s(s),
-                    args_type_to_string((*value).type_),
-                );
+            log_debug!(
+                "{}: {} = {} (type {})",
+                __func__,
+                i,
+                _s(value.as_string().as_ptr().cast::<u8>()),
+                value.type_name(),
+            );
 
-                if let Some(cb) = (*parse).cb {
-                    type_ = cb(args, args.count, cause);
-                    if type_ == args_parse_type::ARGS_PARSE_INVALID {
-                        args_free(args);
+            let type_ = if let Some(cb) = (*parse).cb {
+                let type_ = cb(&raw mut *args, args.count(), cause);
+                if type_ == args_parse_type::ARGS_PARSE_INVALID {
+                    return null_mut();
+                }
+                type_
+            } else {
+                args_parse_type::ARGS_PARSE_STRING
+            };
+
+            let number = args.count() + 1;
+            match type_ {
+                args_parse_type::ARGS_PARSE_INVALID => fatalx("unexpected argument type"),
+                args_parse_type::ARGS_PARSE_STRING => {
+                    if !matches!(value.kind(), ArgsKind::String(_)) {
+                        *cause = format_nul!("argument {} must be \"string\"", number);
                         return null_mut();
                     }
-                } else {
-                    type_ = args_parse_type::ARGS_PARSE_STRING;
                 }
-
-                args.values = xrecallocarray(
-                    args.values.cast(),
-                    args.count as usize,
-                    args.count as usize + 1,
-                    size_of::<args_value>(),
-                )
-                .cast()
-                .as_ptr();
-                let new = args.values.add(args.count as usize);
-                args.count += 1;
-
-                match type_ {
-                    args_parse_type::ARGS_PARSE_INVALID => fatalx("unexpected argument type"),
-                    args_parse_type::ARGS_PARSE_STRING => {
-                        if (*value).type_ != args_type::ARGS_STRING {
-                            *cause = format_nul!("argument {} must be \"string\"", args.count);
-                            args_free(args);
-                            return null_mut();
-                        }
-                        args_copy_value(new, value);
-                    }
-                    args_parse_type::ARGS_PARSE_COMMANDS_OR_STRING => args_copy_value(new, value),
-                    args_parse_type::ARGS_PARSE_COMMANDS => {
-                        if (*value).type_ != args_type::ARGS_COMMANDS {
-                            *cause = format_nul!("argument {} must be {{ commands }}", args.count,);
-                            args_free(args);
-                            return null_mut();
-                        }
-                        args_copy_value(new, value);
+                args_parse_type::ARGS_PARSE_COMMANDS_OR_STRING => (),
+                args_parse_type::ARGS_PARSE_COMMANDS => {
+                    if !matches!(value.kind(), ArgsKind::Commands(_)) {
+                        *cause = format_nul!("argument {} must be {{ commands }}", number);
+                        return null_mut();
                     }
                 }
-                i += 1;
             }
+            args.values.push(value.copy());
+            i += 1;
         }
 
-        if (*parse).lower != -1 && args.count < (*parse).lower as u32 {
+        if (*parse).lower != -1 && args.count() < (*parse).lower as u32 {
             *cause = format_nul!("too few arguments (need at least {})", (*parse).lower);
-            args_free(args);
             return null_mut();
         }
-        if (*parse).upper != -1 && args.count > (*parse).upper as u32 {
+        if (*parse).upper != -1 && args.count() > (*parse).upper as u32 {
             *cause = format_nul!("too many arguments (need at most {})", (*parse).upper);
-            args_free(args);
             return null_mut();
         }
-        args
+        Box::into_raw(args)
     }
 }
 
-pub unsafe fn args_copy_copy_value(
-    to: *mut args_value,
-    from: *const args_value,
-    argc: i32,
-    argv: *mut *mut u8,
-) {
+unsafe fn args_copy_copy_value(from: &args_value, argc: i32, argv: *mut *mut u8) -> args_value {
     unsafe {
-        (*to).type_ = (*from).type_;
-        match (*from).type_ {
-            args_type::ARGS_NONE => (),
-            args_type::ARGS_STRING => {
-                let mut expanded = xstrdup((*from).union_.string).as_ptr();
+        match from.kind() {
+            ArgsKind::None => args_value::default(),
+            ArgsKind::String(s) => {
+                let mut expanded = xstrdup(s.as_ptr().cast()).as_ptr();
                 for i in 0..argc {
                     let s = cmd_template_replace(
                         expanded,
@@ -373,10 +479,12 @@ pub unsafe fn args_copy_copy_value(
                     free_(expanded);
                     expanded = s;
                 }
-                (*to).union_.string = expanded;
+                let value = args_value::string(CStr::from_ptr(expanded.cast()).to_bytes());
+                free_(expanded);
+                value
             }
-            args_type::ARGS_COMMANDS => {
-                (*to).union_.cmdlist = cmd_list_copy(&*(*from).union_.cmdlist, argc, argv);
+            ArgsKind::Commands(cmdlist) => {
+                args_value::commands(cmd_list_copy(&**cmdlist, argc, argv))
             }
         }
     }
@@ -388,70 +496,32 @@ pub unsafe fn args_copy(args: *mut args, argc: i32, argv: *mut *mut u8) -> *mut 
     unsafe {
         cmd_log_argv!(argc, argv, "{__func__}");
 
-        let new_args = args_create();
-        for entry in rb_foreach(&raw mut (*args).tree).map(NonNull::as_ptr) {
-            if tailq_empty(&raw mut (*entry).values) {
-                for _ in 0..(*entry).count {
-                    args_set(new_args, (*entry).flag, null_mut(), 0);
+        let mut new_args = Box::new(args::default());
+        for (&flag, entry) in &(*args).entries {
+            if entry.values.is_empty() {
+                for _ in 0..entry.count {
+                    new_args.set(flag, None, 0);
                 }
                 continue;
             }
-            for value in tailq_foreach(&raw mut (*entry).values) {
-                let new_value = xcalloc1();
-                args_copy_copy_value(new_value, value.as_ptr(), argc, argv);
-                args_set(new_args, (*entry).flag, new_value, 0);
+            for value in &entry.values {
+                new_args.set(flag, Some(args_copy_copy_value(value, argc, argv)), 0);
             }
         }
-        if (*args).count == 0 {
-            return new_args;
-        }
-        new_args.count = (*args).count;
-        new_args.values = xcalloc_((*args).count as usize).as_ptr();
-        for i in 0..(*args).count {
-            let new_value = new_args.values.add(i as usize);
-            args_copy_copy_value(new_value, (*args).values.add(i as usize), argc, argv);
+        for value in &(*args).values {
+            new_args
+                .values
+                .push(args_copy_copy_value(value, argc, argv));
         }
 
-        new_args
+        Box::into_raw(new_args)
     }
 }
 
-pub unsafe fn args_free_value(value: *mut args_value) {
-    unsafe {
-        match (*value).type_ {
-            args_type::ARGS_NONE => (),
-            args_type::ARGS_STRING => free_((*value).union_.string),
-            args_type::ARGS_COMMANDS => cmd_list_free((*value).union_.cmdlist),
-        }
-        free_((*value).cached);
-    }
-}
-
-pub unsafe fn args_free_values(values: *mut args_value, count: u32) {
-    unsafe {
-        for i in 0..count {
-            args_free_value(values.add(i as usize));
-        }
-    }
-}
-
+/// Free arguments that `args_parse` or `args_copy` made.
 pub unsafe fn args_free(args: *mut args) {
-    unsafe {
-        args_free_values((*args).values, (*args).count);
-        free_((*args).values);
-
-        for entry in rb_foreach(&raw mut (*args).tree).map(NonNull::as_ptr) {
-            rb_remove(&raw mut (*args).tree, entry);
-            for value in tailq_foreach(&raw mut (*entry).values).map(NonNull::as_ptr) {
-                tailq_remove(&raw mut (*entry).values, value);
-                args_free_value(value);
-                free_(value);
-            }
-            free_(entry);
-        }
-
-        free_(args);
-    }
+    // SAFETY: the caller gives a pointer from Box::into_raw that nobody frees again.
+    drop(unsafe { Box::from_raw(args) });
 }
 
 pub unsafe fn args_to_vector(args: *const args, argc: *mut i32, argv: *mut *mut *mut u8) {
@@ -459,14 +529,12 @@ pub unsafe fn args_to_vector(args: *const args, argc: *mut i32, argv: *mut *mut 
         *argc = 0;
         *argv = null_mut();
 
-        for i in 0..(*args).count {
-            match (*(*args).values.add(i as usize)).type_ {
-                args_type::ARGS_NONE => (),
-                args_type::ARGS_STRING => {
-                    cmd_append_argv(argc, argv, (*(*args).values.add(i as usize)).union_.string);
-                }
-                args_type::ARGS_COMMANDS => {
-                    let s = cmd_list_print(&*(*(*args).values.add(i as usize)).union_.cmdlist, 0);
+        for value in &(*args).values {
+            match value.kind() {
+                ArgsKind::None => (),
+                ArgsKind::String(s) => cmd_append_argv(argc, argv, s.as_ptr().cast()),
+                ArgsKind::Commands(cmdlist) => {
+                    let s = cmd_list_print(&**cmdlist, 0);
                     cmd_append_argv(argc, argv, s);
                     free_(s);
                 }
@@ -475,14 +543,11 @@ pub unsafe fn args_to_vector(args: *const args, argc: *mut i32, argv: *mut *mut 
     }
 }
 
-pub unsafe fn args_from_vector(argc: i32, argv: *const *mut u8) -> *mut args_value {
+pub unsafe fn args_from_vector(argc: i32, argv: *const *mut u8) -> Vec<args_value> {
     unsafe {
-        let values: *mut args_value = xcalloc_(argc as usize).as_ptr();
-        for i in 0..argc {
-            (*values.add(i as usize)).type_ = args_type::ARGS_STRING;
-            (*values.add(i as usize)).union_.string = xstrdup(*argv.add(i as usize)).as_ptr();
-        }
-        values
+        (0..argc as usize)
+            .map(|i| args_value::string(CStr::from_ptr((*argv.add(i)).cast()).to_bytes()))
+            .collect()
     }
 }
 
@@ -503,21 +568,21 @@ pub unsafe fn args_print_add_(buf: *mut *mut u8, len: *mut usize, fmt: std::fmt:
     }
 }
 
-pub unsafe fn args_print_add_value(buf: *mut *mut u8, len: *mut usize, value: *const args_value) {
+pub unsafe fn args_print_add_value(buf: *mut *mut u8, len: *mut usize, value: &args_value) {
     unsafe {
         if **buf != b'\0' {
             args_print_add!(buf, len, " ");
         }
 
-        match (*value).type_ {
-            args_type::ARGS_NONE => (),
-            args_type::ARGS_COMMANDS => {
-                let expanded = cmd_list_print(&*(*value).union_.cmdlist, 0);
+        match value.kind() {
+            ArgsKind::None => (),
+            ArgsKind::Commands(cmdlist) => {
+                let expanded = cmd_list_print(&**cmdlist, 0);
                 args_print_add!(buf, len, "{{ {} }}", _s(expanded));
                 free_(expanded);
             }
-            args_type::ARGS_STRING => {
-                let expanded = args_escape((*value).union_.string);
+            ArgsKind::String(s) => {
+                let expanded = args_escape(s.as_ptr().cast());
                 args_print_add!(buf, len, "{}", _s(expanded));
                 free_(expanded);
             }
@@ -527,61 +592,59 @@ pub unsafe fn args_print_add_value(buf: *mut *mut u8, len: *mut usize, value: *c
 
 pub unsafe fn args_print(args: *mut args) -> *mut u8 {
     unsafe {
-        let mut last: *mut args_entry = null_mut();
+        let mut last: Option<&args_entry> = None;
 
         let mut len: usize = 1;
         let mut buf: *mut u8 = xcalloc(1, len).cast().as_ptr();
 
         // Process the flags first.
-        for entry in rb_foreach(&raw mut (*args).tree).map(NonNull::as_ptr) {
-            if (*entry).flags & ARGS_ENTRY_OPTIONAL_VALUE != 0 {
+        for (&flag, entry) in &(*args).entries {
+            if entry.flags & ARGS_ENTRY_OPTIONAL_VALUE != 0 {
                 continue;
             }
-            if !tailq_empty(&raw mut (*entry).values) {
+            if !entry.values.is_empty() {
                 continue;
             }
 
             if *buf == b'\0' {
                 args_print_add!(&raw mut buf, &raw mut len, "-");
             }
-            for _ in 0..(*entry).count {
-                args_print_add!(&raw mut buf, &raw mut len, "{}", (*entry).flag as char);
+            for _ in 0..entry.count {
+                args_print_add!(&raw mut buf, &raw mut len, "{}", flag as char);
             }
         }
 
         // Then the flags with arguments.
-        for entry in rb_foreach(&raw mut (*args).tree).map(NonNull::as_ptr) {
-            if (*entry).flags & ARGS_ENTRY_OPTIONAL_VALUE != 0 {
+        for (&flag, entry) in &(*args).entries {
+            if entry.flags & ARGS_ENTRY_OPTIONAL_VALUE != 0 {
                 if *buf != b'\0' {
-                    args_print_add!(&raw mut buf, &raw mut len, " -{}", (*entry).flag as char);
+                    args_print_add!(&raw mut buf, &raw mut len, " -{}", flag as char);
                 } else {
-                    args_print_add!(&raw mut buf, &raw mut len, "-{}", (*entry).flag as char,);
+                    args_print_add!(&raw mut buf, &raw mut len, "-{}", flag as char,);
                 }
-                last = entry;
+                last = Some(entry);
                 continue;
             }
-            if tailq_empty(&raw mut (*entry).values) {
+            if entry.values.is_empty() {
                 continue;
             }
-            for value in tailq_foreach(&raw mut (*entry).values) {
-                {
-                    if *buf != b'\0' {
-                        args_print_add!(&raw mut buf, &raw mut len, " -{}", (*entry).flag as char,);
-                    } else {
-                        args_print_add!(&raw mut buf, &raw mut len, "-{}", (*entry).flag as char,);
-                    }
-                    args_print_add_value(&raw mut buf, &raw mut len, value.as_ptr());
+            for value in &entry.values {
+                if *buf != b'\0' {
+                    args_print_add!(&raw mut buf, &raw mut len, " -{}", flag as char,);
+                } else {
+                    args_print_add!(&raw mut buf, &raw mut len, "-{}", flag as char,);
                 }
+                args_print_add_value(&raw mut buf, &raw mut len, value);
             }
-            last = entry;
+            last = Some(entry);
         }
-        if !last.is_null() && ((*last).flags & ARGS_ENTRY_OPTIONAL_VALUE != 0) {
+        if last.is_some_and(|entry| entry.flags & ARGS_ENTRY_OPTIONAL_VALUE != 0) {
             args_print_add!(&raw mut buf, &raw mut len, " --");
         }
 
         // And finally the argument vector.
-        for i in 0..(*args).count {
-            args_print_add_value(&raw mut buf, &raw mut len, (*args).values.add(i as usize));
+        for value in &(*args).values {
+            args_print_add_value(&raw mut buf, &raw mut len, value);
         }
 
         buf
@@ -637,118 +700,6 @@ pub unsafe fn args_escape(s: *const u8) -> *mut u8 {
     }
 }
 
-// a better name for this might be args_count, but that name already exists
-// so it would be confusing to use
-pub unsafe fn args_has_count(args: *mut args, flag: u8) -> i32 {
-    unsafe {
-        let entry = args_find(args, flag);
-        if entry.is_null() {
-            return 0;
-        }
-        (*entry).count as i32
-    }
-}
-
-pub unsafe fn args_has(args: *mut args, flag: char) -> bool {
-    debug_assert!(flag.is_ascii());
-
-    unsafe {
-        let flag = flag as u8;
-        let entry = args_find(args, flag);
-        if entry.is_null() {
-            return false;
-        }
-        (*entry).count != 0
-    }
-}
-
-pub unsafe fn args_set(args: *mut args, flag: c_uchar, value: *mut args_value, flags: i32) {
-    unsafe {
-        let mut entry: *mut args_entry = args_find(args, flag);
-
-        if entry.is_null() {
-            entry = xcalloc1();
-            (*entry).flag = flag;
-            (*entry).count = 1;
-            (*entry).flags = flags;
-            tailq_init(&raw mut (*entry).values);
-            rb_insert(&raw mut (*args).tree, entry);
-        } else {
-            (*entry).count += 1;
-        }
-        if !value.is_null() && (*value).type_ != args_type::ARGS_NONE {
-            tailq_insert_tail(&raw mut (*entry).values, value);
-        } else {
-            free_(value);
-        }
-    }
-}
-
-pub unsafe fn args_get(args: *mut args, flag: u8) -> *const u8 {
-    unsafe {
-        let entry = args_find(args, flag);
-
-        if entry.is_null() {
-            return null_mut();
-        }
-        if tailq_empty(&raw mut (*entry).values) {
-            return null_mut();
-        }
-        (*tailq_last(&raw mut (*entry).values)).union_.string
-    }
-}
-
-pub unsafe fn args_first(args: *mut args, entry: *mut *mut args_entry) -> u8 {
-    unsafe {
-        *entry = rb_min(&raw mut (*args).tree);
-        if (*entry).is_null() {
-            return 0;
-        }
-        (*(*entry)).flag
-    }
-}
-
-/// Get next argument.
-pub unsafe fn args_next(entry: *mut *mut args_entry) -> u8 {
-    unsafe {
-        *entry = rb_next(*entry);
-        if (*entry).is_null() {
-            return 0;
-        }
-        (*(*entry)).flag
-    }
-}
-
-/// Get argument count.
-pub unsafe fn args_count(args: *const args) -> u32 {
-    unsafe { (*args).count }
-}
-
-/// Get argument values.
-pub unsafe fn args_values(args: *mut args) -> *mut args_value {
-    unsafe { (*args).values }
-}
-
-/// Get argument value.
-pub unsafe fn args_value(args: *mut args, idx: u32) -> *mut args_value {
-    unsafe {
-        if idx >= (*args).count {
-            return null_mut();
-        }
-        (*args).values.add(idx as usize)
-    }
-}
-
-/// Return argument as string.
-pub unsafe fn args_string(args: *mut args, idx: u32) -> *const u8 {
-    unsafe {
-        if idx >= (*args).count {
-            return null();
-        }
-        args_value_as_string((*args).values.add(idx as usize))
-    }
-}
-
 /// Make a command now.
 pub unsafe fn args_make_commands_now(
     self_: *mut cmd,
@@ -786,14 +737,13 @@ pub unsafe fn args_make_commands_prepare<'a>(
 
         let state = xcalloc1::<args_command_state>() as *mut args_command_state;
 
-        let cmd = if idx < (*args).count {
-            let value = (*args).values.add(idx as usize);
-            if (*value).type_ == args_type::ARGS_COMMANDS {
-                (*state).cmdlist = (*value).union_.cmdlist;
+        let cmd = if let Some(value) = (*args).value(idx) {
+            if let ArgsKind::Commands(cmdlist) = value.kind() {
+                (*state).cmdlist = *cmdlist;
                 (*(*state).cmdlist).references += 1;
                 return state;
             }
-            (*value).union_.string
+            value.string_ptr()
         } else {
             if default_command.is_null() {
                 fatalx("argument out of range");
@@ -908,22 +858,6 @@ pub unsafe fn args_make_commands_get_command(state: *mut args_command_state) -> 
     }
 }
 
-/// Get first value in argument.
-pub unsafe fn args_first_value(args: *mut args, flag: u8) -> *mut args_value {
-    unsafe {
-        let entry = args_find(args, flag);
-        if entry.is_null() {
-            return null_mut();
-        }
-        tailq_first(&raw mut (*entry).values)
-    }
-}
-
-/// Get next value in argument.
-pub unsafe fn args_next_value(value: *mut args_value) -> *mut args_value {
-    unsafe { tailq_next(value) }
-}
-
 /// Convert an argument value to a number.
 pub unsafe fn args_strtonum(
     args: *mut args,
@@ -933,21 +867,16 @@ pub unsafe fn args_strtonum(
     cause: *mut *mut u8,
 ) -> i64 {
     unsafe {
-        let entry = args_find(args, flag);
-        if entry.is_null() {
+        let Some(value) = (*args)
+            .flag_values(flag)
+            .last()
+            .and_then(args_value::as_c_str)
+        else {
             *cause = xstrdup_(c"missing").as_ptr();
             return 0;
-        }
-        let value = tailq_last(&raw mut (*entry).values);
-        if value.is_null()
-            || (*value).type_ != args_type::ARGS_STRING
-            || (*value).union_.string.is_null()
-        {
-            *cause = xstrdup_(c"missing").as_ptr();
-            return 0;
-        }
+        };
 
-        match strtonum((*value).union_.string, minval, maxval) {
+        match strtonum(value.as_ptr().cast(), minval, maxval) {
             Ok(ll) => {
                 *cause = null_mut();
                 ll
@@ -970,21 +899,16 @@ pub unsafe fn args_strtonum_and_expand(
     cause: *mut *mut u8,
 ) -> c_longlong {
     unsafe {
-        let entry = args_find(args, flag);
-        if entry.is_null() {
+        let Some(value) = (*args)
+            .flag_values(flag)
+            .last()
+            .and_then(args_value::as_c_str)
+        else {
             *cause = xstrdup_(c"missing").as_ptr();
             return 0;
-        }
-        let value = tailq_last(&raw mut (*entry).values);
-        if value.is_null()
-            || (*value).type_ != args_type::ARGS_STRING
-            || (*value).union_.string.is_null()
-        {
-            *cause = xstrdup_(c"missing").as_ptr();
-            return 0;
-        }
+        };
 
-        let formatted = format_single_from_target(item, (*value).union_.string);
+        let formatted = format_single_from_target(item, value.as_ptr().cast());
         let tmp = strtonum(formatted, minval, maxval);
         free_(formatted);
         match tmp {
@@ -1010,18 +934,21 @@ pub unsafe fn args_percentage(
     cause: *mut *mut u8,
 ) -> i64 {
     unsafe {
-        let entry = args_find(args, flag);
-        if entry.is_null() {
-            *cause = xstrdup_(c"missing").as_ptr();
-            return 0;
-        }
-        if tailq_empty(&raw mut (*entry).values) {
-            *cause = xstrdup_(c"empty").as_ptr();
-            return 0;
-        }
-        let value = (*tailq_last(&raw mut (*entry).values)).union_.string;
-        args_string_percentage(value, minval, maxval, curval, cause)
+        let value = match args_percentage_value(&*args, flag) {
+            Ok(value) => value,
+            Err(reason) => {
+                *cause = xstrdup_(reason).as_ptr();
+                return 0;
+            }
+        };
+        args_string_percentage(value.as_ptr().cast(), minval, maxval, curval, cause)
     }
+}
+
+/// The last value of a flag that is a number or a percentage, or why there is none.
+fn args_percentage_value(args: &args, flag: u8) -> Result<&CStr, &'static CStr> {
+    let entry = args.entries.get(&flag).ok_or(c"missing")?;
+    Ok(entry.values.last().ok_or(c"empty")?.as_string())
 }
 
 /// Convert a string to a number which may be a percentage.
@@ -1089,17 +1016,21 @@ pub unsafe fn args_percentage_and_expand(
     cause: *mut *mut u8,
 ) -> i64 {
     unsafe {
-        let entry = args_find(args, flag);
-        if entry.is_null() {
-            *cause = xstrdup_(c"missing").as_ptr();
-            return 0;
-        }
-        if tailq_empty(&raw mut (*entry).values) {
-            *cause = xstrdup_(c"empty").as_ptr();
-            return 0;
-        }
-        let value = (*tailq_last(&raw mut (*entry).values)).union_.string;
-        args_string_percentage_and_expand(value, minval, maxval, curval, item, cause)
+        let value = match args_percentage_value(&*args, flag) {
+            Ok(value) => value,
+            Err(reason) => {
+                *cause = xstrdup_(reason).as_ptr();
+                return 0;
+            }
+        };
+        args_string_percentage_and_expand(
+            value.as_ptr().cast(),
+            minval,
+            maxval,
+            curval,
+            item,
+            cause,
+        )
     }
 }
 

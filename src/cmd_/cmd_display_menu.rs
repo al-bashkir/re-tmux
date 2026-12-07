@@ -832,10 +832,8 @@ unsafe fn cmd_display_popup_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
 
             if args_has(args, 'e') {
                 env = environ_create().as_ptr();
-                let mut av = args_first_value(args, b'e');
-                while !av.is_null() {
-                    environ_put(env, (*av).union_.string, environ_flags::empty());
-                    av = args_next_value(av);
+                for av in (*args).flag_values(b'e') {
+                    environ_put(env, av.string_ptr(), environ_flags::empty());
                 }
             }
         }

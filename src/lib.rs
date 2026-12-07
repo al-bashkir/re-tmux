@@ -2265,33 +2265,6 @@ struct message_entry {
 }
 type message_list = tailq_head<message_entry>;
 
-/// Argument type.
-#[repr(i32)]
-#[derive(Copy, Clone, Eq, PartialEq)]
-enum args_type {
-    ARGS_NONE,
-    ARGS_STRING,
-    ARGS_COMMANDS,
-}
-
-#[repr(C)]
-union args_value_union {
-    string: *mut u8,
-    cmdlist: *mut cmd_list,
-}
-
-impl_tailq_entry!(args_value, entry, tailq_entry<args_value>);
-/// Argument value.
-#[repr(C)]
-struct args_value {
-    type_: args_type,
-    union_: args_value_union,
-    cached: *mut u8,
-    // #[entry]
-    entry: tailq_entry<args_value>,
-}
-type args_tree = rb_head<args_entry>;
-
 /// Arguments parsing type.
 #[repr(C)]
 #[derive(Eq, PartialEq)]

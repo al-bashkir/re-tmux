@@ -231,7 +231,6 @@ pub unsafe extern "C-unwind" fn client_main(
         let mut caps: *mut *mut u8 = null_mut();
         let mut cause: *mut u8 = null_mut();
         let mut ncaps: u32 = 0;
-        let values: *mut args_value;
 
         if !SHELL_COMMAND.is_null() {
             msg = msgtype::MSG_SHELL;
@@ -242,8 +241,8 @@ pub unsafe extern "C-unwind" fn client_main(
         } else {
             msg = msgtype::MSG_COMMAND;
 
-            values = args_from_vector(argc, argv);
-            match cmd_parse_from_arguments(values, argc as u32, None) {
+            let mut values = args_from_vector(argc, argv);
+            match cmd_parse_from_arguments(values.as_mut_ptr(), argc as u32, None) {
                 Ok(cmdlist) => {
                     if cmd_list_any_have(cmdlist, cmd_flag::CMD_STARTSERVER) {
                         flags |= client_flag::STARTSERVER;
@@ -254,8 +253,6 @@ pub unsafe extern "C-unwind" fn client_main(
                     free_(error);
                 }
             }
-            args_free_values(values, argc as u32);
-            free_(values);
         }
 
         CLIENT_PROC = proc_start(c"client");
