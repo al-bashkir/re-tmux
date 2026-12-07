@@ -487,18 +487,6 @@ pub unsafe fn layout_children(lc: *mut layout_cell) -> impl Iterator<Item = *mut
     })
 }
 
-/// The first cell of a node, or null (C `TAILQ_FIRST`).
-pub unsafe fn layout_first_child(lc: *mut layout_cell) -> *mut layout_cell {
-    // SAFETY: as the functions above.
-    unsafe { (*lc).cells.first() }.map_or(std::ptr::null_mut(), |i| i.ptr.as_ptr())
-}
-
-/// The last cell of a node, or null (C `TAILQ_LAST`).
-pub unsafe fn layout_last_child(lc: *mut layout_cell) -> *mut layout_cell {
-    // SAFETY: as the functions above.
-    unsafe { (*lc).cells.last() }.map_or(std::ptr::null_mut(), |i| i.ptr.as_ptr())
-}
-
 /// The cell after `lc` in the list of its parent, or null (C `TAILQ_NEXT`).
 pub unsafe fn layout_next_cell(lc: *mut layout_cell) -> *mut layout_cell {
     // SAFETY: as the functions above; the parent of a cell is valid.
@@ -512,48 +500,6 @@ pub unsafe fn layout_next_cell(lc: *mut layout_cell) -> *mut layout_cell {
         at.and_then(|at| cells.get(at + 1))
             .map_or(std::ptr::null_mut(), |i| i.ptr.as_ptr())
     }
-}
-
-/// The item of a cell, for a list of cells.
-unsafe fn layout_item(lc: *mut layout_cell) -> LayoutItem {
-    // SAFETY: the caller gives a cell that is not null.
-    unsafe {
-        LayoutItem {
-            id: (*lc).id,
-            ptr: NonNull::new_unchecked(lc),
-        }
-    }
-}
-
-/// Put a cell last in the list of a node (C `TAILQ_INSERT_TAIL`).
-pub unsafe fn layout_insert_tail(parent: *mut layout_cell, lc: *mut layout_cell) {
-    // SAFETY: the caller gives cells that are not null.
-    unsafe { (*parent).cells.push(layout_item(lc)) };
-}
-
-/// Take a cell out of the list of a node (C `TAILQ_REMOVE`). The parent of the cell is not
-/// changed.
-pub unsafe fn layout_remove_from(parent: *mut layout_cell, lc: *mut layout_cell) {
-    // SAFETY: the caller gives cells that are not null.
-    unsafe {
-        let id = (*lc).id;
-        (*parent).cells.retain(|i| i.id != id);
-    }
-}
-
-/// Set the parent of a cell, and the mirror of it (null for none).
-pub unsafe fn layout_set_parent(lc: *mut layout_cell, parent: *mut layout_cell) {
-    // SAFETY: the caller gives a cell that is not null, and a parent that is null or a cell.
-    unsafe {
-        (*lc).parent = (!parent.is_null()).then(|| (*parent).id);
-        (*lc).parent_ptr = parent;
-    }
-}
-
-/// The pane of a cell, or null.
-pub unsafe fn layout_cell_pane(lc: *mut layout_cell) -> *mut window_pane {
-    // SAFETY: the caller gives a cell that is not null.
-    unsafe { (*lc).wp }.map_or(std::ptr::null_mut(), pane_ptr_any)
 }
 
 /// The cell of a pane, or null. The cell is in the tree of the window of the pane.
@@ -624,8 +570,7 @@ mod tests {
         t.get_mut(root).unwrap().type_ = layout_type::LAYOUT_LEFTRIGHT;
         let kids = [0; 3].map(|_| t.create(Some(root)));
         for k in kids {
-            // SAFETY: both cells are in the tree.
-            unsafe { layout_insert_tail(t.ptr(root), t.ptr(k)) };
+            t.insert_tail(root, k);
         }
         (t, root, kids)
     }
@@ -687,7 +632,6 @@ mod tests {
         unsafe {
             assert_eq!(layout_next_cell(pa), pb);
             assert!(layout_next_cell(pc).is_null());
-            assert_eq!((layout_first_child(pr), layout_last_child(pr)), (pa, pc));
             assert_eq!(layout_children(pr).collect::<Vec<_>>(), [pa, pb, pc]);
         }
         assert_eq!(t.prev_sibling(a), None);
@@ -726,8 +670,7 @@ mod tests {
         let (mut t, root, [a, b, c]) = row();
         let node = t.create(Some(root));
         t.get_mut(node).unwrap().type_ = layout_type::LAYOUT_TOPBOTTOM;
-        // SAFETY: the cells are in the tree.
-        unsafe { layout_insert_tail(t.ptr(root), t.ptr(node)) };
+        t.insert_tail(root, node);
         let mut panes = Vec::new();
         t.free_cell(root, true, &mut panes);
         assert!(panes.is_empty());

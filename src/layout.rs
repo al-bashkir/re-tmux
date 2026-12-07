@@ -214,20 +214,41 @@ fn layout_unlink_panes(w: WindowId, panes: Vec<PaneId>) {
     }
 }
 
-/// Make a cell the leaf of a pane (C `layout_make_leaf`).
-fn layout_set_leaf(w: WindowId, lc: LayoutCellId, wp: PaneId) {
-    if with_tree(w, |t| t.make_leaf(lc, wp)) == Some(true) {
-        with_state(|st| st.panes.with_mut_any(wp, |p| p.layout_cell = Some(lc)));
+/// Free a cell of the layout of a window and the cells below it (see `layout_free_cell`).
+pub fn layout_free_cell_id(w: WindowId, lc: LayoutCellId, only_nodes: bool) {
+    let mut panes = Vec::new();
+    with_tree(w, |t| t.free_cell(lc, only_nodes, &mut panes));
+    layout_unlink_panes(w, panes);
+}
+
+/// Work out the size of the windows again (adapter for `recalculate_sizes`).
+pub fn layout_recalculate_sizes() {
+    // SAFETY: the server code that reads the tables is not in a scope here.
+    unsafe { recalculate_sizes() };
+}
+
+/// The flags for `layout_dump` for a client: a control client that did not ask for the new layouts
+/// gets the old format.
+///
+/// # Safety
+/// `c` is null or a valid client.
+pub unsafe fn layout_client_flags(c: *mut client) -> i32 {
+    // SAFETY: the caller gives a client that is null or valid.
+    unsafe {
+        if !c.is_null()
+            && (*c).flags.intersects(client_flag::CONTROL)
+            && !(*c).flags.intersects(client_flag::CONTROL_NEWLAYOUTS)
+        {
+            return LAYOUT_CUSTOM_OLD_FORMAT;
+        }
+        0
     }
 }
 
-pub unsafe fn layout_print_cell(w: *mut window, lc: *mut layout_cell, hdr: *const u8, n: u32) {
-    // SAFETY: `w` is valid, `lc` is null or a cell of the window, and `hdr` is a valid string.
-    unsafe {
-        if lc.is_null() {
-            return;
-        }
-        (*w).layout.print((*lc).id, &_s(hdr), n);
+/// Make a cell the leaf of a pane (C `layout_make_leaf`).
+pub(crate) fn layout_set_leaf(w: WindowId, lc: LayoutCellId, wp: PaneId) {
+    if with_tree(w, |t| t.make_leaf(lc, wp)) == Some(true) {
+        with_state(|st| st.panes.with_mut_any(wp, |p| p.layout_cell = Some(lc)));
     }
 }
 
@@ -283,12 +304,6 @@ pub unsafe fn layout_cell_is_tiled(lc: *mut layout_cell) -> bool {
     unsafe {
         (*lc).type_ == layout_type::LAYOUT_WINDOWPANE && (*lc).flags & LAYOUT_CELL_FLOATING == 0
     }
-}
-
-/// Is this cell tiled, or a node with a tiled cell below it?
-pub unsafe fn layout_cell_takes_part(w: *mut window, lc: *mut layout_cell) -> bool {
-    // SAFETY: `w` is a valid window and `lc` a valid cell (the contract).
-    unsafe { (*w).layout.takes_part((*lc).id) }
 }
 
 /// Update cell offsets based on their sizes.
@@ -407,12 +422,6 @@ unsafe fn layout_env(w: *mut window) -> LayoutEnv {
     }
 }
 
-/// Count the number of available cells in a layout, with the floating cells if `with_floating` is set.
-pub unsafe fn layout_count_cells(w: *mut window, lc: *mut layout_cell, with_floating: bool) -> u32 {
-    // SAFETY: `w` is a valid window and `lc` a valid cell (the contract).
-    unsafe { (*w).layout.count_cells((*lc).id, with_floating) }
-}
-
 /// Calculate how much size is available to be removed from a cell.
 pub unsafe fn layout_resize_check(w: *mut window, lc: *mut layout_cell, type_: layout_type) -> u32 {
     // SAFETY: `w` is a valid window and `lc` a valid cell (the contract).
@@ -434,32 +443,6 @@ pub unsafe fn layout_resize_adjust(
     unsafe {
         let env = layout_env(w);
         (*w).layout.resize_adjust((*lc).id, type_, change, &env);
-    }
-}
-
-/// Destroy a cell and redistribute the space (adapter for `layout_custom`, which follows
-/// pointers). `lcroot` is the root of the layout that the cell is in: it changes if the cell was
-/// the root, or if its parent had no other cell.
-///
-/// # Safety
-/// `w` is a window, `lc` is a cell of its layout and `lcroot` is valid for a write.
-pub unsafe fn layout_destroy_cell(
-    w: *mut window,
-    lc: *mut layout_cell,
-    lcroot: *mut *mut layout_cell,
-) {
-    // SAFETY: the caller gives a valid window, cell and root.
-    unsafe {
-        let wid = window_id_of(w);
-        let Some(env) = layout_window_env(wid) else {
-            return;
-        };
-        let mut root = (!(*lcroot).is_null()).then(|| (**lcroot).id);
-        let mut freed = Vec::new();
-        let tree = &mut (*w).layout;
-        tree.destroy_cell((*lc).id, &mut root, &env, &mut freed);
-        *lcroot = root.map_or(null_mut(), |id| tree.ptr(id));
-        layout_unlink_panes(wid, freed);
     }
 }
 
@@ -877,24 +860,6 @@ pub fn layout_spread_cell(w: WindowId, parent: LayoutCellId) -> bool {
         return false;
     };
     with_tree(w, |t| t.spread_cell(parent, &env)).unwrap_or(false)
-}
-
-/// Replace the cell with a new node of the type and insert the cell into it (adapter for
-/// `layout_custom`, which follows pointers).
-///
-/// # Safety
-/// `w` is a window and `lc` is a cell of its layout.
-pub unsafe fn layout_replace_with_node(
-    w: *mut window,
-    lc: *mut layout_cell,
-    type_: layout_type,
-) -> *mut layout_cell {
-    // SAFETY: the caller gives a valid window and cell.
-    unsafe {
-        let tree = &mut (*w).layout;
-        let id = tree.replace_with_node((*lc).id, type_);
-        tree.ptr(id)
-    }
 }
 
 /// The arguments of a command (adapter for the code that reads a size from the arguments).

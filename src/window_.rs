@@ -2198,17 +2198,6 @@ pub fn window_pane_last_index_id(wp: PaneId) -> (u32, bool) {
     }
 }
 
-/// The place of a pane in the list of the last panes of its window, the most recent first. -1 if the
-/// pane is not in the list.
-pub unsafe fn window_pane_last_index(wp: *mut window_pane, i: *mut u32) -> i32 {
-    // SAFETY: the caller gives a valid pane and a place for the number.
-    unsafe {
-        let (at, found) = window_pane_last_index_id(pane_id_of(wp));
-        *i = at;
-        if found { 0 } else { -1 }
-    }
-}
-
 /// Count the panes of a window, with the floating panes if `with_floating` is set.
 pub fn window_count_panes_id(w: WindowId, with_floating: bool) -> u32 {
     with_pane_list(w, PaneList::Panes, |v| {
@@ -2218,6 +2207,11 @@ pub fn window_count_panes_id(w: WindowId, with_floating: bool) -> u32 {
             .count() as u32
     })
     .unwrap_or(0)
+}
+
+/// The panes in a list of a window, in order.
+pub fn window_pane_ids_of(w: WindowId, list: PaneList) -> Vec<PaneId> {
+    with_pane_list(w, list, |v| v.iter().map(|i| i.id).collect()).unwrap_or_default()
 }
 
 /// Count the panes of a window, with the floating panes if `with_floating` is set.
@@ -4060,19 +4054,6 @@ pub fn window_pane_stack_push_id(w: WindowId, wp: PaneId) {
     });
 }
 
-/// `window_pane_stack_push_id` for the old code that has pointers (`wp` can be null).
-///
-/// # Safety
-/// `w` points to a live window, and `wp` is null or points to a live pane.
-pub unsafe fn window_pane_stack_push(w: *mut window, wp: *mut window_pane) {
-    // SAFETY: the caller gives a valid window, and a valid pane if `wp` is not null.
-    unsafe {
-        if !wp.is_null() {
-            window_pane_stack_push_id(window_id_of(w), pane_id_of(wp));
-        }
-    }
-}
-
 /// Take a pane out of the stack of the last panes of a window if it is marked as visited. The
 /// mark is the pane's own: C takes the entry out of the list that holds it, whichever head is
 /// given (swap-pane between windows leaves a pane in the stack of its old window). So if the
@@ -5436,8 +5417,8 @@ mod tests {
             for wp in [p[2], p[0], p[1]] {
                 window_pane_list_insert(w, PaneList::ZIndex, wp, PaneListPos::Tail);
             }
-            window_pane_stack_push(w, p[0]);
-            window_pane_stack_push(w, p[1]);
+            window_pane_stack_push_id(window_id_of(w), pane_id_of(p[0]));
+            window_pane_stack_push_id(window_id_of(w), pane_id_of(p[1]));
 
             assert!(!window_panes_empty(w));
             assert_eq!(ptrs(window_panes(w)), [p[0], p[1], p[2]]);
@@ -5595,7 +5576,7 @@ mod tests {
         unsafe {
             window_pane_list_insert(w, PaneList::Panes, p[0], PaneListPos::Tail);
             window_pane_list_insert(w, PaneList::ZIndex, p[0], PaneListPos::Tail);
-            window_pane_stack_push(w, p[1]);
+            window_pane_stack_push_id(window_id_of(w), pane_id_of(p[1]));
             assert_eq!(
                 with_pane_list(WindowId(915), PaneList::Panes, |v| v[0].ptr.as_ptr()),
                 Some(p[0])
@@ -5717,7 +5698,7 @@ mod tests {
         unsafe {
             // swap-pane between windows leaves a pane in the stack of its old window, and asks
             // for the remove with the other window.
-            window_pane_stack_push(a, p[0]);
+            window_pane_stack_push_id(window_id_of(a), pane_id_of(p[0]));
             window_pane_stack_remove(b, p[0]);
             assert!(window_last_pane_first(a).is_null());
             assert!(!(*p[0]).flags.intersects(window_pane_flags::PANE_VISITED));
