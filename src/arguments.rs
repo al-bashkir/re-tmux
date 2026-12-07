@@ -61,18 +61,6 @@ impl args_value {
         }
     }
 
-    /// A value of commands. The value takes over one reference of the list (adapter for the
-    /// callers that hold `*mut cmd_list`).
-    ///
-    /// # Safety
-    ///
-    /// `cmdlist` is a live list from `cmd_list_into_raw` or `cmd_list_to_raw`, and the caller owns
-    /// a reference of it.
-    pub unsafe fn commands(cmdlist: *mut cmd_list) -> Self {
-        // SAFETY: the caller owns a reference of the live list.
-        Self::from_commands(unsafe { Rc::from_raw(cmdlist.cast_const()) })
-    }
-
     pub fn kind(&self) -> &ArgsKind {
         &self.kind
     }

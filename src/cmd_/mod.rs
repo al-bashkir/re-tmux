@@ -731,24 +731,6 @@ pub unsafe fn cmd_list_references(cmdlist: *mut cmd_list) -> usize {
     }
 }
 
-/// Take the commands of a list that the caller holds a reference of (the reference is given
-/// up). The parser holds the only reference of the lists it makes, so the commands move; a list
-/// that is shared is copied (C moved its commands out of it).
-///
-/// # Safety
-///
-/// `cmdlist` is a live shared list that the caller holds a reference of, and does not use after
-/// the call.
-pub unsafe fn cmd_list_take(cmdlist: *mut cmd_list) -> cmd_list {
-    // SAFETY: the caller holds a reference of the live list.
-    let rc = unsafe { Rc::from_raw(cmdlist.cast_const()) };
-    match Rc::try_unwrap(rc) {
-        Ok(list) => list,
-        // SAFETY: `argc` is 0, so `argv` is not read.
-        Err(rc) => unsafe { cmd_list_copy(&rc, 0, null_mut()) },
-    }
-}
-
 pub const CMD_LIST_PRINT_ESCAPED: c_int = 0x1;
 pub const CMD_LIST_PRINT_NO_GROUPS: c_int = 0x2;
 

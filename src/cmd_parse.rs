@@ -11,6 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::cell::RefCell;
 use std::io::Read as _;
 use std::rc::Rc;
@@ -26,9 +28,6 @@ mod lalrpop {
     lalrpop_mod!(pub(crate) cmd_parse);
 }
 use lalrpop::cmd_parse;
-
-#[cfg(test)]
-mod old_lexer;
 
 fn yyparse(ps: &RefCell<cmd_parse_state>) -> Result<cmd_parse_commands, ()> {
     let parser = cmd_parse::LinesParser::new();
@@ -83,7 +82,8 @@ pub struct cmd_parse_state<'a> {
     pub input: Option<&'a cmd_parse_input<'a>>,
     pub escapes: u32,
 
-    pub error: *mut u8,
+    /// The text of the first error.
+    pub error: Option<Vec<u8>>,
 
     /// The flag of each %if that is open: the last one is the one that the commands are in.
     pub scopes: Vec<bool>,
@@ -113,12 +113,11 @@ impl cmd_parse_state<'_> {
     }
 }
 
-pub fn cmd_parse_get_error(file: Option<&[u8]>, line: u32, error: &[u8]) -> CString {
+/// The text of an error: the file and the line of the input, and the cause.
+pub fn cmd_parse_get_error(file: Option<&[u8]>, line: u32, error: &[u8]) -> Vec<u8> {
     match file {
-        None => CString::new(error).unwrap(),
-        Some(file) => {
-            CString::new([file, b":", line.to_string().as_bytes(), b": ", error].concat()).unwrap()
-        }
+        None => error.to_vec(),
+        Some(file) => [file, b":", line.to_string().as_bytes(), b": ", error].concat(),
     }
 }
 
@@ -154,37 +153,22 @@ pub fn cmd_parse_expand_format(ps: &RefCell<cmd_parse_state>, fmt: &[u8]) -> Vec
     let Some(pi) = ps.borrow().input else {
         return Vec::new();
     };
-    let fmt = CString::new(until_nul(fmt)).unwrap_or_default();
 
-    // SAFETY: the client and the item come from IDs that are looked up now (null if gone). The
-    // format tree is made, used and freed in this block, and the expanded string is a new C string
-    // that is copied and freed.
-    unsafe {
-        let c = pi.c.map_or(null_mut(), client_ptr_any);
-        let item = pi.item.map_or(null_mut(), cmdq_item_ptr);
-
-        let mut fs = MaybeUninit::<cmd_find_state>::uninit();
-        let fsp = if cmd_find_valid_state(&raw const pi.fs) {
-            &pi.fs
-        } else {
-            cmd_find_from_client(fs.as_mut_ptr(), c, cmd_find_flags::empty());
-            &*fs.as_ptr()
-        };
-        let ft = format_create(c, item, FORMAT_NONE, format_flags::FORMAT_NOJOBS);
-        format_defaults(
-            ft,
-            c,
-            NonNull::new(fsp.s_ptr()),
-            NonNull::new(fsp.wl_ptr()),
-            NonNull::new(fsp.wp_ptr()),
-        );
-
-        let value = format_expand(ft, fmt.as_ptr().cast());
-        format_free(ft);
-        let expanded = cstr_bytes(value).unwrap_or_default().to_vec();
-        free_(value);
-        expanded
-    }
+    let fs = if pi.fs.is_valid() {
+        pi.fs
+    } else {
+        // SAFETY: the pointer is null or the one of a client entry that is in the table.
+        unsafe {
+            cmd_find_state::from_client(
+                pi.c.map_or(null_mut(), client_ptr_any),
+                cmd_find_flags::empty(),
+            )
+        }
+        .unwrap_or_default()
+    };
+    let mut ft = FormatTree::new(pi.c, pi.item, FORMAT_NONE, format_flags::FORMAT_NOJOBS);
+    ft.defaults(pi.c, fs.s, fs.wl, fs.wp);
+    ft.expand(fmt)
 }
 
 /// Is the expanded format of an %if true? An empty text and "0" are false.
@@ -193,17 +177,15 @@ pub fn cmd_parse_format_true(s: &[u8]) -> bool {
     !s.is_empty() && s != b"0"
 }
 
-pub fn cmd_parse_run_parser(ps: &RefCell<cmd_parse_state>) -> Result<cmd_parse_commands, *mut u8> {
-    match yyparse(ps) {
-        Ok(cmds) => Ok(cmds),
-        Err(()) => Err(ps.borrow().error),
-    }
+/// Parse the input of the state. The error is its text.
+pub fn cmd_parse_run_parser(ps: &RefCell<cmd_parse_state>) -> Result<cmd_parse_commands, Vec<u8>> {
+    yyparse(ps).map_err(|()| ps.borrow_mut().error.take().unwrap_or_default())
 }
 
 pub fn cmd_parse_do_file<'a>(
     f: &'a mut std::io::BufReader<std::fs::File>,
     pi: &'a cmd_parse_input<'a>,
-) -> Result<cmd_parse_commands, *mut u8> {
+) -> Result<cmd_parse_commands, Vec<u8>> {
     let ps = RefCell::new(cmd_parse_state {
         input: Some(pi),
         f: Some(f),
@@ -215,7 +197,7 @@ pub fn cmd_parse_do_file<'a>(
 pub fn cmd_parse_do_buffer<'a>(
     buf: &'a [u8],
     pi: &'a cmd_parse_input<'a>,
-) -> Result<cmd_parse_commands, *mut u8> {
+) -> Result<cmd_parse_commands, Vec<u8>> {
     let ps = RefCell::new(cmd_parse_state {
         input: Some(pi),
         buf: Some(buf),
@@ -243,25 +225,22 @@ pub fn cmd_parse_log_commands(cmds: &[cmd_parse_command], prefix: &str) {
     }
 }
 
+/// Make the commands of the alias that the command names. None if the command is not an alias
+/// (or aliases are not expanded): the caller builds the command itself.
 pub fn cmd_parse_expand_alias<'a>(
     cmd: &mut cmd_parse_command,
     pi: &'a cmd_parse_input<'a>,
-    pr: &mut cmd_parse_result,
-) -> bool {
+) -> Option<Result<cmd_list, Vec<u8>>> {
     let __func__ = "cmd_parse_expand_alias";
     if pi.has_flags(cmd_parse_input_flags::CMD_PARSE_NOALIAS) {
-        return false;
+        return None;
     }
-    *pr = Err(null_mut());
 
     let Some(cmd_parse_argument::String(name)) = cmd.arguments.first() else {
-        *pr = Ok(cmd_list_into_raw(cmd_list_new()));
-        return true;
+        return Some(Ok(cmd_list_new()));
     };
 
-    let Some(alias) = cmd_get_alias(name) else {
-        return false;
-    };
+    let alias = cmd_get_alias(name)?;
     log_debug!(
         "{}: {} alias {} = {}",
         __func__,
@@ -270,18 +249,13 @@ pub fn cmd_parse_expand_alias<'a>(
         _b(&alias)
     );
 
-    let result = cmd_parse_do_buffer(&alias, pi);
-    let mut cmds = match result {
+    let mut cmds = match cmd_parse_do_buffer(&alias, pi) {
         Ok(cmds) => cmds,
-        Err(cause) => {
-            *pr = Err(cause);
-            return true;
-        }
+        Err(cause) => return Some(Err(cause)),
     };
 
     let Some(last) = cmds.last_mut() else {
-        *pr = Ok(cmd_list_into_raw(cmd_list_new()));
-        return true;
+        return Some(Ok(cmd_list_new()));
     };
 
     // The arguments after the name of the alias go to the last command of the alias.
@@ -290,145 +264,233 @@ pub fn cmd_parse_expand_alias<'a>(
     cmd_parse_log_commands(&cmds, __func__);
 
     pi.add_flags(cmd_parse_input_flags::CMD_PARSE_NOALIAS);
-    // SAFETY: the lists that the build gives are lists of `cmd_list_into_raw`, as it says.
-    unsafe { cmd_parse_build_commands(&mut cmds, pi, pr) };
+    let result = cmd_parse_build_commands(&mut cmds, pi);
     pi.remove_flags(cmd_parse_input_flags::CMD_PARSE_NOALIAS);
-    true
+    Some(result)
 }
 
-pub unsafe fn cmd_parse_build_command(
+/// Make the list of one command (an alias can make more than one command).
+pub fn cmd_parse_build_command(
     cmd: &mut cmd_parse_command,
     pi: &cmd_parse_input,
-    pr: &mut cmd_parse_result,
-) {
-    unsafe {
-        let mut values: Vec<args_value> = Vec::new();
-        *pr = cmd_parse_result::Err(null_mut());
+) -> Result<cmd_list, Vec<u8>> {
+    if let Some(result) = cmd_parse_expand_alias(cmd, pi) {
+        return result;
+    }
 
-        if cmd_parse_expand_alias(cmd, pi, pr) {
-            return;
-        }
-
-        'out: {
-            for arg in &mut cmd.arguments {
-                match arg {
-                    cmd_parse_argument::String(string) => {
-                        values.push(args_value::string(string));
-                    }
-                    cmd_parse_argument::Commands(commands) => {
-                        cmd_parse_build_commands(commands, pi, pr);
-                        match *pr {
-                            Err(_) => break 'out,
-                            Ok(cmdlist) => values.push(args_value::commands(cmdlist)),
-                        }
-                    }
-                    cmd_parse_argument::ParsedCommands(cmdlist) => {
-                        values.push(args_value::from_commands(Rc::clone(cmdlist)));
-                    }
-                }
+    let mut values: Vec<args_value> = Vec::new();
+    for arg in &mut cmd.arguments {
+        match arg {
+            cmd_parse_argument::String(string) => {
+                values.push(args_value::string(string));
             }
-
-            // (adapter for cmd_parse: it takes the file name as text)
-            let file = pi.file.map(String::from_utf8_lossy);
-            match cmd_parse(&values, file.as_deref(), pi.line.get(), pi.flags.get()) {
-                Ok(add) => {
-                    let mut cmdlist = cmd_list_new();
-                    cmdlist.append(add);
-                    *pr = Ok(cmd_list_into_raw(cmdlist));
-                }
-                Err(cause) => {
-                    *pr = Err(cmd_parse_get_error(pi.file, pi.line.get(), &cause)
-                        .into_raw()
-                        .cast());
-                    break 'out;
-                }
+            cmd_parse_argument::Commands(commands) => {
+                let cmdlist = cmd_parse_build_commands(commands, pi)?;
+                values.push(args_value::from_commands(Rc::new(cmdlist)));
+            }
+            cmd_parse_argument::ParsedCommands(cmdlist) => {
+                values.push(args_value::from_commands(Rc::clone(cmdlist)));
             }
         }
     }
+
+    // (adapter for cmd_parse: it takes the file name as text)
+    let file = pi.file.map(String::from_utf8_lossy);
+    match cmd_parse(&values, file.as_deref(), pi.line.get(), pi.flags.get()) {
+        Ok(add) => {
+            let mut cmdlist = cmd_list_new();
+            cmdlist.append(add);
+            Ok(cmdlist)
+        }
+        Err(cause) => Err(cmd_parse_get_error(pi.file, pi.line.get(), &cause)),
+    }
 }
 
-pub unsafe fn cmd_parse_build_commands(
+/// Make the list of the commands: one group for each line, or one group for all of them with the
+/// flag `CMD_PARSE_ONEGROUP`.
+pub fn cmd_parse_build_commands(
     cmds: &mut [cmd_parse_command],
     pi: &cmd_parse_input,
-    pr: &mut cmd_parse_result,
-) {
-    unsafe {
-        let mut line = u32::MAX;
-        let mut current: Option<cmd_list> = None;
+) -> Result<cmd_list, Vec<u8>> {
+    let mut line = u32::MAX;
+    let mut current: Option<cmd_list> = None;
 
-        *pr = Err(null_mut());
+    // Check for an empty list.
+    if cmds.is_empty() {
+        return Ok(cmd_list_new());
+    }
+    cmd_parse_log_commands(cmds, "cmd_parse_build_commands");
 
-        // Check for an empty list.
-        if cmds.is_empty() {
-            *pr = Ok(cmd_list_into_raw(cmd_list_new()));
-            return;
+    // Parse each command into a command list. Create a new command list
+    // for each line (unless the flag is set) so they get a new group (so
+    // the queue knows which ones to remove if a command fails when
+    // executed).
+    let mut result = cmd_list_new();
+    for cmd in cmds {
+        if !pi.has_flags(cmd_parse_input_flags::CMD_PARSE_ONEGROUP) && cmd.line != line {
+            if let Some(mut current) = current.take() {
+                cmd_parse_print_commands(pi, &current);
+                result.move_from(&mut current);
+            }
+            current = Some(cmd_list_new());
         }
-        cmd_parse_log_commands(cmds, "cmd_parse_build_commands");
+        let current = current.get_or_insert_with(cmd_list_new);
+        line = cmd.line;
+        pi.line.set(cmd.line);
 
-        // Parse each command into a command list. Create a new command list
-        // for each line (unless the flag is set) so they get a new group (so
-        // the queue knows which ones to remove if a command fails when
-        // executed).
-        let mut result = cmd_list_new();
-        for cmd in cmds {
-            if !pi.has_flags(cmd_parse_input_flags::CMD_PARSE_ONEGROUP) && cmd.line != line {
-                if let Some(mut current) = current.take() {
-                    cmd_parse_print_commands(pi, &current);
-                    result.move_from(&mut current);
+        let mut cmdlist = cmd_parse_build_command(cmd, pi)?;
+        current.append_all(&mut cmdlist);
+    }
+
+    if let Some(mut current) = current {
+        cmd_parse_print_commands(pi, &current);
+        result.move_from(&mut current);
+    }
+
+    log_debug!("cmd_parse_build_commands: {}", _b(&result.print(0)));
+
+    Ok(result)
+}
+
+/// The list of the commands in a file, or the text of the error.
+pub fn cmd_parse_file<'a>(
+    f: &'a mut std::io::BufReader<std::fs::File>,
+    pi: Option<&'a cmd_parse_input<'a>>,
+) -> Result<Rc<cmd_list>, Vec<u8>> {
+    let input = cmd_parse_input::default();
+    let pi = pi.unwrap_or(&input);
+
+    let mut cmds = cmd_parse_do_file(f, pi)?;
+    cmd_parse_build_commands(&mut cmds, pi).map(Rc::new)
+}
+
+/// The list of the commands in a command string, all in one group. The bytes that are not valid
+/// UTF-8 stay as they are.
+pub fn cmd_parse_bytes(s: &[u8], pi: Option<&cmd_parse_input>) -> Result<Rc<cmd_list>, Vec<u8>> {
+    let input = cmd_parse_input::default();
+    let pi = pi.unwrap_or(&input);
+
+    pi.add_flags(cmd_parse_input_flags::CMD_PARSE_ONEGROUP);
+    cmd_parse_buffer(s, Some(pi))
+}
+
+/// The list of the commands in a buffer.
+pub fn cmd_parse_buffer(buf: &[u8], pi: Option<&cmd_parse_input>) -> Result<Rc<cmd_list>, Vec<u8>> {
+    let input = cmd_parse_input::default();
+    let pi = pi.unwrap_or(&input);
+
+    if buf.is_empty() {
+        return Ok(Rc::new(cmd_list_new()));
+    }
+
+    let mut cmds = cmd_parse_do_buffer(buf, pi)?;
+    cmd_parse_build_commands(&mut cmds, pi).map(Rc::new)
+}
+
+/// The list of the commands in the arguments of a command line: a word that ends with `;` ends a
+/// command, and `\;` is a `;` in a word.
+pub fn cmd_parse_arguments(
+    values: &[args_value],
+    pi: Option<&cmd_parse_input>,
+) -> Result<Rc<cmd_list>, Vec<u8>> {
+    let input = cmd_parse_input::default();
+    let pi = pi.unwrap_or(&input);
+    let mut cmds = cmd_parse_commands::new();
+
+    let mut cmd = cmd_parse_command {
+        line: pi.line.get(),
+        arguments: Vec::new(),
+    };
+
+    for value in values {
+        let mut end = false;
+        match value.kind() {
+            ArgsKind::String(string) => {
+                let mut copy = string.to_bytes().to_vec();
+                if copy.last() == Some(&b';') {
+                    copy.pop();
+                    if copy.last() == Some(&b'\\') {
+                        if let Some(last) = copy.last_mut() {
+                            *last = b';';
+                        }
+                    } else {
+                        end = true;
+                    }
                 }
-                current = Some(cmd_list_new());
+                if !end || !copy.is_empty() {
+                    cmd.arguments.push(cmd_parse_argument::String(copy));
+                }
             }
-            let current = current.get_or_insert_with(cmd_list_new);
-            line = cmd.line;
-            pi.line.set(cmd.line);
-
-            cmd_parse_build_command(cmd, pi, pr);
-            match *pr {
-                Err(_err) => return,
-                Ok(cmdlist) => current.append_all(&mut cmd_list_take(cmdlist)),
+            ArgsKind::Commands(cmdlist) => {
+                cmd.arguments
+                    .push(cmd_parse_argument::ParsedCommands(Rc::clone(cmdlist)));
             }
+            ArgsKind::None => fatalx("unknown argument type"),
         }
-
-        if let Some(mut current) = current {
-            cmd_parse_print_commands(pi, &current);
-            result.move_from(&mut current);
+        if end {
+            cmds.push(std::mem::replace(
+                &mut cmd,
+                cmd_parse_command {
+                    line: pi.line.get(),
+                    arguments: Vec::new(),
+                },
+            ));
         }
+    }
+    if !cmd.arguments.is_empty() {
+        cmds.push(cmd);
+    }
 
-        log_debug!("cmd_parse_build_commands: {}", _b(&result.print(0)));
+    cmd_parse_build_commands(&mut cmds, pi).map(Rc::new)
+}
 
-        *pr = Ok(cmd_list_into_raw(result));
+/// Give the list or the error of a parse to a caller that holds raw pointers: the list has one
+/// reference that the caller gives back with `cmd_list_free`, and the error is a C string that the
+/// caller frees.
+fn cmd_parse_raw_result(result: Result<Rc<cmd_list>, Vec<u8>>) -> cmd_parse_result {
+    match result {
+        Ok(cmdlist) => Ok(Rc::into_raw(cmdlist).cast_mut()),
+        Err(error) => Err(xstrdup_bytes(&error).as_ptr()),
     }
 }
 
+/// Parse a file (adapter for the callers that hold raw pointers; see `cmd_parse_file`).
 pub unsafe fn cmd_parse_from_file<'a>(
     f: &'a mut std::io::BufReader<std::fs::File>,
     pi: Option<&'a cmd_parse_input<'a>>,
 ) -> cmd_parse_result {
-    unsafe {
-        let input = cmd_parse_input::default();
-        let pi = pi.unwrap_or(&input);
-
-        let mut cmds = cmd_parse_do_file(f, pi)?;
-        let mut pr = Err(null_mut());
-        cmd_parse_build_commands(&mut cmds, pi, &mut pr);
-        pr
-    }
+    cmd_parse_raw_result(cmd_parse_file(f, pi))
 }
 
-/// Parse a command string (adapter for the callers that have text; see `cmd_parse_from_bytes`).
+/// Parse a command string (adapter for the callers that have text and hold raw pointers; see
+/// `cmd_parse_bytes`).
 pub unsafe fn cmd_parse_from_string(s: &str, pi: Option<&cmd_parse_input>) -> cmd_parse_result {
-    unsafe { cmd_parse_from_bytes(s.as_bytes(), pi) }
+    cmd_parse_raw_result(cmd_parse_bytes(s.as_bytes(), pi))
 }
 
-/// Parse a command string. The bytes that are not valid UTF-8 stay as they are.
-pub unsafe fn cmd_parse_from_bytes(s: &[u8], pi: Option<&cmd_parse_input>) -> cmd_parse_result {
-    unsafe {
-        let input = cmd_parse_input::default();
-        let pi = pi.unwrap_or(&input);
+/// Parse a buffer (adapter for the callers that hold raw pointers; see `cmd_parse_buffer`).
+pub unsafe fn cmd_parse_from_buffer(buf: &[u8], pi: Option<&cmd_parse_input>) -> cmd_parse_result {
+    cmd_parse_raw_result(cmd_parse_buffer(buf, pi))
+}
 
-        pi.add_flags(cmd_parse_input_flags::CMD_PARSE_ONEGROUP);
-        cmd_parse_from_buffer(s, Some(pi))
-    }
+/// Parse the arguments of a command line (adapter for the callers that hold `*mut args_value`; see
+/// `cmd_parse_arguments`).
+///
+/// # Safety
+///
+/// `values` has `count` valid values.
+pub unsafe fn cmd_parse_from_arguments(
+    values: *mut args_value,
+    count: u32,
+    pi: Option<&mut cmd_parse_input>,
+) -> cmd_parse_result {
+    let values = if count == 0 {
+        &[]
+    } else {
+        // SAFETY: the caller gives `count` valid values.
+        unsafe { std::slice::from_raw_parts(values, count as usize) }
+    };
+    cmd_parse_raw_result(cmd_parse_arguments(values, pi.as_deref()))
 }
 
 /// Parse a command string and queue it (adapter for the callers that have text).
@@ -439,10 +501,17 @@ pub unsafe fn cmd_parse_and_append(
     state: *mut cmdq_state,
     error: *mut *mut u8,
 ) -> cmd_parse_status {
+    // SAFETY: as the caller says.
     unsafe { cmd_parse_and_append_bytes(s.as_bytes(), pi, c, state, error) }
 }
 
-/// Parse a command string and queue it. The bytes that are not valid UTF-8 stay as they are.
+/// Parse a command string and queue it (adapter for the callers that hold raw pointers). The
+/// bytes that are not valid UTF-8 stay as they are.
+///
+/// # Safety
+///
+/// `c` is null or a valid client, `state` is a valid queue state, and `error` is null or a valid
+/// pointer for the text of the error (a C string that the caller frees).
 pub unsafe fn cmd_parse_and_append_bytes(
     s: &[u8],
     pi: Option<&cmd_parse_input>,
@@ -450,106 +519,30 @@ pub unsafe fn cmd_parse_and_append_bytes(
     state: *mut cmdq_state,
     error: *mut *mut u8,
 ) -> cmd_parse_status {
-    unsafe {
-        match cmd_parse_from_bytes(s, pi) {
-            Err(err) => {
+    match cmd_parse_bytes(s, pi) {
+        Err(err) => {
+            let err = xstrdup_bytes(&err).as_ptr();
+            // SAFETY: the caller gives a valid `error` pointer or null.
+            unsafe {
                 if !error.is_null() {
                     *error = err;
                 } else {
                     free_(err);
                 }
-                cmd_parse_status::CMD_PARSE_ERROR
             }
-            Ok(cmdlist) => {
+            cmd_parse_status::CMD_PARSE_ERROR
+        }
+        Ok(cmdlist) => {
+            let cmdlist = Rc::into_raw(cmdlist).cast_mut();
+            // SAFETY: the list has the reference that `into_raw` gave, and the caller gives a
+            // valid client and state.
+            unsafe {
                 let item = cmdq_get_command(cmdlist, state);
                 cmdq_append(c, item);
                 cmd_list_free(cmdlist);
-                cmd_parse_status::CMD_PARSE_SUCCESS
             }
+            cmd_parse_status::CMD_PARSE_SUCCESS
         }
-    }
-}
-
-pub unsafe fn cmd_parse_from_buffer(buf: &[u8], pi: Option<&cmd_parse_input>) -> cmd_parse_result {
-    unsafe {
-        let input = cmd_parse_input::default();
-        let pi = pi.unwrap_or(&input);
-
-        if buf.is_empty() {
-            return Ok(cmd_list_into_raw(cmd_list_new()));
-        }
-
-        let mut cmds = match cmd_parse_do_buffer(buf, pi) {
-            Ok(cmds) => cmds,
-            Err(cause) => {
-                return Err(cause);
-            }
-        };
-        let mut pr = Err(null_mut());
-        cmd_parse_build_commands(&mut cmds, pi, &mut pr);
-        pr
-    }
-}
-
-pub unsafe fn cmd_parse_from_arguments(
-    values: *mut args_value,
-    count: u32,
-    pi: Option<&mut cmd_parse_input>,
-) -> cmd_parse_result {
-    unsafe {
-        let mut input = cmd_parse_input::default();
-        let pi = pi.unwrap_or(&mut input);
-        let mut pr = Err(null_mut());
-        let mut cmds = cmd_parse_commands::new();
-
-        let mut cmd = cmd_parse_command {
-            line: pi.line.get(),
-            arguments: Vec::new(),
-        };
-
-        for i in 0..count {
-            let mut end = false;
-            // SAFETY: the caller gives `count` valid values.
-            let value = &*values.add(i as usize);
-            match value.kind() {
-                ArgsKind::String(string) => {
-                    let mut copy = string.to_bytes().to_vec();
-                    if copy.last() == Some(&b';') {
-                        copy.pop();
-                        if copy.last() == Some(&b'\\') {
-                            if let Some(last) = copy.last_mut() {
-                                *last = b';';
-                            }
-                        } else {
-                            end = true;
-                        }
-                    }
-                    if !end || !copy.is_empty() {
-                        cmd.arguments.push(cmd_parse_argument::String(copy));
-                    }
-                }
-                ArgsKind::Commands(cmdlist) => {
-                    cmd.arguments
-                        .push(cmd_parse_argument::ParsedCommands(Rc::clone(cmdlist)));
-                }
-                ArgsKind::None => fatalx("unknown argument type"),
-            }
-            if end {
-                cmds.push(std::mem::replace(
-                    &mut cmd,
-                    cmd_parse_command {
-                        line: pi.line.get(),
-                        arguments: Vec::new(),
-                    },
-                ));
-            }
-        }
-        if !cmd.arguments.is_empty() {
-            cmds.push(cmd);
-        }
-
-        cmd_parse_build_commands(&mut cmds, pi, &mut pr);
-        pr
     }
 }
 
@@ -632,17 +625,16 @@ macro_rules! yyerror {
         crate::cmd_parse::yyerror_(&mut *$ps, format_args!($fmt $(, $args)*))
     };
 }
-fn yyerror_(ps: &mut cmd_parse_state, args: std::fmt::Arguments) -> i32 {
-    if !ps.error.is_null() {
-        return 0;
+/// Set the text of the error, if there is no error yet.
+fn yyerror_(ps: &mut cmd_parse_state, args: std::fmt::Arguments) {
+    if ps.error.is_none() {
+        let error = args.to_string();
+        ps.error = Some(cmd_parse_get_error(
+            ps.input.and_then(|pi| pi.file),
+            ps.line(),
+            error.as_bytes(),
+        ));
     }
-
-    let error = args.to_string();
-
-    ps.error = cmd_parse_get_error(ps.input.and_then(|pi| pi.file), ps.line(), error.as_bytes())
-        .into_raw()
-        .cast();
-    0
 }
 
 const CMD_PARSE_MAX_ENVIRON_LEN: usize = 16384;
@@ -670,12 +662,19 @@ pub fn cmd_parse_assignment(
         return Err(lexer::LexicalError::EnvironTooLong);
     }
     if !parse_only && flag {
-        let value = CString::new(value).unwrap_or_default();
-        // SAFETY: `GLOBAL_ENVIRON` is set up before a command is parsed, and the C string lives
-        // until the call returns (the environment copies it).
-        unsafe { environ_put(GLOBAL_ENVIRON, value.as_ptr().cast(), flags) };
+        cmd_parse_environ_put(value, flags);
     }
     Ok(())
+}
+
+/// Set a variable of the global environment from `NAME=value` (adapter: `GLOBAL_ENVIRON` is a raw
+/// pointer).
+fn cmd_parse_environ_put(var: &[u8], flags: environ_flags) {
+    // SAFETY: `GLOBAL_ENVIRON` is null or the environment of the server, and nothing else uses it
+    // during the call.
+    if let Some(env) = unsafe { GLOBAL_ENVIRON.as_mut() } {
+        env.put(var, flags);
+    }
 }
 
 /// The value of a variable of the global environment (adapter: `GLOBAL_ENVIRON` is a raw
@@ -1223,15 +1222,114 @@ mod tests {
         let pi = cmd_parse_input::default();
         match cmd_parse_do_buffer(text, &pi) {
             Ok(cmds) => show(&cmds),
-            Err(error) => {
-                // SAFETY: the parser gives a C string that the caller frees.
-                unsafe {
-                    let text = format!("error: {}", _s(error));
-                    free_(error);
-                    text
-                }
-            }
+            Err(error) => format!("error: {}", _b(&error)),
         }
+    }
+
+    /// The pieces that the random inputs are made of: the characters and the words that the lexer
+    /// and the grammar look at, bytes over 0x7f, and NUL. There is no `%if` and no `%elif`: they
+    /// expand a format, and that needs the state of the server.
+    const PIECES: &[&[u8]] = &[
+        b"a",
+        b"b",
+        b"z",
+        b"0",
+        b"1",
+        b"8",
+        b"x",
+        b"_",
+        b"=",
+        b"-",
+        b"/",
+        b" ",
+        b" ",
+        b"\t",
+        b"\n",
+        b"\n",
+        b"\r",
+        b"\r\n",
+        b";",
+        b";",
+        b"{",
+        b"}",
+        b"#",
+        b"#{",
+        b"%",
+        b"%else",
+        b"%endif",
+        b"%hidden ",
+        b"%1",
+        b"$",
+        b"${",
+        b"$a",
+        b"${a}",
+        b"~",
+        b"~/",
+        b"'",
+        b"\"",
+        b"\\",
+        b"\\\\",
+        b"\\\n",
+        b"\\u",
+        b"\\U",
+        b"\\u00e9",
+        b"\\U0001F600",
+        b"\\U00110000",
+        b"\\uZZZZ",
+        b"\\000",
+        b"\\101",
+        b"\\377",
+        b"\\400",
+        b"\\n",
+        b"\\q",
+        b"\0",
+        b"\x80",
+        b"\xff",
+        b"\xc3\xa9",
+        b"A=b",
+        b"a=",
+        b"1a=b",
+    ];
+
+    /// Run the parser on `input`. A panic fails the test.
+    fn parse_without_panic(input: &[u8]) {
+        let pi = cmd_parse_input::default();
+        _ = cmd_parse_do_buffer(input, &pi);
+    }
+
+    #[test]
+    fn random_input_does_not_panic() {
+        // A generator of numbers (xorshift): the same inputs in every run.
+        let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+
+        // Bytes of any value.
+        for _ in 0..50_000 {
+            let input: Vec<u8> = (0..next(40)).map(|_| next(256) as u8).collect();
+            parse_without_panic(&input);
+        }
+        // Pieces that the parser looks at.
+        for _ in 0..100_000 {
+            let mut input = Vec::new();
+            for _ in 0..next(16) {
+                input.extend_from_slice(PIECES[next(PIECES.len())]);
+            }
+            parse_without_panic(&input);
+        }
+    }
+
+    #[test]
+    fn a_nul_byte_ends_a_word() {
+        assert_eq!(parse(b"a b\0c d"), "0:a b d");
+        assert_eq!(parse(b"a \"b\0c\" d"), "0:a b d");
+        assert_eq!(parse(b"a b\\000c d"), "0:a b d");
+        // The first byte of a word.
+        assert_eq!(parse(b"a \0 d"), "0:a  d");
     }
 
     #[test]

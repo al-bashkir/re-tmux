@@ -225,8 +225,6 @@ unsafe extern "C" {
     fn c_mbrtowc(pwc: *mut wchar_t, s: *const u8, n: usize, ps: *mut MbState) -> usize;
     #[link_name = "wcrtomb"]
     fn c_wcrtomb(s: *mut u8, wc: wchar_t, ps: *mut MbState) -> usize;
-    #[cfg(test)]
-    pub fn wctomb(s: *mut u8, wc: wchar_t) -> i32;
 }
 
 #[cfg(feature = "utf8proc")]
