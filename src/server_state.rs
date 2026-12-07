@@ -800,10 +800,6 @@ pub fn all_window_ids() -> impl Iterator<Item = WindowId> {
 }
 
 /// All live panes in pane ID order, as IDs (a cursor).
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used when rewritten code walks panes by ID")
-)]
 pub fn all_pane_ids() -> impl Iterator<Item = PaneId> {
     live_id_cursor(|s| &s.panes)
 }

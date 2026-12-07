@@ -43,195 +43,226 @@ static CMD_FIND_PANE_TABLE: [[&str; 2]; 15] = [
     ["{right-of}", "{right-of}"],
 ];
 
-pub unsafe fn cmd_find_inside_pane(c: *mut client) -> *mut window_pane {
+/// The pane that a client runs in: the pane with the tty of the client, or the pane of the
+/// `TMUX_PANE` variable of the client.
+///
+/// # Safety
+/// `c` is null or points to a valid client.
+pub unsafe fn cmd_find_inside_pane(c: *mut client) -> Option<PaneId> {
     let __func__ = "cmd_find_inside_pane";
-    unsafe {
-        if c.is_null() {
-            return null_mut();
-        }
+    if c.is_null() {
+        return None;
+    }
 
-        let mut wp: *mut window_pane = all_panes()
-            .map(NonNull::as_ptr)
-            .find(|&wp| (*wp).fd != -1 && strcmp((*wp).tty.as_ptr(), (*c).ttyname) == 0)
-            .unwrap_or(null_mut());
+    // SAFETY: the client is valid.
+    let ttyname = unsafe { (*c).ttyname };
+    let mut found = all_pane_ids().find(|&wp| {
+        with_state(|st| {
+            st.panes.with(wp, |wp| {
+                // SAFETY: the tty of a pane is a C string, and so is the tty name of a client.
+                wp.fd != -1 && unsafe { strcmp(wp.tty.as_ptr(), ttyname) } == 0
+            })
+        }) == Some(true)
+    });
 
-        if wp.is_null() {
+    if found.is_none() {
+        // SAFETY: the client is valid, and the value of a variable is a C string.
+        let value = unsafe {
             let envent = environ_find((*c).environ, c!("TMUX_PANE"));
-            if !envent.is_null() {
-                wp = window_pane_find_by_id_str(&cstr_to_str((*envent).value_ptr()));
-            }
-        }
-        if !wp.is_null() {
-            log_debug!(
-                "{}: got pane %{} ({})",
-                __func__,
-                (*wp).id,
-                _s((*wp).tty.as_ptr())
-            );
-        }
-        wp
+            (!envent.is_null()).then(|| cstr_to_str((*envent).value_ptr()))
+        };
+        // SAFETY: the pointer is null or a live pane.
+        found = value
+            .map(|v| window_pane_find_by_id_str(&v))
+            .filter(|wp| !wp.is_null())
+            .map(|wp| unsafe { pane_id_of(wp) });
     }
+    if let Some(wp) = found {
+        // SAFETY: the pane is live.
+        let wp = unsafe { &*pane_ptr_any(wp) };
+        log_debug!(
+            "{}: got pane %{} ({})",
+            __func__,
+            wp.id,
+            // SAFETY: the tty of a pane is a C string.
+            unsafe { _s(wp.tty.as_ptr()) }
+        );
+    }
+    found
 }
 
-pub unsafe fn cmd_find_client_better(c: *const client, than: *const client) -> i32 {
-    if than.is_null() {
-        return 1;
-    }
-    unsafe {
-        timer::new(&raw const (*c).activity_time).cmp(&timer::new(&raw const (*than).activity_time))
-            as i32
-    }
+/// The activity time of a client and its session.
+fn client_rank(c: ClientId) -> Option<(Option<SessionId>, (time_t, libc::suseconds_t))> {
+    with_state(|st| {
+        st.clients.with(c, |c| {
+            (
+                client_session_id(c),
+                (c.activity_time.tv_sec, c.activity_time.tv_usec),
+            )
+        })
+    })
 }
 
-pub unsafe fn cmd_find_best_client(mut s: *const session) -> *mut client {
-    unsafe {
-        if (*s).attached == 0 {
-            s = null();
-        }
+/// The best client of a session (or of all sessions if the session has no client attached). The
+/// test of the C code is "later than", and this code keeps what it did before: a client with
+/// another activity time than the best so far takes its place.
+pub fn cmd_find_best_client_id(s: Option<SessionId>) -> Option<ClientId> {
+    let s =
+        s.filter(|&s| with_state(|st| st.sessions.with_any(s, |s| s.attached)).unwrap_or(0) != 0);
 
-        let mut c = null_mut();
-        for c_loop in all_clients().map(NonNull::as_ptr) {
-            if (*c_loop).session.is_null() {
-                continue;
-            }
-            if !s.is_null() && !std::ptr::eq((*c_loop).session, s) {
-                continue;
-            }
-            if cmd_find_client_better(c_loop, c) != 0 {
-                c = c_loop;
-            }
+    let mut best: Option<(ClientId, (time_t, libc::suseconds_t))> = None;
+    for c in all_client_ids() {
+        let Some((session, time)) = client_rank(c) else {
+            continue;
+        };
+        if session.is_none() || (s.is_some() && session != s) {
+            continue;
         }
-
-        c
+        if best.is_none_or(|(_, than)| time.cmp(&than) != std::cmp::Ordering::Equal) {
+            best = Some((c, time));
+        }
     }
+    best.map(|(c, _)| c)
 }
 
-pub unsafe fn cmd_find_session_better(
-    s: *const session,
-    than: *const session,
-    flags: cmd_find_flags,
-) -> i32 {
-    if than.is_null() {
-        return 1;
-    }
+/// The best client of a session (adapter for old code that has pointers).
+///
+/// # Safety
+/// `s` is null or points to a valid session.
+pub unsafe fn cmd_find_best_client(s: *const session) -> *mut client {
+    // SAFETY: the caller gives a valid session if it is not null.
+    let s = (!s.is_null()).then(|| unsafe { session_id_of(s) });
+    cmd_find_best_client_id(s).map_or(null_mut(), client_ptr_any)
+}
 
-    unsafe {
-        if flags.intersects(cmd_find_flags::CMD_FIND_PREFER_UNATTACHED) {
-            let attached = (*than).attached != 0;
-            if attached && (*s).attached == 0 {
-                return 1;
-            } else if !attached && (*s).attached != 0 {
-                return 0;
-            }
+/// The attach count and activity time of a session.
+fn session_rank(s: SessionId) -> Option<(u32, (time_t, libc::suseconds_t))> {
+    with_state(|st| {
+        st.sessions.with_any(s, |s| {
+            (
+                s.attached,
+                (s.activity_time.tv_sec, s.activity_time.tv_usec),
+            )
+        })
+    })
+}
+
+/// True if session `s` is better than `than` (none is always worse).
+fn cmd_find_session_better(s: SessionId, than: Option<SessionId>, flags: cmd_find_flags) -> bool {
+    let Some(than) = than else {
+        return true;
+    };
+    let (Some((s_attached, s_time)), Some((than_attached, than_time))) =
+        (session_rank(s), session_rank(than))
+    else {
+        return false;
+    };
+
+    if flags.intersects(cmd_find_flags::CMD_FIND_PREFER_UNATTACHED) {
+        let attached = than_attached != 0;
+        if attached && s_attached == 0 {
+            return true;
+        } else if !attached && s_attached != 0 {
+            return false;
         }
-        (timer::new(&raw const (*s).activity_time) > timer::new(&raw const (*than).activity_time))
-            as i32
     }
+    s_time > than_time
 }
 
 /// Can this session be usefully targeted?
-unsafe fn cmd_find_session_valid(s: *mut session) -> bool {
-    unsafe {
-        session_alive(s)
-            && !(*s).curw.is_null()
-            && !(*(*s).curw).window.is_null()
-            && !(*(*(*s).curw).window).active.is_null()
-    }
+fn cmd_find_session_valid(s: SessionId) -> bool {
+    with_state(|st| st.sessions.find(s).is_some())
+        && session_curw(s)
+            .and_then(winlink_window)
+            .and_then(window_active_pane)
+            .is_some()
 }
 
-pub unsafe fn cmd_find_best_session(
-    slist: *const *mut session,
-    ssize: u32,
+/// The best of the sessions in `slist` (all sessions, in name order, if there is no list).
+pub fn cmd_find_best_session(
+    slist: Option<&[SessionId]>,
     flags: cmd_find_flags,
-) -> *mut session {
-    unsafe {
-        log_debug!("{}: {} sessions to try", "cmd_find_best_session", ssize);
+) -> Option<SessionId> {
+    log_debug!(
+        "{}: {} sessions to try",
+        "cmd_find_best_session",
+        slist.map_or(0, <[SessionId]>::len)
+    );
 
-        let mut s = null_mut();
-        if !slist.is_null() {
-            for i in 0..ssize {
-                if !cmd_find_session_valid(*slist.add(i as usize)) {
-                    continue;
-                }
-                if cmd_find_session_better(*slist.add(i as usize), s, flags) != 0 {
-                    s = *slist.add(i as usize);
-                }
-            }
-        } else {
-            for s_loop in all_sessions().map(std::ptr::NonNull::as_ptr) {
-                if !cmd_find_session_valid(s_loop) {
-                    continue;
-                }
-                if cmd_find_session_better(s_loop, s, flags) != 0 {
-                    s = s_loop;
-                }
-            }
+    let mut best = None;
+    let mut consider = |s: SessionId| {
+        if cmd_find_session_valid(s) && cmd_find_session_better(s, best, flags) {
+            best = Some(s);
         }
+    };
+    match slist {
+        Some(slist) => slist.iter().copied().for_each(&mut consider),
+        None => all_session_ids().for_each(&mut consider),
+    }
+    best
+}
 
-        s
+impl cmd_find_state {
+    /// Find the best session that has the window of the state, and its winlink. Returns false if
+    /// no session has the window.
+    pub fn best_session_with_window(&mut self) -> bool {
+        let __func__ = "cmd_find_best_session_with_window";
+        let Some(w) = self.w else {
+            return false;
+        };
+        log_debug!("{}: window is @{}", __func__, w.0);
+
+        let slist: Vec<SessionId> = all_session_ids()
+            .filter(|&s| session_has_window(s, w))
+            .collect();
+        if slist.is_empty() {
+            return false;
+        }
+        self.s = cmd_find_best_session(Some(&slist), self.flags);
+        self.s.is_some() && self.best_winlink_with_window()
+    }
+
+    /// Find the winlink of the session of the state that shows the window of the state: the
+    /// current winlink if it does, else the first. Returns false if there is none.
+    pub fn best_winlink_with_window(&mut self) -> bool {
+        let __func__ = "cmd_find_best_winlink_with_window";
+        let (Some(s), Some(w)) = (self.s, self.w) else {
+            return false;
+        };
+        log_debug!("{}: window is @{}", __func__, w.0);
+
+        let curw = session_curw(s).filter(|&wl| winlink_window(wl) == Some(w));
+        let Some(wl) = curw.or_else(|| session_winlink_for_window(s, w)) else {
+            return false;
+        };
+        self.wl = Some(wl);
+        self.idx = winlink_idx(wl).unwrap_or(-1);
+        true
     }
 }
 
-pub unsafe fn cmd_find_best_session_with_window(fs: *mut cmd_find_state) -> i32 {
-    let __func__ = "cmd_find_best_session_with_window";
+/// `best_session_with_window` for the code that has a pointer (adapter).
+unsafe fn cmd_find_best_session_with_window(fs: *mut cmd_find_state) -> i32 {
+    // SAFETY: the caller gives a valid state.
     unsafe {
-        let mut slist: *mut *mut session = null_mut();
-        let w = (*fs).w_ptr();
-        log_debug!("{}: window is @{}", __func__, (*w).id);
-
-        'fail: {
-            let mut ssize: u32 = 0;
-            for s in all_sessions().map(NonNull::as_ptr) {
-                if !session_has(s, w) {
-                    continue;
-                }
-                slist = xreallocarray_(slist, ssize as usize + 1).as_ptr();
-                *slist.add(ssize as usize) = s;
-                ssize += 1;
-            }
-            if ssize == 0 {
-                break 'fail;
-            }
-            let s = cmd_find_best_session(slist, ssize, (*fs).flags);
-            (*fs).set_s_ptr(s);
-            if s.is_null() {
-                break 'fail;
-            }
-            free_(slist);
-            return cmd_find_best_winlink_with_window(fs);
+        if (*fs).best_session_with_window() {
+            0
+        } else {
+            -1
         }
-
-        // fail:
-        free_(slist);
-        -1
     }
 }
 
-pub unsafe fn cmd_find_best_winlink_with_window(fs: *mut cmd_find_state) -> i32 {
-    let __func__ = "cmd_find_best_winlink_with_window";
+/// `best_winlink_with_window` for the code that has a pointer (adapter).
+unsafe fn cmd_find_best_winlink_with_window(fs: *mut cmd_find_state) -> i32 {
+    // SAFETY: the caller gives a valid state.
     unsafe {
-        let s = (*fs).s_ptr();
-        let w = (*fs).w_ptr();
-        log_debug!("{}: window is @{}", __func__, (*w).id);
-
-        let mut wl = null_mut();
-        if !(*s).curw.is_null() && (*(*s).curw).window == w {
-            wl = (*s).curw;
+        if (*fs).best_winlink_with_window() {
+            0
         } else {
-            for wl_loop in session_winlinks(s).map(NonNull::as_ptr) {
-                if (*wl_loop).window == w {
-                    wl = wl_loop;
-                    break;
-                }
-            }
+            -1
         }
-        if wl.is_null() {
-            return -1;
-        }
-        (*fs).set_wl_ptr(wl);
-        (*fs).idx = (*wl).idx;
     }
-    0
 }
 
 pub fn cmd_find_map_table<'a>(table: &[[&'static str; 2]], s: &'a str) -> &'a str {
@@ -841,8 +872,7 @@ impl cmd_find_state {
         let mut fs = Self::cleared(flags);
         fs.s = Some(s);
         fs.w = Some(w);
-        // SAFETY: `fs` is a valid state.
-        if unsafe { cmd_find_best_winlink_with_window(&raw mut fs) } != 0 {
+        if !fs.best_winlink_with_window() {
             return None;
         }
         fs.wp = window_active_pane(w);
@@ -854,13 +884,8 @@ impl cmd_find_state {
     pub fn from_window(w: WindowId, flags: cmd_find_flags) -> Option<Self> {
         let mut fs = Self::cleared(flags);
         fs.w = Some(w);
-        // SAFETY: `fs` is a valid state.
-        unsafe {
-            if cmd_find_best_session_with_window(&raw mut fs) != 0
-                || cmd_find_best_winlink_with_window(&raw mut fs) != 0
-            {
-                return None;
-            }
+        if !fs.best_session_with_window() || !fs.best_winlink_with_window() {
+            return None;
         }
         fs.wp = window_active_pane(w);
         fs.log("cmd_find_from_window");
@@ -891,14 +916,9 @@ impl cmd_find_state {
 
     /// The state of the best session, or none if there is none.
     pub fn from_nothing(flags: cmd_find_flags) -> Option<Self> {
-        // SAFETY: a null list asks for all sessions.
-        let s = unsafe { cmd_find_best_session(null(), 0, flags) };
-        if s.is_null() {
-            return None;
-        }
+        let s = cmd_find_best_session(None, flags)?;
         let mut fs = Self::cleared(flags);
-        // SAFETY: the session is live.
-        fs.s = Some(unsafe { session_id_of(s) });
+        fs.s = Some(s);
         fs.wl = fs.s.and_then(session_curw);
         fs.idx = fs.wl.and_then(winlink_parts).map_or(-1, |(_, _, idx)| idx);
         fs.w = fs.wl.and_then(winlink_window);
@@ -964,13 +984,10 @@ impl cmd_find_state {
         }
 
         // SAFETY: the client is valid.
-        let wp = unsafe { cmd_find_inside_pane(c) };
-        if !wp.is_null() {
+        if let Some(wp) = unsafe { cmd_find_inside_pane(c) } {
             let mut fs = Self::cleared(flags);
-            // SAFETY: the pane is live.
-            fs.w = pane_window_id(unsafe { pane_id_of(wp) });
-            // SAFETY: `fs` is a valid state.
-            if unsafe { cmd_find_best_session_with_window(&raw mut fs) } == 0 {
+            fs.w = pane_window_id(wp);
+            if fs.best_session_with_window() {
                 // The best session has the window: it has a winlink.
                 fs.wl = fs.s.and_then(session_curw);
                 fs.w = fs.wl.and_then(winlink_window);
@@ -1521,8 +1538,6 @@ pub unsafe fn cmd_find_current_client(item: *mut cmdq_item, quiet: i32) -> *mut 
     let __func__ = "cmd_find_current_client";
     unsafe {
         let mut c: *mut client = null_mut();
-        let wp;
-        let mut fs = cmd_find_state::default();
 
         if !item.is_null() {
             c = cmdq_get_client(item);
@@ -1531,24 +1546,24 @@ pub unsafe fn cmd_find_current_client(item: *mut cmdq_item, quiet: i32) -> *mut 
             return c;
         }
 
-        let mut found: *mut client = null_mut();
-        if !c.is_null()
-            && ({
-                wp = cmd_find_inside_pane(c);
-                !wp.is_null()
-            })
-        {
-            cmd_find_clear_state(&raw mut fs, cmd_find_flags::CMD_FIND_QUIET);
-            fs.set_w_ptr((*wp).window);
-            if cmd_find_best_session_with_window(&raw mut fs) == 0 {
-                found = cmd_find_best_client(fs.s_ptr());
+        let inside = if c.is_null() {
+            None
+        } else {
+            cmd_find_inside_pane(c)
+        };
+        let found = if let Some(wp) = inside {
+            let mut fs = cmd_find_state::cleared(cmd_find_flags::CMD_FIND_QUIET);
+            fs.w = pane_window_id(wp);
+            if fs.best_session_with_window() {
+                cmd_find_best_client_id(fs.s)
+            } else {
+                None
             }
         } else {
-            let s = cmd_find_best_session(null_mut(), 0, cmd_find_flags::CMD_FIND_QUIET);
-            if !s.is_null() {
-                found = cmd_find_best_client(s);
-            }
-        }
+            cmd_find_best_session(None, cmd_find_flags::CMD_FIND_QUIET)
+                .and_then(|s| cmd_find_best_client_id(Some(s)))
+        };
+        let found = found.map_or(null_mut(), client_ptr_any);
         if found.is_null() && !item.is_null() && quiet == 0 {
             cmdq_error!(item, "no current client");
         }
