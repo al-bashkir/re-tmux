@@ -321,6 +321,9 @@ struct Agent {
     place: Option<Place>,
     /// The session ID that the agent reported, if any.
     session: Option<AgentSession>,
+    /// The program gave the name itself (OSC 7501 `app=`): a guess from the process name does
+    /// not replace it.
+    own_name: bool,
 }
 
 /// A session ID that an agent reported with `set-agent-state -i`.
@@ -333,6 +336,14 @@ struct AgentSession {
 }
 
 impl Agent {
+    /// Take the name that the process name gives (a guess), as its main name. A name that the
+    /// program gave itself stays.
+    fn guess_name(&mut self, name: &[u8]) {
+        if !self.own_name {
+            self.name = crate::persist_state::main_agent_name(name).to_vec();
+        }
+    }
+
     /// Apply an event. True if the state changed.
     fn apply(&mut self, event: AgentEvent, seen: bool) -> bool {
         let state = next_state(self.state, self.source.reported(), event, seen);
@@ -398,9 +409,10 @@ fn apply_output(map: &mut AgentMap, id: PaneId, name: Option<Option<Vec<u8>>>, n
                     last_working: now,
                     place: None,
                     session: None,
+                    own_name: false,
                 }
             });
-            agent.name = name;
+            agent.guess_name(&name);
         }
         Some(None) if map.get(&id).is_some_and(|a| !a.source.reported()) => {
             map.remove(&id);
@@ -440,22 +452,27 @@ fn apply_report(
     let Some(state) = report.state else {
         return map.remove(&id).is_some();
     };
+    let name = crate::persist_state::main_agent_name(report.name);
     let mut changed = false;
     let agent = map.entry(id).or_insert_with(|| {
         changed = true;
         Agent {
-            name: report.name.to_vec(),
+            name: name.to_vec(),
             state,
             source: report.source,
             last_working: now,
             place: None,
             session: None,
+            own_name: report.rename,
         }
     });
     agent.source = report.source;
-    if report.rename && agent.name != report.name {
-        agent.name = report.name.to_vec();
-        changed = true;
+    if report.rename {
+        agent.own_name = true;
+        if agent.name != name {
+            agent.name = name.to_vec();
+            changed = true;
+        }
     }
     if state == AgentState::Working {
         agent.last_working = now;
@@ -478,12 +495,13 @@ fn apply_session(
     let agent = map.entry(pane).or_insert_with(|| {
         changed = true;
         Agent {
-            name: name.to_vec(),
+            name: crate::persist_state::main_agent_name(name).to_vec(),
             state: AgentState::Idle,
             source: Source::Guessed,
             last_working: 0,
             place: None,
             session: None,
+            own_name: false,
         }
     });
     agent.session = Some(AgentSession {
@@ -532,7 +550,7 @@ fn apply_tick(map: &mut AgentMap, now: u64, infos: &BTreeMap<PaneId, PaneInfo>) 
                     changed = true;
                     return false;
                 };
-                agent.name.clone_from(name);
+                agent.guess_name(name);
                 if info.signal == Signal::Working {
                     agent.last_working = now;
                 }
@@ -1618,6 +1636,7 @@ mod tests {
             last_working,
             place: None,
             session: None,
+            own_name: false,
         }
     }
 
@@ -2080,6 +2099,38 @@ mod tests {
         assert!(apply_report(&mut map, PaneId(1), &report, 30, false));
         assert_eq!(map[&PaneId(1)].name, b"agy");
         assert!(!apply_report(&mut map, PaneId(1), &report, 40, false));
+    }
+
+    #[test]
+    fn a_name_that_the_program_gives_wins_over_the_guess() {
+        let mut map = AgentMap::new();
+        assert!(apply_output(
+            &mut map,
+            PaneId(1),
+            Some(Some(b"claude".to_vec())),
+            10
+        ));
+        let report = program_report(Some(Working), Some(b"myagent"), b"claude");
+        assert!(apply_report(&mut map, PaneId(1), &report, 20, false));
+        assert_eq!(map[&PaneId(1)].name, b"myagent");
+        // The next name check sees the process again: the name stays.
+        apply_output(&mut map, PaneId(1), Some(Some(b"claude".to_vec())), 2000);
+        assert_eq!(map[&PaneId(1)].name, b"myagent");
+    }
+
+    #[test]
+    fn an_alias_is_shown_as_its_main_name() {
+        let mut map = AgentMap::new();
+        apply_output(&mut map, PaneId(1), Some(Some(b"claude-code".to_vec())), 10);
+        assert_eq!(map[&PaneId(1)].name, b"claude");
+        let report = program_report(Some(Working), Some(b"claude-code"), b"claude");
+        apply_report(&mut map, PaneId(2), &report, 10, false);
+        assert_eq!(map[&PaneId(2)].name, b"claude");
+        // A report of the alias does not change the guessed main name.
+        assert!(!apply_report(&mut map, PaneId(2), &report, 20, false));
+        let report = program_report(Some(Idle), Some(b"antigravity"), b"agy");
+        apply_report(&mut map, PaneId(3), &report, 10, false);
+        assert_eq!(map[&PaneId(3)].name, b"agy");
     }
 
     #[test]

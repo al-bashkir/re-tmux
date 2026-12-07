@@ -559,6 +559,15 @@ pub(crate) const AGENT_COMMANDS: &[(&[&[u8]], &[u8])] = &[
     ),
 ];
 
+/// The main name of the agent `name` (`claude` for `claude-code`); a name that is not in
+/// `AGENT_COMMANDS` is its own main name.
+pub(crate) fn main_agent_name(name: &[u8]) -> &[u8] {
+    AGENT_COMMANDS
+        .iter()
+        .find(|(names, _)| names.contains(&name))
+        .map_or(name, |(names, _)| names[0])
+}
+
 /// The line that resumes agent `name` in its session `id`; None for an agent that is not in the
 /// table, and for an `id` that `valid_agent_id` refuses (the file can be edited by hand).
 pub fn agent_command(name: &[u8], id: &[u8]) -> Option<Vec<u8>> {
