@@ -11,6 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fmt;
@@ -265,50 +267,143 @@ unsafe fn client_key(c: *const client) -> Option<ClientId> {
     (!c.is_null()).then(|| unsafe { client_id_of(c) })
 }
 
-/// Get item command.
+// The readers by pointer (adapters for the commands that hold an item pointer). Each one needs an
+// item that is in the table.
+
+/// The command of an item, or null for a callback.
+///
+/// # Safety
+/// `item` is an item in the table.
 pub unsafe fn cmdq_get_cmd(item: *mut cmdq_item) -> *mut cmd {
+    // SAFETY: as the caller says.
     unsafe { (*item).cmd() }
 }
 
+/// The client of an item, or null if it has none (or its entry is gone).
+///
+/// # Safety
+/// `item` is an item in the table.
 pub unsafe fn cmdq_get_client(item: *mut cmdq_item) -> *mut client {
+    // SAFETY: as the caller says.
     unsafe { (*item).client.map_or(null_mut(), client_ptr_any) }
 }
 
+/// The target client of an item, or null if it has none (or its entry is gone).
+///
+/// # Safety
+/// `item` is an item in the table.
 pub unsafe fn cmdq_get_target_client(item: *mut cmdq_item) -> *mut client {
+    // SAFETY: as the caller says.
     unsafe { (*item).target_client.map_or(null_mut(), client_ptr_any) }
 }
 
-/// The state of an item as a pointer (adapter for the callers that pass it on, for example to
+/// The state of an item as a pointer (for the callers that pass it on, for example to
 /// `cmdq_copy_state`). The item holds the reference.
+///
+/// # Safety
+/// `item` is an item in the table.
 pub unsafe fn cmdq_get_state(item: *mut cmdq_item) -> *mut cmdq_state {
+    // SAFETY: as the caller says.
     unsafe { Rc::as_ptr(&(*item).state).cast_mut() }
 }
 
+/// The target of the command of an item.
+///
+/// # Safety
+/// `item` is an item in the table.
 pub unsafe fn cmdq_get_target(item: *mut cmdq_item) -> *mut cmd_find_state {
+    // SAFETY: as the caller says.
     unsafe { &raw mut (*item).target }
 }
 
+/// The source of the command of an item.
+///
+/// # Safety
+/// `item` is an item in the table.
 pub unsafe fn cmdq_get_source(item: *mut cmdq_item) -> *mut cmd_find_state {
+    // SAFETY: as the caller says.
     unsafe { &raw mut (*item).source }
 }
 
-/// The key event of the state of an item, as a pointer (adapter for the old callers). The
-/// items of a group share the state, so a write is seen by all of them, as in C.
+/// The key event of the state of an item. The items of a group share the state, so a write is
+/// seen by all of them, as in C.
+///
+/// # Safety
+/// `item` is an item in the table.
 pub unsafe fn cmdq_get_event(item: *mut cmdq_item) -> *mut key_event {
+    // SAFETY: as the caller says.
     let state: &cmdq_state = unsafe { &(*item).state };
     state.event.as_ptr()
 }
 
-/// The current state of the state of an item, as a pointer (adapter for the old callers). The
-/// items of a group share the state, so a command that sets it changes it for the later
-/// commands of the group, as in C.
+/// The current state of the state of an item. The items of a group share the state, so a command
+/// that sets it changes it for the later commands of the group, as in C.
+///
+/// # Safety
+/// `item` is an item in the table.
 pub unsafe fn cmdq_get_current(item: *mut cmdq_item) -> *mut cmd_find_state {
+    // SAFETY: as the caller says.
     let state: &cmdq_state = unsafe { &(*item).state };
     state.current.as_ptr()
 }
 
+/// The flags of the state of an item.
+///
+/// # Safety
+/// `item` is an item in the table.
 pub unsafe fn cmdq_get_flags(item: *const cmdq_item) -> cmdq_state_flags {
+    // SAFETY: as the caller says.
     unsafe { (*Rc::as_ptr(&(*item).state)).flags }
+}
+
+// The readers by ID. They give copies, so the caller holds no borrow of the item. An item that is
+// gone has no client, no target, no event and no flags (C reads the freed item).
+
+/// The client of an item. The client can have no entry any more: use it by ID.
+pub fn cmdq_get_client_id(item: CmdqItemId) -> Option<ClientId> {
+    with_item(item, |item| item.client).flatten()
+}
+
+/// The target client of an item (the client that the command named with `-c` or `-t`).
+#[expect(dead_code, reason = "no command uses it yet")]
+pub fn cmdq_get_target_client_id(item: CmdqItemId) -> Option<ClientId> {
+    with_item(item, |item| item.target_client).flatten()
+}
+
+/// The state of an item, with one more reference (the items of a group share it).
+#[expect(dead_code, reason = "no command uses it yet")]
+pub fn cmdq_get_state_id(item: CmdqItemId) -> Option<Rc<cmdq_state>> {
+    with_item(item, |item| Rc::clone(&item.state))
+}
+
+/// The target of the command of an item.
+#[expect(dead_code, reason = "no command uses it yet")]
+pub fn cmdq_get_target_id(item: CmdqItemId) -> cmd_find_state {
+    with_item(item, |item| item.target).unwrap_or(cmd_find_state::EMPTY)
+}
+
+/// The source of the command of an item.
+#[expect(dead_code, reason = "no command uses it yet")]
+pub fn cmdq_get_source_id(item: CmdqItemId) -> cmd_find_state {
+    with_item(item, |item| item.source).unwrap_or(cmd_find_state::EMPTY)
+}
+
+/// The current state of the state of an item. The commands of a group share it: a command that
+/// sets it changes it for the later commands.
+pub fn cmdq_get_current_id(item: CmdqItemId) -> cmd_find_state {
+    with_item(item, |item| item.state.current.get()).unwrap_or(cmd_find_state::EMPTY)
+}
+
+/// The key event of the state of an item.
+#[expect(dead_code, reason = "no command uses it yet")]
+pub fn cmdq_get_event_id(item: CmdqItemId) -> Option<key_event> {
+    with_item(item, |item| item.state.event.get())
+}
+
+/// The flags of the state of an item.
+#[expect(dead_code, reason = "no command uses it yet")]
+pub fn cmdq_get_flags_id(item: CmdqItemId) -> cmdq_state_flags {
+    with_item(item, |item| item.state.flags).unwrap_or_else(cmdq_state_flags::empty)
 }
 
 /// The state that the commands of a queue share: the flags, the key that made them, the target
@@ -486,6 +581,7 @@ pub unsafe fn cmdq_add_formats(state: *mut cmdq_state, ft: *mut format_tree) {
 /// # Safety
 /// `item` is a valid item, and `ft` points to a valid format tree.
 pub unsafe fn cmdq_merge_formats(item: *mut cmdq_item, ft: *mut format_tree) {
+    // SAFETY: as the caller says. The command of the item is valid while the item is.
     unsafe {
         if let Some(cmd) = (*item).cmd().as_ref() {
             format_add!(ft, "command", "{}", cmd.entry.name);
@@ -1084,8 +1180,7 @@ pub unsafe fn cmdq_get_callback_raw(
 /// The callback that shows an error (the bytes are shown as a lossy text, as C shows the string).
 fn cmdq_error_callback(error: Vec<u8>) -> CmdqCallback {
     Box::new(move |id| {
-        // SAFETY: the item is in the table while its callback runs.
-        unsafe { cmdq_error!(cmdq_item_ptr(id), "{}", _b(&error)) };
+        cmdq_error_id!(id, "{}", _b(&error));
         cmd_retval::CMD_RETURN_NORMAL
     })
 }
@@ -1265,10 +1360,26 @@ pub fn cmdq_guard_id(item: CmdqItemId, guard: &CStr, flags: bool) {
     }
 }
 
+/// Print an evbuffer to the client of an item (adapter for the callers that hold an item
+/// pointer).
+///
+/// # Safety
+/// `item` is an item in the table, and `evb` is a valid evbuffer.
 pub unsafe fn cmdq_print_data(item: *mut cmdq_item, evb: *mut evbuffer) {
-    unsafe {
-        server_client_print(cmdq_get_client(item), 1, evb);
-    }
+    // SAFETY: as the caller says.
+    unsafe { cmdq_print_data_id(cmdq_item_id_of(item), evb) }
+}
+
+/// Print an evbuffer to the client of an item (to its standard output, its control output, or
+/// the view mode of its pane).
+///
+/// # Safety
+/// `evb` is a valid evbuffer.
+pub unsafe fn cmdq_print_data_id(item: CmdqItemId, evb: *mut evbuffer) {
+    let c = cmdq_get_client_id(item).map_or(null_mut(), client_ptr_any);
+    // SAFETY: `c` is null or the pointer of a client entry (it lives until the client is freed),
+    // and `evb` is valid as the caller says.
+    unsafe { server_client_print(c, 1, evb) }
 }
 
 macro_rules! cmdq_print {
@@ -1277,12 +1388,29 @@ macro_rules! cmdq_print {
     };
 }
 pub(crate) use cmdq_print;
+
+/// Print a message (adapter for the callers that hold an item pointer).
+///
+/// # Safety
+/// `item` is an item in the table.
 pub unsafe fn cmdq_print_(item: *mut cmdq_item, args: std::fmt::Arguments) {
+    // SAFETY: as the caller says.
     unsafe { cmdq_print_bytes(item, args.to_string().as_bytes()) }
 }
 
-/// Print a message as it is, without a check that it is valid UTF-8.
+/// Print a message as it is, without a check that it is valid UTF-8 (adapter for the callers
+/// that hold an item pointer).
+///
+/// # Safety
+/// `item` is an item in the table.
 pub unsafe fn cmdq_print_bytes(item: *mut cmdq_item, msg: &[u8]) {
+    // SAFETY: as the caller says.
+    cmdq_print_bytes_id(unsafe { cmdq_item_id_of(item) }, msg);
+}
+
+/// Print a message as it is, without a check that it is valid UTF-8.
+pub fn cmdq_print_bytes_id(item: CmdqItemId, msg: &[u8]) {
+    // SAFETY: `evb` is a new buffer that this function frees, and `msg` is valid for its length.
     unsafe {
         let evb = evbuffer_new();
         if evb.is_null() {
@@ -1291,7 +1419,7 @@ pub unsafe fn cmdq_print_bytes(item: *mut cmdq_item, msg: &[u8]) {
 
         evbuffer_add(evb, msg.as_ptr().cast(), msg.len());
 
-        cmdq_print_data(item, evb);
+        cmdq_print_data_id(item, evb);
         evbuffer_free(evb);
     }
 }
@@ -1302,67 +1430,129 @@ macro_rules! cmdq_error {
     };
 }
 pub(crate) use cmdq_error;
+
+/// Report an error (adapter for the callers that hold an item pointer).
+///
+/// # Safety
+/// `item` is an item in the table.
 pub unsafe fn cmdq_error_(item: *mut cmdq_item, args: std::fmt::Arguments) {
+    // SAFETY: as the caller says.
     unsafe { cmdq_error_bytes(item, args.to_string().as_bytes()) }
 }
 
-/// Report an error. A client that gets the text on its output (not in the status line) gets
-/// the bytes as they are, also when they are not valid UTF-8.
+macro_rules! cmdq_error_id {
+   ($item:expr, $fmt:literal $(, $args:expr)* $(,)?) => {
+        crate::cmd_::cmd_queue::cmdq_error_id_($item, format_args!($fmt $(, $args)*))
+    };
+}
+pub(crate) use cmdq_error_id;
+
+/// Report an error of the command of an item.
+pub fn cmdq_error_id_(item: CmdqItemId, args: std::fmt::Arguments) {
+    cmdq_error_bytes_id(item, args.to_string().as_bytes());
+}
+
+/// Report an error (adapter for the callers that hold an item pointer).
+///
+/// # Safety
+/// `item` is an item in the table.
 pub unsafe fn cmdq_error_bytes(item: *mut cmdq_item, text: &[u8]) {
-    unsafe {
-        let c = cmdq_get_client(item);
-        // C reads a null command (an item of a callback) here as if it were a command.
-        let (file, line) = (*item).cmd().as_ref().map_or((None, 0), cmd::source);
+    // SAFETY: as the caller says.
+    cmdq_error_bytes_id(unsafe { cmdq_item_id_of(item) }, text);
+}
 
-        let mut msg = Vec::with_capacity(text.len() + 1);
-        msg.extend_from_slice(text);
-        msg.push(b'\0');
-        let mut msg = msg.leak().as_mut_ptr();
+/// Report an error of the command of an item.
+///
+/// - An item with no client gives the text to the cause list of the config file (while it loads)
+///   or to the message log, with the file and the line of its command.
+/// - A client with no session, or a control client, gets the text on its output, and the log has
+///   it too. A client that is not UTF-8 gets `_` for each character that is not ASCII. The
+///   bytes go as they are, also when they are not valid UTF-8.
+/// - Any other client gets the text in its status line, with the first letter in upper case.
+///
+/// A callback item has no command, so it has no file and no line (C reads a null command). It
+/// cannot reach the first case: each callback that gives an error (`cmdq_get_error`, and the
+/// read-only callbacks of the server and of the key bindings) is appended to the queue of a
+/// client, so its item has that client.
+pub fn cmdq_error_bytes_id(item: CmdqItemId, text: &[u8]) {
+    // The file and the line of the command. C reads a null command (an item of a callback) here
+    // as if it were a command.
+    let Some((client, file, line)) = with_item(item, |item| {
+        let cmd = item.cmdlist.as_ref().and_then(|l| l.cmds.get(item.index));
+        (
+            item.client,
+            cmd.and_then(|cmd| cmd.file.clone()),
+            cmd.map_or(0, |cmd| cmd.line),
+        )
+    }) else {
+        return;
+    };
+    let file = file.as_deref();
 
-        log_debug!("cmdq_error: {}", _s(msg));
+    log_debug!("cmdq_error: {}", _b(text));
 
-        if c.is_null() {
-            if !CFG_FINISHED.load(atomic::Ordering::Acquire) {
-                if let Some(file) = file {
-                    let line = line.to_string();
-                    cfg_add_cause_bytes(&[file, b":", line.as_bytes(), b": ", text].concat());
-                } else {
-                    cfg_add_cause_bytes(text);
-                }
-            } else if let Some(file) = file {
+    // The flags, the session and the name of the client, if it has an entry.
+    let client = client.and_then(|c| {
+        with_state(|st| {
+            st.clients.with_any(c, |client| {
+                // SAFETY: the name of a client is null or a C string that lives as long as the
+                // client.
+                let name = unsafe { cstr_bytes(client.name) }.unwrap_or(b"(null)");
+                (c, client.flags, client.session.is_null(), name.to_vec())
+            })
+        })
+    });
+
+    let Some((c, flags, no_session, name)) = client else {
+        if !CFG_FINISHED.load(atomic::Ordering::Acquire) {
+            if let Some(file) = file {
                 let line = line.to_string();
+                cfg_add_cause_bytes(&[file, b":", line.as_bytes(), b": ", text].concat());
+            } else {
+                cfg_add_cause_bytes(text);
+            }
+        } else if let Some(file) = file {
+            let line = line.to_string();
+            // SAFETY: the global options are valid.
+            unsafe {
                 server_add_message_bytes(
                     &[b"message: ", file, b":", line.as_bytes(), b": ", text].concat(),
                 );
-            } else {
-                server_add_message_bytes(&[b"message: ", text].concat());
             }
-        } else if (*c).session.is_null() || (*c).flags.intersects(client_flag::CONTROL) {
-            let name = cstr_bytes((*c).name).unwrap_or(b"(null)");
-            server_add_message_bytes(&[name, b" message: ", text].concat());
-            if !(*c).flags.intersects(client_flag::UTF8) {
-                let tmp = msg;
-                msg = xstrdup_bytes(&utf8_sanitize(CStr::from_ptr(tmp.cast()).to_bytes())).as_ptr();
-                free_(tmp);
-            }
-            // SAFETY: msg is NUL-terminated.
-            let mut line = CStr::from_ptr(msg.cast()).to_bytes().to_vec();
-            if (*c).flags.intersects(client_flag::CONTROL) {
-                control_write_bytes(c, &line);
-            } else {
-                line.push(b'\n');
-                file_error_buffer(c, line.as_mut_ptr().cast(), line.len());
-            }
-            (*c).retval = 1;
         } else {
-            let mut upper = text.to_vec();
-            if let Some(first) = upper.first_mut() {
-                first.make_ascii_uppercase();
-            }
-            status_message_set_bytes(c, -1, 1, false, false, &upper);
+            // SAFETY: the global options are valid.
+            unsafe { server_add_message_bytes(&[b"message: ", text].concat()) };
         }
+        return;
+    };
 
-        free_(msg);
+    // The pointer of a client entry lives until the client is freed. Nothing below frees it.
+    let cp = client_ptr_any(c);
+    if no_session || flags.intersects(client_flag::CONTROL) {
+        // SAFETY: the global options are valid.
+        unsafe { server_add_message_bytes(&[name.as_slice(), b" message: ", text].concat()) };
+        // C writes the text up to its first NUL.
+        let mut line = if flags.intersects(client_flag::UTF8) {
+            until_nul(text).to_vec()
+        } else {
+            utf8_sanitize(until_nul(text))
+        };
+        if flags.intersects(client_flag::CONTROL) {
+            // SAFETY: `cp` is the pointer of a client entry.
+            unsafe { control_write_bytes(cp, &line) };
+        } else {
+            line.push(b'\n');
+            // SAFETY: `cp` is the pointer of a client entry, and `line` is valid for its length.
+            unsafe { file_error_buffer(cp, line.as_mut_ptr().cast(), line.len()) };
+        }
+        with_state(|st| st.clients.with_mut_any(c, |client| client.retval = 1));
+    } else {
+        let mut upper = text.to_vec();
+        if let Some(first) = upper.first_mut() {
+            first.make_ascii_uppercase();
+        }
+        // SAFETY: `cp` is the pointer of a client entry.
+        unsafe { status_message_set_bytes(cp, -1, 1, false, false, &upper) };
     }
 }
 

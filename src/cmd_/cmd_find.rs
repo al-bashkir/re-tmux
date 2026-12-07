@@ -1149,8 +1149,8 @@ impl cmd_find_state {
     ) -> i32 {
         let __func__ = "cmd_find_target";
 
-        let item = cmdq_item_ptr(item);
-        if item.is_null() {
+        let item_ptr = cmdq_item_ptr(item);
+        if item_ptr.is_null() {
             *self = Self::cleared(flags);
             return if flags.intersects(cmd_find_flags::CMD_FIND_CANFAIL) {
                 0
@@ -1190,7 +1190,7 @@ impl cmd_find_state {
                     __func__,
                     String::from_utf8_lossy(target.unwrap_or(b"none")),
                     s,
-                    item,
+                    item_ptr,
                     cmd_find_flags_names(flags),
                 );
             }
@@ -1201,15 +1201,16 @@ impl cmd_find_state {
             if server_check_marked() && flags.intersects(cmd_find_flags::CMD_FIND_DEFAULT_MARKED) {
                 current = marked_state();
                 log_debug!("{}: current is marked pane", __func__);
-            } else if (*cmdq_get_current(item)).is_valid() {
-                current = *cmdq_get_current(item);
+            } else if cmdq_get_current_id(item).is_valid() {
+                current = cmdq_get_current_id(item);
                 log_debug!("{}: current is from queue", __func__);
-            } else if let Some(from_client) = Self::from_client(cmdq_get_client(item), flags) {
+            } else if let Some(from_client) = Self::from_client_id(cmdq_get_client_id(item), flags)
+            {
                 current = from_client;
                 log_debug!("{}: current is from client", __func__);
             } else {
                 if !flags.intersects(cmd_find_flags::CMD_FIND_QUIET) {
-                    cmdq_error!(item, "no current target");
+                    cmdq_error_id!(item, "no current target");
                 }
                 return_error!(self, flags);
             }
@@ -1228,9 +1229,11 @@ impl cmd_find_state {
             // The current window or active pane of the client.
             const CURRENT_TARGETS: [&[u8]; 3] = [b"@", b"{active}", b"{current}"];
             if CURRENT_TARGETS.contains(&target) {
-                let c = cmdq_get_client(item);
-                let Some(s) = (!c.is_null()).then(|| client_session_id(&*c)).flatten() else {
-                    cmdq_error!(item, "no current client");
+                let s = cmdq_get_client_id(item)
+                    .and_then(|c| with_state(|st| st.clients.with_any(c, client_session_id)))
+                    .flatten();
+                let Some(s) = s else {
+                    cmdq_error_id!(item, "no current client");
                     return_error!(self, flags);
                 };
                 self.s = Some(s);
@@ -1243,7 +1246,7 @@ impl cmd_find_state {
 
             // Mouse target is a plain = or {mouse}.
             if target == b"=" || target == b"{mouse}" {
-                let m = &raw mut (*cmdq_get_event(item)).m;
+                let m = &raw mut (*cmdq_get_event(item_ptr)).m;
                 match type_ {
                     cmd_find_type::CMD_FIND_PANE => {
                         let mut s = self.s_ptr();
@@ -1265,7 +1268,7 @@ impl cmd_find_state {
                 }
                 if self.wp.is_none() {
                     if !flags.intersects(cmd_find_flags::CMD_FIND_QUIET) {
-                        cmdq_error!(item, "no mouse target");
+                        cmdq_error_id!(item, "no mouse target");
                     }
                     return_error!(self, flags);
                 }
@@ -1275,7 +1278,7 @@ impl cmd_find_state {
             if target == b"~" || target == b"{marked}" {
                 if !server_check_marked() {
                     if !flags.intersects(cmd_find_flags::CMD_FIND_QUIET) {
-                        cmdq_error!(item, "no marked target");
+                        cmdq_error_id!(item, "no marked target");
                     }
                     return_error!(self, flags);
                 }
@@ -1366,7 +1369,7 @@ impl cmd_find_state {
 
             if pane.is_some() && flags.intersects(cmd_find_flags::CMD_FIND_WINDOW_INDEX) {
                 if !flags.intersects(cmd_find_flags::CMD_FIND_QUIET) {
-                    cmdq_error!(item, "can't specify pane here");
+                    cmdq_error_id!(item, "can't specify pane here");
                 }
                 return_error!(self, flags);
             }
@@ -1516,55 +1519,54 @@ pub unsafe fn cmd_find_target(
 /// the best client. No item (or an item that is gone) is the same as an item with no client.
 pub fn cmd_find_current_client(item: Option<CmdqItemId>, quiet: i32) -> Option<ClientId> {
     let __func__ = "cmd_find_current_client";
-    let item = item.map_or(null_mut(), cmdq_item_ptr);
-    // SAFETY: an item that is not null is in the table, so its pointer and the pointers that it
-    // gives are valid.
-    unsafe {
-        let mut c: *mut client = null_mut();
 
-        if !item.is_null() {
-            c = cmdq_get_client(item);
-        }
-        if !c.is_null() && client_session_id(&*c).is_some() {
-            return Some(client_id_of(c));
-        }
-
-        let inside = if c.is_null() {
-            None
-        } else {
-            cmd_find_inside_pane(c)
-        };
-        let found = if let Some(wp) = inside {
-            let mut fs = cmd_find_state::cleared(cmd_find_flags::CMD_FIND_QUIET);
-            fs.w = pane_window_id(wp);
-            if fs.best_session_with_window() {
-                cmd_find_best_client_id(fs.s)
-            } else {
-                None
-            }
-        } else {
-            cmd_find_best_session(None, cmd_find_flags::CMD_FIND_QUIET)
-                .and_then(|s| cmd_find_best_client_id(Some(s)))
-        };
-        if found.is_none() && !item.is_null() && quiet == 0 {
-            cmdq_error!(item, "no current client");
-        }
-        log_debug!(
-            "{}: no target, return {:p}",
-            __func__,
-            found.map_or(null_mut(), client_ptr_any)
-        );
-        found
+    let c = item.and_then(cmdq_get_client_id);
+    if let Some(c) = c
+        && with_state(|st| st.clients.with_any(c, client_session_id))
+            .flatten()
+            .is_some()
+    {
+        return Some(c);
     }
+
+    // The client of the item, if it still has an entry.
+    let inside = c
+        .map(client_ptr_any)
+        .filter(|c| !c.is_null())
+        // SAFETY: the pointer is the one of a client entry (not null).
+        .and_then(|c| unsafe { cmd_find_inside_pane(c) });
+    let found = if let Some(wp) = inside {
+        let mut fs = cmd_find_state::cleared(cmd_find_flags::CMD_FIND_QUIET);
+        fs.w = pane_window_id(wp);
+        if fs.best_session_with_window() {
+            cmd_find_best_client_id(fs.s)
+        } else {
+            None
+        }
+    } else {
+        cmd_find_best_session(None, cmd_find_flags::CMD_FIND_QUIET)
+            .and_then(|s| cmd_find_best_client_id(Some(s)))
+    };
+    if let Some(item) = item
+        && found.is_none()
+        && quiet == 0
+    {
+        cmdq_error_id!(item, "no current client");
+    }
+    log_debug!(
+        "{}: no target, return {:p}",
+        __func__,
+        found.map_or(null_mut(), client_ptr_any)
+    );
+    found
 }
 
 /// Report that a session, window, pane or client is not found, with the bytes of its target (as
 /// they are, also when they are not valid UTF-8).
-unsafe fn cmd_find_cant_find(item: *mut cmdq_item, what: &str, target: &[u8]) {
+fn cmd_find_cant_find(item: CmdqItemId, what: &str, target: &[u8]) {
     let mut text = format!("can't find {what}: ").into_bytes();
     text.extend_from_slice(target);
-    // SAFETY: the caller gives a valid item.
-    unsafe { cmdq_error_bytes(item, &text) };
+    cmdq_error_bytes_id(item, &text);
 }
 
 /// True if the client has a session, and the target is its name, its tty or its tty without
@@ -1600,39 +1602,34 @@ pub fn cmd_find_client(
     quiet: i32,
 ) -> Option<ClientId> {
     let __func__ = "cmd_find_client";
-    // SAFETY: an item that is not null is in the table, so its pointer is valid; the pointers
-    // that the client table gives are valid.
-    unsafe {
-        // struct client *c;
-        // char *copy;
-        // size_t size;
 
-        // A NULL argument means the current client.
-        let Some(target) = target else {
-            return cmd_find_current_client(item, quiet);
-        };
+    // A NULL argument means the current client.
+    let Some(target) = target else {
+        return cmd_find_current_client(item, quiet);
+    };
 
-        // Trim a single trailing colon if any.
-        let copy = target.strip_suffix(b":").unwrap_or(target);
+    // Trim a single trailing colon if any.
+    let copy = target.strip_suffix(b":").unwrap_or(target);
 
-        // Check name and path of each client.
-        let c = all_client_ids().find(|&c| {
-            with_state(|st| st.clients.with(c, |c| cmd_find_client_matches(c, copy))) == Some(true)
-        });
+    // Check name and path of each client.
+    let c = all_client_ids().find(|&c| {
+        with_state(|st| st.clients.with(c, |c| cmd_find_client_matches(c, copy))) == Some(true)
+    });
 
-        let item = item.map_or(null_mut(), cmdq_item_ptr);
-        if c.is_none() && quiet == 0 && !item.is_null() {
-            cmd_find_cant_find(item, "client", copy);
-        }
-
-        log_debug!(
-            "{}: target {}, return {:p}",
-            __func__,
-            String::from_utf8_lossy(target),
-            c.map_or(null_mut(), client_ptr_any)
-        );
-        c
+    if let Some(item) = item
+        && c.is_none()
+        && quiet == 0
+    {
+        cmd_find_cant_find(item, "client", copy);
     }
+
+    log_debug!(
+        "{}: target {}, return {:p}",
+        __func__,
+        String::from_utf8_lossy(target),
+        c.map_or(null_mut(), client_ptr_any)
+    );
+    c
 }
 
 #[cfg(test)]
