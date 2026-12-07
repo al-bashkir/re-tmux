@@ -1,9 +1,16 @@
 # https://docs.github.com/en/actions/writing-workflows/workflow-syntax-for-github-actions
-# The repository is private and its Actions minutes are limited: run only on a merge to main
-# (or by hand), and not when a change touches only the docs.
+# The repository is private and its Actions minutes are limited. A merge to main (or a run by
+# hand) checks every platform. A pull request gets only the light part: fmt, and clippy, build
+# and unit tests on x86_64 Linux, with clippy for the macOS target from Linux (a check needs no
+# Mac). The regress suite (coverage.yml) runs only on main. Nothing runs when a change touches
+# only the docs.
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+  pull_request:
     paths-ignore:
       - '**.md'
       - 'docs/**'
@@ -24,7 +31,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, ubuntu-24.04-arm]
+        os: &os ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest", "ubuntu-24.04-arm"]') }}
     steps:
       - name: Install system dependencies (ubuntu)
         if: startsWith(matrix.os, 'ubuntu')
@@ -42,6 +49,11 @@ jobs:
         with:
           components: clippy
       - run: cargo +stable clippy -- -Dwarnings
+      - name: clippy for the macOS target, from Linux (a pull request has no macOS runner)
+        if: github.event_name == 'pull_request'
+        run: |
+          rustup target add aarch64-apple-darwin
+          cargo +stable clippy --target aarch64-apple-darwin -- -Dwarnings
 
   fmt:
     runs-on: ubuntu-latest
@@ -59,7 +71,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, ubuntu-24.04-arm]
+        os: *os
     steps:
       - name: Install system dependencies (ubuntu)
         if: startsWith(matrix.os, 'ubuntu')
