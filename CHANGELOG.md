@@ -2,6 +2,8 @@
 
 ## main
 
+## 0.2.2 - 2026-12-07
+
 - Fix `@agents-ignore`: a run such as `claude --print` in a shell function no longer becomes an agent (and opens the sidebar) as it starts or exits
 
 ## 0.2.1 - 2026-12-07
