@@ -122,9 +122,7 @@ pub unsafe fn server_is_marked(s: *mut session, wl: *mut winlink, wp: *mut windo
 }
 
 pub unsafe fn server_check_marked() -> bool {
-    let marked = marked_state();
-    // SAFETY: `marked` is a valid state value.
-    unsafe { cmd_find_valid_state(&raw const marked) }
+    marked_state().is_valid()
 }
 
 pub unsafe fn server_create_socket(flags: client_flag, cause: *mut *mut u8) -> c_int {

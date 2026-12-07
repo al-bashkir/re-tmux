@@ -2074,7 +2074,7 @@ fn pane_base_index(w: WindowId) -> u32 {
 }
 
 /// The ID of the window of a pane.
-fn pane_window_id(wp: PaneId) -> Option<WindowId> {
+pub fn pane_window_id(wp: PaneId) -> Option<WindowId> {
     with_state(|st| st.panes.with_any(wp, |p| p.window_id)).flatten()
 }
 
