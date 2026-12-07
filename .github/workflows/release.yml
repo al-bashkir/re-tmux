@@ -30,6 +30,7 @@ jobs:
     needs: check
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false # a failed platform does not hide the result of the others
       matrix:
         include:
           - { os: ubuntu-latest, target: x86_64-linux }
@@ -40,7 +41,7 @@ jobs:
         if: startsWith(matrix.os, 'ubuntu')
         run: |
           sudo apt-get update
-          sudo apt-get install -y libncurses-dev libevent-dev
+          sudo apt-get install -y libncurses-dev libevent-dev pkg-config # build.rs: libdir of libevent
       - name: Install system dependencies (macOS)
         if: matrix.os == 'macos-latest'
         run: |
