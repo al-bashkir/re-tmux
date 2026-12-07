@@ -11,11 +11,12 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fmt;
+use std::rc::Rc;
 
 use crate::cfg_::cfg_add_cause_bytes;
-use crate::xmalloc::xcalloc1;
 use crate::*;
 
 // #define cmdq_get_callback(cb, data) cmdq_get_callback1(#cb, cb, data)
@@ -69,7 +70,7 @@ pub struct cmdq_item {
 
     flags: i32,
 
-    state: *mut cmdq_state,
+    state: Rc<cmdq_state>,
     source: cmd_find_state,
     target: cmd_find_state,
 
@@ -82,7 +83,13 @@ pub struct cmdq_item {
 
 impl cmdq_item {
     /// The item before it is in a queue.
-    fn new(id: CmdqItemId, name: &'static str, type_: cmdq_type, group: u32) -> Self {
+    fn new(
+        id: CmdqItemId,
+        name: &'static str,
+        type_: cmdq_type,
+        group: u32,
+        state: Rc<cmdq_state>,
+    ) -> Self {
         Self {
             client_ref: None,
             id,
@@ -96,7 +103,7 @@ impl cmdq_item {
             number: 0,
             time: 0,
             flags: 0,
-            state: null_mut(),
+            state,
             source: cmd_find_state::EMPTY,
             target: cmd_find_state::EMPTY,
             cmdlist: null_mut(),
@@ -148,17 +155,6 @@ pub fn cmdq_item_ptr(id: CmdqItemId) -> *mut cmdq_item {
 pub unsafe fn cmdq_item_id_of(item: *const cmdq_item) -> CmdqItemId {
     // SAFETY: the caller gives a valid item.
     unsafe { (*item).id }
-}
-
-#[repr(C)]
-pub struct cmdq_state {
-    pub references: i32,
-    pub flags: cmdq_state_flags,
-
-    pub formats: *mut format_tree,
-
-    pub event: key_event,
-    pub current: cmd_find_state,
 }
 
 /// The items of a queue in the order they run, and the item that runs now.
@@ -249,8 +245,10 @@ pub unsafe fn cmdq_get_target_client(item: *mut cmdq_item) -> *mut client {
     unsafe { (*item).target_client.map_or(null_mut(), client_ptr_any) }
 }
 
+/// The state of an item as a pointer (adapter for the callers that pass it on, for example to
+/// `cmdq_copy_state`). The item holds the reference.
 pub unsafe fn cmdq_get_state(item: *mut cmdq_item) -> *mut cmdq_state {
-    unsafe { (*item).state }
+    unsafe { Rc::as_ptr(&(*item).state).cast_mut() }
 }
 
 pub unsafe fn cmdq_get_target(item: *mut cmdq_item) -> *mut cmd_find_state {
@@ -261,78 +259,154 @@ pub unsafe fn cmdq_get_source(item: *mut cmdq_item) -> *mut cmd_find_state {
     unsafe { &raw mut (*item).source }
 }
 
+/// The key event of the state of an item, as a pointer (adapter for the old callers). The
+/// items of a group share the state, so a write is seen by all of them, as in C.
 pub unsafe fn cmdq_get_event(item: *mut cmdq_item) -> *mut key_event {
-    unsafe { &raw mut (*(*item).state).event }
+    let state: &cmdq_state = unsafe { &(*item).state };
+    state.event.as_ptr()
 }
 
+/// The current state of the state of an item, as a pointer (adapter for the old callers). The
+/// items of a group share the state, so a command that sets it changes it for the later
+/// commands of the group, as in C.
 pub unsafe fn cmdq_get_current(item: *mut cmdq_item) -> *mut cmd_find_state {
-    unsafe { &raw mut (*(*item).state).current }
+    let state: &cmdq_state = unsafe { &(*item).state };
+    state.current.as_ptr()
 }
 
 pub unsafe fn cmdq_get_flags(item: *const cmdq_item) -> cmdq_state_flags {
-    unsafe { (*(*item).state).flags }
+    unsafe { (*Rc::as_ptr(&(*item).state)).flags }
 }
 
+/// The state that the commands of a queue share: the flags, the key that made them, the target
+/// that they take as the current one, and the formats that they add to what they expand. The
+/// state is built as a value, then shared as an `Rc` (an item holds one reference). As in C, the
+/// items of a group share one state: a command that sets `current` (select-window, new-window,
+/// and so on) changes it for the later commands, so `current` and `event` are cells. The formats
+/// are added before the state is shared (`cfg_` and the hooks make a new state for them).
+pub struct cmdq_state {
+    pub flags: cmdq_state_flags,
+
+    /// The formats are freed with the state.
+    formats: Option<FormatTree>,
+
+    /// A copy of the key event: it does not own the client reference or the bytes of it (as C).
+    pub event: Cell<key_event>,
+    pub current: Cell<cmd_find_state>,
+}
+
+impl cmdq_state {
+    /// A state with a copy of the event (or no key), and a copy of the objects of `current` if
+    /// it is a valid state (else the state with no object).
+    pub fn new(
+        current: Option<&cmd_find_state>,
+        event: Option<&key_event>,
+        flags: cmdq_state_flags,
+    ) -> Self {
+        let event = event.copied().unwrap_or(key_event {
+            client: null_mut(),
+            key: KEYC_NONE,
+            m: mouse_event::default(),
+            buf: null_mut(),
+            len: 0,
+        });
+        let current = match current {
+            Some(current) if current.is_valid() => {
+                let mut state = cmd_find_state::EMPTY;
+                state.copy_from(current);
+                state
+            }
+            _ => cmd_find_state {
+                idx: -1,
+                ..cmd_find_state::default()
+            },
+        };
+        Self {
+            flags,
+            formats: None,
+            event: Cell::new(event),
+            current: Cell::new(current),
+        }
+    }
+
+    /// A new state with the flags and the event of this one, and `current` (or the current
+    /// state of this one) as the current state.
+    pub fn copy(&self, current: Option<&cmd_find_state>) -> Self {
+        let own = self.current.get();
+        Self::new(
+            Some(current.unwrap_or(&own)),
+            Some(&self.event.get()),
+            self.flags,
+        )
+    }
+
+    /// Add a format for the commands to expand.
+    pub fn add_format(&mut self, key: &str, value: impl std::fmt::Display) {
+        self.formats_mut().add(key, value);
+    }
+
+    /// Add the formats of a tree that old code holds (adapter for the hooks).
+    ///
+    /// # Safety
+    /// `ft` points to a valid format tree.
+    pub unsafe fn add_formats_ptr(&mut self, ft: *mut format_tree) {
+        // SAFETY: as the caller says.
+        unsafe { self.formats_mut().merge_ptr(ft) };
+    }
+
+    fn formats_mut(&mut self) -> &mut FormatTree {
+        self.formats
+            .get_or_insert_with(|| FormatTree::new(None, None, FORMAT_NONE, format_flags::empty()))
+    }
+}
+
+/// Make a state and give its first reference as a pointer (adapter for the callers that hold
+/// `*mut cmdq_state`). `current` and `event` are null or valid. The pointer is given back with
+/// `cmdq_free_state`.
 pub unsafe fn cmdq_new_state(
     current: *const cmd_find_state,
     event: *const key_event,
     flags: cmdq_state_flags,
 ) -> *mut cmdq_state {
-    unsafe {
-        let state: *mut cmdq_state = xcalloc1::<cmdq_state>();
-        (*state).references = 1;
-        (*state).flags = flags;
-
-        if !event.is_null() {
-            memcpy__(&raw mut (*state).event, event);
-        } else {
-            (*state).event.key = KEYC_NONE;
-        }
-        if !current.is_null() && cmd_find_valid_state(current) {
-            cmd_find_copy_state(&raw mut (*state).current, current);
-        } else {
-            cmd_find_clear_state(&raw mut (*state).current, cmd_find_flags::empty());
-        }
-
-        state
-    }
+    // SAFETY: as the caller says.
+    let state = unsafe { cmdq_state::new(current.as_ref(), event.as_ref(), flags) };
+    Rc::into_raw(Rc::new(state)).cast_mut()
 }
 
-pub unsafe fn cmdq_link_state(state: *mut cmdq_state) -> *mut cmdq_state {
-    unsafe {
-        (*state).references += 1;
-    }
-    state
-}
-
+/// A new state from the state of an item (see `cmdq_state::copy`).
+///
+/// # Safety
+/// `state` is a pointer that holds a reference, and `current` is null or valid.
 pub unsafe fn cmdq_copy_state(
     state: *mut cmdq_state,
     current: *mut cmd_find_state,
 ) -> *mut cmdq_state {
-    unsafe {
-        if !current.is_null() {
-            return cmdq_new_state(current, &raw mut (*state).event, (*state).flags);
-        }
-
-        cmdq_new_state(
-            &raw mut (*state).current,
-            &raw mut (*state).event,
-            (*state).flags,
-        )
-    }
+    // SAFETY: as the caller says.
+    let copy = unsafe { (*state).copy(current.as_ref()) };
+    Rc::into_raw(Rc::new(copy)).cast_mut()
 }
 
+/// Give a reference of a state back. The last one frees the state and its formats.
+///
+/// # Safety
+/// `state` is a pointer that holds a reference, and the caller does not use it after the call.
 pub unsafe fn cmdq_free_state(state: *mut cmdq_state) {
-    unsafe {
-        (*state).references -= 1;
-        if (*state).references != 0 {
-            return;
-        }
+    // SAFETY: as the caller says.
+    drop(unsafe { Rc::from_raw(state.cast_const()) });
+}
 
-        if !(*state).formats.is_null() {
-            format_free((*state).formats);
-        }
-        free_(state);
+/// The state of a pointer that holds one reference, if nobody else holds a reference of it: the
+/// callers that add formats do it before the state goes into a queue.
+///
+/// # Safety
+/// `state` is a pointer that holds a reference.
+unsafe fn cmdq_state_unshared<'a>(state: *mut cmdq_state) -> Option<&'a mut cmdq_state> {
+    // SAFETY: as the caller says. The `ManuallyDrop` keeps the reference of the caller, and the
+    // borrow is not used after the caller drops it.
+    unsafe {
+        let mut rc = std::mem::ManuallyDrop::new(Rc::from_raw(state.cast_const()));
+        let state = Rc::get_mut(&mut rc).map(std::ptr::from_mut);
+        state.map(|state| &mut *state)
     }
 }
 
@@ -343,28 +417,41 @@ macro_rules! cmdq_add_format {
 }
 pub(crate) use cmdq_add_format;
 
+/// Add a format to a state that nobody else holds a reference of (adapter for the callers that
+/// hold `*mut cmdq_state`). The state is shared after the callers add their formats, and a
+/// shared state does not change.
+///
+/// # Safety
+/// `state` is a pointer that holds a reference, and `key` is a C string.
 pub unsafe fn cmdq_add_format_(state: *mut cmdq_state, key: *const u8, args: std::fmt::Arguments) {
+    // SAFETY: as the caller says.
     unsafe {
-        let value = args.to_string();
-
-        if (*state).formats.is_null() {
-            (*state).formats =
-                format_create(null_mut(), null_mut(), FORMAT_NONE, format_flags::empty());
+        match cmdq_state_unshared(state) {
+            Some(state) => state.add_format(&cstr_to_str(key), args),
+            None => debug_assert!(false, "cmdq_add_format: the state is shared"),
         }
-        format_add!((*state).formats, &cstr_to_str(key), "{}", value);
     }
 }
 
+/// Add the formats of a tree to a state that nobody else holds a reference of (see
+/// `cmdq_add_format_`).
+///
+/// # Safety
+/// `state` is a pointer that holds a reference, and `ft` points to a valid format tree.
 pub unsafe fn cmdq_add_formats(state: *mut cmdq_state, ft: *mut format_tree) {
+    // SAFETY: as the caller says.
     unsafe {
-        if (*state).formats.is_null() {
-            (*state).formats =
-                format_create(null_mut(), null_mut(), FORMAT_NONE, format_flags::empty());
+        match cmdq_state_unshared(state) {
+            Some(state) => state.add_formats_ptr(ft),
+            None => debug_assert!(false, "cmdq_add_formats: the state is shared"),
         }
-        format_merge((*state).formats, ft);
     }
 }
 
+/// Add the name of the command of an item and the formats of its state to a format tree.
+///
+/// # Safety
+/// `item` is a valid item, and `ft` points to a valid format tree.
 pub unsafe fn cmdq_merge_formats(item: *mut cmdq_item, ft: *mut format_tree) {
     unsafe {
         if !(*item).cmd.is_null() {
@@ -372,8 +459,8 @@ pub unsafe fn cmdq_merge_formats(item: *mut cmdq_item, ft: *mut format_tree) {
             format_add!(ft, "command", "{}", entry.name);
         }
 
-        if !(*(*item).state).formats.is_null() {
-            format_merge(ft, (*(*item).state).formats);
+        if let Some(formats) = &(*Rc::as_ptr(&(*item).state)).formats {
+            formats.merge_into_ptr(ft);
         }
     }
 }
@@ -496,10 +583,7 @@ pub unsafe fn cmdq_insert_hook_(
         let cmd = (*item).cmd;
         let args = cmd_get_args(cmd);
 
-        if (*(*item).state)
-            .flags
-            .intersects(cmdq_state_flags::CMDQ_STATE_NOHOOKS)
-        {
+        if cmdq_get_flags(item).intersects(cmdq_state_flags::CMDQ_STATE_NOHOOKS) {
             return;
         }
 
@@ -576,13 +660,13 @@ pub fn cmdq_remove_id(id: CmdqItemId) {
 
     // The scopes are over: the drop of a client reference can free a client at the loop.
     drop(item.client_ref.take());
-    // SAFETY: the item holds a reference of its list, and of its state.
+    // SAFETY: the item holds a reference of its list.
     unsafe {
         if !item.cmdlist.is_null() {
             cmd_list_free(item.cmdlist);
         }
-        cmdq_free_state(item.state);
     }
+    // The item drops its reference of the state here.
 }
 
 /// Remove the items after an item that are in its group, in the order of the queue.
@@ -614,23 +698,22 @@ pub unsafe fn cmdq_empty_command(_item: *mut cmdq_item, _data: *mut c_void) -> c
     cmd_retval::CMD_RETURN_NORMAL
 }
 
-pub unsafe fn cmdq_get_command(
-    cmdlist: *mut cmd_list,
-    mut state: *mut cmdq_state,
-) -> *mut cmdq_item {
+pub unsafe fn cmdq_get_command(cmdlist: *mut cmd_list, state: *mut cmdq_state) -> *mut cmdq_item {
     unsafe {
         let mut first: *mut cmdq_item = null_mut();
         let mut last: *mut cmdq_item = null_mut();
-        let mut created = false;
 
         if (*cmdlist).cmds.is_empty() {
             return cmdq_get_callback!(cmdq_empty_command, null_mut()).as_ptr();
         }
 
-        if state.is_null() {
-            state = cmdq_new_state(null_mut(), null_mut(), cmdq_state_flags::empty());
-            created = true;
-        }
+        // The items share the state that the caller holds a reference of, or a new one.
+        let state: Rc<cmdq_state> = if state.is_null() {
+            Rc::new(cmdq_state::new(None, None, cmdq_state_flags::empty()))
+        } else {
+            Rc::increment_strong_count(state.cast_const());
+            Rc::from_raw(state.cast_const())
+        };
 
         // The items point into the commands of the list, which stay where they are while an item
         // holds a reference of the list.
@@ -638,9 +721,13 @@ pub unsafe fn cmdq_get_command(
             let cmd = std::ptr::from_ref(cmd).cast_mut();
             let entry = cmd_get_entry(cmd);
 
-            let item =
-                cmdq_new_item(entry.name, cmdq_type::CMDQ_COMMAND, cmd_get_group(cmd)).as_ptr();
-            (*item).state = cmdq_link_state(state);
+            let item = cmdq_new_item(
+                entry.name,
+                cmdq_type::CMDQ_COMMAND,
+                cmd_get_group(cmd),
+                Rc::clone(&state),
+            )
+            .as_ptr();
 
             (*item).cmdlist = cmdlist;
             (*item).cmd = cmd;
@@ -654,10 +741,6 @@ pub unsafe fn cmdq_get_command(
                 (*last).next = Some((*item).id);
             }
             last = item;
-        }
-
-        if created {
-            cmdq_free_state(state);
         }
         first
     }
@@ -687,7 +770,7 @@ pub unsafe fn cmdq_find_flag(
 pub unsafe fn cmdq_add_message(item: *mut cmdq_item) {
     unsafe {
         let c = cmdq_get_client(item);
-        let state = (*item).state;
+        let state = &(*item).state;
         let user;
 
         let tmp = (*(*item).cmd).print();
@@ -703,8 +786,9 @@ pub unsafe fn cmdq_add_message(item: *mut cmdq_item) {
             } else {
                 user = xstrdup(c!("")).as_ptr();
             }
-            if !(*c).session.is_null() && (*state).event.key != KEYC_NONE {
-                let key = key_string_lookup_key((*state).event.key, 0);
+            let event_key = (*state.event.as_ptr()).key;
+            if !(*c).session.is_null() && event_key != KEYC_NONE {
+                let key = key_string_lookup_key(event_key, 0);
                 server_add_message!(
                     "{}{} key {}: {}",
                     _s((*c).name),
@@ -727,7 +811,6 @@ pub unsafe fn cmdq_fire_command(item: *mut cmdq_item) -> cmd_retval {
 
     unsafe {
         let name = QueueName((*item).client);
-        let state = (*item).state;
         let cmd = (*item).cmd;
         let args = cmd_get_args(cmd);
         let entry = cmd_get_entry(cmd);
@@ -753,9 +836,7 @@ pub unsafe fn cmdq_fire_command(item: *mut cmdq_item) -> cmd_retval {
                 log_debug!("{} {}: ({}) {}", __func__, name, (*item).group, _b(&tmp));
             }
 
-            flags = (*state)
-                .flags
-                .intersects(cmdq_state_flags::CMDQ_STATE_CONTROL);
+            flags = cmdq_get_flags(item).intersects(cmdq_state_flags::CMDQ_STATE_CONTROL);
             cmdq_guard(item, c!("begin"), flags);
 
             if (*item).client.is_none() {
@@ -801,8 +882,8 @@ pub unsafe fn cmdq_fire_command(item: *mut cmdq_item) -> cmd_retval {
             if entry.flags.intersects(cmd_flag::CMD_AFTERHOOK) {
                 fsp = if cmd_find_valid_state(&raw mut (*item).target) {
                     &raw mut (*item).target
-                } else if cmd_find_valid_state(&raw mut (*(*item).state).current) {
-                    &raw mut (*(*item).state).current
+                } else if cmd_find_valid_state(cmdq_get_current(item)) {
+                    cmdq_get_current(item)
                 } else if cmd_find_from_client(
                     &raw mut fs,
                     cmdq_get_client(item),
@@ -822,8 +903,8 @@ pub unsafe fn cmdq_fire_command(item: *mut cmdq_item) -> cmd_retval {
             fsp = null_mut();
             if cmd_find_valid_state(&raw mut (*item).target) {
                 fsp = &raw mut (*item).target;
-            } else if cmd_find_valid_state(&raw mut (*(*item).state).current) {
-                fsp = &raw mut (*(*item).state).current;
+            } else if cmd_find_valid_state(cmdq_get_current(item)) {
+                fsp = cmdq_get_current(item);
             } else if cmd_find_from_client(
                 &raw mut fs,
                 cmdq_get_client(item),
@@ -852,9 +933,14 @@ pub unsafe fn cmdq_fire_command(item: *mut cmdq_item) -> cmd_retval {
 
 /// Make an item in the slab that is not in a queue yet. The caller sets its state, command and
 /// callback.
-fn cmdq_new_item(name: &'static str, type_: cmdq_type, group: u32) -> NonNull<cmdq_item> {
+fn cmdq_new_item(
+    name: &'static str,
+    type_: cmdq_type,
+    group: u32,
+    state: Rc<cmdq_state>,
+) -> NonNull<cmdq_item> {
     let id = with_state(|st| st.cmdq_items.reserve());
-    let item = Box::new(cmdq_item::new(id, name, type_, group));
+    let item = Box::new(cmdq_item::new(id, name, type_, group, state));
     with_state(|st| st.cmdq_items.insert(id, item))
 }
 
@@ -863,11 +949,11 @@ pub unsafe fn cmdq_get_callback1(
     cb: cmdq_cb,
     data: *mut u8,
 ) -> NonNull<cmdq_item> {
-    let item = cmdq_new_item(name, cmdq_type::CMDQ_CALLBACK, 0);
+    let state = Rc::new(cmdq_state::new(None, None, cmdq_state_flags::empty()));
+    let item = cmdq_new_item(name, cmdq_type::CMDQ_CALLBACK, 0, state);
 
     unsafe {
         let item = item.as_ptr();
-        (*item).state = cmdq_new_state(null_mut(), null_mut(), cmdq_state_flags::empty());
 
         (*item).cb = cb;
         (*item).data = data as _;
@@ -1256,5 +1342,44 @@ mod tests {
         }
         assert_eq!(cmdq_next_in(None), 4);
         assert_eq!(ran(), [u32::MAX as usize, 0, 1, 2]);
+    }
+
+    /// A state with no event has no key and no object. A copy keeps the flags and the event, and
+    /// the item of a pointer API holds one reference that the last free gives back.
+    #[test]
+    fn state_copy_and_references() {
+        let flags = cmdq_state_flags::CMDQ_STATE_NOHOOKS;
+        let state = cmdq_state::new(None, None, flags);
+        assert_eq!(state.event.get().key, KEYC_NONE);
+        assert!(state.current.get().is_empty());
+
+        let copy = state.copy(None);
+        assert!(copy.flags == flags);
+        assert_eq!(copy.event.get().key, KEYC_NONE);
+
+        // The items of a group share the state: a write of one is seen by the other.
+        let shared = Rc::new(state);
+        let one = cmdq_new_item("one", cmdq_type::CMDQ_CALLBACK, 0, Rc::clone(&shared));
+        let two = cmdq_new_item("two", cmdq_type::CMDQ_CALLBACK, 0, Rc::clone(&shared));
+        // SAFETY: the items are valid, and nothing else uses the state at the same time.
+        unsafe {
+            (*cmdq_get_current(one.as_ptr())).idx = 7;
+            assert_eq!((*cmdq_get_current(two.as_ptr())).idx, 7);
+            cmdq_remove_id(cmdq_item_id_of(one.as_ptr()));
+            cmdq_remove_id(cmdq_item_id_of(two.as_ptr()));
+        }
+        assert_eq!(Rc::strong_count(&shared), 1);
+
+        // SAFETY: the pointers come from the API and each reference is given back once.
+        unsafe {
+            let raw = cmdq_new_state(null(), null(), flags);
+            let item = cmdq_get_callback1("state", Some(record), null_mut());
+            assert!(cmdq_get_flags(item.as_ptr()).is_empty());
+            let second = cmdq_copy_state(raw, null_mut());
+            assert!((*second).flags == flags);
+            cmdq_free_state(second);
+            cmdq_free_state(raw);
+            cmdq_remove_id(cmdq_item_id_of(item.as_ptr()));
+        }
     }
 }

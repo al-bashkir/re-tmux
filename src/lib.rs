@@ -1961,7 +1961,7 @@ fn MOUSE_RELEASE(b: u32) -> bool {
 
 /// Mouse input.
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct mouse_event {
     valid: bool,
     ignore: i32,
@@ -1990,8 +1990,9 @@ struct mouse_event {
     sgr_b: u32,
 }
 
-/// Key event.
+/// Key event. A copy does not own the client reference or the bytes (as in C).
 #[repr(C)]
+#[derive(Copy, Clone)]
 struct key_event {
     /// The client that handles the key, if it is not the client of the command queue item that
     /// runs the key (send-keys -K): holds a reference.

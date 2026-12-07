@@ -7128,7 +7128,6 @@ pub unsafe fn format_create_from_target(item: *mut cmdq_item) -> *mut format_tre
 /// holds raw pointers to the objects that it was made for, as the C tree does (a known gap: the
 /// code of the format tree will hold IDs, with no change of this type). A function that builds
 /// one gets IDs, so its caller needs no unsafe code for the objects.
-#[cfg_attr(not(test), expect(dead_code, reason = "no caller yet"))]
 pub struct FormatTree {
     ft: NonNull<format_tree>,
 }
