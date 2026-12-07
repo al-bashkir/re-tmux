@@ -62,8 +62,7 @@ unsafe fn cmd_bind_key_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval
         if count == 2
             && let Some(ArgsKind::Commands(cmdlist)) = (*args).value(1).map(args_value::kind)
         {
-            key_bindings_add(tablename, key, note, repeat, *cmdlist);
-            (**cmdlist).references += 1;
+            key_bindings_add(tablename, key, note, repeat, cmd_list_to_raw(cmdlist));
             return cmd_retval::CMD_RETURN_NORMAL;
         }
 

@@ -124,7 +124,7 @@ pub fn cmd_parse_print_commands(pi: &cmd_parse_input, cmdlist: &cmd_list) {
         return;
     }
 
-    let s = cmd_list_print(cmdlist, 0);
+    let s = cmdlist.print(0);
 
     unsafe {
         if let Some(file) = pi.file {
@@ -133,17 +133,16 @@ pub fn cmd_parse_print_commands(pi: &cmd_parse_input, cmdlist: &cmd_list) {
                 "{}:{}: {}",
                 file,
                 pi.line.load(atomic::Ordering::SeqCst),
-                _s(s)
+                _b(&s)
             );
         } else {
             cmdq_print!(
                 pi.item,
                 "{}: {}",
                 pi.line.load(atomic::Ordering::SeqCst),
-                _s(s)
+                _b(&s)
             );
         }
-        free_(s);
     }
 }
 
@@ -254,9 +253,8 @@ pub unsafe fn cmd_parse_log_commands(cmds: *mut cmd_parse_commands, prefix: *con
                         free_(s);
                     }
                     cmd_parse_argument_type::ParsedCommands(cmdlist) => {
-                        let s = cmd_list_print(&**cmdlist, 0);
-                        log_debug!("{} {}:{}: {}", _s(prefix), i, j, _s(s));
-                        free_(s);
+                        let s = (**cmdlist).print(0);
+                        log_debug!("{} {}:{}: {}", _s(prefix), i, j, _b(&s));
                     }
                 }
             }
@@ -281,11 +279,11 @@ pub unsafe fn cmd_parse_expand_alias<'a>(
 
         let first = tailq_first(&raw mut (*cmd).arguments);
         if first.is_null() {
-            *pr = Ok(cmd_list_new());
+            *pr = Ok(cmd_list_into_raw(cmd_list_new()));
             return true;
         }
         let cmd_parse_argument_type::String(name) = (*first).type_ else {
-            *pr = Ok(cmd_list_new());
+            *pr = Ok(cmd_list_into_raw(cmd_list_new()));
             return true;
         };
 
@@ -316,7 +314,7 @@ pub unsafe fn cmd_parse_expand_alias<'a>(
 
         let last = tailq_last(cmds);
         if last.is_null() {
-            *pr = Ok(cmd_list_new());
+            *pr = Ok(cmd_list_into_raw(cmd_list_new()));
             cmd_parse_free_commands(cmds);
             return true;
         }
@@ -367,7 +365,7 @@ pub unsafe fn cmd_parse_build_command(
                         }
                     }
                     cmd_parse_argument_type::ParsedCommands(cmdlist) => {
-                        (**cmdlist).references += 1;
+                        cmd_list_ref(*cmdlist);
                         values.push(args_value::commands(*cmdlist));
                     }
                 }
@@ -381,9 +379,9 @@ pub unsafe fn cmd_parse_build_command(
                 pi.flags.load(),
             ) {
                 Ok(add) => {
-                    let cmdlist = cmd_list_new();
-                    *pr = Ok(cmdlist);
-                    cmd_list_append(cmdlist, add);
+                    let mut cmdlist = cmd_list_new();
+                    cmdlist.append(add);
+                    *pr = Ok(cmd_list_into_raw(cmdlist));
                 }
                 Err(cause) => {
                     *pr = Err(cmd_parse_get_error(
@@ -407,13 +405,13 @@ pub unsafe fn cmd_parse_build_commands(
 ) {
     unsafe {
         let mut line = u32::MAX;
-        let mut current: *mut cmd_list = null_mut();
+        let mut current: Option<cmd_list> = None;
 
         *pr = Err(null_mut());
 
         // Check for an empty list.
         if tailq_empty(cmds) {
-            *pr = Ok(cmd_list_new());
+            *pr = Ok(cmd_list_into_raw(cmd_list_new()));
             return;
         }
         cmd_parse_log_commands(cmds, c!("cmd_parse_build_commands"));
@@ -422,51 +420,38 @@ pub unsafe fn cmd_parse_build_commands(
         // for each line (unless the flag is set) so they get a new group (so
         // the queue knows which ones to remove if a command fails when
         // executed).
-        let result = cmd_list_new();
+        let mut result = cmd_list_new();
         for cmd in tailq_foreach(cmds).map(NonNull::as_ptr) {
             if !pi
                 .flags
                 .intersects(cmd_parse_input_flags::CMD_PARSE_ONEGROUP)
                 && (*cmd).line != line
             {
-                if !current.is_null() {
-                    cmd_parse_print_commands(pi, &*current);
-                    cmd_list_move(result, current);
-                    cmd_list_free(current);
+                if let Some(mut current) = current.take() {
+                    cmd_parse_print_commands(pi, &current);
+                    result.move_from(&mut current);
                 }
-                current = cmd_list_new();
+                current = Some(cmd_list_new());
             }
-            if current.is_null() {
-                current = cmd_list_new();
-            }
+            let current = current.get_or_insert_with(cmd_list_new);
             line = (*cmd).line;
             pi.line.store((*cmd).line, atomic::Ordering::SeqCst);
 
             cmd_parse_build_command(cmd, pi, pr);
             match *pr {
-                Err(_err) => {
-                    cmd_list_free(result);
-                    cmd_list_free(current);
-                    return;
-                }
-                Ok(cmdlist) => {
-                    cmd_list_append_all(current, cmdlist);
-                    cmd_list_free(cmdlist);
-                }
+                Err(_err) => return,
+                Ok(cmdlist) => current.append_all(&mut cmd_list_take(cmdlist)),
             }
         }
 
-        if !current.is_null() {
-            cmd_parse_print_commands(pi, &*current);
-            cmd_list_move(result, current);
-            cmd_list_free(current);
+        if let Some(mut current) = current {
+            cmd_parse_print_commands(pi, &current);
+            result.move_from(&mut current);
         }
 
-        let s = cmd_list_print(result, 0);
-        log_debug!("cmd_parse_build_commands: {}", _s(s));
-        free_(s);
+        log_debug!("cmd_parse_build_commands: {}", _b(&result.print(0)));
 
-        *pr = Ok(result);
+        *pr = Ok(cmd_list_into_raw(result));
     }
 }
 
@@ -547,7 +532,7 @@ pub unsafe fn cmd_parse_from_buffer(buf: &[u8], pi: Option<&cmd_parse_input>) ->
         let pi = pi.unwrap_or(&input);
 
         if buf.is_empty() {
-            return Ok(cmd_list_new());
+            return Ok(cmd_list_into_raw(cmd_list_new()));
         }
 
         let cmds = match cmd_parse_do_buffer(buf, pi) {
@@ -602,8 +587,7 @@ pub unsafe fn cmd_parse_from_arguments(
                 }
             } else if let ArgsKind::Commands(cmdlist) = value.kind() {
                 let arg = xcalloc1::<cmd_parse_argument>() as *mut cmd_parse_argument;
-                (**cmdlist).references += 1;
-                (*arg).type_ = cmd_parse_argument_type::ParsedCommands(*cmdlist);
+                (*arg).type_ = cmd_parse_argument_type::ParsedCommands(cmd_list_to_raw(cmdlist));
                 tailq_insert_tail(&raw mut (*cmd).arguments, arg);
             } else {
                 fatalx("unknown argument type");

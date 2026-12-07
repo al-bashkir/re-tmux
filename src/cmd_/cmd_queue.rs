@@ -464,8 +464,7 @@ pub unsafe fn cmdq_get_command(
         let mut last: *mut cmdq_item = null_mut();
         let mut created = false;
 
-        let mut cmd = cmd_list_first(cmdlist);
-        if cmd.is_null() {
+        if (*cmdlist).cmds.is_empty() {
             return cmdq_get_callback!(cmdq_empty_command, null_mut()).as_ptr();
         }
 
@@ -474,7 +473,10 @@ pub unsafe fn cmdq_get_command(
             created = true;
         }
 
-        while !cmd.is_null() {
+        // The items point into the commands of the list, which stay where they are while an item
+        // holds a reference of the list.
+        for cmd in &(*cmdlist).cmds {
+            let cmd = std::ptr::from_ref(cmd).cast_mut();
             let entry = cmd_get_entry(cmd);
 
             let item = xcalloc1::<cmdq_item>() as *mut cmdq_item;
@@ -487,7 +489,7 @@ pub unsafe fn cmdq_get_command(
             (*item).cmdlist = cmdlist;
             (*item).cmd = cmd;
 
-            (*cmdlist).references += 1;
+            cmd_list_ref(cmdlist);
             // log_debug_!("cmdq_get_command: {} group {}", PercentS((*item).name), (*item).group,);
 
             if first.is_null() {
@@ -497,8 +499,6 @@ pub unsafe fn cmdq_get_command(
                 (*last).next = item;
             }
             last = item;
-
-            cmd = cmd_list_next(cmd);
         }
 
         if created {

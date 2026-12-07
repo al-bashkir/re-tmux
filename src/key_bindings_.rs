@@ -505,17 +505,14 @@ pub unsafe fn key_bindings_add(
     key_bindings_put(table, false, bd);
 
     // SAFETY: the caller gives a valid command list.
-    let s = unsafe { cmd_list_print(&*cmdlist, 0) };
+    let s = unsafe { (*cmdlist).print(0) };
     log_debug!(
         "{}: {:#x} {} = {}",
         "key_bindings_add",
         key,
         _b(&key_string_lookup_key(key, 1)),
-        // SAFETY: `s` is a NUL-terminated string from `cmd_list_print`.
-        unsafe { _s(s) },
+        _b(&s),
     );
-    // SAFETY: `s` is from `cmd_list_print` and is not used again.
-    unsafe { free_(s) };
 }
 
 /// Remove a binding. A table with no binding and no default binding is taken out of the index
@@ -579,7 +576,7 @@ pub unsafe fn key_bindings_reset(name: *const u8, key: key_code) {
 
         cmd_list_free((*bd).cmdlist);
         (*bd).cmdlist = (*dd).cmdlist;
-        (*(*bd).cmdlist).references += 1;
+        cmd_list_ref((*bd).cmdlist);
 
         free_((*bd).note);
         if !(*dd).note.is_null() {
@@ -634,7 +631,7 @@ unsafe fn key_bindings_init_done(_item: *mut cmdq_item, _data: *mut c_void) -> c
                 } else {
                     xstrdup((*bd).note).as_ptr()
                 };
-                (*(*bd).cmdlist).references += 1;
+                cmd_list_ref((*bd).cmdlist);
                 Box::new(key_binding {
                     key: (*bd).key,
                     cmdlist: (*bd).cmdlist,
@@ -1094,7 +1091,7 @@ mod tests {
     }
 
     fn bind_with(name: &CStr, key: key_code, note: *const u8, repeat: bool) -> *mut cmd_list {
-        let cmdlist: *mut cmd_list = cmd_list_new();
+        let cmdlist: *mut cmd_list = cmd_list_into_raw(cmd_list_new());
         // SAFETY: the name is a C string, and the list is a new one that the binding owns.
         unsafe { key_bindings_add(name.as_ptr().cast(), key, note, repeat, cmdlist) };
         cmdlist
@@ -1106,9 +1103,9 @@ mod tests {
         list.into_iter().map(|bd| unsafe { (*bd).key }).collect()
     }
 
-    fn references_of(cmdlist: *mut cmd_list) -> i32 {
+    fn references_of(cmdlist: *mut cmd_list) -> usize {
         // SAFETY: the command lists of the tests are live.
-        unsafe { (*cmdlist).references }
+        unsafe { cmd_list_references(cmdlist) }
     }
 
     #[test]
@@ -1380,7 +1377,7 @@ mod tests {
         bind(c"x", 98);
         // The list has another reference, so it is not freed with the binding.
         // SAFETY: the list is live.
-        unsafe { (*a).references += 1 };
+        unsafe { cmd_list_ref(a) };
         assert_eq!(references_of(a), 2);
         // SAFETY: a NUL-terminated string.
         unsafe { key_bindings_remove_table(c"x".as_ptr().cast()) };

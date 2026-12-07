@@ -140,8 +140,7 @@ unsafe fn cmd_list_keys_format_add_key_binding(
             &*(*bd).cmdlist,
             CMD_LIST_PRINT_ESCAPED | CMD_LIST_PRINT_NO_GROUPS,
         );
-        format_add!(ft, "key_command", "{}", _s(s));
-        free_(s);
+        format_add!(ft, "key_command", "{}", _b(&s));
     }
 }
 

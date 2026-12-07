@@ -13,7 +13,7 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #![deny(clippy::undocumented_unsafe_blocks)]
 
-use std::{cell::OnceCell, collections::BTreeMap};
+use std::{cell::OnceCell, collections::BTreeMap, rc::Rc};
 
 use crate::*;
 
@@ -23,8 +23,8 @@ const ARGS_ENTRY_OPTIONAL_VALUE: c_int = 1;
 pub enum ArgsKind {
     None,
     String(CString),
-    /// One reference of the list (the list is a raw pointer until `cmd_list` is rewritten).
-    Commands(*mut cmd_list),
+    /// One reference of the list.
+    Commands(Rc<cmd_list>),
 }
 
 /// An argument value: a string or a list of commands.
@@ -43,15 +43,6 @@ impl Default for args_value {
     }
 }
 
-impl Drop for args_value {
-    fn drop(&mut self) {
-        if let ArgsKind::Commands(cmdlist) = self.kind {
-            // SAFETY: the value owns one reference of the list (see `commands`).
-            unsafe { cmd_list_free(cmdlist) };
-        }
-    }
-}
-
 impl args_value {
     /// A string value. A C string ends at the first NUL, so does the value.
     pub fn string(s: &[u8]) -> Self {
@@ -62,16 +53,24 @@ impl args_value {
         }
     }
 
-    /// A value of commands. The value takes over one reference of the list.
-    ///
-    /// # Safety
-    ///
-    /// `cmdlist` is a live list and the caller owns a reference of it.
-    pub unsafe fn commands(cmdlist: *mut cmd_list) -> Self {
+    /// A value of commands (one reference of the list).
+    pub fn from_commands(cmdlist: Rc<cmd_list>) -> Self {
         Self {
             kind: ArgsKind::Commands(cmdlist),
             cached: OnceCell::new(),
         }
+    }
+
+    /// A value of commands. The value takes over one reference of the list (adapter for the
+    /// callers that hold `*mut cmd_list`).
+    ///
+    /// # Safety
+    ///
+    /// `cmdlist` is a live list from `cmd_list_into_raw` or `cmd_list_to_raw`, and the caller owns
+    /// a reference of it.
+    pub unsafe fn commands(cmdlist: *mut cmd_list) -> Self {
+        // SAFETY: the caller owns a reference of the live list.
+        Self::from_commands(unsafe { Rc::from_raw(cmdlist.cast_const()) })
     }
 
     pub fn kind(&self) -> &ArgsKind {
@@ -101,14 +100,8 @@ impl args_value {
             ArgsKind::None => c"",
             ArgsKind::String(s) => s,
             ArgsKind::Commands(cmdlist) => self.cached.get_or_init(|| {
-                // SAFETY: the value owns a reference, so the list is live; the text is a C string
-                // from cmd_list_print that is freed after the copy.
-                unsafe {
-                    let s = cmd_list_print(&**cmdlist, 0);
-                    let out = CStr::from_ptr(s.cast()).to_owned();
-                    free_(s);
-                    out
-                }
+                // The text of the list has no NUL, as its commands are printed from C strings.
+                CString::new(cmdlist.print(0)).unwrap_or_default()
             }),
         }
     }
@@ -121,14 +114,7 @@ impl args_value {
                 kind: ArgsKind::String(s.clone()),
                 cached: OnceCell::new(),
             },
-            ArgsKind::Commands(cmdlist) => {
-                // SAFETY: the value owns a reference, so the list is live.
-                unsafe { (**cmdlist).references += 1 };
-                Self {
-                    kind: ArgsKind::Commands(*cmdlist),
-                    cached: OnceCell::new(),
-                }
-            }
+            ArgsKind::Commands(cmdlist) => Self::from_commands(Rc::clone(cmdlist)),
         }
     }
 
@@ -477,7 +463,7 @@ unsafe fn args_copy_copy_value(from: &args_value, argc: i32, argv: *mut *mut u8)
                 value
             }
             ArgsKind::Commands(cmdlist) => {
-                args_value::commands(cmd_list_copy(&**cmdlist, argc, argv))
+                args_value::from_commands(Rc::new(cmd_list_copy(cmdlist, argc, argv)))
             }
         }
     }
@@ -628,12 +614,6 @@ impl args {
     }
 }
 
-/// The text of the arguments as a C string (adapter for `cmd_print`).
-pub unsafe fn args_print(args: *mut args) -> *mut u8 {
-    // SAFETY: the caller gives a valid `args` pointer.
-    unsafe { xstrdup_bytes(&(*args).print()).as_ptr() }
-}
-
 /// Escape an argument. A C string ends at the first NUL, and so does the argument.
 pub fn args_escape_bytes(s: &[u8]) -> Vec<u8> {
     let s = &s[..s.iter().position(|&b| b == 0).unwrap_or(s.len())];
@@ -716,8 +696,7 @@ pub unsafe fn args_make_commands_prepare<'a>(
 
         let cmd = if let Some(value) = (*args).value(idx) {
             if let ArgsKind::Commands(cmdlist) = value.kind() {
-                (*state).cmdlist = *cmdlist;
-                (*(*state).cmdlist).references += 1;
+                (*state).cmdlist = cmd_list_to_raw(cmdlist);
                 return state;
             }
             value.string_ptr()
@@ -765,10 +744,10 @@ pub unsafe fn args_make_commands(
     unsafe {
         if !(*state).cmdlist.is_null() {
             if argc == 0 {
-                (*(*state).cmdlist).references += 1;
+                cmd_list_ref((*state).cmdlist);
                 return (*state).cmdlist;
             }
-            return cmd_list_copy(&*(*state).cmdlist, argc, argv);
+            return cmd_list_into_raw(cmd_list_copy(&*(*state).cmdlist, argc, argv));
         }
 
         let mut cmd = xstrdup((*state).cmd).as_ptr();
@@ -827,11 +806,10 @@ pub unsafe fn args_make_commands_get_command(state: *mut args_command_state) -> 
     // SAFETY: the caller gives a state from `args_make_commands_prepare`.
     unsafe {
         if !(*state).cmdlist.is_null() {
-            let first = cmd_list_first((*state).cmdlist);
-            if first.is_null() {
+            let Some(first) = (*(*state).cmdlist).cmds.first() else {
                 return xstrdup_(c"").as_ptr();
-            }
-            return xstrdup__(cmd_get_entry(first).name);
+            };
+            return xstrdup__(first.entry.name);
         }
         let n = libc::strcspn((*state).cmd, c!(" ,"));
         format_nul!("{1:0$}", n, _s((*state).cmd))

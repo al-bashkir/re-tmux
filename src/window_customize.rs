@@ -454,8 +454,8 @@ unsafe fn window_customize_key_is_changed(kt: *mut key_table, bd: *mut key_bindi
             return true;
         }
 
-        let cmd = cmd_list_print(&*(*bd).cmdlist, 0);
-        let default_cmd = cmd_list_print(&*(*default_bd).cmdlist, 0);
+        let cmd = cmd_list_print_c(&*(*bd).cmdlist, 0);
+        let default_cmd = cmd_list_print_c(&*(*default_bd).cmdlist, 0);
         let changed = libc::strcmp(cmd, default_cmd) != 0;
         free_(cmd);
         free_(default_cmd);
@@ -806,7 +806,7 @@ unsafe fn window_customize_build_keys(
             );
             free_(expanded);
 
-            let tmp = cmd_list_print(&*(*bd).cmdlist, 0);
+            let tmp = cmd_list_print_c(&*(*bd).cmdlist, 0);
             let mut text = format_nul!("#[fg=themelightgrey]#[ignore]{}", _s(tmp));
             free_(tmp);
             let mut mti = mode_tree_add(
@@ -1176,7 +1176,7 @@ unsafe fn window_customize_draw_key(
             return;
         }
 
-        let cmd = cmd_list_print(&*(*bd).cmdlist, 0);
+        let cmd = cmd_list_print_c(&*(*bd).cmdlist, 0);
         if !window_customize_write_value(ctx, cx, sx, sy - ((*s).cy - cy), 0, "Command: ", _s(cmd))
         {
             free_(cmd);
@@ -1184,7 +1184,7 @@ unsafe fn window_customize_draw_key(
         }
         let default_bd = key_bindings_get_default(key_table_id_of(kt), (*bd).key);
         if !default_bd.is_null() {
-            let default_cmd = cmd_list_print(&*(*default_bd).cmdlist, 0);
+            let default_cmd = cmd_list_print_c(&*(*default_bd).cmdlist, 0);
             if libc::strcmp(cmd, default_cmd) != 0
                 && !window_customize_write_value(
                     ctx,
@@ -2219,7 +2219,7 @@ unsafe fn window_customize_start_edit(
                     return;
                 }
                 if streq_(name, "Command") {
-                    value = cmd_list_print(&*(*bd).cmdlist, 0);
+                    value = cmd_list_print_c(&*(*bd).cmdlist, 0);
                     edit_type = window_customize_edit_type::WINDOW_CUSTOMIZE_EDIT_KEY_COMMAND;
                 } else if streq_(name, "Note") {
                     value = if (*bd).note.is_null() {
@@ -3019,7 +3019,7 @@ pub unsafe fn window_customize_set_key(
             (*bd).flags ^= KEY_BINDING_REPEAT;
         } else if streq_(s, "Command") {
             prompt = format_nul!("({}) ", _b(&key_string_lookup_key(key, 0)));
-            value = cmd_list_print(&*(*bd).cmdlist, 0);
+            value = cmd_list_print_c(&*(*bd).cmdlist, 0);
 
             let new_item = Box::new(window_customize_itemdata {
                 data,

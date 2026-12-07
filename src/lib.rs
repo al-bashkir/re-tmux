@@ -2335,14 +2335,6 @@ bitflags::bitflags! {
     }
 }
 
-/// List of commands.
-#[repr(C)]
-struct cmd_list {
-    references: i32,
-    group: u32,
-    list: *mut cmds,
-}
-
 // Command return values.
 #[repr(i32)]
 #[derive(Copy, Clone, Eq, PartialEq)]

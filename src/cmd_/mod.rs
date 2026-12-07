@@ -11,13 +11,9 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::compat::{
-    queue::{
-        tailq_concat, tailq_first, tailq_foreach, tailq_init_, tailq_insert_tail, tailq_next,
-        tailq_remove,
-    },
-    strlcat, strlcpy,
-};
+use std::rc::Rc;
+
+use crate::compat::strlcpy;
 use crate::libc::{strchr, strlen, strncmp};
 use crate::options_::*;
 use crate::xmalloc::{xrealloc_, xreallocarray_};
@@ -266,7 +262,6 @@ pub static CMD_TABLE: [&cmd_entry; 92] = [
 ];
 
 // Instance of a command.
-#[repr(C)]
 pub struct cmd {
     pub entry: &'static cmd_entry,
     pub args: *mut args,
@@ -274,16 +269,38 @@ pub struct cmd {
     pub file: *mut u8,
     pub line: u32,
     pub parse_flags: cmd_parse_input_flags,
-
-    pub qentry: tailq_entry<cmd>,
 }
-pub type cmds = tailq_head<cmd>;
 
-pub struct qentry;
-impl Entry<cmd, qentry> for cmd {
-    unsafe fn entry(this: *mut Self) -> *mut tailq_entry<cmd> {
-        unsafe { &raw mut (*this).qentry }
+impl Drop for cmd {
+    fn drop(&mut self) {
+        // SAFETY: the command owns `file` (null, or a C string from `cmd_parse` or `cmd_copy`)
+        // and `args` (a box from `args_into_raw`); nothing frees them again.
+        unsafe {
+            free(self.file as _);
+            args_free(self.args);
+        }
     }
+}
+
+impl cmd {
+    /// The text of the command: its name, then its arguments.
+    pub fn print(&self) -> Vec<u8> {
+        let mut out = self.entry.name.as_bytes().to_vec();
+        // SAFETY: the command owns `args`, which is live.
+        let args = unsafe { (*self.args).print() };
+        if !args.is_empty() {
+            out.push(b' ');
+            out.extend_from_slice(&args);
+        }
+        out
+    }
+}
+
+/// List of commands. A list is built as an owned value, then shared as an `Rc` that holds the
+/// references (see `cmd_list_into_raw`); nobody changes it after it is shared.
+pub struct cmd_list {
+    pub group: u32,
+    pub cmds: Vec<cmd>,
 }
 
 /// Next group number for new command list.
@@ -543,7 +560,7 @@ pub unsafe fn cmd_parse(
     file: Option<&str>,
     line: c_uint,
     parse_flags: cmd_parse_input_flags,
-) -> Result<*mut cmd, String> {
+) -> Result<cmd, String> {
     unsafe {
         let values = if count == 0 {
             &[]
@@ -565,218 +582,238 @@ pub unsafe fn cmd_parse(
             }
         };
 
-        let cmd: *mut cmd = Box::leak(Box::new(cmd {
+        let file = file.map_or(null_mut(), |file| {
+            let mut file = file.to_string();
+            file.push('\0');
+            file.leak().as_mut_ptr().cast()
+        });
+
+        Ok(cmd {
             entry,
             args,
             group: 0,
-            file: null_mut(),
-            line: 0,
+            file,
+            line,
             parse_flags,
-            qentry: tailq_entry {
-                tqe_next: null_mut(),
-                tqe_prev: null_mut(),
-            },
-        }));
-
-        if let Some(file) = file {
-            let mut file = file.to_string();
-            file.push('\0');
-            (*cmd).file = file.leak().as_mut_ptr().cast();
-        }
-        (*cmd).line = line;
-
-        Ok(cmd)
+        })
     }
 }
 
-pub unsafe fn cmd_free(cmd: *mut cmd) {
+pub unsafe fn cmd_copy(cmd: &cmd, argc: c_int, argv: *mut *mut u8) -> cmd {
+    // SAFETY: the caller gives `argc` valid C strings in `argv`; the command owns its `args`.
     unsafe {
-        free((*cmd).file as _);
-
-        args_free((*cmd).args);
-        free(cmd as _);
-    }
-}
-
-pub unsafe fn cmd_copy(cmd: *mut cmd, argc: c_int, argv: *mut *mut u8) -> *mut cmd {
-    unsafe {
-        let new_cmd: *mut cmd = Box::leak(Box::new(cmd {
-            entry: (*cmd).entry,
-            args: args_copy((*cmd).args, argc, argv),
-            group: 0,
-            file: null_mut(),
-            line: 0,
-            parse_flags: cmd_parse_input_flags::empty(),
-            qentry: tailq_entry {
-                tqe_next: null_mut(),
-                tqe_prev: null_mut(),
-            },
-        }));
-
-        if !(*cmd).file.is_null() {
-            (*new_cmd).file = xstrdup((*cmd).file).as_ptr();
-        }
-        (*new_cmd).line = (*cmd).line;
-
-        new_cmd
-    }
-}
-
-pub unsafe fn cmd_print(cmd: *mut cmd) -> *mut u8 {
-    unsafe {
-        let s = args_print((*cmd).args);
-        let out = if *s != b'\0' {
-            format_nul!("{} {}", (*cmd).entry.name, _s(s))
+        let args = args_copy(cmd.args, argc, argv);
+        let file = if cmd.file.is_null() {
+            null_mut()
         } else {
-            xstrdup__((*cmd).entry.name)
+            xstrdup(cmd.file).as_ptr()
         };
-        free(s as _);
-
-        out
+        cmd {
+            entry: cmd.entry,
+            args,
+            group: 0,
+            file,
+            line: cmd.line,
+            parse_flags: cmd_parse_input_flags::empty(),
+        }
     }
 }
 
-pub fn cmd_list_new<'a>() -> &'a mut cmd_list {
+/// The text of a command as a C string (adapter for the queue).
+pub unsafe fn cmd_print(cmd: *mut cmd) -> *mut u8 {
+    // SAFETY: the caller gives a valid command.
+    unsafe { xstrdup_bytes(&(*cmd).print()).as_ptr() }
+}
+
+pub fn cmd_list_new() -> cmd_list {
     let group = CMD_LIST_NEXT_GROUP.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
-    let list = Box::leak(Box::new(tailq_head {
-        tqh_first: null_mut(),
-        tqh_last: null_mut(),
-    }));
-    tailq_init_(list);
-
-    Box::leak(Box::new(cmd_list {
-        references: 1,
+    cmd_list {
         group,
-        list: list as _,
-    }))
-}
-
-pub unsafe fn cmd_list_append(cmdlist: *mut cmd_list, cmd: *mut cmd) {
-    unsafe {
-        (*cmd).group = (*cmdlist).group;
-        tailq_insert_tail::<_, qentry>((*cmdlist).list, cmd);
+        cmds: Vec::new(),
     }
 }
 
-pub unsafe fn cmd_list_append_all(cmdlist: *mut cmd_list, from: *mut cmd_list) {
-    unsafe {
-        for cmd in tailq_foreach::<_, qentry>((*from).list).map(NonNull::as_ptr) {
-            (*cmd).group = (*cmdlist).group;
-        }
-        tailq_concat::<_, qentry>((*cmdlist).list, (*from).list);
-    }
+/// Share a list that is built: the raw pointer holds the first reference (adapter for the
+/// callers that hold `*mut cmd_list`). Give a reference back with `cmd_list_free`.
+pub fn cmd_list_into_raw(cmdlist: cmd_list) -> *mut cmd_list {
+    Rc::into_raw(Rc::new(cmdlist)).cast_mut()
 }
 
-pub unsafe fn cmd_list_move(cmdlist: *mut cmd_list, from: *mut cmd_list) {
-    unsafe {
-        tailq_concat::<_, qentry>((*cmdlist).list, (*from).list);
-        (*cmdlist).group = CMD_LIST_NEXT_GROUP.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    }
+/// Take one more reference of a shared list and give it as a raw pointer (adapter for the
+/// callers that hold `*mut cmd_list`).
+pub fn cmd_list_to_raw(cmdlist: &Rc<cmd_list>) -> *mut cmd_list {
+    Rc::into_raw(Rc::clone(cmdlist)).cast_mut()
 }
 
+/// Take one more reference of a list.
+///
+/// # Safety
+///
+/// `cmdlist` is a list from `cmd_list_into_raw` or `cmd_list_to_raw` that is live.
+pub unsafe fn cmd_list_ref(cmdlist: *mut cmd_list) {
+    // SAFETY: the caller gives a live shared list.
+    unsafe { Rc::increment_strong_count(cmdlist.cast_const()) }
+}
+
+/// Give a reference of a list back. The last one frees the list and its commands.
+///
+/// # Safety
+///
+/// `cmdlist` is a list from `cmd_list_into_raw` or `cmd_list_to_raw` that the caller holds a
+/// reference of, and does not use after the call.
 pub unsafe fn cmd_list_free(cmdlist: *mut cmd_list) {
-    unsafe {
-        (*cmdlist).references -= 1;
-        if (*cmdlist).references != 0 {
-            return;
-        }
+    // SAFETY: the caller holds a reference.
+    drop(unsafe { Rc::from_raw(cmdlist.cast_const()) });
+}
 
-        for cmd in tailq_foreach::<_, qentry>((*cmdlist).list).map(NonNull::as_ptr) {
-            tailq_remove::<_, qentry>((*cmdlist).list, cmd);
-            cmd_free(cmd);
-        }
-        free_((*cmdlist).list);
-        free_(cmdlist);
+/// The number of references of a shared list.
+///
+/// # Safety
+///
+/// `cmdlist` is a live shared list.
+#[cfg(test)]
+pub unsafe fn cmd_list_references(cmdlist: *mut cmd_list) -> usize {
+    // SAFETY: the caller gives a live shared list; the reference made here is given back.
+    unsafe {
+        let rc = std::mem::ManuallyDrop::new(Rc::from_raw(cmdlist.cast_const()));
+        Rc::strong_count(&rc)
     }
 }
 
-pub unsafe fn cmd_list_copy(cmdlist: &cmd_list, argc: c_int, argv: *mut *mut u8) -> *mut cmd_list {
-    unsafe {
-        let mut group: u32 = cmdlist.group;
-        let s = cmd_list_print(cmdlist, 0);
-        log_debug!("{}: {}", "cmd_list_copy", _s(s));
-        free(s as _);
-
-        let new_cmdlist = cmd_list_new();
-        for cmd in tailq_foreach_const(cmdlist.list).map(NonNull::as_ptr) {
-            if (*cmd).group != group {
-                new_cmdlist.group =
-                    CMD_LIST_NEXT_GROUP.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                group = (*cmd).group;
-            }
-            let new_cmd = cmd_copy(cmd, argc, argv);
-            cmd_list_append(new_cmdlist, new_cmd);
-        }
-
-        let s = cmd_list_print(new_cmdlist, 0);
-        log_debug!("{}: {}", "cmd_list_copy", _s(s));
-        free(s as _);
-
-        new_cmdlist
+/// Take the commands of a list that the caller holds a reference of (the reference is given
+/// up). The parser holds the only reference of the lists it makes, so the commands move; a list
+/// that is shared is copied (C moved its commands out of it).
+///
+/// # Safety
+///
+/// `cmdlist` is a live shared list that the caller holds a reference of, and does not use after
+/// the call.
+pub unsafe fn cmd_list_take(cmdlist: *mut cmd_list) -> cmd_list {
+    // SAFETY: the caller holds a reference of the live list.
+    let rc = unsafe { Rc::from_raw(cmdlist.cast_const()) };
+    match Rc::try_unwrap(rc) {
+        Ok(list) => list,
+        // SAFETY: `argc` is 0, so `argv` is not read.
+        Err(rc) => unsafe { cmd_list_copy(&rc, 0, null_mut()) },
     }
 }
 
 pub const CMD_LIST_PRINT_ESCAPED: c_int = 0x1;
 pub const CMD_LIST_PRINT_NO_GROUPS: c_int = 0x2;
 
-pub fn cmd_list_print(cmdlist: &cmd_list, flags: c_int) -> *mut u8 {
-    unsafe {
-        let mut len = 1;
-        let mut buf: *mut u8 = xcalloc(1, len).cast().as_ptr();
+impl cmd_list {
+    /// Add a command at the end, in the group of the list.
+    pub fn append(&mut self, mut cmd: cmd) {
+        cmd.group = self.group;
+        self.cmds.push(cmd);
+    }
+
+    /// Move all the commands of `from` to the end, in the group of the list.
+    pub fn append_all(&mut self, from: &mut cmd_list) {
+        for cmd in &mut from.cmds {
+            cmd.group = self.group;
+        }
+        self.cmds.append(&mut from.cmds);
+    }
+
+    /// Move all the commands of `from` to the end (they keep their groups), then start a new
+    /// group.
+    pub fn move_from(&mut self, from: &mut cmd_list) {
+        self.cmds.append(&mut from.cmds);
+        self.group = CMD_LIST_NEXT_GROUP.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The text of the list: the commands, one group after the other.
+    pub fn print(&self, flags: c_int) -> Vec<u8> {
         let escaped = flags & CMD_LIST_PRINT_ESCAPED;
         let no_groups = flags & CMD_LIST_PRINT_NO_GROUPS;
 
-        let single_separator = if escaped != 0 { c!(" \\; ") } else { c!(" ; ") };
-        let double_separator = if escaped != 0 {
-            c!(" \\;\\; ")
-        } else {
-            c!(" ;; ")
-        };
+        let single_separator: &[u8] = if escaped != 0 { b" \\; " } else { b" ; " };
+        let double_separator: &[u8] = if escaped != 0 { b" \\;\\; " } else { b" ;; " };
 
-        for cmd in tailq_foreach_const::<_, qentry>(cmdlist.list).map(NonNull::as_ptr) {
-            let this = cmd_print(cmd);
+        let mut buf = Vec::new();
+        for (i, cmd) in self.cmds.iter().enumerate() {
+            buf.extend_from_slice(&cmd.print());
 
-            len += strlen(this) + 6;
-            buf = xrealloc_(buf, len).as_ptr();
-
-            strlcat(buf, this, len);
-
-            let next = tailq_next::<_, _, qentry>(cmd);
-            if !next.is_null() {
-                let separator = if no_groups == 0 && (*cmd).group != (*next).group {
+            if let Some(next) = self.cmds.get(i + 1) {
+                buf.extend_from_slice(if no_groups == 0 && cmd.group != next.group {
                     double_separator
                 } else {
                     single_separator
-                };
-                strlcat(buf, separator, len);
+                });
             }
-
-            free_(this);
         }
-
         buf
     }
+
+    /// Whether every command has one of the flags.
+    pub fn all_have(&self, flag: cmd_flag) -> bool {
+        self.cmds.iter().all(|cmd| cmd.entry.flags.intersects(flag))
+    }
+
+    /// Whether some command has one of the flags.
+    pub fn any_have(&self, flag: cmd_flag) -> bool {
+        self.cmds.iter().any(|cmd| cmd.entry.flags.intersects(flag))
+    }
 }
 
+/// The text of the list (adapter for the callers that hold a reference).
+pub fn cmd_list_print(cmdlist: &cmd_list, flags: c_int) -> Vec<u8> {
+    cmdlist.print(flags)
+}
+
+/// The text of the list as a C string for the caller to free (adapter for the mode that keeps C
+/// strings).
+pub fn cmd_list_print_c(cmdlist: &cmd_list, flags: c_int) -> *mut u8 {
+    xstrdup_bytes(&cmdlist.print(flags)).as_ptr()
+}
+
+/// Copy a list, and put the arguments of the command in the strings of its commands.
+pub unsafe fn cmd_list_copy(cmdlist: &cmd_list, argc: c_int, argv: *mut *mut u8) -> cmd_list {
+    let mut group: u32 = cmdlist.group;
+    log_debug!("{}: {}", "cmd_list_copy", _b(&cmdlist.print(0)));
+
+    let mut new_cmdlist = cmd_list_new();
+    for cmd in &cmdlist.cmds {
+        if cmd.group != group {
+            new_cmdlist.group =
+                CMD_LIST_NEXT_GROUP.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            group = cmd.group;
+        }
+        // SAFETY: the caller gives `argc` valid C strings in `argv`.
+        let new_cmd = unsafe { cmd_copy(cmd, argc, argv) };
+        new_cmdlist.append(new_cmd);
+    }
+
+    log_debug!("{}: {}", "cmd_list_copy", _b(&new_cmdlist.print(0)));
+
+    new_cmdlist
+}
+
+/// The first command of a list, or null (adapter for confirm-before).
 pub unsafe fn cmd_list_first(cmdlist: *mut cmd_list) -> *mut cmd {
-    unsafe { tailq_first((*cmdlist).list) }
+    // SAFETY: the caller gives a live shared list.
+    unsafe {
+        (*cmdlist)
+            .cmds
+            .first()
+            .map_or(null_mut(), |cmd| std::ptr::from_ref(cmd).cast_mut())
+    }
 }
 
-pub unsafe fn cmd_list_next(cmd: *mut cmd) -> *mut cmd {
-    unsafe { tailq_next::<_, _, qentry>(cmd) }
-}
-
+/// Whether every command of the list has one of the flags (adapter for the callers that hold
+/// `*mut cmd_list`).
 pub unsafe fn cmd_list_all_have(cmdlist: *mut cmd_list, flag: cmd_flag) -> bool {
-    unsafe {
-        tailq_foreach((*cmdlist).list).all(|cmd| (*cmd.as_ptr()).entry.flags.intersects(flag))
-    }
+    // SAFETY: the caller gives a live shared list.
+    unsafe { (*cmdlist).all_have(flag) }
 }
 
+/// Whether some command of the list has one of the flags (adapter for the callers that hold
+/// `*mut cmd_list`).
 pub unsafe fn cmd_list_any_have(cmdlist: *mut cmd_list, flag: cmd_flag) -> bool {
-    unsafe {
-        tailq_foreach((*cmdlist).list).any(|cmd| (*cmd.as_ptr()).entry.flags.intersects(flag))
-    }
+    // SAFETY: the caller gives a live shared list.
+    unsafe { (*cmdlist).any_have(flag) }
 }
 
 pub unsafe fn cmd_mouse_at(

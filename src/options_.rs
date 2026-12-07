@@ -141,13 +141,7 @@ impl OwnedCmdList {
     fn print(&self) -> Vec<u8> {
         // SAFETY: the owner holds one reference to the list, so it is valid, and the print reads
         // it only.
-        let text = cmd_list_print(unsafe { self.0.as_ref() }, 0);
-        // SAFETY: `cmd_list_print` gives a new C string, which is freed here after the copy.
-        unsafe {
-            let bytes = CStr::from_ptr(text.cast()).to_bytes().to_vec();
-            free_(text);
-            bytes
-        }
+        cmd_list_print(unsafe { self.0.as_ref() }, 0)
     }
 }
 

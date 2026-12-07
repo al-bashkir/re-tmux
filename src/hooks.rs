@@ -140,11 +140,7 @@ unsafe fn hooks_insert_one(
     if log_get_level() != 0 {
         // SAFETY: the caller gives a valid command list.
         let s = cmd_list_print(unsafe { &*cmdlist }, 0);
-        // SAFETY: `s` is the C string that the print made.
-        let text = unsafe { _s(s) };
-        log_debug!("{}: hook {} is: {}", "hooks_insert_one", hd.name, text);
-        // SAFETY: `s` was made by the print, and `text` is not used after this.
-        unsafe { free_(s) };
+        log_debug!("{}: hook {} is: {}", "hooks_insert_one", hd.name, _b(&s));
     }
     // SAFETY: the caller gives a valid list and state.
     let new_item = unsafe { cmdq_get_command(cmdlist, state) };
