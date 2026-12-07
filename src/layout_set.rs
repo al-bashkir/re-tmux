@@ -245,7 +245,7 @@ pub unsafe fn layout_set_even(w: *mut window, type_: layout_type) {
             }
         }
 
-        layout_spread_cell(w, lcroot);
+        layout_spread_cell(window_id_of(w), (*lcroot).id);
 
         layout_set_finish(w, __func__);
     }
@@ -317,7 +317,7 @@ unsafe fn layout_set_main_cells(
                 layout_set_size(lcchild, child_size.0, child_size.1, 0, 0);
             }
         }
-        layout_spread_cell(w, lcother);
+        layout_spread_cell(window_id_of(w), (*lcother).id);
     }
 }
 

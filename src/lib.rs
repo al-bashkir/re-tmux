@@ -84,6 +84,7 @@ cfg_pub_mods! {
     mod layout;
     mod layout_custom;
     mod layout_json;
+    mod layout_ops;
     mod layout_set;
     mod layout_size;
     mod layout_tree;

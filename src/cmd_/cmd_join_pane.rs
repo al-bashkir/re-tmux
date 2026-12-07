@@ -417,7 +417,7 @@ unsafe fn cmd_join_pane_tile(
 
         (*lc).fg = (*lc).g;
 
-        if layout_insert_tile(window_id_of(w), lc) != 0 {
+        if !layout_insert_tile(window_id_of(w), Some((*lc).id)) {
             cmdq_error!(item, "no space for a new pane");
             return cmd_retval::CMD_RETURN_ERROR;
         }
@@ -542,7 +542,7 @@ unsafe fn cmd_join_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
             window_pane_list_insert(dst_w, PaneList::Panes, src_wp, pos);
             window_pane_list_insert(dst_w, PaneList::ZIndex, src_wp, pos);
         }
-        layout_assign_pane(lc, pane_id_of(src_wp), 0);
+        layout_assign_pane((*lc).id, pane_id_of(src_wp), false);
         redraw_invalidate_scene(dst_w);
         colour_palette_from_option(Some(&mut (*src_wp).palette), (*src_wp).options_ptr());
 

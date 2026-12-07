@@ -41,7 +41,7 @@ impl layout_cell {
 
 impl LayoutTree {
     /// The cell at a place in the list of a node.
-    fn child_at(&self, id: LayoutCellId, i: usize) -> Option<LayoutCellId> {
+    pub(crate) fn child_at(&self, id: LayoutCellId, i: usize) -> Option<LayoutCellId> {
         self.get(id)?.cells.get(i).map(|item| item.id)
     }
 
@@ -438,7 +438,7 @@ mod tests {
             lc.wp = Some(PaneId(i as u32));
             lc.g.sx = sx;
             lc.g.sy = sy;
-            t.append(root, k);
+            t.insert_tail(root, k);
             kids.push(k);
         }
         let total = sizes

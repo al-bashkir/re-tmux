@@ -221,19 +221,110 @@ impl LayoutTree {
         }
     }
 
-    /// Put a cell last in the list of a node (safe form of `layout_insert_tail`, for tests).
-    #[cfg(test)]
-    pub fn append(&mut self, parent: LayoutCellId, child: LayoutCellId) {
-        let Ok(i) = self.position(child) else {
-            return;
-        };
-        let item = LayoutItem {
-            id: child,
+    /// The item of a cell, for the list of cells of a node.
+    fn item(&self, id: LayoutCellId) -> Option<LayoutItem> {
+        let i = self.position(id).ok()?;
+        Some(LayoutItem {
+            id,
             ptr: self.cells[i].1,
-        };
-        if let Some(p) = self.get_mut(parent) {
+        })
+    }
+
+    /// Put a cell first in the list of a node (C `TAILQ_INSERT_HEAD`). The parent of the cell is
+    /// not changed.
+    pub fn insert_head(&mut self, parent: LayoutCellId, child: LayoutCellId) {
+        if let (Some(item), Some(p)) = (self.item(child), self.get_mut(parent)) {
+            p.cells.insert(0, item);
+        }
+    }
+
+    /// Put a cell last in the list of a node (C `TAILQ_INSERT_TAIL`).
+    pub fn insert_tail(&mut self, parent: LayoutCellId, child: LayoutCellId) {
+        if let (Some(item), Some(p)) = (self.item(child), self.get_mut(parent)) {
             p.cells.push(item);
         }
+    }
+
+    /// Put a cell after `at` in the list of a node (C `TAILQ_INSERT_AFTER`).
+    pub fn insert_after(&mut self, parent: LayoutCellId, at: LayoutCellId, child: LayoutCellId) {
+        if let (Some(item), Some(p)) = (self.item(child), self.get_mut(parent)) {
+            let i = p.cells.iter().position(|i| i.id == at);
+            p.cells.insert(i.map_or(p.cells.len(), |i| i + 1), item);
+        }
+    }
+
+    /// Put a cell before `at`, in the list of the parent of `at` (C `TAILQ_INSERT_BEFORE`).
+    pub fn insert_before(&mut self, at: LayoutCellId, child: LayoutCellId) {
+        let Some(parent) = self.get(at).and_then(|lc| lc.parent) else {
+            return;
+        };
+        if let (Some(item), Some(p)) = (self.item(child), self.get_mut(parent)) {
+            let i = p.cells.iter().position(|i| i.id == at);
+            p.cells.insert(i.unwrap_or(0), item);
+        }
+    }
+
+    /// Take a cell out of the list of a node (C `TAILQ_REMOVE`). The parent of the cell is not
+    /// changed, and the cell does not need to be in the tree.
+    pub fn remove_from(&mut self, parent: LayoutCellId, child: LayoutCellId) {
+        if let Some(p) = self.get_mut(parent) {
+            p.cells.retain(|i| i.id != child);
+        }
+    }
+
+    /// Put a cell in the place of another cell in the list of a node (C `TAILQ_REPLACE`).
+    pub fn replace_in(&mut self, parent: LayoutCellId, old: LayoutCellId, new: LayoutCellId) {
+        if let (Some(item), Some(p)) = (self.item(new), self.get_mut(parent))
+            && let Some(i) = p.cells.iter().position(|i| i.id == old)
+        {
+            p.cells[i] = item;
+        }
+    }
+
+    /// Set the size and the offsets of a cell.
+    pub fn set_size(&mut self, id: LayoutCellId, sx: u32, sy: u32, xoff: i32, yoff: i32) {
+        if let Some(lc) = self.get_mut(id) {
+            lc.g = layout_geometry { sx, sy, xoff, yoff };
+        }
+    }
+
+    /// Make a cell the leaf of a pane (C `layout_make_leaf`, the cell side). The caller sets the
+    /// cell of the pane. Return false if there is no such cell.
+    pub fn make_leaf(&mut self, id: LayoutCellId, wp: PaneId) -> bool {
+        let Some(lc) = self.get_mut(id) else {
+            return false;
+        };
+        lc.type_ = layout_type::LAYOUT_WINDOWPANE;
+        lc.cells.clear();
+        lc.wp = Some(wp);
+        true
+    }
+
+    /// Make a cell a node of a type (C `layout_make_node`, the cell side). Return the pane that
+    /// the cell had: the caller takes the cell from the pane.
+    pub fn make_node(&mut self, id: LayoutCellId, type_: layout_type) -> Option<PaneId> {
+        if type_ == layout_type::LAYOUT_WINDOWPANE {
+            fatalx("bad layout type");
+        }
+        let lc = self.get_mut(id)?;
+        lc.type_ = type_;
+        lc.cells.clear();
+        lc.wp.take()
+    }
+
+    /// Go up from a cell to the child of the nearest parent that has this type.
+    pub fn child_of_type(&self, id: LayoutCellId, type_: layout_type) -> Option<LayoutCellId> {
+        let mut lc = id;
+        let mut parent = self.get(lc)?.parent;
+        while let Some(p) = parent {
+            let pc = self.get(p)?;
+            if pc.type_ == type_ {
+                return Some(lc);
+            }
+            lc = p;
+            parent = pc.parent;
+        }
+        None
     }
 
     /// Set the parent of a cell and the mirror of it. The lists of the cells are not changed.
@@ -461,16 +552,6 @@ pub unsafe fn layout_insert_after(
     }
 }
 
-/// Put a cell before `at`, in the list of the parent of `at` (C `TAILQ_INSERT_BEFORE`).
-pub unsafe fn layout_insert_before(at: *mut layout_cell, lc: *mut layout_cell) {
-    // SAFETY: the caller gives cells that are not null, and `at` has a parent.
-    unsafe {
-        let parent = (*at).parent_ptr;
-        let i = (*parent).cells.iter().position(|i| i.id == (*at).id);
-        (*parent).cells.insert(i.unwrap_or(0), layout_item(lc));
-    }
-}
-
 /// Take a cell out of the list of a node (C `TAILQ_REMOVE`). The parent of the cell is not
 /// changed.
 pub unsafe fn layout_remove_from(parent: *mut layout_cell, lc: *mut layout_cell) {
@@ -478,21 +559,6 @@ pub unsafe fn layout_remove_from(parent: *mut layout_cell, lc: *mut layout_cell)
     unsafe {
         let id = (*lc).id;
         (*parent).cells.retain(|i| i.id != id);
-    }
-}
-
-/// Put a cell in the place of another cell in the list of a node (C `TAILQ_REPLACE`).
-pub unsafe fn layout_replace_in(
-    parent: *mut layout_cell,
-    old: *mut layout_cell,
-    new: *mut layout_cell,
-) {
-    // SAFETY: the caller gives cells that are not null.
-    unsafe {
-        let old = (*old).id;
-        if let Some(i) = (*parent).cells.iter().position(|i| i.id == old) {
-            (&mut (*parent).cells)[i] = layout_item(new);
-        }
     }
 }
 
@@ -650,20 +716,18 @@ mod tests {
         assert_eq!(t.next_sibling(a), Some(b));
         assert_eq!(t.next_sibling(c), None);
         let d = t.create(Some(root));
-        let pd = t.ptr(d);
-        // SAFETY: the cells are in the tree.
-        unsafe {
-            layout_insert_after(pr, pa, pd);
-            assert_eq!(ids(&t, root), [a, d, b, c]);
-            layout_remove_from(pr, pd);
-            layout_insert_before(pc, pd);
-            assert_eq!(ids(&t, root), [a, b, d, c]);
-            layout_remove_from(pr, pc);
-            layout_insert_head(pr, pc);
-            assert_eq!(ids(&t, root), [c, a, b, d]);
-            layout_replace_in(pr, pb, pd);
-            assert_eq!(ids(&t, root), [c, a, d, d]);
-        }
+        t.insert_after(root, a, d);
+        assert_eq!(ids(&t, root), [a, d, b, c]);
+        t.remove_from(root, d);
+        t.insert_before(c, d);
+        assert_eq!(ids(&t, root), [a, b, d, c]);
+        t.remove_from(root, c);
+        t.insert_head(root, c);
+        assert_eq!(ids(&t, root), [c, a, b, d]);
+        t.replace_in(root, b, d);
+        assert_eq!(ids(&t, root), [c, a, d, d]);
+        // The mirrors are the cells.
+        assert_eq!(t.get(root).unwrap().cells[2].ptr.as_ptr(), t.ptr(d));
     }
 
     #[test]

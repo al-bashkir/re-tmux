@@ -379,11 +379,11 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
                     layout_init(window_id_of(w), pane_id_of(new_wp));
                 } else {
                     new_wp = window_add_pane(w, (*sc).wp0, hlimit, (*sc).flags);
-                    if (*sc).flags.intersects(SPAWN_ZOOM) {
-                        layout_assign_pane((*sc).lc, pane_id_of(new_wp), 1);
-                    } else {
-                        layout_assign_pane((*sc).lc, pane_id_of(new_wp), 0);
-                    }
+                    layout_assign_pane(
+                        (*(*sc).lc).id,
+                        pane_id_of(new_wp),
+                        (*sc).flags.intersects(SPAWN_ZOOM),
+                    );
                 }
 
                 if (*sc).flags.intersects(spawn_flags::SPAWN_FLOATING)

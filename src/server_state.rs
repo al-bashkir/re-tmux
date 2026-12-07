@@ -1154,6 +1154,13 @@ pub fn graph_check() {
 }
 
 /// The pointer of a live window, or null (adapter for old code that needs a pointer).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "used when rewritten code calls old code with a pointer"
+    )
+)]
 pub fn window_ptr(id: WindowId) -> *mut window {
     with_state(|st| st.windows.find(id)).map_or(std::ptr::null_mut(), NonNull::as_ptr)
 }

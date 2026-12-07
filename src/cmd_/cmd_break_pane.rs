@@ -61,7 +61,7 @@ unsafe fn cmd_break_pane_float(
             free_(cause);
             return cmd_retval::CMD_RETURN_ERROR;
         }
-        layout_remove_tile(window_id_of(w), lc);
+        layout_remove_tile(window_id_of(w), (*lc).id);
         layout_set_size(lc, (*fg).sx, (*fg).sy, (*fg).xoff, (*fg).yoff);
 
         (*lc).flags |= LAYOUT_CELL_FLOATING;

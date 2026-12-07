@@ -1663,7 +1663,7 @@ pub unsafe fn window_zoom(wp: *mut window_pane) -> i32 {
             }
             let mut lg = (*lc).g;
             let lc = layout_floating_pane(window_id_of(w), Some(pane_id_of(wp)), &raw mut lg);
-            layout_assign_pane(lc, pane_id_of(wp1), 0);
+            layout_assign_pane((*lc).id, pane_id_of(wp1), false);
         }
         // A floating zoom target is now tiled, so put it behind the floats.
         let slc = pane_saved_cell(wp);
