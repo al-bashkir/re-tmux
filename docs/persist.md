@@ -89,8 +89,8 @@ directory.
 | `text/N.txt` | The screen text of the pane with the ID `N` |
 | `snapshots/state-TIME.json` | A backup: at most one in an hour, the newest 24 stay |
 
-A backup has the layout and no screen text. It is for recovery by hand: copy it
-over `state.json`. A state with no session makes no backup.
+A backup has the layout and no screen text. A state with no session makes no
+backup. To go back to a backup, see "Going back to a backup".
 
 A write goes to a file `NAME.tmp` first, then `fsync` and `rename`, so a reader
 sees the old file or the new one. The text files are written before the
@@ -103,6 +103,44 @@ server starts as usual. If the server has no home directory and no
 
 Retmux writes what it does with the files to the server log. Start the server
 with `-v` to get it.
+
+## Going back to a backup
+
+`retmux list-saves` shows the saved state of the server of the socket (`-L`
+and `-S` select the socket, as for each command) and its backups. It does not
+start a server, and it does not change a running one.
+
+```text
+$ retmux list-saves
+Server /tmp/retmux-1000/default: not running
+State: ~/.local/state/retmux/tmp_retmux-1000_default
+#    Saved             Sessions  Windows  Panes  Agents  Names
+now  2026-12-07 10:57  2         3        4      1       main, notes
+1    2026-12-07 10:12  2         3        4      1       main, notes
+2    2026-12-07 09:40  1         1        1      0       main
+Go back to a backup: retmux kill-server, then retmux restore-save N.
+```
+
+- `now` is `state.json`: the next start of the server restores it.
+- The backups have numbers from 1, the newest first.
+- `bad` is `state.json.bad`, if it exists.
+- `Agents` is the number of panes with a saved agent. `Names` are the names of
+  the sessions, cut after 40 bytes.
+- A file that retmux cannot read shows `cannot read:` and the cause.
+
+To go back to backup N:
+
+1. Run `retmux kill-server`. It writes nothing, so `state.json` does not
+   change. `restore-save` does not work while a server answers on the socket,
+   because that server would write over the restored state at its next save.
+2. Run `retmux restore-save N`. The current `state.json` becomes backup 1
+   (without screen text, as the other backups), then backup N becomes
+   `state.json`. The other backups move down one number.
+3. Run `retmux`. The server starts and restores backup N.
+
+A backup has no screen text, so the panes come back without their old text. A
+number that is not in the list, or a backup that retmux cannot read, changes
+nothing.
 
 ## Options
 
@@ -158,6 +196,7 @@ agent tells its ID"). `{id}` is the ID, quoted for the shell.
 | --- | --- |
 | `claude`, `claude-code` | `claude --resume {id}` |
 | `codex` | `codex resume {id}` |
+| `gemini` | `gemini --resume {id}` |
 | `pi` | `pi --session {id}` |
 | `agy`, `antigravity`, `antigravity-cli` | `agy --conversation {id}` |
 | `omp` | `omp --resume={id}` |
@@ -184,24 +223,60 @@ has in the sidebar. An ID must be 1 to 256 bytes of letters, digits and
 ### How an agent tells its ID
 
 The agent runs `retmux set-agent-state -t "$TMUX_PANE" -i ID` when its session
-starts (see [agents.md](agents.md)). retmux never writes into the settings of
-an agent: you install the files of `contrib/agents/` once. A `/clear`, a
-resume or a fork starts a new session, and the agent reports the new ID.
+starts (see [agents.md](agents.md)). A `/clear`, a resume or a fork starts a
+new session, and the agent reports the new ID. `retmux setup-agents` installs
+the hook of each agent for you:
 
-| Agent | What to do |
-| --- | --- |
-| Claude Code | Merge `contrib/agents/claude-code-settings.json` into `~/.claude/settings.json`. It adds a `SessionStart` hook. The hook skips a subagent. It needs `jq`. |
-| Codex | Merge `contrib/agents/codex-hooks.json` into `~/.codex/hooks.json`. Hooks must be on in `~/.codex/config.toml`. Codex asks you to trust the changed file. The hook skips a thread that is not the one of the event. It needs `jq`. |
-| pi | Copy `contrib/agents/retmux-agent-state.ts` to `~/.pi/agent/extensions/`. |
-| omp | Copy `contrib/agents/retmux-agent-state.ts` to `~/.omp/agent/extensions/`. |
-| Any other tool | Run `retmux set-agent-state -t "$TMUX_PANE" -i ID` from its own hook, when a session starts. |
+```text
+$ retmux setup-agents
+  Agent     Found                         retmux hook
+1 claude    ~/.claude, claude on PATH     not installed
+2 codex     ~/.codex, codex on PATH       installed
+Not found: pi, omp, gemini, agy, opencode
+Set up which agents? Numbers or names, "all", Enter for none: 1
+claude: changed ~/.claude/settings.json (old file: ~/.claude/settings.json.retmux-backup)
+Start these agents again: an agent reads its hooks when it starts.
+```
+
+- retmux finds an agent by its configuration directory (or file) or by its
+  command on `PATH`.
+- The state of the hook is `installed`, `not installed`, `update` (an older
+  retmux hook), `needs jq` or `cannot read` (a file that `jq` cannot read).
+- The answer is numbers or names, with spaces or commas between them. Enter
+  sets up no agent. A number or a name that is not in the table changes
+  nothing.
+- `retmux setup-agents NAME...` sets up the named agents and asks nothing.
+  `all` is all the agents found.
+- It does not start a server.
+
+retmux writes into the settings of an agent only when you run `setup-agents`.
+A file that it changes keeps its old content in `FILE.retmux-backup`. The new
+content is written into the same file, so a symlink or a hard link (for example
+to a dotfiles repository) stays. In a JSON file, the other keys and hooks stay,
+and an older retmux hook is replaced. A second run changes nothing. If `jq`
+cannot read a file (for example a `tui.jsonc` with comments), retmux does not
+change the files of that agent: merge them by hand. Start an agent again after
+the setup: an agent reads its hooks when it starts.
+
+| Agent | Where the hook goes | Notes |
+| --- | --- | --- |
+| Claude Code (`claude`) | A `SessionStart` hook in `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`) | The hook skips a subagent. It needs `jq`. |
+| Codex (`codex`) | A `SessionStart` hook in `~/.codex/hooks.json` (or `$CODEX_HOME/hooks.json`) | Hooks must be on: `hooks = true` under `[features]` in `config.toml`. Codex asks you to trust the changed file. The hook skips a thread that is not the one of the event. It needs `jq`. |
+| pi (`pi`) | `~/.pi/agent/extensions/retmux-agent-state.ts` | |
+| omp (`omp`) | `~/.omp/agent/extensions/retmux-agent-state.ts` | |
+| Gemini CLI (`gemini`) | A `SessionStart` hook in `~/.gemini/settings.json` | It needs `jq`. |
+| Antigravity CLI (`agy`) | The hook `retmux` in `~/.gemini/config/hooks.json`, on `SessionStart` and `PreInvocation` | It needs `jq`. |
+| opencode (`opencode`) | The TUI plugin `retmux-tui-session.js` in `~/.config/opencode/` (or `$XDG_CONFIG_HOME/opencode/`), in the `plugin` list of `tui.jsonc` (or `tui.json`) | For opencode 2.x. It reports the session that the TUI shows; for a subagent, the top session. |
+| Any other tool | Run `retmux set-agent-state -t "$TMUX_PANE" -i ID` from its own hook, when a session starts. | |
 
 The extension of pi and omp reports the session file when its path is
-absolute, else the session ID. It runs `retmux` with no shell, only when
-`TMUX_PANE` is set, ignores errors, and waits at most 2 seconds.
+absolute, else the session ID. The extension and the opencode plugin run
+`retmux` with no shell, only when `TMUX_PANE` is set, ignore errors, and wait at
+most 2 seconds.
 
-Merge a file by hand, or with your own tool: the files hold only the `hooks`
-key. If your file has a `SessionStart` list already, add the entry to that list.
+To install by hand, use the files of `contrib/agents/`. Merge a JSON file into
+the file of the agent: if your file has a `SessionStart` list already, add the
+entry to that list. Copy a `.ts` or `.js` file.
 
 ## Starting
 
