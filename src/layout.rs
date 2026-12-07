@@ -17,6 +17,7 @@
 use crate::layout_ops::{
     FloatingWindow, LayoutArgs, floating_args_parse, split_floating_geometry, tiled_size,
 };
+use crate::options_::options_get_string_;
 use crate::*;
 
 /// Width and padding of the scrollbar of a pane (the active pane of a window,
@@ -75,12 +76,12 @@ pub unsafe fn layout_free_cell(w: *mut window, lc: *mut layout_cell, only_nodes:
 
 /// Run `f` on the layout tree of a window (a closed window too). Nothing in `f` may call other
 /// server code.
-fn with_tree<R>(w: WindowId, f: impl FnOnce(&mut LayoutTree) -> R) -> Option<R> {
+pub(crate) fn with_tree<R>(w: WindowId, f: impl FnOnce(&mut LayoutTree) -> R) -> Option<R> {
     with_state(|st| st.windows.with_mut_any(w, |win| f(&mut win.layout)))
 }
 
 /// Run `f` on the layout tree of a window (a closed window too), to read.
-fn read_tree<R>(w: WindowId, f: impl FnOnce(&LayoutTree) -> R) -> Option<R> {
+pub(crate) fn read_tree<R>(w: WindowId, f: impl FnOnce(&LayoutTree) -> R) -> Option<R> {
     with_state(|st| st.windows.with_any(w, |win| f(&win.layout)))
 }
 
@@ -112,7 +113,7 @@ fn pane_scrollbar_size(wp: Option<PaneId>) -> (u32, u32) {
 
 /// What the size code needs to know about a window (the scrollbar is the one of its active
 /// pane), or none if there is no such window.
-fn layout_window_env(w: WindowId) -> Option<LayoutEnv> {
+pub(crate) fn layout_window_env(w: WindowId) -> Option<LayoutEnv> {
     let (sb, active) = with_state(|st| st.windows.with_any(w, |win| (win.sb, win.active_id)))?;
     let (sb_width, sb_pad) = pane_scrollbar_size(active);
     // SAFETY: the table gives the pointer of a window, and the call reads its options only.
@@ -123,6 +124,63 @@ fn layout_window_env(w: WindowId) -> Option<LayoutEnv> {
         sb_width,
         sb_pad,
     })
+}
+
+/// The panes of a window in order, each with its cell (if it has one).
+pub fn layout_window_panes(w: WindowId) -> Vec<(PaneId, Option<LayoutCellId>)> {
+    with_state(|st| {
+        let ids: Vec<PaneId> = st
+            .windows
+            .with_any(w, |win| win.panes.iter().map(|i| i.id).collect())?;
+        Some(
+            ids.into_iter()
+                .map(|id| (id, st.panes.with_any(id, |p| p.layout_cell).flatten()))
+                .collect(),
+        )
+    })
+    .unwrap_or_default()
+}
+
+/// The value of a window option that is a size or a percentage of `total` (`main-pane-height`
+/// and the like), from 0 to `total`. Return none if the value is not valid.
+pub fn layout_option_percentage(w: WindowId, name: &str, total: u32) -> Option<u32> {
+    let oo = with_state(|st| st.windows.with_any(w, window::options_ptr))?;
+    if oo.is_null() {
+        return None;
+    }
+    // SAFETY: the options belong to the window and no code that frees them runs here; the string
+    // is read before the options can change.
+    unsafe {
+        let value = options_get_string_(oo, name);
+        let mut cause: *mut u8 = null_mut();
+        let size = args_string_percentage(value, 0, total as i64, total as i64, &raw mut cause);
+        if cause.is_null() {
+            return Some(size as u32);
+        }
+        free_(cause);
+        None
+    }
+}
+
+/// Set the size of a window (adapter for `window_resize`, which takes a pointer). The size in
+/// pixels is not changed.
+pub fn layout_resize_window(w: WindowId, sx: u32, sy: u32) {
+    let w = window_ptr_any(w);
+    if w.is_null() {
+        return;
+    }
+    // SAFETY: the table gives the pointer of a window.
+    unsafe { window_resize(w, sx, sy, -1, -1) };
+}
+
+/// Redraw the clients that show a window (adapter for `server_redraw_window`).
+pub fn layout_redraw_window(w: WindowId) {
+    let w = window_ptr_any(w);
+    if w.is_null() {
+        return;
+    }
+    // SAFETY: the table gives the pointer of a window.
+    unsafe { server_redraw_window(w) };
 }
 
 /// The same, with the scrollbar of a pane that is split.
@@ -216,23 +274,6 @@ pub unsafe fn layout_make_leaf(lc: *mut layout_cell, wp: *mut window_pane) {
         (*lc).cells.clear();
         pane_set_cell(wp, lc);
         layout_cell_set_pane(lc, wp);
-    }
-}
-
-pub unsafe fn layout_make_node(lc: *mut layout_cell, type_: layout_type) {
-    // SAFETY: `lc` is a valid cell (the contract).
-    unsafe {
-        if type_ == layout_type::LAYOUT_WINDOWPANE {
-            fatalx("bad layout type");
-        }
-        (*lc).type_ = type_;
-        (*lc).cells.clear();
-
-        let wp = layout_cell_pane(lc);
-        if !wp.is_null() {
-            (*wp).layout_cell = None;
-        }
-        (*lc).wp = None;
     }
 }
 

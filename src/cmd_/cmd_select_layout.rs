@@ -116,7 +116,7 @@ unsafe fn cmd_select_layout_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
                     let layout = if layoutname.is_null() {
                         (*w).lastlayout
                     } else {
-                        layout_set_lookup(layoutname)
+                        layout_set_lookup(CStr::from_ptr(layoutname.cast()).to_bytes())
                     };
                     if layout != -1 {
                         layout_set_select(window_id_of(w), layout as u32);

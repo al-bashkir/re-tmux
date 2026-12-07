@@ -525,13 +525,6 @@ unsafe fn layout_item(lc: *mut layout_cell) -> LayoutItem {
     }
 }
 
-/// Put a cell first in the list of a node (C `TAILQ_INSERT_HEAD`). The parent of the cell is not
-/// changed.
-pub unsafe fn layout_insert_head(parent: *mut layout_cell, lc: *mut layout_cell) {
-    // SAFETY: the caller gives cells that are not null.
-    unsafe { (*parent).cells.insert(0, layout_item(lc)) };
-}
-
 /// Put a cell last in the list of a node (C `TAILQ_INSERT_TAIL`).
 pub unsafe fn layout_insert_tail(parent: *mut layout_cell, lc: *mut layout_cell) {
     // SAFETY: the caller gives cells that are not null.
