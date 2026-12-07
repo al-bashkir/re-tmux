@@ -19,7 +19,8 @@ use crate::image_::ImageStore;
 use crate::paste::PasteStore;
 use crate::server_acl::{server_acl_flags, server_acl_key};
 use crate::{
-    client, cmd_find_state, key_table, session, session_group, window, window_pane, winlink,
+    client, cmd_find_state, cmdq_item, cmdq_list, key_table, session, session_group, window,
+    window_pane, winlink,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -53,6 +54,27 @@ pub struct KeyTableId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EventsSinkId(pub u64);
 
+/// Internal ID of a command queue item: the slot of the item in `CmdqItems` (low 32 bits) and
+/// the number of times the slot was used before (high 32 bits). The ID of an item that is gone is
+/// not the ID of a later item, unless one slot is used 2^32 times in between.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CmdqItemId(pub u64);
+
+impl CmdqItemId {
+    fn new(index: u32, generation: u32) -> Self {
+        Self(u64::from(generation) << 32 | u64::from(index))
+    }
+
+    fn index(self) -> usize {
+        // The low 32 bits of the ID: the slot.
+        (self.0 & u64::from(u32::MAX)) as usize
+    }
+
+    fn generation(self) -> u32 {
+        (self.0 >> 32) as u32
+    }
+}
+
 /// An ID that fits in the bits of a pointer, for the argument of a libevent callback (see
 /// `id_bits`).
 pub trait IdBits: Copy {
@@ -82,7 +104,8 @@ impl_id_bits!(
     WinlinkId(u64),
     LayoutCellId(u64),
     KeyTableId(u32),
-    EventsSinkId(u64)
+    EventsSinkId(u64),
+    CmdqItemId(u64)
 );
 
 // An ID of 64 bits has to fit in a pointer.
@@ -427,6 +450,121 @@ impl<K: Ord + Copy, T> Table<K, T> {
     }
 }
 
+/// The command queue items by ID. It is a slab, not a `Table`: a queue holds all the commands of
+/// a file (tens of thousands) and takes them from the front, and a sorted `Vec` moves all later
+/// entries at each remove of the first one. A slot is found by its index in O(1), as C finds the
+/// item by its pointer.
+///
+/// The item is in a `Box` that the slab owns until `remove`, so the raw pointers of old code stay
+/// valid as long as the item is in the slab (as C). The scope rules of `Table` apply: every build
+/// panics on a nested `with_mut`, on `with` during `with_mut`, and on `remove` inside a scope.
+pub struct CmdqItems {
+    slots: RefCell<Vec<CmdqSlot>>,
+    /// The slots with no item, the last one freed on top.
+    free: RefCell<Vec<u32>>,
+    /// -1 while a `with_mut` is active, else the number of active `with`.
+    borrows: Cell<isize>,
+}
+
+struct CmdqSlot {
+    generation: u32,
+    item: Option<NonNull<cmdq_item>>,
+}
+
+impl CmdqItems {
+    pub const fn new() -> Self {
+        Self {
+            slots: RefCell::new(Vec::new()),
+            free: RefCell::new(Vec::new()),
+            borrows: Cell::new(0),
+        }
+    }
+
+    /// Take a slot and give the ID of the item that goes in it. `insert` puts the item there.
+    pub fn reserve(&self) -> CmdqItemId {
+        let mut slots = self.slots.borrow_mut();
+        if let Some(index) = self.free.borrow_mut().pop() {
+            return CmdqItemId::new(index, slots[index as usize].generation);
+        }
+        // A queue never holds 2^32 items, and the C item is as big as the one here.
+        let index = slots.len() as u32;
+        slots.push(CmdqSlot {
+            generation: 0,
+            item: None,
+        });
+        CmdqItemId::new(index, 0)
+    }
+
+    /// Put the item in the slot that `reserve` gave. The pointer that old code uses is the one
+    /// given back: it stays valid until `remove(id)` returns the `Box`.
+    pub fn insert(&self, id: CmdqItemId, item: Box<cmdq_item>) -> NonNull<cmdq_item> {
+        let ptr = NonNull::from(Box::leak(item));
+        let mut slots = self.slots.borrow_mut();
+        match slots.get_mut(id.index()) {
+            Some(slot) if slot.generation == id.generation() && slot.item.is_none() => {
+                slot.item = Some(ptr);
+            }
+            _ => debug_assert!(false, "insert: the slot is not reserved"),
+        }
+        ptr
+    }
+
+    /// End the item and give it back: the caller drops it where C frees it. Every build panics
+    /// while any `with` or `with_mut` of any table runs.
+    pub fn remove(&self, id: CmdqItemId) -> Option<Box<cmdq_item>> {
+        assert_no_scope("remove");
+        let mut slots = self.slots.borrow_mut();
+        let slot = slots.get_mut(id.index())?;
+        if slot.generation != id.generation() {
+            return None;
+        }
+        let ptr = slot.item.take()?;
+        slot.generation = slot.generation.wrapping_add(1);
+        self.free.borrow_mut().push(id.index() as u32);
+        // SAFETY: the pointer comes from `Box::leak` in `insert`. The slot is empty now, so no
+        // other `Box` is made from it, and the caller gets the only owner. Old raw pointers to
+        // the item dangle after the caller drops it, as after a C free.
+        Some(unsafe { Box::from_raw(ptr.as_ptr()) })
+    }
+
+    /// The pointer of the item with this ID, if it is in the slab.
+    pub fn find(&self, id: CmdqItemId) -> Option<NonNull<cmdq_item>> {
+        let slots = self.slots.borrow();
+        let slot = slots.get(id.index())?;
+        if slot.generation == id.generation() {
+            slot.item
+        } else {
+            None
+        }
+    }
+
+    /// Run `f` on the item with this ID. The slab is not borrowed while `f` runs. Every build
+    /// panics on a `with_mut` of the slab (any ID) while `f` runs, and on a `remove`.
+    pub fn with<R>(&self, id: CmdqItemId, f: impl FnOnce(&cmdq_item) -> R) -> Option<R> {
+        // The guard comes first: a nested call panics whatever the data is.
+        let _guard = scope_guard(&self.borrows, false);
+        let p = self.find(id)?;
+        // SAFETY: the item is in the slab, so it is valid until `remove`. The guard rejects a
+        // `with_mut` while this shared borrow lives, so safe code cannot make a mutable
+        // reference to it. A write through a raw pointer while `f` runs is the caller duty.
+        Some(f(unsafe { p.as_ref() }))
+    }
+
+    /// Run `f` on the item with this ID, with a mutable reference. Every build panics on a `with`
+    /// or `with_mut` of the slab (any ID) while `f` runs, and on a `remove`. While `f` runs, no
+    /// code may read or write the item through a raw pointer: that is the duty of the caller.
+    pub fn with_mut<R>(&self, id: CmdqItemId, f: impl FnOnce(&mut cmdq_item) -> R) -> Option<R> {
+        // The guard comes first: a nested call panics whatever the data is.
+        let _guard = scope_guard(&self.borrows, true);
+        let mut p = self.find(id)?;
+        // SAFETY: the item is in the slab, so it is valid until `remove`. The guard rejects any
+        // `with` or `with_mut` while this borrow lives, so safe code cannot make a second
+        // reference to it. A read or write through a raw pointer while `f` runs is the caller
+        // duty.
+        Some(f(unsafe { p.as_mut() }))
+    }
+}
+
 /// An ID of a kind that has a reference count in its table entry. The functions of a kind do the
 /// action at the last reference (a session is freed later, a window is destroyed now, a pane is
 /// freed now) and write the log line of the kind.
@@ -624,6 +762,13 @@ pub struct ServerState {
     /// read it with `marked_state`, write it with `set_marked_state`. Its objects can go away, so
     /// use `server_check_marked` to know if it is still valid.
     pub marked: Cell<cmd_find_state>,
+    /// The command queue items.
+    pub cmdq_items: CmdqItems,
+    /// The global command queue (for commands that no client runs).
+    pub cmdq_global: RefCell<cmdq_list>,
+    /// The command queue of each client, made when the client is made and freed when it is freed.
+    /// A borrow lasts for one step: no code that runs while it lasts calls other server code.
+    pub cmdq_clients: RefCell<BTreeMap<ClientId, cmdq_list>>,
     /// The paste buffers. Use `with_paste` and `with_paste_mut`.
     paste: RefCell<PasteStore>,
     /// The hyperlinks of all screens. Use `with_hyperlinks` and `with_hyperlinks_mut`.
@@ -659,6 +804,9 @@ impl ServerState {
             alerts: RefCell::new(VecDeque::new()),
             alerts_fired: Cell::new(false),
             marked: Cell::new(cmd_find_state::EMPTY),
+            cmdq_items: CmdqItems::new(),
+            cmdq_global: RefCell::new(cmdq_list::new()),
+            cmdq_clients: RefCell::new(BTreeMap::new()),
             paste: RefCell::new(PasteStore::new()),
             hyperlinks: RefCell::new(HyperlinkStore::new()),
             #[cfg(feature = "sixel")]

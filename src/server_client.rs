@@ -263,7 +263,6 @@ pub unsafe fn server_client_create(fd: i32) -> *mut client {
         (*c).fd = -1;
         (*c).out_fd = -1;
 
-        (*c).queue = cmdq_new().as_ptr();
         rb_init(&raw mut (*c).files);
 
         (*c).tty.sx = 80;
@@ -300,6 +299,7 @@ pub unsafe fn server_client_create(fd: i32) -> *mut client {
         (*c).id = NEXT_CLIENT_ID.fetch_add(1, atomic::Ordering::Relaxed);
         // SAFETY: `cn` is the client just allocated, valid until server_client_free calls remove.
         with_state(|s| s.clients.insert_raw(ClientId((*c).id), cn));
+        cmdq_new(ClientId((*c).id));
         log_debug!("new client {:p}", c);
         c
     }
@@ -623,7 +623,7 @@ pub unsafe extern "C-unwind" fn server_client_free(_fd: i32, _events: i16, arg: 
 
         if (*c).references == 0 {
             drop((*c).redraw_scene.take());
-            cmdq_free((*c).queue);
+            cmdq_free(id);
             free_((*c).name.cast_mut());
             free_((*c).user.cast_mut());
             let removed = with_state(|s| s.clients.remove_raw(id));

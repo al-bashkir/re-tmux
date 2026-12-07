@@ -2758,7 +2758,6 @@ struct client {
     name: *const u8,
     peer: *mut tmuxpeer,
     user: *const u8,
-    queue: *mut cmdq_list,
 
     control_state: *mut control_state,
     pause_age: c_uint,

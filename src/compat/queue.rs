@@ -207,24 +207,6 @@ where
     }
 }
 
-pub unsafe fn tailq_insert_after<T, D>(head: *mut tailq_head<T>, listelm: *mut T, elm: *mut T)
-where
-    T: Entry<T, D>,
-{
-    unsafe {
-        (*T::entry(elm)).tqe_next = (*T::entry(listelm)).tqe_next;
-
-        if !(*T::entry(elm)).tqe_next.is_null() {
-            (*T::entry((*T::entry(elm)).tqe_next)).tqe_prev = &raw mut (*T::entry(elm)).tqe_next;
-        } else {
-            (*head).tqh_last = &raw mut (*T::entry(elm)).tqe_next;
-        }
-
-        (*T::entry(listelm)).tqe_next = elm;
-        (*T::entry(elm)).tqe_prev = &raw mut (*T::entry(listelm)).tqe_next;
-    }
-}
-
 pub unsafe fn tailq_remove<T, D>(head: *mut tailq_head<T>, elm: *mut T)
 where
     T: Entry<T, D>,
