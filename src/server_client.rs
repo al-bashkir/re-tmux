@@ -263,7 +263,8 @@ pub unsafe fn server_client_create(fd: i32) -> *mut client {
         (*c).fd = -1;
         (*c).out_fd = -1;
 
-        rb_init(&raw mut (*c).files);
+        // The memory is zeroed, so write the map in place (no drop of what is there).
+        std::ptr::write(&raw mut (*c).files, client_files::new());
 
         (*c).tty.sx = 80;
         (*c).tty.sy = 24;
@@ -491,10 +492,7 @@ pub unsafe fn server_client_lost(c: *mut client) {
         status_prompt_clear(c);
         status_message_clear(NonNull::new_unchecked(c));
 
-        for cf in rb_foreach(&raw mut (*c).files).map(NonNull::as_ptr) {
-            (*cf).error = libc::EINTR;
-            file_fire_done(cf);
-        }
+        file_lost_client(client_id_of(c), libc::EINTR);
 
         with_state(|s| s.clients.close(ClientId((*c).id)));
         log_debug!("lost client {:p}", c);
@@ -623,6 +621,8 @@ pub unsafe extern "C-unwind" fn server_client_free(_fd: i32, _events: i16, arg: 
 
         if (*c).references == 0 {
             drop((*c).redraw_scene.take());
+            // The files hold a reference to the client, so none is left.
+            drop(std::mem::take(&mut (*c).files));
             cmdq_free(id);
             free_((*c).name.cast_mut());
             free_((*c).user.cast_mut());
@@ -2682,13 +2682,9 @@ pub unsafe fn server_client_check_exit(c: *mut client, force: i32) {
                 }
             }
         }
-        if force == 0 {
-            for cf in rb_foreach(&raw mut (*c).files).map(NonNull::as_ptr) {
-                if EVBUFFER_LENGTH((*cf).buffer) != 0 {
-                    server_client_start_exit_timer(c);
-                    return;
-                }
-            }
+        if force == 0 && file_has_unsent(client_id_of(c)) {
+            server_client_start_exit_timer(c);
+            return;
         }
         (*c).flags |= client_flag::EXITED;
 
@@ -3109,12 +3105,12 @@ pub unsafe fn server_client_dispatch(imsg: *mut imsg, arg: *mut c_void) {
                 | msgtype::MSG_WRITE_DONE
                 | msgtype::MSG_READ
                 | msgtype::MSG_READ_DONE => {
-                    let files = &raw mut (*c).files;
+                    let id = client_id_of(c);
                     let error = match type_ {
-                        msgtype::MSG_WRITE_READY => file_write_ready(files, imsg),
-                        msgtype::MSG_WRITE_DONE => file_write_done(files, imsg),
-                        msgtype::MSG_READ => file_read_data(files, imsg),
-                        _ => file_read_done(files, imsg),
+                        msgtype::MSG_WRITE_READY => file_write_ready(id, imsg),
+                        msgtype::MSG_WRITE_DONE => file_write_done(id, imsg),
+                        msgtype::MSG_READ => file_read_data(id, imsg),
+                        _ => file_read_done(id, imsg),
                     };
                     if error != 0 {
                         break 'bad;

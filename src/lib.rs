@@ -2586,33 +2586,6 @@ enum prompt_type {
     PROMPT_TYPE_INVALID = 0xff,
 }
 
-// File in client.
-type client_file_cb = Option<unsafe fn(*mut client, *mut u8, i32, i32, *mut evbuffer, *mut c_void)>;
-#[repr(C)]
-struct client_file {
-    c: *mut client,
-    peer: *mut tmuxpeer,
-    tree: *mut client_files,
-
-    references: i32,
-    stream: i32,
-
-    path: *mut u8,
-    buffer: *mut evbuffer,
-    event: *mut bufferevent,
-
-    fd: i32,
-    error: i32,
-    closed: i32,
-
-    cb: client_file_cb,
-    data: *mut c_void,
-
-    entry: rb_entry<client_file>,
-}
-type client_files = rb_head<client_file>;
-RB_GENERATE!(client_files, client_file, entry, discr_entry, file_cmp);
-
 /// Visible range array element.
 #[derive(Copy, Clone)]
 struct visible_range {
