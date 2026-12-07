@@ -870,6 +870,53 @@ pub unsafe fn cmd_list_any_have(cmdlist: *mut cmd_list, flag: cmd_flag) -> bool 
     unsafe { (*cmdlist).any_have(flag) }
 }
 
+/// The place of a mouse event in a pane that has the offsets `xoff` and `yoff` and the size `sx`
+/// and `sy`: the column and the line in the pane, or none if the event is not in the pane. The
+/// last event is the one before it (`last`).
+fn mouse_at_in(
+    (xoff, yoff, sx, sy): (i32, i32, u32, u32),
+    m: &mouse_event,
+    last: bool,
+) -> Option<(u32, u32)> {
+    // C `u_int` sums, which wrap.
+    let x = if last { m.lx } else { m.x }.wrapping_add(m.ox);
+    let mut y = if last { m.ly } else { m.y }.wrapping_add(m.oy);
+    log_debug!(
+        "{}: x={}, y={}{}",
+        "cmd_mouse_at",
+        x,
+        y,
+        if last { " (last)" } else { "" }
+    );
+
+    if m.statusat == 0 && y >= m.statuslines {
+        y -= m.statuslines;
+    }
+
+    // The offsets are signed and may be negative; the positions are not.
+    if (x as i32) < xoff || (x as i32) >= xoff.wrapping_add(sx as i32) {
+        return None;
+    }
+    if (y as i32) < yoff || (y as i32) >= yoff.wrapping_add(sy as i32) {
+        return None;
+    }
+
+    Some((x.wrapping_sub(xoff as u32), y.wrapping_sub(yoff as u32)))
+}
+
+/// The column and the line of a mouse event in a pane (live or closed), or none if the event is
+/// not in the pane.
+pub fn mouse_at(wp: PaneId, m: &mouse_event, last: bool) -> Option<(u32, u32)> {
+    let place = with_state(|st| st.panes.with_any(wp, |wp| (wp.xoff, wp.yoff, wp.sx, wp.sy)))?;
+    mouse_at_in(place, m, last)
+}
+
+/// `mouse_at` for a pane pointer (adapter for the callers that hold the pane): the result is 0 and
+/// the column and line are in `xp` and `yp` (when they are not null), or -1.
+///
+/// # Safety
+///
+/// `wp` is a live or closed pane and `m` a valid mouse event.
 pub unsafe fn cmd_mouse_at(
     wp: *mut window_pane,
     m: *mut mouse_event,
@@ -877,109 +924,114 @@ pub unsafe fn cmd_mouse_at(
     yp: *mut c_uint,
     last: c_int,
 ) -> c_int {
+    // SAFETY: as the caller says.
+    let (wp, m) = unsafe { (pane_id_of(wp), &*m) };
+    let Some((x, y)) = mouse_at(wp, m, last != 0) else {
+        return -1;
+    };
+
+    // SAFETY: the caller gives valid pointers, or null.
     unsafe {
-        let x: u32;
-        let mut y: u32;
-
-        if last != 0 {
-            x = (*m).lx + (*m).ox;
-            y = (*m).ly + (*m).oy;
-        } else {
-            x = (*m).x + (*m).ox;
-            y = (*m).y + (*m).oy;
-        }
-        log_debug!(
-            "{}: x={}, y={}{}",
-            "cmd_mouse_at",
-            x,
-            y,
-            if last != 0 { " (last)" } else { "" }
-        );
-
-        if (*m).statusat == 0 && y >= (*m).statuslines {
-            y -= (*m).statuslines;
-        }
-
-        // The offsets are signed and may be negative; the positions are not.
-        if (x as i32) < (*wp).xoff || (x as i32) >= (*wp).xoff.wrapping_add((*wp).sx as i32) {
-            return -1;
-        }
-
-        if (y as i32) < (*wp).yoff || (y as i32) >= (*wp).yoff.wrapping_add((*wp).sy as i32) {
-            return -1;
-        }
-
         if !xp.is_null() {
-            *xp = x.wrapping_sub((*wp).xoff as u32);
+            *xp = x;
         }
         if !yp.is_null() {
-            *yp = y.wrapping_sub((*wp).yoff as u32);
+            *yp = y;
         }
-        0
     }
+    0
 }
 
+/// The session of a mouse event, and its winlink: the current one, or the one that shows the
+/// window of the event. There is no result if the event is not valid or has no session, or if its
+/// session or window is gone. The winlink is none if the session has no current winlink, or does
+/// not show the window.
+pub fn mouse_window(m: &mouse_event) -> Option<(SessionId, Option<WinlinkId>)> {
+    if !m.valid || m.s == -1 {
+        return None;
+    }
+    let s = SessionId(m.s as u32);
+    with_state(|st| st.sessions.find(s))?;
+
+    let wl = if m.w == -1 {
+        session_curw(s)
+    } else {
+        let w = WindowId(m.w as u32);
+        with_state(|st| st.windows.find(w))?;
+        session_winlink_ids(s).find(|&wl| winlink_window(wl) == Some(w))
+    };
+    Some((s, wl))
+}
+
+/// The pane of a mouse event in the window of a winlink: the pane of the event or the active pane
+/// (which can be none). There is no result if the pane is gone or not in the window, or if another
+/// pane is modal.
+pub fn mouse_pane_in(wl: WinlinkId, m: &mouse_event) -> Option<Option<PaneId>> {
+    let w = winlink_window(wl)?;
+    let (active, modal) = with_state(|st| st.windows.with_any(w, |w| (w.active_id, w.modal_id)))?;
+
+    let wp = if m.wp == -1 {
+        active
+    } else {
+        let wp = PaneId(m.wp as u32);
+        with_state(|st| st.panes.find(wp))?;
+        if !window_has_pane_id(w, wp) {
+            return None;
+        }
+        Some(wp)
+    };
+    if modal.is_some() && wp != modal {
+        return None;
+    }
+    Some(wp)
+}
+
+/// `mouse_window` for pointers (adapter for the callers that hold the session and the winlink):
+/// the session is in `sp` (when it is not null) also when there is no winlink.
+///
+/// # Safety
+///
+/// `m` is a valid mouse event, and `sp` is valid for a write or null.
 pub unsafe fn cmd_mouse_window(
     m: *mut mouse_event,
     sp: *mut *mut session,
 ) -> Option<NonNull<winlink>> {
-    unsafe {
-        let s: *mut session;
-
-        if !(*m).valid {
-            return None;
-        }
-        if (*m).s == -1
-            || ({
-                s = transmute_ptr(session_find_by_id((*m).s as u32));
-                s.is_null()
-            })
-        {
-            return None;
-        }
-        let wl = if (*m).w == -1 {
-            NonNull::new((*s).curw)
-        } else {
-            let w = window_find_by_id((*m).w as u32);
-            if w.is_null() {
-                return None;
-            }
-            winlink_find_by_window(&raw mut (*s).windows, w)
-        };
-        if !sp.is_null() {
-            *sp = s;
-        }
-        wl
+    // SAFETY: as the caller says.
+    let (s, wl) = mouse_window(unsafe { &*m })?;
+    if !sp.is_null() {
+        // SAFETY: as the caller says.
+        unsafe { *sp = session_ptr(s) };
     }
+    wl.and_then(|wl| NonNull::new(winlink_ptr(wl)))
 }
 
+/// `mouse_pane` for pointers (adapter for the callers that hold the session, the winlink and the
+/// pane): the session is in `sp` and the winlink in `wlp` (when they are not null); the session
+/// also when the pane is not found.
+///
+/// # Safety
+///
+/// `m` is a valid mouse event, and `sp` and `wlp` are valid for a write or null.
 pub unsafe fn cmd_mouse_pane(
     m: *mut mouse_event,
     sp: *mut *mut session,
     wlp: *mut *mut winlink,
 ) -> Option<NonNull<window_pane>> {
-    unsafe {
-        let wl = cmd_mouse_window(m, sp)?;
-        let wp;
-
-        if (*m).wp == -1 {
-            wp = NonNull::new((*(*wl.as_ptr()).window).active);
-        } else {
-            wp = Some(NonNull::new(window_pane_find_by_id((*m).wp as u32))?);
-            if !window_has_pane((*wl.as_ptr()).window, wp.unwrap().as_ptr()) {
-                return None;
-            }
-        }
-        let modal = (*(*wl.as_ptr()).window).modal;
-        if !modal.is_null() && wp.map(NonNull::as_ptr) != Some(modal) {
-            return None;
-        }
-
-        if !wlp.is_null() {
-            *wlp = wl.as_ptr();
-        }
-        wp
+    // SAFETY: as the caller says.
+    let (s, wl) = mouse_window(unsafe { &*m })?;
+    if !sp.is_null() {
+        // SAFETY: as the caller says.
+        unsafe { *sp = session_ptr(s) };
     }
+    let wl = wl?;
+    // SAFETY: as the caller says.
+    let wp = mouse_pane_in(wl, unsafe { &*m })?;
+
+    if !wlp.is_null() {
+        // SAFETY: as the caller says.
+        unsafe { *wlp = winlink_ptr(wl) };
+    }
+    wp.and_then(|wp| NonNull::new(pane_ptr(wp)))
 }
 
 /// Replace the first %% or any %idx in template by s. %% is intended for use in single quotes, so
@@ -1249,5 +1301,51 @@ mod test {
         assert_eq!(replace(b"set %1", "it's \"$x\""), b"set it's \"$x\"");
         // Only the first %% is replaced; another index is left alone.
         assert_eq!(replace(b"'%%' '%%' %2", "a'b"), b"'a'\\''b' '%%' %2");
+    }
+
+    /// A mouse event at (`x`, `y`) with the offsets and the status line given.
+    fn mouse_event_at(x: u32, y: u32, ox: u32, oy: u32, statusat: i32) -> mouse_event {
+        mouse_event {
+            valid: true,
+            ignore: 0,
+            key: 0,
+            statusat,
+            statuslines: 1,
+            x,
+            y,
+            b: 0,
+            lx: 1,
+            ly: 1,
+            lb: 0,
+            ox,
+            oy,
+            s: -1,
+            w: -1,
+            wp: -1,
+            sgr_type: 0,
+            sgr_b: 0,
+        }
+    }
+
+    #[test]
+    fn mouse_place_in_a_pane() {
+        // A pane at column 41, line 2, 40 columns wide and 10 lines high.
+        let pane = (41, 2, 40, 10);
+        let at = |m: &mouse_event, last| mouse_at_in(pane, m, last);
+
+        assert_eq!(at(&mouse_event_at(41, 2, 0, 0, 1), false), Some((0, 0)));
+        assert_eq!(at(&mouse_event_at(80, 11, 0, 0, 1), false), Some((39, 9)));
+        // One column or one line outside the pane on each side.
+        assert_eq!(at(&mouse_event_at(40, 2, 0, 0, 1), false), None);
+        assert_eq!(at(&mouse_event_at(81, 2, 0, 0, 1), false), None);
+        assert_eq!(at(&mouse_event_at(41, 1, 0, 0, 1), false), None);
+        assert_eq!(at(&mouse_event_at(41, 12, 0, 0, 1), false), None);
+        // The offsets move the event; the status line at the top moves the lines back.
+        assert_eq!(at(&mouse_event_at(1, 1, 40, 1, 1), false), Some((0, 0)));
+        assert_eq!(at(&mouse_event_at(41, 3, 0, 0, 0), false), Some((0, 0)));
+        // The last event is the one in `lx` and `ly`.
+        assert_eq!(at(&mouse_event_at(41, 2, 0, 0, 1), true), None);
+        // A position that wraps (C `u_int`) is outside, and does not panic.
+        assert_eq!(at(&mouse_event_at(u32::MAX, 2, 2, 0, 1), false), None);
     }
 }
