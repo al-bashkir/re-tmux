@@ -351,15 +351,6 @@ pub fn events_fire_winlink_id(name: &str, wl: WinlinkId) {
     events_fire(name, ep);
 }
 
-/// Fire a winlink event (adapter for the callers that have a winlink pointer).
-///
-/// # Safety
-/// `wl` points to a valid winlink.
-pub unsafe fn events_fire_winlink(name: &str, wl: *mut winlink) {
-    // SAFETY: the caller gives a valid winlink.
-    events_fire_winlink_id(name, unsafe { (*wl).id });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

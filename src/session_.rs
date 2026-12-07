@@ -140,6 +140,10 @@ pub fn session_set_curw_id(s: SessionId, wl: Option<WinlinkId>) {
 ///
 /// # Safety
 /// `s` points to a live or closed session, and `wl` is null or points to a live winlink.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the tests of the objects set them up with it")
+)]
 pub unsafe fn session_set_curw(s: *mut session, wl: *mut winlink) {
     // SAFETY: the caller gives a valid session, and a valid winlink if `wl` is not null.
     session_set_curw_id(SessionId(unsafe { (*s).id }), unsafe {

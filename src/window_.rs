@@ -169,6 +169,10 @@ pub unsafe fn winlink_count(wwl: *mut winlinks) -> u32 {
 ///
 /// # Safety
 /// `wwl` points to an index that stays valid for this call.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the tests of the objects set them up with it")
+)]
 pub unsafe fn winlink_add(wwl: *mut winlinks, idx: i32) -> *mut winlink {
     // SAFETY: the caller gives a valid index. The reference lives for this call only.
     index_add(unsafe { &mut *wwl }, idx).map_or(null_mut(), winlink_ptr)
@@ -190,6 +194,10 @@ fn window_unlink_winlink(w: WindowId, wl: WinlinkId) {
 ///
 /// # Safety
 /// `wl` points to a live winlink and `s` to a live or closed session.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the tests of the objects set them up with it")
+)]
 pub unsafe fn winlink_set_session(wl: *mut winlink, s: *mut session) {
     // SAFETY: the caller gives a valid winlink and session.
     winlink_set_session_id(unsafe { (*wl).id }, SessionId(unsafe { (*s).id }));
@@ -218,6 +226,10 @@ pub fn winlink_set_window_id(wl: WinlinkId, w: WindowId) {
 ///
 /// # Safety
 /// `wl` points to a live winlink and `w` to a live or closed window.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the tests of the objects set them up with it")
+)]
 pub unsafe fn winlink_set_window(wl: *mut winlink, w: *mut window) {
     // SAFETY: the caller gives a valid winlink and window.
     winlink_set_window_id(unsafe { (*wl).id }, WindowId(unsafe { (*w).id }));
@@ -246,6 +258,10 @@ fn winlink_free(wl: WinlinkId) {
 ///
 /// # Safety
 /// `wwl` points to an index that stays valid for this call, and `wl` to a live winlink.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the tests of the objects set them up with it")
+)]
 pub unsafe fn winlink_remove(wwl: *mut winlinks, wl: *mut winlink) {
     // SAFETY: the caller gives a valid winlink.
     let (id, idx) = unsafe { ((*wl).id, (*wl).idx) };
@@ -540,6 +556,10 @@ pub fn winlink_stack_remove_id(s: SessionId, wl: WinlinkId) {
 ///
 /// # Safety
 /// `s` points to a live or closed session, and `wl` is null or points to a live winlink.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the tests of the objects set them up with it")
+)]
 pub unsafe fn winlink_stack_remove(s: *mut session, wl: *mut winlink) {
     if wl.is_null() {
         return;
@@ -1293,6 +1313,10 @@ pub fn window_link_modal_id(w: WindowId, wp: Option<PaneId>) {
 ///
 /// # Safety
 /// `w` points to a live or closed window, and `wp` is null or points to a live or closed pane.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the tests of the objects set them up with it")
+)]
 pub unsafe fn window_link_modal(w: *mut window, wp: *mut window_pane) {
     // SAFETY: the caller gives a valid window, and a valid pane if it is not null.
     unsafe { window_link_modal_id(window_id_of(w), pane_id_opt(wp)) }
@@ -1932,21 +1956,6 @@ pub fn window_add_pane_id(
     // function (a non-null window that the table holds); no window is removed in between.
     unsafe { redraw_invalidate_scene(wptr) };
     Some(wp)
-}
-
-/// `window_add_pane_id` for the old code that has pointers.
-///
-/// # Safety
-/// `w` points to a live window, and `other` is null or points to a live pane.
-pub unsafe fn window_add_pane(
-    w: *mut window,
-    other: *mut window_pane,
-    hlimit: u32,
-    flags: spawn_flags,
-) -> *mut window_pane {
-    // SAFETY: the caller gives a valid window, and a valid pane if `other` is not null.
-    let (w, other) = unsafe { (window_id_of(w), pane_id_opt(other)) };
-    window_add_pane_id(w, other, hlimit, flags).map_or(null_mut(), pane_ptr_any)
 }
 
 /// The active and the modal pane of a window, or none if the window is gone.

@@ -418,13 +418,6 @@ impl OwnedOptions {
     }
 
     /// The set of options, to change.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the rewritten code of the objects sets options with it"
-        )
-    )]
     pub fn get_mut(&mut self) -> &mut options {
         // SAFETY: the set is valid and owned by this value, and `&mut self` is the only way to a
         // reference (see the type).

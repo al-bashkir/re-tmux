@@ -11,6 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use crate::compat::{closefrom, fdforkpty::fdforkpty};
 use crate::libc::{
     _exit, SIG_BLOCK, SIG_SETMASK, STDERR_FILENO, STDIN_FILENO, TCSANOW, VERASE, close, execl,
@@ -21,481 +23,745 @@ use crate::options_::*;
 use crate::utempter::utempter_add_record;
 use crate::*;
 
-pub unsafe fn spawn_log(from: &str, sc: *mut spawn_context) {
-    unsafe {
-        let s = (*sc).s;
-        let wl = (*sc).wl;
-        let wp0 = (*sc).wp0;
-        let name = if (*sc).name.is_null() {
-            c!("none")
-        } else {
-            (*sc).name
-        };
-        type tmp_type = [u8; 128];
-        let mut tmp = MaybeUninit::<tmp_type>::uninit();
+/// The graph part of a spawn context, as IDs. The command code makes the context with pointers:
+/// `read` and `write` are the only places that follow them.
+struct Spawn {
+    s: SessionId,
+    wl: Option<WinlinkId>,
+    wp0: Option<PaneId>,
+    cell: Option<LayoutCellId>,
+    flags: spawn_flags,
+    idx: i32,
+}
 
-        log_debug!("{}: name={}, flags={:#x}", from, _s(name), (*sc).flags);
-
-        if !wl.is_null() && !wp0.is_null() {
-            _ = xsnprintf_!(
-                tmp.as_mut_ptr().cast(),
-                size_of::<tmp_type>(),
-                "wl={} wp0=%{}",
-                (*wl).idx,
-                (*wp0).id,
-            );
-        } else if !wl.is_null() {
-            _ = xsnprintf_!(
-                tmp.as_mut_ptr().cast(),
-                size_of::<tmp_type>(),
-                "wl={} wp0=none",
-                (*wl).idx,
-            );
-        } else if !wp0.is_null() {
-            _ = xsnprintf_!(
-                tmp.as_mut_ptr().cast(),
-                size_of::<tmp_type>(),
-                "wl=none wp0=%{}",
-                (*wp0).id,
-            );
-        } else {
-            _ = xsnprintf_!(
-                tmp.as_mut_ptr().cast(),
-                size_of::<tmp_type>(),
-                "wl=none wp0=none",
-            );
+impl Spawn {
+    /// # Safety
+    /// `sc` points to a valid context: `s` points to a valid session, and `wl` and `wp0` are null
+    /// or point to valid objects.
+    unsafe fn read(sc: *const spawn_context) -> Self {
+        // SAFETY: as the caller says.
+        unsafe {
+            Self {
+                s: session_id_of((*sc).s),
+                wl: NonNull::new((*sc).wl).map(|wl| (*wl.as_ptr()).id),
+                wp0: NonNull::new((*sc).wp0).map(|wp| pane_id_of(wp.as_ptr())),
+                cell: (*sc).cell(),
+                flags: (*sc).flags,
+                idx: (*sc).idx,
+            }
         }
-        log_debug!(
-            "{}: s=${} {} idx={}",
-            from,
-            (*s).id,
-            _s(tmp.as_ptr().cast::<i8>()),
-            (*sc).idx
-        );
     }
+
+    /// Write the winlink, the first pane and the flags back to the context, as C changes them in
+    /// place. A winlink that is gone is null.
+    ///
+    /// # Safety
+    /// `sc` points to a valid context.
+    unsafe fn write(&self, sc: *mut spawn_context) {
+        // SAFETY: as the caller says.
+        unsafe {
+            (*sc).wl = self.wl.map_or(null_mut(), winlink_ptr);
+            (*sc).wp0 = self.wp0.map_or(null_mut(), pane_ptr_any);
+            (*sc).flags = self.flags;
+        }
+    }
+}
+
+/// A number option of a session (0 if the session or its options are gone).
+fn session_number_option(s: SessionId, name: &str) -> i64 {
+    with_state(|st| {
+        st.sessions
+            .with_any(s, |s| s.options.as_ref().map(|o| o.get().number(name)))
+    })
+    .flatten()
+    .unwrap_or(0)
+}
+
+/// The name of a session.
+fn session_name(s: SessionId) -> String {
+    with_state(|st| st.sessions.with_any(s, |s| s.name.to_string())).unwrap_or_default()
+}
+
+/// Log a spawn context.
+///
+/// # Safety
+/// `sc` points to a valid context: its name is null or a C string.
+unsafe fn spawn_log(from: &str, sc: *const spawn_context, g: &Spawn) {
+    // SAFETY: as the caller says.
+    let name = unsafe { (*sc).name };
+    let name = if name.is_null() { c!("none") } else { name };
+
+    // SAFETY: `name` is a C string.
+    let shown = unsafe { _s(name) };
+    log_debug!("{}: name={}, flags={:#x}", from, shown, g.flags);
+
+    let tmp = match (g.wl, g.wp0) {
+        (Some(wl), Some(wp)) => format!("wl={} wp0=%{}", winlink_idx(wl).unwrap_or(0), wp.0),
+        (Some(wl), None) => format!("wl={} wp0=none", winlink_idx(wl).unwrap_or(0)),
+        (None, Some(wp)) => format!("wl=none wp0=%{}", wp.0),
+        (None, None) => "wl=none wp0=none".to_string(),
+    };
+    log_debug!("{}: s=${} {} idx={}", from, g.s.0, tmp, g.idx);
 }
 
 /// Fire the event for a new pane, with its command and current path.
-unsafe fn spawn_fire_pane_created(sc: *mut spawn_context, wp: *mut window_pane) {
-    unsafe {
-        let mut ep = event_payload_create();
-        let pane = pane_id_of(wp);
+fn spawn_fire_pane_created(g: &Spawn, wp: PaneId) {
+    let mut ep = event_payload_create();
 
-        events_set_target_winlink_pane(&mut ep, (*sc).wl, pane);
-        event_payload_set_session_id(&mut ep, "session", session_id_of((*sc).s));
-        events_set_window_of_pane(&mut ep, "window", pane);
-        event_payload_set_int(&mut ep, "window_index", (*(*sc).wl).idx);
-        event_payload_set_pane_id(&mut ep, "pane", pane);
-
-        let cmd = if (*wp).argc != 0 {
-            cmd_stringify_argv((*wp).argc, (*wp).argv)
-        } else {
-            String::new()
-        };
-        if !cmd.is_empty() {
-            event_payload_set_string(&mut ep, "pane_command", cmd.as_bytes());
-        } else if !(*wp).shell.is_null() {
-            event_payload_set_string(
-                &mut ep,
-                "pane_command",
-                CStr::from_ptr((*wp).shell.cast()).to_bytes(),
-            );
-        }
-
-        if !(*wp).cwd.is_null() {
-            event_payload_set_string(
-                &mut ep,
-                "pane_current_path",
-                CStr::from_ptr((*wp).cwd.cast()).to_bytes(),
-            );
-        }
-
-        let flags = (*sc).flags;
-        event_payload_set_int(
-            &mut ep,
-            "created_empty",
-            flags.intersects(SPAWN_EMPTY) as i32,
-        );
-        event_payload_set_int(
-            &mut ep,
-            "created_respawn",
-            flags.intersects(SPAWN_RESPAWN) as i32,
-        );
-
-        events_fire("pane-created", ep);
+    if let Some(wl) = g.wl.map(winlink_ptr).filter(|wl| !wl.is_null()) {
+        // SAFETY: the table gave the winlink just now, and it is in a session.
+        unsafe { events_set_target_winlink_pane(&mut ep, wl, wp) };
     }
-}
+    event_payload_set_session_id(&mut ep, "session", g.s);
+    events_set_window_of_pane(&mut ep, "window", wp);
+    event_payload_set_int(
+        &mut ep,
+        "window_index",
+        g.wl.and_then(winlink_idx).unwrap_or(0),
+    );
+    event_payload_set_pane_id(&mut ep, "pane", wp);
 
-pub unsafe fn spawn_window(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut winlink {
-    unsafe {
-        let s = (*sc).s;
-        let mut idx = (*sc).idx;
-        let mut w: *mut window;
-
-        spawn_log("spawn_window", sc);
-
-        // If the window already exists, we are respawning, so destroy all the
-        // panes except one.
-        if (*sc).flags.intersects(spawn_flags::SPAWN_RESPAWN) {
-            w = (*(*sc).wl).window;
-            if !(*sc).flags.intersects(SPAWN_KILL)
-                && window_panes(w)
-                    .map(NonNull::as_ptr)
-                    .any(|wp| (*wp).fd != -1)
-            {
-                *cause = format_nul!("window {}:{} still active", (*s).name, (*(*sc).wl).idx,);
-                return null_mut();
-            }
-
-            (*sc).wp0 = window_respawn_first_pane(w);
-            window_pane_resize((*sc).wp0, (*w).sx, (*w).sy);
-
-            layout_init(window_id_of(w), pane_id_of((*sc).wp0));
-            window_link_active(w, null_mut());
-            window_set_active_pane(w, (*sc).wp0, 0);
-        }
-
-        // Otherwise we have no window so we will need to create one. First
-        // check if the given index already exists and destroy it if so.
-        if !(*sc).flags.intersects(SPAWN_RESPAWN) && idx != -1 {
-            let wl = winlink_find_by_index(&raw mut (*s).windows, idx);
-            if !wl.is_null() && !(*sc).flags.intersects(SPAWN_KILL) {
-                *cause = format_nul!("index {} in use", idx);
-                return null_mut();
-            }
-            if !wl.is_null() {
-                // Can't use session_detach as it won't detach the only window.
-                (*wl).flags &= !WINLINK_ALERTFLAGS;
-                events_fire_winlink("window-unlinked", wl);
-                winlink_stack_remove(s, wl);
-                winlink_remove(&raw mut (*s).windows, wl);
-
-                if (*s).curw == wl {
-                    session_set_curw(s, null_mut());
-                    (*sc).flags &= !SPAWN_DETACHED;
-                }
-            }
-        }
-
-        // Then create a window if needed.
-        if !(*sc).flags.intersects(SPAWN_RESPAWN) {
-            if idx == -1 {
-                idx = -1 - options_get_number_((*s).options_ptr(), "base-index") as i32;
-            }
-            (*sc).wl = winlink_add(&raw mut (*s).windows, idx);
-            if (*sc).wl.is_null() {
-                *cause = format_nul!("couldn't add window {}", idx);
-                return null_mut();
-            }
-            let tc = (*sc).tc;
-            let size = default_window_size(
-                (!tc.is_null()).then(|| client_id_of(tc)),
-                session_id_of(s),
-                None,
-                None,
-            );
-            w = window_create(size.sx, size.sy, size.xpixel, size.ypixel);
-            if w.is_null() {
-                winlink_remove(&raw mut (*s).windows, (*sc).wl);
-                *cause = format_nul!("couldn't create window {idx}");
-                return null_mut();
-            }
-            if (*s).curw.is_null() {
-                session_set_curw(s, (*sc).wl);
-            }
-            winlink_set_session((*sc).wl, s);
-            (*w).latest = (*sc).tc.cast();
-            winlink_set_window((*sc).wl, w);
-        } else {
-            w = null_mut();
-        }
-        (*sc).flags |= SPAWN_NONOTIFY;
-
-        // Spawn the pane.
-        let wp = spawn_pane(sc, cause);
-        if wp.is_null() {
-            if !(*sc).flags.intersects(SPAWN_RESPAWN) {
-                winlink_remove(&raw mut (*s).windows, (*sc).wl);
-            }
-            return null_mut();
-        }
-
-        // Set the name of the new window.
-        if !(*sc).flags.intersects(SPAWN_RESPAWN) {
-            // The name was checked, expanded and cleaned by the command.
-            if !(*sc).name.is_null() {
-                (*w).set_name_bytes(CStr::from_ptr((*sc).name.cast()).to_bytes());
-                options_set_number((*w).options_ptr(), "automatic-rename", 0);
+    let fields = with_state(|st| st.panes.with_any(wp, |p| (p.argc, p.argv, p.shell, p.cwd)));
+    if let Some((argc, argv, shell, cwd)) = fields {
+        // SAFETY: the arguments, the shell and the directory of a pane are C strings that
+        // `spawn_pane` has just stored (the pane owns them until it is freed).
+        unsafe {
+            let cmd = if argc != 0 {
+                cmd_stringify_argv(argc, argv)
             } else {
-                let name = default_window_name(window_id_of(w));
-                (*w).set_name_bytes(name.as_bytes());
+                String::new()
+            };
+            if !cmd.is_empty() {
+                event_payload_set_string(&mut ep, "pane_command", cmd.as_bytes());
+            } else if !shell.is_null() {
+                event_payload_set_string(
+                    &mut ep,
+                    "pane_command",
+                    CStr::from_ptr(shell.cast()).to_bytes(),
+                );
             }
-            window_set_fill_cells(w);
-        }
 
-        // Switch to the new window if required.
-        if !(*sc).flags.intersects(SPAWN_DETACHED) {
-            session_select(s, (*(*sc).wl).idx);
+            if !cwd.is_null() {
+                event_payload_set_string(
+                    &mut ep,
+                    "pane_current_path",
+                    CStr::from_ptr(cwd.cast()).to_bytes(),
+                );
+            }
         }
+    }
 
-        // Fire notification if new window.
-        if !(*sc).flags.intersects(SPAWN_RESPAWN) {
-            events_fire_window("window-created", window_id_of(w));
-            events_fire_winlink("window-linked", (*sc).wl);
+    event_payload_set_int(
+        &mut ep,
+        "created_empty",
+        g.flags.intersects(SPAWN_EMPTY) as i32,
+    );
+    event_payload_set_int(
+        &mut ep,
+        "created_respawn",
+        g.flags.intersects(SPAWN_RESPAWN) as i32,
+    );
+
+    events_fire("pane-created", ep);
+}
+
+/// Make a window, or respawn the first pane of the one that the context has.
+///
+/// # Safety
+/// `sc` points to a valid context (see `Spawn::read`) with an empty or valid name, and `cause`
+/// points to a place for the error text.
+pub unsafe fn spawn_window(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut winlink {
+    // SAFETY: as the caller says.
+    let mut g = unsafe { Spawn::read(sc) };
+    // SAFETY: as the caller says.
+    let result = unsafe { spawn_window_graph(sc, &mut g) };
+    // SAFETY: as the caller says.
+    unsafe { g.write(sc) };
+    match result {
+        Ok(wl) => winlink_ptr(wl),
+        Err(text) => {
+            // SAFETY: as the caller says.
+            unsafe { *cause = format_nul!("{}", text) };
+            null_mut()
         }
-
-        session_group_synchronize_from(session_id_of(s));
-        (*sc).wl
     }
 }
 
-pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut window_pane {
-    unsafe {
-        let item = (*sc).item;
-        let s = (*sc).s;
-        // There is no command queue item when the pane is not made by a command (the editor of
-        // a mode): the session of the pane and the client of the context stand in for them.
-        let (ts, c) = if item.is_null() {
-            (s, (*sc).tc)
-        } else {
-            ((*cmdq_get_target(item)).s, cmdq_get_client(item))
+/// The steps of `spawn_window` on IDs. An error is the text that the user sees.
+///
+/// # Safety
+/// `sc` points to a valid context.
+unsafe fn spawn_window_graph(sc: *mut spawn_context, g: &mut Spawn) -> Result<WinlinkId, String> {
+    let s = g.s;
+    let mut idx = g.idx;
+    let respawn = g.flags.intersects(SPAWN_RESPAWN);
+
+    // SAFETY: as the caller says.
+    unsafe { spawn_log("spawn_window", sc, g) };
+
+    // If the window already exists, we are respawning, so destroy all the
+    // panes except one.
+    let mut window = None;
+    if respawn {
+        let (Some(wl), Some(w)) = (g.wl, g.wl.and_then(winlink_window)) else {
+            return Err(String::new());
         };
-        let w = (*(*sc).wl).window;
-        let new_wp: *mut window_pane;
-        let child: *mut Environ;
-        let ee: *const EnvironEntry;
-        let argv: *mut *mut u8;
-        let argvp: *mut *mut u8;
-        let argv0: *mut u8;
-        let mut cwd: *mut u8;
-        let new_cwd: *mut u8;
+        if !g.flags.intersects(SPAWN_KILL) && window_has_active_pane(w) {
+            return Err(format!(
+                "window {}:{} still active",
+                session_name(s),
+                winlink_idx(wl).unwrap_or(0),
+            ));
+        }
+
+        // SAFETY: the table gave the pointer of a live window just now.
+        let wp0 = unsafe { window_respawn_first_pane(window_ptr(w)) };
+        // SAFETY: the pane is the first pane of the window, which the call above gave back.
+        let Some(wp0) = NonNull::new(wp0).map(|wp| unsafe { pane_id_of(wp.as_ptr()) }) else {
+            return Err(String::new());
+        };
+        g.wp0 = Some(wp0);
+        let (sx, sy) =
+            with_state(|st| st.windows.with_any(w, |win| (win.sx, win.sy))).unwrap_or_default();
+        window_pane_resize_id(wp0, sx, sy);
+
+        layout_init(w, wp0);
+        window_link_active_id(w, None);
+        window_set_active_pane_id(w, wp0, false);
+        window = Some(w);
+    }
+
+    // Otherwise we have no window so we will need to create one. First
+    // check if the given index already exists and destroy it if so.
+    if !respawn && idx != -1 {
+        let existing = session_winlink_at(s, idx);
+        if existing.is_some() && !g.flags.intersects(SPAWN_KILL) {
+            return Err(format!("index {idx} in use"));
+        }
+        if let Some(wl) = existing {
+            // Can't use session_detach as it won't detach the only window.
+            winlink_update_flags(wl, |f| *f &= !WINLINK_ALERTFLAGS);
+            events_fire_winlink_id("window-unlinked", wl);
+            winlink_stack_remove_id(s, wl);
+            session_winlink_remove(s, wl);
+
+            if session_curw(s) == Some(wl) {
+                session_set_curw_id(s, None);
+                g.flags &= !SPAWN_DETACHED;
+            }
+        }
+    }
+
+    // Then create a window if needed.
+    if !respawn {
+        if idx == -1 {
+            idx = -1 - session_number_option(s, "base-index") as i32;
+        }
+        let Some(wl) = session_winlink_add(s, idx) else {
+            return Err(format!("couldn't add window {idx}"));
+        };
+        g.wl = Some(wl);
+        // SAFETY: as the caller says.
+        let tc = unsafe { (*sc).tc };
+        // SAFETY: the client of a context is null or valid.
+        let size = default_window_size(
+            NonNull::new(tc).map(|tc| unsafe { client_id_of(tc.as_ptr()) }),
+            s,
+            None,
+            None,
+        );
+        // SAFETY: a new window has no precondition: the pointer is its own.
+        let w = unsafe { window_create(size.sx, size.sy, size.xpixel, size.ypixel) };
+        if w.is_null() {
+            session_winlink_remove(s, wl);
+            return Err(format!("couldn't create window {idx}"));
+        }
+        // SAFETY: `window_create` gave a valid window.
+        let w = unsafe { window_id_of(w) };
+        if session_curw(s).is_none() {
+            session_set_curw_id(s, Some(wl));
+        }
+        with_state(|st| st.windows.with_mut_any(w, |win| win.latest = tc.cast()));
+        winlink_set_window_id(wl, w);
+        window = Some(w);
+    }
+    g.flags |= SPAWN_NONOTIFY;
+
+    // Spawn the pane.
+    // SAFETY: as the caller says.
+    if let Err(text) = unsafe { spawn_pane_graph(sc, g) } {
+        if !respawn && let Some(wl) = g.wl {
+            session_winlink_remove(s, wl);
+        }
+        return Err(text);
+    }
+    let (Some(wl), Some(w)) = (g.wl, window) else {
+        return Err(String::new());
+    };
+
+    // Set the name of the new window.
+    if !respawn {
+        // The name was checked, expanded and cleaned by the command.
+        // SAFETY: as the caller says, the name is null or a C string.
+        let name = unsafe {
+            let name = (*sc).name;
+            (!name.is_null()).then(|| CStr::from_ptr(name.cast()).to_bytes().to_vec())
+        };
+        if let Some(name) = name {
+            with_state(|st| {
+                st.windows.with_mut_any(w, |win| {
+                    win.set_name_bytes(&name);
+                    if let Some(oo) = win.options.as_mut() {
+                        oo.get_mut().set_number("automatic-rename", 0);
+                    }
+                })
+            });
+        } else {
+            // SAFETY: `spawn_pane` has just stored the arguments and the shell of the pane, and
+            // nothing writes them now.
+            let name = unsafe { default_window_name(w) };
+            with_state(|st| {
+                st.windows
+                    .with_mut_any(w, |win| win.set_name_bytes(name.as_bytes()))
+            });
+        }
+        // SAFETY: the table gives the pointer of the live window just now.
+        unsafe { window_set_fill_cells(window_ptr(w)) };
+    }
+
+    // Switch to the new window if required.
+    if !g.flags.intersects(SPAWN_DETACHED) {
+        session_select_id(s, winlink_idx(wl).unwrap_or(0));
+    }
+
+    // Fire notification if new window.
+    if !respawn {
+        events_fire_window("window-created", w);
+        events_fire_winlink_id("window-linked", wl);
+    }
+
+    session_group_synchronize_from(s);
+    Ok(wl)
+}
+
+/// True if a pane of the window has a process (a file descriptor).
+fn window_has_active_pane(w: WindowId) -> bool {
+    window_pane_ids_of(w, PaneList::Panes)
+        .into_iter()
+        .any(|wp| with_state(|st| st.panes.with_any(wp, |p| p.fd != -1)) == Some(true))
+}
+
+/// The current winlink of a session.
+fn session_curw(s: SessionId) -> Option<WinlinkId> {
+    with_state(|st| st.sessions.with_any(s, |s| s.curw_id)).flatten()
+}
+
+/// Make a pane in a window, or respawn one (see `Spawn`).
+///
+/// # Safety
+/// `sc` points to a valid context (see `Spawn::read`) that has a winlink, and `cause` points to a
+/// place for the error text.
+pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut window_pane {
+    // SAFETY: as the caller says.
+    let g = unsafe { Spawn::read(sc) };
+    // SAFETY: as the caller says.
+    match unsafe { spawn_pane_graph(sc, &g) } {
+        Ok(wp) => pane_ptr_any(wp),
+        Err(text) => {
+            // SAFETY: as the caller says.
+            unsafe { *cause = format_nul!("{}", text) };
+            null_mut()
+        }
+    }
+}
+
+/// The working directory of a new pane, a C string that the caller frees (null if the pane keeps
+/// the directory that it has). The directory of the command is expanded as a format, and a
+/// relative one is joined to the directory of the client (adapter for the format and the client
+/// code, which take pointers).
+///
+/// # Safety
+/// `sc` points to a valid context; `item` is null or a valid item; `c` and `ts` are what
+/// `server_client_get_cwd` takes (null or valid clients and sessions).
+unsafe fn spawn_cwd(
+    sc: *const spawn_context,
+    flags: spawn_flags,
+    item: *mut cmdq_item,
+    c: *mut client,
+    ts: *mut session,
+) -> *mut u8 {
+    // SAFETY: as the caller says.
+    unsafe {
+        if !(*sc).cwd.is_null() {
+            let mut cwd = if item.is_null() {
+                xstrdup((*sc).cwd).as_ptr()
+            } else {
+                format_single_cstr(item, (*sc).cwd, c, ts, null_mut(), null_mut())
+            };
+            if *cwd != b'/' {
+                let mut joined = CStr::from_ptr(server_client_get_cwd(c, ts).cast())
+                    .to_bytes()
+                    .to_vec();
+                if *cwd != b'\0' {
+                    joined.push(b'/');
+                }
+                joined.extend_from_slice(CStr::from_ptr(cwd.cast()).to_bytes());
+                joined.push(b'\0');
+                let new_cwd = xstrdup(joined.as_ptr()).as_ptr();
+                free_(cwd);
+                cwd = new_cwd;
+            }
+            cwd
+        } else if !flags.intersects(SPAWN_RESPAWN) {
+            xstrdup(server_client_get_cwd(c, ts)).as_ptr()
+        } else {
+            null_mut()
+        }
+    }
+}
+
+/// Get rid of the old process of a pane that is respawned: its buffer, its descriptor, its modes,
+/// its screen and its parser, and what the control clients had queued (adapter for the pane
+/// input and output code).
+///
+/// # Safety
+/// `wp` is a live pane that has no process (or has one that `SPAWN_KILL` says to replace).
+unsafe fn spawn_reset_pane(wp: PaneId) {
+    let wp = pane_ptr_any(wp);
+    // SAFETY: the table gave the pane just now. Its buffer, descriptor, parser and offsets are
+    // written by the pane code (window_.rs, input.rs), which does not run here.
+    unsafe {
+        if !(*wp).event.is_null() {
+            bufferevent_free((*wp).event);
+            (*wp).event = null_mut();
+        }
+        if (*wp).fd != -1 {
+            close((*wp).fd);
+            (*wp).fd = -1;
+        }
+        window_pane_reset_mode_all(wp);
+        screen_reinit(&mut (*wp).base);
+        if !(*wp).ictx.is_null() {
+            input_free((*wp).ictx);
+            (*wp).ictx = null_mut();
+        }
+
+        // The old buffer is gone and the new one starts empty, so
+        // offsets into the old buffer no longer mean anything. Reset
+        // them, and drop output control clients still had queued.
+        (*wp).offset.used = 0;
+        (*wp).base_offset = 0;
+        (*wp).pipe_offset.used = 0;
+        for loop_ in all_clients().map(NonNull::as_ptr) {
+            if (*loop_).flags.intersects(client_flag::CONTROL) {
+                control_reset_pane(loop_, wp);
+            }
+        }
+
+        (*wp).flags &= !(window_pane_flags::PANE_STATUSREADY | window_pane_flags::PANE_STATUSDRAWN);
+    }
+}
+
+/// Store the command, the arguments and the working directory in a new pane (adapter for the
+/// spawn code of the process, which reads them as C strings).
+///
+/// # Safety
+/// `sc` points to a valid context; `cwd` is null or a C string that this call takes.
+unsafe fn spawn_set_command(sc: *const spawn_context, g: &Spawn, wp: PaneId, cwd: *mut u8) {
+    let new_wp = pane_ptr_any(wp);
+    let s = session_ptr_any(g.s);
+    // SAFETY: the table gave the pane and the session just now. The arguments, the shell and the
+    // directory of a pane are written here and in `spawn_process`, and read by the pane code.
+    unsafe {
         let mut cmd: *const u8;
         let argc;
-        let mut idx: u32 = 0;
+        let argv: *mut *mut u8;
+
+        // Now we have a pane with nothing running in it ready for the new
+        // process. Work out the command and arguments and store the working
+        // directory.
+        if (*sc).argc == 0 && !g.flags.intersects(SPAWN_RESPAWN) {
+            cmd = options_get_string_((*s).options_ptr(), "default-command");
+            if !cmd.is_null() && *cmd != b'\0' {
+                argc = 1;
+                argv = &raw mut cmd as *mut *mut u8;
+            } else {
+                argc = 0;
+                argv = null_mut();
+            }
+        } else {
+            argc = (*sc).argc;
+            argv = (*sc).argv;
+        }
+        if !cwd.is_null() {
+            free_((*new_wp).cwd);
+            (*new_wp).cwd = cwd;
+        }
+
+        // Replace the stored arguments if there are new ones. If not, the
+        // existing ones will be used (they will only exist for respawn).
+        if argc > 0 {
+            cmd_free_argv((*new_wp).argc, (*new_wp).argv);
+            (*new_wp).argc = argc;
+            (*new_wp).argv = cmd_copy_argv(argc, argv);
+        }
+    }
+}
+
+/// The steps of `spawn_pane` on IDs. An error is the text that the user sees.
+///
+/// # Safety
+/// `sc` points to a valid context that has a winlink.
+unsafe fn spawn_pane_graph(sc: *mut spawn_context, g: &Spawn) -> Result<PaneId, String> {
+    let s = g.s;
+    // SAFETY: as the caller says.
+    let item = unsafe { (*sc).item };
+    // There is no command queue item when the pane is not made by a command (the editor of
+    // a mode): the session of the pane and the client of the context stand in for them.
+    // SAFETY: the item is null or valid; the target of an item has a session or null.
+    let (ts, c) = unsafe {
+        if item.is_null() {
+            (session_ptr_any(s), (*sc).tc)
+        } else {
+            ((*cmdq_get_target(item)).s, cmdq_get_client(item))
+        }
+    };
+    let (Some(wl), Some(w)) = (g.wl, g.wl.and_then(winlink_window)) else {
+        return Err(String::new());
+    };
+
+    // SAFETY: as the caller says.
+    unsafe { spawn_log("spawn_pane", sc, g) };
+
+    if g.flags.intersects(spawn_flags::SPAWN_MODAL) {
+        if !g.flags.intersects(spawn_flags::SPAWN_FLOATING) {
+            return Err("modal pane must be floating".to_string());
+        }
+        let modal = with_state(|st| st.windows.with_any(w, |win| win.modal_id)).flatten();
+        if modal.is_some() {
+            return Err("window already has a modal pane".to_string());
+        }
+    }
+
+    // SAFETY: as the caller says; `c` and `ts` come from the item or the context.
+    let cwd = unsafe { spawn_cwd(sc, g.flags, item, c, ts) };
+
+    // If we are respawning then get rid of the old process. Otherwise
+    // either create a new cell or assign to the one we are given.
+    let hlimit = session_number_option(s, "history-limit") as u32;
+    let new_wp;
+    if g.flags.intersects(SPAWN_RESPAWN) {
+        let Some(wp0) = g.wp0 else {
+            // SAFETY: `cwd` is null or a C string that nothing else holds.
+            unsafe { free_(cwd) };
+            return Err(String::new());
+        };
+        let active = with_state(|st| st.panes.with_any(wp0, |p| p.fd != -1)) == Some(true);
+        if active && !g.flags.intersects(SPAWN_KILL) {
+            let (idx, _) = window_pane_index_id(wp0);
+            // SAFETY: `cwd` is null or a C string that nothing else holds.
+            unsafe { free_(cwd) };
+            return Err(format!(
+                "pane {}:{}.{} still active",
+                session_name(s),
+                winlink_idx(wl).unwrap_or(0),
+                idx
+            ));
+        }
+        // SAFETY: the pane is live (the table holds it).
+        unsafe { spawn_reset_pane(wp0) };
+        new_wp = wp0;
+    } else {
+        let added = if let Some(lc) = g.cell {
+            let added = window_add_pane_id(w, g.wp0, hlimit, g.flags);
+            if let Some(added) = added {
+                layout_assign_pane(lc, added, g.flags.intersects(SPAWN_ZOOM));
+            }
+            added
+        } else {
+            let added = window_add_pane_id(w, None, hlimit, g.flags);
+            if let Some(added) = added {
+                layout_init(w, added);
+            }
+            added
+        };
+        let Some(added) = added else {
+            // SAFETY: `cwd` is null or a C string that nothing else holds.
+            unsafe { free_(cwd) };
+            return Err(String::new());
+        };
+        new_wp = added;
+
+        if g.flags.intersects(spawn_flags::SPAWN_FLOATING)
+            && let Some((cw, lc)) = layout_pane_cell(new_wp)
+        {
+            layout_set_cell_floating(cw, lc, true);
+        }
+        if g.flags.intersects(spawn_flags::SPAWN_FLOATOVERZOOM) {
+            with_state(|st| {
+                st.panes.with_mut_any(new_wp, |p| {
+                    p.flags |= window_pane_flags::PANE_FLOATOVERZOOM;
+                })
+            });
+        }
+
+        // If the window is currently zoomed, window_set_active_pane calls window_unzoom,
+        // which copies back the saved_layout_cell. A respawned pane keeps its own.
+        let zoomed = with_state(|st| {
+            st.windows
+                .with_any(w, |win| win.flags.intersects(window_flag::ZOOMED))
+        }) == Some(true);
+        if zoomed {
+            with_state(|st| {
+                st.panes
+                    .with_mut_any(new_wp, |p| p.saved_layout_cell = p.layout_cell)
+            });
+        }
+    }
+
+    // SAFETY: as the caller says; `cwd` is null or a C string that this call takes.
+    unsafe { spawn_set_command(sc, g, new_wp, cwd) };
+
+    // SAFETY: as the caller says; `c` comes from the item or the context.
+    unsafe { spawn_process(sc, g, new_wp, w, c)? };
+    spawn_fire_pane_created(g, new_wp);
+
+    if g.flags.intersects(SPAWN_RESPAWN) {
+        return Ok(new_wp);
+    }
+    let notify = !g.flags.intersects(SPAWN_NONOTIFY);
+    if g.flags.intersects(spawn_flags::SPAWN_MODAL) {
+        with_state(|st| {
+            st.windows
+                .with_mut_any(w, |win| win.modal_last = win.active_id)
+        });
+        window_link_modal_id(w, Some(new_wp));
+        window_redraw_active_switch_id(w, new_wp);
+        window_set_active_pane_id(w, new_wp, notify);
+    } else {
+        let (active, modal) =
+            with_state(|st| st.windows.with_any(w, |win| (win.active_id, win.modal_id)))
+                .unwrap_or_default();
+        if (!g.flags.intersects(SPAWN_DETACHED) || active.is_none()) && modal.is_none() {
+            window_set_active_pane_id(w, new_wp, notify);
+        }
+    }
+    if notify {
+        events_fire_window("window-layout-changed", w);
+    }
+
+    Ok(new_wp)
+}
+
+/// Start the process of a pane: its environment, its size, and the fork. The child changes its
+/// terminal and runs the command or the shell. The parent gives the pane its descriptor, its
+/// process and its event. A pane of an empty command has no process. If the fork fails, a pane
+/// that was new is taken out of the window again and the error is the text that the user sees
+/// (adapter for the process, pty, environment and signal code, which take pointers).
+///
+/// # Safety
+/// `sc` points to a valid context; `c` is null or a valid client; the pane `wp` is in the window
+/// `w`, and has the arguments, the shell and the directory that `spawn_set_command` stored.
+unsafe fn spawn_process(
+    sc: *mut spawn_context,
+    g: &Spawn,
+    wp: PaneId,
+    w: WindowId,
+    c: *mut client,
+) -> Result<(), String> {
+    let new_wp = pane_ptr_any(wp);
+    let s = session_ptr_any(g.s);
+    let (xpixel, ypixel) =
+        with_state(|st| st.windows.with_any(w, |win| (win.xpixel, win.ypixel))).unwrap_or_default();
+    // SAFETY: the table gave the pane and the session just now. The descriptor, the process, the
+    // terminal name and the flags of the pane are written here, and by the pane code that does not
+    // run here. The child process runs only code of this block until it executes.
+    unsafe {
         let mut now: libc::termios = zeroed();
-        let hlimit: u32;
         let mut ws: libc::winsize = zeroed();
         let mut set: libc::sigset_t = zeroed();
         let mut oldset: libc::sigset_t = zeroed();
-        let key: key_code;
 
-        'complete: {
-            spawn_log("spawn_pane", sc);
+        // Create an environment for this pane.
+        let child = environ_for_session(s, 0);
+        if !(*sc).environ.is_null() {
+            environ_copy((*sc).environ, child);
+        }
+        environ_set!(
+            child,
+            c!("TMUX_PANE"),
+            environ_flags::empty(),
+            "%{}",
+            (*new_wp).id,
+        );
 
-            if (*sc).flags.intersects(spawn_flags::SPAWN_MODAL) {
-                if !(*sc).flags.intersects(spawn_flags::SPAWN_FLOATING) {
-                    *cause = format_nul!("modal pane must be floating");
-                    return null_mut();
-                }
-                if !(*w).modal.is_null() {
-                    *cause = format_nul!("window already has a modal pane");
-                    return null_mut();
-                }
-            }
-
-            if !(*sc).cwd.is_null() {
-                cwd = if item.is_null() {
-                    xstrdup((*sc).cwd).as_ptr()
-                } else {
-                    format_single_cstr(item, (*sc).cwd, c, ts, null_mut(), null_mut())
-                };
-                if *cwd != b'/' {
-                    let mut joined = CStr::from_ptr(server_client_get_cwd(c, ts).cast())
-                        .to_bytes()
-                        .to_vec();
-                    if *cwd != b'\0' {
-                        joined.push(b'/');
-                    }
-                    joined.extend_from_slice(CStr::from_ptr(cwd.cast()).to_bytes());
-                    joined.push(b'\0');
-                    new_cwd = xstrdup(joined.as_ptr()).as_ptr();
-                    free_(cwd);
-                    cwd = new_cwd;
-                }
-            } else if !(*sc).flags.intersects(SPAWN_RESPAWN) {
-                cwd = xstrdup(server_client_get_cwd(c, ts)).as_ptr();
-            } else {
-                cwd = null_mut();
-            }
-
-            // If we are respawning then get rid of the old process. Otherwise
-            // either create a new cell or assign to the one we are given.
-            hlimit = options_get_number_((*s).options_ptr(), "history-limit") as u32;
-            if (*sc).flags.intersects(SPAWN_RESPAWN) {
-                if (*(*sc).wp0).fd != -1 && !(*sc).flags.intersects(SPAWN_KILL) {
-                    window_pane_index((*sc).wp0, &raw mut idx);
-                    *cause = format_nul!(
-                        "pane {}:{}.{} still active",
-                        (*s).name,
-                        (*(*sc).wl).idx,
-                        idx
-                    );
-                    free_(cwd);
-                    return null_mut();
-                }
-                if !(*(*sc).wp0).event.is_null() {
-                    bufferevent_free((*(*sc).wp0).event);
-                    (*(*sc).wp0).event = null_mut();
-                }
-                if (*(*sc).wp0).fd != -1 {
-                    close((*(*sc).wp0).fd);
-                    (*(*sc).wp0).fd = -1;
-                }
-                window_pane_reset_mode_all((*sc).wp0);
-                screen_reinit(&mut (*(*sc).wp0).base);
-                if !(*(*sc).wp0).ictx.is_null() {
-                    input_free((*(*sc).wp0).ictx);
-                    (*(*sc).wp0).ictx = null_mut();
-                }
-
-                // The old buffer is gone and the new one starts empty, so
-                // offsets into the old buffer no longer mean anything. Reset
-                // them, and drop output control clients still had queued.
-                (*(*sc).wp0).offset.used = 0;
-                (*(*sc).wp0).base_offset = 0;
-                (*(*sc).wp0).pipe_offset.used = 0;
-                for loop_ in all_clients().map(NonNull::as_ptr) {
-                    if (*loop_).flags.intersects(client_flag::CONTROL) {
-                        control_reset_pane(loop_, (*sc).wp0);
-                    }
-                }
-
-                new_wp = (*sc).wp0;
-                (*new_wp).flags &=
-                    !(window_pane_flags::PANE_STATUSREADY | window_pane_flags::PANE_STATUSDRAWN);
-            } else {
-                if let Some(lc) = (*sc).cell() {
-                    new_wp = window_add_pane(w, (*sc).wp0, hlimit, (*sc).flags);
-                    layout_assign_pane(lc, pane_id_of(new_wp), (*sc).flags.intersects(SPAWN_ZOOM));
-                } else {
-                    new_wp = window_add_pane(w, null_mut(), hlimit, (*sc).flags);
-                    layout_init(window_id_of(w), pane_id_of(new_wp));
-                }
-
-                if (*sc).flags.intersects(spawn_flags::SPAWN_FLOATING)
-                    && let Some((cw, lc)) = layout_pane_cell(pane_id_of(new_wp))
-                {
-                    layout_set_cell_floating(cw, lc, true);
-                }
-                if (*sc).flags.intersects(spawn_flags::SPAWN_FLOATOVERZOOM) {
-                    (*new_wp).flags |= window_pane_flags::PANE_FLOATOVERZOOM;
-                }
-
-                // If the window is currently zoomed, window_set_active_pane calls window_unzoom,
-                // which copies back the saved_layout_cell. A respawned pane keeps its own.
-                if (*w).flags.intersects(window_flag::ZOOMED) {
-                    (*new_wp).saved_layout_cell = (*new_wp).layout_cell;
-                }
-            }
-
-            // Now we have a pane with nothing running in it ready for the new
-            // process. Work out the command and arguments and store the working
-            // directory.
-            if (*sc).argc == 0 && !(*sc).flags.intersects(SPAWN_RESPAWN) {
-                cmd = options_get_string_((*s).options_ptr(), "default-command");
-                if !cmd.is_null() && *cmd != b'\0' {
-                    argc = 1;
-                    argv = &raw mut cmd as *mut *mut u8;
-                } else {
-                    argc = 0;
-                    argv = null_mut();
-                }
-            } else {
-                argc = (*sc).argc;
-                argv = (*sc).argv;
-            }
-            if !cwd.is_null() {
-                free_((*new_wp).cwd);
-                (*new_wp).cwd = cwd;
-            }
-
-            // Replace the stored arguments if there are new ones. If not, the
-            // existing ones will be used (they will only exist for respawn).
-            if argc > 0 {
-                cmd_free_argv((*new_wp).argc, (*new_wp).argv);
-                (*new_wp).argc = argc;
-                (*new_wp).argv = cmd_copy_argv(argc, argv);
-            }
-
-            // Create an environment for this pane.
-            child = environ_for_session(s, 0);
-            if !(*sc).environ.is_null() {
-                environ_copy((*sc).environ, child);
-            }
-            environ_set!(
-                child,
-                c!("TMUX_PANE"),
-                environ_flags::empty(),
-                "%{}",
-                (*new_wp).id,
-            );
-
-            // Then the PATH environment variable. The session one is replaced from
-            // the client if there is one because otherwise running "tmux new
-            // myprogram" wouldn't work if myprogram isn't in the session's path.
-            if !c.is_null() && (*c).session.is_null() {
-                // only unattached clients
-                ee = environ_find((*c).environ, c!("PATH"));
-                if !ee.is_null() {
-                    environ_set!(
-                        child,
-                        c!("PATH"),
-                        environ_flags::empty(),
-                        "{}",
-                        _s((*ee).value_ptr())
-                    );
-                }
-            }
-            if environ_find(child, c!("PATH")).is_null() {
+        // Then the PATH environment variable. The session one is replaced from
+        // the client if there is one because otherwise running "tmux new
+        // myprogram" wouldn't work if myprogram isn't in the session's path.
+        if !c.is_null() && (*c).session.is_null() {
+            // only unattached clients
+            let ee = environ_find((*c).environ, c!("PATH"));
+            if !ee.is_null() {
                 environ_set!(
                     child,
                     c!("PATH"),
                     environ_flags::empty(),
                     "{}",
-                    _s(_PATH_DEFPATH)
+                    _s((*ee).value_ptr())
                 );
             }
-
-            // Then the shell. If respawning, use the old one.
-            if !(*sc).flags.intersects(SPAWN_RESPAWN) {
-                let mut tmp = options_get_string_((*s).options_ptr(), "default-shell");
-                if !checkshell_(tmp) {
-                    tmp = _PATH_BSHELL;
-                }
-                free_((*new_wp).shell);
-                (*new_wp).shell = xstrdup(tmp).as_ptr();
-            }
+        }
+        if environ_find(child, c!("PATH")).is_null() {
             environ_set!(
                 child,
-                c!("SHELL"),
+                c!("PATH"),
                 environ_flags::empty(),
                 "{}",
-                _s((*new_wp).shell)
+                _s(_PATH_DEFPATH)
             );
+        }
 
-            // Log the arguments we are going to use.
-            log_debug!("spawn_pane: shell={}", _s((*new_wp).shell));
-            if (*new_wp).argc != 0 {
-                let cp = cmd_stringify_argv((*new_wp).argc, (*new_wp).argv);
-                log_debug!("spawn_pane: cmd={}", cp);
+        // Then the shell. If respawning, use the old one.
+        if !g.flags.intersects(SPAWN_RESPAWN) {
+            let mut tmp = options_get_string_((*s).options_ptr(), "default-shell");
+            if !checkshell_(tmp) {
+                tmp = _PATH_BSHELL;
             }
-            log_debug!("spawn_pane: cwd={}", _s((*new_wp).cwd));
-            cmd_log_argv!((*new_wp).argc, (*new_wp).argv, "spawn_pan");
-            environ_log!(child, "spawn_pan: environment ");
+            free_((*new_wp).shell);
+            (*new_wp).shell = xstrdup(tmp).as_ptr();
+        }
+        environ_set!(
+            child,
+            c!("SHELL"),
+            environ_flags::empty(),
+            "{}",
+            _s((*new_wp).shell)
+        );
 
-            // Initialize the window size.
-            memset0(&raw mut ws);
-            ws.ws_col = screen_size_x(&raw mut (*new_wp).base) as u16;
-            ws.ws_row = screen_size_y(&raw mut (*new_wp).base) as u16;
-            ws.ws_xpixel = ((*w).xpixel * ws.ws_col as u32) as u16;
-            ws.ws_ypixel = ((*w).ypixel * ws.ws_row as u32) as u16;
+        // Log the arguments we are going to use.
+        log_debug!("spawn_pane: shell={}", _s((*new_wp).shell));
+        if (*new_wp).argc != 0 {
+            let cp = cmd_stringify_argv((*new_wp).argc, (*new_wp).argv);
+            log_debug!("spawn_pane: cmd={}", cp);
+        }
+        log_debug!("spawn_pane: cwd={}", _s((*new_wp).cwd));
+        cmd_log_argv!((*new_wp).argc, (*new_wp).argv, "spawn_pan");
+        environ_log!(child, "spawn_pan: environment ");
 
-            // Block signals until fork has completed.
-            sigfillset(&raw mut set);
-            sigprocmask(SIG_BLOCK, &raw mut set, &raw mut oldset);
+        // Initialize the window size.
+        memset0(&raw mut ws);
+        ws.ws_col = screen_size_x(&raw mut (*new_wp).base) as u16;
+        ws.ws_row = screen_size_y(&raw mut (*new_wp).base) as u16;
+        ws.ws_xpixel = (xpixel * ws.ws_col as u32) as u16;
+        ws.ws_ypixel = (ypixel * ws.ws_row as u32) as u16;
 
+        // Block signals until fork has completed.
+        sigfillset(&raw mut set);
+        sigprocmask(SIG_BLOCK, &raw mut set, &raw mut oldset);
+
+        'complete: {
             // If the command is empty, don't fork a child process.
-            if (*sc).flags.intersects(SPAWN_EMPTY) {
+            if g.flags.intersects(SPAWN_EMPTY) {
                 (*new_wp).flags |= window_pane_flags::PANE_EMPTY;
                 (*new_wp).base.mode &= !mode_flag::MODE_CURSOR;
                 (*new_wp).base.mode |= mode_flag::MODE_CRLF;
@@ -544,16 +810,16 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
             );
             if (*new_wp).pid == -1 {
                 restore_cwd();
-                *cause = format_nul!("fork failed: {}", strerror(errno!()));
+                let cause = format!("fork failed: {}", strerror(errno!()));
                 (*new_wp).fd = -1;
-                if !(*sc).flags.intersects(SPAWN_RESPAWN) {
+                if !g.flags.intersects(SPAWN_RESPAWN) {
                     server_client_remove_pane(new_wp);
-                    layout_close_pane(pane_id_of(new_wp));
-                    window_remove_pane(w, new_wp);
+                    layout_close_pane(wp);
+                    window_remove_pane_id(w, wp);
                 }
                 sigprocmask(SIG_SETMASK, &raw mut oldset, null_mut());
                 environ_free(child);
-                return null_mut();
+                return Err(cause);
             }
 
             // In the parent process, everything is done now. Change the
@@ -564,13 +830,14 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
                 {
                     // Move the child process into a new cgroup for systemd-oomd
                     // isolation.
-                    if (systemd_move_pid_to_new_cgroup((*new_wp).pid, cause) < 0) {
+                    let mut cause: *mut u8 = null_mut();
+                    if (systemd_move_pid_to_new_cgroup((*new_wp).pid, &raw mut cause) < 0) {
                         log_debug!(
                             "{}: moving pane to new cgroup failed: {}",
                             _s(__func__),
-                            _s(*cause)
+                            _s(cause)
                         );
-                        free_(*cause);
+                        free_(cause);
                     }
                 }
                 break 'complete;
@@ -589,7 +856,7 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
             if let Some(tio) = &(*s).tio {
                 memcpy__(now.c_cc.as_mut_ptr(), tio.c_cc.as_ptr());
             }
-            key = options_get_number_(GLOBAL_OPTIONS, "backspace") as u64;
+            let key = options_get_number_(GLOBAL_OPTIONS, "backspace") as u64;
             if key >= 0x7f {
                 now.c_cc[VERASE] = b'\x7f';
             } else {
@@ -611,7 +878,7 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
             // If given multiple arguments, use execvp(). Copy the arguments to
             // ensure they end in a NULL.
             if (*new_wp).argc != 0 && (*new_wp).argc != 1 {
-                argvp = cmd_copy_argv((*new_wp).argc, (*new_wp).argv);
+                let argvp = cmd_copy_argv((*new_wp).argc, (*new_wp).argv);
                 execvp((*argvp).cast(), argvp.cast());
                 _exit(1);
             }
@@ -621,7 +888,7 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
             let cp = strrchr((*new_wp).shell, b'/' as i32);
             if (*new_wp).argc == 1 {
                 let tmp = *(*new_wp).argv;
-                argv0 = if !cp.is_null() && *cp.add(1) != b'\0' {
+                let argv0 = if !cp.is_null() && *cp.add(1) != b'\0' {
                     format_nul!("{}", _s(cp.add(1)))
                 } else {
                     format_nul!("{}", _s((*new_wp).shell))
@@ -635,7 +902,7 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
                 );
                 _exit(1);
             }
-            argv0 = if !cp.is_null() && *cp.add(1) != b'\0' {
+            let argv0 = if !cp.is_null() && *cp.add(1) != b'\0' {
                 format_nul!("-{}", _s(cp.add(1)))
             } else {
                 format_nul!("-{}", _s((*new_wp).shell))
@@ -658,38 +925,11 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
         (*new_wp).flags &= !window_pane_flags::PANE_EXITED;
 
         sigprocmask(SIG_SETMASK, &raw mut oldset, null_mut());
-        window_pane_set_event_id(PaneId((*new_wp).id));
+        window_pane_set_event_id(wp);
 
         environ_free(child);
-        spawn_fire_pane_created(sc, new_wp);
-
-        if (*sc).flags.intersects(SPAWN_RESPAWN) {
-            return new_wp;
-        }
-        if (*sc).flags.intersects(spawn_flags::SPAWN_MODAL) {
-            (*w).modal_last = (*w).active_id;
-            window_link_modal(w, new_wp);
-            window_redraw_active_switch(w, new_wp);
-            if (*sc).flags.intersects(SPAWN_NONOTIFY) {
-                window_set_active_pane(w, new_wp, 0);
-            } else {
-                window_set_active_pane(w, new_wp, 1);
-            }
-        } else if (!(*sc).flags.intersects(SPAWN_DETACHED) || (*w).active.is_null())
-            && (*w).modal.is_null()
-        {
-            if (*sc).flags.intersects(SPAWN_NONOTIFY) {
-                window_set_active_pane(w, new_wp, 0);
-            } else {
-                window_set_active_pane(w, new_wp, 1);
-            }
-        }
-        if !(*sc).flags.intersects(SPAWN_NONOTIFY) {
-            events_fire_window("window-layout-changed", window_id_of(w));
-        }
-
-        new_wp
     }
+    Ok(())
 }
 
 /// Called with the new text when the editor of `spawn_editor` has finished, or with a null buffer
@@ -706,39 +946,48 @@ pub struct spawn_editor_state {
 }
 
 /// Remove the file of the editor and free the state.
+///
+/// # Safety
+/// `es` was made by `spawn_editor` (a `Box`), and nothing uses it after this call.
 unsafe fn spawn_editor_free(es: *mut spawn_editor_state) {
-    unsafe {
-        let es = Box::from_raw(es);
-        _ = std::fs::remove_file(&es.path);
-    }
+    // SAFETY: as the caller says.
+    let es = unsafe { Box::from_raw(es) };
+    _ = std::fs::remove_file(&es.path);
 }
 
 /// The edit is not wanted any more: the editor goes on, but the callback is not called.
+///
+/// # Safety
+/// `es` is null or points to a state that `spawn_editor` made.
 pub unsafe fn spawn_cancel_editor(es: *mut spawn_editor_state) {
-    unsafe {
-        if es.is_null() {
-            return;
-        }
-        (*es).cb = None;
-        (*es).arg = null_mut();
+    // SAFETY: as the caller says.
+    if let Some(es) = unsafe { es.as_mut() } {
+        es.cb = None;
+        es.arg = null_mut();
     }
 }
 
+/// The process of the editor, or -1 if there is none.
+///
+/// # Safety
+/// `es` is null or points to a state that `spawn_editor` made.
 pub unsafe fn spawn_get_editor_pid(es: *mut spawn_editor_state) -> pid_t {
-    unsafe {
-        if es.is_null() {
-            return -1;
-        }
-        (*es).pid
-    }
+    // SAFETY: as the caller says.
+    unsafe { es.as_ref() }.map_or(-1, |es| es.pid)
 }
 
-/// While an editor is open, say so in the middle of the screen of the mode of the pane.
+/// While an editor is open, say so in the middle of the screen of the mode of the pane (adapter
+/// for the screen code).
+///
+/// # Safety
+/// `wp` is a valid pane and `es` is null or points to a state that `spawn_editor` made.
 pub unsafe fn spawn_editor_draw_waiting(wp: *mut window_pane, es: *mut spawn_editor_state) {
+    if es.is_null() {
+        return;
+    }
+    // SAFETY: as the caller says. The screen is written by the screen code, which does not run
+    // here.
     unsafe {
-        if es.is_null() {
-            return;
-        }
         let s = (*wp).screen;
         let sx = screen_size_x(s);
         let sy = screen_size_y(s);
@@ -785,149 +1034,209 @@ pub unsafe fn spawn_editor_draw_waiting(wp: *mut window_pane, es: *mut spawn_edi
 }
 
 /// The pane of an editor has exited: read the file and call the callback.
+///
+/// # Safety
+/// `wp` is a valid pane. Its editor is null or a state that `spawn_editor` made, and the callback
+/// of the state is valid for its argument.
 pub unsafe fn spawn_editor_finish(wp: *mut window_pane) {
-    unsafe {
+    // SAFETY: as the caller says. The editor field is written by `spawn_editor`.
+    let es = unsafe {
         let es = (*wp).editor;
         if es.is_null() {
             return;
         }
         (*wp).editor = null_mut();
+        es
+    };
 
-        let mut status = 128 + libc::SIGHUP;
-        if (*wp).flags.intersects(window_pane_flags::PANE_STATUSREADY) {
-            if libc::WIFEXITED((*wp).status) {
-                status = libc::WEXITSTATUS((*wp).status);
-            } else if libc::WIFSIGNALED((*wp).status) {
-                status = libc::WTERMSIG((*wp).status) + 128;
-            }
+    let mut status = 128 + libc::SIGHUP;
+    // SAFETY: as the caller says.
+    let (ready, pane_status) = unsafe {
+        (
+            (*wp).flags.intersects(window_pane_flags::PANE_STATUSREADY),
+            (*wp).status,
+        )
+    };
+    if ready {
+        if libc::WIFEXITED(pane_status) {
+            status = libc::WEXITSTATUS(pane_status);
+        } else if libc::WIFSIGNALED(pane_status) {
+            status = libc::WTERMSIG(pane_status) + 128;
         }
+    }
 
-        let Some(cb) = (*es).cb else {
-            spawn_editor_free(es);
-            return;
-        };
-        let arg = (*es).arg;
-        if status != 0 {
-            cb(null_mut(), 0, arg);
-            spawn_editor_free(es);
-            return;
-        }
+    // SAFETY: `es` is a state that `spawn_editor` made, and this call is its last user.
+    let (cb, arg, path) = unsafe { ((*es).cb, (*es).arg, (*es).path.clone()) };
+    let Some(cb) = cb else {
+        // SAFETY: as above.
+        unsafe { spawn_editor_free(es) };
+        return;
+    };
+    if status != 0 {
+        // SAFETY: as the caller says; a null buffer says that the edit failed.
+        unsafe { cb(null_mut(), 0, arg) };
+        // SAFETY: as above.
+        unsafe { spawn_editor_free(es) };
+        return;
+    }
 
-        let mut buf: *mut u8 = null_mut();
-        let mut len = 0;
-        if let Ok(data) = std::fs::read(&(*es).path)
-            && !data.is_empty()
-        {
+    let mut buf: *mut u8 = null_mut();
+    let mut len = 0;
+    if let Ok(data) = std::fs::read(&path)
+        && !data.is_empty()
+    {
+        // SAFETY: the buffer is new, and `data` has `data.len()` bytes for it.
+        unsafe {
             buf = xmalloc(data.len()).as_ptr().cast();
             std::ptr::copy_nonoverlapping(data.as_ptr(), buf, data.len());
-            len = data.len();
         }
-
-        cb(buf, len, arg);
-        spawn_editor_free(es);
+        len = data.len();
     }
+
+    // SAFETY: as the caller says; the callback owns the buffer.
+    unsafe { cb(buf, len, arg) };
+    // SAFETY: as above.
+    unsafe { spawn_editor_free(es) };
 }
 
 /// Run the editor on a copy of `buf` in a floating pane of the current window of the session of
 /// `c`. When it has exited, `cb` gets the new text. Return null if the editor could not be
 /// started.
+///
+/// # Safety
+/// `c` is null or a valid client, and `cb` is valid for `arg`.
 pub unsafe fn spawn_editor(
     c: *mut client,
     buf: &[u8],
     cb: spawn_finish_edit_cb,
     arg: *mut c_void,
 ) -> *mut spawn_editor_state {
-    unsafe {
-        if c.is_null() || (*c).session.is_null() || (*(*c).session).curw.is_null() {
-            return null_mut();
-        }
-        let s = (*c).session;
-        let wl = (*s).curw;
-        let w = (*wl).window;
+    // SAFETY: as the caller says.
+    let Some(client) = NonNull::new(c).map(|c| unsafe { client_id_of(c.as_ptr()) }) else {
+        return null_mut();
+    };
+    let Some(s) = with_state(|st| st.clients.with(client, client_session_id)).flatten() else {
+        return null_mut();
+    };
+    let Some(wl) = session_curw(s) else {
+        return null_mut();
+    };
+    let Some(w) = winlink_window(wl) else {
+        return null_mut();
+    };
 
-        if !(*w).modal.is_null() {
-            return null_mut();
-        }
+    if with_state(|st| st.windows.with_any(w, |win| win.modal_id.is_some())) == Some(true) {
+        return null_mut();
+    }
 
-        let editor = options_get_string_(GLOBAL_OPTIONS, "editor");
-        if *editor == b'\0' {
-            return null_mut();
-        }
+    // SAFETY: the global options are valid, and "editor" is a string option.
+    let editor = unsafe { options_get_string_(GLOBAL_OPTIONS, "editor") };
+    // SAFETY: as above, the string is a C string.
+    if unsafe { *editor } == b'\0' {
+        return null_mut();
+    }
 
-        // The file is made by mkstemp, so that it is private to the user and nobody else can have
-        // made it before.
-        let mut path = *b"/tmp/tmux.XXXXXXXX\0";
-        let fd = libc::mkstemp(path.as_mut_ptr().cast());
-        if fd == -1 {
-            return null_mut();
-        }
-        let path = String::from_utf8_lossy(&path[..path.len() - 1]).into_owned();
-        // SAFETY: fd is a file that mkstemp has just opened and nothing else owns.
-        let mut f = <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd);
-        if std::io::Write::write_all(&mut f, buf).is_err() {
-            drop(f);
-            _ = std::fs::remove_file(&path);
-            return null_mut();
-        }
+    // The file is made by mkstemp, so that it is private to the user and nobody else can have
+    // made it before.
+    let mut path = *b"/tmp/tmux.XXXXXXXX\0";
+    // SAFETY: `path` is a writable C string that ends in the six `X` that mkstemp wants.
+    let fd = unsafe { libc::mkstemp(path.as_mut_ptr().cast()) };
+    if fd == -1 {
+        return null_mut();
+    }
+    let path = String::from_utf8_lossy(&path[..path.len() - 1]).into_owned();
+    // SAFETY: fd is a file that mkstemp has just opened and nothing else owns.
+    let mut f = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+    if std::io::Write::write_all(&mut f, buf).is_err() {
         drop(f);
+        _ = std::fs::remove_file(&path);
+        return null_mut();
+    }
+    drop(f);
 
-        let es = Box::into_raw(Box::new(spawn_editor_state {
-            path,
-            pid: -1,
-            cb,
-            arg,
-        }));
+    let es = Box::into_raw(Box::new(spawn_editor_state {
+        path,
+        pid: -1,
+        cb,
+        arg,
+    }));
 
-        let sx = ((*w).sx * 9 / 10).clamp(PANE_MINIMUM, (*w).sx.max(PANE_MINIMUM));
-        let sy = ((*w).sy * 9 / 10).clamp(PANE_MINIMUM, (*w).sy.max(PANE_MINIMUM));
-        let px = ((*w).sx / 2).saturating_sub(sx / 2);
-        let py = ((*w).sy / 2).saturating_sub(sy / 2);
-        window_push_zoom(w, false, true);
-        let lg = layout_geometry {
-            sx,
-            sy,
-            xoff: px as i32,
-            yoff: py as i32,
-        };
-        let Some(lc) = layout_floating_pane(window_id_of(w), None, lg) else {
-            window_pop_zoom(w);
-            spawn_editor_free(es);
-            return null_mut();
-        };
+    let (wsx, wsy, active) = with_state(|st| {
+        st.windows
+            .with_any(w, |win| (win.sx, win.sy, win.active_id))
+    })
+    .unwrap_or_default();
+    let sx = (wsx * 9 / 10).clamp(PANE_MINIMUM, wsx.max(PANE_MINIMUM));
+    let sy = (wsy * 9 / 10).clamp(PANE_MINIMUM, wsy.max(PANE_MINIMUM));
+    let px = (wsx / 2).saturating_sub(sx / 2);
+    let py = (wsy / 2).saturating_sub(sy / 2);
+    // SAFETY: the table gives the pointer of the live window just now.
+    unsafe { window_push_zoom(window_ptr(w), false, true) };
+    let lg = layout_geometry {
+        sx,
+        sy,
+        xoff: px as i32,
+        yoff: py as i32,
+    };
+    let Some(lc) = layout_floating_pane(w, None, lg) else {
+        // SAFETY: as above.
+        unsafe { window_pop_zoom(window_ptr(w)) };
+        // SAFETY: `es` is the state that was made above, and nothing else has it.
+        unsafe { spawn_editor_free(es) };
+        return null_mut();
+    };
 
-        // The command is the editor and the file, the same text as for the popup editor. The
-        // file name has only letters and digits.
-        let mut cmd = format_nul!("{} {}", _s(editor), (*es).path);
-        let env = environ_create().as_ptr();
-        let mut sc: spawn_context = zeroed();
-        sc.s = s;
-        sc.wl = wl;
-        sc.tc = c;
-        sc.wp0 = (*w).active;
-        sc.set_cell(lc);
-        sc.argc = 1;
-        sc.argv = &raw mut cmd;
-        sc.environ = env;
-        sc.idx = -1;
-        sc.cwd = c!("/tmp/");
-        sc.flags = spawn_flags::SPAWN_FLOATING
-            | spawn_flags::SPAWN_MODAL
-            | spawn_flags::SPAWN_FLOATOVERZOOM;
+    // The command is the editor and the file, the same text as for the popup editor. The
+    // file name has only letters and digits.
+    // SAFETY: `editor` is a C string; the command is a new C string that is freed below.
+    let mut cmd = unsafe { format_nul!("{} {}", _s(editor), (*es).path) };
+    let env = environ_create().as_ptr();
+    // SAFETY: a context is valid with all zero bytes (no pointers, no flags, no cell).
+    let mut sc: spawn_context = unsafe { zeroed() };
+    sc.s = session_ptr_any(s);
+    sc.wl = winlink_ptr(wl);
+    sc.tc = c;
+    sc.wp0 = active.map_or(null_mut(), pane_ptr_any);
+    sc.set_cell(lc);
+    sc.argc = 1;
+    sc.argv = &raw mut cmd;
+    sc.environ = env;
+    sc.idx = -1;
+    sc.cwd = c!("/tmp/");
+    sc.flags =
+        spawn_flags::SPAWN_FLOATING | spawn_flags::SPAWN_MODAL | spawn_flags::SPAWN_FLOATOVERZOOM;
 
-        let mut cause = null_mut();
-        let wp = spawn_pane(&raw mut sc, &raw mut cause);
+    let mut cause = null_mut();
+    // SAFETY: the context is valid, and `cause` is a place for the error text.
+    let wp = unsafe { spawn_pane(&raw mut sc, &raw mut cause) };
+    // SAFETY: `cmd`, `env` and `cause` are C strings and an environment that this function made.
+    unsafe {
         free_(cmd);
         environ_free(env);
-        if wp.is_null() {
-            free_(cause);
-            window_pop_zoom(w);
-            spawn_editor_free(es);
-            return null_mut();
-        }
-        window_pop_zoom(w);
-        options_set_number((*wp).options_ptr(), "remain-on-exit", 0);
-        (*es).pid = (*wp).pid;
-        (*wp).editor = es;
-        es
     }
+    let Some(wp) = NonNull::new(wp).map(|wp| {
+        // SAFETY: `spawn_pane` gave a valid pane.
+        unsafe { pane_id_of(wp.as_ptr()) }
+    }) else {
+        // SAFETY: as above.
+        unsafe { free_(cause) };
+        // SAFETY: as above.
+        unsafe { window_pop_zoom(window_ptr(w)) };
+        // SAFETY: as above.
+        unsafe { spawn_editor_free(es) };
+        return null_mut();
+    };
+    // SAFETY: as above.
+    unsafe { window_pop_zoom(window_ptr(w)) };
+    with_state(|st| {
+        st.panes.with_mut_any(wp, |p| {
+            if let Some(oo) = p.options.as_mut() {
+                oo.get_mut().set_number("remain-on-exit", 0);
+            }
+            // SAFETY: `es` is valid: the pane keeps it until the editor has finished.
+            unsafe { (*es).pid = p.pid };
+            p.editor = es;
+        })
+    });
+    es
 }
