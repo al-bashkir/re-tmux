@@ -129,19 +129,19 @@ pub fn layout_dump(w: WindowId, visible: bool, flags: i32) -> Option<String> {
         } else {
             window_layout_saved_root(w)
         };
-        layout_dump_cell(lcroot, flags)
+        layout_dump_cell(w, lcroot, flags)
     }
 }
 
 /// Dump the layout that starts at a cell.
-unsafe fn layout_dump_cell(lcroot: *mut layout_cell, flags: i32) -> Option<String> {
+unsafe fn layout_dump_cell(w: *mut window, lcroot: *mut layout_cell, flags: i32) -> Option<String> {
     unsafe {
         let old_format = flags & LAYOUT_CUSTOM_OLD_FORMAT != 0;
 
         let dumped = if lcroot.is_null() {
             None
         } else if old_format {
-            layout_append_v1_root(lcroot)
+            layout_append_v1_root(w, lcroot)
                 .map(|layout| format!("{:04x},{layout}", layout_checksum(layout.as_bytes())))
         } else {
             layout_json_cell(lcroot).and_then(|cell| layout_json_dump(&cell))
@@ -352,9 +352,9 @@ unsafe fn layout_custom_create_compat(
 
 /// Write a layout in the version 1 format. The compatibility layout is in a tree of its own,
 /// with no link to the panes: the tree frees it when it is dropped.
-unsafe fn layout_append_v1_root(lcroot: *mut layout_cell) -> Option<String> {
+unsafe fn layout_append_v1_root(w: *mut window, lcroot: *mut layout_cell) -> Option<String> {
     unsafe {
-        if !layout_cell_is_tiled(lcroot) && !layout_cell_has_tiled_child(lcroot) {
+        if !layout_cell_takes_part(w, lcroot) {
             return None;
         }
         let mut tree = LayoutTree::new();
@@ -367,7 +367,7 @@ unsafe fn layout_append_v1_root(lcroot: *mut layout_cell) -> Option<String> {
 }
 
 /// Check layout sizes fit.
-pub unsafe fn layout_check(lc: *mut layout_cell) -> bool {
+pub unsafe fn layout_check(w: *mut window, lc: *mut layout_cell) -> bool {
     unsafe {
         let mut n = 0u32;
 
@@ -375,13 +375,13 @@ pub unsafe fn layout_check(lc: *mut layout_cell) -> bool {
             layout_type::LAYOUT_WINDOWPANE => (),
             layout_type::LAYOUT_LEFTRIGHT => {
                 for lcchild in layout_children(lc) {
-                    if !layout_cell_takes_part(lcchild) {
+                    if !layout_cell_takes_part(w, lcchild) {
                         continue;
                     }
                     if (*lcchild).g.sy != (*lc).g.sy {
                         return false;
                     }
-                    if !layout_check(lcchild) {
+                    if !layout_check(w, lcchild) {
                         return false;
                     }
                     n = n.wrapping_add((*lcchild).g.sx.wrapping_add(1));
@@ -392,13 +392,13 @@ pub unsafe fn layout_check(lc: *mut layout_cell) -> bool {
             }
             layout_type::LAYOUT_TOPBOTTOM => {
                 for lcchild in layout_children(lc) {
-                    if !layout_cell_takes_part(lcchild) {
+                    if !layout_cell_takes_part(w, lcchild) {
                         continue;
                     }
                     if (*lcchild).g.sx != (*lc).g.sx {
                         return false;
                     }
-                    if !layout_check(lcchild) {
+                    if !layout_check(w, lcchild) {
                         return false;
                     }
                     n = n.wrapping_add((*lcchild).g.sy.wrapping_add(1));
@@ -462,7 +462,7 @@ unsafe fn layout_parse_apply(
             return Err(format!("window @{} has no panes", (*w).id));
         }
         loop {
-            let ncells = layout_count_cells(pctx.root, with_floating);
+            let ncells = layout_count_cells(w, pctx.root, with_floating);
             if npanes > ncells {
                 return Err(format!("have {npanes} panes but need {ncells}"));
             }
@@ -492,7 +492,7 @@ unsafe fn layout_parse_apply(
             layout_type::LAYOUT_WINDOWPANE => (),
             layout_type::LAYOUT_LEFTRIGHT => {
                 for lcchild in layout_children(lc) {
-                    if layout_cell_takes_part(lcchild) {
+                    if layout_cell_takes_part(w, lcchild) {
                         sy =(*lcchild).g.sy.wrapping_add(1);
                         sx = sx.wrapping_add((*lcchild).g.sx.wrapping_add(1));
                     }
@@ -500,7 +500,7 @@ unsafe fn layout_parse_apply(
             }
             layout_type::LAYOUT_TOPBOTTOM => {
                 for lcchild in layout_children(lc) {
-                    if layout_cell_takes_part(lcchild) {
+                    if layout_cell_takes_part(w, lcchild) {
                         sx =(*lcchild).g.sx.wrapping_add(1);
                         sy = sy.wrapping_add((*lcchild).g.sy.wrapping_add(1));
                     }
@@ -518,12 +518,12 @@ unsafe fn layout_parse_apply(
         }
 
         // Check the new layout.
-        if !layout_check(lc) {
+        if !layout_check(w, lc) {
             return Err("size mismatch after applying layout".to_string());
         }
 
         // Resize window to the layout size.
-        if layout_cell_takes_part(lc) {
+        if layout_cell_takes_part(w, lc) {
             window_resize(w, (*lc).g.sx, (*lc).g.sy, -1, -1);
         }
 

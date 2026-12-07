@@ -476,7 +476,7 @@ unsafe fn window_panes_get_geometry(
 
         let status = pane_status::try_from(window_get_pane_status((*wp).window))
             .unwrap_or(pane_status::PANE_STATUS_OFF);
-        if layout_add_horizontal_border(root, lc, status) && sy > 1 {
+        if layout_add_horizontal_border((*wp).window, root, lc, status) && sy > 1 {
             if status == pane_status::PANE_STATUS_TOP {
                 y += 1;
             }
@@ -602,7 +602,7 @@ unsafe fn window_panes_mark_pane_status_borders(
             }
 
             let lc = window_panes_cell(wp);
-            if lc.is_null() || !layout_add_horizontal_border(root, lc, status) {
+            if lc.is_null() || !layout_add_horizontal_border(w, root, lc, status) {
                 continue;
             }
 

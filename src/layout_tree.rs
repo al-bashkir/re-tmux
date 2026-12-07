@@ -128,6 +128,45 @@ impl LayoutTree {
             .map_or(std::ptr::null_mut(), |i| self.cells[i].1.as_ptr())
     }
 
+    /// Does a tiled leaf lie below this cell of the tree? One lookup for the whole walk: the
+    /// cells below are reached by the mirror pointers.
+    fn cell_has_tiled_child(&self, lc: &layout_cell) -> bool {
+        if lc.type_ == layout_type::LAYOUT_WINDOWPANE {
+            return false;
+        }
+        lc.cells.iter().any(|item| {
+            // SAFETY: `lc` is a cell of this tree, so the items of its list point to cells that
+            // the tree owns (`check` tests this), and `&self` keeps them alive.
+            let child = unsafe { item.ptr.as_ref() };
+            child.is_tiled() || self.cell_has_tiled_child(child)
+        })
+    }
+
+    /// Does this node have a tiled leaf anywhere below it?
+    pub fn has_tiled_child(&self, id: LayoutCellId) -> bool {
+        self.get(id).is_some_and(|lc| self.cell_has_tiled_child(lc))
+    }
+
+    /// Is this cell tiled, or a node with a tiled cell below it?
+    pub fn takes_part(&self, id: LayoutCellId) -> bool {
+        self.get(id)
+            .is_some_and(|lc| lc.is_tiled() || self.cell_has_tiled_child(lc))
+    }
+
+    /// The cell after `id` in the list of its parent (C `TAILQ_NEXT`).
+    pub fn next_sibling(&self, id: LayoutCellId) -> Option<LayoutCellId> {
+        let cells = &self.get(self.get(id)?.parent?)?.cells;
+        let at = cells.iter().position(|item| item.id == id)?;
+        cells.get(at + 1).map(|item| item.id)
+    }
+
+    /// The cell before `id` in the list of its parent (C `TAILQ_PREV`).
+    pub fn prev_sibling(&self, id: LayoutCellId) -> Option<LayoutCellId> {
+        let cells = &self.get(self.get(id)?.parent?)?.cells;
+        let at = cells.iter().position(|item| item.id == id)?;
+        at.checked_sub(1).map(|at| cells[at].id)
+    }
+
     /// The address of the root, or null.
     pub fn root_ptr(&self) -> *mut layout_cell {
         self.root.map_or(std::ptr::null_mut(), |id| self.ptr(id))
@@ -180,6 +219,21 @@ impl LayoutTree {
             // other `Box` is made from it. Raw pointers to the cell dangle after this, as after
             // the C free.
             drop(unsafe { Box::from_raw(ptr.as_ptr()) });
+        }
+    }
+
+    /// Put a cell last in the list of a node (safe form of `layout_insert_tail`, for tests).
+    #[cfg(test)]
+    pub fn append(&mut self, parent: LayoutCellId, child: LayoutCellId) {
+        let Ok(i) = self.position(child) else {
+            return;
+        };
+        let item = LayoutItem {
+            id: child,
+            ptr: self.cells[i].1,
+        };
+        if let Some(p) = self.get_mut(parent) {
+            p.cells.push(item);
         }
     }
 
@@ -343,20 +397,6 @@ pub unsafe fn layout_children(lc: *mut layout_cell) -> impl Iterator<Item = *mut
     })
 }
 
-/// The cells of a node in reverse order. The list must not change while the iterator lives.
-pub unsafe fn layout_children_rev(
-    lc: *mut layout_cell,
-) -> impl Iterator<Item = *mut layout_cell> {
-    // SAFETY: the caller keeps `lc` valid.
-    let mut i = unsafe { (*lc).cells.len() };
-    std::iter::from_fn(move || {
-        i = i.checked_sub(1)?;
-        // SAFETY: the caller keeps `lc` and its list while the iterator lives.
-        let cells = unsafe { &(*lc).cells };
-        cells.get(i).map(|item| item.ptr.as_ptr())
-    })
-}
-
 /// The first cell of a node, or null (C `TAILQ_FIRST`).
 pub unsafe fn layout_first_child(lc: *mut layout_cell) -> *mut layout_cell {
     // SAFETY: as the functions above.
@@ -381,21 +421,6 @@ pub unsafe fn layout_next_cell(lc: *mut layout_cell) -> *mut layout_cell {
         let at = cells.iter().position(|i| i.id == (*lc).id);
         at.and_then(|at| cells.get(at + 1))
             .map_or(std::ptr::null_mut(), |i| i.ptr.as_ptr())
-    }
-}
-
-/// The cell before `lc` in the list of its parent, or null (C `TAILQ_PREV`).
-pub unsafe fn layout_prev_cell(lc: *mut layout_cell) -> *mut layout_cell {
-    // SAFETY: as `layout_next_cell`.
-    unsafe {
-        let parent = (*lc).parent_ptr;
-        if parent.is_null() {
-            return std::ptr::null_mut();
-        }
-        let cells = &(*parent).cells;
-        let at = cells.iter().position(|i| i.id == (*lc).id);
-        at.and_then(|at| at.checked_sub(1))
-            .map_or(std::ptr::null_mut(), |at| cells[at].ptr.as_ptr())
     }
 }
 
@@ -618,12 +643,13 @@ mod tests {
         unsafe {
             assert_eq!(layout_next_cell(pa), pb);
             assert!(layout_next_cell(pc).is_null());
-            assert!(layout_prev_cell(pa).is_null());
-            assert_eq!(layout_prev_cell(pc), pb);
             assert_eq!((layout_first_child(pr), layout_last_child(pr)), (pa, pc));
             assert_eq!(layout_children(pr).collect::<Vec<_>>(), [pa, pb, pc]);
-            assert_eq!(layout_children_rev(pr).collect::<Vec<_>>(), [pc, pb, pa]);
         }
+        assert_eq!(t.prev_sibling(a), None);
+        assert_eq!(t.prev_sibling(c), Some(b));
+        assert_eq!(t.next_sibling(a), Some(b));
+        assert_eq!(t.next_sibling(c), None);
         let d = t.create(Some(root));
         let pd = t.ptr(d);
         // SAFETY: the cells are in the tree.

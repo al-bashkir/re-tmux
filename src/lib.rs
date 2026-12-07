@@ -85,6 +85,7 @@ cfg_pub_mods! {
     mod layout_custom;
     mod layout_json;
     mod layout_set;
+    mod layout_size;
     mod layout_tree;
     mod menu_;
     mod mode_tree;
@@ -200,6 +201,7 @@ use crate::{
     layout_custom::*,
     layout_json::*,
     layout_set::*,
+    layout_size::*,
     layout_tree::*,
     menu_::*,
     mode_tree::*,
