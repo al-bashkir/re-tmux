@@ -13,10 +13,8 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use std::rc::Rc;
 
-use crate::compat::strlcpy;
-use crate::libc::{strchr, strlen};
 use crate::options_::*;
-use crate::xmalloc::{xrealloc_, xreallocarray_};
+use crate::xmalloc::xreallocarray_;
 use crate::*;
 
 pub mod cmd_attach_session;
@@ -325,17 +323,118 @@ macro_rules! cmd_log_argv {
 }
 pub(crate) use cmd_log_argv;
 
-// Log an argument vector.
-pub unsafe fn cmd_log_argv_(argc: i32, argv: *mut *mut u8, args: std::fmt::Arguments) {
-    unsafe {
-        let prefix = args.to_string();
-        for i in 0..argc {
-            log_debug!("{}: argv[{}]{}", prefix, i, _s(*argv.add(i as usize)));
-        }
+/// An argument vector that does not pack or unpack.
+#[derive(Debug, Eq, PartialEq)]
+pub struct ArgvError;
+
+/// Log an argument vector.
+pub fn argv_log<A: AsRef<[u8]>>(prefix: &str, argv: &[A]) {
+    for (i, arg) in argv.iter().enumerate() {
+        log_debug!("{}: argv[{}]{}", prefix, i, _b(arg.as_ref()));
     }
 }
 
+/// Pack the arguments in `buf` as C strings, one after the other. The text and the NUL of each one
+/// must fit in what is left of `buf`.
+pub fn argv_pack<A: AsRef<[u8]>>(argv: &[A], buf: &mut [u8]) -> Result<(), ArgvError> {
+    if argv.is_empty() {
+        return Ok(());
+    }
+    argv_log("cmd_pack_argv", argv);
+
+    let mut rest = buf;
+    for arg in argv {
+        let arg = until_nul(arg.as_ref());
+        let Some((out, tail)) = rest.split_at_mut_checked(arg.len() + 1) else {
+            return Err(ArgvError);
+        };
+        let (nul, text) = out.split_last_mut().ok_or(ArgvError)?;
+        text.copy_from_slice(arg);
+        *nul = b'\0';
+        rest = tail;
+    }
+    Ok(())
+}
+
+/// Unpack `argc` C strings from `buf`. The last byte of `buf` is made a NUL, so that the last
+/// string ends there.
+pub fn argv_unpack(buf: &mut [u8], argc: c_int) -> Result<Vec<Vec<u8>>, ArgvError> {
+    if argc == 0 {
+        return Ok(Vec::new());
+    }
+    if !(0..=1000).contains(&argc) {
+        return Err(ArgvError);
+    }
+    // There must be a byte to terminate the last string with.
+    let last = buf.last_mut().ok_or(ArgvError)?;
+    *last = b'\0';
+
+    let mut argv = Vec::with_capacity(argc as usize);
+    let mut rest: &[u8] = buf;
+    for _ in 0..argc {
+        if rest.is_empty() {
+            return Err(ArgvError);
+        }
+        let (arg, tail) = rest.split_at(rest.iter().position(|&b| b == 0).unwrap_or(rest.len()));
+        argv.push(arg.to_vec());
+        rest = tail.get(1..).unwrap_or_default();
+    }
+    argv_log("cmd_unpack_argv", &argv);
+
+    Ok(argv)
+}
+
+/// The arguments as one line, each one quoted so that it reads back as one argument.
+pub fn argv_stringify<A: AsRef<[u8]>>(argv: &[A]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    for (i, arg) in argv.iter().enumerate() {
+        let arg = arg.as_ref();
+        let s = args_escape_bytes(arg);
+        log_debug!("{}: {} {} = {}", "cmd_stringify_argv", i, _b(arg), _b(&s));
+
+        if i != 0 {
+            buf.push(b' ');
+        }
+        buf.extend_from_slice(&s);
+    }
+    buf
+}
+
+/// The strings of a C vector: none for a null one.
+///
+/// # Safety
+///
+/// `argv` has `argc` entries, each one null or a valid C string that lives as long as `'a`.
+unsafe fn argv_from_raw<'a>(argc: c_int, argv: *const *mut u8) -> Vec<Option<&'a [u8]>> {
+    (0..argc.max(0) as usize)
+        // SAFETY: as the caller says.
+        .map(|i| unsafe { cstr_bytes(*argv.add(i)) })
+        .collect()
+}
+
+/// Log an argument vector (adapter for the callers that hold `argc` and `argv`).
+///
+/// # Safety
+///
+/// `argv` has `argc` entries, each one null or a valid C string.
+pub unsafe fn cmd_log_argv_(argc: i32, argv: *mut *mut u8, args: std::fmt::Arguments) {
+    // SAFETY: as the caller says.
+    let argv = unsafe { argv_from_raw(argc, argv) };
+    let argv: Vec<&[u8]> = argv
+        .into_iter()
+        .map(|arg| arg.unwrap_or(b"(null)"))
+        .collect();
+    argv_log(&args.to_string(), &argv);
+}
+
+/// Add a copy of `arg` to a C vector (adapter for the callers that hold `argc` and `argv`).
+///
+/// # Safety
+///
+/// `argc` and `argv` are the count and the pointer of a vector from `cmd_append_argv` or
+/// `cmd_copy_argv` (or null and 0), and `arg` is a valid C string.
 pub unsafe fn cmd_append_argv(argc: *mut c_int, argv: *mut *mut *mut u8, arg: *const u8) {
+    // SAFETY: as the caller says.
     unsafe {
         *argv = xreallocarray_::<*mut u8>(*argv, (*argc) as usize + 1).as_ptr();
         *(*argv).add((*argc) as usize) = xstrdup(arg).as_ptr();
@@ -343,126 +442,113 @@ pub unsafe fn cmd_append_argv(argc: *mut c_int, argv: *mut *mut *mut u8, arg: *c
     }
 }
 
-pub unsafe fn cmd_pack_argv(
-    argc: c_int,
-    argv: *mut *mut u8,
-    mut buf: *mut u8,
-    mut len: usize,
-) -> c_int {
-    unsafe {
-        //
-        if argc == 0 {
-            return 0;
-        }
-        cmd_log_argv!(argc, argv, "cmd_pack_argv");
-
-        *buf = b'\0';
-        for i in 0..argc {
-            if strlcpy(buf, *argv.add(i as usize), len) >= len {
-                return -1;
-            }
-            let arglen = strlen(*argv.add(i as usize)) + 1;
-            buf = buf.add(arglen);
-            len -= arglen;
-        }
-
-        0
+/// Pack a C vector in `buf` of `len` bytes (adapter for the client).
+///
+/// # Safety
+///
+/// `argv` has `argc` valid C strings, and `buf` has `len` bytes that can be written.
+pub unsafe fn cmd_pack_argv(argc: c_int, argv: *mut *mut u8, buf: *mut u8, len: usize) -> c_int {
+    if argc == 0 {
+        return 0;
+    }
+    // SAFETY: as the caller says.
+    let (argv, buf) = unsafe {
+        (
+            argv_from_raw(argc, argv),
+            std::slice::from_raw_parts_mut(buf, len),
+        )
+    };
+    let argv: Vec<&[u8]> = argv.into_iter().map(Option::unwrap_or_default).collect();
+    match argv_pack(&argv, buf) {
+        Ok(()) => 0,
+        Err(ArgvError) => -1,
     }
 }
 
+/// Unpack `argc` strings from `buf` of `len` bytes into a new C vector (adapter for the server).
+/// `argv` is not changed when the result is not 0.
+///
+/// # Safety
+///
+/// `buf` has `len` bytes that can be written, and `argv` is valid for a write.
 pub unsafe fn cmd_unpack_argv(
-    mut buf: *mut u8,
-    mut len: usize,
+    buf: *mut u8,
+    len: usize,
     argc: c_int,
     argv: *mut *mut *mut u8,
 ) -> c_int {
-    unsafe {
-        if argc == 0 {
-            return 0;
-        }
-        if !(0..=1000).contains(&argc) {
-            return -1;
-        }
-        // There must be a byte to terminate the last string with.
-        if len == 0 {
-            return -1;
-        }
-        *argv = xcalloc_::<*mut u8>(argc as usize).as_ptr();
-
-        *buf.add(len - 1) = b'\0';
-        for i in 0..argc {
-            if len == 0 {
-                cmd_free_argv(argc, *argv);
-                return -1;
-            }
-
-            let arglen = strlen(buf) + 1;
-            *(*argv).add(i as usize) = xstrdup(buf).as_ptr();
-
-            buf = buf.add(arglen);
-            len -= arglen;
-        }
-        cmd_log_argv!(argc, *argv, "cmd_unpack_argv");
-
-        0
+    if argc == 0 {
+        return 0;
     }
+    if !(0..=1000).contains(&argc) || len == 0 {
+        return -1;
+    }
+    // SAFETY: as the caller says; `len` is not 0, so `buf` is not null.
+    let buf = unsafe { std::slice::from_raw_parts_mut(buf, len) };
+    let Ok(strings) = argv_unpack(buf, argc) else {
+        return -1;
+    };
+
+    let out = xcalloc_::<*mut u8>(argc as usize).as_ptr();
+    for (i, s) in strings.iter().enumerate() {
+        // SAFETY: `out` has `argc` entries, and `strings` has `argc` strings.
+        unsafe { *out.add(i) = xstrdup_bytes(s).as_ptr() };
+    }
+    // SAFETY: the caller gives a valid `argv`.
+    unsafe { *argv = out };
+    0
 }
 
+/// Copy a C vector, with a null at the end.
+///
+/// # Safety
+///
+/// `argv` has `argc` entries, each one null or a valid C string.
 pub unsafe fn cmd_copy_argv(argc: c_int, argv: *const *mut u8) -> *mut *mut u8 {
-    unsafe {
-        if argc == 0 {
-            return null_mut();
-        }
-        let new_argv: *mut *mut u8 = xcalloc(argc as usize + 1, size_of::<*mut u8>())
-            .cast()
-            .as_ptr();
-        for i in 0..argc {
+    if argc == 0 {
+        return null_mut();
+    }
+    let new_argv: *mut *mut u8 = xcalloc(argc as usize + 1, size_of::<*mut u8>())
+        .cast()
+        .as_ptr();
+    for i in 0..argc {
+        // SAFETY: as the caller says; `new_argv` has `argc` + 1 entries.
+        unsafe {
             if !(*argv.add(i as usize)).is_null() {
                 *new_argv.add(i as usize) = xstrdup(*argv.add(i as usize)).as_ptr();
             }
         }
-        new_argv
     }
+    new_argv
 }
 
+/// Free a C vector from `cmd_copy_argv`, `cmd_unpack_argv` or `cmd_append_argv`.
+///
+/// # Safety
+///
+/// `argv` has `argc` strings that nothing else owns, and the caller does not use it after.
 pub unsafe fn cmd_free_argv(argc: c_int, argv: *mut *mut u8) {
-    unsafe {
-        if argc == 0 {
-            return;
-        }
-        for i in 0..argc {
-            free(*argv.add(i as usize) as _);
-        }
-        free(argv as _);
+    if argc == 0 {
+        return;
     }
+    for i in 0..argc {
+        // SAFETY: as the caller says.
+        unsafe { free(*argv.add(i as usize) as _) };
+    }
+    // SAFETY: as the caller says.
+    unsafe { free(argv as _) };
 }
 
+/// The arguments of a C vector as one line (adapter for the callers that hold `argc` and `argv`).
+///
+/// # Safety
+///
+/// `argv` has `argc` valid C strings.
 pub unsafe fn cmd_stringify_argv(argc: c_int, argv: *mut *mut u8) -> String {
-    unsafe {
-        if argc == 0 {
-            return String::new();
-        }
-
-        let mut buf = String::new();
-        for i in 0..argc {
-            let s = args_escape(*argv.add(i as usize));
-            log_debug!(
-                "{}: {} {} = {}",
-                "cmd_stringify_argv",
-                i,
-                _s(*argv.add(i as usize)),
-                _s(s)
-            );
-
-            if i != 0 {
-                buf.push(' ');
-            }
-            buf.push_str(&cstr_to_str(s));
-
-            free(s as _);
-        }
-        buf
-    }
+    // SAFETY: as the caller says.
+    let argv = unsafe { argv_from_raw(argc, argv) };
+    let argv: Vec<&[u8]> = argv.into_iter().map(Option::unwrap_or_default).collect();
+    String::from_utf8_lossy(&argv_stringify(&argv)).into_owned()
 }
 
 pub unsafe fn cmd_get_entry(cmd: *const cmd) -> &'static cmd_entry {
@@ -899,7 +985,7 @@ pub unsafe fn cmd_mouse_pane(
 /// Replace the first %% or any %idx in template by s. %% is intended for use in single quotes, so
 /// ' is escaped. %%% and %idx% are for double quotes, so a list of special characters is escaped.
 /// %idx is left unescaped.
-pub unsafe fn cmd_template_replace(template: *const u8, s: Option<&str>, idx: c_int) -> *mut u8 {
+pub fn template_replace(template: &[u8], s: Option<&[u8]>, idx: c_int) -> Vec<u8> {
     #[derive(PartialEq)]
     enum Quote {
         Nq,
@@ -907,82 +993,88 @@ pub unsafe fn cmd_template_replace(template: *const u8, s: Option<&str>, idx: c_
         Dq,
     }
 
-    unsafe {
-        let dquote = c!("\"\\$;~");
+    // The text and the template are C strings: they end at the first NUL.
+    let template = until_nul(template);
+    let s = until_nul(s.unwrap_or_default());
 
-        if strchr(template, b'%' as i32).is_null() {
-            return xstrdup(template).as_ptr();
-        }
-
-        let mut buf: *mut u8 = xcalloc1::<u8>();
-        let mut len = 0;
-        let mut replaced = 0;
-
-        let mut ptr = template;
-        'outer: while *ptr != b'\0' {
-            let ch = *ptr;
-            ptr = ptr.add(1);
-            'switch: {
-                if matches!(ch, b'%') {
-                    let mut quote;
-                    if *ptr >= b'1' && *ptr <= b'9' && *ptr as i32 - b'0' as i32 == idx {
-                        ptr = ptr.add(1);
-                        quote = Quote::Nq;
-                        if *ptr == b'%' {
-                            quote = Quote::Dq;
-                            ptr = ptr.add(1);
-                        }
-                    } else {
-                        if *ptr != b'%' || replaced != 0 {
-                            break 'switch;
-                        }
-                        replaced = 1;
-                        ptr = ptr.add(1);
-                        quote = Quote::Sq;
-                        if *ptr == b'%' {
-                            quote = Quote::Dq;
-                            ptr = ptr.add(1);
-                        }
-                    }
-
-                    let slen = s.map_or(0, str::len);
-                    if slen >= usize::MAX / 4 || len > usize::MAX - (slen * 4) - 1 {
-                        fatalx("argument too long");
-                    }
-                    buf = xrealloc_(buf, len + (slen * 4) + 1).as_ptr();
-                    // The bytes of the text, as C: a character of more than one byte is not one
-                    // of the quote set.
-                    for c in s.unwrap_or_default().bytes() {
-                        if quote == Quote::Sq && c == b'\'' {
-                            for b in *b"'\\''" {
-                                *buf.add(len) = b;
-                                len += 1;
-                            }
-                            continue;
-                        }
-                        if quote == Quote::Dq && !strchr(dquote, c as i32).is_null() {
-                            *buf.add(len) = b'\\';
-                            len += 1;
-                        }
-                        *buf.add(len) = c;
-                        len += 1;
-                    }
-                    *buf.add(len) = b'\0';
-                    continue 'outer;
-                }
-            } // 'switch
-            if len > usize::MAX - 2 {
-                fatalx("argument too long");
-            }
-            buf = xrealloc_(buf, len + 2).as_ptr();
-            *buf.add(len) = ch;
-            len += 1;
-            *buf.add(len) = b'\0';
-        }
-
-        log_debug!("cmd_template_replace: {} -> {}", _s(template), _s(buf));
-        buf
+    if !template.contains(&b'%') {
+        return template.to_vec();
     }
+
+    let mut out = Vec::with_capacity(template.len() + s.len());
+    let mut replaced = false;
+
+    let mut rest = template;
+    while let Some((&ch, tail)) = rest.split_first() {
+        rest = tail;
+        if ch != b'%' {
+            out.push(ch);
+            continue;
+        }
+
+        // %idx is not quoted, %idx% is for double quotes; the first %% is for single quotes,
+        // %%% for double quotes. A % that is none of these stays as it is.
+        let quote = match rest.split_first() {
+            Some((&digit @ b'1'..=b'9', tail)) if i32::from(digit - b'0') == idx => {
+                rest = tail;
+                match rest.split_first() {
+                    Some((b'%', tail)) => {
+                        rest = tail;
+                        Quote::Dq
+                    }
+                    _ => Quote::Nq,
+                }
+            }
+            Some((b'%', tail)) if !replaced => {
+                replaced = true;
+                rest = tail;
+                match rest.split_first() {
+                    Some((b'%', tail)) => {
+                        rest = tail;
+                        Quote::Dq
+                    }
+                    _ => Quote::Sq,
+                }
+            }
+            _ => {
+                out.push(ch);
+                continue;
+            }
+        };
+
+        // The bytes of the text, as C: a character of more than one byte is not one of the quote
+        // set.
+        for &c in s {
+            if quote == Quote::Sq && c == b'\'' {
+                out.extend_from_slice(b"'\\''");
+                continue;
+            }
+            if quote == Quote::Dq && b"\"\\$;~".contains(&c) {
+                out.push(b'\\');
+            }
+            out.push(c);
+        }
+    }
+
+    log_debug!("cmd_template_replace: {} -> {}", _b(template), _b(&out));
+    out
+}
+
+/// `template_replace` for a C string (adapter for the callers that hold C strings): a new C
+/// string for the caller to free.
+///
+/// # Safety
+///
+/// `template` is a valid C string.
+pub unsafe fn cmd_template_replace(template: *const u8, s: Option<&str>, idx: c_int) -> *mut u8 {
+    // SAFETY: as the caller says.
+    let template = unsafe { CStr::from_ptr(template.cast()) };
+    xstrdup_bytes(&template_replace(
+        template.to_bytes(),
+        s.map(str::as_bytes),
+        idx,
+    ))
+    .as_ptr()
 }
 
 #[cfg(test)]
@@ -1022,6 +1114,64 @@ mod test {
         assert_eq!(unpack(b"a\0", -1).0, -1);
         assert_eq!(unpack(&b"a\0".repeat(1001), 1001).0, -1);
         assert_eq!(unpack(&b"a\0".repeat(1000), 1000).0, 0);
+    }
+
+    #[test]
+    fn argv_unpack_on_slices() {
+        let unpack = |buf: &[u8], argc| argv_unpack(&mut buf.to_vec(), argc);
+        assert_eq!(
+            unpack(b"a\0bc\0", 2),
+            Ok(vec![b"a".to_vec(), b"bc".to_vec()])
+        );
+        assert_eq!(unpack(b"", 0), Ok(vec![]));
+        assert_eq!(unpack(b"a\0", 2), Err(ArgvError));
+        assert_eq!(unpack(b"", 1), Err(ArgvError));
+        assert_eq!(unpack(b"a\0", -1), Err(ArgvError));
+        assert_eq!(unpack(&b"a\0".repeat(1001), 1001), Err(ArgvError));
+        // The last byte is made a NUL, so the last string ends there.
+        assert_eq!(unpack(b"abc", 1), Ok(vec![b"ab".to_vec()]));
+    }
+
+    #[test]
+    fn argv_pack_on_slices() {
+        let pack = |argv: &[&[u8]], len: usize| {
+            let mut buf = vec![b'x'; len];
+            argv_pack(argv, &mut buf).map(|()| buf)
+        };
+        assert_eq!(pack(&[b"a", b"bc"], 5), Ok(b"a\0bc\0".to_vec()));
+        // The text and its NUL must fit; the bytes after the last string stay as they are.
+        assert_eq!(pack(&[b"a", b"bc"], 6), Ok(b"a\0bc\0x".to_vec()));
+        assert_eq!(pack(&[b"a", b"bc"], 4), Err(ArgvError));
+        assert_eq!(pack(&[b"a"], 0), Err(ArgvError));
+        assert_eq!(pack(&[], 0), Ok(vec![]));
+        // A string ends at its first NUL.
+        assert_eq!(pack(&[b"a\0b"], 2), Ok(b"a\0".to_vec()));
+    }
+
+    #[test]
+    fn argv_stringify_quotes_each_argument() {
+        assert_eq!(argv_stringify::<&[u8]>(&[]), b"");
+        assert_eq!(
+            argv_stringify(&[b"a".as_slice(), b"b c", b""]),
+            b"a \"b c\" ''"
+        );
+        // A byte that is not UTF-8 is written as its octal escape.
+        assert_eq!(argv_stringify(&[b"\xffz".as_slice()]), b"\\377z");
+    }
+
+    #[test]
+    fn template_replace_on_bytes() {
+        assert_eq!(
+            template_replace(b"no percent", Some(b"x"), 1),
+            b"no percent"
+        );
+        // Bytes that are not UTF-8 stay as they are, and quotes are put in around them.
+        assert_eq!(template_replace(b"a%%b", Some(b"\xff'"), 1), b"a\xff'\\''b");
+        // A % that is none of the forms stays, also at the end.
+        assert_eq!(template_replace(b"%2 %", Some(b"x"), 1), b"%2 %");
+        // The text is a C string: it ends at its first NUL.
+        assert_eq!(template_replace(b"%1", Some(b"a\0b"), 1), b"a");
+        assert_eq!(template_replace(b"%1", None, 1), b"");
     }
 
     // <https://github.com/richardscollin/tmux-rs/issues/50>
