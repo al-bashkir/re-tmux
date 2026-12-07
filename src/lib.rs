@@ -2429,7 +2429,7 @@ type cmd_parse_result = Result<*mut cmd_list /* cmdlist */, *mut u8 /* error */>
 
 bitflags::bitflags! {
     #[repr(transparent)]
-    #[derive(Copy, Clone, Eq, PartialEq)]
+    #[derive(Copy, Clone, Default, Eq, PartialEq)]
     struct cmd_parse_input_flags: i32 {
         const CMD_PARSE_QUIET = 0x1;
         const CMD_PARSE_PARSEONLY = 0x2;
@@ -2439,49 +2439,40 @@ bitflags::bitflags! {
     }
 }
 
-#[repr(transparent)]
-#[derive(Default)]
-struct AtomicCmdParseInputFlags(std::sync::atomic::AtomicI32);
-impl From<cmd_parse_input_flags> for AtomicCmdParseInputFlags {
-    fn from(value: cmd_parse_input_flags) -> Self {
-        Self(std::sync::atomic::AtomicI32::new(value.bits()))
-    }
-}
-impl AtomicCmdParseInputFlags {
-    fn load(&self) -> cmd_parse_input_flags {
-        cmd_parse_input_flags::from_bits_retain(self.0.load(std::sync::atomic::Ordering::SeqCst))
-    }
-
-    fn intersects(&self, rhs: cmd_parse_input_flags) -> bool {
-        cmd_parse_input_flags::from_bits(self.0.load(std::sync::atomic::Ordering::SeqCst))
-            .unwrap()
-            .intersects(rhs)
-    }
-}
-impl std::ops::BitOrAssign<cmd_parse_input_flags> for &AtomicCmdParseInputFlags {
-    fn bitor_assign(&mut self, rhs: cmd_parse_input_flags) {
-        self.0
-            .fetch_or(rhs.bits(), std::sync::atomic::Ordering::SeqCst);
-    }
-}
-impl std::ops::BitAndAssign<cmd_parse_input_flags> for &AtomicCmdParseInputFlags {
-    fn bitand_assign(&mut self, rhs: cmd_parse_input_flags) {
-        self.0
-            .fetch_and(rhs.bits(), std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
-#[repr(C)]
+/// Where a command string comes from. The parser changes the flags and the line while it runs
+/// (as C does), so they are cells.
 #[derive(Default)]
 struct cmd_parse_input<'a> {
-    flags: AtomicCmdParseInputFlags,
+    flags: std::cell::Cell<cmd_parse_input_flags>,
 
-    file: Option<&'a str>,
-    line: AtomicU32, // work around borrow checker
+    file: Option<&'a [u8]>,
+    line: std::cell::Cell<u32>,
 
-    item: *mut cmdq_item,
-    c: *mut client,
+    item: Option<CmdqItemId>,
+    c: Option<ClientId>,
     fs: cmd_find_state,
+}
+
+impl cmd_parse_input<'_> {
+    /// Set the flags in `add`.
+    fn add_flags(&self, add: cmd_parse_input_flags) {
+        self.flags.set(self.flags.get() | add);
+    }
+
+    /// Clear the flags in `remove`.
+    fn remove_flags(&self, remove: cmd_parse_input_flags) {
+        self.flags.set(self.flags.get() - remove);
+    }
+
+    /// True if one of the flags is set.
+    fn has_flags(&self, flags: cmd_parse_input_flags) -> bool {
+        self.flags.get().intersects(flags)
+    }
+
+    /// Go on to the next line (the number wraps as a C `u_int` does).
+    fn next_line(&self) {
+        self.line.set(self.line.get().wrapping_add(1));
+    }
 }
 
 bitflags::bitflags! {

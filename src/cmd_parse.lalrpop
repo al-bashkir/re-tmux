@@ -1,7 +1,5 @@
 use crate::*;
 
-use std::sync::atomic::Ordering;
-
 use crate::transmute_ptr;
 
 use crate::cmd_parse::{cmd_parse_argument_type, yystype_elif, cmd_parse_state, cmd_parse_command};
@@ -66,18 +64,19 @@ pub Format: NonNull<u8> = {
 
 pub Expanded: NonNull<u8> = {
     <arg1:Format> => unsafe {
-      let pi = (*ps.as_ptr()).input.as_mut().map(|e|&raw mut *e).unwrap_or_default();
-      let c = (*pi).c;
+      let pi = (*ps.as_ptr()).input.unwrap();
+      let c = pi.c.map_or(null_mut(), client_ptr_any);
+      let item = pi.item.map_or(null_mut(), cmdq_item_ptr);
       let flags = format_flags::FORMAT_NOJOBS;
 
       let mut fs = MaybeUninit::<cmd_find_state>::uninit();
-      let fsp = if cmd_find_valid_state(&raw const (*pi).fs) {
-        &(*pi).fs
+      let fsp = if cmd_find_valid_state(&raw const pi.fs) {
+        &pi.fs
       } else {
         cmd_find_from_client(fs.as_mut_ptr(), c, cmd_find_flags::empty());
         fs.as_ptr()
       };
-      let ft = format_create(c, (*pi).item, FORMAT_NONE, flags);
+      let ft = format_create(c, item, FORMAT_NONE, flags);
       format_defaults(ft, c, NonNull::new((*fsp).s_ptr()), NonNull::new((*fsp).wl_ptr()), NonNull::new((*fsp).wp_ptr()));
 
       let value = format_expand(ft, arg1.as_ptr());
@@ -295,13 +294,13 @@ pub Commands: &'static mut cmd_parse_commands = {
 pub Command: &'static mut cmd_parse_command = {
     Assignment => unsafe {
         let command = xcalloc1::<cmd_parse_command>();
-        command.line = (*ps.as_ptr()).input.as_mut().unwrap().line.load(Ordering::SeqCst);
+        command.line = (*ps.as_ptr()).input.as_ref().unwrap().line.get();
         tailq_init(&raw mut command.arguments);
         command
     },
     <_arg1:OptionalAssignment> <arg2:token> => unsafe {
         let command = xcalloc1::<cmd_parse_command>();
-        command.line = (*ps.as_ptr()).input.as_mut().unwrap().line.load(Ordering::SeqCst);
+        command.line = (*ps.as_ptr()).input.as_ref().unwrap().line.get();
         tailq_init(&raw mut command.arguments);
 
         let arg: *mut cmd_parse_argument = xcalloc1::<cmd_parse_argument>();
@@ -312,7 +311,7 @@ pub Command: &'static mut cmd_parse_command = {
     },
     <_arg1:OptionalAssignment> <arg2:token> <arg3:Arguments> => unsafe {
         let command = xcalloc1::<cmd_parse_command>();
-        command.line = (*ps.as_ptr()).input.as_mut().unwrap().line.load(Ordering::SeqCst);
+        command.line = (*ps.as_ptr()).input.as_ref().unwrap().line.get();
         tailq_init(&raw mut command.arguments);
 
         tailq_concat(&raw mut command.arguments, arg3);

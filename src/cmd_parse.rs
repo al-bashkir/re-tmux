@@ -12,8 +12,6 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use std::io::Read as _;
-use std::ops::BitAndAssign as _;
-use std::ops::BitOrAssign as _;
 
 use crate::*;
 
@@ -108,50 +106,36 @@ pub struct cmd_parse_state<'a> {
     pub stack: tailq_head<cmd_parse_scope>,
 }
 
-pub unsafe fn cmd_parse_get_error(file: Option<&str>, line: u32, error: &[u8]) -> CString {
+pub unsafe fn cmd_parse_get_error(file: Option<&[u8]>, line: u32, error: &[u8]) -> CString {
     match file {
         None => CString::new(error).unwrap(),
-        Some(file) => CString::new(
-            [
-                file.as_bytes(),
-                b":",
-                line.to_string().as_bytes(),
-                b": ",
-                error,
-            ]
-            .concat(),
-        )
-        .unwrap(),
+        Some(file) => {
+            CString::new([file, b":", line.to_string().as_bytes(), b": ", error].concat()).unwrap()
+        }
     }
 }
 
 pub fn cmd_parse_print_commands(pi: &cmd_parse_input, cmdlist: &cmd_list) {
-    if pi.item.is_null()
-        || !pi
-            .flags
-            .intersects(cmd_parse_input_flags::CMD_PARSE_VERBOSE)
-    {
+    let Some(item) = pi.item else {
+        return;
+    };
+    if !pi.has_flags(cmd_parse_input_flags::CMD_PARSE_VERBOSE) {
         return;
     }
 
     let s = cmdlist.print(0);
 
+    // The item is gone if its command ended while a string of it is parsed later.
+    let item = cmdq_item_ptr(item);
+    if item.is_null() {
+        return;
+    }
+    // SAFETY: the item is in the queue table, so the pointer is valid.
     unsafe {
         if let Some(file) = pi.file {
-            cmdq_print!(
-                pi.item,
-                "{}:{}: {}",
-                file,
-                pi.line.load(atomic::Ordering::SeqCst),
-                _b(&s)
-            );
+            cmdq_print!(item, "{}:{}: {}", _b(file), pi.line.get(), _b(&s));
         } else {
-            cmdq_print!(
-                pi.item,
-                "{}: {}",
-                pi.line.load(atomic::Ordering::SeqCst),
-                _b(&s)
-            );
+            cmdq_print!(item, "{}: {}", pi.line.get(), _b(&s));
         }
     }
 }
@@ -279,10 +263,7 @@ pub unsafe fn cmd_parse_expand_alias<'a>(
 ) -> bool {
     let __func__ = c!("cmd_parse_expand_alias");
     unsafe {
-        if pi
-            .flags
-            .intersects(cmd_parse_input_flags::CMD_PARSE_NOALIAS)
-        {
+        if pi.has_flags(cmd_parse_input_flags::CMD_PARSE_NOALIAS) {
             return false;
         }
         *pr = Err(null_mut());
@@ -303,7 +284,7 @@ pub unsafe fn cmd_parse_expand_alias<'a>(
         log_debug!(
             "{}: {} alias {} = {}",
             _s(__func__),
-            pi.line.load(atomic::Ordering::SeqCst),
+            pi.line.get(),
             _s(name),
             _b(&alias)
         );
@@ -333,9 +314,9 @@ pub unsafe fn cmd_parse_expand_alias<'a>(
         }
         cmd_parse_log_commands(cmds, __func__);
 
-        (&pi.flags).bitor_assign(cmd_parse_input_flags::CMD_PARSE_NOALIAS);
+        pi.add_flags(cmd_parse_input_flags::CMD_PARSE_NOALIAS);
         cmd_parse_build_commands(cmds, pi, pr);
-        (&pi.flags).bitand_assign(!cmd_parse_input_flags::CMD_PARSE_NOALIAS);
+        pi.remove_flags(cmd_parse_input_flags::CMD_PARSE_NOALIAS);
         cmd_parse_free_commands(cmds);
         true
     }
@@ -376,25 +357,18 @@ pub unsafe fn cmd_parse_build_command(
                 }
             }
 
-            match cmd_parse(
-                &values,
-                pi.file,
-                pi.line.load(atomic::Ordering::SeqCst),
-                pi.flags.load(),
-            ) {
+            // (adapter for cmd_parse: it takes the file name as text)
+            let file = pi.file.map(String::from_utf8_lossy);
+            match cmd_parse(&values, file.as_deref(), pi.line.get(), pi.flags.get()) {
                 Ok(add) => {
                     let mut cmdlist = cmd_list_new();
                     cmdlist.append(add);
                     *pr = Ok(cmd_list_into_raw(cmdlist));
                 }
                 Err(cause) => {
-                    *pr = Err(cmd_parse_get_error(
-                        pi.file,
-                        pi.line.load(atomic::Ordering::SeqCst),
-                        &cause,
-                    )
-                    .into_raw()
-                    .cast());
+                    *pr = Err(cmd_parse_get_error(pi.file, pi.line.get(), &cause)
+                        .into_raw()
+                        .cast());
                     break 'out;
                 }
             }
@@ -426,11 +400,7 @@ pub unsafe fn cmd_parse_build_commands(
         // executed).
         let mut result = cmd_list_new();
         for cmd in tailq_foreach(cmds).map(NonNull::as_ptr) {
-            if !pi
-                .flags
-                .intersects(cmd_parse_input_flags::CMD_PARSE_ONEGROUP)
-                && (*cmd).line != line
-            {
+            if !pi.has_flags(cmd_parse_input_flags::CMD_PARSE_ONEGROUP) && (*cmd).line != line {
                 if let Some(mut current) = current.take() {
                     cmd_parse_print_commands(pi, &current);
                     result.move_from(&mut current);
@@ -439,7 +409,7 @@ pub unsafe fn cmd_parse_build_commands(
             }
             let current = current.get_or_insert_with(cmd_list_new);
             line = (*cmd).line;
-            pi.line.store((*cmd).line, atomic::Ordering::SeqCst);
+            pi.line.set((*cmd).line);
 
             cmd_parse_build_command(cmd, pi, pr);
             match *pr {
@@ -464,7 +434,7 @@ pub unsafe fn cmd_parse_from_file<'a>(
     pi: Option<&'a cmd_parse_input<'a>>,
 ) -> cmd_parse_result {
     unsafe {
-        let input: cmd_parse_input = zeroed();
+        let input = cmd_parse_input::default();
         let pi = pi.unwrap_or(&input);
 
         let cmds = cmd_parse_do_file(f, pi)?;
@@ -483,10 +453,10 @@ pub unsafe fn cmd_parse_from_string(s: &str, pi: Option<&cmd_parse_input>) -> cm
 /// Parse a command string. The bytes that are not valid UTF-8 stay as they are.
 pub unsafe fn cmd_parse_from_bytes(s: &[u8], pi: Option<&cmd_parse_input>) -> cmd_parse_result {
     unsafe {
-        let input: cmd_parse_input = cmd_parse_input::default();
+        let input = cmd_parse_input::default();
         let pi = pi.unwrap_or(&input);
 
-        (&pi.flags).bitor_assign(cmd_parse_input_flags::CMD_PARSE_ONEGROUP);
+        pi.add_flags(cmd_parse_input_flags::CMD_PARSE_ONEGROUP);
         cmd_parse_from_buffer(s, Some(pi))
     }
 }
@@ -532,7 +502,7 @@ pub unsafe fn cmd_parse_and_append_bytes(
 
 pub unsafe fn cmd_parse_from_buffer(buf: &[u8], pi: Option<&cmd_parse_input>) -> cmd_parse_result {
     unsafe {
-        let input: cmd_parse_input = zeroed();
+        let input = cmd_parse_input::default();
         let pi = pi.unwrap_or(&input);
 
         if buf.is_empty() {
@@ -558,13 +528,13 @@ pub unsafe fn cmd_parse_from_arguments(
     pi: Option<&mut cmd_parse_input>,
 ) -> cmd_parse_result {
     unsafe {
-        let mut input: cmd_parse_input = zeroed();
+        let mut input = cmd_parse_input::default();
         let pi = pi.unwrap_or(&mut input);
         let mut pr = Err(null_mut());
         let cmds = cmd_parse_new_commands();
 
         let mut cmd = xcalloc1::<cmd_parse_command>() as *mut cmd_parse_command;
-        (*cmd).line = pi.line.load(atomic::Ordering::SeqCst);
+        (*cmd).line = pi.line.get();
         tailq_init(&raw mut (*cmd).arguments);
 
         for i in 0..count {
@@ -599,7 +569,7 @@ pub unsafe fn cmd_parse_from_arguments(
             if end != 0 {
                 tailq_insert_tail(cmds, cmd);
                 cmd = xcalloc1::<cmd_parse_command>();
-                (*cmd).line = pi.line.load(atomic::Ordering::SeqCst);
+                (*cmd).line = pi.line.get();
                 tailq_init(&raw mut (*cmd).arguments);
             }
         }
@@ -707,13 +677,9 @@ unsafe fn yyerror_(ps: &mut cmd_parse_state, args: std::fmt::Arguments) -> i32 {
 
         let error = args.to_string();
 
-        ps.error = cmd_parse_get_error(
-            pi.file,
-            pi.line.load(atomic::Ordering::SeqCst),
-            error.as_bytes(),
-        )
-        .into_raw()
-        .cast();
+        ps.error = cmd_parse_get_error(pi.file, pi.line.get(), error.as_bytes())
+            .into_raw()
+            .cast();
         0
     }
 }
@@ -732,8 +698,7 @@ unsafe fn cmd_parse_assignment(
             .input
             .as_ref()
             .unwrap()
-            .flags
-            .intersects(cmd_parse_input_flags::CMD_PARSE_PARSEONLY);
+            .has_flags(cmd_parse_input_flags::CMD_PARSE_PARSEONLY);
         let flag = ps.scope.as_ref().is_none_or(|scope| {
             scope.flag && tailq_foreach(&raw mut ps.stack).all(|s| (*s.as_ptr()).flag)
         });
@@ -820,11 +785,7 @@ fn yylex_getc(ps: &mut cmd_parse_state) -> i32 {
             continue;
         }
         if ch == '\n' as i32 && ps.escapes % 2 == 1 {
-            ps.input
-                .as_mut()
-                .unwrap()
-                .line
-                .fetch_add(1, atomic::Ordering::SeqCst);
+            ps.input.as_ref().unwrap().next_line();
             ps.escapes -= 1;
             continue;
         }
@@ -862,11 +823,7 @@ use lexer::Tok;
 unsafe fn yylex_(ps: &mut cmd_parse_state) -> Option<Tok> {
     unsafe {
         if ps.eol != 0 {
-            ps.input
-                .as_mut()
-                .unwrap()
-                .line
-                .fetch_add(1, atomic::Ordering::SeqCst);
+            ps.input.as_ref().unwrap().next_line();
         }
         ps.eol = 0;
 
@@ -931,11 +888,7 @@ unsafe fn yylex_(ps: &mut cmd_parse_state) -> Option<Tok> {
                     next = yylex_getc(ps);
                 }
                 if next == '\n' as i32 {
-                    ps.input
-                        .as_mut()
-                        .unwrap()
-                        .line
-                        .fetch_add(1, atomic::Ordering::SeqCst);
+                    ps.input.as_ref().unwrap().next_line();
                     return Some(Tok::Newline);
                 }
                 continue;
@@ -1202,11 +1155,7 @@ unsafe fn yylex_token(ps: &mut cmd_parse_state, mut ch: i32) -> *mut u8 {
                         // Spaces and comments inside quotes after \n are removed but
                         // the \n is left.
                         if ch == '\n' as i32 && state != State::None {
-                            ps.input
-                                .as_mut()
-                                .unwrap()
-                                .line
-                                .fetch_add(1, atomic::Ordering::SeqCst);
+                            ps.input.as_ref().unwrap().next_line();
                             yylex_append1(&mut buf, b'\n');
                             while ({
                                 ch = yylex_getc(ps);

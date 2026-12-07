@@ -699,6 +699,8 @@ pub unsafe fn args_make_commands_prepare<'a>(
         let tc = cmdq_get_target_client(item);
 
         let state = xcalloc1::<args_command_state>() as *mut args_command_state;
+        // The input is not valid as zero bytes.
+        (&raw mut (*state).pi).write(cmd_parse_input::default());
 
         let cmd = if let Some(value) = (*args).value(idx) {
             if let ArgsKind::Commands(cmdlist) = value.kind() {
@@ -721,16 +723,16 @@ pub unsafe fn args_make_commands_prepare<'a>(
         log_debug!("{}: {}", __func__, _s((*state).cmd));
 
         if wait {
-            (*state).pi.item = item;
+            (*state).pi.item = Some(cmdq_item_id_of(item));
         }
         let (file, line) = (*self_).source();
-        (*state).pi.line.store(line, atomic::Ordering::SeqCst);
+        (*state).pi.line.set(line);
         if let Some(file) = file {
-            (*state).pi.file = Some(String::from_utf8_lossy(file).into_owned().leak());
+            (*state).pi.file = Some(String::from_utf8_lossy(file).into_owned().leak().as_bytes());
         }
-        (*state).pi.c = tc;
-        if !(*state).pi.c.is_null() {
-            (*(*state).pi.c).references += 1;
+        if !tc.is_null() {
+            (*state).pi.c = Some(client_id_of(tc));
+            (*tc).references += 1;
         }
         cmd_find_copy_state(&raw mut (*state).pi.fs, target);
 
@@ -787,10 +789,6 @@ pub unsafe fn args_make_commands(
     }
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "this usage is okay, getting pointer to call free"
-)]
 /// Free commands state.
 pub unsafe fn args_make_commands_free(state: *mut args_command_state) {
     // SAFETY: the caller gives a state from `args_make_commands_prepare`, freed once.
@@ -798,10 +796,13 @@ pub unsafe fn args_make_commands_free(state: *mut args_command_state) {
         if !(*state).cmdlist.is_null() {
             cmd_list_free((*state).cmdlist);
         }
-        if !(*state).pi.c.is_null() {
-            server_client_unref((*state).pi.c);
+        // The reference that the state holds keeps the client entry in the table.
+        if let Some(c) = (*state).pi.c.map(client_ptr_any)
+            && !c.is_null()
+        {
+            server_client_unref(c);
         }
-        free_((*state).pi.file.map_or_default(str::as_ptr).cast_mut()); // TODO casting away const
+        free_((*state).pi.file.map_or_default(<[u8]>::as_ptr).cast_mut()); // TODO casting away const
         free_((*state).cmd);
         free_(state);
     }

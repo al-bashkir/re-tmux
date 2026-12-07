@@ -95,6 +95,30 @@ pub fn start_cfg() {
     }
 }
 
+/// Where the text of a file comes from (adapter for the callers that hold `*mut cmdq_item` and
+/// `*mut client`).
+///
+/// # Safety
+///
+/// `c` and `item` are null or valid.
+unsafe fn cfg_parse_input<'a>(
+    path: &'a str,
+    flags: cmd_parse_input_flags,
+    item: *mut cmdq_item,
+    c: *mut client,
+) -> cmd_parse_input<'a> {
+    cmd_parse_input {
+        flags: std::cell::Cell::new(flags),
+        file: Some(path.as_bytes()),
+        line: std::cell::Cell::new(1),
+        // SAFETY: the caller gives null or valid pointers.
+        item: (!item.is_null()).then(|| unsafe { cmdq_item_id_of(item) }),
+        // SAFETY: as above.
+        c: (!c.is_null()).then(|| unsafe { client_id_of(c) }),
+        ..Default::default()
+    }
+}
+
 pub unsafe fn load_cfg(
     path: &str,
     c: *mut client,
@@ -122,12 +146,7 @@ pub unsafe fn load_cfg(
             }
         };
 
-        let mut pi: cmd_parse_input = zeroed();
-        pi.flags = flags.into();
-        pi.file = Some(path);
-        pi.line = AtomicU32::new(1);
-        pi.item = item;
-        pi.c = c;
+        let pi = cfg_parse_input(path, flags, item, c);
 
         let pr = cmd_parse_from_file(&mut f, Some(&pi));
         drop(f);
@@ -149,7 +168,7 @@ pub unsafe fn load_cfg(
         } else {
             cmdq_new_state(null_mut(), null_mut(), cmdq_state_flags::empty())
         };
-        cmdq_add_format!(state, c!("current_file"), "{}", pi.file.as_ref().unwrap());
+        cmdq_add_format!(state, c!("current_file"), "{}", path);
 
         let mut new_item0 = cmdq_get_command(cmdlist, state);
         if !item.is_null() {
@@ -184,12 +203,7 @@ pub unsafe fn load_cfg_from_buffer(
 
         log_debug!("loading {}", path);
 
-        let mut pi: cmd_parse_input = zeroed();
-        pi.flags = flags.into();
-        pi.file = Some(path);
-        pi.line = AtomicU32::new(1);
-        pi.item = item;
-        pi.c = c;
+        let pi = cfg_parse_input(path, flags, item, c);
 
         let cmdlist = match cmd_parse_from_buffer(buf, Some(&pi)) {
             Err(error) => {
@@ -210,7 +224,7 @@ pub unsafe fn load_cfg_from_buffer(
         } else {
             cmdq_new_state(null_mut(), null_mut(), cmdq_state_flags::empty())
         };
-        cmdq_add_format!(state, c!("current_file"), "{}", pi.file.as_ref().unwrap());
+        cmdq_add_format!(state, c!("current_file"), "{}", path);
 
         let mut new_item0 = cmdq_get_command(cmdlist, state);
         if !item.is_null() {
