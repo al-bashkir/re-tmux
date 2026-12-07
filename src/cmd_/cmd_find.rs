@@ -242,8 +242,18 @@ impl cmd_find_state {
 
 /// The number in a name with a prefix (`$12`, `@3`, `%7`), or none if the name has no prefix or
 /// the number is not valid.
-fn cmd_find_parse_id(name: &str, prefix: char) -> Option<u32> {
-    strtonum_(name.strip_prefix(prefix)?, 0, u32::MAX).ok()
+fn cmd_find_parse_id(name: &[u8], prefix: u8) -> Option<u32> {
+    cmd_find_parse_num(name.strip_prefix(&[prefix])?, 0, u32::MAX)
+}
+
+/// The number in the text, or none if it is not a number in the range. The text is a number only
+/// if it is valid UTF-8.
+fn cmd_find_parse_num<T>(text: &[u8], min: T, max: T) -> Option<T>
+where
+    T: Into<i64>,
+    i64: TryInto<T>,
+{
+    strtonum_(std::str::from_utf8(text).ok()?, min, max).ok()
 }
 
 /// The result of a search for one winlink by the name of its window.
@@ -289,10 +299,10 @@ fn session_winlink_last_id(s: SessionId) -> Option<WinlinkId> {
     .flatten()
 }
 
-pub fn cmd_find_map_table<'a>(table: &[[&'static str; 2]], s: &'a str) -> &'a str {
+pub fn cmd_find_map_table<'a>(table: &[[&'static str; 2]], s: &'a [u8]) -> &'a [u8] {
     for entry in table {
-        if s == entry[0] {
-            return entry[1];
+        if s == entry[0].as_bytes() {
+            return entry[1].as_bytes();
         }
     }
     s
@@ -332,12 +342,12 @@ impl cmd_find_state {
 
     /// Find a session by ID, name, the session of a client, or the start of a name or a pattern
     /// (as the C code does). Returns false if there is none or more than one.
-    pub fn get_session(&mut self, session: &str) -> bool {
+    pub fn get_session(&mut self, session: &[u8]) -> bool {
         let __func__ = "cmd_find_get_session";
-        log_debug!("{}: {}", __func__, session);
+        log_debug!("{}: {}", __func__, String::from_utf8_lossy(session));
 
-        if session.starts_with('$') {
-            self.s = cmd_find_parse_id(session, '$')
+        if session.starts_with(b"$") {
+            self.s = cmd_find_parse_id(session, b'$')
                 .map(SessionId)
                 .filter(|&s| with_state(|st| st.sessions.find(s).is_some()));
             return self.s.is_some();
@@ -380,7 +390,7 @@ impl cmd_find_state {
             }
             Ok(found)
         };
-        let Ok(found) = one(&|s| session_name_is(s, |n| n.starts_with(session))) else {
+        let Ok(found) = one(&|s| session_name_is(s, |n| n.as_bytes().starts_with(session))) else {
             return false;
         };
         if found.is_some() {
@@ -403,12 +413,12 @@ impl cmd_find_state {
 
     /// Find a window by ID, or in the session of `current`, or as a session (its current window).
     /// Returns false if there is none.
-    pub fn get_window(&mut self, current: &Self, window: &str, only: bool) -> bool {
+    pub fn get_window(&mut self, current: &Self, window: &[u8], only: bool) -> bool {
         let __func__ = "cmd_find_get_window";
-        log_debug!("{}: {}", __func__, window);
+        log_debug!("{}: {}", __func__, String::from_utf8_lossy(window));
 
-        if window.starts_with('@') {
-            self.w = cmd_find_parse_id(window, '@')
+        if window.starts_with(b"@") {
+            self.w = cmd_find_parse_id(window, b'@')
                 .map(WindowId)
                 .filter(|&w| with_state(|st| st.windows.find(w).is_some()));
             if self.w.is_none() {
@@ -438,9 +448,9 @@ impl cmd_find_state {
     /// Find a window in the session of the state, by ID, offset (`+`, `-`), `!`, `^`, `$`,
     /// index, name, the start of a name or a pattern. Returns false if there is none or more
     /// than one.
-    pub fn get_window_with_session(&mut self, window: &str) -> bool {
+    pub fn get_window_with_session(&mut self, window: &[u8]) -> bool {
         let __func__ = "cmd_find_get_window_with_session";
-        log_debug!("{}: {}", __func__, window);
+        log_debug!("{}: {}", __func__, String::from_utf8_lossy(window));
 
         let exact = self.flags.intersects(cmd_find_flags::CMD_FIND_EXACT_WINDOW);
 
@@ -451,8 +461,8 @@ impl cmd_find_state {
         self.wl = curw;
         self.w = curw.and_then(winlink_window);
 
-        if window.starts_with('@') {
-            self.w = cmd_find_parse_id(window, '@')
+        if window.starts_with(b"@") {
+            self.w = cmd_find_parse_id(window, b'@')
                 .map(WindowId)
                 .filter(|&w| with_state(|st| st.windows.find(w).is_some()));
             let Some(w) = self.w else {
@@ -464,9 +474,9 @@ impl cmd_find_state {
             return self.best_winlink_with_window();
         }
 
-        if !exact && (window.starts_with('+') || window.starts_with('-')) {
+        if !exact && (window.starts_with(b"+") || window.starts_with(b"-")) {
             let n = if window.len() > 1 {
-                let Ok(n) = strtonum_(&window[1..], 1, i32::MAX) else {
+                let Some(n) = cmd_find_parse_num(&window[1..], 1, i32::MAX) else {
                     return false;
                 };
                 n
@@ -475,7 +485,7 @@ impl cmd_find_state {
             };
             if self.flags.intersects(cmd_find_flags::CMD_FIND_WINDOW_INDEX) {
                 let curw_idx = curw.and_then(winlink_idx).unwrap_or(-1);
-                if window.starts_with('+') {
+                if window.starts_with(b"+") {
                     if i32::MAX - curw_idx < n {
                         return false;
                     }
@@ -489,7 +499,7 @@ impl cmd_find_state {
                 return true;
             }
             let wl = curw.and_then(|curw| {
-                if window.starts_with('+') {
+                if window.starts_with(b"+") {
                     winlink_next_by_number_id(curw, s, n)
                 } else {
                     winlink_previous_by_number_id(curw, s, n)
@@ -502,9 +512,9 @@ impl cmd_find_state {
 
         if !exact {
             let wl = match window {
-                "!" => Some(session_lastw_first_id(s)),
-                "^" => Some(session_winlink_first_id(s)),
-                "$" => Some(session_winlink_last_id(s)),
+                b"!" => Some(session_lastw_first_id(s)),
+                b"^" => Some(session_winlink_first_id(s)),
+                b"$" => Some(session_winlink_last_id(s)),
                 _ => None,
             };
             if let Some(wl) = wl {
@@ -512,9 +522,9 @@ impl cmd_find_state {
             }
         }
 
-        if !window.starts_with('+')
-            && !window.starts_with('-')
-            && let Ok(idx) = strtonum_(window, 0, i32::MAX)
+        if !window.starts_with(b"+")
+            && !window.starts_with(b"-")
+            && let Some(idx) = cmd_find_parse_num(window, 0, i32::MAX)
         {
             if self.take_winlink(session_winlink_at(s, idx)) {
                 return true;
@@ -525,7 +535,7 @@ impl cmd_find_state {
             }
         }
 
-        match self.match_window_name(s, |name| name.to_bytes() == window.as_bytes()) {
+        match self.match_window_name(s, |name| name.to_bytes() == window) {
             NameMatch::Many => return false,
             NameMatch::One => return self.take_winlink(self.wl),
             NameMatch::None => (),
@@ -536,7 +546,7 @@ impl cmd_find_state {
         }
         let window_c = CString::new(window).unwrap();
 
-        match self.match_window_name(s, |name| name.to_bytes().starts_with(window.as_bytes())) {
+        match self.match_window_name(s, |name| name.to_bytes().starts_with(window)) {
             NameMatch::Many => return false,
             NameMatch::One => return self.take_winlink(self.wl),
             NameMatch::None => (),
@@ -551,12 +561,12 @@ impl cmd_find_state {
 
     /// Find a pane by ID, or in the window of `current`, or as a window (its active pane).
     /// Returns false if there is none.
-    pub fn get_pane(&mut self, current: &Self, pane: &str, only: bool) -> bool {
+    pub fn get_pane(&mut self, current: &Self, pane: &[u8], only: bool) -> bool {
         let __func__ = "cmd_find_get_pane";
-        log_debug!("{}: {}", __func__, pane);
+        log_debug!("{}: {}", __func__, String::from_utf8_lossy(pane));
 
-        if pane.starts_with('%') {
-            self.wp = cmd_find_parse_id(pane, '%')
+        if pane.starts_with(b"%") {
+            self.wp = cmd_find_parse_id(pane, b'%')
                 .map(PaneId)
                 .filter(|&wp| with_state(|st| st.panes.find(wp).is_some()));
             let Some(wp) = self.wp else {
@@ -583,12 +593,12 @@ impl cmd_find_state {
     }
 
     /// Find a pane in the session of the state, by ID or as a pane of its current window.
-    pub fn get_pane_with_session(&mut self, pane: &str) -> bool {
+    pub fn get_pane_with_session(&mut self, pane: &[u8]) -> bool {
         let __func__ = "cmd_find_get_pane_with_session";
-        log_debug!("{}: {}", __func__, pane);
+        log_debug!("{}: {}", __func__, String::from_utf8_lossy(pane));
 
-        if pane.starts_with('%') {
-            self.wp = cmd_find_parse_id(pane, '%')
+        if pane.starts_with(b"%") {
+            self.wp = cmd_find_parse_id(pane, b'%')
                 .map(PaneId)
                 .filter(|&wp| with_state(|st| st.panes.find(wp).is_some()));
             let Some(wp) = self.wp else {
@@ -608,16 +618,16 @@ impl cmd_find_state {
 
     /// Find a pane in the window of the state, by ID, `!`, a direction, offset (`+`, `-`), index
     /// or content. Returns false if there is none.
-    pub fn get_pane_with_window(&mut self, pane: &str) -> bool {
+    pub fn get_pane_with_window(&mut self, pane: &[u8]) -> bool {
         let __func__ = "cmd_find_get_pane_with_window";
-        log_debug!("{}: {}", __func__, pane);
+        log_debug!("{}: {}", __func__, String::from_utf8_lossy(pane));
 
         let Some(w) = self.w else {
             return false;
         };
 
-        if pane.starts_with('%') {
-            self.wp = cmd_find_parse_id(pane, '%')
+        if pane.starts_with(b"%") {
+            self.wp = cmd_find_parse_id(pane, b'%')
                 .map(PaneId)
                 .filter(|&wp| with_state(|st| st.panes.find(wp).is_some()));
             return self.wp.is_some_and(|wp| pane_window_id(wp) == Some(w));
@@ -625,14 +635,14 @@ impl cmd_find_state {
 
         let active = window_active_pane(w);
         let direction = match pane {
-            "!" => {
+            b"!" => {
                 self.wp = pane_list_first(w, PaneList::LastPanes).map(|i| i.id);
                 return self.wp.is_some();
             }
-            "{up-of}" => Some(window_pane_find_up_id as fn(PaneId) -> Option<PaneId>),
-            "{down-of}" => Some(window_pane_find_down_id as fn(PaneId) -> Option<PaneId>),
-            "{left-of}" => Some(window_pane_find_left_id as fn(PaneId) -> Option<PaneId>),
-            "{right-of}" => Some(window_pane_find_right_id as fn(PaneId) -> Option<PaneId>),
+            b"{up-of}" => Some(window_pane_find_up_id as fn(PaneId) -> Option<PaneId>),
+            b"{down-of}" => Some(window_pane_find_down_id as fn(PaneId) -> Option<PaneId>),
+            b"{left-of}" => Some(window_pane_find_left_id as fn(PaneId) -> Option<PaneId>),
+            b"{right-of}" => Some(window_pane_find_right_id as fn(PaneId) -> Option<PaneId>),
             _ => None,
         };
         if let Some(find) = direction {
@@ -640,16 +650,16 @@ impl cmd_find_state {
             return self.wp.is_some();
         }
 
-        if pane.starts_with('+') || pane.starts_with('-') {
+        if pane.starts_with(b"+") || pane.starts_with(b"-") {
             let n = if pane.len() > 1 {
-                let Ok(n) = strtonum_(&pane[1..], 1, i32::MAX) else {
+                let Some(n) = cmd_find_parse_num(&pane[1..], 1, i32::MAX) else {
                     return false;
                 };
                 n as u32
             } else {
                 1
             };
-            self.wp = if pane.starts_with('+') {
+            self.wp = if pane.starts_with(b"+") {
                 window_pane_next_by_number_id(w, active, n)
             } else {
                 window_pane_previous_by_number_id(w, active, n)
@@ -659,20 +669,24 @@ impl cmd_find_state {
             }
         }
 
-        if let Ok(idx) = strtonum_(pane, 0, i32::MAX) {
+        if let Some(idx) = cmd_find_parse_num(pane, 0, i32::MAX) {
             self.wp = window_pane_at_index_id(w, idx as u32);
             if self.wp.is_some() {
                 return true;
             }
         }
 
-        self.wp = window_find_string_id(w, pane);
+        self.wp = std::str::from_utf8(pane)
+            .ok()
+            .and_then(|pane| window_find_string_id(w, pane));
         self.wp.is_some()
     }
 }
 
 /// The live session with a name.
-fn session_find_id(name: &str) -> Option<SessionId> {
+fn session_find_id(name: &[u8]) -> Option<SessionId> {
+    // A name that is not valid UTF-8 is the name of no session.
+    let name = std::str::from_utf8(name).ok()?;
     // SAFETY: the pointer is of a live session.
     find_session_by_name(name).map(|s| unsafe { session_id_of(s.as_ptr()) })
 }
@@ -1124,7 +1138,7 @@ impl cmd_find_state {
     pub unsafe fn find_target(
         &mut self,
         item: *mut cmdq_item,
-        target: Option<&str>,
+        target: Option<&[u8]>,
         type_: cmd_find_type,
         mut flags: cmd_find_flags,
     ) -> i32 {
@@ -1158,7 +1172,7 @@ impl cmd_find_state {
                 log_debug!(
                     "{}: target {}, type {}, item {:p}, flags {}",
                     __func__,
-                    target.unwrap_or("none"),
+                    String::from_utf8_lossy(target.unwrap_or(b"none")),
                     s,
                     item,
                     cmd_find_flags_names(flags),
@@ -1196,7 +1210,7 @@ impl cmd_find_state {
             }
 
             // The current window or active pane of the client.
-            const CURRENT_TARGETS: [&str; 3] = ["@", "{active}", "{current}"];
+            const CURRENT_TARGETS: [&[u8]; 3] = [b"@", b"{active}", b"{current}"];
             if CURRENT_TARGETS.contains(&target) {
                 let c = cmdq_get_client(item);
                 let Some(s) = (!c.is_null()).then(|| client_session_id(&*c)).flatten() else {
@@ -1212,7 +1226,7 @@ impl cmd_find_state {
             }
 
             // Mouse target is a plain = or {mouse}.
-            if target == "=" || target == "{mouse}" {
+            if target == b"=" || target == b"{mouse}" {
                 let m = &raw mut (*cmdq_get_event(item)).m;
                 match type_ {
                     cmd_find_type::CMD_FIND_PANE => {
@@ -1242,7 +1256,7 @@ impl cmd_find_state {
                 found!(self);
             }
 
-            if target == "~" || target == "{marked}" {
+            if target == b"~" || target == b"{marked}" {
                 if !server_check_marked() {
                     if !flags.intersects(cmd_find_flags::CMD_FIND_QUIET) {
                         cmdq_error!(item, "no marked target");
@@ -1254,16 +1268,19 @@ impl cmd_find_state {
             }
 
             let copy = target; // No need to make copy due to rust slice
-            let colon = copy.find(':');
+            let colon = copy.iter().position(|&b| b == b':');
             let period = if let Some(colon) = colon {
-                copy[colon + 1..].find('.').map(|i| colon + 1 + i)
+                copy[colon + 1..]
+                    .iter()
+                    .position(|&b| b == b'.')
+                    .map(|i| colon + 1 + i)
             } else {
-                copy.find('.')
+                copy.iter().position(|&b| b == b'.')
             };
 
-            let mut session: Option<&str> = None;
-            let mut window: Option<&str> = None;
-            let mut pane: Option<&str> = None;
+            let mut session: Option<&[u8]> = None;
+            let mut window: Option<&[u8]> = None;
+            let mut pane: Option<&[u8]> = None;
             match (colon, period) {
                 (Some(colon), Some(period)) => {
                     session = Some(&copy[..colon]);
@@ -1282,10 +1299,10 @@ impl cmd_find_state {
                     pane = Some(&copy[period + 1..]);
                     pane_only = true;
                 }
-                (None, None) => match copy.chars().next() {
-                    Some('$') => session = Some(copy),
-                    Some('@') => window = Some(copy),
-                    Some('%') => pane = Some(copy),
+                (None, None) => match copy.first() {
+                    Some(b'$') => session = Some(copy),
+                    Some(b'@') => window = Some(copy),
+                    Some(b'%') => pane = Some(copy),
                     _ => match type_ {
                         cmd_find_type::CMD_FIND_SESSION => session = Some(copy),
                         cmd_find_type::CMD_FIND_WINDOW => window = Some(copy),
@@ -1294,22 +1311,22 @@ impl cmd_find_state {
                 },
             }
 
-            if session.is_some_and(|s| s.starts_with('=')) {
+            if session.is_some_and(|s| s.first() == Some(&b'=')) {
                 session = session.map(|s| &s[1..]);
                 self.flags |= cmd_find_flags::CMD_FIND_EXACT_SESSION;
             }
-            if window.is_some_and(|w| w.starts_with('=')) {
+            if window.is_some_and(|w| w.first() == Some(&b'=')) {
                 window = window.map(|w| &w[1..]);
                 self.flags |= cmd_find_flags::CMD_FIND_EXACT_WINDOW;
             }
 
-            if session.is_some_and(str::is_empty) {
+            if session.is_some_and(<[u8]>::is_empty) {
                 session = None;
             }
-            if window.is_some_and(str::is_empty) {
+            if window.is_some_and(<[u8]>::is_empty) {
                 window = None;
             }
-            if pane.is_some_and(str::is_empty) {
+            if pane.is_some_and(<[u8]>::is_empty) {
                 pane = None;
             }
 
@@ -1321,13 +1338,13 @@ impl cmd_find_state {
                 log_debug!(
                     "{}: target {} is {}{}{}{}{}{}",
                     __func__,
-                    target,
+                    String::from_utf8_lossy(target),
                     if session.is_none() { "" } else { "session " },
-                    session.unwrap_or_default(),
+                    String::from_utf8_lossy(session.unwrap_or_default()),
                     if window.is_none() { "" } else { "window " },
-                    window.unwrap_or_default(),
+                    String::from_utf8_lossy(window.unwrap_or_default()),
                     if pane.is_none() { "" } else { "pane " },
-                    pane.unwrap_or_default(),
+                    String::from_utf8_lossy(pane.unwrap_or_default()),
                 );
             }
 
@@ -1420,7 +1437,7 @@ impl cmd_find_state {
             macro_rules! no_pane {
                 ($item:expr, $pane:expr, $fs:expr, $flags:expr) => {
                     if !$flags.intersects(cmd_find_flags::CMD_FIND_QUIET) {
-                        cmdq_error!($item, "can't find pane: {}", $pane);
+                        cmd_find_cant_find($item, "pane", $pane);
                     }
                     return_error!($fs, $flags);
                 };
@@ -1430,7 +1447,7 @@ impl cmd_find_state {
             macro_rules! no_session {
                 ($item:expr, $session:expr, $fs:expr, $flags:expr) => {
                     if !$flags.intersects(cmd_find_flags::CMD_FIND_QUIET) {
-                        cmdq_error!($item, "can't find session: {}", $session);
+                        cmd_find_cant_find($item, "session", $session);
                     }
                     return_error!($fs, $flags);
                 };
@@ -1440,7 +1457,7 @@ impl cmd_find_state {
             macro_rules! no_window {
                 ($item:expr, $window:expr, $fs:expr, $flags:expr) => {
                     if !$flags.intersects(cmd_find_flags::CMD_FIND_QUIET) {
-                        cmdq_error!($item, "can't find window: {}", $window);
+                        cmd_find_cant_find($item, "window", $window);
                     }
                     return_error!($fs, $flags);
                 };
@@ -1471,7 +1488,7 @@ impl cmd_find_state {
 pub unsafe fn cmd_find_target(
     fs: *mut cmd_find_state,
     item: *mut cmdq_item,
-    target: Option<&str>,
+    target: Option<&[u8]>,
     type_: cmd_find_type,
     flags: cmd_find_flags,
 ) -> i32 {
@@ -1517,34 +1534,43 @@ pub unsafe fn cmd_find_current_client(item: *mut cmdq_item, quiet: i32) -> *mut 
     }
 }
 
+/// Report that a session, window, pane or client is not found, with the bytes of its target (as
+/// they are, also when they are not valid UTF-8).
+unsafe fn cmd_find_cant_find(item: *mut cmdq_item, what: &str, target: &[u8]) {
+    let mut text = format!("can't find {what}: ").into_bytes();
+    text.extend_from_slice(target);
+    // SAFETY: the caller gives a valid item.
+    unsafe { cmdq_error_bytes(item, &text) };
+}
+
 /// True if the client has a session, and the target is its name, its tty or its tty without
 /// "/dev/".
-fn cmd_find_client_matches(c: &client, target: &str) -> bool {
+fn cmd_find_client_matches(c: &client, target: &[u8]) -> bool {
     if client_session_id(c).is_none() {
         return false;
     }
     // SAFETY: the name and the tty name of a client are C strings.
     unsafe {
-        if streq_(c.name, target) {
+        if cstr_bytes(c.name) == Some(target) {
             return true;
         }
 
         if *c.ttyname == b'\0' {
             return false;
         }
-        if streq_(c.ttyname, target) {
+        if cstr_bytes(c.ttyname) == Some(target) {
             return true;
         }
         if libc::strncmp(c.ttyname, _PATH_DEV, SIZEOF_PATH_DEV - 1) != 0 {
             return false;
         }
-        streq_(c.ttyname.add(SIZEOF_PATH_DEV - 1), target)
+        cstr_bytes(c.ttyname.add(SIZEOF_PATH_DEV - 1)) == Some(target)
     }
 }
 
 pub unsafe fn cmd_find_client(
     item: *mut cmdq_item,
-    target: Option<&str>,
+    target: Option<&[u8]>,
     quiet: i32,
 ) -> *mut client {
     let __func__ = "cmd_find_client";
@@ -1559,7 +1585,7 @@ pub unsafe fn cmd_find_client(
         };
 
         // Trim a single trailing colon if any.
-        let copy = target.strip_suffix(':').unwrap_or(target);
+        let copy = target.strip_suffix(b":").unwrap_or(target);
 
         // Check name and path of each client.
         let c: *mut client = all_client_ids()
@@ -1570,10 +1596,15 @@ pub unsafe fn cmd_find_client(
             .map_or(null_mut(), client_ptr_any);
 
         if c.is_null() && quiet == 0 {
-            cmdq_error!(item, "can't find client: {}", copy);
+            cmd_find_cant_find(item, "client", copy);
         }
 
-        log_debug!("{}: target {}, return {:p}", __func__, target, c);
+        log_debug!(
+            "{}: target {}, return {:p}",
+            __func__,
+            String::from_utf8_lossy(target),
+            c
+        );
         c
     }
 }

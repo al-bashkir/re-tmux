@@ -28,7 +28,7 @@ pub static CMD_ATTACH_SESSION_ENTRY: cmd_entry = cmd_entry {
 
 pub unsafe fn cmd_attach_session(
     item: *mut cmdq_item,
-    tflag: Option<&str>,
+    tflag: Option<&[u8]>,
     dflag: bool,
     xflag: bool,
     rflag: bool,
@@ -63,14 +63,15 @@ pub unsafe fn cmd_attach_session(
             return cmd_retval::CMD_RETURN_ERROR;
         }
 
-        let (type_, flags) = if tflag.is_some_and(|tflag| tflag.contains([':', '.'])) {
-            (cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty())
-        } else {
-            (
-                cmd_find_type::CMD_FIND_SESSION,
-                cmd_find_flags::CMD_FIND_PREFER_UNATTACHED,
-            )
-        };
+        let (type_, flags) =
+            if tflag.is_some_and(|tflag| tflag.iter().any(|&b| b == b':' || b == b'.')) {
+                (cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty())
+            } else {
+                (
+                    cmd_find_type::CMD_FIND_SESSION,
+                    cmd_find_flags::CMD_FIND_PREFER_UNATTACHED,
+                )
+            };
         if cmd_find_target(&raw mut target, item, tflag, type_, flags) != 0 {
             return cmd_retval::CMD_RETURN_ERROR;
         }
@@ -181,7 +182,7 @@ unsafe fn cmd_attach_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
 
         cmd_attach_session(
             item,
-            cstr_to_str_(args_get(args, b't')).as_deref(),
+            cstr_bytes(args_get(args, b't')),
             args_has(args, 'd'),
             args_has(args, 'x'),
             args_has(args, 'r'),

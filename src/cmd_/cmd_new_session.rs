@@ -135,7 +135,7 @@ unsafe fn cmd_new_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
                 if !as_.is_null() {
                     retval = cmd_attach_session(
                         item,
-                        Some(&(*as_).name),
+                        Some((*as_).name.as_bytes()),
                         args_has(args, 'D'),
                         args_has(args, 'X'),
                         false,
