@@ -76,14 +76,21 @@ pub enum Found {
     Agent(Vec<u8>),
     /// An agent run that @agents-ignore leaves out: the pane is not an agent pane.
     Ignored,
+    /// An agent that an entry of @agents-ignore names, whose command line cannot be read now (it
+    /// is in disk wait): the check cannot tell, and what the pane has stays.
+    #[cfg_attr(
+        not(any(target_os = "linux", test)),
+        expect(dead_code, reason = "only the /proc walk cannot read a command line")
+    )]
+    Unsure,
 }
 
 impl Found {
-    /// The name of the agent; None for an ignored run.
+    /// The name of the agent; None for an ignored run, or when the check cannot tell.
     pub fn name(self) -> Option<Vec<u8>> {
         match self {
             Found::Agent(name) => Some(name),
-            Found::Ignored => None,
+            Found::Ignored | Found::Unsure => None,
         }
     }
 }
@@ -315,13 +322,14 @@ fn parse_pids(text: &[u8], cut: bool) -> Vec<i32> {
 /// The agent of the job (process group) `pgrp`. The walk goes down from `roots` (the leader of the
 /// job and the shell of the pane), breadth first, over at most `JOB_MAX` processes. A process of
 /// the job counts by its comm, which needs no read of the command line, and then by its command
-/// line, unless it is in a state where the read can block (D). A process that has exited (a zombie
-/// until its parent reaps it) is not an agent, and neither is an agent that an entry of `ignore`
-/// names whose command line is gone (it is exiting): its comm stays, but it runs nothing. The
-/// children of every process are walked, in the job or not: a job can be a script that starts the
-/// agent, or a pipeline that the shell started. The first agent found decides: an agent that
-/// `ignore` (@agents-ignore) leaves out gives `Ignored`, so an interactive agent above it in the
-/// tree still counts.
+/// line, unless it is in a state where the read can block (D): an agent that an entry of `ignore`
+/// names gives `Unsure` in that state, as only its command line can tell. A process that has
+/// exited (a zombie until its parent reaps it) is not an agent, and neither is an agent that an
+/// entry of `ignore` names whose command line is gone (it is exiting): its comm stays, but it runs
+/// nothing. The children of every process are walked, in the job or not: a job can be a script
+/// that starts the agent, or a pipeline that the shell started. The first agent found decides: an
+/// agent that `ignore` (@agents-ignore) leaves out gives `Ignored`, so an interactive agent above
+/// it in the tree still counts.
 #[cfg(any(target_os = "linux", test))]
 fn job_agent_name(
     pgrp: i32,
@@ -346,11 +354,13 @@ fn job_agent_name(
         if let Some(proc) = info(pid).filter(|proc| proc.pgrp == pgrp && !exited(proc.state)) {
             let readable = proc.state != b'D';
             if let Some(name) = label(&normalize(&proc.comm), extra) {
-                // The command line is read only when an entry names this agent.
-                // shortcut: a process in disk wait (D) is the agent without that check, as the
-                // read can block; upgrade if a run for one prompt shows up in that state.
-                if !readable || !ignore_names(&name, ignore) {
+                // The command line is read only when an entry names this agent, and not in disk
+                // wait (D), as the read can block: a run for one prompt can be in that state.
+                if !ignore_names(&name, ignore) {
                     return Some(Found::Agent(name));
+                }
+                if !readable {
+                    return Some(Found::Unsure);
                 }
                 if let Some(line) = cmdline(pid).filter(|line| !line.is_empty()) {
                     return Some(if ignored(&name, &line, ignore) {
@@ -879,6 +889,23 @@ mod tests {
         // Without an entry for it, the comm is enough and the command line is not read.
         assert_eq!(
             walk_ignoring(&table, 5, [5, 5], b"").0,
+            Some(Found::Agent(b"claude".to_vec()))
+        );
+    }
+
+    #[test]
+    fn a_named_agent_in_disk_wait_is_unsure() {
+        // Its command line is not read, as the read can block, so the check cannot tell if it is
+        // a run for one prompt: omp -p was in disk wait as it started.
+        let mut stuck = fake("claude", 10, &[]);
+        stuck.state = b'D';
+        let table = BTreeMap::from([(10, stuck)]);
+        let (got, _, cmdlines) = walk_ignoring(&table, 10, [10, 5], b"claude -p");
+        assert_eq!(got, Some(Found::Unsure));
+        assert_eq!(cmdlines, 0);
+        // Without an entry for it, the comm is enough.
+        assert_eq!(
+            walk_ignoring(&table, 10, [10, 5], b"codex exec").0,
             Some(Found::Agent(b"claude".to_vec()))
         );
     }

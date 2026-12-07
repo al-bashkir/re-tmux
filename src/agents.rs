@@ -363,8 +363,8 @@ thread_local! {
 
 /// What the tick needs to know about a live pane.
 struct PaneInfo {
-    /// The agent name now. Only a guessed agent needs it.
-    name: Option<Vec<u8>>,
+    /// What the name check finds now. Only a guessed agent needs it.
+    found: Option<Found>,
     seen: bool,
     /// The signs on the screen. Only a guessed agent needs them.
     signal: Signal,
@@ -391,6 +391,15 @@ fn program_stays(state: AgentState, group_changed: bool, seen: bool) -> bool {
 /// that are not agents are checked too, so a busy pane does not read /proc for each output.
 fn name_check_due(checked: u64, now: u64) -> bool {
     checked == 0 || now.saturating_sub(checked) >= CHECK_MS
+}
+
+/// The `name` of `apply_output` from what a name check found: a check that cannot tell is as no
+/// check.
+fn checked_name(found: Option<Found>) -> Option<Option<Vec<u8>>> {
+    match found {
+        Some(Found::Unsure) => None,
+        _ => Some(found.and_then(Found::name)),
+    }
 }
 
 /// Apply an output of pane `id`: it finds a new agent and loses one whose name is gone, and it
@@ -546,11 +555,14 @@ fn apply_tick(map: &mut AgentMap, now: u64, infos: &BTreeMap<PaneId, PaneInfo>) 
         match agent.source {
             Source::Guessed => {
                 // A program that exits can leave the agent quiet: look at the name again.
-                let Some(name) = &info.name else {
-                    changed = true;
-                    return false;
-                };
-                agent.guess_name(name);
+                match &info.found {
+                    Some(Found::Agent(name)) => agent.guess_name(name),
+                    Some(Found::Unsure) => (),
+                    None | Some(Found::Ignored) => {
+                        changed = true;
+                        return false;
+                    }
+                }
                 if info.signal == Signal::Working {
                     agent.last_working = now;
                 }
@@ -1099,8 +1111,9 @@ unsafe fn agents_apply_report(
     } else {
         pane_agent(fd, pid)
     };
-    // A run that @agents-ignore leaves out does not make an agent pane, also from its hooks.
-    if found == Some(Found::Ignored) {
+    // A run that @agents-ignore leaves out does not make an agent pane, also from its hooks. When
+    // the check cannot tell, the report is lost: the next report or output makes the agent.
+    if matches!(found, Some(Found::Ignored | Found::Unsure)) {
         return;
     }
     let name = match (app, found) {
@@ -1148,7 +1161,7 @@ unsafe fn agents_pane_event(ep: &event_payload, event: PaneEvent) {
                 // SAFETY: the payload keeps a reference to the pane.
                 unsafe { (*wp).agent_checked = now };
             }
-            let name = due.then(|| pane_agent(fd, pid).and_then(Found::name));
+            let name = due.then(|| checked_name(pane_agent(fd, pid))).flatten();
             agents_update(|map| apply_output(map, id, name, now));
         }
         PaneEvent::Bell => {
@@ -1255,8 +1268,8 @@ unsafe extern "C-unwind" fn agents_timer_cb(_fd: i32, _events: i16, _arg: *mut c
                 continue;
             }
             let guessed = source == Source::Guessed;
-            let name = if guessed {
-                foreground_agent((*wp).fd, (*wp).pid, &names, &ignore).and_then(Found::name)
+            let found = if guessed {
+                foreground_agent((*wp).fd, (*wp).pid, &names, &ignore)
             } else {
                 None
             };
@@ -1273,7 +1286,7 @@ unsafe extern "C-unwind" fn agents_timer_cb(_fd: i32, _events: i16, _arg: *mut c
             infos.insert(
                 id,
                 PaneInfo {
-                    name,
+                    found,
                     seen: pane_seen(wp),
                     signal,
                     group,
@@ -1648,7 +1661,7 @@ mod tests {
 
     fn info(name: Option<&[u8]>, seen: bool, signal: Signal) -> PaneInfo {
         PaneInfo {
-            name: name.map(<[u8]>::to_vec),
+            found: name.map(|name| Found::Agent(name.to_vec())),
             seen,
             signal,
             group: None,
@@ -1709,6 +1722,40 @@ mod tests {
     fn output_of_a_pane_that_is_not_an_agent() {
         let mut map = AgentMap::new();
         assert!(!apply_output(&mut map, PaneId(1), Some(None), 10));
+        assert!(map.is_empty());
+    }
+
+    #[test]
+    fn a_check_that_cannot_tell_changes_nothing() {
+        // An agent that an @agents-ignore entry names, in disk wait: no new agent, and the agent
+        // of a pane stays, on output and on the timer.
+        let mut map = AgentMap::new();
+        assert!(!apply_output(
+            &mut map,
+            PaneId(1),
+            checked_name(Some(Found::Unsure)),
+            10
+        ));
+        assert!(map.is_empty());
+        map.insert(PaneId(2), agent(Working, false, 0));
+        assert!(!apply_output(
+            &mut map,
+            PaneId(2),
+            checked_name(Some(Found::Unsure)),
+            5000
+        ));
+        let mut infos = BTreeMap::new();
+        infos.insert(
+            PaneId(2),
+            PaneInfo {
+                found: Some(Found::Unsure),
+                ..info(None, false, Signal::Working)
+            },
+        );
+        apply_tick(&mut map, 6000, &infos);
+        assert_eq!(map[&PaneId(2)].state, Working);
+        // A check that finds no agent still drops it.
+        assert!(apply_output(&mut map, PaneId(2), checked_name(None), 7000));
         assert!(map.is_empty());
     }
 
