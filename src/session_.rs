@@ -29,18 +29,6 @@ pub fn session_find(name: &str) -> *mut session {
     find_session_by_name(name).map_or(null_mut(), NonNull::as_ptr)
 }
 
-/// Find session by id parsed from a string.
-pub fn session_find_by_id_str(s: &str) -> *mut session {
-    if !s.starts_with('$') {
-        return null_mut();
-    }
-
-    let Ok(id) = strtonum_(&s[1..], 0, u32::MAX) else {
-        return null_mut();
-    };
-    session_find_by_id(id).map_or(null_mut(), NonNull::as_ptr)
-}
-
 /// Find session by id.
 pub fn session_find_by_id(id: u32) -> Option<NonNull<session>> {
     with_state(|st| st.sessions.find(SessionId(id)))

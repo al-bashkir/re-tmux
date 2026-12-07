@@ -470,40 +470,6 @@ pub fn winlink_previous_by_number_id(mut wl: WinlinkId, s: SessionId, n: i32) ->
     Some(wl)
 }
 
-/// Go `n` winlinks on from `wl` (adapter for the old callers that have pointers). A null `wl` is
-/// null again.
-///
-/// # Safety
-/// `wl` is null or points to a live winlink, and `s` to a live or closed session.
-pub unsafe fn winlink_next_by_number(wl: *mut winlink, s: *mut session, n: i32) -> *mut winlink {
-    if wl.is_null() {
-        return wl;
-    }
-
-    // SAFETY: the caller gives a valid winlink and session.
-    let (wl, s) = unsafe { ((*wl).id, SessionId((*s).id)) };
-    winlink_next_by_number_id(wl, s, n).map_or(null_mut(), winlink_ptr)
-}
-
-/// Go `n` winlinks back from `wl` (adapter for the old callers that have pointers). A null `wl`
-/// is null again.
-///
-/// # Safety
-/// `wl` is null or points to a live winlink, and `s` to a live or closed session.
-pub unsafe fn winlink_previous_by_number(
-    wl: *mut winlink,
-    s: *mut session,
-    n: i32,
-) -> *mut winlink {
-    if wl.is_null() {
-        return wl;
-    }
-
-    // SAFETY: the caller gives a valid winlink and session.
-    let (wl, s) = unsafe { ((*wl).id, SessionId((*s).id)) };
-    winlink_previous_by_number_id(wl, s, n).map_or(null_mut(), winlink_ptr)
-}
-
 /// Put a winlink on the top of the stack of the last windows of a session. It is in the stack
 /// once.
 pub fn winlink_stack_push_id(s: SessionId, wl: WinlinkId) {
@@ -663,18 +629,6 @@ pub unsafe fn session_lastw(s: *const session) -> impl Iterator<Item = NonNull<w
 pub unsafe fn session_lastw_first(s: *const session) -> *mut winlink {
     // SAFETY: the caller gives a valid session.
     unsafe { (*s).lastw.first() }.map_or(null_mut(), |&id| winlink_ptr(id))
-}
-
-pub fn window_find_by_id_str(s: &str) -> *mut window {
-    if !s.starts_with('@') {
-        return null_mut();
-    }
-
-    let Ok(id) = strtonum_(&s[1..], 0, u32::MAX) else {
-        return null_mut();
-    };
-
-    window_find_by_id(id)
 }
 
 pub fn window_find_by_id(id: u32) -> *mut window {
@@ -1627,15 +1581,6 @@ pub fn window_find_string_id(w: WindowId, s: &str) -> Option<PaneId> {
     window_get_active_at_id(w, x, y)
 }
 
-/// The pane at a named place of a window (adapter for the old callers that have pointers).
-///
-/// # Safety
-/// `w` is a live or closed window.
-pub unsafe fn window_find_string(w: *mut window, s: &str) -> *mut window_pane {
-    // SAFETY: the caller gives a valid window.
-    window_find_string_id(unsafe { window_id_of(w) }, s).map_or(null_mut(), pane_ptr_any)
-}
-
 pub unsafe fn window_zoom(wp: *mut window_pane) -> i32 {
     // SAFETY: the caller gives a live pane `wp` in a window. `window` is the mirror pointer of that
     // window (written with `window_id` by the link setter), and `active` is the mirror of
@@ -2101,16 +2046,6 @@ pub fn window_pane_next_by_number_id(w: WindowId, wp: Option<PaneId>, n: u32) ->
     cur
 }
 
-pub unsafe fn window_pane_next_by_number(
-    w: *mut window,
-    wp: *mut window_pane,
-    n: u32,
-) -> *mut window_pane {
-    // SAFETY: the caller gives a valid window, and a valid pane if `wp` is not null.
-    let (w, wp) = unsafe { (window_id_of(w), pane_id_opt(wp)) };
-    window_pane_next_by_number_id(w, wp, n).map_or(null_mut(), pane_ptr_any)
-}
-
 /// The pane `n` places before a pane in the list of panes, and round to the last.
 pub fn window_pane_previous_by_number_id(
     w: WindowId,
@@ -2125,16 +2060,6 @@ pub fn window_pane_previous_by_number_id(
             .map(|i| i.id);
     }
     cur
-}
-
-pub unsafe fn window_pane_previous_by_number(
-    w: *mut window,
-    wp: *mut window_pane,
-    n: u32,
-) -> *mut window_pane {
-    // SAFETY: the caller gives a valid window, and a valid pane if `wp` is not null.
-    let (w, wp) = unsafe { (window_id_of(w), pane_id_opt(wp)) };
-    window_pane_previous_by_number_id(w, wp, n).map_or(null_mut(), pane_ptr_any)
 }
 
 /// The number of a pane (its place in the list of panes plus `pane-base-index`), and whether the
@@ -5898,9 +5823,11 @@ mod tests {
             assert!(winlink_next(wls[2]).is_null());
             assert!(winlink_previous(wls[0]).is_null());
             assert_eq!(winlink_previous(wls[2]), wls[1]);
-            assert_eq!(winlink_next_by_number(wls[1], s, 2), wls[0]);
-            assert_eq!(winlink_previous_by_number(wls[1], s, 2), wls[2]);
-            assert_eq!(winlink_next_by_number(wls[0], s, 0), wls[0]);
+            let ids: Vec<WinlinkId> = wls.iter().map(|&wl| winlink_id_of(wl)).collect();
+            let sid = session_id_of(s);
+            assert_eq!(winlink_next_by_number_id(ids[1], sid, 2), Some(ids[0]));
+            assert_eq!(winlink_previous_by_number_id(ids[1], sid, 2), Some(ids[2]));
+            assert_eq!(winlink_next_by_number_id(ids[0], sid, 0), Some(ids[0]));
         }
     }
 
