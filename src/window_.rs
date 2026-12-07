@@ -140,19 +140,6 @@ pub unsafe fn winlink_find_by_index(wwl: *mut winlinks, idx: i32) -> *mut winlin
     index_at(unsafe { &*wwl }, idx).map_or(null_mut(), winlink_ptr)
 }
 
-/// The winlink in an index that shows the window with this ID, or null (adapter for the old
-/// callers that have the index as a pointer).
-///
-/// # Safety
-/// `wwl` points to an index that stays valid for this call.
-pub unsafe fn winlink_find_by_window_id(wwl: *mut winlinks, id: u32) -> *mut winlink {
-    // SAFETY: the caller gives a valid index. The reference lives for this call only.
-    index_find(unsafe { &*wwl }, |wl| {
-        wl.window_ref.as_ref().map(Held::id) == Some(WindowId(id))
-    })
-    .map_or(null_mut(), winlink_ptr)
-}
-
 /// The number of winlinks in an index (adapter for the old callers that have the index as a
 /// pointer).
 ///

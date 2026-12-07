@@ -296,55 +296,28 @@ pub fn event_payload_get_string<'a>(ep: &'a event_payload, name: &str) -> Option
     }
 }
 
-/// Two functions that get an item of an object type: one gives the ID and one the pointer
-/// (adapter for the old callers). Both give None if there is no such item or it is another type.
-/// The pointer is of a live or closed object: the item holds a reference to it.
+/// A function that gets an item of an object type. It gives None if there is no such item or it
+/// is another type.
 macro_rules! event_payload_getter {
-    ($fn:ident, $ptr_fn:ident, $variant:ident, $id:ty, $type:ty, $to_ptr:path) => {
+    ($fn:ident, $variant:ident, $id:ty) => {
         pub fn $fn(ep: &event_payload, name: &str) -> Option<$id> {
             match ep.items.get(name) {
                 Some(event_payload_value::$variant(held)) => Some(held.id()),
                 _ => None,
             }
         }
-
-        pub fn $ptr_fn(ep: &event_payload, name: &str) -> Option<NonNull<$type>> {
-            NonNull::new($to_ptr($fn(ep, name)?))
-        }
     };
 }
-event_payload_getter!(
-    event_payload_get_client,
-    event_payload_get_client_ptr,
-    Client,
-    ClientId,
-    client,
-    client_ptr_any
-);
-event_payload_getter!(
-    event_payload_get_session,
-    event_payload_get_session_ptr,
-    Session,
-    SessionId,
-    session,
-    session_ptr_any
-);
-event_payload_getter!(
-    event_payload_get_window,
-    event_payload_get_window_ptr,
-    Window,
-    WindowId,
-    window,
-    window_ptr_any
-);
-event_payload_getter!(
-    event_payload_get_pane,
-    event_payload_get_pane_ptr,
-    Pane,
-    PaneId,
-    window_pane,
-    pane_ptr_any
-);
+event_payload_getter!(event_payload_get_client, Client, ClientId);
+event_payload_getter!(event_payload_get_session, Session, SessionId);
+event_payload_getter!(event_payload_get_window, Window, WindowId);
+event_payload_getter!(event_payload_get_pane, Pane, PaneId);
+
+/// Get a client item as a pointer (adapter for the old callers). The pointer is of a live or
+/// closed client: the item holds a reference to it.
+pub fn event_payload_get_client_ptr(ep: &event_payload, name: &str) -> Option<NonNull<client>> {
+    NonNull::new(client_ptr_any(event_payload_get_client(ep, name)?))
+}
 
 /// Get a pointer item: NULL if there is none.
 pub fn event_payload_get_pointer(ep: &event_payload, name: &str) -> *mut c_void {
