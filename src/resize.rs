@@ -50,11 +50,12 @@ pub unsafe fn resize_window(w: *mut window, mut sx: u32, mut sy: u32, xpixel: i3
         layout_resize(window_id_of(w), sx, sy);
 
         // Resize the window, it can be no smaller than the layout.
-        if sx < (*(*w).layout_root).g.sx {
-            sx = (*(*w).layout_root).g.sx;
+        let root = window_layout_root(w);
+        if sx < (*root).g.sx {
+            sx = (*root).g.sx;
         }
-        if sy < (*(*w).layout_root).g.sy {
-            sy = (*(*w).layout_root).g.sy;
+        if sy < (*root).g.sy {
+            sy = (*root).g.sy;
         }
         window_resize(w, sx, sy, xpixel, ypixel);
         log_debug!(
@@ -63,8 +64,8 @@ pub unsafe fn resize_window(w: *mut window, mut sx: u32, mut sy: u32, xpixel: i3
             (*w).id,
             sx,
             sy,
-            (*(*w).layout_root).g.sx,
-            (*(*w).layout_root).g.sy,
+            (*root).g.sx,
+            (*root).g.sy,
         );
 
         // Restore the window zoom state.

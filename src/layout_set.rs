@@ -131,7 +131,7 @@ pub fn layout_set_previous(w: WindowId) -> u32 {
 
 /// Does the pane have a cell that is part of the tiled layout?
 unsafe fn layout_set_pane_is_tiled(wp: *mut window_pane) -> bool {
-    unsafe { !(*wp).layout_cell.is_null() && layout_cell_is_tiled((*wp).layout_cell) }
+    unsafe { (*wp).layout_cell.is_some() && layout_cell_is_tiled(pane_cell(wp)) }
 }
 
 /// The number of tiled panes of the window.
@@ -169,10 +169,10 @@ unsafe fn layout_set_next_tiled(w: *mut window, mut wp: *mut window_pane) -> *mu
 unsafe fn layout_set_link_floating(w: *mut window, lcroot: *mut layout_cell) {
     unsafe {
         for wp in window_panes(w).map(NonNull::as_ptr) {
-            let lc = (*wp).layout_cell;
+            let lc = pane_cell(wp);
             if !lc.is_null() && !layout_cell_is_tiled(lc) {
-                tailq_insert_tail(&raw mut (*lcroot).cells, lc);
-                (*lc).parent = lcroot;
+                layout_insert_tail(lcroot, lc);
+                layout_set_parent(lc, lcroot);
             }
         }
     }
@@ -184,12 +184,12 @@ unsafe fn layout_set_finish(w: *mut window, func: *const u8) {
         layout_fix_offsets(window_id_of(w));
         layout_fix_panes(window_id_of(w), None);
 
-        layout_print_cell((*w).layout_root, func, 1);
+        layout_print_cell(w, window_layout_root(w), func, 1);
 
         window_resize(
             w,
-            (*(*w).layout_root).g.sx,
-            (*(*w).layout_root).g.sy,
+            (*window_layout_root(w)).g.sx,
+            (*window_layout_root(w)).g.sy,
             -1,
             -1,
         );
@@ -204,7 +204,7 @@ pub unsafe fn layout_set_even(w: *mut window, type_: layout_type) {
         let mut sx: u32;
         let mut sy: u32;
 
-        layout_print_cell((*w).layout_root, __func__, 1);
+        layout_print_cell(w, window_layout_root(w), __func__, 1);
 
         let n = layout_set_count_tiled(w);
         if n <= 1 {
@@ -227,18 +227,18 @@ pub unsafe fn layout_set_even(w: *mut window, type_: layout_type) {
 
         // The cells of the panes are kept: they are put in the new root.
         layout_free(window_id_of(w), true);
-        let lcroot = layout_create_cell(null_mut());
-        (*w).layout_root = lcroot;
+        let lcroot = layout_create_cell(w, null_mut());
+        window_set_layout_root(w, lcroot);
         layout_set_size(lcroot, sx, sy, 0, 0);
         layout_make_node(lcroot, type_);
 
         for wp in window_panes(w).map(NonNull::as_ptr) {
-            let lcchild = (*wp).layout_cell;
+            let lcchild = pane_cell(wp);
             if lcchild.is_null() {
                 continue;
             }
-            tailq_insert_tail(&raw mut (*lcroot).cells, lcchild);
-            (*lcchild).parent = lcroot;
+            layout_insert_tail(lcroot, lcchild);
+            layout_set_parent(lcchild, lcroot);
             if layout_cell_is_tiled(lcchild) {
                 (*lcchild).g.sx = (*w).sx;
                 (*lcchild).g.sy = (*w).sy;
@@ -279,40 +279,40 @@ unsafe fn layout_set_main_cells(
     mirrored: bool,
 ) {
     unsafe {
-        let lcmain = (*wpmain).layout_cell;
-        (*lcmain).parent = lcroot;
+        let lcmain = pane_cell(wpmain);
+        layout_set_parent(lcmain, lcroot);
         layout_set_size(lcmain, main_size.0, main_size.1, 0, 0);
-        tailq_insert_tail(&raw mut (*lcroot).cells, lcmain);
+        layout_insert_tail(lcroot, lcmain);
 
         if n == 1 {
-            let lcother = (*layout_set_next_tiled(w, wpmain)).layout_cell;
+            let lcother = pane_cell(layout_set_next_tiled(w, wpmain));
             if mirrored {
-                tailq_insert_head(&raw mut (*lcroot).cells, lcother);
+                layout_insert_head(lcroot, lcother);
             } else {
-                tailq_insert_tail(&raw mut (*lcroot).cells, lcother);
+                layout_insert_tail(lcroot, lcother);
             }
-            (*lcother).parent = lcroot;
+            layout_set_parent(lcother, lcroot);
             layout_set_size(lcother, other_size.0, other_size.1, 0, 0);
             layout_set_link_floating(w, lcroot);
             return;
         }
 
-        let lcother = layout_create_cell(lcroot);
+        let lcother = layout_create_cell(w, lcroot);
         layout_set_size(lcother, other_size.0, other_size.1, 0, 0);
         layout_make_node(lcother, other_type);
         if mirrored {
-            tailq_insert_head(&raw mut (*lcroot).cells, lcother);
+            layout_insert_head(lcroot, lcother);
         } else {
-            tailq_insert_tail(&raw mut (*lcroot).cells, lcother);
+            layout_insert_tail(lcroot, lcother);
         }
 
         for wp in window_panes(w).map(NonNull::as_ptr) {
-            let lcchild = (*wp).layout_cell;
+            let lcchild = pane_cell(wp);
             if wp == wpmain || lcchild.is_null() {
                 continue;
             }
-            tailq_insert_tail(&raw mut (*lcother).cells, lcchild);
-            (*lcchild).parent = lcother;
+            layout_insert_tail(lcother, lcchild);
+            layout_set_parent(lcchild, lcother);
             if layout_cell_is_tiled(lcchild) {
                 layout_set_size(lcchild, child_size.0, child_size.1, 0, 0);
             }
@@ -404,7 +404,7 @@ unsafe fn layout_set_main_widths(w: *mut window, sx: u32) -> (u32, u32) {
 /// main-horizontal (the other panes are below the main one) or, mirrored, main-horizontal-mirrored.
 unsafe fn layout_set_main_h1(w: *mut window, mirrored: bool, func: *const u8) {
     unsafe {
-        layout_print_cell((*w).layout_root, func, 1);
+        layout_print_cell(w, window_layout_root(w), func, 1);
 
         let mut n = layout_set_count_tiled(w);
         if n <= 1 {
@@ -423,8 +423,8 @@ unsafe fn layout_set_main_h1(w: *mut window, mirrored: bool, func: *const u8) {
         }
 
         layout_free(window_id_of(w), true);
-        let lcroot = layout_create_cell(null_mut());
-        (*w).layout_root = lcroot;
+        let lcroot = layout_create_cell(w, null_mut());
+        window_set_layout_root(w, lcroot);
         layout_set_size(lcroot, sx, mainh + otherh + 1, 0, 0);
         layout_make_node(lcroot, layout_type::LAYOUT_TOPBOTTOM);
 
@@ -459,7 +459,7 @@ pub unsafe fn layout_set_main_h_mirrored(w: *mut window) {
 /// main-vertical (the other panes are right of the main one) or, mirrored, main-vertical-mirrored.
 unsafe fn layout_set_main_v1(w: *mut window, mirrored: bool, func: *const u8) {
     unsafe {
-        layout_print_cell((*w).layout_root, func, 1);
+        layout_print_cell(w, window_layout_root(w), func, 1);
 
         let mut n = layout_set_count_tiled(w);
         if n <= 1 {
@@ -478,8 +478,8 @@ unsafe fn layout_set_main_v1(w: *mut window, mirrored: bool, func: *const u8) {
         }
 
         layout_free(window_id_of(w), true);
-        let lcroot = layout_create_cell(null_mut());
-        (*w).layout_root = lcroot;
+        let lcroot = layout_create_cell(w, null_mut());
+        window_set_layout_root(w, lcroot);
         layout_set_size(lcroot, mainw + otherw + 1, sy, 0, 0);
         layout_make_node(lcroot, layout_type::LAYOUT_LEFTRIGHT);
 
@@ -515,7 +515,7 @@ pub unsafe fn layout_set_tiled(w: *mut window) {
     let __func__ = c!("layout_set_tiled");
 
     unsafe {
-        layout_print_cell((*w).layout_root, __func__, 1);
+        layout_print_cell(w, window_layout_root(w), __func__, 1);
 
         let n = layout_set_count_tiled(w);
         if n <= 1 {
@@ -556,8 +556,8 @@ pub unsafe fn layout_set_tiled(w: *mut window) {
         }
 
         layout_free(window_id_of(w), true);
-        let lcroot = layout_create_cell(null_mut());
-        (*w).layout_root = lcroot;
+        let lcroot = layout_create_cell(w, null_mut());
+        window_set_layout_root(w, lcroot);
         layout_set_size(lcroot, sx, sy, 0, 0);
         layout_make_node(lcroot, layout_type::LAYOUT_TOPBOTTOM);
 
@@ -572,30 +572,30 @@ pub unsafe fn layout_set_tiled(w: *mut window) {
                 break;
             }
 
-            let mut lcchild = (*wp).layout_cell;
+            let mut lcchild = pane_cell(wp);
 
             // If only one column, just use the row directly.
             if n - (j * columns) == 1 || columns == 1 {
-                (*lcchild).parent = lcroot;
-                tailq_insert_tail(&raw mut (*lcroot).cells, lcchild);
+                layout_set_parent(lcchild, lcroot);
+                layout_insert_tail(lcroot, lcchild);
                 layout_set_size(lcchild, (*w).sx, height, 0, 0);
                 wp = layout_set_next_tiled(w, wp);
                 continue;
             }
 
             // Create the new row.
-            let lcrow = layout_create_cell(lcroot);
+            let lcrow = layout_create_cell(w, lcroot);
             layout_make_node(lcrow, layout_type::LAYOUT_LEFTRIGHT);
             layout_set_size(lcrow, (*w).sx, height, 0, 0);
-            tailq_insert_tail(&raw mut (*lcroot).cells, lcrow);
+            layout_insert_tail(lcroot, lcrow);
 
             // Add in the columns.
             let mut i = 0;
             for i_ in 0..columns {
                 i = i_;
                 // Create and add a pane cell.
-                (*lcchild).parent = lcrow;
-                tailq_insert_tail(&raw mut (*lcrow).cells, lcchild);
+                layout_set_parent(lcchild, lcrow);
+                layout_insert_tail(lcrow, lcchild);
                 layout_set_size(lcchild, width, height, 0, 0);
 
                 // Move to the next tiled cell.
@@ -603,7 +603,7 @@ pub unsafe fn layout_set_tiled(w: *mut window) {
                 if wp.is_null() {
                     break;
                 }
-                lcchild = (*wp).layout_cell;
+                lcchild = pane_cell(wp);
                 i += 1;
             }
 
@@ -615,7 +615,7 @@ pub unsafe fn layout_set_tiled(w: *mut window) {
             if (*w).sx <= used {
                 continue;
             }
-            let lcchild = tailq_last(&raw mut (*lcrow).cells);
+            let lcchild = layout_last_child(lcrow);
             layout_resize_adjust(
                 w,
                 lcchild,
@@ -626,7 +626,7 @@ pub unsafe fn layout_set_tiled(w: *mut window) {
 
         let used = (rows * height) + rows - 1;
         if (*w).sy > used {
-            let lcrow = tailq_last(&raw mut (*lcroot).cells);
+            let lcrow = layout_last_child(lcroot);
             layout_resize_adjust(
                 w,
                 lcrow,

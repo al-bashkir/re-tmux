@@ -134,6 +134,11 @@ pub fn log_close() {
     }
 }
 
+/// Is the log file open? A caller that has to look up values for a log line asks first.
+pub fn log_is_open() -> bool {
+    LOG_OPEN.load(Ordering::Relaxed)
+}
+
 #[track_caller]
 pub fn log_debug_rs(args: std::fmt::Arguments) {
     if !LOG_OPEN.load(Ordering::Relaxed) {

@@ -66,9 +66,9 @@ impl LayoutParseCtx {
     }
 
     /// Free what is left of the layout.
-    unsafe fn free(&mut self) {
+    unsafe fn free(&mut self, w: *mut window) {
         unsafe {
-            layout_free_cell(self.root, false);
+            layout_free_cell(w, self.root, false);
         }
         self.root = null_mut();
         self.cctxs.clear();
@@ -81,7 +81,7 @@ pub unsafe fn layout_find_bottomright(mut lc: *mut layout_cell) -> *mut layout_c
         if (*lc).type_ == layout_type::LAYOUT_WINDOWPANE {
             return lc;
         }
-        lc = tailq_last(&raw mut (*lc).cells);
+        lc = layout_last_child(lc);
         layout_find_bottomright(lc)
     }
 }
@@ -124,10 +124,10 @@ pub fn layout_dump(w: WindowId, visible: bool, flags: i32) -> Option<String> {
     }
     // SAFETY: the table gives the pointer of a window, and the cells of its layout are valid.
     unsafe {
-        let lcroot = if visible || (*w).saved_layout_root.is_null() {
-            (*w).layout_root
+        let lcroot = if visible || window_layout_saved_root(w).is_null() {
+            window_layout_root(w)
         } else {
-            (*w).saved_layout_root
+            window_layout_saved_root(w)
         };
         layout_dump_cell(lcroot, flags)
     }
@@ -157,9 +157,9 @@ unsafe fn layout_dump_cell(lcroot: *mut layout_cell, flags: i32) -> Option<Strin
 /// in front of it in the same layout (the saved one when the window is zoomed).
 unsafe fn layout_cell_zindex(lc: *mut layout_cell) -> u32 {
     unsafe {
-        let wp = (*lc).wp;
+        let wp = layout_cell_pane(lc);
         let w = (*wp).window;
-        let saved = lc == (*wp).saved_layout_cell;
+        let saved = lc == pane_saved_cell(wp);
         let mut i = 0;
 
         if saved
@@ -167,8 +167,8 @@ unsafe fn layout_cell_zindex(lc: *mut layout_cell) -> u32 {
             && (*(*w).active)
                 .flags
                 .intersects(window_pane_flags::PANE_ZOOMED)
-            && !(*(*w).active).saved_layout_cell.is_null()
-            && (*(*(*w).active).saved_layout_cell).flags & LAYOUT_CELL_FLOATING != 0
+            && !pane_saved_cell((*w).active).is_null()
+            && (*pane_saved_cell((*w).active)).flags & LAYOUT_CELL_FLOATING != 0
         {
             if wp == (*w).active {
                 return 0;
@@ -180,9 +180,9 @@ unsafe fn layout_cell_zindex(lc: *mut layout_cell) -> u32 {
                 break;
             }
             let other = if saved {
-                (*wq).saved_layout_cell
+                pane_saved_cell(wq)
             } else {
-                (*wq).layout_cell
+                pane_cell(wq)
             };
             if !other.is_null() && (*other).flags & LAYOUT_CELL_FLOATING != 0 {
                 i += 1;
@@ -209,7 +209,7 @@ unsafe fn layout_json_cell(lc: *mut layout_cell) -> Option<LayoutJsonCell> {
             children: Vec::new(),
         };
         if (*lc).type_ == layout_type::LAYOUT_WINDOWPANE {
-            let wp = (*lc).wp;
+            let wp = layout_cell_pane(lc);
             if wp.is_null() {
                 return None;
             }
@@ -230,7 +230,7 @@ unsafe fn layout_json_cell(lc: *mut layout_cell) -> Option<LayoutJsonCell> {
                 zindex,
             });
         } else {
-            for lcchild in tailq_foreach(&raw mut (*lc).cells).map(NonNull::as_ptr) {
+            for lcchild in layout_children(lc) {
                 cell.children.push(layout_json_cell(lcchild)?);
             }
         }
@@ -245,14 +245,14 @@ unsafe fn layout_append_v1(lc: *mut layout_cell, out: &mut String) -> bool {
             return false;
         }
 
-        if !(*lc).wp.is_null() {
+        if let Some(wp) = (*lc).wp {
             out.push_str(&format!(
                 "{}x{},{},{},{}",
                 (*lc).g.sx,
                 (*lc).g.sy,
                 (*lc).g.xoff,
                 (*lc).g.yoff,
-                (*(*lc).wp).id
+                wp.0
             ));
         } else {
             out.push_str(&format!(
@@ -270,7 +270,7 @@ unsafe fn layout_append_v1(lc: *mut layout_cell, out: &mut String) -> bool {
             layout_type::LAYOUT_WINDOWPANE => return true,
         };
         out.push(brackets[0]);
-        for lcchild in tailq_foreach(&raw mut (*lc).cells).map(NonNull::as_ptr) {
+        for lcchild in layout_children(lc) {
             if !layout_append_v1(lcchild, out) {
                 return false;
             }
@@ -284,14 +284,18 @@ unsafe fn layout_append_v1(lc: *mut layout_cell, out: &mut String) -> bool {
 
 /// Copy the tiled part of a layout. Only what is needed to write a version 1 layout string is
 /// filled in.
-unsafe fn layout_custom_copy_layout(lc: *mut layout_cell) -> *mut layout_cell {
+unsafe fn layout_custom_copy_layout(
+    tree: &mut LayoutTree,
+    lc: *mut layout_cell,
+) -> *mut layout_cell {
     unsafe {
         if (*lc).type_ == layout_type::LAYOUT_WINDOWPANE && (*lc).flags & LAYOUT_CELL_FLOATING != 0
         {
             return null_mut();
         }
 
-        let lcnew = layout_create_cell(null_mut());
+        let idnew = tree.create(None);
+        let lcnew = tree.ptr(idnew);
 
         (*lcnew).type_ = (*lc).type_;
         (*lcnew).flags = (*lc).flags;
@@ -303,24 +307,24 @@ unsafe fn layout_custom_copy_layout(lc: *mut layout_cell) -> *mut layout_cell {
         match (*lc).type_ {
             layout_type::LAYOUT_WINDOWPANE => (),
             layout_type::LAYOUT_TOPBOTTOM | layout_type::LAYOUT_LEFTRIGHT => {
-                for lcchild in tailq_foreach(&raw mut (*lc).cells).map(NonNull::as_ptr) {
-                    let lcnewchild = layout_custom_copy_layout(lcchild);
+                for lcchild in layout_children(lc) {
+                    let lcnewchild = layout_custom_copy_layout(tree, lcchild);
                     if lcnewchild.is_null() {
                         continue;
                     }
-                    tailq_insert_tail(&raw mut (*lcnew).cells, lcnewchild);
-                    (*lcnewchild).parent = lcnew;
+                    layout_insert_tail(lcnew, lcnewchild);
+                    layout_set_parent(lcnewchild, lcnew);
                 }
 
-                let lconly = tailq_first(&raw mut (*lcnew).cells);
+                let lconly = layout_first_child(lcnew);
                 if lconly.is_null() {
-                    layout_free_cell(lcnew, false);
+                    tree.free_cell(idnew, false, &mut Vec::new());
                     return null_mut();
                 }
-                if tailq_next(lconly).is_null() {
-                    tailq_remove(&raw mut (*lcnew).cells, lconly);
-                    (*lconly).parent = null_mut();
-                    layout_free_cell(lcnew, false);
+                if layout_next_cell(lconly).is_null() {
+                    layout_remove_from(lcnew, lconly);
+                    layout_set_parent(lconly, null_mut());
+                    tree.free_cell(idnew, false, &mut Vec::new());
                     return lconly;
                 }
             }
@@ -331,9 +335,12 @@ unsafe fn layout_custom_copy_layout(lc: *mut layout_cell) -> *mut layout_cell {
 }
 
 /// Create a compatibility layout for writing a version 1 layout string.
-unsafe fn layout_custom_create_compat(lcroot: *mut layout_cell) -> *mut layout_cell {
+unsafe fn layout_custom_create_compat(
+    tree: &mut LayoutTree,
+    lcroot: *mut layout_cell,
+) -> *mut layout_cell {
     unsafe {
-        let lccompat = layout_custom_copy_layout(lcroot);
+        let lccompat = layout_custom_copy_layout(tree, lcroot);
         if !lccompat.is_null() && layout_cell_is_tiled(lccompat) {
             (*lccompat).g.xoff = 0;
             (*lccompat).g.yoff = 0;
@@ -343,41 +350,17 @@ unsafe fn layout_custom_create_compat(lcroot: *mut layout_cell) -> *mut layout_c
     }
 }
 
-/// Unlink all panes from the given layout.
-unsafe fn layout_custom_unlink_panes(lc: *mut layout_cell) {
-    unsafe {
-        match (*lc).type_ {
-            layout_type::LAYOUT_WINDOWPANE => (*lc).wp = null_mut(),
-            layout_type::LAYOUT_LEFTRIGHT | layout_type::LAYOUT_TOPBOTTOM => {
-                for lcchild in tailq_foreach(&raw mut (*lc).cells).map(NonNull::as_ptr) {
-                    layout_custom_unlink_panes(lcchild);
-                }
-            }
-        }
-    }
-}
-
-/// Free the compatibility layout.
-unsafe fn layout_custom_free_compat(lcroot: *mut layout_cell) {
-    unsafe {
-        if lcroot.is_null() {
-            return;
-        }
-        layout_custom_unlink_panes(lcroot);
-        layout_free_cell(lcroot, false);
-    }
-}
-
-/// Write a layout in the version 1 format.
+/// Write a layout in the version 1 format. The compatibility layout is in a tree of its own,
+/// with no link to the panes: the tree frees it when it is dropped.
 unsafe fn layout_append_v1_root(lcroot: *mut layout_cell) -> Option<String> {
     unsafe {
         if !layout_cell_is_tiled(lcroot) && !layout_cell_has_tiled_child(lcroot) {
             return None;
         }
-        let lccompat = layout_custom_create_compat(lcroot);
+        let mut tree = LayoutTree::new();
+        let lccompat = layout_custom_create_compat(&mut tree, lcroot);
         let mut out = String::new();
         let written = layout_append_v1(lccompat, &mut out);
-        layout_custom_free_compat(lccompat);
 
         written.then_some(out)
     }
@@ -391,7 +374,7 @@ pub unsafe fn layout_check(lc: *mut layout_cell) -> bool {
         match (*lc).type_ {
             layout_type::LAYOUT_WINDOWPANE => (),
             layout_type::LAYOUT_LEFTRIGHT => {
-                for lcchild in tailq_foreach(&raw mut (*lc).cells).map(NonNull::as_ptr) {
+                for lcchild in layout_children(lc) {
                     if !layout_cell_takes_part(lcchild) {
                         continue;
                     }
@@ -408,7 +391,7 @@ pub unsafe fn layout_check(lc: *mut layout_cell) -> bool {
                 }
             }
             layout_type::LAYOUT_TOPBOTTOM => {
-                for lcchild in tailq_foreach(&raw mut (*lc).cells).map(NonNull::as_ptr) {
+                for lcchild in layout_children(lc) {
                     if !layout_cell_takes_part(lcchild) {
                         continue;
                     }
@@ -451,11 +434,11 @@ pub unsafe fn layout_parse(w: WindowId, input: *const u8, cause: *mut *mut u8) -
             Ok(()) => 0,
             Err(text) => {
                 *cause = format_nul!("{}", text);
-                layout_free_cell(lc, false);
+                layout_free_cell(w, lc, false);
                 -1
             }
         };
-        pctx.free();
+        pctx.free(w);
         retval
     }
 }
@@ -470,7 +453,7 @@ unsafe fn layout_parse_apply(
     let __func__ = c!("layout_parse");
     unsafe {
         // Build the layout.
-        layout_construct(input, pctx)?;
+        layout_construct(w, input, pctx)?;
         let with_floating = pctx.version > 1;
 
         // Check this window will fit into the layout.
@@ -492,7 +475,7 @@ unsafe fn layout_parse_apply(
             if pctx.version > 1 && !pctx.remove_cctx(lcchild) {
                 return Err("empty/missing layout parse context".to_string());
             }
-            layout_destroy_cell(null_mut(), lcchild, &raw mut pctx.root);
+            layout_destroy_cell(w, lcchild, &raw mut pctx.root);
         }
 
         // The root is now owned by lc.
@@ -508,17 +491,17 @@ unsafe fn layout_parse_apply(
         match (*lc).type_ {
             layout_type::LAYOUT_WINDOWPANE => (),
             layout_type::LAYOUT_LEFTRIGHT => {
-                for lcchild in tailq_foreach(&raw mut (*lc).cells).map(NonNull::as_ptr) {
+                for lcchild in layout_children(lc) {
                     if layout_cell_takes_part(lcchild) {
-                        sy = (*lcchild).g.sy.wrapping_add(1);
+                        sy =(*lcchild).g.sy.wrapping_add(1);
                         sx = sx.wrapping_add((*lcchild).g.sx.wrapping_add(1));
                     }
                 }
             }
             layout_type::LAYOUT_TOPBOTTOM => {
-                for lcchild in tailq_foreach(&raw mut (*lc).cells).map(NonNull::as_ptr) {
+                for lcchild in layout_children(lc) {
                     if layout_cell_takes_part(lcchild) {
-                        sx = (*lcchild).g.sx.wrapping_add(1);
+                        sx =(*lcchild).g.sx.wrapping_add(1);
                         sy = sy.wrapping_add((*lcchild).g.sy.wrapping_add(1));
                     }
                 }
@@ -529,7 +512,7 @@ unsafe fn layout_parse_apply(
             && sy != 0
             && ((*lc).g.sx != sx || (*lc).g.sy != sy)
         {
-            layout_print_cell(lc, __func__, 0);
+            layout_print_cell(w, lc, __func__, 0);
             (*lc).g.sx = sx.wrapping_sub(1);
             (*lc).g.sy = sy.wrapping_sub(1);
         }
@@ -550,15 +533,15 @@ unsafe fn layout_parse_apply(
                 if !window_pane_is_floating(wp) {
                     continue;
                 }
-                let lcchild = (*wp).layout_cell;
-                tailq_remove(&raw mut (*(*lcchild).parent).cells, lcchild);
-                (*lcchild).parent = null_mut();
+                let lcchild = pane_cell(wp);
+                layout_remove_from((*lcchild).parent_ptr, lcchild);
+                layout_set_parent(lcchild, null_mut());
             }
         }
 
         // Destroy the old layout and swap to the new.
-        layout_free_cell((*w).layout_root, false);
-        (*w).layout_root = lc;
+        layout_free_cell(w, window_layout_root(w), false);
+        window_set_layout_root(w, lc);
         *lc_out = null_mut();
 
         // Assign the panes into the cells.
@@ -571,7 +554,7 @@ unsafe fn layout_parse_apply(
             layout_parse_apply_ctx(w, pctx);
         }
         recalculate_sizes();
-        layout_print_cell(lc, __func__, 0);
+        layout_print_cell(w, lc, __func__, 0);
 
         // Backwards compatibility.
         if pctx.version == 1 {
@@ -609,7 +592,7 @@ unsafe fn layout_assign_fallback_tiled(
 
         match (*lc).type_ {
             layout_type::LAYOUT_WINDOWPANE => {
-                while !wp.is_null() && !(**wp).layout_cell.is_null() {
+                while !wp.is_null() && (**wp).layout_cell.is_some() {
                     *wp = window_pane_next(w, *wp);
                 }
                 if wp.is_null() {
@@ -619,7 +602,7 @@ unsafe fn layout_assign_fallback_tiled(
                 *wp = window_pane_next(w, *wp);
             }
             layout_type::LAYOUT_LEFTRIGHT | layout_type::LAYOUT_TOPBOTTOM => {
-                for lcchild in tailq_foreach(&raw mut (*lc).cells).map(NonNull::as_ptr) {
+                for lcchild in layout_children(lc) {
                     layout_assign_fallback_tiled(w, wp, lcchild);
                 }
             }
@@ -642,9 +625,9 @@ unsafe fn layout_assign_fallback(w: *mut window, mut lcroot: *mut layout_cell) {
         wp = window_pane_first(w);
         while !wp.is_null() {
             if window_pane_is_floating(wp) {
-                let lc = (*wp).layout_cell;
-                (*lc).parent = lcroot;
-                tailq_insert_tail(&raw mut (*lcroot).cells, lc);
+                let lc = pane_cell(wp);
+                layout_set_parent(lc, lcroot);
+                layout_insert_tail(lcroot, lc);
             }
             wp = window_pane_next(w, wp);
         }
@@ -657,7 +640,7 @@ unsafe fn layout_assign(w: *mut window, pctx: &mut LayoutParseCtx) {
         if !pctx.cctxs.is_empty() {
             layout_assign_from_ctx(w, pctx);
         } else {
-            layout_assign_fallback(w, (*w).layout_root);
+            layout_assign_fallback(w, window_layout_root(w));
         }
     }
 }
@@ -665,6 +648,7 @@ unsafe fn layout_assign(w: *mut window, pctx: &mut LayoutParseCtx) {
 /// Construct one cell from the start of a layout string in the version 1 format, or return
 /// null if there is none.
 unsafe fn layout_construct_cell(
+    w: *mut window,
     lcparent: *mut layout_cell,
     layout: *mut *const u8,
 ) -> *mut layout_cell {
@@ -733,7 +717,7 @@ unsafe fn layout_construct_cell(
                 }
             }
 
-            lc = layout_create_cell(lcparent);
+            lc = layout_create_cell(w, lcparent);
             (*lc).g.sx = sx;
             (*lc).g.sy = sy;
             (*lc).g.xoff = xoff;
@@ -748,6 +732,7 @@ unsafe fn layout_construct_cell(
 /// Return the cell, which is a pane cell with no children or a node cell with children, or null on
 /// error (the cells made are freed).
 unsafe fn layout_construct_v1(
+    w: *mut window,
     lcparent: *mut layout_cell,
     layout: *mut *const u8,
     depth: u32,
@@ -757,7 +742,7 @@ unsafe fn layout_construct_v1(
             return null_mut();
         }
 
-        let lc = layout_construct_cell(lcparent, layout);
+        let lc = layout_construct_cell(w, lcparent, layout);
         if lc.is_null() {
             return null_mut();
         }
@@ -772,11 +757,11 @@ unsafe fn layout_construct_v1(
 
             loop {
                 (*layout) = (*layout).add(1);
-                let lcchild = layout_construct_v1(lc, layout, depth + 1);
+                let lcchild = layout_construct_v1(w, lc, layout, depth + 1);
                 if lcchild.is_null() {
                     break 'fail;
                 }
-                tailq_insert_tail(&raw mut (*lc).cells, lcchild);
+                layout_insert_tail(lc, lcchild);
                 if **layout != b',' {
                     break;
                 }
@@ -800,19 +785,20 @@ unsafe fn layout_construct_v1(
             return lc;
         }
         // fail:
-        layout_free_cell(lc, false);
+        layout_free_cell(w, lc, false);
         null_mut()
     }
 }
 
 /// Make the layout cells of a JSON layout, and the cell contexts of the pane cells.
 unsafe fn layout_construct_json(
+    w: *mut window,
     cell: &LayoutJsonCell,
     lcparent: *mut layout_cell,
     cctxs: &mut Vec<LayoutCctx>,
 ) -> *mut layout_cell {
     unsafe {
-        let lc = layout_create_cell(lcparent);
+        let lc = layout_create_cell(w, lcparent);
 
         (*lc).type_ = cell.type_;
         layout_set_size(lc, cell.sx, cell.sy, cell.xoff, cell.yoff);
@@ -823,17 +809,19 @@ unsafe fn layout_construct_json(
             cctxs.push(LayoutCctx { lc, leaf });
         }
         for child in &cell.children {
-            tailq_insert_tail(
-                &raw mut (*lc).cells,
-                layout_construct_json(child, lc, cctxs),
-            );
+            let lcchild = layout_construct_json(w, child, lc, cctxs);
+            layout_insert_tail(lc, lcchild);
         }
         lc
     }
 }
 
 /// Construct a layout root from a formatted string.
-unsafe fn layout_construct(mut input: *const u8, pctx: &mut LayoutParseCtx) -> Result<(), String> {
+unsafe fn layout_construct(
+    w: *mut window,
+    mut input: *const u8,
+    pctx: &mut LayoutParseCtx,
+) -> Result<(), String> {
     unsafe {
         while isspace(*input as i32) != 0 {
             input = input.add(1);
@@ -850,7 +838,7 @@ unsafe fn layout_construct(mut input: *const u8, pctx: &mut LayoutParseCtx) -> R
             if csum != layout_checksum(CStr::from_ptr(input.cast()).to_bytes()) {
                 return Err("invalid layout checksum".to_string());
             }
-            pctx.root = layout_construct_v1(null_mut(), &raw mut input, 0);
+            pctx.root = layout_construct_v1(w, null_mut(), &raw mut input, 0);
             if pctx.root.is_null() {
                 return Err("invalid layout".to_string());
             }
@@ -861,7 +849,7 @@ unsafe fn layout_construct(mut input: *const u8, pctx: &mut LayoutParseCtx) -> R
         } else {
             let root = layout_json_parse(CStr::from_ptr(input.cast()).to_bytes())?;
             pctx.version = 2;
-            pctx.root = layout_construct_json(&root, null_mut(), &mut pctx.cctxs);
+            pctx.root = layout_construct_json(w, &root, null_mut(), &mut pctx.cctxs);
         }
 
         Ok(())
@@ -884,7 +872,7 @@ unsafe fn layout_parse_apply_ctx(w: *mut window, pctx: &mut LayoutParseCtx) {
         pctx.cctxs.sort_by_key(|cctx| cctx.leaf.zindex_key());
 
         for cctx in &pctx.cctxs {
-            let wp = (*cctx.lc).wp;
+            let wp = layout_cell_pane(cctx.lc);
             if window_pane_is_floating(wp) {
                 window_pane_list_insert(w, PaneList::ZIndex, wp, PaneListPos::Head);
             }
@@ -892,7 +880,7 @@ unsafe fn layout_parse_apply_ctx(w: *mut window, pctx: &mut LayoutParseCtx) {
 
         // Set the active pane.
         if let Some(cctx) = pctx.cctxs.iter().find(|cctx| cctx.leaf.active) {
-            window_set_active_pane(w, (*cctx.lc).wp, 1);
+            window_set_active_pane(w, layout_cell_pane(cctx.lc), 1);
         }
 
         // Apply last panes.
@@ -905,7 +893,7 @@ unsafe fn layout_parse_apply_ctx(w: *mut window, pctx: &mut LayoutParseCtx) {
 
         // The active pane has no last index.
         for cctx in pctx.cctxs.iter().filter(|cctx| cctx.leaf.last.is_some()) {
-            window_pane_stack_push(w, (*cctx.lc).wp);
+            window_pane_stack_push(w, layout_cell_pane(cctx.lc));
         }
     }
 }

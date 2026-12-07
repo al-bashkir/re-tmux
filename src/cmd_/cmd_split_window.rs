@@ -421,7 +421,7 @@ unsafe fn cmd_split_window_mouse_resize(c: *mut client, m: *mut mouse_event) {
             return;
         }
         let w = (*wp).window;
-        let lc = (*wp).layout_cell;
+        let lc = pane_cell(wp);
         if lc.is_null() {
             return;
         }

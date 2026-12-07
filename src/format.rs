@@ -2774,9 +2774,9 @@ pub unsafe fn format_cb_pane_unzoomed_height(ft: *mut format_tree) -> format_tab
         }
         let w = (*wp).window;
 
-        let mut lc = (*wp).saved_layout_cell;
+        let mut lc = pane_saved_cell(wp);
         if lc.is_null() {
-            lc = (*wp).layout_cell;
+            lc = pane_cell(wp);
         }
         if lc.is_null() {
             return format_table_type::None;
@@ -2784,11 +2784,11 @@ pub unsafe fn format_cb_pane_unzoomed_height(ft: *mut format_tree) -> format_tab
         let mut sy = (*lc).g.sy;
         let floating = (*lc).flags & LAYOUT_CELL_FLOATING != 0;
 
-        let mut root = (*w).saved_layout_root;
+        let mut root = window_layout_saved_root(w);
         if root.is_null() {
-            root = (*w).layout_root;
+            root = window_layout_root(w);
         }
-        let status = if lc == (*wp).saved_layout_cell && !floating {
+        let status = if lc == pane_saved_cell(wp) && !floating {
             window_get_pane_status(w)
         } else {
             window_pane_get_pane_status(wp)
@@ -2811,10 +2811,10 @@ pub unsafe fn format_cb_pane_unzoomed_width(ft: *mut format_tree) -> format_tabl
             return format_table_type::None;
         }
 
-        let mut lc = (*wp).saved_layout_cell;
+        let mut lc = pane_saved_cell(wp);
         let saved = !lc.is_null();
         if lc.is_null() {
-            lc = (*wp).layout_cell;
+            lc = pane_cell(wp);
         }
         if lc.is_null() {
             return format_table_type::None;

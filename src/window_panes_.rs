@@ -438,10 +438,10 @@ unsafe fn window_panes_get_session(
 /// The cell of a pane in the layout that it had before the window was zoomed.
 unsafe fn window_panes_cell(wp: *mut window_pane) -> *mut layout_cell {
     unsafe {
-        if (*wp).saved_layout_cell.is_null() {
-            (*wp).layout_cell
+        if (*wp).saved_layout_cell.is_none() {
+            pane_cell(wp)
         } else {
-            (*wp).saved_layout_cell
+            pane_saved_cell(wp)
         }
     }
 }
@@ -454,7 +454,7 @@ unsafe fn window_panes_pane_floating(wp: *mut window_pane) -> bool {
 }
 
 unsafe fn window_panes_pane_visible(wp: *mut window_pane) -> bool {
-    unsafe { !(*wp).saved_layout_cell.is_null() || window_pane_is_visible(wp) }
+    unsafe { (*wp).saved_layout_cell.is_some() || window_pane_is_visible(wp) }
 }
 
 /// The place of a pane in the preview as x, y and size. The line for the pane status is taken
@@ -506,12 +506,12 @@ unsafe fn window_panes_get_border_cell(data: *mut window_panes_modedata) -> grid
 
 unsafe fn window_panes_next_tiled_cell(lc: *mut layout_cell) -> *mut layout_cell {
     unsafe {
-        let mut next = tailq_next(lc);
+        let mut next = layout_next_cell(lc);
         while !next.is_null() {
             if (*next).flags & LAYOUT_CELL_FLOATING == 0 {
                 return next;
             }
-            next = tailq_next(next);
+            next = layout_next_cell(next);
         }
         null_mut()
     }
@@ -531,7 +531,7 @@ unsafe fn window_panes_each_line(
             return;
         }
 
-        for lcchild in tailq_foreach(&raw mut (*lc).cells).map(NonNull::as_ptr) {
+        for lcchild in layout_children(lc) {
             window_panes_each_line(lcchild, osx, osy, dsx, dsy, f);
             if (*lcchild).flags & LAYOUT_CELL_FLOATING != 0 {
                 continue;
@@ -1078,9 +1078,9 @@ unsafe fn window_panes_draw_screen(wme: NonNull<window_mode_entry>) {
         let Some((_, _, w)) = window_panes_get_source(data) else {
             return;
         };
-        let mut root = (*w).saved_layout_root;
+        let mut root = window_layout_saved_root(w);
         if root.is_null() {
-            root = (*w).layout_root;
+            root = window_layout_root(w);
         }
         if root.is_null() {
             return;

@@ -715,8 +715,7 @@ pub unsafe fn window_create(sx: u32, sy: u32, mut xpixel: u32, mut ypixel: u32) 
             z_index: Vec::new(),
             panes: Vec::new(),
             lastlayout: -1,
-            layout_root: null_mut(),
-            saved_layout_root: null_mut(),
+            layout: LayoutTree::new(),
             old_layout: null_mut(),
             sx,
             sy,
@@ -778,16 +777,16 @@ unsafe fn window_destroy(w: *mut window) {
             (*w).flags &= !window_flag::ZOOMED;
             for wp in window_panes(w).map(NonNull::as_ptr) {
                 (*wp).flags &= !window_pane_flags::PANE_ZOOMED;
-                (*wp).saved_layout_cell = null_mut();
+                (*wp).saved_layout_cell = None;
             }
         }
         with_state(|s| s.windows.close(WindowId((*w).id)));
 
-        if !(*w).layout_root.is_null() {
-            layout_free_cell((*w).layout_root, false);
+        if !window_layout_root(w).is_null() {
+            layout_free_cell(w, window_layout_root(w), false);
         }
-        if !(*w).saved_layout_root.is_null() {
-            layout_free_cell((*w).saved_layout_root, false);
+        if !window_layout_saved_root(w).is_null() {
+            layout_free_cell(w, window_layout_saved_root(w), false);
         }
         free((*w).old_layout as _);
 
@@ -1645,13 +1644,14 @@ pub unsafe fn window_zoom(wp: *mut window_pane) -> i32 {
 
         for wp1 in window_panes(w).map(NonNull::as_ptr) {
             (*wp1).saved_layout_cell = (*wp1).layout_cell;
-            (*wp1).layout_cell = null_mut();
+            (*wp1).layout_cell = None;
         }
 
-        (*w).saved_layout_root = (*w).layout_root;
+        let root = (*w).layout.root();
+        (*w).layout.set_saved_root(root);
         layout_init(window_id_of(w), pane_id_of(wp));
         for wp1 in window_panes(w).map(NonNull::as_ptr) {
-            let lc = (*wp1).saved_layout_cell;
+            let lc = pane_saved_cell(wp1);
             if wp1 == wp
                 || !(*wp1)
                     .flags
@@ -1666,7 +1666,7 @@ pub unsafe fn window_zoom(wp: *mut window_pane) -> i32 {
             layout_assign_pane(lc, pane_id_of(wp1), 0);
         }
         // A floating zoom target is now tiled, so put it behind the floats.
-        let slc = (*wp).saved_layout_cell;
+        let slc = pane_saved_cell(wp);
         if !slc.is_null() && (*slc).flags & LAYOUT_CELL_FLOATING != 0 {
             window_pane_list_insert(w, PaneList::ZIndex, wp, PaneListPos::Tail);
         }
@@ -1700,22 +1700,24 @@ pub unsafe fn window_unzoom(w: *mut window, notify: i32) -> i32 {
             if (*wp).flags.intersects(window_pane_flags::PANE_ZOOMED) {
                 continue;
             }
-            let slc = (*wp).saved_layout_cell;
-            if slc.is_null() || (*wp).layout_cell.is_null() {
+            let slc = pane_saved_cell(wp);
+            let lc = pane_cell(wp);
+            if slc.is_null() || lc.is_null() {
                 continue;
             }
-            (*slc).g = (*(*wp).layout_cell).g;
-            (*slc).fg = (*(*wp).layout_cell).fg;
+            (*slc).g = (*lc).g;
+            (*slc).fg = (*lc).fg;
         }
 
         (*w).flags &= !window_flag::ZOOMED;
         layout_free(window_id_of(w), false);
-        (*w).layout_root = (*w).saved_layout_root;
-        (*w).saved_layout_root = null_mut();
+        let saved = (*w).layout.saved_root();
+        (*w).layout.set_root(saved);
+        (*w).layout.set_saved_root(None);
 
         for wp in window_panes(w).map(NonNull::as_ptr) {
             (*wp).layout_cell = (*wp).saved_layout_cell;
-            (*wp).saved_layout_cell = null_mut();
+            (*wp).saved_layout_cell = None;
             (*wp).flags &= !window_pane_flags::PANE_ZOOMED;
         }
         // Put a floating zoom target back into the floating part of the list.
@@ -1758,7 +1760,7 @@ pub unsafe fn window_zoomed_pane(w: *mut window) -> *mut window_pane {
         window_z_panes(w)
             .rev()
             .map(NonNull::as_ptr)
-            .find(|&wp| !(*wp).layout_cell.is_null() && !window_pane_is_floating(wp))
+            .find(|&wp| (*wp).layout_cell.is_some() && !window_pane_is_floating(wp))
             .unwrap_or(null_mut())
     }
 }
@@ -2133,7 +2135,7 @@ fn pane_list_index(w: WindowId, list: PaneList, wp: PaneId) -> (u32, bool) {
 /// Whether a pane is floating: the flag is in its layout cell.
 pub unsafe fn window_pane_is_floating(wp: *mut window_pane) -> bool {
     unsafe {
-        let lc = (*wp).layout_cell;
+        let lc = pane_cell(wp);
 
         !lc.is_null() && (*lc).flags & LAYOUT_CELL_FLOATING != 0
     }
@@ -2142,10 +2144,10 @@ pub unsafe fn window_pane_is_floating(wp: *mut window_pane) -> bool {
 /// Is the pane floating, also when it is hidden (it has no cell and its floating cell is saved)?
 pub unsafe fn window_pane_is_floating_with_hidden(wp: *mut window_pane) -> bool {
     unsafe {
-        let mut lc = (*wp).layout_cell;
+        let mut lc = pane_cell(wp);
 
         if lc.is_null() {
-            lc = (*wp).saved_layout_cell;
+            lc = pane_saved_cell(wp);
         }
         !lc.is_null() && (*lc).flags & LAYOUT_CELL_FLOATING != 0
     }
@@ -2375,8 +2377,8 @@ pub unsafe fn window_pane_create(
             window_id: Some(window_id_of(w)),
             window: w,
             options: OwnedOptions::from_raw(options_create((*w).options_ptr())),
-            layout_cell: null_mut(),
-            saved_layout_cell: null_mut(),
+            layout_cell: None,
+            saved_layout_cell: None,
             sx,
             sy,
             xoff: 0,
@@ -3114,7 +3116,7 @@ pub unsafe fn window_pane_is_visible(wp: *const window_pane) -> bool {
         if !(*(*wp).window).flags.intersects(window_flag::ZOOMED) {
             return true;
         }
-        !(*wp).layout_cell.is_null()
+        (*wp).layout_cell.is_some()
     }
 }
 
@@ -4777,6 +4779,7 @@ mod tests {
             std::ptr::write(&raw mut b.panes, Vec::new());
             std::ptr::write(&raw mut b.z_index, Vec::new());
             std::ptr::write(&raw mut b.last_panes, Vec::new());
+            std::ptr::write(&raw mut b.layout, LayoutTree::new());
         }
         b.id = id;
         // SAFETY: a set of options with no parent.

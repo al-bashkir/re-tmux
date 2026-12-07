@@ -1838,7 +1838,7 @@ pub unsafe fn tty_set_client_cb(ttyctx: *mut tty_ctx, c: *mut client) -> i32 {
         if (*(*(*c).session).curw).window != (*wp).window {
             return 0;
         }
-        if (*wp).layout_cell.is_null() {
+        if (*wp).layout_cell.is_none() {
             return 0;
         }
 

@@ -225,18 +225,6 @@ where
     }
 }
 
-pub unsafe fn tailq_insert_before<T, D>(listelm: *mut T, elm: *mut T)
-where
-    T: Entry<T, D>,
-{
-    unsafe {
-        (*T::entry(elm)).tqe_prev = (*T::entry(listelm)).tqe_prev;
-        (*T::entry(elm)).tqe_next = listelm;
-        *(*T::entry(listelm)).tqe_prev = elm;
-        (*T::entry(listelm)).tqe_prev = &raw mut (*T::entry(elm)).tqe_next;
-    }
-}
-
 pub unsafe fn tailq_remove<T, D>(head: *mut tailq_head<T>, elm: *mut T)
 where
     T: Entry<T, D>,
@@ -249,23 +237,6 @@ where
             (*head).tqh_last = (*Entry::<_, D>::entry(elm)).tqe_prev;
         }
         *(*Entry::<_, D>::entry(elm)).tqe_prev = (*Entry::<_, D>::entry(elm)).tqe_next;
-    }
-}
-
-pub unsafe fn tailq_replace<T, D>(head: *mut tailq_head<T>, elm: *mut T, elm2: *mut T)
-where
-    T: Entry<T, D>,
-{
-    unsafe {
-        (*Entry::<_, D>::entry(elm2)).tqe_next = (*Entry::<_, D>::entry(elm)).tqe_next;
-        if !(*Entry::<_, D>::entry(elm2)).tqe_next.is_null() {
-            (*Entry::<_, D>::entry((*Entry::<_, D>::entry(elm2)).tqe_next)).tqe_prev =
-                &raw mut (*Entry::<_, D>::entry(elm2)).tqe_next;
-        } else {
-            (*head).tqh_last = &raw mut (*Entry::<_, D>::entry(elm2)).tqe_next;
-        }
-        (*Entry::<_, D>::entry(elm2)).tqe_prev = (*Entry::<_, D>::entry(elm)).tqe_prev;
-        *(*Entry::<_, D>::entry(elm2)).tqe_prev = elm2;
     }
 }
 

@@ -470,14 +470,15 @@ unsafe fn redraw_check_two_pane_colours(w: *mut window) -> Option<layout_type> {
         let mut type_ = layout_type::LAYOUT_WINDOWPANE;
 
         for wp in window_panes(w).map(NonNull::as_ptr) {
-            if window_pane_is_floating(wp) || (*wp).layout_cell.is_null() {
+            if window_pane_is_floating(wp) || (*wp).layout_cell.is_none() {
                 continue;
             }
             count += 1;
-            if count > 2 || (*(*wp).layout_cell).parent.is_null() {
+            let parent = (*pane_cell(wp)).parent_ptr;
+            if count > 2 || parent.is_null() {
                 return None;
             }
-            type_ = (*(*(*wp).layout_cell).parent).type_;
+            type_ = (*parent).type_;
         }
         if count == 2 { Some(type_) } else { None }
     }

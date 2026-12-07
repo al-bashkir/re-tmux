@@ -85,6 +85,7 @@ cfg_pub_mods! {
     mod layout_custom;
     mod layout_json;
     mod layout_set;
+    mod layout_tree;
     mod menu_;
     mod mode_tree;
     mod monitor;
@@ -199,6 +200,7 @@ use crate::{
     layout_custom::*,
     layout_json::*,
     layout_set::*,
+    layout_tree::*,
     menu_::*,
     mode_tree::*,
     monitor::*,
@@ -1451,8 +1453,11 @@ struct window_pane {
     /// is. The parent of the set is the options of the window.
     options: Option<OwnedOptions>,
 
-    layout_cell: *mut layout_cell,
-    saved_layout_cell: *mut layout_cell,
+    /// The cell of the pane in the layout tree of its window (none while the window is zoomed,
+    /// or for a pane that is not in the layout).
+    layout_cell: Option<LayoutCellId>,
+    /// The cell that the pane had when the window was zoomed.
+    saved_layout_cell: Option<LayoutCellId>,
 
     sx: u32,
     sy: u32,
@@ -1604,8 +1609,9 @@ struct window {
     panes: Vec<PaneItem>,
 
     lastlayout: i32,
-    layout_root: *mut layout_cell,
-    saved_layout_root: *mut layout_cell,
+    /// The layout cells, the root of the layout that is drawn, and the root that is saved while
+    /// the window is zoomed.
+    layout: LayoutTree,
     old_layout: *mut u8,
 
     sx: u32,
@@ -1762,28 +1768,25 @@ struct layout_geometry {
     yoff: i32,
 }
 
-/// Layout cells queue.
-type layout_cells = tailq_head<layout_cell>;
-
-impl_tailq_entry!(layout_cell, entry, tailq_entry<layout_cell>);
-/// Layout cell.
-#[repr(C)]
+/// Layout cell. A `LayoutTree` owns it (see `layout_tree.rs`).
 struct layout_cell {
+    id: LayoutCellId,
     type_: layout_type,
 
     /// `LAYOUT_CELL_FLOATING`.
     flags: i32,
 
-    parent: *mut layout_cell,
+    parent: Option<LayoutCellId>,
+    /// The address of the parent: a mirror of `parent` for the code that follows pointers.
+    parent_ptr: *mut layout_cell,
 
     g: layout_geometry,
     /// Size and position the cell had as a floating cell (`u32::MAX` / `i32::MAX`: none).
     fg: layout_geometry,
 
-    wp: *mut window_pane,
-    cells: layout_cells,
-
-    entry: tailq_entry<layout_cell>,
+    wp: Option<PaneId>,
+    /// The cells of a node, in order.
+    cells: Vec<LayoutItem>,
 }
 
 bitflags::bitflags! {

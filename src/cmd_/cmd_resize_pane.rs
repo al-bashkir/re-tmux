@@ -70,7 +70,7 @@ unsafe fn cmd_resize_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
         if !window_pane_is_floating(wp) {
             server_unzoom_window(w);
         }
-        let lc = (*wp).layout_cell; // may have been replaced by unzoom
+        let lc = pane_cell(wp); // may have been replaced by unzoom
 
         if args_has(args, 'x') {
             x = args_percentage(
@@ -205,7 +205,7 @@ unsafe fn cmd_resize_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
             }
         }
 
-        if !(*lc).parent.is_null() {
+        if !(*lc).parent_ptr.is_null() {
             layout_fix_offsets(window_id_of(w));
         }
         layout_fix_panes(window_id_of(w), None);
@@ -276,7 +276,7 @@ unsafe fn cmd_resize_pane_mouse_resize_move_floating(c: *mut client, m: *mut mou
         };
         let wp = wp.as_ptr();
         let w = (*wl).window;
-        let lc = (*wp).layout_cell;
+        let lc = pane_cell(wp);
         if lc.is_null() {
             return;
         }
@@ -445,7 +445,7 @@ unsafe fn cmd_resize_pane_mouse_resize_tiled(c: *mut client, m: *mut mouse_event
         }
 
         for i in 0..ncells {
-            let type_ = (*(*cells[i as usize]).parent).type_;
+            let type_ = (*(*cells[i as usize]).parent_ptr).type_;
             if y != ly && type_ == layout_type::LAYOUT_TOPBOTTOM {
                 layout_resize_layout(
                     window_id_of(w),

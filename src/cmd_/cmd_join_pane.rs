@@ -66,7 +66,7 @@ unsafe fn cmd_join_pane_first_tiled(w: *mut window) -> *mut window_pane {
 unsafe fn cmd_join_pane_prev_visible(w: *mut window, wp: *mut window_pane) -> *mut window_pane {
     unsafe {
         let mut owp = window_pane_z_prev(w, wp);
-        while !owp.is_null() && (*owp).layout_cell.is_null() {
+        while !owp.is_null() && (*owp).layout_cell.is_none() {
             owp = window_pane_z_prev(w, owp);
         }
         owp
@@ -77,7 +77,7 @@ unsafe fn cmd_join_pane_prev_visible(w: *mut window, wp: *mut window_pane) -> *m
 unsafe fn cmd_join_pane_next_visible(w: *mut window, wp: *mut window_pane) -> *mut window_pane {
     unsafe {
         let mut owp = window_pane_z_next(w, wp);
-        while !owp.is_null() && (*owp).layout_cell.is_null() {
+        while !owp.is_null() && (*owp).layout_cell.is_none() {
             owp = window_pane_z_next(w, owp);
         }
         owp
@@ -105,7 +105,7 @@ unsafe fn cmd_join_pane_place(
 ) -> cmd_retval {
     unsafe {
         let w = (*wl).window;
-        let lc = (*wp).layout_cell;
+        let lc = pane_cell(wp);
         let (wx, wy) = ((*w).sx as i32, (*w).sy as i32);
         let (px, py) = ((*lc).g.sx as i32, (*lc).g.sy as i32);
         let mut xoff = (*lc).g.xoff;
@@ -206,7 +206,7 @@ unsafe fn cmd_join_pane_move(
 ) -> cmd_retval {
     unsafe {
         let w = (*wl).window;
-        let lc = (*wp).layout_cell;
+        let lc = pane_cell(wp);
         let mut xoff = (*lc).g.xoff;
         let mut yoff = (*lc).g.yoff;
         let mut cause: *mut u8 = null_mut();
@@ -333,7 +333,7 @@ unsafe fn cmd_join_pane_mouse_move(c: *mut client, m: *mut mouse_event) {
             return;
         };
         let w = (*wl).window;
-        let lc = (*wp.as_ptr()).layout_cell;
+        let lc = pane_cell(wp.as_ptr());
         if lc.is_null() {
             return;
         }
@@ -378,7 +378,7 @@ unsafe fn cmd_join_pane_zindex(
             if !window_pane_is_floating_with_hidden(owp) {
                 break;
             }
-            if !(*owp).layout_cell.is_null() {
+            if (*owp).layout_cell.is_some() {
                 if n >= z {
                     break;
                 }
@@ -404,7 +404,7 @@ unsafe fn cmd_join_pane_tile(
     wp: *mut window_pane,
 ) -> cmd_retval {
     unsafe {
-        let lc = (*wp).layout_cell;
+        let lc = pane_cell(wp);
 
         if !window_pane_is_floating(wp) {
             cmdq_error!(item, "pane is not floating");

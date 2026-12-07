@@ -58,7 +58,7 @@ unsafe fn control_window_layout_changed_cb(
 
         // When the last pane in a window is closed it won't have a layout root and we don't need
         // to inform the client about the layout change because the whole window will go away soon.
-        if (*w).winlinks.is_empty() || (*w).layout_root.is_null() {
+        if (*w).winlinks.is_empty() || (*w).layout.root().is_none() {
             return;
         }
 

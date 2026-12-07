@@ -42,7 +42,7 @@ unsafe fn cmd_break_pane_float(
     wp: *mut window_pane,
 ) -> cmd_retval {
     unsafe {
-        let lc = (*wp).layout_cell;
+        let lc = pane_cell(wp);
         let mut cause: *mut u8 = null_mut();
         let lines = window_get_pane_lines(w);
         let fg = &raw mut (*lc).fg;

@@ -40,10 +40,6 @@ pub struct PaneId(pub u32);
 pub struct WinlinkId(pub u64);
 
 /// Internal ID of a layout cell, from a counter that never repeats.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used when the layout cells are in a tree")
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LayoutCellId(pub u64);
 
@@ -592,6 +588,8 @@ pub struct ServerState {
     pub winlinks: Table<WinlinkId, winlink>,
     /// The ID of the next winlink. It is 64-bit, so it does not wrap in practice.
     pub next_winlink: Cell<u64>,
+    /// The ID of the next layout cell. It is 64-bit, so it does not wrap in practice.
+    pub next_layout_cell: Cell<u64>,
     /// The ID of the next session. It wraps like the other 32-bit IDs.
     pub next_session: Cell<u32>,
     /// The ID of the next key table. It wraps like the other 32-bit IDs.
@@ -636,6 +634,7 @@ impl ServerState {
             next_active_point: Cell::new(0),
             winlinks: Table::new(),
             next_winlink: Cell::new(0),
+            next_layout_cell: Cell::new(0),
             next_session: Cell::new(0),
             session_names: RefCell::new(BTreeMap::new()),
             session_groups: RefCell::new(BTreeMap::new()),
@@ -831,6 +830,15 @@ pub fn take_next_session_id() -> u32 {
         let id = st.next_session.get();
         st.next_session.set(id.wrapping_add(1));
         id
+    })
+}
+
+/// Take the ID of a new layout cell. Each call gives the next ID, and an ID is never used twice.
+pub fn take_next_layout_cell_id() -> LayoutCellId {
+    with_state(|st| {
+        let id = st.next_layout_cell.get();
+        st.next_layout_cell.set(id.wrapping_add(1));
+        LayoutCellId(id)
     })
 }
 
@@ -1099,10 +1107,14 @@ pub fn graph_check() {
                 item.id.0
             );
         }
+        // SAFETY: as above. The tree is only read.
+        unsafe { (*w).layout.check(id) };
     }
     for wp in all_panes().map(NonNull::as_ptr) {
         // SAFETY: `all_panes` gives live panes only.
         let (id, window, window_id) = unsafe { ((*wp).id, (*wp).window, (*wp).window_id) };
+        // SAFETY: as above.
+        let cells = unsafe { [(*wp).layout_cell, (*wp).saved_layout_cell] };
         match window_id {
             None => assert!(window.is_null(), "pane %{id}: window has no ID"),
             Some(wid) => {
@@ -1113,6 +1125,17 @@ pub fn graph_check() {
                     "pane %{id}: window is not window @{}",
                     wid.0
                 );
+                if !found.is_null() {
+                    for cell in cells.into_iter().flatten() {
+                        // SAFETY: the window is in the table, so it is not freed.
+                        assert!(
+                            unsafe { (*found).layout.get(cell).is_some() },
+                            "pane %{id}: cell {} is not in the layout of window @{}",
+                            cell.0,
+                            wid.0
+                        );
+                    }
+                }
             }
         }
     }
@@ -2356,6 +2379,8 @@ mod tests {
                 crate::xcalloc_box::<window_pane>(),
             )
         };
+        // SAFETY: the field is valid for a write, and the zero bytes of a tree are not dropped.
+        unsafe { std::ptr::write(&raw mut w.layout, crate::LayoutTree::new()) };
         w.id = 11;
         wp.id = 12;
         // A session and a client have fields that are not valid as zero bytes (a name, a
