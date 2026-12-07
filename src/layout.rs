@@ -319,12 +319,6 @@ pub fn layout_free_cell_id(w: WindowId, lc: LayoutCellId, only_nodes: bool) {
     layout_unlink_panes(w, panes);
 }
 
-/// Work out the size of the windows again (adapter for `recalculate_sizes`).
-pub fn layout_recalculate_sizes() {
-    // SAFETY: the server code that reads the tables is not in a scope here.
-    unsafe { recalculate_sizes() };
-}
-
 /// The flags for `layout_dump` for a client: a control client that did not ask for the new layouts
 /// gets the old format.
 ///

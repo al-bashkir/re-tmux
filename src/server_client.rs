@@ -1520,7 +1520,7 @@ pub unsafe fn server_client_update_latest(c: *mut client) {
             options_get_number_((*w).options_ptr(), "window-size") as i32
         ) == Ok(window_size_option::WINDOW_SIZE_LATEST)
         {
-            recalculate_size(w, 0);
+            recalculate_size(window_id_of(w), false);
         }
 
         events_fire_client("client-active", client_id_of(c));
@@ -2133,7 +2133,7 @@ pub unsafe fn server_client_check_window_resize(w: *mut window) {
             (*w).id
         );
         resize_window(
-            w,
+            window_id_of(w),
             (*w).new_sx,
             (*w).new_sy,
             (*w).new_xpixel as i32,

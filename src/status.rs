@@ -72,18 +72,29 @@ pub unsafe fn status_timer_start_all() {
     }
 }
 
-/// Update status cache.
+/// Update the status cache of a session from its options. A session that has no options (after
+/// `session_free` took them) is not changed.
+pub fn status_update_cache_of(s: &mut session) {
+    let Some(oo) = s.options.as_ref().map(OwnedOptions::get) else {
+        return;
+    };
+    let statuslines = oo.number("status") as u32;
+    let statusat = if statuslines == 0 {
+        -1
+    } else {
+        i32::from(oo.number("status-position") != 0)
+    };
+    s.statuslines = statuslines;
+    s.statusat = statusat;
+}
+
+/// Update status cache (adapter for the old callers that have a pointer).
+///
+/// # Safety
+/// `s` points to a valid session, and no reference to it is live.
 pub unsafe fn status_update_cache(s: *mut session) {
-    unsafe {
-        (*s).statuslines = options_get_number_((*s).options_ptr(), "status") as u32;
-        if (*s).statuslines == 0 {
-            (*s).statusat = -1;
-        } else if options_get_number_((*s).options_ptr(), "status-position") == 0 {
-            (*s).statusat = 0;
-        } else {
-            (*s).statusat = 1;
-        }
-    }
+    // SAFETY: the caller gives a valid session.
+    status_update_cache_of(unsafe { &mut *s });
 }
 
 /// Get screen line of status line. -1 means off.
@@ -102,6 +113,19 @@ pub unsafe fn status_at_line(c: *mut client) -> i32 {
         }
         (*c).tty.sy as i32 - status_line_size(c) as i32
     }
+}
+
+/// Get size of status line for a client, as `status_line_size`, for code that has a reference to
+/// the client in a scope of the client table: the session is read through the session table.
+pub fn status_line_size_in(st: &ServerState, c: &client) -> u32 {
+    if c.flags
+        .intersects(client_flag::STATUSOFF | client_flag::CONTROL)
+    {
+        return 0;
+    }
+    client_session_id(c)
+        .and_then(|s| st.sessions.with_any(s, |s| s.statuslines))
+        .unwrap_or_else(|| options_global_s_number("status") as u32)
 }
 
 /// Get size of status line for client's session. 0 means off.

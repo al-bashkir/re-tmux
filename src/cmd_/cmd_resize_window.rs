@@ -40,8 +40,6 @@ unsafe fn cmd_resize_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
         let w = (*wl).window;
         let s = (*target).s;
         let mut cause = null_mut();
-        let mut xpixel = 0u32;
-        let mut ypixel = 0u32;
 
         let adjust = if args_count(args) == 0 {
             1
@@ -101,28 +99,16 @@ unsafe fn cmd_resize_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
             sy += adjust;
         }
 
+        let default_size =
+            |type_| default_window_size(None, session_id_of(s), Some(window_id_of(w)), Some(type_));
         if args_has(args, 'A') {
-            default_window_size(
-                null_mut(),
-                s,
-                w,
-                &raw mut sx,
-                &raw mut sy,
-                &raw mut xpixel,
-                &raw mut ypixel,
-                Some(window_size_option::WINDOW_SIZE_LARGEST),
-            );
+            let size = default_size(window_size_option::WINDOW_SIZE_LARGEST);
+            sx = size.sx;
+            sy = size.sy;
         } else if args_has(args, 'a') {
-            default_window_size(
-                null_mut(),
-                s,
-                w,
-                &raw mut sx,
-                &raw mut sy,
-                &raw mut xpixel,
-                &raw mut ypixel,
-                Some(window_size_option::WINDOW_SIZE_SMALLEST),
-            );
+            let size = default_size(window_size_option::WINDOW_SIZE_SMALLEST);
+            sx = size.sx;
+            sy = size.sy;
         }
 
         options_set_number(
@@ -132,7 +118,7 @@ unsafe fn cmd_resize_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
         );
         (*w).manual_sx = sx;
         (*w).manual_sy = sy;
-        recalculate_size(w, 1);
+        recalculate_size(window_id_of(w), true);
 
         cmd_retval::CMD_RETURN_NORMAL
     }

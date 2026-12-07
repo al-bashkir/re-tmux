@@ -187,21 +187,14 @@ pub unsafe fn spawn_window(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut 
                 *cause = format_nul!("couldn't add window {}", idx);
                 return null_mut();
             }
-            let mut sx = 0u32;
-            let mut sy = 0u32;
-            let mut xpixel = 0u32;
-            let mut ypixel = 0u32;
-            default_window_size(
-                (*sc).tc,
-                s,
-                null_mut(),
-                &raw mut sx,
-                &raw mut sy,
-                &raw mut xpixel,
-                &raw mut ypixel,
+            let tc = (*sc).tc;
+            let size = default_window_size(
+                (!tc.is_null()).then(|| client_id_of(tc)),
+                session_id_of(s),
+                None,
                 None,
             );
-            w = window_create(sx, sy, xpixel, ypixel);
+            w = window_create(size.sx, size.sy, size.xpixel, size.ypixel);
             if w.is_null() {
                 winlink_remove(&raw mut (*s).windows, (*sc).wl);
                 *cause = format_nul!("couldn't create window {idx}");

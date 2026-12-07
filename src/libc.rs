@@ -417,6 +417,18 @@ pub fn sscanf_user(s: &std::ffi::CStr) -> Option<u32> {
     (n == 1).then_some(v)
 }
 
+/// Read `%ux%u` from the start of `s` with `sscanf`: white space and a sign are allowed before
+/// each number, and a number over 32 bits is cut as `sscanf` does. None unless both numbers match.
+pub fn sscanf_size(s: &std::ffi::CStr) -> Option<[u32; 2]> {
+    let mut v = [0u32; 2];
+    let [a, b] = &mut v;
+    let (a, b) = (std::ptr::from_mut(a), std::ptr::from_mut(b));
+    // SAFETY: s and the format are NUL-terminated. The format has two %u conversions, and a and
+    // b are valid for a write of an unsigned int.
+    let n = unsafe { ::libc::sscanf(s.as_ptr(), c"%ux%u".as_ptr(), a, b) };
+    (n == 2).then_some(v)
+}
+
 /// Does `s` start with `prefix`, with the case of the letters ignored by the rules of the
 /// locale (`strncasecmp`)?
 pub fn starts_with_nocase(s: &std::ffi::CStr, prefix: &std::ffi::CStr) -> bool {
@@ -751,5 +763,20 @@ mod multibyte_tests {
         assert_eq!(wcwidth(0x4e2d), 2);
         assert_eq!(wcwidth(0x0301), 0);
         assert_eq!(wcwidth(0x9f), -1);
+    }
+
+    #[test]
+    fn sscanf_size_needs_two_numbers() {
+        let scan = |s: &std::ffi::CStr| sscanf_size(s);
+        assert_eq!(scan(c"80x24"), Some([80, 24]));
+        assert_eq!(scan(c" 7x 8"), Some([7, 8]));
+        assert_eq!(scan(c"5x"), None);
+        assert_eq!(scan(c"5ax6"), None);
+        assert_eq!(scan(c"x6"), None);
+        assert_eq!(scan(c"5 x6"), None);
+        assert_eq!(scan(c""), None);
+        // A number over 32 bits keeps its low 32 bits, and a negative number wraps.
+        assert_eq!(scan(c"-1x2"), Some([u32::MAX, 2]));
+        assert_eq!(scan(c"4294967296x2"), Some([0, 2]));
     }
 }

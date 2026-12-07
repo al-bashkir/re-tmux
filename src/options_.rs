@@ -1156,6 +1156,32 @@ pub fn options_global_number(name: &str) -> i64 {
     unsafe { (*options_global()).number(name) }
 }
 
+/// The value of a number option of the global session options. It stops the process, as
+/// `options_get_number_`, for a name that is not an option or not a number.
+pub fn options_global_s_number(name: &str) -> i64 {
+    // SAFETY: GLOBAL_S_OPTIONS is set once at the start of the process and read in the server
+    // thread only.
+    let oo = unsafe { GLOBAL_S_OPTIONS };
+    if oo.is_null() {
+        fatalx_!("the global session options are not set up");
+    }
+    // SAFETY: `oo` is the valid options tree, which lives as long as the process.
+    unsafe { (*oo).number(name) }
+}
+
+/// The value of a number option of the global window options. It stops the process, as
+/// `options_get_number_`, for a name that is not an option or not a number.
+pub fn options_global_w_number(name: &str) -> i64 {
+    // SAFETY: GLOBAL_W_OPTIONS is set once at the start of the process and read in the server
+    // thread only.
+    let oo = unsafe { GLOBAL_W_OPTIONS };
+    if oo.is_null() {
+        fatalx_!("the global window options are not set up");
+    }
+    // SAFETY: `oo` is the valid options tree, which lives as long as the process.
+    unsafe { (*oo).number(name) }
+}
+
 /// The bytes of a string option of the global options (up to the first NUL). It stops the process,
 /// as `options_get_string_`, for a name that is not an option or not a string.
 pub fn options_global_string(name: &str) -> Vec<u8> {

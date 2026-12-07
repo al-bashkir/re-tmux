@@ -546,7 +546,7 @@ fn layout_parse_apply(
     if pctx.version > 1 {
         layout_parse_apply_ctx(w, pctx);
     }
-    layout_recalculate_sizes();
+    recalculate_sizes();
     read_tree(w, |t| t.print(lc, &FUNC, 0));
 
     // Backwards compatibility.

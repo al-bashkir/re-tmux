@@ -48,16 +48,6 @@ fn session_number_option(s: SessionId, name: &str) -> Option<i64> {
     .flatten()
 }
 
-/// Recalculate the sizes of the windows.
-///
-/// (adapter for resize.rs)
-fn server_recalculate_sizes() {
-    // SAFETY: `recalculate_sizes` reads and writes the sessions, windows and clients through
-    // the pointers of the tables. This module holds no reference to any of them, and the callers
-    // of the functions here are outside the scope of any table.
-    unsafe { recalculate_sizes() };
-}
-
 /// Unzoom a window and note that it was zoomed, so that `server_pop_zoom` can zoom it again
 /// (adapter for the zoom code of window_.rs, which takes the pointer of a window).
 fn server_push_zoom(w: WindowId, flag: bool) {
@@ -425,7 +415,7 @@ pub fn server_kill_pane_id(wp: PaneId) {
 
     if window_count_panes_id(w, true) == 1 {
         server_kill_window_id(w, true);
-        server_recalculate_sizes();
+        recalculate_sizes();
     } else {
         server_push_zoom(w, flags.intersects(window_pane_flags::PANE_FLOATOVERZOOM));
         server_client_remove_pane_id(wp);
@@ -470,7 +460,7 @@ pub fn server_kill_window_id(w: WindowId, renumber: bool) {
         }
     }
 
-    server_recalculate_sizes();
+    recalculate_sizes();
 }
 
 /// Kill a window (adapter for the old callers that have a pointer).
@@ -915,7 +905,7 @@ pub fn server_destroy_session_id(s: SessionId) {
             server_set_client_flags(c, client_flag::EXIT);
         }
     }
-    server_recalculate_sizes();
+    recalculate_sizes();
 }
 
 /// Set the session of a client (adapter for the client code).

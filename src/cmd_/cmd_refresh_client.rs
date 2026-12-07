@@ -84,7 +84,7 @@ pub unsafe fn cmd_refresh_client_control_client_size(
             );
             control_set_window_size(tc, w, x, y);
             (*tc).flags |= client_flag::WINDOWSIZECHANGED;
-            recalculate_sizes_now(1);
+            recalculate_sizes_now(true);
             return cmd_retval::CMD_RETURN_NORMAL;
         }
         if sscanf(size.cast(), c"@%u:".as_ptr(), &w) == 1 {
@@ -95,7 +95,7 @@ pub unsafe fn cmd_refresh_client_control_client_size(
                 w
             );
             control_clear_window_size(tc, w);
-            recalculate_sizes_now(1);
+            recalculate_sizes_now(true);
             return cmd_retval::CMD_RETURN_NORMAL;
         }
 
@@ -113,7 +113,7 @@ pub unsafe fn cmd_refresh_client_control_client_size(
         }
         tty_set_size(&raw mut (*tc).tty, x, y, 0, 0);
         (*tc).flags |= client_flag::SIZECHANGED;
-        recalculate_sizes_now(1);
+        recalculate_sizes_now(true);
     }
     cmd_retval::CMD_RETURN_NORMAL
 }
