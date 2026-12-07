@@ -115,7 +115,8 @@ unsafe fn format_draw_put(
     unsafe {
         // The offset is how far from the cursor on the target screen; start
         // and width how much to copy from the source screen.
-        screen_write_cursormove(octx, (ocx + offset) as c_int, ocy as c_int, 0);
+        // C `u_int`: an offset near the end of the range wraps (a title of a 3 column box).
+        screen_write_cursormove(octx, ocx.wrapping_add(offset) as c_int, ocy as c_int, 0);
         screen_write_fast_copy(octx, s, start, 0, width, 1);
         format_update_ranges(frs, s, offset, start, width);
     }

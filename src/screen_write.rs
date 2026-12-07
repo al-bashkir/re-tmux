@@ -1371,7 +1371,9 @@ pub unsafe fn screen_write_box(
         if let Some(title) = title {
             gc.attr &= !grid_attr::GRID_ATTR_CHARSET;
             screen_write_cursormove(ctx, (cx + 2) as i32, cy as i32, 0);
-            format_draw(ctx, &raw const gc, nx - 4, title, null_mut(), 0);
+            // C `u_int`: for a box of less than 4 columns the width wraps to a huge one, and the
+            // whole title is drawn (the screen cuts it at its edge).
+            format_draw(ctx, &raw const gc, nx.wrapping_sub(4), title, null_mut(), 0);
         }
 
         screen_write_set_cursor(ctx, cx as i32, cy as i32);
