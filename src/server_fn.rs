@@ -309,15 +309,6 @@ pub unsafe fn server_lock_session_id(s: SessionId) {
     }
 }
 
-/// Lock the clients of a session (adapter for the old callers that have a pointer).
-///
-/// # Safety
-/// `s` points to a live or closed session, and the tty and the peer of each client are valid.
-pub unsafe fn server_lock_session(s: *mut session) {
-    // SAFETY: the caller gives a valid session and valid clients.
-    unsafe { server_lock_session_id(session_id_of(s)) };
-}
-
 /// Lock a client: stop its tty, clear the screen and tell the client to run the lock command. A
 /// control client, a suspended client, a client with no session and an empty or too long command
 /// are not locked.
@@ -382,15 +373,6 @@ pub unsafe fn server_lock_client_id(c: ClientId) {
             cmd.len(),
         );
     }
-}
-
-/// Lock a client (adapter for the old callers that have a pointer).
-///
-/// # Safety
-/// `c` points to a live or closed client, and the tty and the peer of each client are valid.
-pub unsafe fn server_lock_client(c: *mut client) {
-    // SAFETY: the caller gives a valid client.
-    unsafe { server_lock_client_id(client_id_of(c)) };
 }
 
 /// Remove the pointer of a pane from the clients that use it (adapter for the client code).

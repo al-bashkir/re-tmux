@@ -365,7 +365,6 @@ pub fn cmdq_get_client_id(item: CmdqItemId) -> Option<ClientId> {
 }
 
 /// The target client of an item (the client that the command named with `-c` or `-t`).
-#[expect(dead_code, reason = "no command uses it yet")]
 pub fn cmdq_get_target_client_id(item: CmdqItemId) -> Option<ClientId> {
     with_item(item, |item| item.target_client).flatten()
 }
@@ -377,7 +376,6 @@ pub fn cmdq_get_state_id(item: CmdqItemId) -> Option<Rc<cmdq_state>> {
 }
 
 /// The target of the command of an item.
-#[expect(dead_code, reason = "no command uses it yet")]
 pub fn cmdq_get_target_id(item: CmdqItemId) -> cmd_find_state {
     with_item(item, |item| item.target).unwrap_or(cmd_find_state::EMPTY)
 }
@@ -1396,6 +1394,18 @@ pub(crate) use cmdq_print;
 pub unsafe fn cmdq_print_(item: *mut cmdq_item, args: std::fmt::Arguments) {
     // SAFETY: as the caller says.
     unsafe { cmdq_print_bytes(item, args.to_string().as_bytes()) }
+}
+
+macro_rules! cmdq_print_id {
+   ($item:expr, $fmt:literal $(, $args:expr)* $(,)?) => {
+        crate::cmd_::cmd_queue::cmdq_print_id_($item, format_args!($fmt $(, $args)*))
+    };
+}
+pub(crate) use cmdq_print_id;
+
+/// Print a message to the client of an item.
+pub fn cmdq_print_id_(item: CmdqItemId, args: std::fmt::Arguments) {
+    cmdq_print_bytes_id(item, args.to_string().as_bytes());
 }
 
 /// Print a message as it is, without a check that it is valid UTF-8 (adapter for the callers

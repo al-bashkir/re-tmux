@@ -2555,7 +2555,6 @@ enum CmdExec {
     /// this form until it is rewritten.
     Raw(unsafe fn(*mut cmd, *mut cmdq_item) -> cmd_retval),
     /// A function of a rewritten command: it gets the command and the ID of its queue item.
-    #[expect(dead_code, reason = "no command uses it yet")]
     Safe(fn(&cmd, CmdqItemId) -> cmd_retval),
 }
 
