@@ -513,16 +513,8 @@ pub unsafe fn args_to_vector(args: *const args, argc: *mut i32, argv: *mut *mut 
         *argc = 0;
         *argv = null_mut();
 
-        for value in &(*args).values {
-            match value.kind() {
-                ArgsKind::None => (),
-                ArgsKind::String(s) => cmd_append_argv(argc, argv, s.as_ptr().cast()),
-                ArgsKind::Commands(cmdlist) => {
-                    let s = cmd_list_print(&**cmdlist, 0);
-                    cmd_append_argv(argc, argv, s);
-                    free_(s);
-                }
-            }
+        for s in (*args).to_vector() {
+            cmd_append_argv(argc, argv, s.as_ptr().cast());
         }
     }
 }
@@ -827,7 +819,107 @@ pub unsafe fn args_make_commands_get_command(state: *mut args_command_state) -> 
     }
 }
 
-/// Convert an argument value to a number.
+/// The number in a text, or why it is not one ("invalid", "too small" or "too large").
+fn args_text_to_num(text: &[u8], minval: i64, maxval: i64) -> Result<i64, &'static CStr> {
+    strtonum_(
+        std::str::from_utf8(text).map_err(|_| c"invalid")?,
+        minval,
+        maxval,
+    )
+}
+
+/// A percentage of `curval` (`ll` percent), when it is in the range.
+fn args_percent_of(ll: i64, minval: i64, maxval: i64, curval: i64) -> Result<i64, &'static CStr> {
+    let ll = (curval * ll) / 100;
+    if ll < minval {
+        return Err(c"too small");
+    }
+    if ll > maxval {
+        return Err(c"too large");
+    }
+    Ok(ll)
+}
+
+/// Give the number to the caller, or the cause (a C string for the caller to free).
+unsafe fn args_result(result: Result<i64, &'static CStr>, cause: *mut *mut u8) -> i64 {
+    unsafe {
+        match result {
+            Ok(ll) => {
+                *cause = null_mut();
+                ll
+            }
+            Err(errstr) => {
+                *cause = xstrdup_(errstr).as_ptr();
+                0
+            }
+        }
+    }
+}
+
+/// The text of a format for the target of the item.
+unsafe fn args_expand(item: *mut cmdq_item, text: &[u8]) -> Vec<u8> {
+    unsafe {
+        let text = CString::new(text).unwrap_or_default();
+        let formatted = format_single_from_target(item, text.as_ptr().cast());
+        let out = CStr::from_ptr(formatted.cast()).to_bytes().to_vec();
+        free_(formatted);
+        out
+    }
+}
+
+impl args {
+    /// The last value of the flag as a number.
+    pub fn strtonum(&self, flag: u8, minval: i64, maxval: i64) -> Result<i64, &'static CStr> {
+        let value = self.flag_values(flag).last().and_then(args_value::as_bytes);
+        args_text_to_num(value.ok_or(c"missing")?, minval, maxval)
+    }
+
+    /// The last value of the flag as a number or a percentage.
+    pub fn percentage(
+        &self,
+        flag: u8,
+        minval: i64,
+        maxval: i64,
+        curval: i64,
+    ) -> Result<i64, &'static CStr> {
+        args_string_percentage_bytes(self.percentage_value(flag)?, minval, maxval, curval)
+    }
+
+    /// The last value of a flag that is a number or a percentage, or why there is none.
+    fn percentage_value(&self, flag: u8) -> Result<&[u8], &'static CStr> {
+        let entry = self.entries.get(&flag).ok_or(c"missing")?;
+        Ok(entry.values.last().ok_or(c"empty")?.as_string().to_bytes())
+    }
+
+    /// The arguments as an argument vector: the commands are printed, a value of none is left out.
+    pub fn to_vector(&self) -> Vec<&CStr> {
+        self.values
+            .iter()
+            .filter(|value| !matches!(value.kind(), ArgsKind::None))
+            .map(args_value::as_string)
+            .collect()
+    }
+}
+
+/// A text as a number which may be a percentage.
+pub fn args_string_percentage_bytes(
+    value: &[u8],
+    minval: i64,
+    maxval: i64,
+    curval: i64,
+) -> Result<i64, &'static CStr> {
+    if value.is_empty() {
+        return Err(c"empty");
+    }
+    match value {
+        [number @ .., b'%'] => {
+            args_percent_of(args_text_to_num(number, 0, 1000)?, minval, maxval, curval)
+        }
+        _ => args_text_to_num(value, minval, maxval),
+    }
+}
+
+/// Convert an argument value to a number (adapter: the cause is a C string for the caller to free).
 pub unsafe fn args_strtonum(
     args: *mut args,
     flag: u8,
@@ -835,27 +927,7 @@ pub unsafe fn args_strtonum(
     maxval: i64,
     cause: *mut *mut u8,
 ) -> i64 {
-    unsafe {
-        let Some(value) = (*args)
-            .flag_values(flag)
-            .last()
-            .and_then(args_value::as_c_str)
-        else {
-            *cause = xstrdup_(c"missing").as_ptr();
-            return 0;
-        };
-
-        match strtonum(value.as_ptr().cast(), minval, maxval) {
-            Ok(ll) => {
-                *cause = null_mut();
-                ll
-            }
-            Err(errstr) => {
-                *cause = xstrdup(errstr.as_ptr().cast()).as_ptr();
-                0
-            }
-        }
-    }
+    unsafe { args_result((*args).strtonum(flag, minval, maxval), cause) }
 }
 
 /// Convert an argument value to a number, and expand formats.
@@ -871,25 +943,15 @@ pub unsafe fn args_strtonum_and_expand(
         let Some(value) = (*args)
             .flag_values(flag)
             .last()
-            .and_then(args_value::as_c_str)
+            .and_then(args_value::as_bytes)
         else {
-            *cause = xstrdup_(c"missing").as_ptr();
-            return 0;
+            return args_result(Err(c"missing"), cause);
         };
 
-        let formatted = format_single_from_target(item, value.as_ptr().cast());
-        let tmp = strtonum(formatted, minval, maxval);
-        free_(formatted);
-        match tmp {
-            Ok(ll) => {
-                *cause = null_mut();
-                ll
-            }
-            Err(errstr) => {
-                *cause = xstrdup_(errstr).as_ptr();
-                0
-            }
-        }
+        args_result(
+            args_text_to_num(&args_expand(item, value), minval, maxval),
+            cause,
+        )
     }
 }
 
@@ -902,22 +964,7 @@ pub unsafe fn args_percentage(
     curval: i64,
     cause: *mut *mut u8,
 ) -> i64 {
-    unsafe {
-        let value = match args_percentage_value(&*args, flag) {
-            Ok(value) => value,
-            Err(reason) => {
-                *cause = xstrdup_(reason).as_ptr();
-                return 0;
-            }
-        };
-        args_string_percentage(value.as_ptr().cast(), minval, maxval, curval, cause)
-    }
-}
-
-/// The last value of a flag that is a number or a percentage, or why there is none.
-fn args_percentage_value(args: &args, flag: u8) -> Result<&CStr, &'static CStr> {
-    let entry = args.entries.get(&flag).ok_or(c"missing")?;
-    Ok(entry.values.last().ok_or(c"empty")?.as_string())
+    unsafe { args_result((*args).percentage(flag, minval, maxval, curval), cause) }
 }
 
 /// Convert a string to a number which may be a percentage.
@@ -929,48 +976,11 @@ pub unsafe fn args_string_percentage(
     cause: *mut *mut u8,
 ) -> i64 {
     unsafe {
-        let mut ll: i64;
-        let valuelen: usize = strlen(value);
-        let copy;
-
-        if valuelen == 0 {
-            *cause = xstrdup_(c"empty").as_ptr();
-            return 0;
-        }
-        if *value.add(valuelen - 1) == b'%' {
-            copy = xstrdup(value).as_ptr();
-            *copy.add(valuelen - 1) = b'\0';
-
-            let tmp = strtonum(copy, 0, 1000);
-            free_(copy);
-            ll = match tmp {
-                Ok(n) => n,
-                Err(errstr) => {
-                    *cause = xstrdup_(errstr).as_ptr();
-                    return 0;
-                }
-            };
-            ll = (curval * ll) / 100;
-            if ll < minval {
-                *cause = xstrdup_(c"too small").as_ptr();
-                return 0;
-            }
-            if ll > maxval {
-                *cause = xstrdup_(c"too large").as_ptr();
-                return 0;
-            }
-        } else {
-            ll = match strtonum(value, minval, maxval) {
-                Ok(n) => n,
-                Err(errstr) => {
-                    *cause = xstrdup_(errstr).as_ptr();
-                    return 0;
-                }
-            };
-        }
-
-        *cause = null_mut();
-        ll
+        let value = CStr::from_ptr(value.cast()).to_bytes();
+        args_result(
+            args_string_percentage_bytes(value, minval, maxval, curval),
+            cause,
+        )
     }
 }
 
@@ -985,27 +995,15 @@ pub unsafe fn args_percentage_and_expand(
     cause: *mut *mut u8,
 ) -> i64 {
     unsafe {
-        let value = match args_percentage_value(&*args, flag) {
-            Ok(value) => value,
-            Err(reason) => {
-                *cause = xstrdup_(reason).as_ptr();
-                return 0;
-            }
-        };
-        args_string_percentage_and_expand(
-            value.as_ptr().cast(),
-            minval,
-            maxval,
-            curval,
-            item,
-            cause,
-        )
+        match (*args).percentage_value(flag) {
+            Ok(value) => args_percentage_expand_bytes(value, minval, maxval, curval, item, cause),
+            Err(reason) => args_result(Err(reason), cause),
+        }
     }
 }
 
-/// Convert a string to a number which may be a percentage, and expand formats.
-pub unsafe fn args_string_percentage_and_expand(
-    value: *const u8,
+unsafe fn args_percentage_expand_bytes(
+    value: &[u8],
     minval: i64,
     maxval: i64,
     curval: i64,
@@ -1013,49 +1011,12 @@ pub unsafe fn args_string_percentage_and_expand(
     cause: *mut *mut u8,
 ) -> i64 {
     unsafe {
-        let valuelen = strlen(value);
-        let mut ll: i64;
-        let f: *mut u8;
-
         // C reads value[-1] for an empty value; here it is a number like any other (invalid).
-        if valuelen != 0 && *value.add(valuelen - 1) == b'%' {
-            let copy = xstrdup(value).as_ptr();
-            *copy.add(valuelen - 1) = b'\0';
-
-            f = format_single_from_target(item, copy);
-            let tmp = strtonum(f, 0, 1000);
-            free_(f);
-            free_(copy);
-            ll = match tmp {
-                Ok(n) => n,
-                Err(errstr) => {
-                    *cause = xstrdup_(errstr).as_ptr();
-                    return 0;
-                }
-            };
-            ll = (curval * ll) / 100;
-            if ll < minval {
-                *cause = xstrdup_(c"too small").as_ptr();
-                return 0;
-            }
-            if ll > maxval {
-                *cause = xstrdup_(c"too large").as_ptr();
-                return 0;
-            }
-        } else {
-            f = format_single_from_target(item, value);
-            let tmp = strtonum(f, minval, maxval);
-            free_(f);
-            ll = match tmp {
-                Ok(n) => n,
-                Err(errstr) => {
-                    *cause = xstrdup_(errstr).as_ptr();
-                    return 0;
-                }
-            };
-        }
-
-        *cause = null_mut();
-        ll
+        let result = match value {
+            [number @ .., b'%'] => args_text_to_num(&args_expand(item, number), 0, 1000)
+                .and_then(|ll| args_percent_of(ll, minval, maxval, curval)),
+            _ => args_text_to_num(&args_expand(item, value), minval, maxval),
+        };
+        args_result(result, cause)
     }
 }
