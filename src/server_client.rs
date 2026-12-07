@@ -467,7 +467,7 @@ pub unsafe fn server_client_set_session(c: *mut client, s: *mut session) {
             session_theme_changed(session_id_of(s));
             libc::gettimeofday(&raw mut (*s).last_attached_time, null_mut());
             (*(*s).curw).flags &= !WINLINK_ALERTFLAGS;
-            alerts_check_session(&*s);
+            alerts_check_session(session_id_of(s));
             tty_update_client_offset(c);
             status_timer_start(NonNull::new_unchecked(c));
             server_client_fire_session_changed(c, old);

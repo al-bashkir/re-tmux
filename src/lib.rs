@@ -144,9 +144,8 @@ cfg_pub_mods! {
 mod log;
 use std::{
     borrow::Cow,
-    cell::RefCell,
     cmp,
-    collections::{LinkedList, VecDeque},
+    collections::VecDeque,
     ffi::{
         CStr, CString, c_int, c_long, c_longlong, c_short, c_uchar, c_uint, c_ulonglong, c_void,
     },

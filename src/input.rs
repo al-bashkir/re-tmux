@@ -1530,7 +1530,7 @@ unsafe fn input_c0_dispatch(ictx: *mut input_ctx) -> i32 {
             BEL => {
                 if !wp.is_null() {
                     events_fire_pane("pane-bell", pane_id_of(wp));
-                    alerts_queue(NonNull::new((*wp).window).unwrap(), window_flag::BELL);
+                    alerts_queue_id(window_id_of((*wp).window), window_flag::BELL);
                 }
             }
             BS => screen_write_backspace(sctx),

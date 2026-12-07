@@ -7,7 +7,7 @@
 //! keeps raw pointers (`insert_raw`, `remove_raw`): its structs are made from zero bytes.
 use std::cell::Cell;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::ControlFlow;
 use std::ptr::NonNull;
 use std::rc::Rc;
@@ -612,6 +612,12 @@ pub struct ServerState {
     /// order is users first, then groups, each by id. A borrow lasts for one step: no code that
     /// runs while it lasts calls other server code.
     pub acl: RefCell<BTreeMap<server_acl_key, server_acl_flags>>,
+    /// The windows that wait for the check of their alerts, in the order they were queued. Each
+    /// entry holds a reference to its window. A borrow lasts for one step: no code that runs while
+    /// it lasts calls other server code.
+    pub alerts: RefCell<VecDeque<Held<WindowId>>>,
+    /// True while a check of the queued alerts is waiting for the loop.
+    pub alerts_fired: Cell<bool>,
     /// The paste buffers. Use `with_paste` and `with_paste_mut`.
     paste: RefCell<PasteStore>,
     /// The hyperlinks of all screens. Use `with_hyperlinks` and `with_hyperlinks_mut`.
@@ -644,6 +650,8 @@ impl ServerState {
             events: EventSinks::new(),
             hook_events: RefCell::new(Vec::new()),
             acl: RefCell::new(BTreeMap::new()),
+            alerts: RefCell::new(VecDeque::new()),
+            alerts_fired: Cell::new(false),
             paste: RefCell::new(PasteStore::new()),
             hyperlinks: RefCell::new(HyperlinkStore::new()),
             #[cfg(feature = "sixel")]
@@ -672,6 +680,17 @@ impl ServerState {
             .range::<str, _>((lower, Unbounded))
             .next()
             .map(|(name, &p)| (Rc::clone(name), p))
+    }
+}
+
+impl Drop for ServerState {
+    /// The state goes when the thread ends, and then no table can be asked. A `Held` that dropped
+    /// now would remove its reference through a table that is gone, so the queued alerts are
+    /// forgotten.
+    fn drop(&mut self) {
+        for held in self.alerts.get_mut().drain(..) {
+            std::mem::forget(held);
+        }
     }
 }
 

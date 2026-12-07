@@ -677,18 +677,14 @@ pub fn window_find_by_id(id: u32) -> *mut window {
 /// Set the activity time of a window to now, and queue the activity alert.
 pub fn window_update_activity(id: WindowId) {
     let tv = now();
-    let w = with_state(|st| {
+    with_state(|st| {
         st.windows.with_mut_any(id, |win| {
             if let Some(tv) = tv {
                 win.activity_time = tv;
             }
-            NonNull::from(win)
         })
     });
-    if let Some(w) = w {
-        // SAFETY: the table gave the pointer of a window that it holds; the scope is over.
-        unsafe { alerts_queue(w, window_flag::ACTIVITY) };
-    }
+    alerts_queue_id(id, window_flag::ACTIVITY);
 }
 
 pub unsafe fn window_create(sx: u32, sy: u32, mut xpixel: u32, mut ypixel: u32) -> *mut window {
