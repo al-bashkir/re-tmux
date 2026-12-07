@@ -102,6 +102,7 @@ cfg_pub_mods! {
     mod osdep;
     mod paste;
     mod persist;
+    mod persist_saves;
     mod persist_state;
     mod popup;
     mod proc;

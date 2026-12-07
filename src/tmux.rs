@@ -640,6 +640,17 @@ pub unsafe fn tmux_main(mut argc: i32, mut argv: *mut *mut u8, _env: *mut *mut u
         SOCKET_PATH = path;
         free_(label);
 
+        // The retmux commands that run here and need no server (src/persist_saves.rs).
+        // SAFETY: argv has argc C strings; path is the NUL terminated socket path set above.
+        let args: Vec<Vec<u8>> = (0..usize::try_from(argc).unwrap_or(0))
+            .filter_map(|i| cstr_bytes(*argv.add(i)).map(<[u8]>::to_vec))
+            .collect();
+        if let Some(socket) = cstr_bytes(path)
+            && let Some(status) = crate::persist_saves::client_command(&args, socket)
+        {
+            std::process::exit(status);
+        }
+
         // Pass control to the client.
         std::process::exit(client_main(osdep_event_init(), argc, argv, flags, feat))
     }
