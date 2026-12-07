@@ -82,8 +82,9 @@ colour, colour name, `colourN` or theme colour works.
 ## Segment: sessions
 
 `sessions` shows a space, the names of the sessions, and a space. A session
-that has a client (a client attached to it, any client) is "active". The order
-is the order of the session list of tmux.
+that has a client (a client attached to it, any client) is "active". The
+sessions are in the order of their names, as `list-sessions` shows them and as
+`switch-client -n` and `-p` go: byte order, so `K` comes before `dev`.
 
 - `@bar-sessions-style`: the style of the segment. The default is
   `bg=#50fa7b,fg=#282a36`.

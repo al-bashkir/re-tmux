@@ -9,9 +9,10 @@
 # @bar-sessions-style (green background, dark text by default) and, while the prefix key is held,
 # also @bar-sessions-prefix-style (a yellow background). @bar-sessions-separator is between the
 # names and is drawn as it is written: a #, a % and a , in it show as they are, and the name of a
-# session with a #, a , and a } in it shows as it is. A session that is created shows without a
-# key press. A click on a name switches the client to that session. With status 2 the first line
-# is the bar and the second line is the one of tmux.
+# session with a #, a , and a } in it shows as it is. The sessions are in the order of their
+# names, as list-sessions shows them and switch-client -n and -p go. A session that is created
+# shows without a key press. A click on a name switches the client to that session. With status 2
+# the first line is the bar and the second line is the one of tmux.
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -121,10 +122,20 @@ wait_row "the separator | is not shown" " main | w | Р"
 $TMUX set -gu @bar-sessions-separator || fail "set failed"
 wait_row "the separator is not a space again" " main w Р"
 
+# The sessions are in the order of their names (as list-sessions shows them and switch-client -n
+# and -p go), not in the order they were made: K, made last, is first, and before main.
+$TMUX new -d -s K cat || fail "new failed"
+wait_row "K is not first" " K main w Р"
+$TMUX switch-client -c "$client" -p || fail "switch-client -p failed"
+[ "$(client_session)" = K ] || fail "switch-client -p went to $(client_session), not K"
+$TMUX switch-client -c "$client" -t main || fail "switch-client failed"
+$TMUX kill-session -t K || fail "kill-session failed"
+wait_row "K stays" " main w Р"
+
 # A name with a #, a , and a } shows as it is, and the loop goes on.
 $TMUX set -g @bar-sessions-inactive-format full || fail "set failed"
 $TMUX new -d -s 'a#b,c}' cat || fail "new failed"
-wait_until "the name is not literal" 'row 1 | grep -q " a#b,c}$"'
+wait_until "the name is not literal" 'row 1 | grep -q "^ a#b,c} "'
 row 1 | grep -q " main " || fail "main is lost"
 row 1 | grep -q " work " || fail "work is lost"
 row 1 | grep -q " Работа" || fail "Работа is lost"
@@ -134,7 +145,7 @@ wait_row "the session is not gone" " main w Р"
 
 # A new session shows without a key press.
 $TMUX new -d -s new cat || fail "new failed"
-wait_until "no n for the new session" 'row 1 | grep -q " n\$"'
+wait_row "no n for the new session" " main n w Р"
 $TMUX kill-session -t new || fail "kill-session failed"
 wait_row "n stays" " main w Р"
 
