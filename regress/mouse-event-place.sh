@@ -44,7 +44,13 @@ until [ -n "$($TMUX list-clients 2>/dev/null)" ]; do
 	[ $n -le 100 ] || fail "the client did not attach"
 	sleep 0.1
 done
-sleep 1
+# The client has turned the mouse on in the outer pane.
+n=0
+until [ "$($TMUX2 display-message -p '#{mouse_any_flag}')" = 1 ]; do
+	n=$((n + 1))
+	[ $n -le 100 ] || fail "the client did not turn the mouse on"
+	sleep 0.1
+done
 
 # Left pane (columns 1 to 40), first line; the word under the click.
 click 2 1
@@ -61,7 +67,13 @@ want "border::" "border"
 # The status line at the top moves the lines by one.
 $TMUX set -g status on || exit 1
 $TMUX set -g status-position top || exit 1
-sleep 1
+# The client has drawn the status line on the first line.
+n=0
+until [ "$($TMUX2 capture-pane -p | head -n 1 | cut -c 1-3)" = "[0]" ]; do
+	n=$((n + 1))
+	[ $n -le 100 ] || fail "the status line did not move to the top"
+	sleep 0.1
+done
 click 2 2
 want "0:1:0:hello" "status top, left pane"
 click 44 3
