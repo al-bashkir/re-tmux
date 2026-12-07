@@ -11,62 +11,373 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+//! Jobs: child processes of the server, with a pipe or a pty to read from and write to.
+//!
+//! The jobs are in the table `ServerState.jobs`, by `JobId`. The job list of C has the newest job
+//! first, so a walk of the IDs in reverse is that order. A job owns its handler (`JobHandler`):
+//! the handler is dropped where C calls the free callback, in `job_free_id`.
+//!
+//! What stays FFI here is the libevent `bufferevent` of each job, and the calls that start and
+//! stop the child (`fork`, `forkpty`, `exec`, `socketpair`, `ioctl`, `kill`).
+
+use std::cell::Cell;
+use std::ffi::CStr;
 use std::path::Path;
+use std::rc::Rc;
 
 use crate::compat::{closefrom, fdforkpty::fdforkpty};
 use crate::libc::{
     AF_UNIX, O_RDWR, PF_UNSPEC, SHUT_WR, SIG_BLOCK, SIG_SETMASK, SIGCONT, SIGTERM, SIGTTIN,
     SIGTTOU, SOCK_STREAM, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, TIOCSWINSZ, WIFSTOPPED,
-    WSTOPSIG, close, dup2, execl, execvp, fork, ioctl, kill, killpg, memset, open, shutdown,
-    sigfillset, sigprocmask, sigset_t, socketpair, winsize,
+    WSTOPSIG, close, dup2, execl, execvp, fork, ioctl, kill, killpg, open, shutdown, sigfillset,
+    sigprocmask, sigset_t, socketpair, winsize,
 };
-use crate::options_::{options, options_get_string_};
+use crate::options_::options_get_string_;
+use crate::server_state::{JobId, id_bits, id_from_bits, with_state};
 use crate::*;
 
 pub type job_update_cb = Option<unsafe fn(*mut job)>;
 pub type job_complete_cb = Option<unsafe fn(*mut job)>;
 pub type job_free_cb = Option<unsafe fn(*mut c_void)>;
 
-#[derive(Default, Eq, PartialEq)]
-#[repr(i32)]
+#[derive(Eq, PartialEq)]
 pub enum job_state {
-    #[default]
-    JOB_RUNNING = 0,
-    JOB_DEAD = 1,
-    JOB_CLOSED = 2,
+    JOB_RUNNING,
+    JOB_DEAD,
+    JOB_CLOSED,
 }
 
-#[repr(C)]
-#[derive(Default)]
-pub struct job {
-    pub state: job_state,
-
-    pub flags: job_flag,
-
-    pub cmd: *mut u8,
-    pub pid: pid_t,
-    pub tty: [u8; TTY_NAME_MAX],
-    pub status: i32,
-
-    pub fd: c_int,
-    pub event: *mut bufferevent,
-
-    pub updatecb: job_update_cb,
-    pub completecb: job_complete_cb,
-    pub freecb: job_free_cb,
-    pub data: *mut c_void,
-
-    pub entry: list_entry<job>,
-}
-impl ListEntry<job, ()> for job {
-    unsafe fn field(this: *mut Self) -> *mut list_entry<job> {
-        unsafe { &raw mut (*this).entry }
+/// What a job does when its pipe has data, when it ends, and when it is freed (the drop of the
+/// handler is the free callback of C). A method gets the ID of the job: the job is in the table
+/// while the method runs. If a method frees the job, the free callback runs when the method
+/// returns, because the caller of the method holds the handler until then.
+pub trait JobHandler {
+    /// The pipe has data to read.
+    fn update(&self, _job: JobId) {}
+    /// The job has ended and its pipe is closed. The job is freed right after.
+    fn complete(&self, _job: JobId) {}
+    /// The data pointer of an old callback (adapter for `job_get_data`), null for other handlers.
+    fn data(&self) -> *mut c_void {
+        null_mut()
     }
 }
 
-type joblist = list_head<job>;
-static mut ALL_JOBS: joblist = list_head_initializer();
+pub struct job {
+    state: job_state,
+    flags: job_flag,
+    /// The command line, as a user sees it.
+    cmd: Vec<u8>,
+    pid: pid_t,
+    status: i32,
+    fd: c_int,
+    /// The buffered event of the pipe or pty (FFI).
+    event: *mut bufferevent,
+    handler: Rc<dyn JobHandler>,
+}
 
+/// The IDs of the jobs, the newest first (the order of the job list of C).
+fn job_ids_newest_first() -> Vec<JobId> {
+    let mut ids = Vec::new();
+    let mut after = None;
+    while let Some((id, _)) = with_state(|s| s.jobs.next_live(after)) {
+        ids.push(id);
+        after = Some(id);
+    }
+    ids.reverse();
+    ids
+}
+
+/// The pointer of a job for an old callback, null if the job is gone (adapter for old callers).
+fn job_ptr(id: JobId) -> *mut job {
+    with_state(|s| s.jobs.find(id)).map_or(null_mut(), NonNull::as_ptr)
+}
+
+/// The ID of the job at this pointer, or `None` if no job is there (adapter for old callers: a
+/// pointer that is stale or null is no job, and nothing is read through it).
+fn job_id_of(job: *mut job) -> Option<JobId> {
+    let mut after = None;
+    while let Some((id, p)) = with_state(|s| s.jobs.next_live(after)) {
+        if p.as_ptr() == job {
+            return Some(id);
+        }
+        after = Some(id);
+    }
+    None
+}
+
+/// The handler of a job.
+fn job_handler(id: JobId) -> Option<Rc<dyn JobHandler>> {
+    with_state(|s| s.jobs.with(id, |job| Rc::clone(&job.handler)))
+}
+
+/// Free a job: the handler is dropped (the free callback), the process gets `SIGTERM` and the pipe
+/// is closed. Nothing happens if the job is gone.
+pub fn job_free_id(id: JobId) {
+    let Some(boxed) = with_state(|s| s.jobs.remove(id)) else {
+        return;
+    };
+    let job = *boxed;
+    log_debug!("free job {:p}: {}", &raw const job, _b(&job.cmd));
+
+    drop(job.cmd);
+    drop(job.handler);
+    // SAFETY: the pid is of a process that the job made, the event came from `bufferevent_new`, and
+    // the job owns the file descriptor. The job is out of the table, so each is used once, here.
+    unsafe {
+        if job.pid != -1 {
+            kill(job.pid, SIGTERM);
+        }
+        if !job.event.is_null() {
+            bufferevent_free(job.event);
+        }
+        if job.fd != -1 {
+            close(job.fd);
+        }
+    }
+}
+
+/// Set the size of the pty of a job. Nothing happens if the job has no pty.
+pub fn job_resize_id(id: JobId, sx: c_uint, sy: c_uint) {
+    let Some((fd, flags)) = with_state(|s| s.jobs.with(id, |job| (job.fd, job.flags))) else {
+        return;
+    };
+    if fd == -1 || !flags.intersects(job_flag::JOB_PTY) {
+        return;
+    }
+    log_debug!("resize job {:p}: {}x{}", job_ptr(id), sx, sy);
+    // SAFETY: `winsize` is made of integers, so zero is valid.
+    let mut ws: winsize = unsafe { std::mem::zeroed() };
+    ws.ws_col = sx as u16;
+    ws.ws_row = sy as u16;
+
+    // SAFETY: `fd` is the pty of the job, and `ws` is a valid `winsize`.
+    if unsafe { ioctl(fd, TIOCSWINSZ, &raw const ws) } == -1 {
+        fatal("ioctl failed");
+    }
+}
+
+unsafe extern "C-unwind" fn job_read_callback(_bufev: *mut bufferevent, data: *mut c_void) {
+    let id: JobId = id_from_bits(data);
+    if let Some(handler) = job_handler(id) {
+        handler.update(id);
+    }
+}
+
+unsafe extern "C-unwind" fn job_write_callback(_bufev: *mut bufferevent, data: *mut c_void) {
+    let id: JobId = id_from_bits(data);
+    let Some((event, fd, flags, pid, cmd)) = with_state(|s| {
+        s.jobs.with(id, |job| {
+            (job.event, job.fd, job.flags, job.pid, job.cmd.clone())
+        })
+    }) else {
+        return;
+    };
+    // SAFETY: `event` is the buffered event of the job, which is alive: its callback runs.
+    let len = unsafe { EVBUFFER_LENGTH(EVBUFFER_OUTPUT(event)) };
+
+    log_debug!(
+        "job write {:p}: {}, pid {}, output left {}",
+        job_ptr(id),
+        _b(&cmd),
+        pid,
+        len,
+    );
+
+    if len == 0 && !flags.intersects(job_flag::JOB_KEEPWRITE) {
+        // SAFETY: `fd` and `event` are those of the live job.
+        unsafe {
+            shutdown(fd, SHUT_WR);
+            bufferevent_disable(event, EV_WRITE);
+        }
+    }
+}
+
+unsafe extern "C-unwind" fn job_error_callback(
+    _bufev: *mut bufferevent,
+    _events: libc::c_short,
+    data: *mut c_void,
+) {
+    let id: JobId = id_from_bits(data);
+    let Some((event, dead, pid, cmd)) = with_state(|s| {
+        s.jobs.with(id, |job| {
+            (
+                job.event,
+                job.state == job_state::JOB_DEAD,
+                job.pid,
+                job.cmd.clone(),
+            )
+        })
+    }) else {
+        return;
+    };
+    log_debug!("job error {:p}: {}, pid {}", job_ptr(id), _b(&cmd), pid);
+    if dead {
+        job_complete(id);
+    } else {
+        // SAFETY: `event` is the buffered event of the live job.
+        unsafe { bufferevent_disable(event, EV_READ) };
+        with_state(|s| s.jobs.with_mut(id, |job| job.state = job_state::JOB_CLOSED));
+    }
+}
+
+/// The job has ended: call its handler, then free it. The handler is not kept while the job is
+/// freed, so the free callback runs in `job_free_id`.
+fn job_complete(id: JobId) {
+    if let Some(handler) = job_handler(id) {
+        handler.complete(id);
+    }
+    job_free_id(id);
+}
+
+/// A child process has ended or stopped (called for each `waitpid` result).
+pub fn job_check_died(pid: pid_t, status: i32) {
+    let Some(id) = job_ids_newest_first()
+        .into_iter()
+        .find(|&id| with_state(|s| s.jobs.with(id, |job| job.pid == pid)) == Some(true))
+    else {
+        return;
+    };
+
+    if WIFSTOPPED(status) {
+        if WSTOPSIG(status) == SIGTTIN || WSTOPSIG(status) == SIGTTOU {
+            return;
+        }
+        // SAFETY: a signal to the process group of the child.
+        unsafe { killpg(pid, SIGCONT) };
+        return;
+    }
+    let Some(cmd) = with_state(|s| s.jobs.with(id, |job| job.cmd.clone())) else {
+        return;
+    };
+    log_debug!(
+        "job died {:p}: {} pid {}",
+        job_ptr(id),
+        _b(&cmd),
+        pid as c_long
+    );
+
+    let closed = with_state(|s| {
+        s.jobs.with_mut(id, |job| {
+            job.status = status;
+            let closed = job.state == job_state::JOB_CLOSED;
+            if !closed {
+                job.pid = -1;
+                job.state = job_state::JOB_DEAD;
+            }
+            closed
+        })
+    });
+    if closed == Some(true) {
+        job_complete(id);
+    }
+}
+
+/// Send `SIGTERM` to every job that has a process.
+pub fn job_kill_all() {
+    for id in job_ids_newest_first() {
+        if let Some(pid) = with_state(|s| s.jobs.with(id, |job| job.pid))
+            && pid != -1
+        {
+            // SAFETY: a signal to a process id that a job made.
+            unsafe { kill(pid, SIGTERM) };
+        }
+    }
+}
+
+/// Is a job that the server waits for still running?
+pub fn job_still_running() -> bool {
+    job_ids_newest_first().into_iter().any(|id| {
+        with_state(|s| {
+            s.jobs.with(id, |job| {
+                !job.flags.intersects(job_flag::JOB_NOWAIT) && job.state == job_state::JOB_RUNNING
+            })
+        }) == Some(true)
+    })
+}
+
+/// Print the list of jobs, the newest first, preceded by an empty line if `blank` is not 0.
+///
+/// # Safety
+/// `item` is a valid queue item.
+pub unsafe fn job_print_summary(item: *mut cmdq_item, mut blank: i32) {
+    let jobs: Vec<_> = job_ids_newest_first()
+        .into_iter()
+        .filter_map(|id| {
+            with_state(|s| {
+                s.jobs
+                    .with(id, |job| (job.cmd.clone(), job.fd, job.pid, job.status))
+            })
+        })
+        .collect();
+    for (n, (cmd, fd, pid, status)) in jobs.iter().enumerate() {
+        // SAFETY: as the caller says.
+        unsafe {
+            if blank != 0 {
+                cmdq_print!(item, "");
+                blank = 0;
+            }
+            cmdq_print!(
+                item,
+                "Job {}: {} [fd={}, pid={}, status={}]",
+                n,
+                _b(cmd),
+                fd,
+                pid,
+                status,
+            );
+        }
+    }
+}
+
+// The adapters for the code that holds a pointer to a job.
+
+struct RawJobHandler {
+    updatecb: job_update_cb,
+    completecb: job_complete_cb,
+    freecb: Cell<job_free_cb>,
+    data: *mut c_void,
+}
+
+impl JobHandler for RawJobHandler {
+    fn update(&self, id: JobId) {
+        if let Some(cb) = self.updatecb {
+            // SAFETY: the callback and its data come from `job_run`, whose caller promises that
+            // they go together; `job_ptr` is the job, which is in the table.
+            unsafe { cb(job_ptr(id)) };
+        }
+    }
+
+    fn complete(&self, id: JobId) {
+        if let Some(cb) = self.completecb {
+            // SAFETY: as `update`.
+            unsafe { cb(job_ptr(id)) };
+        }
+    }
+
+    fn data(&self) -> *mut c_void {
+        self.data
+    }
+}
+
+impl Drop for RawJobHandler {
+    fn drop(&mut self) {
+        if let Some(cb) = self.freecb.get()
+            && !self.data.is_null()
+        {
+            // SAFETY: the callback and its data come from `job_run`, whose caller promises that
+            // they go together.
+            unsafe { cb(self.data) };
+        }
+    }
+}
+
+/// Start a job (adapter for the callers that have C strings and callbacks with a data pointer).
+/// It returns null if the job did not start: the free callback is not called then.
+///
+/// # Safety
+/// `cmd` is null or a C string; `argv` has `argc` C strings; `e` is null or a valid environment;
+/// `s` is null or a valid session; `cwd` is null or a C string. The callbacks are valid with
+/// `data`, which stays valid until `freecb` is called with it.
 pub unsafe fn job_run(
     cmd: *const u8,
     argc: c_int,
@@ -84,7 +395,6 @@ pub unsafe fn job_run(
 ) -> *mut job {
     let __func__ = "job_run";
     unsafe {
-        let job: *mut job;
         let env: *mut Environ;
         let pid: pid_t;
         let nullfd: i32;
@@ -96,7 +406,6 @@ pub unsafe fn job_run(
         let mut oldset = MaybeUninit::<sigset_t>::uninit();
         let mut ws = MaybeUninit::<winsize>::uninit();
         let argvp: *mut *mut u8;
-        // let mut tty = MaybeUninit::<[c_char; TTY_NAME_MAX]>::uninit();
         let mut tty = [0i8; 64];
         let argv0: *mut u8;
         let oo: *mut options;
@@ -254,53 +563,56 @@ pub unsafe fn job_run(
             environ_free(env);
             free_(argv0);
 
-            job = Box::leak(Box::new(job {
+            let cmd_line = if !cmd.is_null() {
+                CStr::from_ptr(cmd.cast()).to_bytes().to_vec()
+            } else {
+                cmd_stringify_argv(argc, argv).into_bytes()
+            };
+            let fd = if !flags.intersects(job_flag::JOB_PTY) {
+                close(out[1]);
+                out[0]
+            } else {
+                master
+            };
+            let id = with_state(|s| {
+                let id = JobId(s.next_job.get());
+                s.next_job.set(id.0 + 1);
+                id
+            });
+            let handler = Rc::new(RawJobHandler {
+                updatecb,
+                completecb,
+                freecb: Cell::new(freecb),
+                data,
+            });
+            let job = Box::new(job {
                 state: job_state::JOB_RUNNING,
                 flags,
-                cmd: if !cmd.is_null() {
-                    xstrdup(cmd).as_ptr()
-                } else {
-                    CString::new(cmd_stringify_argv(argc, argv))
-                        .unwrap()
-                        .into_raw()
-                        .cast()
-                },
+                cmd: cmd_line,
                 pid,
                 status: 0,
-                ..Default::default()
-            }));
+                fd,
+                event: null_mut(),
+                handler,
+            });
+            let job_ptr = with_state(|s| s.jobs.insert(id, job, 0)).as_ptr();
 
-            strlcpy((*job).tty.as_mut_ptr(), tty.as_ptr().cast(), TTY_NAME_MAX);
-
-            list_insert_head(&raw mut ALL_JOBS, job);
-
-            (*job).updatecb = updatecb;
-            (*job).completecb = completecb;
-            (*job).freecb = freecb;
-            (*job).data = data;
-
-            if !flags.intersects(job_flag::JOB_PTY) {
-                close(out[1]);
-                (*job).fd = out[0];
-            } else {
-                (*job).fd = master;
-            }
-            setblocking((*job).fd, 0);
-
-            (*job).event = bufferevent_new(
-                (*job).fd,
+            setblocking(fd, 0);
+            let event = bufferevent_new(
+                fd,
                 Some(job_read_callback),
                 Some(job_write_callback),
                 Some(job_error_callback),
-                job as *mut c_void,
+                id_bits(id),
             );
-            if (*job).event.is_null() {
+            if event.is_null() {
                 fatalx("out of memory");
             }
-            bufferevent_enable((*job).event, EV_READ | EV_WRITE);
+            with_state(|s| s.jobs.with_mut(id, |job| job.event = event));
+            bufferevent_enable(event, EV_READ | EV_WRITE);
 
-            log_debug!("run job {:p}: {} pid {}", job, _s((*job).cmd), (*job).pid);
-            return job;
+            log_debug!("run job {:p}: {} pid {}", job_ptr, _b(&(*job_ptr).cmd), pid);
+            return job_ptr;
         }
 
         sigprocmask(SIG_SETMASK, oldset.as_ptr(), null_mut());
@@ -310,192 +622,41 @@ pub unsafe fn job_run(
     }
 }
 
-pub unsafe fn job_free(job: *mut job) {
-    unsafe {
-        log_debug!("free job {:p}: {}", job, _s((*job).cmd));
-
-        list_remove(job);
-        free_((*job).cmd);
-
-        if let Some(freecb) = (*job).freecb
-            && !((*job).data).is_null()
-        {
-            freecb((*job).data);
-        }
-        if (*job).pid != -1 {
-            kill((*job).pid, SIGTERM);
-        }
-        if !((*job).event).is_null() {
-            bufferevent_free((*job).event);
-        }
-        if (*job).fd != -1 {
-            close((*job).fd);
-        }
-        free_(job);
+/// Free a job (adapter for the callers that have a pointer). Nothing happens if no job is at the
+/// pointer.
+pub fn job_free(job: *mut job) {
+    if let Some(id) = job_id_of(job) {
+        job_free_id(id);
     }
 }
 
-pub unsafe fn job_resize(job: *mut job, sx: c_uint, sy: c_uint) {
-    let mut ws = MaybeUninit::<winsize>::uninit();
-
-    unsafe {
-        let ws = ws.as_mut_ptr();
-        if (*job).fd == -1 || !(*job).flags.intersects(job_flag::JOB_PTY) {
-            return;
-        }
-        log_debug!("resize job {:p}: {}x{}", job, sx, sy);
-        (*ws).ws_col = sx as u16;
-        (*ws).ws_row = sy as u16;
-
-        if ioctl((*job).fd, TIOCSWINSZ, ws) == -1 {
-            fatal("ioctl failed");
-        }
+/// Set the size of the pty of a job (adapter for the callers that have a pointer).
+pub fn job_resize(job: *mut job, sx: c_uint, sy: c_uint) {
+    if let Some(id) = job_id_of(job) {
+        job_resize_id(id, sx, sy);
     }
 }
 
-unsafe extern "C-unwind" fn job_read_callback(_bufev: *mut bufferevent, data: *mut c_void) {
-    let job = data as *mut job;
-
-    unsafe {
-        if let Some(updatecb) = (*job).updatecb {
-            updatecb(job);
-        }
-    }
-}
-unsafe extern "C-unwind" fn job_write_callback(_bufev: *mut bufferevent, data: *mut c_void) {
-    unsafe {
-        let job = data as *mut job;
-        let len = EVBUFFER_LENGTH(EVBUFFER_OUTPUT((*job).event));
-
-        log_debug!(
-            "job write {:p}: {}, pid {}, output left {}",
-            job,
-            _s((*job).cmd),
-            (*job).pid,
-            len,
-        );
-
-        if len == 0 && !(*job).flags.intersects(job_flag::JOB_KEEPWRITE) {
-            shutdown((*job).fd, SHUT_WR);
-            bufferevent_disable((*job).event, EV_WRITE);
-        }
-    }
+/// The exit status of a job, 0 if no job is at the pointer (adapter for the callers that have a
+/// pointer).
+pub fn job_get_status(job: *mut job) -> i32 {
+    job_id_of(job)
+        .and_then(|id| with_state(|s| s.jobs.with(id, |job| job.status)))
+        .unwrap_or_default()
 }
 
-unsafe extern "C-unwind" fn job_error_callback(
-    _bufev: *mut bufferevent,
-    _events: libc::c_short,
-    data: *mut c_void,
-) {
-    let job: *mut job = data.cast();
-
-    unsafe {
-        log_debug!(
-            "job error {:p}: {}, pid {}",
-            job,
-            _s((*job).cmd),
-            (*job).pid
-        );
-        if (*job).state == job_state::JOB_DEAD {
-            if let Some(completecb) = (*job).completecb {
-                completecb(job);
-            }
-            job_free(job);
-        } else {
-            bufferevent_disable((*job).event, EV_READ);
-            (*job).state = job_state::JOB_CLOSED;
-        }
-    }
+/// The data pointer of the callbacks of a job, null if no job is at the pointer (adapter for the
+/// callers that have a pointer).
+pub fn job_get_data(job: *mut job) -> *mut c_void {
+    job_id_of(job)
+        .and_then(|id| with_state(|s| s.jobs.with(id, |job| job.handler.data())))
+        .unwrap_or(null_mut())
 }
 
-pub unsafe fn job_check_died(pid: pid_t, status: i32) {
-    unsafe {
-        let Some(job) = list_foreach(&raw mut ALL_JOBS).find(|job| pid == (*job.as_ptr()).pid)
-        else {
-            return;
-        };
-        let job = job.as_ptr();
-
-        if WIFSTOPPED(status) {
-            if WSTOPSIG(status) == SIGTTIN || WSTOPSIG(status) == SIGTTOU {
-                return;
-            }
-            killpg((*job).pid, SIGCONT);
-            return;
-        }
-        log_debug!(
-            "job died {:p}: {} pid {}",
-            job,
-            _s((*job).cmd),
-            (*job).pid as c_long
-        );
-
-        (*job).status = status;
-
-        if (*job).state == job_state::JOB_CLOSED {
-            if let Some(completecb) = (*job).completecb {
-                completecb(job);
-            }
-            job_free(job);
-        } else {
-            (*job).pid = -1;
-            (*job).state = job_state::JOB_DEAD;
-        }
-    }
-}
-
-pub unsafe fn job_get_status(job: *mut job) -> i32 {
-    unsafe { (*job).status }
-}
-
-pub unsafe fn job_get_data(job: *mut job) -> *mut c_void {
-    unsafe { (*job).data }
-}
-
-pub unsafe fn job_get_event(job: *mut job) -> *mut bufferevent {
-    unsafe { (*job).event }
-}
-
-pub unsafe fn job_kill_all() {
-    unsafe {
-        for job in list_foreach(&raw mut ALL_JOBS).map(NonNull::as_ptr) {
-            if (*job).pid != -1 {
-                kill((*job).pid, SIGTERM);
-            }
-        }
-    }
-}
-
-pub unsafe fn job_still_running() -> bool {
-    unsafe {
-        list_foreach(&raw mut ALL_JOBS)
-            .map(NonNull::as_ptr)
-            .any(|job| {
-                !(*job).flags.intersects(job_flag::JOB_NOWAIT)
-                    && (*job).state == job_state::JOB_RUNNING
-            })
-    }
-}
-
-pub unsafe fn job_print_summary(item: *mut cmdq_item, mut blank: i32) {
-    unsafe {
-        for (n, job) in list_foreach(&raw mut ALL_JOBS)
-            .map(NonNull::as_ptr)
-            .enumerate()
-        {
-            if blank != 0 {
-                cmdq_print!(item, "");
-                blank = 0;
-            }
-            cmdq_print!(
-                item,
-                "Job {}: {} [fd={}, pid={}, status={}]",
-                n,
-                _s((*job).cmd),
-                (*job).fd,
-                (*job).pid,
-                (*job).status,
-            );
-        }
-    }
+/// The buffered event of a job, null if no job is at the pointer (adapter for the callers that
+/// have a pointer).
+pub fn job_get_event(job: *mut job) -> *mut bufferevent {
+    job_id_of(job)
+        .and_then(|id| with_state(|s| s.jobs.with(id, |job| job.event)))
+        .unwrap_or(null_mut())
 }

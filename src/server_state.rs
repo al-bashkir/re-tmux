@@ -16,6 +16,7 @@ use crate::events::EventSinks;
 use crate::hyperlinks_::HyperlinkStore;
 #[cfg(feature = "sixel")]
 use crate::image_::ImageStore;
+use crate::job_::job;
 use crate::paste::PasteStore;
 use crate::server_acl::{server_acl_flags, server_acl_key};
 use crate::{
@@ -75,6 +76,11 @@ impl CmdqItemId {
     }
 }
 
+/// Internal ID of a job, from a counter that never repeats. The jobs list of C has the newest job
+/// first: walk the IDs in reverse for that order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct JobId(pub u64);
+
 /// An ID that fits in the bits of a pointer, for the argument of a libevent callback (see
 /// `id_bits`).
 pub trait IdBits: Copy {
@@ -105,7 +111,8 @@ impl_id_bits!(
     LayoutCellId(u64),
     KeyTableId(u32),
     EventsSinkId(u64),
-    CmdqItemId(u64)
+    CmdqItemId(u64),
+    JobId(u64)
 );
 
 // An ID of 64 bits has to fit in a pointer.
@@ -722,6 +729,10 @@ pub struct ServerState {
     /// index, and a window has its winlinks in a list. A winlink has no reference count: the
     /// function that unlinks it frees it.
     pub winlinks: Table<WinlinkId, winlink>,
+    /// The jobs (see `job_.rs`): a job stays in the table until `job_free` removes it.
+    pub jobs: Table<JobId, job>,
+    /// The ID of the next job. It is 64-bit, so it does not wrap in practice.
+    pub next_job: Cell<u64>,
     /// The ID of the next winlink. It is 64-bit, so it does not wrap in practice.
     pub next_winlink: Cell<u64>,
     /// The ID of the next layout cell. It is 64-bit, so it does not wrap in practice.
@@ -792,6 +803,8 @@ impl ServerState {
             next_key_table: Cell::new(0),
             next_active_point: Cell::new(0),
             winlinks: Table::new(),
+            jobs: Table::new(),
+            next_job: Cell::new(0),
             next_winlink: Cell::new(0),
             next_layout_cell: Cell::new(0),
             next_session: Cell::new(0),
