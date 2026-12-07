@@ -246,10 +246,11 @@ same conversation after a restart of the server.
 - A pane with no agent: if the program in front is a known agent, the pane
   becomes an agent pane. Else the command fails with `no agent in pane`.
 
-`#{pane_agent_session}` shows the ID. Claude Code, Codex, pi and omp can report
-it by themselves with the files in `contrib/agents/`. How to install them is in
-[the section "How an agent tells its ID"](persist.md#how-an-agent-tells-its-id)
-of the persist page.
+`#{pane_agent_session}` shows the ID. Claude Code, Codex, pi, omp, Gemini CLI,
+Antigravity CLI and opencode can report it by themselves with the files in
+`contrib/agents/`. `retmux setup-agents` installs them; see [the section "How
+an agent tells its ID"](persist.md#how-an-agent-tells-its-id) of the persist
+page.
 
 ## Example
 

@@ -135,11 +135,22 @@ times short.
   up; a client that is attached already makes a new session. The clients run in
   panes of an outer server on `-Ltest2`.
 - `regress/persist-hooks.sh`: the files in `contrib/agents/`. The hook commands
-  are read from the JSON files with `jq` and run with `sh -c`, as the agents run
-  them (a Claude Code subagent and a Codex thread that is not the event's report
-  no ID). The extension for pi and omp runs under `node` with a fake pi and a
-  fake `retmux`. The script needs `jq`, `node` for the extension part, and
-  `/proc`.
+  of Claude Code, Codex, Gemini CLI and Antigravity CLI are read from the JSON
+  files with `jq` and run with `sh -c`, as the agents run them (a Claude Code
+  subagent and a Codex thread that is not the event's report no ID; the
+  Antigravity hook prints `{}`). The extension for pi and omp and the opencode
+  plugin run under `node` with a fake agent and a fake `retmux`. The script
+  needs `jq`, `node` for the extension parts, and `/proc`.
+- `regress/persist-saves.sh`: `list-saves` and `restore-save`. The list of a
+  running server, then `restore-save` with the server stopped: bad numbers
+  change nothing, backup N becomes `state.json` and the old state becomes
+  backup 1 with no screen text, and the next start restores backup N. A socket
+  with no state starts no server.
+- `regress/agent-setup.sh`: `setup-agents` in a temp HOME with fake agents on
+  `PATH`. The merges keep other keys and hooks and replace an older retmux
+  hook; a backup, a symlink and a hard link are kept; a second run changes no
+  file; an unknown or missing name and a file that `jq` cannot read change
+  nothing; the table and the answer read from stdin. It needs `jq`.
 - `regress/agent-session-id.sh`: `set-agent-state -i` and `#{pane_agent_session}`:
   an ID is recorded and replaced, an invalid ID is an error and changes nothing,
   a pane with no agent gets none, and the ID goes when the agent ends. It fails
