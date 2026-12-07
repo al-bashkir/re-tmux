@@ -160,6 +160,11 @@ times short.
   `set-agent-state` report; the same fake without `--print` is an agent. An
   empty option makes the run an agent, and `set -gu` drops it again. It needs
   `/proc` and fails on tmux 3.8, which has no agents.
+- `regress/agents-ignore-exit.sh`: a run that has exited is not an agent. A
+  fake `claude` (with `--print` and without) exits at once and stays a zombie,
+  because `exec sleep` takes the place of its parent; then the pane writes a
+  word, and its name check sees the zombie: the pane gets no agent state. It
+  needs `/proc` and fails on tmux 3.8, which has no agents.
 - `regress/agent-name.sh`: the name of an agent. A fake `claude` reports
   `app=myagent` with OSC 7501, then prints after a name check is due: the
   `@agent-done` hook gets `myagent`, not the process name. A report of

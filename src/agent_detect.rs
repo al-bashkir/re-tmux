@@ -315,7 +315,9 @@ fn parse_pids(text: &[u8], cut: bool) -> Vec<i32> {
 /// The agent of the job (process group) `pgrp`. The walk goes down from `roots` (the leader of the
 /// job and the shell of the pane), breadth first, over at most `JOB_MAX` processes. A process of
 /// the job counts by its comm, which needs no read of the command line, and then by its command
-/// line, unless it is in a state where the read can block (D) or that has no command line. The
+/// line, unless it is in a state where the read can block (D). A process that has exited (a zombie
+/// until its parent reaps it) is not an agent, and neither is an agent that an entry of `ignore`
+/// names whose command line is gone (it is exiting): its comm stays, but it runs nothing. The
 /// children of every process are walked, in the job or not: a job can be a script that starts the
 /// agent, or a pipeline that the shell started. The first agent found decides: an agent that
 /// `ignore` (@agents-ignore) leaves out gives `Ignored`, so an interactive agent above it in the
@@ -340,20 +342,24 @@ fn job_agent_name(
             break;
         }
         visited.push(pid);
-        if let Some(proc) = info(pid).filter(|proc| proc.pgrp == pgrp) {
-            let readable = !matches!(proc.state, b'D' | b'Z' | b'X' | b'x');
+        let exited = |state| matches!(state, b'Z' | b'X' | b'x');
+        if let Some(proc) = info(pid).filter(|proc| proc.pgrp == pgrp && !exited(proc.state)) {
+            let readable = proc.state != b'D';
             if let Some(name) = label(&normalize(&proc.comm), extra) {
                 // The command line is read only when an entry names this agent.
-                let left_out = readable
-                    && ignore_names(&name, ignore)
-                    && cmdline(pid).is_some_and(|line| ignored(&name, &line, ignore));
-                return Some(if left_out {
-                    Found::Ignored
-                } else {
-                    Found::Agent(name)
-                });
-            }
-            if readable
+                // shortcut: a process in disk wait (D) is the agent without that check, as the
+                // read can block; upgrade if a run for one prompt shows up in that state.
+                if !readable || !ignore_names(&name, ignore) {
+                    return Some(Found::Agent(name));
+                }
+                if let Some(line) = cmdline(pid).filter(|line| !line.is_empty()) {
+                    return Some(if ignored(&name, &line, ignore) {
+                        Found::Ignored
+                    } else {
+                        Found::Agent(name)
+                    });
+                }
+            } else if readable
                 && let Some(found) = cmdline(pid).and_then(|line| agent_found(&line, extra, ignore))
             {
                 return Some(found);
@@ -845,6 +851,32 @@ mod tests {
             walk_ignoring(&table, 5, [5, 5], b"claude --print").0,
             Some(Found::Ignored)
         );
+        assert_eq!(
+            walk_ignoring(&table, 5, [5, 5], b"").0,
+            Some(Found::Agent(b"claude".to_vec()))
+        );
+    }
+
+    #[test]
+    fn an_agent_that_has_exited_is_not_an_agent() {
+        // A zombie keeps its comm until its parent reaps it: claude --print writes its last
+        // output (the cursor back on) as it exits, and that output starts a name check.
+        for state in *b"ZX" {
+            let mut table = print_job();
+            table.get_mut(&7).unwrap().state = state;
+            table.get_mut(&7).unwrap().cmdline = "";
+            assert_eq!(walk_ignoring(&table, 5, [5, 5], b"claude --print").0, None);
+            assert_eq!(walk_ignoring(&table, 5, [5, 5], b"").0, None);
+        }
+    }
+
+    #[test]
+    fn a_named_agent_whose_cmdline_is_gone_is_not_an_agent() {
+        // An exiting process loses its memory, and so its command line, before it is a zombie.
+        let mut table = print_job();
+        table.get_mut(&7).unwrap().cmdline = "";
+        assert_eq!(walk_ignoring(&table, 5, [5, 5], b"claude --print").0, None);
+        // Without an entry for it, the comm is enough and the command line is not read.
         assert_eq!(
             walk_ignoring(&table, 5, [5, 5], b"").0,
             Some(Found::Agent(b"claude".to_vec()))
