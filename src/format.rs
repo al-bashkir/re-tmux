@@ -7124,6 +7124,147 @@ pub unsafe fn format_create_from_target(item: *mut cmdq_item) -> *mut format_tre
     }
 }
 
+/// A format tree with an owner: it is freed when the owner drops it (`format_free`). The tree
+/// holds raw pointers to the objects that it was made for, as the C tree does (a known gap: the
+/// code of the format tree will hold IDs, with no change of this type). A function that builds
+/// one gets IDs, so its caller needs no unsafe code for the objects.
+#[cfg_attr(not(test), expect(dead_code, reason = "no caller yet"))]
+pub struct FormatTree {
+    ft: NonNull<format_tree>,
+}
+
+#[expect(dead_code, reason = "no caller yet")]
+impl FormatTree {
+    /// A tree for a client and a command queue item (`format_create`). The tree holds a
+    /// reference of the client.
+    pub fn new(
+        client: Option<ClientId>,
+        item: Option<CmdqItemId>,
+        tag: i32,
+        flags: format_flags,
+    ) -> Self {
+        let c = client.map_or(null_mut(), client_ptr_any);
+        let item = item.map_or(null_mut(), cmdq_item_ptr);
+        // SAFETY: `c` and `item` are null, or the pointers of a client and an item that are in
+        // their tables.
+        let ft = unsafe { format_create(c, item, tag, flags) };
+        Self {
+            // SAFETY: `format_create` gives a new tree.
+            ft: unsafe { NonNull::new_unchecked(ft) },
+        }
+    }
+
+    /// A tree for the client and the target of an item, with the defaults of the target
+    /// (`format_create_from_target`).
+    pub fn from_target(item: CmdqItemId) -> Self {
+        let item = cmdq_item_ptr(item);
+        if item.is_null() {
+            // The item is gone: there is no target.
+            return Self::new(None, None, FORMAT_NONE, format_flags::empty());
+        }
+        // SAFETY: the pointer is the one of an item in the table.
+        let ft = unsafe { format_create_from_target(item) };
+        Self {
+            // SAFETY: `format_create_from_target` gives a new tree.
+            ft: unsafe { NonNull::new_unchecked(ft) },
+        }
+    }
+
+    /// The tree for old code that reads the pointer (adapter for the callers of the format
+    /// functions). The owner keeps the tree: the caller does not free it.
+    pub fn as_ptr(&self) -> *mut format_tree {
+        self.ft.as_ptr()
+    }
+
+    /// Add a key with a value (`format_add`).
+    pub fn add(&mut self, key: &str, value: impl std::fmt::Display) {
+        // SAFETY: the tree is valid until the owner drops it.
+        unsafe { format_add_(self.ft.as_ptr(), key, format_args!("{value}")) }
+    }
+
+    /// Add the keys of another tree (`format_merge`).
+    pub fn merge(&mut self, from: &FormatTree) {
+        // SAFETY: both trees are valid until their owners drop them.
+        unsafe { format_merge(self.ft.as_ptr(), from.ft.as_ptr()) }
+    }
+
+    /// Add the keys of a tree that old code holds (adapter for the callers of the format
+    /// functions).
+    ///
+    /// # Safety
+    /// `from` points to a valid format tree.
+    pub unsafe fn merge_ptr(&mut self, from: *mut format_tree) {
+        // SAFETY: the tree is valid until the owner drops it, and the caller gives `from`.
+        unsafe { format_merge(self.ft.as_ptr(), from) }
+    }
+
+    /// Add the keys of this tree to a tree that old code holds (adapter for the callers of the
+    /// format functions).
+    ///
+    /// # Safety
+    /// `to` points to a valid format tree.
+    pub unsafe fn merge_into_ptr(&self, to: *mut format_tree) {
+        // SAFETY: the tree is valid until the owner drops it, and the caller gives `to`.
+        unsafe { format_merge(to, self.ft.as_ptr()) }
+    }
+
+    /// Add the defaults of a client, a session, a winlink and a pane, for those that are given
+    /// (`format_defaults`).
+    pub fn defaults(
+        &mut self,
+        client: Option<ClientId>,
+        session: Option<SessionId>,
+        winlink: Option<WinlinkId>,
+        pane: Option<PaneId>,
+    ) {
+        let c = client.map_or(null_mut(), client_ptr_any);
+        let s = NonNull::new(session.map_or(null_mut(), session_ptr_any));
+        let wl = NonNull::new(winlink.map_or(null_mut(), winlink_ptr));
+        let wp = NonNull::new(pane.map_or(null_mut(), pane_ptr_any));
+        // SAFETY: the tree is valid until the owner drops it. The pointers are null or the
+        // pointers of objects that are in their tables.
+        unsafe { format_defaults(self.ft.as_ptr(), c, s, wl, wp) }
+    }
+
+    /// Expand the keys of a template. The template ends at its first NUL byte, as a C string.
+    pub fn expand(&self, template: &[u8]) -> Vec<u8> {
+        let template = CString::new(until_nul(template)).unwrap_or_default();
+        // SAFETY: the tree is valid until the owner drops it, and the template is a C string.
+        unsafe {
+            let expanded = format_expand(self.ft.as_ptr(), template.as_ptr().cast());
+            let bytes = CStr::from_ptr(expanded.cast()).to_bytes().to_vec();
+            free_(expanded);
+            bytes
+        }
+    }
+}
+
+impl Drop for FormatTree {
+    fn drop(&mut self) {
+        // SAFETY: the owner holds the only pointer that frees the tree.
+        unsafe { format_free(self.ft.as_ptr()) }
+    }
+}
+
+/// Expand a template with the defaults of the target of an item (`format_single_from_target`).
+/// The template ends at its first NUL byte.
+#[expect(dead_code, reason = "no caller yet")]
+pub fn format_single_from_target_bytes(item: CmdqItemId, template: &[u8]) -> Vec<u8> {
+    let item = cmdq_item_ptr(item);
+    if item.is_null() {
+        // The item is gone: there is no target.
+        return Vec::new();
+    }
+    let template = CString::new(until_nul(template)).unwrap_or_default();
+    // SAFETY: the pointer is the one of an item in the table, and the template is a C string.
+    unsafe {
+        let expanded = format_single_from_target(item, template.as_ptr().cast());
+        let bytes = CStr::from_ptr(expanded.cast()).to_bytes().to_vec();
+        free_(expanded);
+        bytes
+    }
+}
+
 /// Set defaults for any of arguments that are not NULL.
 pub unsafe fn format_defaults(
     ft: *mut format_tree,
@@ -7567,5 +7708,54 @@ mod skip_tests {
         assert_eq!(skip(b"#{a,b", b","), None);
         // A } with no #{ before it keeps the count below zero: the end is not found.
         assert_eq!(skip(b"}x,", b","), None);
+    }
+}
+
+#[cfg(test)]
+mod format_tree_tests {
+    use super::*;
+
+    /// The pairs of the tree that have a key of one byte (the keys of the table of the formats
+    /// are longer), in key order.
+    fn pairs(ft: &FormatTree) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut pairs = Vec::new();
+        // SAFETY: the tree is valid while `ft` lives.
+        unsafe {
+            format_each(ft.as_ptr(), |key, value| {
+                if key.len() == 1 {
+                    pairs.push((key.to_vec(), value.to_vec()));
+                }
+            });
+        }
+        pairs
+    }
+
+    /// A tree is made and filled in safe code, a merge adds the keys of another tree (the value
+    /// of the tree that is merged in wins), and the owner frees it.
+    #[test]
+    fn owner_adds_and_merges() {
+        let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
+        ft.add("a", "one");
+        ft.add("b", 2);
+        assert_eq!(
+            pairs(&ft),
+            [
+                (b"a".to_vec(), b"one".to_vec()),
+                (b"b".to_vec(), b"2".to_vec())
+            ]
+        );
+
+        let mut other = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
+        other.add("a", "two");
+        other.add("d", "four");
+        ft.merge(&other);
+        assert_eq!(
+            pairs(&ft),
+            [
+                (b"a".to_vec(), b"two".to_vec()),
+                (b"b".to_vec(), b"2".to_vec()),
+                (b"d".to_vec(), b"four".to_vec())
+            ]
+        );
     }
 }
