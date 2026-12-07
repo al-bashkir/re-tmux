@@ -11,7 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 
 use crate::compat::ACCESSPERMS;
 use crate::libc::{
@@ -30,9 +31,54 @@ pub static mut SERVER_CLIENT_FLAGS: client_flag = client_flag::empty();
 pub static mut SERVER_EXIT: c_int = 0;
 pub static mut SERVER_EV_ACCEPT: event = unsafe { zeroed() };
 pub static mut SERVER_EV_TIDY: event = unsafe { zeroed() };
-pub static mut MESSAGE_NEXT: c_uint = 0;
-pub static mut MESSAGE_LOG: message_list = unsafe { zeroed() };
+
+/// The message log: the messages in the order that they were added, and the number of the next
+/// one. The numbers wrap like the C `u_int` counter.
+struct MessageLog {
+    next: u32,
+    entries: VecDeque<message_entry>,
+}
+
+impl MessageLog {
+    const fn new() -> Self {
+        Self {
+            next: 0,
+            entries: VecDeque::new(),
+        }
+    }
+
+    /// Add a message, then drop the old messages: a message stays while its number plus `limit`
+    /// is at least the next number (the sum wraps as the C `u_int` sum does).
+    fn add(&mut self, msg: Vec<u8>, msg_time: timeval, limit: u32) {
+        self.entries.push_back(message_entry {
+            msg,
+            msg_num: self.next,
+            msg_time,
+        });
+        self.next = self.next.wrapping_add(1);
+
+        let next = self.next;
+        let old = |entry: &message_entry| entry.msg_num.wrapping_add(limit) < next;
+        let ascending = match (self.entries.front(), self.entries.back()) {
+            (Some(front), Some(back)) => {
+                front.msg_num <= back.msg_num && back.msg_num.checked_add(limit).is_some()
+            }
+            _ => false,
+        };
+        if ascending {
+            // The numbers grow and no sum wraps: the old messages are at the front.
+            while self.entries.front().is_some_and(old) {
+                self.entries.pop_front();
+            }
+        } else {
+            self.entries.retain(|entry| !old(entry));
+        }
+    }
+}
+
 thread_local! {
+    static MESSAGE_LOG: RefCell<MessageLog> = const { RefCell::new(MessageLog::new()) };
+
     /// The time of the start of the last pass of the server loop, in seconds (0 before the
     /// first pass).
     static CURRENT_TIME: Cell<time_t> = const { Cell::new(0) };
@@ -291,7 +337,6 @@ pub unsafe fn server_start(
         key_bindings_init();
         control_build_events();
         hooks_build_events();
-        tailq_init(&raw mut MESSAGE_LOG);
         let mut started: timeval = zeroed();
         gettimeofday(&raw mut started, null_mut());
         set_start_time(started);
@@ -641,31 +686,77 @@ pub unsafe fn server_add_message_(args: std::fmt::Arguments) {
 }
 
 /// Add a message to the log. The bytes that are not valid UTF-8 stay as they are.
+///
+/// # Safety
+/// The global options are valid.
 pub unsafe fn server_add_message_bytes(text: &[u8]) {
-    unsafe {
-        let mut s = Vec::with_capacity(text.len() + 1);
-        s.extend_from_slice(text);
-        s.push(b'\0');
-        let s = s.leak().as_mut_ptr();
+    // A C string ends at the first NUL byte.
+    let msg = text.split(|&b| b == 0).next().unwrap_or_default().to_vec();
+    log_debug!("message: {}", _b(&msg));
 
-        log_debug!("message: {}", _s(s));
+    let mut msg_time: timeval = timeval {
+        tv_sec: 0,
+        tv_usec: 0,
+    };
+    // SAFETY: `msg_time` is a valid timeval, and the time zone is not asked for.
+    unsafe { gettimeofday(&raw mut msg_time, null_mut()) };
+    // SAFETY: the caller says that the global options are valid.
+    let limit = unsafe { options_get_number_(GLOBAL_OPTIONS, "message-limit") } as u32;
+    MESSAGE_LOG.with_borrow_mut(|log| log.add(msg, msg_time, limit));
+}
 
-        let msg: *mut message_entry = xcalloc1::<message_entry>() as *mut message_entry;
-        gettimeofday(&raw mut (*msg).msg_time, null_mut());
-        (*msg).msg_num = MESSAGE_NEXT;
-        MESSAGE_NEXT = MESSAGE_NEXT.wrapping_add(1);
-        (*msg).msg = s;
+/// The messages of the log, the newest first (show-messages).
+pub fn server_messages() -> Vec<message_entry> {
+    MESSAGE_LOG.with_borrow(|log| log.entries.iter().rev().cloned().collect())
+}
 
-        tailq_insert_tail(&raw mut MESSAGE_LOG, msg);
+#[cfg(test)]
+mod message_log_tests {
+    use super::*;
 
-        let limit = options_get_number_(GLOBAL_OPTIONS, "message-limit") as u32;
-        for msg in tailq_foreach(&raw mut MESSAGE_LOG).map(NonNull::as_ptr) {
-            if (*msg).msg_num + limit >= MESSAGE_NEXT {
-                continue;
+    /// The log as the C loop made it: add at the tail, then walk all and drop each message
+    /// whose number plus the limit (a wrapping sum) is less than the next number.
+    fn model(log: &mut Vec<u32>, next: &mut u32, limit: u32) {
+        log.push(*next);
+        *next = next.wrapping_add(1);
+        log.retain(|n| n.wrapping_add(limit) >= *next);
+    }
+
+    fn numbers(log: &MessageLog) -> Vec<u32> {
+        log.entries.iter().map(|e| e.msg_num).collect()
+    }
+
+    #[test]
+    fn keeps_limit_messages_like_the_c_walk() {
+        let time = timeval {
+            tv_sec: 0,
+            tv_usec: 0,
+        };
+        // From 0, and from a counter that wraps while the log runs (the walk of all messages).
+        for start in [0, 7, u32::MAX - 6, u32::MAX - 1, u32::MAX] {
+            for limit in [0, 1, 3, 1000, u32::MAX - 4, u32::MAX] {
+                let mut log = MessageLog::new();
+                log.next = start;
+                let (mut want, mut next) = (Vec::new(), start);
+                for i in 0..20u32 {
+                    log.add(vec![b'a' + i as u8], time, limit);
+                    model(&mut want, &mut next, limit);
+                    assert_eq!(numbers(&log), want, "start {start} limit {limit} step {i}");
+                }
             }
-            free_((*msg).msg);
-            tailq_remove(&raw mut MESSAGE_LOG, msg);
-            free_(msg);
         }
+    }
+
+    #[test]
+    fn limit_three_keeps_three() {
+        let time = timeval {
+            tv_sec: 0,
+            tv_usec: 0,
+        };
+        let mut log = MessageLog::new();
+        for _ in 0..10 {
+            log.add(b"x".to_vec(), time, 3);
+        }
+        assert_eq!(numbers(&log), [7, 8, 9]);
     }
 }

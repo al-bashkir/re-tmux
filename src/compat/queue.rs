@@ -251,35 +251,6 @@ where
     }
 }
 
-pub unsafe fn tailq_foreach_reverse<T, D>(head: *mut tailq_head<T>) -> TailqReverseIterator<T, D>
-where
-    T: Entry<T, D>,
-{
-    unsafe {
-        TailqReverseIterator {
-            curr: NonNull::new(tailq_last(head)),
-            _phantom: std::marker::PhantomData,
-        }
-    }
-}
-
-// this implementation can be used in place of safe and non-safe
-pub struct TailqReverseIterator<T, D> {
-    curr: Option<NonNull<T>>,
-    _phantom: std::marker::PhantomData<D>,
-}
-impl<T, D> Iterator for TailqReverseIterator<T, D>
-where
-    T: Entry<T, D>,
-{
-    type Item = NonNull<T>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let curr = self.curr?.as_ptr();
-        std::mem::replace(&mut self.curr, NonNull::new(unsafe { tailq_prev(curr) }))
-    }
-}
-
 #[inline]
 pub unsafe fn tailq_concat<T, D>(head1: *mut tailq_head<T>, head2: *mut tailq_head<T>)
 where

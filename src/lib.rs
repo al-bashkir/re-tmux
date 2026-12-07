@@ -2254,17 +2254,13 @@ struct tty_ctx {
     wsy: u32,
 }
 
-// Saved message entry.
-impl_tailq_entry!(message_entry, entry, tailq_entry<message_entry>);
-#[repr(C)]
+/// A saved message of the log: the text up to its first NUL byte, the number and the time.
+#[derive(Clone)]
 struct message_entry {
-    msg: *mut u8,
+    msg: Vec<u8>,
     msg_num: u32,
     msg_time: timeval,
-
-    entry: tailq_entry<message_entry>,
 }
-type message_list = tailq_head<message_entry>;
 
 /// Arguments parsing type.
 #[repr(C)]
