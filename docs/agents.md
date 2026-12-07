@@ -245,6 +245,12 @@ and your entry. `set -gu @agents-ignore` gives the default back, and
 `set -g @agents-ignore ''` leaves out nothing. A change takes effect at the
 next check of a pane.
 
+retmux reads the command line of an agent only when an entry has its name.
+When that program waits for the disk, retmux does not read it, because the
+read can stop retmux. Such a check does not decide: the pane does not become
+an agent pane, and an agent pane stays one. A hook report at that time is
+lost; the next report or output gives the state.
+
 The first agent that retmux finds in the job decides. It looks at the leader of
 the job first, so an interactive agent that runs `claude -p` as a tool is still
 an agent. A word inside one argument does not count: in
