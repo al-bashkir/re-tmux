@@ -2,6 +2,8 @@
 
 ## main
 
+- Fix `@agents-ignore`: a run such as `claude --print` in a shell function no longer becomes an agent (and opens the sidebar) as it exits
+
 ## 0.2.1 - 2026-12-07
 
 - Add `retmux setup-agents`: find the coding agents on the machine and install their session hooks
