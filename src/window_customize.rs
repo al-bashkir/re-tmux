@@ -1933,7 +1933,8 @@ pub unsafe fn window_customize_set_option_callback(
                 status_message_set!(c, -1, 1, false, false, "{err_msg}");
             }
         } else if let Err(err) = options_from_string(oo, oe, &name, s, false) {
-            let mut err_msg = err.into_string().unwrap();
+            // The text has the bytes of the value, which need not be valid UTF-8.
+            let mut err_msg = String::from_utf8_lossy(err.to_bytes()).into_owned();
             err_msg[0..=0].make_ascii_uppercase();
             status_message_set!(c, -1, 1, false, false, "{err_msg}");
         }

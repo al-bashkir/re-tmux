@@ -1770,15 +1770,12 @@ fn options_from_string_check(
     let text = CString::new(value).unwrap_or_default();
     // SAFETY: `text` is a C string.
     if oe.name == "default-shell" && !unsafe { checkshell_(text.as_ptr().cast()) } {
-        return Err(options_error(format!(
-            "not a suitable shell: {}",
-            _b(value)
-        )));
+        return Err(options_value_error("not a suitable shell: ", value));
     }
     if let Some(pattern) = oe.pattern
         && !fnmatch_c(pattern, &text, 0)
     {
-        return Err(options_error(format!("value is invalid: {}", _b(value))));
+        return Err(options_value_error("value is invalid: ", value));
     }
     if (oe.flags & OPTIONS_TABLE_IS_STYLE) != 0
         && !has_format
@@ -1812,7 +1809,7 @@ fn options_parse_flag(value: Option<&[u8]>) -> Result<Option<bool>, CString> {
     {
         Ok(Some(false))
     } else {
-        Err(options_error(format!("bad value: {}", _b(value))))
+        Err(options_value_error("bad value: ", value))
     }
 }
 
@@ -1836,12 +1833,19 @@ pub fn options_search(name: &str) -> Option<&'static options_table_entry> {
 }
 
 /// The number of the choice of a choice option that has this text.
-pub fn options_find_choice(oe: &options_table_entry, value: &[u8]) -> Result<i32, CString> {
+fn options_choice_index(oe: &options_table_entry, value: &[u8]) -> Option<i32> {
     let value = until_nul(value);
-    match oe.choices.iter().position(|cp| cp.as_bytes() == value) {
-        Some(choice) => Ok(choice as i32),
-        None => Err(options_error(format!("unknown value: {}", _b(value)))),
-    }
+    oe.choices
+        .iter()
+        .position(|cp| cp.as_bytes() == value)
+        .map(|choice| choice as i32)
+}
+
+/// The number of the choice of a choice option that has this text. The cause has the text of
+/// the value as `_b` prints it, so it is valid UTF-8 for the commands that print it as a string.
+pub fn options_find_choice(oe: &options_table_entry, value: &[u8]) -> Result<i32, CString> {
+    options_choice_index(oe, value)
+        .ok_or_else(|| options_error(format!("unknown value: {}", _b(until_nul(value)))))
 }
 
 /// Set a choice option from the text of a value; no value goes to the next choice, and the first
@@ -1861,7 +1865,10 @@ fn options_from_string_choice(
             }
             choice
         }
-        Some(value) => options_find_choice(oe, value)? as i64,
+        Some(value) => match options_choice_index(oe, value) {
+            Some(choice) => i64::from(choice),
+            None => return Err(options_value_error("unknown value: ", until_nul(value))),
+        },
     };
     oo.set_number(name, choice);
     Ok(())
@@ -1919,16 +1926,18 @@ pub fn options_from_string_bytes(
                     oo.set_number(name, number);
                     Ok(())
                 }
-                Err(errstr) => Err(
-                    format!("value is {}: {}", errstr.to_string_lossy(), _b(value)).into_bytes(),
-                ),
+                Err(errstr) => Err([
+                    format!("value is {}: ", errstr.to_string_lossy()).as_bytes(),
+                    value,
+                ]
+                .concat()),
             }
         }
 
         (options_table_type::OPTIONS_TABLE_KEY, _, Some(value)) => {
             let key = key_string_lookup_string(value);
             if key == KEYC_UNKNOWN {
-                return Err(format!("bad key: {}", _b(value)).into_bytes());
+                return Err([b"bad key: ", value].concat());
             }
             oo.set_number(name, key as i64);
             Ok(())
@@ -1937,7 +1946,7 @@ pub fn options_from_string_bytes(
         (options_table_type::OPTIONS_TABLE_COLOUR, _, Some(value)) => {
             let number = colour_fromstring(&String::from_utf8_lossy(value)) as i64;
             if number == -1 {
-                return Err(format!("bad colour: {}", _b(value)).into_bytes());
+                return Err([b"bad colour: ", value].concat());
             }
             oo.set_number(name, number);
             Ok(())
@@ -2356,7 +2365,7 @@ mod tests {
         }
         assert_eq!(flag(b"maybe"), Err(b"bad value: maybe".to_vec()));
         assert_eq!(flag(b"yess"), Err(b"bad value: yess".to_vec()));
-        assert_eq!(flag(b"\xff"), Err(b"bad value: %s-invalid-utf8".to_vec()));
+        assert_eq!(flag(b"\xff"), Err(b"bad value: \xff".to_vec()));
         // The value ends at its first NUL, as a C string does.
         assert_eq!(flag(b"on\0x"), Ok(Some(true)));
         assert_eq!(flag(b"\0x"), Ok(None));
@@ -2611,6 +2620,27 @@ mod tests {
             assert_eq!(set("history-limit", Some(b"7\0x"), false), Ok(()));
             assert_eq!((*oo).number("history-limit"), 7);
             assert_eq!(set("history-limit", None, false), err("empty value"));
+            // The text of an error keeps the bytes of the value that are not valid UTF-8.
+            let bad = |text: &[u8], value: &[u8]| Err([text, value].concat());
+            let value = b"x\xffy\x80";
+            assert_eq!(set("mouse", Some(value), false), bad(b"bad value: ", value));
+            assert_eq!(
+                set("history-limit", Some(value), false),
+                bad(b"value is invalid: ", value)
+            );
+            assert_eq!(set("prefix", Some(value), false), bad(b"bad key: ", value));
+            assert_eq!(
+                set("status-fg", Some(value), false),
+                bad(b"bad colour: ", value)
+            );
+            assert_eq!(
+                set("status-position", Some(value), false),
+                bad(b"unknown value: ", value)
+            );
+            assert_eq!(
+                set("default-shell", Some(value), false),
+                bad(b"not a suitable shell: ", value)
+            );
             // A key and a colour.
             assert_eq!(set("prefix", Some(b"C-a"), false), Ok(()));
             assert_eq!(
