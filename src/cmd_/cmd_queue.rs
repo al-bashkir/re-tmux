@@ -392,6 +392,12 @@ pub fn cmdq_get_current_id(item: CmdqItemId) -> cmd_find_state {
     with_item(item, |item| item.state.current.get()).unwrap_or(cmd_find_state::EMPTY)
 }
 
+/// Set the current state of the state of an item (C writes the state that `cmdq_get_current`
+/// gives). An item that is gone changes nothing.
+pub fn cmdq_set_current_id(item: CmdqItemId, current: cmd_find_state) {
+    with_item(item, |item| item.state.current.set(current));
+}
+
 /// The key event of the state of an item.
 #[expect(dead_code, reason = "no command uses it yet")]
 pub fn cmdq_get_event_id(item: CmdqItemId) -> Option<key_event> {

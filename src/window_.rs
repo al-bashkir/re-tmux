@@ -429,6 +429,10 @@ pub fn winlink_previous_id(wl: WinlinkId) -> Option<WinlinkId> {
 ///
 /// # Safety
 /// `wl` points to a live winlink.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the tests of the objects use it")
+)]
 pub unsafe fn winlink_next(wl: *mut winlink) -> *mut winlink {
     // SAFETY: the caller gives a valid winlink.
     winlink_next_id(unsafe { (*wl).id }).map_or(null_mut(), winlink_ptr)
@@ -439,6 +443,10 @@ pub unsafe fn winlink_next(wl: *mut winlink) -> *mut winlink {
 ///
 /// # Safety
 /// `wl` points to a live winlink.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the tests of the objects use it")
+)]
 pub unsafe fn winlink_previous(wl: *mut winlink) -> *mut winlink {
     // SAFETY: the caller gives a valid winlink.
     winlink_previous_id(unsafe { (*wl).id }).map_or(null_mut(), winlink_ptr)
@@ -633,6 +641,13 @@ pub unsafe fn session_lastw_first(s: *const session) -> *mut winlink {
 
 pub fn window_find_by_id(id: u32) -> *mut window {
     with_state(|s| s.windows.find(WindowId(id))).map_or(null_mut(), NonNull::as_ptr)
+}
+
+/// Set the client that used a window last (the size of the window follows it with the option
+/// `window-size latest`). A client that is gone from its table is kept as none.
+pub fn window_set_latest_id(id: WindowId, c: ClientId) {
+    let c = client_ptr_any(c);
+    with_state(|st| st.windows.with_mut_any(id, |win| win.latest = c.cast()));
 }
 
 /// Set the activity time of a window to now, and queue the activity alert.

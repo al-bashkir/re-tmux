@@ -775,24 +775,6 @@ fn session_fire_window_changed(s: SessionId, wl: WinlinkId, old: Option<WinlinkI
     events_fire("session-window-changed", ep);
 }
 
-/// Move session to next window (adapter for the old callers that have a pointer).
-///
-/// # Safety
-/// `s` points to a live or closed session.
-pub unsafe fn session_next(s: *mut session, alert: bool) -> i32 {
-    // SAFETY: the caller gives a valid session.
-    session_next_id(SessionId(unsafe { (*s).id }), alert).code()
-}
-
-/// Move session to previous window (adapter for the old callers that have a pointer).
-///
-/// # Safety
-/// `s` points to a live or closed session.
-pub unsafe fn session_previous(s: *mut session, alert: bool) -> i32 {
-    // SAFETY: the caller gives a valid session.
-    session_previous_id(SessionId(unsafe { (*s).id }), alert).code()
-}
-
 /// Move session to specific window (adapter for the old callers that have a pointer).
 ///
 /// # Safety
@@ -800,15 +782,6 @@ pub unsafe fn session_previous(s: *mut session, alert: bool) -> i32 {
 pub unsafe fn session_select(s: *mut session, idx: i32) -> i32 {
     // SAFETY: the caller gives a valid session.
     session_select_id(SessionId(unsafe { (*s).id }), idx).code()
-}
-
-/// Move session to last used window (adapter for the old callers that have a pointer).
-///
-/// # Safety
-/// `s` points to a live or closed session.
-pub unsafe fn session_last(s: *mut session) -> i32 {
-    // SAFETY: the caller gives a valid session.
-    session_last_id(SessionId(unsafe { (*s).id })).code()
 }
 
 /// Set current winlink to wl (adapter for the old callers that have pointers).

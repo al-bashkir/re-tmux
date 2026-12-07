@@ -79,7 +79,36 @@ unsafe fn cmd_kill_pane_all(item: *mut cmdq_item, filter: *const u8) -> cmd_retv
 }
 
 /// True if there is no filter or the filter format is true for the session, window and pane (the
-/// window and pane may be null). C has one copy of this per kill command.
+/// window and pane may be none). C has one copy of this per kill command.
+pub fn cmd_kill_filter_id(
+    item: CmdqItemId,
+    s: Option<SessionId>,
+    wl: Option<WinlinkId>,
+    wp: Option<PaneId>,
+    filter: Option<&[u8]>,
+) -> bool {
+    let Some(filter) = filter else {
+        return true;
+    };
+
+    let mut ft = FormatTree::new(
+        cmdq_get_client_id(item),
+        Some(item),
+        FORMAT_NONE,
+        format_flags::empty(),
+    );
+    ft.defaults(None, s, wl, wp);
+
+    // The result is true if it is not empty and not "0" (`format_true`).
+    let expanded = ft.expand(filter);
+    !expanded.is_empty() && expanded != b"0"
+}
+
+/// `cmd_kill_filter_id` (adapter for the commands that have pointers).
+///
+/// # Safety
+/// `item` points to an item in the table, `s`, `wl` and `wp` are null or point to live objects,
+/// and `filter` is null or a C string.
 pub unsafe fn cmd_kill_filter(
     item: *mut cmdq_item,
     s: *mut session,
@@ -87,30 +116,14 @@ pub unsafe fn cmd_kill_filter(
     wp: *mut window_pane,
     filter: *const u8,
 ) -> bool {
+    // SAFETY: as the caller says.
     unsafe {
-        if filter.is_null() {
-            return true;
-        }
-
-        let ft = format_create(
-            cmdq_get_client(item),
-            item,
-            FORMAT_NONE,
-            format_flags::empty(),
-        );
-        format_defaults(
-            ft,
-            null_mut(),
-            NonNull::new(s),
-            NonNull::new(wl),
-            NonNull::new(wp),
-        );
-
-        let expanded = format_expand(ft, filter);
-        let flag = format_true(expanded);
-        free_(expanded);
-
-        format_free(ft);
-        flag
+        cmd_kill_filter_id(
+            cmdq_item_id_of(item),
+            (!s.is_null()).then(|| session_id_of(s)),
+            (!wl.is_null()).then(|| winlink_id_of(wl)),
+            (!wp.is_null()).then(|| pane_id_of(wp)),
+            (!filter.is_null()).then(|| CStr::from_ptr(filter.cast()).to_bytes()),
+        )
     }
 }
