@@ -652,8 +652,8 @@ pub unsafe fn server_add_message_bytes(text: &[u8]) {
 
         let msg: *mut message_entry = xcalloc1::<message_entry>() as *mut message_entry;
         gettimeofday(&raw mut (*msg).msg_time, null_mut());
-        (*msg).msg_num = MESSAGE_NEXT + 1;
-        MESSAGE_NEXT += 1;
+        (*msg).msg_num = MESSAGE_NEXT;
+        MESSAGE_NEXT = MESSAGE_NEXT.wrapping_add(1);
         (*msg).msg = s;
 
         tailq_insert_tail(&raw mut MESSAGE_LOG, msg);
