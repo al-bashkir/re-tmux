@@ -1,16 +1,18 @@
 //! The saved states of a server, from the shell (no C file): `retmux list-saves` shows
-//! `state.json`, its backups and `state.json.bad`. It runs in the client, after the socket path
-//! is known, and never starts a server.
+//! `state.json`, its backups and `state.json.bad`; `retmux restore-save N` puts backup N back as
+//! `state.json`. They run in the client, after the socket path is known, and never start a
+//! server.
 
 use std::ffi::{CStr, OsStr};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::bar_data::local_time_text;
-use crate::persist::{backup_time, state_dir};
-use crate::persist_state::{PersistState, decode};
+use crate::persist::{backup_name, backup_time, state_dir, write_atomic};
+use crate::persist_state::{PersistState, decode, encode};
 use crate::{c_eprintln, c_println, find_home};
 
 /// The most bytes of session names in a row of `list-saves`.
@@ -22,6 +24,7 @@ pub fn client_command(args: &[Vec<u8>], socket: &[u8]) -> Option<i32> {
     let (name, rest) = args.split_first()?;
     match name.as_slice() {
         b"list-saves" => Some(list_saves(rest, socket)),
+        b"restore-save" => Some(restore_save(rest, socket)),
         _ => None,
     }
 }
@@ -30,6 +33,7 @@ pub fn client_command(args: &[Vec<u8>], socket: &[u8]) -> Option<i32> {
 /// (`state.json.bad`).
 pub(crate) struct Save {
     pub label: String,
+    pub path: PathBuf,
     /// The time of the save, or the time of the file when it does not decode (Unix seconds).
     pub time: Option<i64>,
     pub state: Result<PersistState, String>,
@@ -68,7 +72,12 @@ fn read_save(label: String, path: PathBuf) -> Option<Save> {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .and_then(|d| i64::try_from(d.as_secs()).ok());
     let time = state.as_ref().ok().map(|s| s.saved).or(mtime);
-    Some(Save { label, time, state })
+    Some(Save {
+        label,
+        path,
+        time,
+        state,
+    })
 }
 
 /// A time of a row: `YYYY-MM-DD HH:MM` in the local time zone.
@@ -191,6 +200,100 @@ fn list_saves(args: &[Vec<u8>], socket: &[u8]) -> i32 {
     0
 }
 
+fn restore_save(args: &[Vec<u8>], socket: &[u8]) -> i32 {
+    match restore(args, socket) {
+        Ok(done) => {
+            c_println!("{done}");
+            0
+        }
+        Err(e) => {
+            c_eprintln!("restore-save: {e}");
+            1
+        }
+    }
+}
+
+/// Put backup N of `args` in place of `state.json`, after the old `state.json` is kept as the
+/// newest backup. Nothing is written when an error comes back.
+fn restore(args: &[Vec<u8>], socket: &[u8]) -> Result<String, String> {
+    let [arg] = args else {
+        return Err("usage: restore-save N".into());
+    };
+    let n = std::str::from_utf8(arg)
+        .ok()
+        .and_then(|n| n.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .ok_or_else(|| format!("{}: not a backup number", String::from_utf8_lossy(arg)))?;
+    // A running server would write over the restored state at its next save.
+    if server_running(socket) {
+        return Err(
+            "the server is running: stop it first (retmux kill-server writes nothing)".into(),
+        );
+    }
+    let dir = state_dir_of(socket).ok_or("no state directory (no HOME and no XDG_STATE_HOME)")?;
+    let label = n.to_string();
+    let list = saves(&dir);
+    let backup = list
+        .iter()
+        .find(|s| s.label == label)
+        .ok_or_else(|| format!("no backup {n}: see retmux list-saves"))?;
+    let state = backup
+        .state
+        .as_ref()
+        .map_err(|e| format!("backup {n} cannot be read: {e}"))?;
+    let bytes = std::fs::read(&backup.path).map_err(|e| format!("backup {n}: {e}"))?;
+
+    let current = dir.join("state.json");
+    let kept = match std::fs::read(&current) {
+        Ok(old) => {
+            keep_as_backup(&dir, old).map_err(|e| format!("keeping state.json: {e}"))?;
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(format!("state.json: {e}")),
+    };
+    write_atomic(&current, &bytes).map_err(|e| format!("state.json: {e}"))?;
+    Ok(format!(
+        "state.json is now backup {n} from {} ({} sessions).{} Start the server to restore it.",
+        save_time(Some(state.saved)),
+        state.sessions.len(),
+        if kept {
+            " The old state.json is backup 1."
+        } else {
+            ""
+        }
+    ))
+}
+
+/// Write `old` (the bytes of `state.json`) as the newest backup in the form of the server's
+/// backups: without screen text (a text file can be gone, or be in another pane, by the time the
+/// backup is used). A file that does not decode is kept as it is.
+fn keep_as_backup(dir: &Path, old: Vec<u8>) -> std::io::Result<()> {
+    let copy = match decode(&old) {
+        Ok(mut state) => {
+            for pane in state
+                .sessions
+                .iter_mut()
+                .flat_map(|s| &mut s.windows)
+                .flat_map(|w| &mut w.panes)
+            {
+                pane.text = None;
+            }
+            encode(&state)
+        }
+        Err(_) => old,
+    };
+    let snapshots = dir.join("snapshots");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&snapshots)?;
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    write_atomic(&snapshots.join(OsStr::from_bytes(&backup_name(ms))), &copy)
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -221,6 +324,7 @@ mod tests {
     fn save(label: &str, state: Result<PersistState, String>) -> Save {
         Save {
             label: label.into(),
+            path: PathBuf::new(),
             time: Some(1_796_619_841),
             state,
         }
