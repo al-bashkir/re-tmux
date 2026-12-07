@@ -297,6 +297,109 @@ pub(crate) fn install(agent: &Agent) -> Result<Vec<String>, String> {
         .collect()
 }
 
+/// The state of the retmux hook of `agent` for the table.
+fn status_word(agent: &Agent) -> &'static str {
+    match changes(agent) {
+        Ok(list) if list.is_empty() => "installed",
+        // An old file that names retmux is an older retmux hook.
+        Ok(list)
+            if list.iter().any(|c| {
+                c.old
+                    .as_ref()
+                    .is_some_and(|o| o.windows(6).any(|w| w == b"retmux"))
+            }) =>
+        {
+            "update"
+        }
+        Ok(_) => "not installed",
+        Err((Fail::NoJq, _)) => "needs jq",
+        Err((Fail::Msg(_), _)) => "cannot read",
+    }
+}
+
+/// The indexes into `found` of an answer: numbers from 1 or names, split by white space or
+/// commas, or `all`; each once, in the order given. An empty answer picks none.
+fn parse_answer(answer: &str, found: &[&str]) -> Result<Vec<usize>, String> {
+    let mut picked = Vec::new();
+    for word in answer
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|w| !w.is_empty())
+    {
+        let indexes: Vec<usize> = if word == "all" {
+            (0..found.len()).collect()
+        } else if let Ok(n) = word.parse::<usize>() {
+            if n == 0 || n > found.len() {
+                return Err(format!("{word}: no agent has this number"));
+            }
+            vec![n - 1]
+        } else {
+            vec![
+                found
+                    .iter()
+                    .position(|name| *name == word)
+                    .ok_or_else(|| format!("{word}: not one of the agents found"))?,
+            ]
+        };
+        for i in indexes {
+            if !picked.contains(&i) {
+                picked.push(i);
+            }
+        }
+    }
+    Ok(picked)
+}
+
+/// With no name: print the table of the agents in `here`, the names of the others in `all`, ask
+/// which to set up, read the answer from stdin, and set them up.
+fn ask(all: &[Agent], here: &[&Agent]) -> i32 {
+    if here.is_empty() {
+        c_println!("No known agent found.");
+        return 0;
+    }
+    let rows: Vec<(String, &str)> = here
+        .iter()
+        .map(|a| (found(a).unwrap_or_default(), status_word(a)))
+        .collect();
+    let width = rows
+        .iter()
+        .map(|(f, _)| f.len() + 2)
+        .max()
+        .unwrap_or(0)
+        .max(30);
+    c_println!(
+        "{:<2}{:<10}{:<width$}{}",
+        "",
+        "Agent",
+        "Found",
+        "retmux hook"
+    );
+    for (n, (agent, (place, word))) in here.iter().zip(&rows).enumerate() {
+        c_println!("{:<2}{:<10}{:<width$}{}", n + 1, agent.name, place, word);
+    }
+    let missing: Vec<&str> = all
+        .iter()
+        .filter(|a| !here.iter().any(|h| h.name == a.name))
+        .map(|a| a.name)
+        .collect();
+    if !missing.is_empty() {
+        c_println!("Not found: {}", missing.join(", "));
+    }
+    let mut out = std::io::stdout();
+    let _ = out.write_all(b"Set up which agents? Numbers or names, \"all\", Enter for none: ");
+    let _ = out.flush();
+    let mut answer = String::new();
+    // An error or the end of the input is an empty answer.
+    let _ = std::io::stdin().read_line(&mut answer);
+    let names: Vec<&str> = here.iter().map(|a| a.name).collect();
+    match parse_answer(&answer, &names) {
+        Ok(picked) => run(&picked.iter().map(|&i| here[i]).collect::<Vec<_>>()),
+        Err(e) => {
+            c_eprintln!("setup-agents: {e}");
+            1
+        }
+    }
+}
+
 /// True when `config.toml` of Codex turns hooks on (a line `hooks = true`).
 fn codex_hooks_on(config: &Path) -> bool {
     std::fs::read_to_string(config).is_ok_and(|text| {
@@ -315,6 +418,9 @@ pub fn setup_agents(args: &[Vec<u8>]) -> i32 {
         }
     };
     let here: Vec<&Agent> = all.iter().filter(|a| found(a).is_some()).collect();
+    if args.is_empty() {
+        return ask(&all, &here);
+    }
     let mut picked: Vec<&Agent> = Vec::new();
     for arg in args {
         let arg = String::from_utf8_lossy(arg);
@@ -376,4 +482,30 @@ fn run(picked: &[&Agent]) -> i32 {
         c_println!("Start these agents again: an agent reads its hooks when it starts.");
     }
     status
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FOUND: [&str; 3] = ["claude", "codex", "gemini"];
+
+    #[test]
+    fn parse_answer_takes_numbers_and_names() {
+        assert_eq!(parse_answer("", &FOUND), Ok(vec![]));
+        assert_eq!(parse_answer("  \n", &FOUND), Ok(vec![]));
+        assert_eq!(parse_answer("1 3", &FOUND), Ok(vec![0, 2]));
+        assert_eq!(parse_answer("1,3", &FOUND), Ok(vec![0, 2]));
+        assert_eq!(parse_answer("claude gemini\n", &FOUND), Ok(vec![0, 2]));
+        assert_eq!(parse_answer("all", &FOUND), Ok(vec![0, 1, 2]));
+        assert_eq!(parse_answer("3 3", &FOUND), Ok(vec![2]));
+    }
+
+    #[test]
+    fn parse_answer_refuses_what_is_not_in_the_list() {
+        assert!(parse_answer("4", &FOUND).is_err());
+        assert!(parse_answer("0", &FOUND).is_err());
+        assert!(parse_answer("nosuch", &FOUND).is_err());
+        assert!(parse_answer("1 x", &FOUND).is_err());
+    }
 }
