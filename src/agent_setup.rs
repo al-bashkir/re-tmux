@@ -231,7 +231,11 @@ fn change(target: &Target) -> Result<Option<Change>, Fail> {
         Target::Merge {
             snippet, filter, ..
         } => {
-            let input = old.as_deref().unwrap_or(b"{}");
+            // jq prints nothing for an empty file, so an empty file is the empty object.
+            let input = match old.as_deref() {
+                Some(o) if !o.iter().all(u8::is_ascii_whitespace) => o,
+                _ => b"{}",
+            };
             if old.is_some() && jq(input, snippet, &format!("({filter}) == ."))? == b"true\n" {
                 return Ok(None);
             }
@@ -264,9 +268,11 @@ fn backup_path(path: &Path) -> PathBuf {
 /// Write one change: the old content to the backup file, then the new content in place.
 fn write(change: &Change) -> std::io::Result<String> {
     let shown = tilde(&change.path);
-    if let Some(old) = &change.old {
+    if change.old.is_some() {
         let backup = backup_path(&change.path);
-        std::fs::write(&backup, old)?;
+        // copy gives the backup the mode of the file before it writes the content: a settings
+        // file of mode 600 can hold tokens.
+        std::fs::copy(&change.path, &backup)?;
         std::fs::write(&change.path, &change.new)?;
         return Ok(format!("changed {shown} (old file: {})", tilde(&backup)));
     }
