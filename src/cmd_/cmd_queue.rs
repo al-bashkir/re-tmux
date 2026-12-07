@@ -391,13 +391,7 @@ pub unsafe fn cmdq_insert_hook_(
         }
         event_payload_set_pointer(&mut ep, "_cmdq_item", item.cast());
 
-        let arguments = args_print(args);
-        event_payload_set_string(
-            &mut ep,
-            "arguments",
-            CStr::from_ptr(arguments.cast()).to_bytes(),
-        );
-        free_(arguments);
+        event_payload_set_string(&mut ep, "arguments", &(*args).print());
 
         for i in 0..args_count(args) {
             let value = CStr::from_ptr(args_string(args, i).cast()).to_bytes();
