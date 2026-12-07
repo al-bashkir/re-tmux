@@ -8,9 +8,9 @@
 # Code: a start gives the ID, a subagent (agent_id) does not. Codex: a thread that is not the
 # one of the event (CODEX_THREAD_ID) does not. gemini: a start gives the ID, stdout stays empty.
 # agy: SessionStart and PreInvocation give the ID, stdout is always {}. The pi and omp extension
-# is loaded by node with a fake pi and a fake retmux that only logs its arguments. Needs jq (the
-# extension part needs node too) and /proc (Linux): the agents are scripts named claude, codex,
-# gemini and agy, run by their path.
+# and the opencode TUI plugin are loaded by node with a fake pi or opencode api and a fake retmux
+# that only logs its arguments. Needs jq (the node part needs node too) and /proc (Linux): the
+# agents are scripts named claude, codex, gemini and agy, run by their path.
 #
 # A hook can only reach the server of this test: its retmux is a wrapper with -S.
 
@@ -56,7 +56,7 @@ export HOME=$D ZDOTDIR=$D XDG_STATE_HOME=$D/state
 cleanup() {
 	: >"$D/stop"
 	stop_server $TMUX
-	cd "$D" && rm -f claude codex gemini agy stop conf .zshrc .bash_history .zsh_history bin/retmux fakebin/retmux log out harness.mjs \
+	cd "$D" && rm -f claude codex gemini agy stop conf .zshrc .bash_history .zsh_history bin/retmux fakebin/retmux log out harness.mjs tui.mjs \
 		start.json sub.json codex1.json codex2.json codex3.json gem1.json agy0.json agy1.json agy2.json
 	rmdir bin fakebin state 2>/dev/null
 	cd / && rmdir "$D"
@@ -182,6 +182,61 @@ EOF2
 	ext EXT="$EXT"
 	[ ! -e "$D/log" ] || fail "extension: called retmux with no TMUX_PANE"
 	rm -f "$D/out"
+
+	# The opencode TUI plugin with a fake opencode api. The session that the TUI shows is
+	# reported as its top session (c1 is a child of p1), once, and again when the TUI shows
+	# another one; nothing for a screen that is not a session, a session not loaded yet, or
+	# no TMUX_PANE. The argument of tui.mjs is the case.
+	cat >"$D/tui.mjs" <<'EOF2'
+import { existsSync, readFileSync } from "node:fs";
+const mod = await import(process.env.EXT);
+const sessions = { p1: { id: "p1" }, c1: { id: "c1", parentID: "p1" }, p2: { id: "p2" } };
+const routes = {
+	child: { type: "session", sessionID: "c1" },
+	home: { type: "home" },
+	unloaded: { type: "session", sessionID: "x9" },
+};
+const kind = process.argv[2];
+let route = routes[kind];
+const disposers = [];
+mod.default.setup({
+	ui: { router: { current: () => route } },
+	data: { session: { get: (id) => sessions[id] } },
+	lifecycle: { onDispose: (fn) => disposers.push(fn) },
+});
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+const lines = () => (existsSync(process.env.LOG) ? readFileSync(process.env.LOG, "utf8").trim().split("\n") : []);
+async function until(n) {
+	for (let i = 0; i < 60 && lines().length < n; i++) await sleep(50);
+}
+if (kind === "child" && process.env.TMUX_PANE) {
+	await until(1);
+	route = { type: "session", sessionID: "p2" };
+	await until(2);
+} else {
+	await sleep(1500);
+}
+for (const fn of disposers) fn();
+EOF2
+	tui() {
+		rm -f "$D/log"
+		env -i PATH="$D/fakebin:/usr/bin:/bin" LOG="$D/log" EXT="$CONTRIB/retmux-tui-session.js" "$@" \
+			"$NODE" "$D/tui.mjs" "$kind" >"$D/out" 2>&1 ||
+			{ cat "$D/out"; rm -f "$D/out"; fail "opencode plugin ($kind): node failed"; }
+		rm -f "$D/out"
+	}
+	kind=child
+	tui TMUX_PANE=%99
+	want=$(printf 'set-agent-state -t %%99 -i p1\nset-agent-state -t %%99 -i p2')
+	[ "$(cat "$D/log" 2>/dev/null)" = "$want" ] ||
+		fail "opencode plugin ($kind): log is '$(cat "$D/log" 2>/dev/null)'"
+	for kind in home unloaded; do
+		tui TMUX_PANE=%99
+		[ ! -e "$D/log" ] || fail "opencode plugin ($kind): log is '$(cat "$D/log")'"
+	done
+	kind=child
+	tui
+	[ ! -e "$D/log" ] || fail "opencode plugin: called retmux with no TMUX_PANE"
 fi
 
 AFTER=$(ls -lAR --time-style=full-iso "$REAL_STATE"/*_test* 2>&1)
