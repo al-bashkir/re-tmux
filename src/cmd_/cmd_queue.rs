@@ -532,10 +532,31 @@ pub unsafe fn cmdq_insert_hook_(
     }
 }
 
+/// Let a waiting item go on (adapter for the callers that hold an item pointer).
+///
+/// # Safety
+/// `item` is an item that is in a queue.
 pub unsafe fn cmdq_continue(item: *mut cmdq_item) {
-    unsafe {
-        (*item).flags &= !CMDQ_WAITING;
-    }
+    // SAFETY: as the caller says.
+    cmdq_continue_id(unsafe { cmdq_item_id_of(item) });
+}
+
+/// Let a waiting item go on: the queue takes it from the front at its next run. An item that is
+/// gone is left alone.
+pub fn cmdq_continue_id(id: CmdqItemId) {
+    with_state(|st| {
+        st.cmdq_items
+            .with_mut(id, |item| item.flags &= !CMDQ_WAITING)
+    });
+}
+
+/// The number for the next item that runs. It wraps, as the C `u_int` counter does.
+fn cmdq_next_number() -> u32 {
+    with_state(|st| {
+        let number = st.cmdq_number.get().wrapping_add(1);
+        st.cmdq_number.set(number);
+        number
+    })
 }
 
 /// Remove an item from its queue and free it. The client reference goes first, then the command
@@ -889,7 +910,6 @@ pub unsafe fn cmdq_next(c: *mut client) -> u32 {
 /// items. It gives the number of items that ran.
 pub fn cmdq_next_in(queue: Option<ClientId>) -> u32 {
     let __func__ = "cmdq_next";
-    static mut NUMBER: u32 = 0;
     let mut items = 0;
     let name = QueueName(queue);
 
@@ -934,12 +954,8 @@ pub fn cmdq_next_in(queue: Option<ClientId>) -> u32 {
         }
 
         if !flags & CMDQ_FIRED != 0 {
-            // SAFETY: the counter is used only here, in the one thread of the server.
-            let number = unsafe {
-                NUMBER += 1;
-                NUMBER
-            };
             let time = libc::time(null_mut());
+            let number = cmdq_next_number();
             with_state(|st| {
                 st.cmdq_items.with_mut(item, |item| {
                     item.time = time;
@@ -1215,9 +1231,30 @@ mod tests {
         assert_eq!(cmdq_next_in(None), 0);
         assert!(ran().is_empty());
 
-        // SAFETY: the item is in the queue.
-        unsafe { cmdq_continue(cmdq_item_ptr(waiter)) };
+        cmdq_continue_id(waiter);
         assert_eq!(cmdq_next_in(None), 1);
         assert_eq!(ran(), [5]);
+    }
+
+    /// The number of an item wraps at 2^32, as the C `u_int` counter does (a debug build stops
+    /// on an overflow that is not wrapping).
+    #[test]
+    fn number_of_an_item_wraps() {
+        unsafe fn record_number(item: *mut cmdq_item, _data: *mut c_void) -> cmd_retval {
+            // SAFETY: the queue gives a valid item.
+            let number = unsafe { (*item).number };
+            RAN.with_borrow_mut(|ran| ran.push(number as usize));
+            cmd_retval::CMD_RETURN_NORMAL
+        }
+
+        with_state(|st| st.cmdq_number.set(u32::MAX - 1));
+        for _ in 0..4 {
+            // SAFETY: the callback uses no data.
+            let item = unsafe { cmdq_get_callback1("number", Some(record_number), null_mut()) };
+            // SAFETY: the item is made and not removed.
+            cmdq_append_id(None, unsafe { cmdq_item_id_of(item.as_ptr()) });
+        }
+        assert_eq!(cmdq_next_in(None), 4);
+        assert_eq!(ran(), [u32::MAX as usize, 0, 1, 2]);
     }
 }

@@ -769,6 +769,8 @@ pub struct ServerState {
     /// The command queue of each client, made when the client is made and freed when it is freed.
     /// A borrow lasts for one step: no code that runs while it lasts calls other server code.
     pub cmdq_clients: RefCell<BTreeMap<ClientId, cmdq_list>>,
+    /// The number of the last command queue item that ran. It wraps like the C `u_int` counter.
+    pub cmdq_number: Cell<u32>,
     /// The paste buffers. Use `with_paste` and `with_paste_mut`.
     paste: RefCell<PasteStore>,
     /// The hyperlinks of all screens. Use `with_hyperlinks` and `with_hyperlinks_mut`.
@@ -807,6 +809,7 @@ impl ServerState {
             cmdq_items: CmdqItems::new(),
             cmdq_global: RefCell::new(cmdq_list::new()),
             cmdq_clients: RefCell::new(BTreeMap::new()),
+            cmdq_number: Cell::new(0),
             paste: RefCell::new(PasteStore::new()),
             hyperlinks: RefCell::new(HyperlinkStore::new()),
             #[cfg(feature = "sixel")]
