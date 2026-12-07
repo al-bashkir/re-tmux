@@ -6,9 +6,11 @@
 # (set-agent-state -i). The hook commands are read from the JSON files there, and run as the agent
 # runs them: with `sh -c`, the JSON of the event on stdin, and an environment of its own. Claude
 # Code: a start gives the ID, a subagent (agent_id) does not. Codex: a thread that is not the
-# one of the event (CODEX_THREAD_ID) does not. The pi and omp extension is loaded by node with a
-# fake pi and a fake retmux that only logs its arguments. Needs jq (the extension part needs node
-# too) and /proc (Linux): the agents are scripts named claude and codex, run by their path.
+# one of the event (CODEX_THREAD_ID) does not. gemini: a start gives the ID, stdout stays empty.
+# agy: SessionStart and PreInvocation give the ID, stdout is always {}. The pi and omp extension
+# is loaded by node with a fake pi and a fake retmux that only logs its arguments. Needs jq (the
+# extension part needs node too) and /proc (Linux): the agents are scripts named claude, codex,
+# gemini and agy, run by their path.
 #
 # A hook can only reach the server of this test: its retmux is a wrapper with -S.
 
@@ -32,7 +34,7 @@ mkdir "$D/bin" "$D/fakebin" || exit 1
 : >"$D/conf"
 # The fake agents: with an argument they print a line every 0.1 s (the name of a pane is read at
 # an output, at most once a second), and they run until the file stop exists.
-for a in claude codex; do
+for a in claude codex gemini agy; do
 	cat >"$D/$a" <<'EOF2'
 #!/bin/sh
 while [ ! -e "${0%/*}/stop" ]; do
@@ -53,8 +55,8 @@ export HOME=$D ZDOTDIR=$D XDG_STATE_HOME=$D/state
 cleanup() {
 	: >"$D/stop"
 	stop_server $TMUX
-	cd "$D" && rm -f claude codex stop conf .zshrc .bash_history .zsh_history bin/retmux fakebin/retmux log out harness.mjs \
-		start.json sub.json codex1.json codex2.json codex3.json
+	cd "$D" && rm -f claude codex gemini agy stop conf .zshrc .bash_history .zsh_history bin/retmux fakebin/retmux log out harness.mjs \
+		start.json sub.json codex1.json codex2.json codex3.json gem1.json agy0.json agy1.json agy2.json
 	rmdir bin fakebin state 2>/dev/null
 	cd / && rmdir "$D"
 }
@@ -72,14 +74,16 @@ wait_until() {
 
 session() { $TMUX display -p -t"$1" '#{pane_agent_session}'; }
 
-# hook FILE PANE JSON [VAR=VALUE...]: run the command of FILE as an agent does.
-hook() {
-	f=$1 p=$2 j=$3
-	shift 3
-	cmd=$(jq -r '.hooks.SessionStart[0].hooks[0].command' "$CONTRIB/$f") || return 1
-	[ -n "$cmd" ] || return 1
+# hook_at JQPATH FILE PANE JSON [VAR=VALUE...]: run the command at JQPATH of FILE as an agent does.
+hook_at() {
+	q=$1 f=$2 p=$3 j=$4
+	shift 4
+	cmd=$(jq -r "$q" "$CONTRIB/$f") || return 1
+	[ -n "$cmd" ] && [ "$cmd" != null ] || return 1
 	env -i PATH="$D/bin:/usr/bin:/bin" TMUX_PANE="$p" TMUX="$SOCK,1,0" "$@" sh -c "$cmd" <"$D/$j"
 }
+# hook FILE PANE JSON [VAR=VALUE...]: the same for the SessionStart hook of a Claude Code shape.
+hook() { hook_at '.hooks.SessionStart[0].hooks[0].command' "$@"; }
 
 stop_server $TMUX
 
@@ -87,15 +91,18 @@ $TMUX -f "$D/conf" new -d -x80 -y24 -s main || { cleanup; exit 1; }
 SOCK=$($TMUX display -p '#{socket_path}')
 printf '#!/bin/sh\nexec %s -S %s "$@"\n' "$TEST_TMUX" "$SOCK" >"$D/bin/retmux"
 chmod 755 "$D/bin/retmux" || fail "chmod failed"
-$TMUX neww -d || fail "neww failed"
-$TMUX neww -d || fail "neww failed"
-# %1: Claude, %2: Codex.
+# %1: Claude, %2: Codex, %3: gemini, %4: agy.
+for p in 1 2 3 4; do
+	$TMUX neww -d || fail "neww failed"
+done
 $TMUX send-keys -t%1 "$D/claude say" Enter
 $TMUX send-keys -t%2 "$D/codex say" Enter
-wait_until "pane %1 has state '$($TMUX display -p -t%1 '#{pane_agent_state}')', not 'idle'" \
-	'[ "$($TMUX display -p -t%1 "#{pane_agent_state}")" = idle ]'
-wait_until "pane %2 has state '$($TMUX display -p -t%2 '#{pane_agent_state}')', not 'idle'" \
-	'[ "$($TMUX display -p -t%2 "#{pane_agent_state}")" = idle ]'
+$TMUX send-keys -t%3 "$D/gemini say" Enter
+$TMUX send-keys -t%4 "$D/agy say" Enter
+for p in 1 2 3 4; do
+	wait_until "pane %$p has state '$($TMUX display -p -t%$p '#{pane_agent_state}')', not 'idle'" \
+		'[ "$($TMUX display -p -t%$p "#{pane_agent_state}")" = idle ]'
+done
 
 printf '{"session_id":"sess-1","hook_event_name":"SessionStart","source":"startup"}\n' >"$D/start.json"
 printf '{"session_id":"sub-1","agent_id":"a1","hook_event_name":"SessionStart"}\n' >"$D/sub.json"
@@ -120,6 +127,30 @@ hook codex-hooks.json %2 codex2.json CODEX_THREAD_ID=thr-1 || fail "the Codex ho
 [ "$(session %2)" = thr-1 ] || fail "Codex: a subagent changed the session to '$(session %2)'"
 hook codex-hooks.json %2 codex3.json || fail "the Codex hook failed with no thread"
 [ "$(session %2)" = thr-3 ] || fail "Codex: pane %2 has session '$(session %2)', not 'thr-3'"
+
+# gemini: a start sets the ID, and stdout stays empty (gemini reads it as JSON).
+printf '{"session_id":"gem-1","hook_event_name":"SessionStart","source":"startup"}\n' >"$D/gem1.json"
+out=$(hook gemini-settings.json %3 gem1.json) || fail "the gemini hook failed"
+[ "$(session %3)" = gem-1 ] || fail "gemini: pane %3 has session '$(session %3)', not 'gem-1'"
+[ -z "$out" ] || fail "gemini: the hook printed '$out'"
+
+# agy: SessionStart (a new conversation) and PreInvocation (a resumed one, or after /clear) set
+# the ID; no ID changes nothing. agy reads stdout as JSON: always {}.
+printf '{"conversationId":"agy-1","hookEventName":"SessionStart"}\n' >"$D/agy1.json"
+printf '{"conversationId":"agy-2","hookEventName":"PreInvocation"}\n' >"$D/agy2.json"
+printf '{}\n' >"$D/agy0.json"
+out=$(hook_at '.retmux.SessionStart[0].command' antigravity-hooks.json %4 agy1.json) ||
+	fail "the agy SessionStart hook failed"
+[ "$(session %4)" = agy-1 ] || fail "agy: pane %4 has session '$(session %4)', not 'agy-1'"
+[ "$out" = '{}' ] || fail "agy: SessionStart printed '$out', not '{}'"
+out=$(hook_at '.retmux.PreInvocation[0].command' antigravity-hooks.json %4 agy2.json) ||
+	fail "the agy PreInvocation hook failed"
+[ "$(session %4)" = agy-2 ] || fail "agy: pane %4 has session '$(session %4)', not 'agy-2'"
+[ "$out" = '{}' ] || fail "agy: PreInvocation printed '$out', not '{}'"
+out=$(hook_at '.retmux.PreInvocation[0].command' antigravity-hooks.json %4 agy0.json) ||
+	fail "the agy hook failed with no ID"
+[ "$(session %4)" = agy-2 ] || fail "agy: no ID changed the session to '$(session %4)'"
+[ "$out" = '{}' ] || fail "agy: with no ID it printed '$out', not '{}'"
 
 # The extension: needs node that loads a .ts file.
 if [ -z "$NODE" ]; then

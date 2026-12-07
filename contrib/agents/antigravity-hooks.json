@@ -1,0 +1,18 @@
+{
+  "retmux": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "id=$(jq -r '.conversationId // empty'); [ -z \"$TMUX_PANE\" ] || [ -z \"$id\" ] || retmux set-agent-state -t \"$TMUX_PANE\" -i \"$id\" 2>/dev/null; printf '{}\\n'",
+        "timeout": 10
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "id=$(jq -r '.conversationId // empty'); [ -z \"$TMUX_PANE\" ] || [ -z \"$id\" ] || retmux set-agent-state -t \"$TMUX_PANE\" -i \"$id\" 2>/dev/null; printf '{}\\n'",
+        "timeout": 10
+      }
+    ]
+  }
+}
