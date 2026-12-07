@@ -63,15 +63,14 @@ pub unsafe fn cmd_attach_session(
             return cmd_retval::CMD_RETURN_ERROR;
         }
 
-        let (type_, flags) =
-            if tflag.is_some_and(|tflag| !tflag.trim_start_matches([':', '.']).is_empty()) {
-                (cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty())
-            } else {
-                (
-                    cmd_find_type::CMD_FIND_SESSION,
-                    cmd_find_flags::CMD_FIND_PREFER_UNATTACHED,
-                )
-            };
+        let (type_, flags) = if tflag.is_some_and(|tflag| tflag.contains([':', '.'])) {
+            (cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty())
+        } else {
+            (
+                cmd_find_type::CMD_FIND_SESSION,
+                cmd_find_flags::CMD_FIND_PREFER_UNATTACHED,
+            )
+        };
         if cmd_find_target(&raw mut target, item, tflag, type_, flags) != 0 {
             return cmd_retval::CMD_RETURN_ERROR;
         }
