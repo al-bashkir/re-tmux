@@ -172,14 +172,15 @@ pub unsafe fn parse_window_name(in_: *const u8) -> String {
             }
         }
 
-        let tmp = if *name == b'/' {
-            basename(&cstr_to_str(name)).to_string()
+        // A name that is not valid UTF-8 is not changed here: clean_name gives no name for it.
+        let bytes = CStr::from_ptr(name.cast()).to_bytes();
+        let bytes = if *name == b'/' {
+            basename_bytes(bytes)
         } else {
-            cstr_to_str(name).to_string()
+            bytes
         };
+        let result = clean_name_bytes(bytes, false).unwrap_or_default();
         free(copy as _);
-
-        let tmp = CString::new(tmp).unwrap_or_default();
-        clean_name(tmp.as_ptr().cast(), false).unwrap_or_default()
+        result
     }
 }
