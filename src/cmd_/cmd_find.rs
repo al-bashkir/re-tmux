@@ -102,9 +102,9 @@ fn client_rank(c: ClientId) -> Option<(Option<SessionId>, (time_t, libc::susecon
     })
 }
 
-/// The best client of a session (or of all sessions if the session has no client attached). The
-/// test of the C code is "later than", and this code keeps what it did before: a client with
-/// another activity time than the best so far takes its place.
+/// The best client of a session (or of all sessions if the session has no client attached): the
+/// one with the newest activity time. A client takes the place of the best so far only if it is
+/// later (as `cmd_find_client_better` of tmux 3.8).
 pub fn cmd_find_best_client_id(s: Option<SessionId>) -> Option<ClientId> {
     let s =
         s.filter(|&s| with_state(|st| st.sessions.with_any(s, |s| s.attached)).unwrap_or(0) != 0);
@@ -117,7 +117,7 @@ pub fn cmd_find_best_client_id(s: Option<SessionId>) -> Option<ClientId> {
         if session.is_none() || (s.is_some() && session != s) {
             continue;
         }
-        if best.is_none_or(|(_, than)| time.cmp(&than) != std::cmp::Ordering::Equal) {
+        if best.is_none_or(|(_, than)| time > than) {
             best = Some((c, time));
         }
     }
