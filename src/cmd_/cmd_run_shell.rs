@@ -59,7 +59,7 @@ pub unsafe fn cmd_run_shell_print(job: *mut job, msg: *const u8) {
     unsafe {
         let cdata: *mut cmd_run_shell_data = job_get_data(job) as *mut cmd_run_shell_data;
         let mut wp = null_mut();
-        let mut fs: cmd_find_state = zeroed();
+        let mut fs = cmd_find_state::default();
 
         if (*cdata).wp_id != -1 {
             wp = window_pane_find_by_id((*cdata).wp_id as u32);

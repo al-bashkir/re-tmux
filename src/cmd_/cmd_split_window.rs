@@ -370,7 +370,7 @@ unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
             free_(cp);
         }
 
-        let mut fs: cmd_find_state = zeroed(); // TODO use uninit
+        let mut fs = cmd_find_state::default();
         cmd_find_from_winlink_pane(&raw mut fs, wl, new_wp, cmd_find_flags::empty());
         cmdq_insert_hook!(s, item, &raw mut fs, "after-split-window");
 

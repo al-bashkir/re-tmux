@@ -2307,38 +2307,54 @@ enum cmd_find_type {
     CMD_FIND_SESSION,
 }
 
-#[repr(C)]
+/// The target of a command: a session, a winlink, a window and a pane, by ID. A state is a plain
+/// value. It has no reference to the objects, so an object can go away while a state names it: use
+/// `cmd_find_valid_state` before you trust a state that lived for some time. An ID never repeats,
+/// so a stale state is never valid by accident.
 #[derive(Copy, Clone, Default)]
 struct cmd_find_state {
     flags: cmd_find_flags,
-    current: *mut cmd_find_state,
 
-    s: *mut session,
-    wl: *mut winlink,
-    w: *mut window,
-    wp: *mut window_pane,
+    s: Option<SessionId>,
+    wl: Option<WinlinkId>,
+    w: Option<WindowId>,
+    wp: Option<PaneId>,
     idx: i32,
 }
 
 impl cmd_find_state {
-    /// The session of the state, or null (adapter for old code that reads a pointer).
+    /// The state of no target (idx 0 and no flags: what a zeroed state was).
+    const EMPTY: Self = Self {
+        flags: cmd_find_flags::empty(),
+        s: None,
+        wl: None,
+        w: None,
+        wp: None,
+        idx: 0,
+    };
+
+    /// The pointer of the session of the state, or null if it has none or the session is gone
+    /// (adapter for old code that reads a pointer). It dereferences nothing.
     fn s_ptr(&self) -> *mut session {
-        self.s
+        self.s.map_or(null_mut(), session_ptr_any)
     }
 
-    /// The winlink of the state, or null (adapter for old code that reads a pointer).
+    /// The pointer of the winlink of the state, or null if it has none or the winlink is gone
+    /// (adapter for old code that reads a pointer).
     fn wl_ptr(&self) -> *mut winlink {
-        self.wl
+        self.wl.map_or(null_mut(), winlink_ptr)
     }
 
-    /// The window of the state, or null (adapter for old code that reads a pointer).
+    /// The pointer of the window of the state, or null if it has none or the window is gone
+    /// (adapter for old code that reads a pointer).
     fn w_ptr(&self) -> *mut window {
-        self.w
+        self.w.map_or(null_mut(), window_ptr_any)
     }
 
-    /// The pane of the state, or null (adapter for old code that reads a pointer).
+    /// The pointer of the pane of the state, or null if it has none or the pane is gone (adapter
+    /// for old code that reads a pointer).
     fn wp_ptr(&self) -> *mut window_pane {
-        self.wp
+        self.wp.map_or(null_mut(), pane_ptr_any)
     }
 
     /// Set the session of the state (adapter for old code that has a pointer).
@@ -2346,7 +2362,8 @@ impl cmd_find_state {
     /// # Safety
     /// `s` is null or points to a live or closed session.
     unsafe fn set_s_ptr(&mut self, s: *mut session) {
-        self.s = s;
+        // SAFETY: the caller gives a valid session if it is not null.
+        self.s = (!s.is_null()).then(|| unsafe { session_id_of(s) });
     }
 
     /// Set the winlink of the state (adapter for old code that has a pointer).
@@ -2354,7 +2371,8 @@ impl cmd_find_state {
     /// # Safety
     /// `wl` is null or points to a live winlink.
     unsafe fn set_wl_ptr(&mut self, wl: *mut winlink) {
-        self.wl = wl;
+        // SAFETY: the caller gives a valid winlink if it is not null.
+        self.wl = (!wl.is_null()).then(|| unsafe { winlink_id_of(wl) });
     }
 
     /// Set the window of the state (adapter for old code that has a pointer).
@@ -2362,7 +2380,8 @@ impl cmd_find_state {
     /// # Safety
     /// `w` is null or points to a live or closed window.
     unsafe fn set_w_ptr(&mut self, w: *mut window) {
-        self.w = w;
+        // SAFETY: the caller gives a valid window if it is not null.
+        self.w = (!w.is_null()).then(|| unsafe { window_id_of(w) });
     }
 
     /// Set the pane of the state (adapter for old code that has a pointer).
@@ -2370,7 +2389,8 @@ impl cmd_find_state {
     /// # Safety
     /// `wp` is null or points to a live or closed pane.
     unsafe fn set_wp_ptr(&mut self, wp: *mut window_pane) {
-        self.wp = wp;
+        // SAFETY: the caller gives a valid pane if it is not null.
+        self.wp = (!wp.is_null()).then(|| unsafe { pane_id_of(wp) });
     }
 }
 

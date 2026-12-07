@@ -553,7 +553,7 @@ unsafe fn hooks_monitor_cb(change_ptr: *mut monitor_change, data: *mut c_void) {
         } else {
             cmd_find_copy_state(&raw mut fs, &raw mut (*hm).fs);
         }
-        event_payload_set_target(&mut ep, &raw const fs);
+        event_payload_set_target(&mut ep, &fs);
     }
 
     // SAFETY: the monitor gives C strings or null.

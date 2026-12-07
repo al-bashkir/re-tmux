@@ -56,9 +56,9 @@ unsafe fn cmd_rename_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
         }
 
         let mut ep = event_payload_create();
-        let mut fs: cmd_find_state = zeroed();
+        let mut fs = cmd_find_state::default();
         cmd_find_from_session(&raw mut fs, s, cmd_find_flags::empty());
-        event_payload_set_target(&mut ep, &raw const fs);
+        event_payload_set_target(&mut ep, &fs);
         event_payload_set_session(&mut ep, "session", s);
         event_payload_set_string(&mut ep, "old_name", (*s).name.as_bytes());
         event_payload_set_string(&mut ep, "new_name", newname.as_bytes());

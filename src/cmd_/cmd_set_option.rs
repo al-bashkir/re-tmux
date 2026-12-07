@@ -102,7 +102,7 @@ unsafe fn cmd_set_hook_event_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
         }
 
         let mut ep = event_payload_create();
-        event_payload_set_target(&mut ep, target);
+        event_payload_set_target(&mut ep, &*target);
         let c = cmdq_get_client(item);
         if !c.is_null() {
             event_payload_set_client(&mut ep, "client", c);
@@ -167,7 +167,7 @@ unsafe fn cmd_set_hook_monitor_exec(item: *mut cmdq_item, args: *mut args) -> cm
             free_(cause);
             return cmd_retval::CMD_RETURN_ERROR;
         }
-        let mut fs: cmd_find_state = zeroed();
+        let mut fs = cmd_find_state::default();
         cmd_find_copy_state(&raw mut fs, target);
 
         if args_has(args, 'u') {

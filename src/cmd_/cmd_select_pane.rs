@@ -95,7 +95,7 @@ unsafe fn cmd_select_pane_marked_pane(self_: *mut cmd, item: *mut cmdq_item) -> 
         let mwp = marked_wp();
 
         let mut ep = event_payload_create();
-        let mut fs: cmd_find_state = zeroed();
+        let mut fs = cmd_find_state::default();
         if !mwp.is_null() {
             cmd_find_from_pane(&raw mut fs, mwp, cmd_find_flags::empty());
         } else if !lwp.is_null() {
@@ -103,7 +103,7 @@ unsafe fn cmd_select_pane_marked_pane(self_: *mut cmd, item: *mut cmdq_item) -> 
         } else {
             cmd_find_from_pane(&raw mut fs, wp, cmd_find_flags::empty());
         }
-        event_payload_set_target(&mut ep, &raw const fs);
+        event_payload_set_target(&mut ep, &fs);
         if !mwp.is_null() {
             event_payload_set_pane(&mut ep, "pane", mwp);
             event_payload_set_pane(&mut ep, "new_pane", mwp);

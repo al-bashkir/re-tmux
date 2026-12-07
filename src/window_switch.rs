@@ -536,7 +536,7 @@ unsafe fn window_switch_run_command(data: *mut window_switch_modedata, c: *mut c
             return false;
         };
 
-        let mut fs: cmd_find_state = zeroed();
+        let mut fs = cmd_find_state::default();
         cmd_find_clear_state(&raw mut fs, cmd_find_flags::empty());
         let target = match item.type_ {
             window_switch_type::WINDOW_SWITCH_TYPE_SESSION => {

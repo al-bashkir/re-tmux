@@ -166,11 +166,9 @@ pub fn events_fire(name: &str, mut ep: event_payload) {
     drop(ep);
 }
 
-/// Set the target of a payload from the state that a `cmd_find_from_*` call made (adapter for
-/// the code that finds with a `cmd_find_state`: the state has raw pointers).
+/// Set the target of a payload from the state that a `cmd_find_from_*` call made.
 fn events_set_target_state(ep: &mut event_payload, fs: &cmd_find_state) {
-    // SAFETY: a `cmd_find_from_*` call made the state, so its pointers are valid.
-    unsafe { event_payload_set_target(ep, fs) };
+    event_payload_set_target(ep, fs);
 }
 
 /// Set the target of a payload to a session (adapter for `cmd_find`). A session that is not live

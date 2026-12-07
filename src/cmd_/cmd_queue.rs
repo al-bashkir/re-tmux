@@ -387,7 +387,7 @@ pub unsafe fn cmdq_insert_hook_(
 
         let mut ep = event_payload_create();
         if !current.is_null() {
-            event_payload_set_target(&mut ep, current);
+            event_payload_set_target(&mut ep, &*current);
         }
         event_payload_set_pointer(&mut ep, "_cmdq_item", item.cast());
 
@@ -586,7 +586,7 @@ pub unsafe fn cmdq_fire_command(item: *mut cmdq_item) -> cmd_retval {
         let tc;
         let saved = (*item).client;
         let mut retval;
-        let mut fs: cmd_find_state = zeroed();
+        let mut fs = cmd_find_state::default();
         let mut fsp: *mut cmd_find_state;
         let mut quiet = 0;
         let flags;

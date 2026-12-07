@@ -1506,7 +1506,7 @@ unsafe fn window_tree_command_each(
 ) {
     unsafe {
         let item: NonNull<window_tree_itemdata> = itemdata.cast();
-        let mut fs: cmd_find_state = zeroed();
+        let mut fs = cmd_find_state::default();
 
         if let Some(name) = window_tree_get_target(item, &raw mut fs) {
             let data: NonNull<window_tree_modedata> = modedata.cast();
@@ -1760,7 +1760,7 @@ unsafe fn window_tree_key(
 
         let mut prompt: *mut u8 = null_mut();
 
-        let mut fs: cmd_find_state = zeroed();
+        let mut fs = cmd_find_state::default();
         let fsp = &raw mut (*data).fs;
 
         let tagged: u32;

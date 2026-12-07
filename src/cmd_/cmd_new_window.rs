@@ -168,7 +168,7 @@ unsafe fn cmd_new_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retv
             free_(cp);
         }
 
-        let mut fs: cmd_find_state = zeroed(); //TODO can be uninit
+        let mut fs = cmd_find_state::default();
         cmd_find_from_winlink(&raw mut fs, new_wl, cmd_find_flags::empty());
         cmdq_insert_hook!(s, item, &raw mut fs, "after-new-window");
 

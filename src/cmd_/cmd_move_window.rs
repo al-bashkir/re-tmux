@@ -54,7 +54,7 @@ unsafe fn cmd_move_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
     unsafe {
         let args = cmd_get_args(self_);
         let source = cmdq_get_source(item);
-        let mut target = zeroed();
+        let mut target = cmd_find_state::default();
         let tflag = args_get(args, b't');
         let src = (*source).s_ptr();
         let wl = (*source).wl_ptr();

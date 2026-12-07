@@ -38,7 +38,7 @@ pub unsafe fn cmd_attach_session(
 ) -> cmd_retval {
     unsafe {
         let current: *mut cmd_find_state = cmdq_get_current(item);
-        let mut target: cmd_find_state = zeroed(); // TODO can be uninit
+        let mut target = cmd_find_state::default();
         let c: *mut client = cmdq_get_client(item);
 
         let cwd: *mut u8;

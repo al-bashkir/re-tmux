@@ -214,7 +214,7 @@ unsafe fn window_customize_check_item(
     mut fsp: *mut cmd_find_state,
 ) -> bool {
     unsafe {
-        let mut fs: cmd_find_state = zeroed();
+        let mut fs = cmd_find_state::default();
 
         if fsp.is_null() {
             fsp = &raw mut fs;
@@ -969,7 +969,7 @@ unsafe fn window_customize_build(
     unsafe {
         let data: NonNull<window_customize_modedata> = modedata.cast();
         let data = data.as_ptr();
-        let mut fs: cmd_find_state = zeroed();
+        let mut fs = cmd_find_state::default();
 
         for i in 0..(*data).item_size {
             window_customize_free_item(*(*data).item_list.add(i as usize));
@@ -1228,7 +1228,7 @@ unsafe fn window_customize_draw_option(
         let mut value: *mut u8 = null_mut();
         let mut default_value: *mut u8 = null_mut();
 
-        let mut fs: cmd_find_state = zeroed();
+        let mut fs = cmd_find_state::default();
         let ft;
 
         'out: {
@@ -1599,7 +1599,7 @@ unsafe fn window_customize_draw_environment(
         let s = (*ctx).s;
         let cx = (*s).cx;
         let cy = (*s).cy;
-        let mut fs: cmd_find_state = zeroed();
+        let mut fs = cmd_find_state::default();
 
         if !window_customize_check_item(data, item, &raw mut fs) {
             return;
@@ -2516,7 +2516,7 @@ pub unsafe fn window_customize_set_option(
         let name_ptr = (*item).name;
         let name = cstr_to_str((*item).name);
         let mut space = c!("");
-        let mut fs: cmd_find_state = zeroed();
+        let mut fs = cmd_find_state::default();
 
         if item.is_null() || !window_customize_check_item(data, item, &raw mut fs) {
             return;
@@ -2802,7 +2802,7 @@ pub unsafe fn window_customize_set_environment(
     global: i32,
 ) {
     unsafe {
-        let mut fs: cmd_find_state = zeroed();
+        let mut fs = cmd_find_state::default();
         let mut space = c!("");
 
         if item.is_null() || !window_customize_check_item(data, item, &raw mut fs) {
@@ -3358,7 +3358,7 @@ unsafe fn window_customize_add_current(
     data: *mut window_customize_modedata,
 ) -> bool {
     unsafe {
-        let mut fs: cmd_find_state = zeroed();
+        let mut fs = cmd_find_state::default();
 
         // C reads the name of a line of an empty list (a null pointer); there is nothing to add.
         let name = mode_tree_get_current_name((*data).data);

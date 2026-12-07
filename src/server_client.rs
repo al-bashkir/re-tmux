@@ -405,10 +405,10 @@ unsafe fn server_client_add_target(ep: &mut event_payload, fs: &cmd_find_state) 
 unsafe fn server_client_fire_session_changed(c: *mut client, old: *mut session) {
     unsafe {
         let mut ep = event_payload_create();
-        let mut fs: cmd_find_state = zeroed();
+        let mut fs = cmd_find_state::default();
 
         cmd_find_from_client(&raw mut fs, c, cmd_find_flags::empty());
-        event_payload_set_target(&mut ep, &raw const fs);
+        event_payload_set_target(&mut ep, &fs);
         event_payload_set_client(&mut ep, "client", c);
         if !fs.s_ptr().is_null() {
             event_payload_set_session(&mut ep, "session", fs.s_ptr());
@@ -426,10 +426,10 @@ unsafe fn server_client_fire_session_changed(c: *mut client, old: *mut session) 
 unsafe fn server_client_fire_resized(c: *mut client, old_sx: u32, old_sy: u32) {
     unsafe {
         let mut ep = event_payload_create();
-        let mut fs: cmd_find_state = zeroed();
+        let mut fs = cmd_find_state::default();
 
         cmd_find_from_client(&raw mut fs, c, cmd_find_flags::empty());
-        event_payload_set_target(&mut ep, &raw const fs);
+        event_payload_set_target(&mut ep, &fs);
         event_payload_set_client(&mut ep, "client", c);
         if !fs.s_ptr().is_null() {
             event_payload_set_session(&mut ep, "session", fs.s_ptr());
@@ -1567,7 +1567,7 @@ pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void
         let mut table: *mut key_table;
         let mut first: *mut key_table;
         let wme: *mut window_mode_entry;
-        let mut fs: cmd_find_state = zeroed();
+        let mut fs = cmd_find_state::default();
         let wl: *mut winlink;
         let wp: *mut window_pane;
 

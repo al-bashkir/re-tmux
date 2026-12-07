@@ -99,28 +99,25 @@ pub fn event_payload_set_target_id(
     };
 }
 
-/// Set the target: the payload takes a reference to the session, window and pane of the state
-/// (adapter for the callers that have a `cmd_find_state`).
-pub unsafe fn event_payload_set_target(ep: &mut event_payload, fs: *const cmd_find_state) {
-    // SAFETY: the caller gives a state with valid pointers.
-    unsafe {
-        let state = &*fs;
-        let wl = NonNull::new(state.wl_ptr());
-        // The session and window of the winlink are the target only if the state has none.
-        let s = NonNull::new(state.s_ptr())
-            .or_else(|| wl.and_then(|wl| NonNull::new((*wl.as_ptr()).session)));
-        let idx = wl.map_or(-1, |wl| (*wl.as_ptr()).idx);
-        let w = NonNull::new(state.w_ptr())
-            .or_else(|| wl.and_then(|wl| NonNull::new((*wl.as_ptr()).window)));
-        let wp = NonNull::new(state.wp_ptr());
-        event_payload_set_target_id(
-            ep,
-            idx,
-            s.map(|s| session_id_of(s.as_ptr())),
-            w.map(|w| window_id_of(w.as_ptr())),
-            wp.map(|wp| pane_id_of(wp.as_ptr())),
-        );
-    }
+/// Set the target: the payload takes a reference to the session, window and pane of the state. An
+/// object that is gone is not a target.
+pub fn event_payload_set_target(ep: &mut event_payload, fs: &cmd_find_state) {
+    // The winlink gives the window index, and the session and window if the state has none.
+    let wl = fs.wl.and_then(|wl| {
+        with_state(|st| {
+            st.winlinks.with(wl, |x| {
+                (x.idx, x.session_id, x.window_ref.as_ref().map(Held::id))
+            })
+        })
+    });
+    let s =
+        fs.s.filter(|&s| !session_ptr_any(s).is_null())
+            .or(wl.and_then(|(_, s, _)| s));
+    let w =
+        fs.w.filter(|&w| !window_ptr_any(w).is_null())
+            .or(wl.and_then(|(_, _, w)| w));
+    let wp = fs.wp.filter(|&wp| !pane_ptr_any(wp).is_null());
+    event_payload_set_target_id(ep, wl.map_or(-1, |(idx, _, _)| idx), s, w, wp);
 }
 
 /// Get the target into a state that the caller cleared (its flags are kept). Returns false if

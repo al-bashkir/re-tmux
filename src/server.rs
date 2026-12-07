@@ -30,7 +30,6 @@ pub static mut SERVER_CLIENT_FLAGS: client_flag = client_flag::empty();
 pub static mut SERVER_EXIT: c_int = 0;
 pub static mut SERVER_EV_ACCEPT: event = unsafe { zeroed() };
 pub static mut SERVER_EV_TIDY: event = unsafe { zeroed() };
-pub static mut MARKED_PANE: cmd_find_state = unsafe { zeroed() };
 pub static mut MESSAGE_NEXT: c_uint = 0;
 pub static mut MESSAGE_LOG: message_list = unsafe { zeroed() };
 thread_local! {
@@ -49,54 +48,62 @@ pub fn set_current_time(t: time_t) {
     CURRENT_TIME.set(t);
 }
 
-/// The winlink of the marked pane, or null. The accessors copy a field by value: no reference to
-/// the static is ever made, as `cmd_find` keeps a raw pointer to it.
+/// The marked pane as a find state (a copy). The state is empty if no pane is marked. Its objects
+/// can be gone: `server_check_marked` tells if the state is valid.
+pub fn marked_state() -> cmd_find_state {
+    with_state(|st| st.marked.get())
+}
+
+/// Set the marked pane (a copy of the state).
+pub fn set_marked_state(fs: cmd_find_state) {
+    with_state(|st| st.marked.set(fs));
+}
+
+/// The winlink of the marked pane, or null (adapter for old code that reads a pointer).
 pub fn marked_wl() -> *mut winlink {
-    // SAFETY: the server is single-threaded, and the read copies a pointer by value.
-    let marked = &raw const MARKED_PANE;
-    // SAFETY: the server is single-threaded, and the read copies a pointer by value.
-    unsafe { (*marked).wl_ptr() }
+    marked_state().wl_ptr()
 }
 
-/// Set the winlink of the marked pane (see `marked_wl`).
+/// Set the winlink of the marked pane (adapter for old code that has a pointer).
 pub fn set_marked_wl(wl: *mut winlink) {
-    let marked = &raw mut MARKED_PANE;
-    // SAFETY: the server is single-threaded, and the write stores a pointer by value. The caller
-    // gives a live winlink or null.
-    unsafe { (*marked).set_wl_ptr(wl) };
+    let mut marked = marked_state();
+    // SAFETY: the caller gives a live winlink or null.
+    unsafe { marked.set_wl_ptr(wl) };
+    set_marked_state(marked);
 }
 
-/// The marked pane, or null (see `marked_wl`).
+/// The marked pane, or null (adapter for old code that reads a pointer).
 pub fn marked_wp() -> *mut window_pane {
-    let marked = &raw const MARKED_PANE;
-    // SAFETY: the server is single-threaded, and the read copies a pointer by value.
-    unsafe { (*marked).wp_ptr() }
+    marked_state().wp_ptr()
 }
 
-/// The session of the marked pane, or null (see `marked_wl`).
+/// The session of the marked pane, or null (adapter for old code that reads a pointer).
 pub fn marked_s() -> *mut session {
-    let marked = &raw const MARKED_PANE;
-    // SAFETY: the server is single-threaded, and the read copies a pointer by value.
-    unsafe { (*marked).s_ptr() }
+    marked_state().s_ptr()
 }
 
 pub unsafe fn server_set_marked(s: *mut session, wl: *mut winlink, wp: *mut window_pane) {
+    let mut marked = cmd_find_state {
+        idx: -1,
+        ..cmd_find_state::default()
+    };
+    // SAFETY: the caller gives a live session, winlink and pane, or null.
     unsafe {
-        let marked = &raw mut MARKED_PANE;
-        cmd_find_clear_state(marked, cmd_find_flags::empty());
-        (*marked).set_s_ptr(s);
-        (*marked).set_wl_ptr(wl);
+        marked.set_s_ptr(s);
+        marked.set_wl_ptr(wl);
         if !wl.is_null() {
-            (*marked).set_w_ptr((*wl).window);
+            marked.set_w_ptr((*wl).window);
         }
-        (*marked).set_wp_ptr(wp);
+        marked.set_wp_ptr(wp);
     }
+    set_marked_state(marked);
 }
 
 pub unsafe fn server_clear_marked() {
-    unsafe {
-        cmd_find_clear_state(&raw mut MARKED_PANE, cmd_find_flags::empty());
-    }
+    set_marked_state(cmd_find_state {
+        idx: -1,
+        ..cmd_find_state::default()
+    });
 }
 
 pub unsafe fn server_is_marked(s: *mut session, wl: *mut winlink, wp: *mut window_pane) -> bool {
@@ -115,7 +122,9 @@ pub unsafe fn server_is_marked(s: *mut session, wl: *mut winlink, wp: *mut windo
 }
 
 pub unsafe fn server_check_marked() -> bool {
-    unsafe { cmd_find_valid_state(&raw mut MARKED_PANE) }
+    let marked = marked_state();
+    // SAFETY: `marked` is a valid state value.
+    unsafe { cmd_find_valid_state(&raw const marked) }
 }
 
 pub unsafe fn server_create_socket(flags: client_flag, cause: *mut *mut u8) -> c_int {

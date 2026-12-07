@@ -31,7 +31,7 @@ unsafe fn cmd_switch_client_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
     unsafe {
         let args = cmd_get_args(self_);
         let current = cmdq_get_current(item);
-        let mut target: cmd_find_state = zeroed(); // TODO use uninit
+        let mut target = cmd_find_state::default();
         let tflag = args_get_(args, 't');
         let tc = cmdq_get_target_client(item);
 

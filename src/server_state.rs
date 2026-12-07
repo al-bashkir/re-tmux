@@ -18,7 +18,9 @@ use crate::hyperlinks_::HyperlinkStore;
 use crate::image_::ImageStore;
 use crate::paste::PasteStore;
 use crate::server_acl::{server_acl_flags, server_acl_key};
-use crate::{client, key_table, session, session_group, window, window_pane, winlink};
+use crate::{
+    client, cmd_find_state, key_table, session, session_group, window, window_pane, winlink,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WindowId(pub u32);
@@ -618,6 +620,10 @@ pub struct ServerState {
     pub alerts: RefCell<VecDeque<Held<WindowId>>>,
     /// True while a check of the queued alerts is waiting for the loop.
     pub alerts_fired: Cell<bool>,
+    /// The marked pane, as a find state (empty if no pane is marked). A state is a plain value:
+    /// read it with `marked_state`, write it with `set_marked_state`. Its objects can go away, so
+    /// use `server_check_marked` to know if it is still valid.
+    pub marked: Cell<cmd_find_state>,
     /// The paste buffers. Use `with_paste` and `with_paste_mut`.
     paste: RefCell<PasteStore>,
     /// The hyperlinks of all screens. Use `with_hyperlinks` and `with_hyperlinks_mut`.
@@ -652,6 +658,7 @@ impl ServerState {
             acl: RefCell::new(BTreeMap::new()),
             alerts: RefCell::new(VecDeque::new()),
             alerts_fired: Cell::new(false),
+            marked: Cell::new(cmd_find_state::EMPTY),
             paste: RefCell::new(PasteStore::new()),
             hyperlinks: RefCell::new(HyperlinkStore::new()),
             #[cfg(feature = "sixel")]

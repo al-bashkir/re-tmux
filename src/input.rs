@@ -3338,10 +3338,10 @@ unsafe fn input_fire_command_event(wp: *mut window_pane, name: &str) {
         let tstart = (*wp).cmd_start_time;
         let tend = (*wp).cmd_end_time;
         let mut ep = event_payload_create();
-        let mut fs: cmd_find_state = zeroed();
+        let mut fs = cmd_find_state::default();
 
         cmd_find_from_pane(&raw mut fs, wp, cmd_find_flags::empty());
-        event_payload_set_target(&mut ep, &raw const fs);
+        event_payload_set_target(&mut ep, &fs);
         if !fs.s_ptr().is_null() {
             event_payload_set_session(&mut ep, "session", fs.s_ptr());
         }
