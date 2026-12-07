@@ -11,7 +11,9 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+use std::cell::RefCell;
 use std::io::Read as _;
+use std::rc::Rc;
 
 use crate::*;
 
@@ -25,10 +27,9 @@ mod lalrpop {
 }
 use lalrpop::cmd_parse;
 
-fn yyparse(ps: &mut cmd_parse_state) -> Result<Option<&'static mut cmd_parse_commands>, ()> {
+fn yyparse(ps: &RefCell<cmd_parse_state>) -> Result<cmd_parse_commands, ()> {
     let parser = cmd_parse::LinesParser::new();
 
-    let ps = NonNull::new(ps).unwrap();
     let lexer = lexer::Lexer::new(ps);
 
     match parser.parse(ps, lexer) {
@@ -36,57 +37,35 @@ fn yyparse(ps: &mut cmd_parse_state) -> Result<Option<&'static mut cmd_parse_com
         Err(parse_err) => {
             log_debug!("parsing error {parse_err:?}");
             // C: yacc calls yyerror("syntax error"); the first error wins.
-            unsafe { yyerror_(&mut *ps.as_ptr(), format_args!("syntax error")) };
+            yyerror_(&mut ps.borrow_mut(), format_args!("syntax error"));
             Err(())
         }
     }
 }
 
+/// The value of an %elif (and of the %elif that follow it): whether it is taken and its commands.
 pub struct yystype_elif {
-    flag: i32,
-    commands: &'static mut cmd_parse_commands,
+    flag: bool,
+    commands: cmd_parse_commands,
 }
 
-impl_tailq_entry!(cmd_parse_scope, entry, tailq_entry<cmd_parse_scope>);
-#[repr(C)]
-pub struct cmd_parse_scope {
-    pub flag: bool,
-    // #[entry]
-    pub entry: tailq_entry<cmd_parse_scope>,
+/// An argument of a command.
+pub enum cmd_parse_argument {
+    /// A string (it has no NUL).
+    String(Vec<u8>),
+    /// Commands in { }.
+    Commands(cmd_parse_commands),
+    /// A list that is parsed already (it holds one reference).
+    ParsedCommands(Rc<cmd_list>),
 }
 
-#[repr(i32)]
-pub enum cmd_parse_argument_type {
-    /// string
-    String(*mut u8),
-    /// commands
-    Commands(&'static mut cmd_parse_commands),
-    /// cmdlist
-    ParsedCommands(*mut cmd_list),
-}
-
-impl_tailq_entry!(cmd_parse_argument, entry, tailq_entry<cmd_parse_argument>);
-#[repr(C)]
-pub struct cmd_parse_argument {
-    pub type_: cmd_parse_argument_type,
-
-    // #[entry]
-    pub entry: tailq_entry<cmd_parse_argument>,
-}
-pub type cmd_parse_arguments = tailq_head<cmd_parse_argument>;
-
-impl_tailq_entry!(cmd_parse_command, entry, tailq_entry<cmd_parse_command>);
-#[repr(C)]
 pub struct cmd_parse_command {
     pub line: u32,
-    pub arguments: cmd_parse_arguments,
-
-    // #[entry]
-    pub entry: tailq_entry<cmd_parse_command>,
+    pub arguments: Vec<cmd_parse_argument>,
 }
-pub type cmd_parse_commands = tailq_head<cmd_parse_command>;
+pub type cmd_parse_commands = Vec<cmd_parse_command>;
 
-#[repr(C)]
+#[derive(Default)]
 pub struct cmd_parse_state<'a> {
     pub f: Option<&'a mut std::io::BufReader<std::fs::File>>,
     pub unget_buf: Option<i32>,
@@ -102,11 +81,28 @@ pub struct cmd_parse_state<'a> {
 
     pub error: *mut u8,
 
-    pub scope: Option<&'a mut cmd_parse_scope>,
-    pub stack: tailq_head<cmd_parse_scope>,
+    /// The flag of each %if that is open: the last one is the one that the commands are in.
+    pub scopes: Vec<bool>,
 }
 
-pub unsafe fn cmd_parse_get_error(file: Option<&[u8]>, line: u32, error: &[u8]) -> CString {
+impl cmd_parse_state<'_> {
+    /// True if the commands here are taken: no %if is open, or the one that is open is true.
+    pub fn scope_true(&self) -> bool {
+        self.scopes.last().is_none_or(|flag| *flag)
+    }
+
+    /// True if every %if that is open is true.
+    pub fn scopes_true(&self) -> bool {
+        self.scopes.iter().all(|flag| *flag)
+    }
+
+    /// The line of the input.
+    pub fn line(&self) -> u32 {
+        self.input.map_or(0, |pi| pi.line.get())
+    }
+}
+
+pub fn cmd_parse_get_error(file: Option<&[u8]>, line: u32, error: &[u8]) -> CString {
     match file {
         None => CString::new(error).unwrap(),
         Some(file) => {
@@ -140,190 +136,157 @@ pub fn cmd_parse_print_commands(pi: &cmd_parse_input, cmdlist: &cmd_list) {
     }
 }
 
-pub unsafe fn cmd_parse_free_argument(arg: *mut cmd_parse_argument) {
+/// The text that the grammar needs from the format of an %if or %elif: expand it for the client
+/// and the target of the input, as C does.
+pub fn cmd_parse_expand_format(ps: &RefCell<cmd_parse_state>, fmt: &[u8]) -> Vec<u8> {
+    // The state is not borrowed while the format runs.
+    let Some(pi) = ps.borrow().input else {
+        return Vec::new();
+    };
+    let fmt = CString::new(until_nul(fmt)).unwrap_or_default();
+
+    // SAFETY: the client and the item come from IDs that are looked up now (null if gone). The
+    // format tree is made, used and freed in this block, and the expanded string is a new C string
+    // that is copied and freed.
     unsafe {
-        match &mut (*arg).type_ {
-            cmd_parse_argument_type::String(string) => free_(*string),
-            cmd_parse_argument_type::Commands(commands) => cmd_parse_free_commands(*commands),
-            cmd_parse_argument_type::ParsedCommands(cmdlist) => cmd_list_free(*cmdlist),
-        }
-        free_(arg);
+        let c = pi.c.map_or(null_mut(), client_ptr_any);
+        let item = pi.item.map_or(null_mut(), cmdq_item_ptr);
+
+        let mut fs = MaybeUninit::<cmd_find_state>::uninit();
+        let fsp = if cmd_find_valid_state(&raw const pi.fs) {
+            &pi.fs
+        } else {
+            cmd_find_from_client(fs.as_mut_ptr(), c, cmd_find_flags::empty());
+            &*fs.as_ptr()
+        };
+        let ft = format_create(c, item, FORMAT_NONE, format_flags::FORMAT_NOJOBS);
+        format_defaults(
+            ft,
+            c,
+            NonNull::new(fsp.s_ptr()),
+            NonNull::new(fsp.wl_ptr()),
+            NonNull::new(fsp.wp_ptr()),
+        );
+
+        let value = format_expand(ft, fmt.as_ptr().cast());
+        format_free(ft);
+        let expanded = cstr_bytes(value).unwrap_or_default().to_vec();
+        free_(value);
+        expanded
     }
 }
 
-pub unsafe fn cmd_parse_free_arguments(args: &mut cmd_parse_arguments) {
-    unsafe {
-        for arg in tailq_foreach(args).map(NonNull::as_ptr) {
-            tailq_remove(args, arg);
-            cmd_parse_free_argument(arg);
-        }
+/// Is the expanded format of an %if true? An empty text and "0" are false.
+pub fn cmd_parse_format_true(s: &[u8]) -> bool {
+    let s = until_nul(s);
+    !s.is_empty() && s != b"0"
+}
+
+pub fn cmd_parse_run_parser(ps: &RefCell<cmd_parse_state>) -> Result<cmd_parse_commands, *mut u8> {
+    match yyparse(ps) {
+        Ok(cmds) => Ok(cmds),
+        Err(()) => Err(ps.borrow().error),
     }
 }
 
-pub unsafe fn cmd_parse_free_command(cmd: *mut cmd_parse_command) {
-    unsafe {
-        cmd_parse_free_arguments(&mut (*cmd).arguments);
-        free_(cmd);
-    }
-}
-
-pub fn cmd_parse_new_commands() -> &'static mut cmd_parse_commands {
-    unsafe {
-        let cmds = Box::leak(Box::new(zeroed()));
-        tailq_init(cmds);
-        cmds
-    }
-}
-
-pub unsafe fn cmd_parse_free_commands(cmds: *mut cmd_parse_commands) {
-    unsafe {
-        for cmd in tailq_foreach(cmds).map(NonNull::as_ptr) {
-            tailq_remove(cmds, cmd);
-            cmd_parse_free_command(cmd);
-        }
-        free_(cmds);
-    }
-}
-
-pub unsafe fn cmd_parse_run_parser(
-    ps: &mut cmd_parse_state,
-) -> Result<&'static mut cmd_parse_commands, *mut u8> {
-    unsafe {
-        tailq_init(&mut ps.stack);
-
-        let retval = yyparse(ps);
-        for scope in tailq_foreach(&mut ps.stack).map(NonNull::as_ptr) {
-            tailq_remove(&mut ps.stack, scope);
-            free_(scope);
-        }
-
-        match retval {
-            Ok(Some(cmds)) => Ok(cmds),
-            Ok(None) => Ok(cmd_parse_new_commands()),
-            Err(()) => Err(ps.error),
-        }
-    }
-}
-
-pub unsafe fn cmd_parse_do_file<'a>(
+pub fn cmd_parse_do_file<'a>(
     f: &'a mut std::io::BufReader<std::fs::File>,
     pi: &'a cmd_parse_input<'a>,
-) -> Result<&'static mut cmd_parse_commands, *mut u8> {
-    unsafe {
-        let mut ps: Box<cmd_parse_state> = Box::new(zeroed());
-        ps.input = Some(pi);
-        ps.f = Some(f);
-        cmd_parse_run_parser(&mut ps)
-    }
+) -> Result<cmd_parse_commands, *mut u8> {
+    let ps = RefCell::new(cmd_parse_state {
+        input: Some(pi),
+        f: Some(f),
+        ..Default::default()
+    });
+    cmd_parse_run_parser(&ps)
 }
 
-pub unsafe fn cmd_parse_do_buffer<'a>(
+pub fn cmd_parse_do_buffer<'a>(
     buf: &'a [u8],
     pi: &'a cmd_parse_input<'a>,
-) -> Result<&'static mut cmd_parse_commands, *mut u8> {
-    unsafe {
-        let mut ps: Box<cmd_parse_state> = Box::new(zeroed());
-
-        ps.input = Some(pi);
-        ps.buf = Some(buf);
-        cmd_parse_run_parser(&mut ps)
-    }
+) -> Result<cmd_parse_commands, *mut u8> {
+    let ps = RefCell::new(cmd_parse_state {
+        input: Some(pi),
+        buf: Some(buf),
+        ..Default::default()
+    });
+    cmd_parse_run_parser(&ps)
 }
 
-pub unsafe fn cmd_parse_log_commands(cmds: *mut cmd_parse_commands, prefix: *const u8) {
-    unsafe {
-        for (i, cmd) in tailq_foreach(cmds).map(NonNull::as_ptr).enumerate() {
-            for (j, arg) in tailq_foreach(&raw mut (*cmd).arguments)
-                .map(NonNull::as_ptr)
-                .enumerate()
-            {
-                match &mut (*arg).type_ {
-                    cmd_parse_argument_type::String(string) => {
-                        log_debug!("{} {}:{}: {}", _s(prefix), i, j, _s(*string));
-                    }
-                    cmd_parse_argument_type::Commands(commands) => {
-                        let s = format_nul!("{} {}:{}", _s(prefix), i, j);
-                        cmd_parse_log_commands(*commands, s);
-                        free_(s);
-                    }
-                    cmd_parse_argument_type::ParsedCommands(cmdlist) => {
-                        let s = (**cmdlist).print(0);
-                        log_debug!("{} {}:{}: {}", _s(prefix), i, j, _b(&s));
-                    }
+pub fn cmd_parse_log_commands(cmds: &[cmd_parse_command], prefix: &str) {
+    for (i, cmd) in cmds.iter().enumerate() {
+        for (j, arg) in cmd.arguments.iter().enumerate() {
+            match arg {
+                cmd_parse_argument::String(string) => {
+                    log_debug!("{} {}:{}: {}", prefix, i, j, _b(string));
+                }
+                cmd_parse_argument::Commands(commands) => {
+                    cmd_parse_log_commands(commands, &format!("{prefix} {i}:{j}"));
+                }
+                cmd_parse_argument::ParsedCommands(cmdlist) => {
+                    let s = cmdlist.print(0);
+                    log_debug!("{} {}:{}: {}", prefix, i, j, _b(&s));
                 }
             }
         }
     }
 }
 
-pub unsafe fn cmd_parse_expand_alias<'a>(
-    cmd: *mut cmd_parse_command,
+pub fn cmd_parse_expand_alias<'a>(
+    cmd: &mut cmd_parse_command,
     pi: &'a cmd_parse_input<'a>,
     pr: &mut cmd_parse_result,
 ) -> bool {
-    let __func__ = c!("cmd_parse_expand_alias");
-    unsafe {
-        if pi.has_flags(cmd_parse_input_flags::CMD_PARSE_NOALIAS) {
-            return false;
-        }
-        *pr = Err(null_mut());
-
-        let first = tailq_first(&raw mut (*cmd).arguments);
-        if first.is_null() {
-            *pr = Ok(cmd_list_into_raw(cmd_list_new()));
-            return true;
-        }
-        let cmd_parse_argument_type::String(name) = (*first).type_ else {
-            *pr = Ok(cmd_list_into_raw(cmd_list_new()));
-            return true;
-        };
-
-        let Some(alias) = cmd_get_alias(CStr::from_ptr(name.cast()).to_bytes()) else {
-            return false;
-        };
-        log_debug!(
-            "{}: {} alias {} = {}",
-            _s(__func__),
-            pi.line.get(),
-            _s(name),
-            _b(&alias)
-        );
-
-        let result = cmd_parse_do_buffer(&alias, pi);
-        let cmds = match result {
-            Ok(cmds) => cmds,
-            Err(cause) => {
-                *pr = Err(cause);
-                return true;
-            }
-        };
-
-        let last = tailq_last(cmds);
-        if last.is_null() {
-            *pr = Ok(cmd_list_into_raw(cmd_list_new()));
-            cmd_parse_free_commands(cmds);
-            return true;
-        }
-
-        tailq_remove(&raw mut (*cmd).arguments, first);
-        cmd_parse_free_argument(first);
-
-        for arg in tailq_foreach(&raw mut (*cmd).arguments).map(NonNull::as_ptr) {
-            tailq_remove(&raw mut (*cmd).arguments, arg);
-            tailq_insert_tail(&raw mut (*last).arguments, arg);
-        }
-        cmd_parse_log_commands(cmds, __func__);
-
-        pi.add_flags(cmd_parse_input_flags::CMD_PARSE_NOALIAS);
-        cmd_parse_build_commands(cmds, pi, pr);
-        pi.remove_flags(cmd_parse_input_flags::CMD_PARSE_NOALIAS);
-        cmd_parse_free_commands(cmds);
-        true
+    let __func__ = "cmd_parse_expand_alias";
+    if pi.has_flags(cmd_parse_input_flags::CMD_PARSE_NOALIAS) {
+        return false;
     }
+    *pr = Err(null_mut());
+
+    let Some(cmd_parse_argument::String(name)) = cmd.arguments.first() else {
+        *pr = Ok(cmd_list_into_raw(cmd_list_new()));
+        return true;
+    };
+
+    let Some(alias) = cmd_get_alias(name) else {
+        return false;
+    };
+    log_debug!(
+        "{}: {} alias {} = {}",
+        __func__,
+        pi.line.get(),
+        _b(name),
+        _b(&alias)
+    );
+
+    let result = cmd_parse_do_buffer(&alias, pi);
+    let mut cmds = match result {
+        Ok(cmds) => cmds,
+        Err(cause) => {
+            *pr = Err(cause);
+            return true;
+        }
+    };
+
+    let Some(last) = cmds.last_mut() else {
+        *pr = Ok(cmd_list_into_raw(cmd_list_new()));
+        return true;
+    };
+
+    // The arguments after the name of the alias go to the last command of the alias.
+    last.arguments
+        .extend(std::mem::take(&mut cmd.arguments).into_iter().skip(1));
+    cmd_parse_log_commands(&cmds, __func__);
+
+    pi.add_flags(cmd_parse_input_flags::CMD_PARSE_NOALIAS);
+    // SAFETY: the lists that the build gives are lists of `cmd_list_into_raw`, as it says.
+    unsafe { cmd_parse_build_commands(&mut cmds, pi, pr) };
+    pi.remove_flags(cmd_parse_input_flags::CMD_PARSE_NOALIAS);
+    true
 }
 
 pub unsafe fn cmd_parse_build_command(
-    cmd: *mut cmd_parse_command,
+    cmd: &mut cmd_parse_command,
     pi: &cmd_parse_input,
     pr: &mut cmd_parse_result,
 ) {
@@ -336,23 +299,20 @@ pub unsafe fn cmd_parse_build_command(
         }
 
         'out: {
-            for arg in tailq_foreach(&raw mut (*cmd).arguments).map(NonNull::as_ptr) {
-                match &mut (*arg).type_ {
-                    cmd_parse_argument_type::String(string) => {
-                        values.push(args_value::string(
-                            CStr::from_ptr((*string).cast()).to_bytes(),
-                        ));
+            for arg in &mut cmd.arguments {
+                match arg {
+                    cmd_parse_argument::String(string) => {
+                        values.push(args_value::string(string));
                     }
-                    cmd_parse_argument_type::Commands(commands) => {
+                    cmd_parse_argument::Commands(commands) => {
                         cmd_parse_build_commands(commands, pi, pr);
                         match *pr {
                             Err(_) => break 'out,
                             Ok(cmdlist) => values.push(args_value::commands(cmdlist)),
                         }
                     }
-                    cmd_parse_argument_type::ParsedCommands(cmdlist) => {
-                        cmd_list_ref(*cmdlist);
-                        values.push(args_value::commands(*cmdlist));
+                    cmd_parse_argument::ParsedCommands(cmdlist) => {
+                        values.push(args_value::from_commands(Rc::clone(cmdlist)));
                     }
                 }
             }
@@ -377,7 +337,7 @@ pub unsafe fn cmd_parse_build_command(
 }
 
 pub unsafe fn cmd_parse_build_commands(
-    cmds: &mut cmd_parse_commands,
+    cmds: &mut [cmd_parse_command],
     pi: &cmd_parse_input,
     pr: &mut cmd_parse_result,
 ) {
@@ -388,19 +348,19 @@ pub unsafe fn cmd_parse_build_commands(
         *pr = Err(null_mut());
 
         // Check for an empty list.
-        if tailq_empty(cmds) {
+        if cmds.is_empty() {
             *pr = Ok(cmd_list_into_raw(cmd_list_new()));
             return;
         }
-        cmd_parse_log_commands(cmds, c!("cmd_parse_build_commands"));
+        cmd_parse_log_commands(cmds, "cmd_parse_build_commands");
 
         // Parse each command into a command list. Create a new command list
         // for each line (unless the flag is set) so they get a new group (so
         // the queue knows which ones to remove if a command fails when
         // executed).
         let mut result = cmd_list_new();
-        for cmd in tailq_foreach(cmds).map(NonNull::as_ptr) {
-            if !pi.has_flags(cmd_parse_input_flags::CMD_PARSE_ONEGROUP) && (*cmd).line != line {
+        for cmd in cmds {
+            if !pi.has_flags(cmd_parse_input_flags::CMD_PARSE_ONEGROUP) && cmd.line != line {
                 if let Some(mut current) = current.take() {
                     cmd_parse_print_commands(pi, &current);
                     result.move_from(&mut current);
@@ -408,8 +368,8 @@ pub unsafe fn cmd_parse_build_commands(
                 current = Some(cmd_list_new());
             }
             let current = current.get_or_insert_with(cmd_list_new);
-            line = (*cmd).line;
-            pi.line.set((*cmd).line);
+            line = cmd.line;
+            pi.line.set(cmd.line);
 
             cmd_parse_build_command(cmd, pi, pr);
             match *pr {
@@ -437,10 +397,9 @@ pub unsafe fn cmd_parse_from_file<'a>(
         let input = cmd_parse_input::default();
         let pi = pi.unwrap_or(&input);
 
-        let cmds = cmd_parse_do_file(f, pi)?;
+        let mut cmds = cmd_parse_do_file(f, pi)?;
         let mut pr = Err(null_mut());
-        cmd_parse_build_commands(cmds, pi, &mut pr);
-        cmd_parse_free_commands(cmds);
+        cmd_parse_build_commands(&mut cmds, pi, &mut pr);
         pr
     }
 }
@@ -509,15 +468,14 @@ pub unsafe fn cmd_parse_from_buffer(buf: &[u8], pi: Option<&cmd_parse_input>) ->
             return Ok(cmd_list_into_raw(cmd_list_new()));
         }
 
-        let cmds = match cmd_parse_do_buffer(buf, pi) {
+        let mut cmds = match cmd_parse_do_buffer(buf, pi) {
             Ok(cmds) => cmds,
             Err(cause) => {
                 return Err(cause);
             }
         };
         let mut pr = Err(null_mut());
-        cmd_parse_build_commands(cmds, pi, &mut pr);
-        cmd_parse_free_commands(cmds);
+        cmd_parse_build_commands(&mut cmds, pi, &mut pr);
         pr
     }
 }
@@ -531,75 +489,75 @@ pub unsafe fn cmd_parse_from_arguments(
         let mut input = cmd_parse_input::default();
         let pi = pi.unwrap_or(&mut input);
         let mut pr = Err(null_mut());
-        let cmds = cmd_parse_new_commands();
+        let mut cmds = cmd_parse_commands::new();
 
-        let mut cmd = xcalloc1::<cmd_parse_command>() as *mut cmd_parse_command;
-        (*cmd).line = pi.line.get();
-        tailq_init(&raw mut (*cmd).arguments);
+        let mut cmd = cmd_parse_command {
+            line: pi.line.get(),
+            arguments: Vec::new(),
+        };
 
         for i in 0..count {
-            let mut end = 0;
+            let mut end = false;
+            // SAFETY: the caller gives `count` valid values.
             let value = &*values.add(i as usize);
-            if let ArgsKind::String(string) = value.kind() {
-                let copy = xstrdup(string.as_ptr().cast()).as_ptr();
-                let mut size = strlen(copy);
-                if size != 0 && *copy.add(size - 1) == b';' {
-                    size -= 1;
-                    *copy.add(size) = b'\0' as _;
-                    if size > 0 && *copy.add(size - 1) == b'\\' {
-                        *copy.add(size - 1) = b';' as _;
-                    } else {
-                        end = 1;
+            match value.kind() {
+                ArgsKind::String(string) => {
+                    let mut copy = string.to_bytes().to_vec();
+                    if copy.last() == Some(&b';') {
+                        copy.pop();
+                        if copy.last() == Some(&b'\\') {
+                            if let Some(last) = copy.last_mut() {
+                                *last = b';';
+                            }
+                        } else {
+                            end = true;
+                        }
+                    }
+                    if !end || !copy.is_empty() {
+                        cmd.arguments.push(cmd_parse_argument::String(copy));
                     }
                 }
-                if end == 0 || size != 0 {
-                    let arg = xcalloc1::<cmd_parse_argument>() as *mut cmd_parse_argument;
-                    (*arg).type_ = cmd_parse_argument_type::String(copy);
-                    tailq_insert_tail(&raw mut (*cmd).arguments, arg);
-                } else {
-                    free_(copy);
+                ArgsKind::Commands(cmdlist) => {
+                    cmd.arguments
+                        .push(cmd_parse_argument::ParsedCommands(Rc::clone(cmdlist)));
                 }
-            } else if let ArgsKind::Commands(cmdlist) = value.kind() {
-                let arg = xcalloc1::<cmd_parse_argument>() as *mut cmd_parse_argument;
-                (*arg).type_ = cmd_parse_argument_type::ParsedCommands(cmd_list_to_raw(cmdlist));
-                tailq_insert_tail(&raw mut (*cmd).arguments, arg);
-            } else {
-                fatalx("unknown argument type");
+                ArgsKind::None => fatalx("unknown argument type"),
             }
-            if end != 0 {
-                tailq_insert_tail(cmds, cmd);
-                cmd = xcalloc1::<cmd_parse_command>();
-                (*cmd).line = pi.line.get();
-                tailq_init(&raw mut (*cmd).arguments);
+            if end {
+                cmds.push(std::mem::replace(
+                    &mut cmd,
+                    cmd_parse_command {
+                        line: pi.line.get(),
+                        arguments: Vec::new(),
+                    },
+                ));
             }
         }
-        if !tailq_empty(&raw mut (*cmd).arguments) {
-            tailq_insert_tail(cmds, cmd);
-        } else {
-            free_(cmd);
+        if !cmd.arguments.is_empty() {
+            cmds.push(cmd);
         }
 
-        cmd_parse_build_commands(cmds, pi, &mut pr);
-        cmd_parse_free_commands(cmds);
+        cmd_parse_build_commands(&mut cmds, pi, &mut pr);
         pr
     }
 }
 
 mod lexer {
-    use core::ptr::NonNull;
+    use std::cell::RefCell;
 
-    use crate::{cmd_parse_state, transmute_ptr};
+    use super::cmd_parse_state;
 
-    pub struct Lexer<'a> {
-        ps: NonNull<cmd_parse_state<'a>>,
+    pub struct Lexer<'a, 'p> {
+        ps: &'p RefCell<cmd_parse_state<'a>>,
     }
-    impl<'a> Lexer<'a> {
-        pub fn new(ps: NonNull<cmd_parse_state<'a>>) -> Self {
+    impl<'a, 'p> Lexer<'a, 'p> {
+        pub fn new(ps: &'p RefCell<cmd_parse_state<'a>>) -> Self {
             Lexer { ps }
         }
     }
 
-    #[derive(Copy, Clone, Debug)]
+    /// A token for the grammar.
+    #[derive(Clone, Debug)]
     pub enum Tok {
         Newline,
         Semicolon,
@@ -613,9 +571,9 @@ mod lexer {
         Elif,
         Endif,
 
-        Format(Option<NonNull<u8>>),
-        Token(Option<NonNull<u8>>),
-        Equals(Option<NonNull<u8>>),
+        Format(Vec<u8>),
+        Token(Vec<u8>),
+        Equals(Vec<u8>),
     }
     impl std::fmt::Display for Tok {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -630,19 +588,9 @@ mod lexer {
                 Tok::Else => write!(f, "%else"),
                 Tok::Elif => write!(f, "%elif"),
                 Tok::Endif => write!(f, "%endif"),
-                Tok::Format(non_null) => {
-                    write!(f, "format({})", unsafe {
-                        crate::_s(transmute_ptr(*non_null))
-                    })
-                }
-                Tok::Token(non_null) => write!(f, "token({})", unsafe {
-                    crate::_s(transmute_ptr(*non_null))
-                }),
-                Tok::Equals(non_null) => {
-                    write!(f, "equals({})", unsafe {
-                        crate::_s(transmute_ptr(*non_null))
-                    })
-                }
+                Tok::Format(text) => write!(f, "format({})", crate::_b(text)),
+                Tok::Token(text) => write!(f, "token({})", crate::_b(text)),
+                Tok::Equals(text) => write!(f, "equals({})", crate::_b(text)),
             }
         }
     }
@@ -653,11 +601,81 @@ mod lexer {
         EnvironTooLong,
     }
     type Loc = usize;
-    impl Iterator for Lexer<'_> {
+    impl Iterator for Lexer<'_, '_> {
         type Item = Result<(Loc, Tok, Loc), LexicalError>;
 
         fn next(&mut self) -> Option<Result<(Loc, Tok, Loc), LexicalError>> {
-            unsafe { super::yylex_(&mut *self.ps.as_ptr()).map(|tok| Ok((0, tok, 0))) }
+            // The state is borrowed while the lexer reads one token: the grammar runs its actions
+            // between two calls.
+            let mut ps = self.ps.borrow_mut();
+            // SAFETY: the lexer gives every token it makes to this caller, once.
+            unsafe { super::yylex_(&mut ps).map(|tok| Ok((0, tok.into_tok(), 0))) }
+        }
+    }
+}
+
+/// A token as the lexer makes it: the text of a word is a C string that the lexer allocated, and
+/// the receiver of the token owns it.
+#[derive(Copy, Clone, Debug)]
+enum RawTok {
+    Newline,
+    Semicolon,
+    LeftBrace,
+    RightBrace,
+
+    Error,
+    Hidden,
+    If,
+    Else,
+    Elif,
+    Endif,
+
+    Format(Option<NonNull<u8>>),
+    Token(Option<NonNull<u8>>),
+    Equals(Option<NonNull<u8>>),
+}
+
+impl RawTok {
+    /// Make the token for the grammar: the text is copied and the C string is freed.
+    ///
+    /// # Safety
+    ///
+    /// The token comes from the lexer, and nobody else frees its text or makes a token of it.
+    unsafe fn into_tok(self) -> lexer::Tok {
+        /// Take the bytes of a C string and free it.
+        ///
+        /// # Safety
+        ///
+        /// `text` is null or a C string from the lexer that is not freed yet.
+        unsafe fn take(text: Option<NonNull<u8>>) -> Vec<u8> {
+            let Some(text) = text else {
+                return Vec::new();
+            };
+            // SAFETY: the caller gives a C string that is not freed.
+            unsafe {
+                let bytes = CStr::from_ptr(text.as_ptr().cast()).to_bytes().to_vec();
+                free_(text.as_ptr());
+                bytes
+            }
+        }
+
+        // SAFETY: as the caller says.
+        unsafe {
+            match self {
+                RawTok::Newline => lexer::Tok::Newline,
+                RawTok::Semicolon => lexer::Tok::Semicolon,
+                RawTok::LeftBrace => lexer::Tok::LeftBrace,
+                RawTok::RightBrace => lexer::Tok::RightBrace,
+                RawTok::Error => lexer::Tok::Error,
+                RawTok::Hidden => lexer::Tok::Hidden,
+                RawTok::If => lexer::Tok::If,
+                RawTok::Else => lexer::Tok::Else,
+                RawTok::Elif => lexer::Tok::Elif,
+                RawTok::Endif => lexer::Tok::Endif,
+                RawTok::Format(text) => lexer::Tok::Format(take(text)),
+                RawTok::Token(text) => lexer::Tok::Token(take(text)),
+                RawTok::Equals(text) => lexer::Tok::Equals(take(text)),
+            }
         }
     }
 }
@@ -667,53 +685,50 @@ macro_rules! yyerror {
         crate::cmd_parse::yyerror_(&mut *$ps, format_args!($fmt $(, $args)*))
     };
 }
-unsafe fn yyerror_(ps: &mut cmd_parse_state, args: std::fmt::Arguments) -> i32 {
-    unsafe {
-        if !ps.error.is_null() {
-            return 0;
-        }
-
-        let pi = ps.input.as_mut().unwrap();
-
-        let error = args.to_string();
-
-        ps.error = cmd_parse_get_error(pi.file, pi.line.get(), error.as_bytes())
-            .into_raw()
-            .cast();
-        0
+fn yyerror_(ps: &mut cmd_parse_state, args: std::fmt::Arguments) -> i32 {
+    if !ps.error.is_null() {
+        return 0;
     }
+
+    let error = args.to_string();
+
+    ps.error = cmd_parse_get_error(ps.input.and_then(|pi| pi.file), ps.line(), error.as_bytes())
+        .into_raw()
+        .cast();
+    0
 }
 
 const CMD_PARSE_MAX_ENVIRON_LEN: usize = 16384;
 
-/// Handle `NAME=value` (an assignment token): free `value`; set it in the global environment
-/// if every %if on the scope stack is true and this is not a parse-only run.
-unsafe fn cmd_parse_assignment(
-    ps: &mut cmd_parse_state,
-    value: *mut u8,
+/// Handle `NAME=value` (an assignment token): set it in the global environment if every %if
+/// that is open is true and this is not a parse-only run.
+pub fn cmd_parse_assignment(
+    ps: &RefCell<cmd_parse_state>,
+    value: Vec<u8>,
     flags: environ_flags,
 ) -> Result<(), lexer::LexicalError> {
-    unsafe {
-        let parse_only = ps
-            .input
-            .as_ref()
-            .unwrap()
-            .has_flags(cmd_parse_input_flags::CMD_PARSE_PARSEONLY);
-        let flag = ps.scope.as_ref().is_none_or(|scope| {
-            scope.flag && tailq_foreach(&raw mut ps.stack).all(|s| (*s.as_ptr()).flag)
-        });
+    // The state is not borrowed while the variable is put in the environment.
+    let (parse_only, flag) = {
+        let ps = ps.borrow();
+        (
+            ps.input
+                .is_some_and(|pi| pi.has_flags(cmd_parse_input_flags::CMD_PARSE_PARSEONLY)),
+            ps.scopes_true(),
+        )
+    };
 
-        if libc::strlen(value) > CMD_PARSE_MAX_ENVIRON_LEN {
-            yyerror!(ps, "environment variable is too long");
-            free_(value);
-            return Err(lexer::LexicalError::EnvironTooLong);
-        }
-        if !parse_only && flag {
-            environ_put(GLOBAL_ENVIRON, value, flags);
-        }
-        free_(value);
-        Ok(())
+    let value = until_nul(&value);
+    if value.len() > CMD_PARSE_MAX_ENVIRON_LEN {
+        yyerror!(ps.borrow_mut(), "environment variable is too long");
+        return Err(lexer::LexicalError::EnvironTooLong);
     }
+    if !parse_only && flag {
+        let value = CString::new(value).unwrap_or_default();
+        // SAFETY: `GLOBAL_ENVIRON` is set up before a command is parsed, and the C string lives
+        // until the call returns (the environment copies it).
+        unsafe { environ_put(GLOBAL_ENVIRON, value.as_ptr().cast(), flags) };
+    }
+    Ok(())
 }
 
 fn yylex_is_var(ch: u8, first: bool) -> bool {
@@ -818,7 +833,7 @@ unsafe fn yylex_get_word(ps: &mut cmd_parse_state, mut ch: i32) -> *mut u8 {
     }
 }
 
-use lexer::Tok;
+use RawTok as Tok;
 
 unsafe fn yylex_(ps: &mut cmd_parse_state) -> Option<Tok> {
     unsafe {
@@ -1336,6 +1351,89 @@ unsafe fn yylex_token_escape(ps: &mut cmd_parse_state, buf: &mut Vec<u8>) -> boo
         yylex_append(buf, &m[..mlen as usize]);
 
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The commands as text: the line, the words, and the commands in { } in brackets.
+    fn show(cmds: &[cmd_parse_command]) -> String {
+        let cmds: Vec<String> = cmds
+            .iter()
+            .map(|cmd| {
+                let args: Vec<String> = cmd
+                    .arguments
+                    .iter()
+                    .map(|arg| match arg {
+                        cmd_parse_argument::String(s) => String::from_utf8_lossy(s).into_owned(),
+                        cmd_parse_argument::Commands(c) => format!("[{}]", show(c)),
+                        cmd_parse_argument::ParsedCommands(_) => "<list>".to_string(),
+                    })
+                    .collect();
+                format!("{}:{}", cmd.line, args.join(" "))
+            })
+            .collect();
+        cmds.join(";")
+    }
+
+    fn parse(text: &[u8]) -> String {
+        let pi = cmd_parse_input::default();
+        match cmd_parse_do_buffer(text, &pi) {
+            Ok(cmds) => show(&cmds),
+            Err(error) => {
+                // SAFETY: the parser gives a C string that the caller frees.
+                unsafe {
+                    let text = format!("error: {}", _s(error));
+                    free_(error);
+                    text
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_tree_has_the_words_in_order_and_the_lines() {
+        assert_eq!(parse(b""), "");
+        assert_eq!(parse(b"\n\n"), "");
+        assert_eq!(parse(b"a b c"), "0:a b c");
+        assert_eq!(parse(b"a b;c d\ne"), "0:a b;0:c d;1:e");
+        assert_eq!(
+            parse(b"a b { c d ; e } f\ng { h { i } }"),
+            "0:a b [0:c d;0:e] f;1:g [1:h [1:i]]"
+        );
+        // The line of a command is the line where it ends.
+        assert_eq!(parse(b"a {\n b\n\n c\n}\nd"), "4:a [1:b;3:c];5:d");
+        assert_eq!(parse(b"a ; ; b ;"), "0:a;0:b");
+        assert_eq!(parse(b"a 'b c' \"d e\"f\\ g"), "0:a b c d ef g");
+    }
+
+    #[test]
+    fn the_tree_drops_the_commands_of_a_false_if() {
+        assert_eq!(parse(b"%if 1\na\n%endif"), "1:a");
+        assert_eq!(parse(b"%if 0\na\n%endif\nb"), "3:b");
+        assert_eq!(parse(b"%if 0\na\n%else\nb\n%endif"), "3:b");
+        assert_eq!(
+            parse(b"%if 0\na\n%elif 0\nb\n%elif 1\nc\n%else\nd\n%endif"),
+            "5:c"
+        );
+        assert_eq!(
+            parse(b"%if 1\n%if 0\na\n%else\nb\n%endif\nc\n%endif"),
+            "4:b;6:c"
+        );
+        assert_eq!(parse(b"%if 0 a %else b %endif ; c"), "0:b;0:c");
+        assert_eq!(parse(b"a ; %if 0 b ; c %elif 1 d %endif"), "0:a;0:d");
+        assert_eq!(parse(b"x { %if 0 a %else b %endif }"), "0:x [0:b]");
+    }
+
+    #[test]
+    fn a_parse_error_has_the_text() {
+        assert_eq!(parse(b"a }"), "error: syntax error");
+        assert_eq!(parse(b"a {"), "error: syntax error");
+        assert_eq!(parse(b"%endif"), "error: syntax error");
+        assert_eq!(parse(b"%if 1\na"), "error: syntax error");
+        assert_eq!(parse(b"%if 1\n%else\n%else\n%endif"), "error: syntax error");
     }
 }
 
