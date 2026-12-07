@@ -639,12 +639,63 @@ pub unsafe fn ttyname(fd: i32) -> *mut u8 {
     unsafe { ::libc::ttyname(fd).cast() }
 }
 
+/// The last part of a path, as POSIX `basename` gives it: slashes at the end do not count, "/" and
+/// "//" give "/", an empty path gives ".", and "." and ".." are names. (`Path::file_name` skips
+/// "." and has no name for "/", "" and "..".)
+pub(crate) fn basename_bytes(path: &[u8]) -> &[u8] {
+    if path.is_empty() {
+        return b".";
+    }
+    let Some(end) = path.iter().rposition(|&b| b != b'/') else {
+        return b"/";
+    };
+    let path = &path[..=end];
+    let start = path.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
+    &path[start..]
+}
+
+/// `basename_bytes` of a string. The part is cut at an ASCII slash, so it is valid UTF-8.
 pub(crate) fn basename(path: &str) -> &str {
-    std::path::Path::new(path)
-        .file_name()
-        .expect("TODO properly handle this case with ..")
-        .to_str()
-        .expect("should always be utf8")
+    std::str::from_utf8(basename_bytes(path.as_bytes())).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod basename_tests {
+    use super::{basename, basename_bytes};
+
+    #[test]
+    fn bytes_that_are_not_utf8_stay() {
+        assert_eq!(basename_bytes(b"/usr/\xffbad/"), b"\xffbad");
+    }
+
+    #[test]
+    fn last_part_of_a_path() {
+        assert_eq!(basename("/usr/bin/vim"), "vim");
+        assert_eq!(basename("vim"), "vim");
+        assert_eq!(basename("a/b"), "b");
+        assert_eq!(basename("/usr"), "usr");
+    }
+
+    #[test]
+    fn slashes_at_the_end_do_not_count() {
+        assert_eq!(basename("/usr/bin/"), "bin");
+        assert_eq!(basename("a//b//"), "b");
+    }
+
+    #[test]
+    fn only_slashes_and_nothing() {
+        assert_eq!(basename("/"), "/");
+        assert_eq!(basename("//"), "/");
+        assert_eq!(basename(""), ".");
+    }
+
+    #[test]
+    fn dot_and_dot_dot_are_names() {
+        assert_eq!(basename("/usr/bin/."), ".");
+        assert_eq!(basename("/usr/.."), "..");
+        assert_eq!(basename(".."), "..");
+        assert_eq!(basename("."), ".");
+    }
 }
 
 #[cfg(test)]
