@@ -11,6 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::{cell::OnceCell, collections::BTreeMap};
 
 use crate::*;
@@ -223,30 +225,36 @@ pub struct args_command_state<'a> {
 
 /// The pointer forms of the readers (adapters for the callers that hold `*mut args`).
 pub unsafe fn args_count(args: *const args) -> u32 {
+    // SAFETY: the caller gives a valid `args` pointer.
     unsafe { (*args).count() }
 }
 
 pub unsafe fn args_values(args: *mut args) -> *mut args_value {
+    // SAFETY: the caller gives a valid `args` pointer.
     unsafe { (*args).values.as_mut_ptr() }
 }
 
 pub unsafe fn args_string(args: *mut args, idx: u32) -> *const u8 {
+    // SAFETY: the caller gives a valid `args` pointer.
     unsafe { (*args).string(idx).map_or(null(), |s| s.as_ptr().cast()) }
 }
 
 // a better name for this might be args_count, but that name already exists
 // so it would be confusing to use
 pub unsafe fn args_has_count(args: *mut args, flag: u8) -> i32 {
+    // SAFETY: the caller gives a valid `args` pointer.
     unsafe { (*args).has_count(flag) as i32 }
 }
 
 pub unsafe fn args_has(args: *mut args, flag: char) -> bool {
     debug_assert!(flag.is_ascii());
 
+    // SAFETY: the caller gives a valid `args` pointer.
     unsafe { (*args).has(flag as u8) }
 }
 
 pub unsafe fn args_get(args: *mut args, flag: u8) -> *const u8 {
+    // SAFETY: the caller gives a valid `args` pointer.
     unsafe {
         (*args)
             .flag_values(flag)
@@ -449,6 +457,7 @@ pub fn args_into_raw(args: args) -> *mut args {
 }
 
 unsafe fn args_copy_copy_value(from: &args_value, argc: i32, argv: *mut *mut u8) -> args_value {
+    // SAFETY: the caller gives `argc` valid C strings in `argv`.
     unsafe {
         match from.kind() {
             ArgsKind::None => args_value::default(),
@@ -477,6 +486,7 @@ unsafe fn args_copy_copy_value(from: &args_value, argc: i32, argv: *mut *mut u8)
 /// Copy an arguments set.
 pub unsafe fn args_copy(args: *mut args, argc: i32, argv: *mut *mut u8) -> *mut args {
     let __func__ = "args_copy";
+    // SAFETY: the caller gives a valid `args` and `argc` valid C strings in `argv`.
     unsafe {
         cmd_log_argv!(argc, argv, "{__func__}");
 
@@ -509,6 +519,7 @@ pub unsafe fn args_free(args: *mut args) {
 }
 
 pub unsafe fn args_to_vector(args: *const args, argc: *mut i32, argv: *mut *mut *mut u8) {
+    // SAFETY: the caller gives a valid `args` and valid `argc` and `argv` out pointers.
     unsafe {
         *argc = 0;
         *argv = null_mut();
@@ -520,6 +531,7 @@ pub unsafe fn args_to_vector(args: *const args, argc: *mut i32, argv: *mut *mut 
 }
 
 pub unsafe fn args_from_vector(argc: i32, argv: *const *mut u8) -> Vec<args_value> {
+    // SAFETY: the caller gives `argc` valid C strings in `argv`.
     unsafe {
         (0..argc as usize)
             .map(|i| args_value::string(CStr::from_ptr((*argv.add(i)).cast()).to_bytes()))
@@ -618,6 +630,7 @@ impl args {
 
 /// The text of the arguments as a C string (adapter for `cmd_print`).
 pub unsafe fn args_print(args: *mut args) -> *mut u8 {
+    // SAFETY: the caller gives a valid `args` pointer.
     unsafe { xstrdup_bytes(&(*args).print()).as_ptr() }
 }
 
@@ -658,6 +671,7 @@ pub fn args_escape_bytes(s: &[u8]) -> Vec<u8> {
 
 /// Escape an argument (adapter for the callers that hold C strings).
 pub unsafe fn args_escape(s: *const u8) -> *mut u8 {
+    // SAFETY: the caller gives a valid C string.
     unsafe { xstrdup_bytes(&args_escape_bytes(CStr::from_ptr(s.cast()).to_bytes())).as_ptr() }
 }
 
@@ -668,6 +682,7 @@ pub unsafe fn args_make_commands_now(
     idx: u32,
     expand: bool,
 ) -> *mut cmd_list {
+    // SAFETY: the caller gives a valid command and a valid queue item.
     unsafe {
         let mut error = null_mut();
         let state = args_make_commands_prepare(self_, item, idx, null_mut(), false, expand);
@@ -691,6 +706,7 @@ pub unsafe fn args_make_commands_prepare<'a>(
     expand: bool,
 ) -> *mut args_command_state<'a> {
     let __func__ = "args_make_commands_prepare";
+    // SAFETY: the caller gives a valid command and a valid queue item.
     unsafe {
         let args = cmd_get_args(self_);
         let target = cmdq_get_target(item);
@@ -745,6 +761,7 @@ pub unsafe fn args_make_commands(
     error: *mut *mut u8,
 ) -> *mut cmd_list {
     let __func__ = "args_make_commands";
+    // SAFETY: the caller gives a state from `args_make_commands_prepare` and valid `error`.
     unsafe {
         if !(*state).cmdlist.is_null() {
             if argc == 0 {
@@ -791,6 +808,7 @@ pub unsafe fn args_make_commands(
 )]
 /// Free commands state.
 pub unsafe fn args_make_commands_free(state: *mut args_command_state) {
+    // SAFETY: the caller gives a state from `args_make_commands_prepare`, freed once.
     unsafe {
         if !(*state).cmdlist.is_null() {
             cmd_list_free((*state).cmdlist);
@@ -806,6 +824,7 @@ pub unsafe fn args_make_commands_free(state: *mut args_command_state) {
 
 /// Get prepared command.
 pub unsafe fn args_make_commands_get_command(state: *mut args_command_state) -> *mut u8 {
+    // SAFETY: the caller gives a state from `args_make_commands_prepare`.
     unsafe {
         if !(*state).cmdlist.is_null() {
             let first = cmd_list_first((*state).cmdlist);
@@ -842,6 +861,7 @@ fn args_percent_of(ll: i64, minval: i64, maxval: i64, curval: i64) -> Result<i64
 
 /// Give the number to the caller, or the cause (a C string for the caller to free).
 unsafe fn args_result(result: Result<i64, &'static CStr>, cause: *mut *mut u8) -> i64 {
+    // SAFETY: the caller gives a valid `cause` out pointer.
     unsafe {
         match result {
             Ok(ll) => {
@@ -858,6 +878,7 @@ unsafe fn args_result(result: Result<i64, &'static CStr>, cause: *mut *mut u8) -
 
 /// The text of a format for the target of the item.
 unsafe fn args_expand(item: *mut cmdq_item, text: &[u8]) -> Vec<u8> {
+    // SAFETY: the caller gives a valid queue item; `formatted` is a C string that is freed here.
     unsafe {
         let text = CString::new(text).unwrap_or_default();
         let formatted = format_single_from_target(item, text.as_ptr().cast());
@@ -927,6 +948,7 @@ pub unsafe fn args_strtonum(
     maxval: i64,
     cause: *mut *mut u8,
 ) -> i64 {
+    // SAFETY: the caller gives a valid `args` and a valid `cause` out pointer.
     unsafe { args_result((*args).strtonum(flag, minval, maxval), cause) }
 }
 
@@ -939,6 +961,7 @@ pub unsafe fn args_strtonum_and_expand(
     item: *mut cmdq_item,
     cause: *mut *mut u8,
 ) -> c_longlong {
+    // SAFETY: the caller gives a valid `args`, a valid item and a valid `cause` out pointer.
     unsafe {
         let Some(value) = (*args)
             .flag_values(flag)
@@ -964,6 +987,7 @@ pub unsafe fn args_percentage(
     curval: i64,
     cause: *mut *mut u8,
 ) -> i64 {
+    // SAFETY: the caller gives a valid `args` and a valid `cause` out pointer.
     unsafe { args_result((*args).percentage(flag, minval, maxval, curval), cause) }
 }
 
@@ -975,6 +999,7 @@ pub unsafe fn args_string_percentage(
     curval: i64,
     cause: *mut *mut u8,
 ) -> i64 {
+    // SAFETY: the caller gives a valid C string and a valid `cause` out pointer.
     unsafe {
         let value = CStr::from_ptr(value.cast()).to_bytes();
         args_result(
@@ -994,6 +1019,7 @@ pub unsafe fn args_percentage_and_expand(
     item: *mut cmdq_item,
     cause: *mut *mut u8,
 ) -> i64 {
+    // SAFETY: the caller gives a valid `args`, a valid item and a valid `cause` out pointer.
     unsafe {
         match (*args).percentage_value(flag) {
             Ok(value) => args_percentage_expand_bytes(value, minval, maxval, curval, item, cause),
@@ -1010,6 +1036,7 @@ unsafe fn args_percentage_expand_bytes(
     item: *mut cmdq_item,
     cause: *mut *mut u8,
 ) -> i64 {
+    // SAFETY: the caller gives a valid item and a valid `cause` out pointer.
     unsafe {
         // C reads value[-1] for an empty value; here it is a number like any other (invalid).
         let result = match value {
