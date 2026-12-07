@@ -1,12 +1,17 @@
 #!/bin/sh
 # usage: sh tools/bench-output.sh ROUNDS NAME=BIN...
 # Speed test for the output path: server CPU milliseconds (utime + stime) to
-# show an input in a pane. Seven inputs are made in a temp dir. Six are output
+# show an input in a pane. Eight inputs are made in a temp dir. Six are output
 # of a program in a pane (plain, utf8, colour, sgr, alt, region). The seventh,
 # layout, is a command file for source-file: a window with 8 panes, then 3000
 # cycles of 6 commands that change the layout, resize the window and zoom a
-# pane (about 0.5-1 s of server CPU). Each input runs with no client attached
-# (INPUT) and with one attached client (INPUT+client).
+# pane (about 0.5-1 s of server CPU). The eighth, cmds, is also a command file:
+# a window with 4 panes, then 8000 cycles of 6 commands that do little work (set
+# and unset an option, if-shell with a command list, select the next pane,
+# rename the window, has-session), so the cost of the parser, the queue and
+# the target search shows (about 0.5-1 s of server CPU). Each input runs with
+# no client attached (INPUT) and with one attached client (INPUT+client).
+# The inputs run on tmux 3.8 too, with the same results.
 # The client's terminal is a pane of the tmux binary BENCH_HOST (default: tmux
 # in PATH) on its own socket; its speed changes the result, so compare only
 # runs with the same host. BENCH_HOST= (empty) skips the client inputs.
@@ -61,6 +66,17 @@ awk 'BEGIN {
 		print "resize-pane -Z"
 	}
 }' > "$D/layout"
+awk 'BEGIN {
+	for (i = 0; i < 3; i++) print "split-window -d \"sleep 1000\""
+	for (i = 0; i < 8000; i++) {
+		print "set -g @b 1"
+		print "set -gu @b"
+		print "if -F 1 { set -g @c 1 }"
+		print "select-pane -t :.+"
+		print "rename-window -t :. x"
+		print "has-session"
+	}
+}' > "$D/cmds"
 
 ticks() { sed 's/.*) //' /proc/$1/stat | awk '{print $12 + $13}'; }
 
@@ -83,14 +99,21 @@ bench_one() {
 			sleep 0.05
 		done
 	fi
-	for f in plain utf8 colour sgr alt region layout; do
+	for f in plain utf8 colour sgr alt region layout cmds; do
 		t0=$(ticks $P)
-		if [ $f = layout ]; then
+		if [ $f = layout ] || [ $f = cmds ]; then
 			# The commands act on the current window, the new one.
 			$T new-window "sleep 1000" || exit 1
-			err=$($T source-file "$D/layout" 2>&1)
-			[ -z "$err" ] || { echo "bench-output: layout of $1 failed: $err" >&2; exit 1; }
-			[ "$($T list-panes | wc -l)" -eq 8 ] || { echo "bench-output: layout of $1 has not 8 panes" >&2; exit 1; }
+			err=$($T source-file "$D/$f" 2>&1)
+			[ -z "$err" ] || { echo "bench-output: $f of $1 failed: $err" >&2; exit 1; }
+			if [ $f = layout ]; then
+				[ "$($T list-panes | wc -l)" -eq 8 ] || { echo "bench-output: layout of $1 has not 8 panes" >&2; exit 1; }
+			else
+				# The window name, the active pane (8000 steps in 4 panes), the
+				# option and the number of panes.
+				got=$($T display -p '#{window_name} #{pane_index} #{@c} #{window_panes}')
+				[ "$got" = "x 0 1 4" ] || { echo "bench-output: cmds of $1 gives '$got'" >&2; exit 1; }
+			fi
 		else
 			$T new-window "cat $D/$f; $T wait-for -S w; sleep 1000"
 			$T wait-for w || exit 1
@@ -122,7 +145,7 @@ while [ $i -lt $N ]; do
 	i=$((i + 1))
 done
 nm=$(echo $MODES | wc -w)
-[ "$(wc -l < "$D/results")" -eq $((N * $# * 7 * nm)) ] || { echo "bench-output: missing results" >&2; exit 1; }
+[ "$(wc -l < "$D/results")" -eq $((N * $# * 8 * nm)) ] || { echo "bench-output: missing results" >&2; exit 1; }
 
 # Median per NAME and INPUT (mean of the two middle values for an even count).
 sort -k1,1 -k2,2 -k3,3n "$D/results" | awk '
