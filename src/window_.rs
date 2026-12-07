@@ -2924,13 +2924,7 @@ pub unsafe fn window_pane_set_mode(
         (*wme).kill = !args.is_null() && args_has(args, 'k');
         (*wp).screen = (*wme).screen;
 
-        (*wp).flags |= window_pane_flags::PANE_REDRAW
-            | window_pane_flags::PANE_REDRAWSCROLLBAR
-            | window_pane_flags::PANE_CHANGED;
-        layout_fix_panes(window_id_of((*wp).window), None);
-
-        server_redraw_window_borders((*wp).window);
-        server_status_window((*wp).window);
+        window_pane_mode_redraw(pane_id_of(wp));
         window_fire_pane_mode_changed("pane-mode-entered", wp, p, Some(name), true);
         window_fire_pane_mode_changed("pane-mode-changed", wp, p, Some(name), true);
 
@@ -2938,39 +2932,90 @@ pub unsafe fn window_pane_set_mode(
     }
 }
 
-pub unsafe fn window_pane_reset_mode(wp: *mut window_pane) {
-    let func = "window_pane_reset_mode";
+/// After a mode was set or reset: ask for a redraw of the pane, fix the layout, and redraw the
+/// borders and the status lines that show the pane.
+fn window_pane_mode_redraw(id: PaneId) {
+    let w = with_state(|st| {
+        st.panes.with_mut_any(id, |p| {
+            p.flags |= window_pane_flags::PANE_REDRAW
+                | window_pane_flags::PANE_REDRAWSCROLLBAR
+                | window_pane_flags::PANE_CHANGED;
+            p.window_id
+        })
+    })
+    .flatten();
+    let Some(w) = w else {
+        return;
+    };
+    layout_fix_panes(w, None);
+
+    let w = window_ptr_any(w);
+    // SAFETY: the table gave the pointer of a window that it holds, and the layout code does not
+    // remove windows.
     unsafe {
-        if tailq_empty(&raw mut (*wp).modes) {
+        server_redraw_window_borders(w);
+        server_status_window(w);
+    }
+}
+
+/// Leave the first mode of a pane, and show the next one (or the base screen). A pane that is
+/// marked to be killed with its mode is killed after the events.
+pub fn window_pane_reset_mode_id(id: PaneId) {
+    let func = "window_pane_reset_mode";
+    let wp = pane_ptr_any(id);
+    if wp.is_null() {
+        return;
+    }
+
+    // SAFETY: `wp` is the pointer of a pane that the table holds: it stays valid until the pane
+    // is freed, and no mode function frees it. `modes` is the field of the list of modes: an
+    // entry leaves the list before it is freed, and only the mode functions change the list (the
+    // mode code owns it).
+    let (p, kill, next) = unsafe {
+        let Some(wme) = NonNull::new(tailq_first(&raw mut (*wp).modes)) else {
             return;
-        }
-
-        let wme = tailq_first(&raw mut (*wp).modes);
-        let p = (*(*wme).mode).name;
-        let kill = (*wme).kill;
-        tailq_remove::<_, ()>(&raw mut (*wp).modes, wme);
-        ((*(*wme).mode).free)(NonNull::new(wme).unwrap());
-        free(wme as _);
-
-        let name = if let Some(next) = NonNull::new(tailq_first(&raw mut (*wp).modes)) {
-            log_debug!("{}: next mode is {}", func, (*(*next.as_ptr()).mode).name);
-            (*wp).screen = (*next.as_ptr()).screen;
-            ((*(*next.as_ptr()).mode).resize)(next, (*wp).sx, (*wp).sy);
-            Some((*(*next.as_ptr()).mode).name)
-        } else {
-            (*wp).flags &= !window_pane_flags::PANE_UNSEENCHANGES;
-            log_debug!("{}: no next mode", func);
-            (*wp).screen = &raw mut (*wp).base;
-            None
         };
+        let p = (*(*wme.as_ptr()).mode).name;
+        let kill = (*wme.as_ptr()).kill;
+        tailq_remove::<_, ()>(&raw mut (*wp).modes, wme.as_ptr());
+        ((*(*wme.as_ptr()).mode).free)(wme);
+        free(wme.as_ptr() as _);
+        (p, kill, NonNull::new(tailq_first(&raw mut (*wp).modes)))
+    };
 
-        (*wp).flags |= window_pane_flags::PANE_REDRAW
-            | window_pane_flags::PANE_REDRAWSCROLLBAR
-            | window_pane_flags::PANE_CHANGED;
-        layout_fix_panes(window_id_of((*wp).window), None);
+    let name = if let Some(next) = next {
+        // SAFETY: `next` is the first entry of the list of modes (see above), and its mode is a
+        // mode static.
+        let (screen, mode) = unsafe { ((*next.as_ptr()).screen, (*next.as_ptr()).mode) };
+        // SAFETY: `mode` is a mode static (see above).
+        let name = unsafe { (*mode).name };
+        log_debug!("{}: next mode is {}", func, name);
+        let size = with_state(|st| {
+            st.panes.with_mut_any(id, |p| {
+                p.screen = screen;
+                (p.sx, p.sy)
+            })
+        });
+        if let Some((sx, sy)) = size {
+            // SAFETY: `next` is a valid entry (see above), and `sx` and `sy` are the size of the
+            // pane.
+            unsafe { ((*mode).resize)(next, sx, sy) };
+        }
+        Some(name)
+    } else {
+        log_debug!("{}: no next mode", func);
+        with_state(|st| {
+            st.panes.with_mut_any(id, |p| {
+                p.flags &= !window_pane_flags::PANE_UNSEENCHANGES;
+                p.screen = &raw mut p.base;
+            })
+        });
+        None
+    };
 
-        server_redraw_window_borders((*wp).window);
-        server_status_window((*wp).window);
+    window_pane_mode_redraw(id);
+    // SAFETY: `wp` is valid (see above).
+    unsafe {
         window_fire_pane_mode_changed("pane-mode-exited", wp, Some(p), name, false);
         window_fire_pane_mode_changed("pane-mode-changed", wp, Some(p), name, false);
 
@@ -2978,6 +3023,15 @@ pub unsafe fn window_pane_reset_mode(wp: *mut window_pane) {
             server_kill_pane(wp);
         }
     }
+}
+
+/// Leave the first mode of a pane (adapter for the old callers that have a pointer).
+///
+/// # Safety
+/// `wp` is a live or closed pane.
+pub unsafe fn window_pane_reset_mode(wp: *mut window_pane) {
+    // SAFETY: the caller gives a valid pane.
+    window_pane_reset_mode_id(unsafe { pane_id_of(wp) });
 }
 
 pub unsafe fn window_pane_reset_mode_all(wp: *mut window_pane) {
@@ -3141,75 +3195,140 @@ pub unsafe fn window_pane_prompt_key(
     }
 }
 
-unsafe fn window_pane_copy_paste(wp: *mut window_pane, buf: *mut u8, len: usize) {
-    unsafe {
-        for loop_ in window_panes((*wp).window).map(NonNull::as_ptr) {
-            if loop_ != wp
-                && tailq_empty(&raw mut (*loop_).modes)
-                && (*loop_).fd != -1
-                && !(*loop_).flags.intersects(window_pane_flags::PANE_INPUTOFF)
-                && window_pane_is_visible(loop_)
-                && options_get_number___::<i64>(&*(*loop_).options_ptr(), "synchronize-panes") != 0
-            {
-                log_debug!(
-                    "window_pane_copy_paste: {}",
-                    String::from_utf8_lossy(std::slice::from_raw_parts(buf, len))
-                );
-                bufferevent_write((*loop_).event, buf.cast(), len);
-            }
-        }
+/// Does the option `synchronize-panes` of the pane say that its input goes to the other panes of
+/// its window? False if the pane is gone or has no options.
+fn pane_synchronizes(p: &window_pane) -> bool {
+    p.options
+        .as_ref()
+        .is_some_and(|o| options_get_number___::<i64>(o.get(), "synchronize-panes") != 0)
+}
+
+/// Is a pane seen? Always when its window is not zoomed, else only if it has a cell. False if the
+/// pane or its window is gone.
+fn window_pane_is_visible_id(id: PaneId) -> bool {
+    let Some((has_cell, w)) = with_state(|st| {
+        st.panes
+            .with_any(id, |p| (p.layout_cell.is_some(), p.window_id))
+    }) else {
+        return false;
+    };
+    let Some(zoomed) = w.and_then(|w| {
+        with_state(|st| {
+            st.windows
+                .with_any(w, |win| win.flags.intersects(window_flag::ZOOMED))
+        })
+    }) else {
+        return false;
+    };
+    !zoomed || has_cell
+}
+
+/// The other panes of the window of a pane that get a copy of its input: the panes with no mode,
+/// with a pty that takes input, that are seen and have `synchronize-panes` set, in list order.
+fn synchronized_panes(id: PaneId) -> Vec<PaneId> {
+    let Some(w) = pane_window_id(id) else {
+        return Vec::new();
+    };
+    window_pane_ids_of(w, PaneList::Panes)
+        .into_iter()
+        .filter(|&other| {
+            other != id
+                && with_state(|st| {
+                    st.panes.with_any(other, |p| {
+                        p.modes.tqh_first.is_null()
+                            && p.fd != -1
+                            && !p.flags.intersects(window_pane_flags::PANE_INPUTOFF)
+                    })
+                }) == Some(true)
+                && window_pane_is_visible_id(other)
+                && with_state(|st| st.panes.with_any(other, pane_synchronizes)) == Some(true)
+        })
+        .collect()
+}
+
+/// Write bytes to the pty of a pane. Nothing if the pane is gone.
+fn window_pane_write_id(id: PaneId, buf: &[u8]) {
+    let Some(event) = with_state(|st| st.panes.with_any(id, |p| p.event)) else {
+        return;
+    };
+    // SAFETY: `event` is the field `event` of the pane (the buffer event of its pty: the pty code
+    // sets it before the pane reads, and clears it when the pty closes), and `buf` is valid for
+    // its length.
+    unsafe { bufferevent_write(event, buf.as_ptr().cast(), buf.len()) };
+}
+
+fn window_pane_copy_paste(id: PaneId, buf: &[u8]) {
+    for other in synchronized_panes(id) {
+        log_debug!("window_pane_copy_paste: {}", String::from_utf8_lossy(buf));
+        window_pane_write_id(other, buf);
     }
 }
 
-unsafe fn window_pane_copy_key(wp: *mut window_pane, key: key_code) {
-    unsafe {
-        for loop_ in window_panes((*wp).window).map(NonNull::as_ptr) {
-            if loop_ != wp
-                && tailq_empty(&raw mut (*loop_).modes)
-                && (*loop_).fd != -1
-                && !(*loop_).flags.intersects(window_pane_flags::PANE_INPUTOFF)
-                && window_pane_is_visible(loop_)
-                && options_get_number___::<i64>(&*(*loop_).options_ptr(), "synchronize-panes") != 0
-            {
-                input_key_pane(loop_, key, null_mut());
-            }
+fn window_pane_copy_key(id: PaneId, key: key_code) {
+    for other in synchronized_panes(id) {
+        let wp = pane_ptr_any(other);
+        if wp.is_null() {
+            continue;
         }
+        // SAFETY: the table gave the pointer of a pane that it holds, and no pane is removed
+        // between the lookup and the call.
+        unsafe { input_key_pane(wp, key, null_mut()) };
     }
 }
 
 /// Write pasted data to the pane exactly as it was received.
-pub unsafe fn window_pane_paste(wp: *mut window_pane, key: key_code, buf: *mut u8, len: usize) {
-    unsafe {
-        if !tailq_empty(&raw mut (*wp).modes) {
-            return;
-        }
+pub fn window_pane_paste_id(id: PaneId, key: key_code, buf: &[u8]) {
+    let Some(sync) = with_state(|st| {
+        st.panes.with_any(id, |p| {
+            if !p.modes.tqh_first.is_null()
+                || p.fd == -1
+                || p.flags.intersects(window_pane_flags::PANE_INPUTOFF)
+            {
+                return None;
+            }
+            // A pane with no mode shows its base screen.
+            if KEYC_IS_PASTE(key) && !p.base.mode.intersects(mode_flag::MODE_BRACKETPASTE) {
+                return None;
+            }
+            Some(pane_synchronizes(p))
+        })
+    })
+    .flatten() else {
+        return;
+    };
 
-        if (*wp).fd == -1 || (*wp).flags.intersects(window_pane_flags::PANE_INPUTOFF) {
-            return;
-        }
+    log_debug!("window_pane_paste: {}", String::from_utf8_lossy(buf));
+    window_pane_write_id(id, buf);
 
-        if KEYC_IS_PASTE(key)
-            && !(*(*wp).screen)
-                .mode
-                .intersects(mode_flag::MODE_BRACKETPASTE)
-        {
-            return;
-        }
-
-        log_debug!(
-            "window_pane_paste: {}",
-            String::from_utf8_lossy(std::slice::from_raw_parts(buf, len))
-        );
-        bufferevent_write((*wp).event, buf.cast(), len);
-
-        if options_get_number___::<i64>(&*(*wp).options_ptr(), "synchronize-panes") != 0 {
-            window_pane_copy_paste(wp, buf, len);
-        }
+    if sync {
+        window_pane_copy_paste(id, buf);
     }
 }
 
-pub unsafe fn window_pane_key(
-    wp: *mut window_pane,
+/// Write pasted data to the pane exactly as it was received (adapter for the old callers that have
+/// a pointer).
+///
+/// # Safety
+/// `wp` is a live or closed pane. `buf` is null, or valid for `len` bytes.
+pub unsafe fn window_pane_paste(wp: *mut window_pane, key: key_code, buf: *mut u8, len: usize) {
+    let buf = if buf.is_null() {
+        &[]
+    } else {
+        // SAFETY: the caller gives a buffer of `len` bytes.
+        unsafe { std::slice::from_raw_parts(buf, len) }
+    };
+    // SAFETY: the caller gives a valid pane.
+    window_pane_paste_id(unsafe { pane_id_of(wp) }, key, buf);
+}
+
+/// Send a key to a pane: to its mode, or to its program, and to the other panes if the panes are
+/// synchronized.
+///
+/// # Safety
+/// `c`, `s`, `wl` and `m` are null, or valid for the mode function that gets them (the key
+/// function of the mode of the pane reads them).
+pub unsafe fn window_pane_key_id(
+    id: PaneId,
     c: *mut client,
     s: *mut session,
     wl: *mut winlink,
@@ -3219,41 +3338,73 @@ pub unsafe fn window_pane_key(
     if KEYC_IS_MOUSE(key) && m.is_null() {
         return -1;
     }
-    unsafe {
-        // No mode uses mouse motion events, so drop them here rather than passing them on and
-        // causing a redraw on every movement.
-        if !tailq_empty(&raw mut (*wp).modes)
-            && (key & KEYC_MASK_TYPE) == KEYC_SHIFT_TYPE(key_code_type::KEYC_TYPE_MOUSEMOVE)
-        {
-            return 0;
-        }
+    let Some((wme, no_input, sync)) = with_state(|st| {
+        st.panes.with_any(id, |p| {
+            (
+                NonNull::new(p.modes.tqh_first),
+                p.fd == -1 || p.flags.intersects(window_pane_flags::PANE_INPUTOFF),
+                pane_synchronizes(p),
+            )
+        })
+    }) else {
+        return 0;
+    };
 
-        if let Some(wme) = NonNull::new(tailq_first(&raw mut (*wp).modes))
-            && let Some(key_fn) = (*(*wme.as_ptr()).mode).key
-            && !c.is_null()
-        {
-            key &= !KEYC_MASK_FLAGS;
-            key_fn(wme, c, s, wl, key, m);
-            return 0;
-        }
+    // No mode uses mouse motion events, so drop them here rather than passing them on and
+    // causing a redraw on every movement.
+    if wme.is_some()
+        && (key & KEYC_MASK_TYPE) == KEYC_SHIFT_TYPE(key_code_type::KEYC_TYPE_MOUSEMOVE)
+    {
+        return 0;
+    }
 
-        if (*wp).fd == -1 || (*wp).flags.intersects(window_pane_flags::PANE_INPUTOFF) {
-            return 0;
-        }
+    if let Some(wme) = wme
+        // SAFETY: `wme` is the first entry of the list of modes of the pane, read a moment ago,
+        // and its mode is a mode static. No mode function has run since.
+        && let Some(key_fn) = unsafe { (*(*wme.as_ptr()).mode).key }
+        && !c.is_null()
+    {
+        key &= !KEYC_MASK_FLAGS;
+        // SAFETY: the caller gives valid `c`, `s`, `wl` and `m` for the mode function.
+        unsafe { key_fn(wme, c, s, wl, key, m) };
+        return 0;
+    }
 
-        if input_key_pane(wp, key, m) != 0 {
-            return -1;
-        }
+    if no_input {
+        return 0;
+    }
 
-        if KEYC_IS_MOUSE(key) {
-            return 0;
-        }
-        if options_get_number___::<i64>(&*(*wp).options_ptr(), "synchronize-panes") != 0 {
-            window_pane_copy_key(wp, key);
-        }
+    let wp = pane_ptr_any(id);
+    // SAFETY: the table gave the pointer of a pane that it holds. `m` is null or valid (the
+    // caller). A mouse key has a non-null `m` (checked above).
+    if wp.is_null() || unsafe { input_key_pane(wp, key, m) } != 0 {
+        return -1;
+    }
+
+    if KEYC_IS_MOUSE(key) {
+        return 0;
+    }
+    if sync {
+        window_pane_copy_key(id, key);
     }
 
     0
+}
+
+/// Send a key to a pane (adapter for the old callers that have a pointer).
+///
+/// # Safety
+/// `wp` is a live or closed pane. `c`, `s`, `wl` and `m` as for `window_pane_key_id`.
+pub unsafe fn window_pane_key(
+    wp: *mut window_pane,
+    c: *mut client,
+    s: *mut session,
+    wl: *mut winlink,
+    key: key_code,
+    m: *mut mouse_event,
+) -> i32 {
+    // SAFETY: the caller gives a valid pane and valid `c`, `s`, `wl` and `m`.
+    unsafe { window_pane_key_id(pane_id_of(wp), c, s, wl, key, m) }
 }
 
 pub unsafe fn window_pane_is_visible(wp: *const window_pane) -> bool {
@@ -3284,72 +3435,84 @@ pub unsafe fn window_pane_exited(wp: *mut window_pane) -> bool {
     window_pane_exited_id(unsafe { pane_id_of(wp) })
 }
 
+/// Search the screen of a pane for a text (a glob pattern `*term*`, or a regular expression if
+/// `regex` is set). Return the number of the first line that matches (1 is the first line), or 0
+/// if no line matches or the regular expression is wrong.
+pub fn window_pane_search_id(id: PaneId, term: &CStr, regex: bool, ignore: bool) -> u32 {
+    let mut flags = 0;
+    if ignore {
+        flags |= if regex { REG_ICASE } else { FNM_CASEFOLD };
+    }
+    // The glob has the text as it prints (see `_b`), as the format code always has.
+    let glob =
+        (!regex).then(|| CString::new(format!("*{}*", _b(term.to_bytes()))).unwrap_or_default());
+    // SAFETY: `regex_t` is plain C data, and `regcomp` fills it before it is read.
+    let mut r: regex_t = unsafe { zeroed() };
+    if regex {
+        // SAFETY: `r` is a local `regex_t`, and `term` is a C string.
+        if unsafe { regcomp(&raw mut r, term.as_ptr().cast(), flags | REG_EXTENDED) } != 0 {
+            return 0;
+        }
+    }
+
+    // The scope only reads the base screen of the pane and runs the matching functions of libc:
+    // they call no server code.
+    let found = with_state(|st| {
+        st.panes.with_any(id, |p| {
+            let s = &p.base;
+            (0..s.grid().sy).find(|&i| {
+                let mut line = grid_view_string_cells(s.grid(), 0, i, s.grid().sx);
+                // The line is a C string: it ends at its first NUL byte. As C, the white space at
+                // its end is cut.
+                line.truncate(line.iter().position(|&c| c == 0).unwrap_or(line.len()));
+                let len = line
+                    .iter()
+                    .rposition(|&c| !is_c_space(c))
+                    .map_or(0, |n| n + 1);
+                line.truncate(len);
+                line.push(b'\0');
+                let line = line.as_ptr();
+
+                // SAFETY: `line` is a C string of the vector that lives to the end of this
+                // closure.
+                log_debug!("{}: {}", "window_pane_search", unsafe { _s(line) });
+                match &glob {
+                    // SAFETY: `pattern` and `line` are C strings.
+                    Some(pattern) => unsafe { fnmatch(pattern.as_ptr().cast(), line, flags) == 0 },
+                    // SAFETY: `r` was filled by `regcomp`, and `line` is a C string.
+                    None => unsafe { regexec(&r, line, 0, null_mut(), 0) == 0 },
+                }
+            })
+        })
+    })
+    .flatten();
+
+    if regex {
+        // SAFETY: `r` was filled by a successful `regcomp`, and is not used after this.
+        unsafe { regfree(&raw mut r) };
+    }
+
+    found.map_or(0, |i| i + 1)
+}
+
+/// Search the screen of a pane for a text (adapter for the old callers that have a pointer).
+///
+/// # Safety
+/// `wp` is a live or closed pane. `term` is a C string.
 pub unsafe fn window_pane_search(
     wp: *mut window_pane,
     term: *const u8,
     regex: i32,
     ignore: i32,
 ) -> u32 {
+    // SAFETY: the caller gives a valid pane and a C string.
     unsafe {
-        let s: *mut screen = &raw mut (*wp).base;
-        let mut r: regex_t = zeroed();
-        let mut new: *mut u8 = null_mut();
-        let mut flags = 0;
-
-        if regex == 0 {
-            if ignore != 0 {
-                flags |= FNM_CASEFOLD;
-            }
-            new = format_nul!("*{}*", _s(term));
-        } else {
-            if ignore != 0 {
-                flags |= REG_ICASE;
-            }
-            if regcomp(&raw mut r, term, flags | REG_EXTENDED) != 0 {
-                return 0;
-            }
-        }
-
-        let mut i = 0;
-        let mut found = false;
-        for j in 0..screen_size_y(s) {
-            i = j;
-
-            let mut line = grid_view_string_cells(&*screen_grid(s), 0, i, screen_size_x(s));
-            // The line is a C string: it ends at its first NUL byte. As C, the white space at its
-            // end is cut.
-            line.truncate(line.iter().position(|&c| c == 0).unwrap_or(line.len()));
-            let len = line
-                .iter()
-                .rposition(|&c| !is_c_space(c))
-                .map_or(0, |n| n + 1);
-            line.truncate(len);
-            line.push(b'\0');
-            let line = line.as_ptr();
-
-            log_debug!("{}: {}", "window_pane_search", _s(line));
-            found = if regex == 0 {
-                fnmatch(new, line, flags) == 0
-            } else {
-                regexec(&r, line, 0, null_mut(), 0) == 0
-            };
-
-            if found {
-                break;
-            }
-        }
-
-        if regex == 0 {
-            free(new as _);
-        } else {
-            regfree(&raw mut r);
-        }
-
-        if !found {
-            return 0;
-        }
-
-        i + 1
+        window_pane_search_id(
+            pane_id_of(wp),
+            CStr::from_ptr(term.cast()),
+            regex != 0,
+            ignore != 0,
+        )
     }
 }
 
