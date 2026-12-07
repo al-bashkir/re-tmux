@@ -61,6 +61,33 @@ pub(crate) const KNOWN_NAMES: &[&[u8]] = &[
     b"goose",
     b"crush",
 ];
+/// The value of @agents-ignore when it is not set: the runs of an agent for one prompt, which
+/// print the answer and end (`claude --print` in a shell function), not the interactive agent.
+pub(crate) const DEFAULT_IGNORE: &str = "claude -p, claude --print, codex exec, codex e, \
+codex review, gemini -p, gemini --prompt, agy -p, agy --print, agy --prompt, opencode run, pi -p, \
+pi --print, omp -p, omp --print, cursor-agent -p, cursor-agent --print, qwen -p, qwen --prompt, \
+copilot -p, copilot --prompt, goose run, crush run, aider -m, aider --message, amp -x, \
+amp --execute, droid exec";
+
+/// What the foreground job of a pane runs, as far as agents go.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Found {
+    /// An agent, by its name.
+    Agent(Vec<u8>),
+    /// An agent run that @agents-ignore leaves out: the pane is not an agent pane.
+    Ignored,
+}
+
+impl Found {
+    /// The name of the agent; None for an ignored run.
+    pub fn name(self) -> Option<Vec<u8>> {
+        match self {
+            Found::Agent(name) => Some(name),
+            Found::Ignored => None,
+        }
+    }
+}
+
 /// Most processes that one name check looks at.
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 const JOB_MAX: usize = 32;
@@ -194,6 +221,45 @@ pub fn agent_name(cmdline: &[u8], extra: &[u8]) -> Option<Vec<u8>> {
         .or_else(|| label(&normalize(words.get(1)?), extra))
 }
 
+/// The entries of `ignore` (@agents-ignore, `,` between the entries): the agent name of each
+/// (normalized) and its other words.
+fn ignore_entries(ignore: &[u8]) -> impl Iterator<Item = (Vec<u8>, Vec<&[u8]>)> {
+    ignore.split(|&b| b == b',').filter_map(|entry| {
+        let mut words = entry
+            .split(u8::is_ascii_whitespace)
+            .filter(|word| !word.is_empty());
+        Some((normalize(words.next()?), words.collect()))
+    })
+}
+
+/// Does an entry of `ignore` name the agent `name`?
+fn ignore_names(name: &[u8], ignore: &[u8]) -> bool {
+    ignore_entries(ignore).any(|(agent, _)| agent == name)
+}
+
+/// Is the agent `name` with the command line `cmdline` (NUL between the words) left out: an entry
+/// of `ignore` names it, and each other word of the entry is a word of the command line?
+// shortcut: a word inside one argument (`sh -c "claude -p x"`) is not seen; split the argument of
+// `-c` if such runs must be left out.
+fn ignored(name: &[u8], cmdline: &[u8], ignore: &[u8]) -> bool {
+    ignore_entries(ignore).any(|(agent, words)| {
+        agent == name
+            && words
+                .iter()
+                .all(|word| cmdline.split(|&b| b == 0).any(|arg| arg == *word))
+    })
+}
+
+/// The agent of a command line (see `agent_name`), or `Ignored` when `ignore` leaves it out.
+fn agent_found(cmdline: &[u8], extra: &[u8], ignore: &[u8]) -> Option<Found> {
+    let name = agent_name(cmdline, extra)?;
+    Some(if ignored(&name, cmdline, ignore) {
+        Found::Ignored
+    } else {
+        Found::Agent(name)
+    })
+}
+
 /// The name of the program of a command line, for an agent that has no known name: the base name
 /// of its first word, or "agent" if there is none.
 pub fn command_name(cmdline: &[u8]) -> Vec<u8> {
@@ -245,21 +311,24 @@ fn parse_pids(text: &[u8], cut: bool) -> Vec<i32> {
         .collect()
 }
 
-/// The agent name of the job (process group) `pgrp`. The walk goes down from `roots` (the leader
-/// of the job and the shell of the pane), breadth first, over at most `JOB_MAX` processes. A process
-/// of the job counts by its comm, which needs no read of the command line, and then by its command
+/// The agent of the job (process group) `pgrp`. The walk goes down from `roots` (the leader of the
+/// job and the shell of the pane), breadth first, over at most `JOB_MAX` processes. A process of
+/// the job counts by its comm, which needs no read of the command line, and then by its command
 /// line, unless it is in a state where the read can block (D) or that has no command line. The
 /// children of every process are walked, in the job or not: a job can be a script that starts the
-/// agent, or a pipeline that the shell started.
+/// agent, or a pipeline that the shell started. The first agent found decides: an agent that
+/// `ignore` (@agents-ignore) leaves out gives `Ignored`, so an interactive agent above it in the
+/// tree still counts.
 #[cfg(any(target_os = "linux", test))]
 fn job_agent_name(
     pgrp: i32,
     roots: [i32; 2],
     extra: &[u8],
+    ignore: &[u8],
     mut info: impl FnMut(i32) -> Option<ProcInfo>,
     mut children: impl FnMut(i32) -> Vec<i32>,
     mut cmdline: impl FnMut(i32) -> Option<Vec<u8>>,
-) -> Option<Vec<u8>> {
+) -> Option<Found> {
     let mut queue: VecDeque<i32> = roots.into_iter().filter(|&pid| pid > 0).collect();
     let mut visited = Vec::new();
     while let Some(pid) = queue.pop_front() {
@@ -271,13 +340,22 @@ fn job_agent_name(
         }
         visited.push(pid);
         if let Some(proc) = info(pid).filter(|proc| proc.pgrp == pgrp) {
+            let readable = !matches!(proc.state, b'D' | b'Z' | b'X' | b'x');
             if let Some(name) = label(&normalize(&proc.comm), extra) {
-                return Some(name);
+                // The command line is read only when an entry names this agent.
+                let left_out = readable
+                    && ignore_names(&name, ignore)
+                    && cmdline(pid).is_some_and(|line| ignored(&name, &line, ignore));
+                return Some(if left_out {
+                    Found::Ignored
+                } else {
+                    Found::Agent(name)
+                });
             }
-            if !matches!(proc.state, b'D' | b'Z' | b'X' | b'x')
-                && let Some(name) = cmdline(pid).and_then(|line| agent_name(&line, extra))
+            if readable
+                && let Some(found) = cmdline(pid).and_then(|line| agent_found(&line, extra, ignore))
             {
-                return Some(name);
+                return Some(found);
             }
         }
         queue.extend(children(pid).into_iter().take(JOB_MAX));
@@ -371,15 +449,16 @@ pub fn foreground_pgrp(fd: i32) -> Option<i32> {
     (pgrp > 0).then_some(pgrp)
 }
 
-/// The agent name of the foreground job of the terminal `fd`, whose shell is `shell`. `extra` is
-/// the option @agents-names.
+/// The agent of the foreground job of the terminal `fd`, whose shell is `shell`. `extra` is the
+/// option @agents-names, `ignore` the option @agents-ignore.
 #[cfg(target_os = "linux")]
-pub fn foreground_agent_name(fd: i32, shell: i32, extra: &[u8]) -> Option<Vec<u8>> {
+pub fn foreground_agent(fd: i32, shell: i32, extra: &[u8], ignore: &[u8]) -> Option<Found> {
     let pgrp = foreground_pgrp(fd)?;
     job_agent_name(
         pgrp,
         [pgrp, shell],
         extra,
+        ignore,
         |pid| parse_stat(&read_proc(pid, "stat")?),
         |pid| {
             // shortcut: only the children of the main thread are seen, others need a read of
@@ -398,10 +477,11 @@ pub fn foreground_cmdline(fd: i32) -> Option<Vec<u8>> {
     read_proc(foreground_pgrp(fd)?, "cmdline")
 }
 
-/// The agent name of the foreground job of the terminal `fd` on macOS: the leader of the process
-/// group, then the other processes of the group (at most `JOB_MAX`).
+/// The agent of the foreground job of the terminal `fd` on macOS: the leader of the process group,
+/// then the other processes of the group (at most `JOB_MAX`). The first agent found decides, as on
+/// Linux.
 #[cfg(target_os = "macos")]
-pub fn foreground_agent_name(fd: i32, _shell: i32, extra: &[u8]) -> Option<Vec<u8>> {
+pub fn foreground_agent(fd: i32, _shell: i32, extra: &[u8], ignore: &[u8]) -> Option<Found> {
     let pgrp = foreground_pgrp(fd)?;
     let mut pids = [0 as libc::pid_t; JOB_MAX];
     // SAFETY: pids has the number of bytes that is given; the call writes at most that many.
@@ -422,7 +502,7 @@ pub fn foreground_agent_name(fd: i32, _shell: i32, extra: &[u8]) -> Option<Vec<u
                 .copied()
                 .filter(|&pid| pid > 0 && pid != pgrp),
         )
-        .find_map(|pid| agent_name(&procargs(pid)?, extra))
+        .find_map(|pid| agent_found(&procargs(pid)?, extra, ignore))
 }
 
 /// The command line of the leader of the foreground job of the terminal `fd` on macOS.
@@ -433,8 +513,8 @@ pub fn foreground_cmdline(fd: i32) -> Option<Vec<u8>> {
 
 /// Other systems have no guessed agents.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub fn foreground_agent_name(fd: i32, shell: i32, extra: &[u8]) -> Option<Vec<u8>> {
-    let _ = (fd, shell, extra);
+pub fn foreground_agent(fd: i32, shell: i32, extra: &[u8], ignore: &[u8]) -> Option<Found> {
+    let _ = (fd, shell, extra, ignore);
     None
 }
 
@@ -604,12 +684,24 @@ mod tests {
         pgrp: i32,
         roots: [i32; 2],
     ) -> (Option<Vec<u8>>, usize, usize) {
+        let (got, infos, cmdlines) = walk_ignoring(table, pgrp, roots, b"");
+        (got.and_then(Found::name), infos, cmdlines)
+    }
+
+    /// `walk` with the entries `ignore` of @agents-ignore.
+    fn walk_ignoring(
+        table: &BTreeMap<i32, Fake>,
+        pgrp: i32,
+        roots: [i32; 2],
+        ignore: &[u8],
+    ) -> (Option<Found>, usize, usize) {
         let infos = Cell::new(0);
         let cmdlines = Cell::new(0);
         let got = job_agent_name(
             pgrp,
             roots,
             b"",
+            ignore,
             |p| {
                 infos.set(infos.get() + 1);
                 table.get(&p).map(|f| ProcInfo {
@@ -691,5 +783,90 @@ mod tests {
             (12, fake("agy", 10, &[])),
         ]);
         assert_eq!(walk(&table, 10, [10, 5]).0, some("agy"));
+    }
+
+    const PRINT: &[u8] = b"/bin/sh\0/x/claude\0--print\0hi\0";
+
+    #[test]
+    fn ignored_needs_the_name_and_every_word() {
+        let list = b"claude -p, claude --print";
+        assert!(ignored(b"claude", PRINT, list));
+        assert!(!ignored(b"codex", PRINT, list));
+        assert!(!ignored(b"claude", PRINT, b"claude --print --model"));
+        assert!(ignored(b"claude", PRINT, b"claude"));
+        assert!(!ignored(b"claude", PRINT, b""));
+        assert!(ignored(b"claude", PRINT, b" claude\t--print ,"));
+        assert!(ignored(b"claude", PRINT, b"/usr/bin/claude --print"));
+    }
+
+    #[test]
+    fn ignored_does_not_look_inside_a_word() {
+        assert!(!ignored(b"claude", b"sh\0-c\0claude -p x\0", b"claude -p"));
+        assert!(!ignored(
+            b"opencode",
+            b"opencode\0please run tests\0",
+            b"opencode run"
+        ));
+    }
+
+    #[test]
+    fn the_default_ignores_print_runs_and_not_the_tui() {
+        assert!(ignored(b"claude", PRINT, DEFAULT_IGNORE.as_bytes()));
+        assert!(ignored(
+            b"codex",
+            b"codex\0exec\0fix it\0",
+            DEFAULT_IGNORE.as_bytes()
+        ));
+        assert!(!ignored(b"claude", b"claude\0", DEFAULT_IGNORE.as_bytes()));
+        assert!(!ignored(
+            b"opencode",
+            b"opencode\0-p\0hi\0",
+            DEFAULT_IGNORE.as_bytes()
+        ));
+    }
+
+    /// A shell (5, the job leader) that runs a print run of claude in a subshell, as `x=$(claude
+    /// --print)` does.
+    fn print_job() -> BTreeMap<i32, Fake> {
+        let mut claude = fake("claude", 5, &[]);
+        claude.cmdline = "/bin/sh\0/x/claude\0--print\0";
+        BTreeMap::from([
+            (5, fake("zsh", 5, &[6])),
+            (6, fake("zsh", 5, &[7])),
+            (7, claude),
+        ])
+    }
+
+    #[test]
+    fn job_walk_ignores_a_print_run() {
+        let table = print_job();
+        assert_eq!(
+            walk_ignoring(&table, 5, [5, 5], b"claude --print").0,
+            Some(Found::Ignored)
+        );
+        assert_eq!(
+            walk_ignoring(&table, 5, [5, 5], b"").0,
+            Some(Found::Agent(b"claude".to_vec()))
+        );
+    }
+
+    #[test]
+    fn job_walk_parent_agent_wins() {
+        let mut parent = fake("claude", 10, &[11]);
+        parent.cmdline = "claude\0";
+        let mut child = fake("claude", 10, &[]);
+        child.cmdline = "claude\0-p\0x\0";
+        let table = BTreeMap::from([(10, parent), (11, child)]);
+        assert_eq!(
+            walk_ignoring(&table, 10, [10, 5], b"claude -p").0,
+            Some(Found::Agent(b"claude".to_vec()))
+        );
+    }
+
+    #[test]
+    fn a_comm_match_reads_the_cmdline_only_for_a_named_agent() {
+        let table = BTreeMap::from([(10, fake("claude", 10, &[]))]);
+        assert_eq!(walk_ignoring(&table, 10, [10, 5], b"codex exec").2, 0);
+        assert_eq!(walk_ignoring(&table, 10, [10, 5], b"claude -p").2, 1);
     }
 }

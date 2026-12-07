@@ -264,18 +264,31 @@ const QUIET_MS: u64 = 3000;
 /// How long a name check is good for.
 const CHECK_MS: u64 = 1000;
 
-/// The names that the user adds to the known agent names: the words of the global user option
-/// @agents-names, as it is.
-fn agents_names() -> Vec<u8> {
+/// The value of the global user option `name`, if it is set.
+fn global_user_option(name: &str) -> Option<Vec<u8>> {
     // SAFETY: the global session options are set when the server starts and never freed before it
     // ends.
     let oo = unsafe {
         let global = GLOBAL_S_OPTIONS;
         &*global
     };
-    options_get_user(oo, "@agents-names")
-        .unwrap_or_default()
-        .to_vec()
+    options_get_user(oo, name).map(<[u8]>::to_vec)
+}
+
+/// The options of the agent search: @agents-names (the names that the user adds to the known
+/// agent names) and @agents-ignore (the runs left out; its default when it is not set).
+fn search_options() -> (Vec<u8>, Vec<u8>) {
+    (
+        global_user_option("@agents-names").unwrap_or_default(),
+        global_user_option("@agents-ignore")
+            .unwrap_or_else(|| crate::agent_detect::DEFAULT_IGNORE.as_bytes().to_vec()),
+    )
+}
+
+/// The agent of the foreground job of the pane terminal `fd`, whose shell is `pid`.
+fn pane_agent(fd: i32, pid: i32) -> Option<Found> {
+    let (names, ignore) = search_options();
+    foreground_agent(fd, pid, &names, &ignore)
 }
 
 /// Where the state of an agent comes from.
@@ -1023,7 +1036,7 @@ pub unsafe fn agents_report_session(wp: *mut window_pane, id: &[u8]) -> bool {
     let known = AGENTS.with_borrow(|map| map.contains_key(&pane));
     let name = if known {
         Vec::new()
-    } else if let Some(name) = foreground_agent_name(fd, pid, &agents_names()) {
+    } else if let Some(name) = pane_agent(fd, pid).and_then(Found::name) {
         name
     } else {
         return false;
@@ -1063,11 +1076,20 @@ unsafe fn agents_apply_report(
     // SAFETY: the caller gives a valid pane. get_timer has no requirements.
     let (id, fd, pid, now) = unsafe { (PaneId((*wp).id), (*wp).fd, (*wp).pid, get_timer()) };
     let known = AGENTS.with_borrow(|map| map.contains_key(&id));
-    let name = match app {
-        Some(app) => app.to_vec(),
-        None if known || state.is_none() => Vec::new(),
-        None => foreground_agent_name(fd, pid, &agents_names())
-            .unwrap_or_else(|| command_name(&foreground_cmdline(fd).unwrap_or_default())),
+    let found = if known || state.is_none() {
+        None
+    } else {
+        pane_agent(fd, pid)
+    };
+    // A run that @agents-ignore leaves out does not make an agent pane, also from its hooks.
+    if found == Some(Found::Ignored) {
+        return;
+    }
+    let name = match (app, found) {
+        (Some(app), _) => app.to_vec(),
+        (None, Some(Found::Agent(name))) => name,
+        (None, _) if known || state.is_none() => Vec::new(),
+        (None, _) => command_name(&foreground_cmdline(fd).unwrap_or_default()),
     };
     // SAFETY: the caller gives a valid pane.
     let seen = state.is_some() && unsafe { pane_seen(wp) };
@@ -1108,7 +1130,7 @@ unsafe fn agents_pane_event(ep: &event_payload, event: PaneEvent) {
                 // SAFETY: the payload keeps a reference to the pane.
                 unsafe { (*wp).agent_checked = now };
             }
-            let name = due.then(|| foreground_agent_name(fd, pid, &agents_names()));
+            let name = due.then(|| pane_agent(fd, pid).and_then(Found::name));
             agents_update(|map| apply_output(map, id, name, now));
         }
         PaneEvent::Bell => {
@@ -1203,7 +1225,7 @@ unsafe extern "C-unwind" fn agents_timer_cb(_fd: i32, _events: i16, _arg: *mut c
             .collect()
     });
 
-    let names = agents_names();
+    let (names, ignore) = search_options();
     let mut infos = BTreeMap::new();
     for (id, source, has_session) in ids {
         // SAFETY: find gives a live pane, and the pane stays valid in this callback.
@@ -1216,7 +1238,7 @@ unsafe extern "C-unwind" fn agents_timer_cb(_fd: i32, _events: i16, _arg: *mut c
             }
             let guessed = source == Source::Guessed;
             let name = if guessed {
-                foreground_agent_name((*wp).fd, (*wp).pid, &names)
+                foreground_agent((*wp).fd, (*wp).pid, &names, &ignore).and_then(Found::name)
             } else {
                 None
             };
