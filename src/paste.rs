@@ -235,16 +235,6 @@ pub unsafe fn paste_buffer_data_(pb: NonNull<paste_buffer>, size: &mut usize) ->
     }
 }
 
-/// The buffer after `pb` from the newest to the oldest, the newest for null.
-///
-/// # Safety
-/// `pb` is null or a valid buffer of the store.
-pub unsafe fn paste_walk(pb: *mut paste_buffer) -> *mut paste_buffer {
-    // SAFETY: as the caller says.
-    let after = unsafe { pb.as_ref() }.map(|pb| pb.order);
-    with_paste(|store| buffer_ptr(store.walk(after)))
-}
-
 pub fn paste_is_empty() -> bool {
     with_paste(PasteStore::is_empty)
 }

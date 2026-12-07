@@ -16,6 +16,7 @@
 //! commands and the modes. Each `sort_get_*` function collects the objects, builds a small key
 //! for each one, and sorts the keys; only the key builders read the core structures.
 use std::cmp::Ordering;
+use std::rc::Rc;
 
 use crate::*;
 
@@ -65,14 +66,14 @@ fn cmp_time(a: &timeval, b: &timeval) -> Ordering {
     (a.tv_sec, a.tv_usec).cmp(&(b.tv_sec, b.tv_usec))
 }
 
-/// Sort a list of keys with their objects, then return the objects. `SORT_END` keeps the list as
-/// it is, `SORT_ORDER` only reverses it if asked, and any other order is sorted by `cmp` (reversed
-/// if asked). The sort is stable.
-fn sort_qsort<K, T>(
-    mut l: Vec<(K, *mut T)>,
+/// Sort a list of keys with their objects (IDs), then return the objects. `SORT_END` keeps the
+/// list as it is, `SORT_ORDER` only reverses it if asked, and any other order is sorted by `cmp`
+/// (reversed if asked). The sort is stable.
+fn sort_qsort<K, I>(
+    mut l: Vec<(K, I)>,
     sort_crit: &sort_criteria,
     cmp: impl Fn(sort_order, &K, &K) -> Ordering,
-) -> Vec<*mut T> {
+) -> Vec<I> {
     match sort_crit.order {
         SORT_END => (),
         SORT_ORDER => {
@@ -238,44 +239,200 @@ fn sort_key_binding_cmp(
     .then_with(|| a.key.cmp(&b.key))
 }
 
-/// The key of a winlink. `wl` and its window must be valid.
-unsafe fn winlink_key_of<'a>(wl: *mut winlink) -> (winlink_key<'a>, *mut winlink) {
-    // SAFETY: wl is valid, and so is its window and the name of that.
-    unsafe {
-        let w = (*wl).window;
-        let key = winlink_key {
-            idx: (*wl).idx,
-            name: (*w).name_bytes(),
-            creation: (*w).creation_time,
-            activity: (*w).activity_time,
-            sx: (*w).sx,
-            sy: (*w).sy,
-        };
-        (key, wl)
+// A sort copies the values that its keys read out of the tables (a snapshot of each object), and
+// builds the keys from the copies: no table is borrowed while the sort runs, and the objects are
+// found again by ID.
+
+/// The values of a winlink that its key reads.
+struct winlink_snap {
+    idx: i32,
+    name: Vec<u8>,
+    creation: timeval,
+    activity: timeval,
+    sx: u32,
+    sy: u32,
+}
+
+impl winlink_snap {
+    /// The values of a winlink, or none if it has no window.
+    fn of(wl: WinlinkId) -> Option<Self> {
+        let idx = winlink_idx(wl)?;
+        let w = winlink_window(wl)?;
+        with_state(|st| {
+            st.windows.with_any(w, |w| Self {
+                idx,
+                name: w.name_bytes().to_vec(),
+                creation: w.creation_time,
+                activity: w.activity_time,
+                sx: w.sx,
+                sy: w.sy,
+            })
+        })
+    }
+
+    fn key(&self) -> winlink_key<'_> {
+        winlink_key {
+            idx: self.idx,
+            name: &self.name,
+            creation: self.creation,
+            activity: self.activity,
+            sx: self.sx,
+            sy: self.sy,
+        }
     }
 }
 
-/// The key of a pane. `wp`, its window and its screen must be valid.
-unsafe fn pane_key_of<'a>(wp: *mut window_pane) -> (pane_key<'a>, *mut window_pane) {
-    let mut index = 0;
-    let mut zindex = 0;
-    // SAFETY: wp is valid; the index stays 0 if it is not in the window.
-    unsafe { window_pane_index(wp, &raw mut index) };
-    // SAFETY: as above.
-    unsafe { window_pane_zindex(wp, &raw mut zindex) };
-    // SAFETY: as above; the title of the screen lives as long as the screen.
-    let key = unsafe {
+/// The values of a pane that its key reads.
+struct pane_snap {
+    id: u32,
+    active_point: u32,
+    index: u32,
+    zindex: u32,
+    sx: u32,
+    sy: u32,
+    title: Vec<u8>,
+}
+
+impl pane_snap {
+    /// The values of a pane, or none if the pane is gone. The numbers are those of the window
+    /// that has the pane (0 if it is in none).
+    fn of(wp: PaneId) -> Option<Self> {
+        let (index, _) = window_pane_index_id(wp);
+        let (zindex, _) = window_pane_zindex_id(wp);
+        with_state(|st| {
+            st.panes.with_any(wp, |p| Self {
+                id: p.id,
+                active_point: p.active_point,
+                index,
+                zindex,
+                sx: p.sx,
+                sy: p.sy,
+                // SAFETY: the screen of a pane is its own screen or the screen of a mode of it,
+                // valid while the pane is.
+                title: unsafe { (*p.screen).title() }.to_vec(),
+            })
+        })
+    }
+
+    fn key(&self) -> pane_key<'_> {
         pane_key {
-            id: (*wp).id,
-            active_point: (*wp).active_point,
-            index,
-            zindex,
-            sx: (*wp).sx,
-            sy: (*wp).sy,
-            title: (*(*wp).screen).title(),
+            id: self.id,
+            active_point: self.active_point,
+            index: self.index,
+            zindex: self.zindex,
+            sx: self.sx,
+            sy: self.sy,
+            title: &self.title,
         }
-    };
-    (key, wp)
+    }
+}
+
+/// The values of a session that its key reads.
+struct session_snap {
+    id: u32,
+    name: Vec<u8>,
+    creation: timeval,
+    activity: timeval,
+}
+
+impl session_snap {
+    /// The values of a live session, or none.
+    fn of(s: SessionId) -> Option<Self> {
+        with_state(|st| {
+            st.sessions.with(s, |s| Self {
+                id: s.id,
+                name: s.name.as_bytes().to_vec(),
+                creation: s.creation_time,
+                activity: s.activity_time,
+            })
+        })
+    }
+
+    fn key(&self) -> session_key<'_> {
+        session_key {
+            id: self.id,
+            name: &self.name,
+            creation: self.creation,
+            activity: self.activity,
+        }
+    }
+}
+
+/// The values of a client that its key reads.
+struct client_snap {
+    name: Option<Vec<u8>>,
+    sx: u32,
+    sy: u32,
+    creation: timeval,
+    activity: timeval,
+}
+
+impl client_snap {
+    /// The values of a live client that is attached, or none.
+    fn of_attached(c: ClientId) -> Option<Self> {
+        with_state(|st| {
+            st.clients.with(c, |c| {
+                if c.flags.intersects(CLIENT_UNATTACHEDFLAGS)
+                    || !c.flags.intersects(client_flag::ATTACHED)
+                {
+                    return None;
+                }
+                Some(Self {
+                    // SAFETY: the name of a client is null or a C string that lives as long as the
+                    // client.
+                    name: unsafe { cstr_bytes(c.name) }.map(<[u8]>::to_vec),
+                    sx: c.tty.sx,
+                    sy: c.tty.sy,
+                    creation: c.creation_time,
+                    activity: c.activity_time,
+                })
+            })
+        })
+        .flatten()
+    }
+
+    fn key(&self) -> client_key<'_> {
+        client_key {
+            name: self.name.as_deref(),
+            sx: self.sx,
+            sy: self.sy,
+            creation: self.creation,
+            activity: self.activity,
+        }
+    }
+}
+
+/// The values of a paste buffer that its key reads.
+struct buffer_snap {
+    name: String,
+    order: u32,
+    size: usize,
+}
+
+impl buffer_snap {
+    fn key(&self) -> buffer_key<'_> {
+        buffer_key {
+            name: self.name.as_bytes(),
+            order: self.order,
+            size: self.size,
+        }
+    }
+}
+
+/// The values of a key binding that its key reads (the name of the table is shared by the
+/// bindings of the table).
+struct key_binding_snap {
+    key: key_code,
+    table: Rc<[u8]>,
+}
+
+impl key_binding_snap {
+    fn key(&self) -> key_binding_key<'_> {
+        key_binding_key {
+            key: self.key,
+            table: &self.table,
+        }
+    }
 }
 
 /// Go to the next sort order of the list.
@@ -351,15 +508,31 @@ pub unsafe fn sort_criteria_from_args_checked(
 }
 
 /// Would swapping two windows of the window tree look different? Swapping indexes does not change
-/// the position of a window if the tree is not sorted by index.
+/// the position of a window if the tree is not sorted by index. A winlink that is gone, or that has
+/// no window, does not change the tree.
+pub fn sort_would_window_tree_swap_ids(
+    sort_crit: &sort_criteria,
+    wla: WinlinkId,
+    wlb: WinlinkId,
+) -> bool {
+    let (Some(a), Some(b)) = (winlink_snap::of(wla), winlink_snap::of(wlb)) else {
+        return false;
+    };
+    would_swap(sort_crit.order, &a.key(), &b.key())
+}
+
+/// `sort_would_window_tree_swap_ids` for two winlink pointers (adapter for the window tree).
+///
+/// # Safety
+/// `wla` and `wlb` are valid winlinks.
 pub unsafe fn sort_would_window_tree_swap(
     sort_crit: &sort_criteria,
     wla: *mut winlink,
     wlb: *mut winlink,
 ) -> bool {
-    // SAFETY: wla and wlb are valid winlinks.
-    let (a, b) = unsafe { (winlink_key_of(wla).0, winlink_key_of(wlb).0) };
-    would_swap(sort_crit.order, &a, &b)
+    // SAFETY: the caller gives valid winlinks.
+    let (a, b) = unsafe { (winlink_id_of(wla), winlink_id_of(wlb)) };
+    sort_would_window_tree_swap_ids(sort_crit, a, b)
 }
 
 /// The test of `sort_would_window_tree_swap` for two keys.
@@ -367,140 +540,217 @@ fn would_swap(order: sort_order, a: &winlink_key<'_>, b: &winlink_key<'_>) -> bo
     order != SORT_INDEX && sort_winlink_cmp(order, a, b) != Ordering::Equal
 }
 
-/// The buffers, sorted.
-pub unsafe fn sort_get_buffers(sort_crit: &sort_criteria) -> Vec<*mut paste_buffer> {
-    let mut l = Vec::new();
-    let mut pb = null_mut();
-    // SAFETY: paste_walk gives valid buffers; the keys only live until the sort is done.
-    unsafe {
-        while {
-            pb = paste_walk(pb);
-            !pb.is_null()
-        } {
-            let key = buffer_key {
-                name: (*pb).name.as_bytes(),
-                order: (*pb).order,
-                size: (*pb).data.len(),
+/// The names of the buffers, sorted.
+pub fn sort_get_buffer_names(sort_crit: &sort_criteria) -> Vec<String> {
+    let l = with_paste(|store| {
+        let mut l = Vec::new();
+        let mut after = None;
+        while let Some(pb) = store.walk(after) {
+            after = Some(pb.order);
+            let snap = buffer_snap {
+                name: pb.name.clone(),
+                order: pb.order,
+                size: pb.data.len(),
             };
-            l.push((key, pb));
+            l.push((snap, pb.name.clone()));
         }
-    }
-    sort_qsort(l, sort_crit, sort_buffer_cmp)
+        l
+    });
+    sort_qsort(l, sort_crit, |o, a, b| {
+        sort_buffer_cmp(o, &a.key(), &b.key())
+    })
 }
 
-/// The clients, sorted.
+/// The buffers, sorted (adapter for the commands and the modes that use buffer pointers).
+///
+/// # Safety
+/// The buffers are valid until one is deleted or replaced.
+pub unsafe fn sort_get_buffers(sort_crit: &sort_criteria) -> Vec<*mut paste_buffer> {
+    sort_get_buffer_names(sort_crit)
+        .iter()
+        .map(|name| paste_get_name(Some(name)))
+        .collect()
+}
+
+/// The IDs of the attached clients, sorted.
+pub fn sort_get_client_ids(sort_crit: &sort_criteria) -> Vec<ClientId> {
+    let l = all_client_ids()
+        .filter_map(|c| client_snap::of_attached(c).map(|snap| (snap, c)))
+        .collect();
+    sort_qsort(l, sort_crit, |o, a, b| {
+        sort_client_cmp(o, &a.key(), &b.key())
+    })
+}
+
+/// The clients, sorted (adapter for the commands and the modes that use client pointers).
+///
+/// # Safety
+/// The clients are valid until one is freed.
 pub unsafe fn sort_get_clients(sort_crit: &sort_criteria) -> Vec<*mut client> {
-    // SAFETY: the clients are valid and so are their names; the keys only live until the sort is
-    // done.
-    let l = unsafe {
-        all_clients()
-            .map(NonNull::as_ptr)
-            .filter(|&c| {
-                !(*c).flags.intersects(CLIENT_UNATTACHEDFLAGS)
-                    && (*c).flags.intersects(client_flag::ATTACHED)
-            })
-            .map(|c| {
-                let key = client_key {
-                    name: cstr_bytes((*c).name),
-                    sx: (*c).tty.sx,
-                    sy: (*c).tty.sy,
-                    creation: (*c).creation_time,
-                    activity: (*c).activity_time,
-                };
-                (key, c)
-            })
-            .collect()
-    };
-    sort_qsort(l, sort_crit, sort_client_cmp)
+    sort_get_client_ids(sort_crit)
+        .into_iter()
+        .map(client_ptr_any)
+        .collect()
 }
 
-/// The key of a session. `s` must be valid.
-unsafe fn session_key_of<'a>(s: *mut session) -> (session_key<'a>, *mut session) {
-    // SAFETY: s is valid; the key only lives until the sort is done.
-    let key = unsafe {
-        session_key {
-            id: (*s).id,
-            name: (*s).name.as_bytes(),
-            creation: (*s).creation_time,
-            activity: (*s).activity_time,
-        }
-    };
-    (key, s)
+/// The IDs of the sessions, sorted.
+pub fn sort_get_session_ids(sort_crit: &sort_criteria) -> Vec<SessionId> {
+    let l = all_session_ids()
+        .filter_map(|s| session_snap::of(s).map(|snap| (snap, s)))
+        .collect();
+    sort_qsort(l, sort_crit, |o, a, b| {
+        sort_session_cmp(o, &a.key(), &b.key())
+    })
 }
 
-/// The sessions, sorted.
+/// The sessions, sorted (adapter for the commands and the modes that use session pointers).
+///
+/// # Safety
+/// The sessions are valid until one is destroyed.
 pub unsafe fn sort_get_sessions(sort_crit: &sort_criteria) -> Vec<*mut session> {
-    // SAFETY: the live sessions are valid.
-    let l = unsafe { all_sessions().map(|s| session_key_of(s.as_ptr())).collect() };
-    sort_qsort(l, sort_crit, sort_session_cmp)
+    sort_get_session_ids(sort_crit)
+        .into_iter()
+        .map(session_ptr)
+        .collect()
 }
 
-/// The panes of a window, sorted.
+/// The IDs of the panes of a window, sorted.
+pub fn sort_get_pane_ids_window(w: WindowId, sort_crit: &sort_criteria) -> Vec<PaneId> {
+    let l = window_pane_ids_of(w, PaneList::Panes)
+        .into_iter()
+        .filter_map(|wp| pane_snap::of(wp).map(|snap| (snap, wp)))
+        .collect();
+    sort_qsort(l, sort_crit, |o, a, b| sort_pane_cmp(o, &a.key(), &b.key()))
+}
+
+/// The panes of a window, sorted (adapter for the modes, the formats and list-panes).
+///
+/// # Safety
+/// `w` is a valid window, and its panes are valid until one is destroyed.
 pub unsafe fn sort_get_panes_window(
     w: *mut window,
     sort_crit: &sort_criteria,
 ) -> Vec<*mut window_pane> {
-    // SAFETY: w and its panes are valid.
-    let l = unsafe { window_panes(w).map(|wp| pane_key_of(wp.as_ptr())).collect() };
-    sort_qsort(l, sort_crit, sort_pane_cmp)
+    // SAFETY: the caller gives a valid window.
+    let w = unsafe { window_id_of(w) };
+    sort_get_pane_ids_window(w, sort_crit)
+        .into_iter()
+        .map(pane_ptr_any)
+        .collect()
 }
 
-/// The winlinks of all the sessions, sorted.
+/// Sort winlinks (IDs) by their windows.
+fn sort_winlink_ids(
+    winlinks: impl Iterator<Item = WinlinkId>,
+    sort_crit: &sort_criteria,
+) -> Vec<WinlinkId> {
+    let l = winlinks
+        .filter_map(|wl| winlink_snap::of(wl).map(|snap| (snap, wl)))
+        .collect();
+    sort_qsort(l, sort_crit, |o, a, b| {
+        sort_winlink_cmp(o, &a.key(), &b.key())
+    })
+}
+
+/// The IDs of the winlinks of all the sessions, sorted.
+pub fn sort_get_winlink_ids(sort_crit: &sort_criteria) -> Vec<WinlinkId> {
+    sort_winlink_ids(all_session_ids().flat_map(session_winlink_ids), sort_crit)
+}
+
+/// The winlinks of all the sessions, sorted (adapter for the commands and the modes).
+///
+/// # Safety
+/// The winlinks are valid until one is removed.
 pub unsafe fn sort_get_winlinks(sort_crit: &sort_criteria) -> Vec<*mut winlink> {
-    // SAFETY: the live sessions, their winlinks and windows are valid.
-    let l = unsafe {
-        all_sessions()
-            .flat_map(|s| session_winlinks(s.as_ptr()))
-            .map(|wl| winlink_key_of(wl.as_ptr()))
-            .collect()
-    };
-    sort_qsort(l, sort_crit, sort_winlink_cmp)
+    sort_get_winlink_ids(sort_crit)
+        .into_iter()
+        .map(winlink_ptr)
+        .collect()
 }
 
-/// The winlinks of a session, sorted.
+/// The IDs of the winlinks of a session, sorted.
+pub fn sort_get_winlink_ids_session(s: SessionId, sort_crit: &sort_criteria) -> Vec<WinlinkId> {
+    sort_winlink_ids(session_winlink_ids(s), sort_crit)
+}
+
+/// The winlinks of a session, sorted (adapter for the commands, the modes and the formats).
+///
+/// # Safety
+/// `s` is a valid session, and its winlinks are valid until one is removed.
 pub unsafe fn sort_get_winlinks_session(
     s: *mut session,
     sort_crit: &sort_criteria,
 ) -> Vec<*mut winlink> {
-    // SAFETY: s, its winlinks and their windows are valid.
-    let l = unsafe {
-        session_winlinks(s)
-            .map(|wl| winlink_key_of(wl.as_ptr()))
-            .collect()
-    };
-    sort_qsort(l, sort_crit, sort_winlink_cmp)
+    // SAFETY: the caller gives a valid session.
+    let s = unsafe { session_id_of(s) };
+    sort_get_winlink_ids_session(s, sort_crit)
+        .into_iter()
+        .map(winlink_ptr)
+        .collect()
 }
 
-/// The key of a key binding. `bd` must be valid, and the name of its table.
-unsafe fn key_binding_key_of<'a>(bd: *mut key_binding) -> (key_binding_key<'a>, *mut key_binding) {
-    // SAFETY: bd and its table name are valid; the key only lives until the sort is done.
-    let key = unsafe {
-        key_binding_key {
-            key: (*bd).key,
-            table: cstr_bytes((*bd).tablename).unwrap_or_default(),
-        }
-    };
-    (key, bd)
+/// The key bindings of a table (the table and the key of each), with their values for a sort.
+fn key_binding_snaps(table: KeyTableId) -> Vec<(key_binding_snap, (KeyTableId, key_code))> {
+    with_state(|st| {
+        st.key_tables.with(table, |t| {
+            let name: Rc<[u8]> = Rc::from(t.name.as_bytes());
+            t.key_bindings
+                .keys()
+                .map(|&key| {
+                    let snap = key_binding_snap {
+                        key,
+                        table: Rc::clone(&name),
+                    };
+                    (snap, (table, key))
+                })
+                .collect()
+        })
+    })
+    .unwrap_or_default()
 }
 
-/// The key bindings of all the tables, sorted.
-pub fn sort_get_key_bindings(sort_crit: &sort_criteria) -> Vec<*mut key_binding> {
+/// Sort key bindings, each by the ID of its table and its key.
+fn sort_key_binding_ids(
+    l: Vec<(key_binding_snap, (KeyTableId, key_code))>,
+    sort_crit: &sort_criteria,
+) -> Vec<(KeyTableId, key_code)> {
+    sort_qsort(l, sort_crit, |o, a, b| {
+        sort_key_binding_cmp(o, &a.key(), &b.key())
+    })
+}
+
+/// The key bindings of all the tables, sorted: the ID of the table and the key of each.
+pub fn sort_get_key_binding_ids(sort_crit: &sort_criteria) -> Vec<(KeyTableId, key_code)> {
     let mut l = Vec::new();
     let mut id = key_tables_first();
     while let Some(table) = id {
-        l.extend(
-            key_bindings_list(table)
-                .into_iter()
-                // SAFETY: the bindings of a table in the index are valid, and so is the name of
-                // the table that they point to.
-                .map(|bd| unsafe { key_binding_key_of(bd) }),
-        );
+        l.extend(key_binding_snaps(table));
         id = key_tables_next(table);
     }
-    sort_qsort(l, sort_crit, sort_key_binding_cmp)
+    sort_key_binding_ids(l, sort_crit)
 }
 
-/// The key bindings of a table, sorted. A null table has none.
+/// The key bindings of a table, sorted: the ID of the table and the key of each.
+pub fn sort_get_key_binding_ids_table(
+    table: KeyTableId,
+    sort_crit: &sort_criteria,
+) -> Vec<(KeyTableId, key_code)> {
+    sort_key_binding_ids(key_binding_snaps(table), sort_crit)
+}
+
+/// The key bindings of all the tables, sorted (adapter for list-keys). The bindings are valid
+/// until one is removed.
+pub fn sort_get_key_bindings(sort_crit: &sort_criteria) -> Vec<*mut key_binding> {
+    sort_get_key_binding_ids(sort_crit)
+        .into_iter()
+        .map(|(table, key)| key_bindings_get(table, key))
+        .collect()
+}
+
+/// The key bindings of a table, sorted (adapter for list-keys). A null table has none.
+///
+/// # Safety
+/// `table` is null or a valid table, and its bindings are valid until one is removed.
 pub unsafe fn sort_get_key_bindings_table(
     table: *mut key_table,
     sort_crit: &sort_criteria,
@@ -508,14 +758,12 @@ pub unsafe fn sort_get_key_bindings_table(
     if table.is_null() {
         return Vec::new();
     }
-    // SAFETY: table and its bindings are valid.
-    let l = unsafe {
-        key_bindings_list(key_table_id_of(table))
-            .into_iter()
-            .map(|bd| key_binding_key_of(bd))
-            .collect()
-    };
-    sort_qsort(l, sort_crit, sort_key_binding_cmp)
+    // SAFETY: the caller gives a valid table.
+    let table = unsafe { key_table_id_of(table) };
+    sort_get_key_binding_ids_table(table, sort_crit)
+        .into_iter()
+        .map(|(table, key)| key_bindings_get(table, key))
+        .collect()
 }
 
 #[cfg(test)]
@@ -1021,6 +1269,13 @@ mod tests {
         assert!(would_swap(SORT_NAME, &a, &c));
         assert!(!would_swap(SORT_INDEX, &a, &c));
         assert!(would_swap(SORT_ACTIVITY, &a, &winlink(2, "w", 2)));
+    }
+
+    #[test]
+    fn a_null_table_has_no_key_bindings() {
+        // SAFETY: a null table is allowed.
+        let l = unsafe { sort_get_key_bindings_table(null_mut(), &crit(SORT_NAME, false)) };
+        assert!(l.is_empty());
     }
 
     #[test]
