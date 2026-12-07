@@ -160,3 +160,8 @@ times short.
   `set-agent-state` report; the same fake without `--print` is an agent. An
   empty option makes the run an agent, and `set -gu` drops it again. It needs
   `/proc` and fails on tmux 3.8, which has no agents.
+- `regress/agent-name.sh`: the name of an agent. A fake `claude` reports
+  `app=myagent` with OSC 7501, then prints after a name check is due: the
+  `@agent-done` hook gets `myagent`, not the process name. A report of
+  `app=claude-code` gives `claude`. It needs `/proc` and fails on tmux 3.8,
+  which has no agents.

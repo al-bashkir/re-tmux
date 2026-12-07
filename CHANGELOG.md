@@ -6,6 +6,7 @@
 - Add `retmux list-saves` and `retmux restore-save N`: show the saved state and its backups, and go back to a backup
 - Add session hooks for Gemini CLI, Antigravity CLI and opencode, and restore Gemini CLI in its conversation
 - Add `@agents-ignore`: agents run for one prompt (`claude --print` in a shell function) are not shown as agents
+- Fix the agent name in the sidebar changing between `claude` and `claude-code`: the name that a program reports stays, and an alias shows as the main name
 
 ## 0.1.0 - 2026-12-06
 

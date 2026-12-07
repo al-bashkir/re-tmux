@@ -185,10 +185,16 @@ formats `hook_agent_name`, `hook_agent_state`, `hook_pane`, `hook_window`,
 
 A program can say its own state with the Program Status protocol (OSC 7501):
 `state=` with `working`, `blocked`, `done`, `error`, `idle` or `clear`, and
-`app=NAME`. omp and Antigravity do this. A pane that gets such a report is an
-agent pane with that state, whatever the name of its program. The signs on
-the screen and the bell do not change a reported state, and `state=clear`
-gives the pane back to the guess.
+`app=NAME`. omp, Antigravity and Claude Code do this. A pane that gets such a
+report is an agent pane with that state, whatever the name of its program. The
+signs on the screen and the bell do not change a reported state, and
+`state=clear` gives the pane back to the guess.
+
+The name from `app=` stays: the name of the process that retmux finds later
+does not replace it. A known alias shows as the main name of the agent: Claude
+Code reports `app=claude-code`, and the agent is `claude`, as the guess from
+the process. The same name is in the sidebar, in `#{hook_agent_name}` and in
+`@persist-NAME-command`.
 
 A program can ask `OSC 7501 ; ?`, and retmux answers with the same sequence,
 so the program knows that it must report. Antigravity asks at the start and
