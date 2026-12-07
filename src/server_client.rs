@@ -2091,7 +2091,10 @@ pub unsafe fn server_client_loop() {
         for w in all_windows().map(NonNull::as_ptr) {
             for wp in window_panes(w).map(NonNull::as_ptr) {
                 if (*wp).fd != -1 {
-                    server_client_check_pane_resize(wp);
+                    // The queue is empty almost always: skip the lookup of the pane then.
+                    if !(*wp).resize_queue.is_empty() {
+                        server_client_check_pane_resize(PaneId((*wp).id));
+                    }
                     server_client_check_pane_buffer(wp);
                 }
                 (*wp).flags &= !(window_pane_flags::PANE_REDRAW
@@ -2139,95 +2142,104 @@ pub unsafe fn server_client_check_window_resize(w: *mut window) {
     }
 }
 
-/// Resize timer event.
-pub unsafe extern "C-unwind" fn server_client_resize_timer(
-    _fd: i32,
-    _events: i16,
-    wp: NonNull<window_pane>,
-) {
-    unsafe {
-        log_debug!(
-            "{}: %%{} resize timer expired",
-            "server_client_resize_timer",
-            (*wp.as_ptr()).id
-        );
-        evtimer_del(&raw mut (*wp.as_ptr()).resize_timer);
-    }
+/// Resize timer event (`arg` has the ID of the pane in the bits, see `id_bits`). A pane that is
+/// gone does nothing.
+extern "C-unwind" fn server_client_resize_timer(_fd: i32, _events: i16, arg: *mut c_void) {
+    let id: PaneId = id_from_bits(arg);
+    with_state(|st| {
+        st.panes.with_any(id, |wp| {
+            log_debug!(
+                "{}: %%{} resize timer expired",
+                "server_client_resize_timer",
+                wp.id
+            );
+            wp.resize_timer.del();
+        })
+    });
 }
 
 /// Check if pane should be resized.
-pub unsafe fn server_client_check_pane_resize(wp: *mut window_pane) {
-    unsafe {
-        let mut tv: libc::timeval = libc::timeval {
-            tv_sec: 0,
-            tv_usec: 250000,
-        };
+pub fn server_client_check_pane_resize(id: PaneId) {
+    let mut tv: libc::timeval = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 250000,
+    };
 
-        if tailq_empty(&raw mut (*wp).resize_queue) {
-            return;
-        }
+    // The state of the queue and of the timer, read in one scope. The calls that tell the program
+    // and arm the timer come after it.
+    let queue = with_state(|st| {
+        st.panes.with_mut_any(id, |wp| {
+            if wp.resize_queue.is_empty() {
+                return None;
+            }
 
-        if event_initialized(&raw mut (*wp).resize_timer) == 0 {
-            evtimer_set(
-                &raw mut (*wp).resize_timer,
-                server_client_resize_timer,
-                NonNull::new_unchecked(wp.cast()),
-            );
-        }
-        if evtimer_pending(&raw mut (*wp).resize_timer, null_mut()) != 0 {
-            return;
-        }
+            if !wp.resize_timer.initialized() {
+                wp.resize_timer
+                    .set(server_client_resize_timer, id_bits(PaneId(wp.id)));
+            }
+            if wp.resize_timer.pending() {
+                return None;
+            }
 
-        log_debug!(
-            "{}: %%{} needs to be resized",
-            "server_client_check_pane_resize",
-            (*wp).id
-        );
-        for r in tailq_foreach(&raw mut (*wp).resize_queue).map(NonNull::as_ptr) {
             log_debug!(
-                "queued resize: {}x{} -> {}x{}",
-                (*r).osx,
-                (*r).osy,
-                (*r).sx,
-                (*r).sy
+                "{}: %%{} needs to be resized",
+                "server_client_check_pane_resize",
+                wp.id
             );
-        }
+            for r in &wp.resize_queue {
+                log_debug!("queued resize: {}x{} -> {}x{}", r.osx, r.osy, r.sx, r.sy);
+            }
+            // The first resize, the last one and the one before it (the same as the first one if
+            // the queue has one resize).
+            let first = *wp.resize_queue.front()?;
+            let last = *wp.resize_queue.back()?;
+            let before_last = wp
+                .resize_queue
+                .len()
+                .checked_sub(2)
+                .and_then(|i| wp.resize_queue.get(i).copied());
+            Some((first, last, before_last))
+        })
+    })
+    .flatten();
+    let Some((first, last, before_last)) = queue else {
+        return;
+    };
 
-        // There are three cases that matter:
-        //
-        // - Only one resize. It can just be applied.
-        //
-        // - Multiple resizes and the ending size is different from the
-        //   starting size. We can discard all resizes except the most recent.
-        //
-        // - Multiple resizes and the ending size is the same as the starting
-        //   size. We must resize at least twice to force the application to
-        //   redraw. So apply the first and leave the last on the queue for
-        //   next time.
-        let first = tailq_first(&raw mut (*wp).resize_queue);
-        let last = tailq_last(&raw mut (*wp).resize_queue);
-        if first == last {
+    // There are three cases that matter:
+    //
+    // - Only one resize. It can just be applied.
+    //
+    // - Multiple resizes and the ending size is different from the
+    //   starting size. We can discard all resizes except the most recent.
+    //
+    // - Multiple resizes and the ending size is the same as the starting
+    //   size. We must resize at least twice to force the application to
+    //   redraw. So apply the first and leave the last on the queue for
+    //   next time.
+    match before_last {
+        None => {
             // Only one resize.
-            window_pane_send_resize(wp, (*first).sx, (*first).sy);
-            tailq_remove(&raw mut (*wp).resize_queue, first);
-            free_(first);
-        } else if (*last).sx != (*first).osx || (*last).sy != (*first).osy {
+            window_pane_send_resize_id(id, first.sx, first.sy);
+            with_state(|st| st.panes.with_mut_any(id, |wp| wp.resize_queue.pop_front()));
+        }
+        Some(_) if last.sx != first.osx || last.sy != first.osy => {
             // Multiple resizes ending up with a different size.
-            window_pane_send_resize(wp, (*last).sx, (*last).sy);
-            window_pane_clear_resizes(wp, null_mut());
-        } else {
+            window_pane_send_resize_id(id, last.sx, last.sy);
+            window_pane_clear_resizes_id(id, false);
+        }
+        Some(r) => {
             // Multiple resizes ending up with the same size. There will
             // not be more than one to the same size in succession so we
             // can just use the last-but-one on the list and leave the last
             // for later. We reduce the time until the next check to avoid
             // a long delay between the resizes.
-            let r = tailq_prev(last);
-            window_pane_send_resize(wp, (*r).sx, (*r).sy);
-            window_pane_clear_resizes(wp, last);
+            window_pane_send_resize_id(id, r.sx, r.sy);
+            window_pane_clear_resizes_id(id, true);
             tv.tv_usec = 10000;
         }
-        evtimer_add(&raw mut (*wp).resize_timer, &raw const tv);
     }
+    with_state(|st| st.panes.with_any(id, |wp| wp.resize_timer.add(Some(&tv))));
 }
 
 /// Check pane buffer size.

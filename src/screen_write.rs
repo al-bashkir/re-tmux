@@ -1467,27 +1467,27 @@ pub unsafe fn screen_write_mode_clear(ctx: *mut screen_write_ctx, mode: mode_fla
     }
 }
 
-/// Sync timeout callback.
-unsafe extern "C-unwind" fn screen_write_sync_callback(
-    _fd: i32,
-    _events: i16,
-    wp: NonNull<window_pane>,
-) {
-    // SAFETY: libevent calls this with the pane that the timer was set for, and the pane removes
-    // the timer before it is freed.
-    unsafe {
-        let wp = wp.as_ptr();
+/// Sync timeout callback (`arg` has the ID of the pane in the bits, see `id_bits`). A pane that is
+/// gone does nothing.
+extern "C-unwind" fn screen_write_sync_callback(_fd: i32, _events: i16, arg: *mut c_void) {
+    let id: PaneId = id_from_bits(arg);
+    // Leave the scope before the flush: it draws on the clients.
+    let flush = with_state(|st| {
+        st.panes.with_mut_any(id, |wp| {
+            log_debug!("screen_write_sync_callback: %{} sync timer expired", wp.id);
+            wp.sync_timer.del();
 
-        log_debug!(
-            "screen_write_sync_callback: %{} sync timer expired",
-            (*wp).id
-        );
-        evtimer_del(&raw mut (*wp).sync_timer);
-
-        if (*wp).base.mode.intersects(mode_flag::MODE_SYNC) {
-            (*wp).base.mode &= !mode_flag::MODE_SYNC;
-            screen_write_flush_dirty(wp);
-        }
+            if wp.base.mode.intersects(mode_flag::MODE_SYNC) {
+                wp.base.mode &= !mode_flag::MODE_SYNC;
+                return Some(NonNull::from(wp));
+            }
+            None
+        })
+    })
+    .flatten();
+    if let Some(wp) = flush {
+        // SAFETY: the table gave the pointer of a pane that it holds, and the scope is over.
+        unsafe { screen_write_flush_dirty(wp.as_ptr()) };
     }
 }
 
@@ -1506,14 +1506,12 @@ pub unsafe fn screen_write_start_sync(wp: *mut window_pane) {
         }
 
         (*wp).base.mode |= mode_flag::MODE_SYNC;
-        if event_initialized(&raw mut (*wp).sync_timer) == 0 {
-            evtimer_set(
-                &raw mut (*wp).sync_timer,
-                screen_write_sync_callback,
-                NonNull::new_unchecked(wp),
-            );
+        if !(*wp).sync_timer.initialized() {
+            (*wp)
+                .sync_timer
+                .set(screen_write_sync_callback, id_bits(PaneId((*wp).id)));
         }
-        evtimer_add(&raw mut (*wp).sync_timer, &tv);
+        (*wp).sync_timer.add(Some(&tv));
 
         log_debug!("screen_write_start_sync: %{} started sync mode", (*wp).id);
     }
@@ -1527,9 +1525,7 @@ pub unsafe fn screen_write_stop_sync(wp: *mut window_pane) {
             return;
         }
 
-        if event_initialized(&raw mut (*wp).sync_timer) != 0 {
-            evtimer_del(&raw mut (*wp).sync_timer);
-        }
+        (*wp).sync_timer.del();
         (*wp).base.mode &= !mode_flag::MODE_SYNC;
 
         screen_write_flush_dirty(wp);
@@ -3680,15 +3676,13 @@ pub unsafe fn screen_write_alternateon(
             return;
         }
         if !wp.is_null() {
-            let pending = !tailq_empty(&raw mut (*wp).resize_queue);
-            window_pane_clear_resizes(wp, null_mut());
-            if event_initialized(&raw mut (*wp).resize_timer) != 0 {
-                evtimer_del(&raw mut (*wp).resize_timer);
-            }
+            let pending = !(*wp).resize_queue.is_empty();
+            window_pane_clear_resizes_id(PaneId((*wp).id), false);
+            (*wp).resize_timer.del();
             layout_fix_panes(window_id_of((*wp).window), None);
-            if pending || !tailq_empty(&raw mut (*wp).resize_queue) {
+            if pending || !(*wp).resize_queue.is_empty() {
                 window_pane_send_resize(wp, (*wp).sx, (*wp).sy);
-                window_pane_clear_resizes(wp, null_mut());
+                window_pane_clear_resizes_id(PaneId((*wp).id), false);
             }
             server_redraw_window_borders((*wp).window);
         }

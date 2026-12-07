@@ -1398,19 +1398,15 @@ struct window_pane_offset {
     used: usize,
 }
 
-impl_tailq_entry!(window_pane_resize, entry, tailq_entry<window_pane_resize>);
 /// Queued pane resize.
-#[repr(C)]
+#[derive(Copy, Clone)]
 struct window_pane_resize {
     sx: u32,
     sy: u32,
 
     osx: u32,
     osy: u32,
-
-    entry: tailq_entry<window_pane_resize>,
 }
-type window_pane_resizes = tailq_head<window_pane_resize>;
 
 bitflags::bitflags! {
     #[repr(transparent)]
@@ -1473,7 +1469,8 @@ struct window_pane {
     sb_slider_y: u32,
     sb_slider_h: u32,
     sb_auto_visible: bool,
-    sb_auto_timer: event,
+    /// The timer that hides an auto-hide scrollbar.
+    sb_auto_timer: Timer,
 
     scrollbar_style: style,
 
@@ -1504,9 +1501,10 @@ struct window_pane {
     offset: window_pane_offset,
     base_offset: usize,
 
-    resize_queue: window_pane_resizes,
-    resize_timer: event,
-    sync_timer: event,
+    /// The resizes of the pane that the program in it has not been told yet, the oldest first.
+    resize_queue: VecDeque<window_pane_resize>,
+    resize_timer: Timer,
+    sync_timer: Timer,
     /// The lines (one byte each, 1 for dirty) that were changed while the pane was in sync mode.
     sync_dirty: *mut u8,
     sync_dirty_size: u32,
@@ -1533,7 +1531,9 @@ struct window_pane {
 
     modes: tailq_head<window_mode_entry>,
 
-    searchstr: *mut u8,
+    /// The text of the last search in a mode of the pane. Read it with `searchstr_ptr`, write it
+    /// with `set_searchstr`.
+    searchstr: Option<CString>,
     searchregex: i32,
 
     prompt: *mut prompt,
@@ -1549,6 +1549,21 @@ struct window_pane {
 }
 
 impl window_pane {
+    /// The text of the last search as a C string, or null if the pane has none (adapter for the
+    /// old code that reads it through a raw pointer). The pointer is valid until the next
+    /// `set_searchstr`.
+    fn searchstr_ptr(&self) -> *const u8 {
+        self.searchstr
+            .as_ref()
+            .map_or(std::ptr::null(), |s| s.as_ptr().cast())
+    }
+
+    /// Set the text of the last search. It ends at its first NUL byte, as a C string does.
+    fn set_searchstr(&mut self, s: &[u8]) {
+        let end = s.iter().position(|&b| b == 0).unwrap_or(s.len());
+        self.searchstr = CString::new(&s[..end]).ok();
+    }
+
     /// The options of the pane, or null after `window_pane_free` took them (adapter for the old
     /// code that reads options through a raw pointer). The pointer is valid as long as the
     /// options are in the field.

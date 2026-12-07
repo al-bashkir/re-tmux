@@ -2713,10 +2713,11 @@ pub unsafe fn format_cb_pane_right(ft: *mut format_tree) -> format_table_type {
 pub unsafe fn format_cb_pane_search_string(ft: *mut format_tree) -> format_table_type {
     unsafe {
         if !(*ft).wp.is_null() {
-            if (*(*ft).wp).searchstr.is_null() {
+            let searchstr = (*(*ft).wp).searchstr_ptr();
+            if searchstr.is_null() {
                 return "".into();
             }
-            return format!("{}", _s((*(*ft).wp).searchstr)).into();
+            return format!("{}", _s(searchstr)).into();
         }
         format_table_type::None
     }

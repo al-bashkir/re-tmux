@@ -579,7 +579,7 @@ unsafe fn server_child_exited(pid: pid_t, status: i32) {
                     log_debug!("%%{} exited", (*wp).id);
                     (*wp).flags |= window_pane_flags::PANE_EXITED;
 
-                    window_pane_wait_finish(wp);
+                    window_pane_wait_finish_id(PaneId((*wp).id));
                     spawn_editor_finish(wp);
 
                     if window_pane_destroy_ready(wp) {

@@ -936,11 +936,10 @@ pub fn window_pane_remove_ref_id(id: PaneId, from: impl std::fmt::Display) {
         refs
     );
 
-    if refs == 0
-        && let Some(wp) = with_state(|s| s.panes.get(id))
-    {
-        // SAFETY: the entry exists, so the pane is valid. window_pane_free takes it out.
-        unsafe { window_pane_free(wp.as_ptr()) };
+    if refs == 0 {
+        // SAFETY: the pane stores strings and an argument vector that it owns, and the pane code
+        // alone sets them.
+        unsafe { window_pane_free_id(id) };
     }
 }
 
@@ -952,12 +951,6 @@ impl Counted for PaneId {
     fn remove_ref(self, from: &'static str) {
         window_pane_remove_ref_id(self, from);
     }
-}
-
-/// Remove a reference from a pane (adapter for the callers that have a pane pointer).
-pub unsafe fn window_pane_remove_ref(wp: *mut window_pane, from: *const u8) {
-    // SAFETY: the caller gives a live or closed pane and a C string.
-    unsafe { window_pane_remove_ref_id(PaneId((*wp).id), _s(from)) };
 }
 
 /// Fire the event for a renamed window with the old and the new name.
@@ -1926,13 +1919,11 @@ pub fn window_add_pane_id(
     if wptr.is_null() {
         return None;
     }
-    // SAFETY: the table gives a pointer to a live or closed window.
-    let (sx, sy) = unsafe { ((*wptr).sx, (*wptr).sy) };
+    let (sx, sy) = with_state(|st| st.windows.with_any(w, |win| (win.sx, win.sy)))?;
     let (active, modal) = window_links(w)?;
     let other = other.or(active);
 
-    // SAFETY: as above.
-    let wp = unsafe { pane_id_of(window_pane_create(wptr, sx, sy, hlimit)) };
+    let wp = window_pane_create_id(w, sx, sy, hlimit)?;
     let list = PaneList::Panes;
     if pane_list_is_empty(w, list) {
         log_debug!("{}: @{} at start", func, w.0);
@@ -2093,11 +2084,12 @@ pub fn window_remove_pane_id(w: WindowId, wp: PaneId) {
 
     pane_list_remove(w, PaneList::Panes, wp);
     pane_list_remove(w, PaneList::ZIndex, wp);
-    // SAFETY: the table gives pointers to a live window and pane; `window_pane_destroy` is the
-    // last use of the pane.
+    // SAFETY: the table gives a pointer to a live or closed window. The pointers that the pane
+    // stores are valid, as the pane code keeps them; `window_pane_destroy_id` is the last use of
+    // the pane.
     unsafe {
         redraw_invalidate_scene(window_ptr_any(w));
-        window_pane_destroy(pane_ptr_any(wp));
+        window_pane_destroy_id(wp);
     }
 }
 
@@ -2305,8 +2297,8 @@ pub fn window_destroy_panes_id(w: WindowId) {
     while let Some(i) = pane_list_first(w, PaneList::Panes) {
         pane_list_remove(w, PaneList::Panes, i.id);
         pane_list_remove(w, PaneList::ZIndex, i.id);
-        // SAFETY: the pointer of an item is the table pointer of a live pane.
-        unsafe { window_pane_destroy(i.ptr.as_ptr()) };
+        // SAFETY: the pointers that the pane stores are valid, as the pane code keeps them.
+        unsafe { window_pane_destroy_id(i.id) };
     }
     // The cached scenes point to the panes that are gone.
     // SAFETY: the table gives a pointer to a live window.
@@ -2424,159 +2416,177 @@ pub fn window_pane_find_by_id(id: u32) -> *mut window_pane {
     with_state(|s| s.panes.find(PaneId(id))).map_or(null_mut(), NonNull::as_ptr)
 }
 
-pub unsafe fn window_pane_create(
-    w: *mut window,
-    sx: u32,
-    sy: u32,
-    hlimit: u32,
-) -> *mut window_pane {
-    static NEXT_WINDOW_PANE_ID: AtomicU32 = AtomicU32::new(0);
+/// The name of this host as bytes, or none if the system call fails.
+fn host_name() -> Option<Vec<u8>> {
+    let mut host = [0u8; HOST_NAME_MAX + 1];
+    // SAFETY: the buffer is valid for a write of its length, and `gethostname` ends the name with
+    // NUL when it fits (the last byte of the buffer stays 0 when it does not).
+    let ok = unsafe { gethostname(host.as_mut_ptr(), size_of_val(&host)) } == 0;
+    ok.then(|| {
+        let end = host.iter().position(|&b| b == 0).unwrap_or(host.len());
+        host[..end].to_vec()
+    })
+}
 
+/// Make a pane in a window, with one reference (the window one: `window_pane_destroy` removes it).
+/// The table owns the pane. Gives none if the window is gone.
+pub fn window_pane_create_id(w: WindowId, sx: u32, sy: u32, hlimit: u32) -> Option<PaneId> {
+    let parent = with_state(|st| st.windows.with_any(w, window::options_ptr))?;
+    // The mirror pointer of the window (see `window_pane_link_window_id`).
+    let window_ptr = window_ptr_any(w);
+    let id = take_next_pane_id();
+    let zero_time = timeval {
+        tv_sec: 0,
+        tv_usec: 0,
+    };
+    // SAFETY: `parent` is the set of options of the window, which the table holds, and nothing
+    // has removed it since the lookup. The new set is owned by the pane only.
+    let options = unsafe { OwnedOptions::from_raw(options_create(parent)) };
+    // The list heads and `screen` point into the pane itself, so they are set after the pane has
+    // its place.
+    let mut wpn = Box::new(window_pane {
+        id,
+        active_point: 0,
+        window_id: Some(w),
+        window: window_ptr,
+        options,
+        layout_cell: None,
+        saved_layout_cell: None,
+        sx,
+        sy,
+        xoff: 0,
+        yoff: 0,
+        flags: window_pane_flags::PANE_STYLECHANGED,
+        sb_slider_y: 0,
+        sb_slider_h: 0,
+        sb_auto_visible: false,
+        sb_auto_timer: Timer::new(),
+        scrollbar_style: style::ZERO,
+        argc: 0,
+        argv: null_mut(),
+        shell: null_mut(),
+        cwd: null_mut(),
+        pid: 0,
+        tty: [0; TTY_NAME_MAX],
+        status: 0,
+        dead_time: zero_time,
+        wait_item: null_mut(),
+        editor: null_mut(),
+        output_generation: 0,
+        last_output_time: 0,
+        last_prompt_time: 0,
+        cmd_start_time: 0,
+        cmd_end_time: 0,
+        cmd_status: -1,
+        fd: -1,
+        event: null_mut(),
+        offset: window_pane_offset { used: 0 },
+        base_offset: 0,
+        resize_queue: VecDeque::new(),
+        resize_timer: Timer::new(),
+        sync_timer: Timer::new(),
+        sync_dirty: null_mut(),
+        sync_dirty_size: 0,
+        ictx: null_mut(),
+        cached_gc: grid_cell::ZERO,
+        cached_active_gc: grid_cell::ZERO,
+        cached_dim: 0,
+        cached_active_dim: 0,
+        palette: colour_palette_init(),
+        last_theme: client_theme::THEME_UNKNOWN,
+        border_status_line: style_line_entry {
+            expanded: null_mut(),
+            ranges: style_ranges {
+                tqh_first: null_mut(),
+                tqh_last: null_mut(),
+            },
+        },
+        pipe_fd: -1,
+        pipe_pid: 0,
+        pipe_event: null_mut(),
+        pipe_offset: window_pane_offset { used: 0 },
+        screen: null_mut(),
+        base: screen_new(sx, sy, hlimit),
+        status_screen: screen_new(1, 1, 0),
+        modes: tailq_head {
+            tqh_first: null_mut(),
+            tqh_last: null_mut(),
+        },
+        searchstr: None,
+        searchregex: 0,
+        prompt: null_mut(),
+        prompt_cx: 0,
+        border_gc_set: 0,
+        border_gc: grid_cell::ZERO,
+        active_border_gc_set: 0,
+        active_border_gc: grid_cell::ZERO,
+        control_bg: -1,
+        control_fg: -1,
+    });
+
+    // These do not depend on the place of the pane.
+    let oo = wpn.options_ptr();
+    // SAFETY: `oo` is the set of options that the pane owns, valid until the free of the pane.
     unsafe {
-        let mut host = [0u8; HOST_NAME_MAX + 1];
-        let id = NEXT_WINDOW_PANE_ID.fetch_add(1, atomic::Ordering::Relaxed);
-        let zero_time = timeval {
-            tv_sec: 0,
-            tv_usec: 0,
-        };
-        // The list heads and `screen` point into the pane itself, so they are set after the pane
-        // has its place.
-        let wpn = Box::new(window_pane {
-            id,
-            active_point: 0,
-            window_id: Some(window_id_of(w)),
-            window: w,
-            options: OwnedOptions::from_raw(options_create((*w).options_ptr())),
-            layout_cell: None,
-            saved_layout_cell: None,
-            sx,
-            sy,
-            xoff: 0,
-            yoff: 0,
-            flags: window_pane_flags::PANE_STYLECHANGED,
-            sb_slider_y: 0,
-            sb_slider_h: 0,
-            sb_auto_visible: false,
-            sb_auto_timer: event::zero(),
-            scrollbar_style: style::ZERO,
-            argc: 0,
-            argv: null_mut(),
-            shell: null_mut(),
-            cwd: null_mut(),
-            pid: 0,
-            tty: [0; TTY_NAME_MAX],
-            status: 0,
-            dead_time: zero_time,
-            wait_item: null_mut(),
-            editor: null_mut(),
-            output_generation: 0,
-            last_output_time: 0,
-            last_prompt_time: 0,
-            cmd_start_time: 0,
-            cmd_end_time: 0,
-            cmd_status: -1,
-            fd: -1,
-            event: null_mut(),
-            offset: window_pane_offset { used: 0 },
-            base_offset: 0,
-            resize_queue: tailq_head {
-                tqh_first: null_mut(),
-                tqh_last: null_mut(),
-            },
-            resize_timer: event::zero(),
-            sync_timer: event::zero(),
-            sync_dirty: null_mut(),
-            sync_dirty_size: 0,
-            ictx: null_mut(),
-            cached_gc: grid_cell::ZERO,
-            cached_active_gc: grid_cell::ZERO,
-            cached_dim: 0,
-            cached_active_dim: 0,
-            palette: colour_palette_init(),
-            last_theme: client_theme::THEME_UNKNOWN,
-            border_status_line: style_line_entry {
-                expanded: null_mut(),
-                ranges: style_ranges {
-                    tqh_first: null_mut(),
-                    tqh_last: null_mut(),
-                },
-            },
-            pipe_fd: -1,
-            pipe_pid: 0,
-            pipe_event: null_mut(),
-            pipe_offset: window_pane_offset { used: 0 },
-            screen: null_mut(),
-            base: screen_new(sx, sy, hlimit),
-            status_screen: screen_new(1, 1, 0),
-            modes: tailq_head {
-                tqh_first: null_mut(),
-                tqh_last: null_mut(),
-            },
-            searchstr: null_mut(),
-            searchregex: 0,
-            prompt: null_mut(),
-            prompt_cx: 0,
-            border_gc_set: 0,
-            border_gc: grid_cell::ZERO,
-            active_border_gc_set: 0,
-            active_border_gc: grid_cell::ZERO,
-            control_bg: -1,
-            control_fg: -1,
-        });
-
-        // The table owns the pane until window_pane_free takes it back. A new pane has one
-        // reference, that window_pane_destroy removes.
-        let wp: *mut window_pane = with_state(|s| s.panes.insert(PaneId(id), wpn, 1)).as_ptr();
-
-        tailq_init(&raw mut (*wp).modes);
-
-        tailq_init(&raw mut (*wp).resize_queue);
-
-        style_set_scrollbar_style_from_option(&raw mut (*wp).scrollbar_style, (*wp).options_ptr());
-
-        colour_palette_from_option(Some(&mut (*wp).palette), (*wp).options_ptr());
-
-        (*wp).screen = &raw mut (*wp).base;
-        window_pane_default_cursor(wp);
-
-        style_ranges_init(&raw mut (*wp).border_status_line.ranges);
-        evtimer_set(
-            &raw mut (*wp).sb_auto_timer,
-            window_pane_scrollbar_timer,
-            NonNull::new_unchecked(wp),
-        );
-
-        if gethostname(host.as_mut_ptr(), size_of_val(&host)) == 0 {
-            screen_set_title(
-                &mut (*wp).base,
-                CStr::from_ptr(host.as_ptr().cast()).to_bytes(),
-                false,
-            );
-        }
-
-        wp
+        style_set_scrollbar_style_from_option(&raw mut wpn.scrollbar_style, oo);
+        colour_palette_from_option(Some(&mut wpn.palette), oo);
+        screen_set_default_cursor(&mut wpn.base, oo);
     }
+    wpn.sb_auto_timer
+        .set(window_pane_scrollbar_timer, id_bits(PaneId(id)));
+    if let Some(host) = host_name() {
+        screen_set_title(&mut wpn.base, &host, false);
+    }
+
+    // The table owns the pane until window_pane_free takes it back. A new pane has one reference,
+    // that window_pane_destroy removes.
+    let wp = PaneId(id);
+    with_state(|s| s.panes.insert(wp, wpn, 1));
+    // The pointers into the pane are set now that it has its place: the table keeps the Box on the
+    // heap until it gives the Box back.
+    with_state(|s| {
+        s.panes.with_mut_any(wp, |p| {
+            tailq_init_(&mut p.modes);
+            p.screen = &raw mut p.base;
+            tailq_init_(&mut p.border_status_line.ranges);
+        })
+    });
+    Some(wp)
 }
 
 /// Continue the command queue item that waits for the pane to exit (new-pane -W), with the exit
 /// status of the pane as the status of the client.
-pub unsafe fn window_pane_wait_finish(wp: *mut window_pane) {
-    unsafe {
-        let item = (*wp).wait_item;
-        if item.is_null() {
-            return;
-        }
-        (*wp).wait_item = null_mut();
-
-        let mut retval = 128 + libc::SIGHUP;
-        if (*wp).flags.intersects(window_pane_flags::PANE_STATUSREADY) {
-            if libc::WIFEXITED((*wp).status) {
-                retval = libc::WEXITSTATUS((*wp).status);
-            } else if libc::WIFSIGNALED((*wp).status) {
-                retval = libc::WTERMSIG((*wp).status) + 128;
+///
+/// # Safety
+/// The wait item of the pane (the command queue item that new-pane -W stored) is null or a valid
+/// item that is not continued yet.
+pub unsafe fn window_pane_wait_finish_id(id: PaneId) {
+    // The item and the status are read in one scope. The command queue runs after it.
+    let waiting = with_state(|st| {
+        st.panes.with_mut_any(id, |wp| {
+            let item = std::mem::replace(&mut wp.wait_item, null_mut());
+            if item.is_null() {
+                return None;
             }
-        }
 
+            let mut retval = 128 + libc::SIGHUP;
+            if wp.flags.intersects(window_pane_flags::PANE_STATUSREADY) {
+                if libc::WIFEXITED(wp.status) {
+                    retval = libc::WEXITSTATUS(wp.status);
+                } else if libc::WIFSIGNALED(wp.status) {
+                    retval = libc::WTERMSIG(wp.status) + 128;
+                }
+            }
+            Some((item, retval))
+        })
+    })
+    .flatten();
+    let Some((item, retval)) = waiting else {
+        return;
+    };
+
+    // SAFETY: the item is valid (see the safety section of this function), and the scope is over.
+    unsafe {
         let c = cmdq_get_client(item);
         if !c.is_null() && (*c).session.is_null() {
             (*c).retval = retval;
@@ -2598,90 +2608,173 @@ unsafe fn window_pane_free_modes(wp: *mut window_pane) {
     }
 }
 
-unsafe fn window_pane_destroy(wp: *mut window_pane) {
+/// Close a pane: run what is waiting for it, free its modes, its pty, its input and its timers,
+/// and remove the reference that the window had. The pane is freed when the last reference goes
+/// (see `window_pane_free_id`). A pane that is destroyed or gone is left as it is.
+///
+/// # Safety
+/// The pointers that the pane stores for other code are null or valid: the wait item, the editor,
+/// the mode entries, the input context, the buffer events of the pty and of the pipe. Only the
+/// code that makes them changes them.
+unsafe fn window_pane_destroy_id(id: PaneId) {
+    let wp = pane_ptr_any(id);
+    if wp.is_null() {
+        return;
+    }
+    let destroyed = with_state(|st| {
+        st.panes.with_any(id, |p| {
+            p.flags.intersects(window_pane_flags::PANE_DESTROYED)
+        })
+    });
+    if destroyed != Some(false) {
+        return;
+    }
+
+    // SAFETY: `wp` is the pointer of the pane that the table holds, and it stays valid until the
+    // last reference goes (the last step). The stored pointers are valid (see the safety section
+    // of this function). No scope is active across a call below.
     unsafe {
-        window_pane_wait_finish(wp);
+        window_pane_wait_finish_id(id);
         spawn_editor_finish(wp);
 
-        with_state(|s| s.panes.close(PaneId((*wp).id)));
-        (*wp).flags |= window_pane_flags::PANE_DESTROYED;
+        with_state(|s| s.panes.close(id));
+        with_state(|s| {
+            s.panes
+                .with_mut_any(id, |p| p.flags |= window_pane_flags::PANE_DESTROYED)
+        });
         window_pane_clear_prompt(wp);
 
         window_pane_free_modes(wp);
         screen_write_clear_dirty(wp);
 
-        if (*wp).fd != -1 {
+        let pty = with_state(|s| {
+            s.panes
+                .with_any(id, |p| (p.fd != -1).then_some((p.fd, p.event)))
+        })
+        .flatten();
+        if let Some((fd, event)) = pty {
             #[cfg(feature = "utempter")]
             {
-                utempter_remove_record((*wp).fd);
+                utempter_remove_record(fd);
                 libc::kill(libc::getpid(), libc::SIGCHLD);
             }
-            bufferevent_free((*wp).event);
-            (*wp).event = null_mut();
-            close((*wp).fd);
-            (*wp).fd = -1;
+            bufferevent_free(event);
+            with_state(|s| {
+                s.panes.with_mut_any(id, |p| {
+                    p.event = null_mut();
+                    p.fd = -1;
+                })
+            });
+            close(fd);
         }
-        if !(*wp).ictx.is_null() {
-            input_free((*wp).ictx);
-            (*wp).ictx = null_mut();
-        }
-
-        if (*wp).pipe_fd != -1 {
-            bufferevent_free((*wp).pipe_event);
-            (*wp).pipe_event = null_mut();
-            close((*wp).pipe_fd);
-            (*wp).pipe_fd = -1;
+        let ictx = with_state(|s| s.panes.with_any(id, |p| p.ictx)).unwrap_or(null_mut());
+        if !ictx.is_null() {
+            input_free(ictx);
+            with_state(|s| s.panes.with_mut_any(id, |p| p.ictx = null_mut()));
         }
 
-        if event_initialized(&raw mut (*wp).resize_timer) != 0 {
-            event_del(&raw mut (*wp).resize_timer);
+        let pipe = with_state(|s| {
+            s.panes.with_any(id, |p| {
+                (p.pipe_fd != -1).then_some((p.pipe_fd, p.pipe_event))
+            })
+        })
+        .flatten();
+        if let Some((fd, event)) = pipe {
+            bufferevent_free(event);
+            with_state(|s| {
+                s.panes.with_mut_any(id, |p| {
+                    p.pipe_event = null_mut();
+                    p.pipe_fd = -1;
+                })
+            });
+            close(fd);
         }
-        if event_initialized(&raw mut (*wp).sync_timer) != 0 {
-            event_del(&raw mut (*wp).sync_timer);
-        }
-        if event_initialized(&raw mut (*wp).sb_auto_timer) != 0 {
-            event_del(&raw mut (*wp).sb_auto_timer);
-        }
-        window_pane_clear_resizes(wp, null_mut());
 
-        window_pane_remove_ref(wp, c!("window_pane_destroy"));
+        with_state(|s| {
+            s.panes.with_any(id, |p| {
+                p.resize_timer.del();
+                p.sync_timer.del();
+                p.sb_auto_timer.del();
+            })
+        });
+        window_pane_clear_resizes_id(id, false);
+
+        window_pane_remove_ref_id(id, "window_pane_destroy");
     }
 }
 
-/// Free a pane when the last reference is gone.
-unsafe fn window_pane_free(wp: *mut window_pane) {
-    unsafe {
-        log_debug!(
-            "pane %{} freed ({} references)",
-            (*wp).id,
-            window_pane_references(PaneId((*wp).id))
-        );
+/// Free a pane when the last reference is gone: its screens, options, strings and palette, and
+/// the pane itself.
+///
+/// # Safety
+/// The strings and the argument vector that the pane stores (`cwd`, `shell`, `argv`, the expanded
+/// pane border) are null or made by the allocator of the crate, and the pane owns them.
+unsafe fn window_pane_free_id(id: PaneId) {
+    log_debug!(
+        "pane %{} freed ({} references)",
+        id.0,
+        window_pane_references(id)
+    );
 
-        free((*wp).searchstr as _);
-
-        screen_free(&mut (*wp).status_screen);
-
-        screen_free(&mut (*wp).base);
-
-        // The drop frees the options here, as `options_free` did.
-        drop((*wp).options.take());
-        free((*wp).cwd as _);
-        free((*wp).shell as _);
-        cmd_free_argv((*wp).argc, (*wp).argv);
-        colour_palette_free(Some(&mut (*wp).palette));
-        style_ranges_free(&raw mut (*wp).border_status_line.ranges);
-        free_((*wp).border_status_line.expanded);
-        let removed = with_state(|s| s.panes.remove(PaneId((*wp).id)));
-        debug_assert!(removed.as_deref().is_some_and(|b| std::ptr::eq(b, wp)));
-        // The drop frees the pane. The two screens, the palette and the options are empty after
-        // the frees above, so their fields drop nothing more.
-        drop(removed);
+    // The frees that need no call into other code. The options are freed after the scope, as
+    // their free can call into other code.
+    let options = with_state(|s| {
+        s.panes.with_mut_any(id, |wp| {
+            wp.searchstr = None;
+            screen_free(&mut wp.status_screen);
+            screen_free(&mut wp.base);
+            wp.options.take()
+        })
+    });
+    // The drop frees the options here, as `options_free` did.
+    drop(options);
+    let owned = with_state(|s| {
+        s.panes.with_mut_any(id, |wp| {
+            let owned = (wp.cwd, wp.shell, wp.argc, wp.argv);
+            wp.cwd = null_mut();
+            wp.shell = null_mut();
+            wp.argc = 0;
+            wp.argv = null_mut();
+            owned
+        })
+    });
+    if let Some((cwd, shell, argc, argv)) = owned {
+        // SAFETY: the pane owned these (see the safety section of this function), and the fields
+        // are null now.
+        unsafe {
+            free(cwd as _);
+            free(shell as _);
+            cmd_free_argv(argc, argv);
+        }
     }
+    let expanded = with_state(|s| {
+        s.panes.with_mut_any(id, |wp| {
+            colour_palette_free(Some(&mut wp.palette));
+            // SAFETY: the list is the list of the pane, and its entries are made by the pane code
+            // with the allocator of the crate.
+            unsafe { style_ranges_free(&raw mut wp.border_status_line.ranges) };
+            std::mem::replace(&mut wp.border_status_line.expanded, null_mut())
+        })
+    });
+    if let Some(expanded) = expanded {
+        // SAFETY: the pane owned the string (see the safety section of this function), and the
+        // field is null now.
+        unsafe { free_(expanded) };
+    }
+    // The drop frees the pane. The two screens, the palette and the options are empty after the
+    // frees above, so their fields drop nothing more.
+    drop(with_state(|s| s.panes.remove(id)));
 }
 
-unsafe extern "C-unwind" fn window_pane_read_callback(_bufev: *mut bufferevent, data: *mut c_void) {
+extern "C-unwind" fn window_pane_read_callback(_bufev: *mut bufferevent, data: *mut c_void) {
+    // The pane is gone if its pty was closed: the destroy frees the buffer event before.
+    let Some(wp) = with_state(|s| s.panes.find(id_from_bits::<PaneId>(data))) else {
+        return;
+    };
+    let wp = wp.as_ptr();
+    // SAFETY: the table gave the pointer of a live pane, and nothing has removed it. The pointers
+    // that the pane stores for the pty and the pipe are valid while the pty is open.
     unsafe {
-        let wp: *mut window_pane = data as _;
         let evb: *mut evbuffer = (*(*wp).event).input;
         let wpo: *mut window_pane_offset = &raw mut (*wp).pipe_offset;
         let size = EVBUFFER_LENGTH(evb);
@@ -2706,12 +2799,18 @@ unsafe extern "C-unwind" fn window_pane_read_callback(_bufev: *mut bufferevent, 
     }
 }
 
-unsafe extern "C-unwind" fn window_pane_error_callback(
+extern "C-unwind" fn window_pane_error_callback(
     _bufev: *mut bufferevent,
     _what: c_short,
     data: *mut c_void,
 ) {
-    let wp: *mut window_pane = data as _;
+    let id: PaneId = id_from_bits(data);
+    let Some(wp) = with_state(|s| s.panes.find(id)) else {
+        return;
+    };
+    let wp = wp.as_ptr();
+    // SAFETY: the table gave the pointer of a live pane, and nothing has removed it. The pointers
+    // that the pane stores for the pty and the pipe are valid while the pty is open.
     unsafe {
         log_debug!("%%{} error", (*wp).id);
         (*wp).flags |= window_pane_flags::PANE_EXITED;
@@ -2722,79 +2821,110 @@ unsafe extern "C-unwind" fn window_pane_error_callback(
     }
 }
 
-pub unsafe fn window_pane_set_event(wp: *mut window_pane) {
-    unsafe {
-        setblocking((*wp).fd, 0);
+/// Make the buffer event and the input parser of the pty of a pane, and start to read it.
+pub fn window_pane_set_event_id(id: PaneId) {
+    let Some(wp) = with_state(|s| s.panes.find(id)) else {
+        return;
+    };
+    let wp = wp.as_ptr();
+    let fd = with_state(|s| s.panes.with_any(id, |p| p.fd)).unwrap_or(-1);
 
-        (*wp).event = bufferevent_new(
-            (*wp).fd,
+    // SAFETY: the table gave the pointer of a live pane, and nothing has removed it. The buffer
+    // event is new, and the pane stores it before the input parser reads it.
+    unsafe {
+        setblocking(fd, 0);
+
+        let event = bufferevent_new(
+            fd,
             Some(window_pane_read_callback),
             None,
             Some(window_pane_error_callback),
-            wp as _,
+            id_bits(id),
         );
-        if (*wp).event.is_null() {
+        if event.is_null() {
             fatalx("out of memory");
         }
-        (*wp).ictx = input_init(wp, (*wp).event, &raw mut (*wp).palette, null_mut());
+        (*wp).event = event;
+        (*wp).ictx = input_init(wp, event, &raw mut (*wp).palette, null_mut());
 
-        bufferevent_enable((*wp).event, EV_READ | EV_WRITE);
+        bufferevent_enable(event, EV_READ | EV_WRITE);
     }
 }
 
-/// Free the queue of pending resizes of a pane, except the entry `except` (it may be null).
-pub unsafe fn window_pane_clear_resizes(wp: *mut window_pane, except: *mut window_pane_resize) {
-    unsafe {
-        for r in tailq_foreach(&raw mut (*wp).resize_queue).map(NonNull::as_ptr) {
-            if r == except {
-                continue;
+/// Free the queue of pending resizes of a pane, except the last one if `keep_last` is set.
+pub fn window_pane_clear_resizes_id(id: PaneId, keep_last: bool) {
+    with_state(|st| {
+        st.panes.with_mut_any(id, |wp| {
+            let last = wp.resize_queue.pop_back();
+            wp.resize_queue.clear();
+            if keep_last {
+                wp.resize_queue.extend(last);
             }
-            tailq_remove::<_, ()>(&raw mut (*wp).resize_queue, r);
-            free_(r);
-        }
-    }
+        })
+    });
 }
 
-pub unsafe fn window_pane_resize(wp: *mut window_pane, sx: u32, sy: u32) {
-    unsafe {
-        if sx == (*wp).sx && sy == (*wp).sy {
-            return;
-        }
-
-        screen_write_stop_sync(wp);
-
-        let r = Box::leak(Box::new(window_pane_resize {
-            sx,
-            sy,
-            osx: (*wp).sx,
-            osy: (*wp).sy,
-            entry: tailq_entry::default(),
-        }));
-        tailq_insert_tail(&raw mut (*wp).resize_queue, r);
-
-        (*wp).sx = sx;
-        (*wp).sy = sy;
-
-        log_debug!(
-            "{}: %%{} resize {}x{}",
-            "window_pane_resize",
-            (*wp).id,
-            sx,
-            sy,
-        );
-        screen_resize(&mut (*wp).base, sx, sy, (*wp).base.saved_grid.is_none());
-
-        if let Some(wme) = NonNull::new(tailq_first(&raw mut (*wp).modes)) {
-            ((*(*wme.as_ptr()).mode).resize)(wme, sx, sy);
-        }
-
-        let mut ep = events_pane_payload(pane_id_of(wp));
-        event_payload_set_uint(&mut ep, "width", sx);
-        event_payload_set_uint(&mut ep, "height", sy);
-        event_payload_set_uint(&mut ep, "old_width", r.osx);
-        event_payload_set_uint(&mut ep, "old_height", r.osy);
-        events_fire("pane-resized", ep);
+/// Set the size of a pane: queue the resize for the program in the pane, resize the screen and the
+/// mode, and fire the event.
+pub fn window_pane_resize_id(id: PaneId, sx: u32, sy: u32) {
+    let Some(same) = with_state(|st| st.panes.with_any(id, |wp| wp.sx == sx && wp.sy == sy)) else {
+        return;
+    };
+    if same {
+        return;
     }
+
+    // SAFETY: the table gives a pointer to a live or closed pane.
+    unsafe { screen_write_stop_sync(pane_ptr_any(id)) };
+
+    // The queue, the size and the screen change in one scope. The mode and the event come after
+    // it.
+    let changed = with_state(|st| {
+        st.panes.with_mut_any(id, |wp| {
+            let r = window_pane_resize {
+                sx,
+                sy,
+                osx: wp.sx,
+                osy: wp.sy,
+            };
+            wp.resize_queue.push_back(r);
+
+            wp.sx = sx;
+            wp.sy = sy;
+
+            log_debug!("{}: %%{} resize {}x{}", "window_pane_resize", wp.id, sx, sy,);
+            let reflow = wp.base.saved_grid.is_none();
+            screen_resize(&mut wp.base, sx, sy, reflow);
+
+            // SAFETY: the list is the list of modes of the pane.
+            (r, NonNull::new(unsafe { tailq_first(&raw mut wp.modes) }))
+        })
+    });
+    let Some((r, wme)) = changed else {
+        return;
+    };
+
+    if let Some(wme) = wme {
+        // SAFETY: the entry is the first of the modes of the pane. Only the mode functions change
+        // the list, and none runs here.
+        unsafe { ((*(*wme.as_ptr()).mode).resize)(wme, sx, sy) };
+    }
+
+    let mut ep = events_pane_payload(id);
+    event_payload_set_uint(&mut ep, "width", sx);
+    event_payload_set_uint(&mut ep, "height", sy);
+    event_payload_set_uint(&mut ep, "old_width", r.osx);
+    event_payload_set_uint(&mut ep, "old_height", r.osy);
+    events_fire("pane-resized", ep);
+}
+
+/// Set the size of a pane (adapter for the old callers that have a pointer).
+///
+/// # Safety
+/// `wp` is a live or closed pane.
+pub unsafe fn window_pane_resize(wp: *mut window_pane, sx: u32, sy: u32) {
+    // SAFETY: the caller gives a valid pane.
+    window_pane_resize_id(unsafe { pane_id_of(wp) }, sx, sy);
 }
 
 pub unsafe fn window_pane_set_mode(
@@ -4429,14 +4559,13 @@ pub unsafe fn window_pane_scrollbar_overlay_visible(wp: *mut window_pane) -> boo
     unsafe { window_pane_scrollbar_overlay(wp) && window_pane_scrollbar_visible(wp) }
 }
 
-/// The timer of an auto-hide scrollbar ended: hide it.
-unsafe extern "C-unwind" fn window_pane_scrollbar_timer(
-    _fd: i32,
-    _events: i16,
-    wp: NonNull<window_pane>,
-) {
-    unsafe {
-        window_pane_scrollbar_hide(wp.as_ptr());
+/// The timer of an auto-hide scrollbar ended: hide it (`arg` has the ID of the pane in the bits,
+/// see `id_bits`). A pane that is gone does nothing.
+extern "C-unwind" fn window_pane_scrollbar_timer(_fd: i32, _events: i16, arg: *mut c_void) {
+    let wp = pane_ptr_any(id_from_bits(arg));
+    if !wp.is_null() {
+        // SAFETY: the table gave the pointer of a pane that it holds.
+        unsafe { window_pane_scrollbar_hide(wp) };
     }
 }
 
@@ -4463,8 +4592,8 @@ pub unsafe fn window_pane_scrollbar_start_timer(wp: *mut window_pane) {
             tv_sec: (delay / 1000) as _,
             tv_usec: ((delay % 1000) * 1000) as _,
         };
-        evtimer_del(&raw mut (*wp).sb_auto_timer);
-        evtimer_add(&raw mut (*wp).sb_auto_timer, &tv);
+        (*wp).sb_auto_timer.del();
+        (*wp).sb_auto_timer.add(Some(&tv));
     }
 }
 
@@ -4479,7 +4608,7 @@ pub unsafe fn window_pane_scrollbar_show(wp: *mut window_pane, start_timer: bool
         }
         let changed = !(*wp).sb_auto_visible;
         (*wp).sb_auto_visible = true;
-        evtimer_del(&raw mut (*wp).sb_auto_timer);
+        (*wp).sb_auto_timer.del();
         if start_timer {
             window_pane_scrollbar_start_timer(wp);
         }
@@ -4492,9 +4621,7 @@ pub unsafe fn window_pane_scrollbar_show(wp: *mut window_pane, start_timer: bool
 /// Hide an auto-hide scrollbar now.
 pub unsafe fn window_pane_scrollbar_hide(wp: *mut window_pane) {
     unsafe {
-        if event_initialized(&raw mut (*wp).sb_auto_timer) != 0 {
-            evtimer_del(&raw mut (*wp).sb_auto_timer);
-        }
+        (*wp).sb_auto_timer.del();
         if !(*wp).sb_auto_visible {
             return;
         }
@@ -5401,6 +5528,73 @@ mod tests {
         assert_eq!(take_next_window_id(), 0);
     }
 
+    /// Each new pane gets the next ID, and the counter wraps like the C `u_int`.
+    #[test]
+    fn the_next_pane_id_counts_and_wraps() {
+        assert_eq!(take_next_pane_id(), 0);
+        assert_eq!(take_next_pane_id(), 1);
+        with_state(|st| st.next_pane.set(u32::MAX));
+        assert_eq!(take_next_pane_id(), u32::MAX);
+        assert_eq!(take_next_pane_id(), 0);
+    }
+
+    /// The queue of resizes of a pane clears whole, or keeps the last resize.
+    #[test]
+    fn the_resize_queue_clears_whole_or_keeps_the_last_resize() {
+        let (_w, p) = window_with_panes(920, 1);
+        let id = PaneId(0);
+        let fill = || {
+            with_state(|st| {
+                st.panes.with_mut_any(id, |wp| {
+                    wp.resize_queue.clear();
+                    for n in 1..=3 {
+                        wp.resize_queue.push_back(window_pane_resize {
+                            sx: n,
+                            sy: n,
+                            osx: n - 1,
+                            osy: n - 1,
+                        });
+                    }
+                })
+            });
+        };
+        let queue = || {
+            with_state(|st| {
+                st.panes.with_any(id, |wp| {
+                    wp.resize_queue.iter().map(|r| r.sx).collect::<Vec<_>>()
+                })
+            })
+            .unwrap()
+        };
+        fill();
+        window_pane_clear_resizes_id(id, true);
+        assert_eq!(queue(), [3]);
+        fill();
+        window_pane_clear_resizes_id(id, false);
+        assert!(queue().is_empty());
+        // A pane that is gone does nothing.
+        window_pane_clear_resizes_id(PaneId(99), true);
+        let _ = p;
+    }
+
+    /// The text of the last search is owned bytes: it ends at a NUL byte, and a pane that never
+    /// searched has none.
+    #[test]
+    fn the_search_text_of_a_pane_is_owned_bytes() {
+        let (_w, _p) = window_with_panes(921, 1);
+        with_state(|st| {
+            st.panes.with_mut_any(PaneId(0), |wp| {
+                assert!(wp.searchstr_ptr().is_null());
+                wp.set_searchstr(b"abc\0def");
+                // SAFETY: the pointer is the C string of the field.
+                assert_eq!(unsafe { CStr::from_ptr(wp.searchstr_ptr().cast()) }, c"abc");
+                wp.set_searchstr(b"");
+                // SAFETY: as above.
+                assert_eq!(unsafe { CStr::from_ptr(wp.searchstr_ptr().cast()) }, c"");
+            })
+        });
+    }
+
     /// Each new session gets the next ID, the format that shows the next one does not take it, and
     /// the working directory of a session is owned bytes that a set replaces.
     #[test]
@@ -5466,8 +5660,10 @@ mod tests {
         new_window(id, 1);
         let panes = (0..n)
             .map(|i| {
-                // SAFETY: all zero bytes are a valid pane.
+                // SAFETY: all zero bytes are a valid pane, except the queue of resizes.
                 let mut b = unsafe { xcalloc_box::<window_pane>() };
+                // SAFETY: the field is valid for a write, and the zero bytes are not dropped.
+                unsafe { std::ptr::write(&raw mut b.resize_queue, VecDeque::new()) };
                 b.id = i;
                 with_state(|s| s.panes.insert(PaneId(i), b, 1)).as_ptr()
             })

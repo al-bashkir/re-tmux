@@ -665,7 +665,7 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
         (*new_wp).flags &= !window_pane_flags::PANE_EXITED;
 
         sigprocmask(SIG_SETMASK, &raw mut oldset, null_mut());
-        window_pane_set_event(new_wp);
+        window_pane_set_event_id(PaneId((*new_wp).id));
 
         environ_free(child);
         spawn_fire_pane_created(sc, new_wp);
