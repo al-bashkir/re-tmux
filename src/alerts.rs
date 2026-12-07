@@ -30,11 +30,16 @@ thread_local! {
     static ALERTS_LIST: RefCell<LinkedList<NonNull<window>>> = const { RefCell::new(LinkedList::new()) };
 }
 
-unsafe extern "C-unwind" fn alerts_timer(_fd: i32, _events: i16, w: NonNull<window>) {
-    unsafe {
-        log_debug!("@{} alerts timer expired", (*w.as_ptr()).id);
-        alerts_queue(w, window_flag::SILENCE);
-    }
+/// The timer of the option `monitor-silence` (`arg` has the ID of the window in the bits, see
+/// `id_bits`). A window that is gone does nothing.
+extern "C-unwind" fn alerts_timer(_fd: i32, _events: i16, arg: *mut c_void) {
+    let id: WindowId = id_from_bits(arg);
+    let Some(w) = with_state(|st| st.windows.find(id)) else {
+        return;
+    };
+    log_debug!("@{} alerts timer expired", id.0);
+    // SAFETY: the entry is live, so the window is valid; the scope is over.
+    unsafe { alerts_queue(w, window_flag::SILENCE) };
 }
 
 unsafe extern "C-unwind" fn alerts_callback(_fd: c_int, _events: c_short, _arg: *mut c_void) {
@@ -114,22 +119,23 @@ pub(crate) unsafe fn alerts_reset_all() {
 
 unsafe fn alerts_reset(w: NonNull<window>) {
     unsafe {
-        if event_initialized(&raw const (*w.as_ptr()).alerts_timer) == 0 {
-            evtimer_set(&raw mut (*w.as_ptr()).alerts_timer, alerts_timer, w);
+        let w = w.as_ptr();
+        if !(*w).alerts_timer.initialized() {
+            (*w).alerts_timer
+                .set(alerts_timer, id_bits(WindowId((*w).id)));
         }
 
-        let w = w.as_ptr();
         (*w).flags &= !window_flag::SILENCE;
-        event_del(&raw mut (*w).alerts_timer);
+        (*w).alerts_timer.del();
 
-        let mut tv = timeval {
+        let tv = timeval {
             tv_sec: options_get_number___(&*(*w).options_ptr(), "monitor-silence"),
             tv_usec: 0,
         };
 
         log_debug!("@{} alerts timer reset {}", (*w).id, tv.tv_sec);
         if tv.tv_sec != 0 {
-            event_add(&raw mut (*w).alerts_timer, &raw mut tv);
+            (*w).alerts_timer.add(Some(&tv));
         }
     }
 }

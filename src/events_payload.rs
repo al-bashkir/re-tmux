@@ -425,7 +425,7 @@ pub unsafe fn event_payload_add_formats(
                 if !w.is_null() {
                     // SAFETY: the value holds a reference, so the window is not freed. The
                     // caller gives a valid format tree.
-                    unsafe { format_add_cstr(ft, &format!("{prefix}{key}_name"), (*w).name) };
+                    unsafe { format_add_cstr(ft, &format!("{prefix}{key}_name"), (*w).name_ptr()) };
                 }
             }
             _ => (),

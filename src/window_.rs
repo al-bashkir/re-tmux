@@ -15,7 +15,7 @@ use crate::compat::HOST_NAME_MAX;
 use crate::json::is_c_space;
 use crate::libc::{
     FIONREAD, FNM_CASEFOLD, TIOCSWINSZ, close, fnmatch, free, gethostname, gettimeofday, ioctl,
-    memset, regcomp, regex_t, regexec, regfree, winsize,
+    regcomp, regex_t, regexec, regfree, winsize,
 };
 use crate::options_::{options_create, options_get_number___};
 #[cfg(feature = "utempter")]
@@ -672,16 +672,24 @@ pub fn window_find_by_id(id: u32) -> *mut window {
     with_state(|s| s.windows.find(WindowId(id))).map_or(null_mut(), NonNull::as_ptr)
 }
 
-pub unsafe fn window_update_activity(w: NonNull<window>) {
-    unsafe {
-        gettimeofday(&raw mut (*w.as_ptr()).activity_time, null_mut());
-        alerts_queue(w, window_flag::ACTIVITY);
+/// Set the activity time of a window to now, and queue the activity alert.
+pub fn window_update_activity(id: WindowId) {
+    let tv = now();
+    let w = with_state(|st| {
+        st.windows.with_mut_any(id, |win| {
+            if let Some(tv) = tv {
+                win.activity_time = tv;
+            }
+            NonNull::from(win)
+        })
+    });
+    if let Some(w) = w {
+        // SAFETY: the table gave the pointer of a window that it holds; the scope is over.
+        unsafe { alerts_queue(w, window_flag::ACTIVITY) };
     }
 }
 
 pub unsafe fn window_create(sx: u32, sy: u32, mut xpixel: u32, mut ypixel: u32) -> *mut window {
-    static NEXT_WINDOW_ID: AtomicU32 = AtomicU32::new(0);
-
     if xpixel == 0 {
         xpixel = DEFAULT_XPIXEL;
     }
@@ -689,7 +697,7 @@ pub unsafe fn window_create(sx: u32, sy: u32, mut xpixel: u32, mut ypixel: u32) 
         ypixel = DEFAULT_YPIXEL;
     }
     unsafe {
-        let id = NEXT_WINDOW_ID.fetch_add(1, atomic::Ordering::Relaxed);
+        let id = take_next_window_id();
         let options = options_create(GLOBAL_W_OPTIONS);
         let zero_time = timeval {
             tv_sec: 0,
@@ -698,11 +706,11 @@ pub unsafe fn window_create(sx: u32, sy: u32, mut xpixel: u32, mut ypixel: u32) 
         let wn = Box::new(window {
             id,
             latest: null_mut(),
-            name: xstrdup(c!("")).as_ptr(),
-            name_event: event::zero(),
+            name: CString::default(),
+            name_event: Timer::new(),
             name_time: zero_time,
-            alerts_timer: event::zero(),
-            offset_timer: event::zero(),
+            alerts_timer: Timer::new(),
+            offset_timer: Timer::new(),
             activity_time: zero_time,
             creation_time: zero_time,
             active_id: None,
@@ -716,7 +724,7 @@ pub unsafe fn window_create(sx: u32, sy: u32, mut xpixel: u32, mut ypixel: u32) 
             panes: Vec::new(),
             lastlayout: -1,
             layout: LayoutTree::new(),
-            old_layout: null_mut(),
+            old_layout: None,
             sx,
             sy,
             manual_sx: sx,
@@ -748,7 +756,7 @@ pub unsafe fn window_create(sx: u32, sy: u32, mut xpixel: u32, mut ypixel: u32) 
         if gettimeofday(&raw mut (*w).creation_time, null_mut()) != 0 {
             fatal("gettimeofday failed");
         }
-        window_update_activity(NonNull::new_unchecked(w));
+        window_update_activity(WindowId(id));
 
         log_debug!(
             "{}: @{} create {}x{} ({}x{})",
@@ -789,26 +797,18 @@ unsafe fn window_destroy(w: *mut window) {
         if let Some(root) = layout_saved_root(wid) {
             layout_free_cell_id(wid, root, false);
         }
-        free((*w).old_layout as _);
+        (*w).old_layout = None;
 
         menu_destroy(w);
         window_destroy_panes(w);
 
-        if event_initialized(&raw mut (*w).name_event) != 0 {
-            event_del(&raw mut (*w).name_event);
-        }
-
-        if event_initialized(&raw mut (*w).alerts_timer) != 0 {
-            event_del(&raw mut (*w).alerts_timer);
-        }
-        if event_initialized(&raw mut (*w).offset_timer) != 0 {
-            event_del(&raw mut (*w).offset_timer);
-        }
+        (*w).name_event.del();
+        (*w).alerts_timer.del();
+        (*w).offset_timer.del();
 
         // The drop frees the options here, as `options_free` did.
         drop((*w).options.take());
 
-        free((*w).name as _);
         let removed = with_state(|s| s.windows.remove(WindowId((*w).id)));
         debug_assert!(removed.as_deref().is_some_and(|b| std::ptr::eq(b, w)));
         // The drop frees the window (its options are taken out above, so it frees nothing else).
@@ -961,21 +961,14 @@ pub unsafe fn window_pane_remove_ref(wp: *mut window_pane, from: *const u8) {
 }
 
 /// Fire the event for a renamed window with the old and the new name.
-unsafe fn window_fire_renamed(w: *mut window, old_name: &[u8]) {
-    unsafe {
-        let mut ep = event_payload_create();
-        let id = window_id_of(w);
+fn window_fire_renamed(id: WindowId, old_name: &[u8], new_name: &[u8]) {
+    let mut ep = event_payload_create();
 
-        events_set_target_window(&mut ep, id);
-        event_payload_set_window_id(&mut ep, "window", id);
-        event_payload_set_string(&mut ep, "old_name", old_name);
-        event_payload_set_string(
-            &mut ep,
-            "new_name",
-            CStr::from_ptr((*w).name.cast()).to_bytes(),
-        );
-        events_fire("window-renamed", ep);
-    }
+    events_set_target_window(&mut ep, id);
+    event_payload_set_window_id(&mut ep, "window", id);
+    event_payload_set_string(&mut ep, "old_name", old_name);
+    event_payload_set_string(&mut ep, "new_name", new_name);
+    events_fire("window-renamed", ep);
 }
 
 /// Fire the event for a new active pane of a window, with the pane that was active before it.
@@ -1057,18 +1050,44 @@ unsafe fn window_fire_pane_mode_changed(
     }
 }
 
-pub unsafe fn window_set_name(w: *mut window, new_name: *const u8, untrusted: bool) {
-    unsafe {
-        if let Some(name) = clean_name(new_name, untrusted) {
-            let last = CStr::from_ptr((*w).name.cast()).to_bytes().to_vec();
-            free_((*w).name);
-            (*w).name = xstrdup__(&name);
-            window_fire_renamed(w, &last);
-        }
+/// Rename a window to the cleaned name (`clean_name_bytes`), and fire the event with the old and
+/// the new name. The name stays if it is not valid UTF-8, and nothing is fired. The event fires
+/// after the name is set, outside any scope.
+pub fn window_set_name_id(id: WindowId, new_name: &[u8], untrusted: bool) {
+    let Some(name) = clean_name_bytes(new_name, untrusted) else {
+        return;
+    };
+    let names = with_state(|st| {
+        st.windows.with_mut_any(id, |win| {
+            let old = win.name_bytes().to_vec();
+            win.set_name_bytes(name.as_bytes());
+            (old, win.name_bytes().to_vec())
+        })
+    });
+    if let Some((old, new)) = names {
+        window_fire_renamed(id, &old, &new);
     }
 }
 
-pub unsafe fn window_resize(w: *mut window, sx: u32, sy: u32, mut xpixel: i32, mut ypixel: i32) {
+/// Rename a window (adapter for the old callers, which have a pointer and a C string).
+///
+/// # Safety
+/// `w` is a valid window and `new_name` a NUL terminated string.
+pub unsafe fn window_set_name(w: *mut window, new_name: *const u8, untrusted: bool) {
+    // SAFETY: the caller gives a valid window and a C string.
+    unsafe {
+        window_set_name_id(
+            WindowId((*w).id),
+            CStr::from_ptr(new_name.cast()).to_bytes(),
+            untrusted,
+        );
+    }
+}
+
+/// Set the size of a window, and the size of its cells in pixels (-1: keep it; 0: the default).
+/// A menu of the window is resized and the clients redraw the window; the redraw scenes of the
+/// window are out of date after it.
+pub fn window_resize_id(id: WindowId, sx: u32, sy: u32, mut xpixel: i32, mut ypixel: i32) {
     if xpixel == 0 {
         xpixel = DEFAULT_XPIXEL as i32;
     }
@@ -1076,72 +1095,108 @@ pub unsafe fn window_resize(w: *mut window, sx: u32, sy: u32, mut xpixel: i32, m
         ypixel = DEFAULT_YPIXEL as i32;
     }
 
-    unsafe {
-        log_debug!(
-            "{}: @{} resize {}x{} ({}x{})",
-            "window_resize",
-            (*w).id,
-            sx,
-            sy,
-            if xpixel == -1 {
-                (*w).xpixel
-            } else {
-                xpixel as u32
-            },
-            if ypixel == -1 {
-                (*w).ypixel
-            } else {
-                ypixel as u32
-            },
-        );
+    let Some((old_xpixel, old_ypixel)) =
+        with_state(|st| st.windows.with_any(id, |win| (win.xpixel, win.ypixel)))
+    else {
+        return;
+    };
+    log_debug!(
+        "{}: @{} resize {}x{} ({}x{})",
+        "window_resize",
+        id.0,
+        sx,
+        sy,
+        if xpixel == -1 {
+            old_xpixel
+        } else {
+            xpixel as u32
+        },
+        if ypixel == -1 {
+            old_ypixel
+        } else {
+            ypixel as u32
+        },
+    );
 
-        (*w).sx = sx;
-        (*w).sy = sy;
-        if !(*w).menu.is_null() {
-            menu_resize((*w).menu, w);
+    let menu = with_state(|st| {
+        st.windows.with_mut_any(id, |win| {
+            win.sx = sx;
+            win.sy = sy;
+            win.menu
+        })
+    })
+    .unwrap_or(null_mut());
+    let w = window_ptr_any(id);
+    if !menu.is_null() {
+        // SAFETY: the table gave the pointer of the window and of its menu, and the scope is over.
+        unsafe {
+            menu_resize(menu, w);
             server_redraw_window(w);
         }
-        if xpixel != -1 {
-            (*w).xpixel = xpixel as u32;
-        }
-        if ypixel != -1 {
-            (*w).ypixel = ypixel as u32;
-        }
-        redraw_invalidate_scene(w);
+    }
+    with_state(|st| {
+        st.windows.with_mut_any(id, |win| {
+            if xpixel != -1 {
+                win.xpixel = xpixel as u32;
+            }
+            if ypixel != -1 {
+                win.ypixel = ypixel as u32;
+            }
+        })
+    });
+    // SAFETY: the table gave the pointer of the window, and the scope is over.
+    unsafe { redraw_invalidate_scene(w) };
+}
+
+/// Tell the kernel the size of the terminal of a pty (adapter for `ioctl`).
+fn pty_set_window_size(fd: c_int, ws: winsize) -> bool {
+    // SAFETY: TIOCSWINSZ reads a `winsize` and keeps no pointer to it.
+    unsafe { ioctl(fd, TIOCSWINSZ, &ws) != -1 }
+}
+
+/// Tell the program in a pane that the pane has a new size.
+pub fn window_pane_send_resize_id(wp: PaneId, sx: u32, sy: u32) {
+    let Some((fd, window)) = with_state(|st| st.panes.with_any(wp, |p| (p.fd, p.window_id))) else {
+        return;
+    };
+    if fd == -1 {
+        return;
+    }
+
+    log_debug!(
+        "{}: %%{} resize to {},{}",
+        "window_pane_send_resize",
+        wp.0,
+        sx,
+        sy,
+    );
+
+    let (xpixel, ypixel) = window
+        .and_then(|w| with_state(|st| st.windows.with_any(w, |win| (win.xpixel, win.ypixel))))
+        .unwrap_or((0, 0));
+    // SAFETY: all zero bytes are a valid `winsize`.
+    let mut ws: winsize = unsafe { core::mem::zeroed() };
+    ws.ws_col = sx as u16;
+    ws.ws_row = sy as u16;
+    // C makes these sums in unsigned int and truncates them to 16 bits.
+    ws.ws_xpixel = (xpixel as u16).wrapping_mul(ws.ws_col);
+    ws.ws_ypixel = (ypixel as u16).wrapping_mul(ws.ws_row);
+
+    // TODO sun ifdef
+
+    if !pty_set_window_size(fd, ws) {
+        fatal("ioctl failed");
     }
 }
 
+/// Tell the program in a pane that the pane has a new size (adapter for the old callers, which
+/// have a pointer).
+///
+/// # Safety
+/// `wp` is a valid pane.
 pub unsafe fn window_pane_send_resize(wp: *mut window_pane, sx: u32, sy: u32) {
-    unsafe {
-        let w = (*wp).window;
-        let mut ws: winsize = core::mem::zeroed();
-
-        if (*wp).fd == -1 {
-            return;
-        }
-
-        log_debug!(
-            "{}: %%{} resize to {},{}",
-            "window_pane_send_resize",
-            (*wp).id,
-            sx,
-            sy,
-        );
-
-        memset(&raw mut ws as _, 0, size_of::<winsize>());
-
-        ws.ws_col = sx as u16;
-        ws.ws_row = sy as u16;
-        // C makes these sums in unsigned int and truncates them to 16 bits.
-        ws.ws_xpixel = ((*w).xpixel as u16).wrapping_mul(ws.ws_col);
-        ws.ws_ypixel = ((*w).ypixel as u16).wrapping_mul(ws.ws_row);
-
-        // TODO sun ifdef
-
-        if ioctl((*wp).fd, TIOCSWINSZ, &ws) == -1 {
-            fatal("ioctl failed");
-        }
-    }
+    // SAFETY: the caller gives a valid pane.
+    window_pane_send_resize_id(unsafe { pane_id_of(wp) }, sx, sy);
 }
 
 /// Has the window a floating pane?
@@ -2263,51 +2318,45 @@ pub unsafe fn window_destroy_panes(w: *mut window) {
     window_destroy_panes_id(unsafe { window_id_of(w) });
 }
 
-pub unsafe fn window_printable_flags(wl: *mut winlink, escape: i32) -> *const u8 {
-    static mut FLAGS: [u8; 32] = [0; 32];
-
+/// The flags of a winlink for the `window_flags` format: # activity (## with `escape`), ! bell,
+/// ~ silence, * current, - last, M marked, O modal, Z zoomed.
+///
+/// # Safety
+/// `wl` is a valid winlink with a valid session and window.
+pub unsafe fn window_printable_flags(wl: *mut winlink, escape: i32) -> String {
+    // SAFETY: the caller gives a valid winlink with a session and a window.
     unsafe {
         let s = (*wl).session;
 
-        let mut pos = 0;
+        let mut flags = String::with_capacity(12);
         if (*wl).flags.intersects(winlink_flags::WINLINK_ACTIVITY) {
-            FLAGS[pos] = b'#';
-            pos += 1;
+            flags.push('#');
             if escape != 0 {
-                FLAGS[pos] = b'#';
-                pos += 1;
+                flags.push('#');
             }
         }
         if (*wl).flags.intersects(winlink_flags::WINLINK_BELL) {
-            FLAGS[pos] = b'!';
-            pos += 1;
+            flags.push('!');
         }
         if (*wl).flags.intersects(winlink_flags::WINLINK_SILENCE) {
-            FLAGS[pos] = b'~';
-            pos += 1;
+            flags.push('~');
         }
         if wl == (*s).curw {
-            FLAGS[pos] = b'*';
-            pos += 1;
+            flags.push('*');
         }
         if wl == session_lastw_first(s) {
-            FLAGS[pos] = b'-';
-            pos += 1;
+            flags.push('-');
         }
         if server_check_marked() && wl == marked_wl() {
-            FLAGS[pos] = b'M';
-            pos += 1;
+            flags.push('M');
         }
         if !(*(*wl).window).modal.is_null() {
-            FLAGS[pos] = b'O';
-            pos += 1;
+            flags.push('O');
         }
         if (*(*wl).window).flags.intersects(window_flag::ZOOMED) {
-            FLAGS[pos] = b'Z';
-            pos += 1;
+            flags.push('Z');
         }
-        FLAGS[pos] = b'\0';
-        &raw mut FLAGS as *mut u8
+        flags
     }
 }
 
@@ -4788,6 +4837,7 @@ mod tests {
             std::ptr::write(&raw mut b.z_index, Vec::new());
             std::ptr::write(&raw mut b.last_panes, Vec::new());
             std::ptr::write(&raw mut b.layout, LayoutTree::new());
+            std::ptr::write(&raw mut b.name, CString::default());
         }
         b.id = id;
         // SAFETY: a set of options with no parent.
@@ -5339,6 +5389,16 @@ mod tests {
             assert_eq!((*s).lastw, [(*b).id]);
             assert!(!(*a).flags.intersects(winlink_flags::WINLINK_VISITED));
         }
+    }
+
+    /// Each new window gets the next ID, and the counter wraps like the C `u_int`.
+    #[test]
+    fn the_next_window_id_counts_and_wraps() {
+        assert_eq!(take_next_window_id(), 0);
+        assert_eq!(take_next_window_id(), 1);
+        with_state(|st| st.next_window.set(u32::MAX));
+        assert_eq!(take_next_window_id(), u32::MAX);
+        assert_eq!(take_next_window_id(), 0);
     }
 
     /// Each new session gets the next ID, the format that shows the next one does not take it, and

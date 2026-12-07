@@ -155,9 +155,14 @@ unsafe fn control_window_renamed_cb(_name: &str, ep: &event_payload, _sink_data:
             let cs = (*c).session;
 
             if !winlink_find_by_window_id(&raw mut (*cs).windows, (*w).id).is_null() {
-                control_notify_write!(c, "%window-renamed @{} {}", (*w).id, _s((*w).name));
+                control_notify_write!(c, "%window-renamed @{} {}", (*w).id, _s((*w).name_ptr()));
             } else {
-                control_notify_write!(c, "%unlinked-window-renamed @{} {}", (*w).id, _s((*w).name));
+                control_notify_write!(
+                    c,
+                    "%unlinked-window-renamed @{} {}",
+                    (*w).id,
+                    _s((*w).name_ptr())
+                );
             }
         }
     }

@@ -245,7 +245,7 @@ unsafe fn winlink_key_of<'a>(wl: *mut winlink) -> (winlink_key<'a>, *mut winlink
         let w = (*wl).window;
         let key = winlink_key {
             idx: (*wl).idx,
-            name: cstr_bytes((*w).name).unwrap_or_default(),
+            name: (*w).name_bytes(),
             creation: (*w).creation_time,
             activity: (*w).activity_time,
             sx: (*w).sx,

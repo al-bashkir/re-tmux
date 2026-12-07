@@ -211,12 +211,14 @@ unsafe fn screen_write_lines<'a>(ctx: *const screen_write_ctx) -> &'a mut [scree
     }
 }
 
-unsafe extern "C-unwind" fn screen_write_offset_timer(_fd: i32, _events: i16, w: NonNull<window>) {
-    // SAFETY: libevent calls this with the window that the timer was set for, and the window
-    // removes the timer before it is freed.
-    unsafe {
-        tty_update_window_offset(w.as_ptr());
-    }
+/// The timer that delays the update of the offset of the clients after a cursor move (`arg` has
+/// the ID of the window in the bits, see `id_bits`). A window that is gone does nothing.
+extern "C-unwind" fn screen_write_offset_timer(_fd: i32, _events: i16, arg: *mut c_void) {
+    let Some(w) = with_state(|st| st.windows.find(id_from_bits::<WindowId>(arg))) else {
+        return;
+    };
+    // SAFETY: the entry is live, so the window is valid.
+    unsafe { tty_update_window_offset(w.as_ptr()) };
 }
 
 /// Set cursor position.
@@ -252,15 +254,12 @@ unsafe fn screen_write_set_cursor(ctx: *mut screen_write_ctx, mut cx: i32, mut c
         }
         let w = (*wp).window;
 
-        if event_initialized(&raw mut (*w).offset_timer) == 0 {
-            evtimer_set(
-                &raw mut (*w).offset_timer,
-                screen_write_offset_timer,
-                NonNull::new_unchecked(w),
-            );
+        if !(*w).offset_timer.initialized() {
+            (*w).offset_timer
+                .set(screen_write_offset_timer, id_bits(WindowId((*w).id)));
         }
-        if evtimer_pending(&raw mut (*w).offset_timer, null_mut()) == 0 {
-            evtimer_add(&raw mut (*w).offset_timer, &raw const tv);
+        if !(*w).offset_timer.pending() {
+            (*w).offset_timer.add(Some(&tv));
         }
     }
 }

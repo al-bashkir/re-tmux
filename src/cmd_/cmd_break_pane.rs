@@ -184,12 +184,13 @@ pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
         (*w).latest = tc as *mut c_void;
 
         // (C 3.7 64e83caf04 has the test the wrong way round here, with a NULL forbid.)
-        free_((*w).name);
         if name.is_null() {
-            (*w).name = xstrdup__(&default_window_name(w));
+            let name = default_window_name(w);
+            (*w).set_name_bytes(name.as_bytes());
         } else {
             // check_name has accepted the name, so clean_name gives one.
-            (*w).name = xstrdup__(&clean_name(name, false).unwrap_or_default());
+            let name = clean_name(name, false).unwrap_or_default();
+            (*w).set_name_bytes(name.as_bytes());
             options_set_number((*w).options_ptr(), "automatic-rename", 0);
         }
         window_set_fill_cells(w);

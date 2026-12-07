@@ -3262,7 +3262,7 @@ pub unsafe fn format_cb_window_end_flag(ft: *mut format_tree) -> format_table_ty
 pub unsafe fn format_cb_window_flags(ft: *mut format_tree) -> format_table_type {
     unsafe {
         if !(*ft).wl.is_null() {
-            return format!("{}", _s(window_printable_flags((*ft).wl, 1))).into();
+            return window_printable_flags((*ft).wl, 1).into();
         }
         format_table_type::None
     }
@@ -3397,7 +3397,7 @@ pub unsafe fn format_cb_window_modal_pane(ft: *mut format_tree) -> format_table_
 pub unsafe fn format_cb_window_name(ft: *mut format_tree) -> format_table_type {
     unsafe {
         if !(*ft).w.is_null() {
-            return format!("{}", _s((*(*ft).w).name)).into();
+            return format!("{}", _s((*(*ft).w).name_ptr())).into();
         }
         format_table_type::None
     }
@@ -3449,7 +3449,7 @@ pub unsafe fn format_cb_window_panes(ft: *mut format_tree) -> format_table_type 
 pub unsafe fn format_cb_window_raw_flags(ft: *mut format_tree) -> format_table_type {
     unsafe {
         if !(*ft).wl.is_null() {
-            return format!("{}", _s(window_printable_flags((*ft).wl, 0))).into();
+            return window_printable_flags((*ft).wl, 0).into();
         }
         format_table_type::None
     }
@@ -5228,7 +5228,7 @@ pub unsafe fn format_window_name(es: *mut format_expand_state, fmt: *const u8) -
 
         let name = format_expand1(es, fmt);
         for wl in session_winlinks((*ft).s).map(NonNull::as_ptr) {
-            if strcmp((*(*wl).window).name, name) == 0 {
+            if strcmp((*(*wl).window).name_ptr(), name) == 0 {
                 free_(name);
                 return xstrdup(c!("1")).as_ptr();
             }

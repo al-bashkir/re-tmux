@@ -229,16 +229,13 @@ pub unsafe fn spawn_window(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut 
 
         // Set the name of the new window.
         if !(*sc).flags.intersects(SPAWN_RESPAWN) {
-            free_((*w).name);
             // The name was checked, expanded and cleaned by the command.
             if !(*sc).name.is_null() {
-                (*w).name = xstrdup((*sc).name).as_ptr();
+                (*w).set_name_bytes(CStr::from_ptr((*sc).name.cast()).to_bytes());
                 options_set_number((*w).options_ptr(), "automatic-rename", 0);
             } else {
-                (*w).name = CString::new(default_window_name(w))
-                    .unwrap()
-                    .into_raw()
-                    .cast();
+                let name = default_window_name(w);
+                (*w).set_name_bytes(name.as_bytes());
             }
             window_set_fill_cells(w);
         }

@@ -1163,11 +1163,7 @@ unsafe fn window_tree_search(
             }
             window_tree_type::WINDOW_TREE_WINDOW => {
                 if let (Some(_s), Some(wl)) = (s, wl) {
-                    return mode_tree_find(
-                        CStr::from_ptr((*(*wl.as_ptr()).window).name.cast()).to_bytes(),
-                        ss,
-                        icase,
-                    );
+                    return mode_tree_find((*(*wl.as_ptr()).window).name_bytes(), ss, icase);
                 }
             }
             window_tree_type::WINDOW_TREE_PANE => {

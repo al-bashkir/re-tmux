@@ -76,7 +76,7 @@ unsafe fn cmd_new_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retv
             } else if !wname.is_null() {
                 // The name is expanded already (C expands it a second time here).
                 for wl in session_winlinks(s).map(NonNull::as_ptr) {
-                    if libc::strcmp((*(*wl).window).name, wname) != 0 {
+                    if libc::strcmp((*(*wl).window).name_ptr(), wname) != 0 {
                         continue;
                     }
                     if new_wl.is_null() {

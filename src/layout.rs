@@ -274,15 +274,9 @@ pub fn layout_option_percentage(w: WindowId, name: &str, total: u32) -> Option<u
     }
 }
 
-/// Set the size of a window (adapter for `window_resize`, which takes a pointer). The size in
-/// pixels is not changed.
+/// Set the size of a window. The size in pixels is not changed.
 pub fn layout_resize_window(w: WindowId, sx: u32, sy: u32) {
-    let w = window_ptr_any(w);
-    if w.is_null() {
-        return;
-    }
-    // SAFETY: the table gives the pointer of a window.
-    unsafe { window_resize(w, sx, sy, -1, -1) };
+    window_resize_id(w, sx, sy, -1, -1);
 }
 
 /// Redraw the clients that show a window (adapter for `server_redraw_window`).

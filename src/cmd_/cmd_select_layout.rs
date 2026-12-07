@@ -86,9 +86,9 @@ unsafe fn cmd_select_layout_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
                     previous = true;
                 }
 
-                oldlayout = (*w).old_layout;
+                oldlayout = (*w).old_layout.take();
                 (*w).old_layout = layout_dump(window_id_of(w), true, layout_client_flags(c))
-                    .map_or_default(|s| CString::new(s).unwrap().into_raw().cast());
+                    .and_then(|s| CString::new(s).ok());
 
                 if next || previous {
                     if next {
@@ -107,7 +107,7 @@ unsafe fn cmd_select_layout_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
                 let layoutname = if args_count(args) != 0 {
                     args_string(args, 0)
                 } else if args_has(args, 'o') {
-                    oldlayout
+                    oldlayout.as_ref().map_or(null(), |s| s.as_ptr().cast())
                 } else {
                     null()
                 };
@@ -133,12 +133,11 @@ unsafe fn cmd_select_layout_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
                     break 'changed;
                 }
 
-                free_(oldlayout);
                 return cmd_retval::CMD_RETURN_NORMAL;
             }
 
             // changed:
-            free_(oldlayout);
+            drop(oldlayout);
             recalculate_sizes();
             server_redraw_window(w);
             events_fire_window("window-layout-changed", window_id_of(w));
@@ -146,7 +145,6 @@ unsafe fn cmd_select_layout_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
         }
 
         // error:
-        free_((*w).old_layout);
         (*w).old_layout = oldlayout;
         cmd_retval::CMD_RETURN_ERROR
     }

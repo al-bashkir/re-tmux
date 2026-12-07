@@ -744,12 +744,13 @@ pub fn session_set_current_id(s: SessionId, wl: Option<WinlinkId>) -> WindowMove
         }
     }
     winlink_clear_flags_id(wl);
-    if let Some(w) = window.and_then(|w| NonNull::new(window_ptr_any(w))) {
-        // SAFETY: `w` is the pointer of a window in its table.
-        unsafe { window_update_activity(w) };
-        // SAFETY: as above; the function only compares the pointer with the windows of the
-        // clients.
-        unsafe { tty_update_window_offset(w.as_ptr()) };
+    if let Some(w) = window {
+        window_update_activity(w);
+        if let Some(w) = NonNull::new(window_ptr_any(w)) {
+            // SAFETY: `w` is the pointer of a window in its table; the function only compares
+            // the pointer with the windows of the clients.
+            unsafe { tty_update_window_offset(w.as_ptr()) };
+        }
     }
     session_fire_window_changed(s, wl, old);
     WindowMove::Moved

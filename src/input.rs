@@ -1219,7 +1219,7 @@ pub unsafe fn input_parse_buffer(wp: *mut window_pane, buf: *const u8, len: usiz
         }
 
         (*wp).output_generation = (*wp).output_generation.wrapping_add(1);
-        window_update_activity(NonNull::new((*wp).window).unwrap());
+        window_update_activity(window_id_of((*wp).window));
         if !(*wp).flags.intersects(window_pane_flags::PANE_ACTIVITY) {
             (*wp).flags |= window_pane_flags::PANE_ACTIVITY;
             events_fire_pane("pane-activity", pane_id_of(wp));

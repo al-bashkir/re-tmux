@@ -1581,12 +1581,17 @@ struct window {
     id: u32,
     latest: *mut c_void,
 
-    name: *mut u8,
-    name_event: event,
+    /// The name of the window. Read it with `name_bytes` or `name_ptr`; write it with
+    /// `set_name_bytes` or `window_set_name_id`.
+    name: CString,
+    /// The timer that ends the wait before the next automatic rename.
+    name_event: Timer,
     name_time: timeval,
 
-    alerts_timer: event,
-    offset_timer: event,
+    /// The timer of the option `monitor-silence`, and the timer that delays the update of the
+    /// offset of a client after a cursor move.
+    alerts_timer: Timer,
+    offset_timer: Timer,
 
     activity_time: timeval,
     creation_time: timeval,
@@ -1615,7 +1620,8 @@ struct window {
     /// The layout cells, the root of the layout that is drawn, and the root that is saved while
     /// the window is zoomed.
     layout: LayoutTree,
-    old_layout: *mut u8,
+    /// The layout string that the window had before the last select-layout.
+    old_layout: Option<CString>,
 
     sx: u32,
     sy: u32,
@@ -1659,6 +1665,24 @@ struct window {
 }
 
 impl window {
+    /// The name of the window.
+    fn name_bytes(&self) -> &[u8] {
+        self.name.to_bytes()
+    }
+
+    /// The name of the window as a C string (adapter for the old code that passes it to C string
+    /// functions). The pointer is valid until the name changes.
+    fn name_ptr(&self) -> *const u8 {
+        self.name.as_ptr().cast()
+    }
+
+    /// Set the name of the window, without an event. The name ends at its first NUL byte, as a C
+    /// string does.
+    fn set_name_bytes(&mut self, name: &[u8]) {
+        let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+        self.name = CString::new(&name[..end]).unwrap_or_default();
+    }
+
     /// The options of the window, or null after `window_destroy` took them (adapter for the old
     /// code that reads options through a raw pointer). The pointer is valid as long as the
     /// options are in the field.

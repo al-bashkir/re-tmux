@@ -592,6 +592,8 @@ pub struct ServerState {
     pub next_layout_cell: Cell<u64>,
     /// The ID of the next session. It wraps like the other 32-bit IDs.
     pub next_session: Cell<u32>,
+    /// The ID of the next window. It wraps like the C `u_int` counter.
+    pub next_window: Cell<u32>,
     /// The ID of the next key table. It wraps like the other 32-bit IDs.
     pub next_key_table: Cell<u32>,
     /// The `active_point` of the next pane that becomes active. It wraps like the C counter.
@@ -636,6 +638,7 @@ impl ServerState {
             next_winlink: Cell::new(0),
             next_layout_cell: Cell::new(0),
             next_session: Cell::new(0),
+            next_window: Cell::new(0),
             session_names: RefCell::new(BTreeMap::new()),
             session_groups: RefCell::new(BTreeMap::new()),
             session_groups_borrows: Cell::new(0),
@@ -829,6 +832,15 @@ pub fn take_next_session_id() -> u32 {
     with_state(|st| {
         let id = st.next_session.get();
         st.next_session.set(id.wrapping_add(1));
+        id
+    })
+}
+
+/// Take the ID of a new window. Each call gives the next ID; it wraps like the C counter.
+pub fn take_next_window_id() -> u32 {
+    with_state(|st| {
+        let id = st.next_window.get();
+        st.next_window.set(id.wrapping_add(1));
         id
     })
 }
@@ -2388,6 +2400,8 @@ mod tests {
         };
         // SAFETY: the field is valid for a write, and the zero bytes of a tree are not dropped.
         unsafe { std::ptr::write(&raw mut w.layout, crate::LayoutTree::new()) };
+        // SAFETY: as above; the zero bytes of a `CString` are not valid, and are not dropped.
+        unsafe { std::ptr::write(&raw mut w.name, std::ffi::CString::default()) };
         w.id = 11;
         wp.id = 12;
         // A session and a client have fields that are not valid as zero bytes (a name, a

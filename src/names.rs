@@ -11,18 +11,16 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::event_::{event_add, event_initialized};
 use crate::libc::{gettimeofday, memcpy, strchr, strcmp, strcspn, strlen, strncmp};
 use crate::options_::*;
 use crate::*;
 
-pub unsafe extern "C-unwind" fn name_time_callback(
-    _fd: c_int,
-    _events: c_short,
-    w: NonNull<window>,
-) {
-    unsafe {
-        log_debug!("@{} timer expired", (*w.as_ptr()).id);
+/// The timer of the wait before the next automatic rename (`arg` has the ID of the window in the
+/// bits, see `id_bits`). A window that is gone does nothing.
+extern "C-unwind" fn name_time_callback(_fd: c_int, _events: c_short, arg: *mut c_void) {
+    let id: WindowId = id_from_bits(arg);
+    if with_state(|st| st.windows.find(id)).is_some() {
+        log_debug!("@{} timer expired", id.0);
     }
 }
 
@@ -66,18 +64,15 @@ pub unsafe fn check_window_name(w: *mut window) {
         gettimeofday(&raw mut tv, null_mut());
         let left = name_time_expired(w, &raw mut tv);
         if left != 0 {
-            if event_initialized(&raw mut (*w).name_event) == 0 {
-                evtimer_set(
-                    &raw mut (*w).name_event,
-                    name_time_callback,
-                    NonNull::new_unchecked(w),
-                );
+            if !(*w).name_event.initialized() {
+                (*w).name_event
+                    .set(name_time_callback, id_bits(WindowId((*w).id)));
             }
-            if evtimer_pending(&raw mut (*w).name_event, null_mut()) == 0 {
+            if !(*w).name_event.pending() {
                 log_debug!("@{} timer queued ({})", (*w).id, left);
                 timerclear(&raw mut next);
                 next.tv_usec = left as libc::suseconds_t;
-                event_add(&raw mut (*w).name_event, &raw const next);
+                (*w).name_event.add(Some(&next));
             } else {
                 log_debug!("@{} timer already queued ({})", (*w).id, left);
             }
@@ -88,20 +83,23 @@ pub unsafe fn check_window_name(w: *mut window) {
             &raw const tv as _,
             size_of::<timeval>(),
         );
-        if event_initialized(&raw mut (*w).name_event) != 0 {
-            evtimer_del(&raw mut (*w).name_event);
-        }
+        (*w).name_event.del();
 
         (*(*w).active).flags &= !window_pane_flags::PANE_CHANGED;
 
         let name = format_window_name(w);
-        if strcmp(name, (*w).name) != 0 {
-            log_debug!("@{} name {} (was {})", (*w).id, _s(name), _s((*w).name));
+        if strcmp(name, (*w).name_ptr()) != 0 {
+            log_debug!(
+                "@{} name {} (was {})",
+                (*w).id,
+                _s(name),
+                _s((*w).name_ptr())
+            );
             window_set_name(w, name, true);
             server_redraw_window_borders(w);
             server_status_window(w);
         } else {
-            log_debug!("@{} not changed (still {})", (*w).id, _s((*w).name));
+            log_debug!("@{} not changed (still {})", (*w).id, _s((*w).name_ptr()));
         }
 
         free(name as _);

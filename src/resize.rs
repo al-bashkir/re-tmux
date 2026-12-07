@@ -65,7 +65,7 @@ pub unsafe fn resize_window(w: *mut window, mut sx: u32, mut sy: u32, xpixel: i3
         if sy < root.sy {
             sy = root.sy;
         }
-        window_resize(w, sx, sy, xpixel, ypixel);
+        window_resize_id(window_id_of(w), sx, sy, xpixel, ypixel);
         log_debug!(
             "{}: @{} resized to {}x{}; layout {}x{}",
             "resize_window",
