@@ -29,7 +29,7 @@ pub static CMD_BREAK_PANE_ENTRY: cmd_entry = cmd_entry {
     ),
 
     flags: cmd_flag::empty(),
-    exec: cmd_break_pane_exec,
+    exec: CmdExec::Raw(cmd_break_pane_exec),
 };
 
 /// Lift a tiled pane out of the layout and make it floating (break-pane -W). The size and the

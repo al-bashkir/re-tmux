@@ -884,7 +884,15 @@ pub unsafe fn cmdq_fire_command(item: *mut cmdq_item) -> cmd_retval {
 
             // log_debug_!("entry_name: {}", PercentS((*entry).name));
 
-            retval = (entry.exec)(cmd, item);
+            retval = match entry.exec {
+                CmdExec::Raw(exec) => exec(cmd, item),
+                CmdExec::Safe(exec) => {
+                    // The list keeps the command alive while the exec runs, even if the item goes.
+                    let list = (*item).cmdlist.clone();
+                    let cmd = list.as_ref().and_then(|list| list.cmds.get((*item).index));
+                    cmd.map_or(cmd_retval::CMD_RETURN_ERROR, |cmd| exec(cmd, id))
+                }
+            };
             if retval == cmd_retval::CMD_RETURN_ERROR {
                 break 'out;
             }

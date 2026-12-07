@@ -29,7 +29,7 @@ pub static CMD_SWAP_PANE_ENTRY: cmd_entry = cmd_entry {
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
 
     flags: cmd_flag::empty(),
-    exec: cmd_swap_pane_exec,
+    exec: CmdExec::Raw(cmd_swap_pane_exec),
 };
 
 /// The first pane from `wp` on, in the list order, with a tiled cell, or null.

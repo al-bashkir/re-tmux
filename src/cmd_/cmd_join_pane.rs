@@ -31,7 +31,7 @@ pub static CMD_JOIN_PANE_ENTRY: cmd_entry = cmd_entry {
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
 
     flags: cmd_flag::empty(),
-    exec: cmd_join_pane_exec,
+    exec: CmdExec::Raw(cmd_join_pane_exec),
 };
 
 pub static CMD_MOVE_PANE_ENTRY: cmd_entry = cmd_entry {
@@ -49,7 +49,7 @@ pub static CMD_MOVE_PANE_ENTRY: cmd_entry = cmd_entry {
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
 
     flags: cmd_flag::empty(),
-    exec: cmd_join_pane_exec,
+    exec: CmdExec::Raw(cmd_join_pane_exec),
 };
 
 /// The first pane in the Z order that is not floating (a hidden floating pane is floating), or null.

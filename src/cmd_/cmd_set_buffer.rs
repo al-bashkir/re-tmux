@@ -23,7 +23,7 @@ pub static CMD_SET_BUFFER_ENTRY: cmd_entry = cmd_entry {
     flags: cmd_flag::CMD_AFTERHOOK
         .union(cmd_flag::CMD_CLIENT_TFLAG)
         .union(cmd_flag::CMD_CLIENT_CANFAIL),
-    exec: cmd_set_buffer_exec,
+    exec: CmdExec::Raw(cmd_set_buffer_exec),
     source: cmd_entry_flag::zeroed(),
     target: cmd_entry_flag::zeroed(),
 };
@@ -36,7 +36,7 @@ pub static CMD_DELETE_BUFFER_ENTRY: cmd_entry = cmd_entry {
     usage: "[-b buffer-name]",
 
     flags: cmd_flag::CMD_AFTERHOOK,
-    exec: cmd_set_buffer_exec,
+    exec: CmdExec::Raw(cmd_set_buffer_exec),
     source: cmd_entry_flag::zeroed(),
     target: cmd_entry_flag::zeroed(),
 };

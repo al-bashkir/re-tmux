@@ -2545,7 +2545,18 @@ struct cmd_entry {
 
     flags: cmd_flag,
 
-    exec: unsafe fn(*mut cmd, *mut cmdq_item) -> cmd_retval,
+    exec: CmdExec,
+}
+
+/// What a command runs.
+#[derive(Copy, Clone)]
+enum CmdExec {
+    /// A function that takes the pointers of the command and of its queue item. Each command has
+    /// this form until it is rewritten.
+    Raw(unsafe fn(*mut cmd, *mut cmdq_item) -> cmd_retval),
+    /// A function of a rewritten command: it gets the command and the ID of its queue item.
+    #[expect(dead_code, reason = "no command uses it yet")]
+    Safe(fn(&cmd, CmdqItemId) -> cmd_retval),
 }
 
 // Status line.
