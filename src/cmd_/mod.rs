@@ -560,10 +560,6 @@ pub unsafe fn cmd_get_args(cmd: *mut cmd) -> *mut args {
     unsafe { &raw mut (*cmd).args }
 }
 
-pub unsafe fn cmd_get_group(cmd: *const cmd) -> c_uint {
-    unsafe { (*cmd).group }
-}
-
 /// Get parse flags for command.
 pub unsafe fn cmd_get_parse_flags(cmd: *mut cmd) -> cmd_parse_input_flags {
     unsafe { (*cmd).parse_flags }

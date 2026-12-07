@@ -358,8 +358,7 @@ impl cmd_find_state {
             return true;
         }
 
-        // SAFETY: a null item and a quiet find do not use the item.
-        let c = unsafe { cmd_find_client(null_mut(), Some(session), 1) };
+        let c = cmd_find_client(None, Some(session), 1);
         // SAFETY: the client is valid if it is not null.
         if let Some(s) = (!c.is_null())
             .then(|| unsafe { client_session_id(&*c) })
@@ -1131,18 +1130,26 @@ impl cmd_find_state {
     }
 
     /// Find the target of a command (`cmd_find_target`): the state takes the session, winlink,
-    /// window and pane. Returns 0 if it found them (or if the target can fail), else -1.
-    ///
-    /// # Safety
-    /// `item` points to a valid queue item.
-    pub unsafe fn find_target(
+    /// window and pane. Returns 0 if it found them (or if the target can fail), else -1. An item
+    /// that is gone finds nothing (C reads the freed item).
+    pub fn find_target(
         &mut self,
-        item: *mut cmdq_item,
+        item: CmdqItemId,
         target: Option<&[u8]>,
         type_: cmd_find_type,
         mut flags: cmd_find_flags,
     ) -> i32 {
         let __func__ = "cmd_find_target";
+
+        let item = cmdq_item_ptr(item);
+        if item.is_null() {
+            *self = Self::cleared(flags);
+            return if flags.intersects(cmd_find_flags::CMD_FIND_CANFAIL) {
+                0
+            } else {
+                -1
+            };
+        }
 
         macro_rules! current {
             ($fs:expr, $current:expr, $flags:expr) => {
@@ -1154,7 +1161,8 @@ impl cmd_find_state {
             };
         }
 
-        // SAFETY: the caller gives a valid item. The pointers that the item gives are valid.
+        // SAFETY: the item is in the table (checked above), so its pointer and the pointers that
+        // it gives are valid.
         unsafe {
             let mut window_only = false;
             let mut pane_only = false;
@@ -1493,11 +1501,16 @@ pub unsafe fn cmd_find_target(
     flags: cmd_find_flags,
 ) -> i32 {
     // SAFETY: as the caller says.
-    unsafe { (*fs).find_target(item, target, type_, flags) }
+    unsafe { (*fs).find_target(cmdq_item_id_of(item), target, type_, flags) }
 }
 
-pub unsafe fn cmd_find_current_client(item: *mut cmdq_item, quiet: i32) -> *mut client {
+/// The client of a command that has no target: the client of the item if it has a session, else
+/// the best client. No item (or an item that is gone) is the same as an item with no client.
+pub fn cmd_find_current_client(item: Option<CmdqItemId>, quiet: i32) -> *mut client {
     let __func__ = "cmd_find_current_client";
+    let item = item.map_or(null_mut(), cmdq_item_ptr);
+    // SAFETY: an item that is not null is in the table, so its pointer and the pointers that it
+    // gives are valid.
     unsafe {
         let mut c: *mut client = null_mut();
 
@@ -1568,12 +1581,12 @@ fn cmd_find_client_matches(c: &client, target: &[u8]) -> bool {
     }
 }
 
-pub unsafe fn cmd_find_client(
-    item: *mut cmdq_item,
-    target: Option<&[u8]>,
-    quiet: i32,
-) -> *mut client {
+/// Find the client that a command names (`None` is the current client). No item, or an item
+/// that is gone, gets no error text.
+pub fn cmd_find_client(item: Option<CmdqItemId>, target: Option<&[u8]>, quiet: i32) -> *mut client {
     let __func__ = "cmd_find_client";
+    // SAFETY: an item that is not null is in the table, so its pointer is valid; the pointers
+    // that the client table gives are valid.
     unsafe {
         // struct client *c;
         // char *copy;
@@ -1595,7 +1608,8 @@ pub unsafe fn cmd_find_client(
             })
             .map_or(null_mut(), client_ptr_any);
 
-        if c.is_null() && quiet == 0 {
+        let item = item.map_or(null_mut(), cmdq_item_ptr);
+        if c.is_null() && quiet == 0 && !item.is_null() {
             cmd_find_cant_find(item, "client", copy);
         }
 

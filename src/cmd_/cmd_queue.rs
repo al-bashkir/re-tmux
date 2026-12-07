@@ -76,8 +76,10 @@ pub struct cmdq_item {
     source: cmd_find_state,
     target: cmd_find_state,
 
-    cmdlist: *mut cmd_list,
-    cmd: *mut cmd,
+    /// The list that has the command of the item (the item holds a reference), and the place of
+    /// the command in it. A callback item has no list.
+    cmdlist: Option<Rc<cmd_list>>,
+    index: usize,
 
     /// What a callback item runs. It runs once (the item is marked as fired), and the callback
     /// owns its data: the data goes with the callback, after the call or if the item is removed
@@ -113,10 +115,19 @@ impl cmdq_item {
             state,
             source: cmd_find_state::EMPTY,
             target: cmd_find_state::EMPTY,
-            cmdlist: null_mut(),
-            cmd: null_mut(),
+            cmdlist: None,
+            index: 0,
             callback: None,
         }
+    }
+
+    /// The command of the item, or null for a callback. The pointer is valid while the item is.
+    fn cmd(&self) -> *mut cmd {
+        let cmd = self
+            .cmdlist
+            .as_ref()
+            .and_then(|list| list.cmds.get(self.index));
+        cmd.map_or(null_mut(), |cmd| std::ptr::from_ref(cmd).cast_mut())
     }
 
     /// The name of the item for the log, as `[NAME/ADDRESS]`.
@@ -240,7 +251,7 @@ unsafe fn client_key(c: *const client) -> Option<ClientId> {
 
 /// Get item command.
 pub unsafe fn cmdq_get_cmd(item: *mut cmdq_item) -> *mut cmd {
-    unsafe { (*item).cmd }
+    unsafe { (*item).cmd() }
 }
 
 pub unsafe fn cmdq_get_client(item: *mut cmdq_item) -> *mut client {
@@ -460,9 +471,8 @@ pub unsafe fn cmdq_add_formats(state: *mut cmdq_state, ft: *mut format_tree) {
 /// `item` is a valid item, and `ft` points to a valid format tree.
 pub unsafe fn cmdq_merge_formats(item: *mut cmdq_item, ft: *mut format_tree) {
     unsafe {
-        if !(*item).cmd.is_null() {
-            let entry = cmd_get_entry((*item).cmd);
-            format_add!(ft, "command", "{}", entry.name);
+        if let Some(cmd) = (*item).cmd().as_ref() {
+            format_add!(ft, "command", "{}", cmd.entry.name);
         }
 
         if let Some(formats) = &(*Rc::as_ptr(&(*item).state)).formats {
@@ -586,7 +596,7 @@ pub unsafe fn cmdq_insert_hook_(
     format_args: std::fmt::Arguments,
 ) {
     unsafe {
-        let cmd = (*item).cmd;
+        let cmd = (*item).cmd();
         let args = cmd_get_args(cmd);
 
         if cmdq_get_flags(item).intersects(cmdq_state_flags::CMDQ_STATE_NOHOOKS) {
@@ -666,12 +676,7 @@ pub fn cmdq_remove_id(id: CmdqItemId) {
 
     // The scopes are over: the drop of a client reference can free a client at the loop.
     drop(item.client_ref.take());
-    // SAFETY: the item holds a reference of its list.
-    unsafe {
-        if !item.cmdlist.is_null() {
-            cmd_list_free(item.cmdlist);
-        }
-    }
+    drop(item.cmdlist.take());
     // The item drops its reference of the state here.
 }
 
@@ -700,54 +705,54 @@ pub fn cmdq_remove_group_id(id: CmdqItemId) {
     }
 }
 
-pub unsafe fn cmdq_get_command(cmdlist: *mut cmd_list, state: *mut cmdq_state) -> *mut cmdq_item {
-    unsafe {
-        let mut first: *mut cmdq_item = null_mut();
-        let mut last: *mut cmdq_item = null_mut();
+/// Make the items for the commands of a list, one item for each command, chained in the order of
+/// the list (the first item names the second, and so on), and give the first item. Each item
+/// holds a reference of the list. The items share `state`, or one new state. An empty list is one
+/// item that does nothing.
+pub fn cmdq_new_commands(cmdlist: &Rc<cmd_list>, state: Option<&Rc<cmdq_state>>) -> CmdqItemId {
+    let mut shared = state.cloned();
 
-        if (*cmdlist).cmds.is_empty() {
-            // An empty list is an item that does nothing.
-            let empty = cmdq_new_callback("cmdq_empty_command", |_| cmd_retval::CMD_RETURN_NORMAL);
-            return cmdq_item_ptr(empty);
-        }
-
-        // The items share the state that the caller holds a reference of, or a new one.
-        let state: Rc<cmdq_state> = if state.is_null() {
-            Rc::new(cmdq_state::new(None, None, cmdq_state_flags::empty()))
-        } else {
-            Rc::increment_strong_count(state.cast_const());
-            Rc::from_raw(state.cast_const())
-        };
-
-        // The items point into the commands of the list, which stay where they are while an item
-        // holds a reference of the list.
-        for cmd in &(*cmdlist).cmds {
-            let cmd = std::ptr::from_ref(cmd).cast_mut();
-            let entry = cmd_get_entry(cmd);
-
-            let item = cmdq_new_item(
-                entry.name,
-                cmdq_type::CMDQ_COMMAND,
-                cmd_get_group(cmd),
-                Rc::clone(&state),
-            )
-            .as_ptr();
-
-            (*item).cmdlist = cmdlist;
-            (*item).cmd = cmd;
-
-            cmd_list_ref(cmdlist);
-
-            if first.is_null() {
-                first = item;
-            }
-            if !last.is_null() {
-                (*last).next = Some((*item).id);
-            }
-            last = item;
-        }
-        first
+    // The items are made from the last to the first, so each one can name the one after it.
+    let mut next = None;
+    for (index, cmd) in cmdlist.cmds.iter().enumerate().rev() {
+        let state = shared
+            .get_or_insert_with(|| Rc::new(cmdq_state::new(None, None, cmdq_state_flags::empty())));
+        let id = with_state(|st| st.cmdq_items.reserve());
+        let mut item = Box::new(cmdq_item::new(
+            id,
+            cmd.entry.name,
+            cmdq_type::CMDQ_COMMAND,
+            cmd.group,
+            Rc::clone(state),
+        ));
+        item.cmdlist = Some(Rc::clone(cmdlist));
+        item.index = index;
+        item.next = next;
+        with_state(|st| st.cmdq_items.insert(id, item));
+        next = Some(id);
     }
+    next.unwrap_or_else(|| {
+        cmdq_new_callback("cmdq_empty_command", |_| cmd_retval::CMD_RETURN_NORMAL)
+    })
+}
+
+/// Make the items for the commands of a list (adapter for the callers that hold a list pointer
+/// and a state pointer). They keep their own references. `state` is null or a state pointer.
+/// It gives the first item.
+///
+/// # Safety
+/// `cmdlist` points to a shared list that the caller holds a reference of, and `state` is null or
+/// a state that the caller holds a reference of.
+pub unsafe fn cmdq_get_command(cmdlist: *mut cmd_list, state: *mut cmdq_state) -> *mut cmdq_item {
+    // SAFETY: as the caller says. `ManuallyDrop` keeps the references of the caller.
+    let (list, state) = unsafe {
+        (
+            std::mem::ManuallyDrop::new(Rc::from_raw(cmdlist.cast_const())),
+            (!state.is_null())
+                .then(|| std::mem::ManuallyDrop::new(Rc::from_raw(state.cast_const()))),
+        )
+    };
+    cmdq_item_ptr(cmdq_new_commands(&list, state.as_deref()))
 }
 
 pub unsafe fn cmdq_find_flag(
@@ -761,8 +766,8 @@ pub unsafe fn cmdq_find_flag(
             return cmd_retval::CMD_RETURN_NORMAL;
         }
 
-        let value = args_get(cmd_get_args((*item).cmd), (*flag).flag);
-        if cmd_find_target(fs, item, cstr_bytes(value), (*flag).type_, (*flag).flags) != 0 {
+        let value = args_get(cmd_get_args((*item).cmd()), (*flag).flag);
+        if (*fs).find_target((*item).id, cstr_bytes(value), (*flag).type_, (*flag).flags) != 0 {
             cmd_find_clear_state(fs, cmd_find_flags::empty());
             return cmd_retval::CMD_RETURN_ERROR;
         }
@@ -777,7 +782,7 @@ pub unsafe fn cmdq_add_message(item: *mut cmdq_item) {
         let state = &(*item).state;
         let user;
 
-        let tmp = (*(*item).cmd).print();
+        let tmp = (*(*item).cmd()).print();
         if !c.is_null() {
             let uid = proc_get_peer_uid((*c).peer);
             if uid != -1i32 as uid_t && uid != getuid() {
@@ -814,8 +819,9 @@ pub unsafe fn cmdq_fire_command(item: *mut cmdq_item) -> cmd_retval {
     let __func__ = "cmdq_fire_command";
 
     unsafe {
+        let id = (*item).id;
         let name = QueueName((*item).client);
-        let cmd = (*item).cmd;
+        let cmd = (*item).cmd();
         let args = cmd_get_args(cmd);
         let entry = cmd_get_entry(cmd);
         let tc;
@@ -844,26 +850,26 @@ pub unsafe fn cmdq_fire_command(item: *mut cmdq_item) -> cmd_retval {
             cmdq_guard(item, c!("begin"), flags);
 
             if (*item).client.is_none() {
-                (*item).client = client_key(cmd_find_client(item, None, 1));
+                (*item).client = client_key(cmd_find_client(Some(id), None, 1));
             }
 
             if entry.flags.intersects(cmd_flag::CMD_CLIENT_CANFAIL) {
                 quiet = 1;
             }
             if entry.flags.intersects(cmd_flag::CMD_CLIENT_CFLAG) {
-                tc = cmd_find_client(item, cstr_bytes(args_get_(args, 'c')), quiet);
+                tc = cmd_find_client(Some(id), cstr_bytes(args_get_(args, 'c')), quiet);
                 if tc.is_null() && quiet == 0 {
                     retval = cmd_retval::CMD_RETURN_ERROR;
                     break 'out;
                 }
             } else if entry.flags.intersects(cmd_flag::CMD_CLIENT_TFLAG) {
-                tc = cmd_find_client(item, cstr_bytes(args_get_(args, 't')), quiet);
+                tc = cmd_find_client(Some(id), cstr_bytes(args_get_(args, 't')), quiet);
                 if tc.is_null() && quiet == 0 {
                     retval = cmd_retval::CMD_RETURN_ERROR;
                     break 'out;
                 }
             } else {
-                tc = cmd_find_client(item, None, 1);
+                tc = cmd_find_client(Some(id), None, 1);
             }
             (*item).target_client = client_key(tc);
 
@@ -1206,7 +1212,7 @@ pub unsafe fn cmdq_error_bytes(item: *mut cmdq_item, text: &[u8]) {
     unsafe {
         let c = cmdq_get_client(item);
         // C reads a null command (an item of a callback) here as if it were a command.
-        let (file, line) = (*item).cmd.as_ref().map_or((None, 0), cmd::source);
+        let (file, line) = (*item).cmd().as_ref().map_or((None, 0), cmd::source);
 
         let mut msg = Vec::with_capacity(text.len() + 1);
         msg.extend_from_slice(text);
