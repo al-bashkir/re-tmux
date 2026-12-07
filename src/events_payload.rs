@@ -29,6 +29,8 @@ pub enum event_payload_value {
     Window(Held<WindowId>),
     Pane(Held<PaneId>),
     Pointer(*mut c_void),
+    /// An event sink: the payload does not own it.
+    Sink(EventsSinkId),
 }
 
 /// The names that the log line of the remove of a reference has, for a value and for the target.
@@ -288,6 +290,19 @@ pub fn event_payload_set_pointer(ep: &mut event_payload, name: &str, ptr: *mut c
     event_payload_set_item(ep, name, event_payload_value::Pointer(ptr));
 }
 
+/// Set a sink item: the ID of an event sink, which the payload does not own.
+pub fn event_payload_set_sink(ep: &mut event_payload, name: &str, sink: EventsSinkId) {
+    event_payload_set_item(ep, name, event_payload_value::Sink(sink));
+}
+
+/// Get a sink item.
+pub fn event_payload_get_sink(ep: &event_payload, name: &str) -> Option<EventsSinkId> {
+    match ep.items.get(name) {
+        Some(event_payload_value::Sink(sink)) => Some(*sink),
+        _ => None,
+    }
+}
+
 /// Get a string item.
 pub fn event_payload_get_string<'a>(ep: &'a event_payload, name: &str) -> Option<&'a CStr> {
     match ep.items.get(name) {
@@ -312,12 +327,6 @@ event_payload_getter!(event_payload_get_client, Client, ClientId);
 event_payload_getter!(event_payload_get_session, Session, SessionId);
 event_payload_getter!(event_payload_get_window, Window, WindowId);
 event_payload_getter!(event_payload_get_pane, Pane, PaneId);
-
-/// Get a client item as a pointer (adapter for the old callers). The pointer is of a live or
-/// closed client: the item holds a reference to it.
-pub fn event_payload_get_client_ptr(ep: &event_payload, name: &str) -> Option<NonNull<client>> {
-    NonNull::new(client_ptr_any(event_payload_get_client(ep, name)?))
-}
 
 /// Get a pointer item: NULL if there is none.
 pub fn event_payload_get_pointer(ep: &event_payload, name: &str) -> *mut c_void {
@@ -349,6 +358,7 @@ fn event_payload_item_print(value: &event_payload_value) -> Vec<u8> {
         event_payload_value::Window(w) => format!("@{}", w.id().0).into_bytes(),
         event_payload_value::Pane(wp) => format!("%{}", wp.id().0).into_bytes(),
         event_payload_value::Pointer(ptr) => format!("{:p}", *ptr).into_bytes(),
+        event_payload_value::Sink(sink) => format!("{}", sink.0).into_bytes(),
     }
 }
 
@@ -468,6 +478,19 @@ mod tests {
         event_payload_set_pointer(&mut ep, "_p", ptr);
         assert_eq!(event_payload_get_pointer(&ep, "_p"), ptr);
         assert_eq!(text(&ep, "_p"), format!("{ptr:p}"));
+    }
+
+    #[test]
+    fn sink_item() {
+        let mut ep = event_payload_create();
+        assert_eq!(event_payload_get_sink(&ep, "_s"), None);
+        event_payload_set_sink(&mut ep, "_s", EventsSinkId(7));
+        assert_eq!(event_payload_get_sink(&ep, "_s"), Some(EventsSinkId(7)));
+        assert_eq!(event_payload_get_sink(&ep, "_none"), None);
+        assert_eq!(text(&ep, "_s"), "7");
+        // Another type of item is not a sink.
+        event_payload_set_int(&mut ep, "_n", 7);
+        assert_eq!(event_payload_get_sink(&ep, "_n"), None);
     }
 
     #[test]

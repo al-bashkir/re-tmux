@@ -961,6 +961,15 @@ pub unsafe fn pane_id_of(wp: *const window_pane) -> PaneId {
     PaneId(unsafe { (*wp).id })
 }
 
+/// The ID of a winlink (adapter for old code that has a winlink pointer).
+///
+/// # Safety
+/// `wl` points to a live winlink.
+pub unsafe fn winlink_id_of(wl: *const winlink) -> WinlinkId {
+    // SAFETY: the caller gives a valid winlink.
+    unsafe { (*wl).id }
+}
+
 /// The ID of a client (adapter for old code that has a client pointer).
 ///
 /// # Safety
