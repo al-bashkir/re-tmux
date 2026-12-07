@@ -25,6 +25,7 @@ pub fn client_command(args: &[Vec<u8>], socket: &[u8]) -> Option<i32> {
     match name.as_slice() {
         b"list-saves" => Some(list_saves(rest, socket)),
         b"restore-save" => Some(restore_save(rest, socket)),
+        b"setup-agents" => Some(crate::agent_setup::setup_agents(rest)),
         _ => None,
     }
 }
@@ -147,7 +148,7 @@ fn state_dir_of(socket: &[u8]) -> Option<PathBuf> {
 }
 
 /// `path` with the home directory as `~`.
-fn tilde(path: &Path) -> String {
+pub(crate) fn tilde(path: &Path) -> String {
     let text = path.to_string_lossy();
     match find_home().map(|h| h.to_string_lossy()) {
         Some(home) if !home.is_empty() && text.starts_with(&*home) => {

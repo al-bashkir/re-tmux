@@ -51,6 +51,7 @@ macro_rules! cfg_pub_mods {
 
 cfg_pub_mods! {
     mod agent_detect;
+    mod agent_setup;
     mod agent_place;
     mod agent_sidebar;
     mod agents;
