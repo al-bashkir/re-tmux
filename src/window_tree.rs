@@ -423,7 +423,7 @@ unsafe fn window_tree_build(
         let mut sg: *mut session_group;
 
         // u_int n, i;
-        let current = session_group_contains((*data).fs.s);
+        let current = session_group_contains((*data).fs.s_ptr());
 
         for i in 0..(*data).item_size {
             window_tree_free_item(*(*data).item_list.add(i as usize));
@@ -438,7 +438,7 @@ unsafe fn window_tree_build(
                     sg = session_group_contains(s);
                     !sg.is_null()
                 })
-                && ((sg == current && s != (*data).fs.s)
+                && ((sg == current && s != (*data).fs.s_ptr())
                     || (sg != current && s != session_group_first(sg)))
             {
                 continue;
@@ -448,13 +448,13 @@ unsafe fn window_tree_build(
 
         match (*data).type_ {
             window_tree_type::WINDOW_TREE_NONE => (),
-            window_tree_type::WINDOW_TREE_SESSION => *tag = (*data).fs.s as u64,
-            window_tree_type::WINDOW_TREE_WINDOW => *tag = (*data).fs.wl as u64,
+            window_tree_type::WINDOW_TREE_SESSION => *tag = (*data).fs.s_ptr() as u64,
+            window_tree_type::WINDOW_TREE_WINDOW => *tag = (*data).fs.wl_ptr() as u64,
             window_tree_type::WINDOW_TREE_PANE => {
-                if window_count_panes((*(*data).fs.wl).window, true) == 1 {
-                    *tag = (*data).fs.wl as u64;
+                if window_count_panes((*(*data).fs.wl_ptr()).window, true) == 1 {
+                    *tag = (*data).fs.wl_ptr() as u64;
                 } else {
-                    *tag = (*data).fs.wp as u64;
+                    *tag = (*data).fs.wp_ptr() as u64;
                 }
             }
         }
@@ -1800,10 +1800,10 @@ unsafe fn window_tree_key(
                 Some(b'<') => (*data).offset -= 1,
                 Some(b'>') => (*data).offset += 1,
                 Some(b'H') => {
-                    mode_tree_expand((*data).data, (*fsp).s as u64);
-                    mode_tree_expand((*data).data, (*fsp).wl as u64);
+                    mode_tree_expand((*data).data, (*fsp).s_ptr() as u64);
+                    mode_tree_expand((*data).data, (*fsp).wl_ptr() as u64);
                     if !mode_tree_set_current((*data).data, (*wme.as_ptr()).wp as u64) {
-                        mode_tree_set_current((*data).data, (*fsp).wl as u64);
+                        mode_tree_set_current((*data).data, (*fsp).wl_ptr() as u64);
                     }
                 }
                 Some(b'm') => {

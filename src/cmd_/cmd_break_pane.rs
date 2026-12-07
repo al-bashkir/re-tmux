@@ -92,10 +92,10 @@ pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
         let target = cmdq_get_target(item);
         let source = cmdq_get_source(item);
         let tc = cmdq_get_target_client(item);
-        let mut wl = (*source).wl;
-        let src_s = (*source).s;
-        let dst_s = (*target).s;
-        let wp = (*source).wp;
+        let mut wl = (*source).wl_ptr();
+        let src_s = (*source).s_ptr();
+        let dst_s = (*target).s_ptr();
+        let wp = (*source).wp_ptr();
         let mut w = (*wl).window;
         let old_w = w;
         let old_idx = (*wl).idx;
@@ -120,8 +120,8 @@ pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
 
         let before = args_has(args, 'b');
         if args_has(args, 'a') || before {
-            idx = if !(*target).wl.is_null() {
-                winlink_shuffle_up(dst_s, (*target).wl, before)
+            idx = if !(*target).wl_ptr().is_null() {
+                winlink_shuffle_up(dst_s, (*target).wl_ptr(), before)
             } else {
                 winlink_shuffle_up(dst_s, (*dst_s).curw, before)
             };

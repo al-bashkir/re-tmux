@@ -1415,9 +1415,9 @@ pub unsafe fn options_scope_from_name(
     cause: *mut *mut u8,
 ) -> i32 {
     unsafe {
-        let s = (*fs).s;
-        let wl = (*fs).wl;
-        let wp = (*fs).wp;
+        let s = (*fs).s_ptr();
+        let wl = (*fs).wl_ptr();
+        let wp = (*fs).wp_ptr();
         let target = args_get_(args, 't');
         let mut scope = OPTIONS_TABLE_NONE;
 
@@ -1501,9 +1501,9 @@ pub unsafe fn options_scope_from_flags(
     cause: *mut *mut u8,
 ) -> i32 {
     unsafe {
-        let s = (*fs).s;
-        let wl = (*fs).wl;
-        let wp = (*fs).wp;
+        let s = (*fs).s_ptr();
+        let wl = (*fs).wl_ptr();
+        let wp = (*fs).wp_ptr();
         let target = args_get_(args, 't');
 
         if args_has(args, 's') {

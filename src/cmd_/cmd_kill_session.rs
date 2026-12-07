@@ -36,7 +36,7 @@ unsafe fn cmd_kill_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
     unsafe {
         let args = cmd_get_args(self_);
         let target = cmdq_get_target(item);
-        let s = (*target).s;
+        let s = (*target).s_ptr();
         let filter = args_get_(args, 'f');
 
         if !filter.is_null() && (!args_has(args, 'a') || args_has(args, 'C')) {
@@ -71,7 +71,7 @@ unsafe fn cmd_kill_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
 /// Kill all sessions except the target, or those of them for which `filter` is true.
 unsafe fn cmd_kill_session_all(item: *mut cmdq_item, filter: *const u8) -> cmd_retval {
     unsafe {
-        let s = (*cmdq_get_target(item)).s;
+        let s = (*cmdq_get_target(item)).s_ptr();
 
         for sloop in all_sessions().map(NonNull::as_ptr) {
             if sloop == s {

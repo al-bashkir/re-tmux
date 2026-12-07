@@ -43,9 +43,9 @@ unsafe fn cmd_display_message_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd
         let args = cmd_get_args(self_);
         let target = cmdq_get_target(item);
         let tc = cmdq_get_target_client(item);
-        let s = (*target).s;
-        let wl = (*target).wl;
-        let wp = (*target).wp;
+        let s = (*target).s_ptr();
+        let wl = (*target).wl_ptr();
+        let wp = (*target).wp_ptr();
         let mut cause: *mut u8 = null_mut();
         let mut delay = -1;
         let nflag = args_has(args, 'N');

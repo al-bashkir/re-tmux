@@ -3081,7 +3081,7 @@ pub unsafe fn format_cb_session_many_attached(ft: *mut format_tree) -> format_ta
 pub unsafe fn format_cb_session_marked(ft: *mut format_tree) -> format_table_type {
     unsafe {
         if !(*ft).s.is_null() {
-            if server_check_marked() && MARKED_PANE.s == (*ft).s {
+            if server_check_marked() && marked_s() == (*ft).s {
                 return "1".into();
             }
             return "0".into();
@@ -7069,7 +7069,7 @@ pub unsafe fn format_single_from_state(
     c: *mut client,
     fs: *mut cmd_find_state,
 ) -> *mut u8 {
-    unsafe { format_single(item, fmt, c, (*fs).s, (*fs).wl, (*fs).wp) }
+    unsafe { format_single(item, fmt, c, (*fs).s_ptr(), (*fs).wl_ptr(), (*fs).wp_ptr()) }
 }
 
 /// Expand a single string using target.
@@ -7078,7 +7078,7 @@ pub unsafe fn format_single_from_target(item: *mut cmdq_item, fmt: *const u8) ->
         let tc = cmdq_get_target_client(item);
         let fs = cmdq_get_target(item);
 
-        format_single_cstr(item, fmt, tc, (*fs).s, (*fs).wl, (*fs).wp)
+        format_single_cstr(item, fmt, tc, (*fs).s_ptr(), (*fs).wl_ptr(), (*fs).wp_ptr())
     }
 }
 
@@ -7112,7 +7112,7 @@ pub unsafe fn format_create_from_state(
     c: *mut client,
     fs: *mut cmd_find_state,
 ) -> *mut format_tree {
-    unsafe { format_create_defaults(item, c, (*fs).s, (*fs).wl, (*fs).wp) }
+    unsafe { format_create_defaults(item, c, (*fs).s_ptr(), (*fs).wl_ptr(), (*fs).wp_ptr()) }
 }
 
 /// Create and add defaults using target.

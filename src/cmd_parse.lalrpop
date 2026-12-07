@@ -78,7 +78,7 @@ pub Expanded: NonNull<u8> = {
         fs.as_ptr()
       };
       let ft = format_create(c, (*pi).item, FORMAT_NONE, flags);
-      format_defaults(ft, c, NonNull::new((*fsp).s), NonNull::new((*fsp).wl), NonNull::new((*fsp).wp));
+      format_defaults(ft, c, NonNull::new((*fsp).s_ptr()), NonNull::new((*fsp).wl_ptr()), NonNull::new((*fsp).wp_ptr()));
 
       let value = format_expand(ft, arg1.as_ptr());
       format_free(ft);

@@ -300,7 +300,7 @@ unsafe fn cmd_join_pane_mouse_update(item: *mut cmdq_item) -> cmd_retval {
         let target = cmdq_get_target(item);
         let event = cmdq_get_event(item);
         let c = cmdq_get_client(item);
-        let mut s = (*target).s;
+        let mut s = (*target).s_ptr();
         let mut wl: *mut winlink = null_mut();
 
         if !(*event).m.valid {
@@ -455,9 +455,9 @@ unsafe fn cmd_join_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
         let target = cmdq_get_target(item);
         let source = cmdq_get_source(item);
 
-        let dst_s = (*target).s;
-        let dst_wl = (*target).wl;
-        let dst_wp = (*target).wp;
+        let dst_s = (*target).s_ptr();
+        let dst_wl = (*target).wl_ptr();
+        let dst_wp = (*target).wp_ptr();
         let dst_w = (*dst_wl).window;
         let dst_idx = (*dst_wl).idx;
 
@@ -484,8 +484,8 @@ unsafe fn cmd_join_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
             return cmd_join_pane_move(item, args, dst_wl, dst_wp);
         }
 
-        let src_wl = (*source).wl;
-        let src_wp = (*source).wp;
+        let src_wl = (*source).wl_ptr();
+        let src_wp = (*source).wp_ptr();
         let src_w = (*src_wl).window;
 
         if src_wp == (*src_w).modal || dst_wp == (*dst_w).modal {

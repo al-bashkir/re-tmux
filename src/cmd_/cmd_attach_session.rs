@@ -75,9 +75,9 @@ pub unsafe fn cmd_attach_session(
             return cmd_retval::CMD_RETURN_ERROR;
         }
 
-        let s = target.s;
-        let wl = target.wl;
-        let wp = target.wp;
+        let s = target.s_ptr();
+        let wl = target.wl_ptr();
+        let wp = target.wp_ptr();
 
         if !wl.is_null() {
             if !wp.is_null() {

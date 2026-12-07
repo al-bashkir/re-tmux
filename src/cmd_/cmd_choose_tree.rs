@@ -115,7 +115,7 @@ unsafe fn cmd_choose_tree_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
     unsafe {
         let args = cmd_get_args(self_);
         let target = cmdq_get_target(item);
-        let wp = (*target).wp;
+        let wp = (*target).wp_ptr();
 
         if sort_criteria_from_args_checked(args, item).is_none() {
             return cmd_retval::CMD_RETURN_ERROR;

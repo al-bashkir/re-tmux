@@ -95,8 +95,8 @@ unsafe fn cmd_display_menu_get_popup_pos(
         let target = cmdq_get_target(item);
         let event = cmdq_get_event(item);
         let s = (*tc).session;
-        let wl = (*target).wl;
-        let wp = (*target).wp;
+        let wl = (*target).wl_ptr();
+        let wp = (*target).wp_ptr();
         let mut sr = null_mut();
         let mut line: u32 = 0;
         let mut ox: u32 = 0;
@@ -120,12 +120,12 @@ unsafe fn cmd_display_menu_get_popup_pos(
         }
 
         // Position of the previous menu, for -x/-y L.
-        format_add!(ft, "popup_last_x", "{}", (*(*target).w).menu_last_px);
+        format_add!(ft, "popup_last_x", "{}", (*(*target).w_ptr()).menu_last_px);
         format_add!(
             ft,
             "popup_last_y",
             "{}",
-            (*(*target).w).menu_last_py.wrapping_add(h)
+            (*(*target).w_ptr()).menu_last_py.wrapping_add(h)
         );
 
         // If there are any status lines, add this window position and the
@@ -349,9 +349,9 @@ unsafe fn cmd_display_menu_get_menu_pos(
         let target = cmdq_get_target(item);
         let event = cmdq_get_event(item);
         let s = (*tc).session;
-        let wl = (*target).wl;
-        let window = (*target).w;
-        let wp = (*target).wp;
+        let wl = (*target).wl_ptr();
+        let window = (*target).w_ptr();
+        let wp = (*target).wp_ptr();
         let mut sr = null_mut();
         let mut ox: u32 = 0;
         let mut oy: u32 = 0;
@@ -603,7 +603,7 @@ unsafe fn cmd_display_menu_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         let mut px: u32 = 0;
         let mut py: u32 = 0;
         let count = args_count(args);
-        let o = (*(*(*(*target).s).curw).window).options_ptr();
+        let o = (*(*(*(*target).s_ptr()).curw).window).options_ptr();
 
         if args_has(args, 'C') {
             if streq_(args_get(args, b'C'), "-") {
@@ -725,7 +725,7 @@ unsafe fn cmd_display_popup_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
     unsafe {
         let args = cmd_get_args(self_);
         let target = cmdq_get_target(item);
-        let s = (*target).s;
+        let s = (*target).s_ptr();
         let tc = cmdq_get_target_client(item);
         let tty = &raw mut (*tc).tty;
         let style = args_get(args, b's');

@@ -73,7 +73,7 @@ pub unsafe fn cmd_run_shell_print(job: *mut job, msg: *const u8) {
                 wp = (*(*(*(*(*cdata).client).session).curw).window).active;
             }
             if wp.is_null() && cmd_find_from_nothing(&raw mut fs, cmd_find_flags::empty()) == 0 {
-                wp = fs.wp;
+                wp = fs.wp_ptr();
             }
             if wp.is_null() {
                 return;
@@ -102,8 +102,8 @@ pub unsafe fn cmd_run_shell_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
         let target = cmdq_get_target(item);
         let c = cmdq_get_client(item);
         let tc = cmdq_get_target_client(item);
-        let s = (*target).s;
-        let wp = (*target).wp;
+        let s = (*target).s_ptr();
+        let wp = (*target).wp_ptr();
         let mut d: f64 = 0.0;
         let mut end: *mut u8 = null_mut();
         let wait = !args_has(args, 'b');

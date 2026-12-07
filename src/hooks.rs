@@ -93,9 +93,9 @@ unsafe fn hooks_find(hd: &hooks_data, fs: &cmd_find_state) -> (*mut options, *mu
     // SAFETY: the caller gives live objects in the state.
     let (s, wp, wl) = unsafe {
         (
-            NonNull::new(fs.s).map(|s| session_id_of(s.as_ptr())),
-            NonNull::new(fs.wp).map(|wp| pane_id_of(wp.as_ptr())),
-            NonNull::new(fs.wl).map(|wl| winlink_id_of(wl.as_ptr())),
+            NonNull::new(fs.s_ptr()).map(|s| session_id_of(s.as_ptr())),
+            NonNull::new(fs.wp_ptr()).map(|wp| pane_id_of(wp.as_ptr())),
+            NonNull::new(fs.wl_ptr()).map(|wl| winlink_id_of(wl.as_ptr())),
         )
     };
     let mut oo = match s {
@@ -171,7 +171,9 @@ unsafe fn hooks_parse(
     }
 
     // SAFETY: the caller gives a valid client, and live objects in the state.
-    let ft = unsafe { format_create_defaults(null_mut(), hd.client, fs.s, fs.wl, fs.wp) };
+    let ft = unsafe {
+        format_create_defaults(null_mut(), hd.client, fs.s_ptr(), fs.wl_ptr(), fs.wp_ptr())
+    };
     if !hd.formats.is_null() {
         // SAFETY: the caller gives valid formats, and `ft` was just made.
         unsafe { format_merge(ft, hd.formats) };

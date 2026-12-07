@@ -35,8 +35,8 @@ unsafe fn cmd_list_panes_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retv
     unsafe {
         let args = cmd_get_args(self_);
         let target = cmdq_get_target(item);
-        let s = (*target).s;
-        let wl = (*target).wl;
+        let s = (*target).s_ptr();
+        let wl = (*target).wl_ptr();
 
         if sort_criteria_from_args_checked(args, item).is_none() {
             return cmd_retval::CMD_RETURN_ERROR;

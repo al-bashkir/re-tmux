@@ -1129,7 +1129,7 @@ unsafe fn window_panes_init(
 
         let source = cmdq_get_source(item);
         let target = cmdq_get_target(item);
-        let s = (*target).s;
+        let s = (*target).s_ptr();
 
         let delay = if !args_has(args, 'd') {
             options_get_number___::<u32>(&*(*w).options_ptr(), "display-panes-time")
@@ -1169,11 +1169,11 @@ unsafe fn window_panes_init(
         (*data).state =
             args_make_commands_prepare(self_, item, 0, c!("select-pane -t \"%%%\""), false, false);
         if args_has(args, 's') {
-            (*data).source_session = (*(*source).s).id;
-            (*data).source_window = (*(*source).w).id;
+            (*data).source_session = (*(*source).s_ptr()).id;
+            (*data).source_window = (*(*source).w_ptr()).id;
         } else {
-            (*data).source_session = (*(*target).s).id;
-            (*data).source_window = (*(*target).w).id;
+            (*data).source_session = (*(*target).s_ptr()).id;
+            (*data).source_window = (*(*target).w_ptr()).id;
         }
 
         if !args_has(args, 'Z') {

@@ -75,16 +75,16 @@ unsafe fn cmd_select_pane_marked_pane(self_: *mut cmd, item: *mut cmdq_item) -> 
     unsafe {
         let args = cmd_get_args(self_);
         let target = cmdq_get_target(item);
-        let wl = (*target).wl;
-        let wp = (*target).wp;
-        let s = (*target).s;
+        let wl = (*target).wl_ptr();
+        let wp = (*target).wp_ptr();
+        let s = (*target).s_ptr();
         let mut lwp = null_mut();
 
         if args_has(args, 'm') && !window_pane_is_visible(wp) {
             return cmd_retval::CMD_RETURN_NORMAL;
         }
         if server_check_marked() {
-            lwp = MARKED_PANE.wp;
+            lwp = marked_wp();
         }
 
         if args_has(args, 'M') || server_is_marked(s, wl, wp) {
@@ -92,7 +92,7 @@ unsafe fn cmd_select_pane_marked_pane(self_: *mut cmd, item: *mut cmdq_item) -> 
         } else {
             server_set_marked(s, wl, wp);
         }
-        let mwp = MARKED_PANE.wp;
+        let mwp = marked_wp();
 
         let mut ep = event_payload_create();
         let mut fs: cmd_find_state = zeroed();
@@ -149,10 +149,10 @@ pub unsafe fn cmd_select_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd
         let entry = cmd_get_entry(self_);
         let current = cmdq_get_current(item);
         let target = cmdq_get_target(item);
-        let wl = (*target).wl;
+        let wl = (*target).wl_ptr();
         let w = (*wl).window;
-        let s = (*target).s;
-        let mut wp = (*target).wp;
+        let s = (*target).s_ptr();
+        let mut wp = (*target).wp_ptr();
         let oo = (*wp).options_ptr();
         let zflag = args_has(args, 'Z');
 

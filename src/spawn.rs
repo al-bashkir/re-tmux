@@ -523,7 +523,7 @@ unsafe fn spawn_pane_graph(sc: *mut spawn_context, g: &Spawn) -> Result<PaneId, 
         if item.is_null() {
             (session_ptr_any(s), (*sc).tc)
         } else {
-            ((*cmdq_get_target(item)).s, cmdq_get_client(item))
+            ((*cmdq_get_target(item)).s_ptr(), cmdq_get_client(item))
         }
     };
     let (Some(wl), Some(w)) = (g.wl, g.wl.and_then(winlink_window)) else {

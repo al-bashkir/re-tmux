@@ -2320,6 +2320,60 @@ struct cmd_find_state {
     idx: i32,
 }
 
+impl cmd_find_state {
+    /// The session of the state, or null (adapter for old code that reads a pointer).
+    fn s_ptr(&self) -> *mut session {
+        self.s
+    }
+
+    /// The winlink of the state, or null (adapter for old code that reads a pointer).
+    fn wl_ptr(&self) -> *mut winlink {
+        self.wl
+    }
+
+    /// The window of the state, or null (adapter for old code that reads a pointer).
+    fn w_ptr(&self) -> *mut window {
+        self.w
+    }
+
+    /// The pane of the state, or null (adapter for old code that reads a pointer).
+    fn wp_ptr(&self) -> *mut window_pane {
+        self.wp
+    }
+
+    /// Set the session of the state (adapter for old code that has a pointer).
+    ///
+    /// # Safety
+    /// `s` is null or points to a live or closed session.
+    unsafe fn set_s_ptr(&mut self, s: *mut session) {
+        self.s = s;
+    }
+
+    /// Set the winlink of the state (adapter for old code that has a pointer).
+    ///
+    /// # Safety
+    /// `wl` is null or points to a live winlink.
+    unsafe fn set_wl_ptr(&mut self, wl: *mut winlink) {
+        self.wl = wl;
+    }
+
+    /// Set the window of the state (adapter for old code that has a pointer).
+    ///
+    /// # Safety
+    /// `w` is null or points to a live or closed window.
+    unsafe fn set_w_ptr(&mut self, w: *mut window) {
+        self.w = w;
+    }
+
+    /// Set the pane of the state (adapter for old code that has a pointer).
+    ///
+    /// # Safety
+    /// `wp` is null or points to a live or closed pane.
+    unsafe fn set_wp_ptr(&mut self, wp: *mut window_pane) {
+        self.wp = wp;
+    }
+}
+
 bitflags::bitflags! {
     // Command find flags.
     #[repr(transparent)]

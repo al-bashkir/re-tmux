@@ -53,30 +53,43 @@ pub fn set_current_time(t: time_t) {
 /// the static is ever made, as `cmd_find` keeps a raw pointer to it.
 pub fn marked_wl() -> *mut winlink {
     // SAFETY: the server is single-threaded, and the read copies a pointer by value.
-    unsafe { MARKED_PANE.wl }
+    let marked = &raw const MARKED_PANE;
+    // SAFETY: the server is single-threaded, and the read copies a pointer by value.
+    unsafe { (*marked).wl_ptr() }
 }
 
 /// Set the winlink of the marked pane (see `marked_wl`).
 pub fn set_marked_wl(wl: *mut winlink) {
-    // SAFETY: the server is single-threaded, and the write stores a pointer by value.
-    unsafe { MARKED_PANE.wl = wl };
+    let marked = &raw mut MARKED_PANE;
+    // SAFETY: the server is single-threaded, and the write stores a pointer by value. The caller
+    // gives a live winlink or null.
+    unsafe { (*marked).set_wl_ptr(wl) };
 }
 
 /// The marked pane, or null (see `marked_wl`).
 pub fn marked_wp() -> *mut window_pane {
+    let marked = &raw const MARKED_PANE;
     // SAFETY: the server is single-threaded, and the read copies a pointer by value.
-    unsafe { MARKED_PANE.wp }
+    unsafe { (*marked).wp_ptr() }
+}
+
+/// The session of the marked pane, or null (see `marked_wl`).
+pub fn marked_s() -> *mut session {
+    let marked = &raw const MARKED_PANE;
+    // SAFETY: the server is single-threaded, and the read copies a pointer by value.
+    unsafe { (*marked).s_ptr() }
 }
 
 pub unsafe fn server_set_marked(s: *mut session, wl: *mut winlink, wp: *mut window_pane) {
     unsafe {
-        cmd_find_clear_state(&raw mut MARKED_PANE, cmd_find_flags::empty());
-        MARKED_PANE.s = s;
-        MARKED_PANE.wl = wl;
+        let marked = &raw mut MARKED_PANE;
+        cmd_find_clear_state(marked, cmd_find_flags::empty());
+        (*marked).set_s_ptr(s);
+        (*marked).set_wl_ptr(wl);
         if !wl.is_null() {
-            MARKED_PANE.w = (*wl).window;
+            (*marked).set_w_ptr((*wl).window);
         }
-        MARKED_PANE.wp = wp;
+        (*marked).set_wp_ptr(wp);
     }
 }
 
@@ -91,15 +104,14 @@ pub unsafe fn server_is_marked(s: *mut session, wl: *mut winlink, wp: *mut windo
         return false;
     }
 
-    unsafe {
-        if MARKED_PANE.s != s || MARKED_PANE.wl != wl {
-            return false;
-        }
-        if MARKED_PANE.wp != wp {
-            return false;
-        }
-        server_check_marked()
+    if marked_s() != s || marked_wl() != wl {
+        return false;
     }
+    if marked_wp() != wp {
+        return false;
+    }
+    // SAFETY: the server is single-threaded.
+    unsafe { server_check_marked() }
 }
 
 pub unsafe fn server_check_marked() -> bool {

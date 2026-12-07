@@ -41,8 +41,8 @@ unsafe fn cmd_new_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retv
         let target = cmdq_get_target(item);
         let mut sc: spawn_context = zeroed();
         let tc = cmdq_get_target_client(item);
-        let s = (*target).s;
-        let wl = (*target).wl;
+        let s = (*target).s_ptr();
+        let wl = (*target).wl_ptr();
         let mut new_wl: *mut winlink = null_mut();
         let mut idx = (*target).idx;
         // before;

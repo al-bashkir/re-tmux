@@ -185,10 +185,10 @@ unsafe fn window_customize_get_tree(
             | window_customize_scope::WINDOW_CUSTOMIZE_SESSION_ENVIRONMENT => null_mut(),
             window_customize_scope::WINDOW_CUSTOMIZE_SERVER => GLOBAL_OPTIONS,
             window_customize_scope::WINDOW_CUSTOMIZE_GLOBAL_SESSION => GLOBAL_S_OPTIONS,
-            window_customize_scope::WINDOW_CUSTOMIZE_SESSION => (*(*fs).s).options_ptr(),
+            window_customize_scope::WINDOW_CUSTOMIZE_SESSION => (*(*fs).s_ptr()).options_ptr(),
             window_customize_scope::WINDOW_CUSTOMIZE_GLOBAL_WINDOW => GLOBAL_W_OPTIONS,
-            window_customize_scope::WINDOW_CUSTOMIZE_WINDOW => (*(*fs).w).options_ptr(),
-            window_customize_scope::WINDOW_CUSTOMIZE_PANE => (*(*fs).wp).options_ptr(),
+            window_customize_scope::WINDOW_CUSTOMIZE_WINDOW => (*(*fs).w_ptr()).options_ptr(),
+            window_customize_scope::WINDOW_CUSTOMIZE_PANE => (*(*fs).wp_ptr()).options_ptr(),
         }
     }
 }
@@ -200,7 +200,9 @@ unsafe fn window_customize_get_environment(
     unsafe {
         match scope {
             window_customize_scope::WINDOW_CUSTOMIZE_GLOBAL_ENVIRONMENT => GLOBAL_ENVIRON,
-            window_customize_scope::WINDOW_CUSTOMIZE_SESSION_ENVIRONMENT => (*(*fs).s).environ,
+            window_customize_scope::WINDOW_CUSTOMIZE_SESSION_ENVIRONMENT => {
+                (*(*fs).s_ptr()).environ
+            }
             _ => null_mut(),
         }
     }
@@ -265,15 +267,15 @@ unsafe fn window_customize_scope_text(
 
         match scope {
             window_customize_scope::WINDOW_CUSTOMIZE_PANE => {
-                window_pane_index((*fs).wp, &raw mut idx);
+                window_pane_index((*fs).wp_ptr(), &raw mut idx);
                 format_nul!("pane {}", idx)
             }
             window_customize_scope::WINDOW_CUSTOMIZE_SESSION
             | window_customize_scope::WINDOW_CUSTOMIZE_SESSION_ENVIRONMENT => {
-                format_nul!("session {}", (*(*fs).s).name)
+                format_nul!("session {}", (*(*fs).s_ptr()).name)
             }
             window_customize_scope::WINDOW_CUSTOMIZE_WINDOW => {
-                format_nul!("window {}", (*(*fs).wl).idx)
+                format_nul!("window {}", (*(*fs).wl_ptr()).idx)
             }
             _ => xstrdup_(c"").as_ptr(),
         }
@@ -1009,7 +1011,7 @@ unsafe fn window_customize_build(
             window_customize_scope::WINDOW_CUSTOMIZE_GLOBAL_SESSION,
             GLOBAL_S_OPTIONS,
             window_customize_scope::WINDOW_CUSTOMIZE_SESSION,
-            (*fs.s).options_ptr(),
+            (*fs.s_ptr()).options_ptr(),
             window_customize_scope::WINDOW_CUSTOMIZE_NONE,
             null_mut(),
             ft,
@@ -1024,9 +1026,9 @@ unsafe fn window_customize_build(
             window_customize_scope::WINDOW_CUSTOMIZE_GLOBAL_WINDOW,
             GLOBAL_W_OPTIONS,
             window_customize_scope::WINDOW_CUSTOMIZE_WINDOW,
-            (*fs.w).options_ptr(),
+            (*fs.w_ptr()).options_ptr(),
             window_customize_scope::WINDOW_CUSTOMIZE_PANE,
-            (*fs.wp).options_ptr(),
+            (*fs.wp_ptr()).options_ptr(),
             ft,
             filter,
             &raw mut fs,
@@ -1039,7 +1041,7 @@ unsafe fn window_customize_build(
             window_customize_scope::WINDOW_CUSTOMIZE_GLOBAL_SESSION,
             GLOBAL_S_OPTIONS,
             window_customize_scope::WINDOW_CUSTOMIZE_SESSION,
-            (*fs.s).options_ptr(),
+            (*fs.s_ptr()).options_ptr(),
             window_customize_scope::WINDOW_CUSTOMIZE_NONE,
             null_mut(),
             ft,
@@ -1054,9 +1056,9 @@ unsafe fn window_customize_build(
             window_customize_scope::WINDOW_CUSTOMIZE_GLOBAL_WINDOW,
             GLOBAL_W_OPTIONS,
             window_customize_scope::WINDOW_CUSTOMIZE_WINDOW,
-            (*fs.w).options_ptr(),
+            (*fs.w_ptr()).options_ptr(),
             window_customize_scope::WINDOW_CUSTOMIZE_PANE,
-            (*fs.wp).options_ptr(),
+            (*fs.wp_ptr()).options_ptr(),
             ft,
             filter,
             &raw mut fs,
@@ -1077,7 +1079,7 @@ unsafe fn window_customize_build(
             "Session Environment",
             (3u64 << 62) | (2u64 << 8) | 3,
             window_customize_scope::WINDOW_CUSTOMIZE_SESSION_ENVIRONMENT,
-            (*fs.s).environ,
+            (*fs.s_ptr()).environ,
             ft,
             filter,
             &raw mut fs,
@@ -1555,7 +1557,7 @@ unsafe fn window_customize_draw_option(
                         sx,
                         sy - ((*s).cy - cy),
                         0,
-                        &format!("Window value (from window {}): ", (*fs.wl).idx),
+                        &format!("Window value (from window {}): ", (*fs.wl_ptr()).idx),
                         format_args!("{}{}{}", _s(value), space, unit),
                     ) {
                         break 'out;
@@ -3382,28 +3384,28 @@ unsafe fn window_customize_add_current(
                 c,
                 data,
                 window_customize_scope::WINDOW_CUSTOMIZE_SESSION,
-                (*fs.s).options_ptr(),
+                (*fs.s_ptr()).options_ptr(),
                 window_customize_option_type::WINDOW_CUSTOMIZE_OPTIONS,
             ),
             "Window & Pane Options" => window_customize_add_option(
                 c,
                 data,
                 window_customize_scope::WINDOW_CUSTOMIZE_PANE,
-                (*fs.wp).options_ptr(),
+                (*fs.wp_ptr()).options_ptr(),
                 window_customize_option_type::WINDOW_CUSTOMIZE_OPTIONS,
             ),
             "Session Hooks" => window_customize_add_option(
                 c,
                 data,
                 window_customize_scope::WINDOW_CUSTOMIZE_SESSION,
-                (*fs.s).options_ptr(),
+                (*fs.s_ptr()).options_ptr(),
                 window_customize_option_type::WINDOW_CUSTOMIZE_HOOKS,
             ),
             "Window & Pane Hooks" => window_customize_add_option(
                 c,
                 data,
                 window_customize_scope::WINDOW_CUSTOMIZE_PANE,
-                (*fs.wp).options_ptr(),
+                (*fs.wp_ptr()).options_ptr(),
                 window_customize_option_type::WINDOW_CUSTOMIZE_HOOKS,
             ),
             "Global Environment" => window_customize_add_environment(
@@ -3416,7 +3418,7 @@ unsafe fn window_customize_add_current(
                 c,
                 data,
                 window_customize_scope::WINDOW_CUSTOMIZE_SESSION_ENVIRONMENT,
-                (*fs.s).environ,
+                (*fs.s_ptr()).environ,
             ),
             _ => {
                 let Some(table) = name.strip_prefix("Key Table - ") else {

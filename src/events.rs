@@ -276,19 +276,19 @@ pub fn events_fire_client(name: &str, c: ClientId) {
     event_payload_set_client_id(&mut ep, "client", c);
     // SAFETY: the pointers of the state come from cmd_find, so they are valid or null.
     unsafe {
-        if !fs.s.is_null() {
-            event_payload_set_session_id(&mut ep, "session", session_id_of(fs.s));
+        if !fs.s_ptr().is_null() {
+            event_payload_set_session_id(&mut ep, "session", session_id_of(fs.s_ptr()));
         }
-        if !fs.w.is_null() {
-            event_payload_set_window_id(&mut ep, "window", window_id_of(fs.w));
+        if !fs.w_ptr().is_null() {
+            event_payload_set_window_id(&mut ep, "window", window_id_of(fs.w_ptr()));
         }
-        if !fs.wl.is_null() {
-            event_payload_set_int(&mut ep, "window_index", (*fs.wl).idx);
+        if !fs.wl_ptr().is_null() {
+            event_payload_set_int(&mut ep, "window_index", (*fs.wl_ptr()).idx);
         } else if fs.idx != -1 {
             event_payload_set_int(&mut ep, "window_index", fs.idx);
         }
-        if !fs.wp.is_null() {
-            event_payload_set_pane_id(&mut ep, "pane", pane_id_of(fs.wp));
+        if !fs.wp_ptr().is_null() {
+            event_payload_set_pane_id(&mut ep, "pane", pane_id_of(fs.wp_ptr()));
         }
     }
     events_fire(name, ep);

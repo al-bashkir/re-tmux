@@ -3342,11 +3342,11 @@ unsafe fn input_fire_command_event(wp: *mut window_pane, name: &str) {
 
         cmd_find_from_pane(&raw mut fs, wp, cmd_find_flags::empty());
         event_payload_set_target(&mut ep, &raw const fs);
-        if !fs.s.is_null() {
-            event_payload_set_session(&mut ep, "session", fs.s);
+        if !fs.s_ptr().is_null() {
+            event_payload_set_session(&mut ep, "session", fs.s_ptr());
         }
-        if !fs.wl.is_null() {
-            event_payload_set_int(&mut ep, "window_index", (*fs.wl).idx);
+        if !fs.wl_ptr().is_null() {
+            event_payload_set_int(&mut ep, "window_index", (*fs.wl_ptr()).idx);
         }
         event_payload_set_window(&mut ep, "window", (*wp).window);
         event_payload_set_pane(&mut ep, "pane", wp);

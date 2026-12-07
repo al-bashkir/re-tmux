@@ -1624,8 +1624,8 @@ unsafe fn redraw_set_draw_context<'a>(
         let oo = (*s).options_ptr();
         let tty = &raw mut (*c).tty;
 
-        let marked = if server_is_marked(s, (*s).curw, MARKED_PANE.wp) {
-            MARKED_PANE.wp
+        let marked = if server_is_marked(s, (*s).curw, marked_wp()) {
+            marked_wp()
         } else {
             null_mut()
         };

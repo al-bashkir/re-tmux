@@ -162,7 +162,7 @@ pub unsafe fn menu_add_item(
             let (s, wl, wp) = if fs.is_null() {
                 (null_mut(), null_mut(), null_mut())
             } else {
-                ((*fs).s, (*fs).wl, (*fs).wp)
+                ((*fs).s_ptr(), (*fs).wl_ptr(), (*fs).wp_ptr())
             };
             format_single_cstr(qitem, cmd, c, s, wl, wp)
         } else {
@@ -211,9 +211,9 @@ unsafe fn menu_reapply_styles(md: *mut menu_data) {
 
         // The pane (or session) that the menu was opened for may be gone.
         if cmd_find_valid_state(&raw const (*md).fs) {
-            s = (*md).fs.s;
-            wl = (*md).fs.wl;
-            wp = (*md).fs.wp;
+            s = (*md).fs.s_ptr();
+            wl = (*md).fs.wl_ptr();
+            wp = (*md).fs.wp_ptr();
         }
         let ft = format_create_defaults(null_mut(), null_mut(), s, wl, wp);
         menu_set_style(
@@ -674,7 +674,7 @@ pub unsafe fn menu_display(
         let w = if fs.is_null() {
             (*(*(*c).session).curw).window
         } else {
-            (*fs).w
+            (*fs).w_ptr()
         };
         let o = (*w).options_ptr();
 

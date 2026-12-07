@@ -60,7 +60,7 @@ unsafe fn cmd_list_windows_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
             if template.is_null() {
                 template = LIST_WINDOWS_TEMPLATE;
             }
-            sort_get_winlinks_session((*target).s, &sort_crit)
+            sort_get_winlinks_session((*target).s_ptr(), &sort_crit)
         };
 
         // tmux 3.8 sets line to the count of the list, not the index.

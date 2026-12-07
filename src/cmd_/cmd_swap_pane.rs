@@ -64,12 +64,12 @@ unsafe fn cmd_swap_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
         let source = cmdq_get_source(item);
         let target = cmdq_get_target(item);
 
-        let dst_w = (*(*target).wl).window;
-        let dst_wp = (*target).wp;
-        let mut src_w = (*(*source).wl).window;
-        let mut src_wp = (*source).wp;
-        let dst_idx = (*(*target).wl).idx;
-        let src_idx = (*(*source).wl).idx;
+        let dst_w = (*(*target).wl_ptr()).window;
+        let dst_wp = (*target).wp_ptr();
+        let mut src_w = (*(*source).wl_ptr()).window;
+        let mut src_wp = (*source).wp_ptr();
+        let dst_idx = (*(*target).wl_ptr()).idx;
+        let src_idx = (*(*source).wl_ptr()).idx;
 
         if src_wp == (*src_w).modal || dst_wp == (*dst_w).modal {
             cmdq_error!(item, "pane is modal");

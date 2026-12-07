@@ -33,9 +33,9 @@ unsafe fn cmd_respawn_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         let args = cmd_get_args(self_);
         let target = cmdq_get_target(item);
         let mut sc: spawn_context = zeroed();
-        let s = (*target).s;
-        let wl = (*target).wl;
-        let wp = (*target).wp;
+        let s = (*target).s_ptr();
+        let wl = (*target).wl_ptr();
+        let wp = (*target).wp_ptr();
         let mut cause = null_mut();
 
         sc.item = item;

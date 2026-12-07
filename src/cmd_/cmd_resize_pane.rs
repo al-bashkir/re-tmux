@@ -32,8 +32,8 @@ unsafe fn cmd_resize_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
     unsafe {
         let args = cmd_get_args(self_);
         let target = cmdq_get_target(item);
-        let wp = (*target).wp;
-        let wl = (*target).wl;
+        let wp = (*target).wp_ptr();
+        let wl = (*target).wl_ptr();
         let w = (*wl).window;
         let mut cause: *mut u8 = null_mut();
         let x: i32;
@@ -208,9 +208,9 @@ unsafe fn cmd_resize_pane_mouse_update(item: *mut cmdq_item) -> cmd_retval {
     unsafe {
         let target = cmdq_get_target(item);
         let event = cmdq_get_event(item);
-        let w = (*(*target).wl).window;
+        let w = (*(*target).wl_ptr()).window;
         let c = cmdq_get_client(item);
-        let mut s = (*target).s;
+        let mut s = (*target).s_ptr();
 
         if !(*event).m.valid {
             return cmd_retval::CMD_RETURN_NORMAL;

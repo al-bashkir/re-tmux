@@ -37,9 +37,9 @@ pub unsafe fn cmd_pipe_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
         let args = cmd_get_args(self_);
         let target = cmdq_get_target(item);
         let tc = cmdq_get_target_client(item);
-        let wp = (*target).wp;
-        let s = (*target).s;
-        let wl = (*target).wl;
+        let wp = (*target).wp_ptr();
+        let s = (*target).s_ptr();
+        let wl = (*target).wl_ptr();
         let wpo = &raw mut (*wp).pipe_offset;
         let mut pipe_fd: [i32; 2] = [0; 2];
         let in_: bool;

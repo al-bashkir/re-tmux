@@ -107,19 +107,19 @@ unsafe fn cmd_set_hook_event_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
         if !c.is_null() {
             event_payload_set_client(&mut ep, "client", c);
         }
-        if !(*target).s.is_null() {
-            event_payload_set_session(&mut ep, "session", (*target).s);
+        if !(*target).s_ptr().is_null() {
+            event_payload_set_session(&mut ep, "session", (*target).s_ptr());
         }
-        if !(*target).w.is_null() {
-            event_payload_set_window(&mut ep, "window", (*target).w);
+        if !(*target).w_ptr().is_null() {
+            event_payload_set_window(&mut ep, "window", (*target).w_ptr());
         }
-        if !(*target).wl.is_null() {
-            event_payload_set_int(&mut ep, "window_index", (*(*target).wl).idx);
+        if !(*target).wl_ptr().is_null() {
+            event_payload_set_int(&mut ep, "window_index", (*(*target).wl_ptr()).idx);
         } else if (*target).idx != -1 {
             event_payload_set_int(&mut ep, "window_index", (*target).idx);
         }
-        if !(*target).wp.is_null() {
-            event_payload_set_pane(&mut ep, "pane", (*target).wp);
+        if !(*target).wp_ptr().is_null() {
+            event_payload_set_pane(&mut ep, "pane", (*target).wp_ptr());
         }
         events_fire(&cstr_to_str(argument), ep);
         free_(argument);
@@ -185,7 +185,7 @@ unsafe fn cmd_set_hook_monitor_exec(item: *mut cmdq_item, args: *mut args) -> cm
         }
 
         let s = if oo != GLOBAL_OPTIONS && oo != GLOBAL_S_OPTIONS && oo != GLOBAL_W_OPTIONS {
-            (*target).s
+            (*target).s_ptr()
         } else {
             null_mut()
         };
@@ -309,7 +309,7 @@ pub unsafe fn cmd_set_option_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
 
                 // Change the option.
                 if args_has(args, 'U') && scope == OPTIONS_TABLE_WINDOW {
-                    for loop_ in window_panes((*target).w).map(NonNull::as_ptr) {
+                    for loop_ in window_panes((*target).w_ptr()).map(NonNull::as_ptr) {
                         let po = options_get_only((*loop_).options_ptr(), &name);
                         if po.is_null() {
                             continue;

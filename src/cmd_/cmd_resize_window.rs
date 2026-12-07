@@ -36,9 +36,9 @@ unsafe fn cmd_resize_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
     unsafe {
         let args = cmd_get_args(self_);
         let target = cmdq_get_target(item);
-        let wl = (*target).wl;
+        let wl = (*target).wl_ptr();
         let w = (*wl).window;
-        let s = (*target).s;
+        let s = (*target).s_ptr();
         let mut cause = null_mut();
 
         let adjust = if args_count(args) == 0 {

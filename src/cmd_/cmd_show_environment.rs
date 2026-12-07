@@ -97,7 +97,7 @@ unsafe fn cmd_show_environment_exec(self_: *mut cmd, item: *mut cmdq_item) -> cm
         let name = args_string(args, 0);
 
         let mut tflag = args_get_(args, 't');
-        if !tflag.is_null() && (*target).s.is_null() {
+        if !tflag.is_null() && (*target).s_ptr().is_null() {
             cmdq_error!(item, "no such session: {}", _s(tflag));
             return cmd_retval::CMD_RETURN_ERROR;
         }
@@ -105,7 +105,7 @@ unsafe fn cmd_show_environment_exec(self_: *mut cmd, item: *mut cmdq_item) -> cm
         let env: *mut Environ = if args_has(args, 'g') {
             GLOBAL_ENVIRON
         } else {
-            if (*target).s.is_null() {
+            if (*target).s_ptr().is_null() {
                 tflag = args_get_(args, 't');
                 if !tflag.is_null() {
                     cmdq_error!(item, "no such session: {}", _s(tflag));
@@ -114,7 +114,7 @@ unsafe fn cmd_show_environment_exec(self_: *mut cmd, item: *mut cmdq_item) -> cm
                 }
                 return cmd_retval::CMD_RETURN_ERROR;
             }
-            (*(*target).s).environ
+            (*(*target).s_ptr()).environ
         };
 
         if !name.is_null() {

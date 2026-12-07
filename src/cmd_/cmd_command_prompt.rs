@@ -73,7 +73,7 @@ unsafe fn cmd_command_prompt_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
         let count = args_count(args);
         let mut wait = !args_has(args, 'b');
         let mut space = 1;
-        let wp = (*target).wp;
+        let wp = (*target).wp_ptr();
         let pane = args_has(args, 'P');
 
         if pane {

@@ -68,9 +68,9 @@ unsafe fn cmd_select_layout_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
         let args = cmd_get_args(self_);
         let target = cmdq_get_target(item);
         let c = cmdq_get_target_client(item);
-        let wl = (*target).wl;
+        let wl = (*target).wl_ptr();
         let w = (*wl).window;
-        let wp = (*target).wp;
+        let wp = (*target).wp_ptr();
 
         server_unzoom_window(w);
 

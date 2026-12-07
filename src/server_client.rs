@@ -387,16 +387,16 @@ pub unsafe fn server_client_attached_lost(c: *mut client) {
 /// Add the session, window, window index and pane of the target of a client event to a payload.
 unsafe fn server_client_add_target(ep: &mut event_payload, fs: &cmd_find_state) {
     unsafe {
-        if !fs.w.is_null() {
-            event_payload_set_window(ep, "window", fs.w);
+        if !fs.w_ptr().is_null() {
+            event_payload_set_window(ep, "window", fs.w_ptr());
         }
-        if !fs.wl.is_null() {
-            event_payload_set_int(ep, "window_index", (*fs.wl).idx);
+        if !fs.wl_ptr().is_null() {
+            event_payload_set_int(ep, "window_index", (*fs.wl_ptr()).idx);
         } else if fs.idx != -1 {
             event_payload_set_int(ep, "window_index", fs.idx);
         }
-        if !fs.wp.is_null() {
-            event_payload_set_pane(ep, "pane", fs.wp);
+        if !fs.wp_ptr().is_null() {
+            event_payload_set_pane(ep, "pane", fs.wp_ptr());
         }
     }
 }
@@ -410,9 +410,9 @@ unsafe fn server_client_fire_session_changed(c: *mut client, old: *mut session) 
         cmd_find_from_client(&raw mut fs, c, cmd_find_flags::empty());
         event_payload_set_target(&mut ep, &raw const fs);
         event_payload_set_client(&mut ep, "client", c);
-        if !fs.s.is_null() {
-            event_payload_set_session(&mut ep, "session", fs.s);
-            event_payload_set_session(&mut ep, "new_session", fs.s);
+        if !fs.s_ptr().is_null() {
+            event_payload_set_session(&mut ep, "session", fs.s_ptr());
+            event_payload_set_session(&mut ep, "new_session", fs.s_ptr());
         }
         if !old.is_null() {
             event_payload_set_session(&mut ep, "old_session", old);
@@ -431,8 +431,8 @@ unsafe fn server_client_fire_resized(c: *mut client, old_sx: u32, old_sy: u32) {
         cmd_find_from_client(&raw mut fs, c, cmd_find_flags::empty());
         event_payload_set_target(&mut ep, &raw const fs);
         event_payload_set_client(&mut ep, "client", c);
-        if !fs.s.is_null() {
-            event_payload_set_session(&mut ep, "session", fs.s);
+        if !fs.s_ptr().is_null() {
+            event_payload_set_session(&mut ep, "session", fs.s_ptr());
         }
         server_client_add_target(&mut ep, &fs);
         event_payload_set_uint(&mut ep, "width", (*c).tty.sx);
@@ -1623,7 +1623,7 @@ pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void
                     {
                         cmd_find_from_client(&raw mut fs, c, cmd_find_flags::empty());
                     }
-                    wp = fs.wp;
+                    wp = fs.wp_ptr();
 
                     // Forward mouse keys if disabled.
                     if KEYC_IS_MOUSE(key) && options_get_number_((*s).options_ptr(), "mouse") == 0 {

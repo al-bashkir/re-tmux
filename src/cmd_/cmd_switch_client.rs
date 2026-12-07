@@ -56,9 +56,9 @@ unsafe fn cmd_switch_client_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
         {
             return cmd_retval::CMD_RETURN_ERROR;
         }
-        let mut s = target.s;
-        let wl = target.wl;
-        let wp = target.wp;
+        let mut s = target.s_ptr();
+        let wl = target.wl_ptr();
+        let wp = target.wp_ptr();
 
         if args_has(args, 'r') {
             // A client of another user that is read-only must not make itself or another client

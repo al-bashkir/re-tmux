@@ -56,8 +56,8 @@ unsafe fn cmd_move_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
         let source = cmdq_get_source(item);
         let mut target = zeroed();
         let tflag = args_get(args, b't');
-        let src = (*source).s;
-        let wl = (*source).wl;
+        let src = (*source).s_ptr();
+        let wl = (*source).wl_ptr();
         let mut cause = null_mut();
 
         if args_has(args, 'r') {
@@ -72,9 +72,9 @@ unsafe fn cmd_move_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
                 return cmd_retval::CMD_RETURN_ERROR;
             }
 
-            session_renumber_windows(session_id_of(target.s));
+            session_renumber_windows(session_id_of(target.s_ptr()));
             recalculate_sizes();
-            server_status_session(target.s);
+            server_status_session(target.s_ptr());
 
             return cmd_retval::CMD_RETURN_NORMAL;
         }
@@ -88,7 +88,7 @@ unsafe fn cmd_move_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
         {
             return cmd_retval::CMD_RETURN_ERROR;
         }
-        let dst = target.s;
+        let dst = target.s_ptr();
         let mut idx = target.idx;
 
         let kflag = args_has(args, 'k');
@@ -97,8 +97,8 @@ unsafe fn cmd_move_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
 
         let before = args_has(args, 'b');
         if args_has(args, 'a') || before {
-            if !target.wl.is_null() {
-                idx = winlink_shuffle_up(dst, target.wl, before);
+            if !target.wl_ptr().is_null() {
+                idx = winlink_shuffle_up(dst, target.wl_ptr(), before);
             } else {
                 idx = winlink_shuffle_up(dst, (*dst).curw, before);
             }

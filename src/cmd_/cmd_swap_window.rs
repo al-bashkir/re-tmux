@@ -41,10 +41,10 @@ unsafe fn cmd_swap_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
         let args = cmd_get_args(self_);
         let source = cmdq_get_source(item);
         let target = cmdq_get_target(item);
-        let src = (*source).s;
-        let dst = (*target).s;
-        let wl_src = (*source).wl;
-        let wl_dst = (*target).wl;
+        let src = (*source).s_ptr();
+        let dst = (*target).s_ptr();
+        let wl_src = (*source).wl_ptr();
+        let wl_dst = (*target).wl_ptr();
 
         let sg_src = session_group_contains(src);
         let sg_dst = session_group_contains(dst);

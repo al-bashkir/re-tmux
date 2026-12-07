@@ -454,7 +454,14 @@ unsafe fn window_switch_init(
         (*wme.as_ptr()).data = data.cast();
 
         let mut pd = prompt_create_data::new();
-        prompt_set_options(&mut pd, if fs.is_null() { null_mut() } else { (*fs).s });
+        prompt_set_options(
+            &mut pd,
+            if fs.is_null() {
+                null_mut()
+            } else {
+                (*fs).s_ptr()
+            },
+        );
         pd.fs = fs;
         pd.prompt = c!("(search) ");
         pd.input = c!("");

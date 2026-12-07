@@ -105,14 +105,14 @@ pub unsafe fn event_payload_set_target(ep: &mut event_payload, fs: *const cmd_fi
     // SAFETY: the caller gives a state with valid pointers.
     unsafe {
         let state = &*fs;
-        let wl = NonNull::new(state.wl);
+        let wl = NonNull::new(state.wl_ptr());
         // The session and window of the winlink are the target only if the state has none.
-        let s = NonNull::new(state.s)
+        let s = NonNull::new(state.s_ptr())
             .or_else(|| wl.and_then(|wl| NonNull::new((*wl.as_ptr()).session)));
         let idx = wl.map_or(-1, |wl| (*wl.as_ptr()).idx);
-        let w =
-            NonNull::new(state.w).or_else(|| wl.and_then(|wl| NonNull::new((*wl.as_ptr()).window)));
-        let wp = NonNull::new(state.wp);
+        let w = NonNull::new(state.w_ptr())
+            .or_else(|| wl.and_then(|wl| NonNull::new((*wl.as_ptr()).window)));
+        let wp = NonNull::new(state.wp_ptr());
         event_payload_set_target_id(
             ep,
             idx,
@@ -147,10 +147,10 @@ pub unsafe fn event_payload_get_target(ep: &event_payload, fs: *mut cmd_find_sta
         }
 
         cmd_find_clear_state(fs, flags);
-        (*fs).s = ts;
-        (*fs).w = tw;
-        (*fs).wp = twp;
-        (*fs).wl = wl;
+        (*fs).set_s_ptr(ts);
+        (*fs).set_w_ptr(tw);
+        (*fs).set_wp_ptr(twp);
+        (*fs).set_wl_ptr(wl);
         (*fs).idx = if wl.is_null() { -1 } else { (*wl).idx };
         if cmd_find_valid_state(fs) {
             return true;

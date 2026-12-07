@@ -667,7 +667,7 @@ pub unsafe fn cmdq_fire_command(item: *mut cmdq_item) -> cmd_retval {
                 } else {
                     break 'out;
                 };
-                cmdq_insert_hook!((*fsp).s, item, fsp, "after-{}", entry.name);
+                cmdq_insert_hook!((*fsp).s_ptr(), item, fsp, "after-{}", entry.name);
             }
         }
 
@@ -684,7 +684,11 @@ pub unsafe fn cmdq_fire_command(item: *mut cmdq_item) -> cmd_retval {
                 fsp = &raw mut fs;
             }
             cmdq_insert_hook!(
-                if !fsp.is_null() { (*fsp).s } else { null_mut() },
+                if !fsp.is_null() {
+                    (*fsp).s_ptr()
+                } else {
+                    null_mut()
+                },
                 item,
                 fsp,
                 "command-error"

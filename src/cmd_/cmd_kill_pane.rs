@@ -32,7 +32,7 @@ unsafe fn cmd_kill_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
     unsafe {
         let args = cmd_get_args(self_);
         let target = cmdq_get_target(item);
-        let wp = (*target).wp;
+        let wp = (*target).wp_ptr();
         let filter = args_get_(args, 'f');
 
         if !filter.is_null() && !args_has(args, 'a') {
@@ -57,9 +57,9 @@ unsafe fn cmd_kill_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
 unsafe fn cmd_kill_pane_all(item: *mut cmdq_item, filter: *const u8) -> cmd_retval {
     unsafe {
         let target = cmdq_get_target(item);
-        let s = (*target).s;
-        let wl = (*target).wl;
-        let wp = (*target).wp;
+        let s = (*target).s_ptr();
+        let wl = (*target).wl_ptr();
+        let wp = (*target).wp_ptr();
 
         server_unzoom_window((*wl).window);
         for loopwp in window_panes((*wl).window).map(NonNull::as_ptr) {

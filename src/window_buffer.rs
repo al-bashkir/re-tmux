@@ -138,9 +138,9 @@ pub unsafe fn window_buffer_build(
         }
 
         if cmd_find_valid_state(&raw mut (*data).fs) {
-            s = NonNull::new((*data).fs.s);
-            wl = NonNull::new((*data).fs.wl);
-            wp = NonNull::new((*data).fs.wp);
+            s = NonNull::new((*data).fs.s_ptr());
+            wl = NonNull::new((*data).fs.wl_ptr());
+            wp = NonNull::new((*data).fs.wp_ptr());
         }
 
         for i in 0..(*data).item_size {
@@ -289,9 +289,9 @@ pub unsafe fn window_buffer_get_key(
         let mut wp = None;
 
         if cmd_find_valid_state(&raw mut (*data.as_ptr()).fs) {
-            s = NonNull::new((*data.as_ptr()).fs.s);
-            wl = NonNull::new((*data.as_ptr()).fs.wl);
-            wp = NonNull::new((*data.as_ptr()).fs.wp);
+            s = NonNull::new((*data.as_ptr()).fs.s_ptr());
+            wl = NonNull::new((*data.as_ptr()).fs.wl_ptr());
+            wp = NonNull::new((*data.as_ptr()).fs.wp_ptr());
         }
         let Some(pb) = NonNull::new(paste_get_name(Some(&(*item.as_ptr()).name))) else {
             return KEYC_NONE;
