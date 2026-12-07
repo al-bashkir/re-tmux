@@ -185,7 +185,7 @@ pub unsafe fn cmd_break_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
 
         // (C 3.7 64e83caf04 has the test the wrong way round here, with a NULL forbid.)
         if name.is_null() {
-            let name = default_window_name(w);
+            let name = default_window_name(window_id_of(w));
             (*w).set_name_bytes(name.as_bytes());
         } else {
             // check_name has accepted the name, so clean_name gives one.

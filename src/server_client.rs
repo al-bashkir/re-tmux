@@ -2101,7 +2101,7 @@ pub unsafe fn server_client_loop() {
                     | window_pane_flags::PANE_REDRAWSCROLLBAR
                     | window_pane_flags::PANE_ACTIVITY);
             }
-            check_window_name(w);
+            check_window_name(window_id_of(w));
         }
 
         // Send theme updates.

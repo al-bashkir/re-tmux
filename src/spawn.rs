@@ -227,7 +227,7 @@ pub unsafe fn spawn_window(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut 
                 (*w).set_name_bytes(CStr::from_ptr((*sc).name.cast()).to_bytes());
                 options_set_number((*w).options_ptr(), "automatic-rename", 0);
             } else {
-                let name = default_window_name(w);
+                let name = default_window_name(window_id_of(w));
                 (*w).set_name_bytes(name.as_bytes());
             }
             window_set_fill_cells(w);

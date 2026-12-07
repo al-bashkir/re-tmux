@@ -959,7 +959,7 @@ pub unsafe fn format_cb_current_command(ft: *mut format_tree) -> format_table_ty
                 cmd = xstrdup((*wp).shell).as_ptr().cast();
             }
         }
-        let value = parse_window_name(cmd);
+        let value = parse_window_name(CStr::from_ptr(cmd.cast()).to_bytes());
         free_(cmd);
         value.into()
     }
