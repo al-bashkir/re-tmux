@@ -11,6 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use crate::compat::HOST_NAME_MAX;
 use crate::json::is_c_space;
 use crate::libc::{
@@ -696,6 +698,10 @@ pub unsafe fn window_create(sx: u32, sy: u32, mut xpixel: u32, mut ypixel: u32) 
     if ypixel == 0 {
         ypixel = DEFAULT_YPIXEL;
     }
+    // SAFETY: `options_create` gives a new set of options, which `OwnedOptions::from_raw` takes
+    // over (so `&*options` is valid until the window frees it); `w` is the pointer that the table
+    // gave back for the `Box` just inserted, and nothing removes the window before the end of
+    // this block (`window_destroy` is the only function that does).
     unsafe {
         let id = take_next_window_id();
         let options = options_create(GLOBAL_W_OPTIONS);
@@ -772,6 +778,10 @@ pub unsafe fn window_create(sx: u32, sy: u32, mut xpixel: u32, mut ypixel: u32) 
 }
 
 unsafe fn window_destroy(w: *mut window) {
+    // SAFETY: the caller gives a live window that the table holds (the `Box` is in the table
+    // until the `remove` at the end of this block, which is the only place that frees it).
+    // `window_destroy_panes` and `menu_destroy` run with `w` and do not free the window; the
+    // panes of the window are valid until `window_destroy_panes` destroys them.
     unsafe {
         log_debug!(
             "window @{} destroyed ({} references)",
@@ -818,6 +828,9 @@ unsafe fn window_destroy(w: *mut window) {
 
 pub unsafe fn window_pane_destroy_ready(wp: *mut window_pane) -> bool {
     let mut n = 0;
+    // SAFETY: the caller gives a live or closed pane. While `pipe_fd` is not -1 the pane has a
+    // pipe buffer event in `pipe_event` (the pipe code sets both together); `fd` is the pty
+    // of the pane, and `n` is a local int for the ioctl.
     unsafe {
         if (*wp).pipe_fd != -1 && EVBUFFER_LENGTH((*(*wp).pipe_event).output) != 0 {
             return false;
@@ -965,20 +978,28 @@ fn window_fire_renamed(id: WindowId, old_name: &[u8], new_name: &[u8]) {
 }
 
 /// Fire the event for a new active pane of a window, with the pane that was active before it.
+///
+/// # Safety
+/// `w` and `wp` are live or closed objects; `lastwp` is null, or a live or closed pane.
 unsafe fn window_fire_pane_changed(w: *mut window, wp: *mut window_pane, lastwp: *mut window_pane) {
-    unsafe {
-        let mut ep = event_payload_create();
-        let pane = pane_id_of(wp);
+    let mut ep = event_payload_create();
+    // SAFETY: the caller gives a valid pane, window, and last pane (or null for the last pane).
+    let (pane, window, old_pane) = unsafe {
+        (
+            pane_id_of(wp),
+            window_id_of(w),
+            (!lastwp.is_null()).then(|| pane_id_of(lastwp)),
+        )
+    };
 
-        events_set_target_pane(&mut ep, pane);
-        event_payload_set_window_id(&mut ep, "window", window_id_of(w));
-        event_payload_set_pane_id(&mut ep, "pane", pane);
-        event_payload_set_pane_id(&mut ep, "new_pane", pane);
-        if !lastwp.is_null() {
-            event_payload_set_pane_id(&mut ep, "old_pane", pane_id_of(lastwp));
-        }
-        events_fire("window-pane-changed", ep);
+    events_set_target_pane(&mut ep, pane);
+    event_payload_set_window_id(&mut ep, "window", window);
+    event_payload_set_pane_id(&mut ep, "pane", pane);
+    event_payload_set_pane_id(&mut ep, "new_pane", pane);
+    if let Some(old_pane) = old_pane {
+        event_payload_set_pane_id(&mut ep, "old_pane", old_pane);
     }
+    events_fire("window-pane-changed", ep);
 }
 
 /// Fire the event for a pane that moved to another window, with the old and new window and index.
@@ -989,58 +1010,53 @@ pub(crate) unsafe fn window_fire_pane_moved(
     new_w: *mut window,
     new_idx: i32,
 ) {
-    unsafe {
-        let mut ep = event_payload_create();
-        let pane = pane_id_of(wp);
-        let new_window = window_id_of(new_w);
+    let mut ep = event_payload_create();
+    // SAFETY: the caller gives a valid pane and valid windows.
+    let (pane, new_window, old_window) =
+        unsafe { (pane_id_of(wp), window_id_of(new_w), window_id_of(old_w)) };
 
-        events_set_target_pane(&mut ep, pane);
-        event_payload_set_pane_id(&mut ep, "pane", pane);
-        event_payload_set_window_id(&mut ep, "window", new_window);
-        event_payload_set_window_id(&mut ep, "old_window", window_id_of(old_w));
-        event_payload_set_window_id(&mut ep, "new_window", new_window);
-        if old_idx != -1 {
-            event_payload_set_int(&mut ep, "old_window_index", old_idx);
-        }
-        if new_idx != -1 {
-            event_payload_set_int(&mut ep, "window_index", new_idx);
-            event_payload_set_int(&mut ep, "new_window_index", new_idx);
-        }
-        events_fire("pane-moved", ep);
+    events_set_target_pane(&mut ep, pane);
+    event_payload_set_pane_id(&mut ep, "pane", pane);
+    event_payload_set_window_id(&mut ep, "window", new_window);
+    event_payload_set_window_id(&mut ep, "old_window", old_window);
+    event_payload_set_window_id(&mut ep, "new_window", new_window);
+    if old_idx != -1 {
+        event_payload_set_int(&mut ep, "old_window_index", old_idx);
     }
+    if new_idx != -1 {
+        event_payload_set_int(&mut ep, "window_index", new_idx);
+        event_payload_set_int(&mut ep, "new_window_index", new_idx);
+    }
+    events_fire("pane-moved", ep);
 }
 
 /// Fire the event for a prompt that was opened or closed in a pane, with its type.
-unsafe fn window_fire_pane_prompt(name: &str, wp: *mut window_pane, type_: prompt_type) {
-    unsafe {
-        let mut ep = events_pane_payload(pane_id_of(wp));
-        event_payload_set_string(&mut ep, "prompt_type", prompt_type_string(type_).as_bytes());
-        events_fire(name, ep);
-    }
+fn window_fire_pane_prompt(name: &str, wp: PaneId, type_: prompt_type) {
+    let mut ep = events_pane_payload(wp);
+    event_payload_set_string(&mut ep, "prompt_type", prompt_type_string(type_).as_bytes());
+    events_fire(name, ep);
 }
 
 /// Fire the event for a change of the mode of a pane: the name of the mode before and after it,
 /// each missing if the pane has none, and if a mode was entered or left.
-unsafe fn window_fire_pane_mode_changed(
+fn window_fire_pane_mode_changed(
     name: &str,
-    wp: *mut window_pane,
+    wp: PaneId,
     previous: Option<&str>,
     current: Option<&str>,
     entered: bool,
 ) {
-    unsafe {
-        let mut ep = events_pane_payload(pane_id_of(wp));
+    let mut ep = events_pane_payload(wp);
 
-        if let Some(current) = current {
-            event_payload_set_string(&mut ep, "current_mode", current.as_bytes());
-        }
-        if let Some(previous) = previous {
-            event_payload_set_string(&mut ep, "previous_mode", previous.as_bytes());
-        }
-        event_payload_set_int(&mut ep, "mode_entered", entered as i32);
-
-        events_fire(name, ep);
+    if let Some(current) = current {
+        event_payload_set_string(&mut ep, "current_mode", current.as_bytes());
     }
+    if let Some(previous) = previous {
+        event_payload_set_string(&mut ep, "previous_mode", previous.as_bytes());
+    }
+    event_payload_set_int(&mut ep, "mode_entered", entered as i32);
+
+    events_fire(name, ep);
 }
 
 /// Rename a window to the cleaned name (`clean_name_bytes`), and fire the event with the old and
@@ -1316,6 +1332,13 @@ pub unsafe fn window_update_focus(w: *mut window) {
 }
 
 pub unsafe fn window_pane_update_focus(wp: *mut window_pane) {
+    // SAFETY: the caller gives a live pane `wp`, or null (the block checks for it). The mirror
+    // pointers it follows are `window` of the pane, `active` and `menu` of the window, and for each
+    // client `session` and its `curw`. Only the link setters write them (always with their IDs,
+    // and `graph_check` compares the two), so each is null or valid for a live object. As in C,
+    // a session with an attached client has a current winlink. `event` is the buffer event of the
+    // pty of the pane: a pane whose base screen has `MODE_FOCUSON` read its output from the pty.
+    // `events_fire_pane` runs with no reference held.
     unsafe {
         let mut focused = false;
 
@@ -1607,6 +1630,12 @@ pub unsafe fn window_find_string(w: *mut window, s: &str) -> *mut window_pane {
 }
 
 pub unsafe fn window_zoom(wp: *mut window_pane) -> i32 {
+    // SAFETY: the caller gives a live pane `wp` in a window. `window` is the mirror pointer of that
+    // window (written with `window_id` by the link setter), and `active` is the mirror of
+    // `active_id`: each is null or valid for a live object (a pane that is gone leaves the
+    // list of its window first). The panes that `window_panes` gives are live panes of `w`, and
+    // the loops write fields of panes and of the window but not the pane lists. The events fire
+    // after the writes, with no reference held.
     unsafe {
         let w = (*wp).window;
 
@@ -1673,6 +1702,11 @@ pub unsafe fn window_zoom(wp: *mut window_pane) -> i32 {
 }
 
 pub unsafe fn window_unzoom(w: *mut window, notify: i32) -> i32 {
+    // SAFETY: the caller gives a live window `w`. The panes that `window_panes` gives are live
+    // panes of `w`; the loop writes fields of panes and of the layout tree of `w`, and changes no
+    // pane list. `tree` is a reference to the layout tree of `w` that ends with each iteration,
+    // before any call that reads the tree. `active` and `window` are mirror pointers written
+    // with their IDs, each null or valid for a live object.
     unsafe {
         let mut zoomed: *mut window_pane = null_mut();
 
@@ -1751,6 +1785,8 @@ pub unsafe fn window_unzoom(w: *mut window, notify: i32) -> i32 {
 /// The pane the window is zoomed on: the last tiled pane in the z-order, or null if the window is
 /// not zoomed.
 pub unsafe fn window_zoomed_pane(w: *mut window) -> *mut window_pane {
+    // SAFETY: the caller gives a live window `w`. The panes of `window_z_panes` are live panes of
+    // `w`, and the body only reads them.
     unsafe {
         if !(*w).flags.intersects(window_flag::ZOOMED) {
             return null_mut();
@@ -1765,6 +1801,8 @@ pub unsafe fn window_zoomed_pane(w: *mut window) -> *mut window_pane {
 
 /// Is the active pane a floating pane that stays above the zoom?
 pub unsafe fn window_active_pane_is_over_zoom(w: *mut window) -> bool {
+    // SAFETY: the caller gives a live window `w`. `active` is the mirror of `active_id`: null
+    // (checked) or a valid live pane.
     unsafe {
         if !(*w).flags.intersects(window_flag::ZOOMED) {
             return false;
@@ -1783,6 +1821,8 @@ pub unsafe fn window_active_pane_is_over_zoom(w: *mut window) -> bool {
 }
 
 pub unsafe fn window_push_zoom(w: *mut window, always: bool, flag: bool) -> bool {
+    // SAFETY: the caller gives a live window `w`. The pane that `window_zoomed_pane` returns is
+    // null or a live pane of `w`, and only its ID is kept.
     unsafe {
         let wp = window_zoomed_pane(w);
 
@@ -1807,6 +1847,9 @@ pub unsafe fn window_push_zoom(w: *mut window, always: bool, flag: bool) -> bool
 }
 
 pub unsafe fn window_pop_zoom(w: *mut window) -> bool {
+    // SAFETY: the caller gives a live window `w`. `pane_ptr_any` gives null or a pane that the
+    // table holds, and `window_has_pane` checks that the pane is in `w` before `window_zoom`
+    // uses it. `active` is the mirror of `active_id`: null (checked) or a valid live pane.
     unsafe {
         let mut wp = (*w).was_zoomed.map_or(null_mut(), pane_ptr_any);
 
@@ -1889,7 +1932,8 @@ pub fn window_add_pane_id(
     };
     pane_list_insert(w, PaneList::ZIndex, pos, wp);
 
-    // SAFETY: as above.
+    // SAFETY: `wptr` is the pointer that the table gave for the window `w` at the start of this
+    // function (a non-null window that the table holds); no window is removed in between.
     unsafe { redraw_invalidate_scene(wptr) };
     Some(wp)
 }
@@ -1947,7 +1991,8 @@ pub fn window_lost_pane_after_remove_id(w: WindowId, wp: PaneId, stale: Option<P
         return;
     }
     if pane_ptr_any(wp) == marked_wp() {
-        // SAFETY: nothing is borrowed here.
+        // SAFETY: the function has no `with` scope or reference of the server state open here, and
+        // clears the marked pane, which is the pane that this function removes.
         unsafe { server_clear_marked() };
     }
     with_state(|st| {
@@ -2542,6 +2587,10 @@ pub unsafe fn window_pane_wait_finish_id(id: PaneId) {
 
 // Free the modes without window_pane_reset_mode, which may try to destroy the pane again.
 unsafe fn window_pane_free_modes(wp: *mut window_pane) {
+    // SAFETY: the caller gives a live or closed pane `wp` that the table holds. `modes` is the
+    // list of the pane: each entry is taken out of the list before its mode `free` function and
+    // `free` run, so no entry is freed twice, and the loop reads the head again each time. No
+    // mode function frees the pane.
     unsafe {
         while let Some(wme) = NonNull::new(tailq_first(&raw mut (*wp).modes)) {
             tailq_remove::<_, ()>(&raw mut (*wp).modes, wme.as_ptr());
@@ -2880,6 +2929,11 @@ pub unsafe fn window_pane_set_mode(
     fs: *mut cmd_find_state,
     args: *mut args,
 ) -> i32 {
+    // SAFETY: the caller gives a live pane `wp` (it stays valid for the whole call: only a
+    // later free of the pane would end it, and none runs here), a mode static `mode`, and `swp`,
+    // `item`, `fs` and `args` that are null or valid for the mode `init` function. `modes` is the
+    // list of the pane: an entry is valid from its insert to its remove, and only the mode
+    // functions (this one and `window_pane_reset_mode_id`) change the list.
     unsafe {
         let name = (*mode).name;
         let mut p = None;
@@ -2924,9 +2978,10 @@ pub unsafe fn window_pane_set_mode(
         (*wme).kill = !args.is_null() && args_has(args, 'k');
         (*wp).screen = (*wme).screen;
 
-        window_pane_mode_redraw(pane_id_of(wp));
-        window_fire_pane_mode_changed("pane-mode-entered", wp, p, Some(name), true);
-        window_fire_pane_mode_changed("pane-mode-changed", wp, p, Some(name), true);
+        let id = pane_id_of(wp);
+        window_pane_mode_redraw(id);
+        window_fire_pane_mode_changed("pane-mode-entered", id, p, Some(name), true);
+        window_fire_pane_mode_changed("pane-mode-changed", id, p, Some(name), true);
 
         0
     }
@@ -3014,14 +3069,12 @@ pub fn window_pane_reset_mode_id(id: PaneId) {
     };
 
     window_pane_mode_redraw(id);
-    // SAFETY: `wp` is valid (see above).
-    unsafe {
-        window_fire_pane_mode_changed("pane-mode-exited", wp, Some(p), name, false);
-        window_fire_pane_mode_changed("pane-mode-changed", wp, Some(p), name, false);
+    window_fire_pane_mode_changed("pane-mode-exited", id, Some(p), name, false);
+    window_fire_pane_mode_changed("pane-mode-changed", id, Some(p), name, false);
 
-        if kill {
-            server_kill_pane(wp);
-        }
+    if kill {
+        // SAFETY: `wp` is valid (see above): the table still holds the pane.
+        unsafe { server_kill_pane(wp) };
     }
 }
 
@@ -3035,6 +3088,8 @@ pub unsafe fn window_pane_reset_mode(wp: *mut window_pane) {
 }
 
 pub unsafe fn window_pane_reset_mode_all(wp: *mut window_pane) {
+    // SAFETY: the caller gives a live or closed pane `wp`. The entries of `modes` are valid until
+    // `window_pane_reset_mode` frees them, and the loop reads the list again after each reset.
     unsafe {
         // The callers (pane destroy, respawn, clear-history) go on using wp: do not kill it here.
         for wme in tailq_foreach(&raw mut (*wp).modes).map(NonNull::as_ptr) {
@@ -3060,6 +3115,11 @@ pub unsafe fn window_pane_set_prompt<T>(
     flags: prompt_flags,
     prompt_type: prompt_type,
 ) {
+    // SAFETY: the caller gives a live pane `wp`, a client `c` that is null or live, `fs`, `msg`,
+    // `input` and `data` that are null or valid for the prompt (the prompt code reads them), and
+    // callbacks that fit `data`. `prompt` is the field that this function and
+    // `window_pane_clear_prompt` own: the new prompt is stored before the incremental start reads
+    // it, and the prompt code owns the prompt until `prompt_free`.
     unsafe {
         let s = if c.is_null() {
             null_mut()
@@ -3081,12 +3141,15 @@ pub unsafe fn window_pane_set_prompt<T>(
         (*wp).flags |= window_pane_flags::PANE_REDRAW;
 
         prompt_incremental_start((*wp).prompt, c);
-        window_fire_pane_prompt("pane-prompt-opened", wp, prompt_type);
+        window_fire_pane_prompt("pane-prompt-opened", pane_id_of(wp), prompt_type);
     }
 }
 
 /// Close a pane prompt.
 pub unsafe fn window_pane_clear_prompt(wp: *mut window_pane) {
+    // SAFETY: the caller gives a live or closed pane `wp`. `prompt` is null or the valid prompt
+    // that `window_pane_set_prompt` stored; the field is set to null before the prompt is freed,
+    // so no second free can follow.
     unsafe {
         let prompt = (*wp).prompt;
 
@@ -3101,18 +3164,21 @@ pub unsafe fn window_pane_clear_prompt(wp: *mut window_pane) {
         (*wp).flags |= window_pane_flags::PANE_REDRAW;
 
         if !(*wp).flags.intersects(window_pane_flags::PANE_DESTROYED) {
-            window_fire_pane_prompt("pane-prompt-closed", wp, type_);
+            window_fire_pane_prompt("pane-prompt-closed", pane_id_of(wp), type_);
         }
     }
 }
 
 /// Does this pane have an open prompt?
 pub unsafe fn window_pane_has_prompt(wp: *mut window_pane) -> bool {
+    // SAFETY: the caller gives a live or closed pane; the pointer is only compared with null.
     unsafe { !(*wp).prompt.is_null() }
 }
 
 /// Replace the message and input of an open pane prompt.
 pub unsafe fn window_pane_update_prompt(wp: *mut window_pane, msg: *const u8, input: *const u8) {
+    // SAFETY: the caller gives a live pane `wp`, and `msg` and `input` that are null or C strings.
+    // `prompt` is null or the valid prompt of the pane (see `window_pane_clear_prompt`).
     unsafe {
         if !(*wp).prompt.is_null() {
             prompt_update((*wp).prompt, msg, input);
@@ -3130,6 +3196,9 @@ unsafe fn window_pane_prompt_mouse(
     m: *mut mouse_event,
     redraw: &mut bool,
 ) -> prompt_key_result {
+    // SAFETY: the caller gives a live pane `wp`, a client `c` that is null or live, the open
+    // `prompt` of the pane, and a mouse event `m` that is null or valid. `x` and `y` are locals
+    // for `cmd_mouse_at`.
     unsafe {
         let (mut x, mut y) = (0, 0);
 
@@ -3163,6 +3232,11 @@ pub unsafe fn window_pane_prompt_key(
     key: key_code,
     m: *mut mouse_event,
 ) -> prompt_key_result {
+    // SAFETY: the caller gives a live pane `wp`, a client `c` that is null or live, and a mouse
+    // event `m` that is null or valid. `prompt` is the open prompt of the pane (null is handled).
+    // The callback of the prompt can free the prompt and the pane: the pane is looked up again by
+    // its ID after the key, and `prompt` is only read again (by `prompt_closed`) while the flag
+    // `alive` that the prompt code owns says that the prompt still exists.
     unsafe {
         let prompt = (*wp).prompt;
         if prompt.is_null() {
@@ -3408,6 +3482,9 @@ pub unsafe fn window_pane_key(
 }
 
 pub unsafe fn window_pane_is_visible(wp: *const window_pane) -> bool {
+    // SAFETY: the caller gives a live pane `wp` in a window: `window` is the mirror pointer of
+    // that window, written together with `window_id`, and valid while the pane is in the window.
+    // The function reads the mirror because it runs for each cell that the visible ranges find.
     unsafe {
         if !(*(*wp).window).flags.intersects(window_flag::ZOOMED) {
             return true;
@@ -4673,6 +4750,10 @@ pub unsafe fn window_pane_stack_remove(w: *mut window, wp: *mut window_pane) {
 /// # Safety
 /// `w` points to a live window.
 pub unsafe fn window_respawn_first_pane(w: *mut window) -> *mut window_pane {
+    // SAFETY: the caller gives a live window `w`. `wp0` is a live pane of `w` (the first of its
+    // list): the pane is taken out of the list, the other panes are destroyed, and `wp0` is put
+    // back, so the pointer stays valid; `window_destroy_panes` does not touch `wp0`, which is not
+    // in the list while it runs.
     unsafe {
         let wp0 = window_pane_first(w);
         if wp0.is_null() {
@@ -4784,6 +4865,11 @@ unsafe fn window_pane_input_callback(
     buffer: *mut evbuffer,
     data: *mut c_void,
 ) {
+    // SAFETY: libevent runs this callback with the `data` that `window_pane_start_input` gave
+    // to `file_read`: the leaked `window_pane_input_data`, valid until the branch below that
+    // frees it (the file code calls the callback no more after that one), the client `c` that
+    // holds a reference (taken in `window_pane_start_input`, dropped in the same branch), and
+    // `buffer` of that client's file. `wp` comes from a lookup by ID and is null or a live pane.
     unsafe {
         let cdata: *mut window_pane_input_data = data as *mut window_pane_input_data;
         let buf: *mut c_uchar = EVBUFFER_DATA(buffer);
@@ -4812,6 +4898,11 @@ pub unsafe fn window_pane_start_input(
     item: *mut cmdq_item,
     cause: *mut *mut u8,
 ) -> i32 {
+    // SAFETY: the caller gives a live pane `wp`, a queue item `item` that is valid, and `cause`
+    // that points to a pointer to write. `c` is null or the live client of the item (checked
+    // before each use). `cdata` is a new leaked allocation that the callback frees, and
+    // `file_read` keeps the pointer for the callback; the reference that this function adds to
+    // the client is dropped by the callback.
     unsafe {
         let c: *mut client = cmdq_get_client(item);
 
@@ -4848,6 +4939,11 @@ pub unsafe fn window_pane_get_new_data(
     wpo: *mut window_pane_offset,
     size: *mut usize,
 ) -> *mut c_void {
+    // SAFETY: the caller gives a live pane `wp` with a buffer event (`event`) of its pty, an
+    // offset `wpo` (the offset of the pane or of a pipe or control reader) that is valid, and
+    // `size` that is valid to write. `used` is not less than `base_offset` and not more than the
+    // buffer length (the callers keep the offsets with `window_pane_update_used_data`), so the
+    // pointer is inside the buffer.
     unsafe {
         let used = (*wpo).used - (*wp).base_offset;
 
@@ -4861,6 +4957,9 @@ pub unsafe fn window_pane_update_used_data(
     wpo: *mut window_pane_offset,
     mut size: usize,
 ) {
+    // SAFETY: the caller gives a live pane `wp` with a buffer event (`event`) of its pty, and a
+    // valid offset `wpo` (see `window_pane_get_new_data`). The size is cut to what the buffer
+    // still has after `used`.
     unsafe {
         let used = (*wpo).used - (*wp).base_offset;
 
@@ -4872,6 +4971,9 @@ pub unsafe fn window_pane_update_used_data(
 }
 
 pub unsafe fn window_pane_default_cursor(wp: *mut window_pane) {
+    // SAFETY: the caller gives a live pane `wp`. `screen` is the screen that the pane shows: its
+    // base screen, or the screen of its first mode, valid while the mode is in the list (the mode
+    // code owns it), and nothing changes the modes during the call.
     unsafe {
         screen_set_default_cursor(&mut *(*wp).screen, (*wp).options_ptr());
     }
@@ -5371,7 +5473,8 @@ pub fn window_pane_send_theme_update_id(id: PaneId) {
         }
         client_theme::THEME_DARK => {
             log_debug!("window_pane_send_theme_update: %{} dark theme", id.0);
-            // SAFETY: as for the light theme.
+            // SAFETY: `event` is the buffer event of the pane (see the light theme), and the
+            // string is a C string of 9 bytes.
             unsafe { bufferevent_write(event, c!("\x1b[?997;1n") as _, 9) };
         }
         client_theme::THEME_UNKNOWN => {
@@ -5592,7 +5695,8 @@ mod tests {
     /// Add a sink whose data is a number: the callbacks of these tests do not read it as a
     /// pointer.
     fn add_sink(name: &str, cb: events_cb, data: *mut c_void) -> EventsSinkId {
-        // SAFETY: see above.
+        // SAFETY: the callbacks of these tests treat `data` as a number, never as a pointer
+        // (see `id_from_data`), so any value is valid.
         unsafe { events_add_sink(name, cb, data) }
     }
 
@@ -6361,7 +6465,7 @@ mod tests {
                 // SAFETY: the pointer is the C string of the field.
                 assert_eq!(unsafe { CStr::from_ptr(wp.searchstr_ptr().cast()) }, c"abc");
                 wp.set_searchstr(b"");
-                // SAFETY: as above.
+                // SAFETY: the pointer is the C string of the field (empty, not null).
                 assert_eq!(unsafe { CStr::from_ptr(wp.searchstr_ptr().cast()) }, c"");
             })
         });
@@ -6379,7 +6483,7 @@ mod tests {
         let s = new_session();
         // SAFETY: `s` is a session from `new_session`.
         let id = unsafe { SessionId((*s).id) };
-        // SAFETY: as above.
+        // SAFETY: `s` is the session from `new_session`, which nothing frees in this test.
         assert!(unsafe { (*s).cwd_ptr() }.is_null());
         session_set_cwd(id, c"/tmp/one");
         session_set_cwd(id, c"/tmp/two");
