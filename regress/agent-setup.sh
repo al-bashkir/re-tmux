@@ -35,6 +35,8 @@ cat >"$H/.claude/settings.json" <<'EOF2'
 {"model":"x","hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo other"}]},{"hooks":[{"type":"command","command":"old; retmux set-agent-state -i x"}]}],"Stop":[{"hooks":[{"type":"command","command":"echo stop"}]}]}}
 EOF2
 cp "$H/.claude/settings.json" "$D/seed-claude.json"
+# A settings file can hold tokens: mode 600, which the backup must keep.
+chmod 600 "$H/.claude/settings.json" || fail "chmod failed"
 printf '{}\n' >"$D/dotfiles/codex-hooks.json"
 ln "$D/dotfiles/codex-hooks.json" "$H/.codex/hooks.json" || fail "ln failed"
 printf '{"security":{}}\n' >"$D/dotfiles/gemini.json"
@@ -67,6 +69,9 @@ jq -e '.model == "x"' "$C" >/dev/null || fail "claude: model lost"
 same "$C" claude-code-settings.json '.hooks.SessionStart[1] == $c[0].hooks.SessionStart[0]'
 grep -qF 'old; retmux' "$C" && fail "claude: the old retmux line stayed"
 cmp -s "$C.retmux-backup" "$D/seed-claude.json" || fail "claude: the backup is not the old file"
+for f in "$C" "$C.retmux-backup"; do
+	[ "$(ls -l "$f" | cut -c1-10)" = "-rw-------" ] || fail "claude: $f is not mode 600: $(ls -l "$f")"
+done
 
 # codex: a hard link stays a link.
 [ "$(ls -l "$D/dotfiles/codex-hooks.json" | awk '{ print $2 }')" = 2 ] || fail "codex: the hard link is gone"
@@ -140,6 +145,11 @@ same "$H/.gemini/settings.json" gemini-settings.json '.hooks.SessionStart == $c[
 $TMUX setup-agents </dev/null >"$D/out" 2>&1 || fail "setup-agents failed: $(cat "$D/out")"
 grep -Eq '^2 gemini .* installed$' "$D/out" && ! grep -q '^2 gemini .*not installed$' "$D/out" ||
 	fail "gemini is not installed in the table: $(cat "$D/out")"
+
+# An empty settings file is an empty JSON object: the hook goes in.
+: >"$H/.claude/settings.json"
+$TMUX setup-agents claude >"$D/out" 2>&1 || fail "setup-agents of an empty file failed: $(cat "$D/out")"
+same "$H/.claude/settings.json" claude-code-settings.json '.hooks.SessionStart == $c[0].hooks.SessionStart'
 
 cleanup
 exit 0
