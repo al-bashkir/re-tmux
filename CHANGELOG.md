@@ -2,7 +2,7 @@
 
 ## main
 
-## 0.2.0 - 2026-12-07
+## 0.2.1 - 2026-12-07
 
 - Add `retmux setup-agents`: find the coding agents on the machine and install their session hooks
 - Add `retmux list-saves` and `retmux restore-save N`: show the saved state and its backups, and go back to a backup
@@ -10,6 +10,11 @@
 - Add `@agents-ignore`: agents run for one prompt (`claude --print` in a shell function) are not shown as agents
 - Fix the agent name in the sidebar changing between `claude` and `claude-code`: the name that a program reports stays, and an alias shows as the main name
 - Fix the Linux release archives: retmux links libevent statically and starts without libevent installed
+- Fix `cargo build --features static` on Linux: the build finds `libevent_core.a` through pkg-config
+
+## 0.2.0 - 2026-12-07
+
+Not released: the Linux builds of its release run failed. Its changes are in 0.2.1.
 
 ## 0.1.0 - 2026-12-06
 
