@@ -210,7 +210,11 @@ pub fn persist_event(name: &str) {
 
 /// The directory of the state of the server on `socket`: `retmux/KEY` in `$XDG_STATE_HOME` (an
 /// absolute path), else in `HOME/.local/state`.
-fn state_dir(xdg: Option<&OsStr>, home: Option<&[u8]>, socket: &[u8]) -> Option<PathBuf> {
+pub(crate) fn state_dir(
+    xdg: Option<&OsStr>,
+    home: Option<&[u8]>,
+    socket: &[u8],
+) -> Option<PathBuf> {
     let base = match xdg.map(Path::new).filter(|p| p.is_absolute()) {
         Some(dir) => dir.to_path_buf(),
         None => Path::new(OsStr::from_bytes(home?)).join(".local/state"),
@@ -386,7 +390,7 @@ pub(crate) fn snapshot() -> PersistState {
 
 /// Write `data` to `path` so that a reader sees the old file or the new one: a new file of mode
 /// 0600 beside it, synced, then renamed.
-fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let mut tmp = path.as_os_str().to_os_string();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
@@ -459,12 +463,12 @@ pub(crate) fn write_state(
 }
 
 /// The name of the backup made at `ms` (milliseconds since the epoch).
-fn backup_name(ms: u64) -> Vec<u8> {
+pub(crate) fn backup_name(ms: u64) -> Vec<u8> {
     format!("state-{ms}.json").into_bytes()
 }
 
 /// The time in a name that `backup_name` makes; None for any other name.
-fn backup_time(name: &[u8]) -> Option<u64> {
+pub(crate) fn backup_time(name: &[u8]) -> Option<u64> {
     let digits = name.strip_prefix(b"state-")?.strip_suffix(b".json")?;
     if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
         return None;
