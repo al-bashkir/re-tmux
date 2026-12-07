@@ -8,7 +8,9 @@
 # FILE.retmux-backup and is written in place, so a symlink or a hard link stays one. A second run
 # changes nothing. A name that is not known or not found fails and changes nothing; a config
 # that jq cannot read fails for its agent only. Everything is under a temp HOME with a space in
-# its path; the agents are empty scripts on PATH and never run. Needs jq.
+# its path; the agents are empty scripts on PATH and never run. With no name, it prints a table
+# of the agents found (with the state of their hook) and the ones not found, and reads which to
+# set up from stdin: numbers or names; no answer sets up none, a bad one fails. Needs jq.
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -110,6 +112,34 @@ grep -q '^opencode: failed: ' "$D/out" || fail "opencode: $(cat "$D/out")"
 grep -qxF 'gemini: already installed' "$D/out" || fail "gemini: $(cat "$D/out")"
 cmp -s "$H/.config/opencode/tui.jsonc" "$D/tui.jsonc" || fail "opencode: tui.jsonc changed"
 [ ! -e "$H/.config/opencode/retmux-tui-session.js" ] || fail "opencode: wrote the plugin after a failed merge"
+
+# With no name: the table of the agents found, the ones not found, and a question; the answer is
+# read from stdin. A new HOME with only claude and gemini, and a PATH with only their fakes.
+H="$D/home 2"
+mkdir -p "$D/bin2" "$H/.claude" "$H/.gemini" || fail "mkdir failed"
+printf '{}\n' >"$H/.gemini/settings.json"
+for a in claude gemini; do
+	printf '#!/bin/sh\nexit 0\n' >"$D/bin2/$a" && chmod 755 "$D/bin2/$a" || fail "fake $a failed"
+done
+export HOME="$H" PATH="$D/bin2:/usr/bin:/bin"
+before=$(sums)
+$TMUX setup-agents </dev/null >"$D/out" 2>&1 || fail "setup-agents with no answer failed: $(cat "$D/out")"
+grep -Eq '^  Agent +Found +retmux hook$' "$D/out" || fail "no header: $(cat "$D/out")"
+grep -Eq '^1 claude +~/.claude, claude on PATH +not installed$' "$D/out" || fail "no claude row: $(cat "$D/out")"
+grep -Eq '^2 gemini +~/.gemini/settings.json, gemini on PATH +not installed$' "$D/out" ||
+	fail "no gemini row: $(cat "$D/out")"
+grep -qxF 'Not found: codex, pi, omp, agy, opencode' "$D/out" || fail "no Not found line: $(cat "$D/out")"
+grep -qF 'Set up which agents? Numbers or names, "all", Enter for none: ' "$D/out" ||
+	fail "no question: $(cat "$D/out")"
+[ "$(sums)" = "$before" ] || fail "no answer changed files"
+printf '9\n' | $TMUX setup-agents >"$D/out" 2>&1 && fail "the answer 9 worked"
+[ "$(sums)" = "$before" ] || fail "the answer 9 changed files"
+printf '2\n' | $TMUX setup-agents >"$D/out" 2>&1 || fail "the answer 2 failed: $(cat "$D/out")"
+same "$H/.gemini/settings.json" gemini-settings.json '.hooks.SessionStart == $c[0].hooks.SessionStart'
+[ ! -e "$H/.claude/settings.json" ] || fail "the answer 2 set up claude"
+$TMUX setup-agents </dev/null >"$D/out" 2>&1 || fail "setup-agents failed: $(cat "$D/out")"
+grep -Eq '^2 gemini .* installed$' "$D/out" && ! grep -q '^2 gemini .*not installed$' "$D/out" ||
+	fail "gemini is not installed in the table: $(cat "$D/out")"
 
 cleanup
 exit 0
