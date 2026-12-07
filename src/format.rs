@@ -2794,7 +2794,10 @@ pub unsafe fn format_cb_pane_unzoomed_height(ft: *mut format_tree) -> format_tab
             window_pane_get_pane_status(wp)
         };
         let status: pane_status = pane_status::try_from(status).unwrap();
-        if !floating && !root.is_null() && layout_add_horizontal_border(w, root, lc, status) && sy > 1
+        if !floating
+            && !root.is_null()
+            && layout_add_horizontal_border(w, root, lc, status)
+            && sy > 1
         {
             sy -= 1;
         }

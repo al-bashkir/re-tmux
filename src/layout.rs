@@ -61,7 +61,11 @@ pub unsafe fn layout_free_cell(w: *mut window, lc: *mut layout_cell, only_nodes:
         let mut panes = Vec::new();
         let id = (*lc).id;
         (*w).layout.free_cell(id, only_nodes, &mut panes);
-        for wp in panes.into_iter().map(pane_ptr_any).filter(|wp| !wp.is_null()) {
+        for wp in panes
+            .into_iter()
+            .map(pane_ptr_any)
+            .filter(|wp| !wp.is_null())
+        {
             if let Some(cell) = (*wp).layout_cell {
                 (*w).layout.set_parent(cell, None);
             }
@@ -328,7 +332,8 @@ unsafe fn layout_cell_get_neighbour_dir(
 pub unsafe fn layout_cell_get_neighbour(w: *mut window, lc: *mut layout_cell) -> *mut layout_cell {
     unsafe {
         let tree = &(*w).layout;
-        tree.neighbour((*lc).id).map_or(null_mut(), |id| tree.ptr(id))
+        tree.neighbour((*lc).id)
+            .map_or(null_mut(), |id| tree.ptr(id))
     }
 }
 
@@ -1143,17 +1148,16 @@ pub unsafe fn layout_split_check_space(
                 sx >= minimum
             }
             layout_type::LAYOUT_TOPBOTTOM => {
-                let minimum =
-                    if layout_add_horizontal_border(
-                        (*wp).window,
-                        window_layout_root((*wp).window),
-                        lc,
-                        status,
-                    ) {
-                        PANE_MINIMUM * 2 + 2
-                    } else {
-                        PANE_MINIMUM * 2 + 1
-                    };
+                let minimum = if layout_add_horizontal_border(
+                    (*wp).window,
+                    window_layout_root((*wp).window),
+                    lc,
+                    status,
+                ) {
+                    PANE_MINIMUM * 2 + 2
+                } else {
+                    PANE_MINIMUM * 2 + 1
+                };
                 sy >= minimum
             }
             _ => fatalx("bad layout type"),
@@ -1417,12 +1421,12 @@ pub unsafe fn layout_spread_cell(w: *mut window, parent: *mut layout_cell) -> c_
                     change
                 }
                 layout_type::LAYOUT_TOPBOTTOM => {
-                    let mut this = if layout_add_horizontal_border(w, window_layout_root(w), lc, status)
-                    {
-                        each + 1
-                    } else {
-                        each
-                    };
+                    let mut this =
+                        if layout_add_horizontal_border(w, window_layout_root(w), lc, status) {
+                            each + 1
+                        } else {
+                            each
+                        };
                     if remainder > 0 {
                         this += 1;
                         remainder -= 1;

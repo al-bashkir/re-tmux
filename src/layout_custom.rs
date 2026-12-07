@@ -493,7 +493,7 @@ unsafe fn layout_parse_apply(
             layout_type::LAYOUT_LEFTRIGHT => {
                 for lcchild in layout_children(lc) {
                     if layout_cell_takes_part(w, lcchild) {
-                        sy =(*lcchild).g.sy.wrapping_add(1);
+                        sy = (*lcchild).g.sy.wrapping_add(1);
                         sx = sx.wrapping_add((*lcchild).g.sx.wrapping_add(1));
                     }
                 }
@@ -501,7 +501,7 @@ unsafe fn layout_parse_apply(
             layout_type::LAYOUT_TOPBOTTOM => {
                 for lcchild in layout_children(lc) {
                     if layout_cell_takes_part(w, lcchild) {
-                        sx =(*lcchild).g.sx.wrapping_add(1);
+                        sx = (*lcchild).g.sx.wrapping_add(1);
                         sy = sy.wrapping_add((*lcchild).g.sy.wrapping_add(1));
                     }
                 }

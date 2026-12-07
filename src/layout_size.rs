@@ -423,7 +423,10 @@ mod tests {
 
     /// A tree with a root of the type and tiled leaves of the sizes. Return the IDs of the
     /// leaves.
-    fn tree(type_: layout_type, sizes: &[(u32, u32)]) -> (LayoutTree, LayoutCellId, Vec<LayoutCellId>) {
+    fn tree(
+        type_: layout_type,
+        sizes: &[(u32, u32)],
+    ) -> (LayoutTree, LayoutCellId, Vec<LayoutCellId>) {
         let mut t = LayoutTree::new();
         let root = t.create(None);
         t.set_root(Some(root));
@@ -438,7 +441,17 @@ mod tests {
             t.append(root, k);
             kids.push(k);
         }
-        let total = sizes.iter().map(|s| if type_ == layout_type::LAYOUT_LEFTRIGHT { s.0 + 1 } else { s.1 + 1 }).sum::<u32>() - 1;
+        let total = sizes
+            .iter()
+            .map(|s| {
+                if type_ == layout_type::LAYOUT_LEFTRIGHT {
+                    s.0 + 1
+                } else {
+                    s.1 + 1
+                }
+            })
+            .sum::<u32>()
+            - 1;
         let lc = t.get_mut(root).unwrap();
         if type_ == layout_type::LAYOUT_LEFTRIGHT {
             (lc.g.sx, lc.g.sy) = (total, sizes[0].1);
@@ -477,13 +490,19 @@ mod tests {
     #[test]
     fn a_resize_check_gives_the_room_above_the_minimum() {
         let (t, root, kids) = tree(layout_type::LAYOUT_LEFTRIGHT, &[(10, 5), (20, 5)]);
-        assert_eq!(t.resize_check(kids[0], layout_type::LAYOUT_LEFTRIGHT, &ENV), 10 - PANE_MINIMUM);
+        assert_eq!(
+            t.resize_check(kids[0], layout_type::LAYOUT_LEFTRIGHT, &ENV),
+            10 - PANE_MINIMUM
+        );
         assert_eq!(
             t.resize_check(root, layout_type::LAYOUT_LEFTRIGHT, &ENV),
             30 - 2 * PANE_MINIMUM
         );
         // The other direction: the least of the cells below.
-        assert_eq!(t.resize_check(root, layout_type::LAYOUT_TOPBOTTOM, &ENV), 5 - PANE_MINIMUM);
+        assert_eq!(
+            t.resize_check(root, layout_type::LAYOUT_TOPBOTTOM, &ENV),
+            5 - PANE_MINIMUM
+        );
     }
 
     #[test]
