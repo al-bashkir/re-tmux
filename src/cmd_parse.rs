@@ -27,6 +27,9 @@ mod lalrpop {
 }
 use lalrpop::cmd_parse;
 
+#[cfg(test)]
+mod old_lexer;
+
 fn yyparse(ps: &RefCell<cmd_parse_state>) -> Result<cmd_parse_commands, ()> {
     let parser = cmd_parse::LinesParser::new();
 
@@ -68,14 +71,15 @@ pub type cmd_parse_commands = Vec<cmd_parse_command>;
 #[derive(Default)]
 pub struct cmd_parse_state<'a> {
     pub f: Option<&'a mut std::io::BufReader<std::fs::File>>,
-    pub unget_buf: Option<i32>,
+    /// The byte (or the end of the input) that was read back, for a file.
+    pub unget_buf: Option<Option<u8>>,
 
     pub buf: Option<&'a [u8]>,
     pub off: usize,
 
-    pub condition: i32,
-    pub eol: i32,
-    pub eof: i32,
+    pub condition: bool,
+    pub eol: bool,
+    pub eof: bool,
     pub input: Option<&'a cmd_parse_input<'a>>,
     pub escapes: u32,
 
@@ -99,6 +103,13 @@ impl cmd_parse_state<'_> {
     /// The line of the input.
     pub fn line(&self) -> u32 {
         self.input.map_or(0, |pi| pi.line.get())
+    }
+
+    /// Go on to the next line of the input.
+    pub fn next_line(&self) {
+        if let Some(pi) = self.input {
+            pi.next_line();
+        }
     }
 }
 
@@ -556,7 +567,8 @@ mod lexer {
         }
     }
 
-    /// A token for the grammar.
+    /// A token for the grammar. The text of a word has no NUL byte: it ends at the first one, as
+    /// a C string does.
     #[derive(Clone, Debug)]
     pub enum Tok {
         Newline,
@@ -608,77 +620,12 @@ mod lexer {
             // The state is borrowed while the lexer reads one token: the grammar runs its actions
             // between two calls.
             let mut ps = self.ps.borrow_mut();
-            // SAFETY: the lexer gives every token it makes to this caller, once.
-            unsafe { super::yylex_(&mut ps).map(|tok| Ok((0, tok.into_tok(), 0))) }
+            super::yylex_(&mut ps).map(|tok| Ok((0, tok, 0)))
         }
     }
 }
 
-/// A token as the lexer makes it: the text of a word is a C string that the lexer allocated, and
-/// the receiver of the token owns it.
-#[derive(Copy, Clone, Debug)]
-enum RawTok {
-    Newline,
-    Semicolon,
-    LeftBrace,
-    RightBrace,
-
-    Error,
-    Hidden,
-    If,
-    Else,
-    Elif,
-    Endif,
-
-    Format(Option<NonNull<u8>>),
-    Token(Option<NonNull<u8>>),
-    Equals(Option<NonNull<u8>>),
-}
-
-impl RawTok {
-    /// Make the token for the grammar: the text is copied and the C string is freed.
-    ///
-    /// # Safety
-    ///
-    /// The token comes from the lexer, and nobody else frees its text or makes a token of it.
-    unsafe fn into_tok(self) -> lexer::Tok {
-        /// Take the bytes of a C string and free it.
-        ///
-        /// # Safety
-        ///
-        /// `text` is null or a C string from the lexer that is not freed yet.
-        unsafe fn take(text: Option<NonNull<u8>>) -> Vec<u8> {
-            let Some(text) = text else {
-                return Vec::new();
-            };
-            // SAFETY: the caller gives a C string that is not freed.
-            unsafe {
-                let bytes = CStr::from_ptr(text.as_ptr().cast()).to_bytes().to_vec();
-                free_(text.as_ptr());
-                bytes
-            }
-        }
-
-        // SAFETY: as the caller says.
-        unsafe {
-            match self {
-                RawTok::Newline => lexer::Tok::Newline,
-                RawTok::Semicolon => lexer::Tok::Semicolon,
-                RawTok::LeftBrace => lexer::Tok::LeftBrace,
-                RawTok::RightBrace => lexer::Tok::RightBrace,
-                RawTok::Error => lexer::Tok::Error,
-                RawTok::Hidden => lexer::Tok::Hidden,
-                RawTok::If => lexer::Tok::If,
-                RawTok::Else => lexer::Tok::Else,
-                RawTok::Elif => lexer::Tok::Elif,
-                RawTok::Endif => lexer::Tok::Endif,
-                RawTok::Format(text) => lexer::Tok::Format(take(text)),
-                RawTok::Token(text) => lexer::Tok::Token(take(text)),
-                RawTok::Equals(text) => lexer::Tok::Equals(take(text)),
-            }
-        }
-    }
-}
+use lexer::Tok;
 
 macro_rules! yyerror {
    ($ps:expr, $fmt:literal $(, $args:expr)* $(,)?) => {
@@ -731,6 +678,35 @@ pub fn cmd_parse_assignment(
     Ok(())
 }
 
+/// The value of a variable of the global environment (adapter: `GLOBAL_ENVIRON` is a raw
+/// pointer). A variable that is removed has no value.
+fn yylex_environ_value(name: &[u8]) -> Option<Vec<u8>> {
+    // SAFETY: `GLOBAL_ENVIRON` is null or the environment of the server, and nothing changes it
+    // while this reads it.
+    let env = unsafe { GLOBAL_ENVIRON.as_ref() }?;
+    env.find(name)?.value().map(<[u8]>::to_vec)
+}
+
+/// The home directory from the password database: of the user `name`, or of the user of the
+/// process if `name` is empty (adapter for `getpwnam` and `getpwuid`).
+fn yylex_passwd_home(name: &[u8]) -> Option<Vec<u8>> {
+    // SAFETY: the name is a C string. The record that `getpw*` gives is valid until the next call
+    // of one of them, and the directory is copied before that.
+    unsafe {
+        let pw = if name.is_empty() {
+            libc::getpwuid(libc::getuid())
+        } else {
+            libc::getpwnam(CString::new(name).ok()?.as_ptr())
+        };
+        let dir = NonNull::new(pw)?.as_ref().pw_dir;
+        Some(cstr_bytes(dir.cast())?.to_vec())
+    }
+}
+
+/// A byte of the input, or `None` at the end of it.
+type Ch = Option<u8>;
+
+/// Can a variable name have this byte? (`first`: it is the first byte.)
 fn yylex_is_var(ch: u8, first: bool) -> bool {
     if ch == b'=' || (first && ch.is_ascii_digit()) {
         false
@@ -739,68 +715,52 @@ fn yylex_is_var(ch: u8, first: bool) -> bool {
     }
 }
 
-fn yylex_append(buf: &mut Vec<u8>, add: &[u8]) {
-    if add.len() > usize::MAX - 1 || buf.len() > usize::MAX - 1 - add.len() {
-        fatalx("buffer is too big");
-    }
-    buf.extend_from_slice(add);
+/// The text up to its first NUL byte, as a C string.
+fn yylex_cut(mut text: Vec<u8>) -> Vec<u8> {
+    text.truncate(until_nul(&text).len());
+    text
 }
 
-fn yylex_append1(buf: &mut Vec<u8>, add: u8) {
-    yylex_append(buf, &[add]);
-}
-
-fn yylex_getc1(ps: &mut cmd_parse_state) -> i32 {
-    let ch;
+fn yylex_getc1(ps: &mut cmd_parse_state) -> Ch {
     if let Some(f) = ps.f.as_mut() {
-        if let Some(c) = ps.unget_buf.take() {
-            return c;
+        if let Some(ch) = ps.unget_buf.take() {
+            return ch;
         }
         let mut buf: [u8; 1] = [0];
-        match f.read(&mut buf) {
-            Ok(count) => {
-                assert!(count == 0 || count == 1, "unexpected read size");
-                if count == 0 {
-                    ch = libc::EOF;
-                } else {
-                    ch = buf[0] as i32;
-                }
-            }
-            Err(_) => {
-                ch = libc::EOF;
-            }
-        }
-    } else if ps.off == ps.buf.unwrap().len() {
-        ch = libc::EOF;
-    } else {
-        ch = ps.buf.unwrap()[ps.off] as i32;
+        // An error ends the input.
+        return match f.read(&mut buf) {
+            Ok(1) => Some(buf[0]),
+            _ => None,
+        };
+    }
+    let ch = ps.buf?.get(ps.off).copied();
+    if ch.is_some() {
         ps.off += 1;
     }
-
     ch
 }
 
-fn yylex_ungetc(ps: &mut cmd_parse_state, ch: i32) {
-    if let Some(_f) = ps.f.as_mut() {
+fn yylex_ungetc(ps: &mut cmd_parse_state, ch: Ch) {
+    if ps.f.is_some() {
         ps.unget_buf = Some(ch);
-    } else if ps.off > 0 && ch != libc::EOF {
+    } else if ps.off > 0 && ch.is_some() {
         ps.off -= 1;
     }
 }
 
-fn yylex_getc(ps: &mut cmd_parse_state) -> i32 {
+fn yylex_getc(ps: &mut cmd_parse_state) -> Ch {
     if ps.escapes != 0 {
         ps.escapes -= 1;
-        return '\\' as i32;
+        return Some(b'\\');
     }
     loop {
         let ch = yylex_getc1(ps);
-        if ch == '\\' as i32 {
-            ps.escapes += 1;
+        if ch == Some(b'\\') {
+            ps.escapes = ps.escapes.wrapping_add(1);
             continue;
         }
-        if ch == '\n' as i32 && ps.escapes % 2 == 1 {
-            ps.input.as_ref().unwrap().next_line();
+        if ch == Some(b'\n') && ps.escapes % 2 == 1 {
+            ps.next_line();
             ps.escapes -= 1;
             continue;
         }
@@ -808,549 +768,430 @@ fn yylex_getc(ps: &mut cmd_parse_state) -> i32 {
         if ps.escapes != 0 {
             yylex_ungetc(ps, ch);
             ps.escapes -= 1;
-            return '\\' as i32;
+            return Some(b'\\');
         }
         return ch;
     }
 }
 
-unsafe fn yylex_get_word(ps: &mut cmd_parse_state, mut ch: i32) -> *mut u8 {
-    unsafe {
-        let mut buf = Vec::new();
-
-        loop {
-            yylex_append1(&mut buf, ch as u8);
-            ch = yylex_getc(ps);
-            if ch == libc::EOF || !libc::strchr(c!(" \t\n"), ch).is_null() {
-                break;
-            }
-        }
-        yylex_ungetc(ps, ch);
-
-        buf.push(b'\0');
-        // log_debug("%s: %s", __func__, buf.as_ptr());
-        Box::leak(buf.into_boxed_slice()).as_mut_ptr()
-    }
-}
-
-use RawTok as Tok;
-
-unsafe fn yylex_(ps: &mut cmd_parse_state) -> Option<Tok> {
-    unsafe {
-        if ps.eol != 0 {
-            ps.input.as_ref().unwrap().next_line();
-        }
-        ps.eol = 0;
-
-        let condition = ps.condition;
-        ps.condition = 0;
-
-        loop {
-            let mut ch = yylex_getc(ps);
-
-            if ch == libc::EOF {
-                // Ensure every file or string is terminated by a
-                // newline. This keeps the parser simpler and avoids
-                // having to add a newline to each string.
-                if ps.eof != 0 {
-                    break;
-                }
-                ps.eof = 1;
-                return Some(Tok::Newline);
-            }
-
-            if ch == ' ' as i32 || ch == '\t' as i32 {
-                // Ignore whitespace.
-                continue;
-            }
-
-            if ch == '\r' as i32 {
-                // Treat \r\n as \n.
-                ch = yylex_getc(ps);
-                if ch != '\n' as i32 {
-                    yylex_ungetc(ps, ch);
-                    ch = '\r' as i32;
-                }
-            }
-            if ch == '\n' as i32 {
-                // End of line. Update the line number.
-                ps.eol = 1;
-                return Some(Tok::Newline);
-            }
-
-            if ch == ';' as i32 {
-                return Some(Tok::Semicolon);
-            }
-            if ch == '{' as i32 {
-                return Some(Tok::LeftBrace);
-            }
-            if ch == '}' as i32 {
-                return Some(Tok::RightBrace);
-            }
-
-            if ch == '#' as i32 {
-                // #{ after a condition opens a format; anything else
-                // is a comment, ignore up to the end of the line.
-                let mut next = yylex_getc(ps);
-                if condition != 0 && next == '{' as i32 {
-                    let yylval_token = yylex_format(ps);
-                    if yylval_token.is_none() {
-                        return Some(Tok::Error);
-                    }
-                    return Some(Tok::Format(yylval_token));
-                }
-                while next != '\n' as i32 && next != libc::EOF {
-                    next = yylex_getc(ps);
-                }
-                if next == '\n' as i32 {
-                    ps.input.as_ref().unwrap().next_line();
-                    return Some(Tok::Newline);
-                }
-                continue;
-            }
-
-            if ch == '%' as i32 {
-                // % is a condition unless it is all % or all numbers,
-                // then it is a token.
-                let yylval_token = yylex_get_word(ps, '%' as i32);
-                let mut cp = yylval_token;
-                while *cp != b'\0' {
-                    if *cp != b'%' && !(*cp).is_ascii_digit() {
-                        break;
-                    }
-                    cp = cp.add(1);
-                }
-                if *cp == b'\0' {
-                    return Some(Tok::Token(NonNull::new(yylval_token)));
-                }
-                ps.condition = 1;
-                if streq_(yylval_token, "%hidden") {
-                    free_(yylval_token);
-                    return Some(Tok::Hidden);
-                }
-                if streq_(yylval_token, "%if") {
-                    free_(yylval_token);
-                    return Some(Tok::If);
-                }
-                if streq_(yylval_token, "%else") {
-                    free_(yylval_token);
-                    return Some(Tok::Else);
-                }
-                if streq_(yylval_token, "%elif") {
-                    free_(yylval_token);
-                    return Some(Tok::Elif);
-                }
-                if streq_(yylval_token, "%endif") {
-                    free_(yylval_token);
-                    return Some(Tok::Endif);
-                }
-                free_(yylval_token);
-                return Some(Tok::Error);
-            }
-
-            // Otherwise this is a token.
-            let token = yylex_token(ps, ch);
-            if token.is_null() {
-                return Some(Tok::Error);
-            }
-            let yylval_token = token;
-
-            if !libc::strchr(token, b'=' as i32).is_null() && yylex_is_var(*token, true) {
-                let mut cp = token.add(1);
-                while *cp != b'=' {
-                    if !yylex_is_var(*cp, false) {
-                        break;
-                    }
-                    cp = cp.add(1);
-                }
-                if *cp == b'=' {
-                    return Some(Tok::Equals(NonNull::new(yylval_token)));
-                }
-            }
-            return Some(Tok::Token(NonNull::new(yylval_token)));
-        }
-
-        None
-    }
-}
-
-unsafe fn yylex_format(ps: &mut cmd_parse_state) -> Option<NonNull<u8>> {
-    let mut brackets = 1;
+/// A word of a condition: from `ch` up to a space, a tab, a newline or a NUL byte.
+fn yylex_get_word(ps: &mut cmd_parse_state, mut ch: u8) -> Vec<u8> {
     let mut buf = Vec::new();
 
-    'error: {
-        yylex_append(&mut buf, b"#{");
-        loop {
-            let mut ch = yylex_getc(ps);
-            if ch == libc::EOF || ch == '\n' as i32 {
-                break 'error;
+    loop {
+        buf.push(ch);
+        let next = yylex_getc(ps);
+        match next {
+            Some(next_ch) if !matches!(next_ch, b' ' | b'\t' | b'\n' | b'\0') => ch = next_ch,
+            _ => {
+                yylex_ungetc(ps, next);
+                return buf;
             }
-            if ch == '#' as i32 {
-                ch = yylex_getc(ps);
-                if ch == libc::EOF || ch == '\n' as i32 {
-                    break 'error;
-                }
-                if ch == '{' as i32 {
-                    brackets += 1;
-                }
-                yylex_append1(&mut buf, b'#');
-            } else if (ch == '}' as i32)
-                && brackets != 0
-                && ({
-                    brackets -= 1;
-                    brackets == 0
-                })
-            {
-                yylex_append1(&mut buf, ch as u8);
-                break;
-            }
-            yylex_append1(&mut buf, ch as u8);
         }
-        if brackets != 0 {
-            break 'error;
-        }
-
-        buf.push(b'\0');
-        // log_debug("%s: %s", __func__, buf.as_ptr());
-        return NonNull::new(Box::leak(buf.into_boxed_slice()).as_mut_ptr());
-    } // error:
-
-    None
+    }
 }
 
-unsafe fn yylex_token_variable(ps: &mut cmd_parse_state, buf: &mut Vec<u8>) -> bool {
-    unsafe {
-        let mut namelen: usize = 0;
-        let mut name: [u8; 1024] = [0; 1024];
-        const SIZEOF_NAME: usize = 1024;
-        let mut brackets = 0;
+fn yylex_(ps: &mut cmd_parse_state) -> Option<Tok> {
+    if ps.eol {
+        ps.next_line();
+    }
+    ps.eol = false;
 
-        let mut ch = yylex_getc(ps);
-        if ch == libc::EOF {
-            return false;
-        }
-        if ch == '{' as i32 {
-            brackets = 1;
-        } else {
-            if !yylex_is_var(ch as u8, true) {
-                yylex_append1(buf, b'$');
-                yylex_ungetc(ps, ch);
-                return true;
+    let condition = ps.condition;
+    ps.condition = false;
+
+    loop {
+        let Some(mut ch) = yylex_getc(ps) else {
+            // Ensure every file or string is terminated by a
+            // newline. This keeps the parser simpler and avoids
+            // having to add a newline to each string.
+            if ps.eof {
+                return None;
             }
-            name[namelen] = ch as u8;
-            namelen += 1;
+            ps.eof = true;
+            return Some(Tok::Newline);
+        };
+
+        if ch == b' ' || ch == b'\t' {
+            // Ignore whitespace.
+            continue;
         }
 
-        loop {
-            ch = yylex_getc(ps);
-            if brackets != 0 && ch == '}' as i32 {
+        if ch == b'\r' {
+            // Treat \r\n as \n.
+            let next = yylex_getc(ps);
+            if next == Some(b'\n') {
+                ch = b'\n';
+            } else {
+                yylex_ungetc(ps, next);
+            }
+        }
+        if ch == b'\n' {
+            // End of line. Update the line number.
+            ps.eol = true;
+            return Some(Tok::Newline);
+        }
+
+        if ch == b';' {
+            return Some(Tok::Semicolon);
+        }
+        if ch == b'{' {
+            return Some(Tok::LeftBrace);
+        }
+        if ch == b'}' {
+            return Some(Tok::RightBrace);
+        }
+
+        if ch == b'#' {
+            // #{ after a condition opens a format; anything else
+            // is a comment, ignore up to the end of the line.
+            let mut next = yylex_getc(ps);
+            if condition && next == Some(b'{') {
+                return Some(yylex_format(ps).map_or(Tok::Error, Tok::Format));
+            }
+            while next.is_some() && next != Some(b'\n') {
+                next = yylex_getc(ps);
+            }
+            if next == Some(b'\n') {
+                ps.next_line();
+                return Some(Tok::Newline);
+            }
+            continue;
+        }
+
+        if ch == b'%' {
+            // % is a condition unless it is all % or all numbers,
+            // then it is a token.
+            let word = yylex_get_word(ps, b'%');
+            if word.iter().all(|b| *b == b'%' || b.is_ascii_digit()) {
+                return Some(Tok::Token(word));
+            }
+            ps.condition = true;
+            return Some(match word.as_slice() {
+                b"%hidden" => Tok::Hidden,
+                b"%if" => Tok::If,
+                b"%else" => Tok::Else,
+                b"%elif" => Tok::Elif,
+                b"%endif" => Tok::Endif,
+                _ => Tok::Error,
+            });
+        }
+
+        // Otherwise this is a token.
+        let Some(token) = yylex_token(ps, ch) else {
+            return Some(Tok::Error);
+        };
+
+        // NAME=value: the name is a variable name up to the first byte that is not one.
+        if let Some((first, rest)) = token.split_first()
+            && yylex_is_var(*first, true)
+            && rest.iter().find(|b| !yylex_is_var(**b, false)) == Some(&b'=')
+        {
+            return Some(Tok::Equals(token));
+        }
+        return Some(Tok::Token(token));
+    }
+}
+
+/// A format in #{ }, from the byte after `#{`. None if the line or the input ends first.
+fn yylex_format(ps: &mut cmd_parse_state) -> Option<Vec<u8>> {
+    let mut brackets: u32 = 1;
+    let mut buf = b"#{".to_vec();
+
+    loop {
+        let mut ch = yylex_getc(ps)?;
+        if ch == b'\n' {
+            return None;
+        }
+        if ch == b'#' {
+            ch = yylex_getc(ps)?;
+            if ch == b'\n' {
+                return None;
+            }
+            if ch == b'{' {
+                brackets += 1;
+            }
+            buf.push(b'#');
+        } else if ch == b'}' && brackets != 0 {
+            brackets -= 1;
+            if brackets == 0 {
+                buf.push(ch);
+                return Some(yylex_cut(buf));
+            }
+        }
+        buf.push(ch);
+    }
+}
+
+/// Add the value of the variable that follows a `$` to `buf`. False for an error.
+fn yylex_token_variable(ps: &mut cmd_parse_state, buf: &mut Vec<u8>) -> bool {
+    const SIZEOF_NAME: usize = 1024;
+
+    let mut name = Vec::new();
+    let mut brackets = false;
+
+    let Some(ch) = yylex_getc(ps) else {
+        return false;
+    };
+    if ch == b'{' {
+        brackets = true;
+    } else {
+        if !yylex_is_var(ch, true) {
+            buf.push(b'$');
+            yylex_ungetc(ps, Some(ch));
+            return true;
+        }
+        name.push(ch);
+    }
+
+    loop {
+        let ch = yylex_getc(ps);
+        if brackets && ch == Some(b'}') {
+            break;
+        }
+        let Some(ch) = ch.filter(|ch| yylex_is_var(*ch, false)) else {
+            if !brackets {
+                yylex_ungetc(ps, ch);
                 break;
             }
-            if ch == libc::EOF || !yylex_is_var(ch as u8, false) {
-                if brackets == 0 {
-                    yylex_ungetc(ps, ch);
+            yyerror!(ps, "invalid environment variable");
+            return false;
+        };
+        if name.len() == SIZEOF_NAME - 2 {
+            yyerror!(ps, "environment variable is too long");
+            return false;
+        }
+        name.push(ch);
+    }
+
+    if let Some(value) = yylex_environ_value(&name) {
+        buf.extend_from_slice(&value);
+    }
+    true
+}
+
+/// Add the home directory that follows a `~` to `buf`. False for an error.
+fn yylex_token_tilde(ps: &mut cmd_parse_state, buf: &mut Vec<u8>) -> bool {
+    const SIZEOF_NAME: usize = 1024;
+
+    let mut name = Vec::new();
+
+    loop {
+        let ch = yylex_getc(ps);
+        let Some(ch) =
+            ch.filter(|ch| !matches!(ch, b'/' | b' ' | b'\t' | b'\n' | b'"' | b'\'' | b'\0'))
+        else {
+            yylex_ungetc(ps, ch);
+            break;
+        };
+        if name.len() == SIZEOF_NAME - 2 {
+            yyerror!(ps, "user name is too long");
+            return false;
+        }
+        name.push(ch);
+    }
+
+    let home = if name.is_empty() {
+        yylex_environ_value(b"HOME")
+            .filter(|value| !value.is_empty())
+            .or_else(|| yylex_passwd_home(&name))
+    } else {
+        yylex_passwd_home(&name)
+    };
+    let Some(home) = home else {
+        return false;
+    };
+
+    buf.extend_from_slice(&home);
+    true
+}
+
+/// A word of a command: quotes, escapes, `~` and `$` are done. None for an error. The text ends
+/// at its first NUL byte.
+fn yylex_token(ps: &mut cmd_parse_state, first: u8) -> Option<Vec<u8>> {
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    enum State {
+        Start,
+        None,
+        DoubleQuotes,
+        SingleQuotes,
+    }
+
+    let mut state = State::None;
+    let mut last = State::Start;
+
+    let mut buf = Vec::new();
+    let mut ch = Some(first);
+
+    // EOF or \n are always the end of the token.
+    while let Some(mut c) = ch {
+        if state == State::None && c == b'\r' {
+            let next = yylex_getc(ps);
+            if next == Some(b'\n') {
+                c = b'\n';
+            } else {
+                yylex_ungetc(ps, next);
+            }
+            ch = Some(c);
+        }
+        if state == State::None && c == b'\n' {
+            break;
+        }
+
+        // Whitespace or ; or } ends a token unless inside quotes.
+        if state == State::None && matches!(c, b' ' | b'\t' | b';' | b'}') {
+            break;
+        }
+
+        // Spaces and comments inside quotes after \n are removed but
+        // the \n is left.
+        if c == b'\n' && state != State::None {
+            ps.next_line();
+            buf.push(b'\n');
+            loop {
+                ch = yylex_getc(ps);
+                if ch != Some(b' ') && ch != Some(b'\t') {
                     break;
                 }
-                yyerror!(ps, "invalid environment variable");
-                return false;
             }
-            if namelen == SIZEOF_NAME - 2 {
-                yyerror!(ps, "environment variable is too long");
-                return false;
+            if ch != Some(b'#') {
+                continue;
             }
-            name[namelen] = ch as u8;
-            namelen += 1;
-        }
-        name[namelen] = b'\0';
-
-        let envent = environ_find(GLOBAL_ENVIRON, (&raw const name).cast());
-        if !envent.is_null()
-            && let Some(value) = (*envent).value()
-        {
-            // log_debug("%s: %s -> %s", __func__, name, value);
-            yylex_append(buf, value);
-        }
-        true
-    }
-}
-
-unsafe fn yylex_token_tilde(ps: &mut cmd_parse_state, buf: &mut Vec<u8>) -> bool {
-    unsafe {
-        let mut home = null();
-        let mut namelen: usize = 0;
-        let mut name: [u8; 1024] = [0; 1024];
-        const SIZEOF_NAME: usize = 1024;
-
-        loop {
-            let ch = yylex_getc(ps);
-            if ch == libc::EOF || !libc::strchr(c!("/ \t\n\"'"), ch).is_null() {
+            ch = yylex_getc(ps);
+            if ch.is_some_and(|ch| matches!(ch, b',' | b'#' | b'{' | b'}' | b':' | b'\0')) {
                 yylex_ungetc(ps, ch);
-                break;
-            }
-            if namelen == SIZEOF_NAME - 2 {
-                yyerror!(ps, "user name is too long");
-                return false;
-            }
-            name[namelen] = ch as u8;
-            namelen += 1;
-        }
-        name[namelen] = b'\0';
-
-        if name[0] == b'\0' {
-            let envent = environ_find(GLOBAL_ENVIRON, c!("HOME"));
-            if let Some(value) = (!envent.is_null())
-                .then(|| (*envent).value_ptr())
-                .filter(|value| !value.is_null())
-                && *value != b'\0'
-            {
-                home = value;
-            } else if let Some(pw) = NonNull::new(libc::getpwuid(libc::getuid())) {
-                home = (*pw.as_ptr()).pw_dir.cast();
-            }
-        } else if let Some(pw) = NonNull::new(libc::getpwnam((&raw const name).cast())) {
-            home = (*pw.as_ptr()).pw_dir.cast();
-        }
-        if home.is_null() {
-            return false;
-        }
-
-        // log_debug("%s: ~%s -> %s", __func__, name, home);
-        let home_len = strlen(home);
-        yylex_append(buf, core::slice::from_raw_parts(home, home_len));
-        true
-    }
-}
-
-unsafe fn yylex_token(ps: &mut cmd_parse_state, mut ch: i32) -> *mut u8 {
-    unsafe {
-        #[derive(Copy, Clone, Eq, PartialEq)]
-        enum State {
-            Start,
-            None,
-            DoubleQuotes,
-            SingleQuotes,
-        }
-
-        let mut state = State::None;
-        let mut last = State::Start;
-
-        let mut buf = Vec::new();
-
-        'error: {
-            'aloop: loop {
-                'next: {
-                    'skip: {
-                        // EOF or \n are always the end of the token.
-                        if ch == libc::EOF {
-                            // log_debug("%s: end at EOF", __func__);
-                            break 'aloop;
-                        }
-                        if state == State::None && ch == '\r' as i32 {
-                            ch = yylex_getc(ps);
-                            if ch != '\n' as i32 {
-                                yylex_ungetc(ps, ch);
-                                ch = '\r' as i32;
-                            }
-                        }
-                        if state == State::None && ch == '\n' as i32 {
-                            // log_debug("%s: end at EOL", __func__);
-                            break 'aloop;
-                        }
-
-                        // Whitespace or ; or } ends a token unless inside quotes.
-                        if state == State::None && (ch == ' ' as i32 || ch == '\t' as i32) {
-                            // log_debug("%s: end at WS", __func__);
-                            break 'aloop;
-                        }
-                        if state == State::None && (ch == ';' as i32 || ch == '}' as i32) {
-                            // log_debug("%s: end at %c", __func__, ch);
-                            break 'aloop;
-                        }
-
-                        // Spaces and comments inside quotes after \n are removed but
-                        // the \n is left.
-                        if ch == '\n' as i32 && state != State::None {
-                            ps.input.as_ref().unwrap().next_line();
-                            yylex_append1(&mut buf, b'\n');
-                            while ({
-                                ch = yylex_getc(ps);
-                                ch == b' ' as i32
-                            }) || ch == '\t' as i32
-                            {}
-                            if ch != '#' as i32 {
-                                continue 'aloop;
-                            }
-                            ch = yylex_getc(ps);
-                            if !libc::strchr(c!(",#{}:"), ch).is_null() {
-                                yylex_ungetc(ps, ch);
-                                ch = '#' as i32;
-                            } else {
-                                while {
-                                    ch = yylex_getc(ps);
-                                    ch != '\n' as i32 && ch != libc::EOF
-                                } { /* nothing */ }
-                            }
-                            continue 'aloop;
-                        }
-
-                        // \ ~ and $ are expanded except in single quotes.
-                        if ch == '\\' as i32 && state != State::SingleQuotes {
-                            if !yylex_token_escape(ps, &mut buf) {
-                                break 'error;
-                            }
-                            break 'skip;
-                        }
-                        if ch == '~' as i32 && last != state && state != State::SingleQuotes {
-                            if !yylex_token_tilde(ps, &mut buf) {
-                                break 'error;
-                            }
-                            break 'skip;
-                        }
-                        if ch == '$' as i32 && state != State::SingleQuotes {
-                            if !yylex_token_variable(ps, &mut buf) {
-                                break 'error;
-                            }
-                            break 'skip;
-                        }
-                        if ch == '}' as i32 && state == State::None {
-                            break 'error; /* unmatched (matched ones were handled) */
-                        }
-
-                        // ' and " starts or end quotes (and is consumed).
-                        if ch == '\'' as i32 {
-                            if state == State::None {
-                                state = State::SingleQuotes;
-                                break 'next;
-                            }
-                            if state == State::SingleQuotes {
-                                state = State::None;
-                                break 'next;
-                            }
-                        }
-                        if ch == b'"' as i32 {
-                            if state == State::None {
-                                state = State::DoubleQuotes;
-                                break 'next;
-                            }
-                            if state == State::DoubleQuotes {
-                                state = State::None;
-                                break 'next;
-                            }
-                        }
-
-                        // Otherwise add the character to the buffer.
-                        yylex_append1(&mut buf, ch as u8);
-                    }
-                    // skip:
-                    last = state;
-                }
-                // next:
-                ch = yylex_getc(ps);
-            }
-            yylex_ungetc(ps, ch);
-
-            buf.push(b'\0');
-            // log_debug("%s: %s", __func__, buf.as_ptr());
-            return Box::leak(buf.into_boxed_slice()).as_mut_ptr();
-        } // error:
-
-        null_mut()
-    }
-}
-
-unsafe fn yylex_token_escape(ps: &mut cmd_parse_state, buf: &mut Vec<u8>) -> bool {
-    unsafe {
-        #[cfg(not(target_os = "macos"))]
-        const SIZEOF_M: usize = libc::_SC_MB_LEN_MAX as usize;
-
-        // TODO determine a more stable way to get this value on mac
-        #[cfg(target_os = "macos")]
-        const SIZEOF_M: usize = 6; // compiled and printed constant from C
-
-        let mut tmp: u32 = 0;
-        let mut s: [u8; 9] = [0; 9];
-        let mut m: [u8; SIZEOF_M] = [0; SIZEOF_M];
-        let size: usize;
-        let type_: i32;
-
-        'unicode: {
-            let mut ch = yylex_getc(ps);
-
-            if ch >= '4' as i32 && ch <= '7' as i32 {
-                yyerror!(ps, "invalid octal escape");
-                return false;
-            }
-            if ch >= '0' as i32 && ch <= '3' as i32 {
-                let o2 = yylex_getc(ps);
-                if o2 >= '0' as i32 && o2 <= '7' as i32 {
-                    let o3 = yylex_getc(ps);
-                    if o3 >= '0' as i32 && o3 <= '7' as i32 {
-                        ch = 64 * (ch - '0' as i32) + 8 * (o2 - '0' as i32) + (o3 - '0' as i32);
-                        yylex_append1(buf, ch as u8);
-                        return true;
+                ch = Some(b'#');
+            } else {
+                loop {
+                    ch = yylex_getc(ps);
+                    if ch.is_none() || ch == Some(b'\n') {
+                        break;
                     }
                 }
-                yyerror!(ps, "invalid octal escape");
-                return false;
             }
+            continue;
+        }
 
-            if ch == libc::EOF {
-                return false;
+        // \ ~ and $ are expanded except in single quotes.
+        let mut skip = false;
+        if c == b'\\' && state != State::SingleQuotes {
+            if !yylex_token_escape(ps, &mut buf) {
+                return None;
             }
-
-            match ch as u8 as char {
-                'a' => ch = '\x07' as i32,
-                'b' => ch = '\x08' as i32,
-                'e' => ch = '\x1B' as i32,
-                'f' => ch = '\x0C' as i32,
-                's' => ch = ' ' as i32,
-                'v' => ch = '\x0B' as i32,
-                'r' => ch = '\r' as i32,
-                'n' => ch = '\n' as i32,
-                't' => ch = '\t' as i32,
-                'u' => {
-                    type_ = 'u' as i32;
-                    size = 4;
-                    break 'unicode;
-                }
-                'U' => {
-                    type_ = 'U' as i32;
-                    size = 8;
-                    break 'unicode;
-                }
-                _ => (),
+            skip = true;
+        } else if c == b'~' && last != state && state != State::SingleQuotes {
+            if !yylex_token_tilde(ps, &mut buf) {
+                return None;
             }
+            skip = true;
+        } else if c == b'$' && state != State::SingleQuotes {
+            if !yylex_token_variable(ps, &mut buf) {
+                return None;
+            }
+            skip = true;
+        }
 
-            yylex_append1(buf, ch as u8);
+        if skip {
+            last = state;
+        } else if c == b'\'' && state != State::DoubleQuotes {
+            // ' and " starts or end quotes (and is consumed).
+            state = if state == State::None {
+                State::SingleQuotes
+            } else {
+                State::None
+            };
+        } else if c == b'"' && state != State::SingleQuotes {
+            state = if state == State::None {
+                State::DoubleQuotes
+            } else {
+                State::None
+            };
+        } else {
+            // Otherwise add the character to the buffer.
+            buf.push(c);
+            last = state;
+        }
+        ch = yylex_getc(ps);
+    }
+    yylex_ungetc(ps, ch);
+
+    Some(yylex_cut(buf))
+}
+
+/// Do the escape that follows a `\` and add its bytes to `buf`. False for an error.
+fn yylex_token_escape(ps: &mut cmd_parse_state, buf: &mut Vec<u8>) -> bool {
+    #[cfg(not(target_os = "macos"))]
+    const SIZEOF_M: usize = libc::_SC_MB_LEN_MAX as usize;
+
+    // TODO determine a more stable way to get this value on mac
+    #[cfg(target_os = "macos")]
+    const SIZEOF_M: usize = 6; // compiled and printed constant from C
+
+    let Some(ch) = yylex_getc(ps) else {
+        return false;
+    };
+
+    if (b'4'..=b'7').contains(&ch) {
+        yyerror!(ps, "invalid octal escape");
+        return false;
+    }
+    if (b'0'..=b'3').contains(&ch) {
+        let o2 = yylex_getc(ps).filter(|o| (b'0'..=b'7').contains(o));
+        let o3 = o2.and_then(|_| yylex_getc(ps).filter(|o| (b'0'..=b'7').contains(o)));
+        if let (Some(o2), Some(o3)) = (o2, o3) {
+            let value = 64 * u32::from(ch - b'0') + 8 * u32::from(o2 - b'0') + u32::from(o3 - b'0');
+            buf.push(value as u8);
             return true;
-        } // unicode:
-        for slot in s.iter_mut().take(size) {
-            let ch = yylex_getc(ps);
-            if ch == libc::EOF || ch == '\n' as i32 {
-                return false;
-            }
-            if !(ch as u8).is_ascii_hexdigit() {
-                yyerror!(ps, "invalid \\{} argument", type_ as u8 as char);
-                return false;
-            }
-            *slot = ch as u8;
         }
-        s[size] = b'\0';
+        yyerror!(ps, "invalid octal escape");
+        return false;
+    }
 
-        if (size == 4 && libc::sscanf((&raw mut s).cast(), c"%4x".as_ptr(), &raw mut tmp) != 1)
-            || (size == 8 && libc::sscanf((&raw mut s).cast(), c"%8x".as_ptr(), &raw mut tmp) != 1)
-        {
-            yyerror!(ps, "invalid \\{} argument", type_ as u8 as char);
+    let (type_, size) = match ch {
+        b'u' => ('u', 4),
+        b'U' => ('U', 8),
+        _ => {
+            buf.push(match ch {
+                b'a' => 0x07,
+                b'b' => 0x08,
+                b'e' => 0x1B,
+                b'f' => 0x0C,
+                b's' => b' ',
+                b'v' => 0x0B,
+                b'r' => b'\r',
+                b'n' => b'\n',
+                b't' => b'\t',
+                _ => ch,
+            });
+            return true;
+        }
+    };
+
+    let mut digits: u32 = 0;
+    for _ in 0..size {
+        let Some(ch) = yylex_getc(ps) else {
+            return false;
+        };
+        if ch == b'\n' {
             return false;
         }
-        let mlen = wctomb((&raw mut m).cast(), tmp as i32);
-        if mlen <= 0 || mlen > SIZEOF_M as i32 {
-            yyerror!(ps, "invalid \\{} argument", type_ as u8 as char);
+        let Some(digit) = char::from(ch).to_digit(16) else {
+            yyerror!(ps, "invalid \\{} argument", type_);
             return false;
-        }
-        yylex_append(buf, &m[..mlen as usize]);
+        };
+        digits = digits.wrapping_mul(16).wrapping_add(digit);
+    }
 
-        true
+    let mut m = [0u8; SIZEOF_M];
+    match wcrtomb(digits as i32, &mut m) {
+        Ok(mlen) if mlen > 0 => {
+            buf.extend_from_slice(&m[..mlen]);
+            true
+        }
+        _ => {
+            yyerror!(ps, "invalid \\{} argument", type_);
+            false
+        }
     }
 }
 
