@@ -2,6 +2,8 @@
 
 ## main
 
+## 0.2.3 - 2026-12-07
+
 - Fix the order of the sessions segment of the bar: the sessions are in the order of their names, as `switch-client -n` and `-p` go, not in the order they were made
 
 ## 0.2.2 - 2026-12-07
