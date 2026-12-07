@@ -1437,22 +1437,6 @@ pub unsafe fn options_set_number(oo: *mut options, name: &str, value: i64) -> *m
     }
 }
 
-/// Set a command option (adapter for old callers; see `options::set_command`).
-///
-/// # Safety
-/// `oo` points to valid options, and `value` is as for `options::set_command`.
-pub unsafe fn options_set_command(
-    oo: *mut options,
-    name: &str,
-    value: *mut cmd_list,
-) -> *mut options_entry {
-    // SAFETY: as the caller says.
-    unsafe {
-        let o = (*oo).set_command(name, value);
-        o.map_or(null_mut(), NonNull::as_ptr)
-    }
-}
-
 /// The flags of a command that say which options it works on.
 pub struct OptionsScopeFlags {
     /// The text of -t, or none if the command has no -t.
@@ -1801,19 +1785,18 @@ fn options_parse_flag(value: Option<&[u8]>) -> Result<Option<bool>, CString> {
     }
 }
 
-unsafe fn options_from_string_flag(
-    oo: *mut options,
+/// Set a flag option from the text of a value; no value toggles it.
+fn options_from_string_flag(
+    oo: &mut options,
     name: &str,
     value: Option<&[u8]>,
 ) -> Result<(), CString> {
-    unsafe {
-        let flag = match options_parse_flag(value)? {
-            Some(flag) => flag,
-            None => options_get_number(oo, name) == 0,
-        };
-        options_set_number(oo, name, flag as i64);
-        Ok(())
-    }
+    let flag = match options_parse_flag(value)? {
+        Some(flag) => flag,
+        None => oo.number(name) == 0,
+    };
+    oo.set_number(name, flag as i64);
+    Ok(())
 }
 
 /// Find an entry in the options table by its exact name.
@@ -1830,29 +1813,135 @@ pub fn options_find_choice(oe: &options_table_entry, value: &[u8]) -> Result<i32
     }
 }
 
-unsafe fn options_from_string_choice(
+/// Set a choice option from the text of a value; no value goes to the next choice, and the first
+/// two choices toggle.
+fn options_from_string_choice(
     oe: &options_table_entry,
-    oo: *mut options,
+    oo: &mut options,
     name: &str,
     value: Option<&[u8]>,
 ) -> Result<(), CString> {
-    unsafe {
-        let choice = match value {
-            None => {
-                let mut choice = options_get_number(oo, name);
-                #[expect(clippy::bool_to_int_with_if, reason = "more readable this way")]
-                if choice < 2 {
-                    choice = if choice == 0 { 1 } else { 0 };
-                }
-                choice
+    let choice = match value {
+        None => {
+            let mut choice = oo.number(name);
+            #[expect(clippy::bool_to_int_with_if, reason = "more readable this way")]
+            if choice < 2 {
+                choice = if choice == 0 { 1 } else { 0 };
             }
-            Some(value) => options_find_choice(oe, value)? as i64,
-        };
-        options_set_number(oo, name, choice);
-        Ok(())
+            choice
+        }
+        Some(value) => options_find_choice(oe, value)? as i64,
+    };
+    oo.set_number(name, choice);
+    Ok(())
+}
+
+/// Set the option `name` from the text of a value, by the type of its table entry `oe` (none for
+/// a user option, which is a string). A string is checked, and the old text comes back if the
+/// check fails. Give the text of the cause if the value is not right. The value ends at its first
+/// NUL; no value is an error, except for a flag and a choice, which it toggles. A value that
+/// is not valid UTF-8 is a number or a colour that is not right, and a command with the
+/// characters U+FFFD in it.
+pub fn options_from_string_bytes(
+    oo: &mut options,
+    oe: Option<&options_table_entry>,
+    name: &str,
+    value: Option<&[u8]>,
+    append: bool,
+) -> Result<(), Vec<u8>> {
+    let value = value.map(until_nul);
+    let type_ = match oe {
+        Some(oe) => oe.type_,
+        None if name.starts_with('@') => options_table_type::OPTIONS_TABLE_STRING,
+        None => return Err(b"bad option name".to_vec()),
+    };
+    let empty = || Err(b"empty value".to_vec());
+    let cause = |text: CString| text.into_bytes();
+
+    match (type_, oe, value) {
+        (options_table_type::OPTIONS_TABLE_FLAG, _, value) => {
+            options_from_string_flag(oo, name, value).map_err(cause)
+        }
+        (options_table_type::OPTIONS_TABLE_CHOICE, Some(oe), value) => {
+            options_from_string_choice(oe, oo, name, value).map_err(cause)
+        }
+        (_, _, None) => empty(),
+
+        (options_table_type::OPTIONS_TABLE_STRING, oe, Some(value)) => {
+            let old = oo.string(name).to_vec();
+            oo.set_string(name, append, value);
+
+            let new = oo.string(name).to_vec();
+            if let Err(err) = options_from_string_check(oe, &new) {
+                oo.set_string(name, false, &old);
+                return Err(cause(err));
+            }
+            Ok(())
+        }
+
+        (options_table_type::OPTIONS_TABLE_NUMBER, Some(oe), Some(value)) => {
+            let parsed = std::str::from_utf8(value)
+                .map_err(|_| c"invalid")
+                .and_then(|text| strtonum_(text, oe.minimum as i64, oe.maximum as i64));
+            match parsed {
+                Ok(number) => {
+                    oo.set_number(name, number);
+                    Ok(())
+                }
+                Err(errstr) => Err(
+                    format!("value is {}: {}", errstr.to_string_lossy(), _b(value)).into_bytes(),
+                ),
+            }
+        }
+
+        (options_table_type::OPTIONS_TABLE_KEY, _, Some(value)) => {
+            let key = key_string_lookup_string(value);
+            if key == KEYC_UNKNOWN {
+                return Err(format!("bad key: {}", _b(value)).into_bytes());
+            }
+            oo.set_number(name, key as i64);
+            Ok(())
+        }
+
+        (options_table_type::OPTIONS_TABLE_COLOUR, _, Some(value)) => {
+            let number = colour_fromstring(&String::from_utf8_lossy(value)) as i64;
+            if number == -1 {
+                return Err(format!("bad colour: {}", _b(value)).into_bytes());
+            }
+            oo.set_number(name, number);
+            Ok(())
+        }
+
+        (options_table_type::OPTIONS_TABLE_COMMAND, _, Some(value)) => {
+            // SAFETY: the parser gives a new command list or the text of an error, which this
+            // function frees; the option takes the list.
+            unsafe {
+                match cmd_parse_from_string(&String::from_utf8_lossy(value), None) {
+                    Err(error) => {
+                        let text = cstr_bytes(error).unwrap_or_default().to_vec();
+                        free_(error);
+                        // C tmux has the text as a string: a lossy text is as it was.
+                        Err(String::from_utf8_lossy(&text).into_owned().into_bytes())
+                    }
+                    Ok(cmdlist) => {
+                        oo.set_command(name, cmdlist);
+                        Ok(())
+                    }
+                }
+            }
+        }
+
+        // Only a user option has no entry, and it is a string, so this does not happen.
+        (_, None, Some(_)) => Err(b"bad option name".to_vec()),
     }
 }
 
+/// Set the option `name` from a C string (adapter for set-option and the customize mode; see
+/// `options_from_string_bytes`). `oe` is null for a user option, and `value` for no value.
+///
+/// # Safety
+/// `oo` points to valid options, `oe` is null or points to a table entry, and `value` is null or a
+/// C string.
 pub unsafe fn options_from_string(
     oo: *mut options,
     oe: *const options_table_entry,
@@ -1860,103 +1949,11 @@ pub unsafe fn options_from_string(
     value: *const u8,
     append: bool,
 ) -> Result<(), CString> {
-    unsafe {
-        let new: *const u8;
-        let old: *mut u8;
-        let key: key_code;
-
-        let type_: options_table_type = if !oe.is_null() {
-            if value.is_null()
-                && (*oe).type_ != options_table_type::OPTIONS_TABLE_FLAG
-                && (*oe).type_ != options_table_type::OPTIONS_TABLE_CHOICE
-            {
-                return Err(CString::new("empty value").unwrap());
-            }
-            (*oe).type_
-        } else {
-            if !name.starts_with('@') {
-                return Err(CString::new("bad option name").unwrap());
-            }
-            options_table_type::OPTIONS_TABLE_STRING
-        };
-
-        match type_ {
-            options_table_type::OPTIONS_TABLE_STRING => {
-                old = xstrdup(options_get_string(oo, name)).as_ptr();
-                options_set_string_cstr(oo, name, append, value);
-
-                new = options_get_string(oo, name);
-                if let Err(err) =
-                    options_from_string_check(oe.as_ref(), cstr_bytes(new).unwrap_or_default())
-                {
-                    options_set_string_cstr(oo, name, false, old);
-                    free_(old);
-                    return Err(err);
-                }
-                free_(old);
-                Ok(())
-            }
-
-            options_table_type::OPTIONS_TABLE_NUMBER => {
-                match strtonum(value, (*oe).minimum as i64, (*oe).maximum as i64) {
-                    Ok(number) => {
-                        options_set_number(oo, name, number);
-                        Ok(())
-                    }
-                    Err(errstr) => Err(CString::new(format!(
-                        "value is {}: {}",
-                        _s(errstr.as_ptr()),
-                        _s(value)
-                    ))
-                    .unwrap()),
-                }
-            }
-
-            options_table_type::OPTIONS_TABLE_KEY => {
-                key = key_string_lookup_string(cstr_bytes(value).unwrap_or_default());
-                if key == KEYC_UNKNOWN {
-                    return Err(CString::new(format!("bad key: {}", _s(value))).unwrap());
-                }
-                options_set_number(oo, name, key as i64);
-                Ok(())
-            }
-
-            options_table_type::OPTIONS_TABLE_COLOUR => {
-                let number = colour_fromstring(&cstr_to_str(value)) as i64;
-                if number == -1 {
-                    return Err(CString::new(format!("bad colour: {}", _s(value))).unwrap());
-                }
-                options_set_number(oo, name, number);
-                Ok(())
-            }
-
-            options_table_type::OPTIONS_TABLE_FLAG => {
-                options_from_string_flag(oo, name, cstr_bytes(value))
-            }
-
-            options_table_type::OPTIONS_TABLE_CHOICE => {
-                options_from_string_choice(&*oe, oo, name, cstr_bytes(value))
-            }
-
-            options_table_type::OPTIONS_TABLE_COMMAND => {
-                match cmd_parse_from_string(&cstr_to_str(value), None) {
-                    Err(error) => {
-                        let cause = if error.is_null() {
-                            CString::default()
-                        } else {
-                            CString::new(cstr_to_str(error).into_owned()).unwrap_or_default()
-                        };
-                        free_(error);
-                        Err(cause)
-                    }
-                    Ok(cmdlist) => {
-                        options_set_command(oo, name, cmdlist);
-                        Ok(())
-                    }
-                }
-            }
-        }
-    }
+    // SAFETY: as the caller says.
+    let result = unsafe {
+        options_from_string_bytes(&mut *oo, oe.as_ref(), name, cstr_bytes(value), append)
+    };
+    result.map_err(|text| CString::new(text).unwrap_or_default())
 }
 
 pub unsafe fn options_push_changes(name: &str) {
@@ -2495,6 +2492,104 @@ mod tests {
         assert_eq!(OptionsValue::string(b"7").number(), 0);
         assert_eq!(OptionsValue::Number(-7).number(), -7);
         assert!(OptionsValue::command(null_mut()).cmdlist().is_null());
+    }
+
+    #[test]
+    fn a_value_is_set_by_the_type_of_the_option() {
+        // SAFETY: the set is made here, nothing else uses it, and it is freed at the end.
+        unsafe {
+            let oo = options_create(null_mut());
+            for name in [
+                "mouse",
+                "history-limit",
+                "prefix",
+                "status-fg",
+                "status-position",
+                "status-left",
+                "default-shell",
+            ] {
+                options_default(oo, options_search(name).unwrap());
+            }
+            let set = |name: &str, value: Option<&[u8]>, append: bool| {
+                options_from_string_bytes(&mut *oo, options_search(name), name, value, append)
+            };
+            let err = |text: &str| Err(text.as_bytes().to_vec());
+
+            // A flag: no value toggles it.
+            assert_eq!(set("mouse", Some(b"off"), false), Ok(()));
+            assert_eq!((*oo).number("mouse"), 0);
+            assert_eq!(set("mouse", None, false), Ok(()));
+            assert_eq!((*oo).number("mouse"), 1);
+            assert_eq!(set("mouse", Some(b"maybe"), false), err("bad value: maybe"));
+            // A number.
+            assert_eq!(set("history-limit", Some(b"42"), false), Ok(()));
+            assert_eq!((*oo).number("history-limit"), 42);
+            assert_eq!(
+                set("history-limit", Some(b"abc"), false),
+                err("value is invalid: abc")
+            );
+            assert_eq!(
+                set("history-limit", Some(b"-1"), false),
+                err("value is too small: -1")
+            );
+            assert_eq!(
+                set("history-limit", Some(b"99999999999"), false),
+                err("value is too large: 99999999999")
+            );
+            assert_eq!(set("history-limit", Some(b"7\0x"), false), Ok(()));
+            assert_eq!((*oo).number("history-limit"), 7);
+            assert_eq!(set("history-limit", None, false), err("empty value"));
+            // A key and a colour.
+            assert_eq!(set("prefix", Some(b"C-a"), false), Ok(()));
+            assert_eq!(
+                (*oo).number("prefix"),
+                (KEYC_CTRL | key_code::from(b'a')) as i64
+            );
+            assert_eq!(
+                set("prefix", Some(b"nonsense"), false),
+                err("bad key: nonsense")
+            );
+            assert_eq!(set("status-fg", Some(b"red"), false), Ok(()));
+            assert_eq!((*oo).number("status-fg"), 1);
+            assert_eq!(
+                set("status-fg", Some(b"nonsense"), false),
+                err("bad colour: nonsense")
+            );
+            // A choice: no value goes to the next one.
+            let position = (*oo).number("status-position");
+            assert_eq!(set("status-position", None, false), Ok(()));
+            assert_eq!((*oo).number("status-position"), 1 - position);
+            assert_eq!(
+                set("status-position", Some(b"nonsense"), false),
+                err("unknown value: nonsense")
+            );
+            // A string, with an add, and a check that gives the old text back.
+            assert_eq!(set("status-left", Some(b"ab"), false), Ok(()));
+            assert_eq!(set("status-left", Some(b"cd"), true), Ok(()));
+            assert_eq!((*oo).string("status-left"), b"abcd");
+            assert_eq!(set("default-shell", Some(b"/bin/sh"), false), Ok(()));
+            assert_eq!(
+                set("default-shell", Some(b"sh"), false),
+                err("not a suitable shell: sh")
+            );
+            assert_eq!((*oo).string("default-shell"), b"/bin/sh");
+            // A user option has no entry, and its name starts with @.
+            (*oo).set_string("@u", false, b"a");
+            assert_eq!(
+                options_from_string_bytes(&mut *oo, None, "@u", Some(b"x"), true),
+                Ok(())
+            );
+            assert_eq!((*oo).string("@u"), b"ax");
+            assert_eq!(
+                options_from_string_bytes(&mut *oo, None, "u", Some(b"x"), false),
+                err("bad option name")
+            );
+            assert_eq!(
+                options_from_string_bytes(&mut *oo, None, "@u", None, false),
+                err("empty value")
+            );
+            options_free(oo);
+        }
     }
 
     #[test]
