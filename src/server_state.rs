@@ -448,10 +448,6 @@ pub struct Held<K: Counted> {
 impl<K: Counted> Held<K> {
     /// Add a reference to the object (live or closed). `from` is the name of the caller for the
     /// log, for the add and for the remove.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the callers of Held name the remove, too")
-    )]
     pub fn new(id: K, from: &'static str) -> Self {
         Self::with_drop_from(id, from, from)
     }
@@ -1002,6 +998,19 @@ pub unsafe fn client_store_session(c: *mut client, s: *mut session) {
     }
 }
 
+/// Take the session and the last session away from a client, with their mirror IDs (a client that
+/// is in the table or closed; one that is gone is not changed).
+pub fn client_clear_session_id(c: ClientId) {
+    with_state(|st| {
+        st.clients.with_mut_any(c, |c| {
+            c.session = std::ptr::null_mut();
+            c.session_id = None;
+            c.last_session = std::ptr::null_mut();
+            c.last_session_id = None;
+        })
+    });
+}
+
 /// Make the last session of a client its current session (the writer of `last_session`).
 ///
 /// # Safety
@@ -1176,13 +1185,6 @@ pub fn graph_check() {
 }
 
 /// The pointer of a live window, or null (adapter for old code that needs a pointer).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used when rewritten code calls old code with a pointer"
-    )
-)]
 pub fn window_ptr(id: WindowId) -> *mut window {
     with_state(|st| st.windows.find(id)).map_or(std::ptr::null_mut(), NonNull::as_ptr)
 }
@@ -1199,13 +1201,6 @@ pub fn winlink_ptr(id: WinlinkId) -> *mut winlink {
 }
 
 /// The pointer of a live pane, or null (adapter for old code that needs a pointer).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used when rewritten code calls old code with a pointer"
-    )
-)]
 pub fn pane_ptr(id: PaneId) -> *mut window_pane {
     with_state(|st| st.panes.find(id)).map_or(std::ptr::null_mut(), NonNull::as_ptr)
 }

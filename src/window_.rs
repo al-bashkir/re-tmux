@@ -4625,6 +4625,10 @@ fn item_ptr(item: PaneItem) -> *mut window_pane {
 ///
 /// # Safety
 /// `w` points to a live or closed window.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the unit tests of the pane lists use it")
+)]
 pub unsafe fn window_panes_empty(w: *mut window) -> bool {
     // SAFETY: the caller gives a valid window.
     pane_list_is_empty(unsafe { window_id_of(w) }, PaneList::Panes)
