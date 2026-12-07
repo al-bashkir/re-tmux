@@ -222,6 +222,22 @@ fn with_queue<R>(queue: Option<ClientId>, f: impl FnOnce(&mut cmdq_list) -> R) -
     })
 }
 
+/// Run `f` on an item. None if the item is gone. No code that `f` calls may use an item.
+fn with_item<R>(item: CmdqItemId, f: impl FnOnce(&cmdq_item) -> R) -> Option<R> {
+    with_state(|st| st.cmdq_items.with(item, f))
+}
+
+/// Run `f` on an item and change it. None if the item is gone. No code that `f` calls may use an
+/// item.
+fn with_item_mut<R>(item: CmdqItemId, f: impl FnOnce(&mut cmdq_item) -> R) -> Option<R> {
+    with_state(|st| st.cmdq_items.with_mut(item, f))
+}
+
+/// The flags of a client, none if its entry is gone.
+fn client_flags_of(c: ClientId) -> client_flag {
+    with_state(|st| st.clients.with_any(c, |c| c.flags)).unwrap_or_else(client_flag::empty)
+}
+
 /// Make the queue of a client.
 pub fn cmdq_new(client: ClientId) {
     with_state(|st| {
@@ -589,47 +605,69 @@ macro_rules! cmdq_insert_hook {
 }
 pub(crate) use cmdq_insert_hook;
 
+/// Fire a hook for the command of an item (adapter for the commands that hold an item pointer).
+///
+/// # Safety
+/// `item` is an item in the table, and `current` is null or points to a valid state.
 pub unsafe fn cmdq_insert_hook_(
     _session: *mut session,
     item: *mut cmdq_item,
     current: *mut cmd_find_state,
     format_args: std::fmt::Arguments,
 ) {
-    unsafe {
-        let cmd = (*item).cmd();
-        let args = cmd_get_args(cmd);
+    // SAFETY: as the caller says.
+    let (item, current) = unsafe { (cmdq_item_id_of(item), current.as_ref()) };
+    cmdq_insert_hook_id(item, current, format_args);
+}
 
-        if cmdq_get_flags(item).intersects(cmdq_state_flags::CMDQ_STATE_NOHOOKS) {
-            return;
-        }
-
-        let name: String = format_args.to_string();
-
-        let mut ep = event_payload_create();
-        if !current.is_null() {
-            event_payload_set_target(&mut ep, &*current);
-        }
-        event_payload_set_pointer(&mut ep, "_cmdq_item", item.cast());
-
-        event_payload_set_string(&mut ep, "arguments", &(*args).print());
-
-        for i in 0..args_count(args) {
-            let value = CStr::from_ptr(args_string(args, i).cast()).to_bytes();
-            event_payload_set_string(&mut ep, &format!("argument_{i}"), value);
-        }
-        for (flag, values) in (*args).flag_entries() {
-            let key = format!("flag_{}", flag as char);
-            let value = values.last().and_then(args_value::as_bytes);
-            event_payload_set_string(&mut ep, &key, value.unwrap_or(b"1"));
-
-            for (i, av) in values.iter().enumerate() {
-                let key = format!("flag_{}_{}", flag as char, i);
-                event_payload_set_string(&mut ep, &key, av.as_bytes().unwrap_or_default());
-            }
-        }
-
-        events_fire(&name, ep);
+/// Fire the hook `name` for the command of an item. `current` is the target of the hook. The
+/// payload has the target, the item, the arguments of the command and its flags. An item that has
+/// no command, or a state that has `NOHOOKS`, fires nothing.
+pub fn cmdq_insert_hook_id(
+    item: CmdqItemId,
+    current: Option<&cmd_find_state>,
+    name: std::fmt::Arguments,
+) {
+    // The list keeps the command alive while the hook runs, also if the item goes.
+    let Some((list, index, flags)) = with_item(item, |item| {
+        (item.cmdlist.clone(), item.index, item.state.flags)
+    }) else {
+        return;
+    };
+    let Some(cmd) = list.as_ref().and_then(|list| list.cmds.get(index)) else {
+        return;
+    };
+    if flags.intersects(cmdq_state_flags::CMDQ_STATE_NOHOOKS) {
+        return;
     }
+
+    let name: String = name.to_string();
+    let args = &cmd.args;
+
+    let mut ep = event_payload_create();
+    if let Some(current) = current {
+        event_payload_set_target(&mut ep, current);
+    }
+    event_payload_set_pointer(&mut ep, "_cmdq_item", cmdq_item_ptr(item).cast());
+
+    event_payload_set_string(&mut ep, "arguments", &args.print());
+
+    for (i, value) in args.values().iter().enumerate() {
+        let key = format!("argument_{i}");
+        event_payload_set_string(&mut ep, &key, value.as_string().to_bytes());
+    }
+    for (flag, values) in args.flag_entries() {
+        let key = format!("flag_{}", flag as char);
+        let value = values.last().and_then(args_value::as_bytes);
+        event_payload_set_string(&mut ep, &key, value.unwrap_or(b"1"));
+
+        for (i, av) in values.iter().enumerate() {
+            let key = format!("flag_{}_{}", flag as char, i);
+            event_payload_set_string(&mut ep, &key, av.as_bytes().unwrap_or_default());
+        }
+    }
+
+    events_fire(&name, ep);
 }
 
 /// Let a waiting item go on (adapter for the callers that hold an item pointer).
@@ -755,198 +793,233 @@ pub unsafe fn cmdq_get_command(cmdlist: *mut cmd_list, state: *mut cmdq_state) -
     cmdq_item_ptr(cmdq_new_commands(&list, state.as_deref()))
 }
 
-pub unsafe fn cmdq_find_flag(
-    item: *mut cmdq_item,
-    fs: *mut cmd_find_state,
-    flag: *const cmd_entry_flag,
+/// The source or the target of the command of an item, for the flag of its entry (`fs` is the
+/// state that the caller gives to the item). An entry that has no such flag takes the state of
+/// the target client. A target that is not found clears the state and gives an error.
+fn cmdq_find_flag(
+    item: CmdqItemId,
+    cmd: &cmd,
+    target_client: Option<ClientId>,
+    fs: &mut cmd_find_state,
+    flag: &cmd_entry_flag,
 ) -> cmd_retval {
-    unsafe {
-        if (*flag).flag == 0 {
-            cmd_find_from_client(fs, cmdq_get_target_client(item), cmd_find_flags::empty());
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-
-        let value = args_get(cmd_get_args((*item).cmd()), (*flag).flag);
-        if (*fs).find_target((*item).id, cstr_bytes(value), (*flag).type_, (*flag).flags) != 0 {
-            cmd_find_clear_state(fs, cmd_find_flags::empty());
-            return cmd_retval::CMD_RETURN_ERROR;
-        }
-
-        cmd_retval::CMD_RETURN_NORMAL
+    let flags = cmd_find_flags::empty();
+    if flag.flag == 0 {
+        *fs = cmd_find_state::from_client_id(target_client, flags)
+            .unwrap_or_else(|| cmd_find_state::cleared(flags));
+        return cmd_retval::CMD_RETURN_NORMAL;
     }
+
+    let value = cmd
+        .args
+        .flag_values(flag.flag)
+        .last()
+        .and_then(args_value::as_bytes);
+    if fs.find_target(item, value, flag.type_, flag.flags) != 0 {
+        *fs = cmd_find_state::cleared(flags);
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
+
+    cmd_retval::CMD_RETURN_NORMAL
 }
 
-pub unsafe fn cmdq_add_message(item: *mut cmdq_item) {
-    unsafe {
-        let c = cmdq_get_client(item);
-        let state = &(*item).state;
-        let user;
+/// Add a command to the message log, with the name of its client (and the user of the client if
+/// it is not the user of the server) and the key that made it.
+fn cmdq_add_message(item: CmdqItemId, cmd: &cmd) {
+    let Some((client, key)) = with_item(item, |item| (item.client, item.state.event.get().key))
+    else {
+        return;
+    };
+    let tmp = cmd.print();
 
-        let tmp = (*(*item).cmd()).print();
-        if !c.is_null() {
-            let uid = proc_get_peer_uid((*c).peer);
-            if uid != -1i32 as uid_t && uid != getuid() {
-                let pw = getpwuid(uid);
-                if !pw.is_null() {
-                    user = format_nul!("[{}]", _s((*pw).pw_name));
-                } else {
-                    user = xstrdup(c!("[unknown]")).as_ptr();
-                }
+    // The name, the peer and the session of the client, if it has an entry.
+    let client = client.and_then(|c| {
+        with_state(|st| {
+            st.clients.with_any(c, |c| {
+                // SAFETY: the name of a client is null or a C string that lives as long as the
+                // client.
+                let name = unsafe { cstr_bytes(c.name) }.unwrap_or(b"(null)");
+                (name.to_vec(), c.peer, !c.session.is_null())
+            })
+        })
+    });
+    let Some((name, peer, has_session)) = client else {
+        // SAFETY: the global options are valid.
+        unsafe { server_add_message!("command: {}", _b(&tmp)) };
+        return;
+    };
+
+    // The user of the peer, if it is not the user of the server.
+    let mut user = String::new();
+    if !peer.is_null() {
+        // SAFETY: the peer of a client that is not lost is valid (`server_client_lost` takes it
+        // away).
+        let uid = unsafe { proc_get_peer_uid(peer) };
+        // SAFETY: `getuid` has no precondition.
+        if uid != uid_t::MAX && uid != unsafe { getuid() } {
+            // SAFETY: `getpwuid` gives null or an entry with a C string for the name.
+            let pw = unsafe { getpwuid(uid) };
+            user = if pw.is_null() {
+                "[unknown]".to_string()
             } else {
-                user = xstrdup(c!("")).as_ptr();
-            }
-            let event_key = (*state.event.as_ptr()).key;
-            if !(*c).session.is_null() && event_key != KEYC_NONE {
-                let key = key_string_lookup_key(event_key, 0);
-                server_add_message!(
-                    "{}{} key {}: {}",
-                    _s((*c).name),
-                    _s(user),
-                    _b(&key),
-                    _b(&tmp)
-                );
-            } else {
-                server_add_message!("{}{} command: {}", _s((*c).name), _s(user), _b(&tmp));
-            }
-            free_(user);
+                // SAFETY: as above.
+                let pw_name = unsafe { cstr_bytes((*pw).pw_name.cast()) }.unwrap_or(b"(null)");
+                format!("[{}]", _b(pw_name))
+            };
+        }
+    }
+
+    // SAFETY: the global options are valid.
+    unsafe {
+        if has_session && key != KEYC_NONE {
+            let key = key_string_lookup_key(key, 0);
+            server_add_message!("{}{} key {}: {}", _b(&name), user, _b(&key), _b(&tmp));
         } else {
-            server_add_message!("command: {}", _b(&tmp));
+            server_add_message!("{}{} command: {}", _b(&name), user, _b(&tmp));
         }
     }
 }
 
-pub unsafe fn cmdq_fire_command(item: *mut cmdq_item) -> cmd_retval {
+/// The state that a hook of an item takes as its target: the target of the item, else the current
+/// state of its state, else the state of the client. None if there is no state.
+fn cmdq_hook_state(item: CmdqItemId, client: Option<ClientId>) -> Option<cmd_find_state> {
+    let (target, current) = with_item(item, |item| (item.target, item.state.current.get()))?;
+    if target.is_valid() {
+        return Some(target);
+    }
+    if current.is_valid() {
+        return Some(current);
+    }
+    cmd_find_state::from_client_id(client, cmd_find_flags::empty())
+}
+
+/// Run the command of an item: find its clients and its targets, run its exec, and fire the hooks
+/// (the "after" hook of the command, or "command-error"). The control client of the item gets the
+/// guard lines. It gives what the exec gives.
+fn cmdq_fire_command(id: CmdqItemId) -> cmd_retval {
     let __func__ = "cmdq_fire_command";
 
-    unsafe {
-        let id = (*item).id;
-        let name = QueueName((*item).client);
-        let cmd = (*item).cmd();
-        let args = cmd_get_args(cmd);
-        let entry = cmd_get_entry(cmd);
-        let tc;
-        let saved = (*item).client;
-        let mut retval;
-        let mut fs = cmd_find_state::default();
-        let mut fsp: *mut cmd_find_state;
-        let mut quiet = 0;
-        let flags;
+    // The list keeps the command alive while it runs, also if the item goes.
+    let Some((saved, list, index, group, state_flags)) = with_item(id, |item| {
+        (
+            item.client,
+            item.cmdlist.clone(),
+            item.index,
+            item.group,
+            item.state.flags,
+        )
+    }) else {
+        return cmd_retval::CMD_RETURN_ERROR;
+    };
+    let Some(cmd) = list.as_ref().and_then(|list| list.cmds.get(index)) else {
+        return cmd_retval::CMD_RETURN_ERROR;
+    };
+    let entry = cmd.entry;
+    let name = QueueName(saved);
+    let control = state_flags.intersects(cmdq_state_flags::CMDQ_STATE_CONTROL);
+    // The client of the item while the command runs (the item has it, the command reads it).
+    let mut client = saved;
+    let mut quiet = 0;
+    let mut retval;
 
-        let client = cmdq_get_client(item);
-        if !client.is_null() && (*client).flags.intersects(client_flag::DEAD) {
-            return cmd_retval::CMD_RETURN_ERROR;
-        }
-
-        'out: {
-            if CFG_FINISHED.load(atomic::Ordering::Acquire) {
-                cmdq_add_message(item);
-            }
-            if log_get_level() > 1 {
-                let tmp = (*cmd).print();
-                log_debug!("{} {}: ({}) {}", __func__, name, (*item).group, _b(&tmp));
-            }
-
-            flags = cmdq_get_flags(item).intersects(cmdq_state_flags::CMDQ_STATE_CONTROL);
-            cmdq_guard(item, c!("begin"), flags);
-
-            if (*item).client.is_none() {
-                (*item).client = client_key(cmd_find_client(Some(id), None, 1));
-            }
-
-            if entry.flags.intersects(cmd_flag::CMD_CLIENT_CANFAIL) {
-                quiet = 1;
-            }
-            if entry.flags.intersects(cmd_flag::CMD_CLIENT_CFLAG) {
-                tc = cmd_find_client(Some(id), cstr_bytes(args_get_(args, 'c')), quiet);
-                if tc.is_null() && quiet == 0 {
-                    retval = cmd_retval::CMD_RETURN_ERROR;
-                    break 'out;
-                }
-            } else if entry.flags.intersects(cmd_flag::CMD_CLIENT_TFLAG) {
-                tc = cmd_find_client(Some(id), cstr_bytes(args_get_(args, 't')), quiet);
-                if tc.is_null() && quiet == 0 {
-                    retval = cmd_retval::CMD_RETURN_ERROR;
-                    break 'out;
-                }
-            } else {
-                tc = cmd_find_client(Some(id), None, 1);
-            }
-            (*item).target_client = client_key(tc);
-
-            retval = cmdq_find_flag(item, &raw mut (*item).source, &entry.source);
-            if retval == cmd_retval::CMD_RETURN_ERROR {
-                break 'out;
-            }
-            retval = cmdq_find_flag(item, &raw mut (*item).target, &entry.target);
-            if retval == cmd_retval::CMD_RETURN_ERROR {
-                break 'out;
-            }
-
-            // log_debug_!("entry_name: {}", PercentS((*entry).name));
-
-            retval = match entry.exec {
-                CmdExec::Raw(exec) => exec(cmd, item),
-                CmdExec::Safe(exec) => {
-                    // The list keeps the command alive while the exec runs, even if the item goes.
-                    let list = (*item).cmdlist.clone();
-                    let cmd = list.as_ref().and_then(|list| list.cmds.get((*item).index));
-                    cmd.map_or(cmd_retval::CMD_RETURN_ERROR, |cmd| exec(cmd, id))
-                }
-            };
-            if retval == cmd_retval::CMD_RETURN_ERROR {
-                break 'out;
-            }
-
-            if entry.flags.intersects(cmd_flag::CMD_AFTERHOOK) {
-                fsp = if cmd_find_valid_state(&raw mut (*item).target) {
-                    &raw mut (*item).target
-                } else if cmd_find_valid_state(cmdq_get_current(item)) {
-                    cmdq_get_current(item)
-                } else if cmd_find_from_client(
-                    &raw mut fs,
-                    cmdq_get_client(item),
-                    cmd_find_flags::empty(),
-                ) == 0
-                {
-                    &raw mut fs
-                } else {
-                    break 'out;
-                };
-                cmdq_insert_hook!((*fsp).s_ptr(), item, fsp, "after-{}", entry.name);
-            }
-        }
-
-        (*item).client = saved;
-        if retval == cmd_retval::CMD_RETURN_ERROR {
-            fsp = null_mut();
-            if cmd_find_valid_state(&raw mut (*item).target) {
-                fsp = &raw mut (*item).target;
-            } else if cmd_find_valid_state(cmdq_get_current(item)) {
-                fsp = cmdq_get_current(item);
-            } else if cmd_find_from_client(
-                &raw mut fs,
-                cmdq_get_client(item),
-                cmd_find_flags::empty(),
-            ) == 0
-            {
-                fsp = &raw mut fs;
-            }
-            cmdq_insert_hook!(
-                if !fsp.is_null() {
-                    (*fsp).s_ptr()
-                } else {
-                    null_mut()
-                },
-                item,
-                fsp,
-                "command-error"
-            );
-            cmdq_guard(item, c!("error"), flags);
-        } else {
-            cmdq_guard(item, c!("end"), flags);
-        }
-        retval
+    if client.is_some_and(|c| client_flags_of(c).intersects(client_flag::DEAD)) {
+        return cmd_retval::CMD_RETURN_ERROR;
     }
+
+    'out: {
+        if CFG_FINISHED.load(atomic::Ordering::Acquire) {
+            cmdq_add_message(id, cmd);
+        }
+        if log_get_level() > 1 {
+            log_debug!("{} {}: ({}) {}", __func__, name, group, _b(&cmd.print()));
+        }
+
+        cmdq_guard_id(id, c"begin", control);
+
+        if client.is_none() {
+            client = cmd_find_client(Some(id), None, 1);
+            if client.is_some() {
+                with_item_mut(id, |item| item.client = client);
+            }
+        }
+
+        if entry.flags.intersects(cmd_flag::CMD_CLIENT_CANFAIL) {
+            quiet = 1;
+        }
+        let flag = if entry.flags.intersects(cmd_flag::CMD_CLIENT_CFLAG) {
+            Some(b'c')
+        } else if entry.flags.intersects(cmd_flag::CMD_CLIENT_TFLAG) {
+            Some(b't')
+        } else {
+            None
+        };
+        let tc = if let Some(flag) = flag {
+            let value = cmd
+                .args
+                .flag_values(flag)
+                .last()
+                .and_then(args_value::as_bytes);
+            let tc = cmd_find_client(Some(id), value, quiet);
+            if tc.is_none() && quiet == 0 {
+                retval = cmd_retval::CMD_RETURN_ERROR;
+                break 'out;
+            }
+            tc
+        } else {
+            cmd_find_client(Some(id), None, 1)
+        };
+
+        // The item has the states before the exec runs (a failed source leaves the target as it
+        // was made, an empty state).
+        let mut source = cmd_find_state::EMPTY;
+        let mut target = cmd_find_state::EMPTY;
+        retval = cmdq_find_flag(id, cmd, tc, &mut source, &entry.source);
+        if retval != cmd_retval::CMD_RETURN_ERROR {
+            retval = cmdq_find_flag(id, cmd, tc, &mut target, &entry.target);
+        }
+        with_item_mut(id, |item| {
+            item.target_client = tc;
+            item.source = source;
+            item.target = target;
+        });
+        if retval == cmd_retval::CMD_RETURN_ERROR {
+            break 'out;
+        }
+
+        // log_debug_!("entry_name: {}", PercentS((*entry).name));
+
+        retval = match entry.exec {
+            // SAFETY: the pointer of the command is the one of a command that the list holds (the
+            // list is held until the end of this function), and the pointer of the item is the one
+            // of an item that is in the table.
+            CmdExec::Raw(exec) => unsafe {
+                exec(std::ptr::from_ref(cmd).cast_mut(), cmdq_item_ptr(id))
+            },
+            CmdExec::Safe(exec) => exec(cmd, id),
+        };
+        if retval == cmd_retval::CMD_RETURN_ERROR {
+            break 'out;
+        }
+
+        if entry.flags.intersects(cmd_flag::CMD_AFTERHOOK) {
+            let Some(fs) = cmdq_hook_state(id, client) else {
+                break 'out;
+            };
+            cmdq_insert_hook_id(id, Some(&fs), format_args!("after-{}", entry.name));
+        }
+    }
+
+    if client != saved {
+        with_item_mut(id, |item| item.client = saved);
+    }
+    if retval == cmd_retval::CMD_RETURN_ERROR {
+        let fs = cmdq_hook_state(id, saved);
+        cmdq_insert_hook_id(id, fs.as_ref(), format_args!("command-error"));
+        cmdq_guard_id(id, c"error", control);
+    } else {
+        cmdq_guard_id(id, c"end", control);
+    }
+    retval
 }
 
 /// Make an item in the slab that is not in a queue yet. The caller sets its state, command and
@@ -1106,8 +1179,7 @@ pub fn cmdq_next_in(queue: Option<ClientId>) -> u32 {
 
             let retval = match type_ {
                 cmdq_type::CMDQ_COMMAND => {
-                    // SAFETY: the item is in the slab, so its pointer is valid.
-                    let retval = unsafe { cmdq_fire_command(cmdq_item_ptr(item)) };
+                    let retval = cmdq_fire_command(item);
 
                     if retval == cmd_retval::CMD_RETURN_ERROR {
                         cmdq_remove_group_id(item);
@@ -1161,14 +1233,34 @@ pub fn cmdq_running_in(queue: Option<ClientId>) -> Option<CmdqItemId> {
     (!waiting).then_some(item)
 }
 
+/// Write a guard line for an item (adapter for the callers that hold an item pointer).
+///
+/// # Safety
+/// `item` is an item in the table, and `guard` is a C string.
 pub unsafe fn cmdq_guard(item: *mut cmdq_item, guard: *const u8, flags: bool) {
-    unsafe {
-        let c = cmdq_get_client(item);
-        let t = (*item).time;
-        let number = (*item).number;
+    // SAFETY: as the caller says.
+    unsafe { cmdq_guard_id(cmdq_item_id_of(item), CStr::from_ptr(guard.cast()), flags) }
+}
 
-        if !c.is_null() && (*c).flags.intersects(client_flag::CONTROL) {
-            control_write_guard(c, guard, t, number, flags as i32);
+/// Write a guard line (`begin`, `end` or `error`) for an item to its client, if the client is a
+/// control client. `flags` is the flag of the line (the control state of the item).
+pub fn cmdq_guard_id(item: CmdqItemId, guard: &CStr, flags: bool) {
+    let Some((Some(c), time, number)) =
+        with_item(item, |item| (item.client, item.time, item.number))
+    else {
+        return;
+    };
+    if client_flags_of(c).intersects(client_flag::CONTROL) {
+        // SAFETY: the client has the control flag, so it has an entry, and the entry lives until
+        // the client is freed. `guard` is a C string.
+        unsafe {
+            control_write_guard(
+                client_ptr_any(c),
+                guard.as_ptr().cast(),
+                time,
+                number,
+                flags as i32,
+            );
         }
     }
 }

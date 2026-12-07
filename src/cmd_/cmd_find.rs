@@ -359,9 +359,8 @@ impl cmd_find_state {
         }
 
         let c = cmd_find_client(None, Some(session), 1);
-        // SAFETY: the client is valid if it is not null.
-        if let Some(s) = (!c.is_null())
-            .then(|| unsafe { client_session_id(&*c) })
+        if let Some(s) = c
+            .and_then(|c| with_state(|st| st.clients.with_any(c, client_session_id)))
             .flatten()
         {
             self.s = Some(s);
@@ -725,7 +724,7 @@ impl std::fmt::Display for SessionName {
 
 impl cmd_find_state {
     /// The state of no target with these flags (no index).
-    fn cleared(flags: cmd_find_flags) -> Self {
+    pub fn cleared(flags: cmd_find_flags) -> Self {
         Self {
             flags,
             idx: -1,
@@ -942,6 +941,15 @@ impl cmd_find_state {
             }
         }
         Self::from_nothing(flags)
+    }
+
+    /// The state of a client by ID (no client, or a client that is gone, is the state of
+    /// nothing).
+    pub fn from_client_id(c: Option<ClientId>, flags: cmd_find_flags) -> Option<Self> {
+        let c = c.map_or(null_mut(), client_ptr_any);
+        // SAFETY: `c` is null or the pointer of a client entry. The entry lives until the client
+        // is freed, and nothing in `from_client` frees a client.
+        unsafe { Self::from_client(c, flags) }
     }
 }
 
@@ -1506,7 +1514,7 @@ pub unsafe fn cmd_find_target(
 
 /// The client of a command that has no target: the client of the item if it has a session, else
 /// the best client. No item (or an item that is gone) is the same as an item with no client.
-pub fn cmd_find_current_client(item: Option<CmdqItemId>, quiet: i32) -> *mut client {
+pub fn cmd_find_current_client(item: Option<CmdqItemId>, quiet: i32) -> Option<ClientId> {
     let __func__ = "cmd_find_current_client";
     let item = item.map_or(null_mut(), cmdq_item_ptr);
     // SAFETY: an item that is not null is in the table, so its pointer and the pointers that it
@@ -1518,7 +1526,7 @@ pub fn cmd_find_current_client(item: Option<CmdqItemId>, quiet: i32) -> *mut cli
             c = cmdq_get_client(item);
         }
         if !c.is_null() && client_session_id(&*c).is_some() {
-            return c;
+            return Some(client_id_of(c));
         }
 
         let inside = if c.is_null() {
@@ -1538,11 +1546,14 @@ pub fn cmd_find_current_client(item: Option<CmdqItemId>, quiet: i32) -> *mut cli
             cmd_find_best_session(None, cmd_find_flags::CMD_FIND_QUIET)
                 .and_then(|s| cmd_find_best_client_id(Some(s)))
         };
-        let found = found.map_or(null_mut(), client_ptr_any);
-        if found.is_null() && !item.is_null() && quiet == 0 {
+        if found.is_none() && !item.is_null() && quiet == 0 {
             cmdq_error!(item, "no current client");
         }
-        log_debug!("{}: no target, return {:p}", __func__, found);
+        log_debug!(
+            "{}: no target, return {:p}",
+            __func__,
+            found.map_or(null_mut(), client_ptr_any)
+        );
         found
     }
 }
@@ -1583,7 +1594,11 @@ fn cmd_find_client_matches(c: &client, target: &[u8]) -> bool {
 
 /// Find the client that a command names (`None` is the current client). No item, or an item
 /// that is gone, gets no error text.
-pub fn cmd_find_client(item: Option<CmdqItemId>, target: Option<&[u8]>, quiet: i32) -> *mut client {
+pub fn cmd_find_client(
+    item: Option<CmdqItemId>,
+    target: Option<&[u8]>,
+    quiet: i32,
+) -> Option<ClientId> {
     let __func__ = "cmd_find_client";
     // SAFETY: an item that is not null is in the table, so its pointer is valid; the pointers
     // that the client table gives are valid.
@@ -1601,15 +1616,12 @@ pub fn cmd_find_client(item: Option<CmdqItemId>, target: Option<&[u8]>, quiet: i
         let copy = target.strip_suffix(b":").unwrap_or(target);
 
         // Check name and path of each client.
-        let c: *mut client = all_client_ids()
-            .find(|&c| {
-                with_state(|st| st.clients.with(c, |c| cmd_find_client_matches(c, copy)))
-                    == Some(true)
-            })
-            .map_or(null_mut(), client_ptr_any);
+        let c = all_client_ids().find(|&c| {
+            with_state(|st| st.clients.with(c, |c| cmd_find_client_matches(c, copy))) == Some(true)
+        });
 
         let item = item.map_or(null_mut(), cmdq_item_ptr);
-        if c.is_null() && quiet == 0 && !item.is_null() {
+        if c.is_none() && quiet == 0 && !item.is_null() {
             cmd_find_cant_find(item, "client", copy);
         }
 
@@ -1617,7 +1629,7 @@ pub fn cmd_find_client(item: Option<CmdqItemId>, target: Option<&[u8]>, quiet: i
             "{}: target {}, return {:p}",
             __func__,
             String::from_utf8_lossy(target),
-            c
+            c.map_or(null_mut(), client_ptr_any)
         );
         c
     }
