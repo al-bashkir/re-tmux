@@ -1011,73 +1011,120 @@ pub fn options_parse(name: &str) -> Option<(String, Option<String>)> {
     Some((name[..cp].to_string(), Some(key)))
 }
 
-/// Get the option of a name with a key. The key is None if the name has none, or if there is no
-/// option.
+/// Get the option of a name with a key, in these options only if `only` is set, else also in the
+/// parents. Give the entry and the key, which is None if the name has none. None if the name is
+/// not valid or there is no option.
+pub fn options_find_with_key(
+    oo: &mut options,
+    s: &str,
+    only: bool,
+) -> Option<(NonNull<options_entry>, Option<String>)> {
+    let (name, key) = options_parse(s)?;
+    let o = if only {
+        let raw: *mut options = oo;
+        // SAFETY: `raw` comes from a reference, so it is valid.
+        unsafe { options_get_only(raw, &name) }
+    } else {
+        options_get(oo, &name)
+    };
+    NonNull::new(o).map(|o| (o, key))
+}
+
+/// Get the option of a name with a key (adapter for the formats and the modes; see
+/// `options_find_with_key`). The key is None if the name has none, or if there is no option.
+///
+/// # Safety
+/// `oo` points to valid options.
 pub unsafe fn options_parse_get(
     oo: *mut options,
     s: &str,
     array_key: &mut Option<String>,
     only: i32,
 ) -> *mut options_entry {
-    unsafe {
-        *array_key = None;
-        let Some((name, key)) = options_parse(s) else {
-            return null_mut();
-        };
-
-        let o = if only != 0 {
-            options_get_only(oo, &name)
-        } else {
-            options_get(&mut *oo, &name)
-        };
-        if !o.is_null() {
-            *array_key = key;
-        }
-        o
-    }
+    // SAFETY: the caller gives valid options.
+    let found = options_find_with_key(unsafe { &mut *oo }, s, only != 0);
+    let (o, key) = match found {
+        Some((o, key)) => (o.as_ptr(), key),
+        None => (null_mut(), None),
+    };
+    *array_key = key;
+    o
 }
 
+/// Why a name is not the name of an option.
+#[derive(Debug, Eq, PartialEq)]
+pub enum OptionsMatchError {
+    /// The name is empty, or its brackets or its key are not valid.
+    Invalid,
+    /// No option has this name or starts with it.
+    Unknown,
+    /// More than one option starts with the name.
+    Ambiguous,
+}
+
+/// Find the option that a name stands for: a user option (it starts with `@`), the exact name of
+/// an option or its other name, or the start of the name of one option. Give the name of the
+/// option and the key, which is None if the name has none.
+pub fn options_match_name(s: &str) -> Result<(String, Option<String>), OptionsMatchError> {
+    let (parsed, key) = options_parse(s).ok_or(OptionsMatchError::Invalid)?;
+
+    if parsed.starts_with('@') {
+        return Ok((parsed, key));
+    }
+
+    let name = options_map_name(&parsed).unwrap_or(&parsed);
+
+    let mut found: Option<&options_table_entry> = None;
+    for oe in &OPTIONS_TABLE {
+        if oe.name == name {
+            found = Some(oe);
+            break;
+        }
+        if oe.name.starts_with(name) {
+            if found.is_some() {
+                return Err(OptionsMatchError::Ambiguous);
+            }
+            found = Some(oe);
+        }
+    }
+
+    found
+        .map(|oe| (oe.name.to_string(), key))
+        .ok_or(OptionsMatchError::Unknown)
+}
+
+/// Find the option that a name stands for (adapter for the commands and the modes; see
+/// `options_match_name`). `ambiguous` is set to 1 for an ambiguous name and to 0 for an unknown
+/// one and for a user option, and it stays as it is for a name that is not valid.
+///
+/// # Safety
+/// `ambiguous` points to an int.
 pub unsafe fn options_match(
     s: &str,
     array_key: &mut Option<String>,
     ambiguous: *mut i32,
 ) -> Option<String> {
-    unsafe {
-        *array_key = None;
-        let (parsed, key) = options_parse(s)?;
-
-        if parsed.starts_with('@') {
-            *array_key = key;
-            *ambiguous = 0;
-            return Some(parsed);
-        }
-
-        let name = options_map_name(&parsed).unwrap_or(&parsed);
-
-        let mut found: *const options_table_entry = null();
-
-        for oe in &OPTIONS_TABLE {
-            if oe.name == name {
-                found = oe;
-                break;
-            }
-            if oe.name.starts_with(name) {
-                if !found.is_null() {
-                    *ambiguous = 1;
-                    return None;
-                }
-                found = oe;
-            }
-        }
-
-        if found.is_null() {
-            *ambiguous = 0;
+    *array_key = None;
+    let (name, key) = match options_match_name(s) {
+        Ok(found) => found,
+        Err(OptionsMatchError::Invalid) => return None,
+        Err(OptionsMatchError::Unknown) => {
+            // SAFETY: the caller gives an int.
+            unsafe { *ambiguous = 0 };
             return None;
         }
-
-        *array_key = key;
-        Some((*found).name.to_string())
+        Err(OptionsMatchError::Ambiguous) => {
+            // SAFETY: as above.
+            unsafe { *ambiguous = 1 };
+            return None;
+        }
+    };
+    if name.starts_with('@') {
+        // SAFETY: as above.
+        unsafe { *ambiguous = 0 };
     }
+    *array_key = key;
+    Some(name)
 }
 
 /// The string option `name` (adapter for old callers; see `options::string`).
@@ -1406,6 +1453,200 @@ pub unsafe fn options_set_command(
     }
 }
 
+/// The flags of a command that say which options it works on.
+pub struct OptionsScopeFlags {
+    /// The text of -t, or none if the command has no -t.
+    pub target: Option<Vec<u8>>,
+    /// -g: the global options.
+    pub global: bool,
+    /// -p: the options of a pane.
+    pub pane: bool,
+    /// -w: the options of a window.
+    pub window: bool,
+    /// -s: the server options.
+    pub server: bool,
+}
+
+impl OptionsScopeFlags {
+    /// The flags of the arguments of a command (adapter for the commands).
+    ///
+    /// # Safety
+    /// `args` points to valid arguments.
+    pub unsafe fn from_args(args: *mut args) -> Self {
+        // SAFETY: the caller gives valid arguments.
+        unsafe {
+            Self {
+                target: cstr_bytes(args_get_(args, 't')).map(<[u8]>::to_vec),
+                global: args_has(args, 'g'),
+                pane: args_has(args, 'p'),
+                window: args_has(args, 'w'),
+                server: args_has(args, 's'),
+            }
+        }
+    }
+}
+
+/// The text for a session, window or pane that a command needs and does not have: the target
+/// is not found, or there is no current one.
+fn options_scope_missing(what: &str, target: Option<&[u8]>) -> Vec<u8> {
+    match target {
+        Some(target) => format!("no such {what}: {}", _b(target)).into_bytes(),
+        None => format!("no current {what}").into_bytes(),
+    }
+}
+
+/// The options of the global server options.
+fn options_global_server() -> *mut options {
+    // SAFETY: the global options are set once at the start of the process and read in the server
+    // thread only.
+    unsafe { GLOBAL_OPTIONS }
+}
+
+/// The options of the global session options.
+fn options_global_session() -> *mut options {
+    // SAFETY: as for `options_global_server`.
+    unsafe { GLOBAL_S_OPTIONS }
+}
+
+/// The options of the global window options.
+fn options_global_window() -> *mut options {
+    // SAFETY: as for `options_global_server`.
+    unsafe { GLOBAL_W_OPTIONS }
+}
+
+/// The options of the session of a find state, or none if it has none.
+fn options_of_state_session(fs: &cmd_find_state) -> Option<*mut options> {
+    let s = fs.s?;
+    with_state(|st| st.sessions.with_any(s, session::options_ptr))
+}
+
+/// The options of the window of the winlink of a find state, or none if it has none.
+fn options_of_state_window(fs: &cmd_find_state) -> Option<*mut options> {
+    let w = winlink_window(fs.wl?)?;
+    with_state(|st| st.windows.with_any(w, window::options_ptr))
+}
+
+/// The options of the pane of a find state, or none if it has none.
+fn options_of_state_pane(fs: &cmd_find_state) -> Option<*mut options> {
+    let wp = fs.wp?;
+    with_state(|st| st.panes.with_any(wp, window_pane::options_ptr))
+}
+
+/// The scope and the options of a window option, or the error text.
+fn options_scope_of_window(
+    flags: &OptionsScopeFlags,
+    fs: &cmd_find_state,
+) -> Result<(i32, *mut options), Vec<u8>> {
+    if flags.global {
+        return Ok((OPTIONS_TABLE_WINDOW, options_global_window()));
+    }
+    match options_of_state_window(fs) {
+        Some(oo) => Ok((OPTIONS_TABLE_WINDOW, oo)),
+        None => Err(options_scope_missing("window", flags.target.as_deref())),
+    }
+}
+
+/// The scope and the options for an option of a name: where a command sets or shows it. A user
+/// option goes by the flags (see `options_scope_from_flags_state`). The error is the text of
+/// the cause.
+pub fn options_scope_from_name_state(
+    flags: &OptionsScopeFlags,
+    window: bool,
+    name: &str,
+    fs: &cmd_find_state,
+) -> Result<(i32, *mut options), Vec<u8>> {
+    if name.starts_with('@') {
+        return options_scope_from_flags_state(flags, window, fs);
+    }
+
+    let Some(oe) = OPTIONS_TABLE.iter().find(|oe| oe.name == name) else {
+        return Err(format!("unknown option: {name}").into_bytes());
+    };
+
+    const OPTIONS_TABLE_WINDOW_AND_PANE: i32 = OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE;
+    match oe.scope {
+        OPTIONS_TABLE_SERVER => Ok((OPTIONS_TABLE_SERVER, options_global_server())),
+        OPTIONS_TABLE_SESSION => {
+            if flags.global {
+                return Ok((OPTIONS_TABLE_SESSION, options_global_session()));
+            }
+            match options_of_state_session(fs) {
+                Some(oo) => Ok((OPTIONS_TABLE_SESSION, oo)),
+                None => Err(options_scope_missing("session", flags.target.as_deref())),
+            }
+        }
+        OPTIONS_TABLE_WINDOW_AND_PANE if flags.pane => match options_of_state_pane(fs) {
+            Some(oo) => Ok((OPTIONS_TABLE_PANE, oo)),
+            None => Err(options_scope_missing("pane", flags.target.as_deref())),
+        },
+        // A window and pane option without -p is a window option.
+        OPTIONS_TABLE_WINDOW_AND_PANE | OPTIONS_TABLE_WINDOW => options_scope_of_window(flags, fs),
+        // The scope of an option in the table is always one of the above.
+        _ => Err(Vec::new()),
+    }
+}
+
+/// The scope and the options for the flags of a command: -s, -p, -w (or `window`, for the
+/// commands of window options) and -g, and else the session. The error is the text of the cause.
+pub fn options_scope_from_flags_state(
+    flags: &OptionsScopeFlags,
+    window: bool,
+    fs: &cmd_find_state,
+) -> Result<(i32, *mut options), Vec<u8>> {
+    if flags.server {
+        return Ok((OPTIONS_TABLE_SERVER, options_global_server()));
+    }
+
+    if flags.pane {
+        match options_of_state_pane(fs) {
+            Some(oo) => Ok((OPTIONS_TABLE_PANE, oo)),
+            None => Err(options_scope_missing("pane", flags.target.as_deref())),
+        }
+    } else if window || flags.window {
+        options_scope_of_window(flags, fs)
+    } else if flags.global {
+        Ok((OPTIONS_TABLE_SESSION, options_global_session()))
+    } else {
+        match options_of_state_session(fs) {
+            Some(oo) => Ok((OPTIONS_TABLE_SESSION, oo)),
+            None => Err(options_scope_missing("session", flags.target.as_deref())),
+        }
+    }
+}
+
+/// Give the result of a scope function to a caller with out-parameters: the options go to `oo`
+/// and the scope is the result, or the cause goes to `cause` as a new C string and the result is
+/// `OPTIONS_TABLE_NONE` (adapter for the commands).
+///
+/// # Safety
+/// `oo` and `cause` point to a pointer each.
+unsafe fn options_scope_to_out(
+    result: Result<(i32, *mut options), Vec<u8>>,
+    oo: *mut *mut options,
+    cause: *mut *mut u8,
+) -> i32 {
+    // SAFETY: the caller gives valid places.
+    unsafe {
+        match result {
+            Ok((scope, options)) => {
+                *oo = options;
+                scope
+            }
+            Err(text) => {
+                if !text.is_empty() {
+                    *cause = xstrdup_bytes(&text).as_ptr();
+                }
+                OPTIONS_TABLE_NONE
+            }
+        }
+    }
+}
+
+/// The scope and the options for an option of a name (adapter for set-option and show-options; see
+/// `options_scope_from_name_state`).
+///
+/// # Safety
+/// `args` and `fs` are valid, and `oo` and `cause` point to a pointer each.
 pub unsafe fn options_scope_from_name(
     args: *mut args,
     window: i32,
@@ -1414,85 +1655,19 @@ pub unsafe fn options_scope_from_name(
     oo: *mut *mut options,
     cause: *mut *mut u8,
 ) -> i32 {
+    // SAFETY: the caller gives valid arguments, state and places.
     unsafe {
-        let s = (*fs).s_ptr();
-        let wl = (*fs).wl_ptr();
-        let wp = (*fs).wp_ptr();
-        let target = args_get_(args, 't');
-        let mut scope = OPTIONS_TABLE_NONE;
-
-        if name.starts_with('@') {
-            return options_scope_from_flags(args, window, fs, oo, cause);
-        }
-
-        let Some(oe) = OPTIONS_TABLE.iter().find(|oe| oe.name == name) else {
-            *cause = format_nul!("unknown option: {name}");
-            return OPTIONS_TABLE_NONE;
-        };
-
-        const OPTIONS_TABLE_WINDOW_AND_PANE: i32 = OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE;
-        match oe.scope {
-            OPTIONS_TABLE_SERVER => {
-                *oo = GLOBAL_OPTIONS;
-                scope = OPTIONS_TABLE_SERVER;
-            }
-            OPTIONS_TABLE_SESSION => {
-                if args_has(args, 'g') {
-                    *oo = GLOBAL_S_OPTIONS;
-                    scope = OPTIONS_TABLE_SESSION;
-                } else if s.is_null() && !target.is_null() {
-                    *cause = format_nul!("no such session: {}", _s(target));
-                } else if s.is_null() {
-                    *cause = format_nul!("no current session");
-                } else {
-                    *oo = (*s).options_ptr();
-                    scope = OPTIONS_TABLE_SESSION;
-                }
-            }
-            OPTIONS_TABLE_WINDOW_AND_PANE => {
-                if args_has(args, 'p') {
-                    if wp.is_null() && !target.is_null() {
-                        *cause = format_nul!("no such pane: {}", _s(target));
-                    } else if wp.is_null() {
-                        *cause = format_nul!("no current pane");
-                    } else {
-                        *oo = (*wp).options_ptr();
-                        scope = OPTIONS_TABLE_PANE;
-                    }
-                } else {
-                    // FALLTHROUGH same as OPTIONS_TABLE_WINDOW case
-                    if args_has(args, 'g') {
-                        *oo = GLOBAL_W_OPTIONS;
-                        scope = OPTIONS_TABLE_WINDOW;
-                    } else if wl.is_null() && !target.is_null() {
-                        *cause = format_nul!("no such window: {}", _s(target));
-                    } else if wl.is_null() {
-                        *cause = format_nul!("no current window");
-                    } else {
-                        *oo = (*(*wl).window).options_ptr();
-                        scope = OPTIONS_TABLE_WINDOW;
-                    }
-                }
-            }
-            OPTIONS_TABLE_WINDOW => {
-                if args_has(args, 'g') {
-                    *oo = GLOBAL_W_OPTIONS;
-                    scope = OPTIONS_TABLE_WINDOW;
-                } else if wl.is_null() && !target.is_null() {
-                    *cause = format_nul!("no such window: {}", _s(target));
-                } else if wl.is_null() {
-                    *cause = format_nul!("no current window");
-                } else {
-                    *oo = (*(*wl).window).options_ptr();
-                    scope = OPTIONS_TABLE_WINDOW;
-                }
-            }
-            _ => {}
-        }
-        scope
+        let flags = OptionsScopeFlags::from_args(args);
+        let result = options_scope_from_name_state(&flags, window != 0, name, &*fs);
+        options_scope_to_out(result, oo, cause)
     }
 }
 
+/// The scope and the options for the flags of a command (adapter for show-options; see
+/// `options_scope_from_flags_state`).
+///
+/// # Safety
+/// `args` and `fs` are valid, and `oo` and `cause` point to a pointer each.
 pub unsafe fn options_scope_from_flags(
     args: *mut args,
     window: i32,
@@ -1500,59 +1675,11 @@ pub unsafe fn options_scope_from_flags(
     oo: *mut *mut options,
     cause: *mut *mut u8,
 ) -> i32 {
+    // SAFETY: the caller gives valid arguments, state and places.
     unsafe {
-        let s = (*fs).s_ptr();
-        let wl = (*fs).wl_ptr();
-        let wp = (*fs).wp_ptr();
-        let target = args_get_(args, 't');
-
-        if args_has(args, 's') {
-            *oo = GLOBAL_OPTIONS;
-            return OPTIONS_TABLE_SERVER;
-        }
-
-        if args_has(args, 'p') {
-            if wp.is_null() {
-                if !target.is_null() {
-                    *cause = format_nul!("no such pane: {}", _s(target));
-                } else {
-                    *cause = format_nul!("no current pane");
-                }
-                return OPTIONS_TABLE_NONE;
-            }
-            *oo = (*wp).options_ptr();
-            OPTIONS_TABLE_PANE
-        } else if window != 0 || args_has(args, 'w') {
-            if args_has(args, 'g') {
-                *oo = GLOBAL_W_OPTIONS;
-                return OPTIONS_TABLE_WINDOW;
-            }
-            if wl.is_null() {
-                if !target.is_null() {
-                    *cause = format_nul!("no such window: {}", _s(target));
-                } else {
-                    *cause = format_nul!("no current window");
-                }
-                return OPTIONS_TABLE_NONE;
-            }
-            *oo = (*(*wl).window).options_ptr();
-            OPTIONS_TABLE_WINDOW
-        } else {
-            if args_has(args, 'g') {
-                *oo = GLOBAL_S_OPTIONS;
-                return OPTIONS_TABLE_SESSION;
-            }
-            if s.is_null() {
-                if !target.is_null() {
-                    *cause = format_nul!("no such session: {}", _s(target));
-                } else {
-                    *cause = format_nul!("no current session");
-                }
-                return OPTIONS_TABLE_NONE;
-            }
-            *oo = (*s).options_ptr();
-            OPTIONS_TABLE_SESSION
-        }
+        let flags = OptionsScopeFlags::from_args(args);
+        let result = options_scope_from_flags_state(&flags, window != 0, &*fs);
+        options_scope_to_out(result, oo, cause)
     }
 }
 
@@ -2368,5 +2495,159 @@ mod tests {
         assert_eq!(OptionsValue::string(b"7").number(), 0);
         assert_eq!(OptionsValue::Number(-7).number(), -7);
         assert!(OptionsValue::command(null_mut()).cmdlist().is_null());
+    }
+
+    #[test]
+    fn a_name_matches_an_option_by_its_start() {
+        let found = |s: &str| options_match_name(s);
+        let name = |name: &str, key: Option<&str>| Ok((name.to_string(), key.map(String::from)));
+        // The whole name, the start of one name, and the key of an item.
+        assert_eq!(found("status"), name("status", None));
+        assert_eq!(found("history-l"), name("history-limit", None));
+        assert_eq!(found("status-form[03]"), name("status-format", Some("3")));
+        // An exact name wins over the start of another name.
+        assert_eq!(found("status-left"), name("status-left", None));
+        // A user option is any name with @, and keeps its key.
+        assert_eq!(found("@x"), name("@x", None));
+        assert_eq!(found("@x[1]"), name("@x", Some("1")));
+        assert_eq!(found("hist"), Err(OptionsMatchError::Ambiguous));
+        assert_eq!(found("nonsense"), Err(OptionsMatchError::Unknown));
+        assert_eq!(found("ambiguous"), Err(OptionsMatchError::Unknown));
+        // A name that does not parse.
+        assert_eq!(found(""), Err(OptionsMatchError::Invalid));
+        assert_eq!(found("status-format[]"), Err(OptionsMatchError::Invalid));
+        assert_eq!(found("status-format[0"), Err(OptionsMatchError::Invalid));
+    }
+
+    #[test]
+    fn the_match_adapter_sets_ambiguous_as_the_old_function_did() {
+        let mut key = Some("old".to_string());
+        let mut ambiguous = 7;
+        let mut run = |s: &str, ambiguous: &mut i32| {
+            // SAFETY: `ambiguous` is an int.
+            unsafe { options_match(s, &mut key, ambiguous) }
+        };
+        assert_eq!(run("hist", &mut ambiguous).as_deref(), None);
+        assert_eq!(ambiguous, 1);
+        assert_eq!(run("nonsense", &mut ambiguous).as_deref(), None);
+        assert_eq!(ambiguous, 0);
+        // A name that does not parse leaves it as it is.
+        ambiguous = 7;
+        assert_eq!(run("status-format[", &mut ambiguous).as_deref(), None);
+        assert_eq!(ambiguous, 7);
+        assert_eq!(run("@x", &mut ambiguous).as_deref(), Some("@x"));
+        assert_eq!(ambiguous, 0);
+        ambiguous = 7;
+        assert_eq!(
+            run("history-l", &mut ambiguous).as_deref(),
+            Some("history-limit")
+        );
+        assert_eq!(ambiguous, 7);
+        assert_eq!(key, None);
+    }
+
+    #[test]
+    fn the_scope_of_a_name_follows_the_flags_and_the_state() {
+        let flags = |global, pane, window, server, target: Option<&str>| OptionsScopeFlags {
+            target: target.map(|t| t.as_bytes().to_vec()),
+            global,
+            pane,
+            window,
+            server,
+        };
+        let none = cmd_find_state::EMPTY;
+        let text = |r: Result<(i32, *mut options), Vec<u8>>| r.map(|(scope, _)| scope);
+        let err = |text: &str| Err(text.as_bytes().to_vec());
+        // No session, window or pane: "no current X", or "no such X" with a target.
+        let f = flags(false, false, false, false, None);
+        assert_eq!(
+            text(options_scope_from_name_state(&f, false, "status", &none)),
+            err("no current session")
+        );
+        assert_eq!(
+            text(options_scope_from_name_state(
+                &f,
+                false,
+                "monitor-activity",
+                &none
+            )),
+            err("no current window")
+        );
+        let f = flags(false, true, false, false, Some("x:1.2"));
+        assert_eq!(
+            text(options_scope_from_name_state(
+                &f,
+                false,
+                "window-style",
+                &none
+            )),
+            err("no such pane: x:1.2")
+        );
+        assert_eq!(
+            text(options_scope_from_flags_state(&f, false, &none)),
+            err("no such pane: x:1.2")
+        );
+        let f = flags(false, false, true, false, Some("x"));
+        assert_eq!(
+            text(options_scope_from_flags_state(&f, false, &none)),
+            err("no such window: x")
+        );
+        let f = flags(false, false, false, false, Some("x"));
+        assert_eq!(
+            text(options_scope_from_flags_state(&f, true, &none)),
+            err("no such window: x")
+        );
+        assert_eq!(
+            text(options_scope_from_flags_state(&f, false, &none)),
+            err("no such session: x")
+        );
+        assert_eq!(
+            text(options_scope_from_name_state(&f, false, "nonsense", &none)),
+            err("unknown option: nonsense")
+        );
+        // The target text is as the bytes are, up to the first NUL.
+        let f = flags(false, false, false, false, Some("x\0y"));
+        assert_eq!(
+            text(options_scope_from_flags_state(&f, false, &none)),
+            err("no such session: x")
+        );
+        // The global options need no state; -s needs none either.
+        let f = flags(true, false, false, false, None);
+        assert_eq!(
+            text(options_scope_from_name_state(&f, false, "status", &none)),
+            Ok(OPTIONS_TABLE_SESSION)
+        );
+        assert_eq!(
+            text(options_scope_from_name_state(
+                &f,
+                false,
+                "monitor-activity",
+                &none
+            )),
+            Ok(OPTIONS_TABLE_WINDOW)
+        );
+        assert_eq!(
+            text(options_scope_from_flags_state(&f, true, &none)),
+            Ok(OPTIONS_TABLE_WINDOW)
+        );
+        assert_eq!(
+            text(options_scope_from_flags_state(&f, false, &none)),
+            Ok(OPTIONS_TABLE_SESSION)
+        );
+        // A server option has the server scope, whatever the flags say.
+        let f = flags(false, false, false, true, None);
+        assert_eq!(
+            text(options_scope_from_flags_state(&f, false, &none)),
+            Ok(OPTIONS_TABLE_SERVER)
+        );
+        assert_eq!(
+            text(options_scope_from_name_state(
+                &f,
+                false,
+                "exit-empty",
+                &none
+            )),
+            Ok(OPTIONS_TABLE_SERVER)
+        );
     }
 }
