@@ -128,17 +128,16 @@ impl LayoutTree {
             .map_or(std::ptr::null_mut(), |i| self.cells[i].1.as_ptr())
     }
 
-    /// Does a tiled leaf lie below this cell of the tree? One lookup for the whole walk: the
-    /// cells below are reached by the mirror pointers.
+    /// Does a tiled leaf lie below this cell of the tree? The walk finds each cell below by its
+    /// ID: an item of a list can name a cell that `free_cell` freed, so its mirror pointer is not
+    /// read here.
     fn cell_has_tiled_child(&self, lc: &layout_cell) -> bool {
         if lc.type_ == layout_type::LAYOUT_WINDOWPANE {
             return false;
         }
         lc.cells.iter().any(|item| {
-            // SAFETY: `lc` is a cell of this tree, so the items of its list point to cells that
-            // the tree owns (`check` tests this), and `&self` keeps them alive.
-            let child = unsafe { item.ptr.as_ref() };
-            child.is_tiled() || self.cell_has_tiled_child(child)
+            self.get(item.id)
+                .is_some_and(|child| child.is_tiled() || self.cell_has_tiled_child(child))
         })
     }
 
@@ -695,6 +694,20 @@ mod tests {
             assert!(t.get(k).unwrap().parent_ptr.is_null());
         }
         assert!(t.get(root).is_none() && t.get(node).is_none());
+    }
+
+    #[test]
+    fn a_freed_cell_in_the_list_of_a_node_is_not_a_tiled_child() {
+        let (mut t, root, kids) = row();
+        assert!(t.has_tiled_child(root));
+        // free_cell leaves a freed cell in the list of its parent, as C does, until the caller
+        // takes it out. The walk below the node must not read it.
+        for k in kids {
+            t.free_cell(k, false, &mut Vec::new());
+        }
+        assert_eq!(ids(&t, root), kids);
+        assert!(!t.has_tiled_child(root));
+        assert!(!t.takes_part(root));
     }
 
     #[test]
