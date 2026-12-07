@@ -1656,24 +1656,29 @@ pub unsafe fn window_zoom(wp: *mut window_pane) -> i32 {
         (*w).layout.set_saved_root(root);
         layout_init(window_id_of(w), pane_id_of(wp));
         for wp1 in window_panes(w).map(NonNull::as_ptr) {
-            let lc = pane_saved_cell(wp1);
+            let saved = (*wp1)
+                .saved_layout_cell
+                .and_then(|id| (*w).layout.get(id))
+                .filter(|lc| lc.flags & LAYOUT_CELL_FLOATING != 0)
+                .map(|lc| lc.g);
+            let Some(lg) = saved else {
+                continue;
+            };
             if wp1 == wp
                 || !(*wp1)
                     .flags
                     .intersects(window_pane_flags::PANE_FLOATOVERZOOM)
-                || lc.is_null()
-                || (*lc).flags & LAYOUT_CELL_FLOATING == 0
             {
                 continue;
             }
-            let lg = (*lc).g;
             if let Some(lc) = layout_floating_pane(window_id_of(w), Some(pane_id_of(wp)), lg) {
                 layout_assign_pane(lc, pane_id_of(wp1), false);
             }
         }
         // A floating zoom target is now tiled, so put it behind the floats.
-        let slc = pane_saved_cell(wp);
-        if !slc.is_null() && (*slc).flags & LAYOUT_CELL_FLOATING != 0 {
+        if pane_cell_flags(wp, (*wp).saved_layout_cell)
+            .is_some_and(|f| f & LAYOUT_CELL_FLOATING != 0)
+        {
             window_pane_list_insert(w, PaneList::ZIndex, wp, PaneListPos::Tail);
         }
         (*w).flags |= window_flag::ZOOMED;
@@ -1706,13 +1711,18 @@ pub unsafe fn window_unzoom(w: *mut window, notify: i32) -> i32 {
             if (*wp).flags.intersects(window_pane_flags::PANE_ZOOMED) {
                 continue;
             }
-            let slc = pane_saved_cell(wp);
-            let lc = pane_cell(wp);
-            if slc.is_null() || lc.is_null() {
+            // The saved cell takes the geometry that the pane has now.
+            let (Some(slc), Some(lc)) = ((*wp).saved_layout_cell, (*wp).layout_cell) else {
                 continue;
+            };
+            let tree = &mut (*w).layout;
+            let Some((g, fg)) = tree.get(lc).map(|c| (c.g, c.fg)) else {
+                continue;
+            };
+            if let Some(saved) = tree.get_mut(slc) {
+                saved.g = g;
+                saved.fg = fg;
             }
-            (*slc).g = (*lc).g;
-            (*slc).fg = (*lc).fg;
         }
 
         (*w).flags &= !window_flag::ZOOMED;
@@ -2138,24 +2148,34 @@ fn pane_list_index(w: WindowId, list: PaneList, wp: PaneId) -> (u32, bool) {
     .unwrap_or((0, false))
 }
 
+/// The flags of the cell of a pane with this ID, if the cell is in the layout of the window of
+/// the pane.
+///
+/// # Safety
+/// `wp` is a valid pane, and its window is null or valid.
+unsafe fn pane_cell_flags(wp: *mut window_pane, id: Option<LayoutCellId>) -> Option<i32> {
+    // SAFETY: the caller gives a valid pane with a window that is null or valid.
+    unsafe {
+        if (*wp).window.is_null() {
+            return None;
+        }
+        (*(*wp).window).layout.get(id?).map(|lc| lc.flags)
+    }
+}
+
 /// Whether a pane is floating: the flag is in its layout cell.
 pub unsafe fn window_pane_is_floating(wp: *mut window_pane) -> bool {
-    unsafe {
-        let lc = pane_cell(wp);
-
-        !lc.is_null() && (*lc).flags & LAYOUT_CELL_FLOATING != 0
-    }
+    // SAFETY: the caller gives a valid pane.
+    unsafe { pane_cell_flags(wp, (*wp).layout_cell).is_some_and(|f| f & LAYOUT_CELL_FLOATING != 0) }
 }
 
 /// Is the pane floating, also when it is hidden (it has no cell and its floating cell is saved)?
 pub unsafe fn window_pane_is_floating_with_hidden(wp: *mut window_pane) -> bool {
+    // SAFETY: the caller gives a valid pane.
     unsafe {
-        let mut lc = pane_cell(wp);
-
-        if lc.is_null() {
-            lc = pane_saved_cell(wp);
-        }
-        !lc.is_null() && (*lc).flags & LAYOUT_CELL_FLOATING != 0
+        pane_cell_flags(wp, (*wp).layout_cell)
+            .or_else(|| pane_cell_flags(wp, (*wp).saved_layout_cell))
+            .is_some_and(|f| f & LAYOUT_CELL_FLOATING != 0)
     }
 }
 
