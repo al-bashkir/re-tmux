@@ -279,16 +279,6 @@ pub fn layout_resize_window(w: WindowId, sx: u32, sy: u32) {
     window_resize_id(w, sx, sy, -1, -1);
 }
 
-/// Redraw the clients that show a window (adapter for `server_redraw_window`).
-pub fn layout_redraw_window(w: WindowId) {
-    let w = window_ptr_any(w);
-    if w.is_null() {
-        return;
-    }
-    // SAFETY: the table gives the pointer of a window.
-    unsafe { server_redraw_window(w) };
-}
-
 /// The same, with the scrollbar of a pane that is split.
 fn layout_pane_env(w: WindowId, wp: PaneId) -> Option<LayoutEnv> {
     let env = layout_window_env(w)?;

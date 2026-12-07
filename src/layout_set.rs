@@ -210,7 +210,7 @@ fn layout_set_finish(w: WindowId, func: &str) {
         layout_resize_window(w, g.sx, g.sy);
     }
     events_fire_window("window-layout-changed", w);
-    layout_redraw_window(w);
+    server_redraw_window_id(w);
 }
 
 /// The panes of the window with their cells, the size of the window and the environment of the

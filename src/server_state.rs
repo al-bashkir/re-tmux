@@ -910,10 +910,6 @@ pub fn all_sessions() -> impl Iterator<Item = NonNull<session>> {
 }
 
 /// All live sessions in name order, as IDs: the same cursor as `all_sessions`.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used when rewritten code walks sessions by ID")
-)]
 pub fn all_session_ids() -> impl Iterator<Item = SessionId> {
     let mut cur: Option<Rc<str>> = None;
     std::iter::from_fn(move || {
@@ -986,6 +982,12 @@ unsafe fn session_mirror(s: *const session) -> Option<std::num::NonZeroU64> {
     }
     // SAFETY: the caller gives null or a valid session, and `s` is not null here.
     std::num::NonZeroU64::new(u64::from(unsafe { (*s).id }) + 1)
+}
+
+/// The session of a client, from the ID that `client_store_session` keeps with the pointer (the
+/// ID plus 1). Safe: it reads no pointer.
+pub fn client_session_id(c: &client) -> Option<SessionId> {
+    c.session_id.map(|n| SessionId((n.get() - 1) as u32))
 }
 
 /// Set the session of a client and the mirror of its ID (the only writer of `session`).

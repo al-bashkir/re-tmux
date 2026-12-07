@@ -36,152 +36,295 @@ unsafe fn server_fire_pane_exit(name: &str, wp: *mut window_pane) {
     }
 }
 
+/// Set flags on a client, if it is in the table.
+fn server_set_client_flags(c: ClientId, flags: client_flag) {
+    with_state(|st| st.clients.with_mut_any(c, |c| c.flags |= flags));
+}
+
+/// Set flags on each client for which `shows` is true. The walk is a cursor, and `shows` reads
+/// the client and the other tables in one scope of the client table, so a client costs one
+/// lookup of the client table and no allocation.
+fn server_set_flags_where(shows: impl Fn(&ServerState, &client) -> bool, flags: client_flag) {
+    for c in all_client_ids() {
+        with_state(|st| {
+            st.clients.with_mut(c, |c| {
+                if shows(st, c) {
+                    c.flags |= flags;
+                }
+            })
+        });
+    }
+}
+
+/// True if the session of a client has this window as its current window.
+fn client_shows_window(st: &ServerState, c: &client, w: WindowId) -> bool {
+    let Some(s) = client_session_id(c) else {
+        return false;
+    };
+    let curw = st.sessions.with_any(s, |s| s.curw_id).flatten();
+    let window = curw.and_then(|wl| {
+        st.winlinks
+            .with(wl, |wl| wl.window_ref.as_ref().map(Held::id))
+            .flatten()
+    });
+    window == Some(w)
+}
+
+/// Redraw a client.
+pub fn server_redraw_client_id(c: ClientId) {
+    server_set_client_flags(c, CLIENT_ALLREDRAWFLAGS);
+}
+
+/// Redraw a client (adapter for the old callers that have a pointer).
+///
+/// # Safety
+/// `c` points to a live or closed client.
 pub unsafe fn server_redraw_client(c: *mut client) {
-    unsafe {
-        (*c).flags |= CLIENT_ALLREDRAWFLAGS;
-    }
+    // SAFETY: the caller gives a valid client.
+    server_redraw_client_id(unsafe { client_id_of(c) });
 }
 
+/// Redraw the status line of a client.
+pub fn server_status_client_id(c: ClientId) {
+    server_set_client_flags(c, client_flag::REDRAWSTATUS);
+}
+
+/// Redraw the status line of a client (adapter for the old callers that have a pointer).
+///
+/// # Safety
+/// `c` points to a live or closed client.
 pub unsafe fn server_status_client(c: *mut client) {
-    unsafe {
-        (*c).flags |= client_flag::REDRAWSTATUS;
-    }
+    // SAFETY: the caller gives a valid client.
+    server_status_client_id(unsafe { client_id_of(c) });
 }
 
+/// Redraw the clients of a session.
+pub fn server_redraw_session_id(s: SessionId) {
+    server_set_flags_where(
+        |_, c| client_session_id(c) == Some(s),
+        CLIENT_ALLREDRAWFLAGS,
+    );
+}
+
+/// Redraw the clients of a session (adapter for the old callers that have a pointer).
+///
+/// # Safety
+/// `s` points to a live or closed session.
 pub unsafe fn server_redraw_session(s: *mut session) {
-    unsafe {
-        for c in all_clients().map(NonNull::as_ptr) {
-            if (*c).session == s {
-                server_redraw_client(c);
+    // SAFETY: the caller gives a valid session.
+    server_redraw_session_id(unsafe { session_id_of(s) });
+}
+
+/// Redraw the clients of the sessions of the group of a session, or of the session if it has no
+/// group.
+pub fn server_redraw_session_group_id(s: SessionId) {
+    match session_group_of(s) {
+        None => server_redraw_session_id(s),
+        Some(group) => {
+            for s in session_group_session_ids(&group) {
+                server_redraw_session_id(s);
             }
         }
     }
 }
 
+/// Redraw the clients of the group of a session (adapter for the old callers that have a
+/// pointer).
+///
+/// # Safety
+/// `s` points to a live or closed session.
 pub unsafe fn server_redraw_session_group(s: *mut session) {
-    unsafe {
-        let sg = session_group_contains(s);
-        if sg.is_null() {
-            server_redraw_session(s);
-        } else {
-            for s in session_group_sessions(sg) {
-                server_redraw_session(s.as_ptr());
-            }
-        }
-    }
+    // SAFETY: the caller gives a valid session.
+    server_redraw_session_group_id(unsafe { session_id_of(s) });
 }
 
+/// Redraw the status line of the clients of a session.
+pub fn server_status_session_id(s: SessionId) {
+    server_set_flags_where(
+        |_, c| client_session_id(c) == Some(s),
+        client_flag::REDRAWSTATUS,
+    );
+}
+
+/// Redraw the status line of the clients of a session (adapter for the old callers that have a
+/// pointer).
+///
+/// # Safety
+/// `s` points to a live or closed session.
 pub unsafe fn server_status_session(s: *mut session) {
-    unsafe {
-        for c in all_clients().map(NonNull::as_ptr) {
-            if (*c).session == s {
-                server_status_client(c);
+    // SAFETY: the caller gives a valid session.
+    server_status_session_id(unsafe { session_id_of(s) });
+}
+
+/// Redraw the status line of the clients of the sessions of the group of a session, or of the
+/// session if it has no group.
+pub fn server_status_session_group_id(s: SessionId) {
+    match session_group_of(s) {
+        None => server_status_session_id(s),
+        Some(group) => {
+            for s in session_group_session_ids(&group) {
+                server_status_session_id(s);
             }
         }
     }
 }
 
+/// Redraw the status line of the clients of the group of a session (adapter for the old callers
+/// that have a pointer).
+///
+/// # Safety
+/// `s` points to a live or closed session.
 pub unsafe fn server_status_session_group(s: *mut session) {
-    unsafe {
-        let sg = session_group_contains(s);
-        if sg.is_null() {
-            server_status_session(s);
-        } else {
-            for s in session_group_sessions(sg) {
-                server_status_session(s.as_ptr());
-            }
-        }
-    }
+    // SAFETY: the caller gives a valid session.
+    server_status_session_group_id(unsafe { session_id_of(s) });
 }
 
+/// Redraw the clients that show a window as the current window of their session.
+pub fn server_redraw_window_id(w: WindowId) {
+    server_set_flags_where(|st, c| client_shows_window(st, c, w), CLIENT_ALLREDRAWFLAGS);
+}
+
+/// Redraw the clients that show a window (adapter for the old callers that have a pointer).
+///
+/// # Safety
+/// `w` points to a live or closed window.
 pub unsafe fn server_redraw_window(w: *mut window) {
-    unsafe {
-        for c in all_clients().map(NonNull::as_ptr) {
-            if !(*c).session.is_null()
-                && !(*(*c).session).curw.is_null()
-                && (*(*(*c).session).curw).window == w
-            {
-                server_redraw_client(c);
-            }
-        }
-    }
+    // SAFETY: the caller gives a valid window.
+    server_redraw_window_id(unsafe { window_id_of(w) });
 }
 
+/// Redraw the menu of the clients that show a window.
+pub fn server_redraw_window_menu_id(w: WindowId) {
+    server_set_flags_where(
+        |st, c| client_shows_window(st, c, w),
+        client_flag::REDRAWMENU,
+    );
+}
+
+/// Redraw the menu of the clients that show a window (adapter for the old callers that have a
+/// pointer).
+///
+/// # Safety
+/// `w` points to a live or closed window.
 pub unsafe fn server_redraw_window_menu(w: *mut window) {
-    unsafe {
-        for c in all_clients().map(NonNull::as_ptr) {
-            if !(*c).session.is_null()
-                && !(*(*c).session).curw.is_null()
-                && (*(*(*c).session).curw).window == w
-            {
-                (*c).flags |= client_flag::REDRAWMENU;
-            }
-        }
-    }
+    // SAFETY: the caller gives a valid window.
+    server_redraw_window_menu_id(unsafe { window_id_of(w) });
 }
 
+/// Redraw the pane borders of the clients that show a window.
+pub fn server_redraw_window_borders_id(w: WindowId) {
+    server_set_flags_where(
+        |st, c| client_shows_window(st, c, w),
+        client_flag::REDRAWBORDERS,
+    );
+}
+
+/// Redraw the pane borders of the clients that show a window (adapter for the old callers that
+/// have a pointer).
+///
+/// # Safety
+/// `w` points to a live or closed window.
 pub unsafe fn server_redraw_window_borders(w: *mut window) {
-    unsafe {
-        for c in all_clients().map(NonNull::as_ptr) {
-            if !(*c).session.is_null()
-                && !(*(*c).session).curw.is_null()
-                && (*(*(*c).session).curw).window == w
-            {
-                (*c).flags |= client_flag::REDRAWBORDERS;
-            }
+    // SAFETY: the caller gives a valid window.
+    server_redraw_window_borders_id(unsafe { window_id_of(w) });
+}
+
+/// Redraw the status line of the clients that have a window in their session. This is slightly
+/// different: any client that has the window, not only where it is the current window.
+pub fn server_status_window_id(w: WindowId) {
+    for s in all_session_ids() {
+        if session_has_window(s, w) {
+            server_status_session_id(s);
         }
     }
 }
 
+/// Redraw the status line of the clients that have a window (adapter for the old callers that
+/// have a pointer).
+///
+/// # Safety
+/// `w` points to a live or closed window.
 pub unsafe fn server_status_window(w: *mut window) {
-    unsafe {
-        // This is slightly different. We want to redraw the status line of any
-        // clients containing this window rather than anywhere it is the
-        // current window.
-
-        for s in all_sessions().map(NonNull::as_ptr) {
-            if session_has(s, w) {
-                server_status_session(s);
-            }
-        }
-    }
+    // SAFETY: the caller gives a valid window.
+    server_status_window_id(unsafe { window_id_of(w) });
 }
 
+/// Lock all the clients that have a session.
+///
+/// # Safety
+/// The tty and the peer of each client in the table are valid (the client code owns them).
 pub unsafe fn server_lock() {
-    unsafe {
-        for c in all_clients().map(NonNull::as_ptr) {
-            if !(*c).session.is_null() {
-                server_lock_client(c);
-            }
+    for c in all_client_ids() {
+        if with_state(|st| st.clients.with(c, |c| client_session_id(c).is_some())) == Some(true) {
+            // SAFETY: as the caller says.
+            unsafe { server_lock_client_id(c) };
         }
     }
 }
 
+/// Lock the clients of a session.
+///
+/// # Safety
+/// The tty and the peer of each client in the table are valid (the client code owns them).
+pub unsafe fn server_lock_session_id(s: SessionId) {
+    for c in all_client_ids() {
+        if with_state(|st| st.clients.with(c, |c| client_session_id(c) == Some(s))) == Some(true) {
+            // SAFETY: as the caller says.
+            unsafe { server_lock_client_id(c) };
+        }
+    }
+}
+
+/// Lock the clients of a session (adapter for the old callers that have a pointer).
+///
+/// # Safety
+/// `s` points to a live or closed session, and the tty and the peer of each client are valid.
 pub unsafe fn server_lock_session(s: *mut session) {
-    unsafe {
-        for c in all_clients().map(NonNull::as_ptr) {
-            if (*c).session == s {
-                server_lock_client(c);
-            }
-        }
-    }
+    // SAFETY: the caller gives a valid session and valid clients.
+    unsafe { server_lock_session_id(session_id_of(s)) };
 }
 
-pub unsafe fn server_lock_client(c: *mut client) {
+/// Lock a client: stop its tty, clear the screen and tell the client to run the lock command. A
+/// control client, a suspended client, a client with no session and an empty or too long command
+/// are not locked.
+///
+/// # Safety
+/// The tty and the peer of each client in the table are valid (the client code owns them).
+pub unsafe fn server_lock_client_id(c: ClientId) {
+    let Some((flags, s)) = with_state(|st| st.clients.with(c, |c| (c.flags, client_session_id(c))))
+    else {
+        return;
+    };
+    if flags.intersects(client_flag::CONTROL) {
+        return;
+    }
+
+    if flags.intersects(client_flag::SUSPENDED) {
+        return;
+    }
+
+    // The command is copied out: the tty and proc calls below run outside the table scopes.
+    let Some(mut cmd) = s.and_then(|s| {
+        with_state(|st| {
+            st.sessions.with_any(s, |s| {
+                s.options
+                    .as_ref()
+                    .map(|o| o.get().string("lock-command").to_vec())
+            })
+        })
+        .flatten()
+    }) else {
+        return;
+    };
+    if cmd.is_empty() || cmd.len() + 1 > MAX_IMSGSIZE - IMSG_HEADER_SIZE {
+        return;
+    }
+    cmd.push(b'\0');
+
+    let c = client_ptr_any(c);
+    // SAFETY: `c` is the pointer of the entry that the lookup above found, and nothing removes a
+    // client in these calls. The tty and the peer are valid as the caller says.
     unsafe {
-        if (*c).flags.intersects(client_flag::CONTROL) {
-            return;
-        }
-
-        if (*c).flags.intersects(client_flag::SUSPENDED) {
-            return;
-        }
-
-        let cmd = options_get_string_((*(*c).session).options_ptr(), "lock-command");
-        if *cmd == b'\0' || strlen(cmd) + 1 > MAX_IMSGSIZE - IMSG_HEADER_SIZE {
-            return;
-        }
-
         tty_stop_tty(&raw mut (*c).tty);
         tty_raw(
             &raw mut (*c).tty,
@@ -201,10 +344,19 @@ pub unsafe fn server_lock_client(c: *mut client) {
             (*c).peer,
             msgtype::MSG_LOCK,
             -1,
-            cmd.cast(),
-            strlen(cmd) + 1,
+            cmd.as_ptr().cast(),
+            cmd.len(),
         );
     }
+}
+
+/// Lock a client (adapter for the old callers that have a pointer).
+///
+/// # Safety
+/// `c` points to a live or closed client, and the tty and the peer of each client are valid.
+pub unsafe fn server_lock_client(c: *mut client) {
+    // SAFETY: the caller gives a valid client.
+    unsafe { server_lock_client_id(client_id_of(c)) };
 }
 
 pub unsafe fn server_kill_pane(wp: *mut window_pane) {

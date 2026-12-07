@@ -1140,8 +1140,8 @@ pub fn window_resize_id(id: WindowId, sx: u32, sy: u32, mut xpixel: i32, mut ypi
         // SAFETY: the table gave the pointer of the window and of its menu, and the scope is over.
         unsafe {
             menu_resize(menu, w);
-            server_redraw_window(w);
         }
+        server_redraw_window_id(id);
     }
     with_state(|st| {
         st.windows.with_mut_any(id, |win| {
@@ -1435,7 +1435,7 @@ pub fn window_set_active_pane_id(w: WindowId, wp: PaneId, notify: bool) -> bool 
         }
 
         tty_update_window_offset(wptr);
-        server_redraw_window(wptr);
+        server_redraw_window_id(w);
 
         if notify {
             window_fire_pane_changed(wptr, wpptr, lastptr);
@@ -3004,13 +3004,8 @@ fn window_pane_mode_redraw(id: PaneId) {
     };
     layout_fix_panes(w, None);
 
-    let w = window_ptr_any(w);
-    // SAFETY: the table gave the pointer of a window that it holds, and the layout code does not
-    // remove windows.
-    unsafe {
-        server_redraw_window_borders(w);
-        server_status_window(w);
-    }
+    server_redraw_window_borders_id(w);
+    server_status_window_id(w);
 }
 
 /// Leave the first mode of a pane, and show the next one (or the base screen). A pane that is
@@ -4785,19 +4780,16 @@ pub fn winlink_clear_flags_id(wl: WinlinkId) {
             .with_mut_any(window, |w| w.flags &= !WINDOW_ALERTFLAGS)
     });
     for id in window_winlink_ids(window) {
-        // The session pointer is the mirror of the winlink, as the old code read it.
         let session = with_state(|st| {
             st.winlinks.with_mut(id, |x| {
                 x.flags.intersects(WINLINK_ALERTFLAGS).then(|| {
                     x.flags &= !WINLINK_ALERTFLAGS;
-                    x.session
+                    x.session_id
                 })
             })
         });
-        if let Some(Some(session)) = session {
-            // SAFETY: `server_status_session` only compares the pointer with the sessions of the
-            // clients and never dereferences it.
-            unsafe { server_status_session(session) };
+        if let Some(Some(Some(session))) = session {
+            server_status_session_id(session);
         }
     }
 }
@@ -5109,9 +5101,7 @@ fn window_pane_scrollbar_redraw_visibility(id: PaneId) {
         st.panes
             .with_mut_any(id, |p| p.flags |= window_pane_flags::PANE_REDRAW);
     });
-    // SAFETY: the table gives the pointer of a live or closed window, and the window was in it a
-    // moment ago.
-    unsafe { server_redraw_window(window_ptr_any(w)) };
+    server_redraw_window_id(w);
 }
 
 /// Start the timer that hides an auto-hide scrollbar.
@@ -5257,12 +5247,6 @@ pub fn window_pane_mode_id(id: PaneId) -> i32 {
 pub unsafe fn window_pane_mode(wp: *mut window_pane) -> i32 {
     // SAFETY: the caller gives a valid pane.
     window_pane_mode_id(unsafe { pane_id_of(wp) })
-}
-
-/// The session of a client, from the ID that `client_store_session` keeps with the pointer (the
-/// ID plus 1).
-fn client_session_id(c: &client) -> Option<SessionId> {
-    c.session_id.map(|n| SessionId((n.get() - 1) as u32))
 }
 
 /// What a client reports (its background, its foreground and its theme), if it is attached and

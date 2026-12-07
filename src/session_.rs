@@ -420,7 +420,7 @@ extern "C-unwind" fn session_lock_timer(_fd: i32, _events: i16, arg: *mut c_void
             (*s).activity_time.tv_sec,
         );
 
-        server_lock_session(s);
+        server_lock_session_id(id);
         recalculate_sizes();
     }
 }
