@@ -2975,7 +2975,8 @@ struct spawn_context {
     tc: *mut client,
 
     wp0: *mut window_pane,
-    lc: *mut layout_cell,
+    /// The ID of the layout cell of the new pane, plus one (so that the zeroed value is none).
+    lc: Option<std::num::NonZeroU64>,
 
     name: *const u8,
     argv: *mut *mut u8,
@@ -2986,6 +2987,18 @@ struct spawn_context {
     cwd: *const u8,
 
     flags: spawn_flags,
+}
+
+impl spawn_context {
+    /// Set the layout cell of the new pane.
+    fn set_cell(&mut self, lc: LayoutCellId) {
+        self.lc = std::num::NonZeroU64::new(lc.0.wrapping_add(1));
+    }
+
+    /// The layout cell of the new pane, if there is one.
+    fn cell(&self) -> Option<LayoutCellId> {
+        self.lc.map(|id| LayoutCellId(id.get().wrapping_sub(1)))
+    }
 }
 
 const WINDOW_MINIMUM: u32 = PANE_MINIMUM;

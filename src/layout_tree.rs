@@ -538,20 +538,6 @@ pub unsafe fn layout_insert_tail(parent: *mut layout_cell, lc: *mut layout_cell)
     unsafe { (*parent).cells.push(layout_item(lc)) };
 }
 
-/// Put a cell after `at` in the list of a node (C `TAILQ_INSERT_AFTER`).
-pub unsafe fn layout_insert_after(
-    parent: *mut layout_cell,
-    at: *mut layout_cell,
-    lc: *mut layout_cell,
-) {
-    // SAFETY: the caller gives cells that are not null, and `at` is in the list.
-    unsafe {
-        let i = (*parent).cells.iter().position(|i| i.id == (*at).id);
-        let i = i.map_or((*parent).cells.len(), |i| i + 1);
-        (*parent).cells.insert(i, layout_item(lc));
-    }
-}
-
 /// Take a cell out of the list of a node (C `TAILQ_REMOVE`). The parent of the cell is not
 /// changed.
 pub unsafe fn layout_remove_from(parent: *mut layout_cell, lc: *mut layout_cell) {

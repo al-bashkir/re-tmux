@@ -1143,8 +1143,13 @@ pub unsafe fn window_pane_send_resize(wp: *mut window_pane, sx: u32, sy: u32) {
     }
 }
 
-pub unsafe fn window_has_floating_panes(w: *mut window) -> bool {
-    unsafe { window_panes(w).any(|wp| window_pane_is_floating(wp.as_ptr())) }
+/// Has the window a floating pane?
+pub fn window_has_floating_panes_id(w: WindowId) -> bool {
+    with_pane_list(w, PaneList::Panes, |v| {
+        v.iter()
+            // SAFETY: the pointer of an item is the table pointer of a live pane.
+            .any(|i| unsafe { window_pane_is_floating(i.ptr.as_ptr()) })
+    }) == Some(true)
 }
 
 /// Is the pane in the list of panes of the window?
@@ -1661,9 +1666,10 @@ pub unsafe fn window_zoom(wp: *mut window_pane) -> i32 {
             {
                 continue;
             }
-            let mut lg = (*lc).g;
-            let lc = layout_floating_pane(window_id_of(w), Some(pane_id_of(wp)), &raw mut lg);
-            layout_assign_pane((*lc).id, pane_id_of(wp1), false);
+            let lg = (*lc).g;
+            if let Some(lc) = layout_floating_pane(window_id_of(w), Some(pane_id_of(wp)), lg) {
+                layout_assign_pane(lc, pane_id_of(wp1), false);
+            }
         }
         // A floating zoom target is now tiled, so put it behind the floats.
         let slc = pane_saved_cell(wp);

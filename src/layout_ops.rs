@@ -860,6 +860,301 @@ impl LayoutTree {
 
         changed
     }
+
+    /// Make a floating cell with a geometry, the next cell after `lc` (the cell of a pane, or the
+    /// root). A new root is made if `lc` has no parent. Return the new cell.
+    pub fn floating_cell(&mut self, lc: LayoutCellId, g: layout_geometry) -> Option<LayoutCellId> {
+        let parent = self.get(lc)?.parent;
+        let lcparent = match parent {
+            Some(parent) => parent,
+            // Adding a pane to a root that isn't a node. Must create and insert a new root.
+            None => self.replace_with_node(lc, layout_type::LAYOUT_TOPBOTTOM),
+        };
+
+        let lcnew = self.create(Some(lcparent));
+        self.insert_after(lcparent, lc, lcnew);
+        if let Some(cell) = self.get_mut(lcnew) {
+            cell.flags |= LAYOUT_CELL_FLOATING;
+        }
+        self.set_size(lcnew, g.sx, g.sy, g.xoff, g.yoff);
+        Some(lcnew)
+    }
+}
+
+/// Work out the geometry of a new floating cell that splits the floating cell with the geometry
+/// `old`: next to it, before it with `SPAWN_BEFORE`, to the right (or before) with
+/// `SPAWN_HORIZONTAL`, as large as the window with `SPAWN_FULLSIZE`. The cell is moved inside the
+/// window first. If the new cell would not fit, the space is shared by both cells. The offsets are
+/// the start of the pane contents, so the borders are taken from the space. The sums are done in
+/// 64 bits and cut to the width of the C `int` (what C gets for the wrap of unsigned numbers).
+/// `wsx` and `wsy` are the size of the window, and `bordered` is true if the pane has border
+/// lines. Return the geometry of the old cell and of the new cell, or the text of the error.
+pub fn split_floating_geometry(
+    mut old: layout_geometry,
+    wsx: u32,
+    wsy: u32,
+    bordered: bool,
+    flags: spawn_flags,
+) -> Result<(layout_geometry, layout_geometry), &'static str> {
+    // The unsigned size as C reads it, an int.
+    fn int(v: u32) -> i64 {
+        v as i32 as i64
+    }
+
+    let tborder: i64 = 1;
+    let bborder = wsy as i32 as i64 - 1;
+    let lborder: i64 = 3;
+    let rborder = wsx as i32 as i64 - 3;
+    let border = i64::from(bordered);
+    let horizontal = flags.intersects(spawn_flags::SPAWN_HORIZONTAL);
+    let before = flags.intersects(SPAWN_BEFORE);
+
+    // First, move the target cell in-bounds.
+    if lborder > old.xoff as i64 - border {
+        old.xoff = (lborder + border) as i32;
+    }
+    if rborder < old.xoff as i64 + int(old.sx) + border {
+        old.xoff = (rborder - int(old.sx) - border) as i32;
+    }
+    if tborder > old.yoff as i64 - border {
+        old.yoff = (tborder + border) as i32;
+    }
+    if bborder < old.yoff as i64 + int(old.sy) + border {
+        old.yoff = (bborder - int(old.sy) - border) as i32;
+    }
+
+    // Move the new cell to its ideal position.
+    let mut new = old;
+    if horizontal {
+        let step = old.sx as i64 + 2 * border;
+        new.xoff = (new.xoff as i64 + if before { -step } else { step }) as i32;
+    } else {
+        let step = old.sy as i64 + 2 * border;
+        new.yoff = (new.yoff as i64 + if before { -step } else { step }) as i32;
+    }
+
+    // The position of the new cell is checked to see if it is in bounds. If it is not, the
+    // available space is split and given equally to both cells. Only one border is checked
+    // because the target cell is in bounds already. One is added to the space in case it is
+    // odd; if the space was even, the cell that is last in the window is one smaller.
+    if lborder > new.xoff as i64 - border {
+        let space = (old.xoff as i64 + old.sx as i64 - lborder - 3 * border + 1) as i32 as i64;
+        let size = space / 2;
+        new.sx = size as u32;
+        old.sx = size as u32;
+        new.xoff = (lborder + border) as i32;
+        old.xoff = (new.xoff as i64 + new.sx as i64 + 2 * border) as i32;
+        if space % 2 == 0 {
+            old.sx = old.sx.wrapping_sub(1);
+        }
+    } else if rborder < new.xoff as i64 + int(new.sx) + border {
+        let space = (rborder - old.xoff as i64 - 3 * border + 1) as i32 as i64;
+        let size = space / 2;
+        new.sx = size as u32;
+        old.sx = size as u32;
+        new.xoff = (old.xoff as i64 + old.sx as i64 + 2 * border) as i32;
+        if space % 2 == 0 {
+            new.sx = new.sx.wrapping_sub(1);
+        }
+    } else if tborder > new.yoff as i64 - border {
+        let space = (old.sy as i64 + old.yoff as i64 - tborder - 3 * border + 1) as i32 as i64;
+        let size = space / 2;
+        new.sy = size as u32;
+        old.sy = size as u32;
+        new.yoff = (tborder + border) as i32;
+        old.yoff = (new.yoff as i64 + new.sy as i64 + 2 * border) as i32;
+        if space % 2 == 0 {
+            old.sy = old.sy.wrapping_sub(1);
+        }
+    } else if bborder < new.yoff as i64 + int(new.sy) + border {
+        let space = (bborder - old.yoff as i64 - 3 * border + 1) as i32 as i64;
+        let size = space / 2;
+        new.sy = size as u32;
+        old.sy = size as u32;
+        new.yoff = (old.yoff as i64 + old.sy as i64 + 2 * border) as i32;
+        if space % 2 == 0 {
+            new.sy = new.sy.wrapping_sub(1);
+        }
+    }
+
+    // Expand the cell to occupy the whole available space where it was spawned.
+    if flags.intersects(SPAWN_FULLSIZE) {
+        if horizontal {
+            new.yoff = (tborder + border) as i32;
+            new.sy = (bborder - tborder - 2 * border) as u32;
+            if before {
+                new.xoff = (lborder + border) as i32;
+                new.sx = (old.xoff as i64 - new.xoff as i64 - 2 * border) as u32;
+            } else {
+                new.sx = (rborder - new.xoff as i64 - border) as u32;
+            }
+        } else {
+            new.xoff = (lborder + border) as i32;
+            new.sx = (rborder - lborder - 2 * border) as u32;
+            if before {
+                new.yoff = (tborder + border) as i32;
+                new.sy = (old.yoff as i64 - new.yoff as i64 - 2 * border) as u32;
+            } else {
+                new.sy = (bborder - new.yoff as i64 - border) as u32;
+            }
+        }
+    }
+
+    if new.sx < PANE_MINIMUM
+        || new.sy < PANE_MINIMUM
+        || old.sx < PANE_MINIMUM
+        || old.sy < PANE_MINIMUM
+    {
+        return Err("no space for a new pane");
+    }
+    Ok((old, new))
+}
+
+/// What the code that reads the size and the position of a new cell asks of the arguments of a
+/// command (a size can be a percentage).
+pub trait LayoutArgs {
+    /// Is the flag given?
+    fn has(&self, flag: u8) -> bool;
+    /// The value of a flag as a number from `min` to `max`, or as a percentage of `curval`. The
+    /// error is the text of the message.
+    fn percentage(&mut self, flag: u8, min: i64, max: i64, curval: i64) -> Result<i64, String>;
+    /// The value of a flag as a number from `min` to `max`.
+    fn number(&mut self, flag: u8, min: i64, max: i64) -> Result<i64, String>;
+}
+
+/// The size of the new cell of a tiled split from the arguments (-l and -p), or -1 for none.
+/// `curval` is the size that a percentage is a part of.
+pub fn tiled_size(args: &mut dyn LayoutArgs, curval: u32) -> Result<i32, String> {
+    let mut size: i32 = -1;
+    if args.has(b'l') {
+        size = args
+            .percentage(b'l', 0, i32::MAX as i64, curval as i64)
+            .map_err(|e| format!("invalid tiled geometry {e}"))? as i32;
+    } else if args.has(b'p') {
+        size = args
+            .number(b'p', 0, 100)
+            .map_err(|e| format!("invalid tiled geometry {e}"))? as i32;
+        size = (curval as i64 * size as i64 / 100) as i32;
+    }
+    Ok(size)
+}
+
+/// What the code that reads the geometry of a floating cell needs to know about the window, and
+/// changes: the position of the last new pane.
+pub struct FloatingWindow {
+    pub sx: u32,
+    pub sy: u32,
+    pub last_new_pane_x: u32,
+    pub last_new_pane_y: u32,
+    pub has_floating_panes: bool,
+}
+
+/// Work out the size and the position of a floating cell from the arguments (-x -y -X -Y). A size
+/// or position that is `u32::MAX` / `i32::MAX` in `lg` is not set (the size is half the window
+/// width and a quarter of the height, the position steps right and down from the last new
+/// pane); a value that is set is the default for an argument that is not given. `bordered` is
+/// true if the pane has border lines. `lg` changes only when the result is right. Return the text
+/// of the error if an argument is not valid.
+pub fn floating_args_parse(
+    args: &mut dyn LayoutArgs,
+    bordered: bool,
+    w: &mut FloatingWindow,
+    lg: &mut layout_geometry,
+) -> Result<(), String> {
+    // A pane of no cells would stop the server when it gets output (C allows 0 here), so the
+    // size is at least PANE_MINIMUM, as for a tiled pane or a mouse resize.
+    let mut sx = if lg.sx == u32::MAX {
+        (w.sx / 2).max(PANE_MINIMUM) as i32
+    } else {
+        i32::try_from(lg.sx).unwrap_or(i32::MAX)
+    };
+    let mut sy = if lg.sy == u32::MAX {
+        (w.sy / 4).max(PANE_MINIMUM) as i32
+    } else {
+        i32::try_from(lg.sy).unwrap_or(i32::MAX)
+    };
+    let mut ox = lg.xoff;
+    let mut oy = lg.yoff;
+    let position = |e: String| format!("position {e}");
+
+    // The results are at most PANE_MAXIMUM, so they fit an int. The size given is the size
+    // with the border, which is outside the cell: the invalid sizes are refused below.
+    if args.has(b'x') {
+        sx = args
+            .percentage(b'x', 0, PANE_MAXIMUM as i64, w.sx as i64)
+            .map_err(position)? as i32;
+        if bordered {
+            sx -= 2;
+        }
+    }
+    if args.has(b'y') {
+        sy = args
+            .percentage(b'y', 0, PANE_MAXIMUM as i64, w.sy as i64)
+            .map_err(position)? as i32;
+        if bordered {
+            sy -= 2;
+        }
+    }
+    if args.has(b'X') {
+        ox = args
+            .percentage(b'X', -(sx as i64), w.sx as i64, w.sx as i64)
+            .map_err(position)? as i32;
+    }
+    if args.has(b'Y') {
+        oy = args
+            .percentage(b'Y', -(sy as i64), w.sy as i64, w.sy as i64)
+            .map_err(position)? as i32;
+    }
+
+    // A position that is not given is a step right and down from the last new pane, which
+    // starts again when there is no floating pane or when the step would put any part of the
+    // new pane outside the window.
+    if !w.has_floating_panes {
+        w.last_new_pane_x = 0;
+        w.last_new_pane_y = 0;
+    }
+    if ox == i32::MAX {
+        if w.last_new_pane_x == 0 {
+            ox = 4;
+        } else {
+            let pad = i32::from(bordered);
+            ox = w.last_new_pane_x as i32 + 4;
+            if ox.wrapping_add(sx).wrapping_add(pad) > w.sx as i32 {
+                ox = 4;
+            }
+        }
+        w.last_new_pane_x = ox as u32;
+    } else if args.has(b'X') && bordered {
+        // The position given is the position of the border.
+        ox = ox.saturating_add(1);
+    }
+    if oy == i32::MAX {
+        if w.last_new_pane_y == 0 {
+            oy = 2;
+        } else {
+            let pad = i32::from(bordered);
+            oy = w.last_new_pane_y as i32 + 2;
+            if oy.wrapping_add(sy).wrapping_add(pad) > w.sy as i32 {
+                oy = 2;
+            }
+        }
+        w.last_new_pane_y = oy as u32;
+    } else if args.has(b'Y') && bordered {
+        oy = oy.saturating_add(1);
+    }
+
+    if !(PANE_MINIMUM as i32..=PANE_MAXIMUM as i32).contains(&sx) {
+        return Err("invalid width".to_string());
+    }
+    if !(PANE_MINIMUM as i32..=PANE_MAXIMUM as i32).contains(&sy) {
+        return Err("invalid height".to_string());
+    }
+
+    lg.sx = sx as u32;
+    lg.sy = sy as u32;
+    lg.xoff = ox;
+    lg.yoff = oy;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -988,5 +1283,100 @@ mod tests {
         // A cell that is too small has no room for two panes.
         t.set_size(lc, 80, 2, 0, 0);
         assert!(!t.split_check_space(lc, layout_type::LAYOUT_TOPBOTTOM, &ENV));
+    }
+
+    fn geometry(sx: u32, sy: u32, xoff: i32, yoff: i32) -> layout_geometry {
+        layout_geometry { sx, sy, xoff, yoff }
+    }
+
+    #[test]
+    fn a_floating_split_puts_the_new_cell_next_to_the_old_one() {
+        let old = geometry(18, 6, 11, 6);
+        let (o, n) = split_floating_geometry(old, 100, 30, true, spawn_flags::empty()).unwrap();
+        assert_eq!((o.yoff, n.sy, n.yoff), (6, 6, 14));
+        let (_, n) = split_floating_geometry(old, 100, 30, true, SPAWN_BEFORE).unwrap();
+        assert_eq!((n.sy, n.yoff), (4, 2));
+    }
+
+    #[test]
+    fn a_floating_split_at_an_edge_shares_the_space() {
+        // A cell that ends below the window is moved up first.
+        let (o, n) =
+            split_floating_geometry(geometry(18, 8, 41, 26), 100, 30, true, spawn_flags::empty())
+                .unwrap();
+        assert_eq!((o.yoff, n.yoff, o.sy, n.sy), (20, 25, 3, 3));
+        // An even space at the top: the old cell is one line smaller.
+        let (o, n) =
+            split_floating_geometry(geometry(18, 7, 11, 2), 100, 30, true, SPAWN_BEFORE).unwrap();
+        assert_eq!((n.sy, o.sy, n.yoff, o.yoff), (3, 2, 2, 7));
+        // No room: the error.
+        let r = split_floating_geometry(geometry(2, 1, 1, 1), 100, 30, true, SPAWN_BEFORE);
+        assert_eq!(r.err(), Some("no space for a new pane"));
+    }
+
+    /// Arguments from a list of flags with the values that they give.
+    struct Given(Vec<(u8, Result<i64, &'static str>)>);
+
+    impl LayoutArgs for Given {
+        fn has(&self, flag: u8) -> bool {
+            self.0.iter().any(|g| g.0 == flag)
+        }
+        fn percentage(&mut self, flag: u8, _: i64, _: i64, _: i64) -> Result<i64, String> {
+            self.number(flag, 0, 0)
+        }
+        fn number(&mut self, flag: u8, _: i64, _: i64) -> Result<i64, String> {
+            let g = self.0.iter().find(|g| g.0 == flag).unwrap();
+            g.1.map_err(str::to_string)
+        }
+    }
+
+    fn window() -> FloatingWindow {
+        FloatingWindow {
+            sx: 100,
+            sy: 40,
+            last_new_pane_x: 0,
+            last_new_pane_y: 0,
+            has_floating_panes: true,
+        }
+    }
+
+    #[test]
+    fn the_arguments_of_a_floating_cell_give_the_geometry() {
+        let mut lg = geometry(u32::MAX, u32::MAX, i32::MAX, i32::MAX);
+        let mut w = window();
+        let mut args = Given(vec![(b'x', Ok(20)), (b'y', Ok(10)), (b'X', Ok(5))]);
+        floating_args_parse(&mut args, true, &mut w, &mut lg).unwrap();
+        // The size is the size with the border; the position is the position of the border.
+        assert_eq!((lg.sx, lg.sy, lg.xoff, lg.yoff), (18, 8, 6, 2));
+        assert_eq!((w.last_new_pane_x, w.last_new_pane_y), (0, 2));
+        // The next pane steps right and down.
+        let mut lg = geometry(u32::MAX, u32::MAX, i32::MAX, i32::MAX);
+        floating_args_parse(&mut Given(vec![]), false, &mut w, &mut lg).unwrap();
+        assert_eq!((lg.sx, lg.sy, lg.xoff, lg.yoff), (50, 10, 4, 4));
+    }
+
+    #[test]
+    fn the_errors_of_a_floating_cell_keep_the_geometry() {
+        let mut lg = geometry(u32::MAX, u32::MAX, i32::MAX, i32::MAX);
+        let mut w = window();
+        let mut args = Given(vec![(b'x', Err("too large"))]);
+        let r = floating_args_parse(&mut args, true, &mut w, &mut lg);
+        assert_eq!(r, Err("position too large".to_string()));
+        let mut args = Given(vec![(b'y', Ok(2))]);
+        let r = floating_args_parse(&mut args, true, &mut w, &mut lg);
+        assert_eq!(r, Err("invalid height".to_string()));
+        assert_eq!((lg.sx, lg.sy), (u32::MAX, u32::MAX));
+    }
+
+    #[test]
+    fn the_size_of_a_tiled_split_is_a_number_or_a_percentage() {
+        let size = |given| tiled_size(&mut Given(given), 80);
+        assert_eq!(size(vec![]), Ok(-1));
+        assert_eq!(size(vec![(b'l', Ok(30))]), Ok(30));
+        assert_eq!(size(vec![(b'p', Ok(25))]), Ok(20));
+        assert_eq!(
+            size(vec![(b'p', Err("too large"))]),
+            Err("invalid tiled geometry too large".to_string())
+        );
     }
 }

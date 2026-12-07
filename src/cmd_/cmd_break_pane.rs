@@ -43,7 +43,6 @@ unsafe fn cmd_break_pane_float(
 ) -> cmd_retval {
     unsafe {
         let lc = pane_cell(wp);
-        let mut cause: *mut u8 = null_mut();
         let lines = window_get_pane_lines(w);
         let fg = &raw mut (*lc).fg;
 
@@ -56,9 +55,11 @@ unsafe fn cmd_break_pane_float(
             return cmd_retval::CMD_RETURN_ERROR;
         }
 
-        if layout_floating_args_parse(item, args, lines, window_id_of(w), fg, &raw mut cause) != 0 {
-            cmdq_error!(item, "failed to float pane: {}", _s(cause));
-            free_(cause);
+        let mut cmd_args = CommandArgs::new(item, args);
+        if let Err(cause) =
+            layout_floating_args_parse(&mut cmd_args, lines, window_id_of(w), &mut *fg)
+        {
+            cmdq_error!(item, "failed to float pane: {}", cause);
             return cmd_retval::CMD_RETURN_ERROR;
         }
         layout_remove_tile(window_id_of(w), (*lc).id);

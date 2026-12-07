@@ -374,16 +374,12 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
                 (*new_wp).flags &=
                     !(window_pane_flags::PANE_STATUSREADY | window_pane_flags::PANE_STATUSDRAWN);
             } else {
-                if (*sc).lc.is_null() {
+                if let Some(lc) = (*sc).cell() {
+                    new_wp = window_add_pane(w, (*sc).wp0, hlimit, (*sc).flags);
+                    layout_assign_pane(lc, pane_id_of(new_wp), (*sc).flags.intersects(SPAWN_ZOOM));
+                } else {
                     new_wp = window_add_pane(w, null_mut(), hlimit, (*sc).flags);
                     layout_init(window_id_of(w), pane_id_of(new_wp));
-                } else {
-                    new_wp = window_add_pane(w, (*sc).wp0, hlimit, (*sc).flags);
-                    layout_assign_pane(
-                        (*(*sc).lc).id,
-                        pane_id_of(new_wp),
-                        (*sc).flags.intersects(SPAWN_ZOOM),
-                    );
                 }
 
                 if (*sc).flags.intersects(spawn_flags::SPAWN_FLOATING)
@@ -897,18 +893,17 @@ pub unsafe fn spawn_editor(
         let px = ((*w).sx / 2).saturating_sub(sx / 2);
         let py = ((*w).sy / 2).saturating_sub(sy / 2);
         window_push_zoom(w, false, true);
-        let mut lg = layout_geometry {
+        let lg = layout_geometry {
             sx,
             sy,
             xoff: px as i32,
             yoff: py as i32,
         };
-        let lc = layout_floating_pane(window_id_of(w), None, &raw mut lg);
-        if lc.is_null() {
+        let Some(lc) = layout_floating_pane(window_id_of(w), None, lg) else {
             window_pop_zoom(w);
             spawn_editor_free(es);
             return null_mut();
-        }
+        };
 
         // The command is the editor and the file, the same text as for the popup editor. The
         // file name has only letters and digits.
@@ -919,7 +914,7 @@ pub unsafe fn spawn_editor(
         sc.wl = wl;
         sc.tc = c;
         sc.wp0 = (*w).active;
-        sc.lc = lc;
+        sc.set_cell(lc);
         sc.argc = 1;
         sc.argv = &raw mut cmd;
         sc.environ = env;

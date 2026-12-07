@@ -12,11 +12,17 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![deny(clippy::undocumented_unsafe_blocks)]
+
+use crate::layout_ops::{
+    FloatingWindow, LayoutArgs, floating_args_parse, split_floating_geometry, tiled_size,
+};
 use crate::*;
 
 /// Width and padding of the scrollbar of a pane (the active pane of a window,
 /// in most callers). A window without a pane gets the default sizes.
 unsafe fn layout_scrollbar_size(wp: *mut window_pane) -> (u32, u32) {
+    // SAFETY: `wp` is null or a valid pane (the contract of the function).
     unsafe {
         let (width, pad) = if wp.is_null() {
             (
@@ -42,6 +48,7 @@ pub fn layout_geometry_init() -> layout_geometry {
 
 /// Make a cell in the layout tree of a window. The cell is not in the list of its parent.
 pub unsafe fn layout_create_cell(w: *mut window, lcparent: *mut layout_cell) -> *mut layout_cell {
+    // SAFETY: `w` is valid and `lcparent` is null or a cell of the window (the contract).
     unsafe {
         let parent = (!lcparent.is_null()).then(|| (*lcparent).id);
         let tree = &mut (*w).layout;
@@ -53,6 +60,7 @@ pub unsafe fn layout_create_cell(w: *mut window, lcparent: *mut layout_cell) -> 
 /// Free a layout cell and the cells below it. With `only_nodes` only the nodes are freed: the
 /// leaf cells (the ones of the panes) are kept, but are no longer in the lists of the nodes.
 pub unsafe fn layout_free_cell(w: *mut window, lc: *mut layout_cell, only_nodes: bool) {
+    // SAFETY: `w` is valid and `lc` is null or a cell of the window (the contract).
     unsafe {
         if lc.is_null() || (only_nodes && (*lc).type_ == layout_type::LAYOUT_WINDOWPANE) {
             return;
@@ -156,6 +164,7 @@ fn layout_set_leaf(w: WindowId, lc: LayoutCellId, wp: PaneId) {
 }
 
 pub unsafe fn layout_print_cell(w: *mut window, lc: *mut layout_cell, hdr: *const u8, n: u32) {
+    // SAFETY: `w` is valid, `lc` is null or a cell of the window, and `hdr` is a valid string.
     unsafe {
         if lc.is_null() {
             return;
@@ -191,6 +200,7 @@ pub fn layout_search_by_border(w: WindowId, x: u32, y: u32) -> Option<LayoutCell
 }
 
 pub unsafe fn layout_set_size(lc: *mut layout_cell, sx: u32, sy: u32, xoff: i32, yoff: i32) {
+    // SAFETY: `lc` is a valid cell (the contract).
     unsafe {
         (*lc).g.sx = sx;
         (*lc).g.sy = sy;
@@ -200,6 +210,7 @@ pub unsafe fn layout_set_size(lc: *mut layout_cell, sx: u32, sy: u32, xoff: i32,
 }
 
 pub unsafe fn layout_make_leaf(lc: *mut layout_cell, wp: *mut window_pane) {
+    // SAFETY: `lc` is a valid cell and `wp` a valid pane (the contract).
     unsafe {
         (*lc).type_ = layout_type::LAYOUT_WINDOWPANE;
         (*lc).cells.clear();
@@ -209,6 +220,7 @@ pub unsafe fn layout_make_leaf(lc: *mut layout_cell, wp: *mut window_pane) {
 }
 
 pub unsafe fn layout_make_node(lc: *mut layout_cell, type_: layout_type) {
+    // SAFETY: `lc` is a valid cell (the contract).
     unsafe {
         if type_ == layout_type::LAYOUT_WINDOWPANE {
             fatalx("bad layout type");
@@ -226,6 +238,7 @@ pub unsafe fn layout_make_node(lc: *mut layout_cell, type_: layout_type) {
 
 /// Is this cell a leaf that is drawn as part of the tiled layout?
 pub unsafe fn layout_cell_is_tiled(lc: *mut layout_cell) -> bool {
+    // SAFETY: `lc` is a valid cell (the contract).
     unsafe {
         (*lc).type_ == layout_type::LAYOUT_WINDOWPANE && (*lc).flags & LAYOUT_CELL_FLOATING == 0
     }
@@ -233,6 +246,7 @@ pub unsafe fn layout_cell_is_tiled(lc: *mut layout_cell) -> bool {
 
 /// Is this cell tiled, or a node with a tiled cell below it?
 pub unsafe fn layout_cell_takes_part(w: *mut window, lc: *mut layout_cell) -> bool {
+    // SAFETY: `w` is a valid window and `lc` a valid cell (the contract).
     unsafe { (*w).layout.takes_part((*lc).id) }
 }
 
@@ -255,6 +269,7 @@ pub unsafe fn layout_add_horizontal_border(
     lc: *mut layout_cell,
     status: pane_status,
 ) -> bool {
+    // SAFETY: `w` and `lc` are valid, and `root` is null or valid (the contract).
     unsafe {
         let root = (!root.is_null()).then(|| (*root).id);
         (*w).layout.add_horizontal_border(root, (*lc).id, status)
@@ -339,6 +354,7 @@ pub fn layout_fix_panes(w: WindowId, skip: Option<PaneId>) {
 
 /// What the size code needs to know about a window.
 unsafe fn layout_env(w: *mut window) -> LayoutEnv {
+    // SAFETY: `w` is a valid window (the contract).
     unsafe {
         let (sb_width, sb_pad) = layout_scrollbar_size((*w).active);
         LayoutEnv {
@@ -352,11 +368,13 @@ unsafe fn layout_env(w: *mut window) -> LayoutEnv {
 
 /// Count the number of available cells in a layout, with the floating cells if `with_floating` is set.
 pub unsafe fn layout_count_cells(w: *mut window, lc: *mut layout_cell, with_floating: bool) -> u32 {
+    // SAFETY: `w` is a valid window and `lc` a valid cell (the contract).
     unsafe { (*w).layout.count_cells((*lc).id, with_floating) }
 }
 
 /// Calculate how much size is available to be removed from a cell.
 pub unsafe fn layout_resize_check(w: *mut window, lc: *mut layout_cell, type_: layout_type) -> u32 {
+    // SAFETY: `w` is a valid window and `lc` a valid cell (the contract).
     unsafe {
         let env = layout_env(w);
         (*w).layout.resize_check((*lc).id, type_, &env)
@@ -371,6 +389,7 @@ pub unsafe fn layout_resize_adjust(
     type_: layout_type,
     change: i32,
 ) {
+    // SAFETY: `w` is a valid window and `lc` a valid cell (the contract).
     unsafe {
         let env = layout_env(w);
         (*w).layout.resize_adjust((*lc).id, type_, change, &env);
@@ -433,6 +452,7 @@ pub fn layout_free(w: WindowId, only_nodes: bool) {
 
 /// Move and resize floating panes so they stay inside the window.
 unsafe fn layout_clamp_floating_panes(w: *mut window, sx: u32, sy: u32) {
+    // SAFETY: `w` is a valid window (the contract).
     unsafe {
         for wp in window_z_panes(w).map(NonNull::as_ptr) {
             let lc = pane_cell(wp);
@@ -836,132 +856,155 @@ pub unsafe fn layout_replace_with_node(
     }
 }
 
+/// The arguments of a command (adapter for the code that reads a size from the arguments).
+pub struct CommandArgs {
+    item: *mut cmdq_item,
+    args: *mut args,
+}
+
+impl CommandArgs {
+    /// # Safety
+    /// `item` and `args` are valid as long as the value lives.
+    pub unsafe fn new(item: *mut cmdq_item, args: *mut args) -> Self {
+        Self { item, args }
+    }
+}
+
+impl LayoutArgs for CommandArgs {
+    fn has(&self, flag: u8) -> bool {
+        // SAFETY: `new` promises a valid `args`.
+        unsafe { args_has(self.args, flag as char) }
+    }
+
+    fn percentage(&mut self, flag: u8, min: i64, max: i64, curval: i64) -> Result<i64, String> {
+        let mut error: *mut u8 = null_mut();
+        // SAFETY: `new` promises a valid `args` and `item`.
+        let value = unsafe {
+            args_percentage_and_expand(self.args, flag, min, max, curval, self.item, &raw mut error)
+        };
+        take_args_error(error).map_or(Ok(value), Err)
+    }
+
+    fn number(&mut self, flag: u8, min: i64, max: i64) -> Result<i64, String> {
+        let mut error: *mut u8 = null_mut();
+        // SAFETY: `new` promises a valid `args` and `item`.
+        let value = unsafe {
+            args_strtonum_and_expand(self.args, flag, min, max, self.item, &raw mut error)
+        };
+        take_args_error(error).map_or(Ok(value), Err)
+    }
+}
+
+/// The text of an error of the arguments (null for none), and free it.
+fn take_args_error(error: *mut u8) -> Option<String> {
+    if error.is_null() {
+        return None;
+    }
+    // SAFETY: the error is a string that the argument code made with `xmalloc`.
+    unsafe {
+        let text = _s(error).to_string();
+        free_(error);
+        Some(text)
+    }
+}
+
+/// Push the zoom of the window before a new pane (adapter for `window_push_zoom`, which takes a
+/// pointer). `over` says that a floating pane over the zoom is wanted.
+fn layout_push_zoom(w: WindowId, over: bool, zoom: bool) {
+    let w = window_ptr_any(w);
+    // SAFETY: the table gives the pointer of a window (null if there is none: nothing is done).
+    unsafe {
+        if w.is_null() {
+            return;
+        }
+        if over || window_active_pane_is_over_zoom(w) {
+            window_push_zoom(w, false, true);
+        } else {
+            window_push_zoom(w, true, zoom);
+        }
+    }
+}
+
+/// Is the pane floating?
+pub fn layout_pane_is_floating(wp: PaneId) -> bool {
+    let Some((w, lc)) = layout_pane_cell(wp) else {
+        return false;
+    };
+    read_tree(w, |t| {
+        t.get(lc)
+            .is_some_and(|c| c.flags & LAYOUT_CELL_FLOATING != 0)
+    }) == Some(true)
+}
+
 /// Get a new tiled cell by splitting the pane `wp` as the arguments of new-pane and split-window
-/// say. Return null with `cause` set (the caller frees it) if there is none.
+/// say. The error is the text of the message.
 ///
 /// # Safety
-/// `item`, `args` and `cause` are valid.
+/// `item` and `args` are valid.
 pub unsafe fn layout_get_tiled_cell(
     item: *mut cmdq_item,
     args: *mut args,
     w: WindowId,
     wp: PaneId,
     flags: spawn_flags,
-    cause: *mut *mut u8,
-) -> *mut layout_cell {
+) -> Result<LayoutCellId, String> {
     assert_no_scope("layout_get_tiled_cell");
-    let (w, wp) = (window_ptr_any(w), pane_ptr_any(wp));
-    if w.is_null() || wp.is_null() {
-        return null_mut();
+    let sizes = with_state(|st| {
+        let window = st.windows.with_any(w, |win| (win.sx, win.sy))?;
+        let pane = st.panes.with_any(wp, |p| (p.sx, p.sy))?;
+        Some((window, pane))
+    });
+    let Some(((wsx, wsy), (psx, psy))) = sizes else {
+        return Err(String::new());
+    };
+
+    if layout_pane_is_floating(wp) {
+        return Err("can't split a floating pane".to_string());
     }
-    unsafe {
-        let mut error: *mut u8 = null_mut();
-        let mut size: i32 = -1;
-        let mut curval: u32 = 0;
 
-        if window_pane_is_floating(wp) {
-            *cause = xstrdup_(c"can't split a floating pane").as_ptr();
-            return null_mut();
-        }
+    let type_ = if flags.intersects(spawn_flags::SPAWN_HORIZONTAL) {
+        layout_type::LAYOUT_LEFTRIGHT
+    } else {
+        layout_type::LAYOUT_TOPBOTTOM
+    };
 
-        let type_ = if flags.intersects(spawn_flags::SPAWN_HORIZONTAL) {
-            layout_type::LAYOUT_LEFTRIGHT
-        } else {
-            layout_type::LAYOUT_TOPBOTTOM
-        };
+    let curval = match (flags.intersects(SPAWN_FULLSIZE), type_) {
+        (true, layout_type::LAYOUT_TOPBOTTOM) => wsy,
+        (true, _) => wsx,
+        (false, layout_type::LAYOUT_TOPBOTTOM) => psy,
+        (false, _) => psx,
+    };
+    // SAFETY: the caller gives a valid `item` and `args`.
+    let mut args = unsafe { CommandArgs::new(item, args) };
+    let size = tiled_size(&mut args, curval)?;
 
-        if args_has(args, 'l') || args_has(args, 'p') {
-            curval = match (flags.intersects(SPAWN_FULLSIZE), type_) {
-                (true, layout_type::LAYOUT_TOPBOTTOM) => (*w).sy,
-                (true, _) => (*w).sx,
-                (false, layout_type::LAYOUT_TOPBOTTOM) => (*wp).sy,
-                (false, _) => (*wp).sx,
-            };
-        }
-
-        if args_has(args, 'l') {
-            size = args_percentage_and_expand(
-                args,
-                b'l',
-                0,
-                i32::MAX as i64,
-                curval as i64,
-                item,
-                &raw mut error,
-            ) as i32;
-        } else if args_has(args, 'p') {
-            size = args_strtonum_and_expand(args, b'p', 0, 100, item, &raw mut error) as i32;
-            if error.is_null() {
-                size = (curval as i64 * size as i64 / 100) as i32;
-            }
-        }
-        if !error.is_null() {
-            *cause = format_nul!("invalid tiled geometry {}", _s(error));
-            free_(error);
-            return null_mut();
-        }
-
-        if window_active_pane_is_over_zoom(w) {
-            window_push_zoom(w, false, true);
-        } else {
-            window_push_zoom(w, true, flags.intersects(SPAWN_ZOOM));
-        }
-        let lc = layout_split_pane(pane_id_of(wp), type_, size, flags)
-            .map_or(null_mut(), |id| (*w).layout.ptr(id));
-        if lc.is_null() {
-            *cause = xstrdup_(c"no space for a new pane").as_ptr();
-        }
-        lc
-    }
+    layout_push_zoom(w, false, flags.intersects(SPAWN_ZOOM));
+    layout_split_pane(wp, type_, size, flags).ok_or_else(|| "no space for a new pane".to_string())
 }
 
 /// Create a cell for a new floating pane, the next sibling of the cell of `wp` (of the root cell if
-/// `wp` is null). A new root is made if that cell has no parent. This must be followed by
+/// `wp` is none). A new root is made if that cell has no parent. This must be followed by
 /// `layout_assign_pane` before much else happens!
-///
-/// # Safety
-/// `lg` is valid.
-pub unsafe fn layout_floating_pane(
+pub fn layout_floating_pane(
     w: WindowId,
     wp: Option<PaneId>,
-    lg: *mut layout_geometry,
-) -> *mut layout_cell {
+    lg: layout_geometry,
+) -> Option<LayoutCellId> {
     assert_no_scope("layout_floating_pane");
-    let (w, wp) = (window_ptr_any(w), wp.map_or(null_mut(), pane_ptr_any));
-    if w.is_null() {
-        return null_mut();
-    }
-    unsafe {
-        let mut lc = if wp.is_null() {
-            null_mut()
-        } else {
-            pane_cell(wp)
-        };
-        if lc.is_null() {
-            lc = window_layout_root(w);
-        }
-        let mut lcparent = (*lc).parent_ptr;
-
-        if lcparent.is_null() {
-            // Adding a pane to a root that isn't a node. Must create and insert a new root.
-            lcparent = layout_replace_with_node(w, lc, layout_type::LAYOUT_TOPBOTTOM);
-        }
-
-        let lcnew = layout_create_cell(w, lcparent);
-        layout_insert_after(lcparent, lc, lcnew);
-        (*lcnew).flags |= LAYOUT_CELL_FLOATING;
-        layout_set_size(lcnew, (*lg).sx, (*lg).sy, (*lg).xoff, (*lg).yoff);
-
-        lcnew
-    }
+    let wp_cell = wp.and_then(layout_pane_cell).map(|(_, lc)| lc);
+    with_tree(w, |t| {
+        let lc = wp_cell.or(t.root())?;
+        t.floating_cell(lc, lg)
+    })
+    .flatten()
 }
 
-/// Get a new floating cell, with the size and the position from the arguments of new-pane. Return
-/// null with `cause` set (the caller frees it) if an argument is not valid. The cell is next to
-/// the cell of `wp` in the layout.
+/// Get a new floating cell, with the size and the position from the arguments of new-pane. The
+/// error is the text of the message if an argument is not valid. The cell is next to the cell of
+/// `wp` in the layout.
 ///
 /// # Safety
-/// `item`, `args` and `cause` are valid.
+/// `item` and `args` are valid.
 pub unsafe fn layout_get_floating_cell(
     item: *mut cmdq_item,
     args: *mut args,
@@ -969,332 +1012,84 @@ pub unsafe fn layout_get_floating_cell(
     wid: WindowId,
     wpid: PaneId,
     flags: spawn_flags,
-    cause: *mut *mut u8,
-) -> *mut layout_cell {
+) -> Result<LayoutCellId, String> {
     assert_no_scope("layout_get_floating_cell");
-    let (w, wp) = (window_ptr_any(wid), pane_ptr_any(wpid));
-    if w.is_null() || wp.is_null() {
-        return null_mut();
-    }
-    unsafe {
-        let mut fg = layout_geometry_init();
+    // A pane that is hidden by the zoom has no cell: the new cell goes after the root.
+    let wp_cell = layout_pane_cell(wpid).map(|(_, lc)| lc);
 
-        if flags.intersects(spawn_flags::SPAWN_SPLIT) {
-            if layout_split_floating_cell(pane_cell(wp), w, &raw mut fg, lines, flags, cause) != 0 {
-                return null_mut();
-            }
-        } else if layout_floating_args_parse(item, args, lines, wid, &raw mut fg, cause) != 0 {
-            return null_mut();
-        }
-
-        if flags.intersects(spawn_flags::SPAWN_FLOATOVERZOOM) || window_active_pane_is_over_zoom(w)
-        {
-            window_push_zoom((*wp).window, false, true);
-        } else {
-            window_push_zoom((*wp).window, true, flags.intersects(SPAWN_ZOOM));
-        }
-        layout_floating_pane(wid, Some(wpid), &raw mut fg)
+    let mut fg = layout_geometry_init();
+    if flags.intersects(spawn_flags::SPAWN_SPLIT) {
+        let wp_cell = wp_cell.ok_or("no space for a new pane")?;
+        fg = layout_split_floating_cell(wid, wp_cell, lines, flags)?;
+    } else {
+        // SAFETY: the caller gives a valid `item` and `args`.
+        let mut args = unsafe { CommandArgs::new(item, args) };
+        layout_floating_args_parse(&mut args, lines, wid, &mut fg)?;
     }
+
+    layout_push_zoom(
+        wid,
+        flags.intersects(spawn_flags::SPAWN_FLOATOVERZOOM),
+        flags.intersects(SPAWN_ZOOM),
+    );
+    layout_floating_pane(wid, Some(wpid), fg).ok_or_else(|| "no space for a new pane".to_string())
 }
 
-/// Work out the geometry of a new floating cell that splits the floating cell `lc`: next to it,
-/// before it with `SPAWN_BEFORE`, to the right (or before) with `SPAWN_HORIZONTAL`, as large as
-/// the window with `SPAWN_FULLSIZE`. The cell `lc` is moved inside the window first. If the new cell
-/// would not fit, the space is shared by both cells. The offsets are the start of the pane
-/// contents, so the borders are taken from the space. The sums are done in 64 bits and cut to the
-/// width of the C `int` (what C gets for the wrap of unsigned numbers).
-pub unsafe fn layout_split_floating_cell(
-    lc: *mut layout_cell,
-    w: *mut window,
-    out: *mut layout_geometry,
+/// Work out the geometry of a new floating cell that splits the floating cell `lc` (see
+/// `split_floating_geometry`), and move and cut `lc` to its new geometry. Return the geometry of
+/// the new cell, or the text of the error.
+fn layout_split_floating_cell(
+    w: WindowId,
+    lc: LayoutCellId,
     lines: pane_lines,
     flags: spawn_flags,
-    cause: *mut *mut u8,
-) -> i32 {
-    // The unsigned size as C reads it, an int.
-    fn int(v: u32) -> i64 {
-        v as i32 as i64
-    }
-
-    unsafe {
-        let tborder: i64 = 1;
-        let bborder = (*w).sy as i32 as i64 - 1;
-        let lborder: i64 = 3;
-        let rborder = (*w).sx as i32 as i64 - 3;
-        let border = i64::from(lines != pane_lines::PANE_LINES_NONE);
-        let horizontal = flags.intersects(spawn_flags::SPAWN_HORIZONTAL);
-        let before = flags.intersects(SPAWN_BEFORE);
-
-        // First, move the target cell in-bounds.
-        let mut old = (*lc).g;
-        if lborder > old.xoff as i64 - border {
-            old.xoff = (lborder + border) as i32;
-        }
-        if rborder < old.xoff as i64 + int(old.sx) + border {
-            old.xoff = (rborder - int(old.sx) - border) as i32;
-        }
-        if tborder > old.yoff as i64 - border {
-            old.yoff = (tborder + border) as i32;
-        }
-        if bborder < old.yoff as i64 + int(old.sy) + border {
-            old.yoff = (bborder - int(old.sy) - border) as i32;
-        }
-
-        // Move the new cell to its ideal position.
-        let mut new = old;
-        if horizontal {
-            let step = old.sx as i64 + 2 * border;
-            new.xoff = (new.xoff as i64 + if before { -step } else { step }) as i32;
-        } else {
-            let step = old.sy as i64 + 2 * border;
-            new.yoff = (new.yoff as i64 + if before { -step } else { step }) as i32;
-        }
-
-        // The position of the new cell is checked to see if it is in bounds. If it is not, the
-        // available space is split and given equally to both cells. Only one border is checked
-        // because the target cell is in bounds already. One is added to the space in case it is
-        // odd; if the space was even, the cell that is last in the window is one smaller.
-        if lborder > new.xoff as i64 - border {
-            let space = (old.xoff as i64 + old.sx as i64 - lborder - 3 * border + 1) as i32 as i64;
-            let size = space / 2;
-            new.sx = size as u32;
-            old.sx = size as u32;
-            new.xoff = (lborder + border) as i32;
-            old.xoff = (new.xoff as i64 + new.sx as i64 + 2 * border) as i32;
-            if space % 2 == 0 {
-                old.sx = old.sx.wrapping_sub(1);
-            }
-        } else if rborder < new.xoff as i64 + int(new.sx) + border {
-            let space = (rborder - old.xoff as i64 - 3 * border + 1) as i32 as i64;
-            let size = space / 2;
-            new.sx = size as u32;
-            old.sx = size as u32;
-            new.xoff = (old.xoff as i64 + old.sx as i64 + 2 * border) as i32;
-            if space % 2 == 0 {
-                new.sx = new.sx.wrapping_sub(1);
-            }
-        } else if tborder > new.yoff as i64 - border {
-            let space = (old.sy as i64 + old.yoff as i64 - tborder - 3 * border + 1) as i32 as i64;
-            let size = space / 2;
-            new.sy = size as u32;
-            old.sy = size as u32;
-            new.yoff = (tborder + border) as i32;
-            old.yoff = (new.yoff as i64 + new.sy as i64 + 2 * border) as i32;
-            if space % 2 == 0 {
-                old.sy = old.sy.wrapping_sub(1);
-            }
-        } else if bborder < new.yoff as i64 + int(new.sy) + border {
-            let space = (bborder - old.yoff as i64 - 3 * border + 1) as i32 as i64;
-            let size = space / 2;
-            new.sy = size as u32;
-            old.sy = size as u32;
-            new.yoff = (old.yoff as i64 + old.sy as i64 + 2 * border) as i32;
-            if space % 2 == 0 {
-                new.sy = new.sy.wrapping_sub(1);
-            }
-        }
-
-        // Expand the cell to occupy the whole available space where it was spawned.
-        if flags.intersects(SPAWN_FULLSIZE) {
-            if horizontal {
-                new.yoff = (tborder + border) as i32;
-                new.sy = (bborder - tborder - 2 * border) as u32;
-                if before {
-                    new.xoff = (lborder + border) as i32;
-                    new.sx = (old.xoff as i64 - new.xoff as i64 - 2 * border) as u32;
-                } else {
-                    new.sx = (rborder - new.xoff as i64 - border) as u32;
-                }
-            } else {
-                new.xoff = (lborder + border) as i32;
-                new.sx = (rborder - lborder - 2 * border) as u32;
-                if before {
-                    new.yoff = (tborder + border) as i32;
-                    new.sy = (old.yoff as i64 - new.yoff as i64 - 2 * border) as u32;
-                } else {
-                    new.sy = (bborder - new.yoff as i64 - border) as u32;
-                }
-            }
-        }
-
-        if new.sx < PANE_MINIMUM
-            || new.sy < PANE_MINIMUM
-            || old.sx < PANE_MINIMUM
-            || old.sy < PANE_MINIMUM
-        {
-            *cause = xstrdup_(c"no space for a new pane").as_ptr();
-            return -1;
-        }
-
-        layout_set_size(lc, old.sx, old.sy, old.xoff, old.yoff);
-        *out = new;
-        0
-    }
+) -> Result<layout_geometry, String> {
+    let bordered = lines != pane_lines::PANE_LINES_NONE;
+    with_state(|st| {
+        st.windows.with_mut_any(w, |win| {
+            let old = win.layout.get(lc).ok_or("no space for a new pane")?.g;
+            let (old, new) = split_floating_geometry(old, win.sx, win.sy, bordered, flags)?;
+            win.layout.set_size(lc, old.sx, old.sy, old.xoff, old.yoff);
+            Ok(new)
+        })
+    })
+    .unwrap_or(Err("no space for a new pane"))
+    .map_err(str::to_string)
 }
 
-/// Work out the size and the position of a floating cell from the arguments (-x -y -X -Y). A size
-/// or position that is `u32::MAX` / `i32::MAX` on entry is not set (the size is half the window
-/// width and a quarter of the height, the position steps right and down from the last new
-/// pane); a value that is set is the default for an argument that is not given. Return -1 with
-/// `cause` set (the caller frees it) if an argument is not valid.
-///
-/// # Safety
-/// `item`, `args`, `lg` and `cause` are valid.
-pub unsafe fn layout_floating_args_parse(
-    item: *mut cmdq_item,
-    args: *mut args,
+/// Work out the size and the position of a floating cell from the arguments (-x -y -X -Y) of a
+/// command (see `floating_args_parse`). The error is the text of the message if an argument is not
+/// valid.
+pub fn layout_floating_args_parse(
+    args: &mut dyn LayoutArgs,
     lines: pane_lines,
     w: WindowId,
-    lg: *mut layout_geometry,
-    cause: *mut *mut u8,
-) -> i32 {
+    lg: &mut layout_geometry,
+) -> Result<(), String> {
     assert_no_scope("layout_floating_args_parse");
-    let w = window_ptr_any(w);
-    if w.is_null() {
-        return -1;
-    }
-    unsafe {
-        // A pane of no cells would stop the server when it gets output (C allows 0 here), so the
-        // size is at least PANE_MINIMUM, as for a tiled pane or a mouse resize.
-        let mut sx = if (*lg).sx == u32::MAX {
-            ((*w).sx / 2).max(PANE_MINIMUM) as i32
-        } else {
-            i32::try_from((*lg).sx).unwrap_or(i32::MAX)
-        };
-        let mut sy = if (*lg).sy == u32::MAX {
-            ((*w).sy / 4).max(PANE_MINIMUM) as i32
-        } else {
-            i32::try_from((*lg).sy).unwrap_or(i32::MAX)
-        };
-        let mut ox = (*lg).xoff;
-        let mut oy = (*lg).yoff;
-        let mut error: *mut u8 = null_mut();
+    let state = with_state(|st| {
+        st.windows.with_any(w, |win| FloatingWindow {
+            sx: win.sx,
+            sy: win.sy,
+            last_new_pane_x: win.last_new_pane_x,
+            last_new_pane_y: win.last_new_pane_y,
+            has_floating_panes: false,
+        })
+    });
+    let Some(mut fw) = state else {
+        return Err(String::new());
+    };
+    fw.has_floating_panes = window_has_floating_panes_id(w);
 
-        // The results are at most PANE_MAXIMUM, so they fit an int. The size given is the size
-        // with the border, which is outside the cell: the invalid sizes are refused below.
-        if args_has(args, 'x') {
-            sx = args_percentage_and_expand(
-                args,
-                b'x',
-                0,
-                PANE_MAXIMUM as i64,
-                (*w).sx as i64,
-                item,
-                &raw mut error,
-            ) as i32;
-            if !error.is_null() {
-                *cause = format_nul!("position {}", _s(error));
-                free_(error);
-                return -1;
-            }
-            if lines != pane_lines::PANE_LINES_NONE {
-                sx -= 2;
-            }
-        }
-        if args_has(args, 'y') {
-            sy = args_percentage_and_expand(
-                args,
-                b'y',
-                0,
-                PANE_MAXIMUM as i64,
-                (*w).sy as i64,
-                item,
-                &raw mut error,
-            ) as i32;
-            if !error.is_null() {
-                *cause = format_nul!("position {}", _s(error));
-                free_(error);
-                return -1;
-            }
-            if lines != pane_lines::PANE_LINES_NONE {
-                sy -= 2;
-            }
-        }
-        if args_has(args, 'X') {
-            ox = args_percentage_and_expand(
-                args,
-                b'X',
-                -(sx as i64),
-                (*w).sx as i64,
-                (*w).sx as i64,
-                item,
-                &raw mut error,
-            ) as i32;
-            if !error.is_null() {
-                *cause = format_nul!("position {}", _s(error));
-                free_(error);
-                return -1;
-            }
-        }
-        if args_has(args, 'Y') {
-            oy = args_percentage_and_expand(
-                args,
-                b'Y',
-                -(sy as i64),
-                (*w).sy as i64,
-                (*w).sy as i64,
-                item,
-                &raw mut error,
-            ) as i32;
-            if !error.is_null() {
-                *cause = format_nul!("position {}", _s(error));
-                free_(error);
-                return -1;
-            }
-        }
-
-        // A position that is not given is a step right and down from the last new pane, which
-        // starts again when there is no floating pane or when the step would put any part of the
-        // new pane outside the window.
-        if !window_has_floating_panes(w) {
-            (*w).last_new_pane_x = 0;
-            (*w).last_new_pane_y = 0;
-        }
-        if ox == i32::MAX {
-            if (*w).last_new_pane_x == 0 {
-                ox = 4;
-            } else {
-                let pad = i32::from(lines != pane_lines::PANE_LINES_NONE);
-                ox = (*w).last_new_pane_x as i32 + 4;
-                if ox.wrapping_add(sx).wrapping_add(pad) > (*w).sx as i32 {
-                    ox = 4;
-                }
-            }
-            (*w).last_new_pane_x = ox as u32;
-        } else if args_has(args, 'X') && lines != pane_lines::PANE_LINES_NONE {
-            // The position given is the position of the border.
-            ox = ox.saturating_add(1);
-        }
-        if oy == i32::MAX {
-            if (*w).last_new_pane_y == 0 {
-                oy = 2;
-            } else {
-                let pad = i32::from(lines != pane_lines::PANE_LINES_NONE);
-                oy = (*w).last_new_pane_y as i32 + 2;
-                if oy.wrapping_add(sy).wrapping_add(pad) > (*w).sy as i32 {
-                    oy = 2;
-                }
-            }
-            (*w).last_new_pane_y = oy as u32;
-        } else if args_has(args, 'Y') && lines != pane_lines::PANE_LINES_NONE {
-            oy = oy.saturating_add(1);
-        }
-
-        if !(PANE_MINIMUM as i32..=PANE_MAXIMUM as i32).contains(&sx) {
-            *cause = xstrdup_(c"invalid width").as_ptr();
-            return -1;
-        }
-        if !(PANE_MINIMUM as i32..=PANE_MAXIMUM as i32).contains(&sy) {
-            *cause = xstrdup_(c"invalid height").as_ptr();
-            return -1;
-        }
-
-        (*lg).sx = sx as u32;
-        (*lg).sy = sy as u32;
-        (*lg).xoff = ox;
-        (*lg).yoff = oy;
-        0
-    }
+    let result = floating_args_parse(args, lines != pane_lines::PANE_LINES_NONE, &mut fw, lg);
+    // The position of the last new pane is kept when the size is not valid, as in C.
+    with_state(|st| {
+        st.windows.with_mut_any(w, |win| {
+            win.last_new_pane_x = fw.last_new_pane_x;
+            win.last_new_pane_y = fw.last_new_pane_y;
+        })
+    });
+    result
 }
 
 /// Removes a cell from the tiled layout by giving the cell's space to the nearest neighbour.

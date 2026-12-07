@@ -266,33 +266,20 @@ unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         };
 
         let lc = if flags.intersects(spawn_flags::SPAWN_FLOATING) {
-            layout_get_floating_cell(
-                item,
-                args,
-                lines,
-                window_id_of(w),
-                pane_id_of(wp),
-                flags,
-                &raw mut cause,
-            )
+            layout_get_floating_cell(item, args, lines, window_id_of(w), pane_id_of(wp), flags)
         } else {
-            layout_get_tiled_cell(
-                item,
-                args,
-                window_id_of(w),
-                pane_id_of(wp),
-                flags,
-                &raw mut cause,
-            )
+            layout_get_tiled_cell(item, args, window_id_of(w), pane_id_of(wp), flags)
         };
-        if lc.is_null() {
-            cmdq_error!(item, "{}", _s(cause));
-            free_(cause);
-            if restore_zoom {
-                window_pop_zoom(w);
+        let lc = match lc {
+            Ok(lc) => lc,
+            Err(cause) => {
+                cmdq_error!(item, "{}", cause);
+                if restore_zoom {
+                    window_pop_zoom(w);
+                }
+                return cmd_retval::CMD_RETURN_ERROR;
             }
-            return cmd_retval::CMD_RETURN_ERROR;
-        }
+        };
 
         let mut sc: spawn_context = zeroed();
         sc.item = item;
@@ -300,7 +287,7 @@ unsafe fn cmd_split_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
         sc.wl = wl;
 
         sc.wp0 = wp;
-        sc.lc = lc;
+        sc.set_cell(lc);
 
         args_to_vector(args, &raw mut sc.argc, &raw mut sc.argv);
         sc.environ = environ_create().as_ptr();

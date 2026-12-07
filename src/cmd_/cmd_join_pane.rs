@@ -444,7 +444,6 @@ unsafe fn cmd_join_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
         let current = cmdq_get_current(item);
         let target = cmdq_get_target(item);
         let source = cmdq_get_source(item);
-        let mut cause = null_mut();
 
         let dst_s = (*target).s;
         let dst_wl = (*target).wl;
@@ -506,19 +505,15 @@ unsafe fn cmd_join_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
             flags |= SPAWN_FULLSIZE;
         }
 
-        let lc: *mut layout_cell = layout_get_tiled_cell(
-            item,
-            args,
-            window_id_of(dst_w),
-            pane_id_of(dst_wp),
-            flags,
-            &raw mut cause,
-        );
-        if lc.is_null() {
-            cmdq_error!(item, "size or position {}", _s(cause));
-            free_(cause);
-            return cmd_retval::CMD_RETURN_ERROR;
-        }
+        let lc =
+            match layout_get_tiled_cell(item, args, window_id_of(dst_w), pane_id_of(dst_wp), flags)
+            {
+                Ok(lc) => lc,
+                Err(cause) => {
+                    cmdq_error!(item, "size or position {}", cause);
+                    return cmd_retval::CMD_RETURN_ERROR;
+                }
+            };
 
         layout_close_pane(pane_id_of(src_wp));
 
@@ -542,7 +537,7 @@ unsafe fn cmd_join_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
             window_pane_list_insert(dst_w, PaneList::Panes, src_wp, pos);
             window_pane_list_insert(dst_w, PaneList::ZIndex, src_wp, pos);
         }
-        layout_assign_pane((*lc).id, pane_id_of(src_wp), false);
+        layout_assign_pane(lc, pane_id_of(src_wp), false);
         redraw_invalidate_scene(dst_w);
         colour_palette_from_option(Some(&mut (*src_wp).palette), (*src_wp).options_ptr());
 
