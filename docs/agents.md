@@ -209,6 +209,40 @@ also finds an agent that runs under `node`, `bun`, `python` or a shell, or
 that a launcher script starts. On Linux it reads `/proc` (at most 32
 processes of the job); on macOS it uses `libproc` and `sysctl`.
 
+### Runs for one prompt
+
+A shell function can run an agent for one prompt, for example
+`msg=$(claude --print "write a commit message")`. The agent prints its answer
+and ends. `@agents-ignore` leaves out such runs: the pane does not become an
+agent pane, not from its output, and not from a hook of the agent
+(`set-agent-state` with a state). `set-agent-state -i` fails with
+`no agent in pane`.
+
+The option is a list of entries with commas between them. An entry is the name
+of an agent and words. retmux leaves out an agent when an entry has its name,
+and each word of the entry is a word of its command line. The words must be
+equal: `claude --print` does not match `--print=x`. An entry with only a name
+leaves out each run of that agent. The default is:
+
+```text
+claude -p, claude --print, codex exec, codex e, codex review, gemini -p,
+gemini --prompt, agy -p, agy --print, agy --prompt, opencode run, pi -p,
+pi --print, omp -p, omp --print, cursor-agent -p, cursor-agent --print,
+qwen -p, qwen --prompt, copilot -p, copilot --prompt, goose run, crush run,
+aider -m, aider --message, amp -x, amp --execute, droid exec
+```
+
+A value that you set replaces the default. To add an entry, write the default
+and your entry. `set -gu @agents-ignore` gives the default back, and
+`set -g @agents-ignore ''` leaves out nothing. A change takes effect at the
+next check of a pane.
+
+The first agent that retmux finds in the job decides. It looks at the leader of
+the job first, so an interactive agent that runs `claude -p` as a tool is still
+an agent. A word inside one argument does not count: in
+`sh -c "claude -p x"`, the shell has the argument `claude -p x`, and the run is
+not left out.
+
 The state comes from signs that an agent shows on the screen. Output alone
 does not change the state, because clocks, countdowns and redraws write
 output while an agent does nothing. retmux looks for the signs once a second:
@@ -262,6 +296,7 @@ set -g @agents-rows 3                   # rows of an agent: 1, 2 (default) or 3
 set -g @agents-sidebar agents           # open the sidebar while an agent runs
 set -g @agents-icons nerd                # Nerd Font icons, or @agents-icon-STATE text
 set -g @agents-names 'my-agent'         # more program names of agents
+set -g @agents-ignore 'claude -p, claude --print, my-agent --batch'  # runs that are not agents
 set -g @agents-notify system            # notify-send from the server
 set -g @agents-current-style 'bg=#6272a4,fg=#f8f8f2'  # the mark of the current agent
 set -g @agents-colour-done brightgreen  # also -working, -blocked, -idle

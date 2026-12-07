@@ -155,3 +155,8 @@ times short.
   an ID is recorded and replaced, an invalid ID is an error and changes nothing,
   a pane with no agent gets none, and the ID goes when the agent ends. It fails
   on tmux 3.8 because tmux 3.8 has no agents.
+- `regress/agents-ignore.sh`: `@agents-ignore`. A fake `claude --print` that
+  runs inside `$(...)` gives no agent state, from its output or from a
+  `set-agent-state` report; the same fake without `--print` is an agent. An
+  empty option makes the run an agent, and `set -gu` drops it again. It needs
+  `/proc` and fails on tmux 3.8, which has no agents.
