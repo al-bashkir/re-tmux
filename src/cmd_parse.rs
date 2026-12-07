@@ -108,10 +108,20 @@ pub struct cmd_parse_state<'a> {
     pub stack: tailq_head<cmd_parse_scope>,
 }
 
-pub unsafe fn cmd_parse_get_error(file: Option<&str>, line: u32, error: &str) -> CString {
+pub unsafe fn cmd_parse_get_error(file: Option<&str>, line: u32, error: &[u8]) -> CString {
     match file {
         None => CString::new(error).unwrap(),
-        Some(file) => CString::new(format!("{file}:{line}: {error}")).unwrap(),
+        Some(file) => CString::new(
+            [
+                file.as_bytes(),
+                b":",
+                line.to_string().as_bytes(),
+                b": ",
+                error,
+            ]
+            .concat(),
+        )
+        .unwrap(),
     }
 }
 
@@ -287,23 +297,18 @@ pub unsafe fn cmd_parse_expand_alias<'a>(
             return true;
         };
 
-        let alias = cmd_get_alias(name);
-        if alias.is_null() {
+        let Some(alias) = cmd_get_alias(CStr::from_ptr(name.cast()).to_bytes()) else {
             return false;
-        }
+        };
         log_debug!(
             "{}: {} alias {} = {}",
             _s(__func__),
             pi.line.load(atomic::Ordering::SeqCst),
             _s(name),
-            _s(alias)
+            _b(&alias)
         );
 
-        let result = cmd_parse_do_buffer(
-            std::slice::from_raw_parts(alias.cast(), libc::strlen(alias)),
-            pi,
-        );
-        free_(alias);
+        let result = cmd_parse_do_buffer(&alias, pi);
         let cmds = match result {
             Ok(cmds) => cmds,
             Err(cause) => {
@@ -372,8 +377,7 @@ pub unsafe fn cmd_parse_build_command(
             }
 
             match cmd_parse(
-                values.as_mut_ptr(),
-                values.len() as u32,
+                &values,
                 pi.file,
                 pi.line.load(atomic::Ordering::SeqCst),
                 pi.flags.load(),
@@ -703,9 +707,13 @@ unsafe fn yyerror_(ps: &mut cmd_parse_state, args: std::fmt::Arguments) -> i32 {
 
         let error = args.to_string();
 
-        ps.error = cmd_parse_get_error(pi.file, pi.line.load(atomic::Ordering::SeqCst), &error)
-            .into_raw()
-            .cast();
+        ps.error = cmd_parse_get_error(
+            pi.file,
+            pi.line.load(atomic::Ordering::SeqCst),
+            error.as_bytes(),
+        )
+        .into_raw()
+        .cast();
         0
     }
 }

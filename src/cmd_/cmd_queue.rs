@@ -542,7 +542,7 @@ pub unsafe fn cmdq_add_message(item: *mut cmdq_item) {
         let state = (*item).state;
         let user;
 
-        let tmp = cmd_print((*item).cmd);
+        let tmp = (*(*item).cmd).print();
         if !c.is_null() {
             let uid = proc_get_peer_uid((*c).peer);
             if uid != -1i32 as uid_t && uid != getuid() {
@@ -562,16 +562,15 @@ pub unsafe fn cmdq_add_message(item: *mut cmdq_item) {
                     _s((*c).name),
                     _s(user),
                     _b(&key),
-                    _s(tmp)
+                    _b(&tmp)
                 );
             } else {
-                server_add_message!("{}{} command: {}", _s((*c).name), _s(user), _s(tmp));
+                server_add_message!("{}{} command: {}", _s((*c).name), _s(user), _b(&tmp));
             }
             free_(user);
         } else {
-            server_add_message!("command: {}", _s(tmp));
+            server_add_message!("command: {}", _b(&tmp));
         }
-        free_(tmp);
     }
 }
 
@@ -601,9 +600,14 @@ pub unsafe fn cmdq_fire_command(item: *mut cmdq_item) -> cmd_retval {
                 cmdq_add_message(item);
             }
             if log_get_level() > 1 {
-                let tmp = cmd_print(cmd);
-                log_debug!("{} {}: ({}) {}", __func__, _s(name), (*item).group, _s(tmp));
-                free_(tmp);
+                let tmp = (*cmd).print();
+                log_debug!(
+                    "{} {}: ({}) {}",
+                    __func__,
+                    _s(name),
+                    (*item).group,
+                    _b(&tmp)
+                );
             }
 
             flags = (*state)
@@ -878,9 +882,8 @@ pub unsafe fn cmdq_error_(item: *mut cmdq_item, args: std::fmt::Arguments) {
 pub unsafe fn cmdq_error_bytes(item: *mut cmdq_item, text: &[u8]) {
     unsafe {
         let c = (*item).client;
-        let cmd = (*item).cmd;
-        let mut file = null();
-        let line = AtomicU32::new(0);
+        // C reads a null command (an item of a callback) here as if it were a command.
+        let (file, line) = (*item).cmd.as_ref().map_or((None, 0), cmd::source);
 
         let mut msg = Vec::with_capacity(text.len() + 1);
         msg.extend_from_slice(text);
@@ -890,16 +893,15 @@ pub unsafe fn cmdq_error_bytes(item: *mut cmdq_item, text: &[u8]) {
         log_debug!("cmdq_error: {}", _s(msg));
 
         if c.is_null() {
-            cmd_get_source(cmd, &raw mut file, &line);
             if !CFG_FINISHED.load(atomic::Ordering::Acquire) {
-                if let Some(file) = cstr_bytes(file) {
-                    let line = line.into_inner().to_string();
+                if let Some(file) = file {
+                    let line = line.to_string();
                     cfg_add_cause_bytes(&[file, b":", line.as_bytes(), b": ", text].concat());
                 } else {
                     cfg_add_cause_bytes(text);
                 }
-            } else if let Some(file) = cstr_bytes(file) {
-                let line = line.into_inner().to_string();
+            } else if let Some(file) = file {
+                let line = line.to_string();
                 server_add_message_bytes(
                     &[b"message: ", file, b":", line.as_bytes(), b": ", text].concat(),
                 );

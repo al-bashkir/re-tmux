@@ -436,8 +436,8 @@ pub fn args_parse(parse: &args_parse, values: &[args_value]) -> Result<args, Arg
     Ok(args)
 }
 
-/// Move the arguments to the heap (adapter for the callers that keep `*mut args`: `cmd_parse` and
-/// the copy mode). Free them with `args_free`.
+/// Move the arguments to the heap (adapter for the callers that keep `*mut args`: the copy mode).
+/// Free them with `args_free`.
 pub fn args_into_raw(args: args) -> *mut args {
     Box::into_raw(Box::new(args))
 }
@@ -469,36 +469,42 @@ unsafe fn args_copy_copy_value(from: &args_value, argc: i32, argv: *mut *mut u8)
     }
 }
 
-/// Copy an arguments set.
-pub unsafe fn args_copy(args: *mut args, argc: i32, argv: *mut *mut u8) -> *mut args {
-    let __func__ = "args_copy";
-    // SAFETY: the caller gives a valid `args` and `argc` valid C strings in `argv`.
-    unsafe {
-        cmd_log_argv!(argc, argv, "{__func__}");
+impl args {
+    /// Copy the arguments, and put the strings of `argv` in place of %1, %2 and so on.
+    ///
+    /// # Safety
+    ///
+    /// `argv` has `argc` valid C strings.
+    pub unsafe fn copy(&self, argc: i32, argv: *mut *mut u8) -> args {
+        let __func__ = "args_copy";
+        // SAFETY: as the caller says.
+        unsafe {
+            cmd_log_argv!(argc, argv, "{__func__}");
 
-        let mut new_args = Box::new(args::default());
-        for (&flag, entry) in &(*args).entries {
-            if entry.values.is_empty() {
-                for _ in 0..entry.count {
-                    new_args.set(flag, None, 0);
+            let mut new_args = args::default();
+            for (&flag, entry) in &self.entries {
+                if entry.values.is_empty() {
+                    for _ in 0..entry.count {
+                        new_args.set(flag, None, 0);
+                    }
+                    continue;
                 }
-                continue;
+                for value in &entry.values {
+                    new_args.set(flag, Some(args_copy_copy_value(value, argc, argv)), 0);
+                }
             }
-            for value in &entry.values {
-                new_args.set(flag, Some(args_copy_copy_value(value, argc, argv)), 0);
+            for value in &self.values {
+                new_args
+                    .values
+                    .push(args_copy_copy_value(value, argc, argv));
             }
-        }
-        for value in &(*args).values {
-            new_args
-                .values
-                .push(args_copy_copy_value(value, argc, argv));
-        }
 
-        Box::into_raw(new_args)
+            new_args
+        }
     }
 }
 
-/// Free arguments that `args_parse` or `args_copy` made.
+/// Free arguments that `args_into_raw` made.
 pub unsafe fn args_free(args: *mut args) {
     // SAFETY: the caller gives a pointer from Box::into_raw that nobody frees again.
     drop(unsafe { Box::from_raw(args) });
@@ -717,10 +723,10 @@ pub unsafe fn args_make_commands_prepare<'a>(
         if wait {
             (*state).pi.item = item;
         }
-        let mut file = null();
-        cmd_get_source(self_, &raw mut file, &(*state).pi.line);
-        if !file.is_null() {
-            (*state).pi.file = Some(cstr_to_str(file).into_owned().leak());
+        let (file, line) = (*self_).source();
+        (*state).pi.line.store(line, atomic::Ordering::SeqCst);
+        if let Some(file) = file {
+            (*state).pi.file = Some(String::from_utf8_lossy(file).into_owned().leak());
         }
         (*state).pi.c = tc;
         if !(*state).pi.c.is_null() {

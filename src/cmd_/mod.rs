@@ -14,7 +14,7 @@
 use std::rc::Rc;
 
 use crate::compat::strlcpy;
-use crate::libc::{strchr, strlen, strncmp};
+use crate::libc::{strchr, strlen};
 use crate::options_::*;
 use crate::xmalloc::{xrealloc_, xreallocarray_};
 use crate::*;
@@ -264,35 +264,47 @@ pub static CMD_TABLE: [&cmd_entry; 92] = [
 // Instance of a command.
 pub struct cmd {
     pub entry: &'static cmd_entry,
-    pub args: *mut args,
+    pub args: args,
     pub group: u32,
-    pub file: *mut u8,
+    /// The name of the file the command was read from.
+    pub file: Option<Rc<[u8]>>,
     pub line: u32,
     pub parse_flags: cmd_parse_input_flags,
-}
-
-impl Drop for cmd {
-    fn drop(&mut self) {
-        // SAFETY: the command owns `file` (null, or a C string from `cmd_parse` or `cmd_copy`)
-        // and `args` (a box from `args_into_raw`); nothing frees them again.
-        unsafe {
-            free(self.file as _);
-            args_free(self.args);
-        }
-    }
 }
 
 impl cmd {
     /// The text of the command: its name, then its arguments.
     pub fn print(&self) -> Vec<u8> {
         let mut out = self.entry.name.as_bytes().to_vec();
-        // SAFETY: the command owns `args`, which is live.
-        let args = unsafe { (*self.args).print() };
+        let args = self.args.print();
         if !args.is_empty() {
             out.push(b' ');
             out.extend_from_slice(&args);
         }
         out
+    }
+
+    /// The file and line the command was read from.
+    pub fn source(&self) -> (Option<&[u8]>, u32) {
+        (self.file.as_deref(), self.line)
+    }
+
+    /// Copy the command, and put the arguments of the caller in its strings.
+    ///
+    /// # Safety
+    ///
+    /// `argv` has `argc` valid C strings.
+    pub unsafe fn copy(&self, argc: c_int, argv: *mut *mut u8) -> cmd {
+        // SAFETY: as the caller says.
+        let args = unsafe { self.args.copy(argc, argv) };
+        cmd {
+            entry: self.entry,
+            args,
+            group: 0,
+            file: self.file.clone(),
+            line: self.line,
+            parse_flags: cmd_parse_input_flags::empty(),
+        }
     }
 }
 
@@ -458,20 +470,12 @@ pub unsafe fn cmd_get_entry(cmd: *const cmd) -> &'static cmd_entry {
 }
 
 pub unsafe fn cmd_get_args(cmd: *mut cmd) -> *mut args {
-    unsafe { (*cmd).args }
+    // SAFETY: the caller gives a valid command; `args` is a field of it.
+    unsafe { &raw mut (*cmd).args }
 }
 
 pub unsafe fn cmd_get_group(cmd: *const cmd) -> c_uint {
     unsafe { (*cmd).group }
-}
-
-pub unsafe fn cmd_get_source(cmd: *mut cmd, file: *mut *const u8, line: &AtomicU32) {
-    unsafe {
-        if !file.is_null() {
-            *file = (*cmd).file;
-        }
-        line.store((*cmd).line, std::sync::atomic::Ordering::SeqCst);
-    }
 }
 
 /// Get parse flags for command.
@@ -479,29 +483,32 @@ pub unsafe fn cmd_get_parse_flags(cmd: *mut cmd) -> cmd_parse_input_flags {
     unsafe { (*cmd).parse_flags }
 }
 
-pub unsafe fn cmd_get_alias(name: *const u8) -> *mut u8 {
+/// The text that the alias `name` stands for: an item `name=text` of the option `command-alias`.
+pub fn cmd_get_alias(name: &[u8]) -> Option<Vec<u8>> {
+    let name = until_nul(name);
+
+    // SAFETY: the global options and the items of the array are live; nothing here changes them.
     unsafe {
         let o = options_get_only(GLOBAL_OPTIONS, "command-alias");
         if o.is_null() {
-            return null_mut();
+            return None;
         }
-        let wanted = strlen(name);
 
         let mut a = options_array_first(o);
         while !a.is_null() {
             let ov = options_array_item_value(a);
 
-            let equals = strchr((*ov).string_ptr(), b'=' as i32);
-            if !equals.is_null() {
-                let n = equals.addr() - (*ov).string_ptr().addr();
-                if n == wanted && strncmp(name, (*ov).string_ptr(), n) == 0 {
-                    return xstrdup(equals.add(1)).as_ptr();
-                }
+            if let Some(item) = cstr_bytes((*ov).string_ptr())
+                && let Some(n) = item.iter().position(|&b| b == b'=')
+                && let (key, [_, value @ ..]) = item.split_at(n)
+                && key == name
+            {
+                return Some(value.to_vec());
             }
 
             a = options_array_next(a);
         }
-        null_mut()
+        None
     }
 }
 
@@ -554,75 +561,36 @@ pub fn cmd_find(name: &str) -> Result<&'static cmd_entry, String> {
     }
 }
 
-pub unsafe fn cmd_parse(
-    values: *mut args_value,
-    count: c_uint,
+/// Make a command from its arguments (the first is its name), or the text of why it is not one.
+pub fn cmd_parse(
+    values: &[args_value],
     file: Option<&str>,
     line: c_uint,
     parse_flags: cmd_parse_input_flags,
-) -> Result<cmd, String> {
-    unsafe {
-        let values = if count == 0 {
-            &[]
-        } else {
-            std::slice::from_raw_parts(values, count as usize)
-        };
-        let Some(name) = values.first().and_then(args_value::as_c_str) else {
-            return Err("no command".to_string());
-        };
-        let entry = cmd_find(&name.to_string_lossy())?;
+) -> Result<cmd, Vec<u8>> {
+    let Some(name) = values.first().and_then(args_value::as_c_str) else {
+        return Err(b"no command".to_vec());
+    };
+    let entry = cmd_find(&name.to_string_lossy()).map_err(String::into_bytes)?;
 
-        let args = match args_parse(&entry.args, values) {
-            Ok(args) => args_into_raw(args),
-            Err(ArgsError::Usage) => {
-                return Err(format!("usage: {} {}", entry.name, entry.usage));
-            }
-            Err(ArgsError::Cause(cause)) => {
-                return Err(format!("command {}: {}", entry.name, _b(&cause)));
-            }
-        };
-
-        let file = file.map_or(null_mut(), |file| {
-            let mut file = file.to_string();
-            file.push('\0');
-            file.leak().as_mut_ptr().cast()
-        });
-
-        Ok(cmd {
-            entry,
-            args,
-            group: 0,
-            file,
-            line,
-            parse_flags,
-        })
-    }
-}
-
-pub unsafe fn cmd_copy(cmd: &cmd, argc: c_int, argv: *mut *mut u8) -> cmd {
-    // SAFETY: the caller gives `argc` valid C strings in `argv`; the command owns its `args`.
-    unsafe {
-        let args = args_copy(cmd.args, argc, argv);
-        let file = if cmd.file.is_null() {
-            null_mut()
-        } else {
-            xstrdup(cmd.file).as_ptr()
-        };
-        cmd {
-            entry: cmd.entry,
-            args,
-            group: 0,
-            file,
-            line: cmd.line,
-            parse_flags: cmd_parse_input_flags::empty(),
+    let args = match args_parse(&entry.args, values) {
+        Ok(args) => args,
+        Err(ArgsError::Usage) => {
+            return Err(format!("usage: {} {}", entry.name, entry.usage).into_bytes());
         }
-    }
-}
+        Err(ArgsError::Cause(cause)) => {
+            return Err(format!("command {}: {}", entry.name, _b(&cause)).into_bytes());
+        }
+    };
 
-/// The text of a command as a C string (adapter for the queue).
-pub unsafe fn cmd_print(cmd: *mut cmd) -> *mut u8 {
-    // SAFETY: the caller gives a valid command.
-    unsafe { xstrdup_bytes(&(*cmd).print()).as_ptr() }
+    Ok(cmd {
+        entry,
+        args,
+        group: 0,
+        file: file.map(|file| Rc::from(file.as_bytes())),
+        line,
+        parse_flags,
+    })
 }
 
 pub fn cmd_list_new() -> cmd_list {
@@ -782,7 +750,7 @@ pub unsafe fn cmd_list_copy(cmdlist: &cmd_list, argc: c_int, argv: *mut *mut u8)
             group = cmd.group;
         }
         // SAFETY: the caller gives `argc` valid C strings in `argv`.
-        let new_cmd = unsafe { cmd_copy(cmd, argc, argv) };
+        let new_cmd = unsafe { cmd.copy(argc, argv) };
         new_cmdlist.append(new_cmd);
     }
 
