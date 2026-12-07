@@ -48,7 +48,14 @@ jobs:
           brew install ncurses libevent # build.rs links libevent statically from brew
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-      - run: cargo build --release --locked
+      # Linux links libevent statically (libevent-dev has libevent_core.a): a prebuilt binary
+      # must start without libevent installed. macOS is static by default (build.rs).
+      - run: cargo build --release --locked ${{ runner.os == 'Linux' && '--features static' || '' }}
+      - name: Linux binary must not need libevent at run time
+        if: runner.os == 'Linux'
+        run: |
+          ldd target/release/retmux
+          ! ldd target/release/retmux | grep libevent # no -q: with pipefail, an early grep exit can pass
       - name: Archive
         env:
           TARGET: ${{ matrix.target }}
