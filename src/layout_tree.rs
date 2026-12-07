@@ -11,39 +11,29 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-#![deny(clippy::undocumented_unsafe_blocks)]
+#![forbid(unsafe_code)]
 //! The layout cells of a window, in an arena that the window owns.
 //!
 //! A cell has an ID from a counter that never repeats, so the ID of a freed cell never names a
 //! new cell. The links between cells are IDs: the parent of a cell, the cells of a node (in
 //! order) and the pane of a leaf cell. The tree keeps the root, and the root that is saved while
-//! the window is zoomed. A pane keeps the ID of its cell.
-//!
-//! The layout algorithms of the other layout files still follow pointers. So each cell is a
-//! `Box` that the tree owns, its address stays the same until the tree frees it, and the links of
-//! a cell have a mirror pointer (`parent_ptr`, the `ptr` of a `LayoutItem`). The functions of
-//! this file are the only code that writes a link. `check` tests that the mirrors are equal to
-//! the IDs. A mirror is deleted when its last reader that follows pointers is rewritten.
-
-use std::ptr::NonNull;
+//! the window is zoomed. A pane keeps the ID of its cell. No code follows a pointer to a cell:
+//! each cell is found by its ID, so a freed cell is a lookup that gives none.
 
 use crate::*;
 
-/// A cell in the list of the cells of a node. The ID is the truth. `ptr` is the address of the
-/// cell, a mirror for the code that follows pointers.
+/// A cell in the list of the cells of a node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LayoutItem {
     pub id: LayoutCellId,
-    pub ptr: NonNull<layout_cell>,
 }
 
 /// The layout cells of a window, and the roots of its layout: the root of the layout that is
 /// drawn, and the root that is saved while the window is zoomed.
 pub struct LayoutTree {
-    /// The cells in ID order. Each pointer comes from `Box::leak` in `create`, and `free_cell` or
-    /// the drop of the tree makes the `Box` again. IDs come from a counter that only goes up, so
-    /// `create` adds at the end.
-    cells: Vec<(LayoutCellId, NonNull<layout_cell>)>,
+    /// The cells in ID order. IDs come from a counter that only goes up, so `create` adds at the
+    /// end.
+    cells: Vec<(LayoutCellId, Box<layout_cell>)>,
     root: Option<LayoutCellId>,
     saved_root: Option<LayoutCellId>,
 }
@@ -94,38 +84,26 @@ impl LayoutTree {
             type_: layout_type::LAYOUT_WINDOWPANE,
             flags: 0,
             parent,
-            parent_ptr: parent.map_or(std::ptr::null_mut(), |p| self.ptr(p)),
             g: layout_geometry_init(),
             fg: layout_geometry_init(),
             wp: None,
             cells: Vec::new(),
         });
         let at = self.position(id).unwrap_or_else(|at| at);
-        self.cells.insert(at, (id, NonNull::from(Box::leak(cell))));
+        self.cells.insert(at, (id, cell));
         id
     }
 
     /// The cell with this ID.
     pub fn get(&self, id: LayoutCellId) -> Option<&layout_cell> {
         let i = self.position(id).ok()?;
-        // SAFETY: the pointer is of a `Box` that the tree owns until `free_cell`, which needs
-        // `&mut self`, so the cell lives as long as the borrow. The code that follows pointers
-        // does not write a cell while a reference of this file lives.
-        Some(unsafe { self.cells[i].1.as_ref() })
+        Some(&self.cells[i].1)
     }
 
     /// The cell with this ID, to change.
     pub fn get_mut(&mut self, id: LayoutCellId) -> Option<&mut layout_cell> {
         let i = self.position(id).ok()?;
-        // SAFETY: as in `get`; `&mut self` allows no other reference to a cell of the tree.
-        Some(unsafe { self.cells[i].1.as_mut() })
-    }
-
-    /// The address of the cell with this ID, or null (a mirror for the code that follows
-    /// pointers). It reads nothing.
-    pub fn ptr(&self, id: LayoutCellId) -> *mut layout_cell {
-        self.position(id)
-            .map_or(std::ptr::null_mut(), |i| self.cells[i].1.as_ptr())
+        Some(&mut self.cells[i].1)
     }
 
     /// Does a tiled leaf lie below this cell of the tree? The walk finds each cell below by its
@@ -159,22 +137,44 @@ impl LayoutTree {
         cells.get(at + 1).map(|item| item.id)
     }
 
+    /// Call `f` for each cell below `id` that is not floating and has a cell after it in its node
+    /// that is not floating: with the type of the node, the geometry of the node and the geometry
+    /// of the cell. The cells below a cell come before the cell, and the cells of a node are in
+    /// list order.
+    pub fn each_tiled_gap(
+        &self,
+        id: LayoutCellId,
+        f: &mut impl FnMut(layout_type, &layout_geometry, &layout_geometry),
+    ) {
+        let Some(lc) = self.get(id) else {
+            return;
+        };
+        if lc.type_ == layout_type::LAYOUT_WINDOWPANE {
+            return;
+        }
+        for (i, item) in lc.cells.iter().enumerate() {
+            self.each_tiled_gap(item.id, f);
+            let Some(child) = self.get(item.id) else {
+                continue;
+            };
+            if child.flags & LAYOUT_CELL_FLOATING != 0 {
+                continue;
+            }
+            let has_next = lc.cells[i + 1..].iter().any(|next| {
+                self.get(next.id)
+                    .is_some_and(|c| c.flags & LAYOUT_CELL_FLOATING == 0)
+            });
+            if has_next {
+                f(lc.type_, &lc.g, &child.g);
+            }
+        }
+    }
+
     /// The cell before `id` in the list of its parent (C `TAILQ_PREV`).
     pub fn prev_sibling(&self, id: LayoutCellId) -> Option<LayoutCellId> {
         let cells = &self.get(self.get(id)?.parent?)?.cells;
         let at = cells.iter().position(|item| item.id == id)?;
         at.checked_sub(1).map(|at| cells[at].id)
-    }
-
-    /// The address of the root, or null.
-    pub fn root_ptr(&self) -> *mut layout_cell {
-        self.root.map_or(std::ptr::null_mut(), |id| self.ptr(id))
-    }
-
-    /// The address of the saved root, or null.
-    pub fn saved_root_ptr(&self) -> *mut layout_cell {
-        self.saved_root
-            .map_or(std::ptr::null_mut(), |id| self.ptr(id))
     }
 
     /// Free a cell and the cells below it (C `layout_free_cell`). With `only_nodes` only the
@@ -213,21 +213,13 @@ impl LayoutTree {
         }
 
         if let Ok(i) = self.position(id) {
-            let (_, ptr) = self.cells.remove(i);
-            // SAFETY: the pointer is of a `Box` that `create` leaked. The entry is gone, so no
-            // other `Box` is made from it. Raw pointers to the cell dangle after this, as after
-            // the C free.
-            drop(unsafe { Box::from_raw(ptr.as_ptr()) });
+            self.cells.remove(i);
         }
     }
 
     /// The item of a cell, for the list of cells of a node.
     fn item(&self, id: LayoutCellId) -> Option<LayoutItem> {
-        let i = self.position(id).ok()?;
-        Some(LayoutItem {
-            id,
-            ptr: self.cells[i].1,
-        })
+        self.position(id).ok().map(|_| LayoutItem { id })
     }
 
     /// Put a cell first in the list of a node (C `TAILQ_INSERT_HEAD`). The parent of the cell is
@@ -327,12 +319,10 @@ impl LayoutTree {
         None
     }
 
-    /// Set the parent of a cell and the mirror of it. The lists of the cells are not changed.
+    /// Set the parent of a cell. The lists of the cells are not changed.
     pub fn set_parent(&mut self, id: LayoutCellId, parent: Option<LayoutCellId>) {
-        let parent_ptr = parent.map_or(std::ptr::null_mut(), |p| self.ptr(p));
         if let Some(c) = self.get_mut(id) {
             c.parent = parent;
-            c.parent_ptr = parent_ptr;
         }
     }
 
@@ -352,13 +342,17 @@ impl LayoutTree {
             layout_type::LAYOUT_WINDOWPANE => "WINDOWPANE",
         };
 
+        let parent = lc
+            .parent
+            .and_then(|p| self.get(p))
+            .map_or(std::ptr::null(), |p| p as *const layout_cell);
         log_debug!(
             "{}:{}{:p} type {} [parent {:p}] wp={:p} [{},{} {}x{}]",
             hdr,
             if n == 0 { "" } else { " " },
             lc as *const layout_cell,
             type_str,
-            lc.parent_ptr,
+            parent,
             lc.wp.map_or(std::ptr::null_mut(), pane_ptr_any),
             lc.g.xoff,
             lc.g.yoff,
@@ -418,32 +412,13 @@ impl LayoutTree {
         None
     }
 
-    /// Stop with a message if a mirror is not equal to its ID. `window` is for the message.
+    /// Stop with a message if a cell has another ID than its key, or a cell of a list has another
+    /// parent than the node of the list. `window` is for the message.
     #[cfg(debug_assertions)]
     pub fn check(&self, window: impl std::fmt::Display) {
-        for (id, ptr) in &self.cells {
-            let c = self.get(*id).expect("a cell in the list is in the tree");
+        for (id, c) in &self.cells {
             assert_eq!(c.id, *id, "window @{window}: cell {} has another ID", id.0);
-            assert!(
-                std::ptr::eq(
-                    c.parent_ptr,
-                    c.parent.map_or(std::ptr::null_mut(), |p| self.ptr(p))
-                ),
-                "window @{window}: cell {}: parent is not the mirror of its ID",
-                id.0
-            );
-            assert!(
-                std::ptr::eq(ptr.as_ptr(), c),
-                "window @{window}: cell {} has another address",
-                id.0
-            );
             for item in &c.cells {
-                assert!(
-                    std::ptr::eq(item.ptr.as_ptr(), self.ptr(item.id)),
-                    "window @{window}: cell {}: item {} is not the mirror of its ID",
-                    id.0,
-                    item.id.0
-                );
                 assert_eq!(
                     self.get(item.id).and_then(|k| k.parent),
                     Some(*id),
@@ -461,97 +436,6 @@ impl LayoutTree {
             );
         }
     }
-}
-
-impl Drop for LayoutTree {
-    fn drop(&mut self) {
-        for (_, ptr) in self.cells.drain(..) {
-            // SAFETY: each pointer is of a `Box` that `create` leaked and no other `Box` owns.
-            drop(unsafe { Box::from_raw(ptr.as_ptr()) });
-        }
-    }
-}
-
-// The functions below follow pointers, for the layout algorithms that are not rewritten yet. A
-// cell pointer that is not null is of a cell in a live tree.
-
-/// The cells of a node in order. The list must not change while the iterator lives.
-pub unsafe fn layout_children(lc: *mut layout_cell) -> impl Iterator<Item = *mut layout_cell> {
-    let mut i = 0;
-    std::iter::from_fn(move || {
-        // SAFETY: the caller keeps `lc` and its list while the iterator lives.
-        let cells = unsafe { &(*lc).cells };
-        let item = cells.get(i)?;
-        i += 1;
-        Some(item.ptr.as_ptr())
-    })
-}
-
-/// The cell after `lc` in the list of its parent, or null (C `TAILQ_NEXT`).
-pub unsafe fn layout_next_cell(lc: *mut layout_cell) -> *mut layout_cell {
-    // SAFETY: as the functions above; the parent of a cell is valid.
-    unsafe {
-        let parent = (*lc).parent_ptr;
-        if parent.is_null() {
-            return std::ptr::null_mut();
-        }
-        let cells = &(*parent).cells;
-        let at = cells.iter().position(|i| i.id == (*lc).id);
-        at.and_then(|at| cells.get(at + 1))
-            .map_or(std::ptr::null_mut(), |i| i.ptr.as_ptr())
-    }
-}
-
-/// The cell of a pane, or null. The cell is in the tree of the window of the pane.
-pub unsafe fn pane_cell(wp: *mut window_pane) -> *mut layout_cell {
-    // SAFETY: the caller gives a pane that is not null, with a window that is not freed.
-    unsafe {
-        match (*wp).layout_cell {
-            Some(id) if !(*wp).window.is_null() => (*(*wp).window).layout.ptr(id),
-            _ => std::ptr::null_mut(),
-        }
-    }
-}
-
-/// The cell that a pane had when its window was zoomed, or null.
-pub unsafe fn pane_saved_cell(wp: *mut window_pane) -> *mut layout_cell {
-    // SAFETY: as `pane_cell`.
-    unsafe {
-        match (*wp).saved_layout_cell {
-            Some(id) if !(*wp).window.is_null() => (*(*wp).window).layout.ptr(id),
-            _ => std::ptr::null_mut(),
-        }
-    }
-}
-
-/// Set the cell of a pane (null for none).
-pub unsafe fn pane_set_cell(wp: *mut window_pane, lc: *mut layout_cell) {
-    // SAFETY: the caller gives a pane that is not null, and a cell that is null or valid.
-    unsafe { (*wp).layout_cell = (!lc.is_null()).then(|| (*lc).id) };
-}
-
-/// Set the pane of a cell (null for none).
-pub unsafe fn layout_cell_set_pane(lc: *mut layout_cell, wp: *mut window_pane) {
-    // SAFETY: the caller gives a cell that is not null, and a pane that is null or valid.
-    unsafe { (*lc).wp = (!wp.is_null()).then(|| PaneId((*wp).id)) };
-}
-
-/// The root of the layout of a window, or null.
-pub unsafe fn window_layout_root(w: *mut window) -> *mut layout_cell {
-    // SAFETY: the caller gives a window that is not null.
-    unsafe { (*w).layout.root_ptr() }
-}
-
-/// The root that is saved while the window is zoomed, or null.
-pub unsafe fn window_layout_saved_root(w: *mut window) -> *mut layout_cell {
-    // SAFETY: as `window_layout_root`.
-    unsafe { (*w).layout.saved_root_ptr() }
-}
-
-/// Set the root of the layout of a window (null for none).
-pub unsafe fn window_set_layout_root(w: *mut window, lc: *mut layout_cell) {
-    // SAFETY: the caller gives a window that is not null, and a cell that is null or valid.
-    unsafe { (*w).layout.set_root((!lc.is_null()).then(|| (*lc).id)) };
 }
 
 #[cfg(test)]
@@ -586,54 +470,31 @@ mod tests {
         assert!(t.get(b).is_some());
     }
 
-    #[test]
-    fn a_cell_keeps_its_address_while_others_come_and_go() {
-        let mut t = LayoutTree::new();
-        let a = t.create(None);
-        let p = t.ptr(a);
-        let b = t.create(None);
-        t.free_cell(b, false, &mut Vec::new());
-        for _ in 0..20 {
-            t.create(Some(a));
-        }
-        assert_eq!(t.ptr(a), p);
-        assert!(t.ptr(b).is_null());
-    }
-
     #[cfg(debug_assertions)]
     #[test]
-    fn the_mirrors_are_equal_to_the_ids() {
+    fn check_passes_for_a_row_of_cells() {
         let (t, root, kids) = row();
         t.check(0);
         for k in kids {
             assert_eq!(t.get(k).unwrap().parent, Some(root));
-            assert_eq!(t.get(k).unwrap().parent_ptr, t.ptr(root));
         }
-        assert_eq!(t.root_ptr(), t.ptr(root));
-        assert!(t.saved_root_ptr().is_null());
+        assert_eq!(t.root(), Some(root));
+        assert_eq!(t.saved_root(), None);
     }
 
     #[cfg(debug_assertions)]
     #[test]
-    #[should_panic(expected = "is not the mirror of its ID")]
-    fn check_stops_at_a_mirror_that_is_not_its_id() {
+    #[should_panic(expected = "has another parent")]
+    fn check_stops_at_a_cell_in_a_list_with_another_parent() {
         let (mut t, _, [a, b, _]) = row();
-        let pb = t.ptr(b);
-        t.get_mut(a).unwrap().parent_ptr = pb;
+        t.get_mut(a).unwrap().parent = Some(b);
         t.check(0);
     }
 
     #[test]
     fn the_list_functions_keep_the_c_order() {
         let (mut t, root, [a, b, c]) = row();
-        let (pr, pa, pb, pc) = (t.ptr(root), t.ptr(a), t.ptr(b), t.ptr(c));
         assert_eq!(ids(&t, root), [a, b, c]);
-        // SAFETY: the cells are in the tree.
-        unsafe {
-            assert_eq!(layout_next_cell(pa), pb);
-            assert!(layout_next_cell(pc).is_null());
-            assert_eq!(layout_children(pr).collect::<Vec<_>>(), [pa, pb, pc]);
-        }
         assert_eq!(t.prev_sibling(a), None);
         assert_eq!(t.prev_sibling(c), Some(b));
         assert_eq!(t.next_sibling(a), Some(b));
@@ -649,8 +510,6 @@ mod tests {
         assert_eq!(ids(&t, root), [c, a, b, d]);
         t.replace_in(root, b, d);
         assert_eq!(ids(&t, root), [c, a, d, d]);
-        // The mirrors are the cells.
-        assert_eq!(t.get(root).unwrap().cells[2].ptr.as_ptr(), t.ptr(d));
     }
 
     #[test]
@@ -677,7 +536,6 @@ mod tests {
         assert_eq!(t.cells.len(), 3);
         for k in [a, b, c] {
             assert_eq!(t.get(k).unwrap().parent, None);
-            assert!(t.get(k).unwrap().parent_ptr.is_null());
         }
         assert!(t.get(root).is_none() && t.get(node).is_none());
     }

@@ -42,9 +42,8 @@ unsafe fn cmd_break_pane_float(
     wp: *mut window_pane,
 ) -> cmd_retval {
     unsafe {
-        let lc = pane_cell(wp);
+        let wid = window_id_of(w);
         let lines = window_get_pane_lines(w);
-        let fg = &raw mut (*lc).fg;
 
         if window_pane_is_floating(wp) {
             cmdq_error!(item, "pane is already floating");
@@ -54,18 +53,24 @@ unsafe fn cmd_break_pane_float(
             cmdq_error!(item, "can't float a pane while window is zoomed");
             return cmd_retval::CMD_RETURN_ERROR;
         }
+        // A pane that is not floating and not hidden by the zoom has a cell.
+        let Some((_, lc)) = layout_pane_cell(pane_id_of(wp)) else {
+            return cmd_retval::CMD_RETURN_NORMAL;
+        };
 
+        // The parse changes the geometry that the cell had as a floating cell, also when it fails.
+        let mut fg = layout_cell_floating_geometry(wid, lc).unwrap_or_else(layout_geometry_init);
         let mut cmd_args = CommandArgs::new(item, args);
-        if let Err(cause) =
-            layout_floating_args_parse(&mut cmd_args, lines, window_id_of(w), &mut *fg)
-        {
+        let parsed = layout_floating_args_parse(&mut cmd_args, lines, wid, &mut fg);
+        layout_set_cell_floating_geometry(wid, lc, fg);
+        if let Err(cause) = parsed {
             cmdq_error!(item, "failed to float pane: {}", cause);
             return cmd_retval::CMD_RETURN_ERROR;
         }
-        layout_remove_tile(window_id_of(w), (*lc).id);
-        layout_set_size(lc, (*fg).sx, (*fg).sy, (*fg).xoff, (*fg).yoff);
+        layout_remove_tile(wid, lc);
+        layout_set_cell_size(wid, lc, fg.sx, fg.sy, fg.xoff, fg.yoff);
 
-        (*lc).flags |= LAYOUT_CELL_FLOATING;
+        layout_set_cell_floating(wid, lc, true);
         window_pane_list_insert(w, PaneList::ZIndex, wp, PaneListPos::Head);
 
         if !args_has(args, 'd') {

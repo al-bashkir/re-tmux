@@ -408,8 +408,7 @@ unsafe fn cmd_split_window_mouse_resize(c: *mut client, m: *mut mouse_event) {
             return;
         }
         let w = (*wp).window;
-        let lc = pane_cell(wp);
-        if lc.is_null() {
+        if layout_pane_geometry(pane_id_of(wp)).is_none() {
             return;
         }
 
@@ -440,7 +439,7 @@ unsafe fn cmd_split_window_mouse_resize(c: *mut client, m: *mut mouse_event) {
         let xoff = xoff.clamp(0, i64::from((*w).sx)) as i32;
         let yoff = yoff.clamp(0, i64::from((*w).sy)) as i32;
 
-        layout_set_size(lc, sx, sy, xoff, yoff);
+        layout_set_pane_geometry(pane_id_of(wp), layout_geometry { sx, sy, xoff, yoff });
         layout_fix_panes(window_id_of(w), None);
         server_redraw_window(w);
         server_redraw_window_borders(w);

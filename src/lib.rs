@@ -1780,8 +1780,6 @@ struct layout_cell {
     flags: i32,
 
     parent: Option<LayoutCellId>,
-    /// The address of the parent: a mirror of `parent` for the code that follows pointers.
-    parent_ptr: *mut layout_cell,
 
     g: layout_geometry,
     /// Size and position the cell had as a floating cell (`u32::MAX` / `i32::MAX`: none).

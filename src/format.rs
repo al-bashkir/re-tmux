@@ -2773,30 +2773,28 @@ pub unsafe fn format_cb_pane_unzoomed_height(ft: *mut format_tree) -> format_tab
             return format_table_type::None;
         }
         let w = (*wp).window;
+        let wpid = pane_id_of(wp);
 
-        let mut lc = pane_saved_cell(wp);
-        if lc.is_null() {
-            lc = pane_cell(wp);
-        }
-        if lc.is_null() {
+        let Some((cw, lc, saved)) = layout_pane_unzoomed_cell(wpid) else {
             return format_table_type::None;
-        }
-        let mut sy = (*lc).g.sy;
-        let floating = (*lc).flags & LAYOUT_CELL_FLOATING != 0;
+        };
+        let (Some(g), Some(flags)) = (layout_cell_geometry(cw, lc), layout_cell_flags(cw, lc))
+        else {
+            return format_table_type::None;
+        };
+        let mut sy = g.sy;
+        let floating = flags & LAYOUT_CELL_FLOATING != 0;
 
-        let mut root = window_layout_saved_root(w);
-        if root.is_null() {
-            root = window_layout_root(w);
-        }
-        let status = if lc == pane_saved_cell(wp) && !floating {
+        let root = layout_unzoomed_root(cw);
+        let status = if saved && !floating {
             window_get_pane_status(w)
         } else {
             window_pane_get_pane_status(wp)
         };
         let status: pane_status = pane_status::try_from(status).unwrap();
         if !floating
-            && !root.is_null()
-            && layout_add_horizontal_border(w, root, lc, status)
+            && root.is_some()
+            && layout_add_horizontal_border(cw, root, lc, status)
             && sy > 1
         {
             sy -= 1;
@@ -2814,15 +2812,13 @@ pub unsafe fn format_cb_pane_unzoomed_width(ft: *mut format_tree) -> format_tabl
             return format_table_type::None;
         }
 
-        let mut lc = pane_saved_cell(wp);
-        let saved = !lc.is_null();
-        if lc.is_null() {
-            lc = pane_cell(wp);
-        }
-        if lc.is_null() {
+        let Some((cw, lc, saved)) = layout_pane_unzoomed_cell(pane_id_of(wp)) else {
             return format_table_type::None;
-        }
-        let mut sx = (*lc).g.sx;
+        };
+        let Some(g) = layout_cell_geometry(cw, lc) else {
+            return format_table_type::None;
+        };
+        let mut sx = g.sx;
 
         if (saved
             && !SCREEN_IS_ALTERNATE(&raw mut (*wp).base)

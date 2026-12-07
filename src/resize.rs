@@ -50,12 +50,20 @@ pub unsafe fn resize_window(w: *mut window, mut sx: u32, mut sy: u32, xpixel: i3
         layout_resize(window_id_of(w), sx, sy);
 
         // Resize the window, it can be no smaller than the layout.
-        let root = window_layout_root(w);
-        if sx < (*root).g.sx {
-            sx = (*root).g.sx;
+        // A window always has a layout; the size 0 only keeps this code sound without one.
+        let root = layout_root(window_id_of(w))
+            .and_then(|root| layout_cell_geometry(window_id_of(w), root))
+            .unwrap_or(layout_geometry {
+                sx: 0,
+                sy: 0,
+                xoff: 0,
+                yoff: 0,
+            });
+        if sx < root.sx {
+            sx = root.sx;
         }
-        if sy < (*root).g.sy {
-            sy = (*root).g.sy;
+        if sy < root.sy {
+            sy = root.sy;
         }
         window_resize(w, sx, sy, xpixel, ypixel);
         log_debug!(
@@ -64,8 +72,8 @@ pub unsafe fn resize_window(w: *mut window, mut sx: u32, mut sy: u32, xpixel: i3
             (*w).id,
             sx,
             sy,
-            (*root).g.sx,
-            (*root).g.sy,
+            root.sx,
+            root.sy,
         );
 
         // Restore the window zoom state.

@@ -782,11 +782,12 @@ unsafe fn window_destroy(w: *mut window) {
         }
         with_state(|s| s.windows.close(WindowId((*w).id)));
 
-        if !window_layout_root(w).is_null() {
-            layout_free_cell(w, window_layout_root(w), false);
+        let wid = WindowId((*w).id);
+        if let Some(root) = layout_root(wid) {
+            layout_free_cell_id(wid, root, false);
         }
-        if !window_layout_saved_root(w).is_null() {
-            layout_free_cell(w, window_layout_saved_root(w), false);
+        if let Some(root) = layout_saved_root(wid) {
+            layout_free_cell_id(wid, root, false);
         }
         free((*w).old_layout as _);
 

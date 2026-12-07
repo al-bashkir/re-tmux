@@ -264,14 +264,13 @@ unsafe fn cmd_resize_pane_mouse_resize_move_floating(c: *mut client, m: *mut mou
         };
         let wp = wp.as_ptr();
         let w = (*wl).window;
-        let lc = pane_cell(wp);
-        if lc.is_null() {
+        let Some(lcg) = layout_pane_geometry(pane_id_of(wp)) else {
             return;
-        }
+        };
         let (sx, sy) = ((*wp).sx as i64, (*wp).sy as i64);
         let (wxoff, wyoff) = ((*wp).xoff as i64, (*wp).yoff as i64);
-        let (lcsx, lcsy) = ((*lc).g.sx as i64, (*lc).g.sy as i64);
-        let (lcxoff, lcyoff) = ((*lc).g.xoff as i64, (*lc).g.yoff as i64);
+        let (lcsx, lcsy) = (lcg.sx as i64, lcg.sy as i64);
+        let (lcxoff, lcyoff) = (lcg.xoff as i64, lcg.yoff as i64);
 
         // The left and right borders are outside the scrollbar.
         let sb_pos = (*w).sb_pos;
@@ -366,7 +365,15 @@ unsafe fn cmd_resize_pane_mouse_resize_move_floating(c: *mut client, m: *mut mou
             return;
         }
 
-        layout_set_size(lc, new_sx, new_sy, new_xoff, new_yoff);
+        layout_set_pane_geometry(
+            pane_id_of(wp),
+            layout_geometry {
+                sx: new_sx,
+                sy: new_sy,
+                xoff: new_xoff,
+                yoff: new_yoff,
+            },
+        );
         layout_fix_panes(window_id_of(w), None);
         server_redraw_window(w);
         server_redraw_window_borders(w);

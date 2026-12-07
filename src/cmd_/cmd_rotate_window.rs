@@ -65,17 +65,13 @@ unsafe fn cmd_rotate_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
                     break;
                 }
                 (*wp).layout_cell = (*wp2).layout_cell;
-                if !pane_cell(wp).is_null() {
-                    layout_cell_set_pane(pane_cell(wp), wp);
-                }
+                layout_pane_claim_cell(pane_id_of(wp));
                 (*wp).xoff = (*wp2).xoff;
                 (*wp).yoff = (*wp2).yoff;
                 window_pane_resize(wp, (*wp2).sx, (*wp2).sy);
             }
             (*wp).layout_cell = lc;
-            if !pane_cell(wp).is_null() {
-                layout_cell_set_pane(pane_cell(wp), wp);
-            }
+            layout_pane_claim_cell(pane_id_of(wp));
             (*wp).xoff = xoff;
             (*wp).yoff = yoff;
             window_pane_resize(wp, sx, sy);
@@ -100,17 +96,13 @@ unsafe fn cmd_rotate_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_r
                     break;
                 }
                 (*wp).layout_cell = (*wp2).layout_cell;
-                if !pane_cell(wp).is_null() {
-                    layout_cell_set_pane(pane_cell(wp), wp);
-                }
+                layout_pane_claim_cell(pane_id_of(wp));
                 (*wp).xoff = (*wp2).xoff;
                 (*wp).yoff = (*wp2).yoff;
                 window_pane_resize(wp, (*wp2).sx, (*wp2).sy);
             }
             (*wp).layout_cell = lc;
-            if !pane_cell(wp).is_null() {
-                layout_cell_set_pane(pane_cell(wp), wp);
-            }
+            layout_pane_claim_cell(pane_id_of(wp));
             (*wp).xoff = xoff;
             (*wp).yoff = yoff;
             window_pane_resize(wp, sx, sy);

@@ -105,11 +105,14 @@ unsafe fn cmd_join_pane_place(
 ) -> cmd_retval {
     unsafe {
         let w = (*wl).window;
-        let lc = pane_cell(wp);
+        // The caller made sure that the pane is floating, so it has a cell.
+        let Some(lcg) = layout_pane_geometry(pane_id_of(wp)) else {
+            return cmd_retval::CMD_RETURN_NORMAL;
+        };
         let (wx, wy) = ((*w).sx as i32, (*w).sy as i32);
-        let (px, py) = ((*lc).g.sx as i32, (*lc).g.sy as i32);
-        let mut xoff = (*lc).g.xoff;
-        let mut yoff = (*lc).g.yoff;
+        let (px, py) = (lcg.sx as i32, lcg.sy as i32);
+        let mut xoff = lcg.xoff;
+        let mut yoff = lcg.yoff;
         // The cells of a pane with a border start one cell in.
         let border = i32::from(window_pane_get_pane_lines(wp) != pane_lines::PANE_LINES_NONE);
 
@@ -184,9 +187,8 @@ unsafe fn cmd_join_pane_place(
             }
         }
 
-        if xoff != (*lc).g.xoff || yoff != (*lc).g.yoff {
-            (*lc).g.xoff = xoff;
-            (*lc).g.yoff = yoff;
+        if xoff != lcg.xoff || yoff != lcg.yoff {
+            layout_set_pane_offsets(pane_id_of(wp), xoff, yoff);
             layout_fix_panes(window_id_of(w), None);
         }
         redraw_invalidate_scene(w);
@@ -206,9 +208,12 @@ unsafe fn cmd_join_pane_move(
 ) -> cmd_retval {
     unsafe {
         let w = (*wl).window;
-        let lc = pane_cell(wp);
-        let mut xoff = (*lc).g.xoff;
-        let mut yoff = (*lc).g.yoff;
+        // The caller made sure that the pane is floating, so it has a cell.
+        let Some(lcg) = layout_pane_geometry(pane_id_of(wp)) else {
+            return cmd_retval::CMD_RETURN_NORMAL;
+        };
+        let mut xoff = lcg.xoff;
+        let mut yoff = lcg.yoff;
         let mut cause: *mut u8 = null_mut();
         let lines = window_pane_get_pane_lines(wp);
 
@@ -278,9 +283,8 @@ unsafe fn cmd_join_pane_move(
             }
         }
 
-        if xoff != (*lc).g.xoff || yoff != (*lc).g.yoff {
-            (*lc).g.xoff = xoff;
-            (*lc).g.yoff = yoff;
+        if xoff != lcg.xoff || yoff != lcg.yoff {
+            layout_set_pane_offsets(pane_id_of(wp), xoff, yoff);
             layout_fix_panes(window_id_of(w), None);
             events_fire_window("window-layout-changed", window_id_of(w));
             server_redraw_window(w);
@@ -333,17 +337,17 @@ unsafe fn cmd_join_pane_mouse_move(c: *mut client, m: *mut mouse_event) {
             return;
         };
         let w = (*wl).window;
-        let lc = pane_cell(wp.as_ptr());
-        if lc.is_null() {
+        let Some(lcg) = layout_pane_geometry(pane_id_of(wp.as_ptr())) else {
             return;
-        }
+        };
 
         let (x, y) = cmd_resize_pane_mouse_position(&*m, (*m).x, (*m).y);
         let (lx, ly) = cmd_resize_pane_mouse_position(&*m, (*m).lx, (*m).ly);
 
         if x != lx || y != ly {
-            (*lc).g.xoff = (i64::from((*lc).g.xoff) + (x - lx)).clamp(0, i64::from((*w).sx)) as i32;
-            (*lc).g.yoff = (i64::from((*lc).g.yoff) + (y - ly)).clamp(0, i64::from((*w).sy)) as i32;
+            let xoff = (i64::from(lcg.xoff) + (x - lx)).clamp(0, i64::from((*w).sx)) as i32;
+            let yoff = (i64::from(lcg.yoff) + (y - ly)).clamp(0, i64::from((*w).sy)) as i32;
+            layout_set_pane_offsets(pane_id_of(wp.as_ptr()), xoff, yoff);
             layout_fix_panes(window_id_of(w), None);
             server_redraw_window(w);
             server_redraw_window_borders(w);
@@ -404,7 +408,7 @@ unsafe fn cmd_join_pane_tile(
     wp: *mut window_pane,
 ) -> cmd_retval {
     unsafe {
-        let lc = pane_cell(wp);
+        let wid = window_id_of(w);
 
         if !window_pane_is_floating(wp) {
             cmdq_error!(item, "pane is not floating");
@@ -414,14 +418,20 @@ unsafe fn cmd_join_pane_tile(
             cmdq_error!(item, "can't tile a pane while window is zoomed");
             return cmd_retval::CMD_RETURN_ERROR;
         }
+        // A floating pane has a cell.
+        let Some((_, lc)) = layout_pane_cell(pane_id_of(wp)) else {
+            return cmd_retval::CMD_RETURN_NORMAL;
+        };
 
-        (*lc).fg = (*lc).g;
+        if let Some(g) = layout_cell_geometry(wid, lc) {
+            layout_set_cell_floating_geometry(wid, lc, g);
+        }
 
-        if !layout_insert_tile(window_id_of(w), Some((*lc).id)) {
+        if !layout_insert_tile(wid, Some(lc)) {
             cmdq_error!(item, "no space for a new pane");
             return cmd_retval::CMD_RETURN_ERROR;
         }
-        (*lc).flags &= !LAYOUT_CELL_FLOATING;
+        layout_set_cell_floating(wid, lc, false);
 
         window_pane_list_insert(w, PaneList::ZIndex, wp, PaneListPos::Tail);
 

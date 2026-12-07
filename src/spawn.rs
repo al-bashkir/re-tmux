@@ -383,9 +383,9 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
                 }
 
                 if (*sc).flags.intersects(spawn_flags::SPAWN_FLOATING)
-                    && (*new_wp).layout_cell.is_some()
+                    && let Some((cw, lc)) = layout_pane_cell(pane_id_of(new_wp))
                 {
-                    (*pane_cell(new_wp)).flags |= LAYOUT_CELL_FLOATING;
+                    layout_set_cell_floating(cw, lc, true);
                 }
                 if (*sc).flags.intersects(spawn_flags::SPAWN_FLOATOVERZOOM) {
                     (*new_wp).flags |= window_pane_flags::PANE_FLOATOVERZOOM;

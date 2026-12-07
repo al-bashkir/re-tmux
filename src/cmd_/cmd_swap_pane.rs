@@ -38,7 +38,7 @@ unsafe fn cmd_swap_pane_next_tiled_pane(
     mut wp: *mut window_pane,
 ) -> *mut window_pane {
     unsafe {
-        while !wp.is_null() && !layout_cell_is_tiled(pane_cell(wp)) {
+        while !wp.is_null() && !layout_pane_is_tiled(pane_id_of(wp)) {
             wp = window_pane_next(w, wp);
         }
         wp
@@ -51,7 +51,7 @@ unsafe fn cmd_swap_pane_prev_tiled_pane(
     mut wp: *mut window_pane,
 ) -> *mut window_pane {
     unsafe {
-        while !wp.is_null() && !layout_cell_is_tiled(pane_cell(wp)) {
+        while !wp.is_null() && !layout_pane_is_tiled(pane_id_of(wp)) {
             wp = window_pane_prev(w, wp);
         }
         wp
@@ -145,12 +145,7 @@ unsafe fn cmd_swap_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retva
                 window_pane_list_insert(dst_w, PaneList::ZIndex, src_wp, pos);
             }
 
-            let src_lc = pane_cell(src_wp);
-            let dst_lc = pane_cell(dst_wp);
-            layout_cell_set_pane(src_lc, dst_wp);
-            pane_set_cell(dst_wp, src_lc);
-            layout_cell_set_pane(dst_lc, src_wp);
-            pane_set_cell(src_wp, dst_lc);
+            layout_swap_pane_cells(pane_id_of(src_wp), pane_id_of(dst_wp));
 
             window_pane_link_window(src_wp, dst_w);
             options_set_parent(&mut *(*src_wp).options_ptr(), (*dst_w).options_ptr());

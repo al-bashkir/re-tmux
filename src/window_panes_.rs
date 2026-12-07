@@ -435,21 +435,24 @@ unsafe fn window_panes_get_session(
     }
 }
 
-/// The cell of a pane in the layout that it had before the window was zoomed.
-unsafe fn window_panes_cell(wp: *mut window_pane) -> *mut layout_cell {
+/// The cell of a pane in the layout that it had before the window was zoomed, with its window.
+unsafe fn window_panes_cell(wp: *mut window_pane) -> Option<(WindowId, LayoutCellId)> {
     unsafe {
-        if (*wp).saved_layout_cell.is_none() {
-            pane_cell(wp)
+        let wp_id = pane_id_of(wp);
+        let cell = if (*wp).saved_layout_cell.is_none() {
+            layout_pane_cell(wp_id)
         } else {
-            pane_saved_cell(wp)
-        }
+            layout_pane_saved_cell(wp_id)
+        };
+        cell.filter(|&(w, lc)| layout_cell_flags(w, lc).is_some())
     }
 }
 
 unsafe fn window_panes_pane_floating(wp: *mut window_pane) -> bool {
     unsafe {
-        let lc = window_panes_cell(wp);
-        !lc.is_null() && (*lc).flags & LAYOUT_CELL_FLOATING != 0
+        window_panes_cell(wp)
+            .and_then(|(w, lc)| layout_cell_flags(w, lc))
+            .is_some_and(|flags| flags & LAYOUT_CELL_FLOATING != 0)
     }
 }
 
@@ -461,22 +464,20 @@ unsafe fn window_panes_pane_visible(wp: *mut window_pane) -> bool {
 /// off the pane.
 unsafe fn window_panes_get_geometry(
     wp: *mut window_pane,
-    root: *mut layout_cell,
+    root: LayoutCellId,
     osx: u32,
     osy: u32,
     dsx: u32,
     dsy: u32,
 ) -> Option<(u32, u32, u32, u32)> {
     unsafe {
-        let lc = window_panes_cell(wp);
-        if lc.is_null() {
-            return None;
-        }
-        let (x, mut y, sx, mut sy) = window_panes_place(&(*lc).g, osx, osy, dsx, dsy)?;
+        let (w, lc) = window_panes_cell(wp)?;
+        let g = layout_cell_geometry(w, lc)?;
+        let (x, mut y, sx, mut sy) = window_panes_place(&g, osx, osy, dsx, dsy)?;
 
         let status = pane_status::try_from(window_get_pane_status((*wp).window))
             .unwrap_or(pane_status::PANE_STATUS_OFF);
-        if layout_add_horizontal_border((*wp).window, root, lc, status) && sy > 1 {
+        if layout_add_horizontal_border(w, Some(root), lc, status) && sy > 1 {
             if status == pane_status::PANE_STATUS_TOP {
                 y += 1;
             }
@@ -504,52 +505,24 @@ unsafe fn window_panes_get_border_cell(data: *mut window_panes_modedata) -> grid
     }
 }
 
-unsafe fn window_panes_next_tiled_cell(lc: *mut layout_cell) -> *mut layout_cell {
-    unsafe {
-        let mut next = layout_next_cell(lc);
-        while !next.is_null() {
-            if (*next).flags & LAYOUT_CELL_FLOATING == 0 {
-                return next;
-            }
-            next = layout_next_cell(next);
-        }
-        null_mut()
-    }
-}
-
 /// Call `f` with the line between each tiled cell and the next one below `lc`.
-unsafe fn window_panes_each_line(
-    lc: *mut layout_cell,
-    osx: u32,
-    osy: u32,
-    dsx: u32,
-    dsy: u32,
+fn window_panes_each_line(
+    w: WindowId,
+    lc: LayoutCellId,
+    (osx, osy): (u32, u32),
+    (dsx, dsy): (u32, u32),
     f: &mut impl FnMut(&window_panes_line),
 ) {
-    unsafe {
-        if (*lc).type_ == layout_type::LAYOUT_WINDOWPANE {
-            return;
-        }
-
-        for lcchild in layout_children(lc) {
-            window_panes_each_line(lcchild, osx, osy, dsx, dsy, f);
-            if (*lcchild).flags & LAYOUT_CELL_FLOATING != 0 {
-                continue;
-            }
-            if window_panes_next_tiled_cell(lcchild).is_null() {
-                continue;
-            }
-
-            let left_right = (*lc).type_ == layout_type::LAYOUT_LEFTRIGHT;
-            f(&window_panes_cell_line(
-                left_right,
-                &(*lc).g,
-                &(*lcchild).g,
-                (osx, osy),
-                (dsx, dsy),
-            ));
-        }
-    }
+    layout_each_tiled_gap(w, lc, &mut |type_, g, cg| {
+        let left_right = type_ == layout_type::LAYOUT_LEFTRIGHT;
+        f(&window_panes_cell_line(
+            left_right,
+            g,
+            cg,
+            (osx, osy),
+            (dsx, dsy),
+        ));
+    });
 }
 
 /// The line after the cell `cg` in its parent `g`: a vertical line at the right end of the cell
@@ -583,7 +556,7 @@ fn window_panes_cell_line(
 unsafe fn window_panes_mark_pane_status_borders(
     borders: &mut window_panes_borders,
     w: *mut window,
-    root: *mut layout_cell,
+    root: LayoutCellId,
     osx: u32,
     osy: u32,
     dsx: u32,
@@ -601,12 +574,15 @@ unsafe fn window_panes_mark_pane_status_borders(
                 continue;
             }
 
-            let lc = window_panes_cell(wp);
-            if lc.is_null() || !layout_add_horizontal_border(w, root, lc, status) {
+            let Some((cw, lc)) = window_panes_cell(wp) else {
+                continue;
+            };
+            if !layout_add_horizontal_border(cw, Some(root), lc, status) {
                 continue;
             }
-
-            let g = &(*lc).g;
+            let Some(g) = layout_cell_geometry(cw, lc) else {
+                continue;
+            };
             let x = window_panes_map(g.xoff as u32, osx, dsx);
             let x2 = window_panes_map((g.xoff as u32).wrapping_add(g.sx), osx, dsx);
             let y = if status == pane_status::PANE_STATUS_TOP {
@@ -628,11 +604,17 @@ unsafe fn window_panes_get_floating_borders(
     dsy: u32,
 ) -> Option<(i32, i32, i32, i32)> {
     unsafe {
-        let lc = window_panes_cell(wp);
-        if lc.is_null() || (*lc).flags & LAYOUT_CELL_FLOATING == 0 {
+        let (w, lc) = window_panes_cell(wp)?;
+        if layout_cell_flags(w, lc)? & LAYOUT_CELL_FLOATING == 0 {
             return None;
         }
-        Some(window_panes_frame(&(*lc).g, osx, osy, dsx, dsy))
+        Some(window_panes_frame(
+            &layout_cell_geometry(w, lc)?,
+            osx,
+            osy,
+            dsx,
+            dsy,
+        ))
     }
 }
 
@@ -680,7 +662,7 @@ unsafe fn window_panes_draw_map(
 unsafe fn window_panes_draw_borders(
     ctx: *mut screen_write_ctx,
     w: *mut window,
-    lc: *mut layout_cell,
+    lc: LayoutCellId,
     gc: &grid_cell,
     osx: u32,
     osy: u32,
@@ -692,10 +674,12 @@ unsafe fn window_panes_draw_borders(
             return;
         }
 
+        let wid = window_id_of(w);
         let mut borders = window_panes_borders::new(dsx, dsy);
-        window_panes_each_line(lc, osx, osy, dsx, dsy, &mut |line| borders.mark_line(line));
+        let (os, ds) = ((osx, osy), (dsx, dsy));
+        window_panes_each_line(wid, lc, os, ds, &mut |line| borders.mark_line(line));
         window_panes_mark_pane_status_borders(&mut borders, w, lc, osx, osy, dsx, dsy);
-        window_panes_each_line(lc, osx, osy, dsx, dsy, &mut |line| borders.join_line(line));
+        window_panes_each_line(wid, lc, os, ds, &mut |line| borders.join_line(line));
 
         window_panes_draw_map(ctx, &borders, gc);
     }
@@ -1020,7 +1004,7 @@ unsafe fn window_panes_draw_pane(
     data: *mut window_panes_modedata,
     ctx: *mut screen_write_ctx,
     wp: *mut window_pane,
-    root: *mut layout_cell,
+    root: LayoutCellId,
     osx: u32,
     osy: u32,
     dsx: u32,
@@ -1078,15 +1062,14 @@ unsafe fn window_panes_draw_screen(wme: NonNull<window_mode_entry>) {
         let Some((_, _, w)) = window_panes_get_source(data) else {
             return;
         };
-        let mut root = window_layout_saved_root(w);
-        if root.is_null() {
-            root = window_layout_root(w);
-        }
-        if root.is_null() {
+        let Some(root) = layout_unzoomed_root(window_id_of(w)) else {
             return;
-        }
+        };
+        let Some(root_g) = layout_cell_geometry(window_id_of(w), root) else {
+            return;
+        };
 
-        let (osx, osy) = ((*root).g.sx, (*root).g.sy);
+        let (osx, osy) = (root_g.sx, root_g.sy);
         let sx = screen_size_x(&raw const (*data).screen);
         let sy = screen_size_y(&raw const (*data).screen);
 

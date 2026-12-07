@@ -474,11 +474,12 @@ unsafe fn redraw_check_two_pane_colours(w: *mut window) -> Option<layout_type> {
                 continue;
             }
             count += 1;
-            let parent = (*pane_cell(wp)).parent_ptr;
-            if count > 2 || parent.is_null() {
+            let parent =
+                layout_pane_cell(pane_id_of(wp)).and_then(|(w, lc)| layout_parent_type(w, lc));
+            if count > 2 {
                 return None;
             }
-            type_ = (*parent).type_;
+            type_ = parent?;
         }
         if count == 2 { Some(type_) } else { None }
     }
