@@ -2318,11 +2318,23 @@ pub fn window_pane_printable_flags_id(wp: PaneId) -> String {
     flags
 }
 
-/// Is a pane floating? False if the pane is gone.
-fn pane_is_floating_id(wp: PaneId) -> bool {
-    let p = pane_ptr_any(wp);
-    // SAFETY: the table gives a pointer to a live or closed pane, or null.
-    !p.is_null() && unsafe { window_pane_is_floating(p) }
+/// Is a pane floating? False if the pane is gone. The flag is in the layout cell of the pane,
+/// which is in the layout of the window of the pane.
+fn pane_is_floating_id(id: PaneId) -> bool {
+    let Some((cell, w)) = with_state(|st| st.panes.with_any(id, |p| (p.layout_cell, p.window_id)))
+    else {
+        return false;
+    };
+    let (Some(cell), Some(w)) = (cell, w) else {
+        return false;
+    };
+    with_state(|st| {
+        st.windows.with_any(w, |win| {
+            win.layout
+                .get(cell)
+                .is_some_and(|lc| lc.flags & LAYOUT_CELL_FLOATING != 0)
+        })
+    }) == Some(true)
 }
 
 /// The flags of a pane for the `pane_flags` format (adapter for the old code that has pointers).
@@ -3253,8 +3265,23 @@ pub unsafe fn window_pane_is_visible(wp: *const window_pane) -> bool {
     }
 }
 
+/// Has the program in the pane exited (or has the pane no pty)? A pane that is gone has.
+pub fn window_pane_exited_id(id: PaneId) -> bool {
+    with_state(|st| {
+        st.panes.with_any(id, |p| {
+            p.fd == -1 || p.flags.intersects(window_pane_flags::PANE_EXITED)
+        })
+    })
+    .unwrap_or(true)
+}
+
+/// Has the program in the pane exited? (adapter for the old callers that have a pointer)
+///
+/// # Safety
+/// `wp` is a live or closed pane.
 pub unsafe fn window_pane_exited(wp: *mut window_pane) -> bool {
-    unsafe { (*wp).fd == -1 || (*wp).flags.intersects(window_pane_flags::PANE_EXITED) }
+    // SAFETY: the caller gives a valid pane.
+    window_pane_exited_id(unsafe { pane_id_of(wp) })
 }
 
 pub unsafe fn window_pane_search(
@@ -3377,17 +3404,25 @@ fn window_facts(w: WindowId) -> Option<WindowFacts> {
     .flatten()
 }
 
-/// Does the mode that shows in a pane (the first of its modes) hide the scrollbars? (adapter for
-/// the mode code, which owns the list of modes.)
+/// The mode that shows in a pane (the first of its modes): its address, to compare with the
+/// mode statics, and its flags. None if the pane is gone or has no mode. (Adapter for the mode
+/// code, which owns the list of modes: the function follows the field `modes` of the pane.)
+fn pane_first_mode(id: PaneId) -> Option<(*const window_mode, i32)> {
+    let wme =
+        with_state(|st| st.panes.with_any(id, |p| NonNull::new(p.modes.tqh_first))).flatten()?;
+    // SAFETY: `wme` is the first entry of the list `modes` of the pane. Only the functions that
+    // set and reset a mode (and the free of the pane) change the list, and each one takes an
+    // entry out of the list before it frees it. `mode` of an entry is the pointer that
+    // `window_pane_set_mode` got, a mode static, which is valid for the whole run.
+    unsafe {
+        let mode = (*wme.as_ptr()).mode;
+        Some((mode, (*mode).flags))
+    }
+}
+
+/// Does the mode that shows in a pane (the first of its modes) hide the scrollbars?
 fn pane_mode_hides_scrollbars(id: PaneId) -> bool {
-    let Some(wme) =
-        with_state(|st| st.panes.with_any(id, |p| NonNull::new(p.modes.tqh_first))).flatten()
-    else {
-        return false;
-    };
-    // SAFETY: the entry is the first of the modes of the pane, and its mode is valid as long as
-    // the entry is. Only the mode functions change the list, and none runs here.
-    unsafe { (*(*wme.as_ptr()).mode).flags & WINDOW_MODE_HIDE_SCROLLBARS != 0 }
+    pane_first_mode(id).is_some_and(|(_, flags)| flags & WINDOW_MODE_HIDE_SCROLLBARS != 0)
 }
 
 /// What the functions that find a pane by its place know of a pane, read by `pane_geometry_in`.
@@ -4679,427 +4714,696 @@ pub unsafe fn window_pane_default_cursor(wp: *mut window_pane) {
     }
 }
 
-/// Return true if scrollbar is or should be displayed.
-pub unsafe fn window_pane_show_scrollbar(wp: *mut window_pane) -> bool {
-    unsafe {
-        if SCREEN_IS_ALTERNATE(&raw mut (*wp).base) {
+/// What the scrollbar functions need of a pane and of its window, read in one scope by
+/// `scrollbar_facts`.
+#[derive(Clone, Copy)]
+struct ScrollbarFacts {
+    /// The pane shows its alternate screen: it has no scrollbar.
+    alternate: bool,
+    /// Is the window zoomed?
+    zoomed: bool,
+    /// The active pane of the window.
+    active: Option<PaneId>,
+    /// The option `pane-scrollbars` of the window (see `window.sb`).
+    sb: i32,
+    /// Is the auto-hide scrollbar of the pane shown now?
+    auto_visible: bool,
+}
+
+/// Read what the scrollbar functions need. None if the pane or its window is gone.
+fn scrollbar_facts(id: PaneId) -> Option<ScrollbarFacts> {
+    let (alternate, auto_visible, w) = with_state(|st| {
+        st.panes.with_any(id, |p| {
+            (p.base.saved_grid.is_some(), p.sb_auto_visible, p.window_id)
+        })
+    })?;
+    with_state(|st| {
+        st.windows.with_any(w?, |win| ScrollbarFacts {
+            alternate,
+            zoomed: win.flags.intersects(window_flag::ZOOMED),
+            active: win.active_id,
+            sb: win.sb,
+            auto_visible,
+        })
+    })
+}
+
+impl ScrollbarFacts {
+    /// Is the scrollbar of the pane `id` shown, or does it show when a mode starts?
+    fn shows(&self, id: PaneId) -> bool {
+        if self.alternate {
             return false;
         }
-        let w = (*wp).window;
-        if (*w).flags.intersects(window_flag::ZOOMED) && !(*w).active.is_null() {
-            let wme = tailq_first(&raw mut (*(*w).active).modes);
-            if !wme.is_null() && (*(*wme).mode).flags & WINDOW_MODE_HIDE_SCROLLBARS != 0 {
-                return false;
-            }
+        if self.zoomed && self.active.is_some_and(pane_mode_hides_scrollbars) {
+            return false;
         }
-        let sb_option = (*w).sb;
-        sb_option == PANE_SCROLLBARS_ALWAYS
-            || sb_option == PANE_SCROLLBARS_AUTOHIDE
-            || (sb_option == PANE_SCROLLBARS_MODAL && window_pane_mode(wp) != WINDOW_PANE_NO_MODE)
+        self.sb == PANE_SCROLLBARS_ALWAYS
+            || self.sb == PANE_SCROLLBARS_AUTOHIDE
+            || (self.sb == PANE_SCROLLBARS_MODAL && window_pane_mode_id(id) != WINDOW_PANE_NO_MODE)
+    }
+
+    /// Is the scrollbar a modal or auto-hide one (so it hides again after a timeout)?
+    fn auto_hide(&self) -> bool {
+        self.sb == PANE_SCROLLBARS_MODAL || self.sb == PANE_SCROLLBARS_AUTOHIDE
     }
 }
 
 /// Does the scrollbar take space from the pane? Only a scrollbar that is always on does: an
 /// auto-hide or modal scrollbar is drawn over the pane.
-pub unsafe fn window_pane_scrollbar_reserve(wp: *mut window_pane) -> bool {
-    unsafe { window_pane_show_scrollbar(wp) && (*(*wp).window).sb == PANE_SCROLLBARS_ALWAYS }
+pub fn window_pane_scrollbar_reserve_id(id: PaneId) -> bool {
+    scrollbar_facts(id).is_some_and(|f| f.shows(id) && f.sb == PANE_SCROLLBARS_ALWAYS)
 }
 
-/// Is the scrollbar of the pane a modal or auto-hide one (so it hides again after a timeout)?
-unsafe fn window_pane_scrollbar_auto_hide(wp: *mut window_pane) -> bool {
-    unsafe {
-        let sb_option = (*(*wp).window).sb;
-        sb_option == PANE_SCROLLBARS_MODAL || sb_option == PANE_SCROLLBARS_AUTOHIDE
-    }
+/// Does the scrollbar take space from the pane? (adapter for the old callers that have a pointer)
+///
+/// # Safety
+/// `wp` is a live or closed pane.
+pub unsafe fn window_pane_scrollbar_reserve(wp: *mut window_pane) -> bool {
+    // SAFETY: the caller gives a valid pane.
+    window_pane_scrollbar_reserve_id(unsafe { pane_id_of(wp) })
 }
 
 /// Is the scrollbar drawn over the pane (it can be hidden) rather than beside it?
+pub fn window_pane_scrollbar_overlay_id(id: PaneId) -> bool {
+    scrollbar_facts(id).is_some_and(|f| f.shows(id) && f.auto_hide())
+}
+
+/// Is the scrollbar drawn over the pane? (adapter for the old callers that have a pointer)
+///
+/// # Safety
+/// `wp` is a live or closed pane.
 pub unsafe fn window_pane_scrollbar_overlay(wp: *mut window_pane) -> bool {
-    unsafe { window_pane_show_scrollbar(wp) && window_pane_scrollbar_auto_hide(wp) }
+    // SAFETY: the caller gives a valid pane.
+    window_pane_scrollbar_overlay_id(unsafe { pane_id_of(wp) })
 }
 
 /// Is the scrollbar drawn now? An auto-hide scrollbar is drawn only while it is shown.
+pub fn window_pane_scrollbar_visible_id(id: PaneId) -> bool {
+    scrollbar_facts(id).is_some_and(|f| f.shows(id) && (!f.auto_hide() || f.auto_visible))
+}
+
+/// Is the scrollbar drawn now? (adapter for the old callers that have a pointer)
+///
+/// # Safety
+/// `wp` is a live or closed pane.
 pub unsafe fn window_pane_scrollbar_visible(wp: *mut window_pane) -> bool {
-    unsafe {
-        if !window_pane_show_scrollbar(wp) {
-            return false;
-        }
-        if !window_pane_scrollbar_auto_hide(wp) {
-            return true;
-        }
-        (*wp).sb_auto_visible
-    }
+    // SAFETY: the caller gives a valid pane.
+    window_pane_scrollbar_visible_id(unsafe { pane_id_of(wp) })
 }
 
 /// Is an overlay scrollbar drawn over the pane now?
+pub fn window_pane_scrollbar_overlay_visible_id(id: PaneId) -> bool {
+    scrollbar_facts(id).is_some_and(|f| f.shows(id) && f.auto_hide() && f.auto_visible)
+}
+
+/// Is an overlay scrollbar drawn over the pane now? (adapter for the old callers that have a
+/// pointer)
+///
+/// # Safety
+/// `wp` is a live or closed pane.
 pub unsafe fn window_pane_scrollbar_overlay_visible(wp: *mut window_pane) -> bool {
-    unsafe { window_pane_scrollbar_overlay(wp) && window_pane_scrollbar_visible(wp) }
+    // SAFETY: the caller gives a valid pane.
+    window_pane_scrollbar_overlay_visible_id(unsafe { pane_id_of(wp) })
 }
 
 /// The timer of an auto-hide scrollbar ended: hide it (`arg` has the ID of the pane in the bits,
 /// see `id_bits`). A pane that is gone does nothing.
 extern "C-unwind" fn window_pane_scrollbar_timer(_fd: i32, _events: i16, arg: *mut c_void) {
-    let wp = pane_ptr_any(id_from_bits(arg));
-    if !wp.is_null() {
-        // SAFETY: the table gave the pointer of a pane that it holds.
-        unsafe { window_pane_scrollbar_hide(wp) };
-    }
+    window_pane_scrollbar_hide_id(id_from_bits(arg));
 }
 
 /// The visibility of an auto-hide scrollbar changed: the scene and the pane must be redrawn.
-unsafe fn window_pane_scrollbar_redraw_visibility(wp: *mut window_pane) {
-    unsafe {
-        redraw_invalidate_scene((*wp).window);
-        (*wp).flags |= window_pane_flags::PANE_REDRAW;
-        server_redraw_window((*wp).window);
-    }
+fn window_pane_scrollbar_redraw_visibility(id: PaneId) {
+    let Some(w) = with_state(|st| st.panes.with_any(id, |p| p.window_id)).flatten() else {
+        return;
+    };
+    with_state(|st| {
+        st.windows.with_mut_any(w, |win| {
+            win.redraw_scene_generation = win.redraw_scene_generation.wrapping_add(1);
+        });
+        st.panes
+            .with_mut_any(id, |p| p.flags |= window_pane_flags::PANE_REDRAW);
+    });
+    // SAFETY: the table gives the pointer of a live or closed window, and the window was in it a
+    // moment ago.
+    unsafe { server_redraw_window(window_ptr_any(w)) };
 }
 
 /// Start the timer that hides an auto-hide scrollbar.
-pub unsafe fn window_pane_scrollbar_start_timer(wp: *mut window_pane) {
-    unsafe {
-        if !window_pane_scrollbar_auto_hide(wp) || !(*wp).sb_auto_visible {
+pub fn window_pane_scrollbar_start_timer_id(id: PaneId) {
+    let Some(f) = scrollbar_facts(id) else {
+        return;
+    };
+    if !f.auto_hide() || !f.auto_visible {
+        return;
+    }
+    with_state(|st| {
+        let Some(w) = st.panes.with_any(id, |p| p.window_id).flatten() else {
             return;
-        }
-
-        let delay: u32 =
-            options_get_number___(&*(*(*wp).window).options_ptr(), "pane-scrollbars-timeout");
+        };
+        let delay = st.windows.with_any(w, |win| {
+            win.options
+                .as_ref()
+                .map(|o| options_get_number___::<u32>(o.get(), "pane-scrollbars-timeout"))
+        });
+        let Some(Some(delay)) = delay else {
+            return;
+        };
         let delay = u64::from(delay);
         let tv = timeval {
             tv_sec: (delay / 1000) as _,
             tv_usec: ((delay % 1000) * 1000) as _,
         };
-        (*wp).sb_auto_timer.del();
-        (*wp).sb_auto_timer.add(Some(&tv));
-    }
+        st.panes.with_any(id, |p| {
+            p.sb_auto_timer.del();
+            p.sb_auto_timer.add(Some(&tv));
+        });
+    });
+}
+
+/// Start the timer that hides an auto-hide scrollbar (adapter for the old callers that have a
+/// pointer).
+///
+/// # Safety
+/// `wp` is a live or closed pane.
+pub unsafe fn window_pane_scrollbar_start_timer(wp: *mut window_pane) {
+    // SAFETY: the caller gives a valid pane.
+    window_pane_scrollbar_start_timer_id(unsafe { pane_id_of(wp) });
 }
 
 /// Show an auto-hide scrollbar, and hide it again after the timeout if `start_timer` is true.
-pub unsafe fn window_pane_scrollbar_show(wp: *mut window_pane, start_timer: bool) {
-    unsafe {
-        if !window_pane_scrollbar_auto_hide(wp) {
-            return;
-        }
-        if !window_pane_show_scrollbar(wp) {
-            return;
-        }
-        let changed = !(*wp).sb_auto_visible;
-        (*wp).sb_auto_visible = true;
-        (*wp).sb_auto_timer.del();
-        if start_timer {
-            window_pane_scrollbar_start_timer(wp);
-        }
-        if changed {
-            window_pane_scrollbar_redraw_visibility(wp);
-        }
+pub fn window_pane_scrollbar_show_id(id: PaneId, start_timer: bool) {
+    let Some(f) = scrollbar_facts(id) else {
+        return;
+    };
+    if !f.auto_hide() || !f.shows(id) {
+        return;
     }
+    with_state(|st| {
+        st.panes.with_mut_any(id, |p| {
+            p.sb_auto_visible = true;
+            p.sb_auto_timer.del();
+        })
+    });
+    if start_timer {
+        window_pane_scrollbar_start_timer_id(id);
+    }
+    if !f.auto_visible {
+        window_pane_scrollbar_redraw_visibility(id);
+    }
+}
+
+/// Show an auto-hide scrollbar (adapter for the old callers that have a pointer).
+///
+/// # Safety
+/// `wp` is a live or closed pane.
+pub unsafe fn window_pane_scrollbar_show(wp: *mut window_pane, start_timer: bool) {
+    // SAFETY: the caller gives a valid pane.
+    window_pane_scrollbar_show_id(unsafe { pane_id_of(wp) }, start_timer);
 }
 
 /// Hide an auto-hide scrollbar now.
-pub unsafe fn window_pane_scrollbar_hide(wp: *mut window_pane) {
-    unsafe {
-        (*wp).sb_auto_timer.del();
-        if !(*wp).sb_auto_visible {
-            return;
-        }
-        (*wp).sb_auto_visible = false;
-        window_pane_scrollbar_redraw_visibility(wp);
+pub fn window_pane_scrollbar_hide_id(id: PaneId) {
+    let was_visible = with_state(|st| {
+        st.panes.with_mut_any(id, |p| {
+            p.sb_auto_timer.del();
+            std::mem::replace(&mut p.sb_auto_visible, false)
+        })
+    });
+    if was_visible == Some(true) {
+        window_pane_scrollbar_redraw_visibility(id);
     }
+}
+
+/// Hide an auto-hide scrollbar now (adapter for the old callers that have a pointer).
+///
+/// # Safety
+/// `wp` is a live or closed pane.
+pub unsafe fn window_pane_scrollbar_hide(wp: *mut window_pane) {
+    // SAFETY: the caller gives a valid pane.
+    window_pane_scrollbar_hide_id(unsafe { pane_id_of(wp) });
 }
 
 /// Ask for a redraw of the scrollbar of a pane, if it has one.
+pub fn window_pane_scrollbar_redraw_id(id: PaneId) {
+    let Some(f) = scrollbar_facts(id) else {
+        return;
+    };
+    if !f.shows(id) || (f.auto_hide() && !f.auto_visible) {
+        return;
+    }
+    // An overlay scrollbar is drawn over the pane: the pane is redrawn with it.
+    let flag = if f.auto_hide() {
+        window_pane_flags::PANE_REDRAW
+    } else {
+        window_pane_flags::PANE_REDRAWSCROLLBAR
+    };
+    with_state(|st| st.panes.with_mut_any(id, |p| p.flags |= flag));
+}
+
+/// Ask for a redraw of the scrollbar of a pane, if it has one (adapter for the old callers that
+/// have a pointer).
+///
+/// # Safety
+/// `wp` is a live or closed pane.
 pub unsafe fn window_pane_scrollbar_redraw(wp: *mut window_pane) {
-    unsafe {
-        if !window_pane_scrollbar_visible(wp) {
-            return;
+    // SAFETY: the caller gives a valid pane.
+    window_pane_scrollbar_redraw_id(unsafe { pane_id_of(wp) });
+}
+
+/// The mode of the pane for the old code: `WINDOW_PANE_NO_MODE`, or `WINDOW_PANE_COPY_MODE` or
+/// `WINDOW_PANE_VIEW_MODE` for the first mode of the pane.
+pub fn window_pane_mode_id(id: PaneId) -> i32 {
+    match pane_first_mode(id) {
+        Some((mode, _)) if mode.addr() == (&raw const WINDOW_COPY_MODE).addr() => {
+            WINDOW_PANE_COPY_MODE
         }
-        if window_pane_scrollbar_overlay_visible(wp) {
-            (*wp).flags |= window_pane_flags::PANE_REDRAW;
-            return;
+        Some((mode, _)) if mode.addr() == (&raw const WINDOW_VIEW_MODE).addr() => {
+            WINDOW_PANE_VIEW_MODE
         }
-        (*wp).flags |= window_pane_flags::PANE_REDRAWSCROLLBAR;
+        _ => WINDOW_PANE_NO_MODE,
     }
 }
 
+/// The mode of the pane for the old code (adapter for the old callers that have a pointer).
+///
+/// # Safety
+/// `wp` is a live or closed pane.
 pub unsafe fn window_pane_mode(wp: *mut window_pane) -> i32 {
-    unsafe {
-        if !tailq_first(&raw mut (*wp).modes).is_null() {
-            if (*tailq_first(&raw mut (*wp).modes)).mode.addr()
-                == (&raw const WINDOW_COPY_MODE).addr()
-            {
-                return WINDOW_PANE_COPY_MODE;
-            }
-            if (*tailq_first(&raw mut (*wp).modes)).mode.addr()
-                == (&raw const WINDOW_VIEW_MODE).addr()
-            {
-                return WINDOW_PANE_VIEW_MODE;
-            }
-        }
-        WINDOW_PANE_NO_MODE
+    // SAFETY: the caller gives a valid pane.
+    window_pane_mode_id(unsafe { pane_id_of(wp) })
+}
+
+/// The session of a client, from the ID that `client_store_session` keeps with the pointer (the
+/// ID plus 1).
+fn client_session_id(c: &client) -> Option<SessionId> {
+    c.session_id.map(|n| SessionId((n.get() - 1) as u32))
+}
+
+/// What a client reports (its background, its foreground and its theme), if it is attached and
+/// shows the window.
+fn client_colours_for(c: ClientId, w: WindowId) -> Option<(i32, i32, client_theme)> {
+    let (flags, s, bg, fg, theme) = with_state(|st| {
+        st.clients.with(c, |c| {
+            (c.flags, client_session_id(c), c.tty.bg, c.tty.fg, c.theme)
+        })
+    })?;
+    if flags.intersects(CLIENT_UNATTACHEDFLAGS) {
+        return None;
     }
+    session_has_window(s?, w).then_some((bg, fg, theme))
+}
+
+/// Is any client a control mode client?
+fn control_client_exists() -> bool {
+    all_client_ids().any(|c| {
+        with_state(|st| {
+            st.clients
+                .with(c, |c| c.flags.intersects(client_flag::CONTROL))
+        }) == Some(true)
+    })
 }
 
 /// Get the background colour of a pane: from a control client, the style of the pane or a client.
-pub unsafe fn window_pane_get_bg(wp: *mut window_pane) -> i32 {
-    unsafe {
-        let mut c = window_pane_get_bg_control_client(wp);
-        if c == -1 {
-            let mut defaults: grid_cell = zeroed();
-            tty_default_colours(&raw mut defaults, wp, null_mut());
-            if COLOUR_DEFAULT(defaults.bg) {
-                c = window_get_bg_client(wp);
-            } else {
-                c = defaults.bg;
-            }
+pub fn window_pane_get_bg_id(id: PaneId) -> i32 {
+    let mut c = window_pane_get_bg_control_client_id(id);
+    if c == -1 {
+        let wp = pane_ptr_any(id);
+        if wp.is_null() {
+            return -1;
         }
-        c
+        // `tty_default_colours` sets the colours and no other field.
+        let mut defaults = GRID_DEFAULT_CELL;
+        // SAFETY: the table gave the pointer of a live or closed pane, and `defaults` is a local
+        // cell. The null pointer for the dim is allowed.
+        unsafe { tty_default_colours(&raw mut defaults, wp, null_mut()) };
+        if COLOUR_DEFAULT(defaults.bg) {
+            c = window_get_bg_client_id(id);
+        } else {
+            c = defaults.bg;
+        }
     }
+    c
+}
+
+/// Get the background colour of a pane (adapter for the old callers that have a pointer).
+///
+/// # Safety
+/// `wp` is a live or closed pane.
+pub unsafe fn window_pane_get_bg(wp: *mut window_pane) -> i32 {
+    // SAFETY: the caller gives a valid pane.
+    window_pane_get_bg_id(unsafe { pane_id_of(wp) })
 }
 
 /// Get a client with a background for the pane.
-pub unsafe fn window_get_bg_client(wp: *mut window_pane) -> i32 {
-    unsafe {
-        let w = (*wp).window;
-
-        for loop_ in all_clients().map(NonNull::as_ptr) {
-            if (*loop_).flags.intersects(CLIENT_UNATTACHEDFLAGS) {
-                continue;
-            }
-            if (*loop_).session.is_null() || !session_has((*loop_).session, w) {
-                continue;
-            }
-            if (*loop_).tty.bg == -1 {
-                continue;
-            }
-            return (*loop_).tty.bg;
-        }
-        -1
-    }
+pub fn window_get_bg_client_id(id: PaneId) -> i32 {
+    let Some(w) = pane_window_id(id) else {
+        return -1;
+    };
+    all_client_ids()
+        .filter_map(|c| client_colours_for(c, w))
+        .map(|(bg, _, _)| bg)
+        .find(|&bg| bg != -1)
+        .unwrap_or(-1)
 }
 
 /// If any control mode client exists that has provided a bg color, return it. Otherwise, return -1.
-pub unsafe fn window_pane_get_bg_control_client(wp: *mut window_pane) -> i32 {
-    unsafe {
-        if (*wp).control_bg == -1 {
-            return -1;
-        }
-
-        if all_clients().any(|c| (*c.as_ptr()).flags.intersects(client_flag::CONTROL)) {
-            return (*wp).control_bg;
-        }
-        -1
+pub fn window_pane_get_bg_control_client_id(id: PaneId) -> i32 {
+    match with_state(|st| st.panes.with_any(id, |p| p.control_bg)) {
+        Some(bg) if bg != -1 && control_client_exists() => bg,
+        _ => -1,
     }
 }
 
 /// Get a client with a foreground for the pane. There isn't much to choose between them so just
 /// use the first.
-pub unsafe fn window_pane_get_fg(wp: *mut window_pane) -> i32 {
-    unsafe {
-        let w = (*wp).window;
+pub fn window_pane_get_fg_id(id: PaneId) -> i32 {
+    let Some(w) = pane_window_id(id) else {
+        return -1;
+    };
+    all_client_ids()
+        .filter_map(|c| client_colours_for(c, w))
+        .map(|(_, fg, _)| fg)
+        .find(|&fg| fg != -1)
+        .unwrap_or(-1)
+}
 
-        for loop_ in all_clients().map(NonNull::as_ptr) {
-            if (*loop_).flags.intersects(CLIENT_UNATTACHEDFLAGS) {
-                continue;
-            }
-            if (*loop_).session.is_null() || !session_has((*loop_).session, w) {
-                continue;
-            }
-            if (*loop_).tty.fg == -1 {
-                continue;
-            }
-            return (*loop_).tty.fg;
-        }
-        -1
-    }
+/// Get a client with a foreground for the pane (adapter for the old callers that have a pointer).
+///
+/// # Safety
+/// `wp` is a live or closed pane.
+pub unsafe fn window_pane_get_fg(wp: *mut window_pane) -> i32 {
+    // SAFETY: the caller gives a valid pane.
+    window_pane_get_fg_id(unsafe { pane_id_of(wp) })
 }
 
 /// If any control mode client exists that has provided a fg color, return it. Otherwise, return -1.
-pub unsafe fn window_pane_get_fg_control_client(wp: *mut window_pane) -> i32 {
-    unsafe {
-        if (*wp).control_fg == -1 {
-            return -1;
-        }
-
-        if all_clients().any(|c| (*c.as_ptr()).flags.intersects(client_flag::CONTROL)) {
-            return (*wp).control_fg;
-        }
-        -1
+pub fn window_pane_get_fg_control_client_id(id: PaneId) -> i32 {
+    match with_state(|st| st.panes.with_any(id, |p| p.control_fg)) {
+        Some(fg) if fg != -1 && control_client_exists() => fg,
+        _ => -1,
     }
+}
+
+/// If any control mode client exists that has provided a fg color, return it (adapter for the old
+/// callers that have a pointer).
+///
+/// # Safety
+/// `wp` is a live or closed pane.
+pub unsafe fn window_pane_get_fg_control_client(wp: *mut window_pane) -> i32 {
+    // SAFETY: the caller gives a valid pane.
+    window_pane_get_fg_control_client_id(unsafe { pane_id_of(wp) })
 }
 
 /// Get the theme of a pane: from its background colour or else from the clients that show it.
-pub unsafe fn window_pane_get_theme(wp: *mut window_pane) -> client_theme {
-    unsafe {
-        if wp.is_null() {
-            return client_theme::THEME_UNKNOWN;
-        }
-        let w = (*wp).window;
-        let mut found_light = false;
-        let mut found_dark = false;
+pub fn window_pane_get_theme_id(id: PaneId) -> client_theme {
+    let Some(w) = pane_window_id(id) else {
+        return client_theme::THEME_UNKNOWN;
+    };
+    let mut found_light = false;
+    let mut found_dark = false;
 
-        // Prefer a theme reported by an attached client with mode 2031 or DSR 996: the terminal
-        // knows its own light or dark mode.
-        for loop_ in all_clients().map(NonNull::as_ptr) {
-            if (*loop_).flags.intersects(CLIENT_UNATTACHEDFLAGS) {
-                continue;
-            }
-            if (*loop_).session.is_null() || !session_has((*loop_).session, w) {
-                continue;
-            }
-            match (*loop_).theme {
-                client_theme::THEME_LIGHT => found_light = true,
-                client_theme::THEME_DARK => found_dark = true,
-                client_theme::THEME_UNKNOWN => (),
-            }
-        }
-
-        if found_dark && !found_light {
-            client_theme::THEME_DARK
-        } else if found_light && !found_dark {
-            client_theme::THEME_LIGHT
-        } else {
-            // Otherwise guess from the pane background colour, for terminals which do not report
-            // a theme themselves.
-            colour_totheme(window_pane_get_bg(wp))
+    // Prefer a theme reported by an attached client with mode 2031 or DSR 996: the terminal
+    // knows its own light or dark mode.
+    for (_, _, theme) in all_client_ids().filter_map(|c| client_colours_for(c, w)) {
+        match theme {
+            client_theme::THEME_LIGHT => found_light = true,
+            client_theme::THEME_DARK => found_dark = true,
+            client_theme::THEME_UNKNOWN => (),
         }
     }
+
+    if found_dark && !found_light {
+        client_theme::THEME_DARK
+    } else if found_light && !found_dark {
+        client_theme::THEME_LIGHT
+    } else {
+        // Otherwise guess from the pane background colour, for terminals which do not report
+        // a theme themselves.
+        colour_totheme(window_pane_get_bg_id(id))
+    }
+}
+
+/// Get the theme of a pane (adapter for the old callers that have a pointer). A null pane has
+/// an unknown theme.
+///
+/// # Safety
+/// `wp` is null, or a live or closed pane.
+pub unsafe fn window_pane_get_theme(wp: *mut window_pane) -> client_theme {
+    if wp.is_null() {
+        return client_theme::THEME_UNKNOWN;
+    }
+    // SAFETY: the caller gives a valid pane, and `wp` is not null here.
+    window_pane_get_theme_id(unsafe { pane_id_of(wp) })
 }
 
 /// Tell the pane about a change of theme, if it has asked for them.
-pub unsafe fn window_pane_send_theme_update(wp: *mut window_pane) {
-    unsafe {
-        if wp.is_null() || window_pane_exited(wp) {
-            return;
-        }
-        if !(*wp).flags.intersects(window_pane_flags::PANE_THEMECHANGED) {
-            return;
-        }
-        if !(*(*wp).screen)
-            .mode
-            .intersects(mode_flag::MODE_THEME_UPDATES)
-        {
-            return;
-        }
+pub fn window_pane_send_theme_update_id(id: PaneId) {
+    if window_pane_exited_id(id) {
+        return;
+    }
+    let Some((changed, screen)) = with_state(|st| {
+        st.panes.with_any(id, |p| {
+            (
+                p.flags.intersects(window_pane_flags::PANE_THEMECHANGED),
+                p.screen,
+            )
+        })
+    }) else {
+        return;
+    };
+    if !changed {
+        return;
+    }
+    // SAFETY: `screen` is the field `screen` of the pane: the base screen of the pane, or the
+    // screen of its first mode. The mode code owns that pointer and keeps it valid while the
+    // mode is in the list, and nothing between the read and this use sets or resets a mode.
+    if !unsafe { (*screen).mode }.intersects(mode_flag::MODE_THEME_UPDATES) {
+        return;
+    }
 
-        let theme = window_pane_get_theme(wp);
-        if theme == (*wp).last_theme {
-            return;
-        }
-        (*wp).last_theme = theme;
-        (*wp).flags &= !window_pane_flags::PANE_THEMECHANGED;
+    let theme = window_pane_get_theme_id(id);
+    let Some((event, last)) = with_state(|st| {
+        st.panes.with_mut_any(id, |p| {
+            let last = p.last_theme;
+            if theme != last {
+                p.last_theme = theme;
+                p.flags &= !window_pane_flags::PANE_THEMECHANGED;
+            }
+            (p.event, last)
+        })
+    }) else {
+        return;
+    };
+    if theme == last {
+        return;
+    }
 
-        match theme {
-            client_theme::THEME_LIGHT => {
-                log_debug!("window_pane_send_theme_update: %{} light theme", (*wp).id);
-                bufferevent_write((*wp).event, c!("\x1b[?997;2n") as _, 9);
-            }
-            client_theme::THEME_DARK => {
-                log_debug!("window_pane_send_theme_update: %{} dark theme", (*wp).id);
-                bufferevent_write((*wp).event, c!("\x1b[?997;1n") as _, 9);
-            }
-            client_theme::THEME_UNKNOWN => {
-                log_debug!("window_pane_send_theme_update: %{} unknown theme", (*wp).id);
-            }
+    match theme {
+        client_theme::THEME_LIGHT => {
+            log_debug!("window_pane_send_theme_update: %{} light theme", id.0);
+            // SAFETY: `event` is the buffer event of the pane (field `event`, which the pty code
+            // sets and clears), and the string is a C string of 9 bytes.
+            unsafe { bufferevent_write(event, c!("\x1b[?997;2n") as _, 9) };
+        }
+        client_theme::THEME_DARK => {
+            log_debug!("window_pane_send_theme_update: %{} dark theme", id.0);
+            // SAFETY: as for the light theme.
+            unsafe { bufferevent_write(event, c!("\x1b[?997;1n") as _, 9) };
+        }
+        client_theme::THEME_UNKNOWN => {
+            log_debug!("window_pane_send_theme_update: %{} unknown theme", id.0);
         }
     }
 }
 
+/// Tell the pane about a change of theme (adapter for the old callers that have a pointer). A
+/// null pane gets nothing.
+///
+/// # Safety
+/// `wp` is null, or a live or closed pane.
+pub unsafe fn window_pane_send_theme_update(wp: *mut window_pane) {
+    if wp.is_null() {
+        return;
+    }
+    // SAFETY: the caller gives a valid pane, and `wp` is not null here.
+    window_pane_send_theme_update_id(unsafe { pane_id_of(wp) });
+}
+
 /// Get the range at a position of the pane border status line, if there is one there.
+///
+/// # Safety
+/// `wp` is null, or a live or closed pane. The result points into the list of ranges of the pane
+/// (the format code owns it): it is valid until the next draw of the status line of the pane.
 pub unsafe fn window_pane_status_get_range(
     wp: *mut window_pane,
     x: u32,
     y: u32,
 ) -> *mut style_range {
+    if wp.is_null() {
+        return null_mut();
+    }
+    // SAFETY: the caller gives a valid pane, and `wp` is not null here.
+    let id = unsafe { pane_id_of(wp) };
+    let pane_status = window_pane_get_pane_status_id(id);
+    let Some((xoff, yoff, sy)) = with_state(|st| st.panes.with_any(id, |p| (p.xoff, p.yoff, p.sy)))
+    else {
+        return null_mut();
+    };
+    let line = if pane_status == pane_status::PANE_STATUS_TOP as i32 {
+        (yoff as u32).wrapping_sub(1)
+    } else if pane_status == pane_status::PANE_STATUS_BOTTOM as i32 {
+        (yoff as u32).wrapping_add(sy)
+    } else {
+        return null_mut();
+    };
+    if line != y {
+        return null_mut();
+    }
+
+    // The border formats start 2 off but that isn't reflected in the stored bounds of the
+    // range.
+    // SAFETY: the caller gives a valid pane, so the field is in valid memory. The list of ranges
+    // is the list of the border status line, which the format code fills and clears.
     unsafe {
-        if wp.is_null() {
-            return null_mut();
-        }
-        let srs = &raw mut (*wp).border_status_line.ranges;
-
-        let pane_status = window_pane_get_pane_status(wp);
-        let line = if pane_status == pane_status::PANE_STATUS_TOP as i32 {
-            ((*wp).yoff as u32).wrapping_sub(1)
-        } else if pane_status == pane_status::PANE_STATUS_BOTTOM as i32 {
-            ((*wp).yoff as u32).wrapping_add((*wp).sy)
-        } else {
-            return null_mut();
-        };
-        if line != y {
-            return null_mut();
-        }
-
-        // The border formats start 2 off but that isn't reflected in the stored bounds of the
-        // range.
-        style_ranges_get_range(srs, x.wrapping_sub((*wp).xoff as u32).wrapping_sub(2))
+        style_ranges_get_range(
+            &raw mut (*wp).border_status_line.ranges,
+            x.wrapping_sub(xoff as u32).wrapping_sub(2),
+        )
     }
 }
 
-/// Get the pane-border-lines setting of a window.
+/// The value of the option `pane-border-lines` in a set of options. The option is a choice, so the
+/// value is in range.
+fn pane_lines_of(oo: &options) -> pane_lines {
+    pane_lines::try_from(options_get_number___::<i32>(oo, "pane-border-lines")).unwrap_or_default()
+}
+
+/// Get the pane-border-lines setting of a window. A window with no options (it is being
+/// destroyed) has the default.
+pub fn window_get_pane_lines_id(w: WindowId) -> pane_lines {
+    with_state(|st| {
+        st.windows.with_any(w, |win| {
+            win.options.as_ref().map(|o| pane_lines_of(o.get()))
+        })
+    })
+    .flatten()
+    .unwrap_or_default()
+}
+
+/// Get the pane-border-lines setting of a window (adapter for the old callers that have a
+/// pointer).
+///
+/// # Safety
+/// `w` is a live or closed window.
 pub unsafe fn window_get_pane_lines(w: *mut window) -> pane_lines {
-    unsafe {
-        // The option is a choice, so the value is in range.
-        pane_lines::try_from(options_get_number___::<i32>(
-            &*(*w).options_ptr(),
-            "pane-border-lines",
-        ))
-        .unwrap_or_default()
-    }
+    // SAFETY: the caller gives a valid window.
+    window_get_pane_lines_id(unsafe { window_id_of(w) })
 }
 
 /// Get the pane-border-lines setting of a pane: a floating pane has its own.
-pub unsafe fn window_pane_get_pane_lines(wp: *mut window_pane) -> pane_lines {
-    unsafe {
-        let oo = if window_pane_is_floating(wp) {
-            (*wp).options_ptr()
-        } else {
-            (*(*wp).window).options_ptr()
-        };
-        // The option is a choice, so the value is in range.
-        pane_lines::try_from(options_get_number___::<i32>(&*oo, "pane-border-lines"))
-            .unwrap_or_default()
+pub fn window_pane_get_pane_lines_id(id: PaneId) -> pane_lines {
+    if pane_is_floating_id(id) {
+        with_state(|st| {
+            st.panes
+                .with_any(id, |p| p.options.as_ref().map(|o| pane_lines_of(o.get())))
+        })
+        .flatten()
+        .unwrap_or_default()
+    } else {
+        pane_window_id(id).map_or_else(Default::default, window_get_pane_lines_id)
     }
 }
 
-/// Get the pane-border-status setting of a window, for its tiled panes.
-pub unsafe fn window_get_pane_status(w: *mut window) -> i32 {
-    unsafe {
-        let status = options_get_number___(&*(*w).options_ptr(), "pane-border-status");
-        if status == pane_status::PANE_STATUS_TOP_FLOATING as i32
-            || status == pane_status::PANE_STATUS_BOTTOM_FLOATING as i32
+/// Get the pane-border-lines setting of a pane (adapter for the old callers that have a
+/// pointer).
+///
+/// # Safety
+/// `wp` is a live or closed pane.
+pub unsafe fn window_pane_get_pane_lines(wp: *mut window_pane) -> pane_lines {
+    // SAFETY: the caller gives a valid pane.
+    window_pane_get_pane_lines_id(unsafe { pane_id_of(wp) })
+}
+
+/// Get the pane-border-status setting of a window, for its tiled panes. A window with no options
+/// (it is being destroyed) has no status.
+pub fn window_get_pane_status_id(w: WindowId) -> i32 {
+    let status = with_state(|st| {
+        st.windows.with_any(w, |win| {
+            win.options
+                .as_ref()
+                .map(|o| options_get_number___::<i32>(o.get(), "pane-border-status"))
+        })
+    })
+    .flatten();
+    match status {
+        Some(status)
+            if status != pane_status::PANE_STATUS_TOP_FLOATING as i32
+                && status != pane_status::PANE_STATUS_BOTTOM_FLOATING as i32 =>
         {
-            return pane_status::PANE_STATUS_OFF as i32;
+            status
         }
-        status
+        _ => pane_status::PANE_STATUS_OFF as i32,
     }
+}
+
+/// Get the pane-border-status setting of a window (adapter for the old callers that have a
+/// pointer).
+///
+/// # Safety
+/// `w` is a live or closed window.
+pub unsafe fn window_get_pane_status(w: *mut window) -> i32 {
+    // SAFETY: the caller gives a valid window.
+    window_get_pane_status_id(unsafe { window_id_of(w) })
 }
 
 /// Get the pane-border-status setting of a pane: a floating pane has its own.
-pub unsafe fn window_pane_get_pane_status(wp: *mut window_pane) -> i32 {
-    unsafe {
-        let wme = tailq_first(&raw mut (*wp).modes);
-        if !wme.is_null()
-            && (*(*wme).mode).flags & WINDOW_MODE_HIDE_PANE_STATUS != 0
-            && (*wp).flags.intersects(window_pane_flags::PANE_ZOOMED)
-        {
-            return pane_status::PANE_STATUS_OFF as i32;
-        }
-
-        if !window_pane_is_floating(wp) {
-            return window_get_pane_status((*wp).window);
-        }
-        if window_pane_get_pane_lines(wp) == pane_lines::PANE_LINES_NONE {
-            return pane_status::PANE_STATUS_OFF as i32;
-        }
-
-        let status = options_get_number___(&*(*wp).options_ptr(), "pane-border-status");
-        if status == pane_status::PANE_STATUS_TOP_FLOATING as i32 {
-            return pane_status::PANE_STATUS_TOP as i32;
-        }
-        if status == pane_status::PANE_STATUS_BOTTOM_FLOATING as i32 {
-            return pane_status::PANE_STATUS_BOTTOM as i32;
-        }
-        status
+pub fn window_pane_get_pane_status_id(id: PaneId) -> i32 {
+    let hidden_by_mode = pane_first_mode(id)
+        .is_some_and(|(_, flags)| flags & WINDOW_MODE_HIDE_PANE_STATUS != 0)
+        && with_state(|st| {
+            st.panes
+                .with_any(id, |p| p.flags.intersects(window_pane_flags::PANE_ZOOMED))
+        }) == Some(true);
+    if hidden_by_mode {
+        return pane_status::PANE_STATUS_OFF as i32;
     }
+
+    if !pane_is_floating_id(id) {
+        return pane_window_id(id).map_or(pane_status::PANE_STATUS_OFF as i32, |w| {
+            window_get_pane_status_id(w)
+        });
+    }
+    if window_pane_get_pane_lines_id(id) == pane_lines::PANE_LINES_NONE {
+        return pane_status::PANE_STATUS_OFF as i32;
+    }
+
+    let status = with_state(|st| {
+        st.panes.with_any(id, |p| {
+            p.options
+                .as_ref()
+                .map(|o| options_get_number___::<i32>(o.get(), "pane-border-status"))
+        })
+    })
+    .flatten()
+    .unwrap_or(pane_status::PANE_STATUS_OFF as i32);
+    if status == pane_status::PANE_STATUS_TOP_FLOATING as i32 {
+        return pane_status::PANE_STATUS_TOP as i32;
+    }
+    if status == pane_status::PANE_STATUS_BOTTOM_FLOATING as i32 {
+        return pane_status::PANE_STATUS_BOTTOM as i32;
+    }
+    status
+}
+
+/// Get the pane-border-status setting of a pane (adapter for the old callers that have a
+/// pointer).
+///
+/// # Safety
+/// `wp` is a live or closed pane.
+pub unsafe fn window_pane_get_pane_status(wp: *mut window_pane) -> i32 {
+    // SAFETY: the caller gives a valid pane.
+    window_pane_get_pane_status_id(unsafe { pane_id_of(wp) })
 }
 
 #[cfg(test)]

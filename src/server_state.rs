@@ -787,10 +787,6 @@ pub fn all_pane_ids() -> impl Iterator<Item = PaneId> {
 }
 
 /// All live clients in arrival order, as IDs (a cursor).
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used when rewritten code walks clients by ID")
-)]
 pub fn all_client_ids() -> impl Iterator<Item = ClientId> {
     live_id_cursor(|s| &s.clients)
 }
