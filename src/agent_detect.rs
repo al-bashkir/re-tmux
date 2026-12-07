@@ -233,6 +233,7 @@ fn ignore_entries(ignore: &[u8]) -> impl Iterator<Item = (Vec<u8>, Vec<&[u8]>)> 
 }
 
 /// Does an entry of `ignore` name the agent `name`?
+#[cfg(any(target_os = "linux", test))]
 fn ignore_names(name: &[u8], ignore: &[u8]) -> bool {
     ignore_entries(ignore).any(|(agent, _)| agent == name)
 }
