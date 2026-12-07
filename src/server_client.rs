@@ -3106,11 +3106,13 @@ pub unsafe fn server_client_dispatch(imsg: *mut imsg, arg: *mut c_void) {
                 | msgtype::MSG_READ
                 | msgtype::MSG_READ_DONE => {
                     let id = client_id_of(c);
+                    // SAFETY: libevent gave a valid message for the call of this function.
+                    let msg = imsg_payload(imsg);
                     let error = match type_ {
-                        msgtype::MSG_WRITE_READY => file_write_ready(id, imsg),
-                        msgtype::MSG_WRITE_DONE => file_write_done(id, imsg),
-                        msgtype::MSG_READ => file_read_data(id, imsg),
-                        _ => file_read_done(id, imsg),
+                        msgtype::MSG_WRITE_READY => file_write_ready(id, msg),
+                        msgtype::MSG_WRITE_DONE => file_write_done(id, msg),
+                        msgtype::MSG_READ => file_read_data(id, msg),
+                        _ => file_read_done(id, msg),
                     };
                     if error != 0 {
                         break 'bad;

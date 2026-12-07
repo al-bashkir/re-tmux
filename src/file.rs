@@ -21,6 +21,11 @@
 //! A file owns its handler (`FileHandler`): the code that wants the data or the end of the file
 //! gives a closure and keeps no pointer. The libevent callbacks of the server side get a
 //! `FileId` and look the file up when they run, so a file that is gone is not touched.
+//!
+//! What stays unsafe here is libevent (`evbuffer`, `bufferevent`, `event_once`), the messages of
+//! the client process (`imsg`) and `stdio` for the files that the server reads and writes itself.
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
@@ -889,11 +894,12 @@ pub fn file_has_unsent(c: ClientId) -> bool {
     .unwrap_or(false)
 }
 
-/// The data of a message (not the header).
+/// The data of a message (not the header), for the functions that handle the messages of the
+/// client process.
 ///
 /// # Safety
 /// `imsg` points to a message that is valid for the call.
-unsafe fn imsg_payload<'a>(imsg: *mut imsg) -> &'a [u8] {
+pub unsafe fn imsg_payload<'a>(imsg: *mut imsg) -> &'a [u8] {
     // SAFETY: the caller gives a valid message: `data` points to `hdr.len` minus the header
     // bytes (it can be null when there are none).
     unsafe {
@@ -911,13 +917,9 @@ fn msg_field(msg: &[u8], n: usize) -> Option<i32> {
     Some(i32::from_ne_bytes(bytes.try_into().ok()?))
 }
 
-/// Handle a write ready message (server). Returns -1 if the message is not valid.
-///
-/// # Safety
-/// `imsg` points to a message that is valid for the call.
-pub unsafe fn file_write_ready(c: ClientId, imsg: *mut imsg) -> i32 {
-    // SAFETY: the caller gives a valid message.
-    let msg = unsafe { imsg_payload(imsg) };
+/// Handle a write ready message (server): `msg` is its data. Returns -1 if the message is not
+/// valid.
+pub fn file_write_ready(c: ClientId, msg: &[u8]) -> i32 {
     let (Some(stream), Some(error), 8) = (msg_field(msg, 0), msg_field(msg, 1), msg.len()) else {
         return -1;
     };
@@ -942,13 +944,9 @@ pub unsafe fn file_write_ready(c: ClientId, imsg: *mut imsg) -> i32 {
     0
 }
 
-/// Handle a write done message (server). Returns -1 if the message is not valid.
-///
-/// # Safety
-/// `imsg` points to a message that is valid for the call.
-pub unsafe fn file_write_done(c: ClientId, imsg: *mut imsg) -> i32 {
-    // SAFETY: the caller gives a valid message.
-    let msg = unsafe { imsg_payload(imsg) };
+/// Handle a write done message (server): `msg` is its data. Returns -1 if the message is not
+/// valid.
+pub fn file_write_done(c: ClientId, msg: &[u8]) -> i32 {
     let (Some(stream), Some(error), 8) = (msg_field(msg, 0), msg_field(msg, 1), msg.len()) else {
         return -1;
     };
@@ -966,13 +964,8 @@ pub unsafe fn file_write_done(c: ClientId, imsg: *mut imsg) -> i32 {
     0
 }
 
-/// Handle read data message (server). Returns -1 if the message is not valid.
-///
-/// # Safety
-/// `imsg` points to a message that is valid for the call.
-pub unsafe fn file_read_data(c: ClientId, imsg: *mut imsg) -> i32 {
-    // SAFETY: the caller gives a valid message.
-    let msg = unsafe { imsg_payload(imsg) };
+/// Handle read data message (server): `msg` is its data. Returns -1 if the message is not valid.
+pub fn file_read_data(c: ClientId, msg: &[u8]) -> i32 {
     let (Some(stream), Some(data)) = (msg_field(msg, 0), msg.get(4..)) else {
         return -1;
     };
@@ -999,13 +992,9 @@ pub unsafe fn file_read_data(c: ClientId, imsg: *mut imsg) -> i32 {
     0
 }
 
-/// Handle a read done message (server). Returns -1 if the message is not valid.
-///
-/// # Safety
-/// `imsg` points to a message that is valid for the call.
-pub unsafe fn file_read_done(c: ClientId, imsg: *mut imsg) -> i32 {
-    // SAFETY: the caller gives a valid message.
-    let msg = unsafe { imsg_payload(imsg) };
+/// Handle a read done message (server): `msg` is its data. Returns -1 if the message is not
+/// valid.
+pub fn file_read_done(c: ClientId, msg: &[u8]) -> i32 {
     let (Some(stream), Some(error), 8) = (msg_field(msg, 0), msg_field(msg, 1), msg.len()) else {
         return -1;
     };
@@ -1025,7 +1014,11 @@ pub unsafe fn file_read_done(c: ClientId, imsg: *mut imsg) -> i32 {
 // The client process side. These functions keep the pointers and the C shapes.
 
 /// The file with this stream in a map of the client process, or null.
+///
+/// # Safety
+/// `files` points to a map that is valid and that nothing else uses now.
 unsafe fn file_find(files: *mut client_files, stream: i32) -> *mut client_file {
+    // SAFETY: the caller gives a valid map. The pointer stays valid while the file is in the map.
     unsafe {
         (*files)
             .get_mut(&stream)
@@ -1034,12 +1027,17 @@ unsafe fn file_find(files: *mut client_files, stream: i32) -> *mut client_file {
 }
 
 /// Make a file of the client process in `files`.
+///
+/// # Safety
+/// `files` points to a map that is valid and that nothing else uses now, and that lives as long
+/// as the file. `peer` is the peer of the client process.
 unsafe fn file_create_with_peer(
     peer: *mut tmuxpeer,
     files: *mut client_files,
     stream: c_int,
     handler: Option<FileHandler>,
 ) -> *mut client_file {
+    // SAFETY: the caller gives a valid map.
     unsafe {
         let mut cf = file_new(None, stream, handler);
         cf.peer = peer;
@@ -1050,7 +1048,11 @@ unsafe fn file_create_with_peer(
 }
 
 /// Free a file of the client process: it leaves its map.
+///
+/// # Safety
+/// `cf` points to a file of the map that it holds. The caller does not use `cf` after this.
 unsafe fn file_free(cf: *mut client_file) {
+    // SAFETY: the caller gives a valid file, and its map is valid while the file is in it.
     unsafe {
         let tree = (*cf).tree;
         let stream = (*cf).stream;
@@ -1060,8 +1062,13 @@ unsafe fn file_free(cf: *mut client_file) {
     }
 }
 
-/// Tell the handler of a file of the client process that a write moved on.
+/// Tell the handler of a file of the client process that a write moved on. The handler is out of
+/// the file while it runs, so it can look at the files of the client process.
+///
+/// # Safety
+/// `cf` points to a file of the client process that is valid. The handler does not free it.
 unsafe fn file_check(cf: *mut client_file) {
+    // SAFETY: the caller gives a valid file that the handler does not free.
     unsafe {
         if let Some(mut handler) = (*cf).handler.take() {
             handler(FileEvent::Check);
@@ -1070,10 +1077,17 @@ unsafe fn file_check(cf: *mut client_file) {
     }
 }
 
+/// Is a write of the client process waiting for its bufferevent to send the bytes? (1 or 0)
+///
+/// # Safety
+/// `files` points to a map of the client process that is valid. The bufferevents of its files
+/// are valid or null.
 pub unsafe fn file_write_left(files: *mut client_files) -> c_int {
     let mut left;
     let mut waiting: i32 = 0;
 
+    // SAFETY: the caller gives a valid map, and a file clears `event` when it frees the
+    // bufferevent.
     unsafe {
         for cf in (*files).values() {
             if cf.event.is_null() {
@@ -1091,7 +1105,13 @@ pub unsafe fn file_write_left(files: *mut client_files) -> c_int {
 }
 
 /// Finish writing a client file: close it, tell the server how it went and free it.
+///
+/// # Safety
+/// `cf` points to a file of the client process that is valid. The caller does not use it after
+/// this.
 unsafe fn file_write_finished(cf: *mut client_file) {
+    // SAFETY: the caller gives a valid file. Its `event` and `fd` are valid or cleared, and its
+    // peer is the peer of the client process.
     unsafe {
         if !(*cf).event.is_null() {
             bufferevent_free((*cf).event);
@@ -1121,11 +1141,17 @@ unsafe fn file_write_finished(cf: *mut client_file) {
     }
 }
 
+/// The bufferevent of a write file of the client process has an error.
+///
+/// # Safety
+/// libevent calls this with the `arg` that `file_write_open` gave: a file of the client process
+/// that is valid, with a valid bufferevent.
 pub unsafe extern "C-unwind" fn file_write_error_callback(
     _bev: *mut bufferevent,
     what: i16,
     arg: *mut c_void,
 ) {
+    // SAFETY: the caller gives a valid file with a valid bufferevent and descriptor.
     unsafe {
         let cf = arg as *mut client_file;
 
@@ -1155,7 +1181,13 @@ pub unsafe extern "C-unwind" fn file_write_error_callback(
     }
 }
 
+/// The bufferevent of a write file of the client process wrote its bytes.
+///
+/// # Safety
+/// libevent calls this with the `arg` that `file_write_open` gave: a file of the client process
+/// that is valid, with a valid bufferevent.
 pub unsafe extern "C-unwind" fn file_write_callback(_bev: *mut bufferevent, arg: *mut c_void) {
+    // SAFETY: the caller gives a valid file with a valid bufferevent.
     unsafe {
         let cf = arg as *mut client_file;
 
@@ -1169,6 +1201,11 @@ pub unsafe extern "C-unwind" fn file_write_callback(_bev: *mut bufferevent, arg:
     }
 }
 
+/// Open a file for writing for the server (a message `MSG_WRITE_OPEN`), and tell the server.
+///
+/// # Safety
+/// `files` points to the map of the client process, `peer` to its peer and `imsg` to a message
+/// that is valid for the call. `cb` is valid to call with `cbdata` for as long as the file lives.
 pub unsafe fn file_write_open(
     files: *mut client_files,
     peer: *mut tmuxpeer,
@@ -1178,6 +1215,8 @@ pub unsafe fn file_write_open(
     cb: client_file_cb,
     cbdata: *mut c_void,
 ) {
+    // SAFETY: the caller gives the valid pointers. The data of the message is the structure and
+    // a NUL-terminated path (the message is as long as the header says).
     unsafe {
         let msg = (*imsg).data as *mut msg_write_open;
         let msglen = (*imsg).hdr.len as usize - IMSG_HEADER_SIZE;
@@ -1255,15 +1294,21 @@ pub unsafe fn file_write_open(
     }
 }
 
+/// Write the bytes of a message `MSG_WRITE` to a file of the client process.
+///
+/// # Safety
+/// `files` points to the map of the client process and `imsg` to a message that is valid for the
+/// call.
 pub unsafe fn file_write_data(files: *mut client_files, imsg: *mut imsg) {
+    // SAFETY: the caller gives the valid pointers, and the files of the map are valid.
     unsafe {
         let msg = (*imsg).data as *mut msg_write_data;
         let msglen = (*imsg).hdr.len as usize - IMSG_HEADER_SIZE;
-        let size = msglen - size_of::<msg_write_data>();
 
         if msglen < size_of::<msg_write_data>() {
             fatalx("bad MSG_WRITE size");
         }
+        let size = msglen - size_of::<msg_write_data>();
         let cf = file_find(files, (*msg).stream);
         if cf.is_null() {
             fatalx("unknown stream number");
@@ -1276,7 +1321,13 @@ pub unsafe fn file_write_data(files: *mut client_files, imsg: *mut imsg) {
     }
 }
 
+/// Close a file of the client process for a message `MSG_WRITE_CLOSE`.
+///
+/// # Safety
+/// `files` points to the map of the client process and `imsg` to a message that is valid for the
+/// call.
 pub unsafe fn file_write_close(files: *mut client_files, imsg: *mut imsg) {
+    // SAFETY: the caller gives the valid pointers, and the files of the map are valid.
     unsafe {
         let msg = (*imsg).data as *mut msg_write_close;
         let msglen = (*imsg).hdr.len as usize - IMSG_HEADER_SIZE;
@@ -1297,11 +1348,18 @@ pub unsafe fn file_write_close(files: *mut client_files, imsg: *mut imsg) {
     }
 }
 
+/// The bufferevent of a read file of the client process has an error or reached the end.
+///
+/// # Safety
+/// libevent calls this with the `arg` that `file_read_open` gave: a file of the client process
+/// that is valid, with a valid bufferevent and descriptor. The caller does not use the file after
+/// this.
 pub unsafe extern "C-unwind" fn file_read_error_callback(
     _bev: *mut bufferevent,
     what: i16,
     arg: *mut c_void,
 ) {
+    // SAFETY: the caller gives a valid file with a valid bufferevent and descriptor.
     unsafe {
         let cf = arg as *mut client_file;
 
@@ -1325,8 +1383,16 @@ pub unsafe extern "C-unwind" fn file_read_error_callback(
     }
 }
 
+/// The bufferevent of a read file of the client process has bytes: send them to the server.
+///
+/// # Safety
+/// libevent calls this with the `arg` that `file_read_open` gave: a file of the client process
+/// that is valid, with a valid bufferevent.
 pub unsafe extern "C-unwind" fn file_read_callback(_bev: *mut bufferevent, arg: *mut c_void) {
     let cf = arg as *mut client_file;
+    // SAFETY: the caller gives a valid file with a valid bufferevent. The bytes that
+    // `EVBUFFER_DATA` gives are `EVBUFFER_LENGTH` long, and the stream field of the file is
+    // an `i32` (the `msg_read_data` structure has only that).
     unsafe {
         let mut msg: Vec<u8> = Vec::with_capacity(size_of::<msg_read_data>());
 
@@ -1363,6 +1429,12 @@ pub unsafe extern "C-unwind" fn file_read_callback(_bev: *mut bufferevent, arg: 
     }
 }
 
+/// Open a file for reading for the server (a message `MSG_READ_OPEN`), and tell the server if
+/// it fails.
+///
+/// # Safety
+/// `files` points to the map of the client process, `peer` to its peer and `imsg` to a message
+/// that is valid for the call. `cb` is valid to call with `cbdata` for as long as the file lives.
 pub unsafe fn file_read_open(
     files: *mut client_files,
     peer: *mut tmuxpeer,
@@ -1372,6 +1444,8 @@ pub unsafe fn file_read_open(
     cb: client_file_cb,
     cbdata: *mut c_void,
 ) {
+    // SAFETY: the caller gives the valid pointers. The data of the message is the structure and
+    // a NUL-terminated path (the message is as long as the header says).
     unsafe {
         let msg = (*imsg).data as *mut msg_read_open;
         let msglen = (*imsg).hdr.len as usize - IMSG_HEADER_SIZE;
@@ -1449,7 +1523,13 @@ pub unsafe fn file_read_open(
     }
 }
 
+/// Stop a read of the client process for a message `MSG_READ_CANCEL`.
+///
+/// # Safety
+/// `files` points to the map of the client process and `imsg` to a message that is valid for the
+/// call.
 pub unsafe fn file_read_cancel(files: *mut client_files, imsg: *mut imsg) {
+    // SAFETY: the caller gives the valid pointers, and the files of the map are valid.
     unsafe {
         let msg = (*imsg).data as *mut msg_read_cancel;
         let msglen = (*imsg).hdr.len as usize - IMSG_HEADER_SIZE;
