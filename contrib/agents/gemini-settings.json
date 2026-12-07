@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "id=$(jq -r '.session_id // empty'); [ -z \"$TMUX_PANE\" ] || [ -z \"$id\" ] || retmux set-agent-state -t \"$TMUX_PANE\" -i \"$id\" 2>/dev/null; exit 0",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

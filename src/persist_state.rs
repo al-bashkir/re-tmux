@@ -525,6 +525,7 @@ pub fn program_command(argv: &[Vec<u8>], has_session_vim: bool) -> Vec<u8> {
 pub(crate) const AGENT_COMMANDS: &[(&[&[u8]], &[u8])] = &[
     (&[b"claude", b"claude-code"], b"claude --resume {id}"),
     (&[b"codex"], b"codex resume {id}"),
+    (&[b"gemini"], b"gemini --resume {id}"),
     (&[b"pi"], b"pi --session {id}"),
     (
         &[b"agy", b"antigravity", b"antigravity-cli"],
@@ -904,6 +905,14 @@ mod tests {
         );
         assert_eq!(agent_command(b"aider", b"x"), None);
         assert_eq!(agent_command(b"claude", b"a b"), None);
+    }
+
+    #[test]
+    fn gemini_resumes_by_id() {
+        assert_eq!(
+            agent_command(b"gemini", b"abc"),
+            Some(b"gemini --resume 'abc'".to_vec())
+        );
     }
 
     #[test]
