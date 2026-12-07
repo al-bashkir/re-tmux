@@ -4253,7 +4253,6 @@ pub unsafe fn window_copy_command(
         let mut cs: window_copy_cmd_state = zeroed();
         let mut clear = window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_NEVER;
         let count = args_count(args);
-        let mut error: *mut u8 = null_mut();
 
         if count == 0 {
             return;
@@ -4284,17 +4283,10 @@ pub unsafe fn window_copy_command(
                     return;
                 }
 
-                cs.wargs = args_parse(
-                    &raw const window_copy_cmd_table_i.args,
-                    args_values(args),
-                    count,
-                    &raw mut error,
-                );
-
-                free_(error);
-                if cs.wargs.is_null() {
+                let Ok(wargs) = args_parse(&window_copy_cmd_table_i.args, (*args).values()) else {
                     break;
-                }
+                };
+                cs.wargs = args_into_raw(wargs);
 
                 clear = window_copy_cmd_table_i.clear;
                 action = (window_copy_cmd_table_i.f)(&raw mut cs);

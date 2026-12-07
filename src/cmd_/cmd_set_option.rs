@@ -68,13 +68,9 @@ pub static CMD_SET_HOOK_ENTRY: cmd_entry = cmd_entry {
     source: cmd_entry_flag::zeroed(),
 };
 
-pub fn cmd_set_option_args_parse(
-    args: *mut args,
-    idx: u32,
-    _cause: *mut *mut u8,
-) -> args_parse_type {
+pub fn cmd_set_option_args_parse(args: &args, idx: u32) -> args_parse_type {
     // With -B the only argument is the command.
-    if unsafe { args_has(args, 'B') } {
+    if args.has(b'B') {
         return args_parse_type::ARGS_PARSE_COMMANDS_OR_STRING;
     }
     match idx {

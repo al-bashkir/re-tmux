@@ -545,27 +545,25 @@ pub unsafe fn cmd_parse(
     parse_flags: cmd_parse_input_flags,
 ) -> Result<*mut cmd, String> {
     unsafe {
-        let mut error: *mut u8 = null_mut();
-
-        let name = if count == 0 {
-            None
+        let values = if count == 0 {
+            &[]
         } else {
-            (*values).as_c_str()
+            std::slice::from_raw_parts(values, count as usize)
         };
-        let Some(name) = name else {
+        let Some(name) = values.first().and_then(args_value::as_c_str) else {
             return Err("no command".to_string());
         };
         let entry = cmd_find(&name.to_string_lossy())?;
 
-        let args = args_parse(&entry.args, values, count, &raw mut error);
-        if args.is_null() && error.is_null() {
-            return Err(format!("usage: {} {}", entry.name, entry.usage));
-        }
-        if args.is_null() {
-            let cause = format!("command {}: {}", entry.name, _s(error));
-            free(error as _);
-            return Err(cause);
-        }
+        let args = match args_parse(&entry.args, values) {
+            Ok(args) => args_into_raw(args),
+            Err(ArgsError::Usage) => {
+                return Err(format!("usage: {} {}", entry.name, entry.usage));
+            }
+            Err(ArgsError::Cause(cause)) => {
+                return Err(format!("command {}: {}", entry.name, _b(&cause)));
+            }
+        };
 
         let cmd: *mut cmd = Box::leak(Box::new(cmd {
             entry,

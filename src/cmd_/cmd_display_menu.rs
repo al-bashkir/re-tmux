@@ -50,11 +50,7 @@ pub static CMD_DISPLAY_POPUP_ENTRY: cmd_entry = cmd_entry {
     source: cmd_entry_flag::zeroed(),
 };
 
-unsafe fn cmd_display_menu_args_parse(
-    args: *mut args,
-    idx: u32,
-    _cause: *mut *mut u8,
-) -> args_parse_type {
+fn cmd_display_menu_args_parse(args: &args, idx: u32) -> args_parse_type {
     let mut i: u32 = 0;
 
     let mut type_;
@@ -64,13 +60,11 @@ unsafe fn cmd_display_menu_args_parse(
             break;
         }
 
-        unsafe {
-            if *args_string(args, i) == b'\0' {
-                i += 1;
-                continue;
-            }
+        if args.string(i).is_some_and(CStr::is_empty) {
             i += 1;
+            continue;
         }
+        i += 1;
 
         type_ = args_parse_type::ARGS_PARSE_STRING;
         if i == idx {

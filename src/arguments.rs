@@ -182,6 +182,10 @@ impl args {
         self.values.len() as u32
     }
 
+    pub fn values(&self) -> &[args_value] {
+        &self.values
+    }
+
     pub fn value(&self, idx: u32) -> Option<&args_value> {
         self.values.get(idx as usize)
     }
@@ -251,217 +255,197 @@ pub unsafe fn args_get(args: *mut args, flag: u8) -> *const u8 {
     }
 }
 
-pub unsafe fn args_parse_flag_argument(
-    values: *const args_value,
-    count: u32,
-    cause: *mut *mut u8,
-    args: *mut args,
-    i: *mut u32,
-    string: *const u8,
-    flag: i32,
-    optional_argument: bool,
-) -> i32 {
-    unsafe {
-        let new = 'out: {
-            if *string != b'\0' {
-                break 'out args_value::string(CStr::from_ptr(string.cast()).to_bytes());
-            }
+/// Why the arguments of a command do not parse.
+pub enum ArgsError {
+    /// The command shows its usage (`-?`, or a callback that refuses the arguments).
+    Usage,
+    /// The text of the cause.
+    Cause(Vec<u8>),
+}
 
-            let argument = if *i == count {
-                None
-            } else {
-                let argument = &*values.add(*i as usize);
+fn args_cause(cause: String) -> ArgsError {
+    ArgsError::Cause(cause.into_bytes())
+}
+
+/// Whether the flags go on after this word.
+enum ArgsFlags {
+    More,
+    End,
+}
+
+/// The value of a flag: the rest of the word, or the next word.
+fn args_parse_flag_argument(
+    values: &[args_value],
+    args: &mut args,
+    i: &mut usize,
+    string: &[u8],
+    flag: u8,
+    optional_argument: bool,
+) -> Result<(), ArgsError> {
+    let new = 'out: {
+        if !string.is_empty() {
+            break 'out args_value::string(string);
+        }
+
+        let argument = match values.get(*i) {
+            None => None,
+            Some(argument) => {
                 if !matches!(argument.kind(), ArgsKind::String(_)) {
-                    *cause = format_nul!("-{} argument must be a string", flag as u8 as char);
-                    return -1;
+                    return Err(args_cause(format!(
+                        "-{} argument must be a string",
+                        flag as char
+                    )));
                 }
                 Some(argument)
-            };
-
-            let Some(argument) = argument else {
-                if optional_argument {
-                    log_debug!("{}: -{} (optional)", "args_parse_flag_argument", flag);
-                    (*args).set(flag as c_uchar, None, ARGS_ENTRY_OPTIONAL_VALUE);
-                    return 0; /* either - or end */
-                }
-                *cause = format_nul!("-{} expects an argument", flag as u8 as char);
-                return -1;
-            };
-
-            // A word that looks like another flag (- then - or a letter) is not the value.
-            if optional_argument
-                && let Some([b'-', next, ..]) = argument.as_bytes()
-                && (*next == b'-' || next.is_ascii_alphabetic())
-            {
-                log_debug!("{}: -{} (optional)", "args_parse_flag_argument", flag);
-                (*args).set(flag as c_uchar, None, ARGS_ENTRY_OPTIONAL_VALUE);
-                return 0;
             }
-            (*i) += 1;
-            argument.copy()
         };
-        let s = new.as_string();
-        log_debug!(
-            "{}: -{} = {}",
-            "args_parse_flag_argument",
-            flag,
-            _s(s.as_ptr().cast::<u8>())
-        );
-        (*args).set(flag as c_uchar, Some(new), 0);
-    }
 
-    0
-}
+        let Some(argument) = argument else {
+            if optional_argument {
+                log_debug!("{}: -{} (optional)", "args_parse_flag_argument", flag);
+                args.set(flag, None, ARGS_ENTRY_OPTIONAL_VALUE);
+                return Ok(()); /* either - or end */
+            }
+            return Err(args_cause(format!("-{} expects an argument", flag as char)));
+        };
 
-#[expect(clippy::needless_borrow, reason = "false positive")]
-pub unsafe fn args_parse_flags(
-    parse: *const args_parse,
-    values: *const args_value,
-    count: u32,
-    cause: *mut *mut u8,
-    args: *mut args,
-    i: *mut u32,
-) -> i32 {
-    let __func__ = "args_parse_flags";
-    unsafe {
-        let value = &*values.add(*i as usize);
-        if !matches!(value.kind(), ArgsKind::String(_)) {
-            return 1;
-        }
-
-        let mut string = value.string_ptr();
-        log_debug!("{}: next {}", __func__, _s(string));
-        if ({
-            let tmp = *string != b'-';
-            string = string.add(1);
-            tmp
-        }) || *string == b'\0'
+        // A word that looks like another flag (- then - or a letter) is not the value.
+        if optional_argument
+            && let Some([b'-', next, ..]) = argument.as_bytes()
+            && (*next == b'-' || next.is_ascii_alphabetic())
         {
-            return 1;
+            log_debug!("{}: -{} (optional)", "args_parse_flag_argument", flag);
+            args.set(flag, None, ARGS_ENTRY_OPTIONAL_VALUE);
+            return Ok(());
         }
-        (*i) += 1;
-        if *string == b'-' && *string.add(1) == b'\0' {
-            return 1;
-        }
-
-        loop {
-            let flag = *string as c_uchar;
-            string = string.add(1);
-            if flag == b'\0' {
-                return 0;
-            }
-            if flag == b'?' {
-                return -1;
-            }
-            if !flag.is_ascii_alphanumeric() {
-                *cause = format_nul!("invalid flag -{}", flag as char);
-                return -1;
-            }
-
-            let Some(found) = (*parse).template.bytes().position(|ch| ch == flag) else {
-                *cause = format_nul!("unknown flag -{}", flag as char);
-                return -1;
-            };
-            if found + 1 >= (&(*parse).template).len()
-                || (*parse).template.as_bytes()[found + 1] != b':'
-            {
-                log_debug!("{}: -{}", __func__, flag as char);
-                (*args).set(flag, None, 0);
-                continue;
-            }
-            let optional_argument = found + 2 < (&(*parse).template).len()
-                && (*parse).template.as_bytes()[found + 2] == b':';
-            return args_parse_flag_argument(
-                values,
-                count,
-                cause,
-                args,
-                i,
-                string,
-                flag as i32,
-                optional_argument,
-            );
-        }
-    }
+        *i += 1;
+        argument.copy()
+    };
+    log_debug!(
+        "{}: -{} = {}",
+        "args_parse_flag_argument",
+        flag,
+        _b(new.as_string().to_bytes())
+    );
+    args.set(flag, Some(new), 0);
+    Ok(())
 }
 
-/// Parse arguments into a new argument set.
-pub unsafe fn args_parse(
-    parse: *const args_parse,
-    values: *mut args_value,
-    count: u32,
-    cause: *mut *mut u8,
-) -> *mut args {
-    let __func__ = "args_parse";
-    unsafe {
-        let mut args = Box::new(args::default());
-        if count == 0 {
-            return Box::into_raw(args);
-        }
-
-        let mut i: u32 = 1;
-        while i < count {
-            let stop = args_parse_flags(parse, values, count, cause, &raw mut *args, &raw mut i);
-            if stop == -1 {
-                return null_mut();
-            }
-            if stop == 1 {
-                break;
-            }
-        }
-        log_debug!("{}: flags end at {} of {}", __func__, i, count);
-        while i < count {
-            let value = &*values.add(i as usize);
-
-            log_debug!(
-                "{}: {} = {} (type {})",
-                __func__,
-                i,
-                _s(value.as_string().as_ptr().cast::<u8>()),
-                value.type_name(),
-            );
-
-            let type_ = if let Some(cb) = (*parse).cb {
-                let type_ = cb(&raw mut *args, args.count(), cause);
-                if type_ == args_parse_type::ARGS_PARSE_INVALID {
-                    return null_mut();
-                }
-                type_
-            } else {
-                args_parse_type::ARGS_PARSE_STRING
-            };
-
-            let number = args.count() + 1;
-            match type_ {
-                args_parse_type::ARGS_PARSE_INVALID => fatalx("unexpected argument type"),
-                args_parse_type::ARGS_PARSE_STRING => {
-                    if !matches!(value.kind(), ArgsKind::String(_)) {
-                        *cause = format_nul!("argument {} must be \"string\"", number);
-                        return null_mut();
-                    }
-                }
-                args_parse_type::ARGS_PARSE_COMMANDS_OR_STRING => (),
-                args_parse_type::ARGS_PARSE_COMMANDS => {
-                    if !matches!(value.kind(), ArgsKind::Commands(_)) {
-                        *cause = format_nul!("argument {} must be {{ commands }}", number);
-                        return null_mut();
-                    }
-                }
-            }
-            args.values.push(value.copy());
-            i += 1;
-        }
-
-        if (*parse).lower != -1 && args.count() < (*parse).lower as u32 {
-            *cause = format_nul!("too few arguments (need at least {})", (*parse).lower);
-            return null_mut();
-        }
-        if (*parse).upper != -1 && args.count() > (*parse).upper as u32 {
-            *cause = format_nul!("too many arguments (need at most {})", (*parse).upper);
-            return null_mut();
-        }
-        Box::into_raw(args)
+/// The flags of one word.
+fn args_parse_flags(
+    parse: &args_parse,
+    values: &[args_value],
+    args: &mut args,
+    i: &mut usize,
+) -> Result<ArgsFlags, ArgsError> {
+    let __func__ = "args_parse_flags";
+    let Some(value) = values.get(*i).and_then(args_value::as_c_str) else {
+        return Ok(ArgsFlags::End);
+    };
+    log_debug!("{}: next {}", __func__, _b(value.to_bytes()));
+    let [b'-', rest @ ..] = value.to_bytes() else {
+        return Ok(ArgsFlags::End);
+    };
+    if rest.is_empty() {
+        return Ok(ArgsFlags::End);
     }
+    *i += 1;
+    if rest == b"-" {
+        return Ok(ArgsFlags::End);
+    }
+
+    let template = parse.template.as_bytes();
+    for (n, &flag) in rest.iter().enumerate() {
+        if flag == b'?' {
+            return Err(ArgsError::Usage);
+        }
+        if !flag.is_ascii_alphanumeric() {
+            return Err(args_cause(format!("invalid flag -{}", flag as char)));
+        }
+
+        let Some(found) = template.iter().position(|&ch| ch == flag) else {
+            return Err(args_cause(format!("unknown flag -{}", flag as char)));
+        };
+        if template.get(found + 1) != Some(&b':') {
+            log_debug!("{}: -{}", __func__, flag as char);
+            args.set(flag, None, 0);
+            continue;
+        }
+        let optional_argument = template.get(found + 2) == Some(&b':');
+        args_parse_flag_argument(values, args, i, &rest[n + 1..], flag, optional_argument)?;
+        return Ok(ArgsFlags::More);
+    }
+    Ok(ArgsFlags::More)
+}
+
+/// Parse arguments into a new argument set. The first value is the name of the command.
+pub fn args_parse(parse: &args_parse, values: &[args_value]) -> Result<args, ArgsError> {
+    let __func__ = "args_parse";
+    let mut args = args::default();
+    if values.is_empty() {
+        return Ok(args);
+    }
+
+    let mut i = 1;
+    while i < values.len() {
+        if let ArgsFlags::End = args_parse_flags(parse, values, &mut args, &mut i)? {
+            break;
+        }
+    }
+    log_debug!("{}: flags end at {} of {}", __func__, i, values.len());
+    for (i, value) in values.iter().enumerate().skip(i) {
+        log_debug!(
+            "{}: {} = {} (type {})",
+            __func__,
+            i,
+            _b(value.as_string().to_bytes()),
+            value.type_name(),
+        );
+
+        let type_ = match parse.cb {
+            Some(cb) => cb(&args, args.count()),
+            None => args_parse_type::ARGS_PARSE_STRING,
+        };
+
+        let number = args.count() + 1;
+        match type_ {
+            args_parse_type::ARGS_PARSE_INVALID => return Err(ArgsError::Usage),
+            args_parse_type::ARGS_PARSE_STRING => {
+                if !matches!(value.kind(), ArgsKind::String(_)) {
+                    return Err(args_cause(format!("argument {number} must be \"string\"")));
+                }
+            }
+            args_parse_type::ARGS_PARSE_COMMANDS_OR_STRING => (),
+            args_parse_type::ARGS_PARSE_COMMANDS => {
+                if !matches!(value.kind(), ArgsKind::Commands(_)) {
+                    return Err(args_cause(format!(
+                        "argument {number} must be {{ commands }}"
+                    )));
+                }
+            }
+        }
+        args.values.push(value.copy());
+    }
+
+    if parse.lower != -1 && args.count() < parse.lower as u32 {
+        return Err(args_cause(format!(
+            "too few arguments (need at least {})",
+            parse.lower
+        )));
+    }
+    if parse.upper != -1 && args.count() > parse.upper as u32 {
+        return Err(args_cause(format!(
+            "too many arguments (need at most {})",
+            parse.upper
+        )));
+    }
+    Ok(args)
+}
+
+/// Move the arguments to the heap (adapter for the callers that keep `*mut args`: `cmd_parse` and
+/// the copy mode). Free them with `args_free`.
+pub fn args_into_raw(args: args) -> *mut args {
+    Box::into_raw(Box::new(args))
 }
 
 unsafe fn args_copy_copy_value(from: &args_value, argc: i32, argv: *mut *mut u8) -> args_value {
