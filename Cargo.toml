@@ -1,6 +1,6 @@
 [package]
 name         = "retmux"
-version      = "0.1.0"
+version      = "0.2.0"
 authors      = ["Collin Richards <richardscollin@gatech.edu>", "Pavel Aksenov"]
 categories   = ["command-line-utilities"]
 edition      = "2024"

@@ -2,6 +2,8 @@
 
 ## main
 
+## 0.2.0 - 2026-12-07
+
 - Add `retmux setup-agents`: find the coding agents on the machine and install their session hooks
 - Add `retmux list-saves` and `retmux restore-save N`: show the saved state and its backups, and go back to a backup
 - Add session hooks for Gemini CLI, Antigravity CLI and opencode, and restore Gemini CLI in its conversation
