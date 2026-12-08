@@ -7213,10 +7213,64 @@ impl FormatTree {
         }
     }
 
+    /// A tree for the client of an item and the item, with the defaults of a target state
+    /// (`format_create_from_state`). `client` is the client of the defaults, which need not be
+    /// the client of the item.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the callers of the old function move to it")
+    )]
+    pub fn from_state(
+        item: Option<CmdqItemId>,
+        client: Option<ClientId>,
+        fs: &cmd_find_state,
+    ) -> Self {
+        let mut ft = Self::new(
+            item.and_then(cmdq_get_client_id),
+            item,
+            FORMAT_NONE,
+            format_flags::empty(),
+        );
+        ft.defaults(client, fs.s, fs.wl, fs.wp);
+        ft
+    }
+
+    /// Expand a template with the defaults of a client, a session, a winlink and a pane
+    /// (`format_single_cstr`). The template ends at its first NUL byte.
+    pub fn single(
+        item: Option<CmdqItemId>,
+        template: &[u8],
+        client: Option<ClientId>,
+        session: Option<SessionId>,
+        winlink: Option<WinlinkId>,
+        pane: Option<PaneId>,
+    ) -> Vec<u8> {
+        let mut ft = Self::new(
+            item.and_then(cmdq_get_client_id),
+            item,
+            FORMAT_NONE,
+            format_flags::empty(),
+        );
+        ft.defaults(client, session, winlink, pane);
+        ft.expand(template)
+    }
+
     /// The tree for old code that reads the pointer (adapter for the callers of the format
     /// functions). The owner keeps the tree: the caller does not free it.
     pub fn as_ptr(&self) -> *mut format_tree {
         self.ft.as_ptr()
+    }
+
+    /// Add a key whose value a function gives when the key is first read (`format_add_cb`). The
+    /// function runs once for the tree.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the callers of the old function move to it")
+    )]
+    pub fn add_cb(&mut self, key: &str, cb: format_cb) {
+        let key = CString::new(until_nul(key.as_bytes())).unwrap_or_default();
+        // SAFETY: the tree is valid until the owner drops it, and the key is a C string.
+        unsafe { format_add_cb(self.ft.as_ptr(), key.as_ptr().cast(), cb) }
     }
 
     /// Add a key with a value (`format_add`).
@@ -7278,6 +7332,36 @@ impl FormatTree {
         // SAFETY: the tree is valid until the owner drops it. The pointers are null or the
         // pointers of objects that are in their tables.
         unsafe { format_defaults(self.ft.as_ptr(), c, s, wl, wp) }
+    }
+
+    /// Add the defaults of a window (`format_defaults_window`). A window that is gone adds
+    /// nothing.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the callers of the old function move to it")
+    )]
+    pub fn defaults_window(&mut self, window: WindowId) {
+        let w = window_ptr_any(window);
+        if !w.is_null() {
+            // SAFETY: the tree is valid until the owner drops it. The pointer is the one of a
+            // window in the table.
+            unsafe { format_defaults_window(self.ft.as_ptr(), w) }
+        }
+    }
+
+    /// Add the defaults of a pane (`format_defaults_pane`), with the keys of its first mode. A
+    /// pane that is gone adds nothing.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the callers of the old function move to it")
+    )]
+    pub fn defaults_pane(&mut self, pane: PaneId) {
+        let wp = pane_ptr_any(pane);
+        if !wp.is_null() {
+            // SAFETY: the tree is valid until the owner drops it. The pointer is the one of a
+            // pane in the table.
+            unsafe { format_defaults_pane(self.ft.as_ptr(), wp) }
+        }
     }
 
     /// Add the defaults of the paste buffer of a name, if there is one
@@ -7800,6 +7884,59 @@ mod format_tree_tests {
             });
         }
         pairs
+    }
+
+    /// A function of a key that counts its calls.
+    unsafe fn test_cb(_ft: *mut format_tree) -> format_table_type {
+        thread_local!(static CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+        let calls = CALLS.with(|calls| {
+            calls.set(calls.get() + 1);
+            calls.get()
+        });
+        format_table_type::String(format!("v{calls}").into())
+    }
+
+    /// The value of a key (a table key too), in the order that `format_each` gives.
+    fn value(ft: &FormatTree, key: &str) -> Option<Vec<u8>> {
+        let mut found = None;
+        // SAFETY: the tree is valid while `ft` lives.
+        unsafe {
+            format_each(ft.as_ptr(), |k, value| {
+                if k == key.as_bytes() {
+                    found = Some(value.to_vec());
+                }
+            });
+        }
+        found
+    }
+
+    /// A template with no key is expanded as it is, to its first NUL byte (a key needs the global
+    /// options, which a test does not have).
+    #[test]
+    fn single_with_no_keys() {
+        let single = |template: &[u8]| FormatTree::single(None, template, None, None, None, None);
+        assert_eq!(single(b"abc\xff"), b"abc\xff");
+        assert_eq!(single(b"x\0y"), b"x");
+        assert_eq!(single(b""), b"");
+    }
+
+    /// The function of a key runs once for a tree: a second read gives the first value.
+    #[test]
+    fn a_function_of_a_key_runs_once() {
+        let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
+        ft.add_cb("k", test_cb);
+        assert_eq!(value(&ft, "k").as_deref(), Some(&b"v1"[..]));
+        assert_eq!(value(&ft, "k").as_deref(), Some(&b"v1"[..]));
+    }
+
+    /// An object that is gone adds no keys, and a state with no object adds none either.
+    #[test]
+    fn defaults_of_objects_that_are_gone() {
+        let mut ft = FormatTree::from_state(None, None, &cmd_find_state::EMPTY);
+        ft.defaults_window(WindowId(4_000_000));
+        ft.defaults_pane(PaneId(4_000_000));
+        assert_eq!(value(&ft, "window_id"), None);
+        assert_eq!(value(&ft, "pane_id"), None);
     }
 
     /// A tree is made and filled in safe code, a merge adds the keys of another tree (the value

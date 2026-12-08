@@ -545,50 +545,26 @@ pub unsafe fn style_set_scrollbar_style_from_option(sb_style: *mut style, oo: *m
             fatalx("missing pane-scrollbars-style");
         }
         let oe = options_table_entry(o);
-        let style = format_single(
-            null_mut(),
-            (*oe).default_str.unwrap_or_default(),
-            null_mut(),
-            null_mut(),
-            null_mut(),
-            null_mut(),
+        let style = FormatTree::single(
+            None,
+            (*oe).default_str.unwrap_or_default().as_bytes(),
+            None,
+            None,
+            None,
+            None,
         );
-        if style_parse(
-            sb,
-            &GRID_DEFAULT_CELL,
-            cstr_bytes(style).unwrap_or_default(),
-        )
-        .is_err()
-        {
+        if style_parse(sb, &GRID_DEFAULT_CELL, &style).is_err() {
             fatalx("bad pane-scrollbars-style default");
         }
 
         let s = options_get_string(oo, "pane-scrollbars-style");
         if !s.is_null() {
-            let expanded = format_single(
-                null_mut(),
-                &cstr_to_str(s),
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                null_mut(),
-            );
-            if style_parse(
-                sb,
-                &GRID_DEFAULT_CELL,
-                cstr_bytes(expanded).unwrap_or_default(),
-            )
-            .is_err()
-            {
-                _ = style_parse(
-                    sb,
-                    &GRID_DEFAULT_CELL,
-                    cstr_bytes(style).unwrap_or_default(),
-                );
+            let expanded =
+                FormatTree::single(None, cstr_to_str(s).as_bytes(), None, None, None, None);
+            if style_parse(sb, &GRID_DEFAULT_CELL, &expanded).is_err() {
+                _ = style_parse(sb, &GRID_DEFAULT_CELL, &style);
             }
-            free_(expanded);
         }
-        free_(style);
         if sb.width < 1 {
             sb.width = PANE_SCROLLBARS_DEFAULT_WIDTH;
         }
