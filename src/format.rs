@@ -16,6 +16,7 @@ use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
+use crate::client_fields::{self, ClientText};
 use crate::compat::HOST_NAME_MAX;
 use crate::libc::{
     FNM_CASEFOLD, REG_NOSUB, ctime_r, getpwuid, getuid, ispunct, localtime_r, memcpy, regcomp,
@@ -652,6 +653,27 @@ impl format_tree {
     fn with_pane<R>(&self, f: impl FnOnce(&window_pane) -> R) -> Option<R> {
         let wp = self.wp?;
         with_state(|st| st.panes.with_any(wp, f))
+    }
+
+    /// Run `f` on the client of the tree (see `with_pane`).
+    fn with_client<R>(&self, f: impl FnOnce(&client) -> R) -> Option<R> {
+        client_fields::with_client(self.c?, f)
+    }
+
+    /// Run `f` on the terminal of the client of the tree, if the terminal is started.
+    fn with_started_tty<R>(&self, f: impl FnOnce(&tty) -> R) -> Option<R> {
+        self.with_client(|c| {
+            c.tty
+                .flags
+                .intersects(tty_flags::TTY_STARTED)
+                .then(|| f(&c.tty))
+        })
+        .flatten()
+    }
+
+    /// The text of a field of the client of the tree, with the rule of `client_text`.
+    fn client_text(&self, which: ClientText) -> Option<Option<Vec<u8>>> {
+        client_fields::client_text(self.c?, which)
     }
 }
 
@@ -1676,113 +1698,47 @@ pub unsafe fn format_cb_buffer_size(ft: *mut format_tree) -> format_table_type {
     }
 }
 
-pub unsafe fn format_cb_client_cell_height(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).c_ptr().is_null()
-            && (*(*ft).c_ptr())
-                .tty
-                .flags
-                .intersects(tty_flags::TTY_STARTED)
-        {
-            return format!("{}", (*(*ft).c_ptr()).tty.ypixel).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_client_cell_height(ft: &format_tree) -> format_table_type {
+    ft.with_started_tty(|tty| format!("{}", tty.ypixel).into())
+        .unwrap_or_default()
 }
 
-pub unsafe fn format_cb_client_cell_width(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).c_ptr().is_null()
-            && (*(*ft).c_ptr())
-                .tty
-                .flags
-                .intersects(tty_flags::TTY_STARTED)
-        {
-            return format!("{}", (*(*ft).c_ptr()).tty.xpixel).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_client_cell_width(ft: &format_tree) -> format_table_type {
+    ft.with_started_tty(|tty| format!("{}", tty.xpixel).into())
+        .unwrap_or_default()
 }
 
 /// Callback for `client_colours`.
-pub unsafe fn format_cb_client_colours(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if (*ft).c_ptr().is_null()
-            || !(*(*ft).c_ptr())
-                .tty
-                .flags
-                .intersects(tty_flags::TTY_STARTED)
-        {
-            return format_table_type::None;
-        }
-        let term = (*(*ft).c_ptr()).tty.term;
-
-        let colours = if (*term).flags.intersects(term_flags::TERM_RGBCOLOURS) {
-            16777216
-        } else if (*term).flags.intersects(term_flags::TERM_256COLOURS) {
-            256
-        } else {
-            match tty_term_number(term, tty_code_code::TTYC_COLORS) as u32 {
-                0..8 => 2,
-                8..16 => 8,
-                _ => 16,
-            }
-        };
-        format!("{colours}").into()
-    }
+pub fn format_cb_client_colours(ft: &format_tree) -> format_table_type {
+    ft.c.and_then(client_fields::client_tty_colours)
+        .map_or_default(|colours| format!("{colours}").into())
 }
 
-pub unsafe fn format_cb_client_control_mode(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).c_ptr().is_null() {
-            if (*(*ft).c_ptr()).flags.intersects(client_flag::CONTROL) {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_client_control_mode(ft: &format_tree) -> format_table_type {
+    ft.with_client(|c| format_flag(c.flags.intersects(client_flag::CONTROL)))
+        .unwrap_or_default()
 }
 
-pub unsafe fn format_cb_client_discarded(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).c_ptr().is_null() {
-            return format!("{}", (*(*ft).c_ptr()).discarded).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_client_discarded(ft: &format_tree) -> format_table_type {
+    ft.with_client(|c| format!("{}", c.discarded).into())
+        .unwrap_or_default()
 }
 
-pub unsafe fn format_cb_client_flags(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).c_ptr().is_null() {
-            return format!("{}", _s(server_client_get_flags((*ft).c_ptr()))).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_client_flags(ft: &format_tree) -> format_table_type {
+    ft.c.and_then(client_fields::client_flags_text)
+        .map_or_default(|flags| format!("{}", _b(&flags)).into())
 }
 
-pub unsafe fn format_cb_client_height(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).c_ptr().is_null()
-            && (*(*ft).c_ptr())
-                .tty
-                .flags
-                .intersects(tty_flags::TTY_STARTED)
-        {
-            return format!("{}", (*(*ft).c_ptr()).tty.sy).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_client_height(ft: &format_tree) -> format_table_type {
+    ft.with_started_tty(|tty| format!("{}", tty.sy).into())
+        .unwrap_or_default()
 }
 
-pub unsafe fn format_cb_client_key_table(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).c_ptr().is_null() {
-            return format!("{}", _s((*(*(*ft).c_ptr()).keytable).name_ptr())).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_client_key_table(ft: &format_tree) -> format_table_type {
+    // A client with no key table gives no value (C reads the null pointer).
+    ft.client_text(ClientText::KeyTable)
+        .flatten()
+        .map_or_default(|name| format!("{}", _b(&name)).into())
 }
 
 pub unsafe fn format_cb_client_last_session(ft: *mut format_tree) -> format_table_type {
@@ -1816,29 +1772,23 @@ pub unsafe fn format_cb_client_pid(ft: *mut format_tree) -> format_table_type {
 }
 
 /// Callback for `client_prefix`.
-pub unsafe fn format_cb_client_prefix(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).c_ptr().is_null() {
-            let name = server_client_get_key_table((*ft).c_ptr());
-            if strcmp((*(*(*ft).c_ptr()).keytable).name_ptr(), name) == 0 {
-                return "0".into();
-            }
-            return "1".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_client_prefix(ft: &format_tree) -> format_table_type {
+    let Some(c) = ft.c else {
+        return format_table_type::None;
+    };
+    // A client with no key table gives no value (C reads the null pointer).
+    let (Some(Some(table)), Some(default)) = (
+        client_fields::client_text(c, ClientText::KeyTable),
+        client_fields::client_default_key_table(c),
+    ) else {
+        return format_table_type::None;
+    };
+    format_flag(table != default)
 }
 
-pub unsafe fn format_cb_client_readonly(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).c_ptr().is_null() {
-            if (*(*ft).c_ptr()).flags.intersects(client_flag::READONLY) {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_client_readonly(ft: &format_tree) -> format_table_type {
+    ft.with_client(|c| format_flag(c.flags.intersects(client_flag::READONLY)))
+        .unwrap_or_default()
 }
 
 pub unsafe fn format_cb_client_session(ft: *mut format_tree) -> format_table_type {
@@ -1850,57 +1800,39 @@ pub unsafe fn format_cb_client_session(ft: *mut format_tree) -> format_table_typ
     }
 }
 
-pub unsafe fn format_cb_client_termfeatures(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).c_ptr().is_null() {
-            return tty_get_features((*(*ft).c_ptr()).term_features).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_client_termfeatures(ft: &format_tree) -> format_table_type {
+    ft.with_client(|c| tty_get_features(c.term_features).into())
+        .unwrap_or_default()
 }
 
-pub unsafe fn format_cb_client_termname(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).c_ptr().is_null() && !(*(*ft).c_ptr()).term_name.is_null() {
-            return format!("{}", _s((*(*ft).c_ptr()).term_name)).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_client_termname(ft: &format_tree) -> format_table_type {
+    ft.client_text(ClientText::TermName)
+        .flatten()
+        .map_or_default(|name| format!("{}", _b(&name)).into())
 }
 
-pub unsafe fn format_cb_client_termtype(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).c_ptr().is_null() {
-            if (*(*ft).c_ptr()).term_type.is_null() {
-                return "".into();
-            }
-            return format!("{}", _s((*(*ft).c_ptr()).term_type)).into();
-        }
-        format_table_type::None
+pub fn format_cb_client_termtype(ft: &format_tree) -> format_table_type {
+    match ft.client_text(ClientText::TermType) {
+        None => format_table_type::None,
+        Some(None) => "".into(),
+        Some(Some(term_type)) => format!("{}", _b(&term_type)).into(),
     }
 }
 
 /// Callback for `client_theme`.
-pub unsafe fn format_cb_client_theme(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).c_ptr().is_null() {
-            match (*(*ft).c_ptr()).theme {
-                client_theme::THEME_DARK => return "dark".into(),
-                client_theme::THEME_LIGHT => return "light".into(),
-                client_theme::THEME_UNKNOWN => return format_table_type::None,
-            }
-        }
-        format_table_type::None
-    }
+pub fn format_cb_client_theme(ft: &format_tree) -> format_table_type {
+    ft.with_client(|c| match c.theme {
+        client_theme::THEME_DARK => "dark".into(),
+        client_theme::THEME_LIGHT => "light".into(),
+        client_theme::THEME_UNKNOWN => format_table_type::None,
+    })
+    .unwrap_or_default()
 }
 
-pub unsafe fn format_cb_client_tty(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).c_ptr().is_null() && !(*(*ft).c_ptr()).ttyname.is_null() {
-            return format!("{}", _s((*(*ft).c_ptr()).ttyname)).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_client_tty(ft: &format_tree) -> format_table_type {
+    ft.client_text(ClientText::TtyName)
+        .flatten()
+        .map_or_default(|name| format!("{}", _b(&name)).into())
 }
 
 pub unsafe fn format_cb_client_uid(ft: *mut format_tree) -> format_table_type {
@@ -1934,34 +1866,19 @@ pub unsafe fn format_cb_client_user(ft: *mut format_tree) -> format_table_type {
     }
 }
 
-pub unsafe fn format_cb_client_utf8(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).c_ptr().is_null() {
-            if (*(*ft).c_ptr()).flags.intersects(client_flag::UTF8) {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_client_utf8(ft: &format_tree) -> format_table_type {
+    ft.with_client(|c| format_flag(c.flags.intersects(client_flag::UTF8)))
+        .unwrap_or_default()
 }
 
-pub unsafe fn format_cb_client_width(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).c_ptr().is_null() {
-            return format!("{}", (*(*ft).c_ptr()).tty.sx).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_client_width(ft: &format_tree) -> format_table_type {
+    ft.with_client(|c| format!("{}", c.tty.sx).into())
+        .unwrap_or_default()
 }
 
-pub unsafe fn format_cb_client_written(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).c_ptr().is_null() {
-            return format!("{}", (*(*ft).c_ptr()).written).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_client_written(ft: &format_tree) -> format_table_type {
+    ft.with_client(|c| format!("{}", c.written).into())
+        .unwrap_or_default()
 }
 
 /// Callback for `config_files`.
@@ -3822,23 +3739,15 @@ pub unsafe fn format_cb_buffer_created(ft: *mut format_tree) -> format_table_typ
 }
 
 /// Callback for `client_activity`.
-pub unsafe fn format_cb_client_activity(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).c_ptr().is_null() {
-            return format_table_type::Time((*(*ft).c_ptr()).activity_time);
-        }
-        format_table_type::None
-    }
+pub fn format_cb_client_activity(ft: &format_tree) -> format_table_type {
+    ft.with_client(|c| format_table_type::Time(c.activity_time))
+        .unwrap_or_default()
 }
 
 /// Callback for `client_created`.
-pub unsafe fn format_cb_client_created(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).c_ptr().is_null() {
-            return format_table_type::Time((*(*ft).c_ptr()).creation_time);
-        }
-        format_table_type::None
-    }
+pub fn format_cb_client_created(ft: &format_tree) -> format_table_type {
+    ft.with_client(|c| format_table_type::Time(c.creation_time))
+        .unwrap_or_default()
 }
 
 /// Callback for `session_activity`.
@@ -4033,33 +3942,33 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("buffer_name", format_cb_buffer_name),
     format_table_entry::new("buffer_sample", format_cb_buffer_sample),
     format_table_entry::new("buffer_size", format_cb_buffer_size),
-    format_table_entry::new("client_activity", format_cb_client_activity),
-    format_table_entry::new("client_cell_height", format_cb_client_cell_height),
-    format_table_entry::new("client_cell_width", format_cb_client_cell_width),
-    format_table_entry::new("client_colours", format_cb_client_colours),
-    format_table_entry::new("client_control_mode", format_cb_client_control_mode),
-    format_table_entry::new("client_created", format_cb_client_created),
-    format_table_entry::new("client_discarded", format_cb_client_discarded),
-    format_table_entry::new("client_flags", format_cb_client_flags),
-    format_table_entry::new("client_height", format_cb_client_height),
-    format_table_entry::new("client_key_table", format_cb_client_key_table),
+    format_table_entry::safe("client_activity", format_cb_client_activity),
+    format_table_entry::safe("client_cell_height", format_cb_client_cell_height),
+    format_table_entry::safe("client_cell_width", format_cb_client_cell_width),
+    format_table_entry::safe("client_colours", format_cb_client_colours),
+    format_table_entry::safe("client_control_mode", format_cb_client_control_mode),
+    format_table_entry::safe("client_created", format_cb_client_created),
+    format_table_entry::safe("client_discarded", format_cb_client_discarded),
+    format_table_entry::safe("client_flags", format_cb_client_flags),
+    format_table_entry::safe("client_height", format_cb_client_height),
+    format_table_entry::safe("client_key_table", format_cb_client_key_table),
     format_table_entry::new("client_last_session", format_cb_client_last_session),
     format_table_entry::safe("client_mode_format", format_cb_client_mode_format),
     format_table_entry::new("client_name", format_cb_client_name),
     format_table_entry::new("client_pid", format_cb_client_pid),
-    format_table_entry::new("client_prefix", format_cb_client_prefix),
-    format_table_entry::new("client_readonly", format_cb_client_readonly),
+    format_table_entry::safe("client_prefix", format_cb_client_prefix),
+    format_table_entry::safe("client_readonly", format_cb_client_readonly),
     format_table_entry::new("client_session", format_cb_client_session),
-    format_table_entry::new("client_termfeatures", format_cb_client_termfeatures),
-    format_table_entry::new("client_termname", format_cb_client_termname),
-    format_table_entry::new("client_termtype", format_cb_client_termtype),
-    format_table_entry::new("client_theme", format_cb_client_theme),
-    format_table_entry::new("client_tty", format_cb_client_tty),
+    format_table_entry::safe("client_termfeatures", format_cb_client_termfeatures),
+    format_table_entry::safe("client_termname", format_cb_client_termname),
+    format_table_entry::safe("client_termtype", format_cb_client_termtype),
+    format_table_entry::safe("client_theme", format_cb_client_theme),
+    format_table_entry::safe("client_tty", format_cb_client_tty),
     format_table_entry::new("client_uid", format_cb_client_uid),
     format_table_entry::new("client_user", format_cb_client_user),
-    format_table_entry::new("client_utf8", format_cb_client_utf8),
-    format_table_entry::new("client_width", format_cb_client_width),
-    format_table_entry::new("client_written", format_cb_client_written),
+    format_table_entry::safe("client_utf8", format_cb_client_utf8),
+    format_table_entry::safe("client_width", format_cb_client_width),
+    format_table_entry::safe("client_written", format_cb_client_written),
     format_table_entry::safe("config_files", format_cb_config_files),
     format_table_entry::new("cursor_blinking", format_cb_cursor_blinking),
     format_table_entry::new("cursor_character", format_cb_cursor_character),
@@ -8099,10 +8008,13 @@ mod client_not_identified_tests {
             (*ft).c = Some(id);
             assert!(matches!(format_cb_client_name(ft), format_table_type::None));
             assert!(matches!(
-                format_cb_client_termname(ft),
+                format_cb_client_termname(&*ft),
                 format_table_type::None
             ));
-            assert!(matches!(format_cb_client_tty(ft), format_table_type::None));
+            assert!(matches!(
+                format_cb_client_tty(&*ft),
+                format_table_type::None
+            ));
 
             c.name = c!("main").cast();
             c.term_name = xstrdup(c!("xterm")).as_ptr();
@@ -8111,10 +8023,10 @@ mod client_not_identified_tests {
                 matches!(format_cb_client_name(ft), format_table_type::String(s) if s == "main")
             );
             assert!(
-                matches!(format_cb_client_termname(ft), format_table_type::String(s) if s == "xterm")
+                matches!(format_cb_client_termname(&*ft), format_table_type::String(s) if s == "xterm")
             );
             assert!(
-                matches!(format_cb_client_tty(ft), format_table_type::String(s) if s == "/dev/pts/9")
+                matches!(format_cb_client_tty(&*ft), format_table_type::String(s) if s == "/dev/pts/9")
             );
             free_(c.term_name);
             free_(c.ttyname);

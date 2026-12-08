@@ -65,6 +65,7 @@ cfg_pub_mods! {
     mod bitstr;
     mod cfg_;
     mod client_;
+    mod client_fields;
     mod cmd_;
     mod cmd_parse;
     mod colour;
