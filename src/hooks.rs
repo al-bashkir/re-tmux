@@ -14,6 +14,8 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+use std::rc::Rc;
+
 use crate::options_::*;
 use crate::*;
 
@@ -262,7 +264,9 @@ unsafe fn hooks_insert(mut item: *mut cmdq_item, hd: &hooks_data) {
             // SAFETY: `a` is an item of the array of `o`. The command list of it stays valid
             // while the item is in the array: the hook commands only go into the queue.
             item = unsafe {
-                let cmdlist = (*options_array_item_value(a)).cmdlist();
+                let cmdlist = (*options_array_item_value(a))
+                    .cmdlist()
+                    .map_or(null_mut(), |cmdlist| Rc::as_ptr(cmdlist).cast_mut());
                 hooks_insert_one(item, hd, cmdlist, state)
             };
             // SAFETY: `a` is still an item of the array.

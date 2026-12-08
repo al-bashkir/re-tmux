@@ -13,6 +13,7 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use std::collections::BTreeMap;
 use std::ops::Bound;
+use std::rc::Rc;
 
 use crate::libc::fnmatch_c;
 use crate::*;
@@ -121,42 +122,14 @@ pub(crate) enum OptionsValue {
     String(CString),
     /// A number, key, colour, flag or choice option.
     Number(i64),
-    /// A command option.
-    Command(OwnedCmdList),
-}
-
-/// A command list that an option owns. The list is freed when the owner goes (adapter for
-/// `cmd_list_free`).
-pub(crate) struct OwnedCmdList(NonNull<cmd_list>);
-
-impl Drop for OwnedCmdList {
-    fn drop(&mut self) {
-        // SAFETY: the option owns one reference to the list and nothing reads it after this.
-        unsafe { cmd_list_free(self.0.as_ptr()) }
-    }
-}
-
-impl OwnedCmdList {
-    /// The text of the commands, as `cmd_list_print` gives it.
-    fn print(&self) -> Vec<u8> {
-        // SAFETY: the owner holds one reference to the list, so it is valid, and the print reads
-        // it only.
-        cmd_list_print(unsafe { self.0.as_ref() }, 0)
-    }
+    /// A command option: the option holds one reference of the list.
+    Command(Rc<cmd_list>),
 }
 
 impl OptionsValue {
     /// A string value: the text up to its first NUL, as `xstrdup` of a C string.
     fn string(text: &[u8]) -> Self {
         Self::String(CString::new(until_nul(text)).unwrap_or_default())
-    }
-
-    /// A command value. A null list is no value.
-    fn command(cmdlist: *mut cmd_list) -> Self {
-        match NonNull::new(cmdlist) {
-            Some(cmdlist) => Self::Command(OwnedCmdList(cmdlist)),
-            None => Self::Unset,
-        }
     }
 
     /// The C string of a string option or of an item of a string array, or null.
@@ -176,12 +149,12 @@ impl OptionsValue {
         }
     }
 
-    /// The command list of a command option or of an item of a command array, or null. The option
-    /// keeps the list.
-    pub(crate) fn cmdlist(&self) -> *mut cmd_list {
+    /// The command list of a command option or of an item of a command array, or None. The option
+    /// keeps its reference.
+    pub(crate) fn cmdlist(&self) -> Option<&Rc<cmd_list>> {
         match self {
-            Self::Command(cmdlist) => cmdlist.0.as_ptr(),
-            _ => null_mut(),
+            Self::Command(cmdlist) => Some(cmdlist),
+            _ => None,
         }
     }
 }
@@ -232,7 +205,7 @@ impl options_entry {
     fn value_to_bytes(&self, ov: &OptionsValue, numeric: i32) -> Vec<u8> {
         if self.is_command() {
             return match ov {
-                OptionsValue::Command(cmdlist) => cmdlist.print(),
+                OptionsValue::Command(cmdlist) => cmd_list_print(cmdlist, 0),
                 _ => Vec::new(),
             };
         }
@@ -535,9 +508,9 @@ impl options {
             .string_ptr()
     }
 
-    /// The command list of a command option here or in a parent, or null. The option keeps the
-    /// list. It stops the process for a name that is not an option or not a command.
-    pub fn command(&self, name: &str) -> *mut cmd_list {
+    /// The command list of a command option here or in a parent, or None. The option keeps its
+    /// reference. It stops the process for a name that is not an option or not a command.
+    pub fn command(&self, name: &str) -> Option<&Rc<cmd_list>> {
         self.expect(name, options_entry::is_command, "command")
             .value
             .cmdlist()
@@ -597,9 +570,9 @@ pub unsafe fn options_default(
                 };
             }
             options_table_type::OPTIONS_TABLE_COMMAND => {
-                match cmd_parse_from_string((*oe).default_str.unwrap_or_default(), None) {
-                    Err(error) => free_(error),
-                    Ok(cmdlist) => (*o).value = OptionsValue::command(cmdlist),
+                let default = (*oe).default_str.unwrap_or_default();
+                if let Ok(cmdlist) = cmd_parse_bytes(default.as_bytes(), None) {
+                    (*o).value = OptionsValue::Command(cmdlist);
                 }
             }
             _ => {
@@ -840,13 +813,9 @@ pub unsafe fn options_array_set_bytes(
         };
 
         if OPTIONS_IS_COMMAND(o) {
-            let cmdlist = match cmd_parse_from_string(&String::from_utf8_lossy(value), None) {
-                Err(error) => {
-                    // The text of the error is a malloc string: copy it and free it.
-                    let cause = CString::new(cstr_bytes(error).unwrap_or_default());
-                    free_(error);
-                    return Err(cause.unwrap_or_default());
-                }
+            let text = String::from_utf8_lossy(value);
+            let cmdlist = match cmd_parse_bytes(text.as_bytes(), None) {
+                Err(error) => return Err(CString::new(until_nul(&error)).unwrap_or_default()),
                 Ok(cmdlist) => cmdlist,
             };
 
@@ -854,7 +823,7 @@ pub unsafe fn options_array_set_bytes(
             if a.is_null() {
                 a = options_array_new(o, key);
             }
-            (*a).value = OptionsValue::command(cmdlist);
+            (*a).value = OptionsValue::Command(cmdlist);
             return Ok(());
         }
 
@@ -1182,7 +1151,7 @@ pub unsafe fn options_get_string_(oo: *const options, name: &str) -> *const u8 {
 /// `oo` points to valid options.
 pub unsafe fn options_get_command(oo: *mut options, name: &str) -> *const cmd_list {
     // SAFETY: as the caller says.
-    unsafe { (*oo).command(name) }
+    unsafe { (*oo).command(name) }.map_or(null(), Rc::as_ptr)
 }
 
 /// The number option `name` (adapter for old callers; see `options::number`).
@@ -1380,20 +1349,16 @@ impl options {
         }
     }
 
-    /// Set a command option. The old command list is freed first. Give the entry, or None if it
+    /// Set a command option. The old command list is dropped first. Give the entry, or None if it
     /// cannot be made. It panics, as C stops, for a user option and for a name that is not a
     /// command option.
-    ///
-    /// # Safety
-    /// `value` is null or a command list. The option takes one reference to it, and frees it when
-    /// the value changes.
-    pub unsafe fn set_command(
+    pub fn set_command(
         &mut self,
         name: &str,
-        value: *mut cmd_list,
+        value: Rc<cmd_list>,
     ) -> Option<NonNull<options_entry>> {
         let oo: *mut options = self;
-        // SAFETY: as for `set_string`, and `value` as the caller says.
+        // SAFETY: as for `set_string`.
         unsafe {
             if name.starts_with('@') {
                 panic!("user option {name} must be a string");
@@ -1407,10 +1372,21 @@ impl options {
             if !(*o).is_command() {
                 panic!("option {name} is not a command");
             }
-            // The old list is freed here, before the new one is set, as C does.
-            (*o).value = OptionsValue::command(value);
+            // The old list is dropped here, before the new one is set, as C does.
+            (*o).value = OptionsValue::Command(value);
             NonNull::new(o)
         }
+    }
+}
+
+/// If these options are the global server, session or window options.
+pub fn options_is_global(oo: *const options) -> bool {
+    // SAFETY: the global options are set once at the start of the process and read in the server
+    // thread only; the pointers are only compared.
+    unsafe {
+        std::ptr::eq(oo, GLOBAL_OPTIONS)
+            || std::ptr::eq(oo, GLOBAL_S_OPTIONS)
+            || std::ptr::eq(oo, GLOBAL_W_OPTIONS)
     }
 }
 
@@ -1953,20 +1929,17 @@ pub fn options_from_string_bytes(
         }
 
         (options_table_type::OPTIONS_TABLE_COMMAND, _, Some(value)) => {
-            // SAFETY: the parser gives a new command list or the text of an error, which this
-            // function frees; the option takes the list.
-            unsafe {
-                match cmd_parse_from_string(&String::from_utf8_lossy(value), None) {
-                    Err(error) => {
-                        let text = cstr_bytes(error).unwrap_or_default().to_vec();
-                        free_(error);
-                        // C tmux has the text as a string: a lossy text is as it was.
-                        Err(String::from_utf8_lossy(&text).into_owned().into_bytes())
-                    }
-                    Ok(cmdlist) => {
-                        oo.set_command(name, cmdlist);
-                        Ok(())
-                    }
+            let text = String::from_utf8_lossy(value);
+            match cmd_parse_bytes(text.as_bytes(), None) {
+                Err(error) => {
+                    // C tmux has the text as a string: a lossy text is as it was.
+                    Err(String::from_utf8_lossy(until_nul(&error))
+                        .into_owned()
+                        .into_bytes())
+                }
+                Ok(cmdlist) => {
+                    oo.set_command(name, cmdlist);
+                    Ok(())
                 }
             }
         }
@@ -2153,25 +2126,48 @@ pub unsafe fn options_push_changes(name: &str) {
     }
 }
 
-// note one difference was that this function previously could avoid allocation on error
-pub unsafe fn options_remove_or_default(
-    o: *mut options_entry,
+/// Unset an option of these options only (nothing if it is not here). With a key, remove that
+/// item of an array option. Else the global options get the default value, and other options lose
+/// the entry. The cause is the text of the error of the array.
+pub fn options_remove_or_default_name(
+    set: &mut options,
+    name: &str,
     key: Option<&str>,
-) -> Result<(), CString> {
+) -> Result<(), Vec<u8>> {
+    let oo: *mut options = set;
+    // SAFETY: `oo` is valid as it comes from a reference. The entry is a box in its map, and it is
+    // not used after it is removed or set again.
     unsafe {
-        let oo = (*o).owner;
+        let o = options_get_only(oo, name);
+        if o.is_null() {
+            return Ok(());
+        }
 
         let Some(key) = key else {
-            if !(*o).tableentry.is_null()
-                && (oo == GLOBAL_OPTIONS || oo == GLOBAL_S_OPTIONS || oo == GLOBAL_W_OPTIONS)
-            {
+            if !(*o).tableentry.is_null() && options_is_global(oo) {
                 options_default(oo, (*o).tableentry);
             } else {
                 options_remove(o);
             }
             return Ok(());
         };
-        options_array_set(o, key, None, false)
+        options_array_set(o, key, None, false).map_err(CString::into_bytes)
+    }
+}
+
+/// Unset an option (adapter for the modes; see `options_remove_or_default_name`).
+///
+/// # Safety
+/// `o` points to a valid entry that nothing uses after the call.
+pub unsafe fn options_remove_or_default(
+    o: *mut options_entry,
+    key: Option<&str>,
+) -> Result<(), CString> {
+    // SAFETY: the caller gives a valid entry, and its owner has it.
+    unsafe {
+        let name = (*o).name.clone();
+        options_remove_or_default_name(&mut *(*o).owner, &name, key)
+            .map_err(|text| CString::new(text).unwrap_or_default())
     }
 }
 
@@ -2526,12 +2522,15 @@ mod tests {
     fn a_value_of_another_kind_reads_as_null_or_zero() {
         assert!(OptionsValue::Unset.string_ptr().is_null());
         assert_eq!(OptionsValue::Unset.number(), 0);
-        assert!(OptionsValue::Unset.cmdlist().is_null());
+        assert!(OptionsValue::Unset.cmdlist().is_none());
         assert!(OptionsValue::Number(7).string_ptr().is_null());
-        assert!(OptionsValue::Number(7).cmdlist().is_null());
+        assert!(OptionsValue::Number(7).cmdlist().is_none());
         assert_eq!(OptionsValue::string(b"7").number(), 0);
         assert_eq!(OptionsValue::Number(-7).number(), -7);
-        assert!(OptionsValue::command(null_mut()).cmdlist().is_null());
+        let list = Rc::new(cmd_list_new());
+        let value = OptionsValue::Command(Rc::clone(&list));
+        assert!(Rc::ptr_eq(value.cmdlist().unwrap(), &list));
+        assert!(value.string_ptr().is_null());
     }
 
     #[test]
@@ -2846,5 +2845,28 @@ mod tests {
             )),
             Ok(OPTIONS_TABLE_SERVER)
         );
+    }
+
+    #[test]
+    fn an_option_is_unset_by_its_name() {
+        // SAFETY: the set is made here, nothing else uses it, and it is freed at the end.
+        unsafe {
+            let oo = options_create(null_mut());
+            let o = options_empty(oo, options_search("status-format").unwrap());
+            options_array_set_bytes(o, "0", Some(b"a"), false).unwrap();
+            options_array_set_bytes(o, "1", Some(b"b"), false).unwrap();
+            let unset =
+                |name: &str, key: Option<&str>| options_remove_or_default_name(&mut *oo, name, key);
+            // A name that is not here is no error.
+            assert_eq!(unset("nonsense", None), Ok(()));
+            assert_eq!(unset("status-format", Some("7")), Ok(()));
+            // One item of an array.
+            assert_eq!(unset("status-format", Some("0")), Ok(()));
+            assert_eq!((*o).to_bytes(None, 0), b"b");
+            // Not the global options: the entry goes.
+            assert_eq!(unset("status-format", None), Ok(()));
+            assert!(options_get_only(oo, "status-format").is_null());
+            options_free(oo);
+        }
     }
 }
