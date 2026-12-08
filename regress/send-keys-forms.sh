@@ -81,7 +81,7 @@ send()
 
 # The pane shows each byte it gets as the characters of cat -v (and no echo).
 $TMUX new-session -d -s s -x 80 -y 24 \
-	"stty raw -echo; cat -v >>$OUT/log" || fail "new-session failed"
+	"stty raw -echo; exec cat -v >>$OUT/log" || fail "new-session failed"
 n=0
 while [ "$($TMUX display-message -p -t s '#{pane_current_command}')" != cat ]; do
 	n=$((n + 1))
