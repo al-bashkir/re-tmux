@@ -203,19 +203,23 @@ impl format_entry {
     }
 }
 
-#[repr(C)]
+/// The objects of a tree are IDs, so a tree that outlives an object finds that the object is gone
+/// (C reads freed memory then). `client` is the reference that `format_create` holds on a client
+/// until the tree is dropped: the drop gives it back, so a tree must not drop inside a scope of
+/// a table (`Held`).
 pub struct format_tree {
     pub type_: format_type,
 
-    pub c: *mut client,
-    pub s: *mut session,
-    pub wl: *mut winlink,
-    pub w: *mut window,
-    pub wp: *mut window_pane,
-    pub pb: *mut paste_buffer,
+    pub c: Option<ClientId>,
+    pub s: Option<SessionId>,
+    pub wl: Option<WinlinkId>,
+    pub w: Option<WindowId>,
+    pub wp: Option<PaneId>,
+    /// The order of the paste buffer (it identifies the buffer while the buffer is there).
+    pub pb: Option<u32>,
 
-    pub item: *mut cmdq_item,
-    pub client: *mut client,
+    pub item: Option<CmdqItemId>,
+    pub client: Option<Held<ClientId>>,
     pub flags: format_flags,
     pub tag: u32,
 
@@ -225,83 +229,62 @@ pub struct format_tree {
     pub tree: BTreeMap<Vec<u8>, format_entry>,
 }
 
+/// The pointer of the buffer with an order, or null if there is none (adapter for the callbacks
+/// that read the buffer through the pointer).
+fn paste_buffer_ptr_by_order(order: u32) -> *mut paste_buffer {
+    with_paste(|store| {
+        let mut buffer = store.walk(None);
+        while let Some(pb) = buffer {
+            if pb.order == order {
+                // The buffer is boxed: the pointer stays valid until the store frees the buffer.
+                return std::ptr::from_ref(pb).cast_mut();
+            }
+            buffer = store.walk(Some(pb.order));
+        }
+        null_mut()
+    })
+}
+
 impl format_tree {
-    /// The client of the defaults, or null.
+    /// The client of the defaults, or null (adapter for the callbacks that read the client
+    /// through the pointer).
     pub fn c_ptr(&self) -> *mut client {
-        self.c
+        self.c.map_or(null_mut(), client_ptr_any)
     }
 
     /// The session, or null.
     pub fn s_ptr(&self) -> *mut session {
-        self.s
+        self.s.map_or(null_mut(), session_ptr_any)
     }
 
     /// The winlink, or null.
     pub fn wl_ptr(&self) -> *mut winlink {
-        self.wl
+        self.wl.map_or(null_mut(), winlink_ptr)
     }
 
     /// The window, or null.
     pub fn w_ptr(&self) -> *mut window {
-        self.w
+        self.w.map_or(null_mut(), window_ptr_any)
     }
 
     /// The pane, or null.
     pub fn wp_ptr(&self) -> *mut window_pane {
-        self.wp
+        self.wp.map_or(null_mut(), pane_ptr_any)
     }
 
     /// The paste buffer, or null.
     pub fn pb_ptr(&self) -> *mut paste_buffer {
-        self.pb
+        self.pb.map_or(null_mut(), paste_buffer_ptr_by_order)
     }
 
-    /// Set the client of the defaults.
-    ///
-    /// # Safety
-    /// `c` is null or points to a live or closed client.
-    pub unsafe fn set_c_ptr(&mut self, c: *mut client) {
-        self.c = c;
+    /// The client that the tree holds a reference of, or none.
+    pub fn client_id(&self) -> Option<ClientId> {
+        self.client.as_ref().map(Held::id)
     }
 
-    /// Set the session.
-    ///
-    /// # Safety
-    /// `s` is null or points to a live or closed session.
-    pub unsafe fn set_s_ptr(&mut self, s: *mut session) {
-        self.s = s;
-    }
-
-    /// Set the winlink.
-    ///
-    /// # Safety
-    /// `wl` is null or points to a live winlink.
-    pub unsafe fn set_wl_ptr(&mut self, wl: *mut winlink) {
-        self.wl = wl;
-    }
-
-    /// Set the window.
-    ///
-    /// # Safety
-    /// `w` is null or points to a live or closed window.
-    pub unsafe fn set_w_ptr(&mut self, w: *mut window) {
-        self.w = w;
-    }
-
-    /// Set the pane.
-    ///
-    /// # Safety
-    /// `wp` is null or points to a live or closed pane.
-    pub unsafe fn set_wp_ptr(&mut self, wp: *mut window_pane) {
-        self.wp = wp;
-    }
-
-    /// Set the paste buffer.
-    ///
-    /// # Safety
-    /// `pb` is null or points to a buffer of the store.
-    pub unsafe fn set_pb_ptr(&mut self, pb: *mut paste_buffer) {
-        self.pb = pb;
+    /// The client that the tree holds a reference of, or null.
+    pub fn client_ptr(&self) -> *mut client {
+        self.client_id().map_or(null_mut(), client_ptr_any)
     }
 }
 
@@ -384,9 +367,11 @@ pub unsafe fn format_log1_(
         let s = args.to_string();
 
         log_debug!("{}: {}", _s(from), s);
-        if !(*ft).item.is_null() && (*ft).flags.intersects(format_flags::FORMAT_VERBOSE) {
-            cmdq_print!(
-                (*ft).item,
+        if let Some(item) = (*ft).item
+            && (*ft).flags.intersects(format_flags::FORMAT_VERBOSE)
+        {
+            cmdq_print_id!(
+                item,
                 "#{1:0$}{2}",
                 (*es).loop_ as usize,
                 _s(spaces.as_ptr()),
@@ -501,14 +486,15 @@ pub unsafe fn format_job_get(es: *mut format_expand_state, cmd: *mut u8) -> *mut
         let mut fj0 = MaybeUninit::<format_job>::uninit();
         let fj0 = fj0.as_mut_ptr();
 
-        let jobs = if (*ft).client.is_null() {
+        let client = (*ft).client_ptr();
+        let jobs = if client.is_null() {
             &raw mut FORMAT_JOBS
-        } else if !(*(*ft).client).jobs.is_null() {
-            (*(*ft).client).jobs
+        } else if !(*client).jobs.is_null() {
+            (*client).jobs
         } else {
-            (*(*ft).client).jobs = Box::leak(Box::new(zeroed())) as *mut format_job_tree;
-            rb_init((*(*ft).client).jobs);
-            (*(*ft).client).jobs
+            (*client).jobs = Box::leak(Box::new(zeroed())) as *mut format_job_tree;
+            rb_init((*client).jobs);
+            (*client).jobs
         };
 
         (*fj0).tag = (*ft).tag;
@@ -516,7 +502,7 @@ pub unsafe fn format_job_get(es: *mut format_expand_state, cmd: *mut u8) -> *mut
         let mut fj = rb_find(jobs, fj0);
         if fj.is_null() {
             fj = xcalloc1() as *mut format_job;
-            (*fj).client = (*ft).client;
+            (*fj).client = client;
             (*fj).tag = (*ft).tag;
             (*fj).cmd = xstrdup(cmd).as_ptr();
 
@@ -553,7 +539,7 @@ pub unsafe fn format_job_get(es: *mut format_expand_state, cmd: *mut u8) -> *mut
                 null_mut(),
                 null_mut(),
                 null_mut(),
-                server_client_get_cwd((*ft).client, null_mut()),
+                server_client_get_cwd(client, null_mut()),
                 Some(format_job_update),
                 Some(format_job_complete),
                 None,
@@ -959,7 +945,7 @@ pub unsafe fn format_cb_window_active_clients_list(ft: *mut format_tree) -> form
 /// Callback for `window_layout`.
 pub unsafe fn format_cb_window_layout(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let c = (*ft).client;
+        let c = (*ft).client_ptr();
         let w = (*ft).w_ptr();
 
         if w.is_null() {
@@ -973,7 +959,7 @@ pub unsafe fn format_cb_window_layout(ft: *mut format_tree) -> format_table_type
 /// Callback for `window_visible_layout`.
 pub unsafe fn format_cb_window_visible_layout(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let c = (*ft).client;
+        let c = (*ft).client_ptr();
         let w = (*ft).w_ptr();
 
         if w.is_null() {
@@ -4278,65 +4264,80 @@ pub unsafe fn format_get_pane(ft: *mut format_tree) -> *mut window_pane {
     unsafe { (*ft).wp_ptr() }
 }
 
-pub unsafe fn format_create_add_item(ft: *mut format_tree, item: *mut cmdq_item) {
-    unsafe {
-        let event = cmdq_get_event(item);
-        let m = &(*event).m;
-
-        cmdq_merge_formats(item, ft);
-        memcpy__(&raw mut (*ft).m, m);
+/// Add the formats of the state of an item and the mouse event of its key to a tree.
+fn format_create_add_item(ft: &mut format_tree, item: CmdqItemId) {
+    let item_ptr = cmdq_item_ptr(item);
+    if item_ptr.is_null() {
+        return;
+    }
+    // SAFETY: the pointer is the one of an item in the table, and the tree is valid.
+    unsafe { cmdq_merge_formats(item_ptr, ft) };
+    if let Some(event) = cmdq_get_event_id(item) {
+        ft.m = event.m;
     }
 }
 
+/// Make a tree that holds a reference of a client, for the item of a command (`format_create`).
+/// It gives the pointer of a box: `format_free` takes it back.
+pub fn format_create_ids(
+    client: Option<ClientId>,
+    item: Option<CmdqItemId>,
+    tag: i32,
+    flags: format_flags,
+) -> *mut format_tree {
+    let mut ft = Box::new(format_tree {
+        type_: format_type::FORMAT_TYPE_UNKNOWN,
+        c: None,
+        s: None,
+        wl: None,
+        w: None,
+        wp: None,
+        pb: None,
+        item,
+        client: client.map(|c| Held::new(c, "format_create")),
+        flags,
+        tag: tag as u32,
+        m: mouse_event::default(),
+        tree: BTreeMap::new(),
+    });
+
+    if let Some(item) = item {
+        format_create_add_item(&mut ft, item);
+    }
+
+    Box::into_raw(ft)
+}
+
+/// Make a tree (adapter for the callers that hold pointers).
+///
+/// # Safety
+/// `c` is null or points to a live or closed client, and `item` is null or points to an item in
+/// the table.
 pub unsafe fn format_create(
     c: *mut client,
     item: *mut cmdq_item,
     tag: i32,
     flags: format_flags,
 ) -> *mut format_tree {
-    unsafe {
-        let ft = Box::into_raw(Box::new(format_tree {
-            type_: format_type::FORMAT_TYPE_UNKNOWN,
-            c: null_mut(),
-            s: null_mut(),
-            wl: null_mut(),
-            w: null_mut(),
-            wp: null_mut(),
-            pb: null_mut(),
-            item: null_mut(),
-            client: null_mut(),
-            flags: format_flags::empty(),
-            tag: 0,
-            m: mouse_event::default(),
-            tree: BTreeMap::new(),
-        }));
-
-        if !c.is_null() {
-            (*ft).client = c;
-            (*c).references += 1;
-        }
-        (*ft).item = item;
-        (*ft).tag = tag as u32;
-        (*ft).flags = flags;
-
-        if !item.is_null() {
-            format_create_add_item(ft, item);
-        }
-
-        ft
-    }
+    // SAFETY: as the caller says.
+    let (c, item) = unsafe {
+        (
+            (!c.is_null()).then(|| client_id_of(c)),
+            (!item.is_null()).then(|| cmdq_item_id_of(item)),
+        )
+    };
+    format_create_ids(c, item, tag, flags)
 }
 
+/// Free a tree (adapter for the callers that hold pointers): the drop gives the reference of the
+/// client back.
+///
+/// # Safety
+/// `ft` is a tree that `format_create` gave, and the caller does not use it after the call. The
+/// call is not in a scope of a table.
 pub unsafe fn format_free(ft: *mut format_tree) {
-    unsafe {
-        // SAFETY: the caller gives a tree from `format_create`, which is a box.
-        let mut ft = Box::from_raw(ft);
-        ft.tree.clear();
-
-        if !ft.client.is_null() {
-            server_client_unref(ft.client);
-        }
-    }
+    // SAFETY: as the caller says.
+    drop(unsafe { Box::from_raw(ft) });
 }
 
 pub unsafe fn format_log_debug(ft: *mut format_tree, prefix: *const u8) {
@@ -5445,7 +5446,7 @@ pub unsafe fn format_loop_sessions(
 ) -> *mut u8 {
     unsafe {
         let ft = (*es).ft;
-        let c = (*ft).client;
+        let c = (*ft).client_id();
         let item = (*ft).item;
         let mut all: *mut u8 = null_mut();
         let mut active: *mut u8 = null_mut();
@@ -5474,7 +5475,7 @@ pub unsafe fn format_loop_sessions(
             } else {
                 all
             };
-            let nft = format_create(c, item, FORMAT_NONE, (*ft).flags);
+            let nft = format_create_ids(c, item, FORMAT_NONE, (*ft).flags);
             format_loop_add(nft, i, n);
             format_defaults(nft, (*ft).c_ptr(), NonNull::new(s), None, None);
             let mut next = zeroed();
@@ -5549,7 +5550,7 @@ pub unsafe fn format_loop_windows(
 ) -> *mut u8 {
     unsafe {
         let ft = (*es).ft;
-        let c = (*ft).client;
+        let c = (*ft).client_id();
         let item = (*ft).item;
         let mut all: *mut u8 = null_mut();
         let mut active: *mut u8 = null_mut();
@@ -5586,7 +5587,8 @@ pub unsafe fn format_loop_windows(
                 all
             };
 
-            let nft = format_create(c, item, FORMAT_WINDOW as i32 | (*w).id as i32, (*ft).flags);
+            let nft =
+                format_create_ids(c, item, FORMAT_WINDOW as i32 | (*w).id as i32, (*ft).flags);
             format_loop_add(nft, i, n);
             format_defaults(
                 nft,
@@ -5641,7 +5643,7 @@ pub unsafe fn format_loop_panes(
 ) -> *mut u8 {
     unsafe {
         let ft = (*es).ft;
-        let c = (*ft).client;
+        let c = (*ft).client_id();
         let item = (*ft).item;
 
         if (*ft).w_ptr().is_null() {
@@ -5672,7 +5674,7 @@ pub unsafe fn format_loop_panes(
             } else {
                 all
             };
-            let nft = format_create(c, item, FORMAT_PANE as i32 | (*wp).id as i32, (*ft).flags);
+            let nft = format_create_ids(c, item, FORMAT_PANE as i32 | (*wp).id as i32, (*ft).flags);
             format_loop_add(nft, i, n);
             format_defaults(
                 nft,
@@ -5707,7 +5709,7 @@ unsafe fn format_loop_expand(
 ) {
     unsafe {
         let ft = (*es).ft;
-        let nft = format_create((*ft).client, (*ft).item, FORMAT_NONE, (*ft).flags);
+        let nft = format_create_ids((*ft).client_id(), (*ft).item, FORMAT_NONE, (*ft).flags);
         add(nft);
         format_defaults(
             nft,
@@ -5942,7 +5944,7 @@ unsafe fn format_loop_environ(
         let env = match CStr::from_ptr(flags.cast()).to_bytes() {
             b"" | b"s" if !(*ft).s_ptr().is_null() => (*(*ft).s_ptr()).environ,
             b"g" => GLOBAL_ENVIRON,
-            b"c" if !(*ft).client.is_null() => (*(*ft).client).environ,
+            b"c" if !(*ft).client_ptr().is_null() => (*(*ft).client_ptr()).environ,
             _ => null_mut(),
         };
         if env.is_null() {
@@ -6015,7 +6017,7 @@ pub unsafe fn format_loop_clients(
                 "client loop: {}",
                 _s((*c).name),
             );
-            let nft = format_create(c, item, 0, (*ft).flags);
+            let nft = format_create_ids(Some(client_id_of(c)), item, 0, (*ft).flags);
             format_loop_add(nft, i, n);
             format_defaults(
                 nft,
@@ -6277,8 +6279,8 @@ unsafe fn format_cycle(es: *mut format_expand_state, frames: *const u8, count: u
 
         // Redraw the status line so the frames advance on their own; a single frame never changes
         // so there is nothing to redraw for.
-        if n > 1 && !(*ft).client.is_null() {
-            format_cycle_start_timer((*ft).client);
+        if n > 1 && !(*ft).client_ptr().is_null() {
+            format_cycle_start_timer((*ft).client_ptr());
         }
 
         let frame = frames
@@ -7430,15 +7432,20 @@ impl FormatTree {
         tag: i32,
         flags: format_flags,
     ) -> Self {
-        let c = client.map_or(null_mut(), client_ptr_any);
-        let item = item.map_or(null_mut(), cmdq_item_ptr);
-        // SAFETY: `c` and `item` are null, or the pointers of a client and an item that are in
-        // their tables.
-        let ft = unsafe { format_create(c, item, tag, flags) };
+        // An item that is gone is no item.
+        let item = item.filter(|&item| !cmdq_item_ptr(item).is_null());
+        let ft = format_create_ids(client, item, tag, flags);
         Self {
-            // SAFETY: `format_create` gives a new tree.
+            // SAFETY: `format_create_ids` gives a new tree.
             ft: unsafe { NonNull::new_unchecked(ft) },
         }
+    }
+
+    /// The tree, to change.
+    fn tree_mut(&mut self) -> &mut format_tree {
+        // SAFETY: the owner holds the only pointer of the tree, and `&mut self` means that no
+        // other reference of the tree is live.
+        unsafe { self.ft.as_mut() }
     }
 
     /// A tree for the client and the target of an item, with the defaults of the target
@@ -7569,53 +7576,32 @@ impl FormatTree {
         winlink: Option<WinlinkId>,
         pane: Option<PaneId>,
     ) {
-        let c = client.map_or(null_mut(), client_ptr_any);
-        let s = NonNull::new(session.map_or(null_mut(), session_ptr_any));
-        let wl = NonNull::new(winlink.map_or(null_mut(), winlink_ptr));
-        let wp = NonNull::new(pane.map_or(null_mut(), pane_ptr_any));
-        // SAFETY: the tree is valid until the owner drops it. The pointers are null or the
-        // pointers of objects that are in their tables.
-        unsafe { format_defaults(self.ft.as_ptr(), c, s, wl, wp) }
+        self.tree_mut().defaults(client, session, winlink, pane);
     }
 
-    /// Add the defaults of a window (`format_defaults_window`). A window that is gone adds
-    /// nothing.
+    /// Add the defaults of a window (`format_defaults_window`).
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "the callers of the old function move to it")
     )]
     pub fn defaults_window(&mut self, window: WindowId) {
-        let w = window_ptr_any(window);
-        if !w.is_null() {
-            // SAFETY: the tree is valid until the owner drops it. The pointer is the one of a
-            // window in the table.
-            unsafe { format_defaults_window(self.ft.as_ptr(), w) }
-        }
+        self.tree_mut().defaults_window(window);
     }
 
-    /// Add the defaults of a pane (`format_defaults_pane`), with the keys of its first mode. A
-    /// pane that is gone adds nothing.
+    /// Add the defaults of a pane (`format_defaults_pane`), with the keys of its first mode.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "the callers of the old function move to it")
     )]
     pub fn defaults_pane(&mut self, pane: PaneId) {
-        let wp = pane_ptr_any(pane);
-        if !wp.is_null() {
-            // SAFETY: the tree is valid until the owner drops it. The pointer is the one of a
-            // pane in the table.
-            unsafe { format_defaults_pane(self.ft.as_ptr(), wp) }
-        }
+        self.tree_mut().defaults_pane(pane);
     }
 
-    /// Add the defaults of the paste buffer of a name, if there is one
-    /// (`format_defaults_paste_buffer`). The tree holds the pointer of the buffer, as it does for
-    /// the other objects (a known gap): the buffer must stay until the owner drops the tree.
+    /// Add the defaults of the paste buffer of a name (`format_defaults_paste_buffer`): the tree
+    /// has no buffer if there is none of that name. The tree finds the buffer by its order, so
+    /// the tree has no buffer if the buffer is freed before the tree is.
     pub fn defaults_paste_buffer(&mut self, name: &str) {
-        let pb = paste_get_name(Some(name));
-        // SAFETY: the tree is valid until the owner drops it. The pointer is null or the pointer
-        // of a buffer in the store.
-        unsafe { format_defaults_paste_buffer(self.ft.as_ptr(), pb) }
+        self.tree_mut().pb = with_paste(|store| store.get(name).map(|pb| pb.order));
     }
 
     /// Expand the keys of a template. The template ends at its first NUL byte, as a C string.
@@ -7669,7 +7655,135 @@ pub fn format_single_from_target_bytes(item: CmdqItemId, template: &[u8]) -> Vec
     }
 }
 
-/// Set defaults for any of arguments that are not NULL.
+/// Write the lines of the log for the objects that `format_defaults` gets. The caller asks first
+/// if the log is open: the lookups are for the lines only.
+fn format_defaults_log(
+    c: Option<ClientId>,
+    s: Option<SessionId>,
+    wl: Option<WinlinkId>,
+    wp: Option<PaneId>,
+) {
+    let name = c.and_then(|c| {
+        let c = client_ptr_any(c);
+        // SAFETY: the pointer is the one of a client entry, which lives until the client is
+        // freed. The name is a C string or null, and nothing writes it while this runs.
+        unsafe { (!c.is_null() && !(*c).name.is_null()).then(|| _s((*c).name).to_string()) }
+    });
+    match name {
+        Some(name) => log_debug!("format_defaults: c={}", name),
+        None => log_debug!("format_defaults: c=none"),
+    }
+    match s {
+        Some(s) => log_debug!("format_defaults: s=${}", s.0),
+        None => log_debug!("format_defaults: s=none"),
+    }
+    match wl.and_then(winlink_idx) {
+        Some(idx) => log_debug!("format_defaults: wl={}", idx),
+        None => log_debug!("format_defaults: wl=none"),
+    }
+    match wp {
+        Some(wp) => log_debug!("format_defaults: wp=%%{}", wp.0),
+        None => log_debug!("format_defaults: wp=none"),
+    }
+}
+
+impl format_tree {
+    /// Set defaults for any of the arguments that are not None (`format_defaults`): the objects
+    /// that a key of the tree reads, and the objects that follow from them (the session of a
+    /// client, its current winlink, the active pane of the window) for those that are not given.
+    pub fn defaults(
+        &mut self,
+        c: Option<ClientId>,
+        s: Option<SessionId>,
+        wl: Option<WinlinkId>,
+        wp: Option<PaneId>,
+    ) {
+        let client_session = |c: ClientId| client_flags_and_session(c).and_then(|(_, s)| s);
+        if log_is_open() {
+            format_defaults_log(c, s, wl, wp);
+        }
+        if let (Some(c), Some(s)) = (c, s)
+            && client_session(c) != Some(s)
+        {
+            log_debug!("format_defaults: session does not match");
+        }
+
+        self.type_ = if wp.is_some() {
+            format_type::FORMAT_TYPE_PANE
+        } else if wl.is_some() {
+            format_type::FORMAT_TYPE_WINDOW
+        } else if s.is_some() {
+            format_type::FORMAT_TYPE_SESSION
+        } else {
+            format_type::FORMAT_TYPE_UNKNOWN
+        };
+
+        let s = s.or_else(|| c.and_then(client_session));
+        let wl = wl.or_else(|| s.and_then(session_curw));
+        let wp = wp.or_else(|| wl.and_then(winlink_window).and_then(window_active_id));
+
+        if let Some(c) = c {
+            self.defaults_client(c);
+        }
+        if let Some(s) = s {
+            self.s = Some(s);
+        }
+        if let Some(wl) = wl {
+            self.defaults_winlink(wl);
+        }
+        if let Some(wp) = wp {
+            self.defaults_pane(wp);
+        }
+
+        if let Some(order) = with_paste(|store| store.top().map(|pb| pb.order)) {
+            self.pb = Some(order);
+        }
+    }
+
+    /// Set default format keys for a client: its session, if the tree has none.
+    fn defaults_client(&mut self, c: ClientId) {
+        if self.s.is_none() {
+            self.s = client_flags_and_session(c).and_then(|(_, s)| s);
+        }
+        self.c = Some(c);
+    }
+
+    /// Set default format keys for a window.
+    pub fn defaults_window(&mut self, w: WindowId) {
+        self.w = Some(w);
+    }
+
+    /// Set default format keys for a winlink: its window, if the tree has none.
+    fn defaults_winlink(&mut self, wl: WinlinkId) {
+        if self.w.is_none() {
+            self.w = winlink_window(wl);
+        }
+        self.wl = Some(wl);
+    }
+
+    /// Set default format keys for a window pane: its window, if the tree has none, and the keys
+    /// of its first mode.
+    pub fn defaults_pane(&mut self, wp: PaneId) {
+        if self.w.is_none() {
+            self.w = pane_window_id(wp);
+        }
+        self.wp = Some(wp);
+
+        let pane = pane_ptr_any(wp);
+        if !pane.is_null() {
+            // SAFETY: the pointer is the one of a pane in the table, and the tree is valid. The
+            // mode adds keys through the pointer of the tree, and this function does not use the
+            // tree until the call returns.
+            unsafe { window_pane_mode_formats(pane, self) };
+        }
+    }
+}
+
+/// Set defaults for any of arguments that are not NULL (adapter for the callers that hold
+/// pointers).
+///
+/// # Safety
+/// `ft` is a valid tree. `c`, `s`, `wl` and `wp` are null or point to live or closed objects.
 pub unsafe fn format_defaults(
     ft: *mut format_tree,
     c: *mut client,
@@ -7677,127 +7791,42 @@ pub unsafe fn format_defaults(
     wl: Option<NonNull<winlink>>,
     wp: Option<NonNull<window_pane>>,
 ) {
+    // SAFETY: as the caller says.
     unsafe {
-        let mut s = transmute_ptr(s);
-        let mut wl = transmute_ptr(wl);
-        let mut wp = transmute_ptr(wp);
-
-        if !c.is_null() && !(*c).name.is_null() {
-            log_debug!("{}: c={}", function_name!(), _s((*c).name));
-        } else {
-            log_debug!("{}: c=none", function_name!());
-        }
-        if !s.is_null() {
-            log_debug!("{}: s=${}", function_name!(), (*s).id);
-        } else {
-            log_debug!("{}: s=none", function_name!());
-        }
-        if !wl.is_null() {
-            log_debug!("{}: wl={}", function_name!(), (*wl).idx);
-        } else {
-            log_debug!("{}: wl=none", function_name!());
-        }
-        if !wp.is_null() {
-            log_debug!("{}: wp=%%{}", function_name!(), (*wp).id);
-        } else {
-            log_debug!("{}: wp=none", function_name!());
-        }
-
-        if !c.is_null() && !s.is_null() && (*c).session != s {
-            log_debug!("{}: session does not match", function_name!());
-        }
-
-        (*ft).type_ = if !wp.is_null() {
-            format_type::FORMAT_TYPE_PANE
-        } else if !wl.is_null() {
-            format_type::FORMAT_TYPE_WINDOW
-        } else if !s.is_null() {
-            format_type::FORMAT_TYPE_SESSION
-        } else {
-            format_type::FORMAT_TYPE_UNKNOWN
-        };
-
-        if s.is_null() && !c.is_null() {
-            s = (*c).session;
-        }
-        if wl.is_null() && !s.is_null() {
-            wl = (*s).curw;
-        }
-        if wp.is_null() && !wl.is_null() {
-            wp = (*(*wl).window).active;
-        }
-
-        if !c.is_null() {
-            format_defaults_client(ft, c);
-        }
-        if !s.is_null() {
-            format_defaults_session(ft, s);
-        }
-        if !wl.is_null() {
-            format_defaults_winlink(ft, wl);
-        }
-        if !wp.is_null() {
-            format_defaults_pane(ft, wp);
-        }
-
-        let pb = paste_get_top(null_mut());
-        if !pb.is_null() {
-            format_defaults_paste_buffer(ft, pb);
-        }
+        (*ft).defaults(
+            (!c.is_null()).then(|| client_id_of(c)),
+            s.map(|s| session_id_of(s.as_ptr())),
+            wl.map(|wl| winlink_id_of(wl.as_ptr())),
+            wp.map(|wp| pane_id_of(wp.as_ptr())),
+        );
     }
 }
 
-/// Set default format keys for a session.
-pub unsafe fn format_defaults_session(ft: *mut format_tree, s: *mut session) {
-    unsafe {
-        (*ft).set_s_ptr(s);
-    }
-}
-
-/// Set default format keys for a client.
-pub unsafe fn format_defaults_client(ft: *mut format_tree, c: *mut client) {
-    unsafe {
-        if (*ft).s_ptr().is_null() {
-            (*ft).set_s_ptr((*c).session);
-        }
-        (*ft).set_c_ptr(c);
-    }
-}
-
-/// Set default format keys for a window.
+/// Set default format keys for a window (adapter for the callers that hold pointers).
+///
+/// # Safety
+/// `ft` is a valid tree, and `w` points to a live or closed window.
 pub unsafe fn format_defaults_window(ft: *mut format_tree, w: *mut window) {
-    unsafe {
-        (*ft).set_w_ptr(w);
-    }
+    // SAFETY: as the caller says.
+    unsafe { (*ft).defaults_window(window_id_of(w)) }
 }
 
-/// Set default format keys for a winlink.
-pub unsafe fn format_defaults_winlink(ft: *mut format_tree, wl: *mut winlink) {
-    unsafe {
-        if (*ft).w_ptr().is_null() {
-            format_defaults_window(ft, (*wl).window);
-        }
-        (*ft).set_wl_ptr(wl);
-    }
-}
-
-/// Set default format keys for a window pane.
+/// Set default format keys for a window pane (adapter for the callers that hold pointers).
+///
+/// # Safety
+/// `ft` is a valid tree, and `wp` points to a live or closed pane.
 pub unsafe fn format_defaults_pane(ft: *mut format_tree, wp: *mut window_pane) {
-    unsafe {
-        if (*ft).w_ptr().is_null() {
-            format_defaults_window(ft, (*wp).window);
-        }
-        (*ft).set_wp_ptr(wp);
-
-        window_pane_mode_formats(wp, ft);
-    }
+    // SAFETY: as the caller says.
+    unsafe { (*ft).defaults_pane(pane_id_of(wp)) }
 }
 
-/// Set default format keys for paste buffer.
+/// Set default format keys for paste buffer (adapter for the callers that hold pointers).
+///
+/// # Safety
+/// `ft` is a valid tree, and `pb` points to a buffer of the store.
 pub unsafe fn format_defaults_paste_buffer(ft: *mut format_tree, pb: *mut paste_buffer) {
-    unsafe {
-        (*ft).set_pb_ptr(pb);
-    }
+    // SAFETY: as the caller says.
+    unsafe { (*ft).pb = NonNull::new(pb).map(|pb| paste_buffer_order(pb)) }
 }
 
 unsafe fn format_is_word_separator(ws: *const u8, gc: *const grid_cell) -> bool {
@@ -8035,8 +8064,11 @@ mod client_not_identified_tests {
         // SAFETY: an all-zero client is a valid blank client; the callbacks only read it.
         unsafe {
             let mut c: Box<client> = Box::new(zeroed());
+            // The tree holds the client by its ID: the client is in the table.
+            let id = client_id_of(&raw const *c);
+            with_state(|st| st.clients.insert_raw(id, NonNull::from(&mut *c)));
             let ft = format_create(null_mut(), null_mut(), 0, format_flags::empty());
-            (*ft).set_c_ptr(&raw mut *c);
+            (*ft).c = Some(id);
             assert!(matches!(format_cb_client_name(ft), format_table_type::None));
             assert!(matches!(
                 format_cb_client_termname(ft),
@@ -8059,6 +8091,7 @@ mod client_not_identified_tests {
             free_(c.term_name);
             free_(c.ttyname);
             format_free(ft);
+            with_state(|st| st.clients.remove_raw(id));
         }
     }
 }
