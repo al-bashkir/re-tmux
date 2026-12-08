@@ -754,6 +754,22 @@ fn format_client_shows_window(c: ClientId, w: WindowId) -> bool {
     session_curw(s).and_then(winlink_window) == Some(w)
 }
 
+/// The default colour of a pane, from `pick` (the foreground or the background of its default
+/// cell), as text.
+fn format_pane_default_colour(ft: &format_tree, pick: fn(&grid_cell) -> i32) -> format_table_type {
+    let Some(wp) = ft.wp.map(pane_ptr_any).filter(|wp| !wp.is_null()) else {
+        return format_table_type::None;
+    };
+    let mut gc = MaybeUninit::<grid_cell>::uninit();
+    // SAFETY: the pane is in the table, and the call writes the whole cell. It runs outside any
+    // scope of the table, as it can change the pane (a style that has changed).
+    let colour = unsafe {
+        tty_default_colours(gc.as_mut_ptr(), wp, null_mut());
+        pick(gc.assume_init_ref())
+    };
+    colour_tostring(colour).into()
+}
+
 /// The name of this host, or none if the system gives none.
 fn format_host_name() -> Option<Vec<u8>> {
     let mut host = [0u8; HOST_NAME_MAX + 1];
@@ -1017,16 +1033,13 @@ pub unsafe fn format_cb_window_visible_layout(ft: *mut format_tree) -> format_ta
 }
 
 /// Callback for `pane_start_command`.
-pub unsafe fn format_cb_start_command(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        let wp = (*ft).wp_ptr();
-
-        if wp.is_null() {
-            return format_table_type::None;
-        }
-
-        cmd_stringify_argv((*wp).argc, (*wp).argv).into()
-    }
+pub fn format_cb_start_command(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| {
+        // SAFETY: argv has argc strings that each end with a NUL, and the pane keeps them until it
+        // is freed.
+        unsafe { cmd_stringify_argv(wp.argc, wp.argv) }.into()
+    })
+    .unwrap_or_default()
 }
 
 /// The arguments of a command in single quotes, separated by blanks.
@@ -1036,82 +1049,88 @@ fn quote_command_list<'a>(argv: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
 }
 
 /// Callback for `pane_start_command_list`.
-pub unsafe fn format_cb_start_command_list(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        let wp = (*ft).wp_ptr();
-
-        if wp.is_null() {
-            return format_table_type::None;
-        }
-        if (*wp).argc <= 0 || (*wp).argv.is_null() {
+pub fn format_cb_start_command_list(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| {
+        if wp.argc <= 0 || wp.argv.is_null() {
             return "".into();
         }
-
-        // SAFETY: argv has argc strings, each ends with a NUL.
-        let argv = (0..(*wp).argc as usize)
-            .map(|i| CStr::from_ptr((*(*wp).argv.add(i)).cast()).to_bytes());
+        // SAFETY: argv has argc strings that each end with a NUL, and the pane keeps them until it
+        // is freed.
+        let argv: Vec<&[u8]> = (0..wp.argc as usize)
+            .map(|i| unsafe { CStr::from_ptr((*wp.argv.add(i)).cast()).to_bytes() })
+            .collect();
         format_table_type::Bytes(quote_command_list(argv))
-    }
+    })
+    .unwrap_or_default()
 }
 
 /// Callback for `pane_start_path`.
-pub unsafe fn format_cb_start_path(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        let wp = (*ft).wp_ptr();
-
-        if wp.is_null() {
-            return format_table_type::None;
-        }
-
-        if (*wp).cwd.is_null() {
+pub fn format_cb_start_path(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| {
+        if wp.cwd.is_null() {
             return "".into();
         }
-        format_table_type::Bytes(CStr::from_ptr((*wp).cwd.cast()).to_bytes().to_vec())
-    }
+        // SAFETY: the working directory of a pane is a C string that the pane keeps until it is
+        // freed.
+        format_table_type::Bytes(unsafe { CStr::from_ptr(wp.cwd.cast()) }.to_bytes().to_vec())
+    })
+    .unwrap_or_default()
 }
 
 /// Callback for `pane_current_command`.
-pub unsafe fn format_cb_current_command(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        let wp = (*ft).wp_ptr();
-
-        if wp.is_null() || (*wp).shell.is_null() {
-            return format_table_type::None;
-        }
-
-        let mut cmd = osdep_get_name((*wp).fd, (*wp).tty.as_ptr());
-        if cmd.is_null() || *cmd == b'\0' {
-            free_(cmd);
-            cmd = CString::new(cmd_stringify_argv((*wp).argc, (*wp).argv))
-                .unwrap()
-                .into_raw()
-                .cast();
-            if cmd.is_null() || *cmd == b'\0' {
-                free_(cmd);
-                cmd = xstrdup((*wp).shell).as_ptr().cast();
+pub fn format_cb_current_command(ft: &format_tree) -> format_table_type {
+    // Copy what the callback needs out of the pane: the process and the shell are asked outside the
+    // scope of the table.
+    let Some((fd, tty, argv, shell)) = ft
+        .with_pane(|wp| {
+            if wp.shell.is_null() {
+                return None;
             }
+            // SAFETY: as in `format_cb_start_command`. The shell of a pane is a C string that the
+            // pane keeps until it is freed.
+            let (argv, shell) = unsafe {
+                (
+                    cmd_stringify_argv(wp.argc, wp.argv),
+                    CStr::from_ptr(wp.shell.cast()).to_bytes().to_vec(),
+                )
+            };
+            Some((wp.fd, wp.tty, argv, shell))
+        })
+        .flatten()
+    else {
+        return format_table_type::None;
+    };
+
+    // SAFETY: the function gives null or a string that it allocated, and that is freed here.
+    let mut cmd = unsafe {
+        let p = osdep_get_name(fd, tty.as_ptr());
+        let name = (!p.is_null()).then(|| CStr::from_ptr(p.cast()).to_bytes().to_vec());
+        free_(p);
+        name.unwrap_or_default()
+    };
+    if cmd.is_empty() {
+        // A name with a NUL ends there, as for a C string.
+        cmd = until_nul(argv.as_bytes()).to_vec();
+        if cmd.is_empty() {
+            cmd = shell;
         }
-        let value = parse_window_name(CStr::from_ptr(cmd.cast()).to_bytes());
-        free_(cmd);
-        value.into()
     }
+    parse_window_name(&cmd).into()
 }
 
 /// Callback for `pane_current_path`.
-pub unsafe fn format_cb_current_path(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        let wp = (*ft).wp_ptr();
+pub fn format_cb_current_path(ft: &format_tree) -> format_table_type {
+    let Some(fd) = ft.with_pane(|wp| wp.fd) else {
+        return format_table_type::None;
+    };
 
-        if wp.is_null() {
-            return format_table_type::None;
-        }
-
-        let cwd = osdep_get_cwd((*wp).fd);
-        if cwd.is_null() {
-            return format_table_type::None;
-        }
-        format_table_type::Bytes(CStr::from_ptr(cwd.cast()).to_bytes().to_vec())
-    }
+    // SAFETY: the function gives null or a C string in a buffer that stays until the next call,
+    // and the string is copied here.
+    let cwd = unsafe {
+        let cwd = osdep_get_cwd(fd);
+        (!cwd.is_null()).then(|| CStr::from_ptr(cwd.cast()).to_bytes().to_vec())
+    };
+    cwd.map_or_default(format_table_type::Bytes)
 }
 
 /// The size of a grid line in tmux 3.8. A line of retmux has more bytes, but the formats
@@ -1176,57 +1195,22 @@ pub unsafe fn format_cb_history_all_bytes(ft: *mut format_tree) -> format_table_
 }
 
 /// Callback for `pane_tabs`.
-pub unsafe fn format_cb_pane_tabs(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        let wp = (*ft).wp_ptr();
-
-        if wp.is_null() {
-            return format_table_type::None;
-        }
-
-        let buffer = evbuffer_new();
-        if buffer.is_null() {
-            fatalx("out of memory");
-        }
-
-        let mut first = true;
-        for i in 0..(*screen_grid(&raw mut (*wp).base)).sx {
-            if !(*wp).base.tabs.as_ref().unwrap().bit_test(i) {
-                continue;
+pub fn format_cb_pane_tabs(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| {
+        let mut list = FormatList::default();
+        for i in 0..wp.base.grid().sx {
+            if wp.base.tabs.as_ref().unwrap().bit_test(i) {
+                list.push(i);
             }
-
-            if !first {
-                evbuffer_add(buffer, c!(",").cast(), 1);
-            }
-            evbuffer_add_printf!(buffer, "{i}");
-            first = false;
         }
-
-        let size = EVBUFFER_LENGTH(buffer);
-        let result = if size != 0 {
-            evbuffer_to_string(buffer).into()
-        } else {
-            format_table_type::None
-        };
-        evbuffer_free(buffer);
-        result
-    }
+        list.into_value()
+    })
+    .unwrap_or_default()
 }
 
 /// Callback for `pane_fg`.
-pub unsafe fn format_cb_pane_fg(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        let wp = (*ft).wp_ptr();
-        let mut gc = MaybeUninit::<grid_cell>::uninit();
-
-        if wp.is_null() {
-            return format_table_type::None;
-        }
-
-        tty_default_colours(gc.as_mut_ptr(), wp, null_mut());
-
-        colour_tostring((*gc.as_ptr()).fg).into()
-    }
+pub fn format_cb_pane_fg(ft: &format_tree) -> format_table_type {
+    format_pane_default_colour(ft, |gc| gc.fg)
 }
 
 /// Callback for `pane_flags`.
@@ -1252,19 +1236,8 @@ pub fn format_cb_pane_modal_flag(ft: &format_tree) -> format_table_type {
 }
 
 /// Callback for `pane_bg`.
-pub unsafe fn format_cb_pane_bg(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        let wp = (*ft).wp_ptr();
-        let mut gc = MaybeUninit::<grid_cell>::uninit();
-
-        if wp.is_null() {
-            return format_table_type::None;
-        }
-
-        tty_default_colours(gc.as_mut_ptr(), wp, null_mut());
-
-        colour_tostring((*gc.as_ptr()).bg).into()
-    }
+pub fn format_cb_pane_bg(ft: &format_tree) -> format_table_type {
+    format_pane_default_colour(ft, |gc| gc.bg)
 }
 
 /// Callback for `session_group_list`.
@@ -2310,29 +2283,20 @@ pub fn format_cb_pane_active(ft: &format_tree) -> format_table_type {
 
 /// Callback for `pane_agent_session` (retmux only): the session ID that the agent of the pane
 /// reported, empty when there is none.
-pub unsafe fn format_cb_pane_agent_session(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            return agent_session(PaneId((*(*ft).wp_ptr()).id))
-                .map_or_else(String::new, |(_, id)| {
-                    String::from_utf8_lossy(&id).into_owned()
-                })
-                .into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_pane_agent_session(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| PaneId(wp.id)).map_or_default(|wp| {
+        agent_session(wp)
+            .map_or_else(String::new, |(_, id)| {
+                String::from_utf8_lossy(&id).into_owned()
+            })
+            .into()
+    })
 }
 
 /// Callback for `pane_agent_state` (retmux only): empty when the pane is not an agent.
-pub unsafe fn format_cb_pane_agent_state(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            return agent_state(PaneId((*(*ft).wp_ptr()).id))
-                .map_or("", AgentState::as_str)
-                .into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_pane_agent_state(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| PaneId(wp.id))
+        .map_or_default(|wp| agent_state(wp).map_or("", AgentState::as_str).into())
 }
 
 /// Callback for `window_agent_state` (retmux only): the most urgent state of the agents of the
@@ -2537,19 +2501,20 @@ pub fn format_cb_pane_unseen_changes(ft: &format_tree) -> format_table_type {
 }
 
 /// Callback for `pane_key_mode`.
-pub unsafe fn format_cb_pane_key_mode(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() && !(*(*ft).wp_ptr()).screen.is_null() {
-            match (*(*(*ft).wp_ptr()).screen).mode & EXTENDED_KEY_MODES {
-                mode_flag::MODE_KEYS_EXTENDED => return "Ext 1".into(),
-                mode_flag::MODE_KEYS_EXTENDED_2 => {
-                    return "Ext 2".into();
-                }
-                _ => return "VT10x".into(),
-            }
+pub fn format_cb_pane_key_mode(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| {
+        if wp.screen.is_null() {
+            return format_table_type::None;
         }
-        format_table_type::None
-    }
+        // SAFETY: the screen of a pane is its base screen or the screen of its first mode, and the
+        // pane keeps both while it is in the table.
+        match unsafe { (*wp.screen).mode } & EXTENDED_KEY_MODES {
+            mode_flag::MODE_KEYS_EXTENDED => "Ext 1".into(),
+            mode_flag::MODE_KEYS_EXTENDED_2 => "Ext 2".into(),
+            _ => "VT10x".into(),
+        }
+    })
+    .unwrap_or_default()
 }
 
 /// Callback for `pane_last`.
@@ -2595,43 +2560,35 @@ pub unsafe fn format_cb_pane_mode(ft: *mut format_tree) -> format_table_type {
 }
 
 /// Callback for `pane_path`.
-pub unsafe fn format_cb_pane_path(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            let Some(path) = (*(*ft).wp_ptr()).base.path() else {
-                return "".into();
-            };
-            return format!("{}", String::from_utf8_lossy(path)).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_pane_path(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| {
+        let Some(path) = wp.base.path() else {
+            return "".into();
+        };
+        format!("{}", String::from_utf8_lossy(path)).into()
+    })
+    .unwrap_or_default()
 }
 
 /// Callback for `pane_pb_progress`.
-pub unsafe fn format_cb_pane_pb_progress(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            return format!("{}", (*(*ft).wp_ptr()).base.progress_bar.progress).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_pane_pb_progress(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| format!("{}", wp.base.progress_bar.progress).into())
+        .unwrap_or_default()
 }
 
 /// Callback for `pane_pb_state`.
-pub unsafe fn format_cb_pane_pb_state(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            return match (*(*ft).wp_ptr()).base.progress_bar.state {
-                progress_bar_state::PROGRESS_BAR_HIDDEN => "hidden",
-                progress_bar_state::PROGRESS_BAR_NORMAL => "normal",
-                progress_bar_state::PROGRESS_BAR_ERROR => "error",
-                progress_bar_state::PROGRESS_BAR_INDETERMINATE => "indeterminate",
-                progress_bar_state::PROGRESS_BAR_PAUSED => "paused",
-            }
-            .into();
+pub fn format_cb_pane_pb_state(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| {
+        match wp.base.progress_bar.state {
+            progress_bar_state::PROGRESS_BAR_HIDDEN => "hidden",
+            progress_bar_state::PROGRESS_BAR_NORMAL => "normal",
+            progress_bar_state::PROGRESS_BAR_ERROR => "error",
+            progress_bar_state::PROGRESS_BAR_INDETERMINATE => "indeterminate",
+            progress_bar_state::PROGRESS_BAR_PAUSED => "paused",
         }
-        format_table_type::None
-    }
+        .into()
+    })
+    .unwrap_or_default()
 }
 
 /// Callback for `pane_pid`.
@@ -2671,46 +2628,30 @@ pub fn format_cb_pane_right(ft: &format_tree) -> format_table_type {
 }
 
 /// Callback for `pane_search_string`.
-pub unsafe fn format_cb_pane_search_string(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            let searchstr = (*(*ft).wp_ptr()).searchstr_ptr();
-            if searchstr.is_null() {
-                return "".into();
-            }
-            return format!("{}", _s(searchstr)).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_pane_search_string(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| {
+        wp.searchstr
+            .as_ref()
+            .map_or_else(|| "".into(), |s| format!("{}", _b(s.to_bytes())).into())
+    })
+    .unwrap_or_default()
 }
 
 /// Callback for `pane_synchronized`.
-pub unsafe fn format_cb_pane_synchronized(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            if options_get_number___::<i64>(&*(*(*ft).wp_ptr()).options_ptr(), "synchronize-panes")
-                != 0
-            {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_pane_synchronized(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| {
+        // C reads the options without a check: a pane has them while it is not destroyed.
+        wp.options.as_ref().map_or(format_table_type::None, |oo| {
+            format_flag(oo.get().number("synchronize-panes") != 0)
+        })
+    })
+    .unwrap_or_default()
 }
 
 /// Callback for `pane_title`.
-pub unsafe fn format_cb_pane_title(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            return format!(
-                "{}",
-                String::from_utf8_lossy((*(*ft).wp_ptr()).base.title())
-            )
-            .into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_pane_title(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| format!("{}", String::from_utf8_lossy(wp.base.title())).into())
+        .unwrap_or_default()
 }
 
 /// Callback for `pane_top`.
@@ -2720,13 +2661,9 @@ pub fn format_cb_pane_top(ft: &format_tree) -> format_table_type {
 }
 
 /// Callback for `pane_tty`.
-pub unsafe fn format_cb_pane_tty(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            return format!("{}", _s((*(*ft).wp_ptr()).tty.as_ptr())).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_pane_tty(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| format!("{}", _b(&wp.tty)).into())
+        .unwrap_or_default()
 }
 
 /// Callback for `pane_unzoomed_height`.
@@ -3560,26 +3497,26 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::safe("next_session_id", format_cb_next_session_id),
     format_table_entry::safe("origin_flag", format_cb_origin_flag),
     format_table_entry::safe("pane_active", format_cb_pane_active),
-    format_table_entry::new("pane_agent_session", format_cb_pane_agent_session),
-    format_table_entry::new("pane_agent_state", format_cb_pane_agent_state),
+    format_table_entry::safe("pane_agent_session", format_cb_pane_agent_session),
+    format_table_entry::safe("pane_agent_state", format_cb_pane_agent_state),
     format_table_entry::safe("pane_at_bottom", format_cb_pane_at_bottom),
     format_table_entry::safe("pane_at_left", format_cb_pane_at_left),
     format_table_entry::safe("pane_at_right", format_cb_pane_at_right),
     format_table_entry::safe("pane_at_top", format_cb_pane_at_top),
-    format_table_entry::new("pane_bg", format_cb_pane_bg),
+    format_table_entry::safe("pane_bg", format_cb_pane_bg),
     format_table_entry::safe("pane_bottom", format_cb_pane_bottom),
     format_table_entry::safe("pane_command_duration", format_cb_pane_command_duration),
     format_table_entry::safe("pane_command_end_time", format_cb_pane_command_end_time),
     format_table_entry::safe("pane_command_running", format_cb_pane_command_running),
     format_table_entry::safe("pane_command_start_time", format_cb_pane_command_start_time),
     format_table_entry::safe("pane_command_status", format_cb_pane_command_status),
-    format_table_entry::new("pane_current_command", format_cb_current_command),
-    format_table_entry::new("pane_current_path", format_cb_current_path),
+    format_table_entry::safe("pane_current_command", format_cb_current_command),
+    format_table_entry::safe("pane_current_path", format_cb_current_path),
     format_table_entry::safe("pane_dead", format_cb_pane_dead),
     format_table_entry::safe("pane_dead_signal", format_cb_pane_dead_signal),
     format_table_entry::safe("pane_dead_status", format_cb_pane_dead_status),
     format_table_entry::safe("pane_dead_time", format_cb_pane_dead_time),
-    format_table_entry::new("pane_fg", format_cb_pane_fg),
+    format_table_entry::safe("pane_fg", format_cb_pane_fg),
     format_table_entry::new("pane_flags", format_cb_pane_flags),
     format_table_entry::safe("pane_floating_flag", format_cb_pane_floating_flag),
     format_table_entry::safe("pane_format", format_cb_pane_format),
@@ -3588,7 +3525,7 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("pane_in_mode", format_cb_pane_in_mode),
     format_table_entry::safe("pane_index", format_cb_pane_index),
     format_table_entry::safe("pane_input_off", format_cb_pane_input_off),
-    format_table_entry::new("pane_key_mode", format_cb_pane_key_mode),
+    format_table_entry::safe("pane_key_mode", format_cb_pane_key_mode),
     format_table_entry::safe("pane_last", format_cb_pane_last),
     format_table_entry::safe("pane_last_output_time", format_cb_pane_last_output_time),
     format_table_entry::safe("pane_last_prompt_time", format_cb_pane_last_prompt_time),
@@ -3598,23 +3535,23 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::safe("pane_modal_flag", format_cb_pane_modal_flag),
     format_table_entry::new("pane_mode", format_cb_pane_mode),
     format_table_entry::safe("pane_output_generation", format_cb_pane_output_generation),
-    format_table_entry::new("pane_path", format_cb_pane_path),
-    format_table_entry::new("pane_pb_progress", format_cb_pane_pb_progress),
-    format_table_entry::new("pane_pb_state", format_cb_pane_pb_state),
+    format_table_entry::safe("pane_path", format_cb_pane_path),
+    format_table_entry::safe("pane_pb_progress", format_cb_pane_pb_progress),
+    format_table_entry::safe("pane_pb_state", format_cb_pane_pb_state),
     format_table_entry::safe("pane_pid", format_cb_pane_pid),
     format_table_entry::safe("pane_pipe", format_cb_pane_pipe),
     format_table_entry::safe("pane_pipe_pid", format_cb_pane_pipe_pid),
     format_table_entry::new("pane_private_modes", format_cb_pane_private_modes),
     format_table_entry::safe("pane_right", format_cb_pane_right),
-    format_table_entry::new("pane_search_string", format_cb_pane_search_string),
-    format_table_entry::new("pane_start_command", format_cb_start_command),
-    format_table_entry::new("pane_start_command_list", format_cb_start_command_list),
-    format_table_entry::new("pane_start_path", format_cb_start_path),
-    format_table_entry::new("pane_synchronized", format_cb_pane_synchronized),
-    format_table_entry::new("pane_tabs", format_cb_pane_tabs),
-    format_table_entry::new("pane_title", format_cb_pane_title),
+    format_table_entry::safe("pane_search_string", format_cb_pane_search_string),
+    format_table_entry::safe("pane_start_command", format_cb_start_command),
+    format_table_entry::safe("pane_start_command_list", format_cb_start_command_list),
+    format_table_entry::safe("pane_start_path", format_cb_start_path),
+    format_table_entry::safe("pane_synchronized", format_cb_pane_synchronized),
+    format_table_entry::safe("pane_tabs", format_cb_pane_tabs),
+    format_table_entry::safe("pane_title", format_cb_pane_title),
     format_table_entry::safe("pane_top", format_cb_pane_top),
-    format_table_entry::new("pane_tty", format_cb_pane_tty),
+    format_table_entry::safe("pane_tty", format_cb_pane_tty),
     format_table_entry::safe("pane_unseen_changes", format_cb_pane_unseen_changes),
     format_table_entry::safe("pane_unzoomed_height", format_cb_pane_unzoomed_height),
     format_table_entry::safe("pane_unzoomed_width", format_cb_pane_unzoomed_width),
