@@ -80,7 +80,7 @@ fn session_number_option(s: SessionId, name: &str) -> Option<i64> {
 }
 
 /// The session of a winlink.
-fn winlink_session(wl: WinlinkId) -> Option<SessionId> {
+pub fn winlink_session(wl: WinlinkId) -> Option<SessionId> {
     with_state(|st| st.winlinks.with(wl, |x| x.session_id)).flatten()
 }
 
