@@ -251,7 +251,7 @@ fn cmd_run_shell_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     if delay.is_some() {
         let tv = timeval {
             tv_sec: d as time_t,
-            tv_usec: (d - (d as time_t as f64)) as libc::suseconds_t * 1000000,
+            tv_usec: ((d - (d as time_t as f64)) * 1000000.0) as libc::suseconds_t,
         };
         data.timer.add(Some(&tv));
     } else {
