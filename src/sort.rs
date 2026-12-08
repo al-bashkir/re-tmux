@@ -513,18 +513,6 @@ pub unsafe fn sort_criteria_from_args(args: *mut args) -> sort_criteria {
     sort_criteria_of_args(unsafe { &*args })
 }
 
-/// `sort_criteria_of_args_checked` (adapter for the commands that have pointers).
-///
-/// # Safety
-/// `args` is a valid pointer, and `item` points to an item that is in a queue.
-pub unsafe fn sort_criteria_from_args_checked(
-    args: *mut args,
-    item: *mut cmdq_item,
-) -> Option<sort_criteria> {
-    // SAFETY: the caller gives a valid pointer and a valid item.
-    unsafe { sort_criteria_of_args_checked(&*args, cmdq_item_id_of(item)) }
-}
-
 /// Would swapping two windows of the window tree look different? Swapping indexes does not change
 /// the position of a window if the tree is not sorted by index. A winlink that is gone, or that has
 /// no window, does not change the tree.
