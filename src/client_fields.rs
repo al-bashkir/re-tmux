@@ -17,6 +17,8 @@ pub(crate) fn with_client<R>(c: ClientId, f: impl FnOnce(&client) -> R) -> Optio
 /// A field of a client that holds a C string.
 #[derive(Clone, Copy)]
 pub(crate) enum ClientText {
+    Name,
+    User,
     TermName,
     TermType,
     TtyName,
@@ -29,6 +31,8 @@ pub(crate) enum ClientText {
 pub(crate) fn client_text(c: ClientId, which: ClientText) -> Option<Option<Vec<u8>>> {
     with_client(c, |c| {
         let p: *const u8 = match which {
+            ClientText::Name => c.name,
+            ClientText::User => c.user,
             ClientText::TermName => c.term_name,
             ClientText::TermType => c.term_type,
             ClientText::TtyName => c.ttyname,
@@ -39,10 +43,30 @@ pub(crate) fn client_text(c: ClientId, which: ClientText) -> Option<Option<Vec<u
             ClientText::KeyTable => unsafe { (*c.keytable).name_ptr() },
         };
         // SAFETY: the strings of a client are C strings that `server_client.rs` makes with the
-        // client and frees with it. The entry is in the table, so the client is not freed, and
-        // nothing writes a string while this runs.
+        // client and frees with it (`user` when the first format asks for it). The entry is in the
+        // table, so the client is not freed, and nothing writes a string while this runs.
         unsafe { cstr_bytes(p) }.map(<[u8]>::to_vec)
     })
+}
+
+/// Keep the name of the user of a client, as the first format that asks for it does (the name is
+/// in the client until it is freed). Nothing happens if the client is gone.
+pub(crate) fn client_set_user(c: ClientId, name: &[u8]) {
+    with_state(|st| {
+        st.clients
+            .with_mut_any(c, |c| c.user = xstrdup_bytes(name).as_ptr());
+    });
+}
+
+/// The user ID of the peer of a client: none if the client is gone or has no peer (a client that
+/// is not identified).
+pub(crate) fn client_peer_uid(c: ClientId) -> Option<uid_t> {
+    with_client(c, |c| {
+        // SAFETY: a peer of a client is made with the client and freed with it, so it is valid
+        // while the client is in the table.
+        (!c.peer.is_null()).then(|| unsafe { proc_get_peer_uid(c.peer) })
+    })
+    .flatten()
 }
 
 /// The number of colours of the terminal of a client: none if the client is gone, its terminal is

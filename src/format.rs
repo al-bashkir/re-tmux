@@ -1540,69 +1540,52 @@ pub unsafe fn format_cb_mouse_line(ft: *mut format_tree) -> format_table_type {
 }
 
 /// Callback for `mouse_status_line`.
-pub unsafe fn format_cb_mouse_status_line(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).m.valid {
-            return format_table_type::None;
-        }
-        if (*ft).c_ptr().is_null()
-            || !(*(*ft).c_ptr())
-                .tty
-                .flags
-                .intersects(tty_flags::TTY_STARTED)
-        {
-            return format_table_type::None;
-        }
-
-        let y = if (*ft).m.statusat == 0 && (*ft).m.y < (*ft).m.statuslines {
-            (*ft).m.y
-        } else if (*ft).m.statusat > 0 && (*ft).m.y >= (*ft).m.statusat as u32 {
-            (*ft).m.y - (*ft).m.statusat as u32
-        } else {
-            return format_table_type::None;
-        };
-
-        format!("{y}").into()
+pub fn format_cb_mouse_status_line(ft: &format_tree) -> format_table_type {
+    if !ft.m.valid || ft.with_started_tty(|_| ()).is_none() {
+        return format_table_type::None;
     }
+
+    let y = if ft.m.statusat == 0 && ft.m.y < ft.m.statuslines {
+        ft.m.y
+    } else if ft.m.statusat > 0 && ft.m.y >= ft.m.statusat as u32 {
+        ft.m.y - ft.m.statusat as u32
+    } else {
+        return format_table_type::None;
+    };
+
+    format!("{y}").into()
 }
 
 /// Callback for `mouse_status_range`.
-pub unsafe fn format_cb_mouse_status_range(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).m.valid {
-            return format_table_type::None;
-        }
-        if (*ft).c_ptr().is_null()
-            || !(*(*ft).c_ptr())
-                .tty
-                .flags
-                .intersects(tty_flags::TTY_STARTED)
-        {
-            return format_table_type::None;
-        }
+pub fn format_cb_mouse_status_range(ft: &format_tree) -> format_table_type {
+    if !ft.m.valid || ft.with_started_tty(|_| ()).is_none() {
+        return format_table_type::None;
+    }
 
-        let (x, y) = if (*ft).m.statusat == 0 && (*ft).m.y < (*ft).m.statuslines {
-            ((*ft).m.x, (*ft).m.y)
-        } else if (*ft).m.statusat > 0 && (*ft).m.y >= (*ft).m.statusat as u32 {
-            ((*ft).m.x, (*ft).m.y - (*ft).m.statusat as u32)
-        } else {
-            return format_table_type::None;
-        };
+    let (x, y) = if ft.m.statusat == 0 && ft.m.y < ft.m.statuslines {
+        (ft.m.x, ft.m.y)
+    } else if ft.m.statusat > 0 && ft.m.y >= ft.m.statusat as u32 {
+        (ft.m.x, ft.m.y - ft.m.statusat as u32)
+    } else {
+        return format_table_type::None;
+    };
 
-        let Some(sr) = status_get_range((*ft).c_ptr(), x, y) else {
-            return format_table_type::None;
-        };
+    let sr = ft
+        .with_client(|c| style_ranges_get_range(&c.status.entries.get(y as usize)?.ranges, x))
+        .flatten();
+    let Some(sr) = sr else {
+        return format_table_type::None;
+    };
 
-        match sr.type_ {
-            style_range_type::STYLE_RANGE_NONE => format_table_type::None,
-            style_range_type::STYLE_RANGE_LEFT => "left".into(),
-            style_range_type::STYLE_RANGE_RIGHT => "right".into(),
-            style_range_type::STYLE_RANGE_PANE => "pane".into(),
-            style_range_type::STYLE_RANGE_WINDOW => "window".into(),
-            style_range_type::STYLE_RANGE_SESSION => "session".into(),
-            style_range_type::STYLE_RANGE_USER => format!("{}", _s(sr.string.as_ptr())).into(),
-            style_range_type::STYLE_RANGE_CONTROL => "control".into(),
-        }
+    match sr.type_ {
+        style_range_type::STYLE_RANGE_NONE => format_table_type::None,
+        style_range_type::STYLE_RANGE_LEFT => "left".into(),
+        style_range_type::STYLE_RANGE_RIGHT => "right".into(),
+        style_range_type::STYLE_RANGE_PANE => "pane".into(),
+        style_range_type::STYLE_RANGE_WINDOW => "window".into(),
+        style_range_type::STYLE_RANGE_SESSION => "session".into(),
+        style_range_type::STYLE_RANGE_USER => format!("{}", _b(&sr.string)).into(),
+        style_range_type::STYLE_RANGE_CONTROL => "control".into(),
     }
 }
 
@@ -1741,34 +1724,28 @@ pub fn format_cb_client_key_table(ft: &format_tree) -> format_table_type {
         .map_or_default(|name| format!("{}", _b(&name)).into())
 }
 
-pub unsafe fn format_cb_client_last_session(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).c_ptr().is_null()
-            && !(*(*ft).c_ptr()).last_session.is_null()
-            && session_alive((*(*ft).c_ptr()).last_session)
-        {
-            return format!("{}", (*(*(*ft).c_ptr()).last_session).name).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_client_last_session(ft: &format_tree) -> format_table_type {
+    // The session can be gone: the key has no value then. The check compares the pointer with
+    // the live sessions and reads nothing through it.
+    ft.with_client(|c| {
+        (!c.last_session.is_null() && session_alive(c.last_session))
+            .then(|| client_last_session_id(c))
+            .flatten()
+    })
+    .flatten()
+    .and_then(|s| with_state(|st| st.sessions.with(s, |s| format!("{}", s.name))))
+    .map_or_default(Into::into)
 }
 
-pub unsafe fn format_cb_client_name(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).c_ptr().is_null() && !(*(*ft).c_ptr()).name.is_null() {
-            return format!("{}", _s((*(*ft).c_ptr()).name)).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_client_name(ft: &format_tree) -> format_table_type {
+    ft.client_text(ClientText::Name)
+        .flatten()
+        .map_or_default(|name| format!("{}", _b(&name)).into())
 }
 
-pub unsafe fn format_cb_client_pid(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).c_ptr().is_null() {
-            return format!("{}", (*(*ft).c_ptr()).pid as c_long).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_client_pid(ft: &format_tree) -> format_table_type {
+    ft.with_client(|c| format!("{}", c.pid as c_long).into())
+        .unwrap_or_default()
 }
 
 /// Callback for `client_prefix`.
@@ -1791,13 +1768,11 @@ pub fn format_cb_client_readonly(ft: &format_tree) -> format_table_type {
         .unwrap_or_default()
 }
 
-pub unsafe fn format_cb_client_session(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).c_ptr().is_null() && !(*(*ft).c_ptr()).session.is_null() {
-            return format!("{}", (*(*(*ft).c_ptr()).session).name).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_client_session(ft: &format_tree) -> format_table_type {
+    ft.with_client(client_session_id)
+        .flatten()
+        .and_then(|s| with_state(|st| st.sessions.with_any(s, |s| format!("{}", s.name))))
+        .map_or_default(Into::into)
 }
 
 pub fn format_cb_client_termfeatures(ft: &format_tree) -> format_table_type {
@@ -1835,35 +1810,41 @@ pub fn format_cb_client_tty(ft: &format_tree) -> format_table_type {
         .map_or_default(|name| format!("{}", _b(&name)).into())
 }
 
-pub unsafe fn format_cb_client_uid(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).c_ptr().is_null() {
-            let uid = proc_get_peer_uid((*(*ft).c_ptr()).peer);
-            if uid != -1_i32 as uid_t {
-                return format!("{}", uid as c_long).into();
-            }
-        }
-        format_table_type::None
+pub fn format_cb_client_uid(ft: &format_tree) -> format_table_type {
+    match ft.c.and_then(client_fields::client_peer_uid) {
+        Some(uid) if uid != -1_i32 as uid_t => format!("{}", uid as c_long).into(),
+        _ => format_table_type::None,
     }
 }
 
-pub unsafe fn format_cb_client_user(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        let c = (*ft).c_ptr();
-        if !c.is_null() {
-            if !(*c).user.is_null() {
-                return format!("{}", _s((*c).user)).into();
-            }
-            let uid = proc_get_peer_uid((*c).peer);
-            if uid != -1_i32 as uid_t
-                && let Some(pw) = NonNull::new(libc::getpwuid(uid))
-            {
-                (*c).user = xstrdup((*pw.as_ptr()).pw_name.cast()).as_ptr();
-                return format!("{}", _s((*c).user)).into();
-            }
-        }
-        format_table_type::None
+pub fn format_cb_client_user(ft: &format_tree) -> format_table_type {
+    let Some(c) = ft.c else {
+        return format_table_type::None;
+    };
+    if let Some(Some(user)) = client_fields::client_text(c, ClientText::User) {
+        return format!("{}", _b(&user)).into();
     }
+    let Some(uid) = client_fields::client_peer_uid(c) else {
+        return format_table_type::None;
+    };
+    if uid == -1_i32 as uid_t {
+        return format_table_type::None;
+    }
+    // SAFETY: getpwuid gives null or a record that stays valid until the next call of a getpw
+    // function, and the name in it is copied before that.
+    let name = unsafe {
+        NonNull::new(libc::getpwuid(uid)).map(|pw| {
+            CStr::from_ptr((*pw.as_ptr()).pw_name.cast())
+                .to_bytes()
+                .to_vec()
+        })
+    };
+    let Some(name) = name else {
+        return format_table_type::None;
+    };
+    // The client keeps the name, so the next format does not look it up again.
+    client_fields::client_set_user(c, &name);
+    format!("{}", _b(&name)).into()
 }
 
 pub fn format_cb_client_utf8(ft: &format_tree) -> format_table_type {
@@ -3366,27 +3347,9 @@ pub unsafe fn format_cb_window_bell_flag(ft: *mut format_tree) -> format_table_t
 }
 
 /// Callback for `window_bigger`.
-pub unsafe fn format_cb_window_bigger(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).c_ptr().is_null() {
-            let mut ox: u32 = 0;
-            let mut oy: u32 = 0;
-            let mut sx: u32 = 0;
-            let mut sy: u32 = 0;
-            if tty_window_offset(
-                &raw mut (*(*ft).c_ptr()).tty,
-                &mut ox,
-                &mut oy,
-                &mut sx,
-                &mut sy,
-            ) != 0
-            {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_window_bigger(ft: &format_tree) -> format_table_type {
+    ft.with_client(|c| format_flag(c.tty.oflag != 0))
+        .unwrap_or_default()
 }
 
 /// Callback for `window_cell_height`.
@@ -3563,49 +3526,17 @@ pub unsafe fn format_cb_window_name(ft: *mut format_tree) -> format_table_type {
 }
 
 /// Callback for `window_offset_x`.
-pub unsafe fn format_cb_window_offset_x(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).c_ptr().is_null() {
-            let mut ox: u32 = 0;
-            let mut oy: u32 = 0;
-            let mut sx: u32 = 0;
-            let mut sy: u32 = 0;
-            if tty_window_offset(
-                &raw mut (*(*ft).c_ptr()).tty,
-                &mut ox,
-                &mut oy,
-                &mut sx,
-                &mut sy,
-            ) != 0
-            {
-                return format!("{ox}").into();
-            }
-        }
-        format_table_type::None
-    }
+pub fn format_cb_window_offset_x(ft: &format_tree) -> format_table_type {
+    ft.with_client(|c| (c.tty.oflag != 0).then(|| format!("{}", c.tty.oox).into()))
+        .flatten()
+        .unwrap_or_default()
 }
 
 /// Callback for `window_offset_y`.
-pub unsafe fn format_cb_window_offset_y(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).c_ptr().is_null() {
-            let mut ox: u32 = 0;
-            let mut oy: u32 = 0;
-            let mut sx: u32 = 0;
-            let mut sy: u32 = 0;
-            if tty_window_offset(
-                &raw mut (*(*ft).c_ptr()).tty,
-                &mut ox,
-                &mut oy,
-                &mut sx,
-                &mut sy,
-            ) != 0
-            {
-                return format!("{oy}").into();
-            }
-        }
-        format_table_type::None
-    }
+pub fn format_cb_window_offset_y(ft: &format_tree) -> format_table_type {
+    ft.with_client(|c| (c.tty.oflag != 0).then(|| format!("{}", c.tty.ooy).into()))
+        .flatten()
+        .unwrap_or_default()
 }
 
 /// Callback for `window_panes`.
@@ -3952,20 +3883,20 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::safe("client_flags", format_cb_client_flags),
     format_table_entry::safe("client_height", format_cb_client_height),
     format_table_entry::safe("client_key_table", format_cb_client_key_table),
-    format_table_entry::new("client_last_session", format_cb_client_last_session),
+    format_table_entry::safe("client_last_session", format_cb_client_last_session),
     format_table_entry::safe("client_mode_format", format_cb_client_mode_format),
-    format_table_entry::new("client_name", format_cb_client_name),
-    format_table_entry::new("client_pid", format_cb_client_pid),
+    format_table_entry::safe("client_name", format_cb_client_name),
+    format_table_entry::safe("client_pid", format_cb_client_pid),
     format_table_entry::safe("client_prefix", format_cb_client_prefix),
     format_table_entry::safe("client_readonly", format_cb_client_readonly),
-    format_table_entry::new("client_session", format_cb_client_session),
+    format_table_entry::safe("client_session", format_cb_client_session),
     format_table_entry::safe("client_termfeatures", format_cb_client_termfeatures),
     format_table_entry::safe("client_termname", format_cb_client_termname),
     format_table_entry::safe("client_termtype", format_cb_client_termtype),
     format_table_entry::safe("client_theme", format_cb_client_theme),
     format_table_entry::safe("client_tty", format_cb_client_tty),
-    format_table_entry::new("client_uid", format_cb_client_uid),
-    format_table_entry::new("client_user", format_cb_client_user),
+    format_table_entry::safe("client_uid", format_cb_client_uid),
+    format_table_entry::safe("client_user", format_cb_client_user),
     format_table_entry::safe("client_utf8", format_cb_client_utf8),
     format_table_entry::safe("client_width", format_cb_client_width),
     format_table_entry::safe("client_written", format_cb_client_written),
@@ -3999,8 +3930,8 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("mouse_pane", format_cb_mouse_pane),
     format_table_entry::new("mouse_sgr_flag", format_cb_mouse_sgr_flag),
     format_table_entry::new("mouse_standard_flag", format_cb_mouse_standard_flag),
-    format_table_entry::new("mouse_status_line", format_cb_mouse_status_line),
-    format_table_entry::new("mouse_status_range", format_cb_mouse_status_range),
+    format_table_entry::safe("mouse_status_line", format_cb_mouse_status_line),
+    format_table_entry::safe("mouse_status_range", format_cb_mouse_status_range),
     format_table_entry::new("mouse_utf8_flag", format_cb_mouse_utf8_flag),
     format_table_entry::new("mouse_word", format_cb_mouse_word),
     format_table_entry::new("mouse_x", format_cb_mouse_x),
@@ -4134,7 +4065,7 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("window_activity_flag", format_cb_window_activity_flag),
     format_table_entry::new("window_agent_state", format_cb_window_agent_state),
     format_table_entry::new("window_bell_flag", format_cb_window_bell_flag),
-    format_table_entry::new("window_bigger", format_cb_window_bigger),
+    format_table_entry::safe("window_bigger", format_cb_window_bigger),
     format_table_entry::new("window_cell_height", format_cb_window_cell_height),
     format_table_entry::new("window_cell_width", format_cb_window_cell_width),
     format_table_entry::new("window_end_flag", format_cb_window_end_flag),
@@ -4156,8 +4087,8 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("window_marked_flag", format_cb_window_marked_flag),
     format_table_entry::new("window_modal_pane", format_cb_window_modal_pane),
     format_table_entry::new("window_name", format_cb_window_name),
-    format_table_entry::new("window_offset_x", format_cb_window_offset_x),
-    format_table_entry::new("window_offset_y", format_cb_window_offset_y),
+    format_table_entry::safe("window_offset_x", format_cb_window_offset_x),
+    format_table_entry::safe("window_offset_y", format_cb_window_offset_y),
     format_table_entry::new("window_panes", format_cb_window_panes),
     format_table_entry::new("window_raw_flags", format_cb_window_raw_flags),
     format_table_entry::new("window_silence_flag", format_cb_window_silence_flag),
@@ -8006,7 +7937,10 @@ mod client_not_identified_tests {
             with_state(|st| st.clients.insert_raw(id, NonNull::from(&mut *c)));
             let ft = format_create(null_mut(), null_mut(), 0, format_flags::empty());
             (*ft).c = Some(id);
-            assert!(matches!(format_cb_client_name(ft), format_table_type::None));
+            assert!(matches!(
+                format_cb_client_name(&*ft),
+                format_table_type::None
+            ));
             assert!(matches!(
                 format_cb_client_termname(&*ft),
                 format_table_type::None
@@ -8020,7 +7954,7 @@ mod client_not_identified_tests {
             c.term_name = xstrdup(c!("xterm")).as_ptr();
             c.ttyname = xstrdup(c!("/dev/pts/9")).as_ptr();
             assert!(
-                matches!(format_cb_client_name(ft), format_table_type::String(s) if s == "main")
+                matches!(format_cb_client_name(&*ft), format_table_type::String(s) if s == "main")
             );
             assert!(
                 matches!(format_cb_client_termname(&*ft), format_table_type::String(s) if s == "xterm")
