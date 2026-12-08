@@ -1673,6 +1673,30 @@ pub fn window_find_string_id(w: WindowId, s: &str) -> Option<PaneId> {
     window_get_active_at_id(w, x, y)
 }
 
+/// Zoom a pane (adapter for `window_zoom`, which takes a pointer). -1 if the pane is gone, in a
+/// zoomed window or alone in its window.
+pub fn window_zoom_id(wp: PaneId) -> i32 {
+    let wp = pane_ptr(wp);
+    if wp.is_null() {
+        return -1;
+    }
+    // SAFETY: the table gave the pointer of a live pane just now, and nothing removes it before
+    // this call ends.
+    unsafe { window_zoom(wp) }
+}
+
+/// Unzoom a window (adapter for `window_unzoom`, which takes a pointer). -1 if the window is gone
+/// or not zoomed.
+pub fn window_unzoom_id(w: WindowId, notify: bool) -> i32 {
+    let w = window_ptr(w);
+    if w.is_null() {
+        return -1;
+    }
+    // SAFETY: the table gave the pointer of a live window just now, and nothing removes it before
+    // this call ends.
+    unsafe { window_unzoom(w, i32::from(notify)) }
+}
+
 pub unsafe fn window_zoom(wp: *mut window_pane) -> i32 {
     // SAFETY: the caller gives a live pane `wp` in a window. `window` is the mirror pointer of that
     // window (written with `window_id` by the link setter), and `active` is the mirror of
@@ -2060,6 +2084,32 @@ pub fn window_pane_set_title_id(wp: PaneId, title: &[u8]) -> bool {
         st.panes
             .with_mut_any(wp, |p| screen_set_title(&mut p.base, title, false))
     }) == Some(true)
+}
+
+/// Has the pane a mode (copy mode, view mode, a tree mode and so on)?
+pub fn window_pane_has_mode_id(id: PaneId) -> bool {
+    pane_first_mode(id).is_some()
+}
+
+/// Remove the lines of history from the end of the history to the cursor line of a pane that has
+/// no mode (resize-pane -T): the cursor moves down by the lines that are removed.
+pub fn window_pane_trim_history_id(wp: PaneId) {
+    if window_pane_has_mode_id(wp) {
+        return;
+    }
+    with_state(|st| {
+        st.panes.with_mut_any(wp, |p| {
+            let cy = p.base.cy;
+            let gd = p.base.grid_mut();
+            let mut lines = gd.sy.wrapping_sub(1).wrapping_sub(cy);
+            if lines > gd.hsize {
+                lines = gd.hsize;
+            }
+            grid_remove_history(gd, lines);
+            p.base.cy = cy.wrapping_add(lines);
+            p.flags |= window_pane_flags::PANE_REDRAW;
+        })
+    });
 }
 
 /// Fire the event for a new title of a pane.
