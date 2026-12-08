@@ -821,6 +821,23 @@ fn format_mouse_place(ft: &format_tree) -> Option<(PaneId, u32, u32)> {
     Some((wp, x, y))
 }
 
+impl format_tree {
+    /// Run `f` on the paste buffer of the tree. It gives none if the buffer is gone.
+    fn with_buffer<R>(&self, f: impl FnOnce(&paste_buffer) -> R) -> Option<R> {
+        let order = self.pb?;
+        with_paste(|store| {
+            let mut buffer = store.walk(None);
+            while let Some(pb) = buffer {
+                if pb.order == order {
+                    return Some(f(pb));
+                }
+                buffer = store.walk(Some(pb.order));
+            }
+            None
+        })
+    }
+}
+
 /// The name of this host, or none if the system gives none.
 fn format_host_name() -> Option<Vec<u8>> {
     let mut host = [0u8; HOST_NAME_MAX + 1];
@@ -1560,13 +1577,9 @@ pub fn format_cb_bracket_paste_flag(ft: &format_tree) -> format_table_type {
     format_screen_mode_flag(ft, mode_flag::MODE_BRACKETPASTE)
 }
 
-pub unsafe fn format_cb_buffer_name(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if let Some(pb) = NonNull::new((*ft).pb_ptr()) {
-            return paste_buffer_name(pb).to_string().into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_buffer_name(ft: &format_tree) -> format_table_type {
+    ft.with_buffer(|pb| pb.name.clone().into())
+        .unwrap_or_default()
 }
 
 pub unsafe fn format_cb_buffer_sample(ft: *mut format_tree) -> format_table_type {
@@ -1579,31 +1592,19 @@ pub unsafe fn format_cb_buffer_sample(ft: *mut format_tree) -> format_table_type
 }
 
 /// Callback for `buffer_full`.
-pub unsafe fn format_cb_buffer_full(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).pb_ptr().is_null() {
-            let mut size = 0usize;
-            let s = paste_buffer_data((*ft).pb_ptr(), &mut size);
-            if !s.is_null() {
-                // SAFETY: the paste buffer owns size bytes at s. Like xstrndup, stop at a NUL.
-                let data = std::slice::from_raw_parts(s, size);
-                let end = data.iter().position(|&b| b == 0).unwrap_or(size);
-                return String::from_utf8_lossy(&data[..end]).into_owned().into();
-            }
-        }
-        format_table_type::None
-    }
+pub fn format_cb_buffer_full(ft: &format_tree) -> format_table_type {
+    ft.with_buffer(|pb| {
+        // Like xstrndup, stop at a NUL.
+        String::from_utf8_lossy(until_nul(&pb.data))
+            .into_owned()
+            .into()
+    })
+    .unwrap_or_default()
 }
 
-pub unsafe fn format_cb_buffer_size(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).pb_ptr().is_null() {
-            let mut size = 0usize;
-            paste_buffer_data((*ft).pb_ptr(), &mut size);
-            return format!("{size}").into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_buffer_size(ft: &format_tree) -> format_table_type {
+    ft.with_buffer(|pb| format!("{}", pb.data.len()).into())
+        .unwrap_or_default()
 }
 
 pub fn format_cb_client_cell_height(ft: &format_tree) -> format_table_type {
@@ -2979,16 +2980,8 @@ pub fn format_cb_window_zoomed_flag(ft: &format_tree) -> format_table_type {
 }
 
 /// Callback for `wrap_flag`.
-pub unsafe fn format_cb_wrap_flag(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            if (*(*ft).wp_ptr()).base.mode.intersects(mode_flag::MODE_WRAP) {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_wrap_flag(ft: &format_tree) -> format_table_type {
+    format_base_mode_flag(ft, mode_flag::MODE_WRAP)
 }
 
 /// Callback for `buffer_created`.
@@ -3188,11 +3181,11 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::safe("alternate_saved_y", format_cb_alternate_saved_y),
     format_table_entry::safe("bracket_paste_flag", format_cb_bracket_paste_flag),
     format_table_entry::new("buffer_created", format_cb_buffer_created),
-    format_table_entry::new("buffer_full", format_cb_buffer_full),
+    format_table_entry::safe("buffer_full", format_cb_buffer_full),
     format_table_entry::safe("buffer_mode_format", format_cb_buffer_mode_format),
-    format_table_entry::new("buffer_name", format_cb_buffer_name),
+    format_table_entry::safe("buffer_name", format_cb_buffer_name),
     format_table_entry::new("buffer_sample", format_cb_buffer_sample),
-    format_table_entry::new("buffer_size", format_cb_buffer_size),
+    format_table_entry::safe("buffer_size", format_cb_buffer_size),
     format_table_entry::safe("client_activity", format_cb_client_activity),
     format_table_entry::safe("client_cell_height", format_cb_client_cell_height),
     format_table_entry::safe("client_cell_width", format_cb_client_cell_width),
@@ -3417,7 +3410,7 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("window_visible_layout", format_cb_window_visible_layout),
     format_table_entry::safe("window_width", format_cb_window_width),
     format_table_entry::safe("window_zoomed_flag", format_cb_window_zoomed_flag),
-    format_table_entry::new("wrap_flag", format_cb_wrap_flag),
+    format_table_entry::safe("wrap_flag", format_cb_wrap_flag),
 ];
 
 pub unsafe fn format_table_compare(
