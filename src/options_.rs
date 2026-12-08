@@ -161,7 +161,7 @@ impl OptionsValue {
 
 impl options_entry {
     /// The entry of the options table that this option has, None for a user option.
-    fn table(&self) -> Option<&options_table_entry> {
+    fn table(&self) -> Option<&'static options_table_entry> {
         // SAFETY: `tableentry` is null or points to an entry of the options table, which lives
         // as long as the process (see `options_empty`).
         unsafe { self.tableentry.as_ref() }
@@ -514,6 +514,33 @@ impl options {
         self.expect(name, options_entry::is_command, "command")
             .value
             .cmdlist()
+    }
+
+    /// If an option of this name is set here, not in a parent.
+    pub fn is_set(&self, name: &str) -> bool {
+        self.find_only(name).is_some()
+    }
+
+    /// If the option of this name, here or in a parent, is an array option.
+    pub fn is_array(&self, name: &str) -> bool {
+        self.find(name).is_some_and(options_entry::is_array)
+    }
+
+    /// The table entry of the option of this name, here or in a parent. None for a user option
+    /// and for a name that is not an option.
+    pub fn table_entry(&self, name: &str) -> Option<&'static options_table_entry> {
+        self.find(name).and_then(options_entry::table)
+    }
+
+    /// If the array option of this name, set here, has an item with this key (a key may be a
+    /// number with leading zeros).
+    pub fn has_array_key(&self, name: &str, key: &str) -> bool {
+        let found = self.find_only(name).filter(|o| o.is_array());
+        found.is_some_and(|o| {
+            options_array_correct_key(key)
+                .and_then(|key| ArrayKey::parse(&key))
+                .is_some_and(|key| o.array.contains_key(&key))
+        })
     }
 }
 
@@ -1377,6 +1404,39 @@ impl options {
             NonNull::new(o)
         }
     }
+
+    /// Set the item with this key of an array option here, or with no key add the items of a list
+    /// (it clears the array first unless `append`). The array is made here, with the table entry
+    /// that the parents give, if it is not set yet. Give the text of the cause if the value or the
+    /// key is not right.
+    pub fn set_array(
+        &mut self,
+        name: &str,
+        key: Option<&str>,
+        value: &[u8],
+        append: bool,
+    ) -> Result<(), CString> {
+        let Some(oe) = self.table_entry(name) else {
+            return Err(CString::new("not an array").unwrap_or_default());
+        };
+        let oo: *mut options = self;
+        // SAFETY: `oo` is valid as it comes from a reference, and the entry is a box in its map.
+        unsafe {
+            let mut o = options_get_only(oo, name);
+            if o.is_null() {
+                o = options_empty(oo, oe);
+            }
+            match key {
+                Some(key) => options_array_set_bytes(o, key, Some(value), append),
+                None => {
+                    if !append {
+                        options_array_clear(o);
+                    }
+                    options_array_assign_bytes(o, value)
+                }
+            }
+        }
+    }
 }
 
 /// If these options are the global server, session or window options.
@@ -1388,6 +1448,11 @@ pub fn options_is_global(oo: *const options) -> bool {
             || std::ptr::eq(oo, GLOBAL_S_OPTIONS)
             || std::ptr::eq(oo, GLOBAL_W_OPTIONS)
     }
+}
+
+/// The options of a pane, or None if the pane or its options are gone.
+pub fn options_of_pane_id(wp: PaneId) -> Option<NonNull<options>> {
+    with_state(|st| st.panes.with_any(wp, window_pane::options_ptr)).and_then(NonNull::new)
 }
 
 macro_rules! options_set_string {
@@ -1410,24 +1475,6 @@ pub unsafe fn options_set_string_(
     // SAFETY: as the caller says.
     unsafe {
         let o = (*oo).set_string(name, append, args.to_string().as_bytes());
-        o.map_or(null_mut(), NonNull::as_ptr)
-    }
-}
-
-/// Set a string option from a C string, keeping its bytes as they are (adapter for old callers;
-/// see `options::set_string`).
-///
-/// # Safety
-/// `oo` points to valid options, and `new` to a C string.
-pub unsafe fn options_set_string_cstr(
-    oo: *mut options,
-    name: &str,
-    append: bool,
-    new: *const u8,
-) -> *mut options_entry {
-    // SAFETY: as the caller says.
-    unsafe {
-        let o = (*oo).set_string(name, append, CStr::from_ptr(new.cast()).to_bytes());
         o.map_or(null_mut(), NonNull::as_ptr)
     }
 }
@@ -1459,20 +1506,18 @@ pub struct OptionsScopeFlags {
 }
 
 impl OptionsScopeFlags {
-    /// The flags of the arguments of a command (adapter for the commands).
-    ///
-    /// # Safety
-    /// `args` points to valid arguments.
-    pub unsafe fn from_args(args: *mut args) -> Self {
-        // SAFETY: the caller gives valid arguments.
-        unsafe {
-            Self {
-                target: cstr_bytes(args_get_(args, 't')).map(<[u8]>::to_vec),
-                global: args_has(args, 'g'),
-                pane: args_has(args, 'p'),
-                window: args_has(args, 'w'),
-                server: args_has(args, 's'),
-            }
+    /// The flags of the arguments of a command.
+    pub fn from_args(args: &args) -> Self {
+        Self {
+            target: args
+                .flag_values(b't')
+                .last()
+                .and_then(args_value::as_bytes)
+                .map(<[u8]>::to_vec),
+            global: args.has(b'g'),
+            pane: args.has(b'p'),
+            window: args.has(b'w'),
+            server: args.has(b's'),
         }
     }
 }
@@ -1648,7 +1693,7 @@ pub unsafe fn options_scope_from_name(
 ) -> i32 {
     // SAFETY: the caller gives valid arguments, state and places.
     unsafe {
-        let flags = OptionsScopeFlags::from_args(args);
+        let flags = OptionsScopeFlags::from_args(&*args);
         let result = options_scope_from_name_state(&flags, window != 0, name, &*fs);
         options_scope_to_out(result, oo, cause)
     }
@@ -1668,7 +1713,7 @@ pub unsafe fn options_scope_from_flags(
 ) -> i32 {
     // SAFETY: the caller gives valid arguments, state and places.
     unsafe {
-        let flags = OptionsScopeFlags::from_args(args);
+        let flags = OptionsScopeFlags::from_args(&*args);
         let result = options_scope_from_flags_state(&flags, window != 0, &*fs);
         options_scope_to_out(result, oo, cause)
     }
@@ -2867,6 +2912,78 @@ mod tests {
             assert_eq!(unset("status-format", None), Ok(()));
             assert!(options_get_only(oo, "status-format").is_null());
             options_free(oo);
+        }
+    }
+
+    #[test]
+    fn an_array_option_is_set_in_a_set_from_the_option_of_its_parent() {
+        // SAFETY: the sets are made here, nothing else uses them, and they are freed at the end.
+        unsafe {
+            let parent = options_create(null_mut());
+            let oo = options_create(parent);
+            options_default(parent, options_search("status-format").unwrap());
+            options_default(parent, options_search("mouse").unwrap());
+            let (parent_ref, child) = (&mut *parent, &mut *oo);
+
+            // The child sees the array of the parent, and has not set it.
+            assert!(child.is_array("status-format"));
+            assert!(!child.is_array("mouse"));
+            assert!(!child.is_array("nonsense"));
+            assert!(!child.is_set("status-format"));
+            assert!(child.table_entry("status-format").is_some());
+            assert!(child.table_entry("@user").is_none());
+
+            // One item makes the array in the child, and the parent keeps its items.
+            assert_eq!(
+                child.set_array("status-format", Some("3"), b"a", false),
+                Ok(())
+            );
+            assert!(child.is_set("status-format"));
+            assert!(child.has_array_key("status-format", "3"));
+            assert!(child.has_array_key("status-format", "003"));
+            assert!(!child.has_array_key("status-format", "4"));
+            assert!(!child.has_array_key("mouse", "0"));
+            assert_eq!(
+                child.set_array("status-format", Some("3"), b"b", true),
+                Ok(())
+            );
+            let child_entry = options_get_only(oo, "status-format");
+            assert_eq!((*child_entry).to_bytes(Some("3"), 0), b"ab");
+            assert_ne!(
+                parent_ref.has_array_key("status-format", "3"),
+                child.has_array_key("status-format", "3")
+            );
+
+            // No key: the items of a list, and the array is cleared first unless it is added to.
+            assert_eq!(
+                child.set_array("status-format", None, b"p,q", false),
+                Ok(())
+            );
+            assert_eq!((*child_entry).to_bytes(None, 0), b"p q");
+            assert_eq!(child.set_array("status-format", None, b"r", true), Ok(()));
+            assert_eq!((*child_entry).to_bytes(None, 0), b"p q r");
+            // The value keeps its bytes that are not UTF-8.
+            assert_eq!(
+                child.set_array("status-format", Some("0"), b"\xff\x80", false),
+                Ok(())
+            );
+            assert_eq!((*child_entry).to_bytes(Some("0"), 0), b"\xff\x80");
+            // The causes: a key that is not a key, and an option that is not an array.
+            assert_eq!(
+                child.set_array("status-format", Some(""), b"a", false),
+                Err(c"bad array key: ".to_owned())
+            );
+            assert_eq!(
+                child.set_array("mouse", Some("0"), b"a", false),
+                Err(c"not an array".to_owned())
+            );
+            assert_eq!(
+                child.set_array("nonsense", None, b"a", false),
+                Err(c"not an array".to_owned())
+            );
+
+            options_free(oo);
+            options_free(parent);
         }
     }
 }
