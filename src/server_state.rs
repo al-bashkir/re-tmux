@@ -1078,6 +1078,14 @@ pub fn find_session_by_name(name: &str) -> Option<NonNull<session>> {
     })
 }
 
+/// The ID of the live session with this name.
+pub fn find_session_id_by_name(name: &str) -> Option<SessionId> {
+    with_state(|st| {
+        let id = *st.session_names.borrow().get(name)?;
+        st.sessions.find(id).map(|_| id)
+    })
+}
+
 /// All live sessions in name order. A cursor like `all_windows`: it keeps the name of the last
 /// session and asks for the first live name after it, so a loop body can close or remove the
 /// current session or the next one. A loop body that renames a session may skip or repeat

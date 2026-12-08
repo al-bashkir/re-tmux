@@ -363,6 +363,7 @@ pub fn clean_name_bytes(name: &[u8], untrusted: bool) -> Option<String> {
 /// Check a name given by a command: reject it if it is not valid UTF-8 (an empty name is
 /// allowed). Other characters that `clean_name` would change (for example with `utf8_stravis`)
 /// are allowed and fixed silently.
+#[cfg_attr(not(test), expect(dead_code, reason = "only the tests call it"))]
 pub unsafe fn check_name(name: *const u8) -> bool {
     // SAFETY: the caller gives a C string.
     check_name_bytes(unsafe { CStr::from_ptr(name.cast()) }.to_bytes())
@@ -373,21 +374,8 @@ pub fn check_name_bytes(name: &[u8]) -> bool {
     utf8_isvalid(until_nul(name))
 }
 
-/// Report "invalid WHAT name: NAME" for a name that `check_name` refused. NAME has its bytes as
-/// they are, which are not valid UTF-8.
-pub unsafe fn invalid_name_error(item: *mut cmdq_item, what: &str, name: *const u8) {
-    // SAFETY: the caller gives an item in the table and a C string.
-    unsafe {
-        invalid_name_error_id(
-            cmdq_item_id_of(item),
-            what,
-            CStr::from_ptr(name.cast()).to_bytes(),
-        );
-    }
-}
-
-/// `invalid_name_error` for an item by ID and the bytes of a name (the name ends at the first
-/// NUL).
+/// Report "invalid WHAT name: NAME" for a name that `check_name_bytes` refused, for an item by ID.
+/// NAME has its bytes as they are, which are not valid UTF-8 (the name ends at the first NUL).
 pub fn invalid_name_error_id(item: CmdqItemId, what: &str, name: &[u8]) {
     let mut msg = format!("invalid {what} name: ").into_bytes();
     msg.extend_from_slice(until_nul(name));

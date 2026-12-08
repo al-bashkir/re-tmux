@@ -24,11 +24,6 @@ pub fn session_alive(s: *mut session) -> bool {
     session_is_live(s)
 }
 
-/// Find session by name.
-pub fn session_find(name: &str) -> *mut session {
-    find_session_by_name(name).map_or(null_mut(), NonNull::as_ptr)
-}
-
 /// Find session by id.
 pub fn session_find_by_id(id: u32) -> Option<NonNull<session>> {
     with_state(|st| st.sessions.find(SessionId(id)))
@@ -205,40 +200,6 @@ pub fn session_create_id(
     let id = SessionId(id);
     session_update_activity_id(id, Some(creation_time));
     id
-}
-
-/// Create a new session (adapter for the old callers that have pointers).
-///
-/// # Safety
-/// `prefix` is null or a C string. `cwd` is a C string. `env` is the environment that the session
-/// owns from now on. `oo` is null or made by `options_create`, and the session owns it from now
-/// on. `tio` is null or points to a `termios`.
-pub unsafe fn session_create(
-    prefix: *const u8,
-    name: Option<&str>,
-    cwd: *const u8,
-    env: *mut Environ,
-    oo: *mut options,
-    tio: *mut termios,
-) -> *mut session {
-    // SAFETY: the caller gives the C strings, the options and the termios as described.
-    let (prefix, cwd, oo, tio) = unsafe {
-        (
-            (!prefix.is_null())
-                .then(|| String::from_utf8_lossy(CStr::from_ptr(prefix.cast()).to_bytes())),
-            CStr::from_ptr(cwd.cast()),
-            OwnedOptions::from_raw(oo),
-            (!tio.is_null()).then(|| *tio),
-        )
-    };
-    session_ptr(session_create_id(
-        prefix.as_deref(),
-        name,
-        cwd,
-        env,
-        oo,
-        tio,
-    ))
 }
 
 /// The references to a session, live or closed (0 if the session is gone).
@@ -775,15 +736,6 @@ fn session_fire_window_changed(s: SessionId, wl: WinlinkId, old: Option<WinlinkI
     events_fire("session-window-changed", ep);
 }
 
-/// Move session to specific window (adapter for the old callers that have a pointer).
-///
-/// # Safety
-/// `s` points to a live or closed session.
-pub unsafe fn session_select(s: *mut session, idx: i32) -> i32 {
-    // SAFETY: the caller gives a valid session.
-    session_select_id(SessionId(unsafe { (*s).id }), idx).code()
-}
-
 /// Set current winlink to wl (adapter for the old callers that have pointers).
 ///
 /// # Safety
@@ -902,15 +854,6 @@ pub fn session_group_add_id(group: &str, s: SessionId) {
     {
         session_group_fire("session-added-to-group", group, s);
     }
-}
-
-/// Add a session to a session group (adapter for the old callers that have pointers).
-///
-/// # Safety
-/// `sg` points to a session group, and `s` to a live or closed session.
-pub unsafe fn session_group_add(sg: *mut session_group, s: *mut session) {
-    // SAFETY: the caller gives a valid group and session.
-    session_group_add_id(unsafe { &(*sg).name }, SessionId(unsafe { (*s).id }));
 }
 
 /// Fire the event for a session that joined or left a session group, with the name and the size

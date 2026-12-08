@@ -465,6 +465,16 @@ pub fn server_client_is_other_user_id(c: ClientId) -> bool {
     unsafe { proc_get_peer_uid((*c).peer) != libc::getuid() }
 }
 
+/// The working directory for a new session or a new window of a client: the directory of the
+/// client, or of its session (`server_client_get_cwd`, adapter for the client code).
+pub fn server_client_get_cwd_id(c: Option<ClientId>, s: Option<SessionId>) -> CString {
+    let c = c.map_or(null_mut(), client_ptr_any);
+    let s = s.map_or(null_mut(), session_ptr_any);
+    // SAFETY: the pointers are null or the ones of a client and a session that are in their
+    // tables. The result is a C string, which is copied before other code runs.
+    unsafe { CStr::from_ptr(server_client_get_cwd(c, s).cast()) }.to_owned()
+}
+
 /// Show the config errors in the first client (adapter for the config code).
 pub fn cfg_show_causes_id(s: SessionId) {
     let s = session_ptr(s);

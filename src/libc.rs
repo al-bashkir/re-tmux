@@ -424,6 +424,14 @@ pub fn sscanf_size(s: &std::ffi::CStr) -> Option<[u32; 2]> {
     (n == 2).then_some(v)
 }
 
+/// The terminal settings of a file descriptor, or None if the call fails (`tcgetattr`).
+pub fn tcgetattr_fd(fd: i32) -> Option<::libc::termios> {
+    // SAFETY: a `termios` is plain data, and all zero is a valid value of it.
+    let mut tio: ::libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: `&mut tio` is valid for a write of a `termios`.
+    (unsafe { ::libc::tcgetattr(fd, &raw mut tio) } == 0).then_some(tio)
+}
+
 /// Does `s` start with `prefix`, with the case of the letters ignored by the rules of the
 /// locale (`strncasecmp`)?
 pub fn starts_with_nocase(s: &std::ffi::CStr, prefix: &std::ffi::CStr) -> bool {

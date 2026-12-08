@@ -51,20 +51,6 @@ impl Spawn {
             }
         }
     }
-
-    /// Write the winlink, the first pane and the flags back to the context, as C changes them in
-    /// place. A winlink that is gone is null.
-    ///
-    /// # Safety
-    /// `sc` points to a valid context.
-    unsafe fn write(&self, sc: *mut spawn_context) {
-        // SAFETY: as the caller says.
-        unsafe {
-            (*sc).wl = self.wl.map_or(null_mut(), winlink_ptr);
-            (*sc).wp0 = self.wp0.map_or(null_mut(), pane_ptr_any);
-            (*sc).flags = self.flags;
-        }
-    }
 }
 
 /// A number option of a session (0 if the session or its options are gone).
@@ -163,28 +149,6 @@ fn spawn_fire_pane_created(g: &Spawn, wp: PaneId) {
     );
 
     events_fire("pane-created", ep);
-}
-
-/// Make a window, or respawn the first pane of the one that the context has.
-///
-/// # Safety
-/// `sc` points to a valid context (see `Spawn::read`) with an empty or valid name, and `cause`
-/// points to a place for the error text.
-pub unsafe fn spawn_window(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut winlink {
-    // SAFETY: as the caller says.
-    let mut g = unsafe { Spawn::read(sc) };
-    // SAFETY: as the caller says.
-    let result = unsafe { spawn_window_graph(sc, &mut g) };
-    // SAFETY: as the caller says.
-    unsafe { g.write(sc) };
-    match result {
-        Ok(wl) => winlink_ptr(wl),
-        Err(text) => {
-            // SAFETY: as the caller says.
-            unsafe { *cause = format_nul!("{}", text) };
-            null_mut()
-        }
-    }
 }
 
 /// What a command gives to make a window, or to respawn the first pane of one (`wl` and the

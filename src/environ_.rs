@@ -365,6 +365,18 @@ pub fn environ_update_session_id(c: ClientId, s: SessionId) {
     }
 }
 
+/// Update an environment from the environment of a client, with the patterns of
+/// `update-environment` of the global session options (adapter for the commands that make a
+/// session). A client that is gone changes nothing.
+pub fn environ_update_global_id(c: ClientId, dst: &mut Environ) {
+    let Some(src) = with_state(|st| st.clients.with_any(c, |c| c.environ)) else {
+        return;
+    };
+    // SAFETY: the global session options are set at the start and never freed. The environment of
+    // a client in the table is valid, and `dst` is another environment.
+    unsafe { environ_update(GLOBAL_S_OPTIONS, src, dst) };
+}
+
 /// Make the environment of this process the variables of `env`.
 ///
 /// # Safety

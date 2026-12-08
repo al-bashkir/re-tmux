@@ -696,28 +696,6 @@ pub fn cmdq_insert_after_id(mut after: CmdqItemId, first: CmdqItemId) -> Option<
     Some(after)
 }
 
-macro_rules! cmdq_insert_hook {
-   ($s:expr,$item:expr,$current:expr, $fmt:literal $(, $args:expr)* $(,)?) => {
-        crate::cmd_::cmd_queue::cmdq_insert_hook_($s, $item, $current, format_args!($fmt $(, $args)*))
-    };
-}
-pub(crate) use cmdq_insert_hook;
-
-/// Fire a hook for the command of an item (adapter for the commands that hold an item pointer).
-///
-/// # Safety
-/// `item` is an item in the table, and `current` is null or points to a valid state.
-pub unsafe fn cmdq_insert_hook_(
-    _session: *mut session,
-    item: *mut cmdq_item,
-    current: *mut cmd_find_state,
-    format_args: std::fmt::Arguments,
-) {
-    // SAFETY: as the caller says.
-    let (item, current) = unsafe { (cmdq_item_id_of(item), current.as_ref()) };
-    cmdq_insert_hook_id(item, current, format_args);
-}
-
 /// Fire the hook `name` for the command of an item. `current` is the target of the hook. The
 /// payload has the target, the item, the arguments of the command and its flags. An item that has
 /// no command, or a state that has `NOHOOKS`, fires nothing.

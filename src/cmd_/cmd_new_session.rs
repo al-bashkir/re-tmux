@@ -11,12 +11,16 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![forbid(unsafe_code)]
+
+use std::rc::Rc;
+
 use super::cmd_attach_session::cmd_attach_session;
-use crate::libc::{sscanf, tcgetattr};
+use crate::libc::{sscanf_size, tcgetattr_fd};
 use crate::options_::*;
 use crate::*;
 
-const NEW_SESSION_TEMPLATE: *const u8 = c!("#{session_name}:");
+const NEW_SESSION_TEMPLATE: &[u8] = b"#{session_name}:";
 
 pub static CMD_NEW_SESSION_ENTRY: cmd_entry = cmd_entry {
     name: "new-session",
@@ -32,7 +36,7 @@ pub static CMD_NEW_SESSION_ENTRY: cmd_entry = cmd_entry {
     ),
 
     flags: cmd_flag::CMD_STARTSERVER,
-    exec: CmdExec::Raw(cmd_new_session_exec),
+    exec: CmdExec::Safe(cmd_new_session_exec),
     source: cmd_entry_flag::zeroed(),
 };
 
@@ -50,374 +54,389 @@ pub static CMD_HAS_SESSION_ENTRY: cmd_entry = cmd_entry {
     ),
 
     flags: cmd_flag::empty(),
-    exec: CmdExec::Raw(cmd_new_session_exec),
+    exec: CmdExec::Safe(cmd_has_session_exec),
 
     source: cmd_entry_flag::zeroed(),
 };
 
-unsafe fn cmd_new_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    let __func__ = c!("cmd_new_session_exec");
+fn cmd_has_session_exec(_self: &cmd, _item: CmdqItemId) -> cmd_retval {
+    // cmd_find_target() will fail if the session cannot be found,
+    // so always return success here.
+    cmd_retval::CMD_RETURN_NORMAL
+}
 
-    unsafe {
-        let args = cmd_get_args(self_);
-        let current = cmdq_get_current(item);
-        let target = cmdq_get_target(item);
-        let c = cmdq_get_client(item);
-        let s;
-        let as_;
-        let mut groupwith = null_mut();
-        let env: *mut Environ;
-        let oo;
-        let mut tio: termios = zeroed();
-        let tiop;
-        let mut sg: *mut session_group = null_mut();
-        let errstr: *const u8 = null();
-        let group: *const u8;
-        let mut tmp: *const u8;
-        let mut cause = null_mut();
-        let mut cwd = null_mut();
-        let cp;
-        let mut ename: *mut u8;
-        let mut wname: *mut u8 = null_mut();
-        let mut prefix = null_mut();
-        let mut detached;
-        let mut already_attached;
-        let mut is_control = false;
-        let mut sx = 0u32;
-        let mut sy = 0u32;
-        let mut dsx;
-        let mut dsy;
-        let count = args_count(args);
-        let mut sc: spawn_context = zeroed();
-        let retval;
+/// Expand a template for the client of an item (no session, window or pane).
+fn cmd_new_session_expand(item: CmdqItemId, c: Option<ClientId>, template: &[u8]) -> Vec<u8> {
+    let mut ft = FormatTree::new(
+        cmdq_get_client_id(item),
+        Some(item),
+        FORMAT_NONE,
+        format_flags::empty(),
+    );
+    ft.defaults(c, None, None, None);
+    ft.expand(template)
+}
 
-        'fail: {
-            if std::ptr::eq(cmd_get_entry(self_), &CMD_HAS_SESSION_ENTRY) {
-                // cmd_find_target() will fail if the session cannot be found,
-                // so always return success here.
-                return cmd_retval::CMD_RETURN_NORMAL;
+/// The width or the height from -x or -y: a number from 1, or "-" for the size of the client
+/// (`client_size`, or `none` if there is no client).
+fn cmd_new_session_size(value: &[u8], client_size: Option<u32>, none: u32) -> Result<u32, ()> {
+    if value == b"-" {
+        return Ok(client_size.unwrap_or(none));
+    }
+    let number = std::str::from_utf8(value)
+        .ok()
+        .and_then(|value| strtonum_(value, 1, u16::MAX).ok());
+    number.map(u32::from).ok_or(())
+}
+
+fn cmd_new_session_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let args = &self_.args;
+    let target = cmdq_get_target_id(item);
+    let c = cmdq_get_client_id(item);
+    let count = args.count();
+    let value = |flag| args.flag_values(flag).last();
+
+    if args.has(b't') && (count != 0 || args.has(b'n')) {
+        cmdq_error_id!(item, "command or window name given with target");
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
+
+    // check_name has seen that a name is valid UTF-8, so clean_name gives a name.
+    let mut wname: Option<String> = None;
+    if let Some(tmp) = value(b'n').and_then(args_value::as_bytes) {
+        let ename = cmd_new_session_expand(item, c, tmp);
+        if !check_name_bytes(&ename) {
+            invalid_name_error_id(item, "window", &ename);
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+        wname = Some(clean_name_bytes(&ename, false).unwrap_or_default());
+    }
+    let mut sname: Option<String> = None;
+    if let Some(tmp) = value(b's').and_then(args_value::as_bytes) {
+        let ename = cmd_new_session_expand(item, c, tmp);
+        if !check_name_bytes(&ename) {
+            invalid_name_error_id(item, "session", &ename);
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+        sname = clean_name_bytes(&ename, false);
+    }
+    if args.has(b'A') {
+        let as_ = match sname.as_deref() {
+            Some(nn) => find_session_id_by_name(nn),
+            None => target.s,
+        };
+        if let Some(as_) = as_ {
+            let name = with_state(|st| st.sessions.with_any(as_, |s| s.name.clone()));
+            return cmd_attach_session(
+                item,
+                name.as_deref().map(str::as_bytes),
+                args.has(b'D'),
+                args.has(b'X'),
+                false,
+                value(b'c').and_then(args_value::as_c_str),
+                args.has(b'E'),
+                value(b'f').and_then(args_value::as_c_str),
+            );
+        }
+    }
+    if let Some(sname) = sname.as_deref()
+        && find_session_id_by_name(sname).is_some()
+    {
+        cmdq_error_id!(item, "duplicate session: {sname}");
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
+
+    // Is this going to be part of a session group? `group` is the name that is given, `groupwith`
+    // the session of the target, `sg` the name of the group that exists, and `prefix` the prefix of
+    // the names of the new session.
+    let group = value(b't').and_then(args_value::as_bytes);
+    let mut groupwith = None;
+    let mut sg: Option<Rc<str>> = None;
+    let mut prefix = None;
+    if let Some(group) = group {
+        groupwith = target.s;
+        sg = match groupwith {
+            None => {
+                let name = String::from_utf8_lossy(group);
+                // The name of the group, if there is one (the lossy name is the one that was
+                // looked for).
+                with_session_group(&name, |g| Rc::<str>::from(&*g.name))
             }
-
-            if args_has(args, 't') && (count != 0 || args_has(args, 'n')) {
-                cmdq_error!(item, "command or window name given with target");
+            Some(groupwith) => session_group_of(groupwith),
+        };
+        prefix = if let Some(sg) = &sg {
+            Some(sg.to_string())
+        } else if let Some(groupwith) = groupwith {
+            with_state(|st| st.sessions.with_any(groupwith, |s| s.name.to_string()))
+        } else {
+            if !check_name_bytes(group) {
+                invalid_name_error_id(item, "session group", group);
                 return cmd_retval::CMD_RETURN_ERROR;
             }
-
-            // check_name has seen that a name is valid UTF-8, so clean_name gives a name.
-            tmp = args_get_(args, 'n');
-            if !tmp.is_null() {
-                ename = format_single_cstr(item, tmp, c, null_mut(), null_mut(), null_mut());
-                if !check_name(ename) {
-                    invalid_name_error(item, "window", ename);
-                    free_(ename);
-                    return cmd_retval::CMD_RETURN_ERROR;
-                }
-                wname = xstrdup__(&clean_name(ename, false).unwrap_or_default());
-                free_(ename);
-            }
-            let mut sname = None;
-            tmp = args_get_(args, 's');
-            if !tmp.is_null() {
-                ename = format_single_cstr(item, tmp, c, null_mut(), null_mut(), null_mut());
-                if !check_name(ename) {
-                    invalid_name_error(item, "session", ename);
-                    free_(ename);
-                    break 'fail;
-                }
-                sname = clean_name(ename, false);
-                free_(ename);
-            }
-            if args_has(args, 'A') {
-                as_ = if let Some(nn) = sname.as_deref() {
-                    session_find(nn)
-                } else {
-                    (*target).s_ptr()
-                };
-                if !as_.is_null() {
-                    let cflag = args_get(args, b'c');
-                    let fflag = args_get(args, b'f');
-                    retval = cmd_attach_session(
-                        cmdq_item_id_of(item),
-                        Some((*as_).name.as_bytes()),
-                        args_has(args, 'D'),
-                        args_has(args, 'X'),
-                        false,
-                        (!cflag.is_null()).then(|| CStr::from_ptr(cflag.cast())),
-                        args_has(args, 'E'),
-                        (!fflag.is_null()).then(|| CStr::from_ptr(fflag.cast())),
-                    );
-                    free_(wname);
-                    return retval;
-                }
-            }
-            if let Some(sname) = sname.as_deref()
-                && !session_find(sname).is_null()
-            {
-                cmdq_error!(item, "duplicate session: {sname}");
-                break 'fail;
-            }
-
-            // Is this going to be part of a session group?
-            group = args_get_(args, 't');
-            if !group.is_null() {
-                groupwith = (*target).s_ptr();
-                sg = if groupwith.is_null() {
-                    session_group_find(&cstr_to_str(group))
-                } else {
-                    session_group_contains(groupwith)
-                };
-                if !sg.is_null() {
-                    prefix = xstrdup__(&(*sg).name);
-                } else if !groupwith.is_null() {
-                    prefix = xstrdup__(&(*groupwith).name);
-                } else {
-                    if !check_name(group) {
-                        invalid_name_error(item, "session group", group);
-                        break 'fail;
-                    }
-                    prefix = xstrdup__(&clean_name(group, false).unwrap_or_default());
-                }
-            }
-
-            // Set -d if no client.
-            detached = args_has(args, 'd');
-            if c.is_null() {
-                detached = true;
-            } else if (*c).flags.intersects(client_flag::CONTROL) {
-                is_control = true;
-            }
-
-            // Is this client already attached?
-            already_attached = false;
-            if !c.is_null() && !(*c).session.is_null() {
-                already_attached = true;
-            }
-
-            // Get the new session working directory.
-            tmp = args_get_(args, 'c');
-            cwd = if !tmp.is_null() {
-                format_single_cstr(item, tmp, c, null_mut(), null_mut(), null_mut())
-            } else {
-                xstrdup(server_client_get_cwd(c, null_mut())).as_ptr()
-            };
-
-            // If this is a new client, check for nesting and save the termios
-            // settings (part of which is used for new windows in this session).
-            //
-            // tcgetattr() is used rather than using tty.tio since if the client is
-            // detached, tty_open won't be called. It must be done before opening
-            // the terminal as that calls tcsetattr() to prepare for tmux taking
-            // over.
-            if !detached
-                && !already_attached
-                && (*c).fd != -1
-                && !(*c).flags.intersects(client_flag::CONTROL)
-            {
-                if server_client_check_nested(cmdq_get_client(item)) {
-                    cmdq_error!(
-                        item,
-                        "sessions should be nested with care, unset $TMUX to force"
-                    );
-                    break 'fail;
-                }
-                if tcgetattr((*c).fd, &raw mut tio) != 0 {
-                    fatal("tcgetattr failed");
-                }
-                tiop = &raw mut tio;
-            } else {
-                tiop = null_mut();
-            }
-
-            // Open the terminal if necessary.
-            if !detached && !already_attached && server_client_open(c, &raw mut cause) != 0 {
-                cmdq_error!(item, "open terminal failed: {}", _s(cause));
-                free_(cause);
-                break 'fail;
-            }
-
-            // Get default session size.
-            dsx = if args_has(args, 'x') {
-                tmp = args_get_(args, 'x');
-                if streq_(tmp, "-") {
-                    if !c.is_null() { (*c).tty.sx } else { 80 }
-                } else {
-                    let Ok(dsx_) = strtonum(tmp, 1, u16::MAX) else {
-                        cmdq_error!(item, "width {}", _s(errstr));
-                        break 'fail;
-                    };
-                    dsx_ as u32
-                }
-            } else {
-                80
-            };
-
-            dsy = if args_has(args, 'y') {
-                tmp = args_get_(args, 'y');
-                if streq_(tmp, "-") {
-                    if !c.is_null() { (*c).tty.sy } else { 24 }
-                } else {
-                    let Ok(dsy_) = strtonum(tmp, 1, u16::MAX) else {
-                        cmdq_error!(item, "height {}", _s(errstr));
-                        break 'fail;
-                    };
-                    dsy_ as u32
-                }
-            } else {
-                24
-            };
-
-            // sx = 0;
-            // sy = 0;
-            // Find new session size.
-            if !detached && !is_control {
-                sx = (*c).tty.sx;
-                sy = (*c).tty.sy;
-                if sy > 0 && options_get_number___::<i64>(&*GLOBAL_S_OPTIONS, "status") != 0 {
-                    sy -= 1;
-                }
-            } else {
-                tmp = options_get_string_(GLOBAL_S_OPTIONS, "default-size");
-                if sscanf(tmp.cast(), c"%ux%u".as_ptr(), &raw mut sx, &raw mut sy) != 2 {
-                    sx = dsx;
-                    sy = dsy;
-                } else {
-                    if args_has(args, 'x') {
-                        sx = dsx;
-                    }
-                    if args_has(args, 'y') {
-                        sy = dsy;
-                    }
-                }
-            }
-            if sx == 0 {
-                sx = 1;
-            }
-            if sy == 0 {
-                sy = 1;
-            }
-
-            // Create the new session.
-            oo = options_create(GLOBAL_S_OPTIONS);
-            if args_has(args, 'x') || args_has(args, 'y') {
-                if !args_has(args, 'x') {
-                    dsx = sx;
-                }
-                if !args_has(args, 'y') {
-                    dsy = sy;
-                }
-                options_set_string!(oo, "default-size", false, "{dsx}x{dsy}");
-            }
-            env = environ_create().as_ptr();
-            if !c.is_null() && !args_has(args, 'E') {
-                environ_update(GLOBAL_S_OPTIONS, (*c).environ, env);
-            }
-            for av in (*args).flag_values(b'e') {
-                environ_put(env, av.string_ptr(), environ_flags::empty());
-            }
-            s = session_create(prefix, sname.as_deref(), cwd, env, oo, tiop);
-
-            // Spawn the initial window.
-            sc.item = item;
-            sc.s = s;
-            if !detached {
-                sc.tc = c;
-            }
-
-            sc.name = wname;
-            args_to_vector(args, &raw mut sc.argc, &raw mut sc.argv);
-
-            sc.idx = -1;
-            sc.cwd = args_get_(args, 'c');
-
-            sc.flags = spawn_flags::empty();
-
-            if spawn_window(&raw mut sc, &raw mut cause).is_null() {
-                session_destroy(s, 0, __func__);
-                cmdq_error!(item, "create window failed: {}", _s(cause));
-                free_(cause);
-                break 'fail;
-            }
-
-            // If a target session is given, this is to be part of a session group,
-            // so add it to the group and synchronize.
-            if !group.is_null() {
-                if sg.is_null() {
-                    if !groupwith.is_null() {
-                        sg = session_group_new(&(*groupwith).name);
-                        session_group_add(sg, groupwith);
-                    } else {
-                        sg = session_group_new(&cstr_to_str(group));
-                    }
-                }
-                session_group_add(sg, s);
-                session_group_synchronize_to(session_id_of(s));
-                session_select(s, (*session_winlink_first(s)).idx);
-            }
-            events_fire_session("session-created", session_id_of(s));
-
-            // Set the client to the new session. If a command client exists, it is
-            // taking this session and needs to get MSG_READY and stay around.
-            if !detached {
-                if args_has(args, 'f') {
-                    server_client_set_flags(c, args_get_(args, 'f'));
-                }
-                if !already_attached {
-                    if !(*c).flags.intersects(client_flag::CONTROL) {
-                        proc_send((*c).peer, msgtype::MSG_READY, -1, null(), 0);
-                    }
-                } else if !(*c).session.is_null() {
-                    client_save_last_session(c);
-                }
-                server_client_set_session(c, s);
-                if !cmdq_get_flags(item).intersects(cmdq_state_flags::CMDQ_STATE_REPEAT) {
-                    server_client_set_key_table(c, null_mut());
-                }
-            }
-
-            // Print if requested.
-            if args_has(args, 'P') {
-                let mut template: *const u8 = args_get_(args, 'F');
-                if template.is_null() {
-                    template = NEW_SESSION_TEMPLATE;
-                }
-                cp = format_single_cstr(item, template, c, s, (*s).curw, null_mut());
-                cmdq_print_bytes(item, CStr::from_ptr(cp.cast()).to_bytes());
-                free_(cp);
-            }
-
-            if !detached {
-                (*c).flags |= client_flag::ATTACHED;
-            }
-            if !args_has(args, 'd') {
-                cmd_find_from_session(current, s, cmd_find_flags::empty());
-            }
-
-            let mut fs: MaybeUninit<cmd_find_state> = MaybeUninit::<cmd_find_state>::uninit(); //TODO use uninit;
-            cmd_find_from_session(fs.as_mut_ptr(), s, cmd_find_flags::empty());
-            cmdq_insert_hook!(s, item, fs.as_mut_ptr(), "after-new-session");
-
-            if CFG_FINISHED.load(atomic::Ordering::Acquire) {
-                cfg_show_causes(s);
-            }
-
-            if !sc.argv.is_null() {
-                cmd_free_argv(sc.argc, sc.argv);
-            }
-            free_(cwd);
-            free_(wname);
-            drop(sname);
-            free_(prefix);
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-
-        // fail:
-        if !sc.argv.is_null() {
-            cmd_free_argv(sc.argc, sc.argv);
-        }
-
-        free_(cwd);
-        free_(wname);
-        free_(prefix);
-        cmd_retval::CMD_RETURN_ERROR
+            Some(clean_name_bytes(group, false).unwrap_or_default())
+        };
     }
+
+    // Set -d if no client.
+    let mut detached = args.has(b'd');
+    let mut is_control = false;
+    let client = c.and_then(|c| {
+        with_state(|st| {
+            st.clients.with_any(c, |c| {
+                (c.fd, c.flags, c.tty.sx, c.tty.sy, client_session_id(c))
+            })
+        })
+    });
+    if c.is_none() {
+        detached = true;
+    } else if client.is_some_and(|(_, flags, ..)| flags.intersects(client_flag::CONTROL)) {
+        is_control = true;
+    }
+
+    // Is this client already attached?
+    let already_attached = client.is_some_and(|(.., session)| session.is_some());
+
+    // Get the new session working directory.
+    let cwd = match value(b'c').and_then(args_value::as_bytes) {
+        Some(tmp) => {
+            let cwd = cmd_new_session_expand(item, c, tmp);
+            CString::new(until_nul(&cwd)).unwrap_or_default()
+        }
+        None => server_client_get_cwd_id(c, None),
+    };
+
+    // If this is a new client, check for nesting and save the termios
+    // settings (part of which is used for new windows in this session).
+    //
+    // tcgetattr() is used rather than using tty.tio since if the client is
+    // detached, tty_open won't be called. It must be done before opening
+    // the terminal as that calls tcsetattr() to prepare for tmux taking
+    // over.
+    let mut tio = None;
+    if let Some(c) = c
+        && !detached
+        && !already_attached
+        && let Some((fd, flags, ..)) = client
+        && fd != -1
+        && !flags.intersects(client_flag::CONTROL)
+    {
+        if server_client_check_nested_id(c) {
+            cmdq_error_id!(
+                item,
+                "sessions should be nested with care, unset $TMUX to force"
+            );
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+        let Some(termios) = tcgetattr_fd(fd) else {
+            fatal("tcgetattr failed");
+        };
+        tio = Some(termios);
+    }
+
+    // Open the terminal if necessary.
+    if let Some(c) = c
+        && !detached
+        && !already_attached
+        && let Err(cause) = server_client_open_id(c)
+    {
+        cmdq_error_id!(item, "open terminal failed: {}", _b(&cause));
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
+
+    // Get default session size.
+    let (client_sx, client_sy) =
+        client.map_or((None, None), |(_, _, sx, sy, _)| (Some(sx), Some(sy)));
+    let mut dsx = match value(b'x').and_then(args_value::as_bytes) {
+        Some(tmp) => {
+            let Ok(dsx) = cmd_new_session_size(tmp, client_sx, 80) else {
+                // The cause of the error is not part of the text (the old text).
+                cmdq_error_id!(item, "width (null)");
+                return cmd_retval::CMD_RETURN_ERROR;
+            };
+            dsx
+        }
+        None => 80,
+    };
+    let mut dsy = match value(b'y').and_then(args_value::as_bytes) {
+        Some(tmp) => {
+            let Ok(dsy) = cmd_new_session_size(tmp, client_sy, 24) else {
+                cmdq_error_id!(item, "height (null)");
+                return cmd_retval::CMD_RETURN_ERROR;
+            };
+            dsy
+        }
+        None => 24,
+    };
+
+    // Find new session size.
+    let (mut sx, mut sy);
+    if !detached
+        && !is_control
+        && let Some((_, _, csx, csy, _)) = client
+    {
+        sx = csx;
+        sy = csy;
+        if sy > 0 && options_global_s_number("status") != 0 {
+            sy -= 1;
+        }
+    } else {
+        let default_size =
+            CString::new(options_global_s_string("default-size")).unwrap_or_default();
+        match sscanf_size(&default_size) {
+            None => {
+                sx = dsx;
+                sy = dsy;
+            }
+            Some([default_sx, default_sy]) => {
+                sx = default_sx;
+                sy = default_sy;
+                if args.has(b'x') {
+                    sx = dsx;
+                }
+                if args.has(b'y') {
+                    sy = dsy;
+                }
+            }
+        }
+    }
+    if sx == 0 {
+        sx = 1;
+    }
+    if sy == 0 {
+        sy = 1;
+    }
+
+    // Create the new session.
+    let mut oo = options_create_session();
+    if args.has(b'x') || args.has(b'y') {
+        if !args.has(b'x') {
+            dsx = sx;
+        }
+        if !args.has(b'y') {
+            dsy = sy;
+        }
+        oo.get_mut()
+            .set_string("default-size", false, format!("{dsx}x{dsy}").as_bytes());
+    }
+    let mut env = Environ::new();
+    if let Some(c) = c
+        && !args.has(b'E')
+    {
+        environ_update_global_id(c, &mut env);
+    }
+    for av in args.flag_values(b'e') {
+        env.put(av.as_string().to_bytes(), environ_flags::empty());
+    }
+    // The session owns the environment from now on.
+    let env = Box::into_raw(Box::new(env));
+    let s = session_create_id(
+        prefix.as_deref(),
+        sname.as_deref(),
+        &cwd,
+        env,
+        Some(oo),
+        tio,
+    );
+
+    // Spawn the initial window.
+    let mut spec = WindowSpec {
+        item,
+        s,
+        wl: None,
+        tc: if detached { None } else { c },
+        name: wname.as_deref().map(str::as_bytes),
+        argv: args.to_vector(),
+        environ: Environ::new(),
+        idx: -1,
+        cwd: value(b'c').map(args_value::as_string),
+        flags: spawn_flags::empty(),
+    };
+    if let Err(cause) = spawn_window_spec(&mut spec) {
+        session_destroy_id(s, false, "cmd_new_session_exec");
+        cmdq_error_id!(item, "create window failed: {}", cause);
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
+
+    // If a target session is given, this is to be part of a session group,
+    // so add it to the group and synchronize.
+    if let Some(group) = group {
+        let sg = match (sg, groupwith) {
+            (Some(sg), _) => sg,
+            (None, Some(groupwith)) => {
+                let name = with_state(|st| {
+                    st.sessions
+                        .with_any(groupwith, |s| Rc::<str>::from(&*s.name))
+                })
+                .unwrap_or_default();
+                session_group_new(&name);
+                session_group_add_id(&name, groupwith);
+                name
+            }
+            (None, None) => {
+                let name = Rc::<str>::from(&*String::from_utf8_lossy(group));
+                session_group_new(&name);
+                name
+            }
+        };
+        session_group_add_id(&sg, s);
+        session_group_synchronize_to(s);
+        if let Some(idx) = session_winlink_ids(s).next().and_then(winlink_idx) {
+            session_select_id(s, idx);
+        }
+    }
+    events_fire_session("session-created", s);
+
+    // Set the client to the new session. If a command client exists, it is
+    // taking this session and needs to get MSG_READY and stay around.
+    if !detached && let Some(c) = c {
+        if let Some(fflag) = value(b'f').and_then(args_value::as_c_str) {
+            server_client_set_flags_id(c, fflag);
+        }
+        if !already_attached {
+            server_client_send_ready_id(c);
+        } else {
+            client_save_last_session_id(c);
+        }
+        server_client_set_session_id(c, Some(s));
+        if !cmdq_get_flags_id(item).intersects(cmdq_state_flags::CMDQ_STATE_REPEAT) {
+            server_client_reset_key_table_id(c);
+        }
+    }
+
+    // Print if requested.
+    if args.has(b'P') {
+        let template = value(b'F')
+            .and_then(args_value::as_bytes)
+            .unwrap_or(NEW_SESSION_TEMPLATE);
+        let mut ft = FormatTree::new(
+            cmdq_get_client_id(item),
+            Some(item),
+            FORMAT_NONE,
+            format_flags::empty(),
+        );
+        ft.defaults(c, Some(s), session_curw(s), None);
+        cmdq_print_bytes_id(item, &ft.expand(template));
+    }
+
+    if !detached && let Some(c) = c {
+        with_state(|st| {
+            st.clients
+                .with_mut_any(c, |c| c.flags |= client_flag::ATTACHED)
+        });
+    }
+    if !args.has(b'd') {
+        cmdq_set_current_id(
+            item,
+            cmd_find_state::from_session(s, cmd_find_flags::empty()),
+        );
+    }
+
+    let fs = cmd_find_state::from_session(s, cmd_find_flags::empty());
+    cmdq_insert_hook_id(item, Some(&fs), format_args!("after-new-session"));
+
+    if CFG_FINISHED.load(atomic::Ordering::Acquire) {
+        cfg_show_causes_id(s);
+    }
+
+    cmd_retval::CMD_RETURN_NORMAL
 }

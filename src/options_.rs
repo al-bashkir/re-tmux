@@ -1273,6 +1273,33 @@ pub fn options_global_string(name: &str) -> Vec<u8> {
     unsafe { (*options_global()).string(name).to_vec() }
 }
 
+/// The bytes of a string option of the global session options (up to the first NUL). It stops the
+/// process, as `options_get_string_`, for a name that is not an option or not a string.
+pub fn options_global_s_string(name: &str) -> Vec<u8> {
+    // SAFETY: GLOBAL_S_OPTIONS is set once at the start of the process and read in the server
+    // thread only.
+    let oo = unsafe { GLOBAL_S_OPTIONS };
+    if oo.is_null() {
+        fatalx_!("the global session options are not set up");
+    }
+    // SAFETY: `oo` is the valid options tree, which lives as long as the process. The bytes are
+    // copied before any other code can change the option.
+    unsafe { (*oo).string(name).to_vec() }
+}
+
+/// A new set of options for a session: its parent is the global session options (adapter for the
+/// commands that make a session).
+pub fn options_create_session() -> OwnedOptions {
+    // SAFETY: GLOBAL_S_OPTIONS is set once at the start of the process and read in the server
+    // thread only, and it stays valid as long as the process.
+    let oo = unsafe { options_create(GLOBAL_S_OPTIONS) };
+    // SAFETY: `options_create` made the set, and nothing else owns it.
+    match unsafe { OwnedOptions::from_raw(oo) } {
+        Some(oo) => oo,
+        None => fatalx_!("options_create gave no options"),
+    }
+}
+
 /// The values of an array option of the global options, in order, each up to its first NUL. It
 /// stops the process, as `options_global_string`, for a name that is not an option.
 pub fn options_global_array(name: &str) -> Vec<Vec<u8>> {
