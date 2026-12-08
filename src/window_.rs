@@ -851,6 +851,17 @@ unsafe fn window_destroy(w: *mut window) {
     }
 }
 
+/// Can a pane that has exited be destroyed now? False if the pane is gone (adapter for the code
+/// that has an ID: the old function reads the pipe, the pty and the wait item of the pane).
+pub fn window_pane_destroy_ready_id(id: PaneId) -> bool {
+    let wp = pane_ptr_any(id);
+    if wp.is_null() {
+        return false;
+    }
+    // SAFETY: the table gave the pointer of a live or closed pane just now.
+    unsafe { window_pane_destroy_ready(wp) }
+}
+
 pub unsafe fn window_pane_destroy_ready(wp: *mut window_pane) -> bool {
     let mut n = 0;
     // SAFETY: the caller gives a live or closed pane. While `pipe_fd` is not -1 the pane has a
