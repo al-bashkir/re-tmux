@@ -187,6 +187,64 @@ pub unsafe fn spawn_window(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut 
     }
 }
 
+/// What a command gives to make a window.
+pub struct NewWindow<'a> {
+    pub item: CmdqItemId,
+    pub s: SessionId,
+    pub tc: Option<ClientId>,
+    /// The name of the window: checked, expanded and cleaned by the command.
+    pub name: Option<&'a [u8]>,
+    pub argv: Vec<&'a CStr>,
+    pub environ: Environ,
+    pub idx: i32,
+    pub cwd: Option<&'a CStr>,
+    pub flags: spawn_flags,
+}
+
+/// Make a window in a session (`spawn_window` for the commands that have IDs and Rust values).
+/// An error is the text that the user sees.
+pub fn spawn_new_window(spec: &mut NewWindow) -> Result<WinlinkId, String> {
+    let name = spec
+        .name
+        .map(|name| CString::new(until_nul(name)).unwrap_or_default());
+    // The context only reads the arguments (the pane copies them).
+    let mut argv: Vec<*mut u8> = spec
+        .argv
+        .iter()
+        .map(|arg| arg.as_ptr().cast_mut().cast())
+        .collect();
+    let mut sc = spawn_context {
+        item: cmdq_item_ptr(spec.item),
+        s: session_ptr_any(spec.s),
+        wl: null_mut(),
+        tc: spec.tc.map_or(null_mut(), client_ptr_any),
+        wp0: null_mut(),
+        lc: None,
+        name: name.as_ref().map_or(null(), |name| name.as_ptr().cast()),
+        argc: argv.len() as i32,
+        argv: if argv.is_empty() {
+            null_mut()
+        } else {
+            argv.as_mut_ptr()
+        },
+        environ: &raw mut spec.environ,
+        idx: spec.idx,
+        cwd: spec.cwd.map_or(null(), |cwd| cwd.as_ptr().cast()),
+        flags: spec.flags,
+    };
+    if sc.s.is_null() {
+        // The session is gone: C would use the pointer that it freed.
+        return Err(String::new());
+    }
+    // SAFETY: the context is valid: the session is the pointer of a session in its table (checked
+    // above), the item and the client are null or pointers of objects in their tables, and the
+    // name, the arguments, the environment and the directory live until this call ends.
+    unsafe {
+        let mut g = Spawn::read(&sc);
+        spawn_window_graph(&mut sc, &mut g)
+    }
+}
+
 /// The steps of `spawn_window` on IDs. An error is the text that the user sees.
 ///
 /// # Safety
