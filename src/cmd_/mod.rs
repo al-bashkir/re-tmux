@@ -14,7 +14,6 @@
 use std::rc::Rc;
 
 use crate::options_::*;
-use crate::xmalloc::xreallocarray_;
 use crate::*;
 
 pub mod cmd_attach_session;
@@ -427,21 +426,6 @@ pub unsafe fn cmd_log_argv_(argc: i32, argv: *mut *mut u8, args: std::fmt::Argum
     argv_log(&args.to_string(), &argv);
 }
 
-/// Add a copy of `arg` to a C vector (adapter for the callers that hold `argc` and `argv`).
-///
-/// # Safety
-///
-/// `argc` and `argv` are the count and the pointer of a vector from `cmd_append_argv` or
-/// `cmd_copy_argv` (or null and 0), and `arg` is a valid C string.
-pub unsafe fn cmd_append_argv(argc: *mut c_int, argv: *mut *mut *mut u8, arg: *const u8) {
-    // SAFETY: as the caller says.
-    unsafe {
-        *argv = xreallocarray_::<*mut u8>(*argv, (*argc) as usize + 1).as_ptr();
-        *(*argv).add((*argc) as usize) = xstrdup(arg).as_ptr();
-        *argc += 1;
-    }
-}
-
 /// Pack a C vector in `buf` of `len` bytes (adapter for the client).
 ///
 /// # Safety
@@ -522,7 +506,7 @@ pub unsafe fn cmd_copy_argv(argc: c_int, argv: *const *mut u8) -> *mut *mut u8 {
     new_argv
 }
 
-/// Free a C vector from `cmd_copy_argv`, `cmd_unpack_argv` or `cmd_append_argv`.
+/// Free a C vector from `cmd_copy_argv` or `cmd_unpack_argv`.
 ///
 /// # Safety
 ///

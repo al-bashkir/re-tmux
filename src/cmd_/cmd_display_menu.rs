@@ -714,54 +714,20 @@ fn cmd_display_menu_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     cmd_retval::CMD_RETURN_NORMAL
 }
 
-/// An argument vector of C strings that `cmd_append_argv` and `args_to_vector` make. They are
-/// freed with it.
-struct RawArgv {
-    argc: i32,
-    argv: *mut *mut u8,
-}
-
-impl Drop for RawArgv {
-    fn drop(&mut self) {
-        // SAFETY: the vector is empty, or it was made by `cmd_append_argv` or `args_to_vector`,
-        // and nothing else frees it.
-        unsafe { cmd_free_argv(self.argc, self.argv) };
-    }
-}
-
 /// What a new popup runs.
 struct PopupLaunch {
     env: Option<Environ>,
     shellcmd: Option<CString>,
-    argv: RawArgv,
+    argv: Vec<CString>,
     cwd: CString,
 }
 
 /// The last value of the flag as a number of cells or a percentage of `max`, or the text of the
 /// error (the text that tmux 3.8 gives).
 fn size_flag(args: &args, flag: u8, max: u32) -> Result<u32, Vec<u8>> {
-    let mut cause: *mut u8 = null_mut();
-    // SAFETY: `args` is a valid arguments value that the function only reads, and `cause` is a
-    // valid out pointer.
-    let n = unsafe {
-        args_percentage(
-            std::ptr::from_ref(args).cast_mut(),
-            flag,
-            1,
-            i64::from(max),
-            i64::from(max),
-            &raw mut cause,
-        )
-    };
-    if cause.is_null() {
-        return Ok(n as u32);
-    }
-    // SAFETY: `args_percentage` gives a C string that this function frees.
-    unsafe {
-        let text = CStr::from_ptr(cause.cast()).to_bytes().to_vec();
-        free_(cause);
-        Err(text)
-    }
+    args.percentage(flag, 1, i64::from(max), i64::from(max))
+        .map(|n| n as u32)
+        .map_err(|cause| cause.to_bytes().to_vec())
 }
 
 fn cmd_display_popup_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
@@ -841,13 +807,9 @@ fn cmd_display_popup_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             None => server_client_get_cwd_id(Some(tc), Some(sid)),
         };
 
-        let mut argv = RawArgv {
-            argc: 0,
-            argv: null_mut(),
-        };
+        let mut argv = Vec::new();
         // SAFETY: `s` is the pointer of the target session, which the table holds; the options
-        // give C strings that live until the options change, and they are copied here. The
-        // vector is the empty one above, and `args` is only read.
+        // give C strings that live until the options change, and they are copied here.
         let shellcmd = unsafe {
             let oo = (*s).options_ptr();
             let mut shellcmd = match count {
@@ -863,9 +825,9 @@ fn cmd_display_popup_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
                 if !checkshell_(shell) {
                     shell = _PATH_BSHELL;
                 }
-                cmd_append_argv(&raw mut argv.argc, &raw mut argv.argv, shell);
+                argv.push(CStr::from_ptr(shell.cast()).to_owned());
             } else {
-                args_to_vector(args, &raw mut argv.argc, &raw mut argv.argv);
+                argv.extend(args.to_vector().into_iter().map(CStr::to_owned));
             }
             (!shellcmd.is_null()).then(|| CStr::from_ptr(shellcmd.cast()).to_owned())
         };
@@ -935,9 +897,15 @@ fn cmd_display_popup_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         return cmd_retval::CMD_RETURN_ERROR;
     };
 
+    // The pointers of the C strings of `launch.argv`, for the call (the function copies them).
+    let mut argv: Vec<*mut u8> = launch
+        .argv
+        .iter()
+        .map(|arg| arg.as_ptr().cast_mut().cast())
+        .collect();
     // SAFETY: the pointers are the ones of the item, the client and the session that the tables
     // hold, and the strings of `launch`, `title` and the arguments, which live for the call; the
-    // function copies them. The vector of `launch` has `argc` C strings.
+    // function copies them. `argv` has `argv.len()` pointers of C strings.
     let failed = unsafe {
         popup_display(
             flags.unwrap_or_else(popup_flag::empty),
@@ -952,8 +920,8 @@ fn cmd_display_popup_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
                 .shellcmd
                 .as_ref()
                 .map_or(null(), |command| command.as_ptr().cast()),
-            launch.argv.argc,
-            launch.argv.argv,
+            argv.len() as i32,
+            argv.as_mut_ptr(),
             launch.cwd.as_ptr().cast(),
             title.as_ptr().cast(),
             tc_ptr,

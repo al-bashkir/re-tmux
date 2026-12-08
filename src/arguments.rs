@@ -505,18 +505,6 @@ pub unsafe fn args_free(args: *mut args) {
     drop(unsafe { Box::from_raw(args) });
 }
 
-pub unsafe fn args_to_vector(args: *const args, argc: *mut i32, argv: *mut *mut *mut u8) {
-    // SAFETY: the caller gives a valid `args` and valid `argc` and `argv` out pointers.
-    unsafe {
-        *argc = 0;
-        *argv = null_mut();
-
-        for s in (*args).to_vector() {
-            cmd_append_argv(argc, argv, s.as_ptr().cast());
-        }
-    }
-}
-
 pub unsafe fn args_from_vector(argc: i32, argv: *const *mut u8) -> Vec<args_value> {
     // SAFETY: the caller gives `argc` valid C strings in `argv`.
     unsafe {
@@ -1048,19 +1036,6 @@ pub unsafe fn args_strtonum_and_expand(
             cause,
         )
     }
-}
-
-/// Convert an argument to a number which may be a percentage.
-pub unsafe fn args_percentage(
-    args: *mut args,
-    flag: u8,
-    minval: i64,
-    maxval: i64,
-    curval: i64,
-    cause: *mut *mut u8,
-) -> i64 {
-    // SAFETY: the caller gives a valid `args` and a valid `cause` out pointer.
-    unsafe { args_result((*args).percentage(flag, minval, maxval, curval), cause) }
 }
 
 /// Convert a string to a number which may be a percentage.
