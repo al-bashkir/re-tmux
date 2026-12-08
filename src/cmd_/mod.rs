@@ -889,25 +889,6 @@ pub fn mouse_pane_in(wl: WinlinkId, m: &mouse_event) -> Option<Option<PaneId>> {
     Some(wp)
 }
 
-/// `mouse_window` for pointers (adapter for the callers that hold the session and the winlink):
-/// the session is in `sp` (when it is not null) also when there is no winlink.
-///
-/// # Safety
-///
-/// `m` is a valid mouse event, and `sp` is valid for a write or null.
-pub unsafe fn cmd_mouse_window(
-    m: *mut mouse_event,
-    sp: *mut *mut session,
-) -> Option<NonNull<winlink>> {
-    // SAFETY: as the caller says.
-    let (s, wl) = mouse_window(unsafe { &*m })?;
-    if !sp.is_null() {
-        // SAFETY: as the caller says.
-        unsafe { *sp = session_ptr(s) };
-    }
-    wl.and_then(|wl| NonNull::new(winlink_ptr(wl)))
-}
-
 /// `mouse_pane` for pointers (adapter for the callers that hold the session, the winlink and the
 /// pane): the session is in `sp` and the winlink in `wlp` (when they are not null); the session
 /// also when the pane is not found.

@@ -1089,19 +1089,12 @@ impl cmd_find_state {
 
     /// Find the window that a mouse event is on (the current window of the session if the event
     /// is not on a window).
-    ///
-    /// # Safety
-    /// `m` points to a valid mouse event.
-    unsafe fn take_mouse_window(&mut self, m: *mut mouse_event) {
-        let mut s = self.s_ptr();
-        // SAFETY: the event is valid. The session is null or live.
-        let wl: *mut winlink = unsafe { transmute_ptr(cmd_mouse_window(m, &raw mut s)) };
-        // SAFETY: the pointers are null or live objects of the mouse event.
-        let (s, wl) = unsafe {
-            self.set_s_ptr(s);
-            (self.s, (!wl.is_null()).then(|| winlink_id_of(wl)))
-        };
-        self.take_session_current(s, wl);
+    fn take_mouse_window(&mut self, m: &mouse_event) {
+        let wl = mouse_window(m).and_then(|(s, wl)| {
+            self.s = Some(s);
+            wl
+        });
+        self.take_session_current(self.s, wl);
     }
 
     /// Find the target of a command (`cmd_find_target`): the state takes the session, winlink,
@@ -1226,11 +1219,11 @@ impl cmd_find_state {
                             self.w = self.wl.and_then(winlink_window);
                         } else {
                             // FALLTHROUGH; copied from below
-                            self.take_mouse_window(m);
+                            self.take_mouse_window(&*m);
                         }
                     }
                     cmd_find_type::CMD_FIND_WINDOW | cmd_find_type::CMD_FIND_SESSION => {
-                        self.take_mouse_window(m);
+                        self.take_mouse_window(&*m);
                     }
                 }
                 if self.wp.is_none() {
