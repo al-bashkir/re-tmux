@@ -35,11 +35,8 @@ fn cmd_find_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let Some(wp) = target.wp.map(pane_ptr).filter(|wp| !wp.is_null()) else {
         return cmd_retval::CMD_RETURN_NORMAL;
     };
-    // The text of the match string, as `_s` of the old code printed it.
-    let s = _b(args.string(0).map_or(&[][..], CStr::to_bytes))
-        .to_string()
-        .into_bytes();
-    let s = &s[..];
+    // The match string goes into the filter with its bytes as they are.
+    let s = args.string(0).map_or(&[][..], CStr::to_bytes);
 
     let mut c = args.has(b'C');
     let mut n = args.has(b'N');
