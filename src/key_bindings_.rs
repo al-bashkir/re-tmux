@@ -13,6 +13,8 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+use std::rc::Rc;
+
 use crate::*;
 
 macro_rules! DEFAULT_SESSION_MENU {
@@ -473,19 +475,13 @@ fn key_table_name_ptr(table: KeyTableId) -> *const u8 {
 
 /// Bind a key in a table. The table is made if it does not exist. With no command list, the
 /// binding of the key (if there is one) only gets the note and the repeat flag.
-///
-/// # Safety
-/// `name` points to a NUL-terminated string. `note` is null or a NUL-terminated string. `cmdlist`
-/// is null or a valid command list, and the binding takes one reference of it.
-pub unsafe fn key_bindings_add(
-    name: *const u8,
+pub fn key_bindings_bind(
+    name: &[u8],
     key: key_code,
-    note: *const u8,
+    note: Option<&[u8]>,
     repeat: bool,
-    cmdlist: *mut cmd_list,
+    cmdlist: Option<Rc<cmd_list>>,
 ) {
-    // SAFETY: the caller gives a C string.
-    let name = unsafe { CStr::from_ptr(name.cast()) }.to_bytes();
     // A table that is not there is made, so there is a table.
     let Some(table) = key_tables_get(name, true) else {
         return;
@@ -493,14 +489,14 @@ pub unsafe fn key_bindings_add(
     let key = key & !KEYC_MASK_FLAGS;
 
     let bd = key_bindings_get(table, key);
-    if cmdlist.is_null() {
+    let Some(cmdlist) = cmdlist else {
         if !bd.is_null() {
             // SAFETY: `bd` is in the table, so it is valid until it is removed, and nothing here
-            // removes it. Its note is null or from `xstrdup`. The caller gives a valid note.
+            // removes it. Its note is null or from `xstrdup`.
             unsafe {
-                if !note.is_null() {
+                if let Some(note) = note {
                     free_((*bd).note);
-                    (*bd).note = xstrdup(note).as_ptr();
+                    (*bd).note = xstrdup_bytes(note).as_ptr();
                 }
                 if repeat {
                     (*bd).flags |= KEY_BINDING_REPEAT;
@@ -508,28 +504,23 @@ pub unsafe fn key_bindings_add(
             }
         }
         return;
-    }
+    };
     if let Some(old) = key_bindings_take(table, key) {
         // SAFETY: a binding in a table owns its command list and its note.
         unsafe { key_bindings_free(*old) };
     }
 
+    let s = cmdlist.print(0);
     let bd = Box::new(key_binding {
         key,
-        cmdlist,
-        note: if note.is_null() {
-            null_mut()
-        } else {
-            // SAFETY: the caller gives a valid note.
-            unsafe { xstrdup(note).as_ptr() }
-        },
+        // The binding owns a reference of the list.
+        cmdlist: cmd_list_to_raw(&cmdlist),
+        note: note.map_or(null_mut(), |note| xstrdup_bytes(note).as_ptr()),
         tablename: key_table_name_ptr(table),
         flags: if repeat { KEY_BINDING_REPEAT } else { 0 },
     });
     key_bindings_put(table, false, bd);
 
-    // SAFETY: the caller gives a valid command list.
-    let s = unsafe { (*cmdlist).print(0) };
     log_debug!(
         "{}: {:#x} {} = {}",
         "key_bindings_add",
@@ -539,14 +530,35 @@ pub unsafe fn key_bindings_add(
     );
 }
 
-/// Remove a binding. A table with no binding and no default binding is taken out of the index
-/// and its reference is given up (a client that uses it keeps it).
+/// Bind a key in a table (adapter for old code that holds a raw list and C strings; see
+/// `key_bindings_bind`).
 ///
 /// # Safety
-/// `name` points to a NUL-terminated string.
-pub unsafe fn key_bindings_remove(name: *const u8, key: key_code) {
-    // SAFETY: the caller gives a C string.
-    let name = unsafe { CStr::from_ptr(name.cast()) }.to_bytes();
+/// `name` points to a NUL-terminated string. `note` is null or a NUL-terminated string. `cmdlist`
+/// is null or a list from `cmd_list_to_raw` that is live, and the binding takes one reference of
+/// it.
+pub unsafe fn key_bindings_add(
+    name: *const u8,
+    key: key_code,
+    note: *const u8,
+    repeat: bool,
+    cmdlist: *mut cmd_list,
+) {
+    // SAFETY: the caller gives C strings, and a list that is live with one reference to give.
+    unsafe {
+        key_bindings_bind(
+            CStr::from_ptr(name.cast()).to_bytes(),
+            key,
+            cstr_bytes(note),
+            repeat,
+            (!cmdlist.is_null()).then(|| Rc::from_raw(cmdlist.cast_const())),
+        );
+    }
+}
+
+/// Remove a binding. A table with no binding and no default binding is taken out of the index
+/// and its reference is given up (a client that uses it keeps it).
+pub fn key_bindings_unbind(name: &[u8], key: key_code) {
     let Some(table) = key_tables_get(name, false) else {
         return;
     };
@@ -571,6 +583,15 @@ pub unsafe fn key_bindings_remove(name: *const u8, key: key_code) {
         // command lists and notes.
         unsafe { key_tables_unref(table) };
     }
+}
+
+/// Remove a binding (adapter for old code that has a C string; see `key_bindings_unbind`).
+///
+/// # Safety
+/// `name` points to a NUL-terminated string.
+pub unsafe fn key_bindings_remove(name: *const u8, key: key_code) {
+    // SAFETY: the caller gives a C string.
+    key_bindings_unbind(unsafe { CStr::from_ptr(name.cast()) }.to_bytes(), key);
 }
 
 /// Set a binding back to its default, or remove it if it has none.
@@ -614,12 +635,7 @@ pub unsafe fn key_bindings_reset(name: *const u8, key: key_code) {
 
 /// Remove a table and all its bindings: it leaves the index, the clients that use it go to the
 /// default table, and the reference of the index is given up.
-///
-/// # Safety
-/// `name` points to a NUL-terminated string.
-pub unsafe fn key_bindings_remove_table(name: *const u8) {
-    // SAFETY: the caller gives a C string.
-    let name = unsafe { CStr::from_ptr(name.cast()) }.to_bytes();
+pub fn key_bindings_unbind_table(name: &[u8]) {
     let Some(table) = key_tables_get(name, false) else {
         return;
     };
@@ -636,6 +652,17 @@ pub unsafe fn key_bindings_remove_table(name: *const u8) {
     // SAFETY: the reference is the one of the index, and the bindings of a table own their command
     // lists and notes.
     unsafe { key_tables_unref(table) };
+}
+
+/// Remove a table and all its bindings (adapter for the tests that have a C string; see
+/// `key_bindings_unbind_table`).
+///
+/// # Safety
+/// `name` points to a NUL-terminated string.
+#[cfg(test)]
+pub unsafe fn key_bindings_remove_table(name: *const u8) {
+    // SAFETY: the caller gives a C string.
+    key_bindings_unbind_table(unsafe { CStr::from_ptr(name.cast()) }.to_bytes());
 }
 
 /// The command callback that makes the default bindings from the bindings of the start.
