@@ -724,7 +724,9 @@ pub unsafe fn control_error(item: *mut cmdq_item, data: *mut c_void) -> cmd_retv
         let error = data as *mut u8;
 
         cmdq_guard(item, c!("begin"), true);
-        control_write!(c, "parse error: {}", _s(error));
+        let mut text = b"parse error: ".to_vec();
+        text.extend_from_slice(CStr::from_ptr(error.cast()).to_bytes());
+        control_write_bytes(c, &text);
         cmdq_guard(item, c!("error"), true);
 
         free_(error);
@@ -778,7 +780,7 @@ pub unsafe extern "C-unwind" fn control_read_callback(_bufev: *mut bufferevent, 
 
             let state =
                 cmdq_new_state(null_mut(), null_mut(), cmdq_state_flags::CMDQ_STATE_CONTROL);
-            match cmd_parse_from_string(&cstr_to_str(line), None) {
+            match cmd_parse_from_bytes(CStr::from_ptr(line.cast()).to_bytes(), None) {
                 Err(err) => {
                     cmdq_append(c, cmdq_get_callback!(control_error, err).as_ptr());
                 }
