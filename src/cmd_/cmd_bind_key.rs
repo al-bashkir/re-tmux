@@ -74,14 +74,14 @@ unsafe fn cmd_bind_key_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval
         }
 
         let pr = if count == 2 {
-            cmd_parse_from_string(&cstr_to_str(args_string(args, 1)), None)
+            cmd_parse_from_bytes(cstr_bytes(args_string(args, 1)).unwrap_or_default(), None)
         } else {
             cmd_parse_from_arguments(args_values(args).add(1), count - 1, None)
         };
 
         match pr {
             Err(error) => {
-                cmdq_error!(item, "{}", _s(error));
+                cmdq_error_bytes(item, CStr::from_ptr(error.cast()).to_bytes());
                 free_(error);
                 cmd_retval::CMD_RETURN_ERROR
             }
