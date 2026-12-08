@@ -352,6 +352,19 @@ pub unsafe fn environ_update(oo: *mut options, src: *mut Environ, dst: *mut Envi
     }
 }
 
+/// Update the environment of a session from the environment of a client, with the patterns of
+/// `update-environment` of the session (adapter for the commands that attach a client). A client
+/// or a session that is gone changes nothing.
+pub fn environ_update_session_id(c: ClientId, s: SessionId) {
+    let src = with_state(|st| st.clients.with_any(c, |c| c.environ));
+    let dst = with_state(|st| st.sessions.with_any(s, |s| (s.options_ptr(), s.environ)));
+    if let (Some(src), Some((oo, dst))) = (src, dst) {
+        // SAFETY: the options and the environment are the ones of a session in the table, and
+        // the environment is the one of a client in the table: two different environments.
+        unsafe { environ_update(oo, src, dst) };
+    }
+}
+
 /// Make the environment of this process the variables of `env`.
 ///
 /// # Safety

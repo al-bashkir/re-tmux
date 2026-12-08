@@ -404,7 +404,6 @@ pub fn cmdq_get_event_id(item: CmdqItemId) -> Option<key_event> {
 }
 
 /// The flags of the state of an item.
-#[expect(dead_code, reason = "no command uses it yet")]
 pub fn cmdq_get_flags_id(item: CmdqItemId) -> cmdq_state_flags {
     with_item(item, |item| item.state.flags).unwrap_or_else(cmdq_state_flags::empty)
 }

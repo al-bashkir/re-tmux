@@ -11,6 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![forbid(unsafe_code)]
+
 use crate::*;
 
 pub static CMD_DETACH_CLIENT_ENTRY: cmd_entry = cmd_entry {
@@ -27,7 +29,7 @@ pub static CMD_DETACH_CLIENT_ENTRY: cmd_entry = cmd_entry {
     ),
 
     flags: cmd_flag::CMD_READONLY.union(cmd_flag::CMD_CLIENT_TFLAG),
-    exec: CmdExec::Raw(cmd_detach_client_exec),
+    exec: CmdExec::Safe(cmd_detach_client_exec),
     target: cmd_entry_flag::zeroed(),
 };
 
@@ -39,75 +41,72 @@ pub static CMD_SUSPEND_CLIENT_ENTRY: cmd_entry = cmd_entry {
     usage: "[-t target-client]",
 
     flags: cmd_flag::CMD_CLIENT_TFLAG,
-    exec: CmdExec::Raw(cmd_detach_client_exec),
+    exec: CmdExec::Safe(cmd_detach_client_exec),
     source: cmd_entry_flag::zeroed(),
     target: cmd_entry_flag::zeroed(),
 };
 
-pub unsafe fn cmd_detach_client_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let source = cmdq_get_source(item);
-        let c = cmdq_get_client(item);
-        let tc = cmdq_get_target_client(item);
-        let cmd = args_get(args, b'E');
+fn cmd_detach_client_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let args = &self_.args;
+    let source = cmdq_get_source_id(item);
+    let c = cmdq_get_client_id(item);
+    let tc = cmdq_get_target_client_id(item);
+    let cmd = args.flag_values(b'E').last().and_then(args_value::as_c_str);
 
-        if std::ptr::eq(cmd_get_entry(self_), &CMD_SUSPEND_CLIENT_ENTRY) {
-            server_client_suspend(tc);
-            return cmd_retval::CMD_RETURN_NORMAL;
+    if std::ptr::eq(self_.entry, &CMD_SUSPEND_CLIENT_ENTRY) {
+        if let Some(tc) = tc {
+            server_client_suspend_id(tc);
         }
-
-        // A read-only client can only detach itself. (C reads the issuing client without a check
-        // for NULL.)
-        if !c.is_null()
-            && (*c).flags.intersects(client_flag::READONLY)
-            && (args_has(args, 's') || args_has(args, 'a') || c != tc)
-        {
-            cmdq_error!(item, "client is read-only");
-            return cmd_retval::CMD_RETURN_ERROR;
-        }
-
-        let msgtype = if args_has(args, 'P') {
-            msgtype::MSG_DETACHKILL
-        } else {
-            msgtype::MSG_DETACH
-        };
-
-        if args_has(args, 's') {
-            let s = (*source).s_ptr();
-            if s.is_null() {
-                return cmd_retval::CMD_RETURN_NORMAL;
-            }
-            for loop_ in all_clients().map(NonNull::as_ptr) {
-                if (*loop_).session == s {
-                    if !cmd.is_null() {
-                        server_client_exec(loop_, cmd);
-                    } else {
-                        server_client_detach(loop_, msgtype);
-                    }
-                }
-            }
-            return cmd_retval::CMD_RETURN_STOP;
-        }
-
-        if args_has(args, 'a') {
-            for loop_ in all_clients().map(NonNull::as_ptr) {
-                if !(*loop_).session.is_null() && loop_ != tc {
-                    if !cmd.is_null() {
-                        server_client_exec(loop_, cmd);
-                    } else {
-                        server_client_detach(loop_, msgtype);
-                    }
-                }
-            }
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-
-        if !cmd.is_null() {
-            server_client_exec(tc, cmd);
-        } else {
-            server_client_detach(tc, msgtype);
-        }
-        cmd_retval::CMD_RETURN_STOP
+        return cmd_retval::CMD_RETURN_NORMAL;
     }
+
+    // A read-only client can only detach itself. (C reads the issuing client without a check
+    // for NULL.)
+    if let Some(c) = c
+        && client_flags_and_session(c)
+            .is_some_and(|(flags, _)| flags.intersects(client_flag::READONLY))
+        && (args.has(b's') || args.has(b'a') || Some(c) != tc)
+    {
+        cmdq_error_id!(item, "client is read-only");
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
+
+    let msgtype = if args.has(b'P') {
+        msgtype::MSG_DETACHKILL
+    } else {
+        msgtype::MSG_DETACH
+    };
+    let detach = |client| match cmd {
+        Some(cmd) => server_client_exec_id(client, cmd),
+        None => server_client_detach_id(client, msgtype),
+    };
+
+    if args.has(b's') {
+        let Some(s) = source.s else {
+            return cmd_retval::CMD_RETURN_NORMAL;
+        };
+        for loop_ in all_client_ids() {
+            if with_state(|st| st.clients.with_any(loop_, client_session_id)).flatten() == Some(s) {
+                detach(loop_);
+            }
+        }
+        return cmd_retval::CMD_RETURN_STOP;
+    }
+
+    if args.has(b'a') {
+        for loop_ in all_client_ids() {
+            let has_session = with_state(|st| st.clients.with_any(loop_, client_session_id))
+                .flatten()
+                .is_some();
+            if has_session && Some(loop_) != tc {
+                detach(loop_);
+            }
+        }
+        return cmd_retval::CMD_RETURN_NORMAL;
+    }
+
+    if let Some(tc) = tc {
+        detach(tc);
+    }
+    cmd_retval::CMD_RETURN_STOP
 }

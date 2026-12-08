@@ -1223,6 +1223,17 @@ pub unsafe fn client_save_last_session(c: *mut client) {
     }
 }
 
+/// Make the last session of a client its current session, for a client in the table (the writer of
+/// `last_session`, for code that has the ID).
+pub fn client_save_last_session_id(c: ClientId) {
+    with_state(|st| {
+        st.clients.with_mut_any(c, |c| {
+            c.last_session = c.session;
+            c.last_session_id = c.session_id;
+        })
+    });
+}
+
 /// Clear the last session of a client (the writer of `last_session`).
 ///
 /// # Safety

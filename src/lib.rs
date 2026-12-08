@@ -167,7 +167,6 @@ use crate::{
     cfg_::*,
     client_::*,
     cmd_::{
-        cmd_attach_session::cmd_attach_session,
         cmd_find::*,
         cmd_log_argv,
         cmd_queue::*,

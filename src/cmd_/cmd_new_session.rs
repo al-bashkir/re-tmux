@@ -11,6 +11,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+use super::cmd_attach_session::cmd_attach_session;
 use crate::libc::{sscanf, tcgetattr};
 use crate::options_::*;
 use crate::*;
@@ -133,15 +134,17 @@ unsafe fn cmd_new_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_ret
                     (*target).s_ptr()
                 };
                 if !as_.is_null() {
+                    let cflag = args_get(args, b'c');
+                    let fflag = args_get(args, b'f');
                     retval = cmd_attach_session(
-                        item,
+                        cmdq_item_id_of(item),
                         Some((*as_).name.as_bytes()),
                         args_has(args, 'D'),
                         args_has(args, 'X'),
                         false,
-                        args_get(args, b'c'),
+                        (!cflag.is_null()).then(|| CStr::from_ptr(cflag.cast())),
                         args_has(args, 'E'),
-                        args_get(args, b'f'),
+                        (!fflag.is_null()).then(|| CStr::from_ptr(fflag.cast())),
                     );
                     free_(wname);
                     return retval;

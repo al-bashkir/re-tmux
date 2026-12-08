@@ -356,6 +356,124 @@ pub fn server_client_remove_pane_id(wp: PaneId) {
     }
 }
 
+/// True if the client is inside this server: the environment has `$TMUX` and a pane has the
+/// terminal of the client (adapter for the client code). A client that is gone is not nested.
+pub fn server_client_check_nested_id(c: ClientId) -> bool {
+    let c = client_ptr_any(c);
+    // SAFETY: the table gave the pointer of a client just now. The function only reads the client
+    // and the panes.
+    !c.is_null() && unsafe { server_client_check_nested(c) }
+}
+
+/// Open the terminal of a client if it needs one (adapter for the client code). The error is the
+/// text of the cause. A client that is gone opens nothing.
+pub fn server_client_open_id(c: ClientId) -> Result<(), Vec<u8>> {
+    let c = client_ptr_any(c);
+    if c.is_null() {
+        return Ok(());
+    }
+    let mut cause: *mut u8 = null_mut();
+    // SAFETY: the table gave the pointer of a client just now, and `cause` is a place for the text.
+    let result = unsafe { server_client_open(c, &raw mut cause) };
+    if result == 0 {
+        return Ok(());
+    }
+    let text = if cause.is_null() {
+        b"(null)".to_vec()
+    } else {
+        // SAFETY: a cause that is set is a C string that came from `xstrdup` or `format_nul`, and
+        // nothing uses it after this block.
+        unsafe {
+            let text = CStr::from_ptr(cause.cast()).to_bytes().to_vec();
+            free_(cause);
+            text
+        }
+    };
+    Err(text)
+}
+
+/// Set the flags of a client from a list in a C string (adapter for the client code).
+pub fn server_client_set_flags_id(c: ClientId, flags: &CStr) {
+    let c = client_ptr_any(c);
+    if !c.is_null() {
+        // SAFETY: the table gave the pointer of a client just now, and `flags` is a C string.
+        unsafe { server_client_set_flags(c, flags.as_ptr().cast()) };
+    }
+}
+
+/// Give a client the key table that its session sets, or the root table (adapter for the client
+/// code).
+pub fn server_client_reset_key_table_id(c: ClientId) {
+    let c = client_ptr_any(c);
+    if !c.is_null() {
+        // SAFETY: the table gave the pointer of a client just now.
+        unsafe { server_client_set_key_table(c, null()) };
+    }
+}
+
+/// Detach a client (adapter for the client code).
+pub fn server_client_detach_id(c: ClientId, msgtype: msgtype) {
+    let c = client_ptr_any(c);
+    if !c.is_null() {
+        // SAFETY: the table gave the pointer of a client just now.
+        unsafe { server_client_detach(c, msgtype) };
+    }
+}
+
+/// Suspend a client (adapter for the client code).
+pub fn server_client_suspend_id(c: ClientId) {
+    let c = client_ptr_any(c);
+    if !c.is_null() {
+        // SAFETY: the table gave the pointer of a client just now.
+        unsafe { server_client_suspend(c) };
+    }
+}
+
+/// Tell a client to run a shell command in its place (adapter for the client code).
+pub fn server_client_exec_id(c: ClientId, cmd: &CStr) {
+    let c = client_ptr_any(c);
+    if !c.is_null() {
+        // SAFETY: the table gave the pointer of a client just now, and `cmd` is a C string.
+        unsafe { server_client_exec(c, cmd.as_ptr().cast()) };
+    }
+}
+
+/// Tell a client that it is ready, if it is not a control client (adapter for the client code).
+pub fn server_client_send_ready_id(c: ClientId) {
+    let c = client_ptr_any(c);
+    if c.is_null() {
+        return;
+    }
+    // SAFETY: the table gave the pointer of a client just now. The peer of a client that is not
+    // lost is valid.
+    unsafe {
+        if !(*c).flags.intersects(client_flag::CONTROL) {
+            proc_send((*c).peer, msgtype::MSG_READY, -1, null(), 0);
+        }
+    }
+}
+
+/// True if the process at the other end of a client belongs to another user than the server
+/// (adapter for the client code). A client that is gone is not another user.
+pub fn server_client_is_other_user_id(c: ClientId) -> bool {
+    let c = client_ptr_any(c);
+    if c.is_null() {
+        return false;
+    }
+    // SAFETY: the table gave the pointer of a client just now. The peer of a client that is not
+    // lost is valid. `getuid` has no precondition.
+    unsafe { proc_get_peer_uid((*c).peer) != libc::getuid() }
+}
+
+/// Show the config errors in the first client (adapter for the config code).
+pub fn cfg_show_causes_id(s: SessionId) {
+    let s = session_ptr(s);
+    if !s.is_null() {
+        // SAFETY: the table gave the pointer of a live session just now.
+        unsafe { cfg_show_causes(s) };
+    }
+}
+
 /// Kill a pane. The last pane of a window kills the window.
 pub fn server_kill_pane_id(wp: PaneId) {
     let Some((w, flags)) = with_state(|st| st.panes.with_any(wp, |p| (p.window_id, p.flags)))
@@ -820,7 +938,7 @@ pub fn server_destroy_session_id(s: SessionId) {
 }
 
 /// Set the session of a client (adapter for the client code).
-fn server_client_set_session_id(c: ClientId, s: Option<SessionId>) {
+pub fn server_client_set_session_id(c: ClientId, s: Option<SessionId>) {
     let c = client_ptr_any(c);
     let s = s.map_or(null_mut(), session_ptr);
     if !c.is_null() {
