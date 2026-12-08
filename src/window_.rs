@@ -3386,9 +3386,9 @@ pub unsafe fn window_pane_set_prompt<T: 'static>(
 
         let mut pd = prompt_create_data::new();
         prompt_set_options(&mut pd, s);
-        pd.fs = fs;
-        pd.prompt = msg;
-        pd.input = input;
+        pd.fs = (!fs.is_null()).then(|| *fs);
+        pd.prompt = cstr_bytes(msg).unwrap_or_default().to_vec();
+        pd.input = cstr_bytes(input).unwrap_or_default().to_vec();
         pd.type_ = prompt_type;
         pd.flags = flags;
         pd.handler = Some(RawPromptHandler::wrap(inputcb, freecb, data));
@@ -3396,7 +3396,7 @@ pub unsafe fn window_pane_set_prompt<T: 'static>(
         window_pane_store_prompt(wp, Some(id));
         (*wp).flags |= window_pane_flags::PANE_REDRAW;
 
-        prompt_incremental_start(id, c);
+        prompt_incremental_start(id, prompt_client(c));
         window_fire_pane_prompt("pane-prompt-opened", pane_id_of(wp), prompt_type);
     }
 }
@@ -3447,7 +3447,11 @@ pub unsafe fn window_pane_update_prompt(wp: *mut window_pane, msg: *const u8, in
     // `prompt_id` is none or the ID of the prompt of the pane (see `window_pane_clear_prompt`).
     unsafe {
         if let Some(id) = (*wp).prompt_id {
-            prompt_update(id, msg, input);
+            prompt_update(
+                id,
+                cstr_bytes(msg).unwrap_or_default(),
+                cstr_bytes(input).unwrap_or_default(),
+            );
             (*wp).flags |= window_pane_flags::PANE_REDRAW;
         }
     }
@@ -3513,7 +3517,7 @@ pub unsafe fn window_pane_prompt_key(
         let result = if KEYC_IS_MOUSE(key) {
             window_pane_prompt_mouse(wp, c, prompt, m, &mut redraw)
         } else {
-            prompt_key(prompt, c, key, &mut redraw)
+            prompt_key(prompt, prompt_client(c), key, &mut redraw)
         };
 
         let wp = window_pane_find_by_id(wp_id);

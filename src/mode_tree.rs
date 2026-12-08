@@ -1289,8 +1289,8 @@ pub unsafe fn mode_tree_set_prompt<T: 'static>(
 
         let mut pd = prompt_create_data::new();
         prompt_set_options(&mut pd, s);
-        pd.prompt = prompt;
-        pd.input = input;
+        pd.prompt = cstr_bytes(prompt).unwrap_or_default().to_vec();
+        pd.input = cstr_bytes(input).unwrap_or_default().to_vec();
         pd.type_ = type_;
         pd.flags = flags | prompt_flags::PROMPT_ISMODE;
         pd.handler = Some(RawPromptHandler::wrap(
@@ -1779,7 +1779,7 @@ pub unsafe fn mode_tree_key(
             let result = if KEYC_IS_MOUSE(*key) {
                 mode_tree_prompt_mouse(mtd, m, &mut redraw)
             } else {
-                prompt_key(prompt, c, *key, &mut redraw)
+                prompt_key(prompt, prompt_client(c), *key, &mut redraw)
             };
 
             // Only an explicit close or the prompt marking itself closed ends it; cursor

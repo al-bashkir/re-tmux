@@ -711,9 +711,9 @@ pub unsafe fn status_prompt_set<T: 'static>(
 
         let mut pd = prompt_create_data::new();
         prompt_set_options(&mut pd, (*c).session);
-        pd.fs = fs;
-        pd.prompt = msg;
-        pd.input = input;
+        pd.fs = (!fs.is_null()).then(|| *fs);
+        pd.prompt = cstr_bytes(msg).unwrap_or_default().to_vec();
+        pd.input = cstr_bytes(input).unwrap_or_default().to_vec();
         pd.type_ = prompt_type;
         pd.flags = flags;
         pd.handler = Some(RawPromptHandler::wrap(inputcb, freecb, data));
@@ -727,7 +727,7 @@ pub unsafe fn status_prompt_set<T: 'static>(
         }
         (*c).flags |= client_flag::REDRAWSTATUS;
 
-        prompt_incremental_start(id, c);
+        prompt_incremental_start(id, prompt_client(c));
 
         if flags.intersects(prompt_flags::PROMPT_SINGLE)
             && flags.intersects(prompt_flags::PROMPT_ACCEPT)
@@ -764,7 +764,11 @@ pub unsafe fn status_prompt_update(c: *mut client, msg: *const u8, input: *const
         let Some(id) = (*c).prompt_id else {
             return;
         };
-        prompt_update(id, msg, input);
+        prompt_update(
+            id,
+            cstr_bytes(msg).unwrap_or_default(),
+            cstr_bytes(input).unwrap_or_default(),
+        );
         (*c).flags |= client_flag::REDRAWSTATUS;
     }
 }
@@ -875,7 +879,7 @@ pub unsafe fn status_prompt_key(
             let (ax, aw) = status_message_area(c);
             prompt_mouse(id, (*m).x, ax, aw, &mut redraw)
         } else {
-            prompt_key(id, c, key, &mut redraw)
+            prompt_key(id, prompt_client(c), key, &mut redraw)
         };
         if redraw && (*c).prompt_id.is_some() {
             (*c).flags |= client_flag::REDRAWSTATUS;

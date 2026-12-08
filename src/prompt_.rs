@@ -20,7 +20,7 @@
 //! reference to the prompt over a callback and writes to it after a callback only if the prompt
 //! is still in the table (`prompt_is_open`).
 
-use std::ffi::{CStr, CString};
+use std::ffi::CString;
 use std::rc::Rc;
 
 use crate::options_::*;
@@ -127,27 +127,28 @@ mod code {
     pub const BRACKET_CTRL: u64 = '[' as u64 | KEYC_CTRL;
 }
 
-/// What to create a prompt from. The strings are C strings that only have to live until the call.
+/// What to create a prompt from. The strings end at their first NUL byte, as C strings do.
 pub struct prompt_create_data {
-    pub fs: *mut cmd_find_state,
-    pub prompt: *const u8,
-    pub input: *const u8,
+    /// The target of the prompt (none: no target).
+    pub fs: Option<cmd_find_state>,
+    pub prompt: Vec<u8>,
+    pub input: Vec<u8>,
     pub type_: prompt_type,
     pub flags: prompt_flags,
 
     pub style: grid_cell,
     pub command_style: grid_cell,
-    pub style_str: *const u8,
-    pub command_style_str: *const u8,
+    pub style_str: Vec<u8>,
+    pub command_style_str: Vec<u8>,
     pub cstyle: screen_cursor_style,
     pub command_cstyle: screen_cursor_style,
     pub ccolour: i32,
     pub command_ccolour: i32,
     pub cmode: mode_flag,
     pub command_cmode: mode_flag,
-    pub message_format: *const u8,
+    pub message_format: Vec<u8>,
     pub keys: modekey,
-    pub word_separators: *const u8,
+    pub word_separators: Vec<u8>,
 
     /// The owner of the prompt: it gets the input, and its drop is the free callback. None: the
     /// prompt closes at the first input.
@@ -157,24 +158,24 @@ pub struct prompt_create_data {
 impl prompt_create_data {
     pub fn new() -> Self {
         Self {
-            fs: null_mut(),
-            prompt: null(),
-            input: null(),
+            fs: None,
+            prompt: Vec::new(),
+            input: Vec::new(),
             type_: prompt_type::default(),
             flags: prompt_flags::empty(),
             style: GRID_DEFAULT_CELL,
             command_style: GRID_DEFAULT_CELL,
-            style_str: null(),
-            command_style_str: null(),
+            style_str: Vec::new(),
+            command_style_str: Vec::new(),
             cstyle: screen_cursor_style::SCREEN_CURSOR_DEFAULT,
             command_cstyle: screen_cursor_style::SCREEN_CURSOR_DEFAULT,
             ccolour: 0,
             command_ccolour: 0,
             cmode: mode_flag::empty(),
             command_cmode: mode_flag::empty(),
-            message_format: null(),
+            message_format: Vec::new(),
             keys: modekey::MODEKEY_EMACS,
-            word_separators: null(),
+            word_separators: Vec::new(),
             handler: None,
         }
     }
@@ -261,6 +262,7 @@ pub struct prompt_draw_data {
     pub prompt_line: u32,
 }
 
+#[derive(Clone)]
 pub struct prompt {
     id: PromptId,
     string: CString,
@@ -331,12 +333,9 @@ fn cstring(bytes: &[u8]) -> CString {
 
 /// A buffer item for a byte (not a character: a byte of 0x80 or more is not decoded).
 fn item(b: u8) -> utf8_data {
-    // SAFETY: utf8_set writes the whole item.
-    unsafe {
-        let mut ud: utf8_data = zeroed();
-        utf8_set(&mut ud, b);
-        ud
-    }
+    let mut ud = utf8_data::default();
+    utf8_set(&mut ud, b);
+    ud
 }
 
 /// The items of a string. A byte that does not start a UTF-8 character is an item of its own.
@@ -412,24 +411,21 @@ fn parse_paste(data: &[u8]) -> Vec<utf8_data> {
     let mut out = Vec::new();
     let mut i = 0;
     while i != data.len() {
-        // SAFETY: utf8_open and utf8_append only write to the item.
-        unsafe {
-            let mut ud: utf8_data = zeroed();
-            let mut more = utf8_open(&mut ud, data[i]);
-            if more == utf8_state::UTF8_MORE {
-                loop {
-                    i += 1;
-                    if i == data.len() || more != utf8_state::UTF8_MORE {
-                        break;
-                    }
-                    more = utf8_append(&mut ud, data[i]);
+        let mut ud = utf8_data::default();
+        let mut more = utf8_open(&mut ud, data[i]);
+        if more == utf8_state::UTF8_MORE {
+            loop {
+                i += 1;
+                if i == data.len() || more != utf8_state::UTF8_MORE {
+                    break;
                 }
-                if more == utf8_state::UTF8_DONE {
-                    out.push(ud);
-                    continue;
-                }
-                i = i.saturating_sub(ud.have as usize);
+                more = utf8_append(&mut ud, data[i]);
             }
+            if more == utf8_state::UTF8_DONE {
+                out.push(ud);
+                continue;
+            }
+            i = i.saturating_sub(ud.have as usize);
         }
         if data[i] <= 31 || data[i] >= 127 {
             break;
@@ -837,21 +833,10 @@ impl prompt {
         let ud = match &self.copied {
             Some(copied) => copied.clone(),
             None => {
-                // SAFETY: the data of a paste buffer is `size` bytes.
-                let data = unsafe {
-                    let pb = paste_get_top(null_mut());
-                    if pb.is_null() {
-                        return false;
-                    }
-                    let mut size = 0;
-                    let data = paste_buffer_data(pb, &raw mut size);
-                    if size == 0 {
-                        &[][..]
-                    } else {
-                        std::slice::from_raw_parts(data, size)
-                    }
+                let Some(data) = with_paste(|store| store.top().map(|pb| pb.data.clone())) else {
+                    return false;
                 };
-                parse_paste(data)
+                parse_paste(&data)
             }
         };
         let n = ud.len();
@@ -1226,143 +1211,129 @@ fn is_movement_key(key: key_code, flags: prompt_flags) -> bool {
 
 /// The values of the command-alias option.
 fn command_aliases() -> Vec<Vec<u8>> {
-    let mut aliases = Vec::new();
-    // SAFETY: the options are read in the server thread only.
-    unsafe {
-        let o = options_get_only(GLOBAL_OPTIONS, "command-alias");
-        if o.is_null() {
-            return aliases;
-        }
-        let mut a = options_array_first(o);
-        while !a.is_null() {
-            let value = (*options_array_item_value(a)).string_ptr();
-            aliases.push(CStr::from_ptr(value.cast()).to_bytes().to_vec());
-            a = options_array_next(a);
-        }
-    }
-    aliases
+    options_global_array("command-alias")
 }
 
-/// Set prompt options from session options.
+/// The options that a prompt of a session reads: its session options, or the global ones for no
+/// session (or a session that is gone from the table).
+fn prompt_options(s: Option<SessionId>) -> *mut options {
+    s.and_then(|s| with_state(|st| st.sessions.with_any(s, session::options_ptr)))
+        // SAFETY: GLOBAL_S_OPTIONS is set once at the start of the process and read in the server
+        // thread only.
+        .unwrap_or(unsafe { GLOBAL_S_OPTIONS })
+}
+
+/// Set prompt options from the options of a session (none: the global ones).
+pub fn prompt_set_options_id(pd: &mut prompt_create_data, s: Option<SessionId>) {
+    let oo = prompt_options(s);
+    // The cell that a style option gives.
+    let style_of = |name: *const u8| {
+        let mut gc = grid_cell::ZERO;
+        // SAFETY: `oo` is the valid options of a session, or the global ones; they live as long as
+        // their owner, and nothing frees them here. `gc` is a valid cell.
+        unsafe { style_apply(&raw mut gc, oo, name, null_mut()) };
+        gc
+    };
+
+    pd.style = style_of(c!("message-style"));
+    pd.command_style = style_of(c!("message-command-style"));
+    pd.ccolour = style_of(c!("prompt-cursor-colour")).fg;
+    pd.command_ccolour = style_of(c!("prompt-command-cursor-colour")).fg;
+
+    // SAFETY: `oo` is valid (see above).
+    let opts = unsafe { &*oo };
+    pd.style_str = until_nul(opts.string("message-style")).to_vec();
+    pd.command_style_str = until_nul(opts.string("message-command-style")).to_vec();
+    screen_set_cursor_style(
+        opts.number("prompt-cursor-style") as u32,
+        &mut pd.cstyle,
+        &mut pd.cmode,
+    );
+    screen_set_cursor_style(
+        opts.number("prompt-command-cursor-style") as u32,
+        &mut pd.command_cstyle,
+        &mut pd.command_cmode,
+    );
+    pd.message_format = until_nul(opts.string("message-format")).to_vec();
+    pd.keys =
+        modekey::try_from(opts.number("status-keys") as i32).unwrap_or(modekey::MODEKEY_EMACS);
+    pd.word_separators = until_nul(opts.string("word-separators")).to_vec();
+}
+
+/// Set prompt options from session options (adapter for the hosts that have the pointer of the
+/// session).
+///
+/// # Safety
+/// `s` is null or points to a live or closed session.
 pub unsafe fn prompt_set_options(pd: &mut prompt_create_data, s: *mut session) {
-    unsafe {
-        let oo = if s.is_null() {
-            GLOBAL_S_OPTIONS
-        } else {
-            (*s).options_ptr()
-        };
-
-        style_apply(&raw mut pd.style, oo, c!("message-style"), null_mut());
-        style_apply(
-            &raw mut pd.command_style,
-            oo,
-            c!("message-command-style"),
-            null_mut(),
-        );
-        pd.style_str = options_get_string_(oo, "message-style");
-        pd.command_style_str = options_get_string_(oo, "message-command-style");
-        let n = options_get_number_(oo, "prompt-cursor-style");
-        screen_set_cursor_style(n as u32, &mut pd.cstyle, &mut pd.cmode);
-        let n = options_get_number_(oo, "prompt-command-cursor-style");
-        screen_set_cursor_style(n as u32, &mut pd.command_cstyle, &mut pd.command_cmode);
-        let mut gc: grid_cell = zeroed();
-        style_apply(&raw mut gc, oo, c!("prompt-cursor-colour"), null_mut());
-        pd.ccolour = gc.fg;
-        style_apply(
-            &raw mut gc,
-            oo,
-            c!("prompt-command-cursor-colour"),
-            null_mut(),
-        );
-        pd.command_ccolour = gc.fg;
-        pd.message_format = options_get_string_(oo, "message-format");
-        pd.keys = modekey::try_from(options_get_number_(oo, "status-keys") as i32)
-            .unwrap_or(modekey::MODEKEY_EMACS);
-        pd.word_separators = options_get_string_(oo, "word-separators");
-    }
+    // SAFETY: the caller gives a valid session if it is not null.
+    prompt_set_options_id(pd, (!s.is_null()).then(|| unsafe { session_id_of(s) }));
 }
 
-/// The bytes of a C string, or nothing for NULL.
-unsafe fn cstr_bytes<'a>(s: *const u8) -> &'a [u8] {
-    unsafe {
-        if s.is_null() {
-            &[]
-        } else {
-            CStr::from_ptr(s.cast()).to_bytes()
-        }
+/// The format tree for a state: the defaults of its objects (none of them: the plain defaults).
+fn prompt_format_for(fs: Option<&cmd_find_state>) -> FormatTree {
+    let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
+    match fs {
+        Some(fs) => ft.defaults(None, fs.s, fs.wl, fs.wp),
+        None => ft.defaults(None, None, None, None),
     }
+    ft
 }
 
 /// Create prompt. The prompt is in the table until `prompt_free` removes it.
-pub unsafe fn prompt_create(pd: &prompt_create_data) -> PromptId {
-    unsafe {
-        let id = take_next_prompt_id();
-        let mut pr = Box::new(prompt {
-            id,
-            string: cstring(cstr_bytes(pd.prompt)),
-            buffer: Vec::new(),
-            state: cmd_find_state::default(),
-            last: None,
-            index: 0,
-            handler: pd.handler.clone(),
-            message_format: cstring(cstr_bytes(pd.message_format)),
-            keys: pd.keys,
-            word_separators: cstring(cstr_bytes(pd.word_separators)),
-            style: pd.style,
-            command_style: pd.command_style,
-            style_str: cstring(cstr_bytes(pd.style_str)),
-            command_style_str: cstring(cstr_bytes(pd.command_style_str)),
-            cstyle: pd.cstyle,
-            command_cstyle: pd.command_cstyle,
-            ccolour: pd.ccolour,
-            command_ccolour: pd.command_ccolour,
-            cmode: pd.cmode,
-            command_cmode: pd.command_cmode,
-            type_: pd.type_,
-            flags: pd.flags,
-            closed: false,
-            hindex: [0; PROMPT_NTYPES as usize],
-            copied: None,
-            complete_list: Vec::new(),
-            complete_display: None,
-        });
-
-        let ft = if !pd.fs.is_null() {
-            cmd_find_copy_state(&raw mut pr.state, pd.fs);
-            format_create_from_state(null_mut(), null_mut(), pd.fs)
-        } else {
-            cmd_find_clear_state(&raw mut pr.state, cmd_find_flags::empty());
-            format_create_defaults(null_mut(), null_mut(), null_mut(), null_mut(), null_mut())
-        };
-
-        let input = cstr_bytes(pd.input);
-        let tmp = if pd.flags.intersects(prompt_flags::PROMPT_NOFORMAT) {
-            input.to_vec()
-        } else {
-            expand_time(ft, input)
-        };
-        if pd.flags.intersects(prompt_flags::PROMPT_INCREMENTAL) {
-            pr.last = Some(cstring(&tmp));
-        } else {
-            pr.buffer = buffer_from(&tmp);
-        }
-        pr.index = pr.buffer.len();
-
-        format_free(ft);
-        with_state(|st| st.prompts.insert(id, pr, 0));
-        id
+pub fn prompt_create(pd: &prompt_create_data) -> PromptId {
+    let id = take_next_prompt_id();
+    let mut state = cmd_find_state::default();
+    match &pd.fs {
+        Some(fs) => state.copy_from(fs),
+        None => state = cmd_find_state::cleared(cmd_find_flags::empty()),
     }
-}
+    let mut pr = Box::new(prompt {
+        id,
+        string: cstring(&pd.prompt),
+        buffer: Vec::new(),
+        state,
+        last: None,
+        index: 0,
+        handler: pd.handler.clone(),
+        message_format: cstring(&pd.message_format),
+        keys: pd.keys,
+        word_separators: cstring(&pd.word_separators),
+        style: pd.style,
+        command_style: pd.command_style,
+        style_str: cstring(&pd.style_str),
+        command_style_str: cstring(&pd.command_style_str),
+        cstyle: pd.cstyle,
+        command_cstyle: pd.command_cstyle,
+        ccolour: pd.ccolour,
+        command_ccolour: pd.command_ccolour,
+        cmode: pd.cmode,
+        command_cmode: pd.command_cmode,
+        type_: pd.type_,
+        flags: pd.flags,
+        closed: false,
+        hindex: [0; PROMPT_NTYPES as usize],
+        copied: None,
+        complete_list: Vec::new(),
+        complete_display: None,
+    });
 
-/// Expand the format in a string that is not a C string, with the time.
-unsafe fn expand_time(ft: *mut format_tree, s: &[u8]) -> Vec<u8> {
-    unsafe {
-        let s = cstring(s);
-        let out = format_expand_time(ft, s.as_ptr().cast());
-        let bytes = CStr::from_ptr(out.cast()).to_bytes().to_vec();
-        free_(out);
-        bytes
+    let ft = prompt_format_for(pd.fs.as_ref());
+    let tmp = if pd.flags.intersects(prompt_flags::PROMPT_NOFORMAT) {
+        until_nul(&pd.input).to_vec()
+    } else {
+        ft.expand_time(&pd.input)
+    };
+    if pd.flags.intersects(prompt_flags::PROMPT_INCREMENTAL) {
+        pr.last = Some(cstring(&tmp));
+    } else {
+        pr.buffer = buffer_from(&tmp);
     }
+    pr.index = pr.buffer.len();
+
+    drop(ft);
+    with_state(|st| st.prompts.insert(id, pr, 0));
+    id
 }
 
 /// Free prompt: it leaves the table, and its free callback is called.
@@ -1382,10 +1353,20 @@ pub fn prompt_ptr(id: PromptId) -> *mut prompt {
     with_state(|st| st.prompts.find(id)).map_or(null_mut(), NonNull::as_ptr)
 }
 
+/// The ID of a client that a host holds as a pointer (adapter for the hosts that are not rewritten
+/// yet), none for null.
+///
+/// # Safety
+/// `c` is null or points to a live or closed client.
+pub unsafe fn prompt_client(c: *mut client) -> Option<ClientId> {
+    // SAFETY: the caller gives a valid client if it is not null.
+    (!c.is_null()).then(|| unsafe { client_id_of(c) })
+}
+
 /// Fire the input callback. Returns true if the prompt is finished or false if still open.
-unsafe fn prompt_fire_callback(
+fn prompt_fire_callback(
     id: PromptId,
-    c: *mut client,
+    client: Option<ClientId>,
     s: Option<&[u8]>,
     type_: prompt_key_result,
     redraw: Option<&mut bool>,
@@ -1395,8 +1376,6 @@ unsafe fn prompt_fire_callback(
     let Some(handler) = with_state(|st| st.prompts.with(id, |p| p.handler.clone())) else {
         return true;
     };
-    // SAFETY: the caller gives a client that is null or live.
-    let client = (!c.is_null()).then(|| unsafe { client_id_of(c) });
 
     let result = match &handler {
         Some(handler) => handler.input(client, s.map(until_nul), type_),
@@ -1412,63 +1391,65 @@ unsafe fn prompt_fire_callback(
     false
 }
 
-/// Start incremental prompt.
-pub unsafe fn prompt_incremental_start(id: PromptId, c: *mut client) {
-    unsafe {
-        let pr = prompt_ptr(id);
-        if pr.is_null() {
-            return;
-        }
-        if (*pr).flags.intersects(prompt_flags::PROMPT_INCREMENTAL) {
-            let cp = (*pr).incremental_text(b'=');
-            prompt_fire_callback(
-                id,
-                c,
-                Some(&cp),
-                prompt_key_result::PROMPT_KEY_HANDLED,
-                None,
-            );
-        }
+/// Start incremental prompt: fire the callback with the text, if the prompt is one.
+pub fn prompt_incremental_start(id: PromptId, client: Option<ClientId>) {
+    let text = with_state(|st| {
+        st.prompts.with(id, |p| {
+            p.flags
+                .intersects(prompt_flags::PROMPT_INCREMENTAL)
+                .then(|| p.incremental_text(b'='))
+        })
+    })
+    .flatten();
+    if let Some(text) = text {
+        prompt_fire_callback(
+            id,
+            client,
+            Some(&text),
+            prompt_key_result::PROMPT_KEY_HANDLED,
+            None,
+        );
     }
+}
+
+/// A copy of a prompt for code that reads it for a long time, or calls other server code (the
+/// format code, a draw): the table is not held. The copy has no handler. None if the prompt is
+/// gone.
+fn prompt_snapshot(id: PromptId) -> Option<prompt> {
+    let mut copy = with_state(|st| st.prompts.with(id, prompt::clone))?;
+    copy.handler = None;
+    Some(copy)
 }
 
 /// The format tree for the state of the prompt.
-unsafe fn prompt_format(pr: *mut prompt) -> *mut format_tree {
-    unsafe {
-        if cmd_find_valid_state(&raw const (*pr).state) {
-            format_create_from_state(null_mut(), null_mut(), &raw mut (*pr).state)
-        } else {
-            format_create_defaults(null_mut(), null_mut(), null_mut(), null_mut(), null_mut())
-        }
-    }
+fn prompt_format(pr: &prompt) -> FormatTree {
+    prompt_format_for(pr.state.is_valid().then_some(&pr.state))
 }
 
-/// Update prompt.
-pub unsafe fn prompt_update(id: PromptId, msg: *const u8, input: *const u8) {
-    unsafe {
-        let pr = prompt_ptr(id);
-        if pr.is_null() {
-            return;
-        }
-        let ft = prompt_format(pr);
+/// Update prompt. The strings end at their first NUL byte.
+pub fn prompt_update(id: PromptId, msg: &[u8], input: &[u8]) {
+    let Some(pr) = prompt_snapshot(id) else {
+        return;
+    };
+    let ft = prompt_format(&pr);
+    let tmp = if pr.flags.intersects(prompt_flags::PROMPT_NOFORMAT) {
+        until_nul(input).to_vec()
+    } else {
+        ft.expand_time(input)
+    };
+    drop(ft);
 
-        (*pr).string = cstring(cstr_bytes(msg));
+    with_state(|st| {
+        st.prompts.with_mut(id, |p| {
+            p.string = cstring(msg);
+            p.buffer = buffer_from(&tmp);
+            p.index = p.buffer.len();
 
-        let input = cstr_bytes(input);
-        let tmp = if (*pr).flags.intersects(prompt_flags::PROMPT_NOFORMAT) {
-            input.to_vec()
-        } else {
-            expand_time(ft, input)
-        };
-        (*pr).buffer = buffer_from(&tmp);
-        (*pr).index = (*pr).buffer.len();
-
-        (*pr).hindex = [0; PROMPT_NTYPES as usize];
-        (*pr).closed = false;
-        (*pr).clear_complete();
-
-        format_free(ft);
-    }
+            p.hindex = [0; PROMPT_NTYPES as usize];
+            p.closed = false;
+            p.clear_complete();
+        })
+    });
 }
 
 /// Is this prompt closed? A prompt that is gone is not.
@@ -1580,60 +1561,43 @@ unsafe fn prompt_draw_complete(
 }
 
 /// Create the prompt format tree using the current input.
-unsafe fn prompt_format_tree(pr: *mut prompt) -> *mut format_tree {
-    unsafe {
-        let ft = prompt_format(pr);
-        let tmp = buffer_bytes(&(*pr).buffer);
-        format_add!(ft, "prompt_input", "{}", String::from_utf8_lossy(&tmp));
+fn prompt_format_tree(pr: &prompt) -> FormatTree {
+    let mut ft = prompt_format(pr);
+    let tmp = buffer_bytes(&pr.buffer);
+    ft.add("prompt_input", String::from_utf8_lossy(&tmp));
 
-        format_add!(
-            ft,
-            "prompt_flags",
-            "{}",
-            prompt_flags_to_string((*pr).flags)
-        );
-        format_add!(ft, "prompt_type", "{}", prompt_type_string((*pr).type_));
-        format_add!(
-            ft,
-            "command_prompt",
-            "{}",
-            (*pr).flags.intersects(prompt_flags::PROMPT_COMMANDMODE) as i32
-        );
-        ft
-    }
+    ft.add("prompt_flags", prompt_flags_to_string(pr.flags));
+    ft.add("prompt_type", prompt_type_string(pr.type_));
+    ft.add(
+        "command_prompt",
+        pr.flags.intersects(prompt_flags::PROMPT_COMMANDMODE) as i32,
+    );
+    ft
 }
 
 /// Expand prompt string using the current input.
-unsafe fn prompt_expand1(pr: *mut prompt, ft: *mut format_tree) -> String {
-    unsafe {
-        let prompt = format_expand_time(ft, (*pr).string.as_ptr().cast());
-        format_add!(ft, "message", "{}", _s(prompt));
-        let expanded = format_expand_time(ft, (*pr).message_format.as_ptr().cast());
-        let out = cstr_to_str(expanded).into_owned();
-        free_(expanded);
-        free_(prompt);
-        out
-    }
+fn prompt_expand1(pr: &prompt, ft: &mut FormatTree) -> String {
+    let prompt = ft.expand_time(pr.string.to_bytes());
+    ft.add("message", _b(&prompt));
+    let expanded = ft.expand_time(pr.message_format.to_bytes());
+    String::from_utf8_lossy(&expanded).into_owned()
 }
 
 /// Get the effective message style for the current prompt.
-unsafe fn prompt_effective_style(pr: *mut prompt, sy: *mut style, ft: *mut format_tree) {
-    unsafe {
-        let (s, gc) = if (*pr).flags.intersects(prompt_flags::PROMPT_COMMANDMODE) {
-            (&(*pr).command_style_str, &raw const (*pr).command_style)
-        } else {
-            (&(*pr).style_str, &raw const (*pr).style)
-        };
+fn prompt_effective_style(pr: &prompt, ft: &FormatTree) -> style {
+    let (s, gc) = if pr.flags.intersects(prompt_flags::PROMPT_COMMANDMODE) {
+        (&pr.command_style_str, &pr.command_style)
+    } else {
+        (&pr.style_str, &pr.style)
+    };
 
-        // SAFETY: the caller gives a valid style and the cell is valid; neither is the other.
-        let (sy, gc) = (&mut *sy, &*gc);
-        style_set(sy, gc);
-        let expanded = format_expand_time(ft, s.as_ptr().cast());
-        if style_parse(sy, &GRID_DEFAULT_CELL, cstr_bytes(expanded)).is_err() {
-            style_set(sy, gc);
-        }
-        free_(expanded);
+    let mut sy = style::ZERO;
+    style_set(&mut sy, gc);
+    let expanded = ft.expand_time(s.to_bytes());
+    if style_parse(&mut sy, &GRID_DEFAULT_CELL, &expanded).is_err() {
+        style_set(&mut sy, gc);
     }
+    sy
 }
 
 /// Where the editable content of a prompt is in its area.
@@ -1652,77 +1616,73 @@ struct prompt_layout {
 
 /// Work out where the editable prompt content appears: the layout, the expanded label and the
 /// effective style.
-unsafe fn prompt_layout(pr: *mut prompt, ax: u32, aw: u32) -> (prompt_layout, String, style) {
-    unsafe {
-        let mut pl = prompt_layout::default();
-        let mut sy: style = zeroed();
+fn prompt_layout(p: &prompt, ax: u32, aw: u32) -> (prompt_layout, String, style) {
+    let mut pl = prompt_layout::default();
 
-        let ft = prompt_format_tree(pr);
-        prompt_effective_style(pr, &raw mut sy, ft);
-        let expanded = prompt_expand1(pr, ft);
-        format_free(ft);
+    let mut ft = prompt_format_tree(p);
+    let sy = prompt_effective_style(p, &ft);
+    let expanded = prompt_expand1(p, &mut ft);
+    drop(ft);
 
-        if aw == 0 {
-            return (pl, expanded, sy);
-        }
-
-        pl.label_width = format_width(expanded.as_bytes()).min(aw);
-
-        let p = &*pr;
-        let pcursor = buffer_width(&p.buffer, p.index);
-        let mut pwidth = buffer_width(&p.buffer, p.buffer.len());
-        if p.flags.intersects(prompt_flags::PROMPT_QUOTENEXT) {
-            pwidth += 1;
-        }
-
-        let mut avail = aw - pl.label_width;
-        if avail == 0 {
-            pl.input_offset = 0;
-            pl.input_width = 0;
-            pl.cursor_x = pl.label_width;
-        } else {
-            let (offset, mut width) = if pcursor >= avail {
-                ((pcursor - avail) + 1, avail)
-            } else {
-                (0, pwidth)
-            };
-            if width > avail {
-                width = avail;
-            }
-
-            pl.input_offset = offset;
-            pl.input_width = width;
-            pl.cursor_x = pl.label_width + pcursor - offset;
-        }
-
-        pl.content_width = pl.label_width + pl.input_width;
-        if let Some(display) = &p.complete_display
-            && p.index == p.buffer.len()
-            && pl.cursor_x < aw
-        {
-            avail = aw - pl.cursor_x;
-            let width = text_width(display).min(avail);
-            let end = pl.cursor_x + width;
-            if end > pl.content_width {
-                pl.content_width = end;
-            }
-        }
-        if pl.content_width > aw {
-            pl.content_width = aw;
-        }
-
-        pl.content_x = match sy.align {
-            style_align::STYLE_ALIGN_CENTRE | style_align::STYLE_ALIGN_ABSOLUTE_CENTRE => {
-                ax + (aw - pl.content_width) / 2
-            }
-            style_align::STYLE_ALIGN_RIGHT => ax + aw - pl.content_width,
-            _ => ax,
-        };
-
-        pl.input_x = pl.content_x + pl.label_width;
-        pl.cursor_x += pl.content_x;
-        (pl, expanded, sy)
+    if aw == 0 {
+        return (pl, expanded, sy);
     }
+
+    pl.label_width = format_width(expanded.as_bytes()).min(aw);
+
+    let pcursor = buffer_width(&p.buffer, p.index);
+    let mut pwidth = buffer_width(&p.buffer, p.buffer.len());
+    if p.flags.intersects(prompt_flags::PROMPT_QUOTENEXT) {
+        pwidth += 1;
+    }
+
+    let mut avail = aw - pl.label_width;
+    if avail == 0 {
+        pl.input_offset = 0;
+        pl.input_width = 0;
+        pl.cursor_x = pl.label_width;
+    } else {
+        let (offset, mut width) = if pcursor >= avail {
+            ((pcursor - avail) + 1, avail)
+        } else {
+            (0, pwidth)
+        };
+        if width > avail {
+            width = avail;
+        }
+
+        pl.input_offset = offset;
+        pl.input_width = width;
+        pl.cursor_x = pl.label_width + pcursor - offset;
+    }
+
+    pl.content_width = pl.label_width + pl.input_width;
+    if let Some(display) = &p.complete_display
+        && p.index == p.buffer.len()
+        && pl.cursor_x < aw
+    {
+        avail = aw - pl.cursor_x;
+        let width = text_width(display).min(avail);
+        let end = pl.cursor_x + width;
+        if end > pl.content_width {
+            pl.content_width = end;
+        }
+    }
+    if pl.content_width > aw {
+        pl.content_width = aw;
+    }
+
+    pl.content_x = match sy.align {
+        style_align::STYLE_ALIGN_CENTRE | style_align::STYLE_ALIGN_ABSOLUTE_CENTRE => {
+            ax + (aw - pl.content_width) / 2
+        }
+        style_align::STYLE_ALIGN_RIGHT => ax + aw - pl.content_width,
+        _ => ax,
+    };
+
+    pl.input_x = pl.content_x + pl.label_width;
+    pl.cursor_x += pl.content_x;
+    (pl, expanded, sy)
 }
 
 /// Draw the prompt that a host keeps as a pointer (adapter for the host that gets the pointer of
@@ -1740,27 +1700,28 @@ pub unsafe fn prompt_draw(pr: *mut prompt, pd: &mut prompt_draw_data) {
 /// # Safety
 /// `pd` has a valid context and cursor.
 pub unsafe fn prompt_draw_id(id: PromptId, pd: &mut prompt_draw_data) {
+    // The prompt is copied: the layout calls the format code, and the table is not held.
+    let Some(copy) = prompt_snapshot(id) else {
+        return;
+    };
+    // SAFETY: the caller gives a valid context and cursor.
     unsafe {
-        let pr = prompt_ptr(id);
-        if pr.is_null() {
-            return;
-        }
         let ctx = pd.ctx;
         let s = (*ctx).s;
         let (ax, py, aw) = (pd.area_x, pd.prompt_line, pd.area_width);
 
         // Choose the cursor colour and style for this prompt.
-        if (*pr).flags.intersects(prompt_flags::PROMPT_COMMANDMODE) {
-            (*s).default_cstyle = (*pr).command_cstyle;
-            (*s).default_mode = (*pr).command_cmode;
-            (*s).default_ccolour = (*pr).command_ccolour;
+        if copy.flags.intersects(prompt_flags::PROMPT_COMMANDMODE) {
+            (*s).default_cstyle = copy.command_cstyle;
+            (*s).default_mode = copy.command_cmode;
+            (*s).default_ccolour = copy.command_ccolour;
         } else {
-            (*s).default_cstyle = (*pr).cstyle;
-            (*s).default_mode = (*pr).cmode;
-            (*s).default_ccolour = (*pr).ccolour;
+            (*s).default_cstyle = copy.cstyle;
+            (*s).default_mode = copy.cmode;
+            (*s).default_ccolour = copy.ccolour;
         }
 
-        let (pl, expanded, sy) = prompt_layout(pr, ax, aw);
+        let (pl, expanded, sy) = prompt_layout(&copy, ax, aw);
         let mut gc = sy.gc;
         *pd.cursor_x = pl.cursor_x;
 
@@ -1769,7 +1730,7 @@ pub unsafe fn prompt_draw_id(id: PromptId, pd: &mut prompt_draw_data) {
             screen_write_clearcharacter(ctx, aw, sy.fill as u32);
         }
 
-        let p = &*pr;
+        let p = &copy;
         let pcursor = buffer_width(&p.buffer, p.index);
 
         if pl.content_width != 0 {
@@ -1922,72 +1883,71 @@ pub fn prompt_mouse(
 ) -> prompt_key_result {
     use prompt_key_result::*;
 
-    // SAFETY: the prompt is in the table, so the pointer is valid; no callback runs here, so
-    // nothing frees it.
-    unsafe {
-        let pr = prompt_ptr(id);
-        if pr.is_null() {
-            return PROMPT_KEY_NOT_HANDLED;
-        }
-        if x < ax || x >= ax.saturating_add(aw) {
-            return PROMPT_KEY_NOT_HANDLED;
-        }
-
-        let (pl, _, _) = prompt_layout(pr, ax, aw);
-
-        if pl.input_width == 0 {
-            return PROMPT_KEY_HANDLED;
-        }
-
-        let p = &mut *pr;
-        let mut pwidth = buffer_width(&p.buffer, p.buffer.len());
-        if p.flags.intersects(prompt_flags::PROMPT_QUOTENEXT) {
-            pwidth += 1;
-        }
-
-        let result = p.mouse_complete(x, pl.cursor_x, pl.content_x, pl.content_width, redraw);
-        if result != PROMPT_KEY_NOT_HANDLED {
-            return result;
-        }
-
-        let target = if x <= pl.input_x {
-            pl.input_offset
-        } else {
-            pl.input_offset + x - pl.input_x
-        };
-        let idx = click_index(&p.buffer, target.min(pwidth));
-        if idx == p.index {
-            return PROMPT_KEY_HANDLED;
-        }
-
-        p.index = idx;
-        p.clear_complete();
-        *redraw = true;
-        PROMPT_KEY_HANDLED
+    // The layout calls the format code, so it works on a copy; nothing changes the prompt before
+    // the click is applied below.
+    let Some(copy) = prompt_snapshot(id) else {
+        return PROMPT_KEY_NOT_HANDLED;
+    };
+    if x < ax || x >= ax.saturating_add(aw) {
+        return PROMPT_KEY_NOT_HANDLED;
     }
+
+    let (pl, _, _) = prompt_layout(&copy, ax, aw);
+
+    if pl.input_width == 0 {
+        return PROMPT_KEY_HANDLED;
+    }
+
+    let mut pwidth = buffer_width(&copy.buffer, copy.buffer.len());
+    if copy.flags.intersects(prompt_flags::PROMPT_QUOTENEXT) {
+        pwidth += 1;
+    }
+
+    with_state(|st| {
+        st.prompts.with_mut(id, |p| {
+            let result = p.mouse_complete(x, pl.cursor_x, pl.content_x, pl.content_width, redraw);
+            if result != PROMPT_KEY_NOT_HANDLED {
+                return result;
+            }
+
+            let target = if x <= pl.input_x {
+                pl.input_offset
+            } else {
+                pl.input_offset + x - pl.input_x
+            };
+            let idx = click_index(&p.buffer, target.min(pwidth));
+            if idx == p.index {
+                return PROMPT_KEY_HANDLED;
+            }
+
+            p.index = idx;
+            p.clear_complete();
+            *redraw = true;
+            PROMPT_KEY_HANDLED
+        })
+    })
+    .unwrap_or(PROMPT_KEY_NOT_HANDLED)
 }
 
 /// Fire the callback when done.
-unsafe fn prompt_done(
+fn prompt_done(
     id: PromptId,
-    c: *mut client,
+    c: Option<ClientId>,
     s: Option<&[u8]>,
     redraw: &mut bool,
 ) -> prompt_key_result {
-    unsafe {
-        if prompt_fire_callback(id, c, s, prompt_key_result::PROMPT_KEY_CLOSE, Some(redraw)) {
-            prompt_key_result::PROMPT_KEY_CLOSE
-        } else {
-            prompt_key_result::PROMPT_KEY_HANDLED
-        }
+    if prompt_fire_callback(id, c, s, prompt_key_result::PROMPT_KEY_CLOSE, Some(redraw)) {
+        prompt_key_result::PROMPT_KEY_CLOSE
+    } else {
+        prompt_key_result::PROMPT_KEY_HANDLED
     }
 }
 
 /// Handle keys in prompt. `c` is passed to the callback. The prompt can be freed when this
 /// returns (see `prompt_is_open`), and `redraw` is set when the prompt has to be drawn again.
-pub unsafe fn prompt_key(
+pub fn prompt_key(
     id: PromptId,
-    c: *mut client,
+    c: Option<ClientId>,
     key: key_code,
     redraw: &mut bool,
 ) -> prompt_key_result {
@@ -1995,60 +1955,50 @@ pub unsafe fn prompt_key(
 
     // Mark the prompt closed, if a callback did not free it.
     fn close(id: PromptId) {
-        let pr = prompt_ptr(id);
-        if !pr.is_null() {
-            // SAFETY: the prompt is in the table, so the pointer is valid.
-            unsafe { (*pr).closed = true };
-        }
+        with_state(|st| st.prompts.with_mut(id, |p| p.closed = true));
     }
 
-    unsafe {
-        let pr = prompt_ptr(id);
-        if pr.is_null() {
-            return PROMPT_KEY_NOT_HANDLED;
+    // The scope of the prompt ends before the callbacks below: they can free it. The edit of the
+    // text reads the paste buffers and the options (they are other cells than the prompts) and no
+    // other server code.
+    let Some(step) = with_state(|st| st.prompts.with_mut(id, |p| p.handle_key(key, redraw))) else {
+        return PROMPT_KEY_NOT_HANDLED;
+    };
+    match step {
+        Step::Return(result) => result,
+        Step::KeyClose(ks) => {
+            prompt_fire_callback(id, c, Some(&ks), PROMPT_KEY_CLOSE, None);
+            close(id);
+            PROMPT_KEY_CLOSE
         }
-        // The reference to the prompt ends here: the callbacks below can free it.
-        let step = (*pr).handle_key(key, redraw);
-        match step {
-            Step::Return(result) => result,
-            Step::KeyClose(ks) => {
-                prompt_fire_callback(id, c, Some(&ks), PROMPT_KEY_CLOSE, None);
-                close(id);
+        Step::Numeric(s) => {
+            prompt_fire_callback(id, c, Some(&s), PROMPT_KEY_CLOSE, None);
+            close(id);
+            PROMPT_KEY_NOT_HANDLED
+        }
+        Step::Move(s) => {
+            if prompt_fire_callback(id, c, Some(&s), PROMPT_KEY_MOVE, None) {
                 PROMPT_KEY_CLOSE
+            } else {
+                PROMPT_KEY_MOVE
             }
-            Step::Numeric(s) => {
-                prompt_fire_callback(id, c, Some(&s), PROMPT_KEY_CLOSE, None);
-                close(id);
-                PROMPT_KEY_NOT_HANDLED
+        }
+        Step::Done(s) => prompt_done(id, c, s.as_deref(), redraw),
+        Step::Single(s) => {
+            let result = prompt_done(id, c, Some(&s), redraw);
+            // The callback can free the prompt, or change the flags.
+            *redraw = true;
+            prompt_incremental_start(id, c);
+            result
+        }
+        Step::Changed {
+            incremental,
+            result,
+        } => {
+            if let Some(cp) = incremental {
+                prompt_fire_callback(id, c, Some(&cp), PROMPT_KEY_HANDLED, None);
             }
-            Step::Move(s) => {
-                if prompt_fire_callback(id, c, Some(&s), PROMPT_KEY_MOVE, None) {
-                    PROMPT_KEY_CLOSE
-                } else {
-                    PROMPT_KEY_MOVE
-                }
-            }
-            Step::Done(s) => prompt_done(id, c, s.as_deref(), redraw),
-            Step::Single(s) => {
-                let result = prompt_done(id, c, Some(&s), redraw);
-                // The callback can free the prompt, or change the flags.
-                *redraw = true;
-                let pr = prompt_ptr(id);
-                if !pr.is_null() && (*pr).flags.intersects(prompt_flags::PROMPT_INCREMENTAL) {
-                    let cp = (*pr).incremental_text(b'=');
-                    prompt_fire_callback(id, c, Some(&cp), PROMPT_KEY_HANDLED, None);
-                }
-                result
-            }
-            Step::Changed {
-                incremental,
-                result,
-            } => {
-                if let Some(cp) = incremental {
-                    prompt_fire_callback(id, c, Some(&cp), PROMPT_KEY_HANDLED, None);
-                }
-                result
-            }
+            result
         }
     }
 }
@@ -2936,31 +2886,28 @@ mod tests {
 
     #[test]
     fn a_callback_can_free_the_prompt() {
-        {
-            for (flags, key) in [
-                (prompt_flags::empty(), code::CR),
-                (prompt_flags::PROMPT_SINGLE, 'y' as key_code),
-                (prompt_flags::PROMPT_NUMERIC, 'x' as key_code),
-                (prompt_flags::PROMPT_INCREMENTAL, 'x' as key_code),
-                (prompt_flags::PROMPT_INCREMENTAL, code::KEYC_UP),
-                (
-                    prompt_flags::PROMPT_SINGLE | prompt_flags::PROMPT_INCREMENTAL,
-                    'y' as key_code,
-                ),
-            ] {
-                // The history is global to the thread: no line is added for an empty text.
-                let mut pr = make("", flags, modekey::MODEKEY_EMACS);
-                let id = pr.id;
-                handled(&mut pr, move || {
-                    prompt_free(id);
-                    prompt_result::PROMPT_CONTINUE
-                });
-                add(pr);
-                let mut redraw = false;
-                // SAFETY: no client.
-                unsafe { prompt_key(id, null_mut(), key, &mut redraw) };
-                assert!(!prompt_is_open(id), "{:x} {key:x}", flags.bits());
-            }
+        for (flags, key) in [
+            (prompt_flags::empty(), code::CR),
+            (prompt_flags::PROMPT_SINGLE, 'y' as key_code),
+            (prompt_flags::PROMPT_NUMERIC, 'x' as key_code),
+            (prompt_flags::PROMPT_INCREMENTAL, 'x' as key_code),
+            (prompt_flags::PROMPT_INCREMENTAL, code::KEYC_UP),
+            (
+                prompt_flags::PROMPT_SINGLE | prompt_flags::PROMPT_INCREMENTAL,
+                'y' as key_code,
+            ),
+        ] {
+            // The history is global to the thread: no line is added for an empty text.
+            let mut pr = make("", flags, modekey::MODEKEY_EMACS);
+            let id = pr.id;
+            handled(&mut pr, move || {
+                prompt_free(id);
+                prompt_result::PROMPT_CONTINUE
+            });
+            add(pr);
+            let mut redraw = false;
+            prompt_key(id, None, key, &mut redraw);
+            assert!(!prompt_is_open(id), "{:x} {key:x}", flags.bits());
         }
     }
 
@@ -2979,26 +2926,22 @@ mod tests {
 
     #[test]
     fn a_prompt_that_stays_open_is_not_closed() {
-        // SAFETY: the prompt is made and freed here.
-        unsafe {
-            let mut pr = make("", prompt_flags::empty(), modekey::MODEKEY_EMACS);
-            handled(&mut pr, || prompt_result::PROMPT_CONTINUE);
-            let id = add(pr);
-            let mut redraw = false;
-            assert!(
-                prompt_key(id, null_mut(), 'a' as key_code, &mut redraw)
-                    == prompt_key_result::PROMPT_KEY_HANDLED
-            );
-            assert!(redraw && !prompt_closed(id));
-            // Enter calls the callback; it keeps the prompt open. (The text is empty: a line for
-            // the history needs the options.)
-            prompt_key(id, null_mut(), code::U_CTRL, &mut redraw);
-            assert!(
-                prompt_key(id, null_mut(), code::CR, &mut redraw)
-                    == prompt_key_result::PROMPT_KEY_HANDLED
-            );
-            assert!(!prompt_closed(id));
-            prompt_free(id);
-        }
+        let mut pr = make("", prompt_flags::empty(), modekey::MODEKEY_EMACS);
+        handled(&mut pr, || prompt_result::PROMPT_CONTINUE);
+        let id = add(pr);
+        let mut redraw = false;
+        assert!(
+            prompt_key(id, None, 'a' as key_code, &mut redraw)
+                == prompt_key_result::PROMPT_KEY_HANDLED
+        );
+        assert!(redraw && !prompt_closed(id));
+        // Enter calls the callback; it keeps the prompt open. (The text is empty: a line for
+        // the history needs the options.)
+        prompt_key(id, None, code::U_CTRL, &mut redraw);
+        assert!(
+            prompt_key(id, None, code::CR, &mut redraw) == prompt_key_result::PROMPT_KEY_HANDLED
+        );
+        assert!(!prompt_closed(id));
+        prompt_free(id);
     }
 }

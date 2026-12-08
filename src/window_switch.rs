@@ -462,9 +462,9 @@ unsafe fn window_switch_init(
                 (*fs).s_ptr()
             },
         );
-        pd.fs = fs;
-        pd.prompt = c!("(search) ");
-        pd.input = c!("");
+        pd.fs = (!fs.is_null()).then(|| *fs);
+        pd.prompt = b"(search) ".to_vec();
+        pd.input = Vec::new();
         pd.type_ = prompt_type::PROMPT_TYPE_SEARCH;
         pd.flags = prompt_flags::PROMPT_INCREMENTAL
             | prompt_flags::PROMPT_NOFORMAT
@@ -477,7 +477,7 @@ unsafe fn window_switch_init(
         ));
         let prompt = prompt_create(&pd);
         (*data).prompt = Some(prompt);
-        prompt_update(prompt, c!("(search) "), c!(""));
+        prompt_update(prompt, b"(search) ", b"");
 
         // The screen is needed before the zoom, which resizes the pane and so the mode.
         let s = &raw mut (*data).screen;
@@ -493,7 +493,7 @@ unsafe fn window_switch_init(
         }
 
         window_switch_build(data);
-        prompt_incremental_start(prompt, null_mut());
+        prompt_incremental_start(prompt, None);
         window_switch_draw_screen(wme);
 
         s
@@ -747,7 +747,7 @@ unsafe fn window_switch_key(
 
         if let Some(prompt) = (*data).prompt {
             let mut redraw = false;
-            let result = prompt_key(prompt, c, key, &mut redraw);
+            let result = prompt_key(prompt, prompt_client(c), key, &mut redraw);
             if redraw {
                 window_switch_redraw(wme);
             }
