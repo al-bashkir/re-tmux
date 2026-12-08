@@ -327,14 +327,27 @@ pub fn layout_free_cell_id(w: WindowId, lc: LayoutCellId, only_nodes: bool) {
 pub unsafe fn layout_client_flags(c: *mut client) -> i32 {
     // SAFETY: the caller gives a client that is null or valid.
     unsafe {
-        if !c.is_null()
-            && (*c).flags.intersects(client_flag::CONTROL)
-            && !(*c).flags.intersects(client_flag::CONTROL_NEWLAYOUTS)
-        {
+        if !c.is_null() && client_wants_old_layouts((*c).flags) {
             return LAYOUT_CUSTOM_OLD_FORMAT;
         }
         0
     }
+}
+
+/// The flags for `layout_dump` for a client by ID (none, or a client that is gone, gets 0).
+pub fn layout_client_flags_id(c: Option<ClientId>) -> i32 {
+    let old = c.is_some_and(|c| {
+        with_state(|st| {
+            st.clients
+                .with_any(c, |c| client_wants_old_layouts(c.flags))
+        }) == Some(true)
+    });
+    if old { LAYOUT_CUSTOM_OLD_FORMAT } else { 0 }
+}
+
+/// A control client that did not ask for the new layouts.
+fn client_wants_old_layouts(flags: client_flag) -> bool {
+    flags.intersects(client_flag::CONTROL) && !flags.intersects(client_flag::CONTROL_NEWLAYOUTS)
 }
 
 /// Make a cell the leaf of a pane (C `layout_make_leaf`).

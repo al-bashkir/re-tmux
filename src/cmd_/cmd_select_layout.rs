@@ -11,6 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![forbid(unsafe_code)]
+
 use crate::*;
 
 pub static CMD_SELECT_LAYOUT_ENTRY: cmd_entry = cmd_entry {
@@ -23,7 +25,7 @@ pub static CMD_SELECT_LAYOUT_ENTRY: cmd_entry = cmd_entry {
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
 
     flags: cmd_flag::CMD_AFTERHOOK,
-    exec: CmdExec::Raw(cmd_select_layout_exec),
+    exec: CmdExec::Safe(cmd_select_layout_exec),
     source: cmd_entry_flag::zeroed(),
 };
 
@@ -41,7 +43,7 @@ pub static CMD_NEXT_LAYOUT_ENTRY: cmd_entry = cmd_entry {
     ),
 
     flags: cmd_flag::CMD_AFTERHOOK,
-    exec: CmdExec::Raw(cmd_select_layout_exec),
+    exec: CmdExec::Safe(cmd_select_layout_exec),
     source: cmd_entry_flag::zeroed(),
 };
 
@@ -59,93 +61,104 @@ pub static CMD_PREVIOUS_LAYOUT_ENTRY: cmd_entry = cmd_entry {
     ),
 
     flags: cmd_flag::CMD_AFTERHOOK,
-    exec: CmdExec::Raw(cmd_select_layout_exec),
+    exec: CmdExec::Safe(cmd_select_layout_exec),
     source: cmd_entry_flag::zeroed(),
 };
 
-unsafe fn cmd_select_layout_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let target = cmdq_get_target(item);
-        let c = cmdq_get_target_client(item);
-        let wl = (*target).wl_ptr();
-        let w = (*wl).window;
-        let wp = (*target).wp_ptr();
+/// Take the layout string that the window had before the last select-layout.
+fn take_old_layout(w: WindowId) -> Option<CString> {
+    with_state(|st| st.windows.with_mut_any(w, |win| win.old_layout.take())).flatten()
+}
 
-        server_unzoom_window(w);
+/// Keep a layout string in the window for select-layout -o.
+fn set_old_layout(w: WindowId, layout: Option<CString>) {
+    // The old string drops after the scope.
+    let old = with_state(|st| {
+        st.windows
+            .with_mut_any(w, |win| std::mem::replace(&mut win.old_layout, layout))
+    });
+    drop(old);
+}
 
-        let oldlayout;
-        'error: {
-            'changed: {
-                let mut next = std::ptr::eq(cmd_get_entry(self_), &CMD_NEXT_LAYOUT_ENTRY);
-                if args_has(args, 'n') {
-                    next = true;
-                }
-                let mut previous = std::ptr::eq(cmd_get_entry(self_), &CMD_PREVIOUS_LAYOUT_ENTRY);
-                if args_has(args, 'p') {
-                    previous = true;
-                }
+fn cmd_select_layout_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let args = &self_.args;
+    let target = cmdq_get_target_id(item);
+    let c = cmdq_get_target_client_id(item);
+    let Some(w) = target.wl.and_then(winlink_window) else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
+    let wp = target.wp;
 
-                oldlayout = (*w).old_layout.take();
-                (*w).old_layout = layout_dump(window_id_of(w), true, layout_client_flags(c))
-                    .and_then(|s| CString::new(s).ok());
+    server_unzoom_window_id(w);
 
-                if next || previous {
-                    if next {
-                        layout_set_next(window_id_of(w));
-                    } else {
-                        layout_set_previous(window_id_of(w));
-                    }
-                    break 'changed;
-                }
+    let next = std::ptr::eq(self_.entry, &CMD_NEXT_LAYOUT_ENTRY) || args.has(b'n');
+    let previous = std::ptr::eq(self_.entry, &CMD_PREVIOUS_LAYOUT_ENTRY) || args.has(b'p');
 
-                if args_has(args, 'E') {
-                    layout_spread_out(pane_id_of(wp));
-                    break 'changed;
-                }
+    let oldlayout = take_old_layout(w);
+    set_old_layout(
+        w,
+        layout_dump(w, true, layout_client_flags_id(c)).and_then(|s| CString::new(s).ok()),
+    );
 
-                let layoutname = if args_count(args) != 0 {
-                    args_string(args, 0)
-                } else if args_has(args, 'o') {
-                    oldlayout.as_ref().map_or(null(), |s| s.as_ptr().cast())
+    'error: {
+        'changed: {
+            if next || previous {
+                if next {
+                    layout_set_next(w);
                 } else {
-                    null()
-                };
-
-                if !args_has(args, 'o') {
-                    let layout = if layoutname.is_null() {
-                        (*w).lastlayout
-                    } else {
-                        layout_set_lookup(CStr::from_ptr(layoutname.cast()).to_bytes())
-                    };
-                    if layout != -1 {
-                        layout_set_select(window_id_of(w), layout as u32);
-                        break 'changed;
-                    }
+                    layout_set_previous(w);
                 }
-
-                if !layoutname.is_null() {
-                    let input = CStr::from_ptr(layoutname.cast()).to_bytes();
-                    if let Err(cause) = layout_parse(window_id_of(w), input) {
-                        cmdq_error!(item, "{}: {}", cause, _s(layoutname));
-                        break 'error;
-                    }
-                    break 'changed;
-                }
-
-                return cmd_retval::CMD_RETURN_NORMAL;
+                break 'changed;
             }
 
-            // changed:
-            drop(oldlayout);
-            recalculate_sizes();
-            server_redraw_window(w);
-            events_fire_window("window-layout-changed", window_id_of(w));
+            if args.has(b'E') {
+                if let Some(wp) = wp {
+                    layout_spread_out(wp);
+                }
+                break 'changed;
+            }
+
+            let layoutname: Option<&[u8]> = if args.count() != 0 {
+                args.string(0).map(CStr::to_bytes)
+            } else if args.has(b'o') {
+                oldlayout.as_deref().map(CStr::to_bytes)
+            } else {
+                None
+            };
+
+            if !args.has(b'o') {
+                let layout = match layoutname {
+                    None => {
+                        with_state(|st| st.windows.with_any(w, |win| win.lastlayout)).unwrap_or(-1)
+                    }
+                    Some(name) => layout_set_lookup(name),
+                };
+                if layout != -1 {
+                    layout_set_select(w, layout as u32);
+                    break 'changed;
+                }
+            }
+
+            if let Some(input) = layoutname {
+                if let Err(cause) = layout_parse(w, input) {
+                    cmdq_error_id!(item, "{}: {}", cause, _b(input));
+                    break 'error;
+                }
+                break 'changed;
+            }
+
             return cmd_retval::CMD_RETURN_NORMAL;
         }
 
-        // error:
-        (*w).old_layout = oldlayout;
-        cmd_retval::CMD_RETURN_ERROR
+        // changed:
+        drop(oldlayout);
+        recalculate_sizes();
+        server_redraw_window_id(w);
+        events_fire_window("window-layout-changed", w);
+        return cmd_retval::CMD_RETURN_NORMAL;
     }
+
+    // error:
+    set_old_layout(w, oldlayout);
+    cmd_retval::CMD_RETURN_ERROR
 }
