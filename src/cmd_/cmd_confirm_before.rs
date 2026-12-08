@@ -53,21 +53,9 @@ fn cmd_confirm_before_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let mut target = cmdq_get_target_id(item);
     let wait = !args.has(b'b');
 
-    // SAFETY: the command and the item are the ones that run (the function only reads the
-    // command); the list that it gives has one reference, which `Rc::from_raw` takes.
-    let cmdlist = unsafe {
-        args_make_commands_now(
-            std::ptr::from_ref(self_).cast_mut(),
-            cmdq_item_ptr(item),
-            0,
-            true,
-        )
-    };
-    if cmdlist.is_null() {
+    let Some(cmdlist) = args_command_state::make_now(self_, item, 0, true) else {
         return cmd_retval::CMD_RETURN_ERROR;
-    }
-    // SAFETY: as above: `cmdlist` is a list with one reference that nobody else owns.
-    let cmdlist = unsafe { Rc::from_raw(cmdlist.cast_const()) };
+    };
 
     let confirm_key = match args.flag_values(b'c').last().and_then(args_value::as_bytes) {
         Some(&[key]) if (32..127).contains(&key) => key,

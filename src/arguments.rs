@@ -644,23 +644,6 @@ pub unsafe fn args_escape(s: *const u8) -> *mut u8 {
     unsafe { xstrdup_bytes(&args_escape_bytes(CStr::from_ptr(s.cast()).to_bytes())).as_ptr() }
 }
 
-/// Make a command now (adapter for the callers that hold raw pointers; see
-/// `args_command_state::make_now`). The list has one reference that the caller gives back with
-/// `cmd_list_free`, and the pointer is null after an error.
-pub unsafe fn args_make_commands_now(
-    self_: *mut cmd,
-    item: *mut cmdq_item,
-    idx: u32,
-    expand: bool,
-) -> *mut cmd_list {
-    // SAFETY: the caller gives a valid command and a valid queue item.
-    let (self_, item) = unsafe { (&*self_, cmdq_item_id_of(item)) };
-    match args_command_state::make_now(self_, item, idx, expand) {
-        Some(cmdlist) => Rc::into_raw(cmdlist).cast_mut(),
-        None => null_mut(),
-    }
-}
-
 /// Save bits to make a command later (adapter for the callers that hold raw pointers; see
 /// `args_command_state::new`). The state is freed with `args_make_commands_free`.
 pub unsafe fn args_make_commands_prepare<'a>(
