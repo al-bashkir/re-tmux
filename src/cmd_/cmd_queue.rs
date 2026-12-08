@@ -453,13 +453,9 @@ impl cmdq_state {
         self.formats_mut().add_bytes(key, value);
     }
 
-    /// Add the formats of a tree that old code holds (adapter for the hooks).
-    ///
-    /// # Safety
-    /// `ft` points to a valid format tree.
-    pub unsafe fn add_formats_ptr(&mut self, ft: *mut format_tree) {
-        // SAFETY: as the caller says.
-        unsafe { self.formats_mut().merge_ptr(ft) };
+    /// Add the formats of a tree.
+    pub fn add_formats(&mut self, ft: &FormatTree) {
+        self.formats_mut().merge(ft);
     }
 
     fn formats_mut(&mut self) -> &mut FormatTree {
@@ -488,36 +484,6 @@ pub unsafe fn cmdq_new_state(
 pub unsafe fn cmdq_free_state(state: *mut cmdq_state) {
     // SAFETY: as the caller says.
     drop(unsafe { Rc::from_raw(state.cast_const()) });
-}
-
-/// The state of a pointer that holds one reference, if nobody else holds a reference of it: the
-/// callers that add formats do it before the state goes into a queue.
-///
-/// # Safety
-/// `state` is a pointer that holds a reference.
-unsafe fn cmdq_state_unshared<'a>(state: *mut cmdq_state) -> Option<&'a mut cmdq_state> {
-    // SAFETY: as the caller says. The `ManuallyDrop` keeps the reference of the caller, and the
-    // borrow is not used after the caller drops it.
-    unsafe {
-        let mut rc = std::mem::ManuallyDrop::new(Rc::from_raw(state.cast_const()));
-        let state = Rc::get_mut(&mut rc).map(std::ptr::from_mut);
-        state.map(|state| &mut *state)
-    }
-}
-
-/// Add the formats of a tree to a state that nobody else holds a reference of: a shared state
-/// does not change, and the callers add their formats before they share it.
-///
-/// # Safety
-/// `state` is a pointer that holds a reference, and `ft` points to a valid format tree.
-pub unsafe fn cmdq_add_formats(state: *mut cmdq_state, ft: *mut format_tree) {
-    // SAFETY: as the caller says.
-    unsafe {
-        match cmdq_state_unshared(state) {
-            Some(state) => state.add_formats_ptr(ft),
-            None => debug_assert!(false, "cmdq_add_formats: the state is shared"),
-        }
-    }
 }
 
 /// Add the name of the command of an item and the formats of its state to a format tree.

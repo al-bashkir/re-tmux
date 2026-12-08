@@ -684,11 +684,6 @@ pub unsafe fn cmd_find_clear_state(fs: *mut cmd_find_state, flags: cmd_find_flag
     unsafe { *fs = cmd_find_state::cleared(flags) };
 }
 
-pub unsafe fn cmd_find_empty_state(fs: *const cmd_find_state) -> i32 {
-    // SAFETY: the caller gives a valid state.
-    unsafe { (*fs).is_empty() as i32 }
-}
-
 /// The session, window and index of a winlink.
 fn winlink_parts(wl: WinlinkId) -> Option<(Option<SessionId>, Option<WindowId>, i32)> {
     with_state(|st| {
@@ -1033,11 +1028,6 @@ pub unsafe fn cmd_find_from_pane(
 ) -> i32 {
     // SAFETY: the caller gives a valid state and pane.
     unsafe { cmd_find_store(fs, cmd_find_state::from_pane(pane_id_of(wp), flags), flags) }
-}
-
-pub unsafe fn cmd_find_from_nothing(fs: *mut cmd_find_state, flags: cmd_find_flags) -> i32 {
-    // SAFETY: the caller gives a valid state.
-    unsafe { cmd_find_store(fs, cmd_find_state::from_nothing(flags), flags) }
 }
 
 pub unsafe fn cmd_find_from_mouse(
@@ -1604,8 +1594,7 @@ mod tests {
         // SAFETY: the fields are integers and `Option` of integer IDs. The test checks that the
         // zero bytes are a valid value.
         let fs: cmd_find_state = unsafe { zeroed() };
-        // SAFETY: `fs` is a valid state.
-        assert_eq!(unsafe { cmd_find_empty_state(&raw const fs) }, 1);
+        assert!(fs.is_empty());
         assert_eq!(fs.idx, 0);
         assert!(fs.flags.is_empty());
     }

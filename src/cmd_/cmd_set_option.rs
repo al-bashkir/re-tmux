@@ -232,8 +232,7 @@ fn cmd_set_option_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
 
     // If set-hook -R, fire the hook straight away.
     if hook && args.has(b'R') {
-        // SAFETY: the item is the item of this command, which is in the queue.
-        unsafe { hooks_run(cmdq_item_ptr(item), &String::from_utf8_lossy(&argument)) };
+        hooks_run(item, &String::from_utf8_lossy(&argument));
         return cmd_retval::CMD_RETURN_NORMAL;
     }
 

@@ -207,6 +207,16 @@ impl options_entry {
         self.array.values().map(|item| item.key.as_str()).collect()
     }
 
+    /// The command lists of the items of an array option, in the order of the keys (none for an
+    /// item that has no list). The lists are copies of the references, so the caller can use them
+    /// while the option changes.
+    pub fn array_commands(&self) -> Vec<Option<Rc<cmd_list>>> {
+        self.array
+            .values()
+            .map(|item| item.value.cmdlist().cloned())
+            .collect()
+    }
+
     /// This option holds the subscription of a hook.
     pub fn has_monitor(&self) -> bool {
         self.monitor_data.is_some()

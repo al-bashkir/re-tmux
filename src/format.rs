@@ -7208,20 +7208,9 @@ impl FormatTree {
     }
 
     /// Add the keys of another tree (`format_merge`).
-    #[cfg_attr(not(test), expect(dead_code, reason = "only the tests call it"))]
     pub fn merge(&mut self, from: &FormatTree) {
         // SAFETY: both trees are valid until their owners drop them.
         unsafe { format_merge(self.ft.as_ptr(), from.ft.as_ptr()) }
-    }
-
-    /// Add the keys of a tree that old code holds (adapter for the callers of the format
-    /// functions).
-    ///
-    /// # Safety
-    /// `from` points to a valid format tree.
-    pub unsafe fn merge_ptr(&mut self, from: *mut format_tree) {
-        // SAFETY: the tree is valid until the owner drops it, and the caller gives `from`.
-        unsafe { format_merge(self.ft.as_ptr(), from) }
     }
 
     /// Add the keys of this tree to a tree that old code holds (adapter for the callers of the

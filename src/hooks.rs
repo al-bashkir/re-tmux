@@ -91,9 +91,9 @@ impl MonitorData {
 struct hooks_data<'a> {
     name: &'a str,
     fs: cmd_find_state,
-    formats: *mut format_tree,
+    formats: FormatTree,
     oo: *mut options,
-    client: *mut client,
+    client: Option<ClientId>,
     expand: bool,
 }
 
@@ -135,22 +135,21 @@ unsafe fn hooks_get(oo: *mut options, name: &str) -> *mut options_entry {
 /// of its winlink. The entry is null if there is none.
 ///
 /// # Safety
-/// `hd.oo` is null or points to valid options. The pointers of `fs` are null or point to live
-/// objects.
+/// `hd.oo` is null or points to valid options.
 unsafe fn hooks_find(hd: &hooks_data, fs: &cmd_find_state) -> (*mut options, *mut options_entry) {
     if !hd.oo.is_null() {
         // SAFETY: the caller gives valid options.
         return (hd.oo, unsafe { options_get_only(hd.oo, hd.name) });
     }
 
-    // SAFETY: the caller gives live objects in the state.
-    let (s, wp, wl) = unsafe {
+    // An object of the state that is gone from its table is left out (as its pointer was null).
+    let (s, wp, wl) = with_state(|st| {
         (
-            NonNull::new(fs.s_ptr()).map(|s| session_id_of(s.as_ptr())),
-            NonNull::new(fs.wp_ptr()).map(|wp| pane_id_of(wp.as_ptr())),
-            NonNull::new(fs.wl_ptr()).map(|wl| winlink_id_of(wl.as_ptr())),
+            fs.s.filter(|&s| st.sessions.get(s).is_some()),
+            fs.wp.filter(|&wp| st.panes.get(wp).is_some()),
+            fs.wl.filter(|&wl| st.winlinks.find(wl).is_some()),
         )
-    };
+    });
     let mut oo = match s {
         // SAFETY: the global session options are made at the start of the server and live until
         // it ends, and nothing writes the pointer after that.
@@ -176,95 +175,63 @@ unsafe fn hooks_find(hd: &hooks_data, fs: &cmd_find_state) -> (*mut options, *mu
     (oo, o)
 }
 
-/// Insert one hook command list.
-///
-/// # Safety
-/// `item` is null or a valid command queue item, `cmdlist` is null or a valid command list, and
-/// `state` is a valid command queue state.
-unsafe fn hooks_insert_one(
-    item: *mut cmdq_item,
+/// Insert one hook command list (none: nothing). The items go after `item`, or at the end of the
+/// global queue if there is no item. It gives the item that the next list goes after.
+fn hooks_insert_one(
+    item: Option<CmdqItemId>,
     hd: &hooks_data,
-    cmdlist: *mut cmd_list,
-    state: *mut cmdq_state,
-) -> *mut cmdq_item {
-    if cmdlist.is_null() {
+    cmdlist: Option<&Rc<cmd_list>>,
+    state: &Rc<cmdq_state>,
+) -> Option<CmdqItemId> {
+    let Some(cmdlist) = cmdlist else {
         return item;
-    }
+    };
     if log_get_level() != 0 {
-        // SAFETY: the caller gives a valid command list.
-        let s = cmd_list_print(unsafe { &*cmdlist }, 0);
+        let s = cmd_list_print(cmdlist, 0);
         log_debug!("{}: hook {} is: {}", "hooks_insert_one", hd.name, _b(&s));
     }
-    // SAFETY: the caller gives a valid list and state.
-    let new_item = unsafe { cmdq_get_command(cmdlist, state) };
-    if !item.is_null() {
-        // SAFETY: `item` is not null, so the caller gives a valid item.
-        return unsafe { cmdq_insert_after(item, new_item) };
+    let new_item = cmdq_new_commands(cmdlist, Some(state));
+    match item {
+        Some(item) => cmdq_insert_after_id(item, new_item),
+        None => cmdq_append_id(None, new_item),
     }
-    // SAFETY: `new_item` is the item that was just made.
-    unsafe { cmdq_append(null_mut(), new_item) }
 }
 
-/// Parse a hook command (adapter for the command parser). If the data has to be expanded, the
-/// value is expanded first with the state of the hook and the formats of the data.
-///
-/// # Safety
-/// `value` points to a C string, `hd.formats` is null or a valid format tree, `hd.client` is null
-/// or a valid client, and the pointers of `fs` are null or point to live objects.
-unsafe fn hooks_parse(
+/// Parse a hook command. If the data has to be expanded, the value is expanded first with the
+/// state of the hook and the formats of the data.
+fn hooks_parse(
     hd: &hooks_data,
     fs: &cmd_find_state,
-    value: *const u8,
-) -> Result<*mut cmd_list, *mut u8> {
+    value: &[u8],
+) -> Result<Rc<cmd_list>, Vec<u8>> {
     if !hd.expand {
-        // SAFETY: the caller gives a C string.
-        let text = unsafe { CStr::from_ptr(value.cast()) };
-        return cmd_parse_from_bytes(text.to_bytes(), None);
+        return cmd_parse_bytes(value, None);
     }
 
-    // SAFETY: the caller gives a valid client, and live objects in the state.
-    let ft = unsafe {
-        format_create_defaults(null_mut(), hd.client, fs.s_ptr(), fs.wl_ptr(), fs.wp_ptr())
-    };
-    if !hd.formats.is_null() {
-        // SAFETY: the caller gives valid formats, and `ft` was just made.
-        unsafe { format_merge(ft, hd.formats) };
-    }
-    // SAFETY: `ft` is a valid tree and `value` a C string.
-    let expanded = unsafe { format_expand(ft, value) };
-    // SAFETY: `ft` is not used after this.
-    unsafe { format_free(ft) };
-
-    // SAFETY: `expanded` is the C string that the expand made.
-    let text = unsafe { CStr::from_ptr(expanded.cast()) };
-    let pr = cmd_parse_from_bytes(text.to_bytes(), None);
-    // SAFETY: `expanded` was made by the expand, and the parse made its own copy of the text.
-    unsafe { free_(expanded) };
-    pr
+    let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
+    ft.defaults(hd.client, fs.s, fs.wl, fs.wp);
+    ft.merge(&hd.formats);
+    cmd_parse_bytes(&ft.expand(value), None)
 }
 
-/// Insert commands for a hook (adapter for the command queue and the command parser).
+/// Insert commands for a hook (the item is the item that the hook goes after, or none).
 ///
 /// # Safety
-/// `item` is null or a valid command queue item. `hd.oo` is null or valid options, `hd.formats` is
-/// null or a valid format tree, `hd.client` is null or a valid client, and the pointers of
-/// `hd.fs` are null or point to live objects.
-unsafe fn hooks_insert(mut item: *mut cmdq_item, hd: &hooks_data) {
+/// `hd.oo` is null or valid options.
+unsafe fn hooks_insert(mut item: Option<CmdqItemId>, hd: &hooks_data) {
     let __func__ = "hooks_insert";
     log_debug!("{}: inserting hook {}", __func__, hd.name);
 
-    let mut fs = cmd_find_state::default();
-    // SAFETY: `fs` is a local state, and the caller gives a state with live objects.
-    unsafe {
-        cmd_find_clear_state(&raw mut fs, cmd_find_flags::empty());
-        if cmd_find_empty_state(&hd.fs) != 0 || !cmd_find_valid_state(&hd.fs) {
-            cmd_find_from_nothing(&raw mut fs, cmd_find_flags::empty());
-        } else {
-            cmd_find_copy_state(&raw mut fs, &hd.fs);
-        }
-    }
+    let flags = cmd_find_flags::empty();
+    let fs = if hd.fs.is_empty() || !hd.fs.is_valid() {
+        cmd_find_state::from_nothing(flags).unwrap_or_else(|| cmd_find_state::cleared(flags))
+    } else {
+        let mut fs = cmd_find_state::cleared(flags);
+        fs.copy_from(&hd.fs);
+        fs
+    };
 
-    // SAFETY: the caller gives valid options, and the state has live objects.
+    // SAFETY: the caller gives valid options.
     let (oo, o) = unsafe { hooks_find(hd, &fs) };
     if o.is_null() {
         log_debug!("{}: hook {} not found", __func__, hd.name);
@@ -273,57 +240,34 @@ unsafe fn hooks_insert(mut item: *mut cmdq_item, hd: &hooks_data) {
     // SAFETY: `o` is an entry of the options that were just searched.
     unsafe { options_hook_fired(o) };
 
-    // SAFETY: `fs` is a local state; the item, if there is one, is valid.
-    let state = unsafe {
-        if item.is_null() {
-            cmdq_new_state(&raw const fs, null(), cmdq_state_flags::CMDQ_STATE_NOHOOKS)
-        } else {
-            cmdq_new_state(
-                &raw const fs,
-                cmdq_get_event(item),
-                cmdq_state_flags::CMDQ_STATE_NOHOOKS,
-            )
-        }
-    };
-    // SAFETY: `state` was just made, and the caller gives valid formats.
-    unsafe { cmdq_add_formats(state, hd.formats) };
+    let event = item.and_then(cmdq_get_event_id);
+    let mut state = cmdq_state::new(
+        Some(&fs),
+        event.as_ref(),
+        cmdq_state_flags::CMDQ_STATE_NOHOOKS,
+    );
+    state.add_formats(&hd.formats);
+    let state = Rc::new(state);
 
     if hd.name.starts_with('@') {
-        // SAFETY: `oo` is the options that have the entry `o`.
-        let value = unsafe { options_get_string(oo, hd.name) };
-        // SAFETY: `value` is the string of the entry; the caller gives the data of the hook.
-        match unsafe { hooks_parse(hd, &fs, value) } {
+        // SAFETY: `oo` is the options that have the entry `o`. The copy ends the borrow.
+        let value = unsafe { &*oo }.string(hd.name).to_vec();
+        match hooks_parse(hd, &fs, &value) {
             Err(error) => {
-                // SAFETY: `error` is the C string that the parser made.
-                let text = unsafe { _s(error) };
-                log_debug!("{}: can't parse hook {}: {}", __func__, hd.name, text);
-                // SAFETY: `error` was made by the parser, and `text` is not used after this.
-                unsafe { free_(error) };
+                log_debug!("{}: can't parse hook {}: {}", __func__, hd.name, _b(&error));
             }
             Ok(cmdlist) => {
-                // SAFETY: `cmdlist` and `state` were just made, and the item is null or valid.
-                unsafe { hooks_insert_one(item, hd, cmdlist, state) };
+                hooks_insert_one(item, hd, Some(&cmdlist), &state);
             }
         }
     } else {
-        // SAFETY: `o` is an entry that has an array of hooks.
-        let mut a = unsafe { options_array_first(o) };
-        while !a.is_null() {
-            // SAFETY: `a` is an item of the array of `o`. The command list of it stays valid
-            // while the item is in the array: the hook commands only go into the queue.
-            item = unsafe {
-                let cmdlist = (*options_array_item_value(a))
-                    .cmdlist()
-                    .map_or(null_mut(), |cmdlist| Rc::as_ptr(cmdlist).cast_mut());
-                hooks_insert_one(item, hd, cmdlist, state)
-            };
-            // SAFETY: `a` is still an item of the array.
-            a = unsafe { options_array_next(a) };
+        // SAFETY: `o` is an entry of the options that were just searched. The lists are copied
+        // out, and the hook commands only go into the queue, so the options stay as they are.
+        let cmdlists = unsafe { &*o }.array_commands();
+        for cmdlist in &cmdlists {
+            item = hooks_insert_one(item, hd, cmdlist.as_ref(), &state);
         }
     }
-
-    // SAFETY: `state` was made here, and the queue keeps its own reference.
-    unsafe { cmdq_free_state(state) };
 }
 
 /// Insert commands for a hook event.
@@ -356,15 +300,14 @@ unsafe fn hooks_insert_event(
     let hd = hooks_data {
         name,
         fs: event_payload_get_target(ep, flags).unwrap_or_else(|| cmd_find_state::cleared(flags)),
-        formats: ft.as_ptr(),
+        formats: ft,
         oo,
-        client: c.map_or(null_mut(), client_ptr_any),
+        client: c,
         expand,
     };
 
-    // SAFETY: the caller gives the options, the tree and the client are valid, `item` is null or
-    // the pointer of an item in the table, and the state has live objects.
-    unsafe { hooks_insert(item.map_or(null_mut(), cmdq_item_ptr), &hd) };
+    // SAFETY: the caller gives the options.
+    unsafe { hooks_insert(item, &hd) };
 }
 
 /// Handle an event for hooks.
@@ -419,41 +362,27 @@ pub fn hooks_build_events() {
 }
 
 /// Run a hook immediately.
-///
-/// # Safety
-/// `item` is a valid command queue item.
-pub unsafe fn hooks_run(item: *mut cmdq_item, name: &str) {
-    // SAFETY: the caller gives a valid item.
-    let target = unsafe { cmdq_get_target(item) };
+/// The commands go after `item`.
+pub fn hooks_run(item: CmdqItemId, name: &str) {
+    let mut formats = FormatTree::new(None, None, 0, format_flags::FORMAT_NOJOBS);
+    formats.add("hook", name);
+    // SAFETY: the tree is valid until `formats` drops it.
+    unsafe { format_log_debug(formats.as_ptr(), c!("hooks_run")) };
 
-    let mut hd = hooks_data {
+    let hd = hooks_data {
         name,
-        fs: cmd_find_state::default(),
-        // SAFETY: a new tree, with no client and no item.
-        formats: unsafe { format_create(null_mut(), null_mut(), 0, format_flags::FORMAT_NOJOBS) },
+        fs: cmdq_get_target_id(item),
+        formats,
         oo: null_mut(),
-        // SAFETY: the caller gives a valid item.
-        client: unsafe { cmdq_get_client(item) },
+        client: cmdq_get_client_id(item),
         expand: false,
     };
-    // SAFETY: `hd.fs` is a local state, and the target of an item is a valid state.
-    unsafe { cmd_find_copy_state(&raw mut hd.fs, target) };
 
-    // SAFETY: `hd.formats` was just made.
-    unsafe {
-        format_add!(hd.formats, "hook", "{}", name);
-        format_log_debug(hd.formats, c!("hooks_run"));
-    }
-
-    // SAFETY: the caller gives the item, the formats and the client are valid, and the state of the
-    // item has live objects.
-    unsafe { hooks_insert(item, &hd) };
-    // SAFETY: `hd.formats` is not used after this.
-    unsafe { format_free(hd.formats) };
+    // SAFETY: the options are null.
+    unsafe { hooks_insert(Some(item), &hd) };
 }
 
-/// Free a hook monitor.
-/// A monitor that is already freed (or never was) does nothing.
+/// Free a hook monitor. A monitor that is already freed (or never was) does nothing.
 pub fn hooks_monitor_free(id: HooksMonitorId) {
     let removed = with_state(|st| st.hook_monitors.monitors.borrow_mut().remove(&id));
     let Some(hm) = removed else {
